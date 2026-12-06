@@ -392,7 +392,7 @@ func (s *desktop) resetSkillRuntimes(item domain.SkillItem) {
 
 func (s *desktop) toggleMCPEnabled(item domain.MCPItem, on bool) {
 	next := s.ext.state.Settings.Clone()
-	if item.Config.Origin == domain.OriginSharedAgents || item.Config.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Config.Origin) {
 		ov := next.SharedMCPOverrides[item.Key]
 		ov.Disabled = !on
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -413,7 +413,7 @@ func (s *desktop) toggleMCPEnabled(item domain.MCPItem, on bool) {
 
 func (s *desktop) setMCPRuntimes(item domain.MCPItem, updatedMask []string) {
 	next := s.ext.state.Settings.Clone()
-	if item.Config.Origin == domain.OriginSharedAgents || item.Config.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Config.Origin) {
 		ov := next.SharedMCPOverrides[item.Key]
 		ov.Runtimes = updatedMask
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -1570,7 +1570,7 @@ func (s *desktop) settingsMCPRow(c *ui.Context, p palette, item domain.MCPItem, 
 					s.probeMCPItem(srv)
 				})
 
-				if srv.Origin != domain.OriginSharedAgents && srv.Origin != domain.OriginProjectAgents {
+				if !domain.IsAutoDiscoveredOrigin(srv.Origin) {
 					editBtn := ui.ButtonBase(c.Key("ext-mcp-edit-"+item.Key)).Label(s.tr("Edit")).
 						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 					if editBtn.Hovered() {
@@ -2004,6 +2004,10 @@ func (s *desktop) extensionOriginBadge(c *ui.Context, p palette, origin domain.E
 		label = fmt.Sprintf(s.tr("Project · %s"), runtimeShortName(domain.RuntimeIDFromProjectOrigin(origin)))
 		bg = p.WarningSurface
 		fg = p.Warning
+	case domain.OriginUserClaude, domain.OriginUserCodex, domain.OriginUserDim, domain.OriginUserAGY, domain.OriginUserPi:
+		label = fmt.Sprintf(s.tr("User · %s"), runtimeShortName(domain.RuntimeIDFromUserOrigin(origin)))
+		bg = p.SuccessSurface
+		fg = p.Success
 	default:
 		if rt := domain.RuntimeIDFromHostOrigin(origin); rt != "" {
 			if _, ok := domain.RuntimeByID(rt); ok {

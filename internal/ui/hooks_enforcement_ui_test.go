@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -32,7 +33,17 @@ func TestSettingsHooksEnforcementAndActiveHooks(t *testing.T) {
 			},
 		},
 	)
+	state.Hooks = append(state.Hooks, domain.HookItem{
+		Key: "user-hook:user-claude:rtk",
+		Config: domain.HookConfig{
+			ID: "rtk", Name: "PreToolUse · ~/.claude/settings.json", Event: domain.HookPreToolUse, Matcher: "Bash",
+			Command: "rtk hook claude", Origin: domain.OriginUserClaude, Enabled: true, Runtimes: []string{"claude"},
+			SourcePath: "/home/u/.claude/settings.json",
+		},
+	})
+	state.SkippedUserItems = []domain.SkippedImport{{Kind: "plugin", Name: "missing@mkt", Reason: "enabled but not installed under ~/.claude/plugins"}}
 	sum := state.Summaries["claude"]
+	sum.ActiveMCPs = []domain.ActiveMCP{{Key: "user-mcp:user-claude:context-mode", ID: "context-mode", Source: domain.HookSourceUser}}
 	sum.ActiveHooks = []domain.ActiveHook{
 		{Key: "managed-hook:safety-guard", Name: "Safety guard", Event: domain.HookPreToolUse, Source: domain.HookSourceKephal},
 		{Key: "project-native-hook:x", Name: "PreToolUse · .claude/settings.local.json", Event: domain.HookPreToolUse, Source: domain.HookSourceProject, SourcePath: "/repo/.claude/settings.local.json"},
@@ -52,6 +63,9 @@ func TestSettingsHooksEnforcementAndActiveHooks(t *testing.T) {
 		for _, want := range []string{
 			s.tr("Hook enforcement"), s.tr("Honor project hook files"),
 			"/repo/.claude/settings.local.json", "Project · Claude", "Project: kephal",
+			s.tr("Import user-level config"), "rtk hook claude", "/home/u/.claude/settings.json",
+			fmt.Sprintf(s.tr("Not imported: %s %s (%s)"), "plugin", "missing@mkt", "enabled but not installed under ~/.claude/plugins"),
+			fmt.Sprintf(s.tr("User · %s"), "Claude"),
 		} {
 			if lang == "zh-Hans" && want == "Project · Claude" {
 				want = "项目 · Claude"
@@ -68,7 +82,7 @@ func TestSettingsHooksEnforcementAndActiveHooks(t *testing.T) {
 		tt = ui.NewTester(s.view, 1280, 1400)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
-		for _, want := range []string{s.tr("Kephal managed"), s.tr("Project")} {
+		for _, want := range []string{s.tr("Kephal managed"), s.tr("Project"), "context-mode", s.tr("User")} {
 			if !tt.HasText(want) {
 				t.Fatalf("lang=%s active hooks panel missing %q, texts=%v", lang, want, tt.Texts())
 			}

@@ -21,7 +21,7 @@ import (
 
 func (s *desktop) togglePluginEnabled(item domain.PluginItem, on bool) {
 	next := s.ext.state.Settings.Clone()
-	if item.Origin == domain.OriginSharedAgents || item.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Origin) {
 		ov := next.SharedPluginOverrides[item.Key]
 		ov.Disabled = !on
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -42,7 +42,7 @@ func (s *desktop) togglePluginEnabled(item domain.PluginItem, on bool) {
 
 func (s *desktop) setPluginRuntimes(item domain.PluginItem, updatedMask []string) {
 	next := s.ext.state.Settings.Clone()
-	if item.Origin == domain.OriginSharedAgents || item.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Origin) {
 		ov := next.SharedPluginOverrides[item.Key]
 		ov.Runtimes = updatedMask
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -437,8 +437,8 @@ func (s *desktop) toggleHookEnabled(item domain.HookItem, on bool) {
 }
 
 func (s *desktop) setHookRuntimes(item domain.HookItem, updatedMask []string) {
-	if domain.RuntimeIDFromProjectOrigin(item.Config.Origin) != "" {
-		// Project-native hooks speak one runtime's payload contract; they stay bound to it.
+	if domain.RuntimeBoundOrigin(item.Config.Origin) != "" {
+		// Project-native and user-level hooks speak one runtime's payload contract; they stay bound to it.
 		return
 	}
 	next := s.ext.state.Settings.Clone()
@@ -496,6 +496,14 @@ func (s *desktop) openHookFormForNew() {
 func (s *desktop) setProjectNativeHooks(on bool) {
 	next := s.ext.state.Settings.Clone()
 	next.ProjectNativeHooks = &on
+	s.saveExtensionSettings(next, "")
+}
+
+// setUserLevelImport switches importing of the user's own agent config
+// (hooks, MCP servers, enabled Claude plugins in $HOME) on or off.
+func (s *desktop) setUserLevelImport(on bool) {
+	next := s.ext.state.Settings.Clone()
+	next.UserLevelImport = &on
 	s.saveExtensionSettings(next, "")
 }
 
@@ -1002,7 +1010,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 						s.resetPluginRuntimes(pl)
 					})
 				}
-				if pl.Origin != domain.OriginSharedAgents && pl.Origin != domain.OriginProjectAgents {
+				if !domain.IsAutoDiscoveredOrigin(pl.Origin) {
 					delBtn := ui.ButtonBase(c.Key("ext-plugin-del-"+pl.Key)).Label(s.tr("Remove")).
 						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 					if delBtn.Hovered() {
@@ -1315,7 +1323,7 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 			})
 
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-				if boundRT := domain.RuntimeIDFromProjectOrigin(hk.Origin); boundRT != "" {
+				if boundRT := domain.RuntimeBoundOrigin(hk.Origin); boundRT != "" {
 					ui.Row(c).Height(26).Padding(0, 9).Radius(7).AlignItems(ui.Center).Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle).Children(func() {
 						ui.Text(c, fmt.Sprintf(s.tr("Only %s"), runtimeShortName(boundRT))).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
 					})
@@ -1508,6 +1516,26 @@ func (s *desktop) settingsHookSourcesGroup(c *ui.Context, p palette, narrow bool
 					s.setProjectNativeHooks(next)
 				})
 			})
+			urow := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center)
+			if narrow {
+				urow.Wrap()
+			}
+			urow.Children(func() {
+				ui.Column(c).Grow(1).MinWidth(180).Gap(3).Children(func() {
+					ui.Text(c, s.tr("Import user-level config")).FontSize(13).FontWeight(580).TextColor(p.Text)
+					ui.Text(c, s.tr("Carry what the agents load natively from your home folder into Kephal's isolated profiles, for chat sessions, CLI tabs and DAG nodes alike. Hooks: ~/.claude/settings.json, ~/.codex/hooks.json, ~/.gemini/config/hooks.json, ~/.dimcode/hooks.json. MCP servers: ~/.claude.json, ~/.codex/config.toml, ~/.gemini/config/mcp_config.json, ~/.pi/agent/mcp.json. Plugins: Claude enabledPlugins. Pi hooks: not supported. Switch single items off in the Hooks, MCP and Plugins lists.")).
+						FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle)
+				})
+				nebulaToggleSwitch(c, p, "ext-user-level-import", s.tr("Import user-level config"), settings.IsUserLevelImportEnabled(), s.ext.saving, func(next bool) {
+					s.setUserLevelImport(next)
+				})
+			})
+			if settings.IsUserLevelImportEnabled() {
+				for _, sk := range s.ext.state.SkippedUserItems {
+					ui.Text(c, fmt.Sprintf(s.tr("Not imported: %s %s (%s)"), sk.Kind, sk.Name, sk.Reason)).
+						FontSize(11).TextColor(p.Warning).MaxLines(2)
+				}
+			}
 		})
 	})
 }
@@ -1520,6 +1548,8 @@ func (s *desktop) hookSourceLabel(src domain.HookSource) string {
 		return s.tr("Shared")
 	case domain.HookSourceProject:
 		return s.tr("Project")
+	case domain.HookSourceUser:
+		return s.tr("User")
 	case domain.HookSourcePlugin:
 		return s.tr("Plugin")
 	case domain.HookSourceBuiltin:
@@ -1536,6 +1566,18 @@ func (s *desktop) settingsActiveHooksGroup(c *ui.Context, p palette, rt string) 
 	title := fmt.Sprintf(s.tr("Active hooks for %s sessions (%d)"), runtimeShortName(rt), len(sum.ActiveHooks))
 	s.settingsFlatGroup(c, p, title, func() {
 		ui.Column(c).FillWidth().Padding(8, 16).Gap(6).Children(func() {
+			if len(sum.ActiveMCPs) > 0 {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Text(c, s.tr("MCP servers:")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
+					for _, am := range sum.ActiveMCPs {
+						ui.Row(c.Key("ext-mcp-active-"+rt+"-"+am.Key)).Padding(1.5, 6).Radius(5).Gap(4).AlignItems(ui.Center).
+							Background(settingsGlassTint(p, 0.45, 0.36)).Border(1, p.BorderSubtle).Children(func() {
+							ui.Text(c, am.ID).Font(p.CodeFont).FontSize(10.5).TextColor(p.Text).SingleLine()
+							ui.Text(c, s.hookSourceLabel(am.Source)).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+						})
+					}
+				})
+			}
 			if len(sum.ActiveHooks) == 0 {
 				ui.Text(c, s.tr("No hooks are active. Built-in hook features (such as Claude's /goal) stay available.")).
 					FontSize(11.5).TextColor(p.TextSubtle)
