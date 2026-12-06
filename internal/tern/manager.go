@@ -42,6 +42,7 @@ type AgentTab struct {
 	HostID        string                  `json:"host_id,omitempty"`     // "builtin", "tern", "wt", "wezterm", "custom", ...
 	HostLabel     string                  `json:"host_label,omitempty"`  // Human-readable terminal host name
 	ShellLabel    string                  `json:"shell_label,omitempty"` // Human-readable shell label
+	Sandbox       string                  `json:"sandbox,omitempty"`     // OS sandbox backend jailing the agent ("" = host)
 	PID           int                     `json:"pid,omitempty"`
 	Cwd           string                  `json:"cwd"`
 	Program       string                  `json:"program"`

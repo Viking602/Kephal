@@ -1230,6 +1230,8 @@ func (s *desktop) renderDAGRunFloatingBanner(c *ui.Context, p palette, zh bool) 
 		})
 
 		nebulaStatusPill(c, fmt.Sprintf("%s · %d/%d", snap.Run.State, doneCount, len(snap.Nodes)), col)
+		isoLabel, isoWarn := dagIsolationChip(snap.Isolation, zh)
+		s.sandboxChip(c, p, "dag-live-run-isolation", isoLabel, isoWarn, strings.Join(snap.Warnings, "\n"))
 		if st == tern.RunRunning || st == tern.RunWaitingHuman {
 			canLbl := "Cancel"
 			if zh {
@@ -2105,4 +2107,18 @@ func (s *desktop) renderDAGTrustConfirmDialog(c *ui.Context, p palette, zh bool)
 			})
 		})
 	})
+}
+
+// dagIsolationChip maps a run's isolation state to the banner chip label.
+func dagIsolationChip(isolation string, zh bool) (label string, warn bool) {
+	switch {
+	case strings.HasPrefix(isolation, "sandboxed:"):
+		return domain.SandboxBackendLabel(strings.TrimPrefix(isolation, "sandboxed:")), false
+	case isolation == "degraded":
+		if zh {
+			return "隔离降级", true
+		}
+		return "Isolation degraded", true
+	}
+	return "", false
 }

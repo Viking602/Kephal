@@ -3074,6 +3074,11 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 		if sbText == "" && n.SandboxCfg != nil {
 			sbText = formatDAGSandboxMounts(*n.SandboxCfg)
 		}
+		enforce, degraded := s.dagNodeSandboxEnforcement(n)
+		if enforce != "" {
+			sbText = strings.TrimSpace(enforce + " · " + sbText)
+			sbText = strings.TrimSuffix(sbText, " ·")
+		}
 		if sbText != "" {
 			availSbW := cardR.X + cardR.W - 12 - curX
 			if strings.EqualFold(strings.TrimSpace(n.Join), "all") && availSbW > 96 {
@@ -3084,7 +3089,11 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 				sbColor := p.TextSubtle
 				sbBg := p.Surface
 				sbBd := p.BorderSubtle
-				if strings.Contains(strings.ToLower(sbText), "deny") {
+				if degraded {
+					sbColor = p.Warning
+					sbBg = p.Warning.Alpha(0.13)
+					sbBd = p.Warning.Alpha(0.36)
+				} else if strings.Contains(strings.ToLower(sbText), "deny") {
 					sbColor = p.Danger
 					sbBg = p.Danger.Alpha(0.13)
 					sbBd = p.Danger.Alpha(0.36)
@@ -3932,4 +3941,37 @@ func parseDAGNodeExtra(raw string) map[string]string {
 		out[k] = strings.TrimSpace(v)
 	}
 	return out
+}
+
+// dagNodeSandboxEnforcement labels how a node's sandbox_cfg is enforced under
+// the current sandbox backend: the backend name when sandboxed, "host" (degraded)
+// when the node asks for container/deny isolation but agents run on the host.
+func (s *desktop) dagNodeSandboxEnforcement(n app.DAGNode) (label string, degraded bool) {
+	cwd := ""
+	if r := s.workbench.dag.activeRun; r != nil {
+		cwd = r.Run.Cwd
+	}
+	backend := s.runtimeSettings.Sandbox.EffectiveBackend(strings.TrimSpace(cwd))
+	needs := false
+	if n.SandboxCfg != nil {
+		needs = strings.EqualFold(strings.TrimSpace(n.SandboxCfg.Mode), "container")
+		for _, m := range n.SandboxCfg.Mounts {
+			if strings.EqualFold(strings.TrimSpace(m.Access), "deny") {
+				needs = true
+			}
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(n.Sandbox), "container") {
+		needs = true
+	}
+	if backend == domain.SandboxNone {
+		if needs {
+			if s.isZH() {
+				return "宿主机(降级)", true
+			}
+			return "host (degraded)", true
+		}
+		return "", false
+	}
+	return domain.SandboxBackendLabel(backend), false
 }

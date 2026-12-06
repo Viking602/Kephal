@@ -473,6 +473,7 @@ type desktop struct {
 	computer                     computerUIState
 	relay                        relayUIState
 	cliTerm                      cliSettingsUIState
+	sandboxUI                    sandboxSettingsUIState
 	mp                           modelProvidersUIState
 	workbench                    workbenchUIState
 	paletteOpen                  bool
