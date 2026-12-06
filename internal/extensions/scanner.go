@@ -265,7 +265,7 @@ func DiscoverVisibleSkills(settings domain.ExtensionSettings, home, worktree str
 
 func originRank(o domain.ExtensionOrigin) int {
 	switch o {
-	case domain.OriginProjectAgents:
+	case domain.OriginProjectAgents, domain.OriginProjectClaude, domain.OriginProjectCodex, domain.OriginProjectDim:
 		return 0
 	case domain.OriginKephal:
 		return 1
@@ -483,19 +483,7 @@ func ScanHostCandidates(home string, visibleSkills []domain.SkillItem, visibleMC
 		})
 	}
 
-	for _, cfg := range parseJSONMCPFile(filepath.Join(h, ".claude.json"), domain.OriginHostClaude) {
-		addHostMCP(cfg)
-	}
-	for _, cfg := range parseJSONMCPFile(filepath.Join(h, ".claude", "settings.json"), domain.OriginHostClaude) {
-		addHostMCP(cfg)
-	}
-	for _, cfg := range parseCodexTOMLMCPs(filepath.Join(h, ".codex", "config.toml"), domain.OriginHostCodex) {
-		addHostMCP(cfg)
-	}
-	for _, cfg := range parseJSONMCPFile(filepath.Join(h, ".gemini", "config", "mcp_config.json"), domain.OriginHostAGY) {
-		addHostMCP(cfg)
-	}
-	for _, cfg := range parseJSONMCPFile(filepath.Join(h, ".pi", "agent", "mcp.json"), domain.OriginHostPi) {
+	for _, cfg := range scanHostMCPConfigs(h) {
 		addHostMCP(cfg)
 	}
 
@@ -506,6 +494,41 @@ func ScanHostCandidates(home string, visibleSkills []domain.SkillItem, visibleMC
 		return strings.ToLower(hostMCPs[i].Config.ID) < strings.ToLower(hostMCPs[j].Config.ID)
 	})
 	return hostSkills, hostMCPs
+}
+
+// scanHostMCPConfigs reads MCP servers from the host CLI config files, in
+// order: ~/.claude.json (top-level mcpServers only), ~/.claude/settings.json,
+// ~/.codex/config.toml, ~/.gemini/config/mcp_config.json, ~/.pi/agent/mcp.json.
+func scanHostMCPConfigs(h string) []domain.MCPServerConfig {
+	var out []domain.MCPServerConfig
+	out = append(out, readClaudeJSONMCPs(filepath.Join(h, ".claude.json"))...)
+	out = append(out, parseJSONMCPFile(filepath.Join(h, ".claude", "settings.json"), domain.OriginHostClaude)...)
+	out = append(out, parseCodexTOMLMCPs(filepath.Join(h, ".codex", "config.toml"), domain.OriginHostCodex)...)
+	out = append(out, parseJSONMCPFile(filepath.Join(h, ".gemini", "config", "mcp_config.json"), domain.OriginHostAGY)...)
+	out = append(out, parseJSONMCPFile(filepath.Join(h, ".pi", "agent", "mcp.json"), domain.OriginHostPi)...)
+	return out
+}
+
+// readClaudeJSONMCPs parses only the top-level "mcpServers" object of
+// ~/.claude.json (the file holds much more than MCP config).
+func readClaudeJSONMCPs(path string) []domain.MCPServerConfig {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(raw, &top) != nil {
+		return nil
+	}
+	servers, ok := top["mcpServers"]
+	if !ok {
+		return nil
+	}
+	list, err := ParseMCPJSONSnippet([]byte(`{"mcpServers":`+string(servers)+`}`), domain.OriginHostClaude, path)
+	if err != nil {
+		return nil
+	}
+	return list
 }
 
 // ParseMCPJSONSnippet parses a standard `{"mcpServers": {...}}` (or bare `{ "<id>": {...} }`)

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +21,7 @@ import (
 
 func (s *desktop) togglePluginEnabled(item domain.PluginItem, on bool) {
 	next := s.ext.state.Settings.Clone()
-	if item.Origin == domain.OriginSharedAgents || item.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Origin) {
 		ov := next.SharedPluginOverrides[item.Key]
 		ov.Disabled = !on
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -41,7 +42,7 @@ func (s *desktop) togglePluginEnabled(item domain.PluginItem, on bool) {
 
 func (s *desktop) setPluginRuntimes(item domain.PluginItem, updatedMask []string) {
 	next := s.ext.state.Settings.Clone()
-	if item.Origin == domain.OriginSharedAgents || item.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Origin) {
 		ov := next.SharedPluginOverrides[item.Key]
 		ov.Runtimes = updatedMask
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -416,7 +417,7 @@ func (s *desktop) mergePluginBadges(pluginID string, next []domain.PluginBadge) 
 
 func (s *desktop) toggleHookEnabled(item domain.HookItem, on bool) {
 	next := s.ext.state.Settings.Clone()
-	if item.Config.Origin == domain.OriginSharedAgents || item.Config.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Config.Origin) {
 		ov := next.SharedHookOverrides[item.Key]
 		ov.Disabled = !on
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -436,8 +437,12 @@ func (s *desktop) toggleHookEnabled(item domain.HookItem, on bool) {
 }
 
 func (s *desktop) setHookRuntimes(item domain.HookItem, updatedMask []string) {
+	if domain.RuntimeBoundOrigin(item.Config.Origin) != "" {
+		// Project-native and user-level hooks speak one runtime's payload contract; they stay bound to it.
+		return
+	}
 	next := s.ext.state.Settings.Clone()
-	if item.Config.Origin == domain.OriginSharedAgents || item.Config.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Config.Origin) {
 		ov := next.SharedHookOverrides[item.Key]
 		ov.Runtimes = updatedMask
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -482,6 +487,94 @@ func (s *desktop) openHookFormForNew() {
 	s.ext.hookCommand = ""
 	s.ext.hookTimeout = "30"
 	s.ext.hookModeIdx = 0 // Unified shim
+	s.ext.hookScopeIdx = 0
+	s.ext.hookScopePath = ""
+}
+
+// setProjectNativeHooks switches importing of project-native hook files
+// (.claude/settings*.json, .codex/hooks.json, .dimcode/hooks.json) on or off.
+func (s *desktop) setProjectNativeHooks(on bool) {
+	next := s.ext.state.Settings.Clone()
+	next.ProjectNativeHooks = &on
+	s.saveExtensionSettings(next, "")
+}
+
+// setHostLive switches following host CLI config live on or off.
+func (s *desktop) setHostLive(on bool) {
+	next := s.ext.state.Settings.Clone()
+	next.HostLive = &on
+	s.saveExtensionSettings(next, "")
+}
+
+// setHostLiveItem switches one Host Import candidate's live follow on or off
+// (persisted in the Shared*Overrides map of its kind, keyed by candidate key).
+func (s *desktop) setHostLiveItem(kind, key string, on bool) {
+	next := s.ext.state.Settings.Clone()
+	var m map[string]domain.ExtensionOverride
+	switch kind {
+	case "hook":
+		m = next.SharedHookOverrides
+	case "mcp":
+		m = next.SharedMCPOverrides
+	case "plugin":
+		m = next.SharedPluginOverrides
+	default:
+		return
+	}
+	ov := m[key]
+	ov.Disabled = !on
+	if ov.Disabled || len(ov.Runtimes) > 0 {
+		m[key] = ov
+	} else {
+		delete(m, key)
+	}
+	s.saveExtensionSettings(next, "")
+}
+
+// hostStateTransition animates Host Import state chips (200 ms).
+var hostStateTransition = ui.ElementTransition{Duration: 200 * time.Millisecond, Ease: ui.CubicBezier(0.32, 0.72, 0, 1), Colors: true}
+
+// hostItemControls renders a Host Import row's state (live / imported copy /
+// not loaded, with the reason), its live-follow switch and the Import button.
+func (s *desktop) hostItemControls(c *ui.Context, p palette, kind, key string, state domain.HostItemState, note string, imported, importing, canImport bool, onImport func()) {
+	globalOn := s.ext.state.Settings.IsHostLiveEnabled()
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+		ui.Column(c).Gap(3).AlignItems(ui.End).MaxWidth(260).Children(func() {
+			label, bg, fg := s.tr("Not loaded"), settingsGlassTint(p, 0.50, 0.38), p.TextMuted
+			icon := kubai.CircleSlash()
+			switch state {
+			case domain.HostStateLive:
+				label, bg, fg, icon = s.tr("Live"), p.AccentSurface, p.Accent, kubai.Zap()
+			case domain.HostStateImported:
+				label, bg, fg, icon = s.tr("Imported"), p.SuccessSurface, p.Success, kubai.Check()
+			}
+			ui.Row(c.Key("ext-host-state-"+key)).Padding(4, 10).Gap(4).Radius(999).Background(bg).Border(1, fg.Alpha(0.25)).
+				Transition(hostStateTransition).Children(func() {
+				ui.Icon(c, icon).FontSize(11).TextColor(fg)
+				ui.Text(c, label).FontSize(11).FontWeight(560).TextColor(fg).SingleLine()
+			})
+			if note != "" {
+				ui.Text(c.Key("ext-host-note-"+key), s.tr(note)).FontSize(10.5).TextColor(p.TextSubtle).MaxLines(2).Transition(hostStateTransition)
+			}
+		})
+		if !imported && (state == domain.HostStateLive || note == "Switched off") {
+			nebulaToggleSwitch(c, p, "ext-host-live-"+kind+"-"+key, s.tr("Follow live"), state == domain.HostStateLive, s.ext.saving || !globalOn, func(next bool) {
+				s.setHostLiveItem(kind, key, next)
+			})
+		}
+		if !imported && canImport {
+			settingsGlassButton(c, p, "ext-imp-"+kind+"-"+key, s.tr("Import"), kubai.Download(), true, importing, false, onImport)
+		}
+	})
+}
+
+// hookScopeLabel returns a short label for a managed hook's project scope.
+func (s *desktop) hookScopeLabel(projectPath string) string {
+	pp := strings.TrimSpace(projectPath)
+	if pp == "" {
+		return s.tr("All projects")
+	}
+	return fmt.Sprintf(s.tr("Project: %s"), filepath.Base(pp))
 }
 
 func (s *desktop) openHookFormForEdit(cfg domain.HookConfig) {
@@ -506,6 +599,12 @@ func (s *desktop) openHookFormForEdit(cfg domain.HookConfig) {
 		s.ext.hookModeIdx = 1
 	} else {
 		s.ext.hookModeIdx = 0
+	}
+	s.ext.hookScopePath = strings.TrimSpace(cfg.ProjectPath)
+	if s.ext.hookScopePath != "" {
+		s.ext.hookScopeIdx = 1
+	} else {
+		s.ext.hookScopeIdx = 0
 	}
 }
 
@@ -535,16 +634,25 @@ func (s *desktop) saveHookForm() {
 	if s.ext.hookModeIdx == 1 {
 		mode = domain.HookModeNative
 	}
+	scopePath := ""
+	if s.ext.hookScopeIdx == 1 {
+		scopePath = firstNonEmptyStr(s.ext.hookScopePath, s.activeExtensionsProjectPath())
+		if scopePath == "" {
+			s.pushWarningToast(s.tr("Open a project to scope this hook to it"))
+			return
+		}
+	}
 	hk := domain.HookConfig{
-		ID:         id,
-		Name:       name,
-		Event:      ev,
-		Matcher:    strings.TrimSpace(s.ext.hookMatcher),
-		Command:    cmd,
-		TimeoutSec: timeout,
-		Mode:       mode,
-		Origin:     domain.OriginKephal,
-		Enabled:    true,
+		ProjectPath: scopePath,
+		ID:          id,
+		Name:        name,
+		Event:       ev,
+		Matcher:     strings.TrimSpace(s.ext.hookMatcher),
+		Command:     cmd,
+		TimeoutSec:  timeout,
+		Mode:        mode,
+		Origin:      domain.OriginKephal,
+		Enabled:     true,
 	}
 
 	next := s.ext.state.Settings.Clone()
@@ -963,7 +1071,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 						s.resetPluginRuntimes(pl)
 					})
 				}
-				if pl.Origin != domain.OriginSharedAgents && pl.Origin != domain.OriginProjectAgents {
+				if !domain.IsAutoDiscoveredOrigin(pl.Origin) {
 					delBtn := ui.ButtonBase(c.Key("ext-plugin-del-"+pl.Key)).Label(s.tr("Remove")).
 						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 					if delBtn.Hovered() {
@@ -1180,6 +1288,11 @@ func (s *desktop) settingsHooksSection(c *ui.Context, p palette, host ui.Element
 		filtered = append(filtered, item)
 	}
 
+	s.settingsHookSourcesGroup(c, p, narrow)
+	if s.ext.agentFilterRT != "" {
+		s.settingsActiveHooksGroup(c, p, s.ext.agentFilterRT)
+	}
+
 	s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Lifecycle hooks (%d)"), len(filtered)), func() {
 		if len(filtered) == 0 {
 			ui.Column(c).FillWidth().Padding(26, 18).AlignItems(ui.Center).Gap(6).Children(func() {
@@ -1238,8 +1351,16 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 						})
 					}
 					s.extensionOriginBadge(c, p, hk.Origin)
+					if !domain.IsAutoDiscoveredOrigin(hk.Origin) && hk.ProjectPath != "" {
+						ui.Row(c).Padding(1.5, 6).Radius(5).Background(settingsGlassTint(p, 0.42, 0.32)).Border(1, p.BorderSubtle).Children(func() {
+							ui.Text(c, s.hookScopeLabel(hk.ProjectPath)).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+						})
+					}
 				})
 				ui.Text(c, hk.Command).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				if hk.SourcePath != "" && domain.IsAutoDiscoveredOrigin(hk.Origin) {
+					ui.Text(c, hk.SourcePath).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+				}
 				if hasTest {
 					switch {
 					case testRes.Error != "":
@@ -1263,7 +1384,11 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 			})
 
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-				if hk.Enabled {
+				if boundRT := domain.RuntimeBoundOrigin(hk.Origin); boundRT != "" {
+					ui.Row(c).Height(26).Padding(0, 9).Radius(7).AlignItems(ui.Center).Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle).Children(func() {
+						ui.Text(c, fmt.Sprintf(s.tr("Only %s"), runtimeShortName(boundRT))).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+					})
+				} else if hk.Enabled {
 					s.agentScopeSelector(c, p, "hk-"+item.Key, hk.Runtimes, func(rt string) bool {
 						return domain.HookEventSupportsRuntime(hk.Event, rt)
 					}, func(rt string) {
@@ -1277,7 +1402,7 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 					s.testHookItem(hk)
 				})
 
-				if hk.Origin != domain.OriginSharedAgents && hk.Origin != domain.OriginProjectAgents {
+				if !domain.IsAutoDiscoveredOrigin(hk.Origin) {
 					editBtn := ui.ButtonBase(c.Key("ext-hk-edit-"+item.Key)).Label(s.tr("Edit")).
 						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 					if editBtn.Hovered() {
@@ -1394,6 +1519,21 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 					FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle)
 			})
 
+			scopeProject := firstNonEmptyStr(s.ext.hookScopePath, s.activeExtensionsProjectPath())
+			if scopeProject != "" {
+				ui.Column(c).FillWidth().Gap(5).Children(func() {
+					ui.Text(c, s.tr("Scope")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
+					settingsGlassSegmented(c, p, "ext-hk-scope", []string{
+						s.tr("All projects"), s.hookScopeLabel(scopeProject),
+					}, clampInt(s.ext.hookScopeIdx, 0, 1), func(idx int) {
+						s.ext.hookScopeIdx = idx
+						if idx == 1 && s.ext.hookScopePath == "" {
+							s.ext.hookScopePath = scopeProject
+						}
+					})
+				})
+			}
+
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
 				settingsGlassSegmented(c, p, "ext-hk-mode", []string{
 					s.tr("Cross-agent shim (Recommended)"), s.tr("Native raw command"),
@@ -1411,6 +1551,96 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 					Loading: s.ext.saving,
 				}).OnClick(s.saveHookForm)
 			})
+		})
+	})
+}
+
+// settingsHookSourcesGroup explains how the hook set reaches each agent and
+// holds the project-native hook import switch.
+func (s *desktop) settingsHookSourcesGroup(c *ui.Context, p palette, narrow bool) {
+	settings := s.ext.state.Settings
+	s.settingsFlatGroup(c, p, s.tr("Hook enforcement"), func() {
+		ui.Column(c).FillWidth().Padding(12, 16).Gap(8).Children(func() {
+			ui.Text(c, s.tr("Kephal writes this hook set into every agent's isolated profile at launch, in each agent's native format. Agents cannot turn these hooks off from their own config; only an administrator's managed policy ranks higher.")).
+				FontSize(11.5).LineHeight(1.45).TextColor(p.TextSubtle)
+			row := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center)
+			if narrow {
+				row.Wrap()
+			}
+			row.Children(func() {
+				ui.Column(c).Grow(1).MinWidth(180).Gap(3).Children(func() {
+					ui.Text(c, s.tr("Honor project hook files")).FontSize(13).FontWeight(580).TextColor(p.Text)
+					ui.Text(c, s.tr("Import hooks from the project's .claude/settings.json, .claude/settings.local.json (Claude), .codex/hooks.json (Codex) and .dimcode/hooks.json (Dim) so project guards keep working. AGY and Pi: not supported (no project hook file).")).
+						FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle)
+				})
+				nebulaToggleSwitch(c, p, "ext-hk-project-native", s.tr("Honor project hook files"), settings.IsProjectNativeHooksEnabled(), s.ext.saving, func(next bool) {
+					s.setProjectNativeHooks(next)
+				})
+			})
+		})
+	})
+}
+
+func (s *desktop) hookSourceLabel(src domain.HookSource) string {
+	switch src {
+	case domain.HookSourceKephal:
+		return s.tr("Kephal managed")
+	case domain.HookSourceShared:
+		return s.tr("Shared")
+	case domain.HookSourceProject:
+		return s.tr("Project")
+	case domain.HookSourceHost:
+		return s.tr("Host CLI")
+	case domain.HookSourcePlugin:
+		return s.tr("Plugin")
+	case domain.HookSourceBuiltin:
+		return s.tr("Built-in")
+	default:
+		return string(src)
+	}
+}
+
+// settingsActiveHooksGroup lists the hooks a new session of runtime rt receives
+// for the current project, with where each one came from.
+func (s *desktop) settingsActiveHooksGroup(c *ui.Context, p palette, rt string) {
+	sum := s.ext.state.Summaries[rt]
+	title := fmt.Sprintf(s.tr("Active hooks for %s sessions (%d)"), runtimeShortName(rt), len(sum.ActiveHooks))
+	s.settingsFlatGroup(c, p, title, func() {
+		ui.Column(c).FillWidth().Padding(8, 16).Gap(6).Children(func() {
+			if len(sum.ActiveMCPs) > 0 {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Text(c, s.tr("MCP servers:")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
+					for _, am := range sum.ActiveMCPs {
+						ui.Row(c.Key("ext-mcp-active-"+rt+"-"+am.Key)).Padding(1.5, 6).Radius(5).Gap(4).AlignItems(ui.Center).
+							Background(settingsGlassTint(p, 0.45, 0.36)).Border(1, p.BorderSubtle).Children(func() {
+							ui.Text(c, am.ID).Font(p.CodeFont).FontSize(10.5).TextColor(p.Text).SingleLine()
+							ui.Text(c, s.hookSourceLabel(am.Source)).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+						})
+					}
+				})
+			}
+			if len(sum.ActiveHooks) == 0 {
+				ui.Text(c, s.tr("No hooks are active. Built-in hook features (such as Claude's /goal) stay available.")).
+					FontSize(11.5).TextColor(p.TextSubtle)
+				return
+			}
+			for _, ah := range sum.ActiveHooks {
+				ui.Row(c.Key("ext-hk-active-" + rt + "-" + ah.Key)).FillWidth().Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Row(c).Padding(1.5, 7).Radius(6).Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).Children(func() {
+						ui.Text(c, string(ah.Event)).Font(p.CodeFont).FontSize(10.5).FontWeight(600).TextColor(p.Accent).SingleLine()
+					})
+					ui.Text(c, ah.Name).FontSize(12).FontWeight(560).TextColor(p.Text).SingleLine()
+					ui.Row(c).Padding(1.5, 6).Radius(5).Background(settingsGlassTint(p, 0.45, 0.36)).Border(1, p.BorderSubtle).Children(func() {
+						ui.Text(c, s.hookSourceLabel(ah.Source)).FontSize(10.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+					})
+					if ah.Matcher != "" {
+						ui.Text(c, "matcher: "+ah.Matcher).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+					}
+					if ah.SourcePath != "" {
+						ui.Text(c, ah.SourcePath).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+					}
+				})
+			}
 		})
 	})
 }
@@ -1460,16 +1690,9 @@ func (s *desktop) settingsHostPluginsList(c *ui.Context, p palette, q string, ma
 						}
 						ui.Text(c, metaLine).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 					})
-					if item.Imported {
-						ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-							ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
-							ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
-						})
-					} else {
-						settingsGlassButton(c, p, "ext-imp-pl-"+item.Key, s.tr("Import"), kubai.Download(), true, s.ext.hostImporting[item.Key], false, func() {
-							s.importHostPluginCandidate(item)
-						})
-					}
+					s.hostItemControls(c, p, "plugin", item.Key, item.State, item.StateNote, item.Imported, s.ext.hostImporting[item.Key], strings.TrimSpace(item.Path) != "", func() {
+						s.importHostPluginCandidate(item)
+					})
 				})
 				if idx < len(list)-1 {
 					ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
@@ -1493,6 +1716,8 @@ func (s *desktop) settingsHostHooksList(c *ui.Context, p palette, q string, matc
 		list = append(list, cand)
 	}
 	s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Host CLI hooks (%d)"), len(list)), func() {
+		ui.Text(c, s.tr("Live hooks run through kephal hook-shim and receive the DAG \"extra\" payload field. Imported copies run as native commands and do not.")).
+			FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle).Padding(8, 16, 0, 16)
 		if len(list) == 0 {
 			ui.Row(c).FillWidth().Padding(20, 16).Justify(ui.Center).Children(func() {
 				ui.Text(c, s.tr("No host CLI hooks found")).FontSize(12.5).TextColor(p.TextSubtle)
@@ -1516,16 +1741,9 @@ func (s *desktop) settingsHostHooksList(c *ui.Context, p palette, q string, matc
 						})
 						ui.Text(c, item.Config.Command).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine()
 					})
-					if item.Imported {
-						ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-							ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
-							ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
-						})
-					} else {
-						settingsGlassButton(c, p, "ext-imp-hk-"+item.Key, s.tr("Import"), kubai.Download(), true, s.ext.saving, false, func() {
-							s.importHostHookCandidate(item)
-						})
-					}
+					s.hostItemControls(c, p, "hook", item.Key, item.State, item.StateNote, item.Imported, s.ext.saving, true, func() {
+						s.importHostHookCandidate(item)
+					})
 				})
 				if idx < limit-1 || len(list) > limit {
 					ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)

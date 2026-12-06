@@ -99,7 +99,9 @@ type extUIState struct {
 	hookMatcher   string
 	hookCommand   string
 	hookTimeout   string
-	hookModeIdx   int // 0=Unified shim, 1=Native
+	hookModeIdx   int    // 0=Unified shim, 1=Native
+	hookScopeIdx  int    // 0=All projects, 1=One project
+	hookScopePath string // Project path for hookScopeIdx=1 (kept when editing a scoped hook)
 	hookTesting   map[string]bool
 	hookTests     map[string]domain.HookTestResult
 
@@ -390,7 +392,7 @@ func (s *desktop) resetSkillRuntimes(item domain.SkillItem) {
 
 func (s *desktop) toggleMCPEnabled(item domain.MCPItem, on bool) {
 	next := s.ext.state.Settings.Clone()
-	if item.Config.Origin == domain.OriginSharedAgents || item.Config.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Config.Origin) {
 		ov := next.SharedMCPOverrides[item.Key]
 		ov.Disabled = !on
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -411,7 +413,7 @@ func (s *desktop) toggleMCPEnabled(item domain.MCPItem, on bool) {
 
 func (s *desktop) setMCPRuntimes(item domain.MCPItem, updatedMask []string) {
 	next := s.ext.state.Settings.Clone()
-	if item.Config.Origin == domain.OriginSharedAgents || item.Config.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Config.Origin) {
 		ov := next.SharedMCPOverrides[item.Key]
 		ov.Runtimes = updatedMask
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -1568,7 +1570,7 @@ func (s *desktop) settingsMCPRow(c *ui.Context, p palette, item domain.MCPItem, 
 					s.probeMCPItem(srv)
 				})
 
-				if srv.Origin != domain.OriginSharedAgents && srv.Origin != domain.OriginProjectAgents {
+				if !domain.IsAutoDiscoveredOrigin(srv.Origin) {
 					editBtn := ui.ButtonBase(c.Key("ext-mcp-edit-"+item.Key)).Label(s.tr("Edit")).
 						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 					if editBtn.Hovered() {
@@ -1737,6 +1739,20 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 		ui.Icon(c, kubai.ShieldCheck()).FontSize(15).TextColor(p.Accent).Shrink(0)
 		ui.Text(c, s.tr("Private CLI directories are isolated during clean startup. Import only the items you want visible across all connected agents.")).
 			FontSize(12).LineHeight(1.45).TextColor(p.TextMuted).Grow(1).MinWidth(0)
+	})
+
+	// Follow host config live: what each CLI loads natively from $HOME reaches the
+	// isolated profiles of chat sessions, CLI tabs and DAG nodes alike.
+	ui.Row(c.Key("ext-host-live-row")).FillWidth().Padding(10, 14).Gap(12).Radius(11).AlignItems(ui.Center).
+		Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, settingsGlassCardBorder(p)).Transition(hostStateTransition).Children(func() {
+		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+			ui.Text(c, s.tr("Follow host config live")).FontSize(13).FontWeight(580).TextColor(p.Text)
+			ui.Text(c, s.tr("Load the hooks, MCP servers and enabled Claude plugins each CLI loads natively at every launch (Live), without copying them. Switch single items off below, or Import a copy to manage it in Kephal; an item never loads twice. Pi hooks and non-Claude plugins: not supported live.")).
+				FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle)
+		})
+		nebulaToggleSwitch(c, p, "ext-host-live-global", s.tr("Follow host config live"), s.ext.state.Settings.IsHostLiveEnabled(), s.ext.saving, func(next bool) {
+			s.setHostLive(next)
+		})
 	})
 
 	// Build host CLI source filters dynamically from registered runtimes + any discovered host origins.
@@ -1964,16 +1980,9 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 									ui.Text(c, ep).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 								}
 							})
-							if item.Imported {
-								ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-									ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
-									ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
-								})
-							} else {
-								settingsGlassButton(c, p, "ext-imp-mcp-"+item.Key, s.tr("Import"), kubai.Download(), true, s.ext.saving, false, func() {
-									s.importHostMCPCandidate(item)
-								})
-							}
+							s.hostItemControls(c, p, "mcp", item.Key, item.State, item.StateNote, item.Imported, s.ext.saving, true, func() {
+								s.importHostMCPCandidate(item)
+							})
 						})
 						if idx < len(mcps)-1 {
 							ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
@@ -1996,6 +2005,10 @@ func (s *desktop) extensionOriginBadge(c *ui.Context, p palette, origin domain.E
 		fg = p.Success
 	case domain.OriginProjectAgents:
 		label = s.tr("Project shared")
+		bg = p.WarningSurface
+		fg = p.Warning
+	case domain.OriginProjectClaude, domain.OriginProjectCodex, domain.OriginProjectDim:
+		label = fmt.Sprintf(s.tr("Project · %s"), runtimeShortName(domain.RuntimeIDFromProjectOrigin(origin)))
 		bg = p.WarningSurface
 		fg = p.Warning
 	default:

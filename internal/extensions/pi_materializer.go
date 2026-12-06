@@ -361,6 +361,8 @@ function runHooks(eventName, toolName, payload, cwd) {
     const res = spawnSync(shell, args, {
       input: JSON.stringify(payload || {}),
       cwd: h.cwd || cwd || process.cwd(),
+      // Inherit the full agent environment (e.g. KEPHAL_DAG_* node identity).
+      env: process.env,
       encoding: "utf8",
       timeout: Math.max(1, h.timeout_sec || 30) * 1000,
       windowsHide: true,

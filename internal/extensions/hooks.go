@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +31,137 @@ func SharedHookKey(origin domain.ExtensionOrigin, id string) string {
 		return "project-hook:" + s
 	}
 	return "shared-hook:" + s
+}
+
+// ProjectNativeHookKey returns the canonical override key for a hook imported
+// from a project's own agent config file (e.g. .claude/settings.local.json).
+func ProjectNativeHookKey(origin domain.ExtensionOrigin, id string) string {
+	return "project-native-hook:" + string(origin) + ":" + strings.ToLower(strings.TrimSpace(id))
+}
+
+// projectNativeHookFiles lists, per runtime, the project-relative files whose
+// hooks the runtime would normally load itself but which Kephal's isolated
+// profile hides (Claude runs with --setting-sources=, Codex/Dim use a private
+// home). Runtimes absent here have no project hook file Kephal knows how to read.
+var projectNativeHookFiles = []struct {
+	Runtime string
+	Origin  domain.ExtensionOrigin
+	Rel     []string
+}{
+	{"claude", domain.OriginProjectClaude, []string{".claude/settings.json", ".claude/settings.local.json"}},
+	{"codex", domain.OriginProjectCodex, []string{".codex/hooks.json"}},
+	{"dim", domain.OriginProjectDim, []string{".dimcode/hooks.json"}},
+}
+
+// fileDisablesAllHooks reports whether a Claude-style settings document sets
+// "disableAllHooks": true; the project explicitly turned its own hooks off.
+func fileDisablesAllHooks(raw []byte) bool {
+	var doc struct {
+		DisableAllHooks bool `json:"disableAllHooks"`
+	}
+	return json.Unmarshal(raw, &doc) == nil && doc.DisableAllHooks
+}
+
+// DiscoverProjectNativeHooks reads hooks a project declares in its own agent
+// config files (see projectNativeHookFiles). Each hook is bound to the runtime
+// whose file declared it (its payload contract is that runtime's), runs through
+// the unified shim (so it receives the DAG "extra" payload field), and can be
+// disabled through SharedHookOverrides.
+func DiscoverProjectNativeHooks(settings domain.ExtensionSettings, worktree string) []domain.HookItem {
+	root := strings.TrimSpace(worktree)
+	if root == "" || !settings.IsProjectNativeHooksEnabled() {
+		return nil
+	}
+	var out []domain.HookItem
+	for _, f := range projectNativeHookFiles {
+		for _, rel := range f.Rel {
+			path := filepath.Join(root, filepath.FromSlash(rel))
+			raw, err := os.ReadFile(path)
+			if err != nil || fileDisablesAllHooks(raw) {
+				continue
+			}
+			for _, hk := range ParseHooksJSON(raw, f.Origin, path, "") {
+				hk.ID = Slugify(filepath.Base(rel) + "-" + hk.ID)
+				hk.Name = fmt.Sprintf("%s · %s", hk.Event, rel)
+				// Run through `kephal hook-shim --runtime <rt>`: for Claude/Codex/Dim
+				// the shim passes stdout, stderr and the exit code straight through
+				// (exit 2 = block) and adds the DAG "extra" object to the payload.
+				hk.Mode = domain.HookModeUnified
+				hk.Runtimes = []string{f.Runtime}
+				key := ProjectNativeHookKey(f.Origin, hk.ID)
+				if settings.SharedHookOverrides[key].Disabled {
+					hk.Enabled = false
+				}
+				out = append(out, domain.HookItem{Key: key, Config: hk.Clone()})
+			}
+		}
+	}
+	return out
+}
+
+// HookScopeAllows reports whether a hook's project scope matches the session's
+// repository (projectPath) or checkout (worktree). Unscoped hooks always match.
+func HookScopeAllows(hk domain.HookConfig, projectPath, worktree string) bool {
+	scope := canonicalDirKey(hk.ProjectPath)
+	if scope == "" {
+		return true
+	}
+	for _, candidate := range []string{projectPath, worktree} {
+		if k := canonicalDirKey(candidate); k != "" && k == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// itemSourceOf classifies where a resolved hook or MCP item came from, from its
+// plan key (builtinPrefix marks Kephal built-ins), plugin and origin.
+func itemSourceOf(key, pluginID, builtinPrefix string, origin domain.ExtensionOrigin) domain.HookSource {
+	switch {
+	case pluginID != "" || strings.HasPrefix(key, "plugin:"):
+		return domain.HookSourcePlugin
+	case strings.HasPrefix(key, builtinPrefix):
+		return domain.HookSourceBuiltin
+	case domain.RuntimeIDFromHostOrigin(origin) != "":
+		return domain.HookSourceHost
+	case origin == domain.OriginSharedAgents:
+		return domain.HookSourceShared
+	case origin == domain.OriginProjectAgents || domain.RuntimeIDFromProjectOrigin(origin) != "":
+		return domain.HookSourceProject
+	default:
+		return domain.HookSourceKephal
+	}
+}
+
+// HookSourceOf classifies where a resolved hook item came from.
+func HookSourceOf(item domain.HookItem) domain.HookSource {
+	return itemSourceOf(item.Key, item.PluginID, "builtin-hook:", item.Config.Origin)
+}
+
+// ActiveHooksSummary converts resolved hook items into the per-runtime summary
+// shown in Settings ("which hooks does this session get, and from where").
+func ActiveHooksSummary(items []domain.HookItem) []domain.ActiveHook {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]domain.ActiveHook, 0, len(items))
+	for _, it := range items {
+		name := it.Config.Name
+		if name == "" {
+			name = it.Config.ID
+		}
+		out = append(out, domain.ActiveHook{
+			Key:        it.Key,
+			Name:       name,
+			Event:      it.Config.Event,
+			Matcher:    it.Config.Matcher,
+			Source:     HookSourceOf(it),
+			Origin:     it.Config.Origin,
+			SourcePath: it.Config.SourcePath,
+			PluginID:   it.PluginID,
+		})
+	}
+	return out
 }
 
 // ManagedHookKey returns the canonical key for a Kephal-managed hook.
@@ -172,7 +304,10 @@ func ParseHooksJSON(raw []byte, origin domain.ExtensionOrigin, sourcePath, plugi
 }
 
 // DiscoverVisibleHooks discovers all lifecycle hooks visible and manageable in Kephal:
-// project .agents/hooks.json, global ~/.agents/hooks.json, and Kephal-managed hooks.
+// project .agents/hooks.json, the project's native agent hook files (when
+// ExtensionSettings.ProjectNativeHooks is on), global ~/.agents/hooks.json, and
+// Kephal-managed hooks. Managed hooks scoped to another project are still listed
+// here (so Settings can edit them); buildResolvedPlan applies the scope.
 func DiscoverVisibleHooks(settings domain.ExtensionSettings, home, worktree string) []domain.HookItem {
 	var out []domain.HookItem
 	seenKey := make(map[string]struct{})
@@ -209,6 +344,13 @@ func DiscoverVisibleHooks(settings domain.ExtensionSettings, home, worktree stri
 	for _, root := range ProjectAgentsRoots(worktree) {
 		addShared(filepath.Join(root, "hooks.json"), domain.OriginProjectAgents)
 	}
+	for _, it := range DiscoverProjectNativeHooks(settings, worktree) {
+		if _, dup := seenKey[it.Key]; dup {
+			continue
+		}
+		seenKey[it.Key] = struct{}{}
+		out = append(out, it)
+	}
 	for _, root := range SharedAgentsRoots(home) {
 		addShared(filepath.Join(root, "hooks.json"), domain.OriginSharedAgents)
 	}
@@ -226,54 +368,73 @@ func DiscoverVisibleHooks(settings domain.ExtensionSettings, home, worktree stri
 	return out
 }
 
-// ScanHostHooks performs a read-only scan of private host CLI hook configs
-// (~/.claude/settings.json, ~/.codex/hooks.json, ~/.gemini/config/hooks.json).
-func ScanHostHooks(home string, visible []domain.HookItem) []domain.HostHookCandidate {
-	h := strings.TrimSpace(home)
-	if h == "" {
-		h, _ = os.UserHomeDir()
-	}
-	if h == "" {
-		return nil
-	}
+// hookSignature identifies "the same hook" across sources. The matcher is part
+// of it: plugins such as context-mode register one script for several matchers.
+func hookSignature(hk domain.HookConfig) string {
+	return string(domain.NormalizeHookEvent(hk.Event)) + "\x00" + strings.TrimSpace(hk.Matcher) + "\x00" + strings.TrimSpace(hk.Command)
+}
 
-	knownSigs := make(map[string]bool, len(visible))
-	for _, it := range visible {
-		sig := string(it.Config.Event) + "\x00" + strings.TrimSpace(it.Config.Command)
-		knownSigs[sig] = true
-	}
+// hostHookFiles lists the host CLI hook files per runtime (relative to $HOME).
+var hostHookFiles = []struct {
+	Runtime string
+	Rel     string
+}{
+	{"claude", ".claude/settings.json"},
+	{"codex", ".codex/hooks.json"},
+	{"agy", ".gemini/config/hooks.json"},
+	{"dim", ".dimcode/hooks.json"},
+}
 
-	var out []domain.HostHookCandidate
+// scanHostHookConfigs reads the host CLI hook files. Each candidate is bound to
+// the runtime whose file declared it; Disabled reports a file that sets
+// "disableAllHooks": true (the CLI itself would not run them).
+func scanHostHookConfigs(h string) (out []domain.HostHookCandidate, disabledFiles map[string]bool) {
+	disabledFiles = map[string]bool{}
 	seen := make(map[string]struct{})
-	addSource := func(path string, origin domain.ExtensionOrigin) {
-		for _, hk := range ParseHooksJSONFile(path, origin, "") {
-			sig := string(origin) + "\x00" + string(hk.Event) + "\x00" + strings.TrimSpace(hk.Command)
+	for _, f := range hostHookFiles {
+		path := filepath.Join(h, filepath.FromSlash(f.Rel))
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if fileDisablesAllHooks(raw) {
+			disabledFiles[path] = true
+		}
+		origin := domain.HostOriginForRuntime(f.Runtime)
+		for _, hk := range ParseHooksJSON(raw, origin, path, "") {
+			sig := string(origin) + "\x00" + hookSignature(hk)
 			if _, dup := seen[sig]; dup {
 				continue
 			}
 			seen[sig] = struct{}{}
 			hk.Mode = domain.HookModeNative
-			switch origin {
-			case domain.OriginHostClaude:
-				hk.Runtimes = []string{"claude"}
-			case domain.OriginHostCodex:
-				hk.Runtimes = []string{"codex"}
-			case domain.OriginHostAGY:
-				hk.Runtimes = []string{"agy"}
-			}
-			key := string(origin) + ":" + hk.ID
+			hk.Runtimes = []string{f.Runtime}
 			out = append(out, domain.HostHookCandidate{
-				Key:      key,
-				Config:   hk.Clone(),
-				Imported: knownSigs[string(hk.Event)+"\x00"+strings.TrimSpace(hk.Command)],
+				Key:    string(origin) + ":" + hk.ID,
+				Config: hk.Clone(),
 			})
 		}
 	}
+	return out, disabledFiles
+}
 
-	addSource(filepath.Join(h, ".claude", "settings.json"), domain.OriginHostClaude)
-	addSource(filepath.Join(h, ".codex", "hooks.json"), domain.OriginHostCodex)
-	addSource(filepath.Join(h, ".gemini", "config", "hooks.json"), domain.OriginHostAGY)
-
+// ScanHostHooks performs a read-only scan of private host CLI hook configs
+// (~/.claude/settings.json, ~/.codex/hooks.json, ~/.gemini/config/hooks.json,
+// ~/.dimcode/hooks.json). Imported marks candidates already present among the
+// visible (Kephal-managed, project or shared) hooks.
+func ScanHostHooks(home string, visible []domain.HookItem) []domain.HostHookCandidate {
+	h := userHome(home)
+	if h == "" {
+		return nil
+	}
+	knownSigs := make(map[string]bool, len(visible))
+	for _, it := range visible {
+		knownSigs[hookSignature(it.Config)] = true
+	}
+	out, _ := scanHostHookConfigs(h)
+	for i := range out {
+		out[i].Imported = knownSigs[hookSignature(out[i].Config)]
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Config.Origin != out[j].Config.Origin {
 			return out[i].Config.Origin < out[j].Config.Origin
@@ -281,6 +442,127 @@ func ScanHostHooks(home string, visible []domain.HookItem) []domain.HostHookCand
 		return out[i].Config.Event < out[j].Config.Event
 	})
 	return out
+}
+
+// maxHookPayloadBytes bounds the hook stdin payload the shim reads. Claude's
+// PostToolUse payloads carry whole tool results, so this stays generous: a
+// truncated payload would hand the hook invalid JSON.
+const maxHookPayloadBytes = 64 << 20
+
+// DAG node identity variables exported to every DAG node's agent process.
+const (
+	envDAGExtraJSON = "KEPHAL_DAG_EXTRA_JSON"
+	envDAGRunID     = "KEPHAL_DAG_RUN_ID"
+	envDAGFlowID    = "KEPHAL_DAG_FLOW_ID"
+	envDAGNodeID    = "KEPHAL_DAG_NODE_ID"
+	envDAGAttempt   = "KEPHAL_DAG_ATTEMPT"
+	envDAGIteration = "KEPHAL_DAG_ITERATION"
+)
+
+// AugmentHookPayloadExtra adds a top-level "extra" object to a hook's stdin JSON
+// when the agent process runs as a DAG node:
+//
+//	"extra": { ...keys of KEPHAL_DAG_EXTRA_JSON...,
+//	           "kephal_runtime": "<rt>",
+//	           "kephal_dag": {"run_id", "flow_id", "node_id", "attempt", "iteration"} }
+//
+// Nothing changes when no KEPHAL_DAG_* variable is set, when the payload is not
+// a JSON object, or when the payload already carries a non-object "extra". The
+// payload's own fields are never modified; if the agent already sent an "extra"
+// object, its keys win over Kephal's.
+func AugmentHookPayloadExtra(raw []byte, rt string, getenv func(string) string) []byte {
+	if getenv == nil {
+		return raw
+	}
+	extra := map[string]any{}
+	if ej := strings.TrimSpace(getenv(envDAGExtraJSON)); ej != "" {
+		var fromNode map[string]any
+		if json.Unmarshal([]byte(ej), &fromNode) == nil {
+			for k, v := range fromNode {
+				extra[k] = v
+			}
+		}
+	}
+	dag := map[string]any{}
+	for _, kv := range []struct{ key, env string }{
+		{"run_id", envDAGRunID}, {"flow_id", envDAGFlowID}, {"node_id", envDAGNodeID},
+		{"attempt", envDAGAttempt}, {"iteration", envDAGIteration},
+	} {
+		v := strings.TrimSpace(getenv(kv.env))
+		if v == "" {
+			continue
+		}
+		if kv.key == "attempt" || kv.key == "iteration" {
+			if n, err := strconv.Atoi(v); err == nil {
+				dag[kv.key] = n
+				continue
+			}
+		}
+		dag[kv.key] = v
+	}
+	if len(extra) == 0 && len(dag) == 0 {
+		return raw
+	}
+	if len(dag) > 0 {
+		extra["kephal_dag"] = dag
+	}
+	if rt = strings.TrimSpace(rt); rt != "" {
+		extra["kephal_runtime"] = rt
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		trimmed = []byte("{}")
+	}
+	var top map[string]json.RawMessage
+	if trimmed[0] != '{' || json.Unmarshal(trimmed, &top) != nil {
+		return raw
+	}
+	if existing, ok := top["extra"]; ok {
+		var agentExtra map[string]json.RawMessage
+		if json.Unmarshal(existing, &agentExtra) != nil || agentExtra == nil {
+			return raw
+		}
+		merged := make(map[string]json.RawMessage, len(extra)+len(agentExtra))
+		for k, v := range extra {
+			b, err := json.Marshal(v)
+			if err != nil {
+				return raw
+			}
+			merged[k] = b
+		}
+		for k, v := range agentExtra {
+			merged[k] = v
+		}
+		b, err := json.Marshal(merged)
+		if err != nil {
+			return raw
+		}
+		top["extra"] = b
+		out, err := json.Marshal(top)
+		if err != nil {
+			return raw
+		}
+		return out
+	}
+	// Splice "extra" in before the closing brace so every original byte of the
+	// payload (key order, number formatting) is preserved.
+	extraJSON, err := json.Marshal(extra)
+	if err != nil {
+		return raw
+	}
+	body := bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
+	var buf bytes.Buffer
+	buf.Grow(len(trimmed) + len(extraJSON) + 12)
+	buf.WriteByte('{')
+	if len(body) > 0 {
+		buf.Write(body)
+		buf.WriteByte(',')
+	}
+	buf.WriteString(`"extra":`)
+	buf.Write(extraJSON)
+	buf.WriteByte('}')
+	return buf.Bytes()
 }
 
 // RunHookShim is the entrypoint for `kephal hook-shim --runtime <rt> --event <ev> [--id <id>] [--cwd <dir>] [--timeout <sec>] -- <shellCmd>`.
@@ -294,7 +576,8 @@ func RunHookShim(ctx context.Context, rt, eventName, hookID, cwd string, timeout
 		timeoutSec = 30
 	}
 
-	rawInput, _ := io.ReadAll(io.LimitReader(stdin, 2<<20))
+	rawInput, _ := io.ReadAll(io.LimitReader(stdin, maxHookPayloadBytes))
+	rawInput = AugmentHookPayloadExtra(rawInput, rt, os.Getenv)
 	toolName, payloadCwd := extractHookPayloadMeta(rawInput)
 	effectiveCwd := strings.TrimSpace(cwd)
 	if effectiveCwd == "" {
@@ -320,6 +603,9 @@ func RunHookShim(ctx context.Context, rt, eventName, hookID, cwd string, timeout
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
+	// Inherit the agent process environment unchanged (including any
+	// KEPHAL_DAG_RUN_ID / KEPHAL_DAG_NODE_ID / KEPHAL_RUN_DIR ... set for DAG
+	// nodes) and only add the shim's own KEPHAL_RUNTIME / KEPHAL_HOOK_* keys.
 	cmd.Env = agent.BuildEnv(os.Environ(), nil, []domain.EnvVar{
 		{Key: "KEPHAL_RUNTIME", Value: rt},
 		{Key: "KEPHAL_HOOK_EVENT", Value: string(ev)},
@@ -370,7 +656,8 @@ func RunScriptHookWithManager(ctx context.Context, mgr *pluginjs.Manager, rt, ev
 	if timeoutSec <= 0 || timeoutSec > 60 {
 		timeoutSec = 10
 	}
-	rawInput, _ := io.ReadAll(io.LimitReader(stdin, 2<<20))
+	rawInput, _ := io.ReadAll(io.LimitReader(stdin, maxHookPayloadBytes))
+	rawInput = AugmentHookPayloadExtra(rawInput, rt, os.Getenv)
 	_, payloadCwd := extractHookPayloadMeta(rawInput)
 	effectiveCwd := strings.TrimSpace(cwd)
 	if effectiveCwd == "" {
