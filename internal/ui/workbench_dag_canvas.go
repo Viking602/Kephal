@@ -1943,46 +1943,9 @@ func (s *desktop) hitTestDAGCanvas(sx, sy float32) (kind string, nodeID string, 
 		}
 	}
 
-	// 4. Edges (cubic bezier curve distance + midpoint pill rect).
-	nodeByID := make(map[string]app.DAGNode, len(d.workflow.Nodes))
-	for _, n := range d.workflow.Nodes {
-		nodeByID[n.ID] = n
-	}
+	// 4. Edges (routed polylines, bundle stubs and label pills).
 	edgeThresh := clampF32(11.0/max(sc, 0.5), 8, 20)
-	edgeThresh2 := edgeThresh * edgeThresh
-	bestEdge := -1
-	bestDist2 := edgeThresh2
-	for idx, e := range d.workflow.Edges {
-		a, okA := nodeByID[e.From]
-		b, okB := nodeByID[e.To]
-		if !okA || !okB {
-			continue
-		}
-		x1, y1 := dagOutputPortPos(a, e.FromPort)
-		if e.FromPort == "" && e.Label != "" {
-			x1, y1 = dagOutputPortPos(a, e.Label)
-		}
-		x2, y2 := dagInputPortPos(b)
-		c1x, c1y, c2x, c2y := dagEdgeControlPoints(x1, y1, x2, y2)
-
-		// Check midpoint label pill box first.
-		mx, my := cubicBezierPoint(x1, y1, c1x, c1y, c2x, c2y, x2, y2, 0.5)
-		if e.Label != "" && absF32(wx-mx) <= 44 && absF32(wy-my) <= 13 {
-			return "edge", "", "", idx
-		}
-		px, py := x1, y1
-		const segs = 20
-		for k := 1; k <= segs; k++ {
-			t := float32(k) / float32(segs)
-			nx, ny := cubicBezierPoint(x1, y1, c1x, c1y, c2x, c2y, x2, y2, t)
-			d2 := pointToSegmentDistSq(wx, wy, px, py, nx, ny)
-			if d2 < bestDist2 {
-				bestDist2 = d2
-				bestEdge = idx
-			}
-			px, py = nx, ny
-		}
-	}
+	bestEdge := hitTestDAGEdgeRoutes(routeDAGEdges(d.workflow.Nodes, d.workflow.Edges), wx, wy, edgeThresh)
 	if bestEdge >= 0 {
 		return "edge", "", "", bestEdge
 	}
@@ -2587,22 +2550,17 @@ func (s *desktop) paintDAGWorldLayer(pt *ui.Painter, r ui.Rect, p palette, layou
 			}
 		}
 
-		for idx, e := range d.workflow.Edges {
-			a, okA := nodeByID[e.From]
-			b, okB := nodeByID[e.To]
-			if !okA || !okB {
-				continue
+		// Obstacle-aware orthogonal routes; same source→target edges are bundled.
+		for _, rt := range routeDAGEdges(renderNodes, d.workflow.Edges) {
+			isSel, isHov, isInvalid := false, false, false
+			for _, idx := range rt.EdgeIdxs {
+				e := d.workflow.Edges[idx]
+				isSel = isSel || idx == d.selectedEdgeIdx
+				isHov = isHov || idx == d.hoveredEdgeIdx
+				isInvalid = isInvalid || dagHasEdgeValidationErr(d.validationErrs, e.From, e.To)
 			}
-			x1, y1 := dagOutputPortPos(a, e.FromPort)
-			if e.FromPort == "" && e.Label != "" {
-				x1, y1 = dagOutputPortPos(a, e.Label)
-			}
-			x2, y2 := dagInputPortPos(b)
-			isSel := idx == d.selectedEdgeIdx
-			isHov := idx == d.hoveredEdgeIdx
-			srcVis := resolveDAGKindVisual(a.Kind, p)
-			isInvalid := dagHasEdgeValidationErr(d.validationErrs, e.From, e.To)
-			s.paintDAGBezierEdge(pt, p, x1, y1, x2, y2, e.Label, srcVis.color, isSel, isHov, false, e.BackEdge, isInvalid)
+			srcVis := resolveDAGKindVisual(nodeByID[rt.From].Kind, p)
+			s.paintDAGEdgeRoute(pt, p, rt, srcVis.color, isSel, isHov, isInvalid)
 		}
 
 		// 3. Live Interactive Wire-Creation Preview
