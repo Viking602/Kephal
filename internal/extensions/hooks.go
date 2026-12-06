@@ -53,15 +53,6 @@ var projectNativeHookFiles = []struct {
 	{"dim", domain.OriginProjectDim, []string{".dimcode/hooks.json"}},
 }
 
-// ProjectNativeHookRuntimes reports which runtimes Kephal can import project-native hooks for.
-func ProjectNativeHookRuntimes() []string {
-	out := make([]string, 0, len(projectNativeHookFiles))
-	for _, f := range projectNativeHookFiles {
-		out = append(out, f.Runtime)
-	}
-	return out
-}
-
 // fileDisablesAllHooks reports whether a Claude-style settings document sets
 // "disableAllHooks": true; the project explicitly turned its own hooks off.
 func fileDisablesAllHooks(raw []byte) bool {
@@ -123,22 +114,28 @@ func HookScopeAllows(hk domain.HookConfig, projectPath, worktree string) bool {
 	return false
 }
 
-// HookSourceOf classifies where a resolved hook item came from.
-func HookSourceOf(item domain.HookItem) domain.HookSource {
+// itemSourceOf classifies where a resolved hook or MCP item came from, from its
+// plan key (builtinPrefix marks Kephal built-ins), plugin and origin.
+func itemSourceOf(key, pluginID, builtinPrefix string, origin domain.ExtensionOrigin) domain.HookSource {
 	switch {
-	case item.PluginID != "" || strings.HasPrefix(item.Key, "plugin:"):
+	case pluginID != "" || strings.HasPrefix(key, "plugin:"):
 		return domain.HookSourcePlugin
-	case strings.HasPrefix(item.Key, "builtin-hook:"):
+	case strings.HasPrefix(key, builtinPrefix):
 		return domain.HookSourceBuiltin
-	case domain.RuntimeIDFromHostOrigin(item.Config.Origin) != "":
+	case domain.RuntimeIDFromHostOrigin(origin) != "":
 		return domain.HookSourceHost
-	case item.Config.Origin == domain.OriginSharedAgents:
+	case origin == domain.OriginSharedAgents:
 		return domain.HookSourceShared
-	case item.Config.Origin == domain.OriginProjectAgents || domain.RuntimeIDFromProjectOrigin(item.Config.Origin) != "":
+	case origin == domain.OriginProjectAgents || domain.RuntimeIDFromProjectOrigin(origin) != "":
 		return domain.HookSourceProject
 	default:
 		return domain.HookSourceKephal
 	}
+}
+
+// HookSourceOf classifies where a resolved hook item came from.
+func HookSourceOf(item domain.HookItem) domain.HookSource {
+	return itemSourceOf(item.Key, item.PluginID, "builtin-hook:", item.Config.Origin)
 }
 
 // ActiveHooksSummary converts resolved hook items into the per-runtime summary

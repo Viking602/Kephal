@@ -69,14 +69,6 @@ func IsAutoDiscoveredOrigin(o ExtensionOrigin) bool {
 	return o == OriginSharedAgents || o == OriginProjectAgents || RuntimeIDFromProjectOrigin(o) != ""
 }
 
-// IsAutoDiscoveredHookOrigin reports whether a hook originates from a file Kephal
-// reads (shared/project .agents hooks.json or a project's native agent config)
-// rather than from Kephal's own managed list. Such hooks are toggled through
-// ExtensionSettings.SharedHookOverrides and never edited in place.
-func IsAutoDiscoveredHookOrigin(o ExtensionOrigin) bool {
-	return IsAutoDiscoveredOrigin(o)
-}
-
 // HostOriginForRuntime returns the canonical private-host origin tag for runtime rt
 // (e.g. "claude" -> "host-claude"), scaling automatically to newly registered runtimes.
 func HostOriginForRuntime(rt string) ExtensionOrigin {

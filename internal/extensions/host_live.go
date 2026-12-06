@@ -351,20 +351,7 @@ func AnnotateHostCandidates(settings domain.ExtensionSettings, home, worktree st
 
 // MCPSourceOf classifies where a resolved MCP item came from.
 func MCPSourceOf(item domain.MCPItem) domain.HookSource {
-	switch {
-	case item.PluginID != "" || strings.HasPrefix(item.Key, "plugin:"):
-		return domain.HookSourcePlugin
-	case strings.HasPrefix(item.Key, "builtin-mcp:"):
-		return domain.HookSourceBuiltin
-	case domain.RuntimeIDFromHostOrigin(item.Config.Origin) != "":
-		return domain.HookSourceHost
-	case item.Config.Origin == domain.OriginSharedAgents:
-		return domain.HookSourceShared
-	case item.Config.Origin == domain.OriginProjectAgents:
-		return domain.HookSourceProject
-	default:
-		return domain.HookSourceKephal
-	}
+	return itemSourceOf(item.Key, item.PluginID, "builtin-mcp:", item.Config.Origin)
 }
 
 // ActiveMCPsSummary converts resolved MCP items into the per-runtime summary
