@@ -148,6 +148,9 @@ type DAGRunCancelParams struct {
 type DAGRunDeleteParams struct {
 	RunID         string `json:"run_id,omitempty"`
 	ClearFinished bool   `json:"clear_finished,omitempty"`
+	// FinishedRunIDs deletes these runs (a sidebar history's "clear"); runs
+	// that are not finished are skipped, never cancelled.
+	FinishedRunIDs []string `json:"finished_run_ids,omitempty"`
 }
 
 type DAGTrustSetParams struct {
@@ -937,7 +940,15 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 				return nil, err
 			}
 		}
-
+		for _, rid := range p.FinishedRunIDs {
+			snap, gerr := a.db.GetDAGRun(ctx, strings.TrimSpace(rid))
+			if gerr != nil || !tern.DAGRunExecState(strings.TrimSpace(snap.Run.State)).IsTerminal() {
+				continue
+			}
+			if err := a.db.DeleteDAGRun(ctx, snap.Run.ID); err != nil {
+				return nil, err
+			}
+		}
 		if rid := strings.TrimSpace(p.RunID); rid != "" {
 			if snap, gerr := a.db.GetDAGRun(ctx, rid); gerr == nil {
 				st := tern.DAGRunExecState(strings.TrimSpace(snap.Run.State))

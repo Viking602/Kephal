@@ -421,3 +421,27 @@ func TestDAGNestedRunInheritsParentCaller(t *testing.T) {
 	}
 }
 
+// A sidebar history clear deletes only the finished runs it names.
+func TestDAGRunDeleteFinishedRunIDsSkipsLiveRuns(t *testing.T) {
+	ctx, application := newDAGResumeTestApp(t)
+	now := time.Now().Unix()
+	for _, r := range []store.DAGRunRecord{
+		{ID: "dag-done", State: "completed"},
+		{ID: "dag-live", State: "running"},
+		{ID: "dag-other", State: "failed"},
+	} {
+		r.Kind, r.WorkflowID, r.SnapshotJSON, r.PropsJSON, r.TerminalPortsJSON, r.CreatedAt, r.UpdatedAt = "flow", "wf", "{}", "{}", "[]", now, now
+		if err := application.db.CreateDAGRun(ctx, r, nil); err != nil {
+			t.Fatalf("CreateDAGRun %s: %v", r.ID, err)
+		}
+	}
+	var res DAGRunListResult
+	dagRPC(t, ctx, application, "dag.run.delete", DAGRunDeleteParams{FinishedRunIDs: []string{"dag-done", "dag-live"}}, &res)
+	left := map[string]bool{}
+	for _, r := range res.Runs {
+		left[r.ID] = true
+	}
+	if left["dag-done"] || !left["dag-live"] || !left["dag-other"] {
+		t.Fatalf("only the named finished run may be deleted, left=%v", left)
+	}
+}

@@ -116,30 +116,55 @@ func TestTerminalSidebarGroupsOrphanDAGRuns(t *testing.T) {
 
 func TestTerminalSidebarFinishedDAGRunMovesToHistory(t *testing.T) {
 	s := dagTreeFixture()
+	// A finished run whose caller tab is closed still lands in the global history.
+	s.workbench.dag.runs = append(s.workbench.dag.runs,
+		store.DAGRunRecord{ID: "dag-old", WorkflowName: "旧终端流", State: string(tern.RunCompleted), CallerPaneID: "cli:vpty-closed:1"})
 	tt := ui.NewTester(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	tt.Frame()
-	if !tt.HasText("DAG 历史 · 1") || tt.HasText("合并前机械预审") {
-		t.Fatalf("failed run belongs in a collapsed history, texts=%v", tt.Texts())
+	// dag-failed's caller tab is shown, so it sits in that tab's history, not the global one.
+	if !tt.HasText("DAG 历史 · 1") || tt.HasText("合并前机械预审") || hasExactText(tt, "历史 · 1") {
+		t.Fatalf("only the closed-tab run belongs in the global history, texts=%v", tt.Texts())
+	}
+	tree := s.terminalSidebarDAGTree()
+	if got := tree.historyByCaller["cli:vpty-main"]; len(got) != 1 || got[0].ID != "dag-failed" {
+		t.Fatalf("finished run must go to its caller tab's history, got %+v", tree.historyByCaller)
+	}
+	if len(tree.history) != 1 || tree.history[0].ID != "dag-old" || tree.finished != 2 {
+		t.Fatalf("global history keeps only runs without a shown caller, history=%+v finished=%d", tree.history, tree.finished)
 	}
 
-	// The live run completes: it leaves its caller group and joins the history.
+	// The live run completes: it leaves the live list and joins its tab's history.
 	s.workbench.dag.runs[0].State = string(tern.RunCompleted)
-	tree := s.terminalSidebarDAGTree()
-	if len(tree.byCaller) != 0 || len(tree.history) != 2 {
-		t.Fatalf("completed run must move to history, byCaller=%+v history=%+v", tree.byCaller, tree.history)
+	tree = s.terminalSidebarDAGTree()
+	if len(tree.byCaller) != 0 || len(tree.historyByCaller["cli:vpty-main"]) != 2 || len(tree.history) != 1 {
+		t.Fatalf("completed run must move to its tab history, byCaller=%+v tabHistory=%+v history=%+v", tree.byCaller, tree.historyByCaller, tree.history)
 	}
 	tt.Frame()
-	if !tt.HasText("DAG 历史 · 2") || tt.HasText("DAG 编排运行 · 1") {
-		t.Fatalf("expected history count 2 and no caller group, texts=%v", tt.Texts())
+	if !tt.HasText("DAG 编排运行 · 0") || !tt.HasText("DAG 历史 · 1") {
+		t.Fatalf("expected the tab group (0 live) and the global history, texts=%v", tt.Texts())
 	}
-	if err := tt.Click("DAG 历史 · 2"); err != nil {
-		t.Fatalf("expand history: %v", err)
+	if err := tt.Click("DAG 编排运行 · 0"); err != nil {
+		t.Fatalf("expand tab group: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("黑盒测试") || !tt.HasText("合并前机械预审") || !tt.HasText("dag-failed · failed") {
-		t.Fatalf("expanded history should list finished runs with status, texts=%v", tt.Texts())
+	if !hasExactText(tt, "历史 · 2") || tt.HasText("合并前机械预审") {
+		t.Fatalf("tab history must start collapsed with count 2, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("历史 · 2"); err != nil {
+		t.Fatalf("expand tab history: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("黑盒测试") || !tt.HasText("合并前机械预审") || !tt.HasText("dag-failed · failed") || tt.HasText("旧终端流") {
+		t.Fatalf("expanded tab history should list the tab's finished runs with status, texts=%v", tt.Texts())
+	}
+	callerRow, _ := tt.Find("主会话 claude")
+	histHdr, _ := tt.Find("历史 · 2")
+	failedRow, _ := tt.Find("合并前机械预审")
+	globalHdr, _ := tt.Find("DAG 历史 · 1")
+	if !(callerRow.Y < histHdr.Y && histHdr.Y < failedRow.Y && failedRow.Y < globalHdr.Y) {
+		t.Fatalf("tab history must nest inside the tab group, caller=%v hist=%v row=%v global=%v", callerRow, histHdr, failedRow, globalHdr)
 	}
 
 	// Failed runs stay clickable: the row opens the run's logs in a terminal.
@@ -150,6 +175,92 @@ func TestTerminalSidebarFinishedDAGRunMovesToHistory(t *testing.T) {
 	tt.Frame()
 	if len(s.workbench.ternStatus.Tabs) != before+1 {
 		t.Fatalf("clicking a failed history run should open its logs terminal, tabs=%+v", s.workbench.ternStatus.Tabs)
+	}
+}
+
+func TestTerminalSidebarTabHistoryClearRemovesOnlyThatTabsRuns(t *testing.T) {
+	s := dagTreeFixture()
+	s.workbench.dag.runs = append(s.workbench.dag.runs,
+		store.DAGRunRecord{ID: "dag-old", WorkflowName: "旧终端流", State: string(tern.RunCompleted), CallerPaneID: "cli:vpty-closed:1"})
+	s.workbench.dag.sidebarExpanded = map[string]bool{"grp:cli:vpty-main": true, sidebarDAGTabHistoryKey("cli:vpty-main"): true}
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Frame()
+	if !hasExactText(tt, "历史 · 1") || !tt.HasText("合并前机械预审") || !tt.HasText("DAG 历史 · 1") {
+		t.Fatalf("expected expanded tab history and the global history, texts=%v", tt.Texts())
+	}
+	// Tab rows render above the global section, so the first trash is the tab's.
+	if err := tt.Click("清除历史"); err != nil {
+		t.Fatalf("click tab history trash: %v", err)
+	}
+	tt.Frame()
+	ids := map[string]bool{}
+	for _, r := range s.workbench.dag.runs {
+		ids[r.ID] = true
+	}
+	if ids["dag-failed"] || !ids["dag-old"] || !ids["dag-live"] || !ids["dag-orphan"] {
+		t.Fatalf("tab history clear must remove only that tab's finished runs, left=%v", ids)
+	}
+}
+
+func TestSidebarNestsRunStartedFromAnotherRunsNode(t *testing.T) {
+	s := dagTreeFixture()
+	s.workbench.dag.runs = append(s.workbench.dag.runs,
+		// Started from inside dag-live's node: no caller pane of its own.
+		store.DAGRunRecord{ID: "dag-kid", WorkflowName: "单元检查", State: string(tern.RunRunning), ParentRunID: "dag-live", CallerThreadID: "th-node"},
+		// A finished nested run stays with its live parent.
+		store.DAGRunRecord{ID: "dag-kid-done", WorkflowName: "已完成检查", State: string(tern.RunCompleted), ParentRunID: "dag-live", CallerPaneID: "cli:vpty-main:1"},
+		// A live run never hides under a finished parent: it uses its own caller.
+		store.DAGRunRecord{ID: "dag-late", WorkflowName: "晚到检查", State: string(tern.RunRunning), ParentRunID: "dag-failed", CallerPaneID: "cli:vpty-main:1"},
+		// Corrupt parent loops stay at top level instead of vanishing.
+		store.DAGRunRecord{ID: "dag-loop-a", State: string(tern.RunRunning), ParentRunID: "dag-loop-b"},
+		store.DAGRunRecord{ID: "dag-loop-b", State: string(tern.RunRunning), ParentRunID: "dag-loop-a"},
+	)
+	s.workbench.ternStatus.Tabs = append(s.workbench.ternStatus.Tabs,
+		app.TernTab{BlockID: "vpty-kid-node", Title: "DAG实时 · 跑单测 (dag-kid)", AgentKind: "shell", Live: true})
+	tree := s.terminalSidebarDAGTree()
+	if got := tree.children["dag-live"]; len(got) != 2 || got[0].ID != "dag-kid" || got[1].ID != "dag-kid-done" {
+		t.Fatalf("nested runs must hang under their parent run, children=%+v", tree.children)
+	}
+	if got := tree.byCaller["cli:vpty-main"]; len(got) != 2 || got[0].ID != "dag-live" || got[1].ID != "dag-late" {
+		t.Fatalf("tab group keeps the parent and the un-nestable live run, got %+v", got)
+	}
+	for _, r := range tree.orphans {
+		if r.ID == "dag-kid" {
+			t.Fatalf("nested run must not be an orphan: %+v", tree.orphans)
+		}
+	}
+	if len(tree.orphans) != 4 {
+		t.Fatalf("expected the 2 fixture orphans plus the 2 looped runs, got %+v", tree.orphans)
+	}
+	if tree.finished != 2 {
+		t.Fatalf("finished count must include nested finished runs, got %d", tree.finished)
+	}
+
+	s.workbench.dag.sidebarExpanded = map[string]bool{"grp:cli:vpty-main": true}
+	tabs := tree.visibleTabs(s)
+	foundNode := false
+	for _, tb := range tabs {
+		foundNode = foundNode || tb.BlockID == "vpty-kid-node"
+	}
+	if !foundNode {
+		t.Fatalf("visibleTabs must include node terminals of nested runs, got %+v", tabs)
+	}
+
+	tt := ui.NewTester(s.view, 1360, 900)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Frame()
+	if !tt.HasText("DAG 编排运行 · 4") {
+		t.Fatalf("tab group count covers nested runs, texts=%v", tt.Texts())
+	}
+	parentRow, _ := tt.Find("黑盒测试")
+	kidRow, ok := tt.Find("单元检查")
+	kidNode, _ := tt.Find("DAG实时 · 跑单测 (dag-kid)")
+	lateRow, _ := tt.Find("晚到检查")
+	if !ok || !(parentRow.Y < kidRow.Y && kidRow.Y < kidNode.Y && kidNode.Y < lateRow.Y) {
+		t.Fatalf("nested run must render under its parent, before the next tab run, parent=%v kid=%v node=%v late=%v texts=%v", parentRow, kidRow, kidNode, lateRow, tt.Texts())
 	}
 }
 
@@ -181,4 +292,42 @@ func TestDesktopSidebarNestsDAGRunUnderCallerThread(t *testing.T) {
 	if !tt.HasText("线程触发流") {
 		t.Fatalf("expected run listed after expanding, texts=%v", tt.Texts())
 	}
+}
+
+func TestDesktopSidebarThreadGroupHasHistory(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	if len(s.snapshot.Threads) == 0 {
+		t.Fatal("fixture needs threads")
+	}
+	th := s.snapshot.Threads[0]
+	s.workbench.dag.runs = []store.DAGRunRecord{
+		{ID: "dag-th-done", WorkflowName: "线程历史流", State: string(tern.RunCompleted), CallerKind: "mcp", CallerThreadID: th.ID},
+	}
+	tree := s.desktopSidebarDAGTree()
+	if got := tree.historyByCaller["thread:"+th.ID]; len(got) != 1 || len(tree.history) != 0 {
+		t.Fatalf("finished run must sit in its thread's history, got %+v / %+v", tree.historyByCaller, tree.history)
+	}
+	tt := ui.NewTester(s.view, 1440, 900)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Frame()
+	if err := tt.Click("DAG 编排运行 · 0"); err != nil {
+		t.Fatalf("expand thread group: %v texts=%v", err, tt.Texts())
+	}
+	tt.Frame()
+	if err := tt.Click("历史 · 1"); err != nil {
+		t.Fatalf("expand thread history: %v texts=%v", err, tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasText("线程历史流") {
+		t.Fatalf("expected the thread's finished run listed, texts=%v", tt.Texts())
+	}
+}
+
+// hasExactText reports whether the frame shows exactly s (HasText matches
+// substrings, and 「历史 · 1」 is a substring of 「DAG 历史 · 1」).
+func hasExactText(tt *ui.Tester, s string) bool {
+	_, ok := tt.Find(s)
+	return ok
 }

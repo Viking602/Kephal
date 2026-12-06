@@ -924,6 +924,46 @@ func (s *desktop) closeSidebarDAGRun(runID string) {
 	})
 }
 
+// clearSidebarDAGHistory deletes the finished runs one sidebar history lists (a
+// tab's 「历史」 or the global 「DAG 历史」); live runs are never touched.
+func (s *desktop) clearSidebarDAGHistory(runs []store.DAGRunRecord) {
+	d := &s.workbench.dag
+	drop := make(map[string]bool, len(runs))
+	ids := make([]string, 0, len(runs))
+	for _, r := range runs {
+		if !isDAGRunActiveState(r.State) {
+			drop[r.ID] = true
+			ids = append(ids, r.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	kept := make([]store.DAGRunRecord, 0, len(d.runs))
+	for _, r := range d.runs {
+		if !drop[r.ID] {
+			kept = append(kept, r)
+		}
+	}
+	d.runs = kept
+	if drop[d.activeRunID] {
+		d.activeRunID = ""
+		d.activeRun = nil
+	}
+	if s.writes == nil || !s.connected {
+		return
+	}
+	var res app.DAGRunListResult
+	s.callQuiet("dag.run.delete", app.DAGRunDeleteParams{FinishedRunIDs: ids}, &res, func(err error) {
+		if err != nil {
+			s.pushErrorToast(err.Error())
+			s.refreshDAGRuns(d.activeRunID)
+			return
+		}
+		d.runs = res.Runs
+	})
+}
+
 func (s *desktop) clearFinishedSidebarDAGRuns() {
 	d := &s.workbench.dag
 	kept := make([]store.DAGRunRecord, 0, len(d.runs))
