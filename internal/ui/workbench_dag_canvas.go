@@ -161,6 +161,8 @@ type dagStudioUIState struct {
 	lastInspEdgeIdx       int
 	emptyStateAnim        presenceAnim
 	masterCardAnim        presenceAnim
+	runGlow               map[string]*presenceAnim // 200 ms glow in/out per running node
+	runGlowPulse          bool                     // a node is running and motion is on: breathe its glow
 	routeCache            dagRouteCache
 	runBannerAnim         presenceAnim
 	lastBannerRun         *app.DAGRunSnapshotResult
@@ -2017,7 +2019,49 @@ func (s *desktop) stepDAGCanvasAnims(c *ui.Context, p palette) (layoutProg, mast
 	// 3. 200ms Master Controller card entrance on live run attach.
 	_, _, hasMaster := s.dagMasterCardSpec()
 	masterProg, _ = d.masterCardAnim.eval(c, hasMaster, uiMotionDur, reduceMotion, s.themeWave.active || p.Transition.Duration < 0)
+
+	// 4. 200 ms glow in/out of running nodes (the slow pulse is painted).
+	s.stepDAGRunGlow(c, reduceMotion, s.themeWave.active || p.Transition.Duration < 0)
 	return layoutProg, masterProg
+}
+
+// stepDAGRunGlow eases each node's running glow in and out over uiMotionDur. It
+// only asks for frames while a glow changes; nodes that never ran hold no state.
+func (s *desktop) stepDAGRunGlow(c *ui.Context, reduceMotion, bypass bool) {
+	d := &s.workbench.dag
+	seen := make(map[string]bool, len(d.runGlow))
+	pulse := false
+	for _, n := range d.workflow.Nodes {
+		running := dagNodeRunning(d.activeRun, n.ID)
+		a := d.runGlow[n.ID]
+		if a == nil {
+			if !running {
+				continue
+			}
+			if d.runGlow == nil {
+				d.runGlow = map[string]*presenceAnim{}
+			}
+			a = &presenceAnim{}
+			d.runGlow[n.ID] = a
+		}
+		seen[n.ID] = true
+		a.eval(c, running, uiMotionDur, reduceMotion, bypass)
+		pulse = pulse || running
+	}
+	for id, a := range d.runGlow {
+		if !seen[id] || (!a.wantOpen && !a.active) {
+			delete(d.runGlow, id)
+		}
+	}
+	d.runGlowPulse = pulse && !reduceMotion
+}
+
+// runGlowAmount is how far node id's running glow has faded in (0..1).
+func (d *dagStudioUIState) runGlowAmount(id string) float32 {
+	if a := d.runGlow[id]; a != nil {
+		return clamp01(a.current)
+	}
+	return 0
 }
 
 func (s *desktop) renderNativeDAGCanvas(c *ui.Context, p palette, zh bool) {
@@ -2537,7 +2581,7 @@ func (s *desktop) paintDAGWorldLayer(pt *ui.Painter, r ui.Rect, p palette, layou
 				isInvalid = isInvalid || dagHasEdgeValidationErr(d.validationErrs, e.From, e.To)
 			}
 			srcVis := resolveDAGKindVisual(nodeByID[rt.From].Kind, p)
-			s.paintDAGEdgeRoute(pt, p, rt, srcVis.color, isSel, isHov, isInvalid)
+			s.paintDAGEdgeRoute(pt, p, rt, srcVis.color, isSel, isHov, isInvalid, s.dagRouteLive(pt, p, rt, nodeByID))
 		}
 
 		// 3. Live Interactive Wire-Creation Preview
@@ -2873,7 +2917,7 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 	if selected {
 		pt.Shadow(cardR, cardRad, 0, 8, 26, 0, p.Shadow.Alpha(0.32))
 		pt.Stroke(insetRect(cardR, -2.5), p.Accent.Alpha(0.28), cardRad+2.5, 3.0)
-	} else if hasLive && (liveNS.State == string(tern.NodeRunning) || liveNS.State == string(tern.NodeWaitingHuman)) {
+	} else if hasLive && liveNS.State == string(tern.NodeWaitingHuman) {
 		pt.Shadow(cardR, cardRad, 0, 8, 24, 0, liveCol.Alpha(0.28))
 		pt.Stroke(insetRect(cardR, -2.0), liveCol.Alpha(0.34), cardRad+2.0, 2.4)
 	} else if snapTarget {
@@ -2883,6 +2927,24 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 		pt.Shadow(cardR, cardRad, 0, 8, 22, 0, p.Shadow.Alpha(0.24))
 	} else {
 		pt.Shadow(cardR, cardRad, 0, 5, 16, 0, p.Shadow.Alpha(0.16))
+	}
+	// Running glow: a soft halo and ring in the node's runner accent, eased in
+	// and out over 200 ms. While the node runs it breathes slowly at the ambient
+	// frame rate; under reduce motion it holds a static highlight and asks for
+	// no frames.
+	glow := d.runGlowAmount(n.ID)
+	if glow > 0.001 {
+		pulse := float32(0.55)
+		if d.runGlowPulse {
+			pulse = dagRunGlowPulse(pt.Now())
+			pt.AnimationFrameRate(hudAmbientFPS)
+		}
+		haloA, ringA := 0.30+0.22*pulse, 0.50+0.30*pulse
+		if !p.Dark {
+			haloA, ringA = haloA+0.06, ringA+0.08
+		}
+		pt.Shadow(cardR, cardRad, 0, 0, 20+12*pulse, 1+3*pulse, vis.color.Alpha(haloA*glow))
+		pt.Stroke(insetRect(cardR, -3), vis.color.Alpha(ringA*glow), cardRad+3, 2.0)
 	}
 
 	// 2. Card Base Fill (deep crisp obsidian in dark mode, pure crisp white in light mode)
@@ -3137,6 +3199,9 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 	} else if hovered {
 		bdCol = vis.color.Alpha(0.65)
 		bdW = 1.4
+	}
+	if glow > 0.001 && !selected && !dagHasNodeValidationErr(d.validationErrs, n.ID) {
+		bdCol = bdCol.Mix(vis.color, glow)
 	}
 	pt.Stroke(cardR, bdCol, cardRad, bdW)
 

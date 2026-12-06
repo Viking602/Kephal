@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -2105,4 +2106,74 @@ func (s *desktop) renderDAGTrustConfirmDialog(c *ui.Context, p palette, zh bool)
 			})
 		})
 	})
+}
+
+// dagNodeRunning reports whether node id of the attached run is executing (the
+// states its card labels RUN).
+func dagNodeRunning(snap *app.DAGRunSnapshotResult, id string) bool {
+	ns, ok := dagNodeRunState(snap, id)
+	if !ok {
+		return false
+	}
+	switch tern.NodeExecState(strings.TrimSpace(ns.State)) {
+	case tern.NodeRunning, tern.NodeReady:
+		return true
+	}
+	return false
+}
+
+// dagRunGlowPeriod is one breath of a running node's ambient glow.
+const dagRunGlowPeriod = 2400 * time.Millisecond
+
+// dagRunGlowPulse is the ambient breath (0..1) of a running node's glow at now.
+func dagRunGlowPulse(now time.Time) float32 {
+	p := int64(dagRunGlowPeriod)
+	ph := float64(((now.UnixNano()%p)+p)%p) / float64(p)
+	return float32(0.5 - 0.5*math.Cos(2*math.Pi*ph))
+}
+
+// dagEdgeLive is the running highlight of an edge that fed a running node.
+type dagEdgeLive struct {
+	amount float32  // 0..1, follows the target's 200 ms glow fade
+	color  ui.Color // the running node's runner accent
+	flow   bool     // dashes flow toward the target (off under reduce motion)
+	phase  float32  // dash offset while flowing
+}
+
+// dagRouteLive returns the running highlight of route rt: lit when its target
+// node is running and its source last fired one of rt's ports (or finished
+// without reporting ports).
+func (s *desktop) dagRouteLive(pt *ui.Painter, p palette, rt dagEdgeRoute, nodeByID map[string]app.DAGNode) dagEdgeLive {
+	d := &s.workbench.dag
+	if len(rt.EdgeIdxs) == 0 || d.activeRun == nil {
+		return dagEdgeLive{}
+	}
+	to := d.workflow.Edges[rt.EdgeIdxs[0]].To
+	amount := d.runGlowAmount(to)
+	if amount <= 0.001 {
+		return dagEdgeLive{}
+	}
+	src, ok := dagNodeRunState(d.activeRun, rt.From)
+	if !ok {
+		return dagEdgeLive{}
+	}
+	fired := false
+	if ports := dagParseJSONStringList(src.LastPortsJSON); len(ports) > 0 {
+		for _, i := range rt.EdgeIdxs {
+			fired = fired || slices.Contains(ports, dagEdgeSourcePort(d.workflow.Edges[i]))
+		}
+	} else {
+		fired = tern.NodeExecState(strings.TrimSpace(src.State)) == tern.NodeDone
+	}
+	if !fired {
+		return dagEdgeLive{}
+	}
+	live := dagEdgeLive{amount: amount, color: resolveDAGKindVisual(nodeByID[to].Kind, p).color}
+	if d.runGlowPulse {
+		const speed, period = 22.0, 16.0 // DIPs per second, dash + gap
+		t := float64(pt.Now().UnixNano()%int64(time.Hour)) / float64(time.Second)
+		live.flow = true
+		live.phase = period - float32(math.Mod(t*speed, period))
+	}
+	return live
 }

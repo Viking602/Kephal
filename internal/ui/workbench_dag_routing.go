@@ -964,8 +964,9 @@ func distToPolySq(x, y float32, pts []dagPt) float32 {
 	return best
 }
 
-// paintDAGEdgeRoute draws one routed (possibly bundled) edge.
-func (s *desktop) paintDAGEdgeRoute(pt *ui.Painter, p palette, rt dagEdgeRoute, srcColor ui.Color, selected, hovered, invalid bool) {
+// paintDAGEdgeRoute draws one routed (possibly bundled) edge; live lights it up
+// while it feeds a running node.
+func (s *desktop) paintDAGEdgeRoute(pt *ui.Painter, p palette, rt dagEdgeRoute, srcColor ui.Color, selected, hovered, invalid bool, live dagEdgeLive) {
 	strokeCol := p.BorderStrong.Mix(srcColor, 0.55)
 	strokeW := float32(2.1)
 	switch {
@@ -987,6 +988,14 @@ func (s *desktop) paintDAGEdgeRoute(pt *ui.Painter, p palette, rt dagEdgeRoute, 
 			path = path.Dash(0, 6, 4)
 		}
 		pt.StrokePath(path, strokeW, strokeCol)
+		if live.amount > 0.001 {
+			pt.StrokePath(roundedPolyPath(pts).Cap(ui.RoundCap).Join(ui.RoundJoin), strokeW+4.5, live.color.Alpha(0.18*live.amount))
+			lit := roundedPolyPath(pts).Cap(ui.RoundCap).Join(ui.RoundJoin)
+			if live.flow {
+				lit = lit.Dash(live.phase, 8, 8)
+			}
+			pt.StrokePath(lit, strokeW+0.3, live.color.Alpha(0.92*live.amount))
+		}
 	}
 	for _, stub := range rt.Stubs {
 		stroke(stub)
@@ -1008,7 +1017,11 @@ func (s *desktop) paintDAGEdgeRoute(pt *ui.Painter, p palette, rt dagEdgeRoute, 
 			LineTo(baseX+tx*2.0, baseY+ty*2.0).
 			LineTo(baseX-perpX*arrowHalfW, baseY-perpY*arrowHalfW).
 			Close()
-		pt.FillPath(&arrow, strokeCol)
+		arrowCol := strokeCol
+		if live.amount > 0.001 {
+			arrowCol = strokeCol.Mix(live.color, live.amount)
+		}
+		pt.FillPath(&arrow, arrowCol)
 	}
 
 	if rt.Label == "" || rt.LabelR.W <= 0 {
