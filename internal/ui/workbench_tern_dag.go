@@ -1893,16 +1893,43 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 						} else {
 							for _, wf := range d.workflows {
 								w := wf
-								it := overlay.MenuItem{Key: w.ID, Label: w.Name, Icon: kubai.GitFork()}
+								delClicked := false
+								ic := kubai.GitFork()
 								if s.workbench.dagTemplate == w.ID {
-									it.Icon = kubai.Check()
+									ic = kubai.Check()
 								}
-								row := ui.ButtonBase(c.Key("dag-tpl-opt-" + w.ID))
-								renderLiquidMenuItem(c, row, it, p)
-								row.OnClick(func() {
+								row := ui.ButtonBase(c.Key("dag-tpl-opt-" + w.ID)).Label(w.Name).
+									FillWidth().Height(30).Padding(0, 6, 0, 10).Gap(8).Radius(radiusMenuRow).
+									AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(pr3Tr)
+								if row.Hovered() {
+									row.Background(p.SurfaceHover)
+								}
+								row.Children(func() {
+									ui.Icon(c, ic).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+									ui.Text(c, w.Name).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+									delTip := "Delete workflow"
+									if zh {
+										delTip = "删除工作流"
+									}
+									delBtn := ui.ButtonBase(c.Key("dag-tpl-del-" + w.ID)).Label(delTip).
+										Size(20, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+									delFg := p.TextSubtle.Alpha(0.55)
+									if delBtn.Hovered() {
+										delBtn.Background(p.DangerSurface)
+										delFg = p.Danger
+									}
+									delBtn.Children(func() {
+										ui.Icon(c, kubai.X()).FontSize(11).TextColor(delFg)
+									})
+									if delBtn.Clicked() {
+										delClicked = true
+										s.deleteDAGWorkflowByID(w.ID)
+									}
+								})
+								if row.Clicked() && !delClicked {
 									s.workbench.dagTplMenuOpen = false
 									s.loadDAGStudioTemplate(w.ID)
-								})
+								}
 							}
 						}
 						ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)

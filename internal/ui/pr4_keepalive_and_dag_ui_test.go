@@ -451,3 +451,62 @@ func TestPR3UIAnimations200msNoZeroFrameJumpAndZeroFPSRest(t *testing.T) {
 			d.dagSidebarSectionAnim.current, tt.FramePending())
 	}
 }
+
+func TestDAGNodeStudioEmptyAndRealDeletion(t *testing.T) {
+	s := freshDesktopForTest()
+	s.workbench.ternLoaded = true
+	s.setWorkbenchMode(workbenchDAG)
+	s.workbench.dagSubTab = 1 // Node Plugin Studio
+
+	tt := ui.NewTester(s.view, 1440, 880)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Frame()
+
+	d := &s.workbench.dag
+	if len(d.plugins) != 0 {
+		t.Fatalf("fresh install Node Plugin Studio must have 0 demo plugins, got %d", len(d.plugins))
+	}
+	if !tt.HasText("暂无节点插件") || !tt.HasText("新建节点插件") {
+		t.Fatalf("expected empty Node Plugin Studio guide card, texts=%v", tt.Texts())
+	}
+	if tt.HasText("人工终审与合入门禁") || tt.HasText("主管立项与契约冻结") {
+		t.Fatal("fresh install Node Plugin Studio must NOT pre-load demo node plugins")
+	}
+
+	// Create a new plugin, verify it appears, then click Delete (ns-del-btn) and verify it is truly removed to 0.
+	if err := tt.Click("新建节点插件"); err != nil {
+		t.Fatalf("click 新建节点插件: %v", err)
+	}
+	tt.Frame()
+	if len(d.plugins) != 1 || d.ns.loadedID == "" {
+		t.Fatalf("expected 1 plugin after creation, got len=%d loadedID=%q", len(d.plugins), d.ns.loadedID)
+	}
+	if err := tt.Click("Delete"); err != nil {
+		t.Fatalf("click Delete on node plugin: %v", err)
+	}
+	tt.Frame()
+	if len(d.plugins) != 0 || d.ns.loadedID != "" {
+		t.Fatalf("expected 0 plugins after deleting only plugin, got len=%d loadedID=%q", len(d.plugins), d.ns.loadedID)
+	}
+	if !tt.HasText("暂无节点插件") {
+		t.Fatalf("expected empty state restored after deleting last plugin, texts=%v", tt.Texts())
+	}
+
+	// Switch to Template Canvas: create blank workflow (1 node), delete the last node -> workflow cleared with 0 nodes and 0 validation errors.
+	s.workbench.dagSubTab = 0
+	s.createBlankDAGWorkflow()
+	tt.Frame()
+	if len(d.workflow.Nodes) != 1 {
+		t.Fatalf("expected 1 starter node in blank workflow, got %d", len(d.workflow.Nodes))
+	}
+	d.selectedNodeID = d.workflow.Nodes[0].ID
+	s.deleteSelectedDAGEntity()
+	tt.Frame()
+	if len(d.workflow.Nodes) != 0 || len(d.validationErrs) != 0 || d.workflow.ID != "" {
+		t.Fatalf("deleting last node should cleanly clear workflow with no validation error: id=%q nodes=%d verrs=%v",
+			d.workflow.ID, len(d.workflow.Nodes), d.validationErrs)
+	}
+}
+

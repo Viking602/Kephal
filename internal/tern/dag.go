@@ -283,7 +283,6 @@ func BlankDAGWorkflow(id, name string) DAGWorkflow {
 		Nodes: []DAGNode{
 			{
 				ID:       "n1",
-				PluginID: "supervisor-trigger",
 				X:        140,
 				Y:        190,
 				Title:    "开始触发",
@@ -395,13 +394,13 @@ func (m *Manager) DeleteWorkflow(id string) (DAGWorkflow, []WorkflowMeta) {
 	return DAGWorkflow{Nodes: []DAGNode{}, Edges: []DAGEdge{}}, []WorkflowMeta{}
 }
 
-// DeleteNodePlugin removes a custom node plugin (or resets a modified built-in plugin back to default).
+// DeleteNodePlugin removes a saved node plugin from disk and returns the remaining saved plugins.
 func (m *Manager) DeleteNodePlugin(id string) []NodePlugin {
 	clean := sanitizeWorkflowID(id)
 	if clean != "" && m.nodesDir() != "" {
 		_ = os.RemoveAll(filepath.Join(m.nodesDir(), clean))
 	}
-	return m.ListNodePlugins()
+	return m.ListSavedNodePlugins()
 }
 
 // LaunchDAGNode executes a single DAG node or plugin prototype inside a CLI terminal tab.

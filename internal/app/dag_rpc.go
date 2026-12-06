@@ -487,25 +487,26 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 			}
 		}
 		savedList := a.tern.ListSavedWorkflows()
+		savedNodes := a.tern.ListSavedNodePlugins()
 		tplID := strings.TrimSpace(p.TemplateID)
 		if tplID == "" {
 			if len(savedList) == 0 {
 				return DAGStudioState{
 					Workflow:  tern.DAGWorkflow{Nodes: []tern.DAGNode{}, Edges: []tern.DAGEdge{}},
 					Workflows: []tern.WorkflowMeta{},
-					Nodes:     a.tern.ListNodePlugins(),
+					Nodes:     savedNodes,
 				}, nil
 			}
 			return DAGStudioState{
 				Workflow:  a.tern.LoadWorkflow(savedList[0].ID),
 				Workflows: savedList,
-				Nodes:     a.tern.ListNodePlugins(),
+				Nodes:     savedNodes,
 			}, nil
 		}
 		return DAGStudioState{
 			Workflow:  a.tern.LoadWorkflow(tplID),
 			Workflows: savedList,
-			Nodes:     a.tern.ListNodePlugins(),
+			Nodes:     savedNodes,
 		}, nil
 
 	case "dag.workflow.save":
@@ -531,7 +532,7 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 		return DAGStudioState{
 			Workflow:  saved,
 			Workflows: a.tern.ListSavedWorkflows(),
-			Nodes:     a.tern.ListNodePlugins(),
+			Nodes:     a.tern.ListSavedNodePlugins(),
 		}, nil
 
 	case "dag.workflow.delete":
@@ -543,7 +544,7 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 		return DAGStudioState{
 			Workflow:  wf,
 			Workflows: list,
-			Nodes:     a.tern.ListNodePlugins(),
+			Nodes:     a.tern.ListSavedNodePlugins(),
 		}, nil
 
 	case "dag.plugin.save":
@@ -557,7 +558,7 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 		}
 		return DAGPluginSaveResult{
 			Node:  saved,
-			Nodes: a.tern.ListNodePlugins(),
+			Nodes: a.tern.ListSavedNodePlugins(),
 		}, nil
 
 	case "dag.plugin.delete":

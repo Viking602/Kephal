@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/lobehub/lobe-mygo/pkg/action"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"kephal/internal/app"
@@ -29,6 +30,7 @@ type dagNodeStudioState struct {
 	msg          string
 	msgErr       bool
 	saving       bool
+	emptyAnim    presenceAnim
 }
 
 func (s *desktop) loadPluginIntoNodeStudio(np app.DAGNodePlugin) {
@@ -124,32 +126,74 @@ func splitCommaTrimmed(raw string) []string {
 	return out
 }
 
-func (s *desktop) createNewNodePlugin() {
+func (s *desktop) createNewNodePluginKind(kind string) {
 	d := &s.workbench.dag
-	id := fmt.Sprintf("custom-node-%d", time.Now().Unix()%10000)
-	name := "新建自定义节点"
-	desc := "人类自定义脚本或 Agent 节点插件"
-	if !s.isZH() {
-		name = "New Custom Node"
-		desc = "Custom deterministic script or Agent node plugin"
-	}
-	blank := app.DAGNodePlugin{
-		ID:          id,
-		Name:        name,
-		Version:     "0.1.0",
-		Category:    "exec",
-		Description: desc,
-		Inputs:      []string{"main"},
-		Outputs:     []string{"passed", "failed"},
-		Properties:  []app.DAGNodeProperty{{Name: "timeout_sec", Type: "number", Label: "超时秒数", Default: "60"}},
-		Sandbox:     app.DAGNodeSandbox{Mode: "host", Mounts: []app.DAGNodeMount{{Path: ".", Access: "rw"}}},
-		Runner:      app.DAGNodeRunner{Kind: "exec", Runtime: "shell", Command: []string{"sh", "entrypoint.sh"}},
-		ScriptName:  "entrypoint.sh",
-		ScriptBody:  "#!/usr/bin/env sh\nset -eu\necho \"Running custom node plugin...\"\n",
-		Builtin:     false,
+	ts := time.Now().Unix() % 10000
+	var blank app.DAGNodePlugin
+	zh := s.isZH()
+	switch kind {
+	case "agent":
+		name, desc := "New Agent Node", "Custom AI Agent node plugin"
+		if zh {
+			name, desc = "新建 AI Agent 节点", "自定义 AI Agent 协作节点插件"
+		}
+		blank = app.DAGNodePlugin{
+			ID:          fmt.Sprintf("agent-node-%d", ts),
+			Name:        name,
+			Version:     "0.1.0",
+			Category:    "agent",
+			Description: desc,
+			Inputs:      []string{"main"},
+			Outputs:     []string{"done", "failed"},
+			Sandbox:     app.DAGNodeSandbox{Mode: "worktree", Mounts: []app.DAGNodeMount{{Path: ".", Access: "rw"}}},
+			Runner:      app.DAGNodeRunner{Kind: "agent", Runtime: "claude"},
+			ScriptName:  "prompt.md",
+			ScriptBody:  "在此编写该 Agent 节点的执行指令与验收标准。\n",
+		}
+	case "human":
+		name, desc := "New Human Gate", "Suspend workflow until human approval"
+		if zh {
+			name, desc = "新建人工审批门禁", "汇总上游结果并挂起等待人工确认放行"
+		}
+		blank = app.DAGNodePlugin{
+			ID:          fmt.Sprintf("human-gate-%d", ts),
+			Name:        name,
+			Version:     "0.1.0",
+			Category:    "gate",
+			Description: desc,
+			Inputs:      []string{"main"},
+			Outputs:     []string{"approved", "rejected"},
+			Sandbox:     app.DAGNodeSandbox{Mode: "readonly", Mounts: []app.DAGNodeMount{{Path: ".", Access: "ro"}}},
+			Runner:      app.DAGNodeRunner{Kind: "human", Runtime: "human"},
+			ScriptName:  "prompt.md",
+			ScriptBody:  "请核对上游产物与审查结果，确认是否放行。\n",
+		}
+	default:
+		name, desc := "New Custom Node", "Custom deterministic script or Agent node plugin"
+		if zh {
+			name, desc = "新建自定义节点", "人类自定义脚本或 Agent 节点插件"
+		}
+		blank = app.DAGNodePlugin{
+			ID:          fmt.Sprintf("custom-node-%d", ts),
+			Name:        name,
+			Version:     "0.1.0",
+			Category:    "exec",
+			Description: desc,
+			Inputs:      []string{"main"},
+			Outputs:     []string{"passed", "failed"},
+			Properties:  []app.DAGNodeProperty{{Name: "timeout_sec", Type: "number", Label: "超时秒数", Default: "60"}},
+			Sandbox:     app.DAGNodeSandbox{Mode: "host", Mounts: []app.DAGNodeMount{{Path: ".", Access: "rw"}}},
+			Runner:      app.DAGNodeRunner{Kind: "exec", Runtime: "shell", Command: []string{"sh", "entrypoint.sh"}},
+			ScriptName:  "entrypoint.sh",
+			ScriptBody:  "#!/usr/bin/env sh\nset -eu\necho \"Running custom node plugin...\"\n",
+		}
 	}
 	d.plugins = append(d.plugins, blank)
 	s.loadPluginIntoNodeStudio(blank)
+}
+
+func (s *desktop) createNewNodePlugin() {
+	s.createNewNodePluginKind("exec")
 }
 
 func (s *desktop) saveCurrentNodePlugin() {
@@ -196,9 +240,7 @@ func (s *desktop) saveCurrentNodePlugin() {
 			ns.msgErr = true
 			return
 		}
-		if len(out.Nodes) > 0 {
-			d.plugins = out.Nodes
-		}
+		d.plugins = out.Nodes
 		if out.Node.ID != "" {
 			s.loadPluginIntoNodeStudio(out.Node)
 			ns.msg = fmt.Sprintf("✓ nodes/%s/node.json", out.Node.ID)
@@ -208,26 +250,48 @@ func (s *desktop) saveCurrentNodePlugin() {
 	})
 }
 
-func (s *desktop) deleteCurrentNodePlugin() {
+func (s *desktop) clearNodeStudioEditor() {
+	ns := &s.workbench.dag.ns
+	ns.activePluginID = ""
+	ns.loadedID = ""
+	ns.editing = app.DAGNodePlugin{}
+	ns.inputsDraft = ""
+	ns.outputsDraft = ""
+	ns.cmdDraft = ""
+	ns.codeEditor = nil
+	ns.editorLang = ""
+	ns.msg = ""
+	ns.msgErr = false
+}
+
+func (s *desktop) deleteNodePluginByID(delID string) {
 	d := &s.workbench.dag
 	ns := &d.ns
-	delID := ns.editing.ID
+	delID = strings.TrimSpace(delID)
 	if delID == "" {
 		return
 	}
-	if s.writes == nil || !s.connected {
-		kept := make([]app.DAGNodePlugin, 0, len(d.plugins))
-		for _, np := range d.plugins {
-			if np.ID != delID || np.Builtin {
-				kept = append(kept, np)
-			}
+	// Optimistically remove immediately from UI state so deletion never looks stuck or fake.
+	kept := make([]app.DAGNodePlugin, 0, len(d.plugins))
+	for _, np := range d.plugins {
+		if np.ID != delID {
+			kept = append(kept, np)
 		}
-		d.plugins = kept
+	}
+	d.plugins = kept
+	if ns.loadedID == delID || ns.editing.ID == delID || len(d.plugins) == 0 {
 		if len(d.plugins) > 0 {
 			s.loadPluginIntoNodeStudio(d.plugins[0])
+		} else {
+			s.clearNodeStudioEditor()
 		}
-		ns.msg = "已删除 / 重置"
-		ns.msgErr = false
+	}
+	if s.writes == nil || !s.connected {
+		if s.isZH() {
+			s.pushSaveToast("已删除节点插件")
+		} else {
+			s.pushSaveToast("Node plugin deleted")
+		}
 		return
 	}
 	var out app.DAGPluginSaveResult
@@ -235,15 +299,34 @@ func (s *desktop) deleteCurrentNodePlugin() {
 		if err == nil {
 			d.plugins = out.Nodes
 			if len(d.plugins) > 0 {
-				s.loadPluginIntoNodeStudio(d.plugins[0])
+				stillLoaded := false
+				for _, np := range d.plugins {
+					if np.ID == ns.loadedID {
+						stillLoaded = true
+						break
+					}
+				}
+				if !stillLoaded {
+					s.loadPluginIntoNodeStudio(d.plugins[0])
+				}
+			} else {
+				s.clearNodeStudioEditor()
 			}
 			if s.isZH() {
-				s.pushSaveToast("已删除 / 重置节点插件")
+				s.pushSaveToast("已删除节点插件")
 			} else {
-				s.pushSaveToast("Node plugin deleted / reset")
+				s.pushSaveToast("Node plugin deleted")
 			}
 		}
 	})
+}
+
+func (s *desktop) deleteCurrentNodePlugin() {
+	delID := strings.TrimSpace(s.workbench.dag.ns.editing.ID)
+	if delID == "" {
+		delID = strings.TrimSpace(s.workbench.dag.ns.loadedID)
+	}
+	s.deleteNodePluginByID(delID)
 }
 
 func (s *desktop) testCurrentNodePlugin() {
@@ -274,8 +357,10 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 	d := &s.workbench.dag
 	ns := &d.ns
 	zh := s.isZH()
+	reduceMotion := s.reduceMotion(c)
+	pr3Tr := pr3ElementTransition(p, reduceMotion)
 
-	// Ensure a plugin is loaded into the form.
+	// Ensure a plugin is loaded into the form when plugins exist.
 	if len(d.plugins) > 0 {
 		targetID := ns.activePluginID
 		if targetID == "" {
@@ -294,9 +379,11 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 			}
 			s.loadPluginIntoNodeStudio(*chosen)
 		}
+	} else if ns.loadedID != "" {
+		s.clearNodeStudioEditor()
 	}
 
-	if !c.FocusTakesText() && c.Shortcut(ui.Cmd, ui.KeyS) {
+	if !c.FocusTakesText() && len(d.plugins) > 0 && c.Shortcut(ui.Cmd, ui.KeyS) {
 		s.saveCurrentNodePlugin()
 	}
 
@@ -339,6 +426,13 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 			q := strings.ToLower(strings.TrimSpace(ns.search))
 			ui.Scroll(c.Key("ns-list-scroll")).Grow(1).MinHeight(0).FillWidth().Padding(4, scrollbarCompactGutter, 10, 8).Children(func() {
 				ui.Column(c).FillWidth().Gap(3).Children(func() {
+					if len(d.plugins) == 0 {
+						emptyTxt := "No node plugins yet. Click + New to create one."
+						if zh {
+							emptyTxt = "暂无节点插件，点击上方「+ 新建」创建。"
+						}
+						ui.Text(c, emptyTxt).FontSize(11).LineHeight(1.45).TextColor(p.TextSubtle).Padding(12, 8)
+					}
 					for _, plug := range d.plugins {
 						np := plug
 						if q != "" && !strings.Contains(strings.ToLower(np.Name), q) &&
@@ -348,8 +442,9 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 						}
 						active := np.ID == ns.loadedID
 						vis := resolveDAGKindVisual(np.Category, p)
+						delClicked := false
 						item := ui.ButtonBase(c.Key("ns-item-" + np.ID)).Label(np.Name).
-							FillWidth().Padding(8, 9).Gap(5).Radius(9).Column().AlignItems(ui.Start).Cursor(ui.CursorPointer)
+							FillWidth().Padding(8, 9).Gap(5).Radius(9).Column().AlignItems(ui.Start).Cursor(ui.CursorPointer).Transition(pr3Tr)
 						if active {
 							item.Background(p.SurfaceRaised).Border(1, p.Accent.Alpha(0.55))
 						} else if item.Hovered() {
@@ -357,6 +452,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 						} else {
 							item.Background(ui.Transparent).Border(1, ui.Transparent)
 						}
+						itemHov := item.Hovered()
 						item.Children(func() {
 							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 								ui.Box(c).Size(19, 19).Radius(5).Center().Shrink(0).Background(vis.color.Alpha(0.16)).Children(func() {
@@ -370,23 +466,116 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 								ui.Row(c).Height(16).Padding(0, 5).Radius(4.5).Center().Shrink(0).Background(vis.color.Alpha(0.14)).Children(func() {
 									ui.Text(c, rk).Font(p.CodeFont).FontSize(9.5).FontWeight(620).TextColor(vis.color).SingleLine()
 								})
+								delTip := "Delete node plugin"
+								if zh {
+									delTip = "删除节点插件"
+								}
+								delRowBtn := ui.ButtonBase(c.Key("ns-item-del-" + np.ID)).Label(delTip).
+									Size(18, 18).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+								delFg := p.TextSubtle.Alpha(0.50)
+								if itemHov || active {
+									delFg = p.TextSubtle
+								}
+								if delRowBtn.Hovered() {
+									delRowBtn.Background(p.DangerSurface)
+									delFg = p.Danger
+								}
+								delRowBtn.Children(func() {
+									ui.Icon(c, kubai.X()).FontSize(10.5).TextColor(delFg)
+								})
+								if delRowBtn.Clicked() {
+									delClicked = true
+									s.deleteNodePluginByID(np.ID)
+								}
 							})
 							pathTag := "nodes/" + np.ID + "/node.json"
-							if !np.Builtin {
-								if zh {
-									pathTag += " · 自定义"
-								} else {
-									pathTag += " · custom"
-								}
-							}
 							ui.Text(c, pathTag).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-						}).OnClick(func() {
-							s.loadPluginIntoNodeStudio(np)
 						})
+						if item.Clicked() && !delClicked {
+							s.loadPluginIntoNodeStudio(np)
+						}
+						delMenuLbl := "Delete Node Plugin"
+						if zh {
+							delMenuLbl = "删除此节点插件"
+						}
+						if liquidContextMenu(c, item, func() []overlay.MenuItem {
+							return []overlay.MenuItem{{Key: "delete", Label: delMenuLbl, Icon: kubai.Trash2(), Danger: true}}
+						}, p, s.themeWave.active) == "delete" {
+							s.deleteNodePluginByID(np.ID)
+						}
 					}
 				})
 			})
 		})
+
+		// Empty Node Plugin Studio state when user has 0 saved node plugins.
+		emptyProg, emptyVis := ns.emptyAnim.eval(
+			c,
+			len(d.plugins) == 0,
+			pr3MotionDur,
+			reduceMotion,
+			s.themeWave.active || p.Transition.Duration < 0,
+		)
+		if len(d.plugins) == 0 {
+			if emptyVis {
+				ui.Box(c.Key("ns-empty-host")).Grow(1).Fill().MinWidth(0).MinHeight(0).Center().Children(func() {
+					card := ui.Column(c.Key("ns-empty-card")).Width(420).Padding(22, 24).Gap(14).Radius(16).
+						AlignItems(ui.Center).
+						Background(p.PanelOpaque).Border(1, p.Border).Shadow(0, 14, 34, 0, p.Shadow.Alpha(0.20))
+					if emptyProg < 0.999 {
+						sc := 0.96 + 0.04*emptyProg
+						card.Translate(0, (1-emptyProg)*12).Scale(sc, sc).Opacity(emptyProg)
+					}
+					card.Children(func() {
+						ui.Box(c).Size(44, 44).Radius(12).Center().
+							Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.30)).Children(func() {
+							ui.Icon(c, kubai.Blocks()).FontSize(20).TextColor(p.Accent)
+						})
+						title := "No Node Plugins Yet"
+						sub := "Create your own reusable Agent, Shell, or Human Gate node plugins. All saved plugins live under nodes/<id>/node.json and can be deleted anytime."
+						ctaLbl := "Create Node Plugin"
+						if zh {
+							title = "暂无节点插件"
+							sub = "创建属于你的可复用 Agent、Shell 脚本或人工审批节点插件。所有节点均保存在本地目录，随时可编辑与删除。"
+							ctaLbl = "新建节点插件"
+						}
+						ui.Column(c).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, title).FontSize(15).FontWeight(650).TextColor(p.Text).SingleLine()
+							ui.Text(c, sub).FontSize(12).LineHeight(1.5).TextColor(p.TextMuted).TextAlign(ui.Center)
+						})
+						lobeBtn(c, p, "ns-empty-new-btn", ctaLbl, btnOpts{
+							Variant: action.Primary,
+							Size:    ltheme.Small,
+							Icon:    kubai.Plus(),
+						}).OnClick(s.createNewNodePlugin)
+
+						ui.Row(c).FillWidth().Wrap().Gap(6).Justify(ui.Center).Children(func() {
+							for _, k := range []struct{ id, zh, en string }{
+								{"agent", "+ AI Agent 节点", "+ Agent Node"},
+								{"exec", "+ Shell 脚本节点", "+ Shell Script"},
+								{"human", "+ 人工审批门禁", "+ Human Gate"},
+							} {
+								item := k
+								lbl := item.en
+								if zh {
+									lbl = item.zh
+								}
+								btn := ui.ButtonBase(c.Key("ns-empty-quick-"+item.id)).Label(lbl).
+									Height(26).Padding(0, 10).Radius(7).Center().
+									Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(pr3Tr)
+								if btn.Hovered() {
+									btn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.45))
+								}
+								btn.Children(func() {
+									ui.Text(c, lbl).FontSize(11).FontWeight(560).TextColor(p.Text).SingleLine()
+								}).OnClick(func() { s.createNewNodePluginKind(item.id) })
+							}
+						})
+					})
+				})
+			}
+			return
+		}
 
 		// ── Pane 2 (Flexible Center): Declarative Schema & Form Designer ──
 		ui.Column(c.Key("ns-form-pane")).Grow(1).Basis(0).MinWidth(320).FillHeight().MinHeight(0).
@@ -846,7 +1035,10 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 				}).OnClick(s.saveCurrentNodePlugin)
 
 				delBtn := ui.ButtonBase(c.Key("ns-del-btn")).Label("Delete").Size(26, 26).Radius(7).Center().Shrink(0).
-					Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.3)).Cursor(ui.CursorPointer)
+					Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.3)).Cursor(ui.CursorPointer).Transition(pr3Tr)
+				if delBtn.Hovered() {
+					delBtn.Background(p.Danger.Alpha(0.24))
+				}
 				delBtn.Children(func() { ui.Icon(c, kubai.Trash2()).FontSize(12).TextColor(p.Danger) }).
 					OnClick(s.deleteCurrentNodePlugin)
 			})

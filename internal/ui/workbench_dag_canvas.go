@@ -397,9 +397,6 @@ func (s *desktop) ensureDAGStudioDefaults() {
 		d.selectedEdgeIdx = -1
 		d.hoveredEdgeIdx = -1
 	}
-	if len(d.plugins) == 0 {
-		d.plugins = tern.BuiltinNodePlugins()
-	}
 }
 
 func (s *desktop) loadDAGStudioTemplate(templateID string) {
@@ -462,9 +459,7 @@ func (s *desktop) loadDAGStudioTemplate(templateID string) {
 			}
 			d.workflows = out.Workflows
 			s.workbench.ternStatus.Workflows = out.Workflows
-			if len(out.Nodes) > 0 {
-				d.plugins = out.Nodes
-			}
+			d.plugins = out.Nodes
 			d.dirty = false
 			d.needsFit = true
 		}
@@ -585,51 +580,68 @@ func (s *desktop) duplicateDAGWorkflow() {
 	s.saveDAGWorkflow(true)
 }
 
-func (s *desktop) deleteOrResetDAGWorkflow() {
+func (s *desktop) deleteDAGWorkflowByID(delID string) {
 	d := &s.workbench.dag
-	delID := d.workflow.ID
-	if delID == "" {
-		return
-	}
+	delID = strings.TrimSpace(delID)
 	d.selectedNodeID = ""
 	d.selectedEdgeIdx = -1
+	d.validationErrs = nil
+	d.cyclePromptEdgeIdx = -1
+	if delID == "" {
+		d.workflow = app.DAGWorkflow{Nodes: []app.DAGNode{}, Edges: []app.DAGEdge{}}
+		d.loadedTemplateID = ""
+		s.workbench.dagTemplate = ""
+		d.dirty = false
+		return
+	}
+	// Optimistically remove from saved workflows immediately.
+	kept := make([]app.DAGWorkflowMeta, 0, len(d.workflows))
+	for _, m := range d.workflows {
+		if m.ID != delID {
+			kept = append(kept, m)
+		}
+	}
+	d.workflows = kept
+	s.workbench.ternStatus.Workflows = kept
+	if d.workflow.ID == delID {
+		d.workflow = app.DAGWorkflow{Nodes: []app.DAGNode{}, Edges: []app.DAGEdge{}}
+		d.loadedTemplateID = ""
+		s.workbench.dagTemplate = ""
+		d.dirty = false
+	}
 	if s.writes == nil || !s.connected {
-		kept := make([]app.DAGWorkflowMeta, 0, len(d.workflows))
-		for _, m := range d.workflows {
-			if m.ID != delID {
-				kept = append(kept, m)
-			}
-		}
-		d.workflows = kept
-		if wf, ok := tern.BuiltinDAGWorkflow(delID); ok {
-			d.workflow = wf
-		} else {
-			d.workflow = app.DAGWorkflow{
-				Nodes: []app.DAGNode{},
-				Edges: []app.DAGEdge{},
-			}
-		}
-		d.loadedTemplateID = d.workflow.ID
-		s.workbench.dagTemplate = d.workflow.ID
 		d.needsFit = true
+		if s.isZH() {
+			s.pushSaveToast("已删除工作流")
+		} else {
+			s.pushSaveToast("Workflow deleted")
+		}
 		return
 	}
 	var out app.DAGStudioState
 	s.call("dag.workflow.delete", app.DAGDeleteParams{ID: delID}, &out, func(err error) {
 		if err == nil {
-			d.workflow = out.Workflow
-			d.loadedTemplateID = out.Workflow.ID
-			s.workbench.dagTemplate = out.Workflow.ID
 			d.workflows = out.Workflows
 			s.workbench.ternStatus.Workflows = out.Workflows
+			if d.workflow.ID == "" || d.workflow.ID == delID {
+				d.workflow = out.Workflow
+				d.loadedTemplateID = out.Workflow.ID
+				s.workbench.dagTemplate = out.Workflow.ID
+			}
+			d.dirty = false
 			d.needsFit = true
 			if s.isZH() {
-				s.pushSaveToast("已删除 / 重置模板")
+				s.pushSaveToast("已删除工作流")
 			} else {
-				s.pushSaveToast("Template deleted / reset")
+				s.pushSaveToast("Workflow deleted")
 			}
 		}
 	})
+}
+
+func (s *desktop) deleteOrResetDAGWorkflow() {
+	d := &s.workbench.dag
+	s.deleteDAGWorkflowByID(d.workflow.ID)
 }
 
 func (s *desktop) addDAGNodeFromPlugin(np app.DAGNodePlugin) {
@@ -734,6 +746,14 @@ func (s *desktop) deleteSelectedDAGEntity() {
 		d.workflow.Nodes = keptNodes
 		d.workflow.Edges = keptEdges
 		d.selectedNodeID = ""
+		if len(keptNodes) == 0 {
+			d.validationErrs = nil
+			d.cyclePromptEdgeIdx = -1
+			if d.workflow.ID != "" {
+				s.deleteDAGWorkflowByID(d.workflow.ID)
+			}
+			return
+		}
 		d.dirty = true
 		s.saveDAGWorkflow(false)
 		return
@@ -1476,42 +1496,89 @@ func (s *desktop) renderDAGFloatingTopToolbar(c *ui.Context, p palette, zh, redu
 		})
 		liquidPopover(c, "dag-add-node-pop", addBtn, &d.addMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
 			ui.Column(c).Width(300).Gap(3).Children(func() {
-				hdr := "Node Plugin Library"
+				baseHdr := "Basic Nodes"
 				if zh {
-					hdr = "从节点插件库添加"
+					baseHdr = "基础节点"
 				}
-				ui.Text(c, hdr).FontSize(11).FontWeight(620).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
-				ui.Scroll(c.Key("dag-add-node-scroll")).MaxHeight(320).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).Children(func() {
-					ui.Column(c).FillWidth().Gap(2).Children(func() {
-						for _, plug := range d.plugins {
-							np := plug
-							vis := resolveDAGKindVisual(np.Category, p)
-							row := ui.ButtonBase(c.Key("dag-pal-" + np.ID)).Label(np.Name).
-								FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
-								Cursor(ui.CursorPointer)
-							if row.Hovered() {
-								row.Background(p.SurfaceHover)
-							}
-							row.Children(func() {
-								ui.Box(c).Size(24, 24).Radius(6.5).Center().Shrink(0).
-									Background(vis.color.Alpha(0.14)).Border(1, vis.color.Alpha(0.32)).Children(func() {
-									ui.Icon(c, vis.icon).FontSize(12.5).TextColor(vis.color)
+				ui.Text(c, baseHdr).FontSize(11).FontWeight(620).TextColor(p.TextSubtle).Padding(2, 8, 2, 8)
+				primitives := []app.DAGNodePlugin{
+					{
+						Name:        func() string { if zh { return "AI Agent 节点" }; return "AI Agent Node" }(),
+						Category:    "agent",
+						Description: func() string { if zh { return "空白协作 Agent 节点" }; return "Blank collaborative AI Agent node" }(),
+						Outputs:     []string{"done", "failed"},
+						Sandbox:     app.DAGNodeSandbox{Mode: "worktree", Mounts: []app.DAGNodeMount{{Path: ".", Access: "rw"}}},
+						Runner:      app.DAGNodeRunner{Kind: "agent", Runtime: "claude"},
+					},
+					{
+						Name:        func() string { if zh { return "Shell 脚本节点" }; return "Shell Script Node" }(),
+						Category:    "exec",
+						Description: func() string { if zh { return "确定性命令 / 构建测试节点" }; return "Deterministic shell command node" }(),
+						Outputs:     []string{"passed", "failed"},
+						Sandbox:     app.DAGNodeSandbox{Mode: "host", Mounts: []app.DAGNodeMount{{Path: ".", Access: "rw"}}},
+						Runner:      app.DAGNodeRunner{Kind: "exec", Runtime: "shell"},
+					},
+					{
+						Name:        func() string { if zh { return "人工审批门禁" }; return "Human Approval Gate" }(),
+						Category:    "gate",
+						Description: func() string { if zh { return "挂起等待人工确认放行" }; return "Pause workflow for human decision" }(),
+						Outputs:     []string{"approved", "rejected"},
+						Sandbox:     app.DAGNodeSandbox{Mode: "readonly", Mounts: []app.DAGNodeMount{{Path: ".", Access: "ro"}}},
+						Runner:      app.DAGNodeRunner{Kind: "human", Runtime: "human"},
+					},
+					{
+						Name:        func() string { if zh { return "Mu 门禁路由" }; return "Mu Gate Router" }(),
+						Category:    "judge",
+						Description: func() string { if zh { return "根据上游证据执行分支路由" }; return "Route downstream branches from evidence" }(),
+						Outputs:     []string{"accepted", "retry", "human"},
+						Sandbox:     app.DAGNodeSandbox{Mode: "blackboard"},
+						Runner:      app.DAGNodeRunner{Kind: "jev", Runtime: "mude-1.0"},
+					},
+				}
+				renderPalItem := func(key string, np app.DAGNodePlugin) {
+					vis := resolveDAGKindVisual(np.Category, p)
+					row := ui.ButtonBase(c.Key(key)).Label(np.Name).
+						FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
+						Cursor(ui.CursorPointer).Transition(pr3ElementTransition(p, reduceMotion))
+					if row.Hovered() {
+						row.Background(p.SurfaceHover)
+					}
+					row.Children(func() {
+						ui.Box(c).Size(24, 24).Radius(6.5).Center().Shrink(0).
+							Background(vis.color.Alpha(0.14)).Border(1, vis.color.Alpha(0.32)).Children(func() {
+							ui.Icon(c, vis.icon).FontSize(12.5).TextColor(vis.color)
+						})
+						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+							ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, np.Name).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+								ui.Row(c).Height(16).Padding(0, 5).Radius(4.5).Center().Shrink(0).
+									Background(vis.color.Alpha(0.14)).Children(func() {
+									ui.Text(c, vis.label).FontSize(9.5).FontWeight(640).TextColor(vis.color).SingleLine()
 								})
-								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-									ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
-										ui.Text(c, np.Name).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-										ui.Row(c).Height(16).Padding(0, 5).Radius(4.5).Center().Shrink(0).
-											Background(vis.color.Alpha(0.14)).Children(func() {
-											ui.Text(c, vis.label).FontSize(9.5).FontWeight(640).TextColor(vis.color).SingleLine()
-										})
-									})
-									if np.Description != "" {
-										ui.Text(c, np.Description).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-									}
-								})
-							}).OnClick(func() {
-								s.addDAGNodeFromPlugin(np)
 							})
+							if np.Description != "" {
+								ui.Text(c, np.Description).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+							}
+						})
+					}).OnClick(func() {
+						s.addDAGNodeFromPlugin(np)
+					})
+				}
+				ui.Scroll(c.Key("dag-add-node-scroll")).MaxHeight(340).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).Children(func() {
+					ui.Column(c).FillWidth().Gap(2).Children(func() {
+						for idx, prim := range primitives {
+							renderPalItem(fmt.Sprintf("dag-pal-prim-%d", idx), prim)
+						}
+						if len(d.plugins) > 0 {
+							ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+							hdr := "Saved Node Plugins"
+							if zh {
+								hdr = "已保存节点插件"
+							}
+							ui.Text(c, hdr).FontSize(10.5).FontWeight(620).TextColor(p.TextSubtle).Padding(2, 8, 2, 8)
+							for _, plug := range d.plugins {
+								renderPalItem("dag-pal-"+plug.ID, plug)
+							}
 						}
 					})
 				})
@@ -1543,12 +1610,12 @@ func (s *desktop) renderDAGFloatingTopToolbar(c *ui.Context, p palette, zh, redu
 		s.ghGhostIconBtn(c, p, "dag-auto-layout", layoutLbl, kubai.WandSparkles(), false, false).
 			OnClick(s.autoLayoutDAGWorkflow)
 
-		// Duplicate / Reset / Delete actions
-		dupLbl := "Duplicate template"
-		delLbl := "Reset / Delete template"
+		// Duplicate / Delete actions
+		dupLbl := "Duplicate workflow"
+		delLbl := "Delete current workflow"
 		if zh {
 			dupLbl = "另存为副本"
-			delLbl = "重置 / 删除当前模板"
+			delLbl = "删除当前工作流"
 		}
 		s.ghGhostIconBtn(c, p, "dag-dup-tpl", dupLbl, kubai.Copy(), false, false).
 			OnClick(s.duplicateDAGWorkflow)

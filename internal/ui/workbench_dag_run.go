@@ -736,6 +736,33 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 						hdr = "最近 DAG 运行"
 					}
 					ui.Text(c, hdr).FontSize(11).FontWeight(630).TextColor(p.TextSubtle).Grow(1)
+					hasFinished := false
+					for _, r := range d.runs {
+						if !isDAGRunActiveState(r.State) {
+							hasFinished = true
+							break
+						}
+					}
+					if hasFinished {
+						clrFinLbl := "Clear Finished"
+						if zh {
+							clrFinLbl = "清除已结束"
+						}
+						clrFinBtn := ui.ButtonBase(c.Key("dag-runs-clear-finished")).Label(clrFinLbl).
+							Height(24).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).
+							Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(pr3Tr)
+						if clrFinBtn.Hovered() {
+							clrFinBtn.Background(p.DangerSurface).BorderColor(p.Danger.Alpha(0.35))
+						}
+						clrFinBtn.Children(func() {
+							fg := p.TextMuted
+							if clrFinBtn.Hovered() {
+								fg = p.Danger
+							}
+							ui.Icon(c, kubai.Trash2()).FontSize(10.5).TextColor(fg).Shrink(0)
+							ui.Text(c, clrFinLbl).FontSize(10.5).FontWeight(560).TextColor(fg).SingleLine()
+						}).OnClick(s.clearFinishedSidebarDAGRuns)
+					}
 					startLbl := "Run Now"
 					if zh {
 						startLbl = "后台运行"
@@ -787,6 +814,7 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 								r := rec
 								col := dagRunStateColor(r.State, p)
 								selected := d.activeRunID == r.ID
+								delClicked := false
 								row := ui.ButtonBase(c.Key("dag-run-item-" + r.ID)).Label(r.ID).
 									FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(pr3Tr)
 								if selected {
@@ -811,10 +839,29 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 										}
 										ui.Text(c, sub).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 									})
-								}).OnClick(func() {
+									delTip := "Delete run"
+									if zh {
+										delTip = "删除此运行记录"
+									}
+									delBtn := ui.ButtonBase(c.Key("dag-run-del-" + r.ID)).Label(delTip).
+										Size(20, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+									delFg := p.TextSubtle.Alpha(0.55)
+									if delBtn.Hovered() {
+										delBtn.Background(p.DangerSurface)
+										delFg = p.Danger
+									}
+									delBtn.Children(func() {
+										ui.Icon(c, kubai.X()).FontSize(10.5).TextColor(delFg)
+									})
+									if delBtn.Clicked() {
+										delClicked = true
+										s.closeSidebarDAGRun(r.ID)
+									}
+								})
+								if row.Clicked() && !delClicked {
 									d.runsMenuOpen = false
 									s.loadDAGRunSnapshot(r.ID, true)
-								})
+								}
 							}
 						})
 					})
@@ -1640,7 +1687,8 @@ func (s *desktop) renderDAGHumanGateCardBody(c *ui.Context, p palette, zh bool, 
 
 func (s *desktop) validateDAGWorkflowLocal() []tern.ValidationError {
 	d := &s.workbench.dag
-	rw, err := tern.ResolveWorkflow(d.workflow, d.plugins)
+	allPlugins := append(slices.Clone(tern.BuiltinNodePlugins()), d.plugins...)
+	rw, err := tern.ResolveWorkflow(d.workflow, allPlugins)
 	if err != nil {
 		return []tern.ValidationError{{Code: "resolve_error", Message: err.Error()}}
 	}

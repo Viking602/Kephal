@@ -43,17 +43,17 @@ func TestDAGStudioRPCsRoundTrip(t *testing.T) {
 		}
 	}
 
-	// 0. Fresh install with empty TemplateID returns an empty DAG canvas and zero saved workflows.
+	// 0. Fresh install with empty TemplateID returns an empty DAG canvas, zero saved workflows, and zero demo node plugins.
 	var emptySt DAGStudioState
 	call("dag.studio.get", DAGStudioParams{}, &emptySt)
-	if emptySt.Workflow.ID != "" || len(emptySt.Workflow.Nodes) != 0 || len(emptySt.Workflows) != 0 {
-		t.Fatalf("expected empty fresh-install DAG studio state, got wf=%+v workflows=%d", emptySt.Workflow, len(emptySt.Workflows))
+	if emptySt.Workflow.ID != "" || len(emptySt.Workflow.Nodes) != 0 || len(emptySt.Workflows) != 0 || len(emptySt.Nodes) != 0 {
+		t.Fatalf("expected empty fresh-install DAG studio state, got wf=%+v workflows=%d nodes=%d", emptySt.Workflow, len(emptySt.Workflows), len(emptySt.Nodes))
 	}
 
-	// 1. Explicit built-in preset lookup (pr_merge + builtin node plugins) still works on demand.
+	// 1. Explicit built-in preset lookup (pr_merge) still works on demand while saved node plugin catalog stays empty.
 	var st DAGStudioState
 	call("dag.studio.get", DAGStudioParams{TemplateID: "pr_merge"}, &st)
-	if st.Workflow.ID != "pr_merge" || len(st.Workflow.Nodes) < 4 || len(st.Nodes) < 5 {
+	if st.Workflow.ID != "pr_merge" || len(st.Workflow.Nodes) < 4 || len(st.Nodes) != 0 {
 		t.Fatalf("unexpected initial DAG studio state: wf=%+v nodes=%d", st.Workflow.ID, len(st.Nodes))
 	}
 
@@ -113,9 +113,7 @@ func TestDAGStudioRPCsRoundTrip(t *testing.T) {
 		t.Fatalf("expected saved perf-probe plugin in list, got %d nodes", len(plugRes.Nodes))
 	}
 	call("dag.plugin.delete", DAGDeleteParams{ID: "perf-probe"}, &plugRes)
-	for _, n := range plugRes.Nodes {
-		if n.ID == "perf-probe" {
-			t.Fatal("expected perf-probe plugin deleted")
-		}
+	if len(plugRes.Nodes) != 0 {
+		t.Fatalf("expected 0 node plugins after deleting last custom plugin, got %+v", plugRes.Nodes)
 	}
 }

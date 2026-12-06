@@ -221,24 +221,18 @@ func builtinNodePlugins() []NodePlugin {
 	}
 }
 
-// ListNodePlugins returns built-in Node Plugins merged with human-authored plugins in `<dataDir>/nodes/*/node.json`.
-func (m *Manager) ListNodePlugins() []NodePlugin {
-	base := builtinNodePlugins()
-	byID := make(map[string]int, len(base))
-	for i, n := range base {
-		byID[n.ID] = i
-	}
-
+// ListSavedNodePlugins returns only human-authored node plugins stored on disk under `<dataDir>/nodes/*/node.json`.
+// On a fresh install with no custom plugins on disk, it returns an empty slice.
+func (m *Manager) ListSavedNodePlugins() []NodePlugin {
 	dir := m.nodesDir()
 	if dir == "" {
-		return base
+		return []NodePlugin{}
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return base
+		return []NodePlugin{}
 	}
-
-	var customs []NodePlugin
+	var saved []NodePlugin
 	for _, ent := range entries {
 		if !ent.IsDir() {
 			continue
@@ -258,6 +252,7 @@ func (m *Manager) ListNodePlugins() []NodePlugin {
 		}
 		np.ID = id
 		np.PluginDir = filepath.Join(dir, ent.Name())
+		np.Builtin = false
 		if np.ScriptName != "" && np.ScriptBody == "" {
 			if scriptPath, serr := safePackageScriptPath(np.PluginDir, np.ScriptName); serr == nil {
 				if sraw, rerr := os.ReadFile(scriptPath); rerr == nil {
@@ -265,7 +260,26 @@ func (m *Manager) ListNodePlugins() []NodePlugin {
 				}
 			}
 		}
-		if idx, exists := byID[id]; exists {
+		saved = append(saved, np)
+	}
+	sort.Slice(saved, func(i, j int) bool { return saved[i].Name < saved[j].Name })
+	if saved == nil {
+		return []NodePlugin{}
+	}
+	return saved
+}
+
+// ListNodePlugins returns built-in Node Plugins merged with human-authored plugins in `<dataDir>/nodes/*/node.json`.
+func (m *Manager) ListNodePlugins() []NodePlugin {
+	base := builtinNodePlugins()
+	byID := make(map[string]int, len(base))
+	for i, n := range base {
+		byID[n.ID] = i
+	}
+
+	var customs []NodePlugin
+	for _, np := range m.ListSavedNodePlugins() {
+		if idx, exists := byID[np.ID]; exists {
 			np.Builtin = true
 			base[idx] = np
 		} else {
