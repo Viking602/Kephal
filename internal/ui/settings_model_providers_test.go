@@ -93,8 +93,8 @@ func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {
 	}
 	saveShotIfRequested(t, "mp-02-add-wizard-step1", tt.Image())
 
-	// Filter to Gateways & local so Magpie preset card is visible on screen, then select it.
-	mustClick(t, tt, s.tr("Gateways & local"))
+	// Search for Magpie so its preset card is visible on screen, then select it.
+	s.mp.wizPresetSearch = "magpie"
 	settleFrames(t, tt, 300*time.Millisecond)
 	mustClick(t, tt, "Magpie (Local Gateway)")
 	settleFrames(t, tt, 300*time.Millisecond)
@@ -479,11 +479,14 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			"3. 选择模型",
 			"自定义任意供应商（支持任意接口地址）",
 			"自定义接入",
-			"主流云端供应商",
-			"Anthropic 协议供应商",
-			"网关与本地模型",
+			"预设供应商",
+			"OpenAI",
+			"Anthropic",
+			"OpenCode Go",
+			"DeepSeek",
 			"智谱 GLM",
 			"Kimi 编程版",
+			"MiniMax",
 			"通义千问 (DashScope)",
 			"火山方舟 (豆包)",
 			"OpenRouter",
@@ -492,6 +495,11 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		} {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s wizard step 1 missing %q; got=%v", appearance, want, tt.Texts())
+			}
+		}
+		for _, forbidden := range []string{"Anthropic 协议供应商", "DeepSeek (Anthropic 协议)", "OpenCode Go (Anthropic 协议)"} {
+			if tt.HasText(forbidden) {
+				t.Fatalf("appearance=%s wizard step 1 should unify all presets without %q; got=%v", appearance, forbidden, tt.Texts())
 			}
 		}
 		assertNoIneligibleAgentInModelProviders(t, appearance, "wizard-step-1", tt.Texts(), "添加供应商向导")
@@ -1351,5 +1359,84 @@ func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
 			}
 			saveShotIfRequested(t, "oauth-tab10-wizard-"+appearance, tt.Image())
 		})
+	}
+}
+
+func TestOpenCodeGoPresetSelectionAndProtocolSwitch(t *testing.T) {
+	if got := aiBrandSlug("opencode-go"); got != "opencode" {
+		t.Fatalf("aiBrandSlug(opencode-go) = %q, want opencode", got)
+	}
+	if got := aiBrandSlug("opencode-go-anthropic"); got != "opencode" {
+		t.Fatalf("aiBrandSlug(opencode-go-anthropic) = %q, want opencode", got)
+	}
+	if !hasBrandLogo("opencode-go") {
+		t.Fatalf("expected opencode-go to resolve an official brand logo")
+	}
+
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.writes = nil
+	s.openSettings(10, "")
+	s.openAddProviderWizard()
+
+	tt := ui.NewTester(s.view, 1360, 880)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tt, 200*time.Millisecond)
+
+	if !tt.HasText("OpenCode Go") || !tt.HasText("DeepSeek") || !tt.HasText("Anthropic") {
+		t.Fatalf("expected unified presets in Add Provider wizard step 1; texts=%v", tt.Texts())
+	}
+	for _, forbidden := range []string{"OpenCode Go (Anthropic 协议)", "DeepSeek (Anthropic 协议)", "Anthropic 协议供应商", "主流云端供应商", "网关与本地模型"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("expected all presets merged into one unified grid without %q; texts=%v", forbidden, tt.Texts())
+		}
+	}
+	mustClick(t, tt, "OpenCode Go")
+	settleFrames(t, tt, 200*time.Millisecond)
+	if !s.mp.wizardOpen || s.mp.wizardStep != 2 {
+		t.Fatalf("expected clicking OpenCode Go preset to enter step 2, got open=%v step=%d", s.mp.wizardOpen, s.mp.wizardStep)
+	}
+	if s.mp.wizDraft.ID != "opencode-go" || s.mp.wizDraft.API != domain.ProviderAPIMulti || s.mp.wizDraft.BaseURL != "https://opencode.ai/inference/go" {
+		t.Fatalf("unexpected OpenCode Go draft: %+v", s.mp.wizDraft)
+	}
+	if len(s.mp.wizDraft.Agents) != 4 {
+		t.Fatalf("expected unified OpenCode Go to target all 4 compatible agents, got %v", s.mp.wizDraft.Agents)
+	}
+	if ph := s.apiKeyPlaceholderFor(s.mp.wizDraft); ph != "oc_sk_... or $OPENCODE_API_KEY" {
+		t.Fatalf("unexpected OpenCode Go API key placeholder: %q", ph)
+	}
+	saveShotIfRequested(t, "mp-opencode-step2", tt.Image())
+
+	// Switching protocol to Anthropic in Step 2 automatically updates BaseURL to OpenCode Go's Anthropic endpoint,
+	// and switching back to Multi-API restores the multi-protocol root and all 4 agents.
+	mustClick(t, tt, "Anthropic")
+	settleFrames(t, tt, 400*time.Millisecond)
+	if s.mp.wizDraft.API != domain.ProviderAPIAnthropic || s.mp.wizDraft.BaseURL != "https://opencode.ai/inference/go/anthropic" {
+		t.Fatalf("expected OpenCode Go protocol switch to adapt BaseURL, got api=%q url=%q", s.mp.wizDraft.API, s.mp.wizDraft.BaseURL)
+	}
+	multiProto, ok := tt.AccessByRole(ui.RoleRadio, s.tr("Multi-API"))
+	if !ok {
+		t.Fatalf("expected Multi-API protocol radio segment in Step 2")
+	}
+	tt.ClickAt(multiProto.Bounds.X+multiProto.Bounds.W/2, multiProto.Bounds.Y+multiProto.Bounds.H/2)
+	settleFrames(t, tt, 400*time.Millisecond)
+	if s.mp.wizDraft.API != domain.ProviderAPIMulti || s.mp.wizDraft.BaseURL != "https://opencode.ai/inference/go" || len(s.mp.wizDraft.Agents) != 4 {
+		t.Fatalf("expected switching back to Multi-API to restore root URL & all 4 agents, got api=%q url=%q agents=%v", s.mp.wizDraft.API, s.mp.wizDraft.BaseURL, s.mp.wizDraft.Agents)
+	}
+
+	// Verify DeepSeek unified dual-protocol preset opens with Multi-API & adapts to Anthropic / back cleanly.
+	s.openAddProviderWizard()
+	settleFrames(t, tt, 200*time.Millisecond)
+	mustClick(t, tt, "DeepSeek")
+	settleFrames(t, tt, 200*time.Millisecond)
+	if s.mp.wizDraft.API != domain.ProviderAPIMulti || s.mp.wizDraft.BaseURL != "https://api.deepseek.com/v1" || len(s.mp.wizDraft.Agents) != 4 {
+		t.Fatalf("unexpected unified DeepSeek draft: %+v", s.mp.wizDraft)
+	}
+	saveShotIfRequested(t, "mp-deepseek-step2", tt.Image())
+	mustClick(t, tt, "Anthropic")
+	settleFrames(t, tt, 400*time.Millisecond)
+	if s.mp.wizDraft.API != domain.ProviderAPIAnthropic || s.mp.wizDraft.BaseURL != "https://api.deepseek.com/anthropic" {
+		t.Fatalf("expected DeepSeek protocol switch to Anthropic endpoint, got api=%q url=%q", s.mp.wizDraft.API, s.mp.wizDraft.BaseURL)
 	}
 }

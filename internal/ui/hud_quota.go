@@ -3,12 +3,14 @@ package ui
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
+	"kephal/internal/app"
 	"kephal/internal/domain"
 	agent "kephal/internal/runtime"
 	"kephal/internal/ui/kubai"
@@ -254,22 +256,25 @@ func hudHealthColor(p palette, remPct float64) ui.Color {
 }
 
 type providerQuotaOverview struct {
-	Runtime        string
-	Name           string
-	ShortName      string
-	Plan           string
-	Email          string
-	Buckets        []agent.QuotaBucket
-	PrimaryBuckets []agent.QuotaBucket
-	MinRem         float64
-	WeeklyRem      float64
-	HasWeekly      bool
-	StatusText     string
-	StatusFg       ui.Color
-	StatusBg       ui.Color
-	QuotaNote      string
-	Credits        string
-	ResetCredits   int
+	Runtime          string
+	ProviderID       string // original CustomModelProvider.ID when IsCustomProvider is true
+	IsCustomProvider bool
+	LogoSlug         string
+	Name             string
+	ShortName        string
+	Plan             string
+	Email            string
+	Buckets          []agent.QuotaBucket
+	PrimaryBuckets   []agent.QuotaBucket
+	MinRem           float64
+	WeeklyRem        float64
+	HasWeekly        bool
+	StatusText       string
+	StatusFg         ui.Color
+	StatusBg         ui.Color
+	QuotaNote        string
+	Credits          string
+	ResetCredits     int
 }
 
 type quotaBucketGroup struct {
@@ -477,9 +482,70 @@ func runtimeHasActiveSubscriptionQuota(rt string, info agent.Info) bool {
 	return true
 }
 
+func (s *desktop) orderedProviderQuotaInfos() []app.ProviderQuotaInfo {
+	if len(s.providerQuotas) == 0 {
+		return nil
+	}
+	out := make([]app.ProviderQuotaInfo, 0, len(s.providerQuotas))
+	seen := make(map[string]bool, len(s.providerQuotas))
+	disabled := make(map[string]bool)
+	for _, prov := range s.runtimeSettings.ModelProviders {
+		if !prov.Enabled {
+			disabled[prov.ID] = true
+			continue
+		}
+		if pq, ok := s.providerQuotas[prov.ID]; ok {
+			if strings.TrimSpace(pq.ProviderName) == "" {
+				pq.ProviderName = prov.Name
+			}
+			out = append(out, pq)
+			seen[prov.ID] = true
+		}
+	}
+	var extraIDs []string
+	for id := range s.providerQuotas {
+		if !seen[id] && !disabled[id] {
+			extraIDs = append(extraIDs, id)
+		}
+	}
+	sort.Strings(extraIDs)
+	for _, id := range extraIDs {
+		out = append(out, s.providerQuotas[id])
+	}
+	return out
+}
+
+func (s *desktop) collectProviderBalances() []app.ProviderQuotaInfo {
+	infos := s.orderedProviderQuotaInfos()
+	if len(infos) == 0 {
+		return nil
+	}
+	var out []app.ProviderQuotaInfo
+	for _, pq := range infos {
+		if pq.Kind == app.ProviderQuotaKindBalance && strings.TrimSpace(pq.Balance) != "" && pq.Error == "" {
+			out = append(out, pq)
+		}
+	}
+	return out
+}
+
+func (s *desktop) collectCustomProviderQuotaErrors() []app.ProviderQuotaInfo {
+	infos := s.orderedProviderQuotaInfos()
+	if len(infos) == 0 {
+		return nil
+	}
+	var out []app.ProviderQuotaInfo
+	for _, pq := range infos {
+		if pq.Kind == app.ProviderQuotaKindBuckets && pq.Error != "" && (pq.Quota == nil || len(pq.Quota.Buckets) == 0) {
+			out = append(out, pq)
+		}
+	}
+	return out
+}
+
 func (s *desktop) collectQuotaOverviews(p palette) []providerQuotaOverview {
 	rts := domain.RegisteredRuntimes()
-	out := make([]providerQuotaOverview, 0, len(rts))
+	out := make([]providerQuotaOverview, 0, len(rts)+len(s.providerQuotas))
 	for _, rtDesc := range rts {
 		rt := rtDesc.ID
 		info, ok := s.probes[rt]
@@ -517,6 +583,7 @@ func (s *desktop) collectQuotaOverviews(p palette) []providerQuotaOverview {
 		statusText, statusFg, statusBg := s.quotaStatusForBuckets(p, primary, info.Quota.Note)
 		out = append(out, providerQuotaOverview{
 			Runtime:        rt,
+			LogoSlug:       rt,
 			Name:           runtimeName(rt),
 			ShortName:      runtimeShortName(rt),
 			Plan:           plan,
@@ -534,27 +601,96 @@ func (s *desktop) collectQuotaOverviews(p palette) []providerQuotaOverview {
 			ResetCredits:   info.Quota.ResetCredits,
 		})
 	}
+
+	// Append configured custom model providers that expose live time-windowed quotas
+	// (e.g. OpenCode Go 5h/7d/30d windows, OpenRouter key limit, MiniMax Coding Plan).
+	for _, pq := range s.orderedProviderQuotaInfos() {
+		if pq.Kind != app.ProviderQuotaKindBuckets || pq.Quota == nil || len(pq.Quota.Buckets) == 0 {
+			continue
+		}
+		buckets := pq.Quota.Buckets
+		minRem := 100.0
+		weeklyRem := -1.0
+		for _, b := range buckets {
+			rem := quotaRemainingPct(b)
+			if rem < minRem {
+				minRem = rem
+			}
+			lbl := strings.ToLower(strings.TrimSpace(b.Label))
+			if (b.WindowMinutes >= 7*24*60 && b.WindowMinutes < 20*24*60) || strings.Contains(lbl, "7d") || strings.Contains(lbl, "week") {
+				if weeklyRem < 0 || rem < weeklyRem {
+					weeklyRem = rem
+				}
+			}
+		}
+		name := strings.TrimSpace(pq.ProviderName)
+		if name == "" {
+			name = pq.ProviderID
+		}
+		statusText, statusFg, statusBg := s.quotaStatusForBuckets(p, buckets, pq.Quota.Note)
+		out = append(out, providerQuotaOverview{
+			Runtime:          "prov:" + pq.ProviderID,
+			ProviderID:       pq.ProviderID,
+			IsCustomProvider: true,
+			LogoSlug:         pq.ProviderID,
+			Name:             name,
+			ShortName:        name,
+			Plan:             strings.TrimSpace(pq.Plan),
+			Buckets:          buckets,
+			PrimaryBuckets:   buckets,
+			MinRem:           minRem,
+			WeeklyRem:        weeklyRem,
+			HasWeekly:        weeklyRem >= 0,
+			StatusText:       statusText,
+			StatusFg:         statusFg,
+			StatusBg:         statusBg,
+			QuotaNote:        pq.Quota.Note,
+			Credits:          pq.Quota.Credits,
+			ResetCredits:     pq.Quota.ResetCredits,
+		})
+	}
 	return out
+}
+
+func (s *desktop) formatQuotaCreditsLabel(credits string) string {
+	trimmed := strings.TrimSpace(credits)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "$") || strings.HasPrefix(trimmed, "¥") || strings.HasPrefix(trimmed, "€") || strings.HasPrefix(trimmed, "£") {
+		return trimmed
+	}
+	return fmt.Sprintf("%s %s", trimmed, s.tr("Credits"))
 }
 
 func (s *desktop) formatBucketWindowLabel(b agent.QuotaBucket) string {
 	lbl := strings.ToLower(strings.TrimSpace(b.Label))
 	switch {
-	case b.WindowMinutes == 300 || lbl == "5h":
+	case b.WindowMinutes == 300 || lbl == "5h" || lbl == "5h window" || lbl == "rolling":
 		if s.isZH() {
 			return "5h 窗口"
 		}
 		return "5h"
+	case b.WindowMinutes >= 28*24*60 || lbl == "30d" || strings.Contains(lbl, "month"):
+		if s.isZH() {
+			return "月额度"
+		}
+		return "30d"
 	case b.WindowMinutes == 10080 || lbl == "7d" || strings.Contains(lbl, "week"):
 		if s.isZH() {
 			return "周额度"
 		}
 		return "7d"
-	case b.WindowMinutes == 1440 || lbl == "24h" || lbl == "1d":
+	case b.WindowMinutes == 1440 || lbl == "24h" || lbl == "1d" || strings.Contains(lbl, "daily"):
 		if s.isZH() {
 			return "日额度"
 		}
 		return "24h"
+	case lbl == "key limit":
+		if s.isZH() {
+			return "密钥限额"
+		}
+		return "Key limit"
 	default:
 		if strings.TrimSpace(b.Label) != "" {
 			return b.Label
@@ -617,6 +753,9 @@ func (s *desktop) formatResetMilestone(unixSec int64, now time.Time) string {
 			return "明天 " + clock
 		}
 		return "Tom " + clock
+	}
+	if dayDiff < 0 || dayDiff >= 7 {
+		return t.Format("01/02 15:04")
 	}
 	if s.isZH() {
 		weekdays := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
@@ -747,6 +886,7 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 			// Quota is refreshed silently in the background by daemon RunQuotaPolling;
 			// opening the popover only hydrates the latest in-memory cache with zero live probe.
 			s.hydrateCachedQuota("")
+			s.loadProviderQuotas(false)
 		}
 	})
 	if !btn.Focused() && !s.quotaPopOpen && len(tipParts) > 0 {
@@ -778,151 +918,191 @@ func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
 							ui.Icon(c, kubai.Gauge()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
 							ui.Text(c, s.tr("Quota snapshot")).FontSize(13).FontWeight(640).TextColor(p.Text).SingleLine()
 						})
+						isBusy := s.probing || s.providerQuotasLoading
 						refBtn := ui.ButtonBase(c.Key("hdr-quota-refresh")).Label(s.tr("Refresh quota")).
 							Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
 							Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if s.probing {
+						if isBusy {
 							refBtn.Opacity(0.78)
 						}
 						if refBtn.Hovered() {
 							refBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
 						}
 						refBtn.Children(func() {
-							s.quotaSpinnerIcon(c, refBtn, "hdr-quota-ref-spin", 11, p.IconMuted, s.probing, kubai.RefreshCw(), reduceMotion)
+							s.quotaSpinnerIcon(c, refBtn, "hdr-quota-ref-spin", 11, p.IconMuted, isBusy, kubai.RefreshCw(), reduceMotion)
 							refLbl := s.tr("Refresh quota")
-							if s.probing {
+							if isBusy {
 								refLbl = s.queryingShortLabel()
 							}
 							ui.Text(c, refLbl).FontSize(11).TextColor(p.TextMuted).SingleLine()
 						}).OnClick(func() { s.probeForceQuota() })
 					})
-					s.quotaQueryShimmerBarOn(c, hdrWrap, p, "hdr-quota-shimmer", s.probing, reduceMotion, 7, 0)
+					s.quotaQueryShimmerBarOn(c, hdrWrap, p, "hdr-quota-shimmer", s.probing || s.providerQuotasLoading, reduceMotion, 7, 0)
 				})
 
-				seenRT := make(map[string]bool, len(items))
-				for i, it := range items {
-					item := it
-					seenRT[item.Runtime] = true
-					if i > 0 {
-						ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-					}
-					enterAt, revProg := s.trackQuotaReveal(c, panel, "hdr-pop-rev-"+item.Runtime, len(item.Buckets) > 0, s.isProbingRuntime(item.Runtime), reduceMotion, popEntered)
-					provCol := ui.Column(c.Key("hdr-quota-prov-"+item.Runtime)).FillWidth().Gap(7).Padding(2, 0).
-						Transition(s.quotaCardEnterTransition(reduceMotion))
-					if revProg < 0.999 {
-						provCol.Opacity(0.18 + 0.82*revProg).Translate(0, (1-revProg)*6)
-					}
-					provCol.Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-							agentTileBadge(c, item.Runtime, p.Dark, 20, false)
-							ui.Text(c, item.Name).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
-							if item.Plan != "" {
-								ui.Text(c, item.Plan).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-							} else {
-								ui.Spacer(c)
-							}
-							nebulaStatusPill(c, item.StatusText, item.StatusFg)
-						})
-
-						for bi, b := range item.Buckets {
-							rem := quotaRemainingPct(b)
-							barCol := hudHealthColor(p, rem)
-							lbl := s.formatBucketWindowLabel(b)
-							if b.Group != "" {
-								lbl = s.tr(b.Group) + " · " + lbl
-							}
-							resetTxt := s.formatResetCountdown(b.ResetsAt, now)
-							ui.Column(c).FillWidth().Gap(4).Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-									ui.Text(c, lbl).FontSize(11.5).FontWeight(500).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-									if resetTxt != "" {
-										ui.Text(c, resetTxt).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-									}
-									applyNumericContentTransition(
-										ui.Text(c.Key(fmt.Sprintf("pop-pct-%s-%d", item.Runtime, bi)), fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(11.5).FontWeight(650).
-											FontFeatures("tnum").TextColor(barCol).MinWidth(44).TextAlign(ui.End).SingleLine().Shrink(0),
-										reduceMotion, s.themeWave.active,
-									)
-								})
-								animatedFluidFuelBar(c, fmt.Sprintf("pop-bar-%s-%d", item.Runtime, bi), 6, float32(rem), enterAt, time.Duration(bi)*45*time.Millisecond, barCol, trackCol, reduceMotion)
-							})
+				balances := s.collectProviderBalances()
+				renderPopoverItems := func() {
+					seenRT := make(map[string]bool, len(items))
+					for i, it := range items {
+						item := it
+						seenRT[item.Runtime] = true
+						if i > 0 {
+							ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
 						}
-						if item.Credits != "" || item.ResetCredits > 0 {
-							var creditParts []string
-							if item.Credits != "" {
-								creditParts = append(creditParts, fmt.Sprintf("%s %s", item.Credits, s.tr("Credits")))
-							}
-							if item.ResetCredits > 0 {
-								if s.isZH() {
-									creditParts = append(creditParts, fmt.Sprintf("可用 %d 次", item.ResetCredits))
+						enterAt, revProg := s.trackQuotaReveal(c, panel, "hdr-pop-rev-"+item.Runtime, len(item.Buckets) > 0, s.isProbingRuntime(item.Runtime), reduceMotion, popEntered)
+						provCol := ui.Column(c.Key("hdr-quota-prov-"+item.Runtime)).FillWidth().Gap(7).Padding(2, 0).
+							Transition(s.quotaCardEnterTransition(reduceMotion))
+						if revProg < 0.999 {
+							provCol.Opacity(0.18 + 0.82*revProg).Translate(0, (1-revProg)*6)
+						}
+						provCol.Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+								if item.IsCustomProvider {
+									s.mpBrandTileNamed(c, p, item.LogoSlug, item.Name, 20, "")
 								} else {
-									creditParts = append(creditParts, fmt.Sprintf("%d resets", item.ResetCredits))
+									agentTileBadge(c, item.Runtime, p.Dark, 20, false)
 								}
-							}
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(5).Padding(2, 0, 0, 0).Children(func() {
-								ui.Icon(c, kubai.Coins()).FontSize(10.5).TextColor(p.Warning).Shrink(0)
-								ui.Text(c, strings.Join(creditParts, " · ")).FontSize(10.5).FontFeatures("tnum").
-									TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+								ui.Text(c, item.Name).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
+								if item.Plan != "" {
+									ui.Text(c, item.Plan).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+								} else {
+									ui.Spacer(c)
+								}
+								nebulaStatusPill(c, item.StatusText, item.StatusFg)
 							})
+
+							for bi, b := range item.Buckets {
+								rem := quotaRemainingPct(b)
+								barCol := hudHealthColor(p, rem)
+								lbl := s.formatBucketWindowLabel(b)
+								if b.Group != "" {
+									lbl = s.tr(b.Group) + " · " + lbl
+								}
+								resetTxt := s.formatResetCountdown(b.ResetsAt, now)
+								ui.Column(c).FillWidth().Gap(4).Children(func() {
+									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+										ui.Text(c, lbl).FontSize(11.5).FontWeight(500).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+										if resetTxt != "" {
+											ui.Text(c, resetTxt).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
+										}
+										applyNumericContentTransition(
+											ui.Text(c.Key(fmt.Sprintf("pop-pct-%s-%d", item.Runtime, bi)), fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(11.5).FontWeight(650).
+												FontFeatures("tnum").TextColor(barCol).MinWidth(44).TextAlign(ui.End).SingleLine().Shrink(0),
+											reduceMotion, s.themeWave.active,
+										)
+									})
+									animatedFluidFuelBar(c, fmt.Sprintf("pop-bar-%s-%d", item.Runtime, bi), 6, float32(rem), enterAt, time.Duration(bi)*45*time.Millisecond, barCol, trackCol, reduceMotion)
+								})
+							}
+							if item.Credits != "" || item.ResetCredits > 0 {
+								var creditParts []string
+								if item.Credits != "" {
+									creditParts = append(creditParts, s.formatQuotaCreditsLabel(item.Credits))
+								}
+								if item.ResetCredits > 0 {
+									if s.isZH() {
+										creditParts = append(creditParts, fmt.Sprintf("可用 %d 次", item.ResetCredits))
+									} else {
+										creditParts = append(creditParts, fmt.Sprintf("%d resets", item.ResetCredits))
+									}
+								}
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(5).Padding(2, 0, 0, 0).Children(func() {
+									ui.Icon(c, kubai.Coins()).FontSize(10.5).TextColor(p.Warning).Shrink(0)
+									ui.Text(c, strings.Join(creditParts, " · ")).FontSize(10.5).FontFeatures("tnum").
+										TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+								})
+							}
+						})
+					}
+
+					// Show connected subscription providers currently without quota buckets (e.g. Dim before manual refresh, or Codex/AGY/Claude before first bucket arrives)
+					for _, rtDesc := range domain.RegisteredRuntimes() {
+						if seenRT[rtDesc.ID] {
+							continue
 						}
-					})
+						info, ok := s.probes[rtDesc.ID]
+						if !ok || !runtimeHasActiveSubscriptionQuota(rtDesc.ID, info) {
+							continue
+						}
+						ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+						unloadedWrap := ui.Column(c.Key("hdr-quota-unloaded-" + rtDesc.ID)).FillWidth()
+						manualRefresh := domain.RuntimeSupportsManualQuotaRefresh(rtDesc.ID)
+						rtID := rtDesc.ID
+						rtProbing := s.isProbingRuntime(rtID)
+						unloadedWrap.Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(2, 0).Children(func() {
+								agentTileBadge(c, rtDesc.ID, p.Dark, 20, false)
+								ui.Text(c, rtDesc.Name).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
+								ui.Spacer(c)
+								if manualRefresh {
+									chk := ui.ButtonBase(c.Key("hdr-quota-check-"+rtID)).Label(s.tr("Check quota")).
+										Height(20).Padding(0, 8).Gap(4).Radius(9).AlignItems(ui.Center).Shrink(0).
+										Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).
+										Cursor(ui.CursorPointer).Transition(p.Transition)
+									if rtProbing {
+										chk.Opacity(0.84)
+									}
+									if chk.Hovered() {
+										chk.Background(p.Accent.Alpha(0.16)).BorderColor(p.Accent.Alpha(0.40))
+									}
+									chk.Children(func() {
+										s.quotaSpinnerIcon(c, chk, "hdr-spin-"+rtID, 10, p.Accent, rtProbing, kubai.RefreshCw(), reduceMotion)
+										chkLbl := s.tr("Check quota")
+										if rtProbing {
+											chkLbl = s.queryingShortLabel()
+										}
+										ui.Text(c, chkLbl).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
+									}).OnClick(func() { s.probeManualQuota(rtID) })
+								} else if rtProbing {
+									ui.Row(c).Height(18).Padding(0, 7).Gap(4).Radius(9).AlignItems(ui.Center).
+										Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).Children(func() {
+										s.quotaSpinnerIcon(c, unloadedWrap, "hdr-spin-"+rtID, 10, p.Accent, true, kubai.RefreshCw(), reduceMotion)
+										ui.Text(c, s.queryingShortLabel()).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
+									})
+								} else {
+									ui.Row(c).Height(18).Padding(0, 7).Radius(9).AlignItems(ui.Center).
+										Background(settingsGlassTint(p, 0.52, 0.36)).Border(1, settingsGlassCardBorder(p)).Children(func() {
+										ui.Text(c, s.tr("Connected · No quota buckets")).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+									})
+								}
+							})
+							if manualRefresh || rtProbing {
+								s.quotaQueryShimmerBarOn(c, unloadedWrap, p, "hdr-shimmer-"+rtDesc.ID, rtProbing, reduceMotion, 6, 2)
+							}
+						})
+					}
+
+					if len(balances) > 0 {
+						ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+						ui.Column(c.Key("hdr-quota-balances")).FillWidth().Gap(6).Padding(2, 0).Children(func() {
+							ui.Text(c, s.tr("API balances")).FontSize(10.5).FontWeight(580).TextColor(p.TextSubtle).SingleLine()
+							ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
+								for _, bal := range balances {
+									bItem := bal
+									valCol := p.Text
+									if bItem.BalanceStatus == "empty" {
+										valCol = p.Danger
+									} else if bItem.BalanceStatus == "low" {
+										valCol = p.Warning
+									}
+									ui.Row(c.Key("hdr-bal-"+bItem.ProviderID)).Height(24).Padding(0, 8).Gap(5).Radius(8).
+										AlignItems(ui.Center).Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle).Children(func() {
+										runtimeLogo(c, bItem.ProviderID, 12.5)
+										ui.Text(c, bItem.ProviderName).FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+										ui.Text(c, bItem.Balance).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).FontWeight(640).TextColor(valCol).SingleLine()
+									})
+								}
+							})
+						})
+					}
 				}
 
-				// Show connected subscription providers currently without quota buckets (e.g. Dim before manual refresh, or Codex/AGY/Claude before first bucket arrives)
-				for _, rtDesc := range domain.RegisteredRuntimes() {
-					if seenRT[rtDesc.ID] {
-						continue
-					}
-					info, ok := s.probes[rtDesc.ID]
-					if !ok || !runtimeHasActiveSubscriptionQuota(rtDesc.ID, info) {
-						continue
-					}
-					ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-					unloadedWrap := ui.Column(c.Key("hdr-quota-unloaded-" + rtDesc.ID)).FillWidth()
-					manualRefresh := domain.RuntimeSupportsManualQuotaRefresh(rtDesc.ID)
-					rtID := rtDesc.ID
-					rtProbing := s.isProbingRuntime(rtID)
-					unloadedWrap.Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(2, 0).Children(func() {
-							agentTileBadge(c, rtDesc.ID, p.Dark, 20, false)
-							ui.Text(c, rtDesc.Name).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
-							ui.Spacer(c)
-							if manualRefresh {
-								chk := ui.ButtonBase(c.Key("hdr-quota-check-"+rtID)).Label(s.tr("Check quota")).
-									Height(20).Padding(0, 8).Gap(4).Radius(9).AlignItems(ui.Center).Shrink(0).
-									Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).
-									Cursor(ui.CursorPointer).Transition(p.Transition)
-								if rtProbing {
-									chk.Opacity(0.84)
-								}
-								if chk.Hovered() {
-									chk.Background(p.Accent.Alpha(0.16)).BorderColor(p.Accent.Alpha(0.40))
-								}
-								chk.Children(func() {
-									s.quotaSpinnerIcon(c, chk, "hdr-spin-"+rtID, 10, p.Accent, rtProbing, kubai.RefreshCw(), reduceMotion)
-									chkLbl := s.tr("Check quota")
-									if rtProbing {
-										chkLbl = s.queryingShortLabel()
-									}
-									ui.Text(c, chkLbl).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
-								}).OnClick(func() { s.probeManualQuota(rtID) })
-							} else if rtProbing {
-								ui.Row(c).Height(18).Padding(0, 7).Gap(4).Radius(9).AlignItems(ui.Center).
-									Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-									s.quotaSpinnerIcon(c, unloadedWrap, "hdr-spin-"+rtID, 10, p.Accent, true, kubai.RefreshCw(), reduceMotion)
-									ui.Text(c, s.queryingShortLabel()).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
-								})
-							} else {
-								ui.Row(c).Height(18).Padding(0, 7).Radius(9).AlignItems(ui.Center).
-									Background(settingsGlassTint(p, 0.52, 0.36)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-									ui.Text(c, s.tr("Connected · No quota buckets")).FontSize(10).TextColor(p.TextSubtle).SingleLine()
-								})
-							}
-						})
-						if manualRefresh || rtProbing {
-							s.quotaQueryShimmerBarOn(c, unloadedWrap, p, "hdr-shimmer-"+rtDesc.ID, rtProbing, reduceMotion, 6, 2)
-						}
+				if len(items) >= 4 || (len(items) >= 3 && len(balances) > 0) {
+					ui.Scroll(c.Key("hdr-quota-scroll")).MaxHeight(390).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
+						ui.Column(c).FillWidth().Gap(10).Children(renderPopoverItems)
 					})
+				} else {
+					renderPopoverItems()
 				}
 
 				ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)

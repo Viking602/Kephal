@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"kephal/internal/app"
 	"kephal/internal/domain"
 	agent "kephal/internal/runtime"
 	"kephal/internal/workspace"
@@ -1887,4 +1888,210 @@ func TestUsageTrendCardPeriodsSummaryTokenBreakdownAndRhythm(t *testing.T) {
 	if tt.FramePending() {
 		t.Fatal("narrow usage trend card did not settle to 0 FPS")
 	}
+}
+
+func TestUsageStatsMultiProviderOpenCodeGoAndScalableLayout(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Theme = "nebula"
+	s.prefs.Appearance = "dark"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
+
+	s.probes = seedHUDProbes(now)
+	s.probes["dim"] = agent.Info{
+		Name:      "DimAgent",
+		Version:   "0.9.0",
+		Available: true,
+		Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Plan: "Pro", Email: "dim@example.com"},
+		Quota: &agent.QuotaInfo{
+			Buckets: []agent.QuotaBucket{
+				{ID: "dim-5h", Label: "5h", UsedPercent: 22, ResetsAt: now.Add(2*time.Hour + 40*time.Minute).Unix(), WindowMinutes: 300},
+				{ID: "dim-7d", Label: "7d", UsedPercent: 38, ResetsAt: now.Add(4*24*time.Hour + 3*time.Hour).Unix(), WindowMinutes: 10080},
+			},
+		},
+	}
+
+	s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{
+		{ID: "opencode-go", Name: "OpenCode Go", API: domain.ProviderAPIMulti, BaseURL: "https://opencode.ai/inference/go", Enabled: true},
+		{ID: "minimax", Name: "MiniMax", API: domain.ProviderAPIMulti, BaseURL: "https://api.minimax.io/v1", Enabled: true},
+		{ID: "openrouter", Name: "OpenRouter", API: domain.ProviderAPIMulti, BaseURL: "https://openrouter.ai/api/v1", Enabled: true},
+		{ID: "deepseek", Name: "DeepSeek", API: domain.ProviderAPIMulti, BaseURL: "https://api.deepseek.com/v1", Enabled: true},
+		{ID: "siliconflow", Name: "SiliconFlow", API: domain.ProviderAPIMulti, BaseURL: "https://api.siliconflow.cn/v1", Enabled: true},
+		{ID: "kimi", Name: "Kimi", API: domain.ProviderAPIMulti, BaseURL: "https://api.moonshot.cn/v1", Enabled: true},
+	}
+
+	monthlyReset := now.Add(14*24*time.Hour + 5*time.Hour)
+	s.providerQuotas = map[string]app.ProviderQuotaInfo{
+		"opencode-go": {
+			ProviderID:   "opencode-go",
+			ProviderName: "OpenCode Go",
+			Kind:         app.ProviderQuotaKindBuckets,
+			Plan:         "Go",
+			Quota: &agent.QuotaInfo{
+				Buckets: []agent.QuotaBucket{
+					{ID: "rolling", Label: "5h window", UsedPercent: 30, ResetsAt: now.Add(3*time.Hour + 20*time.Minute).Unix(), WindowMinutes: 300},
+					{ID: "weekly", Label: "Weekly", UsedPercent: 86, ResetsAt: now.Add(2*24*time.Hour + 6*time.Hour).Unix(), WindowMinutes: 10080},
+					{ID: "monthly", Label: "Monthly", UsedPercent: 48, ResetsAt: monthlyReset.Unix(), WindowMinutes: 43200},
+				},
+			},
+		},
+		"minimax": {
+			ProviderID:   "minimax",
+			ProviderName: "MiniMax",
+			Kind:         app.ProviderQuotaKindBuckets,
+			Plan:         "Coding Plan",
+			Quota: &agent.QuotaInfo{
+				Buckets: []agent.QuotaBucket{
+					{ID: "minimax-m2.7", Label: "5h window", UsedPercent: 40, ResetsAt: now.Add(4*time.Hour + 10*time.Minute).Unix(), WindowMinutes: 300},
+				},
+			},
+		},
+		"openrouter": {
+			ProviderID:   "openrouter",
+			ProviderName: "OpenRouter",
+			Kind:         app.ProviderQuotaKindBuckets,
+			Plan:         "API Key",
+			Quota: &agent.QuotaInfo{
+				Credits: "$17.50 / $50.00",
+				Buckets: []agent.QuotaBucket{
+					{ID: "key_limit", Label: "Monthly", UsedPercent: 65, WindowMinutes: 43200},
+				},
+			},
+		},
+		"deepseek": {
+			ProviderID:    "deepseek",
+			ProviderName:  "DeepSeek",
+			Kind:          app.ProviderQuotaKindBalance,
+			Plan:          "CNY",
+			Balance:       "¥110.50",
+			BalanceSub:    "¥100.00 + ¥10.50",
+			BalanceStatus: "ok",
+		},
+		"siliconflow": {
+			ProviderID:    "siliconflow",
+			ProviderName:  "SiliconFlow",
+			Kind:          app.ProviderQuotaKindBalance,
+			Balance:       "¥88.88",
+			BalanceSub:    "¥80.00 + ¥8.88",
+			BalanceStatus: "ok",
+		},
+		"kimi": {
+			ProviderID:    "kimi",
+			ProviderName:  "Kimi",
+			Kind:          app.ProviderQuotaKindBalance,
+			Balance:       "¥3.80",
+			BalanceSub:    "¥3.80",
+			BalanceStatus: "low",
+		},
+	}
+
+	settle := func(tt *ui.Tester, tag string) {
+		t.Helper()
+		for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1600*time.Millisecond; elapsed += 16 * time.Millisecond {
+			tt.Advance(16 * time.Millisecond)
+		}
+		if tt.FramePending() {
+			t.Fatalf("%s did not settle to 0 FPS", tag)
+		}
+	}
+
+	// 1. Open Settings -> Usage & stats in Dark Nebula (default Gauges view)
+	s.openSettings(4, "")
+	tt := ui.NewTester(s.view, 1360, 1480)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	settle(tt, "dark-gauges")
+
+	// Verify OpenCode Go shows ALL 3 windows (5h, 7d, 30d = 70%, 14%, 52%), plus balances & schedule collapse
+	for _, want := range []string{
+		"OpenCode Go", "Go", "5h 窗口", "周额度", "月额度", "70%", "14%", "52%",
+		"MiniMax", "OpenRouter", "$17.50 / $50.00",
+		"API 账户余额", "DeepSeek", "¥110.50", "SiliconFlow", "¥88.88", "Kimi", "¥3.80",
+		"订阅 Agent", "模型供应商", "仪表盘", "紧凑",
+		"恢复周期日程",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("dark gauges missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	saveShotIfRequested(t, "usage-multi-dark-gauges", tt.Image())
+
+	// 2. Switch to Compact Matrix view ("紧凑") and verify 0 FPS settle
+	if err := tt.Click("紧凑"); err != nil {
+		t.Fatalf("click Compact view toggle: %v", err)
+	}
+	settle(tt, "dark-compact")
+	if s.usageQuotaLayout != 1 {
+		t.Fatalf("expected usageQuotaLayout=1 after clicking 紧凑, got %d", s.usageQuotaLayout)
+	}
+	for _, want := range []string{"OpenCode Go", "MiniMax", "OpenRouter", "Codex", "Claude Code", "AGY", "月额度"} {
+		if !tt.HasText(want) {
+			t.Fatalf("compact matrix missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	saveShotIfRequested(t, "usage-multi-dark-compact", tt.Image())
+
+	// 3. Test Reset Schedule agenda expand/collapse when >6 resets exist
+	if err := tt.Click("展开全部"); err != nil {
+		// Button text is "展开全部 N 项重置" — locate via substring or role
+		var expandFound bool
+		for _, txt := range tt.Texts() {
+			if strings.HasPrefix(txt, "展开全部 ") {
+				if cerr := tt.Click(txt); cerr != nil {
+					t.Fatalf("click expand resets %q: %v", txt, cerr)
+				}
+				expandFound = true
+				break
+			}
+		}
+		if !expandFound {
+			t.Fatalf("expected collapsed reset schedule button (>6 resets), texts=%v", tt.Texts())
+		}
+	}
+	settle(tt, "sched-expanded")
+	if !s.usageSchedExpanded || !tt.HasText("收起重置列表") {
+		t.Fatalf("expected reset schedule expanded, expanded=%v texts=%v", s.usageSchedExpanded, tt.Texts())
+	}
+
+	// 4. Test Light theme in both Gauges & Compact views for visual polish inspection
+	s.usageQuotaLayout = 0
+	s.usageSchedExpanded = false
+	s.prefs.Appearance = "light"
+	tt.Frame()
+	settle(tt, "light-gauges")
+	saveShotIfRequested(t, "usage-multi-light-gauges", tt.Image())
+
+	s.usageQuotaLayout = 1
+	tt.Frame()
+	settle(tt, "light-compact")
+	saveShotIfRequested(t, "usage-multi-light-compact", tt.Image())
+
+	// 5. Filter to Custom Model Providers only ("模型供应商")
+	if err := tt.Click("模型供应商"); err != nil {
+		t.Fatalf("click Model providers source filter: %v", err)
+	}
+	settle(tt, "source-providers-only")
+	if s.usageQuotaSource != 2 {
+		t.Fatalf("expected usageQuotaSource=2, got %d", s.usageQuotaSource)
+	}
+	if !tt.HasText("OpenCode Go") || !tt.HasText("¥110.50") {
+		t.Fatalf("providers-only filter missing OpenCode Go or DeepSeek balance, texts=%v", tt.Texts())
+	}
+
+	// 6. Verify Topbar Header Quota Popover includes OpenCode Go + API Balances & scrolls cleanly
+	s.settings = false
+	s.prefs.Appearance = "dark"
+	s.quotaPopOpen = true
+	tt.SetSize(1360, 860)
+	tt.Frame()
+	settle(tt, "topbar-popover")
+	for _, want := range []string{"OpenCode Go", "月额度", "API 账户余额", "¥110.50"} {
+		if !tt.HasText(want) {
+			t.Fatalf("header quota popover missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	saveShotIfRequested(t, "usage-multi-topbar-popover", tt.Image())
 }

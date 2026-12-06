@@ -160,6 +160,29 @@ func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) Fetch
 		endpoint = u.JoinPath()
 		endpoint.Path, endpoint.RawPath = domain.MagpieBaseRootURL(u.Path)+"/v1/models", ""
 		apiKey = domain.ResolveMagpieAuthToken(apiKey, "kephal")
+	case domain.ProviderAPIMulti:
+		pathLow := strings.ToLower(strings.TrimSpace(u.Path))
+		if domain.IsOpenCodeGoURL(baseURL) || strings.HasPrefix(pathLow, "/inference/go") || strings.HasPrefix(pathLow, "/zen/go") {
+			endpoint = u.JoinPath()
+			endpoint.Path, endpoint.RawPath = domain.OpenCodeGoRootURL(u.Path)+"/v1/models", ""
+		} else {
+			eps := domain.ResolveMultiProtocolURLs(domain.CustomModelProvider{API: api, BaseURL: baseURL})
+			target := strings.TrimSpace(eps[domain.ProviderAPIOpenAIResponses])
+			if target == "" {
+				target = strings.TrimSpace(eps[domain.ProviderAPIOpenAICompletions])
+			}
+			if target != "" {
+				if parsed, perr := url.Parse(target); perr == nil && parsed.Host != "" {
+					endpoint = parsed.JoinPath("models")
+				}
+			} else if anth := strings.TrimSpace(eps[domain.ProviderAPIAnthropic]); anth != "" {
+				if parsed, perr := url.Parse(anth); perr == nil && parsed.Host != "" {
+					root := domain.NormalizeAnthropicSDKBaseURL(parsed.Path)
+					endpoint = parsed.JoinPath()
+					endpoint.Path, endpoint.RawPath = root+"/v1/models", ""
+				}
+			}
+		}
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
@@ -171,6 +194,9 @@ func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) Fetch
 			return nil, nil, err
 		}
 		req.Header.Set("Accept", "application/json")
+		if domain.IsOpenCodeHostURL(baseURL) {
+			req.Header.Set("User-Agent", magpieClientUserAgent)
+		}
 		switch api {
 		case domain.ProviderAPIGoogle:
 			// API key passed via query parameter above.
@@ -185,6 +211,10 @@ func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) Fetch
 			}
 		case domain.ProviderAPIMagpie:
 			req.Header.Set("User-Agent", magpieClientUserAgent)
+			if apiKey != "" {
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+			}
+		case domain.ProviderAPIMulti:
 			if apiKey != "" {
 				req.Header.Set("Authorization", "Bearer "+apiKey)
 			}
@@ -307,6 +337,62 @@ func hasHeaderKeyFold(headers map[string]string, target string) bool {
 	return false
 }
 
+type flexibleCapability struct {
+	Supported *bool
+	Efforts   []string
+}
+
+func (f *flexibleCapability) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err == nil {
+		f.Supported = &b
+		return nil
+	}
+	var obj struct {
+		Supported *bool    `json:"supported"`
+		Enabled   *bool    `json:"enabled"`
+		Effort    []string `json:"effort"`
+		Efforts   []string `json:"efforts"`
+	}
+	if err := json.Unmarshal(data, &obj); err == nil {
+		if obj.Supported != nil {
+			f.Supported = obj.Supported
+		} else if obj.Enabled != nil {
+			f.Supported = obj.Enabled
+		}
+		if len(obj.Effort) > 0 {
+			f.Efforts = obj.Effort
+		} else if len(obj.Efforts) > 0 {
+			f.Efforts = obj.Efforts
+		}
+		return nil
+	}
+	return nil
+}
+
+func isNonChatModelType(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "embedding", "embeddings", "decision", "audio", "image", "moderation", "rerank":
+		return true
+	default:
+		return false
+	}
+}
+
+func containsImageModality(list []string) bool {
+	for _, s := range list {
+		low := strings.ToLower(strings.TrimSpace(s))
+		if low == "image" || strings.HasPrefix(low, "image/") {
+			return true
+		}
+	}
+	return false
+}
+
 func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomModelEntry, error) {
 	seen := make(map[string]bool)
 	var all []domain.CustomModelEntry
@@ -396,11 +482,16 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				MagpieLabel              string   `json:"magpie_label"`
 				OwnedBy                  string   `json:"owned_by"`
 				Kind                     string   `json:"kind"`
+				Type                     string   `json:"type"`
 				ContextLength            int64    `json:"context_length"`
 				ContextWindow            int64    `json:"context_window"`
 				MaxInputTokens           int64    `json:"max_input_tokens"`
 				MaxOutputTokens          int64    `json:"max_output_tokens"`
 				MaxTokens                int64    `json:"max_tokens"`
+				Limit                    *struct {
+					Context int64 `json:"context"`
+					Output  int64 `json:"output"`
+				} `json:"limit"`
 				Reasoning                *bool    `json:"reasoning"`
 				SupportsReasoning        *bool    `json:"supports_reasoning"`
 				SupportsVision           *bool    `json:"supports_vision"`
@@ -415,9 +506,11 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 					Name        string `json:"name"`
 					Description string `json:"description"`
 				} `json:"service_tiers"`
-				AdditionalSpeedTiers []string `json:"additional_speed_tiers"`
-				DefaultServiceTier   string   `json:"default_service_tier"`
-				NativeEndpoints      []string `json:"native_endpoints"`
+				AdditionalSpeedTiers []string       `json:"additional_speed_tiers"`
+				DefaultServiceTier   string         `json:"default_service_tier"`
+				NativeEndpoints      []string       `json:"native_endpoints"`
+				RecommendedAPI       string         `json:"recommended_api"`
+				API                  map[string]any `json:"api"`
 				Modalities           *struct {
 					Input []string `json:"input"`
 				} `json:"modalities"`
@@ -429,10 +522,10 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 					MaxCompletionTokens int64 `json:"max_completion_tokens"`
 				} `json:"top_provider"`
 				Capabilities *struct {
-					Vision          *bool `json:"vision"`
-					Reasoning       *bool `json:"reasoning"`
-					Tools           *bool `json:"tools"`
-					FunctionCalling *bool `json:"function_calling"`
+					Vision          *flexibleCapability `json:"vision"`
+					Reasoning       *flexibleCapability `json:"reasoning"`
+					Tools           *flexibleCapability `json:"tools"`
+					FunctionCalling *flexibleCapability `json:"function_calling"`
 				} `json:"capabilities"`
 			} `json:"data"`
 			Models []struct {
@@ -445,6 +538,9 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 		}
 		for _, m := range doc.Data {
 			if kind := strings.TrimSpace(m.Kind); kind != "" && !strings.EqualFold(kind, "chat") {
+				continue
+			}
+			if isNonChatModelType(m.Type) {
 				continue
 			}
 			name := strings.TrimSpace(m.MagpieLabel)
@@ -461,12 +557,18 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 			if ctxWin <= 0 {
 				ctxWin = m.MaxInputTokens
 			}
+			if ctxWin <= 0 && m.Limit != nil {
+				ctxWin = m.Limit.Context
+			}
 			if ctxWin <= 0 && m.TopProvider != nil {
 				ctxWin = m.TopProvider.ContextLength
 			}
 			maxTok := m.MaxOutputTokens
 			if maxTok <= 0 {
 				maxTok = m.MaxTokens
+			}
+			if maxTok <= 0 && m.Limit != nil {
+				maxTok = m.Limit.Output
 			}
 			if maxTok <= 0 && m.TopProvider != nil {
 				maxTok = m.TopProvider.MaxCompletionTokens
@@ -484,6 +586,13 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 					}
 				}
 			}
+			if len(rawEfforts) == 0 && m.Capabilities != nil && m.Capabilities.Reasoning != nil {
+				for _, lv := range m.Capabilities.Reasoning.Efforts {
+					if s := strings.TrimSpace(lv); s != "" {
+						rawEfforts = append(rawEfforts, domain.EffortLevel(s))
+					}
+				}
+			}
 			efforts := domain.NormalizeEffortLevels(rawEfforts)
 			var reasonOverride *bool
 			switch {
@@ -493,8 +602,8 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 			case m.SupportsReasoning != nil:
 				r := *m.SupportsReasoning || len(efforts) > 0
 				reasonOverride = &r
-			case m.Capabilities != nil && m.Capabilities.Reasoning != nil:
-				r := *m.Capabilities.Reasoning || len(efforts) > 0
+			case m.Capabilities != nil && m.Capabilities.Reasoning != nil && m.Capabilities.Reasoning.Supported != nil:
+				r := *m.Capabilities.Reasoning.Supported || len(efforts) > 0
 				reasonOverride = &r
 			case containsStringFold(m.SupportedParameters, "reasoning") || containsStringFold(m.SupportedParameters, "include_reasoning"):
 				r := true
@@ -506,16 +615,16 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 			var visionOverride *bool
 			switch {
 			case m.Modalities != nil && len(m.Modalities.Input) > 0:
-				v := containsStringFold(m.Modalities.Input, "image")
+				v := containsImageModality(m.Modalities.Input)
 				visionOverride = &v
 			case m.Architecture != nil && len(m.Architecture.InputModalities) > 0:
-				v := containsStringFold(m.Architecture.InputModalities, "image")
+				v := containsImageModality(m.Architecture.InputModalities)
 				visionOverride = &v
 			case m.SupportsVision != nil:
 				v := *m.SupportsVision
 				visionOverride = &v
-			case m.Capabilities != nil && m.Capabilities.Vision != nil:
-				v := *m.Capabilities.Vision
+			case m.Capabilities != nil && m.Capabilities.Vision != nil && m.Capabilities.Vision.Supported != nil:
+				v := *m.Capabilities.Vision.Supported
 				visionOverride = &v
 			}
 			var toolOverride *bool
@@ -523,11 +632,11 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 			case m.SupportsFunctionCalling != nil:
 				t := *m.SupportsFunctionCalling
 				toolOverride = &t
-			case m.Capabilities != nil && m.Capabilities.Tools != nil:
-				t := *m.Capabilities.Tools
+			case m.Capabilities != nil && m.Capabilities.Tools != nil && m.Capabilities.Tools.Supported != nil:
+				t := *m.Capabilities.Tools.Supported
 				toolOverride = &t
-			case m.Capabilities != nil && m.Capabilities.FunctionCalling != nil:
-				t := *m.Capabilities.FunctionCalling
+			case m.Capabilities != nil && m.Capabilities.FunctionCalling != nil && m.Capabilities.FunctionCalling.Supported != nil:
+				t := *m.Capabilities.FunctionCalling.Supported
 				toolOverride = &t
 			case len(m.SupportedParameters) > 0:
 				t := containsStringFold(m.SupportedParameters, "tools") || containsStringFold(m.SupportedParameters, "tool_choice")
@@ -584,6 +693,40 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				strings.HasPrefix(lowID, "auto/") ||
 				strings.EqualFold(strings.TrimSpace(m.OwnedBy), "group") ||
 				strings.HasSuffix(strings.ToLower(strings.TrimSpace(m.MagpieLabel)), "routing group")
+			nativeEndpoints := append([]string(nil), m.NativeEndpoints...)
+			if len(nativeEndpoints) == 0 && (strings.TrimSpace(m.RecommendedAPI) != "" || len(m.API) > 0) {
+				seenEp := make(map[string]bool, 4)
+				addWireEp := func(raw string) {
+					var ep string
+					switch strings.ToLower(strings.TrimSpace(raw)) {
+					case "messages", "anthropic-messages", "anthropic_messages", "/v1/messages":
+						ep = "/v1/messages"
+					case "responses", "openai-responses", "/v1/responses":
+						ep = "/v1/responses"
+					case "chat-completions", "openai-completions", "/v1/chat/completions":
+						ep = "/v1/chat/completions"
+					case "generate-content", "interactions", "google-generative-ai", "/v1beta/generatecontent":
+						ep = "/v1beta/generatecontent"
+					}
+					if ep != "" && !seenEp[ep] {
+						seenEp[ep] = true
+						nativeEndpoints = append(nativeEndpoints, ep)
+					}
+				}
+				if strings.TrimSpace(m.RecommendedAPI) != "" {
+					addWireEp(m.RecommendedAPI)
+				}
+				if len(m.API) > 0 {
+					apiKeys := make([]string, 0, len(m.API))
+					for k := range m.API {
+						apiKeys = append(apiKeys, k)
+					}
+					sort.Strings(apiKeys)
+					for _, k := range apiKeys {
+						addWireEp(k)
+					}
+				}
+			}
 			add(domain.CustomModelEntry{
 				ID:                 m.ID,
 				Name:               name,
@@ -594,7 +737,7 @@ func parseFetchedModels(api domain.ProviderAPI, body []byte) ([]domain.CustomMod
 				MaxTokens:          maxTok,
 				OwnedBy:            m.OwnedBy,
 				IsGroup:            isGroup,
-				NativeEndpoints:    m.NativeEndpoints,
+				NativeEndpoints:    nativeEndpoints,
 			}, reasonOverride, visionOverride, toolOverride)
 		}
 		if len(doc.Data) == 0 {

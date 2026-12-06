@@ -549,6 +549,11 @@ type desktop struct {
 	usageSchedHoveredDay         int // 0 = none, 1..7 = hovered day index + 1
 	quotaCockpitEntered          time.Time
 	quotaCockpitOpen             bool
+	providerQuotas               map[string]app.ProviderQuotaInfo
+	providerQuotasLoading        bool
+	usageQuotaLayout             int // 0 = cards/dials, 1 = compact matrix
+	usageQuotaSource             int // 0 = all, 1 = built-in subscriptions, 2 = custom model providers
+	usageSchedExpanded           bool
 	usageStats                   domain.UsageStats
 	usageStatsLoaded             bool
 	usageTrendMetric             int // 0 = turns, 1 = tokens

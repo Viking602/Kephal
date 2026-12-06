@@ -512,17 +512,21 @@ func (p *providerProxy) handleCodexChatBridge(w http.ResponseWriter, r *http.Req
 		writeProxyJSONError(w, http.StatusNotFound, fmt.Sprintf("Codex custom provider %q is not enabled or not configured", provID))
 		return
 	}
+	upstreamBase := strings.TrimRight(prov.BaseURL, "/")
+	if _, effURL, ok := domain.ResolveProviderEndpointForRuntime(prov, "codex"); ok && strings.TrimSpace(effURL) != "" {
+		upstreamBase = strings.TrimRight(effURL, "/")
+	}
 
 	apiKey := agent.ResolveAPIKeyRef(prov.APIKey, envVarsAsStrings(settings.ConfigFor("codex").Env))
 	subPath = "/" + strings.TrimLeft(subPath, "/")
 
 	if r.Method == http.MethodPost && (subPath == "/responses" || subPath == "/v1/responses") {
-		p.handleResponsesOverChatCompletions(w, r, prov, apiKey)
+		p.handleResponsesOverChatCompletions(w, r, prov, upstreamBase, apiKey)
 		return
 	}
 
 	// Non-responses paths (e.g. GET /models) forward directly with provider credentials.
-	targetURL := strings.TrimRight(prov.BaseURL, "/") + subPath
+	targetURL := upstreamBase + subPath
 	if r.URL.RawQuery != "" {
 		targetURL += "?" + r.URL.RawQuery
 	}
@@ -534,6 +538,9 @@ func (p *providerProxy) handleCodexChatBridge(w http.ResponseWriter, r *http.Req
 	copySafeForwardHeaders(upReq.Header, r.Header)
 	if apiKey != "" {
 		upReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	if domain.IsOpenCodeHostURL(targetURL) && upReq.Header.Get("User-Agent") == "" {
+		upReq.Header.Set("User-Agent", magpieClientUserAgent)
 	}
 	for hk, hv := range prov.Headers {
 		if hk != "" && hv != "" {
@@ -551,7 +558,7 @@ func (p *providerProxy) handleCodexChatBridge(w http.ResponseWriter, r *http.Req
 	streamCopyWithFlush(w, resp.Body)
 }
 
-func (p *providerProxy) handleResponsesOverChatCompletions(w http.ResponseWriter, r *http.Request, prov domain.CustomModelProvider, apiKey string) {
+func (p *providerProxy) handleResponsesOverChatCompletions(w http.ResponseWriter, r *http.Request, prov domain.CustomModelProvider, upstreamBase, apiKey string) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadRequest, "failed to read request body: "+err.Error())
@@ -563,7 +570,7 @@ func (p *providerProxy) handleResponsesOverChatCompletions(w http.ResponseWriter
 		return
 	}
 
-	endpoint := strings.TrimRight(prov.BaseURL, "/") + "/chat/completions"
+	endpoint := strings.TrimRight(upstreamBase, "/") + "/chat/completions"
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint, bytes.NewReader(chatReqBytes))
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadGateway, err.Error())
@@ -577,6 +584,14 @@ func (p *providerProxy) handleResponsesOverChatCompletions(w http.ResponseWriter
 	}
 	if apiKey != "" {
 		upReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	for _, sessHdr := range []string{"session_id", "x-opencode-session", "conversation_id"} {
+		if v := strings.TrimSpace(r.Header.Get(sessHdr)); v != "" {
+			upReq.Header.Set(sessHdr, v)
+		}
+	}
+	if domain.IsOpenCodeHostURL(endpoint) && upReq.Header.Get("User-Agent") == "" {
+		upReq.Header.Set("User-Agent", magpieClientUserAgent)
 	}
 	for hk, hv := range prov.Headers {
 		if hk != "" && hv != "" {

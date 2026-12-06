@@ -1383,6 +1383,14 @@ func (s *desktop) apiKeyPlaceholder(api domain.ProviderAPI) string {
 	}
 }
 
+func (s *desktop) apiKeyPlaceholderFor(prov domain.CustomModelProvider) string {
+	idLow := strings.ToLower(strings.TrimSpace(prov.ID))
+	if idLow == "opencode" || strings.HasPrefix(idLow, "opencode-") || domain.IsOpenCodeHostURL(prov.BaseURL) {
+		return "oc_sk_... or $OPENCODE_API_KEY"
+	}
+	return s.apiKeyPlaceholder(prov.API)
+}
+
 func (s *desktop) firstConnectedLoginProviderID() string {
 	for _, entry := range []struct {
 		rt string
@@ -1521,14 +1529,22 @@ func (s *desktop) addProviderFromPreset(pre domain.CustomProviderPreset) {
 	for i, m := range pre.DefaultModels {
 		models[i] = m.Clone(pre.API)
 	}
+	var protoURLs map[domain.ProviderAPI]string
+	if len(pre.ProtocolURLs) > 0 {
+		protoURLs = make(map[domain.ProviderAPI]string, len(pre.ProtocolURLs))
+		for k, v := range pre.ProtocolURLs {
+			protoURLs[k] = v
+		}
+	}
 	prov := domain.CustomModelProvider{
-		ID:      id,
-		Name:    name,
-		API:     pre.API,
-		BaseURL: pre.BaseURL,
-		Enabled: true,
-		Agents:  domain.NormalizeCustomProviderAgents(pre.API, pre.DefaultAgents),
-		Models:  models,
+		ID:           id,
+		Name:         name,
+		API:          pre.API,
+		BaseURL:      pre.BaseURL,
+		ProtocolURLs: protoURLs,
+		Enabled:      true,
+		Agents:       domain.NormalizeCustomProviderAgents(pre.API, pre.DefaultAgents),
+		Models:       models,
 	}
 	s.settingsDraft.ModelProviders = append(s.settingsDraft.ModelProviders, prov)
 	s.closeAddProviderWizard()
@@ -1655,10 +1671,14 @@ func (s *desktop) commitManualModelAdd(idx int) {
 }
 
 func providerProtocolShortLabelFor(s *desktop, api domain.ProviderAPI) string {
-	if domain.NormalizeProviderAPI(api) == domain.ProviderAPIMagpie {
+	switch domain.NormalizeProviderAPI(api) {
+	case domain.ProviderAPIMagpie:
 		return s.tr("Magpie")
+	case domain.ProviderAPIMulti:
+		return s.tr("Multi-API")
+	default:
+		return providerProtocolShortLabel(api)
 	}
-	return providerProtocolShortLabel(api)
 }
 
 func providerProtocolShortLabel(api domain.ProviderAPI) string {
@@ -1671,6 +1691,8 @@ func providerProtocolShortLabel(api domain.ProviderAPI) string {
 		return "Anthropic"
 	case domain.ProviderAPIMagpie:
 		return "Magpie"
+	case domain.ProviderAPIMulti:
+		return "Multi-API"
 	default:
 		return "OpenAI Chat"
 	}
@@ -1686,6 +1708,8 @@ func providerProtocolCompactLabel(api domain.ProviderAPI) string {
 		return "Anthropic"
 	case domain.ProviderAPIMagpie:
 		return "Magpie"
+	case domain.ProviderAPIMulti:
+		return "Multi"
 	default:
 		return "Chat"
 	}
@@ -1702,6 +1726,8 @@ func providerProtocolFullLabel(api domain.ProviderAPI) string {
 		base = "Anthropic Messages API"
 	case domain.ProviderAPIMagpie:
 		base = "Magpie Multi-Protocol Gateway"
+	case domain.ProviderAPIMulti:
+		base = "Multi-Protocol Auto Routing"
 	default:
 		base = "OpenAI Chat Completions API"
 	}
@@ -1737,6 +1763,31 @@ func computeProviderEndpointPreview(api domain.ProviderAPI, rawURL string) strin
 			root = u
 		}
 		return root + "  (/v1/messages · /v1/responses · /v1/chat/completions)"
+	case domain.ProviderAPIMulti:
+		if domain.IsOpenCodeGoURL(u) {
+			root := domain.OpenCodeGoRootURL(u)
+			if root == "" {
+				root = u
+			}
+			return root + "  (/openai/v1 · /anthropic/v1/messages · /google/v1beta)"
+		}
+		eps := domain.DeriveMultiProtocolURLs(u)
+		var parts []string
+		if ep := eps[domain.ProviderAPIOpenAIResponses]; ep != "" {
+			parts = append(parts, "OpenAI: "+ep)
+		} else if ep := eps[domain.ProviderAPIOpenAICompletions]; ep != "" {
+			parts = append(parts, "OpenAI: "+ep)
+		}
+		if ep := eps[domain.ProviderAPIAnthropic]; ep != "" {
+			parts = append(parts, "Anthropic: "+ep)
+		}
+		if ep := eps[domain.ProviderAPIGoogle]; ep != "" {
+			parts = append(parts, "Gemini: "+ep)
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "  ·  ")
+		}
+		return u
 	default:
 		return "POST " + u + "/chat/completions"
 	}

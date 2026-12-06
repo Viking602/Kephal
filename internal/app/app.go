@@ -60,6 +60,10 @@ type App struct {
 	quotaInFlight map[string]*probeCall
 	codexQuotaReset *probeCall
 	quotaSync     *quotaSyncState
+	provQuotaMu    sync.Mutex
+	provQuotaCache map[string]ProviderQuotaInfo
+	provQuotaHash  string
+	provQuotaAt    time.Time
 	proxyMu           sync.Mutex
 	providerProxy     *providerProxy
 	magpieSyncMu      sync.Mutex

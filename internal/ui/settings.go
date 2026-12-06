@@ -342,6 +342,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 								if tb.idx == 4 {
 									s.loadUsageStats()
 									s.hydrateCachedQuota("")
+									s.loadProviderQuotas(false)
 								} else if tb.idx == 6 {
 									s.loadExtensions(true)
 								} else if tb.idx == 7 {
@@ -703,6 +704,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 								if entry.idx == 4 {
 									s.loadUsageStats()
 									s.hydrateCachedQuota("")
+									s.loadProviderQuotas(false)
 								} else if entry.idx == 6 {
 									s.loadExtensions(true)
 								} else if entry.idx == 7 {

@@ -391,3 +391,169 @@ func TestModelCapabilitiesAndSuggestProviderSlug(t *testing.T) {
 		t.Fatalf("expected non-ASCII provider to derive host slug 'relay', got %q", zhProv.ID)
 	}
 }
+
+func TestOpenCodeGoPresetsAndURLHelpers(t *testing.T) {
+	byID := map[string]CustomProviderPreset{}
+	for _, pre := range BuiltinProviderPresets() {
+		byID[pre.ID] = pre
+	}
+
+	oc, ok := byID["opencode-go"]
+	if !ok {
+		t.Fatalf("expected BuiltinProviderPresets to include opencode-go")
+	}
+	for _, splitID := range []string{"opencode-go-anthropic", "deepseek-anthropic"} {
+		if _, splitExists := byID[splitID]; splitExists {
+			t.Fatalf("expected dual-protocol preset %q to be unified, not duplicated", splitID)
+		}
+	}
+	wantAgents := []string{"codex", "claude", "pi", "dim"}
+	if oc.Name != "OpenCode Go" || oc.API != ProviderAPIMulti || oc.BaseURL != "https://opencode.ai/inference/go" || oc.KeyPlaceholder != "oc_sk_..." || len(oc.DefaultModels) == 0 || !slices.Equal(oc.DefaultAgents, wantAgents) {
+		t.Fatalf("unexpected unified opencode-go preset: %+v", oc)
+	}
+
+	// All dual-protocol presets use ProviderAPIMulti and support all 4 compatible agents.
+	for _, multiID := range []string{"opencode-go", "deepseek", "openrouter", "zhipu", "kimi", "minimax", "qwen", "siliconflow", "newapi"} {
+		pre, exists := byID[multiID]
+		if !exists {
+			t.Fatalf("expected BuiltinProviderPresets to include %q", multiID)
+		}
+		if pre.API != ProviderAPIMulti || !slices.Equal(pre.DefaultAgents, wantAgents) {
+			t.Fatalf("expected %q to be unified multi-protocol with all 4 agents, got api=%q agents=%v", multiID, pre.API, pre.DefaultAgents)
+		}
+	}
+
+	// URL root normalization handles all official OpenCode Go endpoints and legacy /zen/go.
+	for _, tc := range [][2]string{
+		{"https://opencode.ai/inference/go", "https://opencode.ai/inference/go"},
+		{"https://opencode.ai/inference/go/openai/v1", "https://opencode.ai/inference/go"},
+		{"https://opencode.ai/inference/go/anthropic", "https://opencode.ai/inference/go"},
+		{"https://opencode.ai/inference/go/anthropic/v1/messages", "https://opencode.ai/inference/go"},
+		{"https://opencode.ai/inference/go/google/v1beta", "https://opencode.ai/inference/go"},
+		{"https://opencode.ai/zen/go/v1", "https://opencode.ai/inference/go"},
+	} {
+		if got := OpenCodeGoRootURL(tc[0]); got != tc[1] {
+			t.Fatalf("OpenCodeGoRootURL(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+
+	// Verify dual-protocol endpoint derivation for major vendors (CN & Global variants).
+	for _, tc := range []struct {
+		base    string
+		wantOAI string
+		wantAnt string
+	}{
+		{"https://api.deepseek.com/v1", "https://api.deepseek.com/v1", "https://api.deepseek.com/anthropic"},
+		{"https://openrouter.ai/api/v1", "https://openrouter.ai/api/v1", "https://openrouter.ai/api"},
+		{"https://open.bigmodel.cn/api/paas/v4", "https://open.bigmodel.cn/api/paas/v4", "https://open.bigmodel.cn/api/anthropic"},
+		{"https://open.bigmodel.cn/api/coding/paas/v4", "https://open.bigmodel.cn/api/coding/paas/v4", "https://open.bigmodel.cn/api/anthropic"},
+		{"https://api.kimi.com/coding/v1", "https://api.kimi.com/coding/v1", "https://api.kimi.com/coding"},
+		{"https://api.minimaxi.com/v1", "https://api.minimaxi.com/v1", "https://api.minimaxi.com/anthropic"},
+		{"https://api.minimax.io/v1", "https://api.minimax.io/v1", "https://api.minimax.io/anthropic"},
+		{"https://api.siliconflow.cn/v1", "https://api.siliconflow.cn/v1", "https://api.siliconflow.cn"},
+		{"https://dashscope.aliyuncs.com/compatible-mode/v1", "https://dashscope.aliyuncs.com/compatible-mode/v1", "https://dashscope.aliyuncs.com/apps/anthropic"},
+		{"https://relay.example.com/v1", "https://relay.example.com/v1", "https://relay.example.com"},
+	} {
+		eps := DeriveMultiProtocolURLs(tc.base)
+		if eps[ProviderAPIOpenAICompletions] != tc.wantOAI || eps[ProviderAPIAnthropic] != tc.wantAnt {
+			t.Fatalf("DeriveMultiProtocolURLs(%q) = %+v, want OAI=%q Ant=%q", tc.base, eps, tc.wantOAI, tc.wantAnt)
+		}
+	}
+
+	// Verify DeepSeek multi-protocol routing: Codex -> Chat /v1, Claude -> Anthropic /anthropic.
+	ds := (CustomModelProvider{
+		ID:      "deepseek",
+		Name:    "DeepSeek",
+		API:     ProviderAPIMulti,
+		BaseURL: "https://api.deepseek.com/v1",
+		APIKey:  "sk-ds",
+		Enabled: true,
+		Agents:  wantAgents,
+		Models:  []CustomModelEntry{{ID: "deepseek-chat", Enabled: true}},
+	}).Clone()
+	if api, u, ok := ResolveProviderEndpointForRuntime(ds, "codex"); !ok || api != ProviderAPIOpenAICompletions || u != "https://api.deepseek.com/v1" {
+		t.Fatalf("DeepSeek codex endpoint = (%q, %q, %v)", api, u, ok)
+	}
+	if api, u, ok := ResolveProviderEndpointForRuntime(ds, "claude"); !ok || api != ProviderAPIAnthropic || u != "https://api.deepseek.com/anthropic" {
+		t.Fatalf("DeepSeek claude endpoint = (%q, %q, %v)", api, u, ok)
+	}
+
+	// OpenRouter multi-protocol routes Claude models over native Anthropic in Pi & DimAgent.
+	orProv := (CustomModelProvider{
+		ID:      "openrouter",
+		Name:    "OpenRouter",
+		API:     ProviderAPIMulti,
+		BaseURL: "https://openrouter.ai/api/v1",
+		APIKey:  "sk-or",
+		Enabled: true,
+		Agents:  wantAgents,
+		Models: []CustomModelEntry{
+			{ID: "anthropic/claude-sonnet-4-6", Enabled: true},
+			{ID: "deepseek/deepseek-r1", Enabled: true},
+		},
+	}).Clone()
+	if api, u, ok := ResolveMagpieModelEndpointForRuntime(orProv, orProv.Models[0], "pi"); !ok || api != ProviderAPIAnthropic || u != "https://openrouter.ai/api" {
+		t.Fatalf("OpenRouter Claude model on Pi = (%q, %q, %v)", api, u, ok)
+	}
+	if api, u, ok := ResolveMagpieModelEndpointForRuntime(orProv, orProv.Models[1], "pi"); !ok || api != ProviderAPIOpenAICompletions || u != "https://openrouter.ai/api/v1" {
+		t.Fatalf("OpenRouter DeepSeek model on Pi = (%q, %q, %v)", api, u, ok)
+	}
+
+	// Verify automatic per-runtime & per-model routing for OpenCode Go across Codex, Claude Code, Pi, and DimAgent.
+	prov := (CustomModelProvider{
+		ID:      "opencode-go",
+		Name:    "OpenCode Go",
+		API:     ProviderAPIMulti,
+		BaseURL: "https://opencode.ai/inference/go/openai/v1",
+		APIKey:  "oc_sk_test",
+		Enabled: true,
+		Agents:  wantAgents,
+		Models: []CustomModelEntry{
+			{ID: "kimi-k3.1-pro", Enabled: true, NativeEndpoints: []string{"/v1/chat/completions"}},
+			{ID: "gpt-6-luna", Enabled: true, NativeEndpoints: []string{"/v1/responses"}},
+			{ID: "claude-haiku-5-5", Enabled: true, NativeEndpoints: []string{"/v1/messages"}},
+			{ID: "gemini-4-argon", Enabled: true, NativeEndpoints: []string{"/v1beta/generateContent"}},
+		},
+	}).Clone()
+	if prov.BaseURL != "https://opencode.ai/inference/go" {
+		t.Fatalf("expected Clone() to canonicalize OpenCode Go BaseURL to root, got %q", prov.BaseURL)
+	}
+
+	// Codex always routes over Responses at /openai/v1; Claude Code always routes over Anthropic at /anthropic.
+	if api, u, ok := ResolveProviderEndpointForRuntime(prov, "codex"); !ok || api != ProviderAPIOpenAIResponses || u != "https://opencode.ai/inference/go/openai/v1" {
+		t.Fatalf("ResolveProviderEndpointForRuntime(codex) = (%q, %q, %v)", api, u, ok)
+	}
+	if api, u, ok := ResolveProviderEndpointForRuntime(prov, "claude"); !ok || api != ProviderAPIAnthropic || u != "https://opencode.ai/inference/go/anthropic" {
+		t.Fatalf("ResolveProviderEndpointForRuntime(claude) = (%q, %q, %v)", api, u, ok)
+	}
+
+	// Multi-protocol runtimes (Pi, DimAgent) automatically pick each model's native protocol & endpoint.
+	for _, rt := range []string{"pi", "dim"} {
+		if api, u, ok := ResolveMagpieModelEndpointForRuntime(prov, prov.Models[0], rt); !ok || api != ProviderAPIOpenAICompletions || u != "https://opencode.ai/inference/go/openai/v1" {
+			t.Fatalf("kimi-k3.1-pro on %s = (%q, %q, %v)", rt, api, u, ok)
+		}
+		if api, u, ok := ResolveMagpieModelEndpointForRuntime(prov, prov.Models[1], rt); !ok || api != ProviderAPIOpenAIResponses || u != "https://opencode.ai/inference/go/openai/v1" {
+			t.Fatalf("gpt-6-luna on %s = (%q, %q, %v)", rt, api, u, ok)
+		}
+		if api, u, ok := ResolveMagpieModelEndpointForRuntime(prov, prov.Models[2], rt); !ok || api != ProviderAPIAnthropic || u != "https://opencode.ai/inference/go/anthropic" {
+			t.Fatalf("claude-haiku-5-5 on %s = (%q, %q, %v)", rt, api, u, ok)
+		}
+		if api, u, ok := ResolveMagpieModelEndpointForRuntime(prov, prov.Models[3], rt); !ok || api != ProviderAPIGoogle || u != "https://opencode.ai/inference/go/google/v1beta" {
+			t.Fatalf("gemini-4-argon on %s = (%q, %q, %v)", rt, api, u, ok)
+		}
+	}
+
+	// Capabilities surface each model's native protocol label cleanly.
+	if got := prov.Models[0].ResolveCapabilities(ProviderAPIMulti).NativeProtocol; got != "OpenAI Chat" {
+		t.Fatalf("expected OpenAI Chat native protocol, got %q", got)
+	}
+	if got := prov.Models[1].ResolveCapabilities(ProviderAPIMulti).NativeProtocol; got != "Responses" {
+		t.Fatalf("expected Responses native protocol, got %q", got)
+	}
+	if got := prov.Models[2].ResolveCapabilities(ProviderAPIMulti).NativeProtocol; got != "Anthropic" {
+		t.Fatalf("expected Anthropic native protocol, got %q", got)
+	}
+	if got := prov.Models[3].ResolveCapabilities(ProviderAPIMulti).NativeProtocol; got != "Gemini" {
+		t.Fatalf("expected Gemini native protocol, got %q", got)
+	}
+}

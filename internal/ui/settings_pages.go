@@ -148,7 +148,7 @@ func (s *desktop) settingsStoragePage(c *ui.Context, p palette) {
 func (s *desktop) settingsUsagePage(c *ui.Context, p palette, narrow bool) {
 	s.settingsPageHeader(c, p, s.tr("Usage & stats"),
 		s.tr("Overview of sessions, agent turns, token usage, and project activity on this machine."), func() {
-			settingsGlassButton(c, p, "usage-header-refresh", s.tr("Refresh quota"), kubai.RefreshCw(), true, s.probing, false, func() {
+			settingsGlassButton(c, p, "usage-header-refresh", s.tr("Refresh quota"), kubai.RefreshCw(), true, s.probing || s.providerQuotasLoading, false, func() {
 				s.probeForceQuota()
 				s.loadUsageStats()
 			})

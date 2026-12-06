@@ -1069,6 +1069,44 @@ func TestMagpieStartupConnectionForDim(t *testing.T) {
 	if startupAnt == nil || startupAnt.Connection == nil || startupAnt.Connection.APIFormat != "anthropic" || startupAnt.Connection.BaseURL != "http://127.0.0.1:3425" || startupAnt.Connection.APIKey != "magpie-dim" {
 		t.Fatalf("expected Anthropic-native Magpie model to route via anthropic root in Dim, got %+v", startupAnt)
 	}
+
+	// Unified multi-protocol OpenCode Go routes each model to its native API/endpoint and injects session + User-Agent headers.
+	oc := (domain.CustomModelProvider{
+		ID:      "opencode-go",
+		Name:    "OpenCode Go",
+		API:     domain.ProviderAPIMulti,
+		BaseURL: domain.OpenCodeGoBaseURLForAPI(domain.ProviderAPIMulti),
+		APIKey:  "oc_sk_secret",
+		Enabled: true,
+		Agents:  []string{"codex", "claude", "pi", "dim"},
+		Models: []domain.CustomModelEntry{
+			{ID: "kimi-k3.1-pro", Name: "Kimi K3.1 Pro", Enabled: true, Reasoning: true, ContextWindow: 1_048_576, MaxTokens: 1_048_576, NativeEndpoints: []string{"/v1/chat/completions"}},
+			{ID: "claude-haiku-5-5", Name: "Claude Haiku 5.5", Enabled: true, Reasoning: true, ContextWindow: 1_000_000, MaxTokens: 128_000, NativeEndpoints: []string{"/v1/messages"}},
+		},
+	}).Clone()
+	_, startupOC, boundOC, _ := resolveDimCustomModel(agent.Spec{
+		Thread:         domain.Thread{ID: "thr-12345"},
+		ModelProviders: []domain.CustomModelProvider{oc},
+	}, "opencode-go/kimi-k3.1-pro")
+	if boundOC != "opencode-go/kimi-k3.1-pro" || startupOC == nil || startupOC.Connection == nil {
+		t.Fatalf("unexpected OpenCode Go Dim resolution: bound=%q startup=%+v", boundOC, startupOC)
+	}
+	if startupOC.Connection.APIFormat != "openai-compatible" || startupOC.Connection.BaseURL != "https://opencode.ai/inference/go/openai/v1" {
+		t.Fatalf("expected kimi-k3.1-pro to route via openai-compatible /openai/v1, got %+v", startupOC.Connection)
+	}
+	if startupOC.Connection.Headers["x-opencode-session"] != "ses_thr-12345" || startupOC.Connection.Headers["User-Agent"] != "Kephal/1.0" {
+		t.Fatalf("expected OpenCode Go session & user-agent headers, got %+v", startupOC.Connection.Headers)
+	}
+	_, startupOCAnth, _, _ := resolveDimCustomModel(agent.Spec{
+		Thread:         domain.Thread{ID: "thr-12345"},
+		ModelProviders: []domain.CustomModelProvider{oc},
+	}, "opencode-go/claude-haiku-5-5")
+	if startupOCAnth == nil || startupOCAnth.Connection == nil || startupOCAnth.Connection.APIFormat != "anthropic" || startupOCAnth.Connection.BaseURL != "https://opencode.ai/inference/go/anthropic" {
+		t.Fatalf("expected claude-haiku-5-5 to route via anthropic /anthropic, got %+v", startupOCAnth)
+	}
+	if startupOCAnth.Connection.Headers["x-opencode-session"] != "ses_thr-12345" {
+		t.Fatalf("expected x-opencode-session on Anthropic OpenCode Go route, got %+v", startupOCAnth.Connection.Headers)
+	}
 }
 
 func TestDimServiceTierParsingAndMagpieProxyRouting(t *testing.T) {

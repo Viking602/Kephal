@@ -258,6 +258,12 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 			_ = json.Unmarshal(req.Params, &p)
 		}
 		return a.detectLocalMagpie(ctx, p), nil
+	case "providers.quotas":
+		var p ProviderQuotasParams
+		if len(req.Params) > 0 {
+			_ = json.Unmarshal(req.Params, &p)
+		}
+		return a.fetchProviderQuotas(ctx, p), nil
 	case "extensions.get":
 		p, err := params[ExtensionsQueryParams](req)
 		if err != nil {

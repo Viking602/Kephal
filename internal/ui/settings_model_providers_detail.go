@@ -172,17 +172,24 @@ func (s *desktop) settingsProviderDetailEditor(c *ui.Context, p palette, idx int
 							ui.Text(c, preview).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 						})
 						s.renderProtocolSegmentedControl(c, p, "mp-proto-"+provID, api, func(nextAPI domain.ProviderAPI) {
+							prevAPI := domain.NormalizeProviderAPI(s.settingsDraft.ModelProviders[idx].API)
 							s.settingsDraft.ModelProviders[idx].API = nextAPI
-							s.settingsDraft.ModelProviders[idx].Agents = domain.NormalizeCustomProviderAgents(nextAPI, s.settingsDraft.ModelProviders[idx].Agents)
+							if prevAPI != nextAPI && domain.IsMultiProtocolProviderAPI(nextAPI) {
+								s.settingsDraft.ModelProviders[idx].Agents = domain.RuntimeIDsSupportingProviderAPI(nextAPI)
+							} else {
+								s.settingsDraft.ModelProviders[idx].Agents = domain.NormalizeCustomProviderAgents(nextAPI, s.settingsDraft.ModelProviders[idx].Agents)
+							}
 							for mi := range s.settingsDraft.ModelProviders[idx].Models {
 								s.settingsDraft.ModelProviders[idx].Models[mi].Agents = domain.NormalizeCustomModelAgents(nextAPI, s.settingsDraft.ModelProviders[idx].Models[mi].Agents)
 							}
 							s.mp.newModelAgents = domain.NormalizeCustomModelAgents(nextAPI, s.mp.newModelAgents)
+							curURL := strings.TrimSpace(s.settingsDraft.ModelProviders[idx].BaseURL)
 							if nextAPI == domain.ProviderAPIMagpie {
-								curURL := strings.TrimSpace(s.settingsDraft.ModelProviders[idx].BaseURL)
-								if curURL == "" || curURL == "https://api.example.com/v1" {
+								if curURL == "" || curURL == "https://api.example.com/v1" || curURL == "https://api.example.com" {
 									s.settingsDraft.ModelProviders[idx].BaseURL = s.defaultMagpieBaseURL()
 								}
+							} else if adapted := domain.MultiProtocolBaseURLForSwitch(curURL, s.settingsDraft.ModelProviders[idx].ProtocolURLs, nextAPI); adapted != "" {
+								s.settingsDraft.ModelProviders[idx].BaseURL = adapted
 							}
 						})
 					})
@@ -203,6 +210,8 @@ func (s *desktop) settingsProviderDetailEditor(c *ui.Context, p palette, idx int
 						switch api {
 						case domain.ProviderAPIMagpie:
 							urlPh = "http://127.0.0.1:3425"
+						case domain.ProviderAPIMulti:
+							urlPh = "https://api.example.com/v1"
 						case domain.ProviderAPIAnthropic:
 							urlPh = "https://api.anthropic.com"
 						case domain.ProviderAPIGoogle:
@@ -248,7 +257,7 @@ func (s *desktop) settingsProviderDetailEditor(c *ui.Context, p palette, idx int
 									})
 								} else {
 									ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-										s.mpGlassTextField(c, p, "mp-key-"+provID, &s.settingsDraft.ModelProviders[idx].APIKey, s.apiKeyPlaceholder(api), true, 32)
+										s.mpGlassTextField(c, p, "mp-key-"+provID, &s.settingsDraft.ModelProviders[idx].APIKey, s.apiKeyPlaceholderFor(s.settingsDraft.ModelProviders[idx]), true, 32)
 									})
 								}
 								eyeLbl := s.tr("Show key")
@@ -493,13 +502,14 @@ func (s *desktop) renderCustomHeadersRow(c *ui.Context, p palette, keyPrefix str
 
 func (s *desktop) renderProtocolSegmentedControl(c *ui.Context, p palette, keyPrefix string, api domain.ProviderAPI, onChange func(domain.ProviderAPI)) {
 	protoOrder := []domain.ProviderAPI{
+		domain.ProviderAPIMulti,
 		domain.ProviderAPIOpenAICompletions,
 		domain.ProviderAPIOpenAIResponses,
 		domain.ProviderAPIAnthropic,
 		domain.ProviderAPIGoogle,
 		domain.ProviderAPIMagpie,
 	}
-	protoLabels := []string{"OpenAI Chat", "Responses", "Anthropic", "Gemini", s.tr("Magpie")}
+	protoLabels := []string{s.tr("Multi-API"), "OpenAI Chat", "Responses", "Anthropic", "Gemini", s.tr("Magpie")}
 	protoIdx := 0
 	for i, pa := range protoOrder {
 		if pa == api {

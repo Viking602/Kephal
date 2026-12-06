@@ -15,7 +15,28 @@ const (
 	ProviderAPIGoogle            ProviderAPI = "google-generative-ai"
 	ProviderAPIAnthropic         ProviderAPI = "anthropic-messages"
 	ProviderAPIMagpie            ProviderAPI = "magpie"
+	ProviderAPIMulti             ProviderAPI = "multi"
 )
+
+// multiProtocolWirePreference orders concrete wire protocols when selecting a
+// provider-level default for a generic multi-protocol provider (`ProviderAPIMulti`).
+var multiProtocolWirePreference = []ProviderAPI{
+	ProviderAPIOpenAIResponses,
+	ProviderAPIOpenAICompletions,
+	ProviderAPIAnthropic,
+	ProviderAPIGoogle,
+}
+
+// IsMultiProtocolProviderAPI reports whether api dynamically resolves a concrete
+// wire protocol and endpoint per runtime / per model (such as Magpie or Multi-API).
+func IsMultiProtocolProviderAPI(api ProviderAPI) bool {
+	switch NormalizeProviderAPI(api) {
+	case ProviderAPIMagpie, ProviderAPIMulti:
+		return true
+	default:
+		return false
+	}
+}
 
 // magpieWirePreference orders the concrete wire protocols resolved dynamically
 // for a multi-protocol Magpie gateway according to each runtime's SupportedAPIs.
@@ -47,9 +68,252 @@ func NormalizeProviderAPI(raw ProviderAPI) ProviderAPI {
 		return ProviderAPIAnthropic
 	case "magpie", "magpie-gateway":
 		return ProviderAPIMagpie
+	case "multi", "multi-protocol", "opencode-go", "opencode_go", "opencode":
+		return ProviderAPIMulti
 	default:
 		return ProviderAPIOpenAICompletions
 	}
+}
+
+// OpenCodeGoRootURL canonicalizes an OpenCode Go URL or path to its multi-protocol
+// root (e.g. `https://opencode.ai/inference/go`), stripping protocol-specific suffixes
+// and upgrading legacy `/zen/go` paths so per-runtime endpoints can be derived cleanly.
+func OpenCodeGoRootURL(raw string) string {
+	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if u == "" {
+		return ""
+	}
+	low := strings.ToLower(u)
+	for _, suf := range []string{
+		"/openai/v1/chat/completions",
+		"/openai/v1/responses",
+		"/openai/v1/models",
+		"/openai/v1",
+		"/openai",
+		"/anthropic/v1/messages",
+		"/anthropic/v1/models",
+		"/anthropic/v1",
+		"/anthropic",
+		"/google/v1beta/models",
+		"/google/v1beta",
+		"/google",
+		"/v1/chat/completions",
+		"/v1/responses",
+		"/v1/messages",
+		"/v1/models",
+		"/v1beta",
+		"/v1",
+	} {
+		if strings.HasSuffix(low, suf) {
+			u = strings.TrimRight(u[:len(u)-len(suf)], "/")
+			low = strings.ToLower(u)
+			break
+		}
+	}
+	if strings.HasSuffix(low, "/zen/go") {
+		u = u[:len(u)-len("/zen/go")] + "/inference/go"
+	}
+	return strings.TrimRight(u, "/")
+}
+
+// OpenCodeGoBaseURLForAPI returns the canonical OpenCode Go base URL for wire protocol api.
+func OpenCodeGoBaseURLForAPI(api ProviderAPI) string {
+	const root = "https://opencode.ai/inference/go"
+	switch NormalizeProviderAPI(api) {
+	case ProviderAPIMulti:
+		return root
+	case ProviderAPIAnthropic:
+		return root + "/anthropic"
+	case ProviderAPIGoogle:
+		return root + "/google/v1beta"
+	default:
+		return root + "/openai/v1"
+	}
+}
+
+func isOpenCodeGoPath(path string) bool {
+	low := strings.ToLower(strings.TrimSpace(path))
+	return strings.HasPrefix(low, "/inference/go") || strings.HasPrefix(low, "/zen/go")
+}
+
+// DeriveMultiProtocolURLs derives concrete per-protocol endpoints from a multi-protocol
+// provider's BaseURL for well-known dual/multi-protocol vendors as well as generic
+// New API / One API relays.
+func DeriveMultiProtocolURLs(rawURL string) map[ProviderAPI]string {
+	uStr := strings.TrimRight(strings.TrimSpace(rawURL), "/")
+	if uStr == "" {
+		return nil
+	}
+	u, err := url.Parse(uStr)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil
+	}
+	origin := u.Scheme + "://" + u.Host
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	pathLow := strings.ToLower(strings.TrimSpace(u.Path))
+
+	// 1. OpenCode Go (either hosted opencode.ai or local/test mirror using /inference/go or /zen/go).
+	if ((host == "opencode.ai" || strings.HasSuffix(host, ".opencode.ai")) && isOpenCodeGoPath(pathLow)) ||
+		isOpenCodeGoPath(pathLow) {
+		root := OpenCodeGoRootURL(uStr)
+		return map[ProviderAPI]string{
+			ProviderAPIOpenAIResponses:   root + "/openai/v1",
+			ProviderAPIOpenAICompletions: root + "/openai/v1",
+			ProviderAPIAnthropic:         root + "/anthropic",
+			ProviderAPIGoogle:            root + "/google/v1beta",
+		}
+	}
+
+	// 2. Well-known dual-protocol cloud providers (OpenAI Chat + Anthropic Messages).
+	switch {
+	case host == "api.deepseek.com":
+		return map[ProviderAPI]string{
+			ProviderAPIOpenAICompletions: origin + "/v1",
+			ProviderAPIAnthropic:         origin + "/anthropic",
+		}
+	case host == "openrouter.ai" || host == "www.openrouter.ai":
+		return map[ProviderAPI]string{
+			ProviderAPIOpenAICompletions: origin + "/api/v1",
+			ProviderAPIAnthropic:         origin + "/api",
+		}
+	case host == "open.bigmodel.cn" || host == "api.z.ai":
+		chatURL := origin + "/api/paas/v4"
+		if strings.Contains(pathLow, "/coding") {
+			chatURL = origin + "/api/coding/paas/v4"
+		}
+		return map[ProviderAPI]string{
+			ProviderAPIOpenAICompletions: chatURL,
+			ProviderAPIAnthropic:         origin + "/api/anthropic",
+		}
+	case host == "api.minimaxi.com" || host == "api.minimax.io":
+		return map[ProviderAPI]string{
+			ProviderAPIOpenAICompletions: origin + "/v1",
+			ProviderAPIAnthropic:         origin + "/anthropic",
+		}
+	case (host == "api.kimi.com" || host == "api.kimi.ai") && strings.Contains(pathLow, "/coding"):
+		return map[ProviderAPI]string{
+			ProviderAPIOpenAICompletions: origin + "/coding/v1",
+			ProviderAPIAnthropic:         origin + "/coding",
+		}
+	case host == "api.siliconflow.cn" || host == "api.siliconflow.com":
+		return map[ProviderAPI]string{
+			ProviderAPIOpenAICompletions: origin + "/v1",
+			ProviderAPIAnthropic:         origin,
+		}
+	case host == "dashscope.aliyuncs.com" || strings.HasSuffix(host, ".dashscope.aliyuncs.com") || strings.HasSuffix(host, ".maas.aliyuncs.com"):
+		return map[ProviderAPI]string{
+			ProviderAPIOpenAICompletions: origin + "/compatible-mode/v1",
+			ProviderAPIAnthropic:         origin + "/apps/anthropic",
+		}
+	}
+
+	// 3. Generic multi-protocol relay (e.g. New API / One API): OpenAI at <root>/v1, Anthropic at <root>.
+	root := MagpieBaseRootURL(uStr)
+	if strings.HasSuffix(strings.ToLower(root), "/anthropic") {
+		root = strings.TrimRight(root[:len(root)-len("/anthropic")], "/")
+	}
+	if root == "" {
+		return nil
+	}
+	return map[ProviderAPI]string{
+		ProviderAPIOpenAICompletions: root + "/v1",
+		ProviderAPIAnthropic:         root,
+	}
+}
+
+func urlHostLower(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Host))
+}
+
+// ResolveMultiProtocolURLs returns the effective per-protocol endpoint map for a
+// ProviderAPIMulti provider, combining host-aware derivation from BaseURL with any
+// explicit ProtocolURLs overrides whose host still matches BaseURL.
+func ResolveMultiProtocolURLs(p CustomModelProvider) map[ProviderAPI]string {
+	derived := DeriveMultiProtocolURLs(p.BaseURL)
+	if len(p.ProtocolURLs) == 0 {
+		return derived
+	}
+	baseHost := urlHostLower(p.BaseURL)
+	useExplicit := baseHost == ""
+	if !useExplicit {
+		for _, v := range p.ProtocolURLs {
+			if urlHostLower(v) == baseHost {
+				useExplicit = true
+				break
+			}
+		}
+	}
+	if !useExplicit {
+		return derived
+	}
+	out := make(map[ProviderAPI]string, len(derived)+len(p.ProtocolURLs))
+	for k, v := range derived {
+		out[k] = v
+	}
+	for k, v := range p.ProtocolURLs {
+		norm := NormalizeProviderAPI(k)
+		trimmed := strings.TrimRight(strings.TrimSpace(v), "/")
+		if trimmed != "" && !IsMultiProtocolProviderAPI(norm) {
+			out[norm] = trimmed
+		}
+	}
+	return out
+}
+
+// MultiProtocolBaseURLForSwitch returns an adapted BaseURL when the user switches
+// a provider's API protocol in Settings (e.g. Multi-API <-> Anthropic <-> OpenAI Chat).
+func MultiProtocolBaseURLForSwitch(curURL string, curProtocolURLs map[ProviderAPI]string, nextAPI ProviderAPI) string {
+	trimmed := strings.TrimSpace(curURL)
+	if trimmed == "" {
+		return ""
+	}
+	normNext := NormalizeProviderAPI(nextAPI)
+	if normNext == ProviderAPIMulti {
+		if IsOpenCodeGoURL(trimmed) {
+			return OpenCodeGoRootURL(trimmed)
+		}
+		eps := ResolveMultiProtocolURLs(CustomModelProvider{API: ProviderAPIMulti, BaseURL: trimmed, ProtocolURLs: curProtocolURLs})
+		if u := eps[ProviderAPIOpenAICompletions]; u != "" {
+			return u
+		}
+		if u := eps[ProviderAPIOpenAIResponses]; u != "" {
+			return u
+		}
+		return trimmed
+	}
+	eps := ResolveMultiProtocolURLs(CustomModelProvider{API: ProviderAPIMulti, BaseURL: trimmed, ProtocolURLs: curProtocolURLs})
+	if u := eps[normNext]; u != "" {
+		return u
+	}
+	return ""
+}
+
+// IsOpenCodeGoURL reports whether raw points at OpenCode's hosted Go / Console inference API.
+func IsOpenCodeGoURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host != "opencode.ai" && !strings.HasSuffix(host, ".opencode.ai") {
+		return false
+	}
+	path := strings.ToLower(strings.TrimSpace(u.Path))
+	return strings.HasPrefix(path, "/inference/go") || strings.HasPrefix(path, "/zen/go")
+}
+
+// IsOpenCodeHostURL reports whether raw points at opencode.ai (Console or Go).
+func IsOpenCodeHostURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "opencode.ai" || strings.HasSuffix(host, ".opencode.ai")
 }
 
 // MagpieBaseRootURL canonicalizes a Magpie gateway URL to its root origin/path
@@ -77,7 +341,7 @@ func ResolveProviderAPIForCap(api ProviderAPI, cap *CustomProviderCapability) (P
 		return "", false
 	}
 	norm := NormalizeProviderAPI(api)
-	if norm != ProviderAPIMagpie {
+	if !IsMultiProtocolProviderAPI(norm) {
 		return norm, slices.Contains(cap.SupportedAPIs, norm)
 	}
 	for _, cand := range magpieWirePreference {
@@ -125,14 +389,31 @@ func ResolveProviderEndpointForRuntime(p CustomModelProvider, rt string) (effect
 		return "", "", false
 	}
 	rawURL := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
-	if NormalizeProviderAPI(p.API) != ProviderAPIMagpie {
+	switch NormalizeProviderAPI(p.API) {
+	case ProviderAPIMagpie:
+		root := MagpieBaseRootURL(rawURL)
+		if root == "" {
+			return "", "", false
+		}
+		return magpieEndpointForWire(effectiveAPI, root), magpieURLForWire(effectiveAPI, root), true
+	case ProviderAPIMulti:
+		eps := ResolveMultiProtocolURLs(p)
+		if len(eps) == 0 {
+			return "", "", false
+		}
+		cap, hasCap := RuntimeCustomProviderCap(rt)
+		if !hasCap || len(cap.SupportedAPIs) == 0 {
+			return "", "", false
+		}
+		for _, cand := range multiProtocolWirePreference {
+			if targetURL := strings.TrimSpace(eps[cand]); targetURL != "" && slices.Contains(cap.SupportedAPIs, cand) {
+				return cand, targetURL, true
+			}
+		}
+		return "", "", false
+	default:
 		return effectiveAPI, rawURL, true
 	}
-	root := MagpieBaseRootURL(rawURL)
-	if root == "" {
-		return "", "", false
-	}
-	return magpieEndpointForWire(effectiveAPI, root), magpieURLForWire(effectiveAPI, root), true
 }
 
 func magpieEndpointForWire(effectiveAPI ProviderAPI, _ string) ProviderAPI {
@@ -153,25 +434,41 @@ func magpieURLForWire(effectiveAPI ProviderAPI, root string) string {
 }
 
 // ResolveMagpieModelEndpointForRuntime resolves the optimal concrete wire protocol and
-// base URL for executing a specific model entry m on provider p under runtime rt.
-// For Magpie gateways, runtimes that support both OpenAI Responses and Anthropic Messages
-// (such as Pi and DimAgent) automatically route Anthropic-native models (whose Magpie
-// `native_endpoints` advertise `/v1/messages` without `/v1/responses`) directly over
-// Anthropic Messages at `<root>` to preserve native thinking blocks and prompt caching.
+// base URL for executing a specific model entry m on a multi-protocol provider p (Magpie
+// or Multi-API such as OpenCode Go, DeepSeek, Zhipu GLM, MiniMax, OpenRouter, etc.) under runtime rt.
 func ResolveMagpieModelEndpointForRuntime(p CustomModelProvider, m CustomModelEntry, rt string) (effectiveAPI ProviderAPI, baseURL string, ok bool) {
-	if NormalizeProviderAPI(p.API) != ProviderAPIMagpie {
+	normAPI := NormalizeProviderAPI(p.API)
+	if !IsMultiProtocolProviderAPI(normAPI) {
 		return ResolveProviderEndpointForRuntime(p, rt)
-	}
-	root := MagpieBaseRootURL(p.BaseURL)
-	if root == "" {
-		return "", "", false
 	}
 	cap, hasCap := RuntimeCustomProviderCap(rt)
 	if !hasCap || len(cap.SupportedAPIs) == 0 {
 		return "", "", false
 	}
-	if m.PrefersAnthropicNative() && slices.Contains(cap.SupportedAPIs, ProviderAPIAnthropic) {
-		return ProviderAPIAnthropic, root, true
+	switch normAPI {
+	case ProviderAPIMagpie:
+		root := MagpieBaseRootURL(p.BaseURL)
+		if root == "" {
+			return "", "", false
+		}
+		if m.PrefersAnthropicNative() && slices.Contains(cap.SupportedAPIs, ProviderAPIAnthropic) {
+			return ProviderAPIAnthropic, root, true
+		}
+	case ProviderAPIMulti:
+		eps := ResolveMultiProtocolURLs(p)
+		if len(eps) == 0 {
+			return "", "", false
+		}
+		if prefAPI, hasPref := m.PreferredNativeAPI(); hasPref && slices.Contains(cap.SupportedAPIs, prefAPI) {
+			if targetURL := strings.TrimSpace(eps[prefAPI]); targetURL != "" {
+				return prefAPI, targetURL, true
+			}
+		}
+		if strings.Contains(strings.ToLower(strings.TrimSpace(m.ID)), "claude") && slices.Contains(cap.SupportedAPIs, ProviderAPIAnthropic) {
+			if targetURL := strings.TrimSpace(eps[ProviderAPIAnthropic]); targetURL != "" {
+				return ProviderAPIAnthropic, targetURL, true
+			}
+		}
 	}
 	return ResolveProviderEndpointForRuntime(p, rt)
 }
@@ -317,11 +614,11 @@ func InferModelReasoning(id string) bool {
 		return false
 	}
 	for _, kw := range []string{
-		"gpt-5", "gpt-6", "o1", "o3", "o4", "codex", "reasoner", "deepseek-r1", "r1-",
-		"thinking", "qwq", "qwen3", "qwen-3", "claude-3-7", "claude-3.7", "claude-sonnet-4",
-		"claude-opus-4", "claude-haiku-4", "claude-opus-5", "claude-sonnet-5",
+		"gpt-5", "gpt-6", "o1", "o3", "o4", "codex", "reasoner", "deepseek-r1", "deepseek-v4", "r1-",
+		"thinking", "qwq", "qwen3", "qwen-3", "qwen4", "qwen-4", "claude-3-7", "claude-3.7", "claude-sonnet-4",
+		"claude-opus-4", "claude-haiku-4", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5",
 		"gemini-2.5", "gemini-3", "gemini-4", "grok-3-mini", "grok-4", "glm-4.7", "glm-5",
-		"kimi-k2", "kimi-for-coding", "minimax-m2", "minimax-m1",
+		"kimi-k2", "kimi-k3", "kimi-for-coding", "minimax-m2", "minimax-m1", "minimax-m3", "minimax-m4", "mimo-v2",
 	} {
 		if strings.Contains(low, kw) {
 			return true
@@ -418,8 +715,24 @@ func (m CustomModelEntry) ResolveCapabilities(api ProviderAPI) ModelCapabilities
 		}
 	}
 	nativeProto := ""
-	if NormalizeProviderAPI(api) == ProviderAPIMagpie && m.PrefersAnthropicNative() {
-		nativeProto = "Anthropic"
+	switch NormalizeProviderAPI(api) {
+	case ProviderAPIMagpie:
+		if m.PrefersAnthropicNative() {
+			nativeProto = "Anthropic"
+		}
+	case ProviderAPIMulti:
+		if prefAPI, ok := m.PreferredNativeAPI(); ok {
+			switch prefAPI {
+			case ProviderAPIAnthropic:
+				nativeProto = "Anthropic"
+			case ProviderAPIOpenAIResponses:
+				nativeProto = "Responses"
+			case ProviderAPIOpenAICompletions:
+				nativeProto = "OpenAI Chat"
+			case ProviderAPIGoogle:
+				nativeProto = "Gemini"
+			}
+		}
 	}
 	return ModelCapabilities{
 		Reasoning:       m.Reasoning || len(efforts) > 0,
@@ -619,6 +932,24 @@ func (m CustomModelEntry) PrefersAnthropicNative() bool {
 	return hasMessages && !hasResponses
 }
 
+// PreferredNativeAPI returns the first recognized wire protocol declared in NativeEndpoints
+// (ordered by upstream recommendation, such as OpenCode Go's `recommended_api`).
+func (m CustomModelEntry) PreferredNativeAPI() (ProviderAPI, bool) {
+	for _, ep := range m.NativeEndpoints {
+		switch strings.ToLower(strings.TrimSpace(ep)) {
+		case "/v1/messages", "messages", "anthropic-messages", "anthropic_messages":
+			return ProviderAPIAnthropic, true
+		case "/v1/responses", "responses", "openai-responses":
+			return ProviderAPIOpenAIResponses, true
+		case "/v1/chat/completions", "chat-completions", "openai-completions":
+			return ProviderAPIOpenAICompletions, true
+		case "/v1beta/generatecontent", "generate-content", "interactions", "google-generative-ai":
+			return ProviderAPIGoogle, true
+		}
+	}
+	return "", false
+}
+
 // EffectiveAgents returns the target agent IDs for this model under parent provider p.
 func (m CustomModelEntry) EffectiveAgents(p CustomModelProvider) []string {
 	api := NormalizeProviderAPI(p.API)
@@ -650,23 +981,31 @@ func (m CustomModelEntry) SupportsRuntime(p CustomModelProvider, rt string) bool
 // CustomModelProvider defines a user-added model provider (Cindy-style) whose models
 // can be executed by selected agents (currently Pi and Codex).
 type CustomModelProvider struct {
-	ID      string             `json:"id"`
-	Name    string             `json:"name"`
-	API     ProviderAPI        `json:"api"`
-	BaseURL string             `json:"base_url"`
-	APIKey  string             `json:"api_key,omitempty"`
-	Headers map[string]string  `json:"headers,omitempty"`
-	Enabled bool               `json:"enabled"`
-	Agents  []string           `json:"agents,omitempty"` // Target agents within {"pi","codex"}
-	Models  []CustomModelEntry `json:"models,omitempty"`
+	ID           string                 `json:"id"`
+	Name         string                 `json:"name"`
+	API          ProviderAPI            `json:"api"`
+	BaseURL      string                 `json:"base_url"`
+	ProtocolURLs map[ProviderAPI]string `json:"protocol_urls,omitempty"`
+	APIKey       string                 `json:"api_key,omitempty"`
+	Headers      map[string]string      `json:"headers,omitempty"`
+	Enabled      bool                   `json:"enabled"`
+	Agents       []string               `json:"agents,omitempty"` // Target agents within eligible runtimes
+	Models       []CustomModelEntry     `json:"models,omitempty"`
 }
 
 // Clone returns a normalized deep copy of CustomModelProvider.
 func (p CustomModelProvider) Clone() CustomModelProvider {
 	api := NormalizeProviderAPI(p.API)
 	baseURL := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
-	if api == ProviderAPIMagpie && baseURL != "" {
-		baseURL = MagpieBaseRootURL(baseURL)
+	switch api {
+	case ProviderAPIMagpie:
+		if baseURL != "" {
+			baseURL = MagpieBaseRootURL(baseURL)
+		}
+	case ProviderAPIMulti:
+		if baseURL != "" && IsOpenCodeGoURL(baseURL) {
+			baseURL = OpenCodeGoRootURL(baseURL)
+		}
 	}
 	out := CustomModelProvider{
 		ID:      SanitizeProviderSlug(p.ID),
@@ -676,6 +1015,19 @@ func (p CustomModelProvider) Clone() CustomModelProvider {
 		APIKey:  strings.TrimSpace(p.APIKey),
 		Enabled: p.Enabled,
 		Agents:  NormalizeCustomProviderAgents(api, p.Agents),
+	}
+	if len(p.ProtocolURLs) > 0 {
+		out.ProtocolURLs = make(map[ProviderAPI]string, len(p.ProtocolURLs))
+		for k, v := range p.ProtocolURLs {
+			normK := NormalizeProviderAPI(k)
+			trimmedV := strings.TrimRight(strings.TrimSpace(v), "/")
+			if trimmedV != "" && !IsMultiProtocolProviderAPI(normK) {
+				out.ProtocolURLs[normK] = trimmedV
+			}
+		}
+		if len(out.ProtocolURLs) == 0 {
+			out.ProtocolURLs = nil
+		}
 	}
 	if out.Name == "" {
 		out.Name = out.ID
@@ -961,9 +1313,10 @@ func MergeConfiguredModelCatalog(rt string, base []ModelInfo, providers []Custom
 type CustomProviderPreset struct {
 	ID             string
 	Name           string
-	Category       string // "anthropic" | "openai" | "gateway" | "local"
+	Category       string // Legacy metadata ("anthropic" | "openai" | "gateway" | "local")
 	API            ProviderAPI
 	BaseURL        string
+	ProtocolURLs   map[ProviderAPI]string
 	DefaultAgents  []string
 	DefaultModels  []CustomModelEntry
 	KeyPlaceholder string
@@ -971,78 +1324,19 @@ type CustomProviderPreset struct {
 
 // BuiltinProviderPresets returns ready-to-use model provider templates with
 // default execution agents resolved dynamically from runtime capabilities.
+// Dual/multi-protocol vendors (OpenCode Go, DeepSeek, OpenRouter, Zhipu GLM,
+// Kimi Coding, MiniMax, SiliconFlow, Qwen DashScope, New API / One API, Magpie)
+// are unified into single entries that automatically route each compatible agent
+// and model to its corresponding protocol endpoint.
 func BuiltinProviderPresets() []CustomProviderPreset {
 	anthropicAgents := RuntimeIDsSupportingProviderAPI(ProviderAPIAnthropic)
 	responsesAgents := RuntimeIDsSupportingProviderAPI(ProviderAPIOpenAIResponses)
 	chatAgents := RuntimeIDsSupportingProviderAPI(ProviderAPIOpenAICompletions)
 	googleAgents := RuntimeIDsSupportingProviderAPI(ProviderAPIGoogle)
 	magpieAgents := RuntimeIDsSupportingProviderAPI(ProviderAPIMagpie)
+	multiAgents := RuntimeIDsSupportingProviderAPI(ProviderAPIMulti)
 
 	return []CustomProviderPreset{
-		// Anthropic protocol presets (Claude Code + Pi + DimAgent)
-		{
-			ID:             "anthropic-compat",
-			Name:           "Anthropic",
-			Category:       "anthropic",
-			API:            ProviderAPIAnthropic,
-			BaseURL:        "https://api.anthropic.com",
-			DefaultAgents:  anthropicAgents,
-			KeyPlaceholder: "sk-ant-...",
-			DefaultModels: []CustomModelEntry{
-				{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}, ContextWindow: 200_000, MaxTokens: 16384, InputImages: true},
-				{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}, ContextWindow: 200_000, MaxTokens: 16384, InputImages: true},
-			},
-		},
-		{
-			ID:             "deepseek-anthropic",
-			Name:           "DeepSeek (Anthropic)",
-			Category:       "anthropic",
-			API:            ProviderAPIAnthropic,
-			BaseURL:        "https://api.deepseek.com/anthropic",
-			DefaultAgents:  anthropicAgents,
-			KeyPlaceholder: "sk-...",
-			DefaultModels: []CustomModelEntry{
-				{ID: "deepseek-chat", Name: "DeepSeek V3", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192},
-				{ID: "deepseek-reasoner", Name: "DeepSeek R1", Enabled: true, Reasoning: true, ContextWindow: 128_000, MaxTokens: 16384},
-			},
-		},
-		{
-			ID:             "zhipu",
-			Name:           "Zhipu GLM",
-			Category:       "anthropic",
-			API:            ProviderAPIAnthropic,
-			BaseURL:        "https://open.bigmodel.cn/api/anthropic",
-			DefaultAgents:  anthropicAgents,
-			KeyPlaceholder: "sk-...",
-			DefaultModels: []CustomModelEntry{
-				{ID: "glm-4.7", Name: "GLM-4.7", Enabled: true, Reasoning: true, ContextWindow: 200_000, MaxTokens: 16384},
-			},
-		},
-		{
-			ID:             "kimi",
-			Name:           "Kimi Coding",
-			Category:       "anthropic",
-			API:            ProviderAPIAnthropic,
-			BaseURL:        "https://api.kimi.com/coding",
-			DefaultAgents:  anthropicAgents,
-			KeyPlaceholder: "sk-kimi-...",
-			DefaultModels: []CustomModelEntry{
-				{ID: "kimi-for-coding", Name: "Kimi for Coding", Enabled: true, Reasoning: true, ContextWindow: 256_000, MaxTokens: 32768},
-			},
-		},
-		{
-			ID:             "minimax",
-			Name:           "MiniMax",
-			Category:       "anthropic",
-			API:            ProviderAPIAnthropic,
-			BaseURL:        "https://api.minimaxi.com/anthropic",
-			DefaultAgents:  anthropicAgents,
-			KeyPlaceholder: "sk-...",
-			DefaultModels: []CustomModelEntry{
-				{ID: "MiniMax-M2.5", Name: "MiniMax M2.5", Enabled: true, Reasoning: true, ContextWindow: 204_800, MaxTokens: 16384},
-			},
-		},
-		// OpenAI / Codex Responses & OpenAI Chat & Gemini presets
 		{
 			ID:             "openai",
 			Name:           "OpenAI",
@@ -1057,29 +1351,33 @@ func BuiltinProviderPresets() []CustomProviderPreset {
 			},
 		},
 		{
-			ID:             "openrouter",
-			Name:           "OpenRouter",
-			Category:       "openai",
-			API:            ProviderAPIOpenAICompletions,
-			BaseURL:        "https://openrouter.ai/api/v1",
-			DefaultAgents:  chatAgents,
-			KeyPlaceholder: "sk-or-v1-...",
+			ID:             "anthropic-compat",
+			Name:           "Anthropic",
+			Category:       "anthropic",
+			API:            ProviderAPIAnthropic,
+			BaseURL:        "https://api.anthropic.com",
+			DefaultAgents:  anthropicAgents,
+			KeyPlaceholder: "sk-ant-...",
 			DefaultModels: []CustomModelEntry{
-				{ID: "openai/gpt-5.4", Name: "GPT-5.4", Enabled: true, Reasoning: true, ContextWindow: 400_000, MaxTokens: 32768, InputImages: true},
-				{ID: "deepseek/deepseek-r1", Name: "DeepSeek R1", Enabled: true, Reasoning: true, ContextWindow: 128_000, MaxTokens: 16384},
+				{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}, ContextWindow: 200_000, MaxTokens: 16384, InputImages: true},
+				{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}, ContextWindow: 200_000, MaxTokens: 16384, InputImages: true},
 			},
 		},
 		{
-			ID:             "deepseek",
-			Name:           "DeepSeek",
+			ID:             "opencode-go",
+			Name:           "OpenCode Go",
 			Category:       "openai",
-			API:            ProviderAPIOpenAICompletions,
-			BaseURL:        "https://api.deepseek.com/v1",
-			DefaultAgents:  chatAgents,
-			KeyPlaceholder: "sk-...",
+			API:            ProviderAPIMulti,
+			BaseURL:        OpenCodeGoBaseURLForAPI(ProviderAPIMulti),
+			DefaultAgents:  multiAgents,
+			KeyPlaceholder: "oc_sk_...",
 			DefaultModels: []CustomModelEntry{
-				{ID: "deepseek-chat", Name: "DeepSeek V3", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192},
-				{ID: "deepseek-reasoner", Name: "DeepSeek R1", Enabled: true, Reasoning: true, ContextWindow: 128_000, MaxTokens: 16384},
+				{ID: "kimi-k3.1-pro", Name: "Kimi K3.1 Pro", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortHigh, EffortMax}, ContextWindow: 1_048_576, MaxTokens: 1_048_576, InputImages: true, NativeEndpoints: []string{"/v1/chat/completions"}},
+				{ID: "glm-5.4", Name: "GLM-5.4", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortHigh, EffortMax}, ContextWindow: 1_000_000, MaxTokens: 131_072, InputImages: true, NativeEndpoints: []string{"/v1/chat/completions"}},
+				{ID: "minimax-m4", Name: "MiniMax M4", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax}, ContextWindow: 1_000_000, MaxTokens: 262_144, InputImages: true, NativeEndpoints: []string{"/v1/chat/completions", "/v1/messages"}},
+				{ID: "deepseek-v4.1-flash", Name: "DeepSeek V4.1 Flash", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortHigh, EffortMax}, ContextWindow: 1_000_000, MaxTokens: 384_000, InputImages: true, NativeEndpoints: []string{"/v1/chat/completions"}},
+				{ID: "gpt-6-luna", Name: "GPT-6 Luna", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax}, ContextWindow: 1_050_000, MaxTokens: 128_000, InputImages: true, NativeEndpoints: []string{"/v1/responses"}},
+				{ID: "claude-haiku-5-5", Name: "Claude Haiku 5.5", Enabled: true, Reasoning: true, Efforts: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax}, ContextWindow: 1_000_000, MaxTokens: 128_000, InputImages: true, NativeEndpoints: []string{"/v1/messages"}},
 			},
 		},
 		{
@@ -1096,36 +1394,74 @@ func BuiltinProviderPresets() []CustomProviderPreset {
 			},
 		},
 		{
-			ID:             "xai",
-			Name:           "xAI",
+			ID:             "deepseek",
+			Name:           "DeepSeek",
 			Category:       "openai",
-			API:            ProviderAPIOpenAICompletions,
-			BaseURL:        "https://api.x.ai/v1",
-			DefaultAgents:  chatAgents,
-			KeyPlaceholder: "xai-...",
+			API:            ProviderAPIMulti,
+			BaseURL:        "https://api.deepseek.com/v1",
+			DefaultAgents:  multiAgents,
+			KeyPlaceholder: "sk-...",
 			DefaultModels: []CustomModelEntry{
-				{ID: "grok-4", Name: "Grok 4", Enabled: true, Reasoning: true, ContextWindow: 256_000, MaxTokens: 16384, InputImages: true},
+				{ID: "deepseek-chat", Name: "DeepSeek V3", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192},
+				{ID: "deepseek-reasoner", Name: "DeepSeek R1", Enabled: true, Reasoning: true, ContextWindow: 128_000, MaxTokens: 16384},
 			},
 		},
 		{
-			ID:             "siliconflow",
-			Name:           "SiliconFlow",
+			ID:             "openrouter",
+			Name:           "OpenRouter",
 			Category:       "openai",
-			API:            ProviderAPIOpenAICompletions,
-			BaseURL:        "https://api.siliconflow.cn/v1",
-			DefaultAgents:  chatAgents,
+			API:            ProviderAPIMulti,
+			BaseURL:        "https://openrouter.ai/api/v1",
+			DefaultAgents:  multiAgents,
+			KeyPlaceholder: "sk-or-v1-...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "openai/gpt-5.4", Name: "GPT-5.4", Enabled: true, Reasoning: true, ContextWindow: 400_000, MaxTokens: 32768, InputImages: true},
+				{ID: "deepseek/deepseek-r1", Name: "DeepSeek R1", Enabled: true, Reasoning: true, ContextWindow: 128_000, MaxTokens: 16384},
+			},
+		},
+		{
+			ID:             "zhipu",
+			Name:           "Zhipu GLM",
+			Category:       "openai",
+			API:            ProviderAPIMulti,
+			BaseURL:        "https://open.bigmodel.cn/api/paas/v4",
+			DefaultAgents:  multiAgents,
 			KeyPlaceholder: "sk-...",
 			DefaultModels: []CustomModelEntry{
-				{ID: "deepseek-ai/DeepSeek-V3", Name: "DeepSeek V3", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192},
+				{ID: "glm-4.7", Name: "GLM-4.7", Enabled: true, Reasoning: true, ContextWindow: 200_000, MaxTokens: 16384},
+			},
+		},
+		{
+			ID:             "kimi",
+			Name:           "Kimi Coding",
+			Category:       "openai",
+			API:            ProviderAPIMulti,
+			BaseURL:        "https://api.kimi.com/coding/v1",
+			DefaultAgents:  multiAgents,
+			KeyPlaceholder: "sk-kimi-...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "kimi-for-coding", Name: "Kimi for Coding", Enabled: true, Reasoning: true, ContextWindow: 256_000, MaxTokens: 32768},
+			},
+		},
+		{
+			ID:             "minimax",
+			Name:           "MiniMax",
+			Category:       "openai",
+			API:            ProviderAPIMulti,
+			BaseURL:        "https://api.minimaxi.com/v1",
+			DefaultAgents:  multiAgents,
+			KeyPlaceholder: "sk-...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "MiniMax-M2.5", Name: "MiniMax M2.5", Enabled: true, Reasoning: true, ContextWindow: 204_800, MaxTokens: 16384},
 			},
 		},
 		{
 			ID:             "qwen",
 			Name:           "Qwen (DashScope)",
 			Category:       "openai",
-			API:            ProviderAPIOpenAICompletions,
+			API:            ProviderAPIMulti,
 			BaseURL:        "https://dashscope.aliyuncs.com/compatible-mode/v1",
-			DefaultAgents:  chatAgents,
+			DefaultAgents:  multiAgents,
 			KeyPlaceholder: "sk-...",
 			DefaultModels: []CustomModelEntry{
 				{ID: "qwen3-coder-plus", Name: "Qwen3 Coder Plus", Enabled: true, Reasoning: true, ContextWindow: 256_000, MaxTokens: 16384},
@@ -1142,6 +1478,30 @@ func BuiltinProviderPresets() []CustomProviderPreset {
 			KeyPlaceholder: "ark-...",
 			DefaultModels: []CustomModelEntry{
 				{ID: "doubao-seed-1-6", Name: "Doubao Seed 1.6", Enabled: true, Reasoning: true, ContextWindow: 256_000, MaxTokens: 16384, InputImages: true},
+			},
+		},
+		{
+			ID:             "siliconflow",
+			Name:           "SiliconFlow",
+			Category:       "openai",
+			API:            ProviderAPIMulti,
+			BaseURL:        "https://api.siliconflow.cn/v1",
+			DefaultAgents:  multiAgents,
+			KeyPlaceholder: "sk-...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "deepseek-ai/DeepSeek-V3", Name: "DeepSeek V3", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 8192},
+			},
+		},
+		{
+			ID:             "xai",
+			Name:           "xAI",
+			Category:       "openai",
+			API:            ProviderAPIOpenAICompletions,
+			BaseURL:        "https://api.x.ai/v1",
+			DefaultAgents:  chatAgents,
+			KeyPlaceholder: "xai-...",
+			DefaultModels: []CustomModelEntry{
+				{ID: "grok-4", Name: "Grok 4", Enabled: true, Reasoning: true, ContextWindow: 256_000, MaxTokens: 16384, InputImages: true},
 			},
 		},
 		{
@@ -1168,7 +1528,6 @@ func BuiltinProviderPresets() []CustomProviderPreset {
 				{ID: "devstral-medium-latest", Name: "Devstral Medium", Enabled: true, Reasoning: false, ContextWindow: 128_000, MaxTokens: 16384},
 			},
 		},
-		// Gateways, Local & Custom endpoints (Magpie is one of the supported providers)
 		{
 			ID:             "ollama",
 			Name:           "Ollama (Local)",
@@ -1203,9 +1562,9 @@ func BuiltinProviderPresets() []CustomProviderPreset {
 			ID:             "newapi",
 			Name:           "New API / One API",
 			Category:       "gateway",
-			API:            ProviderAPIOpenAICompletions,
+			API:            ProviderAPIMulti,
 			BaseURL:        "https://your-relay.example.com/v1",
-			DefaultAgents:  chatAgents,
+			DefaultAgents:  multiAgents,
 			KeyPlaceholder: "sk-...",
 		},
 		{

@@ -307,6 +307,7 @@ func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, erro
 	providersChanged := modelProvidersChanged(prev, clean)
 	if providersChanged {
 		a.evictPiRuntimePool()
+		a.invalidateProviderQuotaCache()
 	}
 	if runtimeConfigsChanged(prev, clean) {
 		a.invalidateProbeCache("")

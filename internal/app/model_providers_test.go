@@ -738,6 +738,96 @@ func TestFetchProviderModelsExtractsRichCapabilities(t *testing.T) {
 	}
 }
 
+func TestFetchProviderModelsOpenCodeGoSchema(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"object": "list",
+			"data": [
+				{
+					"id": "minimax-m4",
+					"object": "model",
+					"owned_by": "opencode",
+					"name": "MiniMax M4",
+					"type": "chat",
+					"modalities": {"input": ["text", "image/jpeg", "image/png"], "output": ["text"]},
+					"capabilities": {
+						"tools": {"supported": true},
+						"reasoning": {"supported": true, "effort": ["low", "medium", "high", "xhigh", "max"]}
+					},
+					"limit": {"context": 1000000, "output": 262144},
+					"api": {"chat-completions": {}, "messages": {}},
+					"recommended_api": "chat-completions"
+				},
+				{
+					"id": "claude-haiku-5-5",
+					"object": "model",
+					"owned_by": "opencode",
+					"name": "Claude Haiku 5.5",
+					"type": "chat",
+					"modalities": {"input": ["text", "image/png"], "output": ["text"]},
+					"capabilities": {
+						"tools": {"supported": true},
+						"reasoning": {"supported": true, "effort": ["low", "high", "max"]}
+					},
+					"limit": {"context": 1000000, "output": 128000},
+					"api": {"messages": {}},
+					"recommended_api": "messages"
+				},
+				{
+					"id": "jev-1.14",
+					"object": "model",
+					"owned_by": "opencode",
+					"name": "Jev 1.14",
+					"type": "decision",
+					"limit": {"context": 64000}
+				},
+				{
+					"id": "text-embedding-3-small",
+					"object": "model",
+					"owned_by": "opencode",
+					"name": "text-embedding-3-small",
+					"type": "embedding",
+					"limit": {"context": 8192, "output": 0}
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	res := FetchProviderModels(context.Background(), FetchProviderModelsParams{
+		API:     domain.ProviderAPIMulti,
+		BaseURL: srv.URL + "/inference/go",
+		APIKey:  "oc_sk_test",
+	})
+	if res.Error != "" {
+		t.Fatalf("expected OpenCode Go schema to parse cleanly, got err=%q", res.Error)
+	}
+	if gotPath != "/inference/go/v1/models" {
+		t.Fatalf("expected OpenCode Go model fetch path /inference/go/v1/models, got %q", gotPath)
+	}
+	if len(res.Models) != 2 {
+		t.Fatalf("expected decision and embedding models excluded leaving 2 chat models, got %d: %+v", len(res.Models), res.Models)
+	}
+	byID := map[string]domain.CustomModelEntry{}
+	for _, m := range res.Models {
+		byID[m.ID] = m
+	}
+	m4 := byID["minimax-m4"]
+	if !m4.Reasoning || len(m4.Efforts) != 5 || !m4.InputImages || !m4.SupportsToolCalling() || m4.ContextWindow != 1_000_000 || m4.MaxTokens != 262_144 {
+		t.Fatalf("unexpected minimax-m4 parsed entry: %+v", m4)
+	}
+	if pref, ok := m4.PreferredNativeAPI(); !ok || pref != domain.ProviderAPIOpenAICompletions || len(m4.NativeEndpoints) != 2 {
+		t.Fatalf("expected minimax-m4 native endpoints [chat-completions, messages], got pref=%q eps=%v", pref, m4.NativeEndpoints)
+	}
+	haiku := byID["claude-haiku-5-5"]
+	if pref, ok := haiku.PreferredNativeAPI(); !ok || pref != domain.ProviderAPIAnthropic {
+		t.Fatalf("expected claude-haiku-5-5 native protocol anthropic-messages, got pref=%q eps=%v", pref, haiku.NativeEndpoints)
+	}
+}
+
 func TestEnrichRuntimeCatalogHidesUnloggedInNativeModels(t *testing.T) {
 	home := t.TempDir()
 	data := t.TempDir()

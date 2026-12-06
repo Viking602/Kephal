@@ -598,6 +598,31 @@ func resolveDimCustomModelWithTier(spec agent.Spec, rawModel string, requestedTi
 			headers = nil
 		}
 	}
+	if domain.IsOpenCodeHostURL(effURL) {
+		hasHeader := func(target string) bool {
+			for k := range headers {
+				if strings.EqualFold(k, target) {
+					return true
+				}
+			}
+			return false
+		}
+		if headers == nil {
+			headers = make(map[string]string, 2)
+		}
+		if !hasHeader("x-opencode-session") {
+			sid := strings.TrimSpace(spec.Thread.ID)
+			if sid == "" {
+				sid = strings.TrimSpace(spec.Run.ID)
+			}
+			if sid != "" {
+				headers["x-opencode-session"] = "ses_" + sid
+			}
+		}
+		if !hasHeader("user-agent") {
+			headers["User-Agent"] = "Kephal/1.0"
+		}
+	}
 	activeTier = resolveDimCustomServiceTier(prov, entry, effAPI, requestedTier)
 	if wireTier := domain.CodexWireServiceTier(activeTier); wireTier != "" &&
 		strings.TrimSpace(spec.ProxyBaseURL) != "" && strings.TrimSpace(spec.ProxyToken) != "" {

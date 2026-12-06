@@ -185,6 +185,7 @@ func (s *desktop) openSettings(tab int, rt string) {
 		if s.settingsTab == 4 {
 			s.loadUsageStats()
 			s.hydrateCachedQuota("")
+			s.loadProviderQuotas(false)
 		}
 		if s.settingsTab == 7 {
 			s.loadComputerStatus(false)
@@ -213,6 +214,35 @@ func (s *desktop) loadUsageStats() {
 		s.post(func() {
 			s.usageStats = stats
 			s.usageStatsLoaded = true
+		})
+	}()
+}
+
+func (s *desktop) loadProviderQuotas(force bool) {
+	if !s.connected || s.ctx == nil {
+		return
+	}
+	if len(s.runtimeSettings.ModelProviders) == 0 && !force {
+		if len(s.providerQuotas) > 0 {
+			s.providerQuotas = nil
+		}
+		return
+	}
+	if s.providerQuotasLoading && !force {
+		return
+	}
+	s.providerQuotasLoading = true
+	go func() {
+		var res app.ProviderQuotasResult
+		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		err := s.client.Call(ctx, "providers.quotas", "", app.ProviderQuotasParams{Force: force}, &res)
+		cancel()
+		s.post(func() {
+			s.providerQuotasLoading = false
+			if err != nil {
+				return
+			}
+			s.providerQuotas = res.Providers
 		})
 	}()
 }
@@ -822,6 +852,11 @@ func (s *desktop) loadSettings() {
 			mpDirty := s.settingsLoaded && s.modelProvidersDirty()
 			s.runtimeSettings = state.Settings.Clone()
 			s.applySavedProviderModels()
+			if len(s.runtimeSettings.ModelProviders) > 0 {
+				s.loadProviderQuotas(false)
+			} else if len(s.providerQuotas) > 0 {
+				s.providerQuotas = nil
+			}
 			s.mp.codexHostAuth = state.CodexAuth
 			if state.DataDir != "" {
 				s.settingsDataDir = state.DataDir
@@ -994,6 +1029,7 @@ func (s *desktop) saveModelProviderSettings(next domain.RuntimeSettings, applyDr
 		s.mp.codexHostAuth = state.CodexAuth
 		applySaved(state.Settings)
 		s.hydrateModelCatalogNow()
+		s.loadProviderQuotas(true)
 	})
 }
 
@@ -1318,6 +1354,9 @@ func (s *desktop) pickExecutable(rt string) {
 }
 
 func (s *desktop) isProbingRuntime(rt string) bool {
+	if strings.HasPrefix(rt, "prov:") {
+		return s.providerQuotasLoading
+	}
 	if s.probingRT != nil && s.probingRT[rt] {
 		return true
 	}
@@ -1391,6 +1430,7 @@ func (s *desktop) probeForceQuota() {
 		ids = append(ids, desc.ID)
 	}
 	s.probeRuntimesOpts(ids, true, true, false)
+	s.loadProviderQuotas(true)
 }
 
 // probeManualQuota runs a manual user-initiated quota refresh for specific runtimes.

@@ -965,7 +965,7 @@ func buildPiCodexModelSpecs(models []domain.ModelInfo) []map[string]any {
 
 func buildPiCustomModelSpecs(prov domain.CustomModelProvider, providerAPI domain.ProviderAPI, providerURL string, models []domain.CustomModelEntry) []map[string]any {
 	specs := make([]map[string]any, 0, len(models))
-	isMagpie := domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie
+	isMultiProto := domain.IsMultiProtocolProviderAPI(prov.API)
 	for _, m := range models {
 		id := strings.TrimSpace(m.ID)
 		if id == "" {
@@ -1001,7 +1001,7 @@ func buildPiCustomModelSpecs(prov domain.CustomModelProvider, providerAPI domain
 			"maxTokens":     maxTok,
 		}
 		modelAPI := providerAPI
-		if isMagpie {
+		if isMultiProto {
 			if mAPI, mURL, ok := domain.ResolveMagpieModelEndpointForRuntime(prov, m, "pi"); ok {
 				modelAPI = mAPI
 				if mAPI != providerAPI {

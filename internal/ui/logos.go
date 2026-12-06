@@ -39,12 +39,15 @@ var dimBrandIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/sv
 var magpieBrandIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M21 5.5 16.2 7c-.8-1.4-2.4-2.2-4.1-2-1.8.2-3.3 1.5-3.8 3.3l-5.3 8.9 4.9-2.1 2.5 3.4 2.2-4.4 4.1 1.3c1-.9 1.6-2.3 1.4-3.7l2.9-6.2zm-7.8 2.3a1 1 0 1 1 0 2 1 1 0 0 1 0-2z"/></svg>`))
 
 func aiBrandSlug(id string) string {
-	norm := strings.ToLower(strings.TrimSpace(id))
+	norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(id)), "prov:")
 	if desc, ok := domain.RuntimeByID(norm); ok && strings.TrimSpace(desc.LogoSlug) != "" {
 		return strings.ToLower(strings.TrimSpace(desc.LogoSlug))
 	}
 	if norm == "magpie" || norm == "magpie-gateway" || strings.HasPrefix(norm, "magpie-") {
 		return "magpie"
+	}
+	if norm == "opencode" || norm == "open code" || strings.HasPrefix(norm, "opencode-") {
+		return "opencode"
 	}
 	if norm == "anthropic-compat" || norm == "custom-anthropic" || strings.HasPrefix(norm, "anthropic-") {
 		return "claude"
@@ -268,6 +271,8 @@ func modelBrandSlug(runtimeID, model string) string {
 		return "cohere"
 	case aiBrandSlug(prov) == "magpie":
 		return "magpie"
+	case aiBrandSlug(prov) == "opencode":
+		return "opencode"
 	default:
 		return aiBrandSlug(runtimeID)
 	}
