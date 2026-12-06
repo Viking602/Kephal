@@ -1741,6 +1741,20 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 			FontSize(12).LineHeight(1.45).TextColor(p.TextMuted).Grow(1).MinWidth(0)
 	})
 
+	// Follow host config live: what each CLI loads natively from $HOME reaches the
+	// isolated profiles of chat sessions, CLI tabs and DAG nodes alike.
+	ui.Row(c.Key("ext-host-live-row")).FillWidth().Padding(10, 14).Gap(12).Radius(11).AlignItems(ui.Center).
+		Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, settingsGlassCardBorder(p)).Transition(hostStateTransition).Children(func() {
+		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+			ui.Text(c, s.tr("Follow host config live")).FontSize(13).FontWeight(580).TextColor(p.Text)
+			ui.Text(c, s.tr("Load the hooks, MCP servers and enabled Claude plugins each CLI loads natively at every launch (Live), without copying them. Switch single items off below, or Import a copy to manage it in Kephal; an item never loads twice. Pi hooks and non-Claude plugins: not supported live.")).
+				FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle)
+		})
+		nebulaToggleSwitch(c, p, "ext-host-live-global", s.tr("Follow host config live"), s.ext.state.Settings.IsHostLiveEnabled(), s.ext.saving, func(next bool) {
+			s.setHostLive(next)
+		})
+	})
+
 	// Build host CLI source filters dynamically from registered runtimes + any discovered host origins.
 	type hostSourceOpt struct {
 		origin string
@@ -1966,16 +1980,9 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 									ui.Text(c, ep).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 								}
 							})
-							if item.Imported {
-								ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-									ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
-									ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
-								})
-							} else {
-								settingsGlassButton(c, p, "ext-imp-mcp-"+item.Key, s.tr("Import"), kubai.Download(), true, s.ext.saving, false, func() {
-									s.importHostMCPCandidate(item)
-								})
-							}
+							s.hostItemControls(c, p, "mcp", item.Key, item.State, item.StateNote, item.Imported, s.ext.saving, true, func() {
+								s.importHostMCPCandidate(item)
+							})
 						})
 						if idx < len(mcps)-1 {
 							ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
@@ -2004,10 +2011,6 @@ func (s *desktop) extensionOriginBadge(c *ui.Context, p palette, origin domain.E
 		label = fmt.Sprintf(s.tr("Project · %s"), runtimeShortName(domain.RuntimeIDFromProjectOrigin(origin)))
 		bg = p.WarningSurface
 		fg = p.Warning
-	case domain.OriginUserClaude, domain.OriginUserCodex, domain.OriginUserDim, domain.OriginUserAGY, domain.OriginUserPi:
-		label = fmt.Sprintf(s.tr("User · %s"), runtimeShortName(domain.RuntimeIDFromUserOrigin(origin)))
-		bg = p.SuccessSurface
-		fg = p.Success
 	default:
 		if rt := domain.RuntimeIDFromHostOrigin(origin); rt != "" {
 			if _, ok := domain.RuntimeByID(rt); ok {

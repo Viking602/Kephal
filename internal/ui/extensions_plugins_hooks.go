@@ -499,12 +499,73 @@ func (s *desktop) setProjectNativeHooks(on bool) {
 	s.saveExtensionSettings(next, "")
 }
 
-// setUserLevelImport switches importing of the user's own agent config
-// (hooks, MCP servers, enabled Claude plugins in $HOME) on or off.
-func (s *desktop) setUserLevelImport(on bool) {
+// setHostLive switches following host CLI config live on or off.
+func (s *desktop) setHostLive(on bool) {
 	next := s.ext.state.Settings.Clone()
-	next.UserLevelImport = &on
+	next.HostLive = &on
 	s.saveExtensionSettings(next, "")
+}
+
+// setHostLiveItem switches one Host Import candidate's live follow on or off
+// (persisted in the Shared*Overrides map of its kind, keyed by candidate key).
+func (s *desktop) setHostLiveItem(kind, key string, on bool) {
+	next := s.ext.state.Settings.Clone()
+	var m map[string]domain.ExtensionOverride
+	switch kind {
+	case "hook":
+		m = next.SharedHookOverrides
+	case "mcp":
+		m = next.SharedMCPOverrides
+	case "plugin":
+		m = next.SharedPluginOverrides
+	default:
+		return
+	}
+	ov := m[key]
+	ov.Disabled = !on
+	if ov.Disabled || len(ov.Runtimes) > 0 {
+		m[key] = ov
+	} else {
+		delete(m, key)
+	}
+	s.saveExtensionSettings(next, "")
+}
+
+// hostStateTransition animates Host Import state chips (200 ms).
+var hostStateTransition = ui.ElementTransition{Duration: 200 * time.Millisecond, Ease: ui.CubicBezier(0.32, 0.72, 0, 1), Colors: true}
+
+// hostItemControls renders a Host Import row's state (live / imported copy /
+// not loaded, with the reason), its live-follow switch and the Import button.
+func (s *desktop) hostItemControls(c *ui.Context, p palette, kind, key string, state domain.HostItemState, note string, imported, importing, canImport bool, onImport func()) {
+	globalOn := s.ext.state.Settings.IsHostLiveEnabled()
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+		ui.Column(c).Gap(3).AlignItems(ui.End).MaxWidth(260).Children(func() {
+			label, bg, fg := s.tr("Not loaded"), settingsGlassTint(p, 0.50, 0.38), p.TextMuted
+			icon := kubai.CircleSlash()
+			switch state {
+			case domain.HostStateLive:
+				label, bg, fg, icon = s.tr("Live"), p.AccentSurface, p.Accent, kubai.Zap()
+			case domain.HostStateImported:
+				label, bg, fg, icon = s.tr("Imported"), p.SuccessSurface, p.Success, kubai.Check()
+			}
+			ui.Row(c.Key("ext-host-state-"+key)).Padding(4, 10).Gap(4).Radius(999).Background(bg).Border(1, fg.Alpha(0.25)).
+				Transition(hostStateTransition).Children(func() {
+				ui.Icon(c, icon).FontSize(11).TextColor(fg)
+				ui.Text(c, label).FontSize(11).FontWeight(560).TextColor(fg).SingleLine()
+			})
+			if note != "" {
+				ui.Text(c.Key("ext-host-note-"+key), s.tr(note)).FontSize(10.5).TextColor(p.TextSubtle).MaxLines(2).Transition(hostStateTransition)
+			}
+		})
+		if !imported && (state == domain.HostStateLive || note == "Switched off") {
+			nebulaToggleSwitch(c, p, "ext-host-live-"+kind+"-"+key, s.tr("Follow live"), state == domain.HostStateLive, s.ext.saving || !globalOn, func(next bool) {
+				s.setHostLiveItem(kind, key, next)
+			})
+		}
+		if !imported && canImport {
+			settingsGlassButton(c, p, "ext-imp-"+kind+"-"+key, s.tr("Import"), kubai.Download(), true, importing, false, onImport)
+		}
+	})
 }
 
 // hookScopeLabel returns a short label for a managed hook's project scope.
@@ -1516,26 +1577,6 @@ func (s *desktop) settingsHookSourcesGroup(c *ui.Context, p palette, narrow bool
 					s.setProjectNativeHooks(next)
 				})
 			})
-			urow := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center)
-			if narrow {
-				urow.Wrap()
-			}
-			urow.Children(func() {
-				ui.Column(c).Grow(1).MinWidth(180).Gap(3).Children(func() {
-					ui.Text(c, s.tr("Import user-level config")).FontSize(13).FontWeight(580).TextColor(p.Text)
-					ui.Text(c, s.tr("Carry what the agents load natively from your home folder into Kephal's isolated profiles, for chat sessions, CLI tabs and DAG nodes alike. Hooks: ~/.claude/settings.json, ~/.codex/hooks.json, ~/.gemini/config/hooks.json, ~/.dimcode/hooks.json. MCP servers: ~/.claude.json, ~/.codex/config.toml, ~/.gemini/config/mcp_config.json, ~/.pi/agent/mcp.json. Plugins: Claude enabledPlugins. Pi hooks: not supported. Switch single items off in the Hooks, MCP and Plugins lists.")).
-						FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle)
-				})
-				nebulaToggleSwitch(c, p, "ext-user-level-import", s.tr("Import user-level config"), settings.IsUserLevelImportEnabled(), s.ext.saving, func(next bool) {
-					s.setUserLevelImport(next)
-				})
-			})
-			if settings.IsUserLevelImportEnabled() {
-				for _, sk := range s.ext.state.SkippedUserItems {
-					ui.Text(c, fmt.Sprintf(s.tr("Not imported: %s %s (%s)"), sk.Kind, sk.Name, sk.Reason)).
-						FontSize(11).TextColor(p.Warning).MaxLines(2)
-				}
-			}
 		})
 	})
 }
@@ -1548,8 +1589,8 @@ func (s *desktop) hookSourceLabel(src domain.HookSource) string {
 		return s.tr("Shared")
 	case domain.HookSourceProject:
 		return s.tr("Project")
-	case domain.HookSourceUser:
-		return s.tr("User")
+	case domain.HookSourceHost:
+		return s.tr("Host CLI")
 	case domain.HookSourcePlugin:
 		return s.tr("Plugin")
 	case domain.HookSourceBuiltin:
@@ -1649,16 +1690,9 @@ func (s *desktop) settingsHostPluginsList(c *ui.Context, p palette, q string, ma
 						}
 						ui.Text(c, metaLine).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
 					})
-					if item.Imported {
-						ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-							ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
-							ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
-						})
-					} else {
-						settingsGlassButton(c, p, "ext-imp-pl-"+item.Key, s.tr("Import"), kubai.Download(), true, s.ext.hostImporting[item.Key], false, func() {
-							s.importHostPluginCandidate(item)
-						})
-					}
+					s.hostItemControls(c, p, "plugin", item.Key, item.State, item.StateNote, item.Imported, s.ext.hostImporting[item.Key], strings.TrimSpace(item.Path) != "", func() {
+						s.importHostPluginCandidate(item)
+					})
 				})
 				if idx < len(list)-1 {
 					ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
@@ -1682,6 +1716,8 @@ func (s *desktop) settingsHostHooksList(c *ui.Context, p palette, q string, matc
 		list = append(list, cand)
 	}
 	s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Host CLI hooks (%d)"), len(list)), func() {
+		ui.Text(c, s.tr("Live hooks run through kephal hook-shim and receive the DAG \"extra\" payload field. Imported copies run as native commands and do not.")).
+			FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle).Padding(8, 16, 0, 16)
 		if len(list) == 0 {
 			ui.Row(c).FillWidth().Padding(20, 16).Justify(ui.Center).Children(func() {
 				ui.Text(c, s.tr("No host CLI hooks found")).FontSize(12.5).TextColor(p.TextSubtle)
@@ -1705,16 +1741,9 @@ func (s *desktop) settingsHostHooksList(c *ui.Context, p palette, q string, matc
 						})
 						ui.Text(c, item.Config.Command).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine()
 					})
-					if item.Imported {
-						ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-							ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
-							ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
-						})
-					} else {
-						settingsGlassButton(c, p, "ext-imp-hk-"+item.Key, s.tr("Import"), kubai.Download(), true, s.ext.saving, false, func() {
-							s.importHostHookCandidate(item)
-						})
-					}
+					s.hostItemControls(c, p, "hook", item.Key, item.State, item.StateNote, item.Imported, s.ext.saving, true, func() {
+						s.importHostHookCandidate(item)
+					})
 				})
 				if idx < limit-1 || len(list) > limit {
 					ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
