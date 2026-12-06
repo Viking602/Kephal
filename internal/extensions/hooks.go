@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,8 +73,9 @@ func fileDisablesAllHooks(raw []byte) bool {
 
 // DiscoverProjectNativeHooks reads hooks a project declares in its own agent
 // config files (see projectNativeHookFiles). Each hook is bound to the runtime
-// whose file declared it, runs as a native command (its payload contract is that
-// runtime's), and can be disabled through SharedHookOverrides.
+// whose file declared it (its payload contract is that runtime's), runs through
+// the unified shim (so it receives the DAG "extra" payload field), and can be
+// disabled through SharedHookOverrides.
 func DiscoverProjectNativeHooks(settings domain.ExtensionSettings, worktree string) []domain.HookItem {
 	root := strings.TrimSpace(worktree)
 	if root == "" || !settings.IsProjectNativeHooksEnabled() {
@@ -90,7 +92,10 @@ func DiscoverProjectNativeHooks(settings domain.ExtensionSettings, worktree stri
 			for _, hk := range ParseHooksJSON(raw, f.Origin, path, "") {
 				hk.ID = Slugify(filepath.Base(rel) + "-" + hk.ID)
 				hk.Name = fmt.Sprintf("%s · %s", hk.Event, rel)
-				hk.Mode = domain.HookModeNative
+				// Run through `kephal hook-shim --runtime <rt>`: for Claude/Codex/Dim
+				// the shim passes stdout, stderr and the exit code straight through
+				// (exit 2 = block) and adds the DAG "extra" object to the payload.
+				hk.Mode = domain.HookModeUnified
 				hk.Runtimes = []string{f.Runtime}
 				key := ProjectNativeHookKey(f.Origin, hk.ID)
 				if settings.SharedHookOverrides[key].Disabled {
@@ -421,6 +426,127 @@ func ScanHostHooks(home string, visible []domain.HookItem) []domain.HostHookCand
 	return out
 }
 
+// maxHookPayloadBytes bounds the hook stdin payload the shim reads. Claude's
+// PostToolUse payloads carry whole tool results, so this stays generous: a
+// truncated payload would hand the hook invalid JSON.
+const maxHookPayloadBytes = 64 << 20
+
+// DAG node identity variables exported to every DAG node's agent process.
+const (
+	envDAGExtraJSON = "KEPHAL_DAG_EXTRA_JSON"
+	envDAGRunID     = "KEPHAL_DAG_RUN_ID"
+	envDAGFlowID    = "KEPHAL_DAG_FLOW_ID"
+	envDAGNodeID    = "KEPHAL_DAG_NODE_ID"
+	envDAGAttempt   = "KEPHAL_DAG_ATTEMPT"
+	envDAGIteration = "KEPHAL_DAG_ITERATION"
+)
+
+// AugmentHookPayloadExtra adds a top-level "extra" object to a hook's stdin JSON
+// when the agent process runs as a DAG node:
+//
+//	"extra": { ...keys of KEPHAL_DAG_EXTRA_JSON...,
+//	           "kephal_runtime": "<rt>",
+//	           "kephal_dag": {"run_id", "flow_id", "node_id", "attempt", "iteration"} }
+//
+// Nothing changes when no KEPHAL_DAG_* variable is set, when the payload is not
+// a JSON object, or when the payload already carries a non-object "extra". The
+// payload's own fields are never modified; if the agent already sent an "extra"
+// object, its keys win over Kephal's.
+func AugmentHookPayloadExtra(raw []byte, rt string, getenv func(string) string) []byte {
+	if getenv == nil {
+		return raw
+	}
+	extra := map[string]any{}
+	if ej := strings.TrimSpace(getenv(envDAGExtraJSON)); ej != "" {
+		var fromNode map[string]any
+		if json.Unmarshal([]byte(ej), &fromNode) == nil {
+			for k, v := range fromNode {
+				extra[k] = v
+			}
+		}
+	}
+	dag := map[string]any{}
+	for _, kv := range []struct{ key, env string }{
+		{"run_id", envDAGRunID}, {"flow_id", envDAGFlowID}, {"node_id", envDAGNodeID},
+		{"attempt", envDAGAttempt}, {"iteration", envDAGIteration},
+	} {
+		v := strings.TrimSpace(getenv(kv.env))
+		if v == "" {
+			continue
+		}
+		if kv.key == "attempt" || kv.key == "iteration" {
+			if n, err := strconv.Atoi(v); err == nil {
+				dag[kv.key] = n
+				continue
+			}
+		}
+		dag[kv.key] = v
+	}
+	if len(extra) == 0 && len(dag) == 0 {
+		return raw
+	}
+	if len(dag) > 0 {
+		extra["kephal_dag"] = dag
+	}
+	if rt = strings.TrimSpace(rt); rt != "" {
+		extra["kephal_runtime"] = rt
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		trimmed = []byte("{}")
+	}
+	var top map[string]json.RawMessage
+	if trimmed[0] != '{' || json.Unmarshal(trimmed, &top) != nil {
+		return raw
+	}
+	if existing, ok := top["extra"]; ok {
+		var agentExtra map[string]json.RawMessage
+		if json.Unmarshal(existing, &agentExtra) != nil || agentExtra == nil {
+			return raw
+		}
+		merged := make(map[string]json.RawMessage, len(extra)+len(agentExtra))
+		for k, v := range extra {
+			b, err := json.Marshal(v)
+			if err != nil {
+				return raw
+			}
+			merged[k] = b
+		}
+		for k, v := range agentExtra {
+			merged[k] = v
+		}
+		b, err := json.Marshal(merged)
+		if err != nil {
+			return raw
+		}
+		top["extra"] = b
+		out, err := json.Marshal(top)
+		if err != nil {
+			return raw
+		}
+		return out
+	}
+	// Splice "extra" in before the closing brace so every original byte of the
+	// payload (key order, number formatting) is preserved.
+	extraJSON, err := json.Marshal(extra)
+	if err != nil {
+		return raw
+	}
+	body := bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
+	var buf bytes.Buffer
+	buf.Grow(len(trimmed) + len(extraJSON) + 12)
+	buf.WriteByte('{')
+	if len(body) > 0 {
+		buf.Write(body)
+		buf.WriteByte(',')
+	}
+	buf.WriteString(`"extra":`)
+	buf.Write(extraJSON)
+	buf.WriteByte('}')
+	return buf.Bytes()
+}
+
 // RunHookShim is the entrypoint for `kephal hook-shim --runtime <rt> --event <ev> [--id <id>] [--cwd <dir>] [--timeout <sec>] -- <shellCmd>`.
 // It normalizes Claude Code, Codex, and AGY hook stdin JSON into uniform KEPHAL_*
 // environment variables and translates universal exit codes (0=allow, 2=block with
@@ -432,7 +558,8 @@ func RunHookShim(ctx context.Context, rt, eventName, hookID, cwd string, timeout
 		timeoutSec = 30
 	}
 
-	rawInput, _ := io.ReadAll(io.LimitReader(stdin, 2<<20))
+	rawInput, _ := io.ReadAll(io.LimitReader(stdin, maxHookPayloadBytes))
+	rawInput = AugmentHookPayloadExtra(rawInput, rt, os.Getenv)
 	toolName, payloadCwd := extractHookPayloadMeta(rawInput)
 	effectiveCwd := strings.TrimSpace(cwd)
 	if effectiveCwd == "" {
@@ -458,6 +585,9 @@ func RunHookShim(ctx context.Context, rt, eventName, hookID, cwd string, timeout
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
+	// Inherit the agent process environment unchanged (including any
+	// KEPHAL_DAG_RUN_ID / KEPHAL_DAG_NODE_ID / KEPHAL_RUN_DIR ... set for DAG
+	// nodes) and only add the shim's own KEPHAL_RUNTIME / KEPHAL_HOOK_* keys.
 	cmd.Env = agent.BuildEnv(os.Environ(), nil, []domain.EnvVar{
 		{Key: "KEPHAL_RUNTIME", Value: rt},
 		{Key: "KEPHAL_HOOK_EVENT", Value: string(ev)},
@@ -508,7 +638,8 @@ func RunScriptHookWithManager(ctx context.Context, mgr *pluginjs.Manager, rt, ev
 	if timeoutSec <= 0 || timeoutSec > 60 {
 		timeoutSec = 10
 	}
-	rawInput, _ := io.ReadAll(io.LimitReader(stdin, 2<<20))
+	rawInput, _ := io.ReadAll(io.LimitReader(stdin, maxHookPayloadBytes))
+	rawInput = AugmentHookPayloadExtra(rawInput, rt, os.Getenv)
 	_, payloadCwd := extractHookPayloadMeta(rawInput)
 	effectiveCwd := strings.TrimSpace(cwd)
 	if effectiveCwd == "" {
