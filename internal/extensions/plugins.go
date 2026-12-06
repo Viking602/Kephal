@@ -617,29 +617,15 @@ func ScanHostPlugins(home string, visible []UnpackedPlugin) []domain.HostPluginC
 		addCandidateWithSource(dir, origin, "")
 	}
 
-	// 1. Claude Code installed_plugins.json
-	if raw, err := os.ReadFile(filepath.Join(h, ".claude", "plugins", "installed_plugins.json")); err == nil {
-		var reg struct {
-			Plugins map[string][]struct {
-				InstallPath string `json:"installPath"`
-			} `json:"plugins"`
-		}
-		if json.Unmarshal(raw, &reg) == nil {
-			keys := make([]string, 0, len(reg.Plugins))
-			for k := range reg.Plugins {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				entries := reg.Plugins[k]
-				for i := len(entries) - 1; i >= 0; i-- {
-					if p := strings.TrimSpace(entries[i].InstallPath); p != "" {
-						addCandidate(p, domain.OriginHostClaude)
-						break
-					}
-				}
-			}
-		}
+	// 1. Claude Code installed_plugins.json (newest install path per plugin)
+	installed := claudeInstalledPlugins(h)
+	names := make([]string, 0, len(installed))
+	for name := range installed {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		addCandidate(installed[name], domain.OriginHostClaude)
 	}
 
 	// 2. Codex ~/.codex/plugins (direct dirs + cache/*/*/* latest version)
