@@ -161,6 +161,7 @@ type dagStudioUIState struct {
 	lastInspEdgeIdx       int
 	emptyStateAnim        presenceAnim
 	masterCardAnim        presenceAnim
+	routeCache            dagRouteCache
 	runBannerAnim         presenceAnim
 	lastBannerRun         *app.DAGRunSnapshotResult
 	humanGateAnim         presenceAnim
@@ -1921,7 +1922,7 @@ func (s *desktop) hitTestDAGCanvas(sx, sy float32) (kind string, nodeID string, 
 
 	// 4. Edges (routed polylines, bundle stubs and label pills).
 	edgeThresh := clampF32(11.0/max(sc, 0.5), 8, 20)
-	bestEdge := hitTestDAGEdgeRoutes(routeDAGEdges(d.workflow.Nodes, d.workflow.Edges), wx, wy, edgeThresh)
+	bestEdge := hitTestDAGEdgeRoutes(d.routeCache.get(d.workflow.Nodes, d.workflow.Edges), wx, wy, edgeThresh)
 	if bestEdge >= 0 {
 		return "edge", "", "", bestEdge
 	}
@@ -2527,7 +2528,7 @@ func (s *desktop) paintDAGWorldLayer(pt *ui.Painter, r ui.Rect, p palette, layou
 		}
 
 		// Obstacle-aware orthogonal routes; same source→target edges are bundled.
-		for _, rt := range routeDAGEdges(renderNodes, d.workflow.Edges) {
+		for _, rt := range d.routeCache.get(renderNodes, d.workflow.Edges) {
 			isSel, isHov, isInvalid := false, false, false
 			for _, idx := range rt.EdgeIdxs {
 				e := d.workflow.Edges[idx]
