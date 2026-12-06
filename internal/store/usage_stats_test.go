@@ -68,8 +68,21 @@ func TestUsageStatsAggregatesAcrossAllThreadsAndRuns(t *testing.T) {
 	if stats.AvgTokPerSec != 70 {
 		t.Fatalf("expected average 70 tok/s, got %.1f", stats.AvgTokPerSec)
 	}
-	if len(stats.Daily) != 14 {
-		t.Fatalf("expected 14 daily buckets, got %d", len(stats.Daily))
+	if len(stats.Daily) != 30 {
+		t.Fatalf("expected 30 daily buckets, got %d", len(stats.Daily))
+	}
+	if len(stats.HourlyTurns) != 24 || len(stats.WeekdayTurns) != 7 {
+		t.Fatalf("expected 24 hourly and 7 weekday buckets, got hourly=%d weekday=%d", len(stats.HourlyTurns), len(stats.WeekdayTurns))
+	}
+	hourSum, wdSum := 0, 0
+	for _, n := range stats.HourlyTurns {
+		hourSum += n
+	}
+	for _, n := range stats.WeekdayTurns {
+		wdSum += n
+	}
+	if hourSum != 2 || wdSum != 2 {
+		t.Fatalf("expected hourly/weekday sums of 2 turns, got hourly=%d weekday=%d", hourSum, wdSum)
 	}
 	todayBucket := stats.Daily[len(stats.Daily)-1]
 	if todayBucket.Turns != 2 || todayBucket.TotalTokens != 6000 || todayBucket.CacheReadTokens != 3600 || todayBucket.CacheWriteTokens != 100 {

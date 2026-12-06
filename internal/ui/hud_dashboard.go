@@ -1366,14 +1366,17 @@ func (s *desktop) effectiveUsageStats(now time.Time) domain.UsageStats {
 	}
 	localNow := now.Local()
 	today := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, localNow.Location())
-	startDay := today.AddDate(0, 0, -13)
+	const fallbackTrendDays = 30
+	startDay := today.AddDate(0, 0, -(fallbackTrendDays - 1))
 
 	var out domain.UsageStats
 	out.Projects = len(s.snapshot.Projects)
 	out.Threads = len(s.snapshot.Threads)
-	out.Daily = make([]domain.UsageDayBucket, 14)
-	dayIdx := make(map[string]int, 14)
-	for i := 0; i < 14; i++ {
+	out.Daily = make([]domain.UsageDayBucket, fallbackTrendDays)
+	out.HourlyTurns = make([]int, 24)
+	out.WeekdayTurns = make([]int, 7)
+	dayIdx := make(map[string]int, fallbackTrendDays)
+	for i := 0; i < fallbackTrendDays; i++ {
 		d := startDay.AddDate(0, 0, i).Format("2006-01-02")
 		out.Daily[i] = domain.UsageDayBucket{Date: d}
 		dayIdx[d] = i
@@ -1432,6 +1435,12 @@ func (s *desktop) effectiveUsageStats(now time.Time) domain.UsageStats {
 		if r.State != domain.Queued && r.State != domain.Cancelled {
 			if idx, ok := dayIdx[dk]; ok {
 				out.Daily[idx].Turns++
+			}
+			if !ts.IsZero() {
+				lt := ts.Local()
+				out.HourlyTurns[lt.Hour()]++
+				wd := (int(lt.Weekday()) + 6) % 7
+				out.WeekdayTurns[wd]++
 			}
 			if th, ok := threadMap[r.ThreadID]; ok {
 				rt := strings.ToLower(strings.TrimSpace(th.Runtime))
@@ -1724,14 +1733,14 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 		})
 	}
 
-	// 2. 2-Column Analytics Bento: Left = 14-Day Interactive Activity Chart | Right = Agent Composition
+	// 2. 2-Column Analytics Bento: Left = Interactive Activity Trend Card | Right = Agent Composition
 	analyticsRow := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Stretch)
 	if narrow {
 		analyticsRow.Column()
 	}
 	analyticsRow.Children(func() {
-		// Left Card: 14-Day Activity Bar Chart
-		trendCard := ui.Column(c.Key("usage-trend-card")).Padding(15, 16).Gap(12).Radius(14).Clip().
+		// Left Card: Interactive 7d/14d/30d Activity Trend + Avg Line + Summary Strip + Token Breakdown + Rhythm
+		trendCard := ui.Column(c.Key("usage-trend-card")).Padding(15, 16).Gap(10).Radius(14).Clip().
 			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).Shadow(0, 2, 10, 0, cardShadow)
 		if !narrow {
 			trendCard.Grow(14).Basis(0).MinWidth(0)
@@ -1739,30 +1748,51 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 			trendCard.FillWidth()
 		}
 		trendCard.Children(func() {
-			// Compute max value across 14 days
-			var maxVal float64
-			for _, d := range stats.Daily {
-				v := float64(d.Turns)
-				if s.usageTrendMetric == 1 {
-					v = float64(d.TotalTokens)
-				}
-				if v > maxVal {
-					maxVal = v
-				}
+			windowDays := s.usageTrendDays
+			if windowDays != 7 && windowDays != 14 && windowDays != 30 {
+				windowDays = 14
+			}
+			rangeIdx := 1
+			switch windowDays {
+			case 7:
+				rangeIdx = 0
+			case 30:
+				rangeIdx = 2
+			}
+			window := usageWindowBuckets(stats.Daily, windowDays, now)
+			byTokens := s.usageTrendMetric == 1
+			summary := computeUsageTrendSummary(window, stats.Daily, byTokens)
+			maxVal := summary.maxVal
+			avgVal := summary.avgTurns
+			if byTokens {
+				avgVal = summary.avgTokens
 			}
 
-			// Header: Title + dynamic hover readout + [Turns | Tokens] segmented toggle
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			trendTitle := s.tr("14-day activity")
+			switch windowDays {
+			case 7:
+				trendTitle = s.tr("7-day activity")
+			case 30:
+				trendTitle = s.tr("30-day activity")
+			}
+
+			if s.usageHoveredDay >= len(window) {
+				s.usageHoveredDay = -1
+			}
+
+			// Header: Dynamic title + hover readout + [7d|14d|30d] & [Turns|Tokens] segmented controls
+			headerRow := ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8)
+			if narrow {
+				headerRow.Wrap()
+			}
+			headerRow.Children(func() {
 				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-					ui.Text(c, s.tr("14-day activity")).FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine()
+					ui.Text(c, trendTitle).FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine()
 					readout := s.tr("Hover bar to inspect")
-					if s.usageHoveredDay >= 0 && s.usageHoveredDay < len(stats.Daily) {
-						db := stats.Daily[s.usageHoveredDay]
-						dateLbl := db.Date
-						if len(dateLbl) >= 10 {
-							dateLbl = dateLbl[5:]
-						}
-						if s.usageHoveredDay == len(stats.Daily)-1 {
+					if s.usageHoveredDay >= 0 && s.usageHoveredDay < len(window) {
+						db := window[s.usageHoveredDay]
+						dateLbl := shortUsageDate(db.Date)
+						if s.usageHoveredDay == len(window)-1 {
 							dateLbl = s.tr("Today") + " " + dateLbl
 						}
 						if db.TotalTokens > 0 {
@@ -1777,20 +1807,28 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 					ui.Text(c, readout).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 				})
 
-				settingsGlassSegmented(c, p, "trend-metric", []string{s.tr("Turns"), s.tr("Tokens")}, s.usageTrendMetric, func(mIdx int) {
-					s.usageTrendMetric = mIdx
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+					settingsGlassSegmented(c, p, "trend-range", []string{s.tr("7d"), s.tr("14d"), s.tr("30d")}, rangeIdx, func(rIdx int) {
+						switch rIdx {
+						case 0:
+							s.usageTrendDays = 7
+						case 2:
+							s.usageTrendDays = 30
+						default:
+							s.usageTrendDays = 14
+						}
+						s.usageHoveredDay = -1
+					})
+					settingsGlassSegmented(c, p, "trend-metric", []string{s.tr("Turns"), s.tr("Tokens")}, s.usageTrendMetric, func(mIdx int) {
+						s.usageTrendMetric = mIdx
+					})
 				})
 			})
 
-			// Interactive 14-day rounded bar chart with finite staggered entrance (0 FPS at idle)
+			// Interactive rounded bar chart with dashed Avg reference line & finite staggered entrance (0 FPS at idle)
 			reduceMotion := s.reduceMotion(c)
 			const barEnterDur = 360 * time.Millisecond
-			chartBox := ui.Box(c.Key("usage-trend-chart")).FillWidth().Height(124)
-			if !chartBox.Hovered() && !chartBox.FocusWithin() {
-				// Reset hover readout when pointer leaves chart area
-				anyDayHovered := false
-				_ = anyDayHovered
-			}
+			chartBox := ui.Box(c.Key("usage-trend-chart")).FillWidth().Grow(1).MinHeight(124)
 			chartBox.Draw(func(pt *ui.Painter, r ui.Rect) {
 				if r.W <= 20 || r.H <= 20 {
 					return
@@ -1803,36 +1841,69 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 				pt.Line(r.X, botY, r.X+r.W, botY, 1, p.BorderSubtle)
 				if maxVal > 0 {
 					var maxLbl string
-					if s.usageTrendMetric == 1 {
+					if byTokens {
 						maxLbl = formatTokenCount(int64(maxVal))
 					} else {
 						maxLbl = fmt.Sprintf("%.0f", maxVal)
 					}
 					pt.Text(r.X+2, topY+2, maxLbl, 9.5, p.TextSubtle.Alpha(0.85))
 				}
+				// Subtle dashed average reference line
+				if maxVal > 0 && avgVal > 0 {
+					avgFrac := clamp01(float32(avgVal / maxVal))
+					avgY := botY - (botY-topY)*avgFrac
+					const dashW, gapW = float32(4), float32(4)
+					dashCol := p.Accent.Alpha(0.48)
+					for x := r.X; x < r.X+r.W; x += dashW + gapW {
+						endX := min(x+dashW, r.X+r.W)
+						pt.Line(x, avgY, endX, avgY, 1, dashCol)
+					}
+					avgLbl := fmt.Sprintf("%s %s", s.tr("Avg"), formatUsageAvg(avgVal, byTokens))
+					lblW := float32(len(avgLbl))*5.4 + 6
+					lblX := max(r.X+40, r.X+r.W-lblW)
+					lblY := avgY - 12
+					if lblY < topY+1 {
+						lblY = avgY + 2
+					}
+					pt.Text(lblX, lblY, avgLbl, 9.5, p.Accent.Alpha(0.88))
+				}
 			})
+
+			barGap := float32(5)
+			maxBarW := float32(22)
+			barRad := float32(4)
+			switch windowDays {
+			case 7:
+				barGap = 8
+				maxBarW = 30
+				barRad = 5
+			case 30:
+				barGap = 2.5
+				maxBarW = 12
+				barRad = 2.5
+			}
 
 			hoveredThisFrame := -1
 			chartBox.Children(func() {
-				ui.Row(c).Fill().Padding(10, 4, 2, 4).Gap(5).AlignItems(ui.Stretch).Children(func() {
-					for i, d := range stats.Daily {
+				ui.Row(c).Fill().Padding(10, 4, 2, 4).Gap(barGap).AlignItems(ui.Stretch).Children(func() {
+					for i, d := range window {
 						dayIdx := i
 						dayVal := float64(d.Turns)
-						if s.usageTrendMetric == 1 {
+						if byTokens {
 							dayVal = float64(d.TotalTokens)
 						}
 						frac := float32(0)
 						if maxVal > 0 && dayVal > 0 {
 							frac = float32(dayVal / maxVal)
 						}
-						isToday := dayIdx == len(stats.Daily)-1
-						barSlot := ui.Box(c.Key(fmt.Sprintf("trend-day-%d", dayIdx))).Grow(1).Basis(0).FillHeight().Cursor(ui.CursorPointer)
+						isToday := dayIdx == len(window)-1
+						barSlot := ui.Box(c.Key(fmt.Sprintf("trend-day-%d-%d", windowDays, dayIdx))).Grow(1).Basis(0).FillHeight().Cursor(ui.CursorPointer)
 						isHov := barSlot.Hovered()
 						if isHov {
 							hoveredThisFrame = dayIdx
 						}
 						shownFrac := barSlot.AnimateTo("h", frac, hudBarAnim)
-						delay := time.Duration(dayIdx) * 16 * time.Millisecond
+						delay := time.Duration(min(dayIdx, 14)) * 14 * time.Millisecond
 						barSlot.Draw(func(pt *ui.Painter, r ui.Rect) {
 							v := shownFrac
 							if !reduceMotion && !s.quotaCockpitEntered.IsZero() {
@@ -1850,22 +1921,18 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 							if isHov {
 								pt.Fill(ui.Rect{X: r.X - 1, Y: r.Y, W: r.W + 2, H: r.H}, p.Accent.Alpha(0.08), 5)
 							}
-							barW := min(r.W, float32(22))
+							barW := min(r.W, maxBarW)
 							bx := r.X + (r.W-barW)/2
 							if v <= 0.005 {
-								// Quiet empty-day baseline pip
 								pt.Fill(ui.Rect{X: bx, Y: r.Y + r.H - 3, W: barW, H: 3}, p.BorderSubtle.Alpha(0.75), 1.5)
 								return
 							}
 							bh := max(float32(5), (r.H-4)*v)
 							col := p.Accent.Alpha(0.58)
-							if isToday {
+							if isToday || isHov {
 								col = p.Accent
 							}
-							if isHov {
-								col = p.Accent
-							}
-							pt.Fill(ui.Rect{X: bx, Y: r.Y + r.H - bh, W: barW, H: bh}, col, 4)
+							pt.Fill(ui.Rect{X: bx, Y: r.Y + r.H - bh, W: barW, H: bh}, col, barRad)
 						})
 					}
 				})
@@ -1873,21 +1940,172 @@ func (s *desktop) settingsUsageTelemetryDeck(c *ui.Context, p palette, narrow bo
 			s.usageHoveredDay = hoveredThisFrame
 
 			// Clean 3-tick date axis aligned with start, midpoint, and today
-			if len(stats.Daily) >= 14 {
-				d0 := stats.Daily[0].Date
-				dMid := stats.Daily[6].Date
-				if len(d0) >= 10 {
-					d0 = d0[5:]
-				}
-				if len(dMid) >= 10 {
-					dMid = dMid[5:]
-				}
+			if len(window) >= 3 {
+				d0 := shortUsageDate(window[0].Date)
+				dMid := shortUsageDate(window[len(window)/2].Date)
 				ui.Row(c).FillWidth().Justify(ui.SpaceBetween).Padding(0, 4).Children(func() {
 					ui.Text(c, d0).FontSize(10).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 					ui.Text(c, dMid).FontSize(10).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
 					ui.Text(c, s.tr("Today")).FontSize(10).FontWeight(600).TextColor(p.Accent).SingleLine()
 				})
 			}
+
+			// Module 1: 4-Column Period Summary Strip (Total | Daily Avg + Delta | Peak | Active Days + Streak)
+			ui.Row(c.Key("usage-trend-summary")).FillWidth().Padding(9, 2, 0, 2).Gap(10).
+				BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).AlignItems(ui.Start).Children(func() {
+				renderMetric := func(key, title, val, pill string, pillFg, pillBg ui.Color, sub string) {
+					ui.Column(c.Key(key)).Grow(1).Basis(0).MinWidth(0).Gap(2).Children(func() {
+						ui.Text(c, title).FontSize(10.5).FontWeight(520).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+						ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, val).Font(p.CodeFont).FontFeatures("tnum").FontSize(13.5).FontWeight(650).TextColor(p.Text).SingleLine()
+							if pill != "" {
+								ui.Row(c).Height(16).Padding(0, 5).Radius(999).AlignItems(ui.Center).Shrink(0).Background(pillBg).Children(func() {
+									ui.Text(c, pill).Font(p.CodeFont).FontFeatures("tnum").FontSize(9.5).FontWeight(620).TextColor(pillFg).SingleLine()
+								})
+							}
+						})
+						if sub != "" {
+							ui.Text(c, sub).FontSize(10).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+						}
+					})
+				}
+
+				totalStr := fmt.Sprintf("%d", summary.totalTurns)
+				totalSub := fmt.Sprintf("%s tok", formatTokenCount(summary.totalTokens))
+				if byTokens {
+					totalStr = formatTokenCount(summary.totalTokens)
+					if summary.totalTokens == 0 {
+						totalStr = "0"
+					}
+					totalSub = fmt.Sprintf("%d %s", summary.totalTurns, s.tr("Turns"))
+				}
+				renderMetric("trend-sum-total", s.tr("Period total"), totalStr, "", p.TextMuted, p.Surface, totalSub)
+
+				avgStr := formatUsageAvg(avgVal, byTokens)
+				deltaPill := ""
+				deltaFg, deltaBg := p.TextMuted, p.Surface
+				if summary.hasDelta {
+					pct := int(math.Round(summary.deltaPct))
+					if pct > 0 {
+						deltaPill = fmt.Sprintf("↑%d%%", pct)
+						deltaFg, deltaBg = p.Success, p.SuccessSurface
+					} else if pct < 0 {
+						deltaPill = fmt.Sprintf("↓%d%%", -pct)
+						deltaFg, deltaBg = p.Warning, p.WarningSurface
+					} else {
+						deltaPill = "0%"
+					}
+				}
+				avgSub := "/" + s.tr("d")
+				renderMetric("trend-sum-avg", s.tr("Daily avg"), avgStr, deltaPill, deltaFg, deltaBg, avgSub)
+
+				peakStr := "—"
+				peakSub := ""
+				if summary.maxVal > 0 {
+					if byTokens {
+						peakStr = formatTokenCount(int64(summary.maxVal))
+					} else {
+						peakStr = fmt.Sprintf("%.0f", summary.maxVal)
+					}
+					if summary.peakIdx == len(window)-1 {
+						peakSub = s.tr("Today")
+					} else {
+						peakSub = shortUsageDate(summary.peakDate)
+					}
+				}
+				renderMetric("trend-sum-peak", s.tr("Peak"), peakStr, "", p.TextMuted, p.Surface, peakSub)
+
+				activeStr := fmt.Sprintf("%d/%d", summary.activeDays, len(window))
+				streakPill := ""
+				if summary.streakDays >= 2 {
+					streakPill = fmt.Sprintf(s.tr("%d-day streak"), summary.streakDays)
+				}
+				renderMetric("trend-sum-active", s.tr("Active days"), activeStr, streakPill, p.Accent, p.AccentSurface, "")
+			})
+
+			// Module 2: Hover-Linked Token Breakdown & Cache Hit Proportion Bar
+			var bkRead, bkWrite, bkIn, bkOut, bkTotal int64
+			bkTitle := fmt.Sprintf("%s · %s", s.tr("Token breakdown"), s.tr(fmt.Sprintf("%dd", windowDays)))
+			if s.usageHoveredDay >= 0 && s.usageHoveredDay < len(window) {
+				db := window[s.usageHoveredDay]
+				bkRead, bkWrite, bkIn, bkOut, bkTotal = db.CacheReadTokens, db.CacheWriteTokens, db.InputTokens, db.OutputTokens, db.TotalTokens
+				dateLbl := shortUsageDate(db.Date)
+				if s.usageHoveredDay == len(window)-1 {
+					dateLbl = s.tr("Today") + " " + dateLbl
+				}
+				bkTitle = fmt.Sprintf("%s · %s", s.tr("Day breakdown"), dateLbl)
+			} else {
+				for _, d := range window {
+					bkRead += d.CacheReadTokens
+					bkWrite += d.CacheWriteTokens
+					bkIn += d.InputTokens
+					bkOut += d.OutputTokens
+					bkTotal += d.TotalTokens
+				}
+			}
+			bkSum := bkRead + bkWrite + bkIn + bkOut
+			bkHit, bkHasCache := domain.CacheHitRate(bkIn, bkRead, bkWrite)
+
+			ui.Column(c.Key("usage-trend-token-breakdown")).FillWidth().Padding(9, 2, 0, 2).Gap(6).
+				BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
+					ui.Text(c, bkTitle).FontSize(11).FontWeight(580).TextColor(p.TextMuted).SingleLine()
+					if bkHasCache {
+						hitFg, hitBg := p.TextMuted, p.Surface
+						if bkHit >= 50 {
+							hitFg, hitBg = p.Success, p.SuccessSurface
+						}
+						ui.Row(c).Height(17).Padding(0, 6).Radius(999).AlignItems(ui.Center).Shrink(0).Background(hitBg).Children(func() {
+							ui.Text(c, fmt.Sprintf("%s %.1f%%", s.tr("Cache hit"), bkHit)).
+								Font(p.CodeFont).FontFeatures("tnum").FontSize(10).FontWeight(600).TextColor(hitFg).SingleLine()
+						})
+					}
+					ui.Spacer(c)
+					if bkSum > 0 {
+						legendItem := func(col ui.Color, lbl string, v int64) {
+							if v <= 0 {
+								return
+							}
+							ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+								ui.Box(c).Size(6, 6).Radius(3).Background(col).Shrink(0)
+								ui.Text(c, fmt.Sprintf("%s %s", lbl, formatTokenCount(v))).
+									Font(p.CodeFont).FontFeatures("tnum").FontSize(10).TextColor(p.TextSubtle).SingleLine()
+							})
+						}
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+							legendItem(p.Success, s.tr("Cache read"), bkRead)
+							legendItem(p.Warning, s.tr("Cache write"), bkWrite)
+							legendItem(p.Accent, s.tr("In"), bkIn)
+							legendItem(p.Info, s.tr("Out"), bkOut)
+						})
+					} else if bkTotal > 0 {
+						ui.Text(c, formatTokenCount(bkTotal)+" tok").Font(p.CodeFont).FontFeatures("tnum").FontSize(10).TextColor(p.TextSubtle).SingleLine()
+					} else {
+						ui.Text(c, s.tr("No token data")).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+					}
+				})
+
+				ui.Row(c.Key("usage-trend-token-bar")).FillWidth().Height(5).Radius(2.5).Gap(1.5).Background(settingsGlassTrackBg(p)).Clip().Children(func() {
+					if bkSum > 0 {
+						den := float32(bkSum)
+						if bkRead > 0 {
+							ui.Box(c).FillHeight().WidthPercent((float32(bkRead) / den) * 100).Radius(2.5).Background(p.Success)
+						}
+						if bkWrite > 0 {
+							ui.Box(c).FillHeight().WidthPercent((float32(bkWrite) / den) * 100).Radius(2.5).Background(p.Warning)
+						}
+						if bkIn > 0 {
+							ui.Box(c).FillHeight().WidthPercent((float32(bkIn) / den) * 100).Radius(2.5).Background(p.Accent)
+						}
+						if bkOut > 0 {
+							ui.Box(c).FillHeight().Grow(1).Radius(2.5).Background(p.Info)
+						}
+					}
+				})
+			})
+
+			// Module 3: Activity Rhythm Strip — 24h Hourly Spark-Bars | Mon–Sun Weekday Bars
+			s.renderUsageActivityRhythm(c, p, stats, window, narrow)
 		})
 
 		// Right Card: Agent Usage Composition (Multi-segment stacked bar + rich per-agent rows)
@@ -2251,4 +2469,349 @@ func nebulaTightestWindow(s *desktop, it providerQuotaOverview) (string, float64
 		best = it.MinRem
 	}
 	return label, best
+}
+
+type usageTrendSummary struct {
+	totalTurns  int
+	totalTokens int64
+	avgTurns    float64
+	avgTokens   float64
+	maxVal      float64
+	peakIdx     int
+	peakDate    string
+	activeDays  int
+	streakDays  int
+	deltaPct    float64
+	hasDelta    bool
+}
+
+func shortUsageDate(date string) string {
+	if len(date) >= 10 {
+		return date[5:10]
+	}
+	return date
+}
+
+func formatUsageAvg(v float64, byTokens bool) string {
+	if v <= 0 {
+		return "0"
+	}
+	if byTokens {
+		return formatTokenCount(int64(math.Round(v)))
+	}
+	if v >= 100 {
+		return fmt.Sprintf("%.0f", math.Round(v))
+	}
+	return fmt.Sprintf("%.1f", v)
+}
+
+// usageWindowBuckets returns exactly wantDays trailing local-day buckets ending at the
+// latest day in daily (or now.Local() if daily is empty), left-padding older dates with zeros
+// when a fixture or legacy daemon returned fewer days.
+func usageWindowBuckets(daily []domain.UsageDayBucket, wantDays int, now time.Time) []domain.UsageDayBucket {
+	if wantDays <= 0 {
+		wantDays = 14
+	}
+	if len(daily) >= wantDays {
+		return daily[len(daily)-wantDays:]
+	}
+	out := make([]domain.UsageDayBucket, wantDays)
+	loc := now.Local().Location()
+	if len(daily) == 0 {
+		localNow := now.Local()
+		today := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+		start := today.AddDate(0, 0, -(wantDays - 1))
+		for i := 0; i < wantDays; i++ {
+			out[i] = domain.UsageDayBucket{Date: start.AddDate(0, 0, i).Format("2006-01-02")}
+		}
+		return out
+	}
+	pad := wantDays - len(daily)
+	firstDay, err := time.ParseInLocation("2006-01-02", daily[0].Date, loc)
+	if err != nil {
+		localNow := now.Local()
+		today := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+		firstDay = today.AddDate(0, 0, -(len(daily) - 1))
+	}
+	for i := 0; i < pad; i++ {
+		d := firstDay.AddDate(0, 0, -(pad - i))
+		out[i] = domain.UsageDayBucket{Date: d.Format("2006-01-02")}
+	}
+	copy(out[pad:], daily)
+	return out
+}
+
+func computeUsageTrendSummary(window, fullDaily []domain.UsageDayBucket, byTokens bool) usageTrendSummary {
+	var out usageTrendSummary
+	out.peakIdx = -1
+	if len(window) == 0 {
+		return out
+	}
+	for i, d := range window {
+		out.totalTurns += d.Turns
+		out.totalTokens += d.TotalTokens
+		if d.Turns > 0 || d.TotalTokens > 0 {
+			out.activeDays++
+		}
+		v := float64(d.Turns)
+		if byTokens {
+			v = float64(d.TotalTokens)
+		}
+		if v > out.maxVal {
+			out.maxVal = v
+			out.peakIdx = i
+			out.peakDate = d.Date
+		}
+	}
+	n := float64(len(window))
+	out.avgTurns = float64(out.totalTurns) / n
+	out.avgTokens = float64(out.totalTokens) / n
+
+	// Compute trailing active streak across fullDaily (allowing today to be 0 if yesterday was active).
+	streakSrc := fullDaily
+	if len(streakSrc) < len(window) {
+		streakSrc = window
+	}
+	end := len(streakSrc) - 1
+	if end >= 0 && streakSrc[end].Turns == 0 && streakSrc[end].TotalTokens == 0 {
+		end--
+	}
+	for i := end; i >= 0; i-- {
+		if streakSrc[i].Turns > 0 || streakSrc[i].TotalTokens > 0 {
+			out.streakDays++
+		} else {
+			break
+		}
+	}
+
+	// Period-over-period delta:
+	// - 7d window: compare last 7d vs previous 7d when 14+ days exist
+	// - 14d / 30d window: compare second half vs first half of the window
+	sumSlice := func(sl []domain.UsageDayBucket) float64 {
+		var tot float64
+		for _, d := range sl {
+			if byTokens {
+				tot += float64(d.TotalTokens)
+			} else {
+				tot += float64(d.Turns)
+			}
+		}
+		return tot
+	}
+	var curHalf, prevHalf float64
+	if len(window) == 7 && len(fullDaily) >= 14 {
+		curHalf = sumSlice(fullDaily[len(fullDaily)-7:])
+		prevHalf = sumSlice(fullDaily[len(fullDaily)-14 : len(fullDaily)-7])
+	} else if half := len(window) / 2; half > 0 {
+		curHalf = sumSlice(window[len(window)-half:])
+		prevHalf = sumSlice(window[:half])
+	}
+	if prevHalf > 0 {
+		out.deltaPct = ((curHalf - prevHalf) / prevHalf) * 100
+		out.hasDelta = true
+	}
+	return out
+}
+
+func (s *desktop) renderUsageActivityRhythm(c *ui.Context, p palette, stats domain.UsageStats, window []domain.UsageDayBucket, narrow bool) {
+	// Resolve 24h hourly buckets
+	var hourly [24]int
+	maxHourVal, peakHour := 0, -1
+	if len(stats.HourlyTurns) == 24 {
+		for h := 0; h < 24; h++ {
+			hourly[h] = stats.HourlyTurns[h]
+			if hourly[h] > maxHourVal {
+				maxHourVal = hourly[h]
+				peakHour = h
+			}
+		}
+	}
+
+	// Resolve Mon..Sun weekday buckets (prefer daemon WeekdayTurns; fallback to deriving from window dates)
+	var weekdays [7]int
+	hasWeekdayData := false
+	if len(stats.WeekdayTurns) == 7 {
+		for i := 0; i < 7; i++ {
+			weekdays[i] = stats.WeekdayTurns[i]
+			if weekdays[i] > 0 {
+				hasWeekdayData = true
+			}
+		}
+	}
+	if !hasWeekdayData {
+		for _, d := range window {
+			if d.Turns <= 0 {
+				continue
+			}
+			if tm, err := time.Parse("2006-01-02", d.Date); err == nil {
+				wd := (int(tm.Weekday()) + 6) % 7
+				weekdays[wd] += d.Turns
+				hasWeekdayData = true
+			}
+		}
+	}
+	maxWDVal, peakWD := 0, -1
+	for i := 0; i < 7; i++ {
+		if weekdays[i] > maxWDVal {
+			maxWDVal = weekdays[i]
+			peakWD = i
+		}
+	}
+
+	wdShortKeys := [7]string{"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+	wdDisplayName := func(idx int) string {
+		if idx < 0 || idx >= 7 {
+			return ""
+		}
+		lbl := s.tr(wdShortKeys[idx])
+		if s.isZH() {
+			return "周" + lbl
+		}
+		return lbl
+	}
+
+	type rhythmHoverState struct {
+		hour int
+		wd   int
+	}
+	rhythmHost := ui.Row(c.Key("usage-trend-rhythm")).FillWidth().Padding(9, 2, 0, 2).Gap(16).
+		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).AlignItems(ui.Start)
+	if narrow {
+		rhythmHost.Column().Gap(10)
+	}
+	hovSt := ui.Local(rhythmHost, "rhythm-hov", func() rhythmHoverState {
+		return rhythmHoverState{hour: -1, wd: -1}
+	})
+
+	rhythmHost.Children(func() {
+		// Left: 24-Hour Active Rhythm
+		hourCol := ui.Column(c.Key("usage-rhythm-hours")).Gap(5)
+		if narrow {
+			hourCol.FillWidth()
+		} else {
+			hourCol.Grow(13).Basis(0).MinWidth(0)
+		}
+		hourCol.Children(func() {
+			hourMeta := s.tr("No hourly data yet")
+			if hovSt.hour >= 0 && hovSt.hour < 24 {
+				hourMeta = fmt.Sprintf("%02d:00 · %d %s", hovSt.hour, hourly[hovSt.hour], s.tr("Turns"))
+			} else if peakHour >= 0 {
+				hourMeta = fmt.Sprintf("%s %02d:00", s.tr("Peak hour"), peakHour)
+			}
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+				ui.Text(c, s.tr("Hourly rhythm")).FontSize(10.5).FontWeight(560).TextColor(p.TextMuted).SingleLine()
+				ui.Text(c, hourMeta).Font(p.CodeFont).FontFeatures("tnum").FontSize(10).TextColor(p.TextSubtle).SingleLine()
+			})
+
+			nextHovHour := -1
+			ui.Row(c.Key("usage-rhythm-hour-bars")).FillWidth().Height(26).Gap(2).AlignItems(ui.End).Children(func() {
+				for h := 0; h < 24; h++ {
+					hr := h
+					cnt := hourly[hr]
+					slot := ui.Box(c.Key(fmt.Sprintf("rhythm-h-%d", hr))).Grow(1).Basis(0).FillHeight().Cursor(ui.CursorPointer)
+					isHov := slot.Hovered()
+					if isHov {
+						nextHovHour = hr
+					}
+					isPeak := peakHour == hr && maxHourVal > 0
+					slot.Draw(func(pt *ui.Painter, r ui.Rect) {
+						if r.W <= 0.5 || r.H <= 2 {
+							return
+						}
+						if isHov {
+							pt.Fill(r, p.Accent.Alpha(0.10), 2)
+						}
+						if maxHourVal == 0 || cnt == 0 {
+							pt.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 2.5, W: r.W, H: 2.5}, p.BorderSubtle.Alpha(0.75), 1.2)
+							return
+						}
+						frac := float32(cnt) / float32(maxHourVal)
+						bh := max(float32(4), (r.H-2)*frac)
+						col := p.Accent.Alpha(0.28 + 0.45*frac)
+						if isPeak || isHov {
+							col = p.Accent
+						}
+						pt.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - bh, W: r.W, H: bh}, col, min(2, r.W/2))
+					})
+				}
+			})
+			hovSt.hour = nextHovHour
+
+			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).Children(func() {
+				for _, tick := range []string{"00", "06", "12", "18", "23"} {
+					ui.Text(c, tick).Font(p.CodeFont).FontFeatures("tnum").FontSize(9).TextColor(p.TextSubtle.Alpha(0.85)).SingleLine()
+				}
+			})
+		})
+
+		// Right: Mon–Sun Weekday Distribution
+		wdCol := ui.Column(c.Key("usage-rhythm-weekdays")).Gap(5)
+		if narrow {
+			wdCol.FillWidth()
+		} else {
+			wdCol.Grow(9).Basis(0).MinWidth(0)
+		}
+		wdCol.Children(func() {
+			wdMeta := "—"
+			if hovSt.wd >= 0 && hovSt.wd < 7 {
+				wdMeta = fmt.Sprintf("%s · %d %s", wdDisplayName(hovSt.wd), weekdays[hovSt.wd], s.tr("Turns"))
+			} else if peakWD >= 0 {
+				wdMeta = fmt.Sprintf("%s %s", s.tr("Busiest"), wdDisplayName(peakWD))
+			}
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+				ui.Text(c, s.tr("Weekday rhythm")).FontSize(10.5).FontWeight(560).TextColor(p.TextMuted).SingleLine()
+				ui.Text(c, wdMeta).Font(p.CodeFont).FontFeatures("tnum").FontSize(10).TextColor(p.TextSubtle).SingleLine()
+			})
+
+			nextHovWD := -1
+			ui.Row(c.Key("usage-rhythm-wd-bars")).FillWidth().Height(26).Gap(4).AlignItems(ui.End).Children(func() {
+				for i := 0; i < 7; i++ {
+					wd := i
+					cnt := weekdays[wd]
+					slot := ui.Box(c.Key(fmt.Sprintf("rhythm-wd-%d", wd))).Grow(1).Basis(0).FillHeight().Cursor(ui.CursorPointer)
+					isHov := slot.Hovered()
+					if isHov {
+						nextHovWD = wd
+					}
+					isPeak := peakWD == wd && maxWDVal > 0
+					slot.Draw(func(pt *ui.Painter, r ui.Rect) {
+						if r.W <= 0.5 || r.H <= 2 {
+							return
+						}
+						if isHov {
+							pt.Fill(r, p.Accent.Alpha(0.10), 3)
+						}
+						barW := min(r.W, float32(16))
+						bx := r.X + (r.W-barW)/2
+						if maxWDVal == 0 || cnt == 0 {
+							pt.Fill(ui.Rect{X: bx, Y: r.Y + r.H - 2.5, W: barW, H: 2.5}, p.BorderSubtle.Alpha(0.75), 1.2)
+							return
+						}
+						frac := float32(cnt) / float32(maxWDVal)
+						bh := max(float32(4), (r.H-2)*frac)
+						col := p.Accent.Alpha(0.32 + 0.42*frac)
+						if isPeak || isHov {
+							col = p.Accent
+						}
+						pt.Fill(ui.Rect{X: bx, Y: r.Y + r.H - bh, W: barW, H: bh}, col, 2.5)
+					})
+				}
+			})
+			hovSt.wd = nextHovWD
+
+			ui.Row(c).FillWidth().Gap(4).Children(func() {
+				for i := 0; i < 7; i++ {
+					lblCol := p.TextSubtle.Alpha(0.85)
+					weight := 450
+					if peakWD == i && maxWDVal > 0 {
+						lblCol = p.Accent
+						weight = 620
+					}
+					ui.Box(c).Grow(1).Basis(0).Center().Children(func() {
+						ui.Text(c, s.tr(wdShortKeys[i])).FontSize(9.5).FontWeight(weight).TextColor(lblCol).SingleLine()
+					})
+				}
+			})
+		})
+	})
 }

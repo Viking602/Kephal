@@ -182,7 +182,7 @@ func EstimateTokens(text string) int64 {
 	return int64(math.Round(est))
 }
 
-// UsageDayBucket aggregates local-day turns and token consumption for the 14-day trend chart.
+// UsageDayBucket aggregates local-day turns and token consumption for the usage trend chart.
 type UsageDayBucket struct {
 	Date             string `json:"date"` // YYYY-MM-DD in local time
 	Turns            int    `json:"turns"`
@@ -242,6 +242,8 @@ type UsageStats struct {
 	AvgTokPerSec     float64            `json:"avg_tok_per_sec,omitempty"`
 	TotalDuration    int64              `json:"total_duration_ms,omitempty"`
 	Daily            []UsageDayBucket   `json:"daily,omitempty"`
+	HourlyTurns      []int              `json:"hourly_turns,omitempty"`  // 24 local hours (0..23)
+	WeekdayTurns     []int              `json:"weekday_turns,omitempty"` // 7 local weekdays (0=Mon..6=Sun)
 	ByRuntime        []RuntimeUsageStat `json:"by_runtime,omitempty"`
 	ByModel          []ModelUsageStat   `json:"by_model,omitempty"`
 	ByProject        []ProjectUsageStat `json:"by_project,omitempty"`

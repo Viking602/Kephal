@@ -552,6 +552,7 @@ type desktop struct {
 	usageStats                   domain.UsageStats
 	usageStatsLoaded             bool
 	usageTrendMetric             int // 0 = turns, 1 = tokens
+	usageTrendDays               int // 0 or 14 = 14d (default), 7 = 7d, 30 = 30d
 	usageAgentMetric             int // 0 = tokens, 1 = sessions
 	usageHoveredDay              int // -1 = none
 	settingsModelPopOpen         bool

@@ -1773,3 +1773,118 @@ func TestQuotaSnapshotPopoverOpensSilentlyWithoutTriggeringProbe(t *testing.T) {
 		t.Fatalf("opening quota cockpit with cached probes must NOT trigger live probe: probing=%v probingRT=%v", s.probing, s.probingRT)
 	}
 }
+
+func TestUsageTrendCardPeriodsSummaryTokenBreakdownAndRhythm(t *testing.T) {
+	now := time.Now()
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-CN"
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Approvals = nil
+	s.snapshot.Runs = nil
+	s.probes = seedHUDProbes(now)
+
+	// Build 30 days of rich daily telemetry + 24h & weekday distributions.
+	daily := make([]domain.UsageDayBucket, 30)
+	baseDay := now.Local().AddDate(0, 0, -29)
+	for i := 0; i < 30; i++ {
+		turns := (i%7 + 1) * 3
+		if i == 24 {
+			turns = 64 // Peak inside 14d & 7d
+		}
+		tot := int64(turns) * 20000
+		daily[i] = domain.UsageDayBucket{
+			Date:             baseDay.AddDate(0, 0, i).Format("2006-01-02"),
+			Turns:            turns,
+			TotalTokens:      tot,
+			InputTokens:      tot / 10,
+			CacheReadTokens:  (tot * 80) / 100,
+			CacheWriteTokens: (tot * 5) / 100,
+			OutputTokens:     (tot * 5) / 100,
+		}
+	}
+	hourly := make([]int, 24)
+	hourly[10] = 28
+	hourly[14] = 52 // Peak hour
+	hourly[21] = 19
+	weekdays := []int{22, 31, 29, 35, 40, 64, 18} // Sat busiest
+
+	s.usageStatsLoaded = true
+	s.usageStats = domain.UsageStats{
+		Projects:         2,
+		Threads:          12,
+		CompletedRuns:    239,
+		TotalTokens:      8_500_000,
+		InputTokens:      850_000,
+		CacheReadTokens:  6_800_000,
+		CacheWriteTokens: 425_000,
+		OutputTokens:     425_000,
+		AvgTokPerSec:     68.2,
+		Daily:            daily,
+		HourlyTurns:      hourly,
+		WeekdayTurns:     weekdays,
+		ByRuntime: []domain.RuntimeUsageStat{
+			{Runtime: "codex", Threads: 6, Turns: 130, TotalTokens: 5_000_000, InputTokens: 500_000, CacheReadTokens: 4_000_000, OutputTokens: 500_000},
+			{Runtime: "agy", Threads: 4, Turns: 80, TotalTokens: 2_500_000, InputTokens: 250_000, CacheReadTokens: 2_000_000, OutputTokens: 250_000},
+			{Runtime: "claude", Threads: 2, Turns: 29, TotalTokens: 1_000_000, InputTokens: 100_000, CacheReadTokens: 800_000, OutputTokens: 100_000},
+		},
+	}
+
+	s.openSettings(4, "")
+	tt := ui.NewTester(s.view, 1360, 1240)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1400*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("upgraded usage trend card did not settle to 0 FPS after entrance")
+	}
+
+	// 1. Default 14d view shows all 4 new modules + natural "Token" label (not awkward "令牌").
+	for _, want := range []string{
+		"近 14 天使用趋势", "7天", "14天", "30天", "回合", "Token",
+		"周期累计", "日均用量", "最高峰值", "活跃天数",
+		"Token 构成 · 14天", "缓存命中",
+		"24 小时活跃时段", "高峰 14:00",
+		"星期活跃分布", "最活跃 周六",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("usage trend card missing expected text %q, texts=%v", want, tt.Texts())
+		}
+	}
+
+	// 2. Switching to 7天 updates title & breakdown label and settles cleanly to 0 FPS.
+	if err := tt.Click("7天"); err != nil {
+		t.Fatalf("click 7天 period button: %v", err)
+	}
+	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if s.usageTrendDays != 7 || !tt.HasText("近 7 天使用趋势") || !tt.HasText("Token 构成 · 7天") || tt.FramePending() {
+		t.Fatalf("switching to 7d failed: days=%d pending=%v texts=%v", s.usageTrendDays, tt.FramePending(), tt.Texts())
+	}
+
+	// 3. Switching to 30天 updates title & breakdown label and settles cleanly to 0 FPS.
+	if err := tt.Click("30天"); err != nil {
+		t.Fatalf("click 30天 period button: %v", err)
+	}
+	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if s.usageTrendDays != 30 || !tt.HasText("近 30 天使用趋势") || !tt.HasText("Token 构成 · 30天") || tt.FramePending() {
+		t.Fatalf("switching to 30d failed: days=%d pending=%v texts=%v", s.usageTrendDays, tt.FramePending(), tt.Texts())
+	}
+
+	// 4. Verify narrow responsive viewport renders cleanly without panics or pending frames.
+	tt.SetSize(640, 1100)
+	tt.Frame()
+	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Advance(16 * time.Millisecond)
+	}
+	if tt.FramePending() {
+		t.Fatal("narrow usage trend card did not settle to 0 FPS")
+	}
+}

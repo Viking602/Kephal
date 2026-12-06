@@ -11,7 +11,7 @@ import (
 	"kephal/internal/domain"
 )
 
-const usageTrendDays = 14
+const usageTrendDays = 30
 
 // UsageStats computes machine-wide local usage telemetry across all projects,
 // conversations, runs, and recorded timeline usage entries in a single read-only transaction.
@@ -25,6 +25,8 @@ func (s *Store) UsageStats(ctx context.Context, now time.Time) (domain.UsageStat
 
 	var out domain.UsageStats
 	out.Daily = make([]domain.UsageDayBucket, usageTrendDays)
+	out.HourlyTurns = make([]int, 24)
+	out.WeekdayTurns = make([]int, 7)
 	dayIndex := make(map[string]int, usageTrendDays)
 	for i := 0; i < usageTrendDays; i++ {
 		d := startDay.AddDate(0, 0, i).Format("2006-01-02")
@@ -173,6 +175,12 @@ func (s *Store) UsageStats(ctx context.Context, now time.Time) (domain.UsageStat
 		if r.State != domain.Queued && r.State != domain.Cancelled {
 			if idx, ok := dayIndex[dayKey]; ok {
 				out.Daily[idx].Turns++
+			}
+			if !ts.IsZero() {
+				lt := ts.Local()
+				out.HourlyTurns[lt.Hour()]++
+				wd := (int(lt.Weekday()) + 6) % 7 // 0=Mon .. 6=Sun
+				out.WeekdayTurns[wd]++
 			}
 			if tm, ok := threadMap[r.ThreadID]; ok {
 				ra := ensureRT(tm.runtime)
