@@ -132,6 +132,7 @@ func analyzeMarkdownStream(src string, streaming bool) mdStreamPlan {
 
 	var (
 		inFence         bool
+		fenceIsMermaid  bool
 		fenceChar       byte
 		fenceLen        int
 		inTable         bool
@@ -215,6 +216,7 @@ func analyzeMarkdownStream(src string, streaming bool) mdStreamPlan {
 						if hasNL {
 							addSpan(ls, nextPos, 1)
 							inFence = false
+							fenceIsMermaid = false
 							prevWasProse = false
 							pos = nextPos
 							continue
@@ -224,6 +226,7 @@ func analyzeMarkdownStream(src string, streaming bool) mdStreamPlan {
 						}
 						addSpan(ls, nextPos, 1)
 						inFence = false
+						fenceIsMermaid = false
 						pos = nextPos
 						continue
 					}
@@ -232,6 +235,20 @@ func analyzeMarkdownStream(src string, streaming bool) mdStreamPlan {
 						return holdAt(ls)
 					}
 				}
+			}
+			if fenceIsMermaid {
+				if !hasNL && streaming && len(lineNoCR) <= 1024 {
+					// Hold half-typed Mermaid line until newline so the live diagram
+					// advances cleanly statement-by-statement instead of stalling mid-token.
+					return holdAt(ls)
+				}
+				vis := len(trim)
+				if vis < 1 {
+					vis = 1
+				} else if vis > 24 {
+					vis = 24
+				}
+				addSpan(ls, nextPos, vis)
 			}
 			pos = nextPos
 			continue
@@ -308,6 +325,9 @@ func analyzeMarkdownStream(src string, streaming bool) mdStreamPlan {
 				}
 				addSpan(ls, nextPos, 4)
 				inFence = true
+				info := strings.TrimSpace(trim[run:])
+				lang, _, _ := strings.Cut(info, " ")
+				fenceIsMermaid = strings.EqualFold(lang, "mermaid")
 				fenceChar = ch
 				fenceLen = run
 				prevWasProse = false

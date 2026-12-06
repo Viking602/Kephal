@@ -416,7 +416,7 @@ func fileIconForPath(filePath string) *ui.SVG {
 		return fileIconPHP
 	case ".graphql", ".gql":
 		return fileIconGraphQL
-	case ".svg":
+	case ".svg", ".mmd", ".mermaid":
 		return fileIconSVG
 	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".avif", ".bmp":
 		return fileIconImage
@@ -1528,7 +1528,15 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 	full := p.FullFeaturedCodeBlock
 	o.CodeBlock = func(c *ui.Context, b *mmd.CodeBlockView) {
 		body := b.Code()
-		if s.markdownMermaid(c, b, body, tk.Dark) {
+		if s.markdownMermaid(c, b, body, mermaidCardOptions{
+			Key:          key,
+			Tokens:       tk,
+			Spring:       spring,
+			CodeFont:     codeFont,
+			CodeSize:     codeSize,
+			ReduceMotion: reduceMotion,
+			Full:         full,
+		}) {
 			return
 		}
 		trimmed := strings.TrimRight(body, "\n")

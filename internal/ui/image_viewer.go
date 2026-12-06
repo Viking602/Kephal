@@ -254,6 +254,8 @@ type imageViewerItem struct {
 	OriginKey    string
 	OriginRect   ui.Rect
 	OriginRadius float32
+	CopyText     string
+	CopyTooltip  string
 }
 
 type imageLightboxState struct {
@@ -1286,7 +1288,11 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 					Shrink(1).MinWidth(0).MaxWidth(560).
 					Background(pillBg).Border(1, pillBorder).Children(func() {
 					if item.Name != "" {
-						fileIconView(c, item.Name, 14.5)
+						if item.Path == "" && item.CopyText != "" {
+							ui.Image(c, fileIconSVG).Size(14.5, 14.5).Fit(ui.Contain).Shrink(0)
+						} else {
+							fileIconView(c, item.Name, 14.5)
+						}
 						ui.Text(c, item.Name).FontSize(12.5).FontWeight(580).TextColor(pillFg).
 							SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 					}
@@ -1320,6 +1326,15 @@ func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
 						}
 						if _, ok := chromeBtn("ext", kubai.ExternalLink(), s.tr("Open with system app"), false); ok {
 							s.openFolderInOS(item.Path)
+						}
+						ui.Box(c).Width(1).Height(18).Margin(0, 3).Background(pillBorder)
+					} else if item.CopyText != "" {
+						tip := item.CopyTooltip
+						if tip == "" {
+							tip = s.tr("Copy")
+						}
+						if _, ok := chromeBtn("copy-src", kubai.Copy(), tip, false); ok {
+							c.WriteClipboard(item.CopyText)
 						}
 						ui.Box(c).Width(1).Height(18).Margin(0, 3).Background(pillBorder)
 					}

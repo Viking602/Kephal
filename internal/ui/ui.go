@@ -821,6 +821,7 @@ func (s *desktop) syncAppIcon(p palette, themeKey string) {
 }
 
 func (s *desktop) close() {
+	shutdownMermaidRenderer()
 	s.closeWorkbenchWebViews()
 	if s.browserSurface != nil {
 		s.browserSurface.close()
