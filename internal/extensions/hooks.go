@@ -130,8 +130,8 @@ func HookSourceOf(item domain.HookItem) domain.HookSource {
 		return domain.HookSourcePlugin
 	case strings.HasPrefix(item.Key, "builtin-hook:"):
 		return domain.HookSourceBuiltin
-	case domain.RuntimeIDFromUserOrigin(item.Config.Origin) != "":
-		return domain.HookSourceUser
+	case domain.RuntimeIDFromHostOrigin(item.Config.Origin) != "":
+		return domain.HookSourceHost
 	case item.Config.Origin == domain.OriginSharedAgents:
 		return domain.HookSourceShared
 	case item.Config.Origin == domain.OriginProjectAgents || domain.RuntimeIDFromProjectOrigin(item.Config.Origin) != "":
@@ -308,8 +308,7 @@ func ParseHooksJSON(raw []byte, origin domain.ExtensionOrigin, sourcePath, plugi
 
 // DiscoverVisibleHooks discovers all lifecycle hooks visible and manageable in Kephal:
 // project .agents/hooks.json, the project's native agent hook files (when
-// ExtensionSettings.ProjectNativeHooks is on), the user's own agent hook files
-// (when ExtensionSettings.UserLevelImport is on), global ~/.agents/hooks.json, and
+// ExtensionSettings.ProjectNativeHooks is on), global ~/.agents/hooks.json, and
 // Kephal-managed hooks. Managed hooks scoped to another project are still listed
 // here (so Settings can edit them); buildResolvedPlan applies the scope.
 func DiscoverVisibleHooks(settings domain.ExtensionSettings, home, worktree string) []domain.HookItem {
@@ -348,7 +347,7 @@ func DiscoverVisibleHooks(settings domain.ExtensionSettings, home, worktree stri
 	for _, root := range ProjectAgentsRoots(worktree) {
 		addShared(filepath.Join(root, "hooks.json"), domain.OriginProjectAgents)
 	}
-	for _, it := range append(DiscoverProjectNativeHooks(settings, worktree), DiscoverUserHooks(settings, home)...) {
+	for _, it := range DiscoverProjectNativeHooks(settings, worktree) {
 		if _, dup := seenKey[it.Key]; dup {
 			continue
 		}
@@ -372,54 +371,73 @@ func DiscoverVisibleHooks(settings domain.ExtensionSettings, home, worktree stri
 	return out
 }
 
-// ScanHostHooks performs a read-only scan of private host CLI hook configs
-// (~/.claude/settings.json, ~/.codex/hooks.json, ~/.gemini/config/hooks.json).
-func ScanHostHooks(home string, visible []domain.HookItem) []domain.HostHookCandidate {
-	h := strings.TrimSpace(home)
-	if h == "" {
-		h, _ = os.UserHomeDir()
-	}
-	if h == "" {
-		return nil
-	}
+// hookSignature identifies "the same hook" across sources. The matcher is part
+// of it: plugins such as context-mode register one script for several matchers.
+func hookSignature(hk domain.HookConfig) string {
+	return string(domain.NormalizeHookEvent(hk.Event)) + "\x00" + strings.TrimSpace(hk.Matcher) + "\x00" + strings.TrimSpace(hk.Command)
+}
 
-	knownSigs := make(map[string]bool, len(visible))
-	for _, it := range visible {
-		sig := string(it.Config.Event) + "\x00" + strings.TrimSpace(it.Config.Command)
-		knownSigs[sig] = true
-	}
+// hostHookFiles lists the host CLI hook files per runtime (relative to $HOME).
+var hostHookFiles = []struct {
+	Runtime string
+	Rel     string
+}{
+	{"claude", ".claude/settings.json"},
+	{"codex", ".codex/hooks.json"},
+	{"agy", ".gemini/config/hooks.json"},
+	{"dim", ".dimcode/hooks.json"},
+}
 
-	var out []domain.HostHookCandidate
+// scanHostHookConfigs reads the host CLI hook files. Each candidate is bound to
+// the runtime whose file declared it; Disabled reports a file that sets
+// "disableAllHooks": true (the CLI itself would not run them).
+func scanHostHookConfigs(h string) (out []domain.HostHookCandidate, disabledFiles map[string]bool) {
+	disabledFiles = map[string]bool{}
 	seen := make(map[string]struct{})
-	addSource := func(path string, origin domain.ExtensionOrigin) {
-		for _, hk := range ParseHooksJSONFile(path, origin, "") {
-			sig := string(origin) + "\x00" + string(hk.Event) + "\x00" + strings.TrimSpace(hk.Command)
+	for _, f := range hostHookFiles {
+		path := filepath.Join(h, filepath.FromSlash(f.Rel))
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if fileDisablesAllHooks(raw) {
+			disabledFiles[path] = true
+		}
+		origin := domain.HostOriginForRuntime(f.Runtime)
+		for _, hk := range ParseHooksJSON(raw, origin, path, "") {
+			sig := string(origin) + "\x00" + hookSignature(hk)
 			if _, dup := seen[sig]; dup {
 				continue
 			}
 			seen[sig] = struct{}{}
 			hk.Mode = domain.HookModeNative
-			switch origin {
-			case domain.OriginHostClaude:
-				hk.Runtimes = []string{"claude"}
-			case domain.OriginHostCodex:
-				hk.Runtimes = []string{"codex"}
-			case domain.OriginHostAGY:
-				hk.Runtimes = []string{"agy"}
-			}
-			key := string(origin) + ":" + hk.ID
+			hk.Runtimes = []string{f.Runtime}
 			out = append(out, domain.HostHookCandidate{
-				Key:      key,
-				Config:   hk.Clone(),
-				Imported: knownSigs[string(hk.Event)+"\x00"+strings.TrimSpace(hk.Command)],
+				Key:    string(origin) + ":" + hk.ID,
+				Config: hk.Clone(),
 			})
 		}
 	}
+	return out, disabledFiles
+}
 
-	addSource(filepath.Join(h, ".claude", "settings.json"), domain.OriginHostClaude)
-	addSource(filepath.Join(h, ".codex", "hooks.json"), domain.OriginHostCodex)
-	addSource(filepath.Join(h, ".gemini", "config", "hooks.json"), domain.OriginHostAGY)
-
+// ScanHostHooks performs a read-only scan of private host CLI hook configs
+// (~/.claude/settings.json, ~/.codex/hooks.json, ~/.gemini/config/hooks.json,
+// ~/.dimcode/hooks.json). Imported marks candidates already present among the
+// visible (Kephal-managed, project or shared) hooks.
+func ScanHostHooks(home string, visible []domain.HookItem) []domain.HostHookCandidate {
+	h := userHome(home)
+	if h == "" {
+		return nil
+	}
+	knownSigs := make(map[string]bool, len(visible))
+	for _, it := range visible {
+		knownSigs[hookSignature(it.Config)] = true
+	}
+	out, _ := scanHostHookConfigs(h)
+	for i := range out {
+		out[i].Imported = knownSigs[hookSignature(out[i].Config)]
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Config.Origin != out[j].Config.Origin {
 			return out[i].Config.Origin < out[j].Config.Origin

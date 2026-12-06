@@ -544,23 +544,6 @@ func DiscoverVisiblePlugins(settings domain.ExtensionSettings, home, worktree st
 		out = append(out, up)
 	}
 
-	// 4. Claude plugins enabled in ~/.claude/settings.json (user-level import).
-	userPlugins, _ := DiscoverUserPlugins(settings, home)
-	for _, up := range userPlugins {
-		canon := canonicalDirKey(up.Item.Path)
-		if _, dup := seenKey[up.Item.Key]; dup {
-			continue
-		}
-		if canon != "" {
-			if _, dup := seenCanon[canon]; dup {
-				continue
-			}
-			seenCanon[canon] = struct{}{}
-		}
-		seenKey[up.Item.Key] = struct{}{}
-		out = append(out, up)
-	}
-
 	sort.SliceStable(out, func(i, j int) bool {
 		pi, pj := originRank(out[i].Item.Origin), originRank(out[j].Item.Origin)
 		if pi != pj {
