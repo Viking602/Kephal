@@ -643,8 +643,8 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if p.Depth > 2 {
-			return nil, fmt.Errorf("%w: max DAG nesting depth (2) exceeded", domain.ErrInvalid)
+		if err := checkDAGNestingDepth(p.Depth); err != nil {
+			return nil, err
 		}
 		cwd := a.resolveDAGCwd(ctx, p.Cwd, p.ProjectID)
 		cat := a.tern.ListCatalog(cwd)

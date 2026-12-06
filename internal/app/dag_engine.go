@@ -390,8 +390,8 @@ func (e *dagEngine) StartRun(ctx context.Context, spec dagRunStartSpec) (store.D
 	if e == nil || e.app == nil || e.app.db == nil {
 		return store.DAGRunSnapshot{}, domain.ErrInvalid
 	}
-	if spec.Depth > 2 {
-		return store.DAGRunSnapshot{}, fmt.Errorf("%w: max DAG nesting depth (2) exceeded", domain.ErrInvalid)
+	if err := checkDAGNestingDepth(spec.Depth); err != nil {
+		return store.DAGRunSnapshot{}, err
 	}
 	if errs := tern.ValidateWorkflow(spec.Workflow); len(errs) > 0 {
 		msgs := make([]string, len(errs))
