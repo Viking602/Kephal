@@ -518,3 +518,195 @@ func TestDAGNodeStudioEmptyAndRealDeletion(t *testing.T) {
 	}
 }
 
+func TestDAGStudioNoJudgeButtonAndSubTab200msAnimation(t *testing.T) {
+	s := freshDesktopForTest()
+	s.workbench.cliMode = true
+	s.workbench.ternLoaded = true
+	s.setWorkbenchMode(workbenchDAG)
+
+	tt := ui.NewTester(s.view, 1440, 880)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+
+	// Settle initial mount.
+	tt.Frame()
+	tt.Advance(350 * time.Millisecond)
+	tt.Frame()
+
+	// Judge demo button and redundant controls must be completely gone.
+	for _, forbidden := range []string{"试跑门禁", "Test Gate", "运行 DAG", "去模板画布组装 →"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("DAG Studio must NOT render %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
+	for _, required := range []string{"返回终端", "模板编辑器", "节点编辑器", "启动编排"} {
+		if !tt.HasText(required) {
+			t.Fatalf("DAG Studio missing expected control %q, texts=%v", required, tt.Texts())
+		}
+	}
+
+	d := &s.workbench.dag
+
+	// 1. Click 节点编辑器: thumb & subTabAnim must start at 0 on frame 0 (no 0-frame jump), animate mid-flight at +100ms, settle to 0 FPS by +280ms.
+	if err := tt.Click("节点编辑器"); err != nil {
+		t.Fatalf("click 节点编辑器: %v", err)
+	}
+	tt.Frame()
+	if s.workbench.dagSubTab != 1 {
+		t.Fatalf("expected dagSubTab=1, got %d", s.workbench.dagSubTab)
+	}
+	if tt.HasText("试跑门禁") || tt.HasText("去模板画布组装 →") {
+		t.Fatalf("Node Editor topbar must stay clean, texts=%v", tt.Texts())
+	}
+	if d.lastSubTabThumbPos > 0.05 {
+		t.Fatalf("subtab thumb must start at ~0 on frame 0 (no 0-frame jump), got %.3f", d.lastSubTabThumbPos)
+	}
+	if !d.subTabAnim.active || !tt.FramePending() {
+		t.Fatalf("expected active 200ms subtab animation after clicking 节点编辑器, active=%v pending=%v", d.subTabAnim.active, tt.FramePending())
+	}
+	tt.Advance(100 * time.Millisecond)
+	if d.lastSubTabThumbPos <= 0.15 || d.lastSubTabThumbPos >= 0.98 {
+		t.Fatalf("expected subtab thumb mid-flight at +100ms, got %.3f", d.lastSubTabThumbPos)
+	}
+	if !tt.FramePending() {
+		t.Fatal("expected FramePending() == true mid-flight at +100ms")
+	}
+	tt.Advance(180 * time.Millisecond)
+	tt.Frame()
+	if d.lastSubTabThumbPos < 0.99 || d.subTabAnim.active || tt.FramePending() {
+		t.Fatalf("expected subtab switch settled at 1.0 and 0 FPS, thumb=%.3f animActive=%v pending=%v",
+			d.lastSubTabThumbPos, d.subTabAnim.active, tt.FramePending())
+	}
+
+	// 2. Click 模板编辑器 back: thumb animates 1 -> 0 smoothly and settles to 0 FPS.
+	if err := tt.Click("模板编辑器"); err != nil {
+		t.Fatalf("click 模板编辑器: %v", err)
+	}
+	tt.Frame()
+	if s.workbench.dagSubTab != 0 {
+		t.Fatalf("expected dagSubTab=0, got %d", s.workbench.dagSubTab)
+	}
+	if d.lastSubTabThumbPos < 0.95 || !tt.FramePending() {
+		t.Fatalf("expected reverse subtab thumb starting near 1.0 with pending frame, thumb=%.3f pending=%v",
+			d.lastSubTabThumbPos, tt.FramePending())
+	}
+	tt.Advance(100 * time.Millisecond)
+	if d.lastSubTabThumbPos <= 0.02 || d.lastSubTabThumbPos >= 0.85 {
+		t.Fatalf("expected reverse subtab thumb mid-flight at +100ms, got %.3f", d.lastSubTabThumbPos)
+	}
+	tt.Advance(180 * time.Millisecond)
+	tt.Frame()
+	if d.lastSubTabThumbPos > 0.01 || tt.FramePending() {
+		t.Fatalf("expected reverse subtab settled at 0 and 0 FPS, thumb=%.3f pending=%v",
+			d.lastSubTabThumbPos, tt.FramePending())
+	}
+
+	// 3. Click DSL and back to 画布: thumb seeds from previous position across mount swap (no 0-frame jump) and settles to 0 FPS.
+	if err := tt.Click("DSL"); err != nil {
+		t.Fatalf("click DSL: %v", err)
+	}
+	tt.Frame()
+	if !d.dslMode || d.lastDSLThumbPos > 0.05 || !d.dslViewAnim.active || !tt.FramePending() {
+		t.Fatalf("expected DSL switch to start smoothly from 0 on frame 0, dsl=%v thumb=%.3f anim=%v pending=%v",
+			d.dslMode, d.lastDSLThumbPos, d.dslViewAnim.active, tt.FramePending())
+	}
+	tt.Advance(100 * time.Millisecond)
+	if d.lastDSLThumbPos <= 0.15 || d.lastDSLThumbPos >= 0.98 {
+		t.Fatalf("expected DSL thumb mid-flight at +100ms, got %.3f", d.lastDSLThumbPos)
+	}
+	tt.Advance(180 * time.Millisecond)
+	tt.Frame()
+	if d.lastDSLThumbPos < 0.99 || tt.FramePending() {
+		t.Fatalf("expected DSL switch settled at 1.0 and 0 FPS, thumb=%.3f pending=%v", d.lastDSLThumbPos, tt.FramePending())
+	}
+
+	if err := tt.Click("画布"); err != nil {
+		t.Fatalf("click 画布: %v", err)
+	}
+	tt.Frame()
+	if d.dslMode || d.lastDSLThumbPos < 0.95 || !tt.FramePending() {
+		t.Fatalf("expected return to Canvas to start smoothly from 1.0, dsl=%v thumb=%.3f pending=%v",
+			d.dslMode, d.lastDSLThumbPos, tt.FramePending())
+	}
+	tt.Advance(280 * time.Millisecond)
+	tt.Frame()
+	if d.lastDSLThumbPos > 0.01 || tt.FramePending() {
+		t.Fatalf("expected Canvas return settled at 0 and 0 FPS, thumb=%.3f pending=%v", d.lastDSLThumbPos, tt.FramePending())
+	}
+}
+
+func TestDAGStudioLowResolutionZeroHorizontalOverflow(t *testing.T) {
+	assertInBounds := func(t *testing.T, tt *ui.Tester, winW int, contextLabel string, targets ...string) {
+		t.Helper()
+		for _, lbl := range targets {
+			r, ok := tt.Find(lbl)
+			if !ok {
+				t.Fatalf("[%s] missing expected element %q (texts=%v)", contextLabel, lbl, tt.Texts())
+			}
+			if r.W <= 0 || r.X < -0.5 || r.X+r.W > float32(winW)+0.5 {
+				t.Fatalf("[%s] element %q overflowed viewport [0, %d]: rect=%+v", contextLabel, lbl, winW, r)
+			}
+		}
+	}
+
+	cases := []struct {
+		name          string
+		winW, winH    int
+		sidebarHidden bool
+	}{
+		{"min_740x560_default", 740, 560, false},
+		{"min_740x560_sidebar_hidden", 740, 560, true},
+		{"narrow_960x680_sidebar_open", 960, 680, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := freshDesktopForTest()
+			s.prefs.SidebarHidden = tc.sidebarHidden
+			s.workbench.cliMode = true
+			s.workbench.ternLoaded = true
+			s.setWorkbenchMode(workbenchDAG)
+
+			tt := ui.NewTester(s.view, tc.winW, tc.winH)
+			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			tt.Frame()
+			tt.Frame()
+
+			// 1. Template Editor empty state
+			assertInBounds(t, tt, tc.winW, "template-empty",
+				"返回终端", "模板编辑器", "节点编辑器", "启动编排", "暂无编排工作流", "新建空白工作流", "添加节点",
+			)
+
+			// 2. Template Editor with workflow + Inspector open
+			s.createBlankDAGWorkflow()
+			d := &s.workbench.dag
+			d.selectedNodeID = d.workflow.Nodes[0].ID
+			tt.Frame()
+			tt.Frame()
+			assertInBounds(t, tt, tc.winW, "template-inspector",
+				"返回终端", "启动编排", "保存", "节点实例配置",
+			)
+			if d.lastCanvasRect.W <= 0 || d.lastCanvasRect.X < -0.5 || d.lastCanvasRect.X+d.lastCanvasRect.W > float32(tc.winW)+0.5 {
+				t.Fatalf("[template-inspector] canvas rect overflowed [0, %d]: %+v", tc.winW, d.lastCanvasRect)
+			}
+
+			// 3. Node Editor empty state (regression for right-edge ns-empty-host overflow)
+			s.workbench.dagSubTab = 1
+			tt.Frame()
+			tt.Frame()
+			assertInBounds(t, tt, tc.winW, "nodes-empty",
+				"返回终端", "节点插件库", "暂无节点插件", "新建节点插件", "+ AI Agent 节点", "+ 人工审批门禁",
+			)
+
+			// 4. Node Editor with active plugin in compact 2-pane mode
+			s.createNewNodePlugin()
+			tt.Frame()
+			tt.Frame()
+			assertInBounds(t, tt, tc.winW, "nodes-active",
+				"节点插件库", "参数配置", "脚本源码", "保存节点", "Delete",
+			)
+		})
+	}
+}
+

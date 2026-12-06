@@ -11,7 +11,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/display"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"kephal/internal/app"
@@ -1820,8 +1820,28 @@ func dagLeadShortName(key string) string {
 	}
 }
 
+func (s *desktop) dagStageWidth(c *ui.Context) float32 {
+	winW, _ := c.Size()
+	d := &s.workbench.dag
+	if winW > 0 && d.lastStageW > 100 && absF32(d.lastStageWinW-winW) <= 1.0 && d.lastStageSideHidden == s.prefs.SidebarHidden {
+		return d.lastStageW
+	}
+	if winW <= 0 {
+		if d.lastStageW > 100 {
+			return d.lastStageW
+		}
+		return 960
+	}
+	maxSideW, canDockExpanded := atelierSidebarBudget(winW)
+	sideW := atelierRailWidth
+	if !s.prefs.SidebarHidden && canDockExpanded {
+		sideW = min(clampSidebarWidth(s.prefs.Sidebar), maxSideW)
+	}
+	return max(float32(360), winW-sideW-atelierBodyChromeWidth)
+}
+
 // dagWorkflowStage renders the 100% native GPU-drawn DAG Workflow Orchestrator & Node Plugin Studio
-// with zero WebView dependencies and a single consolidated Atelier top bar.
+// with zero WebView dependencies and a clean, responsive Atelier top bar.
 func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float32) {
 	s.ensureDAGLoaded()
 	if s.workbench.dagLeadAgent == "" {
@@ -1831,275 +1851,283 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 	reduceMotion := s.reduceMotion(c)
 	pr3Tr := pr3ElementTransition(p, reduceMotion)
 	d := &s.workbench.dag
+	winW, _ := c.Size()
+	stageW := s.dagStageWidth(c)
+	bypassAnim := s.themeWave.active || p.Transition.Duration < 0
+	subProg, subDir, _ := d.subTabAnim.eval(
+		c,
+		fmt.Sprintf("subtab:%d", s.workbench.dagSubTab),
+		s.workbench.dagSubTab,
+		pr3MotionDur,
+		reduceMotion,
+		bypassAnim,
+	)
+	compactTop := stageW < 940 && s.workbench.dagSubTab == 0
 
-	ui.Column(c.Key("wb-dag-workflow-stage")).Fill().MinWidth(0).MinHeight(0).Children(func() {
-		toolbar := ui.Row(c.Key("dag-single-topbar")).FillWidth().Height(48).Padding(0, 14).Gap(8).AlignItems(ui.Center).Shrink(0).
+	stageCol := ui.Column(c.Key("wb-dag-workflow-stage")).Fill().MinWidth(0).MinHeight(0).Clip()
+	stageCol.Draw(func(_ *ui.Painter, r ui.Rect) {
+		if r.W > 100 {
+			d.lastStageW = r.W
+			d.lastStageWinW = winW
+			d.lastStageSideHidden = s.prefs.SidebarHidden
+		}
+	})
+	stageCol.Children(func() {
+		toolbar := ui.Column(c.Key("dag-single-topbar")).FillWidth().Shrink(0).Clip().
 			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
 		applyDirectionalReveal(toolbar, nativeReveal, -1, true, 12, 0)
 		toolbar.Children(func() {
-			s.workbenchBackButton(c, p, "dag-exit-back")
-			ui.Box(c).Width(1).Height(16).Background(p.BorderSubtle).Shrink(0)
+			ui.Row(c.Key("dag-topbar-primary-row")).FillWidth().Height(46).Padding(0, 12).Gap(8).AlignItems(ui.Center).Children(func() {
+				s.workbenchBackButton(c, p, "dag-exit-back")
+				ui.Box(c).Width(1).Height(16).Background(p.BorderSubtle).Shrink(0)
 
-			ui.Box(c).Size(24, 24).Radius(7).Center().Shrink(0).
-				Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).Children(func() {
-				ui.Icon(c, kubai.GitFork()).FontSize(13.5).TextColor(p.Accent)
-			})
+				// Liquid Glass 200ms Sliding Studio Mode Switch: [模板编辑器 | 节点编辑器]
+				s.renderDAGStudioSubTabSwitch(c, p, zh, reduceMotion, stageW)
 
-			// Liquid Glass Elastic Studio Mode Switch: [模板编辑器 | 节点编辑器]
-			s.renderDAGStudioSubTabSwitch(c, p, zh, reduceMotion)
-
-			if s.workbench.dagSubTab == 1 {
-				subHint := "Declarative Node Plugin Studio · nodes/<id>/node.json"
-				backTpl := "Back to Canvas →"
-				if zh {
-					subHint = "声明式节点插件工作台 · 定义端口、沙盒规则、配置表单与脚本/Prompt"
-					backTpl = "去模板画布组装 →"
+				modeRow := ui.Row(c.Key("dag-topbar-mode-zone")).Grow(1).Basis(0).MinWidth(0).Gap(8).AlignItems(ui.Center)
+				if subProg < 0.999 {
+					applyDirectionalReveal(modeRow, subProg, subDir, true, 14, 0)
+					modeRow.Opacity(0.35 + 0.65*subProg)
 				}
-				ui.Text(c, subHint).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-				s.ghLiquidPillBtn(c, p, "dag-node-to-tpl", backTpl, kubai.GitFork(), false, true, false).
-					OnClick(func() { s.workbench.dagSubTab = 0 })
-				return
-			}
-
-			// 1. Workflow Template / Custom Workflow Dropdown Button
-			curTplLbl := strings.TrimSpace(d.workflow.Name)
-			if curTplLbl == "" {
-				curTplLbl = dagTemplateDisplayLabel(s.workbench.dagTemplate, zh)
-			}
-			tplBtn := ui.ButtonBase(c.Key("dag-tpl-dropdown")).Label(curTplLbl).
-				Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-				Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(pr3Tr)
-			if tplBtn.Hovered() || s.workbench.dagTplMenuOpen {
-				tplBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
-			}
-			tplBtn.Children(func() {
-				ui.Icon(c, kubai.Layers()).FontSize(12).TextColor(p.Accent).Shrink(0)
-				ui.Text(c, curTplLbl).FontSize(12).FontWeight(590).TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(176)
-				ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
-			}).OnClick(func() {
-				s.workbench.dagTplMenuOpen = !s.workbench.dagTplMenuOpen
-			})
-			ui.PopoverBase(c.Key("dag-tpl-dropdown-pop"), tplBtn, &s.workbench.dagTplMenuOpen, func(panel ui.Element) {
-				panel.AttachTo(tplBtn, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
-				styleLiquidMenuPanel(panel, p, s.themeWave.active)
-				panel.Children(func() {
-					ui.Column(c).MinWidth(248).Gap(2).Children(func() {
-						if len(d.workflows) == 0 {
-							emptyHint := "No saved workflows yet"
+				modeRow.Children(func() {
+					if s.workbench.dagSubTab == 1 {
+						if stageW >= 720 {
+							subHint := "Declarative Node Plugin Studio · nodes/<id>/node.json"
 							if zh {
-								emptyHint = "暂无已保存工作流"
+								subHint = "声明式节点插件工作台 · nodes/<id>/node.json"
 							}
-							ui.Text(c, emptyHint).FontSize(11).TextColor(p.TextSubtle).Padding(4, 10)
-						} else {
-							for _, wf := range d.workflows {
-								w := wf
-								delClicked := false
-								ic := kubai.GitFork()
-								if s.workbench.dagTemplate == w.ID {
-									ic = kubai.Check()
-								}
-								row := ui.ButtonBase(c.Key("dag-tpl-opt-" + w.ID)).Label(w.Name).
-									FillWidth().Height(30).Padding(0, 6, 0, 10).Gap(8).Radius(radiusMenuRow).
-									AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(pr3Tr)
-								if row.Hovered() {
-									row.Background(p.SurfaceHover)
-								}
-								row.Children(func() {
-									ui.Icon(c, ic).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-									ui.Text(c, w.Name).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-									delTip := "Delete workflow"
-									if zh {
-										delTip = "删除工作流"
-									}
-									delBtn := ui.ButtonBase(c.Key("dag-tpl-del-" + w.ID)).Label(delTip).
-										Size(20, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
-									delFg := p.TextSubtle.Alpha(0.55)
-									if delBtn.Hovered() {
-										delBtn.Background(p.DangerSurface)
-										delFg = p.Danger
-									}
-									delBtn.Children(func() {
-										ui.Icon(c, kubai.X()).FontSize(11).TextColor(delFg)
-									})
-									if delBtn.Clicked() {
-										delClicked = true
-										s.deleteDAGWorkflowByID(w.ID)
-									}
-								})
-								if row.Clicked() && !delClicked {
-									s.workbench.dagTplMenuOpen = false
-									s.loadDAGStudioTemplate(w.ID)
-								}
-							}
+							ui.Text(c, subHint).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 						}
-						ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
-						newCustomLbl := "+ New Blank Workflow"
-						if zh {
-							newCustomLbl = "+ 新建空白自定义工作流"
-						}
-						newRow := ui.ButtonBase(c.Key("dag-tpl-new-custom"))
-						renderLiquidMenuItem(c, newRow, overlay.MenuItem{Key: "new", Label: newCustomLbl, Icon: kubai.Plus()}, p)
-						newRow.OnClick(func() {
-							s.workbench.dagTplMenuOpen = false
-							s.createBlankDAGWorkflow()
-						})
-					})
-				})
-			})
-
-			// 1.5 Live / Recent DAG Runs Dropdown (T9.1) + Untrusted Packages Trigger (T9.3)
-			s.renderDAGRunsDropdown(c, p, zh)
-			s.renderDAGUntrustedPill(c, p, zh)
-
-			// 2. Lead Agent Dropdown Button
-			leadName := dagLeadShortName(s.workbench.dagLeadAgent)
-			agBtn := ui.ButtonBase(c.Key("dag-agent-dropdown")).Label(leadName).
-				Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-				Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(pr3Tr)
-			if agBtn.Hovered() || s.workbench.dagAgentMenuOpen {
-				agBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
-			}
-			agBtn.Children(func() {
-				runtimeLogo(c, cliLogoID(s.workbench.dagLeadAgent), 12.5)
-				ui.Text(c, leadName).FontSize(12).FontWeight(580).TextColor(p.Text).SingleLine()
-				ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
-			}).OnClick(func() {
-				s.workbench.dagAgentMenuOpen = !s.workbench.dagAgentMenuOpen
-			})
-			ui.PopoverBase(c.Key("dag-agent-dropdown-pop"), agBtn, &s.workbench.dagAgentMenuOpen, func(panel ui.Element) {
-				panel.AttachTo(agBtn, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
-				styleLiquidMenuPanel(panel, p, s.themeWave.active)
-				panel.Children(func() {
-					ui.Column(c).MinWidth(196).Gap(2).Children(func() {
-						for _, opt := range []struct{ key, name string }{
-							{"claude", "Claude Code"},
-							{"codex", "OpenAI Codex"},
-							{"agy", "Antigravity (AGY)"},
-							{"pi", "Pi"},
-							{"dim", "DimAgent"},
-						} {
-							o := opt
-							ic := kubai.Bot()
-							if s.workbench.dagLeadAgent == o.key {
-								ic = kubai.Check()
-							}
-							row := ui.ButtonBase(c.Key("dag-agent-opt-" + o.key))
-							renderLiquidMenuItem(c, row, overlay.MenuItem{Key: o.key, Label: o.name, Icon: ic}, p)
-							row.OnClick(func() {
-								s.workbench.dagLeadAgent = o.key
-								s.workbench.dagAgentMenuOpen = false
-							})
-						}
-					})
-				})
-			})
-
-			// 3. Inline Workflow Goal Input
-			goalPH := "Enter goal to run workflow (leave empty for template default)…"
-			startLbl := "Run Flow"
-			runJudgeLbl := "Test Gate"
-			if zh {
-				goalPH = "输入任务目标回车启动主管执行（留空使用模板默认目标）…"
-				startLbl = "启动编排"
-				runJudgeLbl = "试跑门禁"
-			}
-			inBox := ui.Row(c).Grow(1).MinWidth(110).Height(29).Padding(0, 10).Gap(6).AlignItems(ui.Center)
-			styleGlassField(inBox, p, false)
-			inBox.Children(func() {
-				ui.Icon(c, kubai.Terminal()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
-				glassTextInput(c.Key("dag-goal-input"), p, &s.workbench.dagGoalDraft).
-					Placeholder(goalPH).PlaceholderColor(p.TextSubtle).
-					Label("DAG Workflow Goal").Grow(1).MinWidth(0).FontSize(12).TextColor(p.Text).FocusRing(false).
-					OnSubmit(s.launchDAGWithLeadAgent)
-			})
-
-			// 4. Direct Headless DAG Engine CTA + Legacy Lead Agent Launch + mude-1.0 Gate Test
-			runDAGLbl := "Run DAG"
-			if zh {
-				runDAGLbl = "运行 DAG"
-			}
-			s.ghLiquidPillBtn(c, p, "dag-run-headless-btn", runDAGLbl, kubai.Play(), d.startingDAGRun, true, false).
-				Disabled(!s.connected || d.startingDAGRun).
-				OnClick(s.startHeadlessDAGRun)
-
-			runBtn := ui.ButtonBase(c.Key("dag-launch-lead-btn")).Label(startLbl).
-				Height(28).Padding(0, 11).Gap(5).Radius(8).AlignItems(ui.Center).Shrink(0).
-				Disabled(!s.connected || s.workbench.dagLaunching).Transition(p.Transition)
-			if !s.connected || s.workbench.dagLaunching {
-				runBtn.Opacity(0.48).Cursor(ui.CursorNotAllowed)
-			} else {
-				runBtn.Cursor(ui.CursorPointer)
-			}
-			runHov := runBtn.Hovered()
-			runBtn.Draw(func(pt *ui.Painter, r ui.Rect) {
-				drawAtelierPrimaryCTA(pt, r, p, 8, runHov)
-			})
-			ctaFg := ui.Hex("#FFFFFF")
-			if p.Dark {
-				ctaFg = p.Text
-			}
-			runBtn.Children(func() {
-				ui.Icon(c, kubai.Play()).FontSize(12).TextColor(ctaFg).Shrink(0)
-				ui.Text(c, startLbl).FontSize(12).FontWeight(600).TextColor(ctaFg).SingleLine()
-			}).OnClick(s.launchDAGWithLeadAgent)
-
-			s.ghLiquidPillBtn(c, p, "dag-run-judge", runJudgeLbl, kubai.Sparkles(), s.workbench.judgeRunning, false, false).
-				Disabled(!s.connected || s.workbench.judgeRunning).
-				OnClick(func() {
-					if s.writes == nil {
+						ui.Spacer(c)
 						return
 					}
-					s.workbench.judgeRunning = true
-					s.workbench.judgeErr = ""
-					var out app.JudgeWorkflowResult
-					s.call("judge.run_demo", struct{}{}, &out, func(err error) {
-						s.workbench.judgeRunning = false
-						if err != nil {
-							return
-						}
-						s.workbench.judgeResult = &out
+
+					// 1. Workflow Template / Custom Workflow Dropdown Button
+					curTplLbl := strings.TrimSpace(d.workflow.Name)
+					if curTplLbl == "" {
+						curTplLbl = dagTemplateDisplayLabel(s.workbench.dagTemplate, zh)
+					}
+					tplMaxW := float32(156)
+					if compactTop {
+						tplMaxW = 112
+					}
+					tplBtn := ui.ButtonBase(c.Key("dag-tpl-dropdown")).Label(curTplLbl).
+						Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(1).MinWidth(0).
+						Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(pr3Tr)
+					if tplBtn.Hovered() || s.workbench.dagTplMenuOpen {
+						tplBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
+					}
+					tplBtn.Children(func() {
+						ui.Icon(c, kubai.Layers()).FontSize(12).TextColor(p.Accent).Shrink(0)
+						ui.Text(c, curTplLbl).FontSize(12).FontWeight(590).TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(tplMaxW).MinWidth(0).Shrink(1)
+						ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
+					}).OnClick(func() {
+						s.workbench.dagTplMenuOpen = !s.workbench.dagTplMenuOpen
 					})
+					ui.PopoverBase(c.Key("dag-tpl-dropdown-pop"), tplBtn, &s.workbench.dagTplMenuOpen, func(panel ui.Element) {
+						panel.AttachTo(tplBtn, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
+						styleLiquidMenuPanel(panel, p, s.themeWave.active)
+						panel.Children(func() {
+							ui.Column(c).MinWidth(248).Gap(2).Children(func() {
+								if len(d.workflows) == 0 {
+									emptyHint := "No saved workflows yet"
+									if zh {
+										emptyHint = "暂无已保存工作流"
+									}
+									ui.Text(c, emptyHint).FontSize(11).TextColor(p.TextSubtle).Padding(4, 10)
+								} else {
+									for _, wf := range d.workflows {
+										w := wf
+										delClicked := false
+										ic := kubai.GitFork()
+										if s.workbench.dagTemplate == w.ID {
+											ic = kubai.Check()
+										}
+										row := ui.ButtonBase(c.Key("dag-tpl-opt-" + w.ID)).Label(w.Name).
+											FillWidth().Height(30).Padding(0, 6, 0, 10).Gap(8).Radius(radiusMenuRow).
+											AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(pr3Tr)
+										if row.Hovered() {
+											row.Background(p.SurfaceHover)
+										}
+										row.Children(func() {
+											ui.Icon(c, ic).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+											ui.Text(c, w.Name).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+											delTip := "Delete workflow"
+											if zh {
+												delTip = "删除工作流"
+											}
+											delBtn := ui.ButtonBase(c.Key("dag-tpl-del-" + w.ID)).Label(delTip).
+												Size(20, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+											delFg := p.TextSubtle.Alpha(0.55)
+											if delBtn.Hovered() {
+												delBtn.Background(p.DangerSurface)
+												delFg = p.Danger
+											}
+											delBtn.Children(func() {
+												ui.Icon(c, kubai.X()).FontSize(11).TextColor(delFg)
+											})
+											if delBtn.Clicked() {
+												delClicked = true
+												s.deleteDAGWorkflowByID(w.ID)
+											}
+										})
+										if row.Clicked() && !delClicked {
+											s.workbench.dagTplMenuOpen = false
+											s.loadDAGStudioTemplate(w.ID)
+										}
+									}
+								}
+								ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+								newCustomLbl := "+ New Blank Workflow"
+								if zh {
+									newCustomLbl = "+ 新建空白自定义工作流"
+								}
+								newRow := ui.ButtonBase(c.Key("dag-tpl-new-custom"))
+								renderLiquidMenuItem(c, newRow, overlay.MenuItem{Key: "new", Label: newCustomLbl, Icon: kubai.Plus()}, p)
+								newRow.OnClick(func() {
+									s.workbench.dagTplMenuOpen = false
+									s.createBlankDAGWorkflow()
+								})
+							})
+						})
+					})
+
+					// 2. Live / Recent DAG Runs Dropdown + Untrusted Packages Trigger
+					s.renderDAGRunsDropdown(c, p, zh)
+					s.renderDAGUntrustedPill(c, p, zh)
+
+					ui.Spacer(c)
+
+					// 3. Unified Launch Capsule (inline on wide screens; moved to Row 2 on narrow screens)
+					if !compactTop {
+						s.renderDAGLaunchCapsule(c, p, zh, reduceMotion, false)
+					}
 				})
+			})
+
+			if compactTop {
+				ui.Row(c.Key("dag-topbar-launch-row")).FillWidth().Padding(0, 12, 8, 12).AlignItems(ui.Center).Children(func() {
+					s.renderDAGLaunchCapsule(c, p, zh, reduceMotion, true)
+				})
+			}
 		})
 
 		if s.workbench.judgeErr != "" {
 			s.pushErrorToast(s.workbench.judgeErr)
 			s.workbench.judgeErr = ""
 		}
-		if res := s.workbench.judgeResult; res != nil {
-			ui.Column(c.Key("dag-judge-trace-banner")).FillWidth().Padding(10, 16).Gap(6).Shrink(0).
-				Background(p.SurfaceRaised).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					display.Tag(c, fmt.Sprintf("%s · %dms", res.Model, res.TotalMs), display.TagProps{Color: display.TagSuccess, Size: ltheme.Small})
-					ui.Text(c, fmt.Sprintf("最终路由结论: %s", res.FinalOutcome)).FontSize(12).FontWeight(620).TextColor(p.Text)
-					ui.Spacer(c)
-					cls := ui.ButtonBase(c.Key("dag-judge-close")).Label("Dismiss").Size(20, 20).Radius(5).Center().Cursor(ui.CursorPointer)
-					cls.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextSubtle) }).
-						OnClick(func() { s.workbench.judgeResult = nil })
-				})
-				for _, st := range res.Steps {
-					step := st
-					ui.Row(c.Key("judge-step-" + step.StepID)).FillWidth().Padding(5, 10).Gap(10).Radius(7).
-						AlignItems(ui.Center).Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-						ui.Text(c, step.Title).FontSize(12).FontWeight(600).TextColor(p.Text).Shrink(0)
-						ui.Text(c, step.Scenario).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-						ui.Text(c, fmt.Sprintf("→ %s · %dms", step.RouteReason, step.LatencyMs)).
-							Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.Accent).SingleLine().Shrink(0)
-					})
-				}
-			})
-		}
 
-		// ── 100% Native GPU Body (Zero WebView) ──
-		if s.workbench.dagSubTab == 1 {
-			s.renderNativeDAGNodeStudio(c, p)
-			return
+		// ── 100% Native GPU Body (Zero WebView) with 200ms Directional Sub-Tab Reveal ──
+		bodyWrap := ui.Column(c.Key("dag-subtab-body")).Grow(1).Fill().MinWidth(0).MinHeight(0).Clip()
+		if subProg < 0.999 {
+			applyDirectionalReveal(bodyWrap, subProg, subDir, true, 20, 0)
 		}
-		s.renderNativeDAGTemplateStudio(c, p)
+		bodyWrap.Children(func() {
+			if s.workbench.dagSubTab == 1 {
+				s.renderNativeDAGNodeStudio(c, p)
+				return
+			}
+			s.renderNativeDAGTemplateStudio(c, p)
+		})
 	})
 }
 
-func (s *desktop) renderDAGStudioSubTabSwitch(c *ui.Context, p palette, zh, reduceMotion bool) {
+func (s *desktop) renderDAGLaunchCapsule(c *ui.Context, p palette, zh, reduceMotion, fullWidth bool) {
+	pr3Tr := pr3ElementTransition(p, reduceMotion)
+	capRow := ui.Row(c.Key("dag-launch-capsule")).Height(30).Padding(0, 3, 0, 6).Gap(6).Radius(9).AlignItems(ui.Center).
+		Background(p.Surface).Border(1, p.Border)
+	if fullWidth {
+		capRow.FillWidth().MinWidth(0)
+	} else {
+		capRow.Grow(1).Basis(0).MinWidth(220).MaxWidth(420)
+	}
+	capRow.Children(func() {
+		// Compact Lead Agent Dropdown inside launch capsule
+		leadName := dagLeadShortName(s.workbench.dagLeadAgent)
+		agBtn := ui.ButtonBase(c.Key("dag-agent-dropdown")).Label(leadName).
+			Height(24).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
+			Cursor(ui.CursorPointer).Transition(pr3Tr)
+		if agBtn.Hovered() || s.workbench.dagAgentMenuOpen {
+			agBtn.Background(p.SurfaceHover)
+		}
+		if !reduceMotion && agBtn.Pressed() {
+			agBtn.Scale(0.96, 0.96)
+		}
+		agBtn.Children(func() {
+			runtimeLogo(c, cliLogoID(s.workbench.dagLeadAgent), 12)
+			ui.Text(c, leadName).FontSize(11.5).FontWeight(580).TextColor(p.Text).SingleLine()
+			ui.Icon(c, kubai.ChevronDown()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
+		}).OnClick(func() {
+			s.workbench.dagAgentMenuOpen = !s.workbench.dagAgentMenuOpen
+		})
+		ui.PopoverBase(c.Key("dag-agent-dropdown-pop"), agBtn, &s.workbench.dagAgentMenuOpen, func(panel ui.Element) {
+			panel.AttachTo(agBtn, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
+			styleLiquidMenuPanel(panel, p, s.themeWave.active)
+			panel.Children(func() {
+				ui.Column(c).MinWidth(196).Gap(2).Children(func() {
+					for _, opt := range []struct{ key, name string }{
+						{"claude", "Claude Code"},
+						{"codex", "OpenAI Codex"},
+						{"agy", "Antigravity (AGY)"},
+						{"pi", "Pi"},
+						{"dim", "DimAgent"},
+					} {
+						o := opt
+						ic := kubai.Bot()
+						if s.workbench.dagLeadAgent == o.key {
+							ic = kubai.Check()
+						}
+						row := ui.ButtonBase(c.Key("dag-agent-opt-" + o.key))
+						renderLiquidMenuItem(c, row, overlay.MenuItem{Key: o.key, Label: o.name, Icon: ic}, p)
+						row.OnClick(func() {
+							s.workbench.dagLeadAgent = o.key
+							s.workbench.dagAgentMenuOpen = false
+						})
+					}
+				})
+			})
+		})
+
+		ui.Box(c).Width(1).Height(14).Background(p.BorderSubtle).Shrink(0)
+
+		goalPH := "Optional goal…"
+		startLbl := "Run Flow"
+		if zh {
+			goalPH = "输入任务目标（可选）…"
+			startLbl = "启动编排"
+		}
+		glassTextInput(c.Key("dag-goal-input"), p, &s.workbench.dagGoalDraft).
+			Placeholder(goalPH).PlaceholderColor(p.TextSubtle).
+			Label("DAG Workflow Goal").Grow(1).MinWidth(60).FontSize(12).TextColor(p.Text).FocusRing(false).
+			OnSubmit(s.launchDAGWithLeadAgent)
+
+		runBtn := ui.ButtonBase(c.Key("dag-launch-lead-btn")).Label(startLbl).
+			Height(24).Padding(0, 10).Gap(4).Radius(6.5).AlignItems(ui.Center).Shrink(0).
+			Disabled(!s.connected || s.workbench.dagLaunching).Transition(pr3Tr)
+		if !s.connected || s.workbench.dagLaunching {
+			runBtn.Opacity(0.48).Cursor(ui.CursorNotAllowed)
+		} else {
+			runBtn.Cursor(ui.CursorPointer)
+			if !reduceMotion && runBtn.Pressed() {
+				runBtn.Scale(0.96, 0.96)
+			}
+		}
+		runHov := runBtn.Hovered()
+		runBtn.Draw(func(pt *ui.Painter, r ui.Rect) {
+			drawAtelierPrimaryCTA(pt, r, p, 6.5, runHov)
+		})
+		ctaFg := ui.Hex("#FFFFFF")
+		if p.Dark {
+			ctaFg = p.Text
+		}
+		runBtn.Children(func() {
+			ui.Icon(c, kubai.Play()).FontSize(11).TextColor(ctaFg).Shrink(0)
+			ui.Text(c, startLbl).FontSize(11.5).FontWeight(600).TextColor(ctaFg).SingleLine()
+		}).OnClick(s.launchDAGWithLeadAgent)
+	})
+}
+
+func (s *desktop) renderDAGStudioSubTabSwitch(c *ui.Context, p palette, zh, reduceMotion bool, stageW float32) {
 	tabs := []struct {
 		idx   int
 		key   string
@@ -2113,32 +2141,75 @@ func (s *desktop) renderDAGStudioSubTabSwitch(c *ui.Context, p palette, zh, redu
 		tabs[0].label = "模板编辑器"
 		tabs[1].label = "节点编辑器"
 	}
-	bg, border := glassChoiceTrackColors(p)
-	track := ui.Row(c.Key("dag-studio-tabs")).Role(ui.RoleTabList).FocusGroup(ui.Horizontal).Padding(2.5).Gap(2).Radius(radiusPill).Shrink(0).
-		Background(bg).Border(1, border)
-	var pillItems []elasticPillItem
-	var glide bool
-	paintPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-		paintLiquidActivePill(pt, pr, pr.H/2, p, alpha)
+	const (
+		segH   float32 = 24
+		segGap float32 = 2
+		padX   float32 = 2.5
+	)
+	segW := float32(98)
+	if !zh {
+		segW = 118
 	}
+	if stageW < 620 {
+		if zh {
+			segW = 88
+		} else {
+			segW = 104
+		}
+	}
+	targetPos := float32(0)
+	if s.workbench.dagSubTab == 1 {
+		targetPos = 1
+	}
+
+	bg, border := glassChoiceTrackColors(p)
+	track := ui.Row(c.Key("dag-studio-tabs")).Role(ui.RoleTabList).FocusGroup(ui.Horizontal).
+		Height(segH+5).Padding(2.5, padX).Gap(segGap).Radius(radiusPill).AlignItems(ui.Center).Shrink(0).
+		Background(bg).Border(1, border)
+
+	var thumbPos float32
+	if reduceMotion || p.Transition.Duration < 0 || s.themeWave.active {
+		thumbPos = track.Jump("dag-subtab-pos", targetPos)
+	} else {
+		thumbPos = clampF32(track.AnimateTo("dag-subtab-pos", targetPos, ui.Animation{
+			Duration: pr3MotionDur,
+			Ease:     motion.SoftEase,
+		}), 0, 1)
+	}
+	s.workbench.dag.lastSubTabThumbPos = thumbPos
+
+	track.Draw(func(pt *ui.Painter, r ui.Rect) {
+		mid := 4 * thumbPos * (1 - thumbPos)
+		stretchW := segW * 0.14 * mid
+		squeezeH := segH * 0.06 * mid
+		h := segH - squeezeH
+		x := r.X + padX + thumbPos*(segW+segGap) - stretchW*0.5
+		y := r.Y + (r.H-h)*0.5
+		paintLiquidActivePill(pt, ui.Rect{X: x, Y: y, W: segW + stretchW, H: h}, h*0.5, p, 1)
+	})
+
+	pr3Tr := pr3ElementTransition(p, reduceMotion)
 	track.Children(func() {
 		for _, tb := range tabs {
 			opt := tb
 			active := s.workbench.dagSubTab == opt.idx
 			btn := ui.ButtonBase(c.Key("dag-subtab-"+opt.key)).Role(ui.RoleTab).Label(opt.label).AccessSelected(active).
-				Height(24).Padding(0, 9).Gap(5).Radius(radiusPill).AlignItems(ui.Center).
-				Border(1, ui.Transparent).Cursor(ui.CursorPointer)
-			applyGlassButtonMotion(btn, p, reduceMotion, false)
-			pillItems = append(pillItems, elasticPillItem{Key: opt.key, El: btn})
+				Width(segW).Height(segH).Gap(4).Radius(radiusPill).Center().
+				Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(pr3Tr)
 			fg := p.TextMuted
-			fw := 510
+			fw := 520
 			if active {
-				paintElasticPillFallback(btn, &glide, 0, paintPill)
 				fg = p.Text
 				fw = 600
 			} else if btn.Hovered() {
 				btn.Background(settingsGlassHoverBg(p))
 				fg = p.Text
+			}
+			if !reduceMotion && btn.Pressed() {
+				btn.Scale(0.95, 0.95)
+				if !active {
+					btn.Background(settingsGlassHoverBg(p))
+				}
 			}
 			btn.Children(func() {
 				icCol := p.IconMuted
@@ -2152,15 +2223,4 @@ func (s *desktop) renderDAGStudioSubTabSwitch(c *ui.Context, p palette, zh, redu
 			})
 		}
 	})
-	activeKey := "tpl"
-	if s.workbench.dagSubTab == 1 {
-		activeKey = "nodes"
-	}
-	snap := attachElasticPill(track, "dag-studio-tabs-pill", activeKey, pillItems, elasticPillOpts{
-		Axis:            elasticPillHorizontal,
-		MaxCrossSqueeze: 0.14,
-		ReduceMotion:    reduceMotion,
-		Instant:         p.Transition.Duration < 0 || s.themeWave.active,
-	}, paintPill)
-	glide = snap.Active
 }

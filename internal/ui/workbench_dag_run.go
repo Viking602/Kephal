@@ -704,8 +704,12 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 	}
 
 	pr3Tr := pr3ElementTransition(p, s.reduceMotion(c))
+	lblMaxW := float32(164)
+	if s.dagStageWidth(c) < 1020 {
+		lblMaxW = 120
+	}
 	runsBtn := ui.ButtonBase(c.Key("dag-runs-dropdown")).Label(btnLbl).
-		Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
+		Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(1).MinWidth(0).
 		Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(pr3Tr)
 	if runsBtn.Hovered() || d.runsMenuOpen {
 		runsBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
@@ -716,7 +720,7 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 		} else {
 			ui.Icon(c, kubai.Activity()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 		}
-		ui.Text(c, btnLbl).Font(p.CodeFont).FontSize(11).FontWeight(590).TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(164)
+		ui.Text(c, btnLbl).Font(p.CodeFont).FontSize(11).FontWeight(590).TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(lblMaxW).MinWidth(0).Shrink(1)
 		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 	}).OnClick(func() {
 		d.runsMenuOpen = !d.runsMenuOpen
@@ -1168,8 +1172,16 @@ func (s *desktop) renderDAGRunFloatingBanner(c *ui.Context, p palette, zh bool) 
 		masterCol = ui.Hex("#A5B4FC")
 	}
 
-	bar := ui.Row(c.Key("dag-live-run-banner")).Absolute().Right(14).Top(12).ZIndex(10).
-		Height(34).Padding(0, 10).Gap(7).Radius(radiusShell).AlignItems(ui.Center).IgnoreInput(!wantOpen).
+	canvasW := d.lastCanvasRect.W
+	if canvasW <= 50 {
+		canvasW = s.dagStageWidth(c)
+	}
+	bannerTop := float32(12)
+	if canvasW < 860 {
+		bannerTop = 54
+	}
+	bar := ui.Row(c.Key("dag-live-run-banner")).Absolute().Right(14).Top(bannerTop).ZIndex(10).
+		Height(34).MaxWidth(max(float32(220), canvasW-28)).Padding(0, 10).Gap(7).Radius(radiusShell).AlignItems(ui.Center).Clip().IgnoreInput(!wantOpen).
 		Background(p.PanelOpaque).Border(1, col.Alpha(0.55)).Shadow(0, 8, 22, 0, p.Shadow.Alpha(0.20))
 	if prog < 0.999 {
 		bar.Translate(0, -12*(1-prog)).Opacity(prog)
@@ -1586,8 +1598,12 @@ func (s *desktop) renderDAGHumanGateOverlay(c *ui.Context, p palette, zh bool) {
 		}
 		hg = *d.lastHumanGate
 	}
+	canvasW := d.lastCanvasRect.W
+	if canvasW <= 50 {
+		canvasW = s.dagStageWidth(c)
+	}
 	card := ui.Column(c.Key("dag-human-gate-overlay")).Absolute().Right(14).Top(54).ZIndex(12).
-		Width(348).Padding(12, 13).Gap(8).Radius(radiusShell).IgnoreInput(!wantOpen).
+		Width(min(float32(348), max(float32(220), canvasW-28))).Padding(12, 13).Gap(8).Radius(radiusShell).IgnoreInput(!wantOpen).
 		Background(p.PanelOpaque).Border(1.5, p.Warning.Alpha(0.75)).Shadow(0, 12, 28, 0, p.Shadow.Alpha(0.28))
 	if prog < 0.999 {
 		card.Translate(14*(1-prog), -8*(1-prog)).Opacity(prog)
@@ -1803,9 +1819,13 @@ func (s *desktop) renderDAGValidationOverlay(c *ui.Context, p palette, zh bool) 
 	if len(errs) == 0 {
 		return
 	}
+	canvasW := d.lastCanvasRect.W
+	if canvasW <= 50 {
+		canvasW = s.dagStageWidth(c)
+	}
 	pr3Tr := pr3ElementTransition(p, reduceMotion)
 	panel := ui.Column(c.Key("dag-validation-overlay")).Absolute().Left(14).Top(56).ZIndex(11).
-		MaxWidth(520).Padding(9, 11).Gap(6).Radius(radiusShell).IgnoreInput(!wantOpen).
+		MaxWidth(min(float32(520), max(float32(220), canvasW-28))).Padding(9, 11).Gap(6).Radius(radiusShell).IgnoreInput(!wantOpen).
 		Background(p.PanelOpaque).Border(1.2, p.Danger.Alpha(0.65)).Shadow(0, 8, 22, 0, p.Shadow.Alpha(0.22))
 	if prog < 0.999 {
 		panel.Translate(0, -10*(1-prog)).Opacity(prog)

@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/lobehub/lobe-mygo/pkg/action"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
@@ -27,10 +28,13 @@ type dagNodeStudioState struct {
 	jsonMode     bool
 	codeEditor   *editor.State
 	editorLang   string
-	msg          string
-	msgErr       bool
-	saving       bool
-	emptyAnim    presenceAnim
+	msg            string
+	msgErr         bool
+	saving         bool
+	emptyAnim      presenceAnim
+	compactTab     int
+	compactTabAnim settingsRevealAnim
+	codeModeAnim   settingsRevealAnim
 }
 
 func (s *desktop) loadPluginIntoNodeStudio(np app.DAGNodePlugin) {
@@ -387,9 +391,18 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 		s.saveCurrentNodePlugin()
 	}
 
-	ui.Row(c.Key("dag-node-studio-root")).Grow(1).Fill().MinWidth(0).MinHeight(0).Children(func() {
-		// ── Pane 1 (248px): Node Plugin Library ──
-		ui.Column(c.Key("ns-library-pane")).Width(248).FillHeight().MinHeight(0).Shrink(0).
+	stageW := s.dagStageWidth(c)
+	libW := float32(248)
+	if stageW < 760 {
+		libW = 176
+	} else if stageW < 1040 {
+		libW = 208
+	}
+	bypassAnim := s.themeWave.active || p.Transition.Duration < 0
+
+	ui.Row(c.Key("dag-node-studio-root")).Grow(1).Fill().MinWidth(0).MinHeight(0).Clip().Children(func() {
+		// ── Pane 1 (Responsive 176..248px): Node Plugin Library ──
+		ui.Column(c.Key("ns-library-pane")).Width(libW).FillHeight().MinHeight(0).Shrink(0).Clip().
 			Background(p.Surface.Alpha(0.55)).BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
 			ui.Row(c).FillWidth().Height(42).Padding(0, 12).Gap(6).AlignItems(ui.Center).Shrink(0).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
@@ -518,8 +531,8 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 		)
 		if len(d.plugins) == 0 {
 			if emptyVis {
-				ui.Box(c.Key("ns-empty-host")).Grow(1).Fill().MinWidth(0).MinHeight(0).Center().Children(func() {
-					card := ui.Column(c.Key("ns-empty-card")).Width(420).Padding(22, 24).Gap(14).Radius(16).
+				ui.Box(c.Key("ns-empty-host")).Grow(1).Basis(0).FillHeight().MinWidth(0).MinHeight(0).Padding(16).Center().Clip().Children(func() {
+					card := ui.Column(c.Key("ns-empty-card")).FillWidth().MaxWidth(420).Padding(22, 24).Gap(14).Radius(16).
 						AlignItems(ui.Center).
 						Background(p.PanelOpaque).Border(1, p.Border).Shadow(0, 14, 34, 0, p.Shadow.Alpha(0.20))
 					if emptyProg < 0.999 {
@@ -577,19 +590,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 			return
 		}
 
-		// ── Pane 2 (Flexible Center): Declarative Schema & Form Designer ──
-		ui.Column(c.Key("ns-form-pane")).Grow(1).Basis(0).MinWidth(320).FillHeight().MinHeight(0).
-			BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-			ui.Row(c).FillWidth().Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).Shrink(0).
-				Background(p.Surface.Alpha(0.45)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				hdr := "Declarative Schema & Sandbox"
-				if zh {
-					hdr = "节点声明、沙盒与参数表单设计器"
-				}
-				ui.Icon(c, kubai.Sliders()).FontSize(13).TextColor(p.Accent).Shrink(0)
-				ui.Text(c, hdr).FontSize(12.5).FontWeight(630).TextColor(p.Text).SingleLine().Grow(1).MinWidth(0)
-			})
-
+		renderFormScroll := func() {
 			ui.Scroll(c.Key("ns-form-scroll")).Grow(1).MinHeight(0).FillWidth().Padding(12, 14, 24, 14).Children(func() {
 				ui.Column(c).FillWidth().Gap(12).Children(func() {
 					// Section 1: Identity & Category
@@ -793,7 +794,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 						}(), &ns.cmdDraft, true, nil, nil)
 
 						// Hardware passthrough switches
-						ui.Row(c).FillWidth().Gap(16).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
 							gpuLbl, audLbl := "GPU (/dev/dri)", "Dummy Audio"
 							if zh {
 								gpuLbl = "GPU 渲染直通"
@@ -835,7 +836,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 								idx := i
 								mnt := &ns.editing.Sandbox.Mounts[idx]
 								ui.Row(c.Key(fmt.Sprintf("ns-mnt-%s-%d", ns.loadedID, idx))).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
-									pBox := ui.Row(c).Grow(1).Height(27).Padding(0, 8).AlignItems(ui.Center)
+									pBox := ui.Row(c).Grow(1).Basis(0).MinWidth(0).Height(27).Padding(0, 8).AlignItems(ui.Center)
 									styleGlassField(pBox, p, false)
 									pBox.Children(func() {
 										glassTextInput(c.Key(fmt.Sprintf("ns-mnt-path-%s-%d", ns.loadedID, idx)), p, &mnt.Path).
@@ -962,97 +963,162 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 					})
 				})
 			})
-		})
+		}
 
-		// ── Pane 3 (~42% Right): Native Syntax-Highlighted Code IDE ──
-		ui.Column(c.Key("ns-code-pane")).Grow(1).Basis(0).MinWidth(340).FillHeight().MinHeight(0).Children(func() {
-			ui.Row(c).FillWidth().Height(42).Padding(0, 12).Gap(6).AlignItems(ui.Center).Shrink(0).
-				Background(p.Surface.Alpha(0.55)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				// Script / node.json mode toggle
-				scLbl, jsLbl := "Script", "node.json"
-				if zh {
-					scLbl = "脚本 / Prompt"
-				}
-				modeBox := ui.Row(c).Padding(2).Gap(2).Radius(7.5).Shrink(0).Background(p.Surface).Border(1, p.BorderSubtle)
-				modeBox.Children(func() {
-					sb := ui.ButtonBase(c.Key("ns-tab-script")).Label(scLbl).Height(22).Padding(0, 8).Radius(5.5).Center().Shrink(0).Cursor(ui.CursorPointer)
-					if !ns.jsonMode {
-						sb.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.38))
-					}
-					sbFg := p.TextMuted
-					if !ns.jsonMode {
-						sbFg = p.Accent
-					}
-					sb.Children(func() { ui.Text(c, scLbl).FontSize(11).FontWeight(590).TextColor(sbFg).SingleLine() }).
-						OnClick(func() {
-							if !ns.jsonMode {
-								return
-							}
-							if err := s.collectNodeStudioFormIntoEditing(); err != nil {
-								ns.msg = "JSON: " + err.Error()
-								ns.msgErr = true
-								return
-							}
-							ns.jsonMode = false
-							s.resetNodeStudioCodeEditor(ns.editing.ScriptBody, ns.editing.ScriptName)
-						})
-
-					jb := ui.ButtonBase(c.Key("ns-tab-json")).Label(jsLbl).Height(22).Padding(0, 8).Radius(5.5).Center().Shrink(0).Cursor(ui.CursorPointer)
-					if ns.jsonMode {
-						jb.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.38))
-					}
-					jbFg := p.TextMuted
-					if ns.jsonMode {
-						jbFg = p.Accent
-					}
-					jb.Children(func() { ui.Text(c, jsLbl).Font(p.CodeFont).FontSize(11).FontWeight(590).TextColor(jbFg).SingleLine() }).
-						OnClick(func() {
-							if ns.jsonMode {
-								return
-							}
-							_ = s.collectNodeStudioFormIntoEditing()
-							ns.jsonMode = true
-							raw, _ := json.MarshalIndent(ns.editing, "", "  ")
-							s.resetNodeStudioCodeEditor(string(raw)+"\n", "node.json")
-						})
-				})
-
-				ui.Spacer(c)
-
-				testLbl, saveLbl := "Test", "Save"
-				if zh {
-					testLbl = "试跑"
-					saveLbl = "保存节点"
-				}
+		renderCodeActions := func(compact bool) {
+			testLbl, saveLbl := "Test", "Save"
+			if zh {
+				testLbl = "试跑"
+				saveLbl = "保存节点"
+			}
+			if !compact || stageW >= 640 {
 				s.ghLiquidPillBtn(c, p, "ns-test-btn", testLbl, kubai.Zap(), false, false, false).
 					OnClick(s.testCurrentNodePlugin)
+			} else {
+				s.ghGhostIconBtn(c, p, "ns-test-btn", testLbl, kubai.Zap(), false, false).
+					OnClick(s.testCurrentNodePlugin)
+			}
 
-				lobeBtn(c, p, "ns-save-btn", saveLbl, btnOpts{
-					Variant: action.Primary,
-					Size:    ltheme.Small,
-					Icon:    kubai.Save(),
-					Loading: ns.saving,
-				}).OnClick(s.saveCurrentNodePlugin)
+			lobeBtn(c, p, "ns-save-btn", saveLbl, btnOpts{
+				Variant: action.Primary,
+				Size:    ltheme.Small,
+				Icon:    kubai.Save(),
+				Loading: ns.saving,
+			}).OnClick(s.saveCurrentNodePlugin)
 
-				delBtn := ui.ButtonBase(c.Key("ns-del-btn")).Label("Delete").Size(26, 26).Radius(7).Center().Shrink(0).
-					Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.3)).Cursor(ui.CursorPointer).Transition(pr3Tr)
-				if delBtn.Hovered() {
-					delBtn.Background(p.Danger.Alpha(0.24))
+			delBtn := ui.ButtonBase(c.Key("ns-del-btn")).Label("Delete").Size(26, 26).Radius(7).Center().Shrink(0).
+				Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.3)).Cursor(ui.CursorPointer).Transition(pr3Tr)
+			if delBtn.Hovered() {
+				delBtn.Background(p.Danger.Alpha(0.24))
+			}
+			if !reduceMotion && delBtn.Pressed() {
+				delBtn.Scale(0.94, 0.94)
+			}
+			delBtn.Children(func() { ui.Icon(c, kubai.Trash2()).FontSize(12).TextColor(p.Danger) }).
+				OnClick(s.deleteCurrentNodePlugin)
+		}
+
+		renderCodeModeToggle := func() {
+			scLbl, jsLbl := "Script", "node.json"
+			if zh {
+				scLbl = "脚本 / Prompt"
+			}
+			const (
+				segH   float32 = 22
+				segGap float32 = 2
+				padX   float32 = 2
+			)
+			segW := float32(92)
+			if !zh {
+				segW = 76
+			}
+			targetPos := float32(0)
+			if ns.jsonMode {
+				targetPos = 1
+			}
+			bg, border := glassChoiceTrackColors(p)
+			modeBox := ui.Row(c.Key("ns-code-mode-track")).Role(ui.RoleTabList).FocusGroup(ui.Horizontal).
+				Height(segH+4).Padding(2, padX).Gap(segGap).Radius(radiusPill).AlignItems(ui.Center).Shrink(0).
+				Background(bg).Border(1, border)
+			var thumbPos float32
+			if reduceMotion || bypassAnim {
+				thumbPos = modeBox.Jump("ns-code-mode-pos", targetPos)
+			} else {
+				thumbPos = clampF32(modeBox.AnimateTo("ns-code-mode-pos", targetPos, ui.Animation{
+					Duration: pr3MotionDur,
+					Ease:     motion.SoftEase,
+				}), 0, 1)
+			}
+			modeBox.Draw(func(pt *ui.Painter, r ui.Rect) {
+				mid := 4 * thumbPos * (1 - thumbPos)
+				stretchW := segW * 0.12 * mid
+				h := segH - segH*0.05*mid
+				x := r.X + padX + thumbPos*(segW+segGap) - stretchW*0.5
+				y := r.Y + (r.H-h)*0.5
+				paintLiquidActivePill(pt, ui.Rect{X: x, Y: y, W: segW + stretchW, H: h}, h*0.5, p, 1)
+			})
+			modeBox.Children(func() {
+				sb := ui.ButtonBase(c.Key("ns-tab-script")).Role(ui.RoleTab).Label(scLbl).AccessSelected(!ns.jsonMode).
+					Width(segW).Height(segH).Radius(radiusPill).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+				sbFg := p.TextMuted
+				sbFw := 520
+				if !ns.jsonMode {
+					sbFg = p.Text
+					sbFw = 600
+				} else if sb.Hovered() {
+					sb.Background(settingsGlassHoverBg(p))
+					sbFg = p.Text
 				}
-				delBtn.Children(func() { ui.Icon(c, kubai.Trash2()).FontSize(12).TextColor(p.Danger) }).
-					OnClick(s.deleteCurrentNodePlugin)
+				if !reduceMotion && sb.Pressed() {
+					sb.Scale(0.95, 0.95)
+				}
+				sb.Children(func() { ui.Text(c, scLbl).FontSize(11).FontWeight(sbFw).TextColor(sbFg).SingleLine() }).
+					OnClick(func() {
+						if !ns.jsonMode {
+							return
+						}
+						if err := s.collectNodeStudioFormIntoEditing(); err != nil {
+							ns.msg = "JSON: " + err.Error()
+							ns.msgErr = true
+							return
+						}
+						ns.jsonMode = false
+						s.resetNodeStudioCodeEditor(ns.editing.ScriptBody, ns.editing.ScriptName)
+					})
+
+				jb := ui.ButtonBase(c.Key("ns-tab-json")).Role(ui.RoleTab).Label(jsLbl).AccessSelected(ns.jsonMode).
+					Width(segW).Height(segH).Radius(radiusPill).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+				jbFg := p.TextMuted
+				jbFw := 520
+				if ns.jsonMode {
+					jbFg = p.Text
+					jbFw = 600
+				} else if jb.Hovered() {
+					jb.Background(settingsGlassHoverBg(p))
+					jbFg = p.Text
+				}
+				if !reduceMotion && jb.Pressed() {
+					jb.Scale(0.95, 0.95)
+				}
+				jb.Children(func() { ui.Text(c, jsLbl).Font(p.CodeFont).FontSize(11).FontWeight(jbFw).TextColor(jbFg).SingleLine() }).
+					OnClick(func() {
+						if ns.jsonMode {
+							return
+						}
+						_ = s.collectNodeStudioFormIntoEditing()
+						ns.jsonMode = true
+						raw, _ := json.MarshalIndent(ns.editing, "", "  ")
+						s.resetNodeStudioCodeEditor(string(raw)+"\n", "node.json")
+					})
+			})
+		}
+
+		renderCodePaneBody := func(showTopActions bool) {
+			codeModeKey, codeModeOrder := "script", 0
+			if ns.jsonMode {
+				codeModeKey, codeModeOrder = "json", 1
+			}
+			codeProg, codeDir, _ := ns.codeModeAnim.eval(c, codeModeKey, codeModeOrder, pr3MotionDur, reduceMotion, bypassAnim)
+
+			ui.Row(c).FillWidth().Height(42).Padding(0, 12).Gap(6).AlignItems(ui.Center).Shrink(0).
+				Background(p.Surface.Alpha(0.55)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+				renderCodeModeToggle()
+				ui.Spacer(c)
+				if showTopActions {
+					renderCodeActions(false)
+				}
 			})
 
-			// Sleek IDE Breadcrumb & Filename Bar (no header overlap!)
+			// Sleek IDE Breadcrumb & Filename Bar (clamped cleanly for narrow screens)
 			ui.Row(c).FillWidth().Height(30).Padding(0, 12).Gap(6).AlignItems(ui.Center).Shrink(0).
 				Background(p.Surface.Alpha(0.32)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
 				ui.Icon(c, kubai.FileText()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
 				dirPrefix := "nodes/" + ns.editing.ID + "/"
-				ui.Text(c, dirPrefix).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+				ui.Text(c, dirPrefix).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
 				if ns.jsonMode {
-					ui.Text(c, "node.json").Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.Text).SingleLine()
+					ui.Text(c, "node.json").Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
 				} else {
-					fBox := ui.Row(c).Width(148).Height(22).Padding(0, 7).AlignItems(ui.Center)
+					fBox := ui.Row(c).Width(132).Shrink(1).MinWidth(68).Height(22).Padding(0, 7).AlignItems(ui.Center)
 					styleGlassField(fBox, p, false)
 					fBox.Children(func() {
 						in := glassTextInput(c.Key("ns-script-name-"+ns.loadedID), p, &ns.editing.ScriptName).
@@ -1071,7 +1137,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 					if ns.msgErr {
 						col = p.Danger
 					}
-					ui.Text(c, ns.msg).Font(p.CodeFont).FontSize(10.5).TextColor(col).SingleLine().Ellipsis("…")
+					ui.Text(c, ns.msg).Font(p.CodeFont).FontSize(10.5).TextColor(col).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
 				}
 			})
 
@@ -1083,7 +1149,136 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 			edTheme.Background = p.CodeBg
 			edTheme.ActiveLine = p.Accent.Alpha(0.06)
 			ns.codeEditor.Theme = edTheme
-			editor.View(c.Key("ns-code-editor-"+ns.loadedID), ns.codeEditor).Grow(1).FillWidth().MinHeight(0)
+			edWrap := ui.Column(c.Key("ns-code-editor-wrap")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Clip()
+			if codeProg < 0.999 {
+				applyDirectionalReveal(edWrap, codeProg, codeDir, true, 12, 0)
+			}
+			edWrap.Children(func() {
+				editor.View(c.Key("ns-code-editor-"+ns.loadedID), ns.codeEditor).Grow(1).FillWidth().MinHeight(0)
+			})
+		}
+
+		if stageW >= 920 {
+			// ── Wide Desktop (3-Pane Side-by-Side IDE) ──
+			ui.Column(c.Key("ns-form-pane")).Grow(1).Basis(0).MinWidth(0).FillHeight().MinHeight(0).Clip().
+				BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+				ui.Row(c).FillWidth().Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).Shrink(0).
+					Background(p.Surface.Alpha(0.45)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+					hdr := "Declarative Schema & Sandbox"
+					if zh {
+						hdr = "节点声明、沙盒与参数表单设计器"
+					}
+					ui.Icon(c, kubai.Sliders()).FontSize(13).TextColor(p.Accent).Shrink(0)
+					ui.Text(c, hdr).FontSize(12.5).FontWeight(630).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+				})
+				renderFormScroll()
+			})
+
+			ui.Column(c.Key("ns-code-pane")).Grow(1).Basis(0).MinWidth(0).FillHeight().MinHeight(0).Clip().Children(func() {
+				renderCodePaneBody(true)
+			})
+			return
+		}
+
+		// ── Compact / Low-Resolution Mode (2-Pane Tabbed Workspace) ──
+		cProg, cDir, _ := ns.compactTabAnim.eval(
+			c,
+			fmt.Sprintf("ns-compact:%d", ns.compactTab),
+			ns.compactTab,
+			pr3MotionDur,
+			reduceMotion,
+			bypassAnim,
+		)
+		ui.Column(c.Key("ns-compact-workspace")).Grow(1).Basis(0).MinWidth(0).FillHeight().MinHeight(0).Clip().Children(func() {
+			ui.Row(c.Key("ns-compact-header")).FillWidth().Height(42).Padding(0, 10).Gap(6).AlignItems(ui.Center).Shrink(0).
+				Background(p.Surface.Alpha(0.55)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+				const (
+					segH   float32 = 24
+					segGap float32 = 2
+					padX   float32 = 2.5
+				)
+				segW := float32(74)
+				if !zh {
+					segW = 70
+				}
+				targetPos := float32(0)
+				if ns.compactTab == 1 {
+					targetPos = 1
+				}
+				bg, border := glassChoiceTrackColors(p)
+				track := ui.Row(c.Key("ns-compact-tabs")).Role(ui.RoleTabList).FocusGroup(ui.Horizontal).
+					Height(segH+5).Padding(2.5, padX).Gap(segGap).Radius(radiusPill).AlignItems(ui.Center).Shrink(0).
+					Background(bg).Border(1, border)
+				var thumbPos float32
+				if reduceMotion || bypassAnim {
+					thumbPos = track.Jump("ns-compact-pos", targetPos)
+				} else {
+					thumbPos = clampF32(track.AnimateTo("ns-compact-pos", targetPos, ui.Animation{
+						Duration: pr3MotionDur,
+						Ease:     motion.SoftEase,
+					}), 0, 1)
+				}
+				track.Draw(func(pt *ui.Painter, r ui.Rect) {
+					mid := 4 * thumbPos * (1 - thumbPos)
+					stretchW := segW * 0.12 * mid
+					h := segH - segH*0.05*mid
+					x := r.X + padX + thumbPos*(segW+segGap) - stretchW*0.5
+					y := r.Y + (r.H-h)*0.5
+					paintLiquidActivePill(pt, ui.Rect{X: x, Y: y, W: segW + stretchW, H: h}, h*0.5, p, 1)
+				})
+				track.Children(func() {
+					tabs := []struct {
+						idx   int
+						key   string
+						label string
+					}{
+						{0, "form", "Schema"},
+						{1, "code", "Code"},
+					}
+					if zh {
+						tabs[0].label = "参数配置"
+						tabs[1].label = "脚本源码"
+					}
+					for _, tb := range tabs {
+						opt := tb
+						active := ns.compactTab == opt.idx
+						btn := ui.ButtonBase(c.Key("ns-compact-tab-"+opt.key)).Role(ui.RoleTab).Label(opt.label).AccessSelected(active).
+							Width(segW).Height(segH).Radius(radiusPill).Center().Cursor(ui.CursorPointer).Transition(pr3Tr)
+						fg := p.TextMuted
+						fw := 520
+						if active {
+							fg = p.Text
+							fw = 600
+						} else if btn.Hovered() {
+							btn.Background(settingsGlassHoverBg(p))
+							fg = p.Text
+						}
+						if !reduceMotion && btn.Pressed() {
+							btn.Scale(0.95, 0.95)
+						}
+						btn.Children(func() {
+							ui.Text(c, opt.label).FontSize(11).FontWeight(fw).TextColor(fg).SingleLine()
+						}).OnClick(func() {
+							ns.compactTab = opt.idx
+						})
+					}
+				})
+
+				ui.Spacer(c)
+				renderCodeActions(true)
+			})
+
+			cBody := ui.Column(c.Key("ns-compact-body")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Clip()
+			if cProg < 0.999 {
+				applyDirectionalReveal(cBody, cProg, cDir, true, 16, 0)
+			}
+			cBody.Children(func() {
+				if ns.compactTab == 1 {
+					renderCodePaneBody(false)
+					return
+				}
+				renderFormScroll()
+			})
 		})
 	})
 }
