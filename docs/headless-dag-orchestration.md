@@ -384,9 +384,26 @@ Daemon 启动时扫描 `dag_runs WHERE state IN ('running', 'waiting_human')`：
 | Runner | 执行机制 | 出口端口确定方式 |
 |---|---|---|
 | `claude` / `codex` / `agy` / `pi` / `dim` | 创建归属该 `dag_run_id` 的隐藏临时 `Thread`（不在主侧边栏刷屏，可在 DAG 详情抽屉检视）与 `Run`，签发受限 MCP 令牌，调用 `adapter.Execute` | 优先取节点调用的内部 MCP 工具 `dag_node_result(ports, summary, artifacts)`；若退出未调且仅有唯一出口则自动兜底，多出口则补发 1 轮极短追问，仍无则判 `failed` |
-| `shell` / `exec` | 调用受控子进程 / `workspace.Verify`，注入 `KEPHAL_NODE_PROPS_JSON`、`KEPHAL_RUN_DIR`、`KEPHAL_ARTIFACTS_DIR` | 若 stdout 最后一行非空文本为合法 JSON 且含 `"port"`/`"ports"`（兼容现有 `nodes.go` 脚本约定）则采用；否则仅当出口数 `<= 2` 时按退出码映射：`exit 0` 选 `Outputs[0]`，非 0 选 `Outputs[1]`（只有 1 个出口则非 0 判 `failed`）。出口数 `> 2` 时必须输出 JSON。退出码 126/127、被信号终止、超时一律判 `failed`，不映射为业务端口 |
+| `shell` / `exec` | 调用受控子进程 / `workspace.Verify`，注入 `KEPHAL_NODE_PROPS_JSON` 与下方的节点身份变量 | 若 stdout 最后一行非空文本为合法 JSON 且含 `"port"`/`"ports"`（兼容现有 `nodes.go` 脚本约定）则采用；否则仅当出口数 `<= 2` 时按退出码映射：`exit 0` 选 `Outputs[0]`，非 0 选 `Outputs[1]`（只有 1 个出口则非 0 判 `failed`）。出口数 `> 2` 时必须输出 JSON。退出码 126/127、被信号终止、超时一律判 `failed`，不映射为业务端口 |
 | `mude-1.0` / `openjev-9b` | 组装上游结构化摘要作为 `judge.Request.State`，以 `Outputs` 构造 `choice` 问题调用 `a.judge` (`/v1/systemone`) | 取 `Answer.Choice`；若 `Confidence < MinConfidence` 且 `Outputs` 含 `"human"`，自动路由至 `"human"`；`judge` 服务不可用时同样路由至 `"human"`，没有 `human` 出口则判 `failed` |
 | `human` | 汇总上游所有摘要与产物清单，节点状态置为 `waiting_human`，触发第 7 节的三路通知与超时计时器 | 由人类通过 `kephal flow resolve` 或 GUI 审批按钮指定 `port` 与备注 |
+
+#### 节点进程身份环境变量（agent 与 shell 节点一致）
+
+每个节点进程（shell 命令，以及 claude / codex / pi / agy / dim 等 agent CLI 进程本身）都带有以下环境变量，CLI 派生的 hook 命令（如 Claude Code 的 `PreToolUse` hook）会继承它们，项目 hook 据此判断“哪个流程的哪个节点在操作”。普通（非 DAG）会话不设置这些变量。
+
+| 变量 | 含义 |
+|---|---|
+| `KEPHAL_DAG_RUN_ID` | 运行 ID，如 `dag-2754f955` |
+| `KEPHAL_DAG_FLOW_ID` | 工作流 ID，如 `ryn_blackbox_change` |
+| `KEPHAL_DAG_NODE_ID` | 节点 ID |
+| `KEPHAL_DAG_ATTEMPT` | 本节点的尝试序号（从 1 开始，重试递增） |
+| `KEPHAL_DAG_ITERATION` | 本节点在有界循环中的轮次（从 1 开始） |
+| `KEPHAL_DAG_EXTRA_JSON` | 节点 `extra` 的紧凑 JSON 对象，为空时是 `{}`；`extra.agent_type` 表示该节点的角色（语义同 Claude Code subagent 的 `agent_type`） |
+| `KEPHAL_RUN_DIR` / `KEPHAL_ARTIFACTS_DIR` | 运行黑板目录与产物目录 |
+| `KEPHAL_DAG_DEPTH` | 嵌套深度 |
+
+shell 节点另有 `KEPHAL_NODE_PROPS_JSON`。
 
 ### 6.2 上下文传递契约（节点间也不污染）
 

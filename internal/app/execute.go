@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -416,11 +415,9 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		rtSettings := a.runtimeSettings()
 		rtCfg := rtSettings.ConfigFor(t.Runtime)
 		if domain.IsDAGNodeRole(t.Role) && a.dag != nil {
-			if depth, ok := a.dag.runDepthForAgentRun(r.ID); ok {
-				rtCfg.Env = append(append([]domain.EnvVar(nil), rtCfg.Env...), domain.EnvVar{
-					Key:   "KEPHAL_DAG_DEPTH",
-					Value: strconv.Itoa(depth),
-				})
+			// DAG identity reaches the agent CLI process env, so hooks it spawns inherit it.
+			if env := a.dag.processEnvForAgentRun(r.ID); len(env) > 0 {
+				rtCfg.Env = append(append([]domain.EnvVar(nil), rtCfg.Env...), env...)
 			}
 		}
 		t.ServiceTier = a.sessionServiceTier(rtSettings, t.Runtime, t.Model, t.ServiceTier)

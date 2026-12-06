@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -29,12 +28,9 @@ func (r *dagShellRunner) Run(ctx context.Context, attempt nodeAttemptSpec) ([]st
 	env := agent.BuildEnv(
 		os.Environ(),
 		[]string{agent.ToolTokenEnv, osc7577TokenEnv},
-		[]domain.EnvVar{
+		append([]domain.EnvVar{
 			{Key: "KEPHAL_NODE_PROPS_JSON", Value: string(propsJSON)},
-			{Key: "KEPHAL_RUN_DIR", Value: attempt.RunDir},
-			{Key: "KEPHAL_ARTIFACTS_DIR", Value: attempt.ArtifactsDir},
-			{Key: "KEPHAL_DAG_DEPTH", Value: strconv.Itoa(attempt.Depth)},
-		},
+		}, dagNodeProcessEnv(attempt)...),
 	)
 
 	var (
