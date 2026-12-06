@@ -74,15 +74,7 @@ func (n ResolvedNode) IsWritable() bool {
 // HasDegradedIsolation reports whether running this node on the host degrades
 // its declared isolation ("container" mode or any "deny" mount).
 func (n ResolvedNode) HasDegradedIsolation() bool {
-	if strings.EqualFold(strings.TrimSpace(n.Sandbox.Mode), "container") {
-		return true
-	}
-	for _, m := range n.Sandbox.Mounts {
-		if strings.EqualFold(strings.TrimSpace(m.Access), "deny") {
-			return true
-		}
-	}
-	return false
+	return n.Sandbox.DegradesOnHost()
 }
 
 // ResolvedWorkflow is the frozen execution snapshot for a DAG run, including

@@ -42,7 +42,7 @@ func stubDetection(t *testing.T, os string) {
 	goos = os
 	searchDirsFn = func() []string { return nil }
 	nixStoreGlobFn = func(string) []string { return nil }
-	versionProbeFn = func(p string, _ ...string) string { return filepath.Base(p) + " 1.0" }
+	versionProbeFn = func(p string) string { return filepath.Base(p) + " 1.0" }
 	usabilityProbe = func(string, string) (bool, string) { return true, "" }
 	landlockABIFn = func() int { return 6 }
 	systemdBootedFn = func() bool { return true }

@@ -577,7 +577,7 @@ func sandboxOfLaunch(spec *tern.AgentLaunchSpec) string {
 		return ""
 	}
 	for _, kv := range spec.Env {
-		if kv.Key == "KEPHAL_SANDBOX" {
+		if kv.Key == sandbox.BackendEnv {
 			return kv.Value
 		}
 	}
@@ -594,7 +594,7 @@ func (a *App) applySandboxToCLISpec(spec *tern.AgentLaunchSpec, kind, cwd string
 		Purpose:     "cli",
 		Runtime:     kind,
 		Cwd:         cwd,
-		Executable:  firstNonEmptyStr(spec.Executable, defaultRuntimeBinary(kind)),
+		Executable:  firstNonEmpty(spec.Executable, defaultRuntimeBinary(kind)),
 		ProfileEnv:  profileEnv,
 		Interactive: true,
 	})

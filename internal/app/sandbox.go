@@ -45,12 +45,6 @@ type sandboxDecision struct {
 	Warning  string
 }
 
-// nodeNeedsIsolation reports whether a DAG node declares isolation that running
-// unsandboxed would degrade (container mode or deny mounts).
-func nodeNeedsIsolation(n *tern.ResolvedNode) bool {
-	return n != nil && n.HasDegradedIsolation()
-}
-
 // sandboxProjectRoot returns the repository top-level containing dir (or dir).
 func sandboxProjectRoot(dir string) string {
 	dir = filepath.Clean(strings.TrimSpace(dir))
@@ -102,7 +96,7 @@ func (a *App) resolveSandbox(l sandboxLaunch) sandboxDecision {
 
 	if backend == domain.SandboxNone {
 		d.Backend = domain.SandboxNone
-		if nodeNeedsIsolation(l.Node) {
+		if l.Node != nil && l.Node.HasDegradedIsolation() {
 			d.Degraded = true
 			d.Warning = "container/deny isolation degraded: executed on host (no sandbox backend selected)"
 		}
@@ -112,7 +106,7 @@ func (a *App) resolveSandbox(l sandboxLaunch) sandboxDecision {
 		// DimCode runs turns inside one shared, detached app-server daemon.
 		d.Backend = domain.SandboxNone
 		d.Warning = "DimCode uses a shared background daemon and cannot be sandboxed per session; running on host"
-		d.Degraded = nodeNeedsIsolation(l.Node)
+		d.Degraded = l.Node != nil && l.Node.HasDegradedIsolation()
 		return d
 	}
 	opt, ok := sandboxBackendMeta(backend)
@@ -178,7 +172,7 @@ func (a *App) resolveSandbox(l sandboxLaunch) sandboxDecision {
 		return d
 	}
 	d.Policy = pol
-	if l.Node != nil && nodeNeedsIsolation(l.Node) && !pol.DenyEnforced() {
+	if l.Node != nil && l.Node.HasDegradedIsolation() && !pol.DenyEnforced() {
 		d.Degraded = true
 		d.Warning = "deny mounts are not enforceable with " + domain.SandboxBackendLabel(backend) + "; other restrictions apply"
 	}
@@ -291,8 +285,8 @@ func (a *App) applySandboxToSpec(spec *agent.Spec) {
 	spec.Sandbox = d.Policy
 	env := append([]domain.EnvVar(nil), spec.Config.Env...)
 	env = append(env,
-		domain.EnvVar{Key: "KEPHAL_SANDBOX", Value: d.Backend},
-		domain.EnvVar{Key: "KEPHAL_SANDBOX_SIG", Value: d.Policy.Signature()},
+		domain.EnvVar{Key: sandbox.BackendEnv, Value: d.Backend},
+		domain.EnvVar{Key: sandbox.SignatureEnv, Value: d.Policy.Signature()},
 	)
 	spec.Config.Env = env
 }
@@ -343,7 +337,7 @@ func (a *App) testSandbox(ctx context.Context, cfg domain.SandboxConfig) domain.
 	defer os.RemoveAll(dir)
 	d := a.resolveSandbox(sandboxLaunch{Purpose: "test", Cwd: dir, Executable: "/bin/sh", Config: &cfg})
 	if d.Policy == nil {
-		res.Error = firstNonEmptyStr(d.Warning, "sandbox not applied")
+		res.Error = firstNonEmpty(d.Warning, "sandbox not applied")
 		return res
 	}
 	probe := homeProbeEntry(d.Policy)
@@ -420,15 +414,6 @@ func (a *App) sandboxTestBase() string {
 		base := filepath.Join(a.dataDir, "sandbox-test")
 		if err := os.MkdirAll(base, 0o700); err == nil {
 			return base
-		}
-	}
-	return ""
-}
-
-func firstNonEmptyStr(v ...string) string {
-	for _, s := range v {
-		if strings.TrimSpace(s) != "" {
-			return s
 		}
 	}
 	return ""

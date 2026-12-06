@@ -36,6 +36,20 @@ type NodeSandbox struct {
 	Mounts     []NodeMount `json:"mounts,omitempty"`
 }
 
+// DegradesOnHost reports whether running on the host would weaken this sandbox
+// ("container" mode or any "deny" mount).
+func (s NodeSandbox) DegradesOnHost() bool {
+	if strings.EqualFold(strings.TrimSpace(s.Mode), "container") {
+		return true
+	}
+	for _, m := range s.Mounts {
+		if strings.EqualFold(strings.TrimSpace(m.Access), "deny") {
+			return true
+		}
+	}
+	return false
+}
+
 // NodeRunner defines how Kephal executes the Node Plugin (`agent`, `exec`, `jev`, `human`).
 type NodeRunner struct {
 	Kind          string   `json:"kind"`              // "agent", "exec", "jev", "human"

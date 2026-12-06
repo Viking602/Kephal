@@ -151,17 +151,16 @@ func findNixStoreBinary(pkg, bin string) string {
 	return ok[0]
 }
 
-func probeVersion(path string, args ...string) string {
+// probeVersion returns the first line of `<path> --version` (at most 80 bytes).
+func probeVersion(path string) string {
 	if path == "" {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, args...)
-	cmd.WaitDelay = time.Second
-	platform.Hide(cmd)
-	out, _ := cmd.CombinedOutput()
-	line := strings.TrimSpace(strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0])
+	out, _ := platform.Version(ctx, path)
+	line, _, _ := strings.Cut(out, "\n")
+	line = strings.TrimSpace(line)
 	if len(line) > 80 {
 		line = line[:80]
 	}
@@ -242,30 +241,30 @@ func ResolveBackendPath(id string, cfg domain.SandboxConfig) string {
 
 type backendMeta struct {
 	id, name, nameZH, desc, descZH, kind string
-	versionArgs                          []string
+	versioned                            bool // answers `<exe> --version`
 	implemented                          bool
 }
 
 var linuxBackends = []backendMeta{
-	{domain.SandboxBwrap, "bubblewrap (bwrap)", "bubblewrap (bwrap)", "Unprivileged namespaces: read-only system, hidden home, private /tmp, per-path binds. Recommended on Linux.", "非特权命名空间：只读系统、隐藏主目录、私有 /tmp、按路径挂载。Linux 推荐。", "namespace", []string{"--version"}, true},
-	{domain.SandboxFirejail, "Firejail", "Firejail", "SUID namespace sandbox with seccomp; whitelist/blacklist model.", "SUID 命名空间沙箱 + seccomp，白名单/黑名单模型。", "namespace", []string{"--version"}, true},
-	{domain.SandboxSystemdRun, "systemd-run (user)", "systemd-run（用户实例）", "Transient user service with ProtectSystem/ProtectHome/PrivateTmp properties.", "以用户级临时服务运行，启用 ProtectSystem/ProtectHome/PrivateTmp 等属性。", "namespace", []string{"--version"}, true},
-	{domain.SandboxNsjail, "nsjail", "nsjail", "Google's namespace + rlimit jail in one-shot mode.", "Google 的命名空间 + 资源限制沙箱（单次执行模式）。", "namespace", nil, true},
-	{domain.SandboxLandlock, "Landlock (built-in)", "Landlock（内置）", "Kernel LSM applied in-process by Kephal's helper: no extra install, no mount tricks; cannot hide paths inside allowed trees.", "由 Kephal 内置助手在进程内启用的内核 LSM：免安装；无法在已授权目录内部隐藏子路径。", "lsm", nil, true},
-	{domain.SandboxPodman, "Podman", "Podman", "Rootless OCI container (keep-id). Agents must be runnable inside the image.", "无根 OCI 容器（keep-id）。Agent 必须能在镜像内运行。", "container", []string{"--version"}, true},
-	{domain.SandboxDocker, "Docker", "Docker", "OCI container via the Docker daemon. Agents must be runnable inside the image.", "通过 Docker 守护进程的 OCI 容器。Agent 必须能在镜像内运行。", "container", []string{"--version"}, true},
+	{domain.SandboxBwrap, "bubblewrap (bwrap)", "bubblewrap (bwrap)", "Unprivileged namespaces: read-only system, hidden home, private /tmp, per-path binds. Recommended on Linux.", "非特权命名空间：只读系统、隐藏主目录、私有 /tmp、按路径挂载。Linux 推荐。", "namespace", true, true},
+	{domain.SandboxFirejail, "Firejail", "Firejail", "SUID namespace sandbox with seccomp; whitelist/blacklist model.", "SUID 命名空间沙箱 + seccomp，白名单/黑名单模型。", "namespace", true, true},
+	{domain.SandboxSystemdRun, "systemd-run (user)", "systemd-run（用户实例）", "Transient user service with ProtectSystem/ProtectHome/PrivateTmp properties.", "以用户级临时服务运行，启用 ProtectSystem/ProtectHome/PrivateTmp 等属性。", "namespace", true, true},
+	{domain.SandboxNsjail, "nsjail", "nsjail", "Google's namespace + rlimit jail in one-shot mode.", "Google 的命名空间 + 资源限制沙箱（单次执行模式）。", "namespace", false, true},
+	{domain.SandboxLandlock, "Landlock (built-in)", "Landlock（内置）", "Kernel LSM applied in-process by Kephal's helper: no extra install, no mount tricks; cannot hide paths inside allowed trees.", "由 Kephal 内置助手在进程内启用的内核 LSM：免安装；无法在已授权目录内部隐藏子路径。", "lsm", false, true},
+	{domain.SandboxPodman, "Podman", "Podman", "Rootless OCI container (keep-id). Agents must be runnable inside the image.", "无根 OCI 容器（keep-id）。Agent 必须能在镜像内运行。", "container", true, true},
+	{domain.SandboxDocker, "Docker", "Docker", "OCI container via the Docker daemon. Agents must be runnable inside the image.", "通过 Docker 守护进程的 OCI 容器。Agent 必须能在镜像内运行。", "container", true, true},
 }
 
 var darwinBackends = []backendMeta{
-	{domain.SandboxSandboxExec, "Seatbelt (sandbox-exec)", "Seatbelt（sandbox-exec）", "macOS kernel sandbox profiles (SBPL). Deprecated by Apple but still shipped.", "macOS 内核沙箱配置（SBPL）。Apple 已标记弃用但系统仍自带。", "lsm", nil, true},
-	{domain.SandboxPodman, "Podman", "Podman", "OCI container inside the Podman machine VM.", "运行在 Podman machine 虚拟机中的 OCI 容器。", "container", []string{"--version"}, true},
-	{domain.SandboxDocker, "Docker", "Docker", "OCI container via Docker Desktop.", "通过 Docker Desktop 的 OCI 容器。", "container", []string{"--version"}, true},
+	{domain.SandboxSandboxExec, "Seatbelt (sandbox-exec)", "Seatbelt（sandbox-exec）", "macOS kernel sandbox profiles (SBPL). Deprecated by Apple but still shipped.", "macOS 内核沙箱配置（SBPL）。Apple 已标记弃用但系统仍自带。", "lsm", false, true},
+	{domain.SandboxPodman, "Podman", "Podman", "OCI container inside the Podman machine VM.", "运行在 Podman machine 虚拟机中的 OCI 容器。", "container", true, true},
+	{domain.SandboxDocker, "Docker", "Docker", "OCI container via Docker Desktop.", "通过 Docker Desktop 的 OCI 容器。", "container", true, true},
 }
 
 var windowsBackends = []backendMeta{
-	{domain.SandboxWindowsSandbox, "Windows Sandbox", "Windows Sandbox", "Disposable Hyper-V desktop. Detection only — launching agents in it is not supported yet.", "一次性 Hyper-V 桌面。目前仅检测，尚不支持在其中启动 Agent。", "vm", nil, false},
-	{domain.SandboxWSL, "WSL", "WSL", "Windows Subsystem for Linux. Detection only — not supported yet.", "Linux 子系统。目前仅检测，尚不支持。", "vm", nil, false},
-	{domain.SandboxDocker, "Docker", "Docker", "Docker Desktop. Detection only on Windows — not supported yet.", "Docker Desktop。Windows 上目前仅检测，尚不支持。", "container", []string{"--version"}, false},
+	{domain.SandboxWindowsSandbox, "Windows Sandbox", "Windows Sandbox", "Disposable Hyper-V desktop. Detection only — launching agents in it is not supported yet.", "一次性 Hyper-V 桌面。目前仅检测，尚不支持在其中启动 Agent。", "vm", false, false},
+	{domain.SandboxWSL, "WSL", "WSL", "Windows Subsystem for Linux. Detection only — not supported yet.", "Linux 子系统。目前仅检测，尚不支持。", "vm", false, false},
+	{domain.SandboxDocker, "Docker", "Docker", "Docker Desktop. Detection only on Windows — not supported yet.", "Docker Desktop。Windows 上目前仅检测，尚不支持。", "container", true, false},
 }
 
 // Detect probes the host and returns picker rows in display order. "None" is
@@ -326,8 +325,8 @@ func Detect(cfg domain.SandboxConfig) []domain.SandboxBackendOption {
 				}
 			}
 		}
-		if opt.Available && len(m.versionArgs) > 0 {
-			opt.Version = versionProbeFn(opt.Path, m.versionArgs...)
+		if opt.Available && m.versioned {
+			opt.Version = versionProbeFn(opt.Path)
 		}
 		if opt.Available && !m.implemented {
 			opt.Reason, opt.ReasonZH = "Detected; not supported yet", "已检测到，暂不支持"

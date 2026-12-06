@@ -80,7 +80,7 @@ func TestSandboxAppliedToAgentSpecOnlyWhenSelected(t *testing.T) {
 			t.Fatalf("role %q: expected bwrap policy, got %+v", role, spec.Sandbox)
 		}
 		env := envMap(spec.Config.Env)
-		if env["KEPHAL_SANDBOX"] != "bwrap" || env["KEPHAL_SANDBOX_SIG"] == "" {
+		if env[sandbox.BackendEnv] != "bwrap" || env[sandbox.SignatureEnv] == "" {
 			t.Fatalf("sandbox identity must reach the runtime env (launch signature): %v", env)
 		}
 		wantAccess := "rw"
@@ -157,7 +157,7 @@ func TestSandboxWrapsInteractiveCLITab(t *testing.T) {
 	if !strings.Contains(script, jail) || strings.Index(script, jail) > strings.LastIndex(script, "claude") {
 		t.Fatalf("launch script must run the agent through the sandbox wrapper:\n%s", script)
 	}
-	if !slices.ContainsFunc(spec.Env, func(kv domain.EnvVar) bool { return kv.Key == "KEPHAL_SANDBOX" && kv.Value == "bwrap" }) {
+	if !slices.ContainsFunc(spec.Env, func(kv domain.EnvVar) bool { return kv.Key == sandbox.BackendEnv && kv.Value == "bwrap" }) {
 		t.Fatalf("CLI env must carry KEPHAL_SANDBOX: %v", spec.Env)
 	}
 }

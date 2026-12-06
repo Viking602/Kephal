@@ -3917,18 +3917,8 @@ func (s *desktop) dagNodeSandboxEnforcement(n app.DAGNode) (label string, degrad
 		cwd = r.Run.Cwd
 	}
 	backend := s.runtimeSettings.Sandbox.EffectiveBackend(strings.TrimSpace(cwd))
-	needs := false
-	if n.SandboxCfg != nil {
-		needs = strings.EqualFold(strings.TrimSpace(n.SandboxCfg.Mode), "container")
-		for _, m := range n.SandboxCfg.Mounts {
-			if strings.EqualFold(strings.TrimSpace(m.Access), "deny") {
-				needs = true
-			}
-		}
-	}
-	if strings.EqualFold(strings.TrimSpace(n.Sandbox), "container") {
-		needs = true
-	}
+	needs := (n.SandboxCfg != nil && n.SandboxCfg.DegradesOnHost()) ||
+		strings.EqualFold(strings.TrimSpace(n.Sandbox), "container")
 	if backend == domain.SandboxNone {
 		if needs {
 			if s.isZH() {

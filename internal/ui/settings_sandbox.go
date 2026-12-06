@@ -166,7 +166,7 @@ func (s *desktop) settingsSandboxPage(c *ui.Context, p palette, narrow bool) {
 		s.loadSandboxConfig(false)
 	}
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	tr := pr3ElementTransition(p, reduceMotion)
+	tr := uiMotionTransition(p, reduceMotion)
 	draft := domain.NormalizeSandboxConfig(s.sandboxUI.draft)
 
 	s.settingsPageHeader(c, p, s.tr("Sandbox"),
@@ -177,26 +177,14 @@ func (s *desktop) settingsSandboxPage(c *ui.Context, p palette, narrow bool) {
 			})
 		})
 
-	// ── Group 1: backend picker (same card grid as the terminal-host picker) ──
+	// ── Group 1: backend picker (the terminal-host option-card grid) ──
 	const cardH float32 = 108
 	s.settingsFlatGroup(c, p, s.tr("Isolation backend"), func() {
 		ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Children(func() {
 			opts := s.sandboxUI.caps.Backends
-			cols := 2
-			if narrow {
-				cols = 1
-			}
-			for i := 0; i < len(opts); i += cols {
-				row := opts[i:min(i+cols, len(opts))]
-				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
-					for _, o := range row {
-						s.sandboxBackendCard(c, p, o, draft.Backend == o.ID, cardH, tr)
-					}
-					for k := len(row); k < cols; k++ {
-						ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(cardH).Border(1.5, ui.Transparent)
-					}
-				})
-			}
+			settingsPickerCardGrid(c, len(opts), narrow, cardH, func(i int) {
+				s.sandboxBackendCard(c, p, opts[i], draft.Backend == opts[i].ID, cardH, tr)
+			})
 			containerSel := domain.SandboxIsContainer(draft.Backend)
 			s.cliAnimatedDisclosure(c, p, "sandbox-image-fold", containerSel, reduceMotion, func() {
 				ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(radiusCard).
@@ -262,7 +250,7 @@ func (s *desktop) settingsSandboxPage(c *ui.Context, p palette, narrow bool) {
 				ui.Box(c).Grow(1).MinWidth(0).Children(func() {
 					s.cliStyledTextField(c, p, "sandbox-bind-new", &s.sandboxUI.newBindPath, s.tr("Absolute path or ~/path"))
 				})
-				s.sandboxAccessPills(c, p, "sandbox-bind-new-acc", s.sandboxUI.newBindAccess, tr, func(a string) { s.sandboxUI.newBindAccess = a })
+				s.sandboxAccessPills(c, p, "sandbox-bind-new-acc", s.sandboxUI.newBindAccess, func(a string) { s.sandboxUI.newBindAccess = a })
 				lobeBtn(c, p, "sandbox-bind-add", s.tr("Add"), btnOpts{Size: ltheme.Small, Icon: kubai.Plus(), Disabled: strings.TrimSpace(s.sandboxUI.newBindPath) == ""}).
 					OnClick(func() {
 						path := strings.TrimSpace(s.sandboxUI.newBindPath)
@@ -305,15 +293,10 @@ func (s *desktop) settingsSandboxPage(c *ui.Context, p palette, narrow bool) {
 						if path == "" {
 							return
 						}
-						d := s.sandboxUI.draft
-						projects := map[string]domain.SandboxProjectOverride{}
-						for k, v := range d.Projects {
-							projects[k] = v
-						}
-						projects[filepath.Clean(path)] = domain.SandboxProjectOverride{Backend: domain.SandboxNone}
-						d.Projects = projects
 						s.sandboxUI.newProjPath = ""
-						s.saveSandboxConfig(d)
+						s.updateSandboxProject(filepath.Clean(path), func(o *domain.SandboxProjectOverride) {
+							*o = domain.SandboxProjectOverride{Backend: domain.SandboxNone}
+						})
 					})
 			})
 		})
@@ -356,89 +339,47 @@ func (s *desktop) currentProjectPathForSandbox() string {
 }
 
 func (s *desktop) sandboxBackendCard(c *ui.Context, p palette, o domain.SandboxBackendOption, selected bool, cardH float32, tr ui.ElementTransition) {
-	zh := s.isZH()
-	selectable := o.Selectable()
-	dimmed := !selectable && !selected
 	name, desc, reason := o.Name, o.Desc, o.Reason
-	if zh {
+	if s.isZH() {
 		name = firstNonEmpty(o.NameZH, o.Name)
 		desc = firstNonEmpty(o.DescZH, o.Desc)
 		reason = firstNonEmpty(o.ReasonZH, o.Reason)
 	}
-	card := ui.ButtonBase(c.Key("sandbox-opt-"+o.ID)).Label(name).
-		Grow(1).Basis(0).MinWidth(0).Height(cardH).Clip().
-		Padding(11, 13).Gap(5).Radius(radiusCard).
-		Column().AlignItems(ui.Start).Justify(ui.Start).
-		Disabled(dimmed).Transition(tr)
-	if dimmed {
-		card.Cursor(ui.CursorNotAllowed).Opacity(0.56)
-	} else {
-		card.Cursor(ui.CursorPointer)
+	icon := kubai.ShieldCheck()
+	switch o.Kind {
+	case "none":
+		icon = kubai.ShieldOff()
+	case "container":
+		icon = kubai.Box()
+	case "vm":
+		icon = kubai.Monitor()
+	case "lsm":
+		icon = kubai.Lock()
 	}
+	badge, bCol, bBg := s.tr("Detected"), p.Success, p.SuccessSurface
 	switch {
-	case selected:
-		card.Background(settingsGlassActivePillBg(p)).Border(1.5, p.Accent)
-	case !dimmed && card.Hovered():
-		card.Background(settingsGlassHoverBg(p)).Border(1.5, p.BorderStrong)
-	default:
-		card.Background(settingsGlassTint(p, 0.34, 0.28)).Border(1.5, p.BorderSubtle)
+	case o.ID == domain.SandboxNone:
+		badge, bCol, bBg = s.tr("Default"), p.Accent, p.AccentSurface
+	case o.Available && !o.Implemented:
+		badge, bCol, bBg = s.tr("Not supported yet"), p.TextMuted, p.Surface
+	case !o.Available && o.Path != "":
+		badge, bCol, bBg = s.tr("Unavailable"), p.TextSubtle, p.Surface
+	case !o.Available:
+		badge, bCol, bBg = s.tr("Not found"), p.TextSubtle, p.Surface
 	}
-	titleCol, descCol := p.Text, p.TextMuted
-	if dimmed {
-		titleCol, descCol = p.TextMuted, p.TextSubtle
+	meta := o.Path
+	if o.Version != "" {
+		meta = strings.TrimSpace(o.Version + "  " + o.Path)
 	}
-	card.Children(func() {
-		ui.Row(c).FillWidth().Height(20).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-			icon := kubai.ShieldCheck()
-			switch o.Kind {
-			case "none":
-				icon = kubai.ShieldOff()
-			case "container":
-				icon = kubai.Box()
-			case "vm":
-				icon = kubai.Monitor()
-			case "lsm":
-				icon = kubai.Lock()
-			}
-			icCol := p.IconMuted
-			if selected {
-				icCol = p.Accent
-			} else if dimmed {
-				icCol = p.TextSubtle
-			}
-			ui.Icon(c, icon).FontSize(14).TextColor(icCol).Shrink(0)
-			ui.Text(c, name).FontSize(13).FontWeight(620).TextColor(titleCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-			badge, bCol, bBg := s.tr("Detected"), p.Success, p.SuccessSurface
-			switch {
-			case o.ID == domain.SandboxNone:
-				badge, bCol, bBg = s.tr("Default"), p.Accent, p.AccentSurface
-			case o.Available && !o.Implemented:
-				badge, bCol, bBg = s.tr("Not supported yet"), p.TextMuted, p.Surface
-			case !o.Available && o.Path != "":
-				badge, bCol, bBg = s.tr("Unavailable"), p.TextSubtle, p.Surface
-			case !o.Available:
-				badge, bCol, bBg = s.tr("Not found"), p.TextSubtle, p.Surface
-			}
-			ui.Box(c.Key("sandbox-badge-"+o.ID)).Height(19).Padding(0, 7).Radius(999).Center().Shrink(0).
-				Background(bBg).Border(1, bCol.Alpha(0.28)).Transition(tr).Children(func() {
-				ui.Text(c, badge).FontSize(10).FontWeight(580).TextColor(bCol).SingleLine()
-			})
-		})
-		if desc != "" {
-			ui.Text(c, desc).FontSize(11.5).LineHeight(1.38).TextColor(descCol).Grow(1).MinHeight(0)
-		}
-		meta := o.Path
-		if o.Version != "" {
-			meta = strings.TrimSpace(o.Version + "  " + o.Path)
-		}
-		if !o.Available && reason != "" {
-			meta = reason
-		}
-		if meta != "" {
-			ui.Text(c, meta).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").FillWidth().Shrink(0)
-		}
-	}).OnClick(func() {
-		if !selectable || s.sandboxUI.draft.Backend == o.ID {
+	if !o.Available && reason != "" {
+		meta = reason
+	}
+	settingsPickerOptionCard(c, p, settingsPickerCard{
+		Key: "sandbox-opt-" + o.ID, Name: name, Desc: desc, Meta: meta, Icon: icon,
+		Badge: badge, BadgeCol: bCol, BadgeBg: bBg,
+		Selected: selected, Dimmed: !o.Selectable() && !selected,
+	}, cardH, tr, func() {
+		if !o.Selectable() || s.sandboxUI.draft.Backend == o.ID {
 			return
 		}
 		d := s.sandboxUI.draft
@@ -447,34 +388,14 @@ func (s *desktop) sandboxBackendCard(c *ui.Context, p palette, o domain.SandboxB
 	})
 }
 
-func (s *desktop) sandboxAccessPills(c *ui.Context, p palette, key, current string, tr ui.ElementTransition, onPick func(string)) {
-	ui.Row(c.Key(key)).Gap(4).Shrink(0).AlignItems(ui.Center).Children(func() {
-		for _, acc := range []string{domain.SandboxAccessRO, domain.SandboxAccessRW, domain.SandboxAccessDeny} {
-			a := acc
-			label := map[string]string{"ro": s.tr("Read-only"), "rw": s.tr("Read-write"), "deny": s.tr("Hidden")}[a]
-			pill := ui.ButtonBase(c.Key(key+"-"+a)).Label(label).Height(26).Padding(0, 9).Radius(radiusControl).
-				AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(tr)
-			sel := current == a
-			switch {
-			case sel:
-				pill.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent)
-			case pill.Hovered():
-				pill.Background(settingsGlassHoverBg(p)).Border(1, p.BorderStrong)
-			default:
-				pill.Background(settingsGlassTint(p, 0.30, 0.24)).Border(1, p.BorderSubtle)
-			}
-			col := p.TextMuted
-			if sel {
-				col = p.Text
-			}
-			pill.Children(func() {
-				ui.Text(c, label).FontSize(11.5).FontWeight(560).TextColor(col).SingleLine()
-			}).OnClick(func() {
-				if !sel {
-					onPick(a)
-				}
-			})
-		}
+// sandboxAccessChoices are the path access modes in segmented-control order.
+var sandboxAccessChoices = []string{domain.SandboxAccessRO, domain.SandboxAccessRW, domain.SandboxAccessDeny}
+
+// sandboxAccessPills picks ro / rw / deny with the shared glass segmented control.
+func (s *desktop) sandboxAccessPills(c *ui.Context, p palette, key, current string, onPick func(string)) {
+	labels := []string{s.tr("Read-only"), s.tr("Read-write"), s.tr("Hidden")}
+	settingsGlassSegmented(c, p, key, labels, slices.Index(sandboxAccessChoices, current), func(i int) {
+		onPick(sandboxAccessChoices[i])
 	})
 }
 
@@ -482,7 +403,7 @@ func (s *desktop) sandboxPathRow(c *ui.Context, p palette, key, path, access str
 	ui.Row(c.Key(key)).FillWidth().Height(34).Padding(0, 6, 0, 12).Gap(8).Radius(radiusControl).AlignItems(ui.Center).
 		Background(settingsGlassTint(p, 0.30, 0.24)).Border(1, p.BorderSubtle).Transition(tr).Children(func() {
 		ui.Text(c, path).Font(p.CodeFont).FontSize(11.5).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-		s.sandboxAccessPills(c, p, key+"-acc", access, tr, onAccess)
+		s.sandboxAccessPills(c, p, key+"-acc", access, onAccess)
 		sidebarIconBtn(c, p, key+"-rm", s.tr("Remove"), "", kubai.Trash2(), false, false).OnClick(onRemove)
 	})
 }
@@ -494,37 +415,15 @@ func (s *desktop) sandboxProjectRow(c *ui.Context, p palette, path string, ov do
 		ui.Text(c, path).Font(p.CodeFont).FontSize(11.5).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 		// Backend chooser: Inherit, None, then selectable backends.
 		choices := []string{domain.SandboxInherit, domain.SandboxNone}
+		labels := []string{s.tr("Inherit"), s.tr("No sandbox")}
 		for _, o := range s.sandboxUI.caps.Backends {
 			if o.ID != domain.SandboxNone && o.Selectable() {
 				choices = append(choices, o.ID)
+				labels = append(labels, domain.SandboxBackendLabel(o.ID))
 			}
 		}
-		ui.Row(c).Gap(4).Shrink(0).Children(func() {
-			for _, ch := range choices {
-				id := ch
-				label := domain.SandboxBackendLabel(id)
-				if id == domain.SandboxInherit {
-					label = s.tr("Inherit")
-				} else if id == domain.SandboxNone {
-					label = s.tr("No sandbox")
-				}
-				sel := ov.Backend == id
-				pill := ui.ButtonBase(c.Key(key+"-b-"+firstNonEmpty(id, "inherit"))).Label(label).Height(26).Padding(0, 9).
-					Radius(radiusControl).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(tr)
-				switch {
-				case sel:
-					pill.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent)
-				case pill.Hovered():
-					pill.Background(settingsGlassHoverBg(p)).Border(1, p.BorderStrong)
-				default:
-					pill.Background(settingsGlassTint(p, 0.30, 0.24)).Border(1, p.BorderSubtle)
-				}
-				pill.Children(func() {
-					ui.Text(c, label).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine()
-				}).OnClick(func() {
-					s.updateSandboxProject(path, func(o *domain.SandboxProjectOverride) { o.Backend = id })
-				})
-			}
+		settingsGlassSegmented(c, p, key+"-b", labels, slices.Index(choices, ov.Backend), func(i int) {
+			s.updateSandboxProject(path, func(o *domain.SandboxProjectOverride) { o.Backend = choices[i] })
 		})
 		nebulaToggleSwitch(c, p, key+"-ro", s.tr("Project read-only"), ov.ProjectRead, false, func(next bool) {
 			s.updateSandboxProject(path, func(o *domain.SandboxProjectOverride) { o.ProjectRead = next })
@@ -604,7 +503,7 @@ func (s *desktop) sandboxChip(c *ui.Context, p palette, key, label string, warn 
 	if s.reduceMotion(c) || s.themeWave.active || p.Transition.Duration < 0 {
 		prog = host.Jump("sb-chip", target)
 	} else {
-		prog = clampF32(host.AnimateTo("sb-chip", target, ui.Animation{Duration: pr3MotionDur, Ease: motion.SoftEase}), 0, 1)
+		prog = clampF32(host.AnimateTo("sb-chip", target, ui.Animation{Duration: uiMotionDur, Ease: motion.SoftEase}), 0, 1)
 	}
 	mem := ui.Local(host, "sb-chip-label", func() *string { v := ""; return &v })
 	if show {
@@ -620,7 +519,7 @@ func (s *desktop) sandboxChip(c *ui.Context, p palette, key, label string, warn 
 	}
 	host.Children(func() {
 		chip := ui.Row(c.Key(key)).Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-			Background(bg).Border(1, col.Alpha(0.32)).Transition(pr3ElementTransition(p, s.reduceMotion(c)))
+			Background(bg).Border(1, col.Alpha(0.32)).Transition(uiMotionTransition(p, s.reduceMotion(c)))
 		if prog < 0.999 {
 			chip.Opacity(prog).Translate(0, (1-prog)*-4)
 		}

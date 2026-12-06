@@ -24,6 +24,13 @@ type Command struct {
 // ruleset to itself and then execs the target command.
 const LandlockHelperMode = "sandbox-landlock"
 
+// Environment a sandboxed child sees: BackendEnv names the backend, SignatureEnv
+// fingerprints the policy so a reused process can tell its jail changed.
+const (
+	BackendEnv   = "KEPHAL_SANDBOX"
+	SignatureEnv = "KEPHAL_SANDBOX_SIG"
+)
+
 // containerEnvSkip are host variables that must not leak into an OCI container.
 var containerEnvSkip = []string{"PATH", "HOSTNAME", "TERM_PROGRAM", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "LD_LIBRARY_PATH", "LD_PRELOAD"}
 
@@ -38,7 +45,7 @@ func (p *Policy) Wrap(cmd Command) (Command, error) {
 		env = os.Environ()
 	}
 	env = p.applyEnv(env)
-	prefix, err := p.Prefix(envNames(env))
+	prefix, err := p.Prefix(EnvNames(env))
 	if err != nil {
 		return cmd, err
 	}
@@ -56,7 +63,7 @@ func (p *Policy) EnvOverrides(hostEnv []string) []domain.EnvVar {
 	if p == nil {
 		return nil
 	}
-	out := append([]domain.EnvVar{{Key: "KEPHAL_SANDBOX", Value: p.Backend}}, p.SetEnv...)
+	out := append([]domain.EnvVar{{Key: BackendEnv, Value: p.Backend}}, p.SetEnv...)
 	if p.Backend != domain.SandboxLandlock && p.Backend != domain.SandboxSandboxExec {
 		// /tmp is private; a host TMPDIR (e.g. /run/user/...) would not exist inside.
 		out = append(out, domain.EnvVar{Key: "TMPDIR", Value: "/tmp"})
@@ -440,7 +447,8 @@ func (p *Policy) landlockArgs() []string {
 	return append(a, "--")
 }
 
-func envNames(env []string) []string {
+// EnvNames returns the distinct variable names of a KEY=VALUE environment.
+func EnvNames(env []string) []string {
 	var out []string
 	for _, kv := range env {
 		k, _, ok := strings.Cut(kv, "=")
@@ -450,9 +458,6 @@ func envNames(env []string) []string {
 	}
 	return out
 }
-
-// EnvNames exposes envNames for terminal launches.
-func EnvNames(env []string) []string { return envNames(env) }
 
 func envValue(env []string, key string) string {
 	for i := len(env) - 1; i >= 0; i-- {
