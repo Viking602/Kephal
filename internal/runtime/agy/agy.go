@@ -36,14 +36,7 @@ func (Codec) ArgsFor(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error
 	mode := domain.EffectiveMode(t.PermissionMode, cfg.Mode)
 	args := []string{"--input-format", "stream-json", "--output-format", "stream-json"}
 	if !domain.IsReadOnlyAgentRole(t.Role) {
-		switch mode {
-		case domain.ModeFullAccess:
-			args = append(args, "--dangerously-skip-permissions")
-		case domain.ModeAuto:
-			args = append(args, "--mode", "auto")
-		case domain.ModeAutoAcceptEdits:
-			args = append(args, "--mode", "accept-edits")
-		}
+		args = append(args, PermissionArgs(mode)...)
 	}
 	if t.ProviderID != "" {
 		args = append(args, "--conversation", t.ProviderID)
@@ -1030,4 +1023,19 @@ func containsEffort(list []domain.EffortLevel, target domain.EffortLevel) bool {
 // ProbeCommands discovers AGY's built-in slash commands and installed skills.
 func (Codec) ProbeCommands(_ context.Context, _ platform.ResolvedExecutable, _ domain.RuntimeConfig) []domain.AgentCommand {
 	return agent.DiscoverRuntimeCommands("agy", "", nil)
+}
+
+// PermissionArgs maps a Kephal permission mode to AGY CLI flags. Shared by the
+// chat adapter and interactive CLI terminal tabs.
+func PermissionArgs(mode domain.PermissionMode) []string {
+	switch domain.NormalizePermissionMode(mode) {
+	case domain.ModeFullAccess:
+		return []string{"--dangerously-skip-permissions"}
+	case domain.ModeAuto:
+		return []string{"--mode", "auto"}
+	case domain.ModeAutoAcceptEdits:
+		return []string{"--mode", "accept-edits"}
+	default:
+		return nil
+	}
 }

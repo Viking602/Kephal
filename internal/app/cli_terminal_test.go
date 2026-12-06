@@ -228,9 +228,10 @@ func TestBuildCLIAgentLaunchSpecZeroIntrusion(t *testing.T) {
 		t.Fatalf("expected custom runtime env in processEnv, got %v", cxProcEnv)
 	}
 
-	// 3. AGY CLI uses `--gemini_dir <dataDir>/runtime-profiles/agy/cli-*`.
+	// 3. AGY CLI uses `--gemini_dir <dataDir>/runtime-profiles/agy/cli-*`, followed by
+	// the runtime permission flags (default full-access).
 	agySpec, _ := a.buildCLIAgentLaunchSpec("agy", work)
-	if agySpec == nil || len(agySpec.ExtraArgs) != 2 || agySpec.ExtraArgs[0] != "--gemini_dir" ||
+	if agySpec == nil || len(agySpec.ExtraArgs) != 3 || agySpec.ExtraArgs[2] != "--dangerously-skip-permissions" || agySpec.ExtraArgs[0] != "--gemini_dir" ||
 		!strings.HasPrefix(agySpec.ExtraArgs[1], filepath.Join(dir, "runtime-profiles", "agy", "cli-")) {
 		t.Fatalf("unexpected AGY CLI launch spec: %+v", agySpec)
 	}

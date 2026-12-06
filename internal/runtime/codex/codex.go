@@ -180,22 +180,15 @@ func BuildArgsWithProviders(t domain.Thread, cfg domain.RuntimeConfig, tool *age
 		params["approvalPolicy"] = "never"
 		params["sandbox"] = "read-only"
 	} else {
+		approval, sandbox := PermissionPolicy(mode)
+		params["approvalPolicy"] = approval
+		params["sandbox"] = sandbox
 		switch mode {
 		case domain.ModeFullAccess:
-			params["approvalPolicy"] = "never"
-			params["sandbox"] = "danger-full-access"
 		case domain.ModeAuto:
-			params["approvalPolicy"] = "on-request"
 			params["approvalsReviewer"] = "auto_review"
-			params["sandbox"] = "workspace-write"
-		case domain.ModeAutoAcceptEdits:
-			params["approvalPolicy"] = "on-request"
+		default:
 			params["approvalsReviewer"] = "user"
-			params["sandbox"] = "workspace-write"
-		default: // ModeApprovalRequired
-			params["approvalPolicy"] = "untrusted"
-			params["approvalsReviewer"] = "user"
-			params["sandbox"] = "read-only"
 		}
 	}
 	if t.ProviderID != "" {
@@ -1858,4 +1851,23 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) (agent.
 			}
 		}
 	}
+}
+
+// PermissionPolicy maps a Kephal permission mode to Codex's approval policy and
+// sandbox mode. Shared by the app-server adapter and interactive CLI terminal tabs.
+func PermissionPolicy(mode domain.PermissionMode) (approval, sandbox string) {
+	switch domain.NormalizePermissionMode(mode) {
+	case domain.ModeFullAccess:
+		return "never", "danger-full-access"
+	case domain.ModeAuto, domain.ModeAutoAcceptEdits:
+		return "on-request", "workspace-write"
+	default: // ModeApprovalRequired
+		return "untrusted", "read-only"
+	}
+}
+
+// PermissionConfigArgs renders PermissionPolicy as `codex -c` overrides.
+func PermissionConfigArgs(mode domain.PermissionMode) []string {
+	approval, sandbox := PermissionPolicy(mode)
+	return []string{"-c", "approval_policy=" + approval, "-c", "sandbox_mode=" + sandbox}
 }

@@ -22,6 +22,7 @@ import (
 	agent "kephal/internal/runtime"
 	"kephal/internal/runtime/agy"
 	"kephal/internal/runtime/claude"
+	"kephal/internal/runtime/codex"
 	"kephal/internal/runtime/pi"
 	"kephal/internal/terminal"
 	"kephal/internal/tern"
@@ -500,6 +501,26 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 		}
 	case "pi":
 		spec.Env = append(spec.Env, domain.EnvVar{Key: "PI_SKIP_VERSION_CHECK", Value: "1"})
+	}
+
+	// Same permission mode → flag mapping as the chat adapters (runtime default is
+	// full-access, so dangerous-permission skipping is on unless the user opts out),
+	// then the runtime's extra_args, parsed like the chat path.
+	mode := domain.EffectiveMode("", rtCfg.Mode)
+	switch kind {
+	case "claude":
+		spec.ExtraArgs = append(spec.ExtraArgs, claude.PermissionArgs(mode)...)
+	case "codex":
+		spec.ExtraArgs = append(spec.ExtraArgs, codex.PermissionConfigArgs(mode)...)
+	case "agy":
+		spec.ExtraArgs = append(spec.ExtraArgs, agy.PermissionArgs(mode)...)
+	case "pi":
+		spec.Env = append(spec.Env, domain.EnvVar{Key: "KEPHAL_PI_PERMISSION_MODE", Value: string(mode)})
+	}
+	if extra, err := agent.SplitArgs(rtCfg.ExtraArgs); err != nil {
+		slog.Warn("parse runtime extra_args for CLI tab failed", "runtime", kind, "error", err)
+	} else {
+		spec.ExtraArgs = append(spec.ExtraArgs, extra...)
 	}
 
 	// Keep user-configured per-runtime env vars (which may contain API keys or proxies)
