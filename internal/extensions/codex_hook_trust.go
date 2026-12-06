@@ -16,8 +16,9 @@ import (
 )
 
 type codexHookTrustCache struct {
-	Digest string            `json:"digest"`
-	Hashes map[string]string `json:"hashes"`
+	Digest       string            `json:"digest"`
+	Hashes       map[string]string `json:"hashes"`
+	FailedAtUnix int64             `json:"failedAtUnix,omitempty"`
 }
 
 // ResolveCodexHookTrustHashes returns the authoritative `[hooks.state."<key>"] trusted_hash`
@@ -35,8 +36,18 @@ func resolveCodexHookTrustHashes(stagedHome, codexExe string, hooksJSON []byte) 
 	cachePath := filepath.Join(stagedHome, "hook_trust_cache.json")
 	if raw, err := os.ReadFile(cachePath); err == nil {
 		var cached codexHookTrustCache
-		if json.Unmarshal(raw, &cached) == nil && cached.Digest == digest && len(cached.Hashes) > 0 {
-			return cached.Hashes
+		if json.Unmarshal(raw, &cached) == nil && cached.Digest == digest {
+			if len(cached.Hashes) > 0 {
+				return cached.Hashes
+			}
+			if cached.FailedAtUnix > 0 && time.Since(time.Unix(cached.FailedAtUnix, 0)) < 60*time.Second {
+				return nil
+			}
+		}
+	}
+	recordNegCache := func() {
+		if b, err := json.MarshalIndent(codexHookTrustCache{Digest: digest, FailedAtUnix: time.Now().Unix()}, "", "  "); err == nil {
+			_ = writeFileAtomic(cachePath, b, 0o600)
 		}
 	}
 
@@ -67,6 +78,7 @@ func resolveCodexHookTrustHashes(stagedHome, codexExe string, hooksJSON []byte) 
 	env := agent.BuildEnv(os.Environ(), []string{"CODEX_THREAD_ID", "CODEX_SQLITE_HOME"}, codexIsolatedEnv(stagedHome))
 	p, err := stdio.Open(ctx, resolved.Path, "", args, env)
 	if err != nil {
+		recordNegCache()
 		return nil
 	}
 	defer p.Close()
@@ -80,9 +92,11 @@ func resolveCodexHookTrustHashes(stagedHome, codexExe string, hooksJSON []byte) 
 			"capabilities": map[string]any{"experimentalApi": true},
 		},
 	}); err != nil {
+		recordNegCache()
 		return nil
 	}
 	if _, ok := waitCodexRPCResult(ctx, p, 1); !ok {
+		recordNegCache()
 		return nil
 	}
 	_ = p.Write(map[string]any{"jsonrpc": "2.0", "method": "initialized"})
@@ -92,10 +106,12 @@ func resolveCodexHookTrustHashes(stagedHome, codexExe string, hooksJSON []byte) 
 		"method":  "hooks/list",
 		"params":  map[string]any{"cwds": []string{stagedHome}},
 	}); err != nil {
+		recordNegCache()
 		return nil
 	}
 	resRaw, ok := waitCodexRPCResult(ctx, p, 2)
 	if !ok {
+		recordNegCache()
 		return nil
 	}
 
@@ -109,6 +125,7 @@ func resolveCodexHookTrustHashes(stagedHome, codexExe string, hooksJSON []byte) 
 		} `json:"data"`
 	}
 	if json.Unmarshal(resRaw, &resp) != nil {
+		recordNegCache()
 		return nil
 	}
 
@@ -129,6 +146,8 @@ func resolveCodexHookTrustHashes(stagedHome, codexExe string, hooksJSON []byte) 
 		if b, err := json.MarshalIndent(codexHookTrustCache{Digest: digest, Hashes: hashes}, "", "  "); err == nil {
 			_ = writeFileAtomic(cachePath, b, 0o600)
 		}
+	} else {
+		recordNegCache()
 	}
 	return hashes
 }

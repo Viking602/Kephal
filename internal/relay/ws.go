@@ -82,7 +82,10 @@ func (c *wsConn) SendText(text string) error {
 	if c.closed.Load() {
 		return errors.New("websocket is closed")
 	}
-	return wsutil.WriteClientMessage(c.conn, ws.OpText, []byte(text))
+	_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	err := wsutil.WriteClientMessage(c.conn, ws.OpText, []byte(text))
+	_ = c.conn.SetWriteDeadline(time.Time{})
+	return err
 }
 
 func (c *wsConn) SendBinary(data []byte) error {
@@ -94,7 +97,10 @@ func (c *wsConn) SendBinary(data []byte) error {
 	if c.closed.Load() {
 		return errors.New("websocket is closed")
 	}
-	return wsutil.WriteClientMessage(c.conn, ws.OpBinary, data)
+	_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	err := wsutil.WriteClientMessage(c.conn, ws.OpBinary, data)
+	_ = c.conn.SetWriteDeadline(time.Time{})
+	return err
 }
 
 func (c *wsConn) sendControl(op ws.OpCode, payload []byte) error {
@@ -106,7 +112,10 @@ func (c *wsConn) sendControl(op ws.OpCode, payload []byte) error {
 	if c.closed.Load() {
 		return nil
 	}
-	return wsutil.WriteClientMessage(c.conn, op, payload)
+	_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	err := wsutil.WriteClientMessage(c.conn, op, payload)
+	_ = c.conn.SetWriteDeadline(time.Time{})
+	return err
 }
 
 func (c *wsConn) Close(code int, reason string) error {
@@ -114,12 +123,17 @@ func (c *wsConn) Close(code int, reason string) error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		code = SanitizeCloseCode(code)
-		c.writeMu.Lock()
-		_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		body := ws.NewCloseFrameBody(ws.StatusCode(code), reason)
-		_ = wsutil.WriteClientMessage(c.conn, ws.OpClose, body)
-		err = c.conn.Close()
-		c.writeMu.Unlock()
+		// Interrupt any in-flight blocked write so writeMu can never deadlock Close().
+		_ = c.conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		if c.writeMu.TryLock() {
+			_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			body := ws.NewCloseFrameBody(ws.StatusCode(code), reason)
+			_ = wsutil.WriteClientMessage(c.conn, ws.OpClose, body)
+			err = c.conn.Close()
+			c.writeMu.Unlock()
+		} else {
+			err = c.conn.Close()
+		}
 		close(c.done)
 	})
 	return err

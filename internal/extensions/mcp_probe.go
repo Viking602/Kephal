@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"kephal/internal/domain"
-	"kephal/internal/platform"
-	agent "kephal/internal/runtime"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
+	"kephal/internal/runtime/stdio"
 )
 
 type headerRoundTripper struct {
@@ -53,7 +53,8 @@ func ProbeMCP(parent context.Context, raw domain.MCPServerConfig) domain.MCPProb
 	start := time.Now()
 	client := mcp.NewClient(&mcp.Implementation{Name: "kephal-probe", Version: "0.1.0"}, nil)
 
-	var transport mcp.Transport
+	var session *mcp.ClientSession
+	var err error
 	switch cfg.Transport {
 	case domain.MCPTransportHTTP:
 		url := strings.TrimSpace(cfg.URL)
@@ -72,18 +73,19 @@ func ProbeMCP(parent context.Context, raw domain.MCPServerConfig) domain.MCPProb
 				bearer:  bearer,
 			},
 		}
-		transport = &mcp.StreamableClientTransport{
+		transport := &mcp.StreamableClientTransport{
 			Endpoint:             url,
 			HTTPClient:           httpClient,
 			MaxRetries:           1,
 			DisableStandaloneSSE: true,
 		}
+		session, err = client.Connect(ctx, transport, nil)
 	default:
 		cmdName := strings.TrimSpace(cfg.Command)
 		if cmdName == "" {
 			return domain.MCPProbeResult{Error: "Stdio MCP command is required"}
 		}
-		cmd := exec.CommandContext(ctx, cmdName, cfg.Args...)
+		cmd := exec.Command(cmdName, cfg.Args...)
 		if cwd := strings.TrimSpace(cfg.Cwd); cwd != "" {
 			cmd.Dir = cwd
 		}
@@ -94,14 +96,9 @@ func ProbeMCP(parent context.Context, raw domain.MCPServerConfig) domain.MCPProb
 			}
 			cmd.Env = agent.BuildEnv(os.Environ(), nil, extra)
 		}
-		platform.Hide(cmd)
-		transport = &mcp.CommandTransport{
-			Command:           cmd,
-			TerminateDuration: 2 * time.Second,
-		}
+		session, err = stdio.ConnectMCP(ctx, client, cmd)
 	}
 
-	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
 		return domain.MCPProbeResult{
 			LatencyMs: time.Since(start).Milliseconds(),

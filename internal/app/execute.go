@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -115,8 +116,11 @@ type streamSink struct {
 	onQuota          func(agent.QuotaInfo)
 	onProgress       func(agent.Update)
 	mu               sync.Mutex
+	flushOnce        sync.Once
+	flushGate        chan struct{}
 	batch            []store.Update
 	err              error
+	lastFlushErr     error
 	boundSessionID   string
 	madeProgress     bool
 	hadActionOrReply bool
@@ -136,11 +140,15 @@ func (s *streamSink) Bound(id, model string) error {
 		s.boundSessionID = strings.TrimSpace(id)
 		s.mu.Unlock()
 	}
-	return s.db.Bind(s.ctx, s.r, id, model)
+	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+	defer cancel()
+	return s.db.Bind(ctx, s.r, id, model)
 }
 
 func (s *streamSink) Started(id string) error {
-	return s.db.Started(s.ctx, s.r, id, s.source)
+	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+	defer cancel()
+	return s.db.Started(ctx, s.r, id, s.source)
 }
 
 func (s *streamSink) setAttemptPrefix(prefix string) {
@@ -188,7 +196,11 @@ func (s *streamSink) pushUpdate(u agent.Update) error {
 		u.Text = agy.TimelineWritePreview(u.Title, u.Text, store.MaxEntryText)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.err != nil {
+		err := s.err
+		s.mu.Unlock()
+		return err
+	}
 	u.Text = agent.SafeText(u.Text, store.MaxEntryText)
 	last := len(s.batch) - 1
 	if u.Append && last >= 0 && s.batch[last].Append && s.batch[last].ID == u.ID &&
@@ -197,23 +209,51 @@ func (s *streamSink) pushUpdate(u agent.Update) error {
 	} else {
 		s.batch = append(s.batch, store.Update(u))
 	}
-	if len(s.batch) >= 16 {
-		s.flushLocked()
+	flush := len(s.batch) >= 16
+	s.mu.Unlock()
+	if flush {
+		return s.flush()
 	}
-	return s.err
-}
-
-func (s *streamSink) flushLocked() {
-	if s.err == nil && len(s.batch) > 0 {
-		s.err = s.db.Updates(s.ctx, s.r, s.source, s.batch)
-		s.batch = s.batch[:0]
-	}
+	return nil
 }
 
 func (s *streamSink) flush() error {
+	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+	defer cancel()
+	s.flushOnce.Do(func() { s.flushGate = make(chan struct{}, 1) })
+	select {
+	case s.flushGate <- struct{}{}:
+		defer func() { <-s.flushGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	s.mu.Lock()
+	if s.err != nil || len(s.batch) == 0 {
+		err := s.err
+		s.mu.Unlock()
+		return err
+	}
+	batch := s.batch
+	s.batch = nil
+	s.mu.Unlock()
+
+	err := s.db.Updates(ctx, s.r, s.source, batch)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.flushLocked()
+	s.lastFlushErr = err
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, domain.ErrConflict) || errors.Is(err, domain.ErrNotFound) || s.ctx.Err() != nil {
+		s.err = err
+		s.batch = nil
+		return err
+	}
+	// Keep entries in order when the database writer is busy.
+	s.batch = append(batch, s.batch...)
+	if len(s.batch) > 256 {
+		s.batch = slices.Clone(s.batch[len(s.batch)-256:])
+	}
 	return s.err
 }
 
@@ -221,7 +261,9 @@ func (s *streamSink) Approval(u agent.ApprovalRequest) error {
 	if err := s.flush(); err != nil {
 		return err
 	}
-	return s.db.OpenApproval(s.ctx, s.r, domain.Approval{
+	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+	defer cancel()
+	return s.db.OpenApproval(ctx, s.r, domain.Approval{
 		ID: u.ID, ThreadID: s.r.ThreadID, RunID: s.r.ID, InstanceID: s.r.InstanceID,
 		ItemID: u.ItemID, Method: u.Method, Summary: u.Summary, Digest: u.Digest, State: "pending",
 		Epoch: s.r.Epoch, ExpiresAt: u.ExpiresAt,
@@ -229,16 +271,26 @@ func (s *streamSink) Approval(u agent.ApprovalRequest) error {
 }
 
 func (s *streamSink) ApprovalResolved(id, state string) error {
-	return s.db.ResolveApproval(s.ctx, domain.Approval{ID: id}, state)
+	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+	defer cancel()
+	return s.db.ResolveApproval(ctx, domain.Approval{ID: id}, state)
 }
 
-func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, controls <-chan agent.Control) {
+func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, controls <-chan agent.Control, runState *activeRunState) {
 	// Runs have no artificial wall-clock timeout; they run until completion,
 	// explicit user cancellation, or application shutdown. Terminal journal
 	// writes use a separate context so shutdown can record what is known before
 	// closing the store.
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	setupCtx, cancelSetup := context.WithCancel(ctx)
+	defer cancelSetup()
+	if runState != nil {
+		runState.setCancelSetup(cancelSetup)
+	}
+	isRunCancelled := func() bool {
+		return (runState != nil && runState.cancelled.Load()) || ctx.Err() != nil || a.isStopping()
+	}
 	journal, closeJournal := context.WithCancel(context.Background())
 	defer closeJournal()
 	source := t.Runtime
@@ -250,6 +302,27 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 	var progressTracker *runProgressTracker
 	if trackQuotaProgress {
 		progressTracker = newRunProgressTracker()
+	}
+	var (
+		outcome   agent.Outcome
+		artifact  *domain.Artifact
+		follow    store.Followup
+		finalized bool
+	)
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("panic in run execution", "run", r.ID, "thread", t.ID, "panic", rec)
+			outcome = agent.Result(domain.Failed, fmt.Sprintf("Internal runtime error: %v", rec))
+			artifact = nil
+			follow = store.Followup{}
+		}
+		if !finalized {
+			a.finishRunResilient(journal, t, r, outcome, source, artifact, follow)
+		}
+	}()
+	if isRunCancelled() {
+		outcome = agent.Result(domain.Interrupted, "Run cancelled before dispatch.")
+		return
 	}
 	sink := &streamSink{
 		ctx:    journal,
@@ -291,9 +364,11 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			}
 		}
 	}()
-	var outcome agent.Outcome
-	var artifact *domain.Artifact
-	var follow store.Followup
+	stopFlush := sync.OnceFunc(func() {
+		close(stop)
+		<-drained
+	})
+	defer stopFlush()
 	if r.Kind == "browser" {
 		outcome, artifact = a.browser(ctx, t, r, sink, controls)
 	} else if r.Kind == "check" {
@@ -312,7 +387,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 				a.collab.BeginTurnRun(t.Worktree, t.ID, r.ID)
 				defer a.collab.AbortTurnRun(r.ID)
 			}
-			baseCtx, cancelBase := context.WithTimeout(ctx, 5*time.Second)
+			baseCtx, cancelBase := context.WithTimeout(setupCtx, 5*time.Second)
 			turnBase = workspace.CaptureTurnBaseline(baseCtx, t.Worktree)
 			cancelBase()
 		}
@@ -330,7 +405,9 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			if bridged, ok := a.prepareSessionInput(t, r); ok {
 				spec.Run.Input = bridged
 			}
-			spec.Run.Input = a.appendSharedWorkspaceContext(ctx, t, spec.Run.Input)
+			wsCtx, cancelWS := context.WithTimeout(setupCtx, 5*time.Second)
+			spec.Run.Input = a.appendSharedWorkspaceContext(wsCtx, t, spec.Run.Input)
+			cancelWS()
 		}
 		if r.Kind == "agent" {
 			var revoke func()
@@ -355,7 +432,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		runAttempt := func(attemptSpec agent.Spec) agent.Outcome {
 			out := adapter.Execute(ctx, attemptSpec, sink, controls)
 			if r.Kind == "agent" && out.State == domain.Failed && out.SessionNotFound &&
-				attemptSpec.Thread.ProviderID != "" && ctx.Err() == nil && !a.isStopping() {
+				attemptSpec.Thread.ProviderID != "" && !isRunCancelled() {
 				if sm, ok := adapter.(agent.SessionManager); ok {
 					sm.EvictThread(attemptSpec.Thread.ID)
 				}
@@ -413,7 +490,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 				_ = sink.flush()
 			}
 			for {
-				if ctx.Err() != nil || a.isStopping() {
+				if isRunCancelled() {
 					break
 				}
 				visibleRetry := agent.ShouldAutoRetry(outcome)
@@ -645,7 +722,7 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 				outcome.Detail = "Claude review: " + review.Verdict.Decision
 			}
 		} else if outcome.State == domain.Completed && (r.TaskID != "" || t.TaskID != "") {
-			captureCtx, cancelCapture := context.WithTimeout(ctx, 15*time.Second)
+			captureCtx, cancelCapture := context.WithTimeout(setupCtx, 15*time.Second)
 			snapshot, err := workspace.Capture(captureCtx, t)
 			cancelCapture()
 			if err == nil {
@@ -663,13 +740,18 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		a.subagents.cancelRun(r.ID, 2*time.Second)
 		a.subagents.unregisterRun(r.ID)
 	}
-	close(stop)
-	<-drained
+	stopFlush()
 	if (parent.Err() != nil || a.isStopping()) && outcome.State != domain.Completed && outcome.State != domain.Cancelled {
 		outcome = agent.Result(domain.Interrupted, "Stopped when the application closed.")
 		follow = store.Followup{}
 	}
-	if err := sink.flush(); err != nil && outcome.State != domain.Interrupted {
+	err := sink.flush()
+	sink.mu.Lock()
+	if err == nil && len(sink.batch) > 0 {
+		err = sink.lastFlushErr
+	}
+	sink.mu.Unlock()
+	if err != nil && outcome.State != domain.Interrupted {
 		outcome = agent.Result(domain.Failed, "Could not persist the runtime stream: "+err.Error())
 		follow = store.Followup{}
 	}
@@ -677,9 +759,8 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		outcome.State != domain.Interrupted && outcome.State != domain.NeedsReconcile {
 		outcome = agent.Result(domain.Failed, "The provider did not report a known terminal state.")
 	}
-	if err := a.db.Finish(journal, r, outcome.State, source, outcome.Detail, artifact, follow); err != nil {
-		slog.Error("persist terminal state", "run", r.ID, "error", err)
-	}
+	a.finishRunResilient(journal, t, r, outcome, source, artifact, follow)
+	finalized = true
 	if trackQuotaProgress {
 		if outcome.State == domain.Failed && agent.IsAuthOrVerificationError(outcome.Detail) {
 			a.onTaskAuthFailure(source)
@@ -687,6 +768,44 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			a.onTaskFinished(source, outcome.State)
 		}
 	}
+}
+
+func (a *App) finishRunResilient(ctx context.Context, t domain.Thread, r domain.Run, outcome agent.Outcome, source string, artifact *domain.Artifact, follow store.Followup) {
+	if outcome.State != domain.Completed && outcome.State != domain.Failed && outcome.State != domain.Cancelled &&
+		outcome.State != domain.Interrupted && outcome.State != domain.NeedsReconcile {
+		outcome = agent.Result(domain.Failed, "The provider did not report a known terminal state.")
+	}
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt*75) * time.Millisecond)
+		}
+		fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = a.db.Finish(fCtx, r, outcome.State, source, outcome.Detail, artifact, follow)
+		cancel()
+		if err == nil {
+			return
+		}
+		if errors.Is(err, domain.ErrConflict) || errors.Is(err, domain.ErrNotFound) {
+			// A side effect inside Finish can also return a conflict. Check the
+			// committed state before assuming the lease is already gone.
+			readCtx, stop := context.WithTimeout(ctx, time.Second)
+			current, readErr := a.db.RunContext(readCtx, r.ID)
+			stop()
+			if errors.Is(readErr, domain.ErrNotFound) || (readErr == nil && (current.InstanceID != r.InstanceID || current.Epoch != r.Epoch)) {
+				return
+			}
+			if readErr == nil {
+				switch current.State {
+				case domain.Completed, domain.Failed, domain.Interrupted, domain.Cancelled, domain.NeedsReconcile:
+					return
+				}
+			}
+			break
+		}
+	}
+	slog.Error("persist terminal state failed after retries; forcing lease cleanup", "run", r.ID, "thread", t.ID, "error", err)
+	a.forceAbortRun(r, outcome.Detail)
 }
 
 func compactRetryReason(detail string) string {
@@ -714,7 +833,11 @@ func waitAutoRetryDelay(ctx context.Context, delay time.Duration, controls <-cha
 	if controls != nil {
 		for {
 			select {
-			case c := <-controls:
+			case c, ok := <-controls:
+				if !ok {
+					controls = nil
+					goto waitTimer
+				}
 				if c.Kind == "cancel" {
 					return true
 				}
@@ -738,7 +861,11 @@ waitTimer:
 			return false
 		case <-ctx.Done():
 			return false
-		case c := <-controls:
+		case c, ok := <-controls:
+			if !ok {
+				controls = nil
+				continue
+			}
 			if c.Kind == "cancel" {
 				return true
 			}

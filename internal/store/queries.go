@@ -15,7 +15,7 @@ import (
 )
 
 func (s *Store) Events(ctx context.Context, after int64) ([]domain.Event, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT seq,event_id,kind,source,thread_id,run_id,epoch,at,schema_version
+	rows, err := s.rdb.QueryContext(ctx, `SELECT seq,event_id,kind,source,thread_id,run_id,epoch,at,schema_version
 		FROM events WHERE seq>? ORDER BY seq LIMIT 256`, after)
 	if err != nil {
 		return nil, err
@@ -315,11 +315,11 @@ func (s *Store) timelineWithOptions(q reader, thread string, before int64, opts 
 }
 
 func (s *Store) History(thread string, before int64) ([]domain.Entry, bool, error) {
-	return s.timeline(s.db, thread, before)
+	return s.timeline(s.rdb, thread, before)
 }
 
 func (s *Store) HistoryWithOptions(thread string, before int64, opts TimelineOptions) ([]domain.Entry, bool, error) {
-	return s.timelineWithOptions(s.db, thread, before, opts)
+	return s.timelineWithOptions(s.rdb, thread, before, opts)
 }
 
 func (s *Store) TimelineEntry(thread, entryID string) (domain.Entry, error) {
@@ -328,9 +328,9 @@ func (s *Store) TimelineEntry(thread, entryID string) (domain.Entry, error) {
 		err error
 	)
 	if thread != "" {
-		e, err = one[domain.Entry](s.db, "SELECT data FROM timeline WHERE thread_id=? AND id=?", thread, entryID)
+		e, err = one[domain.Entry](s.rdb, "SELECT data FROM timeline WHERE thread_id=? AND id=?", thread, entryID)
 	} else {
-		e, err = one[domain.Entry](s.db, "SELECT data FROM timeline WHERE id=?", entryID)
+		e, err = one[domain.Entry](s.rdb, "SELECT data FROM timeline WHERE id=?", entryID)
 	}
 	if err == nil {
 		return hydrateEntry(e), nil
@@ -338,26 +338,26 @@ func (s *Store) TimelineEntry(thread, entryID string) (domain.Entry, error) {
 	if !errors.Is(err, domain.ErrNotFound) {
 		return domain.Entry{}, err
 	}
-	if e, cerr := lookupEntryInChunksTx(s.db, thread, entryID); cerr == nil {
+	if e, cerr := lookupEntryInChunksTx(s.rdb, thread, entryID); cerr == nil {
 		return hydrateEntry(e), nil
 	} else if !errors.Is(cerr, domain.ErrNotFound) {
 		return domain.Entry{}, cerr
 	}
-	if thread != "" && s.isThreadArchived(s.db, thread) {
+	if thread != "" && s.isThreadArchived(s.rdb, thread) {
 		return s.archiveTimelineEntry(thread, entryID)
 	}
 	return domain.Entry{}, domain.ErrNotFound
 }
 
 func (s *Store) ThreadTimeline(thread string) ([]domain.Entry, error) {
-	if s.isThreadArchived(s.db, thread) {
+	if s.isThreadArchived(s.rdb, thread) {
 		return s.archiveAllEntries(thread)
 	}
-	hotRows, err := many[domain.Entry](s.db, "SELECT data FROM timeline WHERE thread_id=? ORDER BY seq", thread)
+	hotRows, err := many[domain.Entry](s.rdb, "SELECT data FROM timeline WHERE thread_id=? ORDER BY seq", thread)
 	if err != nil {
 		return nil, err
 	}
-	chunkRows, err := loadAllThreadChunks(s.db, thread)
+	chunkRows, err := loadAllThreadChunks(s.rdb, thread)
 	if err != nil {
 		return nil, err
 	}
@@ -373,7 +373,12 @@ func backfillRunTimings(q reader, runs []domain.Run) {
 		if !needStart && !needEnd {
 			continue
 		}
-		rows, err := q.Query(`SELECT kind, at FROM events WHERE run_id=? AND kind IN ('RunDispatching','RunFinished') ORDER BY seq`, r.ID)
+		if r.State == domain.Cancelled && needStart && needEnd && !r.CreatedAt.IsZero() {
+			r.StartedAt = r.CreatedAt
+			r.FinishedAt = r.CreatedAt
+			continue
+		}
+		rows, err := q.Query(`SELECT kind, at FROM events WHERE run_id=? AND kind IN ('RunDispatching','RunFinished','RunCancelled') ORDER BY seq`, r.ID)
 		if err != nil {
 			continue
 		}
@@ -388,13 +393,16 @@ func backfillRunTimings(q reader, runs []domain.Run) {
 			}
 			if kind == "RunDispatching" && r.StartedAt.IsZero() {
 				r.StartedAt = ts
-			} else if kind == "RunFinished" && isTerminal && r.FinishedAt.IsZero() {
+			} else if (kind == "RunFinished" || kind == "RunCancelled") && isTerminal && r.FinishedAt.IsZero() {
 				r.FinishedAt = ts
 			}
 		}
 		_ = rows.Close()
 		if r.StartedAt.IsZero() && !r.CreatedAt.IsZero() {
 			r.StartedAt = r.CreatedAt
+		}
+		if isTerminal && r.FinishedAt.IsZero() && !r.StartedAt.IsZero() {
+			r.FinishedAt = r.StartedAt
 		}
 	}
 }
@@ -409,12 +417,12 @@ func (s *Store) SnapshotWithExtras(ctx context.Context, thread string, extraThre
 
 func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThreads []string, opts TimelineOptions) (domain.Snapshot, error) {
 	var out domain.Snapshot
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return out, err
 	}
 	defer tx.Rollback()
-	if err := tx.QueryRow("SELECT COALESCE(MAX(seq),0) FROM events").Scan(&out.CutoffSeq); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq),0) FROM events").Scan(&out.CutoffSeq); err != nil {
 		return out, err
 	}
 	out.Projects, err = many[domain.Project](tx, "SELECT data FROM projects ORDER BY path")
@@ -425,6 +433,12 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 		json_remove(CAST(data AS TEXT),'$.Draft') END FROM threads ORDER BY ordinal DESC`, thread)
 	if err != nil {
 		return out, err
+	}
+	archivedSet := make(map[string]bool)
+	for _, th := range out.Threads {
+		if th.StorageTier == domain.StorageTierArchived {
+			archivedSet[th.ID] = true
+		}
 	}
 	// Navigation never needs finished input bodies, while queued runs keep
 	// their Input so the UI can render and edit the pending message queue.
@@ -439,11 +453,15 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 		return out, err
 	}
 	backfillRunTimings(tx, out.Runs)
-	foreground, err := s.snapshotTimeline(tx, thread, out.CutoffSeq, opts)
-	if err != nil {
-		return out, err
+	if thread != "" && !archivedSet[thread] {
+		foreground, err := s.snapshotTimeline(tx, thread, out.CutoffSeq, opts)
+		if err != nil {
+			return out, err
+		}
+		out.Timeline, out.HasOlder, out.TimelineDelta = foreground.Entries, foreground.HasOlder, foreground.Delta
+	} else if thread == "" {
+		out.Timeline = []domain.Entry{}
 	}
-	out.Timeline, out.HasOlder, out.TimelineDelta = foreground.Entries, foreground.HasOlder, foreground.Delta
 	// Include active background timelines on initial load, and only changed ones on subsequent refreshes.
 	const maxExtraTimelines = 16
 	extraSet := make(map[string]struct{}, len(extraThreads)+4)
@@ -477,11 +495,16 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 	for _, tid := range extraThreads {
 		addExtra(tid)
 	}
+	extraOpts := opts
+	extraOpts.AfterSeq = 0
+	var archivedExtras []string
 	if len(extraOrder) > 0 {
-		extraOpts := opts
-		extraOpts.AfterSeq = 0
 		out.ExtraTimelines = make(map[string]domain.ThreadTimeline, len(extraOrder))
 		for _, tid := range extraOrder {
+			if archivedSet[tid] {
+				archivedExtras = append(archivedExtras, tid)
+				continue
+			}
 			tl, terr := s.snapshotTimeline(tx, tid, out.CutoffSeq, extraOpts)
 			if terr != nil {
 				return out, terr
@@ -501,7 +524,26 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 	if err != nil {
 		return out, err
 	}
-	return out, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return out, err
+	}
+	// Read seekable .karc archives outside the SQLite read transaction so disk/zstd I/O
+	// never holds a database connection.
+	if thread != "" && archivedSet[thread] {
+		entries, older, aerr := s.archiveTimelineWithOptions(thread, 0, opts)
+		if aerr != nil {
+			return out, aerr
+		}
+		out.Timeline, out.HasOlder, out.TimelineDelta = entries, older, false
+	}
+	for _, tid := range archivedExtras {
+		entries, older, aerr := s.archiveTimelineWithOptions(tid, 0, extraOpts)
+		if aerr != nil {
+			return out, aerr
+		}
+		out.ExtraTimelines[tid] = domain.ThreadTimeline{Entries: entries, HasOlder: older}
+	}
+	return out, nil
 }
 
 func (s *Store) snapshotTimeline(tx *sql.Tx, thread string, cutoff int64, opts TimelineOptions) (domain.ThreadTimeline, error) {
@@ -559,17 +601,21 @@ func changedTimelineThreads(tx *sql.Tx, selected string, after int64, limit int)
 }
 
 func (s *Store) Project(id string) (domain.Project, error) {
-	return one[domain.Project](s.db, "SELECT data FROM projects WHERE id=?", id)
+	return one[domain.Project](s.rdb, "SELECT data FROM projects WHERE id=?", id)
 }
 
 func (s *Store) Thread(id string) (domain.Thread, error) {
-	return one[domain.Thread](s.db, "SELECT data FROM threads WHERE id=?", id)
+	return one[domain.Thread](s.rdb, "SELECT data FROM threads WHERE id=?", id)
 }
 
 func (s *Store) Run(id string) (domain.Run, error) {
-	return one[domain.Run](s.db, "SELECT data FROM runs WHERE id=?", id)
+	return s.RunContext(context.Background(), id)
+}
+
+func (s *Store) RunContext(ctx context.Context, id string) (domain.Run, error) {
+	return scanOne[domain.Run](s.rdb.QueryRowContext(ctx, "SELECT data FROM runs WHERE id=?", id))
 }
 
 func (s *Store) Artifact(id string) (domain.Artifact, error) {
-	return one[domain.Artifact](s.db, "SELECT data FROM artifacts WHERE id=?", id)
+	return one[domain.Artifact](s.rdb, "SELECT data FROM artifacts WHERE id=?", id)
 }

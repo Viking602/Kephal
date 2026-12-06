@@ -13,6 +13,8 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"kephal/internal/runtime/stdio"
 )
 
 // DriverToolSchema caches the advertised JSON Schema properties of one driver MCP tool.
@@ -49,18 +51,29 @@ type driverSession struct {
 	sessionKey      string
 	driverSessionID string
 	binaryPath      string
-	client          *mcp.Client
 	conn            *mcp.ClientSession
 	schemas         map[string]DriverToolSchema
 	cursorReady     bool
 	goalSet         bool
-	mu              sync.Mutex
+	gate            chan struct{}
+	life            context.Context
+	cancel          context.CancelFunc
+	closeOnce       sync.Once
+}
+
+type driverStart struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	sess   *driverSession
+	err    error
 }
 
 // DriverPool manages one long-lived `cua-driver mcp` child process per Kephal thread.
 type DriverPool struct {
 	mu           sync.Mutex
 	sessions     map[string]*driverSession
+	starting     map[string]*driverStart
+	closed       bool
 	goals        map[string]string
 	resolveBinFn func() string
 	gen          uint64
@@ -70,6 +83,7 @@ type DriverPool struct {
 func NewDriverPool(resolveBinFn func() string) *DriverPool {
 	return &DriverPool{
 		sessions:     make(map[string]*driverSession),
+		starting:     make(map[string]*driverStart),
 		goals:        make(map[string]string),
 		resolveBinFn: resolveBinFn,
 	}
@@ -113,8 +127,6 @@ func (p *DriverPool) EnsureSchemas(ctx context.Context, sessionKey string) (map[
 	if err != nil {
 		return nil, err
 	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
 	out := make(map[string]DriverToolSchema, len(sess.schemas))
 	for k, v := range sess.schemas {
 		out[k] = v
@@ -172,7 +184,12 @@ func (p *DriverPool) CloseSession(sessionKey string) {
 	sess := p.sessions[sessionKey]
 	delete(p.sessions, sessionKey)
 	delete(p.goals, sessionKey)
+	starting := p.starting[sessionKey]
+	delete(p.starting, sessionKey)
 	p.mu.Unlock()
+	if starting != nil {
+		starting.cancel()
+	}
 	if sess != nil {
 		closeDriverSession(sess)
 	}
@@ -186,11 +203,24 @@ func (p *DriverPool) CloseAll() {
 		all = append(all, s)
 		delete(p.sessions, k)
 	}
+	for k, starting := range p.starting {
+		starting.cancel()
+		delete(p.starting, k)
+	}
 	clear(p.goals)
 	p.mu.Unlock()
+	var wg sync.WaitGroup
 	for _, s := range all {
-		closeDriverSession(s)
+		wg.Go(func() { closeDriverSession(s) })
 	}
+	wg.Wait()
+}
+
+func (p *DriverPool) shutdown() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.CloseAll()
 }
 
 func (p *DriverPool) evictSession(sessionKey string, target *driverSession) {
@@ -209,9 +239,22 @@ func (p *DriverPool) getOrStart(ctx context.Context, sessionKey, sessionGoal str
 	}
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, errors.New("cua-driver pool is closed")
+	}
 	if existing := p.sessions[sessionKey]; existing != nil && existing.binaryPath == bin {
 		p.mu.Unlock()
 		return existing, nil
+	}
+	if start := p.starting[sessionKey]; start != nil {
+		p.mu.Unlock()
+		select {
+		case <-start.done:
+			return start.sess, start.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	old := p.sessions[sessionKey]
 	delete(p.sessions, sessionKey)
@@ -223,27 +266,33 @@ func (p *DriverPool) getOrStart(ctx context.Context, sessionKey, sessionGoal str
 	} else if p.goals[sessionKey] == "" {
 		p.goals[sessionKey] = effectiveGoal
 	}
+	startCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	start := &driverStart{done: make(chan struct{}), cancel: cancel}
+	p.starting[sessionKey] = start
 	p.mu.Unlock()
 
-	if old != nil {
-		closeDriverSession(old)
-	}
-
+	closeDriverSession(old)
 	driverSessID := formatDriverSessionID(effectiveGoal, sessionKey, gen)
-	sess, err := startDriverSession(ctx, sessionKey, driverSessID, bin)
-	if err != nil {
-		return nil, err
-	}
+	sess, err := startDriverSession(startCtx, sessionKey, driverSessID, bin)
 
 	p.mu.Lock()
-	// Check race: another goroutine might have started one concurrently.
-	if race := p.sessions[sessionKey]; race != nil {
-		p.mu.Unlock()
-		closeDriverSession(sess)
-		return race, nil
+	if p.starting[sessionKey] == start {
+		delete(p.starting, sessionKey)
+	} else if err == nil {
+		err = context.Canceled
 	}
-	p.sessions[sessionKey] = sess
+	if err == nil {
+		p.sessions[sessionKey] = sess
+		start.sess = sess
+	}
+	start.err = err
+	close(start.done)
 	p.mu.Unlock()
+	if err != nil {
+		closeDriverSession(sess)
+		return nil, err
+	}
 	return sess, nil
 }
 
@@ -269,9 +318,8 @@ func startDriverSession(ctx context.Context, sessionKey, driverSessionID, bin st
 func connectDriverMCP(ctx context.Context, sessionKey, driverSessionID, bin string, mcpArgs ...string) (*driverSession, error) {
 	cmd := exec.Command(bin, mcpArgs...)
 	hideCmdWindow(cmd)
-	transport := &mcp.CommandTransport{Command: cmd}
 	client := mcp.NewClient(&mcp.Implementation{Name: "kephal-cua-host", Version: "0.1.0"}, nil)
-	conn, err := client.Connect(ctx, transport, nil)
+	conn, err := stdio.ConnectMCP(ctx, client, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("failed to start cua-driver %s: %w", strings.Join(mcpArgs, " "), err)
 	}
@@ -287,11 +335,14 @@ func connectDriverMCP(ctx context.Context, sessionKey, driverSessionID, bin stri
 		schemas[t.Name] = parseDriverToolSchema(t)
 	}
 
+	life, cancel := context.WithCancel(context.Background())
 	return &driverSession{
+		life:            life,
+		cancel:          cancel,
+		gate:            make(chan struct{}, 1),
 		sessionKey:      sessionKey,
 		driverSessionID: driverSessionID,
 		binaryPath:      bin,
-		client:          client,
 		conn:            conn,
 		schemas:         schemas,
 	}, nil
@@ -336,31 +387,33 @@ func InjectDriverSessionArgs(toolName string, args map[string]any, driverSession
 }
 
 func (p *DriverPool) invokeOnSession(ctx context.Context, sess *driverSession, sessionGoal, toolName string, args map[string]any) (map[string]any, error) {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-
-	if !sess.cursorReady {
+	timeout := 45 * time.Second
+	switch toolName {
+	case "get_screen_size", "get_cursor_position", "get_agent_cursor_state", "move_cursor":
+		timeout = 10 * time.Second
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	stop := context.AfterFunc(sess.life, cancel)
+	defer stop()
+	select {
+	case sess.gate <- struct{}{}:
+		defer func() { <-sess.gate }()
+	case <-callCtx.Done():
+		return nil, callCtx.Err()
+	}
+	if sess.life.Err() != nil {
+		return nil, errors.New("cua-driver session is closed")
+	}
+	if err := callCtx.Err(); err != nil {
+		return nil, err
+	}
+	if !sess.cursorReady || (sessionGoal != "" && !sess.goalSet) {
 		sess.cursorReady = true
-		p.setupAgentCursorLocked(ctx, sess, sessionGoal)
-	} else if sessionGoal != "" && !sess.goalSet {
-		sess.goalSet = true
-		p.setupAgentCursorLocked(ctx, sess, sessionGoal)
+		p.setupAgentCursor(callCtx, sess, sessionGoal)
 	}
 
 	callArgs := InjectDriverSessionArgs(toolName, args, sess.driverSessionID, sess.schemas)
-
-	callCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		timeout := 45 * time.Second
-		switch toolName {
-		case "get_screen_size", "get_cursor_position", "get_agent_cursor_state", "move_cursor":
-			timeout = 10 * time.Second
-		}
-		callCtx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-
 	res, err := sess.conn.CallTool(callCtx, &mcp.CallToolParams{
 		Name:      toolName,
 		Arguments: callArgs,
@@ -371,7 +424,7 @@ func (p *DriverPool) invokeOnSession(ctx context.Context, sess *driverSession, s
 	return decodeDriverCallResult(res), nil
 }
 
-func (p *DriverPool) setupAgentCursorLocked(ctx context.Context, sess *driverSession, sessionGoal string) {
+func (p *DriverPool) setupAgentCursor(ctx context.Context, sess *driverSession, sessionGoal string) {
 	label := "Kephal"
 	if g := sanitizeGoalLabel(sessionGoal); g != "" {
 		label = g
@@ -424,20 +477,26 @@ func (p *DriverPool) setupAgentCursorLocked(ctx context.Context, sess *driverSes
 }
 
 func closeDriverSession(sess *driverSession) {
-	if sess == nil || sess.conn == nil {
+	if sess == nil {
 		return
 	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if _, ok := sess.schemas["end_session"]; ok && sess.driverSessionID != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = sess.conn.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "end_session",
-			Arguments: map[string]any{"session": sess.driverSessionID},
-		})
-		cancel()
-	}
-	_ = sess.conn.Close()
+	sess.closeOnce.Do(func() {
+		sess.cancel()
+		select {
+		case sess.gate <- struct{}{}:
+			defer func() { <-sess.gate }()
+			if _, ok := sess.schemas["end_session"]; ok && sess.driverSessionID != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = sess.conn.CallTool(ctx, &mcp.CallToolParams{
+					Name:      "end_session",
+					Arguments: map[string]any{"session": sess.driverSessionID},
+				})
+				cancel()
+			}
+		default:
+		}
+		_ = sess.conn.Close()
+	})
 }
 
 func parseDriverToolSchema(t *mcp.Tool) DriverToolSchema {

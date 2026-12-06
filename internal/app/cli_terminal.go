@@ -47,6 +47,8 @@ type cliExternalTab struct {
 type cliTerminals struct {
 	mu           sync.Mutex
 	nextSeq      int
+	starting     int
+	closed       bool
 	lastSpawnID  string
 	activeID     string
 	builtin      map[string]*cliPTYTab
@@ -336,24 +338,30 @@ func (a *App) spawnCLITab(ctx context.Context, p tern.SpawnParams) (tern.AgentTa
 		}
 		return tab, err
 	case domain.CLITermHostBuiltin:
-		return a.spawnBuiltinCLITab(p, cfg, extraProcessEnv)
+		return a.spawnBuiltinCLITab(ctx, p, cfg, extraProcessEnv)
 	default:
 		return a.spawnExternalCLITab(p, cfg, extraProcessEnv)
 	}
 }
 
-func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfig, extraEnv []string) (tern.AgentTab, error) {
+func (a *App) spawnBuiltinCLITab(ctx context.Context, p tern.SpawnParams, cfg domain.CLITerminalConfig, extraEnv []string) (tern.AgentTab, error) {
 	ct := a.cliTerms
 	if ct == nil {
 		return tern.AgentTab{}, fmt.Errorf("%w: CLI terminal manager unavailable", domain.ErrInvalid)
 	}
 	ct.mu.Lock()
-	defer ct.mu.Unlock()
-	if len(ct.builtin) >= maxCLIBuiltinTabs {
+	if ct.closed {
+		ct.mu.Unlock()
+		return tern.AgentTab{}, domain.ErrConflict
+	}
+	if len(ct.builtin)+ct.starting >= maxCLIBuiltinTabs {
+		ct.mu.Unlock()
 		return tern.AgentTab{}, fmt.Errorf("%w: too many open CLI tabs (max %d); close one first", domain.ErrConflict, maxCLIBuiltinTabs)
 	}
 	ct.nextSeq++
+	ct.starting++
 	seq := ct.nextSeq
+	ct.mu.Unlock()
 
 	cmd := p.Command
 	if len(cmd) == 0 {
@@ -363,6 +371,9 @@ func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfi
 	term, err := terminal.Start(terminal.Options{Command: cmd, Dir: p.Cwd, Env: extraEnv, Colors: p.Colors},
 		terminal.Options{Command: tern.BuildPlainShellCommand(cfg), Dir: p.Cwd, Colors: p.Colors})
 	if err != nil {
+		ct.mu.Lock()
+		ct.starting--
+		ct.mu.Unlock()
 		return tern.AgentTab{}, fmt.Errorf("start built-in CLI terminal (%s): %w", sh.Label, err)
 	}
 
@@ -390,6 +401,16 @@ func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfi
 		Focused:     true,
 	}
 
+	ct.mu.Lock()
+	ct.starting--
+	if ct.closed || ctx.Err() != nil {
+		ct.mu.Unlock()
+		_ = term.Close()
+		if err := ctx.Err(); err != nil {
+			return tern.AgentTab{}, err
+		}
+		return tern.AgentTab{}, domain.ErrConflict
+	}
 	ct.builtin[blockID] = &cliPTYTab{
 		terminalSession: terminalSession{term: term},
 		meta:            meta,
@@ -399,6 +420,7 @@ func (a *App) spawnBuiltinCLITab(p tern.SpawnParams, cfg domain.CLITerminalConfi
 	}
 	ct.lastSpawnID = blockID
 	ct.activeID = blockID
+	ct.mu.Unlock()
 	return meta, nil
 }
 
@@ -721,6 +743,7 @@ func (ct *cliTerminals) closeAll() {
 		return
 	}
 	ct.mu.Lock()
+	ct.closed = true
 	list := make([]*cliPTYTab, 0, len(ct.builtin))
 	for _, s := range ct.builtin {
 		list = append(list, s)

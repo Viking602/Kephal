@@ -65,6 +65,7 @@ type acpTurn struct {
 	tools                map[string]*acpTool
 	toolOrder            []string
 	planToolIDs          map[string]bool
+	subagents            *acpSubagentTracker
 	pending              map[string]acpPending
 	cancelling           bool
 	sawUpdate            bool
@@ -76,6 +77,10 @@ type acpTurn struct {
 }
 
 func newACPTurn(conn *acpConn, spec agent.Spec, sink agent.Sink) *acpTurn {
+	sid := ""
+	if conn != nil {
+		sid = conn.sessionID
+	}
 	return &acpTurn{
 		conn:        conn,
 		spec:        spec,
@@ -83,6 +88,7 @@ func newACPTurn(conn *acpConn, spec agent.Spec, sink agent.Sink) *acpTurn {
 		speed:       agent.NewSpeedTracker(time.Now(), ""),
 		tools:       make(map[string]*acpTool, 8),
 		planToolIDs: make(map[string]bool, 4),
+		subagents:   newACPSubagentTracker(sid, spec),
 		pending:     make(map[string]acpPending, 2),
 	}
 }
@@ -291,7 +297,7 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 	var completedPrompt promptResult
 
 	startPrompt := func(steerID string, blocks []map[string]any) error {
-		await, err := t.conn.sendRequest("session/prompt", map[string]any{"sessionId": sid, "prompt": blocks})
+		await, err := t.conn.sendRequest(ctx, "session/prompt", map[string]any{"sessionId": sid, "prompt": blocks})
 		if err != nil {
 			return err
 		}
@@ -339,25 +345,17 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 	}
 
 	drainEvents := func() {
-		for drained := false; !drained; {
-			select {
-			case m, ok := <-events:
-				if !ok {
-					drained = true
-					break
-				}
-				t.handle(m)
-			default:
-				drained = true
-			}
+		for _, m := range events.drain() {
+			t.handle(m)
 		}
 	}
 
+	t.subagents.seedExisting(sid)
 	if err := startPrompt("", t.promptBlocks()); err != nil {
 		return t.finish(promptResult{err: err})
 	}
 
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	var stopAfter <-chan time.Time
 	for {
@@ -366,7 +364,11 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 			t.conn.kill()
 			t.end("interrupted")
 			return agent.StoppedOutcome(ctx), false
-		case c := <-controls:
+		case c, ok := <-controls:
+			if !ok {
+				controls = nil
+				continue
+			}
 			switch c.Kind {
 			case "cancel":
 				if !t.cancelling {
@@ -397,14 +399,19 @@ func (t *acpTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 			return agent.Result(domain.Interrupted, "AGY did not stop after interruption; the ACP server was terminated."), false
 		case now := <-ticker.C:
 			t.expire(now)
-		case m, ok := <-events:
-			if !ok {
+			t.syncBackgroundSubagents()
+		case <-events.ready:
+			m, hasMsg, closed := events.next()
+			if closed {
 				declinePendingSteers()
 				t.end("failed")
 				if t.cancelling {
 					return agent.Result(domain.Interrupted, "AGY confirmed interruption."), false
 				}
 				return agent.Result(domain.Failed, t.conn.exitError("session/prompt").Error()), false
+			}
+			if !hasMsg {
+				continue
 			}
 			t.handle(m)
 		case res := <-results:
@@ -713,6 +720,13 @@ func (t *acpTurn) update(raw json.RawMessage) {
 			if u.Size > 0 {
 				t.ctxSize = u.Size
 			}
+			// AGY emits usage_update with used > 0 at the end of each planner response
+			// (including right before pausing to wait for background subagents or tasks).
+			// Closing the open streaming entry lets waiting prose settle cleanly instead
+			// of staying inProgress and suppressing the UI's bottom live status bar.
+			if u.Used > 0 && t.openID != "" && t.heldWarningRaw == "" {
+				t.finishOpen("completed")
+			}
 			if t.ctxUsed > 0 || t.ctxSize > 0 {
 				now := time.Now()
 				ctxWin := t.ctxSize
@@ -933,28 +947,80 @@ func (t *acpTurn) finishOpen(status string) {
 }
 
 // end finalizes the streaming text entry and closes tool calls AGY never reported as
-// finished (for example a command it moved to the background), so no step keeps spinning
-// after the turn.
+// finished (for example a command or subagent it moved to the background), so no step
+// keeps spinning after the turn.
 func (t *acpTurn) end(status string) {
+	t.syncBackgroundSubagents()
 	toolStatus := status
 	if status == "interrupted" {
 		toolStatus = "cancelled"
 	}
+	finalStatus := acpToolStatus(toolStatus)
 	for _, id := range t.toolOrder {
 		if t.planToolIDs[id] {
 			continue
 		}
 		st := t.tools[id]
-		if st == nil || acpToolStatus(st.status) != "inProgress" {
+		if st == nil || t.effectiveToolStatus(id, st) != "inProgress" {
 			continue
 		}
 		st.status = toolStatus
+		if t.subagents != nil && t.subagents.lookup(id) != nil {
+			t.subagents.markTerminal(id, finalStatus, "")
+		}
 		_ = t.sink.Update(agent.Update{
 			ID: id, Kind: "tool", Title: firstNonEmpty(st.name, st.title, st.kind, "tool"),
-			Text: st.text(), Status: acpToolStatus(st.status), ExitCode: st.exitCode,
+			Text: t.toolText(id, st), Status: finalStatus, ExitCode: st.exitCode,
 		})
 	}
 	t.finishOpen(status)
+}
+
+func (t *acpTurn) effectiveToolStatus(id string, st *acpTool) string {
+	if t.subagents != nil {
+		if sub := t.subagents.lookup(id); sub != nil {
+			return sub.status
+		}
+	}
+	status := acpToolStatus(st.status)
+	if status == "completed" && st.exitCode != nil && *st.exitCode != 0 {
+		return "failed"
+	}
+	return status
+}
+
+func (t *acpTurn) toolText(id string, st *acpTool) string {
+	if t.subagents != nil && t.subagents.lookup(id) != nil {
+		return t.subagents.renderText(id, st)
+	}
+	return st.text()
+}
+
+func (t *acpTurn) emitTrackedSubagents(ids []string, skipID string) {
+	for _, id := range ids {
+		if id == "" || id == skipID {
+			continue
+		}
+		st := t.tools[id]
+		if st == nil {
+			continue
+		}
+		_ = t.sink.Update(agent.Update{
+			ID:       id,
+			Kind:     "tool",
+			Title:    firstNonEmpty(st.name, st.title, st.kind, "invoke_subagent"),
+			Text:     t.toolText(id, st),
+			Status:   t.effectiveToolStatus(id, st),
+			ExitCode: st.exitCode,
+		})
+	}
+}
+
+func (t *acpTurn) syncBackgroundSubagents() {
+	if t.subagents == nil || !t.subagents.hasTracked() {
+		return
+	}
+	t.emitTrackedSubagents(t.subagents.sync(), "")
 }
 
 type acpToolUpdate struct {
@@ -977,6 +1043,7 @@ func (t *acpTurn) tool(raw json.RawMessage) *acpTool {
 	}
 	id := strings.Clone(strings.TrimSpace(u.ID))
 	st := t.tools[id]
+	existing := st != nil
 	if st == nil {
 		st = &acpTool{}
 		t.tools[id] = st
@@ -999,20 +1066,53 @@ func (t *acpTurn) tool(raw json.RawMessage) *acpTool {
 	if status == "completed" && st.exitCode != nil && *st.exitCode != 0 {
 		status = "failed"
 	}
+	if existing && status != "inProgress" && t.openKind == "assistant" && t.openID != "" && t.heldWarningRaw == "" {
+		// Close any waiting assistant prose before a background tool finishes so
+		// post-completion text starts cleanly on a new entry.
+		t.finishOpen("completed")
+	}
 	now := time.Now()
 	if status == "inProgress" {
 		t.speed.PauseGeneration(now)
 	} else {
 		t.speed.ResumeGeneration(now)
 	}
+
+	var extraSubIDs []string
+	if isAGYBackgroundSubagentTool(toolName) && t.subagents != nil {
+		if status == "failed" || status == "interrupted" || strings.TrimSpace(st.errText) != "" {
+			if status == "completed" {
+				status = "failed"
+			}
+			t.subagents.markTerminal(id, status, st.errText)
+		} else {
+			t.subagents.register(id, st.input, status == "completed")
+			if status == "completed" {
+				extraSubIDs = t.subagents.sync()
+			}
+		}
+	}
+
+	emitStatus := t.effectiveToolStatus(id, st)
 	_ = t.sink.Update(agent.Update{
 		ID:       id,
 		Kind:     "tool",
 		Title:    firstNonEmpty(st.name, st.title, st.kind, "tool"),
-		Text:     st.text(),
-		Status:   status,
+		Text:     t.toolText(id, st),
+		Status:   emitStatus,
 		ExitCode: st.exitCode,
 	})
+	if len(extraSubIDs) > 0 {
+		t.emitTrackedSubagents(extraSubIDs, id)
+	}
+	if status == "completed" && t.subagents != nil && t.subagents.hasTracked() {
+		switch {
+		case isAGYManageSubagentsTool(toolName):
+			t.emitTrackedSubagents(t.subagents.handleManageSubagents(st.input), "")
+		case isAGYSendMessageTool(toolName):
+			t.emitTrackedSubagents(t.subagents.handleSendMessage(st.input), "")
+		}
+	}
 	return st
 }
 

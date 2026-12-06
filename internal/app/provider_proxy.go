@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -74,16 +75,20 @@ func newProviderProxy(getSettings func() domain.RuntimeSettings, homeDir string)
 				Proxy:                 http.ProxyFromEnvironment,
 				DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 				ResponseHeaderTimeout: 120 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
 				IdleConnTimeout:       90 * time.Second,
 			},
 		},
 	}
-	p.server = &http.Server{
+	srv := &http.Server{
 		Handler:           http.HandlerFunc(p.serveHTTP),
 		ReadHeaderTimeout: 30 * time.Second,
+		ReadTimeout:       45 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
+	p.server = srv
 	go func() {
-		if err := p.server.Serve(ln); err != nil && err != http.ErrServerClosed {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			slog.Warn("provider proxy stopped unexpectedly", "error", err)
 		}
 	}()
@@ -103,24 +108,44 @@ func (p *providerProxy) Close() {
 	p.mu.Unlock()
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 		cancel()
+		p.client.CloseIdleConnections()
 	}
 }
 
 func (a *App) ensureProviderProxy() (baseURL, token string) {
 	a.proxyMu.Lock()
-	defer a.proxyMu.Unlock()
 	if a.providerProxy != nil {
-		return a.providerProxy.BaseURL(), a.providerProxy.Token()
+		px := a.providerProxy
+		a.proxyMu.Unlock()
+		return px.BaseURL(), px.Token()
 	}
+	if a.proxyClosed {
+		a.proxyMu.Unlock()
+		return "", ""
+	}
+	a.proxyMu.Unlock()
 	home, _ := os.UserHomeDir()
 	px, err := newProviderProxy(a.runtimeSettings, home)
 	if err != nil {
 		slog.Warn("failed to start local provider proxy; falling back to direct endpoints", "error", err)
 		return "", ""
 	}
+	a.proxyMu.Lock()
+	if a.proxyClosed || a.providerProxy != nil {
+		current := a.providerProxy
+		a.proxyMu.Unlock()
+		px.Close()
+		if current != nil {
+			return current.BaseURL(), current.Token()
+		}
+		return "", ""
+	}
 	a.providerProxy = px
+	a.proxyMu.Unlock()
 	return px.BaseURL(), px.Token()
 }
 
@@ -128,6 +153,7 @@ func (a *App) closeProviderProxy() {
 	a.proxyMu.Lock()
 	px := a.providerProxy
 	a.providerProxy = nil
+	a.proxyClosed = true
 	a.proxyMu.Unlock()
 	if px != nil {
 		px.Close()
@@ -174,6 +200,7 @@ func extractPlaceholderProxyToken(jwt string) string {
 }
 
 func (p *providerProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	w = &proxyResponseWriter{ResponseWriter: w, controller: http.NewResponseController(w)}
 	if !p.authorize(r) {
 		writeProxyJSONError(w, http.StatusUnauthorized, "unauthorized proxy request")
 		return
@@ -190,6 +217,52 @@ func (p *providerProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeProxyJSONError(w, http.StatusNotFound, "unknown proxy route")
 	}
+}
+
+func (p *providerProxy) do(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancel(req.Context())
+	resp, err := p.client.Do(req.WithContext(ctx))
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	resp.Body = &proxyResponseBody{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
+}
+
+type proxyResponseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *proxyResponseBody) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(2*time.Minute, b.cancel)
+	defer timer.Stop()
+	return b.ReadCloser.Read(p)
+}
+
+func (b *proxyResponseBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
+type proxyResponseWriter struct {
+	http.ResponseWriter
+	controller *http.ResponseController
+}
+
+func (w *proxyResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *proxyResponseWriter) Write(p []byte) (int, error) {
+	_ = w.controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	defer w.controller.SetWriteDeadline(time.Time{})
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *proxyResponseWriter) FlushError() error {
+	_ = w.controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	defer w.controller.SetWriteDeadline(time.Time{})
+	return w.controller.Flush()
 }
 
 func writeProxyJSONError(w http.ResponseWriter, code int, msg string) {
@@ -251,7 +324,7 @@ func (p *providerProxy) handlePiCodexProxy(w http.ResponseWriter, r *http.Reques
 		upReq.Header.Set("chatgpt-account-id", accountID)
 	}
 
-	resp, err := p.client.Do(upReq)
+	resp, err := p.do(upReq)
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadGateway, "upstream Codex request failed: "+err.Error())
 		return
@@ -376,7 +449,7 @@ func (p *providerProxy) handleCodexResponsesProxy(w http.ResponseWriter, r *http
 		}
 	}
 
-	resp, err := p.client.Do(upReq)
+	resp, err := p.do(upReq)
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadGateway, "upstream Codex Responses request failed: "+err.Error())
 		return
@@ -471,7 +544,7 @@ func (p *providerProxy) handleDimTierProxy(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	resp, err := p.client.Do(upReq)
+	resp, err := p.do(upReq)
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadGateway, "upstream DimAgent request failed: "+err.Error())
 		return
@@ -547,7 +620,7 @@ func (p *providerProxy) handleCodexChatBridge(w http.ResponseWriter, r *http.Req
 			upReq.Header.Set(hk, hv)
 		}
 	}
-	resp, err := p.client.Do(upReq)
+	resp, err := p.do(upReq)
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadGateway, err.Error())
 		return
@@ -599,7 +672,7 @@ func (p *providerProxy) handleResponsesOverChatCompletions(w http.ResponseWriter
 		}
 	}
 
-	resp, err := p.client.Do(upReq)
+	resp, err := p.do(upReq)
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadGateway, "upstream chat completions request failed: "+err.Error())
 		return
@@ -900,9 +973,13 @@ func bridgeChatSSEToResponsesSSE(w http.ResponseWriter, body io.Reader, fallback
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 
-	flusher, _ := w.(http.Flusher)
+	controller := http.NewResponseController(w)
+	var writeErr error
 	seq := 0
 	emit := func(eventName string, payload map[string]any) {
+		if writeErr != nil {
+			return
+		}
 		payload["type"] = eventName
 		payload["sequence_number"] = seq
 		seq++
@@ -910,9 +987,11 @@ func bridgeChatSSEToResponsesSSE(w http.ResponseWriter, body io.Reader, fallback
 		if err != nil {
 			return
 		}
-		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, b)
-		if flusher != nil {
-			flusher.Flush()
+		_, writeErr = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, b)
+		if writeErr == nil {
+			if err := controller.Flush(); !errors.Is(err, http.ErrNotSupported) {
+				writeErr = err
+			}
 		}
 	}
 
@@ -1051,7 +1130,7 @@ func bridgeChatSSEToResponsesSSE(w http.ResponseWriter, body io.Reader, fallback
 
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 64<<10), 8<<20)
-	for scanner.Scan() {
+	for writeErr == nil && scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "data:") {
 			continue
@@ -1330,14 +1409,16 @@ func copyResponseHeaders(dst, src http.Header) {
 }
 
 func streamCopyWithFlush(w http.ResponseWriter, src io.Reader) {
-	flusher, _ := w.(http.Flusher)
+	controller := http.NewResponseController(w)
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
-			_, _ = w.Write(buf[:n])
-			if flusher != nil {
-				flusher.Flush()
+			if _, err := w.Write(buf[:n]); err != nil {
+				return
+			}
+			if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				return
 			}
 		}
 		if err != nil {

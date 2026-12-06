@@ -266,6 +266,7 @@ func TestGitActionsFullJetBrainsWorkflow(t *testing.T) {
 	runGit(repoDir, "init", "-b", "main")
 	runGit(repoDir, "config", "user.email", "dev@example.com")
 	runGit(repoDir, "config", "user.name", "Dev")
+	runGit(repoDir, "config", "core.autocrlf", "false")
 	writeFile("app.txt", "v1\n")
 	runGit(repoDir, "add", ".")
 	runGit(repoDir, "commit", "-m", "initial commit")

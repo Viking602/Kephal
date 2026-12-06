@@ -168,13 +168,54 @@ func (s *desktop) callQuiet(method string, args, result any, after func(error)) 
 	s.callWithNotice(method, args, result, false, after)
 }
 
+func methodCallTimeout(method string) time.Duration {
+	switch method {
+	case "project.clone", "extensions.plugin.install_pi", "extensions.plugin.update_pi":
+		return 4 * time.Minute
+	case "run.cancel", "run.reconcile", "approval.decide", "draft.save":
+		return 15 * time.Second
+	case "shutdown":
+		return 10 * time.Second
+	default:
+		if strings.HasPrefix(method, "board.") || strings.HasPrefix(method, "judge.") ||
+			strings.HasPrefix(method, "dag.") || strings.HasPrefix(method, "github.") ||
+			method == "git.action" || method == "thread.archive" || method == "thread.unarchive" {
+			return 60 * time.Second
+		}
+		return 45 * time.Second
+	}
+}
+
+func isIndependentSlowMethod(method string) bool {
+	switch method {
+	case "project.clone", "project.import", "project.create", "project.remove",
+		"settings.save", "runtime.install", "runtime.auth.login", "runtime.auth.logout",
+		"thread.archive", "thread.unarchive", "git.action", "git.checkout", "git.sync",
+		"file.save", "task.accept", "task.delegate":
+		return true
+	}
+	return strings.HasPrefix(method, "board.") ||
+		strings.HasPrefix(method, "extensions.") ||
+		strings.HasPrefix(method, "github.") ||
+		strings.HasPrefix(method, "judge.") ||
+		strings.HasPrefix(method, "dag.")
+}
+
 func (s *desktop) callWithNotice(method string, args, result any, reportNotice bool, after func(error)) {
 	id := domain.ID()
-	s.queue(func(ctx context.Context) {
-		err := s.client.Call(ctx, method, id, args, result)
+	runRPC := func(parent context.Context) {
+		if parent == nil {
+			parent = context.Background()
+		}
+		callCtx, cancel := context.WithTimeout(parent, methodCallTimeout(method))
+		defer cancel()
+		t0 := time.Now()
+		err := s.client.Call(callCtx, method, id, args, result)
 		var remote *ipc.Error
-		if err != nil && !errors.As(err, &remote) && ctx.Err() == nil {
-			err = s.client.Call(ctx, method, id, args, result)
+		if err != nil && !errors.As(err, &remote) &&
+			!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) &&
+			time.Since(t0) < 1500*time.Millisecond && callCtx.Err() == nil {
+			err = s.client.Call(callCtx, method, id, args, result)
 		}
 		s.post(func() {
 			if err != nil && reportNotice {
@@ -187,7 +228,37 @@ func (s *desktop) callWithNotice(method string, args, result any, reportNotice b
 				s.wake()
 			}
 		})
-	})
+	}
+	if s.ctx != nil && s.ctx.Err() != nil {
+		if after != nil {
+			after(s.ctx.Err())
+		}
+		return
+	}
+	// Keep terminal commands ordered while a slow shell operation is pending.
+	if s.cliWrites != nil && strings.HasPrefix(method, "tern.") {
+		select {
+		case s.cliWrites <- runRPC:
+		default:
+			s.failPendingAction(after)
+		}
+		return
+	}
+	// Bound independent work so long RPCs leave the session queue and daemon
+	// capacity available for sending, cancelling, and answering approvals.
+	if s.slowRPCSlots != nil && isIndependentSlowMethod(method) {
+		select {
+		case s.slowRPCSlots <- struct{}{}:
+			go func() {
+				defer func() { <-s.slowRPCSlots }()
+				runRPC(s.ctx)
+			}()
+		default:
+			s.failPendingAction(after)
+		}
+		return
+	}
+	s.queueOrFail(runRPC, after)
 }
 
 func (s *desktop) changeDraft(id string) {
@@ -1130,7 +1201,9 @@ func (s *desktop) sendNewSession() {
 		s.newDelegations = nil
 		s.newAgentMentionMenu.closeChipPopovers("")
 		s.composingNew = false
-		s.session(t.ID).timelineLoaded = true
+		view := s.session(t.ID)
+		view.timelineLoaded = true
+		view.sending = true
 		s.selectThread(t)
 		if s.runtimeSettings.TitleGenerator.IsEnabled() && strings.TrimSpace(rawText) != "" {
 			s.generateThreadTitle(t.ID, rawText, t.Title, false)
@@ -1138,10 +1211,17 @@ func (s *desktop) sendNewSession() {
 		var sent domain.Run
 		s.call("run.send", app.TextParams{ThreadID: t.ID, Text: rawText, Attachments: atts, Skills: skills, Delegations: delegations}, &sent, func(sendErr error) {
 			s.newSending = false
+			view := s.session(t.ID)
+			view.sending = false
 			if sendErr != nil {
-				view := s.session(t.ID)
 				if view.draft == "" {
 					view.draft = rawText
+				}
+				if len(view.attachments) == 0 && len(atts) > 0 {
+					view.attachments = append([]domain.Attachment(nil), atts...)
+				}
+				if len(view.skills) == 0 && len(skills) > 0 {
+					view.skills = append([]domain.SkillInvocation(nil), skills...)
 				}
 				if len(view.delegations) == 0 && len(delegations) > 0 {
 					view.delegations = cloneAgentMentionsUI(delegations)
@@ -1150,7 +1230,6 @@ func (s *desktop) sendNewSession() {
 				view.editingDraft = view.draft != "" || len(view.delegations) > 0
 				return
 			}
-			view := s.session(t.ID)
 			view.markMessageSentWithTrajectory(messageLaunchOpts{
 				runID:           sent.ID,
 				hasMedia:        len(atts) > 0,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -179,7 +180,7 @@ func buildSafeNetClient(ps permissionSet) (*http.Client, func(*http.Request) err
 // kvStore provides per-plugin atomic JSON key-value persistence strictly inside
 // <dataDir>/plugin-data/<pluginID>/kv.json.
 type kvStore struct {
-	mu      sync.Mutex
+	gates   sync.Map // plugin ID to operation gate
 	dataDir string
 }
 
@@ -194,23 +195,37 @@ func (k *kvStore) filePath(pluginID string) string {
 	return filepath.Join(k.dataDir, "plugin-data", slugify(pluginID), "kv.json")
 }
 
-func (k *kvStore) loadLocked(pluginID string) map[string]any {
+func (k *kvStore) load(pluginID string) (map[string]any, error) {
 	p := k.filePath(pluginID)
 	if p == "" {
-		return map[string]any{}
+		return map[string]any{}, nil
 	}
-	raw, err := os.ReadFile(p)
+	f, err := os.Open(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]any{}, nil
+	}
 	if err != nil {
-		return map[string]any{}
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxKVBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxKVBytes {
+		return nil, fmt.Errorf("plugin KV store exceeds %d bytes", maxKVBytes)
 	}
 	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
-		return map[string]any{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
 	}
-	return m
+	if m == nil {
+		m = make(map[string]any)
+	}
+	return m, nil
 }
 
-func (k *kvStore) saveLocked(pluginID string, m map[string]any) error {
+func (k *kvStore) save(pluginID string, m map[string]any) error {
 	p := k.filePath(pluginID)
 	if p == "" {
 		return nil
@@ -241,46 +256,86 @@ func (k *kvStore) saveLocked(pluginID string, m map[string]any) error {
 	return os.Rename(f.Name(), p)
 }
 
-func (k *kvStore) Get(pluginID, key string) (any, bool) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	m := k.loadLocked(pluginID)
-	v, ok := m[key]
-	return v, ok
+func (k *kvStore) lock(ctx context.Context, pluginID string) (func(), error) {
+	key := slugify(pluginID)
+	value, ok := k.gates.Load(key)
+	if !ok {
+		value, _ = k.gates.LoadOrStore(key, make(chan struct{}, 1))
+	}
+	gate := value.(chan struct{})
+	select {
+	case gate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-gate
+		return nil, err
+	}
+	return func() { <-gate }, nil
 }
 
-func (k *kvStore) Set(pluginID, key string, val any) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	m := k.loadLocked(pluginID)
+func (k *kvStore) Get(ctx context.Context, pluginID, key string) (any, bool, error) {
+	unlock, err := k.lock(ctx, pluginID)
+	if err != nil {
+		return nil, false, err
+	}
+	defer unlock()
+	m, err := k.load(pluginID)
+	v, ok := m[key]
+	return v, ok, err
+}
+
+func (k *kvStore) Set(ctx context.Context, pluginID, key string, val any) error {
+	unlock, err := k.lock(ctx, pluginID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	m, err := k.load(pluginID)
+	if err != nil {
+		return err
+	}
 	if _, exists := m[key]; !exists && len(m) >= maxKVKeys {
 		return fmt.Errorf("plugin KV store reached max %d keys", maxKVKeys)
 	}
 	m[key] = val
-	return k.saveLocked(pluginID, m)
+	return k.save(pluginID, m)
 }
 
-func (k *kvStore) Delete(pluginID, key string) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	m := k.loadLocked(pluginID)
+func (k *kvStore) Delete(ctx context.Context, pluginID, key string) error {
+	unlock, err := k.lock(ctx, pluginID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	m, err := k.load(pluginID)
+	if err != nil {
+		return err
+	}
 	if _, exists := m[key]; !exists {
 		return nil
 	}
 	delete(m, key)
-	return k.saveLocked(pluginID, m)
+	return k.save(pluginID, m)
 }
 
-func (k *kvStore) Keys(pluginID string) []string {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	m := k.loadLocked(pluginID)
+func (k *kvStore) Keys(ctx context.Context, pluginID string) ([]string, error) {
+	unlock, err := k.lock(ctx, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	m, err := k.load(pluginID)
+	if err != nil {
+		return nil, err
+	}
 	keys := make([]string, 0, len(m))
 	for key := range m {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	return keys
+	return keys, nil
 }
 
 type runCollector struct {
@@ -326,7 +381,7 @@ func formatJSArgs(rt *moejs.Runtime, args []moejs.Value) string {
 	return strings.Join(parts, " ")
 }
 
-func bindHostSDK(rt *moejs.Runtime, m *Manifest, ps permissionSet, kv *kvStore, opts InvokeOptions, col *runCollector) error {
+func bindHostSDK(ctx context.Context, rt *moejs.Runtime, m *Manifest, ps permissionSet, kv *kvStore, opts InvokeOptions, col *runCollector) error {
 	// 1. Always provide sandboxed console.* capturing logs into the plugin ring buffer.
 	makeLogFn := func(level string) moejs.NativeFunc {
 		return func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
@@ -373,7 +428,10 @@ func bindHostSDK(rt *moejs.Runtime, m *Manifest, ps permissionSet, kv *kvStore, 
 				if key == "" {
 					return moejs.Undefined(), nil
 				}
-				v, ok := kv.Get(m.ID, key)
+				v, ok, err := kv.Get(ctx, m.ID, key)
+				if err != nil {
+					return moejs.Undefined(), err
+				}
 				if !ok {
 					return moejs.Undefined(), nil
 				}
@@ -388,7 +446,7 @@ func bindHostSDK(rt *moejs.Runtime, m *Manifest, ps permissionSet, kv *kvStore, 
 				if err != nil {
 					return moejs.Undefined(), err
 				}
-				if err := kv.Set(m.ID, key, goVal); err != nil {
+				if err := kv.Set(ctx, m.ID, key, goVal); err != nil {
 					return moejs.Undefined(), err
 				}
 				return moejs.Undefined(), nil
@@ -398,13 +456,16 @@ func bindHostSDK(rt *moejs.Runtime, m *Manifest, ps permissionSet, kv *kvStore, 
 				if key == "" {
 					return moejs.Undefined(), nil
 				}
-				if err := kv.Delete(m.ID, key); err != nil {
+				if err := kv.Delete(ctx, m.ID, key); err != nil {
 					return moejs.Undefined(), err
 				}
 				return moejs.Undefined(), nil
 			}),
 			"keys": moejs.NativeFunc(func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
-				keys := kv.Keys(m.ID)
+				keys, err := kv.Keys(ctx, m.ID)
+				if err != nil {
+					return moejs.Undefined(), err
+				}
 				out := make([]any, len(keys))
 				for i, k := range keys {
 					out[i] = k

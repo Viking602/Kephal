@@ -78,6 +78,7 @@ func BuildLoginCommand(ctx context.Context, cfg domain.RuntimeConfig, dataDir, p
 	args = append(args, "login", prov)
 
 	cmd := exec.CommandContext(ctx, res.Path, args...)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = buildDaemonEnv(cfg.Env)
 	return cmd, nil
 }
@@ -105,6 +106,7 @@ func BuildLogoutCommand(ctx context.Context, cfg domain.RuntimeConfig, dataDir, 
 	args = append(args, "logout", prov)
 
 	cmd := exec.CommandContext(ctx, res.Path, args...)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = buildDaemonEnv(cfg.Env)
 	return cmd, nil
 }

@@ -76,7 +76,7 @@ func (m *Manager) syncFaviconLocked(tab *TabRecord) {
 func (m *Manager) fetchFavicon(tab *TabRecord, id uint64, page faviconPage) {
 	select {
 	case m.faviconSlots <- struct{}{}:
-	case <-m.stopCh:
+	case <-m.ctx.Done():
 		return
 	}
 	m.mu.RLock()

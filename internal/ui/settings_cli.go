@@ -324,6 +324,7 @@ func (s *desktop) saveCLITerminalConfig(next domain.CLITerminalConfig) {
 	}
 
 	if s.writes == nil || !s.connected {
+		s.cliTerm.saving = false
 		s.cliTerm.saved = true
 		s.pushSaveToast(toastMsg)
 		return

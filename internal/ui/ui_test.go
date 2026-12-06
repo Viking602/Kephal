@@ -2830,7 +2830,7 @@ func TestTimelineQuotaNoticeAnimatesOnceOnArrival(t *testing.T) {
 			v.merge([]domain.Entry{live}, false)
 			tt.Frame()
 			if !tt.HasText("89%") || tt.FramePending() {
-				t.Fatal("updating the same quota notice must not replay its entrance")
+				t.Fatalf("quota update did not settle in one frame: pending=%v texts=%v", tt.FramePending(), tt.Texts())
 			}
 		})
 	}
@@ -3055,8 +3055,10 @@ func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
 	tt.Frame()
 
 	// AGY is up-to-date: must NOT show Update button; must show "已是最新" and both quota groups
-	if tt.HasText("更新至") || tt.HasText("更新") {
-		t.Fatalf("up-to-date AGY must not render Update button, texts=%v", tt.Texts())
+	for _, item := range tt.AccessAll() {
+		if item.Role == ui.RoleButton && (item.Name == s.tr("Update") || strings.HasPrefix(item.Name, s.tr("Update to")+" ")) {
+			t.Fatalf("up-to-date AGY rendered Update button %q", item.Name)
+		}
 	}
 	for _, want := range []string{"v1.5.13", "已是最新", "账号与额度", "Gemini 模型", "Claude 与 GPT 模型", "剩余 85%", "剩余 48%", "剩余 100%", "剩余 93%"} {
 		if !tt.HasText(want) {

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -79,8 +80,9 @@ func (a *App) sessionServiceTier(settings domain.RuntimeSettings, rt, model stri
 
 // validateContextWindow uses the same Codex model catalog sent to the desktop.
 func (a *App) validateContextWindow(choice domain.ContextWindowSelection) (string, error) {
-	models := a.cachedRuntimes(a.settings, "codex")["codex"].Models
-	defaultModel := strings.TrimSpace(a.settings.ConfigFor("codex").Model)
+	settings := a.runtimeSettings()
+	models := a.cachedRuntimes(settings, "codex")["codex"].Models
+	defaultModel := strings.TrimSpace(settings.ConfigFor("codex").Model)
 	if defaultModel == "" {
 		if m, ok := domain.DefaultModel(models); ok {
 			defaultModel = m.ID
@@ -296,8 +298,10 @@ func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, erro
 	if err := SaveRuntimeSettings(a.dataDir, clean); err != nil {
 		return SettingsState{}, err
 	}
+	a.mu.Lock()
 	prev := a.settings
 	a.settings = clean
+	a.mu.Unlock()
 	if a.cua != nil {
 		a.cua.SetConfig(clean.ComputerUse)
 	}
@@ -348,9 +352,14 @@ func (a *App) persistProbeCache() {
 	if strings.TrimSpace(a.dataDir) == "" {
 		return
 	}
-	a.probeSaveMu.Lock()
-	defer a.probeSaveMu.Unlock()
-	// Snapshot under the save lock so a delayed writer sees the latest entries.
+	ctx, cancel := context.WithTimeout(a.lifecycleCtx(), 3*time.Second)
+	defer cancel()
+	unlock, err := a.lockEntity(ctx, "probe-cache-file")
+	if err != nil {
+		return
+	}
+	defer unlock()
+	// Snapshot after entering the write queue so the file reflects the latest entries.
 	a.probeMu.Lock()
 	snap := maps.Clone(a.probeCache)
 	a.probeMu.Unlock()
@@ -405,90 +414,112 @@ func (a *App) probeOneWithOptions(ctx context.Context, rt string, ad agent.Adapt
 	a.probeInFlight[rt] = call
 	a.probeMu.Unlock()
 
-	probeCtx := agent.WithDataDir(ctx, a.dataDir)
+	probeTimeout := 25 * time.Second
 	if needQuota {
-		probeCtx = agent.WithQuotaProbe(probeCtx)
+		probeTimeout = 40 * time.Second
 	}
-	if rt == "pi" {
-		st := a.runtimeSettings()
-		proxyBase, proxyToken := a.proxyForRuntime("pi", st)
-		probeCtx = agent.WithPiBridgeConfig(probeCtx, agent.PiBridgeConfig{
-			BridgeCodexToPi: st.IsCodexPiBridgeEnabled(),
-			CodexModels:     a.cachedNativeCodexModels(),
-			ModelProviders:  st.ModelProviders,
-			ProxyBaseURL:    proxyBase,
-			ProxyToken:      proxyToken,
-		})
+	baseCtx := a.lifecycleCtx()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
 	}
-	var info agent.Info
-	if c, ok := ad.(agent.Configurable); ok {
-		info = c.ProbeWith(probeCtx, cfg)
-	} else {
-		info = ad.Probe(probeCtx)
-	}
+	execCtx, cancelExec := context.WithTimeout(baseCtx, probeTimeout)
+	stopOnShutdown := context.AfterFunc(a.lifecycleCtx(), cancelExec)
+	go func() {
+		defer stopOnShutdown()
+		defer cancelExec()
+		defer close(call.done)
+		probeCtx := agent.WithDataDir(execCtx, a.dataDir)
+		if needQuota {
+			probeCtx = agent.WithQuotaProbe(probeCtx)
+		}
+		if rt == "pi" {
+			st := a.runtimeSettings()
+			proxyBase, proxyToken := a.proxyForRuntime("pi", st)
+			probeCtx = agent.WithPiBridgeConfig(probeCtx, agent.PiBridgeConfig{
+				BridgeCodexToPi: st.IsCodexPiBridgeEnabled(),
+				CodexModels:     a.cachedNativeCodexModels(),
+				ModelProviders:  st.ModelProviders,
+				ProxyBaseURL:    proxyBase,
+				ProxyToken:      proxyToken,
+			})
+		}
+		var info agent.Info
+		if c, ok := ad.(agent.Configurable); ok {
+			info = c.ProbeWith(probeCtx, cfg)
+		} else {
+			info = ad.Probe(probeCtx)
+		}
 
-	var (
-		prevQuota *agent.QuotaInfo
-		updatedAt = time.Now()
-	)
-	a.probeMu.Lock()
-	publish := a.probeInFlight[rt] == call
-	if publish {
-		if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
-			prevQuota = entry.info.Quota
+		var (
+			prevQuota *agent.QuotaInfo
+			updatedAt = time.Now()
+		)
+		a.probeMu.Lock()
+		publish := a.probeInFlight[rt] == call
+		if publish {
+			existingEntry, hasExisting := a.probeCache[rt]
+			if hasExisting && existingEntry.configHash == cfgHash {
+				prevQuota = existingEntry.info.Quota
+			}
+			// Never clobber an Available: true cached catalog with a timeout/cancelled result.
+			preserveAvailable := execCtx.Err() != nil && !info.Available && hasExisting &&
+				existingEntry.configHash == cfgHash && existingEntry.info.Available
+			if preserveAvailable {
+				info = existingEntry.info
+			} else {
+				cacheInfo := info
+				if rt == "codex" {
+					if hasExisting && existingEntry.configHash == cfgHash {
+						retainRuntimeQuota(rt, &info, existingEntry.info, updatedAt)
+					}
+					cacheInfo = cachedCodexInfo(info, updatedAt)
+				} else if rt == "agy" {
+					if hasExisting && existingEntry.configHash == cfgHash {
+						retainManualAGYQuota(&info, existingEntry.info, updatedAt, true)
+					}
+					cacheInfo = cachedAGYInfo(info, updatedAt)
+				} else if domain.RuntimeSupportsManualQuotaRefresh(rt) {
+					if hasExisting && existingEntry.configHash == cfgHash {
+						retainManualAGYQuota(&info, existingEntry.info, updatedAt, manualQuota)
+					}
+					cacheInfo = info
+				} else if cap, ok := domain.RuntimeSubscriptionQuotaCap(rt); ok && cap.SyncMode == domain.QuotaSyncPassive {
+					if hasExisting && existingEntry.configHash == cfgHash {
+						retainPassiveClaudeQuota(&info, existingEntry.info, updatedAt)
+					}
+					cacheInfo = info
+				}
+				if a.probeCache == nil {
+					a.probeCache = make(map[string]cachedProbe)
+				}
+				a.probeCache[rt] = cachedProbe{info: cacheInfo, configHash: cfgHash, updatedAt: updatedAt}
+			}
+			delete(a.probeInFlight, rt)
 		}
-		cacheInfo := info
-		if rt == "codex" {
-			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
-				retainRuntimeQuota(rt, &info, entry.info, updatedAt)
-			}
-			cacheInfo = cachedCodexInfo(info, updatedAt)
-		} else if rt == "agy" {
-			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
-				retainManualAGYQuota(&info, entry.info, updatedAt, true)
-			}
-			cacheInfo = cachedAGYInfo(info, updatedAt)
-		} else if domain.RuntimeSupportsManualQuotaRefresh(rt) {
-			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
-				retainManualAGYQuota(&info, entry.info, updatedAt, manualQuota)
-			}
-			cacheInfo = info
-		} else if cap, ok := domain.RuntimeSubscriptionQuotaCap(rt); ok && cap.SyncMode == domain.QuotaSyncPassive {
-			if entry, ok := a.probeCache[rt]; ok && entry.configHash == cfgHash {
-				retainPassiveClaudeQuota(&info, entry.info, updatedAt)
-			}
-			cacheInfo = info
-		}
-		if a.probeCache == nil {
-			a.probeCache = make(map[string]cachedProbe)
-		}
-		a.probeCache[rt] = cachedProbe{info: cacheInfo, configHash: cfgHash, updatedAt: updatedAt}
-		delete(a.probeInFlight, rt)
-	}
-	call.info = info
-	close(call.done)
-	a.probeMu.Unlock()
+		call.info = info
+		a.probeMu.Unlock()
 
-	if publish {
-		a.persistProbeCache()
-		qs := a.ensureQuotaSync()
-		syncNow := qs.clock()
-		if hasQuotaData(info.Quota) && (info.Quota == nil || info.Quota.Note == "") {
-			qs.recordSync(rt, syncNow)
-		} else if runtimeSupportsActiveQuotaSync(rt) {
-			signedOut := info.Account != nil && !info.Account.LoggedIn
-			authBlocked := signedOut || (info.Quota != nil && agent.IsAuthOrVerificationError(info.Quota.Note))
-			if authBlocked {
-				qs.recordFailure(rt, true, syncNow)
-			} else if info.Quota != nil && info.Quota.Note != "" {
-				qs.recordFailure(rt, false, syncNow)
+		if publish && execCtx.Err() == nil {
+			a.persistProbeCache()
+			qs := a.ensureQuotaSync()
+			syncNow := qs.clock()
+			if hasQuotaData(info.Quota) && (info.Quota == nil || info.Quota.Note == "") {
+				qs.recordSync(rt, syncNow)
+			} else if runtimeSupportsActiveQuotaSync(rt) {
+				signedOut := info.Account != nil && !info.Account.LoggedIn
+				authBlocked := signedOut || (info.Quota != nil && agent.IsAuthOrVerificationError(info.Quota.Note))
+				if authBlocked {
+					qs.recordFailure(rt, true, syncNow)
+				} else if info.Quota != nil && info.Quota.Note != "" {
+					qs.recordFailure(rt, false, syncNow)
+				}
+			}
+			if quotaMeaningfullyChanged(prevQuota, info.Quota) || (needQuota && hasQuotaData(info.Quota)) {
+				a.notifyQuotaUpdated(rt)
 			}
 		}
-		if quotaMeaningfullyChanged(prevQuota, info.Quota) || (needQuota && hasQuotaData(info.Quota)) {
-			a.notifyQuotaUpdated(rt)
-		}
-	}
-	return info
+	}()
+	return a.waitForProbeCall(ctx, rt, cfgHash, call)
 }
 
 func (a *App) waitForProbeCall(ctx context.Context, rt, cfgHash string, existing *probeCall) agent.Info {
@@ -565,84 +596,109 @@ func (a *App) probeQuotaOnlyStatus(ctx context.Context, rt string, ad agent.Adap
 	a.quotaInFlight[rt] = call
 	a.probeMu.Unlock()
 
-	acc, quota := qp.ProbeQuota(agent.WithQuotaProbe(agent.WithDataDir(ctx, a.dataDir)), cfg)
-	updatedAt := time.Now()
-	signedOut := acc != nil && !acc.LoggedIn
-	authBlocked := signedOut || (quota != nil && agent.IsAuthOrVerificationError(quota.Note))
-	liveOK := !signedOut && hasQuotaData(quota) && (quota == nil || quota.Note == "")
-
+	baseQuotaCtx := a.lifecycleCtx()
+	if ctx != nil {
+		baseQuotaCtx = context.WithoutCancel(ctx)
+	}
+	execCtx, cancelExec := context.WithTimeout(baseQuotaCtx, 30*time.Second)
+	stopQuotaOnShutdown := context.AfterFunc(a.lifecycleCtx(), cancelExec)
 	var (
-		info       agent.Info
-		prevQuota  *agent.QuotaInfo
-		publish    bool
-		shouldSave bool
+		liveOKOut      atomic.Bool
+		authBlockedOut atomic.Bool
 	)
-	a.probeMu.Lock()
-	publish = a.quotaInFlight[rt] == call
-	latest, stillCached := a.probeCache[rt]
-	if stillCached && latest.configHash == cfgHash {
-		prev := latest.info
-		prevQuota = prev.Quota
-		info = prev
-		if !manualQuota && !liveOK && !signedOut && hasQuotaData(prev.Quota) {
-			// Background auto-sync encountered a transient error while valid cached quota exists:
-			// preserve cached account & unexpired quota cleanly without flashing warning notes.
-			if rt == "agy" {
-				if pruned := pruneExpiredQuota(prev.Quota, updatedAt); pruned != nil {
-					pruned.Note = ""
-					info.Quota = pruned
-				} else {
-					info.Quota = nil
+	go func() {
+		defer stopQuotaOnShutdown()
+		defer cancelExec()
+		defer close(call.done)
+		acc, quota := qp.ProbeQuota(agent.WithQuotaProbe(agent.WithDataDir(execCtx, a.dataDir)), cfg)
+		updatedAt := time.Now()
+		signedOut := acc != nil && !acc.LoggedIn
+		authBlocked := signedOut || (quota != nil && agent.IsAuthOrVerificationError(quota.Note))
+		liveOK := !signedOut && hasQuotaData(quota) && (quota == nil || quota.Note == "")
+		liveOKOut.Store(liveOK)
+		authBlockedOut.Store(authBlocked)
+
+		var (
+			info       agent.Info
+			prevQuota  *agent.QuotaInfo
+			publish    bool
+			shouldSave bool
+		)
+		a.probeMu.Lock()
+		publish = a.quotaInFlight[rt] == call
+		latest, stillCached := a.probeCache[rt]
+		if stillCached && latest.configHash == cfgHash {
+			prev := latest.info
+			prevQuota = prev.Quota
+			info = prev
+			if !manualQuota && !liveOK && !signedOut && hasQuotaData(prev.Quota) {
+				// Background auto-sync encountered a transient error while valid cached quota exists:
+				// preserve cached account & unexpired quota cleanly without flashing warning notes.
+				if rt == "agy" {
+					if pruned := pruneExpiredQuota(prev.Quota, updatedAt); pruned != nil {
+						pruned.Note = ""
+						info.Quota = pruned
+					} else {
+						info.Quota = nil
+					}
+				} else if cap, ok := domain.RuntimeSubscriptionQuotaCap(rt); ok && (cap.ManualRefresh || cap.SyncMode == domain.QuotaSyncPassive) {
+					info.Quota = pruneExpiredQuota(prev.Quota, updatedAt)
 				}
-			} else if cap, ok := domain.RuntimeSubscriptionQuotaCap(rt); ok && (cap.ManualRefresh || cap.SyncMode == domain.QuotaSyncPassive) {
-				info.Quota = pruneExpiredQuota(prev.Quota, updatedAt)
-			}
-			if acc != nil && acc.LoggedIn {
-				info.Account = acc
-			}
-		} else {
-			if acc != nil {
-				info.Account = acc
-			}
-			info.Quota = quota
-			cacheInfo := info
-			if rt == "codex" {
-				retainRuntimeQuota(rt, &info, prev, updatedAt)
-				cacheInfo = cachedCodexInfo(info, updatedAt)
-			} else if rt == "agy" {
-				retainManualAGYQuota(&info, prev, updatedAt, manualQuota)
-				cacheInfo = cachedAGYInfo(info, updatedAt)
-			} else if domain.RuntimeSupportsManualQuotaRefresh(rt) {
-				retainManualAGYQuota(&info, prev, updatedAt, manualQuota)
-				cacheInfo = info
-			} else if cap, ok := domain.RuntimeSubscriptionQuotaCap(rt); ok && cap.SyncMode == domain.QuotaSyncPassive {
-				retainPassiveClaudeQuota(&info, prev, updatedAt)
-				cacheInfo = info
-			}
-			if publish {
-				a.probeCache[rt] = cachedProbe{info: cacheInfo, configHash: cfgHash, updatedAt: updatedAt}
-				shouldSave = true
+				if acc != nil && acc.LoggedIn {
+					info.Account = acc
+				}
+			} else {
+				if acc != nil {
+					info.Account = acc
+				}
+				info.Quota = quota
+				cacheInfo := info
+				if rt == "codex" {
+					retainRuntimeQuota(rt, &info, prev, updatedAt)
+					cacheInfo = cachedCodexInfo(info, updatedAt)
+				} else if rt == "agy" {
+					retainManualAGYQuota(&info, prev, updatedAt, manualQuota)
+					cacheInfo = cachedAGYInfo(info, updatedAt)
+				} else if domain.RuntimeSupportsManualQuotaRefresh(rt) {
+					retainManualAGYQuota(&info, prev, updatedAt, manualQuota)
+					cacheInfo = info
+				} else if cap, ok := domain.RuntimeSubscriptionQuotaCap(rt); ok && cap.SyncMode == domain.QuotaSyncPassive {
+					retainPassiveClaudeQuota(&info, prev, updatedAt)
+					cacheInfo = info
+				}
+				if publish && execCtx.Err() == nil {
+					a.probeCache[rt] = cachedProbe{info: cacheInfo, configHash: cfgHash, updatedAt: updatedAt}
+					shouldSave = true
+				}
 			}
 		}
-	}
-	if publish {
-		delete(a.quotaInFlight, rt)
-	}
-	call.info = info
-	close(call.done)
-	a.probeMu.Unlock()
+		if publish {
+			delete(a.quotaInFlight, rt)
+		}
+		call.info = info
+		a.probeMu.Unlock()
 
-	if publish && shouldSave {
-		a.persistProbeCache()
+		if publish && shouldSave {
+			a.persistProbeCache()
+		}
+		if liveOK {
+			qs := a.ensureQuotaSync()
+			qs.recordSync(rt, qs.clock())
+		}
+		if publish && (quotaMeaningfullyChanged(prevQuota, info.Quota) || liveOK) {
+			a.notifyQuotaUpdated(rt)
+		}
+	}()
+	waited := a.waitForProbeCall(ctx, rt, cfgHash, call)
+	select {
+	case <-call.done:
+		return waited, liveOKOut.Load(), authBlockedOut.Load()
+	default:
+		signedOut := waited.Account != nil && !waited.Account.LoggedIn
+		authBlocked := signedOut || (waited.Quota != nil && agent.IsAuthOrVerificationError(waited.Quota.Note))
+		refreshed := !signedOut && hasQuotaData(waited.Quota) && (waited.Quota == nil || waited.Quota.Note == "")
+		return waited, refreshed, authBlocked
 	}
-	if liveOK {
-		qs := a.ensureQuotaSync()
-		qs.recordSync(rt, qs.clock())
-	}
-	if publish && (quotaMeaningfullyChanged(prevQuota, info.Quota) || liveOK) {
-		a.notifyQuotaUpdated(rt)
-	}
-	return info, liveOK, authBlocked
 }
 
 func (a *App) coldStartProbeOne(ctx context.Context, rt string, ad agent.Adapter, cfg domain.RuntimeConfig) agent.Info {

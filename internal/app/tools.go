@@ -186,7 +186,9 @@ func (a *App) tool(ctx context.Context, req ipc.Request) (any, error) {
 		}
 		var claimsByThread map[string][]string
 		if a.collab != nil && selfThread.Worktree != "" {
-			claimsByThread = a.collab.ClaimsByThread(selfThread.Worktree, a.isThreadActive)
+			claimsByThread = a.collab.ClaimsByThread(selfThread.Worktree, func(id string) bool {
+				return a.isThreadActiveContext(ctx, id)
+			})
 		}
 		out := make([]ToolThread, 0, len(allowed))
 		for _, t := range snap.Threads {
@@ -228,7 +230,9 @@ func (a *App) tool(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return a.collab.ClaimFiles(t.Worktree, t.ID, t.Title, t.Runtime, p.Paths, p.Note, a.isThreadActive)
+		return a.collab.ClaimFiles(t.Worktree, t.ID, t.Title, t.Runtime, p.Paths, p.Note, func(id string) bool {
+			return a.isThreadActiveContext(ctx, id)
+		})
 	case "tool.session_release_files":
 		if a.collab == nil {
 			return nil, domain.ErrInvalid
@@ -446,9 +450,12 @@ func (a *App) toolSendPeerMessage(ctx context.Context, p ToolParams, r domain.Ru
 		}
 		note := domain.FormatPeerMessage(senderLabel, sender.Runtime, sender.ID, text)
 		if activeRun, err := a.db.ActiveRun(target.ID); err == nil && activeRun.State == domain.Running && activeRun.ProviderID != "" && activeRun.Kind == "agent" && target.TaskID == "" && domain.RuntimeSupportsSteer(target.Runtime) {
-			a.mu.Lock()
-			controls := a.active[activeRun.ID]
-			a.mu.Unlock()
+			unlock, err := a.lockEntity(ctx, "run:"+activeRun.ID)
+			if err != nil {
+				return msg, nil
+			}
+			defer unlock()
+			controls := a.activeControls(activeRun.ID)
 			if controls != nil && len(controls) < cap(controls)-1 {
 				entryID := "peer-" + msg.ID
 				cmdKey := "peer-steer/" + msg.ID
@@ -469,7 +476,7 @@ func (a *App) toolSendPeerMessage(ctx context.Context, p ToolParams, r domain.Ru
 				}
 			}
 		}
-		if !msg.WokeTarget && !a.isThreadActive(target.ID) {
+		if !msg.WokeTarget && !a.isThreadActiveContext(ctx, target.ID) {
 			cmdKey := "peer-wake/" + msg.ID
 			fp := domain.Digest([]byte(target.ID + "\x00" + note))
 			if _, err := a.db.Command(ctx, cmdKey, fp, func(c *store.Command) (any, error) {

@@ -933,6 +933,7 @@ func TestEnrichRuntimeCatalogHidesUnloggedInNativeModels(t *testing.T) {
 		t.Fatalf("expected API-key-only Codex native models stripped, got %+v", gotCodex.Models)
 	}
 	apiHome := t.TempDir()
+	t.Setenv("CODEX_HOME", filepath.Join(apiHome, ".codex"))
 	_ = os.MkdirAll(filepath.Join(apiHome, ".codex"), 0o700)
 	_ = os.WriteFile(filepath.Join(apiHome, ".codex", "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-only"}`), 0o600)
 	gotPiNoBridge := enrichRuntimeCatalog("pi", agent.Info{Name: "Pi", Available: true}, domain.DefaultRuntimeSettings(), codexAPIKey.Models, apiHome, data)

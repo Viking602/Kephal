@@ -464,6 +464,10 @@ func (s *desktop) togglePRWatch(id string, pv *panelView, number int) {
 				return
 			case <-ticker.C:
 				s.post(func() {
+					if s.panels[id] != pv {
+						pv.gh.stopWatch()
+						return
+					}
 					if !pv.gh.prWatchEnabled || pv.gh.prWatchPR != number {
 						return
 					}

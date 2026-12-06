@@ -62,14 +62,14 @@ type ArchiveResult struct {
 // ArchiveManifest is stored inside the Manifest Frame of a .karc file so each archive
 // is self-contained for inspection, unarchiving, export, and cross-agent continuation.
 type ArchiveManifest struct {
-	Version         int            `json:"version"`
-	ThreadID        string         `json:"thread_id"`
-	Mode            string         `json:"mode"`
-	ArchivedAt      time.Time      `json:"archived_at"`
-	Thread          domain.Thread  `json:"thread"`
-	Runs            []domain.Run   `json:"runs,omitempty"`
-	HandoffSummary  string         `json:"handoff_summary,omitempty"`
-	AttachmentPaths []string       `json:"attachment_paths,omitempty"`
+	Version         int               `json:"version"`
+	ThreadID        string            `json:"thread_id"`
+	Mode            string            `json:"mode"`
+	ArchivedAt      time.Time         `json:"archived_at"`
+	Thread          domain.Thread     `json:"thread"`
+	Runs            []domain.Run      `json:"runs,omitempty"`
+	HandoffSummary  string            `json:"handoff_summary,omitempty"`
+	AttachmentPaths []string          `json:"attachment_paths,omitempty"`
 	NativeSessions  map[string]string `json:"native_sessions,omitempty"`
 }
 
@@ -521,12 +521,12 @@ type cachedArchiveFrame struct {
 }
 
 type archiveCache struct {
-	mu          sync.Mutex
-	maxIndexes  int
-	indexOrder  []string
-	indexes     map[string]*cachedArchiveIndex
-	frameOrder  []string
-	frames      map[string][]domain.Entry
+	mu         sync.Mutex
+	maxIndexes int
+	indexOrder []string
+	indexes    map[string]*cachedArchiveIndex
+	frameOrder []string
+	frames     map[string][]domain.Entry
 }
 
 func newArchiveCache(maxIndexes int) *archiveCache {
@@ -933,6 +933,11 @@ func (s *Store) ArchiveThread(ctx context.Context, threadID string, opts Archive
 	if err != nil {
 		return ArchiveResult{}, err
 	}
+	unlock, err := s.lockArchiveFile(ctx, threadID)
+	if err != nil {
+		return ArchiveResult{}, err
+	}
+	defer unlock()
 
 	// Phase 1: Snapshot thread metadata, runs, and full timeline in a read-only transaction.
 	var (
@@ -941,7 +946,7 @@ func (s *Store) ArchiveThread(ctx context.Context, threadID string, opts Archive
 		entries         []domain.Entry
 		attachmentPaths []string
 	)
-	rtx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	rtx, err := s.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return ArchiveResult{}, err
 	}
@@ -955,7 +960,7 @@ func (s *Store) ArchiveThread(ctx context.Context, threadID string, opts Archive
 		return ArchiveResult{}, fmt.Errorf("%w: session is already archived", domain.ErrConflict)
 	}
 	var activeRuns int
-	if err := rtx.QueryRow(`SELECT COUNT(*) FROM runs WHERE thread_id=? AND state IN ('dispatching','running','cancelling','needs_reconcile')`, threadID).Scan(&activeRuns); err != nil {
+	if err := rtx.QueryRow(`SELECT COUNT(*) FROM runs WHERE thread_id=? AND state IN ('queued','dispatching','running','cancelling','needs_reconcile')`, threadID).Scan(&activeRuns); err != nil {
 		_ = rtx.Rollback()
 		return ArchiveResult{}, err
 	}
@@ -1053,12 +1058,15 @@ func (s *Store) ArchiveThread(ctx context.Context, threadID string, opts Archive
 		if cur.Archived || cur.StorageTier == domain.StorageTierArchived {
 			return fmt.Errorf("%w: session is already archived", domain.ErrConflict)
 		}
+		if cur.Epoch != thread.Epoch {
+			return fmt.Errorf("%w: session ran while its archive was being prepared", domain.ErrConflict)
+		}
 		var busy int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM runs WHERE thread_id=? AND state IN ('dispatching','running','cancelling','needs_reconcile')`, threadID).Scan(&busy); err != nil {
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM runs WHERE thread_id=? AND state IN ('queued','dispatching','running','cancelling','needs_reconcile')`, threadID).Scan(&busy); err != nil {
 			return err
 		}
 		if busy > 0 {
-			return fmt.Errorf("%w: active run started while archiving", domain.ErrConflict)
+			return fmt.Errorf("%w: run queued while archiving", domain.ErrConflict)
 		}
 
 		// Record any native sessions bound since Phase 1 too.
@@ -1126,6 +1134,24 @@ func (s *Store) ArchiveThread(ctx context.Context, threadID string, opts Archive
 	return res, nil
 }
 
+func (s *Store) lockArchiveFile(ctx context.Context, threadID string) (func(), error) {
+	value, ok := s.archiveFiles.Load(threadID)
+	if !ok {
+		value, _ = s.archiveFiles.LoadOrStore(threadID, make(chan struct{}, 1))
+	}
+	gate := value.(chan struct{})
+	select {
+	case gate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-gate
+		return nil, err
+	}
+	return func() { <-gate }, nil
+}
+
 func pruneThreadNonTaskSnapshotArtifactsTx(tx *sql.Tx, threadID string) (int64, error) {
 	rows, err := tx.Query(`SELECT a.id, a.run_id FROM artifacts a
 		JOIN runs r ON r.id = a.run_id
@@ -1176,6 +1202,11 @@ func (s *Store) UnarchiveThread(ctx context.Context, threadID string) (domain.Th
 	if err != nil {
 		return domain.Thread{}, err
 	}
+	unlock, err := s.lockArchiveFile(ctx, threadID)
+	if err != nil {
+		return domain.Thread{}, err
+	}
+	defer unlock()
 
 	var entries []domain.Entry
 	var manifest ArchiveManifest
@@ -1190,6 +1221,9 @@ func (s *Store) UnarchiveThread(ctx context.Context, threadID string) (domain.Th
 		}
 		entries = make([]domain.Entry, 0, idx.TotalEntries)
 		for _, fm := range idx.Frames {
+			if err := ctx.Err(); err != nil {
+				return domain.Thread{}, err
+			}
 			frameEntries, ferr := readKarcFrame(path, fm)
 			if ferr != nil {
 				return domain.Thread{}, fmt.Errorf("read archive frame: %w", ferr)
@@ -1222,6 +1256,44 @@ func (s *Store) UnarchiveThread(ctx context.Context, threadID string) (domain.Th
 		groups[idx].entries = append(groups[idx].entries, e)
 	}
 
+	type preparedChunk struct {
+		runID   string
+		minSeq  int64
+		maxSeq  int64
+		count   int
+		codec   string
+		rawLen  int
+		payload []byte
+	}
+	prepared := make([]preparedChunk, 0, len(groups))
+	for _, g := range groups {
+		sort.Slice(g.entries, func(i, j int) bool {
+			if g.entries[i].Seq != g.entries[j].Seq {
+				return g.entries[i].Seq < g.entries[j].Seq
+			}
+			return g.entries[i].ID < g.entries[j].ID
+		})
+		raw, err := encodeChunkJSONL(g.entries, true)
+		if err != nil {
+			return domain.Thread{}, err
+		}
+		codec := codecZstd
+		payload, err := compressFast(raw)
+		if err != nil || len(payload) >= len(raw) {
+			codec = codecRaw
+			payload = raw
+		}
+		prepared = append(prepared, preparedChunk{
+			runID:   g.runID,
+			minSeq:  g.entries[0].Seq,
+			maxSeq:  g.entries[len(g.entries)-1].Seq,
+			count:   len(g.entries),
+			codec:   codec,
+			rawLen:  len(raw),
+			payload: payload,
+		})
+	}
+
 	var updated domain.Thread
 	err = s.write(ctx, func(tx *sql.Tx) error {
 		cur, err := one[domain.Thread](tx, "SELECT data FROM threads WHERE id=?", threadID)
@@ -1233,28 +1305,11 @@ func (s *Store) UnarchiveThread(ctx context.Context, threadID string) (domain.Th
 			return nil
 		}
 
-		// Rehydrate run chunks.
-		for _, g := range groups {
-			sort.Slice(g.entries, func(i, j int) bool {
-				if g.entries[i].Seq != g.entries[j].Seq {
-					return g.entries[i].Seq < g.entries[j].Seq
-				}
-				return g.entries[i].ID < g.entries[j].ID
-			})
-			raw, err := encodeChunkJSONL(g.entries, true)
-			if err != nil {
-				return err
-			}
-			codec := codecZstd
-			payload, err := compressFast(raw)
-			if err != nil || len(payload) >= len(raw) {
-				codec = codecRaw
-				payload = raw
-			}
-			minSeq, maxSeq := g.entries[0].Seq, g.entries[len(g.entries)-1].Seq
+		// Rehydrate pre-compressed run chunks without holding the write lock across zstd CPU work.
+		for _, ch := range prepared {
 			if _, err := tx.Exec(`INSERT INTO timeline_chunks(thread_id,run_id,min_seq,max_seq,entry_count,codec,raw_bytes,payload)
 				VALUES(?,?,?,?,?,?,?,?)`,
-				cur.ID, g.runID, minSeq, maxSeq, len(g.entries), codec, len(raw), payload); err != nil {
+				cur.ID, ch.runID, ch.minSeq, ch.maxSeq, ch.count, ch.codec, ch.rawLen, ch.payload); err != nil {
 				return err
 			}
 		}
@@ -1300,7 +1355,7 @@ func (s *Store) ListAutoArchiveCandidates(cutoff time.Time, limit int) ([]string
 		limit = 4
 	}
 	cutoffStr := cutoff.UTC().Format(time.RFC3339Nano)
-	rows, err := s.db.Query(`SELECT t.id FROM threads t
+	rows, err := s.rdb.Query(`SELECT t.id FROM threads t
 		JOIN projects p ON p.id = t.project_id
 		WHERE t.storage_tier = 'warm'
 		  AND t.last_active_at <> ''

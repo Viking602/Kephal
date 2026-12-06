@@ -113,12 +113,13 @@ func (m *Manager) ContextMenuAction(ctx context.Context, tabID, id uint64, actio
 	opts := OpenTabOptions{
 		ThreadID: tab.ThreadID, Private: tab.Snapshot.Context.Kind == "private", Transient: tab.Transient,
 	}
+	if err := conn.Send(HostMsg{Type: "context_menu_action", TabID: tabID, ID: id, Cmd: action}); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	tab.ContextMenu = nil
 	m.mu.Unlock()
 	m.notify()
-	if err := conn.Send(HostMsg{Type: "context_menu_action", TabID: tabID, ID: id, Cmd: action}); err != nil {
-		return err
-	}
 	switch action {
 	case "open_link":
 		opts.URL = menu.Link

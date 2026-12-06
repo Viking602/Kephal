@@ -457,3 +457,69 @@ func TestDimRetryEventSettlesWhenProgressResumes(t *testing.T) {
 		t.Fatalf("expected recovered attempt 2 to settle as completed, got %+v", finalRetryStatus)
 	}
 }
+
+func TestInputConsumedBeforeTurnStartAndFailedTurnClearsPendingSteers(t *testing.T) {
+	srv := startMockDimServer(t, "consumed-first", 4)
+	const sessionID, branchID = "cons-sess", "main"
+	controls := make(chan agent.Control, 2)
+
+	turnNum := 0
+	srv.onCall = func(conn net.Conn, id json.RawMessage, method string, params map[string]any, send func(string, any)) {
+		switch method {
+		case "session.create":
+			srv.replyOK(conn, id, map[string]any{"sessionId": sessionID})
+		case "session.submit":
+			if params["mode"] == "steer" {
+				srv.replyOK(conn, id, map[string]any{"event": map[string]any{"id": "unconsumed-steer"}})
+				// End the active turn as failed without consuming the steer; loop must NOT hang!
+				sendTestTimeline(send, sessionID, branchID, "ev-fail", 210, "turn/end", map[string]any{
+					"turn_id": "turn-fail", "status": "failed", "error": "upstream model failure",
+				})
+				return
+			}
+			turnNum++
+			if turnNum == 1 {
+				srv.replyOK(conn, id, map[string]any{"event": map[string]any{"id": "inp-before-start"}})
+				// Emit input/consumed BEFORE turn/start!
+				sendTestTimeline(send, sessionID, branchID, "ev-cons", 100, "input/consumed", map[string]any{"input_id": "inp-before-start"})
+				sendTestTimeline(send, sessionID, branchID, "ev-start", 101, "turn/start", map[string]any{"turn_id": "turn-ordered"})
+				sendTestTimeline(send, sessionID, branchID, "ev-txt", 102, "step/text", map[string]any{
+					"turn_id": "turn-ordered", "request_id": "req-1", "delta": "ok-ordered",
+				})
+				sendTestTimeline(send, sessionID, branchID, "ev-end", 103, "turn/end", map[string]any{
+					"turn_id": "turn-ordered", "status": "completed",
+				})
+				return
+			}
+			srv.replyOK(conn, id, map[string]any{"event": map[string]any{"id": "inp-fail"}})
+			sendTestTurnStart(send, sessionID, branchID, "turn-fail", "inp-fail")
+			controls <- agent.Control{ID: "steer-1", Kind: "steer", Text: "follow up"}
+		default:
+			srv.replyOK(conn, id, map[string]any{})
+		}
+	}
+
+	ad := NewAdapter("")
+	ad.EndpointOverride = srv.endpoint
+	defer ad.Close()
+	ctx, cancel := context.WithTimeout(agent.WithDataDir(context.Background(), t.TempDir()), 5*time.Second)
+	defer cancel()
+
+	sink1 := &mockSink{}
+	out1 := ad.Execute(ctx, agent.Spec{
+		Thread: domain.Thread{Runtime: "dim"},
+		Run:    domain.Run{Input: "first"},
+	}, sink1, nil)
+	if out1.State != domain.Completed || sink1.combinedText("assistant") != "ok-ordered" {
+		t.Fatalf("expected input/consumed before turn/start to complete, got %+v text=%q", out1, sink1.combinedText("assistant"))
+	}
+
+	sink2 := &mockSink{}
+	out2 := ad.Execute(ctx, agent.Spec{
+		Thread: domain.Thread{Runtime: "dim"},
+		Run:    domain.Run{Input: "second"},
+	}, sink2, controls)
+	if out2.State != domain.Failed {
+		t.Fatalf("expected failed turn with unconsumed steer to terminate immediately, got %+v", out2)
+	}
+}

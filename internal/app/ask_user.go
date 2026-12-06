@@ -223,11 +223,26 @@ func (a *App) cancelHostAsksForRun(runID string) {
 		return
 	}
 	entries := a.asks.takeForRun(runID)
+	if len(entries) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	for _, e := range entries {
 		e.resolve("", true)
+	}
+	for _, e := range entries {
 		if a.db != nil {
-			_ = a.db.ResolveApproval(context.Background(), domain.Approval{ID: e.approvalID}, "expired")
+			_ = a.db.ResolveApproval(ctx, domain.Approval{ID: e.approvalID}, "expired")
 		}
+	}
+}
+
+func (a *App) resolveHostAskApproval(id, state string) {
+	if a.db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = a.db.ResolveApproval(ctx, domain.Approval{ID: id}, state)
 	}
 }
 
@@ -408,9 +423,7 @@ func (a *App) toolAskUserCancel(p ToolParams, r domain.Run) (any, error) {
 	}
 	a.asks.remove(id)
 	entry.resolve("", true)
-	if a.db != nil {
-		_ = a.db.ResolveApproval(context.Background(), domain.Approval{ID: id}, "expired")
-	}
+	a.resolveHostAskApproval(id, "expired")
 	return map[string]bool{"ok": true}, nil
 }
 
@@ -419,7 +432,7 @@ func (a *App) waitHostAskEntry(ctx context.Context, entry *hostAskEntry, wait ti
 	if remaining <= 0 {
 		a.asks.remove(entry.approvalID)
 		entry.resolve("", false)
-		_ = a.db.ResolveApproval(context.Background(), domain.Approval{ID: entry.approvalID}, "expired")
+		a.resolveHostAskApproval(entry.approvalID, "expired")
 		return formatAskDecision(entry.approvalID, entry.questions, "", false, true), nil
 	}
 	expiredTimer := false
@@ -439,13 +452,13 @@ func (a *App) waitHostAskEntry(ctx context.Context, entry *hostAskEntry, wait ti
 		if cancelled {
 			resolveState = "expired"
 		}
-		_ = a.db.ResolveApproval(context.Background(), domain.Approval{ID: entry.approvalID}, resolveState)
+		a.resolveHostAskApproval(entry.approvalID, resolveState)
 		return formatAskDecision(entry.approvalID, entry.questions, decision, cancelled, false), nil
 	case <-timer.C:
 		if expiredTimer || !time.Now().Before(entry.expiresAt) {
 			a.asks.remove(entry.approvalID)
 			entry.resolve("", false)
-			_ = a.db.ResolveApproval(context.Background(), domain.Approval{ID: entry.approvalID}, "expired")
+			a.resolveHostAskApproval(entry.approvalID, "expired")
 			return formatAskDecision(entry.approvalID, entry.questions, "", false, true), nil
 		}
 		return AskUserResult{Status: "pending", ApprovalID: entry.approvalID}, nil

@@ -24,8 +24,11 @@ type claudeAskQuestion struct {
 
 func decodeClaudeControlRequest(requestID string, rawReq json.RawMessage) (streamjson.ControlRequest, bool) {
 	reqID := strings.TrimSpace(requestID)
-	if reqID == "" || len(rawReq) == 0 {
+	if reqID == "" {
 		return streamjson.ControlRequest{}, false
+	}
+	if len(rawReq) == 0 {
+		return streamjson.ControlRequest{RequestID: reqID, AutoDecline: true}, true
 	}
 	var req struct {
 		Subtype   string          `json:"subtype"`
@@ -34,10 +37,10 @@ func decodeClaudeControlRequest(requestID string, rawReq json.RawMessage) (strea
 		Input     json.RawMessage `json:"input"`
 	}
 	if err := json.Unmarshal(rawReq, &req); err != nil {
-		return streamjson.ControlRequest{}, false
+		return streamjson.ControlRequest{RequestID: reqID, AutoDecline: true}, true
 	}
 	if strings.TrimSpace(req.Subtype) != "can_use_tool" {
-		return streamjson.ControlRequest{}, false
+		return streamjson.ControlRequest{RequestID: reqID, Subtype: strings.TrimSpace(req.Subtype), AutoDecline: true}, true
 	}
 	toolName := strings.TrimSpace(req.ToolName)
 	cr := streamjson.ControlRequest{
@@ -155,6 +158,16 @@ func (Codec) BuildControlResponse(req streamjson.ControlRequest, decision string
 		}
 	}
 
+	if req.AutoDecline {
+		return map[string]any{
+			"type": "control_response",
+			"response": map[string]any{
+				"subtype":    "error",
+				"request_id": req.RequestID,
+				"error":      "Unsupported control_request subtype: " + req.Subtype,
+			},
+		}
+	}
 	if decision == "accept" || decision == "acceptForSession" {
 		var updated any = map[string]any{}
 		if len(req.Input) > 0 && json.Valid(req.Input) {

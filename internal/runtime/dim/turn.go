@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -115,7 +116,8 @@ type dimTurn struct {
 	pendingQuestions map[string]pendingQuestionEntry
 	questionThrough  map[string]uint64
 	pendingInputID   string
-	pendingSteers    map[string]bool
+	pendingSteers    map[string]string
+	pendingConsumed  bool
 	observedTurnID   string
 	activeTurnID     string
 	cancelling       bool
@@ -138,6 +140,8 @@ func executeTurn(
 	endpointOverride string,
 	manager *daemonManager,
 ) (outcome agent.Outcome, retryable bool) {
+	ctx, stopAttempt := context.WithCancel(ctx)
+	defer stopAttempt()
 	if ctx.Err() != nil {
 		return agent.StoppedOutcome(ctx), false
 	}
@@ -153,8 +157,77 @@ func executeTurn(
 		profileEnv = append(profileEnv, spec.Profile.Env...)
 	}
 
-	rpc, _, err := manager.connect(ctx, res, profileEnv, endpointOverride)
+	setupCtx, cancelSetup := context.WithCancel(ctx)
+	setupDone := make(chan struct{})
+	var buffered []agent.Control
+	var cancelledPreTurn atomic.Bool
+	var ctrlWatchDone chan struct{}
+	if controls != nil {
+		ctrlWatchDone = make(chan struct{})
+		go func() {
+			defer close(ctrlWatchDone)
+			for {
+				select {
+				case <-setupDone:
+					return
+				case <-ctx.Done():
+					return
+				case ctrl, ok := <-controls:
+					if !ok {
+						return
+					}
+					if ctrl.Kind == "cancel" {
+						cancelledPreTurn.Store(true)
+						cancelSetup()
+						continue
+					}
+					buffered = append(buffered, ctrl)
+				}
+			}
+		}()
+	}
+	stopSetupWatch := func() <-chan agent.Control {
+		close(setupDone)
+		if ctrlWatchDone != nil {
+			<-ctrlWatchDone
+		}
+		cancelSetup()
+		if len(buffered) == 0 {
+			return controls
+		}
+		merged := make(chan agent.Control, len(buffered)+8)
+		for _, c := range buffered {
+			merged <- c
+		}
+		go func() {
+			defer close(merged)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case c, ok := <-controls:
+					if !ok {
+						return
+					}
+					select {
+					case merged <- c:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}()
+		return merged
+	}
+
+	connCtx, cancelConn := context.WithTimeout(setupCtx, 45*time.Second)
+	rpc, _, err := manager.connect(connCtx, res, profileEnv, endpointOverride)
+	cancelConn()
 	if err != nil {
+		_ = stopSetupWatch()
+		if cancelledPreTurn.Load() {
+			return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
+		}
 		return agent.Result(domain.Failed, err.Error()), agent.IsTransientRetryableError(err.Error())
 	}
 
@@ -176,11 +249,18 @@ func executeTurn(
 		approvalBranches: make(map[string]string),
 		pendingQuestions: make(map[string]pendingQuestionEntry),
 		questionThrough:  make(map[string]uint64),
-		pendingSteers:    make(map[string]bool),
+		pendingSteers:    make(map[string]string),
 	}
 
 	defer t.closeSession()
-	if err := t.openSession(ctx); err != nil {
+	openCtx, cancelOpen := context.WithTimeout(setupCtx, 45*time.Second)
+	err = t.openSession(openCtx)
+	cancelOpen()
+	if err != nil {
+		_ = stopSetupWatch()
+		if cancelledPreTurn.Load() {
+			return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
+		}
 		return agent.Result(domain.Failed, err.Error()), agent.IsTransientRetryableError(err.Error())
 	}
 
@@ -191,8 +271,12 @@ func executeTurn(
 
 	// Attach turn-scoped MCP servers via Dim's TemporaryMcp lease protocol.
 	if spec.Profile != nil && !ephemeral && len(spec.Profile.MCPServers) > 0 {
-		detachMCP, mcpErr := attachTemporaryMCP(ctx, t.rpc, t.sessionID, spec.Profile.MCPServers, spec.Tools)
+		detachMCP, mcpErr := attachTemporaryMCP(setupCtx, t.rpc, t.sessionID, spec.Profile.MCPServers, spec.Tools)
 		if mcpErr != nil {
+			if cancelledPreTurn.Load() {
+				_ = stopSetupWatch()
+				return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
+			}
 			t.seq++
 			_ = sink.Update(agent.Update{
 				ID:     fmt.Sprintf("dim-mcp-warn-%d", t.seq),
@@ -211,37 +295,62 @@ func executeTurn(
 		prompt = agent.FormatSkillsForStreamPrompt("dim", prompt, spec.Run.Skills)
 	}
 	if strings.HasPrefix(prompt, "/compact") && (prompt == "/compact" || strings.HasPrefix(prompt, "/compact ")) {
-		return t.runCompact(ctx), false
+		turnControls := stopSetupWatch()
+		if cancelledPreTurn.Load() {
+			return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
+		}
+		return t.runCompact(ctx, turnControls), false
 	}
 
-	content, err := t.buildUserContent(ctx, prompt)
+	buildCtx, cancelBuild := context.WithTimeout(setupCtx, 30*time.Second)
+	content, err := t.buildUserContent(buildCtx, prompt)
+	cancelBuild()
 	if err != nil {
+		_ = stopSetupWatch()
+		if cancelledPreTurn.Load() {
+			return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
+		}
 		return agent.Result(domain.Failed, err.Error()), false
 	}
 	if len(content) == 0 {
+		_ = stopSetupWatch()
 		return agent.Result(domain.Failed, "empty user input"), false
 	}
 	if t.attachedRunning {
-		t.restoreQuestions(ctx)
+		t.restoreQuestions(setupCtx)
 	}
 
 	subID, err := newUUIDv4()
 	if err != nil {
+		_ = stopSetupWatch()
 		return agent.Result(domain.Failed, err.Error()), false
 	}
 	var subRes sessionSubmitResult
-	if err := t.rpc.Call(ctx, "session.submit", sessionSubmitParams{
+	subCtx, cancelSub := context.WithTimeout(setupCtx, 30*time.Second)
+	err = t.rpc.Call(subCtx, "session.submit", sessionSubmitParams{
 		SessionID:    t.sessionID,
 		SubmissionID: subID,
 		BranchID:     t.branchID,
 		User:         &userInputWire{Content: content},
 		Mode:         "queue",
-	}, &subRes); err != nil {
+	}, &subRes)
+	cancelSub()
+	if err != nil {
+		_ = stopSetupWatch()
+		if cancelledPreTurn.Load() || ctx.Err() != nil {
+			// The daemon may have received the submit even though the caller
+			// canceled before its reply. Stop the branch explicitly.
+			return t.interruptSubmittedTurn(), false
+		}
 		return agent.Result(domain.Failed, "dim session.submit failed: "+err.Error()), agent.IsTransientRetryableError(err.Error())
 	}
 	t.pendingInputID = subRes.Event.ID
 
-	return t.loop(ctx, controls)
+	turnControls := stopSetupWatch()
+	if cancelledPreTurn.Load() {
+		return t.interruptSubmittedTurn(), false
+	}
+	return t.loop(ctx, turnControls)
 }
 
 func (t *dimTurn) openSession(ctx context.Context) error {
@@ -682,7 +791,7 @@ func (t *dimTurn) buildUserContent(ctx context.Context, prompt string) ([]conten
 	return blocks, nil
 }
 
-func (t *dimTurn) runCompact(ctx context.Context) agent.Outcome {
+func (t *dimTurn) runCompact(ctx context.Context, controls <-chan agent.Control) agent.Outcome {
 	t.seq++
 	id := fmt.Sprintf("dim-compact-%d", t.seq)
 	_ = t.sink.Update(agent.Update{
@@ -692,36 +801,84 @@ func (t *dimTurn) runCompact(ctx context.Context) agent.Outcome {
 		Text:   marshalJSONString(map[string]any{"status": "running", "message": "Compacting conversation context..."}),
 		Status: "inProgress",
 	})
-	var res struct {
-		Status string `json:"status"`
-		Reason string `json:"reason,omitempty"`
+	compactCtx, cancelCompact := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancelCompact()
+
+	type compactResult struct {
+		status string
+		reason string
+		err    error
 	}
-	err := t.rpc.Call(ctx, "session.context.compact", map[string]any{
-		"sessionId": t.sessionID,
-		"branchId":  t.branchID,
-	}, &res)
-	if err != nil {
-		_ = t.sink.Update(agent.Update{
-			ID:     id,
-			Kind:   "event",
-			Title:  "compaction",
-			Text:   marshalJSONString(map[string]any{"status": "failed", "message": err.Error()}),
-			Status: "failed",
-		})
-		return agent.Result(domain.Failed, err.Error())
+	done := make(chan compactResult, 1)
+	go func() {
+		var res struct {
+			Status string `json:"status"`
+			Reason string `json:"reason,omitempty"`
+		}
+		err := t.rpc.Call(compactCtx, "session.context.compact", map[string]any{
+			"sessionId": t.sessionID,
+			"branchId":  t.branchID,
+		}, &res)
+		done <- compactResult{status: res.Status, reason: res.Reason, err: err}
+	}()
+
+	cancelled := false
+	for {
+		select {
+		case <-ctx.Done():
+			return agent.StoppedOutcome(ctx)
+		case ctrl, ok := <-controls:
+			if !ok {
+				controls = nil
+				continue
+			}
+			switch ctrl.Kind {
+			case "cancel":
+				if !cancelled {
+					cancelled = true
+					cancelCompact()
+					go func() { _ = t.stopTurn("", "cancelled") }()
+				}
+			case "steer":
+				if ctrl.ID != "" {
+					_ = t.sink.Update(agent.Update{ID: ctrl.ID, Kind: "steer", Status: "declined"})
+				}
+			}
+		case res := <-done:
+			if res.err != nil {
+				if cancelled {
+					_ = t.sink.Update(agent.Update{
+						ID:     id,
+						Kind:   "event",
+						Title:  "compaction",
+						Text:   marshalJSONString(map[string]any{"status": "cancelled", "message": "Compaction interrupted."}),
+						Status: "failed",
+					})
+					return agent.Result(domain.Interrupted, "Dim compaction interrupted.")
+				}
+				_ = t.sink.Update(agent.Update{
+					ID:     id,
+					Kind:   "event",
+					Title:  "compaction",
+					Text:   marshalJSONString(map[string]any{"status": "failed", "message": res.err.Error()}),
+					Status: "failed",
+				})
+				return agent.Result(domain.Failed, res.err.Error())
+			}
+			msg := "Context compaction completed."
+			if strings.EqualFold(res.status, "skipped") && res.reason != "" {
+				msg = "Compaction skipped: " + res.reason
+			}
+			_ = t.sink.Update(agent.Update{
+				ID:     id,
+				Kind:   "event",
+				Title:  "compaction",
+				Text:   marshalJSONString(map[string]any{"status": res.status, "message": msg}),
+				Status: "completed",
+			})
+			return agent.Result(domain.Completed, "")
+		}
 	}
-	msg := "Context compaction completed."
-	if strings.EqualFold(res.Status, "skipped") && res.Reason != "" {
-		msg = "Compaction skipped: " + res.Reason
-	}
-	_ = t.sink.Update(agent.Update{
-		ID:     id,
-		Kind:   "event",
-		Title:  "compaction",
-		Text:   marshalJSONString(map[string]any{"status": res.Status, "message": msg}),
-		Status: "completed",
-	})
-	return agent.Result(domain.Completed, "")
 }
 
 func (t *dimTurn) loop(ctx context.Context, controls <-chan agent.Control) (agent.Outcome, bool) {
@@ -729,13 +886,31 @@ func (t *dimTurn) loop(ctx context.Context, controls <-chan agent.Control) (agen
 	defer ticker.Stop()
 
 	var (
-		stopAfter <-chan time.Time
-		stopped   <-chan error
+		stopAfter  <-chan time.Time
+		stopped    <-chan error
+		steerTimer *time.Timer
+		steerGrace <-chan time.Time
 	)
+	stopSteerTimer := func() {
+		if steerTimer != nil {
+			steerTimer.Stop()
+			steerTimer = nil
+		}
+		steerGrace = nil
+	}
+	defer stopSteerTimer()
 
 	for {
-		if t.turnEnded && len(t.pendingSteers) == 0 {
+		if t.turnEnded && len(t.pendingSteers) == 0 && !t.pendingConsumed {
 			return t.finalizeOutcome(), t.shouldRetry()
+		}
+		if t.turnEnded && (len(t.pendingSteers) > 0 || t.pendingConsumed) {
+			if steerTimer == nil {
+				steerTimer = time.NewTimer(5 * time.Second)
+				steerGrace = steerTimer.C
+			}
+		} else {
+			stopSteerTimer()
 		}
 
 		select {
@@ -743,15 +918,17 @@ func (t *dimTurn) loop(ctx context.Context, controls <-chan agent.Control) (agen
 			if !t.cancelling {
 				_ = t.stopTurn(t.pendingInputID, "context_cancelled")
 			}
+			t.declinePendingSteers()
 			t.finishAll("interrupted")
 			return agent.StoppedOutcome(ctx), false
 
 		case <-t.rpc.Closed():
 			// The last frame may have ended the turn before the socket closed.
 			queueErr := t.drainNotifications(ctx)
-			if t.turnEnded && len(t.pendingSteers) == 0 {
+			if t.turnEnded && len(t.pendingSteers) == 0 && !t.pendingConsumed {
 				return t.finalizeOutcome(), t.shouldRetry()
 			}
+			t.declinePendingSteers()
 			if t.cancelling {
 				t.finishAll("interrupted")
 				return agent.Result(domain.Interrupted, "Dim session interrupted."), false
@@ -784,10 +961,20 @@ func (t *dimTurn) loop(ctx context.Context, controls <-chan agent.Control) (agen
 			case "approval":
 				t.handleApprovalDecision(ctrl.ID, ctrl.Decision)
 			case "steer":
-				t.handleSteer(ctx, ctrl.Text)
+				t.handleSteer(ctx, ctrl)
+			}
+
+		case <-steerGrace:
+			steerTimer = nil
+			steerGrace = nil
+			t.declinePendingSteers()
+			t.pendingConsumed = false
+			if t.turnEnded {
+				return t.finalizeOutcome(), t.shouldRetry()
 			}
 
 		case <-stopAfter:
+			t.declinePendingSteers()
 			t.finishAll("interrupted")
 			return agent.Result(domain.Interrupted, "Dim did not confirm turn stop before timeout."), false
 
@@ -797,10 +984,11 @@ func (t *dimTurn) loop(ctx context.Context, controls <-chan agent.Control) (agen
 				// The stop reply is a delivery barrier. A withdrawn or idle input
 				// can settle without emitting a turn/end for this run.
 				_ = t.drainNotifications(ctx)
-				if !t.turnEnded || len(t.pendingSteers) > 0 {
+				if !t.turnEnded || len(t.pendingSteers) > 0 || t.pendingConsumed {
 					t.endTurn("cancelled", "Dim session interrupted.")
 				}
-				clear(t.pendingSteers)
+				t.declinePendingSteers()
+				t.pendingConsumed = false
 			}
 
 		case now := <-ticker.C:
@@ -814,6 +1002,7 @@ func (t *dimTurn) loop(ctx context.Context, controls <-chan agent.Control) (agen
 				if !t.cancelling {
 					_ = t.stopTurn(t.pendingInputID, "notification_overflow")
 				}
+				t.declinePendingSteers()
 				t.finishAll("failed")
 				return agent.Result(domain.Failed, err.Error()), false
 			}
@@ -825,7 +1014,7 @@ func (t *dimTurn) loop(ctx context.Context, controls <-chan agent.Control) (agen
 func (t *dimTurn) drainNotifications(ctx context.Context) error {
 	notices, err := t.events.drain()
 	for _, notice := range notices {
-		if t.turnEnded && len(t.pendingSteers) == 0 {
+		if t.turnEnded && len(t.pendingSteers) == 0 && !t.pendingConsumed {
 			break
 		}
 		t.handleNotification(ctx, notice)
@@ -856,13 +1045,35 @@ func (t *dimTurn) stopTurn(inputID, reason string) error {
 	}, nil)
 }
 
-func (t *dimTurn) handleSteer(ctx context.Context, text string) {
-	text = strings.TrimSpace(text)
-	if text == "" {
+func (t *dimTurn) interruptSubmittedTurn() agent.Outcome {
+	if err := t.stopTurn(t.pendingInputID, "cancelled"); err != nil {
+		return agent.Result(domain.Interrupted, "Dim session stop could not be confirmed: "+err.Error())
+	}
+	return agent.Result(domain.Interrupted, "Dim session interrupted.")
+}
+
+func (t *dimTurn) declinePendingSteers() {
+	for inputID, ctrlID := range t.pendingSteers {
+		if ctrlID != "" {
+			_ = t.sink.Update(agent.Update{ID: ctrlID, Kind: "steer", Status: "declined"})
+		}
+		delete(t.pendingSteers, inputID)
+	}
+}
+
+func (t *dimTurn) handleSteer(ctx context.Context, ctrl agent.Control) {
+	text := strings.TrimSpace(ctrl.Text)
+	if t.cancelling || text == "" {
+		if ctrl.ID != "" {
+			_ = t.sink.Update(agent.Update{ID: ctrl.ID, Kind: "steer", Status: "declined"})
+		}
 		return
 	}
 	subID, err := newUUIDv4()
 	if err != nil {
+		if ctrl.ID != "" {
+			_ = t.sink.Update(agent.Update{ID: ctrl.ID, Kind: "steer", Status: "declined"})
+		}
 		return
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -874,8 +1085,17 @@ func (t *dimTurn) handleSteer(ctx context.Context, text string) {
 		BranchID:     t.branchID,
 		User:         &userInputWire{Content: []contentBlockWire{{Type: "text", Text: text}}},
 		Mode:         "steer",
-	}, &subRes); err == nil && subRes.Event.ID != "" {
-		t.pendingSteers[subRes.Event.ID] = true
+	}, &subRes); err != nil {
+		if ctrl.ID != "" {
+			_ = t.sink.Update(agent.Update{ID: ctrl.ID, Kind: "steer", Status: "declined"})
+		}
+		return
+	}
+	if subRes.Event.ID != "" {
+		t.pendingSteers[subRes.Event.ID] = ctrl.ID
+	}
+	if ctrl.ID != "" {
+		_ = t.sink.Update(agent.Update{ID: ctrl.ID, Kind: "steer", Status: "acknowledged"})
 	}
 }
 
@@ -1181,6 +1401,10 @@ func (t *dimTurn) handleTurnBoundary(eventType string, data json.RawMessage) boo
 		var started turnStartDataWire
 		if json.Unmarshal(data, &started) == nil && started.TurnID != "" {
 			t.observedTurnID = started.TurnID
+			if t.pendingConsumed {
+				t.pendingConsumed = false
+				t.startObservedTurn()
+			}
 		}
 	case "input/consumed", "input/deleted":
 		var input inputEventDataWire
@@ -1188,16 +1412,27 @@ func (t *dimTurn) handleTurnBoundary(eventType string, data json.RawMessage) boo
 			return true
 		}
 		initial := input.InputID == t.pendingInputID
-		steered := t.pendingSteers[input.InputID]
+		ctrlID, steered := t.pendingSteers[input.InputID]
 		if initial {
 			t.pendingInputID = ""
 		}
 		delete(t.pendingSteers, input.InputID)
 		if eventType == "input/consumed" && (initial || (steered && t.pendingInputID == "")) {
-			t.startObservedTurn()
-		} else if eventType == "input/deleted" && initial {
-			clear(t.pendingSteers)
-			t.endTurn("cancelled", "Dim withdrew the input before the turn started.")
+			if t.observedTurnID != "" && t.observedTurnID != t.activeTurnID {
+				t.pendingConsumed = false
+				t.startObservedTurn()
+			} else if t.activeTurnID == "" || t.turnEnded {
+				t.pendingConsumed = true
+			}
+		} else if eventType == "input/deleted" {
+			if steered && ctrlID != "" {
+				_ = t.sink.Update(agent.Update{ID: ctrlID, Kind: "steer", Status: "declined"})
+			}
+			if initial {
+				t.declinePendingSteers()
+				t.pendingConsumed = false
+				t.endTurn("cancelled", "Dim withdrew the input before the turn started.")
+			}
 		}
 	case "turn/end":
 		var ended turnEndDataWire
@@ -1231,18 +1466,23 @@ func (t *dimTurn) endTurn(status, reason string) {
 	t.turnEnded = true
 	t.turnEndStatus = status
 	t.turnEndReason = reason
+	if !strings.EqualFold(status, "completed") || t.cancelling {
+		t.declinePendingSteers()
+		t.pendingConsumed = false
+	}
 	t.finishAll(mapTurnStatusToUpdateStatus(status))
 }
 
 func (t *dimTurn) endSession(reason string) {
-	if !t.turnEnded || len(t.pendingSteers) > 0 {
+	if !t.turnEnded || len(t.pendingSteers) > 0 || t.pendingConsumed {
 		status := "failed"
 		if t.cancelling {
 			status = "cancelled"
 		}
 		t.endTurn(status, reason)
 	}
-	clear(t.pendingSteers)
+	t.declinePendingSteers()
+	t.pendingConsumed = false
 }
 
 func (t *dimTurn) restoreQuestions(ctx context.Context) {

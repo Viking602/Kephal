@@ -927,6 +927,9 @@ func inferActiveOrbPhase(history []domain.Entry, runID string, state domain.Stat
 		}
 		break
 	}
+	if ph, ok := runningTool(); ok {
+		return ph
+	}
 	return phaseThinking
 }
 

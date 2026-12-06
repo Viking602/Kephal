@@ -36,20 +36,20 @@ type StorageMaintainParams struct {
 }
 
 type StorageOverview struct {
-	Store               store.StorageStats `json:"store"`
-	RuntimeProfileBytes map[string]int64   `json:"runtime_profile_bytes"`
-	AttachmentsBytes    int64              `json:"attachments_bytes"`
-	TotalManagedBytes   int64              `json:"total_managed_bytes"`
+	Store               store.StorageStats   `json:"store"`
+	RuntimeProfileBytes map[string]int64     `json:"runtime_profile_bytes"`
+	AttachmentsBytes    int64                `json:"attachments_bytes"`
+	TotalManagedBytes   int64                `json:"total_managed_bytes"`
 	StorageConfig       domain.StorageConfig `json:"storage_config"`
 }
 
 type StorageMaintainResult struct {
-	DB                     store.MaintainReport `json:"db"`
-	ArtifactsDeleted       int                  `json:"artifacts_deleted"`
-	ArtifactsFreedBytes    int64                `json:"artifacts_freed_bytes"`
-	AutoArchivedThreads    int                  `json:"auto_archived_threads"`
-	NativeSessionsEvicted  int                  `json:"native_sessions_evicted"`
-	NativeCacheFreedBytes  int64                `json:"native_cache_freed_bytes"`
+	DB                    store.MaintainReport `json:"db"`
+	ArtifactsDeleted      int                  `json:"artifacts_deleted"`
+	ArtifactsFreedBytes   int64                `json:"artifacts_freed_bytes"`
+	AutoArchivedThreads   int                  `json:"auto_archived_threads"`
+	NativeSessionsEvicted int                  `json:"native_sessions_evicted"`
+	NativeCacheFreedBytes int64                `json:"native_cache_freed_bytes"`
 }
 
 func (a *App) archiveThread(ctx context.Context, p ArchiveThreadParams) (store.ArchiveResult, error) {
@@ -57,6 +57,11 @@ func (a *App) archiveThread(ctx context.Context, p ArchiveThreadParams) (store.A
 	if tid == "" {
 		return store.ArchiveResult{}, fmt.Errorf("%w: thread ID is required", domain.ErrInvalid)
 	}
+	unlock, err := a.lockEntity(ctx, "thread:"+tid)
+	if err != nil {
+		return store.ArchiveResult{}, err
+	}
+	defer unlock()
 	mode := strings.TrimSpace(p.Mode)
 	if mode == "" {
 		mode = domain.NormalizeStorageConfig(a.runtimeSettings().Storage).ArchiveMode
@@ -80,6 +85,11 @@ func (a *App) unarchiveThread(ctx context.Context, threadID string) (domain.Thre
 	if tid == "" {
 		return domain.Thread{}, fmt.Errorf("%w: thread ID is required", domain.ErrInvalid)
 	}
+	unlock, err := a.lockEntity(ctx, "thread:"+tid)
+	if err != nil {
+		return domain.Thread{}, err
+	}
+	defer unlock()
 	return a.db.UnarchiveThread(ctx, tid)
 }
 
@@ -178,8 +188,13 @@ func (a *App) runAutoArchivePass(ctx context.Context, limit int) (archivedCount 
 		if ctx.Err() != nil || a.isStopping() {
 			break
 		}
+		unlock, err := a.lockEntity(ctx, "thread:"+id)
+		if err != nil {
+			break
+		}
 		res, aerr := a.db.ArchiveThread(ctx, id, store.ArchiveOptions{Mode: cfg.ArchiveMode})
 		if aerr != nil {
+			unlock()
 			continue
 		}
 		archivedCount++
@@ -187,6 +202,7 @@ func (a *App) runAutoArchivePass(ctx context.Context, limit int) (archivedCount 
 		if len(res.EvictedNativeSessions) > 0 {
 			nativeFreed += a.reclaimNativeSessions(res.EvictedNativeSessions)
 		}
+		unlock()
 		if res.PrunedArtifacts > 0 {
 			_, _ = a.gcOrphanArtifacts()
 		}
@@ -238,14 +254,20 @@ func (a *App) runNativeCacheGCPass(ctx context.Context) (evictedCount int, freed
 				remaining--
 				continue
 			}
+			unlock, err := a.lockEntity(ctx, "thread:"+th.ID)
+			if err != nil {
+				break
+			}
 			entries, _ := a.db.ThreadTimeline(th.ID)
 			summary := store.BuildArchiveHandoffSummary(th, entries)
 			a.evictThreadSessions([]string{th.ID})
 			if err := a.db.MarkNativeSessionEvicted(ctx, th.ID, rt, summary); err != nil {
+				unlock()
 				remaining--
 				continue
 			}
 			reclaimed := a.reclaimNativeSessions(map[string]string{rt: sid})
+			unlock()
 			evictedCount++
 			freedBytes += reclaimed
 			curBytes -= reclaimed
@@ -438,8 +460,8 @@ func dirSizeBytes(root string) int64 {
 func (a *App) storageMaintenanceLoop(ctx context.Context) {
 	// Wait briefly after startup so cold-start UI & initial probes never contend with housekeeping.
 	const (
-		initialDelay    = 45 * time.Second
-		maintainPeriod  = 15 * time.Minute
+		initialDelay   = 45 * time.Second
+		maintainPeriod = 15 * time.Minute
 	)
 	timer := time.NewTimer(initialDelay)
 	defer timer.Stop()

@@ -25,6 +25,8 @@ const (
 	binarySniffBytes         = 8 << 10
 )
 
+var artifactWriteMu sync.RWMutex
+
 type SnapshotFile struct {
 	Change
 	Digest    string
@@ -302,21 +304,27 @@ func SaveArtifact(dir, runID, kind string, value any) (domain.Artifact, error) {
 			return domain.Artifact{}, errors.New("zstd encoder unavailable")
 		}
 		compressed := enc.EncodeAll(raw, make([]byte, 0, len(raw)/4+64))
+		artifactWriteMu.RLock()
 		temp, err := os.CreateTemp(parent, ".artifact-")
 		if err != nil {
+			artifactWriteMu.RUnlock()
 			return domain.Artifact{}, err
 		}
-		defer os.Remove(temp.Name())
 		_, writeErr := temp.Write(compressed)
 		if writeErr == nil {
 			writeErr = temp.Sync()
 		}
 		if err = errors.Join(writeErr, temp.Close()); err != nil {
+			_ = os.Remove(temp.Name())
+			artifactWriteMu.RUnlock()
 			return domain.Artifact{}, err
 		}
 		if err := os.Rename(temp.Name(), zstPath); err != nil {
+			_ = os.Remove(temp.Name())
+			artifactWriteMu.RUnlock()
 			return domain.Artifact{}, err
 		}
+		artifactWriteMu.RUnlock()
 		// Clean up any legacy uncompressed duplicate once the zstd file is safely on disk.
 		_ = os.Remove(legacyPath)
 	}
@@ -387,6 +395,8 @@ func DeleteArtifactFile(dir, digest string) int64 {
 // GCArtifacts removes unreferenced artifact files and stale temporary files from <dir>/artifacts.
 // It never removes subdirectories such as artifacts/cua.
 func GCArtifacts(dir string, keepDigests map[string]struct{}) (deleted int, freedBytes int64, err error) {
+	artifactWriteMu.Lock()
+	defer artifactWriteMu.Unlock()
 	parent := filepath.Join(dir, "artifacts")
 	entries, err := os.ReadDir(parent)
 	if err != nil {

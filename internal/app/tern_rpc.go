@@ -66,18 +66,23 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 				}
 			}
 		}
-		a.mu.Lock()
-		next := a.settings.Clone()
-		next.CLITerminal = norm
-		if err := SaveRuntimeSettings(a.dataDir, next); err != nil {
-			a.mu.Unlock()
+		unlock, err := a.lockEntity(ctx, "settings")
+		if err != nil {
 			return nil, err
 		}
+		defer unlock()
+		next := a.runtimeSettings()
+		next.CLITerminal = norm
+		if err := SaveRuntimeSettings(a.dataDir, next); err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
 		a.settings = next
 		a.mu.Unlock()
 		if a.tern != nil {
 			a.tern.SetConfig(next.CLITerminal)
 		}
+		unlock()
 		return a.cliCapabilities(false), nil
 
 	case "tern.status":
@@ -197,15 +202,6 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 	}
 }
 
-func (a *App) projectByID(ctx context.Context, projectID string) (domain.Project, error) {
-	snap, err := a.db.Snapshot(ctx, "")
-	if err != nil {
-		return domain.Project{}, err
-	}
-	for _, p := range snap.Projects {
-		if p.ID == projectID {
-			return p, nil
-		}
-	}
-	return domain.Project{}, domain.ErrNotFound
+func (a *App) projectByID(_ context.Context, projectID string) (domain.Project, error) {
+	return a.db.Project(projectID)
 }

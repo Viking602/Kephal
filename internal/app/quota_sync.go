@@ -424,7 +424,7 @@ func (a *App) lifecycleCtx() context.Context {
 
 func (a *App) notifyQuotaUpdated(rt string) {
 	rt = strings.ToLower(strings.TrimSpace(rt))
-	if a.db == nil || rt == "" || a.isStopping() {
+	if a.db == nil || rt == "" || a.isStopping() || a.lifecycleCtx().Err() != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(a.lifecycleCtx(), 2*time.Second)
@@ -482,11 +482,13 @@ func (a *App) onTaskAuthFailure(rt string) {
 func (a *App) scheduleAutoQuotaSync(rt string, jitter time.Duration) {
 	qs := a.ensureQuotaSync()
 	ctx := a.lifecycleCtx()
-	if a.isStopping() || ctx.Err() != nil {
+	a.mu.Lock()
+	if a.stopping || ctx.Err() != nil {
+		a.mu.Unlock()
 		qs.clearPending(rt)
 		return
 	}
-	go func() {
+	a.workers.Go(func() {
 		defer qs.clearPending(rt)
 		if jitter > 0 {
 			timer := time.NewTimer(jitter)
@@ -501,7 +503,8 @@ func (a *App) scheduleAutoQuotaSync(rt string, jitter time.Duration) {
 			return
 		}
 		a.runBackgroundQuotaSync(ctx, rt)
-	}()
+	})
+	a.mu.Unlock()
 }
 
 func isNonSubscriptionQuotaAuth(method string) bool {
@@ -586,13 +589,20 @@ func (a *App) pollDueQuotas(ctx context.Context) {
 			continue
 		}
 		rtID := rt
-		go func() {
+		a.mu.Lock()
+		if a.stopping || ctx.Err() != nil {
+			a.mu.Unlock()
+			qs.clearPending(rtID)
+			return
+		}
+		a.workers.Go(func() {
 			defer qs.clearPending(rtID)
 			if a.isStopping() || ctx.Err() != nil {
 				return
 			}
 			a.runBackgroundQuotaSync(ctx, rtID)
-		}()
+		})
+		a.mu.Unlock()
 	}
 }
 

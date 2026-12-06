@@ -188,9 +188,13 @@ func (a *App) startRuntimeAuth(ctx context.Context, action string, p AuthLoginPa
 	a.auth.cancels[rt] = cancel
 	a.auth.mu.Unlock()
 
-	a.workers.Go(func() {
+	if !a.startBackgroundWork(func() {
 		a.runRuntimeAuth(jobCtx, cancel, rt, action, cmd, cfg)
-	})
+	}) {
+		cancel()
+		a.finishRuntimeAuth(rt, AuthCancelled, "Authentication cancelled during shutdown.", nil)
+		return AuthJob{}, domain.ErrConflict
+	}
 	return job, nil
 }
 
@@ -213,17 +217,31 @@ func (a *App) cancelRuntimeAuth(p AuthLoginParams) (AuthJob, error) {
 	return job, nil
 }
 
-func (a *App) sendRuntimeAuthInput(p AuthInputParams) (AuthJob, error) {
+func (a *App) sendRuntimeAuthInput(ctx context.Context, p AuthInputParams) (AuthJob, error) {
 	rt := strings.ToLower(strings.TrimSpace(p.Runtime))
 	if !RuntimeSupportsNativeOAuth(rt) {
 		return AuthJob{}, fmt.Errorf("%w: unknown OAuth runtime %q", domain.ErrInvalid, p.Runtime)
 	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	unlock, err := a.lockEntity(ctx, "auth-input:"+rt)
+	if err != nil {
+		return AuthJob{}, err
+	}
+	defer unlock()
 	a.auth.mu.Lock()
 	stdin := a.auth.stdins[rt]
 	job := a.auth.jobs[rt]
 	a.auth.mu.Unlock()
 	if job.State != AuthRunning || stdin == nil {
 		return job, fmt.Errorf("%w: no active login prompt for %s", domain.ErrInvalid, rt)
+	}
+	deadline, _ := ctx.Deadline()
+	if p, ok := stdin.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		if err := p.SetWriteDeadline(deadline); err != nil {
+			return job, err
+		}
+		defer p.SetWriteDeadline(time.Time{})
 	}
 	line := strings.TrimRight(p.Text, "\r\n") + "\n"
 	if _, err := io.WriteString(stdin, line); err != nil {
@@ -357,32 +375,26 @@ func extractAuthHints(output string) (authURL, userCode, email string) {
 
 func (a *App) runRuntimeAuth(ctx context.Context, cancel context.CancelFunc, rt, action string, cmd *exec.Cmd, cfg domain.RuntimeConfig) {
 	defer cancel()
-	defer func() {
-		a.auth.mu.Lock()
-		delete(a.auth.cancels, rt)
-		if w := a.auth.stdins[rt]; w != nil {
-			_ = w.Close()
-			delete(a.auth.stdins, rt)
-		}
-		a.auth.mu.Unlock()
-	}()
 
-	stdinPipe, err := cmd.StdinPipe()
+	stdinPipe, childIn, err := platform.OpenChildInputPipe()
 	if err != nil {
 		a.finishRuntimeAuth(rt, AuthFailed, "Failed to open stdin pipe: "+err.Error(), nil)
 		return
 	}
-	pr, pw, err := os.Pipe()
+	defer stdinPipe.Close()
+	pr, pw, err := platform.OpenChildOutputPipe()
 	if err != nil {
-		_ = stdinPipe.Close()
+		_ = childIn.Close()
 		a.finishRuntimeAuth(rt, AuthFailed, err.Error(), nil)
 		return
 	}
+	cmd.Stdin = childIn
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 	platform.Hide(cmd)
 
 	proc, err := platform.Start(cmd)
+	_ = childIn.Close()
 	_ = pw.Close()
 	if err != nil {
 		_ = pr.Close()
@@ -436,17 +448,11 @@ func (a *App) runRuntimeAuth(ctx context.Context, cancel context.CancelFunc, rt,
 	case <-readDone:
 		_ = pr.Close()
 	case <-time.After(500 * time.Millisecond):
-		// A detached grandchild (such as a browser) may still hold the write end
-		// of the pipe. Proceed with login completion and close pr once EOF arrives.
-		go func() {
-			<-readDone
-			_ = pr.Close()
-		}()
+		_ = pr.Close()
+		<-readDone
 	}
 
-	a.auth.mu.Lock()
 	email := observedEmail
-	a.auth.mu.Unlock()
 
 	if ctx.Err() != nil {
 		state := AuthCancelled
@@ -483,7 +489,7 @@ func (a *App) runRuntimeAuth(ctx context.Context, cancel context.CancelFunc, rt,
 	}
 
 	var freshAcc *agent.AccountInfo
-	probeCtx, probeCancel := context.WithTimeout(context.Background(), 25*time.Second)
+	probeCtx, probeCancel := context.WithTimeout(ctx, 25*time.Second)
 	defer probeCancel()
 	if ad, ok := a.adapters[rt]; ok {
 		fresh := a.probeOneWithOptions(probeCtx, rt, ad, a.runtimeConfig(rt), true, true, true)
@@ -514,6 +520,9 @@ func (a *App) runRuntimeAuth(ctx context.Context, cancel context.CancelFunc, rt,
 
 func (a *App) finishRuntimeAuth(rt string, state AuthJobState, message string, acc *agent.AccountInfo) {
 	a.auth.mu.Lock()
+	stdin := a.auth.stdins[rt]
+	delete(a.auth.stdins, rt)
+	delete(a.auth.cancels, rt)
 	j := a.auth.jobs[rt]
 	j.State = state
 	j.Message = message
@@ -524,4 +533,7 @@ func (a *App) finishRuntimeAuth(rt string, state AuthJobState, message string, a
 	j.FinishedAt = time.Now().UTC()
 	a.auth.jobs[rt] = j
 	a.auth.mu.Unlock()
+	if stdin != nil {
+		_ = stdin.Close()
+	}
 }

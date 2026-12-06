@@ -3,6 +3,8 @@
 package ui
 
 import (
+	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/egoist/mygo"
@@ -63,14 +65,31 @@ func (h *browserSurfaceHub) platformDisplayRefreshRate(win *mygo.Window) int32 {
 	return browserDisplayRefreshRate(win.NativeHandle())
 }
 
+var (
+	uiRefreshCacheMu  sync.Mutex
+	uiLastMonitor     uintptr
+	uiLastRefreshRate int32
+	uiLastRefreshAt   time.Time
+)
+
 func browserDisplayRefreshRate(hwnd uintptr) int32 {
 	if uiProcEnumDisplaySettingsW.Find() != nil {
 		return 60
 	}
-	var devName *uint16
+	var (
+		devName *uint16
+		mon     uintptr
+	)
 	if hwnd != 0 && uiProcMonitorFromWindow.Find() == nil && uiProcGetMonitorInfoW.Find() == nil {
-		mon, _, _ := uiProcMonitorFromWindow.Call(hwnd, uiMonitorDefaultToNearest)
+		mon, _, _ = uiProcMonitorFromWindow.Call(hwnd, uiMonitorDefaultToNearest)
 		if mon != 0 {
+			uiRefreshCacheMu.Lock()
+			if mon == uiLastMonitor && uiLastRefreshRate >= 60 && time.Since(uiLastRefreshAt) < 5*time.Second {
+				cached := uiLastRefreshRate
+				uiRefreshCacheMu.Unlock()
+				return cached
+			}
+			uiRefreshCacheMu.Unlock()
 			var mi uiMonitorInfoExW
 			mi.cbSize = uint32(unsafe.Sizeof(mi))
 			r, _, _ := uiProcGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi)))
@@ -89,5 +108,13 @@ func browserDisplayRefreshRate(hwnd uintptr) int32 {
 	if r == 0 || dm.displayFrequency < 60 {
 		return 60
 	}
-	return targetBrowserFrameRate(int32(dm.displayFrequency))
+	hz := targetBrowserFrameRate(int32(dm.displayFrequency))
+	if mon != 0 {
+		uiRefreshCacheMu.Lock()
+		uiLastMonitor = mon
+		uiLastRefreshRate = hz
+		uiLastRefreshAt = time.Now()
+		uiRefreshCacheMu.Unlock()
+	}
+	return hz
 }

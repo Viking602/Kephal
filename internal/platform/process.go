@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 type Process struct {
@@ -218,6 +219,7 @@ func VersionWithEnv(ctx context.Context, path string, prefixArgs, env []string) 
 	args = append(args, prefixArgs...)
 	args = append(args, "--version")
 	c := exec.CommandContext(ctx, path, args...)
+	c.WaitDelay = 2 * time.Second
 	if len(env) > 0 {
 		c.Env = env
 	}

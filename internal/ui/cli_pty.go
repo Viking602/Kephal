@@ -121,7 +121,7 @@ func (s *desktop) ensureCLIBuiltinPTYAttached(blockID string) {
 		})
 		canceled := attachCtx.Err() != nil
 		attachCancel()
-		s.post(func() {
+		if !s.post(func() {
 			pv.busy = false
 			pv.attachCancel = nil
 			if canceled || pv.closed || s.isBlockClosing(blockID) || s.workbench.cliPTYs[blockID] != pv {
@@ -141,7 +141,9 @@ func (s *desktop) ensureCLIBuiltinPTYAttached(blockID string) {
 			}
 			pv.term = view
 			view.start()
-		})
+		}) && view != nil {
+			view.Close()
+		}
 	}()
 }
 

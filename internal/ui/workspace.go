@@ -1542,8 +1542,29 @@ func (s *desktop) openFile(id, name string) {
 
 func (s *desktop) openFileEditor(id, name string) {
 	pv := s.panel(id)
+	if pv.busy && pv.requestFile == name {
+		return
+	}
 	pv.issue, pv.busy, pv.requestFile = "", true, name
 	if filepath.IsAbs(name) {
+		if s.win != nil {
+			reqName := name
+			go func() {
+				result, err := readLocalFilePreview(reqName)
+				s.post(func() {
+					if pv.requestFile != reqName {
+						return
+					}
+					pv.busy, pv.requestFile = false, ""
+					if err != nil {
+						s.pushErrorToast(fmt.Sprintf("%s: %v", s.tr("Could not open file"), err))
+						return
+					}
+					s.showFileInEditor(pv, result)
+				})
+			}()
+			return
+		}
 		result, err := readLocalFilePreview(name)
 		pv.busy, pv.requestFile = false, ""
 		if err != nil {
@@ -1656,8 +1677,8 @@ func (s *desktop) fileEditor(c *ui.Context, p palette, t domain.Thread, pv *pane
 	var imgSrc ui.ImageSource
 	var imgSize int64
 	if isImgFile {
-		imgAbsPath = filepath.Join(t.Worktree, filepath.FromSlash(filePath))
-		imgSrc, imgSize, _ = loadPreviewImageSource(imgAbsPath)
+		imgAbsPath, _, _ = resolveFilePathForThread(filePath, t.Worktree)
+		imgSrc, imgSize, _ = s.loadPreviewImageRender(imgAbsPath)
 	}
 	workspaceToolbar(c.Key("ws-file-editor-header"), p).Children(func() {
 		backBtn := sidebarIconBtn(c, p, "file-close", s.tr("Back to files"), "", kubai.ChevronLeft(), false, false)
@@ -2093,7 +2114,7 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 							Grow(1).SingleLine().Ellipsis("…").MinWidth(0),
 						wsDiffTitleMatch{t.ID, normDiff}, reduceMotion, instant, kbdFlight,
 					)
-					diffCtrls := ui.Row(c.Key("diff-hdr-ctrls-"+t.ID)).Gap(6).AlignItems(ui.Center).Shrink(0)
+					diffCtrls := ui.Row(c.Key("diff-hdr-ctrls-" + t.ID)).Gap(6).AlignItems(ui.Center).Shrink(0)
 					if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
 						diffCtrls.Opacity(nav.BodyAlpha)
 					}
@@ -2102,7 +2123,7 @@ func (s *desktop) diffPanel(c *ui.Context, p palette, t domain.Thread, pv *panel
 							idx := 0
 							if s.prefs.DiffSplit {
 								idx = 1
-								}
+							}
 							layout := glassSegmentedChoices(c, p, "diff-mode-"+t.ID, &idx, []glassChoice{
 								{label: s.tr("Unified"), name: s.tr("Unified diff")},
 								{label: s.tr("Side by side"), name: s.tr("Split diff")},

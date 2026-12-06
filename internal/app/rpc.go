@@ -353,7 +353,7 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return a.sendRuntimeAuthInput(p)
+		return a.sendRuntimeAuthInput(ctx, p)
 	case "files", "file", "changes", "diff":
 		return a.workspace(ctx, req)
 	case "git.branches":
@@ -425,19 +425,25 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 	if len(req.CommandID) < 8 || len(req.CommandID) > 128 {
 		return nil, fmt.Errorf("%w: a stable command ID is required", domain.ErrInvalid)
 	}
-	// Run remote git clone outside a.mu so concurrent turns/mutations never stall during network I/O.
-	if req.Method == "project.clone" {
-		return a.handleProjectClone(ctx, req)
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	fingerprint := domain.Digest(append([]byte(req.Method+"\x00"), req.Params...))
-	saved, err := a.db.Receipt(req.CommandID, fingerprint)
+	saved, err := a.db.ReceiptContext(ctx, req.CommandID, fingerprint)
 	if saved != nil || err != nil {
 		return saved, err
+	}
+	unlock, err := a.lockEntity(ctx, "command:"+req.CommandID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	saved, err = a.db.ReceiptContext(ctx, req.CommandID, fingerprint)
+	if saved != nil || err != nil {
+		return saved, err
+	}
+	if handled, res, uerr := a.tryUnlockedMutation(ctx, req, fingerprint); handled {
+		return res, uerr
 	}
 	return a.mutation(ctx, req, fingerprint)
 }

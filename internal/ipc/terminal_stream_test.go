@@ -2,9 +2,54 @@ package ipc
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
+
+func TestDisconnectCancelsOrdinaryRequest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	ln, err := Listen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	started, stopped := make(chan struct{}), make(chan struct{})
+	serverDone := make(chan error, 1)
+	go func() {
+		serverDone <- Serve(ctx, ln, func(ctx context.Context, _ Request) (any, error) {
+			close(started)
+			<-ctx.Done()
+			close(stopped)
+			return nil, ctx.Err()
+		})
+	}()
+
+	callCtx, stopCall := context.WithCancel(ctx)
+	defer stopCall()
+	clientDone := make(chan error, 1)
+	go func() { clientDone <- (Client{DataDir: dir}).Call(callCtx, "ordinary", "", nil, nil) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("request never reached the handler")
+	}
+	stopCall()
+	if err := <-clientDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("client returned %v, want cancellation", err)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("the disconnected client's request kept running")
+	}
+	cancel()
+	if err := <-serverDone; err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestStreamStopsWhenListenerCloses(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

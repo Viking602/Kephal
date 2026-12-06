@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -625,6 +626,10 @@ func sanitizeWallpaperStem(name string) string {
 }
 
 func (s *desktop) importCustomWallpaperBytes(raw []byte, origName string) (string, error) {
+	return importWallpaperBytes(s.wallpapersDir(), raw, origName)
+}
+
+func importWallpaperBytes(dir string, raw []byte, origName string) (string, error) {
 	if len(raw) == 0 {
 		return "", fmt.Errorf("empty wallpaper image")
 	}
@@ -666,7 +671,6 @@ func (s *desktop) importCustomWallpaperBytes(raw []byte, origName string) (strin
 		return "", err
 	}
 
-	dir := s.wallpapersDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
@@ -674,7 +678,16 @@ func (s *desktop) importCustomWallpaperBytes(raw []byte, origName string) (strin
 	shortHash := hex.EncodeToString(sum[:8])
 	stem := sanitizeWallpaperStem(origName)
 	dest := filepath.Join(dir, fmt.Sprintf("%s-%s%s", stem, shortHash, ext))
-	if err := os.WriteFile(dest, outBytes, 0o600); err != nil {
+	stage, err := os.CreateTemp(dir, ".wallpaper-")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(stage.Name())
+	_, err = stage.Write(outBytes)
+	if err := errors.Join(err, stage.Close()); err != nil {
+		return "", err
+	}
+	if err := os.Rename(stage.Name(), dest); err != nil {
 		return "", err
 	}
 	if st, serr := os.Stat(dest); serr == nil {
@@ -691,6 +704,10 @@ func (s *desktop) importCustomWallpaperBytes(raw []byte, origName string) (strin
 }
 
 func (s *desktop) importCustomWallpaperFile(srcPath string) (string, error) {
+	return importWallpaperFile(s.wallpapersDir(), srcPath)
+}
+
+func importWallpaperFile(dir, srcPath string) (string, error) {
 	p := strings.TrimSpace(srcPath)
 	if p == "" {
 		return "", fmt.Errorf("empty wallpaper path")
@@ -717,7 +734,7 @@ func (s *desktop) importCustomWallpaperFile(srcPath string) (string, error) {
 	if len(raw) > maxWallpaperBytes {
 		return "", errors.New("Wallpaper exceeds 32 MiB limit")
 	}
-	return s.importCustomWallpaperBytes(raw, filepath.Base(p))
+	return importWallpaperBytes(dir, raw, filepath.Base(p))
 }
 
 func (s *desktop) applyCustomWallpaperPath(dest string) {
@@ -746,17 +763,53 @@ func (s *desktop) removeCustomWallpaper(path string) {
 	if clean == "" {
 		return
 	}
-	s.prefs.CustomWallpapers = slices.DeleteFunc(slices.Clone(s.prefs.CustomWallpapers), func(p string) bool {
-		return p == clean
+	dir := s.wallpapersDir()
+	s.runWallpaperFileWork(func() func() {
+		if isPathUnderDir(clean, dir) {
+			_ = os.Remove(clean)
+		}
+		evictWallpaperCache(clean)
+		return func() {
+			s.prefs.CustomWallpapers = slices.DeleteFunc(slices.Clone(s.prefs.CustomWallpapers), func(p string) bool {
+				return p == clean
+			})
+			if s.prefs.Wallpaper == clean {
+				s.prefs.Wallpaper = ""
+			}
+			s.pushPrefSavedToast(s.tr("Wallpaper"), s.tr("Removed"))
+		}
 	})
-	if s.prefs.Wallpaper == clean {
-		s.prefs.Wallpaper = ""
+}
+
+func (s *desktop) runWallpaperFileWork(work func() func()) {
+	if s.win == nil || s.ctx == nil {
+		finish := work()
+		finish()
+		return
 	}
-	evictWallpaperCache(clean)
-	if isPathUnderDir(clean, s.wallpapersDir()) {
-		_ = os.Remove(clean)
+	if s.wallpaperJobs == nil {
+		s.wallpaperJobs = make(chan func(context.Context), 8)
+		go writeQueue(s.ctx, s.wallpaperJobs)
 	}
-	s.pushPrefSavedToast(s.tr("Wallpaper"), s.tr("Removed"))
+	select {
+	case s.wallpaperJobs <- func(context.Context) { s.post(work()) }:
+	default:
+		s.failPendingAction(nil)
+	}
+}
+
+func (s *desktop) queueWallpaperImport(load func(string) (string, error)) {
+	dir := s.wallpapersDir()
+	s.runWallpaperFileWork(func() func() {
+		dest, err := load(dir)
+		return func() {
+			if err != nil {
+				s.pushErrorToast(s.tr(err.Error()))
+				return
+			}
+			s.applyCustomWallpaperPath(dest)
+		}
+	})
 }
 
 func (s *desktop) openWallpaperPicker() {
@@ -783,13 +836,9 @@ func (s *desktop) openWallpaperPicker() {
 		if len(paths) == 0 {
 			return
 		}
-		dest, err := s.importCustomWallpaperFile(paths[0])
+		path := paths[0]
 		s.post(func() {
-			if err != nil {
-				s.pushErrorToast(s.tr(err.Error()))
-				return
-			}
-			s.applyCustomWallpaperPath(dest)
+			s.queueWallpaperImport(func(dir string) (string, error) { return importWallpaperFile(dir, path) })
 		})
 	}()
 }
@@ -804,12 +853,7 @@ func (s *desktop) pasteWallpaperFromClipboard(c *ui.Context) {
 		if paths := extractAllFiles(svc.ReadClipboardData(transfer.FileList)); len(paths) > 0 {
 			for _, p := range paths {
 				if isPreviewableImagePath(p) {
-					dest, err := s.importCustomWallpaperFile(p)
-					if err != nil {
-						s.pushErrorToast(s.tr(err.Error()))
-						return
-					}
-					s.applyCustomWallpaperPath(dest)
+					s.queueWallpaperImport(func(dir string) (string, error) { return importWallpaperFile(dir, p) })
 					return
 				}
 			}
@@ -818,12 +862,9 @@ func (s *desktop) pasteWallpaperFromClipboard(c *ui.Context) {
 	if imgFmt, ok := firstClipboardImageFormat(formats); ok {
 		data := svc.ReadClipboardData(imgFmt)
 		if raw, err := data.Read(imgFmt); err == nil && len(raw) > 0 {
-			dest, err := s.importCustomWallpaperBytes(raw, "clipboard"+extForImageMIME(string(imgFmt)))
-			if err != nil {
-				s.pushErrorToast(s.tr(err.Error()))
-				return
-			}
-			s.applyCustomWallpaperPath(dest)
+			s.queueWallpaperImport(func(dir string) (string, error) {
+				return importWallpaperBytes(dir, raw, "clipboard"+extForImageMIME(string(imgFmt)))
+			})
 			return
 		}
 	}
@@ -839,12 +880,9 @@ func (s *desktop) handleWallpaperDrop(target ui.Element) bool {
 		if len(paths) == 0 {
 			if imgFmt, ok := firstClipboardImageFormat(drop.Data.Formats()); ok {
 				if raw, err := drop.Data.Read(imgFmt); err == nil && len(raw) > 0 {
-					dest, err := s.importCustomWallpaperBytes(raw, "dropped"+extForImageMIME(string(imgFmt)))
-					if err != nil {
-						s.pushErrorToast(s.tr(err.Error()))
-					} else {
-						s.applyCustomWallpaperPath(dest)
-					}
+					s.queueWallpaperImport(func(dir string) (string, error) {
+						return importWallpaperBytes(dir, raw, "dropped"+extForImageMIME(string(imgFmt)))
+					})
 				}
 			}
 		}
@@ -853,12 +891,7 @@ func (s *desktop) handleWallpaperDrop(target ui.Element) bool {
 		if !isPreviewableImagePath(p) {
 			continue
 		}
-		dest, err := s.importCustomWallpaperFile(p)
-		if err != nil {
-			s.pushErrorToast(s.tr(err.Error()))
-		} else {
-			s.applyCustomWallpaperPath(dest)
-		}
+		s.queueWallpaperImport(func(dir string) (string, error) { return importWallpaperFile(dir, p) })
 		break
 	}
 	return over || fileOver

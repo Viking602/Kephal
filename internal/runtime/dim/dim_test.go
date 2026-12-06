@@ -684,6 +684,7 @@ func TestToolsApprovalAskUserSteerUsageAndTempMCP(t *testing.T) {
 func TestCancelMultiplexResumeAndEphemeralCleanup(t *testing.T) {
 	srv := startMockDimServer(t, "multi", 4)
 	srv.missingSess = "stale-sid"
+	submitted := make(chan struct{})
 	srv.onCall = func(conn net.Conn, id json.RawMessage, method string, params map[string]any, send func(string, any)) {
 		if method == "session.create" {
 			sid := fmt.Sprintf("sess-%d", srv.sessionSeq.Add(1))
@@ -723,6 +724,8 @@ func TestCancelMultiplexResumeAndEphemeralCleanup(t *testing.T) {
 						},
 					})
 				}()
+			} else {
+				close(submitted)
 			}
 			return
 		}
@@ -752,7 +755,11 @@ func TestCancelMultiplexResumeAndEphemeralCleanup(t *testing.T) {
 		}, sink1, ctrlCancel)
 	}()
 
-	time.Sleep(80 * time.Millisecond)
+	select {
+	case <-submitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancellable turn never submitted input")
+	}
 	ctrlCancel <- agent.Control{Kind: "cancel"}
 
 	// 2. Concurrent ephemeral title run shares same RPC pipe and deletes its session on finish.

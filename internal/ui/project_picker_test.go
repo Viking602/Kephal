@@ -468,6 +468,7 @@ func TestProjectPickerHoverDragAndHeldEnter(t *testing.T) {
 func TestProjectPickerNativeDestinationFocus(t *testing.T) {
 	for _, mode := range []projectPickerMode{pickerModeCreate, pickerModeGitURL, pickerModeGitHub} {
 		s := newSearchTestDesktop(t, "spring-missive", false)
+		s.writes = make(chan func(context.Context), 1)
 		s.openProjectPicker()
 		s.enterPickerMode(mode)
 		tt := ui.NewTester(func(c *ui.Context) {
@@ -484,7 +485,7 @@ func TestProjectPickerNativeDestinationFocus(t *testing.T) {
 			t.Fatalf("mode %d native selection put typing in the wrong place: %q, %q", mode, s.picker.nameOrURL, s.picker.destParent)
 		}
 		tt.Key(0, ui.KeyEnter)
-		if !s.picker.submitting {
+		if !s.picker.submitting || len(s.writes) != 1 {
 			t.Fatalf("mode %d did not submit from the chosen destination", mode)
 		}
 	}

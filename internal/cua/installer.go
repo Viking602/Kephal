@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"kephal/internal/domain"
+	"kephal/internal/platform"
 )
 
 const (
@@ -243,6 +244,7 @@ func (ins *Installer) runInstallProcess(ctx context.Context, jobID, targetVersio
 		cmd = exec.CommandContext(ctx, "/bin/bash", "-c", shCmd)
 	}
 	hideCmdWindow(cmd)
+	cmd.WaitDelay = 2 * time.Second
 
 	env := append([]string(nil), os.Environ()...)
 	env = append(env,
@@ -258,11 +260,17 @@ func (ins *Installer) runInstallProcess(ctx context.Context, jobID, targetVersio
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 
-	if err := cmd.Start(); err != nil {
+	proc, err := platform.Start(cmd)
+	if err != nil {
 		_ = pw.Close()
 		_ = pr.Close()
 		return fmt.Errorf("failed to launch installer: %w", err)
 	}
+	stop := context.AfterFunc(ctx, func() {
+		proc.Stop()
+		_ = pr.Close()
+	})
+	defer stop()
 
 	readDone := make(chan struct{})
 	go func() {
@@ -272,9 +280,12 @@ func (ins *Installer) runInstallProcess(ctx context.Context, jobID, targetVersio
 		for sc.Scan() {
 			ins.appendLog(jobID, sc.Text())
 		}
+		if sc.Err() != nil {
+			_, _ = io.Copy(io.Discard, pr)
+		}
 	}()
 
-	waitErr := cmd.Wait()
+	waitErr := proc.Wait()
 	_ = pw.Close()
 	<-readDone
 	_ = pr.Close()

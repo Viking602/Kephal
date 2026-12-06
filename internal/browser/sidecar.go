@@ -28,6 +28,11 @@ const (
 	answerDeadline   = 6 * time.Second
 )
 
+var (
+	errSidecarClosed  = errors.New("browser engine connection closed")
+	errSidecarBacklog = errors.New("browser engine outbox saturated")
+)
+
 // SidecarCallbacks receives asynchronous messages pushed by the CEF engine.
 type SidecarCallbacks struct {
 	OnReady       func(msg EngineMsg)
@@ -67,20 +72,27 @@ type SidecarConn struct {
 
 	doneOnce sync.Once
 	done     chan struct{}
+	overload atomic.Bool
 	seq      atomic.Uint64
 }
 
 // DialSidecar connects directly to an already-listening CEF sidecar AF_UNIX socket.
 // Used both for Daemon reconnects (within 15s grace) and GUI direct surface connections.
 func DialSidecar(ctx context.Context, sockPath, role string, cb SidecarCallbacks) (*SidecarConn, error) {
+	sc, err := dialSidecar(ctx, sockPath, role, cb)
+	if err == nil {
+		sc.startLoops()
+	}
+	return sc, err
+}
+
+func dialSidecar(ctx context.Context, sockPath, role string, cb SidecarCallbacks) (*SidecarConn, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", sockPath)
 	if err != nil {
 		return nil, err
 	}
-	sc := newSidecarConn(sockPath, role, conn, nil, cb)
-	sc.startLoops()
-	return sc, nil
+	return newSidecarConn(sockPath, role, conn, nil, cb), nil
 }
 
 // SpawnAndAttachSidecar starts the out-of-process browser engine sidecar binary,
@@ -92,6 +104,14 @@ func SpawnAndAttachSidecar(ctx context.Context, binPath, sockPath, profileDir st
 // SpawnAndAttachSidecarWithArgs starts a browser engine executable with optional
 // subcommand args (e.g. "browser-engine") and extra environment variables.
 func SpawnAndAttachSidecarWithArgs(ctx context.Context, binPath string, extraArgs, extraEnv []string, sockPath, profileDir string, cb SidecarCallbacks) (*SidecarConn, error) {
+	sc, err := spawnSidecar(ctx, binPath, extraArgs, extraEnv, sockPath, profileDir, cb)
+	if err == nil {
+		sc.startLoops()
+	}
+	return sc, err
+}
+
+func spawnSidecar(ctx context.Context, binPath string, extraArgs, extraEnv []string, sockPath, profileDir string, cb SidecarCallbacks) (*SidecarConn, error) {
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0700); err != nil {
 		return nil, err
 	}
@@ -117,9 +137,10 @@ func SpawnAndAttachSidecarWithArgs(ctx context.Context, binPath string, extraArg
 
 	heard := make(chan bool, 1)
 	go func() {
+		defer proc.Wait()
 		r := bufio.NewReader(stdout)
-		line, rerr := r.ReadString('\n')
-		ok := rerr == nil && strings.TrimSpace(line) == "listening"
+		line, rerr := r.ReadSlice('\n')
+		ok := rerr == nil && strings.TrimSpace(string(line)) == "listening"
 		heard <- ok
 		if ok {
 			_, _ = io.Copy(io.Discard, r)
@@ -148,9 +169,7 @@ func SpawnAndAttachSidecarWithArgs(ctx context.Context, binPath string, extraArg
 		proc.Stop()
 		return nil, fmt.Errorf("connect browser engine socket: %w", err)
 	}
-	sc := newSidecarConn(sockPath, "control", conn, proc, cb)
-	sc.startLoops()
-	return sc, nil
+	return newSidecarConn(sockPath, "control", conn, proc, cb), nil
 }
 
 func newSidecarConn(sockPath, role string, conn net.Conn, proc *platform.Process, cb SidecarCallbacks) *SidecarConn {
@@ -190,31 +209,29 @@ func (sc *SidecarConn) startLoops() {
 	go sc.watchdogLoop()
 }
 
-// Send enqueues a HostMsg onto the connection writer goroutine.
+// Send queues a message immediately or returns a backpressure error.
 func (sc *SidecarConn) Send(msg HostMsg) error {
+	transient := msg.Type == "mouse_move" || msg.Type == "wheel" || msg.Type == "resize"
 	sc.mu.Lock()
-	closed := sc.closed
-	out := sc.outbox
-	sc.mu.Unlock()
-	if closed {
-		return errors.New("browser engine connection is closed")
+	defer sc.mu.Unlock()
+	if sc.closed {
+		return errSidecarClosed
+	}
+	// Reserve room for ordered input and frame acknowledgements when a
+	// surface generates pointer and viewport updates faster than CEF reads.
+	if transient && len(sc.outbox) >= cap(sc.outbox)*7/8 {
+		return errSidecarBacklog
 	}
 	select {
-	case out <- msg:
+	case sc.outbox <- msg:
 		return nil
-	case <-sc.done:
-		return errors.New("browser engine connection closed")
 	default:
-		// Drop high-frequency pointer moves if the sidecar is momentarily saturated.
-		if msg.Type == "mouse_move" {
-			return nil
+		if sc.role == "surface" && sc.overload.CompareAndSwap(false, true) {
+			// Losing a frame acknowledgement can stall the shared frame ring.
+			// Reset the connection off the UI thread in this case.
+			go sc.handleDisconnect(errSidecarBacklog)
 		}
-		select {
-		case out <- msg:
-			return nil
-		case <-sc.done:
-			return errors.New("browser engine connection closed")
-		}
+		return errSidecarBacklog
 	}
 }
 
@@ -269,12 +286,15 @@ func (sc *SidecarConn) writeLoop() {
 			if conn == nil {
 				return
 			}
-			if _, err := conn.Write(b); err != nil {
-				sc.handleDisconnect(err)
-				return
-			}
 			if expectsAnswer(msg.Type) {
 				sc.noteAsked()
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+			_, werr := conn.Write(b)
+			_ = conn.SetWriteDeadline(time.Time{})
+			if werr != nil {
+				sc.handleDisconnect(werr)
+				return
 			}
 			if msg.Type == "shutdown" {
 				return
@@ -401,11 +421,17 @@ func (sc *SidecarConn) handleShmPool(msg EngineMsg) {
 		return
 	}
 	sc.mu.Lock()
-	if old, ok := sc.shmPools[msg.TabID]; ok {
-		_ = old.Close()
+	if sc.closed {
+		sc.mu.Unlock()
+		_ = pool.Close()
+		return
 	}
+	old := sc.shmPools[msg.TabID]
 	sc.shmPools[msg.TabID] = pool
 	sc.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
 }
 
 func (sc *SidecarConn) takeFrameBuf(tabID uint64, w, h int) *image.RGBA {
@@ -508,17 +534,21 @@ func (sc *SidecarConn) handleCpuFrame(msg EngineMsg) {
 
 func (sc *SidecarConn) dropTabPool(tabID uint64) {
 	sc.mu.Lock()
-	if p, ok := sc.shmPools[tabID]; ok {
-		_ = p.Close()
-		delete(sc.shmPools, tabID)
-	}
+	pool := sc.shmPools[tabID]
+	delete(sc.shmPools, tabID)
 	delete(sc.frameBufs, tabID)
 	sc.mu.Unlock()
+	if pool != nil {
+		_ = pool.Close()
+	}
 }
 
 func (sc *SidecarConn) handleDisconnect(err error) {
 	sc.mu.Lock()
-	already := sc.closed
+	if sc.closed {
+		sc.mu.Unlock()
+		return
+	}
 	sc.closed = true
 	conn := sc.conn
 	pools := sc.shmPools
@@ -532,7 +562,7 @@ func (sc *SidecarConn) handleDisconnect(err error) {
 	for _, p := range pools {
 		_ = p.Close()
 	}
-	if !already && sc.cb.OnDisconnect != nil {
+	if sc.cb.OnDisconnect != nil {
 		sc.cb.OnDisconnect(err)
 	}
 }
@@ -617,6 +647,13 @@ func (sc *SidecarConn) watchdogLoop() {
 		stillWaiting := sc.awaiting && time.Since(sc.awaitAt) >= budget
 		sc.awaitMu.Unlock()
 		if stillWaiting {
+			if !isReady {
+				sc.handleDisconnect(errors.New("browser engine timed out waiting for ready"))
+				if sc.proc != nil {
+					sc.proc.Stop()
+				}
+				return
+			}
 			sc.mu.Lock()
 			wasHung := sc.hung
 			sc.hung = true

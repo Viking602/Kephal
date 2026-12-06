@@ -1498,32 +1498,34 @@ func (a *App) launchSubagentExecution(subCtx context.Context, exec *subagentExec
 	go func() {
 		defer close(exec.done)
 		defer exec.cancel()
+		settle := func(status, detail string) {
+			sub.mu.Lock()
+			sub.status = status
+			sub.detail = strings.TrimSpace(detail)
+			sub.endedAt = time.Now().UTC()
+			snap := sub.snapshotLocked()
+			sub.mu.Unlock()
+			exec.setTerminal(snap)
+			sub.emitTimelineUpdate(true)
+		}
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("panic in subagent execution", "subagent", sub.id, "panic", rec)
+				settle("failed", "Internal subagent runtime error.")
+			}
+		}()
 
 		// Acquire global subagent concurrency slot (cancellable while waiting).
 		select {
 		case a.subagents.sem <- struct{}{}:
 			defer func() { <-a.subagents.sem }()
 		case <-subCtx.Done():
-			sub.mu.Lock()
-			sub.status = "cancelled"
-			sub.detail = "Subagent cancelled before starting."
-			sub.endedAt = time.Now().UTC()
-			snap := sub.snapshotLocked()
-			sub.mu.Unlock()
-			exec.setTerminal(snap)
-			sub.emitTimelineUpdate(true)
+			settle("cancelled", "Subagent cancelled before starting.")
 			return
 		}
 
 		if subCtx.Err() != nil {
-			sub.mu.Lock()
-			sub.status = "cancelled"
-			sub.detail = "Subagent cancelled."
-			sub.endedAt = time.Now().UTC()
-			snap := sub.snapshotLocked()
-			sub.mu.Unlock()
-			exec.setTerminal(snap)
-			sub.emitTimelineUpdate(true)
+			settle("cancelled", "Subagent cancelled.")
 			return
 		}
 
@@ -1605,15 +1607,7 @@ func (a *App) launchSubagentExecution(subCtx context.Context, exec *subagentExec
 			finalStatus = "failed"
 		}
 
-		sub.mu.Lock()
-		sub.status = finalStatus
-		sub.detail = strings.TrimSpace(outcome.Detail)
-		sub.endedAt = time.Now().UTC()
-		snap := sub.snapshotLocked()
-		sub.mu.Unlock()
-
-		exec.setTerminal(snap)
-		sub.emitTimelineUpdate(true)
+		settle(finalStatus, outcome.Detail)
 	}()
 }
 
@@ -1723,7 +1717,7 @@ func (a *App) toolListAgents(ctx context.Context, p ToolParams, r domain.Run) (L
 		}
 	}
 	descs := domain.RegisteredRuntimes()
-	entries := make([]AgentCatalogEntry, 0, len(descs))
+	var activeDescs []domain.RuntimeDescriptor
 	for _, d := range descs {
 		if filterRT != "" && d.ID != filterRT {
 			continue
@@ -1731,7 +1725,29 @@ func (a *App) toolListAgents(ctx context.Context, p ToolParams, r domain.Run) (L
 		if a.adapters[d.ID] == nil {
 			continue
 		}
-		info, settings := a.ensureRuntimeCatalog(ctx, d.ID, p.Refresh)
+		activeDescs = append(activeDescs, d)
+	}
+	type probedCatalog struct {
+		info     agent.Info
+		settings domain.RuntimeSettings
+	}
+	results := make([]probedCatalog, len(activeDescs))
+	catCtx, cancelCat := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelCat()
+	if len(activeDescs) == 1 {
+		results[0].info, results[0].settings = a.ensureRuntimeCatalog(catCtx, activeDescs[0].ID, p.Refresh)
+	} else if len(activeDescs) > 1 {
+		var wg sync.WaitGroup
+		for i, d := range activeDescs {
+			wg.Go(func() {
+				results[i].info, results[i].settings = a.ensureRuntimeCatalog(catCtx, d.ID, p.Refresh)
+			})
+		}
+		wg.Wait()
+	}
+	entries := make([]AgentCatalogEntry, 0, len(activeDescs))
+	for i, d := range activeDescs {
+		info, settings := results[i].info, results[i].settings
 		cfg := settings.ConfigFor(d.ID)
 		defModel := strings.TrimSpace(cfg.Model)
 		if defModel == "" {

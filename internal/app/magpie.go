@@ -52,7 +52,7 @@ func (a *App) detectLocalMagpie(ctx context.Context, p DetectMagpieParams) Magpi
 	autoSync := a.autoMagpieSync
 	a.magpieSyncMu.Unlock()
 	if autoSync {
-		a.applyLocalMagpieSyncStatus(st)
+		a.applyLocalMagpieSyncStatus(ctx, st)
 	}
 	return st
 }
@@ -100,10 +100,10 @@ func (a *App) syncLocalMagpie(ctx context.Context, force bool) bool {
 	} else {
 		st = DetectLocalMagpie(ctx, home, os.Environ())
 	}
-	return a.applyLocalMagpieSyncStatus(st)
+	return a.applyLocalMagpieSyncStatus(ctx, st)
 }
 
-func (a *App) applyLocalMagpieSyncStatus(st MagpieStatus) bool {
+func (a *App) applyLocalMagpieSyncStatus(ctx context.Context, st MagpieStatus) bool {
 	if !st.Running || st.Error != "" || len(st.Models) == 0 {
 		return false
 	}
@@ -112,8 +112,12 @@ func (a *App) applyLocalMagpieSyncStatus(st MagpieStatus) bool {
 		return false
 	}
 
-	a.mu.Lock()
-	prev := a.settings.Clone()
+	unlock, err := a.lockEntity(ctx, "settings")
+	if err != nil {
+		return false
+	}
+	defer unlock()
+	prev := a.runtimeSettings()
 	next := prev.Clone()
 
 	existingIdx := -1
@@ -128,14 +132,12 @@ func (a *App) applyLocalMagpieSyncStatus(st MagpieStatus) bool {
 	if existingIdx >= 0 {
 		prov := next.ModelProviders[existingIdx]
 		if !prov.Enabled {
-			a.mu.Unlock()
 			return false
 		}
 		prov.Models = mergeSyncedMagpieModels(prov.API, prov.Models, st.Models)
 		next.ModelProviders[existingIdx] = prov
 	} else {
 		if !next.IsAutoSyncLocalMagpieEnabled() {
-			a.mu.Unlock()
 			return false
 		}
 		id := nextUniqueModelProviderID(next.ModelProviders, "magpie")
@@ -157,20 +159,19 @@ func (a *App) applyLocalMagpieSyncStatus(st MagpieStatus) bool {
 	}
 
 	if !modelProvidersChanged(prev, next) {
-		a.mu.Unlock()
 		return false
 	}
 	clean, err := ValidateRuntimeSettings(next)
 	if err != nil {
-		a.mu.Unlock()
 		return false
 	}
 	if err := SaveRuntimeSettings(a.dataDir, clean); err != nil {
-		a.mu.Unlock()
 		return false
 	}
+	a.mu.Lock()
 	a.settings = clean
 	a.mu.Unlock()
+	unlock()
 
 	a.evictPiRuntimePool()
 	a.notifySettingsUpdated("model_providers")

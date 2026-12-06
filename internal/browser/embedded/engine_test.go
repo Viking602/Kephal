@@ -22,7 +22,7 @@ func TestScreencastAcknowledgesSupersededFrames(t *testing.T) {
 	page.awake.Store(true)
 	engine := engineState{
 		bySession: map[string]*tab{"page": page},
-		cdp:       &cdpClient{conn: client},
+		cdp:       newCDPClient(client, nil),
 	}
 	done := make(chan struct{})
 	go func() {

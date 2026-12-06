@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"runtime"
 	"sync"
+	"time"
 
 	"kephal/internal/domain"
 )
@@ -23,6 +24,7 @@ type Manager struct {
 
 	grantMu     sync.Mutex
 	cancelGrant context.CancelFunc
+	grantGen    uint64
 }
 
 // NewManager initializes a CUA Manager storing managed screenshots under dataDir.
@@ -132,13 +134,11 @@ func (m *Manager) GrantPermissions(ctx context.Context, pane string) error {
 	// Direct System Settings deep links (Accessibility / Screen Recording)
 	switch pane {
 	case "accessibility":
-		cmd := exec.CommandContext(ctx, "open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-		hideCmdWindow(cmd)
-		return cmd.Run()
+		_, err := runShortCommand(ctx, 5*time.Second, "open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+		return err
 	case "screen_recording":
-		cmd := exec.CommandContext(ctx, "open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-		hideCmdWindow(cmd)
-		return cmd.Run()
+		_, err := runShortCommand(ctx, 5*time.Second, "open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+		return err
 	}
 
 	bin, _ := ResolveDriverBinary(m.Config().DriverPath)
@@ -147,12 +147,15 @@ func (m *Manager) GrantPermissions(ctx context.Context, pane string) error {
 	}
 
 	m.grantMu.Lock()
-	if m.cancelGrant != nil {
-		m.cancelGrant()
-	}
-	gctx, cancel := context.WithCancel(context.Background())
+	oldCancel := m.cancelGrant
+	m.grantGen++
+	gen := m.grantGen
+	gctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	m.cancelGrant = cancel
 	m.grantMu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
 
 	go func() {
 		defer cancel()
@@ -160,7 +163,9 @@ func (m *Manager) GrantPermissions(ctx context.Context, pane string) error {
 		hideCmdWindow(cmd)
 		_ = cmd.Run()
 		m.grantMu.Lock()
-		m.cancelGrant = nil
+		if m.grantGen == gen {
+			m.cancelGrant = nil
+		}
 		m.grantMu.Unlock()
 	}()
 	return nil
@@ -170,6 +175,7 @@ func (m *Manager) GrantPermissions(ctx context.Context, pane string) error {
 func (m *Manager) CancelPermissionGrant() {
 	m.grantMu.Lock()
 	cancel := m.cancelGrant
+	m.grantGen++
 	m.cancelGrant = nil
 	m.grantMu.Unlock()
 	if cancel != nil {
@@ -206,5 +212,5 @@ func (m *Manager) CloseSession(sessionID string) {
 func (m *Manager) Shutdown() {
 	m.CancelPermissionGrant()
 	m.installer.Cancel()
-	m.pool.CloseAll()
+	m.pool.shutdown()
 }

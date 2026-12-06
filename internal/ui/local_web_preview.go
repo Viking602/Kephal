@@ -138,6 +138,25 @@ func (s *desktop) openLocalWebDocument(threadID, filename, root, fragment string
 		s.pushErrorToast(s.tr("Could not open file"))
 		return
 	}
+	if s.win != nil {
+		s.prefs.ShowWorkspace = true
+		s.openWorkspacePage(wsPageBrowser)
+		go func() {
+			target, closePreview, err := serveLocalWebDocument(s.ctx, filename, root, fragment)
+			if !s.post(func() {
+				if err != nil {
+					s.pushErrorToast(fmt.Sprintf("%s: %v", s.tr("Could not open file"), err))
+					return
+				}
+				v := &s.panel(threadID).browser
+				v.previewQueue = append(v.previewQueue, localWebPreview{target, func() { go closePreview() }})
+				s.openReadyLocalPreviews(threadID, v)
+			}) && closePreview != nil {
+				closePreview()
+			}
+		}()
+		return
+	}
 	target, closePreview, err := serveLocalWebDocument(s.ctx, filename, root, fragment)
 	if err != nil {
 		s.pushErrorToast(fmt.Sprintf("%s: %v", s.tr("Could not open file"), err))

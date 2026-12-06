@@ -445,6 +445,7 @@ func TestProviderProxyDimTierInjection(t *testing.T) {
 func TestProviderProxyCodexResponsesForGenericClients(t *testing.T) {
 	home := t.TempDir()
 	codexDir := filepath.Join(home, ".codex")
+	t.Setenv("CODEX_HOME", codexDir)
 	if err := os.MkdirAll(codexDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +513,8 @@ func TestProviderProxyCodexResponsesForGenericClients(t *testing.T) {
 		t.Fatalf("expected 200 in OAuth mode, got %d", resp.StatusCode)
 	}
 	if gotPath != "/codex/responses" || gotAuth != "Bearer tok_oauth_1" || gotAcct != "acct_42" || gotBeta != "responses=experimental" || leakedProxy {
-		t.Fatalf("unexpected OAuth forwarding: path=%q auth=%q acct=%q beta=%q leaked=%v", gotPath, gotAuth, gotAcct, gotBeta, leakedProxy)
+		t.Fatalf("unexpected OAuth forwarding: path=%q authMatches=%v accountMatches=%v beta=%q leaked=%v",
+			gotPath, gotAuth == "Bearer tok_oauth_1", gotAcct == "acct_42", gotBeta, leakedProxy)
 	}
 	if gotBody["store"] != false || gotBody["service_tier"] != "priority" {
 		t.Fatalf("expected store=false and service_tier=priority, got %#v", gotBody)
@@ -543,7 +545,7 @@ func TestProviderProxyCodexResponsesForGenericClients(t *testing.T) {
 		t.Fatalf("expected 200 in API key mode, got %d", resp2.StatusCode)
 	}
 	if gotPath != "/v1/responses" || gotAuth != "Bearer sk-openai-direct" {
-		t.Fatalf("unexpected API key forwarding: path=%q auth=%q", gotPath, gotAuth)
+		t.Fatalf("unexpected API key forwarding: path=%q authMatches=%v", gotPath, gotAuth == "Bearer sk-openai-direct")
 	}
 
 	// 3. Disabled sync setting rejects with 403 Forbidden.

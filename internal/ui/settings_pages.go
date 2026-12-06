@@ -118,13 +118,13 @@ func (s *desktop) settingsStoragePage(c *ui.Context, p palette) {
 					s.settings = false
 					s.ask(s.tr("Stop daemon and quit"), func() {
 						s.flushDraft(s.selected)
-						s.closing.Store(true)
 						s.call("shutdown", nil, nil, func(err error) {
 							if err == nil {
+								s.closing.Store(true)
 								s.shuttingDown = true
-								s.win.Close()
-							} else {
-								s.closing.Store(false)
+								if s.win != nil {
+									s.win.Close()
+								}
 							}
 						})
 					})

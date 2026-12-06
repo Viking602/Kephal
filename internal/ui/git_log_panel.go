@@ -71,6 +71,7 @@ type gitLogPanelState struct {
 	branchesLoaded  bool
 	errMsg          string
 	gen             uint64
+	loadCancel      context.CancelFunc
 
 	// Active mutation / remote sync indicator ("fetch", "pull", "push", "cherry_pick", etc.)
 	actionBusy string
@@ -89,13 +90,14 @@ type gitLogPanelState struct {
 	detailLoading bool
 	detailErr     string
 	detailGen     uint64
+	detailCancel  context.CancelFunc
 
 	// Commit Details popover & inline forms (New Branch / New Tag / Edit Message / Reset Mode)
-	commitMenuOpen   bool
-	inlineMode       gitLogInlineMode
-	inlineDraft      string
-	inlineFocus      bool
-	inlineResetMode  string // "soft" | "mixed" | "hard"
+	commitMenuOpen  bool
+	inlineMode      gitLogInlineMode
+	inlineDraft     string
+	inlineFocus     bool
+	inlineResetMode string // "soft" | "mixed" | "hard"
 
 	// Selected changed file diff preview inside Commit Details
 	diffFilePath    string
@@ -158,6 +160,15 @@ func (gl *gitLogPanelState) invalidateCaches() {
 	gl.detailCache = nil
 }
 
+func (gl *gitLogPanelState) cancelDetailLoad() {
+	if gl.detailCancel != nil {
+		gl.detailCancel()
+		gl.detailCancel = nil
+	}
+	gl.detailGen++
+	gl.detailLoading = false
+}
+
 func (s *desktop) ensureGitLogLoaded(t domain.Thread, force bool) {
 	if t.ID == "" {
 		return
@@ -178,6 +189,7 @@ func (s *desktop) ensureGitLogLoaded(t domain.Thread, force bool) {
 		gl.graphRows = nil
 		gl.graphMaxCols = 1
 		gl.selectedHash = ""
+		gl.cancelDetailLoad()
 		gl.detail = nil
 		gl.detailCache = nil
 		gl.detailErr = ""
@@ -219,6 +231,11 @@ func (s *desktop) loadGitLog(t domain.Thread, appendPage bool) {
 	gl.errMsg = ""
 	gl.gen++
 	gen := gl.gen
+	if gl.loadCancel != nil {
+		gl.loadCancel()
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+	gl.loadCancel = cancel
 	threadID, projectID := t.ID, t.ProjectID
 	branchFilter := gl.branchFilter
 	query := strings.TrimSpace(gl.search)
@@ -227,8 +244,9 @@ func (s *desktop) loadGitLog(t domain.Thread, appendPage bool) {
 	includeBranches := !appendPage
 
 	go func() {
+		defer cancel()
 		var res workspace.GitLogResult
-		err := s.client.Call(s.ctx, "git.log", "", app.GitLogParams{
+		err := s.client.Call(ctx, "git.log", "", app.GitLogParams{
 			ThreadID:        threadID,
 			ProjectID:       projectID,
 			Branch:          branchFilter,
@@ -242,6 +260,7 @@ func (s *desktop) loadGitLog(t domain.Thread, appendPage bool) {
 			if s.panels[threadID] != pv || gen != gl.gen {
 				return
 			}
+			gl.loadCancel = nil
 			gl.loading = false
 			gl.loadingMore = false
 			gl.loaded = true
@@ -283,6 +302,7 @@ func (s *desktop) loadGitLog(t domain.Thread, appendPage bool) {
 						s.selectGitLogCommit(t, gl.commits[0].Hash)
 					} else {
 						gl.selectedHash = ""
+						gl.cancelDetailLoad()
 						gl.detail = nil
 						gl.detailErr = ""
 						gl.clearDiff()
@@ -305,6 +325,7 @@ func (s *desktop) selectGitLogCommit(t domain.Thread, hash string) {
 		return
 	}
 	gl.selectedHash = hash
+	gl.cancelDetailLoad()
 	gl.closeInlineForms()
 	gl.clearDiff()
 	if cached := gl.detailCache[hash]; cached != nil {
@@ -334,12 +355,18 @@ func (s *desktop) loadGitCommitDetail(t domain.Thread, hash string) {
 	}
 	gl.detailLoading = true
 	gl.detailErr = ""
+	if gl.detailCancel != nil {
+		gl.detailCancel()
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+	gl.detailCancel = cancel
 	gl.detailGen++
 	gen := gl.detailGen
 	threadID, projectID := t.ID, t.ProjectID
 	go func() {
+		defer cancel()
 		var detail workspace.GitCommitDetail
-		err := s.client.Call(s.ctx, "git.commit.detail", "", app.GitCommitDetailParams{
+		err := s.client.Call(ctx, "git.commit.detail", "", app.GitCommitDetailParams{
 			ThreadID:  threadID,
 			ProjectID: projectID,
 			Hash:      hash,
@@ -348,6 +375,7 @@ func (s *desktop) loadGitCommitDetail(t domain.Thread, hash string) {
 			if s.panels[threadID] != pv || gen != gl.detailGen || gl.selectedHash != hash {
 				return
 			}
+			gl.detailCancel = nil
 			gl.detailLoading = false
 			if err != nil {
 				gl.detailErr = err.Error()
@@ -600,7 +628,7 @@ func (s *desktop) gitLogBottomDrawer(c *ui.Context, p palette, t domain.Thread, 
 
 	rootBg, sideWash, hdrBase, useGlass := gitLogGlassSurfaceColors(c, p)
 
-	container := ui.Column(c.Key("bottom-gitlog-"+t.ID)).FillWidth().MinWidth(0).MinHeight(0).Clip().
+	container := ui.Column(c.Key("bottom-gitlog-" + t.ID)).FillWidth().MinWidth(0).MinHeight(0).Clip().
 		Background(rootBg)
 	if !compact {
 		container.Fill()
@@ -660,7 +688,7 @@ func (s *desktop) gitLogBottomDrawer(c *ui.Context, p palette, t domain.Thread, 
 		}
 		centerW := max(float32(240), availW-leftW-rightW)
 
-		body := ui.Row(c.Key("gitlog-body-"+t.ID)).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Clip()
+		body := ui.Row(c.Key("gitlog-body-" + t.ID)).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Clip()
 		body.Children(func() {
 			if showLeft {
 				s.renderGitLogBranchesPane(c, p, t, gl, branches, curBranch, sideWash, threadID, projectID, targetKey, leftW)
@@ -1163,7 +1191,7 @@ func (s *desktop) renderGitLogBranchesPane(
 						wrap.Background(p.SurfaceHover)
 					}
 					wrap.Children(func() {
-						selBtn := ui.ButtonBase(c.Key("gl-br-sel-"+br.Name)).Label(br.Name).
+						selBtn := ui.ButtonBase(c.Key("gl-br-sel-" + br.Name)).Label(br.Name).
 							Grow(1).MinWidth(0).FillHeight().Gap(5).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
 						selBtn.Children(func() {
 							if isCur {
@@ -1337,7 +1365,7 @@ func (s *desktop) renderGitLogGraphTable(
 	}
 	graphW := gitGraphColumnWidth(gl.graphMaxCols)
 
-	ui.Column(c.Key("gitlog-table-col-"+t.ID)).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Clip().Children(func() {
+	ui.Column(c.Key("gitlog-table-col-" + t.ID)).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Clip().Children(func() {
 		// Subtle column header strip matching design.md hairline dividers
 		ui.Row(c.Key("gitlog-table-hdr")).FillWidth().MinWidth(0).Height(24).Padding(0, scrollbarCompactGutter+8, 0, 8).Gap(8).
 			AlignItems(ui.Center).Shrink(0).
@@ -1450,7 +1478,7 @@ func (s *desktop) renderGitLogGraphTable(
 
 			row.Children(func() {
 				// Transparent-safe vector commit graph cell (no opaque sticker over glass)
-				ui.Box(c.Key("gl-graph-"+cm.Hash)).Width(graphW).FillHeight().Shrink(0).
+				ui.Box(c.Key("gl-graph-" + cm.Hash)).Width(graphW).FillHeight().Shrink(0).
 					Draw(func(pt *ui.Painter, bounds ui.Rect) {
 						paintGitGraphCell(pt, bounds, gRow, p)
 					})
@@ -1816,7 +1844,7 @@ func (s *desktop) renderGitLogDetailsPane(
 				wrap.Background(p.SurfaceHover)
 			}
 			wrap.Children(func() {
-				row := ui.ButtonBase(c.Key("gl-file-"+f.Path)).Label(f.Path).
+				row := ui.ButtonBase(c.Key("gl-file-" + f.Path)).Label(f.Path).
 					Grow(1).MinWidth(0).FillHeight().Gap(6).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
 				row.Children(func() {
 					ui.Box(c).Size(17, 17).Radius(4).Center().Background(stBg).Shrink(0).Children(func() {

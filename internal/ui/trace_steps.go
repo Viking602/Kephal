@@ -1117,7 +1117,7 @@ func (s *desktop) v1RenderStepLine(c *ui.Context, p palette, v *sessionView, too
 		if isPreviewableImagePath(filePath) {
 			t, _ := s.current()
 			imagePath, _, _ = resolveFilePathForThread(filePath, t.Worktree)
-			imageSrc, _, _ = loadPreviewImageSource(imagePath)
+			imageSrc, _, _ = s.loadPreviewImageRender(imagePath)
 		}
 	}
 

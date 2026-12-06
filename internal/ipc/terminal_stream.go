@@ -59,14 +59,6 @@ func (c Client) Subscribe(ctx context.Context, method string, params any, receiv
 }
 
 func serveStream(ctx context.Context, conn net.Conn, req Request, stream Stream) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	_ = conn.SetDeadline(time.Time{})
-	go func() {
-		var b [1]byte
-		_, _ = conn.Read(b[:])
-		cancel()
-	}()
 	err := stream(ctx, func(value any) error {
 		data, err := json.Marshal(value)
 		if err != nil {

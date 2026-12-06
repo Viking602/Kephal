@@ -325,6 +325,7 @@ type panelView struct {
 	terminalAttachment                         string
 	terminalClosing, terminalOpenAfterClose    bool
 	terminalCloseGeneration                    uint64
+	terminalChecking                           bool
 	browser                                    browserView
 	gh                                         ghPanelState
 	gitLog                                     gitLogPanelState
@@ -345,6 +346,8 @@ type desktop struct {
 	changes                      chan struct{}
 	retryConnectCh               chan struct{}
 	writes                       chan func(context.Context)
+	cliWrites                    chan func(context.Context)
+	slowRPCSlots                 chan struct{}
 	connected                    bool
 	starting                     bool
 	startup                      *startupTransition
@@ -398,8 +401,11 @@ type desktop struct {
 	wallpaperBlurDragging        bool
 	wallpaperTextClarityVal      float64
 	wallpaperTextClarityDragging bool
+	wallpaperJobs                chan func(context.Context)
 	prefs                        prefs
 	lastPrefs                    prefs
+	layoutWrites                 chan prefs
+	layoutDone                   chan struct{}
 	draftTimer                   *time.Timer
 	notice                       string
 	topToast                     topToastState
@@ -471,7 +477,8 @@ type desktop struct {
 	newAgentMentionMenu          agentMentionMenuState
 	composerAttAnims             map[string]*attStripAnim
 	runtimeCommands              map[string][]domain.AgentCommand
-	runtimeCmdFetching           map[string]bool
+	runtimeCmdFetching           map[string]context.CancelFunc
+	runtimeCmdFailedAt           map[string]time.Time
 	runtimeCmdProbeGen           int
 	newDraftFocus                bool
 	newComposerInputRect         ui.Rect
@@ -647,7 +654,9 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 		ensure:          ensure,
 		changes:         make(chan struct{}, 1),
 		retryConnectCh:  make(chan struct{}, 1),
-		writes:          make(chan func(context.Context), 128),
+		writes:          make(chan func(context.Context), 256),
+		cliWrites:       make(chan func(context.Context), 64),
+		slowRPCSlots:    make(chan struct{}, 8),
 		starting:        true,
 		startup:         &startupTransition{},
 		sessions:        make(map[string]*sessionView),
@@ -658,7 +667,6 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 		settingsDraft:   domain.DefaultRuntimeSettings(),
 		settingsEnvText: make(map[string]string),
 		settingsDataDir: client.DataDir,
-		hostName:        localHostDisplayName(),
 		navPos:          -1,
 		usageHoveredDay: -1,
 		browserSurface:  newBrowserSurfaceHub(),
@@ -729,8 +737,12 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 				singleInstance.SetWindow(0, nil)
 			}
 			s.closing.Store(true)
-			s.close()
+			if strings.TrimSpace(s.client.DataDir) != "" {
+				s.scheduleLayout(clonePrefs(s.prefs))
+				close(s.layoutWrites)
+			}
 			cancel()
+			s.close()
 			if onExit != nil {
 				onExit()
 			}
@@ -790,7 +802,12 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 		s.attachWindowLifecycleTracking()
 		s.win.OnClosed(func() { mygo.App.Quit() })
 		go s.writeLoop()
+		go writeQueue(s.ctx, s.cliWrites)
 		go s.watch()
+		go func() {
+			name := localHostDisplayName(s.ctx)
+			s.post(func() { s.hostName = name })
+		}()
 	})
 	err := mygo.App.Run()
 	shutdownAll()
@@ -821,75 +838,90 @@ func (s *desktop) close() {
 	if s.draftTimer != nil {
 		s.draftTimer.Stop()
 	}
-	if s.shuttingDown {
+	if strings.TrimSpace(s.client.DataDir) == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// The OS can terminate the process when the quit hook returns. Bound
+	// the final flush even if the daemon or the filesystem is unavailable.
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	type draftPayload struct {
-		text        string
-		delegations []domain.AgentMention
-	}
-	drafts := make(map[string]draftPayload)
-	for id, session := range s.sessions {
-		if session.editingDraft && !session.sending {
-			drafts[id] = draftPayload{
-				text:        session.draft,
-				delegations: cloneAgentMentionsUI(session.delegations),
+	if !s.shuttingDown {
+		for id, session := range s.sessions {
+			if ctx.Err() != nil {
+				break
+			}
+			if session.editingDraft && !session.sending {
+				_ = s.client.Call(ctx, "draft.save", domain.ID(), app.TextParams{
+					ThreadID: id, Text: session.draft, Delegations: session.delegations,
+				}, nil)
 			}
 		}
 	}
-	p := clonePrefs(s.prefs)
-	done := make(chan struct{})
 	select {
-	case s.writes <- func(context.Context) {
-		defer close(done)
-		_ = writePrefs(s.client.DataDir, p)
-		for id, d := range drafts {
-			_ = s.client.Call(ctx, "draft.save", domain.ID(), app.TextParams{ThreadID: id, Text: d.text, Delegations: d.delegations}, nil)
-		}
-	}:
-	case <-ctx.Done():
-		return
-	}
-	select {
-	case <-done:
+	case <-s.layoutDone:
 	case <-ctx.Done():
 	}
 }
 
 func (s *desktop) writeLoop() {
+	writeQueue(s.ctx, s.writes)
+}
+
+func writeQueue(ctx context.Context, writes <-chan func(context.Context)) {
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
-		case call := <-s.writes:
-			call(s.ctx)
+		case call, ok := <-writes:
+			if !ok || ctx.Err() != nil {
+				return
+			}
+			call(ctx)
 		}
 	}
 }
 
-func (s *desktop) queue(call func(context.Context)) {
+// queueOrFail runs on the UI thread, including the failure callback.
+func (s *desktop) queueOrFail(call func(context.Context), onDrop func(error)) {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		if onDrop != nil {
+			onDrop(s.ctx.Err())
+		}
+		return
+	}
 	if s.writes == nil {
+		if onDrop != nil {
+			onDrop(errors.New(s.tr("Daemon is not connected.")))
+		}
 		return
 	}
 	select {
 	case s.writes <- call:
 	default:
-		s.pushWarningToast(s.tr("Too many pending actions. Try again shortly."))
+		s.failPendingAction(onDrop)
 	}
 }
 
-func (s *desktop) post(fn func()) {
+func (s *desktop) failPendingAction(onDrop func(error)) {
+	msg := s.tr("Too many pending actions. Try again shortly.")
+	if onDrop != nil {
+		onDrop(errors.New(msg))
+	}
+	s.pushWarningToast(msg)
+}
+
+func (s *desktop) post(fn func()) bool {
 	if s.ctx != nil && s.ctx.Err() == nil {
 		if s.postOverride != nil {
 			s.postOverride(fn)
-			return
+			return true
 		}
 		if s.win != nil {
 			s.win.Update(fn)
+			return true
 		}
 	}
+	return false
 }
 
 func (s *desktop) wake() {
@@ -949,6 +981,7 @@ func (s *desktop) watch() {
 				s.notice = ""
 				s.loadSettings()
 				s.loadInstallStatus()
+				s.loadAuthStatus()
 				if !s.coldStartProbed {
 					s.coldStartProbed = true
 					s.probeColdStart()
@@ -971,6 +1004,9 @@ func (s *desktop) watch() {
 				s.disconnectDismissed = false
 				s.reconnectedUntil = time.Time{}
 			})
+			if !s.wait(time.Second) {
+				return
+			}
 			continue
 		}
 		// Keep at most one snapshot awaiting the UI thread while it is busy.
@@ -1555,9 +1591,11 @@ func (s *desktop) current() (domain.Thread, bool) {
 	return domain.Thread{}, false
 }
 
-func localHostDisplayName() string {
+func localHostDisplayName(ctx context.Context) string {
 	if runtime.GOOS == "darwin" {
-		if out, err := exec.Command("scutil", "--get", "ComputerName").Output(); err == nil {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if out, err := exec.CommandContext(ctx, "scutil", "--get", "ComputerName").Output(); err == nil {
 			if name := strings.TrimSpace(string(out)); name != "" {
 				return name
 			}
@@ -1576,8 +1614,7 @@ func (s *desktop) displayHostName() string {
 	if s.hostName != "" {
 		return s.hostName
 	}
-	s.hostName = localHostDisplayName()
-	return s.hostName
+	return "Workstation"
 }
 
 // closeSessionSidePanels closes all session-scoped sidebars and drawers
@@ -1596,17 +1633,73 @@ func (s *desktop) closeSessionSidePanels() {
 
 func (s *desktop) persistLayout() {
 	s.prefs.Sidebar = clampSidebarWidth(s.prefs.Sidebar)
-	if prefsEqual(s.prefs, s.lastPrefs) || s.writes == nil {
+	if s.ctx == nil || s.ctx.Err() != nil || s.closing.Load() ||
+		strings.TrimSpace(s.client.DataDir) == "" || prefsEqual(s.prefs, s.lastPrefs) {
 		return
 	}
 	p := clonePrefs(s.prefs)
-	languageChanged := p.Language != s.lastPrefs.Language
-	s.lastPrefs = clonePrefs(p)
-	s.queue(func(ctx context.Context) {
-		if err := writePrefs(s.client.DataDir, p); err == nil && languageChanged {
-			_ = s.client.Call(ctx, "browser.sync_language", "", nil, nil)
+	s.scheduleLayout(p)
+	s.lastPrefs = p
+}
+
+func (s *desktop) scheduleLayout(p prefs) {
+	if s.layoutWrites == nil {
+		s.layoutWrites = make(chan prefs, 1)
+		s.layoutDone = make(chan struct{})
+		go writeLayouts(s.ctx, s.client, s.layoutWrites, s.layoutDone, s.lastPrefs.Language)
+	}
+	// Only the UI thread publishes. Replace the pending snapshot while the
+	// worker is writing an earlier one.
+	select {
+	case <-s.layoutWrites:
+	default:
+	}
+	s.layoutWrites <- p
+}
+
+func writeLayouts(ctx context.Context, client ipc.Client, updates <-chan prefs, done chan<- struct{}, language string) {
+	defer close(done)
+	var pending *prefs
+	defer func() {
+		select {
+		case latest, ok := <-updates:
+			if ok {
+				pending = &latest
+			}
+		default:
 		}
-	})
+		if pending != nil {
+			_ = writePrefs(client.DataDir, *pending)
+		}
+	}()
+	const debounce = 200 * time.Millisecond
+	timer := time.NewTimer(debounce)
+	timer.Stop()
+	defer timer.Stop()
+	var writeAt <-chan time.Time
+	for {
+		select {
+		case p, ok := <-updates:
+			if !ok {
+				return
+			}
+			pending = &p
+			timer.Reset(debounce)
+			writeAt = timer.C
+		case <-writeAt:
+			p := *pending
+			pending, writeAt = nil, nil
+			if err := writePrefs(client.DataDir, p); err == nil && p.Language != language && ctx.Err() == nil {
+				callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				if client.Call(callCtx, "browser.sync_language", "", nil, nil) == nil {
+					language = p.Language
+				}
+				cancel()
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func writePrefs(dir string, p prefs) error {

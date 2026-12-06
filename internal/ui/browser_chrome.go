@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"slices"
@@ -59,12 +60,12 @@ func (s *desktop) refreshActiveBrowser() {
 	}
 }
 
-func (s *desktop) postBrowser(v *browserView, fn func()) {
+func (s *desktop) postBrowser(v *browserView, fn func()) bool {
 	if v != nil && v.postOverride != nil {
 		v.postOverride(fn)
-		return
+		return true
 	}
-	s.post(fn)
+	return s.post(fn)
 }
 
 func (s *desktop) refreshBrowserState(threadID string, v *browserView) {
@@ -79,8 +80,10 @@ func (s *desktop) refreshBrowserState(threadID string, v *browserView) {
 	v.lastPollAt = time.Now()
 	revision := v.tabRevision
 	go func() {
+		ctx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
+		defer cancel()
 		var resp app.BrowserStateResponse
-		err := s.client.Call(s.ctx, "browser.status", "", app.BrowserTabsParams{ThreadID: threadID}, &resp)
+		err := s.client.Call(ctx, "browser.status", "", app.BrowserTabsParams{ThreadID: threadID}, &resp)
 		s.postBrowser(v, func() {
 			v.refreshing = false
 			stale := revision != v.tabRevision
@@ -97,7 +100,7 @@ func (s *desktop) refreshBrowserState(threadID string, v *browserView) {
 			v.loaded = true
 			v.engine = resp.Engine
 			if v.engine.Status != browser.EngineReady {
-				v.wakeRequested = 0
+				v.wakeRequested, v.wakeErr = 0, ""
 			}
 			for _, tab := range resp.Tabs {
 				if tab.PopupOpener == v.activeTabID && !tab.Background {
@@ -194,6 +197,7 @@ func (s *desktop) selectBrowserTab(threadID string, v *browserView, tabID uint64
 		}
 	}
 	v.menuOpen, v.findOpen, v.findQuery = false, false, ""
+	v.cancelFind()
 	v.library.page = ""
 	v.activeTabID = tabID
 	v.revealTabID = tabID
@@ -216,17 +220,26 @@ func (s *desktop) syncBrowserVisibility(visibleTabID uint64) {
 		return
 	}
 	s.browserVisibilityPending = true
-	s.browserLastVisibleTab = visibleTabID
 	var ids []uint64
 	if visibleTabID != 0 {
 		ids = []uint64{visibleTabID}
 	}
 	go func() {
-		_ = s.client.Call(s.ctx, "browser.visible", "", app.BrowserVisibleParams{TabIDs: ids}, nil)
-		s.postSafe(func() {
+		ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+		err := s.client.Call(ctx, "browser.visible", "", app.BrowserVisibleParams{TabIDs: ids}, nil)
+		cancel()
+		finish := func() {
 			s.browserVisibilityPending = false
+			if err == nil {
+				s.browserLastVisibleTab = visibleTabID
+			}
 			s.syncBrowserVisibility(s.browserVisibleTab)
-		})
+		}
+		if err != nil && s.ctx.Err() == nil {
+			time.AfterFunc(500*time.Millisecond, func() { s.post(finish) })
+			return
+		}
+		s.post(finish)
 	}()
 }
 
@@ -260,7 +273,7 @@ func (s *desktop) openBrowserTabWithPreview(threadID string, v *browserView, raw
 			Private:   private,
 			Transient: closePreview != nil,
 		}, &rec)
-		s.postBrowser(v, func() {
+		if !s.postBrowser(v, func() {
 			if v.openingTabs > 0 {
 				v.openingTabs--
 			}
@@ -302,7 +315,9 @@ func (s *desktop) openBrowserTabWithPreview(threadID string, v *browserView, raw
 			}
 			v.tabRevision++
 			s.refreshBrowserState(threadID, v)
-		})
+		}) && closePreview != nil {
+			closePreview()
+		}
 	}()
 }
 
@@ -424,6 +439,7 @@ func (s *desktop) closeBrowserTab(threadID string, v *browserView, tabID uint64)
 			if v.activeTabID == tabID {
 				v.activeTabID = 0
 				v.menuOpen, v.findOpen, v.findQuery = false, false, ""
+				v.cancelFind()
 				s.reconcileActiveBrowserTab(v)
 			}
 			if wasSelected && len(order) > 1 && i >= 0 {
@@ -473,6 +489,9 @@ func (s *desktop) browserTabAction(threadID string, v *browserView, tabID uint64
 		}, nil)
 		s.post(func() {
 			if err != nil {
+				if act == "focus" && v.wakeRequested == tabID {
+					v.wakeErr = err.Error()
+				}
 				s.pushErrorToast(err.Error())
 				return
 			}
@@ -502,18 +521,38 @@ func (s *desktop) browserTabZoom(threadID string, v *browserView, tabID uint64, 
 }
 
 func (s *desktop) browserFind(threadID string, v *browserView, tabID uint64, query string, forward, findNext bool) {
+	v.cancelFind()
 	if !s.connected || s.ctx == nil || tabID == 0 {
 		return
 	}
+	seq := v.findSeq
+	findCtx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	v.findCancel = cancel
 	go func() {
-		_ = s.client.Call(s.ctx, "browser.find", "", app.BrowserFindParams{
+		defer cancel()
+		err := s.client.Call(findCtx, "browser.find", "", app.BrowserFindParams{
 			TabID:    tabID,
 			Query:    query,
 			Forward:  forward,
 			FindNext: findNext,
 		}, nil)
-		s.post(func() { s.refreshBrowserState(threadID, v) })
+		s.postBrowser(v, func() {
+			if v.findSeq == seq {
+				v.findCancel = nil
+				if err == nil {
+					s.refreshBrowserState(threadID, v)
+				}
+			}
+		})
 	}()
+}
+
+func (v *browserView) cancelFind() {
+	if v.findCancel != nil {
+		v.findCancel()
+		v.findCancel = nil
+	}
+	v.findSeq++
 }
 
 func (s *desktop) browserAnswerDialog(threadID string, v *browserView, tabID, dialogID uint64, accept bool, text string) {
@@ -521,12 +560,14 @@ func (s *desktop) browserAnswerDialog(threadID string, v *browserView, tabID, di
 		return
 	}
 	go func() {
-		err := s.client.Call(s.ctx, "browser.dialog", "", app.BrowserDialogParams{
+		dlgCtx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		err := s.client.Call(dlgCtx, "browser.dialog", "", app.BrowserDialogParams{
 			TabID:  tabID,
 			ID:     dialogID,
 			Accept: accept,
 			Text:   text,
 		}, nil)
+		cancel()
 		s.post(func() {
 			if err != nil {
 				s.pushErrorToast(err.Error())
@@ -582,15 +623,18 @@ func (s *desktop) startBrowserInstall(threadID string, v *browserView) {
 }
 
 func (s *desktop) ensureBrowserEngine(threadID string, v *browserView) {
-	if !s.connected || s.ctx == nil {
+	if !s.connected || s.ctx == nil || v.ensuringEngine {
 		return
 	}
+	v.ensuringEngine = true
 	go func() {
 		var info browser.ConnectInfo
 		err := s.client.Call(s.ctx, "browser.ensure", "", nil, &info)
-		s.post(func() {
+		s.postBrowser(v, func() {
+			v.ensuringEngine = false
 			if err != nil {
 				s.pushErrorToast(err.Error())
+				s.refreshBrowserState(threadID, v)
 				return
 			}
 			v.engine = info
@@ -617,20 +661,20 @@ func displayElidedURL(raw string, maxHost int) string {
 }
 
 type chromePalette struct {
-	toolbarBg      ui.Color
-	toolbarBorder  ui.Color
-	navIcon        ui.Color
-	privateTint    ui.Color
-	privateBg      ui.Color
+	toolbarBg     ui.Color
+	toolbarBorder ui.Color
+	navIcon       ui.Color
+	privateTint   ui.Color
+	privateBg     ui.Color
 }
 
 func resolveBrowserChromePalette(p palette, isPrivate bool) chromePalette {
 	cp := chromePalette{
-		toolbarBg:      p.Toolbar,
-		toolbarBorder:  p.BorderSubtle,
-		navIcon:        p.IconMuted,
-		privateTint:    p.Accent,
-		privateBg:      p.Accent.Alpha(0.13),
+		toolbarBg:     p.Toolbar,
+		toolbarBorder: p.BorderSubtle,
+		navIcon:       p.IconMuted,
+		privateTint:   p.Accent,
+		privateBg:     p.Accent.Alpha(0.13),
 	}
 	if isPrivate {
 		cp.toolbarBg = cp.toolbarBg.Mix(p.Accent, 0.055)

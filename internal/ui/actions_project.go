@@ -104,6 +104,9 @@ func (s *desktop) applyProjectRemovedLocally(projectID string) {
 	for _, th := range s.snapshot.Threads {
 		if th.ProjectID == projectID {
 			removedThreads[th.ID] = true
+			if pv := s.panels[th.ID]; pv != nil {
+				pv.gh.stopWatch()
+			}
 			delete(s.sessions, th.ID)
 			delete(s.panels, th.ID)
 			if s.prefs.Settled != nil {
@@ -462,6 +465,6 @@ func (s *desktop) openFolderInOS(dirPath string) {
 		default:
 			cmd = exec.Command("xdg-open", p)
 		}
-		_ = cmd.Start()
+		_ = cmd.Run()
 	}()
 }

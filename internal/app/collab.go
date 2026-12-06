@@ -79,13 +79,13 @@ type PeerMessagesResult struct {
 }
 
 type sessionCollabState struct {
-	mu           sync.Mutex
-	claims       map[string]map[string]FileClaim // canonical workspace -> normalized rel path -> claim
-	inbox        map[string][]PeerMessage        // threadID -> messages (both sent & received for threadID)
-	waiters      map[string]map[chan struct{}]struct{}
-	wakesByRun   map[string]int
-	wakesTarget  map[string][]time.Time
-	turns        *turnAttributionTracker
+	mu          sync.Mutex
+	claims      map[string]map[string]FileClaim // canonical workspace -> normalized rel path -> claim
+	inbox       map[string][]PeerMessage        // threadID -> messages (both sent & received for threadID)
+	waiters     map[string]map[chan struct{}]struct{}
+	wakesByRun  map[string]int
+	wakesTarget map[string][]time.Time
+	turns       *turnAttributionTracker
 }
 
 func newSessionCollabState() *sessionCollabState {
@@ -135,14 +135,28 @@ func pathsOverlap(a, b string) bool {
 	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
-func (c *sessionCollabState) pruneLocked(ws string, isActive func(threadID string) bool) {
+func (c *sessionCollabState) prune(ws string, isActive func(threadID string) bool) {
 	if isActive == nil {
 		return
 	}
+	c.mu.Lock()
+	claims := make([]FileClaim, 0, len(c.claims[ws]))
+	for _, cl := range c.claims[ws] {
+		claims = append(claims, cl)
+	}
+	c.mu.Unlock()
+	active := make(map[string]bool)
+	for _, cl := range claims {
+		if _, checked := active[cl.ThreadID]; !checked {
+			active[cl.ThreadID] = isActive(cl.ThreadID)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	m := c.claims[ws]
-	for p, cl := range m {
-		if !isActive(cl.ThreadID) {
-			delete(m, p)
+	for _, cl := range claims {
+		if !active[cl.ThreadID] && m[cl.Path] == cl {
+			delete(m, cl.Path)
 		}
 	}
 	if len(m) == 0 {
@@ -175,9 +189,9 @@ func (c *sessionCollabState) ClaimFiles(worktree, threadID, title, runtime strin
 		note = note[:240]
 	}
 
+	c.prune(ws, isActive)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.pruneLocked(ws, isActive)
 
 	m := c.claims[ws]
 	var conflicts []FileConflict
@@ -306,9 +320,9 @@ func (c *sessionCollabState) ReleaseAllForThread(threadID string) {
 
 func (c *sessionCollabState) ClaimsByThread(worktree string, isActive func(string) bool) map[string][]string {
 	ws := canonicalWorkspaceKey(worktree)
+	c.prune(ws, isActive)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.pruneLocked(ws, isActive)
 	out := make(map[string][]string)
 	for p, cl := range c.claims[ws] {
 		out[cl.ThreadID] = append(out[cl.ThreadID], p)
@@ -515,11 +529,15 @@ func (c *sessionCollabState) AbortTurnRun(runID string) {
 
 // isThreadActive returns true if threadID currently has a live lease / active run.
 func (a *App) isThreadActive(threadID string) bool {
+	return a.isThreadActiveContext(context.Background(), threadID)
+}
+
+func (a *App) isThreadActiveContext(ctx context.Context, threadID string) bool {
 	if threadID == "" || a.db == nil {
 		return false
 	}
-	leased, err := a.db.IsLeased(threadID)
-	return err == nil && leased
+	leased, err := a.db.IsLeasedContext(ctx, threadID)
+	return leased || err != nil
 }
 
 // appendSharedWorkspaceContext prepends a compact coordination notice ONLY when
@@ -536,13 +554,15 @@ func (a *App) appendSharedWorkspaceContext(ctx context.Context, t domain.Thread,
 	var activePeers []string
 	if wsKey != "" {
 		if snap, err := a.db.Snapshot(ctx, t.ID); err == nil {
-			claims := a.collab.ClaimsByThread(t.Worktree, a.isThreadActive)
 			activeRunByThread := make(map[string]domain.Run, len(snap.Runs))
 			for _, r := range snap.Runs {
 				if r.State == domain.Running || r.State == domain.Dispatching || r.State == domain.Cancelling {
 					activeRunByThread[r.ThreadID] = r
 				}
 			}
+			claims := a.collab.ClaimsByThread(t.Worktree, func(id string) bool {
+				return a.isThreadActiveContext(ctx, id)
+			})
 			for _, other := range snap.Threads {
 				if other.ID == t.ID || other.ProjectID != t.ProjectID {
 					continue

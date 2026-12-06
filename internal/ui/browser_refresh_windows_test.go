@@ -64,11 +64,17 @@ func TestBrowserTextureArrivalWakesParkedPaint(t *testing.T) {
 	}
 	view.Frame()
 	view.Frame()
-	// A transition to software frames must also wake the parked texture.
-	h.enqueueFrame(7, 1, image.NewRGBA(image.Rect(0, 0, 10, 10)), nil, post)
-	if wakes != 2 {
-		t.Fatalf("the first software frame did not wake the surface (wakes=%d)", wakes)
+	// Switching to software changes the scene's image source. Wake the
+	// parked texture with one full rebuild before drawing the bitmap.
+	var flush func()
+	h.enqueueFrame(7, 1, image.NewRGBA(image.Rect(0, 0, 10, 10)), nil, func(fn func()) bool {
+		flush = fn
+		return true
+	})
+	if flush == nil || wakes != 1 {
+		t.Fatalf("the first software frame did not schedule an atomic rebuild (wakes=%d)", wakes)
 	}
+	flush()
 	view.Frame()
 	if h.bitmap(7) == nil || h.waitForFrame {
 		t.Fatal("software frames did not resume normal bitmap repainting")

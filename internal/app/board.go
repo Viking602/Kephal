@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -122,14 +123,16 @@ type boardPersisted struct {
 }
 
 type boardStore struct {
-	path string
-	mu   sync.Mutex
-	data boardPersisted
+	path  string
+	mu    sync.RWMutex
+	write chan struct{}
+	data  boardPersisted
 }
 
 func newBoardStore(dataDir string) *boardStore {
 	bs := &boardStore{
-		path: filepath.Join(dataDir, "board.json"),
+		path:  filepath.Join(dataDir, "board.json"),
+		write: make(chan struct{}, 1),
 		data: boardPersisted{
 			IssueCache: make(map[string][]GitHubIssue),
 			RepoSlugs:  make(map[string]string),
@@ -147,15 +150,45 @@ func newBoardStore(dataDir string) *boardStore {
 	return bs
 }
 
-func (bs *boardStore) saveLocked() error {
+func (bs *boardStore) mutate(ctx context.Context, edit func(*boardPersisted) bool) error {
+	select {
+	case bs.write <- struct{}{}:
+		defer func() { <-bs.write }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	bs.mu.RLock()
+	data := boardPersisted{
+		Items:      append([]BoardItem(nil), bs.data.Items...),
+		IssueCache: maps.Clone(bs.data.IssueCache),
+		RepoSlugs:  maps.Clone(bs.data.RepoSlugs),
+	}
+	bs.mu.RUnlock()
+	if !edit(&data) {
+		return nil
+	}
+	if err := bs.save(data); err != nil {
+		return err
+	}
+	bs.mu.Lock()
+	bs.data = data
+	bs.mu.Unlock()
+	return nil
+}
+
+func (bs *boardStore) save(data boardPersisted) error {
 	if err := os.MkdirAll(filepath.Dir(bs.path), 0o700); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(bs.data, "", "  ")
+	b, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return err
 	}
 	tmp := bs.path + ".tmp"
+	defer os.Remove(tmp)
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
@@ -213,16 +246,7 @@ func (a *App) boardRPC(ctx context.Context, req ipc.Request) (any, error) {
 		if src == "" {
 			src = "manual"
 		}
-		a.board.mu.Lock()
-		// Deduplicate GitHub issue imports within the same project.
-		if p.IssueNumber > 0 {
-			for _, existing := range a.board.data.Items {
-				if existing.ProjectID == p.ProjectID && existing.IssueNumber == p.IssueNumber {
-					a.board.mu.Unlock()
-					return a.boardSnapshot(ctx, p.ProjectID, ""), nil
-				}
-			}
-		}
+
 		item := BoardItem{
 			ID:            "tsk-" + domain.ID()[:12],
 			ProjectID:     p.ProjectID,
@@ -238,9 +262,19 @@ func (a *App) boardRPC(ctx context.Context, req ipc.Request) (any, error) {
 			CreatedAt:     now,
 			UpdatedAt:     now,
 		}
-		a.board.data.Items = append([]BoardItem{item}, a.board.data.Items...)
-		_ = a.board.saveLocked()
-		a.board.mu.Unlock()
+		if err := a.board.mutate(ctx, func(data *boardPersisted) bool {
+			if p.IssueNumber > 0 {
+				for _, existing := range data.Items {
+					if existing.ProjectID == p.ProjectID && existing.IssueNumber == p.IssueNumber {
+						return false
+					}
+				}
+			}
+			data.Items = append([]BoardItem{item}, data.Items...)
+			return true
+		}); err != nil {
+			return nil, err
+		}
 		return a.boardSnapshot(ctx, p.ProjectID, ""), nil
 
 	case "board.update":
@@ -249,36 +283,38 @@ func (a *App) boardRPC(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, domain.ErrInvalid
 		}
 		var projID string
-		a.board.mu.Lock()
-		for i := range a.board.data.Items {
-			it := &a.board.data.Items[i]
-			if it.ID != p.ID {
-				continue
+		if err := a.board.mutate(ctx, func(data *boardPersisted) bool {
+			for i := range data.Items {
+				it := &data.Items[i]
+				if it.ID != p.ID {
+					continue
+				}
+				projID = it.ProjectID
+				if p.Column != "" {
+					it.Column = normalizeBoardColumn(p.Column)
+				}
+				if p.AssignedAgent != "" {
+					it.AssignedAgent = normalizeAssignedAgent(p.AssignedAgent)
+				}
+				if p.Workflow != nil {
+					it.Workflow = strings.TrimSpace(*p.Workflow)
+				}
+				if p.TernBlockID != "" {
+					it.TernBlockID = strings.TrimSpace(p.TernBlockID)
+				}
+				if strings.TrimSpace(p.Title) != "" {
+					it.Title = strings.TrimSpace(p.Title)
+				}
+				if p.Description != "" || p.DescSet {
+					it.Description = strings.TrimSpace(p.Description)
+				}
+				it.UpdatedAt = time.Now().UTC()
+				return true
 			}
-			projID = it.ProjectID
-			if p.Column != "" {
-				it.Column = normalizeBoardColumn(p.Column)
-			}
-			if p.AssignedAgent != "" {
-				it.AssignedAgent = normalizeAssignedAgent(p.AssignedAgent)
-			}
-			if p.Workflow != nil {
-				it.Workflow = strings.TrimSpace(*p.Workflow)
-			}
-			if p.TernBlockID != "" {
-				it.TernBlockID = strings.TrimSpace(p.TernBlockID)
-			}
-			if strings.TrimSpace(p.Title) != "" {
-				it.Title = strings.TrimSpace(p.Title)
-			}
-			if p.Description != "" || p.DescSet {
-				it.Description = strings.TrimSpace(p.Description)
-			}
-			it.UpdatedAt = time.Now().UTC()
-			break
+			return false
+		}); err != nil {
+			return nil, err
 		}
-		_ = a.board.saveLocked()
-		a.board.mu.Unlock()
 		return a.boardSnapshot(ctx, projID, ""), nil
 
 	case "board.delete":
@@ -287,18 +323,21 @@ func (a *App) boardRPC(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, domain.ErrInvalid
 		}
 		var projID string
-		a.board.mu.Lock()
-		kept := make([]BoardItem, 0, len(a.board.data.Items))
-		for _, it := range a.board.data.Items {
-			if it.ID == p.ID {
-				projID = it.ProjectID
-				continue
+		if err := a.board.mutate(ctx, func(data *boardPersisted) bool {
+			kept := make([]BoardItem, 0, len(data.Items))
+			for _, it := range data.Items {
+				if it.ID == p.ID {
+					projID = it.ProjectID
+					continue
+				}
+				kept = append(kept, it)
 			}
-			kept = append(kept, it)
+			changed := len(kept) != len(data.Items)
+			data.Items = kept
+			return changed
+		}); err != nil {
+			return nil, err
 		}
-		a.board.data.Items = kept
-		_ = a.board.saveLocked()
-		a.board.mu.Unlock()
 		return a.boardSnapshot(ctx, projID, ""), nil
 
 	case "board.generate":
@@ -340,7 +379,7 @@ func (a *App) boardSnapshot(ctx context.Context, projectID, syncErr string) Boar
 	}
 	detectedSlug := detectGitHubSlug(projPath)
 
-	a.board.mu.Lock()
+	a.board.mu.RLock()
 	var items []BoardItem
 	for _, it := range a.board.data.Items {
 		if projectID == "" || it.ProjectID == projectID || it.ProjectID == "" {
@@ -352,7 +391,7 @@ func (a *App) boardSnapshot(ctx context.Context, projectID, syncErr string) Boar
 		slug = detectedSlug
 	}
 	issues := append([]GitHubIssue(nil), a.board.data.IssueCache[projectID]...)
-	a.board.mu.Unlock()
+	a.board.mu.RUnlock()
 
 	var dagURL string
 	if a.tern != nil {
@@ -414,9 +453,9 @@ func (a *App) syncBoardGitHub(ctx context.Context, p BoardQueryParams) (BoardSta
 	}
 	slug := parseGitHubSlugFromRemote(p.RepoOverride)
 	if slug == "" {
-		a.board.mu.Lock()
+		a.board.mu.RLock()
 		slug = a.board.data.RepoSlugs[p.ProjectID]
-		a.board.mu.Unlock()
+		a.board.mu.RUnlock()
 	}
 	if slug == "" {
 		slug = detectGitHubSlug(projPath)
@@ -430,11 +469,13 @@ func (a *App) syncBoardGitHub(ctx context.Context, p BoardQueryParams) (BoardSta
 		return a.boardSnapshot(ctx, p.ProjectID, err.Error()), nil
 	}
 
-	a.board.mu.Lock()
-	a.board.data.RepoSlugs[p.ProjectID] = slug
-	a.board.data.IssueCache[p.ProjectID] = issues
-	_ = a.board.saveLocked()
-	a.board.mu.Unlock()
+	if err := a.board.mutate(ctx, func(data *boardPersisted) bool {
+		data.RepoSlugs[p.ProjectID] = slug
+		data.IssueCache[p.ProjectID] = issues
+		return true
+	}); err != nil {
+		return BoardState{}, err
+	}
 
 	return a.boardSnapshot(ctx, p.ProjectID, ""), nil
 }
@@ -639,10 +680,12 @@ func (a *App) generateBoardTasks(parent context.Context, p BoardGenerateParams) 
 		})
 	}
 
-	a.board.mu.Lock()
-	a.board.data.Items = append(newItems, a.board.data.Items...)
-	_ = a.board.saveLocked()
-	a.board.mu.Unlock()
+	if err := a.board.mutate(parent, func(data *boardPersisted) bool {
+		data.Items = append(newItems, data.Items...)
+		return true
+	}); err != nil {
+		return BoardState{}, err
+	}
 	return a.boardSnapshot(parent, p.ProjectID, ""), nil
 }
 
@@ -674,7 +717,7 @@ func (a *App) launchBoardItemInTern(ctx context.Context, p BoardLaunchParams) (B
 	if a.tern == nil {
 		return BoardLaunchResult{}, domain.ErrInvalid
 	}
-	a.board.mu.Lock()
+	a.board.mu.RLock()
 	var item BoardItem
 	found := false
 	for _, it := range a.board.data.Items {
@@ -684,7 +727,7 @@ func (a *App) launchBoardItemInTern(ctx context.Context, p BoardLaunchParams) (B
 			break
 		}
 	}
-	a.board.mu.Unlock()
+	a.board.mu.RUnlock()
 	if !found {
 		return BoardLaunchResult{}, domain.ErrNotFound
 	}
@@ -738,19 +781,21 @@ func (a *App) launchBoardItemInTern(ctx context.Context, p BoardLaunchParams) (B
 		return BoardLaunchResult{}, err
 	}
 
-	a.board.mu.Lock()
-	for i := range a.board.data.Items {
-		if a.board.data.Items[i].ID == item.ID {
-			a.board.data.Items[i].Column = "in_progress"
-			a.board.data.Items[i].AssignedAgent = rt
-			a.board.data.Items[i].TernBlockID = tab.BlockID
-			a.board.data.Items[i].UpdatedAt = time.Now().UTC()
-			item = a.board.data.Items[i]
-			break
+	if err := a.board.mutate(ctx, func(data *boardPersisted) bool {
+		for i := range data.Items {
+			if data.Items[i].ID == item.ID {
+				data.Items[i].Column = "in_progress"
+				data.Items[i].AssignedAgent = rt
+				data.Items[i].TernBlockID = tab.BlockID
+				data.Items[i].UpdatedAt = time.Now().UTC()
+				item = data.Items[i]
+				break
+			}
 		}
+		return true
+	}); err != nil {
+		return BoardLaunchResult{}, err
 	}
-	_ = a.board.saveLocked()
-	a.board.mu.Unlock()
 
 	return BoardLaunchResult{Item: item, Tab: tab}, nil
 }
@@ -883,10 +928,12 @@ func (a *App) launchDAGWorkflowInTern(ctx context.Context, p BoardLaunchDAGParam
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
-	a.board.mu.Lock()
-	a.board.data.Items = append([]BoardItem{item}, a.board.data.Items...)
-	_ = a.board.saveLocked()
-	a.board.mu.Unlock()
+	if err := a.board.mutate(ctx, func(data *boardPersisted) bool {
+		data.Items = append([]BoardItem{item}, data.Items...)
+		return true
+	}); err != nil {
+		return BoardLaunchResult{}, err
+	}
 
 	return BoardLaunchResult{Item: item, Tab: tab}, nil
 }

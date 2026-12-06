@@ -3,6 +3,7 @@ package claude
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -452,7 +453,8 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 	// Nested subagent messages carry parent_tool_use_id; keep their internal text/tool
 	// frames from polluting the parent timeline and instead surface child tool steps
 	// on the parent Agent/Task subagent card.
-	if parentID := strings.TrimSpace(m.ParentToolUseID); parentID != "" {
+	if parentID := strings.TrimSpace(m.ParentToolUseID); parentID != "" &&
+		m.Type != "control_request" && m.Type != "control_cancel_request" && m.Type != "result" {
 		switch m.Type {
 		case "assistant":
 			for _, item := range msgBlocks {
@@ -766,6 +768,10 @@ func (d *streamDecoder) Decode(raw json.RawMessage) (streamjson.Event, error) {
 	case "control_request":
 		if cr, ok := decodeClaudeControlRequest(m.RequestID, m.Request); ok {
 			out.ControlRequests = append(out.ControlRequests, cr)
+		}
+	case "control_cancel_request":
+		if id := strings.TrimSpace(m.RequestID); id != "" {
+			out.ControlRequests = append(out.ControlRequests, streamjson.ControlRequest{RequestID: id, Cancelled: true})
 		}
 
 	case "tool_progress":
@@ -1233,7 +1239,7 @@ func (Codec) ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConf
 
 // prepareClaudeProbeConfigDir isolates CLAUDE_CONFIG_DIR inside Kephal's dataDir
 // whenever Claude auth does not depend exclusively on macOS Keychain lookup keyed
-// by the default config dir. Only login credentials (.credentials.json) are linked.
+// by the default config dir. It stages a private copy of login credentials.
 func prepareClaudeProbeConfigDir(ctx context.Context, cfgEnv []domain.EnvVar) ([]domain.EnvVar, func()) {
 	for _, kv := range cfgEnv {
 		if strings.EqualFold(strings.TrimSpace(kv.Key), "CLAUDE_CONFIG_DIR") && strings.TrimSpace(kv.Value) != "" {
@@ -1276,10 +1282,18 @@ func prepareClaudeProbeConfigDir(ctx context.Context, cfgEnv []domain.EnvVar) ([
 		probeDir = tmp
 		cleanup = func() { _ = os.RemoveAll(tmp) }
 	}
-	if credSrc != "" {
-		dst := filepath.Join(probeDir, ".credentials.json")
+	dst := filepath.Join(probeDir, ".credentials.json")
+	if raw, err := os.ReadFile(credSrc); err == nil {
+		if f, err := os.CreateTemp(probeDir, ".credentials-*"); err == nil {
+			_, writeErr := f.Write(raw)
+			closeErr := f.Close()
+			if writeErr == nil && closeErr == nil {
+				_ = os.Rename(f.Name(), dst)
+			}
+			_ = os.Remove(f.Name())
+		}
+	} else if errors.Is(err, os.ErrNotExist) || credSrc == "" {
 		_ = os.Remove(dst)
-		_ = os.Symlink(credSrc, dst)
 	}
 	return []domain.EnvVar{{Key: "CLAUDE_CONFIG_DIR", Value: probeDir}}, cleanup
 }

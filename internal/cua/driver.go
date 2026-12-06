@@ -221,6 +221,8 @@ func startMacDaemonSilently(ctx context.Context, bin string) (bool, int) {
 	if runtime.GOOS != "darwin" {
 		return false, 0
 	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	// Match Cindy: open -n -g -a CuaDriver --args serve --no-permissions-gate
 	cmd := exec.CommandContext(ctx, "open", "-n", "-g", "-a", macAppBundlePath, "--args", "serve", "--no-permissions-gate")
 	hideCmdWindow(cmd)
@@ -405,6 +407,7 @@ func runShortCommand(ctx context.Context, timeout time.Duration, bin string, arg
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, args...)
+	cmd.WaitDelay = 2 * time.Second
 	hideCmdWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

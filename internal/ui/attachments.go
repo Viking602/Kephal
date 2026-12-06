@@ -170,9 +170,15 @@ const (
 	attachmentSizeMessage  = "Attachment exceeds 20 MiB limit"
 )
 
+type cachedAttachmentBitmap struct {
+	bmp      *ui.Bitmap
+	failedAt time.Time
+}
+
 var (
-	attachmentBitmapMu    sync.RWMutex
-	attachmentBitmapCache = map[string]*ui.Bitmap{}
+	attachmentBitmapMu       sync.RWMutex
+	attachmentBitmapCache    = map[string]cachedAttachmentBitmap{}
+	attachmentBitmapInFlight = map[string]bool{}
 )
 
 func isImageFilePath(p string) bool {
@@ -295,7 +301,7 @@ func (s *desktop) storeAttachment(raw []byte, name, mime, ext string) (domain.At
 		// Pre-warm the thumbnail cache for the next frame.
 		if bmp := decodeAttachmentBitmapBytes(raw); bmp != nil {
 			attachmentBitmapMu.Lock()
-			attachmentBitmapCache[dest] = bmp
+			attachmentBitmapCache[dest] = cachedAttachmentBitmap{bmp: bmp}
 			attachmentBitmapMu.Unlock()
 		}
 	}
@@ -336,6 +342,44 @@ func (s *desktop) saveAttachmentFromFile(srcPath string) (domain.Attachment, err
 	}
 }
 
+func (s *desktop) renderAttachmentBitmap(att domain.Attachment) *ui.Bitmap {
+	if att.ImageMIME() == "" {
+		return nil
+	}
+	p := strings.TrimSpace(att.Path)
+	if p == "" {
+		return nil
+	}
+	now := time.Now()
+	attachmentBitmapMu.RLock()
+	entry, ok := attachmentBitmapCache[p]
+	attachmentBitmapMu.RUnlock()
+	if ok {
+		if entry.bmp != nil {
+			return entry.bmp
+		}
+		if !entry.failedAt.IsZero() && now.Sub(entry.failedAt) < 2*time.Second {
+			return nil
+		}
+	}
+	if s == nil || s.ctx == nil || (s.win == nil && s.postOverride == nil) {
+		return loadAttachmentBitmap(p)
+	}
+	attachmentBitmapMu.Lock()
+	if !attachmentBitmapInFlight[p] {
+		attachmentBitmapInFlight[p] = true
+		go func() {
+			_ = loadAttachmentBitmap(p)
+			attachmentBitmapMu.Lock()
+			delete(attachmentBitmapInFlight, p)
+			attachmentBitmapMu.Unlock()
+			s.post(func() {})
+		}()
+	}
+	attachmentBitmapMu.Unlock()
+	return nil
+}
+
 func attachmentBitmap(att domain.Attachment) *ui.Bitmap {
 	if att.ImageMIME() == "" {
 		return nil
@@ -358,17 +402,24 @@ func loadAttachmentBitmap(filePath string) *ui.Bitmap {
 	if p == "" {
 		return nil
 	}
+	now := time.Now()
 	attachmentBitmapMu.RLock()
-	if bmp, ok := attachmentBitmapCache[p]; ok {
+	if entry, ok := attachmentBitmapCache[p]; ok {
 		attachmentBitmapMu.RUnlock()
-		return bmp
+		if entry.bmp != nil {
+			return entry.bmp
+		}
+		if !entry.failedAt.IsZero() && now.Sub(entry.failedAt) < 2*time.Second {
+			return nil
+		}
+	} else {
+		attachmentBitmapMu.RUnlock()
 	}
-	attachmentBitmapMu.RUnlock()
 
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		attachmentBitmapMu.Lock()
-		attachmentBitmapCache[p] = nil
+		attachmentBitmapCache[p] = cachedAttachmentBitmap{failedAt: now}
 		attachmentBitmapMu.Unlock()
 		return nil
 	}
@@ -377,7 +428,11 @@ func loadAttachmentBitmap(filePath string) *ui.Bitmap {
 	if len(attachmentBitmapCache) > 96 {
 		clear(attachmentBitmapCache)
 	}
-	attachmentBitmapCache[p] = bmp
+	if bmp == nil {
+		attachmentBitmapCache[p] = cachedAttachmentBitmap{failedAt: now}
+	} else {
+		attachmentBitmapCache[p] = cachedAttachmentBitmap{bmp: bmp}
+	}
 	attachmentBitmapMu.Unlock()
 	return bmp
 }
@@ -623,7 +678,7 @@ func (s *desktop) composerAttachmentsStrip(c *ui.Context, p palette, keyPrefix s
 				i := idx
 				att := item
 				cardKey := fmt.Sprintf("%s-att-%d-%s", keyPrefix, i, att.ID)
-				bmp := attachmentBitmap(att)
+				bmp := s.renderAttachmentBitmap(att)
 				width := float32(58)
 				if bmp == nil {
 					width = 172
@@ -753,7 +808,7 @@ func (s *desktop) messageAttachmentGrid(c *ui.Context, p palette, keyPrefix stri
 		for idx, item := range atts {
 			att := item
 			cardKey := fmt.Sprintf("%s-ma-%d-%s", keyPrefix, idx, att.ID)
-			bmp := attachmentBitmap(att)
+			bmp := s.renderAttachmentBitmap(att)
 			var tile ui.Element
 			if bmp == nil {
 				tile = ui.Box(c.Key(cardKey)).Label(att.Name).Size(200, 52).Radius(10).

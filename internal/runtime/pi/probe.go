@@ -166,6 +166,7 @@ func runPiCommand(ctx context.Context, resolved platform.ResolvedExecutable, cwd
 		cmd.Dir = cwd
 	}
 	cmd.Env = env
+	cmd.WaitDelay = 2 * time.Second
 	platform.Hide(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

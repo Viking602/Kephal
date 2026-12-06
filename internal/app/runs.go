@@ -1,14 +1,55 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"time"
 
 	"kephal/internal/domain"
 	agent "kephal/internal/runtime"
 	"kephal/internal/store"
 )
+
+type pendingRunAbort struct {
+	runID, threadID, detail string
+}
+
+func (a *App) forceAbortRun(r domain.Run, detail string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := a.db.ForceAbortRun(ctx, r.ID, r.ThreadID, detail); err != nil {
+		a.mu.Lock()
+		if a.pendingAborts == nil {
+			a.pendingAborts = make(map[string]pendingRunAbort)
+		}
+		a.pendingAborts[r.ID] = pendingRunAbort{r.ID, r.ThreadID, detail}
+		a.mu.Unlock()
+		slog.Warn("run lease cleanup pending", "run", r.ID, "error", err)
+	}
+}
+
+func (a *App) retryRunAbort(ctx context.Context) {
+	a.mu.Lock()
+	var abort pendingRunAbort
+	for _, abort = range a.pendingAborts {
+		break
+	}
+	a.mu.Unlock()
+	if abort.runID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	err := a.db.ForceAbortRun(ctx, abort.runID, abort.threadID, abort.detail)
+	if err == nil || errors.Is(err, domain.ErrConflict) {
+		a.mu.Lock()
+		delete(a.pendingAborts, abort.runID)
+		a.mu.Unlock()
+	}
+}
 
 func (a *App) changeRun(method, id string, commit commitCommand) (any, error) {
 	var r domain.Run
@@ -25,8 +66,12 @@ func (a *App) changeRun(method, id string, commit commitCommand) (any, error) {
 		if a.subagents != nil {
 			a.subagents.cancelRun(id, 0)
 		}
-		if controls := a.active[id]; controls != nil {
-			offer(controls, agent.Control{Kind: "cancel"})
+		if !a.deliverRunCancel(id) {
+			// Orphaned active run with no live worker: immediately release the thread lease.
+			a.forceAbortRun(r, "Force-cancelled orphaned session run.")
+			if updated, rerr := a.db.Run(r.ID); rerr == nil {
+				return updated, nil
+			}
 		}
 	}
 	return result, err
@@ -58,7 +103,7 @@ func canPromoteToSteer(q domain.Run, t domain.Thread, active domain.Run) bool {
 		(!structured || t.Runtime == "codex") && (structured || strings.TrimSpace(q.Input) != "")
 }
 
-func (a *App) promoteRun(commandID string, p PromoteRunParams, commit commitCommand) (any, error) {
+func (a *App) promoteRun(ctx context.Context, commandID string, p PromoteRunParams, commit commitCommand) (any, error) {
 	q, err := a.db.Run(p.RunID)
 	if err != nil {
 		return nil, err
@@ -79,7 +124,12 @@ func (a *App) promoteRun(commandID string, p PromoteRunParams, commit commitComm
 		p = QueuePromotionFor(q, t, active)
 	}
 	if p.Mode == PromoteSteer {
-		control := a.active[active.ID]
+		unlock, err := a.lockEntity(ctx, "run:"+active.ID)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+		control := a.activeControls(active.ID)
 		// A stale button or a busy control channel must leave the message queued.
 		if active.ID != p.ActiveRunID || active.State != domain.Running || active.ProviderID == "" ||
 			!canPromoteToSteer(q, t, active) || control == nil || len(control) >= cap(control)-1 {
@@ -93,7 +143,7 @@ func (a *App) promoteRun(commandID string, p PromoteRunParams, commit commitComm
 			return res, err
 		})
 		if err == nil && res.Mode == PromoteSteer {
-			control <- a.steerControl(t, res.SteerID, q)
+			offer(control, a.steerControl(t, res.SteerID, q))
 		}
 		return out, err
 	}
@@ -113,21 +163,21 @@ func (a *App) promoteRun(commandID string, p PromoteRunParams, commit commitComm
 		return res, perr
 	})
 	if err == nil && res.InterruptedRunID != "" {
+		a.cancelHostAsksForRun(res.InterruptedRunID)
 		if a.subagents != nil {
 			a.subagents.cancelRun(res.InterruptedRunID, 0)
 		}
-		if controls := a.active[res.InterruptedRunID]; controls != nil {
-			offer(controls, agent.Control{Kind: "cancel"})
+		if !a.deliverRunCancel(res.InterruptedRunID) {
+			a.forceAbortRun(domain.Run{ID: res.InterruptedRunID, ThreadID: q.ThreadID}, "Force-cancelled orphaned session run.")
 		}
 	}
 	return out, err
 }
 
-// Called while the mutation holds a.mu.
 func (a *App) steerControl(t domain.Thread, id string, msg domain.Run) agent.Control {
 	body := msg.Input
 	if t.Runtime == "codex" && (len(msg.Delegations) > 0 || len(domain.ParseAgentMentions(body)) > 0) {
-		body = a.delegationContextWithSettings(t, true, msg.Delegations, body, body, a.settings)
+		body = a.delegationContextWithSettings(t, true, msg.Delegations, body, body, a.runtimeSettings())
 	}
 	return agent.Control{Kind: "steer", ID: id, Text: body, Attachments: msg.Attachments, Skills: msg.Skills}
 }
@@ -141,7 +191,7 @@ func offer(ch chan agent.Control, c agent.Control) bool {
 	}
 }
 
-func (a *App) decide(p ApprovalParams, commit commitCommand) (any, error) {
+func (a *App) decide(ctx context.Context, p ApprovalParams, commit commitCommand) (any, error) {
 	approval, err := a.db.Approval(p.ID)
 	if err != nil {
 		return nil, err
@@ -153,13 +203,18 @@ func (a *App) decide(p ApprovalParams, commit commitCommand) (any, error) {
 		}
 		return result, err
 	}
-	controls := a.active[approval.RunID]
+	unlock, err := a.lockEntity(ctx, "run:"+approval.RunID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	controls := a.activeControls(approval.RunID)
 	if controls == nil || len(controls) >= cap(controls)-1 {
 		return nil, domain.ErrConflict
 	}
 	result, err := commit(func(c *store.Command) (any, error) { return c.Decide(p.ID, p.Digest, p.Decision) })
 	if err == nil {
-		controls <- agent.Control{Kind: "approval", ID: p.ID, Decision: p.Decision}
+		offer(controls, agent.Control{Kind: "approval", ID: p.ID, Decision: p.Decision})
 	}
 	return result, err
 }

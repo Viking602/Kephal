@@ -404,6 +404,7 @@ func runPiPackageCLI(ctx context.Context, piExe, storeDir string, subArgs []stri
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, resolved.Path, args...)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir = storeDir
 
 	extraEnv := append([]domain.EnvVar(nil), cfgEnv...)

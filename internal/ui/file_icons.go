@@ -15,9 +15,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/egoist/mygo"
+	mmd "github.com/egoist/mygo/kephalimage/markdown"
 	"github.com/egoist/mygo/ui"
 	mdparser "github.com/egoist/mygo/ui/markdown/parser"
-	mmd "github.com/egoist/mygo/kephalimage/markdown"
 	"github.com/lobehub/lobe-mygo/pkg/code"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -564,6 +564,16 @@ func (s *desktop) openMarkdownLinkFrom(t domain.Thread, base, dest string) {
 }
 
 func (s *desktop) openFileWithDefaultApp(filename string) {
+	if s.win != nil {
+		go func() {
+			if err := mygo.Shell.OpenPath(filename); err != nil {
+				s.post(func() {
+					s.pushErrorToast(fmt.Sprintf("%s: %v", s.tr("Could not open file"), err))
+				})
+			}
+		}()
+		return
+	}
 	if err := mygo.Shell.OpenPath(filename); err != nil {
 		s.pushErrorToast(fmt.Sprintf("%s: %v", s.tr("Could not open file"), err))
 	}
@@ -584,7 +594,7 @@ func (s *desktop) revealFileInOS(filePath string) {
 		default:
 			cmd = exec.Command("xdg-open", filepath.Dir(p))
 		}
-		_ = cmd.Start()
+		_ = cmd.Run()
 	}()
 }
 
@@ -1277,7 +1287,10 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 		if abs == "" {
 			return nil, os.ErrNotExist
 		}
-		src, _, err := loadPreviewImageSource(abs)
+		src, _, err := s.loadPreviewImageRender(abs)
+		if src == nil && err == nil {
+			return nil, os.ErrNotExist
+		}
 		return src, err
 	}
 	streamNow := (p.Animated || pacing || fading) && !reduceMotion
@@ -1334,7 +1347,7 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 			if alt == "" {
 				alt = filepath.Base(abs)
 			}
-			src, sz, _ := loadPreviewImageSource(abs)
+			src, sz, _ := s.loadPreviewImageRender(abs)
 			return mdImgRef{
 				abs:     abs,
 				linkURL: linkDest,

@@ -114,6 +114,7 @@ func runQuickCLI(parent context.Context, resolved platform.ResolvedExecutable, e
 	defer cancel()
 	args := append(append([]string(nil), resolved.PrefixArgs...), extraArgs...)
 	cmd := exec.CommandContext(ctx, resolved.Path, args...)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = env
 	platform.Hide(cmd)
 	var out bytes.Buffer

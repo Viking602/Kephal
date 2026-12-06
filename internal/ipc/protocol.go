@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ type Request struct {
 	CommandID string          `json:"command_id,omitempty"`
 	Method    string          `json:"method"`
 	Params    json.RawMessage `json:"params,omitempty"`
+	TimeoutMs int             `json:"timeout_ms,omitempty"`
 }
 
 type Response struct {
@@ -88,13 +90,28 @@ func writeFrame(w io.Writer, v any) error {
 type Client struct{ DataDir string }
 
 func (c Client) Call(ctx context.Context, method, commandID string, params, result any) error {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+	}
+	deadline, _ := ctx.Deadline()
+	timeoutMs := int(time.Until(deadline).Milliseconds())
+	if timeoutMs < 1000 {
+		timeoutMs = 1000
+	}
 	b, err := json.Marshal(params)
 	if err != nil {
 		return err
 	}
-	request := Request{Version: Version, RequestID: domain.ID(), CommandID: commandID, Method: method, Params: b}
+	request := Request{
+		Version:   Version,
+		RequestID: domain.ID(),
+		CommandID: commandID,
+		Method:    method,
+		Params:    b,
+		TimeoutMs: timeoutMs,
+	}
 	conn, err := dial(ctx, c.DataDir)
 	if err != nil {
 		return err
@@ -102,13 +119,18 @@ func (c Client) Call(ctx context.Context, method, commandID string, params, resu
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	deadline, _ := ctx.Deadline()
 	_ = conn.SetDeadline(deadline)
 	if err := writeFrame(conn, request); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 	var response Response
 	if err := readFrame(conn, &response); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 	if response.Version != Version || response.RequestID != request.RequestID {
@@ -125,6 +147,15 @@ func (c Client) Call(ctx context.Context, method, commandID string, params, resu
 
 type Handler func(context.Context, Request) (any, error)
 
+func isLongPollMethod(method string) bool {
+	switch method {
+	case "events", "tool.ask_user", "tool.ask_user_wait", "tool.subagent_wait", "tool.session_messages":
+		return true
+	default:
+		return false
+	}
+}
+
 func Serve(ctx context.Context, ln net.Listener, handler Handler) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer ln.Close()
@@ -135,8 +166,10 @@ func Serve(ctx context.Context, ln net.Listener, handler Handler) error {
 		cancel()
 		workers.Wait()
 	}()
-	slots := make(chan struct{}, 32)
-	streams := make(chan struct{}, 32)
+	acceptCap := make(chan struct{}, 512)
+	slots := make(chan struct{}, 128)
+	waitSlots := make(chan struct{}, 128)
+	streams := make(chan struct{}, 64)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -146,11 +179,10 @@ func Serve(ctx context.Context, ln net.Listener, handler Handler) error {
 			return err
 		}
 		select {
-		case slots <- struct{}{}:
+		case acceptCap <- struct{}{}:
 			workers.Go(func() {
-				release := sync.OnceFunc(func() { <-slots })
-				defer release()
-				serveOne(ctx, conn, handler, streams, release)
+				defer func() { <-acceptCap }()
+				serveOne(ctx, conn, handler, slots, waitSlots, streams)
 			})
 		default:
 			_ = conn.Close()
@@ -158,39 +190,92 @@ func Serve(ctx context.Context, ln net.Listener, handler Handler) error {
 	}
 }
 
-func serveOne(ctx context.Context, conn net.Conn, handler Handler, streams chan struct{}, release func()) {
+func serveOne(ctx context.Context, conn net.Conn, handler Handler, slots, waitSlots, streams chan struct{}) {
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	_ = conn.SetDeadline(time.Now().Add(42 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	var req Request
 	if err := readFrame(conn, &req); err != nil {
 		return
 	}
+
 	res := Response{Version: Version, RequestID: req.RequestID}
 	if req.Version != Version {
+		_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 		res.Error = &Error{Code: "version", Message: fmt.Sprintf("IPC v%d is required", Version)}
-	} else {
-		result, err := handler(ctx, req)
-		if stream, ok := result.(Stream); ok && err == nil {
-			select {
-			case streams <- struct{}{}:
-				release()
-				defer func() { <-streams }()
-				serveStream(ctx, conn, req, stream)
-				return
-			default:
-				err = fmt.Errorf("%w: too many open terminal streams", domain.ErrConflict)
-			}
-		}
-		if err == nil {
-			res.Result, err = json.Marshal(result)
-		}
-		if err != nil {
-			res.Error = requestError(err)
+		_ = writeFrame(conn, res)
+		return
+	}
+
+	// Each connection carries a single request. Closing it cancels both ordinary
+	// RPCs and streams, including while a request is queued for admission.
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
+	_ = conn.SetReadDeadline(time.Time{})
+	go func() {
+		var b [1]byte
+		_, _ = conn.Read(b[:])
+		cancelConn()
+	}()
+
+	admission := slots
+	if isLongPollMethod(req.Method) {
+		admission = waitSlots
+	}
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case admission <- struct{}{}:
+	case <-connCtx.Done():
+		return
+	case <-timer.C:
+		_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+		res.Error = &Error{Code: "busy", Message: "IPC server is busy; retry shortly"}
+		_ = writeFrame(conn, res)
+		return
+	}
+	timer.Stop()
+	release := sync.OnceFunc(func() { <-admission })
+	defer release()
+
+	reqTimeout := 42 * time.Second
+	if req.TimeoutMs > 0 {
+		reqTimeout = time.Duration(max(1000, min(req.TimeoutMs, int((35*time.Minute)/time.Millisecond)))) * time.Millisecond
+	}
+	reqCtx, reqCancel := context.WithTimeout(connCtx, reqTimeout)
+	defer reqCancel()
+	_ = conn.SetWriteDeadline(time.Now().Add(reqTimeout + 3*time.Second))
+
+	result, err := invokeHandler(reqCtx, handler, req)
+	if stream, ok := result.(Stream); ok && err == nil {
+		select {
+		case streams <- struct{}{}:
+			release()
+			defer func() { <-streams }()
+			serveStream(connCtx, conn, req, stream)
+			return
+		default:
+			err = fmt.Errorf("%w: too many open terminal streams", domain.ErrConflict)
 		}
 	}
+	if err == nil {
+		res.Result, err = json.Marshal(result)
+	}
+	if err != nil {
+		res.Error = requestError(err)
+	}
 	_ = writeFrame(conn, res)
+}
+
+func invokeHandler(ctx context.Context, handler Handler, req Request) (result any, err error) {
+	defer func() {
+		if recover() != nil {
+			slog.Error("IPC handler panicked", "method", req.Method)
+			err = errors.New("internal IPC handler error")
+		}
+	}()
+	return handler(ctx, req)
 }
 
 func requestError(err error) *Error {

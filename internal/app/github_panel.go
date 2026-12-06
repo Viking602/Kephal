@@ -49,11 +49,11 @@ type GitHubCommentParams struct {
 }
 
 type GitHubResolveThreadParams struct {
-	ThreadID        string `json:"ThreadID,omitempty"`
-	ProjectID       string `json:"ProjectID,omitempty"`
-	Repo            string `json:"Repo,omitempty"`
-	ReviewThreadID  string `json:"ReviewThreadID"`
-	Resolve         bool   `json:"Resolve"`
+	ThreadID       string `json:"ThreadID,omitempty"`
+	ProjectID      string `json:"ProjectID,omitempty"`
+	Repo           string `json:"Repo,omitempty"`
+	ReviewThreadID string `json:"ReviewThreadID"`
+	Resolve        bool   `json:"Resolve"`
 }
 
 type GitHubReviewParams struct {
@@ -496,22 +496,20 @@ func (a *App) resolveGitHubContext(ctx context.Context, threadID, projectID, rep
 	if parsed := parseGitHubSlugFromRemote(repoOverride); parsed != "" {
 		res.RepoSlug = parsed
 		if res.ProjectID != "" && a.board != nil {
-			a.board.mu.Lock()
-			if a.board.data.RepoSlugs == nil {
-				a.board.data.RepoSlugs = map[string]string{}
-			}
-			if a.board.data.RepoSlugs[res.ProjectID] != parsed {
-				a.board.data.RepoSlugs[res.ProjectID] = parsed
-				_ = a.board.saveLocked()
-			}
-			a.board.mu.Unlock()
+			_ = a.board.mutate(ctx, func(data *boardPersisted) bool {
+				if data.RepoSlugs[res.ProjectID] == parsed {
+					return false
+				}
+				data.RepoSlugs[res.ProjectID] = parsed
+				return true
+			})
 		}
 		return res
 	}
 	if res.ProjectID != "" && a.board != nil {
-		a.board.mu.Lock()
+		a.board.mu.RLock()
 		res.RepoSlug = a.board.data.RepoSlugs[res.ProjectID]
-		a.board.mu.Unlock()
+		a.board.mu.RUnlock()
 	}
 	if res.RepoSlug == "" {
 		res.RepoSlug = detectedSlug

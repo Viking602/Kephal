@@ -665,7 +665,7 @@ func (Codec) ProbeModels(ctx context.Context, resolved platform.ResolvedExecutab
 	cmd.Stderr = io.Discard
 	platform.Hide(cmd)
 
-	stdout, childOut, err := os.Pipe()
+	stdout, childOut, err := platform.OpenChildOutputPipe()
 	if err != nil {
 		return nil
 	}
@@ -695,7 +695,7 @@ func (Codec) ProbeModels(ctx context.Context, resolved platform.ResolvedExecutab
 			n, rerr := stdout.Read(tmp)
 			if n > 0 {
 				mu.Lock()
-				buf.Write(tmp[:n])
+				buf.Write(tmp[:min(n, (2<<20)-buf.Len())])
 				hasData = true
 				lastData = time.Now()
 				mu.Unlock()

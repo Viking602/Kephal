@@ -22,13 +22,13 @@ const (
 
 // MaintainOptions controls periodic database & storage housekeeping.
 type MaintainOptions struct {
-	RetainEvents            int  // Keep at most this many latest event rows (default 10000)
-	RetainCommands          int  // Keep at most this many latest idempotency command rows (default 2000)
-	PruneNonTaskSnapshots   bool // Drop unpinned snapshot artifacts from ordinary non-task runs
-	CompactLegacyTimelines  bool // Pack settled legacy uncompressed runs into timeline_chunks
-	CompactMaxRuns          int  // Max legacy runs compacted per maintenance pass (default 32)
-	VacuumPages             int  // Pages to reclaim via PRAGMA incremental_vacuum (default 256)
-	SkipCheckpoint          bool
+	RetainEvents           int  // Keep at most this many latest event rows (default 10000)
+	RetainCommands         int  // Keep at most this many latest idempotency command rows (default 2000)
+	PruneNonTaskSnapshots  bool // Drop unpinned snapshot artifacts from ordinary non-task runs
+	CompactLegacyTimelines bool // Pack settled legacy uncompressed runs into timeline_chunks
+	CompactMaxRuns         int  // Max legacy runs compacted per maintenance pass (default 32)
+	VacuumPages            int  // Pages to reclaim via PRAGMA incremental_vacuum (default 256)
+	SkipCheckpoint         bool
 }
 
 // MaintainReport summarizes space and row reclamation performed by Store.Maintain.
@@ -250,7 +250,7 @@ func (s *Store) Maintain(ctx context.Context, opts MaintainOptions) (MaintainRep
 	}
 
 	if !opts.SkipCheckpoint {
-		_ = s.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(
+		_ = s.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(
 			&rep.CheckpointBusy, &rep.CheckpointLogFrames, &rep.CheckpointCheckpointed,
 		)
 		_, _ = s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", vacuumPages))
@@ -260,7 +260,12 @@ func (s *Store) Maintain(ctx context.Context, opts MaintainOptions) (MaintainRep
 
 func persistBackfilledRunTimingsTx(tx *sql.Tx) error {
 	rows, err := tx.Query(`SELECT data FROM runs WHERE state IN ('completed','failed','interrupted','cancelled')
-		AND (json_extract(CAST(data AS TEXT),'$.StartedAt') IS NULL OR json_extract(CAST(data AS TEXT),'$.FinishedAt') IS NULL)`)
+		AND (
+			json_extract(CAST(data AS TEXT),'$.StartedAt') IS NULL
+			OR json_extract(CAST(data AS TEXT),'$.StartedAt') IN ('', '0001-01-01T00:00:00Z')
+			OR json_extract(CAST(data AS TEXT),'$.FinishedAt') IS NULL
+			OR json_extract(CAST(data AS TEXT),'$.FinishedAt') IN ('', '0001-01-01T00:00:00Z')
+		)`)
 	if err != nil {
 		return err
 	}
@@ -345,7 +350,7 @@ func pruneNonTaskSnapshotArtifactsTx(tx *sql.Tx) (int64, error) {
 
 // ReferencedArtifactDigests returns the set of SHA-256 digests currently referenced by artifacts table rows.
 func (s *Store) ReferencedArtifactDigests() (map[string]struct{}, error) {
-	rows, err := s.db.Query(`SELECT DISTINCT json_extract(CAST(data AS TEXT),'$.Digest') FROM artifacts`)
+	rows, err := s.rdb.Query(`SELECT DISTINCT json_extract(CAST(data AS TEXT),'$.Digest') FROM artifacts`)
 	if err != nil {
 		return nil, err
 	}
@@ -376,13 +381,13 @@ func (s *Store) StorageStats(ctx context.Context) (StorageStats, error) {
 	st.ArtifactsBytes = dirBytes(filepath.Join(s.dir, "artifacts"))
 	st.BackupsBytes = dirBytes(filepath.Join(s.dir, "backups"))
 
-	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM timeline").Scan(&st.HotTimelineRows)
-	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(raw_bytes),0), COALESCE(SUM(LENGTH(payload)),0) FROM timeline_chunks").Scan(
+	_ = s.rdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM timeline").Scan(&st.HotTimelineRows)
+	_ = s.rdb.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(raw_bytes),0), COALESCE(SUM(LENGTH(payload)),0) FROM timeline_chunks").Scan(
 		&st.WarmChunkRows, &st.WarmChunkRawBytes, &st.WarmChunkStoredBytes)
-	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM threads WHERE storage_tier='archived'").Scan(&st.ArchivedThreads)
-	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM threads WHERE storage_tier<>'archived'").Scan(&st.ActiveThreads)
-	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM events").Scan(&st.EventRows)
-	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM commands").Scan(&st.CommandRows)
+	_ = s.rdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM threads WHERE storage_tier='archived'").Scan(&st.ArchivedThreads)
+	_ = s.rdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM threads WHERE storage_tier<>'archived'").Scan(&st.ActiveThreads)
+	_ = s.rdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM events").Scan(&st.EventRows)
+	_ = s.rdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM commands").Scan(&st.CommandRows)
 	return st, nil
 }
 

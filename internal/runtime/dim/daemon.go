@@ -2,6 +2,7 @@ package dim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -51,41 +52,41 @@ var strippedDimEnvVars = map[string]bool{
 }
 
 type daemonEntry struct {
-	mu          sync.Mutex
-	client      *rpcClient
-	productHome string
-	nativeHome  string
-	endpoint    string
-	exePath     string
+	client  *rpcClient
+	pending *daemonConnect
+}
+
+type daemonConnect struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	client *rpcClient
+	err    error
 }
 
 type daemonManager struct {
 	mu      sync.Mutex
 	entries map[string]*daemonEntry
+	closed  bool
 }
 
 func newDaemonManager() *daemonManager {
-	return &daemonManager{
-		entries: make(map[string]*daemonEntry),
-	}
+	return &daemonManager{entries: make(map[string]*daemonEntry)}
 }
 
 func (m *daemonManager) Close() error {
 	m.mu.Lock()
-	entries := make([]*daemonEntry, 0, len(m.entries))
-	for _, entry := range m.entries {
-		entries = append(entries, entry)
-	}
-	m.entries = make(map[string]*daemonEntry)
+	entries := m.entries
+	m.entries = nil
+	m.closed = true
 	m.mu.Unlock()
 
 	for _, entry := range entries {
-		entry.mu.Lock()
+		if entry.pending != nil {
+			entry.pending.cancel()
+		}
 		if entry.client != nil {
 			_ = entry.client.Close()
-			entry.client = nil
 		}
-		entry.mu.Unlock()
 	}
 	return nil
 }
@@ -105,22 +106,6 @@ func resolveHomes(ctx context.Context, profileEnv []domain.EnvVar) (productHome,
 	}
 	home := filepath.Join(os.TempDir(), "kephal-dim-home")
 	return home, filepath.Join(home, "rust")
-}
-
-func (m *daemonManager) entryFor(productHome, nativeHome, endpoint string) *daemonEntry {
-	key := endpoint
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if e, ok := m.entries[key]; ok {
-		return e
-	}
-	e := &daemonEntry{
-		productHome: productHome,
-		nativeHome:  nativeHome,
-		endpoint:    endpoint,
-	}
-	m.entries[key] = e
-	return e
 }
 
 // connect reuses a pooled RPC connection or ensures a detached dim-app-server
@@ -155,51 +140,78 @@ func (m *daemonManager) connect(
 		}
 	}
 
-	entry := m.entryFor(productHome, nativeHome, endpoint)
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, "", errors.New("dim daemon manager is closed")
+	}
+	entry := m.entries[endpoint]
+	if entry == nil {
+		entry = &daemonEntry{}
+		m.entries[endpoint] = entry
+	}
 	if entry.client != nil && !entry.client.IsClosed() {
-		return entry.client, productHome, nil
+		client := entry.client
+		m.mu.Unlock()
+		return client, productHome, nil
+	}
+	if pending := entry.pending; pending != nil {
+		m.mu.Unlock()
+		select {
+		case <-pending.done:
+			return pending.client, productHome, pending.err
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
 	}
 	entry.client = nil
+	startCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	pending := &daemonConnect{done: make(chan struct{}), cancel: cancel}
+	entry.pending = pending
+	m.mu.Unlock()
 
-	// If explicit endpoint override was provided (e.g., tests or external server), connect directly first.
-	if endpointOverride != "" {
-		client, err := negotiateHello(ctx, endpoint)
-		if err == nil {
-			entry.client = client
-			entry.exePath = res.Path
-			return client, productHome, nil
+	client, err := connectDaemon(startCtx, res, productHome, nativeHome, endpoint, endpointOverride != "", profileEnv)
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		if client != nil {
+			_ = client.Close()
 		}
-		if !isEndpointMissing(err) {
-			return nil, "", err
+		pending.err = errors.New("dim daemon manager is closed")
+		close(pending.done)
+		return nil, "", pending.err
+	}
+	entry.client = client
+	entry.pending = nil
+	pending.client, pending.err = client, err
+	close(pending.done)
+	m.mu.Unlock()
+	return client, productHome, err
+}
+
+func connectDaemon(ctx context.Context, res resolvedExecutable, productHome, nativeHome, endpoint string, explicit bool, profileEnv []domain.EnvVar) (*rpcClient, error) {
+	if explicit {
+		client, err := negotiateHello(ctx, endpoint)
+		if err == nil || !isEndpointMissing(err) {
+			return client, err
 		}
 	}
 
 	lockFile, err := platform.Lock(filepath.Join(nativeHome, "daemon.start.lock"))
 	if err != nil {
-		return nil, "", fmt.Errorf("acquire dim daemon start lock: %w", err)
+		return nil, fmt.Errorf("acquire dim daemon start lock: %w", err)
 	}
 	defer lockFile.Close()
 
-	// Check under the start lock whether a healthy daemon is already listening.
 	if client, err := negotiateHello(ctx, endpoint); err == nil {
-		entry.client = client
-		entry.exePath = res.Path
-		return client, productHome, nil
+		return client, nil
 	} else if !isEndpointMissing(err) {
-		return nil, "", fmt.Errorf("dial dim daemon: %w", err)
+		return nil, fmt.Errorf("dial dim daemon: %w", err)
 	}
 
 	logPath := filepath.Join(nativeHome, "daemon.log")
-	client, err := spawnAndAwaitDaemon(ctx, res, productHome, nativeHome, endpoint, logPath, profileEnv)
-	if err != nil {
-		return nil, "", err
-	}
-	entry.client = client
-	entry.exePath = res.Path
-	return client, productHome, nil
+	return spawnAndAwaitDaemon(ctx, res, productHome, nativeHome, endpoint, logPath, profileEnv)
 }
 
 func spawnAndAwaitDaemon(
@@ -253,47 +265,33 @@ func spawnAndAwaitDaemon(
 		exited <- cmd.Wait()
 	}()
 
-	deadline := time.Now().Add(daemonStartTimeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-
+	ready := false
+	defer func() {
+		if !ready {
+			_ = cmd.Process.Kill()
+		}
+	}()
+	startCtx, cancel := context.WithTimeout(ctx, daemonStartTimeout)
+	defer cancel()
 	poll := 5 * time.Millisecond
 	for {
-		client, err := negotiateHello(ctx, endpoint)
+		client, err := negotiateHello(startCtx, endpoint)
 		if err == nil {
+			ready = true
 			return client, nil
 		}
-		if !isEndpointMissing(err) && ctx.Err() == nil {
-			// Continue briefly while socket/pipe initializes unless fatal child exit occurred.
-		}
-
+		timer := time.NewTimer(poll)
 		select {
-		case waitErr := <-exited:
-			detail := tailFileLines(logPath, 5, 2048)
-			if detail != "" {
-				return nil, fmt.Errorf("dim-app-server exited early (%v): %s", waitErr, detail)
+		case <-startCtx.Done():
+			timer.Stop()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			return nil, fmt.Errorf("dim-app-server exited early (%v); see %s", waitErr, logPath)
-		default:
-		}
-
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if time.Now().After(deadline) {
 			detail := tailFileLines(logPath, 5, 2048)
 			if detail != "" {
 				return nil, fmt.Errorf("dim-app-server did not start in time: %s", detail)
 			}
 			return nil, fmt.Errorf("dim-app-server did not start within %s; see %s", daemonStartTimeout, logPath)
-		}
-
-		timer := time.NewTimer(poll)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
 		case waitErr := <-exited:
 			timer.Stop()
 			detail := tailFileLines(logPath, 5, 2048)

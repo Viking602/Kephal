@@ -6,10 +6,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"os"
 	"os/exec"
 	goruntime "runtime"
 	"strings"
+	"time"
 	"unicode/utf16"
 
 	"kephal/internal/platform"
@@ -45,18 +45,27 @@ func checkCommand(cwd, text string) (*exec.Cmd, error) {
 }
 
 func Verify(ctx context.Context, cwd, text string, controls <-chan agent.Control, update func(string)) (output string, exitCode int, interrupted bool, err error) {
-	select {
-	case <-ctx.Done():
-		return "", -1, false, ctx.Err()
-	case <-controls:
-		return "", -1, true, nil
-	default:
+	for {
+		select {
+		case <-ctx.Done():
+			return "", -1, false, ctx.Err()
+		case c, ok := <-controls:
+			if !ok {
+				goto startProc
+			}
+			if c.Kind == "cancel" {
+				return "", -1, true, nil
+			}
+		default:
+			goto startProc
+		}
 	}
+startProc:
 	cmd, err := checkCommand(cwd, text)
 	if err != nil {
 		return "", -1, false, err
 	}
-	reader, writer, err := os.Pipe()
+	reader, writer, err := platform.OpenChildOutputPipe()
 	if err != nil {
 		return "", -1, false, err
 	}
@@ -89,18 +98,40 @@ func Verify(ctx context.Context, cwd, text string, controls <-chan agent.Control
 		}
 	}()
 	go func() { wait <- child.Wait() }()
-	select {
-	case err = <-wait:
-	case <-ctx.Done():
-		child.Stop()
-		_ = <-wait
-		err = ctx.Err()
-	case <-controls:
-		child.Stop()
-		_ = <-wait
-		interrupted = true
+waitLoop:
+	for {
+		select {
+		case err = <-wait:
+			break waitLoop
+		case <-ctx.Done():
+			child.Stop()
+			_ = <-wait
+			err = ctx.Err()
+			break waitLoop
+		case c, ok := <-controls:
+			if !ok {
+				controls = nil
+				continue
+			}
+			if c.Kind == "cancel" {
+				child.Stop()
+				_ = <-wait
+				interrupted = true
+				break waitLoop
+			}
+		}
 	}
-	output = <-done
+	drainTimer := time.NewTimer(500 * time.Millisecond)
+	select {
+	case output = <-done:
+		drainTimer.Stop()
+	case <-drainTimer.C:
+		_ = reader.Close()
+		select {
+		case output = <-done:
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 	var exitErr *exec.ExitError
 	switch {
 	case interrupted:

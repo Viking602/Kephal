@@ -8,6 +8,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
@@ -31,14 +32,14 @@ type cdpReply struct {
 }
 
 type cdpClient struct {
-	conn    net.Conn
-	wmu     sync.Mutex
-	mu      sync.Mutex
-	waiters map[int64]chan cdpReply
-	nextID  atomic.Int64
-	onEvent func(sessionID, method string, params json.RawMessage)
-	closed  chan struct{}
-	once    sync.Once
+	conn      net.Conn
+	writeSlot chan struct{}
+	mu        sync.Mutex
+	waiters   map[int64]chan cdpReply
+	nextID    atomic.Int64
+	onEvent   func(sessionID, method string, params json.RawMessage)
+	closed    chan struct{}
+	once      sync.Once
 }
 
 func dialCDP(ctx context.Context, wsURL string, onEvent func(sessionID, method string, params json.RawMessage)) (*cdpClient, error) {
@@ -46,14 +47,19 @@ func dialCDP(ctx context.Context, wsURL string, onEvent func(sessionID, method s
 	if err != nil {
 		return nil, err
 	}
-	c := &cdpClient{
-		conn:    conn,
-		waiters: make(map[int64]chan cdpReply),
-		onEvent: onEvent,
-		closed:  make(chan struct{}),
-	}
+	c := newCDPClient(conn, onEvent)
 	go c.readLoop()
 	return c, nil
+}
+
+func newCDPClient(conn net.Conn, onEvent func(sessionID, method string, params json.RawMessage)) *cdpClient {
+	return &cdpClient{
+		conn:      conn,
+		writeSlot: make(chan struct{}, 1),
+		waiters:   make(map[int64]chan cdpReply),
+		onEvent:   onEvent,
+		closed:    make(chan struct{}),
+	}
 }
 
 func (c *cdpClient) Close() {
@@ -107,14 +113,33 @@ func (c *cdpClient) readLoop() {
 	}
 }
 
-func (c *cdpClient) writePayload(payload map[string]any) error {
+func (c *cdpClient) writePayload(ctx context.Context, payload map[string]any) error {
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	return wsutil.WriteClientText(c.conn, b)
+	select {
+	case c.writeSlot <- struct{}{}:
+		defer func() { <-c.writeSlot }()
+	case <-c.closed:
+		return errors.New("cdp connection closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	if until, ok := ctx.Deadline(); ok && until.Before(deadline) {
+		deadline = until
+	}
+	_ = c.conn.SetWriteDeadline(deadline)
+	err = wsutil.WriteClientText(c.conn, b)
+	_ = c.conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		c.Close() // A partial WebSocket frame cannot be resumed by another writer.
+	}
+	return err
 }
 
 func (c *cdpClient) Send(sessionID, method string, params any) error {
@@ -126,7 +151,9 @@ func (c *cdpClient) Send(sessionID, method string, params any) error {
 	if params != nil {
 		payload["params"] = params
 	}
-	return c.writePayload(payload)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return c.writePayload(ctx, payload)
 }
 
 func (c *cdpClient) Call(ctx context.Context, sessionID, method string, params any) (json.RawMessage, error) {
@@ -149,7 +176,7 @@ func (c *cdpClient) Call(ctx context.Context, sessionID, method string, params a
 	if params != nil {
 		payload["params"] = params
 	}
-	if err := c.writePayload(payload); err != nil {
+	if err := c.writePayload(ctx, payload); err != nil {
 		c.mu.Lock()
 		delete(c.waiters, id)
 		c.mu.Unlock()

@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -311,6 +312,8 @@ func (a *ACPAdapter) executeAttempt(
 	ctx context.Context, spec agent.Spec, sink agent.Sink, controls <-chan agent.Control,
 	resolved platform.ResolvedExecutable, cwd string, args, env []string, sig string, sessionMCPServers []any, usePool, allowReuse bool,
 ) (agent.Outcome, bool) {
+	ctx, stopAttempt := context.WithCancel(ctx)
+	defer stopAttempt()
 	var (
 		conn   *acpConn
 		reused bool
@@ -321,13 +324,84 @@ func (a *ACPAdapter) executeAttempt(
 			conn, reused = warm, true
 		}
 	}
+	// Monitor `controls` during connection startup, session open/resume, and option
+	// configuration so clicking Stop cancels setup RPCs immediately without dropping
+	// non-cancel controls (such as early steers).
+	setupCtx, cancelSetup := context.WithCancel(ctx)
+	setupDone := make(chan struct{})
+	var buffered []agent.Control
+	var cancelledPreTurn atomic.Bool
+	var ctrlWatchDone chan struct{}
+	if controls != nil {
+		ctrlWatchDone = make(chan struct{})
+		go func() {
+			defer close(ctrlWatchDone)
+			for {
+				select {
+				case <-setupDone:
+					return
+				case <-ctx.Done():
+					cancelSetup()
+					return
+				case ctrl, ok := <-controls:
+					if !ok {
+						return
+					}
+					if ctrl.Kind == "cancel" {
+						cancelledPreTurn.Store(true)
+						cancelSetup()
+						return
+					}
+					buffered = append(buffered, ctrl)
+				}
+			}
+		}()
+	}
+	stopSetupWatch := func() <-chan agent.Control {
+		close(setupDone)
+		if ctrlWatchDone != nil {
+			<-ctrlWatchDone
+		}
+		cancelSetup()
+		if len(buffered) == 0 {
+			return controls
+		}
+		merged := make(chan agent.Control, len(buffered)+16)
+		for _, item := range buffered {
+			merged <- item
+		}
+		go func() {
+			defer close(merged)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case ctrl, ok := <-controls:
+					if !ok {
+						return
+					}
+					select {
+					case merged <- ctrl:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}()
+		return merged
+	}
+
 	if conn == nil {
 		threadKey := ""
 		if usePool {
 			threadKey = spec.Thread.ID
 		}
-		c, err := openACPConn(ctx, threadKey, sig, resolved, cwd, args, env)
+		c, err := openACPConn(setupCtx, threadKey, sig, resolved, cwd, args, env)
 		if err != nil {
+			_ = stopSetupWatch()
+			if cancelledPreTurn.Load() {
+				return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
+			}
 			if ctx.Err() != nil {
 				return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
 			}
@@ -352,18 +426,21 @@ func (a *ACPAdapter) executeAttempt(
 		}
 	}()
 
-	select {
-	case <-ctx.Done():
+	if cancelledPreTurn.Load() {
+		_ = stopSetupWatch()
+		return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
+	}
+	if ctx.Err() != nil {
+		_ = stopSetupWatch()
 		return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
-	case c := <-controls:
-		if c.Kind == "cancel" {
-			return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
-		}
-	default:
 	}
 
 	if !reused {
-		if err := a.openSession(ctx, conn, spec.Thread.ProviderID, cwd, sessionMCPServers); err != nil {
+		if err := a.openSession(setupCtx, conn, spec.Thread.ProviderID, cwd, sessionMCPServers); err != nil {
+			_ = stopSetupWatch()
+			if cancelledPreTurn.Load() {
+				return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
+			}
 			if ctx.Err() != nil {
 				return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
 			}
@@ -382,7 +459,11 @@ func (a *ACPAdapter) executeAttempt(
 	}
 
 	t := newACPTurn(conn, spec, sink)
-	if err := t.configure(ctx, desiredACPConfig(spec.Thread, spec.Config)); err != nil {
+	if err := t.configure(setupCtx, desiredACPConfig(spec.Thread, spec.Config)); err != nil {
+		_ = stopSetupWatch()
+		if cancelledPreTurn.Load() {
+			return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
+		}
 		var catalogErr modelCatalogUnavailableError
 		isCatalogErr := errors.As(err, &catalogErr)
 		if (!conn.alive() || isCatalogErr) && reused && allowReuse {
@@ -399,7 +480,11 @@ func (a *ACPAdapter) executeAttempt(
 		}
 		return out, false
 	}
-	outcome, clean := t.run(ctx, controls)
+	turnControls := stopSetupWatch()
+	if cancelledPreTurn.Load() {
+		return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
+	}
+	outcome, clean := t.run(ctx, turnControls)
 	if outcome.State == "" && reused && allowReuse && !t.sawUpdate {
 		return agent.Outcome{}, true
 	}

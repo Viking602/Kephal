@@ -680,7 +680,7 @@ func TestSubagentContentFirstUnifiedNoDividerAndCleanPreview(t *testing.T) {
 		if rows[i].kind == timelineRowSubagentGroup {
 			t.Fatalf("subagent group must stay folded inside work-hdr, never at top level")
 		}
-		if rows[i].kind == timelineRowWorkHeader && rows[i].runID == runID {
+		if rows[i].kind == timelineRowWorkHeader && rows[i].runID == runID && len(rows[i].folded) > 0 {
 			hdr = &rows[i]
 		}
 	}
@@ -1309,7 +1309,7 @@ func TestSessionSwitchGlideAndStageTransition(t *testing.T) {
 	s.probes = seedHUDProbes(now)
 
 	s.snapshot.Projects = []domain.Project{
-		{ID: "p-shark", Name: "shark-cmdb", Path: "/code/shark-cmdb", Branch: "master"},
+		{ID: "p-shark", Name: "shark-cmdb", Path: "/code/shark-cmdb", Branch: "master", Pinned: true},
 		{ID: "p-akivili", Name: "Akivili", Path: "/code/Akivili", Branch: "main"},
 		{ID: "p-h5", Name: "bc-core-h5", Path: "/code/bc-core-h5", Branch: "spring_bc-core-h5_release"},
 	}
@@ -1691,6 +1691,7 @@ func TestRedesignedSidebarTwinNavAndAdaptiveDensity(t *testing.T) {
 			}
 			s.selected = "th-1"
 			s.prefs.Settled = map[string]bool{"th-s1": true}
+			s.sidebarProjExpandedAll = map[string]bool{"p-akivili": true}
 			s.snapshot.Runs = []domain.Run{
 				{ID: "r-1", ThreadID: "th-1", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-5 * time.Minute), FinishedAt: now.Add(-4 * time.Minute)},
 				{ID: "r-2", ThreadID: "th-2", Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-26 * time.Hour), FinishedAt: now.Add(-25 * time.Hour)},

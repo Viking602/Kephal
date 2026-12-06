@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -303,6 +304,7 @@ func verifyDimBinary(ctx context.Context, res *resolvedExecutable) error {
 		// Fall back to raw `--version` in case VersionWith trims unexpectedly.
 		args := append(append([]string(nil), res.PrefixArgs...), "--version")
 		cmd := exec.CommandContext(probeCtx, res.Path, args...)
+		cmd.WaitDelay = 2 * time.Second
 		platform.Hide(cmd)
 		out, runErr := cmd.CombinedOutput()
 		if runErr != nil {
@@ -353,12 +355,17 @@ func extractVersionToken(raw string) string {
 }
 
 func tailFileLines(path string, maxLines, maxBytes int) string {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) == 0 {
+	f, err := os.Open(path)
+	if err != nil {
 		return ""
 	}
-	if len(data) > maxBytes {
-		data = data[len(data)-maxBytes:]
+	defer f.Close()
+	if st, err := f.Stat(); err == nil {
+		_, _ = f.Seek(max(0, st.Size()-int64(maxBytes)), io.SeekStart)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)))
+	if err != nil || len(data) == 0 {
+		return ""
 	}
 	lines := bytes.Split(bytes.TrimSpace(data), []byte{'\n'})
 	if len(lines) > maxLines {

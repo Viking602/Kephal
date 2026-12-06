@@ -14,21 +14,21 @@ import (
 	"sync"
 	"time"
 
-	"kephal/internal/domain"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
-	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 const (
-	maxPreviewImageBytes = 32 << 20 // 32 MiB
-	viewerMinScale       = 0.25
-	viewerMaxScale       = 8.0
-	viewerZoomStep       = 1.35
-	viewerWheelSens      = 0.0022
+	maxPreviewImageBytes  = 32 << 20 // 32 MiB
+	viewerMinScale        = 0.25
+	viewerMaxScale        = 8.0
+	viewerZoomStep        = 1.35
+	viewerWheelSens       = 0.0022
 	viewerChromeTop       = 68
 	viewerChromeBottom    = 76
 	viewerSideMargin      = 32
@@ -76,15 +76,20 @@ func isPreviewableImagePath(p string) bool {
 }
 
 type cachedPreviewImage struct {
-	src     ui.ImageSource
-	size    int64
-	modTime int64
+	src       ui.ImageSource
+	size      int64
+	modTime   int64
+	checkedAt time.Time
+	err       error
 }
 
 var (
-	previewImageMu    sync.RWMutex
-	previewImageCache = map[string]cachedPreviewImage{}
+	previewImageMu       sync.RWMutex
+	previewImageCache    = map[string]cachedPreviewImage{}
+	previewImageInFlight = map[string]bool{}
 )
+
+const previewImageStatTTL = 2 * time.Second
 
 // loadPreviewImageSource decodes a local raster or SVG image with mtime+size cache validation
 // so updated screenshots on disk always refresh cleanly.
@@ -93,8 +98,28 @@ func loadPreviewImageSource(filePath string) (ui.ImageSource, int64, error) {
 	if p == "" {
 		return nil, 0, fmt.Errorf("empty image path")
 	}
+	now := time.Now()
+	previewImageMu.RLock()
+	if entry, ok := previewImageCache[p]; ok && now.Sub(entry.checkedAt) < previewImageStatTTL {
+		previewImageMu.RUnlock()
+		if entry.err != nil {
+			return nil, entry.size, entry.err
+		}
+		if entry.src != nil {
+			return entry.src, entry.size, nil
+		}
+	} else {
+		previewImageMu.RUnlock()
+	}
+
 	st, err := os.Stat(p)
 	if err != nil {
+		previewImageMu.Lock()
+		if len(previewImageCache) > 96 {
+			clear(previewImageCache)
+		}
+		previewImageCache[p] = cachedPreviewImage{checkedAt: now, err: err}
+		previewImageMu.Unlock()
 		return nil, 0, err
 	}
 	if st.IsDir() {
@@ -111,6 +136,10 @@ func loadPreviewImageSource(filePath string) (ui.ImageSource, int64, error) {
 	previewImageMu.RLock()
 	if entry, ok := previewImageCache[p]; ok && entry.size == st.Size() && entry.modTime == mtime && entry.src != nil {
 		previewImageMu.RUnlock()
+		previewImageMu.Lock()
+		entry.checkedAt = now
+		previewImageCache[p] = entry
+		previewImageMu.Unlock()
 		return entry.src, entry.size, nil
 	}
 	previewImageMu.RUnlock()
@@ -140,12 +169,59 @@ func loadPreviewImageSource(filePath string) (ui.ImageSource, int64, error) {
 	}
 
 	previewImageMu.Lock()
-	if len(previewImageCache) > 64 {
+	if len(previewImageCache) > 96 {
 		clear(previewImageCache)
 	}
-	previewImageCache[p] = cachedPreviewImage{src: src, size: st.Size(), modTime: mtime}
+	previewImageCache[p] = cachedPreviewImage{src: src, size: st.Size(), modTime: mtime, checkedAt: now}
 	previewImageMu.Unlock()
 	return src, st.Size(), nil
+}
+
+// loadPreviewImageRender returns cached image sources immediately during UI layout/draw,
+// decoding uncached files asynchronously in live desktop mode so 60-FPS frames never block on disk I/O.
+func (s *desktop) loadPreviewImageRender(filePath string) (ui.ImageSource, int64, error) {
+	p := strings.TrimSpace(filePath)
+	if p == "" {
+		return nil, 0, fmt.Errorf("empty image path")
+	}
+	now := time.Now()
+	previewImageMu.RLock()
+	entry, ok := previewImageCache[p]
+	previewImageMu.RUnlock()
+	if ok && now.Sub(entry.checkedAt) < previewImageStatTTL {
+		if entry.err != nil {
+			return nil, entry.size, entry.err
+		}
+		if entry.src != nil {
+			return entry.src, entry.size, nil
+		}
+	}
+	// Headless UI tests (s.win == nil && s.postOverride == nil) decode synchronously for deterministic single-frame assertions.
+	if s == nil || s.ctx == nil || (s.win == nil && s.postOverride == nil) {
+		return loadPreviewImageSource(p)
+	}
+	previewImageMu.Lock()
+	if !previewImageInFlight[p] && len(previewImageInFlight) < 4 {
+		previewImageInFlight[p] = true
+		go func() {
+			_, size, err := loadPreviewImageSource(p)
+			previewImageMu.Lock()
+			if err != nil {
+				if len(previewImageCache) > 96 {
+					clear(previewImageCache)
+				}
+				previewImageCache[p] = cachedPreviewImage{size: size, checkedAt: time.Now(), err: err}
+			}
+			delete(previewImageInFlight, p)
+			previewImageMu.Unlock()
+			s.post(func() {})
+		}()
+	}
+	previewImageMu.Unlock()
+	if ok && entry.src != nil {
+		return entry.src, entry.size, nil
+	}
+	return nil, 0, nil
 }
 
 // cachedPreviewImageFast returns an already-decoded image from memory if still fresh.
@@ -154,17 +230,14 @@ func cachedPreviewImageFast(filePath string) (ui.ImageSource, int64, bool) {
 	if p == "" {
 		return nil, 0, false
 	}
-	st, err := os.Stat(p)
-	if err != nil || st.IsDir() {
-		return nil, 0, false
-	}
+	now := time.Now()
 	previewImageMu.RLock()
 	entry, ok := previewImageCache[p]
 	previewImageMu.RUnlock()
-	if ok && entry.src != nil && entry.size == st.Size() && entry.modTime == st.ModTime().UnixNano() {
+	if ok && entry.src != nil && now.Sub(entry.checkedAt) < previewImageStatTTL {
 		return entry.src, entry.size, true
 	}
-	return nil, st.Size(), false
+	return nil, 0, false
 }
 
 type imageOriginEntry struct {

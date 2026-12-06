@@ -168,6 +168,7 @@ func cachedWin32CommandLines(ctx context.Context) map[int]procInfo {
 	cmd := exec.CommandContext(cctx, "powershell.exe", "-NoProfile", "-Command",
 		"[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress")
 	hideCmdWindow(cmd)
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.Output()
 	if err != nil {
 		return nil

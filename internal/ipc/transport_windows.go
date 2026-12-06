@@ -27,6 +27,8 @@ func Listen(dir string) (net.Listener, error) {
 	}
 	return winio.ListenPipe(path, &winio.PipeConfig{
 		SecurityDescriptor: "D:P(A;;GA;;;" + sid + ")",
+		InputBufferSize:    64 * 1024,
+		OutputBufferSize:   256 * 1024,
 	})
 }
 

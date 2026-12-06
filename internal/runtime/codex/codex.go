@@ -701,6 +701,7 @@ func probeContextWindows(parent context.Context, resolved platform.ResolvedExecu
 	defer cancel()
 	args := append(append([]string(nil), resolved.PrefixArgs...), "debug", "models")
 	cmd := exec.CommandContext(ctx, resolved.Path, append(args, extra...)...)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = env
 	platform.Hide(cmd)
 	output, err := cmd.Output()
@@ -1507,7 +1508,10 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 		case <-ctx.Done():
 			releaseServer(srv, false)
 			return stoppedOnShutdown()
-		case control := <-controls:
+		case control, ok := <-controls:
+			if !ok {
+				controls = nil
+			}
 			if control.Kind == "cancel" {
 				releaseServer(srv, false)
 				return agent.Result(domain.Cancelled, "Cancelled before the user message reached Codex.")
@@ -1739,14 +1743,19 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) (agent.
 		case <-ctx.Done():
 			return agent.StoppedOutcome(ctx), false
 		case <-stopAfter:
+			r.p.Kill()
 			return agent.Result(domain.Interrupted, "Stopped after waiting for Codex to interrupt."), false
-		case control := <-controls:
+		case control, ok := <-controls:
+			if !ok {
+				controls = nil
+				continue
+			}
 			switch control.Kind {
 			case "steer":
 				status := "declined"
 				if !r.cancelling {
 					inputs := buildCodexTurnInputs(r.worktree, control.Text, control.Attachments, control.Skills, nil)
-					id, err := r.sendRequest("turn/steer", map[string]any{
+					id, err := r.sendRequest(ctx, "turn/steer", map[string]any{
 						"threadId": r.thread, "expectedTurnId": r.turn, "clientUserMessageId": control.ID,
 						"input": inputs,
 					}, nil)
@@ -1764,6 +1773,13 @@ func (r *run) stream(ctx context.Context, controls <-chan agent.Control) (agent.
 					continue
 				}
 				r.cancelling = true
+				for id, p := range r.pending {
+					if !p.answered && !p.nonBlocking {
+						_ = r.respondApproval(p, "decline")
+						_ = r.sink.ApprovalResolved(id, "expired")
+						delete(r.pending, id)
+					}
+				}
 				if r.turn != "" {
 					callCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 					err := r.call(callCtx, "turn/interrupt", map[string]string{"threadId": r.thread, "turnId": r.turn}, nil)

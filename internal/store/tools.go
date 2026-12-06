@@ -60,6 +60,6 @@ func (c *Command) Publish(run domain.Run, a domain.Artifact, name string) (domai
 }
 
 func (s *Store) Published(thread, name string, revision int) (domain.PublishedArtifact, error) {
-	return one[domain.PublishedArtifact](s.db, `SELECT data FROM published_artifacts
+	return one[domain.PublishedArtifact](s.rdb, `SELECT data FROM published_artifacts
 		WHERE thread_id=? AND name=? AND revision=?`, thread, name, revision)
 }

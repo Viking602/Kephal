@@ -273,6 +273,8 @@ func (v *nativeTerminalView) toggleZoomActive() bool {
 
 func (s *desktop) attachNativeTerminal(ctx context.Context, prefix string, colors terminal.DefaultColors,
 	params func(app.TerminalControl) any, stopped func()) (*nativeTerminalView, error) {
+	ctx, finishAttach := context.WithTimeout(ctx, 10*time.Second)
+	defer finishAttach()
 	var direct *app.DirectTerminal
 	attach := params(app.TerminalControl{Protocol: app.NativeTerminalProtocol, Colors: colors})
 	if local := s.localApp(); local != nil {
@@ -293,12 +295,14 @@ func (s *desktop) attachNativeTerminal(ctx context.Context, prefix string, color
 	lifetime, cancel := context.WithCancel(s.ctx)
 	v := &nativeTerminalView{
 		ctx: lifetime, cancel: cancel, client: s.client, direct: direct, prefix: prefix, params: params,
-		queue: make(chan terminalRequest, 128), panes: make(map[int]*terminalViewport),
+		queue: make(chan terminalRequest, 256), panes: make(map[int]*terminalViewport),
 		splitRatios: make(map[int]float64), stopped: stopped, sentColors: colors,
 	}
 	v.notify = func() {
 		if v.pending.CompareAndSwap(false, true) {
-			s.post(func() { v.pending.Store(false) })
+			if !s.post(func() { v.pending.Store(false) }) {
+				v.pending.Store(false)
+			}
 		}
 	}
 	v.report = func(err error) {
@@ -321,10 +325,14 @@ func (v *nativeTerminalView) start() {
 			case <-v.ctx.Done():
 				return
 			case cmd := <-v.queue:
-				// Coalesce back-to-back resize requests for the same pane during live window drag.
-				for cmd.action == "resize" && len(v.queue) > 0 {
+				// Coalesce back-to-back resize or split-ratio requests during live window/splitter drag.
+				for (cmd.action == "resize" || cmd.action == "ratio") && len(v.queue) > 0 {
 					next := <-v.queue
-					if next.action == "resize" && next.params.Pane == cmd.params.Pane {
+					if cmd.action == "resize" && next.action == "resize" && next.params.Pane == cmd.params.Pane {
+						cmd = next
+						continue
+					}
+					if cmd.action == "ratio" && next.action == "ratio" && next.params.Split == cmd.params.Split {
 						cmd = next
 						continue
 					}
@@ -338,6 +346,9 @@ func (v *nativeTerminalView) start() {
 }
 
 func (v *nativeTerminalView) execQueued(cmd terminalRequest) {
+	if v.ctx.Err() != nil {
+		return
+	}
 	var err error
 	if v.direct != nil {
 		err = v.direct.Control(cmd.action, cmd.params)
@@ -351,7 +362,11 @@ func (v *nativeTerminalView) execQueued(cmd terminalRequest) {
 	}
 }
 
-func (v *nativeTerminalView) Close() { v.cancel() }
+func (v *nativeTerminalView) Close() {
+	if v.cancel != nil {
+		v.cancel()
+	}
+}
 
 func (v *nativeTerminalView) allExited() bool {
 	d := v.display.Load()
@@ -367,20 +382,8 @@ func (v *nativeTerminalView) allExited() bool {
 }
 
 func (v *nativeTerminalView) send(action string, params app.TerminalControl) bool {
-	if v.ctx.Err() != nil {
+	if v.ctx == nil || v.ctx.Err() != nil {
 		return false
-	}
-	// In-process fast path: input, focus, and split-ratio mutations touch only in-memory
-	// locks/channels (zero syscalls), avoiding goroutine hops and queue backpressure.
-	if v.direct != nil && (action == "input" || action == "focus" || action == "ratio") {
-		err := v.direct.Control(action, params)
-		if err != nil && !isIPCNotFound(err) && !isIPCConflict(err) && !errors.Is(err, os.ErrClosed) && v.ctx.Err() == nil {
-			if params.Event.Kind != "mouse" {
-				v.report(err)
-			}
-			return false
-		}
-		return true
 	}
 	select {
 	case <-v.ctx.Done():
@@ -388,7 +391,7 @@ func (v *nativeTerminalView) send(action string, params app.TerminalControl) boo
 	case v.queue <- terminalRequest{action, params}:
 		return true
 	default:
-		if action != "resize" && action != "colors" && params.Event.Kind != "mouse" {
+		if v.report != nil && action != "resize" && action != "ratio" && action != "colors" && params.Event.Kind != "mouse" {
 			v.report(errors.New("terminal input queue is full"))
 		}
 		return false

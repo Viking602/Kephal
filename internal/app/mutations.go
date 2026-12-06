@@ -15,49 +15,44 @@ import (
 	"kephal/internal/workspace"
 )
 
-func (a *App) handleProjectClone(ctx context.Context, req ipc.Request) (any, error) {
-	p, err := params[ProjectCloneParams](req)
-	if err != nil {
-		return nil, err
-	}
-	fingerprint := domain.Digest(append([]byte(req.Method+"\x00"), req.Params...))
-	a.mu.Lock()
-	if ctx.Err() != nil {
-		a.mu.Unlock()
-		return nil, ctx.Err()
-	}
-	saved, err := a.db.Receipt(req.CommandID, fingerprint)
-	a.mu.Unlock()
-	if saved != nil || err != nil {
-		return saved, err
-	}
-
-	ioCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
-	project, err := workspace.CloneRepo(ioCtx, p.URL, p.ParentDir)
-	if err != nil {
-		return nil, err
-	}
-
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	return a.db.Command(ctx, req.CommandID, fingerprint, func(c *store.Command) (any, error) {
-		return c.Import(project, workspace.PathKey(project.Path))
-	})
-}
-
-func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string) (any, error) {
+func (a *App) tryUnlockedMutation(ctx context.Context, req ipc.Request, fingerprint string) (bool, any, error) {
 	save := func(fn func(*store.Command) (any, error)) (any, error) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if saved, rerr := a.db.ReceiptContext(ctx, req.CommandID, fingerprint); saved != nil || rerr != nil {
+			return saved, rerr
+		}
 		return a.db.Command(ctx, req.CommandID, fingerprint, fn)
 	}
+	checkSaved := func() (any, bool, error) {
+		if ctx.Err() != nil {
+			return nil, true, ctx.Err()
+		}
+		saved, rerr := a.db.ReceiptContext(ctx, req.CommandID, fingerprint)
+		if saved != nil || rerr != nil {
+			return saved, true, rerr
+		}
+		return nil, false, nil
+	}
+
 	switch req.Method {
+	case "project.clone":
+		res, err := a.handleProjectClone(ctx, req, fingerprint)
+		return true, res, err
+
 	case "project.import":
 		p, err := params[ProjectParams](req)
 		if err != nil {
-			return nil, err
+			return true, nil, err
+		}
+		unlock, err := a.lockEntity(ctx, "project-path:"+canonicalPathKey(p.Path))
+		if err != nil {
+			return true, nil, err
+		}
+		defer unlock()
+		if saved, done, rerr := checkSaved(); done {
+			return true, saved, rerr
 		}
 		ioCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
@@ -68,29 +63,49 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			project, err = workspace.Import(ioCtx, p.Path)
 		}
 		if err != nil {
-			return nil, err
+			return true, nil, err
 		}
-		return save(func(c *store.Command) (any, error) { return c.Import(project, workspace.PathKey(project.Path)) })
+		res, err := save(func(c *store.Command) (any, error) { return c.Import(project, workspace.PathKey(project.Path)) })
+		return true, res, err
+
 	case "project.create":
 		p, err := params[ProjectCreateParams](req)
 		if err != nil {
-			return nil, err
+			return true, nil, err
+		}
+		unlock, err := a.lockEntity(ctx, "project-path:"+canonicalPathKey(filepath.Join(p.ParentDir, p.Name)))
+		if err != nil {
+			return true, nil, err
+		}
+		defer unlock()
+		if saved, done, rerr := checkSaved(); done {
+			return true, saved, rerr
 		}
 		ioCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		project, err := workspace.CreateRepo(ioCtx, p.ParentDir, p.Name)
 		if err != nil {
-			return nil, err
+			return true, nil, err
 		}
-		return save(func(c *store.Command) (any, error) { return c.Import(project, workspace.PathKey(project.Path)) })
+		res, err := save(func(c *store.Command) (any, error) { return c.Import(project, workspace.PathKey(project.Path)) })
+		return true, res, err
+
 	case "project.remove":
 		p, err := params[ProjectRemoveParams](req)
 		if err != nil {
-			return nil, err
+			return true, nil, err
 		}
 		projectID := strings.TrimSpace(p.ProjectID)
 		if projectID == "" {
-			return nil, fmt.Errorf("%w: project ID is required", domain.ErrInvalid)
+			return true, nil, fmt.Errorf("%w: project ID is required", domain.ErrInvalid)
+		}
+		unlock, err := a.lockEntity(ctx, "project:"+projectID)
+		if err != nil {
+			return true, nil, err
+		}
+		defer unlock()
+		if saved, done, rerr := checkSaved(); done {
+			return true, saved, rerr
 		}
 		var removedThreads []string
 		res, err := save(func(c *store.Command) (any, error) {
@@ -102,7 +117,7 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return true, nil
 		})
 		if err != nil {
-			return nil, err
+			return true, nil, err
 		}
 		a.closeThreadTerminals(removedThreads)
 		a.evictThreadSessions(removedThreads)
@@ -116,94 +131,56 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 				}
 			}
 		}
-		return res, nil
-	case "project.update":
-		p, err := params[ProjectUpdateParams](req)
-		if err != nil {
-			return nil, err
-		}
-		projectID := strings.TrimSpace(p.ProjectID)
-		if projectID == "" {
-			return nil, fmt.Errorf("%w: project ID is required", domain.ErrInvalid)
-		}
-		if p.Name != nil {
-			trimmed := strings.TrimSpace(*p.Name)
-			if trimmed == "" || len(trimmed) > 120 {
-				return nil, fmt.Errorf("%w: project name must be 1-120 characters", domain.ErrInvalid)
-			}
-		}
-		if p.DefaultRuntime != nil {
-			rt := strings.ToLower(strings.TrimSpace(*p.DefaultRuntime))
-			if rt != "" {
-				if _, ok := a.adapters[rt]; !ok {
-					return nil, fmt.Errorf("%w: runtime %q is unavailable", domain.ErrInvalid, rt)
-				}
-			}
-		}
-		if p.DefaultModel != nil && len(strings.TrimSpace(*p.DefaultModel)) > 128 {
-			return nil, domain.ErrInvalid
-		}
-		if p.DefaultEffort != nil && !domain.ValidEffortLevel(*p.DefaultEffort) {
-			return nil, fmt.Errorf("%w: unsupported effort level %q", domain.ErrInvalid, *p.DefaultEffort)
-		}
-		if p.DefaultServiceTier != nil && !domain.ValidServiceTier(*p.DefaultServiceTier) {
-			return nil, fmt.Errorf("%w: unsupported service tier %q", domain.ErrInvalid, *p.DefaultServiceTier)
-		}
-		if p.WorkspaceMode != nil && !domain.ValidWorkspaceMode(*p.WorkspaceMode) {
-			return nil, fmt.Errorf("%w: unsupported workspace mode %q", domain.ErrInvalid, *p.WorkspaceMode)
-		}
-		if p.Icon != nil && len([]rune(strings.TrimSpace(p.Icon.Text))) > 4 {
-			return nil, fmt.Errorf("%w: monogram text is too long", domain.ErrInvalid)
-		}
-		return save(func(c *store.Command) (any, error) {
-			return c.UpdateProject(projectID, store.ProjectPatch{
-				Name:               p.Name,
-				Icon:               p.Icon,
-				ResetIcon:          p.ResetIcon,
-				Pinned:             p.Pinned,
-				Archived:           p.Archived,
-				DefaultRuntime:     p.DefaultRuntime,
-				DefaultModel:       p.DefaultModel,
-				DefaultEffort:      p.DefaultEffort,
-				DefaultServiceTier: p.DefaultServiceTier,
-				ResetModelDefaults: p.ResetModelDefaults,
-				WorkspaceMode:      p.WorkspaceMode,
-			})
-		})
+		return true, res, nil
+
 	case "thread.create":
 		p, err := params[CreateParams](req)
 		if err != nil {
-			return nil, err
+			return true, nil, err
 		}
-		return a.create(ctx, req.CommandID, p, save)
-	case "thread.rename":
-		p, err := params[RenameThreadParams](req)
+		unlock, err := a.lockEntity(ctx, "thread-create:"+req.CommandID)
 		if err != nil {
-			return nil, err
+			return true, nil, err
 		}
-		return save(func(c *store.Command) (any, error) {
-			return c.SetThreadTitle(p.ThreadID, p.Title, "")
-		})
+		defer unlock()
+		if saved, done, rerr := checkSaved(); done {
+			return true, saved, rerr
+		}
+		res, err := a.create(ctx, req.CommandID, p, save)
+		return true, res, err
+
 	case "thread.archive":
 		p, err := params[ArchiveThreadParams](req)
 		if err != nil {
-			return nil, err
+			return true, nil, err
 		}
-		return a.archiveThread(ctx, p)
+		res, err := a.archiveThread(ctx, p)
+		return true, res, err
+
 	case "thread.unarchive":
 		p, err := params[UnarchiveThreadParams](req)
 		if err != nil {
-			return nil, err
+			return true, nil, err
 		}
-		return a.unarchiveThread(ctx, p.ThreadID)
+		res, err := a.unarchiveThread(ctx, p.ThreadID)
+		return true, res, err
+
 	case "thread.delete":
 		p, err := params[DeleteThreadParams](req)
 		if err != nil {
-			return nil, err
+			return true, nil, err
 		}
 		tid := strings.TrimSpace(p.ThreadID)
 		if tid == "" {
-			return nil, fmt.Errorf("%w: thread ID is required", domain.ErrInvalid)
+			return true, nil, fmt.Errorf("%w: thread ID is required", domain.ErrInvalid)
+		}
+		unlock, err := a.lockEntity(ctx, "thread:"+tid)
+		if err != nil {
+			return true, nil, err
+		}
+		defer unlock()
+		if saved, done, rerr := checkSaved(); done {
+			return true, saved, rerr
 		}
 		var delRes store.DeleteThreadResult
 		res, err := save(func(c *store.Command) (any, error) {
@@ -215,7 +192,7 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return true, nil
 		})
 		if err != nil {
-			return nil, err
+			return true, nil, err
 		}
 		a.closeThreadTerminals([]string{tid})
 		a.evictThreadSessions([]string{tid})
@@ -230,87 +207,154 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 				_ = a.browserMgr.CloseTab(tab.Snapshot.TabID)
 			}
 		}
-		return res, nil
-	case "thread.mode":
-		p, err := params[ThreadModeParams](req)
-		if err != nil {
-			return nil, err
-		}
-		if !domain.ValidPermissionMode(p.PermissionMode) {
-			return nil, fmt.Errorf("%w: unsupported permission mode %q", domain.ErrInvalid, p.PermissionMode)
-		}
-		return save(func(c *store.Command) (any, error) {
-			return c.SetThreadMode(p.ThreadID, p.PermissionMode)
-		})
-	case "thread.config":
-		p, err := params[ThreadConfigParams](req)
-		if err != nil {
-			return nil, err
-		}
-		if p.Runtime != nil {
-			rt := strings.ToLower(strings.TrimSpace(*p.Runtime))
-			if rt == "" {
-				return nil, fmt.Errorf("%w: runtime is required", domain.ErrInvalid)
-			}
-			if _, ok := a.adapters[rt]; !ok {
-				return nil, fmt.Errorf("%w: runtime %q is unavailable", domain.ErrInvalid, rt)
-			}
-		}
-		if p.Model != nil && len(strings.TrimSpace(*p.Model)) > 128 {
-			return nil, domain.ErrInvalid
-		}
-		if p.PermissionMode != nil && !domain.ValidPermissionMode(*p.PermissionMode) {
-			return nil, fmt.Errorf("%w: unsupported permission mode %q", domain.ErrInvalid, *p.PermissionMode)
-		}
-		if p.Effort != nil && !domain.ValidEffortLevel(*p.Effort) {
-			return nil, fmt.Errorf("%w: unsupported effort level %q", domain.ErrInvalid, *p.Effort)
-		}
-		if p.ServiceTier != nil && !domain.ValidServiceTier(*p.ServiceTier) {
-			return nil, fmt.Errorf("%w: unsupported service tier %q", domain.ErrInvalid, *p.ServiceTier)
-		}
-		if p.Orchestrator != nil {
-			if len(strings.TrimSpace(p.Orchestrator.PlannerModel)) > 128 || len(strings.TrimSpace(p.Orchestrator.ExecutorModel)) > 128 ||
-				!domain.ValidEffortLevel(p.Orchestrator.PlannerEffort) || !domain.ValidEffortLevel(p.Orchestrator.ExecutorEffort) {
-				return nil, fmt.Errorf("%w: invalid orchestrator settings", domain.ErrInvalid)
-			}
-		}
-		update := store.ThreadConfigUpdate{
-			Runtime: p.Runtime, Model: p.Model, Effort: p.Effort,
-			PermissionMode: p.PermissionMode, ServiceTier: p.ServiceTier,
-			Orchestrator:  p.Orchestrator,
-			ContextWindow: p.ContextWindow,
-		}
-		if p.ContextWindow != nil {
-			update.DefaultModel, err = a.validateContextWindow(*p.ContextWindow)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			rtID := ""
-			if p.Runtime != nil {
-				rtID = strings.ToLower(strings.TrimSpace(*p.Runtime))
-			} else if th, terr := a.db.Thread(p.ThreadID); terr == nil {
-				rtID = th.Runtime
-			}
-			if rtID != "" {
-				defM := strings.TrimSpace(a.settings.ConfigFor(rtID).Model)
-				if defM == "" {
-					if m, ok := domain.DefaultModel(a.cachedRuntimes(a.settings, rtID)[rtID].Models); ok {
-						defM = m.ID
-					}
-				}
-				update.DefaultModel = defM
-			}
-		}
-		return save(func(c *store.Command) (any, error) {
-			return c.UpdateThreadConfig(p.ThreadID, update)
-		})
+		return true, res, nil
+
 	case "settings.save":
 		p, err := params[domain.RuntimeSettings](req)
 		if err != nil {
-			return nil, err
+			return true, nil, err
 		}
-		return a.saveSettings(p)
+		unlock, err := a.lockEntity(ctx, "settings")
+		if err != nil {
+			return true, nil, err
+		}
+		defer unlock()
+		res, err := a.saveSettings(p)
+		return true, res, err
+
+	case "extensions.save",
+		"extensions.skill.create",
+		"extensions.skill.import",
+		"extensions.skill.delete",
+		"extensions.plugin.import",
+		"extensions.plugin.install_pi",
+		"extensions.plugin.update_pi",
+		"extensions.plugin.create_script",
+		"extensions.plugin.delete",
+		"extensions.skill.save_content",
+		"extensions.mcp.import_json":
+		unlock, err := a.lockEntity(ctx, "extensions")
+		if err != nil {
+			return true, nil, err
+		}
+		defer unlock()
+		res, err := a.handleExtensionMutation(ctx, req)
+		return true, res, err
+
+	case "runtime.install":
+		p, err := params[InstallParams](req)
+		if err != nil {
+			return true, nil, err
+		}
+		res, err := a.startInstall(ctx, p)
+		return true, res, err
+
+	case "runtime.install.cancel":
+		p, err := params[InstallParams](req)
+		if err != nil {
+			return true, nil, err
+		}
+		res, err := a.cancelInstall(p)
+		return true, res, err
+
+	case "task.delegate":
+		p, err := params[DelegateParams](req)
+		if err != nil {
+			return true, nil, err
+		}
+		unlock, err := a.lockEntity(ctx, "task-delegate:"+req.CommandID)
+		if err != nil {
+			return true, nil, err
+		}
+		defer unlock()
+		if saved, done, rerr := checkSaved(); done {
+			return true, saved, rerr
+		}
+		res, err := a.delegate(ctx, req.CommandID, p, save)
+		return true, res, err
+
+	case "task.accept":
+		p, err := params[TaskParams](req)
+		if err != nil {
+			return true, nil, err
+		}
+		unlock, err := a.lockEntity(ctx, "task:"+strings.TrimSpace(p.ID))
+		if err != nil {
+			return true, nil, err
+		}
+		defer unlock()
+		if saved, done, rerr := checkSaved(); done {
+			return true, saved, rerr
+		}
+		res, err := a.acceptTask(ctx, p.ID, save)
+		return true, res, err
+
+	case "file.save":
+		p, err := params[SaveParams](req)
+		if err != nil {
+			return true, nil, err
+		}
+		t, _, terr := a.resolveWorkspaceTarget(p.ThreadID, p.ProjectID)
+		if terr != nil {
+			return true, nil, terr
+		}
+		unlock, err := a.lockEntity(ctx, "worktree:"+canonicalPathKey(t.Worktree))
+		if err != nil {
+			return true, nil, err
+		}
+		defer unlock()
+		if saved, done, rerr := checkSaved(); done {
+			return true, saved, rerr
+		}
+		res, err := a.saveFile(p, save)
+		return true, res, err
+
+	case "git.checkout":
+		p, err := params[GitCheckoutParams](req)
+		if err != nil {
+			return true, nil, err
+		}
+		t, _, terr := a.resolveWorkspaceTarget(p.ThreadID, p.ProjectID)
+		if terr != nil {
+			return true, nil, terr
+		}
+		unlock, err := a.lockEntity(ctx, "worktree:"+canonicalPathKey(t.Worktree))
+		if err != nil {
+			return true, nil, err
+		}
+		defer unlock()
+		if saved, done, rerr := checkSaved(); done {
+			return true, saved, rerr
+		}
+		res, err := a.checkoutGitBranch(ctx, p, save)
+		return true, res, err
+
+	case "git.action":
+		p, err := params[GitActionParams](req)
+		if err != nil {
+			return true, nil, err
+		}
+		t, _, terr := a.resolveWorkspaceTarget(p.ThreadID, p.ProjectID)
+		if terr != nil {
+			return true, nil, terr
+		}
+		unlock, err := a.lockEntity(ctx, "worktree:"+canonicalPathKey(t.Worktree))
+		if err != nil {
+			return true, nil, err
+		}
+		defer unlock()
+		if saved, done, rerr := checkSaved(); done {
+			return true, saved, rerr
+		}
+		res, err := a.runGitAction(ctx, p, save)
+		return true, res, err
+
+	}
+	return false, nil, nil
+}
+
+func (a *App) handleExtensionMutation(ctx context.Context, req ipc.Request) (any, error) {
+	switch req.Method {
 	case "extensions.save":
 		p, err := params[domain.ExtensionSettings](req)
 		if err != nil {
@@ -377,30 +421,185 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return nil, err
 		}
 		return a.importMCPJSON(p)
-	case "runtime.install":
-		p, err := params[InstallParams](req)
+	default:
+		return nil, fmt.Errorf("%w: unknown extension method %q", domain.ErrInvalid, req.Method)
+	}
+}
+
+func (a *App) handleProjectClone(ctx context.Context, req ipc.Request, fingerprint string) (any, error) {
+	p, err := params[ProjectCloneParams](req)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := a.lockEntity(ctx, "project-clone:"+strings.TrimSpace(p.URL)+"\x00"+canonicalPathKey(p.ParentDir))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	saved, err := a.db.ReceiptContext(ctx, req.CommandID, fingerprint)
+	if saved != nil || err != nil {
+		return saved, err
+	}
+
+	ioCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	project, err := workspace.CloneRepo(ioCtx, p.URL, p.ParentDir)
+	if err != nil {
+		return nil, err
+	}
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return a.db.Command(ctx, req.CommandID, fingerprint, func(c *store.Command) (any, error) {
+		return c.Import(project, workspace.PathKey(project.Path))
+	})
+}
+
+func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string) (any, error) {
+	save := func(fn func(*store.Command) (any, error)) (any, error) {
+		return a.db.Command(ctx, req.CommandID, fingerprint, fn)
+	}
+	switch req.Method {
+	case "project.update":
+		p, err := params[ProjectUpdateParams](req)
 		if err != nil {
 			return nil, err
 		}
-		return a.startInstall(ctx, p)
-	case "runtime.install.cancel":
-		p, err := params[InstallParams](req)
+		projectID := strings.TrimSpace(p.ProjectID)
+		if projectID == "" {
+			return nil, fmt.Errorf("%w: project ID is required", domain.ErrInvalid)
+		}
+		if p.Name != nil {
+			trimmed := strings.TrimSpace(*p.Name)
+			if trimmed == "" || len(trimmed) > 120 {
+				return nil, fmt.Errorf("%w: project name must be 1-120 characters", domain.ErrInvalid)
+			}
+		}
+		if p.DefaultRuntime != nil {
+			rt := strings.ToLower(strings.TrimSpace(*p.DefaultRuntime))
+			if rt != "" {
+				if _, ok := a.adapters[rt]; !ok {
+					return nil, fmt.Errorf("%w: runtime %q is unavailable", domain.ErrInvalid, rt)
+				}
+			}
+		}
+		if p.DefaultModel != nil && len(strings.TrimSpace(*p.DefaultModel)) > 128 {
+			return nil, domain.ErrInvalid
+		}
+		if p.DefaultEffort != nil && !domain.ValidEffortLevel(*p.DefaultEffort) {
+			return nil, fmt.Errorf("%w: unsupported effort level %q", domain.ErrInvalid, *p.DefaultEffort)
+		}
+		if p.DefaultServiceTier != nil && !domain.ValidServiceTier(*p.DefaultServiceTier) {
+			return nil, fmt.Errorf("%w: unsupported service tier %q", domain.ErrInvalid, *p.DefaultServiceTier)
+		}
+		if p.WorkspaceMode != nil && !domain.ValidWorkspaceMode(*p.WorkspaceMode) {
+			return nil, fmt.Errorf("%w: unsupported workspace mode %q", domain.ErrInvalid, *p.WorkspaceMode)
+		}
+		if p.Icon != nil && len([]rune(strings.TrimSpace(p.Icon.Text))) > 4 {
+			return nil, fmt.Errorf("%w: monogram text is too long", domain.ErrInvalid)
+		}
+		return save(func(c *store.Command) (any, error) {
+			return c.UpdateProject(projectID, store.ProjectPatch{
+				Name:               p.Name,
+				Icon:               p.Icon,
+				ResetIcon:          p.ResetIcon,
+				Pinned:             p.Pinned,
+				Archived:           p.Archived,
+				DefaultRuntime:     p.DefaultRuntime,
+				DefaultModel:       p.DefaultModel,
+				DefaultEffort:      p.DefaultEffort,
+				DefaultServiceTier: p.DefaultServiceTier,
+				ResetModelDefaults: p.ResetModelDefaults,
+				WorkspaceMode:      p.WorkspaceMode,
+			})
+		})
+	case "thread.rename":
+		p, err := params[RenameThreadParams](req)
 		if err != nil {
 			return nil, err
 		}
-		return a.cancelInstall(p)
-	case "task.delegate":
-		p, err := params[DelegateParams](req)
+		return save(func(c *store.Command) (any, error) {
+			return c.SetThreadTitle(p.ThreadID, p.Title, "")
+		})
+	case "thread.mode":
+		p, err := params[ThreadModeParams](req)
 		if err != nil {
 			return nil, err
 		}
-		return a.delegate(ctx, req.CommandID, p, save)
-	case "task.accept":
-		p, err := params[TaskParams](req)
+		if !domain.ValidPermissionMode(p.PermissionMode) {
+			return nil, fmt.Errorf("%w: unsupported permission mode %q", domain.ErrInvalid, p.PermissionMode)
+		}
+		return save(func(c *store.Command) (any, error) {
+			return c.SetThreadMode(p.ThreadID, p.PermissionMode)
+		})
+	case "thread.config":
+		p, err := params[ThreadConfigParams](req)
 		if err != nil {
 			return nil, err
 		}
-		return a.acceptTask(ctx, p.ID, save)
+		if p.Runtime != nil {
+			rt := strings.ToLower(strings.TrimSpace(*p.Runtime))
+			if rt == "" {
+				return nil, fmt.Errorf("%w: runtime is required", domain.ErrInvalid)
+			}
+			if _, ok := a.adapters[rt]; !ok {
+				return nil, fmt.Errorf("%w: runtime %q is unavailable", domain.ErrInvalid, rt)
+			}
+		}
+		if p.Model != nil && len(strings.TrimSpace(*p.Model)) > 128 {
+			return nil, domain.ErrInvalid
+		}
+		if p.PermissionMode != nil && !domain.ValidPermissionMode(*p.PermissionMode) {
+			return nil, fmt.Errorf("%w: unsupported permission mode %q", domain.ErrInvalid, *p.PermissionMode)
+		}
+		if p.Effort != nil && !domain.ValidEffortLevel(*p.Effort) {
+			return nil, fmt.Errorf("%w: unsupported effort level %q", domain.ErrInvalid, *p.Effort)
+		}
+		if p.ServiceTier != nil && !domain.ValidServiceTier(*p.ServiceTier) {
+			return nil, fmt.Errorf("%w: unsupported service tier %q", domain.ErrInvalid, *p.ServiceTier)
+		}
+		if p.Orchestrator != nil {
+			if len(strings.TrimSpace(p.Orchestrator.PlannerModel)) > 128 || len(strings.TrimSpace(p.Orchestrator.ExecutorModel)) > 128 ||
+				!domain.ValidEffortLevel(p.Orchestrator.PlannerEffort) || !domain.ValidEffortLevel(p.Orchestrator.ExecutorEffort) {
+				return nil, fmt.Errorf("%w: invalid orchestrator settings", domain.ErrInvalid)
+			}
+		}
+		update := store.ThreadConfigUpdate{
+			Runtime: p.Runtime, Model: p.Model, Effort: p.Effort,
+			PermissionMode: p.PermissionMode, ServiceTier: p.ServiceTier,
+			Orchestrator:  p.Orchestrator,
+			ContextWindow: p.ContextWindow,
+		}
+		if p.ContextWindow != nil {
+			update.DefaultModel, err = a.validateContextWindow(*p.ContextWindow)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			rtID := ""
+			if p.Runtime != nil {
+				rtID = strings.ToLower(strings.TrimSpace(*p.Runtime))
+			} else if th, terr := a.db.Thread(p.ThreadID); terr == nil {
+				rtID = th.Runtime
+			}
+			if rtID != "" {
+				settings := a.runtimeSettings()
+				defM := strings.TrimSpace(settings.ConfigFor(rtID).Model)
+				if defM == "" {
+					if m, ok := domain.DefaultModel(a.cachedRuntimes(settings, rtID)[rtID].Models); ok {
+						defM = m.ID
+					}
+				}
+				update.DefaultModel = defM
+			}
+		}
+		return save(func(c *store.Command) (any, error) {
+			return c.UpdateThreadConfig(p.ThreadID, update)
+		})
 	case "draft.save", "run.send", "run.steer", "run.check":
 		p, err := params[TextParams](req)
 		if err != nil {
@@ -470,7 +669,12 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			return nil, fmt.Errorf("%w: message is empty or exceeds %d KiB", domain.ErrInvalid, MaxInput>>10)
 		}
 		if req.Method == "run.steer" {
-			control := a.active[p.RunID]
+			unlock, err := a.lockEntity(ctx, "run:"+p.RunID)
+			if err != nil {
+				return nil, err
+			}
+			defer unlock()
+			control := a.activeControls(p.RunID)
 			if control == nil || len(control) >= cap(control)-1 {
 				return nil, domain.ErrConflict
 			}
@@ -486,11 +690,16 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 			id := domain.Digest([]byte("steer/" + req.CommandID))[:24]
 			out, err := save(func(c *store.Command) (any, error) { return c.Steer(r.ID, id, msg) })
 			if err == nil {
-				control <- a.steerControl(t, id, msg)
+				offer(control, a.steerControl(t, id, msg))
 			}
 			return out, err
 		}
 		if req.Method == "run.send" || req.Method == "run.check" {
+			unlock, err := a.lockEntity(ctx, "thread:"+strings.TrimSpace(p.ThreadID))
+			if err != nil {
+				return nil, err
+			}
+			defer unlock()
 			if th, terr := a.db.Thread(p.ThreadID); terr == nil && (th.Archived || th.StorageTier == domain.StorageTierArchived) {
 				if _, uerr := a.db.UnarchiveThread(ctx, p.ThreadID); uerr != nil {
 					return nil, fmt.Errorf("restore archived session: %w", uerr)
@@ -499,7 +708,7 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 		}
 		if req.Method == "run.send" && len(delegations) > 0 {
 			if th, err := a.db.Thread(p.ThreadID); err == nil {
-				if strings.EqualFold(th.Runtime, "claude") && domain.EffectiveMode(th.PermissionMode, a.settings.ConfigFor("claude").Mode) == domain.ModeApprovalRequired {
+				if strings.EqualFold(th.Runtime, "claude") && domain.EffectiveMode(th.PermissionMode, a.runtimeConfig("claude").Mode) == domain.ModeApprovalRequired {
 					return nil, fmt.Errorf("%w: Claude approval-required (plan) mode disables workspace MCP tools and cannot run delegated subagents; switch to Auto, Accept Edits, or Full Access mode", domain.ErrInvalid)
 				}
 			}
@@ -552,7 +761,7 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 		if err != nil || strings.TrimSpace(p.RunID) == "" {
 			return nil, domain.ErrInvalid
 		}
-		return a.promoteRun(req.CommandID, p, save)
+		return a.promoteRun(ctx, req.CommandID, p, save)
 	case "approval.decide":
 		p, err := params[ApprovalParams](req)
 		if err != nil {
@@ -566,25 +775,7 @@ func (a *App) mutation(ctx context.Context, req ipc.Request, fingerprint string)
 		if !validDecision {
 			return nil, domain.ErrInvalid
 		}
-		return a.decide(p, save)
-	case "file.save":
-		p, err := params[SaveParams](req)
-		if err != nil {
-			return nil, err
-		}
-		return a.saveFile(p, save)
-	case "git.checkout":
-		p, err := params[GitCheckoutParams](req)
-		if err != nil {
-			return nil, err
-		}
-		return a.checkoutGitBranch(ctx, p, save)
-	case "git.action":
-		p, err := params[GitActionParams](req)
-		if err != nil {
-			return nil, err
-		}
-		return a.runGitAction(ctx, p, save)
+		return a.decide(ctx, p, save)
 	default:
 		return nil, fmt.Errorf("%w: unknown method %q", domain.ErrInvalid, req.Method)
 	}
@@ -652,7 +843,8 @@ func (a *App) create(ctx context.Context, commandID string, p CreateParams, comm
 	if p.Title == "" {
 		p.Title = project.Name
 	}
-	rtCfg := a.settings.ConfigFor(p.Runtime)
+	rtSettings := a.runtimeSettings()
+	rtCfg := rtSettings.ConfigFor(p.Runtime)
 	model := strings.TrimSpace(p.Model)
 	if model == "" && project.DefaultModel != "" && (project.DefaultRuntime == "" || project.DefaultRuntime == p.Runtime) {
 		model = project.DefaultModel
@@ -669,7 +861,7 @@ func (a *App) create(ctx context.Context, commandID string, p CreateParams, comm
 		if tierIn == domain.TierDefault && project.DefaultServiceTier != domain.TierDefault && (project.DefaultRuntime == "" || project.DefaultRuntime == p.Runtime) {
 			tierIn = project.DefaultServiceTier
 		}
-		tier = domain.EffectiveServiceTier(a.sessionServiceTier(a.settings, p.Runtime, model, tierIn), domain.TierStandard)
+		tier = domain.EffectiveServiceTier(a.sessionServiceTier(rtSettings, p.Runtime, model, tierIn), domain.TierStandard)
 	}
 	var modelEfforts map[string]domain.EffortLevel
 	if len(p.ModelEfforts) > 0 {

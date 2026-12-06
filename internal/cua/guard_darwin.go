@@ -56,7 +56,9 @@ func QueryDesktopState(ctx context.Context) DesktopState {
 func isDarwinScreenLocked(ctx context.Context) bool {
 	cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(cctx, "/usr/sbin/ioreg", "-n", "Root", "-d1").Output()
+	cmd := exec.CommandContext(cctx, "/usr/sbin/ioreg", "-n", "Root", "-d1")
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.Output()
 	if err != nil {
 		return false
 	}

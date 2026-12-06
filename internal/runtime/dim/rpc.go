@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 )
@@ -95,8 +96,8 @@ func (s *rpcSubscription) signal() {
 type rpcClient struct {
 	conn net.Conn
 
-	writeMu sync.Mutex
-	nextID  atomic.Int64
+	writeGate chan struct{}
+	nextID    atomic.Int64
 
 	pendingMu sync.Mutex
 	pending   map[int64]chan rpcResponse
@@ -120,6 +121,7 @@ type rpcResponse struct {
 func newRPCClient(conn net.Conn) *rpcClient {
 	c := &rpcClient{
 		conn:        conn,
+		writeGate:   make(chan struct{}, 1),
 		pending:     make(map[int64]chan rpcResponse),
 		subscribers: make(map[string][]*rpcSubscription),
 		closeCh:     make(chan struct{}),
@@ -131,6 +133,8 @@ func newRPCClient(conn net.Conn) *rpcClient {
 // negotiateHello performs the Dim `hello` handshake with protocol v4 -> v3
 // step-down, opening a fresh connection per attempt as required by Dim's server.
 func negotiateHello(ctx context.Context, endpoint string) (*rpcClient, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	for version := uint32(protocolVersionMax); version >= protocolVersionFloor; version-- {
 		conn, err := dialEndpoint(ctx, endpoint)
 		if err != nil {
@@ -203,6 +207,7 @@ func (c *rpcClient) closeWithError(err error) {
 		c.closeErr = err
 		c.errMu.Unlock()
 
+		close(c.closeCh)
 		_ = c.conn.Close()
 
 		c.pendingMu.Lock()
@@ -216,11 +221,15 @@ func (c *rpcClient) closeWithError(err error) {
 		}
 		c.pendingMu.Unlock()
 
-		close(c.closeCh)
 	})
 }
 
 func (c *rpcClient) Call(ctx context.Context, method string, params any, out any) error {
+	if _, bounded := ctx.Deadline(); !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+	}
 	if c.IsClosed() {
 		if err := c.CloseErr(); err != nil {
 			return err
@@ -254,23 +263,18 @@ func (c *rpcClient) Call(ctx context.Context, method string, params any, out any
 	}
 	c.pending[id] = respCh
 	c.pendingMu.Unlock()
-
-	c.writeMu.Lock()
-	_, writeErr := c.conn.Write(payload)
-	c.writeMu.Unlock()
-	if writeErr != nil {
+	defer func() {
 		c.pendingMu.Lock()
 		delete(c.pending, id)
 		c.pendingMu.Unlock()
-		c.closeWithError(writeErr)
-		return writeErr
+	}()
+
+	if err := c.writeRequest(ctx, payload); err != nil {
+		return err
 	}
 
 	select {
 	case <-ctx.Done():
-		c.pendingMu.Lock()
-		delete(c.pending, id)
-		c.pendingMu.Unlock()
 		return ctx.Err()
 	case resp := <-respCh:
 		if resp.err != nil {
@@ -285,6 +289,48 @@ func (c *rpcClient) Call(ctx context.Context, method string, params any, out any
 	}
 }
 
+func (c *rpcClient) writeRequest(ctx context.Context, payload []byte) error {
+	select {
+	case c.writeGate <- struct{}{}:
+		defer func() { <-c.writeGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.closeCh:
+		return io.ErrClosedPipe
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	if err := c.conn.SetWriteDeadline(deadline); err != nil {
+		c.closeWithError(err)
+		return err
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = c.conn.SetWriteDeadline(time.Now())
+		close(interrupted)
+	})
+	n, err := c.conn.Write(payload)
+	if !stop() {
+		<-interrupted
+	}
+	if err == nil && n != len(payload) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		c.closeWithError(err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	_ = c.conn.SetWriteDeadline(time.Time{})
+	return nil
+}
 func (c *rpcClient) Subscribe(sessionID string) (*rpcSubscription, func()) {
 	sub := &rpcSubscription{ready: make(chan struct{}, 1)}
 	c.subMu.Lock()

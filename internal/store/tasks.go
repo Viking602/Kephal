@@ -12,7 +12,7 @@ import (
 )
 
 func (s *Store) Task(id string) (domain.Task, error) {
-	return one[domain.Task](s.db, "SELECT data FROM tasks WHERE id=?", id)
+	return one[domain.Task](s.rdb, "SELECT data FROM tasks WHERE id=?", id)
 }
 
 func (c *Command) CreateTask(task domain.Task, worker, reviewer domain.Thread, input string) (domain.Task, error) {
@@ -128,6 +128,9 @@ func advanceTask(tx *sql.Tx, r domain.Run, follow Followup) error {
 	}
 	task, err := one[domain.Task](tx, "SELECT data FROM tasks WHERE id=?", r.TaskID)
 	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil
+		}
 		return err
 	}
 	task.Detail = r.Detail
@@ -240,5 +243,5 @@ func readyTask(tx *sql.Tx, task domain.Task, r domain.Run) error {
 }
 
 func (s *Store) Review(id string) (domain.Review, error) {
-	return one[domain.Review](s.db, "SELECT data FROM reviews WHERE id=?", id)
+	return one[domain.Review](s.rdb, "SELECT data FROM reviews WHERE id=?", id)
 }

@@ -507,8 +507,8 @@ func TestTitleArgsIncludeNoSessionPersistenceAndProbeConfigDir(t *testing.T) {
 	if len(overrides) != 1 || overrides[0].Key != "CLAUDE_CONFIG_DIR" || overrides[0].Value != wantDir {
 		t.Fatalf("expected isolated CLAUDE_CONFIG_DIR=%q, got %+v", wantDir, overrides)
 	}
-	if _, err := os.Lstat(filepath.Join(wantDir, ".credentials.json")); err != nil {
-		t.Fatalf("expected .credentials.json linked into probe dir: %v", err)
+	if raw, err := os.ReadFile(filepath.Join(wantDir, ".credentials.json")); err != nil || string(raw) != `{"claudeAiOauth":{}}` {
+		t.Fatalf("expected credentials staged into probe dir: body=%q err=%v", raw, err)
 	}
 }
 
@@ -695,5 +695,30 @@ func TestClaudeCustomModelExecutionEnv(t *testing.T) {
 	}
 	if offBound != "anthropic/claude-opus-4-6" || offMap["ANTHROPIC_API_KEY"] != "sk-ant-direct-key" || !slices.Contains(offStrip, "ANTHROPIC_AUTH_TOKEN") {
 		t.Fatalf("expected official Anthropic provider to use ANTHROPIC_API_KEY and strip ANTHROPIC_AUTH_TOKEN, got map=%+v strip=%v", offMap, offStrip)
+	}
+}
+
+func TestNestedSubagentControlRequestAndUnsupportedSubtypeAutoDecline(t *testing.T) {
+	dec := (Codec{}).NewDecoder()
+
+	// 1. Nested Claude Task/Agent subagent permission request carries non-empty parent_tool_use_id
+	// and MUST NOT be dropped (dropping it previously wedged the entire Claude session forever).
+	nestedPerm := json.RawMessage(`{"type":"control_request","request_id":"req-sub-1","parent_tool_use_id":"toolu_parent_task","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}`)
+	ev, err := dec.Decode(nestedPerm)
+	if err != nil {
+		t.Fatalf("Decode nested control_request failed: %v", err)
+	}
+	if len(ev.ControlRequests) != 1 || ev.ControlRequests[0].AutoDecline || ev.ControlRequests[0].RequestID != "req-sub-1" || ev.ControlRequests[0].Method != "item/commandExecution/requestApproval" {
+		t.Fatalf("expected nested subagent control_request surfaced as approval, got %+v", ev.ControlRequests)
+	}
+
+	// 2. Unsupported control_request subtype must emit AutoDecline so streamjson replies immediately instead of hanging CLI.
+	unknownCtrl := json.RawMessage(`{"type":"control_request","request_id":"req-mcp-1","request":{"subtype":"mcp_elicit_auth"}}`)
+	evUnknown, err := dec.Decode(unknownCtrl)
+	if err != nil {
+		t.Fatalf("Decode unsupported control_request failed: %v", err)
+	}
+	if len(evUnknown.ControlRequests) != 1 || !evUnknown.ControlRequests[0].AutoDecline || evUnknown.ControlRequests[0].RequestID != "req-mcp-1" {
+		t.Fatalf("expected unsupported control_request subtype to produce AutoDecline response, got %+v", evUnknown.ControlRequests)
 	}
 }

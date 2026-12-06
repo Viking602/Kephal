@@ -840,27 +840,33 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 				continue
 			}
 
-			hasLiveBar := false
+			hasTailLiveBar := false
+			hasEarlierRunningTool := false
 			lastIdx := len(liveItems) - 1
 			for _, idx := range segIndices {
 				seg := &liveItems[idx]
 				seg.isSegment = true
-				// Keep the active tail tool segment continuously live on ONE stationary bar for
+				// Keep ONLY the active tail tool segment live on ONE stationary bar for
 				// the whole sequence of consecutive tools (Tool 1 -> pause -> Tool 2 -> Tool 3),
 				// flipping only the active tool slot in place instead of repeatedly splitting into
 				// a settled chip + a separate bottom "思考中" row. Earlier segments (followed by
-				// reasoning or assistant text) remain cleanly settled.
-				if idx == lastIdx || segmentHasRunningTool(seg.folded) {
+				// reasoning or assistant text) remain cleanly settled; if an earlier segment still
+				// has a running background subagent or command, surface it on the bottom live-tail/
+				// bar so waiting progress stays visible at the end of the conversation.
+				if idx == lastIdx {
 					seg.isLive = true
 					seg.startedAt = startedAt
-					hasLiveBar = true
+					hasTailLiveBar = true
+				} else if segmentHasRunningTool(seg.folded) {
+					hasEarlierRunningTool = true
 				}
 			}
 
 			// Avoid stacking a duplicate "思考中" bar when reasoning or assistant text is already
 			// visibly streaming at the tail; if the last item is settled while the run is still
-			// running (waiting for next step), append a calm bottom live indicator.
-			if !hasLiveBar {
+			// running — or an earlier background tool/subagent is still executing — append a
+			// calm bottom live indicator.
+			if !hasTailLiveBar {
 				last := liveItems[len(liveItems)-1]
 				tailStreaming := false
 				if last.kind == timelineRowEntry {
@@ -871,7 +877,7 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 						tailStreaming = isReasoningEntryLive(reasoningRowTail(last), history, true)
 					}
 				}
-				if !tailStreaming {
+				if !tailStreaming || hasEarlierRunningTool {
 					tailAfter := last.key
 					if last.kind == timelineRowEntry && last.entry.Kind == "reasoning" {
 						tailAfter = reasoningRowTail(last).ID
@@ -881,8 +887,8 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 						key:            "live-tail/" + runID,
 						runID:          runID,
 						isLive:         true,
-						afterReasoning: last.kind == timelineRowEntry && last.entry.Kind == "reasoning",
-						afterToolSeg:   last.kind == timelineRowWorkHeader && len(last.folded) > 0,
+						afterReasoning: !hasEarlierRunningTool && last.kind == timelineRowEntry && last.entry.Kind == "reasoning",
+						afterToolSeg:   !hasEarlierRunningTool && last.kind == timelineRowWorkHeader && len(last.folded) > 0,
 						tailAfter:      tailAfter,
 						startedAt:      startedAt,
 					})

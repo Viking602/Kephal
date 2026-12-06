@@ -171,6 +171,97 @@ func TestCancellationInvalidatesApproval(t *testing.T) {
 	}
 }
 
+func TestForceAbortRunAndPoisonRowIsolation(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, t.TempDir())
+	must(t, err)
+	defer func() { _ = db.Close() }()
+
+	_, err = db.Command(ctx, "setup-proj", "fp", func(c *Command) (any, error) {
+		if _, err := c.Import(domain.Project{ID: "p1", Path: "path-1"}, "path-1"); err != nil {
+			return nil, err
+		}
+		if _, err := c.CreateThread(domain.Thread{ID: "t-stuck", ProjectID: "p1", Worktree: "wt-1"}); err != nil {
+			return nil, err
+		}
+		if _, err := c.CreateThread(domain.Thread{ID: "t-poison", ProjectID: "p1", Worktree: "wt-2", TaskID: "missing-task"}); err != nil {
+			return nil, err
+		}
+		if _, err := c.CreateThread(domain.Thread{ID: "t-healthy", ProjectID: "p1", Worktree: "wt-3"}); err != nil {
+			return nil, err
+		}
+		return c.Enqueue("t-stuck", "hang", "agent", false)
+	})
+	must(t, err)
+
+	stuckRun, _, err := db.Claim(ctx)
+	must(t, err)
+	must(t, db.Started(ctx, stuckRun, "turn-1", "test"))
+	must(t, db.OpenApproval(ctx, stuckRun, domain.Approval{
+		ID: "app-stuck", RunID: stuckRun.ID, ThreadID: stuckRun.ThreadID,
+		InstanceID: stuckRun.InstanceID, Epoch: stuckRun.Epoch, Digest: "d", State: "pending",
+		ExpiresAt: time.Now().Add(time.Minute),
+	}))
+
+	// 1. ForceAbortRun releases the active thread lease and expires pending approvals.
+	_, err = db.db.ExecContext(ctx, `CREATE TRIGGER reject_outbox_settlement BEFORE UPDATE ON outbox
+		WHEN NEW.state='settled' BEGIN SELECT RAISE(ABORT, 'simulated outbox failure'); END`)
+	must(t, err)
+	if err := db.ForceAbortRun(ctx, stuckRun.ID, stuckRun.ThreadID, "emergency abort"); err == nil {
+		t.Fatal("expected the outbox error to propagate")
+	}
+	current, err := db.Run(stuckRun.ID)
+	must(t, err)
+	stillLeased, err := db.IsLeased(stuckRun.ThreadID)
+	must(t, err)
+	if current.State != domain.Running || !stillLeased {
+		t.Fatalf("failed settlement changed the run or lease: state=%s leased=%v", current.State, stillLeased)
+	}
+	_, err = db.db.ExecContext(ctx, "DROP TRIGGER reject_outbox_settlement")
+	must(t, err)
+
+	must(t, db.ForceAbortRun(ctx, stuckRun.ID, stuckRun.ThreadID, "emergency abort"))
+	leased, err := db.IsLeased("t-stuck")
+	must(t, err)
+	if leased {
+		t.Fatal("expected ForceAbortRun to release thread lease")
+	}
+	aborted, err := db.Run(stuckRun.ID)
+	must(t, err)
+	if aborted.State != domain.Interrupted {
+		t.Fatalf("expected interrupted run after ForceAbortRun, got %s", aborted.State)
+	}
+	approval, err := db.Approval("app-stuck")
+	must(t, err)
+	if approval.State != "expired" {
+		t.Fatalf("expected pending approval to expire, got %s", approval.State)
+	}
+
+	// 2. Poison review run referencing a missing task is quarantined during Claim without starving healthy threads.
+	var poisonID string
+	_, err = db.Command(ctx, "enq-poison", "fp", func(c *Command) (any, error) {
+		r, err := c.enqueue("t-poison", "check", "review", false, "missing-task")
+		poisonID = r.ID
+		return r, err
+	})
+	must(t, err)
+	_, err = db.Command(ctx, "enq-healthy", "fp", func(c *Command) (any, error) {
+		return c.Enqueue("t-healthy", "hello", "agent", false)
+	})
+	must(t, err)
+
+	claimed, _, err := db.Claim(ctx)
+	must(t, err)
+	if claimed.ThreadID != "t-healthy" {
+		t.Fatalf("expected healthy thread to be claimed past poison row, got %+v", claimed)
+	}
+	poison, err := db.Run(poisonID)
+	must(t, err)
+	if poison.State != domain.Failed {
+		t.Fatalf("expected poison row quarantined as failed, got %s", poison.State)
+	}
+}
+
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {

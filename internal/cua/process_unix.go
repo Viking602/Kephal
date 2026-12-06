@@ -41,6 +41,7 @@ func lookupPlatformProcessInfos(ctx context.Context, pids []int, _ bool) map[int
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "ps", "-o", "pid=,ppid=,command=", "-p", strings.Join(pidArgs, ","))
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.Output()
 	if err != nil {
 		return result

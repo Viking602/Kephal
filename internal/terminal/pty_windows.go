@@ -3,6 +3,7 @@ package terminal
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"sort"
@@ -13,14 +14,16 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"kephal/internal/platform"
 )
 
 type windowsPTY struct {
 	mu      sync.Mutex
 	console windows.Handle
 	process windows.Handle
-	input   *os.File
-	output  *os.File
+	input   io.WriteCloser
+	output  io.ReadCloser
 	drained chan struct{}
 	exited  chan struct{}
 	read    sync.Once
@@ -59,19 +62,20 @@ func startPTY(opts Options, s Size) (ptyProcess, error) {
 	if err != nil {
 		return nil, err
 	}
-	var inRead, inWrite, outRead, outWrite windows.Handle
-	if err := windows.CreatePipe(&inRead, &inWrite, nil, 0); err != nil {
+	input, childIn, err := platform.OpenChildInputPipe()
+	if err != nil {
 		return nil, err
 	}
-	defer windows.CloseHandle(inRead)
-	if err := windows.CreatePipe(&outRead, &outWrite, nil, 0); err != nil {
-		windows.CloseHandle(inWrite)
+	defer childIn.Close()
+	output, childOut, err := platform.OpenChildOutputPipe()
+	if err != nil {
+		_ = input.Close()
 		return nil, err
 	}
-	defer windows.CloseHandle(outWrite)
+	defer childOut.Close()
 	p := &windowsPTY{
-		input:   os.NewFile(uintptr(inWrite), "pty-input"),
-		output:  os.NewFile(uintptr(outRead), "pty-output"),
+		input:   input,
+		output:  output,
 		drained: make(chan struct{}),
 		exited:  make(chan struct{}),
 	}
@@ -85,7 +89,7 @@ func startPTY(opts Options, s Size) (ptyProcess, error) {
 			}
 		}
 	}()
-	if err := windows.CreatePseudoConsole(coord(s), inRead, outWrite, 0, &p.console); err != nil {
+	if err := windows.CreatePseudoConsole(coord(s), windows.Handle(childIn.Fd()), windows.Handle(childOut.Fd()), 0, &p.console); err != nil {
 		return nil, fmt.Errorf("CreatePseudoConsole: %w", err)
 	}
 	attrs, err := windows.NewProcThreadAttributeList(1)
@@ -200,8 +204,8 @@ func (p *windowsPTY) Close() error {
 	if console != 0 {
 		go p.input.Close()
 		// Older Windows versions wait for the output reader during close.
+		go windows.ClosePseudoConsole(console)
 		go func() {
-			windows.ClosePseudoConsole(console)
 			timer := time.NewTimer(time.Second)
 			defer timer.Stop()
 			select {

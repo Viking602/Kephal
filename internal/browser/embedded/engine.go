@@ -62,14 +62,13 @@ type clientConn struct {
 	id   uint64
 	role string // "control" | "surface" | ""
 	conn net.Conn
-	wmu  sync.Mutex
+	out  chan []byte
+	done chan struct{}
 }
 
-func (c *clientConn) writeLine(b []byte) error {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	_, err := c.conn.Write(b)
-	return err
+func (c *clientConn) close() {
+	close(c.done)
+	_ = c.conn.Close()
 }
 
 type hub struct {
@@ -79,10 +78,39 @@ type hub struct {
 
 func newHub() *hub { return &hub{clients: make(map[uint64]*clientConn)} }
 
-func (h *hub) add(id uint64, conn net.Conn) {
+func (h *hub) add(id uint64, conn net.Conn) bool {
+	c := &clientConn{id: id, conn: conn, out: make(chan []byte, 128), done: make(chan struct{})}
 	h.mu.Lock()
-	h.clients[id] = &clientConn{id: id, conn: conn}
+	if h.clients == nil {
+		h.mu.Unlock()
+		return false
+	}
+	h.clients[id] = c
 	h.mu.Unlock()
+	go func() {
+		defer h.remove(id)
+		for {
+			select {
+			case <-c.done:
+				return
+			case line := <-c.out:
+				_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+				if _, err := conn.Write(line); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return true
+}
+
+func (h *hub) queue(c *clientConn, line []byte) {
+	select {
+	case <-c.done:
+	case c.out <- line:
+	default:
+		h.remove(c.id)
+	}
 }
 
 func (h *hub) setRole(id uint64, role string) {
@@ -95,8 +123,22 @@ func (h *hub) setRole(id uint64, role string) {
 
 func (h *hub) remove(id uint64) {
 	h.mu.Lock()
+	c := h.clients[id]
 	delete(h.clients, id)
 	h.mu.Unlock()
+	if c != nil {
+		c.close()
+	}
+}
+
+func (h *hub) close() {
+	h.mu.Lock()
+	clients := h.clients
+	h.clients = nil
+	h.mu.Unlock()
+	for _, c := range clients {
+		c.close()
+	}
 }
 
 func (h *hub) hasClients() bool {
@@ -115,8 +157,8 @@ func (h *hub) sendTo(id uint64, msg browser.EngineMsg) {
 	h.mu.RLock()
 	c := h.clients[id]
 	h.mu.RUnlock()
-	if c != nil && c.writeLine(b) != nil {
-		h.remove(id)
+	if c != nil {
+		h.queue(c, b)
 	}
 }
 
@@ -135,9 +177,7 @@ func (h *hub) sendControl(msg browser.EngineMsg) {
 	}
 	h.mu.RUnlock()
 	for _, c := range list {
-		if c.writeLine(b) != nil {
-			h.remove(c.id)
-		}
+		h.queue(c, b)
 	}
 }
 
@@ -163,9 +203,7 @@ func (h *hub) sendFrame(msg browser.EngineMsg) {
 	}
 	h.mu.RUnlock()
 	for _, c := range list {
-		if c.writeLine(b) != nil {
-			h.remove(c.id)
-		}
+		h.queue(c, b)
 	}
 }
 
@@ -400,6 +438,7 @@ type engineState struct {
 	unthrottled   map[uint64]bool
 	dark          *bool
 	closed        bool
+	chromiumGone  chan struct{}
 }
 
 // Run executes the pure-Go OSR sidecar server until shutdown or idle timeout.
@@ -435,8 +474,15 @@ func Run(sockPath, profileDir string, onListening func()) error {
 		pendingResize: make(map[uint64]pendingViewport),
 		visible:       make(map[uint64]bool),
 		unthrottled:   make(map[uint64]bool),
+		chromiumGone:  make(chan struct{}, 1),
 	}
-	defer st.close()
+	done := make(chan struct{})
+	defer func() {
+		close(done)
+		_ = ln.Close()
+		h.close()
+		st.close()
+	}()
 	// Pre-warm headless Chromium asynchronously while clients finish hello/ready.
 	go func() {
 		_, _ = st.ensureChromium()
@@ -455,18 +501,22 @@ func Run(sockPath, profileDir string, onListening func()) error {
 				return
 			}
 			cid := nextCID.Add(1)
-			h.add(cid, c)
+			if !h.add(cid, c) {
+				_ = c.Close()
+				return
+			}
 			go func(id uint64, conn net.Conn) {
-				defer func() {
-					_ = conn.Close()
-					h.remove(id)
-				}()
+				defer h.remove(id)
 				sc := bufio.NewScanner(conn)
 				sc.Buffer(make([]byte, 64*1024), maxWireLineSize)
 				for sc.Scan() {
 					var m browser.HostMsg
 					if json.Unmarshal(sc.Bytes(), &m) == nil {
-						inCh <- ev{cid: id, msg: m}
+						select {
+						case inCh <- ev{cid: id, msg: m}:
+						case <-done:
+							return
+						}
 					}
 				}
 			}(cid, c)
@@ -484,6 +534,8 @@ func Run(sockPath, profileDir string, onListening func()) error {
 			if !st.handle(item.cid, item.msg) {
 				return nil
 			}
+		case <-st.chromiumGone:
+			return errors.New("Chromium debugging connection closed")
 		case now := <-tick.C:
 			if h.hasClients() {
 				noClientSince = time.Time{}
@@ -704,6 +756,10 @@ func (s *engineState) ensureChromium() (*cdpClient, error) {
 	}
 	s.uaParams = uaParams
 	s.mu.Unlock()
+	go func() {
+		<-c.closed
+		s.chromiumGone <- struct{}{}
+	}()
 	return c, nil
 }
 

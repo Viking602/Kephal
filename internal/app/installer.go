@@ -332,8 +332,7 @@ func (a *App) startInstall(parent context.Context, p InstallParams) (InstallJob,
 		return InstallJob{}, fmt.Errorf("%w: unknown runtime %q", domain.ErrInvalid, p.Runtime)
 	}
 	method := strings.ToLower(strings.TrimSpace(p.Method))
-	// Note: startInstall is called from mutation() with a.mu already held.
-	cfg := a.settings.ConfigFor(rt)
+	cfg := a.runtimeConfig(rt)
 
 	// Capture previously known version (and auto-detect update mode if already installed).
 	var prevVer string
@@ -353,7 +352,16 @@ func (a *App) startInstall(parent context.Context, p InstallParams) (InstallJob,
 		return cur, fmt.Errorf("%w: %s is already installing", domain.ErrConflict, rt)
 	}
 	build := a.installer.buildCmd
-	jobCtx, cancel := context.WithTimeout(parent, 10*time.Minute)
+	a.installer.mu.Unlock()
+	baseCtx := a.appCtx
+	if baseCtx == nil {
+		if parent != nil {
+			baseCtx = context.WithoutCancel(parent)
+		} else {
+			baseCtx = context.Background()
+		}
+	}
+	jobCtx, cancel := context.WithTimeout(baseCtx, 10*time.Minute)
 	var (
 		cmd            *exec.Cmd
 		resolvedMethod string
@@ -366,7 +374,6 @@ func (a *App) startInstall(parent context.Context, p InstallParams) (InstallJob,
 	}
 	if err != nil {
 		cancel()
-		a.installer.mu.Unlock()
 		return InstallJob{}, err
 	}
 	actionName := "install"
@@ -383,13 +390,23 @@ func (a *App) startInstall(parent context.Context, p InstallParams) (InstallJob,
 		Message:   msg,
 		StartedAt: time.Now().UTC(),
 	}
+	a.installer.mu.Lock()
+	if cur, ok := a.installer.jobs[rt]; ok && cur.State == InstallRunning {
+		a.installer.mu.Unlock()
+		cancel()
+		return cur, fmt.Errorf("%w: %s is already installing", domain.ErrConflict, rt)
+	}
 	a.installer.jobs[rt] = job
 	a.installer.cancels[rt] = cancel
 	a.installer.mu.Unlock()
 
-	a.workers.Go(func() {
+	if !a.startBackgroundWork(func() {
 		a.runInstall(jobCtx, cancel, rt, resolvedMethod, isUpdate, prevVer, cmd, cfg)
-	})
+	}) {
+		cancel()
+		a.finishInstall(rt, InstallCancelled, "Installation cancelled during shutdown.", "", "")
+		return InstallJob{}, domain.ErrConflict
+	}
 	return job, nil
 }
 
@@ -430,16 +447,11 @@ func appendCappedLog(existing, chunk string) string {
 
 func (a *App) runInstall(ctx context.Context, cancel context.CancelFunc, rt, method string, isUpdate bool, prevVer string, cmd *exec.Cmd, cfg domain.RuntimeConfig) {
 	defer cancel()
-	defer func() {
-		a.installer.mu.Lock()
-		delete(a.installer.cancels, rt)
-		a.installer.mu.Unlock()
-	}()
 
 	// Inherit system env + any runtime custom env (such as HTTP_PROXY / HTTPS_PROXY),
 	// stripping auto-updater disable flags so explicit user-triggered updates always execute.
 	cmd.Env = agent.BuildEnv(os.Environ(), []string{"AGY_CLI_DISABLE_AUTO_UPDATE", "DISABLE_AUTOUPDATER", "PI_OFFLINE", "PI_SKIP_VERSION_CHECK"}, cfg.Env)
-	pr, pw, err := os.Pipe()
+	pr, pw, err := platform.OpenChildOutputPipe()
 	if err != nil {
 		a.finishInstall(rt, InstallFailed, err.Error(), "", "")
 		return
@@ -458,33 +470,43 @@ func (a *App) runInstall(ctx context.Context, cancel context.CancelFunc, rt, met
 	stopWatch := context.AfterFunc(ctx, proc.Stop)
 	defer stopWatch()
 
-	buf := make([]byte, 2048)
-	for {
-		n, rerr := pr.Read(buf)
-		if n > 0 {
-			chunk := sanitizeInstallChunk(string(buf[:n]))
-			if chunk != "" {
-				a.installer.mu.Lock()
-				j := a.installer.jobs[rt]
-				j.Output = appendCappedLog(j.Output, chunk)
-				a.installer.jobs[rt] = j
-				a.installer.mu.Unlock()
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, 2048)
+		for {
+			n, rerr := pr.Read(buf)
+			if n > 0 {
+				chunk := sanitizeInstallChunk(string(buf[:n]))
+				if chunk != "" {
+					a.installer.mu.Lock()
+					j := a.installer.jobs[rt]
+					j.Output = appendCappedLog(j.Output, chunk)
+					a.installer.jobs[rt] = j
+					a.installer.mu.Unlock()
+				}
+			}
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) && !errors.Is(rerr, os.ErrClosed) && ctx.Err() == nil {
+					a.installer.mu.Lock()
+					j := a.installer.jobs[rt]
+					j.Output = appendCappedLog(j.Output, "\n"+rerr.Error())
+					a.installer.jobs[rt] = j
+					a.installer.mu.Unlock()
+				}
+				return
 			}
 		}
-		if rerr != nil {
-			if !errors.Is(rerr, io.EOF) && ctx.Err() == nil {
-				a.installer.mu.Lock()
-				j := a.installer.jobs[rt]
-				j.Output = appendCappedLog(j.Output, "\n"+rerr.Error())
-				a.installer.jobs[rt] = j
-				a.installer.mu.Unlock()
-			}
-			break
-		}
-	}
-	_ = pr.Close()
+	}()
 
 	waitErr := proc.Wait()
+	select {
+	case <-readDone:
+		_ = pr.Close()
+	case <-time.After(500 * time.Millisecond):
+		_ = pr.Close()
+		<-readDone
+	}
 	if ctx.Err() != nil {
 		state := InstallCancelled
 		msg := "Installation cancelled."
@@ -520,7 +542,7 @@ func (a *App) runInstall(ctx context.Context, cancel context.CancelFunc, rt, met
 		foundVer  string
 		freshInfo agent.Info
 	)
-	probeCtx, probeCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	probeCtx, probeCancel := context.WithTimeout(ctx, 20*time.Second)
 	defer probeCancel()
 	if adapter, ok := a.adapters[rt]; ok {
 		freshInfo = a.probeOne(probeCtx, rt, adapter, a.runtimeConfig(rt), true)
@@ -546,6 +568,7 @@ func (a *App) runInstall(ctx context.Context, cancel context.CancelFunc, rt, met
 
 func (a *App) finishInstall(rt string, state InstallState, message, binPath, version string) {
 	a.installer.mu.Lock()
+	delete(a.installer.cancels, rt)
 	j := a.installer.jobs[rt]
 	j.State = state
 	j.Message = message

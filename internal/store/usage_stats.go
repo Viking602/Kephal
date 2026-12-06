@@ -34,7 +34,7 @@ func (s *Store) UsageStats(ctx context.Context, now time.Time) (domain.UsageStat
 		dayIndex[d] = i
 	}
 
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return out, err
 	}

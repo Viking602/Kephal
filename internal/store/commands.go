@@ -932,7 +932,7 @@ func (s *Store) MarkNativeSessionEvicted(ctx context.Context, threadID, runtimeI
 // native provider session for runtimeID, ordered oldest-active first (LRU eviction order).
 func (s *Store) ListThreadsWithNativeSessions(runtimeID string) ([]domain.Thread, error) {
 	rt := strings.ToLower(strings.TrimSpace(runtimeID))
-	rows, err := s.db.Query(`SELECT data FROM threads
+	rows, err := s.rdb.Query(`SELECT data FROM threads
 		WHERE storage_tier = 'warm'
 		  AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread_id = threads.id AND r.state IN ('dispatching','running','cancelling','needs_reconcile'))
 		ORDER BY last_active_at ASC`)

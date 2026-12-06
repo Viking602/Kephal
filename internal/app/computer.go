@@ -74,14 +74,14 @@ func (a *App) computer(ctx context.Context, req ipc.Request) (any, error) {
 		return a.cua.InstallStatus(), nil
 
 	case "computer.install":
-		return a.cua.StartInstall(context.Background()), nil
+		return a.cua.StartInstall(a.lifecycleCtx()), nil
 
 	case "computer.update":
 		p, err := params[ComputerUpdateParams](req)
 		if err != nil {
 			return nil, err
 		}
-		return a.cua.StartUpdate(context.Background(), p.TargetVersion), nil
+		return a.cua.StartUpdate(a.lifecycleCtx(), p.TargetVersion), nil
 
 	case "computer.install.cancel":
 		return a.cua.CancelInstall(), nil
@@ -105,20 +105,25 @@ func (a *App) computer(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		a.mu.Lock()
-		next := a.settings.Clone()
+		unlock, err := a.lockEntity(ctx, "settings")
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+		next := a.runtimeSettings()
 		next.ComputerUse.Enabled = p.Enabled
 		if p.DriverPath != nil {
 			next.ComputerUse.DriverPath = strings.TrimSpace(*p.DriverPath)
 		}
 		next.ComputerUse = domain.NormalizeComputerUseConfig(next.ComputerUse)
 		if err := SaveRuntimeSettings(a.dataDir, next); err != nil {
-			a.mu.Unlock()
 			return nil, err
 		}
+		a.mu.Lock()
 		a.settings = next
 		a.mu.Unlock()
 		a.cua.SetConfig(next.ComputerUse)
+		unlock()
 		return a.cua.State(ctx, false), nil
 
 	case "computer.list_tools":

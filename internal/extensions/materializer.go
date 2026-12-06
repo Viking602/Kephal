@@ -30,13 +30,13 @@ type MaterializeOptions struct {
 	ProjectPath        string // Canonical repository root for project-level overrides (even when running in a git worktree).
 	Runtime            string
 	Settings           domain.ExtensionSettings
-	InteractiveCLI     bool   // True when launching an interactive CLI mode terminal tab (isolated from GUI profile files & ACP-only flags).
-	SubagentRole       string // Non-empty for delegated subagent invocations ("subagent" or "subagent-readonly").
-	ReadOnlyPlan       bool   // True for Claude approval-required plan mode (no MCP tools).
-	EnableWorkspaceMCP bool   // Inject the workspace MCP across all runtimes.
-	ComputerUseEnabled bool   // Inject the computer MCP and suppress duplicate raw cua-driver skill/MCP.
-	BrowserMCPEnabled  bool   // Inject the browser MCP backed by Kephal's CEF browser manager.
-	EnableDesktopGuard bool   // Inject cross-runtime PreToolUse desktop-input shell guard & Codex prefix_rule.
+	InteractiveCLI     bool                         // True when launching an interactive CLI mode terminal tab (isolated from GUI profile files & ACP-only flags).
+	SubagentRole       string                       // Non-empty for delegated subagent invocations ("subagent" or "subagent-readonly").
+	ReadOnlyPlan       bool                         // True for Claude approval-required plan mode (no MCP tools).
+	EnableWorkspaceMCP bool                         // Inject the workspace MCP across all runtimes.
+	ComputerUseEnabled bool                         // Inject the computer MCP and suppress duplicate raw cua-driver skill/MCP.
+	BrowserMCPEnabled  bool                         // Inject the browser MCP backed by Kephal's CEF browser manager.
+	EnableDesktopGuard bool                         // Inject cross-runtime PreToolUse desktop-input shell guard & Codex prefix_rule.
 	KephalExe          string                       // Absolute path to kephal binary for `kephal hook-shim`, `computer-mcp`, and `guard-desktop-input`.
 	CodexExe           string                       // Optional custom codex executable for auto-signing Codex hook trusted_hash.
 	ConfigEnv          []domain.EnvVar              // Optional Kephal per-runtime custom env vars (used to detect explicit API-key/token auth).
@@ -78,8 +78,9 @@ type resolvedPlan struct {
 }
 
 var (
-	materializerMu sync.Mutex
-	materializers  = map[string]RuntimeMaterializer{
+	materializerMapMu  sync.Mutex
+	materializerByRTMu = make(map[string]*sync.Mutex)
+	materializers      = map[string]RuntimeMaterializer{
 		"claude": claudeMaterializer{},
 		"codex":  codexMaterializer{},
 		"agy":    agyMaterializer{},
@@ -87,6 +88,22 @@ var (
 		"dim":    dimMaterializer{},
 	}
 )
+
+func lockMaterializer(rt string) func() {
+	key := strings.ToLower(strings.TrimSpace(rt))
+	if key == "" {
+		key = "_default"
+	}
+	materializerMapMu.Lock()
+	mu := materializerByRTMu[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		materializerByRTMu[key] = mu
+	}
+	materializerMapMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
 
 // ProjectOverrideKey returns the canonical project key used in ExtensionSettings.ProjectOverrides.
 func ProjectOverrideKey(projectPath string) string {
@@ -126,8 +143,8 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 	}
 
 	if !opts.Settings.IsCleanStartupEnabled() {
-		materializerMu.Lock()
-		defer materializerMu.Unlock()
+		unlock := lockMaterializer(rt)
+		defer unlock()
 		return materializeUnmanagedIsolated(opts, plan, summary)
 	}
 
@@ -142,8 +159,8 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 		}, summary, nil
 	}
 
-	materializerMu.Lock()
-	defer materializerMu.Unlock()
+	unlock := lockMaterializer(rt)
+	defer unlock()
 	return m.Materialize(opts, plan)
 }
 
@@ -168,8 +185,8 @@ func MaterializeEphemeralWithProviders(dataDir, homeDir, rt string, cfgEnv []dom
 		home, _ = os.UserHomeDir()
 	}
 
-	materializerMu.Lock()
-	defer materializerMu.Unlock()
+	unlock := lockMaterializer(rt)
+	defer unlock()
 
 	switch rt {
 	case "codex":
@@ -358,7 +375,9 @@ func materializeUnmanagedIsolated(opts MaterializeOptions, plan resolvedPlan, su
 		appDataDir := filepath.Join(stagedGemini, "antigravity-cli")
 		stateRoot := filepath.Join(opts.DataDir, "runtime-profiles", "agy", "state")
 		if os.MkdirAll(configDir, 0o700) == nil && os.MkdirAll(appDataDir, 0o700) == nil {
-			linkAGYKephalState(opts.DataDir, stateRoot, appDataDir)
+			if err := linkAGYKephalState(opts.DataDir, stateRoot, appDataDir, opts.HomeDir); err != nil {
+				return nil, summary, err
+			}
 			linkAGYLoginAndRuntimeAssets(opts.HomeDir, appDataDir)
 			// Copy read-only host config files (never symlink!) so Kephal never mutates ~/.gemini/config.
 			realCfgDir := filepath.Join(opts.HomeDir, ".gemini", "config")
@@ -1395,7 +1414,13 @@ func prepareIsolatedCodexHome(stagedHome, homeDir string) error {
 		return err
 	}
 	for _, name := range []string{"sessions", "archived_sessions", "session_index.jsonl", "models_cache.json"} {
-		unlinkIfPointsOutside(filepath.Join(stagedHome, name), stagedHome)
+		dst := filepath.Join(stagedHome, name)
+		unlinkIfPointsOutside(dst, stagedHome)
+		if homeDir != "" {
+			if err := unlinkSharedFile(filepath.Join(homeDir, ".codex", name), dst); err != nil {
+				return err
+			}
+		}
 	}
 	for _, dirName := range []string{"sessions", "archived_sessions"} {
 		if err := os.MkdirAll(filepath.Join(stagedHome, dirName), 0o700); err != nil {
@@ -1736,7 +1761,9 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 	// persistent_terminals, cache, jetski_state.pbtxt) strictly inside Kephal's own
 	// directory (<dataDir>/runtime-profiles/agy/state) so standalone `agy` in ~/.gemini
 	// is 100% untouched. Reuse ONLY login credentials and read-only CLI runtime assets.
-	linkAGYKephalState(opts.DataDir, stateRoot, appDataDir)
+	if err := linkAGYKephalState(opts.DataDir, stateRoot, appDataDir, opts.HomeDir); err != nil {
+		return nil, summary, err
+	}
 	linkAGYLoginAndRuntimeAssets(opts.HomeDir, appDataDir)
 
 	// Write pure config/mcp_config.json and AGY-native config/hooks.json.
@@ -1777,9 +1804,9 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 	}
 
 	return &agent.RuntimeProfile{
-		Hash:          plan.ProfileHash,
-		CleanStartup:  true,
-		ExtraArgs:     extraArgs,
+		Hash:         plan.ProfileHash,
+		CleanStartup: true,
+		ExtraArgs:    extraArgs,
 		Env: []domain.EnvVar{
 			{Key: "KEPHAL_AGY_BRAIN_DIR", Value: filepath.Join(stateRoot, "brain")},
 		},
@@ -1795,15 +1822,40 @@ func (agyMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (
 // shared stateRoot inside dataDir. Any legacy symlinks pointing outside dataDir (such as
 // into ~/.gemini/antigravity-cli) are safely unlinked without touching the host directory,
 // while any legacy Kephal-local real directories are losslessly migrated into stateRoot.
-func linkAGYKephalState(dataDir, stateRoot, appDataDir string) {
-	_ = os.MkdirAll(stateRoot, 0o700)
+func linkAGYKephalState(dataDir, stateRoot, appDataDir, homeDir string) error {
+	if err := os.MkdirAll(stateRoot, 0o700); err != nil {
+		return err
+	}
 	for _, sub := range []string{"brain", "annotations", "conversations", "implicit", "persistent_terminals", "cache"} {
 		dst := filepath.Join(appDataDir, sub)
 		target := filepath.Join(stateRoot, sub)
 		unlinkIfPointsOutside(dst, dataDir)
-		_ = ensureLinkedPersistentDir(target, dst)
+		if err := ensureLinkedPersistentDir(target, dst); err != nil {
+			return err
+		}
 	}
-	unlinkIfPointsOutside(filepath.Join(appDataDir, "jetski_state.pbtxt"), dataDir)
+	dst := filepath.Join(appDataDir, "jetski_state.pbtxt")
+	unlinkIfPointsOutside(dst, dataDir)
+	if homeDir != "" {
+		return unlinkSharedFile(filepath.Join(homeDir, ".gemini", "antigravity-cli", "jetski_state.pbtxt"), dst)
+	}
+	return nil
+}
+
+// unlinkSharedFile detaches a legacy hard link while preserving ordinary staged files.
+func unlinkSharedFile(src, dst string) error {
+	if filepath.Clean(src) == filepath.Clean(dst) {
+		return nil
+	}
+	srcInfo, err := os.Stat(src)
+	if err != nil || !srcInfo.Mode().IsRegular() {
+		return nil
+	}
+	dstInfo, err := os.Lstat(dst)
+	if err != nil || !dstInfo.Mode().IsRegular() || !os.SameFile(srcInfo, dstInfo) {
+		return nil
+	}
+	return os.Remove(dst)
 }
 
 // linkAGYLoginAndRuntimeAssets symlinks ONLY the user's standalone login credentials

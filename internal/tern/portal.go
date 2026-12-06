@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -27,8 +28,15 @@ func (m *Manager) checkToken(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(given), []byte(m.portalToken)) == 1
 }
 
-func (m *Manager) ensurePortalLocked() error {
-	if m.portalSrv != nil && m.portalAddr != "" {
+// EnsurePortal starts the portal used by the DAG and terminal views.
+func (m *Manager) EnsurePortal() error {
+	m.mu.Lock()
+	closed, running := m.closed, m.portalSrv != nil
+	m.mu.Unlock()
+	if closed {
+		return errors.New("tern manager is closed")
+	}
+	if running {
 		return nil
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -40,7 +48,6 @@ func (m *Manager) ensurePortalLocked() error {
 		_ = ln.Close()
 		return err
 	}
-	m.portalAddr = "localhost:" + port
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", m.handlePortalPage)
@@ -55,8 +62,23 @@ func (m *Manager) ensurePortalLocked() error {
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      45 * time.Second,
+		IdleTimeout:       time.Minute,
 	}
+	m.mu.Lock()
+	if m.closed || m.portalSrv != nil {
+		closed := m.closed
+		m.mu.Unlock()
+		_ = ln.Close()
+		if closed {
+			return errors.New("tern manager is closed")
+		}
+		return nil
+	}
+	m.portalAddr = "localhost:" + port
 	m.portalSrv = srv
+	m.mu.Unlock()
 	go func() {
 		_ = srv.Serve(ln)
 	}()

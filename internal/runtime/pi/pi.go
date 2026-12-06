@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -279,6 +280,8 @@ func (a *Adapter) Preview(t domain.Thread, cfg domain.RuntimeConfig) agent.Launc
 // Execute runs one turn through Pi's JSONL RPC server, pooling the warm process
 // across turns in the same thread for low-latency follow-ups and native mid-turn steering.
 func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, controls <-chan agent.Control) agent.Outcome {
+	ctx, stopAttempt := context.WithCancel(ctx)
+	defer stopAttempt()
 	cmdName := a.commandName(spec.Config)
 	resolved, err := platform.ResolveExecutable(cmdName)
 	if err != nil {
@@ -357,10 +360,81 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 		conn = a.pool.acquire(spec.Thread.ID, sig, sessionRef)
 		reused = conn != nil
 	}
+
+	setupCtx, cancelSetup := context.WithCancel(ctx)
+	setupDone := make(chan struct{})
+	var buffered []agent.Control
+	var cancelledPreTurn atomic.Bool
+	var ctrlWatchDone chan struct{}
+	if controls != nil {
+		ctrlWatchDone = make(chan struct{})
+		go func() {
+			defer close(ctrlWatchDone)
+			for {
+				select {
+				case <-setupDone:
+					return
+				case <-ctx.Done():
+					return
+				case ctrl, ok := <-controls:
+					if !ok {
+						return
+					}
+					if ctrl.Kind == "cancel" {
+						cancelledPreTurn.Store(true)
+						cancelSetup()
+						continue
+					}
+					buffered = append(buffered, ctrl)
+				}
+			}
+		}()
+	}
+	stopSetupWatch := func() <-chan agent.Control {
+		close(setupDone)
+		if ctrlWatchDone != nil {
+			<-ctrlWatchDone
+		}
+		cancelSetup()
+		if len(buffered) == 0 {
+			return controls
+		}
+		merged := make(chan agent.Control, len(buffered)+8)
+		for _, c := range buffered {
+			merged <- c
+		}
+		go func() {
+			defer close(merged)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case c, ok := <-controls:
+					if !ok {
+						return
+					}
+					select {
+					case merged <- c:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}()
+		return merged
+	}
+
 	if conn == nil {
 		var openErr error
-		conn, openErr = openRPCConn(ctx, spec.Thread.ID, sig, resolved, cwd, args, env)
+		conn, openErr = openRPCConn(setupCtx, spec.Thread.ID, sig, resolved, cwd, args, env)
 		if openErr != nil {
+			_ = stopSetupWatch()
+			if cancelledPreTurn.Load() {
+				return agent.Result(domain.Cancelled, "Cancelled before sending the message.")
+			}
+			if ctx.Err() != nil {
+				return agent.StoppedOutcome(ctx)
+			}
 			out := agent.Result(domain.Failed, openErr.Error())
 			out.SessionNotFound = sessionRef != "" && isSessionNotFound(openErr)
 			out.Retryable = agent.IsTransientRetryableError(out.Detail)
@@ -383,28 +457,42 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 	// If we opened a fresh process with a sessionRef, verify or switch session if needed.
 	st := conn.snapshot()
 	if !reused && sessionRef != "" && st.SessionRef() == "" && looksLikeFilePath(sessionRef) {
-		swCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		swCtx, cancel := context.WithTimeout(setupCtx, 15*time.Second)
 		var swResp struct {
 			Cancelled bool `json:"cancelled"`
 		}
 		swErr := conn.call(swCtx, "switch_session", map[string]any{"sessionPath": sessionRef}, &swResp)
 		cancel()
 		if swErr != nil {
+			_ = stopSetupWatch()
+			if cancelledPreTurn.Load() {
+				return agent.Result(domain.Cancelled, "Cancelled before sending the message.")
+			}
 			out := agent.Result(domain.Failed, swErr.Error())
 			out.SessionNotFound = isSessionNotFound(swErr)
 			return out
 		}
-		if refreshed, rerr := conn.getState(ctx); rerr == nil {
+		stCtx, stCancel := context.WithTimeout(setupCtx, 10*time.Second)
+		if refreshed, rerr := conn.getState(stCtx); rerr == nil {
 			st = refreshed
 		}
+		stCancel()
 	}
 
 	turn := newRPCTurn(conn, spec, sink)
-	cfgCtx, cfgCancel := context.WithTimeout(ctx, 20*time.Second)
+	cfgCtx, cfgCancel := context.WithTimeout(setupCtx, 20*time.Second)
 	err = turn.configure(cfgCtx, want)
 	cfgCancel()
 	if err != nil {
+		_ = stopSetupWatch()
+		if cancelledPreTurn.Load() {
+			return agent.Result(domain.Cancelled, "Cancelled before sending the message.")
+		}
 		return agent.Result(domain.Failed, err.Error())
+	}
+	turnControls := stopSetupWatch()
+	if cancelledPreTurn.Load() {
+		return agent.Result(domain.Cancelled, "Cancelled before sending the message.")
 	}
 	activeTier := resolvePiTurnServiceTier(turn.model, spec.ModelProviders, want.ServiceTier)
 	if tierFile != "" {
@@ -429,7 +517,7 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 		return agent.Result(domain.Failed, err.Error())
 	}
 
-	outcome, clean := turn.run(ctx, controls)
+	outcome, clean := turn.run(ctx, turnControls)
 	keep = poolable && clean
 	return outcome
 }

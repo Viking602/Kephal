@@ -4,11 +4,14 @@ package browser
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"kephal/internal/domain"
 )
 
 const (
@@ -20,7 +23,12 @@ const (
 // Windows 10 1803+ supports AF_UNIX natively via Go's net.Dial("unix", path) with zero CGO,
 // keeping the socket path <= 107 bytes.
 func EngineSocketPath(dataDir string) string {
-	return filepath.Join(dataDir, "browser.sock")
+	path := filepath.Join(dataDir, "browser.sock")
+	if len(path) <= 107 {
+		return path
+	}
+	key := domain.Digest([]byte(strings.ToLower(filepath.Clean(dataDir))))
+	return filepath.Join(os.TempDir(), "kephal-br-"+key[:20]+".sock")
 }
 
 // VerifyEngineTrust checks Windows Authenticode signatures on .exe and .dll binaries
@@ -42,9 +50,9 @@ func VerifyEngineTrust(bundleDir, expectedPublisher string) error {
 		Data4: [8]byte{0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee},
 	}
 	type winTrustFileInfo struct {
-		cbStruct      uint32
-		pcwszFilePath *uint16
-		hFile         windows.Handle
+		cbStruct       uint32
+		pcwszFilePath  *uint16
+		hFile          windows.Handle
 		pgKnownSubject *windows.GUID
 	}
 	type winTrustData struct {
@@ -62,11 +70,11 @@ func VerifyEngineTrust(bundleDir, expectedPublisher string) error {
 		dwUIContext         uint32
 	}
 	const (
-		wtdUINone             = 2
-		wtdRevokeNone         = 0
-		wtdChoiceFile         = 1
-		wtdStateActionVerify  = 1
-		wtdStateActionClose   = 2
+		wtdUINone            = 2
+		wtdRevokeNone        = 0
+		wtdChoiceFile        = 1
+		wtdStateActionVerify = 1
+		wtdStateActionClose  = 2
 	)
 	checkFile := func(path string) error {
 		p, err := syscall.UTF16PtrFromString(path)

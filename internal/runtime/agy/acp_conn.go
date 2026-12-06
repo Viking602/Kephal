@@ -117,8 +117,7 @@ type acpConn struct {
 
 	mu      sync.Mutex
 	waiters map[string]chan rpcMsg
-	turnCh  chan rpcMsg
-	turnEnd chan struct{}
+	inbox   *acpInbox
 	state   acpSessionState
 
 	// sessionID is owned by whichever turn currently holds the connection.
@@ -184,14 +183,100 @@ func idKey(raw json.RawMessage) string {
 	return s
 }
 
+type acpInbox struct {
+	mu       sync.Mutex
+	queue    []rpcMsg
+	ready    chan struct{}
+	detached bool
+	eofSeen  bool
+}
+
+func newACPInbox() *acpInbox {
+	return &acpInbox{ready: make(chan struct{}, 1)}
+}
+
+func (in *acpInbox) signal() {
+	select {
+	case in.ready <- struct{}{}:
+	default:
+	}
+}
+
+func (in *acpInbox) push(m rpcMsg) bool {
+	in.mu.Lock()
+	if in.detached || in.eofSeen {
+		in.mu.Unlock()
+		return false
+	}
+	in.queue = append(in.queue, m)
+	in.mu.Unlock()
+	in.signal()
+	return true
+}
+
+func (in *acpInbox) eof() {
+	in.mu.Lock()
+	in.eofSeen = true
+	in.mu.Unlock()
+	in.signal()
+}
+
+func (in *acpInbox) detach(onIdle func(rpcMsg)) {
+	in.mu.Lock()
+	if in.detached {
+		in.mu.Unlock()
+		return
+	}
+	in.detached = true
+	rem := in.queue
+	in.queue = nil
+	in.mu.Unlock()
+	for _, m := range rem {
+		onIdle(m)
+	}
+}
+
+func (in *acpInbox) next() (m rpcMsg, hasMsg bool, closed bool) {
+	in.mu.Lock()
+	if len(in.queue) == 0 {
+		closed = in.eofSeen || in.detached
+		in.mu.Unlock()
+		return rpcMsg{}, false, closed
+	}
+	m = in.queue[0]
+	in.queue[0] = rpcMsg{}
+	in.queue = in.queue[1:]
+	more := len(in.queue) > 0 || in.eofSeen
+	if len(in.queue) == 0 {
+		in.queue = nil
+	}
+	in.mu.Unlock()
+	if more {
+		in.signal()
+	}
+	return m, true, false
+}
+
+func (in *acpInbox) drain() []rpcMsg {
+	in.mu.Lock()
+	out := in.queue
+	in.queue = nil
+	eof := in.eofSeen
+	in.mu.Unlock()
+	if eof {
+		in.signal()
+	}
+	return out
+}
+
 func (c *acpConn) pump() {
 	defer func() {
 		c.mu.Lock()
-		ch := c.turnCh
-		c.turnCh, c.turnEnd = nil, nil
+		in := c.inbox
+		c.inbox = nil
 		c.mu.Unlock()
-		if ch != nil {
-			close(ch)
+		if in != nil {
+			in.eof()
 		}
 		close(c.dead)
 	}()
@@ -221,18 +306,10 @@ func (c *acpConn) pump() {
 		}
 		c.observe(m)
 		c.mu.Lock()
-		ch, end := c.turnCh, c.turnEnd
+		in := c.inbox
 		c.mu.Unlock()
-		if ch == nil {
+		if in == nil || !in.push(m) {
 			c.answerIdle(m)
-			continue
-		}
-		select {
-		case ch <- m:
-		case <-end:
-			c.answerIdle(m)
-		case <-c.life.Done():
-			return
 		}
 	}
 }
@@ -407,7 +484,7 @@ func (c *acpConn) call(ctx context.Context, method string, params any, out any) 
 }
 
 func (c *acpConn) callRaw(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	await, err := c.sendRequest(method, params)
+	await, err := c.sendRequest(ctx, method, params)
 	if err != nil {
 		return nil, err
 	}
@@ -415,7 +492,7 @@ func (c *acpConn) callRaw(ctx context.Context, method string, params any) (json.
 }
 
 // sendRequest writes before handing back the waiter so callers can order prompts on the wire.
-func (c *acpConn) sendRequest(method string, params any) (func(context.Context) (json.RawMessage, error), error) {
+func (c *acpConn) sendRequest(ctx context.Context, method string, params any) (func(context.Context) (json.RawMessage, error), error) {
 	id := c.nextID.Add(1)
 	key := strconv.FormatInt(id, 10)
 	ch := make(chan rpcMsg, 1)
@@ -427,7 +504,7 @@ func (c *acpConn) sendRequest(method string, params any) (func(context.Context) 
 		delete(c.waiters, key)
 		c.mu.Unlock()
 	}
-	if err := c.write(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
+	if err := c.writeContext(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
 		unregister()
 		return nil, fmt.Errorf("send %s: %w", method, err)
 	}
@@ -463,12 +540,16 @@ func (c *acpConn) exitError(method string) error {
 }
 
 func (c *acpConn) write(v any) error {
+	return c.writeContext(context.Background(), v)
+}
+
+func (c *acpConn) writeContext(ctx context.Context, v any) error {
 	if os.Getenv(acpTraceEnv) != "" {
 		if b, err := json.Marshal(v); err == nil {
 			acpTrace(">>", b)
 		}
 	}
-	return c.proc.Write(v)
+	return c.proc.WriteContext(ctx, v)
 }
 
 // acpTraceEnv names a file that receives every ACP frame (debugging aid; may contain
@@ -504,8 +585,8 @@ func (c *acpConn) respondError(id json.RawMessage, code int, msg string) error {
 	return c.write(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": code, "message": msg}})
 }
 
-// attach routes notifications and agent requests to the returned channel until detach.
-func (c *acpConn) attach() (<-chan rpcMsg, func()) {
+// attach routes notifications and agent requests to the returned inbox until detach.
+func (c *acpConn) attach() (*acpInbox, func()) {
 	c.mu.Lock()
 	select {
 	case <-c.dead:
@@ -513,19 +594,22 @@ func (c *acpConn) attach() (<-chan rpcMsg, func()) {
 		return nil, func() {}
 	default:
 	}
-	ch := make(chan rpcMsg, 256)
-	end := make(chan struct{})
-	c.turnCh, c.turnEnd = ch, end
+	prev := c.inbox
+	in := newACPInbox()
+	c.inbox = in
 	c.mu.Unlock()
+	if prev != nil {
+		prev.detach(c.answerIdle)
+	}
 	var once sync.Once
-	return ch, func() {
+	return in, func() {
 		once.Do(func() {
 			c.mu.Lock()
-			if c.turnCh == ch {
-				c.turnCh, c.turnEnd = nil, nil
+			if c.inbox == in {
+				c.inbox = nil
 			}
 			c.mu.Unlock()
-			close(end)
+			in.detach(c.answerIdle)
 		})
 	}
 }
@@ -553,11 +637,11 @@ func (c *acpConn) close() {
 		return
 	}
 	c.closeOnce.Do(func() {
-		if c.proc != nil {
-			c.proc.Close()
-		}
 		if c.closeLife != nil {
 			c.closeLife()
+		}
+		if c.proc != nil {
+			c.proc.Close()
 		}
 		<-c.dead
 	})

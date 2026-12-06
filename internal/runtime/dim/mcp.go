@@ -112,7 +112,10 @@ func attachTemporaryMCP(
 		BindingID: bindingID,
 		Servers:   servers,
 	}
-	if err := rpc.Call(ctx, "session.mcp_temporary.attach", attachParams, nil); err != nil {
+	attachCtx, cancelAttach := context.WithTimeout(ctx, 15*time.Second)
+	err = rpc.Call(attachCtx, "session.mcp_temporary.attach", attachParams, nil)
+	cancelAttach()
+	if err != nil {
 		return func() {}, err
 	}
 

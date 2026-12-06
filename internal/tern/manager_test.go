@@ -26,6 +26,13 @@ func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "tern-cfg")
 	sock := filepath.Join(tmp, "d.sock")
+	personal := []string{"sh", "-c", "cat"}
+	worker := []string{"sh", "-c", "printf 'FIRST_SCREEN_READY\\n'; cat"}
+	if runtime.GOOS == "windows" {
+		sock = `\\.\pipe\kephal-tern-test-` + randomHex(8)
+		personal = []string{"cmd.exe", "/D", "/Q"}
+		worker = []string{"powershell.exe", "-NoProfile", "-Command", `[Console]::WriteLine('FIRST_SCREEN_READY'); while ($null -ne ($line = [Console]::ReadLine())) { [Console]::WriteLine($line) }`}
+	}
 	if runtime.GOOS == "darwin" && len(sock) >= 96 {
 		// macOS sockaddr_un.sun_path is limited to 104 bytes; use a short /tmp dir for the socket.
 		if shortDir, serr := os.MkdirTemp("/tmp", "vtern-*"); serr == nil {
@@ -36,10 +43,8 @@ func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {
 	m := NewManager(filepath.Join(tmp, "kephal-data"))
 	m.SetIsolatedEnv(cfgDir, sock)
 	t.Cleanup(func() {
-		_, _ = m.runTern(context.Background(), "kill", "session", "Default")
-		_, _ = m.runTern(context.Background(), "kill", "session", "claude-worker")
 		m.Close()
-		_ = exec.Command("pkill", "-f", sock).Run()
+		_, _ = m.runTern(context.Background(), "daemon", "stop", "--socket", sock)
 	})
 
 	ctx := context.Background()
@@ -48,7 +53,10 @@ func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {
 	}
 
 	// Create an unrelated personal 'Default' session in Tern and ensure Kephal Status ignores it.
-	_, _ = m.runTern(ctx, "new", "session", "Default", "--cwd", tmp, "--keep-open", "--json", "--", "sh", "-c", "cat")
+	_, err := m.runTern(ctx, append([]string{"new", "session", "Default", "--cwd", tmp, "--keep-open", "--json", "--"}, personal...)...)
+	if err != nil {
+		t.Fatalf("create personal session: %v", err)
+	}
 	stEmpty, err := m.Status(ctx)
 	if err != nil {
 		t.Fatalf("Status before Kephal spawn: %v", err)
@@ -62,7 +70,7 @@ func TestManagerIsolatedFirstScreenAndInput(t *testing.T) {
 		SessionName: "claude-worker",
 		AgentKind:   "claude",
 		Cwd:         tmp,
-		Command:     []string{"sh", "-c", "printf 'FIRST_SCREEN_READY\\n'; cat"},
+		Command:     worker,
 	})
 	if err != nil {
 		t.Fatalf("SpawnAgentTab: %v", err)

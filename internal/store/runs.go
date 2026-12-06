@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -13,68 +14,111 @@ import (
 )
 
 func (s *Store) Claim(ctx context.Context) (domain.Run, domain.Thread, error) {
-	var r domain.Run
-	var t domain.Thread
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		var err error
-		r, err = one[domain.Run](tx, `SELECT runs.data FROM outbox
-			JOIN runs ON runs.id=outbox.run_id JOIN threads ON threads.id=runs.thread_id
-			WHERE outbox.state='queued' AND NOT EXISTS(SELECT 1 FROM leases WHERE thread_id=threads.id)
-			AND NOT EXISTS(
-				SELECT 1 FROM tasks pending JOIN runs busy ON busy.thread_id=pending.target_thread_id
-				WHERE pending.worker_thread_id=threads.id AND busy.state IN ('dispatching','running','cancelling','needs_reconcile')
-			)
-			ORDER BY outbox.ordinal LIMIT 1`)
-		if err != nil {
-			return err
-		}
-		t, err = one[domain.Thread](tx, "SELECT data FROM threads WHERE id=?", r.ThreadID)
-		if err != nil {
-			return err
-		}
-		t.Epoch++
-		t.InstanceID = domain.ID()
-		now := time.Now().UTC()
-		t.StorageTier = domain.StorageTierHot
-		t.LastActiveAt = now
-		r.State, r.Epoch, r.InstanceID = domain.Dispatching, t.Epoch, t.InstanceID
-		if r.StartedAt.IsZero() {
-			r.StartedAt = now
-		}
-		if err := saveThread(tx, t); err != nil {
-			return err
-		}
-		if err := saveRun(tx, r); err != nil {
-			return err
-		}
-		if _, err := tx.Exec("INSERT INTO leases(thread_id,run_id) VALUES(?,?)", t.ID, r.ID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec("UPDATE outbox SET state='dispatching' WHERE run_id=?", r.ID); err != nil {
-			return err
-		}
-		seq, err := event(tx, "RunDispatching", "host", t.ID, r.ID, r.Epoch)
-		if err != nil {
-			return err
-		}
-		if r.Kind == "agent" {
-			e := domain.Entry{
-				Seq: seq, ID: r.ID + "/input", RunID: r.ID, Kind: "input",
-				Title: inputTitle(r.Kind), Text: r.Input, Attachments: r.Attachments, Skills: r.Skills, Delegations: r.Delegations,
-			}
-			if err := put(tx, e, `INSERT INTO timeline(id,thread_id,seq,run_id,data) VALUES(?,?,?,?,?)
-				ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,run_id=excluded.run_id,data=excluded.data`, e.ID, t.ID, e.Seq, e.RunID); err != nil {
+	for range 8 {
+		var r domain.Run
+		var t domain.Thread
+		poisonSettled := false
+		err := s.write(ctx, func(tx *sql.Tx) error {
+			var err error
+			r, err = one[domain.Run](tx, `SELECT runs.data FROM outbox
+				JOIN runs ON runs.id=outbox.run_id JOIN threads ON threads.id=runs.thread_id
+				WHERE outbox.state='queued' AND runs.state='queued'
+				AND NOT EXISTS(SELECT 1 FROM leases WHERE thread_id=threads.id)
+				AND NOT EXISTS(SELECT 1 FROM runs active WHERE active.thread_id=threads.id AND active.state IN ('dispatching','running','cancelling','needs_reconcile'))
+				AND NOT EXISTS(
+					SELECT 1 FROM tasks pending JOIN runs busy ON busy.thread_id=pending.target_thread_id
+					WHERE pending.worker_thread_id=threads.id AND busy.state IN ('dispatching','running','cancelling','needs_reconcile')
+				)
+				ORDER BY outbox.ordinal LIMIT 1`)
+			if err != nil {
 				return err
 			}
+			t, err = one[domain.Thread](tx, "SELECT data FROM threads WHERE id=?", r.ThreadID)
+			if err != nil {
+				return err
+			}
+			if r.TaskID != "" {
+				var exists bool
+				if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?)", r.TaskID).Scan(&exists); err != nil {
+					return err
+				}
+				if !exists {
+					// Quarantine orphaned task run so it never head-of-line blocks other queued threads.
+					now := time.Now().UTC()
+					r.State = domain.Failed
+					r.Detail = "Delegated task record no longer exists."
+					if r.StartedAt.IsZero() {
+						r.StartedAt = now
+					}
+					r.FinishedAt = now
+					if err := saveRun(tx, r); err != nil {
+						return err
+					}
+					if _, err := tx.Exec("UPDATE outbox SET state='settled' WHERE run_id=?", r.ID); err != nil {
+						return err
+					}
+					if _, err := event(tx, "RunFinished", "host", r.ThreadID, r.ID, r.Epoch); err != nil {
+						return err
+					}
+					poisonSettled = true
+					return nil
+				}
+			}
+			t.Epoch++
+			t.InstanceID = domain.ID()
+			now := time.Now().UTC()
+			t.StorageTier = domain.StorageTierHot
+			t.LastActiveAt = now
+			r.State, r.Epoch, r.InstanceID = domain.Dispatching, t.Epoch, t.InstanceID
+			if r.StartedAt.IsZero() {
+				r.StartedAt = now
+			}
+			if err := saveThread(tx, t); err != nil {
+				return err
+			}
+			if err := saveRun(tx, r); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("INSERT INTO leases(thread_id,run_id) VALUES(?,?)", t.ID, r.ID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("UPDATE outbox SET state='dispatching' WHERE run_id=?", r.ID); err != nil {
+				return err
+			}
+			seq, err := event(tx, "RunDispatching", "host", t.ID, r.ID, r.Epoch)
+			if err != nil {
+				return err
+			}
+			if r.Kind == "agent" {
+				e := domain.Entry{
+					Seq: seq, ID: r.ID + "/input", RunID: r.ID, Kind: "input",
+					Title: inputTitle(r.Kind), Text: r.Input, Attachments: r.Attachments, Skills: r.Skills, Delegations: r.Delegations,
+				}
+				if err := put(tx, e, `INSERT INTO timeline(id,thread_id,seq,run_id,data) VALUES(?,?,?,?,?)
+					ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,run_id=excluded.run_id,data=excluded.data`, e.ID, t.ID, e.Seq, e.RunID); err != nil {
+					return err
+				}
+			}
+			return claimTask(tx, r)
+		})
+		if err != nil {
+			return domain.Run{}, domain.Thread{}, err
 		}
-		return claimTask(tx, r)
-	})
-	return r, t, err
+		if poisonSettled {
+			continue
+		}
+		return r, t, nil
+	}
+	return domain.Run{}, domain.Thread{}, domain.ErrNotFound
 }
 
 func (s *Store) IsLeased(threadID string) (bool, error) {
+	return s.IsLeasedContext(context.Background(), threadID)
+}
+
+func (s *Store) IsLeasedContext(ctx context.Context, threadID string) (bool, error) {
 	var locked bool
-	err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM leases WHERE thread_id=?)", threadID).Scan(&locked)
+	err := s.rdb.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM leases WHERE thread_id=?)", threadID).Scan(&locked)
 	return locked, err
 }
 
@@ -463,7 +507,7 @@ func (c *Command) SteerPeer(runID, entryID, title, text string) (domain.Run, err
 }
 
 func (s *Store) ActiveRun(threadID string) (domain.Run, error) {
-	return one[domain.Run](s.db, `SELECT data FROM runs WHERE thread_id=? AND state IN ('dispatching','running','cancelling','needs_reconcile') ORDER BY ordinal DESC LIMIT 1`, threadID)
+	return one[domain.Run](s.rdb, `SELECT data FROM runs WHERE thread_id=? AND state IN ('dispatching','running','cancelling','needs_reconcile') ORDER BY ordinal DESC LIMIT 1`, threadID)
 }
 
 type PromoteResult struct {
@@ -475,6 +519,16 @@ type PromoteResult struct {
 }
 
 func cancelQueuedClean(tx *sql.Tx, r domain.Run) (domain.Run, error) {
+	now := time.Now().UTC()
+	if r.CreatedAt.IsZero() {
+		r.CreatedAt = now
+	}
+	if r.StartedAt.IsZero() {
+		r.StartedAt = now
+	}
+	if r.FinishedAt.IsZero() {
+		r.FinishedAt = now
+	}
 	r.State = domain.Cancelled
 	if err := saveRun(tx, r); err != nil {
 		return r, err
@@ -571,7 +625,7 @@ func (c *Command) PromoteToFront(queuedRunID, interruptRunID string) (PromoteRes
 	}
 	res := PromoteResult{Mode: "front", Run: q, Text: q.Input}
 	if interruptRunID != "" {
-		active, err := one[domain.Run](c.tx, `SELECT data FROM runs WHERE id=? AND thread_id=? AND state IN ('dispatching','running')`, interruptRunID, q.ThreadID)
+		active, err := one[domain.Run](c.tx, `SELECT data FROM runs WHERE id=? AND thread_id=? AND state IN ('dispatching','running','cancelling','needs_reconcile')`, interruptRunID, q.ThreadID)
 		if err == nil {
 			if _, err := c.Cancel(active.ID); err != nil {
 				return PromoteResult{}, err
@@ -612,6 +666,12 @@ func (c *Command) Cancel(runID string) (domain.Run, error) {
 		}
 		_, err = event(c.tx, "RunCancelling", "host", r.ThreadID, r.ID, r.Epoch)
 		return r, err
+	case domain.NeedsReconcile:
+		r.State = domain.Cancelled
+		if r.Detail == "" {
+			r.Detail = "Cancelled by user."
+		}
+		return r, finish(c.tx, r, "host", nil, Followup{})
 	case domain.Cancelling, domain.Cancelled, domain.Interrupted:
 		return r, nil
 	default:
@@ -694,9 +754,17 @@ func finish(tx *sql.Tx, r domain.Run, source string, artifact *domain.Artifact, 
 		}
 	}
 	// Freeze settled run entries into a zstd-compressed warm chunk and mark the thread warm.
+	// Never allow non-critical chunk packing errors to roll back lease release or run settlement.
 	if r.State != domain.NeedsReconcile {
-		if _, _, _, err := packRunIntoChunkTx(tx, r.ThreadID, r.ID); err != nil {
+		packErr, txErr := runSavepoint(tx, "pack_run", func() error {
+			_, _, _, err := packRunIntoChunkTx(tx, r.ThreadID, r.ID)
 			return err
+		})
+		if txErr != nil {
+			return txErr
+		}
+		if packErr != nil {
+			slog.Warn("pack run into warm chunk failed; keeping hot timeline entries", "run", r.ID, "thread", r.ThreadID, "error", packErr)
 		}
 		if t, terr := one[domain.Thread](tx, "SELECT data FROM threads WHERE id=?", r.ThreadID); terr == nil {
 			t.LastActiveAt = r.FinishedAt
@@ -713,6 +781,20 @@ func finish(tx *sql.Tx, r domain.Run, source string, artifact *domain.Artifact, 
 		}
 	}
 	return advanceTask(tx, r, follow)
+}
+
+func runSavepoint(tx *sql.Tx, name string, run func() error) (runErr, txErr error) {
+	if _, err := tx.Exec("SAVEPOINT " + name); err != nil {
+		return nil, err
+	}
+	runErr = run()
+	if runErr != nil {
+		if _, err := tx.Exec("ROLLBACK TO " + name); err != nil {
+			return runErr, err
+		}
+	}
+	_, txErr = tx.Exec("RELEASE " + name)
+	return runErr, txErr
 }
 
 func markRuntimeSessionSynced(tx *sql.Tx, threadID string, seq int64) error {
@@ -808,11 +890,24 @@ func (s *Store) Recover(ctx context.Context) error {
 		for _, r := range runs {
 			r.State = domain.Interrupted
 			r.Detail = "Stopped when the application closed."
-			if err := finish(tx, r, "host", nil, Followup{}); err != nil {
-				return err
+			finishErr, txErr := runSavepoint(tx, "recover_run", func() error {
+				return finish(tx, r, "host", nil, Followup{})
+			})
+			if txErr != nil {
+				return txErr
+			}
+			if finishErr != nil {
+				slog.Warn("run recovery fell back to lease cleanup", "run", r.ID, "error", finishErr)
+				if err := interruptRunTx(tx, r); err != nil {
+					return err
+				}
+				if err := settleOutboxTx(tx, r.ID); err != nil {
+					return err
+				}
 			}
 		}
-		return nil
+		_, err = tx.Exec("DELETE FROM leases WHERE run_id IN (SELECT id FROM runs WHERE state IN ('completed','failed','interrupted','cancelled'))")
+		return err
 	})
 }
 
@@ -853,9 +948,64 @@ func invalidateApprovals(tx *sql.Tx, r domain.Run) error {
 }
 
 func (s *Store) Approval(id string) (domain.Approval, error) {
-	return one[domain.Approval](s.db, "SELECT data FROM approvals WHERE id=?", id)
+	return one[domain.Approval](s.rdb, "SELECT data FROM approvals WHERE id=?", id)
 }
 
+// ForceAbortRun guarantees that a terminated worker never leaves an orphaned thread lease
+// or stuck active run state if normal Finish fails repeatedly or recovers from a panic.
+func (s *Store) ForceAbortRun(ctx context.Context, runID, threadID, detail string) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		r, err := one[domain.Run](tx, "SELECT data FROM runs WHERE id=?", runID)
+		if err != nil && !errors.Is(err, domain.ErrNotFound) {
+			return err
+		}
+		if err == nil {
+			if threadID != "" && r.ThreadID != threadID {
+				return domain.ErrConflict
+			}
+			switch r.State {
+			case domain.Queued:
+				return domain.ErrConflict
+			case domain.Dispatching, domain.Running, domain.Cancelling, domain.NeedsReconcile:
+				if detail != "" {
+					r.Detail = limited(detail, false)
+				}
+				if err := interruptRunTx(tx, r); err != nil {
+					return err
+				}
+			}
+		}
+		return settleOutboxTx(tx, runID)
+	})
+}
+
+func interruptRunTx(tx *sql.Tx, r domain.Run) error {
+	r.State = domain.Interrupted
+	if r.FinishedAt.IsZero() {
+		r.FinishedAt = time.Now().UTC()
+	}
+	if err := saveRun(tx, r); err != nil {
+		return err
+	}
+	_ = invalidateApprovals(tx, r)
+	_ = settleSteer(tx, r)
+	_ = settleInFlightEntries(tx, r)
+	_ = advanceTask(tx, r, Followup{})
+	if seq, err := event(tx, "RunFinished", "host", r.ThreadID, r.ID, r.Epoch); err == nil {
+		_ = saveEntry(tx, r.ThreadID, domain.Entry{
+			Seq: seq, ID: r.ID + "/result", RunID: r.ID, Kind: "result", Text: r.Detail, Status: string(r.State),
+		})
+	}
+	return nil
+}
+
+func settleOutboxTx(tx *sql.Tx, runID string) error {
+	if _, err := tx.Exec("DELETE FROM leases WHERE run_id=?", runID); err != nil {
+		return err
+	}
+	_, err := tx.Exec("UPDATE outbox SET state='settled' WHERE run_id=? AND state<>'settled'", runID)
+	return err
+}
 func (c *Command) Decide(id, digest, decision string) (domain.Approval, error) {
 	a, err := one[domain.Approval](c.tx, "SELECT data FROM approvals WHERE id=?", id)
 	if err != nil {

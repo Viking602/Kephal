@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,33 +23,34 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"kephal/internal/domain"
+	"kephal/internal/platform"
 	"kephal/internal/terminal"
 )
 
 // AgentTab describes one persistent CLI terminal pane/tab mapped to an agent or shell
 // (hosted by built-in terminal PTY, Tern daemon, or an external terminal program).
 type AgentTab struct {
-	SessionID   int64  `json:"session_id"`
-	SessionName string `json:"session_name"`
-	TabID       int64  `json:"tab_id"`
-	TabNumber   int    `json:"tab_number"`
-	TabName     string `json:"tab_name"`
-	BlockID     string `json:"block_id"`
-	Title       string `json:"title"`
-	AgentKind   string `json:"agent_kind"`            // "claude", "codex", "agy", "shell"
-	HostKind    string `json:"host_kind,omitempty"`   // "builtin", "tern", "external"
-	HostID      string `json:"host_id,omitempty"`     // "builtin", "tern", "wt", "wezterm", "custom", ...
-	HostLabel   string `json:"host_label,omitempty"`  // Human-readable terminal host name
-	ShellLabel  string `json:"shell_label,omitempty"` // Human-readable shell label
-	PID         int    `json:"pid,omitempty"`
-	Cwd         string `json:"cwd"`
-	Program     string `json:"program"`
-	Command     string `json:"command"`
-	Cols        int    `json:"cols"`
-	Rows        int    `json:"rows"`
-	Live        bool   `json:"live"`
-	Shown       bool   `json:"shown"`
-	Focused     bool   `json:"focused"`
+	SessionID     int64                   `json:"session_id"`
+	SessionName   string                  `json:"session_name"`
+	TabID         int64                   `json:"tab_id"`
+	TabNumber     int                     `json:"tab_number"`
+	TabName       string                  `json:"tab_name"`
+	BlockID       string                  `json:"block_id"`
+	Title         string                  `json:"title"`
+	AgentKind     string                  `json:"agent_kind"`            // "claude", "codex", "agy", "shell"
+	HostKind      string                  `json:"host_kind,omitempty"`   // "builtin", "tern", "external"
+	HostID        string                  `json:"host_id,omitempty"`     // "builtin", "tern", "wt", "wezterm", "custom", ...
+	HostLabel     string                  `json:"host_label,omitempty"`  // Human-readable terminal host name
+	ShellLabel    string                  `json:"shell_label,omitempty"` // Human-readable shell label
+	PID           int                     `json:"pid,omitempty"`
+	Cwd           string                  `json:"cwd"`
+	Program       string                  `json:"program"`
+	Command       string                  `json:"command"`
+	Cols          int                     `json:"cols"`
+	Rows          int                     `json:"rows"`
+	Live          bool                    `json:"live"`
+	Shown         bool                    `json:"shown"`
+	Focused       bool                    `json:"focused"`
 	Exited        *int                    `json:"exited,omitempty"`
 	ProgramStatus *terminal.ProgramStatus `json:"program_status,omitempty"`
 	PortalURL     string                  `json:"portal_url"`
@@ -117,7 +119,8 @@ type Manager struct {
 	portalToken      string
 	portalAddr       string
 	portalSrv        *http.Server
-	webCmd           *exec.Cmd
+	webProcess       *platform.Process
+	starting         *ternStart
 	webGPUURL        string
 	webDiag          string
 	versionCache     string
@@ -131,6 +134,12 @@ type Manager struct {
 
 	dagMu    sync.RWMutex
 	dagState json.RawMessage
+}
+
+type ternStart struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	err    error
 }
 
 func NewManager(dataDir string) *Manager {
@@ -148,8 +157,12 @@ func NewManager(dataDir string) *Manager {
 // SetConfig updates the active CLI terminal & shell preferences used when resolving Tern & shell commands.
 func (m *Manager) SetConfig(cfg domain.CLITerminalConfig) {
 	m.mu.Lock()
-	m.cliConfig = domain.NormalizeCLITerminalConfig(cfg)
-	m.versionCache = ""
+	next := domain.NormalizeCLITerminalConfig(cfg)
+	if m.cliConfig.TernPath != next.TernPath {
+		m.daemonReady = false
+		m.versionCache = ""
+	}
+	m.cliConfig = next
 	m.mu.Unlock()
 }
 
@@ -201,6 +214,7 @@ func (m *Manager) SetIsolatedEnv(configDir, daemonSocket string) {
 	defer m.mu.Unlock()
 	m.configDir = configDir
 	m.daemonSocket = daemonSocket
+	m.daemonReady = false
 }
 
 func randomHex(nBytes int) string {
@@ -369,6 +383,8 @@ func (m *Manager) runTernWithConfigDirAndEnv(ctx context.Context, overrideConfig
 	cmdCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, bin, args...)
+	platform.Hide(cmd)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = mergeProcessEnvOverrides(m.commandEnvWithConfigDir(overrideConfigDir), extraEnv)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -386,75 +402,89 @@ func (m *Manager) runTernWithConfigDirAndEnv(ctx context.Context, overrideConfig
 	return stdout.Bytes(), nil
 }
 
-// EnsurePortal starts only the lightweight local 127.0.0.1 HTTP portal used by DAG view
-// without invoking the external `tern` binary or daemon (for non-Tern CLI terminal hosts).
-func (m *Manager) EnsurePortal() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return errors.New("tern manager is closed")
-	}
-	return m.ensurePortalLocked()
-}
-
-// EnsureStarted starts the local HTTP portal, ensures `tern daemon --login` is running,
-// and starts `tern web serve` on 127.0.0.1 if not already active.
+// EnsureStarted brings up the portal and ensures the persistent Tern daemon is reachable.
 func (m *Manager) EnsureStarted(ctx context.Context) error {
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return errors.New("tern manager is closed")
-	}
-	if err := m.ensurePortalLocked(); err != nil {
-		m.mu.Unlock()
+	if err := m.EnsurePortal(); err != nil {
 		return err
 	}
-	m.mu.Unlock()
-
-	bin, err := m.resolveBinary()
-	if err != nil {
-		return nil // Portal still runs for DAG view even if tern isn't installed
-	}
-
-	// Ensure persistent background session daemon is running (cached once verified alive
-	// so rapid CLI status polls / mode switches never spawn redundant `tern daemon --login`).
 	m.mu.Lock()
-	needDaemon := !m.daemonReady
-	m.mu.Unlock()
-	if needDaemon {
-		// IMPORTANT: Keep Stdin/Stdout/Stderr nil (/dev/null) so the backgrounded daemon
-		// never holds open pipes belonging to Go's os/exec or `go test`.
-		daemonCmd := exec.Command(bin, "daemon", "--login")
-		daemonCmd.Env = m.commandEnv()
-		if daemonCmd.Run() == nil {
-			m.mu.Lock()
-			m.daemonReady = true
-			m.mu.Unlock()
+	if m.closed {
+		m.mu.Unlock()
+		return errors.New("tern manager is closed")
+	}
+	if pending := m.starting; pending != nil {
+		m.mu.Unlock()
+		select {
+		case <-pending.done:
+			return pending.err
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-
-	m.mu.Lock()
-	if m.versionCache == "" {
+	if m.daemonReady && m.webProcess != nil && m.versionCache != "" {
 		m.mu.Unlock()
-		if out, verr := m.runTern(ctx, "--version"); verr == nil {
+		return nil
+	}
+	startCtx, cancel := context.WithCancel(ctx)
+	pending := &ternStart{done: make(chan struct{}), cancel: cancel}
+	m.starting = pending
+	m.mu.Unlock()
+	defer cancel()
+
+	err := m.startTern(startCtx)
+	m.mu.Lock()
+	pending.err = err
+	m.starting = nil
+	close(pending.done)
+	m.mu.Unlock()
+	return err
+}
+
+func (m *Manager) startTern(ctx context.Context) error {
+	bin, err := m.resolveBinary()
+	if err != nil {
+		return nil // The DAG portal also works without Tern.
+	}
+	m.mu.Lock()
+	needDaemon := !m.daemonReady
+	socket := m.daemonSocket
+	needVersion := m.versionCache == ""
+	needWeb := m.webProcess == nil
+	m.mu.Unlock()
+	if needDaemon {
+		// The launcher can detach a daemon, so use the null device for its
+		// streams. Wait only for the short-lived login command.
+		bootCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		args := []string{"daemon", "--login"}
+		if socket != "" {
+			args = append(args, "--socket", socket)
+		}
+		cmd := exec.CommandContext(bootCtx, bin, args...)
+		cmd.Env = m.commandEnv()
+		platform.Hide(cmd)
+		err := cmd.Run()
+		cancel()
+		if err != nil {
+			return fmt.Errorf("start tern daemon: %w", err)
+		}
+		m.mu.Lock()
+		m.daemonReady = true
+		m.mu.Unlock()
+	}
+	if needVersion {
+		if out, err := m.runTern(ctx, "--version"); err == nil {
 			m.mu.Lock()
 			m.versionCache = strings.TrimSpace(string(out))
 			m.mu.Unlock()
 		}
-	} else {
-		m.mu.Unlock()
 	}
-
-	m.mu.Lock()
-	needWeb := m.webCmd == nil || (m.webCmd.ProcessState != nil && m.webCmd.ProcessState.Exited())
-	m.mu.Unlock()
-	if needWeb {
-		m.startWebServe(bin)
+	if needWeb && ctx.Err() == nil {
+		m.startWebServe(ctx, bin)
 	}
-	return nil
+	return ctx.Err()
 }
 
-func (m *Manager) startWebServe(bin string) {
+func (m *Manager) startWebServe(ctx context.Context, bin string) {
 	ternDir := filepath.Join(m.dataDir, "tern")
 	if err := os.MkdirAll(ternDir, 0o700); err != nil {
 		return
@@ -468,84 +498,93 @@ func (m *Manager) startWebServe(bin string) {
 
 	cmd := exec.Command(bin, "web", "serve", "--listen", "127.0.0.1:0", "--token", tokFile)
 	cmd.Env = m.commandEnv()
-	stdout, err := cmd.StdoutPipe()
+	stdout, childOut, err := platform.OpenChildOutputPipe()
 	if err != nil {
 		return
 	}
+	cmd.Stdout = childOut
 	errFile := filepath.Join(ternDir, "web-serve.err")
 	ef, _ := os.OpenFile(errFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if ef != nil {
 		cmd.Stderr = ef
 	}
-	if err := cmd.Start(); err != nil {
-		if ef != nil {
-			_ = ef.Close()
-		}
+	proc, err := platform.Start(cmd)
+	_ = childOut.Close()
+	if ef != nil {
+		_ = ef.Close()
+	}
+	if err != nil {
+		_ = stdout.Close()
 		m.mu.Lock()
 		m.webDiag = err.Error()
 		m.mu.Unlock()
 		return
 	}
-	if ef != nil {
-		_ = ef.Close()
-	}
+
+	exited := make(chan struct{})
+	go func() {
+		_ = proc.Wait()
+		close(exited)
+		_ = stdout.Close()
+		m.mu.Lock()
+		if m.webProcess == proc {
+			m.webProcess = nil
+			m.webGPUURL = ""
+		}
+		m.mu.Unlock()
+	}()
 
 	lineCh := make(chan string, 1)
 	go func() {
 		sc := bufio.NewScanner(stdout)
 		if sc.Scan() {
 			lineCh <- strings.TrimSpace(sc.Text())
+		} else {
+			lineCh <- ""
 		}
-		_ = stdout.Close()
-		close(lineCh)
+		_, _ = io.Copy(io.Discard, stdout)
 	}()
 
-	readErrDiag := func() string {
-		b, _ := os.ReadFile(errFile)
-		return strings.TrimSpace(string(b))
-	}
-
+	ready, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer stop()
+	var line string
 	select {
-	case line := <-lineCh:
-		var started struct {
-			Listening string `json:"listening"`
-			URL       string `json:"url"`
+	case line = <-lineCh:
+	case <-exited:
+	case <-ready.Done():
+	}
+	var announced struct {
+		URL string `json:"url"`
+	}
+	if line != "" && json.Unmarshal([]byte(line), &announced) == nil && announced.URL != "" {
+		m.mu.Lock()
+		select {
+		case <-exited:
+			m.mu.Unlock()
+			return
+		default:
 		}
-		if line != "" && json.Unmarshal([]byte(line), &started) == nil && started.URL != "" {
-			u := rewriteLocalhostURL(started.URL)
-			m.mu.Lock()
-			if m.closed {
-				m.mu.Unlock()
-				_ = cmd.Process.Kill()
-				return
-			}
-			m.webCmd = cmd
-			m.webGPUURL = u
+		if !m.closed && ctx.Err() == nil {
+			m.webProcess = proc
+			m.webGPUURL = rewriteLocalhostURL(announced.URL)
 			m.webDiag = ""
 			m.mu.Unlock()
-			go func() {
-				_ = cmd.Wait()
-				m.mu.Lock()
-				if m.webCmd == cmd {
-					m.webCmd = nil
-					m.webGPUURL = ""
-				}
-				m.mu.Unlock()
-			}()
 			return
 		}
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		m.mu.Lock()
-		m.webDiag = readErrDiag()
-		m.mu.Unlock()
-	case <-time.After(1500 * time.Millisecond):
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		m.mu.Lock()
-		m.webDiag = readErrDiag()
 		m.mu.Unlock()
 	}
+	proc.Stop()
+	diag := "tern web serve did not announce a listening URL"
+	if f, err := os.Open(errFile); err == nil {
+		raw, _ := io.ReadAll(io.LimitReader(f, 64<<10))
+		_ = f.Close()
+		if detail := strings.TrimSpace(string(raw)); detail != "" {
+			diag = detail
+		}
+	}
+	m.mu.Lock()
+	m.webDiag = diag
+	m.mu.Unlock()
 }
 
 func rewriteLocalhostURL(raw string) string {
@@ -1260,16 +1299,23 @@ func (m *Manager) Close() {
 	m.closed = true
 	srv := m.portalSrv
 	m.portalSrv = nil
-	webCmd := m.webCmd
-	m.webCmd = nil
+	m.portalAddr = ""
+	webProcess := m.webProcess
+	m.webProcess = nil
+	starting := m.starting
 	m.mu.Unlock()
 
+	if starting != nil {
+		starting.cancel()
+	}
+	if webProcess != nil {
+		webProcess.Stop()
+	}
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 		cancel()
-	}
-	if webCmd != nil && webCmd.Process != nil {
-		_ = webCmd.Process.Kill()
 	}
 }

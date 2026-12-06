@@ -461,15 +461,35 @@ func (s *desktop) ensureInstallPoll() {
 		})
 		ticker := time.NewTicker(450 * time.Millisecond)
 		defer ticker.Stop()
+		pollFailures := 0
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
 			case <-ticker.C:
 				var status app.InstallStatusResponse
-				err := s.client.Call(s.ctx, "runtime.install.status", "", nil, &status)
+				ctx, cancel := context.WithTimeout(s.ctx, 4*time.Second)
+				err := s.client.Call(ctx, "runtime.install.status", "", nil, &status)
+				cancel()
 				if err != nil {
+					pollFailures++
+					if pollFailures < 3 {
+						ticker.Reset(time.Second)
+						continue
+					}
+					s.post(func() {
+						for rt, job := range s.installJobs {
+							if job.State == app.InstallRunning && !s.installStartPending[rt] {
+								delete(s.installJobs, rt)
+							}
+						}
+						s.pushErrorToast(err.Error())
+					})
 					return
+				}
+				if pollFailures != 0 {
+					pollFailures = 0
+					ticker.Reset(450 * time.Millisecond)
 				}
 				running := false
 				for _, j := range status.Jobs {
@@ -665,14 +685,35 @@ func (s *desktop) ensureAuthPoll() {
 		})
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
+		pollFailures := 0
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
 			case <-ticker.C:
 				var status app.AuthStatusResponse
-				if s.client.Call(s.ctx, "runtime.auth.status", "", nil, &status) != nil {
+				ctx, cancel := context.WithTimeout(s.ctx, 4*time.Second)
+				err := s.client.Call(ctx, "runtime.auth.status", "", nil, &status)
+				cancel()
+				if err != nil {
+					pollFailures++
+					if pollFailures < 3 {
+						ticker.Reset(time.Second)
+						continue
+					}
+					s.post(func() {
+						for rt, job := range s.authJobs {
+							if job.State == app.AuthRunning && !s.authStartPending[rt] {
+								delete(s.authJobs, rt)
+							}
+						}
+						s.pushErrorToast(err.Error())
+					})
 					return
+				}
+				if pollFailures != 0 {
+					pollFailures = 0
+					ticker.Reset(500 * time.Millisecond)
 				}
 				running := false
 				for _, j := range status.Jobs {
@@ -922,6 +963,9 @@ func (s *desktop) settingsDirty() bool {
 }
 
 func (s *desktop) saveRuntimeSettings() {
+	if s.settingsSaving {
+		return
+	}
 	clean, err := s.draftSettingsForSave()
 	if err != nil {
 		s.settingsErr = ""
@@ -1072,7 +1116,7 @@ func (s *desktop) hydrateModelCatalogNow() {
 				for k, v := range cached {
 					s.applyRuntimeProbe(k, v)
 				}
-				s.runtimeCmdProbeGen++
+				s.invalidateComposerCommands()
 			})
 		}
 	}()
@@ -1149,11 +1193,12 @@ func (s *desktop) testProviderConnectionRPC(prov domain.CustomModelProvider, for
 	} else {
 		s.mp.testResult = nil
 	}
+	endpoint := fetchProviderModelsParams(prov)
 	req := app.TestProviderConnectionParams{
-		API:     prov.API,
-		BaseURL: prov.BaseURL,
-		APIKey:  prov.APIKey,
-		Headers: prov.Headers,
+		API:     endpoint.API,
+		BaseURL: endpoint.BaseURL,
+		APIKey:  endpoint.APIKey,
+		Headers: endpoint.Headers,
 	}
 	go func() {
 		var res app.TestProviderConnectionResult
@@ -1162,6 +1207,24 @@ func (s *desktop) testProviderConnectionRPC(prov domain.CustomModelProvider, for
 		cancel()
 		s.post(func() {
 			s.mp.testing = false
+			var current domain.CustomModelProvider
+			if forWizard {
+				if !s.mp.wizardOpen {
+					return
+				}
+				current = s.mp.wizDraft
+			} else {
+				idx := slices.IndexFunc(s.settingsDraft.ModelProviders, func(p domain.CustomModelProvider) bool {
+					return p.ID == prov.ID && p.ID == s.mp.selectedID
+				})
+				if idx < 0 {
+					return
+				}
+				current = s.settingsDraft.ModelProviders[idx]
+			}
+			if !reflect.DeepEqual(endpoint, fetchProviderModelsParams(current)) {
+				return
+			}
 			if err != nil {
 				res = app.TestProviderConnectionResult{OK: false, Error: err.Error()}
 			}
@@ -1296,8 +1359,12 @@ func (s *desktop) syncMagpieProviderModels(idx int) {
 }
 
 func (s *desktop) saveTitleGeneratorSettings(cfg domain.TitleGeneratorConfig) {
+	if s.settingsSaving {
+		return
+	}
 	s.ensureSettingsInit()
 	cleanCfg := domain.NormalizeTitleGeneratorConfig(cfg)
+	prevRuntime, prevDraft := s.runtimeSettings.TitleGenerator, s.settingsDraft.TitleGenerator
 	s.runtimeSettings.TitleGenerator = cleanCfg
 	s.settingsDraft.TitleGenerator = cleanCfg
 	toastMsg := "Title generator settings saved"
@@ -1309,9 +1376,13 @@ func (s *desktop) saveTitleGeneratorSettings(cfg domain.TitleGeneratorConfig) {
 		return
 	}
 	next := s.runtimeSettings.Clone()
+	s.settingsSaving = true
 	var state app.SettingsState
 	s.callQuiet("settings.save", next, &state, func(err error) {
+		s.settingsSaving = false
 		if err != nil {
+			s.runtimeSettings.TitleGenerator = prevRuntime
+			s.settingsDraft.TitleGenerator = prevDraft
 			s.pushErrorToast(err.Error())
 			return
 		}
@@ -1489,7 +1560,7 @@ func (s *desktop) probeRuntimesWithQueue(runtimeIDs []string, force, manualQuota
 							s.applyRuntimeProbe(k, v)
 						}
 					}
-					s.runtimeCmdProbeGen++
+					s.invalidateComposerCommands()
 				})
 			}
 		}()
@@ -1551,7 +1622,7 @@ func (s *desktop) probeRuntimesWithQueue(runtimeIDs []string, force, manualQuota
 					for k, v := range data {
 						s.applyRuntimeProbe(k, v)
 					}
-					s.runtimeCmdProbeGen++
+					s.invalidateComposerCommands()
 					// If composer is open and waiting on real models (or holding a stale non-existent LastModel),
 					// hydrate it with the provider's real default model.
 					if info, ok := data[rt]; ok && len(info.Models) > 0 {

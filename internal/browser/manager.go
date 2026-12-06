@@ -5,17 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"kephal/internal/browser/policy"
 	cefentry "kephal-browser-engine/entry"
+	"kephal/internal/browser/policy"
 )
 
 // TabRecord is the Daemon's authoritative state for a browser tab owned by a Kephal Thread.
@@ -100,7 +102,7 @@ type Manager struct {
 	installer  *Installer
 
 	mu              sync.RWMutex
-	ensureMu        sync.Mutex
+	ensureSlot      chan struct{}
 	readyWake       chan struct{}
 	allowInProcess  bool
 	inProc          *cefentry.InProcessServer
@@ -128,14 +130,18 @@ type Manager struct {
 	revision            atomic.Uint64
 	faviconSlots        chan struct{}
 
-	stopCh   chan struct{}
-	stopOnce sync.Once
-	onChange func()
+	ctx         context.Context
+	cancel      context.CancelFunc
+	stopOnce    sync.Once
+	persistWake chan struct{}
+	persistDone chan struct{}
+	onChange    func()
 }
 
 // NewManager initializes a daemon-scoped browser Manager storing its profile,
 // installed engine, and state under dataDir.
 func NewManager(dataDir string, onChange func()) *Manager {
+	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
 		dataDir:             dataDir,
 		profileDir:          filepath.Join(dataDir, "browser-profile"),
@@ -155,9 +161,13 @@ func NewManager(dataDir string, onChange func()) *Manager {
 			SiteZoom:    make(map[string]float64),
 			Permissions: make(map[string]bool),
 		},
-		stopCh:    make(chan struct{}),
-		readyWake: make(chan struct{}, 1),
-		onChange:  onChange,
+		ctx:         ctx,
+		cancel:      cancel,
+		ensureSlot:  make(chan struct{}, 1),
+		readyWake:   make(chan struct{}, 1),
+		persistWake: make(chan struct{}, 1),
+		persistDone: make(chan struct{}),
+		onChange:    onChange,
 	}
 	m.nextTabID.Store(1)
 	m.nextReqID.Store(100)
@@ -167,6 +177,7 @@ func NewManager(dataDir string, onChange func()) *Manager {
 	}
 	m.loadPersisted()
 	m.restoreSavedTabs()
+	go m.persistLoop()
 	go m.residencyLoop()
 	return m
 }
@@ -192,21 +203,31 @@ func loadBrowserLanguage(dataDir string) string {
 
 // SyncLanguage applies the persisted workbench language to the embedded browser.
 func (m *Manager) SyncLanguage() error {
+	lang := loadBrowserLanguage(m.dataDir)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.language = loadBrowserLanguage(m.dataDir)
+	m.language = lang
 	if m.conn != nil {
-		return m.conn.Send(HostMsg{Type: "set_language", Language: m.language})
+		return m.conn.Send(HostMsg{Type: "set_language", Language: lang})
 	}
 	return nil
 }
 
-func (m *Manager) attachEngine(sc *SidecarConn) {
+func (m *Manager) attachEngine(ctx context.Context, sc *SidecarConn) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	if m.ctx.Err() != nil {
+		m.mu.Unlock()
+		sc.Close(true)
+		return m.ctx.Err()
+	}
+	// Publish the connection and queue its hello before callbacks can run or
+	// another caller can send to it.
+	m.conn = sc
+	sc.startLoops()
 	// A language change may have landed while the engine was starting.
 	_ = sc.Send(HostMsg{Type: "set_language", Language: m.language})
-	m.conn = sc
+	m.mu.Unlock()
+	return m.waitReady(ctx, sc)
 }
 
 func (m *Manager) shouldUseInProcessEngine() bool {
@@ -226,20 +247,26 @@ func (m *Manager) shouldUseInProcessEngine() bool {
 }
 
 func (m *Manager) Shutdown() {
-	m.stopOnce.Do(func() { close(m.stopCh) })
-	m.installer.Cancel()
-	m.mu.Lock()
-	conn := m.conn
-	inProc := m.inProc
-	m.conn = nil
-	m.inProc = nil
-	m.mu.Unlock()
-	if conn != nil {
-		conn.Close(true)
-	}
-	if inProc != nil {
-		inProc.Close()
-	}
+	m.stopOnce.Do(func() {
+		m.mu.Lock()
+		m.cancel()
+		conn, inProc := m.conn, m.inProc
+		m.conn, m.inProc = nil, nil
+		m.mu.Unlock()
+		m.installer.Cancel()
+		if conn != nil {
+			conn.Close(true)
+		}
+		if inProc != nil {
+			inProc.Close()
+		}
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-m.persistDone:
+		case <-timer.C:
+		}
+	})
 }
 
 func (m *Manager) notify() {
@@ -255,13 +282,9 @@ func (m *Manager) Revision() uint64 { return m.revision.Load() }
 
 // ConnectInfo returns current engine availability and the AF_UNIX data-plane socket path.
 func (m *Manager) ConnectInfo() ConnectInfo {
+	install := m.installer.State()
 	m.mu.RLock()
 	st := m.status
-	if st == EngineNotInstalled {
-		if _, err := ResolveInstalledEngine(m.dataDir); err == nil {
-			st = EngineInstalled
-		}
-	}
 	info := ConnectInfo{
 		Status:        st,
 		SocketPath:    m.sockPath,
@@ -270,7 +293,7 @@ func (m *Manager) ConnectInfo() ConnectInfo {
 		ShmFrames:     m.shmFrames,
 		CEF:           m.cef,
 		Hung:          m.hung,
-		Install:       m.installer.State(),
+		Install:       install,
 	}
 	if st != EngineReady && (info.Install.Status == EngineDownloading || info.Install.Status == EngineVerifying) {
 		info.Status = info.Install.Status
@@ -279,6 +302,11 @@ func (m *Manager) ConnectInfo() ConnectInfo {
 		info.Install.Error = m.lastErr
 	}
 	m.mu.RUnlock()
+	if info.Status == EngineNotInstalled {
+		if _, err := ResolveInstalledEngine(m.dataDir); err == nil {
+			info.Status = EngineInstalled
+		}
+	}
 	return info
 }
 
@@ -286,7 +314,7 @@ func (m *Manager) ConnectInfo() ConnectInfo {
 func (m *Manager) StartInstall(ctx context.Context, sourceOverride string) InstallState {
 	return m.installer.StartDownload(ctx, sourceOverride, func(eng *InstalledEngine, err error) {
 		m.mu.Lock()
-		if m.status != EngineReady {
+		if m.status != EngineReady && m.status != EngineConnecting {
 			if err != nil {
 				m.status = EngineFailed
 				m.lastErr = err.Error()
@@ -301,9 +329,12 @@ func (m *Manager) StartInstall(ctx context.Context, sourceOverride string) Insta
 }
 
 // EnsureEngine ensures the CEF sidecar is running and attached on the control socket.
-// Serialized by ensureMu so concurrent prewarm / open / agent calls never double-spawn
+// Serialized so concurrent prewarm / open / agent calls never double-spawn
 // competing sidecars against the same AF_UNIX socket and Chromium profile directory.
 func (m *Manager) EnsureEngine(ctx context.Context) error {
+	if err := m.ctx.Err(); err != nil {
+		return err
+	}
 	m.mu.RLock()
 	if m.conn != nil && m.status == EngineReady {
 		m.mu.RUnlock()
@@ -311,8 +342,21 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 	}
 	m.mu.RUnlock()
 
-	m.ensureMu.Lock()
-	defer m.ensureMu.Unlock()
+	select {
+	case m.ensureSlot <- struct{}{}:
+		defer func() { <-m.ensureSlot }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-m.ctx.Done():
+		return m.ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(m.ctx, cancel)
+	defer stop()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	m.mu.Lock()
 	if m.conn != nil && m.status == EngineReady {
@@ -330,6 +374,17 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 	profileDir := m.profileDir
 	language := m.language
 	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		aborted := m.conn == nil && m.status == EngineConnecting
+		if aborted {
+			m.status = EngineNotInstalled
+		}
+		m.mu.Unlock()
+		if aborted {
+			m.notify()
+		}
+	}()
 
 	cb := SidecarCallbacks{
 		OnReady:       m.onEngineReady,
@@ -346,10 +401,12 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 	// Reconnect to our own active in-process server (or an external sidecar
 	// within its 15s reconnect grace when running out-of-process).
 	if !useInProc || hasInProc {
-		if sc, err := DialSidecar(ctx, sockPath, "control", cb); err == nil {
-			m.attachEngine(sc)
-			return m.waitReady(ctx, sc)
+		if sc, err := dialSidecar(ctx, sockPath, "control", cb); err == nil {
+			return m.attachEngine(ctx, sc)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	eng, err := ResolveInstalledEngine(m.dataDir)
@@ -370,9 +427,14 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 		})
 		if serr == nil {
 			m.mu.Lock()
+			if m.ctx.Err() != nil {
+				m.mu.Unlock()
+				srv.Close()
+				return m.ctx.Err()
+			}
 			m.inProc = srv
 			m.mu.Unlock()
-			sc, derr := DialSidecar(ctx, sockPath, "control", cb)
+			sc, derr := dialSidecar(ctx, sockPath, "control", cb)
 			if derr != nil {
 				m.mu.Lock()
 				m.status = EngineFailed
@@ -380,14 +442,13 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 				m.mu.Unlock()
 				return fmt.Errorf("connect in-process browser engine: %w", derr)
 			}
-			m.attachEngine(sc)
-			return m.waitReady(ctx, sc)
+			return m.attachEngine(ctx, sc)
 		}
 		// If in-process CEF failed to start (e.g., already shut down), fall back to out-of-process sidecar.
 	}
 
 	extraEnv := append(eng.ExtraEnv, "KEPHAL_BROWSER_LANGUAGE="+language)
-	sc, err := SpawnAndAttachSidecarWithArgs(ctx, eng.BinaryPath, eng.ExtraArgs, extraEnv, sockPath, profileDir, cb)
+	sc, err := spawnSidecar(ctx, eng.BinaryPath, eng.ExtraArgs, extraEnv, sockPath, profileDir, cb)
 	if err != nil {
 		m.mu.Lock()
 		m.status = EngineFailed
@@ -395,8 +456,7 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 		m.mu.Unlock()
 		return err
 	}
-	m.attachEngine(sc)
-	return m.waitReady(ctx, sc)
+	return m.attachEngine(ctx, sc)
 }
 
 func (m *Manager) waitReady(ctx context.Context, sc *SidecarConn) error {
@@ -414,7 +474,12 @@ func (m *Manager) waitReady(ctx context.Context, sc *SidecarConn) error {
 		case <-sc.Done():
 			return errors.New("browser engine disconnected before ready")
 		case <-deadline.C:
-			return errors.New("browser engine timed out waiting for ready")
+			err := errors.New("browser engine timed out waiting for ready")
+			sc.handleDisconnect(err)
+			if sc.proc != nil {
+				sc.proc.Stop()
+			}
+			return err
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -423,6 +488,10 @@ func (m *Manager) waitReady(ctx context.Context, sc *SidecarConn) error {
 
 func (m *Manager) onEngineReady(msg EngineMsg) {
 	m.mu.Lock()
+	if m.conn == nil {
+		m.mu.Unlock()
+		return
+	}
 	m.status = EngineReady
 	m.chromiumMajor = msg.ChromiumMajor
 	m.enginePID = msg.PID
@@ -456,11 +525,7 @@ func (m *Manager) onEngineDisconnect(err error) {
 		tab.FilePicker = nil
 		tab.Snapshot.Loading, tab.Snapshot.Fullscreen = false, false
 	}
-	if _, ierr := ResolveInstalledEngine(m.dataDir); ierr == nil {
-		m.status = EngineInstalled
-	} else {
-		m.status = EngineNotInstalled
-	}
+	m.status = EngineNotInstalled
 	// Fail all in-flight CDP waiters cleanly.
 	for id, w := range m.cdpWaiters {
 		w.ch <- cdpReply{ok: false, result: json.RawMessage(`{"message":"browser engine disconnected"}`)}
@@ -807,17 +872,6 @@ func (m *Manager) OpenTab(ctx context.Context, opts OpenTabOptions) (*TabRecord,
 		RevealedAt: now,
 	}
 
-	m.mu.Lock()
-	m.tabs[tabID] = rec
-	if opts.ThreadID != "" {
-		m.threadTabs[opts.ThreadID] = append(m.threadTabs[opts.ThreadID], tabID)
-	}
-	if opts.Focused {
-		m.visibleTabs[tabID] = true
-	}
-	conn := m.conn
-	m.mu.Unlock()
-
 	msg := HostMsg{
 		Type:        "open_tab",
 		TabID:       tabID,
@@ -832,23 +886,26 @@ func (m *Manager) OpenTab(ctx context.Context, opts OpenTabOptions) (*TabRecord,
 		Isolated:    opts.Private,
 		KeepAlive:   opts.ThreadID != "",
 	}
-	err := errors.New("browser engine disconnected")
-	if conn != nil {
-		err = conn.Send(msg)
+	m.mu.Lock()
+	if m.conn == nil {
+		m.mu.Unlock()
+		return nil, errSidecarClosed
 	}
-	if err != nil {
-		m.mu.Lock()
-		m.forgetTabLocked(tabID)
+	if err := m.conn.Send(msg); err != nil {
 		m.mu.Unlock()
 		return nil, err
 	}
-	m.mu.Lock()
+	m.tabs[tabID] = rec
+	if opts.ThreadID != "" {
+		m.threadTabs[opts.ThreadID] = append(m.threadTabs[opts.ThreadID], tabID)
+	}
+	if opts.Focused {
+		m.visibleTabs[tabID] = true
+	}
 	m.persistTabsLocked(rec.ThreadID)
+	cp := *rec
 	m.mu.Unlock()
 	m.notify()
-	m.mu.RLock()
-	cp := *rec
-	m.mu.RUnlock()
 	return &cp, nil
 }
 
@@ -890,7 +947,12 @@ func (m *Manager) GetTab(tabID uint64) (*TabRecord, bool) {
 
 func (m *Manager) CloseTab(tabID uint64) error {
 	m.mu.Lock()
-	conn := m.conn
+	if m.conn != nil {
+		if err := m.conn.Send(HostMsg{Type: "close_tab", TabID: tabID}); err != nil && !errors.Is(err, errSidecarClosed) {
+			m.mu.Unlock()
+			return err
+		}
+	}
 	if rec := m.tabs[tabID]; rec != nil {
 		m.rememberClosedTabLocked(rec)
 		if rec.Snapshot.Context.Kind != "private" {
@@ -904,9 +966,6 @@ func (m *Manager) CloseTab(tabID uint64) error {
 		m.persistTabsLocked(rec.ThreadID)
 	}
 	m.mu.Unlock()
-	if conn != nil {
-		_ = conn.Send(HostMsg{Type: "close_tab", TabID: tabID})
-	}
 	m.notify()
 	return nil
 }
@@ -956,7 +1015,14 @@ func (m *Manager) Navigate(ctx context.Context, tabID uint64, rawInput string, a
 		return err
 	}
 	m.mu.Lock()
-	conn := m.conn
+	if m.conn == nil {
+		m.mu.Unlock()
+		return errSidecarClosed
+	}
+	if err := m.conn.Send(HostMsg{Type: "navigate", TabID: tabID, URL: target, AgentDriven: agentDriven}); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	if rec := m.tabs[tabID]; rec != nil {
 		rec.Refusal = ""
 		rec.Snapshot.Loading = !isBlankTabURL(target)
@@ -967,10 +1033,7 @@ func (m *Manager) Navigate(ctx context.Context, tabID uint64, rawInput string, a
 		}
 	}
 	m.mu.Unlock()
-	if conn == nil {
-		return errors.New("browser engine not connected")
-	}
-	return conn.Send(HostMsg{Type: "navigate", TabID: tabID, URL: target, AgentDriven: agentDriven})
+	return nil
 }
 
 func (m *Manager) Action(ctx context.Context, tabID uint64, action string, ignoreCache bool) error {
@@ -994,12 +1057,16 @@ func (m *Manager) Action(ctx context.Context, tabID uint64, action string, ignor
 		return conn.Send(HostMsg{Type: "stop", TabID: tabID})
 	case "focus":
 		m.mu.Lock()
+		if err := conn.Send(HostMsg{Type: "focus_tab", TabID: tabID}); err != nil {
+			m.mu.Unlock()
+			return err
+		}
 		if rec := m.tabs[tabID]; rec != nil {
 			rec.Unseen = false
 			rec.RevealedAt = time.Now()
 		}
 		m.mu.Unlock()
-		return conn.Send(HostMsg{Type: "focus_tab", TabID: tabID})
+		return nil
 	default:
 		return fmt.Errorf("unknown browser action %q", action)
 	}
@@ -1013,6 +1080,12 @@ func (m *Manager) SetVisibleTabs(tabIDs []uint64) error {
 		next[id] = true
 	}
 	m.mu.Lock()
+	if m.conn != nil {
+		if err := m.conn.Send(HostMsg{Type: "set_visible_tabs", TabIDs: tabIDs}); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+	}
 	m.visibleTabs = next
 	for id, rec := range m.tabs {
 		awake := next[id] || m.unthrottled[id] > 0
@@ -1023,11 +1096,7 @@ func (m *Manager) SetVisibleTabs(tabIDs []uint64) error {
 			StepResidency(&rec.Residency, ResidencyEvent{Kind: ResBecameHidden, Now: now})
 		}
 	}
-	conn := m.conn
 	m.mu.Unlock()
-	if conn != nil {
-		return conn.Send(HostMsg{Type: "set_visible_tabs", TabIDs: tabIDs})
-	}
 	return nil
 }
 
@@ -1044,6 +1113,13 @@ func (m *Manager) SetZoom(tabID uint64, dir int) (float64, error) {
 		m.mu.Unlock()
 		return next, nil
 	}
+	if m.conn != nil && rec.Residency.Phase != PhaseHibernated {
+		if err := m.conn.Send(HostMsg{Type: "set_zoom", TabID: tabID, Factor: next}); err != nil {
+			current := rec.Snapshot.Zoom
+			m.mu.Unlock()
+			return current, err
+		}
+	}
 	rec.Snapshot.Zoom = next
 	if origin, ok := policy.DestinationOrigin(rec.Snapshot.URL); ok && rec.Snapshot.Context.Kind != "private" {
 		if next == 1.0 {
@@ -1054,16 +1130,24 @@ func (m *Manager) SetZoom(tabID uint64, dir int) (float64, error) {
 		m.savePersistedLocked()
 	}
 	m.persistTabsLocked(rec.ThreadID)
-	if m.conn != nil {
-		_ = m.conn.Send(HostMsg{Type: "set_zoom", TabID: tabID, Factor: next})
-	}
 	m.mu.Unlock()
 	m.notify()
 	return next, nil
 }
 
 func (m *Manager) Find(tabID uint64, query string, forward, matchCase, findNext bool) error {
+	msg := HostMsg{Type: "find", TabID: tabID, Query: query, Forward: forward, MatchCase: matchCase, FindNext: findNext}
+	if query == "" {
+		msg = HostMsg{Type: "stop_find", TabID: tabID, ClearSelection: true}
+	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.conn == nil {
+		return errSidecarClosed
+	}
+	if err := m.conn.Send(msg); err != nil {
+		return err
+	}
 	if rec := m.tabs[tabID]; rec != nil {
 		rec.FindQuery = query
 		if query == "" {
@@ -1071,36 +1155,25 @@ func (m *Manager) Find(tabID uint64, query string, forward, matchCase, findNext 
 			rec.FindActive = 0
 		}
 	}
-	conn := m.conn
-	m.mu.Unlock()
-	if conn == nil {
-		return errors.New("browser engine not connected")
-	}
-	if query == "" {
-		return conn.Send(HostMsg{Type: "stop_find", TabID: tabID, ClearSelection: true})
-	}
-	return conn.Send(HostMsg{
-		Type:      "find",
-		TabID:     tabID,
-		Query:     query,
-		Forward:   forward,
-		MatchCase: matchCase,
-		FindNext:  findNext,
-	})
+	return nil
 }
 
 func (m *Manager) AnswerDialog(tabID, dialogID uint64, accept bool, text string) error {
 	m.mu.Lock()
+	if m.conn == nil {
+		m.mu.Unlock()
+		return errSidecarClosed
+	}
+	if err := m.conn.Send(HostMsg{Type: "answer_dialog", TabID: tabID, ID: dialogID, Accept: accept, Text: text}); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	if rec := m.tabs[tabID]; rec != nil && rec.PendingDialog != nil && rec.PendingDialog.ID == dialogID {
 		rec.PendingDialog = nil
 	}
-	conn := m.conn
 	m.mu.Unlock()
-	if conn == nil {
-		return errors.New("browser engine not connected")
-	}
 	m.notify()
-	return conn.Send(HostMsg{Type: "answer_dialog", TabID: tabID, ID: dialogID, Accept: accept, Text: text})
+	return nil
 }
 
 func (m *Manager) AnswerPermission(tabID, reqID uint64, allow, dismiss, persist bool) error {
@@ -1180,6 +1253,11 @@ func (m *Manager) callCDP(ctx context.Context, tabID uint64, method string, para
 
 // sendCDP can pin a browser connection for internal work tied to one document.
 func (m *Manager) sendCDP(ctx context.Context, expected *SidecarConn, tabID uint64, method string, params map[string]any) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
 	reqID := m.nextReqID.Add(1)
 	w := &cdpWaiter{ch: make(chan cdpReply, 1)}
 
@@ -1191,6 +1269,11 @@ func (m *Manager) sendCDP(ctx context.Context, expected *SidecarConn, tabID uint
 	}
 	m.cdpWaiters[reqID] = w
 	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.cdpWaiters, reqID)
+		m.mu.Unlock()
+	}()
 
 	if err := conn.Send(HostMsg{
 		Type:      "cdp_call",
@@ -1199,9 +1282,6 @@ func (m *Manager) sendCDP(ctx context.Context, expected *SidecarConn, tabID uint
 		Method:    method,
 		Params:    params,
 	}); err != nil {
-		m.mu.Lock()
-		delete(m.cdpWaiters, reqID)
-		m.mu.Unlock()
 		return nil, err
 	}
 
@@ -1211,10 +1291,9 @@ func (m *Manager) sendCDP(ctx context.Context, expected *SidecarConn, tabID uint
 			return nil, fmt.Errorf("CDP %s failed: %s", method, string(rep.result))
 		}
 		return rep.result, nil
+	case <-conn.Done():
+		return nil, errSidecarClosed
 	case <-ctx.Done():
-		m.mu.Lock()
-		delete(m.cdpWaiters, reqID)
-		m.mu.Unlock()
 		return nil, ctx.Err()
 	}
 }
@@ -1280,7 +1359,7 @@ func (m *Manager) History(query string, limit int) []HistoryEntry {
 	return out
 }
 
-func (m *Manager) wakeIfHibernated(ctx context.Context, tabID uint64, overrideURL string) error {
+func (m *Manager) wakeIfHibernated(ctx context.Context, tabID uint64, overrideURL string) (err error) {
 	m.mu.Lock()
 	rec := m.tabs[tabID]
 	if rec == nil || rec.Residency.Phase != PhaseHibernated {
@@ -1297,13 +1376,17 @@ func (m *Manager) wakeIfHibernated(ctx context.Context, tabID uint64, overrideUR
 	agentDriven := rec.Snapshot.AgentDriven
 	keepAlive := rec.ThreadID != ""
 	m.mu.Unlock()
-
-	if err := m.EnsureEngine(ctx); err != nil {
-		m.mu.Lock()
-		if r := m.tabs[tabID]; r != nil {
-			StepResidency(&r.Residency, ResidencyEvent{Kind: ResWakeFailed, Now: time.Now()})
+	defer func() {
+		if err != nil {
+			m.mu.Lock()
+			if r := m.tabs[tabID]; r == rec {
+				StepResidency(&r.Residency, ResidencyEvent{Kind: ResWakeFailed, Now: time.Now()})
+			}
+			m.mu.Unlock()
+			m.notify()
 		}
-		m.mu.Unlock()
+	}()
+	if err = m.EnsureEngine(ctx); err != nil {
 		return err
 	}
 	m.mu.RLock()
@@ -1333,7 +1416,7 @@ func (m *Manager) residencyLoop() {
 	defer tick.Stop()
 	for {
 		select {
-		case <-m.stopCh:
+		case <-m.ctx.Done():
 			return
 		case now := <-tick.C:
 			m.StepResidencyTick(now)
@@ -1362,18 +1445,18 @@ func (m *Manager) maybeUpdateCEF(now time.Time) {
 			return
 		}
 		select {
-		case <-m.stopCh:
+		case <-m.ctx.Done():
 			return
 		default:
-			m.StartInstall(context.Background(), "")
+			m.StartInstall(m.ctx, "")
 		}
 	}()
 }
 
 // StepResidencyTick reclaims memory from idle tabs without a session owner.
 func (m *Manager) StepResidencyTick(now time.Time) {
-	var toSend []HostMsg
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	conn := m.conn
 	if conn != nil && m.status == EngineReady {
 		for id, rec := range m.tabs {
@@ -1398,21 +1481,15 @@ func (m *Manager) StepResidencyTick(now time.Time) {
 				BlankOrEmpty: rec.Snapshot.URL == "" || strings.EqualFold(rec.Snapshot.URL, "about:blank"),
 			}
 			if CanHibernate(rec.Residency, b, now) {
-				eff := StepResidency(&rec.Residency, ResidencyEvent{Kind: ResHibernate, Now: now})
-				if eff.SendHibernate {
-					toSend = append(toSend, HostMsg{Type: "hibernate_tab", TabID: id})
+				if err := conn.Send(HostMsg{Type: "hibernate_tab", TabID: id}); err == nil {
+					StepResidency(&rec.Residency, ResidencyEvent{Kind: ResHibernate, Now: now})
 				}
 			} else if CanFreeze(rec.Residency, b, now) {
-				eff := StepResidency(&rec.Residency, ResidencyEvent{Kind: ResSetFrozen, Now: now, Frozen: true})
-				if eff.SendFreeze != nil {
-					toSend = append(toSend, HostMsg{Type: "freeze_tab", TabID: id, Frozen: *eff.SendFreeze})
+				if err := conn.Send(HostMsg{Type: "freeze_tab", TabID: id, Frozen: true}); err == nil {
+					StepResidency(&rec.Residency, ResidencyEvent{Kind: ResSetFrozen, Now: now, Frozen: true})
 				}
 			}
 		}
-	}
-	m.mu.Unlock()
-	for _, msg := range toSend {
-		_ = conn.Send(msg)
 	}
 }
 
@@ -1479,9 +1556,43 @@ func (m *Manager) loadPersisted() {
 }
 
 func (m *Manager) savePersistedLocked() {
+	select {
+	case m.persistWake <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) persistLoop() {
+	defer close(m.persistDone)
+	for {
+		select {
+		case <-m.persistWake:
+			m.writePersisted()
+		case <-m.ctx.Done():
+			select {
+			case <-m.persistWake:
+				m.writePersisted()
+			default:
+			}
+			return
+		}
+	}
+}
+
+func (m *Manager) writePersisted() {
+	m.mu.RLock()
+	st := m.persisted
+	st.History = slices.Clone(st.History)
+	st.SiteZoom = maps.Clone(st.SiteZoom)
+	st.Permissions = maps.Clone(st.Permissions)
+	st.Bookmarks = slices.Clone(st.Bookmarks)
+	st.Sessions = maps.Clone(st.Sessions) // Each update replaces the whole session slice.
+	st.Downloads = slices.Clone(st.Downloads)
+	m.mu.RUnlock()
+
 	p := m.stateFilePath()
 	_ = os.MkdirAll(filepath.Dir(p), 0700)
-	b, err := json.MarshalIndent(m.persisted, "", "  ")
+	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return
 	}

@@ -1,16 +1,17 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	"kephal/internal/app"
 	"kephal/internal/domain"
 	agent "kephal/internal/runtime"
-	"github.com/egoist/mygo/ui"
 	"kephal/internal/ui/kubai"
-	"github.com/lobehub/lobe-mygo/pkg/overlay"
 )
 
 const (
@@ -93,7 +94,8 @@ func (s *desktop) commandsFor(rt, worktree string) []domain.AgentCommand {
 		rt = "codex"
 	}
 	wt := strings.TrimSpace(worktree)
-	key := fmt.Sprintf("%s|%s|%d", rt, wt, s.runtimeCmdProbeGen)
+	project := s.activeExtensionsProjectPath()
+	key := fmt.Sprintf("%s|%s|%s", rt, wt, project)
 	if s.runtimeCommands != nil {
 		if cached, ok := s.runtimeCommands[key]; ok {
 			return cached
@@ -124,27 +126,43 @@ func (s *desktop) commandsFor(rt, worktree string) []domain.AgentCommand {
 
 	// Live desktop mode: kick off a fast off-thread daemon scan (deduped by key)
 	// and immediately return probed + built-in commands with zero UI-thread disk I/O.
-	if s.ctx != nil {
+	if s.ctx != nil && s.connected {
 		if s.runtimeCmdFetching == nil {
-			s.runtimeCmdFetching = make(map[string]bool, 8)
+			s.runtimeCmdFetching = make(map[string]context.CancelFunc, 8)
 		}
-		if !s.runtimeCmdFetching[key] {
-			s.runtimeCmdFetching[key] = true
-			reqRT, reqWT, reqProj, reqKey := rt, wt, s.activeExtensionsProjectPath(), key
+		if s.runtimeCmdFailedAt != nil {
+			if failedAt, failed := s.runtimeCmdFailedAt[key]; failed && time.Since(failedAt) < 5*time.Second {
+				return domain.MergeAgentCommands(probed, agent.BuiltinCommandsForRuntime(rt))
+			}
+		}
+		if s.runtimeCmdFetching[key] == nil {
+			callCtx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+			s.runtimeCmdFetching[key] = cancel
+			gen := s.runtimeCmdProbeGen
 			go func() {
+				defer cancel()
 				var fetched []domain.AgentCommand
-				err := s.client.Call(s.ctx, "runtime.commands", "", app.RuntimeCommandsParams{
-					Runtime:     reqRT,
-					Worktree:    reqWT,
-					ProjectPath: reqProj,
+				err := s.client.Call(callCtx, "runtime.commands", "", app.RuntimeCommandsParams{
+					Runtime:     rt,
+					Worktree:    wt,
+					ProjectPath: project,
 				}, &fetched)
 				s.post(func() {
-					delete(s.runtimeCmdFetching, reqKey)
+					if gen != s.runtimeCmdProbeGen {
+						return
+					}
+					delete(s.runtimeCmdFetching, key)
 					if err == nil {
 						if s.runtimeCommands == nil {
 							s.runtimeCommands = make(map[string][]domain.AgentCommand, 8)
 						}
-						s.runtimeCommands[reqKey] = fetched
+						s.runtimeCommands[key] = fetched
+						delete(s.runtimeCmdFailedAt, key)
+					} else {
+						if s.runtimeCmdFailedAt == nil {
+							s.runtimeCmdFailedAt = make(map[string]time.Time, 8)
+						}
+						s.runtimeCmdFailedAt[key] = time.Now()
 					}
 				})
 			}()
@@ -695,7 +713,7 @@ func (s *desktop) composerCommandToolbarButtons(c *ui.Context, p palette, tgt sl
 	})
 	overlay.Tooltip(c, slashBtn, fmt.Sprintf(s.tr("%s commands & skills (/)"), runtimeName(tgt.runtimeID)), overlay.TooltipProps{})
 
-	skillBtn := ui.ButtonBase(c.Key(tgt.keyPrefix+"-skill-btn")).Label(s.tr("Invoke skill")).
+	skillBtn := ui.ButtonBase(c.Key(tgt.keyPrefix + "-skill-btn")).Label(s.tr("Invoke skill")).
 		Height(size).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
 	if skillCount > 0 {
 		skillBtn.Padding(0, 7).Gap(4)
@@ -991,7 +1009,7 @@ func (s *desktop) composerSlashMenu(c *ui.Context, p palette, anchor ui.Element,
 						ui.Scroll(c.Key(tgt.keyPrefix+"-slash-scroll")).TrackScroll(&menu.scroll).MaxHeight(slashListMaxH).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
 							rm := s.reduceMotion(c)
 							instant := s.themeWave.active || p.Transition.Duration < 0
-							listCol := ui.Column(c.Key(tgt.keyPrefix + "-slash-list-col")).FillWidth().Padding(6, scrollbarGutter, 6, 6).Gap(2)
+							listCol := ui.Column(c.Key(tgt.keyPrefix+"-slash-list-col")).FillWidth().Padding(6, scrollbarGutter, 6, 6).Gap(2)
 							stagger := beginMenuStagger(c, listCol, tgt.keyPrefix+"-slash", len(shown), rm, instant)
 							rowTr := menuRowReflowTransition(p, rm, instant)
 							var hlItems []menuHighlightItem

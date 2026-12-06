@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 
@@ -214,7 +215,9 @@ func (a *App) saveExtensionSettings(next domain.ExtensionSettings, worktree, pro
 	if err := extensions.SaveSettings(a.dataDir, clean); err != nil {
 		return domain.ExtensionsState{}, err
 	}
+	a.mu.Lock()
 	a.extensions = clean
+	a.mu.Unlock()
 	a.evictPiRuntimePool()
 	return a.buildExtensionsState(clean, worktree, projectPath, includeHost), nil
 }
@@ -256,7 +259,7 @@ func (a *App) createExtensionSkill(p CreateSkillParams) (domain.ExtensionsState,
 	if err != nil {
 		return domain.ExtensionsState{}, err
 	}
-	next := a.extensions.Clone()
+	next := a.extensionSettings()
 	replaced := false
 	for i := range next.ManagedSkills {
 		if strings.EqualFold(next.ManagedSkills[i].ID, sk.ID) {
@@ -278,7 +281,7 @@ func (a *App) importExtensionSkill(p ImportSkillParams) (domain.ExtensionsState,
 	if err != nil {
 		return domain.ExtensionsState{}, err
 	}
-	next := a.extensions.Clone()
+	next := a.extensionSettings()
 	replaced := false
 	for i := range next.ManagedSkills {
 		if strings.EqualFold(next.ManagedSkills[i].ID, sk.ID) {
@@ -298,7 +301,7 @@ func (a *App) deleteExtensionSkill(p DeleteSkillParams) (domain.ExtensionsState,
 	if key == "" {
 		return domain.ExtensionsState{}, fmt.Errorf("%w: skill key is required", domain.ErrInvalid)
 	}
-	next := a.extensions.Clone()
+	next := a.extensionSettings()
 	kept := make([]domain.ManagedSkill, 0, len(next.ManagedSkills))
 	var removedPath string
 	for _, sk := range next.ManagedSkills {
@@ -322,7 +325,7 @@ func (a *App) importExtensionPlugin(p ImportPluginParams) (domain.ExtensionsStat
 	if err != nil {
 		return domain.ExtensionsState{}, err
 	}
-	next := a.extensions.Clone()
+	next := a.extensionSettings()
 	replaced := false
 	for i := range next.ManagedPlugins {
 		if strings.EqualFold(next.ManagedPlugins[i].ID, pl.ID) {
@@ -338,46 +341,37 @@ func (a *App) importExtensionPlugin(p ImportPluginParams) (domain.ExtensionsStat
 }
 
 func (a *App) installPiExtensionPlugin(ctx context.Context, p InstallPiPluginParams) (domain.ExtensionsState, error) {
-	piCfg := a.settings.ConfigFor("pi")
+	piCfg := a.runtimeConfig("pi")
 	dataDir := a.dataDir
-	installedSnapshot := append([]domain.ManagedPlugin(nil), a.extensions.ManagedPlugins...)
+	installedSnapshot := a.extensionSettings().ManagedPlugins
 	a.evictPiRuntimePool()
 
-	var (
-		pl  domain.ManagedPlugin
-		err error
-	)
-	func() {
-		a.mu.Unlock()
-		defer a.mu.Lock()
-		// Pre-install compatibility guard: reject hard-blocked packages (e.g. Anthropic provider bridges,
-		// incompatible OS/CPU) before running `pi install`. Network errors fall through gracefully.
-		installSrc := p.Source
-		if chk, cerr := extensions.CheckPiPluginCompatibility(ctx, p.Source, "", installedSnapshot); cerr == nil {
-			if chk.Compat.HardBlocked {
-				err = fmt.Errorf("%w: %s", domain.ErrInvalid, firstCompatBlockMessage(chk.Compat))
-				return
-			}
-			if strings.TrimSpace(chk.Source) != "" {
-				installSrc = chk.Source
-			}
+	opCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+
+	// Pre-install compatibility guard: reject hard-blocked packages (e.g. Anthropic provider bridges,
+	// incompatible OS/CPU) before running `pi install`. Network errors fall through gracefully.
+	installSrc := p.Source
+	if chk, cerr := extensions.CheckPiPluginCompatibility(opCtx, p.Source, "", installedSnapshot); cerr == nil {
+		if chk.Compat.HardBlocked {
+			return domain.ExtensionsState{}, fmt.Errorf("%w: %s", domain.ErrInvalid, firstCompatBlockMessage(chk.Compat))
 		}
-		pl, err = extensions.InstallPiPackage(ctx, dataDir, "", piCfg.Executable, installSrc, piCfg.Env)
-		if err != nil {
-			return
+		if strings.TrimSpace(chk.Source) != "" {
+			installSrc = chk.Source
 		}
-		// Post-install static verification (catches disallowed Anthropic providers inside git/local packages).
-		if rep := extensions.AnalyzeLocalPiPluginCompat(pl.Path); rep != nil && rep.HardBlocked {
-			_ = extensions.RemovePiPackage(ctx, dataDir, piCfg.Executable, pl.Source, pl.Path, piCfg.Env)
-			_ = extensions.DeleteManagedPluginDir(dataDir, pl.Path)
-			err = fmt.Errorf("%w: %s", domain.ErrInvalid, firstCompatBlockMessage(*rep))
-			return
-		}
-	}()
+	}
+	pl, err := extensions.InstallPiPackage(opCtx, dataDir, "", piCfg.Executable, installSrc, piCfg.Env)
 	if err != nil {
 		return domain.ExtensionsState{}, err
 	}
-	next := a.extensions.Clone()
+	// Post-install static verification (catches disallowed Anthropic providers inside git/local packages).
+	if rep := extensions.AnalyzeLocalPiPluginCompat(pl.Path); rep != nil && rep.HardBlocked {
+		_ = extensions.RemovePiPackage(opCtx, dataDir, piCfg.Executable, pl.Source, pl.Path, piCfg.Env)
+		_ = extensions.DeleteManagedPluginDir(dataDir, pl.Path)
+		return domain.ExtensionsState{}, fmt.Errorf("%w: %s", domain.ErrInvalid, firstCompatBlockMessage(*rep))
+	}
+
+	next := a.extensionSettings()
 	replaced := false
 	for i := range next.ManagedPlugins {
 		if strings.EqualFold(next.ManagedPlugins[i].ID, pl.ID) ||
@@ -413,9 +407,10 @@ func (a *App) updatePiExtensionPlugin(ctx context.Context, p UpdatePiPluginParam
 	if key == "" {
 		return domain.ExtensionsState{}, fmt.Errorf("%w: plugin key is required", domain.ErrInvalid)
 	}
+	curExt := a.extensionSettings()
 	var target *domain.ManagedPlugin
-	for i := range a.extensions.ManagedPlugins {
-		pl := &a.extensions.ManagedPlugins[i]
+	for i := range curExt.ManagedPlugins {
+		pl := &curExt.ManagedPlugins[i]
 		if extensions.ManagedPluginKey(pl.ID) == key || strings.EqualFold(pl.ID, key) {
 			cp := *pl
 			target = &cp
@@ -425,22 +420,16 @@ func (a *App) updatePiExtensionPlugin(ctx context.Context, p UpdatePiPluginParam
 	if target == nil {
 		return domain.ExtensionsState{}, fmt.Errorf("%w: plugin %q not found", domain.ErrNotFound, p.Key)
 	}
-	piCfg := a.settings.ConfigFor("pi")
+	piCfg := a.runtimeConfig("pi")
 	dataDir := a.dataDir
 	a.evictPiRuntimePool()
-	var (
-		updated domain.ManagedPlugin
-		err     error
-	)
-	func() {
-		a.mu.Unlock()
-		defer a.mu.Lock()
-		updated, err = extensions.UpdatePiPackage(ctx, dataDir, piCfg.Executable, target.Source, target.Path, piCfg.Env)
-	}()
+	opCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	updated, err := extensions.UpdatePiPackage(opCtx, dataDir, piCfg.Executable, target.Source, target.Path, piCfg.Env)
 	if err != nil {
 		return domain.ExtensionsState{}, err
 	}
-	next := a.extensions.Clone()
+	next := a.extensionSettings()
 	for i := range next.ManagedPlugins {
 		if extensions.ManagedPluginKey(next.ManagedPlugins[i].ID) == key || strings.EqualFold(next.ManagedPlugins[i].ID, key) {
 			next.ManagedPlugins[i].Name = updated.Name
@@ -460,7 +449,7 @@ func (a *App) deleteExtensionPlugin(ctx context.Context, p DeletePluginParams) (
 	if key == "" {
 		return domain.ExtensionsState{}, fmt.Errorf("%w: plugin key is required", domain.ErrInvalid)
 	}
-	next := a.extensions.Clone()
+	next := a.extensionSettings()
 	kept := make([]domain.ManagedPlugin, 0, len(next.ManagedPlugins))
 	var removedPath, removedSource string
 	for _, pl := range next.ManagedPlugins {
@@ -472,7 +461,7 @@ func (a *App) deleteExtensionPlugin(ctx context.Context, p DeletePluginParams) (
 		kept = append(kept, pl)
 	}
 	next.ManagedPlugins = kept
-	piCfg := a.settings.ConfigFor("pi")
+	piCfg := a.runtimeConfig("pi")
 	dataDir := a.dataDir
 	a.evictPiRuntimePool()
 	if removedPath != "" {
@@ -482,11 +471,9 @@ func (a *App) deleteExtensionPlugin(ctx context.Context, p DeletePluginParams) (
 		_ = extensions.DeleteManagedPluginDir(dataDir, removedPath)
 		if piStore := extensions.PiPackageStoreDir(dataDir); piStore != "" {
 			if rel, rerr := filepath.Rel(filepath.Clean(piStore), filepath.Clean(removedPath)); rerr == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
-				func() {
-					a.mu.Unlock()
-					defer a.mu.Lock()
-					_ = extensions.RemovePiPackage(ctx, dataDir, piCfg.Executable, removedSource, removedPath, piCfg.Env)
-				}()
+				opCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				_ = extensions.RemovePiPackage(opCtx, dataDir, piCfg.Executable, removedSource, removedPath, piCfg.Env)
+				cancel()
 			}
 		}
 	}
@@ -498,7 +485,7 @@ func (a *App) createScriptPlugin(p CreateScriptPluginParams) (domain.ExtensionsS
 	if err != nil {
 		return domain.ExtensionsState{}, err
 	}
-	next := a.extensions.Clone()
+	next := a.extensionSettings()
 	replaced := false
 	for i := range next.ManagedPlugins {
 		if strings.EqualFold(next.ManagedPlugins[i].ID, pl.ID) {
@@ -683,7 +670,7 @@ func (a *App) importMCPJSON(p ImportMCPJSONParams) (domain.ExtensionsState, erro
 	if len(parsed) == 0 {
 		return domain.ExtensionsState{}, fmt.Errorf("%w: no MCP server definitions found in JSON", domain.ErrInvalid)
 	}
-	next := a.extensions.Clone()
+	next := a.extensionSettings()
 	for _, srv := range parsed {
 		srv.Enabled = true
 		if srv.ID == "" {

@@ -3,37 +3,88 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/json"
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 
 	"kephal/internal/domain"
 )
 
-type Store struct {
-	db       *sql.DB
-	dir      string
-	mu       sync.Mutex
-	changed  chan struct{}
-	archives *archiveCache
+type sqliteConnector struct {
+	path    string
+	pragmas []string
 }
 
-func Open(ctx context.Context, dir string) (*Store, error) {
-	db, err := sql.Open("sqlite", filepath.Join(dir, "kephal.sqlite"))
+func (c *sqliteConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := (&sqlite.Driver{}).Open(c.path)
 	if err != nil {
 		return nil, err
 	}
+	if execer, ok := conn.(driver.ExecerContext); ok {
+		for _, p := range c.pragmas {
+			if _, perr := execer.ExecContext(ctx, p, nil); perr != nil {
+				_ = conn.Close()
+				return nil, perr
+			}
+		}
+	}
+	return conn, nil
+}
+
+func (c *sqliteConnector) Driver() driver.Driver { return &sqlite.Driver{} }
+
+type Store struct {
+	db           *sql.DB
+	rdb          *sql.DB
+	writeSem     chan struct{}
+	dir          string
+	mu           sync.Mutex
+	changed      chan struct{}
+	archives     *archiveCache
+	archiveFiles sync.Map
+}
+
+func Open(ctx context.Context, dir string) (*Store, error) {
+	dbPath := filepath.Join(dir, "kephal.sqlite")
+	db := sql.OpenDB(&sqliteConnector{
+		path: dbPath,
+		pragmas: []string{
+			"PRAGMA busy_timeout=10000",
+			"PRAGMA foreign_keys=ON",
+		},
+	})
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, dir: dir, changed: make(chan struct{}), archives: newArchiveCache(8)}
+	s := &Store{
+		db:       db,
+		rdb:      db,
+		writeSem: make(chan struct{}, 1),
+		dir:      dir,
+		changed:  make(chan struct{}),
+		archives: newArchiveCache(8),
+	}
 	if err := s.init(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	rdb := sql.OpenDB(&sqliteConnector{
+		path: dbPath,
+		pragmas: []string{
+			"PRAGMA busy_timeout=5000",
+			"PRAGMA query_only=ON",
+			"PRAGMA foreign_keys=ON",
+		},
+	})
+	readConns := max(4, min(8, runtime.NumCPU()))
+	rdb.SetMaxOpenConns(readConns)
+	rdb.SetMaxIdleConns(readConns)
+	s.rdb = rdb
 	return s, nil
 }
 
@@ -43,7 +94,15 @@ func (s *Store) Close() error {
 	if s.archives != nil {
 		s.archives.Clear()
 	}
-	return s.db.Close()
+	var rerr error
+	if s.rdb != nil && s.rdb != s.db {
+		rerr = s.rdb.Close()
+	}
+	werr := s.db.Close()
+	if werr != nil {
+		return werr
+	}
+	return rerr
 }
 
 // EmitEvent records a global daemon event (such as QuotaUpdated) and wakes
@@ -62,6 +121,14 @@ func (s *Store) Signal() <-chan struct{} {
 }
 
 func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
+	if s.writeSem != nil {
+		select {
+		case s.writeSem <- struct{}{}:
+			defer func() { <-s.writeSem }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -86,9 +153,13 @@ type reader interface {
 }
 
 func one[T any](q reader, query string, args ...any) (T, error) {
+	return scanOne[T](q.QueryRow(query, args...))
+}
+
+func scanOne[T any](row *sql.Row) (T, error) {
 	var v T
 	var b []byte
-	err := q.QueryRow(query, args...).Scan(&b)
+	err := row.Scan(&b)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v, domain.ErrNotFound
 	}
@@ -143,13 +214,21 @@ func eventForEntry(tx *sql.Tx, kind, source, thread, run string, epoch int64, en
 }
 
 func (s *Store) Receipt(id, fingerprint string) (json.RawMessage, error) {
-	return receipt(s.db, id, fingerprint)
+	return receipt(s.rdb, id, fingerprint)
+}
+
+func (s *Store) ReceiptContext(ctx context.Context, id, fingerprint string) (json.RawMessage, error) {
+	return scanReceipt(s.rdb.QueryRowContext(ctx, "SELECT fingerprint,result FROM commands WHERE id=?", id), fingerprint)
 }
 
 func receipt(q reader, id, fingerprint string) (json.RawMessage, error) {
+	return scanReceipt(q.QueryRow("SELECT fingerprint,result FROM commands WHERE id=?", id), fingerprint)
+}
+
+func scanReceipt(row *sql.Row, fingerprint string) (json.RawMessage, error) {
 	var after string
 	var b []byte
-	err := q.QueryRow("SELECT fingerprint,result FROM commands WHERE id=?", id).Scan(&after, &b)
+	err := row.Scan(&after, &b)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

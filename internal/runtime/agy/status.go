@@ -188,7 +188,7 @@ func prepareAGYProbeHome(ctx context.Context, baseEnv []string) ([]string, func(
 		return baseEnv, func() {}
 	}
 	linkEntry := func(src, dst string, allowCopyFile bool) {
-		info, err := os.Lstat(src)
+		info, err := os.Stat(src)
 		if err != nil {
 			return
 		}
@@ -199,8 +199,16 @@ func prepareAGYProbeHome(ctx context.Context, baseEnv []string) ([]string, func(
 			linkedPaths = append(linkedPaths, dst)
 			return
 		}
-		_ = os.Remove(dst)
-		if serr := os.Symlink(src, dst); serr == nil {
+		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		var linkErr error
+		if info.IsDir() {
+			linkErr = platform.LinkDirectory(src, dst)
+		} else {
+			linkErr = os.Symlink(src, dst)
+		}
+		if linkErr == nil {
 			linkedPaths = append(linkedPaths, dst)
 		} else if allowCopyFile && !info.IsDir() {
 			if raw, rerr := os.ReadFile(src); rerr == nil {
@@ -352,11 +360,11 @@ func probeAGYUsageCLI(ctx context.Context, resolved platform.ResolvedExecutable,
 	cmd.Env = childEnv
 	platform.Hide(cmd)
 
-	stdout, childOut, err := os.Pipe()
+	stdout, childOut, err := platform.OpenChildOutputPipe()
 	if err != nil {
 		return nil, nil, err
 	}
-	stderr, childErr, err := os.Pipe()
+	stderr, childErr, err := platform.OpenChildOutputPipe()
 	if err != nil {
 		_ = stdout.Close()
 		_ = childOut.Close()
@@ -379,42 +387,45 @@ func probeAGYUsageCLI(ctx context.Context, resolved platform.ResolvedExecutable,
 	}()
 
 	var outBuf, errBuf bytes.Buffer
-	outDone := make(chan struct{})
-	go func() {
-		defer close(outDone)
-		_, _ = io.Copy(&outBuf, io.LimitReader(stdout, 1<<20))
-	}()
-	errDone := make(chan struct{})
-	go func() {
-		defer close(errDone)
-		_, _ = io.Copy(&errBuf, io.LimitReader(stderr, 64<<10))
-	}()
-
+	read := func(dst *bytes.Buffer, src io.Reader, limit int64) <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = io.CopyN(dst, src, limit)
+			_, _ = io.Copy(io.Discard, src)
+		}()
+		return done
+	}
+	outDone := read(&outBuf, stdout, 1<<20)
+	errDone := read(&errBuf, stderr, 64<<10)
 	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- proc.Wait()
-	}()
+	go func() { waitDone <- proc.Wait() }()
 
+	var waitErr error
 	select {
-	case werr := <-waitDone:
-		drain := func(done <-chan struct{}, f *os.File) {
-			select {
-			case <-done:
-			case <-time.After(150 * time.Millisecond):
-				_ = f.Close()
-				<-done
-			}
-		}
-		drain(outDone, stdout)
-		drain(errDone, stderr)
-		if werr != nil && outBuf.Len() == 0 {
-			return nil, errBuf.Bytes(), errors.New("AGY usage CLI exited with error")
-		}
-		return outBuf.Bytes(), errBuf.Bytes(), nil
+	case waitErr = <-waitDone:
 	case <-cliCtx.Done():
 		proc.Stop()
+	}
+	drainCtx, stopDrain := context.WithTimeout(cliCtx, 250*time.Millisecond)
+	defer stopDrain()
+	drain := func(done <-chan struct{}, pipe io.Closer) {
+		select {
+		case <-done:
+		case <-drainCtx.Done():
+			_ = pipe.Close()
+			<-done
+		}
+	}
+	drain(outDone, stdout)
+	drain(errDone, stderr)
+	if cliCtx.Err() != nil {
 		return nil, errBuf.Bytes(), errors.New("Quota request timed out")
 	}
+	if waitErr != nil && outBuf.Len() == 0 {
+		return nil, errBuf.Bytes(), errors.New("AGY usage CLI exited with error")
+	}
+	return outBuf.Bytes(), errBuf.Bytes(), nil
 }
 
 type agyUsageBucketRaw struct {

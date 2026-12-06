@@ -306,26 +306,43 @@ func loadRunChunkRows(q reader, threadID, runID string) ([]timelineChunkRow, err
 	return out, rows.Err()
 }
 
-func loadAllThreadChunks(q reader, threadID string) ([]domain.Entry, error) {
-	rows, err := q.Query(`SELECT codec, payload FROM timeline_chunks WHERE thread_id=? ORDER BY min_seq ASC`, threadID)
-	if err != nil {
-		return nil, err
-	}
+type rawChunkBlob struct {
+	codec   string
+	payload []byte
+}
+
+func scanRawChunks(rows *sql.Rows) ([]rawChunkBlob, error) {
 	defer rows.Close()
-	var out []domain.Entry
+	var blobs []rawChunkBlob
 	for rows.Next() {
 		var codec string
 		var payload []byte
 		if err := rows.Scan(&codec, &payload); err != nil {
 			return nil, err
 		}
-		decoded, derr := decodeChunkPayload(codec, payload)
+		blobs = append(blobs, rawChunkBlob{codec: codec, payload: append([]byte(nil), payload...)})
+	}
+	return blobs, rows.Err()
+}
+
+func loadAllThreadChunks(q reader, threadID string) ([]domain.Entry, error) {
+	rows, err := q.Query(`SELECT codec, payload FROM timeline_chunks WHERE thread_id=? ORDER BY min_seq ASC`, threadID)
+	if err != nil {
+		return nil, err
+	}
+	blobs, err := scanRawChunks(rows)
+	if err != nil {
+		return nil, err
+	}
+	var out []domain.Entry
+	for _, b := range blobs {
+		decoded, derr := decodeChunkPayload(b.codec, b.payload)
 		if derr != nil {
 			return nil, derr
 		}
 		out = append(out, decoded...)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func loadThreadChunksAfterSeq(q reader, threadID string, afterSeq int64) ([]domain.Entry, error) {
@@ -334,15 +351,13 @@ func loadThreadChunksAfterSeq(q reader, threadID string, afterSeq int64) ([]doma
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	blobs, err := scanRawChunks(rows)
+	if err != nil {
+		return nil, err
+	}
 	var out []domain.Entry
-	for rows.Next() {
-		var codec string
-		var payload []byte
-		if err := rows.Scan(&codec, &payload); err != nil {
-			return nil, err
-		}
-		decoded, derr := decodeChunkPayload(codec, payload)
+	for _, b := range blobs {
+		decoded, derr := decodeChunkPayload(b.codec, b.payload)
 		if derr != nil {
 			return nil, derr
 		}
@@ -352,7 +367,7 @@ func loadThreadChunksAfterSeq(q reader, threadID string, afterSeq int64) ([]doma
 			}
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // loadThreadChunksBeforeSeq reads compressed warm chunks newest-first until at least
@@ -475,14 +490,12 @@ func threadConvStatsTx(q reader, threadID string, afterSeq int64) (maxConvSeq in
 		if err != nil {
 			return 0, 0, err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var codec string
-			var payload []byte
-			if err := rows.Scan(&codec, &payload); err != nil {
-				return 0, 0, err
-			}
-			entries, derr := decodeChunkPayload(codec, payload)
+		blobs, err := scanRawChunks(rows)
+		if err != nil {
+			return 0, 0, err
+		}
+		for _, b := range blobs {
+			entries, derr := decodeChunkPayload(b.codec, b.payload)
 			if derr != nil {
 				return 0, 0, derr
 			}
@@ -494,9 +507,6 @@ func threadConvStatsTx(q reader, threadID string, afterSeq int64) (maxConvSeq in
 					unsyncedCount++
 				}
 			}
-		}
-		if err := rows.Err(); err != nil {
-			return 0, 0, err
 		}
 	}
 	return maxConvSeq, unsyncedCount, nil

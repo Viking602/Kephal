@@ -15,9 +15,13 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+
+	"kephal/internal/platform"
 )
 
 const DefaultSystemOnePort = 8790
+
+var judgeHTTP = &http.Client{Timeout: time.Minute}
 
 // Question represents a typed System-1 judgment question (`choice`, `noul`, or `score`)
 // compatible with `qybaihe/mude-1.0` (`d3_server.py`) and `/v1/systemone`.
@@ -97,13 +101,20 @@ type WorkflowRunResult struct {
 type Manager struct {
 	dataDir string
 
-	mu       sync.Mutex
-	endpoint string
-	apiKey   string
-	modelDir string
-	cmd      *exec.Cmd
-	closed   bool
-	lastErr  string
+	mu         sync.Mutex
+	endpoint   string
+	apiKey     string
+	modelDir   string
+	process    *platform.Process
+	startTimer *time.Timer
+	starting   *serverStart
+	closed     bool
+	lastErr    string
+}
+
+type serverStart struct {
+	done chan struct{}
+	err  error
 }
 
 func NewManager(dataDir string) *Manager {
@@ -170,13 +181,8 @@ func (m *Manager) Health(ctx context.Context) HealthStatus {
 	m.mu.Lock()
 	ep := m.endpoint
 	mDir := m.modelDir
-	if mDir == "" || !fileExists(filepath.Join(mDir, "d3_server.py")) {
-		if found := discoverModelDir(); found != "" {
-			mDir = found
-			m.modelDir = found
-		}
-	}
 	lastErr := m.lastErr
+	proc := m.process
 	m.mu.Unlock()
 
 	st := HealthStatus{
@@ -190,7 +196,7 @@ func (m *Manager) Health(ctx context.Context) HealthStatus {
 		st.Diagnostic = err.Error()
 		return st
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := judgeHTTP.Do(req)
 	if err != nil {
 		if lastErr != "" {
 			st.Diagnostic = lastErr
@@ -210,7 +216,7 @@ func (m *Manager) Health(ctx context.Context) HealthStatus {
 		MaxInputTokens int      `json:"max_input_tokens"`
 		Modalities     []string `json:"modalities"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&raw); err != nil {
 		st.Diagnostic = err.Error()
 		return st
 	}
@@ -218,6 +224,14 @@ func (m *Manager) Health(ctx context.Context) HealthStatus {
 	st.Model = raw.Model
 	st.MaxInputTokens = raw.MaxInputTokens
 	st.Modalities = raw.Modalities
+	if st.Ready && proc != nil {
+		m.mu.Lock()
+		if m.process == proc && m.startTimer != nil {
+			m.startTimer.Stop()
+			m.startTimer = nil
+		}
+		m.mu.Unlock()
+	}
 	return st
 }
 
@@ -231,91 +245,174 @@ func fileExists(p string) bool {
 func (m *Manager) EnsureRunning(ctx context.Context) (HealthStatus, error) {
 	if h := m.Health(ctx); h.Ready {
 		return h, nil
+	} else if ctx.Err() != nil {
+		return h, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	if err := m.ensureProcess(ctx); err != nil {
+		return m.Health(ctx), err
 	}
 
-	m.mu.Lock()
-	if m.closed {
+	tick := time.NewTicker(400 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		h := m.Health(ctx)
+		if h.Ready {
+			return h, nil
+		}
+		m.mu.Lock()
+		stopped := m.closed || m.process == nil
 		m.mu.Unlock()
-		return HealthStatus{}, errors.New("judge manager is closed")
+		if stopped {
+			return h, errors.New("本地 mude-1.0 服务在就绪前退出")
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return h, ctx.Err()
+		}
 	}
-	mDir := discoverModelDir()
-	m.modelDir = mDir
-	alreadyStarting := m.cmd != nil && (m.cmd.ProcessState == nil || !m.cmd.ProcessState.Exited())
-	if !alreadyStarting {
-		serverPy := filepath.Join(mDir, "d3_server.py")
-		weights := filepath.Join(mDir, "model.safetensors")
-		if !fileExists(serverPy) || !fileExists(weights) {
-			m.mu.Unlock()
-			return m.Health(ctx), fmt.Errorf("未在 %s 找到完整的 mude-1.0 模型文件 (d3_server.py / model.safetensors)", mDir)
-		}
-		pyBin := filepath.Join(mDir, ".venv", "bin", "python")
-		if !fileExists(pyBin) {
-			if p, err := exec.LookPath("python3"); err == nil {
-				pyBin = p
-			} else {
-				pyBin = "python"
-			}
-		}
-		logDir := filepath.Join(m.dataDir, "judge")
-		_ = os.MkdirAll(logDir, 0o700)
-		logPath := filepath.Join(logDir, "d3_server.log")
-		lf, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+}
 
-		cmd := exec.Command(pyBin, serverPy,
-			"--model", mDir,
-			"--device", "cpu",
-			"--no-warmup",
-			"--name", "mude-1.0",
-			"--host", "127.0.0.1",
-			"--port", fmt.Sprint(DefaultSystemOnePort),
-		)
-		cmd.Dir = mDir
-		cmd.Env = append(os.Environ(), buildNixDynamicLibEnv()...)
-		if lf != nil {
-			cmd.Stdout = lf
-			cmd.Stderr = lf
+func (m *Manager) ensureProcess(ctx context.Context) error {
+	m.mu.Lock()
+	switch {
+	case m.closed:
+		m.mu.Unlock()
+		return errors.New("judge manager is closed")
+	case m.process != nil:
+		m.mu.Unlock()
+		return nil
+	case m.starting != nil:
+		start := m.starting
+		m.mu.Unlock()
+		select {
+		case <-start.done:
+			return start.err
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		if err := cmd.Start(); err != nil {
-			if lf != nil {
-				_ = lf.Close()
-			}
-			m.lastErr = err.Error()
-			m.mu.Unlock()
-			return m.Health(ctx), err
+	}
+	start := &serverStart{done: make(chan struct{})}
+	m.starting = start
+	m.mu.Unlock()
+
+	mDir, logPath, proc, err := m.startProcess(ctx)
+	m.mu.Lock()
+	if m.closed && err == nil {
+		err = errors.New("judge manager is closed")
+	}
+	if mDir != "" {
+		m.modelDir = mDir
+	}
+	if err == nil {
+		m.process = proc
+		m.lastErr = ""
+		m.startTimer = time.AfterFunc(90*time.Second, func() { m.expireStartup(proc) })
+	} else {
+		m.lastErr = err.Error()
+	}
+	start.err = err
+	m.starting = nil
+	close(start.done)
+	m.mu.Unlock()
+
+	if proc != nil {
+		if err != nil {
+			proc.Stop()
 		}
-		if lf != nil {
-			_ = lf.Close()
+		go m.reapProcess(proc, logPath)
+	}
+	return err
+}
+
+func (m *Manager) expireStartup(proc *platform.Process) {
+	m.mu.Lock()
+	if m.process != proc || m.startTimer == nil {
+		m.mu.Unlock()
+		return
+	}
+	m.startTimer = nil
+	m.process = nil
+	m.lastErr = "等待本地 mude-1.0 服务就绪超时"
+	m.mu.Unlock()
+	proc.Stop()
+}
+
+func (m *Manager) startProcess(ctx context.Context) (modelDir, logPath string, proc *platform.Process, err error) {
+	modelDir = discoverModelDir()
+	serverPy := filepath.Join(modelDir, "d3_server.py")
+	weights := filepath.Join(modelDir, "model.safetensors")
+	if !fileExists(serverPy) || !fileExists(weights) {
+		return modelDir, "", nil, fmt.Errorf("未在 %s 找到完整的 mude-1.0 模型文件 (d3_server.py / model.safetensors)", modelDir)
+	}
+	pyBin := filepath.Join(modelDir, ".venv", "bin", "python")
+	if !fileExists(pyBin) {
+		if p, err := exec.LookPath("python3"); err == nil {
+			pyBin = p
+		} else {
+			pyBin = "python"
 		}
-		m.cmd = cmd
-		go func() {
-			_ = cmd.Wait()
-			b, _ := os.ReadFile(logPath)
-			m.mu.Lock()
-			if m.cmd == cmd {
-				m.cmd = nil
-				if tail := strings.TrimSpace(string(b)); tail != "" {
-					if len(tail) > 400 {
-						tail = tail[len(tail)-400:]
-					}
-					m.lastErr = tail
-				}
-			}
-			m.mu.Unlock()
-		}()
+	}
+	logDir := filepath.Join(m.dataDir, "judge")
+	_ = os.MkdirAll(logDir, 0o700)
+	logPath = filepath.Join(logDir, "d3_server.log")
+	lf, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	cmd := exec.Command(pyBin, serverPy,
+		"--model", modelDir,
+		"--device", "cpu",
+		"--no-warmup",
+		"--name", "mude-1.0",
+		"--host", "127.0.0.1",
+		"--port", fmt.Sprint(DefaultSystemOnePort),
+	)
+	cmd.Dir = modelDir
+	cmd.Env = append(os.Environ(), buildNixDynamicLibEnv()...)
+	if lf != nil {
+		defer lf.Close()
+		cmd.Stdout, cmd.Stderr = lf, lf
+	}
+	if err := ctx.Err(); err != nil {
+		return modelDir, logPath, nil, err
+	}
+	proc, err = platform.Start(cmd)
+	return modelDir, logPath, proc, err
+}
+
+func (m *Manager) reapProcess(proc *platform.Process, logPath string) {
+	waitErr := proc.Wait()
+	m.mu.Lock()
+	if m.process != proc {
+		m.mu.Unlock()
+		return
+	}
+	m.process = nil
+	if m.startTimer != nil {
+		m.startTimer.Stop()
+		m.startTimer = nil
+	}
+	if waitErr != nil {
+		m.lastErr = waitErr.Error()
 	}
 	m.mu.Unlock()
 
-	deadline := time.Now().Add(90 * time.Second)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return m.Health(ctx), ctx.Err()
-		}
-		if h := m.Health(ctx); h.Ready {
-			return h, nil
-		}
-		time.Sleep(400 * time.Millisecond)
+	f, err := os.Open(logPath)
+	if err != nil {
+		return
 	}
-	return m.Health(ctx), errors.New("等待本地 mude-1.0 服务就绪超时")
+	defer f.Close()
+	if st, err := f.Stat(); err == nil {
+		_, _ = f.Seek(max(0, st.Size()-400), io.SeekStart)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(f, 400))
+	if tail := strings.TrimSpace(string(raw)); tail != "" {
+		m.mu.Lock()
+		if !m.closed && m.process == nil && m.starting == nil {
+			m.lastErr = tail
+		}
+		m.mu.Unlock()
+	}
 }
 
 func buildNixDynamicLibEnv() []string {
@@ -358,7 +455,7 @@ func (m *Manager) Decide(ctx context.Context, req Request) (Response, error) {
 	if key != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+key)
 	}
-	resp, err := http.DefaultClient.Do(httpReq)
+	resp, err := judgeHTTP.Do(httpReq)
 	if err != nil {
 		return Response{}, err
 	}
@@ -551,9 +648,12 @@ func (m *Manager) RunDemoWorkflow(ctx context.Context) (WorkflowRunResult, error
 		InputTokens: res3.Usage.InputTokens,
 	})
 
+	m.mu.Lock()
+	endpoint := m.endpoint
+	m.mu.Unlock()
 	return WorkflowRunResult{
 		Model:        res3.Model,
-		Endpoint:     m.endpoint + "/v1/systemone",
+		Endpoint:     endpoint + "/v1/systemone",
 		TotalMs:      time.Since(totalStart).Milliseconds(),
 		Steps:        steps,
 		FinalOutcome: g3.Choice,
@@ -568,11 +668,15 @@ func (m *Manager) Close() {
 		return
 	}
 	m.closed = true
-	cmd := m.cmd
-	m.cmd = nil
+	proc := m.process
+	m.process = nil
+	if m.startTimer != nil {
+		m.startTimer.Stop()
+		m.startTimer = nil
+	}
 	m.mu.Unlock()
 
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
+	if proc != nil {
+		proc.Stop()
 	}
 }

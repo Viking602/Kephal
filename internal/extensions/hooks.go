@@ -306,10 +306,11 @@ func RunHookShim(ctx context.Context, rt, eventName, hookID, cwd string, timeout
 
 	var cmd *exec.Cmd
 	if goruntime.GOOS == "windows" {
-		cmd = exec.CommandContext(runCtx, "cmd", "/c", shellCmd)
+		cmd = exec.Command("cmd", "/c", shellCmd)
 	} else {
-		cmd = exec.CommandContext(runCtx, "sh", "-c", shellCmd)
+		cmd = exec.Command("sh", "-c", shellCmd)
 	}
+	cmd.WaitDelay = 2 * time.Second
 	if effectiveCwd != "" {
 		if st, err := os.Stat(effectiveCwd); err == nil && st.IsDir() {
 			cmd.Dir = effectiveCwd
@@ -329,7 +330,15 @@ func RunHookShim(ctx context.Context, rt, eventName, hookID, cwd string, timeout
 	})
 	platform.Hide(cmd)
 
-	err := cmd.Run()
+	proc, startErr := platform.Start(cmd)
+	var err error
+	if startErr != nil {
+		err = startErr
+	} else {
+		stopHook := context.AfterFunc(runCtx, proc.Stop)
+		err = proc.Wait()
+		stopHook()
+	}
 	exitCode := 0
 	if err != nil {
 		var exitErr *exec.ExitError

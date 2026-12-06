@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -103,6 +104,15 @@ type relayManager struct {
 	peerStore     *relay.FilePeerStore
 
 	mu                  sync.Mutex
+	closed              bool
+	hostGen             uint64
+	hostCancel          context.CancelFunc
+	pairGen             uint64
+	clientGen           uint64
+	clientCancel        context.CancelFunc
+	connectingHostID    string
+	clientFileGate      chan struct{}
+	relayCallSlots      chan struct{}
 	cfg                 domain.RelayConfig
 	host                *relay.KephalRelayHost
 	hostStatus          relay.HostStatus
@@ -131,6 +141,8 @@ func newRelayManager(a *App, dataDir string, cfg domain.RelayConfig) *relayManag
 		cfg:            domain.NormalizeRelayConfig(cfg),
 		hostStatus:     relay.HostStatusDisconnected,
 		pendingClientR: make(map[string]chan relayRPCReply),
+		clientFileGate: make(chan struct{}, 1),
+		relayCallSlots: make(chan struct{}, 16),
 	}
 }
 
@@ -144,7 +156,7 @@ func (m *relayManager) MaybeAutoStart(ctx context.Context) {
 	go func() {
 		startCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		if err := m.startHostLockedOrFresh(startCtx, cfg); err != nil {
+		if err := m.startHost(startCtx, cfg); err != nil {
 			slog.Warn("kephal relay host auto-start failed", "error", err)
 		}
 	}()
@@ -152,24 +164,73 @@ func (m *relayManager) MaybeAutoStart(ctx context.Context) {
 
 func (m *relayManager) Shutdown() {
 	m.mu.Lock()
-	host := m.host
-	m.host = nil
+	m.closed = true
+	m.hostGen++
+	m.clientGen++
+	m.pairGen++
+	host, hostCancel := m.host, m.hostCancel
+	m.host, m.hostCancel = nil, nil
 	pair := m.activePair
 	m.activePair = nil
-	client := m.client
-	m.client = nil
+	client, clientCancel := m.client, m.clientCancel
+	m.client, m.clientCancel = nil, nil
 	m.hostStatus = relay.HostStatusDisconnected
 	m.mu.Unlock()
 
+	if hostCancel != nil {
+		hostCancel()
+	}
+	if clientCancel != nil {
+		clientCancel()
+	}
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
 	if pair != nil {
-		pair.Cancel()
+		wg.Go(func() { _ = m.relayCall(ctx, func() error { pair.Cancel(); return nil }) })
 	}
 	if host != nil {
-		_ = host.Stop()
+		wg.Go(func() { _ = m.relayCall(ctx, host.Stop) })
 	}
 	if client != nil {
-		_ = client.Close(1000, "Kephal shutting down")
+		wg.Go(func() { _ = m.relayCall(ctx, func() error { return client.Close(1000, "Kephal shutting down") }) })
 	}
+	wg.Wait()
+}
+
+// The relay transport has synchronous operations whose socket writes cannot
+// be canceled by its callers. Bound the number of those operations in flight
+// and allow daemon RPCs and shutdown to return when their contexts expire.
+func (m *relayManager) relayCall(ctx context.Context, fn func() error) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case m.relayCallSlots <- struct{}{}:
+	default:
+		return fmt.Errorf("%w: relay transport is busy", domain.ErrConflict)
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer func() { <-m.relayCallSlots }()
+		done <- fn()
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		select {
+		case err := <-done:
+			return err
+		default:
+			return ctx.Err()
+		}
+	}
+}
+
+func (m *relayManager) closeRelayCall(fn func() error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = m.relayCall(ctx, fn)
 }
 
 func (m *relayManager) effectiveHostName(cfg domain.RelayConfig) string {
@@ -182,7 +243,7 @@ func (m *relayManager) effectiveHostName(cfg domain.RelayConfig) string {
 	return "Kephal Host"
 }
 
-func (m *relayManager) startHostLockedOrFresh(ctx context.Context, cfg domain.RelayConfig) error {
+func (m *relayManager) startHost(ctx context.Context, cfg domain.RelayConfig) error {
 	cfg = domain.NormalizeRelayConfig(cfg)
 	if cfg.RelayURL == "" {
 		return fmt.Errorf("%w: relay URL is required", domain.ErrInvalid)
@@ -192,8 +253,19 @@ func (m *relayManager) startHostLockedOrFresh(ctx context.Context, cfg domain.Re
 	}
 
 	m.mu.Lock()
+	if m.closed || m.cfg != cfg {
+		m.mu.Unlock()
+		return domain.ErrConflict
+	}
 	oldHost := m.host
 	oldPair := m.activePair
+	oldCancel := m.hostCancel
+	m.hostGen++
+	m.pairGen++
+	gen := m.hostGen
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	m.hostCancel = cancel
 	m.host = nil
 	m.activePair = nil
 	m.pendingDirectPeerID = ""
@@ -203,11 +275,14 @@ func (m *relayManager) startHostLockedOrFresh(ctx context.Context, cfg domain.Re
 	m.hostStatus = relay.HostStatusConnecting
 	m.mu.Unlock()
 
+	if oldCancel != nil {
+		oldCancel()
+	}
 	if oldPair != nil {
-		oldPair.Cancel()
+		m.closeRelayCall(func() error { oldPair.Cancel(); return nil })
 	}
 	if oldHost != nil {
-		_ = oldHost.Stop()
+		m.closeRelayCall(oldHost.Stop)
 	}
 
 	autoReconnect := true
@@ -220,7 +295,7 @@ func (m *relayManager) startHostLockedOrFresh(ctx context.Context, cfg domain.Re
 		AutoReconnect:   &autoReconnect,
 		OnStatusChange: func(st relay.HostStatus) {
 			m.mu.Lock()
-			if m.host != nil {
+			if m.hostGen == gen {
 				m.hostStatus = st
 				if st == relay.HostStatusConnected {
 					m.lastError = ""
@@ -231,7 +306,7 @@ func (m *relayManager) startHostLockedOrFresh(ctx context.Context, cfg domain.Re
 		OnPeerConnected: func(peer relay.ConnectedPeerInfo) {
 			m.mu.Lock()
 			defer m.mu.Unlock()
-			if m.pendingDirectPeerID != "" && peer.PeerID == m.pendingDirectPeerID {
+			if m.hostGen == gen && m.pendingDirectPeerID != "" && peer.PeerID == m.pendingDirectPeerID {
 				m.pendingDirectPeerID = ""
 				lbl := peer.Label
 				if lbl == "" {
@@ -250,14 +325,19 @@ func (m *relayManager) startHostLockedOrFresh(ctx context.Context, cfg domain.Re
 				return
 			}
 			m.mu.Lock()
-			m.lastError = err.Error()
+			if m.hostGen == gen {
+				m.lastError = err.Error()
+			}
 			m.mu.Unlock()
 		},
 	})
 	if err != nil {
 		m.mu.Lock()
-		m.hostStatus = relay.HostStatusDisconnected
-		m.lastError = err.Error()
+		if m.hostGen == gen {
+			m.hostCancel = nil
+			m.hostStatus = relay.HostStatusDisconnected
+			m.lastError = err.Error()
+		}
 		m.mu.Unlock()
 		return err
 	}
@@ -270,28 +350,62 @@ func (m *relayManager) startHostLockedOrFresh(ctx context.Context, cfg domain.Re
 		return m.handleRemoteHTTP(req, peer)
 	})
 
-	m.mu.Lock()
-	m.host = h
-	m.mu.Unlock()
-
-	if err := h.Start(ctx); err != nil {
+	err = m.relayCall(ctx, func() error {
+		err := h.Start(ctx)
 		m.mu.Lock()
-		if m.host == h {
-			m.host = nil
+		current := !m.closed && m.hostGen == gen
+		if current {
+			m.hostCancel = nil
+			if err == nil && ctx.Err() == nil {
+				m.host = h
+				m.mu.Unlock()
+				return nil
+			}
+			m.hostStatus = relay.HostStatusDisconnected
+			if err != nil {
+				m.lastError = err.Error()
+			}
 		}
-		m.hostStatus = relay.HostStatusDisconnected
-		m.lastError = err.Error()
 		m.mu.Unlock()
-		return err
+		_ = h.Stop()
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return domain.ErrConflict
+	})
+	if err != nil {
+		var stale *relay.KephalRelayHost
+		m.mu.Lock()
+		if m.hostGen == gen {
+			m.hostGen++
+			m.hostCancel = nil
+			stale = m.host
+			m.host = nil
+			m.hostStatus = relay.HostStatusDisconnected
+			m.lastError = err.Error()
+		}
+		m.mu.Unlock()
+		if stale != nil {
+			m.closeRelayCall(stale.Stop)
+		}
 	}
-	return nil
+	return err
 }
 
-func (m *relayManager) stopHost() {
+func (m *relayManager) stopHost(cfg domain.RelayConfig) {
 	m.mu.Lock()
-	host := m.host
+	if m.cfg != cfg {
+		m.mu.Unlock()
+		return
+	}
+	m.hostGen++
+	m.pairGen++
+	host, cancel := m.host, m.hostCancel
 	pair := m.activePair
-	m.host = nil
+	m.host, m.hostCancel = nil, nil
 	m.activePair = nil
 	m.pendingDirectPeerID = ""
 	m.lastPairedPeerID = ""
@@ -300,11 +414,14 @@ func (m *relayManager) stopHost() {
 	m.lastError = ""
 	m.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	if pair != nil {
-		pair.Cancel()
+		m.closeRelayCall(func() error { pair.Cancel(); return nil })
 	}
 	if host != nil {
-		_ = host.Stop()
+		m.closeRelayCall(host.Stop)
 	}
 }
 
@@ -316,9 +433,16 @@ func isRemoteRPCAllowed(method string) bool {
 }
 
 func (m *relayManager) handleRemoteRPCMessage(h *relay.KephalRelayHost, msg relay.E2EEMessage, peer relay.ConnectedPeerInfo) {
+	reply := func(frame relayRPCReply) {
+		ctx, cancel := context.WithTimeout(m.app.lifecycleCtx(), 3*time.Second)
+		defer cancel()
+		_ = m.relayCall(ctx, func() error {
+			return h.SendMessage(peer.SocketID, "kephal.rpc", frame, &relay.MessageOptions{ReplyTo: msg.ID})
+		})
+	}
 	var env relayRPCEnvelope
 	if err := json.Unmarshal(msg.Raw, &env); err != nil {
-		_ = h.SendMessage(peer.SocketID, "kephal.rpc", relayRPCReply{ID: msg.ID, Error: "invalid RPC request JSON"}, &relay.MessageOptions{ReplyTo: msg.ID})
+		reply(relayRPCReply{ID: msg.ID, Error: "invalid RPC request JSON"})
 		return
 	}
 	reqID := env.ID
@@ -326,10 +450,10 @@ func (m *relayManager) handleRemoteRPCMessage(h *relay.KephalRelayHost, msg rela
 		reqID = msg.ID
 	}
 	if !isRemoteRPCAllowed(env.Method) {
-		_ = h.SendMessage(peer.SocketID, "kephal.rpc", relayRPCReply{ID: reqID, Error: fmt.Sprintf("method %q is not permitted over relay", env.Method)}, &relay.MessageOptions{ReplyTo: msg.ID})
+		reply(relayRPCReply{ID: reqID, Error: fmt.Sprintf("method %q is not permitted over relay", env.Method)})
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	ctx, cancel := context.WithTimeout(m.app.lifecycleCtx(), 35*time.Second)
 	defer cancel()
 	res, err := m.app.Handle(ctx, ipc.Request{
 		Version:   ipc.Version,
@@ -338,15 +462,15 @@ func (m *relayManager) handleRemoteRPCMessage(h *relay.KephalRelayHost, msg rela
 		Method:    env.Method,
 		Params:    env.Params,
 	})
-	reply := relayRPCReply{ID: reqID}
+	frame := relayRPCReply{ID: reqID}
 	if err != nil {
-		reply.Error = err.Error()
+		frame.Error = err.Error()
 	} else if b, merr := json.Marshal(res); merr == nil {
-		reply.Result = b
+		frame.Result = b
 	} else {
-		reply.Error = merr.Error()
+		frame.Error = merr.Error()
 	}
-	_ = h.SendMessage(peer.SocketID, "kephal.rpc", reply, &relay.MessageOptions{ReplyTo: msg.ID})
+	reply(frame)
 }
 
 func (m *relayManager) handleRemoteHTTP(req *relay.HostHTTPRequest, _ relay.ConnectedPeerInfo) (*relay.HostHTTPResponse, error) {
@@ -357,8 +481,9 @@ func (m *relayManager) handleRemoteHTTP(req *relay.HostHTTPRequest, _ relay.Conn
 	switch {
 	case req.Method == http.MethodGet && u.Path == "/health":
 		m.mu.Lock()
-		hn := m.effectiveHostName(m.cfg)
+		cfg := m.cfg
 		m.mu.Unlock()
+		hn := m.effectiveHostName(cfg)
 		return jsonHTTPResp(http.StatusOK, map[string]any{
 			"ok":       true,
 			"backend":  "kephal",
@@ -381,7 +506,9 @@ func (m *relayManager) handleRemoteHTTP(req *relay.HostHTTPRequest, _ relay.Conn
 		if !isRemoteRPCAllowed(env.Method) {
 			return jsonHTTPResp(http.StatusForbidden, map[string]any{"error": fmt.Sprintf("method %q is not permitted over relay", env.Method)}), nil
 		}
-		res, herr := m.app.Handle(req.Context, ipc.Request{
+		ctx, cancel := context.WithTimeout(req.Context, 35*time.Second)
+		defer cancel()
+		res, herr := m.app.Handle(ctx, ipc.Request{
 			Version:   ipc.Version,
 			RequestID: domain.ID(),
 			CommandID: env.CommandID,
@@ -396,7 +523,9 @@ func (m *relayManager) handleRemoteHTTP(req *relay.HostHTTPRequest, _ relay.Conn
 	case req.Method == http.MethodGet && u.Path == "/events":
 		after, _ := strconv.ParseInt(u.Query().Get("after"), 10, 64)
 		pr, pw := io.Pipe()
+		stop := context.AfterFunc(req.Context, func() { _ = pr.Close() })
 		go func() {
+			defer stop()
 			defer pw.Close()
 			seq := after
 			for req.Context.Err() == nil {
@@ -465,7 +594,7 @@ func jsonHTTPRespForReq(req *relay.HostHTTPRequest, status int, v any) *relay.Ho
 	}
 }
 
-func (m *relayManager) loadClientFileLocked() relayClientStateFile {
+func (m *relayManager) loadClientFile() relayClientStateFile {
 	b, err := os.ReadFile(m.clientPath)
 	if err != nil {
 		return relayClientStateFile{Version: 1}
@@ -480,7 +609,7 @@ func (m *relayManager) loadClientFileLocked() relayClientStateFile {
 	return st
 }
 
-func (m *relayManager) saveClientFileLocked(st relayClientStateFile) error {
+func (m *relayManager) saveClientFile(st relayClientStateFile) error {
 	dir := filepath.Dir(m.clientPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -507,6 +636,23 @@ func (m *relayManager) saveClientFileLocked(st relayClientStateFile) error {
 	return os.Rename(tmp, m.clientPath)
 }
 
+func (m *relayManager) updateClientFile(ctx context.Context, edit func(*relayClientStateFile) bool) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case m.clientFileGate <- struct{}{}:
+		defer func() { <-m.clientFileGate }()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	st := m.loadClientFile()
+	if !edit(&st) {
+		return nil
+	}
+	return m.saveClientFile(st)
+}
+
 func (m *relayManager) State() domain.RelayState {
 	m.mu.Lock()
 	cfg := m.cfg
@@ -524,8 +670,8 @@ func (m *relayManager) State() domain.RelayState {
 	clientHostID := m.clientHostID
 	clientRTT := m.clientRTTMs
 	clientErr := m.clientErr
-	savedFile := m.loadClientFileLocked()
 	m.mu.Unlock()
+	savedFile := m.loadClientFile()
 
 	var fp string
 	onlineByPeer := map[string]relay.ConnectedPeerInfo{}
@@ -620,8 +766,12 @@ func (a *App) relayRPC(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		a.mu.Lock()
-		next := a.settings.Clone()
+		unlock, err := a.lockEntity(ctx, "settings")
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+		next := a.runtimeSettings()
 		nextCfg := next.Relay
 		nextCfg.Enabled = p.Enabled
 		nextCfg.RelayURL = strings.TrimRight(strings.TrimSpace(p.RelayURL), "/")
@@ -632,32 +782,31 @@ func (a *App) relayRPC(ctx context.Context, req ipc.Request) (any, error) {
 		nextCfg = domain.NormalizeRelayConfig(nextCfg)
 		if nextCfg.RelayURL != "" {
 			if _, err := relay.NormalizeRelayHTTPURL(nextCfg.RelayURL); err != nil {
-				a.mu.Unlock()
 				return nil, fmt.Errorf("%w: %v", domain.ErrInvalid, err)
 			}
 		}
 		if nextCfg.Enabled && nextCfg.RelayURL == "" {
-			a.mu.Unlock()
 			return nil, fmt.Errorf("%w: relay URL is required before enabling Remote Access", domain.ErrInvalid)
 		}
 		next.Relay = nextCfg
 		if err := SaveRuntimeSettings(a.dataDir, next); err != nil {
-			a.mu.Unlock()
 			return nil, err
 		}
+		a.mu.Lock()
 		a.settings = next
 		a.mu.Unlock()
 
 		a.relay.mu.Lock()
 		a.relay.cfg = nextCfg
 		a.relay.mu.Unlock()
+		unlock()
 
 		if nextCfg.Enabled {
-			if err := a.relay.startHostLockedOrFresh(ctx, nextCfg); err != nil {
+			if err := a.relay.startHost(ctx, nextCfg); err != nil {
 				return a.relay.State(), err
 			}
 		} else {
-			a.relay.stopHost()
+			a.relay.stopHost(nextCfg)
 		}
 		return a.relay.State(), nil
 
@@ -748,7 +897,7 @@ func (a *App) relayRPC(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := a.relay.clientRemoveHost(strings.TrimSpace(p.HostID)); err != nil {
+		if err := a.relay.clientRemoveHost(ctx, strings.TrimSpace(p.HostID)); err != nil {
 			return nil, err
 		}
 		return a.relay.State(), nil
@@ -782,7 +931,7 @@ func (m *relayManager) ensureHostReady(ctx context.Context) (*relay.KephalRelayH
 	if strings.TrimSpace(cfg.RelayURL) == "" {
 		return nil, fmt.Errorf("%w: configure a Relay URL first", domain.ErrInvalid)
 	}
-	if err := m.startHostLockedOrFresh(ctx, cfg); err != nil {
+	if err := m.startHost(ctx, cfg); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
@@ -800,13 +949,15 @@ func (m *relayManager) startPairing(ctx context.Context, p RelayPairStartParams)
 		return err
 	}
 	m.mu.Lock()
+	m.pairGen++
+	gen := m.pairGen
 	oldPair := m.activePair
 	oldPendingDirect := m.pendingDirectPeerID
 	m.activePair = nil
 	m.pendingDirectPeerID = ""
 	m.mu.Unlock()
 	if oldPair != nil {
-		oldPair.Cancel()
+		m.closeRelayCall(func() error { oldPair.Cancel(); return nil })
 	}
 	if oldPendingDirect != "" {
 		_, _ = host.RevokePeer(oldPendingDirect)
@@ -833,13 +984,23 @@ func (m *relayManager) startPairing(ctx context.Context, p RelayPairStartParams)
 		ExpiresAt:   handle.ExpiresAt.UTC().Format(time.RFC3339Nano),
 	}
 	m.mu.Lock()
+	if m.closed || m.host != host || m.pairGen != gen {
+		m.mu.Unlock()
+		m.closeRelayCall(func() error { handle.Cancel(); return nil })
+		return domain.ErrConflict
+	}
 	m.activePair = handle
 	m.lastPairedPeerID = ""
 	m.pairingView = view
 	m.mu.Unlock()
 
 	go func(hnd *relay.PairingSessionHandle) {
-		res, werr := hnd.WaitForPeer(context.Background())
+		waitCtx, cancel := context.WithDeadline(m.app.lifecycleCtx(), hnd.ExpiresAt)
+		defer cancel()
+		res, werr := hnd.WaitForPeer(waitCtx)
+		if waitCtx.Err() != nil {
+			m.closeRelayCall(func() error { hnd.Cancel(); return nil })
+		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if m.activePair != hnd {
@@ -869,6 +1030,7 @@ func (m *relayManager) startPairing(ctx context.Context, p RelayPairStartParams)
 
 func (m *relayManager) cancelPairing() {
 	m.mu.Lock()
+	m.pairGen++
 	pair := m.activePair
 	host := m.host
 	pendingDirect := m.pendingDirectPeerID
@@ -878,7 +1040,7 @@ func (m *relayManager) cancelPairing() {
 	m.pairingView = domain.RelayPairingView{}
 	m.mu.Unlock()
 	if pair != nil {
-		pair.Cancel()
+		m.closeRelayCall(func() error { pair.Cancel(); return nil })
 	}
 	if pendingDirect != "" {
 		if host != nil {
@@ -895,6 +1057,8 @@ func (m *relayManager) createDirectInvite(ctx context.Context, label string) err
 		return err
 	}
 	m.mu.Lock()
+	m.pairGen++
+	gen := m.pairGen
 	oldPendingDirect := m.pendingDirectPeerID
 	m.pendingDirectPeerID = ""
 	m.mu.Unlock()
@@ -907,10 +1071,13 @@ func (m *relayManager) createDirectInvite(ctx context.Context, label string) err
 	}
 	pngBytes, _ := relay.RenderQRPNG(inv.QRURI, 320)
 	m.mu.Lock()
-	if m.activePair != nil {
-		m.activePair.Cancel()
-		m.activePair = nil
+	if m.closed || m.host != host || m.pairGen != gen {
+		m.mu.Unlock()
+		_, _ = host.RevokePeer(inv.Peer.PeerID)
+		return domain.ErrConflict
 	}
+	oldPair := m.activePair
+	m.activePair = nil
 	m.pendingDirectPeerID = inv.Peer.PeerID
 	m.lastPairedPeerID = ""
 	m.pairingView = domain.RelayPairingView{
@@ -920,6 +1087,9 @@ func (m *relayManager) createDirectInvite(ctx context.Context, label string) err
 		QRPNGBase64: base64.StdEncoding.EncodeToString(pngBytes),
 	}
 	m.mu.Unlock()
+	if oldPair != nil {
+		m.closeRelayCall(func() error { oldPair.Cancel(); return nil })
+	}
 	return nil
 }
 
@@ -950,29 +1120,24 @@ func (m *relayManager) clientPair(ctx context.Context, p RelayClientPairParams) 
 	}
 
 	hostID := domain.ID()
-	m.mu.Lock()
-	st := m.loadClientFileLocked()
-	// Deduplicate by PeerID + RelayURL
-	replaced := false
-	for i := range st.Hosts {
-		if st.Hosts[i].Credential != nil &&
-			st.Hosts[i].Credential.PeerID == res.Credential.PeerID &&
-			st.Hosts[i].Credential.RelayURL == res.Credential.RelayURL {
-			hostID = st.Hosts[i].ID
-			st.Hosts[i].Credential = res.Credential
-			replaced = true
-			break
+	if err := m.updateClientFile(ctx, func(st *relayClientStateFile) bool {
+		for i := range st.Hosts {
+			host := &st.Hosts[i]
+			if host.Credential != nil && host.Credential.PeerID == res.Credential.PeerID &&
+				host.Credential.RelayURL == res.Credential.RelayURL {
+				hostID = host.ID
+				host.Credential = res.Credential
+				return true
+			}
 		}
-	}
-	if !replaced {
 		st.Hosts = append(st.Hosts, savedRemoteHostRecord{ID: hostID, Credential: res.Credential})
+		return true
+	}); err != nil {
+		return err
 	}
-	saveErr := m.saveClientFileLocked(st)
+	m.mu.Lock()
 	m.clientErr = ""
 	m.mu.Unlock()
-	if saveErr != nil {
-		return saveErr
-	}
 	if p.ConnectNow {
 		return m.clientConnectByID(ctx, hostID)
 	}
@@ -980,36 +1145,55 @@ func (m *relayManager) clientPair(ctx context.Context, p RelayClientPairParams) 
 }
 
 func (m *relayManager) clientConnectByID(ctx context.Context, hostID string) error {
-	m.mu.Lock()
-	st := m.loadClientFileLocked()
 	var target *savedRemoteHostRecord
-	for i := range st.Hosts {
-		if st.Hosts[i].ID == hostID {
-			cp := st.Hosts[i]
-			target = &cp
+	st := m.loadClientFile()
+	for _, host := range st.Hosts {
+		if host.ID == hostID {
+			target = &host
 			break
 		}
-	}
-	oldClient := m.client
-	m.client = nil
-	m.clientHostID = ""
-	m.clientRTTMs = 0
-	m.clientErr = ""
-	m.mu.Unlock()
-
-	if oldClient != nil {
-		_ = oldClient.Close(1000, "Switching host")
 	}
 	if target == nil || target.Credential == nil {
 		return fmt.Errorf("%w: remote host %q not found", domain.ErrNotFound, hostID)
 	}
 
-	var cl *relay.KephalRelayClient
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return domain.ErrConflict
+	}
+	m.clientGen++
+	gen := m.clientGen
+	oldClient, oldCancel := m.client, m.clientCancel
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	m.clientCancel = cancel
+	m.connectingHostID = hostID
+	m.client = nil
+	m.clientHostID = ""
+	m.clientRTTMs = 0
+	m.clientErr = ""
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		if m.clientGen == gen {
+			m.clientCancel = nil
+			m.connectingHostID = ""
+		}
+		m.mu.Unlock()
+	}()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldClient != nil {
+		m.closeRelayCall(func() error { return oldClient.Close(1000, "Switching host") })
+	}
 	cl, err := relay.Connect(ctx, target.Credential, relay.ClientConnectOptions{
 		Timeout: 20 * time.Second,
 		OnClose: func(_ int, reason string) {
 			m.mu.Lock()
-			if m.client == cl {
+			if m.clientGen == gen {
 				m.client = nil
 				m.clientHostID = ""
 				m.clientRTTMs = 0
@@ -1017,30 +1201,33 @@ func (m *relayManager) clientConnectByID(ctx context.Context, hostID string) err
 					m.clientErr = reason
 				}
 			}
-			for id, ch := range m.pendingClientR {
-				delete(m.pendingClientR, id)
-				select {
-				case ch <- relayRPCReply{ID: id, Error: "relay connection closed"}:
-				default:
-				}
-			}
 			m.mu.Unlock()
 		},
 		OnError: func(err error) {
-			if err == nil {
-				return
+			if err != nil {
+				m.mu.Lock()
+				if m.clientGen == gen {
+					m.clientErr = err.Error()
+				}
+				m.mu.Unlock()
 			}
-			m.mu.Lock()
-			m.clientErr = err.Error()
-			m.mu.Unlock()
 		},
 	})
 	if err != nil {
 		m.mu.Lock()
-		m.clientErr = err.Error()
+		if m.clientGen == gen {
+			m.clientErr = err.Error()
+		}
 		m.mu.Unlock()
 		return err
 	}
+
+	published := false
+	defer func() {
+		if !published {
+			m.closeRelayCall(func() error { return cl.Close(1000, "Disconnected") })
+		}
+	}()
 
 	cl.OnMessage("kephal.rpc", func(msg relay.E2EEMessage) {
 		var rep relayRPCReply
@@ -1052,6 +1239,10 @@ func (m *relayManager) clientConnectByID(ctx context.Context, hostID string) err
 			key = rep.ID
 		}
 		m.mu.Lock()
+		if m.clientGen != gen {
+			m.mu.Unlock()
+			return
+		}
 		ch := m.pendingClientR[key]
 		delete(m.pendingClientR, key)
 		m.mu.Unlock()
@@ -1060,66 +1251,97 @@ func (m *relayManager) clientConnectByID(ctx context.Context, hostID string) err
 		}
 	})
 
-	pingCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	rtt, _ := cl.Ping(pingCtx)
-	cancel()
+	var rtt time.Duration
+	pingCtx, stopPing := context.WithTimeout(ctx, 8*time.Second)
+	pingResult := make(chan time.Duration, 1)
+	err = m.relayCall(pingCtx, func() error {
+		value, err := cl.Ping(pingCtx)
+		pingResult <- value
+		return err
+	})
+	stopPing()
+	if err == nil {
+		rtt = <-pingResult
+	}
 
+	knownHost := false
+	if err := m.updateClientFile(ctx, func(st *relayClientStateFile) bool {
+		for i := range st.Hosts {
+			if st.Hosts[i].ID == hostID {
+				st.Hosts[i].LastConnectedAt = time.Now().UTC().Format(time.RFC3339Nano)
+				if st.Hosts[i].Credential != nil && cl.HostName != "" {
+					st.Hosts[i].Credential.HostName = cl.HostName
+				}
+				knownHost = true
+				return true
+			}
+		}
+		return false
+	}); err != nil {
+		return err
+	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.clientGen != gen || !knownHost {
+		return domain.ErrConflict
+	}
+	select {
+	case <-cl.Done():
+		return errors.New("relay connection closed during setup")
+	default:
+	}
 	m.client = cl
 	m.clientHostID = hostID
 	m.clientRTTMs = rtt.Milliseconds()
 	m.clientErr = ""
-	st = m.loadClientFileLocked()
-	for i := range st.Hosts {
-		if st.Hosts[i].ID == hostID {
-			st.Hosts[i].LastConnectedAt = time.Now().UTC().Format(time.RFC3339Nano)
-			if cl.HostName != "" {
-				st.Hosts[i].Credential.HostName = cl.HostName
-			}
-			break
-		}
-	}
-	_ = m.saveClientFileLocked(st)
-	m.mu.Unlock()
+	published = true
 	return nil
 }
 
-func (m *relayManager) clientDisconnect() {
+func (m *relayManager) detachClient(hostID string) (*relay.KephalRelayClient, context.CancelFunc) {
 	m.mu.Lock()
-	cl := m.client
-	m.client = nil
-	m.clientHostID = ""
+	defer m.mu.Unlock()
+	if hostID != "" && m.clientHostID != hostID && m.connectingHostID != hostID {
+		return nil, nil
+	}
+	m.clientGen++
+	cl, cancel := m.client, m.clientCancel
+	m.client, m.clientCancel = nil, nil
+	m.clientHostID, m.connectingHostID = "", ""
 	m.clientRTTMs = 0
 	m.clientErr = ""
-	m.mu.Unlock()
+	return cl, cancel
+}
+
+func (m *relayManager) clientDisconnect() {
+	cl, cancel := m.detachClient("")
+	if cancel != nil {
+		cancel()
+	}
 	if cl != nil {
-		_ = cl.Close(1000, "Disconnected")
+		m.closeRelayCall(func() error { return cl.Close(1000, "Disconnected") })
 	}
 }
 
-func (m *relayManager) clientRemoveHost(hostID string) error {
-	m.mu.Lock()
-	var toClose *relay.KephalRelayClient
-	if m.clientHostID == hostID {
-		toClose = m.client
-		m.client = nil
-		m.clientHostID = ""
-		m.clientRTTMs = 0
+func (m *relayManager) clientRemoveHost(ctx context.Context, hostID string) error {
+	if hostID == "" {
+		return domain.ErrInvalid
 	}
-	st := m.loadClientFileLocked()
-	kept := make([]savedRemoteHostRecord, 0, len(st.Hosts))
-	for _, rec := range st.Hosts {
-		if rec.ID != hostID {
-			kept = append(kept, rec)
-		}
+	if err := m.updateClientFile(ctx, func(st *relayClientStateFile) bool {
+		prev := len(st.Hosts)
+		st.Hosts = slices.DeleteFunc(st.Hosts, func(host savedRemoteHostRecord) bool { return host.ID == hostID })
+		return len(st.Hosts) != prev
+	}); err != nil {
+		return err
 	}
-	st.Hosts = kept
-	err := m.saveClientFileLocked(st)
-	m.mu.Unlock()
-	if toClose != nil {
-		_ = toClose.Close(1000, "Removed")
+	cl, cancel := m.detachClient(hostID)
+	if cancel != nil {
+		cancel()
 	}
-	return err
+	if cl != nil {
+		m.closeRelayCall(func() error { return cl.Close(1000, "Removed") })
+	}
+	return nil
 }
 
 func (m *relayManager) clientPing(ctx context.Context) (time.Duration, error) {
@@ -1129,10 +1351,17 @@ func (m *relayManager) clientPing(ctx context.Context) (time.Duration, error) {
 	if cl == nil {
 		return 0, fmt.Errorf("%w: not connected to any remote host", domain.ErrConflict)
 	}
-	rtt, err := cl.Ping(ctx)
-	if err != nil {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	out := make(chan time.Duration, 1)
+	if err := m.relayCall(ctx, func() error {
+		rtt, err := cl.Ping(ctx)
+		out <- rtt
+		return err
+	}); err != nil {
 		return 0, err
 	}
+	rtt := <-out
 	m.mu.Lock()
 	if m.client == cl {
 		m.clientRTTMs = rtt.Milliseconds()
@@ -1142,15 +1371,16 @@ func (m *relayManager) clientPing(ctx context.Context) (time.Duration, error) {
 }
 
 func (m *relayManager) clientCallRPC(ctx context.Context, p RelayClientRPCParams) (json.RawMessage, error) {
-	m.mu.Lock()
-	cl := m.client
-	m.mu.Unlock()
-	if cl == nil {
-		return nil, fmt.Errorf("%w: not connected to any remote host", domain.ErrConflict)
-	}
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
 	reqID := domain.ID()
 	ch := make(chan relayRPCReply, 1)
 	m.mu.Lock()
+	cl := m.client
+	if cl == nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: not connected to any remote host", domain.ErrConflict)
+	}
 	m.pendingClientR[reqID] = ch
 	m.mu.Unlock()
 	defer func() {
@@ -1165,7 +1395,9 @@ func (m *relayManager) clientCallRPC(ctx context.Context, p RelayClientRPCParams
 		CommandID: p.CommandID,
 		Params:    p.Params,
 	}
-	if err := cl.SendMessage("kephal.rpc", env, &relay.MessageOptions{ID: reqID}); err != nil {
+	if err := m.relayCall(ctx, func() error {
+		return cl.SendMessage("kephal.rpc", env, &relay.MessageOptions{ID: reqID})
+	}); err != nil {
 		return nil, err
 	}
 	select {
@@ -1174,6 +1406,8 @@ func (m *relayManager) clientCallRPC(ctx context.Context, p RelayClientRPCParams
 			return nil, errors.New(rep.Error)
 		}
 		return rep.Result, nil
+	case <-cl.Done():
+		return nil, errors.New("relay connection closed")
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

@@ -555,7 +555,11 @@ func (s *desktop) runtimeEventEntry(c *ui.Context, p palette, v *sessionView, e 
 			titleCol = p.Danger
 			label = s.tr("Rate limit reached")
 		}
-		divider := s.centeredEventDivider(c, p, "ev-rl-"+e.ID, func() {
+		// The notice has its own entrance animation. Later meter updates
+		// should commit immediately even when the new value changes its width.
+		quotaPalette := p
+		quotaPalette.Transition = ui.ElementTransition{Duration: -1}
+		divider := s.centeredEventDivider(c, quotaPalette, "ev-rl-"+e.ID, func() {
 			ui.Icon(c, kubai.Gauge()).FontSize(12).TextColor(toneCol).Shrink(0)
 			ui.Text(c, label).FontSize(11.5).FontWeight(580).TextColor(titleCol).SingleLine().Shrink(0)
 			if limitName != "" {

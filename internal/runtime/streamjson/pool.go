@@ -43,7 +43,7 @@ type warmSession struct {
 	closeOnce      sync.Once
 }
 
-func newWarmSession(threadKey, launchSig string, proc *stdio.Process, life context.Context, closeLife context.CancelFunc) *warmSession {
+func newWarmSession(threadKey, launchSig string, proc *stdio.Process, life context.Context, closeLife context.CancelFunc) (*warmSession, <-chan stdio.Packet, func()) {
 	s := &warmSession{
 		threadKey: threadKey,
 		launchSig: launchSig,
@@ -52,8 +52,9 @@ func newWarmSession(threadKey, launchSig string, proc *stdio.Process, life conte
 		closeLife: closeLife,
 		dead:      make(chan struct{}),
 	}
+	ch, detach := s.beginTurn()
 	go s.pump()
-	return s
+	return s, ch, detach
 }
 
 func (s *warmSession) pump() {
@@ -132,11 +133,11 @@ func (s *warmSession) close() {
 		return
 	}
 	s.closeOnce.Do(func() {
-		if s.proc != nil {
-			s.proc.Close()
-		}
 		if s.closeLife != nil {
 			s.closeLife()
+		}
+		if s.proc != nil {
+			s.proc.Close()
 		}
 		if s.dead != nil {
 			<-s.dead

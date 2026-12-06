@@ -197,6 +197,9 @@ func (m *Manager) Invoke(ctx context.Context, pluginDir, handler string, payload
 
 	// Install webapi (fetch, Headers, Request, Response, URL, AbortController, Streams).
 	httpClient, allowReq := buildSafeNetClient(ps)
+	if httpClient != nil {
+		defer httpClient.CloseIdleConnections()
+	}
 	webAPI, err := webapi.Install(loop, webapi.Options{
 		Client:  httpClient,
 		Allow:   allowReq,
@@ -245,7 +248,7 @@ func (m *Manager) Invoke(ctx context.Context, pluginDir, handler string, payload
 	defer func() { _ = nodeAPI.Close() }()
 
 	col := &runCollector{pluginID: man.ID}
-	if err := bindHostSDK(rt, man, ps, m.kv, opts, col); err != nil {
+	if err := bindHostSDK(execCtx, rt, man, ps, m.kv, opts, col); err != nil {
 		return domain.PluginInvokeResult{OK: false, PluginID: man.ID, Handler: fnName, Error: err.Error()}, err
 	}
 

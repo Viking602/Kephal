@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ type browserView struct {
 	refreshing        bool
 	refreshPending    bool
 	prewarmed         bool
+	ensuringEngine    bool
 	autoOpenedDefault bool
 	openingTabs       int
 	previewQueue      []localWebPreview
@@ -37,12 +39,15 @@ type browserView struct {
 	ntpDraft          string
 	findOpen          bool
 	findQuery         string
+	findSeq           uint64
+	findCancel        context.CancelFunc
 	menuOpen          bool
 	fullscreenSeen    uint64
 	library           browserLibraryView
 	lastContextMenu   browserMenuID
 	filePickerBusy    bool
 	wakeRequested     uint64
+	wakeErr           string
 	site              browserSiteView
 	dialogInput       string
 	dialogID          uint64
@@ -128,8 +133,10 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 		var activePtr *browser.TabRecord
 		if hasTab {
 			activePtr = &activeTab
-			if activeTab.Residency.Phase == browser.PhaseHibernated && v.wakeRequested != activeTab.Snapshot.TabID {
+			if activeTab.Residency.Phase == browser.PhaseHibernated && s.connected && s.ctx != nil &&
+				v.wakeRequested != activeTab.Snapshot.TabID {
 				v.wakeRequested = activeTab.Snapshot.TabID
+				v.wakeErr = ""
 				s.browserTabAction(t.ID, v, activeTab.Snapshot.TabID, "focus", false)
 			}
 		}
@@ -237,6 +244,13 @@ func (s *desktop) browser(c *ui.Context, p palette, t domain.Thread, v *browserV
 				if activeTab.Residency.Phase == browser.PhaseHibernated || activeTab.Residency.Phase == browser.PhaseWaking {
 					ui.Column(c.Key("browser-wake-overlay")).Absolute().Fill().Center().Gap(6).
 						Background(p.Surface.Alpha(0.84)).Children(func() {
+						if v.wakeRequested == tabID && v.wakeErr != "" {
+							ui.Text(c, v.wakeErr).FontSize(12.5).TextColor(p.Danger)
+							nebulaSecondaryButton(c, p, "browser-retry-wake", s.tr("Retry"), nil, 26, !s.connected, func() {
+								v.wakeRequested, v.wakeErr = 0, ""
+							})
+							return
+						}
 						ui.Text(c, s.tr("Waking hibernated tab…")).FontSize(12.5).FontWeight(560).TextColor(p.Text)
 					})
 				}

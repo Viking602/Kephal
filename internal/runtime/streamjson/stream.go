@@ -90,13 +90,15 @@ type SubagentStep struct {
 // stream-json runtime (such as Claude Code's `control_request` / `can_use_tool`
 // for AskUserQuestion or tool permissions).
 type ControlRequest struct {
-	RequestID string
-	Subtype   string
-	ToolName  string
-	ItemID    string
-	Method    string
-	Summary   string
-	Input     json.RawMessage
+	RequestID   string
+	Subtype     string
+	ToolName    string
+	ItemID      string
+	Method      string
+	Summary     string
+	Input       json.RawMessage
+	AutoDecline bool
+	Cancelled   bool
 }
 
 // ControlResponder is optionally implemented by codecs that handle inbound
@@ -490,7 +492,9 @@ func (a Adapter) executeAttempt(
 				closeLife()
 				return agent.Result(domain.Failed, err.Error()), false
 			}
-			sess = newWarmSession(spec.Thread.ID, launchSig, p, life, closeLife)
+			var preAttached <-chan stdio.Packet
+			sess, preAttached, detach = newWarmSession(spec.Thread.ID, launchSig, p, life, closeLife)
+			packets = preAttached
 			a.Pool.register(sess)
 			proc = p
 		}
@@ -519,24 +523,29 @@ func (a Adapter) executeAttempt(
 		if c.Kind == "cancel" {
 			return agent.Result(domain.Cancelled, "Cancelled before sending the message."), false
 		}
+		if c.Kind == "steer" && c.ID != "" {
+			_ = sink.Update(agent.Update{ID: c.ID, Kind: "steer", Status: "declined"})
+		}
 	default:
 	}
 
 	if usePool {
-		var ch <-chan stdio.Packet
-		ch, detach = sess.beginTurn()
-		if ch == nil {
-			if reused && allowReuse && ctx.Err() == nil {
-				return agent.Outcome{}, true
+		if packets == nil {
+			var ch <-chan stdio.Packet
+			ch, detach = sess.beginTurn()
+			if ch == nil {
+				if reused && allowReuse && ctx.Err() == nil {
+					return agent.Outcome{}, true
+				}
+				return agent.Result(domain.Failed, "Provider exited before accepting input."), false
 			}
-			return agent.Result(domain.Failed, "Provider exited before accepting input."), false
+			packets = ch
 		}
-		packets = ch
 	} else {
 		packets = proc.Packets
 	}
 
-	if err := proc.Write(inputPayload); err != nil {
+	if err := proc.WriteContext(ctx, inputPayload); err != nil {
 		if ctx.Err() != nil {
 			return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
 		}
@@ -582,22 +591,21 @@ func (a Adapter) executeAttempt(
 			},
 		}
 	}
-	expireControls := func(now time.Time) {
+	replyControl := func(req ControlRequest, decision string) error {
+		return proc.WriteContext(ctx, buildControlReply(req, decision))
+	}
+	expireControls := func(now time.Time) error {
 		for id, pc := range pendingControls {
 			if pc.expires.IsZero() || now.Before(pc.expires) {
 				continue
 			}
-			_ = proc.Write(buildControlReply(pc.req, "decline"))
+			if err := replyControl(pc.req, "decline"); err != nil {
+				return err
+			}
 			_ = sink.ApprovalResolved(id, "expired")
 			delete(pendingControls, id)
 		}
-	}
-	cancelControls := func() {
-		for id, pc := range pendingControls {
-			_ = proc.Write(buildControlReply(pc.req, "decline"))
-			_ = sink.ApprovalResolved(id, "expired")
-			delete(pendingControls, id)
-		}
+		return nil
 	}
 	controlExpiryTick := time.NewTicker(time.Second)
 	defer controlExpiryTick.Stop()
@@ -627,28 +635,36 @@ func (a Adapter) executeAttempt(
 	for {
 		select {
 		case <-ctx.Done():
-			cancelControls()
 			proc.Kill()
 			_ = proc.Wait()
 			return agent.Result(domain.Interrupted, "Stopped when the application closed."), false
 		case <-awaitInit:
 			return agent.Result(domain.Failed, "The provider did not initialize its session before the timeout."), false
 		case now := <-controlExpiryTick.C:
-			if len(pendingControls) > 0 {
-				expireControls(now)
+			if err := expireControls(now); err != nil {
+				return agent.Result(domain.Failed, "The runtime could not receive the expired approval response: "+err.Error()), false
 			}
-		case c := <-controls:
+		case c, ok := <-controls:
+			if !ok {
+				controls = nil
+				continue
+			}
 			switch c.Kind {
 			case "cancel":
-				cancelControls()
 				proc.Kill()
 				_ = proc.Wait()
 				return agent.Result(domain.Interrupted, "The managed provider process exited after interruption."), false
 			case "approval":
 				if pc, ok := pendingControls[c.ID]; ok {
 					delete(pendingControls, c.ID)
-					_ = proc.Write(buildControlReply(pc.req, c.Decision))
+					if err := replyControl(pc.req, c.Decision); err != nil {
+						return agent.Result(domain.Failed, "The runtime could not receive the approval response: "+err.Error()), false
+					}
 					_ = sink.ApprovalResolved(c.ID, "resolved")
+				}
+			case "steer":
+				if c.ID != "" {
+					_ = sink.Update(agent.Update{ID: c.ID, Kind: "steer", Status: "declined"})
 				}
 			}
 		case packet, ok := <-packets:
@@ -717,8 +733,19 @@ func (a Adapter) executeAttempt(
 				if strings.TrimSpace(cr.RequestID) == "" {
 					continue
 				}
-				if len(pendingControls) >= 8 {
-					_ = proc.Write(buildControlReply(cr, "decline"))
+				if cr.Cancelled {
+					for id, pc := range pendingControls {
+						if pc.req.RequestID == cr.RequestID {
+							_ = sink.ApprovalResolved(id, "expired")
+							delete(pendingControls, id)
+						}
+					}
+					continue
+				}
+				if cr.AutoDecline || len(pendingControls) >= 8 {
+					if err := replyControl(cr, "decline"); err != nil {
+						return agent.Result(domain.Failed, "The runtime could not receive the declined approval: "+err.Error()), false
+					}
 					continue
 				}
 				method := strings.TrimSpace(cr.Method)
@@ -742,7 +769,9 @@ func (a Adapter) executeAttempt(
 					ExpiresAt: now.UTC().Add(ttl),
 				}
 				if err := sink.Approval(appr); err != nil {
-					_ = proc.Write(buildControlReply(cr, "decline"))
+					if replyErr := replyControl(cr, "decline"); replyErr != nil {
+						return agent.Result(domain.Failed, "The runtime could not receive the declined approval: "+replyErr.Error()), false
+					}
 					continue
 				}
 				pendingControls[appr.ID] = pendingControl{req: cr, expires: appr.ExpiresAt}
@@ -873,7 +902,7 @@ func (a Adapter) executeAttempt(
 					if denied && e.Result.State == domain.Completed {
 						return agent.Result(domain.Failed, "The runtime reported a permission denial."), false
 					}
-					if e.Result.State == domain.Completed && !denied && received && bound != "" && ctx.Err() == nil && sess.alive() {
+					if e.Result.State == domain.Completed && !denied && len(pendingControls) == 0 && received && bound != "" && ctx.Err() == nil && sess.alive() {
 						sess.sessionID = bound
 						if activeModel != "" {
 							sess.model = activeModel

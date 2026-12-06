@@ -601,34 +601,37 @@ func (ins *Installer) Cancel() {
 // StartDownload begins an asynchronous resumable engine install from sourceURL (or
 // KEPHAL_BROWSER_ENGINE_SOURCE). Calls onDone when complete.
 func (ins *Installer) StartDownload(ctx context.Context, sourceOverride string, onDone func(*InstalledEngine, error)) InstallState {
+	src := strings.TrimSpace(sourceOverride)
+	if src == "" {
+		src = ins.sourceURL
+	}
+	// Probe the disk before taking the lock used by status polling.
+	var installed *InstalledEngine
+	if src == "" {
+		installed, _ = ResolveInstalledEngine(ins.dataDir)
+	}
 	ins.mu.Lock()
 	if ins.state.Status == EngineDownloading || ins.state.Status == EngineVerifying {
 		st := ins.state
 		ins.mu.Unlock()
 		return st
 	}
-	src := strings.TrimSpace(sourceOverride)
-	if src == "" {
-		src = ins.sourceURL
-	}
 	// When a browser engine is already bundled alongside the app installation,
 	// do not download a duplicate runtime into <dataDir>/browser-engine unless
 	// an explicit custom source override was supplied.
-	if src == "" {
-		if existing, err := ResolveInstalledEngine(ins.dataDir); err == nil && existing.Bundled {
-			ins.state = InstallState{
-				Status:     EngineInstalled,
-				Version:    existing.Version,
-				BinaryPath: existing.BinaryPath,
-				Bundled:    true,
-			}
-			st := ins.state
-			ins.mu.Unlock()
-			if onDone != nil {
-				go onDone(existing, nil)
-			}
-			return st
+	if installed != nil && installed.Bundled {
+		ins.state = InstallState{
+			Status:     EngineInstalled,
+			Version:    installed.Version,
+			BinaryPath: installed.BinaryPath,
+			Bundled:    true,
 		}
+		st := ins.state
+		ins.mu.Unlock()
+		if onDone != nil {
+			go onDone(installed, nil)
+		}
+		return st
 	}
 	dlCtx, cancel := context.WithCancel(ctx)
 	ins.cancel = cancel
@@ -650,11 +653,7 @@ func (ins *Installer) StartDownload(ctx context.Context, sourceOverride string, 
 	ins.mu.Unlock()
 
 	go func() {
-		defer func() {
-			ins.mu.Lock()
-			ins.cancel = nil
-			ins.mu.Unlock()
-		}()
+		defer cancel()
 		var eng *InstalledEngine
 		var err error
 		if src != "" {
@@ -665,6 +664,7 @@ func (ins *Installer) StartDownload(ctx context.Context, sourceOverride string, 
 			eng, err = ins.installOfficialCEF(dlCtx, cefIndexURL)
 		}
 		ins.mu.Lock()
+		ins.cancel = nil
 		if err != nil {
 			ins.state.Status = EngineFailed
 			ins.state.Error = err.Error()

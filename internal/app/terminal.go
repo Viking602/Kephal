@@ -108,17 +108,17 @@ type terminalSession struct {
 type terminals struct {
 	mu       sync.Mutex
 	sessions map[string]*terminalSession
+	closed   bool
 }
 
-// lockIfExited reserves a finished session for replacement. The caller
-// unlocks it after starting the new shell or abandoning the attempt.
-func (s *terminalSession) lockIfExited() bool {
+func (s *terminalSession) isExited() bool {
 	s.mu.Lock()
-	if _, running, _ := s.term.Status(); running {
-		s.mu.Unlock()
-		return false
+	defer s.mu.Unlock()
+	if s.closed {
+		return true
 	}
-	return true
+	_, running, _ := s.term.Status()
+	return !running
 }
 
 func (s *terminalSession) attach(owner string, p TerminalControl) (TerminalAttachment, error) {
@@ -157,13 +157,25 @@ func (s *terminalSession) attachDirect(owner string, p TerminalControl, onStop f
 
 func (s *terminalSession) control(owner, method string, p TerminalControl) (any, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, domain.ErrNotFound
 	}
 	if owner == "" || s.owner != owner {
+		s.mu.Unlock()
 		return nil, domain.ErrConflict
 	}
+	if method == "stop" {
+		s.closed = true
+		cancel := s.cancel
+		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return true, s.term.Close()
+	}
+	attached := s.scope
+	s.mu.Unlock()
 	var err error
 	switch method {
 	case "colors":
@@ -173,7 +185,6 @@ func (s *terminalSession) control(owner, method string, p TerminalControl) (any,
 	case "frame":
 		return s.term.Snapshot(p.After), nil
 	case "stream":
-		attached := s.scope
 		return ipc.Stream(func(ctx context.Context, emit func(any) error) error {
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
@@ -209,8 +220,6 @@ func (s *terminalSession) control(owner, method string, p TerminalControl) (any,
 		err = s.term.Ratio(p.Split, p.Ratio)
 	case "closePane":
 		err = s.term.ClosePane(p.Pane)
-	case "stop":
-		err = s.closeLocked()
 	default:
 		return nil, domain.ErrInvalid
 	}
@@ -222,17 +231,15 @@ func (s *terminalSession) control(owner, method string, p TerminalControl) (any,
 
 func (s *terminalSession) close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closeLocked()
-}
-
-func (s *terminalSession) closeLocked() error {
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
-	if s.cancel != nil {
-		s.cancel()
+	cancel := s.cancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 	return s.term.Close()
 }
@@ -286,17 +293,24 @@ func (a *App) StopThreadTerminal(threadID, attachment string) error {
 
 func (a *App) stopThreadTerminal(threadID, attachment string, expected *terminalSession) error {
 	a.terminals.mu.Lock()
-	defer a.terminals.mu.Unlock()
 	cur := a.terminals.sessions[threadID]
 	if cur == nil {
+		a.terminals.mu.Unlock()
 		return nil
 	}
 	if expected != nil && cur != expected {
+		a.terminals.mu.Unlock()
 		return domain.ErrConflict
 	}
+	a.terminals.mu.Unlock()
+
 	result, err := cur.control(attachment, "stop", TerminalControl{})
 	if result != nil {
-		delete(a.terminals.sessions, threadID)
+		a.terminals.mu.Lock()
+		if a.terminals.sessions[threadID] == cur {
+			delete(a.terminals.sessions, threadID)
+		}
+		a.terminals.mu.Unlock()
 	}
 	return err
 }
@@ -337,47 +351,92 @@ func (a *App) resolveSessionTerminal(ctx context.Context, p TerminalParams) (*te
 	if p.Attachment == "" || p.Protocol != NativeTerminalProtocol {
 		return nil, fmt.Errorf("%w: incompatible terminal attachment", domain.ErrInvalid)
 	}
-	a.terminals.mu.Lock()
-	defer a.terminals.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	sessions := a.terminals.sessions
-	replacedID := p.ThreadID
-	finished := sessions[p.ThreadID]
-	if finished != nil {
-		if !p.Reopen || !finished.lockIfExited() {
-			return finished, nil
+	if a.isStopping() {
+		return nil, domain.ErrConflict
+	}
+
+	a.terminals.mu.Lock()
+	if cur := a.terminals.sessions[p.ThreadID]; cur != nil {
+		if !p.Reopen || !cur.isExited() {
+			a.terminals.mu.Unlock()
+			return cur, nil
 		}
-	} else if len(sessions) >= 4 {
-		for id, candidate := range sessions {
-			if candidate.lockIfExited() {
-				replacedID, finished = id, candidate
+	} else if len(a.terminals.sessions) >= 4 {
+		hasExited := false
+		for _, candidate := range a.terminals.sessions {
+			if candidate.isExited() {
+				hasExited = true
 				break
 			}
 		}
-		if finished == nil {
+		if !hasExited {
+			a.terminals.mu.Unlock()
 			return nil, fmt.Errorf("%w: exit a shell before opening another terminal", domain.ErrConflict)
 		}
 	}
-	if finished != nil {
-		defer finished.mu.Unlock()
-	}
+	a.terminals.mu.Unlock()
+
+	// Query DB, read runtime settings, and spawn the ConPTY/PTY outside a.terminals.mu
+	// so terminal setup never creates an AB-BA lock cycle with a.mu or blocks status/control RPCs.
 	thread, err := a.db.Thread(p.ThreadID)
 	if err != nil {
 		return nil, err
 	}
-	opts := terminal.Options{Command: tern.BuildPlainShellCommand(a.runtimeSettings().CLITerminal), Dir: thread.Worktree, Colors: p.Colors}
+	opts := terminal.Options{
+		Command: tern.BuildPlainShellCommand(a.runtimeSettings().CLITerminal),
+		Dir:     thread.Worktree,
+		Colors:  p.Colors,
+	}
 	term, err := terminal.Start(opts, opts)
 	if err != nil {
 		return nil, err
 	}
-	if finished != nil {
-		_ = finished.closeLocked()
+
+	var toClose []*terminalSession
+	a.terminals.mu.Lock()
+	if a.terminals.closed || ctx.Err() != nil {
+		a.terminals.mu.Unlock()
+		_ = term.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, domain.ErrConflict
+	}
+	sessions := a.terminals.sessions
+	if cur := sessions[p.ThreadID]; cur != nil {
+		if !p.Reopen || !cur.isExited() {
+			a.terminals.mu.Unlock()
+			_ = term.Close()
+			return cur, nil
+		}
+		delete(sessions, p.ThreadID)
+		toClose = append(toClose, cur)
+	} else if len(sessions) >= 4 {
+		var replacedID string
+		for id, candidate := range sessions {
+			if candidate.isExited() {
+				replacedID = id
+				toClose = append(toClose, candidate)
+				break
+			}
+		}
+		if replacedID == "" {
+			a.terminals.mu.Unlock()
+			_ = term.Close()
+			return nil, fmt.Errorf("%w: exit a shell before opening another terminal", domain.ErrConflict)
+		}
 		delete(sessions, replacedID)
 	}
 	s := &terminalSession{term: term}
 	sessions[p.ThreadID] = s
+	a.terminals.mu.Unlock()
+
+	for _, old := range toClose {
+		_ = old.close()
+	}
 	return s, nil
 }
 
@@ -398,6 +457,7 @@ func (a *App) closeThreadTerminals(threadIDs []string) {
 
 func (a *App) closeTerminals() {
 	a.terminals.mu.Lock()
+	a.terminals.closed = true
 	sessions := a.terminals.sessions
 	a.terminals.sessions = make(map[string]*terminalSession)
 	a.terminals.mu.Unlock()

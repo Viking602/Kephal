@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -17,12 +18,14 @@ import (
 )
 
 type extUIState struct {
-	loaded  bool
-	loading bool
-	saving  bool
-	err     string
-	info    string
-	state   domain.ExtensionsState
+	loaded     bool
+	loading    bool
+	saving     bool
+	err        string
+	info       string
+	state      domain.ExtensionsState
+	loadCancel context.CancelFunc
+	loadGen    uint64
 
 	subTab      int // 0=Skills, 1=MCP, 2=Plugins, 3=Hooks, 4=Host Import
 	skillQuery  string
@@ -210,28 +213,9 @@ func (s *desktop) activeExtensionsProjectPath() string {
 }
 
 func (s *desktop) loadExtensionsForProject(projectPath string) {
-	if s.ctx == nil {
-		return
-	}
-	s.ext.loading = true
-	go func() {
-		var st domain.ExtensionsState
-		err := s.client.Call(s.ctx, "extensions.get", "", app.ExtensionsQueryParams{
-			Worktree:    projectPath,
-			ProjectPath: projectPath,
-			IncludeHost: true,
-		}, &st)
-		s.post(func() {
-			s.ext.loading = false
-			if err != nil {
-				s.pushErrorToast(err.Error())
-				return
-			}
-			s.ext.state = st
-			s.ext.loaded = true
-			s.ext.err = ""
-		})
-	}()
+	s.loadExtensionState(app.ExtensionsQueryParams{
+		Worktree: projectPath, ProjectPath: projectPath, IncludeHost: true,
+	}, false)
 }
 
 func (s *desktop) activeExtensionsWorktree() string {
@@ -245,8 +229,13 @@ func (s *desktop) activeExtensionsWorktree() string {
 }
 
 func (s *desktop) invalidateComposerCommands() {
+	s.runtimeCmdProbeGen++
+	for _, cancel := range s.runtimeCmdFetching {
+		cancel()
+	}
 	clear(s.runtimeCommands)
 	clear(s.runtimeCmdFetching)
+	clear(s.runtimeCmdFailedAt)
 }
 
 func (s *desktop) loadExtensions(includeHost bool) {
@@ -254,20 +243,32 @@ func (s *desktop) loadExtensions(includeHost bool) {
 }
 
 func (s *desktop) loadExtensionsWithToast(includeHost, notify bool) {
+	s.loadExtensionState(app.ExtensionsQueryParams{
+		Worktree: s.activeExtensionsWorktree(), ProjectPath: s.activeExtensionsProjectPath(), IncludeHost: includeHost,
+	}, notify)
+}
+
+func (s *desktop) loadExtensionState(query app.ExtensionsQueryParams, notify bool) {
 	if s.ctx == nil {
 		return
 	}
+	if s.ext.loadCancel != nil {
+		s.ext.loadCancel()
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+	s.ext.loadCancel = cancel
+	s.ext.loadGen++
+	gen := s.ext.loadGen
 	s.ext.loading = true
-	wt := s.activeExtensionsWorktree()
-	projPath := s.activeExtensionsProjectPath()
 	go func() {
+		defer cancel()
 		var st domain.ExtensionsState
-		err := s.client.Call(s.ctx, "extensions.get", "", app.ExtensionsQueryParams{
-			Worktree:    wt,
-			ProjectPath: projPath,
-			IncludeHost: includeHost,
-		}, &st)
+		err := s.client.Call(ctx, "extensions.get", "", query, &st)
 		s.post(func() {
+			if gen != s.ext.loadGen {
+				return
+			}
+			s.ext.loadCancel = nil
 			s.ext.loading = false
 			if err != nil {
 				s.pushErrorToast(err.Error())
@@ -289,6 +290,9 @@ func (s *desktop) loadExtensionsWithToast(includeHost, notify bool) {
 }
 
 func (s *desktop) saveExtensionSettings(next domain.ExtensionSettings, feedbackMsg string) {
+	if s.ext.saving {
+		return
+	}
 	s.ext.err = ""
 	s.ext.info = ""
 	toastMsg := strings.TrimSpace(feedbackMsg)
@@ -2194,7 +2198,7 @@ func (s *desktop) agentScopeSelector(
 					})
 				}
 				if len(allRuntimes) > 7 {
-					ui.Scroll(c.Key("ext-scope-scroll-" + key)).MaxHeight(260).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(renderItems)
+					ui.Scroll(c.Key("ext-scope-scroll-"+key)).MaxHeight(260).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(renderItems)
 				} else {
 					renderItems()
 				}

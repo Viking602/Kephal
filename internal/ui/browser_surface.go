@@ -32,6 +32,7 @@ type browserSurfaceHub struct {
 	mu                sync.Mutex
 	sockPath          string
 	connecting        bool
+	connectCancel     context.CancelFunc
 	connectionVersion uint64
 	conn              *browser.SidecarConn
 	lastResize        map[uint64][3]int32
@@ -120,6 +121,7 @@ type browserSurfaceInputEvent struct {
 const (
 	browserRepaintBurstWindow = 350 * time.Millisecond
 	browserRepaintWatchdog    = 200 * time.Millisecond
+	browserResizeRetry        = 250 * time.Millisecond
 )
 
 type paceTimerHandle interface {
@@ -243,11 +245,7 @@ func newBrowserSurfaceHub() *browserSurfaceHub {
 }
 
 func (s *desktop) postSafe(fn func()) bool {
-	if s == nil || s.ctx == nil || s.ctx.Err() != nil || s.win == nil {
-		return false
-	}
-	s.win.Update(fn)
-	return true
+	return s != nil && s.post(fn)
 }
 
 func (h *browserSurfaceHub) syncConnect(ctx context.Context, sockPath string, ready bool, postSafe func(func()) bool) {
@@ -257,6 +255,10 @@ func (h *browserSurfaceHub) syncConnect(ctx context.Context, sockPath string, re
 	h.mu.Lock()
 	if !ready || sockPath == "" {
 		old := h.conn
+		if h.connectCancel != nil {
+			h.connectCancel()
+			h.connectCancel = nil
+		}
 		if h.sockPath != "" {
 			h.connectionVersion++
 		}
@@ -265,7 +267,7 @@ func (h *browserSurfaceHub) syncConnect(ctx context.Context, sockPath string, re
 		h.connecting = false
 		h.mu.Unlock()
 		if old != nil {
-			old.Close(false)
+			go old.Close(false)
 		}
 		return
 	}
@@ -274,6 +276,11 @@ func (h *browserSurfaceHub) syncConnect(ctx context.Context, sockPath string, re
 		return
 	}
 	old := h.conn
+	if h.connectCancel != nil {
+		h.connectCancel()
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	h.connectCancel = cancel
 	h.connectionVersion++
 	version := h.connectionVersion
 	h.conn = nil
@@ -285,11 +292,10 @@ func (h *browserSurfaceHub) syncConnect(ctx context.Context, sockPath string, re
 	h.mu.Unlock()
 
 	if old != nil {
-		old.Close(false)
+		go old.Close(false)
 	}
 
 	go func() {
-		dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 
 		var sc *browser.SidecarConn
@@ -310,6 +316,7 @@ func (h *browserSurfaceHub) syncConnect(ctx context.Context, sockPath string, re
 				h.mu.Lock()
 				if h.connectionVersion == version {
 					h.connectionVersion++
+					h.connectCancel = nil
 					h.conn = nil
 					h.connecting = false
 					h.repaintArmed = false
@@ -322,6 +329,9 @@ func (h *browserSurfaceHub) syncConnect(ctx context.Context, sockPath string, re
 					h.lastResizeAt = make(map[uint64]time.Time)
 					h.retryCount = make(map[uint64]int)
 					h.cursors = make(map[uint64]browser.CursorKind)
+				} else {
+					h.mu.Unlock()
+					return
 				}
 				h.mu.Unlock()
 				if postSafe != nil {
@@ -339,6 +349,7 @@ func (h *browserSurfaceHub) syncConnect(ctx context.Context, sockPath string, re
 			return
 		}
 		h.connecting = false
+		h.connectCancel = nil
 		if err != nil {
 			if h.sockPath == sockPath {
 				h.sockPath = ""
@@ -1218,9 +1229,9 @@ func (h *browserSurfaceHub) surfaceRefreshRate() float64 {
 	return fn()
 }
 
-func (h *browserSurfaceHub) sendResize(tabID uint64, wPt, hPt, scale float32) {
+func (h *browserSurfaceHub) sendResize(tabID uint64, wPt, hPt, scale float32) (retry bool) {
 	if h == nil || tabID == 0 || wPt < 1 || hPt < 1 {
-		return
+		return false
 	}
 	if scale <= 0 {
 		scale = 1
@@ -1231,30 +1242,30 @@ func (h *browserSurfaceHub) sendResize(tabID uint64, wPt, hPt, scale float32) {
 		int32(math.Round(float64(scale * 100))),
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.viewportW = float32(key[0])
 	h.viewportH = float32(key[1])
 	h.viewportScale = scale
 	conn := h.conn
 	if conn == nil {
-		h.mu.Unlock()
-		return
+		return false
 	}
 	if prev, ok := h.lastResize[tabID]; ok && prev == key {
-		h.mu.Unlock()
-		return
+		return false
 	}
-	h.lastResize[tabID] = key
-	h.lastResizeAt[tabID] = h.now()
-	h.retryCount[tabID] = 0
-	h.mu.Unlock()
-
-	_ = conn.Send(browser.HostMsg{
+	if err := conn.Send(browser.HostMsg{
 		Type:     "resize",
 		TabID:    tabID,
 		WidthPt:  float32(key[0]),
 		HeightPt: float32(key[1]),
 		Scale:    scale,
-	})
+	}); err != nil {
+		return true
+	}
+	h.lastResize[tabID] = key
+	h.lastResizeAt[tabID] = h.now()
+	h.retryCount[tabID] = 0
+	return false
 }
 
 // retryResizeIfStale re-dispatches a resize when a rendered frame's dimensions
@@ -1268,7 +1279,6 @@ func (h *browserSurfaceHub) retryResizeIfStale(tabID uint64, wPt, hPt, scale flo
 	if scale <= 0 {
 		scale = 1
 	}
-	const retryInterval = 250 * time.Millisecond
 	const maxRetries = 6
 	now := h.now()
 	h.mu.Lock()
@@ -1282,7 +1292,7 @@ func (h *browserSurfaceHub) retryResizeIfStale(tabID uint64, wPt, hPt, scale flo
 		return 0
 	}
 	if lastAt, ok := h.lastResizeAt[tabID]; ok {
-		if rem := retryInterval - now.Sub(lastAt); rem > 0 {
+		if rem := browserResizeRetry - now.Sub(lastAt); rem > 0 {
 			h.mu.Unlock()
 			return rem
 		}
@@ -1298,15 +1308,23 @@ func (h *browserSurfaceHub) retryResizeIfStale(tabID uint64, wPt, hPt, scale flo
 	more := h.retryCount[tabID] < maxRetries
 	h.mu.Unlock()
 
-	_ = conn.Send(browser.HostMsg{
+	err := conn.Send(browser.HostMsg{
 		Type:     "resize",
 		TabID:    tabID,
 		WidthPt:  float32(key[0]),
 		HeightPt: float32(key[1]),
 		Scale:    scale,
 	})
-	if more {
-		return retryInterval
+	if err != nil {
+		// A full outbox did not consume a resize attempt.
+		h.mu.Lock()
+		if h.conn == conn && h.lastResize[tabID] == key && h.lastResizeAt[tabID] == now {
+			h.retryCount[tabID]--
+		}
+		h.mu.Unlock()
+	}
+	if more || err != nil {
+		return browserResizeRetry
 	}
 	return 0
 }
@@ -1360,15 +1378,23 @@ func (h *browserSurfaceHub) close() {
 	if h == nil {
 		return
 	}
-	h.drainPendingFrames()
 	h.mu.Lock()
 	conn := h.conn
+	h.connectionVersion++
+	if h.connectCancel != nil {
+		h.connectCancel()
+		h.connectCancel = nil
+	}
 	h.conn = nil
 	h.sockPath = ""
 	h.connecting = false
 	h.mu.Unlock()
+	h.drainPendingFrames()
+	for tabID := range h.displayedRecycles {
+		h.dropTab(tabID)
+	}
 	if conn != nil {
-		conn.Close(false)
+		go conn.Close(false)
 	}
 }
 
@@ -1797,7 +1823,9 @@ func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabR
 		if scale <= 0 {
 			scale = 1
 		}
-		hub.sendResize(tabID, r.W, r.H, scale)
+		if hub.sendResize(tabID, r.W, r.H, scale) {
+			painter.After(browserResizeRetry)
+		}
 		if tex := hub.textures[tabID]; tex != nil {
 			w, h := ui.ImageSize(tex)
 			if _, _, matched := computeBrowserSurfacePaint(int(w), int(h), hub.frameScales[tabID], r.W, r.H, scale); !matched {

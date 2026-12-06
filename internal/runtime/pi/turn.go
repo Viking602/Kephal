@@ -259,14 +259,13 @@ func (t *rpcTurn) promptPayload() (string, []map[string]any) {
 }
 
 func (t *rpcTurn) run(ctx context.Context, controls <-chan agent.Control) (agent.Outcome, bool) {
-	events := make(chan rpcEnvelope, 128)
-	detach := t.conn.attach(events)
+	events, detach := t.conn.attach()
 	defer detach()
 
 	prompt, images := t.promptPayload()
 	// Handle Kephal's `/compact` slash command natively through Pi RPC `compact`.
 	if isCompactPrompt(prompt) {
-		return t.runCompact(ctx, prompt, events)
+		return t.runCompact(ctx, prompt, events, controls)
 	}
 
 	req := map[string]any{"message": prompt}
@@ -309,18 +308,10 @@ func (t *rpcTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 	defer stopLegacyTimer()
 
 	drainEvents := func() {
-		for {
-			select {
-			case ev, ok := <-events:
-				if !ok {
-					return
-				}
-				if t.handle(ev) {
-					settled = true
-					settledAbort = t.extractAborted(ev.Raw)
-				}
-			default:
-				return
+		for _, ev := range events.drain() {
+			if t.handle(ev) {
+				settled = true
+				settledAbort = t.extractAborted(ev.Raw)
 			}
 		}
 	}
@@ -353,7 +344,11 @@ func (t *rpcTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 				legacyC = legacyTimer.C
 			}
 
-		case ctrl := <-controls:
+		case ctrl, ok := <-controls:
+			if !ok {
+				controls = nil
+				continue
+			}
 			switch ctrl.Kind {
 			case "cancel":
 				if !t.cancelling {
@@ -384,18 +379,24 @@ func (t *rpcTurn) run(ctx context.Context, controls <-chan agent.Control) (agent
 					drainEvents()
 					return t.finish(ctx, t.cancelling, nil)
 				}
+				legacyTimer = time.NewTimer(legacySettleGrace)
+				legacyC = legacyTimer.C
 			}
 
 		case now := <-ticker.C:
 			t.expire(now)
 
-		case ev, ok := <-events:
-			if !ok {
+		case <-events.ready:
+			ev, hasMsg, closed := events.next()
+			if closed {
 				t.end("failed")
 				if t.cancelling {
 					return agent.Result(domain.Interrupted, "Pi confirmed interruption."), false
 				}
 				return agent.Result(domain.Failed, t.conn.exitError("prompt").Error()), false
+			}
+			if !hasMsg {
+				continue
 			}
 			t.sawAnyEvent = true
 			if t.handle(ev) {
@@ -420,7 +421,7 @@ func isCompactPrompt(prompt string) bool {
 	return p == "/compact" || strings.HasPrefix(p, "/compact ")
 }
 
-func (t *rpcTurn) runCompact(ctx context.Context, prompt string, events <-chan rpcEnvelope) (agent.Outcome, bool) {
+func (t *rpcTurn) runCompact(ctx context.Context, prompt string, events *rpcInbox, controls <-chan agent.Control) (agent.Outcome, bool) {
 	instructions := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(prompt), "/compact"))
 	fields := map[string]any{}
 	if instructions != "" {
@@ -439,6 +440,8 @@ func (t *rpcTurn) runCompact(ctx context.Context, prompt string, events <-chan r
 		tokensAfter  int64
 		err          error
 	}
+	compactCtx, cancelCompact := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancelCompact()
 	done := make(chan compactRes, 1)
 	go func() {
 		var data struct {
@@ -446,7 +449,7 @@ func (t *rpcTurn) runCompact(ctx context.Context, prompt string, events <-chan r
 			TokensBefore         int64  `json:"tokensBefore"`
 			EstimatedTokensAfter int64  `json:"estimatedTokensAfter"`
 		}
-		err := t.conn.call(ctx, "compact", fields, &data)
+		err := t.conn.call(compactCtx, "compact", fields, &data)
 		done <- compactRes{
 			summary:      data.Summary,
 			tokensBefore: data.TokensBefore,
@@ -454,18 +457,62 @@ func (t *rpcTurn) runCompact(ctx context.Context, prompt string, events <-chan r
 			err:          err,
 		}
 	}()
+	var stopAfter <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			t.conn.kill()
 			return agent.StoppedOutcome(ctx), false
-		case ev, ok := <-events:
+		case ctrl, ok := <-controls:
 			if !ok {
+				controls = nil
+				continue
+			}
+			switch ctrl.Kind {
+			case "cancel":
+				if !t.cancelling {
+					t.cancelling = true
+					cancelCompact()
+					t.cancel()
+					stopAfter = time.After(10 * time.Second)
+				}
+			case "approval":
+				t.decide(ctrl.ID, ctrl.Decision)
+			case "steer":
+				if ctrl.ID != "" {
+					_ = t.sink.Update(agent.Update{ID: ctrl.ID, Kind: "steer", Status: "declined"})
+				}
+			}
+		case <-stopAfter:
+			t.conn.kill()
+			return agent.Result(domain.Interrupted, "Pi did not stop compaction after interruption; the RPC process was terminated."), false
+		case <-events.ready:
+			ev, hasMsg, closed := events.next()
+			if closed {
+				if t.cancelling {
+					return agent.Result(domain.Interrupted, "Pi confirmed interruption."), false
+				}
 				return agent.Result(domain.Failed, t.conn.exitError("compact").Error()), false
+			}
+			if !hasMsg {
+				continue
 			}
 			t.handle(ev)
 		case res := <-done:
+			for _, ev := range events.drain() {
+				t.handle(ev)
+			}
 			if res.err != nil {
+				if t.cancelling {
+					_ = t.sink.Update(agent.Update{
+						ID:     "pi-compact-" + t.turnID,
+						Kind:   "event",
+						Title:  "compaction",
+						Text:   marshalJSONString(map[string]any{"status": "cancelled", "message": "Compaction interrupted."}),
+						Status: "failed",
+					})
+					return agent.Result(domain.Interrupted, "Compaction interrupted."), t.conn.alive()
+				}
 				_ = t.sink.Update(agent.Update{
 					ID:     "pi-compact-" + t.turnID,
 					Kind:   "event",

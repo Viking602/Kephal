@@ -436,13 +436,18 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 		if r.turn != "" {
 			cid = "compact-" + r.turn
 		}
-		return nil, r.sink.Update(agent.Update{
+		err := r.sink.Update(agent.Update{
 			ID:     cid,
 			Kind:   "event",
 			Title:  "compact",
 			Status: "completed",
 			Text:   `{"trigger":"` + trigger + `"}`,
 		})
+		if err == nil && r.compactOnly && r.turn == "" {
+			done := agent.Result(domain.Completed, "")
+			return &done, nil
+		}
+		return nil, err
 	case "model/rerouted":
 		if n.FromModel == "" && n.ToModel == "" {
 			return nil, nil
@@ -568,7 +573,12 @@ func (r *run) handle(ctx context.Context, msg envelope) (*agent.Outcome, error) 
 				return nil, err
 			}
 		}
-		return nil, r.sink.Update(u)
+		err := r.sink.Update(u)
+		if err == nil && r.compactOnly && r.turn == "" && !n.WillRetry {
+			failed := agent.Result(domain.Failed, strings.TrimSpace(n.Error.Message))
+			return &failed, nil
+		}
+		return nil, err
 	case "warning", "guardianWarning", "configWarning", "windows/worldWritableWarning":
 		body := strings.TrimSpace(n.Message)
 		if body == "" {

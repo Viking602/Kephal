@@ -385,6 +385,7 @@ func TestPiProbeAndAccount(t *testing.T) {
 	cfg := fakePiConfig(t,
 		domain.EnvVar{Key: "HOME", Value: home},
 		domain.EnvVar{Key: "USERPROFILE", Value: home},
+		domain.EnvVar{Key: "CODEX_HOME", Value: filepath.Join(home, ".codex")},
 		domain.EnvVar{Key: "PI_CODING_AGENT_DIR", Value: agentDir},
 		domain.EnvVar{Key: "DEEPSEEK_API_KEY", Value: "sk-test"},
 	)

@@ -12,18 +12,18 @@ import (
 )
 
 type computerUIState struct {
-	loaded                bool
-	loading               bool
-	toggling              bool
-	checkingUpdate        bool
-	waitingForPermissions bool
+	loaded                 bool
+	loading                bool
+	toggling               bool
+	checkingUpdate         bool
+	waitingForPermissions  bool
 	autoEnableAfterInstall bool
-	permPolling           bool
-	installPolling        bool
-	detailsExpanded       bool
-	state                 domain.ComputerState
-	err                   string
-	info                  string
+	permPolling            bool
+	installPolling         bool
+	detailsExpanded        bool
+	state                  domain.ComputerState
+	err                    string
+	info                   string
 }
 
 func (s *desktop) computerNavBadge() string {
@@ -43,7 +43,7 @@ func (s *desktop) computerNavBadge() string {
 }
 
 func (s *desktop) loadComputerStatus(freshProbe bool) {
-	if !s.connected || s.ctx == nil {
+	if !s.connected || s.ctx == nil || s.computer.loading {
 		return
 	}
 	s.computer.loading = true
@@ -275,6 +275,7 @@ func (s *desktop) ensureComputerInstallPoll() {
 	go func() {
 		ticker := time.NewTicker(700 * time.Millisecond)
 		defer ticker.Stop()
+		failures := 0
 		for {
 			select {
 			case <-s.ctx.Done():
@@ -285,9 +286,21 @@ func (s *desktop) ensureComputerInstallPoll() {
 				err := s.client.Call(ctx, "computer.install.status", "", nil, &job)
 				cancel()
 				if err != nil {
-					s.post(func() { s.computer.installPolling = false })
+					failures++
+					if failures < 3 {
+						continue
+					}
+					s.post(func() {
+						s.computer.installPolling = false
+						if s.computer.state.Install.Status == "running" {
+							s.computer.state.Install = domain.ComputerInstallJob{}
+						}
+						s.computer.autoEnableAfterInstall = false
+						s.pushErrorToast(err.Error())
+					})
 					return
 				}
+				failures = 0
 				done := job.Status != "running"
 				s.post(func() {
 					s.computer.state.Install = job
@@ -372,7 +385,11 @@ func (s *desktop) startComputerPermissionPoll() {
 					}
 					close(waitDone)
 				})
-				<-waitDone
+				select {
+				case <-waitDone:
+				case <-s.ctx.Done():
+					return
+				}
 				if !shouldContinue {
 					return
 				}
@@ -401,7 +418,11 @@ func (s *desktop) startComputerPermissionPoll() {
 					}
 					close(doneCh)
 				})
-				<-doneCh
+				select {
+				case <-doneCh:
+				case <-s.ctx.Done():
+					return
+				}
 				if grantedNow {
 					return
 				}
@@ -425,6 +446,6 @@ func openExternalURL(url string) {
 		default:
 			cmd = exec.Command("xdg-open", u)
 		}
-		_ = cmd.Start()
+		_ = cmd.Run()
 	}()
 }

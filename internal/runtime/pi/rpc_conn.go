@@ -130,8 +130,7 @@ type rpcConn struct {
 
 	mu      sync.Mutex
 	waiters map[string]chan rpcEnvelope
-	turnCh  chan rpcEnvelope
-	turnEnd chan struct{}
+	inbox   *rpcInbox
 	state   rpcSessionState
 
 	// sessionRef is the active Pi sessionFile (or sessionId when in-memory),
@@ -178,14 +177,100 @@ func openRPCConn(ctx context.Context, threadKey, launchSig string, resolved plat
 	return c, nil
 }
 
+type rpcInbox struct {
+	mu       sync.Mutex
+	queue    []rpcEnvelope
+	ready    chan struct{}
+	detached bool
+	eofSeen  bool
+}
+
+func newRPCInbox() *rpcInbox {
+	return &rpcInbox{ready: make(chan struct{}, 1)}
+}
+
+func (in *rpcInbox) signal() {
+	select {
+	case in.ready <- struct{}{}:
+	default:
+	}
+}
+
+func (in *rpcInbox) push(env rpcEnvelope) bool {
+	in.mu.Lock()
+	if in.detached || in.eofSeen {
+		in.mu.Unlock()
+		return false
+	}
+	in.queue = append(in.queue, env)
+	in.mu.Unlock()
+	in.signal()
+	return true
+}
+
+func (in *rpcInbox) eof() {
+	in.mu.Lock()
+	in.eofSeen = true
+	in.mu.Unlock()
+	in.signal()
+}
+
+func (in *rpcInbox) detach(onIdle func(rpcEnvelope)) {
+	in.mu.Lock()
+	if in.detached {
+		in.mu.Unlock()
+		return
+	}
+	in.detached = true
+	rem := in.queue
+	in.queue = nil
+	in.mu.Unlock()
+	for _, env := range rem {
+		onIdle(env)
+	}
+}
+
+func (in *rpcInbox) next() (env rpcEnvelope, hasMsg bool, closed bool) {
+	in.mu.Lock()
+	if len(in.queue) == 0 {
+		closed = in.eofSeen || in.detached
+		in.mu.Unlock()
+		return rpcEnvelope{}, false, closed
+	}
+	env = in.queue[0]
+	in.queue[0] = rpcEnvelope{}
+	in.queue = in.queue[1:]
+	more := len(in.queue) > 0 || in.eofSeen
+	if len(in.queue) == 0 {
+		in.queue = nil
+	}
+	in.mu.Unlock()
+	if more {
+		in.signal()
+	}
+	return env, true, false
+}
+
+func (in *rpcInbox) drain() []rpcEnvelope {
+	in.mu.Lock()
+	out := in.queue
+	in.queue = nil
+	eof := in.eofSeen
+	in.mu.Unlock()
+	if eof {
+		in.signal()
+	}
+	return out
+}
+
 func (c *rpcConn) pump() {
 	defer func() {
 		c.mu.Lock()
-		ch := c.turnCh
-		c.turnCh, c.turnEnd = nil, nil
+		in := c.inbox
+		c.inbox = nil
 		c.mu.Unlock()
-		if ch != nil {
-			close(ch)
+		if in != nil {
+			in.eof()
 		}
 		close(c.dead)
 	}()
@@ -215,18 +300,10 @@ func (c *rpcConn) pump() {
 		}
 		c.observe(env)
 		c.mu.Lock()
-		ch, end := c.turnCh, c.turnEnd
+		in := c.inbox
 		c.mu.Unlock()
-		if ch == nil {
+		if in == nil || !in.push(env) {
 			c.answerIdle(env)
-			continue
-		}
-		select {
-		case ch <- env:
-		case <-end:
-			c.answerIdle(env)
-		case <-c.life.Done():
-			return
 		}
 	}
 }
@@ -267,18 +344,32 @@ func (c *rpcConn) snapshot() rpcSessionState {
 	return c.state
 }
 
-func (c *rpcConn) attach(ch chan rpcEnvelope) func() {
-	end := make(chan struct{})
+func (c *rpcConn) attach() (*rpcInbox, func()) {
 	c.mu.Lock()
-	c.turnCh, c.turnEnd = ch, end
-	c.mu.Unlock()
-	return func() {
-		close(end)
-		c.mu.Lock()
-		if c.turnCh == ch {
-			c.turnCh, c.turnEnd = nil, nil
-		}
+	in := newRPCInbox()
+	select {
+	case <-c.dead:
 		c.mu.Unlock()
+		in.eof()
+		return in, func() {}
+	default:
+	}
+	prev := c.inbox
+	c.inbox = in
+	c.mu.Unlock()
+	if prev != nil {
+		prev.detach(c.answerIdle)
+	}
+	var once sync.Once
+	return in, func() {
+		once.Do(func() {
+			c.mu.Lock()
+			if c.inbox == in {
+				c.inbox = nil
+			}
+			c.mu.Unlock()
+			in.detach(c.answerIdle)
+		})
 	}
 }
 
@@ -302,7 +393,7 @@ func (c *rpcConn) call(ctx context.Context, cmdType string, fields map[string]an
 	payload["type"] = cmdType
 
 	rpcTrace(">>", payload)
-	if err := c.proc.Write(payload); err != nil {
+	if err := c.proc.WriteContext(ctx, payload); err != nil {
 		return fmt.Errorf("write %s: %w", cmdType, err)
 	}
 	select {

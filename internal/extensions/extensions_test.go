@@ -337,16 +337,12 @@ func TestMaterializeAllThreeRuntimesIsolation(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(agyProf.WorkDir, "antigravity-cli", "antigravity-oauth-token")); err != nil {
 		t.Fatalf("agy staged dir missing login token symlink: %v", err)
 	}
-	brainResolved, err := filepath.EvalSymlinks(filepath.Join(agyProf.WorkDir, "antigravity-cli", "brain"))
-	if err != nil {
-		t.Fatalf("agy staged dir missing Kephal-owned brain link: %v", err)
+	brain := filepath.Join(dataDir, "runtime-profiles", "agy", "state", "brain")
+	if err := os.WriteFile(filepath.Join(brain, "sentinel"), []byte("kephal"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	wantStatePrefix, _ := filepath.EvalSymlinks(filepath.Join(dataDir, "runtime-profiles", "agy", "state"))
-	if wantStatePrefix == "" {
-		wantStatePrefix = filepath.Join(dataDir, "runtime-profiles", "agy", "state")
-	}
-	if !strings.HasPrefix(brainResolved, wantStatePrefix) {
-		t.Fatalf("agy brain must resolve inside Kephal dataDir (%s), got %s", wantStatePrefix, brainResolved)
+	if raw, err := os.ReadFile(filepath.Join(agyProf.WorkDir, "antigravity-cli", "brain", "sentinel")); err != nil || string(raw) != "kephal" {
+		t.Fatalf("staged brain must use Kephal's state directory: body=%q err=%v", raw, err)
 	}
 	if _, err := os.Lstat(filepath.Join(agyProf.WorkDir, "antigravity-cli", "skills")); err == nil {
 		t.Fatal("agy staged dir must NOT symlink unmanaged antigravity-cli/skills")
@@ -611,8 +607,8 @@ func TestCodexMaterializeZeroIntrusionDetachesLegacyLinks(t *testing.T) {
 		t.Fatalf("expected legacy models_cache.json symlink detached, err=%v", err)
 	}
 	// Login auth.json MUST still be reused.
-	if isLink, _, err := isReparseOrSymlink(filepath.Join(stagedHome, "auth.json")); err != nil || !isLink {
-		t.Fatalf("expected auth.json symlinked for login reuse, isLink=%v err=%v", isLink, err)
+	if raw, err := os.ReadFile(filepath.Join(stagedHome, "auth.json")); err != nil || string(raw) != `{"token":"user-login"}` {
+		t.Fatalf("expected staged auth.json for login reuse, body=%q err=%v", raw, err)
 	}
 	// Host standalone session must remain 100% untouched.
 	if raw, err := os.ReadFile(sentinel); err != nil || string(raw) != `{"standalone":true}` {

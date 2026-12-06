@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kephal/internal/browser"
@@ -25,47 +26,51 @@ const (
 )
 
 type App struct {
-	appCtx        context.Context
-	dataDir       string
-	db            *store.Store
-	adapters      map[string]agent.Adapter
-	settings      domain.RuntimeSettings
-	extensions    domain.ExtensionSettings
-	cancel        context.CancelFunc
-	mu            sync.Mutex
-	active        map[string]chan agent.Control
-	workers       sync.WaitGroup
-	done          chan struct{}
-	terminals     terminals
-	stopping      bool
-	tools         toolsState
-	collab        *sessionCollabState
-	asks          *hostAskState
-	subagents     *subagentManager
-	installer     installerState
-	auth          runtimeAuthState
-	cua           *cua.Manager
-	browserMgr    *browser.Manager
-	browserAgent  *bAgent.Facade
-	relay         *relayManager
-	tern          *tern.Manager
-	cliTerms      *cliTerminals
-	judge         *judge.Manager
-	board         *boardStore
-	plugins       *pluginjs.Manager
-	probeMu       sync.Mutex
-	probeSaveMu   sync.Mutex
-	probeCache    map[string]cachedProbe
-	probeInFlight map[string]*probeCall
-	quotaInFlight map[string]*probeCall
-	codexQuotaReset *probeCall
-	quotaSync     *quotaSyncState
-	provQuotaMu    sync.Mutex
-	provQuotaCache map[string]ProviderQuotaInfo
-	provQuotaHash  string
-	provQuotaAt    time.Time
+	appCtx            context.Context
+	dataDir           string
+	db                *store.Store
+	adapters          map[string]agent.Adapter
+	settings          domain.RuntimeSettings
+	extensions        domain.ExtensionSettings
+	cancel            context.CancelFunc
+	mu                sync.Mutex
+	active            map[string]chan agent.Control
+	activeCtrl        map[string]*activeRunState
+	pendingAborts     map[string]pendingRunAbort
+	entityMu          sync.Mutex
+	entityLocks       map[string]*entityLock
+	workers           sync.WaitGroup
+	done              chan struct{}
+	terminals         terminals
+	stopping          bool
+	tools             toolsState
+	collab            *sessionCollabState
+	asks              *hostAskState
+	subagents         *subagentManager
+	installer         installerState
+	auth              runtimeAuthState
+	cua               *cua.Manager
+	browserMgr        *browser.Manager
+	browserAgent      *bAgent.Facade
+	relay             *relayManager
+	tern              *tern.Manager
+	cliTerms          *cliTerminals
+	judge             *judge.Manager
+	board             *boardStore
+	plugins           *pluginjs.Manager
+	probeMu           sync.Mutex
+	probeCache        map[string]cachedProbe
+	probeInFlight     map[string]*probeCall
+	quotaInFlight     map[string]*probeCall
+	codexQuotaReset   *probeCall
+	quotaSync         *quotaSyncState
+	provQuotaMu       sync.Mutex
+	provQuotaCache    map[string]ProviderQuotaInfo
+	provQuotaHash     string
+	provQuotaAt       time.Time
 	proxyMu           sync.Mutex
 	providerProxy     *providerProxy
+	proxyClosed       bool
 	magpieSyncMu      sync.Mutex
 	autoMagpieSync    bool
 	lastMagpieSync    time.Time
@@ -74,6 +79,121 @@ type App struct {
 	silentRetryDelays []time.Duration // optional override for tests; nil uses defaultSilentRetryBackoffs
 
 	agyWritePreviews sync.Map // legacy entry ID to recoveredWritePreview
+}
+
+type entityLock struct {
+	gate chan struct{}
+	refs int
+}
+
+type activeRunState struct {
+	controls    chan agent.Control
+	mu          sync.Mutex
+	cancelSetup context.CancelFunc
+	cancelled   atomic.Bool
+}
+
+func (s *activeRunState) setCancelSetup(fn context.CancelFunc) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.cancelled.Load() {
+		s.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		return
+	}
+	s.cancelSetup = fn
+	s.mu.Unlock()
+}
+
+func (s *activeRunState) triggerCancel() {
+	if s == nil {
+		return
+	}
+	s.cancelled.Store(true)
+	s.mu.Lock()
+	fn := s.cancelSetup
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	if s.controls != nil {
+		if !offer(s.controls, agent.Control{Kind: "cancel"}) {
+			select {
+			case <-s.controls:
+			default:
+			}
+			offer(s.controls, agent.Control{Kind: "cancel"})
+		}
+	}
+}
+
+func (a *App) lockEntity(ctx context.Context, key string) (func(), error) {
+	a.entityMu.Lock()
+	if a.entityLocks == nil {
+		a.entityLocks = make(map[string]*entityLock)
+	}
+	el := a.entityLocks[key]
+	if el == nil {
+		el = &entityLock{gate: make(chan struct{}, 1)}
+		a.entityLocks[key] = el
+	}
+	el.refs++
+	a.entityMu.Unlock()
+
+	drop := func() {
+		a.entityMu.Lock()
+		el.refs--
+		if el.refs == 0 {
+			delete(a.entityLocks, key)
+		}
+		a.entityMu.Unlock()
+	}
+	select {
+	case el.gate <- struct{}{}:
+	case <-ctx.Done():
+		drop()
+		return nil, ctx.Err()
+	}
+	unlock := sync.OnceFunc(func() {
+		<-el.gate
+		drop()
+	})
+	if err := ctx.Err(); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
+func (a *App) activeControls(id string) chan agent.Control {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.active[id]
+}
+
+func (a *App) deliverRunCancel(id string) bool {
+	a.mu.Lock()
+	st, controls := a.activeCtrl[id], a.active[id]
+	a.mu.Unlock()
+	if st != nil {
+		st.triggerCancel()
+		return true
+	}
+	if controls != nil {
+		if !offer(controls, agent.Control{Kind: "cancel"}) {
+			select {
+			case <-controls:
+			default:
+			}
+			offer(controls, agent.Control{Kind: "cancel"})
+		}
+		return true
+	}
+	return false
 }
 
 type cachedProbe struct {
@@ -106,7 +226,7 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		extSettings = domain.DefaultExtensionSettings()
 	}
 	a := &App{appCtx: ctx, dataDir: dataDir, db: db, adapters: adapters, settings: settings, extensions: extSettings, cancel: cancel,
-		active: make(map[string]chan agent.Control), done: make(chan struct{}),
+		active: make(map[string]chan agent.Control), activeCtrl: make(map[string]*activeRunState), entityLocks: make(map[string]*entityLock), done: make(chan struct{}),
 		terminals:     terminals{sessions: make(map[string]*terminalSession)},
 		tools:         toolsState{threadTokens: make(map[string]string), grants: make(map[string]domain.Run)},
 		collab:        newSessionCollabState(),
@@ -207,34 +327,62 @@ func (a *App) schedule(ctx context.Context) {
 			cancel()
 		}
 	}()
-	defer a.workers.Wait()
+	defer func() {
+		a.mu.Lock()
+		a.stopping = true
+		a.mu.Unlock()
+		a.workers.Wait()
+	}()
 	wakeup := make(chan struct{}, 1)
 	for ctx.Err() == nil {
 		changed := a.db.Signal()
+		a.retryRunAbort(ctx)
 		a.mu.Lock()
-		if !a.stopping && len(a.active) < concurrency {
+		canClaim := !a.stopping && len(a.active) < concurrency
+		a.mu.Unlock()
+		if canClaim {
 			run, thread, err := a.db.Claim(ctx)
 			if err == nil {
-				controls := make(chan agent.Control, 16)
+				controls := make(chan agent.Control, 64)
+				runState := &activeRunState{controls: controls}
+				a.mu.Lock()
 				a.active[run.ID] = controls
-				a.workers.Go(func() {
-					a.execute(ctx, thread, run, controls)
-					a.mu.Lock()
-					delete(a.active, run.ID)
-					a.mu.Unlock()
-					select {
-					case wakeup <- struct{}{}:
-					default:
-					}
-				})
+				if a.activeCtrl == nil {
+					a.activeCtrl = make(map[string]*activeRunState)
+				}
+				a.activeCtrl[run.ID] = runState
 				a.mu.Unlock()
+				a.workers.Go(func() {
+					defer func() {
+						a.mu.Lock()
+						delete(a.active, run.ID)
+						delete(a.activeCtrl, run.ID)
+						a.mu.Unlock()
+						select {
+						case wakeup <- struct{}{}:
+						default:
+						}
+					}()
+
+					// A cancellation can commit between Claim and registration.
+					current, err := a.db.RunContext(ctx, run.ID)
+					if err != nil {
+						a.finishRunResilient(context.Background(), thread, run, agent.Result(domain.Interrupted, "Run dispatch stopped: "+err.Error()), "host", nil, store.Followup{})
+						return
+					}
+					if current.State == domain.Cancelling {
+						runState.triggerCancel()
+					} else if current.State != domain.Dispatching {
+						return
+					}
+					a.execute(ctx, thread, run, controls, runState)
+				})
 				continue
 			}
 			if !errors.Is(err, domain.ErrNotFound) && ctx.Err() == nil {
 				slog.Error("claim", "error", err)
 			}
 		}
-		a.mu.Unlock()
 		select {
 		case <-changed:
 		case <-wakeup:
@@ -248,6 +396,16 @@ func (a *App) isStopping() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.stopping
+}
+
+func (a *App) startBackgroundWork(work func()) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopping || (a.appCtx != nil && a.appCtx.Err() != nil) {
+		return false
+	}
+	a.workers.Go(work)
+	return true
 }
 
 func (a *App) closeAdapters() {
@@ -282,28 +440,31 @@ func (a *App) RequestShutdown() {
 
 func (a *App) beginShutdown(_ context.Context, waitForIPC bool) (bool, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.stopping {
+		a.mu.Unlock()
 		return true, nil
 	}
 	a.stopping = true
-	hasActive := len(a.active) > 0
-	for id, controls := range a.active {
-		cmdCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-		_, err := a.db.Command(cmdCtx, domain.ID(), "shutdown", func(c *store.Command) (any, error) {
-			return c.Cancel(id)
-		})
-		cancel()
-		if err == nil {
-			offer(controls, agent.Control{Kind: "cancel"})
-		}
+	active := make([]string, 0, len(a.active))
+	for id := range a.active {
+		active = append(active, id)
 	}
+	a.mu.Unlock()
 	go func() {
+		defer a.cancel()
 		if waitForIPC {
 			// Allow the shutdown IPC reply to flush before closing the listener.
 			time.Sleep(25 * time.Millisecond)
 		}
-		if hasActive {
+		if len(active) > 0 {
+			cmdCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			for _, id := range active {
+				_, _ = a.db.Command(cmdCtx, domain.ID(), "shutdown", func(c *store.Command) (any, error) {
+					return c.Cancel(id)
+				})
+				a.deliverRunCancel(id)
+			}
+			cancel()
 			// Give active runtimes a brief window to confirm clean interruption
 			// before cancelling ctx (which immediately kills child process groups).
 			start := time.Now()
@@ -317,7 +478,6 @@ func (a *App) beginShutdown(_ context.Context, waitForIPC bool) (bool, error) {
 				time.Sleep(50 * time.Millisecond)
 			}
 		}
-		a.cancel()
 	}()
 	return true, nil
 }

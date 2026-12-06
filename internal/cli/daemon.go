@@ -74,7 +74,7 @@ func runDaemonWithReady(parent context.Context, dir string, adapters map[string]
 }
 
 func ping(ctx context.Context, client ipc.Client) error {
-	ctx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
 	var info app.ConnectInfo
 	if err := client.Call(ctx, "ping", "", nil, &info); err != nil {

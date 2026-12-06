@@ -255,11 +255,18 @@ func TestBrowserWorkspaceExpandCollapseDoesNotSpawnResizeClobberingGhost(t *test
 		Residency: browser.ResidencyState{Phase: browser.PhaseActive},
 	}}
 
-	tt := ui.NewTester(s.view, 1981, 1225)
-	tt.SetScale(2)
-	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	rec := ui.NewRecorder(s.view, ui.RecorderOptions{
+		Width: 1981 * 2, Height: 1225 * 2, Scale: 2, Preferences: ui.Preferences{TextScale: 1},
+	})
+	defer rec.Close()
+	var elapsed time.Duration
+	rec.Frame(elapsed)
+	advance := func() {
+		elapsed += 16 * time.Millisecond
+		rec.Frame(elapsed)
+	}
 	for range 30 {
-		tt.Advance(16 * time.Millisecond)
+		advance()
 	}
 	dockedW := s.browserSurface.surfaceRect.W
 	if dockedW < 400 || dockedW > 700 {
@@ -268,9 +275,9 @@ func TestBrowserWorkspaceExpandCollapseDoesNotSpawnResizeClobberingGhost(t *test
 
 	// Expand workspace to full stage width.
 	s.wsExpanded = true
-	tt.Frame()
+	rec.Frame(elapsed)
 	for range 25 {
-		tt.Advance(16 * time.Millisecond)
+		advance()
 	}
 	expandedW := s.browserSurface.surfaceRect.W
 	if expandedW < 1400 {
@@ -279,9 +286,9 @@ func TestBrowserWorkspaceExpandCollapseDoesNotSpawnResizeClobberingGhost(t *test
 
 	// Collapse back to docked: NO exit ghost may overwrite surfaceRect back to expandedW!
 	s.wsExpanded = false
-	tt.Frame()
+	rec.Frame(elapsed)
 	for step := range 25 {
-		tt.Advance(16 * time.Millisecond)
+		advance()
 		gotW := s.browserSurface.surfaceRect.W
 		if gotW > dockedW+40 {
 			t.Fatalf("collapse frame %d: stale exit ghost clobbered browser surface width to %.1f (want ~%.1f)",

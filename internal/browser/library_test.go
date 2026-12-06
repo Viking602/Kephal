@@ -27,6 +27,7 @@ func TestSessionTabPersistenceExcludesPrivateAndPreviewTabs(t *testing.T) {
 	if _, err := m.SetZoom(3, 1); err != nil {
 		t.Fatal(err)
 	}
+	m.Shutdown()
 	raw, err := os.ReadFile(m.stateFilePath())
 	if err != nil {
 		t.Fatal(err)

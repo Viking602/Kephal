@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -29,30 +30,30 @@ type workbenchUIState struct {
 	cliMode bool   // false = GUI 模式 (原生对话栏), true = CLI 模式 (多标签 Tern 终端代替 GUI 栏)
 
 	// Tern / Multi-Host CLI state
-	ternStatus       app.TernStatus
-	ternLoading      bool
-	ternLoaded       bool
-	ternFetchedAt    time.Time
-	ternStatusGen    uint64
-	composingCLI     bool   // true = 右侧主舞台显示「CLI Agent 对话启动台」（对标 GUI 新建会话页）
-	cliComposeGen    int    // bumped when intentionally entering CLI Launchpad
-	wsOverlayOpen    bool   // true when narrow floating Workspace sheet overlays the stage
-	cliAgent         string // "claude", "codex", "agy", "shell"
-	cliPromptDraft   string
-	cliPromptFocus   bool
-	cliProjMenuOpen  bool
-	cliAgentMenuOpen bool
+	ternStatus        app.TernStatus
+	ternLoading       bool
+	ternLoaded        bool
+	ternFetchedAt     time.Time
+	ternStatusGen     uint64
+	composingCLI      bool   // true = 右侧主舞台显示「CLI Agent 对话启动台」（对标 GUI 新建会话页）
+	cliComposeGen     int    // bumped when intentionally entering CLI Launchpad
+	wsOverlayOpen     bool   // true when narrow floating Workspace sheet overlays the stage
+	cliAgent          string // "claude", "codex", "agy", "shell"
+	cliPromptDraft    string
+	cliPromptFocus    bool
+	cliProjMenuOpen   bool
+	cliAgentMenuOpen  bool
 	cliHostMenuOpen   bool
 	cliShellMenuOpen  bool
 	topBranchMenuOpen bool
-	lastSeenSpawnBlk string
-	activeBlockID    string
-	activeCaptText   string
-	ternInputDraft   string
-	ternWebView      *mygo.WebView
-	ternWebViewURL   string
-	cliPTYs          map[string]*cliPTYClientView
-	closingBlocks    map[string]struct{}
+	lastSeenSpawnBlk  string
+	activeBlockID     string
+	activeCaptText    string
+	ternInputDraft    string
+	ternWebView       *mygo.WebView
+	ternWebViewURL    string
+	cliPTYs           map[string]*cliPTYClientView
+	closingBlocks     map[string]struct{}
 
 	// CLI Mode & Workbench transitions (deterministic, strictly 0-FPS settling)
 	stageAnim       settingsRevealAnim
@@ -68,6 +69,11 @@ type workbenchUIState struct {
 	// Task Board state
 	boardState          app.BoardState
 	boardLoading        bool
+	boardLoadProject    string
+	boardLoadCancel     context.CancelFunc
+	boardLoadGen        uint64
+	boardRetryAt        time.Time
+	boardLoaded         bool
 	boardSyncingGH      bool
 	boardLoadedProj     string
 	lastSyncErrToast    string
@@ -228,27 +234,51 @@ func (s *desktop) setWorkbenchMode(mode string) {
 
 func (s *desktop) ensureBoardLoaded(force bool) {
 	projID := s.activeBoardProjectID()
-	if s.writes == nil || !s.connected {
+	b := &s.workbench
+	if s.writes == nil || s.ctx == nil || !s.connected {
 		return
 	}
-	if s.workbench.boardLoading {
+	if b.boardLoading && b.boardLoadProject == projID {
 		return
 	}
-	if !force && s.workbench.boardLoadedProj == projID && (len(s.workbench.boardState.Items) > 0 || s.workbench.boardState.DAGURL != "") {
+	if !force && ((b.boardLoaded && b.boardLoadedProj == projID) ||
+		(b.boardLoadProject == projID && time.Now().Before(b.boardRetryAt))) {
 		return
 	}
-	s.workbench.boardLoading = true
-	var out app.BoardState
-	s.callQuiet("board.list", app.BoardQueryParams{ProjectID: projID}, &out, func(err error) {
-		s.workbench.boardLoading = false
-		if err == nil {
-			s.workbench.boardState = out
-			s.workbench.boardLoadedProj = projID
-			if s.workbench.repoSlugDraft == "" && out.RepoSlug != "" {
-				s.workbench.repoSlugDraft = out.RepoSlug
+	if b.boardLoadCancel != nil {
+		b.boardLoadCancel()
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+	b.boardLoadCancel = cancel
+	b.boardLoadGen++
+	gen := b.boardLoadGen
+	b.boardLoadProject = projID
+	b.boardLoading = true
+	go func() {
+		defer cancel()
+		var out app.BoardState
+		err := s.client.Call(ctx, "board.list", "", app.BoardQueryParams{ProjectID: projID}, &out)
+		s.post(func() {
+			if gen != b.boardLoadGen {
+				return
 			}
-		}
-	})
+			b.boardLoadCancel = nil
+			b.boardLoading = false
+			if s.activeBoardProjectID() != projID {
+				return
+			}
+			if err != nil {
+				b.boardRetryAt = time.Now().Add(2 * time.Second)
+				s.pushErrorToast(err.Error())
+				return
+			}
+			b.boardRetryAt = time.Time{}
+			b.boardState, b.boardLoadedProj, b.boardLoaded = out, projID, true
+			if b.repoSlugDraft == "" && out.RepoSlug != "" {
+				b.repoSlugDraft = out.RepoSlug
+			}
+		})
+	}()
 }
 
 func (s *desktop) syncBoardGitHubIssues() {
@@ -263,9 +293,10 @@ func (s *desktop) syncBoardGitHubIssues() {
 		RepoOverride: strings.TrimSpace(s.workbench.repoSlugDraft),
 	}, &out, func(err error) {
 		s.workbench.boardSyncingGH = false
-		if err == nil {
+		if err == nil && s.activeBoardProjectID() == projID {
 			s.workbench.boardState = out
 			s.workbench.boardLoadedProj = projID
+			s.workbench.boardLoaded = true
 			if out.RepoSlug != "" {
 				s.workbench.repoSlugDraft = out.RepoSlug
 			}
@@ -324,8 +355,15 @@ func (s *desktop) submitManualBoardTask() {
 	}
 	var out app.BoardState
 	s.call("board.create", req, &out, func(err error) {
+		if s.activeBoardProjectID() != projID {
+			return
+		}
 		if err == nil {
 			s.workbench.boardState = out
+		} else if !s.workbench.newTaskOpen {
+			s.workbench.newTaskOpen = true
+			s.workbench.newTaskTitle = req.Title
+			s.workbench.newTaskDesc = req.Description
 		}
 	})
 }
@@ -348,7 +386,7 @@ func (s *desktop) submitAIGenerateTasks() {
 		Prompt:    prompt,
 	}, &out, func(err error) {
 		s.workbench.aiGenBusy = false
-		if err == nil {
+		if err == nil && s.activeBoardProjectID() == projID {
 			s.workbench.boardState = out
 			s.workbench.aiGenPrompt = ""
 			s.workbench.aiGenOpen = false
@@ -781,7 +819,7 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 				selected := tb.BlockID == s.workbench.activeBlockID && s.workbench.mode == workbenchCLI && !s.workbench.composingCLI
 				actionClicked := false
 
-				mainBtn := ui.ButtonBase(c.Key("sb-tern-sel-" + tb.BlockID)).Label(tabTitle).
+				mainBtn := ui.ButtonBase(c.Key("sb-tern-sel-"+tb.BlockID)).Label(tabTitle).
 					FillWidth().Padding(7, 8, 7, 11).Gap(8).Radius(radiusControl).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Transition(rowTr)
 				if bounds := mainBtn.LayoutBounds(); bounds.H > 10 {
@@ -998,9 +1036,7 @@ func (s *desktop) filterBoardItems(items []app.BoardItem) []app.BoardItem {
 }
 
 func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
-	if s.workbench.boardLoadedProj != s.activeBoardProjectID() && !s.workbench.boardLoading {
-		s.ensureBoardLoaded(false)
-	}
+	s.ensureBoardLoaded(false)
 	if s.workbench.newTaskAgent == "" {
 		s.workbench.newTaskAgent = "claude"
 	}
@@ -1079,7 +1115,7 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 								for _, pr := range s.sortedVisibleProjects() {
 									item := pr
 									sel := item.ID == projID
-									row := ui.ButtonBase(c.Key("board-proj-opt-" + item.ID)).Label(item.Name).
+									row := ui.ButtonBase(c.Key("board-proj-opt-"+item.ID)).Label(item.Name).
 										FillWidth().Padding(6, 8).Gap(8).Radius(7.5).AlignItems(ui.Center).Justify(ui.Start).
 										Cursor(ui.CursorPointer).Transition(p.Transition)
 									if sel {
@@ -1439,7 +1475,7 @@ func (s *desktop) renderBoardFilterBar(c *ui.Context, p palette, st app.BoardSta
 					o := opt
 					sel := s.workbench.boardSourceFilter == o
 					lbl := boardSourceLabel(o, zh)
-					row := ui.ButtonBase(c.Key("board-src-opt-" + o)).Label(lbl).
+					row := ui.ButtonBase(c.Key("board-src-opt-"+o)).Label(lbl).
 						FillWidth().Padding(6, 8).Gap(6).Radius(7).AlignItems(ui.Center).Justify(ui.Start).
 						Cursor(ui.CursorPointer)
 					if sel {
@@ -1609,7 +1645,7 @@ func (s *desktop) renderManualTaskComposer(c *ui.Context, p palette) {
 				for _, rt := range []string{"claude", "codex", "agy", "pi", "dim"} {
 					r := rt
 					active := s.workbench.newTaskAgent == r
-					pill := ui.ButtonBase(c.Key("board-new-rt-" + r)).Label(strings.ToUpper(r)).
+					pill := ui.ButtonBase(c.Key("board-new-rt-"+r)).Label(strings.ToUpper(r)).
 						Height(26).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 					if active {
 						pill.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.45))
@@ -1684,7 +1720,7 @@ func (s *desktop) renderAITaskGenerator(c *ui.Context, p palette) {
 				for _, rt := range []string{"claude", "codex", "agy", "pi", "dim"} {
 					r := rt
 					active := s.workbench.aiGenRuntime == r
-					pill := ui.ButtonBase(c.Key("board-ai-rt-" + r)).Label(strings.ToUpper(r)).
+					pill := ui.ButtonBase(c.Key("board-ai-rt-"+r)).Label(strings.ToUpper(r)).
 						Height(25).Padding(0, 8).Gap(4).Radius(6.5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 					if active {
 						pill.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.45))
@@ -1979,7 +2015,7 @@ func (s *desktop) renderKanbanColumns(c *ui.Context, p palette, items []app.Boar
 				colBd = p.Accent.Alpha(0.75)
 			}
 
-			colEl := ui.Column(c.Key("board-col-" + cs.id)).Grow(1).Basis(0).MinWidth(0).FillHeight().MinHeight(0).
+			colEl := ui.Column(c.Key("board-col-"+cs.id)).Grow(1).Basis(0).MinWidth(0).FillHeight().MinHeight(0).
 				Radius(13).Background(colBg).Border(1, colBd).Clip()
 			colEl.Draw(func(pt *ui.Painter, r ui.Rect) {
 				s.workbench.boardColRects[cs.id] = r
@@ -2039,14 +2075,14 @@ func (s *desktop) renderKanbanColumns(c *ui.Context, p palette, items []app.Boar
 					}
 				})
 
-				ui.Scroll(c.Key("board-col-scroll-" + cs.id)).Grow(1).MinHeight(0).FillWidth().Padding(9, scrollbarGutter, 10, 9).ScrollbarInsets(4, 0, 6, 0).Children(func() {
+				ui.Scroll(c.Key("board-col-scroll-"+cs.id)).Grow(1).MinHeight(0).FillWidth().Padding(9, scrollbarGutter, 10, 9).ScrollbarInsets(4, 0, 6, 0).Children(func() {
 					ui.Column(c).FillWidth().Gap(9).Children(func() {
 						if len(colItems) == 0 {
 							emptyHint := "No tasks"
 							if zh {
 								emptyHint = "暂无任务"
 							}
-							ui.Column(c.Key("board-col-empty-" + cs.id)).FillWidth().Padding(18, 12).Radius(10).Center().
+							ui.Column(c.Key("board-col-empty-"+cs.id)).FillWidth().Padding(18, 12).Radius(10).Center().
 								Draw(func(pt *ui.Painter, r ui.Rect) {
 									pt.StrokeDashed(r, p.BorderSubtle, 10, 1)
 								}).Children(func() {
@@ -2087,7 +2123,7 @@ func (s *desktop) renderBoardCard(c *ui.Context, p palette, colID string, colAcc
 	if compact {
 		padV, padH = 9.5, 10
 	}
-	card := ui.Column(c.Key("board-card-" + colID + "-" + it.ID)).FillWidth().Padding(padV, padH).Gap(7).Radius(11).
+	card := ui.Column(c.Key("board-card-"+colID+"-"+it.ID)).FillWidth().Padding(padV, padH).Gap(7).Radius(11).
 		Background(p.SurfaceRaised).Transition(tr)
 	if dragging {
 		card.Opacity(0.55).Border(1.5, p.Accent)
@@ -2264,7 +2300,7 @@ func (s *desktop) renderBoardCard(c *ui.Context, p palette, colID string, colAcc
 			}
 
 			if card.Hovered() || selected {
-				delBtn := ui.ButtonBase(c.Key("card-del-" + it.ID)).Label("Delete").
+				delBtn := ui.ButtonBase(c.Key("card-del-"+it.ID)).Label("Delete").
 					Size(22, 22).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
 				delFg := p.TextSubtle
 				if delBtn.Hovered() {
@@ -2346,7 +2382,7 @@ func (s *desktop) renderBoardTaskInspector(c *ui.Context, p palette, it app.Boar
 							if zh {
 								t = so.zh
 							}
-							btn := ui.ButtonBase(c.Key("board-insp-col-"+so.id)).Label(t).
+							btn := ui.ButtonBase(c.Key("board-insp-col-" + so.id)).Label(t).
 								Grow(1).Basis(0).Height(26).Radius(7).Center().Cursor(ui.CursorPointer)
 							if !reduceMotion {
 								btn.Transition(p.Transition)
@@ -2381,7 +2417,7 @@ func (s *desktop) renderBoardTaskInspector(c *ui.Context, p palette, it app.Boar
 						for _, rt := range []string{"claude", "codex", "agy", "pi", "dim"} {
 							r := rt
 							active := s.workbench.editTaskAgent == r
-							pill := ui.ButtonBase(c.Key("board-insp-rt-" + r)).Label(r).
+							pill := ui.ButtonBase(c.Key("board-insp-rt-"+r)).Label(r).
 								Height(26).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 							if active {
 								pill.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.5))

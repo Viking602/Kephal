@@ -227,8 +227,9 @@ func (s *desktop) browserDownloadRow(c *ui.Context, p palette, v *browserView, f
 			button("Resume", "resume", kubai.Play())
 		case browser.DownloadCompleted:
 			if file.Path != "" {
+				filePath := file.Path
 				s.browserIconButton(c, p, "show-in-folder", s.tr("Show in folder"), kubai.FolderOpen(), false, false,
-					func() { mygo.Shell.ShowItemInFolder(file.Path) })
+					func() { go mygo.Shell.ShowItemInFolder(filePath) })
 			}
 		}
 		if file.State == browser.DownloadWaiting || inProgress {

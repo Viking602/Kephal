@@ -39,14 +39,14 @@ type pane struct {
 // Session owns a split tree and the shell, emulator and history of every leaf.
 // Frame payloads are immutable once returned, including image data and layout.
 type Session struct {
-	mu        sync.Mutex
-	panes     map[int]*pane
-	layout    *Layout
-	shell     Options
-	seq       int64
-	layoutRev int64
-	nextPane  int
-	nextSplit int
+	mu          sync.Mutex
+	panes       map[int]*pane
+	layout      *Layout
+	shell       Options
+	seq         int64
+	layoutRev   int64
+	nextPane    int
+	nextSplit   int
 	active      int
 	changed     chan struct{}
 	lastFrameAt time.Time
@@ -59,10 +59,12 @@ func Start(opts, splitShell Options) (*Session, error) {
 		return nil, errors.New("terminal shell executable is required")
 	}
 	s := &Session{panes: make(map[int]*pane), shell: splitShell, changed: make(chan struct{})}
-	p, err := s.start(opts, Size{Cols: 80, Rows: 24})
+	size := Size{Cols: 80, Rows: 24}
+	proc, err := startPTY(opts, size)
 	if err != nil {
 		return nil, err
 	}
+	p := s.addPane(proc, opts, size)
 	s.layout = &Layout{Pane: p.id}
 	s.active = p.id
 	s.changeLayout()
@@ -70,14 +72,7 @@ func Start(opts, splitShell Options) (*Session, error) {
 	return s, nil
 }
 
-func (s *Session) start(opts Options, size Size) (*pane, error) {
-	if len(opts.Command) == 0 || opts.Command[0] == "" {
-		return nil, errors.New("terminal shell executable is required")
-	}
-	proc, err := startPTY(opts, size)
-	if err != nil {
-		return nil, err
-	}
+func (s *Session) addPane(proc ptyProcess, opts Options, size Size) *pane {
 	s.nextPane++
 	p := &pane{id: s.nextPane, screen: newScreen(size), pty: proc, ptySize: size, writes: make(chan []byte, 16), stop: make(chan struct{})}
 	p.screen.defaultColors = opts.Colors
@@ -86,7 +81,7 @@ func (s *Session) start(opts Options, size Size) (*pane, error) {
 		l.rev = s.seq + 1
 	}
 	s.panes[p.id] = p
-	return p, nil
+	return p
 }
 
 func (s *Session) run(p *pane) {
@@ -271,21 +266,53 @@ func (s *Session) Resize(id int, size Size) error {
 
 func (s *Session) Split(id int, vertical bool) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return os.ErrClosed
 	}
 	at := s.writingPane(id)
 	if at == nil {
+		s.mu.Unlock()
 		return ErrPaneNotFound
 	}
 	if len(s.panes) >= maxSessionPanes {
+		s.mu.Unlock()
 		return ErrPaneLimit
 	}
-	p, err := s.start(s.shell, at.screen.size)
+	opts, size := s.shell, at.screen.size
+	s.wait.Add(1)
+	s.mu.Unlock()
+	defer s.wait.Done()
+	if len(opts.Command) == 0 || opts.Command[0] == "" {
+		return errors.New("terminal shell executable is required")
+	}
+	proc, err := startPTY(opts, size)
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	switch {
+	case s.closed:
+		err = os.ErrClosed
+	case s.panes[at.id] != at:
+		err = ErrPaneNotFound
+	case len(s.panes) >= maxSessionPanes:
+		err = ErrPaneLimit
+	}
+	if err != nil {
+		s.mu.Unlock()
+		drained := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(io.Discard, proc)
+			close(drained)
+		}()
+		_ = proc.Close()
+		proc.Wait()
+		<-drained
+		return err
+	}
+	defer s.mu.Unlock()
+	p := s.addPane(proc, opts, size)
 	s.nextSplit++
 	s.layout, _ = replaceLayout(s.layout, func(n *Layout) bool { return n.Pane == at.id }, func(n *Layout) *Layout {
 		return &Layout{A: n, B: &Layout{Pane: p.id}, Split: s.nextSplit, Ratio: 0.5, Vertical: vertical}
