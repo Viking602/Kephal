@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 
@@ -13,12 +14,30 @@ import (
 
 	"kephal/internal/domain"
 	agent "kephal/internal/runtime"
+	"kephal/internal/sandbox"
 	"kephal/internal/workspace"
 )
 
 const osc7577TokenEnv = "OSC7577_TOKEN"
 
-type dagShellRunner struct{}
+type dagShellRunner struct {
+	engine *dagEngine
+}
+
+// sandbox resolves the node's isolation. A nil engine (unit tests) runs on host.
+func (r *dagShellRunner) sandbox(attempt nodeAttemptSpec, exe string) sandboxDecision {
+	if r == nil || r.engine == nil || r.engine.app == nil {
+		return sandboxDecision{Backend: domain.SandboxNone}
+	}
+	n := attempt.Node
+	return r.engine.app.resolveSandbox(sandboxLaunch{
+		Purpose:    "dag-shell",
+		Cwd:        attempt.Cwd,
+		Executable: exe,
+		Node:       &n,
+		RunDir:     attempt.RunDir,
+	})
+}
 
 func (r *dagShellRunner) Run(ctx context.Context, attempt nodeAttemptSpec) ([]string, string, []string, error) {
 	propsJSON, err := json.Marshal(attempt.Props)
@@ -46,7 +65,15 @@ func (r *dagShellRunner) Run(ctx context.Context, attempt nodeAttemptSpec) ([]st
 	}
 
 	if cmdText := strings.TrimSpace(attempt.Node.Prompt); cmdText != "" {
-		output, exitCode, interrupted, signaled, runErr = workspace.VerifyWithEnv(ctx, attempt.Cwd, cmdText, env, nil, collect)
+		if sb := r.sandbox(attempt, "/bin/sh"); sb.Policy != nil && goruntime.GOOS != "windows" {
+			wrapped, werr := sb.Policy.Wrap(sandbox.Command{Path: "/bin/sh", Args: []string{"-c", cmdText}, Dir: attempt.Cwd, Env: env})
+			if werr != nil {
+				return nil, "", nil, fmt.Errorf("shell node %q: %w", attempt.Node.ID, werr)
+			}
+			output, exitCode, interrupted, signaled, runErr = workspace.VerifyArgvWithEnv(ctx, wrapped.Dir, append([]string{wrapped.Path}, wrapped.Args...), wrapped.Env, nil, collect)
+		} else {
+			output, exitCode, interrupted, signaled, runErr = workspace.VerifyWithEnv(ctx, attempt.Cwd, cmdText, env, nil, collect)
+		}
 	} else if len(attempt.Node.Command) > 0 {
 		argv := slices.Clone(attempt.Node.Command)
 		if attempt.Node.PluginDir == "" && strings.TrimSpace(attempt.Node.ScriptName) != "" && attempt.Node.ScriptBody != "" {
@@ -65,7 +92,15 @@ func (r *dagShellRunner) Run(ctx context.Context, attempt nodeAttemptSpec) ([]st
 				}
 			}
 		}
-		output, exitCode, interrupted, signaled, runErr = workspace.VerifyArgvWithEnv(ctx, attempt.Cwd, argv, env, nil, collect)
+		dir := attempt.Cwd
+		if sb := r.sandbox(attempt, argv[0]); sb.Policy != nil {
+			wrapped, werr := sb.Policy.Wrap(sandbox.Command{Path: argv[0], Args: argv[1:], Dir: dir, Env: env})
+			if werr != nil {
+				return nil, "", nil, fmt.Errorf("shell node %q: %w", attempt.Node.ID, werr)
+			}
+			argv, dir, env = append([]string{wrapped.Path}, wrapped.Args...), wrapped.Dir, wrapped.Env
+		}
+		output, exitCode, interrupted, signaled, runErr = workspace.VerifyArgvWithEnv(ctx, dir, argv, env, nil, collect)
 	} else {
 		return nil, "", nil, fmt.Errorf("shell node %q has neither prompt command nor plugin runner.command", attempt.Node.ID)
 	}

@@ -27,6 +27,8 @@ type dagAgentRunBinding struct {
 	rwPaths        []string
 	allowSubagents bool
 	allowAskUser   bool
+	node           tern.ResolvedNode // sandbox_cfg source for the agent process
+	runDir         string
 
 	mu                sync.Mutex
 	hasReport         bool
@@ -195,6 +197,8 @@ func (r *dagAgentRunner) Run(ctx context.Context, attempt nodeAttemptSpec) ([]st
 		rwPaths:        tern.NodeRWPaths(attempt.Node),
 		allowSubagents: strings.EqualFold(strings.TrimSpace(attempt.Props["allow_subagents"]), "true"),
 		allowAskUser:   strings.EqualFold(strings.TrimSpace(attempt.Props["allow_ask_user"]), "true"),
+		node:           attempt.Node,
+		runDir:         attempt.RunDir,
 	}
 
 	prompt := buildDAGAgentPrompt(attempt)

@@ -396,7 +396,7 @@ func (a *ACPAdapter) executeAttempt(
 		if usePool {
 			threadKey = spec.Thread.ID
 		}
-		c, err := openACPConn(setupCtx, threadKey, sig, resolved, cwd, args, env)
+		c, err := openACPConn(setupCtx, threadKey, sig, spec.Sandbox, resolved, cwd, args, env)
 		if err != nil {
 			_ = stopSetupWatch()
 			if cancelledPreTurn.Load() {

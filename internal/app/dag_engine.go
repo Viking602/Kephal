@@ -299,7 +299,7 @@ func (e *dagEngine) runnerFor(node tern.ResolvedNode) nodeRunner {
 	}
 	switch node.RunnerKind {
 	case "exec":
-		return &dagShellRunner{}
+		return &dagShellRunner{engine: e}
 	case "agent":
 		return &dagAgentRunner{engine: e}
 	case "jev":
@@ -401,7 +401,9 @@ func (e *dagEngine) StartRun(ctx context.Context, spec dagRunStartSpec) (store.D
 		return store.DAGRunSnapshot{}, fmt.Errorf("%w: workflow validation failed: %s", domain.ErrInvalid, strings.Join(msgs, "; "))
 	}
 	if spec.RequireIsolation && spec.Workflow.HasDegradedIsolation() {
-		return store.DAGRunSnapshot{}, fmt.Errorf("%w: sandbox_unsupported: workflow requires container or deny mount isolation unavailable on host", domain.ErrInvalid)
+		if state, warns := e.app.dagIsolation(spec.Workflow, spec.Cwd); state == "degraded" {
+			return store.DAGRunSnapshot{}, fmt.Errorf("%w: sandbox_unsupported: workflow requires container or deny mount isolation unavailable with the selected sandbox backend (%s)", domain.ErrInvalid, strings.Join(warns, "; "))
+		}
 	}
 
 	runID := newDAGRunID()
@@ -1269,7 +1271,11 @@ func (c *dagRunController) writeRunJSON(run store.DAGRunRecord, warnings []strin
 		return
 	}
 	isolation := "standard"
-	if c.wf.HasDegradedIsolation() {
+	if c.engine != nil && c.engine.app != nil {
+		var isoWarn []string
+		isolation, isoWarn = c.engine.app.dagIsolation(c.wf, run.Cwd)
+		warnings = append(warnings, isoWarn...)
+	} else if c.wf.HasDegradedIsolation() {
 		isolation = "degraded"
 		if len(warnings) == 0 {
 			warnings = []string{"container/deny isolation degraded: executed on host"}

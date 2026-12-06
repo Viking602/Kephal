@@ -15,6 +15,7 @@ import (
 
 	"kephal/internal/platform"
 	"kephal/internal/runtime/stdio"
+	"kephal/internal/sandbox"
 )
 
 // ACP (Agent Client Protocol) transport for `agy acp`.
@@ -132,12 +133,12 @@ type acpConn struct {
 }
 
 // openACPConn starts `agy acp` and completes the ACP initialize handshake.
-func openACPConn(ctx context.Context, threadKey, launchSig string, resolved platform.ResolvedExecutable, cwd string, args, env []string) (*acpConn, error) {
+func openACPConn(ctx context.Context, threadKey, launchSig string, sb *sandbox.Policy, resolved platform.ResolvedExecutable, cwd string, args, env []string) (*acpConn, error) {
 	full := make([]string, 0, len(resolved.PrefixArgs)+len(args))
 	full = append(full, resolved.PrefixArgs...)
 	full = append(full, args...)
 	life, closeLife := context.WithCancel(context.Background())
-	proc, err := stdio.Open(life, resolved.Path, cwd, full, env)
+	proc, err := stdio.OpenSandboxed(life, sb, resolved.Path, cwd, full, env)
 	if err != nil {
 		closeLife()
 		return nil, err

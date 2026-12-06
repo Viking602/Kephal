@@ -480,6 +480,10 @@ func (a *App) resolveDAGNodeAgents(snap store.DAGRunSnapshot) map[string]DAGAgen
 
 func (a *App) enrichDAGSnapshot(ctx context.Context, snap store.DAGRunSnapshot, skipped []tern.UntrustedPackage, timedOut bool) DAGRunSnapshotResult {
 	res := wrapDAGSnapshot(snap, skipped, timedOut)
+	var rw tern.ResolvedWorkflow
+	if strings.TrimSpace(snap.Run.SnapshotJSON) != "" && json.Unmarshal([]byte(snap.Run.SnapshotJSON), &rw) == nil {
+		res.Isolation, res.Warnings = a.dagIsolation(rw, snap.Run.Cwd)
+	}
 	res.Caller = a.resolveDAGCallerMeta(ctx, snap.Run)
 	res.NodeAgents = a.resolveDAGNodeAgents(snap)
 	return res

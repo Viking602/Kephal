@@ -24,6 +24,7 @@ import (
 	"kephal/internal/runtime/claude"
 	"kephal/internal/runtime/codex"
 	"kephal/internal/runtime/pi"
+	"kephal/internal/sandbox"
 	"kephal/internal/terminal"
 	"kephal/internal/tern"
 )
@@ -432,6 +433,7 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 	}
 	spec.Executable = exe
 
+	var profileEnv []domain.EnvVar
 	if strings.TrimSpace(a.dataDir) != "" {
 		var codexModels []domain.ModelInfo
 		if kind == "pi" {
@@ -459,6 +461,7 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 		if err != nil {
 			slog.Warn("materialize interactive CLI isolation profile failed", "runtime", kind, "error", err)
 		} else if profile != nil {
+			profileEnv = profile.Env
 			spec.ExtraArgs = append(spec.ExtraArgs, profile.ExtraArgs...)
 			if kind == "pi" && pi.IsRustPiPath(spec.Executable) {
 				spec.ExtraArgs = pi.AdaptArgsForRustPi(spec.ExtraArgs)
@@ -533,7 +536,44 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 		}
 		processEnv = append(processEnv, k+"="+kv.Value)
 	}
+	a.applySandboxToCLISpec(spec, kind, cwd, profileEnv, processEnv)
 	return spec, processEnv
+}
+
+// applySandboxToCLISpec jails the interactive agent CLI (not the user's shell)
+// by prefixing its invocation with the sandbox wrapper argv.
+func (a *App) applySandboxToCLISpec(spec *tern.AgentLaunchSpec, kind, cwd string, profileEnv []domain.EnvVar, processEnv []string) {
+	if spec == nil {
+		return
+	}
+	d := a.resolveSandbox(sandboxLaunch{
+		Purpose:     "cli",
+		Runtime:     kind,
+		Cwd:         cwd,
+		Executable:  firstNonEmptyStr(spec.Executable, defaultRuntimeBinary(kind)),
+		ProfileEnv:  profileEnv,
+		Interactive: true,
+	})
+	if d.Policy == nil {
+		return
+	}
+	env := append(os.Environ(), processEnv...)
+	for _, kv := range spec.Env {
+		env = append(env, kv.Key+"="+kv.Value)
+	}
+	overrides := d.Policy.EnvOverrides(env)
+	for _, kv := range overrides {
+		env = append(env, kv.Key+"="+kv.Value)
+	}
+	prefix, err := d.Policy.Prefix(sandbox.EnvNames(env))
+	if err != nil {
+		// Fail closed and visibly inside the tab instead of running unsandboxed.
+		msg := strings.ReplaceAll(err.Error(), "'", "")
+		spec.Wrapper = []string{"/bin/sh", "-c", "printf '%s\\n' '" + msg + "' >&2; exit 126", "kephal-sandbox"}
+		return
+	}
+	spec.Env = append(spec.Env, overrides...)
+	spec.Wrapper = prefix
 }
 
 func (a *App) spawnCLITab(ctx context.Context, p tern.SpawnParams) (tern.AgentTab, error) {
