@@ -216,9 +216,17 @@ func TestFreshInstallDAGIsEmptyAndDoesNotAutoAttachCompletedRuns(t *testing.T) {
 	if !tt.HasText("暂无编排工作流") || !tt.HasText("新建空白工作流") {
 		t.Fatalf("expected fresh install empty-state guide card, texts=%v", tt.Texts())
 	}
-	if tt.HasText("PR Merge 双盲验收流") {
-		t.Fatal("fresh install DAG Studio must NOT pre-load PR Merge demo workflow")
+	if tt.HasText("PR Merge 双盲验收流") || tt.HasText("PR 双盲验收") || tt.HasText("预设模板") {
+		t.Fatal("fresh install DAG Studio must NOT show preset workflow templates")
 	}
+	if err := tt.Click("未选择工作流"); err != nil {
+		t.Fatalf("open workflow dropdown: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("从预设模板开始") || tt.HasText("PR Merge 双盲验收流") || tt.HasText("Bug 复现与修复流") || tt.HasText("新功能双轨契约流") {
+		t.Fatalf("workflow dropdown must NOT show preset templates, texts=%v", tt.Texts())
+	}
+	s.workbench.dagTplMenuOpen = false
 
 	// Completed runs must NOT be auto-attached by refreshDAGRuns and must NOT badge DAG Studio nav row.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

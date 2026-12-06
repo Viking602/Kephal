@@ -765,7 +765,7 @@ func (m *Manager) Status(ctx context.Context) (Status, error) {
 
 	portalBase := m.PortalBlockURL("")
 	dagURL := m.DAGURL()
-	workflows := m.ListWorkflows()
+	workflows := m.ListSavedWorkflows()
 	m.mu.Lock()
 	webURL := m.webGPUURL
 	webDiag := m.webDiag

@@ -1943,26 +1943,6 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 							s.workbench.dagTplMenuOpen = false
 							s.createBlankDAGWorkflow()
 						})
-						ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
-						presetHdr := "Starter Presets"
-						if zh {
-							presetHdr = "从预设模板开始"
-						}
-						ui.Text(c, presetHdr).FontSize(10.5).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 10, 2, 10)
-						for _, key := range []string{"pr_merge", "bug_fix", "feature"} {
-							k := key
-							lbl := dagTemplateDisplayLabel(k, zh)
-							it := overlay.MenuItem{Key: "preset-" + k, Label: lbl, Icon: kubai.Layers()}
-							if s.workbench.dagTemplate == k {
-								it.Icon = kubai.Check()
-							}
-							row := ui.ButtonBase(c.Key("dag-tpl-preset-" + k))
-							renderLiquidMenuItem(c, row, it, p)
-							row.OnClick(func() {
-								s.workbench.dagTplMenuOpen = false
-								s.loadDAGStudioTemplate(k)
-							})
-						}
 					})
 				})
 			})

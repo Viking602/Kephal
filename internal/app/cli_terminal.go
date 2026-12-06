@@ -1149,7 +1149,7 @@ func (a *App) cliStatus(ctx context.Context) (tern.Status, error) {
 				Available: true,
 				PortalURL: a.tern.PortalBlockURL(""),
 				DAGURL:    a.tern.DAGURL(),
-				Workflows: a.tern.ListWorkflows(),
+				Workflows: a.tern.ListSavedWorkflows(),
 			}
 		}
 	}

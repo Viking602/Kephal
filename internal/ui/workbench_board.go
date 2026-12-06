@@ -333,7 +333,7 @@ func (s *desktop) submitManualBoardTask() {
 	}
 	wf := s.workbench.newTaskWorkflow
 	if wf == "" {
-		wf = "pr_merge"
+		wf = "direct_cli"
 	}
 	col := s.workbench.newTaskColumn
 	if col == "" {
@@ -528,7 +528,7 @@ func (s *desktop) selectBoardTask(it app.BoardItem) {
 	}
 	s.workbench.editTaskWorkflow = it.Workflow
 	if s.workbench.editTaskWorkflow == "" {
-		s.workbench.editTaskWorkflow = "pr_merge"
+		s.workbench.editTaskWorkflow = "direct_cli"
 	}
 	s.workbench.editTaskColumn = it.Column
 	if s.workbench.editTaskColumn == "" {
@@ -1318,6 +1318,36 @@ func boardWorkflowLabel(wf string, zh bool) string {
 	}
 }
 
+func (s *desktop) availableBoardWorkflowOptions(current string, zh bool) []app.DAGWorkflowMeta {
+	seen := make(map[string]struct{})
+	var opts []app.DAGWorkflowMeta
+	add := func(id, name string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		if strings.TrimSpace(name) == "" {
+			name = boardWorkflowLabel(id, zh)
+		}
+		opts = append(opts, app.DAGWorkflowMeta{ID: id, Name: name})
+	}
+	add("direct_cli", boardWorkflowLabel("direct_cli", zh))
+	for _, wf := range s.workbench.dag.workflows {
+		add(wf.ID, wf.Name)
+	}
+	for _, wf := range s.workbench.ternStatus.Workflows {
+		add(wf.ID, wf.Name)
+	}
+	if cur := strings.TrimSpace(current); cur != "" {
+		add(cur, boardWorkflowLabel(cur, zh))
+	}
+	return opts
+}
+
 func boardSourceLabel(src string, zh bool) string {
 	switch strings.ToLower(strings.TrimSpace(src)) {
 	case "github":
@@ -1399,7 +1429,7 @@ func (s *desktop) taskBoardStage(c *ui.Context, p palette) {
 		s.workbench.newTaskAgent = "claude"
 	}
 	if s.workbench.newTaskWorkflow == "" {
-		s.workbench.newTaskWorkflow = "pr_merge"
+		s.workbench.newTaskWorkflow = "direct_cli"
 	}
 	if s.workbench.newTaskColumn == "" {
 		s.workbench.newTaskColumn = "backlog"
@@ -2023,10 +2053,10 @@ func (s *desktop) renderManualTaskComposer(c *ui.Context, p palette) {
 					wfLbl = "流:"
 				}
 				ui.Text(c, wfLbl).FontSize(11).FontWeight(580).TextColor(p.TextSubtle).SingleLine()
-				for _, wf := range []string{"pr_merge", "bug_fix", "feature", "direct_cli"} {
-					w := wf
+				for _, wf := range s.availableBoardWorkflowOptions(s.workbench.newTaskWorkflow, zh) {
+					w := wf.ID
 					active := s.workbench.newTaskWorkflow == w
-					lbl := boardWorkflowLabel(w, zh)
+					lbl := wf.Name
 					pill := ui.ButtonBase(c.Key("board-new-wf-"+w)).Label(lbl).
 						Height(26).Padding(0, 8).Radius(7).Center().Cursor(ui.CursorPointer)
 					if active {
@@ -2819,10 +2849,10 @@ func (s *desktop) renderBoardTaskInspector(c *ui.Context, p palette, it app.Boar
 						}
 					})
 					ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
-						for _, wf := range []string{"pr_merge", "bug_fix", "feature", "direct_cli"} {
-							w := wf
+						for _, wf := range s.availableBoardWorkflowOptions(s.workbench.editTaskWorkflow, zh) {
+							w := wf.ID
 							active := s.workbench.editTaskWorkflow == w
-							lbl := boardWorkflowLabel(w, zh)
+							lbl := wf.Name
 							pill := ui.ButtonBase(c.Key("board-insp-wf-"+w)).Label(lbl).
 								Height(25).Padding(0, 8).Radius(6.5).Center().Cursor(ui.CursorPointer)
 							if active {

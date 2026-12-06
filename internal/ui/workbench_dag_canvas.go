@@ -1297,7 +1297,6 @@ func (s *desktop) renderDAGEmptyCanvasCard(c *ui.Context, p palette, zh, reduceM
 	if !vis {
 		return
 	}
-	pr3Tr := pr3ElementTransition(p, reduceMotion)
 
 	layer := ui.Box(c.Key("dag-empty-state-layer")).Absolute().Left(0).Top(0).Right(0).Bottom(0).ZIndex(6).Center().IgnoreInput(!wantOpen)
 	layer.Children(func() {
@@ -1315,14 +1314,12 @@ func (s *desktop) renderDAGEmptyCanvasCard(c *ui.Context, p palette, zh, reduceM
 			})
 
 			title := "No DAG Workflow Yet"
-			subtitle := "Start from a blank canvas to compose your own agents and gates, or pick an optional starter preset below."
+			subtitle := "Start from a blank canvas to compose your own Agents, scripts, and human gates."
 			newLbl := "New Blank Workflow"
-			presetHint := "Or start from a preset"
 			if zh {
 				title = "暂无编排工作流"
-				subtitle = "从空白画布开始自由编排你的 Agent 与门禁节点，或按需从下方预设模板快速起步。"
+				subtitle = "从空白画布开始自由编排你的 Agent、脚本与人工门禁节点。"
 				newLbl = "新建空白工作流"
-				presetHint = "或按需加载预设模板"
 			}
 			ui.Column(c).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, title).FontSize(15).FontWeight(650).TextColor(p.Text).SingleLine()
@@ -1337,45 +1334,6 @@ func (s *desktop) renderDAGEmptyCanvasCard(c *ui.Context, p palette, zh, reduceM
 				if wantOpen {
 					s.createBlankDAGWorkflow()
 				}
-			})
-
-			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-
-			ui.Column(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, presetHint).FontSize(11).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
-				ui.Row(c).FillWidth().Wrap().Gap(6).Justify(ui.Center).Children(func() {
-					type presetItem struct {
-						id string
-						zh string
-						en string
-					}
-					for _, pr := range []presetItem{
-						{"pr_merge", "PR 双盲验收", "PR Merge Gate"},
-						{"bug_fix", "Bug 修复流", "Bug Fix"},
-						{"feature", "新功能双轨", "Dual-Track"},
-					} {
-						item := pr
-						lbl := item.en
-						if zh {
-							lbl = item.zh
-						}
-						btn := ui.ButtonBase(c.Key("dag-empty-preset-"+item.id)).Label(lbl).
-							Height(26).Padding(0, 10).Gap(5).Radius(7).AlignItems(ui.Center).
-							Background(p.Surface).Border(1, p.BorderSubtle).
-							Cursor(ui.CursorPointer).Transition(pr3Tr)
-						if btn.Hovered() {
-							btn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.45))
-						}
-						btn.Children(func() {
-							ui.Icon(c, kubai.Layers()).FontSize(11).TextColor(p.IconMuted).Shrink(0)
-							ui.Text(c, lbl).FontSize(11).FontWeight(560).TextColor(p.Text).SingleLine()
-						}).OnClick(func() {
-							if wantOpen {
-								s.loadDAGStudioTemplate(item.id)
-							}
-						})
-					}
-				})
 			})
 		})
 	})
