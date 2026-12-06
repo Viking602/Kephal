@@ -1126,15 +1126,24 @@ func (claudeMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan
 		return nil, summary, err
 	}
 
-	// 2. Write clean settings.json with managed/plugin hooks or disableAllHooks=true,
-	// forwarding ONLY standalone login/auth env keys from ~/.claude/settings.json when
-	// not explicitly overridden in Kephal Runtime Settings.
+	// 2. Write clean settings.json carrying the resolved hook set (Kephal-managed,
+	// project-native, shared/project .agents, plugin, built-in guards), forwarding
+	// ONLY standalone login/auth env keys from ~/.claude/settings.json when not
+	// explicitly overridden in Kephal Runtime Settings.
+	//
+	// The file is passed via --settings ("command line" settings). Because Claude is
+	// launched with --setting-sources= (no user/project/local files), nothing the
+	// agent or the repository can write overrides these hooks; only an administrator
+	// managed-settings policy ranks higher. Managed settings themselves cannot be used
+	// here: Claude Code reads them only from fixed, root-owned system paths.
+	//
+	// Never write disableAllHooks when the set is empty: that flag also blocks
+	// built-in hook-based features such as /goal ("can't run while hooks are
+	// restricted"). An empty set simply means no "hooks" key.
 	settingsPath := filepath.Join(stageDir, "settings.json")
 	hooksMap := buildClaudeCodexHooksMap(plan.EnabledHooks, "claude", opts.KephalExe, opts.DataDir)
 	settingsDoc := map[string]any{}
-	if len(hooksMap) == 0 {
-		settingsDoc["disableAllHooks"] = true
-	} else {
+	if len(hooksMap) > 0 {
 		settingsDoc["hooks"] = hooksMap
 	}
 	hostAuthEnv := readClaudeHostAuthEnv(opts.HomeDir)
