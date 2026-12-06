@@ -143,6 +143,7 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 		EnabledHookCount:   len(plan.EnabledHooks),
 		SystemItemCount:    len(plan.SystemItems),
 		ActiveHooks:        ActiveHooksSummary(plan.EnabledHooks),
+		ActiveMCPs:         ActiveMCPsSummary(plan.EnabledMCPs),
 	}
 
 	if !opts.Settings.IsCleanStartupEnabled() {
@@ -166,6 +167,7 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 	defer unlock()
 	prof, sum, err := m.Materialize(opts, plan)
 	sum.ActiveHooks = summary.ActiveHooks
+	sum.ActiveMCPs = summary.ActiveMCPs
 	return prof, sum, err
 }
 
@@ -485,6 +487,7 @@ func SummarizeAll(settings domain.ExtensionSettings, home, worktree, projectPath
 			SystemItemCount:    len(plan.SystemItems),
 			IsolatedSources:    isolatedSourcesForRuntime(rt),
 			ActiveHooks:        ActiveHooksSummary(plan.EnabledHooks),
+			ActiveMCPs:         ActiveMCPsSummary(plan.EnabledMCPs),
 		}
 	}
 	return out

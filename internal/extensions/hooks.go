@@ -130,6 +130,8 @@ func HookSourceOf(item domain.HookItem) domain.HookSource {
 		return domain.HookSourcePlugin
 	case strings.HasPrefix(item.Key, "builtin-hook:"):
 		return domain.HookSourceBuiltin
+	case domain.RuntimeIDFromUserOrigin(item.Config.Origin) != "":
+		return domain.HookSourceUser
 	case item.Config.Origin == domain.OriginSharedAgents:
 		return domain.HookSourceShared
 	case item.Config.Origin == domain.OriginProjectAgents || domain.RuntimeIDFromProjectOrigin(item.Config.Origin) != "":
@@ -306,7 +308,8 @@ func ParseHooksJSON(raw []byte, origin domain.ExtensionOrigin, sourcePath, plugi
 
 // DiscoverVisibleHooks discovers all lifecycle hooks visible and manageable in Kephal:
 // project .agents/hooks.json, the project's native agent hook files (when
-// ExtensionSettings.ProjectNativeHooks is on), global ~/.agents/hooks.json, and
+// ExtensionSettings.ProjectNativeHooks is on), the user's own agent hook files
+// (when ExtensionSettings.UserLevelImport is on), global ~/.agents/hooks.json, and
 // Kephal-managed hooks. Managed hooks scoped to another project are still listed
 // here (so Settings can edit them); buildResolvedPlan applies the scope.
 func DiscoverVisibleHooks(settings domain.ExtensionSettings, home, worktree string) []domain.HookItem {
@@ -345,7 +348,7 @@ func DiscoverVisibleHooks(settings domain.ExtensionSettings, home, worktree stri
 	for _, root := range ProjectAgentsRoots(worktree) {
 		addShared(filepath.Join(root, "hooks.json"), domain.OriginProjectAgents)
 	}
-	for _, it := range DiscoverProjectNativeHooks(settings, worktree) {
+	for _, it := range append(DiscoverProjectNativeHooks(settings, worktree), DiscoverUserHooks(settings, home)...) {
 		if _, dup := seenKey[it.Key]; dup {
 			continue
 		}

@@ -273,8 +273,10 @@ func originRank(o domain.ExtensionOrigin) int {
 		return 2
 	case domain.OriginSharedAgents:
 		return 3
-	default:
+	case domain.OriginUserClaude, domain.OriginUserCodex, domain.OriginUserDim, domain.OriginUserAGY, domain.OriginUserPi:
 		return 4
+	default:
+		return 5
 	}
 }
 
@@ -348,6 +350,16 @@ func DiscoverVisibleMCPs(settings domain.ExtensionSettings, home, worktree strin
 				addDiscovered(cfg)
 			}
 		}
+	}
+
+	// 4. User-level MCP servers from the user's own agent config, each bound to
+	// the runtime that declared it. Kephal-managed and .agents servers with the
+	// same ID win; the same ID may appear once per runtime config.
+	for _, it := range DiscoverUserMCPs(settings, home) {
+		if _, dup := seenID[strings.ToLower(strings.TrimSpace(it.Config.ID))]; dup {
+			continue
+		}
+		out = append(out, it)
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {

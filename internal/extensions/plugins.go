@@ -1,6 +1,7 @@
 package extensions
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -53,6 +54,7 @@ type pluginManifestRaw struct {
 	Agents       json.RawMessage `json:"agents"`
 	LSPServers   json.RawMessage `json:"lspServers"`
 	OutputStyles json.RawMessage `json:"outputStyles"`
+	MCPServers   json.RawMessage `json:"mcpServers"` // Claude plugins may declare MCP servers inline (object) or as a path (string).
 }
 
 // InspectPluginPath inspects either a plugin directory (Claude, Codex, AGY, Pi, moejs, or generic)
@@ -149,11 +151,20 @@ func InspectPluginDir(dir string, origin domain.ExtensionOrigin) (UnpackedPlugin
 		}
 	}
 
-	// Unpack MCP configs under <root>/.mcp.json, mcp.json, mcp_config.json
+	// Unpack MCP configs under <root>/.mcp.json, mcp.json, mcp_config.json, plus
+	// servers a Claude manifest declares inline ("mcpServers": {...}).
 	var rawMCPs []domain.MCPServerConfig
 	seenMCP := make(map[string]struct{})
-	for _, fname := range []string{".mcp.json", "mcp.json", "mcp_config.json"} {
-		for _, srv := range parseJSONMCPFile(filepath.Join(root, fname), origin) {
+	var manifestMCPs []domain.MCPServerConfig
+	if trimmed := bytes.TrimSpace(manifest.MCPServers); len(trimmed) > 0 && trimmed[0] == '{' {
+		manifestMCPs, _ = ParseMCPJSONSnippet([]byte(`{"mcpServers":`+string(trimmed)+`}`), origin, filepath.Join(root, ".claude-plugin", "plugin.json"))
+	}
+	for _, fname := range []string{".mcp.json", "mcp.json", "mcp_config.json", ""} {
+		list := manifestMCPs
+		if fname != "" {
+			list = parseJSONMCPFile(filepath.Join(root, fname), origin)
+		}
+		for _, srv := range list {
 			low := strings.ToLower(strings.TrimSpace(srv.ID))
 			if low == "" || isReservedMCPID(low) {
 				continue
@@ -530,6 +541,23 @@ func DiscoverVisiblePlugins(settings domain.ExtensionSettings, home, worktree st
 		up.Item.Origin = origin
 		up.Item.Enabled = pl.Enabled
 		up.Item.Runtimes = domain.NormalizeRuntimeFilter(pl.Runtimes)
+		out = append(out, up)
+	}
+
+	// 4. Claude plugins enabled in ~/.claude/settings.json (user-level import).
+	userPlugins, _ := DiscoverUserPlugins(settings, home)
+	for _, up := range userPlugins {
+		canon := canonicalDirKey(up.Item.Path)
+		if _, dup := seenKey[up.Item.Key]; dup {
+			continue
+		}
+		if canon != "" {
+			if _, dup := seenCanon[canon]; dup {
+				continue
+			}
+			seenCanon[canon] = struct{}{}
+		}
+		seenKey[up.Item.Key] = struct{}{}
 		out = append(out, up)
 	}
 
