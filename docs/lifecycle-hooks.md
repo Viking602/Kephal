@@ -25,6 +25,63 @@ hooks for <agent> sessions**. This is the exact list the next session for the
 current project receives, with the source of each hook (Kephal managed / project /
 shared / plugin / built-in) and its source file.
 
+## User-level import
+
+When you run an agent directly, it loads its user config from your home folder.
+Kephal's isolated profiles hide that config. **Import user-level config** is on by
+default (Settings → Hooks → Hook enforcement). It carries that config into the
+isolated profile of the runtime that declared it, for every launch path: chat
+sessions, CLI tabs and DAG nodes all go through the same materializer.
+
+| Runtime | Hooks | MCP servers | Plugins |
+| --- | --- | --- | --- |
+| Claude Code | `~/.claude/settings.json` `hooks` | `~/.claude.json` top-level `mcpServers` | `enabledPlugins` in `~/.claude/settings.json`, resolved through `~/.claude/plugins/installed_plugins.json` and unpacked by the regular plugin pipeline (skills, MCP servers including inline manifest `mcpServers`, hooks) |
+| Codex | `~/.codex/hooks.json` (hooks inside `config.toml`: not supported) | `~/.codex/config.toml` `[mcp_servers.*]` | — |
+| AGY | `~/.gemini/config/hooks.json` | `~/.gemini/config/mcp_config.json` | — |
+| Pi | not supported (Pi extensions are code) | `~/.pi/agent/mcp.json` | — |
+| Dim | `~/.dimcode/hooks.json` | — | — |
+
+How imported items behave:
+
+- **Hooks** are `command` hooks. They run through the shim with that runtime's
+  protocol, so they get `extra` while stdout, stderr and exit codes pass through.
+  A file that sets `disableAllHooks: true` is skipped.
+- **MCP servers** are merged into the profile's strict MCP config. Env values and
+  headers are copied as-is into that 0600 profile file and are never logged.
+  Kephal-managed and `.agents` servers win on a name clash. By default each server
+  reaches only the runtime whose file declared it. The agent scope picker can widen
+  it, for example to send a `~/.claude.json` server to AGY.
+- **Plugins:** an enabled plugin that is not installed, or whose folder is not a
+  recognized plugin layout, is listed as *Not imported* with the reason.
+- Imported items appear in the Hooks, MCP and Plugins lists with a
+  `User · <agent>` badge and their own switch. They also appear in **Active hooks
+  for <agent> sessions** (hooks and MCP servers) with source `user`.
+
+Each per-item switch is persisted in `<dataDir>/extensions.json`, for example:
+
+```json
+{
+  "user_level_import": true,
+  "shared_mcp_overrides": {
+    "user-mcp:user-claude:jcodemunch": {"disabled": true},
+    "user-mcp:user-pi:jcodemunch": {"disabled": true}
+  },
+  "shared_hook_overrides": {"user-hook:user-claude:<id>": {"disabled": true}},
+  "shared_plugin_overrides": {"user-plugin:user-claude:<name>@<marketplace>": {"disabled": true}}
+}
+```
+
+Key formats:
+
+- `user-mcp:<origin>:<server id>`
+- `user-plugin:user-claude:<enabledPlugins key>`
+- `user-hook:<origin>:<hook id>`
+
+`<origin>` is one of `user-claude`, `user-codex`, `user-agy`, `user-pi` or
+`user-dim`. Hook IDs are listed under `hooks[].key` in the output of
+`kephal ctl extensions.get`. To change the settings from the command line, send the
+whole edited settings object back with `kephal ctl extensions.save '<json>'`.
+
 ## How each runtime gets the hook set
 
 | Runtime | Native format Kephal writes | Project hook import |
