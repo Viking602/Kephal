@@ -3,12 +3,17 @@ package app
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+
 	"kephal/internal/domain"
+	"kephal/internal/ipc"
 	agent "kephal/internal/runtime"
 	"kephal/internal/store"
 	"kephal/internal/tern"
@@ -246,3 +251,95 @@ func TestDAGResumeFailedRunRelaunchesCancelledSiblings(t *testing.T) {
 		}
 	}
 }
+
+// dagRPC drives one daemon RPC through App.Handle and decodes its result.
+func dagRPC(t *testing.T, ctx context.Context, application *App, method string, payload, out any) {
+	t.Helper()
+	raw, _ := json.Marshal(payload)
+	res, err := application.Handle(ctx, ipc.Request{Method: method, Params: raw})
+	if err != nil {
+		t.Fatalf("%s: %v", method, err)
+	}
+	b, _ := json.Marshal(res)
+	if err := json.Unmarshal(b, out); err != nil {
+		t.Fatalf("decode %s: %v", method, err)
+	}
+}
+
+// A run started from inside another run's node inherits the parent's caller pane
+// and records the parent; runs from before that are linked by their node thread.
+func TestDAGNestedRunInheritsParentCaller(t *testing.T) {
+	ctx, application := newDAGResumeTestApp(t)
+	application.dag.setTestRunner(nodeRunnerFunc(func(context.Context, nodeAttemptSpec) ([]string, string, []string, error) {
+		return []string{"done"}, "ok", nil, nil
+	}))
+	now := time.Now().Unix()
+	if err := application.db.CreateDAGRun(ctx, store.DAGRunRecord{
+		ID: "dag-parent", Kind: "flow", WorkflowID: "wf", State: "running", SnapshotJSON: "{}", PropsJSON: "{}",
+		TerminalPortsJSON: "[]", CallerKind: "cli", CallerPaneID: "cli:vpty-29:1", RunDir: t.TempDir(), CreatedAt: now, UpdatedAt: now,
+	}, []store.DAGNodeStateRecord{{DAGRunID: "dag-parent", NodeID: "n1", State: "running", Attempts: 1, Iterations: 1, LastPortsJSON: "[]", UpdatedAt: now}}); err != nil {
+		t.Fatalf("CreateDAGRun parent: %v", err)
+	}
+	if err := application.db.AppendDAGNodeAttempt(ctx, store.DAGNodeAttemptRecord{
+		DAGRunID: "dag-parent", NodeID: "n1", Attempt: 1, Iteration: 1, ThreadID: "th-node", State: "running",
+		SelectedPortsJSON: "[]", ArtifactsJSON: "[]", StartedAt: now,
+	}); err != nil {
+		t.Fatalf("AppendDAGNodeAttempt: %v", err)
+	}
+
+	p := DAGRunStartParams{CallerKind: "cli", CallerThreadID: "th-node", ParentRunID: "dag-parent", ParentNodeID: "n1", Depth: 2}
+	application.inheritDAGParentCaller(ctx, &p)
+	if p.CallerPaneID != "cli:vpty-29:1" || p.ParentRunID != "dag-parent" {
+		t.Fatalf("nested start must inherit the parent's pane, got %+v", p)
+	}
+	meta := application.buildInitialDAGCallerMeta(p)
+	if meta.ParentRunID != "dag-parent" || meta.ParentNodeID != "n1" {
+		t.Fatalf("caller.json must record the parent, got %+v", meta)
+	}
+	unknown := DAGRunStartParams{CallerPaneID: "cli:vpty-1:1", ParentRunID: "dag-missing", ParentNodeID: "n1"}
+	application.inheritDAGParentCaller(ctx, &unknown)
+	if unknown.CallerPaneID != "cli:vpty-1:1" || unknown.ParentRunID != "" || unknown.ParentNodeID != "" {
+		t.Fatalf("an unknown parent must be dropped, got %+v", unknown)
+	}
+
+	child, err := application.dag.StartRun(ctx, dagRunStartSpec{
+		Workflow: twoNodeResumeWorkflow(), Cwd: t.TempDir(), CallerKind: "cli", CallerPaneID: p.CallerPaneID, Caller: meta, Depth: p.Depth,
+	})
+	if err != nil {
+		t.Fatalf("StartRun child: %v", err)
+	}
+	waitDAGRunState(t, ctx, application, child.Run.ID, tern.RunCompleted)
+
+	// Legacy nested run: caller.json only carries the node agent's thread.
+	legacyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyDir, "caller.json"), []byte(`{"runtime":"claude","thread_id":"th-node","source":"thread"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.db.CreateDAGRun(ctx, store.DAGRunRecord{
+		ID: "dag-legacy", Kind: "flow", WorkflowID: "wf", State: "running", SnapshotJSON: "{}", PropsJSON: "{}",
+		TerminalPortsJSON: "[]", CallerKind: "cli", RunDir: legacyDir, CreatedAt: now + 1, UpdatedAt: now + 1,
+	}, nil); err != nil {
+		t.Fatalf("CreateDAGRun legacy: %v", err)
+	}
+
+	var list DAGRunListResult
+	dagRPC(t, ctx, application, "dag.run.list", DAGRunListParams{}, &list)
+	byID := map[string]store.DAGRunRecord{}
+	for _, r := range list.Runs {
+		byID[r.ID] = r
+	}
+	if got := byID[child.Run.ID]; got.ParentRunID != "dag-parent" || got.CallerPaneID != "cli:vpty-29:1" {
+		t.Fatalf("nested run must list its parent and inherited pane, got %+v", got)
+	}
+	if got := byID["dag-legacy"]; got.ParentRunID != "dag-parent" || got.CallerPaneID != "cli:vpty-29:1" || got.CallerThreadID != "th-node" {
+		t.Fatalf("legacy nested run must be linked by its node thread, got %+v", got)
+	}
+	if got := byID["dag-parent"]; got.ParentRunID != "" {
+		t.Fatalf("parent must stay top level, got %+v", got)
+	}
+	stored, err := application.db.GetDAGRun(ctx, "dag-legacy")
+	if err != nil || stored.Run.CallerPaneID != "" {
+		t.Fatalf("legacy derivation is listing-only, stored=%q err=%v", stored.Run.CallerPaneID, err)
+	}
+}
+

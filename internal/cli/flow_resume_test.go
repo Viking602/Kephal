@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -147,3 +149,32 @@ func TestFlowResumeFailedRunAgainstRealDaemon(t *testing.T) {
 		t.Fatalf("run state after rejected resume = %q (err %v), want failed", snap.Run.State, err)
 	}
 }
+
+func flowTestEnv(vars map[string]string) func(string) string {
+	return func(k string) string { return vars[k] }
+}
+
+func noControllingTTY() (io.WriteCloser, error) { return nil, errors.New("no tty") }
+
+func TestFlowCallerFromEnv(t *testing.T) {
+	env := map[string]string{
+		"KEPHAL_PANE_ID":   "cli:vpty-29:1",
+		agent.DAGRunIDEnv:  "dag-f9ed6555",
+		agent.DAGNodeIDEnv: "n1",
+	}
+	// An agent pane (no TTY) inside a DAG node: pane and parent are both sent.
+	c := flowCallerFromEnv(flowIO{GetEnv: flowTestEnv(env), OpenTTY: noControllingTTY})
+	if c.paneID != "cli:vpty-29:1" || c.parentRunID != "dag-f9ed6555" || c.parentNodeID != "n1" {
+		t.Fatalf("agent caller inside a node = %+v", c)
+	}
+	// A human at a terminal (controlling TTY) never claims the pane.
+	c = flowCallerFromEnv(flowIO{GetEnv: flowTestEnv(env), OpenTTY: func() (io.WriteCloser, error) { return nopWriteCloser{}, nil }})
+	if c.paneID != "" || c.parentRunID != "dag-f9ed6555" {
+		t.Fatalf("TTY caller = %+v", c)
+	}
+}
+
+type nopWriteCloser struct{}
+
+func (nopWriteCloser) Write(b []byte) (int, error) { return len(b), nil }
+func (nopWriteCloser) Close() error                { return nil }

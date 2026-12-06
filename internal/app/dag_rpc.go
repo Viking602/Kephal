@@ -90,6 +90,11 @@ type DAGRunStartParams struct {
 	HumanTimeoutSec  int               `json:"human_timeout_sec,omitempty"`
 	Depth            int               `json:"depth,omitempty"`
 	RequireIsolation bool              `json:"require_isolation,omitempty"`
+	// ParentRunID / ParentNodeID name the run and node whose process started
+	// this run (KEPHAL_DAG_RUN_ID / KEPHAL_DAG_NODE_ID). The daemon then attaches
+	// the new run to the parent run's caller so it shows under the same tab.
+	ParentRunID  string `json:"parent_run_id,omitempty"`
+	ParentNodeID string `json:"parent_node_id,omitempty"`
 }
 
 type DAGRunGetParams struct {
@@ -155,6 +160,10 @@ type DAGAgentMeta struct {
 	Title    string `json:"title,omitempty"`
 	ThreadID string `json:"thread_id,omitempty"`
 	Source   string `json:"source,omitempty"` // "thread" | "mcp" | "cli" | "gui"
+	// ParentRunID / ParentNodeID are set when the run was started (or resumed)
+	// from inside a node of another DAG run.
+	ParentRunID  string `json:"parent_run_id,omitempty"`
+	ParentNodeID string `json:"parent_node_id,omitempty"`
 }
 
 // DAGRunSnapshotResult wraps a persisted DAGRunSnapshot with runtime metadata
@@ -211,6 +220,35 @@ func normalizeDAGAgentRuntime(raw string) string {
 }
 
 func (a *App) buildInitialDAGCallerMeta(p DAGRunStartParams) *DAGAgentMeta {
+	meta := a.buildDAGCallerAgentMeta(p)
+	meta.ParentRunID = strings.TrimSpace(p.ParentRunID)
+	meta.ParentNodeID = strings.TrimSpace(p.ParentNodeID)
+	return meta
+}
+
+// inheritDAGParentCaller points p at its parent run's caller pane when p comes
+// from inside a node of another run, so the nested run shows under the same
+// terminal tab as its parent. An unknown parent is dropped.
+func (a *App) inheritDAGParentCaller(ctx context.Context, p *DAGRunStartParams) {
+	p.ParentRunID = strings.TrimSpace(p.ParentRunID)
+	p.ParentNodeID = strings.TrimSpace(p.ParentNodeID)
+	if p.ParentRunID == "" {
+		p.ParentNodeID = ""
+		return
+	}
+	if a == nil || a.db == nil {
+		p.ParentRunID, p.ParentNodeID = "", ""
+		return
+	}
+	parent, err := a.db.GetDAGRun(ctx, p.ParentRunID)
+	if err != nil {
+		p.ParentRunID, p.ParentNodeID = "", ""
+		return
+	}
+	p.CallerPaneID = strings.TrimSpace(parent.Run.CallerPaneID)
+}
+
+func (a *App) buildDAGCallerAgentMeta(p DAGRunStartParams) *DAGAgentMeta {
 	if tid := strings.TrimSpace(p.CallerThreadID); tid != "" && a != nil && a.db != nil {
 		if th, err := a.db.Thread(tid); err == nil {
 			return &DAGAgentMeta{
@@ -278,15 +316,57 @@ func readDAGCallerFile(runDir string) *DAGAgentMeta {
 	return &meta
 }
 
-// annotateDAGRunCallers fills CallerThreadID from each run's caller.json so
-// clients can nest runs under the calling session.
+// annotateDAGRunCallers fills CallerThreadID and ParentRunID from each run's
+// caller.json so clients can nest runs under the calling session or parent run.
 func annotateDAGRunCallers(runs []store.DAGRunRecord) {
 	for i := range runs {
-		if runs[i].CallerThreadID != "" {
+		if runs[i].CallerThreadID != "" && runs[i].ParentRunID != "" {
 			continue
 		}
 		if meta := readDAGCallerFile(runs[i].RunDir); meta != nil {
-			runs[i].CallerThreadID = strings.TrimSpace(meta.ThreadID)
+			if runs[i].CallerThreadID == "" {
+				runs[i].CallerThreadID = strings.TrimSpace(meta.ThreadID)
+			}
+			if runs[i].ParentRunID == "" {
+				runs[i].ParentRunID = strings.TrimSpace(meta.ParentRunID)
+			}
+		}
+	}
+}
+
+// annotateDAGRunParents derives ParentRunID for runs started from inside a DAG
+// node before caller.json recorded the parent: such a run's caller thread is the
+// node attempt's agent thread. A derived child without a caller pane borrows the
+// parent's (in the listing only) so it lands under the parent's terminal tab even
+// when the parent itself is not in the listing.
+func (a *App) annotateDAGRunParents(ctx context.Context, runs []store.DAGRunRecord) {
+	if a == nil || a.db == nil {
+		return
+	}
+	var threads []string
+	for _, r := range runs {
+		if r.ParentRunID == "" && r.CallerThreadID != "" {
+			threads = append(threads, r.CallerThreadID)
+		}
+	}
+	if len(threads) == 0 {
+		return
+	}
+	owners, err := a.db.DAGAttemptOwnersByThread(ctx, threads)
+	if err != nil {
+		return
+	}
+	for i := range runs {
+		if runs[i].ParentRunID != "" || runs[i].CallerThreadID == "" {
+			continue
+		}
+		o, ok := owners[runs[i].CallerThreadID]
+		if !ok || o.DAGRunID == runs[i].ID {
+			continue
+		}
+		runs[i].ParentRunID = o.DAGRunID
+		if strings.TrimSpace(runs[i].CallerPaneID) == "" {
+			runs[i].CallerPaneID = strings.TrimSpace(o.CallerPaneID)
 		}
 	}
 }
@@ -646,6 +726,7 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 		if err := checkDAGNestingDepth(p.Depth); err != nil {
 			return nil, err
 		}
+		a.inheritDAGParentCaller(ctx, &p)
 		cwd := a.resolveDAGCwd(ctx, p.Cwd, p.ProjectID)
 		cat := a.tern.ListCatalog(cwd)
 		plugins := make([]tern.NodePlugin, 0, len(cat.Nodes)+1)
@@ -757,6 +838,7 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, err
 		}
 		annotateDAGRunCallers(runs)
+		a.annotateDAGRunParents(ctx, runs)
 		return DAGRunListResult{Runs: runs}, nil
 
 	case "dag.run.wait":
@@ -821,6 +903,7 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 				return nil, err
 			}
 		}
+
 		if rid := strings.TrimSpace(p.RunID); rid != "" {
 			if snap, gerr := a.db.GetDAGRun(ctx, rid); gerr == nil {
 				st := tern.DAGRunExecState(strings.TrimSpace(snap.Run.State))
@@ -837,6 +920,7 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, err
 		}
 		annotateDAGRunCallers(runs)
+		a.annotateDAGRunParents(ctx, runs)
 		return DAGRunListResult{Runs: runs}, nil
 
 	case "dag.trust.set":
