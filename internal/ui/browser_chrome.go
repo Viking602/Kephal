@@ -262,6 +262,7 @@ func (s *desktop) openBrowserTabWithPreview(threadID string, v *browserView, raw
 	v.openingTabs++
 	wPt, hPt, sc := s.browserSurface.preferredViewport()
 	go func() {
+		_ = s.browserInProc.Ensure(s.ctx, s.client.DataDir)
 		var rec browser.TabRecord
 		err := s.client.Call(s.ctx, "browser.open", "", app.BrowserOpenParams{
 			ThreadID:  threadID,
@@ -337,6 +338,7 @@ func (s *desktop) openBrowserNewTab(threadID string, v *browserView, private boo
 	v.openingTabs += 2
 	wPt, hPt, sc := s.browserSurface.preferredViewport()
 	go func() {
+		_ = s.browserInProc.Ensure(s.ctx, s.client.DataDir)
 		var firstRec, secondRec browser.TabRecord
 		err := s.client.Call(s.ctx, "browser.open", "", app.BrowserOpenParams{
 			ThreadID: threadID,
@@ -628,6 +630,7 @@ func (s *desktop) ensureBrowserEngine(threadID string, v *browserView) {
 	}
 	v.ensuringEngine = true
 	go func() {
+		_ = s.browserInProc.Ensure(s.ctx, s.client.DataDir)
 		var info browser.ConnectInfo
 		err := s.client.Call(s.ctx, "browser.ensure", "", nil, &info)
 		s.postBrowser(v, func() {

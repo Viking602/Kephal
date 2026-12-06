@@ -425,12 +425,14 @@ func (s *Store) SnapshotWithOptions(ctx context.Context, thread string, extraThr
 	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq),0) FROM events").Scan(&out.CutoffSeq); err != nil {
 		return out, err
 	}
-	out.Projects, err = many[domain.Project](tx, "SELECT data FROM projects ORDER BY path")
+	out.Projects, err = many[domain.Project](tx, "SELECT data FROM projects WHERE id!=? ORDER BY path", domain.DAGHeadlessProjectID)
 	if err != nil {
 		return out, err
 	}
 	out.Threads, err = many[domain.Thread](tx, `SELECT CASE WHEN id=? THEN data ELSE
-		json_remove(CAST(data AS TEXT),'$.Draft') END FROM threads ORDER BY ordinal DESC`, thread)
+		json_remove(CAST(data AS TEXT),'$.Draft') END FROM threads
+		WHERE id=? OR COALESCE(json_extract(CAST(data AS TEXT),'$.Role'),'') NOT IN ('dag-node','dag-node-readonly')
+		ORDER BY ordinal DESC`, thread, thread)
 	if err != nil {
 		return out, err
 	}

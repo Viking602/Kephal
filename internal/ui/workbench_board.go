@@ -15,6 +15,7 @@ import (
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"kephal/internal/app"
+	"kephal/internal/tern"
 	"kephal/internal/ui/kubai"
 )
 
@@ -557,21 +558,38 @@ func (s *desktop) sidebarModeNav(c *ui.Context, p palette) {
 			openBoardCount++
 		}
 	}
+	dagActiveCount := 0
+	dagWaitingHuman := false
+	for _, r := range s.workbench.dag.runs {
+		st := tern.DAGRunExecState(strings.TrimSpace(r.State))
+		if st == tern.RunRunning || st == tern.RunWaitingHuman {
+			dagActiveCount++
+			if st == tern.RunWaitingHuman {
+				dagWaitingHuman = true
+			}
+		}
+	}
+	dagBadgeCount := len(s.workbench.dag.runs)
+	if dagActiveCount > 0 {
+		dagBadgeCount = dagActiveCount
+	}
 
 	// Classic Codex App top nav list: calm, flat, full-width borderless macOS rows
 	// (34px height, 13.5px legible text, 15.5px line icons, zero heavy outer boxes).
 	ui.Column(c.Key("wb-sidebar-mode-nav")).FillWidth().Padding(0, 10, 8, 10).Gap(2).Shrink(0).Children(func() {
 		type pageItem struct {
-			mode  string
-			key   string
-			zh    string
-			en    string
-			icon  *ui.SVG
-			count int
+			mode   string
+			key    string
+			zh     string
+			en     string
+			icon   *ui.SVG
+			count  int
+			accent bool
+			warn   bool
 		}
 		pages := []pageItem{
-			{workbenchBoard, "wb-nav-board", "任务看板", "Task Board", kubai.Layers(), openBoardCount},
-			{workbenchDAG, "wb-nav-dag", "DAG 编排", "DAG Studio", kubai.GitFork(), 0},
+			{workbenchBoard, "wb-nav-board", "任务看板", "Task Board", kubai.Layers(), openBoardCount, false, false},
+			{workbenchDAG, "wb-nav-dag", "DAG 编排", "DAG Studio", kubai.GitFork(), dagBadgeCount, dagActiveCount > 0 && !dagWaitingHuman, dagWaitingHuman},
 		}
 		for _, item := range pages {
 			it := item
@@ -602,6 +620,13 @@ func (s *desktop) sidebarModeNav(c *ui.Context, p palette) {
 					badgeFg := p.TextSubtle
 					if p.Dark {
 						badgeBg = ui.RGBA(255, 255, 255, 0.08)
+					}
+					if it.warn {
+						badgeBg = p.Warning.Alpha(0.18)
+						badgeFg = p.Warning
+					} else if it.accent {
+						badgeBg = p.Accent.Alpha(0.18)
+						badgeFg = p.Accent
 					}
 					ui.Row(c).Height(18).MinWidth(18).Padding(0, 6).Radius(9).Center().Shrink(0).
 						Background(badgeBg).Children(func() {
@@ -811,6 +836,7 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 						s.spawnTernAgentTab("shell", "", "")
 					})
 				})
+				s.renderCLISidebarDAGRunsSection(c, p, zh, rowTr)
 				return
 			}
 			for _, tab := range tabs {
@@ -925,8 +951,72 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 				}
 				s.ternTabContextMenu(c, p, mainBtn, tb)
 			}
+			s.renderCLISidebarDAGRunsSection(c, p, zh, rowTr)
 		})
 	})
+}
+
+func (s *desktop) renderCLISidebarDAGRunsSection(c *ui.Context, p palette, zh bool, rowTr ui.ElementTransition) {
+	runs := s.workbench.dag.runs
+	if len(runs) == 0 {
+		return
+	}
+	hdr := "DAG Runs"
+	if zh {
+		hdr = "DAG 编排运行"
+	}
+	ui.Row(c.Key("sb-cli-dag-hdr")).FillWidth().Padding(10, 8, 4, 8).AlignItems(ui.Center).Gap(6).Children(func() {
+		ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.IconMuted).Shrink(0)
+		ui.Text(c, fmt.Sprintf("%s · %d", hdr, len(runs))).FontSize(10.5).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Grow(1)
+	})
+	limit := min(len(runs), 5)
+	for i := 0; i < limit; i++ {
+		r := runs[i]
+		dotCol := dagRunStateColor(r.State, p)
+		title := firstNonEmptyUI(r.WorkflowName, r.WorkflowID, r.ID)
+		actionClicked := false
+
+		rowBtn := ui.ButtonBase(c.Key("sb-cli-dag-run-"+r.ID)).Label(title).
+			FillWidth().Padding(6, 8, 6, 10).Gap(7).Radius(radiusControl).AlignItems(ui.Center).
+			Cursor(ui.CursorPointer).Transition(rowTr)
+		hov := rowBtn.Hovered()
+		if hov {
+			rowBtn.Background(p.SidebarRowHover).Border(1, ui.Transparent)
+		} else {
+			rowBtn.Background(ui.Transparent).Border(1, ui.Transparent)
+		}
+		rowBtn.Children(func() {
+			ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+			ui.Icon(c, kubai.Terminal()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+				ui.Text(c, title).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…")
+				ui.Text(c, fmt.Sprintf("%s · %s", r.ID, r.State)).Font(p.CodeFont).FontSize(9.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+			})
+			if hov {
+				dagTip := "Open in DAG"
+				if zh {
+					dagTip = "查看 DAG 画布"
+				}
+				dagBtn := ui.ButtonBase(c.Key("sb-cli-dag-open-"+r.ID)).Label(dagTip).
+					Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
+				if dagBtn.Hovered() {
+					dagBtn.Background(p.AccentSurface)
+				}
+				dagBtn.Children(func() {
+					ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.Accent)
+				})
+				if dagBtn.Clicked() {
+					actionClicked = true
+					s.workbench.dag.activeRunID = r.ID
+					s.loadDAGRunSnapshot(r.ID, true)
+					s.setWorkbenchMode(workbenchDAG)
+				}
+			}
+		})
+		if rowBtn.Clicked() && !actionClicked {
+			s.openDAGNodeInTerminal(r.ID, "", 0, "logs")
+		}
+	}
 }
 
 // ══════════════════════════════════════════════════════════════════════════════

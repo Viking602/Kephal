@@ -233,6 +233,12 @@ func SelectPrimaryProgramStatus(statuses []ProgramStatus) *ProgramStatus {
 	return &cp
 }
 
+// ParseOSC7501 parses the value portion of an OSC 7501 sequence ("7501;<value>").
+// rawLen is the total byte length of the full OSC sequence including ESC ] and terminator.
+func ParseOSC7501(value string, rawLen int) (rec ProgramStatus, isQuery bool, ok bool) {
+	return parseOSC7501(value, rawLen)
+}
+
 // parseOSC7501 parses the value portion of an OSC 7501 sequence ("7501;<value>").
 // rawLen is the total byte length of the full OSC sequence including ESC ] and terminator.
 func parseOSC7501(value string, rawLen int) (rec ProgramStatus, isQuery bool, ok bool) {

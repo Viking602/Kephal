@@ -474,6 +474,25 @@ func (m *Manager) ListWorkflows() []WorkflowMeta {
 		return builtins
 	}
 	var customs []WorkflowMeta
+	customIdx := make(map[string]int)
+	addEntry := func(id, name string) {
+		if idx, isBuiltin := seen[id]; isBuiltin {
+			if name != "" {
+				builtins[idx].Name = name
+			}
+			return
+		}
+		if name == "" {
+			name = id
+		}
+		if idx, exists := customIdx[id]; exists {
+			customs[idx].Name = name
+			return
+		}
+		customIdx[id] = len(customs)
+		customs = append(customs, WorkflowMeta{ID: id, Name: name, Builtin: false})
+	}
+	// First load legacy single-file `<id>.json`, then let directory package `<id>/flow.json` take precedence.
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
 			continue
@@ -490,23 +509,33 @@ func (m *Manager) ListWorkflows() []WorkflowMeta {
 			Name string `json:"name"`
 		}
 		_ = json.Unmarshal(raw, &doc)
-		name := strings.TrimSpace(doc.Name)
-		if idx, isBuiltin := seen[id]; isBuiltin {
-			if name != "" {
-				builtins[idx].Name = name
-			}
+		addEntry(id, strings.TrimSpace(doc.Name))
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() {
 			continue
 		}
-		if name == "" {
-			name = id
+		id := sanitizeWorkflowID(ent.Name())
+		if id == "" {
+			continue
 		}
-		customs = append(customs, WorkflowMeta{ID: id, Name: name, Builtin: false})
+		raw, rerr := os.ReadFile(filepath.Join(dir, ent.Name(), "flow.json"))
+		if rerr != nil {
+			continue
+		}
+		var doc struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(raw, &doc)
+		addEntry(id, strings.TrimSpace(doc.Name))
 	}
 	sort.Slice(customs, func(i, j int) bool { return customs[i].Name < customs[j].Name })
 	return append(builtins, customs...)
 }
 
 // LoadWorkflowJSON loads a saved workflow file by ID if present on disk.
+// Supports both `<dataDir>/workflows/<id>/flow.json` (preferred) and legacy
+// `<dataDir>/workflows/<id>.json`.
 func (m *Manager) LoadWorkflowJSON(id string) json.RawMessage {
 	clean := sanitizeWorkflowID(id)
 	if clean == "" {
@@ -515,6 +544,9 @@ func (m *Manager) LoadWorkflowJSON(id string) json.RawMessage {
 	dir := m.workflowsDir()
 	if dir == "" {
 		return nil
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, clean, "flow.json")); err == nil {
+		return raw
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, clean+".json"))
 	if err != nil {

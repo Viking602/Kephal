@@ -56,6 +56,7 @@ type NodePlugin struct {
 	Runner      NodeRunner     `json:"runner"`
 	ScriptName  string         `json:"script_name,omitempty"`
 	ScriptBody  string         `json:"script_body,omitempty"`
+	PluginDir   string         `json:"-"`
 	Builtin     bool           `json:"builtin,omitempty"`
 }
 
@@ -114,7 +115,7 @@ func builtinNodePlugins() []NodePlugin {
 			},
 			Runner:     NodeRunner{Kind: "exec", Runtime: "shell", Command: []string{"python3", "entrypoint.py"}},
 			ScriptName: "entrypoint.py",
-			ScriptBody: "#!/usr/bin/env python3\nimport json, os, sys\n\nprops = json.loads(os.environ.get('KEPHAL_NODE_PROPS_JSON', '{}'))\nprint(f\"[gui-ab-pixel-bench] plan={props.get('click_plan')} max_settle_ms={props.get('max_settle_ms', 60)}\")\n# 在此编写 A/B 二进制渲染帧采样与像素差分逻辑，输出选定的出口分支：\nprint(json.dumps({\"port\": \"passed\", \"ttfp_ms\": 18.4, \"settle_ms\": 41.2, \"diff_ratio\": 0.0}))\n",
+			ScriptBody: "#!/usr/bin/env python3\n# Placeholder script: gui-ab-pixel-bench is not yet implemented.\nimport json, sys\n\nprint(json.dumps({\"port\": \"env_error\", \"error\": \"gui-ab-pixel-bench is not yet implemented\"}))\nsys.exit(1)\n",
 			Builtin:    true,
 		},
 		{
@@ -256,9 +257,12 @@ func (m *Manager) ListNodePlugins() []NodePlugin {
 			continue
 		}
 		np.ID = id
+		np.PluginDir = filepath.Join(dir, ent.Name())
 		if np.ScriptName != "" && np.ScriptBody == "" {
-			if sraw, serr := os.ReadFile(filepath.Join(dir, ent.Name(), filepath.Base(np.ScriptName))); serr == nil {
-				np.ScriptBody = string(sraw)
+			if scriptPath, serr := safePackageScriptPath(np.PluginDir, np.ScriptName); serr == nil {
+				if sraw, rerr := os.ReadFile(scriptPath); rerr == nil {
+					np.ScriptBody = string(sraw)
+				}
 			}
 		}
 		if idx, exists := byID[id]; exists {
@@ -321,6 +325,9 @@ func (m *Manager) SaveNodePlugin(np NodePlugin) (NodePlugin, error) {
 			return NodePlugin{}, err
 		}
 		if err := os.WriteFile(filepath.Join(nodeDir, "node.json"), b, 0o600); err != nil {
+			return NodePlugin{}, err
+		}
+		if err := SyncNodeContractFile(nodeDir, np); err != nil {
 			return NodePlugin{}, err
 		}
 	}

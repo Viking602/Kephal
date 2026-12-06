@@ -42,6 +42,12 @@ type CLITerminalConfig struct {
 	Shell           string `json:"shell,omitempty"`             // auto | pwsh | powershell | git-bash | cmd | wsl | zsh | bash | fish | sh | custom
 	CustomShellPath string `json:"custom_shell_path,omitempty"` // Executable path when Shell == "custom"
 	CustomShellArgs string `json:"custom_shell_args,omitempty"` // Optional extra flags when Shell == "custom"
+	ProgramResume   *bool  `json:"program_resume,omitempty"`    // OSC 7577 terminal program resume (default true)
+}
+
+// ProgramResumeEnabled reports whether OSC 7577 program resume is active (default true).
+func (c CLITerminalConfig) ProgramResumeEnabled() bool {
+	return c.ProgramResume == nil || *c.ProgramResume
 }
 
 // DefaultCLITerminalConfig returns clean defaults: native built-in terminal + auto OS shell.

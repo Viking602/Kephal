@@ -97,17 +97,27 @@ func disablePowerThrottling() {
 	if procSetProcessInformation.Find() != nil {
 		return
 	}
-	state := processPowerThrottlingState{
-		version:     powerThrottlingVersion,
-		controlMask: powerThrottlingExecutionSpeed | powerThrottlingIgnoreTimerRes,
-		stateMask:   0,
+	call := func(controlMask uint32) bool {
+		state := processPowerThrottlingState{
+			version:     powerThrottlingVersion,
+			controlMask: controlMask,
+			stateMask:   0,
+		}
+		r1, _, _ := procSetProcessInformation.Call(
+			uintptr(windows.CurrentProcess()),
+			processPowerThrottling,
+			uintptr(unsafe.Pointer(&state)),
+			unsafe.Sizeof(state),
+		)
+		return r1 != 0
 	}
-	_, _, _ = procSetProcessInformation.Call(
-		uintptr(windows.CurrentProcess()),
-		processPowerThrottling,
-		uintptr(unsafe.Pointer(&state)),
-		unsafe.Sizeof(state),
-	)
+	if call(powerThrottlingExecutionSpeed | powerThrottlingIgnoreTimerRes) {
+		return
+	}
+	// Pre-Windows 11 22H2 rejects PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION (0x4);
+	// fall back to opting out of execution-speed EcoQoS throttling alone so a sidecar
+	// spawned by the detached background daemon never gets CPU-throttled.
+	_ = call(powerThrottlingExecutionSpeed)
 }
 
 // DisplayRefreshRate returns the primary Windows display OSR target refresh

@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -103,14 +104,13 @@ func (p *ShmPool) SlotImage(slot int) (*image.RGBA, error) {
 	dst := p.rgbaHeaders[slot].Pix
 	rowBytes := p.Width * 4
 	if p.PixelFmt == "bgra" {
-		for y := 0; y < p.Height; y++ {
-			srcRow := p.data[off+y*p.Stride : off+y*p.Stride+rowBytes]
-			dstRow := dst[y*rowBytes : (y+1)*rowBytes]
-			for x := 0; x < rowBytes; x += 4 {
-				dstRow[x+0] = srcRow[x+2]
-				dstRow[x+1] = srcRow[x+1]
-				dstRow[x+2] = srcRow[x+0]
-				dstRow[x+3] = srcRow[x+3]
+		if p.Stride == rowBytes {
+			swizzleBGRAToRGBA(dst[:rowBytes*p.Height], p.data[off:off+rowBytes*p.Height])
+		} else {
+			for y := 0; y < p.Height; y++ {
+				srcRow := p.data[off+y*p.Stride : off+y*p.Stride+rowBytes]
+				dstRow := dst[y*rowBytes : (y+1)*rowBytes]
+				swizzleBGRAToRGBA(dstRow, srcRow)
 			}
 		}
 	} else {
@@ -145,14 +145,13 @@ func (p *ShmPool) CopySlotTo(slot int, dst *image.RGBA) (*image.RGBA, error) {
 	}
 	off := slot * p.SlotBytes
 	if p.PixelFmt == "bgra" {
-		for y := 0; y < h; y++ {
-			srcRow := p.data[off+y*p.Stride : off+y*p.Stride+rowBytes]
-			dstRow := dst.Pix[y*rowBytes : (y+1)*rowBytes]
-			for x := 0; x < rowBytes; x += 4 {
-				dstRow[x+0] = srcRow[x+2]
-				dstRow[x+1] = srcRow[x+1]
-				dstRow[x+2] = srcRow[x+0]
-				dstRow[x+3] = srcRow[x+3]
+		if p.Stride == rowBytes {
+			swizzleBGRAToRGBA(dst.Pix[:need], p.data[off:off+need])
+		} else {
+			for y := 0; y < h; y++ {
+				srcRow := p.data[off+y*p.Stride : off+y*p.Stride+rowBytes]
+				dstRow := dst.Pix[y*rowBytes : (y+1)*rowBytes]
+				swizzleBGRAToRGBA(dstRow, srcRow)
 			}
 		}
 	} else if p.Stride == rowBytes {
@@ -163,6 +162,51 @@ func (p *ShmPool) CopySlotTo(slot int, dst *image.RGBA) (*image.RGBA, error) {
 		}
 	}
 	return dst, nil
+}
+
+// swizzleBGRAToRGBA converts 32-bit BGRA pixels into RGBA (symmetric) using
+// unrolled 64-bit word loads/stores (8 pixels / 32 bytes per iteration) in
+// 100% safe pure Go with bounds-check elimination.
+func swizzleBGRAToRGBA(dst, src []byte) {
+	n := min(len(dst), len(src)) &^ 3
+	if n == 0 {
+		return
+	}
+	dst = dst[:n]
+	src = src[:n]
+	_ = dst[n-1]
+	_ = src[n-1]
+
+	const (
+		maskGA = uint64(0xFF00FF00FF00FF00)
+		maskR  = uint64(0x00FF000000FF0000)
+		maskB  = uint64(0x000000FF000000FF)
+	)
+	i := 0
+	for limit := n &^ 31; i < limit; i += 32 {
+		v0 := binary.LittleEndian.Uint64(src[i:])
+		v1 := binary.LittleEndian.Uint64(src[i+8:])
+		v2 := binary.LittleEndian.Uint64(src[i+16:])
+		v3 := binary.LittleEndian.Uint64(src[i+24:])
+		binary.LittleEndian.PutUint64(dst[i:], (v0&maskGA)|((v0&maskR)>>16)|((v0&maskB)<<16))
+		binary.LittleEndian.PutUint64(dst[i+8:], (v1&maskGA)|((v1&maskR)>>16)|((v1&maskB)<<16))
+		binary.LittleEndian.PutUint64(dst[i+16:], (v2&maskGA)|((v2&maskR)>>16)|((v2&maskB)<<16))
+		binary.LittleEndian.PutUint64(dst[i+24:], (v3&maskGA)|((v3&maskR)>>16)|((v3&maskB)<<16))
+	}
+	for ; i+8 <= n; i += 8 {
+		v := binary.LittleEndian.Uint64(src[i:])
+		binary.LittleEndian.PutUint64(dst[i:], (v&maskGA)|((v&maskR)>>16)|((v&maskB)<<16))
+	}
+	for ; i < n; i += 4 {
+		b := src[i]
+		g := src[i+1]
+		r := src[i+2]
+		a := src[i+3]
+		dst[i] = r
+		dst[i+1] = g
+		dst[i+2] = b
+		dst[i+3] = a
+	}
 }
 
 // RawSlotBytes returns the writable backing slice of slot (used by producers & tests).

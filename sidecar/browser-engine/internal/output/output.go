@@ -2,7 +2,9 @@ package output
 
 import (
 	"encoding/json"
+	"math"
 	"net"
+	"strconv"
 	"sync"
 
 	"kephal-browser-engine/internal/wire"
@@ -180,7 +182,117 @@ func (h *Hub) HasClients() bool {
 	return n > 0
 }
 
+func isSimpleASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c > 0x7e || c == '"' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func isFiniteFloat32(v float32) bool {
+	f := float64(v)
+	return !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
+// marshalLine encodes an EngineMsg as one NDJSON line, using a zero-reflection
+// fast path for high-frequency frame & cursor events emitted on the CEF UI thread.
 func marshalLine(msg wire.EngineMsg) ([]byte, bool) {
+	switch msg.Type {
+	case "texture_frame":
+		if isFiniteFloat32(msg.Scale) && isSimpleASCII(msg.Texture) {
+			b := make([]byte, 0, 160)
+			b = append(b, `{"type":"texture_frame"`...)
+			if msg.TabID != 0 {
+				b = append(b, `,"tab_id":`...)
+				b = strconv.AppendUint(b, msg.TabID, 10)
+			}
+			if msg.Pool != 0 {
+				b = append(b, `,"pool":`...)
+				b = strconv.AppendUint(b, msg.Pool, 10)
+			}
+			if msg.FrameID != 0 {
+				b = append(b, `,"frame_id":`...)
+				b = strconv.AppendUint(b, msg.FrameID, 10)
+			}
+			if msg.Width != 0 {
+				b = append(b, `,"width":`...)
+				b = strconv.AppendUint(b, uint64(msg.Width), 10)
+			}
+			if msg.Height != 0 {
+				b = append(b, `,"height":`...)
+				b = strconv.AppendUint(b, uint64(msg.Height), 10)
+			}
+			if msg.Scale != 0 {
+				b = append(b, `,"scale":`...)
+				b = strconv.AppendFloat(b, float64(msg.Scale), 'g', -1, 32)
+			}
+			if msg.Texture != "" {
+				b = append(b, `,"texture":"`...)
+				b = append(b, msg.Texture...)
+				b = append(b, '"')
+			}
+			if msg.Handle != 0 {
+				b = append(b, `,"handle":`...)
+				b = strconv.AppendUint(b, msg.Handle, 10)
+			}
+			b = append(b, "}\n"...)
+			return b, true
+		}
+	case "shm_frame":
+		if isFiniteFloat32(msg.Scale) {
+			b := make([]byte, 0, 144)
+			b = append(b, `{"type":"shm_frame"`...)
+			if msg.TabID != 0 {
+				b = append(b, `,"tab_id":`...)
+				b = strconv.AppendUint(b, msg.TabID, 10)
+			}
+			if msg.Pool != 0 {
+				b = append(b, `,"pool":`...)
+				b = strconv.AppendUint(b, msg.Pool, 10)
+			}
+			if msg.Slot != 0 {
+				b = append(b, `,"slot":`...)
+				b = strconv.AppendUint(b, uint64(msg.Slot), 10)
+			}
+			if msg.FrameID != 0 {
+				b = append(b, `,"frame_id":`...)
+				b = strconv.AppendUint(b, msg.FrameID, 10)
+			}
+			if msg.Width != 0 {
+				b = append(b, `,"width":`...)
+				b = strconv.AppendUint(b, uint64(msg.Width), 10)
+			}
+			if msg.Height != 0 {
+				b = append(b, `,"height":`...)
+				b = strconv.AppendUint(b, uint64(msg.Height), 10)
+			}
+			if msg.Scale != 0 {
+				b = append(b, `,"scale":`...)
+				b = strconv.AppendFloat(b, float64(msg.Scale), 'g', -1, 32)
+			}
+			b = append(b, "}\n"...)
+			return b, true
+		}
+	case "tab_cursor":
+		if isSimpleASCII(string(msg.Cursor)) {
+			b := make([]byte, 0, 72)
+			b = append(b, `{"type":"tab_cursor"`...)
+			if msg.TabID != 0 {
+				b = append(b, `,"tab_id":`...)
+				b = strconv.AppendUint(b, msg.TabID, 10)
+			}
+			if msg.Cursor != "" {
+				b = append(b, `,"cursor":"`...)
+				b = append(b, msg.Cursor...)
+				b = append(b, '"')
+			}
+			b = append(b, "}\n"...)
+			return b, true
+		}
+	}
 	b, err := json.Marshal(msg)
 	if err != nil {
 		return nil, false

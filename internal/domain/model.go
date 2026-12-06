@@ -111,7 +111,21 @@ const (
 
 	ArchiveModeLossless  = "lossless"
 	ArchiveModeCompacted = "compacted"
+
+	RoleDAGNode          = "dag-node"
+	RoleDAGNodeReadOnly  = "dag-node-readonly"
+	DAGHeadlessProjectID = "__dag_headless__"
 )
+
+// IsDAGNodeRole reports whether role belongs to a headless DAG workflow node thread.
+func IsDAGNodeRole(role string) bool {
+	return role == RoleDAGNode || role == RoleDAGNodeReadOnly
+}
+
+// IsReadOnlyAgentRole reports whether role enforces read-only agent tool permissions.
+func IsReadOnlyAgentRole(role string) bool {
+	return role == "subagent-readonly" || role == RoleDAGNodeReadOnly
+}
 
 // NormalizeArchiveMode canonicalizes an archive compression mode ("lossless" or "compacted").
 func NormalizeArchiveMode(mode string) string {

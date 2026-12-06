@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strings"
 )
 
 // Size is the character grid and, when known, its device-pixel cell size.
@@ -29,16 +30,20 @@ type DefaultColors struct {
 }
 
 type Options struct {
-	Command []string
-	Dir     string
-	Env     []string
-	Colors  DefaultColors
+	Command        []string
+	Dir            string
+	Env            []string
+	Colors         DefaultColors
+	SessionID      string
+	DisableOSC7577 bool
+	OnResumeChange func(paneID int, rec *ResumeRecord)
 }
 
 type ptyProcess interface {
 	io.ReadWriteCloser
 	Resize(Size) error
 	Wait() int
+	ptyDev() uint64
 }
 
 func terminalEnv(opts Options) []string {
@@ -51,5 +56,30 @@ func terminalEnv(opts Options) []string {
 		}
 		out = append(out, "PI_IMAGE_PROTOCOL="+protocol)
 	}
-	return append(out, opts.Env...)
+	for _, kv := range opts.Env {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(name, OSC7577TokenEnv) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// buildPTYEnv strips any inherited OSC7577_TOKEN from base and opts.Env before
+// injecting this PTY pane's fresh per-pane token (Design 8.4 Role 1).
+func buildPTYEnv(base []string, opts Options, osc7577Token string) []string {
+	out := make([]string, 0, len(base)+len(opts.Env)+6)
+	for _, kv := range base {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(name, OSC7577TokenEnv) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, terminalEnv(opts)...)
+	if osc7577Token != "" {
+		out = append(out, OSC7577TokenEnv+"="+osc7577Token)
+	}
+	return out
 }

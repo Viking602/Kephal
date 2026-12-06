@@ -85,7 +85,7 @@ func (Codec) ArgsFor(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error
 		return args, nil
 	}
 
-	if t.Role == "subagent-readonly" {
+	if domain.IsReadOnlyAgentRole(t.Role) {
 		args := []string{
 			"-p", "--input-format", "stream-json", "--output-format", "stream-json",
 			"--verbose", "--include-partial-messages",
@@ -110,6 +110,9 @@ func (Codec) ArgsFor(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error
 			"--tools", "Read,Glob,Grep",
 			"--disallowedTools", "Bash,PowerShell,Edit,Write,MultiEdit,NotebookEdit",
 		)
+		if t.Role == domain.RoleDAGNodeReadOnly {
+			args = append(args, "--allowedTools", "mcp__"+domain.BuiltinWorkspaceMCPID+"__*")
+		}
 		return args, nil
 	}
 

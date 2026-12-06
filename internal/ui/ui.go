@@ -22,6 +22,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 
 	"kephal/internal/app"
+	"kephal/internal/browser"
 	"kephal/internal/buildinfo"
 	"kephal/internal/domain"
 	"kephal/internal/ipc"
@@ -338,7 +339,6 @@ type desktop struct {
 
 	ctx                          context.Context
 	client                       ipc.Client
-	localBackend                 func() *app.App
 	ensure                       func(context.Context) error
 	win                          *mygo.Window
 	postOverride                 func(func()) // test hook for s.post without a live OS window
@@ -358,6 +358,7 @@ type desktop struct {
 	closing                      atomic.Bool
 	scrollingUntilNano           atomic.Int64
 	windowStateInit              bool
+	initialViewApplied           bool
 	windowHidden                 bool
 	windowFocused                bool
 	winMaximized                 bool
@@ -626,6 +627,7 @@ type desktop struct {
 	authInputText                map[string]string
 	imageViewer                  imageLightboxState
 	browserSurface               *browserSurfaceHub
+	browserInProc                browser.GUIInProcessHost
 	browserLastVisibleTab        uint64
 	browserVisibleTab            uint64
 	browserFull                  browserFullscreen
@@ -633,24 +635,12 @@ type desktop struct {
 	browserVisibilityPending     bool
 }
 
-func (s *desktop) localApp() *app.App {
-	if s == nil || s.localBackend == nil {
-		return nil
-	}
-	return s.localBackend()
-}
-
-func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), singleInstance *platform.SingleInstance, localBackend ...func() *app.App) error {
+func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), singleInstance *platform.SingleInstance) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var backendFn func() *app.App
-	if len(localBackend) > 0 {
-		backendFn = localBackend[0]
-	}
 	s := &desktop{
 		ctx:             ctx,
 		client:          client,
-		localBackend:    backendFn,
 		ensure:          ensure,
 		changes:         make(chan struct{}, 1),
 		retryConnectCh:  make(chan struct{}, 1),
@@ -835,6 +825,7 @@ func (s *desktop) close() {
 	if s.browserSurface != nil {
 		s.browserSurface.close()
 	}
+	s.browserInProc.Close()
 	if s.draftTimer != nil {
 		s.draftTimer.Stop()
 	}
@@ -982,6 +973,11 @@ func (s *desktop) watch() {
 				s.loadSettings()
 				s.loadInstallStatus()
 				s.loadAuthStatus()
+				s.refreshDAGRuns("")
+				if !s.initialViewApplied && strings.EqualFold(strings.TrimSpace(os.Getenv("KEPHAL_INITIAL_VIEW")), "dag") {
+					s.initialViewApplied = true
+					s.setWorkbenchMode(workbenchDAG)
+				}
 				if !s.coldStartProbed {
 					s.coldStartProbed = true
 					s.probeColdStart()
@@ -1058,7 +1054,7 @@ func (s *desktop) follow(id string, seq int64) (bool, []string) {
 			case <-done:
 			}
 		}()
-		err := s.client.Call(ctx, "events", "", app.EventsParams{After: seq, WaitMillis: 850}, &events)
+		err := s.client.Call(ctx, "events", "", app.EventsParams{After: seq, WaitMillis: 850, ClientKind: "gui"}, &events)
 		close(done)
 		cancel()
 		if err != nil {
@@ -1113,6 +1109,12 @@ func (s *desktop) follow(id string, seq int64) (bool, []string) {
 				tid := e.ThreadID
 				s.post(func() {
 					s.hydrateCachedQuotaForThread(tid)
+				})
+			}
+			if e.Kind == "DAGRunUpdated" {
+				runID := strings.TrimSpace(e.RunID)
+				s.post(func() {
+					s.onDAGRunUpdated(runID)
 				})
 			}
 		}
@@ -1266,13 +1268,13 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 			s.selected = ""
 			s.prefs.Thread = ""
 			s.target.Store("")
-			if first, ok := s.firstActiveThread(""); ok && !s.composingNew {
+			if first, ok := s.firstActiveThread(""); ok && !s.composingNew && s.workbench.mode == workbenchSessions {
 				s.selectThread(first)
 			}
 			return
 		}
 	}
-	if id == "" && len(snap.Threads) > 0 && !s.composingNew {
+	if id == "" && len(snap.Threads) > 0 && !s.composingNew && s.workbench.mode == workbenchSessions {
 		s.applyBackgroundTimelines(snap)
 		if first, ok := s.firstActiveThread(""); ok {
 			s.selectThread(first)

@@ -58,12 +58,34 @@ func Run(args []string) error {
 		defer cancel()
 		return runRelay(ctx, dir, ipc.Client{DataDir: dir}, args)
 	}
+	if mode == "flow" || mode == "dag" || mode == "node" {
+		rawDir, rest, explicitDir, err := extractDataDirArg(args)
+		if err != nil {
+			return &ExitError{Code: ExitCodeError, Err: err}
+		}
+		if rawDir == "" {
+			rawDir = os.Getenv("KEPHAL_DATA_DIR")
+		}
+		dir, err := resolveDataDir(rawDir)
+		if err != nil {
+			return &ExitError{Code: ExitCodeError, Err: err}
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), flowInterruptSignals()...)
+		defer cancel()
+		client := ipc.Client{DataDir: dir}
+		ioCfg := defaultFlowIO(dir, explicitDir)
+		if mode == "node" {
+			return runNode(ctx, client, ioCfg, rest)
+		}
+		return runFlow(ctx, client, ioCfg, rest)
+	}
 
 	var dataDir string
 	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
 	flags.StringVar(&dataDir, "data-dir", os.Getenv("KEPHAL_DATA_DIR"), "local database, worktrees and artifacts")
 	commandID := flags.String("command-id", "", "stable command ID for retrying a ctl mutation")
 	exitWithParent := flags.Bool("exit-with-parent", false, "shut down the daemon when stdin closes")
+	externalMCP := flags.Bool("external", false, "serve external DAG orchestration MCP tools without a session token")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -98,9 +120,9 @@ func Run(args []string) error {
 
 		_ = platform.DisableBackgroundThrottling()
 		defer platform.EnableHighResTimer()()
-		ds := &daemonSession{client: client, adapters: adapters}
+		ds := &daemonSession{client: client}
 		defer ds.Stop()
-		return ui.Run(client, ds.Ensure, ds.Stop, guard, ds.LocalApp)
+		return ui.Run(client, ds.Ensure, ds.Stop, guard)
 	case "daemon":
 		_ = platform.DisableBackgroundThrottling()
 		var parentPipe io.Reader
@@ -109,6 +131,16 @@ func Run(args []string) error {
 		}
 		return runDaemon(ctx, dir, adapters, parentPipe)
 	case "mcp":
+		if *externalMCP {
+			if err := EnsureDaemon(ctx, client); err != nil {
+				return err
+			}
+			wd, _ := os.Getwd()
+			return tools.ServeExternal(ctx, client, tools.ExternalMCPOptions{
+				Cwd:          wd,
+				CallerPaneID: os.Getenv("KEPHAL_PANE_ID"),
+			})
+		}
 		return tools.Serve(ctx, client, os.Getenv(agent.ToolTokenEnv))
 	case "computer-mcp":
 		return tools.ServeComputer(ctx, client, os.Getenv(agent.ToolTokenEnv), os.Getenv(agent.ThreadIDEnv))
@@ -119,7 +151,7 @@ func Run(args []string) error {
 	case "ctl":
 		return runCtl(ctx, client, *commandID, flags.Args())
 	default:
-		return fmt.Errorf("unknown mode %q. Use gui, daemon, mcp, computer-mcp, browser-mcp, relay, hook-shim, guard-desktop-input, doctor or ctl", mode)
+		return fmt.Errorf("unknown mode %q. Use gui, daemon, flow, dag, node, mcp, computer-mcp, browser-mcp, relay, hook-shim, guard-desktop-input, doctor or ctl", mode)
 	}
 }
 

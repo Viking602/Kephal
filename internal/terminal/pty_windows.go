@@ -35,7 +35,7 @@ var (
 	updateConsoleAttribute    = consoleDLL.NewProc("UpdateProcThreadAttribute")
 )
 
-func startPTY(opts Options, s Size) (ptyProcess, error) {
+func startPTY(opts Options, s Size, osc7577Token string) (ptyProcess, error) {
 	if err := systemCreatePseudoConsole.Find(); err != nil {
 		return nil, fmt.Errorf("Windows ConPTY is unavailable: %w", err)
 	}
@@ -58,7 +58,7 @@ func startPTY(opts Options, s Size) (ptyProcess, error) {
 			return nil, err
 		}
 	}
-	env, err := makeEnvironment(opts)
+	env, err := makeEnvironment(opts, osc7577Token)
 	if err != nil {
 		return nil, err
 	}
@@ -127,9 +127,9 @@ func setConsoleAttribute(attrs *windows.ProcThreadAttributeListContainer, consol
 	return nil
 }
 
-func makeEnvironment(opts Options) ([]uint16, error) {
+func makeEnvironment(opts Options, osc7577Token string) ([]uint16, error) {
 	env := make(map[string]string)
-	for _, entry := range append(os.Environ(), terminalEnv(opts)...) {
+	for _, entry := range buildPTYEnv(os.Environ(), opts, osc7577Token) {
 		if strings.IndexByte(entry, 0) >= 0 {
 			return nil, errors.New("terminal environment contains a NUL")
 		}
@@ -166,6 +166,7 @@ func (p *windowsPTY) Read(b []byte) (int, error) {
 	return n, err
 }
 func (p *windowsPTY) Write(b []byte) (int, error) { return p.input.Write(b) }
+func (p *windowsPTY) ptyDev() uint64              { return 0 }
 
 func (p *windowsPTY) Resize(s Size) error {
 	p.mu.Lock()

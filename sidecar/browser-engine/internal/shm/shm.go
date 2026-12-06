@@ -2,6 +2,7 @@ package shm
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"image"
 	"image/draw"
 	"sync"
@@ -288,10 +289,43 @@ func (r *TabRing) PaintImage(frameID uint64, scale float32, img image.Image, hub
 }
 
 func bgraToRGBA(src, dst []byte) {
-	for i := 0; i+3 < len(src) && i+3 < len(dst); i += 4 {
-		dst[i] = src[i+2]
-		dst[i+1] = src[i+1]
-		dst[i+2] = src[i]
-		dst[i+3] = src[i+3]
+	n := min(len(src), len(dst)) &^ 3
+	if n == 0 {
+		return
+	}
+	src = src[:n]
+	dst = dst[:n]
+	_ = src[n-1]
+	_ = dst[n-1]
+
+	const (
+		maskGA = uint64(0xFF00FF00FF00FF00)
+		maskR  = uint64(0x00FF000000FF0000)
+		maskB  = uint64(0x000000FF000000FF)
+	)
+	i := 0
+	for limit := n &^ 31; i < limit; i += 32 {
+		v0 := binary.LittleEndian.Uint64(src[i:])
+		v1 := binary.LittleEndian.Uint64(src[i+8:])
+		v2 := binary.LittleEndian.Uint64(src[i+16:])
+		v3 := binary.LittleEndian.Uint64(src[i+24:])
+		binary.LittleEndian.PutUint64(dst[i:], (v0&maskGA)|((v0&maskR)>>16)|((v0&maskB)<<16))
+		binary.LittleEndian.PutUint64(dst[i+8:], (v1&maskGA)|((v1&maskR)>>16)|((v1&maskB)<<16))
+		binary.LittleEndian.PutUint64(dst[i+16:], (v2&maskGA)|((v2&maskR)>>16)|((v2&maskB)<<16))
+		binary.LittleEndian.PutUint64(dst[i+24:], (v3&maskGA)|((v3&maskR)>>16)|((v3&maskB)<<16))
+	}
+	for ; i+8 <= n; i += 8 {
+		v := binary.LittleEndian.Uint64(src[i:])
+		binary.LittleEndian.PutUint64(dst[i:], (v&maskGA)|((v&maskR)>>16)|((v&maskB)<<16))
+	}
+	for ; i < n; i += 4 {
+		b := src[i]
+		g := src[i+1]
+		r := src[i+2]
+		a := src[i+3]
+		dst[i] = r
+		dst[i+1] = g
+		dst[i+2] = b
+		dst[i+3] = a
 	}
 }

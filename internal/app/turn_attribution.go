@@ -99,6 +99,30 @@ func isFailedOrCancelledToolStatus(status string) bool {
 		strings.HasPrefix(low, "interrupted")
 }
 
+// ObservedWritePaths returns sorted normalized workspace-relative paths observed
+// in non-failed edit tool calls for runID.
+func (t *turnAttributionTracker) ObservedWritePaths(runID string) []string {
+	if t == nil || strings.TrimSpace(runID) == "" {
+		return nil
+	}
+	t.mu.Lock()
+	rec := t.byID[runID]
+	if rec == nil {
+		t.mu.Unlock()
+		return nil
+	}
+	sum := summarizeRunRecordLocked(rec)
+	t.mu.Unlock()
+	if len(sum.directEdited) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(sum.directEdited))
+	for p := range sum.directEdited {
+		out = append(out, p)
+	}
+	return out
+}
+
 // BeginRun registers an active agent run in worktree BEFORE its Git TurnBaseline is captured
 // so any already-running sibling in the same workspace is immediately linked as overlapping.
 func (t *turnAttributionTracker) BeginRun(worktree, threadID, runID string, initialClaims []string) {

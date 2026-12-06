@@ -1,12 +1,15 @@
 package pi
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -170,6 +173,8 @@ func baseRPCArgs(t domain.Thread, cfg domain.RuntimeConfig, sessionRef string) (
 	args = append(args, extra...)
 	if t.Role == "subagent-readonly" {
 		args = enforcePiReadOnlyArgs(args)
+	} else if t.Role == domain.RoleDAGNodeReadOnly {
+		args = enforcePiReadOnlyArgsWithMCP(args, false)
 	}
 	return args, nil
 }
@@ -254,10 +259,13 @@ func (a *Adapter) Preview(t domain.Thread, cfg domain.RuntimeConfig) agent.Launc
 		preview.CommandLine = agent.FormatCommand(cmd, []string{"--mode", "rpc"})
 		return preview
 	}
-	preview.Args = args
 	if resolved, rerr := platform.ResolveExecutable(cmd); rerr == nil {
 		preview.ResolvedPath = resolved.DisplayPath
+		if IsRustPiExecutable(resolved) {
+			args = AdaptArgsForRustPi(args)
+		}
 	}
+	preview.Args = args
 	preview.CommandLine = agent.FormatCommand(cmd, args)
 	d := desiredPiConfig(t, cfg)
 	params := map[string]any{"protocol": "pi-rpc"}
@@ -288,7 +296,8 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 		return agent.Result(domain.Failed, err.Error())
 	}
 
-	sessionRef := strings.TrimSpace(spec.Thread.ProviderID)
+	origSessionRef := strings.TrimSpace(spec.Thread.ProviderID)
+	sessionRef := origSessionRef
 	// If resuming a stored session file path that no longer exists on disk, signal
 	// SessionNotFound cleanly so Kephal retries with a fresh Pi session.
 	if sessionRef != "" && looksLikeFilePath(sessionRef) {
@@ -300,12 +309,13 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 			}
 		}
 	}
+	launchSessionRef := resolvePiSessionFileArg(sessionRef, spec.Profile)
 
 	provider, model, custom := domain.ResolveCustomModel(spec.ModelProviders, "pi", firstNonEmpty(spec.Thread.Model, spec.Config.Model))
 	if custom {
 		spec.Thread.Model = domain.CustomModelQualifiedID(provider.ID, model.ID)
 	}
-	args, err := baseRPCArgs(spec.Thread, spec.Config, sessionRef)
+	args, err := baseRPCArgs(spec.Thread, spec.Config, launchSessionRef)
 	if err != nil {
 		return agent.Result(domain.Failed, err.Error())
 	}
@@ -316,6 +326,11 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 	}
 	if spec.Thread.Role == "subagent-readonly" {
 		args = enforcePiReadOnlyArgs(args)
+	} else if spec.Thread.Role == domain.RoleDAGNodeReadOnly {
+		args = enforcePiReadOnlyArgsWithMCP(args, spec.Tools == nil)
+	}
+	if IsRustPiExecutable(resolved) {
+		args = AdaptArgsForRustPi(args)
 	}
 	if spec.Tools != nil {
 		extraEnv = append(extraEnv,
@@ -340,7 +355,7 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 			extraEnv = append(extraEnv, domain.EnvVar{Key: "KEPHAL_PI_SERVICE_TIER", Value: "default"})
 		}
 	}
-	if spec.Thread.Role == "subagent-readonly" {
+	if domain.IsReadOnlyAgentRole(spec.Thread.Role) {
 		extraEnv = append(extraEnv, domain.EnvVar{Key: "KEPHAL_PI_PERMISSION_MODE", Value: "subagent-readonly"})
 	} else if spec.Thread.Role != "title" {
 		extraEnv = append(extraEnv, domain.EnvVar{Key: "KEPHAL_PI_PERMISSION_MODE", Value: string(want.Mode)})
@@ -504,10 +519,17 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 		turn.setServiceTier("")
 	}
 
-	if ref := conn.snapshot().SessionRef(); ref != "" {
+	snap := conn.snapshot()
+	if origSessionRef != "" && (strings.EqualFold(strings.TrimSpace(snap.SessionID), origSessionRef) ||
+		strings.TrimSpace(snap.SessionFile) == origSessionRef ||
+		(strings.TrimSpace(snap.SessionFile) != "" && strings.Contains(snap.SessionFile, origSessionRef))) {
+		// Preserve the thread's bound ProviderID when Pi lazily materializes
+		// sessionFile from sessionId on turn 1, avoiding ErrConflict on turn 2.
+		conn.sessionRef = origSessionRef
+	} else if ref := snap.SessionRef(); ref != "" {
 		conn.sessionRef = ref
-	} else if sessionRef != "" {
-		conn.sessionRef = sessionRef
+	} else if origSessionRef != "" {
+		conn.sessionRef = origSessionRef
 	}
 
 	if err := sink.Bound(conn.sessionRef, turn.model); err != nil {
@@ -531,6 +553,18 @@ func looksLikeFilePath(s string) bool {
 		filepath.IsAbs(s)
 }
 
+func resolvePiSessionFileArg(sessionRef string, profile *agent.RuntimeProfile) string {
+	ref := strings.TrimSpace(sessionRef)
+	if ref == "" || looksLikeFilePath(ref) || profile == nil || strings.TrimSpace(profile.WorkDir) == "" {
+		return ref
+	}
+	matches, err := filepath.Glob(filepath.Join(profile.WorkDir, "sessions", "*"+ref+"*.jsonl"))
+	if err == nil && len(matches) > 0 {
+		return matches[0]
+	}
+	return ref
+}
+
 func canonicalPoolSigArgs(args []string) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
@@ -549,6 +583,10 @@ func canonicalPoolSigArgs(args []string) []string {
 }
 
 func enforcePiReadOnlyArgs(args []string) []string {
+	return enforcePiReadOnlyArgsWithMCP(args, true)
+}
+
+func enforcePiReadOnlyArgsWithMCP(args []string, stripMCP bool) []string {
 	out := make([]string, 0, len(args)+4)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -556,14 +594,115 @@ func enforcePiReadOnlyArgs(args []string) []string {
 			i++
 			continue
 		}
-		if strings.HasPrefix(a, "--tools=") || strings.HasPrefix(a, "-t=") || a == "--no-mcp" {
+		if strings.HasPrefix(a, "--tools=") || strings.HasPrefix(a, "-t=") || (stripMCP && a == "--no-mcp") {
 			continue
 		}
-		if (a == "-e" || a == "--extension") && i+1 < len(args) && args[i+1] == "builtin:mcp" {
+		if stripMCP && (a == "-e" || a == "--extension") && i+1 < len(args) && args[i+1] == "builtin:mcp" {
 			i++
 			continue
 		}
 		out = append(out, a)
 	}
-	return append(out, "--tools", "read,grep,find,ls", "--no-mcp")
+	if stripMCP {
+		return append(out, "--tools", "read,grep,find,ls", "--no-mcp")
+	}
+	return append(out, "--tools", "read,grep,find,ls")
+}
+
+var rustPiDetectCache sync.Map
+
+// IsRustPiPath reports whether exePath resolves to the native Rust pi_agent_rust CLI.
+func IsRustPiPath(exePath string) bool {
+	trimmed := strings.TrimSpace(exePath)
+	if trimmed == "" {
+		trimmed = "pi"
+	}
+	resolved, err := platform.ResolveExecutable(trimmed)
+	if err != nil {
+		return false
+	}
+	return IsRustPiExecutable(resolved)
+}
+
+// IsRustPiExecutable reports whether resolved points to the native Rust pi_agent_rust CLI
+// (cached by canonical path + file mtime + size).
+func IsRustPiExecutable(resolved platform.ResolvedExecutable) bool {
+	if len(resolved.PrefixArgs) > 0 || strings.TrimSpace(resolved.Path) == "" {
+		return false
+	}
+	cacheKey := resolved.Path
+	if st, err := os.Stat(resolved.Path); err == nil {
+		cacheKey = fmt.Sprintf("%s|%d|%d", resolved.Path, st.ModTime().UnixNano(), st.Size())
+	}
+	if cached, ok := rustPiDetectCache.Load(cacheKey); ok {
+		b, _ := cached.(bool)
+		return b
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, resolved.Path, "--help")
+	out, _ := cmd.CombinedOutput()
+	isRust := bytes.Contains(out, []byte("Rust port of Pi Agent")) || bytes.Contains(out, []byte("--approval-mode"))
+	rustPiDetectCache.Store(cacheKey, isRust)
+	return isRust
+}
+
+// AdaptArgsForRustPi translates legacy TS Pi profile flags into native pi_agent_rust CLI flags:
+//   - strips --agent-dir <dir> (PI_CODING_AGENT_DIR env var is used natively)
+//   - replaces --no-approve with --yolo (when neither --yolo nor --approval-mode is already set)
+//   - strips -e builtin:mcp / --extension builtin:mcp (MCP is natively built into pi_agent_rust)
+//   - appends --extension-policy permissive when explicit -e/--extension flags remain
+func AdaptArgsForRustPi(args []string) []string {
+	hasApproval := false
+	hasExtPolicy := false
+	for _, a := range args {
+		switch {
+		case a == "--yolo", a == "--approval-mode", strings.HasPrefix(a, "--approval-mode="):
+			hasApproval = true
+		case a == "--extension-policy", strings.HasPrefix(a, "--extension-policy="):
+			hasExtPolicy = true
+		}
+	}
+
+	out := make([]string, 0, len(args)+2)
+	hasExtension := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--agent-dir":
+			if i+1 < len(args) {
+				i++
+			}
+			continue
+		case strings.HasPrefix(a, "--agent-dir="):
+			continue
+		case a == "--no-approve":
+			if !hasApproval {
+				out = append(out, "--yolo")
+				hasApproval = true
+			}
+			continue
+		case (a == "-e" || a == "--extension") && i+1 < len(args):
+			if strings.EqualFold(strings.TrimSpace(args[i+1]), "builtin:mcp") {
+				i++
+				continue
+			}
+			hasExtension = true
+			out = append(out, a, args[i+1])
+			i++
+			continue
+		case strings.EqualFold(a, "-e=builtin:mcp") || strings.EqualFold(a, "--extension=builtin:mcp"):
+			continue
+		case strings.HasPrefix(a, "-e=") || strings.HasPrefix(a, "--extension="):
+			hasExtension = true
+			out = append(out, a)
+			continue
+		default:
+			out = append(out, a)
+		}
+	}
+	if hasExtension && !hasExtPolicy {
+		out = append(out, "--extension-policy", "permissive")
+	}
+	return out
 }

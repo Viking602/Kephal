@@ -136,7 +136,7 @@ func (t *acpTurn) configure(ctx context.Context, d acpDesired) error {
 	}
 	st = t.conn.snapshot()
 	modeTarget := d.Mode
-	if t.spec.Thread.Role == "subagent-readonly" && modeTarget != "" && len(st.modeOptions) > 0 && !st.modeOptions[modeTarget] {
+	if domain.IsReadOnlyAgentRole(t.spec.Thread.Role) && modeTarget != "" && len(st.modeOptions) > 0 && !st.modeOptions[modeTarget] {
 		if st.modeOptions["default"] {
 			modeTarget = "default"
 		} else {
@@ -1389,7 +1389,7 @@ func (t *acpTurn) permission(m rpcMsg) {
 	cancelled := map[string]any{"outcome": map[string]string{"outcome": "cancelled"}}
 	var tu acpToolUpdate
 	_ = json.UnmarshalNoCopy(p.ToolCall, &tu)
-	if t.spec.Thread.Role == "subagent-readonly" {
+	if domain.IsReadOnlyAgentRole(t.spec.Thread.Role) {
 		if t.cancelling || len(p.Options) == 0 {
 			_ = t.conn.respond(m.ID, cancelled)
 			return
@@ -1402,7 +1402,8 @@ func (t *acpTurn) permission(m rpcMsg) {
 			title = firstNonEmpty(st.title, title)
 		}
 		decision := "decline"
-		if isReadOnlyAGYTool(kind, name, title) {
+		if isReadOnlyAGYTool(kind, name, title) ||
+			(t.spec.Thread.Role == domain.RoleDAGNodeReadOnly && strings.Contains(strings.ToLower(name+" "+title), "dag_node_result")) {
 			decision = "accept"
 		}
 		if opt := pickPermissionOption(p.Options, decision); opt != "" {

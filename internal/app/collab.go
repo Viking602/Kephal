@@ -520,6 +520,13 @@ func (c *sessionCollabState) FinalizeTurnChanges(runID string, raw domain.TurnCh
 	return c.turns.FinalizeTurnChanges(runID, raw)
 }
 
+func (c *sessionCollabState) ObservedWritePaths(runID string) []string {
+	if c == nil || c.turns == nil {
+		return nil
+	}
+	return c.turns.ObservedWritePaths(runID)
+}
+
 func (c *sessionCollabState) AbortTurnRun(runID string) {
 	if c == nil || c.turns == nil {
 		return

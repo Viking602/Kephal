@@ -89,13 +89,14 @@ func ProbeMCP(parent context.Context, raw domain.MCPServerConfig) domain.MCPProb
 		if cwd := strings.TrimSpace(cfg.Cwd); cwd != "" {
 			cmd.Dir = cwd
 		}
+		var extra []domain.EnvVar
 		if len(cfg.Env) > 0 {
-			extra := make([]domain.EnvVar, 0, len(cfg.Env))
+			extra = make([]domain.EnvVar, 0, len(cfg.Env))
 			for k, v := range cfg.Env {
 				extra = append(extra, domain.EnvVar{Key: k, Value: v})
 			}
-			cmd.Env = agent.BuildEnv(os.Environ(), nil, extra)
 		}
+		cmd.Env = agent.BuildEnv(os.Environ(), nil, extra)
 		session, err = stdio.ConnectMCP(ctx, client, cmd)
 	}
 

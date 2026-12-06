@@ -56,7 +56,7 @@ func removeGitOverrides(env []string) []string {
 		key, _, _ := strings.Cut(value, "=")
 		switch strings.ToUpper(key) {
 		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
-			"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CEILING_DIRECTORIES":
+			"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CEILING_DIRECTORIES", "OSC7577_TOKEN":
 			continue
 		}
 		out = append(out, value)

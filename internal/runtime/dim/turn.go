@@ -2049,7 +2049,7 @@ func formatDimModelFailure(d modelOutputEndDataWire) string {
 
 func mapPermissionPreset(role string, mode domain.PermissionMode) string {
 	switch strings.ToLower(strings.TrimSpace(role)) {
-	case "title", "reviewer", "subagent-readonly":
+	case "title", "reviewer", "subagent-readonly", domain.RoleDAGNodeReadOnly:
 		return "read-only"
 	}
 	switch domain.NormalizePermissionMode(mode) {

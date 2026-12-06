@@ -4,4 +4,4 @@ package terminal
 
 import "errors"
 
-func startPTY(Options, Size) (ptyProcess, error) { return nil, errors.ErrUnsupported }
+func startPTY(Options, Size, string) (ptyProcess, error) { return nil, errors.ErrUnsupported }

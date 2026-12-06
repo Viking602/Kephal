@@ -258,6 +258,8 @@ func (p *parser) finishString(s *screen, termLen int) {
 			s.itermImage(value)
 		case "7501":
 			s.handleOSC7501(p, value, 2+len(data)+termLen)
+		case "7577":
+			s.handleOSC7577(value, 2+len(data)+termLen)
 		}
 	case '_':
 		if len(data) > 0 && data[0] == 'G' {

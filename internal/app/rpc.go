@@ -112,10 +112,20 @@ type History struct {
 type FileParams struct{ ThreadID, ProjectID, Path string }
 type SaveParams struct{ ThreadID, ProjectID, Path, Digest, Text string }
 type ArtifactParams struct{ ID string }
-type ConnectInfo struct{ Version, Backend string }
+type ConnectInfo struct {
+	Version         string `json:"Version"`
+	Backend         string `json:"Backend"`
+	BuildID         string `json:"BuildID,omitempty"`
+	ExePath         string `json:"ExePath,omitempty"`
+	ActiveRuns      int    `json:"ActiveRuns,omitempty"`
+	ActiveDAGRuns   int    `json:"ActiveDAGRuns,omitempty"`
+	ActiveTerminals int    `json:"ActiveTerminals,omitempty"`
+	Clients         int    `json:"Clients,omitempty"`
+}
 type EventsParams struct {
 	After      int64
 	WaitMillis int
+	ClientKind string `json:"ClientKind,omitempty"`
 }
 
 func params[T any](req ipc.Request) (T, error) {
@@ -130,6 +140,7 @@ func params[T any](req ipc.Request) (T, error) {
 }
 
 func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
+	a.touchActivity()
 	if strings.HasPrefix(req.Method, "terminal.") {
 		return a.terminal(ctx, req)
 	}
@@ -162,7 +173,7 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 	}
 	switch req.Method {
 	case "ping":
-		return ConnectInfo{Version: "0.1.0", Backend: "kephal"}, nil
+		return a.connectInfo(ctx), nil
 	case "snapshot":
 		p, err := params[ThreadParams](req)
 		if err != nil {
@@ -192,6 +203,10 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 		p, err := params[EventsParams](req)
 		if err != nil {
 			return nil, err
+		}
+		if strings.EqualFold(strings.TrimSpace(p.ClientKind), "gui") {
+			release := a.beginGUIClientActivity()
+			defer release()
 		}
 		return a.events(ctx, p.After, p.WaitMillis)
 	case "history":

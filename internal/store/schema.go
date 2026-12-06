@@ -52,6 +52,7 @@ func (s *Store) init(ctx context.Context) error {
 		"migrations/007_timeline_event_entry.sql",
 		"migrations/008_timeline_run_index.sql",
 		"migrations/009_tiered_session_storage.sql",
+		"migrations/010_dag_runs.sql",
 	}
 	if version > len(files) {
 		return fmt.Errorf("database version %d requires a newer kephal", version)

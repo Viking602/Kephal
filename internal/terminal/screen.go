@@ -267,6 +267,11 @@ type screen struct {
 	graphics              graphics
 	programStatus         programStatusStore
 	statusRev             int64
+	osc7577               osc7577State
+}
+
+func (s *screen) handleOSC7577(value string, rawLen int) {
+	s.osc7577.handle(value, rawLen)
 }
 
 const historyLimit = 1 << 20

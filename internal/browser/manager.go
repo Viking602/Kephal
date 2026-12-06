@@ -8,7 +8,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -16,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	cefentry "kephal-browser-engine/entry"
 	"kephal/internal/browser/policy"
 )
 
@@ -104,8 +102,6 @@ type Manager struct {
 	mu              sync.RWMutex
 	ensureSlot      chan struct{}
 	readyWake       chan struct{}
-	allowInProcess  bool
-	inProc          *cefentry.InProcessServer
 	conn            *SidecarConn
 	status          EngineStatus
 	chromiumMajor   uint32
@@ -182,14 +178,6 @@ func NewManager(dataDir string, onChange func()) *Manager {
 	return m
 }
 
-// SetInProcessEngine allows the Windows GUI to host CEF when
-// KEPHAL_BROWSER_OUT_OF_PROCESS is explicitly set to 0.
-func (m *Manager) SetInProcessEngine(allow bool) {
-	m.mu.Lock()
-	m.allowInProcess = allow
-	m.mu.Unlock()
-}
-
 func loadBrowserLanguage(dataDir string) string {
 	var layout struct{ Language string }
 	if data, err := os.ReadFile(filepath.Join(dataDir, "layout.json")); err == nil {
@@ -230,35 +218,16 @@ func (m *Manager) attachEngine(ctx context.Context, sc *SidecarConn) error {
 	return m.waitReady(ctx, sc)
 }
 
-func (m *Manager) shouldUseInProcessEngine() bool {
-	if runtime.GOOS != "windows" {
-		return false
-	}
-	if strings.TrimSpace(os.Getenv("KEPHAL_BROWSER_OUT_OF_PROCESS")) != "0" {
-		return false
-	}
-	if exe, err := os.Executable(); err == nil && isGoTestBinary(exe) {
-		return false
-	}
-	m.mu.RLock()
-	allow := m.allowInProcess
-	m.mu.RUnlock()
-	return allow
-}
-
 func (m *Manager) Shutdown() {
 	m.stopOnce.Do(func() {
 		m.mu.Lock()
 		m.cancel()
-		conn, inProc := m.conn, m.inProc
-		m.conn, m.inProc = nil, nil
+		conn := m.conn
+		m.conn = nil
 		m.mu.Unlock()
 		m.installer.Cancel()
 		if conn != nil {
 			conn.Close(true)
-		}
-		if inProc != nil {
-			inProc.Close()
 		}
 		timer := time.NewTimer(time.Second)
 		defer timer.Stop()
@@ -393,17 +362,9 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 		OnHungChanged: m.onEngineHung,
 	}
 
-	useInProc := m.shouldUseInProcessEngine()
-	m.mu.RLock()
-	hasInProc := m.inProc != nil
-	m.mu.RUnlock()
-
-	// Reconnect to our own active in-process server (or an external sidecar
-	// within its 15s reconnect grace when running out-of-process).
-	if !useInProc || hasInProc {
-		if sc, err := dialSidecar(ctx, sockPath, "control", cb); err == nil {
-			return m.attachEngine(ctx, sc)
-		}
+	// Reconnect to an existing browser sidecar or GUI-hosted in-process server.
+	if sc, err := DialSidecar(ctx, sockPath, "control", cb); err == nil {
+		return m.attachEngine(ctx, sc)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -416,35 +377,6 @@ func (m *Manager) EnsureEngine(ctx context.Context) error {
 		m.lastErr = err.Error()
 		m.mu.Unlock()
 		return fmt.Errorf("built-in browser component is unavailable: %w", err)
-	}
-
-	if useInProc && !eng.Override && eng.CEFDir != "" {
-		srv, serr := cefentry.StartInProcess(ctx, cefentry.InProcessOptions{
-			SocketPath: sockPath,
-			ProfileDir: profileDir,
-			CEFDir:     eng.CEFDir,
-			Language:   language,
-		})
-		if serr == nil {
-			m.mu.Lock()
-			if m.ctx.Err() != nil {
-				m.mu.Unlock()
-				srv.Close()
-				return m.ctx.Err()
-			}
-			m.inProc = srv
-			m.mu.Unlock()
-			sc, derr := dialSidecar(ctx, sockPath, "control", cb)
-			if derr != nil {
-				m.mu.Lock()
-				m.status = EngineFailed
-				m.lastErr = derr.Error()
-				m.mu.Unlock()
-				return fmt.Errorf("connect in-process browser engine: %w", derr)
-			}
-			return m.attachEngine(ctx, sc)
-		}
-		// If in-process CEF failed to start (e.g., already shut down), fall back to out-of-process sidecar.
 	}
 
 	extraEnv := append(eng.ExtraEnv, "KEPHAL_BROWSER_LANGUAGE="+language)

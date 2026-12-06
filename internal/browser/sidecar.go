@@ -4,19 +4,22 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"kephal/internal/platform"
 )
@@ -270,36 +273,201 @@ func (sc *SidecarConn) Close(shutdown bool) {
 func (sc *SidecarConn) Done() <-chan struct{} { return sc.done }
 
 func (sc *SidecarConn) writeLoop() {
+	const (
+		maxBatchItems = 64
+		maxBatchBytes = 64 * 1024
+	)
+	items := make([]HostMsg, 0, maxBatchItems)
+	batch := make([]byte, 0, maxBatchBytes)
+
 	for {
 		select {
 		case <-sc.done:
 			return
-		case msg := <-sc.outbox:
-			b, err := json.Marshal(msg)
-			if err != nil {
-				continue
+		case first := <-sc.outbox:
+			items = append(items[:0], first)
+		drain:
+			for len(items) < maxBatchItems {
+				select {
+				case next := <-sc.outbox:
+					items = append(items, next)
+				default:
+					break drain
+				}
 			}
-			b = append(b, '\n')
-			sc.mu.Lock()
-			conn := sc.conn
-			sc.mu.Unlock()
-			if conn == nil {
-				return
+
+			items = coalesceHostMsgs(items)
+			batch = batch[:0]
+			asked := false
+			shuttingDown := false
+			for i := range items {
+				msg := &items[i]
+				if b, ok := appendFastHostMsgLine(batch, msg); ok {
+					batch = b
+				} else {
+					raw, err := json.Marshal(msg)
+					if err != nil {
+						continue
+					}
+					batch = append(batch, raw...)
+					batch = append(batch, '\n')
+				}
+				if expectsAnswer(msg.Type) {
+					asked = true
+				}
+				if msg.Type == "shutdown" {
+					shuttingDown = true
+					break
+				}
+				if len(batch) >= maxBatchBytes {
+					if !sc.writeBatch(batch) {
+						return
+					}
+					batch = batch[:0]
+				}
 			}
-			if expectsAnswer(msg.Type) {
+			if asked {
 				sc.noteAsked()
 			}
-			_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-			_, werr := conn.Write(b)
-			_ = conn.SetWriteDeadline(time.Time{})
-			if werr != nil {
-				sc.handleDisconnect(werr)
-				return
+			if len(batch) > 0 {
+				if !sc.writeBatch(batch) {
+					return
+				}
 			}
-			if msg.Type == "shutdown" {
+			if shuttingDown {
 				return
 			}
 		}
+	}
+}
+
+func (sc *SidecarConn) writeBatch(data []byte) bool {
+	sc.mu.Lock()
+	conn := sc.conn
+	sc.mu.Unlock()
+	if conn == nil {
+		return false
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	_, err := conn.Write(data)
+	_ = conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		sc.handleDisconnect(err)
+		return false
+	}
+	return true
+}
+
+func coalesceHostMsgs(in []HostMsg) []HostMsg {
+	if len(in) <= 1 {
+		return in
+	}
+	out := in[:0]
+	for _, msg := range in {
+		if len(out) > 0 {
+			prev := &out[len(out)-1]
+			if prev.TabID == msg.TabID && prev.Type == msg.Type {
+				switch msg.Type {
+				case "mouse_move":
+					if prev.Mods == msg.Mods && !prev.Leave && !msg.Leave {
+						prev.X = msg.X
+						prev.Y = msg.Y
+						continue
+					}
+				case "wheel":
+					if prev.Mods == msg.Mods && prev.Precise == msg.Precise {
+						prev.DX += msg.DX
+						prev.DY += msg.DY
+						prev.X = msg.X
+						prev.Y = msg.Y
+						continue
+					}
+				case "resize":
+					*prev = msg
+					continue
+				}
+			}
+		}
+		out = append(out, msg)
+	}
+	return out
+}
+
+func isFinite32(v float32) bool {
+	f := float64(v)
+	return !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
+func appendFastHostMsgLine(dst []byte, msg *HostMsg) ([]byte, bool) {
+	switch msg.Type {
+	case "texture_read", "frame_read":
+		dst = append(dst, `{"type":"`...)
+		dst = append(dst, msg.Type...)
+		dst = append(dst, `","tab_id":`...)
+		dst = strconv.AppendUint(dst, msg.TabID, 10)
+		if msg.Pool != 0 {
+			dst = append(dst, `,"pool":`...)
+			dst = strconv.AppendUint(dst, msg.Pool, 10)
+		}
+		if msg.FrameID != 0 {
+			dst = append(dst, `,"frame_id":`...)
+			dst = strconv.AppendUint(dst, msg.FrameID, 10)
+		}
+		dst = append(dst, "}\n"...)
+		return dst, true
+	case "mouse_move":
+		if msg.Leave || !isFinite32(msg.X) || !isFinite32(msg.Y) {
+			return nil, false
+		}
+		dst = append(dst, `{"type":"mouse_move","tab_id":`...)
+		dst = strconv.AppendUint(dst, msg.TabID, 10)
+		if msg.X != 0 {
+			dst = append(dst, `,"x":`...)
+			dst = strconv.AppendFloat(dst, float64(msg.X), 'g', -1, 32)
+		}
+		if msg.Y != 0 {
+			dst = append(dst, `,"y":`...)
+			dst = strconv.AppendFloat(dst, float64(msg.Y), 'g', -1, 32)
+		}
+		if msg.Mods != 0 {
+			dst = append(dst, `,"mods":`...)
+			dst = strconv.AppendUint(dst, uint64(msg.Mods), 10)
+		}
+		dst = append(dst, "}\n"...)
+		return dst, true
+	case "wheel":
+		if !isFinite32(msg.X) || !isFinite32(msg.Y) || !isFinite32(msg.DX) || !isFinite32(msg.DY) {
+			return nil, false
+		}
+		dst = append(dst, `{"type":"wheel","tab_id":`...)
+		dst = strconv.AppendUint(dst, msg.TabID, 10)
+		if msg.X != 0 {
+			dst = append(dst, `,"x":`...)
+			dst = strconv.AppendFloat(dst, float64(msg.X), 'g', -1, 32)
+		}
+		if msg.Y != 0 {
+			dst = append(dst, `,"y":`...)
+			dst = strconv.AppendFloat(dst, float64(msg.Y), 'g', -1, 32)
+		}
+		if msg.DX != 0 {
+			dst = append(dst, `,"dx":`...)
+			dst = strconv.AppendFloat(dst, float64(msg.DX), 'g', -1, 32)
+		}
+		if msg.DY != 0 {
+			dst = append(dst, `,"dy":`...)
+			dst = strconv.AppendFloat(dst, float64(msg.DY), 'g', -1, 32)
+		}
+		if msg.Precise {
+			dst = append(dst, `,"precise":true`...)
+		}
+		if msg.Mods != 0 {
+			dst = append(dst, `,"mods":`...)
+			dst = strconv.AppendUint(dst, uint64(msg.Mods), 10)
+		}
+		dst = append(dst, "}\n"...)
+		return dst, true
+	default:
+		return nil, false
 	}
 }
 
@@ -313,9 +481,10 @@ func (sc *SidecarConn) readLoop() {
 	if conn == nil {
 		return
 	}
-	reader := bufio.NewReaderSize(conn, 64*1024)
+	reader := bufio.NewReaderSize(conn, 128*1024)
+	var lineScratch []byte
 	for {
-		line, err := readBoundedLine(reader, maxWireLineBytes)
+		line, err := readBoundedLineScratch(reader, &lineScratch, maxWireLineBytes)
 		if err != nil {
 			sc.handleDisconnect(err)
 			return
@@ -510,13 +679,7 @@ func (sc *SidecarConn) handleCpuFrame(msg EngineMsg) {
 		return
 	}
 	img := sc.takeFrameBuf(msg.TabID, w, h)
-	dst := img.Pix
-	for i := 0; i < need; i += 4 {
-		dst[i+0] = raw[i+2]
-		dst[i+1] = raw[i+1]
-		dst[i+2] = raw[i+0]
-		dst[i+3] = raw[i+3]
-	}
+	swizzleBGRAToRGBA(img.Pix[:need], raw[:need])
 	var recycled atomic.Bool
 	release := func() {
 		if recycled.CompareAndSwap(false, true) {
@@ -671,11 +834,41 @@ func (sc *SidecarConn) watchdogLoop() {
 }
 
 func readBoundedLine(r *bufio.Reader, limit int) ([]byte, error) {
-	var buf []byte
+	var scratch []byte
+	line, err := readBoundedLineScratch(r, &scratch, limit)
+	if err != nil || len(line) == 0 {
+		return line, err
+	}
+	out := make([]byte, len(line))
+	copy(out, line)
+	return out, nil
+}
+
+// readBoundedLineScratch reads one newline-delimited wire message up to limit bytes.
+// For single-chunk lines (the common case for 240 Hz texture_frame / shm_frame / cursor
+// messages), it returns the reader's internal buffer slice directly with zero allocations.
+func readBoundedLineScratch(r *bufio.Reader, scratch *[]byte, limit int) ([]byte, error) {
+	chunk, isPrefix, err := r.ReadLine()
+	if err != nil {
+		return nil, err
+	}
+	if !isPrefix {
+		if len(chunk) > limit {
+			return nil, nil
+		}
+		return chunk, nil
+	}
+	buf := (*scratch)[:0]
 	oversized := false
-	for {
-		chunk, isPrefix, err := r.ReadLine()
+	if len(chunk) <= limit {
+		buf = append(buf, chunk...)
+	} else {
+		oversized = true
+	}
+	for isPrefix {
+		chunk, isPrefix, err = r.ReadLine()
 		if err != nil {
+			*scratch = buf[:0]
 			return nil, err
 		}
 		if !oversized && len(buf)+len(chunk) <= limit {
@@ -684,11 +877,10 @@ func readBoundedLine(r *bufio.Reader, limit int) ([]byte, error) {
 			oversized = true
 			buf = buf[:0]
 		}
-		if !isPrefix {
-			if oversized {
-				return nil, nil
-			}
-			return buf, nil
-		}
 	}
+	*scratch = buf
+	if oversized {
+		return nil, nil
+	}
+	return buf, nil
 }
