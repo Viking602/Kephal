@@ -48,14 +48,11 @@ func writeUserHome(t *testing.T, home string) string {
 	return pluginDir
 }
 
-// userSelection switches off the MCP servers the user does not want under Kephal.
+// userSelection switches off the MCP servers the user does not want under
+// Kephal, using the Host Import candidate keys.
 func userSelection() domain.ExtensionSettings {
 	s := domain.DefaultExtensionSettings()
-	for _, key := range []string{
-		UserMCPKey(domain.OriginUserClaude, "jcodemunch"),
-		UserMCPKey(domain.OriginUserClaude, "trilium"),
-		UserMCPKey(domain.OriginUserPi, "jcodemunch"),
-	} {
+	for _, key := range []string{"host-claude:jcodemunch", "host-claude:trilium", "host-pi:jcodemunch"} {
 		s.SharedMCPOverrides[key] = domain.ExtensionOverride{Disabled: true}
 	}
 	return s
@@ -101,7 +98,7 @@ func (f hookFixture) materializeRole(t *testing.T, rt, role string, settings dom
 	return prof, sum
 }
 
-func TestUserLevelImportPerRuntime(t *testing.T) {
+func TestHostLiveFollowPerRuntime(t *testing.T) {
 	f := newHookFixture(t)
 	writeUserHome(t, f.home)
 	settings := userSelection()
@@ -133,12 +130,12 @@ func TestUserLevelImportPerRuntime(t *testing.T) {
 		}
 		var userHooks, userMCPs int
 		for _, ah := range sum.ActiveHooks {
-			if ah.Source == domain.HookSourceUser {
+			if ah.Source == domain.HookSourceHost {
 				userHooks++
 			}
 		}
 		for _, am := range sum.ActiveMCPs {
-			if am.Source == domain.HookSourceUser && am.ID == "context-mode" {
+			if am.Source == domain.HookSourceHost && am.ID == "context-mode" {
 				userMCPs++
 			}
 		}
@@ -172,15 +169,15 @@ func TestUserLevelImportPerRuntime(t *testing.T) {
 	}
 
 	// Enabled plugins that cannot be carried are reported, disabled ones ignored.
-	_, skipped := DiscoverUserPlugins(settings, f.home)
-	if len(skipped) != 1 || skipped[0].Name != "missing@mkt" {
-		t.Fatalf("skipped = %+v", skipped)
+	live := resolveHostLive(settings, f.home, nil, nil, nil)
+	if len(live.MissingPlugins) != 1 || live.MissingPlugins[0].Name != "missing@mkt" {
+		t.Fatalf("missing plugins = %+v", live.MissingPlugins)
 	}
 
 	// The global switch removes every user-level item.
 	off := settings.Clone()
 	no := false
-	off.UserLevelImport = &no
+	off.HostLive = &no
 	prof, sum := f.materializeRole(t, "claude", "", off)
 	body := readProfileFile(t, "claude", prof, "settings.json") + readProfileFile(t, "claude", prof, "mcp.json")
 	for _, unwanted := range []string{"rtk hook claude", "cache-heal", "context-mode", "ctx-plugin-mcp"} {
@@ -194,12 +191,12 @@ func TestUserLevelImportPerRuntime(t *testing.T) {
 
 	// Per-item switches for hooks and plugins work the same way.
 	perItem := settings.Clone()
-	for _, it := range DiscoverVisibleHooks(perItem, f.home, f.work) {
-		if strings.Contains(it.Config.Command, "cache-heal") {
-			perItem.SharedHookOverrides[it.Key] = domain.ExtensionOverride{Disabled: true}
+	for _, cand := range ScanHostHooks(f.home, nil) {
+		if strings.Contains(cand.Config.Command, "cache-heal") {
+			perItem.SharedHookOverrides[cand.Key] = domain.ExtensionOverride{Disabled: true}
 		}
 	}
-	perItem.SharedPluginOverrides[UserPluginKey(domain.OriginUserClaude, "ctx@mkt")] = domain.ExtensionOverride{Disabled: true}
+	perItem.SharedPluginOverrides["host-claude:ctx"] = domain.ExtensionOverride{Disabled: true}
 	prof, _ = f.materializeRole(t, "claude", "", perItem)
 	if s := readProfileFile(t, "claude", prof, "settings.json"); strings.Contains(s, "cache-heal") || !strings.Contains(s, "rtk hook claude") {
 		t.Fatalf("per-item hook switch not honored:\n%s", s)
@@ -210,7 +207,7 @@ func TestUserLevelImportPerRuntime(t *testing.T) {
 }
 
 // Kephal-managed MCP servers win over a user-level server with the same name.
-func TestManagedMCPWinsOverUserMCP(t *testing.T) {
+func TestManagedMCPWinsOverHostMCP(t *testing.T) {
 	f := newHookFixture(t)
 	writeUserHome(t, f.home)
 	settings := userSelection()
@@ -228,11 +225,11 @@ func TestManagedMCPWinsOverUserMCP(t *testing.T) {
 }
 
 // Per-item choices and the global switch persist across a save/load (restart).
-func TestUserLevelSelectionPersists(t *testing.T) {
+func TestHostLiveSelectionPersists(t *testing.T) {
 	dataDir := t.TempDir()
 	settings := userSelection()
 	no := false
-	settings.UserLevelImport = &no
+	settings.HostLive = &no
 	clean, err := ValidateSettings(settings)
 	if err != nil {
 		t.Fatal(err)
@@ -244,10 +241,106 @@ func TestUserLevelSelectionPersists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.IsUserLevelImportEnabled() {
-		t.Fatal("user_level_import=false lost across save/load")
+	if loaded.IsHostLiveEnabled() {
+		t.Fatal("host_live=false lost across save/load")
 	}
-	if !loaded.SharedMCPOverrides[UserMCPKey(domain.OriginUserClaude, "jcodemunch")].Disabled {
+	if !loaded.SharedMCPOverrides["host-claude:jcodemunch"].Disabled {
 		t.Fatalf("per-item MCP override lost: %+v", loaded.SharedMCPOverrides)
+	}
+}
+
+// Importing a host item as a Kephal copy (Host Import button) makes the copy
+// win: the live item is not loaded in addition, and the list says so.
+func TestHostLiveCopyWinsAndNoDuplicates(t *testing.T) {
+	f := newHookFixture(t)
+	writeUserHome(t, f.home)
+	settings := userSelection()
+
+	var rtk domain.HostHookCandidate
+	for _, cand := range ScanHostHooks(f.home, nil) {
+		if cand.Config.Command == "rtk hook claude" {
+			rtk = cand
+		}
+	}
+	if rtk.Key == "" {
+		t.Fatal("rtk host hook not scanned")
+	}
+	copyHook := rtk.Config.Clone() // what importHostHookCandidate stores
+	copyHook.Enabled = true
+	settings.Hooks = append(settings.Hooks, copyHook)
+	var ctx domain.HostMCPCandidate
+	_, mcps := ScanHostCandidates(f.home, nil, nil)
+	for _, c := range mcps {
+		if c.Key == "host-claude:context-mode" {
+			ctx = c
+		}
+	}
+	settings.MCPServers = append(settings.MCPServers, ctx.Config.Clone())
+	clean, err := ValidateSettings(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prof, _ := f.materializeRole(t, "claude", "", clean)
+	body := readProfileFile(t, "claude", prof, "settings.json")
+	if n := strings.Count(body, "rtk hook claude"); n != 1 {
+		t.Fatalf("rtk hook must load once, got %d:\n%s", n, body)
+	}
+	mcp := readProfileFile(t, "claude", prof, "mcp.json")
+	if n := strings.Count(mcp, `"context-mode"`); n != 1 {
+		t.Fatalf("context-mode must load once, got %d:\n%s", n, mcp)
+	}
+
+	state := domain.ExtensionsState{
+		Hooks: DiscoverVisibleHooks(clean, f.home, f.work),
+		MCPs:  DiscoverVisibleMCPs(clean, f.home, f.work),
+	}
+	state.HostHooks = ScanHostHooks(f.home, state.Hooks)
+	_, state.HostMCPs = ScanHostCandidates(f.home, nil, state.MCPs)
+	state.HostPlugins = ScanHostPlugins(f.home, nil)
+	AnnotateHostCandidates(clean, f.home, f.work, &state)
+	want := map[string]domain.HostItemState{
+		rtk.Key:                            domain.HostStateImported,
+		"host-claude:context-mode":         domain.HostStateImported,
+		"host-agy:bash-guard-pretooluse-1": domain.HostStateLive,
+		"host-claude:jcodemunch":           domain.HostStateNotLoaded,
+		"host-agy:context-mode":            domain.HostStateImported, // the copy applies to every runtime
+		"host-claude:ctx":                  domain.HostStateLive,
+		"host-claude:missing@mkt":          domain.HostStateNotLoaded,
+	}
+	got := map[string]domain.HostItemState{}
+	for _, c := range state.HostHooks {
+		got[c.Key] = c.State
+	}
+	for _, c := range state.HostMCPs {
+		got[c.Key] = c.State
+	}
+	for _, c := range state.HostPlugins {
+		got[c.Key] = c.State
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s: state %q, want %q (all=%v)", k, got[k], v, got)
+		}
+	}
+}
+
+// A hook declared both in the project's .claude settings and in the host
+// ~/.claude/settings.json runs once.
+func TestHostAndProjectHookLoadOnce(t *testing.T) {
+	f := newHookFixture(t)
+	writeUserHome(t, f.home)
+	writeTestFile(t, filepath.Join(f.work, ".claude", "settings.local.json"), `{
+  "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]}
+}`)
+	prof, sum := f.materializeRole(t, "claude", "", userSelection())
+	body := readProfileFile(t, "claude", prof, "settings.json")
+	if n := strings.Count(body, "rtk hook claude"); n != 1 {
+		t.Fatalf("rtk hook must load once, got %d:\n%s", n, body)
+	}
+	for _, ah := range sum.ActiveHooks {
+		if ah.Event == domain.HookPreToolUse && ah.Matcher == "Bash" && ah.Source != domain.HookSourceProject {
+			t.Fatalf("project copy should win over host: %+v", ah)
+		}
 	}
 }

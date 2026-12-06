@@ -51,50 +51,22 @@ func RuntimeIDFromProjectOrigin(o ExtensionOrigin) string {
 	return ""
 }
 
-// User-level origins: items from the user's own agent config in $HOME
-// (~/.claude/settings.json hooks + enabledPlugins, ~/.claude.json mcpServers,
-// ~/.codex/hooks.json, ~/.codex/config.toml mcp_servers, ~/.dimcode/hooks.json,
-// ~/.gemini/config/hooks.json + mcp_config.json, ~/.pi/agent/mcp.json)
-// that Kephal imports into the isolated profile of that runtime only. Unlike the
-// "host-<rt>" origins (one-off copies via Host Import), these are read live at
-// every launch and toggled through the Shared*Overrides maps.
-const (
-	OriginUserClaude ExtensionOrigin = "user-claude"
-	OriginUserCodex  ExtensionOrigin = "user-codex"
-	OriginUserDim    ExtensionOrigin = "user-dim"
-	OriginUserAGY    ExtensionOrigin = "user-agy"
-	OriginUserPi     ExtensionOrigin = "user-pi"
-)
-
-// UserOriginForRuntime returns the user-level origin tag for runtime rt.
-func UserOriginForRuntime(rt string) ExtensionOrigin {
-	return ExtensionOrigin("user-" + strings.ToLower(strings.TrimSpace(rt)))
-}
-
-// RuntimeIDFromUserOrigin extracts the runtime ID from a "user-<rt>" origin tag.
-func RuntimeIDFromUserOrigin(o ExtensionOrigin) string {
-	s := strings.ToLower(strings.TrimSpace(string(o)))
-	if strings.HasPrefix(s, "user-") {
-		return strings.TrimPrefix(s, "user-")
-	}
-	return ""
-}
-
 // RuntimeBoundOrigin returns the single runtime an imported project-native or
-// user-level item belongs to, or "" for runtime-neutral origins.
+// host item belongs to, or "" for runtime-neutral origins.
 func RuntimeBoundOrigin(o ExtensionOrigin) string {
 	if rt := RuntimeIDFromProjectOrigin(o); rt != "" {
 		return rt
 	}
-	return RuntimeIDFromUserOrigin(o)
+	return RuntimeIDFromHostOrigin(o)
 }
 
-// IsAutoDiscoveredOrigin reports whether an item is read from files on every
-// launch (shared/project .agents, project-native or user-level agent config)
-// rather than stored in Kephal's managed lists. Such items are toggled through
-// the Shared*Overrides maps and never edited in place.
+// IsAutoDiscoveredOrigin reports whether a listed item is read from files on
+// every launch (shared/project .agents or project-native agent config) rather
+// than stored in Kephal's managed lists. Such items are toggled through the
+// Shared*Overrides maps and never edited in place. Host items followed live are
+// managed from the Host Import tab instead.
 func IsAutoDiscoveredOrigin(o ExtensionOrigin) bool {
-	return o == OriginSharedAgents || o == OriginProjectAgents || RuntimeBoundOrigin(o) != ""
+	return o == OriginSharedAgents || o == OriginProjectAgents || RuntimeIDFromProjectOrigin(o) != ""
 }
 
 // IsAutoDiscoveredHookOrigin reports whether a hook originates from a file Kephal
@@ -553,12 +525,13 @@ type ExtensionSettings struct {
 	// .codex/hooks.json, .dimcode/hooks.json) are imported into the isolated
 	// runtime profile. Nil means enabled (the default).
 	ProjectNativeHooks *bool `json:"project_native_hooks,omitempty"`
-	// UserLevelImport controls whether the user's own agent config in $HOME
-	// (hooks, MCP servers, enabled Claude plugins) is imported into the isolated
-	// runtime profile of that runtime. Nil means enabled (the default). Single
+	// HostLive controls whether host CLI config the agents load natively from
+	// $HOME (hooks, MCP servers, enabled Claude plugins; see Host Import) is
+	// followed live: read at every launch and carried into the isolated profile
+	// of the runtime that declared it. Nil means enabled (the default). Single
 	// items are switched off through SharedHookOverrides / SharedMCPOverrides /
-	// SharedPluginOverrides.
-	UserLevelImport *bool `json:"user_level_import,omitempty"`
+	// SharedPluginOverrides keyed by their Host Import candidate key.
+	HostLive *bool `json:"host_live,omitempty"`
 }
 
 // DefaultExtensionSettings returns clean-startup defaults (strict host isolation ON,
@@ -584,13 +557,13 @@ func (s ExtensionSettings) IsCleanStartupEnabled() bool {
 	return *s.CleanStartup
 }
 
-// IsUserLevelImportEnabled reports whether user-level agent config is imported
-// into isolated runtime profiles (defaults to true).
-func (s ExtensionSettings) IsUserLevelImportEnabled() bool {
-	if s.UserLevelImport == nil {
+// IsHostLiveEnabled reports whether host CLI config is followed live into
+// isolated runtime profiles (defaults to true).
+func (s ExtensionSettings) IsHostLiveEnabled() bool {
+	if s.HostLive == nil {
 		return true
 	}
-	return *s.UserLevelImport
+	return *s.HostLive
 }
 
 // IsProjectNativeHooksEnabled reports whether project-native hook files are
@@ -633,9 +606,9 @@ func (s ExtensionSettings) Clone() ExtensionSettings {
 		v := *s.ProjectNativeHooks
 		out.ProjectNativeHooks = &v
 	}
-	if s.UserLevelImport != nil {
-		v := *s.UserLevelImport
-		out.UserLevelImport = &v
+	if s.HostLive != nil {
+		v := *s.HostLive
+		out.HostLive = &v
 	}
 	if len(s.ManagedSkills) > 0 {
 		out.ManagedSkills = make([]ManagedSkill, 0, len(s.ManagedSkills))
@@ -750,6 +723,8 @@ type HostMCPCandidate struct {
 	Key      string          `json:"key"`
 	Config   MCPServerConfig `json:"config"`
 	Imported bool            `json:"imported,omitempty"`
+	State     HostItemState `json:"state,omitempty"`
+	StateNote string        `json:"state_note,omitempty"`
 }
 
 // HostPluginCandidate describes a plugin bundle found in a private host CLI folder.
@@ -769,6 +744,8 @@ type HostPluginCandidate struct {
 	ClaudeNativeExtra []string        `json:"claude_native_extra,omitempty"`
 	PiNativeExtra     []string        `json:"pi_native_extra,omitempty"`
 	Imported          bool            `json:"imported,omitempty"`
+	State     HostItemState `json:"state,omitempty"`
+	StateNote string        `json:"state_note,omitempty"`
 }
 
 // HostHookCandidate describes a lifecycle hook found in a private host CLI config.
@@ -776,6 +753,8 @@ type HostHookCandidate struct {
 	Key      string     `json:"key"`
 	Config   HookConfig `json:"config"`
 	Imported bool       `json:"imported,omitempty"`
+	State     HostItemState `json:"state,omitempty"`
+	StateNote string        `json:"state_note,omitempty"`
 }
 
 // MCPProbeResult captures live MCP server connectivity and exposed tool metadata.
@@ -830,12 +809,14 @@ type ActiveMCP struct {
 	PluginID string          `json:"plugin_id,omitempty"`
 }
 
-// SkippedImport records a user-level item that was found but not imported.
-type SkippedImport struct {
-	Kind   string `json:"kind"` // "plugin", "hook", "mcp"
-	Name   string `json:"name"`
-	Reason string `json:"reason"`
-}
+// HostItemState says how a Host Import candidate reaches the agents.
+type HostItemState string
+
+const (
+	HostStateNotLoaded HostItemState = "not_loaded" // Neither copied nor followed live (see StateNote).
+	HostStateImported  HostItemState = "imported"   // A Kephal copy exists; the copy is what loads.
+	HostStateLive      HostItemState = "live"       // Read from the host file at every launch.
+)
 
 // HookSource classifies where an active hook came from.
 type HookSource string
@@ -844,7 +825,7 @@ const (
 	HookSourceKephal  HookSource = "kephal"  // Kephal-managed hook list (Settings > Hooks).
 	HookSourceShared  HookSource = "shared"  // ~/.agents/hooks.json
 	HookSourceProject HookSource = "project" // <project>/.agents/hooks.json or the project's native agent config.
-	HookSourceUser    HookSource = "user"    // The user's own agent config in $HOME (e.g. ~/.claude/settings.json).
+	HookSourceHost    HookSource = "host"    // Host CLI config followed live from $HOME (e.g. ~/.claude/settings.json).
 	HookSourcePlugin  HookSource = "plugin"  // An enabled plugin bundle.
 	HookSourceBuiltin HookSource = "builtin" // Kephal built-in guard (e.g. desktop input guard).
 )
@@ -876,8 +857,6 @@ type ExtensionsState struct {
 	Summaries       map[string]RuntimeIsolationSummary `json:"summaries,omitempty"`
 	SharedAgentsDir string                             `json:"shared_agents_dir,omitempty"`
 	DataDir         string                             `json:"data_dir,omitempty"`
-	// SkippedUserItems lists user-level items Kephal found but could not import.
-	SkippedUserItems []SkippedImport `json:"skipped_user_items,omitempty"`
 }
 
 // PiCompatLevel classifies how well a Pi plugin/package works inside Kephal's
