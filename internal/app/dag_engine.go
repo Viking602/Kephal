@@ -607,23 +607,46 @@ func (e *dagEngine) CancelRun(ctx context.Context, dagRunID, reason string) (sto
 	return e.app.db.GetDAGRun(ctx, dagRunID)
 }
 
-// ResumeRun resumes an interrupted or waiting_human DAG run.
-// When retryInterrupted is true, nodes currently in 'interrupted' state are
-// transitioned back to 'running' as a same-iteration retry.
-func (e *dagEngine) ResumeRun(ctx context.Context, dagRunID string, retryInterrupted bool) (store.DAGRunSnapshot, error) {
+// DAGResumeOptions selects which nodes ResumeRun may re-launch.
+type DAGResumeOptions struct {
+	// RetryInterrupted re-launches nodes in 'interrupted' state of an
+	// interrupted run as a same-iteration retry.
+	RetryInterrupted bool
+	// RetryFailed re-opens a terminal 'failed' run and re-launches only its
+	// failed nodes (plus nodes orphaned in running/ready when the run failed)
+	// as a same-iteration retry. Completed nodes keep their recorded ports,
+	// summaries and artifacts and are not re-executed.
+	RetryFailed bool
+}
+
+// ResumeRun resumes an interrupted or waiting_human DAG run, or, with
+// opts.RetryFailed, a failed run. Resuming any other terminal run, or a failed
+// run without RetryFailed, returns domain.ErrConflict instead of silently
+// reporting success.
+func (e *dagEngine) ResumeRun(ctx context.Context, dagRunID string, opts DAGResumeOptions) (store.DAGRunSnapshot, error) {
 	snap, err := e.app.db.GetDAGRun(ctx, dagRunID)
 	if err != nil {
 		return store.DAGRunSnapshot{}, err
 	}
 	st := tern.DAGRunExecState(snap.Run.State)
+	retryFailed := false
 	if st.IsTerminal() {
-		return snap, nil
+		if st != tern.RunFailed {
+			return store.DAGRunSnapshot{}, fmt.Errorf("%w: run %s is %s and cannot be resumed; start a new run instead", domain.ErrConflict, dagRunID, st)
+		}
+		if !opts.RetryFailed {
+			return store.DAGRunSnapshot{}, fmt.Errorf("%w: run %s is failed (terminal); pass retry_failed=true (`kephal flow resume %s --retry-failed`) to re-run only its failed nodes", domain.ErrConflict, dagRunID, dagRunID)
+		}
+		retryFailed = true
 	}
 
 	e.mu.Lock()
 	existing := e.controllers[dagRunID]
 	e.mu.Unlock()
 	if existing != nil {
+		if retryFailed {
+			return store.DAGRunSnapshot{}, fmt.Errorf("%w: run %s is still shutting down; retry shortly", domain.ErrConflict, dagRunID)
+		}
 		return snap, nil
 	}
 
@@ -636,17 +659,25 @@ func (e *dagEngine) ResumeRun(ctx context.Context, dagRunID string, retryInterru
 		_ = json.Unmarshal([]byte(snap.Run.PropsJSON), &props)
 	}
 
-	if st == tern.RunInterrupted && !retryInterrupted {
+	if st == tern.RunInterrupted && !opts.RetryInterrupted {
 		return store.DAGRunSnapshot{}, fmt.Errorf("%w: run %s is interrupted; pass retry_interrupted=true to resume", domain.ErrConflict, dagRunID)
 	}
 
 	now := e.now().Unix()
 	var effectsToLaunch []tern.SchedEffect
-	if st == tern.RunInterrupted && retryInterrupted {
+	if (st == tern.RunInterrupted && opts.RetryInterrupted) || retryFailed {
+		retryable := func(state string) bool {
+			if retryFailed {
+				// A node failure fails the whole run and cancels sibling
+				// attempts, leaving them in running/ready with no worker.
+				return state == string(tern.NodeFailed) || state == string(tern.NodeRunning) || state == string(tern.NodeReady)
+			}
+			return state == string(tern.NodeInterrupted)
+		}
 		var updatedNodes []store.DAGNodeStateRecord
 		var newAttempts []store.DAGNodeAttemptRecord
 		for _, ns := range snap.Nodes {
-			if ns.State != string(tern.NodeInterrupted) {
+			if !retryable(ns.State) {
 				continue
 			}
 			ns.State = string(tern.NodeRunning)
@@ -674,16 +705,39 @@ func (e *dagEngine) ResumeRun(ctx context.Context, dagRunID string, retryInterru
 				Retry:     true,
 			})
 		}
+		if retryFailed && len(updatedNodes) == 0 {
+			return store.DAGRunSnapshot{}, fmt.Errorf("%w: run %s is failed but has no failed node to retry (run error: %s); start a new run instead", domain.ErrConflict, dagRunID, strings.TrimSpace(snap.Run.Error))
+		}
+		// Close attempts orphaned when the run failed (cancelled siblings).
+		var finishStale []store.DAGAttemptFinish
+		if retryFailed {
+			for _, att := range snap.Attempts {
+				if att.State != "running" {
+					continue
+				}
+				finishStale = append(finishStale, store.DAGAttemptFinish{
+					DAGRunID:   dagRunID,
+					NodeID:     att.NodeID,
+					Attempt:    att.Attempt,
+					State:      "interrupted",
+					Error:      "cancelled when the run failed",
+					EndedAt:    now,
+					DurationMs: max(int64(0), (now-att.StartedAt)*1000),
+				})
+			}
+		}
 		runRec := snap.Run
 		runRec.State = string(tern.RunRunning)
 		runRec.Error = ""
+		runRec.EndedAt = nil
 		runRec.UpdatedAt = now
 		if err := e.app.db.CommitDAGStep(ctx, store.DAGStepMutation{
-			DAGRunID:    dagRunID,
-			Run:         &runRec,
-			NodeStates:  updatedNodes,
-			NewAttempts: newAttempts,
-			EventKind:   "DAGRunUpdated",
+			DAGRunID:       dagRunID,
+			Run:            &runRec,
+			NodeStates:     updatedNodes,
+			NewAttempts:    newAttempts,
+			FinishAttempts: finishStale,
+			EventKind:      "DAGRunUpdated",
 		}); err != nil {
 			return store.DAGRunSnapshot{}, err
 		}

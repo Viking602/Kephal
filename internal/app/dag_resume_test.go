@@ -1,0 +1,248 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
+	"kephal/internal/store"
+	"kephal/internal/tern"
+)
+
+func newDAGResumeTestApp(t *testing.T) (context.Context, *App) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	dir := t.TempDir()
+	db, err := store.Open(ctx, dir)
+	if err != nil {
+		cancel()
+		t.Fatalf("open store: %v", err)
+	}
+	application, err := New(ctx, dir, db, map[string]agent.Adapter{}, cancel)
+	if err != nil {
+		cancel()
+		_ = db.Close()
+		t.Fatalf("New app: %v", err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		application.Wait()
+		_ = db.Close()
+	})
+	return ctx, application
+}
+
+// twoNodeResumeWorkflow mirrors the real-world case: n1 (expensive shell build)
+// feeds n2 (agent node that failed because the model gateway was down).
+func twoNodeResumeWorkflow() tern.ResolvedWorkflow {
+	return tern.ResolvedWorkflow{
+		Workflow: tern.DAGWorkflow{
+			ID:   "resume_failed_test",
+			Name: "resume failed test",
+			Nodes: []tern.DAGNode{
+				{ID: "n1", Title: "build", Kind: "shell", Runner: "shell", Outputs: []string{"done"}},
+				{ID: "n2", Title: "review", Kind: "agent", Runner: "pi", Outputs: []string{"done"}},
+			},
+			Edges: []tern.DAGEdge{{From: "n1", FromPort: "done", To: "n2"}},
+		},
+		Nodes: []tern.ResolvedNode{
+			{ID: "n1", Title: "build", Kind: "shell", Runner: "shell", RunnerKind: "exec", Outputs: []string{"done"}},
+			{ID: "n2", Title: "review", Kind: "agent", Runner: "pi", RunnerKind: "exec", Outputs: []string{"done"}},
+		},
+	}
+}
+
+func waitDAGRunState(t *testing.T, ctx context.Context, application *App, runID string, want tern.DAGRunExecState) store.DAGRunSnapshot {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		snap, err := application.db.GetDAGRun(ctx, runID)
+		if err != nil {
+			t.Fatalf("GetDAGRun: %v", err)
+		}
+		if tern.DAGRunExecState(snap.Run.State) == want {
+			// Wait for the controller goroutine to exit so ResumeRun sees no live controller.
+			application.dag.mu.Lock()
+			live := application.dag.controllers[runID] != nil
+			application.dag.mu.Unlock()
+			if !live || !want.IsTerminal() {
+				return snap
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run %s did not reach %s (state=%s error=%q)", runID, want, snap.Run.State, snap.Run.Error)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func dagNodeState(snap store.DAGRunSnapshot, nodeID string) store.DAGNodeStateRecord {
+	for _, ns := range snap.Nodes {
+		if ns.NodeID == nodeID {
+			return ns
+		}
+	}
+	return store.DAGNodeStateRecord{}
+}
+
+func TestDAGResumeFailedRunRetriesOnlyFailedNode(t *testing.T) {
+	ctx, application := newDAGResumeTestApp(t)
+
+	var (
+		mu        sync.Mutex
+		calls     = map[string]int{}
+		gatewayUp bool
+		n2Up      []dagUpstreamContext
+	)
+	application.dag.setTestRunner(nodeRunnerFunc(func(_ context.Context, at nodeAttemptSpec) ([]string, string, []string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls[at.Node.ID]++
+		switch at.Node.ID {
+		case "n1":
+			return []string{"done"}, "build ok", []string{"build/report.txt"}, nil
+		default:
+			if !gatewayUp {
+				return nil, "", nil, errors.New("IO error: Connection refused")
+			}
+			n2Up = at.Upstreams
+			return []string{"done"}, "review ok", nil, nil
+		}
+	}))
+
+	snap, err := application.dag.StartRun(ctx, dagRunStartSpec{Workflow: twoNodeResumeWorkflow(), Cwd: t.TempDir(), Goal: "g"})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	runID := snap.Run.ID
+	failed := waitDAGRunState(t, ctx, application, runID, tern.RunFailed)
+	if got := dagNodeState(failed, "n2").State; got != string(tern.NodeFailed) {
+		t.Fatalf("n2 state = %s, want failed", got)
+	}
+
+	// Without the flag: a clear conflict error, never a silent "resumed".
+	if _, err := application.dag.ResumeRun(ctx, runID, DAGResumeOptions{}); !errors.Is(err, domain.ErrConflict) || !strings.Contains(err.Error(), "--retry-failed") {
+		t.Fatalf("ResumeRun(failed, no flag) err = %v, want ErrConflict mentioning --retry-failed", err)
+	}
+	// --retry-interrupted alone does not reopen a failed run either.
+	if _, err := application.dag.ResumeRun(ctx, runID, DAGResumeOptions{RetryInterrupted: true}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("ResumeRun(failed, retry_interrupted) err = %v, want ErrConflict", err)
+	}
+	if st := waitDAGRunState(t, ctx, application, runID, tern.RunFailed); st.Run.State != string(tern.RunFailed) {
+		t.Fatalf("run state changed after rejected resume: %s", st.Run.State)
+	}
+
+	mu.Lock()
+	gatewayUp = true
+	mu.Unlock()
+	resumed, err := application.dag.ResumeRun(ctx, runID, DAGResumeOptions{RetryFailed: true})
+	if err != nil {
+		t.Fatalf("ResumeRun(retry_failed): %v", err)
+	}
+	if resumed.Run.State != string(tern.RunRunning) || resumed.Run.Error != "" || resumed.Run.EndedAt != nil {
+		t.Fatalf("resumed run = state %s error %q ended %v, want running/no error/no ended_at", resumed.Run.State, resumed.Run.Error, resumed.Run.EndedAt)
+	}
+	n2 := dagNodeState(resumed, "n2")
+	if n2.State != string(tern.NodeRunning) || n2.Attempts != 2 || n2.Iterations != 1 {
+		t.Fatalf("n2 after resume = %+v, want running attempt 2 iteration 1", n2)
+	}
+
+	done := waitDAGRunState(t, ctx, application, runID, tern.RunCompleted)
+	mu.Lock()
+	defer mu.Unlock()
+	if calls["n1"] != 1 {
+		t.Fatalf("n1 executed %d times, want 1 (completed upstream must not re-run)", calls["n1"])
+	}
+	if calls["n2"] != 2 {
+		t.Fatalf("n2 executed %d times, want 2", calls["n2"])
+	}
+	if len(n2Up) != 1 || n2Up[0].NodeID != "n1" || n2Up[0].Summary != "build ok" || len(n2Up[0].Artifacts) != 1 {
+		t.Fatalf("n2 upstream context on retry = %+v, want n1 summary/artifacts preserved", n2Up)
+	}
+	if n1 := dagNodeState(done, "n1"); n1.State != string(tern.NodeDone) || n1.Attempts != 1 {
+		t.Fatalf("n1 final = %+v, want done with 1 attempt", n1)
+	}
+	var n2Attempts []string
+	for _, att := range done.Attempts {
+		if att.NodeID == "n2" {
+			n2Attempts = append(n2Attempts, att.State)
+		}
+	}
+	if strings.Join(n2Attempts, ",") != "failed,done" {
+		t.Fatalf("n2 attempt history = %v, want [failed done]", n2Attempts)
+	}
+
+	// A completed run stays non-resumable, even with --retry-failed.
+	if _, err := application.dag.ResumeRun(ctx, runID, DAGResumeOptions{RetryFailed: true}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("ResumeRun(completed) err = %v, want ErrConflict", err)
+	}
+}
+
+// A failing node cancels its parallel siblings; --retry-failed must relaunch
+// those orphaned running nodes too, or the resumed run would hang forever.
+func TestDAGResumeFailedRunRelaunchesCancelledSiblings(t *testing.T) {
+	ctx, application := newDAGResumeTestApp(t)
+	wf := twoNodeResumeWorkflow()
+	wf.Workflow.Nodes = append(wf.Workflow.Nodes, tern.DAGNode{ID: "n3", Title: "slow", Kind: "shell", Runner: "shell", Outputs: []string{"done"}})
+	wf.Workflow.Edges = append(wf.Workflow.Edges, tern.DAGEdge{From: "n1", FromPort: "done", To: "n3"})
+	wf.Nodes = append(wf.Nodes, tern.ResolvedNode{ID: "n3", Title: "slow", Kind: "shell", Runner: "shell", RunnerKind: "exec", Outputs: []string{"done"}})
+
+	var (
+		mu    sync.Mutex
+		calls = map[string]int{}
+		retry bool
+	)
+	application.dag.setTestRunner(nodeRunnerFunc(func(rctx context.Context, at nodeAttemptSpec) ([]string, string, []string, error) {
+		mu.Lock()
+		calls[at.Node.ID]++
+		second := retry
+		mu.Unlock()
+		switch {
+		case at.Node.ID == "n1":
+			return []string{"done"}, "build ok", nil, nil
+		case second:
+			return []string{"done"}, at.Node.ID + " ok", nil, nil
+		case at.Node.ID == "n3":
+			<-rctx.Done() // cancelled when n2 fails the run
+			return nil, "", nil, rctx.Err()
+		default:
+			return nil, "", nil, errors.New("IO error: Connection refused")
+		}
+	}))
+
+	snap, err := application.dag.StartRun(ctx, dagRunStartSpec{Workflow: wf, Cwd: t.TempDir(), Goal: "g"})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	runID := snap.Run.ID
+	failed := waitDAGRunState(t, ctx, application, runID, tern.RunFailed)
+	if got := dagNodeState(failed, "n3").State; got != string(tern.NodeRunning) {
+		t.Fatalf("n3 state after run failure = %s, want orphaned running", got)
+	}
+
+	mu.Lock()
+	retry = true
+	mu.Unlock()
+	if _, err := application.dag.ResumeRun(ctx, runID, DAGResumeOptions{RetryFailed: true}); err != nil {
+		t.Fatalf("ResumeRun(retry_failed): %v", err)
+	}
+	done := waitDAGRunState(t, ctx, application, runID, tern.RunCompleted)
+	mu.Lock()
+	defer mu.Unlock()
+	if calls["n1"] != 1 || calls["n2"] != 2 || calls["n3"] != 2 {
+		t.Fatalf("calls = %v, want n1=1 n2=2 n3=2", calls)
+	}
+	for _, att := range done.Attempts {
+		if att.State == "running" {
+			t.Fatalf("attempt %s#%d left open as running", att.NodeID, att.Attempt)
+		}
+		if att.NodeID == "n3" && att.Attempt == 1 && att.State != "interrupted" {
+			t.Fatalf("orphaned n3 attempt 1 state = %s, want interrupted", att.State)
+		}
+	}
+}

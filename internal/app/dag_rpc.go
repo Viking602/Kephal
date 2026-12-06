@@ -122,6 +122,7 @@ type DAGRunResolveParams struct {
 type DAGRunResumeParams struct {
 	RunID            string `json:"run_id"`
 	RetryInterrupted bool   `json:"retry_interrupted,omitempty"`
+	RetryFailed      bool   `json:"retry_failed,omitempty"`
 }
 
 type DAGRunCancelParams struct {
@@ -758,7 +759,10 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		snap, err := a.dag.ResumeRun(ctx, strings.TrimSpace(p.RunID), p.RetryInterrupted)
+		snap, err := a.dag.ResumeRun(ctx, strings.TrimSpace(p.RunID), DAGResumeOptions{
+			RetryInterrupted: p.RetryInterrupted,
+			RetryFailed:      p.RetryFailed,
+		})
 		if err != nil {
 			return nil, err
 		}

@@ -362,6 +362,13 @@ Daemon 启动时扫描 `dag_runs WHERE state IN ('running', 'waiting_human')`：
   - 若节点为只读（`readonly` / `blackboard`）或确定性脚本（`shell`），且本轮尚未重试过：自动将该未完成 attempt 记为 `interrupted`，并作为同一轮的重试重新置为 `ready`（不计入 `iterations`）；
   - 若节点为可写 Agent（`worktree` / `host`）：为防止半途文件改动造成未知副作用，将节点与 `dag_run` 标为 `interrupted`，保留现场，允许用户或主 Agent 执行 `kephal flow resume <run_id> --retry-interrupted` 显式续跑。
 
+**终态运行的续跑**：`completed`、`failed`、`cancelled` 是终态。`dag.run.resume` 对终态运行返回 `conflict` 错误（CLI `exit 1`），不再静默返回 `status: resumed`。唯一例外是 `failed` 运行加 `retry_failed=true`（CLI `--retry-failed`）：
+- 只重跑失败的节点。一个节点失败会让整个运行失败，并取消同时在跑的兄弟节点；这些停在 `running` / `ready` 的节点也一并重跑，它们未结束的 attempt 记为 `interrupted`。
+- 已 `done` 的节点不重跑，保留端口、摘要与产物，下游节点照常拿到 Upstream Context。
+- 记账与 `--retry-interrupted` 相同：`attempts + 1`，新增一条 `dag_node_attempts` 记录，作为同一轮的重试（不计入 `iterations`，`MaxLoops` 上限不受影响）；运行回到 `running`，清空 `error` 与 `ended_at`。
+- 这是用户显式发起的重试，不受“每轮自动重试最多 1 次”的限制；重跑后该轮的自动重试额度视为已用完。
+- 失败运行的 `resume_cmd` 输出为 `kephal flow resume <run_id> --retry-failed --wait`。
+
 ---
 
 ## 6. 节点执行引擎与沙箱隔离
@@ -598,7 +605,7 @@ kephal node run <plugin|path> \
 kephal flow status [run_id] [-w]            # -w 在人工终端用长轮询渲染实时树状进度
 kephal flow wait <run_id> [--human-timeout 5m] [--wait-timeout 100s]
 kephal flow resolve <run_id> [node_id] --port <port> [--note "..."] [--wait]
-kephal flow resume <run_id> [--retry-interrupted] [--wait]
+kephal flow resume <run_id> [--retry-interrupted] [--retry-failed] [--wait]
 kephal flow cancel <run_id>
 kephal flow shim <flow> [--dir ./scripts]   # 生成可执行包装脚本
 kephal flow trust <flow|path>               # 信任项目级包（仅限交互式终端，见 3.1）
@@ -685,7 +692,7 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 - `dag.run.get` / `dag.run.list`：查询单次或最近运行快照
 - `dag.run.wait`：服务端长轮询等待运行到达终态或达到 `human_timeout_sec`（单次 chunk `<= 25s` 循环续等，复用 `events` 唤醒通道）
 - `dag.run.resolve`：提交人工门禁端口选择并恢复调度
-- `dag.run.resume`：恢复 `interrupted` 运行
+- `dag.run.resume`：恢复 `interrupted` 运行（`retry_interrupted`）；`retry_failed=true` 时只重跑 `failed` 运行中的失败节点，见 5.1。其他终态运行返回 `conflict`
 - `dag.run.cancel`：取消正在执行的节点 Run 并终止 DAG
 - **中继暴露面**：`isRemoteRPCAllowed`（`internal/app/relay.go`）目前只拦截 `shutdown` 与 `tool.*`，已配对设备已经可以远程启动 Agent 运行。因此 `dag.run.*` 与现有策略保持一致，全部开放：已配对设备可以远程启动工作流和审批人工门禁。新增拦截 `dag.trust.*`：项目级包的信任只能在本机确认。
 

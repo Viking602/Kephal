@@ -954,6 +954,14 @@ func buildFlowResultOutput(snap app.DAGRunSnapshotResult) flowResultOutput {
 		if state == tern.RunInterrupted {
 			out.ResumeCmd = fmt.Sprintf("kephal flow resume %s --retry-interrupted --wait", snap.Run.ID)
 		}
+		if state == tern.RunFailed {
+			for _, ns := range snap.Nodes {
+				if ns.State == string(tern.NodeFailed) {
+					out.ResumeCmd = fmt.Sprintf("kephal flow resume %s --retry-failed --wait", snap.Run.ID)
+					break
+				}
+			}
+		}
 	}
 	return out
 }
