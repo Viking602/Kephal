@@ -266,6 +266,84 @@ func dagRPC(t *testing.T, ctx context.Context, application *App, method string, 
 	}
 }
 
+// A session that moved to another terminal tab resumes the run from there: the
+// run must follow it to the new pane instead of staying with the closed tab.
+func TestDAGResumeFromAnotherPaneReattachesCaller(t *testing.T) {
+	ctx, application := newDAGResumeTestApp(t)
+
+	var (
+		mu        sync.Mutex
+		gatewayUp bool
+	)
+	application.dag.setTestRunner(nodeRunnerFunc(func(_ context.Context, at nodeAttemptSpec) ([]string, string, []string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if at.Node.ID == "n2" && !gatewayUp {
+			return nil, "", nil, errors.New("IO error: Connection refused")
+		}
+		return []string{"done"}, "ok", nil, nil
+	}))
+
+	snap, err := application.dag.StartRun(ctx, dagRunStartSpec{
+		Workflow:     twoNodeResumeWorkflow(),
+		Cwd:          t.TempDir(),
+		Goal:         "g",
+		CallerKind:   "cli",
+		CallerPaneID: "cli:vpty-20:1",
+		Caller:       &DAGAgentMeta{Source: "cli"},
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	runID := snap.Run.ID
+	waitDAGRunState(t, ctx, application, runID, tern.RunFailed)
+
+	// No session identity (a plain shell resume) keeps the original caller.
+	if c := application.dagResumeCaller(ctx, DAGRunResumeParams{RunID: runID}); c != nil {
+		t.Fatalf("resume without identity must not re-attach, got %+v", c)
+	}
+
+	mu.Lock()
+	gatewayUp = true
+	mu.Unlock()
+	var resumed DAGRunSnapshotResult
+	dagRPC(t, ctx, application, "dag.run.resume", DAGRunResumeParams{
+		RunID:        runID,
+		RetryFailed:  true,
+		CallerPaneID: "cli:vpty-28:1",
+		CallerAgent:  "claude",
+	}, &resumed)
+	if resumed.Run.CallerPaneID != "cli:vpty-28:1" {
+		t.Fatalf("resumed run must follow the resuming pane, got %q", resumed.Run.CallerPaneID)
+	}
+	done := waitDAGRunState(t, ctx, application, runID, tern.RunCompleted)
+	if done.Run.CallerPaneID != "cli:vpty-28:1" {
+		t.Fatalf("scheduler steps must keep the re-attached caller, got %q", done.Run.CallerPaneID)
+	}
+	if meta := readDAGCallerFile(done.Run.RunDir); meta == nil || meta.Runtime != "claude" {
+		t.Fatalf("caller.json must describe the resuming session, got %+v", meta)
+	}
+
+	// A resume of a live run from yet another pane only moves its caller.
+	now := time.Now().Unix()
+	if err := application.db.CreateDAGRun(ctx, store.DAGRunRecord{
+		ID: "dag-live", Kind: "flow", WorkflowID: "wf", State: "running", SnapshotJSON: "{}", PropsJSON: "{}",
+		TerminalPortsJSON: "[]", CallerKind: "cli", CallerPaneID: "cli:vpty-20:1", CreatedAt: now, UpdatedAt: now,
+	}, nil); err != nil {
+		t.Fatalf("CreateDAGRun: %v", err)
+	}
+	application.dag.mu.Lock()
+	application.dag.controllers["dag-live"] = &dagRunController{}
+	application.dag.mu.Unlock()
+	live, err := application.dag.ResumeRun(ctx, "dag-live", DAGResumeOptions{Caller: &DAGResumeCaller{PaneID: "cli:vpty-31:1"}})
+	application.dag.mu.Lock()
+	delete(application.dag.controllers, "dag-live")
+	application.dag.mu.Unlock()
+	if err != nil || live.Run.CallerPaneID != "cli:vpty-31:1" || live.Run.State != "running" {
+		t.Fatalf("live resume must only re-attach the caller, got %+v err=%v", live.Run, err)
+	}
+}
+
 // A run started from inside another run's node inherits the parent's caller pane
 // and records the parent; runs from before that are linked by their node thread.
 func TestDAGNestedRunInheritsParentCaller(t *testing.T) {

@@ -156,6 +156,36 @@ func flowTestEnv(vars map[string]string) func(string) string {
 
 func noControllingTTY() (io.WriteCloser, error) { return nil, errors.New("no tty") }
 
+// A resume from an agent in another terminal tab (no controlling TTY) sends that
+// tab's pane, so the daemon re-attaches the run to it.
+func TestFlowResumeFromAgentPaneForwardsCaller(t *testing.T) {
+	client, seen := fakeResumeDaemon(t)
+	ioCfg := flowIO{
+		Stdout:  &bytes.Buffer{},
+		Stderr:  &bytes.Buffer{},
+		OpenTTY: noControllingTTY,
+		GetEnv: flowTestEnv(map[string]string{
+			"KEPHAL_PANE_ID":   "cli:vpty-28:1",
+			agent.ThreadIDEnv:  "th-28",
+			"CLAUDECODE":       "1",
+			agent.DAGRunIDEnv:  "",
+			agent.DAGNodeIDEnv: "n9",
+		}),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := runFlowResume(ctx, client, ioCfg, []string{"dag-b5ffa506", "--retry-failed"}); err != nil {
+		t.Fatalf("runFlowResume: %v", err)
+	}
+	got := seen()
+	if len(got) != 1 || got[0].CallerPaneID != "cli:vpty-28:1" || got[0].CallerThreadID != "th-28" {
+		t.Fatalf("resume must forward the resuming pane and thread, got %+v", got)
+	}
+	if got[0].ParentRunID != "" || got[0].ParentNodeID != "" {
+		t.Fatalf("outside a DAG node no parent may be sent, got %+v", got[0])
+	}
+}
+
 func TestFlowCallerFromEnv(t *testing.T) {
 	env := map[string]string{
 		"KEPHAL_PANE_ID":   "cli:vpty-29:1",

@@ -246,6 +246,22 @@ func (s *Store) UpdateDAGRun(ctx context.Context, run DAGRunRecord) error {
 	})
 }
 
+// SetDAGRunCallerPane re-attaches a run to another caller pane (a resume from
+// a different terminal tab). Scheduler steps never touch caller_pane_id.
+func (s *Store) SetDAGRunCallerPane(ctx context.Context, dagRunID, paneID string) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE dag_runs SET caller_pane_id=? WHERE id=?`, strings.TrimSpace(paneID), dagRunID)
+		if err != nil {
+			return err
+		}
+		if rows, _ := res.RowsAffected(); rows == 0 {
+			return domain.ErrNotFound
+		}
+		_, err = event(tx, "DAGRunUpdated", "dag", "", dagRunID, 0)
+		return err
+	})
+}
+
 // UpsertDAGNodeStates upserts one or more dag_node_states rows in a single transaction.
 func (s *Store) UpsertDAGNodeStates(ctx context.Context, dagRunID string, nodes []DAGNodeStateRecord) error {
 	return s.CommitDAGStep(ctx, DAGStepMutation{

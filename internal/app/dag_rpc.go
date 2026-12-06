@@ -128,6 +128,16 @@ type DAGRunResumeParams struct {
 	RunID            string `json:"run_id"`
 	RetryInterrupted bool   `json:"retry_interrupted,omitempty"`
 	RetryFailed      bool   `json:"retry_failed,omitempty"`
+	// Caller* / Parent* identify who is resuming, with the same rules as
+	// DAGRunStartParams. When any is set the run is re-attached to the resuming
+	// pane or thread (or parent run) so it follows the session that resumed it.
+	CallerPaneID   string `json:"caller_pane_id,omitempty"`
+	CallerThreadID string `json:"caller_thread_id,omitempty"`
+	CallerAgent    string `json:"caller_agent,omitempty"`
+	CallerModel    string `json:"caller_model,omitempty"`
+	CallerEffort   string `json:"caller_effort,omitempty"`
+	ParentRunID    string `json:"parent_run_id,omitempty"`
+	ParentNodeID   string `json:"parent_node_id,omitempty"`
 }
 
 type DAGRunCancelParams struct {
@@ -246,6 +256,29 @@ func (a *App) inheritDAGParentCaller(ctx context.Context, p *DAGRunStartParams) 
 		return
 	}
 	p.CallerPaneID = strings.TrimSpace(parent.Run.CallerPaneID)
+}
+
+// dagResumeCaller builds the caller a resume re-attaches the run to, or nil
+// when the resume carries no session identity (e.g. typed in a plain shell).
+func (a *App) dagResumeCaller(ctx context.Context, p DAGRunResumeParams) *DAGResumeCaller {
+	sp := DAGRunStartParams{
+		CallerKind:     "cli",
+		CallerPaneID:   strings.TrimSpace(p.CallerPaneID),
+		CallerThreadID: strings.TrimSpace(p.CallerThreadID),
+		CallerAgent:    p.CallerAgent,
+		CallerModel:    p.CallerModel,
+		CallerEffort:   p.CallerEffort,
+		ParentRunID:    p.ParentRunID,
+		ParentNodeID:   p.ParentNodeID,
+	}
+	if strings.TrimSpace(sp.ParentRunID) == strings.TrimSpace(p.RunID) {
+		sp.ParentRunID, sp.ParentNodeID = "", ""
+	}
+	a.inheritDAGParentCaller(ctx, &sp)
+	if sp.CallerPaneID == "" && sp.CallerThreadID == "" && sp.ParentRunID == "" {
+		return nil
+	}
+	return &DAGResumeCaller{PaneID: sp.CallerPaneID, Meta: a.buildInitialDAGCallerMeta(sp)}
 }
 
 func (a *App) buildDAGCallerAgentMeta(p DAGRunStartParams) *DAGAgentMeta {
@@ -873,6 +906,7 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 		snap, err := a.dag.ResumeRun(ctx, strings.TrimSpace(p.RunID), DAGResumeOptions{
 			RetryInterrupted: p.RetryInterrupted,
 			RetryFailed:      p.RetryFailed,
+			Caller:           a.dagResumeCaller(ctx, p),
 		})
 		if err != nil {
 			return nil, err

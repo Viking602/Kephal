@@ -437,11 +437,21 @@ func runFlowResume(ctx context.Context, client ipc.Client, ioCfg flowIO, args []
 		return &ExitError{Code: ExitCodeError, Err: err}
 	}
 
+	// A resume from an agent pane (or a DAG node) re-attaches the run to that
+	// session, using the same caller rules as `flow run`.
+	caller := flowCallerFromEnv(ioCfg)
 	var snap app.DAGRunSnapshotResult
 	if err := client.Call(ctx, "dag.run.resume", "", app.DAGRunResumeParams{
 		RunID:            runID,
 		RetryInterrupted: retryInterrupted,
 		RetryFailed:      retryFailed,
+		CallerPaneID:     caller.paneID,
+		CallerThreadID:   caller.threadID,
+		CallerAgent:      caller.agent,
+		CallerModel:      caller.model,
+		CallerEffort:     caller.effort,
+		ParentRunID:      caller.parentRunID,
+		ParentNodeID:     caller.parentNodeID,
 	}, &snap); err != nil {
 		return &ExitError{Code: ExitCodeError, Err: err}
 	}
