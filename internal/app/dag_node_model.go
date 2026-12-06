@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"kephal/internal/domain"
@@ -66,14 +67,7 @@ func (a *App) validateDAGNodeModels(rw tern.ResolvedWorkflow) error {
 			continue
 		}
 		if effort != domain.EffortDefault && model == "" {
-			supported := domain.SupportedEfforts(rt)
-			found := false
-			for _, e := range supported {
-				if e == effort {
-					found = true
-				}
-			}
-			if !found {
+			if !slices.Contains(domain.SupportedEfforts(rt), effort) {
 				msgs = append(msgs, fmt.Sprintf("node %q: runtime %s does not support effort %q", n.ID, rt, effort))
 			}
 		}

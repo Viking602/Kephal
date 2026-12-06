@@ -260,38 +260,39 @@ func (a *App) readHostPiDefaultModel() string {
 	return strings.TrimSpace(doc.DefaultModel)
 }
 
-// annotateDAGRunCallers fills CallerThreadID from each run's caller.json (written at
-// start by buildInitialDAGCallerMeta) so clients can nest runs under the calling session.
+// readDAGCallerFile parses a run dir's caller.json (written at start by
+// buildInitialDAGCallerMeta); nil when absent or unreadable.
+func readDAGCallerFile(runDir string) *DAGAgentMeta {
+	runDir = strings.TrimSpace(runDir)
+	if runDir == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(runDir, "caller.json"))
+	if err != nil {
+		return nil
+	}
+	var meta DAGAgentMeta
+	if json.Unmarshal(raw, &meta) != nil {
+		return nil
+	}
+	return &meta
+}
+
+// annotateDAGRunCallers fills CallerThreadID from each run's caller.json so
+// clients can nest runs under the calling session.
 func annotateDAGRunCallers(runs []store.DAGRunRecord) {
 	for i := range runs {
 		if runs[i].CallerThreadID != "" {
 			continue
 		}
-		runDir := strings.TrimSpace(runs[i].RunDir)
-		if runDir == "" {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(runDir, "caller.json"))
-		if err != nil {
-			continue
-		}
-		var meta DAGAgentMeta
-		if json.Unmarshal(raw, &meta) == nil {
+		if meta := readDAGCallerFile(runs[i].RunDir); meta != nil {
 			runs[i].CallerThreadID = strings.TrimSpace(meta.ThreadID)
 		}
 	}
 }
 
 func (a *App) resolveDAGCallerMeta(ctx context.Context, run store.DAGRunRecord) *DAGAgentMeta {
-	var meta *DAGAgentMeta
-	if runDir := strings.TrimSpace(run.RunDir); runDir != "" {
-		if raw, err := os.ReadFile(filepath.Join(runDir, "caller.json")); err == nil {
-			var parsed DAGAgentMeta
-			if json.Unmarshal(raw, &parsed) == nil {
-				meta = &parsed
-			}
-		}
-	}
+	meta := readDAGCallerFile(run.RunDir)
 	if meta != nil && meta.ThreadID != "" && a != nil && a.db != nil {
 		if th, err := a.db.Thread(meta.ThreadID); err == nil {
 			if strings.TrimSpace(th.Runtime) != "" {
