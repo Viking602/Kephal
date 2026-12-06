@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -189,6 +190,7 @@ func (s *desktop) refreshTernStatusForce(force bool) {
 		return
 	}
 	s.workbench.ternLoading = true
+	wasLoaded := s.workbench.ternLoaded
 	gen := s.workbench.ternStatusGen
 	var out app.TernStatus
 	s.callQuiet("tern.status", struct{}{}, &out, func(err error) {
@@ -239,7 +241,14 @@ func (s *desktop) refreshTernStatusForce(force bool) {
 		}
 		if out.LastSpawnedBlockID != "" && out.LastSpawnedBlockID != s.workbench.lastSeenSpawnBlk && !s.isBlockClosing(out.LastSpawnedBlockID) {
 			s.workbench.lastSeenSpawnBlk = out.LastSpawnedBlockID
-			s.workbench.activeBlockID = out.LastSpawnedBlockID
+			// On initial hydration, keep a persisted ActiveCLIBlockID if it is still present
+			// instead of clobbering it with LastSpawnedBlockID.
+			keepRestored := !wasLoaded && s.workbench.activeBlockID != "" && slices.ContainsFunc(out.Tabs, func(tb app.TernTab) bool {
+				return tb.BlockID == s.workbench.activeBlockID
+			})
+			if !keepRestored {
+				s.workbench.activeBlockID = out.LastSpawnedBlockID
+			}
 		}
 		if len(out.Tabs) == 0 {
 			s.workbench.activeBlockID = ""
@@ -268,6 +277,16 @@ func (s *desktop) refreshTernStatusForce(force bool) {
 				}
 			}
 		}
+		s.prefs.ActiveCLIBlockID = s.workbench.activeBlockID
+		s.persistLayout()
+		if !s.workbench.initialCLIRecovered {
+			s.workbench.initialCLIRecovered = true
+			if !s.workbench.cliMode && s.workbench.mode == workbenchSessions && len(s.snapshot.Threads) == 0 && s.selected == "" {
+				if slices.ContainsFunc(out.Tabs, func(tb app.TernTab) bool { return tb.Live }) {
+					s.setCLIMode(true)
+				}
+			}
+		}
 	})
 }
 
@@ -290,6 +309,8 @@ func (s *desktop) refreshActiveTernPreview() {
 func (s *desktop) selectTernTab(tb app.TernTab) {
 	s.workbench.composingCLI = false
 	s.workbench.activeBlockID = tb.BlockID
+	s.prefs.ActiveCLIBlockID = tb.BlockID
+	s.persistLayout()
 	if strings.HasPrefix(tb.BlockID, "vpty-") {
 		s.ensureCLIBuiltinPTYAttached(tb.BlockID)
 	}
@@ -341,6 +362,9 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 		}
 		s.workbench.ternStatus.Tabs = append(s.workbench.ternStatus.Tabs, tb)
 		s.workbench.activeBlockID = id
+		s.prefs.CLIMode = true
+		s.prefs.ActiveCLIBlockID = id
+		s.persistLayout()
 		if prompt != "" {
 			s.workbench.activeCaptText = fmt.Sprintf("[%s] %s\n> %s", strings.ToUpper(agentKind), name, prompt)
 		}
@@ -364,9 +388,30 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 			s.workbench.composingCLI = false
 			s.workbench.lastSeenSpawnBlk = created.BlockID
 			s.workbench.activeBlockID = created.BlockID
+			s.prefs.CLIMode = true
+			s.prefs.ActiveCLIBlockID = created.BlockID
+			s.persistLayout()
 			if strings.HasPrefix(created.BlockID, "vpty-") {
 				s.ensureCLIBuiltinPTYAttached(created.BlockID)
 			}
+			s.refreshTernStatus()
+		}
+	})
+}
+
+func (s *desktop) reopenBuiltinCLITab(blockID string) {
+	if blockID == "" || !strings.HasPrefix(blockID, "vpty-") || s.writes == nil || !s.connected {
+		return
+	}
+	var updated app.TernTab
+	s.call("tern.reopen", app.TernReopenParams{
+		BlockID: blockID,
+		Colors:  s.prefs.TerminalAppearance.resolve(s.framePalette).defaultColors(),
+	}, &updated, func(err error) {
+		if err == nil {
+			s.workbench.ternStatusGen++
+			s.releaseCLIBuiltinPTY(blockID)
+			s.ensureCLIBuiltinPTYAttached(blockID)
 			s.refreshTernStatus()
 		}
 	})
@@ -511,6 +556,8 @@ func (s *desktop) closeTernTab(blockID string) {
 			s.workbench.activeBlockID = kept[nextIdx].BlockID
 		}
 	}
+	s.prefs.ActiveCLIBlockID = s.workbench.activeBlockID
+	s.persistLayout()
 	if s.writes == nil {
 		delete(s.workbench.closingBlocks, blockID)
 		return
@@ -761,6 +808,26 @@ func (s *desktop) ternCLIStage(c *ui.Context, p palette, nativeReveal float32) {
 					})
 				}
 				ui.Box(c).Width(1).Height(11).Background(p.BorderSubtle).Shrink(0)
+			}
+
+			if !activeTab.Live && strings.HasPrefix(activeTab.BlockID, "vpty-") {
+				reopenLbl := "Reopen / Resume"
+				if zh {
+					reopenLbl = "重新打开 / 恢复会话"
+				}
+				reopenBtn := ui.ButtonBase(c.Key("cli-hdr-reopen")).Label(reopenLbl).
+					Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
+					Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.45)).
+					Cursor(ui.CursorPointer).Transition(pr3ElementTransition(p, reduceMotion))
+				if reopenBtn.Hovered() {
+					reopenBtn.Background(p.Accent.Alpha(0.22)).BorderColor(p.Accent.Alpha(0.70))
+				}
+				reopenBtn.Children(func() {
+					ui.Icon(c, kubai.RotateCcw()).FontSize(12).TextColor(p.Accent).Shrink(0)
+					ui.Text(c, reopenLbl).FontSize(11).FontWeight(600).TextColor(p.Accent).SingleLine()
+				}).OnClick(func() {
+					s.reopenBuiltinCLITab(activeTab.BlockID)
+				})
 			}
 
 			newTip := "New terminal"
@@ -1645,13 +1712,8 @@ func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduc
 
 func (s *desktop) ensureDAGLoaded() {
 	s.ensureDAGStudioDefaults()
-	tpl := s.workbench.dagTemplate
-	if tpl == "" {
-		tpl = "pr_merge"
-		s.workbench.dagTemplate = tpl
-	}
 	if !s.workbench.dag.loaded && !s.workbench.dag.loading {
-		s.loadDAGStudioTemplate(tpl)
+		s.loadDAGStudioTemplate(s.workbench.dagTemplate)
 	}
 }
 
@@ -1659,9 +1721,17 @@ func (s *desktop) launchDAGWithLeadAgent() {
 	if !s.connected || s.workbench.dagLaunching {
 		return
 	}
-	tpl := s.workbench.dagTemplate
+	tpl := strings.TrimSpace(s.workbench.dagTemplate)
 	if tpl == "" {
-		tpl = "pr_merge"
+		tpl = strings.TrimSpace(s.workbench.dag.workflow.ID)
+	}
+	if tpl == "" && len(s.workbench.dag.workflow.Nodes) == 0 {
+		if s.isZH() {
+			s.pushErrorToast("请先新建或选择一个 DAG 工作流")
+		} else {
+			s.pushErrorToast("Create or select a DAG workflow first")
+		}
+		return
 	}
 	rt := s.workbench.dagLeadAgent
 	if rt == "" {
@@ -1710,6 +1780,11 @@ func (s *desktop) launchDAGWithLeadAgent() {
 
 func dagTemplateDisplayLabel(key string, zh bool) string {
 	switch key {
+	case "":
+		if zh {
+			return "未选择工作流"
+		}
+		return "No Workflow"
 	case "bug_fix":
 		if zh {
 			return "Bug 复现与修复流"
@@ -1720,11 +1795,13 @@ func dagTemplateDisplayLabel(key string, zh bool) string {
 			return "新功能双轨契约流"
 		}
 		return "Dual-Track Feature"
-	default:
+	case "pr_merge":
 		if zh {
 			return "PR Merge 双盲验收流"
 		}
 		return "PR Merge Gate"
+	default:
+		return key
 	}
 }
 
@@ -1747,14 +1824,12 @@ func dagLeadShortName(key string) string {
 // with zero WebView dependencies and a single consolidated Atelier top bar.
 func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float32) {
 	s.ensureDAGLoaded()
-	if s.workbench.dagTemplate == "" {
-		s.workbench.dagTemplate = "pr_merge"
-	}
 	if s.workbench.dagLeadAgent == "" {
 		s.workbench.dagLeadAgent = "claude"
 	}
 	zh := s.isZH()
 	reduceMotion := s.reduceMotion(c)
+	pr3Tr := pr3ElementTransition(p, reduceMotion)
 	d := &s.workbench.dag
 
 	ui.Column(c.Key("wb-dag-workflow-stage")).Fill().MinWidth(0).MinHeight(0).Children(func() {
@@ -1792,8 +1867,8 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 				curTplLbl = dagTemplateDisplayLabel(s.workbench.dagTemplate, zh)
 			}
 			tplBtn := ui.ButtonBase(c.Key("dag-tpl-dropdown")).Label(curTplLbl).
-			Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-				Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer)
+				Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
+				Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(pr3Tr)
 			if tplBtn.Hovered() || s.workbench.dagTplMenuOpen {
 				tplBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
 			}
@@ -1809,27 +1884,14 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 				styleLiquidMenuPanel(panel, p, s.themeWave.active)
 				panel.Children(func() {
 					ui.Column(c).MinWidth(248).Gap(2).Children(func() {
-						wfList := d.workflows
-						if len(wfList) == 0 {
-							wfList = s.workbench.ternStatus.Workflows
-						}
-						if len(wfList) == 0 {
-							for _, key := range []string{"pr_merge", "bug_fix", "feature"} {
-								k := key
-								lbl := dagTemplateDisplayLabel(k, zh)
-								it := overlay.MenuItem{Key: k, Label: lbl, Icon: kubai.GitFork()}
-								if s.workbench.dagTemplate == k {
-									it.Icon = kubai.Check()
-								}
-								row := ui.ButtonBase(c.Key("dag-tpl-opt-" + k))
-								renderLiquidMenuItem(c, row, it, p)
-								row.OnClick(func() {
-									s.workbench.dagTplMenuOpen = false
-									s.loadDAGStudioTemplate(k)
-								})
+						if len(d.workflows) == 0 {
+							emptyHint := "No saved workflows yet"
+							if zh {
+								emptyHint = "暂无已保存工作流"
 							}
+							ui.Text(c, emptyHint).FontSize(11).TextColor(p.TextSubtle).Padding(4, 10)
 						} else {
-							for _, wf := range wfList {
+							for _, wf := range d.workflows {
 								w := wf
 								it := overlay.MenuItem{Key: w.ID, Label: w.Name, Icon: kubai.GitFork()}
 								if s.workbench.dagTemplate == w.ID {
@@ -1854,6 +1916,26 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 							s.workbench.dagTplMenuOpen = false
 							s.createBlankDAGWorkflow()
 						})
+						ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
+						presetHdr := "Starter Presets"
+						if zh {
+							presetHdr = "从预设模板开始"
+						}
+						ui.Text(c, presetHdr).FontSize(10.5).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 10, 2, 10)
+						for _, key := range []string{"pr_merge", "bug_fix", "feature"} {
+							k := key
+							lbl := dagTemplateDisplayLabel(k, zh)
+							it := overlay.MenuItem{Key: "preset-" + k, Label: lbl, Icon: kubai.Layers()}
+							if s.workbench.dagTemplate == k {
+								it.Icon = kubai.Check()
+							}
+							row := ui.ButtonBase(c.Key("dag-tpl-preset-" + k))
+							renderLiquidMenuItem(c, row, it, p)
+							row.OnClick(func() {
+								s.workbench.dagTplMenuOpen = false
+								s.loadDAGStudioTemplate(k)
+							})
+						}
 					})
 				})
 			})
@@ -1865,8 +1947,8 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 			// 2. Lead Agent Dropdown Button
 			leadName := dagLeadShortName(s.workbench.dagLeadAgent)
 			agBtn := ui.ButtonBase(c.Key("dag-agent-dropdown")).Label(leadName).
-			Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-				Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer)
+				Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
+				Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(pr3Tr)
 			if agBtn.Hovered() || s.workbench.dagAgentMenuOpen {
 				agBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
 			}

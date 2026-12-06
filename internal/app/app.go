@@ -260,7 +260,7 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		auth:          newRuntimeAuthState(),
 		cua:           cua.NewManager(dataDir, settings.ComputerUse),
 		tern:          tern.NewManager(dataDir),
-		cliTerms:      newCLITerminals(),
+		cliTerms:      newCLITerminals(filepath.Join(dataDir, "cli-tabs.json")),
 		judge:         judge.NewManager(dataDir),
 		board:         newBoardStore(dataDir),
 		plugins:       pluginjs.NewManager(dataDir),
@@ -280,6 +280,7 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 	a.tern.SetTabSpawner(a.spawnCLITab)
 	a.dag = newDAGEngine(ctx, a)
 	a.dag.Recover(ctx)
+	a.restoreCLITerminals(ctx)
 	a.relay = newRelayManager(a, dataDir, settings.Relay)
 	a.relay.MaybeAutoStart(ctx)
 	db.CleanupStaleArchiveTemps()
@@ -672,6 +673,7 @@ func (a *App) activeTerminalCount() int {
 
 	if a.cliTerms != nil {
 		a.cliTerms.mu.Lock()
+		count += a.cliTerms.starting
 		for _, tab := range a.cliTerms.builtin {
 			if tab != nil && tab.term != nil {
 				if _, running, _ := tab.term.Status(); running {

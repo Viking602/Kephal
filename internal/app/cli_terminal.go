@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -11,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"kephal/internal/domain"
 	"kephal/internal/extensions"
@@ -29,11 +33,32 @@ const (
 	maxCLIBuiltinTabs = 12
 )
 
+type persistedCLITab struct {
+	BlockID         string    `json:"block_id"`
+	Seq             int       `json:"seq"`
+	Title           string    `json:"title"`
+	AgentKind       string    `json:"agent_kind"`
+	Model           string    `json:"model,omitempty"`
+	ShellOverride   string    `json:"shell_override,omitempty"`
+	Cwd             string    `json:"cwd"`
+	TaskFile        string    `json:"task_file,omitempty"`
+	ClaudeSessionID string    `json:"claude_session_id,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+type persistedCLITabsFile struct {
+	NextSeq     int               `json:"next_seq"`
+	ActiveID    string            `json:"active_id,omitempty"`
+	LastSpawnID string            `json:"last_spawn_id,omitempty"`
+	Tabs        []persistedCLITab `json:"tabs,omitempty"`
+}
+
 type cliPTYTab struct {
 	terminalSession
 	meta      tern.AgentTab
 	launchCmd []string
 	extraEnv  []string
+	persist   *persistedCLITab
 	createdAt time.Time
 }
 
@@ -47,6 +72,7 @@ type cliExternalTab struct {
 
 type cliTerminals struct {
 	mu           sync.Mutex
+	path         string
 	nextSeq      int
 	starting     int
 	closed       bool
@@ -60,10 +86,189 @@ type cliTerminals struct {
 	capShells    []domain.CLIShellOption
 }
 
-func newCLITerminals() *cliTerminals {
+func newCLITerminals(paths ...string) *cliTerminals {
+	var statePath string
+	if len(paths) > 0 {
+		statePath = strings.TrimSpace(paths[0])
+	}
 	return &cliTerminals{
+		path:     statePath,
 		builtin:  make(map[string]*cliPTYTab),
 		external: make(map[string]*cliExternalTab),
+	}
+}
+
+func newClaudeSessionUUID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		now := uint64(time.Now().UnixNano())
+		for i := range 8 {
+			b[i] = byte(now >> (i * 8))
+			b[8+i] = byte((now ^ 0x9e3779b97f4a7c15) >> (i * 8))
+		}
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func hasClaudeSessionFlag(args []string) bool {
+	for _, a := range args {
+		switch {
+		case a == "--session-id", a == "--resume", a == "-r", a == "--continue", a == "-c":
+			return true
+		case strings.HasPrefix(a, "--session-id="), strings.HasPrefix(a, "--resume="):
+			return true
+		}
+	}
+	return false
+}
+
+func applyCLILaunchModel(spec *tern.AgentLaunchSpec, agentKind, model string) {
+	model = strings.TrimSpace(model)
+	if spec == nil || model == "" {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(agentKind)) {
+	case "claude", "codex", "pi", "agy", "dim":
+	default:
+		return
+	}
+	out := make([]string, 0, len(spec.ExtraArgs)+2)
+	for i := 0; i < len(spec.ExtraArgs); i++ {
+		if spec.ExtraArgs[i] == "--model" {
+			if i+1 < len(spec.ExtraArgs) {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(spec.ExtraArgs[i], "--model=") {
+			continue
+		}
+		out = append(out, spec.ExtraArgs[i])
+	}
+	spec.ExtraArgs = append(out, "--model", model)
+}
+
+func resolveClaudeConfigDir(spec *tern.AgentLaunchSpec) string {
+	if spec != nil {
+		for _, kv := range spec.Env {
+			if kv.Key == "CLAUDE_CONFIG_DIR" && strings.TrimSpace(kv.Value) != "" {
+				return strings.TrimSpace(kv.Value)
+			}
+		}
+	}
+	if env := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); env != "" {
+		return env
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".claude")
+	}
+	return ""
+}
+
+func hasClaudeSessionTranscript(claudeConfigDir, sessionID string) bool {
+	claudeConfigDir = strings.TrimSpace(claudeConfigDir)
+	sessionID = strings.TrimSpace(sessionID)
+	if claudeConfigDir == "" || sessionID == "" {
+		return false
+	}
+	projectsRoot := filepath.Join(claudeConfigDir, "projects")
+	info, err := os.Stat(projectsRoot)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	wantName := sessionID + ".jsonl"
+	found := false
+	_ = filepath.WalkDir(projectsRoot, func(path string, d fs.DirEntry, werr error) error {
+		if werr != nil || found {
+			return nil
+		}
+		if d.IsDir() {
+			if rel, rerr := filepath.Rel(projectsRoot, path); rerr == nil && rel != "." {
+				if strings.Count(filepath.ToSlash(rel), "/") >= 2 {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if d.Name() == wantName {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+func mergeResumeProcessEnv(spec *tern.AgentLaunchSpec, extraEnv []string) []string {
+	out := append([]string(nil), extraEnv...)
+	if spec == nil {
+		return out
+	}
+	for _, kv := range spec.Env {
+		k := strings.TrimSpace(kv.Key)
+		if k == "" {
+			continue
+		}
+		out = append(out, k+"="+kv.Value)
+	}
+	return out
+}
+
+func (ct *cliTerminals) saveLocked() {
+	if ct == nil || strings.TrimSpace(ct.path) == "" {
+		return
+	}
+	tabs := make([]persistedCLITab, 0, len(ct.builtin))
+	for _, tab := range ct.builtin {
+		if tab == nil || tab.persist == nil {
+			continue
+		}
+		cp := *tab.persist
+		tabs = append(tabs, cp)
+	}
+	sort.Slice(tabs, func(i, j int) bool { return tabs[i].CreatedAt.Before(tabs[j].CreatedAt) })
+	doc := persistedCLITabsFile{
+		NextSeq:     ct.nextSeq,
+		ActiveID:    ct.activeID,
+		LastSpawnID: ct.lastSpawnID,
+		Tabs:        tabs,
+	}
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		slog.Warn("marshal persisted CLI tabs failed", "error", err)
+		return
+	}
+	raw = append(raw, '\n')
+	dir := filepath.Dir(ct.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		slog.Warn("mkdir persisted CLI tabs dir failed", "error", err)
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".cli-tabs-*.tmp")
+	if err != nil {
+		slog.Warn("create temp persisted CLI tabs file failed", "error", err)
+		return
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, ct.path); err != nil {
+		_ = os.Remove(tmpPath)
+		slog.Warn("rename persisted CLI tabs file failed", "error", err)
 	}
 }
 
@@ -272,18 +477,25 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 		)
 	case "claude":
 		spec.Env = append(spec.Env, domain.EnvVar{Key: "DISABLE_AUTOUPDATER", Value: "1"})
-		if strings.TrimSpace(rtCfg.Model) != "" && len(rtSettings.ModelProviders) > 0 {
-			eff, extraEnv, stripEnv, bound := (claude.Codec{}).ResolveCustomModelExecution(
-				domain.Thread{Runtime: "claude", Model: rtCfg.Model},
-				rtCfg,
-				rtSettings.ModelProviders,
-			)
-			if bound != "" {
-				spec.UnsetEnv = append(spec.UnsetEnv, stripEnv...)
-				spec.Env = append(spec.Env, extraEnv...)
-				if strings.TrimSpace(eff.Model) != "" {
-					spec.ExtraArgs = append(spec.ExtraArgs, "--model", eff.Model)
+		if m := strings.TrimSpace(rtCfg.Model); m != "" {
+			bound := ""
+			if len(rtSettings.ModelProviders) > 0 {
+				eff, extraEnv, stripEnv, b := (claude.Codec{}).ResolveCustomModelExecution(
+					domain.Thread{Runtime: "claude", Model: m},
+					rtCfg,
+					rtSettings.ModelProviders,
+				)
+				bound = b
+				if bound != "" {
+					spec.UnsetEnv = append(spec.UnsetEnv, stripEnv...)
+					spec.Env = append(spec.Env, extraEnv...)
+					if strings.TrimSpace(eff.Model) != "" {
+						spec.ExtraArgs = append(spec.ExtraArgs, "--model", eff.Model)
+					}
 				}
+			}
+			if bound == "" {
+				spec.ExtraArgs = append(spec.ExtraArgs, "--model", m)
 			}
 		}
 	case "pi":
@@ -326,6 +538,7 @@ func (a *App) spawnCLITab(ctx context.Context, p tern.SpawnParams) (tern.AgentTa
 	if len(p.Command) == 0 && p.Launch == nil {
 		var launchEnv []string
 		p.Launch, launchEnv = a.buildCLIAgentLaunchSpec(p.AgentKind, p.Cwd)
+		applyCLILaunchModel(p.Launch, p.AgentKind, p.Model)
 		extraProcessEnv = append(extraProcessEnv, launchEnv...)
 	}
 
@@ -370,14 +583,45 @@ func (a *App) spawnBuiltinCLITab(ctx context.Context, p tern.SpawnParams, cfg do
 	blockID := fmt.Sprintf("%s%d", cliBuiltinPrefix, seq)
 	ct.mu.Unlock()
 
+	agentKind := strings.ToLower(strings.TrimSpace(p.AgentKind))
+	var claudeSessionID string
+	var persistMeta *persistedCLITab
 	cmd := p.Command
 	if len(cmd) == 0 {
+		if agentKind == "claude" && p.Launch != nil && !hasClaudeSessionFlag(p.Launch.ExtraArgs) {
+			claudeSessionID = newClaudeSessionUUID()
+			p.Launch.ExtraArgs = append(p.Launch.ExtraArgs, "--session-id", claudeSessionID)
+		}
 		cmd = tern.BuildAgentCommandWithSpec(p.AgentKind, p.TaskFile, p.InitialPrompt, cfg, p.Launch)
 	}
 	sh := tern.ResolveShell(cfg)
+	sessionKey := "cli:" + blockID
+	resumeEnabled := cfg.ProgramResumeEnabled()
+	var onResume func(int, *terminal.ResumeRecord)
+	if resumeEnabled && a.termResume != nil {
+		storeRef := a.termResume
+		onResume = func(paneID int, rec *terminal.ResumeRecord) {
+			_ = storeRef.Save(fmt.Sprintf("%s:%d", sessionKey, paneID), rec)
+		}
+	}
 	term, err := terminal.Start(
-		terminal.Options{Command: cmd, Dir: p.Cwd, Env: extraEnv, Colors: p.Colors, SessionID: "cli:" + blockID},
-		terminal.Options{Command: tern.BuildPlainShellCommand(cfg), Dir: p.Cwd, Colors: p.Colors, SessionID: "cli:" + blockID},
+		terminal.Options{
+			Command:        cmd,
+			Dir:            p.Cwd,
+			Env:            extraEnv,
+			Colors:         p.Colors,
+			SessionID:      sessionKey,
+			DisableOSC7577: !resumeEnabled,
+			OnResumeChange: onResume,
+		},
+		terminal.Options{
+			Command:        tern.BuildPlainShellCommand(cfg),
+			Dir:            p.Cwd,
+			Colors:         p.Colors,
+			SessionID:      sessionKey,
+			DisableOSC7577: !resumeEnabled,
+			OnResumeChange: onResume,
+		},
 	)
 	if err != nil {
 		ct.mu.Lock()
@@ -390,13 +634,28 @@ func (a *App) spawnBuiltinCLITab(ctx context.Context, p tern.SpawnParams, cfg do
 	if title == "" {
 		title = fmt.Sprintf("%s #%d", strings.ToUpper(p.AgentKind), seq)
 	}
+	now := time.Now()
+	if len(p.Command) == 0 {
+		persistMeta = &persistedCLITab{
+			BlockID:         blockID,
+			Seq:             seq,
+			Title:           title,
+			AgentKind:       agentKind,
+			Model:           strings.TrimSpace(p.Model),
+			ShellOverride:   strings.TrimSpace(p.ShellOverride),
+			Cwd:             p.Cwd,
+			TaskFile:        strings.TrimSpace(p.TaskFile),
+			ClaudeSessionID: claudeSessionID,
+			CreatedAt:       now,
+		}
+	}
 	meta := tern.AgentTab{
 		SessionName: "kephal-builtin",
 		TabNumber:   seq,
 		TabName:     title,
 		BlockID:     blockID,
 		Title:       title,
-		AgentKind:   strings.ToLower(strings.TrimSpace(p.AgentKind)),
+		AgentKind:   agentKind,
 		HostKind:    domain.CLITermHostBuiltin,
 		HostID:      domain.CLITermHostBuiltin,
 		HostLabel:   tern.HostDisplayLabel(domain.CLITermHostBuiltin, false),
@@ -424,11 +683,330 @@ func (a *App) spawnBuiltinCLITab(ctx context.Context, p tern.SpawnParams, cfg do
 		meta:            meta,
 		launchCmd:       cmd,
 		extraEnv:        extraEnv,
-		createdAt:       time.Now(),
+		persist:         persistMeta,
+		createdAt:       now,
 	}
 	ct.lastSpawnID = blockID
 	ct.activeID = blockID
+	ct.saveLocked()
 	ct.mu.Unlock()
+	return meta, nil
+}
+
+func (a *App) buildRestoredCLITabCommand(saved persistedCLITab, cfg domain.CLITerminalConfig) (cmd []string, launchDir string, extraEnv []string, sh tern.ResolvedShell) {
+	tabCfg := domain.NormalizeCLITerminalConfig(cfg)
+	if strings.TrimSpace(saved.ShellOverride) != "" {
+		tabCfg.Shell = saved.ShellOverride
+		tabCfg = domain.NormalizeCLITerminalConfig(tabCfg)
+	}
+	sh = tern.ResolveShell(tabCfg)
+	plainShell := tern.BuildPlainShellCommand(tabCfg)
+
+	launchDir = strings.TrimSpace(saved.Cwd)
+	if launchDir == "" {
+		launchDir, _ = os.Getwd()
+	} else if info, err := os.Stat(launchDir); err != nil || !info.IsDir() {
+		if home, herr := os.UserHomeDir(); herr == nil && strings.TrimSpace(home) != "" {
+			launchDir = home
+		} else {
+			launchDir, _ = os.Getwd()
+		}
+	}
+
+	launchSpec, launchEnv := a.buildCLIAgentLaunchSpec(saved.AgentKind, launchDir)
+	applyCLILaunchModel(launchSpec, saved.AgentKind, saved.Model)
+	extraEnv = launchEnv
+
+	sessionKey := "cli:" + saved.BlockID
+	if tabCfg.ProgramResumeEnabled() && a.termResume != nil {
+		if oscRec, ok := a.termResume.Load(sessionKey + ":1"); ok {
+			_ = a.termResume.Delete(sessionKey + ":1")
+			if oscRec.Cwd != "" {
+				if info, serr := os.Stat(oscRec.Cwd); serr == nil && info.IsDir() {
+					launchDir = oscRec.Cwd
+				}
+			}
+			cmd = terminal.BuildResumeShellCommand(plainShell, oscRec)
+			extraEnv = mergeResumeProcessEnv(launchSpec, launchEnv)
+			return cmd, launchDir, extraEnv, sh
+		}
+	}
+
+	if strings.EqualFold(saved.AgentKind, "claude") && strings.TrimSpace(saved.ClaudeSessionID) != "" && launchSpec != nil && !hasClaudeSessionFlag(launchSpec.ExtraArgs) {
+		claudeDir := resolveClaudeConfigDir(launchSpec)
+		if hasClaudeSessionTranscript(claudeDir, saved.ClaudeSessionID) {
+			launchSpec.ExtraArgs = append(launchSpec.ExtraArgs, "--resume", saved.ClaudeSessionID)
+		} else {
+			launchSpec.ExtraArgs = append(launchSpec.ExtraArgs, "--session-id", saved.ClaudeSessionID)
+		}
+	}
+
+	cmd = tern.BuildAgentCommandWithSpec(saved.AgentKind, saved.TaskFile, "", tabCfg, launchSpec)
+	return cmd, launchDir, extraEnv, sh
+}
+
+func (a *App) restoreCLITerminals(ctx context.Context) {
+	if a == nil || a.cliTerms == nil || strings.TrimSpace(a.cliTerms.path) == "" {
+		return
+	}
+	raw, err := os.ReadFile(a.cliTerms.path)
+	if err != nil {
+		return
+	}
+	var doc persistedCLITabsFile
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		slog.Warn("decode persisted CLI tabs failed", "path", a.cliTerms.path, "error", err)
+		return
+	}
+
+	ct := a.cliTerms
+	ct.mu.Lock()
+	if doc.NextSeq > ct.nextSeq {
+		ct.nextSeq = doc.NextSeq
+	}
+	for _, st := range doc.Tabs {
+		if st.Seq > ct.nextSeq {
+			ct.nextSeq = st.Seq
+		}
+	}
+	ct.mu.Unlock()
+
+	cfg := domain.NormalizeCLITerminalConfig(a.runtimeSettings().CLITerminal)
+	if !cfg.ProgramResumeEnabled() || len(doc.Tabs) == 0 {
+		return
+	}
+
+	restoredCount := 0
+	for _, saved := range doc.Tabs {
+		if ctx.Err() != nil || restoredCount >= maxCLIBuiltinTabs {
+			break
+		}
+		blockID := strings.TrimSpace(saved.BlockID)
+		if !isBuiltinCLIBlock(blockID) {
+			continue
+		}
+		if saved.AgentKind == "" {
+			saved.AgentKind = "shell"
+		}
+		cmd, launchDir, extraEnv, sh := a.buildRestoredCLITabCommand(saved, cfg)
+		tabCfg := cfg
+		if strings.TrimSpace(saved.ShellOverride) != "" {
+			tabCfg.Shell = saved.ShellOverride
+			tabCfg = domain.NormalizeCLITerminalConfig(tabCfg)
+		}
+		sessionKey := "cli:" + blockID
+		var onResume func(int, *terminal.ResumeRecord)
+		if a.termResume != nil {
+			storeRef := a.termResume
+			onResume = func(paneID int, rec *terminal.ResumeRecord) {
+				_ = storeRef.Save(fmt.Sprintf("%s:%d", sessionKey, paneID), rec)
+			}
+		}
+		term, serr := terminal.Start(
+			terminal.Options{
+				Command:        cmd,
+				Dir:            launchDir,
+				Env:            extraEnv,
+				SessionID:      sessionKey,
+				DisableOSC7577: false,
+				OnResumeChange: onResume,
+			},
+			terminal.Options{
+				Command:        tern.BuildPlainShellCommand(tabCfg),
+				Dir:            launchDir,
+				SessionID:      sessionKey,
+				DisableOSC7577: false,
+				OnResumeChange: onResume,
+			},
+		)
+		if serr != nil {
+			slog.Warn("restore built-in CLI terminal failed", "block_id", blockID, "agent", saved.AgentKind, "error", serr)
+			continue
+		}
+
+		title := strings.TrimSpace(saved.Title)
+		if title == "" {
+			title = fmt.Sprintf("%s #%d", strings.ToUpper(saved.AgentKind), saved.Seq)
+		}
+		createdAt := saved.CreatedAt
+		if createdAt.IsZero() {
+			createdAt = time.Now()
+		}
+		persistCopy := saved
+		persistCopy.Cwd = launchDir
+		persistCopy.CreatedAt = createdAt
+		meta := tern.AgentTab{
+			SessionName: "kephal-builtin",
+			TabNumber:   saved.Seq,
+			TabName:     title,
+			BlockID:     blockID,
+			Title:       title,
+			AgentKind:   strings.ToLower(strings.TrimSpace(saved.AgentKind)),
+			HostKind:    domain.CLITermHostBuiltin,
+			HostID:      domain.CLITermHostBuiltin,
+			HostLabel:   tern.HostDisplayLabel(domain.CLITermHostBuiltin, false),
+			ShellLabel:  sh.Label,
+			Cwd:         launchDir,
+			Program:     sh.Label,
+			Command:     strings.Join(cmd, " "),
+			Live:        true,
+			Shown:       blockID == doc.ActiveID,
+			Focused:     blockID == doc.ActiveID,
+		}
+
+		ct.mu.Lock()
+		if ct.closed || ctx.Err() != nil {
+			ct.mu.Unlock()
+			_ = term.Close()
+			return
+		}
+		ct.builtin[blockID] = &cliPTYTab{
+			terminalSession: terminalSession{term: term},
+			meta:            meta,
+			launchCmd:       cmd,
+			extraEnv:        extraEnv,
+			persist:         &persistCopy,
+			createdAt:       createdAt,
+		}
+		ct.mu.Unlock()
+		restoredCount++
+	}
+
+	ct.mu.Lock()
+	if doc.ActiveID != "" {
+		if _, ok := ct.builtin[doc.ActiveID]; ok {
+			ct.activeID = doc.ActiveID
+		}
+	}
+	if ct.activeID == "" {
+		for id := range ct.builtin {
+			ct.activeID = id
+			break
+		}
+	}
+	if doc.LastSpawnID != "" {
+		if _, ok := ct.builtin[doc.LastSpawnID]; ok {
+			ct.lastSpawnID = doc.LastSpawnID
+		}
+	}
+	ct.mu.Unlock()
+}
+
+func (a *App) reopenBuiltinCLITab(ctx context.Context, blockID string, colors terminal.DefaultColors) (tern.AgentTab, error) {
+	ct := a.cliTerms
+	if ct == nil {
+		return tern.AgentTab{}, fmt.Errorf("%w: CLI terminal manager unavailable", domain.ErrInvalid)
+	}
+	ct.mu.Lock()
+	oldTab, ok := ct.builtin[blockID]
+	if !ok || oldTab == nil {
+		ct.mu.Unlock()
+		return tern.AgentTab{}, domain.ErrNotFound
+	}
+	oldMeta := oldTab.meta
+	oldCmd := append([]string(nil), oldTab.launchCmd...)
+	oldEnv := append([]string(nil), oldTab.extraEnv...)
+	oldCreated := oldTab.createdAt
+	var saved persistedCLITab
+	hasPersist := oldTab.persist != nil
+	if hasPersist {
+		saved = *oldTab.persist
+	}
+	ct.mu.Unlock()
+
+	cfg := domain.NormalizeCLITerminalConfig(a.runtimeSettings().CLITerminal)
+	resumeEnabled := cfg.ProgramResumeEnabled()
+	var cmd []string
+	var launchDir string
+	var extraEnv []string
+	var sh tern.ResolvedShell
+	if hasPersist {
+		cmd, launchDir, extraEnv, sh = a.buildRestoredCLITabCommand(saved, cfg)
+	} else {
+		cmd = oldCmd
+		launchDir = oldMeta.Cwd
+		extraEnv = oldEnv
+		sh = tern.ResolveShell(cfg)
+	}
+	tabCfg := cfg
+	if hasPersist && strings.TrimSpace(saved.ShellOverride) != "" {
+		tabCfg.Shell = saved.ShellOverride
+		tabCfg = domain.NormalizeCLITerminalConfig(tabCfg)
+	}
+
+	sessionKey := "cli:" + blockID
+	var onResume func(int, *terminal.ResumeRecord)
+	if resumeEnabled && a.termResume != nil {
+		storeRef := a.termResume
+		onResume = func(paneID int, rec *terminal.ResumeRecord) {
+			_ = storeRef.Save(fmt.Sprintf("%s:%d", sessionKey, paneID), rec)
+		}
+	}
+	term, err := terminal.Start(
+		terminal.Options{
+			Command:        cmd,
+			Dir:            launchDir,
+			Env:            extraEnv,
+			Colors:         colors,
+			SessionID:      sessionKey,
+			DisableOSC7577: !resumeEnabled,
+			OnResumeChange: onResume,
+		},
+		terminal.Options{
+			Command:        tern.BuildPlainShellCommand(tabCfg),
+			Dir:            launchDir,
+			Colors:         colors,
+			SessionID:      sessionKey,
+			DisableOSC7577: !resumeEnabled,
+			OnResumeChange: onResume,
+		},
+	)
+	if err != nil {
+		return tern.AgentTab{}, fmt.Errorf("reopen built-in CLI terminal (%s): %w", sh.Label, err)
+	}
+
+	meta := oldMeta
+	meta.Cwd = launchDir
+	meta.ShellLabel = sh.Label
+	meta.Program = sh.Label
+	meta.Command = strings.Join(cmd, " ")
+	meta.Live = true
+	meta.Exited = nil
+	meta.Shown = true
+	meta.Focused = true
+
+	var persistPtr *persistedCLITab
+	if hasPersist {
+		cp := saved
+		cp.Cwd = launchDir
+		persistPtr = &cp
+	}
+
+	ct.mu.Lock()
+	if ct.closed || ctx.Err() != nil {
+		ct.mu.Unlock()
+		_ = term.Close()
+		if err := ctx.Err(); err != nil {
+			return tern.AgentTab{}, err
+		}
+		return tern.AgentTab{}, domain.ErrConflict
+	}
+	prev := ct.builtin[blockID]
+	ct.builtin[blockID] = &cliPTYTab{
+		terminalSession: terminalSession{term: term},
+		meta:            meta,
+		launchCmd:       cmd,
+		extraEnv:        extraEnv,
+		persist:         persistPtr,
+		createdAt:       oldCreated,
+	}
+	ct.activeID = blockID
+	ct.saveLocked()
+	ct.mu.Unlock()
+
+	if prev != nil {
+		_ = prev.close()
+	}
 	return meta, nil
 }
 
@@ -641,6 +1219,7 @@ func (ct *cliTerminals) focus(blockID string) bool {
 	defer ct.mu.Unlock()
 	if _, ok := ct.builtin[blockID]; ok {
 		ct.activeID = blockID
+		ct.saveLocked()
 		return true
 	}
 	if _, ok := ct.external[blockID]; ok {
@@ -684,6 +1263,17 @@ func (ct *cliTerminals) sendInput(p tern.SendParams) (bool, error) {
 	}
 }
 
+func (a *App) closeCLITab(blockID string) bool {
+	if a == nil || a.cliTerms == nil {
+		return false
+	}
+	closed := a.cliTerms.closeTab(blockID)
+	if a.termResume != nil && isBuiltinCLIBlock(blockID) {
+		_ = a.termResume.DeleteSession("cli:" + blockID)
+	}
+	return closed
+}
+
 func (ct *cliTerminals) closeTab(blockID string) bool {
 	ct.mu.Lock()
 	if s, ok := ct.builtin[blockID]; ok {
@@ -694,6 +1284,7 @@ func (ct *cliTerminals) closeTab(blockID string) bool {
 		if ct.lastSpawnID == blockID {
 			ct.lastSpawnID = ""
 		}
+		ct.saveLocked()
 		ct.mu.Unlock()
 		_ = s.close()
 		return true
@@ -733,7 +1324,7 @@ func (ct *cliTerminals) controlPTY(p CLITerminalPTYParams, action string) (any, 
 	return tab.control(p.Attachment, action, p.TerminalControl)
 }
 
-func (ct *cliTerminals) attachDirectPTY(p CLITerminalPTYParams) (*DirectTerminal, error) {
+func (ct *cliTerminals) attachDirectPTY(p CLITerminalPTYParams, onClose ...func(string)) (*DirectTerminal, error) {
 	ct.mu.Lock()
 	tab := ct.builtin[p.BlockID]
 	ct.mu.Unlock()
@@ -742,6 +1333,11 @@ func (ct *cliTerminals) attachDirectPTY(p CLITerminalPTYParams) (*DirectTerminal
 	}
 	return tab.attachDirect(p.Attachment, p.TerminalControl, func() error {
 		ct.closeTab(p.BlockID)
+		for _, fn := range onClose {
+			if fn != nil {
+				fn(p.BlockID)
+			}
+		}
 		return nil
 	})
 }

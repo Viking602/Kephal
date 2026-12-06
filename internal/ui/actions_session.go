@@ -56,6 +56,7 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	s.composingNew = false
 	s.workbench.mode = ""
 	s.workbench.cliMode = false
+	s.prefs.CLIMode = false
 	s.settings = false
 	s.narrowSidebarDrawerOpen = false
 	s.contextPopOpen = false
@@ -102,10 +103,12 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	s.flushDraft(prevSelected)
 	s.closeSessionSidePanels()
 	s.selected, s.project, s.prefs.Thread = t.ID, t.ProjectID, t.ID
+	s.prefs.Project = t.ProjectID
 	s.sidePanelThreadID = t.ID
 	s.restoreSessionBrowser(t.ID)
 	s.target.Store(t.ID)
 	s.notice = ""
+	s.persistLayout()
 	s.wake()
 	s.refreshPanel()
 }

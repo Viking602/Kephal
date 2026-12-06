@@ -67,17 +67,37 @@ func terminalEnv(opts Options) []string {
 }
 
 // buildPTYEnv strips any inherited OSC7577_TOKEN from base and opts.Env before
-// injecting this PTY pane's fresh per-pane token (Design 8.4 Role 1).
+// injecting this PTY pane's fresh per-pane token (Design 8.4 Role 1), and
+// replaces any base entries overridden by terminalEnv(opts).
 func buildPTYEnv(base []string, opts Options, osc7577Token string) []string {
-	out := make([]string, 0, len(base)+len(opts.Env)+6)
+	overrides := terminalEnv(opts)
+	overrideKeys := make(map[string]struct{}, len(overrides)+1)
+	for _, kv := range overrides {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok || name == "" {
+			continue
+		}
+		if runtime.GOOS == "windows" {
+			name = strings.ToUpper(name)
+		}
+		overrideKeys[name] = struct{}{}
+	}
+	out := make([]string, 0, len(base)+len(overrides)+2)
 	for _, kv := range base {
 		name, _, _ := strings.Cut(kv, "=")
 		if strings.EqualFold(name, OSC7577TokenEnv) {
 			continue
 		}
+		lookup := name
+		if runtime.GOOS == "windows" {
+			lookup = strings.ToUpper(lookup)
+		}
+		if _, replaced := overrideKeys[lookup]; replaced {
+			continue
+		}
 		out = append(out, kv)
 	}
-	out = append(out, terminalEnv(opts)...)
+	out = append(out, overrides...)
 	if osc7577Token != "" {
 		out = append(out, OSC7577TokenEnv+"="+osc7577Token)
 	}

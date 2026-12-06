@@ -380,18 +380,19 @@ func (m *Manager) SaveWorkflow(wf DAGWorkflow) (DAGWorkflow, []WorkflowMeta, err
 	return wf, m.ListWorkflows(), nil
 }
 
-// DeleteWorkflow removes a custom workflow file (or resets a modified built-in workflow back to default).
+// DeleteWorkflow removes a saved workflow from disk and returns the next saved
+// workflow (or an empty workflow when none remain on disk).
 func (m *Manager) DeleteWorkflow(id string) (DAGWorkflow, []WorkflowMeta) {
 	clean := sanitizeWorkflowID(id)
 	if clean != "" && m.workflowsDir() != "" {
 		_ = os.Remove(filepath.Join(m.workflowsDir(), clean+".json"))
 		_ = os.RemoveAll(filepath.Join(m.workflowsDir(), clean))
 	}
-	if wf, ok := BuiltinDAGWorkflow(clean); ok {
-		return wf, m.ListWorkflows()
+	saved := m.ListSavedWorkflows()
+	if len(saved) > 0 {
+		return m.LoadWorkflow(saved[0].ID), saved
 	}
-	wf, _ := BuiltinDAGWorkflow("pr_merge")
-	return wf, m.ListWorkflows()
+	return DAGWorkflow{Nodes: []DAGNode{}, Edges: []DAGEdge{}}, []WorkflowMeta{}
 }
 
 // DeleteNodePlugin removes a custom node plugin (or resets a modified built-in plugin back to default).

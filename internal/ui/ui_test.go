@@ -174,6 +174,7 @@ func demoDesktop() *desktop {
 		},
 	}
 	s.target.Store(s.selected)
+	s.workbench.dagTemplate = "pr_merge"
 
 	view := s.session("thr-1")
 	view.loadedDraft = true

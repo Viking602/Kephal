@@ -43,7 +43,14 @@ func TestDAGStudioRPCsRoundTrip(t *testing.T) {
 		}
 	}
 
-	// 1. Load default studio state (builtin pr_merge + builtin node plugins).
+	// 0. Fresh install with empty TemplateID returns an empty DAG canvas and zero saved workflows.
+	var emptySt DAGStudioState
+	call("dag.studio.get", DAGStudioParams{}, &emptySt)
+	if emptySt.Workflow.ID != "" || len(emptySt.Workflow.Nodes) != 0 || len(emptySt.Workflows) != 0 {
+		t.Fatalf("expected empty fresh-install DAG studio state, got wf=%+v workflows=%d", emptySt.Workflow, len(emptySt.Workflows))
+	}
+
+	// 1. Explicit built-in preset lookup (pr_merge + builtin node plugins) still works on demand.
 	var st DAGStudioState
 	call("dag.studio.get", DAGStudioParams{TemplateID: "pr_merge"}, &st)
 	if st.Workflow.ID != "pr_merge" || len(st.Workflow.Nodes) < 4 || len(st.Nodes) < 5 {
@@ -73,11 +80,12 @@ func TestDAGStudioRPCsRoundTrip(t *testing.T) {
 		t.Fatalf("reloaded workflow mismatch: %+v", reloaded.Workflow)
 	}
 
-	// 3. Delete custom workflow falls back cleanly to pr_merge.
+	// 3. Delete last custom workflow returns clean empty canvas (no demo fallback).
 	var afterDel DAGStudioState
 	call("dag.workflow.delete", DAGDeleteParams{ID: "custom_release"}, &afterDel)
-	if afterDel.Workflow.ID != "pr_merge" {
-		t.Fatalf("expected fallback to pr_merge after deleting custom workflow, got %q", afterDel.Workflow.ID)
+	if afterDel.Workflow.ID != "" || len(afterDel.Workflow.Nodes) != 0 || len(afterDel.Workflows) != 0 {
+		t.Fatalf("expected empty workflow after deleting last custom workflow, got id=%q nodes=%d workflows=%d",
+			afterDel.Workflow.ID, len(afterDel.Workflow.Nodes), len(afterDel.Workflows))
 	}
 
 	// 4. Save and delete custom node plugin.

@@ -129,6 +129,11 @@ type DAGRunCancelParams struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+type DAGRunDeleteParams struct {
+	RunID         string `json:"run_id,omitempty"`
+	ClearFinished bool   `json:"clear_finished,omitempty"`
+}
+
 type DAGTrustSetParams struct {
 	Dir     string `json:"dir"`
 	Trusted *bool  `json:"trusted,omitempty"`
@@ -481,9 +486,25 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 				return nil, err
 			}
 		}
+		savedList := a.tern.ListSavedWorkflows()
+		tplID := strings.TrimSpace(p.TemplateID)
+		if tplID == "" {
+			if len(savedList) == 0 {
+				return DAGStudioState{
+					Workflow:  tern.DAGWorkflow{Nodes: []tern.DAGNode{}, Edges: []tern.DAGEdge{}},
+					Workflows: []tern.WorkflowMeta{},
+					Nodes:     a.tern.ListNodePlugins(),
+				}, nil
+			}
+			return DAGStudioState{
+				Workflow:  a.tern.LoadWorkflow(savedList[0].ID),
+				Workflows: savedList,
+				Nodes:     a.tern.ListNodePlugins(),
+			}, nil
+		}
 		return DAGStudioState{
-			Workflow:  a.tern.LoadWorkflow(p.TemplateID),
-			Workflows: a.tern.ListWorkflows(),
+			Workflow:  a.tern.LoadWorkflow(tplID),
+			Workflows: savedList,
 			Nodes:     a.tern.ListNodePlugins(),
 		}, nil
 
@@ -503,13 +524,13 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 			}
 			return nil, fmt.Errorf("%w: %s", domain.ErrInvalid, strings.Join(msgs, "; "))
 		}
-		saved, list, err := a.tern.SaveWorkflow(wf)
+		saved, _, err := a.tern.SaveWorkflow(wf)
 		if err != nil {
 			return nil, err
 		}
 		return DAGStudioState{
 			Workflow:  saved,
-			Workflows: list,
+			Workflows: a.tern.ListSavedWorkflows(),
 			Nodes:     a.tern.ListNodePlugins(),
 		}, nil
 
@@ -755,6 +776,33 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, err
 		}
 		return a.enrichDAGSnapshot(ctx, snap, nil, false), nil
+
+	case "dag.run.delete":
+		p, err := params[DAGRunDeleteParams](req)
+		if err != nil {
+			return nil, err
+		}
+		if p.ClearFinished {
+			if _, err := a.db.DeleteFinishedDAGRuns(ctx); err != nil {
+				return nil, err
+			}
+		}
+		if rid := strings.TrimSpace(p.RunID); rid != "" {
+			if snap, gerr := a.db.GetDAGRun(ctx, rid); gerr == nil {
+				st := tern.DAGRunExecState(strings.TrimSpace(snap.Run.State))
+				if (st == tern.RunRunning || st == tern.RunWaitingHuman) && a.dag != nil {
+					_, _ = a.dag.CancelRun(ctx, rid, "closed by user")
+				}
+			}
+			if err := a.db.DeleteDAGRun(ctx, rid); err != nil {
+				return nil, err
+			}
+		}
+		runs, err := a.db.ListDAGRuns(ctx, store.DAGRunListFilter{Limit: 20})
+		if err != nil {
+			return nil, err
+		}
+		return DAGRunListResult{Runs: runs}, nil
 
 	case "dag.trust.set":
 		p, err := params[DAGTrustSetParams](req)

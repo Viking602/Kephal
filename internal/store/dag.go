@@ -593,6 +593,54 @@ func (s *Store) CountActiveDAGRuns(ctx context.Context) (int, error) {
 	return count, err
 }
 
+// DeleteDAGRun permanently removes a DAG run and its node state and attempt rows.
+func (s *Store) DeleteDAGRun(ctx context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return domain.ErrInvalid
+	}
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM dag_node_attempts WHERE dag_run_id=?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM dag_node_states WHERE dag_run_id=?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM dag_runs WHERE id=?`, id); err != nil {
+			return err
+		}
+		_, err := event(tx, "DAGRunUpdated", "dag", "", id, 0)
+		return err
+	})
+}
+
+// DeleteFinishedDAGRuns removes all non-active (completed/failed/cancelled/interrupted)
+// DAG runs and their node state and attempt rows.
+func (s *Store) DeleteFinishedDAGRuns(ctx context.Context) (int, error) {
+	var deleted int
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM dag_node_attempts WHERE dag_run_id IN (SELECT id FROM dag_runs WHERE state NOT IN ('running','waiting_human'))`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM dag_node_states WHERE dag_run_id IN (SELECT id FROM dag_runs WHERE state NOT IN ('running','waiting_human'))`); err != nil {
+			return err
+		}
+		res, err := tx.Exec(`DELETE FROM dag_runs WHERE state NOT IN ('running','waiting_human')`)
+		if err != nil {
+			return err
+		}
+		if n, rerr := res.RowsAffected(); rerr == nil {
+			deleted = int(n)
+		}
+		if deleted > 0 {
+			_, err = event(tx, "DAGRunUpdated", "dag", "", "", 0)
+			return err
+		}
+		return nil
+	})
+	return deleted, err
+}
+
 func scanDAGRunRow(row *sql.Row) (DAGRunRecord, error) {
 	var r DAGRunRecord
 	var ended sql.NullInt64
