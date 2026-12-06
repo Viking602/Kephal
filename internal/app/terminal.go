@@ -420,13 +420,7 @@ func (a *App) resolveSessionTerminal(ctx context.Context, p TerminalParams) (*te
 			}
 		}
 	}
-	var onResume func(int, *terminal.ResumeRecord)
-	if resumeEnabled && a.termResume != nil {
-		storeRef := a.termResume
-		onResume = func(paneID int, rec *terminal.ResumeRecord) {
-			_ = storeRef.Save(fmt.Sprintf("%s:%d", sessionKey, paneID), rec)
-		}
-	}
+	onResume := a.terminalResumeSaver(sessionKey, resumeEnabled)
 	opts := terminal.Options{
 		Command:        launchCmd,
 		Dir:            launchDir,
@@ -577,4 +571,17 @@ func (a *App) ApplyPaneProgramStatus(paneSpec string, rec terminal.ProgramStatus
 		return false
 	}
 	return term.ApplyProgramStatus(paneID, rec)
+}
+
+// terminalResumeSaver returns the OnResumeChange callback that persists each
+// pane's OSC 7577 resume record under "<sessionKey>:<pane>", or nil when program
+// resume is off. Session terminals and built-in CLI tabs share it.
+func (a *App) terminalResumeSaver(sessionKey string, enabled bool) func(int, *terminal.ResumeRecord) {
+	if !enabled || a.termResume == nil {
+		return nil
+	}
+	store := a.termResume
+	return func(paneID int, rec *terminal.ResumeRecord) {
+		_ = store.Save(fmt.Sprintf("%s:%d", sessionKey, paneID), rec)
+	}
 }

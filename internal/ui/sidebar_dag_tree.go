@@ -275,7 +275,7 @@ func (s *desktop) sidebarDAGCallerGroup(c *ui.Context, p palette, zh bool, rowTr
 func (s *desktop) renderSidebarDAGSections(c *ui.Context, p palette, zh bool, rowTr ui.ElementTransition, tree sidebarDAGTree) {
 	d := &s.workbench.dag
 	reduceMotion := s.reduceMotion(c)
-	pr3Tr := pr3ElementTransition(p, reduceMotion)
+	motionTr := uiMotionTransition(p, reduceMotion)
 
 	wantOpen := (len(tree.orphans) > 0 || len(tree.history) > 0) && !d.dagSidebarHidden
 	if wantOpen {
@@ -285,7 +285,7 @@ func (s *desktop) renderSidebarDAGSections(c *ui.Context, p palette, zh bool, ro
 	secProg, secVis := d.dagSidebarSectionAnim.eval(
 		c,
 		wantOpen,
-		pr3MotionDur,
+		uiMotionDur,
 		reduceMotion,
 		s.themeWave.active || p.Transition.Duration < 0,
 	)
@@ -336,7 +336,7 @@ func (s *desktop) renderSidebarDAGSections(c *ui.Context, p palette, zh bool, ro
 			hdr := s.sidebarDAGDisclosure(c, p, sidebarDAGOrphansKey, fmt.Sprintf("%s · %d", s.tr("DAG runs"), len(orphans)), open, 0, rowTr, func() {
 				sidebarDAGRunBadge(c, p, "sb-dag-orphans", orphans)
 				hideBtn := ui.ButtonBase(c.Key("sb-cli-dag-hide-btn")).Label(hideTip).
-					Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+					Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
 				hideFg := p.TextSubtle.Alpha(0.75)
 				if hideBtn.Hovered() {
 					hideBtn.Background(p.DangerSurface)
@@ -360,7 +360,7 @@ func (s *desktop) renderSidebarDAGSections(c *ui.Context, p palette, zh bool, ro
 			open := s.sidebarDAGExpanded(sidebarDAGHistoryKey)
 			hdr := s.sidebarDAGDisclosure(c, p, sidebarDAGHistoryKey, fmt.Sprintf("%s · %d", s.tr("DAG history"), len(history)), open, 0, rowTr, func() {
 				clrBtn := ui.ButtonBase(c.Key("sb-cli-dag-clear-fin")).Label(clearFinLbl).
-					Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+					Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
 				clrFg := p.TextSubtle.Alpha(0.75)
 				if clrBtn.Hovered() {
 					clrBtn.Background(p.SidebarRowHover)
@@ -502,7 +502,7 @@ func (s *desktop) sidebarCLITabRow(c *ui.Context, p palette, tb app.TernTab, zh 
 // sidebarDAGRunRow renders one DAG run with its open/close actions and context menu.
 func (s *desktop) sidebarDAGRunRow(c *ui.Context, p palette, zh bool, r store.DAGRunRecord, rowTr ui.ElementTransition, indent float32, finishedCount int, interactive bool) {
 	d := &s.workbench.dag
-	pr3Tr := pr3ElementTransition(p, s.reduceMotion(c))
+	motionTr := uiMotionTransition(p, s.reduceMotion(c))
 	clearFinLbl := "Clear finished runs"
 	hideLbl := "Hide DAG section"
 	if zh {
@@ -536,7 +536,7 @@ func (s *desktop) sidebarDAGRunRow(c *ui.Context, p palette, zh bool, r store.DA
 				dagTip = "查看 DAG 画布"
 			}
 			dagBtn := ui.ButtonBase(c.Key("sb-cli-dag-open-"+r.ID)).Label(dagTip).
-				Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+				Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
 			if dagBtn.Hovered() {
 				dagBtn.Background(p.AccentSurface)
 			}
@@ -557,7 +557,7 @@ func (s *desktop) sidebarDAGRunRow(c *ui.Context, p palette, zh bool, r store.DA
 			clsTip = "关闭并移除"
 		}
 		clsBtn := ui.ButtonBase(c.Key("sb-cli-dag-close-"+r.ID)).Label(clsTip).
-			Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+			Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
 		clsFg := p.TextSubtle.Alpha(0.55)
 		if hov {
 			clsFg = p.TextSubtle

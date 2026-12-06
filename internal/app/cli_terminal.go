@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -100,20 +99,6 @@ func newCLITerminals(paths ...string) *cliTerminals {
 	}
 }
 
-func newClaudeSessionUUID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		now := uint64(time.Now().UnixNano())
-		for i := range 8 {
-			b[i] = byte(now >> (i * 8))
-			b[8+i] = byte((now ^ 0x9e3779b97f4a7c15) >> (i * 8))
-		}
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-}
-
 func hasClaudeSessionFlag(args []string) bool {
 	for _, a := range args {
 		switch {
@@ -126,14 +111,10 @@ func hasClaudeSessionFlag(args []string) bool {
 	return false
 }
 
-func applyCLILaunchModel(spec *tern.AgentLaunchSpec, agentKind, model string) {
+func applyCLILaunchModel(spec *tern.AgentLaunchSpec, model string) {
 	model = strings.TrimSpace(model)
+	// spec is nil for non-agent tabs (see buildCLIAgentLaunchSpec).
 	if spec == nil || model == "" {
-		return
-	}
-	switch strings.ToLower(strings.TrimSpace(agentKind)) {
-	case "claude", "codex", "pi", "agy", "dim":
-	default:
 		return
 	}
 	out := make([]string, 0, len(spec.ExtraArgs)+2)
@@ -276,6 +257,43 @@ func (ct *cliTerminals) saveLocked() {
 
 func isBuiltinCLIBlock(id string) bool  { return strings.HasPrefix(id, cliBuiltinPrefix) }
 func isExternalCLIBlock(id string) bool { return strings.HasPrefix(id, cliExternalPrefix) }
+
+// cliTabShellConfig applies a tab's shell override to the CLI terminal config.
+func cliTabShellConfig(cfg domain.CLITerminalConfig, shellOverride string) domain.CLITerminalConfig {
+	cfg = domain.NormalizeCLITerminalConfig(cfg)
+	if strings.TrimSpace(shellOverride) != "" {
+		cfg.Shell = shellOverride
+		cfg = domain.NormalizeCLITerminalConfig(cfg)
+	}
+	return cfg
+}
+
+// startBuiltinCLITerminal starts a built-in CLI tab's PTY session: the agent pane
+// plus the plain-shell split pane, persisting resume records under "cli:<blockID>"
+// exactly like session terminals do (see resolveSessionTerminal).
+func (a *App) startBuiltinCLITerminal(blockID string, cmd []string, dir string, env []string, colors terminal.DefaultColors, tabCfg domain.CLITerminalConfig, resumeEnabled bool) (*terminal.Session, error) {
+	sessionKey := "cli:" + blockID
+	onResume := a.terminalResumeSaver(sessionKey, resumeEnabled)
+	return terminal.Start(
+		terminal.Options{
+			Command:        cmd,
+			Dir:            dir,
+			Env:            env,
+			Colors:         colors,
+			SessionID:      sessionKey,
+			DisableOSC7577: !resumeEnabled,
+			OnResumeChange: onResume,
+		},
+		terminal.Options{
+			Command:        tern.BuildPlainShellCommand(tabCfg),
+			Dir:            dir,
+			Colors:         colors,
+			SessionID:      sessionKey,
+			DisableOSC7577: !resumeEnabled,
+			OnResumeChange: onResume,
+		},
+	)
+}
 
 func cliCustomPathCacheKey(cfg domain.CLITerminalConfig) string {
 	return cfg.TernPath + "\x00" + cfg.CustomHostPath + "\x00" + cfg.CustomShellPath
@@ -625,7 +643,7 @@ func (a *App) spawnCLITab(ctx context.Context, p tern.SpawnParams) (tern.AgentTa
 	if len(p.Command) == 0 && p.Launch == nil {
 		var launchEnv []string
 		p.Launch, launchEnv = a.buildCLIAgentLaunchSpec(p.AgentKind, p.Cwd)
-		applyCLILaunchModel(p.Launch, p.AgentKind, p.Model)
+		applyCLILaunchModel(p.Launch, p.Model)
 		extraProcessEnv = append(extraProcessEnv, launchEnv...)
 	}
 
@@ -677,40 +695,15 @@ func (a *App) spawnBuiltinCLITab(ctx context.Context, p tern.SpawnParams, cfg do
 	cmd := p.Command
 	if len(cmd) == 0 {
 		if agentKind == "claude" && p.Launch != nil && !hasClaudeSessionFlag(p.Launch.ExtraArgs) {
-			claudeSessionID = newClaudeSessionUUID()
-			p.Launch.ExtraArgs = append(p.Launch.ExtraArgs, "--session-id", claudeSessionID)
+			if id, err := agent.NewUUIDv4(); err == nil {
+				claudeSessionID = id
+				p.Launch.ExtraArgs = append(p.Launch.ExtraArgs, "--session-id", claudeSessionID)
+			}
 		}
 		cmd = tern.BuildAgentCommandWithSpec(p.AgentKind, p.TaskFile, p.InitialPrompt, cfg, p.Launch)
 	}
 	sh := tern.ResolveShell(cfg)
-	sessionKey := "cli:" + blockID
-	resumeEnabled := cfg.ProgramResumeEnabled()
-	var onResume func(int, *terminal.ResumeRecord)
-	if resumeEnabled && a.termResume != nil {
-		storeRef := a.termResume
-		onResume = func(paneID int, rec *terminal.ResumeRecord) {
-			_ = storeRef.Save(fmt.Sprintf("%s:%d", sessionKey, paneID), rec)
-		}
-	}
-	term, err := terminal.Start(
-		terminal.Options{
-			Command:        cmd,
-			Dir:            p.Cwd,
-			Env:            extraEnv,
-			Colors:         p.Colors,
-			SessionID:      sessionKey,
-			DisableOSC7577: !resumeEnabled,
-			OnResumeChange: onResume,
-		},
-		terminal.Options{
-			Command:        tern.BuildPlainShellCommand(cfg),
-			Dir:            p.Cwd,
-			Colors:         p.Colors,
-			SessionID:      sessionKey,
-			DisableOSC7577: !resumeEnabled,
-			OnResumeChange: onResume,
-		},
-	)
+	term, err := a.startBuiltinCLITerminal(blockID, cmd, p.Cwd, extraEnv, p.Colors, cfg, cfg.ProgramResumeEnabled())
 	if err != nil {
 		ct.mu.Lock()
 		ct.starting--
@@ -783,11 +776,7 @@ func (a *App) spawnBuiltinCLITab(ctx context.Context, p tern.SpawnParams, cfg do
 }
 
 func (a *App) buildRestoredCLITabCommand(saved persistedCLITab, cfg domain.CLITerminalConfig) (cmd []string, launchDir string, extraEnv []string, sh tern.ResolvedShell) {
-	tabCfg := domain.NormalizeCLITerminalConfig(cfg)
-	if strings.TrimSpace(saved.ShellOverride) != "" {
-		tabCfg.Shell = saved.ShellOverride
-		tabCfg = domain.NormalizeCLITerminalConfig(tabCfg)
-	}
+	tabCfg := cliTabShellConfig(cfg, saved.ShellOverride)
 	sh = tern.ResolveShell(tabCfg)
 	plainShell := tern.BuildPlainShellCommand(tabCfg)
 
@@ -803,7 +792,7 @@ func (a *App) buildRestoredCLITabCommand(saved persistedCLITab, cfg domain.CLITe
 	}
 
 	launchSpec, launchEnv := a.buildCLIAgentLaunchSpec(saved.AgentKind, launchDir)
-	applyCLILaunchModel(launchSpec, saved.AgentKind, saved.Model)
+	applyCLILaunchModel(launchSpec, saved.Model)
 	extraEnv = launchEnv
 
 	sessionKey := "cli:" + saved.BlockID
@@ -880,36 +869,8 @@ func (a *App) restoreCLITerminals(ctx context.Context) {
 			saved.AgentKind = "shell"
 		}
 		cmd, launchDir, extraEnv, sh := a.buildRestoredCLITabCommand(saved, cfg)
-		tabCfg := cfg
-		if strings.TrimSpace(saved.ShellOverride) != "" {
-			tabCfg.Shell = saved.ShellOverride
-			tabCfg = domain.NormalizeCLITerminalConfig(tabCfg)
-		}
-		sessionKey := "cli:" + blockID
-		var onResume func(int, *terminal.ResumeRecord)
-		if a.termResume != nil {
-			storeRef := a.termResume
-			onResume = func(paneID int, rec *terminal.ResumeRecord) {
-				_ = storeRef.Save(fmt.Sprintf("%s:%d", sessionKey, paneID), rec)
-			}
-		}
-		term, serr := terminal.Start(
-			terminal.Options{
-				Command:        cmd,
-				Dir:            launchDir,
-				Env:            extraEnv,
-				SessionID:      sessionKey,
-				DisableOSC7577: false,
-				OnResumeChange: onResume,
-			},
-			terminal.Options{
-				Command:        tern.BuildPlainShellCommand(tabCfg),
-				Dir:            launchDir,
-				SessionID:      sessionKey,
-				DisableOSC7577: false,
-				OnResumeChange: onResume,
-			},
-		)
+		// Restore only runs with program resume enabled (checked above).
+		term, serr := a.startBuiltinCLITerminal(blockID, cmd, launchDir, extraEnv, terminal.DefaultColors{}, cliTabShellConfig(cfg, saved.ShellOverride), true)
 		if serr != nil {
 			slog.Warn("restore built-in CLI terminal failed", "block_id", blockID, "agent", saved.AgentKind, "error", serr)
 			continue
@@ -1020,39 +981,8 @@ func (a *App) reopenBuiltinCLITab(ctx context.Context, blockID string, colors te
 		extraEnv = oldEnv
 		sh = tern.ResolveShell(cfg)
 	}
-	tabCfg := cfg
-	if hasPersist && strings.TrimSpace(saved.ShellOverride) != "" {
-		tabCfg.Shell = saved.ShellOverride
-		tabCfg = domain.NormalizeCLITerminalConfig(tabCfg)
-	}
-
-	sessionKey := "cli:" + blockID
-	var onResume func(int, *terminal.ResumeRecord)
-	if resumeEnabled && a.termResume != nil {
-		storeRef := a.termResume
-		onResume = func(paneID int, rec *terminal.ResumeRecord) {
-			_ = storeRef.Save(fmt.Sprintf("%s:%d", sessionKey, paneID), rec)
-		}
-	}
-	term, err := terminal.Start(
-		terminal.Options{
-			Command:        cmd,
-			Dir:            launchDir,
-			Env:            extraEnv,
-			Colors:         colors,
-			SessionID:      sessionKey,
-			DisableOSC7577: !resumeEnabled,
-			OnResumeChange: onResume,
-		},
-		terminal.Options{
-			Command:        tern.BuildPlainShellCommand(tabCfg),
-			Dir:            launchDir,
-			Colors:         colors,
-			SessionID:      sessionKey,
-			DisableOSC7577: !resumeEnabled,
-			OnResumeChange: onResume,
-		},
-	)
+	// saved is the zero value without persisted metadata: no shell override.
+	term, err := a.startBuiltinCLITerminal(blockID, cmd, launchDir, extraEnv, colors, cliTabShellConfig(cfg, saved.ShellOverride), resumeEnabled)
 	if err != nil {
 		return tern.AgentTab{}, fmt.Errorf("reopen built-in CLI terminal (%s): %w", sh.Label, err)
 	}

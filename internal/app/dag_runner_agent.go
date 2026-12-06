@@ -149,10 +149,7 @@ func (r *dagAgentRunner) Run(ctx context.Context, attempt nodeAttemptSpec) ([]st
 	if a == nil || a.db == nil {
 		return nil, "", nil, fmt.Errorf("app store unavailable for agent node %q", attempt.Node.ID)
 	}
-	runtimeID := strings.ToLower(strings.TrimSpace(attempt.Node.Runner))
-	if runtimeID == "" {
-		runtimeID = "claude"
-	}
+	runtimeID := dagNodeRuntime(attempt.Node)
 	if _, exists := a.adapters[runtimeID]; !exists {
 		return nil, "", nil, fmt.Errorf("agent runtime %q is not registered", runtimeID)
 	}

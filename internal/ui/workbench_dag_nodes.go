@@ -9,7 +9,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
@@ -362,7 +361,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 	ns := &d.ns
 	zh := s.isZH()
 	reduceMotion := s.reduceMotion(c)
-	pr3Tr := pr3ElementTransition(p, reduceMotion)
+	motionTr := uiMotionTransition(p, reduceMotion)
 
 	// Ensure a plugin is loaded into the form when plugins exist.
 	if len(d.plugins) > 0 {
@@ -457,7 +456,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 						vis := resolveDAGKindVisual(np.Category, p)
 						delClicked := false
 						item := ui.ButtonBase(c.Key("ns-item-" + np.ID)).Label(np.Name).
-							FillWidth().Padding(8, 9).Gap(5).Radius(9).Column().AlignItems(ui.Start).Cursor(ui.CursorPointer).Transition(pr3Tr)
+							FillWidth().Padding(8, 9).Gap(5).Radius(9).Column().AlignItems(ui.Start).Cursor(ui.CursorPointer).Transition(motionTr)
 						if active {
 							item.Background(p.SurfaceRaised).Border(1, p.Accent.Alpha(0.55))
 						} else if item.Hovered() {
@@ -484,7 +483,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 									delTip = "删除节点插件"
 								}
 								delRowBtn := ui.ButtonBase(c.Key("ns-item-del-" + np.ID)).Label(delTip).
-									Size(18, 18).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+									Size(18, 18).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
 								delFg := p.TextSubtle.Alpha(0.50)
 								if itemHov || active {
 									delFg = p.TextSubtle
@@ -525,7 +524,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 		emptyProg, emptyVis := ns.emptyAnim.eval(
 			c,
 			len(d.plugins) == 0,
-			pr3MotionDur,
+			uiMotionDur,
 			reduceMotion,
 			s.themeWave.active || p.Transition.Duration < 0,
 		)
@@ -575,7 +574,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 								}
 								btn := ui.ButtonBase(c.Key("ns-empty-quick-"+item.id)).Label(lbl).
 									Height(26).Padding(0, 10).Radius(7).Center().
-									Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(pr3Tr)
+									Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(motionTr)
 								if btn.Hovered() {
 									btn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.45))
 								}
@@ -987,7 +986,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 			}).OnClick(s.saveCurrentNodePlugin)
 
 			delBtn := ui.ButtonBase(c.Key("ns-del-btn")).Label("Delete").Size(26, 26).Radius(7).Center().Shrink(0).
-				Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.3)).Cursor(ui.CursorPointer).Transition(pr3Tr)
+				Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.3)).Cursor(ui.CursorPointer).Transition(motionTr)
 			if delBtn.Hovered() {
 				delBtn.Background(p.Danger.Alpha(0.24))
 			}
@@ -1020,26 +1019,12 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 			modeBox := ui.Row(c.Key("ns-code-mode-track")).Role(ui.RoleTabList).FocusGroup(ui.Horizontal).
 				Height(segH+4).Padding(2, padX).Gap(segGap).Radius(radiusPill).AlignItems(ui.Center).Shrink(0).
 				Background(bg).Border(1, border)
-			var thumbPos float32
-			if reduceMotion || bypassAnim {
-				thumbPos = modeBox.Jump("ns-code-mode-pos", targetPos)
-			} else {
-				thumbPos = clampF32(modeBox.AnimateTo("ns-code-mode-pos", targetPos, ui.Animation{
-					Duration: pr3MotionDur,
-					Ease:     motion.SoftEase,
-				}), 0, 1)
-			}
-			modeBox.Draw(func(pt *ui.Painter, r ui.Rect) {
-				mid := 4 * thumbPos * (1 - thumbPos)
-				stretchW := segW * 0.12 * mid
-				h := segH - segH*0.05*mid
-				x := r.X + padX + thumbPos*(segW+segGap) - stretchW*0.5
-				y := r.Y + (r.H-h)*0.5
-				paintLiquidActivePill(pt, ui.Rect{X: x, Y: y, W: segW + stretchW, H: h}, h*0.5, p, 1)
-			})
+			animateLiquidSegmentThumb(modeBox, p, "ns-code-mode-pos", targetPos,
+				liquidSegmentGeom{SegW: segW, SegH: segH, Gap: segGap, PadX: padX, Stretch: 0.12, Squeeze: 0.05},
+				reduceMotion || bypassAnim, nil)
 			modeBox.Children(func() {
 				sb := ui.ButtonBase(c.Key("ns-tab-script")).Role(ui.RoleTab).Label(scLbl).AccessSelected(!ns.jsonMode).
-					Width(segW).Height(segH).Radius(radiusPill).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+					Width(segW).Height(segH).Radius(radiusPill).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
 				sbFg := p.TextMuted
 				sbFw := 520
 				if !ns.jsonMode {
@@ -1067,7 +1052,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 					})
 
 				jb := ui.ButtonBase(c.Key("ns-tab-json")).Role(ui.RoleTab).Label(jsLbl).AccessSelected(ns.jsonMode).
-					Width(segW).Height(segH).Radius(radiusPill).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+					Width(segW).Height(segH).Radius(radiusPill).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
 				jbFg := p.TextMuted
 				jbFw := 520
 				if ns.jsonMode {
@@ -1098,7 +1083,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 			if ns.jsonMode {
 				codeModeKey, codeModeOrder = "json", 1
 			}
-			codeProg, codeDir, _ := ns.codeModeAnim.eval(c, codeModeKey, codeModeOrder, pr3MotionDur, reduceMotion, bypassAnim)
+			codeProg, codeDir, _ := ns.codeModeAnim.eval(c, codeModeKey, codeModeOrder, uiMotionDur, reduceMotion, bypassAnim)
 
 			ui.Row(c).FillWidth().Height(42).Padding(0, 12).Gap(6).AlignItems(ui.Center).Shrink(0).
 				Background(p.Surface.Alpha(0.55)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
@@ -1185,7 +1170,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 			c,
 			fmt.Sprintf("ns-compact:%d", ns.compactTab),
 			ns.compactTab,
-			pr3MotionDur,
+			uiMotionDur,
 			reduceMotion,
 			bypassAnim,
 		)
@@ -1209,23 +1194,9 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 				track := ui.Row(c.Key("ns-compact-tabs")).Role(ui.RoleTabList).FocusGroup(ui.Horizontal).
 					Height(segH+5).Padding(2.5, padX).Gap(segGap).Radius(radiusPill).AlignItems(ui.Center).Shrink(0).
 					Background(bg).Border(1, border)
-				var thumbPos float32
-				if reduceMotion || bypassAnim {
-					thumbPos = track.Jump("ns-compact-pos", targetPos)
-				} else {
-					thumbPos = clampF32(track.AnimateTo("ns-compact-pos", targetPos, ui.Animation{
-						Duration: pr3MotionDur,
-						Ease:     motion.SoftEase,
-					}), 0, 1)
-				}
-				track.Draw(func(pt *ui.Painter, r ui.Rect) {
-					mid := 4 * thumbPos * (1 - thumbPos)
-					stretchW := segW * 0.12 * mid
-					h := segH - segH*0.05*mid
-					x := r.X + padX + thumbPos*(segW+segGap) - stretchW*0.5
-					y := r.Y + (r.H-h)*0.5
-					paintLiquidActivePill(pt, ui.Rect{X: x, Y: y, W: segW + stretchW, H: h}, h*0.5, p, 1)
-				})
+				animateLiquidSegmentThumb(track, p, "ns-compact-pos", targetPos,
+					liquidSegmentGeom{SegW: segW, SegH: segH, Gap: segGap, PadX: padX, Stretch: 0.12, Squeeze: 0.05},
+					reduceMotion || bypassAnim, nil)
 				track.Children(func() {
 					tabs := []struct {
 						idx   int
@@ -1243,7 +1214,7 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 						opt := tb
 						active := ns.compactTab == opt.idx
 						btn := ui.ButtonBase(c.Key("ns-compact-tab-"+opt.key)).Role(ui.RoleTab).Label(opt.label).AccessSelected(active).
-							Width(segW).Height(segH).Radius(radiusPill).Center().Cursor(ui.CursorPointer).Transition(pr3Tr)
+							Width(segW).Height(segH).Radius(radiusPill).Center().Cursor(ui.CursorPointer).Transition(motionTr)
 						fg := p.TextMuted
 						fw := 520
 						if active {

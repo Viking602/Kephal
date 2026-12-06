@@ -5,6 +5,9 @@ import (
 	"os"
 	"runtime"
 	"strings"
+
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 )
 
 // Size is the character grid and, when known, its device-pixel cell size.
@@ -68,36 +71,16 @@ func terminalEnv(opts Options) []string {
 
 // buildPTYEnv strips any inherited OSC7577_TOKEN from base and opts.Env before
 // injecting this PTY pane's fresh per-pane token (Design 8.4 Role 1), and
-// replaces any base entries overridden by terminalEnv(opts).
+// replaces any base entries overridden by terminalEnv(opts) through the same
+// runtime.BuildEnv merge every other child process uses.
 func buildPTYEnv(base []string, opts Options, osc7577Token string) []string {
 	overrides := terminalEnv(opts)
-	overrideKeys := make(map[string]struct{}, len(overrides)+1)
+	extra := make([]domain.EnvVar, 0, len(overrides))
 	for _, kv := range overrides {
-		name, _, ok := strings.Cut(kv, "=")
-		if !ok || name == "" {
-			continue
-		}
-		if runtime.GOOS == "windows" {
-			name = strings.ToUpper(name)
-		}
-		overrideKeys[name] = struct{}{}
+		name, value, _ := strings.Cut(kv, "=")
+		extra = append(extra, domain.EnvVar{Key: name, Value: value})
 	}
-	out := make([]string, 0, len(base)+len(overrides)+2)
-	for _, kv := range base {
-		name, _, _ := strings.Cut(kv, "=")
-		if strings.EqualFold(name, OSC7577TokenEnv) {
-			continue
-		}
-		lookup := name
-		if runtime.GOOS == "windows" {
-			lookup = strings.ToUpper(lookup)
-		}
-		if _, replaced := overrideKeys[lookup]; replaced {
-			continue
-		}
-		out = append(out, kv)
-	}
-	out = append(out, overrides...)
+	out := agent.BuildEnv(base, nil, extra)
 	if osc7577Token != "" {
 		out = append(out, OSC7577TokenEnv+"="+osc7577Token)
 	}

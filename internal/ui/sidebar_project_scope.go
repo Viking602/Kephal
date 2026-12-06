@@ -43,18 +43,6 @@ func (s *desktop) sidebarProjectScopeRow(c *ui.Context, p palette) {
 	})
 }
 
-// pathWithin reports whether path equals root or lies beneath it.
-func pathWithin(path, root string) bool {
-	if path == "" || root == "" {
-		return false
-	}
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
-}
-
 // projectIDForPath maps a working directory to the project whose Path (or Git root)
 // contains it, preferring the deepest match. Terminal tabs carry only a cwd, so this
 // is how they take part in the sidebar project filter.
@@ -72,7 +60,7 @@ func (s *desktop) projectIDForPath(dir string) string {
 				continue
 			}
 			root = filepath.Clean(root)
-			if pathWithin(dir, root) && len(root) > bestLen {
+			if (dir == root || isPathUnderDir(dir, root)) && len(root) > bestLen {
 				bestID, bestLen = pr.ID, len(root)
 			}
 		}

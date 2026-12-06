@@ -417,7 +417,7 @@ func (s *desktop) mergePluginBadges(pluginID string, next []domain.PluginBadge) 
 
 func (s *desktop) toggleHookEnabled(item domain.HookItem, on bool) {
 	next := s.ext.state.Settings.Clone()
-	if domain.IsAutoDiscoveredHookOrigin(item.Config.Origin) {
+	if domain.IsAutoDiscoveredOrigin(item.Config.Origin) {
 		ov := next.SharedHookOverrides[item.Key]
 		ov.Disabled = !on
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -442,7 +442,7 @@ func (s *desktop) setHookRuntimes(item domain.HookItem, updatedMask []string) {
 		return
 	}
 	next := s.ext.state.Settings.Clone()
-	if domain.IsAutoDiscoveredHookOrigin(item.Config.Origin) {
+	if domain.IsAutoDiscoveredOrigin(item.Config.Origin) {
 		ov := next.SharedHookOverrides[item.Key]
 		ov.Runtimes = updatedMask
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -531,8 +531,6 @@ func (s *desktop) setHostLiveItem(kind, key string, on bool) {
 	s.saveExtensionSettings(next, "")
 }
 
-// hostStateTransition animates Host Import state chips (200 ms).
-var hostStateTransition = ui.ElementTransition{Duration: 200 * time.Millisecond, Ease: ui.CubicBezier(0.32, 0.72, 0, 1), Colors: true}
 
 // hostItemControls renders a Host Import row's state (live / imported copy /
 // not loaded, with the reason), its live-follow switch and the Import button.
@@ -549,12 +547,12 @@ func (s *desktop) hostItemControls(c *ui.Context, p palette, kind, key string, s
 				label, bg, fg, icon = s.tr("Imported"), p.SuccessSurface, p.Success, kubai.Check()
 			}
 			ui.Row(c.Key("ext-host-state-"+key)).Padding(4, 10).Gap(4).Radius(999).Background(bg).Border(1, fg.Alpha(0.25)).
-				Transition(hostStateTransition).Children(func() {
+				Transition(uiMotionTransition(p, s.reduceMotion(c))).Children(func() {
 				ui.Icon(c, icon).FontSize(11).TextColor(fg)
 				ui.Text(c, label).FontSize(11).FontWeight(560).TextColor(fg).SingleLine()
 			})
 			if note != "" {
-				ui.Text(c.Key("ext-host-note-"+key), s.tr(note)).FontSize(10.5).TextColor(p.TextSubtle).MaxLines(2).Transition(hostStateTransition)
+				ui.Text(c.Key("ext-host-note-"+key), s.tr(note)).FontSize(10.5).TextColor(p.TextSubtle).MaxLines(2).Transition(uiMotionTransition(p, s.reduceMotion(c)))
 			}
 		})
 		if !imported && (state == domain.HostStateLive || note == "Switched off") {
@@ -1351,14 +1349,14 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 						})
 					}
 					s.extensionOriginBadge(c, p, hk.Origin)
-					if !domain.IsAutoDiscoveredHookOrigin(hk.Origin) && hk.ProjectPath != "" {
+					if !domain.IsAutoDiscoveredOrigin(hk.Origin) && hk.ProjectPath != "" {
 						ui.Row(c).Padding(1.5, 6).Radius(5).Background(settingsGlassTint(p, 0.42, 0.32)).Border(1, p.BorderSubtle).Children(func() {
 							ui.Text(c, s.hookScopeLabel(hk.ProjectPath)).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 						})
 					}
 				})
 				ui.Text(c, hk.Command).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-				if hk.SourcePath != "" && domain.IsAutoDiscoveredHookOrigin(hk.Origin) {
+				if hk.SourcePath != "" && domain.IsAutoDiscoveredOrigin(hk.Origin) {
 					ui.Text(c, hk.SourcePath).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
 				}
 				if hasTest {
@@ -1402,7 +1400,7 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 					s.testHookItem(hk)
 				})
 
-				if !domain.IsAutoDiscoveredHookOrigin(hk.Origin) {
+				if !domain.IsAutoDiscoveredOrigin(hk.Origin) {
 					editBtn := ui.ButtonBase(c.Key("ext-hk-edit-"+item.Key)).Label(s.tr("Edit")).
 						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 					if editBtn.Hovered() {

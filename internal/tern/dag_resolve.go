@@ -149,7 +149,7 @@ func ResolveWorkflow(wf DAGWorkflow, plugins []NodePlugin) (ResolvedWorkflow, er
 		}
 
 		instRunner := strings.ToLower(strings.TrimSpace(node.Runner))
-		instCat := runnerCategory(instRunner, node.Kind)
+		instCat := RunnerCategory(instRunner, node.Kind)
 		pluginKind := strings.ToLower(strings.TrimSpace(plugin.Runner.Kind))
 
 		if hasPlugin && instRunner != "" && pluginKind != "" && instCat != "" && instCat != pluginKind {
@@ -163,7 +163,7 @@ func ResolveWorkflow(wf DAGWorkflow, plugins []NodePlugin) (ResolvedWorkflow, er
 		}
 		effKind := pluginKind
 		if effKind == "" {
-			effKind = runnerCategory(effRunner, node.Kind)
+			effKind = RunnerCategory(effRunner, node.Kind)
 		}
 		if effRunner == "" {
 			switch effKind {
@@ -300,7 +300,9 @@ func ResolveWorkflow(wf DAGWorkflow, plugins []NodePlugin) (ResolvedWorkflow, er
 	return out, nil
 }
 
-func runnerCategory(runner, kind string) string {
+// RunnerCategory classifies a node's runner (or, when empty, its kind) as
+// "agent", "exec", "jev" or "human"; "" when unknown.
+func RunnerCategory(runner, kind string) string {
 	switch strings.ToLower(strings.TrimSpace(runner)) {
 	case "claude", "codex", "agy", "pi", "dim":
 		return "agent"
