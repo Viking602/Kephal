@@ -90,6 +90,7 @@ type SpawnParams struct {
 	Colors        terminal.DefaultColors `json:"-"` // built-in emulator only
 	Name          string                 `json:"name"`
 	AgentKind     string                 `json:"agent_kind"`
+	Model         string                 `json:"model,omitempty"`
 	Cwd           string                 `json:"cwd"`
 	InitialPrompt string                 `json:"initial_prompt,omitempty"`
 	TaskFile      string                 `json:"task_file,omitempty"`
@@ -764,7 +765,7 @@ func (m *Manager) Status(ctx context.Context) (Status, error) {
 
 	portalBase := m.PortalBlockURL("")
 	dagURL := m.DAGURL()
-	workflows := m.ListWorkflows()
+	workflows := m.ListSavedWorkflows()
 	m.mu.Lock()
 	webURL := m.webGPUURL
 	webDiag := m.webDiag

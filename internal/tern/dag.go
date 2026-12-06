@@ -283,7 +283,6 @@ func BlankDAGWorkflow(id, name string) DAGWorkflow {
 		Nodes: []DAGNode{
 			{
 				ID:       "n1",
-				PluginID: "supervisor-trigger",
 				X:        140,
 				Y:        190,
 				Title:    "开始触发",
@@ -380,27 +379,28 @@ func (m *Manager) SaveWorkflow(wf DAGWorkflow) (DAGWorkflow, []WorkflowMeta, err
 	return wf, m.ListWorkflows(), nil
 }
 
-// DeleteWorkflow removes a custom workflow file (or resets a modified built-in workflow back to default).
+// DeleteWorkflow removes a saved workflow from disk and returns the next saved
+// workflow (or an empty workflow when none remain on disk).
 func (m *Manager) DeleteWorkflow(id string) (DAGWorkflow, []WorkflowMeta) {
 	clean := sanitizeWorkflowID(id)
 	if clean != "" && m.workflowsDir() != "" {
 		_ = os.Remove(filepath.Join(m.workflowsDir(), clean+".json"))
 		_ = os.RemoveAll(filepath.Join(m.workflowsDir(), clean))
 	}
-	if wf, ok := BuiltinDAGWorkflow(clean); ok {
-		return wf, m.ListWorkflows()
+	saved := m.ListSavedWorkflows()
+	if len(saved) > 0 {
+		return m.LoadWorkflow(saved[0].ID), saved
 	}
-	wf, _ := BuiltinDAGWorkflow("pr_merge")
-	return wf, m.ListWorkflows()
+	return DAGWorkflow{Nodes: []DAGNode{}, Edges: []DAGEdge{}}, []WorkflowMeta{}
 }
 
-// DeleteNodePlugin removes a custom node plugin (or resets a modified built-in plugin back to default).
+// DeleteNodePlugin removes a saved node plugin from disk and returns the remaining saved plugins.
 func (m *Manager) DeleteNodePlugin(id string) []NodePlugin {
 	clean := sanitizeWorkflowID(id)
 	if clean != "" && m.nodesDir() != "" {
 		_ = os.RemoveAll(filepath.Join(m.nodesDir(), clean))
 	}
-	return m.ListNodePlugins()
+	return m.ListSavedNodePlugins()
 }
 
 // LaunchDAGNode executes a single DAG node or plugin prototype inside a CLI terminal tab.

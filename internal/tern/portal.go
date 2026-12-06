@@ -453,6 +453,73 @@ func sanitizeWorkflowID(id string) string {
 	return b.String()
 }
 
+// ListSavedWorkflows returns only human-authored workflows saved on disk under `<dataDir>/workflows/`.
+// On a fresh install with no saved workflows, it returns an empty slice.
+func (m *Manager) ListSavedWorkflows() []WorkflowMeta {
+	dir := m.workflowsDir()
+	if dir == "" {
+		return []WorkflowMeta{}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return []WorkflowMeta{}
+	}
+	var saved []WorkflowMeta
+	idxByID := make(map[string]int)
+	addEntry := func(id, name string) {
+		if name == "" {
+			name = id
+		}
+		if idx, exists := idxByID[id]; exists {
+			saved[idx].Name = name
+			return
+		}
+		idxByID[id] = len(saved)
+		saved = append(saved, WorkflowMeta{ID: id, Name: name, Builtin: false})
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		id := sanitizeWorkflowID(strings.TrimSuffix(ent.Name(), ".json"))
+		if id == "" {
+			continue
+		}
+		raw, rerr := os.ReadFile(filepath.Join(dir, ent.Name()))
+		if rerr != nil {
+			continue
+		}
+		var doc struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(raw, &doc)
+		addEntry(id, strings.TrimSpace(doc.Name))
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		id := sanitizeWorkflowID(ent.Name())
+		if id == "" {
+			continue
+		}
+		raw, rerr := os.ReadFile(filepath.Join(dir, ent.Name(), "flow.json"))
+		if rerr != nil {
+			continue
+		}
+		var doc struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(raw, &doc)
+		addEntry(id, strings.TrimSpace(doc.Name))
+	}
+	sort.Slice(saved, func(i, j int) bool { return saved[i].Name < saved[j].Name })
+	if saved == nil {
+		return []WorkflowMeta{}
+	}
+	return saved
+}
+
 // ListWorkflows returns built-in starter workflows plus any human-authored workflows saved on disk.
 func (m *Manager) ListWorkflows() []WorkflowMeta {
 	builtins := []WorkflowMeta{

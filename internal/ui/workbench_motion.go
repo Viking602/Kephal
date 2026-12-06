@@ -9,12 +9,123 @@ import (
 )
 
 const (
+	pr3MotionDur        = 200 * time.Millisecond
 	wbStageRevealDur    = 190 * time.Millisecond
 	wbSidebarRevealDur  = 180 * time.Millisecond
-	cliSubViewRevealDur = 170 * time.Millisecond
-	cliAgentPopDur      = 175 * time.Millisecond
+	cliSubViewRevealDur = 200 * time.Millisecond
+	cliAgentPopDur      = 200 * time.Millisecond
 	cliComposeStagDur   = 240 * time.Millisecond
 )
+
+func pr3ElementTransition(p palette, reduceMotion bool) ui.ElementTransition {
+	if reduceMotion || p.Transition.Duration < 0 {
+		return ui.ElementTransition{Duration: -1}
+	}
+	return ui.ElementTransition{
+		Duration: pr3MotionDur,
+		Ease:     motion.SoftEase,
+	}
+}
+
+// presenceAnim drives deterministic 0<->1 cubic ease-out mount/unmount transitions
+// without 0-frame pops, settling strictly to 0 FPS once complete or under ReduceMotion.
+type presenceAnim struct {
+	initialized bool
+	wantOpen    bool
+	from        float32
+	to          float32
+	current     float32
+	startedAt   time.Time
+	active      bool
+}
+
+func (a *presenceAnim) eval(c *ui.Context, wantOpen bool, dur time.Duration, reduceMotion, bypass bool) (prog float32, visible bool) {
+	target := float32(0)
+	if wantOpen {
+		target = 1
+	}
+	if reduceMotion || bypass || dur <= 0 {
+		a.initialized = true
+		a.wantOpen = wantOpen
+		a.from = target
+		a.to = target
+		a.current = target
+		a.active = false
+		return target, wantOpen
+	}
+	now := c.Now()
+	if !a.initialized {
+		a.initialized = true
+		a.wantOpen = wantOpen
+		if wantOpen {
+			// Never start at 1.0 on frame 0: ease smoothly 0 -> 1 over dur.
+			a.from = 0
+			a.to = 1
+			a.current = 0
+			a.startedAt = now
+			a.active = true
+			c.AnimationFrame()
+			return 0, true
+		}
+		a.from = 0
+		a.to = 0
+		a.current = 0
+		a.active = false
+		return 0, false
+	}
+	if a.wantOpen != wantOpen {
+		a.wantOpen = wantOpen
+		a.from = a.current
+		a.to = target
+		a.startedAt = now
+		a.active = absF32(a.to-a.from) > 0.001
+		if a.active {
+			c.AnimationFrame()
+		}
+		return a.current, a.active || a.current > 0.001 || wantOpen
+	}
+	if !a.active {
+		a.current = target
+		return target, wantOpen || target > 0.001
+	}
+	elapsed := now.Sub(a.startedAt)
+	if elapsed >= dur {
+		a.current = a.to
+		a.active = false
+		return a.current, a.current > 0.001 || wantOpen
+	}
+	t := clamp01(float32(elapsed) / float32(dur))
+	inv := 1 - t
+	eased := 1 - inv*inv*inv
+	a.current = a.from + (a.to-a.from)*eased
+	c.AnimationFrame()
+	return a.current, true
+}
+
+type dagCameraAnim struct {
+	active    bool
+	pending   bool
+	startedAt time.Time
+	fromPanX  float32
+	fromPanY  float32
+	fromScale float32
+	toPanX    float32
+	toPanY    float32
+	toScale   float32
+}
+
+type dagNodePos struct {
+	x float32
+	y float32
+}
+
+type dagLayoutAnim struct {
+	active    bool
+	pending   bool
+	startedAt time.Time
+	from      map[string]dagNodePos
+	to        map[string]dagNodePos
+}
 
 // workbenchModeOrder assigns a deterministic left-to-right / top-to-bottom visual order
 // so directional stage transitions glide naturally between GUI, CLI, Board, and DAG views.
@@ -165,6 +276,25 @@ func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 		paintLiquidActivePill(pt, thumbRect, rad, p, thumbAlpha)
 	})
 
+	liveCLICount := 0
+	liveCLIDotCol := p.Success
+	for _, tb := range s.workbench.ternStatus.Tabs {
+		if !tb.Live {
+			continue
+		}
+		liveCLICount++
+		if st, _ := s.cliTabProgramStatus(tb); st != nil {
+			liveCLIDotCol = resolveProgramStatusVisual(p, *st).dot
+		}
+	}
+	dotProg, dotVis := s.workbench.cliLiveDotAnim.eval(
+		c,
+		!s.workbench.cliMode && liveCLICount > 0,
+		pr3MotionDur,
+		reduceMotion,
+		s.themeWave.active || p.Transition.Duration < 0,
+	)
+
 	track.Children(func() {
 		for _, opt := range []struct {
 			cli   bool
@@ -192,7 +322,17 @@ func (s *desktop) headerCLIGUISwitch(c *ui.Context, p palette) {
 				fg = p.Text
 			}
 			btn.Children(func() {
-				ui.Text(c, o.label).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
+				if o.cli && dotVis {
+					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+						dot := ui.Box(c.Key("hdr-sw-cli-live-dot")).Size(5.5, 5.5).Radius(3).Background(liveCLIDotCol).Shrink(0)
+						if dotProg < 0.999 {
+							dot.Scale(0.6+0.4*dotProg, 0.6+0.4*dotProg).Opacity(dotProg)
+						}
+						ui.Text(c, o.label).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
+					})
+				} else {
+					ui.Text(c, o.label).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
+				}
 			}).OnClick(func() {
 				s.setCLIMode(o.cli)
 			})

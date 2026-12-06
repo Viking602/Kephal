@@ -20,10 +20,16 @@ type TernSpawnParams struct {
 	ProjectID     string                 `json:"project_id,omitempty"`
 	Name          string                 `json:"name,omitempty"`
 	AgentKind     string                 `json:"agent_kind"`
+	Model         string                 `json:"model,omitempty"`
 	Cwd           string                 `json:"cwd,omitempty"`
 	InitialPrompt string                 `json:"initial_prompt,omitempty"`
 	HostOverride  string                 `json:"host_override,omitempty"`
 	ShellOverride string                 `json:"shell_override,omitempty"`
+}
+
+type TernReopenParams struct {
+	BlockID string                 `json:"block_id"`
+	Colors  terminal.DefaultColors `json:"colors,omitzero"`
 }
 
 type TernBlockParams struct {
@@ -103,11 +109,19 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 			Colors:        p.Colors,
 			Name:          p.Name,
 			AgentKind:     p.AgentKind,
+			Model:         p.Model,
 			Cwd:           cwd,
 			InitialPrompt: p.InitialPrompt,
 			HostOverride:  p.HostOverride,
 			ShellOverride: p.ShellOverride,
 		})
+
+	case "tern.reopen":
+		p, err := params[TernReopenParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.reopenBuiltinCLITab(ctx, p.BlockID, p.Colors)
 
 	case "tern.relaunch":
 		p, err := params[TernBlockParams](req)
@@ -166,7 +180,7 @@ func (a *App) ternRPC(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if a.cliTerms != nil && a.cliTerms.closeTab(p.BlockID) {
+		if a.closeCLITab(p.BlockID) {
 			return true, nil
 		}
 		if isBuiltinCLIBlock(p.BlockID) || isExternalCLIBlock(p.BlockID) {

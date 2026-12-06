@@ -51,6 +51,10 @@ func (s *desktop) refreshDAGRuns(preferRunID string) {
 	}
 	d.runsLoading = true
 	prevActiveID := strings.TrimSpace(d.activeRunID)
+	prevRunIDs := make(map[string]struct{}, len(d.runs))
+	for _, r := range d.runs {
+		prevRunIDs[r.ID] = struct{}{}
+	}
 	var listRes app.DAGRunListResult
 	s.callQuiet("dag.run.list", app.DAGRunListParams{
 		Limit: 20,
@@ -58,6 +62,18 @@ func (s *desktop) refreshDAGRuns(preferRunID string) {
 		d.runsLoading = false
 		if err != nil {
 			return
+		}
+		if d.dagSidebarHidden {
+			if strings.TrimSpace(preferRunID) != "" {
+				d.dagSidebarHidden = false
+			} else {
+				for _, r := range listRes.Runs {
+					if _, existed := prevRunIDs[r.ID]; !existed && isDAGRunActiveState(r.State) {
+						d.dagSidebarHidden = false
+						break
+					}
+				}
+			}
 		}
 		d.runs = listRes.Runs
 		targetID := strings.TrimSpace(preferRunID)
@@ -80,7 +96,8 @@ func (s *desktop) refreshDAGRuns(preferRunID string) {
 			}
 		}
 		if targetID == "" && !d.autoAttachedInitialRun {
-			// 2. Otherwise auto-attach to any active run across workflows.
+			// 2. Otherwise auto-attach only to actively running / waiting_human runs across workflows.
+			// Never auto-attach completed historical runs on fresh open.
 			for _, r := range d.runs {
 				st := tern.DAGRunExecState(r.State)
 				if st == tern.RunRunning || st == tern.RunWaitingHuman {
@@ -88,11 +105,6 @@ func (s *desktop) refreshDAGRuns(preferRunID string) {
 					switchWf = true
 					break
 				}
-			}
-			// 3. On initial open with completed history, display the latest run immediately.
-			if targetID == "" && len(d.runs) > 0 {
-				targetID = d.runs[0].ID
-				switchWf = true
 			}
 		}
 		if targetID != "" {
@@ -143,8 +155,13 @@ func (s *desktop) startHeadlessDAGRun() {
 	if target == "" {
 		target = strings.TrimSpace(s.workbench.dagTemplate)
 	}
-	if target == "" {
-		target = "pr_merge"
+	if target == "" && len(d.workflow.Nodes) == 0 {
+		if s.isZH() {
+			s.pushErrorToast("请先新建或选择一个 DAG 工作流")
+		} else {
+			s.pushErrorToast("Create or select a DAG workflow first")
+		}
+		return
 	}
 	projID := s.activeBoardProjectID()
 	cwd := strings.TrimSpace(s.projectFor(projID).Path)
@@ -686,9 +703,14 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 		}
 	}
 
+	pr3Tr := pr3ElementTransition(p, s.reduceMotion(c))
+	lblMaxW := float32(164)
+	if s.dagStageWidth(c) < 1020 {
+		lblMaxW = 120
+	}
 	runsBtn := ui.ButtonBase(c.Key("dag-runs-dropdown")).Label(btnLbl).
-		Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-		Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer)
+		Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(1).MinWidth(0).
+		Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(pr3Tr)
 	if runsBtn.Hovered() || d.runsMenuOpen {
 		runsBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
 	}
@@ -698,7 +720,7 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 		} else {
 			ui.Icon(c, kubai.Activity()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
 		}
-		ui.Text(c, btnLbl).Font(p.CodeFont).FontSize(11).FontWeight(590).TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(164)
+		ui.Text(c, btnLbl).Font(p.CodeFont).FontSize(11).FontWeight(590).TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(lblMaxW).MinWidth(0).Shrink(1)
 		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
 	}).OnClick(func() {
 		d.runsMenuOpen = !d.runsMenuOpen
@@ -718,6 +740,33 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 						hdr = "最近 DAG 运行"
 					}
 					ui.Text(c, hdr).FontSize(11).FontWeight(630).TextColor(p.TextSubtle).Grow(1)
+					hasFinished := false
+					for _, r := range d.runs {
+						if !isDAGRunActiveState(r.State) {
+							hasFinished = true
+							break
+						}
+					}
+					if hasFinished {
+						clrFinLbl := "Clear Finished"
+						if zh {
+							clrFinLbl = "清除已结束"
+						}
+						clrFinBtn := ui.ButtonBase(c.Key("dag-runs-clear-finished")).Label(clrFinLbl).
+							Height(24).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).
+							Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(pr3Tr)
+						if clrFinBtn.Hovered() {
+							clrFinBtn.Background(p.DangerSurface).BorderColor(p.Danger.Alpha(0.35))
+						}
+						clrFinBtn.Children(func() {
+							fg := p.TextMuted
+							if clrFinBtn.Hovered() {
+								fg = p.Danger
+							}
+							ui.Icon(c, kubai.Trash2()).FontSize(10.5).TextColor(fg).Shrink(0)
+							ui.Text(c, clrFinLbl).FontSize(10.5).FontWeight(560).TextColor(fg).SingleLine()
+						}).OnClick(s.clearFinishedSidebarDAGRuns)
+					}
 					startLbl := "Run Now"
 					if zh {
 						startLbl = "后台运行"
@@ -740,7 +789,7 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 						clrLbl = "退出运行态（仅编辑模板）"
 					}
 					clrBtn := ui.ButtonBase(c.Key("dag-runs-clear-active")).Label(clrLbl).
-						FillWidth().Padding(6, 8).Gap(6).Radius(7).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+						FillWidth().Padding(6, 8).Gap(6).Radius(7).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(pr3Tr)
 					if clrBtn.Hovered() {
 						clrBtn.Background(p.SurfaceHover)
 					}
@@ -769,8 +818,9 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 								r := rec
 								col := dagRunStateColor(r.State, p)
 								selected := d.activeRunID == r.ID
+								delClicked := false
 								row := ui.ButtonBase(c.Key("dag-run-item-" + r.ID)).Label(r.ID).
-									FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+									FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(pr3Tr)
 								if selected {
 									row.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.38))
 								} else if row.Hovered() {
@@ -793,10 +843,29 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 										}
 										ui.Text(c, sub).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
 									})
-								}).OnClick(func() {
+									delTip := "Delete run"
+									if zh {
+										delTip = "删除此运行记录"
+									}
+									delBtn := ui.ButtonBase(c.Key("dag-run-del-" + r.ID)).Label(delTip).
+										Size(20, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
+									delFg := p.TextSubtle.Alpha(0.55)
+									if delBtn.Hovered() {
+										delBtn.Background(p.DangerSurface)
+										delFg = p.Danger
+									}
+									delBtn.Children(func() {
+										ui.Icon(c, kubai.X()).FontSize(10.5).TextColor(delFg)
+									})
+									if delBtn.Clicked() {
+										delClicked = true
+										s.closeSidebarDAGRun(r.ID)
+									}
+								})
+								if row.Clicked() && !delClicked {
 									d.runsMenuOpen = false
 									s.loadDAGRunSnapshot(r.ID, true)
-								})
+								}
 							}
 						})
 					})
@@ -1066,10 +1135,29 @@ func (s *desktop) renderDAGMasterInspectorPanel(c *ui.Context, p palette, zh boo
 
 func (s *desktop) renderDAGRunFloatingBanner(c *ui.Context, p palette, zh bool) {
 	d := &s.workbench.dag
-	if d.activeRun == nil {
+	reduceMotion := s.reduceMotion(c)
+	wantOpen := d.activeRun != nil
+	if wantOpen {
+		d.lastBannerRun = d.activeRun
+	}
+	prog, vis := d.runBannerAnim.eval(
+		c,
+		wantOpen,
+		pr3MotionDur,
+		reduceMotion,
+		s.themeWave.active || p.Transition.Duration < 0,
+	)
+	if !vis {
 		return
 	}
 	snap := d.activeRun
+	if snap == nil {
+		snap = d.lastBannerRun
+	}
+	if snap == nil {
+		return
+	}
+	pr3Tr := pr3ElementTransition(p, reduceMotion)
 	st := tern.DAGRunExecState(strings.TrimSpace(snap.Run.State))
 	col := dagRunStateColor(snap.Run.State, p)
 	doneCount := 0
@@ -1084,9 +1172,20 @@ func (s *desktop) renderDAGRunFloatingBanner(c *ui.Context, p palette, zh bool) 
 		masterCol = ui.Hex("#A5B4FC")
 	}
 
-	bar := ui.Row(c.Key("dag-live-run-banner")).Absolute().Right(14).Top(12).ZIndex(10).
-		Height(34).Padding(0, 10).Gap(7).Radius(radiusShell).AlignItems(ui.Center).
+	canvasW := d.lastCanvasRect.W
+	if canvasW <= 50 {
+		canvasW = s.dagStageWidth(c)
+	}
+	bannerTop := float32(12)
+	if canvasW < 860 {
+		bannerTop = 54
+	}
+	bar := ui.Row(c.Key("dag-live-run-banner")).Absolute().Right(14).Top(bannerTop).ZIndex(10).
+		Height(34).MaxWidth(max(float32(220), canvasW-28)).Padding(0, 10).Gap(7).Radius(radiusShell).AlignItems(ui.Center).Clip().IgnoreInput(!wantOpen).
 		Background(p.PanelOpaque).Border(1, col.Alpha(0.55)).Shadow(0, 8, 22, 0, p.Shadow.Alpha(0.20))
+	if prog < 0.999 {
+		bar.Translate(0, -12*(1-prog)).Opacity(prog)
+	}
 	bar.Children(func() {
 		ui.Box(c).Size(7, 7).Radius(3.5).Background(col).Shrink(0)
 		ui.Text(c, snap.Run.ID).Font(p.CodeFont).FontSize(11).FontWeight(620).TextColor(p.Text).SingleLine()
@@ -1103,7 +1202,7 @@ func (s *desktop) renderDAGRunFloatingBanner(c *ui.Context, p palette, zh bool) 
 		}
 		mBtn := ui.ButtonBase(c.Key("dag-live-run-master-pill")).Label(masterTxt).
 			Height(22).Padding(0, 7).Gap(4).Radius(5.5).AlignItems(ui.Center).
-			Background(masterCol.Alpha(0.13)).Border(1, masterCol.Alpha(0.35)).Cursor(ui.CursorPointer)
+			Background(masterCol.Alpha(0.13)).Border(1, masterCol.Alpha(0.35)).Cursor(ui.CursorPointer).Transition(pr3Tr)
 		mBtn.Children(func() {
 			if slug := aiBrandSlug(cliLogoID(callerRT)); slug != "" {
 				if svg, _ := brandSVG(slug, true); svg != nil {
@@ -1112,6 +1211,9 @@ func (s *desktop) renderDAGRunFloatingBanner(c *ui.Context, p palette, zh bool) 
 			}
 			ui.Text(c, truncateRunes(masterTxt, 32)).Font(p.CodeFont).FontSize(10).FontWeight(620).TextColor(masterCol).SingleLine()
 		}).OnClick(func() {
+			if !wantOpen {
+				return
+			}
 			if callerThreadID != "" {
 				s.openDAGNodeThread(callerThreadID, snap.Run.ProjectID)
 			} else {
@@ -1127,10 +1229,13 @@ func (s *desktop) renderDAGRunFloatingBanner(c *ui.Context, p palette, zh bool) 
 				canLbl = "取消"
 			}
 			cBtn := ui.ButtonBase(c.Key("dag-live-run-cancel")).Label(canLbl).
-				Height(22).Padding(0, 7).Radius(5.5).Center().Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.35)).Cursor(ui.CursorPointer)
+				Height(22).Padding(0, 7).Radius(5.5).Center().Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.35)).Cursor(ui.CursorPointer).Transition(pr3Tr)
 			cBtn.Children(func() {
 				ui.Text(c, canLbl).FontSize(10.5).FontWeight(600).TextColor(p.Danger).SingleLine()
 			}).OnClick(func() {
+				if !wantOpen {
+					return
+				}
 				var out app.DAGRunSnapshotResult
 				s.call("dag.run.cancel", app.DAGRunCancelParams{RunID: snap.Run.ID, Reason: "cancelled from GUI"}, &out, func(err error) {
 					if err == nil {
@@ -1140,11 +1245,14 @@ func (s *desktop) renderDAGRunFloatingBanner(c *ui.Context, p palette, zh bool) 
 				})
 			})
 		}
-		cls := ui.ButtonBase(c.Key("dag-live-run-dismiss")).Label("Close").Size(20, 20).Radius(5).Center().Cursor(ui.CursorPointer)
+		cls := ui.ButtonBase(c.Key("dag-live-run-dismiss")).Label("Close").Size(20, 20).Radius(5).Center().Cursor(ui.CursorPointer).Transition(pr3Tr)
 		if cls.Hovered() {
 			cls.Background(p.SurfaceHover)
 		}
 		cls.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted) }).OnClick(func() {
+			if !wantOpen {
+				return
+			}
 			d.activeRunID = ""
 			d.activeRun = nil
 		})
@@ -1158,6 +1266,7 @@ func (s *desktop) renderDAGNodeRunSection(c *ui.Context, p palette, zh bool, nod
 		return
 	}
 	col, _ := dagNodeStateVisual(ns.State, p)
+	pr3Tr := pr3ElementTransition(p, s.reduceMotion(c))
 	attempts := dagNodeAttemptsFor(d.activeRun, node.ID)
 
 	ui.Column(c).FillWidth().Padding(9, 10).Gap(7).Radius(9).
@@ -1235,7 +1344,7 @@ func (s *desktop) renderDAGNodeRunSection(c *ui.Context, p palette, zh bool, nod
 						primaryLbl = "桌面打开 →"
 					}
 					pb := ui.ButtonBase(c.Key(fmt.Sprintf("dag-att-open-%s-%d", node.ID, att.Attempt))).Label(primaryLbl).
-						Height(21).Padding(0, 7).Radius(5).Center().Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.38)).Cursor(ui.CursorPointer)
+						Height(21).Padding(0, 7).Radius(5).Center().Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.38)).Cursor(ui.CursorPointer).Transition(pr3Tr)
 					pb.Children(func() {
 						ui.Text(c, primaryLbl).FontSize(10).FontWeight(620).TextColor(p.Accent).SingleLine()
 					}).OnClick(func() {
@@ -1252,7 +1361,7 @@ func (s *desktop) renderDAGNodeRunSection(c *ui.Context, p palette, zh bool, nod
 							altLbl = "桌面"
 						}
 						ab := ui.ButtonBase(c.Key(fmt.Sprintf("dag-att-alt-%s-%d", node.ID, att.Attempt))).Label(altLbl).
-							Height(21).Padding(0, 6).Radius(5).Center().Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
+							Height(21).Padding(0, 6).Radius(5).Center().Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(pr3Tr)
 						ab.Children(func() {
 							ui.Text(c, altLbl).FontSize(10).FontWeight(560).TextColor(p.TextMuted).SingleLine()
 						}).OnClick(func() {
@@ -1264,7 +1373,7 @@ func (s *desktop) renderDAGNodeRunSection(c *ui.Context, p palette, zh bool, nod
 							altLbl = "终端"
 						}
 						ab := ui.ButtonBase(c.Key(fmt.Sprintf("dag-att-alt-%s-%d", node.ID, att.Attempt))).Label(altLbl).
-							Height(21).Padding(0, 6).Radius(5).Center().Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
+							Height(21).Padding(0, 6).Radius(5).Center().Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(pr3Tr)
 						ab.Children(func() {
 							ui.Text(c, altLbl).FontSize(10).FontWeight(560).TextColor(p.TextMuted).SingleLine()
 						}).OnClick(func() {
@@ -1284,7 +1393,7 @@ func (s *desktop) renderDAGNodeRunSection(c *ui.Context, p palette, zh bool, nod
 							attLbl = "重连 CLI"
 						}
 						rb := ui.ButtonBase(c.Key(fmt.Sprintf("dag-att-attach-%s-%d", node.ID, att.Attempt))).Label(attLbl).
-							Height(21).Padding(0, 6).Radius(5).Center().Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
+							Height(21).Padding(0, 6).Radius(5).Center().Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer).Transition(pr3Tr)
 						rb.Children(func() {
 							ui.Text(c, attLbl).FontSize(10).FontWeight(560).TextColor(p.Text).SingleLine()
 						}).OnClick(func() {
@@ -1465,17 +1574,40 @@ func (s *desktop) resolveDAGHumanGate(runID, nodeID, port string) {
 
 func (s *desktop) renderDAGHumanGateOverlay(c *ui.Context, p palette, zh bool) {
 	d := &s.workbench.dag
+	reduceMotion := s.reduceMotion(c)
 	hg, ok := dagWaitingHumanInfo(d.activeRun, d.workflow)
-	if !ok {
+	// If the inspector is already open on this exact waiting_human node, avoid duplicating the full card.
+	wantOpen := ok && d.selectedNodeID != hg.NodeID
+	if wantOpen {
+		hgCopy := hg
+		d.lastHumanGate = &hgCopy
+	}
+	prog, vis := d.humanGateAnim.eval(
+		c,
+		wantOpen,
+		pr3MotionDur,
+		reduceMotion,
+		s.themeWave.active || p.Transition.Duration < 0,
+	)
+	if !vis {
 		return
 	}
-	// If the inspector is already open on this exact waiting_human node, avoid duplicating the full card.
-	if d.selectedNodeID == hg.NodeID {
-		return
+	if !wantOpen {
+		if d.lastHumanGate == nil {
+			return
+		}
+		hg = *d.lastHumanGate
+	}
+	canvasW := d.lastCanvasRect.W
+	if canvasW <= 50 {
+		canvasW = s.dagStageWidth(c)
 	}
 	card := ui.Column(c.Key("dag-human-gate-overlay")).Absolute().Right(14).Top(54).ZIndex(12).
-		Width(348).Padding(12, 13).Gap(8).Radius(radiusShell).
+		Width(min(float32(348), max(float32(220), canvasW-28))).Padding(12, 13).Gap(8).Radius(radiusShell).IgnoreInput(!wantOpen).
 		Background(p.PanelOpaque).Border(1.5, p.Warning.Alpha(0.75)).Shadow(0, 12, 28, 0, p.Shadow.Alpha(0.28))
+	if prog < 0.999 {
+		card.Translate(14*(1-prog), -8*(1-prog)).Opacity(prog)
+	}
 	card.Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Children(func() {
 			ui.Box(c).Size(8, 8).Radius(4).Background(p.Warning).Shrink(0)
@@ -1571,7 +1703,8 @@ func (s *desktop) renderDAGHumanGateCardBody(c *ui.Context, p palette, zh bool, 
 
 func (s *desktop) validateDAGWorkflowLocal() []tern.ValidationError {
 	d := &s.workbench.dag
-	rw, err := tern.ResolveWorkflow(d.workflow, d.plugins)
+	allPlugins := append(slices.Clone(tern.BuiltinNodePlugins()), d.plugins...)
+	rw, err := tern.ResolveWorkflow(d.workflow, allPlugins)
 	if err != nil {
 		return []tern.ValidationError{{Code: "resolve_error", Message: err.Error()}}
 	}
@@ -1613,8 +1746,22 @@ func (s *desktop) focusDAGValidationError(ve tern.ValidationError) {
 				if sc <= 0 {
 					sc = 1
 				}
-				d.panX = d.lastCanvasRect.W*0.5 - (n.X+dagNodeW*0.5)*sc
-				d.panY = d.lastCanvasRect.H*0.5 - (n.Y+dagNodeHeight(n)*0.5)*sc
+				toPanX := d.lastCanvasRect.W*0.5 - (n.X+dagNodeW*0.5)*sc
+				toPanY := d.lastCanvasRect.H*0.5 - (n.Y+dagNodeHeight(n)*0.5)*sc
+				if d.cameraInitialized {
+					d.camAnim = dagCameraAnim{
+						pending:   true,
+						fromPanX:  d.panX,
+						fromPanY:  d.panY,
+						fromScale: sc,
+						toPanX:    toPanX,
+						toPanY:    toPanY,
+						toScale:   sc,
+					}
+				} else {
+					d.panX = toPanX
+					d.panY = toPanY
+				}
 				break
 			}
 		}
@@ -1650,21 +1797,48 @@ func (s *desktop) markCycleEdgeAsBackEdge(edgeIdx int) {
 
 func (s *desktop) renderDAGValidationOverlay(c *ui.Context, p palette, zh bool) {
 	d := &s.workbench.dag
-	if len(d.validationErrs) == 0 {
+	reduceMotion := s.reduceMotion(c)
+	wantOpen := len(d.validationErrs) > 0
+	if wantOpen {
+		d.lastValidationErrs = slices.Clone(d.validationErrs)
+	}
+	prog, vis := d.validationAnim.eval(
+		c,
+		wantOpen,
+		pr3MotionDur,
+		reduceMotion,
+		s.themeWave.active || p.Transition.Duration < 0,
+	)
+	if !vis {
 		return
 	}
+	errs := d.validationErrs
+	if len(errs) == 0 {
+		errs = d.lastValidationErrs
+	}
+	if len(errs) == 0 {
+		return
+	}
+	canvasW := d.lastCanvasRect.W
+	if canvasW <= 50 {
+		canvasW = s.dagStageWidth(c)
+	}
+	pr3Tr := pr3ElementTransition(p, reduceMotion)
 	panel := ui.Column(c.Key("dag-validation-overlay")).Absolute().Left(14).Top(56).ZIndex(11).
-		MaxWidth(520).Padding(9, 11).Gap(6).Radius(radiusShell).
+		MaxWidth(min(float32(520), max(float32(220), canvasW-28))).Padding(9, 11).Gap(6).Radius(radiusShell).IgnoreInput(!wantOpen).
 		Background(p.PanelOpaque).Border(1.2, p.Danger.Alpha(0.65)).Shadow(0, 8, 22, 0, p.Shadow.Alpha(0.22))
+	if prog < 0.999 {
+		panel.Translate(0, -10*(1-prog)).Opacity(prog)
+	}
 	panel.Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 			ui.Icon(c, kubai.ShieldAlert()).FontSize(12.5).TextColor(p.Danger).Shrink(0)
-			hdr := fmt.Sprintf("Workflow Validation (%d)", len(d.validationErrs))
+			hdr := fmt.Sprintf("Workflow Validation (%d)", len(errs))
 			if zh {
-				hdr = fmt.Sprintf("工作流校验未通过（%d 项）", len(d.validationErrs))
+				hdr = fmt.Sprintf("工作流校验未通过（%d 项）", len(errs))
 			}
 			ui.Text(c, hdr).FontSize(11.5).FontWeight(640).TextColor(p.Danger).Grow(1)
-			if d.cyclePromptEdgeIdx >= 0 && d.cyclePromptEdgeIdx < len(d.workflow.Edges) {
+			if wantOpen && d.cyclePromptEdgeIdx >= 0 && d.cyclePromptEdgeIdx < len(d.workflow.Edges) {
 				beLbl := "Mark as Back-Edge"
 				if zh {
 					beLbl = "标为回环边"
@@ -1677,13 +1851,19 @@ func (s *desktop) renderDAGValidationOverlay(c *ui.Context, p palette, zh bool) 
 					s.markCycleEdgeAsBackEdge(idx)
 				})
 			}
-			cls := ui.ButtonBase(c.Key("dag-val-dismiss")).Label("Dismiss").Size(20, 20).Radius(5).Center().Cursor(ui.CursorPointer)
+			cls := ui.ButtonBase(c.Key("dag-val-dismiss")).Label("Dismiss").Size(20, 20).Radius(5).Center().Cursor(ui.CursorPointer).Transition(pr3Tr)
+			if cls.Hovered() {
+				cls.Background(p.SurfaceHover)
+			}
 			cls.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted) }).OnClick(func() {
+				if !wantOpen {
+					return
+				}
 				d.validationErrs = nil
 				d.cyclePromptEdgeIdx = -1
 			})
 		})
-		for idx, verr := range d.validationErrs {
+		for idx, verr := range errs {
 			if idx >= 4 {
 				break
 			}
@@ -1696,11 +1876,13 @@ func (s *desktop) renderDAGValidationOverlay(c *ui.Context, p palette, zh bool) 
 			}
 			row := ui.ButtonBase(c.Key(fmt.Sprintf("dag-val-err-%d", idx))).Label(ve.Message).
 				FillWidth().Padding(5, 7).Gap(6).Radius(6).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).
-				Background(p.DangerSurface)
+				Background(p.DangerSurface).Transition(pr3Tr)
 			row.Children(func() {
 				ui.Text(c, loc+ve.Message).FontSize(11).LineHeight(1.35).TextColor(p.Text).Grow(1)
 			}).OnClick(func() {
-				s.focusDAGValidationError(ve)
+				if wantOpen {
+					s.focusDAGValidationError(ve)
+				}
 			})
 		}
 	})
@@ -1724,22 +1906,45 @@ func (s *desktop) refreshDAGCatalog() {
 
 func (s *desktop) renderDAGUntrustedPill(c *ui.Context, p palette, zh bool) {
 	d := &s.workbench.dag
-	if len(d.untrustedPkgs) == 0 {
+	reduceMotion := s.reduceMotion(c)
+	wantOpen := len(d.untrustedPkgs) > 0
+	if wantOpen {
+		d.lastUntrustedCount = len(d.untrustedPkgs)
+	}
+	prog, vis := d.untrustedPillAnim.eval(
+		c,
+		wantOpen,
+		pr3MotionDur,
+		reduceMotion,
+		s.themeWave.active || p.Transition.Duration < 0,
+	)
+	if !vis {
 		return
 	}
-	lbl := fmt.Sprintf("Untrusted (%d)", len(d.untrustedPkgs))
+	cnt := len(d.untrustedPkgs)
+	if cnt == 0 {
+		cnt = d.lastUntrustedCount
+	}
+	lbl := fmt.Sprintf("Untrusted (%d)", cnt)
 	if zh {
-		lbl = fmt.Sprintf("未信任包 (%d)", len(d.untrustedPkgs))
+		lbl = fmt.Sprintf("未信任包 (%d)", cnt)
 	}
 	btn := ui.ButtonBase(c.Key("dag-untrusted-pill")).Label(lbl).
-		Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-		Background(p.Warning.Alpha(0.14)).Border(1, p.Warning.Alpha(0.45)).Cursor(ui.CursorPointer)
+		Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).IgnoreInput(!wantOpen).
+		Background(p.Warning.Alpha(0.14)).Border(1, p.Warning.Alpha(0.45)).Cursor(ui.CursorPointer).
+		Transition(pr3ElementTransition(p, reduceMotion))
+	if prog < 0.999 {
+		sc := 0.92 + 0.08*prog
+		btn.Scale(sc, sc).Opacity(prog)
+	}
 	btn.Children(func() {
 		ui.Icon(c, kubai.ShieldAlert()).FontSize(12).TextColor(p.Warning).Shrink(0)
 		ui.Text(c, lbl).FontSize(11.5).FontWeight(610).TextColor(p.Warning).SingleLine()
 	}).OnClick(func() {
-		pkg := d.untrustedPkgs[0]
-		d.trustDialogPkg = &pkg
+		if wantOpen && len(d.untrustedPkgs) > 0 {
+			pkg := d.untrustedPkgs[0]
+			d.trustDialogPkg = &pkg
+		}
 	})
 }
 
@@ -1776,15 +1981,40 @@ func (s *desktop) confirmTrustDAGPackage(dir string) {
 
 func (s *desktop) renderDAGTrustConfirmDialog(c *ui.Context, p palette, zh bool) {
 	d := &s.workbench.dag
-	if d.trustDialogPkg == nil {
+	reduceMotion := s.reduceMotion(c)
+	wantOpen := d.trustDialogPkg != nil
+	if wantOpen {
+		pkgCopy := *d.trustDialogPkg
+		d.lastTrustDialogPkg = &pkgCopy
+	}
+	prog, vis := d.trustDialogAnim.eval(
+		c,
+		wantOpen,
+		pr3MotionDur,
+		reduceMotion,
+		s.themeWave.active || p.Transition.Duration < 0,
+	)
+	if !vis {
 		return
 	}
-	pkg := *d.trustDialogPkg
+	var pkg tern.UntrustedPackage
+	if d.trustDialogPkg != nil {
+		pkg = *d.trustDialogPkg
+	} else if d.lastTrustDialogPkg != nil {
+		pkg = *d.lastTrustDialogPkg
+	} else {
+		return
+	}
+	pr3Tr := pr3ElementTransition(p, reduceMotion)
 	backdrop := ui.Box(c.Key("dag-trust-dialog-backdrop")).Absolute().Left(0).Top(0).Right(0).Bottom(0).ZIndex(25).Center().
-		Background(p.Shadow.Alpha(0.45))
+		IgnoreInput(!wantOpen).Background(p.Shadow.Alpha(0.45 * prog))
 	backdrop.Children(func() {
 		card := ui.Column(c.Key("dag-trust-dialog-card")).Width(460).Padding(16, 18).Gap(10).Radius(radiusShell).
 			Background(p.PanelOpaque).Border(1.2, p.Warning.Alpha(0.65)).Shadow(0, 18, 40, 0, p.Shadow.Alpha(0.35))
+		if prog < 0.999 {
+			sc := 0.95 + 0.05*prog
+			card.Scale(sc, sc).Translate(0, (1-prog)*10).Opacity(prog)
+		}
 		card.Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 				ui.Icon(c, kubai.ShieldAlert()).FontSize(16).TextColor(p.Warning).Shrink(0)
@@ -1793,9 +2023,16 @@ func (s *desktop) renderDAGTrustConfirmDialog(c *ui.Context, p palette, zh bool)
 					hdr = "确认信任项目级 DAG 包？"
 				}
 				ui.Text(c, hdr).FontSize(14).FontWeight(650).TextColor(p.Text).Grow(1)
-				cls := ui.ButtonBase(c.Key("dag-trust-dialog-close")).Label("Close").Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer)
+				cls := ui.ButtonBase(c.Key("dag-trust-dialog-close")).Label("Close").Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer).Transition(pr3Tr)
+				if cls.Hovered() {
+					cls.Background(p.SurfaceHover)
+				}
 				cls.Children(func() { ui.Icon(c, kubai.X()).FontSize(12.5).TextColor(p.TextMuted) }).
-					OnClick(func() { d.trustDialogPkg = nil })
+					OnClick(func() {
+						if wantOpen {
+							d.trustDialogPkg = nil
+						}
+					})
 			})
 
 			desc := "Project packages may execute scripts or expose descriptions to agents. Review before trusting:"
@@ -1843,14 +2080,20 @@ func (s *desktop) renderDAGTrustConfirmDialog(c *ui.Context, p palette, zh bool)
 				lobeBtn(c, p, "dag-trust-cancel", cancelLbl, btnOpts{
 					Variant: action.Default,
 					Size:    ltheme.Small,
-				}).OnClick(func() { d.trustDialogPkg = nil })
+				}).OnClick(func() {
+					if wantOpen {
+						d.trustDialogPkg = nil
+					}
+				})
 				lobeBtn(c, p, "dag-trust-confirm", trustLbl, btnOpts{
 					Variant:  action.Primary,
 					Size:     ltheme.Small,
 					Loading:  d.trustSubmitting,
 					Disabled: !s.connected || d.trustSubmitting,
 				}).OnClick(func() {
-					s.confirmTrustDAGPackage(pkg.Dir)
+					if wantOpen {
+						s.confirmTrustDAGPackage(pkg.Dir)
+					}
 				})
 			})
 		})
