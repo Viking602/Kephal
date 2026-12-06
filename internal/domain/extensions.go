@@ -20,6 +20,91 @@ const (
 	OriginHostPi        ExtensionOrigin = "host-pi"
 )
 
+// Project-native hook origins: hooks declared in a repository's own agent config
+// files (e.g. <project>/.claude/settings.json) that Kephal imports into the
+// isolated runtime profile so project guards keep working under Kephal.
+const (
+	OriginProjectClaude ExtensionOrigin = "project-claude"
+	OriginProjectCodex  ExtensionOrigin = "project-codex"
+	OriginProjectDim    ExtensionOrigin = "project-dim"
+)
+
+// ProjectOriginForRuntime returns the project-native origin tag for runtime rt.
+func ProjectOriginForRuntime(rt string) ExtensionOrigin {
+	id := strings.ToLower(strings.TrimSpace(rt))
+	if id == "" {
+		return OriginProjectAgents
+	}
+	return ExtensionOrigin("project-" + id)
+}
+
+// RuntimeIDFromProjectOrigin extracts the runtime ID from a "project-<rt>" origin
+// tag. It returns "" for the runtime-neutral project .agents origin.
+func RuntimeIDFromProjectOrigin(o ExtensionOrigin) string {
+	if o == OriginProjectAgents {
+		return ""
+	}
+	s := strings.ToLower(strings.TrimSpace(string(o)))
+	if strings.HasPrefix(s, "project-") {
+		return strings.TrimPrefix(s, "project-")
+	}
+	return ""
+}
+
+// User-level origins: items from the user's own agent config in $HOME
+// (~/.claude/settings.json hooks + enabledPlugins, ~/.claude.json mcpServers,
+// ~/.codex/hooks.json, ~/.codex/config.toml mcp_servers, ~/.dimcode/hooks.json,
+// ~/.gemini/config/hooks.json + mcp_config.json, ~/.pi/agent/mcp.json)
+// that Kephal imports into the isolated profile of that runtime only. Unlike the
+// "host-<rt>" origins (one-off copies via Host Import), these are read live at
+// every launch and toggled through the Shared*Overrides maps.
+const (
+	OriginUserClaude ExtensionOrigin = "user-claude"
+	OriginUserCodex  ExtensionOrigin = "user-codex"
+	OriginUserDim    ExtensionOrigin = "user-dim"
+	OriginUserAGY    ExtensionOrigin = "user-agy"
+	OriginUserPi     ExtensionOrigin = "user-pi"
+)
+
+// UserOriginForRuntime returns the user-level origin tag for runtime rt.
+func UserOriginForRuntime(rt string) ExtensionOrigin {
+	return ExtensionOrigin("user-" + strings.ToLower(strings.TrimSpace(rt)))
+}
+
+// RuntimeIDFromUserOrigin extracts the runtime ID from a "user-<rt>" origin tag.
+func RuntimeIDFromUserOrigin(o ExtensionOrigin) string {
+	s := strings.ToLower(strings.TrimSpace(string(o)))
+	if strings.HasPrefix(s, "user-") {
+		return strings.TrimPrefix(s, "user-")
+	}
+	return ""
+}
+
+// RuntimeBoundOrigin returns the single runtime an imported project-native or
+// user-level item belongs to, or "" for runtime-neutral origins.
+func RuntimeBoundOrigin(o ExtensionOrigin) string {
+	if rt := RuntimeIDFromProjectOrigin(o); rt != "" {
+		return rt
+	}
+	return RuntimeIDFromUserOrigin(o)
+}
+
+// IsAutoDiscoveredOrigin reports whether an item is read from files on every
+// launch (shared/project .agents, project-native or user-level agent config)
+// rather than stored in Kephal's managed lists. Such items are toggled through
+// the Shared*Overrides maps and never edited in place.
+func IsAutoDiscoveredOrigin(o ExtensionOrigin) bool {
+	return o == OriginSharedAgents || o == OriginProjectAgents || RuntimeBoundOrigin(o) != ""
+}
+
+// IsAutoDiscoveredHookOrigin reports whether a hook originates from a file Kephal
+// reads (shared/project .agents hooks.json or a project's native agent config)
+// rather than from Kephal's own managed list. Such hooks are toggled through
+// ExtensionSettings.SharedHookOverrides and never edited in place.
+func IsAutoDiscoveredHookOrigin(o ExtensionOrigin) bool {
+	return IsAutoDiscoveredOrigin(o)
+}
+
 // HostOriginForRuntime returns the canonical private-host origin tag for runtime rt
 // (e.g. "claude" -> "host-claude"), scaling automatically to newly registered runtimes.
 func HostOriginForRuntime(rt string) ExtensionOrigin {
@@ -300,6 +385,9 @@ type HookConfig struct {
 	SourcePath     string          `json:"source_path,omitempty"`
 	Enabled        bool            `json:"enabled"`
 	Runtimes       []string        `json:"runtimes,omitempty"`
+	// ProjectPath scopes a Kephal-managed hook to one repository (and all of its
+	// worktrees). Empty means the hook is global and applies to every project.
+	ProjectPath string `json:"project_path,omitempty"`
 }
 
 // IsScriptHook reports whether this hook executes an embedded moejs script plugin handler.
@@ -460,6 +548,17 @@ type ExtensionSettings struct {
 	SharedHookOverrides   map[string]ExtensionOverride        `json:"shared_hook_overrides,omitempty"`
 	Hooks                 []HookConfig                        `json:"hooks,omitempty"`
 	ProjectOverrides      map[string]ProjectExtensionOverride `json:"project_overrides,omitempty"`
+	// ProjectNativeHooks controls whether hooks declared in a project's own agent
+	// config files (.claude/settings.json, .claude/settings.local.json,
+	// .codex/hooks.json, .dimcode/hooks.json) are imported into the isolated
+	// runtime profile. Nil means enabled (the default).
+	ProjectNativeHooks *bool `json:"project_native_hooks,omitempty"`
+	// UserLevelImport controls whether the user's own agent config in $HOME
+	// (hooks, MCP servers, enabled Claude plugins) is imported into the isolated
+	// runtime profile of that runtime. Nil means enabled (the default). Single
+	// items are switched off through SharedHookOverrides / SharedMCPOverrides /
+	// SharedPluginOverrides.
+	UserLevelImport *bool `json:"user_level_import,omitempty"`
 }
 
 // DefaultExtensionSettings returns clean-startup defaults (strict host isolation ON,
@@ -483,6 +582,24 @@ func (s ExtensionSettings) IsCleanStartupEnabled() bool {
 		return true
 	}
 	return *s.CleanStartup
+}
+
+// IsUserLevelImportEnabled reports whether user-level agent config is imported
+// into isolated runtime profiles (defaults to true).
+func (s ExtensionSettings) IsUserLevelImportEnabled() bool {
+	if s.UserLevelImport == nil {
+		return true
+	}
+	return *s.UserLevelImport
+}
+
+// IsProjectNativeHooksEnabled reports whether project-native hook files are
+// imported into isolated runtime profiles (defaults to true).
+func (s ExtensionSettings) IsProjectNativeHooksEnabled() bool {
+	if s.ProjectNativeHooks == nil {
+		return true
+	}
+	return *s.ProjectNativeHooks
 }
 
 func cloneOverrideMap(in map[string]ExtensionOverride) map[string]ExtensionOverride {
@@ -511,6 +628,14 @@ func (s ExtensionSettings) Clone() ExtensionSettings {
 		SharedPluginOverrides: cloneOverrideMap(s.SharedPluginOverrides),
 		SharedHookOverrides:   cloneOverrideMap(s.SharedHookOverrides),
 		ProjectOverrides:      make(map[string]ProjectExtensionOverride, len(s.ProjectOverrides)),
+	}
+	if s.ProjectNativeHooks != nil {
+		v := *s.ProjectNativeHooks
+		out.ProjectNativeHooks = &v
+	}
+	if s.UserLevelImport != nil {
+		v := *s.UserLevelImport
+		out.UserLevelImport = &v
 	}
 	if len(s.ManagedSkills) > 0 {
 		out.ManagedSkills = make([]ManagedSkill, 0, len(s.ManagedSkills))
@@ -688,6 +813,52 @@ type RuntimeIsolationSummary struct {
 	EnabledHookCount   int      `json:"enabled_hook_count"`
 	SystemItemCount    int      `json:"system_item_count"`
 	IsolatedSources    []string `json:"isolated_sources,omitempty"`
+	// ActiveHooks lists every hook materialized into this runtime's profile for
+	// the current project, with where each one came from.
+	ActiveHooks []ActiveHook `json:"active_hooks,omitempty"`
+	// ActiveMCPs lists every MCP server written into this runtime's profile.
+	ActiveMCPs []ActiveMCP `json:"active_mcps,omitempty"`
+}
+
+// ActiveMCP is one MCP server a runtime profile actually receives. It never
+// carries env values or headers.
+type ActiveMCP struct {
+	Key      string          `json:"key"`
+	ID       string          `json:"id"`
+	Source   HookSource      `json:"source"`
+	Origin   ExtensionOrigin `json:"origin,omitempty"`
+	PluginID string          `json:"plugin_id,omitempty"`
+}
+
+// SkippedImport records a user-level item that was found but not imported.
+type SkippedImport struct {
+	Kind   string `json:"kind"` // "plugin", "hook", "mcp"
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+// HookSource classifies where an active hook came from.
+type HookSource string
+
+const (
+	HookSourceKephal  HookSource = "kephal"  // Kephal-managed hook list (Settings > Hooks).
+	HookSourceShared  HookSource = "shared"  // ~/.agents/hooks.json
+	HookSourceProject HookSource = "project" // <project>/.agents/hooks.json or the project's native agent config.
+	HookSourceUser    HookSource = "user"    // The user's own agent config in $HOME (e.g. ~/.claude/settings.json).
+	HookSourcePlugin  HookSource = "plugin"  // An enabled plugin bundle.
+	HookSourceBuiltin HookSource = "builtin" // Kephal built-in guard (e.g. desktop input guard).
+)
+
+// ActiveHook is one hook that a runtime profile actually receives.
+type ActiveHook struct {
+	Key        string          `json:"key"`
+	Name       string          `json:"name"`
+	Event      HookEvent       `json:"event"`
+	Matcher    string          `json:"matcher,omitempty"`
+	Source     HookSource      `json:"source"`
+	Origin     ExtensionOrigin `json:"origin,omitempty"`
+	SourcePath string          `json:"source_path,omitempty"`
+	PluginID   string          `json:"plugin_id,omitempty"`
 }
 
 // ExtensionsState is the complete snapshot returned by extensions IPC endpoints.
@@ -705,6 +876,8 @@ type ExtensionsState struct {
 	Summaries       map[string]RuntimeIsolationSummary `json:"summaries,omitempty"`
 	SharedAgentsDir string                             `json:"shared_agents_dir,omitempty"`
 	DataDir         string                             `json:"data_dir,omitempty"`
+	// SkippedUserItems lists user-level items Kephal found but could not import.
+	SkippedUserItems []SkippedImport `json:"skipped_user_items,omitempty"`
 }
 
 // PiCompatLevel classifies how well a Pi plugin/package works inside Kephal's

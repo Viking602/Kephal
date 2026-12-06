@@ -199,6 +199,7 @@ func (a *App) buildExtensionsState(settings domain.ExtensionSettings, worktree, 
 		SharedAgentsDir: extensions.SharedAgentsDir(home),
 		DataDir:         a.dataDir,
 	}
+	_, state.SkippedUserItems = extensions.DiscoverUserPlugins(settings, home)
 	if includeHost {
 		state.HostSkills, state.HostMCPs = extensions.ScanHostCandidates(home, skills, mcps)
 		state.HostPlugins = extensions.ScanHostPlugins(home, unpackedPlugins)

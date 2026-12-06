@@ -47,6 +47,10 @@ func TestPiMaterializerZeroIntrusionIsolation(t *testing.T) {
 	}
 
 	settings := domain.DefaultExtensionSettings()
+	// Host isolation with user-level import switched off; the default-on import
+	// of ~/.pi/agent/mcp.json is covered by user_import_test.go.
+	userImportOff := false
+	settings.UserLevelImport = &userImportOff
 	prof, summary, err := Materialize(MaterializeOptions{
 		DataDir:            dataDir,
 		HomeDir:            home,

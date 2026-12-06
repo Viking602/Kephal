@@ -140,6 +140,10 @@ NODE_ENV = "production"
 	}
 
 	settings := domain.DefaultExtensionSettings()
+	// This test covers host isolation with user-level import switched off;
+	// the default-on import is covered by user_import_test.go.
+	userImportOff := false
+	settings.UserLevelImport = &userImportOff
 	// Disable shared-beta via override without touching ~/.agents/skills/shared-beta!
 	settings.SharedSkillOverrides[SharedSkillKey(domain.OriginSharedAgents, "shared-beta")] = domain.ExtensionOverride{
 		Disabled: true,

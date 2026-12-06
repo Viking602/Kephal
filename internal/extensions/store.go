@@ -213,6 +213,11 @@ func ValidateSettings(settings domain.ExtensionSettings) (domain.ExtensionSettin
 		hk.Name = strings.TrimSpace(hk.Name)
 		hk.Command = strings.TrimSpace(hk.Command)
 		hk.Matcher = strings.TrimSpace(hk.Matcher)
+		if pp := strings.TrimSpace(hk.ProjectPath); pp != "" {
+			hk.ProjectPath = filepath.Clean(pp)
+		} else {
+			hk.ProjectPath = ""
+		}
 		if hk.Event == "" {
 			return clean, fmt.Errorf("%w: hook %q has unsupported event", domain.ErrInvalid, hk.ID)
 		}

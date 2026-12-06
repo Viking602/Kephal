@@ -48,6 +48,14 @@ func (Codec) ArgsFor(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error
 	}
 
 	// Lightweight title generation runs stay strictly read-only with no tools, hooks, MCP, or session writes.
+	//
+	// disableAllHooks is intentional for these internal one-shot calls (title,
+	// reviewer, catalog probe): they run without tools, so tool guards have nothing
+	// to guard, and firing the user's SessionStart/Stop/UserPromptSubmit hooks for
+	// Kephal's own bookkeeping would cause side effects (notifications, blocked
+	// stops) the user never asked for. Real agent sessions get their hook set from
+	// the isolated profile's --settings file (see extensions.claudeMaterializer),
+	// which never sets disableAllHooks.
 	if t.Role == "title" {
 		args := []string{
 			"-p", "--input-format", "stream-json", "--output-format", "stream-json",

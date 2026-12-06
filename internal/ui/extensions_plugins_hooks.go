@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +21,7 @@ import (
 
 func (s *desktop) togglePluginEnabled(item domain.PluginItem, on bool) {
 	next := s.ext.state.Settings.Clone()
-	if item.Origin == domain.OriginSharedAgents || item.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Origin) {
 		ov := next.SharedPluginOverrides[item.Key]
 		ov.Disabled = !on
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -41,7 +42,7 @@ func (s *desktop) togglePluginEnabled(item domain.PluginItem, on bool) {
 
 func (s *desktop) setPluginRuntimes(item domain.PluginItem, updatedMask []string) {
 	next := s.ext.state.Settings.Clone()
-	if item.Origin == domain.OriginSharedAgents || item.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Origin) {
 		ov := next.SharedPluginOverrides[item.Key]
 		ov.Runtimes = updatedMask
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -416,7 +417,7 @@ func (s *desktop) mergePluginBadges(pluginID string, next []domain.PluginBadge) 
 
 func (s *desktop) toggleHookEnabled(item domain.HookItem, on bool) {
 	next := s.ext.state.Settings.Clone()
-	if item.Config.Origin == domain.OriginSharedAgents || item.Config.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredHookOrigin(item.Config.Origin) {
 		ov := next.SharedHookOverrides[item.Key]
 		ov.Disabled = !on
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -436,8 +437,12 @@ func (s *desktop) toggleHookEnabled(item domain.HookItem, on bool) {
 }
 
 func (s *desktop) setHookRuntimes(item domain.HookItem, updatedMask []string) {
+	if domain.RuntimeBoundOrigin(item.Config.Origin) != "" {
+		// Project-native and user-level hooks speak one runtime's payload contract; they stay bound to it.
+		return
+	}
 	next := s.ext.state.Settings.Clone()
-	if item.Config.Origin == domain.OriginSharedAgents || item.Config.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredHookOrigin(item.Config.Origin) {
 		ov := next.SharedHookOverrides[item.Key]
 		ov.Runtimes = updatedMask
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -482,6 +487,33 @@ func (s *desktop) openHookFormForNew() {
 	s.ext.hookCommand = ""
 	s.ext.hookTimeout = "30"
 	s.ext.hookModeIdx = 0 // Unified shim
+	s.ext.hookScopeIdx = 0
+	s.ext.hookScopePath = ""
+}
+
+// setProjectNativeHooks switches importing of project-native hook files
+// (.claude/settings*.json, .codex/hooks.json, .dimcode/hooks.json) on or off.
+func (s *desktop) setProjectNativeHooks(on bool) {
+	next := s.ext.state.Settings.Clone()
+	next.ProjectNativeHooks = &on
+	s.saveExtensionSettings(next, "")
+}
+
+// setUserLevelImport switches importing of the user's own agent config
+// (hooks, MCP servers, enabled Claude plugins in $HOME) on or off.
+func (s *desktop) setUserLevelImport(on bool) {
+	next := s.ext.state.Settings.Clone()
+	next.UserLevelImport = &on
+	s.saveExtensionSettings(next, "")
+}
+
+// hookScopeLabel returns a short label for a managed hook's project scope.
+func (s *desktop) hookScopeLabel(projectPath string) string {
+	pp := strings.TrimSpace(projectPath)
+	if pp == "" {
+		return s.tr("All projects")
+	}
+	return fmt.Sprintf(s.tr("Project: %s"), filepath.Base(pp))
 }
 
 func (s *desktop) openHookFormForEdit(cfg domain.HookConfig) {
@@ -506,6 +538,12 @@ func (s *desktop) openHookFormForEdit(cfg domain.HookConfig) {
 		s.ext.hookModeIdx = 1
 	} else {
 		s.ext.hookModeIdx = 0
+	}
+	s.ext.hookScopePath = strings.TrimSpace(cfg.ProjectPath)
+	if s.ext.hookScopePath != "" {
+		s.ext.hookScopeIdx = 1
+	} else {
+		s.ext.hookScopeIdx = 0
 	}
 }
 
@@ -535,16 +573,25 @@ func (s *desktop) saveHookForm() {
 	if s.ext.hookModeIdx == 1 {
 		mode = domain.HookModeNative
 	}
+	scopePath := ""
+	if s.ext.hookScopeIdx == 1 {
+		scopePath = firstNonEmptyStr(s.ext.hookScopePath, s.activeExtensionsProjectPath())
+		if scopePath == "" {
+			s.pushWarningToast(s.tr("Open a project to scope this hook to it"))
+			return
+		}
+	}
 	hk := domain.HookConfig{
-		ID:         id,
-		Name:       name,
-		Event:      ev,
-		Matcher:    strings.TrimSpace(s.ext.hookMatcher),
-		Command:    cmd,
-		TimeoutSec: timeout,
-		Mode:       mode,
-		Origin:     domain.OriginKephal,
-		Enabled:    true,
+		ProjectPath: scopePath,
+		ID:          id,
+		Name:        name,
+		Event:       ev,
+		Matcher:     strings.TrimSpace(s.ext.hookMatcher),
+		Command:     cmd,
+		TimeoutSec:  timeout,
+		Mode:        mode,
+		Origin:      domain.OriginKephal,
+		Enabled:     true,
 	}
 
 	next := s.ext.state.Settings.Clone()
@@ -963,7 +1010,7 @@ func (s *desktop) settingsPluginRow(c *ui.Context, p palette, pl domain.PluginIt
 						s.resetPluginRuntimes(pl)
 					})
 				}
-				if pl.Origin != domain.OriginSharedAgents && pl.Origin != domain.OriginProjectAgents {
+				if !domain.IsAutoDiscoveredOrigin(pl.Origin) {
 					delBtn := ui.ButtonBase(c.Key("ext-plugin-del-"+pl.Key)).Label(s.tr("Remove")).
 						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 					if delBtn.Hovered() {
@@ -1180,6 +1227,11 @@ func (s *desktop) settingsHooksSection(c *ui.Context, p palette, host ui.Element
 		filtered = append(filtered, item)
 	}
 
+	s.settingsHookSourcesGroup(c, p, narrow)
+	if s.ext.agentFilterRT != "" {
+		s.settingsActiveHooksGroup(c, p, s.ext.agentFilterRT)
+	}
+
 	s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Lifecycle hooks (%d)"), len(filtered)), func() {
 		if len(filtered) == 0 {
 			ui.Column(c).FillWidth().Padding(26, 18).AlignItems(ui.Center).Gap(6).Children(func() {
@@ -1238,8 +1290,16 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 						})
 					}
 					s.extensionOriginBadge(c, p, hk.Origin)
+					if !domain.IsAutoDiscoveredHookOrigin(hk.Origin) && hk.ProjectPath != "" {
+						ui.Row(c).Padding(1.5, 6).Radius(5).Background(settingsGlassTint(p, 0.42, 0.32)).Border(1, p.BorderSubtle).Children(func() {
+							ui.Text(c, s.hookScopeLabel(hk.ProjectPath)).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+						})
+					}
 				})
 				ui.Text(c, hk.Command).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+				if hk.SourcePath != "" && domain.IsAutoDiscoveredHookOrigin(hk.Origin) {
+					ui.Text(c, hk.SourcePath).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+				}
 				if hasTest {
 					switch {
 					case testRes.Error != "":
@@ -1263,7 +1323,11 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 			})
 
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-				if hk.Enabled {
+				if boundRT := domain.RuntimeBoundOrigin(hk.Origin); boundRT != "" {
+					ui.Row(c).Height(26).Padding(0, 9).Radius(7).AlignItems(ui.Center).Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle).Children(func() {
+						ui.Text(c, fmt.Sprintf(s.tr("Only %s"), runtimeShortName(boundRT))).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+					})
+				} else if hk.Enabled {
 					s.agentScopeSelector(c, p, "hk-"+item.Key, hk.Runtimes, func(rt string) bool {
 						return domain.HookEventSupportsRuntime(hk.Event, rt)
 					}, func(rt string) {
@@ -1277,7 +1341,7 @@ func (s *desktop) settingsHookRow(c *ui.Context, p palette, item domain.HookItem
 					s.testHookItem(hk)
 				})
 
-				if hk.Origin != domain.OriginSharedAgents && hk.Origin != domain.OriginProjectAgents {
+				if !domain.IsAutoDiscoveredHookOrigin(hk.Origin) {
 					editBtn := ui.ButtonBase(c.Key("ext-hk-edit-"+item.Key)).Label(s.tr("Edit")).
 						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
 					if editBtn.Hovered() {
@@ -1394,6 +1458,21 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 					FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle)
 			})
 
+			scopeProject := firstNonEmptyStr(s.ext.hookScopePath, s.activeExtensionsProjectPath())
+			if scopeProject != "" {
+				ui.Column(c).FillWidth().Gap(5).Children(func() {
+					ui.Text(c, s.tr("Scope")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
+					settingsGlassSegmented(c, p, "ext-hk-scope", []string{
+						s.tr("All projects"), s.hookScopeLabel(scopeProject),
+					}, clampInt(s.ext.hookScopeIdx, 0, 1), func(idx int) {
+						s.ext.hookScopeIdx = idx
+						if idx == 1 && s.ext.hookScopePath == "" {
+							s.ext.hookScopePath = scopeProject
+						}
+					})
+				})
+			}
+
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
 				settingsGlassSegmented(c, p, "ext-hk-mode", []string{
 					s.tr("Cross-agent shim (Recommended)"), s.tr("Native raw command"),
@@ -1411,6 +1490,116 @@ func (s *desktop) settingsHookFormCard(c *ui.Context, p palette) {
 					Loading: s.ext.saving,
 				}).OnClick(s.saveHookForm)
 			})
+		})
+	})
+}
+
+// settingsHookSourcesGroup explains how the hook set reaches each agent and
+// holds the project-native hook import switch.
+func (s *desktop) settingsHookSourcesGroup(c *ui.Context, p palette, narrow bool) {
+	settings := s.ext.state.Settings
+	s.settingsFlatGroup(c, p, s.tr("Hook enforcement"), func() {
+		ui.Column(c).FillWidth().Padding(12, 16).Gap(8).Children(func() {
+			ui.Text(c, s.tr("Kephal writes this hook set into every agent's isolated profile at launch, in each agent's native format. Agents cannot turn these hooks off from their own config; only an administrator's managed policy ranks higher.")).
+				FontSize(11.5).LineHeight(1.45).TextColor(p.TextSubtle)
+			row := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center)
+			if narrow {
+				row.Wrap()
+			}
+			row.Children(func() {
+				ui.Column(c).Grow(1).MinWidth(180).Gap(3).Children(func() {
+					ui.Text(c, s.tr("Honor project hook files")).FontSize(13).FontWeight(580).TextColor(p.Text)
+					ui.Text(c, s.tr("Import hooks from the project's .claude/settings.json, .claude/settings.local.json (Claude), .codex/hooks.json (Codex) and .dimcode/hooks.json (Dim) so project guards keep working. AGY and Pi: not supported (no project hook file).")).
+						FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle)
+				})
+				nebulaToggleSwitch(c, p, "ext-hk-project-native", s.tr("Honor project hook files"), settings.IsProjectNativeHooksEnabled(), s.ext.saving, func(next bool) {
+					s.setProjectNativeHooks(next)
+				})
+			})
+			urow := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center)
+			if narrow {
+				urow.Wrap()
+			}
+			urow.Children(func() {
+				ui.Column(c).Grow(1).MinWidth(180).Gap(3).Children(func() {
+					ui.Text(c, s.tr("Import user-level config")).FontSize(13).FontWeight(580).TextColor(p.Text)
+					ui.Text(c, s.tr("Carry what the agents load natively from your home folder into Kephal's isolated profiles, for chat sessions, CLI tabs and DAG nodes alike. Hooks: ~/.claude/settings.json, ~/.codex/hooks.json, ~/.gemini/config/hooks.json, ~/.dimcode/hooks.json. MCP servers: ~/.claude.json, ~/.codex/config.toml, ~/.gemini/config/mcp_config.json, ~/.pi/agent/mcp.json. Plugins: Claude enabledPlugins. Pi hooks: not supported. Switch single items off in the Hooks, MCP and Plugins lists.")).
+						FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle)
+				})
+				nebulaToggleSwitch(c, p, "ext-user-level-import", s.tr("Import user-level config"), settings.IsUserLevelImportEnabled(), s.ext.saving, func(next bool) {
+					s.setUserLevelImport(next)
+				})
+			})
+			if settings.IsUserLevelImportEnabled() {
+				for _, sk := range s.ext.state.SkippedUserItems {
+					ui.Text(c, fmt.Sprintf(s.tr("Not imported: %s %s (%s)"), sk.Kind, sk.Name, sk.Reason)).
+						FontSize(11).TextColor(p.Warning).MaxLines(2)
+				}
+			}
+		})
+	})
+}
+
+func (s *desktop) hookSourceLabel(src domain.HookSource) string {
+	switch src {
+	case domain.HookSourceKephal:
+		return s.tr("Kephal managed")
+	case domain.HookSourceShared:
+		return s.tr("Shared")
+	case domain.HookSourceProject:
+		return s.tr("Project")
+	case domain.HookSourceUser:
+		return s.tr("User")
+	case domain.HookSourcePlugin:
+		return s.tr("Plugin")
+	case domain.HookSourceBuiltin:
+		return s.tr("Built-in")
+	default:
+		return string(src)
+	}
+}
+
+// settingsActiveHooksGroup lists the hooks a new session of runtime rt receives
+// for the current project, with where each one came from.
+func (s *desktop) settingsActiveHooksGroup(c *ui.Context, p palette, rt string) {
+	sum := s.ext.state.Summaries[rt]
+	title := fmt.Sprintf(s.tr("Active hooks for %s sessions (%d)"), runtimeShortName(rt), len(sum.ActiveHooks))
+	s.settingsFlatGroup(c, p, title, func() {
+		ui.Column(c).FillWidth().Padding(8, 16).Gap(6).Children(func() {
+			if len(sum.ActiveMCPs) > 0 {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Text(c, s.tr("MCP servers:")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
+					for _, am := range sum.ActiveMCPs {
+						ui.Row(c.Key("ext-mcp-active-"+rt+"-"+am.Key)).Padding(1.5, 6).Radius(5).Gap(4).AlignItems(ui.Center).
+							Background(settingsGlassTint(p, 0.45, 0.36)).Border(1, p.BorderSubtle).Children(func() {
+							ui.Text(c, am.ID).Font(p.CodeFont).FontSize(10.5).TextColor(p.Text).SingleLine()
+							ui.Text(c, s.hookSourceLabel(am.Source)).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+						})
+					}
+				})
+			}
+			if len(sum.ActiveHooks) == 0 {
+				ui.Text(c, s.tr("No hooks are active. Built-in hook features (such as Claude's /goal) stay available.")).
+					FontSize(11.5).TextColor(p.TextSubtle)
+				return
+			}
+			for _, ah := range sum.ActiveHooks {
+				ui.Row(c.Key("ext-hk-active-" + rt + "-" + ah.Key)).FillWidth().Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Row(c).Padding(1.5, 7).Radius(6).Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).Children(func() {
+						ui.Text(c, string(ah.Event)).Font(p.CodeFont).FontSize(10.5).FontWeight(600).TextColor(p.Accent).SingleLine()
+					})
+					ui.Text(c, ah.Name).FontSize(12).FontWeight(560).TextColor(p.Text).SingleLine()
+					ui.Row(c).Padding(1.5, 6).Radius(5).Background(settingsGlassTint(p, 0.45, 0.36)).Border(1, p.BorderSubtle).Children(func() {
+						ui.Text(c, s.hookSourceLabel(ah.Source)).FontSize(10.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+					})
+					if ah.Matcher != "" {
+						ui.Text(c, "matcher: "+ah.Matcher).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+					}
+					if ah.SourcePath != "" {
+						ui.Text(c, ah.SourcePath).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+					}
+				})
+			}
 		})
 	})
 }
