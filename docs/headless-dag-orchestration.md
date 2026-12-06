@@ -271,8 +271,10 @@ type DAGEdge struct {
 3. 检查发生在 `w` 执行之前，所以不会多跑一轮无用的修复。例：`pr_merge` 中 `n4` 第 4 次选择 `retry` 时，`n6` 已执行 3 次，`n4` 改走 `human`。
 
 #### 规则 5：未连线端口（Unconnected Port）判定
-- **叶节点（`len(outEdges) == 0`）**：输出任意合法端口均算该分支成功到达终点（`done`），端口名并入运行结果的 `terminal_ports`。
-- **非叶节点（`len(outEdges) > 0`）**：若选中的某个 `port` 在图中**没有任何出边绑定**，说明发生了模板未接住的异常分支（例如测试跑出 `env_error` 但画布未连错误处理线）→ **立即将整次运行判为 `failed`**，并在摘要中明确指出未接住的节点与端口，绝不静默绿灯放过。
+- **终态端口（terminal port）= 任意节点上没有任何出边（正向边或回边）绑定的输出端口**，不论该节点是否还有其他已连线端口。例如分诊节点输出 `tasks / needs_human / no_defects`，只有 `tasks` 连线，则 `needs_human`、`no_defects` 都是终态端口。
+- 节点选中终态端口时，该分支在此结束（下游按互斥分支规则级联 skip），端口名并入运行结果的 `terminal_ports`；所有分支结束后运行完成。
+- `success_ports` 必须是终态端口的子集（保存校验）；运行结果中的终态端口全部属于 `success_ports` 时 `kephal flow run/wait` 以成功退出码返回，否则返回失败退出码。未声明 `success_ports` 时所有终态端口都算成功，因此有“异常出口”（如 `env_error`、`needs_human`）的工作流应显式声明 `success_ports`，以免未接线的异常端口被当成成功。
+- `FLOW.md` frontmatter 的 `terminal_ports` 与 `kephal flow inspect` 按同一规则生成。
 
 ### 4.3 内置模板可执行化修正
 
@@ -766,7 +768,7 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 | 阶段 | 核心交付内容 | 涉及主要文件 | 验收标准（DoD） |
 |---|---|---|---|
 | **Phase 1**<br>Daemon 常驻 + 指纹握手 + 环境变量净化 | 1. `BuildFingerprint` 与空闲旧 Daemon 自动热替换<br>2. `EnsureDaemon` 独立后台拉起（`Setsid` + 日志轮转）<br>3. GUI 改为纯客户端（不再进程内托管 Daemon），浏览器引擎只走 sidecar<br>4. Daemon 轻量化：界面后台任务按 GUI 连接启停，空闲 10 分钟自动退出<br>5. 非 PTY 子进程剥离 `OSC7577_TOKEN` | `internal/buildinfo/`<br>`internal/cli/session.go`<br>`internal/cli/daemon.go`<br>`internal/runtime/`<br>`internal/ui/`<br>`internal/browser/manager.go` | • 不开 GUI 执行 CLI 自动拉起后台 daemon<br>• 关闭 GUI 后 Daemon 与运行继续<br>• 没有 GUI 时，Daemon 不拉起浏览器引擎，也不运行配额轮询<br>• 空闲 10 分钟后 Daemon 自动退出，下一次调用重新拉起<br>• 重新编译二进制后空闲 daemon 自动平滑重启为新版 |
-| **Phase 2**<br>`MD + JSON` 包加载器 + SQLite 存储层 | 1. `010_dag_runs.sql` 三张表与 Store CRUD<br>2. `.kephal/{flows,nodes}` 与全局目录解析、`FLOW.md`/`NODE.md` 生成与解析<br>3. 内置三模板闭环连线与 `BackEdge`/`Join`/`MaxLoops` 校验 | `internal/store/migrations/010_dag_runs.sql`<br>`internal/store/dag.go`<br>`internal/tern/dag.go`<br>`internal/tern/nodes.go` | • 单测覆盖正向汇合、不可达分支级联 skip、有界回环重置、超限拦截、未连线端口判败、未标注回边的成环图被拒绝<br>• Store 读写与崩溃恢复状态迁移单测通过 |
+| **Phase 2**<br>`MD + JSON` 包加载器 + SQLite 存储层 | 1. `010_dag_runs.sql` 三张表与 Store CRUD<br>2. `.kephal/{flows,nodes}` 与全局目录解析、`FLOW.md`/`NODE.md` 生成与解析<br>3. 内置三模板闭环连线与 `BackEdge`/`Join`/`MaxLoops` 校验 | `internal/store/migrations/010_dag_runs.sql`<br>`internal/store/dag.go`<br>`internal/tern/dag.go`<br>`internal/tern/nodes.go` | • 单测覆盖正向汇合、不可达分支级联 skip、有界回环重置、超限拦截、未连线端口作为终态端口、未标注回边的成环图被拒绝<br>• Store 读写与崩溃恢复状态迁移单测通过 |
 | **Phase 3**<br>DAG 执行引擎 + 节点内部 `dag_node_result` | 1. `internal/app/dag_engine.go` 调度协程与黑板目录落盘<br>2. 对接 `adapter.Execute`、`workspace.Verify`、`judge`、并行写入的改动归属与只读目录事后篡改拦截（违规改动先备份）<br>3. 内部 MCP 注入 `dag_node_result` | `internal/app/dag_engine.go`<br>`internal/app/dag_rpc.go`<br>`internal/app/tools.go`<br>`internal/tools/mcp.go` | • 三节点闭环（`claude 分析 -> shell 测试 <-> codex 修复`）在无 GUI 下完整跑通<br>• 故意篡改只读 `tests/` 能被自动还原并打回<br>• Daemon 模拟重启后能恢复未完运行<br>• `rw` 路径不相交的两个可写节点并行执行，改动归属正确 |
 | **Phase 4**<br>Agents as CLI + OSC 7501 带外通道 + 人工门禁 (A→B) | 1. `kephal flow` 与 `kephal node` 全套子命令与极简 stdout 格式<br>2. `/dev/tty` + `KEPHAL_PANE_ID` 双路 OSC 7501 发射器<br>3. `internal/platform/notify_*.go` XDG 系统通知 + `--human-timeout` 转 `exit 2` 交接<br>4. OSC 7577 宿主支持与 CLI 上报（见 8.4） | `internal/cli/flow.go`<br>`internal/cli/osc7501.go`<br>`internal/platform/notify_*.go`<br>`internal/app/terminal.go`<br>`internal/terminal/` | • 管道捕获 `kephal flow run` 的 stdout/stderr 零进度杂音，而终端标签实时显示节点进度与 `blocked` 徽章<br>• 启动后首行输出 `run_id`；杀掉 CLI 后运行继续，`flow wait` 可续等<br>• `human` 节点拉起桌面通知；设 `--human-timeout 2s` 验证返回 `exit 2`，随后 `resolve --wait` 无损续跑完成<br>• 在 Kephal 终端中运行支持 OSC 7577 的程序（如 `pi`），重启 Daemon 后该面板恢复原会话；`mac` 错误的报文被忽略 |
 | **Phase 5**<br>外部动态 MCP (`--external`) + GUI 画布运行态联动 | 1. `kephal mcp --external`：通用工具、MCP Tasks 扩展（受理回执 + 完成通知）与进度通知<br>2. GUI 画布订阅 `events` 实时渲染节点状态颜色与门禁一键放行卡片 | `internal/tools/mcp_external.go`<br>`internal/cli/cli.go`<br>`internal/tern/studio_page.go`<br>`internal/ui/` | • Claude Code 中 `flow_run` 立即返回任务回执，运行结束后主 Agent 收到结果<br>• Codex 中 `flow_run` 加 `flow_wait` 跑通同一个流程<br>• 重启 `kephal mcp --external` 后，同一个 `taskId` 仍可查询<br>• 中途打开 GUI 能实时看到画布节点跳动并点击放行人工门禁 |

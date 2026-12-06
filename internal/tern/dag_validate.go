@@ -172,21 +172,21 @@ func ValidateWorkflow(rw ResolvedWorkflow) []ValidationError {
 		}
 	}
 
-	// 6. SuccessPorts must be a subset of forward-DAG leaf node outputs.
+	// 6. SuccessPorts must be terminal ports: unconnected output ports of any node.
 	if len(rw.Workflow.SuccessPorts) > 0 {
-		leafOutputs := make(map[string]bool)
+		terminal := make(map[string]bool)
 		for _, id := range nodeOrder {
-			if fwdOutCount[id] == 0 {
-				for _, p := range nodesByID[id].Outputs {
-					leafOutputs[p] = true
+			for _, p := range nodesByID[id].Outputs {
+				if !OutputPortConnected(rw.Workflow.Edges, id, p) {
+					terminal[p] = true
 				}
 			}
 		}
 		for _, sp := range rw.Workflow.SuccessPorts {
-			if !leafOutputs[sp] {
+			if !terminal[sp] {
 				errs = append(errs, ValidationError{
 					Code:    "invalid_success_port",
-					Message: fmt.Sprintf("success_port %q is not declared by any leaf node", sp),
+					Message: fmt.Sprintf("success_port %q is not an unconnected output port of any node", sp),
 				})
 			}
 		}
