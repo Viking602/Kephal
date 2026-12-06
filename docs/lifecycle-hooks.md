@@ -25,62 +25,73 @@ hooks for <agent> sessions**. This is the exact list the next session for the
 current project receives, with the source of each hook (Kephal managed / project /
 shared / plugin / built-in) and its source file.
 
-## User-level import
+## Host config: follow live or import a copy
 
-When you run an agent directly, it loads its user config from your home folder.
-Kephal's isolated profiles hide that config. **Import user-level config** is on by
-default (Settings → Hooks → Hook enforcement). It carries that config into the
-isolated profile of the runtime that declared it, for every launch path: chat
-sessions, CLI tabs and DAG nodes all go through the same materializer.
+When you run an agent directly, it loads its own config from your home folder.
+Kephal's isolated profiles hide that config. **Settings → Extensions → Host
+Import** (本机导入) is the one place that handles it, with its Skills / MCP /
+Plugins / Hooks tabs and agent filter. Each hook, MCP server and plugin found
+there has one of three states:
 
-| Runtime | Hooks | MCP servers | Plugins |
+| State | Meaning |
+| --- | --- |
+| **Live** | Read from the host file at every launch and carried into the isolated profile of the runtime that declared it. This covers chat sessions, CLI tabs and DAG nodes; they all share one launch plan. |
+| **Imported** | A Kephal copy exists (the Import button). The copy is what loads, so the live item is not loaded as well. |
+| **Not loaded** | Shown with the reason: switched off, follow-live is off, not enabled natively, or the same item already loads from another source. |
+
+**Follow host config live** is on by default. It sits at the top of the Host Import
+tab, and each live item also has its own switch.
+
+| Runtime | Hooks followed live | MCP servers followed live | Plugins followed live |
 | --- | --- | --- | --- |
 | Claude Code | `~/.claude/settings.json` `hooks` | `~/.claude.json` top-level `mcpServers` | `enabledPlugins` in `~/.claude/settings.json`, resolved through `~/.claude/plugins/installed_plugins.json` and unpacked by the regular plugin pipeline (skills, MCP servers including inline manifest `mcpServers`, hooks) |
-| Codex | `~/.codex/hooks.json` (hooks inside `config.toml`: not supported) | `~/.codex/config.toml` `[mcp_servers.*]` | — |
-| AGY | `~/.gemini/config/hooks.json` | `~/.gemini/config/mcp_config.json` | — |
-| Pi | not supported (Pi extensions are code) | `~/.pi/agent/mcp.json` | — |
+| Codex | `~/.codex/hooks.json` (hooks inside `config.toml`: not supported) | `~/.codex/config.toml` `[mcp_servers.*]` | not supported (use Import) |
+| AGY | `~/.gemini/config/hooks.json` | `~/.gemini/config/mcp_config.json` | not supported (use Import) |
+| Pi | not supported (Pi extensions are code) | `~/.pi/agent/mcp.json` | not supported (use Import) |
 | Dim | `~/.dimcode/hooks.json` | — | — |
 
-How imported items behave:
+How live items behave:
 
-- **Hooks** are `command` hooks. They run through the shim with that runtime's
-  protocol, so they get `extra` while stdout, stderr and exit codes pass through.
-  A file that sets `disableAllHooks: true` is skipped.
-- **MCP servers** are merged into the profile's strict MCP config. Env values and
-  headers are copied as-is into that 0600 profile file and are never logged.
-  Kephal-managed and `.agents` servers win on a name clash. By default each server
-  reaches only the runtime whose file declared it. The agent scope picker can widen
-  it, for example to send a `~/.claude.json` server to AGY.
-- **Plugins:** an enabled plugin that is not installed, or whose folder is not a
-  recognized plugin layout, is listed as *Not imported* with the reason.
-- Imported items appear in the Hooks, MCP and Plugins lists with a
-  `User · <agent>` badge and their own switch. They also appear in **Active hooks
-  for <agent> sessions** (hooks and MCP servers) with source `user`.
+- **Hooks** run through `kephal hook-shim` with the declaring runtime's protocol.
+  stdout, stderr and exit codes pass through, and the payload gets `extra`.
+  Imported copies of hooks run as native commands and do **not** get `extra`; the
+  Hooks tab says so. A file that sets `disableAllHooks: true` is not followed.
+- **MCP servers:** env values and headers are copied as-is into the runtime's
+  0600 profile file and are never logged. A server reaches only the runtime whose
+  config declared it, unless its agent scope widens it.
+  `mcpServers` in `~/.claude/settings.json` is listed but not loaded, because
+  Claude Code itself does not read it.
+- **Nothing loads twice:**
+  - hooks are compared by event, matcher and command. The matcher is included
+    because plugins such as context-mode register one script for several
+    matchers;
+  - MCP servers are compared by ID or endpoint;
+  - plugins are compared by canonical path or ID.
 
-Each per-item switch is persisted in `<dataDir>/extensions.json`, for example:
+  A Kephal copy wins, and an equal project or `.agents` item wins over the host
+  item. Inside one launch, identical hooks from any two sources also run once.
+
+Each per-item choice is persisted in `<dataDir>/extensions.json` (for example
+`~/.kephal/extensions.json`), keyed by the Host Import candidate key
+`<origin>:<id>`:
 
 ```json
 {
-  "user_level_import": true,
+  "host_live": true,
   "shared_mcp_overrides": {
-    "user-mcp:user-claude:jcodemunch": {"disabled": true},
-    "user-mcp:user-pi:jcodemunch": {"disabled": true}
+    "host-claude:jcodemunch": {"disabled": true},
+    "host-claude:trilium": {"disabled": true},
+    "host-pi:jcodemunch": {"disabled": true}
   },
-  "shared_hook_overrides": {"user-hook:user-claude:<id>": {"disabled": true}},
-  "shared_plugin_overrides": {"user-plugin:user-claude:<name>@<marketplace>": {"disabled": true}}
+  "shared_hook_overrides": {"host-claude:<hook id>": {"disabled": true}},
+  "shared_plugin_overrides": {"host-claude:<plugin id>": {"disabled": true}}
 }
 ```
 
-Key formats:
-
-- `user-mcp:<origin>:<server id>`
-- `user-plugin:user-claude:<enabledPlugins key>`
-- `user-hook:<origin>:<hook id>`
-
-`<origin>` is one of `user-claude`, `user-codex`, `user-agy`, `user-pi` or
-`user-dim`. Hook IDs are listed under `hooks[].key` in the output of
-`kephal ctl extensions.get`. To change the settings from the command line, send the
-whole edited settings object back with `kephal ctl extensions.save '<json>'`.
+The keys are listed under `host_hooks[].key`, `host_mcps[].key` and
+`host_plugins[].key` in `kephal ctl extensions.get '{"include_host":true}'`. To
+change the settings from the command line, send the whole edited settings object
+back with `kephal ctl extensions.save '<json>'`.
 
 ## How each runtime gets the hook set
 
