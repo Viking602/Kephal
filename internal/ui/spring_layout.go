@@ -2019,7 +2019,6 @@ func sidebarEtchedDivider(c *ui.Context, p palette, key string) {
 // atelierExpandedSidebar renders the single-column expanded sidebar inside the morphing
 // floating card with 1:1 control parity with the 48px minimal icon rail.
 func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelierChrome, t domain.Thread, found, canDockExpanded bool) {
-	projects := s.sortedVisibleProjects()
 	query := strings.ToLower(strings.TrimSpace(s.search))
 	now := c.Now()
 	var activeThreads []domain.Thread
@@ -2145,29 +2144,7 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 			} else {
 				ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Padding(0, 4, 0, 0).ScrollbarInsets(4, 0, 6, 0).Children(func() {
 					// Breathable borderless scope & live-filter strip (scrolls smoothly with sessions).
-					if len(projects) > 0 {
-						ui.Row(c.Key("sidebar-proj-scope-row")).FillWidth().Padding(8, 12, 2, 10).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-							ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-								s.sidebarProjectFilterPopover(c, p, true)
-							})
-							addBtn := ui.ButtonBase(c.Key("add-project")).Label(s.tr("Add project")).Size(28, 28).Radius(7.5).Center().
-								Disabled(!s.connected).Background(ui.Transparent).Border(1, ui.Transparent).
-								Cursor(ui.CursorPointer).Shrink(0).Transition(p.Transition)
-							addFg := p.IconMuted
-							if !s.connected {
-								addBtn.Opacity(0.45).Cursor(ui.CursorNotAllowed)
-							} else if addBtn.Hovered() {
-								addBtn.Background(p.SidebarRowHover)
-								addFg = p.Text
-							}
-							addBtn.Children(func() { ui.Icon(c, kubai.FolderPlus()).FontSize(15).TextColor(addFg) }).OnClick(func() {
-								armModalTriggerFocus(addBtn, "project-picker", addBtn.FocusVisible())
-								s.pickProject()
-							})
-							syncModalTriggerFocus(addBtn, "project-picker", s.picker.open, s.settings || s.paletteOpen)
-							overlay.Tooltip(c, addBtn, s.tr("Add project"), overlay.TooltipProps{})
-						})
-					}
+					s.sidebarProjectScopeRow(c, p)
 
 					ui.Row(c.Key("sidebar-running-filter")).FillWidth().Padding(4, 12, 6, 14).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 						if len(liveThreads) > 0 {

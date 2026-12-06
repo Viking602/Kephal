@@ -341,6 +341,13 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 			name = fmt.Sprintf("%s CLI", strings.ToUpper(agentKind))
 		}
 	}
+	// The launchpad carries an explicit project pick; quick spawns follow the sidebar scope.
+	projectID := s.activeBoardProjectID()
+	if !s.workbench.composingCLI {
+		if only := s.sidebarSingleFilterProjectID(); only != "" {
+			projectID = only
+		}
+	}
 	s.workbench.composingCLI = false
 	s.ensureCLICapsDefaults()
 	cfg := domain.NormalizeCLITerminalConfig(s.cliTerm.draft)
@@ -372,7 +379,7 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 	}
 	var created app.TernTab
 	params := app.TernSpawnParams{
-		ProjectID:     s.activeBoardProjectID(),
+		ProjectID:     projectID,
 		Name:          name,
 		AgentKind:     agentKind,
 		InitialPrompt: prompt,

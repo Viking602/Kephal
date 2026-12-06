@@ -189,7 +189,10 @@ func (s *desktop) openNewCLISession() {
 	if s.workbench.cliAgent == "" {
 		s.workbench.cliAgent = "claude"
 	}
-	if s.project == "" {
+	if only := s.sidebarSingleFilterProjectID(); only != "" {
+		// Exactly one project is selected in the sidebar scope: new terminals start there.
+		s.project = only
+	} else if s.project == "" {
 		if vis := s.sortedVisibleProjects(); len(vis) > 0 {
 			s.project = vis[0].ID
 		} else if len(s.snapshot.Projects) > 0 {
@@ -729,8 +732,16 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 	}
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	chrome := resolveAtelierChrome(p)
-	tabs := s.workbench.ternStatus.Tabs
+	tabs := make([]app.TernTab, 0, len(s.workbench.ternStatus.Tabs))
+	for _, tb := range s.workbench.ternStatus.Tabs {
+		if s.cliTabMatchesSidebarFilter(tb) {
+			tabs = append(tabs, tb)
+		}
+	}
 	zh := s.isZH()
+
+	// Same project scope control as the session sidebar (全部项目 · N ⌃⌄ + add project).
+	s.sidebarProjectScopeRow(c, p)
 
 	ui.Row(c.Key("sb-cli-hdr")).FillWidth().Padding(10, 12, 6, 14).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 		lbl := "Terminals"
@@ -839,6 +850,9 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 				if zh {
 					emptyTitle = "暂无运行中的终端"
 					quickLbl = "打开本地 Shell"
+				}
+				if len(s.workbench.ternStatus.Tabs) > 0 && (len(s.activeFilterProjectIDs()) > 0 || s.filterActiveOnly) {
+					emptyTitle = s.tr("No matching sessions.")
 				}
 				ui.Column(c.Key("sb-cli-empty")).FillWidth().Padding(14, 6, 6, 6).Gap(8).AlignItems(ui.Start).Transition(rowTr).Children(func() {
 					ui.Text(c, emptyTitle).FontSize(11.5).TextColor(p.TextSubtle).Padding(0, 4)
