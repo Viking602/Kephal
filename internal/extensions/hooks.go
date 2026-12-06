@@ -32,6 +32,134 @@ func SharedHookKey(origin domain.ExtensionOrigin, id string) string {
 	return "shared-hook:" + s
 }
 
+// ProjectNativeHookKey returns the canonical override key for a hook imported
+// from a project's own agent config file (e.g. .claude/settings.local.json).
+func ProjectNativeHookKey(origin domain.ExtensionOrigin, id string) string {
+	return "project-native-hook:" + string(origin) + ":" + strings.ToLower(strings.TrimSpace(id))
+}
+
+// projectNativeHookFiles lists, per runtime, the project-relative files whose
+// hooks the runtime would normally load itself but which Kephal's isolated
+// profile hides (Claude runs with --setting-sources=, Codex/Dim use a private
+// home). Runtimes absent here have no project hook file Kephal knows how to read.
+var projectNativeHookFiles = []struct {
+	Runtime string
+	Origin  domain.ExtensionOrigin
+	Rel     []string
+}{
+	{"claude", domain.OriginProjectClaude, []string{".claude/settings.json", ".claude/settings.local.json"}},
+	{"codex", domain.OriginProjectCodex, []string{".codex/hooks.json"}},
+	{"dim", domain.OriginProjectDim, []string{".dimcode/hooks.json"}},
+}
+
+// ProjectNativeHookRuntimes reports which runtimes Kephal can import project-native hooks for.
+func ProjectNativeHookRuntimes() []string {
+	out := make([]string, 0, len(projectNativeHookFiles))
+	for _, f := range projectNativeHookFiles {
+		out = append(out, f.Runtime)
+	}
+	return out
+}
+
+// fileDisablesAllHooks reports whether a Claude-style settings document sets
+// "disableAllHooks": true; the project explicitly turned its own hooks off.
+func fileDisablesAllHooks(raw []byte) bool {
+	var doc struct {
+		DisableAllHooks bool `json:"disableAllHooks"`
+	}
+	return json.Unmarshal(raw, &doc) == nil && doc.DisableAllHooks
+}
+
+// DiscoverProjectNativeHooks reads hooks a project declares in its own agent
+// config files (see projectNativeHookFiles). Each hook is bound to the runtime
+// whose file declared it, runs as a native command (its payload contract is that
+// runtime's), and can be disabled through SharedHookOverrides.
+func DiscoverProjectNativeHooks(settings domain.ExtensionSettings, worktree string) []domain.HookItem {
+	root := strings.TrimSpace(worktree)
+	if root == "" || !settings.IsProjectNativeHooksEnabled() {
+		return nil
+	}
+	var out []domain.HookItem
+	for _, f := range projectNativeHookFiles {
+		for _, rel := range f.Rel {
+			path := filepath.Join(root, filepath.FromSlash(rel))
+			raw, err := os.ReadFile(path)
+			if err != nil || fileDisablesAllHooks(raw) {
+				continue
+			}
+			for _, hk := range ParseHooksJSON(raw, f.Origin, path, "") {
+				hk.ID = Slugify(filepath.Base(rel) + "-" + hk.ID)
+				hk.Name = fmt.Sprintf("%s · %s", hk.Event, rel)
+				hk.Mode = domain.HookModeNative
+				hk.Runtimes = []string{f.Runtime}
+				key := ProjectNativeHookKey(f.Origin, hk.ID)
+				if settings.SharedHookOverrides[key].Disabled {
+					hk.Enabled = false
+				}
+				out = append(out, domain.HookItem{Key: key, Config: hk.Clone()})
+			}
+		}
+	}
+	return out
+}
+
+// HookScopeAllows reports whether a hook's project scope matches the session's
+// repository (projectPath) or checkout (worktree). Unscoped hooks always match.
+func HookScopeAllows(hk domain.HookConfig, projectPath, worktree string) bool {
+	scope := canonicalDirKey(hk.ProjectPath)
+	if scope == "" {
+		return true
+	}
+	for _, candidate := range []string{projectPath, worktree} {
+		if k := canonicalDirKey(candidate); k != "" && k == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// HookSourceOf classifies where a resolved hook item came from.
+func HookSourceOf(item domain.HookItem) domain.HookSource {
+	switch {
+	case item.PluginID != "" || strings.HasPrefix(item.Key, "plugin:"):
+		return domain.HookSourcePlugin
+	case strings.HasPrefix(item.Key, "builtin-hook:"):
+		return domain.HookSourceBuiltin
+	case item.Config.Origin == domain.OriginSharedAgents:
+		return domain.HookSourceShared
+	case item.Config.Origin == domain.OriginProjectAgents || domain.RuntimeIDFromProjectOrigin(item.Config.Origin) != "":
+		return domain.HookSourceProject
+	default:
+		return domain.HookSourceKephal
+	}
+}
+
+// ActiveHooksSummary converts resolved hook items into the per-runtime summary
+// shown in Settings ("which hooks does this session get, and from where").
+func ActiveHooksSummary(items []domain.HookItem) []domain.ActiveHook {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]domain.ActiveHook, 0, len(items))
+	for _, it := range items {
+		name := it.Config.Name
+		if name == "" {
+			name = it.Config.ID
+		}
+		out = append(out, domain.ActiveHook{
+			Key:        it.Key,
+			Name:       name,
+			Event:      it.Config.Event,
+			Matcher:    it.Config.Matcher,
+			Source:     HookSourceOf(it),
+			Origin:     it.Config.Origin,
+			SourcePath: it.Config.SourcePath,
+			PluginID:   it.PluginID,
+		})
+	}
+	return out
+}
+
 // ManagedHookKey returns the canonical key for a Kephal-managed hook.
 func ManagedHookKey(id string) string {
 	return "managed-hook:" + strings.ToLower(strings.TrimSpace(id))
@@ -172,7 +300,10 @@ func ParseHooksJSON(raw []byte, origin domain.ExtensionOrigin, sourcePath, plugi
 }
 
 // DiscoverVisibleHooks discovers all lifecycle hooks visible and manageable in Kephal:
-// project .agents/hooks.json, global ~/.agents/hooks.json, and Kephal-managed hooks.
+// project .agents/hooks.json, the project's native agent hook files (when
+// ExtensionSettings.ProjectNativeHooks is on), global ~/.agents/hooks.json, and
+// Kephal-managed hooks. Managed hooks scoped to another project are still listed
+// here (so Settings can edit them); buildResolvedPlan applies the scope.
 func DiscoverVisibleHooks(settings domain.ExtensionSettings, home, worktree string) []domain.HookItem {
 	var out []domain.HookItem
 	seenKey := make(map[string]struct{})
@@ -208,6 +339,13 @@ func DiscoverVisibleHooks(settings domain.ExtensionSettings, home, worktree stri
 
 	for _, root := range ProjectAgentsRoots(worktree) {
 		addShared(filepath.Join(root, "hooks.json"), domain.OriginProjectAgents)
+	}
+	for _, it := range DiscoverProjectNativeHooks(settings, worktree) {
+		if _, dup := seenKey[it.Key]; dup {
+			continue
+		}
+		seenKey[it.Key] = struct{}{}
+		out = append(out, it)
 	}
 	for _, root := range SharedAgentsRoots(home) {
 		addShared(filepath.Join(root, "hooks.json"), domain.OriginSharedAgents)

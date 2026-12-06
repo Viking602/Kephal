@@ -142,6 +142,7 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 		EnabledPluginCount: len(plan.EnabledPlugins),
 		EnabledHookCount:   len(plan.EnabledHooks),
 		SystemItemCount:    len(plan.SystemItems),
+		ActiveHooks:        ActiveHooksSummary(plan.EnabledHooks),
 	}
 
 	if !opts.Settings.IsCleanStartupEnabled() {
@@ -163,7 +164,9 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 
 	unlock := lockMaterializer(rt)
 	defer unlock()
-	return m.Materialize(opts, plan)
+	prof, sum, err := m.Materialize(opts, plan)
+	sum.ActiveHooks = summary.ActiveHooks
+	return prof, sum, err
 }
 
 // MaterializeEphemeral builds a strictly 0-intrusion isolated profile under
@@ -481,6 +484,7 @@ func SummarizeAll(settings domain.ExtensionSettings, home, worktree, projectPath
 			EnabledHookCount:   len(plan.EnabledHooks),
 			SystemItemCount:    len(plan.SystemItems),
 			IsolatedSources:    isolatedSourcesForRuntime(rt),
+			ActiveHooks:        ActiveHooksSummary(plan.EnabledHooks),
 		}
 	}
 	return out
@@ -635,7 +639,8 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 	var enabledHooks []domain.HookItem
 	for _, hk := range visibleHooks {
 		effEnabled := applyBoolOverride(hk.Config.Enabled, projOv.Hooks, hk.Key)
-		if effEnabled && domain.RuntimeFilterAllows(hk.Config.Runtimes, opts.Runtime) && domain.HookEventSupportsRuntime(hk.Config.Event, opts.Runtime) {
+		if effEnabled && HookScopeAllows(hk.Config, opts.ProjectPath, opts.Worktree) &&
+			domain.RuntimeFilterAllows(hk.Config.Runtimes, opts.Runtime) && domain.HookEventSupportsRuntime(hk.Config.Event, opts.Runtime) {
 			enabledHooks = append(enabledHooks, hk)
 		}
 	}

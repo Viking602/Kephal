@@ -265,7 +265,7 @@ func DiscoverVisibleSkills(settings domain.ExtensionSettings, home, worktree str
 
 func originRank(o domain.ExtensionOrigin) int {
 	switch o {
-	case domain.OriginProjectAgents:
+	case domain.OriginProjectAgents, domain.OriginProjectClaude, domain.OriginProjectCodex, domain.OriginProjectDim:
 		return 0
 	case domain.OriginKephal:
 		return 1
