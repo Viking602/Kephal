@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
+
+	"kephal/internal/domain"
 )
 
 // NodeProperty defines a configurable form field exposed by a Node Plugin in the Template Editor.
@@ -40,6 +42,9 @@ type NodeRunner struct {
 	Runtime       string   `json:"runtime,omitempty"` // "claude", "codex", "agy", "mude-1.0", "openjev-9b", "shell"
 	Command       []string `json:"command,omitempty"` // e.g. ["sh", "entrypoint.sh"] or ["python3", "entrypoint.py"]
 	MinConfidence float64  `json:"min_confidence,omitempty"`
+	// Model / Effort are the default agent model and reasoning effort for agent runners.
+	Model  string             `json:"model,omitempty"`
+	Effort domain.EffortLevel `json:"effort,omitempty"`
 }
 
 // NodePlugin represents a declarative reusable node package (`nodes/<id>/node.json` + script/prompt).
@@ -56,8 +61,10 @@ type NodePlugin struct {
 	Runner      NodeRunner     `json:"runner"`
 	ScriptName  string         `json:"script_name,omitempty"`
 	ScriptBody  string         `json:"script_body,omitempty"`
-	PluginDir   string         `json:"-"`
-	Builtin     bool           `json:"builtin,omitempty"`
+	// Extra is default node identity metadata (e.g. {"agent_type": "..."}).
+	Extra     map[string]string `json:"extra,omitempty"`
+	PluginDir string            `json:"-"`
+	Builtin   bool              `json:"builtin,omitempty"`
 }
 
 func (m *Manager) nodesDir() string {

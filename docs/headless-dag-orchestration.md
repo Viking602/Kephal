@@ -207,6 +207,9 @@ type DAGNode struct {
     Desc       string            `json:"desc,omitempty"`
     Prompt     string            `json:"prompt,omitempty"`
     PropValues map[string]string `json:"prop_values,omitempty"`
+    Model      string             `json:"model,omitempty"`  // agent runner 的模型（空 = 运行时默认），如 claude-opus-5-5、magpie/devin/swe-2-1、gemini-4-neon
+    Effort     domain.EffortLevel `json:"effort,omitempty"` // agent runner 的推理强度：low|medium|high|xhigh|max|ultra（空 = 运行时默认）
+    Extra      map[string]string  `json:"extra,omitempty"`  // 节点身份元数据，如 {"agent_type": "blackbox-test-writer"}
 }
 
 type DAGEdge struct {
@@ -222,6 +225,9 @@ type DAGEdge struct {
 **节点解析规则**（实例字段与插件字段重复时）：
 - 运行启动时，引擎按 `PluginID` 读取插件，生成“有效节点”并写入快照。运行期间不再读取插件目录，所以 `resume` 执行的内容与启动时一致。
 - 实例字段非空时覆盖插件默认值（`Runner`、`Outputs`、`Prompt`、`SandboxCfg`、`PropValues`）。
+- `Model` / `Effort` 同理：实例非空时覆盖插件 `runner.model` / `runner.effort`（`node.json` 中 `"runner": {"kind": "agent", "runtime": "pi", "model": "magpie/devin/swe-2-1", "effort": "medium"}`）。`Extra` 按键合并，实例键覆盖插件 `extra` 中的同名键。三者都写入运行快照中的有效节点。
+- 模型 / 强度的解析与普通会话、子代理选择模型时相同（`resolveSubagentModel` / `resolveSubagentEffort`：按目录匹配 ID、别名与显示名，强度不被模型支持时向下钳制）。节点线程以解析后的模型与强度启动，因此 `claude --model … --effort …`、`pi --model … --thinking …` 等参数与普通会话一致；`run_usage` 记录该运行的 `runtime` 与 `model`。
+- 保存校验：仅 agent 类 runner 可设置 `model` / `effort`；强度必须是合法枚举；若 Kephal 已缓存该运行时的模型目录，则模型必须能在目录中匹配、且强度必须被该模型支持，否则 `dag.workflow.save` 报 `invalid`。目录尚未缓存时不阻塞保存，运行时再解析。
 - `exec` 节点的命令：实例 `Prompt` 非空时作为 shell 命令；否则使用插件的 `runner.command`。工作目录是 `--cwd`，脚本路径解析为插件目录内的绝对路径。
 - 实例 `Runner` 与插件 `runner.kind` 的类别不一致时（例如实例是 `codex`，插件是 `exec`），保存校验报错。
 

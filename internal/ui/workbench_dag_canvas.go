@@ -16,6 +16,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
+	"kephal/internal/domain"
 	"kephal/internal/app"
 	"kephal/internal/store"
 	"kephal/internal/tern"
@@ -91,6 +92,9 @@ type dagStudioUIState struct {
 	inspOutputsDraft    string
 	inspMaxLoopsDraft   string
 	inspTimeoutSecDraft string
+	inspModelDraft      string
+	inspEffortDraft     string
+	inspExtraDraft      string
 
 	// JSON DSL view (native syntax-highlighted editor.View)
 	dslMode   bool
@@ -3541,6 +3545,9 @@ func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMo
 				d.inspOutputsDraft = strings.Join(dagNodeOutputs(*node), ", ")
 				d.inspMaxLoopsDraft = strconv.Itoa(node.MaxLoops)
 				d.inspTimeoutSecDraft = strconv.Itoa(node.TimeoutSec)
+				d.inspModelDraft = node.Model
+				d.inspEffortDraft = string(node.Effort)
+				d.inspExtraDraft = formatDAGNodeExtra(node.Extra)
 			}
 			vis := resolveDAGKindVisual(node.Kind, p)
 
@@ -3699,6 +3706,30 @@ func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMo
 						}
 					})
 				})
+
+				// Agent model / effort pins (empty = runtime default) and node identity extra.
+				if dagRunnerIsAgent(node.Runner, node.Kind) {
+					mLbl, eLbl := "Model (empty = runtime default)", "Effort (low/medium/high/xhigh/max)"
+					if zh {
+						mLbl, eLbl = "模型（留空 = 运行时默认）", "推理强度 (low/medium/high/xhigh/max)"
+					}
+					dagFieldBox(c, p, "dag-insp-model-"+node.ID, mLbl, &d.inspModelDraft, true, func() {
+						node.Model = strings.TrimSpace(d.inspModelDraft)
+						d.dirty = true
+					}, func() { s.saveDAGWorkflow(false) })
+					dagFieldBox(c, p, "dag-insp-effort-"+node.ID, eLbl, &d.inspEffortDraft, true, func() {
+						node.Effort = domain.EffortLevel(strings.ToLower(strings.TrimSpace(d.inspEffortDraft)))
+						d.dirty = true
+					}, func() { s.saveDAGWorkflow(false) })
+				}
+				xLbl := "Extra (key=value, …; e.g. agent_type=reviewer)"
+				if zh {
+					xLbl = "扩展标识 (key=value, …；如 agent_type=reviewer)"
+				}
+				dagFieldBox(c, p, "dag-insp-extra-"+node.ID, xLbl, &d.inspExtraDraft, true, func() {
+					node.Extra = parseDAGNodeExtra(d.inspExtraDraft)
+					d.dirty = true
+				}, func() { s.saveDAGWorkflow(false) })
 
 				// Multi-branch Output Ports
 				dagFieldBox(c, p, "dag-insp-outputs-"+node.ID, func() string {
@@ -3901,4 +3932,46 @@ func dagFieldBox(c *ui.Context, p palette, key, label string, val *string, mono 
 			}
 		})
 	})
+}
+
+func dagRunnerIsAgent(runner, kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(runner)) {
+	case "claude", "codex", "agy", "pi", "dim":
+		return true
+	case "":
+		k := strings.ToLower(strings.TrimSpace(kind))
+		return k == "agent" || k == "trigger" || k == "verification"
+	}
+	return false
+}
+
+// formatDAGNodeExtra renders node extra metadata as sorted "key=value, …" text.
+func formatDAGNodeExtra(extra map[string]string) string {
+	keys := make([]string, 0, len(extra))
+	for k := range extra {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+extra[k])
+	}
+	return strings.Join(parts, ", ")
+}
+
+// parseDAGNodeExtra parses "key=value, …" text back into node extra metadata.
+func parseDAGNodeExtra(raw string) map[string]string {
+	var out map[string]string
+	for _, part := range strings.Split(raw, ",") {
+		k, v, ok := strings.Cut(part, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[k] = strings.TrimSpace(v)
+	}
+	return out
 }

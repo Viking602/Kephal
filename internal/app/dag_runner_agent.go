@@ -175,6 +175,12 @@ func (r *dagAgentRunner) Run(ctx context.Context, attempt nodeAttemptSpec) ([]st
 		WorkspaceMode:  domain.WorkspaceLocal,
 	}
 
+	// Node model / effort pins resolve through the same catalog matcher and effort
+	// clamping used for agent-started sessions (resolveSubagentModel/Effort).
+	if err := a.applyDAGNodeModel(ctx, &thread, attempt.Node); err != nil {
+		return nil, "", nil, fmt.Errorf("agent node %q: %w", attempt.Node.ID, err)
+	}
+
 	binding := &dagAgentRunBinding{
 		dagRunID:       attempt.DAGRunID,
 		nodeID:         attempt.Node.ID,

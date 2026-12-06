@@ -1020,6 +1020,13 @@ func (s *desktop) dagNodeLiveAgentMeta(n app.DAGNode) (runtimeID, fullModel, eff
 			effort = strings.TrimSpace(m.Effort)
 		}
 	}
+	// Without live run metadata, show the node's own model/effort pin.
+	if fullModel == "" {
+		fullModel = strings.TrimSpace(n.Model)
+	}
+	if effort == "" {
+		effort = strings.TrimSpace(string(n.Effort))
+	}
 	return runtimeID, fullModel, effort
 }
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
+	"kephal/internal/domain"
 	"kephal/internal/terminal"
 )
 
@@ -30,6 +31,13 @@ type DAGNode struct {
 	Desc       string            `json:"desc,omitempty"`
 	Prompt     string            `json:"prompt,omitempty"`
 	PropValues map[string]string `json:"prop_values,omitempty"`
+	// Model and Effort pin the agent model / reasoning effort for agent runners
+	// (empty = runtime default). They override the plugin's runner.model/effort.
+	Model  string             `json:"model,omitempty"`
+	Effort domain.EffortLevel `json:"effort,omitempty"`
+	// Extra carries free-form node identity metadata (e.g. agent_type) exported to
+	// node processes as KEPHAL_DAG_EXTRA_JSON. Keys override the plugin's extra.
+	Extra map[string]string `json:"extra,omitempty"`
 }
 
 // DAGEdge represents a directed branch transition between two DAG nodes.
@@ -282,16 +290,16 @@ func BlankDAGWorkflow(id, name string) DAGWorkflow {
 		Name: name,
 		Nodes: []DAGNode{
 			{
-				ID:       "n1",
-				X:        140,
-				Y:        190,
-				Title:    "开始触发",
-				Kind:     "trigger",
-				Runner:   "claude",
-				Sandbox:  "worktree: rw",
-				Outputs:  []string{"next"},
-				Desc:     "工作流入口节点",
-				Prompt:   "在此编写第一步任务指令…",
+				ID:      "n1",
+				X:       140,
+				Y:       190,
+				Title:   "开始触发",
+				Kind:    "trigger",
+				Runner:  "claude",
+				Sandbox: "worktree: rw",
+				Outputs: []string{"next"},
+				Desc:    "工作流入口节点",
+				Prompt:  "在此编写第一步任务指令…",
 			},
 		},
 		Edges: []DAGEdge{},

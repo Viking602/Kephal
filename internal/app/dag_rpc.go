@@ -432,14 +432,16 @@ func (a *App) resolveDAGNodeAgents(snap store.DAGRunSnapshot) map[string]DAGAgen
 		seen[n.ID] = true
 		meta := DAGAgentMeta{
 			Runtime: strings.ToLower(strings.TrimSpace(n.Runner)),
+			Model:   strings.TrimSpace(n.Model),
+			Effort:  strings.TrimSpace(string(n.Effort)),
 		}
 		if att, ok := latestAtt[n.ID]; ok && strings.TrimSpace(att.ThreadID) != "" && a != nil && a.db != nil {
 			if th, err := a.db.Thread(att.ThreadID); err == nil {
 				if strings.TrimSpace(th.Runtime) != "" {
 					meta.Runtime = strings.ToLower(strings.TrimSpace(th.Runtime))
 				}
-				meta.Model = strings.TrimSpace(th.Model)
-				meta.Effort = strings.TrimSpace(string(th.Effort))
+				meta.Model = firstNonEmpty(strings.TrimSpace(th.Model), meta.Model)
+				meta.Effort = firstNonEmpty(strings.TrimSpace(string(th.Effort)), meta.Effort)
 				meta.Title = strings.TrimSpace(th.Title)
 				meta.ThreadID = th.ID
 			}
@@ -547,6 +549,9 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 				msgs[i] = ve.Message
 			}
 			return nil, fmt.Errorf("%w: %s", domain.ErrInvalid, strings.Join(msgs, "; "))
+		}
+		if err := a.validateDAGNodeModels(rw); err != nil {
+			return nil, err
 		}
 		saved, _, err := a.tern.SaveWorkflow(wf)
 		if err != nil {
