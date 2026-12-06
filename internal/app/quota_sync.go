@@ -530,7 +530,7 @@ func (a *App) shouldSkipPeriodicQuotaPoll(rt string) bool {
 		return true
 	}
 	if acc := entry.info.Account; acc != nil {
-		if !acc.LoggedIn {
+		if !acc.IsOfficialOAuth() {
 			return true
 		}
 		if rt == "codex" && acc.AuthMethod != "" && acc.AuthMethod != "chatgpt" {

@@ -166,13 +166,13 @@ func (s *desktop) modelProvidersTabTitle() string {
 }
 
 func (s *desktop) resolvedCodexHostAccount() *agent.AccountInfo {
-	if s.mp.codexHostAuth != nil && s.mp.codexHostAuth.LoggedIn {
+	if s.mp.codexHostAuth != nil && s.mp.codexHostAuth.IsOfficialOAuth() {
 		return s.mp.codexHostAuth
 	}
-	if s.probes != nil && s.probes["codex"].Account != nil && s.probes["codex"].Account.LoggedIn {
+	if s.probes != nil && s.probes["codex"].Account != nil && s.probes["codex"].Account.IsOfficialOAuth() {
 		return s.probes["codex"].Account
 	}
-	return s.mp.codexHostAuth
+	return nil
 }
 
 func (s *desktop) detectedNativeCodexModels() []domain.ModelInfo {
@@ -588,7 +588,7 @@ func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []do
 		s.mp.agentFilter = ""
 	}
 	codexAcc := s.resolvedCodexHostAccount()
-	codexLoggedIn := codexAcc != nil && codexAcc.LoggedIn
+	codexLoggedIn := s.isLoginAccountConnected("codex")
 	bridgeOn := s.settingsDraft.IsCodexPiBridgeEnabled()
 	nativeCodexCount := len(s.detectedNativeCodexModels())
 	syncedIDs := codexSyncedRuntimeIDs()
@@ -829,7 +829,7 @@ func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []do
 
 func (s *desktop) settingsBuiltinCodexDetail(c *ui.Context, p palette, narrow bool) {
 	codexAcc := s.resolvedCodexHostAccount()
-	loggedIn := codexAcc != nil && codexAcc.LoggedIn
+	loggedIn := s.isLoginAccountConnected("codex")
 	bridgeOn := s.settingsDraft.IsCodexPiBridgeEnabled()
 	nativeModels := s.detectedNativeCodexModels()
 	syncedIDs := codexSyncedRuntimeIDs()

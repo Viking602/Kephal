@@ -366,6 +366,20 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 		t.Fatalf("left vertical rail buttons must align vertically (all=%+v, rec=%+v, freq=%+v, ag=%+v)", allBtn.Bounds, recBtn.Bounds, freqBtn.Bounds, agBtn.Bounds)
 	}
 
+	// Claude configured via custom endpoint / auth_token must NOT appear in Model Picker (OAuth only).
+	if _, hasClaude := tt.AccessByRole(ui.RoleButton, "Claude Code"); hasClaude {
+		t.Fatal("custom endpoint / auth_token Claude Code must NOT appear on model picker rail")
+	}
+	if tt.HasText("Claude Opus 5.5") {
+		t.Fatalf("custom endpoint Claude models must NOT appear in model picker, texts=%v", tt.Texts())
+	}
+
+	// Once signed in with genuine Claude OAuth (no custom endpoint), Claude Code appears on the rail cleanly.
+	origClaude := s.probes["claude"]
+	oauthClaude := origClaude
+	oauthClaude.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth_token", Plan: "Max 5x"}
+	s.probes["claude"] = oauthClaude
+	tt.Frame()
 	if err := tt.Click("Claude Code"); err != nil {
 		t.Fatalf("click Claude rail icon: %v", err)
 	}
@@ -375,6 +389,7 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 	if s.modelProviderTab != "claude" || !tt.HasText("Claude Opus 5.5") {
 		t.Fatalf("clicking Claude rail icon did not switch list, tab=%q texts=%v", s.modelProviderTab, tt.Texts())
 	}
+	s.probes["claude"] = origClaude
 	// Verify Ultra tier drives active shimmer/star animation (<= 24 FPS) in Quick Agent & Effort Popover, while ReduceMotion stops it.
 	s.snapshot.Threads[0].Runtime = "codex"
 	s.snapshot.Threads[0].Model = "gpt-6.2-sol"

@@ -2022,9 +2022,9 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 	projects := s.sortedVisibleProjects()
 	query := strings.ToLower(strings.TrimSpace(s.search))
 	now := c.Now()
-	var activeThreads, settledThreads []domain.Thread
+	var activeThreads []domain.Thread
 	if len(s.snapshot.Projects) > 0 {
-		activeThreads, settledThreads = s.splitInboxThreads(query)
+		activeThreads, _ = s.splitInboxThreads(query)
 	}
 	liveThreads, projGroups := s.groupSidebarThreadsByProject(activeThreads)
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
@@ -2398,11 +2398,6 @@ func (s *desktop) atelierExpandedSidebar(c *ui.Context, p palette, chrome atelie
 					})
 					s.sidebarGlideActive = s.attachSidebarSelectionGlide(listCol, p, chrome, visibleThreads, reduceMotion)
 				})
-
-				// ── Docked Settled Drawer ──
-				if len(settledThreads) > 0 {
-					s.settledSection(c, p, settledThreads, query, now)
-				}
 			}
 		})
 

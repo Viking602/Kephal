@@ -883,28 +883,33 @@ func TestUIInteractions(t *testing.T) {
 	}
 	s.filterActiveOnly = false
 
-	// Settle / Reopen current session via Cmd/Ctrl+E and collapse settled section
+	// Archive / Unarchive current session via Cmd/Ctrl+E (archive requires confirmation)
 	if s.isSettled("thr-1") {
 		t.Fatal("thr-1 should start active")
 	}
 	tt.Key(ui.Cmd, ui.KeyE)
+	if !s.needsConfirm || s.isSettled("thr-1") {
+		t.Fatal("Cmd/Ctrl+E should open archive confirmation dialog before archiving")
+	}
+	if err := tt.Click("确认归档"); err != nil {
+		t.Fatalf("click confirm archive: %v", err)
+	}
 	if !s.isSettled("thr-1") {
-		t.Fatal("Cmd/Ctrl+E did not settle current session")
+		t.Fatal("confirming archive dialog did not archive thr-1")
 	}
-	tt.Key(ui.Cmd, ui.KeyE)
+	if tt.HasText("已收尾") {
+		t.Fatal("home sidebar must not render legacy 已收尾 section")
+	}
+	s.setSettled("thr-1", false)
 	if s.isSettled("thr-1") {
-		t.Fatal("Cmd/Ctrl+E did not reopen current session")
+		t.Fatal("unarchiving thr-1 failed")
 	}
-	// Running threads stay active even if marked settled
+	s.selected = "thr-1"
+	tt.Frame()
+	// Running threads stay active even if marked archived
 	s.setSettled("thr-2", true)
 	if s.isSettled("thr-2") {
 		t.Fatal("running thread should remain active")
-	}
-	if err := tt.Click("已收尾"); err != nil {
-		t.Fatalf("click settled toggle: %v", err)
-	}
-	if !s.prefs.SettledCollapsed {
-		t.Fatal("clicking 已收尾 header did not collapse settled section")
 	}
 
 	// Verify main workbench sidebar footer no longer shows local daemon status or runtime status strip
@@ -3280,12 +3285,12 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 		t.Fatalf("expected both sidebar session cards in accessibility tree (ok1=%v ok2=%v)", ok1, ok2)
 	}
 
-	// Hover the first (selected) card: "收尾" appears, height & sibling position must remain identical (0px jump).
+	// Hover the first (selected) card: "归档" appears, height & sibling position must remain identical (0px jump).
 	tt.Move(card1Idle.Bounds.X+card1Idle.Bounds.W*0.5, card1Idle.Bounds.Y+card1Idle.Bounds.H*0.5)
 	tt.Advance(200 * time.Millisecond)
 
-	if !tt.HasText("收尾") {
-		t.Fatalf("expected hover settle action '收尾' on card1, texts=%v", tt.Texts())
+	if !tt.HasText("归档") {
+		t.Fatalf("expected hover archive action '归档' on card1, texts=%v", tt.Texts())
 	}
 	card1Hover, ok1h := tt.AccessByRole(ui.RoleButton, "扫描一下当前项目")
 	card2AfterHover1, ok2h := tt.AccessByRole(ui.RoleButton, "优化侧边栏卡片交互与分支展示")

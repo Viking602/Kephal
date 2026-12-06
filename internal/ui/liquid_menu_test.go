@@ -179,7 +179,7 @@ func TestLiquidContextMenuRendersAndExecutesActions(t *testing.T) {
 				tt.Advance(80 * time.Millisecond)
 			}
 
-			for _, want := range []string{"标记为已收尾", "正在生成标题…", "项目设置"} {
+			for _, want := range []string{"归档会话", "正在生成标题…", "项目设置"} {
 				if !tt.HasText(want) {
 					t.Fatalf("theme=%s liquidContextMenu missing item %q, texts=%v", tc.name, want, tt.Texts())
 				}

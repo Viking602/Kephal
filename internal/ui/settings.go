@@ -76,24 +76,26 @@ func settingsTabNavOrder(tab int) int {
 		return 0
 	case 5: // Projects
 		return 1
-	case 2: // Shortcuts
+	case 11: // Archived sessions
 		return 2
-	case 1: // Agents
+	case 2: // Shortcuts
 		return 3
-	case 10: // Model Providers
+	case 1: // Agents
 		return 4
-	case 9: // CLI Terminal
+	case 10: // Model Providers
 		return 5
-	case 6: // Extensions
+	case 9: // CLI Terminal
 		return 6
-	case 7: // Automation
+	case 6: // Extensions
 		return 7
-	case 8: // Remote Access (Relay)
+	case 7: // Automation
 		return 8
-	case 4: // Usage & stats
+	case 8: // Remote Access (Relay)
 		return 9
-	default: // Storage (3)
+	case 4: // Usage & stats
 		return 10
+	default: // Storage (3)
+		return 11
 	}
 }
 
@@ -143,6 +145,8 @@ func (s *desktop) settingsTabTitle() string {
 		return "CLI Terminal"
 	case 10:
 		return s.modelProvidersTabTitle()
+	case 11:
+		return s.tr("Archived sessions")
 	default:
 		return s.tr("Data & Storage")
 	}
@@ -301,6 +305,7 @@ func (s *desktop) settingsView(c *ui.Context, p palette, narrow bool) {
 						{7, s.tr("Automation")},
 						{8, s.tr("Remote Access")},
 						{5, s.tr("Projects")},
+						{11, s.tr("Archived sessions")},
 						{2, s.tr("Shortcuts")},
 						{4, s.tr("Usage & stats")},
 						{3, s.tr("Data & Storage")},
@@ -593,6 +598,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 			items: []navEntry{
 				{idx: 0, label: s.tr("General & Appearance"), icon: kubai.Palette()},
 				{idx: 5, label: s.tr("Projects"), icon: kubai.PanelsTopLeft()},
+				{idx: 11, label: s.tr("Archived sessions"), icon: kubai.Archive(), meta: s.archivedNavBadge()},
 				{idx: 2, label: s.tr("Shortcuts"), icon: kubai.Keyboard()},
 			},
 		},
@@ -632,91 +638,93 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 		})
 
 		// Grouped navigation list (compact 2 groups, shared vertical elastic selection pill)
-		navTrack := ui.Column(c.Key("settings-nav-track")).Grow(1).MinHeight(0).Padding(4, 10, 14, 10).Gap(16)
-		var navItems []elasticPillItem
-		var navGlide bool
-		paintNavPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-			if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
-				return
+		ui.Scroll(c.Key("settings-nav-scroll")).Grow(1).MinHeight(0).FillWidth().ScrollbarInsets(2, 2, 2, 0).Children(func() {
+			navTrack := ui.Column(c.Key("settings-nav-track")).FillWidth().Padding(4, 10, 14, 10).Gap(14)
+			var navItems []elasticPillItem
+			var navGlide bool
+			paintNavPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+				if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+					return
+				}
+				rad := min(radiusControl, min(pr.W, pr.H)*0.5)
+				if p.Nebula {
+					paintLiquidActivePill(pt, pr, rad, p, alpha)
+					return
+				}
+				pt.Fill(pr, scaleColorAlpha(p.SidebarRowSelected, alpha), rad)
 			}
-			rad := min(radiusControl, min(pr.W, pr.H)*0.5)
-			if p.Nebula {
-				paintLiquidActivePill(pt, pr, rad, p, alpha)
-				return
-			}
-			pt.Fill(pr, scaleColorAlpha(p.SidebarRowSelected, alpha), rad)
-		}
-		navTrack.Children(func() {
-			for _, g := range groups {
-				grp := g
-				ui.Column(c).FillWidth().Gap(2).Children(func() {
-					ui.Text(c, grp.title).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Padding(0, 10, 5, 10)
-					for _, it := range grp.items {
-						entry := it
-						active := s.settingsTab == entry.idx
-						btn := ui.ButtonBase(c.Key(fmt.Sprintf("settings-nav-%d", entry.idx))).Label(entry.label).
-							FillWidth().Height(34).Padding(0, 10).Gap(9).Radius(radiusControl).
-							Justify(ui.Start).Cursor(ui.CursorPointer)
-						if !reduceMotion {
-							btn.Transition(p.Transition)
-						}
-						navItems = append(navItems, elasticPillItem{Key: fmt.Sprintf("%d", entry.idx), El: btn})
-						switch {
-						case active:
-							btn.Background(ui.Transparent).Border(1, ui.Transparent)
-							paintElasticPillFallback(btn, &navGlide, 0, paintNavPill)
-						case btn.Hovered():
-							btn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-						default:
-							btn.Background(ui.Transparent).Border(1, ui.Transparent)
-						}
-						btn.Children(func() {
-							iconColor := p.IconMuted
-							textColor := p.TextMuted
-							if active {
-								if p.Nebula {
-									iconColor = p.Accent
-								} else {
-									iconColor = p.Text
+			navTrack.Children(func() {
+				for _, g := range groups {
+					grp := g
+					ui.Column(c).FillWidth().Gap(2).Children(func() {
+						ui.Text(c, grp.title).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Padding(0, 10, 5, 10)
+						for _, it := range grp.items {
+							entry := it
+							active := s.settingsTab == entry.idx
+							btn := ui.ButtonBase(c.Key(fmt.Sprintf("settings-nav-%d", entry.idx))).Label(entry.label).
+								FillWidth().Height(34).Padding(0, 10).Gap(9).Radius(radiusControl).
+								Justify(ui.Start).Cursor(ui.CursorPointer)
+							if !reduceMotion {
+								btn.Transition(p.Transition)
+							}
+							navItems = append(navItems, elasticPillItem{Key: fmt.Sprintf("%d", entry.idx), El: btn})
+							switch {
+							case active:
+								btn.Background(ui.Transparent).Border(1, ui.Transparent)
+								paintElasticPillFallback(btn, &navGlide, 0, paintNavPill)
+							case btn.Hovered():
+								btn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
+							default:
+								btn.Background(ui.Transparent).Border(1, ui.Transparent)
+							}
+							btn.Children(func() {
+								iconColor := p.IconMuted
+								textColor := p.TextMuted
+								if active {
+									if p.Nebula {
+										iconColor = p.Accent
+									} else {
+										iconColor = p.Text
+									}
+									textColor = p.Text
 								}
-								textColor = p.Text
-							}
-							ui.Icon(c, entry.icon).FontSize(15).TextColor(iconColor).Shrink(0)
-							ui.Text(c, entry.label).FontSize(13).FontWeight(500).TextColor(textColor).SingleLine().Grow(1).MinWidth(0)
-							if entry.meta != "" {
-								metaCol := p.TextSubtle
-								if active && p.Nebula {
-									metaCol = p.Accent
+								ui.Icon(c, entry.icon).FontSize(15).TextColor(iconColor).Shrink(0)
+								ui.Text(c, entry.label).FontSize(13).FontWeight(500).TextColor(textColor).SingleLine().Grow(1).MinWidth(0)
+								if entry.meta != "" {
+									metaCol := p.TextSubtle
+									if active && p.Nebula {
+										metaCol = p.Accent
+									}
+									ui.Text(c, entry.meta).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).
+										TextColor(metaCol).SingleLine().Shrink(0)
 								}
-								ui.Text(c, entry.meta).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).
-									TextColor(metaCol).SingleLine().Shrink(0)
-							}
-						}).OnClick(func() {
-							s.settingsTab = entry.idx
-							if entry.idx == 4 {
-								s.loadUsageStats()
-								s.hydrateCachedQuota("")
-							} else if entry.idx == 6 {
-								s.loadExtensions(true)
-							} else if entry.idx == 7 {
-								s.loadComputerStatus(false)
-							} else if entry.idx == 8 {
-								s.loadRelayStatus()
-							} else if entry.idx == 9 {
-								s.loadCLITerminalConfig(false)
-							}
-						})
-					}
-				})
-			}
+							}).OnClick(func() {
+								s.settingsTab = entry.idx
+								if entry.idx == 4 {
+									s.loadUsageStats()
+									s.hydrateCachedQuota("")
+								} else if entry.idx == 6 {
+									s.loadExtensions(true)
+								} else if entry.idx == 7 {
+									s.loadComputerStatus(false)
+								} else if entry.idx == 8 {
+									s.loadRelayStatus()
+								} else if entry.idx == 9 {
+									s.loadCLITerminalConfig(false)
+								}
+							})
+						}
+					})
+				}
+			})
+			navSnap := attachElasticPill(navTrack, "settings-nav", fmt.Sprintf("%d", s.settingsTab), navItems, elasticPillOpts{
+				Axis:            elasticPillVertical,
+				MaxCrossSqueeze: 0.05,
+				ReduceMotion:    reduceMotion,
+				Instant:         p.Transition.Duration < 0 || s.themeWave.active,
+			}, paintNavPill)
+			navGlide = navSnap.Active
 		})
-		navSnap := attachElasticPill(navTrack, "settings-nav", fmt.Sprintf("%d", s.settingsTab), navItems, elasticPillOpts{
-			Axis:            elasticPillVertical,
-			MaxCrossSqueeze: 0.05,
-			ReduceMotion:    reduceMotion,
-			Instant:         p.Transition.Duration < 0 || s.themeWave.active,
-		}, paintNavPill)
-		navGlide = navSnap.Active
 
 		// Quiet modal footer mirroring main sidebar appearance toggle
 		ui.Row(c).Shrink(0).Height(44).BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).
@@ -818,6 +826,8 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 						s.settingsCLITerminalPage(c, p, narrow)
 					case 10:
 						s.settingsModelProvidersPage(c, p, narrow)
+					case 11:
+						s.settingsArchivedPage(c, p, narrow)
 					default:
 						s.settingsStoragePage(c, p)
 					}

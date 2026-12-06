@@ -227,8 +227,12 @@ func (s *desktop) view(c *ui.Context) {
 			}
 		}
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyE) && found && !s.settings && !s.composingNew {
-		s.setSettled(t.ID, !s.isSettled(t.ID))
+	if c.Shortcut(ui.Cmd, ui.KeyE) && found && !s.settings && !s.composingNew && !s.needsConfirm && !s.paletteOpen && !s.picker.open {
+		if s.isSettled(t.ID) {
+			s.unarchiveThread(t)
+		} else {
+			s.confirmArchiveThread(t)
+		}
 	}
 
 	if !s.settings || s.settingsTab != 4 {
@@ -877,9 +881,9 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 		// Flat inbox thread cards
 		query := strings.ToLower(strings.TrimSpace(s.search))
 		now := c.Now()
-		var activeThreads, settledThreads []domain.Thread
+		var activeThreads []domain.Thread
 		if len(s.snapshot.Projects) > 0 {
-			activeThreads, settledThreads = s.splitInboxThreads(query)
+			activeThreads, _ = s.splitInboxThreads(query)
 		}
 
 		ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().ScrollbarInsets(4, 0, 6, 0).Children(func() {
@@ -903,7 +907,7 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 					return
 				}
 
-				if len(activeThreads) == 0 && len(settledThreads) == 0 {
+				if len(activeThreads) == 0 {
 					if query != "" || len(s.activeFilterProjectIDs()) > 0 || s.filterActiveOnly {
 						display.Empty(c, display.EmptyProps{
 							Icon:  kubai.Search(),
@@ -971,11 +975,6 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 				}
 			})
 		})
-
-		// Docked Settled section pinned at the bottom of the sidebar, right above Settings
-		if len(settledThreads) > 0 {
-			s.settledSection(c, p, settledThreads, query, now)
-		}
 		}
 
 		// Balanced sidebar utility dock: Settings on left, quick tools + appearance toggle on right
@@ -1539,117 +1538,6 @@ func (s *desktop) splitInboxThreads(query string) (active, settled []domain.Thre
 	return active, settled
 }
 
-func (s *desktop) settledSection(c *ui.Context, p palette, items []domain.Thread, query string, now time.Time) {
-	open := query != "" || !s.prefs.SettledCollapsed
-	reduceMotion := s.reduceMotion(c)
-	sec := ui.Column(c.Key("settled-section")).Shrink(0).FillWidth().
-		BorderWidth(1, 0, 0, 0).BorderColor(sidebarSectionDividerColor(p)).
-		Padding(5, 8, 5, 8)
-	prog := s.animatedDisclosureProgress(sec, "settled-fold", open, reduceMotion)
-	sec.Children(func() {
-		hdrLabel := fmt.Sprintf("%s · %d", s.tr("Settled"), len(items))
-		hdr := ui.ButtonBase(c.Key("settled-toggle")).Label(s.tr("Settled")).FillWidth().Height(32).
-			Padding(0, 8).Gap(7).Radius(8.5).Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-		if hdr.Hovered() {
-			hdr.Background(p.SidebarRowHover)
-		}
-		hdr.Children(func() {
-			ui.Icon(c, kubai.Archive()).FontSize(13.5).TextColor(p.TextSubtle.Alpha(0.85)).Shrink(0)
-			ui.Text(c, hdrLabel).FontSize(12).FontWeight(580).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
-			ui.Spacer(c)
-			ui.Icon(c, kubai.ChevronRight()).Size(12.5, 12.5).FontSize(12.5).TextColor(p.TextSubtle.Alpha(0.85)).
-				Shrink(0).Rotate(90 * prog)
-		}).OnClick(func() { s.prefs.SettledCollapsed = !s.prefs.SettledCollapsed })
-
-		s.animatedDisclosureBody(c, sec, "settled-list", open, prog, func() {
-			ui.Box(c).FillWidth().Padding(4, 0, 0, 0).Children(func() {
-				ui.Scroll(c.Key("settled-scroll")).MaxHeight(220).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-					ui.Column(c).FillWidth().Gap(1).Opacity(0.86).Children(func() {
-						for _, thread := range items {
-							s.settledRow(c, p, thread, now)
-						}
-					})
-				})
-			})
-		})
-	})
-}
-
-func (s *desktop) settledRow(c *ui.Context, p palette, t domain.Thread, now time.Time) {
-	selected := t.ID == s.visibleSessionSelection()
-	proj := s.projectFor(t.ProjectID)
-	projName := strings.TrimSpace(proj.Name)
-	relTime := s.formatRelativeTime(now, s.threadActivityTime(t.ID))
-	branch := t.Branch
-	if branch == "" {
-		branch = proj.Branch
-	}
-
-	actionClicked := false
-	row := ui.ButtonBase(c.Key("settled-"+t.ID)).Label(t.Title).FillWidth().Height(34).Padding(0, 10, 0, 14).
-		Gap(8.5).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-	switch {
-	case selected:
-		row.Background(ui.Transparent).Border(1, ui.Transparent).Draw(func(pt *ui.Painter, r ui.Rect) {
-			paintLiquidActivePill(pt, r, 8, p, 1)
-		})
-	case row.Hovered():
-		row.Background(p.SidebarRowHover).Border(1, ui.Transparent)
-	default:
-		row.Background(ui.Transparent).Border(1, ui.Transparent)
-	}
-
-	reopenOrTime := func() {
-		if row.Hovered() {
-			reopen := ui.ButtonBase(c.Key("reopen-"+t.ID)).Label(s.tr("Reopen session")).
-				Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
-			if reopen.Hovered() {
-				reopen.Background(p.SurfaceHover)
-			}
-			reopen.Children(func() { ui.Icon(c, kubai.RotateCcw()).FontSize(13).TextColor(p.TextMuted) })
-			overlay.Tooltip(c, reopen, s.tr("Reopen session"), overlay.TooltipProps{})
-			if reopen.Clicked() {
-				actionClicked = true
-				s.setSettled(t.ID, false)
-			}
-		} else if relTime != "" {
-			ui.Text(c, relTime).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-		}
-	}
-
-	row.Children(func() {
-		spec := agentColors(t.Runtime, p.Dark)
-		ui.Box(c).Size(18, 18).Center().Shrink(0).Children(func() {
-			if hasBrandLogo(t.Runtime) {
-				runtimeLogoTinted(c, t.Runtime, 14, spec.LogoMono)
-				return
-			}
-			name := runtimeName(t.Runtime)
-			if name == "" {
-				name = t.Runtime
-			}
-			ui.Text(c, monogramLetters(name)).FontSize(10).FontWeight(750).TextColor(spec.Acc).SingleLine()
-		})
-		titleColor := p.TextMuted
-		if selected || row.Hovered() {
-			titleColor = p.Text
-		}
-		singleProjCtx := s.isSingleProjectSidebarView()
-		ui.Row(c).Grow(1).MinWidth(0).Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, t.Title).FontSize(13).FontWeight(480).TextColor(titleColor).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
-			if !singleProjCtx && projName != "" && !row.Hovered() {
-				sidebarProjectTag(c, p, proj, 72, selected, true)
-			}
-			reopenOrTime()
-		})
-	})
-	if row.Clicked() && !actionClicked {
-		s.selectThread(t)
-		s.narrowPage = 1
-	}
-	s.threadContextMenu(c, p, row, t, branch, true)
-}
-
 func (s *desktop) threadContextMenu(c *ui.Context, p palette, target ui.Element, t domain.Thread, branch string, settled bool) {
 	items := func() []overlay.MenuItem { return s.threadMenuItems(t, branch, settled) }
 	if key := liquidContextMenu(c, target, items, p, s.themeWave.active); key != "" {
@@ -1659,9 +1547,9 @@ func (s *desktop) threadContextMenu(c *ui.Context, p palette, target ui.Element,
 
 // threadMenuItems is shared by the row context menu and the sidebar 更多 button.
 func (s *desktop) threadMenuItems(t domain.Thread, branch string, settled bool) []overlay.MenuItem {
-	toggleLabel, toggleIcon := s.tr("Settle session"), kubai.CircleCheck()
+	toggleLabel, toggleIcon := s.tr("Archive session"), kubai.Archive()
 	if settled {
-		toggleLabel, toggleIcon = s.tr("Reopen session"), kubai.RotateCcw()
+		toggleLabel, toggleIcon = s.tr("Unarchive session"), kubai.RotateCcw()
 	}
 	generating := s.titleGenInFlight[t.ID]
 	regenLabel := s.tr("Regenerate title")
@@ -1704,7 +1592,11 @@ func (s *desktop) handleThreadMenu(c *ui.Context, key string, t domain.Thread, b
 	proj := s.projectFor(t.ProjectID)
 	switch key {
 	case "toggle-settle":
-		s.setSettled(t.ID, !settled)
+		if settled {
+			s.unarchiveThread(t)
+		} else {
+			s.confirmArchiveThread(t)
+		}
 	case "regen-title":
 		s.generateThreadTitle(t.ID, "", "", true)
 	case "filter-project":
@@ -1864,19 +1756,19 @@ func (s *desktop) sessionCard(c *ui.Context, p palette, t domain.Thread, now tim
 					ui.Text(c, lbl).FontSize(11).FontWeight(560).TextColor(p.Text).SingleLine()
 				})
 			case card.Hovered() && canSettle:
-				settleBtn := ui.ButtonBase(c.Key("settle-"+t.ID)).Label(s.tr("Settle session")).
+				settleBtn := ui.ButtonBase(c.Key("settle-"+t.ID)).Label(s.tr("Archive session")).
 					Height(20).Padding(0, 6).Gap(3).Radius(6).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
 				if settleBtn.Hovered() {
 					settleBtn.Background(p.SurfaceHover)
 				}
 				settleBtn.Children(func() {
-					ui.Icon(c, kubai.Check()).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
-					ui.Text(c, s.tr("Settle")).FontSize(11).FontWeight(500).TextColor(p.TextMuted).SingleLine()
+					ui.Icon(c, kubai.Archive()).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
+					ui.Text(c, s.tr("Archive")).FontSize(11).FontWeight(500).TextColor(p.TextMuted).SingleLine()
 				})
-				overlay.Tooltip(c, settleBtn, s.tr("Settle session"), overlay.TooltipProps{})
+				overlay.Tooltip(c, settleBtn, s.tr("Archive session"), overlay.TooltipProps{})
 				if settleBtn.Clicked() {
 					actionClicked = true
-					s.setSettled(t.ID, true)
+					s.confirmArchiveThread(t)
 				}
 			default:
 				if state == domain.Failed {
@@ -2036,6 +1928,9 @@ func (s *desktop) commandPaletteWithTrigger(c *ui.Context, p palette, openedByKb
 	t, found := s.current()
 	var all []paletteEntry
 	for _, th := range s.snapshot.Threads {
+		if s.isSettled(th.ID) {
+			continue
+		}
 		thread := th
 		proj := s.projectFor(thread.ProjectID)
 		sub := proj.Name
@@ -2069,16 +1964,26 @@ func (s *desktop) commandPaletteWithTrigger(c *ui.Context, p palette, openedByKb
 			id: "cmd:toggle-sidebar", title: s.tr("Toggle sidebar"), group: s.tr("Commands"),
 			hotkey: "mod+b", icon: kubai.PanelLeft(), run: func() { s.prefs.SidebarHidden = !s.prefs.SidebarHidden },
 		},
+		paletteEntry{
+			id: "cmd:archived-sessions", title: s.tr("Archived sessions"), group: s.tr("Commands"),
+			icon: kubai.Archive(), run: func() { s.openSettings(11, "") },
+		},
 	)
 	if found {
-		settleTitle, settleIcon := s.tr("Settle session"), kubai.CircleCheck()
+		archiveTitle, archiveIcon := s.tr("Archive session"), kubai.Archive()
 		if s.isSettled(t.ID) {
-			settleTitle, settleIcon = s.tr("Reopen session"), kubai.RotateCcw()
+			archiveTitle, archiveIcon = s.tr("Unarchive session"), kubai.RotateCcw()
 		}
 		all = append(all,
 			paletteEntry{
-				id: "cmd:settle", title: settleTitle, group: s.tr("Commands"),
-				hotkey: "mod+e", icon: settleIcon, run: func() { s.setSettled(t.ID, !s.isSettled(t.ID)) },
+				id: "cmd:settle", title: archiveTitle, group: s.tr("Commands"),
+				hotkey: "mod+e", icon: archiveIcon, run: func() {
+					if s.isSettled(t.ID) {
+						s.unarchiveThread(t)
+					} else {
+						s.confirmArchiveThread(t)
+					}
+				},
 			},
 			paletteEntry{
 				id: "cmd:changes", title: s.tr("Inspect git changes"), group: s.tr("Commands"),
@@ -2498,10 +2403,14 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 						s.needsConfirm = false
 					}
 					card.Children(func() {
+						tone := p.Danger
+						if s.confirmPrimary {
+							tone = p.Accent
+						}
 						ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Start).Children(func() {
 							ui.Box(c).Size(36, 36).Radius(10).Center().Shrink(0).
-								Background(p.Danger.Alpha(0.14)).Border(1, p.Danger.Alpha(0.32)).Children(func() {
-								ui.Icon(c, confirmIcon).FontSize(17).TextColor(p.Danger)
+								Background(tone.Alpha(0.14)).Border(1, tone.Alpha(0.32)).Children(func() {
+								ui.Icon(c, confirmIcon).FontSize(17).TextColor(tone)
 							})
 							ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
 								ui.Text(c, confirmTitle).FontSize(15).FontWeight(700).TextColor(p.Text)
@@ -2510,19 +2419,29 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 						})
 						if s.confirmPath != "" {
 							ui.Row(c).FillWidth().Padding(8, 12).Radius(8).Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-								ui.Text(c, s.confirmPath).Font(p.CodeFont).FontSize(11.5).TextColor(p.Text).SingleLine().Ellipsis("…")
+								txt := ui.Text(c, s.confirmPath).FontSize(12).TextColor(p.Text).SingleLine().Ellipsis("…")
+								if !s.confirmPrimary {
+									txt.Font(p.CodeFont).FontSize(11.5)
+								} else {
+									txt.FontWeight(540)
+								}
 							})
 						}
 						ui.Row(c).FillWidth().Gap(8).Justify(ui.End).Padding(4, 0, 0, 0).Children(func() {
 							nebulaSecondaryButton(c, p, "dismiss-confirmation", s.tr("Cancel"), nil, 30, false, func() {
 								s.needsConfirm = false
 							})
-							nebulaDangerButton(c, p, "apply-confirmation", confirmAction, confirmIcon, 30, true, false, func() {
+							onConfirm := func() {
 								s.needsConfirm = false
 								if s.confirm != nil {
 									s.confirm()
 								}
-							})
+							}
+							if s.confirmPrimary {
+								nebulaGradientButton(c, p, "apply-confirmation", confirmAction, confirmIcon, 30, false, onConfirm)
+							} else {
+								nebulaDangerButton(c, p, "apply-confirmation", confirmAction, confirmIcon, 30, true, false, onConfirm)
+							}
 						})
 					})
 				})
@@ -2538,12 +2457,26 @@ func (s *desktop) dialogs(c *ui.Context, p palette) {
 	}, func() {
 		ui.Column(c).Gap(16).Children(func() {
 			ui.Text(c, s.confirmLabel).FontSize(13).LineHeight(1.55).TextColor(p.Text)
+			if s.confirmPath != "" {
+				ui.Row(c).FillWidth().Padding(8, 12).Radius(8).Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
+					txt := ui.Text(c, s.confirmPath).FontSize(12).TextColor(p.Text).SingleLine().Ellipsis("…")
+					if !s.confirmPrimary {
+						txt.Font(p.CodeFont).FontSize(11.5)
+					} else {
+						txt.FontWeight(540)
+					}
+				})
+			}
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 				lobeBtn(c, p, "dismiss-confirmation", s.tr("Cancel"), btnOpts{Variant: action.Default}).
 					OnClick(func() { s.needsConfirm = false })
+				btnVariant := action.Default
+				if s.confirmPrimary {
+					btnVariant = action.Primary
+				}
 				lobeBtn(c, p, "apply-confirmation", confirmAction, btnOpts{
-					Variant: action.Default,
-					Danger:  true,
+					Variant: btnVariant,
+					Danger:  !s.confirmPrimary,
 				}).OnClick(func() {
 					s.needsConfirm = false
 					if s.confirm != nil {
@@ -2560,6 +2493,7 @@ func (s *desktop) ask(label string, yes func()) {
 }
 
 func (s *desktop) askWith(title, label, actionLabel string, yes func()) {
+	s.confirmPrimary = false
 	s.confirmTitle = title
 	s.confirmLabel = label
 	s.confirmPath = ""
@@ -2570,11 +2504,23 @@ func (s *desktop) askWith(title, label, actionLabel string, yes func()) {
 }
 
 func (s *desktop) askWithPath(title, label, path, actionLabel string, yes func()) {
+	s.confirmPrimary = false
 	s.confirmTitle = title
 	s.confirmLabel = label
 	s.confirmPath = path
 	s.confirmAction = actionLabel
 	s.confirmIcon = nil
+	s.confirm = yes
+	s.needsConfirm = true
+}
+
+func (s *desktop) askPrimary(title, label, detail, actionLabel string, icon *ui.SVG, yes func()) {
+	s.confirmPrimary = true
+	s.confirmTitle = title
+	s.confirmLabel = label
+	s.confirmPath = detail
+	s.confirmAction = actionLabel
+	s.confirmIcon = icon
 	s.confirm = yes
 	s.needsConfirm = true
 }

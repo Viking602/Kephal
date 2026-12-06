@@ -238,7 +238,7 @@ func (s *desktop) attachSidebarSelectionGlide(listCol ui.Element, p palette, chr
 // C-picker-v10 workbench mock (04/05-workbench): a floating glass card with
 // wordmark + nav, a gradient 「新建会话 Ctrl N」 button, a full-width
 // 「搜索会话或命令… Ctrl K」 field, 项目 chips, 会话 · N with 仅看运行中,
-// tile-style session rows with a state badge, 已收尾 docked at the bottom
+// tile-style session rows with a state badge (archived sessions live in Settings -> Archived).
 // (collapsed by default) and a two-icon footer (appearance, settings).
 func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func()) {
 	bar := c.TitleBar()
@@ -439,9 +439,9 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 
 				query := strings.ToLower(strings.TrimSpace(s.search))
 				now := c.Now()
-				var activeThreads, settledThreads []domain.Thread
+				var activeThreads []domain.Thread
 				if len(s.snapshot.Projects) > 0 {
-					activeThreads, settledThreads = s.splitInboxThreads(query)
+					activeThreads, _ = s.splitInboxThreads(query)
 				}
 				// Direction D (Timeline Groups): live sessions float as glass cards under 「进行中 · N」,
 				// stopped sessions fall into 今天 / 昨天 / 更早 by their last activity.
@@ -509,11 +509,6 @@ func (s *desktop) nebulaSidebar(c *ui.Context, p palette, openNewSession func())
 					})
 					s.sidebarGlideActive = s.attachSidebarSelectionGlide(listCol, p, resolveAtelierChrome(p), activeThreads, reduceMotion)
 				})
-
-				// ── 已收尾 (docked bottom, collapsed by default) ──
-				if len(settledThreads) > 0 {
-					s.settledSection(c, p, settledThreads, query, now)
-				}
 			}
 
 			// ── Footer: appearance + settings ──
@@ -934,21 +929,21 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		}
 		ui.Text(c, t.Title).FontSize(13.5).FontWeight(titleWeight).TextColor(titleCol).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 	}
-	// Hover (or an open 更多 menu) swaps the trailing time for 收尾 + 更多 inside a fixed 20px slot (0px height jump).
+	// Hover (or an open 更多 menu) swaps the trailing time for 归档 + 更多 inside a fixed 20px slot (0px height jump).
 	trailing := func(timeText string, timeColor ui.Color, timeWeight int) {
 		if hovered {
 			ui.Row(c).Gap(1).AlignItems(ui.Center).Shrink(0).Margin(0, -2, 0, 0).Children(func() {
 				if canSettle {
-					settleBtn := ui.ButtonBase(c.Key("settle-"+t.ID)).Label(s.tr("Settle session")).
+					settleBtn := ui.ButtonBase(c.Key("settle-"+t.ID)).Label(s.tr("Archive session")).
 						Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
 					if settleBtn.Hovered() {
 						settleBtn.Background(p.SurfaceHover)
 					}
 					settleBtn.Children(func() { ui.Icon(c, kubai.Archive()).FontSize(12.5).TextColor(p.TextMuted) })
-					overlay.Tooltip(c, settleBtn, s.tr("Settle session"), overlay.TooltipProps{})
+					overlay.Tooltip(c, settleBtn, s.tr("Archive session"), overlay.TooltipProps{})
 					if settleBtn.Clicked() {
 						actionClicked = true
-						s.setSettled(t.ID, true)
+						s.confirmArchiveThread(t)
 					}
 				}
 				items := func() []overlay.MenuItem { return s.threadMenuItems(t, rawBranch, false) }

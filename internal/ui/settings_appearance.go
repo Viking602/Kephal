@@ -260,7 +260,7 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 
 	// Workspace defaults section (flat hairline rows)
 	s.settingsFlatGroup(c, p, s.tr("Workspace defaults"), func() {
-		s.settingsFlatRow(c, p, s.tr("Diff view layout"), s.tr("Choose unified inline diffs or side-by-side split diffs."), true, func() {
+		s.settingsFlatRow(c, p, s.tr("Diff view layout"), s.tr("Choose unified inline diffs or side-by-side split diffs."), false, func() {
 			diffIdx := 0
 			if s.prefs.DiffSplit {
 				diffIdx = 1
@@ -275,24 +275,6 @@ func (s *desktop) settingsAppearancePage(c *ui.Context, p palette, narrow bool) 
 					lbl = s.tr("Split diff")
 				}
 				s.pushPrefSavedToast(s.tr("Diff view layout"), lbl)
-			}
-		})
-
-		s.settingsFlatRow(c, p, s.tr("Settled sessions section"), s.tr("Control whether the Settled group in the sidebar starts expanded or collapsed."), false, func() {
-			colIdx := 0
-			if s.prefs.SettledCollapsed {
-				colIdx = 1
-			}
-			seg := glassSegmented(c, p, "settled-default-seg", &colIdx, []string{
-				s.tr("Expanded"), s.tr("Collapsed"),
-			}).Label(s.tr("Settled sessions section"))
-			if seg.Changed() {
-				s.prefs.SettledCollapsed = colIdx == 1
-				lbl := s.tr("Expanded")
-				if s.prefs.SettledCollapsed {
-					lbl = s.tr("Collapsed")
-				}
-				s.pushPrefSavedToast(s.tr("Settled sessions section"), lbl)
 			}
 		})
 	})

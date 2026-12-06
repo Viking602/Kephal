@@ -840,9 +840,9 @@ func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt 
 	hasAuthBanner := s.authJobs != nil && s.authJobs[rt].State != "" && s.authJobs[rt].State != app.AuthIdle
 	hasResetCredits := quota != nil && quota.ResetCredits > 0
 	showCodexReset := rt == "codex" && (hasResetCredits || s.codexQuotaReset.request.MatchesAccount(acc))
-	showTokenNote := acc != nil && acc.LoggedIn && !hasBuckets && (acc.Endpoint != "" || acc.AuthMethod == "auth_token" || acc.AuthMethod == "api_key" || acc.AuthMethod == "openai_api_key")
+	showTokenNote := acc != nil && acc.LoggedIn && !hasBuckets && !officialLoggedIn && (acc.Endpoint != "" || acc.AuthMethod == "auth_token" || acc.AuthMethod == "api_key" || acc.AuthMethod == "openai_api_key" || acc.AuthMethod == "anthropic_api_key" || acc.AuthMethod == "gemini-api-key")
 	manualQuotaCap := domain.RuntimeSupportsManualQuotaRefresh(rt)
-	showManualQuota := manualQuotaCap && acc != nil && acc.LoggedIn && !isNonSubscriptionAuthMethod(acc.AuthMethod)
+	showManualQuota := manualQuotaCap && officialLoggedIn
 
 	s.settingsBoxGroup(c, p, s.tr("Account & quota"), func() {
 		cardHost := ui.Column(c.Key("rt-acc-quota-host-" + rt)).FillWidth()

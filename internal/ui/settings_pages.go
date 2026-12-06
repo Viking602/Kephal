@@ -38,7 +38,7 @@ func (s *desktop) settingsShortcutsPage(c *ui.Context, p palette) {
 		{s.tr("Model picker"), s.tr("Open or close the agent and model picker"), "mod+m"},
 		{s.tr("Toggle workspace panel"), s.tr("Show or hide Files, Changes, and Handoffs"), "mod+backslash"},
 		{s.tr("Toggle Git log"), s.tr("Open or collapse the Git branch commit log"), "mod+j"},
-		{s.tr("Settle session"), s.tr("Move active session into or out of Settled"), "mod+e"},
+		{s.tr("Archive session"), s.tr("Archive or unarchive the active session"), "mod+e"},
 	}
 
 	renderGroup := func(title string, items []hkItem) {

@@ -270,7 +270,7 @@ func (s *desktop) resolveAgentMentionMenu(tgt agentMentionTarget) (open bool, tr
 			sub := s.tr("CLI not detected")
 			if avail {
 				sub = s.tr("Use this agent's default model")
-				if def, ok := s.defaultModelFor(rt); ok {
+				if def, ok := domain.DefaultModel(s.selectableRuntimeModels(rt)); ok {
 					sub = firstNonEmptyStr(def.Name, def.ID)
 				}
 			}
@@ -298,8 +298,8 @@ func (s *desktop) resolveAgentMentionMenu(tgt agentMentionTarget) (open bool, tr
 		options = append(availOpts, unavailOpts...)
 
 	case agentMentionModel:
-		models := s.runtimeModels(trig.agentID)
-		defModel, hasDef := s.defaultModelFor(trig.agentID)
+		models := s.selectableRuntimeModels(trig.agentID)
+		defModel, hasDef := domain.DefaultModel(models)
 		var pfxOpts, containsOpts []agentMentionOption
 		for _, m := range models {
 			idLow := strings.ToLower(m.ID)
@@ -1031,7 +1031,7 @@ func (s *desktop) composerDelegationsStrip(c *ui.Context, p palette, keyPrefix s
 						ui.Scroll(c.Key(chipKey+"-models-scroll")).MaxHeight(168).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
 							rm := s.reduceMotion(c)
 							instant := s.themeWave.active || p.Transition.Duration < 0
-							chipModels := s.runtimeModels(cur.Agent)
+							chipModels := s.selectableRuntimeModels(cur.Agent)
 							listCol := ui.Column(c.Key(chipKey + "-models-col")).FillWidth().Gap(2)
 							stagger := beginMenuStagger(c, listCol, chipKey+"-models", len(chipModels)+1, rm, instant)
 							rowTr := menuRowReflowTransition(p, rm, instant)

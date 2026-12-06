@@ -155,6 +155,7 @@ func (s *desktop) syncDraftEnvText() {
 
 func (s *desktop) openSettings(tab int, rt string) {
 	s.ensureSettingsInit()
+	wasOpen := s.settings
 	if tab >= 0 {
 		s.settingsTab = tab
 	}
@@ -162,6 +163,9 @@ func (s *desktop) openSettings(tab int, rt string) {
 		s.settingsRuntime = rt
 	}
 	s.settings = true
+	if !wasOpen {
+		s.archivedUI = archivedSessionsUIState{}
+	}
 	if tab == 9 {
 		s.cliTerm.showAppearance = false
 	}

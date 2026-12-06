@@ -20,28 +20,23 @@ func (s *desktop) resolvedExclusiveLoginAccount(rtID string) *agent.AccountInfo 
 		return nil
 	}
 	acc := s.probes[rtID].Account
-	if acc == nil {
-		return nil
-	}
-	method := strings.ToLower(strings.TrimSpace(acc.AuthMethod))
-	if method == "custom_providers" || method == "custom_provider" || method == "codex_bridge" {
+	if !acc.IsOfficialOAuth() {
 		return nil
 	}
 	return acc
 }
 
-// isLoginAccountConnected reports whether rtID has an active official CLI login
-// (OAuth / Google login / API key configured on the CLI itself). Unlogged-in CLIs
-// strictly return false so neither Settings nor the Model Picker show ghost models.
+// isLoginAccountConnected reports whether rtID has an active official CLI OAuth login
+// (ChatGPT OAuth for Codex, Anthropic OAuth for Claude Code, Google OAuth for AGY,
+// Dim OAuth for DimAgent). Unlogged-in CLIs as well as custom-endpoint, API-key, or
+// Auth-Token overrides strictly return false so neither Settings nor the Model Picker
+// show non-OAuth CLI models.
 func (s *desktop) isLoginAccountConnected(rtID string) bool {
 	switch strings.ToLower(strings.TrimSpace(rtID)) {
 	case "codex":
-		acc := s.resolvedCodexHostAccount()
-		return acc != nil && acc.LoggedIn &&
-			!strings.EqualFold(strings.TrimSpace(acc.AuthMethod), "custom_providers")
+		return s.resolvedCodexHostAccount().IsOfficialOAuth()
 	case "claude", "agy", "dim":
-		acc := s.resolvedExclusiveLoginAccount(rtID)
-		return acc != nil && acc.LoggedIn
+		return s.resolvedExclusiveLoginAccount(rtID) != nil
 	default:
 		return false
 	}
@@ -101,6 +96,36 @@ func (s *desktop) detectedExclusiveLoginModels(rtID string) []domain.ModelInfo {
 		out = append(out, m)
 	}
 	return out
+}
+
+// selectableRuntimeModels returns runtime models eligible for selection, omitting
+// native CLI models when rt requires an official OAuth account and only has a
+// custom endpoint, API key, auth token, or signed-out state.
+func (s *desktop) selectableRuntimeModels(rt string) []domain.ModelInfo {
+	raw := s.runtimeModels(rt)
+	if len(raw) == 0 {
+		return nil
+	}
+	low := strings.ToLower(strings.TrimSpace(rt))
+	switch low {
+	case "codex", "claude", "agy", "dim":
+		if s.isLoginAccountConnected(low) {
+			return raw
+		}
+		out := make([]domain.ModelInfo, 0, len(raw))
+		for _, m := range raw {
+			if strings.TrimSpace(m.CustomProviderID) != "" {
+				out = append(out, m)
+				continue
+			}
+			if s.isBridgedCodexModel(low, m) && s.isLoginAccountConnected("codex") {
+				out = append(out, m)
+			}
+		}
+		return out
+	default:
+		return raw
+	}
 }
 
 func (s *desktop) findDraftOrSavedProvider(id string) (domain.CustomModelProvider, bool) {

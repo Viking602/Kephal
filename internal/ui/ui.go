@@ -405,12 +405,14 @@ type desktop struct {
 	topToast                     topToastState
 	settingsOutsidePressed       bool
 	needsConfirm                 bool
+	confirmPrimary               bool
 	confirmTitle                 string
 	confirmLabel                 string
 	confirmPath                  string
 	confirmAction                string
 	confirmIcon                  *ui.SVG
 	confirm                      func()
+	archivedUI                   archivedSessionsUIState
 	settings                     bool
 	settingsTab                  int
 	settingsPageAnim             settingsRevealAnim
@@ -1222,15 +1224,17 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 			s.selected = ""
 			s.prefs.Thread = ""
 			s.target.Store("")
-			if len(snap.Threads) > 0 && !s.composingNew {
-				s.selectThread(snap.Threads[0])
+			if first, ok := s.firstActiveThread(""); ok && !s.composingNew {
+				s.selectThread(first)
 			}
 			return
 		}
 	}
 	if id == "" && len(snap.Threads) > 0 && !s.composingNew {
 		s.applyBackgroundTimelines(snap)
-		s.selectThread(snap.Threads[0])
+		if first, ok := s.firstActiveThread(""); ok {
+			s.selectThread(first)
+		}
 		return
 	}
 	if t, ok := s.current(); ok {

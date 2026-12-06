@@ -578,18 +578,9 @@ func TestNebulaWorkbenchLocksToolbarBannerSettledAndShortcuts(t *testing.T) {
 		t.Fatal("connected state must not display any connection status text (R-40)")
 	}
 
-	// 2. Settled section ("已收尾 · 1") defaults collapsed and expands on click (R-42).
-	if !tt.HasText("已收尾 · 1") {
-		t.Fatal("expected '已收尾 · 1' settled section header (R-42)")
-	}
-	if tt.HasText("初始化仓库脚手架") {
-		t.Fatal("settled thread should be hidden by default when SettledCollapsed=true (R-42)")
-	}
-	if err := tt.Click("已收尾 · 1"); err != nil {
-		t.Fatalf("click settled section header: %v", err)
-	}
-	if s.prefs.SettledCollapsed || !tt.HasText("初始化仓库脚手架") {
-		t.Fatal("clicking settled header should expand settled threads (R-42)")
+	// 2. Archived sessions are hidden from the home sidebar (moved to Settings -> 已归档会话).
+	if tt.HasText("已收尾") || tt.HasText("初始化仓库脚手架") {
+		t.Fatal("archived thread and legacy 已收尾 section must not be shown on the home sidebar")
 	}
 
 	// 3. Toolbar order: Attachment < Speed < Permission < Model Capsule < Send (R-38).
@@ -1066,4 +1057,116 @@ func TestCindyCompactStudioLayoutAndSettle(t *testing.T) {
 			searchIn.Bounds.X, sliderN.Bounds.X, sliderN.Bounds.X+sliderN.Bounds.W)
 	}
 	saveShotIfRequested(t, "picker-cindy-v2-narrow-inline-light", ttNarrow.Image())
+}
+
+func TestModelPickerRejectsCustomEndpointAndTokenAuthShowsOnlyOAuth(t *testing.T) {
+	s := nebulaDemoDesktop("light")
+	s.prefs.Language = "zh-CN"
+	s.connected = true
+
+	// Simulate exact user setup:
+	// - Codex: genuine ChatGPT OAuth -> MUST show
+	// - AGY: genuine Google OAuth -> MUST show
+	// - Claude Code: Auth Token + custom endpoint http://127.0.0.1:3425 -> MUST NOT show in Model Picker or Subscriptions
+	// - DimAgent: custom endpoint override -> MUST NOT show in Model Picker or Subscriptions
+	claudeInfo := s.probes["claude"]
+	claudeInfo.Available = true
+	claudeInfo.Account = &agent.AccountInfo{
+		LoggedIn:   true,
+		AuthMethod: "auth_token",
+		Endpoint:   "http://127.0.0.1:3425",
+	}
+	claudeInfo.Models = []domain.ModelInfo{
+		{ID: "claude-opus-5-5", Name: "Claude Opus 5.5"},
+		{ID: "claude-sonnet-5-5", Name: "Claude Sonnet 5.5"},
+	}
+	s.probes["claude"] = claudeInfo
+
+	s.probes["dim"] = agent.Info{
+		Name:      "DimAgent",
+		Available: true,
+		Account: &agent.AccountInfo{
+			LoggedIn:   true,
+			AuthMethod: "oauth",
+			Endpoint:   "http://127.0.0.1:9000",
+		},
+		Models: []domain.ModelInfo{
+			{ID: "dim/dim-pro-1", Name: "Dim Pro 1"},
+		},
+	}
+
+	// Verify helper strictly rejects every custom endpoint / token / API key variant.
+	for _, tc := range []struct {
+		name string
+		acc  *agent.AccountInfo
+	}{
+		{"claude_auth_token_endpoint", &agent.AccountInfo{LoggedIn: true, AuthMethod: "auth_token", Endpoint: "http://127.0.0.1:3425"}},
+		{"claude_oauth_with_endpoint", &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth_token", Endpoint: "http://127.0.0.1:3425"}},
+		{"claude_api_key", &agent.AccountInfo{LoggedIn: true, AuthMethod: "api_key"}},
+		{"codex_api_key", &agent.AccountInfo{LoggedIn: true, AuthMethod: "api_key"}},
+		{"agy_gemini_api_key", &agent.AccountInfo{LoggedIn: true, AuthMethod: "gemini-api-key"}},
+		{"agy_custom_endpoint", &agent.AccountInfo{LoggedIn: true, AuthMethod: "google", Endpoint: "https://proxy.example.com"}},
+	} {
+		if tc.acc.IsOfficialOAuth() {
+			t.Fatalf("%s: expected IsOfficialOAuth=false, got true", tc.name)
+		}
+	}
+	if got := s.selectableRuntimeModels("claude"); len(got) != 0 {
+		t.Fatalf("expected 0 selectable native models for custom-endpoint Claude, got %+v", got)
+	}
+
+	// 1. Model Picker shows OAuth Codex & AGY, and completely excludes custom-endpoint Claude & DimAgent.
+	s.modelPopOpen = true
+	s.modelProviderTab = ""
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+
+	if _, ok := tt.AccessByRole(ui.RoleButton, "Claude Code"); ok {
+		t.Fatal("custom-endpoint Claude Code must NOT appear on Model Picker left rail")
+	}
+	if _, ok := tt.AccessByRole(ui.RoleButton, "DimAgent"); ok {
+		t.Fatal("custom-endpoint DimAgent must NOT appear on Model Picker left rail")
+	}
+	for _, forbidden := range []string{"Claude Opus 5.5", "Claude Sonnet 5.5", "Dim Pro 1"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("custom-endpoint model %q must NOT appear in Model Picker; texts=%v", forbidden, tt.Texts())
+		}
+	}
+	for _, want := range []string{"OpenAI (Codex)", "GPT-6.2-Sol", "AGY", "Gemini 4 Neon"} {
+		if !tt.HasText(want) {
+			t.Fatalf("OAuth model/provider %q missing from Model Picker; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// 2. Settings -> Agent Providers -> Claude Code shows Auth Token info + "OAuth 登录" (NOT Switch/Logout).
+	s.modelPopOpen = false
+	s.openSettings(1, "claude")
+	tt.Frame()
+	if !tt.HasText("Auth Token 认证") || !tt.HasText("http://127.0.0.1:3425") {
+		t.Fatalf("expected Claude Agent Provider card to still display local auth/endpoint info; texts=%v", tt.Texts())
+	}
+	if !tt.HasText("OAuth 登录") {
+		t.Fatalf("expected OAuth 登录 button when Claude only uses custom endpoint / Auth Token; texts=%v", tt.Texts())
+	}
+	if _, hasLogout := tt.AccessByRole(ui.RoleButton, "退出登录"); hasLogout {
+		t.Fatal("custom-endpoint Auth Token Claude should NOT show OAuth Logout button")
+	}
+
+	// 3. Settings -> Model Providers -> Subscriptions & logins excludes custom-endpoint Claude & API-key Codex.
+	s.mp.codexHostAuth = &agent.AccountInfo{LoggedIn: true, AuthMethod: "api_key"}
+	codexAPI := s.probes["codex"]
+	codexAPI.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "api_key"}
+	s.probes["codex"] = codexAPI
+	s.openSettings(10, "")
+	tt.Frame()
+	if _, ok := tt.AccessByRole(ui.RoleButton, "Claude Code"); ok {
+		t.Fatal("custom-endpoint Claude Code must NOT appear in Settings -> Model Providers")
+	}
+	if _, ok := tt.AccessByRole(ui.RoleButton, "OpenAI (Codex)"); ok {
+		t.Fatal("API-key-only Codex must NOT appear in Settings -> Model Providers Subscriptions & logins")
+	}
+	if _, ok := tt.AccessByRole(ui.RoleButton, "AGY"); !ok {
+		t.Fatal("Google OAuth AGY should remain visible in Settings -> Model Providers")
+	}
 }

@@ -106,12 +106,6 @@ func TestGlassSettingsControls(t *testing.T) {
 			if s.prefs.DiffSplit {
 				t.Fatal("the arrow key did not select the adjacent diff layout")
 			}
-			if err := tt.Click(s.tr("Collapsed")); err != nil {
-				t.Fatal(err)
-			}
-			if !s.prefs.SettledCollapsed {
-				t.Fatal("collapsed state was not saved")
-			}
 			tt.Move(980, 900)
 			tt.Advance(500 * time.Millisecond)
 			saveShotIfRequested(t, "glass-settings-choices-"+appearance, tt.Image())

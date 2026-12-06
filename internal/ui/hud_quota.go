@@ -457,7 +457,7 @@ func runtimeHasActiveSubscriptionQuota(rt string, info agent.Info) bool {
 		return false
 	}
 	if info.Account != nil {
-		if !info.Account.LoggedIn || isNonSubscriptionAuthMethod(info.Account.AuthMethod) {
+		if !info.Account.IsOfficialOAuth() || isNonSubscriptionAuthMethod(info.Account.AuthMethod) {
 			return false
 		}
 	}

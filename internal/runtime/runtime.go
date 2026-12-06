@@ -37,6 +37,28 @@ type AccountInfo struct {
 	Endpoint   string `json:"endpoint,omitempty"`
 }
 
+// IsOfficialOAuth reports whether this account represents a genuine native OAuth login
+// (e.g. ChatGPT OAuth for Codex, Anthropic OAuth for Claude Code, Google OAuth for AGY,
+// Dim OAuth for DimAgent) rather than a custom endpoint, static API key, auth token,
+// bridged account, or custom model provider.
+func (a *AccountInfo) IsOfficialOAuth() bool {
+	if a == nil || !a.LoggedIn {
+		return false
+	}
+	if strings.TrimSpace(a.Endpoint) != "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(a.AuthMethod)) {
+	case "custom_providers", "custom_provider", "codex_bridge",
+		"auth_token", "api_key", "apikey",
+		"openai_api_key", "anthropic_api_key", "gemini-api-key", "gemini_api_key",
+		"none", "unknown":
+		return false
+	default:
+		return true
+	}
+}
+
 type QuotaBucket struct {
 	ID            string  `json:"id,omitempty"`
 	Group         string  `json:"group,omitempty"`

@@ -808,6 +808,47 @@ func TestEnrichRuntimeCatalogHidesUnloggedInNativeModels(t *testing.T) {
 	if len(gotLoggedAGY.Models) != 1 {
 		t.Fatalf("expected logged-in AGY to keep its native model, got %+v", gotLoggedAGY.Models)
 	}
+
+	// 5. Custom endpoint / Auth Token / API Key CLI accounts MUST NOT expose native OAuth models
+	//    (explicitly configured Kephal custom providers remain intact).
+	nonOAuthCases := []struct {
+		name string
+		acc  *agent.AccountInfo
+	}{
+		{name: "auth_token_custom_endpoint", acc: &agent.AccountInfo{LoggedIn: true, AuthMethod: "auth_token", Endpoint: "http://127.0.0.1:3425"}},
+		{name: "oauth_with_custom_endpoint", acc: &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth_token", Endpoint: "http://127.0.0.1:3425"}},
+		{name: "api_key_only", acc: &agent.AccountInfo{LoggedIn: true, AuthMethod: "api_key"}},
+	}
+	for _, tc := range nonOAuthCases {
+		cl := unloggedClaude
+		cl.Account = tc.acc
+		gotEmpty := enrichRuntimeCatalog("claude", cl, domain.RuntimeSettings{}, nil, home, data)
+		if len(gotEmpty.Models) != 0 {
+			t.Fatalf("%s: expected 0 native models when not official OAuth, got %+v", tc.name, gotEmpty.Models)
+		}
+		gotWithProv := enrichRuntimeCatalog("claude", cl, settings, nil, home, data)
+		if len(gotWithProv.Models) != 1 || gotWithProv.Models[0].CustomProviderID != "anthropic-proxy" {
+			t.Fatalf("%s: expected only configured custom provider model, got %+v", tc.name, gotWithProv.Models)
+		}
+	}
+
+	// 6. Codex with API key only (no ChatGPT OAuth) strips native Codex models and does not bridge to Pi/Dim.
+	codexAPIKey := agent.Info{
+		Name:      "Codex",
+		Available: true,
+		Account:   &agent.AccountInfo{LoggedIn: true, AuthMethod: "api_key"},
+		Models:    []domain.ModelInfo{{ID: "gpt-6.2-sol", Name: "GPT-6.2-Sol"}},
+	}
+	if gotCodex := enrichRuntimeCatalog("codex", codexAPIKey, domain.RuntimeSettings{}, nil, home, data); len(gotCodex.Models) != 0 {
+		t.Fatalf("expected API-key-only Codex native models stripped, got %+v", gotCodex.Models)
+	}
+	apiHome := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(apiHome, ".codex"), 0o700)
+	_ = os.WriteFile(filepath.Join(apiHome, ".codex", "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-only"}`), 0o600)
+	gotPiNoBridge := enrichRuntimeCatalog("pi", agent.Info{Name: "Pi", Available: true}, domain.DefaultRuntimeSettings(), codexAPIKey.Models, apiHome, data)
+	if len(gotPiNoBridge.Models) != 0 {
+		t.Fatalf("expected API-key-only Codex not to bridge into Pi, got %+v", gotPiNoBridge.Models)
+	}
 }
 
 func TestEnrichRuntimeCatalogBridgesCodexToDimAndPreservesDimOAuth(t *testing.T) {

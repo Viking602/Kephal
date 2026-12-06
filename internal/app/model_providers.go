@@ -690,18 +690,15 @@ func (a *App) cachedNativeCodexModels() []domain.ModelInfo {
 // and user-configured custom model providers dynamically according to runtime capabilities.
 func enrichRuntimeCatalog(rt string, info agent.Info, settings domain.RuntimeSettings, codexModels []domain.ModelInfo, homeDir, dataDir string) agent.Info {
 	rt = strings.ToLower(strings.TrimSpace(rt))
-	// Strip unauthenticated native CLI models (including any stale on-disk probe cache)
-	// when the official CLI account is not logged in. User-configured custom providers
-	// are merged cleanly below.
+	// Strip non-OAuth native CLI models (including unlogged-in accounts, API-key/auth-token
+	// overrides, custom CLI endpoints such as ANTHROPIC_BASE_URL, and stale on-disk probe cache).
+	// User-configured custom providers are merged cleanly below.
 	officialSignedOut := false
 	switch rt {
 	case "claude", "agy", "dim":
-		officialSignedOut = info.Account == nil || !info.Account.LoggedIn ||
-			strings.EqualFold(strings.TrimSpace(info.Account.AuthMethod), "custom_providers") ||
-			strings.EqualFold(strings.TrimSpace(info.Account.AuthMethod), "codex_bridge")
+		officialSignedOut = !info.Account.IsOfficialOAuth()
 	case "codex":
-		officialSignedOut = info.Account != nil && (!info.Account.LoggedIn ||
-			strings.EqualFold(strings.TrimSpace(info.Account.AuthMethod), "custom_providers"))
+		officialSignedOut = info.Account != nil && !info.Account.IsOfficialOAuth()
 	}
 	if officialSignedOut && len(info.Models) > 0 {
 		filtered := make([]domain.ModelInfo, 0, len(info.Models))
@@ -772,7 +769,7 @@ func enrichRuntimeCatalog(rt string, info agent.Info, settings domain.RuntimeSet
 	if domain.RuntimeSupportsCodexSync(rt) && settings.IsCodexPiBridgeEnabled() {
 		codexEnv := envVarsAsStrings(settings.ConfigFor("codex").Env)
 		codexAuth := agent.ReadCodexHostAuth(homeDir, codexEnv)
-		if codexAuth.Authenticated() {
+		if codexAuth.HasOAuth {
 			native := agent.FilterNativeCodexModels(codexModels)
 			if len(native) == 0 {
 				native = agent.ReadCodexCachedModels(homeDir, dataDir)

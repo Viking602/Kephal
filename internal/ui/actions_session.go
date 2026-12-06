@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"kephal/internal/app"
 	"kephal/internal/domain"
 	"kephal/internal/ipc"
+	"kephal/internal/ui/kubai"
 )
 
 func (s *desktop) triggerContentReveal(dir float32) {
@@ -1408,8 +1410,8 @@ func (s *desktop) threadArchived(id string) bool {
 	return false
 }
 
-func (s *desktop) isSettled(id string) bool {
-	if !s.prefs.Settled[id] && !s.threadArchived(id) {
+func (s *desktop) canArchiveThread(id string) bool {
+	if id == "" {
 		return false
 	}
 	switch s.threadState(id) {
@@ -1419,10 +1421,47 @@ func (s *desktop) isSettled(id string) bool {
 	return true
 }
 
+func (s *desktop) isSettled(id string) bool {
+	if !s.prefs.Settled[id] && !s.threadArchived(id) {
+		return false
+	}
+	if !s.canArchiveThread(id) {
+		return false
+	}
+	return true
+}
+
+func (s *desktop) archivedThreadCount() int {
+	n := 0
+	for _, th := range s.snapshot.Threads {
+		if s.isSettled(th.ID) {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *desktop) firstActiveThread(preferProjectID string) (domain.Thread, bool) {
+	if preferProjectID != "" {
+		for _, th := range s.snapshot.Threads {
+			if th.ProjectID == preferProjectID && !s.isSettled(th.ID) {
+				return th, true
+			}
+		}
+	}
+	for _, th := range s.snapshot.Threads {
+		if !s.isSettled(th.ID) {
+			return th, true
+		}
+	}
+	return domain.Thread{}, false
+}
+
 func (s *desktop) setSettled(id string, settled bool) {
 	if id == "" {
 		return
 	}
+	wasArchived := s.threadArchived(id)
 	if s.prefs.Settled == nil {
 		s.prefs.Settled = make(map[string]bool)
 	}
@@ -1431,17 +1470,96 @@ func (s *desktop) setSettled(id string, settled bool) {
 	} else {
 		delete(s.prefs.Settled, id)
 	}
+	if !s.canArchiveThread(id) {
+		return
+	}
+	// Optimistically update local snapshot metadata so UI reflects archive/unarchive immediately.
+	for i := range s.snapshot.Threads {
+		if s.snapshot.Threads[i].ID != id {
+			continue
+		}
+		if settled {
+			s.snapshot.Threads[i].Archived = true
+			if s.snapshot.Threads[i].ArchivedAt.IsZero() {
+				s.snapshot.Threads[i].ArchivedAt = time.Now().UTC()
+			}
+		} else {
+			s.snapshot.Threads[i].Archived = false
+			s.snapshot.Threads[i].ArchivedAt = time.Time{}
+			if s.snapshot.Threads[i].StorageTier == domain.StorageTierArchived {
+				s.snapshot.Threads[i].StorageTier = domain.StorageTierWarm
+			}
+		}
+		break
+	}
 	if s.writes == nil || strings.TrimSpace(s.client.DataDir) == "" {
 		return
 	}
-	switch s.threadState(id) {
-	case domain.Queued, domain.Dispatching, domain.Running, domain.Cancelling, domain.NeedsReconcile:
-		return
-	}
-	archived := s.threadArchived(id)
-	if settled && !archived {
+	if settled && !wasArchived {
 		s.callQuiet("thread.archive", app.ArchiveThreadParams{ThreadID: id}, nil, nil)
-	} else if !settled && archived {
+	} else if !settled && wasArchived {
 		s.callQuiet("thread.unarchive", app.UnarchiveThreadParams{ThreadID: id}, nil, nil)
 	}
+}
+
+func (s *desktop) confirmArchiveThread(t domain.Thread) {
+	if t.ID == "" {
+		return
+	}
+	if !s.canArchiveThread(t.ID) {
+		s.pushWarningToast(s.tr("Running sessions cannot be archived. Stop the current run first."))
+		return
+	}
+	title := strings.TrimSpace(t.Title)
+	if title == "" {
+		title = s.tr("Untitled")
+	}
+	detail := title
+	if proj := s.projectFor(t.ProjectID); strings.TrimSpace(proj.Name) != "" {
+		detail = strings.TrimSpace(proj.Name) + " · " + title
+	}
+	s.askPrimary(
+		s.tr("Archive session"),
+		s.tr("Archived sessions are hidden from the home sidebar and moved to Settings → Archived sessions, where you can view or unarchive them anytime."),
+		detail,
+		s.tr("Confirm archive"),
+		kubai.Archive(),
+		func() {
+			s.archiveThread(t)
+		},
+	)
+}
+
+func (s *desktop) archiveThread(t domain.Thread) {
+	if t.ID == "" || !s.canArchiveThread(t.ID) {
+		return
+	}
+	s.setSettled(t.ID, true)
+	if s.selected == t.ID {
+		if next, ok := s.firstActiveThread(t.ProjectID); ok {
+			s.selectThread(next)
+		} else {
+			s.closeSessionSidePanels()
+			s.selected = ""
+			s.prefs.Thread = ""
+			s.target.Store("")
+		}
+	}
+	title := strings.TrimSpace(t.Title)
+	if title == "" {
+		title = s.tr("Untitled")
+	}
+	s.pushSaveToast(fmt.Sprintf(s.tr("Archived %q"), title))
+}
+
+func (s *desktop) unarchiveThread(t domain.Thread) {
+	if t.ID == "" {
+		return
+	}
+	s.setSettled(t.ID, false)
+	title := strings.TrimSpace(t.Title)
+	if title == "" {
+		title = s.tr("Untitled")
+	}
+	s.pushSaveToast(fmt.Sprintf(s.tr("Unarchived %q"), title))
 }

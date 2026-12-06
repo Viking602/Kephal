@@ -1240,14 +1240,17 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
 
-			for _, want := range []string{"order-svc", "master", "Akivili", "main", "bc-core-h5", "lobe-workbench", "失败"} {
+			for _, want := range []string{"order-svc", "master", "Akivili", "main", "bc-core-h5", "失败"} {
 				if !tt.HasText(want) {
 					t.Fatalf("%s sidebar/topbar missing expected project/branch/status text %q (texts=%v)", tc.name, want, tt.Texts())
 				}
 			}
+			if tt.HasText("初始化仓库脚手架") || tt.HasText("已收尾") {
+				t.Fatalf("%s archived session must not appear in home sidebar (texts=%v)", tc.name, tt.Texts())
+			}
 
 			// Verify project names sit cleanly inside collapsible Project Group headers (and live cards)
-			// while every stopped session row maintains spacious, uniform 56px 2-line height.
+			// while every stopped session row maintains spacious, uniform height.
 			for _, pair := range []struct {
 				proj, title string
 				minW        float32
@@ -1255,7 +1258,6 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 			}{
 				{proj: "order-svc", title: "排查线上支付回调延迟", minW: 44, maxCardH: 72},
 				{proj: "bc-core-h5", title: "分析一下这个项目", minW: 48, maxCardH: 58},
-				{proj: "lobe-workbench", title: "初始化仓库脚手架", minW: 60, maxCardH: 50},
 			} {
 				pb, okP := tt.Find(pair.proj)
 				card, okC := tt.AccessByRole(ui.RoleButton, pair.title)

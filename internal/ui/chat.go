@@ -778,6 +778,20 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 	}
 
 	conversation.Children(func() {
+		if s.isSettled(t.ID) {
+			ui.Row(c.Key(t.ID+"/archived-banner")).FillWidth().Padding(8, 16).Gap(10).AlignItems(ui.Center).Shrink(0).
+				Background(p.AccentSurface.Alpha(0.65)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+				ui.Icon(c, kubai.Archive()).FontSize(14).TextColor(p.Accent).Shrink(0)
+				ui.Text(c, s.tr("This session is archived. Send a new message or unarchive it to restore it to the home sidebar.")).
+					FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+				settingsGlassButton(c, p, "archived-banner-list-"+t.ID, s.tr("View archived"), kubai.Archive(), true, false, false, func() {
+					s.openSettings(11, "")
+				})
+				settingsGlassButton(c, p, "archived-banner-restore-"+t.ID, s.tr("Unarchive session"), kubai.RotateCcw(), true, false, false, func() {
+					s.unarchiveThread(t)
+				})
+			})
+		}
 		scrolling := view.timelineScrolling(c)
 		s.markTimelineScrolling(scrolling)
 		if s.isTimelineLoading(view, queued, hasActive) {
