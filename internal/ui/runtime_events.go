@@ -1578,16 +1578,15 @@ func (s *desktop) permissionsApprovalCard(c *ui.Context, p palette, a domain.App
 		detail = a.Summary
 	}
 
-	permBg := p.WarningSurface
 	permBd := p.Warning.Alpha(0.35)
 	permRad := float32(12)
 	if p.Nebula {
-		permBg = p.Surface
 		permBd = p.Warning.Alpha(0.42)
 		permRad = 14
 	}
-	ui.Column(c.Key("perm-"+a.ID)).FillWidth().Padding(13, 15).Radius(permRad).Gap(10).
-		Background(permBg).Border(1, permBd).Children(func() {
+	ui.Column(c.Key("perm-"+a.ID)).FillWidth().Padding(13, 15).Radius(permRad).Gap(10).Clip().
+		Material(floatingApprovalGlassMaterial(p)).Border(1, permBd).
+		Shadow(0, 8, 28, 0, floatingDockGlassShadow(p)).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, kubai.KeyRound()).FontSize(15).TextColor(p.Warning).Shrink(0)
 			ui.Text(c, s.tr("Permission requested")).FontSize(13).FontWeight(640).TextColor(p.Text)
@@ -1646,19 +1645,15 @@ func (s *desktop) approvalCard(c *ui.Context, p palette, a domain.Approval) {
 	if a.Method == "item/fileChange/requestApproval" {
 		methodLabel = s.tr("File changes")
 	}
-	apprBg := p.WarningSurface
 	apprBd := p.Warning.Alpha(0.35)
 	apprRad := float32(12)
 	if p.Nebula {
-		apprBg = p.Surface
 		apprBd = p.Warning.Alpha(0.45)
 		apprRad = 14
 	}
-	card := ui.Column(c.Key(a.ID)).FillWidth().Padding(13, 15).Radius(apprRad).Gap(10).
-		Background(apprBg).Border(1, apprBd)
-	if p.Nebula {
-		card.Shadow(0, 0, 0, 3, p.Warning.Alpha(0.10))
-	}
+	card := ui.Column(c.Key(a.ID)).FillWidth().Padding(13, 15).Radius(apprRad).Gap(10).Clip().
+		Material(floatingApprovalGlassMaterial(p)).Border(1, apprBd).
+		Shadow(0, 8, 28, 0, floatingDockGlassShadow(p))
 	card.Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, kubai.ShieldAlert()).FontSize(16).TextColor(p.Warning).Shrink(0)

@@ -19,8 +19,9 @@ func (s *desktop) renderUserInputCard(c *ui.Context, p palette, cardID string, q
 		title = s.tr("Async question")
 	}
 	card := ui.Column(c.Key("user-input-"+cardID)).Role(ui.RoleGroup).Label(title).FillWidth().MinWidth(0).Padding(12, 14).Gap(9).
-		Radius(radiusCard).Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
-		Shadow(0, 3, 12, 0, settingsGlassCardShadow(p))
+		Radius(radiusCard).Clip().
+		Material(floatingApprovalGlassMaterial(p)).Border(1, floatingDockGlassBorder(p)).
+		Shadow(0, 8, 28, 0, floatingDockGlassShadow(p))
 	draft := ui.Local(card, "draft", func() userInputDraftState {
 		return userInputDraftState{
 			selected: make(map[string]string), multi: make(map[string]map[string]bool), custom: make(map[string]string),
@@ -183,9 +184,16 @@ func (s *desktop) userInputAnswerFields(c *ui.Context, p palette, key string, q 
 				})
 			}
 			row.Label(opt.Label).Description(opt.Description).FillWidth().MinWidth(0).MinHeight(30).Padding(6, 9).
-				Gap(8).AlignItems(ui.Center).Justify(ui.Start).Radius(radiusControl).Cursor(ui.CursorPointer).
-				Background(settingsGlassTrackBg(p))
+				Gap(8).AlignItems(ui.Center).Justify(ui.Start).Radius(radiusControl).Cursor(ui.CursorPointer)
+			if p.Dark {
+				row.Background(ui.RGBA(255, 255, 255, 0.045))
+			} else {
+				row.Background(p.Surface.Alpha(0.68))
+			}
 			styleGlassOptionRow(row, p, checked, row.Hovered() || row.Pressed())
+			if !checked && !row.Hovered() && !row.Pressed() {
+				row.Border(1, p.BorderSubtle.Alpha(0.70))
+			}
 			if row.FocusVisible() {
 				row.BorderColor(p.Focus)
 			}

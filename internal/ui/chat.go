@@ -750,12 +750,12 @@ func (s *desktop) conversation(c *ui.Context, p palette, t domain.Thread, found 
 		extra := float32(240)
 		for _, a := range approvals {
 			if a.Method == "item/tool/requestUserInput" {
-				extra = 340
+				extra = 440
 				break
 			}
 		}
-		if len(asyncAsks) > 0 && extra < 340 {
-			extra = 340
+		if len(asyncAsks) > 0 && extra < 440 {
+			extra = 440
 		}
 		bottomInset += extra
 	}

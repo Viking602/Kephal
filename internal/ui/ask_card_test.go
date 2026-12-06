@@ -143,3 +143,102 @@ func TestAskCardInConversation(t *testing.T) {
 		})
 	}
 }
+
+func TestAskCardFrostedReadabilityOverText(t *testing.T) {
+	// 1. Verify material optical properties across GlassLevel=0%, 60%, 100% in Light & Dark modes.
+	for _, tc := range []struct {
+		name       string
+		appearance string
+		glassPct   int
+		wantBlur   bool
+		minAlpha   uint8
+	}{
+		{"light-solid", "light", 0, false, 255},
+		{"light-default", "light", 60, true, 220},
+		{"light-max-glass", "light", 100, true, 195},
+		{"dark-solid", "dark", 0, false, 255},
+		{"dark-default", "dark", 60, true, 215},
+		{"dark-max-glass", "dark", 100, true, 190},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := demoDesktop()
+			s.prefs.Theme = "spring-missive"
+			s.prefs.Appearance = tc.appearance
+			s.prefs.setGlassTransparency(tc.glassPct)
+			var mat frostedMaterial
+			tt := ui.NewTester(func(c *ui.Context) {
+				_, p := s.applyTheme(c)
+				mat = floatingApprovalGlassMaterial(p)
+			}, 320, 200)
+			tt.Frame()
+			if tc.wantBlur && mat.Radius < 15 {
+				t.Fatalf("expected strong backdrop blur radius >= 15 for readability, got %.1f", mat.Radius)
+			}
+			if !tc.wantBlur && (mat.Radius != 0 || !mat.BypassBlur) {
+				t.Fatalf("expected solid fallback without blur at 0%% glass, got radius=%.1f bypass=%v", mat.Radius, mat.BypassBlur)
+			}
+			if mat.Tint.A < tc.minAlpha {
+				t.Fatalf("floatingApprovalGlassMaterial tint alpha too transparent: got %d (< %d)", mat.Tint.A, tc.minAlpha)
+			}
+		})
+	}
+
+	// 2. Render ask card directly over high-contrast black stripes at 100% Glass Transparency (worst case)
+	//    and verify the frosted glass veil suppresses background contrast cleanly.
+	questions := []userInputQuestion{
+		{ID: "q1", Header: "趋势卡片布局优化", Question: "你希望在空白区域补充哪些模块？", MultiSelect: true, IsOther: true, Options: []userInputOption{
+			{Label: "14 天摘要指标条 + 日均参考线", Description: "底部补充 4 格紧凑汇总指标与均值线。"},
+			{Label: "Token 构成与缓存命中拆解", Description: "悬停任意柱条实时联动当日 Token 构成。"},
+		}},
+	}
+	renderScene := func(drawHighContrastBehind bool) *image.RGBA {
+		s := demoDesktop()
+		s.prefs.Theme = "spring-missive"
+		s.prefs.Appearance = "light"
+		s.prefs.Language = "zh-CN"
+		s.prefs.setGlassTransparency(100) // worst-case max glass transparency
+		tt := ui.NewTester(func(c *ui.Context) {
+			_, p := s.applyTheme(c)
+			bg := ui.Box(c).Fill().Background(ui.Hex("#FAFBF9"))
+			if drawHighContrastBehind {
+				// Dense high-contrast black bars simulating heavy timeline text directly behind card.
+				bg.Draw(func(pt *ui.Painter, r ui.Rect) {
+					for y := r.Y + 8; y < r.Y+r.H-8; y += 16 {
+						pt.Fill(ui.Rect{X: r.X + 12, Y: y, W: r.W - 24, H: 6}, ui.Hex("#111111"), 0)
+					}
+				})
+			}
+			bg.Children(func() {
+				ui.Column(c).Fill().Padding(24).Justify(ui.Center).Children(func() {
+					s.renderUserInputCard(c, p, "readability", questions, "", time.Time{}, false, nil, nil)
+				})
+			})
+		}, 620, 380)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+		tt.Frame()
+		return tt.Image()
+	}
+
+	imgClean := renderScene(false)
+	imgBusy := renderScene(true)
+	saveShotIfRequested(t, "ask-readability-busy", imgBusy)
+	// Measure mean per-channel RGB difference across the interior of the floating card.
+	// With >=78% veil + 18px+ blur, heavy black stripes behind the card must shift interior luminance very little.
+	var diffSum float64
+	var samples int
+	for y := 80; y < 300; y += 2 {
+		for x := 50; x < 570; x += 2 {
+			c1 := imgClean.RGBAAt(x, y)
+			c2 := imgBusy.RGBAAt(x, y)
+			dr := absInt(int(c1.R) - int(c2.R))
+			dg := absInt(int(c1.G) - int(c2.G))
+			db := absInt(int(c1.B) - int(c2.B))
+			diffSum += float64(dr+dg+db) / 3.0
+			samples++
+		}
+	}
+	meanDiff := diffSum / float64(max(samples, 1))
+	if meanDiff > 32 {
+		t.Fatalf("background high-contrast pattern bleeds too strongly through ask card: meanRGBDiff=%.2f (> 32)", meanDiff)
+	}
+}

@@ -519,6 +519,52 @@ func shellGlassMaterial(p palette, base ui.Color, lightAlpha, darkAlpha, radius 
 	}
 }
 
+// floatingApprovalGlassMaterial builds high-legibility GPU-blurred frosted glass for
+// interactive cards floating directly over live chat timeline text (ask_user / requestUserInput
+// questions, permissions prompts, and shell/diff approval cards).
+//
+// Unlike settingsGlassCardMaterial (zero-blur translucent glass meant to sit atop the already-
+// blurred Settings sheet), floating approval cards cover dense scrolling paragraphs. Pairing a
+// wide Gaussian backdrop blur (Radius 22) with a calibrated frosted veil (88% Light / 86% Dark at
+// default GlassLevel, clamped >= 78% / 76% even at 100% transparency) melts underlying text into a
+// quiet ambient wash while preserving the frosted glass depth, specular rim, and theme warmth.
+func floatingApprovalGlassMaterial(p palette) frostedMaterial {
+	base := settingsSurfaceBase(p)
+	if p.Dark {
+		base = frostedOpaqueFallback(p.PanelOpaque).Mix(ui.Hex("#FFFFFF"), 0.04)
+	}
+	fb := frostedOpaqueFallback(base)
+	level := clampF32(p.GlassLevel, 0, 1)
+	if glassIsSolid(level) {
+		return frostedMaterial{
+			Radius:     0,
+			Tint:       fb,
+			Fallback:   fb,
+			BypassBlur: true,
+		}
+	}
+	defaultA, minA := float32(0.88), float32(0.78)
+	if p.Dark {
+		defaultA, minA = 0.86, 0.76
+	}
+	var a float32
+	if level <= defaultGlassLevel {
+		t := level / defaultGlassLevel
+		a = 1.0 + (defaultA-1.0)*t
+	} else {
+		t := (level - defaultGlassLevel) / (1.0 - defaultGlassLevel)
+		a = defaultA + (minA-defaultA)*t
+	}
+	sheen, spec := frostedGlassSheen(p.Dark, false)
+	return frostedMaterial{
+		Radius:   scaleGlassBlurRadius(22, level),
+		Tint:     ui.Color{R: base.R, G: base.G, B: base.B, A: uint8(clampF32(a*255, 0, 255))},
+		Fallback: fb,
+		SheenTop: scaleGlassSheen(sheen, level),
+		SpecEdge: scaleGlassSheen(spec, level),
+	}
+}
+
 // wallpaperShellGlassMaterial renders Tier-1 static shell chrome (topbar & morphing sidebar)
 // over workbench-backdrop.Cache(). Because workbench-backdrop already applies the cached GPU
 // Gaussian blur once for the active wallpaper, zero-split translucent silk glass preserves
