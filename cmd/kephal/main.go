@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -30,6 +31,13 @@ func main() {
 		os.Exit(code)
 	}
 	if err := cli.Run(os.Args[1:]); err != nil {
+		var exitErr *cli.ExitError
+		if errors.As(err, &exitErr) {
+			if !exitErr.Silent && exitErr.Error() != "" {
+				fmt.Fprintln(os.Stderr, exitErr)
+			}
+			os.Exit(exitErr.Code)
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

@@ -1444,6 +1444,9 @@ func (s *desktop) filteredInboxThreads(query string) []domain.Thread {
 	filterIDs := s.activeFilterProjectIDs()
 	var list []item
 	for i, th := range s.snapshot.Threads {
+		if domain.IsDAGNodeRole(th.Role) {
+			continue
+		}
 		if len(filterIDs) > 0 && !slices.Contains(filterIDs, th.ProjectID) {
 			continue
 		}

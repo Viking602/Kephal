@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"kephal/internal/browser"
 	bAgent "kephal/internal/browser/agent"
+	"kephal/internal/buildinfo"
 	"kephal/internal/cua"
 	"kephal/internal/domain"
 	"kephal/internal/extensions"
@@ -17,12 +21,14 @@ import (
 	"kephal/internal/pluginjs"
 	agent "kephal/internal/runtime"
 	"kephal/internal/store"
+	"kephal/internal/terminal"
 	"kephal/internal/tern"
 )
 
 const (
-	MaxInput    = 32 << 10
-	concurrency = 8
+	MaxInput                 = 32 << 10
+	concurrency              = 8
+	defaultDaemonIdleTimeout = 10 * time.Minute
 )
 
 type App struct {
@@ -42,6 +48,7 @@ type App struct {
 	workers           sync.WaitGroup
 	done              chan struct{}
 	terminals         terminals
+	termResume        *terminal.ResumeStore
 	stopping          bool
 	tools             toolsState
 	collab            *sessionCollabState
@@ -58,7 +65,9 @@ type App struct {
 	judge             *judge.Manager
 	board             *boardStore
 	plugins           *pluginjs.Manager
+	dag               *dagEngine
 	probeMu           sync.Mutex
+	probeSaveMu       sync.Mutex
 	probeCache        map[string]cachedProbe
 	probeInFlight     map[string]*probeCall
 	quotaInFlight     map[string]*probeCall
@@ -79,6 +88,20 @@ type App struct {
 	silentRetryDelays []time.Duration // optional override for tests; nil uses defaultSilentRetryBackoffs
 
 	agyWritePreviews sync.Map // legacy entry ID to recoveredWritePreview
+
+	guiClientMu     sync.Mutex
+	guiEventsActive int
+	lastGUIActiveAt time.Time
+	guiBgRunning    bool
+	guiBgCancel     context.CancelFunc
+	guiBgTimer      *time.Timer
+	guiActiveWindow time.Duration // default 15s
+	guiBgStopDelay  time.Duration // default 60s
+	onWarmProbes    func(context.Context)
+	onQuotaPolling  func(context.Context)
+
+	idleTimeout time.Duration
+	lastRPCAt   atomic.Int64
 }
 
 type entityLock struct {
@@ -228,6 +251,7 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 	a := &App{appCtx: ctx, dataDir: dataDir, db: db, adapters: adapters, settings: settings, extensions: extSettings, cancel: cancel,
 		active: make(map[string]chan agent.Control), activeCtrl: make(map[string]*activeRunState), entityLocks: make(map[string]*entityLock), done: make(chan struct{}),
 		terminals:     terminals{sessions: make(map[string]*terminalSession)},
+		termResume:    terminal.OpenResumeStore(filepath.Join(dataDir, "terminal-resume.json")),
 		tools:         toolsState{threadTokens: make(map[string]string), grants: make(map[string]domain.Run)},
 		collab:        newSessionCollabState(),
 		asks:          newHostAskState(),
@@ -243,7 +267,9 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		probeCache:    loadProbeCacheEntries(dataDir, settings),
 		probeInFlight: make(map[string]*probeCall),
 		quotaInFlight: make(map[string]*probeCall),
-		quotaSync:     newQuotaSyncState()}
+		quotaSync:     newQuotaSyncState(),
+		idleTimeout:   parseDaemonIdleTimeout()}
+	a.lastRPCAt.Store(time.Now().UnixNano())
 	a.browserMgr = browser.NewManager(dataDir, func() {
 		if a.db != nil {
 			_ = a.db.EmitEvent(context.Background(), "browser.updated", "browser")
@@ -252,11 +278,16 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 	a.browserAgent = bAgent.NewFacade(a.browserMgr)
 	a.tern.SetConfig(settings.CLITerminal)
 	a.tern.SetTabSpawner(a.spawnCLITab)
+	a.dag = newDAGEngine(ctx, a)
+	a.dag.Recover(ctx)
 	a.relay = newRelayManager(a, dataDir, settings.Relay)
 	a.relay.MaybeAutoStart(ctx)
 	db.CleanupStaleArchiveTemps()
 	go a.storageMaintenanceLoop(ctx)
 	go a.schedule(ctx)
+	if a.idleTimeout > 0 {
+		go a.idleMonitorLoop(ctx)
+	}
 	return a, nil
 }
 
@@ -278,12 +309,6 @@ func ProbeAll(ctx context.Context, adapters map[string]agent.Adapter) map[string
 	return out
 }
 
-func (a *App) EnableInProcessBrowserEngine() {
-	if a != nil && a.browserMgr != nil {
-		a.browserMgr.SetInProcessEngine(true)
-	}
-}
-
 // EnableAutoMagpieSync enables automatic background discovery and synchronization of a
 // running local Magpie multi-protocol gateway into compatible agent catalogs.
 func (a *App) EnableAutoMagpieSync() {
@@ -295,6 +320,133 @@ func (a *App) EnableAutoMagpieSync() {
 	a.magpieSyncMu.Unlock()
 }
 
+// DisableAutoMagpieSync pauses automatic local Magpie discovery when no GUI client is attached.
+func (a *App) DisableAutoMagpieSync() {
+	if a == nil {
+		return
+	}
+	a.magpieSyncMu.Lock()
+	a.autoMagpieSync = false
+	a.magpieSyncMu.Unlock()
+}
+
+func (a *App) effectiveGUIActiveWindow() time.Duration {
+	if a.guiActiveWindow > 0 {
+		return a.guiActiveWindow
+	}
+	return 15 * time.Second
+}
+
+func (a *App) effectiveGUIBgStopDelay() time.Duration {
+	if a.guiBgStopDelay > 0 {
+		return a.guiBgStopDelay
+	}
+	return 60 * time.Second
+}
+
+// beginGUIClientActivity marks a GUI client as active, lazily starting GUI-only
+// background tasks (probe warmup, quota polling, auto Magpie sync), and returns
+// a release callback that schedules shutdown of those background tasks after
+// 60 seconds without GUI activity.
+func (a *App) beginGUIClientActivity() func() {
+	if a == nil {
+		return func() {}
+	}
+	a.guiClientMu.Lock()
+	a.guiEventsActive++
+	a.lastGUIActiveAt = time.Now()
+	if a.guiBgTimer != nil {
+		a.guiBgTimer.Stop()
+		a.guiBgTimer = nil
+	}
+	startBG := !a.guiBgRunning && !a.isStopping()
+	var bgCtx context.Context
+	var warmFn, quotaFn func(context.Context)
+	if startBG {
+		var cancel context.CancelFunc
+		bgCtx, cancel = context.WithCancel(a.lifecycleCtx())
+		a.guiBgCancel = cancel
+		a.guiBgRunning = true
+		warmFn = a.onWarmProbes
+		if warmFn == nil {
+			warmFn = a.WarmProbes
+		}
+		quotaFn = a.onQuotaPolling
+		if quotaFn == nil {
+			quotaFn = a.RunQuotaPolling
+		}
+	}
+	a.guiClientMu.Unlock()
+
+	if startBG {
+		a.EnableAutoMagpieSync()
+		a.workers.Go(func() {
+			warmFn(bgCtx)
+			quotaFn(bgCtx)
+		})
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.guiClientMu.Lock()
+			if a.guiEventsActive > 0 {
+				a.guiEventsActive--
+			}
+			a.lastGUIActiveAt = time.Now()
+			if a.guiEventsActive == 0 && a.guiBgRunning {
+				delay := a.effectiveGUIBgStopDelay()
+				if a.guiBgTimer != nil {
+					a.guiBgTimer.Stop()
+				}
+				a.guiBgTimer = time.AfterFunc(delay, a.stopGUIBackgroundIfInactive)
+			}
+			a.guiClientMu.Unlock()
+		})
+	}
+}
+
+func (a *App) stopGUIBackgroundIfInactive() {
+	a.guiClientMu.Lock()
+	if a.guiEventsActive > 0 || !a.guiBgRunning {
+		a.guiBgTimer = nil
+		a.guiClientMu.Unlock()
+		return
+	}
+	delay := a.effectiveGUIBgStopDelay()
+	if elapsed := time.Since(a.lastGUIActiveAt); elapsed < delay {
+		a.guiBgTimer = time.AfterFunc(delay-elapsed, a.stopGUIBackgroundIfInactive)
+		a.guiClientMu.Unlock()
+		return
+	}
+	cancel := a.guiBgCancel
+	a.guiBgCancel = nil
+	a.guiBgRunning = false
+	a.guiBgTimer = nil
+	a.guiClientMu.Unlock()
+
+	a.DisableAutoMagpieSync()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (a *App) stopGUIBackground() {
+	a.guiClientMu.Lock()
+	if a.guiBgTimer != nil {
+		a.guiBgTimer.Stop()
+		a.guiBgTimer = nil
+	}
+	cancel := a.guiBgCancel
+	a.guiBgCancel = nil
+	a.guiBgRunning = false
+	a.guiClientMu.Unlock()
+	a.DisableAutoMagpieSync()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (a *App) schedule(ctx context.Context) {
 	defer close(a.done)
 	defer a.closeAdapters()
@@ -302,6 +454,10 @@ func (a *App) schedule(ctx context.Context) {
 	defer a.cancelInstalls()
 	defer a.cancelAuthJobs()
 	defer func() {
+		a.stopGUIBackground()
+		if a.dag != nil {
+			a.dag.Shutdown()
+		}
 		if a.relay != nil {
 			a.relay.Shutdown()
 		}
@@ -406,6 +562,159 @@ func (a *App) startBackgroundWork(work func()) bool {
 	}
 	a.workers.Go(work)
 	return true
+}
+
+func (a *App) activeRunCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.active)
+}
+
+func (a *App) activeDAGRunCount(ctx context.Context) int {
+	if a == nil || a.db == nil {
+		return 0
+	}
+	n, err := a.db.CountActiveDAGRuns(ctx)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func (a *App) isDaemonIdle(ctx context.Context) bool {
+	return a.activeRunCount() == 0 &&
+		a.activeDAGRunCount(ctx) == 0 &&
+		a.activeTerminalCount() == 0 &&
+		a.activeClientCount() == 0
+}
+
+func (a *App) touchActivity() {
+	if a != nil {
+		a.lastRPCAt.Store(time.Now().UnixNano())
+	}
+}
+
+func parseDaemonIdleTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("KEPHAL_DAEMON_IDLE_TIMEOUT"))
+	if raw == "" {
+		return defaultDaemonIdleTimeout
+	}
+	switch strings.ToLower(raw) {
+	case "0", "0s", "off", "disabled", "infinite", "none", "-1":
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return defaultDaemonIdleTimeout
+	}
+	return d
+}
+
+func (a *App) idleMonitorLoop(ctx context.Context) {
+	timeout := a.idleTimeout
+	if timeout <= 0 {
+		return
+	}
+	interval := timeout / 4
+	if interval < 15*time.Millisecond {
+		interval = 15 * time.Millisecond
+	}
+	if interval > 2*time.Second {
+		interval = 2 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var idleSince time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.done:
+			return
+		case now := <-ticker.C:
+			if a.isStopping() || ctx.Err() != nil {
+				return
+			}
+			if !a.isDaemonIdle(ctx) {
+				idleSince = time.Time{}
+				continue
+			}
+			lastAct := time.Unix(0, a.lastRPCAt.Load())
+			if idleSince.IsZero() {
+				if lastAct.After(now) {
+					idleSince = now
+				} else {
+					idleSince = lastAct
+				}
+			} else if lastAct.After(idleSince) {
+				idleSince = lastAct
+			}
+			if now.Sub(idleSince) >= timeout {
+				a.RequestShutdown()
+				return
+			}
+		}
+	}
+}
+
+func (a *App) activeTerminalCount() int {
+	count := 0
+	a.terminals.mu.Lock()
+	for _, s := range a.terminals.sessions {
+		if s != nil && s.term != nil {
+			if _, running, _ := s.term.Status(); running {
+				count++
+			}
+		}
+	}
+	a.terminals.mu.Unlock()
+
+	if a.cliTerms != nil {
+		a.cliTerms.mu.Lock()
+		for _, tab := range a.cliTerms.builtin {
+			if tab != nil && tab.term != nil {
+				if _, running, _ := tab.term.Status(); running {
+					count++
+				}
+			}
+		}
+		a.cliTerms.mu.Unlock()
+	}
+	return count
+}
+
+func (a *App) activeClientCount() int {
+	count := 0
+	a.guiClientMu.Lock()
+	if a.guiEventsActive > 0 || (!a.lastGUIActiveAt.IsZero() && time.Since(a.lastGUIActiveAt) <= a.effectiveGUIActiveWindow()) {
+		count++
+	}
+	a.guiClientMu.Unlock()
+
+	if a.relay != nil {
+		count += a.relay.activeClientCount()
+	}
+	return count
+}
+
+func (a *App) connectInfo(ctx context.Context) ConnectInfo {
+	dagRuns := 0
+	if a.db != nil {
+		if n, err := a.db.CountActiveDAGRuns(ctx); err == nil {
+			dagRuns = n
+		}
+	}
+	return ConnectInfo{
+		Version:         "0.1.0",
+		Backend:         "kephal",
+		BuildID:         buildinfo.BuildFingerprint(),
+		ExePath:         buildinfo.ExecutablePath(),
+		ActiveRuns:      a.activeRunCount(),
+		ActiveDAGRuns:   dagRuns,
+		ActiveTerminals: a.activeTerminalCount(),
+		Clients:         a.activeClientCount(),
+	}
 }
 
 func (a *App) closeAdapters() {

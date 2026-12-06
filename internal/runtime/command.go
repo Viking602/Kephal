@@ -97,8 +97,10 @@ func quoteDisplayArg(s string) string {
 
 // BuildEnv constructs a child process environment by filtering stripped keys
 // from base and applying user-supplied overrides (replacing matching keys case-insensitively).
+// Non-PTY child processes never inherit OSC7577_TOKEN (Design 8.4 Role 2).
 func BuildEnv(base []string, strip []string, extra []domain.EnvVar) []string {
-	blocked := make(map[string]struct{}, len(strip))
+	blocked := make(map[string]struct{}, len(strip)+1)
+	blocked["OSC7577_TOKEN"] = struct{}{}
 	for _, k := range strip {
 		blocked[strings.ToUpper(strings.TrimSpace(k))] = struct{}{}
 	}

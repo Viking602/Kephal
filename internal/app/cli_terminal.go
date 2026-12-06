@@ -18,6 +18,7 @@ import (
 	agent "kephal/internal/runtime"
 	"kephal/internal/runtime/agy"
 	"kephal/internal/runtime/claude"
+	"kephal/internal/runtime/pi"
 	"kephal/internal/terminal"
 	"kephal/internal/tern"
 )
@@ -253,6 +254,9 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 			slog.Warn("materialize interactive CLI isolation profile failed", "runtime", kind, "error", err)
 		} else if profile != nil {
 			spec.ExtraArgs = append(spec.ExtraArgs, profile.ExtraArgs...)
+			if kind == "pi" && pi.IsRustPiPath(spec.Executable) {
+				spec.ExtraArgs = pi.AdaptArgsForRustPi(spec.ExtraArgs)
+			}
 			spec.Env = append(spec.Env, profile.Env...)
 		}
 		if kind == "agy" {
@@ -318,9 +322,11 @@ func (a *App) spawnCLITab(ctx context.Context, p tern.SpawnParams) (tern.AgentTa
 		p.AgentKind = "shell"
 	}
 
-	var extraProcessEnv []string
+	extraProcessEnv := append([]string(nil), p.ExtraEnv...)
 	if len(p.Command) == 0 && p.Launch == nil {
-		p.Launch, extraProcessEnv = a.buildCLIAgentLaunchSpec(p.AgentKind, p.Cwd)
+		var launchEnv []string
+		p.Launch, launchEnv = a.buildCLIAgentLaunchSpec(p.AgentKind, p.Cwd)
+		extraProcessEnv = append(extraProcessEnv, launchEnv...)
 	}
 
 	switch cfg.Host {
@@ -361,6 +367,7 @@ func (a *App) spawnBuiltinCLITab(ctx context.Context, p tern.SpawnParams, cfg do
 	ct.nextSeq++
 	ct.starting++
 	seq := ct.nextSeq
+	blockID := fmt.Sprintf("%s%d", cliBuiltinPrefix, seq)
 	ct.mu.Unlock()
 
 	cmd := p.Command
@@ -368,8 +375,10 @@ func (a *App) spawnBuiltinCLITab(ctx context.Context, p tern.SpawnParams, cfg do
 		cmd = tern.BuildAgentCommandWithSpec(p.AgentKind, p.TaskFile, p.InitialPrompt, cfg, p.Launch)
 	}
 	sh := tern.ResolveShell(cfg)
-	term, err := terminal.Start(terminal.Options{Command: cmd, Dir: p.Cwd, Env: extraEnv, Colors: p.Colors},
-		terminal.Options{Command: tern.BuildPlainShellCommand(cfg), Dir: p.Cwd, Colors: p.Colors})
+	term, err := terminal.Start(
+		terminal.Options{Command: cmd, Dir: p.Cwd, Env: extraEnv, Colors: p.Colors, SessionID: "cli:" + blockID},
+		terminal.Options{Command: tern.BuildPlainShellCommand(cfg), Dir: p.Cwd, Colors: p.Colors, SessionID: "cli:" + blockID},
+	)
 	if err != nil {
 		ct.mu.Lock()
 		ct.starting--
@@ -377,7 +386,6 @@ func (a *App) spawnBuiltinCLITab(ctx context.Context, p tern.SpawnParams, cfg do
 		return tern.AgentTab{}, fmt.Errorf("start built-in CLI terminal (%s): %w", sh.Label, err)
 	}
 
-	blockID := fmt.Sprintf("%s%d", cliBuiltinPrefix, seq)
 	title := strings.TrimSpace(p.Name)
 	if title == "" {
 		title = fmt.Sprintf("%s #%d", strings.ToUpper(p.AgentKind), seq)

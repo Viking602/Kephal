@@ -17,22 +17,29 @@ import (
 type unixPTY struct {
 	file   *os.File
 	cmd    *exec.Cmd
+	dev    uint64
 	exited chan struct{}
 	close  sync.Once
 }
 
-func startPTY(opts Options, size Size) (ptyProcess, error) {
+func startPTY(opts Options, size Size, osc7577Token string) (ptyProcess, error) {
 	master, slave, err := openPTY()
 	if err != nil {
 		return nil, err
 	}
+	var dev uint64
+	if info, serr := slave.Stat(); serr == nil {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			dev = uint64(st.Rdev)
+		}
+	}
 	defer slave.Close()
 	cmd := exec.Command(opts.Command[0], opts.Command[1:]...)
 	cmd.Dir = opts.Dir
-	cmd.Env = append(cmd.Environ(), terminalEnv(opts)...)
+	cmd.Env = buildPTYEnv(cmd.Environ(), opts, osc7577Token)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
-	p := &unixPTY{file: master, cmd: cmd, exited: make(chan struct{})}
+	p := &unixPTY{file: master, cmd: cmd, dev: dev, exited: make(chan struct{})}
 	if err := p.Resize(size); err != nil {
 		master.Close()
 		return nil, err
@@ -54,6 +61,7 @@ func (p *unixPTY) Read(b []byte) (int, error) {
 }
 
 func (p *unixPTY) Write(b []byte) (int, error) { return p.file.Write(b) }
+func (p *unixPTY) ptyDev() uint64              { return p.dev }
 
 func (p *unixPTY) Resize(s Size) error {
 	rc, err := p.file.SyscallConn()

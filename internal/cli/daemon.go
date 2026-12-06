@@ -17,10 +17,10 @@ import (
 )
 
 func runDaemon(parent context.Context, dir string, adapters map[string]agent.Adapter, parentPipe io.Reader) error {
-	return runDaemonWithReady(parent, dir, adapters, parentPipe, false, nil)
+	return runDaemonWithReady(parent, dir, adapters, parentPipe, nil)
 }
 
-func runDaemonWithReady(parent context.Context, dir string, adapters map[string]agent.Adapter, parentPipe io.Reader, inProcessBrowser bool, onReady func(*app.App)) error {
+func runDaemonWithReady(parent context.Context, dir string, adapters map[string]agent.Adapter, parentPipe io.Reader, onReady func(*app.App)) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -49,14 +49,6 @@ func runDaemonWithReady(parent context.Context, dir string, adapters map[string]
 	if err != nil {
 		return err
 	}
-	if inProcessBrowser {
-		a.EnableInProcessBrowserEngine()
-	}
-	a.EnableAutoMagpieSync()
-	go func() {
-		a.WarmProbes(ctx)
-		a.RunQuotaPolling(ctx)
-	}()
 	if parentPipe != nil {
 		go func() {
 			_, _ = io.Copy(io.Discard, parentPipe)

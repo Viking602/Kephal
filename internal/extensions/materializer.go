@@ -57,7 +57,7 @@ func (o MaterializeOptions) isSubagent() bool {
 }
 
 func (o MaterializeOptions) isReadOnlySubagent() bool {
-	return o.SubagentRole == "subagent-readonly"
+	return o.SubagentRole == "subagent-readonly" || o.SubagentRole == domain.RoleDAGNodeReadOnly
 }
 
 // RuntimeMaterializer builds an isolated runtime profile for one agent CLI (DIP/OCP).
@@ -124,7 +124,9 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 	opts.Runtime = rt
 	opts.HomeDir = home
 	if strings.TrimSpace(opts.KephalExe) == "" {
-		if exe, err := os.Executable(); err == nil {
+		if envExe := strings.TrimSpace(os.Getenv("KEPHAL_EXE")); envExe != "" {
+			opts.KephalExe = envExe
+		} else if exe, err := os.Executable(); err == nil {
 			opts.KephalExe = exe
 		}
 	}
@@ -269,6 +271,9 @@ func MaterializeEphemeralWithProviders(dataDir, homeDir, rt string, cfgEnv []dom
 		bridgeEnabled := bridgeCodex == nil || *bridgeCodex
 		stagePiCredentialsAndModels(home, stagedAgent, cfgEnv, bridgeEnabled, codexModels, providers, proxyBaseURL, proxyToken)
 		if err := writeFileAtomic(filepath.Join(stagedAgent, "mcp.json"), []byte("{\n  \"mcpServers\": {}\n}\n"), 0o600); err != nil {
+			return nil, err
+		}
+		if err := writeFileAtomic(filepath.Join(stagedAgent, "settings.json"), buildPiCleanSettingsJSON(home), 0o600); err != nil {
 			return nil, err
 		}
 		extraArgs := []string{
@@ -1907,7 +1912,11 @@ func marshalJSONMCPConfig(items []domain.MCPItem, rt string) ([]byte, error) {
 			if rt == "pi" {
 				entry["exposure"] = "direct"
 				if srv.ToolTimeoutSec > 0 {
-					entry["timeout"] = srv.ToolTimeoutSec
+					ms := int64(srv.ToolTimeoutSec) * 1000
+					if ms > 3_600_000 {
+						ms = 3_600_000
+					}
+					entry["timeoutMs"] = ms
 				}
 			}
 			servers[srv.ID] = entry
@@ -1927,7 +1936,11 @@ func marshalJSONMCPConfig(items []domain.MCPItem, rt string) ([]byte, error) {
 			if rt == "pi" {
 				entry["exposure"] = "direct"
 				if srv.ToolTimeoutSec > 0 {
-					entry["timeout"] = srv.ToolTimeoutSec
+					ms := int64(srv.ToolTimeoutSec) * 1000
+					if ms > 3_600_000 {
+						ms = 3_600_000
+					}
+					entry["timeoutMs"] = ms
 				}
 			}
 			servers[srv.ID] = entry

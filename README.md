@@ -112,12 +112,15 @@ The single `kephal` binary serves all desktop, daemon, diagnostic, relay, and MC
 
 | Command | Description |
 | --- | --- |
-| `kephal` / `kephal gui` | Launch the native desktop workbench (single-instance per data directory). |
-| `kephal daemon` | Run the persistent background daemon independently of the GUI. |
+| `kephal` / `kephal gui` | Launch the native desktop workbench (single-instance per data directory, pure IPC client to the detached daemon). |
+| `kephal daemon` | Run the persistent background daemon independently of the GUI (auto-exits after 10m idle). |
+| `kephal flow <ls\|inspect\|run\|wait\|status\|resolve\|resume\|cancel\|shim\|trust>` | Run, observe, and control headless DAG workflows (alias: `kephal dag`); auto-spawns the detached daemon. |
+| `kephal node <ls\|inspect\|run>` | Discover and execute single reusable node plugins directly from the CLI (Agents-as-CLI). |
 | `kephal doctor` | Inspect detected runtimes, Git, Chrome, Computer Use driver, and daemon connectivity as JSON. |
 | `kephal ctl <METHOD> [JSON]` | Invoke a daemon IPC method directly (supports `--command-id` for idempotent retries). |
 | `kephal relay <status\|host\|pair\|connect\|revoke\|ctl>` | Manage E2EE remote relay hosting, QR/SPAKE2 pairing, and remote RPC execution. |
 | `kephal mcp` | Stdio MCP server for `kephal` (workspace collaboration, `ask_user`, subagents, plugins). |
+| `kephal mcp --external` | Token-free external DAG MCP server exposing generic flow tools, trusted `mcp_tool: true` dynamic tools, and the MCP Tasks extension (`io.modelcontextprotocol/tasks`). |
 | `kephal browser-mcp` | Stdio MCP server for `kephal_browser` (embedded CEF 158 browser control). |
 | `kephal computer-mcp` | Stdio MCP server for `kephal_computer` (desktop automation with secure-input guards). |
 | `kephal browser-engine` | Out-of-process pure-Go CEF 158 rendering engine entrypoint. |
@@ -128,6 +131,42 @@ The single `kephal` binary serves all desktop, daemon, diagnostic, relay, and MC
 kephal doctor
 kephal ctl snapshot
 ```
+
+## Headless DAG Orchestration (CLI & External MCP)
+
+Kephal workflows and node plugins can be invoked headlessly from external coding agents (such as Claude Code or Codex) or scripts without opening the desktop UI. All entrypoints auto-spawn the detached `kephal daemon` on demand and share a unified **two-phase invocation model**:
+
+1. **Immediate receipt**: As soon as a run starts, `kephal flow run` / `kephal node run` immediately prints `status: started` and `run_id: <id>` on stdout (and `kephal mcp --external` returns a `CreateTaskResult` when the client supports `io.modelcontextprotocol/tasks`, or `status: started` + `run_id` otherwise). Killing or disconnecting the caller never cancels the daemon run—use `kephal flow cancel <run_id>` to cancel explicitly.
+2. **Completion delivery**: When the run finishes or hands off, stdout (or `tasks/get` / `flow_wait`) returns a compact summary block with `ports`, `summary`, and `artifacts`. CLI exit codes distinguish outcomes: `0` (all terminal ports in `success_ports`), `3` (completed with a non-success/negative port), `2` (handoff: `waiting_human` or `--wait-timeout` reached while still `running`), `1` (engine failure or invalid arguments).
+
+### Background Command Usage
+
+Because external agent harnesses enforce per-command tool timeouts (e.g. 2 minutes in Claude Code), prefer running long workflows as a background shell command with `--wait-timeout 0`:
+
+```bash
+# Recommended for background agent execution (no client-side wait cap; notifies on exit)
+kephal flow run pr_merge --goal "Verify and merge session archive fix" --wait-timeout 0
+
+# Foreground bounded wait (default: 100s in non-TTY pipes, unlimited in interactive TTY)
+kephal flow run bug_fix --goal "Fix race in store" --wait-timeout 100s
+kephal flow wait <run_id>           # Re-attach and wait for completion
+kephal flow status <run_id> -w      # Live tree progress in an interactive terminal
+```
+
+For MCP clients without the Tasks extension (such as Codex), call `flow_run` (returns immediately with `run_id`) followed by `flow_wait(run_id)` (defaults to 50s with periodic `notifications/progress` heartbeats).
+
+### Human Gates (Scheme A → Scheme B)
+
+When a workflow reaches a `human` gate node:
+
+1. **Scheme A (live wait)**: Kephal dispatches an OS desktop notification and pauses the node while keeping the run live in the GUI canvas and `kephal flow status -w`. If resolved within `--human-timeout` (default `5m` in non-TTY, unlimited in TTY), the run continues seamlessly.
+2. **Scheme B (timeout handoff)**: Once `--human-timeout` elapses (or immediately with `--human-timeout 0s`), the CLI exits with code `2` and prints `status: waiting_human`, `blocked_node`, `available_ports`, and the exact `resume_cmd` (MCP Tasks similarly completes with the same handoff block). After confirming with the user, resume the run:
+
+```bash
+kephal flow resolve <run_id> [node_id] --port <port> --note "LGTM" --wait
+```
+
+Project-level packages under `.kephal/{flows,nodes}/` require interactive local trust confirmation before execution (`kephal flow trust <flow|path>` or the GUI confirmation dialog).
 
 ## Built-in MCP Servers
 
@@ -157,7 +196,9 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 | `KEPHAL_AGY_TRANSPORT` | Set to `stream-json` to fall back from `agy acp` to legacy print mode. |
 | `KEPHAL_CHROME` | Custom Chrome / Chromium binary path for web verification checks. |
 | `KEPHAL_TERN` | Custom `tern` CLI binary path for persistent CLI workbench tabs. |
-| `KEPHAL_BROWSER_OUT_OF_PROCESS` | Set to `0` on Windows to load CEF in-process instead of spawning `browser-engine`. |
+| `KEPHAL_BROWSER_OUT_OF_PROCESS` | Set to `0` on Windows to host CEF in-process inside `kephal gui` (while `kephal daemon` remains CEF-free and attaches over the shared socket). |
+| `KEPHAL_WAIT_TIMEOUT` / `KEPHAL_HUMAN_TIMEOUT` | Override default CLI `--wait-timeout` (100s non-TTY) and `--human-timeout` (5m non-TTY) durations. |
+| `KEPHAL_DAEMON_IDLE_TIMEOUT` | Override the 10-minute idle auto-exit duration for the detached daemon. |
 | `KEPHAL_RELAY_URL` / `KEPHAL_RELAY_KEY` | Relay server endpoint and optional registration key for `kephal relay`. |
 
 ## Project Structure

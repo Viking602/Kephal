@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"kephal/internal/app"
@@ -12,15 +11,13 @@ import (
 	agent "kephal/internal/runtime"
 )
 
-// daemonSession hosts the daemon in-process inside the single GUI main
-// process so launching Kephal spawns only ONE host process (zero duplicate
-// daemon executable), while still serving the standard IPC endpoint for MCP
-// tools and `kephal ctl`. If a standalone `kephal daemon` is already running
-// for this dataDir, Ensure transparently reuses it.
+// daemonSession manages the GUI client's connection lifecycle to the standalone
+// detached `kephal daemon`. Closing the GUI calls Stop(), which detaches the
+// client without shutting down the shared Daemon.
 type daemonSession struct {
 	client   ipc.Client
-	adapters map[string]agent.Adapter
-	localApp atomic.Pointer[app.App]
+	ensure   func(context.Context, ipc.Client) error
+	adapters map[string]agent.Adapter // optional test-only in-process daemon override
 
 	mu       sync.Mutex
 	cancel   context.CancelFunc
@@ -30,94 +27,92 @@ type daemonSession struct {
 	stopped  bool
 }
 
-func (d *daemonSession) LocalApp() *app.App {
-	return d.localApp.Load()
-}
-
 func (d *daemonSession) Ensure(ctx context.Context) error {
 	d.mu.Lock()
 	if d.stopped {
 		d.mu.Unlock()
 		return context.Canceled
 	}
-	if d.done != nil {
-		select {
-		case <-d.done:
-			// Previous in-process daemon exited; fall through to re-check or restart.
-			d.done = nil
-			d.cancel = nil
-		default:
-			d.mu.Unlock()
-			return nil
-		}
-	}
-	d.mu.Unlock()
-
-	// If a standalone `kephal daemon` is already serving this dataDir, attach to it.
-	if err := ping(ctx, d.client); err == nil {
-		d.localApp.Store(nil)
-		d.mu.Lock()
-		d.external = true
-		d.mu.Unlock()
-		return nil
-	}
-
-	d.mu.Lock()
-	if d.stopped {
-		d.mu.Unlock()
-		return context.Canceled
-	}
-	if d.done != nil {
-		d.mu.Unlock()
-		return nil
-	}
-	daemonCtx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	ready := make(chan struct{})
-	d.cancel = cancel
-	d.done = done
-	d.external = false
-	d.err = nil
+	ensureFn := d.ensure
 	adapters := d.adapters
-	dir := d.client.DataDir
-	d.mu.Unlock()
-
-	var readyOnce sync.Once
-	markReady := func(a *app.App) {
-		d.localApp.Store(a)
-		readyOnce.Do(func() { close(ready) })
-	}
-	go func() {
-		err := runDaemonWithReady(daemonCtx, dir, adapters, nil, true, markReady)
-		d.localApp.Store(nil)
-		d.mu.Lock()
-		d.err = err
+	if adapters != nil && ensureFn == nil {
+		if d.done != nil {
+			select {
+			case <-d.done:
+				d.done = nil
+				d.cancel = nil
+			default:
+				d.mu.Unlock()
+				return nil
+			}
+		}
 		d.mu.Unlock()
-		close(done)
-	}()
 
-	waitCtx, waitCancel := context.WithTimeout(ctx, 8*time.Second)
-	defer waitCancel()
-	select {
-	case <-ready:
-		return nil
-	case <-done:
-		if ping(waitCtx, d.client) == nil {
+		if err := ping(ctx, d.client); err == nil {
 			d.mu.Lock()
 			d.external = true
 			d.mu.Unlock()
 			return nil
 		}
+
 		d.mu.Lock()
-		err := d.err
-		d.mu.Unlock()
-		if err != nil {
-			return fmt.Errorf("in-process daemon failed to start: %w", err)
+		if d.stopped {
+			d.mu.Unlock()
+			return context.Canceled
 		}
-		return fmt.Errorf("in-process daemon exited before ready")
-	case <-waitCtx.Done():
-		return fmt.Errorf("timed out waiting for in-process daemon: %w", waitCtx.Err())
+		if d.done != nil {
+			d.mu.Unlock()
+			return nil
+		}
+		daemonCtx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		ready := make(chan struct{})
+		d.cancel = cancel
+		d.done = done
+		d.external = false
+		d.err = nil
+		dir := d.client.DataDir
+		d.mu.Unlock()
+
+		var readyOnce sync.Once
+		markReady := func(*app.App) { readyOnce.Do(func() { close(ready) }) }
+		go func() {
+			err := runDaemonWithReady(daemonCtx, dir, adapters, nil, markReady)
+			d.mu.Lock()
+			d.err = err
+			d.mu.Unlock()
+			close(done)
+		}()
+
+		waitCtx, waitCancel := context.WithTimeout(ctx, 8*time.Second)
+		defer waitCancel()
+		select {
+		case <-ready:
+			return nil
+		case <-done:
+			if ping(waitCtx, d.client) == nil {
+				d.mu.Lock()
+				d.external = true
+				d.mu.Unlock()
+				return nil
+			}
+			d.mu.Lock()
+			err := d.err
+			d.mu.Unlock()
+			if err != nil {
+				return fmt.Errorf("in-process daemon failed to start: %w", err)
+			}
+			return fmt.Errorf("in-process daemon exited before ready")
+		case <-waitCtx.Done():
+			return fmt.Errorf("timed out waiting for in-process daemon: %w", waitCtx.Err())
+		}
 	}
+	d.mu.Unlock()
+
+	if ensureFn == nil {
+		ensureFn = EnsureDaemon
+	}
+	return ensureFn(ctx, d.client)
 }
 
 func (d *daemonSession) Stop() {
@@ -134,11 +129,9 @@ func (d *daemonSession) Stop() {
 	if external || done == nil {
 		return
 	}
-
 	callCtx, callCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	_ = d.client.Call(callCtx, "shutdown", "", nil, nil)
 	callCancel()
-
 	if cancel != nil {
 		cancel()
 	}

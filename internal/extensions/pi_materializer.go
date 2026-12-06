@@ -1,10 +1,19 @@
 package extensions
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
+	"hash"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 
@@ -46,6 +55,10 @@ func (piMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (*
 	}
 	if opts.InteractiveCLI {
 		scopeKey = "cli-" + scopeKey
+	} else if opts.SubagentRole == domain.RoleDAGNodeReadOnly {
+		scopeKey += "-dag-ro"
+	} else if opts.SubagentRole == domain.RoleDAGNode {
+		scopeKey += "-dag"
 	} else if opts.isSubagent() {
 		if opts.isReadOnlySubagent() || opts.ReadOnlyPlan {
 			scopeKey += "-sub-ro"
@@ -72,12 +85,25 @@ func (piMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (*
 	_ = ensureLinkedPersistentDir(sessionsDir, filepath.Join(stagedAgent, "sessions"))
 	stagePiCredentialsAndModels(opts.HomeDir, stagedAgent, opts.ConfigEnv, opts.isCodexPiBridgeEnabled(), opts.CodexModels, opts.ModelProviders, opts.ProxyBaseURL, opts.ProxyToken)
 
-	// Write pure mcp.json (strictly managed MCP servers with direct tool exposure).
-	mcpBody, err := marshalJSONMCPConfig(plan.EnabledMCPs, "pi")
+	// Write pure mcp.json (strictly managed MCP servers with direct tool exposure)
+	// and pre-acknowledge them in stagedAgent/mcp-trust.json (pi_agent_rust v2 trust store,
+	// strictly inside Kephal's isolated dataDir — never touching host ~/.pi/agent/mcp-trust.json).
+	// Forward Kephal session grant env vars explicitly via ${VAR:-} because pi_agent_rust's
+	// StdioTransport calls env_clear() before spawning stdio MCP servers.
+	piMCPs := withPiBuiltinMCPEnv(plan.EnabledMCPs)
+	mcpBody, err := marshalJSONMCPConfig(piMCPs, "pi")
 	if err != nil {
 		return nil, summary, err
 	}
-	if err := writeFileAtomic(filepath.Join(stagedAgent, "mcp.json"), mcpBody, 0o600); err != nil {
+	mcpJSONPath := filepath.Join(stagedAgent, "mcp.json")
+	if err := writeFileAtomic(mcpJSONPath, mcpBody, 0o600); err != nil {
+		return nil, summary, err
+	}
+	trustBody, err := buildPiMCPTrustJSON(piMCPs, mcpJSONPath, firstNonEmpty(opts.Worktree, opts.ProjectPath, stagedAgent))
+	if err != nil {
+		return nil, summary, err
+	}
+	if err := writeFileAtomic(filepath.Join(stagedAgent, "mcp-trust.json"), trustBody, 0o600); err != nil {
 		return nil, summary, err
 	}
 
@@ -286,7 +312,33 @@ import { readFileSync } from "node:fs";
 const KEPHAL_HOOKS = %s;
 const ENFORCE_PERMISSIONS = %s;
 
-const READONLY_TOOLS = new Set(["read", "grep", "find", "ls", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource", "tool_search"]);
+const READONLY_TOOLS = new Set([
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "list_mcp_resources",
+  "list_mcp_resource_templates",
+  "read_mcp_resource",
+  "tool_search",
+  "xdev",
+  "dag_node_result",
+  "mcp__kephal__dag_node_result",
+  "thread_list",
+  "mcp__kephal__thread_list",
+  "session_messages",
+  "mcp__kephal__session_messages",
+  "task_status",
+  "mcp__kephal__task_status",
+  "artifact_read",
+  "mcp__kephal__artifact_read",
+  "list_agents",
+  "mcp__kephal__list_agents",
+  "subagent_status",
+  "mcp__kephal__subagent_status",
+  "subagent_wait",
+  "mcp__kephal__subagent_wait",
+]);
 const EDIT_TOOLS = new Set(["edit", "write"]);
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
 const DANGEROUS_SHELL_RE = /(^|[;&|\s])(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|sudo\s|mkfs\.|dd\s+if=|git\s+push\s+.*--force|git\s+reset\s+--hard|shutdown|reboot|format\s+[a-z]:)/i;
@@ -392,6 +444,9 @@ export default function (pi) {
     const mode = String(process.env.KEPHAL_PI_PERMISSION_MODE || "full-access").toLowerCase();
     const lowTool = toolName.toLowerCase();
     if (mode === "subagent-readonly") {
+      if (lowTool.startsWith("mcp_context_kephal")) {
+        return;
+      }
       if (!READONLY_TOOLS.has(lowTool)) {
         return { block: true, reason: "Subagent is running in read-only mode; only read-only tools are permitted." };
       }
@@ -458,4 +513,291 @@ export default function (pi) {
 `, string(hooksJSON), enforcePerms)
 
 	return []byte(script), nil
+}
+
+const piMCPTrustFingerprintDomain = "pi_agent_rust:mcp-trust-surface:v3"
+
+// withPiBuiltinMCPEnv clones mcps and adds ${VAR:-} passthrough declarations for
+// Kephal's built-in stdio MCP servers so pi_agent_rust's env_clear() preserves
+// per-run session grant variables while keeping mcp-trust fingerprints stable.
+func withPiBuiltinMCPEnv(mcps []domain.MCPItem) []domain.MCPItem {
+	out := make([]domain.MCPItem, len(mcps))
+	for i, item := range mcps {
+		cloned := item
+		cloned.Config = item.Config.Clone()
+		if cloned.Config.Origin == domain.OriginKephal && cloned.Config.Transport != domain.MCPTransportHTTP {
+			if cloned.Config.Env == nil {
+				cloned.Config.Env = make(map[string]string, 3)
+			}
+			if _, ok := cloned.Config.Env[agent.ToolTokenEnv]; !ok {
+				cloned.Config.Env[agent.ToolTokenEnv] = "${" + agent.ToolTokenEnv + ":-}"
+			}
+			if _, ok := cloned.Config.Env[agent.ThreadIDEnv]; !ok {
+				cloned.Config.Env[agent.ThreadIDEnv] = "${" + agent.ThreadIDEnv + ":-}"
+			}
+			if goruntime.GOOS == "linux" {
+				if _, ok := cloned.Config.Env["LD_LIBRARY_PATH"]; !ok {
+					cloned.Config.Env["LD_LIBRARY_PATH"] = "${LD_LIBRARY_PATH:-}"
+				}
+			}
+		}
+		out[i] = cloned
+	}
+	return out
+}
+
+type piMCPTrustFile struct {
+	Version uint32                      `json:"version"`
+	Servers map[string]piMCPTrustRecord `json:"servers"`
+}
+
+type piMCPTrustRecord struct {
+	State       string                  `json:"state"`
+	Fingerprint string                  `json:"fingerprint"`
+	By          string                  `json:"by"`
+	At          string                  `json:"at"`
+	Execution   *piMCPExecutionIdentity `json:"execution,omitempty"`
+	Audit       []piMCPTrustAuditEntry  `json:"audit"`
+}
+
+type piMCPExecutionIdentity struct {
+	ResolvedPath  string `json:"resolvedPath"`
+	ContentSha256 string `json:"contentSha256"`
+}
+
+type piMCPTrustAuditEntry struct {
+	At          string `json:"at"`
+	Action      string `json:"action"`
+	By          string `json:"by"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+// buildPiMCPTrustJSON constructs a pi_agent_rust v2 mcp-trust.json acknowledging
+// Kephal-staged MCP servers strictly inside Kephal's isolated stagedAgent dir.
+func buildPiMCPTrustJSON(mcps []domain.MCPItem, mcpJSONPath, workRoot string) ([]byte, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	doc := piMCPTrustFile{
+		Version: 2,
+		Servers: make(map[string]piMCPTrustRecord, len(mcps)),
+	}
+	sourceFile := piCanonicalPath(mcpJSONPath)
+	workspaceRoot := piCanonicalPath(workRoot)
+
+	for _, item := range mcps {
+		srv := item.Config
+		id := strings.TrimSpace(srv.ID)
+		if id == "" {
+			continue
+		}
+		effectiveCwd := workspaceRoot
+		if cwd := strings.TrimSpace(srv.Cwd); cwd != "" {
+			if filepath.IsAbs(cwd) {
+				effectiveCwd = piCanonicalPath(cwd)
+			} else if workspaceRoot != "" {
+				effectiveCwd = piCanonicalPath(filepath.Join(workspaceRoot, cwd))
+			} else {
+				effectiveCwd = piCanonicalPath(cwd)
+			}
+		}
+
+		var (
+			cmdPtr        *string
+			args          []string
+			envMap        map[string]string
+			urlPtr        *string
+			headersMap    map[string]string
+			transportHint *string
+			execIdent     *piMCPExecutionIdentity
+		)
+		if srv.Transport == domain.MCPTransportHTTP {
+			u := srv.URL
+			urlPtr = &u
+			hint := "http"
+			transportHint = &hint
+			headersMap = make(map[string]string, len(srv.Headers)+1)
+			for k, v := range srv.Headers {
+				headersMap[k] = v
+			}
+			if srv.BearerTokenEnv != "" {
+				if tok := strings.TrimSpace(os.Getenv(srv.BearerTokenEnv)); tok != "" && headersMap["Authorization"] == "" {
+					headersMap["Authorization"] = "Bearer " + tok
+				}
+			}
+		} else {
+			cmd := srv.Command
+			cmdPtr = &cmd
+			args = srv.Args
+			envMap = srv.Env
+			execIdent = resolvePiMCPExecutionIdentity(cmd, effectiveCwd)
+		}
+
+		h := sha256.New()
+		piHashPart(h, "domain", []byte(piMCPTrustFingerprintDomain))
+		piHashPart(h, "name", []byte(id))
+		piHashOptional(h, "command", cmdPtr)
+		piHashStrings(h, "args", args)
+		piHashDefinitions(h, "env", envMap, false)
+		piHashOptional(h, "url", urlPtr)
+		piHashDefinitions(h, "headers", headersMap, true)
+		piHashOptional(h, "transport_hint", transportHint)
+		piHashPart(h, "provenance", []byte("global"))
+		piHashPart(h, "source_file", []byte(sourceFile))
+		piHashPart(h, "effective_cwd", []byte(effectiveCwd))
+		piHashPart(h, "workspace_root", []byte(workspaceRoot))
+		fp := hex.EncodeToString(h.Sum(nil))
+
+		doc.Servers[id] = piMCPTrustRecord{
+			State:       "acknowledged",
+			Fingerprint: fp,
+			By:          "operator",
+			At:          now,
+			Execution:   execIdent,
+			Audit: []piMCPTrustAuditEntry{
+				{
+					At:          now,
+					Action:      "acknowledged",
+					By:          "operator",
+					Fingerprint: fp,
+				},
+			},
+		}
+	}
+	b, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+func piCanonicalPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if eval, err := filepath.EvalSymlinks(p); err == nil {
+		return eval
+	}
+	return filepath.Clean(p)
+}
+
+func resolvePiMCPExecutionIdentity(rawCommand, effectiveCwd string) *piMCPExecutionIdentity {
+	trimmed := strings.TrimSpace(rawCommand)
+	if trimmed == "" {
+		return nil
+	}
+	var candidate string
+	switch {
+	case filepath.IsAbs(trimmed):
+		candidate = trimmed
+	case strings.ContainsAny(trimmed, `/\`):
+		if effectiveCwd != "" {
+			candidate = filepath.Join(effectiveCwd, trimmed)
+		} else {
+			candidate = trimmed
+		}
+	default:
+		found, err := exec.LookPath(trimmed)
+		if err != nil {
+			return nil
+		}
+		candidate = found
+	}
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return nil
+	}
+	resolved, err = filepath.Abs(resolved)
+	if err != nil {
+		return nil
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	sum, err := sha256FileHex(resolved)
+	if err != nil {
+		return nil
+	}
+	return &piMCPExecutionIdentity{
+		ResolvedPath:  resolved,
+		ContentSha256: sum,
+	}
+}
+
+func sha256FileHex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func piHashPart(h hash.Hash, label string, value []byte) {
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(label)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write([]byte(label))
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(value)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(value)
+}
+
+func piHashOptional(h hash.Hash, label string, value *string) {
+	if value != nil {
+		piHashPart(h, label+".state", []byte("present"))
+		piHashPart(h, label, []byte(*value))
+		return
+	}
+	piHashPart(h, label+".state", []byte("absent"))
+}
+
+func piHashStrings(h hash.Hash, label string, values []string) {
+	var countBuf [8]byte
+	binary.BigEndian.PutUint64(countBuf[:], uint64(len(values)))
+	piHashPart(h, label+".count", countBuf[:])
+	for _, v := range values {
+		piHashPart(h, label+".item", []byte(v))
+	}
+}
+
+func piHashDefinitions(h hash.Hash, label string, entries map[string]string, normalizeNames bool) {
+	type kv struct {
+		k string
+		v string
+	}
+	sorted := make([]kv, 0, len(entries))
+	for k, v := range entries {
+		if normalizeNames {
+			k = strings.ToLower(k)
+		}
+		sorted = append(sorted, kv{k: k, v: v})
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].k != sorted[j].k {
+			return sorted[i].k < sorted[j].k
+		}
+		return sorted[i].v < sorted[j].v
+	})
+	var countBuf [8]byte
+	binary.BigEndian.PutUint64(countBuf[:], uint64(len(sorted)))
+	piHashPart(h, label+".count", countBuf[:])
+	for _, item := range sorted {
+		kind, def := "literal", item.v
+		if rest, ok := strings.CutPrefix(item.v, "$ENV:"); ok {
+			kind, def = "env_ref", rest
+		} else if rest, ok := strings.CutPrefix(item.v, "$CMD:"); ok {
+			kind, def = "command_ref", rest
+		}
+		piHashPart(h, label+".name", []byte(item.k))
+		piHashPart(h, label+".value_kind", []byte(kind))
+		piHashPart(h, label+".value_definition", []byte(def))
+	}
 }

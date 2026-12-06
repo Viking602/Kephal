@@ -251,9 +251,10 @@ func (m *Manager) commandEnvWithConfigDir(overrideConfigDir string) []string {
 	base := os.Environ()
 	out := make([]string, 0, len(base)+2)
 	for _, kv := range base {
-		// Strip pane/window scoping env vars so Kephal always inspects and manages
-		// top-level Tern sessions even when Kephal itself was launched inside a Tern pane.
-		if strings.HasPrefix(kv, "TERN_PANE=") || strings.HasPrefix(kv, "TERN_WINDOW_KEY=") {
+		// Strip pane/window scoping env vars and OSC7577_TOKEN so external tern
+		// processes never inherit a caller pane's resume token (Design 8.4 Role 2).
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(key, "OSC7577_TOKEN") || strings.HasPrefix(kv, "TERN_PANE=") || strings.HasPrefix(kv, "TERN_WINDOW_KEY=") {
 			continue
 		}
 		if cfgDir != "" && strings.HasPrefix(kv, "TERN_CONFIG_DIR=") {

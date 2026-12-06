@@ -146,6 +146,22 @@ func newRelayManager(a *App, dataDir string, cfg domain.RelayConfig) *relayManag
 	}
 }
 
+func (m *relayManager) activeClientCount() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	if m.host != nil && m.hostStatus == relay.HostStatusConnected {
+		n++
+	}
+	if m.client != nil {
+		n++
+	}
+	return n
+}
+
 func (m *relayManager) MaybeAutoStart(ctx context.Context) {
 	m.mu.Lock()
 	cfg := m.cfg
@@ -426,7 +442,7 @@ func (m *relayManager) stopHost(cfg domain.RelayConfig) {
 }
 
 func isRemoteRPCAllowed(method string) bool {
-	if method == "" || method == "shutdown" || strings.HasPrefix(method, "tool.") {
+	if method == "" || method == "shutdown" || strings.HasPrefix(method, "tool.") || strings.HasPrefix(method, "dag.trust.") {
 		return false
 	}
 	return true

@@ -105,6 +105,7 @@ func (s *desktop) anyOverlayOverWebView() bool {
 	return s.settings || s.paletteOpen || s.picker.open || s.narrowSidebarDrawerOpen ||
 		s.workbench.wsOverlayOpen ||
 		s.workbench.topBranchMenuOpen || s.workbench.dagTplMenuOpen || s.workbench.dagAgentMenuOpen ||
+		s.workbench.dag.ctxMenuOpen ||
 		s.workbench.cliHostMenuOpen || s.workbench.cliShellMenuOpen || s.workbench.cliProjMenuOpen || s.workbench.cliAgentMenuOpen
 }
 
@@ -1857,6 +1858,10 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 				})
 			})
 
+			// 1.5 Live / Recent DAG Runs Dropdown (T9.1) + Untrusted Packages Trigger (T9.3)
+			s.renderDAGRunsDropdown(c, p, zh)
+			s.renderDAGUntrustedPill(c, p, zh)
+
 			// 2. Lead Agent Dropdown Button
 			leadName := dagLeadShortName(s.workbench.dagLeadAgent)
 			agBtn := ui.ButtonBase(c.Key("dag-agent-dropdown")).Label(leadName).
@@ -1919,7 +1924,15 @@ func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float3
 					OnSubmit(s.launchDAGWithLeadAgent)
 			})
 
-			// 4. Primary Run Flow CTA + mude-1.0 Gate Test
+			// 4. Direct Headless DAG Engine CTA + Legacy Lead Agent Launch + mude-1.0 Gate Test
+			runDAGLbl := "Run DAG"
+			if zh {
+				runDAGLbl = "运行 DAG"
+			}
+			s.ghLiquidPillBtn(c, p, "dag-run-headless-btn", runDAGLbl, kubai.Play(), d.startingDAGRun, true, false).
+				Disabled(!s.connected || d.startingDAGRun).
+				OnClick(s.startHeadlessDAGRun)
+
 			runBtn := ui.ButtonBase(c.Key("dag-launch-lead-btn")).Label(startLbl).
 				Height(28).Padding(0, 11).Gap(5).Radius(8).AlignItems(ui.Center).Shrink(0).
 				Disabled(!s.connected || s.workbench.dagLaunching).Transition(p.Transition)

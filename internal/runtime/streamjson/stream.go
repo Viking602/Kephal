@@ -417,6 +417,9 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 		if spec.Tools.ThreadID != "" {
 			envOverrides = append(envOverrides, domain.EnvVar{Key: agent.ThreadIDEnv, Value: spec.Tools.ThreadID})
 		}
+		if spec.Tools.DataDir != "" {
+			envOverrides = append(envOverrides, domain.EnvVar{Key: "KEPHAL_DATA_DIR", Value: spec.Tools.DataDir})
+		}
 	}
 	env := childEnvWithStrip(customStrip, envOverrides)
 

@@ -22,7 +22,11 @@ type DAGNode struct {
 	Kind       string            `json:"kind"`
 	Runner     string            `json:"runner"`
 	Sandbox    string            `json:"sandbox,omitempty"`
+	SandboxCfg *NodeSandbox      `json:"sandbox_cfg,omitempty"`
 	Outputs    []string          `json:"outputs,omitempty"`
+	Join       string            `json:"join,omitempty"`
+	MaxLoops   int               `json:"max_loops,omitempty"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"`
 	Desc       string            `json:"desc,omitempty"`
 	Prompt     string            `json:"prompt,omitempty"`
 	PropValues map[string]string `json:"prop_values,omitempty"`
@@ -33,15 +37,21 @@ type DAGEdge struct {
 	From     string `json:"from"`
 	FromPort string `json:"fromPort,omitempty"`
 	To       string `json:"to"`
+	ToPort   string `json:"toPort,omitempty"`
 	Label    string `json:"label,omitempty"`
+	BackEdge bool   `json:"backEdge,omitempty"`
 }
 
 // DAGWorkflow represents a persisted or built-in bounded DAG orchestration template.
 type DAGWorkflow struct {
-	ID    string    `json:"id"`
-	Name  string    `json:"name"`
-	Nodes []DAGNode `json:"nodes"`
-	Edges []DAGEdge `json:"edges"`
+	ID              string         `json:"id"`
+	Name            string         `json:"name"`
+	Description     string         `json:"description,omitempty"`
+	Properties      []NodeProperty `json:"properties,omitempty"`
+	HumanTimeoutSec int            `json:"human_timeout_sec,omitempty"`
+	SuccessPorts    []string       `json:"success_ports,omitempty"`
+	Nodes           []DAGNode      `json:"nodes"`
+	Edges           []DAGEdge      `json:"edges"`
 }
 
 // LaunchNodeParams configures running a single DAG node or plugin prototype in a CLI terminal tab.
@@ -69,8 +79,10 @@ func BuiltinDAGWorkflow(id string) (DAGWorkflow, bool) {
 	switch strings.ToLower(strings.TrimSpace(id)) {
 	case "pr_merge", "":
 		return DAGWorkflow{
-			ID:   "pr_merge",
-			Name: "PR Merge 双盲验收流",
+			ID:           "pr_merge",
+			Name:         "PR Merge 双盲验收流",
+			Description:  "契约冻结、黑盒测试与只读审查、System-1 门禁路由、有界打回重修与人工合入终审闭环",
+			SuccessPorts: []string{"merged"},
 			Nodes: []DAGNode{
 				{
 					ID: "n1", PluginID: "supervisor-trigger", X: 40, Y: 185,
@@ -83,27 +95,30 @@ func BuiltinDAGWorkflow(id string) (DAGWorkflow, bool) {
 					ID: "n2", PluginID: "gui-ab-pixel-bench", X: 380, Y: 60,
 					Title: "GUI/行为黑盒测试", Kind: "verification", Runner: "shell",
 					Sandbox: "container: src=deny, tests=rw", Outputs: []string{"passed", "regression"},
-					Desc:   "物理屏蔽业务源码，测点击首帧与像素差分",
-					Prompt: "python3 entrypoint.py",
+					MaxLoops: 4,
+					Desc:     "物理屏蔽业务源码，测点击首帧与像素差分",
+					Prompt:   "python3 entrypoint.py",
 				},
 				{
 					ID: "n3", PluginID: "readonly-code-review", X: 380, Y: 295,
 					Title: "强模型只读代码审查", Kind: "agent", Runner: "claude",
 					Sandbox: "readonly: . (ro)", Outputs: []string{"approved", "revision"},
-					Desc:   "审查架构边界、并发安全与测试覆盖",
-					Prompt: "执行全仓只读审查并输出结构化结论。",
+					MaxLoops: 4,
+					Desc:     "审查架构边界、并发安全与测试覆盖",
+					Prompt:   "执行全仓只读审查并输出结构化结论。",
 				},
 				{
 					ID: "n4", PluginID: "mude-system1-gate", X: 725, Y: 175,
 					Title: "Mu / Jev 门禁路由", Kind: "jev", Runner: "mude-1.0",
 					Sandbox: "blackboard", Outputs: []string{"accepted", "retry", "human"},
+					Join: "all", MaxLoops: 4,
 					Desc:   "毫秒级分支路由 · max_loops=3",
 					Prompt: "Should this PR be accepted, retried, or escalated to human?",
 				},
 				{
 					ID: "n5", PluginID: "human-merge-gate", X: 1065, Y: 72,
 					Title: "人工终审 & Merge", Kind: "gate", Runner: "human",
-					Sandbox: "readonly: . (ro)", Outputs: []string{"merged"},
+					Sandbox: "readonly: . (ro)", Outputs: []string{"merged", "rejected"},
 					Desc:   "全部证据达标，确认合入",
 					Prompt: "汇总黑盒报告与审查结论等待人工确认。",
 				},
@@ -111,24 +126,33 @@ func BuiltinDAGWorkflow(id string) (DAGWorkflow, bool) {
 					ID: "n6", PluginID: "whitebox-coder", X: 1065, Y: 278,
 					Title: "白盒修复 (禁改测试)", Kind: "agent", Runner: "codex",
 					Sandbox: "worktree: src=rw, tests=ro", Outputs: []string{"done", "dispute"},
-					Desc:   "修复业务源码，只读挂载 tests/",
-					Prompt: "根据门禁失败原因修复业务代码（严禁改动测试目录）。",
+					MaxLoops: 3,
+					Desc:     "修复业务源码，只读挂载 tests/",
+					Prompt:   "根据门禁失败原因修复业务代码（严禁改动测试目录）。",
 				},
 			},
 			Edges: []DAGEdge{
 				{From: "n1", FromPort: "contract", To: "n2", Label: "contract"},
 				{From: "n1", FromPort: "diff_snapshot", To: "n3", Label: "diff_snapshot"},
 				{From: "n2", FromPort: "passed", To: "n4", Label: "黑盒证据"},
+				{From: "n2", FromPort: "regression", To: "n4", Label: "回归证据"},
 				{From: "n3", FromPort: "approved", To: "n4", Label: "审查结论"},
+				{From: "n3", FromPort: "revision", To: "n4", Label: "修改建议"},
 				{From: "n4", FromPort: "accepted", To: "n5", Label: "accepted"},
+				{From: "n4", FromPort: "human", To: "n5", Label: "human"},
 				{From: "n4", FromPort: "retry", To: "n6", Label: "retry < 3"},
+				{From: "n6", FromPort: "done", To: "n2", Label: "重测", BackEdge: true},
+				{From: "n6", FromPort: "done", To: "n3", Label: "重审", BackEdge: true},
+				{From: "n6", FromPort: "dispute", To: "n5", Label: "dispute"},
 			},
 		}, true
 
 	case "bug_fix":
 		return DAGWorkflow{
-			ID:   "bug_fix",
-			Name: "Bug 复现与修复流",
+			ID:           "bug_fix",
+			Name:         "Bug 复现与修复流",
+			Description:  "提取复现条件、编写失败复现测试、System-1 校验、白盒修复源码与确定性回归验证闭环",
+			SuccessPorts: []string{"passed"},
 			Nodes: []DAGNode{
 				{
 					ID: "b1", PluginID: "supervisor-trigger", X: 45, Y: 185,
@@ -138,38 +162,62 @@ func BuiltinDAGWorkflow(id string) (DAGWorkflow, bool) {
 					Prompt: "提取 Issue 中的复现步骤。",
 				},
 				{
-					ID: "b2", PluginID: "gui-ab-pixel-bench", X: 375, Y: 185,
+					ID: "b2", X: 375, Y: 185,
 					Title: "黑盒复现测试", Kind: "verification", Runner: "codex",
-					Sandbox: "container: src=deny, tests=rw", Outputs: []string{"reproduced", "cannot_repro"},
-					Desc:   "在无源码容器中编写失败复现用例",
-					Prompt: "编写稳定触发该 Bug 的黑盒测试。",
+					Sandbox: "container: src=deny, tests=rw",
+					SandboxCfg: &NodeSandbox{
+						Mode: "container",
+						Mounts: []NodeMount{
+							{Path: "src", Access: "deny"},
+							{Path: "tests", Access: "rw"},
+						},
+					},
+					Outputs:  []string{"reproduced", "cannot_repro"},
+					MaxLoops: 3,
+					Desc:     "在无源码容器中编写失败复现用例",
+					Prompt:   "编写稳定触发该 Bug 的黑盒测试。",
 				},
 				{
 					ID: "b3", PluginID: "mude-system1-gate", X: 705, Y: 185,
 					Title: "Mu 校验复现有效性", Kind: "jev", Runner: "mude-1.0",
 					Sandbox: "blackboard", Outputs: []string{"matched", "retry"},
-					Desc:   "判断报错特征是否命中 Issue",
-					Prompt: "Does the failing test accurately reproduce the bug?",
+					MaxLoops: 3,
+					Desc:     "判断报错特征是否命中 Issue",
+					Prompt:   "Does the failing test accurately reproduce the bug?",
 				},
 				{
 					ID: "b4", PluginID: "whitebox-coder", X: 1035, Y: 185,
 					Title: "白盒修复源码", Kind: "agent", Runner: "claude",
 					Sandbox: "worktree: src=rw, tests=ro", Outputs: []string{"done", "dispute"},
-					Desc:   "只读挂载复现用例修复源码",
-					Prompt: "不修改测试的前提下修复源码使测试通过。",
+					MaxLoops: 3,
+					Desc:     "只读挂载复现用例修复源码",
+					Prompt:   "不修改测试的前提下修复源码使测试通过。",
+				},
+				{
+					ID: "b5", PluginID: "shell-build-verify", X: 1365, Y: 185,
+					Title: "复现回归验证", Kind: "exec", Runner: "shell",
+					Sandbox: "host: . (rw)", Outputs: []string{"passed", "failed"},
+					MaxLoops: 3,
+					Desc:     "确定性运行复现测试验证修复",
+					Prompt:   "go test ./...",
 				},
 			},
 			Edges: []DAGEdge{
 				{From: "b1", FromPort: "repro_spec", To: "b2", Label: "repro_spec"},
 				{From: "b2", FromPort: "reproduced", To: "b3", Label: "失败日志"},
+				{From: "b3", FromPort: "retry", To: "b2", Label: "retry", BackEdge: true},
 				{From: "b3", FromPort: "matched", To: "b4", Label: "matched"},
+				{From: "b4", FromPort: "done", To: "b5", Label: "done"},
+				{From: "b5", FromPort: "failed", To: "b4", Label: "failed", BackEdge: true},
 			},
 		}, true
 
 	case "feature":
 		return DAGWorkflow{
-			ID:   "feature",
-			Name: "新功能双轨契约流",
+			ID:           "feature",
+			Name:         "新功能双轨契约流",
+			Description:  "冻结接口契约后并行实现业务源码与独立黑盒测试，最后确定性构建并运行测试套件",
+			SuccessPorts: []string{"ok"},
 			Nodes: []DAGNode{
 				{
 					ID: "f1", PluginID: "supervisor-trigger", X: 45, Y: 185,
@@ -186,16 +234,25 @@ func BuiltinDAGWorkflow(id string) (DAGWorkflow, bool) {
 					Prompt: "按契约实现核心业务源码。",
 				},
 				{
-					ID: "f3", PluginID: "gui-ab-pixel-bench", X: 385, Y: 285,
+					ID: "f3", X: 385, Y: 285,
 					Title: "独立黑盒测试编写", Kind: "verification", Runner: "codex",
-					Sandbox: "container: src=deny, tests=rw", Outputs: []string{"ready"},
-					Desc:   "仅凭契约独立编写验收测试",
-					Prompt: "仅凭契约编写黑盒集成验收测试。",
+					Sandbox: "container: src=deny, tests=rw",
+					SandboxCfg: &NodeSandbox{
+						Mode: "container",
+						Mounts: []NodeMount{
+							{Path: "src", Access: "deny"},
+							{Path: "tests", Access: "rw"},
+						},
+					},
+					Outputs: []string{"ready"},
+					Desc:    "仅凭契约独立编写验收测试",
+					Prompt:  "仅凭契约编写黑盒集成验收测试。",
 				},
 				{
 					ID: "f4", PluginID: "shell-build-verify", X: 730, Y: 185,
 					Title: "确定性构建与测试脚本", Kind: "exec", Runner: "shell",
 					Sandbox: "host: . (rw)", Outputs: []string{"ok", "failed"},
+					Join:   "all",
 					Desc:   "运行编译与全量测试命令",
 					Prompt: "go vet ./... && go test ./...",
 				},
@@ -299,8 +356,25 @@ func (m *Manager) SaveWorkflow(wf DAGWorkflow) (DAGWorkflow, []WorkflowMeta, err
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return DAGWorkflow{}, nil, err
 		}
-		if err := os.WriteFile(filepath.Join(dir, id+".json"), raw, 0o600); err != nil {
-			return DAGWorkflow{}, nil, err
+		legacyPath := filepath.Join(dir, id+".json")
+		pkgDir := filepath.Join(dir, id)
+		pkgFlowPath := filepath.Join(pkgDir, "flow.json")
+		_, legacyErr := os.Stat(legacyPath)
+		_, pkgErr := os.Stat(pkgFlowPath)
+		if legacyErr == nil && pkgErr != nil {
+			if err := os.WriteFile(legacyPath, raw, 0o600); err != nil {
+				return DAGWorkflow{}, nil, err
+			}
+		} else {
+			if err := os.MkdirAll(pkgDir, 0o700); err != nil {
+				return DAGWorkflow{}, nil, err
+			}
+			if err := os.WriteFile(pkgFlowPath, raw, 0o600); err != nil {
+				return DAGWorkflow{}, nil, err
+			}
+			if err := SyncFlowContractFile(pkgDir, wf); err != nil {
+				return DAGWorkflow{}, nil, err
+			}
 		}
 	}
 	return wf, m.ListWorkflows(), nil
@@ -311,6 +385,7 @@ func (m *Manager) DeleteWorkflow(id string) (DAGWorkflow, []WorkflowMeta) {
 	clean := sanitizeWorkflowID(id)
 	if clean != "" && m.workflowsDir() != "" {
 		_ = os.Remove(filepath.Join(m.workflowsDir(), clean+".json"))
+		_ = os.RemoveAll(filepath.Join(m.workflowsDir(), clean))
 	}
 	if wf, ok := BuiltinDAGWorkflow(clean); ok {
 		return wf, m.ListWorkflows()

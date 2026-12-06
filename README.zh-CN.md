@@ -112,12 +112,15 @@ go build -o bin/kephal ./cmd/kephal
 
 | 命令 | 说明 |
 | --- | --- |
-| `kephal` / `kephal gui` | 启动原生桌面工作台（每个数据目录严格单实例）。 |
-| `kephal daemon` | 独立运行常驻后台 daemon。 |
+| `kephal` / `kephal gui` | 启动原生桌面工作台（每个数据目录严格单实例，作为独立常驻后台的纯 IPC 客户端）。 |
+| `kephal daemon` | 独立运行常驻后台 daemon（连续空闲 10 分钟后自动退出）。 |
+| `kephal flow <ls\|inspect\|run\|wait\|status\|resolve\|resume\|cancel\|shim\|trust>` | 无头执行、观测与控制 DAG 工作流（别名 `kephal dag`），自动按需脱离拉起后台 daemon。 |
+| `kephal node <ls\|inspect\|run>` | 发现并从命令行直接运行单个可复用节点插件（Agents-as-CLI）。 |
 | `kephal doctor` | 以 JSON 输出运行时、Git、Chrome、Computer Use 驱动与后台连通性诊断结果。 |
 | `kephal ctl <METHOD> [JSON]` | 直接调用后台 IPC 方法（支持 `--command-id` 实现幂等重试）。 |
 | `kephal relay <status\|host\|pair\|connect\|revoke\|ctl>` | 管理 E2EE 远程中继托管、二维码 / SPAKE2 配对与远端 RPC 调用。 |
 | `kephal mcp` | `kephal` 工作区协作、提问、子 Agent 与插件 MCP 服务（stdio）。 |
+| `kephal mcp --external` | 免令牌外部 DAG MCP 服务，提供通用流程工具、受信任且声明 `mcp_tool: true` 的动态工具，以及 MCP Tasks 扩展（`io.modelcontextprotocol/tasks`）。 |
 | `kephal browser-mcp` | `kephal_browser` 内嵌 CEF 158 浏览器控制 MCP 服务（stdio）。 |
 | `kephal computer-mcp` | `kephal_computer` 桌面自动化 MCP 服务（stdio，含安全输入防护）。 |
 | `kephal browser-engine` | 独立进程纯 Go CEF 158 浏览器渲染引擎入口。 |
@@ -128,6 +131,42 @@ go build -o bin/kephal ./cmd/kephal
 kephal doctor
 kephal ctl snapshot
 ```
+
+## 无头 DAG 编排（CLI 与外部 MCP）
+
+Kephal 的工作流与节点插件支持在不开 GUI 的情况下由外部编程 Agent（如 Claude Code、Codex）或脚本无头调用。全部入口均会按需自动拉起独立后台 `kephal daemon`，并统一采用**两段式调用模型**：
+
+1. **受理回执**：启动后，`kephal flow run` / `kephal node run` 立即在 stdout 首行输出 `status: started` 与 `run_id: <id>`（`kephal mcp --external` 在客户端声明 `io.modelcontextprotocol/tasks` 时返回 `CreateTaskResult`，否则返回 `status: started` 与 `run_id`）。调用方退出或被超时终止不会取消后台运行；只有显式执行 `kephal flow cancel <run_id>` 才会取消。
+2. **完成通知**：运行结束或需要交接时，stdout（或 `tasks/get` / `flow_wait`）交付包含 `ports`、`summary`、`artifacts` 的精简摘要块。CLI 退出码语义明确：`0`（全部终态端口属于 `success_ports`）、`3`（完成但含负面/非成功端口）、`2`（交接：`waiting_human` 或 `--wait-timeout` 到时仍 `running`）、`1`（引擎失败或参数错误）。
+
+### 后台命令用法
+
+由于外部 Agent 的单次命令行工具通常有较短的默认超时（例如 Claude Code 默认 2 分钟），推荐将长耗时工作流作为后台命令配合 `--wait-timeout 0` 执行：
+
+```bash
+# 推荐用于 Agent 后台命令执行（不设客户端等待上限，进程退出时由宿主通知主 Agent）
+kephal flow run pr_merge --goal "验收并合并会话归档修复" --wait-timeout 0
+
+# 前台有限等待（非 TTY 管道默认 100s，交互式 TTY 默认不限）
+kephal flow run bug_fix --goal "修复存储层竞态" --wait-timeout 100s
+kephal flow wait <run_id>           # 重新挂接并等待完成
+kephal flow status <run_id> -w      # 在交互终端实时渲染树状进度
+```
+
+对于不支持 MCP Tasks 扩展的客户端（如 Codex），先调用 `flow_run`（立即返回 `run_id`），再调用 `flow_wait(run_id)`（默认最多等 50 秒并周期性推送 `notifications/progress` 保活）。
+
+### 人工门禁（方案 A → 方案 B）
+
+当工作流运行到 `human` 门禁节点时：
+
+1. **方案 A（原地等待）**：Kephal 发送系统桌面通知并暂停节点，同时在 GUI 画布审批卡片与 `kephal flow status -w` 中实时显示。在 `--human-timeout`（非 TTY 默认 `5m`，TTY 默认不限）内审批放行即可无感续跑。
+2. **方案 B（超时交接）**：超过 `--human-timeout`（或设置 `--human-timeout 0s` 立即交接）后，CLI 以退出码 `2` 返回 `status: waiting_human`、`blocked_node`、`available_ports` 与精确的 `resume_cmd`（MCP Tasks 同样返回交接报文）。向用户确认决策后执行续跑：
+
+```bash
+kephal flow resolve <run_id> [node_id] --port <port> --note "LGTM" --wait
+```
+
+仓库内 `.kephal/{flows,nodes}/` 目录下的项目级包在执行前需要本机交互式信任确认（运行 `kephal flow trust <flow|path>` 或在 GUI 弹窗确认）。
 
 ## 内置 MCP 服务
 
@@ -157,7 +196,9 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 | `KEPHAL_AGY_TRANSPORT` | 设为 `stream-json` 可从 `agy acp` 回退到旧版 print 模式。 |
 | `KEPHAL_CHROME` | 指定外部 Web 验证使用的 Chrome / Chromium 可执行文件路径。 |
 | `KEPHAL_TERN` | 指定 CLI 工作台使用的 `tern` 可执行文件路径。 |
-| `KEPHAL_BROWSER_OUT_OF_PROCESS` | 在 Windows 上设为 `0` 可将 CEF 切换为进程内加载以供对比调试。 |
+| `KEPHAL_BROWSER_OUT_OF_PROCESS` | 在 Windows 上设为 `0` 时改由 `kephal gui` 进程内托管 CEF 引擎（后台 `kephal daemon` 保持零 CEF 依赖并经同一 socket 自动接入）。 |
+| `KEPHAL_WAIT_TIMEOUT` / `KEPHAL_HUMAN_TIMEOUT` | 覆盖 CLI 默认的 `--wait-timeout`（非 TTY 默认 100s）与 `--human-timeout`（非 TTY 默认 5m）。 |
+| `KEPHAL_DAEMON_IDLE_TIMEOUT` | 覆盖常驻后台 daemon 默认 10 分钟的空闲自动退出时间。 |
 | `KEPHAL_RELAY_URL` / `KEPHAL_RELAY_KEY` | 配置 `kephal relay` 的中继服务地址与可选注册密钥。 |
 
 ## 目录结构

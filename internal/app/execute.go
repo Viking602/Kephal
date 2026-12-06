@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -115,6 +116,7 @@ type streamSink struct {
 	source           string
 	onQuota          func(agent.QuotaInfo)
 	onProgress       func(agent.Update)
+	onApproval       func(agent.ApprovalRequest) bool
 	mu               sync.Mutex
 	flushOnce        sync.Once
 	flushGate        chan struct{}
@@ -258,6 +260,9 @@ func (s *streamSink) flush() error {
 }
 
 func (s *streamSink) Approval(u agent.ApprovalRequest) error {
+	if s.onApproval != nil && s.onApproval(u) {
+		return nil
+	}
 	if err := s.flush(); err != nil {
 		return err
 	}
@@ -346,6 +351,18 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			}
 		},
 	}
+	if domain.IsDAGNodeRole(t.Role) && a.dag != nil {
+		sink.onApproval = func(u agent.ApprovalRequest) bool {
+			a.dag.recordRejectedApproval(r.ID, u)
+			a.mu.Lock()
+			ch := a.active[r.ID]
+			a.mu.Unlock()
+			if ch != nil {
+				offer(ch, agent.Control{Kind: "approval", ID: u.ID, Decision: "decline"})
+			}
+			return true
+		}
+	}
 	drained := make(chan struct{})
 	stop := make(chan struct{})
 	go func() {
@@ -385,6 +402,11 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		if r.Kind == "agent" && t.Worktree != "" {
 			if a.collab != nil {
 				a.collab.BeginTurnRun(t.Worktree, t.ID, r.ID)
+				if domain.IsDAGNodeRole(t.Role) && a.dag != nil {
+					if b := a.dag.bindingForAgentRun(r.ID); b != nil && len(b.rwPaths) > 0 {
+						_, _ = a.collab.ClaimFiles(t.Worktree, t.ID, t.Title, t.Runtime, b.rwPaths, "dag node rw paths", a.isThreadActive)
+					}
+				}
 				defer a.collab.AbortTurnRun(r.ID)
 			}
 			baseCtx, cancelBase := context.WithTimeout(setupCtx, 5*time.Second)
@@ -393,6 +415,14 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 		}
 		rtSettings := a.runtimeSettings()
 		rtCfg := rtSettings.ConfigFor(t.Runtime)
+		if domain.IsDAGNodeRole(t.Role) && a.dag != nil {
+			if depth, ok := a.dag.runDepthForAgentRun(r.ID); ok {
+				rtCfg.Env = append(append([]domain.EnvVar(nil), rtCfg.Env...), domain.EnvVar{
+					Key:   "KEPHAL_DAG_DEPTH",
+					Value: strconv.Itoa(depth),
+				})
+			}
+		}
 		t.ServiceTier = a.sessionServiceTier(rtSettings, t.Runtime, t.Model, t.ServiceTier)
 		spec := agent.Spec{
 			Thread: t,
@@ -420,8 +450,10 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			}
 			hasWorkspaceMCP = spec.Tools != nil && !(strings.EqualFold(t.Runtime, "claude") &&
 				domain.EffectiveMode(t.PermissionMode, rtCfg.Mode) == domain.ModeApprovalRequired)
-			spec.Run.Input = a.appendInteractiveAskContext(t, hasWorkspaceMCP, spec.Run.Input)
-			spec.Run.Input = a.appendSubagentDelegationContext(t, hasWorkspaceMCP, r.Delegations, r.Input, spec.Run.Input)
+			if !domain.IsDAGNodeRole(t.Role) {
+				spec.Run.Input = a.appendInteractiveAskContext(t, hasWorkspaceMCP, spec.Run.Input)
+				spec.Run.Input = a.appendSubagentDelegationContext(t, hasWorkspaceMCP, r.Delegations, r.Input, spec.Run.Input)
+			}
 			if a.collab != nil {
 				defer func() {
 					a.collab.ReleaseAllForThread(t.ID)
@@ -680,6 +712,11 @@ func (a *App) execute(parent context.Context, t domain.Thread, r domain.Run, con
 			a.subagents.cancelRun(r.ID, 3*time.Second)
 		}
 
+		if r.Kind == "agent" && a.collab != nil && domain.IsDAGNodeRole(t.Role) && a.dag != nil {
+			if b := a.dag.bindingForAgentRun(r.ID); b != nil {
+				b.addObservedWrites(a.collab.ObservedWritePaths(r.ID))
+			}
+		}
 		if r.Kind == "agent" && turnBase.HasGit {
 			diffCtx, cancelDiff := context.WithTimeout(journal, 5*time.Second)
 			tc, diffErr := workspace.DiffTurn(diffCtx, turnBase)

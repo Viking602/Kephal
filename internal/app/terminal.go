@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -311,6 +313,9 @@ func (a *App) stopThreadTerminal(threadID, attachment string, expected *terminal
 			delete(a.terminals.sessions, threadID)
 		}
 		a.terminals.mu.Unlock()
+		if a.termResume != nil {
+			_ = a.termResume.DeleteSession("thread:" + threadID)
+		}
 	}
 	return err
 }
@@ -385,12 +390,46 @@ func (a *App) resolveSessionTerminal(ctx context.Context, p TerminalParams) (*te
 	if err != nil {
 		return nil, err
 	}
-	opts := terminal.Options{
-		Command: tern.BuildPlainShellCommand(a.runtimeSettings().CLITerminal),
-		Dir:     thread.Worktree,
-		Colors:  p.Colors,
+	cliCfg := a.runtimeSettings().CLITerminal
+	plainShell := tern.BuildPlainShellCommand(cliCfg)
+	resumeEnabled := cliCfg.ProgramResumeEnabled()
+	sessionKey := "thread:" + p.ThreadID
+	launchCmd := plainShell
+	launchDir := thread.Worktree
+	if resumeEnabled && a.termResume != nil {
+		if saved, ok := a.termResume.Load(sessionKey + ":1"); ok {
+			launchCmd = terminal.BuildResumeShellCommand(plainShell, saved)
+			if saved.Cwd != "" {
+				if info, serr := os.Stat(saved.Cwd); serr == nil && info.IsDir() {
+					launchDir = saved.Cwd
+				}
+			}
+		}
 	}
-	term, err := terminal.Start(opts, opts)
+	var onResume func(int, *terminal.ResumeRecord)
+	if resumeEnabled && a.termResume != nil {
+		storeRef := a.termResume
+		onResume = func(paneID int, rec *terminal.ResumeRecord) {
+			_ = storeRef.Save(fmt.Sprintf("%s:%d", sessionKey, paneID), rec)
+		}
+	}
+	opts := terminal.Options{
+		Command:        launchCmd,
+		Dir:            launchDir,
+		Colors:         p.Colors,
+		SessionID:      sessionKey,
+		DisableOSC7577: !resumeEnabled,
+		OnResumeChange: onResume,
+	}
+	splitOpts := terminal.Options{
+		Command:        plainShell,
+		Dir:            thread.Worktree,
+		Colors:         p.Colors,
+		SessionID:      sessionKey,
+		DisableOSC7577: !resumeEnabled,
+		OnResumeChange: onResume,
+	}
+	term, err := terminal.Start(opts, splitOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -469,4 +508,56 @@ func (a *App) closeTerminals() {
 		})
 	}
 	wait.Wait()
+}
+
+// ApplyPaneProgramStatus mirrors a ProgramStatus record into a running built-in
+// terminal pane identified by KEPHAL_PANE_ID (<session_id>:<pane_id>).
+func (a *App) ApplyPaneProgramStatus(paneSpec string, rec terminal.ProgramStatus) bool {
+	if a == nil {
+		return false
+	}
+	paneSpec = strings.TrimSpace(paneSpec)
+	sep := strings.LastIndexByte(paneSpec, ':')
+	if sep <= 0 || sep >= len(paneSpec)-1 {
+		return false
+	}
+	sessionKey := paneSpec[:sep]
+	paneID, err := strconv.Atoi(paneSpec[sep+1:])
+	if err != nil || paneID <= 0 {
+		return false
+	}
+
+	var term *terminal.Session
+	if tid, ok := strings.CutPrefix(sessionKey, "thread:"); ok {
+		a.terminals.mu.Lock()
+		if s := a.terminals.sessions[tid]; s != nil {
+			term = s.term
+		}
+		a.terminals.mu.Unlock()
+	} else if cid, ok := strings.CutPrefix(sessionKey, "cli:"); ok {
+		if a.cliTerms != nil {
+			a.cliTerms.mu.Lock()
+			if tab := a.cliTerms.builtin[cid]; tab != nil {
+				term = tab.term
+			}
+			a.cliTerms.mu.Unlock()
+		}
+	} else {
+		a.terminals.mu.Lock()
+		if s := a.terminals.sessions[sessionKey]; s != nil {
+			term = s.term
+		}
+		a.terminals.mu.Unlock()
+		if term == nil && a.cliTerms != nil {
+			a.cliTerms.mu.Lock()
+			if tab := a.cliTerms.builtin[sessionKey]; tab != nil {
+				term = tab.term
+			}
+			a.cliTerms.mu.Unlock()
+		}
+	}
+	if term == nil {
+		return false
+	}
+	return term.ApplyProgramStatus(paneID, rec)
 }

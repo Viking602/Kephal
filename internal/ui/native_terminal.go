@@ -277,20 +277,12 @@ func (s *desktop) attachNativeTerminal(ctx context.Context, prefix string, color
 	defer finishAttach()
 	var direct *app.DirectTerminal
 	attach := params(app.TerminalControl{Protocol: app.NativeTerminalProtocol, Colors: colors})
-	if local := s.localApp(); local != nil {
-		var err error
-		direct, err = local.AttachDirectTerminal(ctx, prefix, attach)
-		if err != nil {
-			return nil, fmt.Errorf("attach terminal: %w", err)
-		}
-	} else {
-		var attached app.TerminalAttachment
-		if err := s.client.Call(ctx, prefix+"attach", "", attach, &attached); err != nil {
-			return nil, fmt.Errorf("attach terminal: %w", err)
-		}
-		if attached.Protocol != app.NativeTerminalProtocol {
-			return nil, fmt.Errorf("terminal protocol %d, expected %d", attached.Protocol, app.NativeTerminalProtocol)
-		}
+	var attached app.TerminalAttachment
+	if err := s.client.Call(ctx, prefix+"attach", "", attach, &attached); err != nil {
+		return nil, fmt.Errorf("attach terminal: %w", err)
+	}
+	if attached.Protocol != app.NativeTerminalProtocol {
+		return nil, fmt.Errorf("terminal protocol %d, expected %d", attached.Protocol, app.NativeTerminalProtocol)
 	}
 	lifetime, cancel := context.WithCancel(s.ctx)
 	v := &nativeTerminalView{

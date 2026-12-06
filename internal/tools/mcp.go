@@ -5,6 +5,7 @@ import (
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"kephal/internal/app"
 	"kephal/internal/domain"
 	"kephal/internal/ipc"
+	agent "kephal/internal/runtime"
 )
 
 const workspaceMCPInstructions = `Kephal workspace, cross-agent subagent delegation & interactive user-prompt tools:
@@ -26,12 +28,52 @@ func Serve(ctx context.Context, client ipc.Client, token string) error {
 	if len(token) < 40 || len(token) > 128 {
 		return errors.New(domain.BuiltinWorkspaceMCPID + " MCP server requires a live Kephal session grant")
 	}
+	server := newWorkspaceMCPServer(ctx, client, token)
+	return server.Run(ctx, &mcp.StdioTransport{})
+}
+
+func newWorkspaceMCPServer(ctx context.Context, client ipc.Client, token string) *mcp.Server {
+	dagCtx := fetchDAGNodeToolContext(ctx, client, token)
+	caps := &mcp.ServerCapabilities{
+		Tools: &mcp.ToolCapabilities{},
+	}
+	instructions := workspaceMCPInstructions
+	if !dagCtx.Bound {
+		caps.AddExtension(MCPTasksExtensionID, map[string]any{})
+		instructions += "\n" + externalMCPInstructions
+	}
 	server := mcp.NewServer(
 		&mcp.Implementation{Name: domain.BuiltinWorkspaceMCPID, Version: "0.1.0"},
-		&mcp.ServerOptions{Instructions: workspaceMCPInstructions},
+		&mcp.ServerOptions{
+			Instructions: instructions,
+			Capabilities: caps,
+		},
 	)
-	addAskUserTool(server, client, token)
-	addSubagentTools(server, client, token)
+	if dagCtx.Bound {
+		addDAGNodeResultTool(server, client, token, dagCtx.Outputs)
+		if dagCtx.AllowAskUser {
+			addAskUserTool(server, client, token)
+		}
+		if dagCtx.AllowSubagents {
+			addSubagentTools(server, client, token)
+		}
+	} else {
+		addAskUserTool(server, client, token)
+		addSubagentTools(server, client, token)
+		wd, _ := os.Getwd()
+		extState := &externalMCPState{
+			client: client,
+			opts: ExternalMCPOptions{
+				Cwd:                wd,
+				CallerThreadID:     strings.TrimSpace(os.Getenv(agent.ThreadIDEnv)),
+				DefaultWaitTimeout: defaultExternalWaitTimeout,
+				ProgressInterval:   defaultExternalProgressInt,
+			},
+			dynamicTools: map[string]dynamicToolSpec{},
+		}
+		registerExternalGenericTools(server, extState)
+		registerExternalTasksExtension(server, extState)
+	}
 	add(server, client, token, "thread_list", "List this session, sibling sessions in the same project (including running state and claimed files), and handoff participants.", true,
 		func(struct{}) app.ToolParams { return app.ToolParams{} })
 	add(server, client, token, "session_claim_files", "Reserve project-relative file or directory paths before editing in a shared project directory so concurrent sibling sessions do not overwrite each other. Returns conflicts with the owner session if another active session holds an overlapping path.", false,
@@ -59,7 +101,52 @@ func Serve(ctx context.Context, client ipc.Client, token string) error {
 	add(server, client, token, "artifact_publish", "Publish a named text artifact as an immutable new revision.", false,
 		func(in publishInput) app.ToolParams { return app.ToolParams{Name: in.Name, Key: in.Key, Text: in.Text} })
 	addPluginTools(ctx, server, client, token)
-	return server.Run(ctx, &mcp.StdioTransport{})
+	return server
+}
+
+func fetchDAGNodeToolContext(ctx context.Context, client ipc.Client, token string) app.DAGNodeToolContext {
+	qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var res app.DAGNodeToolContext
+	if err := client.Call(qCtx, "tool.dag_node_context", "", app.ToolParams{Token: token}, &res); err != nil {
+		return app.DAGNodeToolContext{}
+	}
+	return res
+}
+
+type dagNodeResultInput struct {
+	Ports     []string `json:"ports" jsonschema:"Selected output port(s) from the current node's declared outputs"`
+	Summary   string   `json:"summary" jsonschema:"Concise summary of the node's conclusion (<= 1000 chars)"`
+	Artifacts []string `json:"artifacts,omitempty" jsonschema:"Optional relative paths to produced artifact files"`
+}
+
+func addDAGNodeResultTool(server *mcp.Server, client ipc.Client, token string, outputs []string) {
+	desc := "Report the final selected output port(s), concise summary (<= 1000 chars), and optional artifact file paths for the current workflow node."
+	if len(outputs) > 0 {
+		desc += fmt.Sprintf(" Valid output ports: %s.", strings.Join(outputs, ", "))
+	}
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "dag_node_result",
+		Description: desc,
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in dagNodeResultInput) (*mcp.CallToolResult, any, error) {
+		var res app.DAGNodeResultReport
+		if err := client.Call(ctx, "tool.dag_node_result", "", app.ToolParams{
+			Token:     token,
+			Ports:     in.Ports,
+			Text:      in.Summary,
+			Artifacts: in.Artifacts,
+		}, &res); err != nil {
+			return &mcp.CallToolResult{
+				IsError: true,
+				Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
+			}, nil, nil
+		}
+		body, err := json.Marshal(res)
+		if err != nil {
+			return nil, nil, err
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(body)}}}, nil, nil
+	})
 }
 
 func addPluginTools(ctx context.Context, server *mcp.Server, client ipc.Client, token string) {

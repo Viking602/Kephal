@@ -874,10 +874,11 @@ func (a *App) materializeProfile(spec *agent.Spec, rtSettings domain.RuntimeSett
 		}
 	}
 	isSubagent := t.Role == "subagent" || t.Role == "subagent-readonly"
-	readOnlyPlan := t.Role == "subagent-readonly" || (!isSubagent && strings.EqualFold(t.Runtime, "claude") &&
+	isDAGNode := domain.IsDAGNodeRole(t.Role)
+	readOnlyPlan := t.Role == "subagent-readonly" || (!isSubagent && !isDAGNode && strings.EqualFold(t.Runtime, "claude") &&
 		domain.EffectiveMode(t.PermissionMode, cfg.Mode) == domain.ModeApprovalRequired)
 	subagentRole := ""
-	if isSubagent {
+	if isSubagent || isDAGNode {
 		subagentRole = t.Role
 	}
 	profile, _, err := extensions.Materialize(extensions.MaterializeOptions{
@@ -889,7 +890,7 @@ func (a *App) materializeProfile(spec *agent.Spec, rtSettings domain.RuntimeSett
 		SubagentRole:       subagentRole,
 		ReadOnlyPlan:       readOnlyPlan,
 		EnableWorkspaceMCP: !isSubagent,
-		ComputerUseEnabled: !isSubagent && rtSettings.ComputerUse.Enabled,
+		ComputerUseEnabled: !isSubagent && !isDAGNode && rtSettings.ComputerUse.Enabled,
 		BrowserMCPEnabled:  false,
 		EnableDesktopGuard: true,
 		CodexExe:           rtSettings.ConfigFor("codex").Executable,

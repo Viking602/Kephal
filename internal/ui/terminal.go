@@ -95,14 +95,9 @@ func (s *desktop) stopTerminal(id string, pv *panelView) {
 	}
 	pv.terminalBusy = true
 	go func() {
-		var err error
-		if local := s.localApp(); local != nil {
-			err = local.StopThreadTerminal(id, attachment)
-		} else {
-			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-			defer cancel()
-			err = s.client.Call(ctx, "terminal.stop", "", app.TerminalParams{ThreadID: id, Attachment: attachment}, nil)
-		}
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		defer cancel()
+		err := s.client.Call(ctx, "terminal.stop", "", app.TerminalParams{ThreadID: id, Attachment: attachment}, nil)
 		s.post(func() { s.finishCloseTerminal(id, pv, err) })
 	}()
 }
@@ -131,13 +126,9 @@ func (s *desktop) tryAttachTerminal(id string) {
 	generation := pv.terminalCloseGeneration
 	go func() {
 		var exists bool
-		if local := s.localApp(); local != nil {
-			exists = local.HasThreadTerminal(id)
-		} else {
-			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-			defer cancel()
-			_ = s.client.Call(ctx, "terminal.status", "", app.TerminalParams{ThreadID: id}, &exists)
-		}
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		defer cancel()
+		_ = s.client.Call(ctx, "terminal.status", "", app.TerminalParams{ThreadID: id}, &exists)
 		s.post(func() {
 			pv.terminalChecking = false
 			if exists && s.panels[id] == pv && pv.terminalCloseGeneration == generation && !pv.terminalClosing {

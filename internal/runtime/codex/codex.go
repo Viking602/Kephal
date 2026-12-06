@@ -130,7 +130,7 @@ func BuildArgsWithProviders(t domain.Thread, cfg domain.RuntimeConfig, tool *age
 		cfgKey, _ := domain.CodexProviderConfigKey(customProv.ID)
 		args = append(args, "-c", "model_provider="+cfgKey)
 	}
-	if t.Role != "subagent-readonly" && mode == domain.ModeFullAccess {
+	if !domain.IsReadOnlyAgentRole(t.Role) && mode == domain.ModeFullAccess {
 		args = append(args, "-c", "approval_policy=never", "-c", "sandbox_mode=danger-full-access")
 	}
 	if effort != "" {
@@ -163,7 +163,7 @@ func BuildArgsWithProviders(t domain.Thread, cfg domain.RuntimeConfig, tool *age
 		return nil, nil, err
 	}
 	args = append(args, extra...)
-	if t.Role == "subagent-readonly" {
+	if domain.IsReadOnlyAgentRole(t.Role) {
 		// Enforce read-only policy after ExtraArgs so user overrides cannot escalate subagents;
 		// on Windows an isolated CODEX_HOME without windows.sandbox enabled blocks even read-only shell commands.
 		args = append(args, "-c", "approval_policy=never", "-c", "sandbox_mode=read-only")
@@ -176,7 +176,7 @@ func BuildArgsWithProviders(t domain.Thread, cfg domain.RuntimeConfig, tool *age
 	if t.Worktree != "" {
 		params["cwd"] = t.Worktree
 	}
-	if t.Role == "subagent-readonly" {
+	if domain.IsReadOnlyAgentRole(t.Role) {
 		params["approvalPolicy"] = "never"
 		params["sandbox"] = "read-only"
 	} else {

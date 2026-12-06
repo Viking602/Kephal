@@ -3,10 +3,12 @@ package terminal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -40,6 +42,7 @@ type pane struct {
 // Frame payloads are immutable once returned, including image data and layout.
 type Session struct {
 	mu          sync.Mutex
+	sessionID   string
 	panes       map[int]*pane
 	layout      *Layout
 	shell       Options
@@ -58,13 +61,20 @@ func Start(opts, splitShell Options) (*Session, error) {
 	if len(opts.Command) == 0 || opts.Command[0] == "" {
 		return nil, errors.New("terminal shell executable is required")
 	}
-	s := &Session{panes: make(map[int]*pane), shell: splitShell, changed: make(chan struct{})}
+	sid := strings.TrimSpace(opts.SessionID)
+	if sid == "" {
+		sid = strings.TrimSpace(splitShell.SessionID)
+	}
+	s := &Session{sessionID: sid, panes: make(map[int]*pane), shell: splitShell, changed: make(chan struct{})}
 	size := Size{Cols: 80, Rows: 24}
-	proc, err := startPTY(opts, size)
+	s.nextPane++
+	paneID := s.nextPane
+	launchOpts, oscToken := preparePaneLaunch(opts, s.sessionID, paneID)
+	proc, err := startPTY(launchOpts, size, oscToken)
 	if err != nil {
 		return nil, err
 	}
-	p := s.addPane(proc, opts, size)
+	p := s.addPane(paneID, proc, opts, size, oscToken)
 	s.layout = &Layout{Pane: p.id}
 	s.active = p.id
 	s.changeLayout()
@@ -72,10 +82,33 @@ func Start(opts, splitShell Options) (*Session, error) {
 	return s, nil
 }
 
-func (s *Session) addPane(proc ptyProcess, opts Options, size Size) *pane {
-	s.nextPane++
-	p := &pane{id: s.nextPane, screen: newScreen(size), pty: proc, ptySize: size, writes: make(chan []byte, 16), stop: make(chan struct{})}
+func preparePaneLaunch(opts Options, sessionID string, paneID int) (Options, string) {
+	launchOpts := opts
+	if sessionID != "" {
+		env := slices.Clone(opts.Env)
+		env = append(env, fmt.Sprintf("KEPHAL_PANE_ID=%s:%d", sessionID, paneID))
+		launchOpts.Env = env
+	}
+	var oscToken string
+	if !opts.DisableOSC7577 {
+		if tok, err := GenerateOSC7577Token(); err == nil {
+			oscToken = tok
+		}
+	}
+	return launchOpts, oscToken
+}
+
+func (s *Session) addPane(paneID int, proc ptyProcess, opts Options, size Size, oscToken string) *pane {
+	p := &pane{id: paneID, screen: newScreen(size), pty: proc, ptySize: size, writes: make(chan []byte, 16), stop: make(chan struct{})}
 	p.screen.defaultColors = opts.Colors
+	p.screen.osc7577.token = oscToken
+	p.screen.osc7577.ptyDev = proc.ptyDev()
+	if cb := opts.OnResumeChange; cb != nil {
+		pid := paneID
+		p.screen.osc7577.onChange = func(rec *ResumeRecord) {
+			cb(pid, rec)
+		}
+	}
 	p.screen.rev = s.seq + 1
 	for _, l := range p.screen.main.lines {
 		l.rev = s.seq + 1
@@ -145,6 +178,7 @@ func (s *Session) run(p *pane) {
 			if p.screen.programStatus.pruneEphemeral() {
 				p.screen.statusRev = p.screen.rev
 			}
+			p.screen.osc7577.pruneExitedPIDs()
 			s.notify()
 		}
 	})
@@ -280,13 +314,17 @@ func (s *Session) Split(id int, vertical bool) error {
 		return ErrPaneLimit
 	}
 	opts, size := s.shell, at.screen.size
+	s.nextPane++
+	paneID := s.nextPane
+	sessionID := s.sessionID
 	s.wait.Add(1)
 	s.mu.Unlock()
 	defer s.wait.Done()
 	if len(opts.Command) == 0 || opts.Command[0] == "" {
 		return errors.New("terminal shell executable is required")
 	}
-	proc, err := startPTY(opts, size)
+	launchOpts, oscToken := preparePaneLaunch(opts, sessionID, paneID)
+	proc, err := startPTY(launchOpts, size, oscToken)
 	if err != nil {
 		return err
 	}
@@ -312,7 +350,7 @@ func (s *Session) Split(id int, vertical bool) error {
 		return err
 	}
 	defer s.mu.Unlock()
-	p := s.addPane(proc, opts, size)
+	p := s.addPane(paneID, proc, opts, size, oscToken)
 	s.nextSplit++
 	s.layout, _ = replaceLayout(s.layout, func(n *Layout) bool { return n.Pane == at.id }, func(n *Layout) *Layout {
 		return &Layout{A: n, B: &Layout{Pane: p.id}, Split: s.nextSplit, Ratio: 0.5, Vertical: vertical}
@@ -583,4 +621,66 @@ func (s *Session) frame(after int64) Frame {
 		f.Panes = append(f.Panes, snap)
 	}
 	return f
+}
+
+// ApplyProgramStatus injects a ProgramStatus record directly into a pane using
+// the same programStatusStore.apply path as OSC 7501 parsing (Design 8.3).
+func (s *Session) ApplyProgramStatus(paneID int, rec ProgramStatus) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	p := s.panes[paneID]
+	if p == nil && paneID <= 0 {
+		p = s.panes[s.active]
+	}
+	if p == nil || p.screen == nil {
+		return false
+	}
+	if !p.screen.programStatus.apply(rec) {
+		return false
+	}
+	p.screen.rev = s.seq + 1
+	p.screen.statusRev = p.screen.rev
+	s.notify()
+	return true
+}
+
+// PaneProgramStatus returns a snapshot of active ProgramStatus records on paneID.
+func (s *Session) PaneProgramStatus(paneID int) []ProgramStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	p := s.panes[paneID]
+	if p == nil && paneID <= 0 {
+		p = s.panes[s.active]
+	}
+	if p == nil || p.screen == nil {
+		return nil
+	}
+	return p.screen.programStatus.snapshot()
+}
+
+// PaneResumeRecord returns the active validated OSC 7577 resume record for paneID, if any.
+func (s *Session) PaneResumeRecord(paneID int) (ResumeRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ResumeRecord{}, false
+	}
+	p := s.panes[paneID]
+	if p == nil && paneID <= 0 {
+		p = s.panes[s.active]
+	}
+	if p == nil || p.screen == nil {
+		return ResumeRecord{}, false
+	}
+	rec := p.screen.osc7577.latestRecord()
+	if rec == nil {
+		return ResumeRecord{}, false
+	}
+	return *rec, true
 }

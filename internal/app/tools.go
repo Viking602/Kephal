@@ -67,7 +67,7 @@ func (a *App) validateToolGrant(token string) (domain.Run, error) {
 		return domain.Run{}, domain.ErrNotFound
 	}
 	r, err := a.db.Run(bound.ID)
-	if err != nil || r.Epoch != bound.Epoch || r.State != domain.Running || r.InstanceID != bound.InstanceID {
+	if err != nil || r.Epoch != bound.Epoch || (r.State != domain.Running && r.State != domain.Dispatching) || r.InstanceID != bound.InstanceID {
 		return domain.Run{}, domain.ErrConflict
 	}
 	return r, nil
@@ -122,6 +122,27 @@ type ToolParams struct {
 	WaitAll                                    *bool           `json:"WaitAll,omitempty"`
 	IDs                                        []string        `json:"IDs,omitempty"`
 	Refresh                                    bool            `json:"Refresh,omitempty"`
+	Ports                                      []string        `json:"Ports,omitempty"`
+	Artifacts                                  []string        `json:"Artifacts,omitempty"`
+}
+
+// DAGNodeToolContext describes whether a Kephal Run is bound to an active DAG node attempt.
+type DAGNodeToolContext struct {
+	Bound          bool     `json:"bound"`
+	DAGRunID       string   `json:"dag_run_id,omitempty"`
+	NodeID         string   `json:"node_id,omitempty"`
+	Attempt        int      `json:"attempt,omitempty"`
+	Outputs        []string `json:"outputs,omitempty"`
+	AllowSubagents bool     `json:"allow_subagents,omitempty"`
+	AllowAskUser   bool     `json:"allow_ask_user,omitempty"`
+}
+
+// DAGNodeResultReport confirms a structured port report accepted from a DAG node agent.
+type DAGNodeResultReport struct {
+	OK        bool     `json:"ok"`
+	Ports     []string `json:"ports,omitempty"`
+	Summary   string   `json:"summary,omitempty"`
+	Artifacts []string `json:"artifacts,omitempty"`
 }
 
 type ToolThread struct {
@@ -326,6 +347,64 @@ func (a *App) tool(ctx context.Context, req ipc.Request) (any, error) {
 			return json.RawMessage(res.ValueJSON), nil
 		}
 		return map[string]any{"ok": true, "text": res.Text}, nil
+	case "tool.dag_node_context":
+		if a.dag == nil {
+			return DAGNodeToolContext{Bound: false}, nil
+		}
+		b := a.dag.bindingForAgentRun(r.ID)
+		if b == nil {
+			return DAGNodeToolContext{Bound: false}, nil
+		}
+		return DAGNodeToolContext{
+			Bound:          true,
+			DAGRunID:       b.dagRunID,
+			NodeID:         b.nodeID,
+			Attempt:        b.attempt,
+			Outputs:        append([]string(nil), b.outputs...),
+			AllowSubagents: b.allowSubagents,
+			AllowAskUser:   b.allowAskUser,
+		}, nil
+	case "tool.dag_node_result":
+		if a.dag == nil {
+			return nil, fmt.Errorf("%w: run is not bound to an active DAG node attempt", domain.ErrInvalid)
+		}
+		b := a.dag.bindingForAgentRun(r.ID)
+		if b == nil {
+			return nil, fmt.Errorf("%w: run is not bound to an active DAG node attempt", domain.ErrInvalid)
+		}
+		var cleanPorts []string
+		seen := make(map[string]bool, len(p.Ports))
+		for _, port := range p.Ports {
+			port = strings.TrimSpace(port)
+			if port == "" || seen[port] {
+				continue
+			}
+			seen[port] = true
+			cleanPorts = append(cleanPorts, port)
+		}
+		if len(cleanPorts) == 0 {
+			return nil, fmt.Errorf("%w: ports must be a non-empty array; valid outputs: %v", domain.ErrInvalid, b.outputs)
+		}
+		for _, port := range cleanPorts {
+			valid := false
+			for _, allowed := range b.outputs {
+				if port == allowed {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return nil, fmt.Errorf("%w: invalid output port %q; valid outputs are %v", domain.ErrInvalid, port, b.outputs)
+			}
+		}
+		summary := truncateDAGSummary(p.Text, dagNodeSummaryMaxRunes)
+		b.setReport(cleanPorts, summary, p.Artifacts)
+		return DAGNodeResultReport{
+			OK:        true,
+			Ports:     cleanPorts,
+			Summary:   summary,
+			Artifacts: p.Artifacts,
+		}, nil
 	default:
 		return nil, domain.ErrInvalid
 	}
