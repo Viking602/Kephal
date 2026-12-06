@@ -297,8 +297,18 @@ func TestSidebarDAGRunsCloseButtonHideAndContextMenu(t *testing.T) {
 	tt.Frame()
 	tt.Frame()
 
-	if !tt.HasText("DAG 编排运行 · 2") || !tt.HasText("部署流水线") || !tt.HasText("历史验收流") {
-		t.Fatalf("expected sidebar DAG runs section rendered, texts=%v", tt.Texts())
+	// Caller-less live runs group under 「DAG 编排运行」, finished runs under 「DAG 历史」; both start collapsed.
+	if !tt.HasText("DAG 编排运行 · 1") || !tt.HasText("DAG 历史 · 1") || tt.HasText("部署流水线") || tt.HasText("历史验收流") {
+		t.Fatalf("expected collapsed orphan + history DAG groups, texts=%v", tt.Texts())
+	}
+	for _, hdr := range []string{"DAG 编排运行 · 1", "DAG 历史 · 1"} {
+		if err := tt.Click(hdr); err != nil {
+			t.Fatalf("expand %s: %v", hdr, err)
+		}
+		tt.Frame()
+	}
+	if !tt.HasText("部署流水线") || !tt.HasText("历史验收流") {
+		t.Fatalf("expected expanded sidebar DAG groups, texts=%v", tt.Texts())
 	}
 
 	// 1. Click row close × button on first run (关闭并移除) -> removes run-active-1 and clears activeRunID.
@@ -343,7 +353,7 @@ func TestSidebarDAGRunsCloseButtonHideAndContextMenu(t *testing.T) {
 	if !s.workbench.dag.dagSidebarHidden {
 		t.Fatal("expected dagSidebarHidden == true after clicking header close button")
 	}
-	if tt.HasText("保留运行") {
+	if tt.HasText("保留运行") || tt.HasText("DAG 编排运行 · 1") {
 		t.Fatal("expected sidebar DAG runs hidden after clicking header close button")
 	}
 }

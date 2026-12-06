@@ -111,6 +111,8 @@ var zhHans = map[string]string{
 	"Filter sessions…":                "筛选会话…",
 	"Filter sessions":                 "筛选会话",
 	"All projects":                    "全部项目",
+	"DAG runs":                        "DAG 编排运行",
+	"DAG history":                     "DAG 历史",
 	"Active only":                     "仅看运行中",
 	"Clear filters":                   "清除筛选",
 	"Archive session":                 "归档会话",

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -732,12 +731,9 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 	}
 	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	chrome := resolveAtelierChrome(p)
-	tabs := make([]app.TernTab, 0, len(s.workbench.ternStatus.Tabs))
-	for _, tb := range s.workbench.ternStatus.Tabs {
-		if s.cliTabMatchesSidebarFilter(tb) {
-			tabs = append(tabs, tb)
-		}
-	}
+	// DAG node terminals nest under their run; live runs nest under their caller tab.
+	dagTree := s.terminalSidebarDAGTree()
+	tabs := dagTree.topTabs
 	zh := s.isZH()
 
 	// Same project scope control as the session sidebar (全部项目 · N ⌃⌄ + add project).
@@ -841,7 +837,7 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 
 	ui.Scroll(c.Key("sb-cli-tabs-scroll")).Grow(1).MinHeight(0).FillWidth().Padding(0, 4, 0, 0).ScrollbarInsets(4, 0, 6, 0).Children(func() {
 		listCol := ui.Column(c.Key("sb-cli-tabs-list")).FillWidth().Padding(2, 8, 12, 8).Gap(2)
-		s.workbench.cliGlideActive = s.attachCLISidebarSelectionGlide(listCol, p, chrome, tabs, reduceMotion)
+		s.workbench.cliGlideActive = s.attachCLISidebarSelectionGlide(listCol, p, chrome, dagTree.visibleTabs(s), reduceMotion)
 		rowTr := sidebarRowTransition(p, reduceMotion)
 		listCol.Children(func() {
 			if len(tabs) == 0 {
@@ -880,122 +876,14 @@ func (s *desktop) sidebarCLIWorkspaceBody(c *ui.Context, p palette) {
 						s.spawnTernAgentTab("shell", "", "")
 					})
 				})
-				s.renderCLISidebarDAGRunsSection(c, p, zh, rowTr)
+				s.renderSidebarDAGSections(c, p, zh, rowTr, dagTree)
 				return
 			}
-			for _, tab := range tabs {
-				tb := tab
-				tabTitle := s.cliTabDisplayTitle(tb)
-				selected := tb.BlockID == s.workbench.activeBlockID && s.workbench.mode == workbenchCLI && !s.workbench.composingCLI
-				actionClicked := false
-
-				mainBtn := ui.ButtonBase(c.Key("sb-tern-sel-"+tb.BlockID)).Label(tabTitle).
-					FillWidth().Padding(7, 8, 7, 11).Gap(8).Radius(radiusControl).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Transition(rowTr)
-				if bounds := mainBtn.LayoutBounds(); bounds.H > 10 {
-					if s.workbench.cliTabRects == nil {
-						s.workbench.cliTabRects = make(map[string]ui.Rect)
-					}
-					s.workbench.cliTabRects[tb.BlockID] = bounds
-				}
-				hov := mainBtn.Hovered()
-				switch {
-				case selected && s.workbench.cliGlideActive:
-					mainBtn.Background(ui.Transparent).Border(1, ui.Transparent)
-				case selected:
-					mainBtn.Background(p.SidebarRowSelected).Border(1, p.AccentFill.Alpha(0.32))
-				case hov:
-					mainBtn.Background(p.SidebarRowHover).Border(1, ui.Transparent)
-				default:
-					mainBtn.Background(ui.Transparent).Border(1, ui.Transparent)
-				}
-				mainBtn.Draw(func(_ *ui.Painter, r ui.Rect) {
-					if s.workbench.cliTabRects == nil {
-						s.workbench.cliTabRects = make(map[string]ui.Rect)
-					}
-					s.workbench.cliTabRects[tb.BlockID] = r
-				})
-				mainBtn.Children(func() {
-					tabStatus, _ := s.cliTabProgramStatus(tb)
-					dotCol := p.TextSubtle.Alpha(0.55)
-					if tabStatus != nil {
-						dotCol = resolveProgramStatusVisual(p, *tabStatus).dot
-					} else if tb.Live {
-						dotCol = p.Success
-					}
-					ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-					if tb.AgentKind != "shell" {
-						runtimeLogo(c, cliLogoID(tb.AgentKind), 13.5)
-					} else {
-						icCol := p.IconMuted
-						if selected {
-							icCol = p.Text
-						}
-						ui.Icon(c, kubai.Terminal()).FontSize(13.5).TextColor(icCol).Shrink(0)
-					}
-					ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-						wt := 520
-						if selected {
-							wt = 600
-						}
-						ui.Text(c, tabTitle).FontSize(12.5).FontWeight(wt).TextColor(p.Text).SingleLine().Ellipsis("…")
-						if tabStatus != nil {
-							vis := resolveProgramStatusVisual(p, *tabStatus)
-							ui.Text(c, programStatusHeadline(*tabStatus, zh)).FontSize(10.5).FontWeight(560).
-								FontFeatures("tnum").TextColor(vis.fg).SingleLine().Ellipsis("…")
-						} else {
-							parts := make([]string, 0, 3)
-							if dir := cliShortDirName(tb.Cwd); dir != "" {
-								parts = append(parts, dir)
-							}
-							if sh := strings.TrimSpace(tb.ShellLabel); sh != "" {
-								parts = append(parts, sh)
-							}
-							if s.workbench.cliPTYs != nil {
-								if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {
-									if n := pv.term.paneCount(); n > 1 {
-										if zh {
-											parts = append(parts, fmt.Sprintf("%d 窗格", n))
-										} else {
-											parts = append(parts, fmt.Sprintf("%d panes", n))
-										}
-									}
-								}
-							}
-							if len(parts) > 0 {
-								ui.Text(c, strings.Join(parts, " · ")).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-							}
-						}
-					})
-					if hov || selected {
-						clsTip := "Close terminal"
-						if zh {
-							clsTip = "关闭终端"
-						}
-						clsBtn := ui.ButtonBase(c.Key("sb-tern-close-"+tb.BlockID)).Label(clsTip).
-							Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
-						clsFg := p.TextSubtle
-						if clsBtn.Hovered() {
-							clsBtn.Background(p.DangerSurface)
-							clsFg = p.Danger
-						}
-						clsBtn.Children(func() {
-							ui.Icon(c, kubai.X()).FontSize(11.5).TextColor(clsFg)
-						})
-						if clsBtn.Clicked() {
-							actionClicked = true
-							s.closeTernTab(tb.BlockID)
-						}
-					}
-				})
-				if mainBtn.Clicked() && !actionClicked {
-					s.workbench.composingCLI = false
-					s.setCLIMode(true)
-					s.selectTernTab(tb)
-				}
-				s.ternTabContextMenu(c, p, mainBtn, tb)
+			for _, tb := range tabs {
+				s.sidebarCLITabRow(c, p, tb, zh, rowTr, 0)
+				s.sidebarDAGCallerGroup(c, p, zh, rowTr, dagTree, "cli:"+tb.BlockID, 10)
 			}
-			s.renderCLISidebarDAGRunsSection(c, p, zh, rowTr)
+			s.renderSidebarDAGSections(c, p, zh, rowTr, dagTree)
 		})
 	})
 }
@@ -1063,241 +951,6 @@ func (s *desktop) clearFinishedSidebarDAGRuns() {
 			return
 		}
 		d.runs = res.Runs
-	})
-}
-
-func (s *desktop) renderCLISidebarDAGRunsSection(c *ui.Context, p palette, zh bool, rowTr ui.ElementTransition) {
-	d := &s.workbench.dag
-	reduceMotion := s.reduceMotion(c)
-	pr3Tr := pr3ElementTransition(p, reduceMotion)
-
-	wantOpen := len(d.runs) > 0 && !d.dagSidebarHidden
-	if wantOpen {
-		d.lastSidebarRuns = slices.Clone(d.runs)
-	}
-	secProg, secVis := d.dagSidebarSectionAnim.eval(
-		c,
-		wantOpen,
-		pr3MotionDur,
-		reduceMotion,
-		s.themeWave.active || p.Transition.Duration < 0,
-	)
-	if !secVis {
-		return
-	}
-	runs := d.runs
-	if len(runs) == 0 {
-		runs = d.lastSidebarRuns
-	}
-	if len(runs) == 0 {
-		return
-	}
-
-	finishedCount := 0
-	for _, r := range runs {
-		if !isDAGRunActiveState(r.State) {
-			finishedCount++
-		}
-	}
-
-	hdr := "DAG Runs"
-	hideTip := "Close DAG runs section"
-	clearFinLbl := "Clear finished runs"
-	hideLbl := "Hide DAG section"
-	if zh {
-		hdr = "DAG 编排运行"
-		hideTip = "关闭 DAG 运行栏"
-		clearFinLbl = "清除已结束运行"
-		hideLbl = "隐藏 DAG 运行栏"
-	}
-
-	secCol := ui.Column(c.Key("sb-cli-dag-section")).FillWidth()
-	if secProg < 0.999 {
-		secCol.Opacity(secProg).Translate(0, (1-secProg)*8)
-	}
-	secCol.Children(func() {
-		hdrRow := ui.Row(c.Key("sb-cli-dag-hdr")).FillWidth().Padding(10, 6, 4, 8).AlignItems(ui.Center).Gap(6)
-		hdrRow.Children(func() {
-			ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.IconMuted).Shrink(0)
-			ui.Text(c, fmt.Sprintf("%s · %d", hdr, len(runs))).FontSize(10.5).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Grow(1)
-
-			if finishedCount > 0 {
-				clrBtn := ui.ButtonBase(c.Key("sb-cli-dag-clear-fin")).Label(clearFinLbl).
-					Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
-				clrFg := p.TextSubtle.Alpha(0.75)
-				if clrBtn.Hovered() {
-					clrBtn.Background(p.SidebarRowHover)
-					clrFg = p.Text
-				}
-				clrBtn.Children(func() {
-					ui.Icon(c, kubai.Trash2()).FontSize(10.5).TextColor(clrFg)
-				}).OnClick(func() {
-					if wantOpen {
-						s.clearFinishedSidebarDAGRuns()
-					}
-				})
-				overlay.Tooltip(c, clrBtn, clearFinLbl, overlay.TooltipProps{})
-			}
-
-			hideBtn := ui.ButtonBase(c.Key("sb-cli-dag-hide-btn")).Label(hideTip).
-				Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
-			hideFg := p.TextSubtle.Alpha(0.75)
-			if hideBtn.Hovered() {
-				hideBtn.Background(p.DangerSurface)
-				hideFg = p.Danger
-			}
-			hideBtn.Children(func() {
-				ui.Icon(c, kubai.X()).FontSize(11).TextColor(hideFg)
-			}).OnClick(func() {
-				if wantOpen {
-					d.dagSidebarHidden = true
-				}
-			})
-			overlay.Tooltip(c, hideBtn, hideTip, overlay.TooltipProps{})
-		})
-		if wantOpen {
-			hdrItems := func() []overlay.MenuItem {
-				return []overlay.MenuItem{
-					{Key: "clear_finished", Label: clearFinLbl, Icon: kubai.Trash2(), Disabled: finishedCount == 0},
-					{Key: "hide_section", Label: hideLbl, Icon: kubai.X()},
-				}
-			}
-			switch liquidContextMenu(c, hdrRow, hdrItems, p, s.themeWave.active) {
-			case "clear_finished":
-				s.clearFinishedSidebarDAGRuns()
-			case "hide_section":
-				d.dagSidebarHidden = true
-			}
-		}
-
-		limit := min(len(runs), 5)
-		for i := 0; i < limit; i++ {
-			r := runs[i]
-			activeRun := isDAGRunActiveState(r.State)
-			dotCol := dagRunStateColor(r.State, p)
-			title := firstNonEmptyUI(r.WorkflowName, r.WorkflowID, r.ID)
-			actionClicked := false
-
-			rowBtn := ui.ButtonBase(c.Key("sb-cli-dag-run-"+r.ID)).Label(title).
-				FillWidth().Padding(6, 6, 6, 10).Gap(6).Radius(radiusControl).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Transition(rowTr)
-			hov := rowBtn.Hovered()
-			if hov {
-				rowBtn.Background(p.SidebarRowHover).Border(1, ui.Transparent)
-			} else {
-				rowBtn.Background(ui.Transparent).Border(1, ui.Transparent)
-			}
-			rowBtn.Children(func() {
-				ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-				ui.Icon(c, kubai.Terminal()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-					ui.Text(c, title).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…")
-					ui.Text(c, fmt.Sprintf("%s · %s", r.ID, r.State)).Font(p.CodeFont).FontSize(9.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-				})
-				if hov {
-					dagTip := "Open in DAG"
-					if zh {
-						dagTip = "查看 DAG 画布"
-					}
-					dagBtn := ui.ButtonBase(c.Key("sb-cli-dag-open-"+r.ID)).Label(dagTip).
-						Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
-					if dagBtn.Hovered() {
-						dagBtn.Background(p.AccentSurface)
-					}
-					dagBtn.Children(func() {
-						ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.Accent)
-					})
-					if dagBtn.Clicked() {
-						actionClicked = true
-						if wantOpen {
-							s.workbench.dag.activeRunID = r.ID
-							s.loadDAGRunSnapshot(r.ID, true)
-							s.setWorkbenchMode(workbenchDAG)
-						}
-					}
-				}
-				clsTip := "Close & remove run"
-				if zh {
-					clsTip = "关闭并移除"
-				}
-				clsBtn := ui.ButtonBase(c.Key("sb-cli-dag-close-"+r.ID)).Label(clsTip).
-					Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(pr3Tr)
-				clsFg := p.TextSubtle.Alpha(0.55)
-				if hov {
-					clsFg = p.TextSubtle
-				}
-				if clsBtn.Hovered() {
-					clsBtn.Background(p.DangerSurface)
-					clsFg = p.Danger
-				}
-				clsBtn.Children(func() {
-					ui.Icon(c, kubai.X()).FontSize(11).TextColor(clsFg)
-				})
-				if clsBtn.Clicked() {
-					actionClicked = true
-					if wantOpen {
-						s.closeSidebarDAGRun(r.ID)
-					}
-				}
-			})
-			if rowBtn.Clicked() && !actionClicked && wantOpen {
-				s.openDAGNodeInTerminal(r.ID, "", 0, "logs")
-			}
-			if wantOpen {
-				rowItems := func() []overlay.MenuItem {
-					openCanvasLbl := "View DAG Canvas"
-					openLogsLbl := "Open Logs in Terminal"
-					cancelLbl := "Cancel Run"
-					closeRunLbl := "Close & Remove Run"
-					if zh {
-						openCanvasLbl = "查看 DAG 画布"
-						openLogsLbl = "在终端打开日志"
-						cancelLbl = "取消运行"
-						closeRunLbl = "关闭并移除此记录"
-					}
-					items := []overlay.MenuItem{
-						{Key: "canvas", Label: openCanvasLbl, Icon: kubai.GitBranch()},
-						{Key: "logs", Label: openLogsLbl, Icon: kubai.Terminal()},
-					}
-					if activeRun {
-						items = append(items, overlay.MenuItem{Key: "cancel", Label: cancelLbl, Icon: kubai.Square(), Danger: true})
-					}
-					items = append(items,
-						overlay.MenuItem{Divider: true},
-						overlay.MenuItem{Key: "close", Label: closeRunLbl, Icon: kubai.X(), Danger: true},
-						overlay.MenuItem{Key: "clear_finished", Label: clearFinLbl, Icon: kubai.Trash2(), Disabled: finishedCount == 0},
-						overlay.MenuItem{Key: "hide_section", Label: hideLbl, Icon: kubai.X()},
-					)
-					return items
-				}
-				switch liquidContextMenu(c, rowBtn, rowItems, p, s.themeWave.active) {
-				case "canvas":
-					s.workbench.dag.activeRunID = r.ID
-					s.loadDAGRunSnapshot(r.ID, true)
-					s.setWorkbenchMode(workbenchDAG)
-				case "logs":
-					s.openDAGNodeInTerminal(r.ID, "", 0, "logs")
-				case "cancel":
-					if s.writes != nil && s.connected {
-						var out app.DAGRunSnapshotResult
-						s.call("dag.run.cancel", app.DAGRunCancelParams{RunID: r.ID, Reason: "cancelled from sidebar"}, &out, func(err error) {
-							if err == nil {
-								if d.activeRunID == r.ID {
-									d.activeRun = &out
-								}
-								s.refreshDAGRuns(d.activeRunID)
-							}
-						})
-					}
-				case "close":
-					s.closeSidebarDAGRun(r.ID)
-				case "clear_finished":
-					s.clearFinishedSidebarDAGRuns()
-				case "hide_section":
-					d.dagSidebarHidden = true
-				}
-			}
-		}
 	})
 }
 

@@ -142,6 +142,8 @@ type dagStudioUIState struct {
 	dagSidebarHidden      bool
 	dagSidebarSectionAnim presenceAnim
 	lastSidebarRuns       []store.DAGRunRecord
+	lastSidebarHistory    []store.DAGRunRecord
+	sidebarExpanded       map[string]bool // collapsible sidebar DAG groups: "grp:<caller>", "orphans", "history"
 	subTabAnim            settingsRevealAnim
 	dslViewAnim           settingsRevealAnim
 	toolbarEditAnim       presenceAnim

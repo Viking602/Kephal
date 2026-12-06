@@ -260,6 +260,28 @@ func (a *App) readHostPiDefaultModel() string {
 	return strings.TrimSpace(doc.DefaultModel)
 }
 
+// annotateDAGRunCallers fills CallerThreadID from each run's caller.json (written at
+// start by buildInitialDAGCallerMeta) so clients can nest runs under the calling session.
+func annotateDAGRunCallers(runs []store.DAGRunRecord) {
+	for i := range runs {
+		if runs[i].CallerThreadID != "" {
+			continue
+		}
+		runDir := strings.TrimSpace(runs[i].RunDir)
+		if runDir == "" {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(runDir, "caller.json"))
+		if err != nil {
+			continue
+		}
+		var meta DAGAgentMeta
+		if json.Unmarshal(raw, &meta) == nil {
+			runs[i].CallerThreadID = strings.TrimSpace(meta.ThreadID)
+		}
+	}
+}
+
 func (a *App) resolveDAGCallerMeta(ctx context.Context, run store.DAGRunRecord) *DAGAgentMeta {
 	var meta *DAGAgentMeta
 	if runDir := strings.TrimSpace(run.RunDir); runDir != "" {
@@ -728,6 +750,7 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		annotateDAGRunCallers(runs)
 		return DAGRunListResult{Runs: runs}, nil
 
 	case "dag.run.wait":
@@ -807,6 +830,7 @@ func (a *App) dagRPC(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		annotateDAGRunCallers(runs)
 		return DAGRunListResult{Runs: runs}, nil
 
 	case "dag.trust.set":

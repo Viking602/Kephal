@@ -27,11 +27,15 @@ type DAGRunRecord struct {
 	RunDir            string `json:"run_dir,omitempty"`
 	CallerKind        string `json:"caller_kind"`
 	CallerPaneID      string `json:"caller_pane_id,omitempty"`
-	HumanTimeoutSec   int    `json:"human_timeout_sec"`
-	Error             string `json:"error,omitempty"`
-	CreatedAt         int64  `json:"created_at"`
-	UpdatedAt         int64  `json:"updated_at"`
-	EndedAt           *int64 `json:"ended_at,omitempty"`
+	// CallerThreadID is not persisted in dag_runs; the daemon fills it from the run
+	// dir's caller.json when listing runs so the sidebar can nest a run under the
+	// Kephal session that started it.
+	CallerThreadID  string `json:"caller_thread_id,omitempty"`
+	HumanTimeoutSec int    `json:"human_timeout_sec"`
+	Error           string `json:"error,omitempty"`
+	CreatedAt       int64  `json:"created_at"`
+	UpdatedAt       int64  `json:"updated_at"`
+	EndedAt         *int64 `json:"ended_at,omitempty"`
 }
 
 // DAGNodeStateRecord mirrors a row in the dag_node_states table.
