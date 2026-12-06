@@ -99,7 +99,9 @@ type extUIState struct {
 	hookMatcher   string
 	hookCommand   string
 	hookTimeout   string
-	hookModeIdx   int // 0=Unified shim, 1=Native
+	hookModeIdx   int    // 0=Unified shim, 1=Native
+	hookScopeIdx  int    // 0=All projects, 1=One project
+	hookScopePath string // Project path for hookScopeIdx=1 (kept when editing a scoped hook)
 	hookTesting   map[string]bool
 	hookTests     map[string]domain.HookTestResult
 
@@ -1996,6 +1998,10 @@ func (s *desktop) extensionOriginBadge(c *ui.Context, p palette, origin domain.E
 		fg = p.Success
 	case domain.OriginProjectAgents:
 		label = s.tr("Project shared")
+		bg = p.WarningSurface
+		fg = p.Warning
+	case domain.OriginProjectClaude, domain.OriginProjectCodex, domain.OriginProjectDim:
+		label = fmt.Sprintf(s.tr("Project · %s"), runtimeShortName(domain.RuntimeIDFromProjectOrigin(origin)))
 		bg = p.WarningSurface
 		fg = p.Warning
 	default:
