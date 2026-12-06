@@ -6,6 +6,7 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 )
 
 // dagNodeProcessEnv is the DAG identity environment exported to every node
@@ -20,14 +21,14 @@ func dagNodeProcessEnv(attempt nodeAttemptSpec) []domain.EnvVar {
 		}
 	}
 	return []domain.EnvVar{
-		{Key: "KEPHAL_DAG_RUN_ID", Value: attempt.DAGRunID},
-		{Key: "KEPHAL_DAG_FLOW_ID", Value: attempt.Workflow.Workflow.ID},
-		{Key: "KEPHAL_DAG_NODE_ID", Value: attempt.Node.ID},
-		{Key: "KEPHAL_DAG_ATTEMPT", Value: strconv.Itoa(attempt.Attempt)},
-		{Key: "KEPHAL_DAG_ITERATION", Value: strconv.Itoa(attempt.Iteration)},
-		{Key: "KEPHAL_DAG_EXTRA_JSON", Value: extra},
-		{Key: "KEPHAL_RUN_DIR", Value: attempt.RunDir},
-		{Key: "KEPHAL_ARTIFACTS_DIR", Value: attempt.ArtifactsDir},
-		{Key: "KEPHAL_DAG_DEPTH", Value: strconv.Itoa(attempt.Depth)},
+		{Key: agent.DAGRunIDEnv, Value: attempt.DAGRunID},
+		{Key: agent.DAGFlowIDEnv, Value: attempt.Workflow.Workflow.ID},
+		{Key: agent.DAGNodeIDEnv, Value: attempt.Node.ID},
+		{Key: agent.DAGAttemptEnv, Value: strconv.Itoa(attempt.Attempt)},
+		{Key: agent.DAGIterationEnv, Value: strconv.Itoa(attempt.Iteration)},
+		{Key: agent.DAGExtraJSONEnv, Value: extra},
+		{Key: agent.RunDirEnv, Value: attempt.RunDir},
+		{Key: agent.ArtifactsDirEnv, Value: attempt.ArtifactsDir},
+		{Key: agent.DAGDepthEnv, Value: strconv.Itoa(attempt.Depth)},
 	}
 }

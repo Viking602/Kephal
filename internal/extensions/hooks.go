@@ -449,16 +449,6 @@ func ScanHostHooks(home string, visible []domain.HookItem) []domain.HostHookCand
 // truncated payload would hand the hook invalid JSON.
 const maxHookPayloadBytes = 64 << 20
 
-// DAG node identity variables exported to every DAG node's agent process.
-const (
-	envDAGExtraJSON = "KEPHAL_DAG_EXTRA_JSON"
-	envDAGRunID     = "KEPHAL_DAG_RUN_ID"
-	envDAGFlowID    = "KEPHAL_DAG_FLOW_ID"
-	envDAGNodeID    = "KEPHAL_DAG_NODE_ID"
-	envDAGAttempt   = "KEPHAL_DAG_ATTEMPT"
-	envDAGIteration = "KEPHAL_DAG_ITERATION"
-)
-
 // AugmentHookPayloadExtra adds a top-level "extra" object to a hook's stdin JSON
 // when the agent process runs as a DAG node:
 //
@@ -475,7 +465,7 @@ func AugmentHookPayloadExtra(raw []byte, rt string, getenv func(string) string) 
 		return raw
 	}
 	extra := map[string]any{}
-	if ej := strings.TrimSpace(getenv(envDAGExtraJSON)); ej != "" {
+	if ej := strings.TrimSpace(getenv(agent.DAGExtraJSONEnv)); ej != "" {
 		var fromNode map[string]any
 		if json.Unmarshal([]byte(ej), &fromNode) == nil {
 			for k, v := range fromNode {
@@ -485,8 +475,8 @@ func AugmentHookPayloadExtra(raw []byte, rt string, getenv func(string) string) 
 	}
 	dag := map[string]any{}
 	for _, kv := range []struct{ key, env string }{
-		{"run_id", envDAGRunID}, {"flow_id", envDAGFlowID}, {"node_id", envDAGNodeID},
-		{"attempt", envDAGAttempt}, {"iteration", envDAGIteration},
+		{"run_id", agent.DAGRunIDEnv}, {"flow_id", agent.DAGFlowIDEnv}, {"node_id", agent.DAGNodeIDEnv},
+		{"attempt", agent.DAGAttemptEnv}, {"iteration", agent.DAGIterationEnv},
 	} {
 		v := strings.TrimSpace(getenv(kv.env))
 		if v == "" {

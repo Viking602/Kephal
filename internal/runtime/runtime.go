@@ -155,6 +155,20 @@ const (
 	ThreadIDEnv  = "KEPHAL_THREAD_ID"
 )
 
+// DAG node identity exported to every DAG node process (shell and agent CLI)
+// and read back by the hook shim to build the hook payload's "extra" object.
+const (
+	DAGRunIDEnv     = "KEPHAL_DAG_RUN_ID"
+	DAGFlowIDEnv    = "KEPHAL_DAG_FLOW_ID"
+	DAGNodeIDEnv    = "KEPHAL_DAG_NODE_ID"
+	DAGAttemptEnv   = "KEPHAL_DAG_ATTEMPT"
+	DAGIterationEnv = "KEPHAL_DAG_ITERATION"
+	DAGExtraJSONEnv = "KEPHAL_DAG_EXTRA_JSON"
+	DAGDepthEnv     = "KEPHAL_DAG_DEPTH"
+	RunDirEnv       = "KEPHAL_RUN_DIR"
+	ArtifactsDirEnv = "KEPHAL_ARTIFACTS_DIR"
+)
+
 type Update struct {
 	Skills                        []domain.SkillInvocation
 	Delegations                   []domain.AgentMention

@@ -531,8 +531,6 @@ func (s *desktop) setHostLiveItem(kind, key string, on bool) {
 	s.saveExtensionSettings(next, "")
 }
 
-// hostStateTransition animates Host Import state chips (200 ms).
-var hostStateTransition = ui.ElementTransition{Duration: 200 * time.Millisecond, Ease: ui.CubicBezier(0.32, 0.72, 0, 1), Colors: true}
 
 // hostItemControls renders a Host Import row's state (live / imported copy /
 // not loaded, with the reason), its live-follow switch and the Import button.
@@ -549,12 +547,12 @@ func (s *desktop) hostItemControls(c *ui.Context, p palette, kind, key string, s
 				label, bg, fg, icon = s.tr("Imported"), p.SuccessSurface, p.Success, kubai.Check()
 			}
 			ui.Row(c.Key("ext-host-state-"+key)).Padding(4, 10).Gap(4).Radius(999).Background(bg).Border(1, fg.Alpha(0.25)).
-				Transition(hostStateTransition).Children(func() {
+				Transition(uiMotionTransition(p, s.reduceMotion(c))).Children(func() {
 				ui.Icon(c, icon).FontSize(11).TextColor(fg)
 				ui.Text(c, label).FontSize(11).FontWeight(560).TextColor(fg).SingleLine()
 			})
 			if note != "" {
-				ui.Text(c.Key("ext-host-note-"+key), s.tr(note)).FontSize(10.5).TextColor(p.TextSubtle).MaxLines(2).Transition(hostStateTransition)
+				ui.Text(c.Key("ext-host-note-"+key), s.tr(note)).FontSize(10.5).TextColor(p.TextSubtle).MaxLines(2).Transition(uiMotionTransition(p, s.reduceMotion(c)))
 			}
 		})
 		if !imported && (state == domain.HostStateLive || note == "Switched off") {

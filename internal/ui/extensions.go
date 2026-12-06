@@ -1744,7 +1744,7 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 	// Follow host config live: what each CLI loads natively from $HOME reaches the
 	// isolated profiles of chat sessions, CLI tabs and DAG nodes alike.
 	ui.Row(c.Key("ext-host-live-row")).FillWidth().Padding(10, 14).Gap(12).Radius(11).AlignItems(ui.Center).
-		Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, settingsGlassCardBorder(p)).Transition(hostStateTransition).Children(func() {
+		Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, settingsGlassCardBorder(p)).Transition(uiMotionTransition(p, s.reduceMotion(c))).Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
 			ui.Text(c, s.tr("Follow host config live")).FontSize(13).FontWeight(580).TextColor(p.Text)
 			ui.Text(c, s.tr("Load the hooks, MCP servers and enabled Claude plugins each CLI loads natively at every launch (Live), without copying them. Switch single items off below, or Import a copy to manage it in Kephal; an item never loads twice. Pi hooks and non-Claude plugins: not supported live.")).
