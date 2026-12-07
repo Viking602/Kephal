@@ -10,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/MoeForge/moego/json"
-
 	"kephal/internal/store"
 	"kephal/internal/tern"
 )
@@ -206,13 +204,9 @@ func (e *dagEngine) Recover(ctx context.Context) {
 		if gerr != nil {
 			continue
 		}
-		var wf tern.ResolvedWorkflow
-		if err := json.Unmarshal([]byte(snap.Run.SnapshotJSON), &wf); err != nil {
+		wf, props, err := dagRunWorkflowAndProps(snap.Run)
+		if err != nil {
 			continue
-		}
-		props := map[string]string{}
-		if strings.TrimSpace(snap.Run.PropsJSON) != "" {
-			_ = json.Unmarshal([]byte(snap.Run.PropsJSON), &props)
 		}
 
 		switch tern.DAGRunExecState(snap.Run.State) {
@@ -325,7 +319,7 @@ func (e *dagEngine) recoverRunningDAG(ctx context.Context, snap store.DAGRunSnap
 			ns.UpdatedAt = now
 			updatedNodes = append(updatedNodes, ns)
 		}
-		_ = e.app.db.CommitDAGStep(ctx, store.DAGStepMutation{
+		_ = e.commitDAGStep(ctx, store.DAGStepMutation{
 			DAGRunID:       snap.Run.ID,
 			Run:            &runRec,
 			NodeStates:     updatedNodes,
@@ -383,7 +377,7 @@ func (e *dagEngine) recoverRunningDAG(ctx context.Context, snap store.DAGRunSnap
 			ns.UpdatedAt = now
 			failNodes = append(failNodes, ns)
 		}
-		_ = e.app.db.CommitDAGStep(ctx, store.DAGStepMutation{
+		_ = e.commitDAGStep(ctx, store.DAGStepMutation{
 			DAGRunID:       snap.Run.ID,
 			Run:            &runRec,
 			NodeStates:     failNodes,
@@ -393,7 +387,7 @@ func (e *dagEngine) recoverRunningDAG(ctx context.Context, snap store.DAGRunSnap
 		return
 	}
 
-	if err := e.app.db.CommitDAGStep(ctx, store.DAGStepMutation{
+	if err := e.commitDAGStep(ctx, store.DAGStepMutation{
 		DAGRunID:       snap.Run.ID,
 		NodeStates:     updatedNodes,
 		NewAttempts:    newAttempts,

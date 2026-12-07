@@ -467,7 +467,7 @@ func (e *dagEngine) StartRun(ctx context.Context, spec dagRunStartSpec) (store.D
 	}
 
 	ctrl := e.newController(runRec, spec.Workflow, props, spec.Depth)
-	ctrl.writeRunJSON(runRec, nil)
+	writeDAGRunJSON(runRec)
 	writeDAGCallerFile(runDir, spec.Caller)
 
 	e.mu.Lock()
@@ -597,7 +597,7 @@ func (e *dagEngine) CancelRun(ctx context.Context, dagRunID, reason string) (sto
 	snap.Run.Error = formatDAGError("cancelled", reason)
 	snap.Run.UpdatedAt = now
 	snap.Run.EndedAt = &ended
-	if err := e.app.db.UpdateDAGRun(ctx, snap.Run); err != nil {
+	if err := e.updateDAGRun(ctx, snap.Run); err != nil {
 		return store.DAGRunSnapshot{}, err
 	}
 	return e.app.db.GetDAGRun(ctx, dagRunID)
@@ -689,13 +689,9 @@ func (e *dagEngine) ResumeRun(ctx context.Context, dagRunID string, opts DAGResu
 		return snap, nil
 	}
 
-	var wf tern.ResolvedWorkflow
-	if err := json.Unmarshal([]byte(snap.Run.SnapshotJSON), &wf); err != nil {
+	wf, props, err := dagRunWorkflowAndProps(snap.Run)
+	if err != nil {
 		return store.DAGRunSnapshot{}, err
-	}
-	props := map[string]string{}
-	if strings.TrimSpace(snap.Run.PropsJSON) != "" {
-		_ = json.Unmarshal([]byte(snap.Run.PropsJSON), &props)
 	}
 
 	if st == tern.RunInterrupted && !opts.RetryInterrupted {
@@ -770,7 +766,7 @@ func (e *dagEngine) ResumeRun(ctx context.Context, dagRunID string, opts DAGResu
 		runRec.Error = ""
 		runRec.EndedAt = nil
 		runRec.UpdatedAt = now
-		if err := e.app.db.CommitDAGStep(ctx, store.DAGStepMutation{
+		if err := e.commitDAGStep(ctx, store.DAGStepMutation{
 			DAGRunID:       dagRunID,
 			Run:            &runRec,
 			NodeStates:     updatedNodes,
@@ -1084,12 +1080,7 @@ func (c *dagRunController) applyAndDispatch(ev tern.SchedEvent, finishes []store
 		runSummary = summarizeDAGCompletion(c.wf, snap, nextState, meta)
 	}
 	mut := dagStepMutationFromAdvance(snap, c.wf, nextState, effects, finishes, meta, runSummary, nowUnix)
-	if nextState.State.IsTerminal() && mut.Run != nil {
-		// Flush terminal run.json before CommitDAGStep wakes waiting callers so
-		// blackboard details are guaranteed up-to-date when dag.run.wait returns.
-		c.writeRunJSON(*mut.Run, nil)
-	}
-	if err := c.engine.app.db.CommitDAGStep(c.engine.ctx, mut); err != nil {
+	if err := c.engine.commitDAGStep(c.engine.ctx, mut); err != nil {
 		slog.Error("dag engine commit step failed", "run_id", c.runID, "error", err)
 		return true
 	}
@@ -1308,16 +1299,46 @@ func updateNodeSummaryRecord(snap store.DAGRunSnapshot, nodeID, summary string, 
 	return nil
 }
 
-func (c *dagRunController) writeRunJSON(run store.DAGRunRecord, warnings []string) {
+// dagRunWorkflowAndProps decodes the workflow snapshot and run props stored on
+// a run record.
+func dagRunWorkflowAndProps(run store.DAGRunRecord) (tern.ResolvedWorkflow, map[string]string, error) {
+	var wf tern.ResolvedWorkflow
+	if err := json.Unmarshal([]byte(run.SnapshotJSON), &wf); err != nil {
+		return wf, nil, err
+	}
+	props := map[string]string{}
+	if strings.TrimSpace(run.PropsJSON) != "" {
+		_ = json.Unmarshal([]byte(run.PropsJSON), &props)
+	}
+	return wf, props, nil
+}
+
+// commitDAGStep commits a run step and, when it carries the run record,
+// mirrors it to <run_dir>/run.json first, so the file always matches
+// `kephal flow status` by the time waiting callers wake up.
+func (e *dagEngine) commitDAGStep(ctx context.Context, mut store.DAGStepMutation) error {
+	if mut.Run != nil {
+		writeDAGRunJSON(*mut.Run)
+	}
+	return e.app.db.CommitDAGStep(ctx, mut)
+}
+
+// updateDAGRun is commitDAGStep for a run-record-only change.
+func (e *dagEngine) updateDAGRun(ctx context.Context, run store.DAGRunRecord) error {
+	writeDAGRunJSON(run)
+	return e.app.db.UpdateDAGRun(ctx, run)
+}
+
+func writeDAGRunJSON(run store.DAGRunRecord) {
 	if strings.TrimSpace(run.RunDir) == "" {
 		return
 	}
+	wf, props, _ := dagRunWorkflowAndProps(run)
 	isolation := "standard"
-	if c.wf.HasDegradedIsolation() {
+	var warnings []string
+	if wf.HasDegradedIsolation() {
 		isolation = "degraded"
-		if len(warnings) == 0 {
-			warnings = []string{"container/deny isolation degraded: executed on host"}
-		}
+		warnings = []string{"container/deny isolation degraded: executed on host"}
 	}
 	var ports []string
 	if strings.TrimSpace(run.TerminalPortsJSON) != "" {
@@ -1333,7 +1354,7 @@ func (c *dagRunController) writeRunJSON(run store.DAGRunRecord, warnings []strin
 		WorkflowID:    run.WorkflowID,
 		WorkflowName:  run.WorkflowName,
 		Goal:          run.Goal,
-		Props:         c.props,
+		Props:         props,
 		Cwd:           run.Cwd,
 		State:         run.State,
 		TerminalPorts: ports,
@@ -1345,7 +1366,7 @@ func (c *dagRunController) writeRunJSON(run store.DAGRunRecord, warnings []strin
 		UpdatedAt:     run.UpdatedAt,
 		EndedAt:       run.EndedAt,
 		DurationMs:    durMs,
-		Snapshot:      c.wf,
+		Snapshot:      wf,
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
