@@ -3520,7 +3520,6 @@ type atelierSidebarGroupEntry struct {
 }
 
 type atelierSidebarData struct {
-	projects       []domain.Project
 	activeThreads  []domain.Thread
 	liveThreads    []domain.Thread
 	groups         []atelierSidebarGroupEntry
@@ -3785,7 +3784,6 @@ func (s *desktop) atelierExpandedSidebar(canDockExpandedFn func() bool) {
 					query := queryFn()
 					filterActiveOnly := rx.filterActiveOnly.Get()
 
-					projects := s.sortedVisibleProjects()
 					var activeThreads []domain.Thread
 					if len(s.snapshot.Projects) > 0 {
 						activeThreads, _ = s.splitInboxThreads(query)
@@ -3850,7 +3848,6 @@ func (s *desktop) atelierExpandedSidebar(canDockExpandedFn func() bool) {
 					}
 					dataSeq++
 					return atelierSidebarData{
-						projects:       projects,
 						activeThreads:  activeThreads,
 						liveThreads:    liveThreads,
 						groups:         groups,
@@ -3882,57 +3879,7 @@ func (s *desktop) atelierExpandedSidebar(canDockExpandedFn func() bool) {
 					style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Padding(0, 4, 0, 0),
 				).ScrollbarInsets(style.Pad(4, 0, 6, 0)).Children(func() {
 					// Breathable borderless scope & live-filter strip (scrolls smoothly with sessions).
-					ui.Show(func() bool { return len(sidebarDataMemo.Get().projects) > 0 }, func() {
-						ui.Row().Key("sidebar-proj-scope-row").Style(
-							style.Width(style.Fill), style.Padding(8, 12, 2, 10), style.Gap(6),
-							style.Align(style.Center), style.NoShrink(true),
-						).Children(func() {
-							ui.Box().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
-								s.sidebarProjectFilterPopover(true)
-							})
-							var addBtn ui.Element
-							var addFocus *modalTriggerFocus
-							addBtn = ui.ButtonBase().Key("add-project").Label(s.trSig("Add project")).
-								Disabled(func() bool { return !rx.connected.Get() }).
-								Style(
-									style.Width(28), style.Height(28), style.Radius(7.5),
-									style.Align(style.Center), style.Justify(style.Center),
-									style.BorderWidth(1), style.BorderColor(style.Transparent),
-									style.NoShrink(true),
-									style.Dynamic(func() style.Attr {
-										p := s.pal()
-										if !rx.connected.Get() {
-											return style.Of(
-												style.Opacity(0.45),
-												style.Cursor(style.CursorNotAllowed),
-												style.Background(style.Transparent),
-												style.TextColor(p.IconMuted),
-												p.TransitionAttr,
-											)
-										}
-										return style.Of(
-											style.Cursor(style.CursorPointer),
-											style.Background(style.Transparent),
-											style.TextColor(p.IconMuted),
-											style.Hover(style.Background(p.SidebarRowHover), style.TextColor(p.Text)),
-											p.TransitionAttr,
-										)
-									}),
-								)
-							addBtn.Children(func() {
-								ui.Icon(kubai.FolderPlus()).Style(style.FontSize(15))
-							}).OnClick(func() {
-								addFocus.Arm(addBtn.FocusVisible())
-								s.pickProject()
-							})
-							addFocus = syncModalTriggerFocus(
-								addBtn,
-								rx.pickerOpen.Get,
-								func() bool { return rx.settings.Get() || rx.paletteOpen.Get() },
-							)
-							overlay.Tooltip(addBtn, s.trSig("Add project"), overlay.TooltipProps{})
-						})
-					})
+					s.sidebarProjectScopeRow()
 
 					ui.Row().Key("sidebar-running-filter").Style(
 						style.Width(style.Fill), style.Padding(4, 12, 6, 14), style.Gap(6),

@@ -85,6 +85,7 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	rx.workbenchMode.Set("")
 	s.workbench.cliMode = false
 	rx.cliMode.Set(false)
+	s.prefs.CLIMode = false
 	if wbChanged {
 		s.bumpWorkbench()
 	}
@@ -114,6 +115,7 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 				s.triggerContentReveal(-1)
 			}
 		}
+		s.persistLayout()
 		return
 	}
 	view := s.session(t.ID)
@@ -138,10 +140,12 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	}
 	s.setProject(t.ProjectID)
 	s.prefs.Thread = t.ID
+	s.prefs.Project = t.ProjectID
 	s.sidePanelThreadID = t.ID
 	s.restoreSessionBrowser(t.ID)
 	s.target.Store(t.ID)
 	s.setNotice("")
+	s.persistLayout()
 	s.wake()
 	s.refreshPanel()
 }

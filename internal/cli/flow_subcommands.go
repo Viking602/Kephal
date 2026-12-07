@@ -377,6 +377,7 @@ func runFlowResolve(ctx context.Context, client ipc.Client, ioCfg flowIO, args [
 func runFlowResume(ctx context.Context, client ipc.Client, ioCfg flowIO, args []string) error {
 	var (
 		retryInterrupted bool
+		retryFailed      bool
 		wait             bool
 		asJSON           bool
 		humanTimeout     string
@@ -392,6 +393,8 @@ func runFlowResume(ctx context.Context, client ipc.Client, ioCfg flowIO, args []
 		switch {
 		case a == "--retry-interrupted":
 			retryInterrupted = true
+		case a == "--retry-failed":
+			retryFailed = true
 		case a == "--wait" || a == "-wait":
 			wait = true
 		case a == "--json":
@@ -419,7 +422,7 @@ func runFlowResume(ctx context.Context, client ipc.Client, ioCfg flowIO, args []
 		}
 	}
 	if len(positionals) != 1 {
-		return &ExitError{Code: ExitCodeError, Err: errors.New("usage: kephal flow resume <run_id> [--retry-interrupted] [--wait]")}
+		return &ExitError{Code: ExitCodeError, Err: errors.New("usage: kephal flow resume <run_id> [--retry-interrupted] [--retry-failed] [--wait]")}
 	}
 	runID := strings.TrimSpace(positionals[0])
 	var timeouts flowWaitTimeouts
@@ -434,10 +437,21 @@ func runFlowResume(ctx context.Context, client ipc.Client, ioCfg flowIO, args []
 		return &ExitError{Code: ExitCodeError, Err: err}
 	}
 
+	// A resume from an agent pane (or a DAG node) re-attaches the run to that
+	// session, using the same caller rules as `flow run`.
+	caller := flowCallerFromEnv(ioCfg)
 	var snap app.DAGRunSnapshotResult
 	if err := client.Call(ctx, "dag.run.resume", "", app.DAGRunResumeParams{
 		RunID:            runID,
 		RetryInterrupted: retryInterrupted,
+		RetryFailed:      retryFailed,
+		CallerPaneID:     caller.paneID,
+		CallerThreadID:   caller.threadID,
+		CallerAgent:      caller.agent,
+		CallerModel:      caller.model,
+		CallerEffort:     caller.effort,
+		ParentRunID:      caller.parentRunID,
+		ParentNodeID:     caller.parentNodeID,
 	}, &snap); err != nil {
 		return &ExitError{Code: ExitCodeError, Err: err}
 	}

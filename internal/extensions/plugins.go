@@ -1,6 +1,7 @@
 package extensions
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -53,6 +54,7 @@ type pluginManifestRaw struct {
 	Agents       json.RawMessage `json:"agents"`
 	LSPServers   json.RawMessage `json:"lspServers"`
 	OutputStyles json.RawMessage `json:"outputStyles"`
+	MCPServers   json.RawMessage `json:"mcpServers"` // Claude plugins may declare MCP servers inline (object) or as a path (string).
 }
 
 // InspectPluginPath inspects either a plugin directory (Claude, Codex, AGY, Pi, moejs, or generic)
@@ -149,11 +151,20 @@ func InspectPluginDir(dir string, origin domain.ExtensionOrigin) (UnpackedPlugin
 		}
 	}
 
-	// Unpack MCP configs under <root>/.mcp.json, mcp.json, mcp_config.json
+	// Unpack MCP configs under <root>/.mcp.json, mcp.json, mcp_config.json, plus
+	// servers a Claude manifest declares inline ("mcpServers": {...}).
 	var rawMCPs []domain.MCPServerConfig
 	seenMCP := make(map[string]struct{})
-	for _, fname := range []string{".mcp.json", "mcp.json", "mcp_config.json"} {
-		for _, srv := range parseJSONMCPFile(filepath.Join(root, fname), origin) {
+	var manifestMCPs []domain.MCPServerConfig
+	if trimmed := bytes.TrimSpace(manifest.MCPServers); len(trimmed) > 0 && trimmed[0] == '{' {
+		manifestMCPs, _ = ParseMCPJSONSnippet([]byte(`{"mcpServers":`+string(trimmed)+`}`), origin, filepath.Join(root, ".claude-plugin", "plugin.json"))
+	}
+	for _, fname := range []string{".mcp.json", "mcp.json", "mcp_config.json", ""} {
+		list := manifestMCPs
+		if fname != "" {
+			list = parseJSONMCPFile(filepath.Join(root, fname), origin)
+		}
+		for _, srv := range list {
 			low := strings.ToLower(strings.TrimSpace(srv.ID))
 			if low == "" || isReservedMCPID(low) {
 				continue
@@ -606,29 +617,15 @@ func ScanHostPlugins(home string, visible []UnpackedPlugin) []domain.HostPluginC
 		addCandidateWithSource(dir, origin, "")
 	}
 
-	// 1. Claude Code installed_plugins.json
-	if raw, err := os.ReadFile(filepath.Join(h, ".claude", "plugins", "installed_plugins.json")); err == nil {
-		var reg struct {
-			Plugins map[string][]struct {
-				InstallPath string `json:"installPath"`
-			} `json:"plugins"`
-		}
-		if json.Unmarshal(raw, &reg) == nil {
-			keys := make([]string, 0, len(reg.Plugins))
-			for k := range reg.Plugins {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				entries := reg.Plugins[k]
-				for i := len(entries) - 1; i >= 0; i-- {
-					if p := strings.TrimSpace(entries[i].InstallPath); p != "" {
-						addCandidate(p, domain.OriginHostClaude)
-						break
-					}
-				}
-			}
-		}
+	// 1. Claude Code installed_plugins.json (newest install path per plugin)
+	installed := claudeInstalledPlugins(h)
+	names := make([]string, 0, len(installed))
+	for name := range installed {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		addCandidate(installed[name], domain.OriginHostClaude)
 	}
 
 	// 2. Codex ~/.codex/plugins (direct dirs + cache/*/*/* latest version)

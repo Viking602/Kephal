@@ -1266,6 +1266,25 @@ func (s *desktop) header(fullWidth bool) {
 					})
 				})
 
+				ui.Show(func() bool { return winSize.Get().Width >= 900 }, func() {
+					type sandboxBadge struct{ label, tooltip string }
+					ui.DynamicOn(func() sandboxBadge {
+						_ = rx.settingsRev.Get()
+						_ = rx.sandboxRev.Get()
+						_ = rx.language.Get()
+						t, ok := s.currentReactive()
+						if !ok {
+							return sandboxBadge{}
+						}
+						dir := firstNonEmptyUI(t.Worktree, s.projectForReactive(t.ProjectID).Path)
+						return sandboxBadge{s.activeSandboxBadge(dir), s.tr("Agents in this session run inside the OS sandbox")}
+					}, func(badge sandboxBadge) {
+						if badge.label != "" {
+							s.sandboxChip("hdr-sandbox-chip", badge.label, false, badge.tooltip)
+						}
+					})
+				})
+
 				ui.Show(func() bool {
 					t, ok := s.currentReactive()
 					return ok && t.TaskID != ""

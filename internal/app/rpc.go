@@ -159,6 +159,9 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 	if strings.HasPrefix(req.Method, "tern.") {
 		return a.ternRPC(ctx, req)
 	}
+	if strings.HasPrefix(req.Method, "sandbox.") {
+		return a.sandboxRPC(ctx, req)
+	}
 	if strings.HasPrefix(req.Method, "judge.") {
 		return a.judgeRPC(ctx, req)
 	}

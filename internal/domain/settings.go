@@ -46,7 +46,7 @@ func NormalizePermissionMode(mode PermissionMode) PermissionMode {
 		return ModeAuto
 	case string(ModeAutoAcceptEdits), "acceptedits", "accept-edits", "auto_edit":
 		return ModeAutoAcceptEdits
-	case string(ModeApprovalRequired), "default", "ask", "supervised":
+	case string(ModeApprovalRequired), "default", "ask", "supervised", "plan":
 		return ModeApprovalRequired
 	default:
 		return DefaultPermissionMode
@@ -57,7 +57,7 @@ func NormalizePermissionMode(mode PermissionMode) PermissionMode {
 func ValidPermissionMode(mode PermissionMode) bool {
 	switch strings.ToLower(strings.TrimSpace(string(mode))) {
 	case "",
-		string(ModeApprovalRequired), "default", "ask", "supervised",
+		string(ModeApprovalRequired), "default", "ask", "supervised", "plan",
 		string(ModeAutoAcceptEdits), "acceptedits", "accept-edits", "auto_edit",
 		string(ModeAuto), "auto-review",
 		string(ModeFullAccess), "bypass", "bypasspermissions", "yolo":
@@ -593,6 +593,7 @@ type RuntimeSettings struct {
 	Relay               RelayConfig              `json:"relay,omitempty"`
 	CLITerminal         CLITerminalConfig        `json:"cli_terminal,omitempty"`
 	Storage             StorageConfig            `json:"storage,omitempty"`
+	Sandbox             SandboxConfig            `json:"sandbox,omitempty"`
 }
 
 // IsCodexPiBridgeEnabled reports whether Codex credentials and models should be bridged into Pi.
@@ -644,6 +645,7 @@ func (s RuntimeSettings) Clone() RuntimeSettings {
 		Relay:               NormalizeRelayConfig(s.Relay),
 		CLITerminal:         NormalizeCLITerminalConfig(s.CLITerminal),
 		Storage:             NormalizeStorageConfig(s.Storage),
+		Sandbox:             NormalizeSandboxConfig(s.Sandbox),
 	}
 	if len(s.ModelProviders) > 0 {
 		out.ModelProviders = make([]CustomModelProvider, 0, len(s.ModelProviders))

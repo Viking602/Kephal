@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
+
+	"kephal/internal/domain"
 )
 
 // NodeProperty defines a configurable form field exposed by a Node Plugin in the Template Editor.
@@ -34,12 +36,29 @@ type NodeSandbox struct {
 	Mounts     []NodeMount `json:"mounts,omitempty"`
 }
 
+// DegradesOnHost reports whether running on the host would weaken this sandbox
+// ("container" mode or any "deny" mount).
+func (s NodeSandbox) DegradesOnHost() bool {
+	if strings.EqualFold(strings.TrimSpace(s.Mode), "container") {
+		return true
+	}
+	for _, m := range s.Mounts {
+		if strings.EqualFold(strings.TrimSpace(m.Access), "deny") {
+			return true
+		}
+	}
+	return false
+}
+
 // NodeRunner defines how Kephal executes the Node Plugin (`agent`, `exec`, `jev`, `human`).
 type NodeRunner struct {
 	Kind          string   `json:"kind"`              // "agent", "exec", "jev", "human"
 	Runtime       string   `json:"runtime,omitempty"` // "claude", "codex", "agy", "mude-1.0", "openjev-9b", "shell"
 	Command       []string `json:"command,omitempty"` // e.g. ["sh", "entrypoint.sh"] or ["python3", "entrypoint.py"]
 	MinConfidence float64  `json:"min_confidence,omitempty"`
+	// Model / Effort are the default agent model and reasoning effort for agent runners.
+	Model  string             `json:"model,omitempty"`
+	Effort domain.EffortLevel `json:"effort,omitempty"`
 }
 
 // NodePlugin represents a declarative reusable node package (`nodes/<id>/node.json` + script/prompt).
@@ -56,8 +75,10 @@ type NodePlugin struct {
 	Runner      NodeRunner     `json:"runner"`
 	ScriptName  string         `json:"script_name,omitempty"`
 	ScriptBody  string         `json:"script_body,omitempty"`
-	PluginDir   string         `json:"-"`
-	Builtin     bool           `json:"builtin,omitempty"`
+	// Extra is default node identity metadata (e.g. {"agent_type": "..."}).
+	Extra     map[string]string `json:"extra,omitempty"`
+	PluginDir string            `json:"-"`
+	Builtin   bool              `json:"builtin,omitempty"`
 }
 
 func (m *Manager) nodesDir() string {
@@ -221,24 +242,18 @@ func builtinNodePlugins() []NodePlugin {
 	}
 }
 
-// ListNodePlugins returns built-in Node Plugins merged with human-authored plugins in `<dataDir>/nodes/*/node.json`.
-func (m *Manager) ListNodePlugins() []NodePlugin {
-	base := builtinNodePlugins()
-	byID := make(map[string]int, len(base))
-	for i, n := range base {
-		byID[n.ID] = i
-	}
-
+// ListSavedNodePlugins returns only human-authored node plugins stored on disk under `<dataDir>/nodes/*/node.json`.
+// On a fresh install with no custom plugins on disk, it returns an empty slice.
+func (m *Manager) ListSavedNodePlugins() []NodePlugin {
 	dir := m.nodesDir()
 	if dir == "" {
-		return base
+		return []NodePlugin{}
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return base
+		return []NodePlugin{}
 	}
-
-	var customs []NodePlugin
+	var saved []NodePlugin
 	for _, ent := range entries {
 		if !ent.IsDir() {
 			continue
@@ -258,6 +273,7 @@ func (m *Manager) ListNodePlugins() []NodePlugin {
 		}
 		np.ID = id
 		np.PluginDir = filepath.Join(dir, ent.Name())
+		np.Builtin = false
 		if np.ScriptName != "" && np.ScriptBody == "" {
 			if scriptPath, serr := safePackageScriptPath(np.PluginDir, np.ScriptName); serr == nil {
 				if sraw, rerr := os.ReadFile(scriptPath); rerr == nil {
@@ -265,7 +281,26 @@ func (m *Manager) ListNodePlugins() []NodePlugin {
 				}
 			}
 		}
-		if idx, exists := byID[id]; exists {
+		saved = append(saved, np)
+	}
+	sort.Slice(saved, func(i, j int) bool { return saved[i].Name < saved[j].Name })
+	if saved == nil {
+		return []NodePlugin{}
+	}
+	return saved
+}
+
+// ListNodePlugins returns built-in Node Plugins merged with human-authored plugins in `<dataDir>/nodes/*/node.json`.
+func (m *Manager) ListNodePlugins() []NodePlugin {
+	base := builtinNodePlugins()
+	byID := make(map[string]int, len(base))
+	for i, n := range base {
+		byID[n.ID] = i
+	}
+
+	var customs []NodePlugin
+	for _, np := range m.ListSavedNodePlugins() {
+		if idx, exists := byID[np.ID]; exists {
 			np.Builtin = true
 			base[idx] = np
 		} else {

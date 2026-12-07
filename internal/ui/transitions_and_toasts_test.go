@@ -817,7 +817,7 @@ func TestAllWorkbenchNotificationsUseUnifiedTopToast(t *testing.T) {
 	}
 
 	const boardError = "GitHub 同步失败：速率受限"
-	const judgeError = "Mu 路由判断失败"
+	const dagLaunchError = "DAG 编排启动失败"
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dir := t.TempDir()
@@ -830,8 +830,8 @@ func TestAllWorkbenchNotificationsUseUnifiedTopToast(t *testing.T) {
 			switch req.Method {
 			case "board.sync_github":
 				return app.BoardState{SyncError: boardError}, nil
-			case "judge.run_demo":
-				return nil, errors.New(judgeError)
+			case "board.launch_dag":
+				return nil, errors.New(dagLaunchError)
 			default:
 				return nil, domain.ErrInvalid
 			}
@@ -875,18 +875,22 @@ func TestAllWorkbenchNotificationsUseUnifiedTopToast(t *testing.T) {
 		t.Fatalf("expected repeated SyncError to be deduplicated, phase=%d", s.topToast.phase)
 	}
 
-	// 3. A failed DAG judge RPC also routes to the unified top toast.
-	c.Post(func() { s.setWorkbenchMode(workbenchDAG) })
+	// 3. A failed DAG launch RPC also routes to the unified top toast.
+	c.Post(func() {
+		s.workbench.dagTemplate = "feature"
+		s.wbRx().dagTemplate.Set("feature")
+		s.setWorkbenchMode(workbenchDAG)
+	})
 	tt.Frame()
 	settleTesterFrames(tt, 600*time.Millisecond)
 	runRPC(func() {
-		if err := tt.Click(s.trPair("Test Gate", "试跑门禁")); err != nil {
-			t.Fatalf("click Test Gate: %v", err)
+		if err := tt.Click(s.trPair("Run Flow", "启动编排")); err != nil {
+			t.Fatalf("click Run Flow: %v", err)
 		}
 	})
-	assertTopToast(t, "dag_judge_error", judgeError)
-	if s.workbench.judgeRunning {
-		t.Fatal("expected the judge action to stop running after the RPC failed")
+	assertTopToast(t, "dag_launch_error", dagLaunchError)
+	if s.workbench.dagLaunching {
+		t.Fatal("expected the DAG launch action to stop running after the RPC failed")
 	}
 
 	// 4. Workspace & Session Terminal & Browser issues route to top toast outside Settings.

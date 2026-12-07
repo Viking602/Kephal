@@ -292,8 +292,8 @@ func Advance(wf ResolvedWorkflow, st RunState, ev SchedEvent) (RunState, []Sched
 			}
 		}
 
-		// Rule 5: check unconnected ports vs forward-DAG leaf outputs.
-		isForwardLeaf := len(fwdOut[node.ID]) == 0
+		// Rule 5: a selected port with no outgoing edge is a terminal port on any
+		// node (leaf or not): that branch ends there and the port joins the result.
 		for _, p := range ports {
 			matchedAnyEdge := false
 			for _, e := range allOut[node.ID] {
@@ -302,14 +302,8 @@ func Advance(wf ResolvedWorkflow, st RunState, ev SchedEvent) (RunState, []Sched
 					break
 				}
 			}
-			if !matchedAnyEdge {
-				if isForwardLeaf {
-					if !slices.Contains(next.TerminalPorts, p) {
-						next.TerminalPorts = append(next.TerminalPorts, p)
-					}
-				} else {
-					return failRun("unconnected_port", fmt.Sprintf("non-leaf node %q selected unconnected output port %q", node.ID, p))
-				}
+			if !matchedAnyEdge && !slices.Contains(next.TerminalPorts, p) {
+				next.TerminalPorts = append(next.TerminalPorts, p)
 			}
 		}
 

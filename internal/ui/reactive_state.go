@@ -126,6 +126,11 @@ type desktopSignals struct {
 	collapsed              *ui.Set[string]
 	sidebarProjCollapsed   *ui.Set[string]
 	sidebarProjExpandedAll *ui.Set[string]
+	sidebarDAGGroups       *ui.Set[string]
+	sidebarCLIGlideActive  *ui.Signal[bool]
+	sidebarCLITabElements  map[string]ui.Element
+	desktopDAGTree         *ui.Memo[sidebarDAGTree]
+	lastSidebarDAGTree     sidebarDAGTree
 
 	// New-thread composer & model/effort/speed/permission popovers
 	newDraft             *ui.Signal[string]
@@ -192,6 +197,7 @@ type desktopSignals struct {
 	settingsEnvOpen              *ui.Signal[bool]
 	installMethodMenu            *ui.Signal[bool]
 	settingsRev                  *ui.Signal[uint64]
+	sandboxRev                   *ui.Signal[int]
 	probesRev                    *ui.Signal[uint64]
 	extRev                       *ui.Signal[uint64]
 	computerRev                  *ui.Signal[uint64]
@@ -287,6 +293,12 @@ func (s *desktop) rxInit() *desktopSignals {
 	for k, on := range s.sidebarProjExpandedAll {
 		if on {
 			projExpandedAll.Add(k)
+		}
+	}
+	dagGroups := ui.NewSet[string]()
+	for key, open := range s.workbench.dag.sidebarExpanded {
+		if open {
+			dagGroups.Add(key)
 		}
 	}
 	s.rx = &desktopSignals{
@@ -387,6 +399,9 @@ func (s *desktop) rxInit() *desktopSignals {
 		collapsed:              collapsed,
 		sidebarProjCollapsed:   projCollapsed,
 		sidebarProjExpandedAll: projExpandedAll,
+		sidebarDAGGroups:       dagGroups,
+		sidebarCLIGlideActive:  ui.NewSignal(false),
+		sidebarCLITabElements:  make(map[string]ui.Element),
 
 		newDraft:             ui.NewSignal(s.newDraft),
 		newSending:           ui.NewSignal(s.newSending),
@@ -450,6 +465,7 @@ func (s *desktop) rxInit() *desktopSignals {
 		settingsEnvOpen:              ui.NewSignal(s.settingsEnvOpen),
 		installMethodMenu:            ui.NewSignal(s.installMethodMenu),
 		settingsRev:                  ui.NewSignal[uint64](0),
+		sandboxRev:                   ui.NewSignal(0),
 		probesRev:                    ui.NewSignal[uint64](0),
 		extRev:                       ui.NewSignal[uint64](0),
 		computerRev:                  ui.NewSignal[uint64](0),
@@ -477,6 +493,7 @@ func (s *desktop) initViewReactive(c *ui.Context) {
 	rx.paletteMemo = ui.NewMemoFunc(func() palette {
 		return s.computePalette(c)
 	}, nil)
+	rx.desktopDAGTree = ui.NewMemoFunc(s.desktopSidebarDAGTreeReactive, func(a, b sidebarDAGTree) bool { return reflect.DeepEqual(a, b) })
 	rx.currentThread = ui.NewMemoFunc(func() currentThreadState {
 		sel := rx.selected.Get()
 		for _, t := range rx.threads.Get() {
@@ -975,7 +992,7 @@ func (s *desktop) bumpPanelReset() {
 	bumpU64(s.rxInit().panelResetRev)
 }
 
-func (s *desktop) bumpConfirm() { bumpU64(s.rxInit().confirmRev) }
+func (s *desktop) bumpConfirm()  { bumpU64(s.rxInit().confirmRev) }
 func (s *desktop) bumpTitleGen() { bumpU64(s.rxInit().titleGenRev) }
 
 // --- Fine-grained preference setters ---
@@ -1135,10 +1152,16 @@ func (s *desktop) bumpImageViewer()     { bumpU64(s.rxInit().imageViewerRev) }
 func (s *desktop) bumpHandoff()         { bumpU64(s.rxInit().handoffRev) }
 func (s *desktop) bumpPicker()          { bumpU64(s.rxInit().pickerRev) }
 
+func (s *desktop) bumpSandbox() {
+	rev := s.rxInit().sandboxRev
+	rev.Set(rev.Peek() + 1)
+}
+
 func (s *desktop) syncSnapshotSignals(prev, next domain.Snapshot) {
 	rx := s.rxInit()
 	if !slices.EqualFunc(prev.Projects, next.Projects, func(a, b domain.Project) bool {
-		return a.ID == b.ID && a.Name == b.Name && a.Path == b.Path && a.DefaultRuntime == b.DefaultRuntime &&
+		return a.ID == b.ID && a.Name == b.Name && a.Path == b.Path && a.GitRoot == b.GitRoot &&
+			a.Archived == b.Archived && a.Pinned == b.Pinned && a.DefaultRuntime == b.DefaultRuntime &&
 			a.DefaultModel == b.DefaultModel && a.DefaultEffort == b.DefaultEffort && a.Icon == b.Icon &&
 			a.WorkspaceMode == b.WorkspaceMode
 	}) {
@@ -1441,4 +1464,3 @@ func readString[S ui.StringValue](v S) string {
 		return ""
 	}
 }
-

@@ -84,16 +84,18 @@ func settingsTabNavOrder(tab int) int {
 		return 5
 	case 9: // CLI Terminal
 		return 6
-	case 6: // Extensions
+	case settingsTabSandbox: // Sandbox
 		return 7
-	case 7: // Automation
+	case 6: // Extensions
 		return 8
-	case 8: // Remote Access (Relay)
+	case 7: // Automation
 		return 9
-	case 4: // Usage & stats
+	case 8: // Remote Access (Relay)
 		return 10
-	default: // Storage (3)
+	case 4: // Usage & stats
 		return 11
+	default: // Storage (3)
+		return 12
 	}
 }
 
@@ -145,6 +147,8 @@ func (s *desktop) settingsTabTitle() string {
 		return s.modelProvidersTabTitle()
 	case 11:
 		return s.tr("Archived sessions")
+	case settingsTabSandbox:
+		return s.tr("Sandbox")
 	default:
 		return s.tr("Data & Storage")
 	}
@@ -165,6 +169,8 @@ func (s *desktop) selectSettingsTab(idx int) {
 		s.loadRelayStatus()
 	case 9:
 		s.loadCLITerminalConfig(false)
+	case settingsTabSandbox:
+		s.loadSandboxConfig(false)
 	}
 }
 
@@ -372,6 +378,7 @@ func (s *desktop) settingsView(narrow func() bool) {
 							{1, s.trSig("Agents")},
 							{10, func() string { _ = rx.language.Get(); return s.modelProvidersTabTitle() }},
 							{9, s.trPairSig("CLI Terminal", "CLI 终端")},
+							{settingsTabSandbox, s.trSig("Sandbox")},
 							{6, s.trSig("Extensions")},
 							{7, s.trSig("Automation")},
 							{8, s.trSig("Remote Access")},
@@ -382,7 +389,8 @@ func (s *desktop) settingsView(narrow func() bool) {
 							{3, s.trSig("Data & Storage")},
 						}
 
-						narrowTrack := ui.Row().Key("settings-narrow-tab-track").Style(
+						narrowTrack := ui.ScrollView().Key("settings-narrow-tab-track").Scrollbars(false).Style(
+							style.Direction(style.Horizontal), style.Overflow(style.ScrollX),
 							style.Width(style.Fill), style.Padding(0, 14), style.Gap(14),
 							style.Align(style.Center), style.NoShrink(true),
 							style.BorderWidth(0, 0, 1, 0),
@@ -803,6 +811,7 @@ func (s *desktop) settingsNavRail(navW func() float32) {
 					return s.modelProvidersNavBadge()
 				}},
 				{idx: 9, label: s.trPairSig("CLI Terminal", "CLI 终端"), icon: kubai.Terminal()},
+				{idx: settingsTabSandbox, label: s.trSig("Sandbox"), icon: kubai.ShieldCheck(), meta: s.sandboxNavBadge},
 				{idx: 6, label: s.trSig("Extensions"), icon: kubai.Blocks()},
 				{idx: 7, label: s.trSig("Automation"), icon: kubai.Monitor(), meta: func() string {
 					_ = rx.computerRev.Get()
@@ -1150,6 +1159,8 @@ func (s *desktop) settingsContent(narrow func() bool, paneW func() float32) {
 									})
 								case 11:
 									s.settingsArchivedPage(narrow)
+								case settingsTabSandbox:
+									s.settingsSandboxPage(narrow)
 								default:
 									s.settingsStoragePage()
 								}

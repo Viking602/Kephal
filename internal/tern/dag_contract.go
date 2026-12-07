@@ -130,23 +130,26 @@ func extractMarkdownSummary(body string) string {
 	return strings.TrimSpace(strings.Join(para, " "))
 }
 
-// WorkflowTerminalPorts computes the ordered union of Outputs declared by
-// forward-DAG leaf nodes (nodes without outgoing forward edges).
-func WorkflowTerminalPorts(wf DAGWorkflow) []string {
-	fwdOut := make(map[string]int, len(wf.Nodes))
-	for _, e := range wf.Edges {
-		if !e.BackEdge {
-			fwdOut[e.From]++
+// OutputPortConnected reports whether any edge (forward or back) leaves nodeID
+// through port. An edge without FromPort binds every port of its source node.
+func OutputPortConnected(edges []DAGEdge, nodeID, port string) bool {
+	for _, e := range edges {
+		if e.From == nodeID && edgeMatchesPorts(e, []string{port}) {
+			return true
 		}
 	}
+	return false
+}
+
+// WorkflowTerminalPorts computes the ordered union of terminal ports: declared
+// output ports, on any node, that no edge leaves from. A node that selects such
+// a port ends its branch there (rule 5), whether or not it has other out-edges.
+func WorkflowTerminalPorts(wf DAGWorkflow) []string {
 	var out []string
 	for _, n := range wf.Nodes {
-		if fwdOut[n.ID] != 0 {
-			continue
-		}
 		for _, p := range n.Outputs {
 			p = strings.TrimSpace(p)
-			if p != "" && !slices.Contains(out, p) {
+			if p != "" && !slices.Contains(out, p) && !OutputPortConnected(wf.Edges, n.ID, p) {
 				out = append(out, p)
 			}
 		}

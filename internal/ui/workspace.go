@@ -151,6 +151,7 @@ func (s *desktop) selectWorkspaceTab(t domain.Thread, v *browserView, tab worksp
 		s.bumpWorkbench()
 	}
 	s.setPage(tab.page)
+	s.syncWorkspacePrefs()
 	if tab.browserID != 0 {
 		s.selectBrowserTab(t.ID, v, tab.browserID)
 	}
@@ -178,7 +179,14 @@ func (s *desktop) ensureWorkspaceTabsInit() {
 	if _, ok := workspaceTabMetaFor(s.page); ok && !slices.Contains(s.wsOpenTabs, s.page) {
 		s.wsOpenTabs = append(s.wsOpenTabs, s.page)
 		s.bumpWorkbench()
+		s.syncWorkspacePrefs()
 	}
+}
+
+func (s *desktop) syncWorkspacePrefs() {
+	s.prefs.WorkspaceTabs = slices.Clone(s.wsOpenTabs)
+	s.prefs.WorkspacePage = s.page
+	s.persistLayout()
 }
 
 func (s *desktop) workspaceTabScroll() *ui.ScrollState {
@@ -193,12 +201,14 @@ func (s *desktop) toggleWorkspacePanel() {
 	if s.prefs.ShowWorkspace {
 		s.setShowWorkspace(false)
 		s.setWsExpanded(false)
+		s.syncWorkspacePrefs()
 		return
 	}
 	if len(s.wsOpenTabs) == 0 {
 		s.setPage(wsPageLauncher)
 	}
 	s.setShowWorkspace(true)
+	s.syncWorkspacePrefs()
 	s.refreshPanel()
 }
 
@@ -212,6 +222,7 @@ func (s *desktop) openWorkspacePage(page int) {
 			s.wsPrevPage = s.page
 		}
 		s.setPage(wsPageLauncher)
+		s.syncWorkspacePrefs()
 		return
 	}
 	if !slices.Contains(s.wsOpenTabs, page) {
@@ -220,6 +231,7 @@ func (s *desktop) openWorkspacePage(page int) {
 		s.workspaceTabScroll().ScrollTo(math.MaxFloat32, 0)
 	}
 	s.setPage(page)
+	s.syncWorkspacePrefs()
 	if page == wsPageTerminal {
 		if t, ok := s.current(); ok && t.ID != "" && s.connected && s.ctx != nil {
 			s.openTerminal(t.ID)
@@ -233,6 +245,7 @@ func (s *desktop) toggleWorkspaceLauncher() {
 	if s.page != wsPageLauncher {
 		s.wsPrevPage = s.page
 		s.setPage(wsPageLauncher)
+		s.syncWorkspacePrefs()
 		return
 	}
 	if len(s.wsOpenTabs) == 0 {
@@ -243,6 +256,7 @@ func (s *desktop) toggleWorkspaceLauncher() {
 		target = s.wsOpenTabs[0]
 	}
 	s.setPage(target)
+	s.syncWorkspacePrefs()
 	s.refreshPanel()
 }
 
@@ -262,13 +276,16 @@ func (s *desktop) removeWorkspaceTab(page int) {
 	s.wsOpenTabs = slices.Delete(s.wsOpenTabs, idx, idx+1)
 	s.bumpWorkbench()
 	if s.page != page {
+		s.syncWorkspacePrefs()
 		return
 	}
 	if len(s.wsOpenTabs) == 0 {
 		s.setPage(wsPageLauncher)
+		s.syncWorkspacePrefs()
 		return
 	}
 	s.setPage(s.wsOpenTabs[min(idx, len(s.wsOpenTabs)-1)])
+	s.syncWorkspacePrefs()
 	s.refreshPanel()
 }
 

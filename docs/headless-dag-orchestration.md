@@ -207,6 +207,9 @@ type DAGNode struct {
     Desc       string            `json:"desc,omitempty"`
     Prompt     string            `json:"prompt,omitempty"`
     PropValues map[string]string `json:"prop_values,omitempty"`
+    Model      string             `json:"model,omitempty"`  // agent runner 的模型（空 = 运行时默认），如 claude-opus-5-5、magpie/devin/swe-2-1、gemini-4-neon
+    Effort     domain.EffortLevel `json:"effort,omitempty"` // agent runner 的推理强度：low|medium|high|xhigh|max|ultra（空 = 运行时默认）
+    Extra      map[string]string  `json:"extra,omitempty"`  // 节点身份元数据，如 {"agent_type": "blackbox-test-writer"}
 }
 
 type DAGEdge struct {
@@ -222,6 +225,9 @@ type DAGEdge struct {
 **节点解析规则**（实例字段与插件字段重复时）：
 - 运行启动时，引擎按 `PluginID` 读取插件，生成“有效节点”并写入快照。运行期间不再读取插件目录，所以 `resume` 执行的内容与启动时一致。
 - 实例字段非空时覆盖插件默认值（`Runner`、`Outputs`、`Prompt`、`SandboxCfg`、`PropValues`）。
+- `Model` / `Effort` 同理：实例非空时覆盖插件 `runner.model` / `runner.effort`（`node.json` 中 `"runner": {"kind": "agent", "runtime": "pi", "model": "magpie/devin/swe-2-1", "effort": "medium"}`）。`Extra` 按键合并，实例键覆盖插件 `extra` 中的同名键。三者都写入运行快照中的有效节点。
+- 模型 / 强度的解析与普通会话、子代理选择模型时相同（`resolveSubagentModel` / `resolveSubagentEffort`：按目录匹配 ID、别名与显示名，强度不被模型支持时向下钳制）。节点线程以解析后的模型与强度启动，因此 `claude --model … --effort …`、`pi --model … --thinking …` 等参数与普通会话一致；`run_usage` 记录该运行的 `runtime` 与 `model`。
+- 保存校验：仅 agent 类 runner 可设置 `model` / `effort`；强度必须是合法枚举；若 Kephal 已缓存该运行时的模型目录，则模型必须能在目录中匹配、且强度必须被该模型支持，否则 `dag.workflow.save` 报 `invalid`。目录尚未缓存时不阻塞保存，运行时再解析。
 - `exec` 节点的命令：实例 `Prompt` 非空时作为 shell 命令；否则使用插件的 `runner.command`。工作目录是 `--cwd`，脚本路径解析为插件目录内的绝对路径。
 - 实例 `Runner` 与插件 `runner.kind` 的类别不一致时（例如实例是 `codex`，插件是 `exec`），保存校验报错。
 
@@ -265,8 +271,10 @@ type DAGEdge struct {
 3. 检查发生在 `w` 执行之前，所以不会多跑一轮无用的修复。例：`pr_merge` 中 `n4` 第 4 次选择 `retry` 时，`n6` 已执行 3 次，`n4` 改走 `human`。
 
 #### 规则 5：未连线端口（Unconnected Port）判定
-- **叶节点（`len(outEdges) == 0`）**：输出任意合法端口均算该分支成功到达终点（`done`），端口名并入运行结果的 `terminal_ports`。
-- **非叶节点（`len(outEdges) > 0`）**：若选中的某个 `port` 在图中**没有任何出边绑定**，说明发生了模板未接住的异常分支（例如测试跑出 `env_error` 但画布未连错误处理线）→ **立即将整次运行判为 `failed`**，并在摘要中明确指出未接住的节点与端口，绝不静默绿灯放过。
+- **终态端口（terminal port）= 任意节点上没有任何出边（正向边或回边）绑定的输出端口**，不论该节点是否还有其他已连线端口。例如分诊节点输出 `tasks / needs_human / no_defects`，只有 `tasks` 连线，则 `needs_human`、`no_defects` 都是终态端口。
+- 节点选中终态端口时，该分支在此结束（下游按互斥分支规则级联 skip），端口名并入运行结果的 `terminal_ports`；所有分支结束后运行完成。
+- `success_ports` 必须是终态端口的子集（保存校验）；运行结果中的终态端口全部属于 `success_ports` 时 `kephal flow run/wait` 以成功退出码返回，否则返回失败退出码。未声明 `success_ports` 时所有终态端口都算成功，因此有“异常出口”（如 `env_error`、`needs_human`）的工作流应显式声明 `success_ports`，以免未接线的异常端口被当成成功。
+- `FLOW.md` frontmatter 的 `terminal_ports` 与 `kephal flow inspect` 按同一规则生成。
 
 ### 4.3 内置模板可执行化修正
 
@@ -362,6 +370,13 @@ Daemon 启动时扫描 `dag_runs WHERE state IN ('running', 'waiting_human')`：
   - 若节点为只读（`readonly` / `blackboard`）或确定性脚本（`shell`），且本轮尚未重试过：自动将该未完成 attempt 记为 `interrupted`，并作为同一轮的重试重新置为 `ready`（不计入 `iterations`）；
   - 若节点为可写 Agent（`worktree` / `host`）：为防止半途文件改动造成未知副作用，将节点与 `dag_run` 标为 `interrupted`，保留现场，允许用户或主 Agent 执行 `kephal flow resume <run_id> --retry-interrupted` 显式续跑。
 
+**终态运行的续跑**：`completed`、`failed`、`cancelled` 是终态。`dag.run.resume` 对终态运行返回 `conflict` 错误（CLI `exit 1`），不再静默返回 `status: resumed`。唯一例外是 `failed` 运行加 `retry_failed=true`（CLI `--retry-failed`）：
+- 只重跑失败的节点。一个节点失败会让整个运行失败，并取消同时在跑的兄弟节点；这些停在 `running` / `ready` 的节点也一并重跑，它们未结束的 attempt 记为 `interrupted`。
+- 已 `done` 的节点不重跑，保留端口、摘要与产物，下游节点照常拿到 Upstream Context。
+- 记账与 `--retry-interrupted` 相同：`attempts + 1`，新增一条 `dag_node_attempts` 记录，作为同一轮的重试（不计入 `iterations`，`MaxLoops` 上限不受影响）；运行回到 `running`，清空 `error` 与 `ended_at`。
+- 这是用户显式发起的重试，不受“每轮自动重试最多 1 次”的限制；重跑后该轮的自动重试额度视为已用完。
+- 失败运行的 `resume_cmd` 输出为 `kephal flow resume <run_id> --retry-failed --wait`。
+
 ---
 
 ## 6. 节点执行引擎与沙箱隔离
@@ -371,9 +386,26 @@ Daemon 启动时扫描 `dag_runs WHERE state IN ('running', 'waiting_human')`：
 | Runner | 执行机制 | 出口端口确定方式 |
 |---|---|---|
 | `claude` / `codex` / `agy` / `pi` / `dim` | 创建归属该 `dag_run_id` 的隐藏临时 `Thread`（不在主侧边栏刷屏，可在 DAG 详情抽屉检视）与 `Run`，签发受限 MCP 令牌，调用 `adapter.Execute` | 优先取节点调用的内部 MCP 工具 `dag_node_result(ports, summary, artifacts)`；若退出未调且仅有唯一出口则自动兜底，多出口则补发 1 轮极短追问，仍无则判 `failed` |
-| `shell` / `exec` | 调用受控子进程 / `workspace.Verify`，注入 `KEPHAL_NODE_PROPS_JSON`、`KEPHAL_RUN_DIR`、`KEPHAL_ARTIFACTS_DIR` | 若 stdout 最后一行非空文本为合法 JSON 且含 `"port"`/`"ports"`（兼容现有 `nodes.go` 脚本约定）则采用；否则仅当出口数 `<= 2` 时按退出码映射：`exit 0` 选 `Outputs[0]`，非 0 选 `Outputs[1]`（只有 1 个出口则非 0 判 `failed`）。出口数 `> 2` 时必须输出 JSON。退出码 126/127、被信号终止、超时一律判 `failed`，不映射为业务端口 |
+| `shell` / `exec` | 调用受控子进程 / `workspace.Verify`，注入 `KEPHAL_NODE_PROPS_JSON` 与下方的节点身份变量 | 若 stdout 最后一行非空文本为合法 JSON 且含 `"port"`/`"ports"`（兼容现有 `nodes.go` 脚本约定）则采用；否则仅当出口数 `<= 2` 时按退出码映射：`exit 0` 选 `Outputs[0]`，非 0 选 `Outputs[1]`（只有 1 个出口则非 0 判 `failed`）。出口数 `> 2` 时必须输出 JSON。退出码 126/127、被信号终止、超时一律判 `failed`，不映射为业务端口 |
 | `mude-1.0` / `openjev-9b` | 组装上游结构化摘要作为 `judge.Request.State`，以 `Outputs` 构造 `choice` 问题调用 `a.judge` (`/v1/systemone`) | 取 `Answer.Choice`；若 `Confidence < MinConfidence` 且 `Outputs` 含 `"human"`，自动路由至 `"human"`；`judge` 服务不可用时同样路由至 `"human"`，没有 `human` 出口则判 `failed` |
 | `human` | 汇总上游所有摘要与产物清单，节点状态置为 `waiting_human`，触发第 7 节的三路通知与超时计时器 | 由人类通过 `kephal flow resolve` 或 GUI 审批按钮指定 `port` 与备注 |
+
+#### 节点进程身份环境变量（agent 与 shell 节点一致）
+
+每个节点进程（shell 命令，以及 claude / codex / pi / agy / dim 等 agent CLI 进程本身）都带有以下环境变量，CLI 派生的 hook 命令（如 Claude Code 的 `PreToolUse` hook）会继承它们，项目 hook 据此判断“哪个流程的哪个节点在操作”。普通（非 DAG）会话不设置这些变量。
+
+| 变量 | 含义 |
+|---|---|
+| `KEPHAL_DAG_RUN_ID` | 运行 ID，如 `dag-2754f955` |
+| `KEPHAL_DAG_FLOW_ID` | 工作流 ID，如 `ryn_blackbox_change` |
+| `KEPHAL_DAG_NODE_ID` | 节点 ID |
+| `KEPHAL_DAG_ATTEMPT` | 本节点的尝试序号（从 1 开始，重试递增） |
+| `KEPHAL_DAG_ITERATION` | 本节点在有界循环中的轮次（从 1 开始） |
+| `KEPHAL_DAG_EXTRA_JSON` | 节点 `extra` 的紧凑 JSON 对象，为空时是 `{}`；`extra.agent_type` 表示该节点的角色（语义同 Claude Code subagent 的 `agent_type`） |
+| `KEPHAL_RUN_DIR` / `KEPHAL_ARTIFACTS_DIR` | 运行黑板目录与产物目录 |
+| `KEPHAL_DAG_DEPTH` | 嵌套深度 |
+
+shell 节点另有 `KEPHAL_NODE_PROPS_JSON`。
 
 ### 6.2 上下文传递契约（节点间也不污染）
 
@@ -598,7 +630,7 @@ kephal node run <plugin|path> \
 kephal flow status [run_id] [-w]            # -w 在人工终端用长轮询渲染实时树状进度
 kephal flow wait <run_id> [--human-timeout 5m] [--wait-timeout 100s]
 kephal flow resolve <run_id> [node_id] --port <port> [--note "..."] [--wait]
-kephal flow resume <run_id> [--retry-interrupted] [--wait]
+kephal flow resume <run_id> [--retry-interrupted] [--retry-failed] [--wait]
 kephal flow cancel <run_id>
 kephal flow shim <flow> [--dir ./scripts]   # 生成可执行包装脚本
 kephal flow trust <flow|path>               # 信任项目级包（仅限交互式终端，见 3.1）
@@ -685,7 +717,7 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 - `dag.run.get` / `dag.run.list`：查询单次或最近运行快照
 - `dag.run.wait`：服务端长轮询等待运行到达终态或达到 `human_timeout_sec`（单次 chunk `<= 25s` 循环续等，复用 `events` 唤醒通道）
 - `dag.run.resolve`：提交人工门禁端口选择并恢复调度
-- `dag.run.resume`：恢复 `interrupted` 运行
+- `dag.run.resume`：恢复 `interrupted` 运行（`retry_interrupted`）；`retry_failed=true` 时只重跑 `failed` 运行中的失败节点，见 5.1。其他终态运行返回 `conflict`
 - `dag.run.cancel`：取消正在执行的节点 Run 并终止 DAG
 - **中继暴露面**：`isRemoteRPCAllowed`（`internal/app/relay.go`）目前只拦截 `shutdown` 与 `tool.*`，已配对设备已经可以远程启动 Agent 运行。因此 `dag.run.*` 与现有策略保持一致，全部开放：已配对设备可以远程启动工作流和审批人工门禁。新增拦截 `dag.trust.*`：项目级包的信任只能在本机确认。
 
@@ -736,7 +768,7 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 | 阶段 | 核心交付内容 | 涉及主要文件 | 验收标准（DoD） |
 |---|---|---|---|
 | **Phase 1**<br>Daemon 常驻 + 指纹握手 + 环境变量净化 | 1. `BuildFingerprint` 与空闲旧 Daemon 自动热替换<br>2. `EnsureDaemon` 独立后台拉起（`Setsid` + 日志轮转）<br>3. GUI 改为纯客户端（不再进程内托管 Daemon），浏览器引擎只走 sidecar<br>4. Daemon 轻量化：界面后台任务按 GUI 连接启停，空闲 10 分钟自动退出<br>5. 非 PTY 子进程剥离 `OSC7577_TOKEN` | `internal/buildinfo/`<br>`internal/cli/session.go`<br>`internal/cli/daemon.go`<br>`internal/runtime/`<br>`internal/ui/`<br>`internal/browser/manager.go` | • 不开 GUI 执行 CLI 自动拉起后台 daemon<br>• 关闭 GUI 后 Daemon 与运行继续<br>• 没有 GUI 时，Daemon 不拉起浏览器引擎，也不运行配额轮询<br>• 空闲 10 分钟后 Daemon 自动退出，下一次调用重新拉起<br>• 重新编译二进制后空闲 daemon 自动平滑重启为新版 |
-| **Phase 2**<br>`MD + JSON` 包加载器 + SQLite 存储层 | 1. `010_dag_runs.sql` 三张表与 Store CRUD<br>2. `.kephal/{flows,nodes}` 与全局目录解析、`FLOW.md`/`NODE.md` 生成与解析<br>3. 内置三模板闭环连线与 `BackEdge`/`Join`/`MaxLoops` 校验 | `internal/store/migrations/010_dag_runs.sql`<br>`internal/store/dag.go`<br>`internal/tern/dag.go`<br>`internal/tern/nodes.go` | • 单测覆盖正向汇合、不可达分支级联 skip、有界回环重置、超限拦截、未连线端口判败、未标注回边的成环图被拒绝<br>• Store 读写与崩溃恢复状态迁移单测通过 |
+| **Phase 2**<br>`MD + JSON` 包加载器 + SQLite 存储层 | 1. `010_dag_runs.sql` 三张表与 Store CRUD<br>2. `.kephal/{flows,nodes}` 与全局目录解析、`FLOW.md`/`NODE.md` 生成与解析<br>3. 内置三模板闭环连线与 `BackEdge`/`Join`/`MaxLoops` 校验 | `internal/store/migrations/010_dag_runs.sql`<br>`internal/store/dag.go`<br>`internal/tern/dag.go`<br>`internal/tern/nodes.go` | • 单测覆盖正向汇合、不可达分支级联 skip、有界回环重置、超限拦截、未连线端口作为终态端口、未标注回边的成环图被拒绝<br>• Store 读写与崩溃恢复状态迁移单测通过 |
 | **Phase 3**<br>DAG 执行引擎 + 节点内部 `dag_node_result` | 1. `internal/app/dag_engine.go` 调度协程与黑板目录落盘<br>2. 对接 `adapter.Execute`、`workspace.Verify`、`judge`、并行写入的改动归属与只读目录事后篡改拦截（违规改动先备份）<br>3. 内部 MCP 注入 `dag_node_result` | `internal/app/dag_engine.go`<br>`internal/app/dag_rpc.go`<br>`internal/app/tools.go`<br>`internal/tools/mcp.go` | • 三节点闭环（`claude 分析 -> shell 测试 <-> codex 修复`）在无 GUI 下完整跑通<br>• 故意篡改只读 `tests/` 能被自动还原并打回<br>• Daemon 模拟重启后能恢复未完运行<br>• `rw` 路径不相交的两个可写节点并行执行，改动归属正确 |
 | **Phase 4**<br>Agents as CLI + OSC 7501 带外通道 + 人工门禁 (A→B) | 1. `kephal flow` 与 `kephal node` 全套子命令与极简 stdout 格式<br>2. `/dev/tty` + `KEPHAL_PANE_ID` 双路 OSC 7501 发射器<br>3. `internal/platform/notify_*.go` XDG 系统通知 + `--human-timeout` 转 `exit 2` 交接<br>4. OSC 7577 宿主支持与 CLI 上报（见 8.4） | `internal/cli/flow.go`<br>`internal/cli/osc7501.go`<br>`internal/platform/notify_*.go`<br>`internal/app/terminal.go`<br>`internal/terminal/` | • 管道捕获 `kephal flow run` 的 stdout/stderr 零进度杂音，而终端标签实时显示节点进度与 `blocked` 徽章<br>• 启动后首行输出 `run_id`；杀掉 CLI 后运行继续，`flow wait` 可续等<br>• `human` 节点拉起桌面通知；设 `--human-timeout 2s` 验证返回 `exit 2`，随后 `resolve --wait` 无损续跑完成<br>• 在 Kephal 终端中运行支持 OSC 7577 的程序（如 `pi`），重启 Daemon 后该面板恢复原会话；`mac` 错误的报文被忽略 |
 | **Phase 5**<br>外部动态 MCP (`--external`) + GUI 画布运行态联动 | 1. `kephal mcp --external`：通用工具、MCP Tasks 扩展（受理回执 + 完成通知）与进度通知<br>2. GUI 画布订阅 `events` 实时渲染节点状态颜色与门禁一键放行卡片 | `internal/tools/mcp_external.go`<br>`internal/cli/cli.go`<br>`internal/tern/studio_page.go`<br>`internal/ui/` | • Claude Code 中 `flow_run` 立即返回任务回执，运行结束后主 Agent 收到结果<br>• Codex 中 `flow_run` 加 `flow_wait` 跑通同一个流程<br>• 重启 `kephal mcp --external` 后，同一个 `taskId` 仍可查询<br>• 中途打开 GUI 能实时看到画布节点跳动并点击放行人工门禁 |

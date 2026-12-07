@@ -42,6 +42,7 @@ type AgentTab struct {
 	HostID        string                  `json:"host_id,omitempty"`     // "builtin", "tern", "wt", "wezterm", "custom", ...
 	HostLabel     string                  `json:"host_label,omitempty"`  // Human-readable terminal host name
 	ShellLabel    string                  `json:"shell_label,omitempty"` // Human-readable shell label
+	Sandbox       string                  `json:"sandbox,omitempty"`     // OS sandbox backend jailing the agent ("" = host)
 	PID           int                     `json:"pid,omitempty"`
 	Cwd           string                  `json:"cwd"`
 	Program       string                  `json:"program"`
@@ -90,6 +91,7 @@ type SpawnParams struct {
 	Colors        terminal.DefaultColors `json:"-"` // built-in emulator only
 	Name          string                 `json:"name"`
 	AgentKind     string                 `json:"agent_kind"`
+	Model         string                 `json:"model,omitempty"`
 	Cwd           string                 `json:"cwd"`
 	InitialPrompt string                 `json:"initial_prompt,omitempty"`
 	TaskFile      string                 `json:"task_file,omitempty"`
@@ -764,7 +766,7 @@ func (m *Manager) Status(ctx context.Context) (Status, error) {
 
 	portalBase := m.PortalBlockURL("")
 	dagURL := m.DAGURL()
-	workflows := m.ListWorkflows()
+	workflows := m.ListSavedWorkflows()
 	m.mu.Lock()
 	webURL := m.webGPUURL
 	webDiag := m.webDiag

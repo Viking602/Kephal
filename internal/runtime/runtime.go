@@ -11,6 +11,7 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"kephal/internal/domain"
+	"kephal/internal/sandbox"
 )
 
 type Capability struct {
@@ -102,6 +103,9 @@ type Spec struct {
 	ModelProviders []domain.CustomModelProvider
 	ProxyBaseURL   string
 	ProxyToken     string
+	// Sandbox, when non-nil, wraps every agent process this spec launches in the
+	// selected OS-level sandbox (bwrap, podman, ...). Nil runs on the host.
+	Sandbox *sandbox.Policy
 }
 
 // RuntimeProfile holds materialized clean-startup isolation overrides (CLI args,
@@ -153,6 +157,20 @@ type ToolAccess struct {
 const (
 	ToolTokenEnv = "KEPHAL_WORKSPACE_TOKEN"
 	ThreadIDEnv  = "KEPHAL_THREAD_ID"
+)
+
+// DAG node identity exported to every DAG node process (shell and agent CLI)
+// and read back by the hook shim to build the hook payload's "extra" object.
+const (
+	DAGRunIDEnv     = "KEPHAL_DAG_RUN_ID"
+	DAGFlowIDEnv    = "KEPHAL_DAG_FLOW_ID"
+	DAGNodeIDEnv    = "KEPHAL_DAG_NODE_ID"
+	DAGAttemptEnv   = "KEPHAL_DAG_ATTEMPT"
+	DAGIterationEnv = "KEPHAL_DAG_ITERATION"
+	DAGExtraJSONEnv = "KEPHAL_DAG_EXTRA_JSON"
+	DAGDepthEnv     = "KEPHAL_DAG_DEPTH"
+	RunDirEnv       = "KEPHAL_RUN_DIR"
+	ArtifactsDirEnv = "KEPHAL_ARTIFACTS_DIR"
 )
 
 type Update struct {

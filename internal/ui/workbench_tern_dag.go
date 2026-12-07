@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -11,7 +12,6 @@ import (
 	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"kephal/internal/app"
@@ -286,7 +286,14 @@ func (s *desktop) refreshTernStatusForce(force bool) {
 		}
 		if out.LastSpawnedBlockID != "" && out.LastSpawnedBlockID != s.workbench.lastSeenSpawnBlk && !s.isBlockClosing(out.LastSpawnedBlockID) {
 			s.workbench.lastSeenSpawnBlk = out.LastSpawnedBlockID
-			s.workbench.activeBlockID = out.LastSpawnedBlockID
+			// On initial hydration, keep a persisted ActiveCLIBlockID if it is still present
+			// instead of clobbering it with LastSpawnedBlockID.
+			keepRestored := !s.workbench.initialCLIRecovered && s.workbench.activeBlockID != "" && slices.ContainsFunc(out.Tabs, func(tb app.TernTab) bool {
+				return tb.BlockID == s.workbench.activeBlockID
+			})
+			if !keepRestored {
+				s.workbench.activeBlockID = out.LastSpawnedBlockID
+			}
 		}
 		if len(out.Tabs) == 0 {
 			s.workbench.activeBlockID = ""
@@ -315,7 +322,14 @@ func (s *desktop) refreshTernStatusForce(force bool) {
 				}
 			}
 		}
-		s.wbRx().activeBlockID.Set(s.workbench.activeBlockID)
+		s.setActiveCLIBlockID(s.workbench.activeBlockID)
+		if !s.workbench.initialCLIRecovered {
+			s.workbench.initialCLIRecovered = true
+			if !s.workbench.cliMode && s.workbench.mode == workbenchSessions && len(s.snapshot.Threads) == 0 && s.selected == "" &&
+				slices.ContainsFunc(out.Tabs, func(tb app.TernTab) bool { return tb.Live }) {
+				s.setCLIMode(true)
+			}
+		}
 		s.bumpCLI()
 	})
 }
@@ -337,12 +351,18 @@ func (s *desktop) refreshActiveTernPreview() {
 	})
 }
 
+func (s *desktop) setActiveCLIBlockID(blockID string) {
+	s.workbench.activeBlockID = blockID
+	s.wbRx().activeBlockID.Set(blockID)
+	s.prefs.ActiveCLIBlockID = blockID
+	s.persistLayout()
+}
+
 func (s *desktop) selectTernTab(tb app.TernTab) {
 	wrx := s.wbRx()
 	s.workbench.composingCLI = false
-	s.workbench.activeBlockID = tb.BlockID
 	wrx.composingCLI.Set(false)
-	wrx.activeBlockID.Set(tb.BlockID)
+	s.setActiveCLIBlockID(tb.BlockID)
 	s.bumpCLI()
 	if strings.HasPrefix(tb.BlockID, "vpty-") {
 		s.ensureCLIBuiltinPTYAttached(tb.BlockID)
@@ -375,6 +395,13 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 			name = fmt.Sprintf("%s CLI", strings.ToUpper(agentKind))
 		}
 	}
+	// The launchpad carries an explicit project pick; quick spawns follow the sidebar scope.
+	projectID := s.activeBoardProjectID()
+	if !s.workbench.composingCLI {
+		if only := s.sidebarSingleFilterProjectID(); only != "" {
+			projectID = only
+		}
+	}
 	s.workbench.composingCLI = false
 	wrx.composingCLI.Set(false)
 	s.ensureCLICapsDefaults()
@@ -394,10 +421,11 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 			HostLabel:  tern.HostDisplayLabel(cfg.Host, s.isZH()),
 			ShellLabel: s.activeCLIShellLabel(),
 			Live:       true,
+			Cwd:        s.projectFor(projectID).Path,
 		}
 		s.workbench.ternStatus.Tabs = append(s.workbench.ternStatus.Tabs, tb)
-		s.workbench.activeBlockID = id
-		wrx.activeBlockID.Set(id)
+		s.prefs.CLIMode = true
+		s.setActiveCLIBlockID(id)
 		if prompt != "" {
 			s.workbench.activeCaptText = fmt.Sprintf("[%s] %s\n> %s", strings.ToUpper(agentKind), name, prompt)
 		}
@@ -406,7 +434,7 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 	}
 	var created app.TernTab
 	params := app.TernSpawnParams{
-		ProjectID:     s.activeBoardProjectID(),
+		ProjectID:     projectID,
 		Name:          name,
 		AgentKind:     agentKind,
 		InitialPrompt: prompt,
@@ -422,15 +450,43 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 			s.workbench.ternStatusGen++
 			s.workbench.composingCLI = false
 			s.workbench.lastSeenSpawnBlk = created.BlockID
-			s.workbench.activeBlockID = created.BlockID
 			wrx.composingCLI.Set(false)
-			wrx.activeBlockID.Set(created.BlockID)
+			s.prefs.CLIMode = true
+			s.setActiveCLIBlockID(created.BlockID)
 			if strings.HasPrefix(created.BlockID, "vpty-") {
 				s.ensureCLIBuiltinPTYAttached(created.BlockID)
 			}
 			s.bumpCLI()
 			s.refreshTernStatus()
 		}
+	})
+}
+
+func (s *desktop) reopenBuiltinCLITab(blockID string) {
+	if !strings.HasPrefix(blockID, "vpty-") || s.isBlockClosing(blockID) || s.writes == nil || !s.connected {
+		return
+	}
+	var updated app.TernTab
+	s.call("tern.reopen", app.TernReopenParams{
+		BlockID: blockID,
+		Colors:  s.prefs.TerminalAppearance.resolve(s.palPeek()).defaultColors(),
+	}, &updated, func(err error) {
+		if err != nil || s.isBlockClosing(blockID) {
+			return
+		}
+		s.workbench.ternStatusGen++
+		if updated.BlockID == blockID {
+			for i, tb := range s.workbench.ternStatus.Tabs {
+				if tb.BlockID == blockID {
+					s.workbench.ternStatus.Tabs[i] = updated
+					break
+				}
+			}
+		}
+		s.releaseCLIBuiltinPTY(blockID)
+		s.ensureCLIBuiltinPTYAttached(blockID)
+		s.bumpCLI()
+		s.refreshTernStatus()
 	})
 }
 
@@ -554,7 +610,6 @@ func (s *desktop) closeTernTab(blockID string) {
 	if blockID == "" || s.isBlockClosing(blockID) {
 		return
 	}
-	wrx := s.wbRx()
 	if s.workbench.closingBlocks == nil {
 		s.workbench.closingBlocks = make(map[string]struct{})
 	}
@@ -584,8 +639,8 @@ func (s *desktop) closeTernTab(blockID string) {
 			}
 			s.workbench.activeBlockID = kept[nextIdx].BlockID
 		}
-		wrx.activeBlockID.Set(s.workbench.activeBlockID)
 	}
+	s.setActiveCLIBlockID(s.workbench.activeBlockID)
 	s.bumpCLI()
 	if s.writes == nil {
 		delete(s.workbench.closingBlocks, blockID)
@@ -1063,6 +1118,17 @@ func (s *desktop) ternCLIStage(nativeReveal func() float32) {
 					)
 				})
 
+				if strings.HasPrefix(tabID, "vpty-") {
+					ui.Show(func() bool {
+						tab, ok := findTab()
+						return ok && !tab.Live
+					}, func() {
+						s.wbLiquidPillBtn("cli-hdr-reopen", s.trPairSig("Reopen / Resume", "重新打开 / 恢复会话"),
+							kubai.RotateCcw(), nil, true, false).
+							Style(mygostyle.Dynamic(func() mygostyle.Attr { return uiMotionTransition(s.pal(), s.reduceMotion()) })).
+							OnClick(func() { s.reopenBuiltinCLITab(tabID) })
+					})
+				}
 				hdrIconBtn("cli-hdr-new", s.trPairSig("New terminal", "新建终端"), "mod+n", func() *ui.SVG { return kubai.Plus() }, nil, false, s.openNewCLISession)
 				if strings.HasPrefix(tabID, "vpty-") || strings.HasPrefix(tabID, "ext-") {
 					hdrIconBtn("cli-hdr-ext-open", s.trPairSig("Open in external terminal", "在外部托管终端中打开"), "", func() *ui.SVG { return kubai.ExternalLink() }, nil, false, func() {
@@ -2773,13 +2839,8 @@ func (s *desktop) cliLaunchpadHostShellPills() {
 
 func (s *desktop) ensureDAGLoaded() {
 	s.ensureDAGStudioDefaults()
-	tpl := s.workbench.dagTemplate
-	if tpl == "" {
-		tpl = "pr_merge"
-		s.workbench.dagTemplate = tpl
-	}
 	if !s.workbench.dag.loaded && !s.workbench.dag.loading {
-		s.loadDAGStudioTemplate(tpl)
+		s.loadDAGStudioTemplate(s.workbench.dagTemplate)
 	}
 }
 
@@ -2788,9 +2849,17 @@ func (s *desktop) launchDAGWithLeadAgent() {
 		return
 	}
 	wrx := s.wbRx()
-	tpl := s.workbench.dagTemplate
+	tpl := strings.TrimSpace(s.workbench.dagTemplate)
 	if tpl == "" {
-		tpl = "pr_merge"
+		tpl = strings.TrimSpace(s.workbench.dag.workflow.ID)
+	}
+	if tpl == "" && len(s.workbench.dag.workflow.Nodes) == 0 {
+		if s.isZH() {
+			s.pushErrorToast("请先新建或选择一个 DAG 工作流")
+		} else {
+			s.pushErrorToast("Create or select a DAG workflow first")
+		}
+		return
 	}
 	rt := s.workbench.dagLeadAgent
 	if rt == "" {
@@ -2840,9 +2909,8 @@ func (s *desktop) launchDAGWithLeadAgent() {
 			s.workbench.boardState.Items = append([]app.BoardItem{res.Item}, s.workbench.boardState.Items...)
 			s.workbench.composingCLI = false
 			s.workbench.lastSeenSpawnBlk = res.Tab.BlockID
-			s.workbench.activeBlockID = res.Tab.BlockID
 			wrx.composingCLI.Set(false)
-			wrx.activeBlockID.Set(res.Tab.BlockID)
+			s.setActiveCLIBlockID(res.Tab.BlockID)
 			s.bumpBoard()
 			s.setWorkbenchMode(workbenchCLI)
 		}
@@ -2852,6 +2920,11 @@ func (s *desktop) launchDAGWithLeadAgent() {
 
 func dagTemplateDisplayLabel(key string, zh bool) string {
 	switch key {
+	case "":
+		if zh {
+			return "未选择工作流"
+		}
+		return "No Workflow"
 	case "bug_fix":
 		if zh {
 			return "Bug 复现与修复流"
@@ -2862,11 +2935,13 @@ func dagTemplateDisplayLabel(key string, zh bool) string {
 			return "新功能双轨契约流"
 		}
 		return "Dual-Track Feature"
-	default:
+	case "pr_merge":
 		if zh {
 			return "PR Merge 双盲验收流"
 		}
 		return "PR Merge Gate"
+	default:
+		return key
 	}
 }
 
@@ -2885,601 +2960,432 @@ func dagLeadShortName(key string) string {
 	}
 }
 
-// dagWorkflowStage renders the 100% native GPU-drawn DAG Workflow Orchestrator & Node Plugin Studio
-// with zero WebView dependencies and a single consolidated Atelier top bar.
-func (s *desktop) dagWorkflowStage(nativeReveal func() float32) {
+func (s *desktop) dagStageWidth() float32 {
+	if size := s.workbench.dagStageSize; size != nil {
+		if w := size.Get().Width; w > 0 {
+			return w
+		}
+	}
+	c := s.currentViewCtx()
+	if c == nil {
+		return 960
+	}
+	winW := c.Size().Get().Width
+	if winW <= 0 {
+		return 960
+	}
 	rx := s.rxInit()
+	maxSideW, canDock := atelierSidebarBudget(winW)
+	sideW := atelierRailWidth
+	if canDock && !rx.sidebarHidden.Get() {
+		sideW = min(clampSidebarWidth(rx.sidebarW.Get()), maxSideW)
+	}
+	return max(float32(360), winW-sideW-atelierBodyChromeWidth)
+}
+
+// dagWorkflowStage renders the native template and node editors.
+func (s *desktop) dagWorkflowStage(nativeReveal func() float32) {
+	c := ui.Current()
 	wrx := s.wbRx()
-	s.ensureDAGStudioDefaults()
-	if s.workbench.dagTemplate == "" {
-		s.workbench.dagTemplate = "pr_merge"
-	}
-	if s.workbench.dagLeadAgent == "" {
-		s.workbench.dagLeadAgent = "claude"
-	}
-	if !s.workbench.dag.loaded && !s.workbench.dag.loading {
-		ui.Current().Post(func() { s.ensureDAGLoaded() })
-	}
-
-	ui.Watch(wrx.dagTplMenuOpen.Get, func(cur, _ bool) { s.workbench.dagTplMenuOpen = cur })
-	ui.Watch(wrx.dagAgentMenuOpen.Get, func(cur, _ bool) { s.workbench.dagAgentMenuOpen = cur })
-
 	d := &s.workbench.dag
+	s.ensureDAGStudioDefaults()
+	if !d.loaded && !d.loading {
+		c.Post(s.ensureDAGLoaded)
+	}
+	ui.Watch(wrx.dagTplMenuOpen.Get, func(open, _ bool) { s.workbench.dagTplMenuOpen = open })
+	ui.Watch(wrx.dagAgentMenuOpen.Get, func(open, _ bool) { s.workbench.dagAgentMenuOpen = open })
+	ui.Watch(func() string {
+		_ = wrx.dagRev.Get()
+		return s.workbench.judgeErr
+	}, func(msg, _ string) {
+		if msg != "" {
+			s.workbench.judgeErr = ""
+			s.pushErrorToast(msg)
+		}
+	})
 
-	ui.Column().Key("wb-dag-workflow-stage").Style(
-		mygostyle.Width(mygostyle.Fill),
-		mygostyle.Height(mygostyle.Fill),
-		mygostyle.MinWidth(0),
-		mygostyle.MinHeight(0),
-	).Children(func() {
-		toolbar := ui.Row().Key("dag-single-topbar").Style(
-			mygostyle.Width(mygostyle.Fill),
-			mygostyle.MinWidth(0),
-			mygostyle.MinHeight(48),
-			mygostyle.Padding(8, 14),
-			mygostyle.Gap(8),
-			mygostyle.Align(mygostyle.Center),
-			mygostyle.Wrap(true),
-			mygostyle.NoShrink(true),
-			mygostyle.BorderWidth(0, 0, 1, 0),
-			mygostyle.Dynamic(func() mygostyle.Attr {
-				p := s.pal()
+	stage := ui.Column().Key("wb-dag-workflow-stage").Style(
+		mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill),
+		mygostyle.MinWidth(0), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip),
+	)
+	stageSize := stage.Size()
+	s.workbench.dagStageSize = stageSize
+	ui.OnCleanup(func() {
+		if s.workbench.dagStageSize == stageSize {
+			s.workbench.dagStageSize = nil
+		}
+	})
+
+	nodes := func() bool { return wrx.dagSubTab.Get() == 1 }
+	compact := func() bool { return s.dagStageWidth() < 940 }
+	sub := s.localRevealAnim("dag-subtab", func() string {
+		if nodes() {
+			return "nodes"
+		}
+		return "template"
+	}, wrx.dagSubTab.Get, uiMotionDur, func() bool {
+		return s.reduceMotionIn(c) || s.pal().InstantTransition
+	})
+	ui.Watch(sub.Progress.Settled, func(settled, _ bool) { d.subTabAnim.active = !settled })
+	d.lastSubTabThumbPos = float32(wrx.dagSubTab.Peek())
+
+	stage.Children(func() {
+		toolbar := ui.Column().Key("dag-single-topbar").Style(
+			mygostyle.Width(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.NoShrink(true),
+			mygostyle.Overflow(mygostyle.Clip), mygostyle.BorderWidth(0, 0, 1, 0),
+			s.palStyle(func(p palette) mygostyle.Attr {
 				return mygostyle.Of(mygostyle.Background(p.Toolbar), mygostyle.BorderColor(p.BorderSubtle))
 			}),
 		)
 		applyDirectionalRevealReactive(toolbar, nativeReveal, func() float32 { return -1 }, func() bool { return true }, 12)
 		toolbar.Children(func() {
-			s.workbenchBackButton("dag-exit-back")
-			ui.Box().Style(
-				mygostyle.Width(1),
-				mygostyle.Height(16),
-				mygostyle.NoShrink(true),
-				mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.BorderSubtle })),
-			)
-			ui.Box().Style(
-				mygostyle.Width(24),
-				mygostyle.Height(24),
-				mygostyle.Radius(7),
-				mygostyle.Align(mygostyle.Center),
-				mygostyle.Justify(mygostyle.Center),
-				mygostyle.NoShrink(true),
-				mygostyle.BorderWidth(1),
-				mygostyle.Dynamic(func() mygostyle.Attr {
-					p := s.pal()
-					return mygostyle.Of(
-						mygostyle.Background(p.AccentSurface),
-						mygostyle.BorderColor(p.Accent.Alpha(0.28)),
-					)
-				}),
+			ui.Row().Key("dag-topbar-primary-row").Style(
+				mygostyle.Width(mygostyle.Fill), mygostyle.Height(46), mygostyle.Padding(0, 12),
+				mygostyle.Gap(8), mygostyle.Align(mygostyle.Center), mygostyle.MinWidth(0),
 			).Children(func() {
-				ui.Icon(kubai.GitFork()).Style(
-					mygostyle.FontSize(13.5),
-					mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+				s.workbenchBackButton("dag-exit-back")
+				ui.Box().Style(mygostyle.Width(1), mygostyle.Height(16), mygostyle.NoShrink(true),
+					mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.BorderSubtle })))
+				s.renderDAGStudioSubTabSwitch()
+
+				mode := ui.Row().Key("dag-topbar-mode-zone").Style(
+					mygostyle.Grow(1), mygostyle.Basis(0), mygostyle.MinWidth(0), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center),
+					ui.LiveOpacity(func() float32 { return 0.35 + 0.65*sub.Progress.Get() }),
 				)
+				applyDirectionalRevealReactive(mode, sub.Progress.Get, sub.Dir.Get, func() bool { return true }, 14)
+				mode.Children(func() {
+					ui.Show(nodes, func() {
+						ui.Show(func() bool { return s.dagStageWidth() >= 720 }, func() {
+							ui.Text(s.trPairSig("Declarative Node Plugin Studio · nodes/<id>/node.json", "声明式节点插件工作台 · nodes/<id>/node.json")).
+								Style(mygostyle.FontSize(11.5), mygostyle.SingleLine(true), mygostyle.Ellipsis("…"), mygostyle.MinWidth(0),
+									mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })))
+						})
+					}, func() {
+						s.renderDAGWorkflowPicker(compact)
+						s.renderDAGRunsDropdown()
+						s.renderDAGUntrustedPill()
+						ui.Show(func() bool { return !compact() }, func() { s.renderDAGLaunchCapsule(false) })
+					})
+				})
 			})
-
-			// Liquid Glass Elastic Studio Mode Switch: [模板编辑器 | 节点编辑器]
-			s.renderDAGStudioSubTabSwitch()
-
-			ui.Show(func() bool { return wrx.dagSubTab.Get() == 1 }, func() {
-				ui.Text(s.trPairSig(
-					"Declarative Node Plugin Studio · nodes/<id>/node.json",
-					"声明式节点插件工作台 · 定义端口、沙盒规则、配置表单与脚本/Prompt",
-				)).Style(
-					mygostyle.FontSize(11.5),
-					mygostyle.SingleLine(true),
-					mygostyle.Ellipsis("…"),
-					mygostyle.Width(0),
-					mygostyle.Grow(1),
-					mygostyle.MinWidth(0),
-					mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
-				)
-				s.wbLiquidPillBtn("dag-node-to-tpl", s.trPairSig("Back to Canvas →", "去模板画布组装 →"), kubai.GitFork(), nil, true, false).
-					OnClick(func() {
-						s.workbench.dagSubTab = 0
-						wrx.dagSubTab.Set(0)
-						s.bumpDAG()
-					})
-			}, func() {
-				// 1. Workflow Template / Custom Workflow Dropdown Button
-				curTplLblFn := func() string {
-					_ = wrx.dagRev.Get()
-					_ = rx.language.Get()
-					if name := strings.TrimSpace(d.workflow.Name); name != "" {
-						return name
-					}
-					return dagTemplateDisplayLabel(wrx.dagTemplate.Get(), s.isZH())
-				}
-				tplHov := ui.NewSignal(false)
-				tplBtn := ui.ButtonBase().Key("dag-tpl-dropdown").Label(curTplLblFn).Style(
-					mygostyle.Height(28),
-					mygostyle.Padding(0, 9),
-					mygostyle.Gap(5),
-					mygostyle.Radius(radiusControl),
-					mygostyle.Align(mygostyle.Center),
-					mygostyle.NoShrink(true),
-					mygostyle.BorderWidth(1),
-					mygostyle.Cursor(mygostyle.CursorPointer),
-					mygostyle.Dynamic(func() mygostyle.Attr {
-						p := s.pal()
-						bg, bd := p.Surface, p.Border
-						if tplHov.Get() || wrx.dagTplMenuOpen.Get() {
-							bg, bd = p.SurfaceHover, p.Accent.Alpha(0.55)
-						}
-						return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd))
-					}),
-				)
-				tplBtn.OnHover(func(in bool) { tplHov.Set(in) })
-				tplBtn.Children(func() {
-					ui.Icon(kubai.Layers()).Style(
-						mygostyle.FontSize(12),
-						mygostyle.NoShrink(true),
-						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
-					)
-					ui.Text(curTplLblFn).Style(
-						mygostyle.FontSize(12),
-						mygostyle.FontWeight(590),
-						mygostyle.SingleLine(true),
-						mygostyle.Ellipsis("…"),
-						mygostyle.MaxWidth(176),
-						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
-					)
-					ui.Icon(kubai.ChevronDown()).Style(
-						mygostyle.FontSize(11.5),
-						mygostyle.NoShrink(true),
-						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
-					)
-				})
-				liquidPopover("dag-tpl-dropdown-pop", tplBtn, wrx.dagTplMenuOpen, overlay.Bottom, s.pal, s.themeWaveActive, func() {
-					ui.Column().Style(mygostyle.MinWidth(248), mygostyle.Gap(2)).Children(func() {
-						ui.Dynamic(func() {
-							_ = wrx.dagRev.Get()
-							_ = rx.language.Get()
-							zh := s.isZH()
-							curTpl := wrx.dagTemplate.Get()
-							wfList := d.workflows
-							if len(wfList) == 0 {
-								wfList = s.workbench.ternStatus.Workflows
-							}
-							if len(wfList) == 0 {
-								for _, key := range []string{"pr_merge", "bug_fix", "feature"} {
-									k := key
-									lbl := dagTemplateDisplayLabel(k, zh)
-									it := overlay.MenuItem{Key: k, Label: lbl, Icon: kubai.GitFork()}
-									if curTpl == k {
-										it.Icon = kubai.Check()
-									}
-									row := ui.ButtonBase().Key("dag-tpl-opt-" + k)
-									renderLiquidMenuItem(row, it, s.pal)
-									row.OnClick(func() {
-										s.workbench.dagTplMenuOpen = false
-										wrx.dagTplMenuOpen.Set(false)
-										s.loadDAGStudioTemplate(k)
-									})
-								}
-							} else {
-								for _, wf := range wfList {
-									w := wf
-									it := overlay.MenuItem{Key: w.ID, Label: w.Name, Icon: kubai.GitFork()}
-									if curTpl == w.ID {
-										it.Icon = kubai.Check()
-									}
-									row := ui.ButtonBase().Key("dag-tpl-opt-" + w.ID)
-									renderLiquidMenuItem(row, it, s.pal)
-									row.OnClick(func() {
-										s.workbench.dagTplMenuOpen = false
-										wrx.dagTplMenuOpen.Set(false)
-										s.loadDAGStudioTemplate(w.ID)
-									})
-								}
-							}
-							ui.Box().Style(
-								mygostyle.Width(mygostyle.Fill),
-								mygostyle.Height(1),
-								mygostyle.Margin(4, 6),
-								mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.BorderSubtle })),
-							)
-							newCustomLbl := "+ New Blank Workflow"
-							if zh {
-								newCustomLbl = "+ 新建空白自定义工作流"
-							}
-							newRow := ui.ButtonBase().Key("dag-tpl-new-custom")
-							renderLiquidMenuItem(newRow, overlay.MenuItem{Key: "new", Label: newCustomLbl, Icon: kubai.Plus()}, s.pal)
-							newRow.OnClick(func() {
-								s.workbench.dagTplMenuOpen = false
-								wrx.dagTplMenuOpen.Set(false)
-								s.createBlankDAGWorkflow()
-							})
-						})
-					})
-				})
-
-				// 1.5 Live / Recent DAG Runs Dropdown (T9.1) + Untrusted Packages Trigger (T9.3)
-				s.renderDAGRunsDropdown()
-				s.renderDAGUntrustedPill()
-
-				// 2. Lead Agent Dropdown Button
-				leadNameFn := func() string { return dagLeadShortName(wrx.dagLeadAgent.Get()) }
-				agHov := ui.NewSignal(false)
-				agBtn := ui.ButtonBase().Key("dag-agent-dropdown").Label(leadNameFn).Style(
-					mygostyle.Height(28),
-					mygostyle.Padding(0, 9),
-					mygostyle.Gap(5),
-					mygostyle.Radius(radiusControl),
-					mygostyle.Align(mygostyle.Center),
-					mygostyle.NoShrink(true),
-					mygostyle.BorderWidth(1),
-					mygostyle.Cursor(mygostyle.CursorPointer),
-					mygostyle.Dynamic(func() mygostyle.Attr {
-						p := s.pal()
-						bg, bd := p.Surface, p.Border
-						if agHov.Get() || wrx.dagAgentMenuOpen.Get() {
-							bg, bd = p.SurfaceHover, p.Accent.Alpha(0.55)
-						}
-						return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd))
-					}),
-				)
-				agBtn.OnHover(func(in bool) { agHov.Set(in) })
-				agBtn.Children(func() {
-					ui.Dynamic(func() {
-						runtimeLogo(cliLogoID(wrx.dagLeadAgent.Get()), 12.5)
-					})
-					ui.Text(leadNameFn).Style(
-						mygostyle.FontSize(12),
-						mygostyle.FontWeight(580),
-						mygostyle.SingleLine(true),
-						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
-					)
-					ui.Icon(kubai.ChevronDown()).Style(
-						mygostyle.FontSize(11.5),
-						mygostyle.NoShrink(true),
-						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
-					)
-				})
-				liquidPopover("dag-agent-dropdown-pop", agBtn, wrx.dagAgentMenuOpen, overlay.Bottom, s.pal, s.themeWaveActive, func() {
-					ui.Column().Style(mygostyle.MinWidth(196), mygostyle.Gap(2)).Children(func() {
-						ui.Dynamic(func() {
-							curLead := wrx.dagLeadAgent.Get()
-							for _, opt := range []struct{ key, name string }{
-								{"claude", "Claude Code"},
-								{"codex", "OpenAI Codex"},
-								{"agy", "Antigravity (AGY)"},
-								{"pi", "Pi"},
-								{"dim", "DimAgent"},
-							} {
-								o := opt
-								ic := kubai.Bot()
-								if curLead == o.key {
-									ic = kubai.Check()
-								}
-								row := ui.ButtonBase().Key("dag-agent-opt-" + o.key)
-								renderLiquidMenuItem(row, overlay.MenuItem{Key: o.key, Label: o.name, Icon: ic}, s.pal)
-								row.OnClick(func() {
-									s.workbench.dagLeadAgent = o.key
-									s.workbench.dagAgentMenuOpen = false
-									wrx.dagLeadAgent.Set(o.key)
-									wrx.dagAgentMenuOpen.Set(false)
-								})
-							}
-						})
-					})
-				})
-
-				// 3. Inline Workflow Goal Input
-				goalPH := s.trPairSig(
-					"Enter goal to run workflow (leave empty for template default)…",
-					"输入任务目标回车启动主管执行（留空使用模板默认目标）…",
-				)
-				inBox := ui.Row().Style(
-					mygostyle.Width(110),
-					mygostyle.Grow(1),
-					mygostyle.MinWidth(110),
-					mygostyle.Height(29),
-					mygostyle.Padding(0, 10),
-					mygostyle.Gap(6),
-					mygostyle.Align(mygostyle.Center),
-				)
-				styleGlassField(inBox, s.pal, nil)
-				inBox.Children(func() {
-					ui.Icon(kubai.Terminal()).Style(
-						mygostyle.FontSize(12),
-						mygostyle.NoShrink(true),
-						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
-					)
-					in := glassTextInput(s.pal, wrx.dagGoalDraft)
-					in.Placeholder(goalPH).OnChange(func() {
-						s.workbench.dagGoalDraft = wrx.dagGoalDraft.Peek()
-					}).OnSubmit(s.launchDAGWithLeadAgent)
-					in.Key("dag-goal-input").Label("DAG Workflow Goal").FocusRing(false).Style(
-						mygostyle.Grow(1),
-						mygostyle.MinWidth(0),
-						mygostyle.FontSize(12),
-						mygostyle.Dynamic(func() mygostyle.Attr {
-							p := s.pal()
-							return mygostyle.Of(mygostyle.PlaceholderColor(p.TextSubtle), mygostyle.TextColor(p.Text))
-						}),
-					)
-				})
-
-				// Keep the run actions together when the toolbar wraps.
-				ui.Row().Style(mygostyle.Gap(8), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
-					startingFn := func() bool {
-						_ = wrx.dagRev.Get()
-						return d.startingDAGRun
-					}
-					s.wbLiquidPillBtn("dag-run-headless-btn", s.trPairSig("Run DAG", "运行 DAG"), kubai.Play(), startingFn, true, false).
-						Disabled(func() bool { return !rx.connected.Get() || startingFn() }).
-						OnClick(s.startHeadlessDAGRun)
-
-					startLbl := s.trPairSig("Run Flow", "启动编排")
-					runDisFn := func() bool { return !rx.connected.Get() || wrx.dagLaunching.Get() }
-					runHov := ui.NewSignal(false)
-					runBtn := ui.ButtonBase().Key("dag-launch-lead-btn").Label(startLbl).Disabled(runDisFn).Style(
-						mygostyle.Height(28),
-						mygostyle.Padding(0, 11),
-						mygostyle.Gap(5),
-						mygostyle.Radius(8),
-						mygostyle.Align(mygostyle.Center),
-						mygostyle.NoShrink(true),
-						mygostyle.Dynamic(func() mygostyle.Attr {
-							p := s.pal()
-							if runDisFn() {
-								return mygostyle.Of(mygostyle.Opacity(0.48), mygostyle.Cursor(mygostyle.CursorNotAllowed), p.TransitionAttr)
-							}
-							return mygostyle.Of(mygostyle.Cursor(mygostyle.CursorPointer), p.TransitionAttr)
-						}),
-					)
-					runBtn.OnHover(func(in bool) { runHov.Set(in) })
-					ui.Effect(func() {
-						_ = runHov.Get()
-						_ = s.pal()
-						runBtn.Repaint()
-					})
-					runBtn.Draw(func(pt *ui.Painter, r ui.Rect) {
-						drawAtelierPrimaryCTA(pt, r, s.palPeek(), 8, runHov.Peek())
-					})
-					ctaFg := func() mygostyle.Color {
-						p := s.pal()
-						if p.Dark {
-							return p.Text
-						}
-						return mygostyle.Hex("#FFFFFF")
-					}
-					runBtn.Children(func() {
-						ui.Icon(kubai.Play()).Style(mygostyle.FontSize(12), mygostyle.TextColor(ctaFg), mygostyle.NoShrink(true))
-						ui.Text(startLbl).Style(mygostyle.FontSize(12), mygostyle.FontWeight(600), mygostyle.TextColor(ctaFg), mygostyle.SingleLine(true))
-					}).OnClick(s.launchDAGWithLeadAgent)
-
-					s.wbLiquidPillBtn("dag-run-judge", s.trPairSig("Test Gate", "试跑门禁"), kubai.Sparkles(), wrx.judgeRunning.Get, false, false).
-						Disabled(func() bool { return !rx.connected.Get() || wrx.judgeRunning.Get() }).
-						OnClick(func() {
-							if s.writes == nil {
-								return
-							}
-							s.workbench.judgeRunning = true
-							s.workbench.judgeErr = ""
-							wrx.judgeRunning.Set(true)
-							s.bumpDAG()
-							var out app.JudgeWorkflowResult
-							s.call("judge.run_demo", struct{}{}, &out, func(err error) {
-								s.workbench.judgeRunning = false
-								wrx.judgeRunning.Set(false)
-								if err != nil {
-									s.pushErrorToast(err.Error())
-									s.bumpDAG()
-									return
-								}
-								s.workbench.judgeResult = &out
-								s.bumpDAG()
-							})
-						})
-				})
+			ui.Show(func() bool { return !nodes() && compact() }, func() {
+				ui.Row().Key("dag-topbar-launch-row").Style(
+					mygostyle.Width(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.Padding(0, 12, 8, 12),
+				).Children(func() { s.renderDAGLaunchCapsule(true) })
 			})
 		})
 
-		ui.Dynamic(func() {
-			_ = wrx.dagRev.Get()
-			res := s.workbench.judgeResult
-			if res == nil {
-				return
-			}
-			ui.Column().Key("dag-judge-trace-banner").Style(
-				mygostyle.Width(mygostyle.Fill),
-				mygostyle.Padding(10, 16),
-				mygostyle.Gap(6),
-				mygostyle.NoShrink(true),
-				mygostyle.BorderWidth(0, 0, 1, 0),
-				mygostyle.Dynamic(func() mygostyle.Attr {
-					p := s.pal()
-					return mygostyle.Of(mygostyle.Background(p.SurfaceRaised), mygostyle.BorderColor(p.Border))
-				}),
-			).Children(func() {
-				ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
-					display.Tag(fmt.Sprintf("%s · %dms", res.Model, res.TotalMs), display.TagProps{Color: display.TagSuccess, Size: ltheme.Small})
-					ui.Textf("最终路由结论: %s", res.FinalOutcome).Style(
-						mygostyle.FontSize(12),
-						mygostyle.FontWeight(620),
-						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
-					)
-					ui.Spacer()
-					cls := ui.ButtonBase().Key("dag-judge-close").Label("Dismiss").Style(
-						mygostyle.Width(20),
-						mygostyle.Height(20),
-						mygostyle.Radius(5),
-						mygostyle.Align(mygostyle.Center),
-						mygostyle.Justify(mygostyle.Center),
-						mygostyle.Cursor(mygostyle.CursorPointer),
-					)
-					cls.Children(func() {
-						ui.Icon(kubai.X()).Style(
-							mygostyle.FontSize(11),
-							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
-						)
-					}).OnClick(func() {
-						s.workbench.judgeResult = nil
-						s.bumpDAG()
-					})
-				})
-				for _, st := range res.Steps {
-					step := st
-					ui.Row().Key("judge-step-"+step.StepID).Style(
-						mygostyle.Width(mygostyle.Fill),
-						mygostyle.Padding(5, 10),
-						mygostyle.Gap(10),
-						mygostyle.Radius(7),
-						mygostyle.Align(mygostyle.Center),
-						mygostyle.BorderWidth(1),
-						mygostyle.Dynamic(func() mygostyle.Attr {
-							p := s.pal()
-							return mygostyle.Of(mygostyle.Background(p.Surface), mygostyle.BorderColor(p.BorderSubtle))
-						}),
-					).Children(func() {
-						ui.Text(step.Title).Style(
-							mygostyle.FontSize(12),
-							mygostyle.FontWeight(600),
-							mygostyle.NoShrink(true),
-							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
-						)
-						ui.Text(step.Scenario).Style(
-							mygostyle.FontSize(11.5),
-							mygostyle.SingleLine(true),
-							mygostyle.Ellipsis("…"),
-							mygostyle.Grow(1),
-							mygostyle.MinWidth(0),
-							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
-						)
-						ui.Textf("→ %s · %dms", step.RouteReason, step.LatencyMs).Style(
-							mygostyle.FontSize(11),
-							mygostyle.FontWeight(600),
-							mygostyle.SingleLine(true),
-							mygostyle.NoShrink(true),
-							mygostyle.Dynamic(func() mygostyle.Attr {
-								p := s.pal()
-								return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.Accent))
-							}),
-						)
-					})
-				}
-			})
-		})
-
-		// ── 100% Native GPU Body (Zero WebView) ──
-		ui.Show(func() bool { return wrx.dagSubTab.Get() == 1 }, func() {
-			s.renderNativeDAGNodeStudio()
-		}, func() {
-			s.renderNativeDAGTemplateStudio()
+		body := ui.Column().Key("dag-subtab-body").Style(
+			mygostyle.Grow(1), mygostyle.Width(mygostyle.Fill),
+			mygostyle.MinWidth(0), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip),
+		)
+		applyDirectionalRevealReactive(body, sub.Progress.Get, sub.Dir.Get, func() bool { return true }, 20)
+		body.Children(func() {
+			ui.Show(nodes, s.renderNativeDAGNodeStudio, s.renderNativeDAGTemplateStudio)
 		})
 	})
 }
 
-func (s *desktop) renderDAGStudioSubTabSwitch() {
+func (s *desktop) renderDAGWorkflowPicker(compact func() bool) {
+	rx := s.rxInit()
 	wrx := s.wbRx()
-	tabs := []struct {
-		idx  int
-		key  string
-		en   string
-		zh   string
-		icon *ui.SVG
-	}{
-		{0, "tpl", "Template Editor", "模板编辑器", kubai.GitFork()},
-		{1, "nodes", "Node Editor", "节点编辑器", kubai.Blocks()},
+	d := &s.workbench.dag
+	label := func() string {
+		_ = wrx.dagRev.Get()
+		_ = rx.language.Get()
+		if name := strings.TrimSpace(d.workflow.Name); name != "" {
+			return name
+		}
+		return dagTemplateDisplayLabel(wrx.dagTemplate.Get(), s.isZH())
 	}
-	track := ui.Row().Key("dag-studio-tabs").Role(ui.RoleTabList).FocusGroup(ui.Horizontal).Style(
-		mygostyle.Padding(2.5),
-		mygostyle.Gap(2),
-		mygostyle.Radius(radiusPill),
-		mygostyle.NoShrink(true),
-		mygostyle.BorderWidth(1),
-		mygostyle.Dynamic(func() mygostyle.Attr {
-			bg, border := glassChoiceTrackColors(s.pal())
-			return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(border))
+	button := ui.ButtonBase().Key("dag-tpl-dropdown").Label(label).Style(
+		mygostyle.Height(28), mygostyle.Padding(0, 9), mygostyle.Gap(5), mygostyle.Radius(radiusControl),
+		mygostyle.Align(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.MinWidth(0),
+		mygostyle.BorderWidth(1), mygostyle.Dynamic(func() mygostyle.Attr {
+			p := s.pal()
+			cue := mygostyle.Of(mygostyle.Background(p.SurfaceHover), mygostyle.BorderColor(p.Accent.Alpha(0.55)))
+			tr := uiMotionTransition(p, s.reduceMotion())
+			if wrx.dagTplMenuOpen.Get() {
+				return mygostyle.Of(tr, cue)
+			}
+			return mygostyle.Of(tr, mygostyle.Background(p.Surface), mygostyle.BorderColor(p.Border), mygostyle.Hover(cue))
 		}),
 	)
-	var pillItems []elasticPillItem
-	glideActive := ui.NewSignal(false)
-	paintPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-		paintLiquidActivePill(pt, pr, pr.H/2, s.palPeek(), alpha)
+	button.Children(func() {
+		ui.Icon(kubai.Layers()).Style(mygostyle.FontSize(12), mygostyle.NoShrink(true),
+			mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })))
+		ui.Text(label).Style(mygostyle.FontSize(12), mygostyle.FontWeight(590), mygostyle.SingleLine(true), mygostyle.Ellipsis("…"),
+			mygostyle.MinWidth(0), mygostyle.MaxWidth(func() float32 {
+				if compact() {
+					return 112
+				}
+				return 156
+			}), mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })))
+		ui.Icon(kubai.ChevronDown()).Style(mygostyle.FontSize(11.5), mygostyle.NoShrink(true),
+			mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })))
+	}).OnClick(func() { wrx.dagTplMenuOpen.Set(!wrx.dagTplMenuOpen.Peek()) })
+
+	liquidPopover("dag-tpl-dropdown-pop", button, wrx.dagTplMenuOpen, overlay.Bottom, s.pal, s.themeWaveActive, func() {
+		workflows := func() []app.DAGWorkflowMeta {
+			_ = wrx.dagRev.Get()
+			return d.workflows
+		}
+		ui.Column().Style(mygostyle.MinWidth(248), mygostyle.Gap(2)).Children(func() {
+			ui.Show(func() bool { return len(workflows()) == 0 }, func() {
+				ui.Text(s.trPairSig("No saved workflows yet", "暂无已保存工作流")).Style(
+					mygostyle.FontSize(11), mygostyle.Padding(4, 10),
+					mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+				)
+			})
+			ui.For(workflows, func(w app.DAGWorkflowMeta) string { return w.ID }, func(w app.DAGWorkflowMeta) {
+				ui.Row().Style(
+					mygostyle.Width(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.Height(30),
+					mygostyle.Gap(4), mygostyle.Padding(0, 6, 0, 0), mygostyle.Align(mygostyle.Center),
+				).Children(func() {
+					pick := ui.ButtonBase().Key("dag-tpl-opt-"+w.ID).Label(w.Name).Style(
+						mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Height(30), mygostyle.Padding(0, 8, 0, 10),
+						mygostyle.Align(mygostyle.Center), mygostyle.Gap(8), mygostyle.Radius(radiusMenuRow),
+						mygostyle.Cursor(mygostyle.CursorPointer), s.palStyle(func(p palette) mygostyle.Attr {
+							return mygostyle.Of(mygostyle.Hover(mygostyle.Background(p.SurfaceHover)), uiMotionTransition(p, s.reduceMotion()))
+						}),
+					)
+					pick.Children(func() {
+						ui.Dynamic(func() {
+							icon := kubai.GitFork()
+							if wrx.dagTemplate.Get() == w.ID {
+								icon = kubai.Check()
+							}
+							ui.Icon(icon).Style(mygostyle.FontSize(13), mygostyle.NoShrink(true),
+								mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.IconMuted })))
+						})
+						ui.Text(w.Name).Style(mygostyle.FontSize(12), mygostyle.FontWeight(540), mygostyle.SingleLine(true),
+							mygostyle.Ellipsis("…"), mygostyle.MinWidth(0),
+							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })))
+					}).OnClick(func() {
+						wrx.dagTplMenuOpen.Set(false)
+						s.loadDAGStudioTemplate(w.ID)
+					})
+					del := ui.ButtonBase().Key("dag-tpl-del-"+w.ID).Label(s.trPairSig("Delete workflow", "删除工作流")).Style(
+						mygostyle.Width(20), mygostyle.Height(20), mygostyle.Radius(5), mygostyle.NoShrink(true),
+						mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer),
+						s.palStyle(func(p palette) mygostyle.Attr {
+							return mygostyle.Of(uiMotionTransition(p, s.reduceMotion()), mygostyle.TextColor(p.TextSubtle.Alpha(0.55)),
+								mygostyle.Hover(mygostyle.Background(p.DangerSurface), mygostyle.TextColor(p.Danger)))
+						}),
+					)
+					del.Children(func() { ui.Icon(kubai.X()).Style(mygostyle.FontSize(11)) }).
+						OnClick(func() { s.deleteDAGWorkflowByID(w.ID) })
+				})
+			})
+			ui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(1), mygostyle.Margin(4, 6),
+				mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.BorderSubtle })))
+			ui.Dynamic(func() {
+				_ = rx.language.Get()
+				row := ui.ButtonBase().Key("dag-tpl-new-custom")
+				renderLiquidMenuItem(row, overlay.MenuItem{Key: "new", Label: s.trPair("+ New Blank Workflow", "+ 新建空白自定义工作流"), Icon: kubai.Plus()}, s.pal)
+				row.OnClick(func() {
+					wrx.dagTplMenuOpen.Set(false)
+					s.createBlankDAGWorkflow()
+				})
+			})
+		})
+	})
+}
+
+func (s *desktop) renderDAGLaunchCapsule(fullWidth bool) {
+	rx := s.rxInit()
+	wrx := s.wbRx()
+	row := ui.Row().Key("dag-launch-capsule").Style(
+		mygostyle.Height(30), mygostyle.Padding(0, 3, 0, 6), mygostyle.Gap(6), mygostyle.Radius(9),
+		mygostyle.Align(mygostyle.Center), mygostyle.BorderWidth(1),
+		s.palStyle(func(p palette) mygostyle.Attr {
+			return mygostyle.Of(mygostyle.Background(p.Surface), mygostyle.BorderColor(p.Border))
+		}),
+	)
+	if fullWidth {
+		row.Style(mygostyle.Width(mygostyle.Fill), mygostyle.MinWidth(0))
+	} else {
+		row.Style(mygostyle.Grow(1), mygostyle.Basis(0), mygostyle.MinWidth(220), mygostyle.MaxWidth(420))
 	}
-	track.Children(func() {
-		for _, tb := range tabs {
-			opt := tb
-			lbl := s.trPairSig(opt.en, opt.zh)
-			activeFn := func() bool { return wrx.dagSubTab.Get() == opt.idx }
-			hov := ui.NewSignal(false)
-			btn := ui.ButtonBase().Key("dag-subtab-"+opt.key).Role(ui.RoleTab).Label(lbl).AccessSelected(activeFn).Style(
-				mygostyle.Height(24),
-				mygostyle.Padding(0, 9),
-				mygostyle.Gap(5),
-				mygostyle.Radius(radiusPill),
-				mygostyle.Align(mygostyle.Center),
-				mygostyle.BorderWidth(1),
-				mygostyle.BorderColor(mygostyle.Transparent),
-				mygostyle.Cursor(mygostyle.CursorPointer),
-				mygostyle.Dynamic(func() mygostyle.Attr {
-					p := s.pal()
-					bg := mygostyle.Transparent
-					if !activeFn() && hov.Get() {
-						bg = settingsGlassHoverBg(p)
+	row.Children(func() {
+		leadName := func() string { return dagLeadShortName(wrx.dagLeadAgent.Get()) }
+		lead := ui.ButtonBase().Key("dag-agent-dropdown").Label(leadName).Style(
+			mygostyle.Height(24), mygostyle.Padding(0, 6), mygostyle.Gap(4), mygostyle.Radius(6),
+			mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true), mygostyle.Cursor(mygostyle.CursorPointer),
+			s.palStyle(func(p palette) mygostyle.Attr {
+				rm := s.reduceMotion()
+				attr := mygostyle.Of(uiMotionTransition(p, rm), mygostyle.Hover(mygostyle.Background(p.SurfaceHover)))
+				if wrx.dagAgentMenuOpen.Get() {
+					attr = mygostyle.Of(attr, mygostyle.Background(p.SurfaceHover))
+				}
+				if !rm {
+					attr = mygostyle.Of(attr, mygostyle.Pressed(mygostyle.Scale(0.96)))
+				}
+				return attr
+			}),
+		)
+		lead.Children(func() {
+			ui.Dynamic(func() { runtimeLogo(cliLogoID(wrx.dagLeadAgent.Get()), 12) })
+			ui.Text(leadName).Style(mygostyle.FontSize(11.5), mygostyle.FontWeight(580), mygostyle.SingleLine(true),
+				mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })))
+			ui.Icon(kubai.ChevronDown()).Style(mygostyle.FontSize(10.5), mygostyle.NoShrink(true),
+				mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })))
+		}).OnClick(func() { wrx.dagAgentMenuOpen.Set(!wrx.dagAgentMenuOpen.Peek()) })
+		liquidPopover("dag-agent-dropdown-pop", lead, wrx.dagAgentMenuOpen, overlay.Bottom, s.pal, s.themeWaveActive, func() {
+			ui.Column().Style(mygostyle.MinWidth(196), mygostyle.Gap(2)).Children(func() {
+				ui.Dynamic(func() {
+					selected := wrx.dagLeadAgent.Get()
+					for _, opt := range []struct{ id, name string }{
+						{"claude", "Claude Code"}, {"codex", "OpenAI Codex"},
+						{"agy", "Antigravity (AGY)"}, {"pi", "Pi"}, {"dim", "DimAgent"},
+					} {
+						icon := kubai.Bot()
+						if selected == opt.id {
+							icon = kubai.Check()
+						}
+						option := ui.ButtonBase().Key("dag-agent-opt-" + opt.id)
+						renderLiquidMenuItem(option, overlay.MenuItem{Key: opt.id, Label: opt.name, Icon: icon}, s.pal)
+						option.OnClick(func() {
+							s.workbench.dagLeadAgent = opt.id
+							wrx.dagLeadAgent.Set(opt.id)
+							wrx.dagAgentMenuOpen.Set(false)
+						})
 					}
-					return mygostyle.Of(mygostyle.Background(bg), p.TransitionAttr)
-				}),
-			)
-			btn.OnHover(func(in bool) { hov.Set(in) })
-			paintElasticPillFallbackReactive(btn, activeFn, glideActive.Get, 0, paintPill)
-			pillItems = append(pillItems, elasticPillItem{Key: opt.key, El: btn})
-			btn.Children(func() {
-				ui.Icon(opt.icon).Style(
-					mygostyle.FontSize(12),
-					mygostyle.NoShrink(true),
-					mygostyle.TextColor(func() mygostyle.Color {
+				})
+			})
+		})
+
+		ui.Box().Style(mygostyle.Width(1), mygostyle.Height(14), mygostyle.NoShrink(true),
+			mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.BorderSubtle })))
+		in := glassTextInput(s.pal, wrx.dagGoalDraft)
+		in.Placeholder(s.trPairSig("Optional goal…", "输入任务目标（可选）…")).OnChange(func() {
+			s.workbench.dagGoalDraft = wrx.dagGoalDraft.Peek()
+		}).OnSubmit(s.launchDAGWithLeadAgent)
+		in.Key("dag-goal-input").Label("DAG Workflow Goal").FocusRing(false).Style(
+			mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(12),
+			s.palStyle(func(p palette) mygostyle.Attr {
+				return mygostyle.Of(mygostyle.PlaceholderColor(p.TextSubtle), mygostyle.TextColor(p.Text))
+			}),
+		)
+
+		runLabel := s.trPairSig("Run Flow", "启动编排")
+		disabled := func() bool { return !rx.connected.Get() || wrx.dagLaunching.Get() }
+		hovered := ui.NewSignal(false)
+		run := ui.ButtonBase().Key("dag-launch-lead-btn").Label(runLabel).Disabled(disabled).Style(
+			mygostyle.Height(24), mygostyle.Padding(0, 10), mygostyle.Gap(4), mygostyle.Radius(6.5),
+			mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true),
+			s.palStyle(func(p palette) mygostyle.Attr {
+				rm := s.reduceMotion()
+				tr := uiMotionTransition(p, rm)
+				if disabled() {
+					return mygostyle.Of(tr, mygostyle.Opacity(0.48), mygostyle.Cursor(mygostyle.CursorNotAllowed))
+				}
+				attr := mygostyle.Of(tr, mygostyle.Cursor(mygostyle.CursorPointer))
+				if !rm {
+					attr = mygostyle.Of(attr, mygostyle.Pressed(mygostyle.Scale(0.96)))
+				}
+				return attr
+			}),
+		).OnHover(hovered.Set)
+		ui.Effect(func() {
+			_ = hovered.Get()
+			_ = s.pal()
+			run.Repaint()
+		})
+		run.Draw(func(pt *ui.Painter, r ui.Rect) {
+			drawAtelierPrimaryCTA(pt, r, s.palPeek(), 6.5, hovered.Peek())
+		})
+		ink := s.palColor(func(p palette) mygostyle.Color {
+			if p.Dark {
+				return p.Text
+			}
+			return mygostyle.Hex("#FFFFFF")
+		})
+		run.Children(func() {
+			ui.Icon(kubai.Play()).Style(mygostyle.FontSize(11), mygostyle.TextColor(ink), mygostyle.NoShrink(true))
+			ui.Text(runLabel).Style(mygostyle.FontSize(11.5), mygostyle.FontWeight(600), mygostyle.TextColor(ink), mygostyle.SingleLine(true))
+		}).OnClick(s.launchDAGWithLeadAgent)
+	})
+}
+
+func (s *desktop) renderDAGStudioSubTabSwitch() {
+	rx := s.rxInit()
+	wrx := s.wbRx()
+	const segH, gap, pad float32 = 24, 2, 2.5
+	ui.DynamicOn(func() float32 {
+		_ = rx.language.Get()
+		if s.dagStageWidth() < 620 {
+			if s.isZH() {
+				return 88
+			}
+			return 104
+		}
+		if s.isZH() {
+			return 98
+		}
+		return 118
+	}, func(segW float32) {
+		track := ui.Row().Key("dag-studio-tabs").Role(ui.RoleTabList).FocusGroup(ui.Horizontal).Style(
+			mygostyle.Height(segH+5), mygostyle.Padding(2.5, pad), mygostyle.Gap(gap), mygostyle.Radius(radiusPill),
+			mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true), mygostyle.BorderWidth(1),
+			s.palStyle(func(p palette) mygostyle.Attr {
+				bg, bd := glassChoiceTrackColors(p)
+				return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd))
+			}),
+		)
+		animateLiquidSegmentThumb(track, s.pal, func() float32 { return float32(wrx.dagSubTab.Get()) },
+			liquidSegmentGeom{SegW: segW, SegH: segH, Gap: gap, PadX: pad, Stretch: 0.14, Squeeze: 0.06},
+			func() bool { return s.reduceMotion() || s.pal().InstantTransition || s.themeWaveActive() },
+			&s.workbench.dag.lastSubTabThumbPos,
+		)
+		track.Children(func() {
+			for _, opt := range []struct {
+				idx  int
+				key  string
+				en   string
+				zh   string
+				icon *ui.SVG
+			}{
+				{0, "tpl", "Template Editor", "模板编辑器", kubai.GitFork()},
+				{1, "nodes", "Node Editor", "节点编辑器", kubai.Blocks()},
+			} {
+				label := s.trPairSig(opt.en, opt.zh)
+				active := func() bool { return wrx.dagSubTab.Get() == opt.idx }
+				button := ui.ButtonBase().Key("dag-subtab-"+opt.key).Role(ui.RoleTab).Label(label).AccessSelected(active).Group().Style(
+					mygostyle.Width(segW), mygostyle.Height(segH), mygostyle.Gap(4), mygostyle.Radius(radiusPill),
+					mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.NoShrink(true),
+					mygostyle.Cursor(mygostyle.CursorPointer), s.palStyle(func(p palette) mygostyle.Attr {
+						rm := s.reduceMotion()
+						attr := uiMotionTransition(p, rm)
+						if !active() {
+							attr = mygostyle.Of(attr, mygostyle.Hover(mygostyle.Background(settingsGlassHoverBg(p))))
+						}
+						if !rm {
+							attr = mygostyle.Of(attr, mygostyle.Pressed(mygostyle.Scale(0.95)))
+						}
+						return attr
+					}),
+				)
+				button.Children(func() {
+					ui.Icon(opt.icon).Style(mygostyle.FontSize(12), mygostyle.NoShrink(true), mygostyle.TextColor(func() mygostyle.Color {
 						p := s.pal()
-						if activeFn() {
+						if active() {
 							return p.Accent
 						}
 						return p.IconMuted
-					}),
-				)
-				ui.Text(lbl).Style(
-					mygostyle.FontSize(11.5),
-					mygostyle.SingleLine(true),
-					mygostyle.Dynamic(func() mygostyle.Attr {
-						p := s.pal()
-						if activeFn() {
+					}))
+					ui.Text(label).Style(mygostyle.FontSize(11.5), mygostyle.SingleLine(true), s.palStyle(func(p palette) mygostyle.Attr {
+						if active() {
 							return mygostyle.Of(mygostyle.FontWeight(600), mygostyle.TextColor(p.Text))
 						}
-						if hov.Get() {
-							return mygostyle.Of(mygostyle.FontWeight(510), mygostyle.TextColor(p.Text))
-						}
-						return mygostyle.Of(mygostyle.FontWeight(510), mygostyle.TextColor(p.TextMuted))
-					}),
-				)
-			}).OnClick(func() {
-				s.workbench.dagSubTab = opt.idx
-				wrx.dagSubTab.Set(opt.idx)
-				s.bumpDAG()
-			})
-		}
+						return mygostyle.Of(mygostyle.FontWeight(520), mygostyle.TextColor(p.TextMuted), mygostyle.GroupHover(mygostyle.TextColor(p.Text)))
+					}))
+				}).OnClick(func() {
+					s.workbench.dagSubTab = opt.idx
+					wrx.dagSubTab.Set(opt.idx)
+					s.bumpDAG()
+				})
+			}
+		})
 	})
-	attachElasticPillReactive(
-		track,
-		"dag-studio-tabs-pill",
-		func() string {
-			if wrx.dagSubTab.Get() == 1 {
-				return "nodes"
-			}
-			return "tpl"
-		},
-		pillItems,
-		func() elasticPillOpts {
-			p := s.pal()
-			return elasticPillOpts{
-				Axis:            elasticPillHorizontal,
-				MaxCrossSqueeze: 0.14,
-				ReduceMotion:    s.reduceMotion(),
-				Instant:         p.InstantTransition || s.themeWaveActive(),
-			}
-		},
-		glideActive,
-		paintPill,
-	)
 }

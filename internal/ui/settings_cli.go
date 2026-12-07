@@ -525,7 +525,7 @@ func (s *desktop) settingsCLITerminalPage(narrow func() bool, width func() float
 			s.settingsTerminalAppearance(s.palPeek())
 		})
 	}, func() {
-		// ── Group 1: Managed Terminal Host Program (uniform fixed-size grid, zero checkmark, instant 1-frame switch) ──
+		// ── Group 1: Managed Terminal Host Program ──
 		const hostCardH float32 = 94
 		s.settingsFlatGroupReactive(s.trPairSig("Managed terminal program", "托管启动终端程序"), func() {
 			ui.Column().Style(style.Width(style.Fill), style.Padding(14, 16, 14, 16), style.Gap(10)).Children(func() {
@@ -539,208 +539,67 @@ func (s *desktop) settingsCLITerminalPage(narrow func() bool, width func() float
 					return b.String()
 				})
 
-				ui.Dynamic(func() {
-					_ = hostsKeyMemo.Get()
+				tr := style.Dynamic(func() style.Attr { return uiMotionTransition(s.pal(), s.reduceMotion()) })
+				ui.DynamicOn(hostsKeyMemo.Get, func(_ string) {
 					hosts := s.cliTerm.caps.Hosts
 					cols := ui.Untrack(hostColumns)
 					ui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
-						for i := 0; i < len(hosts); i += cols {
-							end := min(i+cols, len(hosts))
-							rowHosts := hosts[i:end]
-							ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Stretch)).Children(func() {
-								for _, hOpt := range rowHosts {
-									h := hOpt
-									unavailable := !cliHostSelectable(h)
-									selectedFn := func() bool { return draftFn().Host == h.ID }
-									dimmedFn := func() bool { return unavailable && !selectedFn() }
-									nameFn := func() string {
-										_ = rx.language.Get()
-										if s.isZH() && h.NameZH != "" {
-											return h.NameZH
-										}
-										return h.Name
+						settingsPickerCardGrid(len(hosts), cols, hostCardH, func(i int) {
+							h := hosts[i]
+							unavailable := !cliHostSelectable(h)
+							selected := func() bool { return draftFn().Host == h.ID }
+							icon := kubai.AppWindow()
+							switch h.Kind {
+							case "builtin":
+								icon = kubai.Sparkles()
+							case "tern":
+								icon = kubai.Layers()
+							}
+							meta := h.Path
+							if meta == "embedded" {
+								meta = ""
+							}
+							settingsPickerOptionCard(s.pal, settingsPickerCard{
+								Key:  "cli-host-opt-" + h.ID,
+								Name: s.trPairSig(h.Name, firstNonEmptyStr(h.NameZH, h.Name)),
+								Desc: s.trPairSig(h.Desc, firstNonEmptyStr(h.DescZH, h.Desc)),
+								Meta: func() string { return meta },
+								Icon: icon,
+								Badge: func(p palette) settingsPickerBadge {
+									_ = rx.language.Get()
+									switch {
+									case h.ID == domain.CLITermHostBuiltin:
+										return settingsPickerBadge{s.trPair("Built-in", "内置"), p.Accent, p.AccentSurface}
+									case h.ID == domain.CLITermHostCustom:
+										return settingsPickerBadge{s.trPair("Custom", "自定义"), p.TextMuted, p.Surface}
+									case h.Available:
+										return settingsPickerBadge{s.trPair("Detected", "已检测"), p.Success, p.SuccessSurface}
+									default:
+										return settingsPickerBadge{s.trPair("Not found", "未安装"), p.TextSubtle, p.Surface}
 									}
-									descFn := func() string {
-										_ = rx.language.Get()
-										if s.isZH() && h.DescZH != "" {
-											return h.DescZH
-										}
-										return h.Desc
-									}
-
-									card := ui.ButtonBase().Key("cli-host-opt-"+h.ID).Label(nameFn).Disabled(dimmedFn).Style(
-										style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(hostCardH),
-										style.Overflow(style.Clip), style.Padding(11, 13), style.Gap(5),
-										style.Radius(radiusCard), style.Direction(style.Vertical),
-										style.Align(style.Start), style.Justify(style.Start),
-										style.BorderWidth(1.5),
-										style.Dynamic(func() style.Attr {
-											p := s.pal()
-											sel := selectedFn()
-											dim := dimmedFn()
-											if dim {
-												return style.Of(
-													style.Opacity(0.56),
-													style.Cursor(style.CursorNotAllowed),
-													style.Background(settingsGlassTint(p, 0.34, 0.28)),
-													style.BorderColor(p.BorderSubtle),
-												)
-											}
-											if sel {
-												return style.Of(
-													style.Cursor(style.CursorPointer),
-													style.Background(settingsGlassActivePillBg(p)),
-													style.BorderColor(p.Accent),
-												)
-											}
-											return style.Of(
-												style.Cursor(style.CursorPointer),
-												style.Background(settingsGlassTint(p, 0.34, 0.28)),
-												style.BorderColor(p.BorderSubtle),
-												style.Hover(
-													style.Background(settingsGlassHoverBg(p)),
-													style.BorderColor(p.BorderStrong),
-												),
-											)
-										}),
-									)
-
-									card.Children(func() {
-										ui.Row().Style(style.Width(style.Fill), style.Height(20), style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
-											hostIcon := kubai.AppWindow()
-											switch h.Kind {
-											case "builtin":
-												hostIcon = kubai.Sparkles()
-											case "tern":
-												hostIcon = kubai.Layers()
-											}
-											ui.Icon(hostIcon).Style(
-												style.FontSize(14),
-												style.TextColor(func() style.Color {
-													p := s.pal()
-													if selectedFn() {
-														return p.Accent
-													}
-													if dimmedFn() {
-														return p.TextSubtle
-													}
-													return p.IconMuted
-												}),
-												style.NoShrink(true),
-											)
-											ui.Text(nameFn).Style(
-												style.FontSize(13), style.FontWeight(620),
-												style.TextColor(func() style.Color {
-													p := s.pal()
-													if dimmedFn() {
-														return p.TextMuted
-													}
-													return p.Text
-												}),
-												style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
-											)
-
-											badgeInfo := func() (string, style.Color, style.Color) {
-												_ = rx.language.Get()
-												p := s.pal()
-												zh := s.isZH()
-												switch {
-												case h.ID == domain.CLITermHostBuiltin:
-													if zh {
-														return "内置", p.Accent, p.AccentSurface
-													}
-													return "Built-in", p.Accent, p.AccentSurface
-												case h.ID == domain.CLITermHostCustom:
-													if zh {
-														return "自定义", p.TextMuted, p.Surface
-													}
-													return "Custom", p.TextMuted, p.Surface
-												case h.Available:
-													if zh {
-														return "已检测", p.Success, p.SuccessSurface
-													}
-													return "Detected", p.Success, p.SuccessSurface
-												default:
-													if zh {
-														return "未安装", p.TextSubtle, p.Surface
-													}
-													return "Not found", p.TextSubtle, p.Surface
-												}
-											}
-											ui.Box().Style(
-												style.Height(19), style.Padding(0, 7), style.Radius(999),
-												style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
-												style.BorderWidth(1),
-												style.Dynamic(func() style.Attr {
-													_, col, bg := badgeInfo()
-													return style.Of(
-														style.Background(bg),
-														style.BorderColor(col.Alpha(0.28)),
-													)
-												}),
-											).Children(func() {
-												ui.Text(func() string {
-													txt, _, _ := badgeInfo()
-													return txt
-												}).Style(
-													style.FontSize(10), style.FontWeight(580),
-													style.TextColor(func() style.Color {
-														_, col, _ := badgeInfo()
-														return col
-													}),
-													style.SingleLine(true),
-												)
-											})
-										})
-										ui.Show(func() bool { return descFn() != "" }, func() {
-											ui.Text(descFn).Style(
-												style.FontSize(11.5), style.LineHeight(1.38),
-												style.TextColor(func() style.Color {
-													p := s.pal()
-													if dimmedFn() {
-														return p.TextSubtle
-													}
-													return p.TextMuted
-												}),
-												style.Grow(1), style.MinHeight(0),
-											)
-										})
-										if h.Path != "" && h.Path != "embedded" {
-											ui.Text(h.Path).Style(
-												style.Font(func() string { return s.pal().CodeFont }),
-												style.FontSize(10.5),
-												style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
-												style.SingleLine(true), style.Ellipsis("…"), style.Width(style.Fill), style.NoShrink(true),
-											)
-										}
-									}).OnClick(func() {
-										if unavailable || s.cliTerm.draft.Host == h.ID {
-											return
-										}
-										next := s.cliTerm.draft
-										next.Host = h.ID
-										if h.ID == domain.CLITermHostCustom || h.ID == domain.CLITermHostTern {
-											s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
-											s.cliTerm.caps.Config = s.cliTerm.draft
-											s.cliTerm.caps.LaunchPreview = ""
-											s.invalidateCLIPreviewCache()
-											s.bumpCLITerm()
-											if h.ID == domain.CLITermHostTern && h.Available {
-												s.saveCLITerminalConfig(s.cliTerm.draft)
-											}
-										} else {
-											s.saveCLITerminalConfig(next)
-										}
-									})
+								},
+								Selected: selected,
+								Dimmed:   func() bool { return unavailable && !selected() },
+							}, hostCardH, tr, func() {
+								if unavailable || s.cliTerm.draft.Host == h.ID {
+									return
 								}
-								for k := len(rowHosts); k < cols; k++ {
-									ui.Box().Style(
-										style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(hostCardH),
-										style.Padding(11, 13), style.BorderWidth(1.5), style.BorderColor(style.Transparent),
-									)
+								next := s.cliTerm.draft
+								next.Host = h.ID
+								if h.ID == domain.CLITermHostCustom || h.ID == domain.CLITermHostTern {
+									s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
+									s.cliTerm.caps.Config = s.cliTerm.draft
+									s.cliTerm.caps.LaunchPreview = ""
+									s.invalidateCLIPreviewCache()
+									s.bumpCLITerm()
+									if h.ID == domain.CLITermHostTern && h.Available {
+										s.saveCLITerminalConfig(s.cliTerm.draft)
+									}
+								} else {
+									s.saveCLITerminalConfig(next)
 								}
 							})
-						}
+						})
 					})
 				})
 

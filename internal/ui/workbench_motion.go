@@ -10,12 +10,246 @@ import (
 )
 
 const (
+	uiMotionDur         = 200 * time.Millisecond
 	wbStageRevealDur    = 190 * time.Millisecond
 	wbSidebarRevealDur  = 180 * time.Millisecond
-	cliSubViewRevealDur = 170 * time.Millisecond
-	cliAgentPopDur      = 175 * time.Millisecond
+	cliSubViewRevealDur = 200 * time.Millisecond
+	cliAgentPopDur      = 200 * time.Millisecond
 	cliComposeStagDur   = 240 * time.Millisecond
 )
+
+// uiMotionTransition is the shared 200 ms element transition (motion.SoftEase)
+// for changed UI; it snaps under reduce motion and during theme snaps.
+func uiMotionTransition(p palette, reduceMotion bool) style.Attr {
+	if reduceMotion || p.InstantTransition {
+		return instantTransitionAttr
+	}
+	return workbenchUITransition
+}
+
+var workbenchUITransition = ui.Animate(&ui.Transition{
+	Animation: ui.Animation{Duration: uiMotionDur, Ease: motion.SoftEase},
+	Colors:    true,
+	Opacity:   true,
+	Position:  true,
+	Size:      true,
+	Pose:      true,
+})
+
+// liquidSegmentGeom is the fixed geometry of a two-segment liquid-glass track.
+type liquidSegmentGeom struct {
+	SegW, SegH, Gap, PadX float32
+	// Stretch and Squeeze are the mid-flight capsule stretch (of SegW) and
+	// cross-axis squeeze (of SegH) ratios.
+	Stretch, Squeeze float32
+}
+
+// animateLiquidSegmentThumb glides the shared selection capsule of a fixed-width
+// two-segment track before its labels paint. seedFrom preserves the thumb's
+// last position when the track remounts during a transition.
+func animateLiquidSegmentThumb(track ui.Element, palFn func() palette, targetFn func() float32, g liquidSegmentGeom, instantFn func() bool, seedFrom *float32) {
+	pos := ui.Untrack(targetFn)
+	if seedFrom != nil && !ui.Untrack(instantFn) {
+		pos = *seedFrom
+	}
+	curve := ui.Animation{Duration: uiMotionDur, Ease: motion.SoftEase}
+	anim := ui.NewAnimated(pos, curve)
+	type thumbTarget struct {
+		pos     float32
+		instant bool
+	}
+	ready := ui.NewSignal(thumbTarget{pos: pos})
+	var pending thumbTarget
+	start := ui.OnFrame(func(ui.Frame) bool {
+		ready.Set(pending)
+		return false
+	})
+	start.Stop()
+	ui.Watch(func() thumbTarget {
+		return thumbTarget{targetFn(), instantFn()}
+	}, func(target, _ thumbTarget) {
+		if target.instant {
+			start.Stop()
+			ready.Set(target)
+			return
+		}
+		if target.pos == anim.Target() {
+			start.Stop()
+			return
+		}
+		// Anchor the 200 ms curve to the first frame that presents the change.
+		pending = target
+		start.Start()
+	})
+	ui.Watch(ready.Get, func(target, _ thumbTarget) {
+		if target.instant {
+			anim.Jump(target.pos)
+			return
+		}
+		anim.Animate(target.pos, curve)
+	})
+	ui.Effect(func() {
+		pos := anim.Get()
+		_ = palFn()
+		if seedFrom != nil {
+			*seedFrom = clamp01(pos)
+		}
+		track.Repaint()
+	})
+	track.Draw(func(pt *ui.Painter, r ui.Rect) {
+		thumbPos := clamp01(anim.Peek())
+		mid := 4 * thumbPos * (1 - thumbPos)
+		stretchW := g.SegW * g.Stretch * mid
+		h := g.SegH - g.SegH*g.Squeeze*mid
+		x := r.X + g.PadX + thumbPos*(g.SegW+g.Gap) - stretchW*0.5
+		y := r.Y + (r.H-h)*0.5
+		paintLiquidActivePill(pt, ui.Rect{X: x, Y: y, W: g.SegW + stretchW, H: h}, h*0.5, ui.Untrack(palFn), 1)
+	})
+}
+
+// presenceAnim drives deterministic 0<->1 cubic ease-out mount/unmount transitions
+// without 0-frame pops, settling strictly to 0 FPS once complete or under ReduceMotion.
+type presenceAnim struct {
+	initialized bool
+	wantOpen    bool
+	from        float32
+	to          float32
+	current     float32
+	startedAt   time.Time
+	active      bool
+	rev         ui.Signal[uint64]
+	scheduled   bool
+	cancelTick  func()
+}
+
+type presenceFrame struct {
+	progress float32
+	visible  bool
+}
+
+func (a *presenceAnim) eval(c *ui.Context, wantOpen bool, dur time.Duration, reduceMotion, bypass bool) (prog float32, visible bool) {
+	_ = a.rev.Get()
+	target := float32(0)
+	if wantOpen {
+		target = 1
+	}
+	if reduceMotion || bypass || dur <= 0 || c == nil {
+		a.initialized = true
+		a.wantOpen = wantOpen
+		a.from = target
+		a.to = target
+		a.current = target
+		a.active = false
+		a.stopTick()
+		return target, wantOpen
+	}
+	now := c.Now()
+	if !a.initialized {
+		a.initialized = true
+		a.wantOpen = wantOpen
+		if wantOpen {
+			// Never start at 1.0 on frame 0: ease smoothly 0 -> 1 over dur.
+			a.from = 0
+			a.to = 1
+			a.current = 0
+			a.startedAt = time.Time{}
+			a.active = true
+			a.scheduleTick(c, 0)
+			return 0, true
+		}
+		a.from = 0
+		a.to = 0
+		a.current = 0
+		a.active = false
+		return 0, false
+	}
+	if a.wantOpen != wantOpen {
+		a.wantOpen = wantOpen
+		a.from = a.current
+		a.to = target
+		a.startedAt = time.Time{}
+		a.active = absF32(a.to-a.from) > 0.001
+		a.stopTick()
+		if a.active {
+			a.scheduleTick(c, 0)
+		} else {
+			a.current = target
+		}
+		return a.current, a.active || a.current > 0.001 || wantOpen
+	}
+	if !a.active {
+		a.current = target
+		return target, wantOpen || target > 0.001
+	}
+	if a.startedAt.IsZero() {
+		a.scheduleTick(c, 0)
+		return a.current, true
+	}
+	elapsed := now.Sub(a.startedAt)
+	if elapsed >= dur {
+		a.current = a.to
+		a.active = false
+		a.stopTick()
+		return a.current, a.current > 0.001 || wantOpen
+	}
+	t := clamp01(float32(elapsed) / float32(dur))
+	inv := 1 - t
+	eased := 1 - inv*inv*inv
+	a.current = a.from + (a.to-a.from)*eased
+	a.scheduleTick(c, dur-elapsed)
+	return a.current, true
+}
+
+func (a *presenceAnim) scheduleTick(c *ui.Context, remaining time.Duration) {
+	if a.scheduled {
+		return
+	}
+	a.scheduled = true
+	a.cancelTick = c.After(min(16*time.Millisecond, remaining), func() {
+		a.scheduled = false
+		a.cancelTick = nil
+		if a.active {
+			if a.startedAt.IsZero() {
+				// Start the duration on the first frame that shows this change.
+				a.startedAt = c.Now()
+			}
+			a.rev.Set(a.rev.Peek() + 1)
+		}
+	})
+}
+
+func (a *presenceAnim) stopTick() {
+	if a.cancelTick != nil {
+		a.cancelTick()
+		a.cancelTick = nil
+	}
+	a.scheduled = false
+}
+
+type dagCameraAnim struct {
+	active    bool
+	pending   bool
+	startedAt time.Time
+	fromPanX  float32
+	fromPanY  float32
+	fromScale float32
+	toPanX    float32
+	toPanY    float32
+	toScale   float32
+}
+
+type dagNodePos struct {
+	x float32
+	y float32
+}
+
+type dagLayoutAnim struct {
+	active    bool
+	pending   bool
+	startedAt time.Time
+	from      map[string]dagNodePos
+	to        map[string]dagNodePos
+}
 
 // workbenchModeOrder assigns a deterministic left-to-right / top-to-bottom visual order
 // so directional stage transitions glide naturally between GUI, CLI, Board, and DAG views.
@@ -161,6 +395,7 @@ func (a *cliComposeStaggerState) newAnim(
 
 // headerCLIGUISwitch switches between the desktop and terminal in the top command bar.
 func (s *desktop) headerCLIGUISwitch() {
+	c := ui.Current()
 	rx := s.rxInit()
 	const (
 		segH   float32 = 23
@@ -280,6 +515,32 @@ func (s *desktop) headerCLIGUISwitch() {
 		paintLiquidActivePill(pt, thumbRect, rad, s.palPeek(), thumbAlpha)
 	})
 
+	type cliDotState struct {
+		live  bool
+		color style.Color
+	}
+	liveDot := ui.NewMemo(func() cliDotState {
+		_ = rx.workbenchRev.Get()
+		p := s.pal()
+		state := cliDotState{color: p.Success}
+		for _, tb := range s.workbench.ternStatus.Tabs {
+			if tb.Live {
+				state.live = true
+				if st, _ := s.cliTabProgramStatus(tb); st != nil {
+					state.color = resolveProgramStatusVisual(p, *st).dot
+				}
+			}
+		}
+		return state
+	})
+	dotAnim := &s.workbench.cliLiveDotAnim
+	ui.OnCleanup(dotAnim.stopTick)
+	dot := ui.NewMemo(func() presenceFrame {
+		progress, visible := dotAnim.eval(c, !rx.cliMode.Get() && liveDot.Get().live, uiMotionDur,
+			s.reduceMotionIn(c), s.pal().InstantTransition || s.themeWaveActive())
+		return presenceFrame{progress, visible}
+	})
+
 	track.Children(func() {
 		for _, opt := range []struct {
 			cli bool
@@ -312,7 +573,7 @@ func (s *desktop) headerCLIGUISwitch() {
 				)
 			hovered := ui.NewSignal(false)
 			btn.OnHover(func(in bool) { hovered.Set(in) })
-			btn.Children(func() {
+			caption := func() {
 				ui.Text(lbl).Style(
 					style.FontSize(11.5),
 					style.SingleLine(true),
@@ -332,6 +593,26 @@ func (s *desktop) headerCLIGUISwitch() {
 						)
 					}),
 				)
+			}
+			btn.Children(func() {
+				if !o.cli {
+					caption()
+					return
+				}
+				ui.Row().Style(style.Gap(4), style.Align(style.Center)).Children(func() {
+					ui.Show(func() bool { return dot.Get().visible }, func() {
+						ui.Box().Key("hdr-sw-cli-live-dot").Style(
+							style.Width(5.5), style.Height(5.5), style.Radius(3), style.NoShrink(true),
+							style.Background(func() style.Color { return liveDot.Get().color }),
+							ui.LiveOpacity(func() float32 { return dot.Get().progress }),
+							ui.LivePose(func() style.Transform {
+								scale := 0.6 + 0.4*dot.Get().progress
+								return style.Transform{ScaleX: scale, ScaleY: scale}
+							}),
+						)
+					})
+					caption()
+				})
 			}).OnClick(func() {
 				s.setCLIMode(o.cli)
 			})
@@ -357,6 +638,7 @@ func (s *desktop) attachCLISidebarSelectionGlide(
 	glideActive *ui.Signal[bool],
 ) {
 	rx := s.rxInit()
+	wrx := s.wbRx()
 	st := &cliSidebarGlideState{}
 
 	glideSpring := ui.Animation{
@@ -374,11 +656,10 @@ func (s *desktop) attachCLISidebarSelectionGlide(
 	listSize := listCol.Size()
 
 	type glideWatchKey struct {
-		wbMode workbenchMode
-		wbRev  uint64
-		size   ui.Size
-		rm     bool
-		inst   bool
+		selectedID string
+		wbRev      uint64
+		size       ui.Size
+		instant    bool
 	}
 	ui.Watch(func() glideWatchKey {
 		p := s.pal()
@@ -386,29 +667,23 @@ func (s *desktop) attachCLISidebarSelectionGlide(
 		if reduceMotion != nil && reduceMotion() {
 			rm = true
 		}
-		return glideWatchKey{
-			wbMode: rx.workbenchMode.Get(),
-			wbRev:  rx.workbenchRev.Get(),
-			size:   listSize.Get(),
-			rm:     rm,
-			inst:   rm || p.InstantTransition || s.themeWaveActive(),
+		key := glideWatchKey{
+			wbRev:   rx.workbenchRev.Get(),
+			size:    listSize.Get(),
+			instant: rm || p.InstantTransition || s.themeWaveActive(),
 		}
-	}, func(cur, _ glideWatchKey) {
-		var tabs []app.TernTab
-		if tabsFn != nil {
-			tabs = ui.Untrack(tabsFn)
-		}
-		selectedID := ""
-		hasActiveTab := false
-		if cur.wbMode == workbenchCLI && !s.workbench.composingCLI && s.workbench.activeBlockID != "" {
-			selectedID = s.workbench.activeBlockID
-			for _, tb := range tabs {
-				if tb.BlockID == selectedID {
-					hasActiveTab = true
+		if id := wrx.activeBlockID.Get(); id != "" && rx.workbenchMode.Get() == workbenchCLI && !wrx.composingCLI.Get() && tabsFn != nil {
+			for _, tb := range tabsFn() {
+				if tb.BlockID == id {
+					key.selectedID = id
 					break
 				}
 			}
 		}
+		return key
+	}, func(cur, _ glideWatchKey) {
+		selectedID := cur.selectedID
+		hasActiveTab := selectedID != ""
 
 		var activeRect ui.Rect
 		hasRowRect := false
@@ -440,10 +715,10 @@ func (s *desktop) attachCLISidebarSelectionGlide(
 		if hasTarget {
 			relY := activeRect.Y - listRect.Y
 			relH := activeRect.H
-			if cur.inst || !st.tracked {
+			if cur.instant || !st.tracked {
 				animY.Jump(relY)
 				animH.Jump(relH)
-				if cur.inst || !st.initialized {
+				if cur.instant || !st.initialized {
 					animAlpha.Jump(1)
 				} else {
 					animAlpha.Animate(1, fadeAnim)
@@ -461,7 +736,7 @@ func (s *desktop) attachCLISidebarSelectionGlide(
 			if !hasActiveTab {
 				st.initialized = true
 			}
-			if cur.inst || !st.tracked {
+			if cur.instant || !st.tracked {
 				animAlpha.Jump(0)
 			} else {
 				animAlpha.Animate(0, fadeAnim)

@@ -1715,4 +1715,13 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 		s.setNarrowPage(1)
 	})
 	s.threadContextMenu(row, t, rowMeta.Peek().rawBranch, false)
+	ui.Dynamic(func() {
+		var tree sidebarDAGTree
+		if rx.desktopDAGTree != nil {
+			tree = rx.desktopDAGTree.Get()
+		} else {
+			tree = s.desktopSidebarDAGTreeReactive()
+		}
+		s.sidebarDAGCallerGroup(tree, "thread:"+t.ID, 14)
+	})
 }

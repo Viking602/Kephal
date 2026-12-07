@@ -93,6 +93,11 @@ type prefs struct {
 	WindowWidth, WindowHeight    int
 	WindowMaximized              bool
 	WindowCustomSize             bool
+	Project                      string `json:",omitempty"`
+	CLIMode                      bool   `json:",omitempty"`
+	ActiveCLIBlockID             string `json:",omitempty"`
+	WorkspaceTabs                []int  `json:",omitempty"`
+	WorkspacePage                int    `json:",omitempty"`
 }
 
 func (p prefs) glassTransparency() int {
@@ -158,6 +163,7 @@ func clonePrefs(p prefs) prefs {
 	p.PinnedAgents = slices.Clone(p.PinnedAgents)
 	p.HiddenAgents = slices.Clone(p.HiddenAgents)
 	p.AgentOrder = slices.Clone(p.AgentOrder)
+	p.WorkspaceTabs = slices.Clone(p.WorkspaceTabs)
 	return p
 }
 
@@ -193,6 +199,11 @@ func prefsEqual(a, b prefs) bool {
 		a.WindowHeight == b.WindowHeight &&
 		a.WindowMaximized == b.WindowMaximized &&
 		a.WindowCustomSize == b.WindowCustomSize &&
+		a.Project == b.Project &&
+		a.CLIMode == b.CLIMode &&
+		a.ActiveCLIBlockID == b.ActiveCLIBlockID &&
+		a.WorkspacePage == b.WorkspacePage &&
+		slices.Equal(a.WorkspaceTabs, b.WorkspaceTabs) &&
 		slices.Equal(a.CustomWallpapers, b.CustomWallpapers) &&
 		maps.Equal(a.Settled, b.Settled) &&
 		maps.Equal(a.FavoriteModels, b.FavoriteModels) &&
@@ -465,6 +476,7 @@ type desktop struct {
 	computer                     computerUIState
 	relay                        relayUIState
 	cliTerm                      cliSettingsUIState
+	sandboxUI                    sandboxSettingsUIState
 	mp                           modelProvidersUIState
 	workbench                    workbenchUIState
 	paletteOpen                  bool
@@ -719,11 +731,8 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 	if s.prefs.Settled == nil {
 		s.prefs.Settled = make(map[string]bool)
 	}
-		s.rxInit()
-		s.lastPrefs = clonePrefs(s.prefs)
-		s.selected = s.prefs.Thread
-		s.rxInit().selected.Set(s.selected)
-		s.target.Store(s.selected)
+	s.lastPrefs = clonePrefs(s.prefs)
+	s.applyRestoredPrefs()
 	var closeOnce sync.Once
 	shutdownAll := func() {
 		closeOnce.Do(func() {
@@ -990,6 +999,7 @@ func (s *desktop) watch() {
 				s.loadInstallStatus()
 				s.loadAuthStatus()
 				s.refreshDAGRuns("")
+				s.refreshTernStatusForce(true)
 				if !s.initialViewApplied && strings.EqualFold(strings.TrimSpace(os.Getenv("KEPHAL_INITIAL_VIEW")), "dag") {
 					s.initialViewApplied = true
 					s.setWorkbenchMode(workbenchDAG)
@@ -1327,7 +1337,7 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 				view.rxInit().delegations.Set(view.delegations)
 			}
 			s.refreshPanel()
-			if s.prefs.BottomTab == 1 {
+			if s.prefs.BottomTab == 1 || (s.prefs.ShowWorkspace && s.page == wsPageTerminal) {
 				s.tryAttachTerminal(t.ID)
 			}
 		}
@@ -1663,6 +1673,31 @@ func (s *desktop) closeSessionSidePanels() {
 	s.imageViewer.open = false
 	s.rxInit().imageViewerOpen.Set(false)
 	s.panelResetAnim = true
+}
+
+func (s *desktop) applyRestoredPrefs() {
+	rx := s.rxInit()
+	s.setSelected(s.prefs.Thread)
+	s.setProject(s.prefs.Project)
+	s.target.Store(s.selected)
+	if s.prefs.CLIMode {
+		s.workbench.cliMode = true
+		s.workbench.mode = workbenchCLI
+		s.workbench.activeBlockID = s.prefs.ActiveCLIBlockID
+		s.wbRx().activeBlockID.Set(s.workbench.activeBlockID)
+		rx.cliMode.Set(true)
+		rx.workbenchMode.Set(workbenchCLI)
+	}
+	if len(s.prefs.WorkspaceTabs) > 0 || s.prefs.WorkspacePage == wsPageLauncher {
+		s.wsOpenTabs = slices.Clone(s.prefs.WorkspaceTabs)
+		page := s.prefs.WorkspacePage
+		if page != wsPageLauncher && !slices.Contains(s.wsOpenTabs, page) {
+			page = s.wsOpenTabs[0]
+		}
+		s.setPage(page)
+	}
+	rx.showWorkspace.Set(s.prefs.ShowWorkspace)
+	s.bumpWorkbench()
 }
 
 func (s *desktop) persistLayout() {

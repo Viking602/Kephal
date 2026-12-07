@@ -16,6 +16,7 @@ import (
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"kephal/internal/app"
+	"kephal/internal/store"
 	"kephal/internal/tern"
 	"kephal/internal/ui/kubai"
 )
@@ -109,30 +110,32 @@ type workbenchUIState struct {
 	cliMode bool   // false = GUI 模式 (原生对话栏), true = CLI 模式 (多标签 Tern 终端代替 GUI 栏)
 
 	// Tern / Multi-Host CLI state
-	ternStatus        app.TernStatus
-	ternLoading       bool
-	ternLoaded        bool
-	ternFetchedAt     time.Time
-	ternStatusGen     uint64
-	composingCLI      bool   // true = 右侧主舞台显示「CLI Agent 对话启动台」（对标 GUI 新建会话页）
-	cliComposeGen     int    // bumped when intentionally entering CLI Launchpad
-	wsOverlayOpen     bool   // true when narrow floating Workspace sheet overlays the stage
-	cliAgent          string // "claude", "codex", "agy", "shell"
-	cliPromptDraft    string
-	cliPromptFocus    bool
-	cliProjMenuOpen   bool
-	cliAgentMenuOpen  bool
-	cliHostMenuOpen   bool
-	cliShellMenuOpen  bool
-	topBranchMenuOpen bool
-	lastSeenSpawnBlk  string
-	activeBlockID     string
-	activeCaptText    string
-	ternInputDraft    string
-	ternWebView       *mygo.WebView
-	ternWebViewURL    string
-	cliPTYs           map[string]*cliPTYClientView
-	closingBlocks     map[string]struct{}
+	ternStatus          app.TernStatus
+	ternLoading         bool
+	ternLoaded          bool
+	ternFetchedAt       time.Time
+	ternStatusGen       uint64
+	initialCLIRecovered bool
+	sidebarDAGDeletes   []app.DAGRunDeleteParams
+	composingCLI        bool   // true = 右侧主舞台显示「CLI Agent 对话启动台」（对标 GUI 新建会话页）
+	cliComposeGen       int    // bumped when intentionally entering CLI Launchpad
+	wsOverlayOpen       bool   // true when narrow floating Workspace sheet overlays the stage
+	cliAgent            string // "claude", "codex", "agy", "shell"
+	cliPromptDraft      string
+	cliPromptFocus      bool
+	cliProjMenuOpen     bool
+	cliAgentMenuOpen    bool
+	cliHostMenuOpen     bool
+	cliShellMenuOpen    bool
+	topBranchMenuOpen   bool
+	lastSeenSpawnBlk    string
+	activeBlockID       string
+	activeCaptText      string
+	ternInputDraft      string
+	ternWebView         *mygo.WebView
+	ternWebViewURL      string
+	cliPTYs             map[string]*cliPTYClientView
+	closingBlocks       map[string]struct{}
 
 	// CLI Mode & Workbench transitions (deterministic, strictly 0-FPS settling)
 	stageAnim       settingsRevealAnim
@@ -140,6 +143,9 @@ type workbenchUIState struct {
 	cliSubViewAnim  settingsRevealAnim
 	cliAgentAnim    settingsRevealAnim
 	cliComposeAnim  cliComposeStaggerState
+	cliLiveDotAnim  presenceAnim
+	dagNavBadgeAnim presenceAnim
+	dagStageSize    ui.Reader[ui.Size]
 	lastStageOrder  int
 	cliTabRects     map[string]ui.Rect
 	cliListRect     ui.Rect
@@ -274,9 +280,13 @@ func (s *desktop) wbRx() *workbenchSignals {
 	return w.rx
 }
 
-func (s *desktop) bumpBoard()     { bumpU64(s.wbRx().boardRev); s.bumpWorkbench() }
-func (s *desktop) bumpCLI()       { bumpU64(s.wbRx().cliRev); s.bumpWorkbench(); s.bumpCLITerm() }
-func (s *desktop) bumpDAG()       { bumpU64(s.wbRx().dagRev); bumpU64(s.wbRx().dagCanvasRev); s.bumpWorkbench() }
+func (s *desktop) bumpBoard() { bumpU64(s.wbRx().boardRev); s.bumpWorkbench() }
+func (s *desktop) bumpCLI()   { bumpU64(s.wbRx().cliRev); s.bumpWorkbench(); s.bumpCLITerm() }
+func (s *desktop) bumpDAG() {
+	bumpU64(s.wbRx().dagRev)
+	bumpU64(s.wbRx().dagCanvasRev)
+	s.bumpWorkbench()
+}
 func (s *desktop) bumpDAGCanvas() { bumpU64(s.wbRx().dagCanvasRev) }
 func (s *desktop) bumpNS()        { bumpU64(s.wbRx().nsRev); bumpU64(s.wbRx().dagRev); s.bumpWorkbench() }
 
@@ -310,6 +320,8 @@ func (s *desktop) selectWorkbenchProject(projectID string) {
 		return
 	}
 	s.setProject(projectID)
+	s.prefs.Project = projectID
+	s.persistLayout()
 	if s.workbench.mode == workbenchBoard {
 		s.workbench.selectedTaskID = ""
 		s.wbRx().selectedTaskID.Set("")
@@ -343,13 +355,19 @@ func (s *desktop) openNewCLISession() {
 	if s.workbench.cliAgent == "" {
 		s.workbench.cliAgent = "claude"
 	}
-	if s.project == "" {
+	if only := s.sidebarSingleFilterProjectID(); only != "" {
+		// Exactly one project is selected in the sidebar scope: new terminals start there.
+		s.setProject(only)
+	} else if s.project == "" {
 		if vis := s.sortedVisibleProjects(); len(vis) > 0 {
 			s.setProject(vis[0].ID)
 		} else if len(s.snapshot.Projects) > 0 {
 			s.setProject(s.snapshot.Projects[0].ID)
 		}
 	}
+	s.prefs.CLIMode = true
+	s.prefs.Project = s.project
+	s.persistLayout()
 	s.workbench.cliComposeGen++
 
 	rx := s.rxInit()
@@ -381,6 +399,8 @@ func (s *desktop) setWorkbenchMode(mode string) {
 		s.workbench.cliMode = false
 		s.workbench.composingCLI = false
 	}
+	s.prefs.CLIMode = s.workbench.cliMode
+	s.persistLayout()
 	changed := s.workbench.mode != mode
 	if changed {
 		s.workbench.mode = mode
@@ -530,7 +550,7 @@ func (s *desktop) submitManualBoardTask() {
 	}
 	wf := s.workbench.newTaskWorkflow
 	if wf == "" {
-		wf = "pr_merge"
+		wf = "direct_cli"
 	}
 	col := s.workbench.newTaskColumn
 	if col == "" {
@@ -760,7 +780,7 @@ func (s *desktop) selectBoardTask(it app.BoardItem) {
 	}
 	s.workbench.editTaskWorkflow = it.Workflow
 	if s.workbench.editTaskWorkflow == "" {
-		s.workbench.editTaskWorkflow = "pr_merge"
+		s.workbench.editTaskWorkflow = "direct_cli"
 	}
 	s.workbench.editTaskColumn = it.Column
 	if s.workbench.editTaskColumn == "" {
@@ -898,8 +918,10 @@ func (s *desktop) wbLiquidPillBtn(key string, label func() string, icon *ui.SVG,
 // sidebarModeNav renders the spacious full-width independent rows for [任务看板] and [DAG 编排]
 // in the Left Sidebar (the [GUI | CLI] mode switch lives solely in the top command bar).
 func (s *desktop) sidebarModeNav() {
-	rx := s.rxInit()
+	c := ui.Current()
 	wrx := s.wbRx()
+	anim := &s.workbench.dagNavBadgeAnim
+	ui.OnCleanup(anim.stopTick)
 
 	// Classic Codex App top nav list: calm, flat, full-width borderless macOS rows
 	// (34px height, 13.5px legible text, 15.5px line icons, zero heavy outer boxes).
@@ -925,35 +947,35 @@ func (s *desktop) sidebarModeNav() {
 			lbl := s.trPairSig(it.en, it.zh)
 			hovered := ui.NewSignal(false)
 
-			badgeState := func() (count int, accent, warn bool) {
-				_ = rx.workbenchRev.Get()
+			type badgeState struct {
+				count      int
+				waiting    bool
+				visibility presenceFrame
+			}
+			badge := ui.NewMemo(func() badgeState {
+				state := badgeState{}
 				if it.mode == workbenchBoard {
 					_ = wrx.boardRev.Get()
 					for _, b := range s.workbench.boardState.Items {
 						if b.Column != "done" {
-							count++
+							state.count++
 						}
 					}
-					return count, false, false
+					state.visibility = presenceFrame{1, state.count > 0}
+					return state
 				}
 				_ = wrx.dagRev.Get()
-				activeCount := 0
-				waitingHuman := false
 				for _, r := range s.workbench.dag.runs {
-					st := tern.DAGRunExecState(strings.TrimSpace(r.State))
-					if st == tern.RunRunning || st == tern.RunWaitingHuman {
-						activeCount++
-						if st == tern.RunWaitingHuman {
-							waitingHuman = true
-						}
+					if isDAGRunActiveState(r.State) {
+						state.count++
+						state.waiting = state.waiting || strings.TrimSpace(r.State) == string(tern.RunWaitingHuman)
 					}
 				}
-				count = len(s.workbench.dag.runs)
-				if activeCount > 0 {
-					count = activeCount
-				}
-				return count, activeCount > 0 && !waitingHuman, waitingHuman
-			}
+				prog, visible := anim.eval(c, state.count > 0, uiMotionDur,
+					s.reduceMotionIn(c), s.pal().InstantTransition || s.themeWaveActive())
+				state.visibility = presenceFrame{prog, visible}
+				return state
+			})
 
 			btn := ui.ButtonBase().Key(it.key).Label(lbl).Style(
 				style.Width(style.Fill),
@@ -972,10 +994,7 @@ func (s *desktop) sidebarModeNav() {
 					if hovered.Get() {
 						bg = p.SidebarRowHover
 					}
-					if s.reduceMotion() {
-						return style.Background(bg)
-					}
-					return style.Of(style.Background(bg), p.TransitionAttr)
+					return style.Of(style.Background(bg), uiMotionTransition(p, s.reduceMotionIn(c)))
 				}),
 			)
 			btn.OnHover(func(in bool) { hovered.Set(in) })
@@ -1006,10 +1025,7 @@ func (s *desktop) sidebarModeNav() {
 						return p.Text.Alpha(0.88)
 					}),
 				)
-				ui.Show(func() bool {
-					cnt, _, _ := badgeState()
-					return cnt > 0
-				}, func() {
+				ui.Show(func() bool { return badge.Get().visibility.visible }, func() {
 					ui.Row().Style(
 						style.Height(18),
 						style.MinWidth(18),
@@ -1018,13 +1034,17 @@ func (s *desktop) sidebarModeNav() {
 						style.Align(style.Center),
 						style.Justify(style.Center),
 						style.NoShrink(true),
+						ui.LiveOpacity(func() float32 { return badge.Get().visibility.progress }),
+						ui.LivePose(func() style.Transform {
+							scale := 0.84 + 0.16*badge.Get().visibility.progress
+							return style.Transform{ScaleX: scale, ScaleY: scale}
+						}),
 						style.Background(func() style.Color {
 							p := s.pal()
-							_, acc, wrn := badgeState()
-							if wrn {
+							if badge.Get().waiting {
 								return p.Warning.Alpha(0.18)
 							}
-							if acc {
+							if it.mode == workbenchDAG && badge.Get().count > 0 {
 								return p.Accent.Alpha(0.18)
 							}
 							if p.Dark {
@@ -1034,8 +1054,7 @@ func (s *desktop) sidebarModeNav() {
 						}),
 					).Children(func() {
 						ui.Text(func() string {
-							cnt, _, _ := badgeState()
-							return fmt.Sprint(cnt)
+							return fmt.Sprint(max(1, badge.Get().count))
 						}).Key(it.key+"-cnt").Style(
 							style.FontFeatures("tnum"),
 							style.FontSize(11),
@@ -1043,11 +1062,10 @@ func (s *desktop) sidebarModeNav() {
 							style.SingleLine(true),
 							style.TextColor(func() style.Color {
 								p := s.pal()
-								_, acc, wrn := badgeState()
-								if wrn {
+								if badge.Get().waiting {
 									return p.Warning
 								}
-								if acc {
+								if it.mode == workbenchDAG && badge.Get().count > 0 {
 									return p.Accent
 								}
 								return p.TextSubtle
@@ -1175,12 +1193,16 @@ func (s *desktop) sidebarCLIWorkspaceBody() {
 		ui.Current().Post(func() { s.refreshTernStatusForce(false) })
 	}
 
-	tabsFn := func() []app.TernTab {
-		_ = rx.workbenchRev.Get()
-		_ = rx.cliTermRev.Get()
+	tree := ui.NewMemoFunc(func() sidebarDAGTree {
 		_ = wrx.cliRev.Get()
-		return s.workbench.ternStatus.Tabs
-	}
+		_ = wrx.dagRev.Get()
+		_ = rx.projects.Get()
+		_ = rx.filterProject.Get()
+		_ = rx.filterActiveOnly.Get()
+		return s.terminalSidebarDAGTree()
+	}, nil)
+	tabsFn := func() []app.TernTab { return tree.Get().topTabs }
+	s.sidebarProjectScopeRow()
 
 	ui.Row().Key("sb-cli-hdr").Style(
 		style.Width(style.Fill),
@@ -1363,22 +1385,26 @@ func (s *desktop) sidebarCLIWorkspaceBody() {
 			style.Padding(2, 8, 12, 8),
 			style.Gap(2),
 		)
-		glideActive := ui.NewSignal(false)
-		tabEls := make(map[string]ui.Element)
 		s.attachCLISidebarSelectionGlide(
 			listCol,
-			tabsFn,
-			func(id string) (ui.Element, bool) {
-				el, ok := tabEls[id]
-				return el, ok
-			},
+			func() []app.TernTab { return tree.Get().visibleTabs(s) },
+			s.sidebarCLITabElement,
 			s.reduceMotion,
-			glideActive,
+			rx.sidebarCLIGlideActive,
 		)
 
 		listCol.Children(func() {
 			ui.Show(func() bool { return len(tabsFn()) == 0 }, func() {
-				emptyTitle := s.trPairSig("No running terminals", "暂无运行中的终端")
+				noTerminals := s.trPairSig("No running terminals", "暂无运行中的终端")
+				noMatches := s.trSig("No matching sessions.")
+				emptyTitle := func() string {
+					_ = wrx.cliRev.Get()
+					_ = rx.filterProject.Get()
+					if len(s.workbench.ternStatus.Tabs) > 0 && (len(s.activeFilterProjectIDs()) > 0 || rx.filterActiveOnly.Get()) {
+						return noMatches()
+					}
+					return noTerminals()
+				}
 				quickLbl := s.trPairSig("Open local shell", "打开本地 Shell")
 				qHov := ui.NewSignal(false)
 				qDis := func() bool { return !rx.connected.Get() }
@@ -1446,345 +1472,104 @@ func (s *desktop) sidebarCLIWorkspaceBody() {
 						s.spawnTernAgentTab("shell", "", "")
 					})
 				})
-			}, func() {
-				ui.For(tabsFn, func(tb app.TernTab) string { return tb.BlockID }, func(tb app.TernTab) {
-					rowHov := ui.NewSignal(false)
-					tabTitleFn := func() string {
-						_ = rx.workbenchRev.Get()
-						_ = rx.cliTermRev.Get()
-						_ = wrx.cliRev.Get()
-						return s.cliTabDisplayTitle(tb)
-					}
-					selectedFn := func() bool {
-						return wrx.activeBlockID.Get() == tb.BlockID &&
-							rx.workbenchMode.Get() == workbenchCLI &&
-							!wrx.composingCLI.Get()
-					}
-					actionClicked := false
-
-					mainBtn := ui.ButtonBase().Key("sb-tern-sel-"+tb.BlockID).Label(tabTitleFn).Style(
-						style.Width(style.Fill),
-						style.Padding(7, 8, 7, 11),
-						style.Gap(8),
-						style.Radius(radiusControl),
-						style.Align(style.Center),
-						style.BorderWidth(1),
-						style.Cursor(style.CursorPointer),
-						style.Dynamic(func() style.Attr {
-							p := s.pal()
-							tr := sidebarRowTransition(p, s.reduceMotion())
-							sel := selectedFn()
-							switch {
-							case sel && glideActive.Get():
-								return style.Of(style.Background(style.Transparent), style.BorderColor(style.Transparent), tr)
-							case sel:
-								return style.Of(style.Background(p.SidebarRowSelected), style.BorderColor(p.AccentFill.Alpha(0.32)), tr)
-							case rowHov.Get():
-								return style.Of(style.Background(p.SidebarRowHover), style.BorderColor(style.Transparent), tr)
-							default:
-								return style.Of(style.Background(style.Transparent), style.BorderColor(style.Transparent), tr)
-							}
-						}),
-					)
-					tabEls[tb.BlockID] = mainBtn
-					ui.OnCleanup(func() {
-						if tabEls[tb.BlockID] == mainBtn {
-							delete(tabEls, tb.BlockID)
-						}
-					})
-					mainBtn.OnHover(func(in bool) { rowHov.Set(in) })
-					mainBtn.Draw(func(_ *ui.Painter, r ui.Rect) {
-						if s.workbench.cliTabRects == nil {
-							s.workbench.cliTabRects = make(map[string]ui.Rect)
-						}
-						s.workbench.cliTabRects[tb.BlockID] = r
-					})
-
-					mainBtn.Children(func() {
-						ui.Box().Style(
-							style.Width(6),
-							style.Height(6),
-							style.Radius(3),
-							style.NoShrink(true),
-							style.Background(func() style.Color {
-								_ = rx.workbenchRev.Get()
-								_ = rx.cliTermRev.Get()
-								p := s.pal()
-								if tabStatus, _ := s.cliTabProgramStatus(tb); tabStatus != nil {
-									return resolveProgramStatusVisual(p, *tabStatus).dot
-								}
-								if tb.Live {
-									return p.Success
-								}
-								return p.TextSubtle.Alpha(0.55)
-							}),
-						)
-						if tb.AgentKind != "shell" {
-							runtimeLogo(cliLogoID(tb.AgentKind), 13.5)
-						} else {
-							ui.Icon(kubai.Terminal()).Style(
-								style.FontSize(13.5),
-								style.NoShrink(true),
-								style.TextColor(func() style.Color {
-									p := s.pal()
-									if selectedFn() {
-										return p.Text
-									}
-									return p.IconMuted
-								}),
-							)
-						}
-						ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1.5)).Children(func() {
-							ui.Text(tabTitleFn).Style(
-								style.FontSize(12.5),
-								style.SingleLine(true),
-								style.Ellipsis("…"),
-								style.Dynamic(func() style.Attr {
-									p := s.pal()
-									wt := style.Weight(520)
-									if selectedFn() {
-										wt = 600
-									}
-									return style.Of(style.FontWeight(wt), style.TextColor(p.Text))
-								}),
-							)
-							ui.Dynamic(func() {
-								_ = rx.workbenchRev.Get()
-								_ = rx.cliTermRev.Get()
-								_ = rx.language.Get()
-								zh := s.isZH()
-								if tabStatus, _ := s.cliTabProgramStatus(tb); tabStatus != nil {
-									stVal := *tabStatus
-									ui.Text(programStatusHeadline(stVal, zh)).Style(
-										style.FontSize(10.5),
-										style.FontWeight(560),
-										style.FontFeatures("tnum"),
-										style.SingleLine(true),
-										style.Ellipsis("…"),
-										style.TextColor(func() style.Color {
-											return resolveProgramStatusVisual(s.pal(), stVal).fg
-										}),
-									)
-									return
-								}
-								parts := make([]string, 0, 3)
-								if dir := cliShortDirName(tb.Cwd); dir != "" {
-									parts = append(parts, dir)
-								}
-								if sh := strings.TrimSpace(tb.ShellLabel); sh != "" {
-									parts = append(parts, sh)
-								}
-								if s.workbench.cliPTYs != nil {
-									if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {
-										if n := pv.term.paneCount(); n > 1 {
-											if zh {
-												parts = append(parts, fmt.Sprintf("%d 窗格", n))
-											} else {
-												parts = append(parts, fmt.Sprintf("%d panes", n))
-											}
-										}
-									}
-								}
-								if len(parts) > 0 {
-									ui.Text(strings.Join(parts, " · ")).Style(
-										style.FontSize(10),
-										style.SingleLine(true),
-										style.Ellipsis("…"),
-										style.Dynamic(func() style.Attr {
-											p := s.pal()
-											return style.Of(style.Font(p.CodeFont), style.TextColor(p.TextSubtle))
-										}),
-									)
-								}
-							})
-						})
-
-						ui.Show(func() bool { return rowHov.Get() || selectedFn() }, func() {
-							clsTip := s.trPairSig("Close terminal", "关闭终端")
-							clsHov := ui.NewSignal(false)
-							clsBtn := ui.ButtonBase().Key("sb-tern-close-"+tb.BlockID).Label(clsTip).Style(
-								style.Width(20),
-								style.Height(20),
-								style.Radius(6),
-								style.Align(style.Center),
-								style.Justify(style.Center),
-								style.NoShrink(true),
-								style.Cursor(style.CursorPointer),
-								style.Background(func() style.Color {
-									if clsHov.Get() {
-										return s.pal().DangerSurface
-									}
-									return style.Transparent
-								}),
-							)
-							clsBtn.OnHover(func(in bool) { clsHov.Set(in) })
-							clsBtn.Children(func() {
-								ui.Icon(kubai.X()).Style(
-									style.FontSize(11.5),
-									style.TextColor(func() style.Color {
-										p := s.pal()
-										if clsHov.Get() {
-											return p.Danger
-										}
-										return p.TextSubtle
-									}),
-								)
-							}).OnClick(func() {
-								actionClicked = true
-								ui.Current().Post(func() { actionClicked = false })
-								s.closeTernTab(tb.BlockID)
-							})
-						})
-					}).OnClick(func() {
-						if actionClicked {
-							actionClicked = false
-							return
-						}
-						s.workbench.composingCLI = false
-						wrx.composingCLI.Set(false)
-						s.setCLIMode(true)
-						s.selectTernTab(tb)
-					})
-					s.ternTabContextMenu(mainBtn, tb)
-				})
 			})
-			s.renderCLISidebarDAGRunsSection()
+			ui.For(tabsFn, func(tb app.TernTab) string { return tb.BlockID }, func(tb app.TernTab) {
+				s.sidebarCLITabRow(tb, 0)
+				ui.Dynamic(func() { s.sidebarDAGCallerGroup(tree.Get(), "cli:"+tb.BlockID, 10) })
+			})
+			ui.Dynamic(func() { s.renderSidebarDAGSections(tree.Get()) })
 		})
 	})
 }
 
-func (s *desktop) renderCLISidebarDAGRunsSection() {
-	rx := s.rxInit()
-	wrx := s.wbRx()
-	ui.Dynamic(func() {
-		_ = rx.workbenchRev.Get()
-		_ = wrx.dagRev.Get()
-		_ = rx.language.Get()
-		runs := s.workbench.dag.runs
-		if len(runs) == 0 {
+func isDAGRunActiveState(state string) bool {
+	st := tern.DAGRunExecState(strings.TrimSpace(state))
+	return st == tern.RunRunning || st == tern.RunWaitingHuman
+}
+
+func (s *desktop) closeSidebarDAGRun(runID string) {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return
+	}
+	s.deleteSidebarDAGRuns(app.DAGRunDeleteParams{RunID: runID}, func(r store.DAGRunRecord) bool {
+		return r.ID == runID
+	})
+}
+
+// clearSidebarDAGHistory clears the finished runs listed by one sidebar history.
+func (s *desktop) clearSidebarDAGHistory(runs []store.DAGRunRecord) {
+	drop := make(map[string]bool, len(runs))
+	ids := make([]string, 0, len(runs))
+	for _, r := range runs {
+		state := tern.DAGRunExecState(strings.TrimSpace(r.State))
+		if r.ID != "" && state.IsTerminal() && !drop[r.ID] {
+			drop[r.ID] = true
+			ids = append(ids, r.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	s.deleteSidebarDAGRuns(app.DAGRunDeleteParams{FinishedRunIDs: ids}, func(r store.DAGRunRecord) bool {
+		return drop[r.ID] && tern.DAGRunExecState(strings.TrimSpace(r.State)).IsTerminal()
+	})
+}
+
+func (s *desktop) clearFinishedSidebarDAGRuns() {
+	s.deleteSidebarDAGRuns(app.DAGRunDeleteParams{ClearFinished: true}, func(r store.DAGRunRecord) bool {
+		return !isDAGRunActiveState(r.State)
+	})
+}
+
+func (s *desktop) deleteSidebarDAGRuns(params app.DAGRunDeleteParams, remove func(store.DAGRunRecord) bool) {
+	w := &s.workbench
+	d := &w.dag
+	removedActive := params.RunID != "" && d.activeRunID == params.RunID
+	kept := make([]store.DAGRunRecord, 0, len(d.runs))
+	for _, r := range d.runs {
+		if remove(r) {
+			removedActive = removedActive || r.ID == d.activeRunID
+		} else {
+			kept = append(kept, r)
+		}
+	}
+	d.runs = kept
+	if removedActive {
+		d.activeRunID = ""
+		d.activeRun = nil
+	}
+	s.bumpDAG()
+	if s.writes == nil || !s.connected {
+		return
+	}
+	// Apply only the final response so concurrent clicks keep all optimistic removals.
+	w.sidebarDAGDeletes = append(w.sidebarDAGDeletes, params)
+	if len(w.sidebarDAGDeletes) == 1 {
+		s.sendSidebarDAGDelete()
+	}
+}
+
+func (s *desktop) sendSidebarDAGDelete() {
+	w := &s.workbench
+	params := w.sidebarDAGDeletes[0]
+	var res app.DAGRunListResult
+	s.callQuiet("dag.run.delete", params, &res, func(err error) {
+		w.sidebarDAGDeletes[0] = app.DAGRunDeleteParams{}
+		w.sidebarDAGDeletes = w.sidebarDAGDeletes[1:]
+		if err != nil {
+			s.pushErrorToast(err.Error())
+		}
+		if len(w.sidebarDAGDeletes) != 0 {
+			s.sendSidebarDAGDelete()
 			return
 		}
-		zh := s.isZH()
-		hdr := "DAG Runs"
-		if zh {
-			hdr = "DAG 编排运行"
+		if err != nil {
+			s.refreshDAGRuns(w.dag.activeRunID)
+			return
 		}
-		ui.Row().Key("sb-cli-dag-hdr").Style(
-			style.Width(style.Fill),
-			style.Padding(10, 8, 4, 8),
-			style.Align(style.Center),
-			style.Gap(6),
-		).Children(func() {
-			ui.Icon(kubai.GitBranch()).Style(
-				style.FontSize(11),
-				style.NoShrink(true),
-				style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
-			)
-			ui.Textf("%s · %d", hdr, len(runs)).Style(
-				style.FontSize(10.5),
-				style.FontWeight(600),
-				style.SingleLine(true),
-				style.Grow(1),
-				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
-			)
-		})
-		limit := min(len(runs), 5)
-		for i := 0; i < limit; i++ {
-			r := runs[i]
-			title := firstNonEmptyUI(r.WorkflowName, r.WorkflowID, r.ID)
-			actionClicked := false
-			hov := ui.NewSignal(false)
-
-			rowBtn := ui.ButtonBase().Key("sb-cli-dag-run-"+r.ID).Label(title).Style(
-				style.Width(style.Fill),
-				style.Padding(6, 8, 6, 10),
-				style.Gap(7),
-				style.Radius(radiusControl),
-				style.Align(style.Center),
-				style.BorderWidth(1),
-				style.BorderColor(style.Transparent),
-				style.Cursor(style.CursorPointer),
-				style.Dynamic(func() style.Attr {
-					p := s.pal()
-					bg := style.Transparent
-					if hov.Get() {
-						bg = p.SidebarRowHover
-					}
-					return style.Of(style.Background(bg), sidebarRowTransition(p, s.reduceMotion()))
-				}),
-			)
-			rowBtn.OnHover(func(in bool) { hov.Set(in) })
-			rowBtn.Children(func() {
-				ui.Box().Style(
-					style.Width(6),
-					style.Height(6),
-					style.Radius(3),
-					style.NoShrink(true),
-					style.Background(func() style.Color { return dagRunStateColor(r.State, s.pal()) }),
-				)
-				ui.Icon(kubai.Terminal()).Style(
-					style.FontSize(12),
-					style.NoShrink(true),
-					style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
-				)
-				ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
-					ui.Text(title).Style(
-						style.FontSize(12),
-						style.FontWeight(540),
-						style.SingleLine(true),
-						style.Ellipsis("…"),
-						style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
-					)
-					ui.Textf("%s · %s", r.ID, r.State).Style(
-						style.FontSize(9.5),
-						style.SingleLine(true),
-						style.Ellipsis("…"),
-						style.Dynamic(func() style.Attr {
-							p := s.pal()
-							return style.Of(style.Font(p.CodeFont), style.TextColor(p.TextSubtle))
-						}),
-					)
-				})
-				ui.Show(hov.Get, func() {
-					dagTip := s.trPairSig("Open in DAG", "查看 DAG 画布")
-					dagHov := ui.NewSignal(false)
-					dagBtn := ui.ButtonBase().Key("sb-cli-dag-open-"+r.ID).Label(dagTip).Style(
-						style.Width(20),
-						style.Height(20),
-						style.Radius(6),
-						style.Align(style.Center),
-						style.Justify(style.Center),
-						style.NoShrink(true),
-						style.Cursor(style.CursorPointer),
-						style.Background(func() style.Color {
-							if dagHov.Get() {
-								return s.pal().AccentSurface
-							}
-							return style.Transparent
-						}),
-					)
-					dagBtn.OnHover(func(in bool) { dagHov.Set(in) })
-					dagBtn.Children(func() {
-						ui.Icon(kubai.GitBranch()).Style(
-							style.FontSize(11),
-							style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
-						)
-					}).OnClick(func() {
-						actionClicked = true
-						ui.Current().Post(func() { actionClicked = false })
-						s.workbench.dag.activeRunID = r.ID
-						s.loadDAGRunSnapshot(r.ID, true)
-						s.setWorkbenchMode(workbenchDAG)
-					})
-				})
-			}).OnClick(func() {
-				if actionClicked {
-					actionClicked = false
-					return
-				}
-				s.openDAGNodeInTerminal(r.ID, "", 0, "logs")
-			})
-		}
+		w.dag.runs = res.Runs
+		s.bumpDAG()
 	})
 }
 
@@ -1817,6 +1602,36 @@ func boardWorkflowLabel(wf string, zh bool) string {
 	default:
 		return strings.TrimSpace(wf)
 	}
+}
+
+func (s *desktop) availableBoardWorkflowOptions(current string, zh bool) []app.DAGWorkflowMeta {
+	seen := make(map[string]struct{})
+	var opts []app.DAGWorkflowMeta
+	add := func(id, name string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		if strings.TrimSpace(name) == "" {
+			name = boardWorkflowLabel(id, zh)
+		}
+		opts = append(opts, app.DAGWorkflowMeta{ID: id, Name: name})
+	}
+	add("direct_cli", boardWorkflowLabel("direct_cli", zh))
+	for _, wf := range s.workbench.dag.workflows {
+		add(wf.ID, wf.Name)
+	}
+	for _, wf := range s.workbench.ternStatus.Workflows {
+		add(wf.ID, wf.Name)
+	}
+	if cur := strings.TrimSpace(current); cur != "" {
+		add(cur, boardWorkflowLabel(cur, zh))
+	}
+	return opts
 }
 
 func boardSourceLabel(src string, zh bool) string {
@@ -1901,7 +1716,7 @@ func (s *desktop) taskBoardStage() {
 		s.workbench.newTaskAgent = "claude"
 	}
 	if s.workbench.newTaskWorkflow == "" {
-		s.workbench.newTaskWorkflow = "pr_merge"
+		s.workbench.newTaskWorkflow = "direct_cli"
 	}
 	if s.workbench.newTaskColumn == "" {
 		s.workbench.newTaskColumn = "backlog"
@@ -3083,14 +2898,15 @@ func (s *desktop) renderManualTaskComposer() {
 					style.SingleLine(true),
 					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
 				)
-				for _, wf := range []string{"pr_merge", "bug_fix", "feature", "direct_cli"} {
-					w := wf
+				ui.For(func() []app.DAGWorkflowMeta {
+					_ = wrx.dagRev.Get()
+					_ = wrx.cliRev.Get()
+					_ = rx.language.Get()
+					return s.availableBoardWorkflowOptions(wrx.newTaskWorkflow.Get(), s.isZH())
+				}, func(wf app.DAGWorkflowMeta) string { return wf.ID }, func(wf app.DAGWorkflowMeta) {
+					w := wf.ID
 					activeFn := func() bool { return wrx.newTaskWorkflow.Get() == w }
-					lblFn := func() string {
-						_ = rx.language.Get()
-						return boardWorkflowLabel(w, s.isZH())
-					}
-					pill := ui.ButtonBase().Key("board-new-wf-"+w).Label(lblFn).Style(
+					pill := ui.ButtonBase().Key("board-new-wf-"+w).Label(wf.Name).Style(
 						style.Height(26),
 						style.Padding(0, 8),
 						style.Radius(7),
@@ -3107,7 +2923,7 @@ func (s *desktop) renderManualTaskComposer() {
 						}),
 					)
 					pill.Children(func() {
-						ui.Text(lblFn).Style(
+						ui.Text(wf.Name).Style(
 							style.FontSize(11),
 							style.FontWeight(540),
 							style.SingleLine(true),
@@ -3123,7 +2939,7 @@ func (s *desktop) renderManualTaskComposer() {
 						s.workbench.newTaskWorkflow = w
 						wrx.newTaskWorkflow.Set(w)
 					})
-				}
+				})
 
 				ui.Spacer()
 
@@ -4487,14 +4303,15 @@ func (s *desktop) renderBoardTaskInspector(it app.BoardItem) {
 						})
 					})
 					ui.Row().Style(style.Width(style.Fill), style.Wrap(true), style.Gap(5)).Children(func() {
-						for _, wf := range []string{"pr_merge", "bug_fix", "feature", "direct_cli"} {
-							w := wf
+						ui.For(func() []app.DAGWorkflowMeta {
+							_ = wrx.dagRev.Get()
+							_ = wrx.cliRev.Get()
+							_ = rx.language.Get()
+							return s.availableBoardWorkflowOptions(wrx.editTaskWorkflow.Get(), s.isZH())
+						}, func(wf app.DAGWorkflowMeta) string { return wf.ID }, func(wf app.DAGWorkflowMeta) {
+							w := wf.ID
 							activeFn := func() bool { return wrx.editTaskWorkflow.Get() == w }
-							lblFn := func() string {
-								_ = rx.language.Get()
-								return boardWorkflowLabel(w, s.isZH())
-							}
-							pill := ui.ButtonBase().Key("board-insp-wf-"+w).Label(lblFn).Style(
+							pill := ui.ButtonBase().Key("board-insp-wf-"+w).Label(wf.Name).Style(
 								style.Height(25),
 								style.Padding(0, 8),
 								style.Radius(6.5),
@@ -4511,7 +4328,7 @@ func (s *desktop) renderBoardTaskInspector(it app.BoardItem) {
 								}),
 							)
 							pill.Children(func() {
-								ui.Text(lblFn).Style(
+								ui.Text(wf.Name).Style(
 									style.FontSize(11),
 									style.FontWeight(540),
 									style.SingleLine(true),
@@ -4527,7 +4344,7 @@ func (s *desktop) renderBoardTaskInspector(it app.BoardItem) {
 								s.workbench.editTaskWorkflow = w
 								wrx.editTaskWorkflow.Set(w)
 							})
-						}
+						})
 					})
 				})
 

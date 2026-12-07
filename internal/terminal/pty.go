@@ -5,6 +5,9 @@ import (
 	"os"
 	"runtime"
 	"strings"
+
+	"kephal/internal/domain"
+	agent "kephal/internal/runtime"
 )
 
 // Size is the character grid and, when known, its device-pixel cell size.
@@ -67,17 +70,17 @@ func terminalEnv(opts Options) []string {
 }
 
 // buildPTYEnv strips any inherited OSC7577_TOKEN from base and opts.Env before
-// injecting this PTY pane's fresh per-pane token (Design 8.4 Role 1).
+// injecting this PTY pane's fresh per-pane token (Design 8.4 Role 1), and
+// replaces any base entries overridden by terminalEnv(opts) through the same
+// runtime.BuildEnv merge every other child process uses.
 func buildPTYEnv(base []string, opts Options, osc7577Token string) []string {
-	out := make([]string, 0, len(base)+len(opts.Env)+6)
-	for _, kv := range base {
-		name, _, _ := strings.Cut(kv, "=")
-		if strings.EqualFold(name, OSC7577TokenEnv) {
-			continue
-		}
-		out = append(out, kv)
+	overrides := terminalEnv(opts)
+	extra := make([]domain.EnvVar, 0, len(overrides))
+	for _, kv := range overrides {
+		name, value, _ := strings.Cut(kv, "=")
+		extra = append(extra, domain.EnvVar{Key: name, Value: value})
 	}
-	out = append(out, terminalEnv(opts)...)
+	out := agent.BuildEnv(base, nil, extra)
 	if osc7577Token != "" {
 		out = append(out, OSC7577TokenEnv+"="+osc7577Token)
 	}

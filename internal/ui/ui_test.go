@@ -22,6 +22,7 @@ import (
 	"kephal/internal/domain"
 	"kephal/internal/ipc"
 	agent "kephal/internal/runtime"
+	"kephal/internal/tern"
 	"kephal/internal/workspace"
 
 	"github.com/MoeForge/moego/json"
@@ -175,6 +176,8 @@ func demoDesktop() *desktop {
 		},
 	}
 	s.target.Store(s.selected)
+	s.workbench.dagTemplate = "pr_merge"
+	s.workbench.dag.plugins = tern.BuiltinNodePlugins()
 
 	view := s.session("thr-1")
 	view.loadedDraft = true

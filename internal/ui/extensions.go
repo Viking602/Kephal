@@ -132,7 +132,9 @@ type extUIState struct {
 	hookMatcher   string
 	hookCommand   string
 	hookTimeout   string
-	hookModeIdx   int // 0=Unified shim, 1=Native
+	hookModeIdx   int    // 0=Unified shim, 1=Native
+	hookScopeIdx  int    // 0=All projects, 1=One project
+	hookScopePath string // Project path for hookScopeIdx=1 (kept when editing a scoped hook)
 	hookTesting   map[string]bool
 	hookTests     map[string]domain.HookTestResult
 
@@ -490,7 +492,7 @@ func (s *desktop) resetSkillRuntimes(item domain.SkillItem) {
 
 func (s *desktop) toggleMCPEnabled(item domain.MCPItem, on bool) {
 	next := s.ext.state.Settings.Clone()
-	if item.Config.Origin == domain.OriginSharedAgents || item.Config.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Config.Origin) {
 		ov := next.SharedMCPOverrides[item.Key]
 		ov.Disabled = !on
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -511,7 +513,7 @@ func (s *desktop) toggleMCPEnabled(item domain.MCPItem, on bool) {
 
 func (s *desktop) setMCPRuntimes(item domain.MCPItem, updatedMask []string) {
 	next := s.ext.state.Settings.Clone()
-	if item.Config.Origin == domain.OriginSharedAgents || item.Config.Origin == domain.OriginProjectAgents {
+	if domain.IsAutoDiscoveredOrigin(item.Config.Origin) {
 		ov := next.SharedMCPOverrides[item.Key]
 		ov.Runtimes = updatedMask
 		if ov.Disabled || len(ov.Runtimes) > 0 {
@@ -2094,7 +2096,7 @@ func (s *desktop) settingsMCPRow(p palette, item domain.MCPItem, dividerBelow, n
 					s.probeMCPItem(srv)
 				})
 
-				if srv.Origin != domain.OriginSharedAgents && srv.Origin != domain.OriginProjectAgents {
+				if !domain.IsAutoDiscoveredOrigin(srv.Origin) {
 					editBtn := ui.ButtonBase().Key("ext-mcp-edit-"+item.Key).Label(s.trSig("Edit")).Style(
 						style.Width(26), style.Height(26), style.Radius(7),
 						style.Align(style.Center), style.Justify(style.Center),
@@ -2368,7 +2370,6 @@ func (s *desktop) settingsMCPFormCard() {
 }
 
 func (s *desktop) settingsHostImportSection(narrow func() bool) {
-	_ = narrow
 	rx := s.rxInit()
 	ex := s.extRx()
 
@@ -2389,6 +2390,21 @@ func (s *desktop) settingsHostImportSection(narrow func() bool) {
 			style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
 			style.Grow(1), style.MinWidth(0),
 		)
+	})
+
+	ui.Row().Key("ext-host-live-row").Style(
+		style.Width(style.Fill), style.Padding(10, 14), style.Gap(12), style.Radius(11), style.Align(style.Center), style.Wrap(narrow),
+		style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+			return style.Of(style.Background(settingsGlassTint(p, 0.44, 0.34)), style.BorderColor(settingsGlassCardBorder(p)),
+				uiMotionTransition(p, s.reduceMotion()))
+		}),
+	).Children(func() {
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(3)).Children(func() {
+			ui.Text(s.trSig("Follow host config live")).Style(style.FontSize(13), style.FontWeight(580), style.TextColor(func() style.Color { return s.pal().Text }))
+			ui.Text(s.trSig("Load the hooks, MCP servers and enabled Claude plugins each CLI loads natively at every launch (Live), without copying them. Switch single items off below, or Import a copy to manage it in Kephal; an item never loads twice. Pi hooks and non-Claude plugins: not supported live.")).
+				Style(style.FontSize(11), style.LineHeight(1.4), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
+		})
+		nebulaToggleSwitch(s.pal, "ext-host-live-global", s.trSig("Follow host config live"), s.hostLiveEnabled, s.extSaving, s.setHostLive)
 	})
 
 	// Host kind segmented bar
@@ -2741,27 +2757,9 @@ func (s *desktop) settingsHostImportSection(narrow func() bool) {
 									)
 								}
 							})
-							if item.Imported {
-								ui.Row().Style(
-									style.Padding(4, 10), style.Gap(4), style.Radius(999), style.BorderWidth(1),
-									style.Background(s.palColor(func(pal palette) style.Color { return pal.SuccessSurface })),
-									style.BorderColor(s.palColor(func(pal palette) style.Color { return pal.Success.Alpha(0.25) })),
-								).Children(func() {
-									ui.Icon(kubai.Check()).Style(
-										style.FontSize(11),
-										style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Success })),
-									)
-									ui.Text(s.tr("Imported")).Style(
-										style.FontSize(11), style.FontWeight(560),
-										style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Success })),
-										style.SingleLine(true),
-									)
-								})
-							} else {
-								settingsGlassButton(p, "ext-imp-mcp-"+item.Key, s.tr("Import"), kubai.Download(), true, s.ext.saving, false, func() {
-									s.importHostMCPCandidate(item)
-								})
-							}
+							s.hostItemControls("mcp", item.Key, item.State, item.StateNote, item.Imported, true, s.extSaving, func() {
+								s.importHostMCPCandidate(item)
+							})
 						})
 						if idx < len(mcps)-1 {
 							ui.Box().Style(
@@ -2785,6 +2783,8 @@ func (s *desktop) extensionOriginBadge(p palette, origin domain.ExtensionOrigin)
 			return s.tr("Shared")
 		case domain.OriginProjectAgents:
 			return s.tr("Project shared")
+		case domain.OriginProjectClaude, domain.OriginProjectCodex, domain.OriginProjectDim:
+			return fmt.Sprintf(s.tr("Project · %s"), runtimeShortName(domain.RuntimeIDFromProjectOrigin(origin)))
 		default:
 			if rt := domain.RuntimeIDFromHostOrigin(origin); rt != "" {
 				if _, ok := domain.RuntimeByID(rt); ok {
@@ -2799,7 +2799,7 @@ func (s *desktop) extensionOriginBadge(p palette, origin domain.ExtensionOrigin)
 		switch origin {
 		case domain.OriginSharedAgents:
 			return pal.SuccessSurface, pal.Success
-		case domain.OriginProjectAgents:
+		case domain.OriginProjectAgents, domain.OriginProjectClaude, domain.OriginProjectCodex, domain.OriginProjectDim:
 			return pal.WarningSurface, pal.Warning
 		default:
 			if domain.RuntimeIDFromHostOrigin(origin) != "" {

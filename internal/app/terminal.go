@@ -262,7 +262,15 @@ func (a *App) terminal(ctx context.Context, req ipc.Request) (any, error) {
 	s := a.terminals.sessions[p.ThreadID]
 	a.terminals.mu.Unlock()
 	if action == "status" {
-		return s != nil, nil
+		if s != nil {
+			return true, nil
+		}
+		if a.runtimeSettings().CLITerminal.ProgramResumeEnabled() && a.termResume != nil {
+			if _, ok := a.termResume.Load("thread:" + p.ThreadID + ":1"); ok {
+				return true, nil
+			}
+		}
+		return false, nil
 	}
 	if s == nil {
 		return nil, domain.ErrNotFound
@@ -346,7 +354,11 @@ func (a *App) AttachDirectTerminal(ctx context.Context, prefix string, rawParams
 		if a.cliTerms == nil {
 			return nil, domain.ErrNotFound
 		}
-		return a.cliTerms.attachDirectPTY(p)
+		return a.cliTerms.attachDirectPTY(p, func(id string) {
+			if a.termResume != nil && isBuiltinCLIBlock(id) {
+				_ = a.termResume.DeleteSession("cli:" + id)
+			}
+		})
 	default:
 		return nil, domain.ErrInvalid
 	}
@@ -396,8 +408,10 @@ func (a *App) resolveSessionTerminal(ctx context.Context, p TerminalParams) (*te
 	sessionKey := "thread:" + p.ThreadID
 	launchCmd := plainShell
 	launchDir := thread.Worktree
+	consumedResume := false
 	if resumeEnabled && a.termResume != nil {
 		if saved, ok := a.termResume.Load(sessionKey + ":1"); ok {
+			consumedResume = true
 			launchCmd = terminal.BuildResumeShellCommand(plainShell, saved)
 			if saved.Cwd != "" {
 				if info, serr := os.Stat(saved.Cwd); serr == nil && info.IsDir() {
@@ -406,13 +420,7 @@ func (a *App) resolveSessionTerminal(ctx context.Context, p TerminalParams) (*te
 			}
 		}
 	}
-	var onResume func(int, *terminal.ResumeRecord)
-	if resumeEnabled && a.termResume != nil {
-		storeRef := a.termResume
-		onResume = func(paneID int, rec *terminal.ResumeRecord) {
-			_ = storeRef.Save(fmt.Sprintf("%s:%d", sessionKey, paneID), rec)
-		}
-	}
+	onResume := a.terminalResumeSaver(sessionKey, resumeEnabled)
 	opts := terminal.Options{
 		Command:        launchCmd,
 		Dir:            launchDir,
@@ -432,6 +440,9 @@ func (a *App) resolveSessionTerminal(ctx context.Context, p TerminalParams) (*te
 	term, err := terminal.Start(opts, splitOpts)
 	if err != nil {
 		return nil, err
+	}
+	if consumedResume && a.termResume != nil {
+		_ = a.termResume.Delete(sessionKey + ":1")
 	}
 
 	var toClose []*terminalSession
@@ -560,4 +571,17 @@ func (a *App) ApplyPaneProgramStatus(paneSpec string, rec terminal.ProgramStatus
 		return false
 	}
 	return term.ApplyProgramStatus(paneID, rec)
+}
+
+// terminalResumeSaver returns the OnResumeChange callback that persists each
+// pane's OSC 7577 resume record under "<sessionKey>:<pane>", or nil when program
+// resume is off. Session terminals and built-in CLI tabs share it.
+func (a *App) terminalResumeSaver(sessionKey string, enabled bool) func(int, *terminal.ResumeRecord) {
+	if !enabled || a.termResume == nil {
+		return nil
+	}
+	store := a.termResume
+	return func(paneID int, rec *terminal.ResumeRecord) {
+		_ = store.Save(fmt.Sprintf("%s:%d", sessionKey, paneID), rec)
+	}
 }

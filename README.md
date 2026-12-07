@@ -31,7 +31,7 @@
 - **Isolated Git Worktrees & GitHub Dock** — Every session can run in its own branch and Git worktree (plain directories are also supported). Inspect inline and side-by-side per-turn diffs, browse Git Log & branch workflows, and track Pull Requests, Issues, and CI status directly inside the workspace dock.
 - **Native VT Terminal & CLI Workbench** — Built-in Go VT terminal engine rendered natively in MyGo with split panes, scrollback, **OSC 7501** Program Status Protocol (live working/blocked/done/error badges & progress), and daemon-backed reconnection — alongside a **CLI Workbench** featuring a task board, persistent **Tern** terminal tabs, and a visual **DAG workflow** canvas.
 - **Pure-Go Embedded Browser & Computer Use** — Includes a **100% pure-Go (`CGO_ENABLED=0`) CEF 158** out-of-process browser engine (`sidecar/browser-engine`) powered by `purego` and shared-memory zero-copy frames, Chrome-based web verification with DOM assertions and screenshots, and progressive-disclosure **Computer Use (CUA)** with automatic password and secure-input guards.
-- **Built-in MCP Servers, Custom Providers & Plugins** — Exposes session-scoped stdio MCP servers (`kephal`, `kephal_browser`, `kephal_computer`), routes custom OpenAI / Anthropic / Magpie model providers, and supports lifecycle hooks (`hook-shim`), **moejs** JS/TS script plugins, and Pi marketplace extensions.
+- **Built-in MCP Servers, Custom Providers & Plugins** — Exposes session-scoped stdio MCP servers (`kephal`, `kephal_browser`, `kephal_computer`), routes custom OpenAI / Anthropic / Magpie model providers, and supports lifecycle hooks (`hook-shim`; one Kephal-managed hook set enforced in every agent's isolated profile, plus the project's own `.claude` / `.codex` hook files — see [docs/lifecycle-hooks.md](docs/lifecycle-hooks.md)), **moejs** JS/TS script plugins, and Pi marketplace extensions.
 - **End-to-End Encrypted Remote Relay** — Pair remote machines via QR code or SPAKE2 (`kephal relay`) to send RPCs and proxy sessions over E2EE without opening inbound ports.
 - **Atelier Floating Island UI** — Native desktop interface built on [MyGo](https://mygo.run/docs/ui) with calibrated Liquid Glass materials, multiple themes (FireFly, Nebula Glass, Graphite), light/dark modes, bilingual UI (English / Chinese), and strict **0 FPS at rest** GPU efficiency.
 
@@ -167,6 +167,25 @@ kephal flow resolve <run_id> [node_id] --port <port> --note "LGTM" --wait
 ```
 
 Project-level packages under `.kephal/{flows,nodes}/` require interactive local trust confirmation before execution (`kephal flow trust <flow|path>` or the GUI confirmation dialog).
+
+## Sandboxing
+
+Kephal can run every agent it launches inside an OS sandbox: chat sessions, CLI terminal
+tabs, DAG agent and shell nodes, and subagents. Pick a backend in **Settings → Sandbox**.
+The page detects what is installed and shows its path and version.
+
+- Linux: Bubblewrap (bwrap), Landlock, Podman, Docker, Firejail, nsjail, systemd-run.
+- macOS: sandbox-exec.
+- Windows: detected, not supported yet.
+
+The default is **None (host)**. A sandboxed agent can write the project, sees the system
+read-only and gets a private `/tmp` and an empty `$HOME` with only its own CLI, profile,
+hook shim, MCP config and the Kephal IPC socket bound back in. Network (on by default),
+SSH agent, GPU, extra paths and per-project overrides are configurable. DAG nodes keep
+their `sandbox_cfg`, which is enforced by the selected backend; under None they run on
+the host with a *degraded* warning. A missing backend fails the launch instead of falling
+back to the host. See [docs/sandboxing.md](docs/sandboxing.md) for the backend matrix,
+policy mapping and per-OS limitations.
 
 ## Built-in MCP Servers
 

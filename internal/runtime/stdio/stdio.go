@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"kephal/internal/platform"
+	"kephal/internal/sandbox"
 )
 
 type Packet struct {
@@ -41,8 +42,22 @@ type Process struct {
 const readBufSize = 64 << 10
 
 func Open(ctx context.Context, exe, cwd string, args []string, env []string) (*Process, error) {
+	return OpenSandboxed(ctx, nil, exe, cwd, args, env)
+}
+
+// OpenSandboxed is Open with the child wrapped by sb (nil = run on the host).
+// A policy that cannot be honored fails the launch instead of silently running
+// unsandboxed.
+func OpenSandboxed(ctx context.Context, sb *sandbox.Policy, exe, cwd string, args []string, env []string) (*Process, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if sb != nil {
+		wrapped, err := sb.Wrap(sandbox.Command{Path: exe, Args: args, Dir: cwd, Env: env})
+		if err != nil {
+			return nil, err
+		}
+		exe, args, cwd, env = wrapped.Path, wrapped.Args, wrapped.Dir, wrapped.Env
 	}
 	cmd := exec.Command(exe, args...)
 	cmd.Dir, cmd.Env = cwd, env
