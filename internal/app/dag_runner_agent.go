@@ -247,7 +247,11 @@ func (r *dagAgentRunner) Run(ctx context.Context, attempt nodeAttemptSpec) ([]st
 		if detail == "" {
 			detail = fmt.Sprintf("agent run %s ended with state %s", finalRun.ID, finalRun.State)
 		}
-		return nil, truncateDAGSummary(detail, dagNodeSummaryMaxRunes), nil, fmt.Errorf("agent node %q: %s", attempt.Node.ID, detail)
+		err := fmt.Errorf("agent node %q: %s", attempt.Node.ID, detail)
+		if agent.IsAuthOrVerificationError(detail) {
+			err = dagNodeAuthError{Err: err}
+		}
+		return nil, truncateDAGSummary(detail, dagNodeSummaryMaxRunes), nil, err
 	}
 
 	// 1. Check explicit dag_node_result report.

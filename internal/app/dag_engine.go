@@ -81,6 +81,23 @@ func isRetryableNodeError(err error) bool {
 	return errors.As(err, &re)
 }
 
+// dagNodeAuthError marks an agent node that stopped because its runtime lost
+// its login (expired OAuth, signed out, account verification). Instead of
+// failing, the run is parked as interrupted, like after a daemon restart, so
+// `kephal flow resume --retry-interrupted` re-runs the node after a re-login.
+type dagNodeAuthError struct {
+	Err error
+}
+
+func (e dagNodeAuthError) Error() string { return e.Err.Error() }
+
+func (e dagNodeAuthError) Unwrap() error { return e.Err }
+
+func isAuthNodeError(err error) bool {
+	var ae dagNodeAuthError
+	return errors.As(err, &ae)
+}
+
 // nodeRunner executes a single node attempt and returns selected output ports,
 // a concise summary, optional artifact paths, or an error.
 type nodeRunner interface {
@@ -966,6 +983,11 @@ func (c *dagRunController) run(sendInitialStart bool) {
 					return
 				}
 
+			case "node_auth_lost":
+				// Park the whole run; returning stops every sibling attempt.
+				c.interruptForAuth(ev)
+				return
+
 			case "human_resolved":
 				snap, err := c.engine.app.db.GetDAGRun(c.engine.ctx, c.runID)
 				if err != nil {
@@ -1062,6 +1084,39 @@ func (c *dagRunController) run(sendInitialStart bool) {
 				return
 			}
 		}
+	}
+}
+
+// interruptForAuth parks the run as interrupted after ev's node lost its
+// runtime login. The node and every sibling that was running or queued become
+// interrupted with their attempts closed, which is the state a daemon restart
+// leaves, so `kephal flow resume --retry-interrupted` re-runs exactly them.
+func (c *dagRunController) interruptForAuth(ev dagControllerEvent) {
+	ctx := c.engine.ctx
+	snap, err := c.engine.app.db.GetDAGRun(ctx, c.runID)
+	if err != nil {
+		slog.Error("dag engine load snapshot failed", "run_id", c.runID, "error", err)
+		return
+	}
+	now := c.engine.now().Unix()
+	var nodes []store.DAGNodeStateRecord
+	for _, ns := range snap.Nodes {
+		if ns.NodeID == ev.nodeID || ns.State == string(tern.NodeRunning) || ns.State == string(tern.NodeReady) {
+			nodes = append(nodes, ns)
+		}
+	}
+	finish := interruptRunningAttempts(snap, fmt.Sprintf("interrupted: node %q lost its runtime login", ev.nodeID), now)
+	for i, fin := range finish {
+		if fin.NodeID == ev.nodeID && fin.Attempt == ev.attempt {
+			finish[i].Summary = truncateDAGSummary(ev.summary, dagNodeSummaryMaxRunes)
+			finish[i].OutputRel, finish[i].Error, finish[i].DurationMs = ev.outputRel, ev.reason, ev.durationMs
+		}
+	}
+	errText := formatDAGError("auth_expired", fmt.Sprintf(
+		"node %q lost its runtime login: %s. Log in again (e.g. /login), then run `kephal flow resume %s --retry-interrupted`",
+		ev.nodeID, ev.reason, c.runID))
+	if err := c.engine.parkDAGRunInterrupted(ctx, snap.Run, errText, nodes, finish, now); err != nil {
+		slog.Error("dag engine commit auth interrupt failed", "run_id", c.runID, "error", err)
 	}
 }
 
@@ -1231,12 +1286,16 @@ func (c *dagRunController) launchNodeAttempt(eff tern.SchedEffect) {
 		}
 
 		if runErr != nil {
+			state, kind := "failed", "node_failed"
+			if isAuthNodeError(runErr) {
+				state, kind = string(tern.NodeInterrupted), "node_auth_lost"
+			}
 			_ = writeAttemptResultJSON(attemptDir, dagAttemptResultFile{
 				DAGRunID:   c.runID,
 				NodeID:     rn.ID,
 				Attempt:    eff.Attempt,
 				Iteration:  eff.Iteration,
-				State:      "failed",
+				State:      state,
 				Summary:    summary,
 				OutputRel:  outputRel,
 				Error:      runErr.Error(),
@@ -1244,7 +1303,7 @@ func (c *dagRunController) launchNodeAttempt(eff tern.SchedEffect) {
 			})
 			select {
 			case c.evCh <- dagControllerEvent{
-				kind:       "node_failed",
+				kind:       kind,
 				nodeID:     rn.ID,
 				attempt:    eff.Attempt,
 				iteration:  eff.Iteration,
