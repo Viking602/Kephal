@@ -7,31 +7,36 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"kephal/internal/domain"
 )
 
 // ResolvedNode is the effective, snapshot-ready node configuration created by
 // merging a DAGNode instance with its referenced NodePlugin (if any).
 type ResolvedNode struct {
-	ID               string            `json:"id"`
-	PluginID         string            `json:"plugin_id,omitempty"`
-	Title            string            `json:"title"`
-	Kind             string            `json:"kind"`
-	Runner           string            `json:"runner"`
-	RunnerKind       string            `json:"runner_kind"` // "agent", "exec", "jev", "human"
-	Outputs          []string          `json:"outputs,omitempty"`
-	Prompt           string            `json:"prompt,omitempty"`
-	Command          []string          `json:"command,omitempty"`
-	ScriptName       string            `json:"script_name,omitempty"`
-	ScriptBody       string            `json:"script_body,omitempty"`
-	PluginDir        string            `json:"plugin_dir,omitempty"`
-	Sandbox          NodeSandbox       `json:"sandbox"`
-	SandboxDefaulted bool              `json:"sandbox_defaulted,omitempty"`
-	MinConfidence    float64           `json:"min_confidence,omitempty"`
-	Properties       []NodeProperty    `json:"properties,omitempty"`
-	PropValues       map[string]string `json:"prop_values,omitempty"`
-	Join             string            `json:"join,omitempty"`
-	MaxLoops         int               `json:"max_loops,omitempty"`
-	TimeoutSec       int               `json:"timeout_sec,omitempty"`
+	ID               string             `json:"id"`
+	PluginID         string             `json:"plugin_id,omitempty"`
+	Title            string             `json:"title"`
+	Kind             string             `json:"kind"`
+	Runner           string             `json:"runner"`
+	RunnerKind       string             `json:"runner_kind"` // "agent", "exec", "jev", "human"
+	Outputs          []string           `json:"outputs,omitempty"`
+	Prompt           string             `json:"prompt,omitempty"`
+	Command          []string           `json:"command,omitempty"`
+	ScriptName       string             `json:"script_name,omitempty"`
+	ScriptBody       string             `json:"script_body,omitempty"`
+	PluginDir        string             `json:"plugin_dir,omitempty"`
+	Sandbox          NodeSandbox        `json:"sandbox"`
+	SandboxDefaulted bool               `json:"sandbox_defaulted,omitempty"`
+	MinConfidence    float64            `json:"min_confidence,omitempty"`
+	Properties       []NodeProperty     `json:"properties,omitempty"`
+	PropValues       map[string]string  `json:"prop_values,omitempty"`
+	Join             string             `json:"join,omitempty"`
+	MaxLoops         int                `json:"max_loops,omitempty"`
+	TimeoutSec       int                `json:"timeout_sec,omitempty"`
+	Model            string             `json:"model,omitempty"`
+	Effort           domain.EffortLevel `json:"effort,omitempty"`
+	Extra            map[string]string  `json:"extra,omitempty"`
 }
 
 // EffectiveJoin returns the normalized join mode ("all" when unspecified).
@@ -144,7 +149,7 @@ func ResolveWorkflow(wf DAGWorkflow, plugins []NodePlugin) (ResolvedWorkflow, er
 		}
 
 		instRunner := strings.ToLower(strings.TrimSpace(node.Runner))
-		instCat := runnerCategory(instRunner, node.Kind)
+		instCat := RunnerCategory(instRunner, node.Kind)
 		pluginKind := strings.ToLower(strings.TrimSpace(plugin.Runner.Kind))
 
 		if hasPlugin && instRunner != "" && pluginKind != "" && instCat != "" && instCat != pluginKind {
@@ -158,7 +163,7 @@ func ResolveWorkflow(wf DAGWorkflow, plugins []NodePlugin) (ResolvedWorkflow, er
 		}
 		effKind := pluginKind
 		if effKind == "" {
-			effKind = runnerCategory(effRunner, node.Kind)
+			effKind = RunnerCategory(effRunner, node.Kind)
 		}
 		if effRunner == "" {
 			switch effKind {
@@ -238,6 +243,27 @@ func ResolveWorkflow(wf DAGWorkflow, plugins []NodePlugin) (ResolvedWorkflow, er
 			MaxLoops:         node.MaxLoops,
 			TimeoutSec:       node.TimeoutSec,
 		}
+		rn.Model = strings.TrimSpace(node.Model)
+		rn.Effort = domain.EffortLevel(strings.TrimSpace(string(node.Effort)))
+		if hasPlugin {
+			if rn.Model == "" {
+				rn.Model = strings.TrimSpace(plugin.Runner.Model)
+			}
+			if rn.Effort == "" {
+				rn.Effort = domain.EffortLevel(strings.TrimSpace(string(plugin.Runner.Effort)))
+			}
+		}
+		for _, src := range []map[string]string{plugin.Extra, node.Extra} {
+			for k, v := range src {
+				if k = strings.TrimSpace(k); k == "" {
+					continue
+				}
+				if rn.Extra == nil {
+					rn.Extra = make(map[string]string)
+				}
+				rn.Extra[k] = v
+			}
+		}
 		if hasPlugin {
 			rn.Properties = slices.Clone(plugin.Properties)
 			rn.ScriptName = plugin.ScriptName
@@ -274,7 +300,9 @@ func ResolveWorkflow(wf DAGWorkflow, plugins []NodePlugin) (ResolvedWorkflow, er
 	return out, nil
 }
 
-func runnerCategory(runner, kind string) string {
+// RunnerCategory classifies a node's runner (or, when empty, its kind) as
+// "agent", "exec", "jev" or "human"; "" when unknown.
+func RunnerCategory(runner, kind string) string {
 	switch strings.ToLower(strings.TrimSpace(runner)) {
 	case "claude", "codex", "agy", "pi", "dim":
 		return "agent"
@@ -314,6 +342,7 @@ func cloneNodePlugin(p NodePlugin) NodePlugin {
 	out.Properties = slices.Clone(p.Properties)
 	out.Sandbox = cloneNodeSandbox(p.Sandbox)
 	out.Runner.Command = slices.Clone(p.Runner.Command)
+	out.Extra = maps.Clone(p.Extra)
 	return out
 }
 
@@ -333,6 +362,7 @@ func cloneDAGWorkflow(wf DAGWorkflow) DAGWorkflow {
 		if n.PropValues != nil {
 			cp.PropValues = maps.Clone(n.PropValues)
 		}
+		cp.Extra = maps.Clone(n.Extra)
 		out.Nodes[i] = cp
 	}
 	return out

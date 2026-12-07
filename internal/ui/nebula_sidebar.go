@@ -1077,4 +1077,8 @@ func (s *desktop) nebulaSessionRow(c *ui.Context, p palette, t domain.Thread, no
 		s.narrowPage = 1
 	}
 	s.threadContextMenu(c, p, row, t, rawBranch, false)
+	// Live DAG runs this session started nest beneath it (collapsed by default).
+	if len(s.workbench.dag.runs) > 0 {
+		s.sidebarDAGCallerGroup(c, p, s.isZH(), sidebarRowTransition(p, reduceMotion), s.desktopSidebarDAGTree(), "thread:"+t.ID, 14)
+	}
 }

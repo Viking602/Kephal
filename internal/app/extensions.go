@@ -203,6 +203,7 @@ func (a *App) buildExtensionsState(settings domain.ExtensionSettings, worktree, 
 		state.HostSkills, state.HostMCPs = extensions.ScanHostCandidates(home, skills, mcps)
 		state.HostPlugins = extensions.ScanHostPlugins(home, unpackedPlugins)
 		state.HostHooks = extensions.ScanHostHooks(home, hooks)
+		extensions.AnnotateHostCandidates(settings, home, workRoot, &state)
 	}
 	return state
 }

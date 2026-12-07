@@ -453,6 +453,74 @@ func sanitizeWorkflowID(id string) string {
 	return b.String()
 }
 
+// savedWorkflowNames scans `<dataDir>/workflows/` and returns every saved workflow
+// as (id, raw "name") pairs: legacy single-file `<id>.json` first, then directory
+// packages `<id>/flow.json`, so a package's name is applied after (and takes
+// precedence over) a legacy file with the same id.
+func (m *Manager) savedWorkflowNames() []WorkflowMeta {
+	dir := m.workflowsDir()
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []WorkflowMeta
+	add := func(id, file string) {
+		if id == "" {
+			return
+		}
+		raw, rerr := os.ReadFile(file)
+		if rerr != nil {
+			return
+		}
+		var doc struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(raw, &doc)
+		out = append(out, WorkflowMeta{ID: id, Name: strings.TrimSpace(doc.Name)})
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".json") {
+			add(sanitizeWorkflowID(strings.TrimSuffix(ent.Name(), ".json")), filepath.Join(dir, ent.Name()))
+		}
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			add(sanitizeWorkflowID(ent.Name()), filepath.Join(dir, ent.Name(), "flow.json"))
+		}
+	}
+	return out
+}
+
+// mergeSavedWorkflows folds savedWorkflowNames pairs into one entry per id (the
+// last scanned name wins; an empty name falls back to the id), sorted by name.
+func mergeSavedWorkflows(pairs []WorkflowMeta) []WorkflowMeta {
+	saved := []WorkflowMeta{}
+	idxByID := make(map[string]int)
+	for _, e := range pairs {
+		name := e.Name
+		if name == "" {
+			name = e.ID
+		}
+		if idx, exists := idxByID[e.ID]; exists {
+			saved[idx].Name = name
+			continue
+		}
+		idxByID[e.ID] = len(saved)
+		saved = append(saved, WorkflowMeta{ID: e.ID, Name: name})
+	}
+	sort.Slice(saved, func(i, j int) bool { return saved[i].Name < saved[j].Name })
+	return saved
+}
+
+// ListSavedWorkflows returns only human-authored workflows saved on disk under `<dataDir>/workflows/`.
+// On a fresh install with no saved workflows, it returns an empty slice.
+func (m *Manager) ListSavedWorkflows() []WorkflowMeta {
+	return mergeSavedWorkflows(m.savedWorkflowNames())
+}
+
 // ListWorkflows returns built-in starter workflows plus any human-authored workflows saved on disk.
 func (m *Manager) ListWorkflows() []WorkflowMeta {
 	builtins := []WorkflowMeta{
@@ -460,77 +528,23 @@ func (m *Manager) ListWorkflows() []WorkflowMeta {
 		{ID: "bug_fix", Name: "Bug 复现与修复流", Builtin: true},
 		{ID: "feature", Name: "新功能双轨契约流", Builtin: true},
 	}
-	seen := map[string]int{
+	builtinIdx := map[string]int{
 		"pr_merge": 0,
 		"bug_fix":  1,
 		"feature":  2,
 	}
-	dir := m.workflowsDir()
-	if dir == "" {
-		return builtins
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return builtins
-	}
 	var customs []WorkflowMeta
-	customIdx := make(map[string]int)
-	addEntry := func(id, name string) {
-		if idx, isBuiltin := seen[id]; isBuiltin {
-			if name != "" {
-				builtins[idx].Name = name
+	for _, e := range m.savedWorkflowNames() {
+		if idx, isBuiltin := builtinIdx[e.ID]; isBuiltin {
+			// A saved copy of a built-in renames it only when it carries a name.
+			if e.Name != "" {
+				builtins[idx].Name = e.Name
 			}
-			return
+			continue
 		}
-		if name == "" {
-			name = id
-		}
-		if idx, exists := customIdx[id]; exists {
-			customs[idx].Name = name
-			return
-		}
-		customIdx[id] = len(customs)
-		customs = append(customs, WorkflowMeta{ID: id, Name: name, Builtin: false})
+		customs = append(customs, e)
 	}
-	// First load legacy single-file `<id>.json`, then let directory package `<id>/flow.json` take precedence.
-	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
-			continue
-		}
-		id := sanitizeWorkflowID(strings.TrimSuffix(ent.Name(), ".json"))
-		if id == "" {
-			continue
-		}
-		raw, rerr := os.ReadFile(filepath.Join(dir, ent.Name()))
-		if rerr != nil {
-			continue
-		}
-		var doc struct {
-			Name string `json:"name"`
-		}
-		_ = json.Unmarshal(raw, &doc)
-		addEntry(id, strings.TrimSpace(doc.Name))
-	}
-	for _, ent := range entries {
-		if !ent.IsDir() {
-			continue
-		}
-		id := sanitizeWorkflowID(ent.Name())
-		if id == "" {
-			continue
-		}
-		raw, rerr := os.ReadFile(filepath.Join(dir, ent.Name(), "flow.json"))
-		if rerr != nil {
-			continue
-		}
-		var doc struct {
-			Name string `json:"name"`
-		}
-		_ = json.Unmarshal(raw, &doc)
-		addEntry(id, strings.TrimSpace(doc.Name))
-	}
-	sort.Slice(customs, func(i, j int) bool { return customs[i].Name < customs[j].Name })
-	return append(builtins, customs...)
+	return append(builtins, mergeSavedWorkflows(customs)...)
 }
 
 // LoadWorkflowJSON loads a saved workflow file by ID if present on disk.

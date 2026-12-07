@@ -142,6 +142,8 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 		EnabledPluginCount: len(plan.EnabledPlugins),
 		EnabledHookCount:   len(plan.EnabledHooks),
 		SystemItemCount:    len(plan.SystemItems),
+		ActiveHooks:        ActiveHooksSummary(plan.EnabledHooks),
+		ActiveMCPs:         ActiveMCPsSummary(plan.EnabledMCPs),
 	}
 
 	if !opts.Settings.IsCleanStartupEnabled() {
@@ -163,7 +165,10 @@ func Materialize(opts MaterializeOptions) (*agent.RuntimeProfile, domain.Runtime
 
 	unlock := lockMaterializer(rt)
 	defer unlock()
-	return m.Materialize(opts, plan)
+	prof, sum, err := m.Materialize(opts, plan)
+	sum.ActiveHooks = summary.ActiveHooks
+	sum.ActiveMCPs = summary.ActiveMCPs
+	return prof, sum, err
 }
 
 // MaterializeEphemeral builds a strictly 0-intrusion isolated profile under
@@ -481,6 +486,8 @@ func SummarizeAll(settings domain.ExtensionSettings, home, worktree, projectPath
 			EnabledHookCount:   len(plan.EnabledHooks),
 			SystemItemCount:    len(plan.SystemItems),
 			IsolatedSources:    isolatedSourcesForRuntime(rt),
+			ActiveHooks:        ActiveHooksSummary(plan.EnabledHooks),
+			ActiveMCPs:         ActiveMCPsSummary(plan.EnabledMCPs),
 		}
 	}
 	return out
@@ -595,6 +602,12 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 	visibleMCPs := DiscoverVisibleMCPs(opts.Settings, opts.HomeDir, workRoot)
 	visiblePlugins := DiscoverVisiblePlugins(opts.Settings, opts.HomeDir, workRoot)
 	visibleHooks := DiscoverVisibleHooks(opts.Settings, opts.HomeDir, workRoot)
+	// Host config followed live (see host_live.go); never loaded twice.
+	if live := resolveHostLive(opts.Settings, opts.HomeDir, visibleHooks, visibleMCPs, visiblePlugins); len(live.Hooks)+len(live.MCPs)+len(live.Plugins) > 0 {
+		visibleHooks = append(visibleHooks, live.Hooks...)
+		visibleMCPs = append(visibleMCPs, live.MCPs...)
+		visiblePlugins = append(visiblePlugins, live.Plugins...)
+	}
 	sysMap := DiscoverSystemSkills(opts.HomeDir)
 
 	// 1. Standalone Skills (global .agents + project .agents + managed) with project override
@@ -633,11 +646,20 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 
 	// 3. Standalone Hooks with project override
 	var enabledHooks []domain.HookItem
+	seenHookSig := make(map[string]struct{})
 	for _, hk := range visibleHooks {
 		effEnabled := applyBoolOverride(hk.Config.Enabled, projOv.Hooks, hk.Key)
-		if effEnabled && domain.RuntimeFilterAllows(hk.Config.Runtimes, opts.Runtime) && domain.HookEventSupportsRuntime(hk.Config.Event, opts.Runtime) {
-			enabledHooks = append(enabledHooks, hk)
+		if !effEnabled || !HookScopeAllows(hk.Config, opts.ProjectPath, opts.Worktree) ||
+			!domain.RuntimeFilterAllows(hk.Config.Runtimes, opts.Runtime) || !domain.HookEventSupportsRuntime(hk.Config.Event, opts.Runtime) {
+			continue
 		}
+		// The same hook (event, matcher, command) from two sources runs once.
+		sig := hookSignature(hk.Config)
+		if _, dup := seenHookSig[sig]; dup {
+			continue
+		}
+		seenHookSig[sig] = struct{}{}
+		enabledHooks = append(enabledHooks, hk)
 	}
 
 	// 4. Plugins: unpack enabled plugins' Skills, MCPs, and Hooks into the unified pipeline (DRY!)
@@ -677,6 +699,11 @@ func buildResolvedPlan(opts MaterializeOptions) resolvedPlan {
 		}
 		for _, hk := range up.Hooks {
 			if hk.Config.Enabled && domain.HookEventSupportsRuntime(hk.Config.Event, opts.Runtime) {
+				sig := hookSignature(hk.Config)
+				if _, dup := seenHookSig[sig]; dup {
+					continue
+				}
+				seenHookSig[sig] = struct{}{}
 				enabledHooks = append(enabledHooks, hk)
 			}
 		}
@@ -1126,15 +1153,24 @@ func (claudeMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan
 		return nil, summary, err
 	}
 
-	// 2. Write clean settings.json with managed/plugin hooks or disableAllHooks=true,
-	// forwarding ONLY standalone login/auth env keys from ~/.claude/settings.json when
-	// not explicitly overridden in Kephal Runtime Settings.
+	// 2. Write clean settings.json carrying the resolved hook set (Kephal-managed,
+	// project-native, shared/project .agents, plugin, built-in guards), forwarding
+	// ONLY standalone login/auth env keys from ~/.claude/settings.json when not
+	// explicitly overridden in Kephal Runtime Settings.
+	//
+	// The file is passed via --settings ("command line" settings). Because Claude is
+	// launched with --setting-sources= (no user/project/local files), nothing the
+	// agent or the repository can write overrides these hooks; only an administrator
+	// managed-settings policy ranks higher. Managed settings themselves cannot be used
+	// here: Claude Code reads them only from fixed, root-owned system paths.
+	//
+	// Never write disableAllHooks when the set is empty: that flag also blocks
+	// built-in hook-based features such as /goal ("can't run while hooks are
+	// restricted"). An empty set simply means no "hooks" key.
 	settingsPath := filepath.Join(stageDir, "settings.json")
 	hooksMap := buildClaudeCodexHooksMap(plan.EnabledHooks, "claude", opts.KephalExe, opts.DataDir)
 	settingsDoc := map[string]any{}
-	if len(hooksMap) == 0 {
-		settingsDoc["disableAllHooks"] = true
-	} else {
+	if len(hooksMap) > 0 {
 		settingsDoc["hooks"] = hooksMap
 	}
 	hostAuthEnv := readClaudeHostAuthEnv(opts.HomeDir)

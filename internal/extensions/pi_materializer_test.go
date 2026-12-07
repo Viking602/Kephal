@@ -47,6 +47,10 @@ func TestPiMaterializerZeroIntrusionIsolation(t *testing.T) {
 	}
 
 	settings := domain.DefaultExtensionSettings()
+	// Host isolation with host live follow switched off; the default-on follow
+	// of ~/.pi/agent/mcp.json is covered by host_live_test.go.
+	hostLiveOff := false
+	settings.HostLive = &hostLiveOff
 	prof, summary, err := Materialize(MaterializeOptions{
 		DataDir:            dataDir,
 		HomeDir:            home,

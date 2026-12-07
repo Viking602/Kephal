@@ -70,12 +70,20 @@ func upsertRunUsageTx(tx *sql.Tx, threadID, runID, text string) error {
 	if !ok {
 		return nil
 	}
+	// Attribute usage to the thread's runtime/model at the time it was reported
+	// (the model is the one the runtime bound, or the session's / DAG node's pin).
+	var runtimeID, model string
+	if t, terr := one[domain.Thread](tx, "SELECT data FROM threads WHERE id=?", threadID); terr == nil {
+		runtimeID, model = t.Runtime, t.Model
+	}
 	_, err := tx.Exec(`INSERT INTO run_usage(
-			run_id, thread_id, total_tokens, input_tokens, output_tokens,
+			run_id, thread_id, runtime, model, total_tokens, input_tokens, output_tokens,
 			cache_read_tokens, cache_write_tokens, duration_ms, tokens_per_sec, raw_text
-		) VALUES(?,?,?,?,?,?,?,?,?,?)
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(run_id) DO UPDATE SET
 			thread_id=excluded.thread_id,
+			runtime=CASE WHEN excluded.runtime<>'' THEN excluded.runtime ELSE run_usage.runtime END,
+			model=CASE WHEN excluded.model<>'' THEN excluded.model ELSE run_usage.model END,
 			total_tokens=excluded.total_tokens,
 			input_tokens=excluded.input_tokens,
 			output_tokens=excluded.output_tokens,
@@ -84,7 +92,7 @@ func upsertRunUsageTx(tx *sql.Tx, threadID, runID, text string) error {
 			duration_ms=excluded.duration_ms,
 			tokens_per_sec=excluded.tokens_per_sec,
 			raw_text=excluded.raw_text`,
-		runID, threadID, m.TotalTokens, m.InputTokens, m.OutputTokens,
+		runID, threadID, runtimeID, model, m.TotalTokens, m.InputTokens, m.OutputTokens,
 		m.CacheReadTokens, m.CacheWriteTokens, m.DurationMs, m.TokensPerSec, text)
 	return err
 }
@@ -403,4 +411,17 @@ func dirBytes(root string) int64 {
 		return nil
 	})
 	return total
+}
+
+// RunUsageAttribution is the runtime/model recorded in run_usage for one run.
+type RunUsageAttribution struct {
+	Runtime string
+	Model   string
+}
+
+// RunUsageAttribution returns the runtime/model attributed to a run's usage row.
+func (s *Store) RunUsageAttribution(ctx context.Context, runID string) (RunUsageAttribution, error) {
+	var out RunUsageAttribution
+	err := s.db.QueryRowContext(ctx, `SELECT runtime, model FROM run_usage WHERE run_id=?`, runID).Scan(&out.Runtime, &out.Model)
+	return out, err
 }

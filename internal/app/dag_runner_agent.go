@@ -22,6 +22,7 @@ type dagAgentRunBinding struct {
 	attempt        int
 	attemptDir     string
 	depth          int
+	env            []domain.EnvVar // DAG identity env exported to the agent CLI process
 	outputs        []string
 	rwPaths        []string
 	allowSubagents bool
@@ -66,12 +67,14 @@ func (e *dagEngine) bindingForAgentRun(runID string) *dagAgentRunBinding {
 	return e.activeRuns[runID]
 }
 
-func (e *dagEngine) runDepthForAgentRun(runID string) (int, bool) {
+// processEnvForAgentRun returns the DAG identity environment for a node's agent
+// run, or nil for runs that are not DAG node runs.
+func (e *dagEngine) processEnvForAgentRun(runID string) []domain.EnvVar {
 	b := e.bindingForAgentRun(runID)
 	if b == nil {
-		return 0, false
+		return nil
 	}
-	return b.depth, true
+	return slices.Clone(b.env)
 }
 
 func (e *dagEngine) recordRejectedApproval(runID string, req agent.ApprovalRequest) {
@@ -144,10 +147,7 @@ func (r *dagAgentRunner) Run(ctx context.Context, attempt nodeAttemptSpec) ([]st
 	if a == nil || a.db == nil {
 		return nil, "", nil, fmt.Errorf("app store unavailable for agent node %q", attempt.Node.ID)
 	}
-	runtimeID := strings.ToLower(strings.TrimSpace(attempt.Node.Runner))
-	if runtimeID == "" {
-		runtimeID = "claude"
-	}
+	runtimeID := dagNodeRuntime(attempt.Node)
 	if _, exists := a.adapters[runtimeID]; !exists {
 		return nil, "", nil, fmt.Errorf("agent runtime %q is not registered", runtimeID)
 	}
@@ -175,12 +175,19 @@ func (r *dagAgentRunner) Run(ctx context.Context, attempt nodeAttemptSpec) ([]st
 		WorkspaceMode:  domain.WorkspaceLocal,
 	}
 
+	// Node model / effort pins resolve through the same catalog matcher and effort
+	// clamping used for agent-started sessions (resolveSubagentModel/Effort).
+	if err := a.applyDAGNodeModel(ctx, &thread, attempt.Node); err != nil {
+		return nil, "", nil, fmt.Errorf("agent node %q: %w", attempt.Node.ID, err)
+	}
+
 	binding := &dagAgentRunBinding{
 		dagRunID:       attempt.DAGRunID,
 		nodeID:         attempt.Node.ID,
 		attempt:        attempt.Attempt,
 		attemptDir:     attempt.AttemptDir,
 		depth:          attempt.Depth,
+		env:            dagNodeProcessEnv(attempt),
 		outputs:        slices.Clone(attempt.Node.Outputs),
 		rwPaths:        tern.NodeRWPaths(attempt.Node),
 		allowSubagents: strings.EqualFold(strings.TrimSpace(attempt.Props["allow_subagents"]), "true"),

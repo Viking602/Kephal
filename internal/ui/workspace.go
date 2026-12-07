@@ -189,19 +189,28 @@ func (s *desktop) ensureWorkspaceTabsInit() {
 	}
 }
 
+func (s *desktop) syncWorkspacePrefs() {
+	s.prefs.WorkspaceTabs = slices.Clone(s.wsOpenTabs)
+	s.prefs.WorkspacePage = s.page
+	s.persistLayout()
+}
+
 // toggleWorkspacePanel toggles the right workspace dock; on first open (no tabs yet)
 // it opens directly into the Cindy/T3 frosted-glass "Add Panel" launcher canvas.
 func (s *desktop) toggleWorkspacePanel() {
 	if s.prefs.ShowWorkspace {
 		s.prefs.ShowWorkspace = false
 		s.wsExpanded = false
+		s.syncWorkspacePrefs()
 		return
 	}
 	s.prefs.ShowWorkspace = true
 	if len(s.wsOpenTabs) == 0 {
 		s.page = wsPageLauncher
+		s.syncWorkspacePrefs()
 		return
 	}
+	s.syncWorkspacePrefs()
 	s.refreshPanel()
 }
 
@@ -212,6 +221,7 @@ func (s *desktop) openWorkspacePage(page int) {
 			s.wsPrevPage = s.page
 		}
 		s.page = wsPageLauncher
+		s.syncWorkspacePrefs()
 		return
 	}
 	found := false
@@ -226,6 +236,7 @@ func (s *desktop) openWorkspacePage(page int) {
 		s.wsTabScroll.X = math.MaxFloat32
 	}
 	s.page = page
+	s.syncWorkspacePrefs()
 	if page == wsPageTerminal {
 		if t, ok := s.current(); ok && t.ID != "" && s.connected && s.ctx != nil {
 			s.openTerminal(t.ID)
@@ -290,6 +301,7 @@ func (s *desktop) removeWorkspaceTab(page int) {
 			s.refreshPanel()
 		}
 	}
+	s.syncWorkspacePrefs()
 }
 
 func shortWorkspaceLabel(branch, projName, fallback string) string {

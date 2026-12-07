@@ -46,7 +46,7 @@ func NormalizePermissionMode(mode PermissionMode) PermissionMode {
 		return ModeAuto
 	case string(ModeAutoAcceptEdits), "acceptedits", "accept-edits", "auto_edit":
 		return ModeAutoAcceptEdits
-	case string(ModeApprovalRequired), "default", "ask", "supervised":
+	case string(ModeApprovalRequired), "default", "ask", "supervised", "plan":
 		return ModeApprovalRequired
 	default:
 		return DefaultPermissionMode
@@ -57,7 +57,7 @@ func NormalizePermissionMode(mode PermissionMode) PermissionMode {
 func ValidPermissionMode(mode PermissionMode) bool {
 	switch strings.ToLower(strings.TrimSpace(string(mode))) {
 	case "",
-		string(ModeApprovalRequired), "default", "ask", "supervised",
+		string(ModeApprovalRequired), "default", "ask", "supervised", "plan",
 		string(ModeAutoAcceptEdits), "acceptedits", "accept-edits", "auto_edit",
 		string(ModeAuto), "auto-review",
 		string(ModeFullAccess), "bypass", "bypasspermissions", "yolo":

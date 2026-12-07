@@ -48,6 +48,14 @@ func (Codec) ArgsFor(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error
 	}
 
 	// Lightweight title generation runs stay strictly read-only with no tools, hooks, MCP, or session writes.
+	//
+	// disableAllHooks is intentional for these internal one-shot calls (title,
+	// reviewer, catalog probe): they run without tools, so tool guards have nothing
+	// to guard, and firing the user's SessionStart/Stop/UserPromptSubmit hooks for
+	// Kephal's own bookkeeping would cause side effects (notifications, blocked
+	// stops) the user never asked for. Real agent sessions get their hook set from
+	// the isolated profile's --settings file (see extensions.claudeMaterializer),
+	// which never sets disableAllHooks.
 	if t.Role == "title" {
 		args := []string{
 			"-p", "--input-format", "stream-json", "--output-format", "stream-json",
@@ -121,29 +129,14 @@ func (Codec) ArgsFor(t domain.Thread, cfg domain.RuntimeConfig) ([]string, error
 		"-p", "--input-format", "stream-json", "--output-format", "stream-json",
 		"--verbose", "--include-partial-messages",
 	}
-	switch mode {
-	case domain.ModeFullAccess:
+	args = append(args, PermissionArgs(mode)...)
+	if mode == domain.ModeApprovalRequired {
 		args = append(args,
-			"--dangerously-skip-permissions",
-			"--permission-mode", "bypassPermissions",
-			"--tools", "default",
-		)
-	case domain.ModeAuto:
-		args = append(args,
-			"--permission-mode", "auto",
-			"--tools", "default",
-		)
-	case domain.ModeAutoAcceptEdits:
-		args = append(args,
-			"--permission-mode", "acceptEdits",
-			"--tools", "default",
-		)
-	default: // ModeApprovalRequired
-		args = append(args,
-			"--permission-mode", "plan",
 			"--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 			"--tools", "Read,Glob,Grep",
 		)
+	} else {
+		args = append(args, "--tools", "default")
 	}
 	if t.ProviderID != "" {
 		args = append(args, "--resume", t.ProviderID)
@@ -1500,4 +1493,19 @@ func formatClaudeModelName(value, displayName, description string) string {
 		return dn
 	}
 	return value
+}
+
+// PermissionArgs maps a Kephal permission mode to Claude Code's permission flags.
+// Shared by the chat adapter and interactive CLI terminal tabs.
+func PermissionArgs(mode domain.PermissionMode) []string {
+	switch domain.NormalizePermissionMode(mode) {
+	case domain.ModeFullAccess:
+		return []string{"--dangerously-skip-permissions", "--permission-mode", "bypassPermissions"}
+	case domain.ModeAuto:
+		return []string{"--permission-mode", "auto"}
+	case domain.ModeAutoAcceptEdits:
+		return []string{"--permission-mode", "acceptEdits"}
+	default: // ModeApprovalRequired
+		return []string{"--permission-mode", "plan"}
+	}
 }
