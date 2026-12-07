@@ -1,12 +1,17 @@
 package ui
 
 import (
+	"context"
+	"encoding/json"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
 	"kephal/internal/store"
 	"kephal/internal/tern"
 )
@@ -375,4 +380,129 @@ func TestDesktopSidebarThreadGroupHasHistory(t *testing.T) {
 func hasExactText(tt *ui.Tester, s string) bool {
 	_, ok := tt.Find(s)
 	return ok
+}
+
+// A run started after the panel has loaded must show up without any other UI
+// action. The daemon writes DAGRunCreated and DAGRunUpdated a few milliseconds
+// apart, so the GUI's long poll wakes on the create alone and the update is
+// already behind the cutoff of the snapshot that follows.
+func TestSidebarShowsDAGRunCreatedAfterPanelLoaded(t *testing.T) {
+	s := dagTreeFixture()
+	d := &s.workbench.dag
+	smoke := store.DAGRunRecord{ID: "dag-smoke", WorkflowName: "sleep smoke", State: string(tern.RunCancelled), CallerKind: "cli", CallerPaneID: "cli:vpty-main:1"}
+	fresh := store.DAGRunRecord{ID: "dag-fresh", WorkflowName: "黑盒测试", State: string(tern.RunRunning), CallerKind: "cli", CallerPaneID: "cli:vpty-main:1"}
+	d.runs = nil
+	tabs := s.workbench.ternStatus.Tabs
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	listener, err := ipc.Listen(dir)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	log := []domain.Event{
+		{Seq: 11, Kind: "DAGRunCreated", Source: "dag", RunID: fresh.ID},
+		{Seq: 12, Kind: "DAGRunUpdated", Source: "dag", RunID: fresh.ID},
+	}
+	var mu sync.Mutex
+	maxSeq := int64(10)
+	start := make(chan struct{})
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = ipc.Serve(ctx, listener, func(rctx context.Context, req ipc.Request) (any, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Method {
+			case "snapshot":
+				return domain.Snapshot{CutoffSeq: maxSeq}, nil
+			case "tern.status":
+				return app.TernStatus{Tabs: tabs}, nil
+			case "dag.run.list":
+				if maxSeq > 10 {
+					return app.DAGRunListResult{Runs: []store.DAGRunRecord{fresh, smoke}}, nil
+				}
+				return app.DAGRunListResult{Runs: []store.DAGRunRecord{smoke}}, nil
+			case "events":
+				var p app.EventsParams
+				if err := json.Unmarshal(req.Params, &p); err != nil {
+					return nil, err
+				}
+				var out []domain.Event
+				for _, e := range log {
+					if e.Seq > p.After && e.Seq <= maxSeq {
+						out = append(out, e)
+					}
+				}
+				if len(out) > 0 {
+					return out, nil
+				}
+				mu.Unlock()
+				started := false
+				select {
+				case <-start:
+					started = true
+				case <-rctx.Done():
+				case <-time.After(20 * time.Millisecond):
+				}
+				mu.Lock()
+				if started && maxSeq == 10 {
+					// The poll wakes on the create's commit; the update commits right after.
+					maxSeq = 12
+					return log[:1], nil
+				}
+				return []domain.Event{}, nil
+			}
+			return nil, nil
+		})
+	}()
+
+	tt, post := newTesterWithPost(func() {
+		s.initViewReactive(ui.Current())
+		ui.Dynamic(func() {
+			_ = s.wbRx().dagRev.Get()
+			s.sidebarDAGCallerGroup(s.terminalSidebarDAGTree(), "cli:vpty-main", 10)
+		})
+	}, 280, 420)
+	s.ctx = ctx
+	s.client = ipc.Client{DataDir: dir}
+	s.ensure = func(context.Context) error { return nil }
+	s.changes = make(chan struct{}, 1)
+	s.writes = make(chan func(context.Context), 64)
+	s.postOverride = post
+	watched := make(chan struct{})
+	go s.writeLoop()
+	go func() {
+		defer close(watched)
+		s.watch()
+	}()
+	defer func() {
+		cancel()
+		_ = listener.Close()
+		<-watched
+		<-served
+		if s.layoutDone != nil {
+			<-s.layoutDone
+		}
+	}()
+
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s; runs=%+v texts=%v", what, d.runs, tt.Texts())
+			}
+			tt.Frame()
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waitFor("panel never loaded the cancelled smoke run", func() bool {
+		return tt.HasText("DAG 编排运行 · 0") && len(d.runs) == 1
+	})
+	close(start)
+	waitFor("run created after the panel loaded never appeared", func() bool {
+		return tt.HasText("DAG 编排运行 · 1")
+	})
 }

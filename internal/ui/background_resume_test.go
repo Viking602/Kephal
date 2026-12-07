@@ -591,7 +591,7 @@ func TestFollowSkipsDraftEventsAndReadsTheNextOutput(t *testing.T) {
 	}()
 	s := &desktop{ctx: ctx, client: ipc.Client{DataDir: dir}, changes: make(chan struct{}, 1)}
 	s.target.Store("visible")
-	ok, changed := s.follow("visible", 4)
+	ok, changed, _ := s.follow("visible", 4, 4)
 	if !ok || len(changed) != 1 || changed[0] != "streaming" {
 		t.Fatalf("expected the next real timeline change after a draft save, got ok=%v threads=%v", ok, changed)
 	}
