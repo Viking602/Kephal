@@ -9,6 +9,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 
 	"kephal/internal/app"
+	"kephal/internal/domain"
 	"kephal/internal/store"
 	"kephal/internal/tern"
 	"kephal/internal/ui/kubai"
@@ -586,6 +587,9 @@ func (s *desktop) sidebarCLITabRow(c *ui.Context, p palette, tb app.TernTab, zh 
 				}
 				if sh := strings.TrimSpace(tb.ShellLabel); sh != "" {
 					parts = append(parts, sh)
+				}
+				if sb := strings.TrimSpace(tb.Sandbox); sb != "" {
+					parts = append(parts, domain.SandboxBackendLabel(sb))
 				}
 				if s.workbench.cliPTYs != nil {
 					if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {

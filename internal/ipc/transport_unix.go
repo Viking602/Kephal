@@ -67,3 +67,7 @@ func dial(ctx context.Context, dir string) (net.Conn, error) {
 	dialer := net.Dialer{}
 	return dialer.DialContext(ctx, "unix", socketPath(dir))
 }
+
+// SocketDir returns the private directory holding the daemon socket for dir, so
+// sandboxed agents (MCP bridge, hook shim) can be granted access to it.
+func SocketDir(dir string) string { return filepath.Dir(socketPath(dir)) }

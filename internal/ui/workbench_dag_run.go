@@ -820,7 +820,7 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 								col := dagRunStateColor(r.State, p)
 								selected := d.activeRunID == r.ID
 								delClicked := false
-								row := ui.ButtonBase(c.Key("dag-run-item-" + r.ID)).Label(r.ID).
+								row := ui.ButtonBase(c.Key("dag-run-item-"+r.ID)).Label(r.ID).
 									FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(motionTr)
 								if selected {
 									row.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.38))
@@ -848,7 +848,7 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 									if zh {
 										delTip = "删除此运行记录"
 									}
-									delBtn := ui.ButtonBase(c.Key("dag-run-del-" + r.ID)).Label(delTip).
+									delBtn := ui.ButtonBase(c.Key("dag-run-del-"+r.ID)).Label(delTip).
 										Size(20, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
 									delFg := p.TextSubtle.Alpha(0.55)
 									if delBtn.Hovered() {
@@ -1231,6 +1231,8 @@ func (s *desktop) renderDAGRunFloatingBanner(c *ui.Context, p palette, zh bool) 
 		})
 
 		nebulaStatusPill(c, fmt.Sprintf("%s · %d/%d", snap.Run.State, doneCount, len(snap.Nodes)), col)
+		isoLabel, isoWarn := dagIsolationChip(snap.Isolation, zh)
+		s.sandboxChip(c, p, "dag-live-run-isolation", isoLabel, isoWarn, strings.Join(snap.Warnings, "\n"))
 		if st == tern.RunRunning || st == tern.RunWaitingHuman {
 			canLbl := "Cancel"
 			if zh {
@@ -2106,6 +2108,20 @@ func (s *desktop) renderDAGTrustConfirmDialog(c *ui.Context, p palette, zh bool)
 			})
 		})
 	})
+}
+
+// dagIsolationChip maps a run's isolation state to the banner chip label.
+func dagIsolationChip(isolation string, zh bool) (label string, warn bool) {
+	switch {
+	case strings.HasPrefix(isolation, "sandboxed:"):
+		return domain.SandboxBackendLabel(strings.TrimPrefix(isolation, "sandboxed:")), false
+	case isolation == "degraded":
+		if zh {
+			return "隔离降级", true
+		}
+		return "Isolation degraded", true
+	}
+	return "", false
 }
 
 // dagNodeRunning reports whether node id of the attached run is executing (the

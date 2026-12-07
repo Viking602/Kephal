@@ -39,3 +39,6 @@ func dial(ctx context.Context, dir string) (net.Conn, error) {
 	}
 	return winio.DialPipeContext(ctx, path)
 }
+
+// SocketDir is empty on Windows: the daemon listens on a named pipe.
+func SocketDir(dir string) string { return "" }

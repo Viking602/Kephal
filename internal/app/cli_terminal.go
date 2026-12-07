@@ -23,6 +23,7 @@ import (
 	"kephal/internal/runtime/claude"
 	"kephal/internal/runtime/codex"
 	"kephal/internal/runtime/pi"
+	"kephal/internal/sandbox"
 	"kephal/internal/terminal"
 	"kephal/internal/tern"
 )
@@ -450,6 +451,7 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 	}
 	spec.Executable = exe
 
+	var profileEnv []domain.EnvVar
 	if strings.TrimSpace(a.dataDir) != "" {
 		var codexModels []domain.ModelInfo
 		if kind == "pi" {
@@ -477,6 +479,7 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 		if err != nil {
 			slog.Warn("materialize interactive CLI isolation profile failed", "runtime", kind, "error", err)
 		} else if profile != nil {
+			profileEnv = profile.Env
 			spec.ExtraArgs = append(spec.ExtraArgs, profile.ExtraArgs...)
 			if kind == "pi" && pi.IsRustPiPath(spec.Executable) {
 				spec.ExtraArgs = pi.AdaptArgsForRustPi(spec.ExtraArgs)
@@ -551,7 +554,70 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 		}
 		processEnv = append(processEnv, k+"="+kv.Value)
 	}
+	a.applySandboxToCLISpec(spec, kind, cwd, profileEnv, processEnv)
 	return spec, processEnv
+}
+
+// cliSandboxLabel reports the sandbox backend an agent tab in cwd runs under.
+func (a *App) cliSandboxLabel(kind, cwd string) string {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if k == "" || k == "shell" {
+		return ""
+	}
+	d := a.resolveSandbox(sandboxLaunch{Purpose: "cli", Runtime: k, Cwd: cwd, Interactive: true})
+	if d.Policy == nil || d.Policy.Err != "" {
+		return ""
+	}
+	return d.Backend
+}
+
+// sandboxOfLaunch returns the sandbox backend a CLI launch spec runs under.
+func sandboxOfLaunch(spec *tern.AgentLaunchSpec) string {
+	if spec == nil || len(spec.Wrapper) == 0 {
+		return ""
+	}
+	for _, kv := range spec.Env {
+		if kv.Key == sandbox.BackendEnv {
+			return kv.Value
+		}
+	}
+	return ""
+}
+
+// applySandboxToCLISpec jails the interactive agent CLI (not the user's shell)
+// by prefixing its invocation with the sandbox wrapper argv.
+func (a *App) applySandboxToCLISpec(spec *tern.AgentLaunchSpec, kind, cwd string, profileEnv []domain.EnvVar, processEnv []string) {
+	if spec == nil {
+		return
+	}
+	d := a.resolveSandbox(sandboxLaunch{
+		Purpose:     "cli",
+		Runtime:     kind,
+		Cwd:         cwd,
+		Executable:  firstNonEmpty(spec.Executable, defaultRuntimeBinary(kind)),
+		ProfileEnv:  profileEnv,
+		Interactive: true,
+	})
+	if d.Policy == nil {
+		return
+	}
+	env := append(os.Environ(), processEnv...)
+	for _, kv := range spec.Env {
+		env = append(env, kv.Key+"="+kv.Value)
+	}
+	overrides := d.Policy.EnvOverrides(env)
+	for _, kv := range overrides {
+		env = append(env, kv.Key+"="+kv.Value)
+	}
+	prefix, err := d.Policy.Prefix(sandbox.EnvNames(env))
+	if err != nil {
+		// Fail closed and visibly inside the tab instead of running unsandboxed.
+		msg := strings.ReplaceAll(err.Error(), "'", "")
+		spec.Wrapper = []string{"/bin/sh", "-c", "printf '%s\\n' '" + msg + "' >&2; exit 126", "kephal-sandbox"}
+		return
+	}
+	spec.Env = append(spec.Env, overrides...)
+	spec.Wrapper = prefix
 }
 
 func (a *App) spawnCLITab(ctx context.Context, p tern.SpawnParams) (tern.AgentTab, error) {
@@ -588,6 +654,7 @@ func (a *App) spawnCLITab(ctx context.Context, p tern.SpawnParams) (tern.AgentTa
 		}
 		p.ExtraEnv = extraProcessEnv
 		tab, err := a.tern.SpawnAgentTab(ctx, p)
+		tab.Sandbox = sandboxOfLaunch(p.Launch)
 		if err == nil && a.cliTerms != nil {
 			a.cliTerms.mu.Lock()
 			a.cliTerms.lastSpawnID = tab.BlockID
@@ -674,6 +741,7 @@ func (a *App) spawnBuiltinCLITab(ctx context.Context, p tern.SpawnParams, cfg do
 		HostID:      domain.CLITermHostBuiltin,
 		HostLabel:   tern.HostDisplayLabel(domain.CLITermHostBuiltin, false),
 		ShellLabel:  sh.Label,
+		Sandbox:     sandboxOfLaunch(p.Launch),
 		Cwd:         p.Cwd,
 		Program:     sh.Label,
 		Command:     strings.Join(cmd, " "),
@@ -728,7 +796,9 @@ func (a *App) buildRestoredCLITabCommand(saved persistedCLITab, cfg domain.CLITe
 	extraEnv = launchEnv
 
 	sessionKey := "cli:" + saved.BlockID
-	if tabCfg.ProgramResumeEnabled() && a.termResume != nil {
+	// OSC 7577 resume replays the program's own command line, which would bypass
+	// the sandbox wrapper; sandboxed agents resume through their launch command.
+	if tabCfg.ProgramResumeEnabled() && a.termResume != nil && sandboxOfLaunch(launchSpec) == "" {
 		if oscRec, ok := a.termResume.Load(sessionKey + ":1"); ok {
 			_ = a.termResume.Delete(sessionKey + ":1")
 			if oscRec.Cwd != "" {
@@ -828,6 +898,7 @@ func (a *App) restoreCLITerminals(ctx context.Context) {
 			HostID:      domain.CLITermHostBuiltin,
 			HostLabel:   tern.HostDisplayLabel(domain.CLITermHostBuiltin, false),
 			ShellLabel:  sh.Label,
+			Sandbox:     a.cliSandboxLabel(saved.AgentKind, launchDir),
 			Cwd:         launchDir,
 			Program:     sh.Label,
 			Command:     strings.Join(cmd, " "),
@@ -995,6 +1066,7 @@ func (a *App) spawnExternalCLITab(p tern.SpawnParams, cfg domain.CLITerminalConf
 		HostID:      res.HostID,
 		HostLabel:   res.HostLabel,
 		ShellLabel:  res.ShellLabel,
+		Sandbox:     sandboxOfLaunch(p.Launch),
 		PID:         res.PID,
 		Cwd:         p.Cwd,
 		Program:     res.HostLabel,

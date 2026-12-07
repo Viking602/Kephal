@@ -540,6 +540,12 @@ func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullW
 				})
 			}
 
+			if width >= 900 {
+				dir := firstNonEmpty(t.Worktree, proj.Path)
+				s.sandboxChip(c, p, "hdr-sandbox-chip", s.activeSandboxBadge(dir), false,
+					s.tr("Agents in this session run inside the OS sandbox"))
+			}
+
 			if t.TaskID != "" {
 				display.Tag(c, s.tr("Worker"), display.TagProps{
 					Color: display.TagInfo,

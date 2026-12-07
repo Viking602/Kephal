@@ -441,7 +441,7 @@ func (a *Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink,
 
 	if conn == nil {
 		var openErr error
-		conn, openErr = openRPCConn(setupCtx, spec.Thread.ID, sig, resolved, cwd, args, env)
+		conn, openErr = openRPCConn(setupCtx, spec.Thread.ID, sig, spec.Sandbox, resolved, cwd, args, env)
 		if openErr != nil {
 			_ = stopSetupWatch()
 			if cancelledPreTurn.Load() {

@@ -433,7 +433,7 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 		return
 	}
 
-	// ── Group 1: Managed Terminal Host Program (uniform fixed-size grid, zero checkmark, instant 1-frame switch) ──
+	// ── Group 1: Managed Terminal Host Program (uniform fixed-size option-card grid, 200 ms selection glide) ──
 	const hostCardH float32 = 94
 	hostGroupTitle := "Managed terminal program"
 	if zh {
@@ -442,137 +442,59 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 	s.settingsFlatGroup(c, p, hostGroupTitle, func() {
 		ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Children(func() {
 			hosts := s.cliTerm.caps.Hosts
-			cols := 2
-			if narrow {
-				cols = 1
-			}
-			for i := 0; i < len(hosts); i += cols {
-				end := min(i+cols, len(hosts))
-				rowHosts := hosts[i:end]
-				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
-					for _, hOpt := range rowHosts {
-						h := hOpt
-						selected := draft.Host == h.ID
-						unavailable := !cliHostSelectable(h)
-						dimmed := unavailable && !selected
-						name := h.Name
-						desc := h.Desc
-						if zh {
-							if h.NameZH != "" {
-								name = h.NameZH
-							}
-							if h.DescZH != "" {
-								desc = h.DescZH
-							}
-						}
-
-						card := ui.ButtonBase(c.Key("cli-host-opt-"+h.ID)).Label(name).
-							Grow(1).Basis(0).MinWidth(0).Height(hostCardH).Clip().
-							Padding(11, 13).Gap(5).Radius(radiusCard).
-							Column().AlignItems(ui.Start).Justify(ui.Start).
-							Disabled(dimmed)
-						if dimmed {
-							card.Cursor(ui.CursorNotAllowed).Opacity(0.56)
-						} else {
-							card.Cursor(ui.CursorPointer)
-						}
-						switch {
-						case selected:
-							card.Background(settingsGlassActivePillBg(p)).Border(1.5, p.Accent)
-						case !dimmed && card.Hovered():
-							card.Background(settingsGlassHoverBg(p)).Border(1.5, p.BorderStrong)
-						default:
-							card.Background(settingsGlassTint(p, 0.34, 0.28)).Border(1.5, p.BorderSubtle)
-						}
-
-						titleCol := p.Text
-						descCol := p.TextMuted
-						if dimmed {
-							titleCol = p.TextMuted
-							descCol = p.TextSubtle
-						}
-
-						card.Children(func() {
-							ui.Row(c).FillWidth().Height(20).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-								hostIcon := kubai.Terminal()
-								switch h.Kind {
-								case "builtin":
-									hostIcon = kubai.Sparkles()
-								case "tern":
-									hostIcon = kubai.Layers()
-								default:
-									hostIcon = kubai.AppWindow()
-								}
-								icCol := p.IconMuted
-								if selected {
-									icCol = p.Accent
-								} else if dimmed {
-									icCol = p.TextSubtle
-								}
-								ui.Icon(c, hostIcon).FontSize(14).TextColor(icCol).Shrink(0)
-								ui.Text(c, name).FontSize(13).FontWeight(620).TextColor(titleCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-
-								badgeTxt, badgeCol, badgeBg := "Detected", p.Success, p.SuccessSurface
-								switch {
-								case h.ID == domain.CLITermHostBuiltin:
-									badgeTxt = "Built-in"
-									if zh {
-										badgeTxt = "内置"
-									}
-									badgeCol, badgeBg = p.Accent, p.AccentSurface
-								case h.ID == domain.CLITermHostCustom:
-									badgeTxt = "Custom"
-									if zh {
-										badgeTxt = "自定义"
-									}
-									badgeCol, badgeBg = p.TextMuted, p.Surface
-								case h.Available:
-									if zh {
-										badgeTxt = "已检测"
-									}
-								default:
-									badgeTxt = "Not found"
-									if zh {
-										badgeTxt = "未安装"
-									}
-									badgeCol, badgeBg = p.TextSubtle, p.Surface
-								}
-								ui.Box(c).Height(19).Padding(0, 7).Radius(999).Center().Shrink(0).
-									Background(badgeBg).Border(1, badgeCol.Alpha(0.28)).Children(func() {
-									ui.Text(c, badgeTxt).FontSize(10).FontWeight(580).TextColor(badgeCol).SingleLine()
-								})
-							})
-							if desc != "" {
-								ui.Text(c, desc).FontSize(11.5).LineHeight(1.38).TextColor(descCol).Grow(1).MinHeight(0)
-							}
-							if h.Path != "" && h.Path != "embedded" {
-								ui.Text(c, h.Path).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").FillWidth().Shrink(0)
-							}
-						}).OnClick(func() {
-							if unavailable || s.cliTerm.draft.Host == h.ID {
-								return
-							}
-							next := s.cliTerm.draft
-							next.Host = h.ID
-							if h.ID == domain.CLITermHostCustom || h.ID == domain.CLITermHostTern {
-								s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
-								s.cliTerm.caps.Config = s.cliTerm.draft
-								s.cliTerm.caps.LaunchPreview = ""
-								s.invalidateCLIPreviewCache()
-								if h.ID == domain.CLITermHostTern && h.Available {
-									s.saveCLITerminalConfig(s.cliTerm.draft)
-								}
-							} else {
-								s.saveCLITerminalConfig(next)
-							}
-						})
+			tr := uiMotionTransition(p, reduceMotion)
+			settingsPickerCardGrid(c, len(hosts), narrow, hostCardH, func(i int) {
+				h := hosts[i]
+				selected := draft.Host == h.ID
+				unavailable := !cliHostSelectable(h)
+				name, desc := h.Name, h.Desc
+				if zh {
+					name = firstNonEmpty(h.NameZH, h.Name)
+					desc = firstNonEmpty(h.DescZH, h.Desc)
+				}
+				hostIcon := kubai.AppWindow()
+				switch h.Kind {
+				case "builtin":
+					hostIcon = kubai.Sparkles()
+				case "tern":
+					hostIcon = kubai.Layers()
+				}
+				badge, badgeCol, badgeBg := s.trPair("Detected", "已检测"), p.Success, p.SuccessSurface
+				switch {
+				case h.ID == domain.CLITermHostBuiltin:
+					badge, badgeCol, badgeBg = s.trPair("Built-in", "内置"), p.Accent, p.AccentSurface
+				case h.ID == domain.CLITermHostCustom:
+					badge, badgeCol, badgeBg = s.trPair("Custom", "自定义"), p.TextMuted, p.Surface
+				case !h.Available:
+					badge, badgeCol, badgeBg = s.trPair("Not found", "未安装"), p.TextSubtle, p.Surface
+				}
+				meta := h.Path
+				if meta == "embedded" {
+					meta = ""
+				}
+				settingsPickerOptionCard(c, p, settingsPickerCard{
+					Key: "cli-host-opt-" + h.ID, Name: name, Desc: desc, Meta: meta, Icon: hostIcon,
+					Badge: badge, BadgeCol: badgeCol, BadgeBg: badgeBg,
+					Selected: selected, Dimmed: unavailable && !selected,
+				}, hostCardH, tr, func() {
+					if unavailable || s.cliTerm.draft.Host == h.ID {
+						return
 					}
-					for k := len(rowHosts); k < cols; k++ {
-						ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(hostCardH).
-							Padding(11, 13).Border(1.5, ui.Transparent)
+					next := s.cliTerm.draft
+					next.Host = h.ID
+					if h.ID == domain.CLITermHostCustom || h.ID == domain.CLITermHostTern {
+						s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
+						s.cliTerm.caps.Config = s.cliTerm.draft
+						s.cliTerm.caps.LaunchPreview = ""
+						s.invalidateCLIPreviewCache()
+						if h.ID == domain.CLITermHostTern && h.Available {
+							s.saveCLITerminalConfig(s.cliTerm.draft)
+						}
+					} else {
+						s.saveCLITerminalConfig(next)
 					}
 				})
-			}
+			})
 
 			// Smooth animated disclosure for Tern custom path or Custom terminal executable & args template.
 			showHostConfig := draft.Host == domain.CLITermHostCustom || draft.Host == domain.CLITermHostTern

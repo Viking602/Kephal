@@ -86,16 +86,18 @@ func settingsTabNavOrder(tab int) int {
 		return 5
 	case 9: // CLI Terminal
 		return 6
-	case 6: // Extensions
+	case settingsTabSandbox: // Sandbox
 		return 7
-	case 7: // Automation
+	case 6: // Extensions
 		return 8
-	case 8: // Remote Access (Relay)
+	case 7: // Automation
 		return 9
-	case 4: // Usage & stats
+	case 8: // Remote Access (Relay)
 		return 10
-	default: // Storage (3)
+	case 4: // Usage & stats
 		return 11
+	default: // Storage (3)
+		return 12
 	}
 }
 
@@ -147,6 +149,8 @@ func (s *desktop) settingsTabTitle() string {
 		return s.modelProvidersTabTitle()
 	case 11:
 		return s.tr("Archived sessions")
+	case settingsTabSandbox:
+		return s.tr("Sandbox")
 	default:
 		return s.tr("Data & Storage")
 	}
@@ -614,6 +618,7 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 					}
 					return "CLI Terminal"
 				}(), icon: kubai.Terminal()},
+				{idx: settingsTabSandbox, label: s.tr("Sandbox"), icon: kubai.ShieldCheck(), meta: s.sandboxNavBadge()},
 				{idx: 6, label: s.tr("Extensions"), icon: kubai.Blocks()},
 				{idx: 7, label: s.tr("Automation"), icon: kubai.Monitor(), meta: s.computerNavBadge()},
 				{idx: 8, label: s.tr("Remote Access"), icon: kubai.Wifi(), meta: s.relayNavBadge()},
@@ -713,6 +718,8 @@ func (s *desktop) settingsNavRail(c *ui.Context, p palette, navW float32, reduce
 									s.loadRelayStatus()
 								} else if entry.idx == 9 {
 									s.loadCLITerminalConfig(false)
+								} else if entry.idx == settingsTabSandbox {
+									s.loadSandboxConfig(false)
 								}
 							})
 						}
@@ -830,6 +837,8 @@ func (s *desktop) settingsContent(c *ui.Context, p palette, narrow bool, paneW f
 						s.settingsModelProvidersPage(c, p, narrow)
 					case 11:
 						s.settingsArchivedPage(c, p, narrow)
+					case settingsTabSandbox:
+						s.settingsSandboxPage(c, p, narrow)
 					default:
 						s.settingsStoragePage(c, p)
 					}
