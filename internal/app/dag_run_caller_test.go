@@ -31,3 +31,21 @@ func TestAnnotateDAGRunCallersReadsCallerJSON(t *testing.T) {
 		t.Fatalf("existing caller thread must not be overwritten, got %q", runs[3].CallerThreadID)
 	}
 }
+
+func TestAnnotateDAGRunCallersReadsParentRun(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "caller.json"), []byte(`{"thread_id":"th-node","parent_run_id":"dag-parent","parent_node_id":"n1","source":"thread"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runs := []store.DAGRunRecord{
+		{ID: "kid", RunDir: dir},
+		{ID: "kid-threaded", RunDir: dir, CallerThreadID: "keep"},
+	}
+	annotateDAGRunCallers(runs)
+	if runs[0].ParentRunID != "dag-parent" || runs[0].CallerThreadID != "th-node" {
+		t.Fatalf("expected parent and thread from caller.json, got %+v", runs[0])
+	}
+	if runs[1].ParentRunID != "dag-parent" || runs[1].CallerThreadID != "keep" {
+		t.Fatalf("parent must be filled even when the thread is already known, got %+v", runs[1])
+	}
+}

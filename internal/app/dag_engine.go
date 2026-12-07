@@ -390,8 +390,8 @@ func (e *dagEngine) StartRun(ctx context.Context, spec dagRunStartSpec) (store.D
 	if e == nil || e.app == nil || e.app.db == nil {
 		return store.DAGRunSnapshot{}, domain.ErrInvalid
 	}
-	if spec.Depth > 2 {
-		return store.DAGRunSnapshot{}, fmt.Errorf("%w: max DAG nesting depth (2) exceeded", domain.ErrInvalid)
+	if err := checkDAGNestingDepth(spec.Depth); err != nil {
+		return store.DAGRunSnapshot{}, err
 	}
 	if errs := tern.ValidateWorkflow(spec.Workflow); len(errs) > 0 {
 		msgs := make([]string, len(errs))
@@ -470,11 +470,7 @@ func (e *dagEngine) StartRun(ctx context.Context, spec dagRunStartSpec) (store.D
 
 	ctrl := e.newController(runRec, spec.Workflow, props, spec.Depth)
 	ctrl.writeRunJSON(runRec, nil)
-	if spec.Caller != nil && runDir != "" {
-		if raw, merr := json.MarshalIndent(spec.Caller, "", "  "); merr == nil {
-			_ = os.WriteFile(filepath.Join(runDir, "caller.json"), append(raw, '\n'), 0o600)
-		}
-	}
+	writeDAGCallerFile(runDir, spec.Caller)
 
 	e.mu.Lock()
 	e.controllers[runID] = ctrl
@@ -619,6 +615,42 @@ type DAGResumeOptions struct {
 	// as a same-iteration retry. Completed nodes keep their recorded ports,
 	// summaries and artifacts and are not re-executed.
 	RetryFailed bool
+	// Caller, when set, re-attaches the run to the session that resumed it
+	// (a different terminal pane or thread), so it follows that session.
+	Caller *DAGResumeCaller
+}
+
+// DAGResumeCaller is the resuming session: the pane persisted in dag_runs and
+// the caller metadata rewritten to the run's caller.json.
+type DAGResumeCaller struct {
+	PaneID string
+	Meta   *DAGAgentMeta
+}
+
+// reattachCaller persists a resume's caller on the run and reports whether it
+// changed anything. It is best effort: a failure keeps the old caller and never
+// fails the resume itself.
+func (e *dagEngine) reattachCaller(ctx context.Context, run store.DAGRunRecord, caller *DAGResumeCaller) bool {
+	if caller == nil {
+		return false
+	}
+	if strings.TrimSpace(run.CallerPaneID) != strings.TrimSpace(caller.PaneID) {
+		if err := e.app.db.SetDAGRunCallerPane(ctx, run.ID, caller.PaneID); err != nil {
+			return false
+		}
+	}
+	writeDAGCallerFile(run.RunDir, caller.Meta)
+	return true
+}
+
+// writeDAGCallerFile records who started (or last resumed) a run in its run dir.
+func writeDAGCallerFile(runDir string, meta *DAGAgentMeta) {
+	if meta == nil || strings.TrimSpace(runDir) == "" {
+		return
+	}
+	if raw, err := json.MarshalIndent(meta, "", "  "); err == nil {
+		_ = os.WriteFile(filepath.Join(runDir, "caller.json"), append(raw, '\n'), 0o600)
+	}
 }
 
 // ResumeRun resumes an interrupted or waiting_human DAG run, or, with
@@ -648,6 +680,13 @@ func (e *dagEngine) ResumeRun(ctx context.Context, dagRunID string, opts DAGResu
 	if existing != nil {
 		if retryFailed {
 			return store.DAGRunSnapshot{}, fmt.Errorf("%w: run %s is still shutting down; retry shortly", domain.ErrConflict, dagRunID)
+		}
+		// Already live: only move it to the resuming session. The live
+		// controller keeps mirroring status to the pane it started with.
+		if e.reattachCaller(ctx, snap.Run, opts.Caller) {
+			if fresh, gerr := e.app.db.GetDAGRun(ctx, dagRunID); gerr == nil {
+				return fresh, nil
+			}
 		}
 		return snap, nil
 	}
@@ -746,6 +785,11 @@ func (e *dagEngine) ResumeRun(ctx context.Context, dagRunID string, opts DAGResu
 		snap, err = e.app.db.GetDAGRun(ctx, dagRunID)
 		if err != nil {
 			return store.DAGRunSnapshot{}, err
+		}
+	}
+	if e.reattachCaller(ctx, snap.Run, opts.Caller) {
+		if fresh, gerr := e.app.db.GetDAGRun(ctx, dagRunID); gerr == nil {
+			snap = fresh
 		}
 	}
 

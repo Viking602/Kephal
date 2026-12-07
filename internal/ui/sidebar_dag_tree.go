@@ -15,18 +15,43 @@ import (
 	"kephal/internal/ui/kubai"
 )
 
-// sidebarDAGTree arranges DAG runs for the sidebar: live runs nest under the session
-// (terminal tab or desktop thread) that started them, live runs without a visible
-// caller are grouped together, and finished runs move to a collapsed history. Node
-// terminals ("DAG实时 · <node> (<run-id>)") nest under their run instead of
-// appearing as top-level terminal sessions.
+// sidebarDAGTree arranges DAG runs for the sidebar: runs nest under the session
+// (terminal tab or desktop thread) that started them, finished ones in a collapsed
+// per-session history; runs without a visible caller are grouped together, with a
+// global history for the finished ones. A run started from inside another run's
+// node nests under that parent run. Node terminals ("DAG实时 · <node> (<run-id>)")
+// nest under their run instead of appearing as top-level terminal sessions.
 type sidebarDAGTree struct {
 	topTabs  []app.TernTab
 	byCaller map[string][]store.DAGRunRecord
-	orphans  []store.DAGRunRecord
+	// historyByCaller holds finished runs whose caller is shown.
+	historyByCaller map[string][]store.DAGRunRecord
+	orphans         []store.DAGRunRecord
+	// history holds finished runs whose caller is not shown.
 	history  []store.DAGRunRecord
 	nodeTabs map[string][]app.TernTab
+	// children holds nested runs by parent run ID, in run-list order.
+	children map[string][]store.DAGRunRecord
+	// finished counts every finished run in the tree, nested ones included.
+	finished int
 }
+
+// subtree flattens runs with their nested child runs, in render order.
+func (t sidebarDAGTree) subtree(runs []store.DAGRunRecord) []store.DAGRunRecord {
+	out := make([]store.DAGRunRecord, 0, len(runs))
+	var walk func([]store.DAGRunRecord)
+	walk = func(rs []store.DAGRunRecord) {
+		for _, r := range rs {
+			out = append(out, r)
+			walk(t.children[r.ID])
+		}
+	}
+	walk(runs)
+	return out
+}
+
+// sidebarDAGTabHistoryKey is the expand-state key of a caller's 「历史」 subgroup.
+func sidebarDAGTabHistoryKey(callerKey string) string { return "hist:" + callerKey }
 
 const (
 	sidebarDAGOrphansKey = "orphans"
@@ -92,12 +117,16 @@ func (s *desktop) dagRunMatchesSidebarFilter(r store.DAGRunRecord) bool {
 // caller key is rendered elsewhere in the list (otherwise its runs become orphans).
 func (s *desktop) buildSidebarDAGTree(runs []store.DAGRunRecord, tabs []app.TernTab, showTab func(app.TernTab) bool, callerShown func(string) bool) sidebarDAGTree {
 	tree := sidebarDAGTree{
-		byCaller: make(map[string][]store.DAGRunRecord),
-		nodeTabs: make(map[string][]app.TernTab),
+		byCaller:        make(map[string][]store.DAGRunRecord),
+		historyByCaller: make(map[string][]store.DAGRunRecord),
+		nodeTabs:        make(map[string][]app.TernTab),
+		children:        make(map[string][]store.DAGRunRecord),
 	}
 	known := make(map[string]bool, len(runs))
+	byID := make(map[string]store.DAGRunRecord, len(runs))
 	for _, r := range runs {
 		known[r.ID] = true
+		byID[r.ID] = r
 	}
 	for _, tb := range tabs {
 		if id := dagRunIDFromTabTitle(tb.Title); id != "" && known[id] {
@@ -116,19 +145,87 @@ func (s *desktop) buildSidebarDAGTree(runs []store.DAGRunRecord, tabs []app.Tern
 		}
 		shown = func(key string) bool { return top[key] }
 	}
+
+	// A run nests under its parent run when the parent is listed, unless the run
+	// is live and the parent finished (a live run never hides in a history).
+	parentOf := func(r store.DAGRunRecord) (string, bool) {
+		pid := strings.TrimSpace(r.ParentRunID)
+		parent, ok := byID[pid]
+		if pid == "" || pid == r.ID || !ok {
+			return "", false
+		}
+		if !isDAGRunFinishedState(r.State) && isDAGRunFinishedState(parent.State) {
+			return "", false
+		}
+		return pid, true
+	}
+	nestedIn := make(map[string]string)
 	for _, r := range runs {
-		if isDAGRunFinishedState(r.State) {
-			if s.dagRunMatchesSidebarFilter(r) {
-				tree.history = append(tree.history, r)
+		pid, ok := parentOf(r)
+		// Corrupt parent links that loop back leave the run at top level.
+		for cur, steps := pid, 0; ok && cur != ""; steps++ {
+			if cur == r.ID || steps > len(runs) {
+				ok = false
+				break
 			}
-			continue
+			cur, _ = parentOf(byID[cur])
 		}
-		if key := dagRunCallerKey(r); key != "" && shown(key) {
+		if ok {
+			nestedIn[r.ID] = pid
+		}
+	}
+
+	placed := make(map[string]bool, len(runs))
+	place := func(r store.DAGRunRecord) {
+		key := dagRunCallerKey(r)
+		finished := isDAGRunFinishedState(r.State)
+		switch {
+		case key != "" && shown(key) && finished:
+			tree.historyByCaller[key] = append(tree.historyByCaller[key], r)
+		case key != "" && shown(key):
 			tree.byCaller[key] = append(tree.byCaller[key], r)
-			continue
-		}
-		if s.dagRunMatchesSidebarFilter(r) {
+		case !s.dagRunMatchesSidebarFilter(r):
+			return
+		case finished:
+			tree.history = append(tree.history, r)
+		default:
 			tree.orphans = append(tree.orphans, r)
+		}
+		placed[r.ID] = true
+	}
+	for _, r := range runs {
+		if _, nested := nestedIn[r.ID]; !nested {
+			place(r)
+		}
+	}
+	// A nested run whose parent ended up hidden (project filter) is placed on its
+	// own; repeat until stable since that can uncover deeper runs.
+	visible := func(id string) bool {
+		for steps := 0; steps <= len(runs); steps++ {
+			pid, nested := nestedIn[id]
+			if !nested {
+				return placed[id]
+			}
+			id = pid
+		}
+		return false
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, r := range runs {
+			if pid, nested := nestedIn[r.ID]; nested && !visible(pid) {
+				delete(nestedIn, r.ID)
+				place(r)
+				changed = true
+			}
+		}
+	}
+	for _, r := range runs {
+		if pid, nested := nestedIn[r.ID]; nested {
+			tree.children[pid] = append(tree.children[pid], r)
+		}
+		if isDAGRunFinishedState(r.State) && visible(r.ID) {
+			tree.finished++
 		}
 	}
 	return tree
@@ -164,12 +261,17 @@ func (s *desktop) toggleSidebarDAGExpanded(key string) {
 func (t sidebarDAGTree) visibleTabs(s *desktop) []app.TernTab {
 	out := slices.Clone(t.topTabs)
 	add := func(runs []store.DAGRunRecord) {
-		for _, r := range runs {
+		for _, r := range t.subtree(runs) {
 			out = append(out, t.nodeTabs[r.ID]...)
 		}
 	}
 	for key, runs := range t.byCaller {
 		if s.sidebarDAGExpanded("grp:" + key) {
+			add(runs)
+		}
+	}
+	for key, runs := range t.historyByCaller {
+		if s.sidebarDAGExpanded("grp:"+key) && s.sidebarDAGExpanded(sidebarDAGTabHistoryKey(key)) {
 			add(runs)
 		}
 	}
@@ -243,21 +345,51 @@ func (s *desktop) sidebarDAGDisclosure(c *ui.Context, p palette, key, label stri
 	return btn
 }
 
-// sidebarDAGRunList renders run rows with their node terminals nested beneath.
+// sidebarDAGRunList renders run rows with their node terminals and nested child
+// runs beneath.
 func (s *desktop) sidebarDAGRunList(c *ui.Context, p palette, zh bool, rowTr ui.ElementTransition, tree sidebarDAGTree, runs []store.DAGRunRecord, indent float32, interactive bool) {
 	for _, r := range runs {
-		s.sidebarDAGRunRow(c, p, zh, r, rowTr, indent, len(tree.history), interactive)
+		s.sidebarDAGRunRow(c, p, zh, r, rowTr, indent, tree.finished, interactive)
 		for _, nt := range tree.nodeTabs[r.ID] {
 			s.sidebarCLITabRow(c, p, nt, zh, rowTr, indent+14)
+		}
+		if kids := tree.children[r.ID]; len(kids) > 0 {
+			s.sidebarDAGRunList(c, p, zh, rowTr, tree, kids, indent+14, interactive)
 		}
 	}
 }
 
+// sidebarDAGClearHistoryButton is the trash button on a history header: it deletes
+// exactly the finished runs that history lists (nested ones included).
+func (s *desktop) sidebarDAGClearHistoryButton(c *ui.Context, p palette, zh bool, key string, motionTr ui.ElementTransition, runs []store.DAGRunRecord, enabled bool) {
+	tip := "Clear history"
+	if zh {
+		tip = "清除历史"
+	}
+	clrBtn := ui.ButtonBase(c.Key(key)).Label(tip).
+		Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
+	clrFg := p.TextSubtle.Alpha(0.75)
+	if clrBtn.Hovered() {
+		clrBtn.Background(p.SidebarRowHover)
+		clrFg = p.Text
+	}
+	clrBtn.Children(func() {
+		ui.Icon(c, kubai.Trash2()).FontSize(10.5).TextColor(clrFg)
+	}).OnClick(func() {
+		if enabled {
+			s.clearSidebarDAGHistory(runs)
+		}
+	})
+	overlay.Tooltip(c, clrBtn, tip, overlay.TooltipProps{})
+}
+
 // sidebarDAGCallerGroup renders the runs a session started as a collapsible child of
-// that session's row (collapsed by default, with a running-count badge).
+// that session's row (collapsed by default, with a running-count badge). Its finished
+// runs sit in a collapsed 「历史」 subgroup at the end of the group.
 func (s *desktop) sidebarDAGCallerGroup(c *ui.Context, p palette, zh bool, rowTr ui.ElementTransition, tree sidebarDAGTree, callerKey string, indent float32) {
-	runs := tree.byCaller[callerKey]
-	if len(runs) == 0 {
+	runs := tree.subtree(tree.byCaller[callerKey])
+	history := tree.subtree(tree.historyByCaller[callerKey])
+	if len(runs) == 0 && len(history) == 0 {
 		return
 	}
 	key := "grp:" + callerKey
@@ -265,8 +397,25 @@ func (s *desktop) sidebarDAGCallerGroup(c *ui.Context, p palette, zh bool, rowTr
 	s.sidebarDAGDisclosure(c, p, key, fmt.Sprintf("%s · %d", s.tr("DAG runs"), len(runs)), open, indent, rowTr, func() {
 		sidebarDAGRunBadge(c, p, "sb-dag-"+key, runs)
 	})
-	if open {
-		s.sidebarDAGRunList(c, p, zh, rowTr, tree, runs, indent+10, true)
+	if !open {
+		return
+	}
+	s.sidebarDAGRunList(c, p, zh, rowTr, tree, tree.byCaller[callerKey], indent+10, true)
+	if len(history) == 0 {
+		return
+	}
+	histKey := sidebarDAGTabHistoryKey(callerKey)
+	histOpen := s.sidebarDAGExpanded(histKey)
+	histLbl := "History"
+	if zh {
+		histLbl = "历史"
+	}
+	motionTr := uiMotionTransition(p, s.reduceMotion(c))
+	s.sidebarDAGDisclosure(c, p, histKey, fmt.Sprintf("%s · %d", histLbl, len(history)), histOpen, indent+10, rowTr, func() {
+		s.sidebarDAGClearHistoryButton(c, p, zh, "sb-dag-clear-"+histKey, motionTr, history, true)
+	})
+	if histOpen {
+		s.sidebarDAGRunList(c, p, zh, rowTr, tree, tree.historyByCaller[callerKey], indent+20, true)
 	}
 }
 
@@ -314,7 +463,7 @@ func (s *desktop) renderSidebarDAGSections(c *ui.Context, p palette, zh bool, ro
 		}
 		items := func() []overlay.MenuItem {
 			return []overlay.MenuItem{
-				{Key: "clear_finished", Label: clearFinLbl, Icon: kubai.Trash2(), Disabled: len(tree.history) == 0},
+				{Key: "clear_finished", Label: clearFinLbl, Icon: kubai.Trash2(), Disabled: tree.finished == 0},
 				{Key: "hide_section", Label: hideLbl, Icon: kubai.X()},
 			}
 		}
@@ -333,8 +482,9 @@ func (s *desktop) renderSidebarDAGSections(c *ui.Context, p palette, zh bool, ro
 	secCol.Children(func() {
 		if len(orphans) > 0 {
 			open := s.sidebarDAGExpanded(sidebarDAGOrphansKey)
-			hdr := s.sidebarDAGDisclosure(c, p, sidebarDAGOrphansKey, fmt.Sprintf("%s · %d", s.tr("DAG runs"), len(orphans)), open, 0, rowTr, func() {
-				sidebarDAGRunBadge(c, p, "sb-dag-orphans", orphans)
+			listed := tree.subtree(orphans)
+			hdr := s.sidebarDAGDisclosure(c, p, sidebarDAGOrphansKey, fmt.Sprintf("%s · %d", s.tr("DAG runs"), len(listed)), open, 0, rowTr, func() {
+				sidebarDAGRunBadge(c, p, "sb-dag-orphans", listed)
 				hideBtn := ui.ButtonBase(c.Key("sb-cli-dag-hide-btn")).Label(hideTip).
 					Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
 				hideFg := p.TextSubtle.Alpha(0.75)
@@ -358,22 +508,9 @@ func (s *desktop) renderSidebarDAGSections(c *ui.Context, p palette, zh bool, ro
 		}
 		if len(history) > 0 {
 			open := s.sidebarDAGExpanded(sidebarDAGHistoryKey)
-			hdr := s.sidebarDAGDisclosure(c, p, sidebarDAGHistoryKey, fmt.Sprintf("%s · %d", s.tr("DAG history"), len(history)), open, 0, rowTr, func() {
-				clrBtn := ui.ButtonBase(c.Key("sb-cli-dag-clear-fin")).Label(clearFinLbl).
-					Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
-				clrFg := p.TextSubtle.Alpha(0.75)
-				if clrBtn.Hovered() {
-					clrBtn.Background(p.SidebarRowHover)
-					clrFg = p.Text
-				}
-				clrBtn.Children(func() {
-					ui.Icon(c, kubai.Trash2()).FontSize(10.5).TextColor(clrFg)
-				}).OnClick(func() {
-					if wantOpen {
-						s.clearFinishedSidebarDAGRuns()
-					}
-				})
-				overlay.Tooltip(c, clrBtn, clearFinLbl, overlay.TooltipProps{})
+			listed := tree.subtree(history)
+			hdr := s.sidebarDAGDisclosure(c, p, sidebarDAGHistoryKey, fmt.Sprintf("%s · %d", s.tr("DAG history"), len(listed)), open, 0, rowTr, func() {
+				s.sidebarDAGClearHistoryButton(c, p, zh, "sb-cli-dag-clear-fin", motionTr, listed, wantOpen)
 			})
 			headerMenu(hdr)
 			if open {

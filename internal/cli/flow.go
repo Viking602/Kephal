@@ -17,6 +17,7 @@ import (
 
 	"kephal/internal/app"
 	"kephal/internal/ipc"
+	agent "kephal/internal/runtime"
 	"kephal/internal/store"
 	"kephal/internal/tern"
 )
@@ -140,6 +141,30 @@ func (ioCfg flowIO) ensure(ctx context.Context, client ipc.Client) error {
 		return ioCfg.Ensure(ctx, client)
 	}
 	return nil
+}
+
+// flowCaller identifies who runs a flow command, for start and resume alike.
+type flowCaller struct {
+	paneID, threadID          string
+	agent, model, effort      string
+	parentRunID, parentNodeID string
+}
+
+// flowCallerFromEnv reads the calling session: the terminal pane only for an
+// agent (no controlling TTY), the Kephal thread, and, inside a DAG node
+// process, the run and node that process belongs to.
+func flowCallerFromEnv(ioCfg flowIO) flowCaller {
+	var c flowCaller
+	if !canOpenControllingTTY(ioCfg) {
+		c.paneID = strings.TrimSpace(ioCfg.env("KEPHAL_PANE_ID"))
+	}
+	c.threadID = strings.TrimSpace(ioCfg.env(agent.ThreadIDEnv))
+	c.agent, c.model, c.effort = inferCLICallerMeta(ioCfg.env)
+	c.parentRunID = strings.TrimSpace(ioCfg.env(agent.DAGRunIDEnv))
+	if c.parentRunID != "" {
+		c.parentNodeID = strings.TrimSpace(ioCfg.env(agent.DAGNodeIDEnv))
+	}
+	return c
 }
 
 func inferCLICallerMeta(getEnv func(string) string) (agentName, model, effort string) {
@@ -623,12 +648,7 @@ func runFlowOrNodeRun(ctx context.Context, client ipc.Client, ioCfg flowIO, kind
 		startHumanSec = -1
 	}
 
-	var callerPaneID string
-	if !canOpenControllingTTY(ioCfg) {
-		callerPaneID = strings.TrimSpace(ioCfg.env("KEPHAL_PANE_ID"))
-	}
-	callerThreadID := strings.TrimSpace(ioCfg.env("KEPHAL_THREAD_ID"))
-	callerAgent, callerModel, callerEffort := inferCLICallerMeta(ioCfg.env)
+	caller := flowCallerFromEnv(ioCfg)
 
 	var started app.DAGRunSnapshotResult
 	if err := client.Call(ctx, "dag.run.start", "", app.DAGRunStartParams{
@@ -638,14 +658,16 @@ func runFlowOrNodeRun(ctx context.Context, client ipc.Client, ioCfg flowIO, kind
 		Props:            parsed.Props,
 		Cwd:              cwd,
 		CallerKind:       "cli",
-		CallerPaneID:     callerPaneID,
-		CallerThreadID:   callerThreadID,
-		CallerAgent:      callerAgent,
-		CallerModel:      callerModel,
-		CallerEffort:     callerEffort,
+		CallerPaneID:     caller.paneID,
+		CallerThreadID:   caller.threadID,
+		CallerAgent:      caller.agent,
+		CallerModel:      caller.model,
+		CallerEffort:     caller.effort,
 		HumanTimeoutSec:  startHumanSec,
 		Depth:            depth + 1,
 		RequireIsolation: parsed.RequireIsolation,
+		ParentRunID:      caller.parentRunID,
+		ParentNodeID:     caller.parentNodeID,
 	}, &started); err != nil {
 		return &ExitError{Code: ExitCodeError, Err: err}
 	}

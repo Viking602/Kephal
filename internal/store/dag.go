@@ -30,7 +30,11 @@ type DAGRunRecord struct {
 	// CallerThreadID is not persisted in dag_runs; the daemon fills it from the run
 	// dir's caller.json when listing runs so the sidebar can nest a run under the
 	// Kephal session that started it.
-	CallerThreadID  string `json:"caller_thread_id,omitempty"`
+	CallerThreadID string `json:"caller_thread_id,omitempty"`
+	// ParentRunID is not persisted in dag_runs either: it names the run whose node
+	// started this run (from caller.json, or derived from the node attempt thread
+	// for runs started before caller.json carried it).
+	ParentRunID     string `json:"parent_run_id,omitempty"`
 	HumanTimeoutSec int    `json:"human_timeout_sec"`
 	Error           string `json:"error,omitempty"`
 	CreatedAt       int64  `json:"created_at"`
@@ -239,6 +243,22 @@ func (s *Store) UpdateDAGRun(ctx context.Context, run DAGRunRecord) error {
 	return s.CommitDAGStep(ctx, DAGStepMutation{
 		DAGRunID: run.ID,
 		Run:      &run,
+	})
+}
+
+// SetDAGRunCallerPane re-attaches a run to another caller pane (a resume from
+// a different terminal tab). Scheduler steps never touch caller_pane_id.
+func (s *Store) SetDAGRunCallerPane(ctx context.Context, dagRunID, paneID string) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE dag_runs SET caller_pane_id=? WHERE id=?`, strings.TrimSpace(paneID), dagRunID)
+		if err != nil {
+			return err
+		}
+		if rows, _ := res.RowsAffected(); rows == 0 {
+			return domain.ErrNotFound
+		}
+		_, err = event(tx, "DAGRunUpdated", "dag", "", dagRunID, 0)
+		return err
 	})
 }
 
@@ -562,6 +582,49 @@ func (s *Store) FindActiveDAGAttemptByRunID(ctx context.Context, agentRunID stri
 		human_timeout_sec,error,created_at,updated_at,ended_at
 		FROM dag_runs WHERE id=?`, att.DAGRunID))
 	return att, run, err
+}
+
+// DAGAttemptOwner names the DAG run (and node) whose attempt ran on a thread.
+type DAGAttemptOwner struct {
+	DAGRunID     string
+	NodeID       string
+	CallerPaneID string
+	RunDir       string
+}
+
+// DAGAttemptOwnersByThread maps each given thread ID to the DAG run whose node
+// attempt ran on that thread, so a run started from inside a node can be traced
+// back to its parent run. Threads without a DAG attempt are absent.
+func (s *Store) DAGAttemptOwnersByThread(ctx context.Context, threadIDs []string) (map[string]DAGAttemptOwner, error) {
+	out := make(map[string]DAGAttemptOwner)
+	args := make([]any, 0, len(threadIDs))
+	seen := make(map[string]bool, len(threadIDs))
+	for _, id := range threadIDs {
+		if id = strings.TrimSpace(id); id != "" && !seen[id] {
+			seen[id] = true
+			args = append(args, id)
+		}
+	}
+	if len(args) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT a.thread_id, a.dag_run_id, a.node_id, r.caller_pane_id, r.run_dir
+		FROM dag_node_attempts a JOIN dag_runs r ON r.id = a.dag_run_id
+		WHERE a.thread_id IN (?`+strings.Repeat(",?", len(args)-1)+`)
+		ORDER BY a.started_at`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var tid string
+		var o DAGAttemptOwner
+		if err := rows.Scan(&tid, &o.DAGRunID, &o.NodeID, &o.CallerPaneID, &o.RunDir); err != nil {
+			return nil, err
+		}
+		out[tid] = o
+	}
+	return out, rows.Err()
 }
 
 // EnsureDAGProject returns a valid projects.id for a DAG node thread: if
