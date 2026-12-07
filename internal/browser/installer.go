@@ -508,10 +508,15 @@ func NewInstaller(dataDir string) *Installer {
 }
 
 func bundledVersionOrDefault(bundleDir string) string {
-	if b, err := os.ReadFile(filepath.Join(bundleDir, "engine.json")); err == nil {
-		var meta portableEngineMeta
-		if json.Unmarshal(b, &meta) == nil && strings.TrimSpace(meta.Version) != "" {
-			return strings.TrimSpace(meta.Version)
+	for _, rel := range []string{
+		filepath.Join("Contents", "Resources", "engine.json"),
+		"engine.json",
+	} {
+		if b, err := os.ReadFile(filepath.Join(bundleDir, rel)); err == nil {
+			var meta portableEngineMeta
+			if json.Unmarshal(b, &meta) == nil && strings.TrimSpace(meta.Version) != "" {
+				return strings.TrimSpace(meta.Version)
+			}
 		}
 	}
 	return "bundled"

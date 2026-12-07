@@ -89,3 +89,17 @@ func TestResolveBundledEngineFlatBrowserEngineDir(t *testing.T) {
 		t.Fatalf("expected bundled engine resolved from sibling browser-engine dir, got %+v", eng)
 	}
 }
+
+func TestBundledVersionReadsMacOSResourcesMetadata(t *testing.T) {
+	bundleDir := t.TempDir()
+	resDir := filepath.Join(bundleDir, "Contents", "Resources")
+	if err := os.MkdirAll(resDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resDir, "engine.json"), []byte(`{"version":"158.0.8127.89.7"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := bundledVersionOrDefault(bundleDir); got != "158.0.8127.89.7" {
+		t.Fatalf("expected Contents/Resources/engine.json version, got %q", got)
+	}
+}
