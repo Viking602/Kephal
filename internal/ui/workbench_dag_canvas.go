@@ -129,9 +129,13 @@ type dagStudioUIState struct {
 	ns dagNodeStudioState
 
 	// Live DAG Run observation & timeline (T9.1) + Human Gate Card (T9.2)
-	runs                   []store.DAGRunRecord
-	runsMenuOpen           bool
-	runsLoading            bool
+	runs         []store.DAGRunRecord
+	runsMenuOpen bool
+	runsLoading  bool
+	// runsRefreshPending asks for one more list once the in-flight one returns;
+	// runsPendingPrefer keeps the run that request preferred.
+	runsRefreshPending     bool
+	runsPendingPrefer      string
 	startingDAGRun         bool
 	autoAttachedInitialRun bool
 	activeRunID            string

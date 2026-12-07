@@ -506,3 +506,86 @@ func TestSidebarShowsDAGRunCreatedAfterPanelLoaded(t *testing.T) {
 		return tt.HasText("DAG 编排运行 · 1")
 	})
 }
+
+// An update that lands while a DAG list refresh is in flight must not be
+// dropped: the in-flight list was read before the update, so the panel only
+// reaches the final state if a follow-up refresh runs.
+func TestSidebarAppliesDAGRunUpdateDuringInFlightRefresh(t *testing.T) {
+	s := dagTreeFixture()
+	d := &s.workbench.dag
+	run := store.DAGRunRecord{ID: "dag-a", WorkflowName: "黑盒测试", State: string(tern.RunRunning), CallerKind: "cli", CallerPaneID: "cli:vpty-main:1"}
+	d.runs = nil
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	listener, err := ipc.Listen(dir)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	var mu sync.Mutex
+	lists := 0
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = ipc.Serve(ctx, listener, func(_ context.Context, req ipc.Request) (any, error) {
+			if req.Method != "dag.run.list" {
+				return nil, nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			lists++
+			r := run
+			if lists > 1 {
+				r.State = string(tern.RunCompleted)
+			}
+			return app.DAGRunListResult{Runs: []store.DAGRunRecord{r}}, nil
+		})
+	}()
+	defer func() {
+		cancel()
+		_ = listener.Close()
+		<-served
+	}()
+
+	tt, post := newTesterWithPost(func() {
+		s.initViewReactive(ui.Current())
+		ui.Dynamic(func() {
+			_ = s.wbRx().dagRev.Get()
+			s.sidebarDAGCallerGroup(s.terminalSidebarDAGTree(), "cli:vpty-main", 10)
+		})
+	}, 280, 420)
+	s.ctx = ctx
+	s.client = ipc.Client{DataDir: dir}
+	s.writes = make(chan func(context.Context), 8)
+	s.postOverride = post
+	tt.Frame()
+
+	// The first list call is queued; the daemon reads the still-running run.
+	post(func() { s.refreshDAGRuns("") })
+	tt.Frame()
+	var inFlight func(context.Context)
+	select {
+	case inFlight = <-s.writes:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for dag.run.list")
+	}
+	// The run completes and its DAGRunUpdated arrives before that call returns.
+	post(func() { s.onDAGRunUpdated(run.ID) })
+	tt.Frame()
+	inFlight(ctx)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		select {
+		case fn := <-s.writes:
+			fn(ctx)
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if len(d.runs) != 1 || d.runs[0].State != string(tern.RunCompleted) || !tt.HasText("DAG 编排运行 · 0") {
+		t.Fatalf("panel kept the state read before the update; runs=%+v texts=%v", d.runs, tt.Texts())
+	}
+}
