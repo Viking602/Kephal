@@ -46,7 +46,17 @@ func (v *markdownBlockViewport) watch(root ui.Element, scroll *ui.ScrollState, l
 	}
 	c := ui.Current()
 	moving := ui.NewSignal(false)
+	var quietAt time.Time
 	var cancel func()
+	var finish func()
+	finish = func() {
+		if remaining := quietAt.Sub(c.Now()); remaining > 0 {
+			cancel = c.After(remaining, finish)
+			return
+		}
+		cancel = nil
+		moving.Set(false)
+	}
 	ui.OnCleanup(func() {
 		if cancel != nil {
 			cancel()
@@ -61,11 +71,13 @@ func (v *markdownBlockViewport) watch(root ui.Element, scroll *ui.ScrollState, l
 		if y == prev {
 			return
 		}
-		if cancel != nil {
-			cancel()
+		// A continuous gesture extends one pending check. Cancelling and
+		// replacing a MyGo timer on every frame still wakes the native loop.
+		quietAt = c.Now().Add(timelineScrollQuietPeriod)
+		if cancel == nil {
+			moving.Set(true)
+			cancel = c.After(timelineScrollQuietPeriod, finish)
 		}
-		moving.Set(true)
-		cancel = c.After(150*time.Millisecond, func() { moving.Set(false) })
 	})
 
 	type viewportInput struct {

@@ -45,7 +45,7 @@ func paintFluidFuelBar(
 			val = shown * float32(eased)
 			// Soft specular leading sheen that rises quickly and fades cleanly to 0 at rest.
 			glintAlpha = float32(math.Sin(t*math.Pi)) * 0.48
-			pt.AnimationFrameRate(60)
+			pt.AnimationFrame()
 		}
 	}
 	if restoring && shown < 100 {
@@ -4619,7 +4619,7 @@ func (s *desktop) settingsUsageTelemetryDeck(narrow func() bool) {
 										}
 										inv := 1.0 - t
 										v = v * float32(1.0-inv*inv*inv)
-										pt.AnimationFrameRate(60)
+										pt.AnimationFrame()
 									}
 								}
 								isHov := hoveredDaySig.Peek() == dayIdx

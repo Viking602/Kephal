@@ -30,9 +30,6 @@ const (
 	liveShimmerHalf = 0.42
 	// liveShimmerFade is how long a label takes to settle from shimmering to solid.
 	liveShimmerFade = 280 * time.Millisecond
-	// liveShimmerStep paces live shimmer updates at ~30 FPS (via c.After) instead of
-	// pinning continuous 120-500Hz full view rebuilds while tasks run.
-	liveShimmerStep = 33 * time.Millisecond
 )
 
 // liveShimmerPhaseAt maps a wall-clock instant onto the shared cycle, so every live label
@@ -88,7 +85,7 @@ func liveShimmerMask(phase, amount float32) ui.LinearGradient {
 // The element key is identical in the active and settled states, so "正在测试" → "运行测试"
 // morphs inside one element instead of unmounting a shiny label and mounting a plain one.
 // The shimmer amount itself eases out over liveShimmerFade and updates only the retained
-// element's mask at ~30 FPS during sweeps (sleeping through the rest period).
+// element's mask at the display rate during sweeps (sleeping through the rest period).
 func liveText[S ui.StringValue, B1 ui.BoolValue, B2 ui.BoolValue](key string, text S, active B1, reduceMotion B2) ui.Element {
 	c := ui.Current()
 	el := ui.Text(text).Key(key)
@@ -103,50 +100,42 @@ func liveText[S ui.StringValue, B1 ui.BoolValue, B2 ui.BoolValue](key string, te
 	}
 	amt := ui.AnimateTo(target, ui.Animation{Duration: liveShimmerFade, Ease: ui.EaseInOut})
 
-	var cancel func()
-	stopTimer := func() {
-		if cancel != nil {
-			cancel()
-			cancel = nil
+	var wake func()
+	cancelWake := func() {
+		if wake != nil {
+			wake()
+			wake = nil
 		}
 	}
-	ui.OnCleanup(stopTimer)
-
-	var applyMask func(a float32)
-	schedule := func(a float32) {
-		stopTimer()
-		if !el.Valid() || a <= 0.002 {
-			return
-		}
-		phase := liveShimmerPhaseAt(c.Now())
-		delay := liveShimmerStep
-		if phase >= liveShimmerSweep {
-			rem := time.Duration(float64(1-phase) * float64(liveShimmerPeriod))
-			if rem < 16*time.Millisecond {
-				rem = 16 * time.Millisecond
-			}
-			delay = rem
-		}
-		cancel = c.After(delay, func() {
-			cancel = nil
-			if !el.Valid() {
-				return
-			}
-			applyMask(amt.Peek())
-		})
-	}
-	applyMask = func(a float32) {
+	ui.OnCleanup(cancelWake)
+	var loop *ui.FrameLoop
+	loop = ui.OnFrame(func(frame ui.Frame) bool {
+		a := amt.Peek()
 		if a <= 0.002 {
-			stopTimer()
-			el.Mask()
-			return
+			return false
 		}
-		phase := liveShimmerPhaseAt(c.Now())
+		phase := liveShimmerPhaseAt(frame.Now)
 		el.Mask(ui.Mask{Image: liveShimmerMask(phase, a)})
-		schedule(a)
-	}
-
-	ui.Watch(amt.Get, func(a, _ float32) { applyMask(a) })
+		if phase < liveShimmerSweep {
+			return true
+		}
+		cancelWake()
+		wake = c.After(max(time.Millisecond, time.Duration(float64(1-phase)*float64(liveShimmerPeriod))), func() {
+			wake = nil
+			loop.Start()
+		})
+		return false
+	})
+	ui.Watch(amt.Get, func(a, _ float32) {
+		cancelWake()
+		if a <= 0.002 {
+			loop.Stop()
+			el.Mask()
+		} else {
+			el.Mask(ui.Mask{Image: liveShimmerMask(liveShimmerPhaseAt(c.Now()), a)})
+			loop.Start()
+		}
+	})
 	return el
 }
 
@@ -183,7 +172,7 @@ func readColorValue[C s.ColorValue](v C) s.Color {
 }
 
 // paintSpinningIcon renders a continuously rotating vector icon purely inside a retained
-// Painter.Draw callback paced at 30 FPS (paint-only, ZERO view rebuilds).
+// Painter.Draw callback paced by the display (paint-only, ZERO view rebuilds).
 func paintSpinningIcon[C s.ColorValue, B ui.BoolValue](key string, icon *ui.SVG, boxSize, iconSize float32, color C, period time.Duration, reduceMotion B) ui.Element {
 	if icon == nil {
 		icon = kubai.Loader()
@@ -233,13 +222,13 @@ func paintSpinningIcon[C s.ColorValue, B ui.BoolValue](key string, icon *ui.SVG,
 		pt.Transform(ui.Rotation(deg).Around(cx, cy), func() {
 			pt.Icon(icon, ir, col)
 		})
-		pt.AnimationFrameRate(30)
+		pt.AnimationFrame()
 	})
 	return box
 }
 
 // paintBreathingIcon renders a gently breathing vector icon purely inside a retained
-// Painter.Draw callback paced at 30 FPS (paint-only, ZERO view rebuilds).
+// Painter.Draw callback paced by the display (paint-only, ZERO view rebuilds).
 func paintBreathingIcon[C s.ColorValue, B ui.BoolValue](key string, icon *ui.SVG, boxSize, iconSize float32, color C, reduceMotion B) ui.Element {
 	if icon == nil {
 		icon = kubai.Terminal()
@@ -280,7 +269,7 @@ func paintBreathingIcon[C s.ColorValue, B ui.BoolValue](key string, icon *ui.SVG
 			return
 		}
 		pt.Icon(icon, ir, col.Alpha(liveBreathAt(pt.Now())))
-		pt.AnimationFrameRate(30)
+		pt.AnimationFrame()
 	})
 	return box
 }

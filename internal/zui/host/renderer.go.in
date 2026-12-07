@@ -1,0 +1,344 @@
+package ui
+
+import (
+	"fmt"
+	"image"
+	"time"
+
+	"github.com/ebitengine/purego"
+	"github.com/egoist/mygo/internal/raster"
+	"github.com/egoist/mygo/internal/scene"
+)
+
+type frameTransfer struct{ buffer, offset, queue uintptr }
+
+type zuiRenderer struct {
+	exportQueue     func(uintptr, *uintptr)
+	exportBuffer    func(uintptr, *uintptr)
+	reserveFrame    func(uintptr, uintptr, *uint32, uintptr, *frameTransfer) bool
+	copyFrame       func(uintptr, *frameTransfer, uint32, *pixelRegion) bool
+	direct, resized bool
+
+	pixelHistory       zuiPixels
+	makeMaterial       func(int, int) (zuiMaterial, error)
+	material           zuiMaterial
+	materialDiff       scene.Differ
+	materialFrame      *raster.Image
+	bounds             scene.Differ
+	baseOps, nativeOps []scene.Op
+	display            uintptr
+	unload             func()
+	commands           func(uintptr, *zuiCommand, uintptr)
+	glyphPage          func(uintptr, bool, *uint32) bool
+	glyphUpload        func(uintptr, uint32, uint32, uint32, uint32, *byte, uintptr)
+	continueFrame      func(uintptr, uint64, *[4]float32) bool
+	post               func(func())
+	refreshRate        func() float64
+	nextFrame          time.Time
+	timer              *time.Timer
+	generation         uint64
+	background         [4]float32
+	items              []zuiCommand
+	atlases            map[atlasTile]atlasPage
+	newLayer           func(uintptr) uintptr
+	sizeLayer          func(uintptr, uint32, uint32)
+	closeLayer         func(uintptr)
+	canvas             uintptr
+	layer              uintptr
+	start              time.Time
+	width, height      int
+	raster             raster.Renderer
+	pages              []uint32
+	pixels             []byte
+	open               func(uintptr, uintptr, uint32, uint32, float32) uintptr
+	close              func(uintptr)
+	resize             func(uintptr, uint32, uint32, float32)
+	begin              func(uintptr)
+	present            func(uintptr, uint64, *[4]float32) bool
+	pageNew            func(uintptr, *uint32) bool
+	pageDrop           func(uintptr, uint32)
+	update             func(uintptr, uint32, *pixelRegion, *byte, *byte)
+	draw               func(uintptr, uint32, uint32, float32, float32, float32, float32)
+}
+
+func (r *zuiRenderer) bind(symbol func(string) (uintptr, error)) error {
+	for name, fn := range map[string]any{
+		"frame_reserve": &r.reserveFrame, "frame_copy": &r.copyFrame, "commands": &r.commands, "glyph_page": &r.glyphPage, "glyph_upload": &r.glyphUpload, "canvas_continue": &r.continueFrame,
+
+		"canvas_open": &r.open, "canvas_close": &r.close, "canvas_resize": &r.resize,
+		"canvas_begin": &r.begin, "canvas_present": &r.present, "page_new": &r.pageNew,
+		"page_drop": &r.pageDrop, "page_update_bgra": &r.update, "page_draw": &r.draw,
+	} {
+		symbol, err := symbol("akivli_" + name)
+		if err != nil {
+			return err
+		}
+		purego.RegisterFunc(fn, symbol)
+	}
+	return nil
+}
+
+func (r *zuiRenderer) Release() {
+	r.cancelFrame()
+	if r.material != nil {
+		r.material.Release()
+	}
+	if r.canvas != 0 {
+		r.close(r.canvas)
+	}
+	if r.layer != 0 && r.closeLayer != nil {
+		r.closeLayer(r.layer)
+	}
+
+	r.bounds.Release()
+	r.materialDiff.Release()
+	r.raster.Release()
+	r.unload()
+}
+
+func (r *zuiRenderer) Render(s *scene.Scene) error {
+	const side = 1024
+	width, height := s.Width, s.Height
+	if r.canvas == 0 {
+		if r.layer == 0 {
+			return fmt.Errorf("missing zui native window surface")
+		}
+		if r.sizeLayer != nil {
+			r.sizeLayer(r.layer, uint32(width), uint32(height))
+		}
+		r.canvas = r.open(r.display, r.layer, uint32(width), uint32(height), 1)
+		if r.canvas == 0 {
+			return fmt.Errorf("zui could not open the Vulkan surface")
+		}
+	}
+	resized := r.width != width || r.height != height
+	r.resized = resized
+	if resized {
+		if r.sizeLayer != nil {
+			r.sizeLayer(r.layer, uint32(width), uint32(height))
+		}
+		r.resize(r.canvas, uint32(width), uint32(height), 1)
+		r.width, r.height = width, height
+		r.pixelHistory.reset(width, height)
+	}
+	r.cancelFrame()
+	for key, page := range r.atlases {
+		if key.atlas != s.MaskAtlas && key.atlas != s.ColorAtlas {
+			r.pageDrop(r.canvas, page.id)
+			delete(r.atlases, key)
+		}
+	}
+	base, native := r.splitScene(s)
+	if !r.nativeCommands(s, native) {
+		base = s.Ops
+		r.items = r.items[:0]
+	}
+	prefix := *s
+	prefix.Ops = base
+	prefix.Kept = nil
+	prefix.KeptFrom = 0
+	damage, backing, err := r.renderMaterials(&prefix)
+	if err != nil {
+		return err
+	}
+	r.background = zuiColor(s.Clear, 1)
+	r.begin(r.canvas)
+	index := 0
+	for y := 0; len(base) > 0 && y < height; y += side {
+		for x := 0; x < width; x += side {
+			tile := image.Rect(x, y, min(width, x+side), min(height, y+side))
+			whole := resized || index == len(r.pages)
+			if index == len(r.pages) {
+				var page uint32
+				if !r.pageNew(r.canvas, &page) {
+					return fmt.Errorf("zui atlas is full")
+				}
+				r.pages = append(r.pages, page)
+			}
+			page := r.pages[index]
+			if !r.direct && whole {
+				r.upload(backing, page, tile.Min, tile)
+			} else if !r.direct {
+				for _, area := range damage {
+					if changed := tile.Intersect(area); !changed.Empty() {
+						for _, region := range r.pixelHistory.changed(backing, changed) {
+							r.upload(backing, page, tile.Min, region)
+						}
+					}
+				}
+			}
+			r.draw(r.canvas, page, uint32(index+1), float32(x), float32(y), float32(tile.Dx()), float32(tile.Dy()))
+			index++
+		}
+	}
+	for _, page := range r.pages[index:] {
+		r.pageDrop(r.canvas, page)
+	}
+	r.pages = r.pages[:index]
+	if len(r.items) > 0 {
+		r.commands(r.canvas, &r.items[0], uintptr(len(r.items)))
+	}
+	if len(base) > 0 {
+		r.background = [4]float32{}
+	}
+	if r.present(r.canvas, uint64(time.Since(r.start)), &r.background) {
+		r.scheduleFrame()
+	}
+	return nil
+}
+
+// Coordinates in the atlas page and in the surface differ for all but the first tile.
+type pixelRegion struct{ X, Y, W, H, DestX, DestY, Stride uint32 }
+
+func (r *zuiRenderer) upload(img *raster.Image, page uint32, origin image.Point, changed image.Rectangle) {
+	size := changed.Dx() * changed.Dy() * 4
+	if cap(r.pixels) < size {
+		r.pixels = make([]byte, size)
+	}
+	pixels := r.pixels[:size]
+	region := pixelRegion{
+		X: uint32(changed.Min.X - origin.X), Y: uint32(changed.Min.Y - origin.Y),
+		W: uint32(changed.Dx()), H: uint32(changed.Dy()),
+		DestX: uint32(changed.Min.X), DestY: uint32(changed.Min.Y), Stride: uint32(img.Stride),
+	}
+	offset := changed.Min.Y*img.Stride + changed.Min.X*4
+	r.update(r.canvas, page, &region, &img.Pix[offset], &pixels[0])
+	r.pixelHistory.remember(img, changed)
+}
+
+func (r *zuiRenderer) SetPost(post func(func())) { r.post = post }
+
+func (r *zuiRenderer) cancelFrame() {
+	r.nextFrame = time.Time{}
+	r.generation++
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
+}
+func (r *zuiRenderer) scheduleFrame() {
+	if r.post == nil {
+		return
+	}
+	generation, post := r.generation, r.post
+	hz := 240.0
+	if r.refreshRate != nil {
+		if rate := r.refreshRate(); rate > 0 {
+			hz = min(hz, rate)
+		}
+	}
+	period := time.Duration(float64(time.Second) / hz)
+	now := time.Now()
+	if r.nextFrame.IsZero() {
+		r.nextFrame = now
+	}
+	r.nextFrame = r.nextFrame.Add(period)
+	if r.nextFrame.Before(now) {
+		r.nextFrame = r.nextFrame.Add((now.Sub(r.nextFrame)/period + 1) * period)
+	}
+	r.timer = time.AfterFunc(time.Until(r.nextFrame), func() {
+		post(func() {
+			if r.generation != generation {
+				return
+			}
+			if r.continueFrame(r.canvas, uint64(time.Since(r.start)), &r.background) {
+				r.scheduleFrame()
+			}
+		})
+	})
+}
+
+type zuiMaterial interface {
+	ReadRegions(*scene.Scene, []image.Rectangle) (*raster.Image, error)
+	Release()
+}
+
+func (r *zuiRenderer) renderMaterials(s *scene.Scene) ([]image.Rectangle, *raster.Image, error) {
+	if r.makeMaterial == nil {
+		return r.raster.Render(s), &r.raster.Image, nil
+	}
+	var err error
+	if r.material == nil {
+		r.material, err = r.makeMaterial(s.Width, s.Height)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	r.materialDiff.Reach = 2
+	damage, ok := r.materialDiff.Diff(s)
+	img := r.materialFrame
+	if !ok || img == nil || img.W != s.Width || img.H != s.Height {
+		damage = []image.Rectangle{image.Rect(0, 0, s.Width, s.Height)}
+	} else {
+		damage = r.materialDiff.AddBackdrops(s, damage)
+	}
+	if len(damage) > 0 {
+		if !r.resized && r.transferMaterial(s, damage) {
+			r.direct = true
+			r.materialFrame = &raster.Image{W: s.Width, H: s.Height}
+			r.materialDiff.Remember(s)
+			return nil, r.materialFrame, nil
+		}
+		if r.direct {
+			damage = []image.Rectangle{image.Rect(0, 0, s.Width, s.Height)}
+			// CPU history predates the direct frames. Reinitialize it and
+			// every backing page, including regions now fully transparent.
+			for _, page := range r.pages {
+				r.pageDrop(r.canvas, page)
+			}
+			r.pages = r.pages[:0]
+			r.direct = false
+		}
+		img, err = r.material.ReadRegions(s, damage)
+		if err != nil {
+			return nil, nil, err
+		}
+		r.materialFrame = img
+	}
+	r.materialDiff.Remember(s)
+	return damage, img, nil
+}
+
+func (r *zuiRenderer) transferMaterial(s *scene.Scene, damage []image.Rectangle) bool {
+	if r.exportBuffer == nil || len(r.pages) == 0 || len(s.Ops) == 0 {
+		return false
+	}
+	material, ok := r.material.(interface {
+		WriteRGBA(*scene.Scene, uintptr, uintptr, uintptr, []image.Rectangle) error
+	})
+	if !ok {
+		return false
+	}
+	const side = 1024
+	cols := (s.Width + side - 1) / side
+	if len(r.pages) != cols*((s.Height+side-1)/side) {
+		return false
+	}
+	var t frameTransfer
+	if !r.reserveFrame(r.canvas, uintptr(s.Width)*uintptr(s.Height)*4, &r.pages[0], uintptr(len(r.pages)), &t) {
+		return false
+	}
+	var metalBuffer, queue uintptr
+	if r.exportQueue != nil {
+		r.exportQueue(t.queue, &queue)
+	}
+	r.exportBuffer(t.buffer, &metalBuffer)
+	if err := material.WriteRGBA(s, metalBuffer, t.offset, queue, damage); err != nil {
+		return false
+	}
+	for i, page := range r.pages {
+		x, y := (i%cols)*side, (i/cols)*side
+		tile := image.Rect(x, y, min(x+side, s.Width), min(y+side, s.Height))
+		for _, bounds := range damage {
+			area := tile.Intersect(bounds)
+			if area.Empty() {
+				continue
+			}
+			u := pixelRegion{X: uint32(area.Min.X - x), Y: uint32(area.Min.Y - y), W: uint32(area.Dx()), H: uint32(area.Dy()), DestX: uint32(area.Min.X), DestY: uint32(area.Min.Y), Stride: uint32(s.Width * 4)}
+			if !r.copyFrame(r.canvas, &t, page, &u) {
+				return false
+			}
+		}
+	}
+	return true
+}

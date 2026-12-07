@@ -438,7 +438,7 @@ func (s *desktop) wsSkeleton(width style.Length, height, radius, opacity float32
 			color = style.Hex("#CBD5E1")
 		}
 		if !rm {
-			pt.AnimationFrameRate(30)
+			pt.AnimationFrame()
 		}
 		pt.Fill(r, color.Alpha(opacity*wsBreathAt(pt.Now(), rm, offset)), radius)
 	})

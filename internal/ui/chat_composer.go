@@ -641,6 +641,12 @@ func (s *desktop) sessionComposer(thread func() domain.Thread, v *sessionView) {
 	ui.Column().Style(style.Padding(4, 22, 18, 22), style.NoShrink(true)).PassThrough(true).Children(func() {
 		chatLanePassThrough(func() {
 			radius := func() float32 { return floatingDockRadius(s.pal()) }
+			// The shadow stays still while messages move behind the live glass.
+			shadowLayer := ui.Box().Style(
+				style.Position(style.Absolute), style.Top(0), style.Left(0),
+				style.Width(style.Fill), style.Height(style.Fill), style.Radius(radius),
+				s.palStyle(func(p palette) style.Attr { return p.TransitionAttr }),
+			).IgnoreInput(true).Cache()
 			card := ui.Column().Key("composer-card-"+id).Style(
 				style.Width(style.Fill), style.MinHeight(115), style.Radius(radius), style.Overflow(style.Clip),
 				s.palStyle(func(p palette) style.Attr { return p.TransitionAttr }),
@@ -659,7 +665,7 @@ func (s *desktop) sessionComposer(thread func() domain.Thread, v *sessionView) {
 				p := s.pal()
 				return liquidDockMaterial(p, floatingDockGlassTint(p, focused()), p.PanelOpaque, 0.46, false)
 			})
-			paintComposerChrome(card, s.pal, focused, dragOver, radius, true)
+			paintComposerChrome(card, shadowLayer, s.pal, focused, dragOver, radius, true)
 
 			slashTarget := func(t domain.Thread) slashMenuTarget {
 				tgt := slashMenuTarget{
@@ -907,7 +913,7 @@ func (s *desktop) composerSendButton(key string, label func() string, hotkey str
 	}, overlay.TooltipProps{Hotkey: hotkey})
 }
 
-func paintComposerChrome(card ui.Element, pal func() palette, focused, dragOver func() bool, radius func() float32, hasInnerFill bool) {
+func paintComposerChrome(card, shadowLayer ui.Element, pal func() palette, focused, dragOver func() bool, radius func() float32, hasInnerFill bool) {
 	c := ui.Current()
 	active := func() bool { return focused() && !dragOver() }
 	focus := ui.NewAnimated(0, ui.Animation{Duration: 200 * time.Millisecond, NonMotion: true})
@@ -923,7 +929,12 @@ func paintComposerChrome(card ui.Element, pal func() palette, focused, dragOver 
 			sweep.Jump(boolToF32(state.active))
 		}
 	})
-	card.Style(style.Dynamic(func() style.Attr {
+	type composerChrome struct {
+		background, border style.Color
+		borderWidth        float32
+		shadow             style.BoxShadow
+	}
+	chrome := ui.NewMemo(func() composerChrome {
 		p := pal()
 		isFocused, isDragged := focused(), dragOver()
 		k := focus.Get()
@@ -971,9 +982,16 @@ func paintComposerChrome(card ui.Element, pal func() palette, focused, dragOver 
 		if !fill {
 			bg = style.Transparent
 		}
-		return style.Of(style.Background(bg), style.BorderWidth(bd), style.BorderColor(border),
-			style.Shadow(style.BoxShadow{Y: y, Blur: blur, Color: shadow}))
+		return composerChrome{
+			background: bg, border: border, borderWidth: bd,
+			shadow: style.BoxShadow{Y: y, Blur: blur, Color: shadow},
+		}
+	})
+	card.Style(style.Dynamic(func() style.Attr {
+		v := chrome.Get()
+		return style.Of(style.Background(v.background), style.BorderWidth(v.borderWidth), style.BorderColor(v.border))
 	}))
+	shadowLayer.Style(style.Shadow(func() style.BoxShadow { return chrome.Get().shadow }))
 	ui.Effect(func() {
 		_ = pal()
 		_ = radius()

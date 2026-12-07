@@ -56,8 +56,8 @@ func TestLiveShimmerPacesRebuildsAndSleepsDuringRest(t *testing.T) {
 
 	startBuilds, startFrames := builds, tt.Stats().Frames
 	tt.Advance(liveShimmerPeriod) // one full 2.4s cycle (1.488s sweep + 0.912s rest)
-	if cycleFrames := tt.Stats().Frames - startFrames; cycleFrames < 40 || cycleFrames > 70 {
-		t.Fatalf("liveText rendered %d frames per cycle, expected a sweep paced at ~30 FPS", cycleFrames)
+	if cycleFrames := tt.Stats().Frames - startFrames; cycleFrames < 85 || cycleFrames > 95 {
+		t.Fatalf("liveText rendered %d frames per cycle, expected a display-paced sweep with the 60 Hz test clock", cycleFrames)
 	}
 	if builds != startBuilds {
 		t.Fatalf("shimmer rebuilt the view %d times", builds-startBuilds)

@@ -460,7 +460,7 @@ func (s *desktop) newSessionComposer(project func() domain.Project, hasRuntime f
 		s.palStyle(func(p palette) style.Attr { return style.Of(style.Radius(floatingDockRadius(p)), p.TransitionAttr) }),
 	)
 	dragOver := s.handleComposerDrop(card, &s.newAttachments)
-	paintComposerChrome(card, s.pal, card.FocusWithin, dragOver, func() float32 { return floatingDockRadius(s.pal()) }, false)
+	paintComposerChrome(card, card, s.pal, card.FocusWithin, dragOver, func() float32 { return floatingDockRadius(s.pal()) }, false)
 	slashTarget := func(rt, worktree string) slashMenuTarget {
 		tgt := slashMenuTarget{keyPrefix: "new", isNew: true, runtimeID: rt, worktree: worktree, draft: &s.newDraft, skills: &s.newSkills, menu: &s.newSlashMenu}
 		tgt.onSend = func() {
@@ -883,7 +883,7 @@ func (s *desktop) sessionConversation(id string, thread func() domain.Thread, v 
 				return rx.selected.Get() == id && !rx.composingNew.Get() && !loading()
 			})
 			if rx.showWorkspace.Peek() && rx.page.Peek() == wsPageBrowser && active.Peek().ID == "" && len(v.history) > 0 {
-				stage.Style(style.Overflow(style.Clip), style.Background(s.chatCanvasColor)).Cache()
+				stage.Style(style.Overflow(style.Clip), style.Background(s.chatCanvasColor))
 			}
 			stage.Children(func() {
 				ui.Show(hasTimeline, func() {
@@ -1254,26 +1254,22 @@ func (v *sessionView) timelineScrolling(now time.Time) bool {
 	return v.timelineScroll.Scrolling() || now.Before(v.scrollUntil)
 }
 
+const timelineScrollQuietPeriod = 150 * time.Millisecond
+
 func (s *desktop) watchTimelineScroll(v *sessionView) {
 	c := ui.Current()
-	var cancel func()
-	ui.OnCleanup(func() {
-		if cancel != nil {
-			cancel()
-		}
-		s.markTimelineScrolling(false)
-	})
+	var deadline int64
+	ui.OnCleanup(func() { s.scrollingUntilNano.CompareAndSwap(deadline, 0) })
 	ui.Watch(v.timelineScroll.Y, func(y, _ float32) {
 		if y == v.lastTimelineY {
 			return
 		}
 		v.lastTimelineY = y
-		v.scrollUntil = c.Now().Add(150 * time.Millisecond)
-		s.markTimelineScrolling(true)
-		if cancel != nil {
-			cancel()
-		}
-		cancel = c.After(150*time.Millisecond, func() { s.markTimelineScrolling(false) })
+		v.scrollUntil = c.Now().Add(timelineScrollQuietPeriod)
+		// The snapshot reader checks its own clock. Publishing the deadline
+		// avoids scheduling a native wakeup for each change of scroll offset.
+		deadline = time.Now().Add(timelineScrollQuietPeriod).UnixNano()
+		s.scrollingUntilNano.Store(deadline)
 	})
 }
 

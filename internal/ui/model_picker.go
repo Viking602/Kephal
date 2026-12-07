@@ -1193,7 +1193,7 @@ func (s *desktop) tactileEffortSliderStyled(
 					st.wavePhase = math.Mod(st.wavePhase+dt*st.speedRate, 1000.0)
 				}
 				phase = st.wavePhase
-				pt.AnimationFrameRate(30)
+				pt.AnimationFrame()
 			}
 
 			clipR := fillR

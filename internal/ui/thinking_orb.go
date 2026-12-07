@@ -1091,13 +1091,7 @@ func thinkingLogoOrb(
 				}
 			}
 			st.lastTick = now
-			fps := float32(48)
-			if morphActive {
-				fps = 60
-			} else if size <= 20 {
-				fps = 36
-			}
-			pt.AnimationFrameRate(fps)
+			pt.AnimationFrame()
 		} else {
 			st.lastTick = time.Time{}
 		}

@@ -1483,7 +1483,7 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 						}
 					}
 					ringSt.lastTick = nowPt
-					pt.AnimationFrameRate(36)
+					pt.AnimationFrame()
 				} else {
 					ringSt.lastTick = time.Time{}
 				}

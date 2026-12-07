@@ -1,0 +1,58 @@
+package ui
+
+import (
+	"fmt"
+	"github.com/ebitengine/purego"
+	"github.com/egoist/mygo/internal/gpu/metal"
+	"github.com/egoist/mygo/internal/platform"
+	"os"
+	"time"
+)
+
+func newGPURenderer(n platform.SurfaceNative) (gpuRenderer, error) {
+	if n.Layer == 0 {
+		return nil, fmt.Errorf("missing zui backing layer")
+	}
+	path := os.Getenv("KEPHAL_ZUI_LIBRARY")
+	if path == "" {
+		path = "@executable_path/libakivli_zui.dylib"
+	}
+	lib, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_LOCAL)
+	if err != nil {
+		return nil, err
+	}
+	loader, err := purego.Dlopen("@executable_path/libMoltenVK.dylib", purego.RTLD_NOW|purego.RTLD_LOCAL)
+	if err != nil {
+		purego.Dlclose(lib)
+		return nil, fmt.Errorf("load bundled MoltenVK: %w", err)
+	}
+	r := &zuiRenderer{display: 1, atlases: make(map[atlasTile]atlasPage), start: time.Now(), unload: func() { purego.Dlclose(lib); purego.Dlclose(loader) }}
+	if addr, e := purego.Dlsym(loader, "vkGetMTLBufferMVK"); e == nil {
+		purego.RegisterFunc(&r.exportBuffer, addr)
+	}
+	if addr, e := purego.Dlsym(loader, "vkGetMTLCommandQueueMVK"); e == nil {
+		purego.RegisterFunc(&r.exportQueue, addr)
+	}
+	r.makeMaterial = func(w, h int) (zuiMaterial, error) {
+		m, err := metal.NewPixelTarget(w, h)
+		if err != nil {
+			return nil, err
+		}
+		return m, nil
+	}
+	symbol := func(name string) (uintptr, error) { return purego.Dlsym(lib, name) }
+	if err = r.bind(symbol); err != nil {
+		r.Release()
+		return nil, err
+	}
+	for name, fn := range map[string]any{"create": &r.newLayer, "size": &r.sizeLayer, "close": &r.closeLayer} {
+		address, err := symbol("akivli_layer_" + name)
+		if err != nil {
+			r.Release()
+			return nil, err
+		}
+		purego.RegisterFunc(fn, address)
+	}
+	r.layer = r.newLayer(n.Layer)
+	return r, nil
+}

@@ -1,0 +1,164 @@
+//go:build darwin
+
+package metal
+
+import (
+	"fmt"
+	"image"
+	"sync"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+	"github.com/egoist/mygo/internal/raster"
+	"github.com/egoist/mygo/internal/scene"
+)
+
+// PixelTarget retains a shared Metal buffer. Its rows remain valid until
+// the next resize or Release. The zui upload copies the rows before returning.
+type PixelTarget struct {
+	*Offscreen
+	buffer id
+	pack   id
+	image  raster.Image
+}
+
+type copyExtent struct{ X, Y, Z uint }
+
+var dispatchPack func(id, uintptr, copyExtent, copyExtent)
+var setupCopy sync.Once
+var copyPixels func(id, uintptr, id, uint, uint, copyExtent, copyExtent, id, uint, uint, uint)
+
+func NewPixelTarget(w, h int) (*PixelTarget, error) {
+	o, err := NewOffscreen(w, h)
+	if err != nil {
+		return nil, err
+	}
+	setupCopy.Do(func() { purego.RegisterFunc(&copyPixels, msgSend); purego.RegisterFunc(&dispatchPack, msgSend) })
+	return &PixelTarget{Offscreen: o}, nil
+}
+
+func (o *PixelTarget) Release() {
+	o.r.waitLast()
+	o.image = raster.Image{}
+	release(&o.buffer)
+	release(&o.pack)
+	o.Offscreen.Release()
+}
+
+func (o *PixelTarget) ReadRegions(s *scene.Scene, regions []image.Rectangle) (*raster.Image, error) {
+	var err error
+	pool(func() {
+		r := o.r
+		r.waitLast()
+		if err = o.target(s.Width, s.Height); err != nil {
+			return
+		}
+		if o.image.W != s.Width || o.image.H != s.Height {
+			release(&o.buffer)
+			stride := (s.Width*4 + 255) &^ 255
+			size := stride * s.Height
+			o.buffer = send(r.device, "newBufferWithLength:options:", uintptr(size), 0)
+			if o.buffer == 0 {
+				err = fmt.Errorf("Metal could not allocate transfer buffer")
+				return
+			}
+			pixels := unsafe.Slice((*byte)(ptr(send(o.buffer, "contents"))), size)
+			o.image = raster.Image{W: s.Width, H: s.Height, Stride: stride, Pix: pixels}
+		}
+		var cb id
+		damage, known := r.diff.Diff(s)
+		if cb, err = r.drawFrame(s, damage, known, func() id { return o.tex }); err != nil {
+			return
+		}
+		blit := send(cb, "blitCommandEncoder")
+		for _, rect := range regions {
+			// Each destination offset is a multiple of the pixel size.
+			x, y := uint(rect.Min.X), uint(rect.Min.Y)
+			stride := uint(o.image.Stride)
+			copyPixels(blit, uintptr(sel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:")),
+				o.tex, 0, 0, copyExtent{x, y, 0}, copyExtent{uint(rect.Dx()), uint(rect.Dy()), 1}, o.buffer, y*stride+x*4, stride, 0)
+		}
+		send(blit, "endEncoding")
+		send(cb, "commit")
+		send(cb, "waitUntilCompleted")
+		if int(send(cb, "status")) == statusError {
+			err = fmt.Errorf("Metal compatibility layer failed: %s", describe(send(cb, "error")))
+		}
+	})
+	return &o.image, err
+}
+
+// WriteRGBA draws the material into the retained texture and packs it in the
+// Vulkan command slot. Only the GPU accesses the transfer pixels.
+func (o *PixelTarget) WriteRGBA(s *scene.Scene, buffer, offset, queue uintptr, regions []image.Rectangle) error {
+	var err error
+	pool(func() {
+		r := o.r
+		if buffer == 0 || send(buffer, "device") != r.device {
+			err = fmt.Errorf("incompatible Metal transfer buffer")
+			return
+		}
+		// Submitting producer and consumer to the same Metal queue orders the
+		// shared buffer without blocking the UI thread for GPU completion.
+		if queue != 0 && queue != r.queue && send(queue, "device") == r.device {
+			r.waitLast()
+			release(&r.queue)
+			r.queue = send(queue, "retain")
+		}
+		if o.pack == 0 {
+			const shader = `#include <metal_stdlib>
+using namespace metal;
+kernel void packRGBA(texture2d<float, access::read> src [[texture(0)]], device uchar4 *dst [[buffer(0)]], constant uint4 &rect [[buffer(1)]], uint2 pos [[thread_position_in_grid]]) {
+    if (all(pos < rect.zw)) {
+        uint2 xy = pos + rect.xy;
+        dst[xy.y * src.get_width() + xy.x] = uchar4(round(clamp(src.read(xy), 0.0f, 1.0f) * 255.0f));
+    }
+}`
+			lib := send(r.device, "newLibraryWithSource:options:error:", nsString(shader), 0, 0)
+			if lib != 0 {
+				f := send(lib, "newFunctionWithName:", nsString("packRGBA"))
+				if f != 0 {
+					o.pack = send(r.device, "newComputePipelineStateWithFunction:error:", f, 0)
+					release(&f)
+				}
+				release(&lib)
+			}
+			if o.pack == 0 {
+				err = fmt.Errorf("could not compile Metal transfer kernel")
+				return
+			}
+		}
+		if err = o.target(s.Width, s.Height); err != nil {
+			return
+		}
+		damage, known := r.diff.Diff(s)
+		cb, e := r.drawFrame(s, damage, known, func() id { return o.tex })
+		if e != nil {
+			err = e
+			return
+		}
+		enc := send(cb, "computeCommandEncoder")
+		send(enc, "setComputePipelineState:", o.pack)
+		send(enc, "setTexture:atIndex:", o.tex, 0)
+		send(enc, "setBuffer:offset:atIndex:", buffer, offset, 0)
+		for _, area := range regions {
+			if area.Empty() {
+				continue
+			}
+			rect := [4]uint32{uint32(area.Min.X), uint32(area.Min.Y), uint32(area.Dx()), uint32(area.Dy())}
+			send(enc, "setBytes:length:atIndex:", uintptr(unsafe.Pointer(&rect[0])), 16, 1)
+			dispatchPack(enc, uintptr(sel("dispatchThreadgroups:threadsPerThreadgroup:")), copyExtent{uint(area.Dx()+15) / 16, uint(area.Dy()+15) / 16, 1}, copyExtent{16, 16, 1})
+		}
+		send(enc, "endEncoding")
+		send(cb, "commit")
+		if r.queue == queue {
+			r.track(cb)
+			return
+		}
+		send(cb, "waitUntilCompleted")
+		if int(send(cb, "status")) == statusError {
+			err = fmt.Errorf("Metal transfer failed: %s", describe(send(cb, "error")))
+		}
+	})
+	return err
+}

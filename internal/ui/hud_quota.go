@@ -21,12 +21,6 @@ import (
 // GPU-Budgeted Motion Presets & Vector Cockpit Primitives (Kephal HUD)
 // ============================================================================
 
-const (
-	// Ambient running indicators draw paint-only at 24 FPS (zero layout pass,
-	// 60-83% less GPU than full-vsync 60-144Hz loops) and stop completely at idle.
-	hudAmbientFPS = 24
-)
-
 var (
 	hudGaugeAnim  = motion.Smooth(360 * time.Millisecond)
 	hudBarAnim    = motion.Snappy(240 * time.Millisecond)
@@ -79,13 +73,13 @@ func paintCockpitArcGauge(
 		elapsed := pt.Now().Sub(enterAt) - delay
 		if elapsed < 0 {
 			enterMult = 0
-			pt.AnimationFrameRate(60)
+			pt.AnimationFrame()
 		} else if elapsed < enterDur {
 			u := float64(elapsed) / float64(enterDur)
 			// Smooth cubic ease-out: fast lift, silk landing
 			inv := 1.0 - u
 			enterMult = 1.0 - inv*inv*inv
-			pt.AnimationFrameRate(60)
+			pt.AnimationFrame()
 		}
 	}
 
@@ -419,7 +413,7 @@ func orbitalStatusNode[P paletteValue, B1, B2 ui.BoolValue](key string, size flo
 		}
 		var t float64
 		if anim {
-			pt.AnimationFrameRate(30)
+			pt.AnimationFrame()
 			t = float64(pt.Now().UnixMilli()%600000) / 1000.0
 		}
 		paintKubaiMotionIcon(pt, kind, r, t, cols, 1.0, anim)

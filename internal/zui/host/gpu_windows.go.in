@@ -1,0 +1,37 @@
+package ui
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/egoist/mygo/internal/platform"
+	"golang.org/x/sys/windows"
+)
+
+func newGPURenderer(n platform.SurfaceNative) (gpuRenderer, error) {
+	if n.HWND == 0 {
+		return nil, fmt.Errorf("missing zui window handle")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(filepath.Dir(executable), "akivli_zui.dll")
+	library, err := windows.LoadLibraryEx(path, 0, windows.LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|windows.LOAD_LIBRARY_SEARCH_SYSTEM32)
+	if err != nil {
+		return nil, err
+	}
+	var instance windows.Handle
+	if err = windows.GetModuleHandleEx(windows.GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, nil, &instance); err != nil {
+		windows.FreeLibrary(library)
+		return nil, err
+	}
+	r := &zuiRenderer{display: uintptr(instance), layer: n.HWND, start: time.Now(), atlases: make(map[atlasTile]atlasPage), unload: func() { windows.FreeLibrary(library) }}
+	if err = r.bind(func(name string) (uintptr, error) { return windows.GetProcAddress(library, name) }); err != nil {
+		r.Release()
+		return nil, err
+	}
+	return r, nil
+}

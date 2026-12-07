@@ -1199,17 +1199,6 @@ func (s *desktop) follow(id string, seq int64) (bool, []string) {
 	return true, nil
 }
 
-func (s *desktop) markTimelineScrolling(scrolling bool) {
-	if s == nil {
-		return
-	}
-	if scrolling {
-		s.scrollingUntilNano.Store(time.Now().Add(180 * time.Millisecond).UnixNano())
-	} else if s.scrollingUntilNano.Load() != 0 {
-		s.scrollingUntilNano.Store(0)
-	}
-}
-
 func (s *desktop) isTimelineScrolling() bool {
 	if s == nil {
 		return false

@@ -4273,7 +4273,7 @@ func (s *desktop) quotaSpinnerIcon(
 
 // quotaQueryShimmerBarOn renders a compact 3px indeterminate sweeping accent bar
 // wrapped in a smooth height disclosure while a provider quota query is in flight.
-// Runs paint-only at 30 FPS while active and settles strictly to 0 FPS when done.
+// Runs paint-only at the display rate while active and settles strictly to 0 FPS when done.
 func (s *desktop) quotaQueryShimmerBarOn(
 	pal func() palette,
 	key string,
@@ -4348,7 +4348,7 @@ func (s *desktop) quotaQueryShimmerBarOn(
 				if x1 > x0+0.5 {
 					pt.Fill(ui.Rect{X: x0, Y: r.Y, W: x1 - x0, H: r.H}, accent.Alpha(0.88), rad)
 				}
-				pt.AnimationFrameRate(30)
+				pt.AnimationFrame()
 			})
 		})
 	})

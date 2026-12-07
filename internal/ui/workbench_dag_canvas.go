@@ -2782,7 +2782,7 @@ func (s *desktop) renderNativeDAGCanvas() {
 		if d.stepDAGRunGlow(pt.Now(), ui.Untrack(bypassMotion)) {
 			pt.AnimationFrame()
 		} else if d.runGlowPulse {
-			pt.AnimationFrameRate(hudAmbientFPS)
+			pt.AnimationFrame()
 		}
 		pt.Clip(r, 0, func() {
 			s.paintDAGCanvasBackdropAndGrid(pt, r, p)

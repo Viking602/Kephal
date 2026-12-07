@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"kephal/internal/ui/kubai"
+
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -45,7 +47,7 @@ func settingsPickerOptionCard(pal func() palette, o settingsPickerCard, cardH fl
 			p := pal()
 			switch {
 			case o.Selected():
-				return style.Of(style.Cursor(style.CursorPointer), style.Background(settingsGlassActivePillBg(p)), style.BorderColor(p.Accent))
+				return style.Of(style.Cursor(style.CursorPointer), style.Background(p.SurfaceRaised), style.BorderColor(p.TextMuted))
 			case o.Dimmed():
 				return style.Of(style.Cursor(style.CursorNotAllowed), style.Opacity(0.56),
 					style.Background(settingsGlassTint(p, 0.34, 0.28)), style.BorderColor(p.BorderSubtle))
@@ -57,18 +59,24 @@ func settingsPickerOptionCard(pal func() palette, o settingsPickerCard, cardH fl
 	)
 	card.Children(func() {
 		ui.Row().Style(style.Width(style.Fill), style.Height(20), style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
-			if o.Icon != nil {
-				ui.Icon(o.Icon).Style(style.FontSize(14), style.NoShrink(true), style.TextColor(func() style.Color {
-					p := pal()
-					if o.Selected() {
-						return p.Accent
-					}
-					if o.Dimmed() {
-						return p.TextSubtle
-					}
-					return p.IconMuted
-				}))
-			}
+			ui.DynamicOn(o.Selected, func(selected bool) {
+				icon := o.Icon
+				if selected {
+					icon = kubai.Check()
+				}
+				if icon != nil {
+					ui.Icon(icon).Style(style.FontSize(14), style.NoShrink(true), style.TextColor(func() style.Color {
+						p := pal()
+						if selected {
+							return p.Text
+						}
+						if o.Dimmed() {
+							return p.TextSubtle
+						}
+						return p.IconMuted
+					}))
+				}
+			})
 			ui.Text(o.Name).Style(style.FontSize(13), style.FontWeight(620), style.SingleLine(true),
 				style.Ellipsis("…"), style.Grow(1), style.MinWidth(0), style.TextColor(func() style.Color {
 					p := pal()

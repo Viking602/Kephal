@@ -1948,7 +1948,7 @@ func (s *desktop) sessionTelemetryPill(popDown bool) {
 }
 
 // ============================================================================
-// 4. Sidebar Live Execution Card (Paint-Only 24 FPS Rail, Zero Layout Churn)
+// 4. Sidebar Live Execution Card (Display-Paced Rail, Zero Layout Churn)
 // ============================================================================
 
 func (s *desktop) sidebarRunningCard(p palette, t domain.Thread, now time.Time) {
@@ -2178,7 +2178,7 @@ func (s *desktop) sidebarRunningCard(p palette, t domain.Thread, now time.Time) 
 					pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W * 0.55, H: r.H}, pal.Primary, rad)
 					return
 				}
-				pt.AnimationFrameRate(hudAmbientFPS)
+				pt.AnimationFrame()
 				phase := float32(pt.Now().UnixMilli()%1500) / 1500.0
 				pos := float32(0.5-0.5*math.Cos(float64(phase)*2*math.Pi)) * (r.W - 18)
 				pt.Clip(r, rad, func() {
