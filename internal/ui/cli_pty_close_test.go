@@ -60,6 +60,15 @@ func TestCloseCLIBuiltinTabDoesNotReattachOrToastRecordNotFound(t *testing.T) {
 	s.connected = true
 	s.client = ipc.Client{DataDir: sockDir}
 	s.writes = make(chan func(context.Context), 16)
+	// Closing the tab persists the workspace layout from a writer goroutine
+	// that flushes layout.json into sockDir when ctx ends; join it before
+	// TempDir cleanup.
+	defer func() {
+		cancel()
+		if s.layoutDone != nil {
+			<-s.layoutDone
+		}
+	}()
 	go func() {
 		for {
 			select {
