@@ -221,6 +221,9 @@ func (r *dagAgentRunner) Run(ctx context.Context, attempt nodeAttemptSpec) ([]st
 		return nil, "", nil, fmt.Errorf("enqueue agent node %q: %w", attempt.Node.ID, err)
 	}
 	defer r.engine.unregisterAgentRunBinding(createdRun.ID)
+	// The node thread gets no further turns: drop its warm CLI process (Pi
+	// keeps one after an aborted turn) so a cancelled node leaves nothing behind.
+	defer a.evictThreadSessions([]string{thread.ID})
 	defer func() {
 		if attempt.RecordObservedWrites != nil {
 			attempt.RecordObservedWrites(binding.getObservedWrites())

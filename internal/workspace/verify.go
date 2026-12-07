@@ -186,6 +186,9 @@ func VerifyArgvWithEnv(ctx context.Context, cwd string, argv []string, env []str
 	return runVerifyCmd(ctx, cmd, controls, update)
 }
 
+// verifyStopDrain bounds how long a stopped command's output pipe is drained.
+const verifyStopDrain = 2 * time.Second
+
 func runVerifyCmd(ctx context.Context, cmd *exec.Cmd, controls <-chan agent.Control, update func(string)) (output string, exitCode int, interrupted bool, signaled bool, err error) {
 	reader, writer, err := platform.OpenChildOutputPipe()
 	if err != nil {
@@ -222,8 +225,10 @@ func runVerifyCmd(ctx context.Context, cmd *exec.Cmd, controls <-chan agent.Cont
 		}
 	}()
 	go func() { wait <- child.Wait() }()
+	stopped := true
 	select {
 	case err = <-wait:
+		stopped = false
 	case <-ctx.Done():
 		child.Stop()
 		_ = <-wait
@@ -233,7 +238,18 @@ func runVerifyCmd(ctx context.Context, cmd *exec.Cmd, controls <-chan agent.Cont
 		_ = <-wait
 		interrupted = true
 	}
-	output = <-done
+	if stopped {
+		// A process that escaped the stopped tree may still hold the pipe;
+		// do not let it keep a cancelled or timed-out node open.
+		select {
+		case output = <-done:
+		case <-time.After(verifyStopDrain):
+			_ = reader.Close()
+			output = <-done
+		}
+	} else {
+		output = <-done
+	}
 	var exitErr *exec.ExitError
 	switch {
 	case interrupted:
