@@ -820,7 +820,7 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 								col := dagRunStateColor(r.State, p)
 								selected := d.activeRunID == r.ID
 								delClicked := false
-								row := ui.ButtonBase(c.Key("dag-run-item-" + r.ID)).Label(r.ID).
+								row := ui.ButtonBase(c.Key("dag-run-item-"+r.ID)).Label(r.ID).
 									FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(motionTr)
 								if selected {
 									row.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.38))
@@ -848,7 +848,7 @@ func (s *desktop) renderDAGRunsDropdown(c *ui.Context, p palette, zh bool) {
 									if zh {
 										delTip = "删除此运行记录"
 									}
-									delBtn := ui.ButtonBase(c.Key("dag-run-del-" + r.ID)).Label(delTip).
+									delBtn := ui.ButtonBase(c.Key("dag-run-del-"+r.ID)).Label(delTip).
 										Size(20, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(motionTr)
 									delFg := p.TextSubtle.Alpha(0.55)
 									if delBtn.Hovered() {
