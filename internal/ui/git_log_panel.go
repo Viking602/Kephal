@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
@@ -58,6 +60,7 @@ type gitLogPanelState struct {
 	search          string
 	lastSentSearch  string
 	searchTimer     *time.Timer
+	searchGen       uint64
 	firstParent     bool
 	showBranches    bool
 	showDetails     bool
@@ -109,9 +112,8 @@ type gitLogPanelState struct {
 	diffGen         uint64
 	diffCancel      context.CancelFunc
 
-	// Virtualized list states
-	commitList ui.ListState
-	filesList  ui.ListState
+	commitRows                              *ui.Signal[[]gitLogTableRow]
+	commitScroll, filesScroll, branchScroll *ui.ScrollState
 }
 
 func (gl *gitLogPanelState) ensureDefaults() {
@@ -123,6 +125,10 @@ func (gl *gitLogPanelState) ensureDefaults() {
 	gl.showBranches = true
 	gl.showDetails = true
 	gl.inlineResetMode = "mixed"
+	gl.commitRows = ui.NewSignalFunc([]gitLogTableRow(nil), nil)
+	gl.commitScroll = ui.NewScrollState()
+	gl.filesScroll = ui.NewScrollState()
+	gl.branchScroll = ui.NewScrollState()
 }
 
 func (gl *gitLogPanelState) rebuildGraph() {
@@ -134,9 +140,18 @@ func (gl *gitLogPanelState) rebuildGraph() {
 		}
 	}
 	gl.graphMaxCols = maxCols
+	rows := make([]gitLogTableRow, 0, len(gl.commits)+1)
+	for i, commit := range gl.commits {
+		rows = append(rows, gitLogTableRow{commit: commit, graph: gl.graphRows[i]})
+	}
+	if gl.hasMore {
+		rows = append(rows, gitLogTableRow{more: true})
+	}
+	gl.commitRows.Set(rows)
 }
 
 func (gl *gitLogPanelState) clearDiff() {
+	gl.diffGen++
 	if gl.diffCancel != nil {
 		gl.diffCancel()
 		gl.diffCancel = nil
@@ -175,19 +190,31 @@ func (s *desktop) ensureGitLogLoaded(t domain.Thread, force bool) {
 	}
 	pv := s.panel(t.ID)
 	gl := &pv.gitLog
-	gl.ensureDefaults()
+	if !gl.initialized {
+		gl.ensureDefaults()
+		defer pv.bumpGitLog()
+	}
 	targetKey := "thread:" + t.ID + ":" + strings.TrimSpace(t.Worktree)
 	// Never cancel & restart an in-flight load on subsequent animation/spinner frames!
 	if !force && (gl.loaded || gl.loading) && gl.targetKey == targetKey {
 		return
 	}
 	if gl.targetKey != targetKey {
+		defer pv.bumpGitLog()
+		if gl.loadCancel != nil {
+			gl.loadCancel()
+			gl.loadCancel = nil
+		}
+		gl.gen++
 		gl.targetKey = targetKey
 		gl.loaded = false
 		gl.loading = false
 		gl.commits = nil
 		gl.graphRows = nil
 		gl.graphMaxCols = 1
+		gl.hasMore, gl.branchesLoaded = false, false
+		gl.commitRows.Set(nil)
+		gl.branches = nil
 		gl.selectedHash = ""
 		gl.cancelDetailLoad()
 		gl.detail = nil
@@ -212,6 +239,10 @@ func (s *desktop) loadGitLog(t domain.Thread, appendPage bool) {
 	pv := s.panel(t.ID)
 	gl := &pv.gitLog
 	gl.ensureDefaults()
+	defer pv.bumpGitLog()
+	if !appendPage {
+		gl.stopSearchTimer()
+	}
 	if s.ctx == nil || !s.connected {
 		gl.loading = false
 		gl.loadingMore = false
@@ -260,6 +291,7 @@ func (s *desktop) loadGitLog(t domain.Thread, appendPage bool) {
 			if s.panels[threadID] != pv || gen != gl.gen {
 				return
 			}
+			defer pv.bumpGitLog()
 			gl.loadCancel = nil
 			gl.loading = false
 			gl.loadingMore = false
@@ -324,6 +356,7 @@ func (s *desktop) selectGitLogCommit(t domain.Thread, hash string) {
 	if gl.selectedHash == hash && gl.detail != nil && gl.detail.Hash == hash {
 		return
 	}
+	defer pv.bumpGitLog()
 	gl.selectedHash = hash
 	gl.cancelDetailLoad()
 	gl.closeInlineForms()
@@ -343,6 +376,7 @@ func (s *desktop) loadGitCommitDetail(t domain.Thread, hash string) {
 	}
 	pv := s.panel(t.ID)
 	gl := &pv.gitLog
+	defer pv.bumpGitLog()
 	if cached := gl.detailCache[hash]; cached != nil {
 		gl.detail = cached
 		gl.detailLoading = false
@@ -375,6 +409,7 @@ func (s *desktop) loadGitCommitDetail(t domain.Thread, hash string) {
 			if s.panels[threadID] != pv || gen != gl.detailGen || gl.selectedHash != hash {
 				return
 			}
+			defer pv.bumpGitLog()
 			gl.detailCancel = nil
 			gl.detailLoading = false
 			if err != nil {
@@ -400,10 +435,10 @@ func (s *desktop) openGitCommitFileDiff(t domain.Thread, hash string, f workspac
 	}
 	pv := s.panel(t.ID)
 	gl := &pv.gitLog
+	defer pv.bumpGitLog()
 	gl.clearDiff()
 	gl.diffFilePath = f.Path
 	gl.diffFileOldPath = f.OldPath
-	gl.diffGen++
 	gen := gl.diffGen
 	if s.ctx == nil || !s.connected {
 		return
@@ -425,18 +460,19 @@ func (s *desktop) openGitCommitFileDiff(t domain.Thread, hash string, f workspac
 		if ctx.Err() != nil {
 			return
 		}
-		var ds *editor.DiffState
+		var diff *editor.DiffState
 		if err == nil && !fd.Binary {
 			oldBuf, newBuf := editor.NewBuffer(fd.Before), editor.NewBuffer(fd.After)
 			lang := editor.LanguageFor(fd.Path)
 			oldBuf.SetLanguage(lang)
 			newBuf.SetLanguage(lang)
-			ds = &editor.DiffState{Old: oldBuf, New: newBuf, Font: ui.Font{Size: 12.5}, Wrap: true}
+			diff = &editor.DiffState{Old: oldBuf, New: newBuf, Font: editor.Font{Size: 12.5}, Wrap: true}
 		}
 		s.post(func() {
 			if s.panels[threadID] != pv || gen != gl.diffGen || gl.diffFilePath != f.Path {
 				return
 			}
+			defer pv.bumpGitLog()
 			gl.diffCancel = nil
 			gl.diffLoading = false
 			if err != nil {
@@ -444,31 +480,41 @@ func (s *desktop) openGitCommitFileDiff(t domain.Thread, hash string, f workspac
 				return
 			}
 			gl.diffBinary = fd.Binary
-			gl.diffState = ds
+			if diff != nil {
+				diff.Refresh()
+			}
+			gl.diffState = diff
 		})
 	}()
+}
+
+func (gl *gitLogPanelState) stopSearchTimer() {
+	gl.searchGen++
+	if gl.searchTimer != nil {
+		gl.searchTimer.Stop()
+		gl.searchTimer = nil
+	}
 }
 
 func (s *desktop) scheduleGitLogSearch(t domain.Thread) {
 	pv := s.panel(t.ID)
 	gl := &pv.gitLog
-	if gl.searchTimer != nil {
-		gl.searchTimer.Stop()
-		gl.searchTimer = nil
-	}
+	defer pv.bumpGitLog()
+	gl.stopSearchTimer()
 	if s.ctx == nil || !s.connected {
 		return
 	}
-	threadCopy := t
+	request := gl.searchGen
 	gl.searchTimer = time.AfterFunc(160*time.Millisecond, func() {
 		s.post(func() {
-			if s.panels[threadCopy.ID] != pv {
+			if s.panels[t.ID] != pv || request != gl.searchGen {
 				return
 			}
-			if strings.TrimSpace(gl.search) == gl.lastSentSearch {
-				return
+			gl.searchTimer = nil
+			pv.bumpGitLog()
+			if strings.TrimSpace(gl.search) != gl.lastSentSearch {
+				s.loadGitLog(t, false)
 			}
-			s.loadGitLog(threadCopy, false)
 		})
 	})
 }
@@ -485,6 +531,7 @@ func (s *desktop) runGitLogAction(t domain.Thread, params app.GitActionParams, s
 	if gl.actionBusy != "" {
 		return
 	}
+	defer pv.bumpGitLog()
 	params.ThreadID = t.ID
 	params.ProjectID = t.ProjectID
 	gl.actionBusy = params.Action
@@ -492,10 +539,11 @@ func (s *desktop) runGitLogAction(t domain.Thread, params app.GitActionParams, s
 	gl.closeInlineForms()
 
 	finish := func(res app.GitActionResult, err error) {
+		defer pv.bumpGitLog()
 		gl.actionBusy = ""
 		if err != nil {
 			s.pushErrorToast(err.Error())
-			s.loadChanges(true)
+			s.loadChangesFor(t.ID, true)
 			return
 		}
 		if res.Branch != "" {
@@ -515,7 +563,7 @@ func (s *desktop) runGitLogAction(t domain.Thread, params app.GitActionParams, s
 		} else if params.Action == "rename_branch" && gl.branchFilter == params.Target {
 			gl.branchFilter = params.NewName
 		}
-		s.loadChanges(true)
+		s.loadChangesFor(t.ID, true)
 		s.loadGitLog(t, false)
 		if s.topBranch.targetKey != "" {
 			s.refreshTopbarBranches(s.topBranch.threadID, s.topBranch.projectID, s.topBranch.targetKey, true)
@@ -567,15 +615,15 @@ func (s *desktop) refreshActiveGitLog() {
 	}
 	pv.gitLog.invalidateCaches()
 	pv.gitLog.branchesLoaded = false
+	pv.bumpGitLog()
 	s.loadGitLog(t, false)
 }
 
 // gitLogGlassSurfaceColors returns design.md §4.1-4.3 compliant surface fills for the bottom
 // Git Log drawer: transparent over atelier-main-island's optical glass when transparency is
 // active, switching cleanly to PanelOpaque under ReduceTransparency or GlassLevel == 0.
-func gitLogGlassSurfaceColors(c *ui.Context, p palette) (rootBg, sideWash, hdrBase ui.Color, useGlass bool) {
-	reduceTransp := c.Preferences().ReduceTransparency
-	useGlass = p.Nebula && !reduceTransp && p.GlassLevel > 0.01
+func gitLogGlassSurfaceColors(p palette, reduceTransparency bool) (rootBg, sideWash, hdrBase style.Color, useGlass bool) {
+	useGlass = p.Nebula && !reduceTransparency && p.GlassLevel > 0.01
 	if !useGlass {
 		return p.PanelOpaque, p.Surface, p.Toolbar, false
 	}
@@ -585,1543 +633,23 @@ func gitLogGlassSurfaceColors(c *ui.Context, p palette) (rootBg, sideWash, hdrBa
 		hdrBase = p.Canvas
 	case p.Spring:
 		if p.Dark {
-			hdrBase = ui.Hex("#171E32")
+			hdrBase = style.Hex("#171E32")
 		} else {
-			hdrBase = ui.Hex("#FCFBF8")
+			hdrBase = style.Hex("#FCFBF8")
 		}
 	case p.Nebula:
 		if p.Dark {
-			hdrBase = ui.Hex("#120F28")
+			hdrBase = style.Hex("#120F28")
 		} else {
-			hdrBase = ui.Hex("#FFFFFF")
+			hdrBase = style.Hex("#FFFFFF")
 		}
 	}
 	if p.Dark {
-		sideWash = ui.RGBA(255, 255, 255, 0.025)
+		sideWash = style.RGBA(255, 255, 255, 0.025)
 	} else {
 		sideWash = p.Surface.Alpha(0.30)
 	}
-	return ui.Transparent, sideWash, hdrBase, true
-}
-
-func (s *desktop) gitLogBottomDrawer(c *ui.Context, p palette, t domain.Thread, compact bool) {
-	pv := s.panel(t.ID)
-	gl := &pv.gitLog
-	gl.ensureDefaults()
-	s.ensureGitLogLoaded(t, false)
-	if len(gl.commits) != len(gl.graphRows) {
-		gl.rebuildGraph()
-	}
-
-	proj := s.projectFor(t.ProjectID)
-	threadID, projectID, targetKey, _ := s.topbarGitTarget(t, true, proj)
-	reduceMotion := s.reduceMotion(c)
-
-	branches := gl.branches
-	if len(branches) == 0 && s.topBranch.targetKey == targetKey && len(s.topBranch.branches) > 0 {
-		branches = s.topBranch.branches
-	}
-	curBranch := strings.TrimSpace(gl.currentBranch)
-	if curBranch == "" {
-		curBranch = strings.TrimSpace(displayThreadBranch(t, proj))
-	}
-
-	rootBg, sideWash, hdrBase, useGlass := gitLogGlassSurfaceColors(c, p)
-
-	container := ui.Column(c.Key("bottom-gitlog-" + t.ID)).FillWidth().MinWidth(0).MinHeight(0).Clip().
-		Background(rootBg)
-	if !compact {
-		container.Fill()
-	}
-
-	availW := container.Bounds().W
-	if availW <= 1 && s.bottomDrawerAvailW > 1 {
-		availW = s.bottomDrawerAvailW
-	}
-	if availW <= 1 {
-		winW, _ := c.Size()
-		availW = winW - 280
-		if availW < 420 {
-			availW = 420
-		}
-	}
-
-	container.Children(func() {
-		// Top 2px etched glass structural divider matching design.md §5.2
-		sidebarEtchedDivider(c, p, "gitlog-top-etched-"+t.ID)
-
-		// 1. design.md-aligned Translucent Glass Toolbar with IntelliJ Filter + Remote Sync Actions
-		s.renderGitLogToolbar(c, p, t, gl, curBranch, hdrBase, useGlass, availW, compact, reduceMotion)
-
-		if !gl.isGit && gl.loaded {
-			ui.Column(c.Key("gitlog-not-git")).Grow(1).FillWidth().MinHeight(120).Center().Gap(8).Padding(16).Children(func() {
-				ui.Icon(c, kubai.FolderGit2()).FontSize(22).TextColor(p.TextSubtle)
-				ui.Text(c, s.tr("Not a Git repository")).FontSize(13).FontWeight(580).TextColor(p.TextMuted)
-				ui.Text(c, s.tr("Initialize or open a Git repository to browse branch commit history.")).
-					FontSize(11.5).TextColor(p.TextSubtle).TextAlign(ui.Center)
-			})
-			return
-		}
-
-		// 2. Responsive 3-Pane Body: [Branches Tree] | [Commit Graph Table] | [Commit Details & Files / Diff]
-		showLeft := !compact && gl.showBranches && availW >= 680
-		showRight := !compact && gl.showDetails && gl.selectedHash != "" && availW >= 540
-		leftW := float32(0)
-		if showLeft {
-			leftW = 166
-		}
-		rightW := float32(0)
-		if showRight {
-			if gl.diffFilePath != "" {
-				rightW = clampF32(availW*0.45, 310, 500)
-			} else {
-				rightW = clampF32(availW*0.33, 276, 368)
-			}
-			if availW-leftW-rightW < 300 {
-				if showLeft && availW-rightW >= 300 {
-					showLeft = false
-					leftW = 0
-				} else {
-					rightW = max(float32(236), availW-leftW-300)
-				}
-			}
-		}
-		centerW := max(float32(240), availW-leftW-rightW)
-
-		body := ui.Row(c.Key("gitlog-body-" + t.ID)).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Clip()
-		body.Children(func() {
-			if showLeft {
-				s.renderGitLogBranchesPane(c, p, t, gl, branches, curBranch, sideWash, threadID, projectID, targetKey, leftW)
-			}
-			s.renderGitLogGraphTable(c, p, t, gl, centerW, compact, reduceMotion)
-			if showRight {
-				s.renderGitLogDetailsPane(c, p, t, gl, sideWash, threadID, projectID, targetKey, rightW, reduceMotion)
-			}
-		})
-	})
-}
-
-func (s *desktop) renderGitLogToolbar(
-	c *ui.Context,
-	p palette,
-	t domain.Thread,
-	gl *gitLogPanelState,
-	curBranch string,
-	hdrBase ui.Color,
-	useGlass bool,
-	availW float32,
-	compact bool,
-	reduceMotion bool,
-) {
-	tb := ui.Row(c.Key("gitlog-toolbar-"+t.ID)).FillWidth().MinWidth(0).Height(38).Padding(0, 12).Gap(6).
-		AlignItems(ui.Center).Shrink(0).
-		BorderWidth(0, 0, 1, 0).BorderColor(sidebarSectionDividerColor(p))
-	if useGlass {
-		hdrMat := translucentGlassMaterial(p, hdrBase, 0.22, 0.22)
-		hdrMat.SheenTop = ui.Transparent
-		hdrMat.SpecEdge = ui.Transparent
-		tb.Material(hdrMat)
-	} else {
-		tb.Background(p.Toolbar)
-	}
-
-	tb.Children(func() {
-		// Branches tree toggle (IntelliJ Git Log left pane toggle)
-		if !compact {
-			brToggle := toolbarIconBtn(c, p, "gitlog-toggle-branches", s.tr("Branches panel"), "", kubai.PanelLeft(), gl.showBranches, false)
-			brToggle.OnClick(func() {
-				gl.showBranches = !gl.showBranches
-			})
-		}
-
-		// Scope selector: [All branches | Current branch] elastic pill, or dismissible active branch chip.
-		isCustomBranch := gl.branchFilter != "" && gl.branchFilter != "--all" && gl.branchFilter != "HEAD"
-		if isCustomBranch {
-			chip := ui.Row(c.Key("gitlog-branch-chip")).Height(26).Padding(0, 6, 0, 8).Gap(5).Radius(radiusControl).
-				AlignItems(ui.Center).Shrink(0).
-				Background(p.Primary.Alpha(0.12)).Border(1, p.Primary.Alpha(0.32))
-			chip.Children(func() {
-				ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.Primary).Shrink(0)
-				ui.Text(c, gl.branchFilter).Font(p.CodeFont).FontSize(11.5).FontWeight(580).
-					TextColor(p.Primary).SingleLine().Ellipsis("…").MaxWidth(144)
-				clr := ui.ButtonBase(c.Key("gitlog-branch-chip-clr")).Label(s.tr("Show all branches")).
-					Size(17, 17).Radius(8.5).Center().Cursor(ui.CursorPointer)
-				s.consumeBottomDrawerFocusInside(clr)
-				if clr.Hovered() {
-					clr.Background(p.Primary.Alpha(0.18))
-				}
-				clr.Children(func() {
-					ui.Icon(c, kubai.X()).FontSize(10).TextColor(p.Primary)
-				}).OnClick(func() {
-					gl.branchFilter = ""
-					s.loadGitLog(t, false)
-				})
-			})
-		} else {
-			trackBg, trackBorder := glassChoiceTrackColors(p)
-			scopeTrack := ui.Row(c.Key("gitlog-scope-track")).Height(28).Padding(2, 2).Gap(2).Radius(999).
-				AlignItems(ui.Center).Shrink(0).Background(trackBg).Border(1, trackBorder)
-			var scopeItems []elasticPillItem
-			var scopeGlide bool
-			paintScopePill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-				paintLiquidActivePill(pt, pr, pr.H/2, p, alpha)
-			}
-			isCurrentOnly := gl.branchFilter == "HEAD"
-			scopeTrack.Children(func() {
-				allBtn := ui.ButtonBase(c.Key("gitlog-scope-all")).Label(s.tr("All branches")).AccessSelected(!isCurrentOnly).
-					Height(24).Padding(0, 8.5).Radius(12).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
-				scopeItems = append(scopeItems, elasticPillItem{Key: "all", El: allBtn})
-				allFg := p.TextMuted
-				if !isCurrentOnly {
-					paintElasticPillFallback(allBtn, &scopeGlide, 0, paintScopePill)
-					allFg = p.Text
-					s.consumeBottomDrawerFocusInside(allBtn)
-				} else if allBtn.Hovered() {
-					allBtn.Background(settingsGlassHoverBg(p))
-					allFg = p.Text
-				}
-				allBtn.Children(func() {
-					ui.Text(c, s.tr("All branches")).FontSize(11.5).FontWeight(560).TextColor(allFg).SingleLine()
-				}).OnClick(func() {
-					if !isCurrentOnly {
-						return
-					}
-					gl.branchFilter = ""
-					s.loadGitLog(t, false)
-				})
-
-				curLabel := s.tr("Current branch")
-				if curBranch != "" && !compact {
-					curLabel = curBranch
-				}
-				curBtn := ui.ButtonBase(c.Key("gitlog-scope-head")).Label(s.tr("Current branch")).AccessSelected(isCurrentOnly).
-					Height(24).Padding(0, 8.5).Gap(4).Radius(12).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
-				scopeItems = append(scopeItems, elasticPillItem{Key: "head", El: curBtn})
-				curFg := p.TextMuted
-				if isCurrentOnly {
-					paintElasticPillFallback(curBtn, &scopeGlide, 0, paintScopePill)
-					curFg = p.Text
-					s.consumeBottomDrawerFocusInside(curBtn)
-				} else if curBtn.Hovered() {
-					curBtn.Background(settingsGlassHoverBg(p))
-					curFg = p.Text
-				}
-				curBtn.Children(func() {
-					ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(curFg).Shrink(0)
-					ui.Text(c, curLabel).FontSize(11.5).FontWeight(560).TextColor(curFg).
-						SingleLine().Ellipsis("…").MaxWidth(108)
-				}).OnClick(func() {
-					if isCurrentOnly {
-						return
-					}
-					gl.branchFilter = "HEAD"
-					s.loadGitLog(t, false)
-				})
-			})
-			activeScope := "all"
-			if isCurrentOnly {
-				activeScope = "head"
-			}
-			snap := attachElasticPill(scopeTrack, "gitlog-scope-"+t.ID, activeScope, scopeItems, elasticPillOpts{
-				Axis:            elasticPillHorizontal,
-				MaxCrossSqueeze: 0.14,
-				ReduceMotion:    reduceMotion,
-				Instant:         p.Transition.Duration < 0 || s.themeWave.active,
-			}, paintScopePill)
-			scopeGlide = snap.Active
-		}
-
-		// Inline Search box (radiusControl = 8, matches design.md §5.1)
-		searchW := float32(196)
-		if compact || availW < 780 {
-			searchW = 142
-		}
-		searchBox := ui.Row(c.Key("gitlog-search-box")).Width(searchW).Height(28).
-			Padding(0, 8).Gap(5).AlignItems(ui.Center).Shrink(1).MinWidth(104)
-		styleGlassField(searchBox, p, false)
-		searchBox.Children(func() {
-			ui.Icon(c, kubai.Search()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
-			prevSearch := gl.search
-			in := glassTextInput(c.Key("gitlog-search-in-"+t.ID), p, &gl.search).
-				Placeholder(s.tr("Filter commits, author, hash…")).PlaceholderColor(p.TextSubtle).
-				Label(s.tr("Filter commits")).Grow(1).MinWidth(0).
-				FontSize(11.5).TextColor(p.Text).FocusRing(false)
-			in.OnTextKey(func(tk ui.TextKey) bool {
-				switch tk.Key {
-				case ui.KeyEnter:
-					if gl.searchTimer != nil {
-						gl.searchTimer.Stop()
-						gl.searchTimer = nil
-					}
-					s.loadGitLog(t, false)
-					return true
-				case ui.KeyEscape:
-					if gl.search != "" {
-						gl.search = ""
-						s.loadGitLog(t, false)
-						return true
-					}
-				}
-				return false
-			})
-			if gl.search != prevSearch {
-				s.scheduleGitLogSearch(t)
-			}
-			if gl.search != "" {
-				clr := ui.ButtonBase(c.Key("gitlog-search-clr")).Label(s.tr("Clear search")).
-					Size(16, 16).Radius(8).Center().Shrink(0).Cursor(ui.CursorPointer)
-				if clr.Hovered() {
-					clr.Background(p.SurfaceHover)
-				}
-				clr.Children(func() {
-					ui.Icon(c, kubai.X()).FontSize(10).TextColor(p.TextMuted)
-				}).OnClick(func() {
-					gl.search = ""
-					if gl.searchTimer != nil {
-						gl.searchTimer.Stop()
-						gl.searchTimer = nil
-					}
-					s.loadGitLog(t, false)
-				})
-			}
-		})
-
-		// First-parent filter button (IntelliJ "Show First Parent")
-		if !compact {
-			fpBtn := toolbarIconBtn(c, p, "gitlog-first-parent", s.tr("First-parent commits only"), "", kubai.ListFilter(), gl.firstParent, false)
-			fpBtn.OnClick(func() {
-				gl.firstParent = !gl.firstParent
-				s.loadGitLog(t, false)
-			})
-		}
-
-		ui.Spacer(c)
-
-		// JetBrains Remote Sync Action Cluster: Fetch · Pull (↓N) · Push (↑N)
-		if !compact && gl.isGit && availW >= 620 {
-			busy := gl.actionBusy != ""
-			renderSyncBtn := func(key, tip, act string, icon *ui.SVG, count int, prefix string, accent bool) {
-				isThisBusy := gl.actionBusy == act
-				btn := ui.ButtonBase(c.Key(key)).Label(tip).
-					Height(26).Padding(0, 7).Gap(4).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-					Disabled(busy).Transition(p.Transition)
-				if busy && !isThisBusy {
-					btn.Opacity(0.55).Cursor(ui.CursorNotAllowed)
-				} else {
-					btn.Cursor(ui.CursorPointer)
-				}
-				fg := p.TextMuted
-				if accent && count > 0 {
-					btn.Background(p.Primary.Alpha(0.12)).Border(1, p.Primary.Alpha(0.30))
-					fg = p.Primary
-				} else if btn.Hovered() && !busy {
-					btn.Background(p.SurfaceHover)
-					fg = p.Text
-				}
-				btn.Children(func() {
-					if isThisBusy {
-						paintSpinningIcon(c, key+"-spin", kubai.LoaderCircle(), 12.5, 12.5, p.Primary, time.Second, reduceMotion)
-					} else {
-						ui.Icon(c, icon).FontSize(12.5).TextColor(fg).Shrink(0)
-					}
-					if count > 0 {
-						ui.Text(c, fmt.Sprintf("%s%d", prefix, count)).FontSize(11).FontWeight(600).
-							FontFeatures("tnum").TextColor(fg).SingleLine()
-					}
-				}).OnClick(func() {
-					s.runGitLogAction(t, app.GitActionParams{Action: act}, "")
-				})
-				if !btn.Focused() {
-					overlay.Tooltip(c, btn, tip, overlay.TooltipProps{})
-				}
-			}
-
-			renderSyncBtn("gitlog-fetch", s.tr("Fetch remotes"), "fetch", kubai.RotateCw(), 0, "", false)
-			renderSyncBtn("gitlog-pull", s.tr("Pull from upstream"), "pull", kubai.Download(), gl.behind, "↓", true)
-			renderSyncBtn("gitlog-push", s.tr("Push to remote"), "push", kubai.Upload(), gl.ahead, "↑", true)
-
-			ui.Box(c).Width(1).Height(14).Background(sidebarSectionDividerColor(p)).Shrink(0)
-		}
-
-		// Commit counter badge (tnum)
-		if len(gl.commits) > 0 && !compact && availW >= 820 {
-			cntTxt := fmt.Sprintf("%d", len(gl.commits))
-			if gl.hasMore {
-				cntTxt += "+"
-			}
-			ui.Text(c, fmt.Sprintf(s.tr("%s commits"), cntTxt)).FontSize(11).FontFeatures("tnum").
-				TextColor(p.TextSubtle).SingleLine().Shrink(0)
-		}
-
-		// Refresh commits & branches
-		refBtn := ui.ButtonBase(c.Key("gitlog-refresh")).Label(s.tr("Refresh Git log")).
-			Size(26, 26).Radius(radiusControl).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-		if refBtn.Hovered() {
-			refBtn.Background(p.SurfaceHover)
-		}
-		refBtn.Children(func() {
-			if gl.loading {
-				paintSpinningIcon(c, "gitlog-ref-spin", kubai.RefreshCw(), 13, 13, p.Primary, time.Second, reduceMotion)
-			} else {
-				ui.Icon(c, kubai.RefreshCw()).FontSize(13).TextColor(p.TextMuted)
-			}
-		}).OnClick(func() {
-			gl.invalidateCaches()
-			gl.branchesLoaded = false
-			s.loadGitLog(t, false)
-		})
-		if !refBtn.Focused() {
-			overlay.Tooltip(c, refBtn, s.tr("Refresh Git log"), overlay.TooltipProps{})
-		}
-
-		// Commit details pane toggle
-		if !compact {
-			detToggle := toolbarIconBtn(c, p, "gitlog-toggle-details", s.tr("Commit details"), "", kubai.PanelRight(), gl.showDetails, false)
-			detToggle.OnClick(func() {
-				gl.showDetails = !gl.showDetails
-			})
-		}
-
-		// Hide bottom drawer (restores keyboard focus to topbar toggle)
-		if !compact {
-			var closeBtn ui.Element
-			closeBtn = toolbarIconBtn(c, p, "toggle-checks", s.tr("Hide"), "mod+j", kubai.X(), false, false)
-			closeBtn.OnClick(func() {
-				s.markBottomDrawerClosedByKeyboard(closeBtn.FocusVisible())
-				s.prefs.ShowChecks = false
-			})
-		}
-	})
-}
-
-func (s *desktop) renderGitLogBranchesPane(
-	c *ui.Context,
-	p palette,
-	t domain.Thread,
-	gl *gitLogPanelState,
-	branches []workspace.GitBranchInfo,
-	curBranch string,
-	sideWash ui.Color,
-	threadID, projectID, targetKey string,
-	width float32,
-) {
-	var locals, remotes []workspace.GitBranchInfo
-	for _, b := range branches {
-		if b.Remote {
-			remotes = append(remotes, b)
-		} else {
-			locals = append(locals, b)
-		}
-	}
-	if len(locals) == 0 && curBranch != "" {
-		locals = []workspace.GitBranchInfo{{Name: curBranch, Current: true}}
-	}
-
-	ui.Column(c.Key("gitlog-branches-pane-"+t.ID)).Width(width).FillHeight().MinWidth(0).MinHeight(0).Shrink(0).Clip().
-		Background(sideWash).BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-		// Inline Branch Create / Rename prompt (when triggered from '+' or branch '⋯' menu)
-		if gl.branchPromptMode != gitLogBranchPromptNone {
-			promptTitle := s.tr("New branch")
-			placeholder := s.tr("New branch name…")
-			if gl.branchPromptMode == gitLogBranchPromptRename {
-				promptTitle = s.tr("Rename branch")
-				placeholder = s.tr("New branch name…")
-			} else if gl.branchPromptSource != "" {
-				promptTitle = fmt.Sprintf(s.tr("Branch from %s"), gl.branchPromptSource)
-			}
-			ui.Column(c.Key("gl-br-prompt")).FillWidth().Padding(8, 8, 6, 8).Gap(5).Shrink(0).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
-					ui.Text(c, promptTitle).FontSize(10.5).FontWeight(620).TextColor(p.Primary).
-						SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-					xBtn := ui.ButtonBase(c.Key("gl-br-prompt-x")).Label(s.tr("Cancel")).
-						Size(18, 18).Radius(6).Center().Cursor(ui.CursorPointer)
-					if xBtn.Hovered() {
-						xBtn.Background(p.SurfaceHover)
-					}
-					xBtn.Children(func() {
-						ui.Icon(c, kubai.X()).FontSize(10).TextColor(p.TextMuted)
-					}).OnClick(func() {
-						gl.branchPromptMode = gitLogBranchPromptNone
-						gl.branchPromptDraft = ""
-					})
-				})
-				submit := func() {
-					name := strings.TrimSpace(gl.branchPromptDraft)
-					if name == "" {
-						return
-					}
-					mode := gl.branchPromptMode
-					src := gl.branchPromptSource
-					gl.branchPromptMode = gitLogBranchPromptNone
-					gl.branchPromptDraft = ""
-					if mode == gitLogBranchPromptRename {
-						s.runGitLogAction(t, app.GitActionParams{
-							Action:  "rename_branch",
-							Target:  src,
-							NewName: name,
-						}, fmt.Sprintf(s.tr("Renamed branch to %s"), name))
-					} else {
-						s.checkoutBranchAt(threadID, projectID, targetKey, name, src, true, false)
-					}
-				}
-				box := ui.Row(c).FillWidth().Height(26).Padding(0, 6).Gap(4).AlignItems(ui.Center)
-				styleGlassField(box, p, false).Children(func() {
-					in := glassTextInput(c.Key("gl-br-prompt-in"), p, &gl.branchPromptDraft).
-						Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
-						Label(promptTitle).Grow(1).MinWidth(0).FontSize(11).TextColor(p.Text).FocusRing(false)
-					if gl.branchPromptFocus {
-						gl.branchPromptFocus = false
-						in.Focus()
-					}
-					in.OnTextKey(func(tk ui.TextKey) bool {
-						switch tk.Key {
-						case ui.KeyEnter:
-							submit()
-							return true
-						case ui.KeyEscape:
-							gl.branchPromptMode = gitLogBranchPromptNone
-							return true
-						}
-						return false
-					})
-					okBtn := ui.ButtonBase(c.Key("gl-br-prompt-ok")).Label(s.tr("Confirm")).
-						Size(20, 20).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).
-						Background(p.Primary.Alpha(0.14))
-					okBtn.Children(func() {
-						ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Primary)
-					}).OnClick(submit)
-				})
-			})
-		}
-
-		ui.Scroll(c.Key("gitlog-branches-scroll-"+t.ID)).Grow(1).FillWidth().MinHeight(0).
-			Padding(6, scrollbarCompactGutter, 8, 6).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-			ui.Column(c).FillWidth().MinWidth(0).Gap(1).Children(func() {
-				renderFilterRow := func(key, label, sub string, icon *ui.SVG, selected, isHead bool, onSelect func()) {
-					row := ui.ButtonBase(c.Key(key)).Label(label).
-						FillWidth().Height(26).Padding(0, 7).Gap(6).Radius(radiusControl).
-						AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-					if selected {
-						row.Background(p.SidebarRowSelected)
-					} else if row.Hovered() {
-						row.Background(p.SurfaceHover)
-					}
-					row.Children(func() {
-						icCol := p.TextSubtle
-						if isHead || selected {
-							icCol = p.Primary
-						}
-						ui.Icon(c, icon).FontSize(11.5).TextColor(icCol).Shrink(0)
-						w := 480
-						fg := p.TextMuted
-						if selected || isHead {
-							w = 600
-							fg = p.Text
-						}
-						ui.Text(c, label).FontSize(11.5).FontWeight(w).TextColor(fg).
-							SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-						if sub != "" {
-							ui.Text(c, sub).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).
-								SingleLine().Ellipsis("…").MaxWidth(54).Shrink(0)
-						}
-					}).OnClick(onSelect)
-				}
-
-				renderFilterRow("gl-br-all", s.tr("All"), "", kubai.Layers(), gl.branchFilter == "" || gl.branchFilter == "--all", false, func() {
-					if gl.branchFilter == "" {
-						return
-					}
-					gl.branchFilter = ""
-					s.loadGitLog(t, false)
-				})
-				renderFilterRow("gl-br-head", "HEAD", curBranch, kubai.GitBranch(), gl.branchFilter == "HEAD", true, func() {
-					if gl.branchFilter == "HEAD" {
-						return
-					}
-					gl.branchFilter = "HEAD"
-					s.loadGitLog(t, false)
-				})
-
-				renderGroupHeader := func(key, title string, count int, collapsed *bool, onPlus func()) {
-					ui.Row(c.Key(key+"-row")).FillWidth().Height(24).Margin(6, 0, 1, 0).Gap(2).AlignItems(ui.Center).Children(func() {
-						hdr := ui.ButtonBase(c.Key(key)).Label(title).
-							Grow(1).MinWidth(0).FillHeight().Padding(0, 5).Gap(4).Radius(radiusBadge).
-							AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-						if hdr.Hovered() {
-							hdr.Background(p.SurfaceHover.Alpha(0.6))
-						}
-						hdr.Children(func() {
-							chev := kubai.ChevronDown()
-							if *collapsed {
-								chev = kubai.ChevronRight()
-							}
-							ui.Icon(c, chev).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-							ui.Text(c, title).FontSize(10.5).FontWeight(640).TextColor(p.TextSubtle).SingleLine().Grow(1).MinWidth(0)
-							ui.Text(c, fmt.Sprintf("%d", count)).FontSize(10).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-						}).OnClick(func() {
-							*collapsed = !*collapsed
-						})
-						if onPlus != nil {
-							plusBtn := ui.ButtonBase(c.Key(key+"-plus")).Label(s.tr("New branch")).
-								Size(20, 20).Radius(radiusBadge).Center().Shrink(0).Cursor(ui.CursorPointer)
-							if plusBtn.Hovered() {
-								plusBtn.Background(p.SurfaceHover)
-							}
-							plusBtn.Children(func() {
-								ui.Icon(c, kubai.Plus()).FontSize(11.5).TextColor(p.TextMuted)
-							}).OnClick(onPlus)
-							overlay.Tooltip(c, plusBtn, s.tr("New branch"), overlay.TooltipProps{})
-						}
-					})
-				}
-
-				renderBranchItem := func(b workspace.GitBranchInfo) {
-					br := b
-					isCur := br.Current || (!br.Remote && curBranch != "" && br.Name == curBranch)
-					selected := gl.branchFilter == br.Name
-					inOtherWT := !br.Remote && br.Worktree != ""
-					menuOpen := gl.branchMenuTarget == br.Name
-
-					wrap := ui.Row(c.Key("gl-br-item-"+br.Name)).FillWidth().Height(26).Padding(0, 3, 0, 6).Gap(3).
-						Radius(radiusControl).AlignItems(ui.Center).Transition(p.Transition)
-					if selected || menuOpen {
-						wrap.Background(p.SidebarRowSelected)
-					} else if wrap.Hovered() {
-						wrap.Background(p.SurfaceHover)
-					}
-					wrap.Children(func() {
-						selBtn := ui.ButtonBase(c.Key("gl-br-sel-" + br.Name)).Label(br.Name).
-							Grow(1).MinWidth(0).FillHeight().Gap(5).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-						selBtn.Children(func() {
-							if isCur {
-								ui.Box(c).Size(5.5, 5.5).Radius(3).Background(p.Primary).Shrink(0)
-							} else {
-								ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-							}
-							w := 480
-							fg := p.TextMuted
-							if isCur || selected {
-								w = 600
-								fg = p.Text
-							}
-							ui.Text(c, br.Name).Font(p.CodeFont).FontSize(11).FontWeight(w).TextColor(fg).
-								SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-						}).OnClick(func() {
-							if gl.branchFilter == br.Name {
-								gl.branchFilter = ""
-							} else {
-								gl.branchFilter = br.Name
-							}
-							s.loadGitLog(t, false)
-						})
-
-						// JetBrains Branch Action Menu trigger ('⋯') on hover or when open
-						if wrap.Hovered() || selected || menuOpen {
-							moreBtn := ui.ButtonBase(c.Key("gl-br-more-"+br.Name)).Label(s.tr("Branch actions")+": "+br.Name).
-								Size(20, 20).Radius(radiusBadge).Center().Shrink(0).Cursor(ui.CursorPointer)
-							if moreBtn.Hovered() || menuOpen {
-								moreBtn.Background(p.SurfaceRaised)
-							}
-							moreBtn.Children(func() {
-								ui.Icon(c, kubai.Ellipsis()).FontSize(12).TextColor(p.TextMuted)
-							})
-							isOpen := menuOpen
-							liquidPopover(c, "gl-br-pop-"+br.Name, moreBtn, &isOpen, overlay.Right, p, s.themeWave.active, func() {
-								ui.Column(c).Width(204).Gap(2).Children(func() {
-									ui.Text(c, br.Name).Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.TextMuted).
-										Padding(2, 8, 4, 8).SingleLine().Ellipsis("…")
-									menuRow := func(mKey, lbl string, ic *ui.SVG, danger, disabled bool, fn func()) {
-										mb := ui.ButtonBase(c.Key(mKey)).Label(lbl).
-											FillWidth().Height(28).Padding(0, 8).Gap(7).Radius(radiusControl).
-											AlignItems(ui.Center).Justify(ui.Start).Disabled(disabled).Transition(p.Transition)
-										if disabled {
-											mb.Opacity(0.45).Cursor(ui.CursorNotAllowed)
-										} else {
-											mb.Cursor(ui.CursorPointer)
-											if mb.Hovered() {
-												if danger {
-													mb.Background(p.DangerSurface)
-												} else {
-													mb.Background(p.SurfaceHover)
-												}
-											}
-										}
-										fg := p.Text
-										icCol := p.TextMuted
-										if danger {
-											fg = p.Danger
-											icCol = p.Danger
-										}
-										mb.Children(func() {
-											ui.Icon(c, ic).FontSize(12.5).TextColor(icCol).Shrink(0)
-											ui.Text(c, lbl).FontSize(12).FontWeight(500).TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-										}).OnClick(func() {
-											gl.branchMenuTarget = ""
-											fn()
-										})
-									}
-
-									if !isCur {
-										coLbl := s.tr("Checkout branch")
-										if br.Remote {
-											coLbl = s.tr("Checkout & track")
-										}
-										menuRow("gl-bm-co", coLbl, kubai.CornerDownRight(), false, inOtherWT, func() {
-											s.checkoutTopbarBranch(threadID, projectID, targetKey, br.Name, false, br.Remote)
-										})
-									}
-									menuRow("gl-bm-new", s.tr("New branch from here"), kubai.GitBranch(), false, false, func() {
-										gl.branchPromptMode = gitLogBranchPromptCreate
-										gl.branchPromptSource = br.Name
-										gl.branchPromptDraft = ""
-										gl.branchPromptFocus = true
-									})
-									if !isCur {
-										menuRow("gl-bm-merge", s.tr("Merge into current"), kubai.GitPullRequest(), false, false, func() {
-											s.runGitLogAction(t, app.GitActionParams{Action: "merge", Target: br.Name},
-												fmt.Sprintf(s.tr("Merged %s"), br.Name))
-										})
-										menuRow("gl-bm-rebase", s.tr("Rebase current onto this"), kubai.GitCompare(), false, false, func() {
-											s.runGitLogAction(t, app.GitActionParams{Action: "rebase", Target: br.Name},
-												fmt.Sprintf(s.tr("Rebased onto %s"), br.Name))
-										})
-									}
-									if !br.Remote {
-										ui.Box(c).FillWidth().Height(1).Margin(3, 6).Background(p.BorderSubtle)
-										menuRow("gl-bm-ren", s.tr("Rename branch"), kubai.Pencil(), false, inOtherWT, func() {
-											gl.branchPromptMode = gitLogBranchPromptRename
-											gl.branchPromptSource = br.Name
-											gl.branchPromptDraft = br.Name
-											gl.branchPromptFocus = true
-										})
-										if !isCur {
-											menuRow("gl-bm-del", s.tr("Delete branch"), kubai.Trash2(), true, inOtherWT, func() {
-												s.askWithPath(
-													s.tr("Delete branch"),
-													fmt.Sprintf(s.tr("Delete local branch %s?"), br.Name),
-													br.Name,
-													s.tr("Delete"),
-													func() {
-														s.runGitLogAction(t, app.GitActionParams{Action: "delete_branch", Target: br.Name, Force: false},
-															fmt.Sprintf(s.tr("Deleted branch %s"), br.Name))
-													},
-												)
-											})
-										}
-									}
-								})
-							})
-							if isOpen {
-								gl.branchMenuTarget = br.Name
-							} else if menuOpen {
-								gl.branchMenuTarget = ""
-							}
-						}
-					})
-				}
-
-				if len(locals) > 0 {
-					renderGroupHeader("gl-br-grp-local", s.tr("Local branches"), len(locals), &gl.localCollapsed, func() {
-						gl.branchPromptMode = gitLogBranchPromptCreate
-						gl.branchPromptSource = ""
-						gl.branchPromptDraft = ""
-						gl.branchPromptFocus = true
-					})
-					if !gl.localCollapsed {
-						for _, b := range locals {
-							renderBranchItem(b)
-						}
-					}
-				}
-				if len(remotes) > 0 {
-					renderGroupHeader("gl-br-grp-remote", s.tr("Remote branches"), len(remotes), &gl.remoteCollapsed, nil)
-					if !gl.remoteCollapsed {
-						for _, b := range remotes {
-							renderBranchItem(b)
-						}
-					}
-				}
-			})
-		})
-	})
-}
-
-func (s *desktop) renderGitLogGraphTable(
-	c *ui.Context,
-	p palette,
-	t domain.Thread,
-	gl *gitLogPanelState,
-	centerW float32,
-	compact bool,
-	reduceMotion bool,
-) {
-	showAuthor := !compact && centerW >= 440
-	showDate := centerW >= 320
-	showHash := !compact && centerW >= 260
-	maxInlineRefs := 2
-	if centerW < 510 {
-		maxInlineRefs = 1
-	}
-	graphW := gitGraphColumnWidth(gl.graphMaxCols)
-
-	ui.Column(c.Key("gitlog-table-col-" + t.ID)).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Clip().Children(func() {
-		// Subtle column header strip matching design.md hairline dividers
-		ui.Row(c.Key("gitlog-table-hdr")).FillWidth().MinWidth(0).Height(24).Padding(0, scrollbarCompactGutter+8, 0, 8).Gap(8).
-			AlignItems(ui.Center).Shrink(0).
-			Background(p.Surface.Alpha(0.24)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-			ui.Text(c, s.tr("Commit")).FontSize(10.5).FontWeight(620).TextColor(p.TextSubtle).
-				SingleLine().Grow(1).MinWidth(0)
-			if showAuthor {
-				ui.Text(c, s.tr("Author")).FontSize(10.5).FontWeight(620).TextColor(p.TextSubtle).
-					SingleLine().Width(82).Shrink(0)
-			}
-			if showDate {
-				ui.Text(c, s.tr("Date")).FontSize(10.5).FontWeight(620).TextColor(p.TextSubtle).
-					SingleLine().Width(56).TextAlign(ui.End).Shrink(0)
-			}
-			if showHash {
-				ui.Text(c, s.tr("Hash")).FontSize(10.5).FontWeight(620).TextColor(p.TextSubtle).
-					SingleLine().Width(54).TextAlign(ui.End).Shrink(0)
-			}
-		})
-
-		if gl.errMsg != "" {
-			ui.Row(c.Key("gitlog-err")).FillWidth().Padding(8, 12).Gap(8).AlignItems(ui.Center).
-				Background(p.DangerSurface).BorderWidth(0, 0, 1, 0).BorderColor(p.Danger.Alpha(0.25)).Children(func() {
-				ui.Icon(c, kubai.CircleAlert()).FontSize(13).TextColor(p.Danger).Shrink(0)
-				ui.Text(c, gl.errMsg).FontSize(11.5).TextColor(p.Danger).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-			})
-		}
-
-		if gl.loading && len(gl.commits) == 0 {
-			ui.Column(c.Key("gitlog-loading")).Grow(1).FillWidth().MinHeight(100).Center().Gap(8).Padding(16).Children(func() {
-				paintSpinningIcon(c, "gitlog-init-spin", kubai.LoaderCircle(), 16, 16, p.Primary, time.Second, reduceMotion)
-				ui.Text(c, s.tr("Loading commit history…")).FontSize(12).TextColor(p.TextSubtle)
-			})
-			return
-		}
-
-		if len(gl.commits) == 0 {
-			ui.Column(c.Key("gitlog-empty")).Grow(1).FillWidth().MinHeight(100).Center().Gap(8).Padding(16).Children(func() {
-				ui.Icon(c, kubai.History()).FontSize(20).TextColor(p.TextSubtle)
-				if strings.TrimSpace(gl.search) != "" || gl.branchFilter != "" {
-					ui.Text(c, s.tr("No matching commits")).FontSize(12.5).FontWeight(560).TextColor(p.TextMuted)
-					clrBtn := ui.ButtonBase(c.Key("gitlog-clear-filters")).Label(s.tr("Clear filters")).
-						Height(26).Padding(0, 10).Radius(radiusControl).Center().Cursor(ui.CursorPointer).
-						Background(p.Surface).Border(1, p.Border)
-					if clrBtn.Hovered() {
-						clrBtn.Background(p.SurfaceHover)
-					}
-					clrBtn.Children(func() {
-						ui.Text(c, s.tr("Clear filters")).FontSize(11.5).TextColor(p.Text)
-					}).OnClick(func() {
-						gl.search = ""
-						gl.branchFilter = ""
-						gl.firstParent = false
-						s.loadGitLog(t, false)
-					})
-				} else {
-					ui.Text(c, s.tr("No commits yet")).FontSize(12.5).FontWeight(560).TextColor(p.TextMuted)
-				}
-			})
-			return
-		}
-
-		totalRows := len(gl.commits)
-		if gl.hasMore {
-			totalRows++
-		}
-		now := time.Now()
-		isZH := strings.HasPrefix(strings.ToLower(s.prefs.Language), "zh")
-
-		ui.List(c.Key("gitlog-list-"+t.ID), &gl.commitList, totalRows, func(i int) {
-			if i == len(gl.commits) {
-				ui.Row(c.Key("gitlog-load-more-row")).FillWidth().Height(34).Center().Padding(2, 12).Children(func() {
-					moreBtn := ui.ButtonBase(c.Key("gitlog-load-more")).Label(s.tr("Load more commits")).
-						Height(24).Padding(0, 12).Gap(6).Radius(radiusControl).Center().
-						Disabled(gl.loadingMore).Cursor(ui.CursorPointer).
-						Background(p.Surface).Border(1, p.BorderSubtle)
-					if moreBtn.Hovered() && !gl.loadingMore {
-						moreBtn.Background(p.SurfaceHover)
-					}
-					moreBtn.Children(func() {
-						if gl.loadingMore {
-							paintSpinningIcon(c, "gitlog-more-spin", kubai.LoaderCircle(), 11.5, 11.5, p.Primary, time.Second, reduceMotion)
-						}
-						ui.Text(c, s.tr("Load more commits")).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-					}).OnClick(func() {
-						s.loadGitLog(t, true)
-					})
-				})
-				return
-			}
-
-			cm := gl.commits[i]
-			var gRow gitGraphRow
-			if i < len(gl.graphRows) {
-				gRow = gl.graphRows[i]
-			}
-			selected := gl.selectedHash == cm.Hash
-
-			row := ui.ButtonBase(c.Key("gl-commit-"+cm.Hash)).Label(cm.Subject).
-				FillWidth().Height(30).Padding(0, 8, 0, 4).Gap(6).
-				AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-			if selected {
-				row.Background(p.SidebarRowSelected)
-				row.DrawOver(func(pt *ui.Painter, bounds ui.Rect) {
-					pt.Fill(ui.Rect{X: bounds.X, Y: bounds.Y + 4, W: 2.5, H: max(0, bounds.H-8)}, p.Primary, 1.25)
-				})
-			} else if row.Hovered() {
-				row.Background(p.SurfaceHover)
-			}
-
-			row.Children(func() {
-				// Transparent-safe vector commit graph cell (no opaque sticker over glass)
-				ui.Box(c.Key("gl-graph-" + cm.Hash)).Width(graphW).FillHeight().Shrink(0).
-					Draw(func(pt *ui.Painter, bounds ui.Rect) {
-						paintGitGraphCell(pt, bounds, gRow, p)
-					})
-
-				// Ref badges + Commit subject
-				ui.Row(c).Grow(1).MinWidth(0).Gap(5).AlignItems(ui.Center).Children(func() {
-					if len(cm.Refs) > 0 {
-						renderGitRefBadges(c, p, cm.Refs, maxInlineRefs, "gl-row-"+cm.ShortHash)
-					}
-					subjWeight := 480
-					subjCol := p.Text
-					if cm.IsHead || selected {
-						subjWeight = 580
-					}
-					if len(cm.Parents) > 1 && !selected && !cm.IsHead {
-						subjCol = p.TextMuted
-					}
-					ui.Text(c, cm.Subject).FontSize(12.2).FontWeight(subjWeight).TextColor(subjCol).
-						SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-				})
-
-				if showAuthor {
-					ui.Text(c, cm.AuthorName).FontSize(11.5).TextColor(p.TextMuted).
-						SingleLine().Ellipsis("…").Width(82).Shrink(0)
-				}
-				if showDate {
-					ui.Text(c, formatGitLogTime(cm.AuthorUnix, now, isZH)).
-						FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).
-						SingleLine().Width(56).TextAlign(ui.End).Shrink(0)
-				}
-				if showHash {
-					ui.Text(c, cm.ShortHash).Font(p.CodeFont).FontSize(11).FontFeatures("tnum").
-						TextColor(p.TextSubtle).SingleLine().Width(54).TextAlign(ui.End).Shrink(0)
-				}
-			}).OnClick(func() {
-				s.selectGitLogCommit(t, cm.Hash)
-				if !gl.showDetails {
-					gl.showDetails = true
-				}
-			})
-		}).FillWidth().Grow(1).MinHeight(0).Padding(2, scrollbarCompactGutter, 4, 0).ScrollbarInsets(2, 0, 2, 0)
-	})
-}
-
-func (s *desktop) renderGitLogDetailsPane(
-	c *ui.Context,
-	p palette,
-	t domain.Thread,
-	gl *gitLogPanelState,
-	sideWash ui.Color,
-	threadID, projectID, targetKey string,
-	width float32,
-	reduceMotion bool,
-) {
-	ui.Column(c.Key("gitlog-details-pane-"+t.ID)).Width(width).FillHeight().MinWidth(0).MinHeight(0).Shrink(0).Clip().
-		Background(sideWash).BorderWidth(0, 0, 0, 1).BorderColor(p.BorderSubtle).Children(func() {
-		if gl.diffFilePath != "" {
-			s.renderGitLogCommitDiffView(c, p, t, gl, reduceMotion)
-			return
-		}
-
-		if gl.detailLoading && (gl.detail == nil || gl.detail.Hash != gl.selectedHash) {
-			ui.Column(c.Key("gitlog-det-load")).Grow(1).FillWidth().Center().Gap(8).Padding(16).Children(func() {
-				paintSpinningIcon(c, "gitlog-det-spin", kubai.LoaderCircle(), 15, 15, p.Primary, time.Second, reduceMotion)
-				ui.Text(c, s.tr("Loading commit details…")).FontSize(11.5).TextColor(p.TextSubtle)
-			})
-			return
-		}
-		if gl.detailErr != "" {
-			ui.Column(c.Key("gitlog-det-err")).Grow(1).FillWidth().Center().Gap(8).Padding(16).Children(func() {
-				ui.Icon(c, kubai.CircleAlert()).FontSize(18).TextColor(p.Danger)
-				ui.Text(c, gl.detailErr).FontSize(11.5).TextColor(p.Danger).TextAlign(ui.Center)
-			})
-			return
-		}
-
-		var subject, body, author, email, fullHash, shortHash string
-		var authorUnix int64
-		var parents []string
-		var refs []workspace.GitRefInfo
-		var files []workspace.GitCommitFile
-		var totalAdd, totalRem int
-		isHeadCommit := gl.headHash != "" && gl.selectedHash == gl.headHash
-		if gl.detail != nil && gl.detail.Hash == gl.selectedHash {
-			d := gl.detail
-			subject, body = d.Subject, d.Body
-			author, email = d.AuthorName, d.AuthorEmail
-			authorUnix = d.AuthorUnix
-			fullHash, shortHash = d.Hash, d.ShortHash
-			parents, refs = d.Parents, d.Refs
-			files = d.Files
-			totalAdd, totalRem = d.TotalAdded, d.TotalRemoved
-		} else {
-			for _, cm := range gl.commits {
-				if cm.Hash == gl.selectedHash {
-					subject = cm.Subject
-					author, email = cm.AuthorName, cm.AuthorEmail
-					authorUnix = cm.AuthorUnix
-					fullHash, shortHash = cm.Hash, cm.ShortHash
-					parents, refs = cm.Parents, cm.Refs
-					if cm.IsHead {
-						isHeadCommit = true
-					}
-					break
-				}
-			}
-		}
-		if !isHeadCommit {
-			for _, r := range refs {
-				if r.Kind == workspace.GitRefHead {
-					isHeadCommit = true
-					break
-				}
-			}
-		}
-
-		// Top Metadata & JetBrains Commit Actions Card
-		ui.Column(c.Key("gitlog-det-meta")).FillWidth().Padding(10, 12, 9, 12).Gap(6).Shrink(0).
-			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-			ui.Text(c, subject).FontSize(12.5).FontWeight(620).LineHeight(1.38).TextColor(p.Text).Selectable()
-			if len(refs) > 0 {
-				ui.Row(c).FillWidth().Gap(4).Wrap().AlignItems(ui.Center).Children(func() {
-					renderGitRefBadges(c, p, refs, 0, "gl-det-"+shortHash)
-				})
-			}
-			if body != "" {
-				ui.Scroll(c.Key("gitlog-det-body-"+shortHash)).FillWidth().MaxHeight(64).
-					Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-					ui.Text(c, body).FontSize(11.5).LineHeight(1.42).TextColor(p.TextMuted).Selectable()
-				})
-			}
-
-			metaLine := author
-			if email != "" {
-				metaLine += " <" + email + ">"
-			}
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, metaLine).FontSize(11).TextColor(p.TextMuted).
-					SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-				if authorUnix > 0 {
-					ts := time.Unix(authorUnix, 0).Format("2006-01-02 15:04")
-					ui.Text(c, ts).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				}
-			})
-
-			// Commit Action Strip: [Hash+Copy] [New branch] [Edit message / Cherry-Pick] [⋯ More] ... [↑ parent]
-			actionBusy := gl.actionBusy != ""
-			ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Wrap().Children(func() {
-				hashBtn := ui.ButtonBase(c.Key("gitlog-copy-hash-"+shortHash)).Label(s.tr("Copy commit hash")).
-					Height(23).Padding(0, 7).Gap(4).Radius(radiusBadge).AlignItems(ui.Center).Shrink(0).
-					Cursor(ui.CursorPointer).Background(p.Surface.Alpha(0.75)).Border(1, p.BorderSubtle).Transition(p.Transition)
-				if hashBtn.Hovered() {
-					hashBtn.Background(p.SurfaceHover).BorderColor(p.Border)
-				}
-				hashBtn.Children(func() {
-					ui.Text(c, shortHash).Font(p.CodeFont).FontSize(11).FontFeatures("tnum").TextColor(p.Text).SingleLine()
-					ui.Icon(c, kubai.Copy()).FontSize(10.5).TextColor(p.TextMuted).Shrink(0)
-				}).OnClick(func() {
-					c.WriteClipboard(fullHash)
-					s.pushInfoToast(fmt.Sprintf(s.tr("Copied %s"), shortHash))
-				})
-				overlay.Tooltip(c, hashBtn, s.tr("Copy commit hash"), overlay.TooltipProps{})
-
-				actionPill := func(key, label, tip string, icon *ui.SVG, active bool, fn func()) ui.Element {
-					btn := ui.ButtonBase(c.Key(key)).Label(tip).
-						Height(23).Padding(0, 7).Gap(4).Radius(radiusBadge).AlignItems(ui.Center).Shrink(0).
-						Disabled(actionBusy).Cursor(ui.CursorPointer).
-						Background(p.Surface.Alpha(0.75)).Border(1, p.BorderSubtle).Transition(p.Transition)
-					if active {
-						btn.Background(p.Primary.Alpha(0.14)).BorderColor(p.Primary.Alpha(0.38))
-					} else if btn.Hovered() && !actionBusy {
-						btn.Background(p.SurfaceHover).BorderColor(p.Border)
-					}
-					fg := p.TextMuted
-					if active {
-						fg = p.Primary
-					}
-					btn.Children(func() {
-						ui.Icon(c, icon).FontSize(10.5).TextColor(fg).Shrink(0)
-						if label != "" {
-							ui.Text(c, label).FontSize(11).FontWeight(540).TextColor(fg).SingleLine()
-						}
-					}).OnClick(fn)
-					if tip != "" && !btn.Focused() {
-						overlay.Tooltip(c, btn, tip, overlay.TooltipProps{})
-					}
-					return btn
-				}
-
-				actionPill("gitlog-new-branch-btn", s.tr("New branch"), s.tr("New branch from commit"), kubai.GitBranch(), gl.inlineMode == gitLogInlineNewBranch, func() {
-					if gl.inlineMode == gitLogInlineNewBranch {
-						gl.inlineMode = gitLogInlineNone
-						return
-					}
-					gl.inlineMode = gitLogInlineNewBranch
-					gl.inlineDraft = ""
-					gl.inlineFocus = true
-				})
-
-				if isHeadCommit {
-					actionPill("gitlog-amend-btn", s.tr("Edit message"), s.tr("Edit commit message"), kubai.Pencil(), gl.inlineMode == gitLogInlineAmend, func() {
-						if gl.inlineMode == gitLogInlineAmend {
-							gl.inlineMode = gitLogInlineNone
-							return
-						}
-						gl.inlineMode = gitLogInlineAmend
-						gl.inlineDraft = subject
-						if body != "" {
-							gl.inlineDraft = subject + "\n\n" + body
-						}
-						gl.inlineFocus = true
-					})
-				} else {
-					actionPill("gitlog-cherrypick-btn", s.tr("Cherry-Pick"), s.tr("Cherry-pick commit onto current branch"), kubai.GitFork(), false, func() {
-						s.runGitLogAction(t, app.GitActionParams{Action: "cherry_pick", Target: fullHash},
-							fmt.Sprintf(s.tr("Cherry-picked %s"), shortHash))
-					})
-				}
-
-				// JetBrains '⋯' Commit Action Popover
-				moreBtn := ui.ButtonBase(c.Key("gitlog-commit-more")).Label(s.tr("More commit actions")).
-					Size(23, 23).Radius(radiusBadge).Center().Shrink(0).Disabled(actionBusy).
-					Cursor(ui.CursorPointer).Background(p.Surface.Alpha(0.75)).Border(1, p.BorderSubtle).Transition(p.Transition)
-				if gl.commitMenuOpen {
-					moreBtn.Background(p.Primary.Alpha(0.14)).BorderColor(p.Primary.Alpha(0.38))
-				} else if moreBtn.Hovered() {
-					moreBtn.Background(p.SurfaceHover).BorderColor(p.Border)
-				}
-				moreBtn.Children(func() {
-					ui.Icon(c, kubai.Ellipsis()).FontSize(12).TextColor(p.TextMuted)
-				})
-				liquidPopover(c, "gitlog-commit-pop-"+shortHash, moreBtn, &gl.commitMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
-					ui.Column(c).Width(218).Gap(2).Children(func() {
-						cmRow := func(mKey, lbl string, ic *ui.SVG, danger bool, fn func()) {
-							mb := ui.ButtonBase(c.Key(mKey)).Label(lbl).
-								FillWidth().Height(28).Padding(0, 8).Gap(7).Radius(radiusControl).
-								AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-							if mb.Hovered() {
-								if danger {
-									mb.Background(p.DangerSurface)
-								} else {
-									mb.Background(p.SurfaceHover)
-								}
-							}
-							fg := p.Text
-							icCol := p.TextMuted
-							if danger {
-								fg = p.Danger
-								icCol = p.Danger
-							}
-							mb.Children(func() {
-								ui.Icon(c, ic).FontSize(12.5).TextColor(icCol).Shrink(0)
-								ui.Text(c, lbl).FontSize(12).FontWeight(500).TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-							}).OnClick(func() {
-								gl.commitMenuOpen = false
-								fn()
-							})
-						}
-
-						if !isHeadCommit {
-							cmRow("gl-cm-cp", s.tr("Cherry-Pick"), kubai.GitFork(), false, func() {
-								s.runGitLogAction(t, app.GitActionParams{Action: "cherry_pick", Target: fullHash},
-									fmt.Sprintf(s.tr("Cherry-picked %s"), shortHash))
-							})
-						}
-						cmRow("gl-cm-tag", s.tr("New tag"), kubai.Plus(), false, func() {
-							gl.inlineMode = gitLogInlineNewTag
-							gl.inlineDraft = ""
-							gl.inlineFocus = true
-						})
-						cmRow("gl-cm-co", s.tr("Checkout revision"), kubai.CornerDownRight(), false, func() {
-							s.runGitLogAction(t, app.GitActionParams{Action: "checkout_commit", Target: fullHash},
-								fmt.Sprintf(s.tr("Checked out %s"), shortHash))
-						})
-						cmRow("gl-cm-rev", s.tr("Revert commit"), kubai.Undo2(), false, func() {
-							s.runGitLogAction(t, app.GitActionParams{Action: "revert", Target: fullHash},
-								fmt.Sprintf(s.tr("Reverted %s"), shortHash))
-						})
-						if isHeadCommit && len(parents) > 0 {
-							cmRow("gl-cm-undo", s.tr("Undo commit (keep changes)"), kubai.RotateCcw(), false, func() {
-								s.runGitLogAction(t, app.GitActionParams{Action: "undo_commit"}, s.tr("Undid latest commit"))
-							})
-						}
-						for _, r := range refs {
-							if r.Kind == workspace.GitRefTag {
-								tagName := r.Name
-								cmRow("gl-cm-deltag-"+tagName, fmt.Sprintf(s.tr("Delete tag %s"), tagName), kubai.Trash2(), true, func() {
-									s.runGitLogAction(t, app.GitActionParams{Action: "delete_tag", Target: tagName},
-										fmt.Sprintf(s.tr("Deleted tag %s"), tagName))
-								})
-							}
-						}
-						ui.Box(c).FillWidth().Height(1).Margin(3, 6).Background(p.BorderSubtle)
-						cmRow("gl-cm-reset", s.tr("Reset current branch to here…"), kubai.History(), true, func() {
-							gl.inlineMode = gitLogInlineReset
-							if gl.inlineResetMode == "" {
-								gl.inlineResetMode = "mixed"
-							}
-						})
-					})
-				})
-
-				if len(parents) > 0 {
-					ui.Spacer(c)
-					for idx, par := range parents {
-						parSHA := par
-						parShort := parSHA
-						if len(parShort) > 7 {
-							parShort = parShort[:7]
-						}
-						parBtn := ui.ButtonBase(c.Key(fmt.Sprintf("gl-par-%d-%s", idx, parShort))).
-							Label(s.tr("Jump to parent commit")+": "+parShort).
-							Height(20).Padding(0, 5.5).Radius(radiusBadge).Center().Shrink(0).Cursor(ui.CursorPointer).
-							Background(p.Surface.Alpha(0.65)).Border(1, p.BorderSubtle)
-						if parBtn.Hovered() {
-							parBtn.Background(p.SurfaceHover).BorderColor(p.Border)
-						}
-						parBtn.Children(func() {
-							ui.Text(c, "↑ "+parShort).Font(p.CodeFont).FontSize(10).FontFeatures("tnum").
-								TextColor(p.TextSubtle).SingleLine()
-						}).OnClick(func() {
-							s.selectGitLogCommit(t, parSHA)
-						})
-						overlay.Tooltip(c, parBtn, s.tr("Jump to parent commit"), overlay.TooltipProps{})
-					}
-				}
-			})
-
-			// Inline Forms inside Commit Details (New Branch / New Tag / Edit Message / Reset Soft-Mixed-Hard)
-			s.renderGitLogCommitInlineForm(c, p, t, gl, fullHash, shortHash, threadID, projectID, targetKey)
-		})
-
-		// Changed Files Header (IntelliJ VcsLogChangesBrowser)
-		ui.Row(c.Key("gitlog-files-hdr")).FillWidth().Height(26).Padding(0, 12).Gap(6).
-			AlignItems(ui.Center).Shrink(0).
-			Background(p.Surface.Alpha(0.24)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-			ui.Text(c, fmt.Sprintf("%d %s", len(files), s.tr("changed files"))).
-				FontSize(11).FontWeight(580).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-			renderDiffDeltaPair(c, p, totalAdd, totalRem, 10.5, 560)
-			ui.Spacer(c)
-		})
-
-		if len(files) == 0 {
-			ui.Column(c.Key("gitlog-files-empty")).Grow(1).FillWidth().Center().Padding(12).Children(func() {
-				ui.Text(c, s.tr("No file changes in this commit")).FontSize(11.5).TextColor(p.TextSubtle)
-			})
-			return
-		}
-
-		// Virtualized Changed Files List (click -> syntax-highlighted Diff, hover icon -> Restore File from Commit)
-		ui.List(c.Key("gitlog-files-list-"+fullHash), &gl.filesList, len(files), func(i int) {
-			f := files[i]
-			base := path.Base(f.Path)
-			dir := path.Dir(f.Path)
-			if dir == "." {
-				dir = ""
-			}
-			stBg, stFg := gitStatusPalette(p, f.Status)
-
-			wrap := ui.Row(c.Key("gl-file-wrap-"+f.Path)).FillWidth().Height(28).Padding(0, 6, 0, 8).Gap(4).
-				AlignItems(ui.Center)
-			if wrap.Hovered() {
-				wrap.Background(p.SurfaceHover)
-			}
-			wrap.Children(func() {
-				row := ui.ButtonBase(c.Key("gl-file-" + f.Path)).Label(f.Path).
-					Grow(1).MinWidth(0).FillHeight().Gap(6).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-				row.Children(func() {
-					ui.Box(c).Size(17, 17).Radius(4).Center().Background(stBg).Shrink(0).Children(func() {
-						ui.Text(c, f.Status).Font(p.CodeFont).FontSize(10).FontWeight(650).TextColor(stFg).SingleLine()
-					})
-					fileIconView(c.Key("gl-fic-"+f.Path), f.Path, 13)
-					ui.Text(c, base).FontSize(11.5).FontWeight(520).TextColor(p.Text).SingleLine().Ellipsis("…").Shrink(0)
-					subPath := dir
-					if f.OldPath != "" && f.OldPath != f.Path {
-						oldBase := path.Base(f.OldPath)
-						if subPath != "" {
-							subPath = "← " + oldBase + " · " + subPath
-						} else {
-							subPath = "← " + oldBase
-						}
-					}
-					if subPath != "" {
-						ui.Text(c, subPath).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-					} else {
-						ui.Spacer(c)
-					}
-					if f.Binary {
-						ui.Text(c, s.tr("Binary")).FontSize(10).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-					} else if f.Added > 0 || f.Removed > 0 {
-						renderDiffDeltaPair(c, p, f.Added, f.Removed, 10.5, 540)
-					}
-				}).OnClick(func() {
-					s.openGitCommitFileDiff(t, fullHash, f)
-				})
-
-				if wrap.Hovered() && f.Status != "D" {
-					restBtn := ui.ButtonBase(c.Key("gl-file-restore-"+f.Path)).Label(s.tr("Restore file from commit")+": "+f.Path).
-						Size(20, 20).Radius(radiusBadge).Center().Shrink(0).Cursor(ui.CursorPointer)
-					if restBtn.Hovered() {
-						restBtn.Background(p.SurfaceRaised)
-					}
-					restBtn.Children(func() {
-						ui.Icon(c, kubai.RotateCcw()).FontSize(11).TextColor(p.Primary)
-					}).OnClick(func() {
-						s.runGitLogAction(t, app.GitActionParams{Action: "restore_file", Target: fullHash, Path: f.Path},
-							fmt.Sprintf(s.tr("Restored %s"), base))
-					})
-					overlay.Tooltip(c, restBtn, s.tr("Restore file from commit"), overlay.TooltipProps{})
-				}
-			})
-		}).FillWidth().Grow(1).MinHeight(0).Padding(2, scrollbarCompactGutter, 4, 0).ScrollbarInsets(2, 0, 2, 0)
-	})
-}
-
-func (s *desktop) renderGitLogCommitInlineForm(
-	c *ui.Context,
-	p palette,
-	t domain.Thread,
-	gl *gitLogPanelState,
-	fullHash, shortHash string,
-	threadID, projectID, targetKey string,
-) {
-	switch gl.inlineMode {
-	case gitLogInlineNewBranch, gitLogInlineNewTag, gitLogInlineAmend:
-		var placeholder, submitLbl string
-		var icon *ui.SVG
-		switch gl.inlineMode {
-		case gitLogInlineNewBranch:
-			placeholder = s.tr("New branch name…")
-			submitLbl = s.tr("Create")
-			icon = kubai.GitBranch()
-		case gitLogInlineNewTag:
-			placeholder = s.tr("Tag name (e.g. v1.0.0)…")
-			submitLbl = s.tr("Create")
-			icon = kubai.Plus()
-		case gitLogInlineAmend:
-			placeholder = s.tr("Updated commit message…")
-			submitLbl = s.tr("Save")
-			icon = kubai.Pencil()
-		}
-		submit := func() {
-			val := strings.TrimSpace(gl.inlineDraft)
-			if val == "" {
-				return
-			}
-			mode := gl.inlineMode
-			gl.closeInlineForms()
-			switch mode {
-			case gitLogInlineNewBranch:
-				s.checkoutBranchAt(threadID, projectID, targetKey, val, fullHash, true, false)
-			case gitLogInlineNewTag:
-				s.runGitLogAction(t, app.GitActionParams{Action: "create_tag", Target: fullHash, NewName: val},
-					fmt.Sprintf(s.tr("Created tag %s"), val))
-			case gitLogInlineAmend:
-				s.runGitLogAction(t, app.GitActionParams{Action: "amend", Message: val},
-					s.tr("Updated commit message"))
-			}
-		}
-		box := ui.Row(c.Key("gitlog-inline-form")).FillWidth().Height(28).Padding(0, 6).Gap(5).AlignItems(ui.Center)
-		styleGlassField(box, p, false).Children(func() {
-			ui.Icon(c, icon).FontSize(11.5).TextColor(p.Primary).Shrink(0)
-			in := glassTextInput(c.Key("gitlog-inline-in"), p, &gl.inlineDraft).
-				Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
-				Label(placeholder).Grow(1).MinWidth(0).FontSize(11.5).TextColor(p.Text).FocusRing(false)
-			if gl.inlineFocus {
-				gl.inlineFocus = false
-				in.Focus()
-			}
-			in.OnTextKey(func(tk ui.TextKey) bool {
-				switch tk.Key {
-				case ui.KeyEnter:
-					submit()
-					return true
-				case ui.KeyEscape:
-					gl.closeInlineForms()
-					return true
-				}
-				return false
-			})
-			okBtn := ui.ButtonBase(c.Key("gitlog-inline-ok")).Label(submitLbl).
-				Height(20).Padding(0, 8).Radius(radiusBadge).Center().Shrink(0).Cursor(ui.CursorPointer).
-				Background(p.Primary.Alpha(0.14)).Border(1, p.Primary.Alpha(0.32))
-			if okBtn.Hovered() {
-				okBtn.Background(p.Primary.Alpha(0.22))
-			}
-			okBtn.Children(func() {
-				ui.Text(c, submitLbl).FontSize(11).FontWeight(580).TextColor(p.Primary).SingleLine()
-			}).OnClick(submit)
-		})
-
-	case gitLogInlineReset:
-		// JetBrains iconic Soft / Mixed / Hard Reset selector card
-		ui.Column(c.Key("gitlog-reset-card")).FillWidth().Padding(8, 10).Gap(6).Radius(radiusControl).
-			Background(p.SurfaceRaised).Border(1, p.Warning.Alpha(0.45)).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c, fmt.Sprintf(s.tr("Reset branch to %s"), shortHash)).
-					FontSize(11.5).FontWeight(600).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine()
-				xBtn := ui.ButtonBase(c.Key("gitlog-reset-x")).Label(s.tr("Cancel")).
-					Size(18, 18).Radius(6).Center().Cursor(ui.CursorPointer)
-				if xBtn.Hovered() {
-					xBtn.Background(p.SurfaceHover)
-				}
-				xBtn.Children(func() { ui.Icon(c, kubai.X()).FontSize(10).TextColor(p.TextMuted) }).
-					OnClick(func() { gl.closeInlineForms() })
-			})
-			ui.Row(c).FillWidth().Gap(4).Children(func() {
-				for _, m := range []struct {
-					id    string
-					label string
-				}{
-					{"soft", "Soft"},
-					{"mixed", "Mixed"},
-					{"hard", "Hard"},
-				} {
-					mode := m
-					active := gl.inlineResetMode == mode.id
-					btn := ui.ButtonBase(c.Key("gl-rst-"+mode.id)).Label(mode.label).
-						Grow(1).Height(24).Radius(radiusBadge).Center().Cursor(ui.CursorPointer).
-						Background(p.Surface).Border(1, p.BorderSubtle)
-					fg := p.TextMuted
-					if active {
-						if mode.id == "hard" {
-							btn.Background(p.DangerSurface).BorderColor(p.Danger.Alpha(0.5))
-							fg = p.Danger
-						} else {
-							btn.Background(p.Primary.Alpha(0.14)).BorderColor(p.Primary.Alpha(0.42))
-							fg = p.Primary
-						}
-					}
-					btn.Children(func() {
-						ui.Text(c, mode.label).FontSize(11).FontWeight(580).TextColor(fg).SingleLine()
-					}).OnClick(func() {
-						gl.inlineResetMode = mode.id
-					})
-				}
-			})
-			hint := s.tr("Mixed: keep changes in working tree, unstage index.")
-			hintCol := p.TextMuted
-			if gl.inlineResetMode == "soft" {
-				hint = s.tr("Soft: keep all changes staged in index.")
-			} else if gl.inlineResetMode == "hard" {
-				hint = s.tr("Hard: discard all uncommitted changes permanently.")
-				hintCol = p.Danger
-			}
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, hint).FontSize(10.5).TextColor(hintCol).Grow(1).MinWidth(0)
-				runBtn := ui.ButtonBase(c.Key("gitlog-reset-apply")).Label(s.tr("Apply reset")).
-					Height(22).Padding(0, 10).Radius(radiusBadge).Center().Shrink(0).Cursor(ui.CursorPointer)
-				if gl.inlineResetMode == "hard" {
-					runBtn.Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.55))
-				} else {
-					runBtn.Background(p.Primary.Alpha(0.16)).Border(1, p.Primary.Alpha(0.38))
-				}
-				runFg := p.Primary
-				if gl.inlineResetMode == "hard" {
-					runFg = p.Danger
-				}
-				runBtn.Children(func() {
-					ui.Text(c, s.tr("Apply reset")).FontSize(11).FontWeight(600).TextColor(runFg).SingleLine()
-				}).OnClick(func() {
-					chosenMode := gl.inlineResetMode
-					doReset := func() {
-						s.runGitLogAction(t, app.GitActionParams{Action: "reset", Target: fullHash, Mode: chosenMode},
-							fmt.Sprintf(s.tr("Reset (%s) to %s"), chosenMode, shortHash))
-					}
-					if chosenMode == "hard" {
-						s.askWithPath(
-							s.tr("Hard Reset"),
-							fmt.Sprintf(s.tr("Discard all local changes and hard reset to %s?"), shortHash),
-							shortHash,
-							s.tr("Hard Reset"),
-							doReset,
-						)
-						return
-					}
-					doReset()
-				})
-			})
-		})
-	}
-}
-
-func (s *desktop) renderGitLogCommitDiffView(
-	c *ui.Context,
-	p palette,
-	t domain.Thread,
-	gl *gitLogPanelState,
-	reduceMotion bool,
-) {
-	ui.Row(c.Key("gitlog-diff-hdr")).FillWidth().Height(30).Padding(0, 8).Gap(6).
-		AlignItems(ui.Center).Shrink(0).
-		Background(p.Surface.Alpha(0.28)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-		backBtn := toolbarIconBtn(c, p, "gitlog-diff-back", s.tr("Back to commit files"), "", kubai.ChevronLeft(), false, false)
-		backBtn.OnClick(func() {
-			gl.clearDiff()
-		})
-		fileIconView(c.Key("gl-diff-ic-"+gl.diffFilePath), gl.diffFilePath, 13)
-		ui.Text(c, gl.diffFilePath).Font(p.CodeFont).FontSize(11.5).FontWeight(560).TextColor(p.Text).
-			SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-		modeIcon := kubai.Columns2()
-		modeTip := s.tr("Split diff")
-		if s.prefs.DiffSplit {
-			modeIcon = kubai.AlignLeft()
-			modeTip = s.tr("Unified diff")
-		}
-		toolbarIconBtn(c, p, "gitlog-diff-mode", modeTip, "", modeIcon, s.prefs.DiffSplit, false).OnClick(func() {
-			s.prefs.DiffSplit = !s.prefs.DiffSplit
-		})
-	})
-
-	if gl.diffLoading {
-		ui.Column(c.Key("gitlog-diff-loading")).Grow(1).FillWidth().Center().Gap(8).Padding(16).Children(func() {
-			paintSpinningIcon(c, "gitlog-diff-spin", kubai.LoaderCircle(), 15, 15, p.Primary, time.Second, reduceMotion)
-			ui.Text(c, s.tr("Loading file diff…")).FontSize(11.5).TextColor(p.TextSubtle)
-		})
-		return
-	}
-	if gl.diffErr != "" {
-		ui.Column(c.Key("gitlog-diff-err")).Grow(1).FillWidth().Center().Gap(8).Padding(16).Children(func() {
-			ui.Icon(c, kubai.FileDiff()).FontSize(18).TextColor(p.Danger)
-			ui.Text(c, gl.diffErr).FontSize(11.5).TextColor(p.Danger).TextAlign(ui.Center)
-		})
-		return
-	}
-	if gl.diffBinary {
-		ui.Column(c.Key("gitlog-diff-bin")).Grow(1).FillWidth().Center().Gap(6).Padding(16).Children(func() {
-			ui.Icon(c, kubai.FileDiff()).FontSize(18).TextColor(p.TextSubtle)
-			ui.Text(c, s.tr("Binary file changed.")).FontSize(12).TextColor(p.TextMuted)
-		})
-		return
-	}
-	if gl.diffState != nil {
-		if s.prefs.DiffSplit {
-			gl.diffState.Layout = editor.DiffSplit
-		} else {
-			gl.diffState.Layout = editor.DiffUnified
-		}
-		gl.diffState.Font.Family = p.CodeFont
-		gl.diffState.Theme = p.editorTheme(c.Theme())
-		editor.DiffView(c.Key("gl-diff-view-"+gl.selectedHash+"-"+gl.diffFilePath), gl.diffState).
-			Grow(1).FillWidth().MinHeight(0)
-	}
+	return style.Transparent, sideWash, hdrBase, true
 }
 
 func formatGitLogTime(unixSec int64, now time.Time, zh bool) string {
@@ -2162,4 +690,1364 @@ func formatGitLogTime(unixSec int64, now time.Time, zh bool) string {
 	default:
 		return ts.Format("2006-01")
 	}
+}
+
+func gitLogValue[T comparable](pv *panelView, read func(*gitLogPanelState) T) func() T {
+	return ui.NewMemo(func() T {
+		_ = pv.rxInit().gitLogRev.Get()
+		return read(&pv.gitLog)
+	}).Get
+}
+
+type gitLogPaneSizes struct {
+	left, center, right float32
+}
+
+func gitLogLayout(width float32, compact, branches, details, showingDiff bool) gitLogPaneSizes {
+	var size gitLogPaneSizes
+	if !compact && branches && width >= 680 {
+		size.left = 166
+	}
+	if !compact && details && width >= 540 {
+		if showingDiff {
+			size.right = clampF32(width*0.45, 310, 500)
+		} else {
+			size.right = clampF32(width*0.33, 276, 368)
+		}
+		if width-size.left-size.right < 300 {
+			if size.left != 0 && width-size.right >= 300 {
+				size.left = 0
+			} else {
+				size.right = max(float32(236), width-size.left-300)
+			}
+		}
+	}
+	size.center = max(float32(240), width-size.left-size.right)
+	return size
+}
+
+func (s *desktop) gitLogBottomDrawer(compact bool) {
+	ui.For(func() []workspaceThreadContext {
+		t, found := s.currentReactive()
+		if !found || t.ID == "" {
+			return nil
+		}
+		return []workspaceThreadContext{workspaceThreadContextOf(t)}
+	}, func(target workspaceThreadContext) string { return target.id }, func(_ workspaceThreadContext) {
+		t := ui.Untrack(func() domain.Thread {
+			thread, _ := s.currentReactive()
+			return thread
+		})
+		s.gitLogDrawer(t, compact)
+	})
+}
+
+func (s *desktop) gitLogDrawer(t domain.Thread, compact bool) {
+	c := ui.Current()
+	pv := s.panel(t.ID)
+	gl, rx := &pv.gitLog, s.rxInit()
+	ui.Watch(rx.connected.Get, func(_, _ bool) {
+		s.ensureGitLogLoaded(t, false)
+		if len(gl.commits) > 0 && len(gl.commitRows.Peek()) == 0 {
+			gl.rebuildGraph()
+			pv.bumpGitLog()
+		}
+	})
+	target := func() (string, string, string) {
+		threadID, projectID, key, _ := s.topbarGitTarget(t, true, s.projectForReactive(t.ProjectID))
+		return threadID, projectID, key
+	}
+	repo := gitLogValue(pv, func(gl *gitLogPanelState) bool { return !gl.loaded || gl.isGit })
+	currentBranch := gitLogValue(pv, func(gl *gitLogPanelState) string {
+		if branch := strings.TrimSpace(gl.currentBranch); branch != "" {
+			return branch
+		}
+		return strings.TrimSpace(displayThreadBranch(t, s.projectForReactive(t.ProjectID)))
+	})
+	branches := ui.NewMemoFunc(func() []workspace.GitBranchInfo {
+		_ = pv.rxInit().gitLogRev.Get()
+		if len(gl.branches) != 0 {
+			return gl.branches
+		}
+		_ = rx.topBranchRev.Get()
+		_, _, key := target()
+		if s.topBranch.targetKey == key {
+			return s.topBranch.branches
+		}
+		return nil
+	}, slices.Equal)
+
+	container := ui.Column().Key("bottom-gitlog-"+t.ID).Style(style.Width(style.Fill), style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip),
+		style.Background(s.palColor(func(p palette) style.Color {
+			root, _, _, _ := gitLogGlassSurfaceColors(p, c.Preferences().ReduceTransparency)
+			return root
+		})))
+	if !compact {
+		container.Style(style.Height(style.Fill))
+	}
+	containerSize := container.Size()
+	width := func() float32 {
+		if measured := containerSize.Get().Width; measured > 1 {
+			return measured
+		}
+		if s.bottomDrawerAvailW > 1 {
+			return s.bottomDrawerAvailW
+		}
+		return max(float32(420), c.Size().Get().Width-280)
+	}
+	layout := ui.NewMemo(gitLogValue(pv, func(gl *gitLogPanelState) gitLogPaneSizes {
+		return gitLogLayout(width(), compact, gl.showBranches, gl.showDetails && gl.selectedHash != "", gl.diffFilePath != "")
+	}))
+	container.Children(func() {
+		sidebarEtchedDivider(s.pal, "gitlog-top-etched-"+t.ID)
+		s.renderGitLogToolbar(t, pv, currentBranch, width, compact)
+		ui.Show(repo, func() {
+			ui.Row().Key("gitlog-body-"+t.ID).Style(style.Grow(1), style.Width(style.Fill), style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip)).Children(func() {
+				ui.Show(func() bool { return layout.Get().left != 0 }, func() {
+					s.renderGitLogBranchesPane(t, pv, branches.Get, currentBranch, target, func() float32 { return layout.Get().left })
+				})
+				s.renderGitLogGraphTable(t, pv, func() float32 { return layout.Get().center }, compact)
+				ui.Show(func() bool { return layout.Get().right != 0 }, func() {
+					s.renderGitLogDetailsPane(t, pv, target, func() float32 { return layout.Get().right })
+				})
+			})
+		}, func() {
+			ui.Column().Key("gitlog-not-git").Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(120), style.Align(style.Center),
+				style.Justify(style.Center), style.Gap(8), style.Padding(16)).Children(func() {
+				ui.Icon(kubai.FolderGit2()).Style(style.FontSize(22), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+				ui.Text(s.trSig("Not a Git repository")).Style(style.FontSize(13), style.FontWeight(580), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+				ui.Text(s.trSig("Initialize or open a Git repository to browse branch commit history.")).
+					Style(style.FontSize(11.5), style.TextAlign(style.Center), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+			})
+		})
+	})
+}
+
+func (s *desktop) gitLogSideWash() style.Attr {
+	c := ui.Current()
+	return style.Background(s.palColor(func(p palette) style.Color {
+		_, wash, _, _ := gitLogGlassSurfaceColors(p, c.Preferences().ReduceTransparency)
+		return wash
+	}))
+}
+
+func (s *desktop) renderGitLogToolbar(t domain.Thread, pv *panelView, branch func() string, width func() float32, compact bool) {
+	c := ui.Current()
+	gl := &pv.gitLog
+	tb := ui.Row().Key("gitlog-toolbar-"+t.ID).Style(style.Width(style.Fill), style.MinWidth(0), style.Height(38), style.Padding(0, 12), style.Gap(6),
+		style.Align(style.Center), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0),
+		style.BorderColor(s.palColor(sidebarSectionDividerColor)), s.palStyle(func(p palette) style.Attr {
+			_, _, _, glass := gitLogGlassSurfaceColors(p, c.Preferences().ReduceTransparency)
+			if glass {
+				return style.Background(style.Transparent)
+			}
+			return style.Background(p.Toolbar)
+		})).MaterialFunc(func() ui.Material {
+		p := s.pal()
+		_, _, header, glass := gitLogGlassSurfaceColors(p, c.Preferences().ReduceTransparency)
+		if !glass {
+			return nil
+		}
+		mat := translucentGlassMaterial(p, header, 0.22, 0.22)
+		mat.SheenTop, mat.SpecEdge = style.Transparent, style.Transparent
+		return mat
+	})
+	tb.Children(func() {
+		if !compact {
+			toolbarIconBtn(s.pal, "gitlog-toggle-branches", s.trSig("Branches panel"), "", kubai.PanelLeft(),
+				gitLogValue(pv, func(gl *gitLogPanelState) bool { return gl.showBranches }), false).OnClick(func() {
+				gl.showBranches = !gl.showBranches
+				pv.bumpGitLog()
+			})
+		}
+		s.gitLogScope(t, pv, branch, compact)
+		s.gitLogSearch(t, pv, func() bool { return compact || width() < 780 })
+		if !compact {
+			toolbarIconBtn(s.pal, "gitlog-first-parent", s.trSig("First-parent commits only"), "", kubai.ListFilter(),
+				gitLogValue(pv, func(gl *gitLogPanelState) bool { return gl.firstParent }), false).OnClick(func() {
+				gl.firstParent = !gl.firstParent
+				pv.bumpGitLog()
+				s.loadGitLog(t, false)
+			})
+		}
+		ui.Spacer()
+		if !compact {
+			isGit := gitLogValue(pv, func(gl *gitLogPanelState) bool { return gl.isGit })
+			ui.Show(func() bool { return isGit() && width() >= 620 }, func() { s.gitLogSyncButtons(t, pv) })
+			count := gitLogValue(pv, func(gl *gitLogPanelState) int { return len(gl.commits) })
+			ui.Show(func() bool { return count() > 0 && width() >= 820 }, func() {
+				ui.Text(gitLogValue(pv, func(gl *gitLogPanelState) string {
+					num := fmt.Sprint(len(gl.commits))
+					if gl.hasMore {
+						num += "+"
+					}
+					return fmt.Sprintf(s.trSig("%s commits")(), num)
+				})).Style(style.FontSize(11), style.FontFeatures("tnum"), style.SingleLine(true), style.NoShrink(true),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+			})
+		}
+		s.ghGhostIconBtn("gitlog-refresh", s.trSig("Refresh Git log"), kubai.RefreshCw(), func() bool { return false },
+			gitLogValue(pv, func(gl *gitLogPanelState) bool { return gl.loading })).OnClick(func() {
+			gl.invalidateCaches()
+			gl.branchesLoaded = false
+			pv.bumpGitLog()
+			s.loadGitLog(t, false)
+		})
+		if !compact {
+			toolbarIconBtn(s.pal, "gitlog-toggle-details", s.trSig("Commit details"), "", kubai.PanelRight(),
+				gitLogValue(pv, func(gl *gitLogPanelState) bool { return gl.showDetails }), false).OnClick(func() {
+				gl.showDetails = !gl.showDetails
+				pv.bumpGitLog()
+			})
+			close := toolbarIconBtn(s.pal, "toggle-checks", s.trSig("Hide"), "mod+j", kubai.X(), false, false)
+			close.OnClick(func() {
+				s.markBottomDrawerClosedByKeyboard(close.FocusVisible())
+				s.setShowChecks(false)
+			})
+		}
+	})
+}
+
+func (s *desktop) setGitLogFilter(t domain.Thread, pv *panelView, filter string) {
+	if filter == pv.gitLog.branchFilter {
+		return
+	}
+	pv.gitLog.branchFilter = filter
+	pv.bumpGitLog()
+	s.loadGitLog(t, false)
+}
+
+func (s *desktop) gitLogScope(t domain.Thread, pv *panelView, branch func() string, compact bool) {
+	filter := gitLogValue(pv, func(gl *gitLogPanelState) string { return gl.branchFilter })
+	custom := func() bool { f := filter(); return f != "" && f != "--all" && f != "HEAD" }
+	ui.Show(custom, func() {
+		ui.Row().Key("gitlog-branch-chip").Style(style.Height(26), style.Padding(0, 6, 0, 8), style.Gap(5), style.Radius(radiusControl), style.Align(style.Center),
+			style.NoShrink(true), style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+				return style.Of(style.Background(p.Primary.Alpha(0.12)), style.BorderColor(p.Primary.Alpha(0.32)), style.TextColor(p.Primary), style.Font(p.CodeFont))
+			})).Children(func() {
+			ui.Icon(kubai.GitBranch()).Style(style.FontSize(11), style.NoShrink(true))
+			ui.Text(filter).Style(style.FontSize(11.5), style.FontWeight(580), style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(144))
+			clear := ui.ButtonBase().Key("gitlog-branch-chip-clr").Label(s.trSig("Show all branches")).Style(style.Width(17), style.Height(17), style.Radius(8.5),
+				style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), s.palStyle(func(p palette) style.Attr {
+					return style.Hover(style.Background(p.Primary.Alpha(0.18)))
+				}))
+			s.consumeBottomDrawerFocusInside(clear)
+			clear.Children(func() { ui.Icon(kubai.X()).Style(style.FontSize(10)) }).OnClick(func() { s.setGitLogFilter(t, pv, "") })
+		})
+	}, func() {
+		track := ui.Row().Key("gitlog-scope-track").Style(style.Height(28), style.Padding(2), style.Gap(2), style.Radius(radiusPill), style.Align(style.Center),
+			style.NoShrink(true), style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+				bg, border := glassChoiceTrackColors(p)
+				return style.Of(style.Background(bg), style.BorderColor(border))
+			}))
+		glide := ui.NewSignal(false)
+		active := func() string {
+			if filter() == "HEAD" {
+				return "head"
+			}
+			return "all"
+		}
+		var items []elasticPillItem
+		paint := func(pt *ui.Painter, r ui.Rect, alpha float32) {
+			paintLiquidActivePill(pt, r, r.H/2, s.palPeek(), alpha)
+		}
+		track.Children(func() {
+			for _, key := range []string{"all", "head"} {
+				label := s.trSig("All branches")
+				if key == "head" {
+					label = s.trSig("Current branch")
+				}
+				selected := func() bool { return active() == key }
+				btn := ui.ButtonBase().Key("gitlog-scope-"+key).Label(label).AccessSelected(selected).Style(style.Height(24), style.Padding(0, 8.5),
+					style.Gap(4), style.Radius(12), style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+					s.palStyle(func(p palette) style.Attr {
+						return style.Of(p.TransitionAttr, style.Hover(style.Background(settingsGlassHoverBg(p))))
+					}))
+				if ui.Untrack(selected) {
+					s.consumeBottomDrawerFocusInside(btn)
+				}
+				items = append(items, elasticPillItem{Key: key, El: btn})
+				paintElasticPillFallbackReactive(btn, selected, glide.Get, 0, paint)
+				btn.Children(func() {
+					fg := s.palColor(func(p palette) style.Color {
+						if selected() {
+							return p.Text
+						}
+						return p.TextMuted
+					})
+					if key == "head" {
+						ui.Icon(kubai.GitBranch()).Style(style.FontSize(11), style.TextColor(fg), style.NoShrink(true))
+					}
+					ui.Text(func() string {
+						if key == "head" && !compact && branch() != "" {
+							return branch()
+						}
+						return label()
+					}).Style(style.FontSize(11.5), style.FontWeight(560), style.TextColor(fg), style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(108))
+				}).OnClick(func() {
+					if key == "head" {
+						s.setGitLogFilter(t, pv, "HEAD")
+					} else {
+						s.setGitLogFilter(t, pv, "")
+					}
+				})
+			}
+		})
+		attachElasticPillReactive(track, "gitlog-scope-"+t.ID, active, items, func() elasticPillOpts {
+			return elasticPillOpts{Axis: elasticPillHorizontal, MaxCrossSqueeze: 0.14, ReduceMotion: s.reduceMotion(), Instant: s.themeWaveActive()}
+		}, glide, paint)
+	})
+}
+
+func (s *desktop) gitLogSearch(t domain.Thread, pv *panelView, narrow func() bool) {
+	gl := &pv.gitLog
+	search, onChange := panelDraft(pv.rxInit().gitLogRev, &gl.search, pv.bumpGitLog)
+	reload := func() { s.loadGitLog(t, false) }
+	clear := func() {
+		search.Set("")
+		onChange()
+		reload()
+	}
+	box := ui.Row().Key("gitlog-search-box").Style(style.Width(func() float32 {
+		if narrow() {
+			return 142
+		}
+		return 196
+	}), style.Height(28), style.Padding(0, 8), style.Gap(5), style.Align(style.Center), style.Shrink(1), style.MinWidth(104))
+	styleGlassField(box, s.pal, nil).Children(func() {
+		ui.Icon(kubai.Search()).Style(style.FontSize(12), style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+		in := glassTextInput(s.pal, search)
+		in.FocusRing(false)
+		in.Placeholder(s.trSig("Filter commits, author, hash…")).OnChange(func() {
+			onChange()
+			s.scheduleGitLogSearch(t)
+		}).OnTextKey(func(key ui.TextKey) bool {
+			switch key.Key {
+			case ui.KeyEnter:
+				reload()
+				return true
+			case ui.KeyEscape:
+				if search.Peek() != "" {
+					clear()
+					return true
+				}
+			}
+			return false
+		}).Label(s.trSig("Filter commits")).Style(style.Grow(1), style.MinWidth(0), style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
+		ui.Show(func() bool { return search.Get() != "" }, func() {
+			btn := ui.ButtonBase().Key("gitlog-search-clr").Label(s.trSig("Clear search")).Style(style.Width(16), style.Height(16), style.Radius(8),
+				style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+				s.palStyle(func(p palette) style.Attr { return style.Hover(style.Background(p.SurfaceHover)) }))
+			btn.Children(func() {
+				ui.Icon(kubai.X()).Style(style.FontSize(10), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+			}).OnClick(clear)
+		})
+	})
+}
+
+func (s *desktop) gitLogSyncButtons(t domain.Thread, pv *panelView) {
+	busyAction := gitLogValue(pv, func(gl *gitLogPanelState) string { return gl.actionBusy })
+	for _, option := range []struct {
+		key, tip, action, prefix string
+		icon                     *ui.SVG
+		count                    func(*gitLogPanelState) int
+	}{
+		{"gitlog-fetch", "Fetch remotes", "fetch", "", kubai.RotateCw(), func(*gitLogPanelState) int { return 0 }},
+		{"gitlog-pull", "Pull from upstream", "pull", "↓", kubai.Download(), func(gl *gitLogPanelState) int { return gl.behind }},
+		{"gitlog-push", "Push to remote", "push", "↑", kubai.Upload(), func(gl *gitLogPanelState) int { return gl.ahead }},
+	} {
+		count := gitLogValue(pv, option.count)
+		busy := func() bool { return busyAction() == option.action }
+		tip := s.trSig(option.tip)
+		btn := ui.ButtonBase().Key(option.key).Label(tip).Disabled(func() bool { return busyAction() != "" }).
+			Style(style.Height(26), style.Padding(0, 7), style.Gap(4), style.Radius(radiusControl), style.Align(style.Center),
+				style.NoShrink(true), style.Cursor(style.CursorPointer), style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+					bg, border, fg := style.Transparent, style.Transparent, p.TextMuted
+					if count() > 0 {
+						bg, border, fg = p.Primary.Alpha(0.12), p.Primary.Alpha(0.30), p.Primary
+					}
+					return style.Of(style.Background(bg), style.BorderColor(border), style.TextColor(fg), p.TransitionAttr,
+						style.Hover(style.Background(p.SurfaceHover)), style.Disabled(style.Cursor(style.CursorNotAllowed)))
+				}))
+		btn.Children(func() {
+			ui.Show(busy, func() {
+				paintSpinningIcon(option.key+"-spin", kubai.LoaderCircle(), 12.5, 12.5, s.palColor(func(p palette) style.Color { return p.Primary }), time.Second, s.reduceMotion)
+			}, func() { ui.Icon(option.icon).Style(style.FontSize(12.5), style.NoShrink(true)) })
+			ui.Show(func() bool { return count() > 0 }, func() {
+				ui.Text(func() string { return fmt.Sprintf("%s%d", option.prefix, count()) }).Style(style.FontSize(11), style.FontWeight(600), style.FontFeatures("tnum"), style.SingleLine(true))
+			})
+		}).OnClick(func() { s.runGitLogAction(t, app.GitActionParams{Action: option.action}, "") })
+		overlay.Tooltip(btn, tip, overlay.TooltipProps{})
+	}
+	ui.Box().Style(style.Width(1), style.Height(14), style.Background(s.palColor(sidebarSectionDividerColor)), style.NoShrink(true))
+}
+
+func (s *desktop) renderGitLogBranchesPane(t domain.Thread, pv *panelView, branches func() []workspace.GitBranchInfo, currentBranch func() string,
+	target func() (string, string, string), width func() float32,
+) {
+	gl := &pv.gitLog
+	filter := gitLogValue(pv, func(gl *gitLogPanelState) string { return gl.branchFilter })
+	prompt := gitLogValue(pv, func(gl *gitLogPanelState) gitLogBranchPromptMode { return gl.branchPromptMode })
+	ui.Column().Key("gitlog-branches-pane-"+t.ID).Style(style.Width(width), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0),
+		style.NoShrink(true), style.Overflow(style.Clip), s.gitLogSideWash(), style.BorderWidth(0, 1, 0, 0),
+		style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle }))).Children(func() {
+		ui.DynamicOn(prompt, func(mode gitLogBranchPromptMode) {
+			if mode != gitLogBranchPromptNone {
+				s.gitLogBranchPrompt(t, pv, target, mode)
+			}
+		})
+		ui.ScrollView().Key("gitlog-branches-scroll-"+t.ID).TrackScroll(gl.branchScroll).Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0),
+			style.Padding(6, scrollbarCompactGutter, 8, 6)).ScrollbarInsets(style.Pad(2, 0, 2, 0)).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.MinWidth(0), style.Gap(1)).Children(func() {
+				s.gitLogBranchFilterRow("gl-br-all", s.trSig("All"), func() string { return "" }, kubai.Layers(), func() bool {
+					f := filter()
+					return f == "" || f == "--all"
+				}, func() { s.setGitLogFilter(t, pv, "") })
+				s.gitLogBranchFilterRow("gl-br-head", func() string { return "HEAD" }, currentBranch, kubai.GitBranch(), func() bool {
+					return filter() == "HEAD"
+				}, func() { s.setGitLogFilter(t, pv, "HEAD") })
+				for _, remote := range []bool{false, true} {
+					rows := func() []workspace.GitBranchInfo {
+						var result []workspace.GitBranchInfo
+						for _, b := range branches() {
+							if b.Remote == remote {
+								result = append(result, b)
+							}
+						}
+						if !remote && len(result) == 0 && currentBranch() != "" {
+							result = append(result, workspace.GitBranchInfo{Name: currentBranch(), Current: true})
+						}
+						return result
+					}
+					ui.Show(func() bool { return len(rows()) > 0 }, func() {
+						collapsed, key, label := &gl.localCollapsed, "gl-br-grp-local", "Local branches"
+						if remote {
+							collapsed, key, label = &gl.remoteCollapsed, "gl-br-grp-remote", "Remote branches"
+						}
+						expanded := gitLogValue(pv, func(*gitLogPanelState) bool { return !*collapsed })
+						s.gitLogBranchGroupHeader(pv, key, label, expanded, func() int { return len(rows()) }, collapsed, !remote)
+						s.animatedDisclosure(key+"-disclosure", expanded, s.reduceMotion, func() {
+							ui.For(rows, func(b workspace.GitBranchInfo) string { return b.Name }, func(b workspace.GitBranchInfo) {
+								s.gitLogBranchRow(t, pv, b, currentBranch, filter, target)
+							})
+						})
+					})
+				}
+			})
+		})
+	})
+}
+
+func (s *desktop) gitLogBranchFilterRow(key string, label, sub func() string, icon *ui.SVG, selected func() bool, click func()) {
+	row := ui.ButtonBase().Key(key).Label(label).AccessSelected(selected).Style(style.Width(style.Fill), style.Height(26), style.Padding(0, 7),
+		style.Gap(6), style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer),
+		s.palStyle(func(p palette) style.Attr {
+			base := style.Transparent
+			if selected() {
+				base = p.SidebarRowSelected
+			}
+			return style.Of(style.Background(base), p.TransitionAttr, style.Hover(style.Background(p.SurfaceHover)))
+		}))
+	row.Children(func() {
+		ui.Icon(icon).Style(style.FontSize(11.5), style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color {
+			if selected() || key == "gl-br-head" {
+				return p.Primary
+			}
+			return p.TextSubtle
+		})))
+		ui.Text(label).Style(style.FontSize(11.5), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+			s.palStyle(func(p palette) style.Attr {
+				if selected() || key == "gl-br-head" {
+					return style.Of(style.FontWeight(600), style.TextColor(p.Text))
+				}
+				return style.Of(style.FontWeight(480), style.TextColor(p.TextMuted))
+			}))
+		ui.Show(func() bool { return sub() != "" }, func() {
+			ui.Text(sub).Style(style.FontSize(10), style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(54), style.NoShrink(true), s.workspaceCodeStyle())
+		})
+	}).OnClick(click)
+}
+
+func (s *desktop) gitLogBranchGroupHeader(pv *panelView, key, label string, expanded func() bool, count func() int, collapsed *bool, allowCreate bool) {
+	ui.Row().Key(key+"-row").Style(style.Width(style.Fill), style.Height(24), style.Margin(6, 0, 1, 0), style.Gap(2), style.Align(style.Center)).Children(func() {
+		fg := s.palColor(func(p palette) style.Color { return p.TextSubtle })
+		hdr := ui.ButtonBase().Key(key).Label(s.trSig(label)).Expanded(expanded).Style(style.Grow(1), style.MinWidth(0), style.Height(style.Fill),
+			style.Padding(0, 5), style.Gap(4), style.Radius(radiusBadge), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer),
+			s.palStyle(func(p palette) style.Attr { return style.Hover(style.Background(p.SurfaceHover.Alpha(0.6))) }))
+		hdr.Children(func() {
+			ui.Icon(func() *ui.SVG {
+				if expanded() {
+					return kubai.ChevronDown()
+				}
+				return kubai.ChevronRight()
+			}).Style(style.FontSize(11), style.TextColor(fg), style.NoShrink(true))
+			ui.Text(s.trSig(label)).Style(style.FontSize(10.5), style.FontWeight(640), style.TextColor(fg), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
+			ui.Text(func() string { return fmt.Sprintf("%d", count()) }).Style(style.FontSize(10), style.FontFeatures("tnum"), style.TextColor(fg), style.SingleLine(true))
+		}).OnClick(func() {
+			*collapsed = !*collapsed
+			pv.bumpGitLog()
+		})
+		if allowCreate {
+			btn := toolbarIconBtn(s.pal, key+"-plus", s.trSig("New branch"), "", kubai.Plus(), false, false)
+			btn.Style(style.Width(20), style.Height(20)).OnClick(func() { s.openGitLogBranchPrompt(pv, gitLogBranchPromptCreate, "", "") })
+		}
+	})
+}
+
+func (s *desktop) openGitLogBranchPrompt(pv *panelView, mode gitLogBranchPromptMode, src, draft string) {
+	gl := &pv.gitLog
+	gl.branchPromptMode, gl.branchPromptSource, gl.branchPromptDraft, gl.branchPromptFocus = mode, src, draft, true
+	pv.bumpGitLog()
+}
+
+func (s *desktop) gitLogBranchPrompt(t domain.Thread, pv *panelView, target func() (string, string, string), mode gitLogBranchPromptMode) {
+	gl := &pv.gitLog
+	input, onChange := panelDraft(pv.rxInit().gitLogRev, &gl.branchPromptDraft, pv.bumpGitLog)
+	title := gitLogValue(pv, func(gl *gitLogPanelState) string {
+		if mode == gitLogBranchPromptRename {
+			return s.trSig("Rename branch")()
+		}
+		if gl.branchPromptSource != "" {
+			return fmt.Sprintf(s.trSig("Branch from %s")(), gl.branchPromptSource)
+		}
+		return s.trSig("New branch")()
+	})
+	close := func() {
+		gl.branchPromptMode, gl.branchPromptDraft, gl.branchPromptFocus = gitLogBranchPromptNone, "", false
+		pv.bumpGitLog()
+	}
+	submit := func() {
+		name := strings.TrimSpace(input.Peek())
+		if name == "" {
+			return
+		}
+		source := gl.branchPromptSource
+		close()
+		if mode == gitLogBranchPromptRename {
+			s.runGitLogAction(t, app.GitActionParams{Action: "rename_branch", Target: source, NewName: name}, fmt.Sprintf(s.tr("Renamed branch to %s"), name))
+		} else {
+			threadID, projectID, key := target()
+			s.checkoutBranchAt(threadID, projectID, key, name, source, true, false)
+		}
+	}
+	ui.Column().Key("gl-br-prompt").Style(style.Width(style.Fill), style.Padding(8, 8, 6, 8), style.Gap(5), style.NoShrink(true),
+		style.BorderWidth(0, 0, 1, 0), style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle }))).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(4)).Children(func() {
+			ui.Text(title).Style(style.FontSize(10.5), style.FontWeight(620), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Primary })))
+			toolbarIconBtn(s.pal, "gl-br-prompt-x", s.trSig("Cancel"), "", kubai.X(), false, false).Style(style.Width(18), style.Height(18)).OnClick(close)
+		})
+		box := ui.Row().Style(style.Width(style.Fill), style.Height(26), style.Padding(0, 6), style.Gap(4), style.Align(style.Center))
+		styleGlassField(box, s.pal, nil).Children(func() {
+			in := glassTextInput(s.pal, input)
+			in.FocusRing(false)
+			in.Placeholder(s.trSig("New branch name…")).OnChange(onChange).OnTextKey(gitLogFormKeys(submit, close)).Label(title).
+				Style(style.Grow(1), style.MinWidth(0), style.FontSize(11), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
+			ui.Watch(gitLogValue(pv, func(gl *gitLogPanelState) bool { return gl.branchPromptFocus }), func(focus, _ bool) {
+				if focus {
+					gl.branchPromptFocus = false
+					in.Focus()
+					pv.bumpGitLog()
+				}
+			})
+			toolbarIconBtn(s.pal, "gl-br-prompt-ok", s.trSig("Confirm"), "", kubai.Check(), true,
+				func() bool { return strings.TrimSpace(input.Get()) == "" }).Style(style.Width(20), style.Height(20)).OnClick(submit)
+		})
+	})
+}
+
+func gitLogFormKeys(submit, close func()) func(ui.TextKey) bool {
+	return func(key ui.TextKey) bool {
+		switch key.Key {
+		case ui.KeyEnter:
+			submit()
+			return true
+		case ui.KeyEscape:
+			close()
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+func (s *desktop) gitLogBranchRow(t domain.Thread, pv *panelView, br workspace.GitBranchInfo, currentBranch, filter func() string, target func() (string, string, string)) {
+	gl := &pv.gitLog
+	selected := func() bool { return filter() == br.Name }
+	current := func() bool { return br.Current || !br.Remote && currentBranch() == br.Name }
+	open := ui.NewSignal(false)
+	menuTarget := gitLogValue(pv, func(gl *gitLogPanelState) string { return gl.branchMenuTarget })
+	ui.Watch(menuTarget, func(target, _ string) {
+		if target != br.Name && open.Peek() {
+			open.Set(false)
+		}
+	})
+	ui.Watch(open.Get, func(value, _ bool) {
+		if value {
+			gl.branchMenuTarget = br.Name
+		} else if gl.branchMenuTarget == br.Name {
+			gl.branchMenuTarget = ""
+		} else {
+			return
+		}
+		pv.bumpGitLog()
+	})
+	wrap := ui.Row().Key("gl-br-item-"+br.Name).Style(style.Width(style.Fill), style.Height(26), style.Padding(0, 3, 0, 6), style.Gap(3),
+		style.Radius(radiusControl), style.Align(style.Center), s.palStyle(func(p palette) style.Attr {
+			base := style.Transparent
+			if selected() || open.Get() {
+				base = p.SidebarRowSelected
+			}
+			return style.Of(style.Background(base), p.TransitionAttr, style.Hover(style.Background(p.SurfaceHover)))
+		}))
+	hover := workspaceHover(wrap)
+	wrap.Children(func() {
+		ui.ButtonBase().Key("gl-br-sel-"+br.Name).Label(br.Name).AccessSelected(selected).
+			Style(style.Grow(1), style.MinWidth(0), style.Height(style.Fill), style.Gap(5), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer)).
+			Children(func() {
+				ui.Show(current, func() {
+					ui.Box().Style(style.Width(5.5), style.Height(5.5), style.Radius(3), style.NoShrink(true), style.Background(s.palColor(func(p palette) style.Color { return p.Primary })))
+				}, func() {
+					ui.Icon(kubai.GitBranch()).Style(style.FontSize(11), style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+				})
+				ui.Text(br.Name).Style(style.FontSize(11), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+					s.palStyle(func(p palette) style.Attr {
+						if selected() || current() {
+							return style.Of(style.Font(p.CodeFont), style.FontWeight(600), style.TextColor(p.Text))
+						}
+						return style.Of(style.Font(p.CodeFont), style.FontWeight(480), style.TextColor(p.TextMuted))
+					}))
+			}).OnClick(func() {
+			next := br.Name
+			if gl.branchFilter == next {
+				next = ""
+			}
+			s.setGitLogFilter(t, pv, next)
+		})
+		ui.Show(func() bool { return hover.Get() || wrap.FocusWithin() || selected() || open.Get() }, func() {
+			btn := ui.ButtonBase().Key("gl-br-more-"+br.Name).Label(func() string { return s.trSig("Branch actions")() + ": " + br.Name }).
+				Style(style.Width(20), style.Height(20), style.Radius(radiusBadge), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+					style.Cursor(style.CursorPointer), s.palStyle(func(p palette) style.Attr {
+						if open.Get() {
+							return style.Background(p.SurfaceRaised)
+						}
+						return style.Hover(style.Background(p.SurfaceRaised))
+					}))
+			btn.Children(func() {
+				ui.Icon(kubai.Ellipsis()).Style(style.FontSize(12), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+			})
+			liquidPopover("gl-br-pop-"+br.Name, btn, open, overlay.Right, s.pal, s.stageAnimActive, func() {
+				s.gitLogBranchMenu(t, pv, br, current, target, open)
+			})
+		})
+	})
+}
+
+func (s *desktop) gitLogBranchMenu(t domain.Thread, pv *panelView, br workspace.GitBranchInfo, current func() bool,
+	target func() (string, string, string), open *ui.Signal[bool],
+) {
+	inOtherWorktree := !br.Remote && br.Worktree != ""
+	ui.Column().Style(style.Width(204), style.Gap(2)).Children(func() {
+		ui.Text(br.Name).Style(style.FontSize(11), style.FontWeight(600), style.Padding(2, 8, 4, 8), style.SingleLine(true), style.Ellipsis("…"), s.workspaceCodeStyle())
+		row := func(key, label string, icon *ui.SVG, danger, disabled bool, fn func()) {
+			s.gitLogMenuRow(key, label, icon, danger, disabled, func() { open.Set(false); fn() })
+		}
+		ui.Show(func() bool { return !current() }, func() {
+			label := "Checkout branch"
+			if br.Remote {
+				label = "Checkout & track"
+			}
+			row("gl-bm-co", label, kubai.CornerDownRight(), false, inOtherWorktree, func() {
+				threadID, projectID, key := target()
+				s.checkoutTopbarBranch(threadID, projectID, key, br.Name, false, br.Remote)
+			})
+		})
+		row("gl-bm-new", "New branch from here", kubai.GitBranch(), false, false,
+			func() { s.openGitLogBranchPrompt(pv, gitLogBranchPromptCreate, br.Name, "") })
+		ui.Show(func() bool { return !current() }, func() {
+			row("gl-bm-merge", "Merge into current", kubai.GitPullRequest(), false, false, func() {
+				s.runGitLogAction(t, app.GitActionParams{Action: "merge", Target: br.Name}, fmt.Sprintf(s.tr("Merged %s"), br.Name))
+			})
+			row("gl-bm-rebase", "Rebase current onto this", kubai.GitCompare(), false, false, func() {
+				s.runGitLogAction(t, app.GitActionParams{Action: "rebase", Target: br.Name}, fmt.Sprintf(s.tr("Rebased onto %s"), br.Name))
+			})
+		})
+		if !br.Remote {
+			s.workspaceHairline()
+			row("gl-bm-ren", "Rename branch", kubai.Pencil(), false, inOtherWorktree,
+				func() { s.openGitLogBranchPrompt(pv, gitLogBranchPromptRename, br.Name, br.Name) })
+			ui.Show(func() bool { return !current() }, func() {
+				row("gl-bm-del", "Delete branch", kubai.Trash2(), true, inOtherWorktree, func() {
+					s.askWithPath(s.tr("Delete branch"), fmt.Sprintf(s.tr("Delete local branch %s?"), br.Name), br.Name, s.tr("Delete"), func() {
+						s.runGitLogAction(t, app.GitActionParams{Action: "delete_branch", Target: br.Name}, fmt.Sprintf(s.tr("Deleted branch %s"), br.Name))
+					})
+				})
+			})
+		}
+	})
+}
+
+func (s *desktop) gitLogMenuRow(key, label string, icon *ui.SVG, danger, disabled bool, fn func()) {
+	title := s.trSig(label)
+	btn := ui.ButtonBase().Key(key).Label(title).Disabled(disabled).Style(style.Width(style.Fill), style.Height(28), style.Padding(0, 8), style.Gap(7),
+		style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer),
+		s.palStyle(func(p palette) style.Attr {
+			fg, hover := p.Text, p.SurfaceHover
+			if danger {
+				fg, hover = p.Danger, p.DangerSurface
+			}
+			return style.Of(style.TextColor(fg), p.TransitionAttr, style.Hover(style.Background(hover)),
+				style.Disabled(style.Cursor(style.CursorNotAllowed), style.Opacity(0.45)))
+		}))
+	btn.Children(func() {
+		ui.Icon(icon).Style(style.FontSize(12.5), style.NoShrink(true))
+		ui.Text(title).Style(style.FontSize(12), style.FontWeight(500), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0))
+	}).OnClick(fn)
+}
+
+type gitLogTableRow struct {
+	commit workspace.GitCommitInfo
+	graph  gitGraphRow
+	more   bool
+}
+
+func (s *desktop) renderGitLogGraphTable(t domain.Thread, pv *panelView, width func() float32, compact bool) {
+	gl := &pv.gitLog
+	showAuthor := func() bool { return !compact && width() >= 440 }
+	showDate := func() bool { return width() >= 320 }
+	showHash := func() bool { return !compact && width() >= 260 }
+	now := time.Now()
+	hasCommits := gitLogValue(pv, func(gl *gitLogPanelState) bool { return len(gl.commits) != 0 })
+	ui.Column().Key("gitlog-table-col-"+t.ID).Style(style.Grow(1), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip)).Children(func() {
+		ui.Row().Key("gitlog-table-hdr").Style(style.Width(style.Fill), style.MinWidth(0), style.Height(24), style.Padding(0, scrollbarCompactGutter+8, 0, 8),
+			style.Gap(8), style.Align(style.Center), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0), s.palStyle(func(p palette) style.Attr {
+				return style.Of(style.Background(p.Surface.Alpha(0.24)), style.BorderColor(p.BorderSubtle), style.TextColor(p.TextSubtle))
+			})).Children(func() {
+			ui.Text(s.trSig("Commit")).Style(style.FontSize(10.5), style.FontWeight(620), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
+			ui.Show(showAuthor, func() {
+				ui.Text(s.trSig("Author")).Style(style.FontSize(10.5), style.FontWeight(620), style.SingleLine(true), style.Width(82), style.NoShrink(true))
+			})
+			ui.Show(showDate, func() {
+				ui.Text(s.trSig("Date")).Style(style.FontSize(10.5), style.FontWeight(620), style.SingleLine(true), style.Width(56), style.TextAlign(style.End), style.NoShrink(true))
+			})
+			ui.Show(showHash, func() {
+				ui.Text(s.trSig("Hash")).Style(style.FontSize(10.5), style.FontWeight(620), style.SingleLine(true), style.Width(54), style.TextAlign(style.End), style.NoShrink(true))
+			})
+		})
+		err := gitLogValue(pv, func(gl *gitLogPanelState) string { return gl.errMsg })
+		ui.Show(func() bool { return err() != "" }, func() {
+			ui.Row().Key("gitlog-err").Style(style.Width(style.Fill), style.Padding(8, 12), style.Gap(8), style.Align(style.Center), style.BorderWidth(0, 0, 1, 0),
+				s.palStyle(func(p palette) style.Attr {
+					return style.Of(style.Background(p.DangerSurface), style.TextColor(p.Danger), style.BorderColor(p.Danger.Alpha(0.25)))
+				})).Children(func() {
+				ui.Icon(kubai.CircleAlert()).Style(style.FontSize(13), style.NoShrink(true))
+				ui.Text(err).Style(style.FontSize(11.5), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0))
+			})
+		})
+		ui.Show(hasCommits, func() {
+			list := ui.List(gl.commitRows, func(row gitLogTableRow) string { return row.commit.Hash }, func(row gitLogTableRow, _ ui.ListRow) {
+				if row.more {
+					s.gitLogMore(t, pv)
+				} else {
+					s.gitLogCommitRow(t, pv, row, now, width, showAuthor, showDate, showHash)
+				}
+			})
+			list.Key("gitlog-list-"+t.ID).TrackScroll(gl.commitScroll).Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0),
+				style.Padding(2, scrollbarCompactGutter, 4, 0)).ScrollbarInsets(style.Pad(2, 0, 2, 0))
+		}, func() {
+			loading := gitLogValue(pv, func(gl *gitLogPanelState) bool { return gl.loading })
+			ui.Show(loading, func() {
+				s.gitLogLoading("gitlog-loading", "Loading commit history…")
+			}, func() {
+				s.gitLogEmptyHistory(t, pv)
+			})
+		})
+	})
+}
+
+func (s *desktop) gitLogLoading(key, message string) {
+	ui.Column().Key(key).Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(60), style.Align(style.Center), style.Justify(style.Center), style.Gap(8), style.Padding(16)).Children(func() {
+		paintSpinningIcon(key+"-spin", kubai.LoaderCircle(), 15, 15, s.palColor(func(p palette) style.Color { return p.Primary }), time.Second, s.reduceMotion)
+		ui.Text(s.trSig(message)).Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+	})
+}
+
+func (s *desktop) gitLogEmptyHistory(t domain.Thread, pv *panelView) {
+	filtered := gitLogValue(pv, func(gl *gitLogPanelState) bool { return strings.TrimSpace(gl.search) != "" || gl.branchFilter != "" })
+	ui.Column().Key("gitlog-empty").Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(100), style.Align(style.Center), style.Justify(style.Center),
+		style.Gap(8), style.Padding(16)).Children(func() {
+		ui.Icon(kubai.History()).Style(style.FontSize(20), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+		ui.Text(func() string {
+			if filtered() {
+				return s.trSig("No matching commits")()
+			}
+			return s.trSig("No commits yet")()
+		}).Style(style.FontSize(12.5), style.FontWeight(560), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+		ui.Show(filtered, func() {
+			s.ghPillAction("gitlog-clear-filters", s.trSig("Clear filters"), kubai.X(), false, false, func() {
+				gl := &pv.gitLog
+				gl.search, gl.branchFilter, gl.firstParent = "", "", false
+				pv.bumpGitLog()
+				s.loadGitLog(t, false)
+			})
+		})
+	})
+}
+
+func (s *desktop) gitLogMore(t domain.Thread, pv *panelView) {
+	loading := gitLogValue(pv, func(gl *gitLogPanelState) bool { return gl.loadingMore })
+	ui.Row().Key("gitlog-load-more-row").Style(style.Width(style.Fill), style.Height(34), style.Align(style.Center), style.Justify(style.Center), style.Padding(2, 12)).Children(func() {
+		btn := ui.ButtonBase().Key("gitlog-load-more").Label(s.trSig("Load more commits")).Disabled(loading).
+			Style(style.Height(24), style.Padding(0, 12), style.Gap(6), style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Center),
+				style.Cursor(style.CursorPointer), style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+					return style.Of(style.Background(p.Surface), style.BorderColor(p.BorderSubtle), style.TextColor(p.TextMuted), style.Hover(style.Background(p.SurfaceHover)))
+				}))
+		btn.Children(func() {
+			ui.Show(loading, func() {
+				paintSpinningIcon("gitlog-more-spin", kubai.LoaderCircle(), 11.5, 11.5, s.palColor(func(p palette) style.Color { return p.Primary }), time.Second, s.reduceMotion)
+			})
+			ui.Text(s.trSig("Load more commits")).Style(style.FontSize(11.5), style.SingleLine(true))
+		}).OnClick(func() { s.loadGitLog(t, true) })
+	})
+}
+
+func (s *desktop) gitLogCommitRow(t domain.Thread, pv *panelView, entry gitLogTableRow, now time.Time, width func() float32,
+	showAuthor, showDate, showHash func() bool,
+) {
+	cm := entry.commit
+	selected := gitLogValue(pv, func(gl *gitLogPanelState) bool { return gl.selectedHash == cm.Hash })
+	graphWidth := gitLogValue(pv, func(gl *gitLogPanelState) float32 { return gitGraphColumnWidth(gl.graphMaxCols) })
+	row := ui.ButtonBase().Key("gl-commit-"+cm.Hash).Label(cm.Subject).AccessSelected(selected).
+		Style(style.Width(style.Fill), style.Height(30), style.Padding(0, 8, 0, 4), style.Gap(6), style.Align(style.Center),
+			style.Justify(style.Start), style.Cursor(style.CursorPointer), s.palStyle(func(p palette) style.Attr {
+				if selected() {
+					return style.Background(p.SidebarRowSelected)
+				}
+				return style.Hover(style.Background(p.SurfaceHover))
+			}))
+	ui.Effect(func() {
+		_ = selected()
+		_ = s.pal()
+		row.Repaint()
+	})
+	row.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+		if ui.Untrack(selected) {
+			pt.Fill(ui.Rect{X: r.X, Y: r.Y + 4, W: 2.5, H: max(0, r.H-8)}, s.palPeek().Primary, 1.25)
+		}
+	})
+	row.Children(func() {
+		graph := ui.Box().Key("gl-graph-"+cm.Hash).Style(style.Width(graphWidth), style.Height(style.Fill), style.NoShrink(true))
+		ui.Effect(func() {
+			_ = s.rxInit().theme.Get()
+			_ = s.pal()
+			graph.Repaint()
+		})
+		graph.Draw(func(pt *ui.Painter, r ui.Rect) { paintGitGraphCell(pt, r, entry.graph, s.palPeek()) })
+		ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Gap(5), style.Align(style.Center)).Children(func() {
+			if len(cm.Refs) > 0 {
+				ui.DynamicOn(func() int {
+					if width() < 510 {
+						return 1
+					}
+					return 2
+				}, func(count int) { renderGitRefBadges(s.pal, cm.Refs, count, "gl-row-"+cm.ShortHash) })
+			}
+			ui.Text(cm.Subject).Style(style.FontSize(12.2), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+				s.palStyle(func(p palette) style.Attr {
+					if cm.IsHead || selected() {
+						return style.Of(style.FontWeight(580), style.TextColor(p.Text))
+					}
+					fg := p.Text
+					if len(cm.Parents) > 1 {
+						fg = p.TextMuted
+					}
+					return style.Of(style.FontWeight(480), style.TextColor(fg))
+				}))
+		})
+		ui.Show(showAuthor, func() {
+			ui.Text(cm.AuthorName).Style(style.FontSize(11.5), style.SingleLine(true), style.Ellipsis("…"), style.Width(82), style.NoShrink(true),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+		})
+		ui.Show(showDate, func() {
+			ui.Text(func() string {
+				_ = s.rxInit().language.Get()
+				return formatGitLogTime(cm.AuthorUnix, now, s.isZH())
+			}).Style(style.FontSize(11), style.FontFeatures("tnum"), style.SingleLine(true), style.Width(56), style.TextAlign(style.End), style.NoShrink(true),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+		})
+		ui.Show(showHash, func() {
+			ui.Text(cm.ShortHash).Style(style.FontSize(11), style.FontFeatures("tnum"), style.SingleLine(true), style.Width(54), style.TextAlign(style.End), style.NoShrink(true), s.workspaceCodeStyle())
+		})
+	}).OnClick(func() {
+		s.selectGitLogCommit(t, cm.Hash)
+		if !pv.gitLog.showDetails {
+			pv.gitLog.showDetails = true
+			pv.bumpGitLog()
+		}
+	})
+}
+
+func (s *desktop) renderGitLogDetailsPane(t domain.Thread, pv *panelView, target func() (string, string, string), width func() float32) {
+	diffPath := gitLogValue(pv, func(gl *gitLogPanelState) string { return gl.diffFilePath })
+	ui.Column().Key("gitlog-details-pane-"+t.ID).Style(style.Width(width), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0),
+		style.NoShrink(true), style.Overflow(style.Clip), s.gitLogSideWash(), style.BorderWidth(0, 0, 0, 1),
+		style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle }))).Children(func() {
+		ui.DynamicOn(diffPath, func(file string) {
+			if file != "" {
+				s.renderGitLogCommitDiffView(pv, file)
+			} else {
+				s.gitLogSelectedCommit(t, pv, target)
+			}
+		})
+	})
+}
+
+func (s *desktop) gitLogSelectedCommit(t domain.Thread, pv *panelView, target func() (string, string, string)) {
+	type selection struct {
+		hash, err string
+		detail    *workspace.GitCommitDetail
+		loading   bool
+	}
+	current := gitLogValue(pv, func(gl *gitLogPanelState) selection {
+		detail := gl.detail
+		if detail != nil && detail.Hash != gl.selectedHash {
+			detail = nil
+		}
+		return selection{gl.selectedHash, gl.detailErr, detail, gl.detailLoading && detail == nil}
+	})
+	ui.DynamicOn(current, func(sel selection) {
+		switch {
+		case sel.loading:
+			s.gitLogLoading("gitlog-det-load", "Loading commit details…")
+		case sel.err != "":
+			s.gitLogDetailsMessage("gitlog-det-err", kubai.CircleAlert(), sel.err, true)
+		case sel.hash != "":
+			if detail := sel.detail; detail != nil {
+				s.gitLogCommitDetails(t, pv, detail, target, false)
+				return
+			}
+			for _, commit := range pv.gitLog.commits {
+				if commit.Hash == sel.hash {
+					s.gitLogCommitDetails(t, pv, &workspace.GitCommitDetail{
+						Hash: commit.Hash, ShortHash: commit.ShortHash, AuthorName: commit.AuthorName, AuthorEmail: commit.AuthorEmail,
+						AuthorUnix: commit.AuthorUnix, Subject: commit.Subject, Parents: commit.Parents, Refs: commit.Refs,
+					}, target, commit.IsHead)
+					break
+				}
+			}
+		}
+	})
+}
+
+func (s *desktop) gitLogDetailsMessage(key string, icon *ui.SVG, message string, danger bool) {
+	ui.Column().Key(key).Style(style.Grow(1), style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Gap(8), style.Padding(16),
+		style.TextColor(s.palColor(func(p palette) style.Color {
+			if danger {
+				return p.Danger
+			}
+			return p.TextMuted
+		}))).Children(func() {
+		ui.Icon(icon).Style(style.FontSize(18))
+		ui.Text(message).Style(style.FontSize(11.5), style.TextAlign(style.Center))
+	})
+}
+
+func (s *desktop) gitLogCommitDetails(t domain.Thread, pv *panelView, detail *workspace.GitCommitDetail, target func() (string, string, string), head bool) {
+	for _, ref := range detail.Refs {
+		head = head || ref.Kind == workspace.GitRefHead
+	}
+	isHead := gitLogValue(pv, func(gl *gitLogPanelState) bool { return head || gl.headHash == detail.Hash })
+	ui.Column().Key("gitlog-det-meta").Style(style.Width(style.Fill), style.Padding(10, 12, 9, 12), style.Gap(6), style.NoShrink(true),
+		style.BorderWidth(0, 0, 1, 0), style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle }))).Children(func() {
+		ui.Text(detail.Subject).Style(style.FontSize(12.5), style.FontWeight(620), style.LineHeight(1.38), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text }))).Selectable()
+		if len(detail.Refs) > 0 {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(4), style.Wrap(true), style.Align(style.Center)).Children(func() {
+				renderGitRefBadges(s.pal, detail.Refs, 0, "gl-det-"+detail.ShortHash)
+			})
+		}
+		if detail.Body != "" {
+			ui.ScrollView().Key("gitlog-det-body-"+detail.ShortHash).Style(style.Width(style.Fill), style.MaxHeight(64), style.Padding(0, scrollbarCompactGutter, 0, 0)).
+				ScrollbarInsets(style.Pad(2, 0, 2, 0)).Children(func() {
+				ui.Text(detail.Body).Style(style.FontSize(11.5), style.LineHeight(1.42), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted }))).Selectable()
+			})
+		}
+		ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+			author := detail.AuthorName
+			if detail.AuthorEmail != "" {
+				author += " <" + detail.AuthorEmail + ">"
+			}
+			ui.Text(author).Style(style.FontSize(11), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+			if detail.AuthorUnix > 0 {
+				ui.Text(time.Unix(detail.AuthorUnix, 0).Format("2006-01-02 15:04")).Style(style.FontSize(10.5), style.FontFeatures("tnum"), style.SingleLine(true),
+					style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+			}
+		})
+		s.gitLogCommitActions(t, pv, detail, isHead)
+		mode := gitLogValue(pv, func(gl *gitLogPanelState) gitLogInlineMode { return gl.inlineMode })
+		ui.DynamicOn(mode, func(form gitLogInlineMode) { s.renderGitLogCommitInlineForm(t, pv, detail, target, form) })
+	})
+	ui.Row().Key("gitlog-files-hdr").Style(style.Width(style.Fill), style.Height(26), style.Padding(0, 12), style.Gap(6), style.Align(style.Center), style.NoShrink(true),
+		style.BorderWidth(0, 0, 1, 0), s.palStyle(func(p palette) style.Attr {
+			return style.Of(style.Background(p.Surface.Alpha(0.24)), style.BorderColor(p.BorderSubtle), style.TextColor(p.TextMuted))
+		})).Children(func() {
+		ui.Text(func() string { return fmt.Sprintf("%d %s", len(detail.Files), s.trSig("changed files")()) }).
+			Style(style.FontSize(11), style.FontWeight(580), style.FontFeatures("tnum"), style.SingleLine(true))
+		renderDiffDeltaPair(s.pal, detail.TotalAdded, detail.TotalRemoved, 10.5, 560)
+	})
+	if len(detail.Files) == 0 {
+		ui.Column().Key("gitlog-files-empty").Style(style.Grow(1), style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Padding(12)).Children(func() {
+			ui.Text(s.trSig("No file changes in this commit")).Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+		})
+		return
+	}
+	list := ui.List(detail.Files, func(f workspace.GitCommitFile) string { return f.Path }, func(f workspace.GitCommitFile, _ ui.ListRow) {
+		s.gitLogFileRow(t, detail.Hash, f)
+	})
+	list.Key("gitlog-files-list-"+detail.Hash).TrackScroll(pv.gitLog.filesScroll).Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0),
+		style.Padding(2, scrollbarCompactGutter, 4, 0)).ScrollbarInsets(style.Pad(2, 0, 2, 0))
+}
+
+func (s *desktop) gitLogFileRow(t domain.Thread, hash string, f workspace.GitCommitFile) {
+	base := path.Base(f.Path)
+	dir := path.Dir(f.Path)
+	if dir == "." {
+		dir = ""
+	}
+	subPath := dir
+	if f.OldPath != "" && f.OldPath != f.Path {
+		subPath = "← " + path.Base(f.OldPath)
+		if dir != "" {
+			subPath += " · " + dir
+		}
+	}
+	wrap := ui.Row().Key("gl-file-wrap-"+f.Path).Style(style.Width(style.Fill), style.Height(28), style.Padding(0, 6, 0, 8), style.Gap(4),
+		style.Align(style.Center), s.palStyle(func(p palette) style.Attr { return style.Hover(style.Background(p.SurfaceHover)) }))
+	hover := workspaceHover(wrap)
+	wrap.Children(func() {
+		row := ui.ButtonBase().Key("gl-file-"+f.Path).Label(f.Path).Style(style.Grow(1), style.MinWidth(0), style.Height(style.Fill), style.Gap(6), style.Align(style.Center),
+			style.Justify(style.Start), style.Cursor(style.CursorPointer))
+		row.Children(func() {
+			s.workspaceStatusChip(func() string { return f.Status }, func(p palette) (style.Color, style.Color) { return gitStatusPalette(p, f.Status) })
+			fileIconView(f.Path, 13)
+			ui.Text(base).Style(style.FontSize(11.5), style.FontWeight(520), style.SingleLine(true), style.Ellipsis("…"),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
+			if subPath != "" {
+				ui.Text(subPath).Style(style.FontSize(10.5), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+			} else {
+				ui.Spacer()
+			}
+			if f.Binary {
+				ui.Text(s.trSig("Binary")).Style(style.FontSize(10), style.SingleLine(true), style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+			} else {
+				renderDiffDeltaPair(s.pal, f.Added, f.Removed, 10.5, 540)
+			}
+		}).OnClick(func() { s.openGitCommitFileDiff(t, hash, f) })
+		if f.Status != "D" {
+			ui.Show(func() bool { return hover.Get() || wrap.FocusWithin() }, func() {
+				toolbarIconBtn(s.pal, "gl-file-restore-"+f.Path, func() string { return s.trSig("Restore file from commit")() + ": " + f.Path },
+					"", kubai.RotateCcw(), false, false).Style(style.Width(20), style.Height(20)).OnClick(func() {
+					s.runGitLogAction(t, app.GitActionParams{Action: "restore_file", Target: hash, Path: f.Path}, fmt.Sprintf(s.tr("Restored %s"), base))
+				})
+			})
+		}
+	})
+}
+
+func (s *desktop) gitLogCommitActions(t domain.Thread, pv *panelView, d *workspace.GitCommitDetail, isHead func() bool) {
+	gl := &pv.gitLog
+	busy := gitLogValue(pv, func(gl *gitLogPanelState) bool { return gl.actionBusy != "" })
+	mode := gitLogValue(pv, func(gl *gitLogPanelState) gitLogInlineMode { return gl.inlineMode })
+	more := ui.NewSignal(gl.commitMenuOpen)
+	ui.Watch(gitLogValue(pv, func(gl *gitLogPanelState) bool { return gl.commitMenuOpen }), func(open, _ bool) {
+		more.Set(open)
+	})
+	ui.Watch(more.Get, func(open, _ bool) {
+		if open != gl.commitMenuOpen {
+			gl.commitMenuOpen = open
+			pv.bumpGitLog()
+		}
+	})
+	ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Align(style.Center), style.Wrap(true)).Children(func() {
+		s.gitLogActionPill("gitlog-copy-hash-"+d.ShortHash, func() string { return d.ShortHash }, s.trSig("Copy commit hash"), kubai.Copy(),
+			func() bool { return false }, func() bool { return false }, func() {
+				ui.Current().Clipboard().SetText(d.Hash)
+				s.pushInfoToast(fmt.Sprintf(s.tr("Copied %s"), d.ShortHash))
+			})
+		s.gitLogActionPill("gitlog-new-branch-btn", s.trSig("New branch"), s.trSig("New branch from commit"), kubai.GitBranch(),
+			func() bool { return mode() == gitLogInlineNewBranch }, busy, func() { s.toggleGitLogInlineForm(pv, gitLogInlineNewBranch, "") })
+		ui.Show(isHead, func() {
+			s.gitLogActionPill("gitlog-amend-btn", s.trSig("Edit message"), s.trSig("Edit commit message"), kubai.Pencil(),
+				func() bool { return mode() == gitLogInlineAmend }, busy, func() {
+					message := d.Subject
+					if d.Body != "" {
+						message += "\n\n" + d.Body
+					}
+					s.toggleGitLogInlineForm(pv, gitLogInlineAmend, message)
+				})
+		}, func() {
+			s.gitLogActionPill("gitlog-cherrypick-btn", s.trSig("Cherry-Pick"), s.trSig("Cherry-pick commit onto current branch"),
+				kubai.GitFork(), func() bool { return false }, busy, func() {
+					s.runGitLogAction(t, app.GitActionParams{Action: "cherry_pick", Target: d.Hash}, fmt.Sprintf(s.tr("Cherry-picked %s"), d.ShortHash))
+				})
+		})
+		moreBtn := s.gitLogActionPill("gitlog-commit-more", nil, s.trSig("More commit actions"), kubai.Ellipsis(), more.Get, busy, nil)
+		liquidPopover("gitlog-commit-pop-"+d.ShortHash, moreBtn, more, overlay.Bottom, s.pal, s.stageAnimActive, func() {
+			s.gitLogCommitMenu(t, pv, d, isHead, more)
+		})
+		if len(d.Parents) > 0 {
+			ui.Spacer()
+		}
+		for index, parent := range d.Parents {
+			short := parent[:min(7, len(parent))]
+			label := func() string { return s.trSig("Jump to parent commit")() + ": " + short }
+			btn := ui.ButtonBase().Key(fmt.Sprintf("gl-par-%d-%s", index, short)).Label(label).Style(style.Height(20), style.Padding(0, 5.5),
+				style.Radius(radiusBadge), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+				style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+					return style.Of(style.Background(p.Surface.Alpha(0.65)), style.BorderColor(p.BorderSubtle),
+						style.Hover(style.Background(p.SurfaceHover), style.BorderColor(p.Border)))
+				}))
+			btn.Children(func() {
+				ui.Text("↑ "+short).Style(style.FontSize(10), style.FontFeatures("tnum"), style.SingleLine(true), s.workspaceCodeStyle())
+			}).OnClick(func() { s.selectGitLogCommit(t, parent) })
+			overlay.Tooltip(btn, s.trSig("Jump to parent commit"), overlay.TooltipProps{})
+		}
+	})
+}
+
+func (s *desktop) gitLogActionPill(key string, label, tip func() string, icon *ui.SVG, active, disabled func() bool, click func()) ui.Element {
+	btn := ui.ButtonBase().Key(key).Label(tip).Disabled(disabled).Style(style.Height(23), style.Padding(0, 7), style.Gap(4), style.Radius(radiusBadge),
+		style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer), style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+			bg, border, fg := p.Surface.Alpha(0.75), p.BorderSubtle, p.TextMuted
+			if active() {
+				bg, border, fg = p.Primary.Alpha(0.14), p.Primary.Alpha(0.38), p.Primary
+			}
+			return style.Of(style.Background(bg), style.BorderColor(border), style.TextColor(fg), p.TransitionAttr,
+				style.Hover(style.Background(p.SurfaceHover), style.BorderColor(p.Border)), style.Disabled(style.Opacity(0.55)))
+		}))
+	btn.Children(func() {
+		ui.Icon(icon).Style(style.FontSize(10.5), style.NoShrink(true))
+		if label != nil {
+			ui.Text(label).Style(style.FontSize(11), style.FontWeight(540), style.SingleLine(true))
+		}
+	})
+	if click != nil {
+		btn.OnClick(click)
+	}
+	overlay.Tooltip(btn, tip, overlay.TooltipProps{})
+	return btn
+}
+
+func (s *desktop) gitLogCommitMenu(t domain.Thread, pv *panelView, d *workspace.GitCommitDetail, isHead func() bool, open *ui.Signal[bool]) {
+	ui.Column().Style(style.Width(218), style.Gap(2)).Children(func() {
+		row := func(key, label string, icon *ui.SVG, danger bool, run func()) {
+			s.gitLogMenuRow(key, label, icon, danger, false, func() { open.Set(false); run() })
+		}
+		ui.Show(func() bool { return !isHead() }, func() {
+			row("gl-cm-cp", "Cherry-Pick", kubai.GitFork(), false, func() {
+				s.runGitLogAction(t, app.GitActionParams{Action: "cherry_pick", Target: d.Hash}, fmt.Sprintf(s.tr("Cherry-picked %s"), d.ShortHash))
+			})
+		})
+		row("gl-cm-tag", "New tag", kubai.Plus(), false, func() { s.toggleGitLogInlineForm(pv, gitLogInlineNewTag, "") })
+		row("gl-cm-co", "Checkout revision", kubai.CornerDownRight(), false, func() {
+			s.runGitLogAction(t, app.GitActionParams{Action: "checkout_commit", Target: d.Hash}, fmt.Sprintf(s.tr("Checked out %s"), d.ShortHash))
+		})
+		row("gl-cm-rev", "Revert commit", kubai.Undo2(), false, func() {
+			s.runGitLogAction(t, app.GitActionParams{Action: "revert", Target: d.Hash}, fmt.Sprintf(s.tr("Reverted %s"), d.ShortHash))
+		})
+		if len(d.Parents) > 0 {
+			ui.Show(isHead, func() {
+				row("gl-cm-undo", "Undo commit (keep changes)", kubai.RotateCcw(), false, func() {
+					s.runGitLogAction(t, app.GitActionParams{Action: "undo_commit"}, s.tr("Undid latest commit"))
+				})
+			})
+		}
+		for _, ref := range d.Refs {
+			if ref.Kind == workspace.GitRefTag {
+				row("gl-cm-deltag-"+ref.Name, fmt.Sprintf(s.tr("Delete tag %s"), ref.Name), kubai.Trash2(), true, func() {
+					s.runGitLogAction(t, app.GitActionParams{Action: "delete_tag", Target: ref.Name}, fmt.Sprintf(s.tr("Deleted tag %s"), ref.Name))
+				})
+			}
+		}
+		s.workspaceHairline()
+		row("gl-cm-reset", "Reset current branch to here…", kubai.History(), true, func() {
+			pv.gitLog.inlineMode = gitLogInlineReset
+			if pv.gitLog.inlineResetMode == "" {
+				pv.gitLog.inlineResetMode = "mixed"
+			}
+			pv.bumpGitLog()
+		})
+	})
+}
+
+func (s *desktop) toggleGitLogInlineForm(pv *panelView, mode gitLogInlineMode, draft string) {
+	gl := &pv.gitLog
+	if gl.inlineMode == mode {
+		gl.closeInlineForms()
+	} else {
+		gl.inlineMode, gl.inlineDraft, gl.inlineFocus = mode, draft, true
+	}
+	pv.bumpGitLog()
+}
+
+func (s *desktop) renderGitLogCommitInlineForm(t domain.Thread, pv *panelView, detail *workspace.GitCommitDetail, target func() (string, string, string), mode gitLogInlineMode) {
+	if mode == gitLogInlineNone {
+		return
+	}
+	close := func() {
+		pv.gitLog.closeInlineForms()
+		pv.bumpGitLog()
+	}
+	if mode == gitLogInlineReset {
+		s.gitLogResetForm(t, pv, detail, close)
+		return
+	}
+	draft, onChange := panelDraft(pv.rxInit().gitLogRev, &pv.gitLog.inlineDraft, pv.bumpGitLog)
+	placeholder, label, icon := "New branch name…", "Create", kubai.GitBranch()
+	switch mode {
+	case gitLogInlineNewTag:
+		placeholder, icon = "Tag name (e.g. v1.0.0)…", kubai.Plus()
+	case gitLogInlineAmend:
+		placeholder, label, icon = "Updated commit message…", "Save", kubai.Pencil()
+	}
+	submit := func() {
+		text := strings.TrimSpace(draft.Peek())
+		if text == "" {
+			return
+		}
+		close()
+		switch mode {
+		case gitLogInlineNewBranch:
+			threadID, projectID, key := target()
+			s.checkoutBranchAt(threadID, projectID, key, text, detail.Hash, true, false)
+		case gitLogInlineNewTag:
+			s.runGitLogAction(t, app.GitActionParams{Action: "create_tag", Target: detail.Hash, NewName: text}, fmt.Sprintf(s.tr("Created tag %s"), text))
+		case gitLogInlineAmend:
+			s.runGitLogAction(t, app.GitActionParams{Action: "amend", Message: text}, s.tr("Updated commit message"))
+		}
+	}
+	form := ui.Row().Key("gitlog-inline-form").Style(style.Width(style.Fill), style.MinHeight(28), style.Padding(0, 6), style.Gap(5), style.Align(style.Center))
+	styleGlassField(form, s.pal, nil).Children(func() {
+		ui.Icon(icon).Style(style.FontSize(11.5), style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color { return p.Primary })))
+		input := glassTextInput(s.pal, draft)
+		input.FocusRing(false)
+		input.Placeholder(s.trSig(placeholder)).OnChange(onChange).OnTextKey(gitLogFormKeys(submit, close)).Label(s.trSig(placeholder)).
+			Style(style.Grow(1), style.MinWidth(0), style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
+		ui.Watch(gitLogValue(pv, func(gl *gitLogPanelState) bool { return gl.inlineFocus }), func(focus, _ bool) {
+			if focus {
+				pv.gitLog.inlineFocus = false
+				input.Focus()
+				pv.bumpGitLog()
+			}
+		})
+		s.gitLogActionPill("gitlog-inline-ok", s.trSig(label), s.trSig(label), kubai.Check(), func() bool { return true },
+			func() bool { return strings.TrimSpace(draft.Get()) == "" }, submit)
+	})
+}
+
+func (s *desktop) gitLogResetForm(t domain.Thread, pv *panelView, d *workspace.GitCommitDetail, close func()) {
+	selected := gitLogValue(pv, func(gl *gitLogPanelState) string { return gl.inlineResetMode })
+	ui.Column().Key("gitlog-reset-card").Style(style.Width(style.Fill), style.Padding(8, 10), style.Gap(6), style.Radius(radiusControl),
+		style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+			return style.Of(style.Background(p.SurfaceRaised), style.BorderColor(p.Warning.Alpha(0.45)))
+		})).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+			ui.Text(func() string { return fmt.Sprintf(s.trSig("Reset branch to %s")(), d.ShortHash) }).Style(style.FontSize(11.5), style.FontWeight(600),
+				style.Grow(1), style.MinWidth(0), style.SingleLine(true), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
+			toolbarIconBtn(s.pal, "gitlog-reset-x", s.trSig("Cancel"), "", kubai.X(), false, false).Style(style.Width(18), style.Height(18)).OnClick(close)
+		})
+		ui.Row().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+			for _, mode := range []struct{ id, label string }{{"soft", "Soft"}, {"mixed", "Mixed"}, {"hard", "Hard"}} {
+				active := func() bool { return selected() == mode.id }
+				btn := ui.ButtonBase().Key("gl-rst-"+mode.id).Label(mode.label).AccessSelected(active).Style(style.Grow(1), style.Height(24),
+					style.Radius(radiusBadge), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.BorderWidth(1),
+					s.palStyle(func(p palette) style.Attr {
+						bg, border, fg := p.Surface, p.BorderSubtle, p.TextMuted
+						if active() && mode.id == "hard" {
+							bg, border, fg = p.DangerSurface, p.Danger.Alpha(0.5), p.Danger
+						} else if active() {
+							bg, border, fg = p.Primary.Alpha(0.14), p.Primary.Alpha(0.42), p.Primary
+						}
+						return style.Of(style.Background(bg), style.BorderColor(border), style.TextColor(fg), style.Hover(style.Background(p.SurfaceHover)))
+					}))
+				btn.Children(func() { ui.Text(mode.label).Style(style.FontSize(11), style.FontWeight(580), style.SingleLine(true)) }).OnClick(func() {
+					pv.gitLog.inlineResetMode = mode.id
+					pv.bumpGitLog()
+				})
+			}
+		})
+		ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+			ui.Text(func() string {
+				switch selected() {
+				case "soft":
+					return s.trSig("Soft: keep all changes staged in index.")()
+				case "hard":
+					return s.trSig("Hard: discard all uncommitted changes permanently.")()
+				default:
+					return s.trSig("Mixed: keep changes in working tree, unstage index.")()
+				}
+			}).Style(style.FontSize(10.5), style.Grow(1), style.MinWidth(0), style.TextColor(s.palColor(func(p palette) style.Color {
+				if selected() == "hard" {
+					return p.Danger
+				}
+				return p.TextMuted
+			})))
+			btn := ui.ButtonBase().Key("gitlog-reset-apply").Label(s.trSig("Apply reset")).Style(style.Height(22), style.Padding(0, 10), style.Radius(radiusBadge),
+				style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer), style.BorderWidth(1),
+				s.palStyle(func(p palette) style.Attr {
+					if selected() == "hard" {
+						return style.Of(style.Background(p.DangerSurface), style.BorderColor(p.Danger.Alpha(0.55)), style.TextColor(p.Danger))
+					}
+					return style.Of(style.Background(p.Primary.Alpha(0.16)), style.BorderColor(p.Primary.Alpha(0.38)), style.TextColor(p.Primary))
+				}))
+			btn.Children(func() {
+				ui.Text(s.trSig("Apply reset")).Style(style.FontSize(11), style.FontWeight(600), style.SingleLine(true))
+			}).OnClick(func() {
+				mode := pv.gitLog.inlineResetMode
+				run := func() {
+					s.runGitLogAction(t, app.GitActionParams{Action: "reset", Target: d.Hash, Mode: mode}, fmt.Sprintf(s.tr("Reset (%s) to %s"), mode, d.ShortHash))
+				}
+				if mode == "hard" {
+					s.askWithPath(s.tr("Hard Reset"), fmt.Sprintf(s.tr("Discard all local changes and hard reset to %s?"), d.ShortHash), d.ShortHash, s.tr("Hard Reset"), run)
+				} else {
+					run()
+				}
+			})
+		})
+	})
+}
+
+func (s *desktop) renderGitLogCommitDiffView(pv *panelView, file string) {
+	ui.Row().Key("gitlog-diff-hdr").Style(style.Width(style.Fill), style.Height(30), style.Padding(0, 8), style.Gap(6), style.Align(style.Center),
+		style.NoShrink(true), style.BorderWidth(0, 0, 1, 0), s.palStyle(func(p palette) style.Attr {
+			return style.Of(style.Background(p.Surface.Alpha(0.28)), style.BorderColor(p.BorderSubtle))
+		})).Children(func() {
+		toolbarIconBtn(s.pal, "gitlog-diff-back", s.trSig("Back to commit files"), "", kubai.ChevronLeft(), false, false).OnClick(func() {
+			pv.gitLog.clearDiff()
+			pv.bumpGitLog()
+		})
+		fileIconView(file, 13)
+		ui.Text(file).Style(style.FontSize(11.5), style.FontWeight(560), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0), s.workspaceCodeStyle())
+		s.workspaceDiffToggle("gitlog-diff-mode", pv.bumpGitLog)
+	})
+	type status struct {
+		diff            *editor.DiffState
+		hash, err       string
+		loading, binary bool
+	}
+	ui.DynamicOn(gitLogValue(pv, func(gl *gitLogPanelState) status {
+		return status{gl.diffState, gl.selectedHash, gl.diffErr, gl.diffLoading, gl.diffBinary}
+	}), func(st status) {
+		switch {
+		case st.loading:
+			s.gitLogLoading("gitlog-diff-loading", "Loading file diff…")
+		case st.err != "":
+			s.gitLogDetailsMessage("gitlog-diff-err", kubai.FileDiff(), st.err, true)
+		case st.binary:
+			s.gitLogDetailsMessage("gitlog-diff-bin", kubai.FileDiff(), s.tr("Binary file changed."), false)
+		case st.diff != nil:
+			s.workspaceDiffView("gl-diff-view-"+st.hash+"-"+file, st.diff)
+		}
+	})
 }

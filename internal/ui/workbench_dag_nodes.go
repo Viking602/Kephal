@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -16,22 +17,23 @@ import (
 )
 
 type dagNodeStudioState struct {
-	search       string
+	search         string
 	activePluginID string
-	loadedID     string
-	editing      app.DAGNodePlugin
-	inputsDraft  string
-	outputsDraft string
-	cmdDraft     string
-	jsonMode     bool
-	codeEditor   *editor.State
-	editorLang   string
-	msg          string
-	msgErr       bool
-	saving       bool
+	loadedID       string
+	editing        app.DAGNodePlugin
+	inputsDraft    string
+	outputsDraft   string
+	cmdDraft       string
+	jsonMode       bool
+	codeEditor     *editor.State
+	editorLang     string
+	editorGen      uint64
+	msg            string
+	msgErr         bool
+	saving         bool
 }
 
-func (s *desktop) loadPluginIntoNodeStudio(np app.DAGNodePlugin) {
+func (s *desktop) loadPluginIntoNodeStudioSilent(np app.DAGNodePlugin) {
 	ns := &s.workbench.dag.ns
 	raw, _ := json.Marshal(np)
 	var cp app.DAGNodePlugin
@@ -61,6 +63,11 @@ func (s *desktop) loadPluginIntoNodeStudio(np app.DAGNodePlugin) {
 	s.resetNodeStudioCodeEditor(cp.ScriptBody, cp.ScriptName)
 }
 
+func (s *desktop) loadPluginIntoNodeStudio(np app.DAGNodePlugin) {
+	s.loadPluginIntoNodeStudioSilent(np)
+	s.bumpNS()
+}
+
 func (s *desktop) resetNodeStudioCodeEditor(content, filename string) {
 	ns := &s.workbench.dag.ns
 	buf := editor.NewBuffer(content)
@@ -69,10 +76,11 @@ func (s *desktop) resetNodeStudioCodeEditor(content, filename string) {
 	}
 	ns.codeEditor = &editor.State{
 		Buffer:   buf,
-		Font:     ui.Font{Family: s.codeFontFamily(), Size: 12.5},
+		Font:     editor.Font{Family: s.codeFontFamily(), Size: 12.5},
 		SoftWrap: true,
 	}
 	ns.editorLang = filename
+	ns.editorGen++
 }
 
 func (s *desktop) collectNodeStudioFormIntoEditing() error {
@@ -150,6 +158,7 @@ func (s *desktop) createNewNodePlugin() {
 	}
 	d.plugins = append(d.plugins, blank)
 	s.loadPluginIntoNodeStudio(blank)
+	s.bumpDAG()
 }
 
 func (s *desktop) saveCurrentNodePlugin() {
@@ -158,6 +167,7 @@ func (s *desktop) saveCurrentNodePlugin() {
 	if err := s.collectNodeStudioFormIntoEditing(); err != nil {
 		ns.msg = "JSON: " + err.Error()
 		ns.msgErr = true
+		s.bumpNS()
 		return
 	}
 	if ns.editing.ID == "" {
@@ -167,6 +177,7 @@ func (s *desktop) saveCurrentNodePlugin() {
 			ns.msg = "Plugin ID is required"
 		}
 		ns.msgErr = true
+		s.bumpNS()
 		return
 	}
 	// Update local plugin list immediately.
@@ -185,26 +196,32 @@ func (s *desktop) saveCurrentNodePlugin() {
 		ns.msg = fmt.Sprintf("✓ nodes/%s/node.json", ns.editing.ID)
 		ns.msgErr = false
 		s.pushSaveToast(ns.msg)
+		s.bumpNS()
+		s.bumpDAG()
 		return
 	}
 	ns.saving = true
+	s.bumpNS()
 	var out app.DAGPluginSaveResult
 	s.call("dag.plugin.save", ns.editing, &out, func(err error) {
 		ns.saving = false
 		if err != nil {
 			ns.msg = err.Error()
 			ns.msgErr = true
+			s.bumpNS()
 			return
 		}
 		if len(out.Nodes) > 0 {
 			d.plugins = out.Nodes
 		}
 		if out.Node.ID != "" {
-			s.loadPluginIntoNodeStudio(out.Node)
+			s.loadPluginIntoNodeStudioSilent(out.Node)
 			ns.msg = fmt.Sprintf("✓ nodes/%s/node.json", out.Node.ID)
 			ns.msgErr = false
 			s.pushSaveToast("已保存节点插件 · " + out.Node.Name)
 		}
+		s.bumpNS()
+		s.bumpDAG()
 	})
 }
 
@@ -224,10 +241,12 @@ func (s *desktop) deleteCurrentNodePlugin() {
 		}
 		d.plugins = kept
 		if len(d.plugins) > 0 {
-			s.loadPluginIntoNodeStudio(d.plugins[0])
+			s.loadPluginIntoNodeStudioSilent(d.plugins[0])
 		}
 		ns.msg = "已删除 / 重置"
 		ns.msgErr = false
+		s.bumpNS()
+		s.bumpDAG()
 		return
 	}
 	var out app.DAGPluginSaveResult
@@ -235,7 +254,7 @@ func (s *desktop) deleteCurrentNodePlugin() {
 		if err == nil {
 			d.plugins = out.Nodes
 			if len(d.plugins) > 0 {
-				s.loadPluginIntoNodeStudio(d.plugins[0])
+				s.loadPluginIntoNodeStudioSilent(d.plugins[0])
 			}
 			if s.isZH() {
 				s.pushSaveToast("已删除 / 重置节点插件")
@@ -243,6 +262,8 @@ func (s *desktop) deleteCurrentNodePlugin() {
 				s.pushSaveToast("Node plugin deleted / reset")
 			}
 		}
+		s.bumpNS()
+		s.bumpDAG()
 	})
 }
 
@@ -251,6 +272,7 @@ func (s *desktop) testCurrentNodePlugin() {
 	if err := s.collectNodeStudioFormIntoEditing(); err != nil {
 		ns.msg = "JSON: " + err.Error()
 		ns.msgErr = true
+		s.bumpNS()
 		return
 	}
 	kind := ns.editing.Runner.Kind
@@ -269,13 +291,13 @@ func (s *desktop) testCurrentNodePlugin() {
 	})
 }
 
-func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
+func (s *desktop) renderNativeDAGNodeStudio() {
 	s.ensureDAGStudioDefaults()
 	d := &s.workbench.dag
 	ns := &d.ns
-	zh := s.isZH()
+	wrx := s.wbRx()
 
-	// Ensure a plugin is loaded into the form.
+	// Ensure a plugin is loaded into the form without writing signals during mount.
 	if len(d.plugins) > 0 {
 		targetID := ns.activePluginID
 		if targetID == "" {
@@ -292,28 +314,43 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 			if chosen == nil {
 				chosen = &d.plugins[0]
 			}
-			s.loadPluginIntoNodeStudio(*chosen)
+			s.loadPluginIntoNodeStudioSilent(*chosen)
 		}
 	}
 
-	if !c.FocusTakesText() && c.Shortcut(ui.Cmd, ui.KeyS) {
+	ui.Shortcut(ui.Cmd, ui.KeyS, func() {
+		if ui.Current().FocusTakesText() {
+			return
+		}
 		s.saveCurrentNodePlugin()
-	}
+	})
 
-	ui.Row(c.Key("dag-node-studio-root")).Grow(1).Fill().MinWidth(0).MinHeight(0).Children(func() {
+	ui.Row().Key("dag-node-studio-root").Style(style.Grow(1), style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0)).Children(func() {
 		// ── Pane 1 (248px): Node Plugin Library ──
-		ui.Column(c.Key("ns-library-pane")).Width(248).FillHeight().MinHeight(0).Shrink(0).
-			Background(p.Surface.Alpha(0.55)).BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-			ui.Row(c).FillWidth().Height(42).Padding(0, 12).Gap(6).AlignItems(ui.Center).Shrink(0).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				hdr := "Node Plugins"
-				newLbl := "New"
-				if zh {
-					hdr = "节点插件库"
-					newLbl = "新建"
-				}
-				ui.Text(c, hdr).FontSize(12.5).FontWeight(640).TextColor(p.Text).Grow(1).SingleLine()
-				lobeBtn(c, p, "ns-new-plugin-btn", newLbl, btnOpts{
+		ui.Column().Key("ns-library-pane").Style(
+			style.Width(248), style.Height(style.Fill), style.MinHeight(0), style.NoShrink(true),
+			style.Background(func() style.Color { return s.pal().Surface.Alpha(0.55) }),
+			style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+			style.BorderWidth(0, 1, 0, 0),
+		).Children(func() {
+			ui.Row().Style(
+				style.Width(style.Fill), style.Height(42), style.Padding(0, 12), style.Gap(6),
+				style.Align(style.Center), style.NoShrink(true),
+				style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+				style.BorderWidth(0, 0, 1, 0),
+			).Children(func() {
+				ui.Text(func() string {
+					if s.isZH() {
+						return "节点插件库"
+					}
+					return "Node Plugins"
+				}).Style(style.FontSize(12.5), style.FontWeight(640), style.TextColor(func() style.Color { return s.pal().Text }), style.Grow(1), style.SingleLine(true))
+				lobeBtn(s.pal, "ns-new-plugin-btn", func() string {
+					if s.isZH() {
+						return "新建"
+					}
+					return "New"
+				}, btnOpts{
 					Variant: action.Primary,
 					Size:    ltheme.Small,
 					Icon:    kubai.Plus(),
@@ -321,585 +358,980 @@ func (s *desktop) renderNativeDAGNodeStudio(c *ui.Context, p palette) {
 			})
 
 			// Quick search bar
-			ui.Row(c).FillWidth().Padding(8, 10, 4, 10).Shrink(0).Children(func() {
-				sBox := ui.Row(c).FillWidth().Height(27).Padding(0, 8).Gap(6).AlignItems(ui.Center)
-				styleGlassField(sBox, p, false)
-				ph := "Filter plugins…"
-				if zh {
-					ph = "筛选节点插件…"
+			ui.Row().Style(style.Width(style.Fill), style.Padding(8, 10, 4, 10), style.NoShrink(true)).Children(func() {
+				sBox := ui.Row().Style(style.Width(style.Fill), style.Height(27), style.Padding(0, 8), style.Gap(6), style.Align(style.Center))
+				styleGlassField(sBox, s.pal, nil)
+				phFn := func() string {
+					if s.isZH() {
+						return "筛选节点插件…"
+					}
+					return "Filter plugins…"
 				}
 				sBox.Children(func() {
-					ui.Icon(c, kubai.Search()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
-					glassTextInput(c.Key("ns-search"), p, &ns.search).
-						Placeholder(ph).PlaceholderColor(p.TextSubtle).
-						Label(ph).Grow(1).MinWidth(0).FontSize(11.5).TextColor(p.Text).FocusRing(false)
+					ui.Icon(kubai.Search()).Style(style.FontSize(11.5), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.NoShrink(true))
+					in := glassTextInput(s.pal, wrx.nsSearch)
+					in.Placeholder(phFn)
+					in.OnChange(func() {
+						ns.search = wrx.nsSearch.Peek()
+					})
+					in.Key("ns-search-in").Label(phFn).FocusRing(false).Style(
+						style.PlaceholderColor(func() style.Color { return s.pal().TextSubtle }),
+						style.Grow(1), style.MinWidth(0), style.FontSize(11.5),
+						style.TextColor(func() style.Color { return s.pal().Text }),
+					)
 				})
 			})
 
-			q := strings.ToLower(strings.TrimSpace(ns.search))
-			ui.Scroll(c.Key("ns-list-scroll")).Grow(1).MinHeight(0).FillWidth().Padding(4, scrollbarCompactGutter, 10, 8).Children(func() {
-				ui.Column(c).FillWidth().Gap(3).Children(func() {
-					for _, plug := range d.plugins {
-						np := plug
-						if q != "" && !strings.Contains(strings.ToLower(np.Name), q) &&
-							!strings.Contains(strings.ToLower(np.ID), q) &&
-							!strings.Contains(strings.ToLower(np.Category), q) {
-							continue
-						}
-						active := np.ID == ns.loadedID
-						vis := resolveDAGKindVisual(np.Category, p)
-						item := ui.ButtonBase(c.Key("ns-item-" + np.ID)).Label(np.Name).
-							FillWidth().Padding(8, 9).Gap(5).Radius(9).Column().AlignItems(ui.Start).Cursor(ui.CursorPointer)
-						if active {
-							item.Background(p.SurfaceRaised).Border(1, p.Accent.Alpha(0.55))
-						} else if item.Hovered() {
-							item.Background(p.SurfaceHover).Border(1, p.BorderSubtle)
-						} else {
-							item.Background(ui.Transparent).Border(1, ui.Transparent)
-						}
-						item.Children(func() {
-							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.Box(c).Size(19, 19).Radius(5).Center().Shrink(0).Background(vis.color.Alpha(0.16)).Children(func() {
-									ui.Icon(c, vis.icon).FontSize(11).TextColor(vis.color)
-								})
-								ui.Text(c, np.Name).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-								rk := np.Runner.Kind
-								if rk == "" {
-									rk = "node"
-								}
-								ui.Row(c).Height(16).Padding(0, 5).Radius(4.5).Center().Shrink(0).Background(vis.color.Alpha(0.14)).Children(func() {
-									ui.Text(c, rk).Font(p.CodeFont).FontSize(9.5).FontWeight(620).TextColor(vis.color).SingleLine()
-								})
-							})
-							pathTag := "nodes/" + np.ID + "/node.json"
-							if !np.Builtin {
-								if zh {
-									pathTag += " · 自定义"
-								} else {
-									pathTag += " · custom"
-								}
+			ui.ScrollView().Key("ns-list-scroll").Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Padding(4, scrollbarCompactGutter, 10, 8)).Children(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Gap(3)).Children(func() {
+					ui.Dynamic(func() {
+						_ = wrx.nsRev.Get()
+						_ = wrx.dagRev.Get()
+						q := strings.ToLower(strings.TrimSpace(wrx.nsSearch.Get()))
+						for _, plug := range d.plugins {
+							np := plug
+							if q != "" && !strings.Contains(strings.ToLower(np.Name), q) &&
+								!strings.Contains(strings.ToLower(np.ID), q) &&
+								!strings.Contains(strings.ToLower(np.Category), q) {
+								continue
 							}
-							ui.Text(c, pathTag).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-						}).OnClick(func() {
-							s.loadPluginIntoNodeStudio(np)
-						})
-					}
+							isAct := func() bool {
+								_ = wrx.nsRev.Get()
+								return np.ID == ns.loadedID
+							}
+							hov := ui.NewSignal(false)
+							vis0 := resolveDAGKindVisual(np.Category, s.palPeek())
+							item := ui.ButtonBase().Key("ns-item-"+np.ID).Label(np.Name).Style(
+								style.Width(style.Fill), style.Padding(8, 9), style.Gap(5), style.Radius(9),
+								style.Direction(style.Vertical), style.Align(style.Start), style.Cursor(style.CursorPointer),
+								style.BorderWidth(1),
+								style.Dynamic(func() style.Attr {
+									p := s.pal()
+									if isAct() {
+										return style.Of(style.Background(p.SurfaceRaised), style.BorderColor(p.Accent.Alpha(0.55)))
+									}
+									if hov.Get() {
+										return style.Of(style.Background(p.SurfaceHover), style.BorderColor(p.BorderSubtle))
+									}
+									return style.Of(style.Background(style.Transparent), style.BorderColor(style.Transparent))
+								}),
+							)
+							item.OnHover(func(in bool) { hov.Set(in) })
+							item.Children(func() {
+								ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+									ui.Box().Style(
+										style.Width(19), style.Height(19), style.Radius(5),
+										style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+										style.Background(func() style.Color { return resolveDAGKindVisual(np.Category, s.pal()).color.Alpha(0.16) }),
+									).Children(func() {
+										ui.Icon(vis0.icon).Style(style.FontSize(11), style.TextColor(func() style.Color {
+											return resolveDAGKindVisual(np.Category, s.pal()).color
+										}))
+									})
+									ui.Text(np.Name).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().Text }), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0))
+									rk := np.Runner.Kind
+									if rk == "" {
+										rk = "node"
+									}
+									ui.Row().Style(
+										style.Height(16), style.Padding(0, 5), style.Radius(4.5),
+										style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+										style.Background(func() style.Color { return resolveDAGKindVisual(np.Category, s.pal()).color.Alpha(0.14) }),
+									).Children(func() {
+										ui.Text(rk).Style(
+											style.Font(func() string { return s.pal().CodeFont }),
+											style.FontSize(9.5), style.FontWeight(620),
+											style.TextColor(func() style.Color { return resolveDAGKindVisual(np.Category, s.pal()).color }),
+											style.SingleLine(true),
+										)
+									})
+								})
+								ui.Text(func() string {
+									pathTag := "nodes/" + np.ID + "/node.json"
+									if !np.Builtin {
+										if s.isZH() {
+											pathTag += " · 自定义"
+										} else {
+											pathTag += " · custom"
+										}
+									}
+									return pathTag
+								}).Style(
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontSize(10),
+									style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+									style.SingleLine(true), style.Ellipsis("…"),
+								)
+							}).OnClick(func() {
+								s.loadPluginIntoNodeStudio(np)
+							})
+						}
+					})
 				})
 			})
 		})
 
 		// ── Pane 2 (Flexible Center): Declarative Schema & Form Designer ──
-		ui.Column(c.Key("ns-form-pane")).Grow(1).Basis(0).MinWidth(320).FillHeight().MinHeight(0).
-			BorderWidth(0, 1, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-			ui.Row(c).FillWidth().Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).Shrink(0).
-				Background(p.Surface.Alpha(0.45)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				hdr := "Declarative Schema & Sandbox"
-				if zh {
-					hdr = "节点声明、沙盒与参数表单设计器"
-				}
-				ui.Icon(c, kubai.Sliders()).FontSize(13).TextColor(p.Accent).Shrink(0)
-				ui.Text(c, hdr).FontSize(12.5).FontWeight(630).TextColor(p.Text).SingleLine().Grow(1).MinWidth(0)
+		ui.Column().Key("ns-form-pane").Style(
+			style.Grow(1), style.Basis(0), style.MinWidth(320), style.Height(style.Fill), style.MinHeight(0),
+			style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+			style.BorderWidth(0, 1, 0, 0),
+		).Children(func() {
+			ui.Row().Style(
+				style.Width(style.Fill), style.Height(42), style.Padding(0, 14), style.Gap(8),
+				style.Align(style.Center), style.NoShrink(true),
+				style.Background(func() style.Color { return s.pal().Surface.Alpha(0.45) }),
+				style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+				style.BorderWidth(0, 0, 1, 0),
+			).Children(func() {
+				ui.Icon(kubai.Sliders()).Style(style.FontSize(13), style.TextColor(func() style.Color { return s.pal().Accent }), style.NoShrink(true))
+				ui.Text(func() string {
+					if s.isZH() {
+						return "节点声明、沙盒与参数表单设计器"
+					}
+					return "Declarative Schema & Sandbox"
+				}).Style(style.FontSize(12.5), style.FontWeight(630), style.TextColor(func() style.Color { return s.pal().Text }), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
 			})
 
-			ui.Scroll(c.Key("ns-form-scroll")).Grow(1).MinHeight(0).FillWidth().Padding(12, 14, 24, 14).Children(func() {
-				ui.Column(c).FillWidth().Gap(12).Children(func() {
-					// Section 1: Identity & Category
-					s.nsFormCard(c, p, func() string {
-						if zh {
-							return "1. 基础标识"
-						}
-						return "1. Identity"
-					}(), func() {
-						ui.Row(c).FillWidth().Gap(8).Children(func() {
-							ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-								dagFieldBox(c, p, "ns-id-"+ns.loadedID, func() string {
-									if zh {
-										return "插件 ID (目录名)"
-									}
-									return "Plugin ID"
-								}(), &ns.editing.ID, true, nil, nil)
-							})
-							ui.Column(c).Width(86).Shrink(0).Children(func() {
-								dagFieldBox(c, p, "ns-ver-"+ns.loadedID, func() string {
-									if zh {
-										return "版本号"
-									}
-									return "Version"
-								}(), &ns.editing.Version, true, nil, nil)
-							})
-						})
-						dagFieldBox(c, p, "ns-name-"+ns.loadedID, func() string {
-							if zh {
-								return "节点显示名称"
-							}
-							return "Display Name"
-						}(), &ns.editing.Name, false, nil, nil)
-						dagFieldBox(c, p, "ns-desc-"+ns.loadedID, func() string {
-							if zh {
-								return "功能描述"
-							}
-							return "Description"
-						}(), &ns.editing.Description, false, nil, nil)
-
-						// Category pills
-						ui.Column(c).FillWidth().Gap(4).Children(func() {
-							lbl := "Category"
-							if zh {
-								lbl = "节点分类"
-							}
-							ui.Text(c, lbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle)
-							ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
-								for _, cat := range []struct{ id, zh, en string }{
-									{"agent", "AI 角色", "Agent"},
-									{"exec", "脚本工具", "Exec"},
-									{"verification", "黑盒验收", "Blackbox"},
-									{"judge", "门禁判断", "Judge"},
-									{"trigger", "触发入口", "Trigger"},
-									{"gate", "人工审批", "Gate"},
-								} {
-									ct := cat
-									active := ns.editing.Category == ct.id
-									vis := resolveDAGKindVisual(ct.id, p)
-									t := ct.en
-									if zh {
-										t = ct.zh
-									}
-									btn := ui.ButtonBase(c.Key("ns-cat-"+ct.id)).Label(t).
-										Height(24).Padding(0, 8).Gap(4.5).Radius(6.5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-									if active {
-										btn.Background(vis.color.Alpha(0.16)).Border(1, vis.color.Alpha(0.55))
-									} else {
-										btn.Background(p.Surface).Border(1, p.BorderSubtle)
-									}
-									fg := p.TextMuted
-									if active {
-										fg = vis.color
-									}
-									btn.Children(func() {
-										ui.Icon(c, vis.icon).FontSize(11).TextColor(fg).Shrink(0)
-										ui.Text(c, t).FontSize(11).FontWeight(560).TextColor(fg).SingleLine()
-									}).OnClick(func() { ns.editing.Category = ct.id })
-								}
-							})
-						})
-					})
-
-					// Section 2: Ports
-					s.nsFormCard(c, p, func() string {
-						if zh {
-							return "2. 输入桩与多分支输出桩 (Ports)"
-						}
-						return "2. Input & Output Ports"
-					}(), func() {
-						ui.Row(c).FillWidth().Gap(8).Children(func() {
-							ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-								dagFieldBox(c, p, "ns-in-"+ns.loadedID, "Inputs", &ns.inputsDraft, true, nil, nil)
-							})
-							ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-								dagFieldBox(c, p, "ns-out-"+ns.loadedID, "Outputs", &ns.outputsDraft, true, nil, nil)
-							})
-						})
-						if outs := splitCommaTrimmed(ns.outputsDraft); len(outs) > 0 {
-							ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
-								for _, op := range outs {
-									nebulaStatusPill(c, op, resolveDAGKindVisual(ns.editing.Category, p).color)
-								}
-							})
-						}
-					})
-
-					// Section 3: Runner & Sandbox Isolation
-					s.nsFormCard(c, p, func() string {
-						if zh {
-							return "3. 执行器与沙盒挂载 (Runner & Sandbox)"
-						}
-						return "3. Runner & Sandbox"
-					}(), func() {
-						// Runner kind
-						ui.Row(c).FillWidth().Wrap().Gap(4).AlignItems(ui.Center).Children(func() {
-							lbl := "Kind:"
-							if zh {
-								lbl = "形态:"
-							}
-							ui.Text(c, lbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Width(42)
-							for _, rk := range []string{"exec", "agent", "jev", "human"} {
-								k := rk
-								active := ns.editing.Runner.Kind == k
-								btn := ui.ButtonBase(c.Key("ns-rkind-"+k)).Label(k).
-									Height(23).Padding(0, 8).Radius(6).Center().Cursor(ui.CursorPointer)
-								if active {
-									btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.5))
-								} else {
-									btn.Background(p.Surface).Border(1, p.BorderSubtle)
-								}
-								fg := p.TextMuted
-								if active {
-									fg = p.Accent
-								}
-								btn.Children(func() {
-									ui.Text(c, k).Font(p.CodeFont).FontSize(10.5).FontWeight(600).TextColor(fg).SingleLine()
-								}).OnClick(func() { ns.editing.Runner.Kind = k })
-							}
-						})
-
-						// Runtime
-						ui.Row(c).FillWidth().Wrap().Gap(4).AlignItems(ui.Center).Children(func() {
-							lbl := "Run:"
-							if zh {
-								lbl = "运行:"
-							}
-							ui.Text(c, lbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Width(42)
-							for _, rt := range []string{"shell", "claude", "codex", "agy", "pi", "dim", "mude-1.0", "human"} {
-								rID := rt
-								active := ns.editing.Runner.Runtime == rID
-								btn := ui.ButtonBase(c.Key("ns-rrt-"+rID)).Label(rID).
-									Height(23).Padding(0, 7).Radius(6).Center().Cursor(ui.CursorPointer)
-								if active {
-									btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.5))
-								} else {
-									btn.Background(p.Surface).Border(1, p.BorderSubtle)
-								}
-								fg := p.TextMuted
-								if active {
-									fg = p.Text
-								}
-								btn.Children(func() {
-									ui.Text(c, dagRunnerDisplayShort(rID)).FontSize(10.5).FontWeight(560).TextColor(fg).SingleLine()
-								}).OnClick(func() { ns.editing.Runner.Runtime = rID })
-							}
-						})
-
-						// Sandbox Mode
-						ui.Row(c).FillWidth().Wrap().Gap(4).AlignItems(ui.Center).Children(func() {
-							lbl := "Mode:"
-							if zh {
-								lbl = "沙盒:"
-							}
-							ui.Text(c, lbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Width(42)
-							for _, sm := range []string{"worktree", "container", "readonly", "host", "blackboard"} {
-								m := sm
-								active := ns.editing.Sandbox.Mode == m
-								btn := ui.ButtonBase(c.Key("ns-sb-"+m)).Label(m).
-									Height(23).Padding(0, 7.5).Radius(6).Center().Cursor(ui.CursorPointer)
-								if active {
-									btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.5))
-								} else {
-									btn.Background(p.Surface).Border(1, p.BorderSubtle)
-								}
-								fg := p.TextMuted
-								if active {
-									fg = p.Accent
-								}
-								btn.Children(func() {
-									ui.Text(c, m).Font(p.CodeFont).FontSize(10.5).FontWeight(560).TextColor(fg).SingleLine()
-								}).OnClick(func() { ns.editing.Sandbox.Mode = m })
-							}
-						})
-
-						dagFieldBox(c, p, "ns-cmd-"+ns.loadedID, func() string {
-							if zh {
-								return "启动命令 (exec 节点有效)"
-							}
-							return "Entrypoint Command"
-						}(), &ns.cmdDraft, true, nil, nil)
-
-						// Hardware passthrough switches
-						ui.Row(c).FillWidth().Gap(16).AlignItems(ui.Center).Children(func() {
-							gpuLbl, audLbl := "GPU (/dev/dri)", "Dummy Audio"
-							if zh {
-								gpuLbl = "GPU 渲染直通"
-								audLbl = "虚拟声卡"
-							}
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-								nebulaToggleSwitch(c, p, "ns-gpu-sw", gpuLbl, ns.editing.Sandbox.GPU, false, func(v bool) {
-									ns.editing.Sandbox.GPU = v
-								})
-								ui.Text(c, gpuLbl).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-							})
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-								nebulaToggleSwitch(c, p, "ns-audio-sw", audLbl, ns.editing.Sandbox.DummyAudio, false, func(v bool) {
-									ns.editing.Sandbox.DummyAudio = v
-								})
-								ui.Text(c, audLbl).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-							})
-						})
-
-						// Dynamic Mount Rules
-						ui.Column(c).FillWidth().Gap(5).Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-								mLbl := "Mounts (rw / ro / deny)"
-								addM := "+ Mount"
-								if zh {
-									mLbl = "目录隔离挂载规则"
-									addM = "+ 添加规则"
-								}
-								ui.Text(c, mLbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Grow(1)
-								ab := ui.ButtonBase(c.Key("ns-add-mount")).Label(addM).Height(21).Padding(0, 7).Radius(5.5).Center().
-									Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
-								ab.Children(func() { ui.Text(c, addM).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine() }).
-									OnClick(func() {
-										ns.editing.Sandbox.Mounts = append(ns.editing.Sandbox.Mounts, app.DAGNodeMount{Path: "src", Access: "rw"})
-									})
-							})
-							delMountIdx := -1
-							for i := range ns.editing.Sandbox.Mounts {
-								idx := i
-								mnt := &ns.editing.Sandbox.Mounts[idx]
-								ui.Row(c.Key(fmt.Sprintf("ns-mnt-%s-%d", ns.loadedID, idx))).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
-									pBox := ui.Row(c).Grow(1).Height(27).Padding(0, 8).AlignItems(ui.Center)
-									styleGlassField(pBox, p, false)
-									pBox.Children(func() {
-										glassTextInput(c.Key(fmt.Sprintf("ns-mnt-path-%s-%d", ns.loadedID, idx)), p, &mnt.Path).
-											Placeholder("src / tests").PlaceholderColor(p.TextSubtle).
-											Label("Mount path").Grow(1).MinWidth(0).Font(p.CodeFont).FontSize(11).TextColor(p.Text).FocusRing(false)
-									})
-									for _, acc := range []string{"rw", "ro", "deny"} {
-										a := acc
-										sel := mnt.Access == a
-										col := p.Accent
-										if a == "deny" {
-											col = p.Danger
-										} else if a == "ro" {
-											col = p.Info
-										}
-										ab := ui.ButtonBase(c.Key(fmt.Sprintf("ns-mnt-acc-%d-%s", idx, a))).Label(a).
-											Height(25).Padding(0, 7).Radius(6).Center().Cursor(ui.CursorPointer)
-										if sel {
-											ab.Background(col.Alpha(0.16)).Border(1, col.Alpha(0.5))
-										} else {
-											ab.Background(p.Surface).Border(1, p.BorderSubtle)
-										}
-										fg := p.TextSubtle
-										if sel {
-											fg = col
-										}
-										ab.Children(func() {
-											ui.Text(c, a).Font(p.CodeFont).FontSize(10.5).FontWeight(620).TextColor(fg).SingleLine()
-										}).OnClick(func() { mnt.Access = a })
-									}
-									db := ui.ButtonBase(c.Key(fmt.Sprintf("ns-mnt-del-%d", idx))).Label("Remove").Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer)
-									if db.Hovered() {
-										db.Background(p.DangerSurface)
-									}
-									db.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.Danger) }).
-										OnClick(func() { delMountIdx = idx })
-								})
-							}
-							if delMountIdx >= 0 {
-								ns.editing.Sandbox.Mounts = append(ns.editing.Sandbox.Mounts[:delMountIdx], ns.editing.Sandbox.Mounts[delMountIdx+1:]...)
-							}
-						})
-					})
-
-					// Section 4: Properties Schema Designer
-					s.nsFormCard(c, p, func() string {
-						if zh {
-							return "4. 节点配置表单设计器 (Properties)"
-						}
-						return "4. Properties Form Schema"
-					}(), func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-							hint := "Exposed in Template Inspector via KEPHAL_NODE_PROPS_JSON"
-							addP := "+ Add Property"
-							if zh {
-								hint = "选中节点时自动渲染为配置表单并注入 KEPHAL_NODE_PROPS_JSON"
-								addP = "+ 添加参数"
-							}
-							ui.Text(c, hint).FontSize(10.5).TextColor(p.TextSubtle).Grow(1).SingleLine().Ellipsis("…")
-							ab := ui.ButtonBase(c.Key("ns-add-prop")).Label(addP).Height(22).Padding(0, 8).Radius(6).Center().
-								Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
-							ab.Children(func() { ui.Text(c, addP).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine() }).
-								OnClick(func() {
-									ns.editing.Properties = append(ns.editing.Properties, app.DAGNodeProperty{
-										Name:    fmt.Sprintf("param_%d", len(ns.editing.Properties)+1),
-										Label:   "参数标题",
-										Type:    "string",
-										Default: "",
-									})
-								})
-						})
-
-						delPropIdx := -1
-						for i := range ns.editing.Properties {
-							idx := i
-							pr := &ns.editing.Properties[idx]
-							ui.Row(c.Key(fmt.Sprintf("ns-prop-%s-%d", ns.loadedID, idx))).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
-								miniInput := func(subKey, ph string, val *string, mono bool) {
-									b := ui.Row(c).Grow(1).Basis(0).MinWidth(0).Height(27).Padding(0, 7).AlignItems(ui.Center)
-									styleGlassField(b, p, false)
-									b.Children(func() {
-										in := glassTextInput(c.Key(subKey), p, val).Placeholder(ph).PlaceholderColor(p.TextSubtle).
-											Label(ph).Grow(1).MinWidth(0).FontSize(11).TextColor(p.Text).FocusRing(false)
-										if mono {
-											in.Font(p.CodeFont)
-										}
-									})
-								}
-								miniInput(fmt.Sprintf("ns-pk-%s-%d", ns.loadedID, idx), "name", &pr.Name, true)
-								miniInput(fmt.Sprintf("ns-pl-%s-%d", ns.loadedID, idx), "label", &pr.Label, false)
-								// Cycle type pill (string -> number -> boolean -> file)
-								curType := pr.Type
-								if curType == "" {
-									curType = "string"
-								}
-								tb := ui.ButtonBase(c.Key(fmt.Sprintf("ns-pt-%d", idx))).Label(curType).
-									Height(26).Width(58).Radius(6).Center().Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.35)).Cursor(ui.CursorPointer)
-								tb.Children(func() {
-									ui.Text(c, curType).Font(p.CodeFont).FontSize(10).FontWeight(600).TextColor(p.Accent).SingleLine()
-								}).OnClick(func() {
-									switch pr.Type {
-									case "string", "":
-										pr.Type = "number"
-									case "number":
-										pr.Type = "boolean"
-									case "boolean":
-										pr.Type = "file"
-									default:
-										pr.Type = "string"
-									}
-								})
-								miniInput(fmt.Sprintf("ns-pd-%s-%d", ns.loadedID, idx), "default", &pr.Default, true)
-								db := ui.ButtonBase(c.Key(fmt.Sprintf("ns-pdel-%d", idx))).Label("Remove").Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer)
-								if db.Hovered() {
-									db.Background(p.DangerSurface)
-								}
-								db.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.Danger) }).
-									OnClick(func() { delPropIdx = idx })
-							})
-						}
-						if delPropIdx >= 0 {
-							ns.editing.Properties = append(ns.editing.Properties[:delPropIdx], ns.editing.Properties[delPropIdx+1:]...)
-						}
-					})
+			ui.ScrollView().Key("ns-form-scroll").Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Padding(12, 14, 24, 14)).Children(func() {
+				// Rebuild the form only when switching loaded plugin (never on keystroke inside inputs!).
+				ui.DynamicOn(func() string {
+					_ = wrx.nsRev.Get()
+					return ns.loadedID
+				}, func(_ string) {
+					s.renderNodeStudioFormBody()
 				})
 			})
 		})
 
 		// ── Pane 3 (~42% Right): Native Syntax-Highlighted Code IDE ──
-		ui.Column(c.Key("ns-code-pane")).Grow(1).Basis(0).MinWidth(340).FillHeight().MinHeight(0).Children(func() {
-			ui.Row(c).FillWidth().Height(42).Padding(0, 12).Gap(6).AlignItems(ui.Center).Shrink(0).
-				Background(p.Surface.Alpha(0.55)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+		ui.Column().Key("ns-code-pane").Style(style.Grow(1), style.Basis(0), style.MinWidth(340), style.Height(style.Fill), style.MinHeight(0)).Children(func() {
+			ui.Row().Style(
+				style.Width(style.Fill), style.Height(42), style.Padding(0, 12), style.Gap(6),
+				style.Align(style.Center), style.NoShrink(true),
+				style.Background(func() style.Color { return s.pal().Surface.Alpha(0.55) }),
+				style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+				style.BorderWidth(0, 0, 1, 0),
+			).Children(func() {
 				// Script / node.json mode toggle
-				scLbl, jsLbl := "Script", "node.json"
-				if zh {
-					scLbl = "脚本 / Prompt"
+				isJSONMode := func() bool {
+					_ = wrx.nsRev.Get()
+					return ns.jsonMode
 				}
-				modeBox := ui.Row(c).Padding(2).Gap(2).Radius(7.5).Shrink(0).Background(p.Surface).Border(1, p.BorderSubtle)
+				scLbl := func() string {
+					if s.isZH() {
+						return "脚本 / Prompt"
+					}
+					return "Script"
+				}
+				modeBox := ui.Row().Style(
+					style.Padding(2), style.Gap(2), style.Radius(7.5), style.NoShrink(true),
+					style.Background(func() style.Color { return s.pal().Surface }),
+					style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+				)
 				modeBox.Children(func() {
-					sb := ui.ButtonBase(c.Key("ns-tab-script")).Label(scLbl).Height(22).Padding(0, 8).Radius(5.5).Center().Shrink(0).Cursor(ui.CursorPointer)
-					if !ns.jsonMode {
-						sb.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.38))
-					}
-					sbFg := p.TextMuted
-					if !ns.jsonMode {
-						sbFg = p.Accent
-					}
-					sb.Children(func() { ui.Text(c, scLbl).FontSize(11).FontWeight(590).TextColor(sbFg).SingleLine() }).
-						OnClick(func() {
-							if !ns.jsonMode {
-								return
+					sb := ui.ButtonBase().Key("ns-tab-script").Label(scLbl).Style(
+						style.Height(22), style.Padding(0, 8), style.Radius(5.5),
+						style.Align(style.Center), style.Justify(style.Center),
+						style.NoShrink(true), style.Cursor(style.CursorPointer),
+						style.Dynamic(func() style.Attr {
+							p := s.pal()
+							if !isJSONMode() {
+								return style.Of(style.Background(p.AccentSurface), style.BorderWidth(1), style.BorderColor(p.Accent.Alpha(0.38)))
 							}
-							if err := s.collectNodeStudioFormIntoEditing(); err != nil {
-								ns.msg = "JSON: " + err.Error()
-								ns.msgErr = true
-								return
-							}
-							ns.jsonMode = false
-							s.resetNodeStudioCodeEditor(ns.editing.ScriptBody, ns.editing.ScriptName)
-						})
+							return style.Of(style.Background(style.Transparent), style.BorderWidth(0))
+						}),
+					)
+					sb.Children(func() {
+						ui.Text(scLbl).Style(
+							style.FontSize(11), style.FontWeight(590),
+							style.TextColor(func() style.Color {
+								if !isJSONMode() {
+									return s.pal().Accent
+								}
+								return s.pal().TextMuted
+							}),
+							style.SingleLine(true),
+						)
+					}).OnClick(func() {
+						if !ns.jsonMode {
+							return
+						}
+						if err := s.collectNodeStudioFormIntoEditing(); err != nil {
+							ns.msg = "JSON: " + err.Error()
+							ns.msgErr = true
+							s.bumpNS()
+							return
+						}
+						ns.jsonMode = false
+						s.resetNodeStudioCodeEditor(ns.editing.ScriptBody, ns.editing.ScriptName)
+						s.bumpNS()
+					})
 
-					jb := ui.ButtonBase(c.Key("ns-tab-json")).Label(jsLbl).Height(22).Padding(0, 8).Radius(5.5).Center().Shrink(0).Cursor(ui.CursorPointer)
-					if ns.jsonMode {
-						jb.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.38))
-					}
-					jbFg := p.TextMuted
-					if ns.jsonMode {
-						jbFg = p.Accent
-					}
-					jb.Children(func() { ui.Text(c, jsLbl).Font(p.CodeFont).FontSize(11).FontWeight(590).TextColor(jbFg).SingleLine() }).
-						OnClick(func() {
-							if ns.jsonMode {
-								return
+					jb := ui.ButtonBase().Key("ns-tab-json").Label("node.json").Style(
+						style.Height(22), style.Padding(0, 8), style.Radius(5.5),
+						style.Align(style.Center), style.Justify(style.Center),
+						style.NoShrink(true), style.Cursor(style.CursorPointer),
+						style.Dynamic(func() style.Attr {
+							p := s.pal()
+							if isJSONMode() {
+								return style.Of(style.Background(p.AccentSurface), style.BorderWidth(1), style.BorderColor(p.Accent.Alpha(0.38)))
 							}
-							_ = s.collectNodeStudioFormIntoEditing()
-							ns.jsonMode = true
-							raw, _ := json.MarshalIndent(ns.editing, "", "  ")
-							s.resetNodeStudioCodeEditor(string(raw)+"\n", "node.json")
-						})
+							return style.Of(style.Background(style.Transparent), style.BorderWidth(0))
+						}),
+					)
+					jb.Children(func() {
+						ui.Text("node.json").Style(
+							style.Font(func() string { return s.pal().CodeFont }),
+							style.FontSize(11), style.FontWeight(590),
+							style.TextColor(func() style.Color {
+								if isJSONMode() {
+									return s.pal().Accent
+								}
+								return s.pal().TextMuted
+							}),
+							style.SingleLine(true),
+						)
+					}).OnClick(func() {
+						if ns.jsonMode {
+							return
+						}
+						_ = s.collectNodeStudioFormIntoEditing()
+						ns.jsonMode = true
+						raw, _ := json.MarshalIndent(ns.editing, "", "  ")
+						s.resetNodeStudioCodeEditor(string(raw)+"\n", "node.json")
+						s.bumpNS()
+					})
 				})
 
-				ui.Spacer(c)
+				ui.Spacer()
 
-				testLbl, saveLbl := "Test", "Save"
-				if zh {
-					testLbl = "试跑"
-					saveLbl = "保存节点"
-				}
-				s.ghLiquidPillBtn(c, p, "ns-test-btn", testLbl, kubai.Zap(), false, false, false).
-					OnClick(s.testCurrentNodePlugin)
+				s.wbLiquidPillBtn("ns-test-btn", func() string {
+					if s.isZH() {
+						return "试跑"
+					}
+					return "Test"
+				}, kubai.Zap(), nil, false, false).OnClick(s.testCurrentNodePlugin)
 
-				lobeBtn(c, p, "ns-save-btn", saveLbl, btnOpts{
+				lobeBtn(s.pal, "ns-save-btn", func() string {
+					if s.isZH() {
+						return "保存节点"
+					}
+					return "Save"
+				}, btnOpts{
 					Variant: action.Primary,
 					Size:    ltheme.Small,
 					Icon:    kubai.Save(),
-					Loading: ns.saving,
+					LoadingFn: func() bool {
+						_ = wrx.nsRev.Get()
+						return ns.saving
+					},
 				}).OnClick(s.saveCurrentNodePlugin)
 
-				delBtn := ui.ButtonBase(c.Key("ns-del-btn")).Label("Delete").Size(26, 26).Radius(7).Center().Shrink(0).
-					Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.3)).Cursor(ui.CursorPointer)
-				delBtn.Children(func() { ui.Icon(c, kubai.Trash2()).FontSize(12).TextColor(p.Danger) }).
-					OnClick(s.deleteCurrentNodePlugin)
+				delBtn := ui.ButtonBase().Key("ns-del-btn").Label("Delete").Style(
+					style.Width(26), style.Height(26), style.Radius(7),
+					style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+					style.Background(func() style.Color { return s.pal().DangerSurface }),
+					style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().Danger.Alpha(0.3) }),
+					style.Cursor(style.CursorPointer),
+				)
+				delBtn.Children(func() {
+					ui.Icon(kubai.Trash2()).Style(style.FontSize(12), style.TextColor(func() style.Color { return s.pal().Danger }))
+				}).OnClick(s.deleteCurrentNodePlugin)
 			})
 
-			// Sleek IDE Breadcrumb & Filename Bar (no header overlap!)
-			ui.Row(c).FillWidth().Height(30).Padding(0, 12).Gap(6).AlignItems(ui.Center).Shrink(0).
-				Background(p.Surface.Alpha(0.32)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				ui.Icon(c, kubai.FileText()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
-				dirPrefix := "nodes/" + ns.editing.ID + "/"
-				ui.Text(c, dirPrefix).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				if ns.jsonMode {
-					ui.Text(c, "node.json").Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.Text).SingleLine()
-				} else {
-					fBox := ui.Row(c).Width(148).Height(22).Padding(0, 7).AlignItems(ui.Center)
-					styleGlassField(fBox, p, false)
-					fBox.Children(func() {
-						in := glassTextInput(c.Key("ns-script-name-"+ns.loadedID), p, &ns.editing.ScriptName).
-							Placeholder("entrypoint.sh").PlaceholderColor(p.TextSubtle).
-							Label("Script filename").Grow(1).MinWidth(0).Font(p.CodeFont).FontSize(11).TextColor(p.Text).FocusRing(false)
-						if in.Changed() && ns.codeEditor != nil && ns.codeEditor.Buffer != nil {
-							if lang := editor.LanguageFor(ns.editing.ScriptName); lang != nil {
-								ns.codeEditor.Buffer.SetLanguage(lang)
-							}
-						}
-					})
-				}
-				ui.Spacer(c)
-				if ns.msg != "" {
-					col := p.Success
-					if ns.msgErr {
-						col = p.Danger
+			// Sleek IDE Breadcrumb & Filename Bar
+			ui.Row().Style(
+				style.Width(style.Fill), style.Height(30), style.Padding(0, 12), style.Gap(6),
+				style.Align(style.Center), style.NoShrink(true),
+				style.Background(func() style.Color { return s.pal().Surface.Alpha(0.32) }),
+				style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+				style.BorderWidth(0, 0, 1, 0),
+			).Children(func() {
+				ui.Icon(kubai.FileText()).Style(style.FontSize(11.5), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.NoShrink(true))
+				ui.Text(func() string {
+					_ = wrx.nsRev.Get()
+					return "nodes/" + ns.editing.ID + "/"
+				}).Style(
+					style.Font(func() string { return s.pal().CodeFont }),
+					style.FontSize(11), style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+					style.SingleLine(true), style.NoShrink(true),
+				)
+				ui.DynamicOn(func() string {
+					_ = wrx.nsRev.Get()
+					return fmt.Sprintf("%s|%v", ns.loadedID, ns.jsonMode)
+				}, func(_ string) {
+					if ns.jsonMode {
+						ui.Text("node.json").Style(
+							style.Font(func() string { return s.pal().CodeFont }),
+							style.FontSize(11), style.FontWeight(600),
+							style.TextColor(func() style.Color { return s.pal().Text }),
+							style.SingleLine(true),
+						)
+					} else {
+						scriptSig := ui.NewSignal(ns.editing.ScriptName)
+						fBox := ui.Row().Style(style.Width(148), style.Height(22), style.Padding(0, 7), style.Align(style.Center))
+						styleGlassField(fBox, s.pal, nil)
+						fBox.Children(func() {
+							in := glassTextInput(s.pal, scriptSig)
+							in.Placeholder("entrypoint.sh")
+							in.OnChange(func() {
+								ns.editing.ScriptName = scriptSig.Peek()
+								if ns.codeEditor != nil && ns.codeEditor.Buffer != nil {
+									if lang := editor.LanguageFor(ns.editing.ScriptName); lang != nil {
+										ns.codeEditor.Buffer.SetLanguage(lang)
+										ns.codeEditor.Refresh()
+									}
+								}
+							})
+							in.Key("ns-script-name-"+ns.loadedID).Label("Script filename").FocusRing(false).Style(
+								style.PlaceholderColor(func() style.Color { return s.pal().TextSubtle }),
+								style.Grow(1), style.MinWidth(0),
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontSize(11),
+								style.TextColor(func() style.Color { return s.pal().Text }),
+							)
+						})
 					}
-					ui.Text(c, ns.msg).Font(p.CodeFont).FontSize(10.5).TextColor(col).SingleLine().Ellipsis("…")
-				}
+				})
+				ui.Spacer()
+				ui.Dynamic(func() {
+					_ = wrx.nsRev.Get()
+					if ns.msg == "" {
+						return
+					}
+					msgErr := ns.msgErr
+					ui.Text(ns.msg).Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(10.5),
+						style.TextColor(func() style.Color {
+							if msgErr {
+								return s.pal().Danger
+							}
+							return s.pal().Success
+						}),
+						style.SingleLine(true), style.Ellipsis("…"),
+					)
+				})
 			})
 
 			if ns.codeEditor == nil {
 				s.resetNodeStudioCodeEditor(ns.editing.ScriptBody, ns.editing.ScriptName)
 			}
-			ns.codeEditor.Font.Family = p.CodeFont
-			edTheme := p.editorTheme(c.Theme())
-			edTheme.Background = p.CodeBg
-			edTheme.ActiveLine = p.Accent.Alpha(0.06)
-			ns.codeEditor.Theme = edTheme
-			editor.View(c.Key("ns-code-editor-"+ns.loadedID), ns.codeEditor).Grow(1).FillWidth().MinHeight(0)
+			ui.Effect(func() {
+				p := s.pal()
+				native := ui.Current().Theme()
+				_ = wrx.nsRev.Get()
+				if ns.codeEditor == nil {
+					return
+				}
+				ns.codeEditor.Font.Family = p.CodeFont
+				edTheme := p.editorTheme(native)
+				edTheme.Background = p.CodeBg
+				edTheme.ActiveLine = p.Accent.Alpha(0.06)
+				ns.codeEditor.Theme = edTheme
+				ns.codeEditor.Refresh()
+			})
+			ui.DynamicOn(func() uint64 {
+				_ = wrx.nsRev.Get()
+				return ns.editorGen
+			}, func(_ uint64) {
+				if ns.codeEditor == nil {
+					s.resetNodeStudioCodeEditor(ns.editing.ScriptBody, ns.editing.ScriptName)
+				}
+				editor.View(ns.codeEditor).Key("ns-code-editor-"+ns.loadedID).Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0))
+			})
 		})
 	})
 }
 
-func (s *desktop) nsFormCard(c *ui.Context, p palette, title string, body func()) {
-	ui.Column(c).FillWidth().Padding(12, 14).Gap(9).Radius(11).
-		Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
-		ui.Text(c, title).FontSize(12).FontWeight(640).TextColor(p.Text)
+func (s *desktop) renderNodeStudioFormBody() {
+	ns := &s.workbench.dag.ns
+	wrx := s.wbRx()
+	outputsRev := ui.NewSignal(uint64(0))
+	mountsRev := ui.NewSignal(uint64(0))
+	propsRev := ui.NewSignal(uint64(0))
+	choiceRev := ui.NewSignal(uint64(0))
+
+	ui.Column().Style(style.Width(style.Fill), style.Gap(12)).Children(func() {
+		// Section 1: Identity & Category
+		s.nsFormCard(func() string {
+			if s.isZH() {
+				return "1. 基础标识"
+			}
+			return "1. Identity"
+		}, func() {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+				ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0)).Children(func() {
+					dagFieldBox(s.pal, "ns-id-"+ns.loadedID, func() string {
+						if s.isZH() {
+							return "插件 ID (目录名)"
+						}
+						return "Plugin ID"
+					}, &ns.editing.ID, true, nil, nil)
+				})
+				ui.Column().Style(style.Width(86), style.NoShrink(true)).Children(func() {
+					dagFieldBox(s.pal, "ns-ver-"+ns.loadedID, func() string {
+						if s.isZH() {
+							return "版本号"
+						}
+						return "Version"
+					}, &ns.editing.Version, true, nil, nil)
+				})
+			})
+			dagFieldBox(s.pal, "ns-name-"+ns.loadedID, func() string {
+				if s.isZH() {
+					return "节点显示名称"
+				}
+				return "Display Name"
+			}, &ns.editing.Name, false, nil, nil)
+			dagFieldBox(s.pal, "ns-desc-"+ns.loadedID, func() string {
+				if s.isZH() {
+					return "功能描述"
+				}
+				return "Description"
+			}, &ns.editing.Description, false, nil, nil)
+
+			// Category pills
+			ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+				ui.Text(func() string {
+					if s.isZH() {
+						return "节点分类"
+					}
+					return "Category"
+				}).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
+				ui.Row().Style(style.Width(style.Fill), style.Wrap(true), style.Gap(5)).Children(func() {
+					for _, cat := range []struct{ id, zh, en string }{
+						{"agent", "AI 角色", "Agent"},
+						{"exec", "脚本工具", "Exec"},
+						{"verification", "黑盒验收", "Blackbox"},
+						{"judge", "门禁判断", "Judge"},
+						{"trigger", "触发入口", "Trigger"},
+						{"gate", "人工审批", "Gate"},
+					} {
+						ct := cat
+						isAct := func() bool {
+							_ = choiceRev.Get()
+							_ = wrx.nsRev.Get()
+							return ns.editing.Category == ct.id
+						}
+						lblFn := func() string {
+							if s.isZH() {
+								return ct.zh
+							}
+							return ct.en
+						}
+						vis0 := resolveDAGKindVisual(ct.id, s.palPeek())
+						btn := ui.ButtonBase().Key("ns-cat-"+ct.id).Label(lblFn).Style(
+							style.Height(24), style.Padding(0, 8), style.Gap(4.5), style.Radius(6.5),
+							style.Align(style.Center), style.Cursor(style.CursorPointer),
+							style.BorderWidth(1),
+							style.Dynamic(func() style.Attr {
+								p := s.pal()
+								if isAct() {
+									vis := resolveDAGKindVisual(ct.id, p)
+									return style.Of(style.Background(vis.color.Alpha(0.16)), style.BorderColor(vis.color.Alpha(0.55)))
+								}
+								return style.Of(style.Background(p.Surface), style.BorderColor(p.BorderSubtle))
+							}),
+						)
+						fgFn := func() style.Color {
+							p := s.pal()
+							if isAct() {
+								return resolveDAGKindVisual(ct.id, p).color
+							}
+							return p.TextMuted
+						}
+						btn.Children(func() {
+							ui.Icon(vis0.icon).Style(style.FontSize(11), style.TextColor(fgFn), style.NoShrink(true))
+							ui.Text(lblFn).Style(style.FontSize(11), style.FontWeight(560), style.TextColor(fgFn), style.SingleLine(true))
+						}).OnClick(func() {
+							ns.editing.Category = ct.id
+							choiceRev.Set(choiceRev.Peek() + 1)
+						})
+					}
+				})
+			})
+		})
+
+		// Section 2: Ports
+		s.nsFormCard(func() string {
+			if s.isZH() {
+				return "2. 输入桩与多分支输出桩 (Ports)"
+			}
+			return "2. Input & Output Ports"
+		}, func() {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+				ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0)).Children(func() {
+					dagFieldBox(s.pal, "ns-in-"+ns.loadedID, func() string { return "Inputs" }, &ns.inputsDraft, true, nil, nil)
+				})
+				ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0)).Children(func() {
+					dagFieldBox(s.pal, "ns-out-"+ns.loadedID, func() string { return "Outputs" }, &ns.outputsDraft, true, func() {
+						outputsRev.Set(outputsRev.Peek() + 1)
+					}, nil)
+				})
+			})
+			ui.Dynamic(func() {
+				_ = outputsRev.Get()
+				_ = choiceRev.Get()
+				p := s.pal()
+				if outs := splitCommaTrimmed(ns.outputsDraft); len(outs) > 0 {
+					ui.Row().Style(style.Width(style.Fill), style.Wrap(true), style.Gap(4)).Children(func() {
+						hue := resolveDAGKindVisual(ns.editing.Category, p).color
+						for _, op := range outs {
+							nebulaStatusPill(op, hue)
+						}
+					})
+				}
+			})
+		})
+
+		// Section 3: Runner & Sandbox Isolation
+		s.nsFormCard(func() string {
+			if s.isZH() {
+				return "3. 执行器与沙盒挂载 (Runner & Sandbox)"
+			}
+			return "3. Runner & Sandbox"
+		}, func() {
+			// Runner kind
+			ui.Row().Style(style.Width(style.Fill), style.Wrap(true), style.Gap(4), style.Align(style.Center)).Children(func() {
+				ui.Text(func() string {
+					if s.isZH() {
+						return "形态:"
+					}
+					return "Kind:"
+				}).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.Width(42))
+				for _, rk := range []string{"exec", "agent", "jev", "human"} {
+					k := rk
+					isAct := func() bool {
+						_ = choiceRev.Get()
+						return ns.editing.Runner.Kind == k
+					}
+					btn := ui.ButtonBase().Key("ns-rkind-"+k).Label(k).Style(
+						style.Height(23), style.Padding(0, 8), style.Radius(6),
+						style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+						style.BorderWidth(1),
+						style.Dynamic(func() style.Attr {
+							p := s.pal()
+							if isAct() {
+								return style.Of(style.Background(p.AccentSurface), style.BorderColor(p.Accent.Alpha(0.5)))
+							}
+							return style.Of(style.Background(p.Surface), style.BorderColor(p.BorderSubtle))
+						}),
+					)
+					btn.Children(func() {
+						ui.Text(k).Style(
+							style.Font(func() string { return s.pal().CodeFont }),
+							style.FontSize(10.5), style.FontWeight(600),
+							style.TextColor(func() style.Color {
+								if isAct() {
+									return s.pal().Accent
+								}
+								return s.pal().TextMuted
+							}),
+							style.SingleLine(true),
+						)
+					}).OnClick(func() {
+						ns.editing.Runner.Kind = k
+						choiceRev.Set(choiceRev.Peek() + 1)
+					})
+				}
+			})
+
+			// Runtime
+			ui.Row().Style(style.Width(style.Fill), style.Wrap(true), style.Gap(4), style.Align(style.Center)).Children(func() {
+				ui.Text(func() string {
+					if s.isZH() {
+						return "运行:"
+					}
+					return "Run:"
+				}).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.Width(42))
+				for _, rt := range []string{"shell", "claude", "codex", "agy", "pi", "dim", "mude-1.0", "human"} {
+					rID := rt
+					isAct := func() bool {
+						_ = choiceRev.Get()
+						return ns.editing.Runner.Runtime == rID
+					}
+					btn := ui.ButtonBase().Key("ns-rrt-"+rID).Label(rID).Style(
+						style.Height(23), style.Padding(0, 7), style.Radius(6),
+						style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+						style.BorderWidth(1),
+						style.Dynamic(func() style.Attr {
+							p := s.pal()
+							if isAct() {
+								return style.Of(style.Background(p.AccentSurface), style.BorderColor(p.Accent.Alpha(0.5)))
+							}
+							return style.Of(style.Background(p.Surface), style.BorderColor(p.BorderSubtle))
+						}),
+					)
+					btn.Children(func() {
+						ui.Text(dagRunnerDisplayShort(rID)).Style(
+							style.FontSize(10.5), style.FontWeight(560),
+							style.TextColor(func() style.Color {
+								if isAct() {
+									return s.pal().Text
+								}
+								return s.pal().TextMuted
+							}),
+							style.SingleLine(true),
+						)
+					}).OnClick(func() {
+						ns.editing.Runner.Runtime = rID
+						choiceRev.Set(choiceRev.Peek() + 1)
+					})
+				}
+			})
+
+			// Sandbox Mode
+			ui.Row().Style(style.Width(style.Fill), style.Wrap(true), style.Gap(4), style.Align(style.Center)).Children(func() {
+				ui.Text(func() string {
+					if s.isZH() {
+						return "沙盒:"
+					}
+					return "Mode:"
+				}).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.Width(42))
+				for _, sm := range []string{"worktree", "container", "readonly", "host", "blackboard"} {
+					m := sm
+					isAct := func() bool {
+						_ = choiceRev.Get()
+						return ns.editing.Sandbox.Mode == m
+					}
+					btn := ui.ButtonBase().Key("ns-sb-"+m).Label(m).Style(
+						style.Height(23), style.Padding(0, 7.5), style.Radius(6),
+						style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+						style.BorderWidth(1),
+						style.Dynamic(func() style.Attr {
+							p := s.pal()
+							if isAct() {
+								return style.Of(style.Background(p.AccentSurface), style.BorderColor(p.Accent.Alpha(0.5)))
+							}
+							return style.Of(style.Background(p.Surface), style.BorderColor(p.BorderSubtle))
+						}),
+					)
+					btn.Children(func() {
+						ui.Text(m).Style(
+							style.Font(func() string { return s.pal().CodeFont }),
+							style.FontSize(10.5), style.FontWeight(560),
+							style.TextColor(func() style.Color {
+								if isAct() {
+									return s.pal().Accent
+								}
+								return s.pal().TextMuted
+							}),
+							style.SingleLine(true),
+						)
+					}).OnClick(func() {
+						ns.editing.Sandbox.Mode = m
+						choiceRev.Set(choiceRev.Peek() + 1)
+					})
+				}
+			})
+
+			dagFieldBox(s.pal, "ns-cmd-"+ns.loadedID, func() string {
+				if s.isZH() {
+					return "启动命令 (exec 节点有效)"
+				}
+				return "Entrypoint Command"
+			}, &ns.cmdDraft, true, nil, nil)
+
+			// Hardware passthrough switches
+			ui.Row().Style(style.Width(style.Fill), style.Gap(16), style.Align(style.Center)).Children(func() {
+				gpuLbl := func() string {
+					if s.isZH() {
+						return "GPU 渲染直通"
+					}
+					return "GPU (/dev/dri)"
+				}
+				audLbl := func() string {
+					if s.isZH() {
+						return "虚拟声卡"
+					}
+					return "Dummy Audio"
+				}
+				ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+					nebulaToggleSwitch(s.pal, "ns-gpu-sw", gpuLbl, func() bool {
+						_ = choiceRev.Get()
+						return ns.editing.Sandbox.GPU
+					}, false, func(v bool) {
+						ns.editing.Sandbox.GPU = v
+						choiceRev.Set(choiceRev.Peek() + 1)
+					})
+					ui.Text(gpuLbl).Style(style.FontSize(11.5), style.TextColor(func() style.Color { return s.pal().TextMuted }), style.SingleLine(true))
+				})
+				ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+					nebulaToggleSwitch(s.pal, "ns-audio-sw", audLbl, func() bool {
+						_ = choiceRev.Get()
+						return ns.editing.Sandbox.DummyAudio
+					}, false, func(v bool) {
+						ns.editing.Sandbox.DummyAudio = v
+						choiceRev.Set(choiceRev.Peek() + 1)
+					})
+					ui.Text(audLbl).Style(style.FontSize(11.5), style.TextColor(func() style.Color { return s.pal().TextMuted }), style.SingleLine(true))
+				})
+			})
+
+			// Dynamic Mount Rules
+			ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
+					ui.Text(func() string {
+						if s.isZH() {
+							return "目录隔离挂载规则"
+						}
+						return "Mounts (rw / ro / deny)"
+					}).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.Grow(1))
+					addM := func() string {
+						if s.isZH() {
+							return "+ 添加规则"
+						}
+						return "+ Mount"
+					}
+					ab := ui.ButtonBase().Key("ns-add-mount").Label(addM).Style(
+						style.Height(21), style.Padding(0, 7), style.Radius(5.5),
+						style.Align(style.Center), style.Justify(style.Center),
+						style.Background(func() style.Color { return s.pal().Surface }),
+						style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+						style.Cursor(style.CursorPointer),
+					)
+					ab.Children(func() {
+						ui.Text(addM).Style(style.FontSize(10.5), style.FontWeight(580), style.TextColor(func() style.Color { return s.pal().Accent }), style.SingleLine(true))
+					}).OnClick(func() {
+						ns.editing.Sandbox.Mounts = append(ns.editing.Sandbox.Mounts, app.DAGNodeMount{Path: "src", Access: "rw"})
+						mountsRev.Set(mountsRev.Peek() + 1)
+					})
+				})
+				ui.DynamicOn(mountsRev.Get, func(_ uint64) {
+					for i := range ns.editing.Sandbox.Mounts {
+						idx := i
+						pathSig := ui.NewSignal(ns.editing.Sandbox.Mounts[idx].Path)
+						accSig := ui.NewSignal(ns.editing.Sandbox.Mounts[idx].Access)
+						ui.Row().Key(fmt.Sprintf("ns-mnt-%s-%d", ns.loadedID, idx)).Style(style.Width(style.Fill), style.Gap(5), style.Align(style.Center)).Children(func() {
+							pBox := ui.Row().Style(style.Grow(1), style.Height(27), style.Padding(0, 8), style.Align(style.Center))
+							styleGlassField(pBox, s.pal, nil)
+							pBox.Children(func() {
+								in := glassTextInput(s.pal, pathSig)
+								in.Placeholder("src / tests")
+								in.OnChange(func() {
+									if idx < len(ns.editing.Sandbox.Mounts) {
+										ns.editing.Sandbox.Mounts[idx].Path = pathSig.Peek()
+									}
+								})
+								in.Key(fmt.Sprintf("ns-mnt-path-%s-%d", ns.loadedID, idx)).Label("Mount path").FocusRing(false).Style(
+									style.PlaceholderColor(func() style.Color { return s.pal().TextSubtle }),
+									style.Grow(1), style.MinWidth(0),
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontSize(11),
+									style.TextColor(func() style.Color { return s.pal().Text }),
+								)
+							})
+							for _, acc := range []string{"rw", "ro", "deny"} {
+								a := acc
+								colFn := func() style.Color {
+									p := s.pal()
+									switch a {
+									case "deny":
+										return p.Danger
+									case "ro":
+										return p.Info
+									default:
+										return p.Accent
+									}
+								}
+								ab := ui.ButtonBase().Key(fmt.Sprintf("ns-mnt-acc-%d-%s", idx, a)).Label(a).Style(
+									style.Height(25), style.Padding(0, 7), style.Radius(6),
+									style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+									style.BorderWidth(1),
+									style.Dynamic(func() style.Attr {
+										p := s.pal()
+										if accSig.Get() == a {
+											c := colFn()
+											return style.Of(style.Background(c.Alpha(0.16)), style.BorderColor(c.Alpha(0.5)))
+										}
+										return style.Of(style.Background(p.Surface), style.BorderColor(p.BorderSubtle))
+									}),
+								)
+								ab.Children(func() {
+									ui.Text(a).Style(
+										style.Font(func() string { return s.pal().CodeFont }),
+										style.FontSize(10.5), style.FontWeight(620),
+										style.TextColor(func() style.Color {
+											if accSig.Get() == a {
+												return colFn()
+											}
+											return s.pal().TextSubtle
+										}),
+										style.SingleLine(true),
+									)
+								}).OnClick(func() {
+									if idx < len(ns.editing.Sandbox.Mounts) {
+										ns.editing.Sandbox.Mounts[idx].Access = a
+										accSig.Set(a)
+									}
+								})
+							}
+							db := ui.ButtonBase().Key(fmt.Sprintf("ns-mnt-del-%d", idx)).Label("Remove").Style(
+								style.Width(24), style.Height(24), style.Radius(6),
+								style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+								style.Dynamic(func() style.Attr { return style.Hover(style.Background(s.pal().DangerSurface)) }),
+							)
+							db.Children(func() {
+								ui.Icon(kubai.X()).Style(style.FontSize(11), style.TextColor(func() style.Color { return s.pal().Danger }))
+							}).OnClick(func() {
+								if idx < len(ns.editing.Sandbox.Mounts) {
+									ns.editing.Sandbox.Mounts = append(ns.editing.Sandbox.Mounts[:idx], ns.editing.Sandbox.Mounts[idx+1:]...)
+									mountsRev.Set(mountsRev.Peek() + 1)
+								}
+							})
+						})
+					}
+				})
+			})
+		})
+
+		// Section 4: Properties Schema Designer
+		s.nsFormCard(func() string {
+			if s.isZH() {
+				return "4. 节点配置表单设计器 (Properties)"
+			}
+			return "4. Properties Form Schema"
+		}, func() {
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
+				ui.Text(func() string {
+					if s.isZH() {
+						return "选中节点时自动渲染为配置表单并注入 KEPHAL_NODE_PROPS_JSON"
+					}
+					return "Exposed in Template Inspector via KEPHAL_NODE_PROPS_JSON"
+				}).Style(style.FontSize(10.5), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.Grow(1), style.SingleLine(true), style.Ellipsis("…"))
+				addP := func() string {
+					if s.isZH() {
+						return "+ 添加参数"
+					}
+					return "+ Add Property"
+				}
+				ab := ui.ButtonBase().Key("ns-add-prop").Label(addP).Style(
+					style.Height(22), style.Padding(0, 8), style.Radius(6),
+					style.Align(style.Center), style.Justify(style.Center),
+					style.Background(func() style.Color { return s.pal().Surface }),
+					style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+					style.Cursor(style.CursorPointer),
+				)
+				ab.Children(func() {
+					ui.Text(addP).Style(style.FontSize(10.5), style.FontWeight(580), style.TextColor(func() style.Color { return s.pal().Accent }), style.SingleLine(true))
+				}).OnClick(func() {
+					ns.editing.Properties = append(ns.editing.Properties, app.DAGNodeProperty{
+						Name:    fmt.Sprintf("param_%d", len(ns.editing.Properties)+1),
+						Label:   "参数标题",
+						Type:    "string",
+						Default: "",
+					})
+					propsRev.Set(propsRev.Peek() + 1)
+				})
+			})
+
+			ui.DynamicOn(propsRev.Get, func(_ uint64) {
+				for i := range ns.editing.Properties {
+					idx := i
+					initType := ns.editing.Properties[idx].Type
+					if initType == "" {
+						initType = "string"
+					}
+					typeSig := ui.NewSignal(initType)
+					ui.Row().Key(fmt.Sprintf("ns-prop-%s-%d", ns.loadedID, idx)).Style(style.Width(style.Fill), style.Gap(5), style.Align(style.Center)).Children(func() {
+						miniInput := func(subKey, ph, initVal string, mono bool, setVal func(string)) {
+							sig := ui.NewSignal(initVal)
+							b := ui.Row().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(27), style.Padding(0, 7), style.Align(style.Center))
+							styleGlassField(b, s.pal, nil)
+							b.Children(func() {
+								in := glassTextInput(s.pal, sig)
+								in.Placeholder(ph)
+								in.OnChange(func() {
+									setVal(sig.Peek())
+								})
+								attrs := []style.Attr{
+									style.PlaceholderColor(func() style.Color { return s.pal().TextSubtle }),
+									style.Grow(1), style.MinWidth(0), style.FontSize(11),
+									style.TextColor(func() style.Color { return s.pal().Text }),
+								}
+								if mono {
+									attrs = append(attrs, style.Font(func() string { return s.pal().CodeFont }))
+								}
+								in.Key(subKey).Label(ph).FocusRing(false).Style(attrs...)
+							})
+						}
+						miniInput(fmt.Sprintf("ns-pk-%s-%d", ns.loadedID, idx), "name", ns.editing.Properties[idx].Name, true, func(v string) {
+							if idx < len(ns.editing.Properties) {
+								ns.editing.Properties[idx].Name = v
+							}
+						})
+						miniInput(fmt.Sprintf("ns-pl-%s-%d", ns.loadedID, idx), "label", ns.editing.Properties[idx].Label, false, func(v string) {
+							if idx < len(ns.editing.Properties) {
+								ns.editing.Properties[idx].Label = v
+							}
+						})
+						// Cycle type pill (string -> number -> boolean -> file)
+						tb := ui.ButtonBase().Key(fmt.Sprintf("ns-pt-%d", idx)).Label(typeSig).Style(
+							style.Height(26), style.Width(58), style.Radius(6),
+							style.Align(style.Center), style.Justify(style.Center),
+							style.Background(func() style.Color { return s.pal().AccentSurface }),
+							style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().Accent.Alpha(0.35) }),
+							style.Cursor(style.CursorPointer),
+						)
+						tb.Children(func() {
+							ui.Text(typeSig).Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontSize(10), style.FontWeight(600),
+								style.TextColor(func() style.Color { return s.pal().Accent }),
+								style.SingleLine(true),
+							)
+						}).OnClick(func() {
+							if idx >= len(ns.editing.Properties) {
+								return
+							}
+							var next string
+							switch ns.editing.Properties[idx].Type {
+							case "string", "":
+								next = "number"
+							case "number":
+								next = "boolean"
+							case "boolean":
+								next = "file"
+							default:
+								next = "string"
+							}
+							ns.editing.Properties[idx].Type = next
+							typeSig.Set(next)
+						})
+						miniInput(fmt.Sprintf("ns-pd-%s-%d", ns.loadedID, idx), "default", ns.editing.Properties[idx].Default, true, func(v string) {
+							if idx < len(ns.editing.Properties) {
+								ns.editing.Properties[idx].Default = v
+							}
+						})
+						db := ui.ButtonBase().Key(fmt.Sprintf("ns-pdel-%d", idx)).Label("Remove").Style(
+							style.Width(24), style.Height(24), style.Radius(6),
+							style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+							style.Dynamic(func() style.Attr { return style.Hover(style.Background(s.pal().DangerSurface)) }),
+						)
+						db.Children(func() {
+							ui.Icon(kubai.X()).Style(style.FontSize(11), style.TextColor(func() style.Color { return s.pal().Danger }))
+						}).OnClick(func() {
+							if idx < len(ns.editing.Properties) {
+								ns.editing.Properties = append(ns.editing.Properties[:idx], ns.editing.Properties[idx+1:]...)
+								propsRev.Set(propsRev.Peek() + 1)
+							}
+						})
+					})
+				}
+			})
+		})
+	})
+}
+
+func (s *desktop) nsFormCard(title func() string, body func()) {
+	ui.Column().Style(
+		style.Width(style.Fill), style.Padding(12, 14), style.Gap(9), style.Radius(11),
+		style.Background(func() style.Color { return s.pal().SurfaceRaised }),
+		style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+	).Children(func() {
+		ui.Text(title).Style(style.FontSize(12), style.FontWeight(640), style.TextColor(func() style.Color { return s.pal().Text }))
 		body()
 	})
 }

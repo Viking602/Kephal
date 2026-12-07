@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -34,14 +35,17 @@ var (
 // useCustomWindowsCaption reports whether Kephal should draw concentric Liquid Glass
 // Minimize / Maximize / Close controls inside the floating topbar capsule (Windows with
 // mygo.WindowOptions.HideWindowButtons=true, plus explicit test opt-in).
-func (s *desktop) useCustomWindowsCaption(c *ui.Context) bool {
-	if s.winFullScreen {
+func (s *desktop) useCustomWindowsCaption() bool {
+	rx := s.rxInit()
+	if rx.winFullScreen.Get() {
 		return false
 	}
-	bar := c.TitleBar()
-	if bar.Left > 0 || bar.Right > 0 {
-		// Native system controls (macOS traffic lights or OS caption bar) are active.
-		return false
+	if c := s.currentViewCtx(); c != nil {
+		bar := c.TitleBar().Get()
+		if bar.Left > 0 || bar.Right > 0 {
+			// Native system controls (macOS traffic lights or OS caption bar) are active.
+			return false
+		}
 	}
 	if s.forceCustomWinControls {
 		return true
@@ -52,8 +56,9 @@ func (s *desktop) useCustomWindowsCaption(c *ui.Context) bool {
 // hasModalCoveringTopbar prevents the invisible Win32 Snap-Layout HTMAXBUTTON overlay
 // from intercepting pointer hover/clicks while a modal overlay covers the workbench.
 func (s *desktop) hasModalCoveringTopbar() bool {
-	return s.settings || s.paletteOpen || s.picker.open || s.imageViewer.open ||
-		s.handoff.open || s.reviewOpen || s.needsConfirm
+	rx := s.rxInit()
+	return rx.settings.Get() || rx.paletteOpen.Get() || rx.pickerOpen.Get() ||
+		rx.imageViewerOpen.Get() || rx.handoffOpen.Get() || rx.reviewOpen.Get() || rx.needsConfirm.Get()
 }
 
 func (s *desktop) triggerWindowMinimize() {
@@ -77,9 +82,11 @@ func (s *desktop) triggerWindowMaximizeToggle() {
 	if s.win.IsMaximized() {
 		s.win.Unmaximize()
 		s.winMaximized = false
+		s.rxInit().winMaximized.Set(false)
 	} else {
 		s.win.Maximize()
 		s.winMaximized = true
+		s.rxInit().winMaximized.Set(true)
 	}
 }
 
@@ -93,75 +100,98 @@ func (s *desktop) triggerWindowClose() {
 	}
 }
 
+var winCaptionBtnTransition = &ui.Transition{
+	Animation: ui.Animation{Duration: 80 * time.Millisecond, Ease: ui.EaseOut},
+	Colors:    true,
+}
+
 // renderWindowsCaptionControls renders concentric 32x28px rounded (8px radius) window
 // control buttons seated cleanly inside the 40px (14px radius) floating Liquid Glass
 // topbar capsule (6px top/bottom/right margin => exact concentric 14-6=8px corner arc).
 // Marking the maximize button with .MaximizeButton() preserves native Windows 11 Snap Layouts.
-func (s *desktop) renderWindowsCaptionControls(c *ui.Context, p palette, keyPrefix string, allowSnap bool) {
-	inactive := s.windowStateInit && !s.windowFocused
-	restFg := p.TextMuted
-	if inactive {
-		restFg = p.TextSubtle.Alpha(0.72)
-	}
-	hoverBg := ui.RGBA(20, 24, 34, 0.075)
-	pressBg := ui.RGBA(20, 24, 34, 0.13)
-	if p.Dark {
-		hoverBg = ui.RGBA(255, 255, 255, 0.11)
-		pressBg = ui.RGBA(255, 255, 255, 0.17)
-	}
-	closeHoverBg := ui.Hex("#C42B1C")
-	closePressBg := ui.Hex("#C42B1C").Alpha(0.84)
-	closeHoverFg := ui.Hex("#FFFFFF")
+func (s *desktop) renderWindowsCaptionControls(keyPrefix string, allowSnap func() bool) {
+	rx := s.rxInit()
+	closeHoverBg := style.Hex("#C42B1C")
+	closePressBg := style.Hex("#C42B1C").Alpha(0.84)
+	closeHoverFg := style.Hex("#FFFFFF")
 
-	btnTrans := ui.ElementTransition{Duration: 80 * time.Millisecond, Colors: true}
-	if s.reduceMotion(c) || p.Transition.Duration < 0 {
-		btnTrans = ui.ElementTransition{Duration: -1, Colors: true}
-	}
-
-	ui.Row(c.Key(keyPrefix)).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+	ui.Row().Key(keyPrefix).Style(style.Gap(2), style.Align(style.Center), style.NoShrink(true)).Children(func() {
 		// Subtle vertical hairline separating workbench dock toggles from window controls.
-		ui.Box(c).Width(1).Height(14).Background(p.BorderStrong.Alpha(0.36)).Margin(0, 4, 0, 2).Shrink(0)
+		ui.Box().Style(
+			style.Width(1), style.Height(14),
+			style.Background(func() style.Color { return s.pal().BorderStrong.Alpha(0.36) }),
+			style.Margin(0, 4, 0, 2), style.NoShrink(true),
+		)
 
-		renderBtn := func(key, label string, glyph *ui.SVG, isClose, isMax bool, onClick func()) {
-			btn := ui.ButtonBase(c.Key(key)).Label(label).
-				Size(32, 28).Radius(radiusControl).Center().Shrink(0).
-				Cursor(ui.CursorPointer)
-			btn.Transition(btnTrans)
-			if isMax && allowSnap {
+		renderBtn := func(key string, label func() string, glyph func() *ui.SVG, isClose, withSnap bool, onClick func()) {
+			btnStyle := style.Dynamic(func() style.Attr {
+				p := s.pal()
+				inactive := s.windowStateInit && !rx.windowFocused.Get()
+				restFg := p.TextMuted
+				if inactive {
+					restFg = p.TextSubtle.Alpha(0.72)
+				}
+				hoverBg := style.RGBA(20, 24, 34, 0.075)
+				pressBg := style.RGBA(20, 24, 34, 0.13)
+				if p.Dark {
+					hoverBg = style.RGBA(255, 255, 255, 0.11)
+					pressBg = style.RGBA(255, 255, 255, 0.17)
+				}
+				var animAttr style.Attr
+				if !p.ReduceMotion && !p.InstantTransition {
+					animAttr = ui.Animate(winCaptionBtnTransition)
+				}
+				if isClose {
+					return style.Of(
+						style.Background(style.Transparent),
+						style.TextColor(restFg),
+						style.Hover(style.Background(closeHoverBg), style.TextColor(closeHoverFg)),
+						style.Pressed(style.Background(closePressBg), style.TextColor(closeHoverFg)),
+						animAttr,
+					)
+				}
+				return style.Of(
+					style.Background(style.Transparent),
+					style.TextColor(restFg),
+					style.Hover(style.Background(hoverBg), style.TextColor(p.Text)),
+					style.Pressed(style.Background(pressBg), style.TextColor(p.Text)),
+					animAttr,
+				)
+			})
+			btn := ui.ButtonBase().Key(key).Label(label).Style(
+				style.Width(32), style.Height(28),
+				style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Center),
+				style.NoShrink(true), style.Cursor(style.CursorPointer),
+				btnStyle,
+			)
+			if withSnap {
 				btn.MaximizeButton()
 			}
-			bg := ui.Transparent
-			fg := restFg
-			switch {
-			case btn.Pressed() && isClose:
-				bg = closePressBg
-				fg = closeHoverFg
-			case btn.Hovered() && isClose:
-				bg = closeHoverBg
-				fg = closeHoverFg
-			case btn.Pressed():
-				bg = pressBg
-				fg = p.Text
-			case btn.Hovered():
-				bg = hoverBg
-				fg = p.Text
-			}
-			btn.Background(bg)
 			btn.Children(func() {
-				ui.Icon(c, glyph).FontSize(11.5).TextColor(fg).Transition(btnTrans)
+				ui.Icon(glyph).Style(style.FontSize(11.5))
 			}).OnClick(onClick)
 		}
 
-		renderBtn(keyPrefix+"-min", s.tr("Minimize"), winCaptionMinimizeSVG.get(), false, false, s.triggerWindowMinimize)
-
-		maxLabel := s.tr("Maximize")
-		maxGlyph := winCaptionMaximizeSVG.get()
-		if s.winMaximized {
-			maxLabel = s.tr("Restore")
-			maxGlyph = winCaptionRestoreSVG.get()
+		renderBtn(keyPrefix+"-min", s.trSig("Minimize"), func() *ui.SVG { return winCaptionMinimizeSVG.get() }, false, false, s.triggerWindowMinimize)
+		maxLabel := func() string {
+			_ = rx.language.Get()
+			if rx.winMaximized.Get() {
+				return s.tr("Restore")
+			}
+			return s.tr("Maximize")
 		}
-		renderBtn(keyPrefix+"-max", maxLabel, maxGlyph, false, true, s.triggerWindowMaximizeToggle)
-
-		renderBtn(keyPrefix+"-close", s.tr("Close"), winCaptionCloseSVG.get(), true, false, s.triggerWindowClose)
+		maxGlyph := func() *ui.SVG {
+			if rx.winMaximized.Get() {
+				return winCaptionRestoreSVG.get()
+			}
+			return winCaptionMaximizeSVG.get()
+		}
+		snapCond := func() bool { return allowSnap == nil || allowSnap() }
+		ui.Show(snapCond, func() {
+			renderBtn(keyPrefix+"-max", maxLabel, maxGlyph, false, true, s.triggerWindowMaximizeToggle)
+		}, func() {
+			renderBtn(keyPrefix+"-max", maxLabel, maxGlyph, false, false, s.triggerWindowMaximizeToggle)
+		})
+		renderBtn(keyPrefix+"-close", s.trSig("Close"), func() *ui.SVG { return winCaptionCloseSVG.get() }, true, false, s.triggerWindowClose)
 	})
 }

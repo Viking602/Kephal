@@ -5,8 +5,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
+	"github.com/lobehub/lobe-mygo/pkg/field"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"kephal/internal/app"
@@ -75,56 +77,67 @@ func (s *desktop) nativeOAuthSignInHint(rt string) string {
 	}
 }
 
-func (s *desktop) renderNativeOAuthActionButtons(c *ui.Context, p palette, keyPrefix, rt string, loggedIn, available bool) {
+func (s *desktop) renderNativeOAuthActionButtons(_ palette, keyPrefix, rt string, loggedIn, available bool) {
 	if !app.RuntimeSupportsNativeOAuth(rt) {
 		return
 	}
-	job := s.authJobs[rt]
-	running := job.State == app.AuthRunning
-
-	ui.Row(c.Key(keyPrefix+"-actions")).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-		if running {
-			lbl := s.tr("Signing in…")
-			if job.Action == "logout" {
-				lbl = s.tr("Signing out…")
-			}
-			ui.Row(c).Height(28).Padding(0, 10).Gap(5).Radius(8).AlignItems(ui.Center).
-				Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.32)).Children(func() {
-				paintSpinningIcon(c, "oauth-spin-"+rt, kubai.LoaderCircle(), 12, 12, p.Accent, time.Second, s.reduceMotion(c))
-				ui.Text(c, lbl).FontSize(12).FontWeight(580).TextColor(p.Accent).SingleLine()
+	rx := s.rxInit()
+	job := func() app.AuthJob {
+		_ = rx.settingsRev.Get()
+		return s.authJobs[rt]
+	}
+	accent := s.palColor(func(p palette) style.Color { return p.Accent })
+	ui.Row().Key(keyPrefix+"-actions").Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+		ui.Show(func() bool { return job().State == app.AuthRunning }, func() {
+			ui.Row().Style(
+				style.Height(28), style.Padding(0, 10), style.Gap(5), style.Radius(8), style.Align(style.Center), style.BorderWidth(1),
+				s.palStyle(func(p palette) style.Attr {
+					return style.Of(style.Background(p.AccentSurface), style.BorderColor(p.Accent.Alpha(0.32)))
+				}),
+			).Children(func() {
+				paintSpinningIcon("oauth-spin-"+rt, kubai.LoaderCircle(), 12, 12, accent, time.Second, s.reduceMotion)
+				ui.Text(func() string {
+					if job().Action == "logout" {
+						return s.trSig("Signing out…")()
+					}
+					return s.trSig("Signing in…")()
+				}).Style(style.FontSize(12), style.FontWeight(580), style.TextColor(accent), style.SingleLine(true))
 			})
-			settingsGlassButton(c, p, keyPrefix+"-cancel", s.tr("Cancel"), kubai.X(), true, false, false, func() {
+			settingsGlassButton(s.pal, keyPrefix+"-cancel", s.trSig("Cancel"), kubai.X(), true, false, false, func() {
 				s.cancelRuntimeAuth(rt)
 			})
-			return
-		}
-
-		if !available {
-			settingsGlassButton(c, p, keyPrefix+"-install", s.tr("Install CLI"), kubai.Download(), true, false, false, func() {
-				s.openSettings(1, rt)
+		}, func() {
+			type accountState struct{ loggedIn, available bool }
+			ui.DynamicOn(func() accountState {
+				_ = rx.probesRev.Get()
+				_ = rx.settingsRev.Get()
+				state := accountState{loggedIn, available}
+				if info, ok := s.probes[rt]; ok {
+					state = accountState{s.isLoginAccountConnected(rt), info.Available}
+				}
+				return state
+			}, func(state accountState) {
+				switch {
+				case !state.available:
+					settingsGlassButton(s.pal, keyPrefix+"-install", s.trSig("Install CLI"), kubai.Download(), true, false, false, func() {
+						s.openSettings(1, rt)
+					})
+				case !state.loggedIn:
+					lobeBtn(s.pal, keyPrefix+"-login", s.trSig("OAuth Sign In"), btnOpts{
+						Variant: action.Primary, Size: ltheme.Small, Icon: kubai.KeyRound(),
+					}).OnClick(func() { s.startRuntimeAuthLogin(rt) })
+				default:
+					settingsGlassButton(s.pal, keyPrefix+"-relogin", s.trSig("Switch account"), kubai.RefreshCw(), true, false, false, func() {
+						s.startRuntimeAuthLogin(rt)
+					})
+					if app.RuntimeSupportsNativeLogout(rt) {
+						settingsGlassButton(s.pal, keyPrefix+"-logout", s.trSig("Sign out"), kubai.UserX(), true, false, false, func() {
+							s.startRuntimeAuthLogout(rt)
+						})
+					}
+				}
 			})
-			return
-		}
-
-		if !loggedIn {
-			lobeBtn(c, p, keyPrefix+"-login", s.tr("OAuth Sign In"), btnOpts{
-				Variant: action.Primary,
-				Size:    ltheme.Small,
-				Icon:    kubai.KeyRound(),
-			}).OnClick(func() {
-				s.startRuntimeAuthLogin(rt)
-			})
-			return
-		}
-
-		settingsGlassButton(c, p, keyPrefix+"-relogin", s.tr("Switch account"), kubai.RefreshCw(), true, false, false, func() {
-			s.startRuntimeAuthLogin(rt)
 		})
-		if app.RuntimeSupportsNativeLogout(rt) {
-			settingsGlassButton(c, p, keyPrefix+"-logout", s.tr("Sign out"), kubai.UserX(), true, false, false, func() {
-				s.startRuntimeAuthLogout(rt)
-			})
-		}
 	})
 }
 
@@ -136,107 +149,138 @@ func authOutputNeedsManualInput(output string) bool {
 		strings.Contains(low, "redirect url")
 }
 
-func (s *desktop) renderNativeOAuthJobBanner(c *ui.Context, p palette, keyPrefix, rt string) {
-	if s.authJobs == nil {
-		return
+func (s *desktop) renderNativeOAuthJobBanner(_ palette, keyPrefix, rt string) {
+	rx := s.rxInit()
+	job := func() app.AuthJob {
+		_ = rx.settingsRev.Get()
+		return s.authJobs[rt]
 	}
-	job, ok := s.authJobs[rt]
-	if !ok || job.State == "" || job.State == app.AuthIdle {
-		return
-	}
-
-	bg, bd, fg := p.AccentSurface.Alpha(0.55), p.Accent.Alpha(0.32), p.Accent
-	switch job.State {
-	case app.AuthSucceeded:
-		bg, bd, fg = p.SuccessSurface, p.Success.Alpha(0.30), p.Success
-	case app.AuthFailed:
-		bg, bd, fg = p.DangerSurface, p.Danger.Alpha(0.32), p.Danger
-	case app.AuthCancelled:
-		bg, bd, fg = p.WarningSurface, p.Warning.Alpha(0.30), p.Warning
-	}
-
-	ui.Column(c.Key(keyPrefix+"-job")).FillWidth().Padding(10, 14).Gap(8).
-		Background(bg).BorderWidth(1, 0, 0, 0).BorderColor(bd).Children(func() {
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-			switch job.State {
-			case app.AuthRunning:
-				paintSpinningIcon(c, "oauth-banner-spin-"+rt, kubai.LoaderCircle(), 13, 13, fg, time.Second, s.reduceMotion(c))
-			case app.AuthSucceeded:
-				ui.Icon(c, kubai.CheckCircle2()).FontSize(13.5).TextColor(fg).Shrink(0)
-			case app.AuthFailed:
-				ui.Icon(c, kubai.CircleAlert()).FontSize(13.5).TextColor(fg).Shrink(0)
-			default:
-				ui.Icon(c, kubai.Info()).FontSize(13.5).TextColor(fg).Shrink(0)
-			}
-
-			msg := strings.TrimSpace(job.Message)
-			if msg == "" {
-				if job.State == app.AuthRunning {
-					msg = fmt.Sprintf(s.tr("Waiting for %s OAuth login in browser…"), runtimeName(rt))
-				} else {
-					msg = string(job.State)
-				}
-			}
-			ui.Text(c, msg).FontSize(12).FontWeight(540).TextColor(p.Text).Grow(1).MinWidth(0)
-
-			if job.State == app.AuthRunning && job.AuthURL != "" {
-				u := job.AuthURL
-				settingsGlassButton(c, p, keyPrefix+"-open-url", s.tr("Open login page"), kubai.ExternalLink(), true, false, false, func() {
-					openExternalURL(u)
-				})
-				action.CopyButton(c.Key(keyPrefix+"-copy-url"), u, action.CopyButtonProps{Size: ltheme.Small})
-			}
-
-			if job.State == app.AuthFailed {
-				settingsGlassButton(c, p, keyPrefix+"-retry", s.tr("Retry"), kubai.RefreshCw(), true, false, false, func() {
-					s.startRuntimeAuthLogin(rt)
-				})
-			}
-			if job.State != app.AuthRunning {
-				closeBtn := ui.ButtonBase(c.Key(keyPrefix+"-dismiss")).Label(s.tr("Close")).
-					Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer)
-				if closeBtn.Hovered() {
-					closeBtn.Background(p.SurfaceHover)
-				}
-				closeBtn.Children(func() {
-					ui.Icon(c, kubai.X()).FontSize(11.5).TextColor(p.TextMuted)
-				}).OnClick(func() {
-					s.dismissRuntimeAuthJob(rt)
-				})
-			}
-		})
-
-		if job.State == app.AuthRunning && job.UserCode != "" {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				ui.Text(c, s.tr("Verification code:")).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-				ui.Row(c).Height(24).Padding(0, 9).Radius(6).AlignItems(ui.Center).
-					Background(p.Surface).Border(1, p.Border).Children(func() {
-					ui.Text(c, job.UserCode).Font(p.CodeFont).FontSize(12.5).FontWeight(700).TextColor(p.Text).SingleLine().Selectable()
-				})
-				action.CopyButton(c.Key(keyPrefix+"-copy-code"), job.UserCode, action.CopyButtonProps{Size: ltheme.Small})
-			})
+	running := func() bool { return job().State == app.AuthRunning }
+	colors := func(p palette) (bg, border, ink style.Color) {
+		switch job().State {
+		case app.AuthSucceeded:
+			return p.SuccessSurface, p.Success.Alpha(0.30), p.Success
+		case app.AuthFailed:
+			return p.DangerSurface, p.Danger.Alpha(0.32), p.Danger
+		case app.AuthCancelled:
+			return p.WarningSurface, p.Warning.Alpha(0.30), p.Warning
+		default:
+			return p.AccentSurface.Alpha(0.55), p.Accent.Alpha(0.32), p.Accent
 		}
+	}
+	ink := s.palColor(func(p palette) style.Color {
+		_, _, fg := colors(p)
+		return fg
+	})
+	ui.Show(func() bool {
+		state := job().State
+		return state != "" && state != app.AuthIdle
+	}, func() {
+		ui.Column().Key(keyPrefix+"-job").Style(
+			style.Width(style.Fill), style.Padding(10, 14), style.Gap(8), style.BorderWidth(1, 0, 0, 0),
+			s.palStyle(func(p palette) style.Attr {
+				bg, border, _ := colors(p)
+				return style.Of(style.Background(bg), style.BorderColor(border))
+			}),
+		).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
+				ui.Show(running, func() {
+					paintSpinningIcon("oauth-banner-spin-"+rt, kubai.LoaderCircle(), 13, 13, ink, time.Second, s.reduceMotion)
+				}, func() {
+					ui.Icon(func() *ui.SVG {
+						switch job().State {
+						case app.AuthSucceeded:
+							return kubai.CheckCircle2()
+						case app.AuthFailed:
+							return kubai.CircleAlert()
+						default:
+							return kubai.Info()
+						}
+					}).Style(style.FontSize(13.5), style.TextColor(ink), style.NoShrink(true))
+				})
 
-		if job.State == app.AuthRunning && authOutputNeedsManualInput(job.Output) {
-			s.ensureSettingsInit()
-			val := s.authInputText[rt]
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				box := ui.Row(c).Grow(1).MinWidth(0).Height(28).Padding(0, 8).AlignItems(ui.Center)
-				styleGlassField(box, p, false)
-				box.Children(func() {
-					in := glassTextInput(c.Key(keyPrefix+"-input"), p, &val).
-						Placeholder(s.tr("Paste callback code or URL and press Enter…")).
-						PlaceholderColor(p.TextSubtle).Label(s.tr("OAuth callback code")).
-						Grow(1).MinWidth(0).FontSize(12).TextColor(p.Text).FocusRing(false)
-					in.OnSubmit(func() {
-						s.sendRuntimeAuthInput(rt, val)
+				ui.Text(func() string {
+					current := job()
+					if msg := strings.TrimSpace(current.Message); msg != "" {
+						return msg
+					}
+					if current.State == app.AuthRunning {
+						return fmt.Sprintf(s.trSig("Waiting for %s OAuth login in browser…")(), runtimeName(rt))
+					}
+					return string(current.State)
+				}).Style(
+					style.FontSize(12), style.FontWeight(540), style.Grow(1), style.MinWidth(0),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+				)
+				ui.Show(func() bool { return running() && job().AuthURL != "" }, func() {
+					settingsGlassButton(s.pal, keyPrefix+"-open-url", s.trSig("Open login page"), kubai.ExternalLink(), true, false, false, func() {
+						openExternalURL(ui.Untrack(job).AuthURL)
+					})
+					ui.DynamicOn(func() string { return job().AuthURL }, func(url string) {
+						action.CopyButton(url, action.CopyButtonProps{Size: ltheme.Small}).Key(keyPrefix + "-copy-url")
 					})
 				})
-				s.authInputText[rt] = val
-				settingsGlassButton(c, p, keyPrefix+"-submit-input", s.tr("Submit"), kubai.ArrowRight(), true, false, strings.TrimSpace(val) == "", func() {
-					s.sendRuntimeAuthInput(rt, val)
+				ui.Show(func() bool { return job().State == app.AuthFailed }, func() {
+					settingsGlassButton(s.pal, keyPrefix+"-retry", s.trSig("Retry"), kubai.RefreshCw(), true, false, false, func() {
+						s.startRuntimeAuthLogin(rt)
+					})
+				})
+				ui.Show(func() bool { return !running() }, func() {
+					ui.ButtonBase().Key(keyPrefix+"-dismiss").Label(s.trSig("Close")).Style(
+						style.Width(22), style.Height(22), style.Radius(6), style.Align(style.Center),
+						style.Justify(style.Center), style.Cursor(style.CursorPointer),
+						s.palStyle(func(p palette) style.Attr {
+							return style.Of(style.TextColor(p.TextMuted), style.Hover(style.Background(p.SurfaceHover)))
+						}),
+					).Children(func() {
+						ui.Icon(kubai.X()).Style(style.FontSize(11.5))
+					}).OnClick(func() { s.dismissRuntimeAuthJob(rt) })
 				})
 			})
-		}
+
+			ui.Show(func() bool { return running() && job().UserCode != "" }, func() {
+				ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
+					ui.Text(s.trSig("Verification code:")).Style(
+						style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true),
+					)
+					ui.Row().Style(
+						style.Height(24), style.Padding(0, 9), style.Radius(6), style.Align(style.Center), style.BorderWidth(1),
+						s.palStyle(func(p palette) style.Attr {
+							return style.Of(style.Background(p.Surface), style.BorderColor(p.Border), style.TextColor(p.Text), style.Font(p.CodeFont))
+						}),
+					).Children(func() {
+						ui.Text(func() string { return job().UserCode }).
+							Style(style.FontSize(12.5), style.FontWeight(700), style.SingleLine(true)).Selectable()
+					})
+					ui.DynamicOn(func() string { return job().UserCode }, func(code string) {
+						action.CopyButton(code, action.CopyButtonProps{Size: ltheme.Small}).Key(keyPrefix + "-copy-code")
+					})
+				})
+			})
+
+			ui.Show(func() bool {
+				current := job()
+				return current.State == app.AuthRunning && authOutputNeedsManualInput(current.Output)
+			}, func() {
+				draft := ui.NewSignal(s.authInputText[rt])
+				submit := func() {
+					if text := strings.TrimSpace(draft.Peek()); text != "" {
+						s.sendRuntimeAuthInput(rt, text)
+						draft.Set("")
+					}
+				}
+				ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+					ui.Column().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+						in := s.glassPasswordField(keyPrefix+"-input", draft, field.InputProps{Size: ltheme.Small})
+						in.Placeholder(s.trSig("Paste callback code or URL and press Enter…")).OnSubmit(submit).OnChange(func() {
+							s.ensureSettingsInit()
+							s.authInputText[rt] = draft.Peek()
+						}).Label(s.trSig("OAuth callback code"))
+					})
+					settingsGlassButton(s.pal, keyPrefix+"-submit-input", s.trSig("Submit"), kubai.ArrowRight(), true, false,
+						func() bool { return strings.TrimSpace(draft.Get()) == "" }, submit)
+				})
+			})
+		})
 	})
 }

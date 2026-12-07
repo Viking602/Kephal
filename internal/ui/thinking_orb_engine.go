@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
-	"kephal/internal/domain"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"kephal/internal/domain"
 )
 
 const (
@@ -29,7 +31,7 @@ func isSettledOrbPhase(ph orbPhase) bool {
 }
 
 // settledOrbGlyphColor is the status glyph fill for a settled orb.
-func settledOrbGlyphColor(dark bool, ph orbPhase) ui.Color {
+func settledOrbGlyphColor(dark bool, ph orbPhase) s.Color {
 	switch ph {
 	case phaseError:
 		return nebulaSessionStatusColor(dark, "failed")
@@ -37,9 +39,9 @@ func settledOrbGlyphColor(dark bool, ph orbPhase) ui.Color {
 		return nebulaSessionStatusColor(dark, "done")
 	default:
 		if dark {
-			return ui.Hex("#8E89B3")
+			return s.Hex("#8E89B3")
 		}
-		return ui.Hex("#7A7598")
+		return s.Hex("#7A7598")
 	}
 }
 
@@ -77,14 +79,73 @@ type agentOrbOpts struct {
 }
 
 type agentOrbWidgetState struct {
-	initialized bool
-	agentID     string
-	phase       orbPhase
-	prevPhase   orbPhase
-	simTime     float64
-	phaseStart  time.Time
-	lastTick    time.Time
-	morphStart  time.Time
+	initialized   bool
+	agentID       string
+	phase         orbPhase
+	prevPhase     orbPhase
+	simTime       float64
+	phaseStart    time.Time
+	lastTick      time.Time
+	morphStart    time.Time
+	settled       bool
+	lastSettleVal float32
+	lastUsed      time.Time
+}
+
+var (
+	agentOrbStateMu sync.Mutex
+	agentOrbStates  = map[string]*agentOrbWidgetState{}
+)
+
+func getAgentOrbState(key, agentID string, phase orbPhase, settled bool) (*agentOrbWidgetState, bool) {
+	initVal := float32(0)
+	if settled {
+		initVal = 1
+	}
+	if key == "" {
+		return &agentOrbWidgetState{
+			initialized:   true,
+			agentID:       agentID,
+			phase:         phase,
+			prevPhase:     phase,
+			settled:       settled,
+			lastSettleVal: initVal,
+		}, false
+	}
+	now := time.Now()
+	agentOrbStateMu.Lock()
+	defer agentOrbStateMu.Unlock()
+	if st, ok := agentOrbStates[key]; ok {
+		st.lastUsed = now
+		return st, true
+	}
+	if len(agentOrbStates) > 512 {
+		for k, v := range agentOrbStates {
+			if now.Sub(v.lastUsed) > 30*time.Second {
+				delete(agentOrbStates, k)
+			}
+		}
+	}
+	st := &agentOrbWidgetState{
+		initialized:   true,
+		agentID:       agentID,
+		phase:         phase,
+		prevPhase:     phase,
+		settled:       settled,
+		lastSettleVal: initVal,
+		lastUsed:      now,
+	}
+	agentOrbStates[key] = st
+	return st, false
+}
+
+func peekAgentOrbState(key string) *agentOrbWidgetState {
+	if key == "" {
+		return nil
+	}
+	agentOrbStateMu.Lock()
+	defer agentOrbStateMu.Unlock()
+	return agentOrbStates[key]
 }
 
 func orbParticleBudgetBySize(size float32) int {
@@ -421,18 +482,19 @@ func paintOrbDotBuffer(pt *ui.Painter, dots []orbDotFrame, cx, cy, scale float32
 		if d.a < 0.02 {
 			continue
 		}
-		col := ui.RGB(clampByteF64(float64(d.cr)), clampByteF64(float64(d.cg)), clampByteF64(float64(d.cb))).Alpha(d.a)
+		baseCol := s.RGB(clampByteF64(float64(d.cr)), clampByteF64(float64(d.cg)), clampByteF64(float64(d.cb)))
+		col := baseCol.Alpha(d.a)
 		px, py := cx+d.nx*scale, cy+d.ny*scale
 		if effGlow > 0.05 && d.hl > 0.22 {
 			var halo ui.Path
-			pt.FillPath(halo.Circle(px, py, d.r*(1.6+float32(effGlow)*0.9)), col.Alpha(d.a*float32(effGlow)*0.30))
+			pt.FillPath(halo.Circle(px, py, d.r*(1.6+float32(effGlow)*0.9)), baseCol.Alpha(d.a*float32(effGlow)*0.30))
 		}
 		var dot ui.Path
 		pt.FillPath(dot.Circle(px, py, d.r), col)
 	}
 }
 
-func paintOrbAura(pt *ui.Painter, cx, cy, scale float32, primary ui.Color, aura float64) {
+func paintOrbAura(pt *ui.Painter, cx, cy, scale float32, primary s.Color, aura float64) {
 	if aura <= 0.01 || scale < 8 {
 		return
 	}
@@ -516,7 +578,7 @@ func computeSatellitePositions(
 	return positions, overflow
 }
 
-func paintOrbArc(pt *ui.Painter, cx, cy, rx, ry float32, startAng, sweepAng, strokeW float32, col ui.Color) {
+func paintOrbArc(pt *ui.Painter, cx, cy, rx, ry float32, startAng, sweepAng, strokeW float32, col s.Color) {
 	if rx <= 1 || ry <= 1 || math.Abs(float64(sweepAng)) < 1e-4 {
 		return
 	}
@@ -560,7 +622,7 @@ func kubaiMorphStageCurves(u float32) (outOp, outScale, outDYFrac, outRot, inOp,
 	return
 }
 
-func paintOrbDashedRing(pt *ui.Painter, cx, cy, rad, strokeW float32, col ui.Color) {
+func paintOrbDashedRing(pt *ui.Painter, cx, cy, rad, strokeW float32, col s.Color) {
 	const segs = 12
 	step := float32(thinkingLogosTwoPi / segs)
 	for i := 0; i < segs; i++ {
@@ -572,7 +634,6 @@ func paintOrbDashedRing(pt *ui.Painter, cx, cy, rad, strokeW float32, col ui.Col
 // executor-native subagent satellites, 25 loops, 13 phases, 520ms cross-morph, auto-throttle,
 // and strict ReduceMotion / 0-FPS idle compliance).
 func agentOrb(
-	c *ui.Context,
 	key string,
 	agentID string,
 	phase orbPhase,
@@ -582,7 +643,11 @@ func agentOrb(
 	host ui.Element,
 	centerXInHost, centerYInHost float32,
 ) ui.Element {
-	el := ui.Box(c.Key(key)).Size(size, size).Shrink(0)
+	_ = host
+	_ = centerXInHost
+	_ = centerYInHost
+	c := ui.Current()
+	el := ui.Box().Key(key).Style(s.Width(size), s.Height(size), s.NoShrink(true))
 	reduceMotion := c.Preferences().ReduceMotion || opt.ReduceMotion
 	p := resolveOrbParams(agentID, phase, opt.Effort)
 	if opt.DisableAura {
@@ -629,55 +694,55 @@ func agentOrb(
 		coreSize = size * coreScale
 	}
 
-	st := ui.Local(el, "ak-orb-st", func() agentOrbWidgetState {
-		return agentOrbWidgetState{
-			initialized: true,
-			agentID:     p.Agent,
-			phase:       phase,
-			prevPhase:   phase,
-		}
-	})
-
-	// Subtle hover micro-lift / tilt (zero particles, strictly 0 FPS when untouched)
-	var targetGX, targetGY, targetStr float32
-	if !reduceMotion && !opt.UseFixedTime {
-		if host != (ui.Element{}) {
-			px, py, isOver := host.PointerPosition()
-			if isOver {
-				rad := max(size*0.5, 10)
-				targetGX = clampF32((px-centerXInHost)/(rad*2.2), -1.0, 1.0)
-				targetGY = clampF32((py-centerYInHost)/(rad*1.6), -1.0, 1.0)
-				targetStr = 1.0
-			}
-		} else {
-			px, py, isOver := el.PointerPosition()
-			if isOver {
-				rad := max(size*0.5, 8)
-				targetGX = clampF32((px-rad)/rad, -1.0, 1.0)
-				targetGY = clampF32((py-rad)/rad, -1.0, 1.0)
-				targetStr = 1.0
-			}
-		}
-	}
-	if isSettledOrbPhase(phase) {
-		targetStr = 0
-	}
-	springOpts := ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.08, Precision: 0.01}
-	gx := el.Spring("ao-gx", targetGX, springOpts)
-	gy := el.Spring("ao-gy", targetGY, springOpts)
-	gs := clampF32(el.Spring("ao-gs", targetStr, springOpts), 0, 1)
-
 	settledPhase := isSettledOrbPhase(phase)
 	settleTarget := float32(0)
 	if settledPhase {
 		settleTarget = 1
 	}
-	var settleK float32
-	if reduceMotion || opt.UseFixedTime {
-		settleK = el.Jump("ao-settle", settleTarget)
-	} else {
-		settleK = clampF32(el.Spring("ao-settle", settleTarget, ui.SpringOptions{Duration: orbSettleContractDur, Bounce: 0, Precision: 0.004}), 0, 1)
+
+	st, existed := getAgentOrbState(key, p.Agent, phase, settledPhase)
+
+	// Subtle hover micro-lift / tilt (zero particles, strictly 0 FPS when untouched)
+	springAnim := ui.Animation{Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.08, Precision: 0.01}}
+	gx := ui.NewAnimated(0, springAnim)
+	gy := ui.NewAnimated(0, springAnim)
+	gs := ui.NewAnimated(0, springAnim)
+	if !reduceMotion && !opt.UseFixedTime && !settledPhase {
+		el.OnPointerMove(func(px, py float32) {
+			rad := max(size*0.5, 8)
+			gx.Set(clampF32((px-rad)/rad, -1.0, 1.0))
+			gy.Set(clampF32((py-rad)/rad, -1.0, 1.0))
+			gs.Set(1.0)
+		}).OnHover(func(in bool) {
+			if !in {
+				gx.Set(0)
+				gy.Set(0)
+				gs.Set(0)
+			}
+		})
+		ui.Effect(func() {
+			_ = gx.Get()
+			_ = gy.Get()
+			_ = gs.Get()
+			el.Repaint()
+		})
 	}
+
+	settleSpring := ui.Animation{Spring: ui.SpringOptions{Duration: orbSettleContractDur, Bounce: 0, Precision: 0.004}}
+	startSettle := settleTarget
+	if existed && !reduceMotion && !opt.UseFixedTime && st.settled != settledPhase {
+		startSettle = st.lastSettleVal
+	}
+	settleAnim := ui.NewAnimated(startSettle, settleSpring)
+	if startSettle != settleTarget {
+		settleAnim.Animate(settleTarget, settleSpring)
+	}
+	st.settled = settledPhase
+	st.lastSettleVal = startSettle
+	ui.Effect(func() {
+		st.lastSettleVal = clampF32(settleAnim.Get(), 0, 1)
+		el.Repaint()
+	})
 
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
 		cx := r.X + r.W*0.5
@@ -689,6 +754,7 @@ func agentOrb(
 		coreRect := ui.Rect{X: cx - coreSide*0.5, Y: cy - coreSide*0.5, W: coreSide, H: coreSide}
 
 		now := pt.Now()
+		rm := reduceMotion || pt.Preferences().ReduceMotion
 		if st.phaseStart.IsZero() {
 			st.phaseStart = now
 		}
@@ -697,11 +763,8 @@ func agentOrb(
 
 		// Smooth 340ms two-stage vector morph when switching active phases (with graceful mid-flight retargeting).
 		if phase != st.phase || p.Agent != st.agentID {
-			if !reduceMotion && !settledPhase {
+			if !rm && !settledPhase {
 				if !st.morphStart.IsZero() && st.prevPhase != st.phase {
-					// If we were already mid-morph when another rapid phase arrived:
-					// keep the earlier outgoing icon if the previous incoming hadn't emerged yet
-					// (avoiding a 1-frame snap to 100%), otherwise smoothly promote the visible incoming icon.
 					prevElapsed := now.Sub(st.morphStart)
 					if prevElapsed >= phaseFadeDur*40/100 {
 						st.prevPhase = st.phase
@@ -726,7 +789,7 @@ func agentOrb(
 			st.prevPhase = opt.MorphFrom
 			rawMorphU = clamp01(opt.MorphU)
 			morphActive = true
-		} else if !reduceMotion && !st.morphStart.IsZero() && !opt.UseFixedTime && st.prevPhase != st.phase {
+		} else if !rm && !st.morphStart.IsZero() && !opt.UseFixedTime && st.prevPhase != st.phase {
 			elapsed := now.Sub(st.morphStart)
 			if elapsed < phaseFadeDur {
 				rawMorphU = clamp01(float32(elapsed) / float32(phaseFadeDur))
@@ -740,7 +803,7 @@ func agentOrb(
 		// Settled / Idle phases drop cleanly to 0 FPS once complete.
 		settled := settledPhase || phase == phaseIdle
 		shouldRun := animate && !settled && !opt.UseFixedTime
-		if !reduceMotion && !opt.UseFixedTime {
+		if !rm && !opt.UseFixedTime {
 			if !st.lastTick.IsZero() {
 				dt := now.Sub(st.lastTick).Seconds()
 				if dt > 0 && dt < 0.25 && shouldRun {
@@ -767,9 +830,11 @@ func agentOrb(
 		}
 
 		cols := resolveKubaiThemeColors(opt.Theme, opt.Dark, phase)
-		hoverScale := 1.0 + 0.05*gs
-		hoverRot := gx * 6.0 * gs
-		hoverDY := gy * 1.2 * gs
+		gsVal := clampF32(gs.Peek(), 0, 1)
+		hoverScale := 1.0 + 0.05*gsVal
+		hoverRot := gx.Peek() * 6.0 * gsVal
+		hoverDY := gy.Peek() * 1.2 * gsVal
+		settleK := clampF32(settleAnim.Peek(), 0, 1)
 
 		drawCore := func() {
 			// When settled, fade the live icon smoothly out as the settled brand/status mark fades in.
@@ -791,14 +856,13 @@ func agentOrb(
 				}
 				phCols := resolveKubaiThemeColors(opt.Theme, opt.Dark, ph)
 				sc := hoverScale * scaleMul
-				pt.Transform(ui.Translation(0, hoverDY+dyPx).Then(ui.Rotation(hoverRot+rotDeg)).Then(ui.Scaling(sc, sc)), cx, cy, func() {
+				pt.Transform(ui.Translation(0, hoverDY+dyPx).Then(ui.Rotation(hoverRot+rotDeg)).Then(ui.Scaling(sc, sc)).Around(cx, cy), func() {
 					paintKubaiMotionIcon(pt, kubaiKindForOrbPhase(ph), coreRect, evalT, phCols, a, shouldRun || opt.UseFixedTime)
 				})
 			}
 			if morphActive {
 				outOp, outSc, outDY, outRot, inOp, inSc, inDY, inRot, pulse := kubaiMorphStageCurves(rawMorphU)
 				if pulse > 0.02 {
-					// Delicate theme-tinted breathing halo bridges the outgoing -> incoming handoff.
 					var halo ui.Path
 					pt.FillPath(halo.Circle(cx, cy, coreSide*(0.42+0.12*pulse)), cols.Primary.Alpha(0.11*pulse*coreOpacity))
 				}
@@ -815,7 +879,7 @@ func agentOrb(
 			scale := min(r.W, r.H) * coreScale * 0.44
 			sats, overflow := computeSatellitePositions(
 				opt.Satellites, cx, cy, scale, min(r.W, r.H),
-				orbitRadius, satScale, orbitTilt, orbitSpeed, evalT, maxVis, reduceMotion,
+				orbitRadius, satScale, orbitTilt, orbitSpeed, evalT, maxVis, rm,
 			)
 			// Subtle theme-colored elliptical orbit path
 			rx := scale * orbitRadius
@@ -823,32 +887,39 @@ func agentOrb(
 			paintOrbArc(pt, cx, cy, rx, ry, 0, float32(thinkingLogosTwoPi), 1.0, cols.Primary.Alpha(0.14))
 
 			drawOneSat := func(sp satComputedPos) {
-				if trail > 0 && !reduceMotion {
+				if trail > 0 && !rm {
 					paintOrbArc(pt, cx, cy, rx, ry, float32(sp.ang-0.5*float64(trail)), float32(0.5*float64(trail)), max(float32(1), sp.ss*0.07), cols.Secondary.Alpha(0.22*trail))
 				}
 				if sp.item == nil {
-					beadBg := ui.RGBA(22, 19, 44, 0.88)
+					beadBg := s.RGBA(22, 19, 44, 0.88)
 					beadBorder := cols.Primary.Alpha(0.42)
+					fg := s.Hex("#F3F1FF")
 					if !opt.Dark {
-						beadBg = ui.RGBA(255, 255, 255, 0.94)
+						beadBg = s.RGBA(255, 255, 255, 0.94)
+						fg = s.Hex("#1C1838")
 					}
 					var bg ui.Path
 					pt.FillPath(bg.Circle(sp.x, sp.y, sp.ss*0.48), beadBg)
 					paintOrbArc(pt, sp.x, sp.y, sp.ss*0.48, sp.ss*0.48, 0, float32(thinkingLogosTwoPi), 1.2, beadBorder)
-					_ = overflow
+					if overflow > 0 {
+						fs := max(float32(7.5), sp.ss*0.36)
+						lbl := fmt.Sprintf("+%d", overflow)
+						layout := pt.ShapeText(lbl, s.Of(s.FontFeatures("tnum"), s.FontSize(fs), s.FontWeight(650)), sp.ss*2)
+						pt.Text(layout, sp.x-layout.Width*0.5, sp.y-layout.Height*0.5, fg)
+					}
 					return
 				}
 				it := *sp.item
 				satPhase := it.Phase
 				satCols := resolveKubaiThemeColors(opt.Theme, opt.Dark, satPhase)
 				satR := ui.Rect{X: sp.x - sp.ss*0.42, Y: sp.y - sp.ss*0.42, W: sp.ss * 0.84, H: sp.ss * 0.84}
-				satBg := ui.RGBA(20, 22, 34, 0.86)
+				satBg := s.RGBA(20, 22, 34, 0.86)
 				if !opt.Dark {
-					satBg = ui.RGBA(255, 255, 255, 0.94)
+					satBg = s.RGBA(255, 255, 255, 0.94)
 				}
 				var disc ui.Path
 				pt.FillPath(disc.Circle(sp.x, sp.y, sp.ss*0.52), satBg)
-				paintKubaiMotionIcon(pt, kubaiKindForOrbPhase(satPhase), satR, evalT+float64(sp.idx)*0.8, satCols, 1.0, !isSettledOrbPhase(satPhase) && !reduceMotion)
+				paintKubaiMotionIcon(pt, kubaiKindForOrbPhase(satPhase), satR, evalT+float64(sp.idx)*0.8, satCols, 1.0, !isSettledOrbPhase(satPhase) && !rm)
 				if opt.StatusRing {
 					ringCol := satStatusColor(opt.Dark, it.Status, satCols.Primary)
 					ringW := clampF32(sp.ss*0.055, 1.1, 2.2)
@@ -856,7 +927,7 @@ func agentOrb(
 					switch it.Status {
 					case satRun:
 						ang := float32(sp.idx)
-						if !reduceMotion {
+						if !rm {
 							ang += float32(evalT * 2.6)
 						}
 						paintOrbArc(pt, sp.x, sp.y, rad, rad, ang, float32(math.Pi*1.25), ringW, ringCol)
@@ -883,106 +954,117 @@ func agentOrb(
 	})
 
 	// Settled: crisp brand mark + status glyph, fully inside the core bounds.
-	if settledPhase && settleK > 0.01 {
+	if settledPhase {
 		el.Children(func() {
-			off := (size - coreSize) * 0.5
-			markOpacity := settleK
-			if phase == phaseInterrupted {
-				markOpacity *= 0.85
-			}
-			// Small inline orbs (title pill, composer, run header) give the mark more room.
-			markFrac, glyphFrac := float32(0.62), float32(0.38)
-			if coreSize < 24 {
-				markFrac, glyphFrac = 0.84, 0.34
-			}
-			sc := 0.72 + 0.28*settleK
-			ui.Box(c.Key("ao-settled")).Absolute().Left(off).Top(off).Size(coreSize, coreSize).IgnoreInput(true).Children(func() {
-				ui.Box(c).Fill().Center().Opacity(markOpacity).Scale(sc, sc).Children(func() {
-					mark := ui.Box(c).Size(coreSize*markFrac, coreSize*markFrac).Center()
-					mark.Children(func() {
-						spec := agentColors(agentID, opt.Dark)
-						if hasBrandLogo(agentID) {
-							runtimeLogoTinted(c, agentID, coreSize*markFrac, spec.LogoMono)
+			ui.Show(func() bool { return settleAnim.Get() > 0.01 }, func() {
+				off := (size - coreSize) * 0.5
+				// Small inline orbs (title pill, composer, run header) give the mark more room.
+				markFrac, glyphFrac := float32(0.62), float32(0.38)
+				if coreSize < 24 {
+					markFrac, glyphFrac = 0.84, 0.34
+				}
+				ui.Box().Key("ao-settled").Style(
+					s.Position(s.Absolute),
+					s.Left(off),
+					s.Top(off),
+					s.Width(coreSize),
+					s.Height(coreSize),
+				).IgnoreInput(true).Children(func() {
+					ui.Box().Style(
+						s.Width(s.Fill),
+						s.Height(s.Fill),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						ui.LiveOpacity(func() float32 {
+							op := clampF32(settleAnim.Get(), 0, 1)
+							if phase == phaseInterrupted {
+								op *= 0.85
+							}
+							return op
+						}),
+						ui.LivePose(func() s.Transform {
+							sc := 0.72 + 0.28*clampF32(settleAnim.Get(), 0, 1)
+							return s.Transform{Scale: sc}
+						}),
+					).Children(func() {
+						mark := ui.Box().Style(
+							s.Width(coreSize*markFrac),
+							s.Height(coreSize*markFrac),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+						)
+						mark.Children(func() {
+							spec := agentColors(agentID, opt.Dark)
+							if hasBrandLogo(agentID) {
+								runtimeLogoTinted(agentID, coreSize*markFrac, spec.LogoMono)
+								return
+							}
+							name := runtimeName(agentID)
+							if name == "" {
+								name = agentID
+							}
+							ui.Text(monogramLetters(name)).Style(
+								s.FontSize(max(float32(7), coreSize*0.38)),
+								s.FontWeight(750),
+								s.TextColor(spec.Acc),
+								s.SingleLine(true),
+							)
+						})
+					})
+					g := clampF32(coreSize*glyphFrac, 5, 13)
+					ring := s.Hex("#FFFFFF")
+					if opt.Dark {
+						ring = s.Hex("#1B1638")
+					}
+					glyphCol := settledOrbGlyphColor(opt.Dark, phase)
+					glyph := ui.Box().Style(
+						s.Position(s.Absolute),
+						s.Right(0),
+						s.Bottom(0),
+						s.Width(g),
+						s.Height(g),
+						ui.LiveOpacity(func() float32 { return clampF32(settleAnim.Get(), 0, 1) }),
+					)
+					glyph.Draw(func(pt *ui.Painter, r ui.Rect) {
+						gcx, gcy := r.X+r.W*0.5, r.Y+r.H*0.5
+						rad := min(r.W, r.H) * 0.5
+						var bg ui.Path
+						inner := rad
+						if g >= 8 {
+							pt.FillPath(bg.Circle(gcx, gcy, rad), ring)
+							inner = rad - 1.2
+						}
+						var fill ui.Path
+						pt.FillPath(fill.Circle(gcx, gcy, inner), glyphCol)
+						if g < 9 {
 							return
 						}
-						name := runtimeName(agentID)
-						if name == "" {
-							name = agentID
+						sw := max(float32(1.1), g*0.12)
+						white := s.Hex("#FFFFFF")
+						var sym ui.Path
+						switch phase {
+						case phaseInterrupted: // pause bars
+							dx, h := g*0.12, g*0.18
+							sym.MoveTo(gcx-dx, gcy-h)
+							sym.LineTo(gcx-dx, gcy+h)
+							sym.MoveTo(gcx+dx, gcy-h)
+							sym.LineTo(gcx+dx, gcy+h)
+						case phaseError: // ×
+							h := g * 0.15
+							sym.MoveTo(gcx-h, gcy-h)
+							sym.LineTo(gcx+h, gcy+h)
+							sym.MoveTo(gcx+h, gcy-h)
+							sym.LineTo(gcx-h, gcy+h)
+						default: // ✓
+							sym.MoveTo(gcx-g*0.19, gcy+g*0.01)
+							sym.LineTo(gcx-g*0.05, gcy+g*0.15)
+							sym.LineTo(gcx+g*0.20, gcy-g*0.13)
 						}
-						ui.Text(c, monogramLetters(name)).FontSize(max(float32(7), coreSize*0.38)).FontWeight(750).TextColor(spec.Acc).SingleLine()
+						pt.StrokePath(sym.Cap(ui.RoundCap), sw, white)
 					})
-				})
-				g := clampF32(coreSize*glyphFrac, 5, 13)
-				ring := ui.Hex("#FFFFFF")
-				if opt.Dark {
-					ring = ui.Hex("#1B1638")
-				}
-				glyphCol := settledOrbGlyphColor(opt.Dark, phase)
-				glyph := ui.Box(c).Absolute().Right(0).Bottom(0).Size(g, g).Opacity(settleK)
-				glyph.Draw(func(pt *ui.Painter, r ui.Rect) {
-					gcx, gcy := r.X+r.W*0.5, r.Y+r.H*0.5
-					rad := min(r.W, r.H) * 0.5
-					var bg ui.Path
-					inner := rad
-					if g >= 8 {
-						pt.FillPath(bg.Circle(gcx, gcy, rad), ring)
-						inner = rad - 1.2
-					}
-					var fill ui.Path
-					pt.FillPath(fill.Circle(gcx, gcy, inner), glyphCol)
-					if g < 9 {
-						return
-					}
-					sw := max(float32(1.1), g*0.12)
-					white := ui.Hex("#FFFFFF")
-					var sym ui.Path
-					switch phase {
-					case phaseInterrupted: // pause bars
-						dx, h := g*0.12, g*0.18
-						sym.MoveTo(gcx-dx, gcy-h)
-						sym.LineTo(gcx-dx, gcy+h)
-						sym.MoveTo(gcx+dx, gcy-h)
-						sym.LineTo(gcx+dx, gcy+h)
-					case phaseError: // ×
-						h := g * 0.15
-						sym.MoveTo(gcx-h, gcy-h)
-						sym.LineTo(gcx+h, gcy+h)
-						sym.MoveTo(gcx+h, gcy-h)
-						sym.LineTo(gcx-h, gcy+h)
-					default: // ✓
-						sym.MoveTo(gcx-g*0.19, gcy+g*0.01)
-						sym.LineTo(gcx-g*0.05, gcy+g*0.15)
-						sym.LineTo(gcx+g*0.20, gcy-g*0.13)
-					}
-					pt.StrokePath(sym.Cap(ui.RoundCap), sw, white)
 				})
 			})
 		})
-	}
-
-	// If overflow bead exists in satellites, paint crisp "+N" text cleanly over the bead center
-	if hasSat && len(opt.Satellites) > maxVis {
-		overflow := len(opt.Satellites) - (maxVis - 1)
-		sats, _ := computeSatellitePositions(
-			opt.Satellites, size*0.5, size*0.5, size*coreScale*0.44, size,
-			orbitRadius, satScale, orbitTilt, orbitSpeed, st.simTime, maxVis, reduceMotion,
-		)
-		for _, sp := range sats {
-			if sp.item == nil {
-				fg := ui.Hex("#F3F1FF")
-				if !opt.Dark {
-					fg = ui.Hex("#1C1838")
-				}
-				fs := max(float32(7.5), sp.ss*0.36)
-				el.Children(func() {
-					ui.Box(c).Absolute().Left(sp.x-sp.ss*0.5).Top(sp.y-sp.ss*0.5).Size(sp.ss, sp.ss).Center().IgnoreInput(true).Children(func() {
-						ui.Text(c, fmt.Sprintf("+%d", overflow)).FontFeatures("tnum").
-							FontSize(fs).FontWeight(650).TextColor(fg).SingleLine()
-					})
-				})
-				break
-			}
-		}
 	}
 
 	return el
@@ -992,7 +1074,6 @@ func agentOrb(
 // 320×168 compact drawer) with the centered parent orb + orbiting executor-native satellites,
 // and optional floating "<Agent> · 子代理" labels synced to each visible satellite when count <= 5 (Spec 11.7).
 func heroSatOrbStage(
-	c *ui.Context,
 	p palette,
 	key string,
 	parentAgent string,
@@ -1001,6 +1082,7 @@ func heroSatOrbStage(
 	animate, showLabels, zh bool,
 	opt agentOrbOpts,
 ) ui.Element {
+	c := ui.Current()
 	if opt.CoreScale <= 0 {
 		opt.CoreScale = 0.50
 	}
@@ -1027,17 +1109,25 @@ func heroSatOrbStage(
 	opt.Theme = p
 
 	reduceMotion := opt.ReduceMotion || c.Preferences().ReduceMotion
-	stage := ui.Box(c.Key(key)).FillWidth().Height(stageH).Center().Radius(12).Clip().
-		Background(p.Canvas.Alpha(0.45)).Border(1, p.BorderSubtle)
+	stage := ui.Box().Key(key).Style(
+		s.Width(s.Fill),
+		s.Height(stageH),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Radius(12),
+		s.Overflow(s.Clip),
+		s.Background(p.Canvas.Alpha(0.45)),
+		s.BorderWidth(1),
+		s.BorderColor(p.BorderSubtle),
+	)
 	stage.Children(func() {
-		orbEl := agentOrb(c, key+"/orb", parentAgent, phase, orbSize, animate, opt, ui.Element{}, 0, 0)
+		agentOrb(key+"/orb", parentAgent, phase, orbSize, animate, opt, ui.Element{}, 0, 0)
 		if !showLabels || len(opt.Satellites) == 0 || len(opt.Satellites) > 5 {
 			return
 		}
-		// Read the orb's live simTime so floating labels stay in lockstep with orbiting satellites.
 		evalT := opt.FixedTime
 		if !opt.UseFixedTime {
-			if st := ui.Local(orbEl, "ak-orb-st", func() agentOrbWidgetState { return agentOrbWidgetState{} }); st != nil {
+			if st := peekAgentOrbState(key + "/orb"); st != nil {
 				evalT = st.simTime
 			}
 		}
@@ -1063,7 +1153,6 @@ func heroSatOrbStage(
 			if strings.Contains(it.Label, "#") {
 				lbl = it.Label
 			}
-			// Radiate label outward from orbit center so it never overlaps the core orb or sibling satellites.
 			pillW := float32(106)
 			pillH := float32(20)
 			dx := sp.x - cx
@@ -1080,11 +1169,21 @@ func heroSatOrbStage(
 			lx = clampF32(lx, 8, max(8, stageW-pillW-8))
 			ly = clampF32(ly, 6, max(6, stageH-pillH-6))
 			pillBg := p.PanelOpaque.Alpha(0.90)
-			ui.Row(c.Key(fmt.Sprintf("%s-lbl-%d", key, sp.idx))).Absolute().Left(lx).Top(ly).
-				Height(pillH).Padding(0, 6, 0, 5).Gap(4).Radius(999).AlignItems(ui.Center).
-				Background(pillBg).Border(1, execSpec.Acc.Alpha(0.35)).IgnoreInput(true).Children(func() {
-				runtimeLogoTinted(c, it.Executor, 11, execSpec.LogoMono)
-				ui.Text(c, lbl).FontSize(10).FontWeight(600).TextColor(p.Text).SingleLine()
+			ui.Row().Key(fmt.Sprintf("%s-lbl-%d", key, sp.idx)).Style(
+				s.Position(s.Absolute),
+				s.Left(lx),
+				s.Top(ly),
+				s.Height(pillH),
+				s.Padding(0, 6, 0, 5),
+				s.Gap(4),
+				s.Radius(999),
+				s.Align(s.Center),
+				s.Background(pillBg),
+				s.BorderWidth(1),
+				s.BorderColor(execSpec.Acc.Alpha(0.35)),
+			).IgnoreInput(true).Children(func() {
+				runtimeLogoTinted(it.Executor, 11, execSpec.LogoMono)
+				ui.Text(lbl).Style(s.FontSize(10), s.FontWeight(600), s.TextColor(p.Text), s.SingleLine(true))
 			})
 		}
 	})
@@ -1093,7 +1192,7 @@ func heroSatOrbStage(
 
 // stackedSubagentLogos renders the compact overlapping executor ailogo circles (max 3, or 2 + "+N")
 // used in the Running Capsule, Titlebar Running Capsule, and Sidebar (Spec 11.7 / S2 / S3 / S6).
-func stackedSubagentLogos(c *ui.Context, p palette, key string, subs []satOrbSpec, badgeSize float32, maxIcons int) {
+func stackedSubagentLogos(p palette, key string, subs []satOrbSpec, badgeSize float32, maxIcons int) {
 	if len(subs) == 0 {
 		return
 	}
@@ -1106,26 +1205,53 @@ func stackedSubagentLogos(c *ui.Context, p palette, key string, subs []satOrbSpe
 		showN = maxIcons - 1
 		overflow = len(subs) - showN
 	}
-	ui.Row(c.Key(key)).AlignItems(ui.Center).Shrink(0).Children(func() {
+	ui.Row().Key(key).Style(s.Align(s.Center), s.NoShrink(true)).Children(func() {
 		for i := 0; i < showN; i++ {
 			sub := subs[i]
 			spec := agentColors(sub.Executor, p.Dark)
 			ringCol := satStatusColor(p.Dark, sub.Status, spec.Acc)
-			slot := ui.Box(c).Size(badgeSize, badgeSize).Radius(badgeSize*0.5).Center().Shrink(0).
-				Background(spec.Tile).Border(1.2, ringCol)
-			if i > 0 {
-				slot.Margin(0, 0, 0, -badgeSize*0.26)
+			attrs := []s.Attr{
+				s.Width(badgeSize),
+				s.Height(badgeSize),
+				s.Radius(badgeSize * 0.5),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.NoShrink(true),
+				s.Background(spec.Tile),
+				s.BorderWidth(1.2),
+				s.BorderColor(ringCol),
 			}
+			if i > 0 {
+				attrs = append(attrs, s.Margin(0, 0, 0, -badgeSize*0.26))
+			}
+			slot := ui.Box().Style(attrs...)
 			slot.Children(func() {
-				runtimeLogoTinted(c, sub.Executor, badgeSize*0.62, spec.LogoMono)
+				runtimeLogoTinted(sub.Executor, badgeSize*0.62, spec.LogoMono)
 			})
 		}
 		if overflow > 0 {
-			ov := ui.Box(c).Height(badgeSize).MinWidth(badgeSize).Padding(0, 4).Radius(badgeSize*0.5).Center().Shrink(0).
-				Margin(0, 0, 0, -badgeSize*0.22).Background(p.PanelOpaque).Border(1.2, p.BorderStrong)
+			ov := ui.Box().Style(
+				s.Height(badgeSize),
+				s.MinWidth(badgeSize),
+				s.Padding(0, 4),
+				s.Radius(badgeSize*0.5),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.NoShrink(true),
+				s.Margin(0, 0, 0, -badgeSize*0.22),
+				s.Background(p.PanelOpaque),
+				s.BorderWidth(1.2),
+				s.BorderColor(p.BorderStrong),
+			)
 			ov.Children(func() {
-				ui.Text(c, fmt.Sprintf("+%d", overflow)).Font(p.CodeFont).FontFeatures("tnum").
-					FontSize(max(float32(8.5), badgeSize*0.52)).FontWeight(650).TextColor(p.Text).SingleLine()
+				ui.Textf("+%d", overflow).Style(
+					s.Font(p.CodeFont),
+					s.FontFeatures("tnum"),
+					s.FontSize(max(float32(8.5), badgeSize*0.52)),
+					s.FontWeight(650),
+					s.TextColor(p.Text),
+					s.SingleLine(true),
+				)
 			})
 		}
 	})

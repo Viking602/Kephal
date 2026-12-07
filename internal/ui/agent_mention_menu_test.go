@@ -96,10 +96,10 @@ func TestAgentMentionMenuFlowAndMessageBadges(t *testing.T) {
 	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	settle := func() {
 		tester.Frame()
-		for elapsed := time.Duration(0); tester.FramePending() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
+		for elapsed := time.Duration(0); tester.FrameRequested() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
 			tester.Advance(16 * time.Millisecond)
 		}
-		if tester.FramePending() {
+		if tester.FrameRequested() {
 			t.Fatal("UI did not settle to 0 FPS at idle")
 		}
 	}
@@ -111,7 +111,7 @@ func TestAgentMentionMenuFlowAndMessageBadges(t *testing.T) {
 	}
 
 	// 2. Typing "@" opens Stage 1 menu; clicking @claude strips "@" from draft and attaches chip.
-	v.draft = "@"
+	v.setDraft("@")
 	settle()
 	if !tester.HasText("@ 委托子代理") || !tester.HasText("@codex · Codex") || !tester.HasText("@claude · Claude Code") {
 		t.Fatalf("expected Stage 1 @agent delegation menu, texts=%v", tester.Texts())
@@ -120,7 +120,7 @@ func TestAgentMentionMenuFlowAndMessageBadges(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected clickable @claude row, texts=%v", tester.Texts())
 	}
-	tester.ClickAt(claudeBtn.Bounds.X+claudeBtn.Bounds.W/2, claudeBtn.Bounds.Y+claudeBtn.Bounds.H/2)
+	tester.ClickAt(claudeBtn.Bounds.Center())
 	settle()
 	if v.draft != "" {
 		t.Fatalf("expected empty draft after attaching @claude chip (zero duplicate text), got %q", v.draft)
@@ -137,28 +137,28 @@ func TestAgentMentionMenuFlowAndMessageBadges(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected clickable delegation chip config button, texts=%v", tester.Texts())
 	}
-	tester.ClickAt(chipCfgBtn.Bounds.X+chipCfgBtn.Bounds.W/2, chipCfgBtn.Bounds.Y+chipCfgBtn.Bounds.H/2)
+	tester.ClickAt(chipCfgBtn.Bounds.Center())
 	settle()
 
 	opusBtn, ok := tester.AccessByRole(ui.RoleButton, "Claude Opus 5.5")
 	if !ok {
 		t.Fatalf("expected Claude Opus 5.5 inside chip popover, texts=%v", tester.Texts())
 	}
-	tester.ClickAt(opusBtn.Bounds.X+opusBtn.Bounds.W/2, opusBtn.Bounds.Y+opusBtn.Bounds.H/2)
+	tester.ClickAt(opusBtn.Bounds.Center())
 	settle()
 
 	maxBtn, ok := tester.AccessByRole(ui.RoleButton, "max")
 	if !ok {
 		t.Fatalf("expected max effort pill inside chip popover, texts=%v", tester.Texts())
 	}
-	tester.ClickAt(maxBtn.Bounds.X+maxBtn.Bounds.W/2, maxBtn.Bounds.Y+maxBtn.Bounds.H/2)
+	tester.ClickAt(maxBtn.Bounds.Center())
 	settle()
 
 	roBtn, ok := tester.AccessByRole(ui.RoleButton, "只读")
 	if !ok {
 		t.Fatalf("expected 只读 mode toggle inside chip popover, texts=%v", tester.Texts())
 	}
-	tester.ClickAt(roBtn.Bounds.X+roBtn.Bounds.W/2, roBtn.Bounds.Y+roBtn.Bounds.H/2)
+	tester.ClickAt(roBtn.Bounds.Center())
 	settle()
 
 	if v.delegations[0].Model != "opus" || v.delegations[0].Effort != domain.EffortMax ||
@@ -171,20 +171,20 @@ func TestAgentMentionMenuFlowAndMessageBadges(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected remove chip button, texts=%v", tester.Texts())
 	}
-	tester.ClickAt(rmBtn.Bounds.X+rmBtn.Bounds.W/2, rmBtn.Bounds.Y+rmBtn.Bounds.H/2)
+	tester.ClickAt(rmBtn.Bounds.Center())
 	settle()
 	if len(v.delegations) != 0 {
 		t.Fatalf("expected delegations cleared after clicking remove, got %+v", v.delegations)
 	}
 
 	// 4. Drill down from inline "帮我审查 @codex": Tab -> Model -> Tab -> high -> strips token & keeps "帮我审查"
-	v.draft = "帮我审查 @codex"
+	v.setDraft("帮我审查 @codex")
 	settle()
 	modelDrill, ok := tester.AccessByRole(ui.RoleButton, "@codex · 选择模型")
 	if !ok {
 		t.Fatalf("expected model drill button for @codex, texts=%v", tester.Texts())
 	}
-	tester.ClickAt(modelDrill.Bounds.X+modelDrill.Bounds.W/2, modelDrill.Bounds.Y+modelDrill.Bounds.H/2)
+	tester.ClickAt(modelDrill.Bounds.Center())
 	settle()
 	if v.draft != "帮我审查 @codex/" {
 		t.Fatalf("expected draft '帮我审查 @codex/' after drilling into models, got %q", v.draft)
@@ -194,7 +194,7 @@ func TestAgentMentionMenuFlowAndMessageBadges(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected effort drill button for gpt-6.2-astra, texts=%v", tester.Texts())
 	}
-	tester.ClickAt(effDrill.Bounds.X+effDrill.Bounds.W/2, effDrill.Bounds.Y+effDrill.Bounds.H/2)
+	tester.ClickAt(effDrill.Bounds.Center())
 	settle()
 	if v.draft != "帮我审查 @codex/gpt-6.2-astra:" {
 		t.Fatalf("expected draft '帮我审查 @codex/gpt-6.2-astra:' after drilling into effort, got %q", v.draft)
@@ -204,7 +204,7 @@ func TestAgentMentionMenuFlowAndMessageBadges(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected high effort row in Stage 3 menu, texts=%v", tester.Texts())
 	}
-	tester.ClickAt(highBtn.Bounds.X+highBtn.Bounds.W/2, highBtn.Bounds.Y+highBtn.Bounds.H/2)
+	tester.ClickAt(highBtn.Bounds.Center())
 	settle()
 	if v.draft != "帮我审查" {
 		t.Fatalf("expected trigger stripped leaving clean draft '帮我审查', got %q", v.draft)
@@ -231,7 +231,7 @@ func TestAgentMentionMenuFlowAndMessageBadges(t *testing.T) {
 	}
 
 	// 6. Manual inline "@codex review" typed without popup must NOT create duplicate chip above textarea.
-	v.draft = "@codex review"
+	v.setDraft("@codex review")
 	settle()
 	if len(v.delegations) != 0 {
 		t.Fatalf("expected manual inline text not to auto-attach duplicate chip, got %+v", v.delegations)
@@ -242,7 +242,7 @@ func TestAgentMentionMenuFlowAndMessageBadges(t *testing.T) {
 
 	// 7. New-session canvas also opens "@" delegation menu.
 	s.openNew()
-	s.newDraft = "@"
+	s.setNewComposerDraft("@")
 	settle()
 	if !tester.HasText("@ 委托子代理") || !tester.HasText("@codex · Codex") {
 		t.Fatalf("expected @ menu on new-session canvas, texts=%v", tester.Texts())
@@ -281,22 +281,22 @@ func TestAgentMentionStabilitySteerAndDraftHydration(t *testing.T) {
 			break
 		}
 	}
+	v := s.session(threadID)
+	v.loadedDraft = false
 
 	tester := ui.NewTester(s.view, 1280, 820)
 	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	settle := func() {
 		tester.Frame()
-		for elapsed := time.Duration(0); tester.FramePending() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
+		for elapsed := time.Duration(0); tester.FrameRequested() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
 			tester.Advance(16 * time.Millisecond)
 		}
-		if tester.FramePending() {
+		if tester.FrameRequested() {
 			t.Fatal("UI did not settle to 0 FPS at idle")
 		}
 	}
 
 	// 1. Draft & DraftDelegations hydrate from thread snapshot via useSnapshot.
-	v := s.session(threadID)
-	v.loadedDraft = false
 	s.useSnapshot(threadID, s.snapshot)
 	settle()
 	if v.draft != "draft text" || len(v.delegations) != 1 || v.delegations[0].Agent != "codex" || v.delegations[0].ReadOnly == nil || !*v.delegations[0].ReadOnly {
@@ -318,18 +318,21 @@ func TestAgentMentionStabilitySteerAndDraftHydration(t *testing.T) {
 	if secondID == "" || thirdID == "" || secondID == thirdID {
 		t.Fatalf("expected distinct non-empty stable delegation IDs, got %+v", v.delegations)
 	}
-	v.agentMentionMenu.chipOpenPtr("sess-" + threadID + "-del-" + thirdID)
-	*v.agentMentionMenu.chipOpenPtr("sess-" + threadID + "-del-" + thirdID) = true
+	settle()
+	if err := tester.Click("Claude Code · 配置子代理"); err != nil {
+		t.Fatal(err)
+	}
 	settle()
 
 	// Remove first chip; third chip remains tracked by ID and can toggle Read-only cleanly.
 	v.delegations = v.delegations[1:]
+	s.syncDelegationsSignal(&v.delegations)
 	settle()
 	roBtn, ok := tester.AccessByRole(ui.RoleButton, "只读")
 	if !ok {
 		t.Fatalf("expected Claude popover still open after removing earlier chip, texts=%v", tester.Texts())
 	}
-	tester.ClickAt(roBtn.Bounds.X+roBtn.Bounds.W/2, roBtn.Bounds.Y+roBtn.Bounds.H/2)
+	tester.ClickAt(roBtn.Bounds.Center())
 	settle()
 	idx := findDelegationByID(v.delegations, thirdID)
 	if idx < 0 || v.delegations[idx].ReadOnly == nil || !*v.delegations[idx].ReadOnly {
@@ -337,10 +340,12 @@ func TestAgentMentionStabilitySteerAndDraftHydration(t *testing.T) {
 	}
 
 	// Structured delegations can steer a running Codex turn.
-	s.snapshot.Runs = []domain.Run{
+	snap := s.snapshot
+	snap.Runs = []domain.Run{
 		{ID: "run-live-1", ThreadID: threadID, Kind: "agent", State: domain.Running, CreatedAt: now, StartedAt: now},
 	}
-	v.draft = "check this"
+	s.useSnapshot(threadID, snap)
+	v.setDraft("check this")
 	tester.Frame()
 	if !validSteerDraft("codex", v) {
 		t.Fatal("delegated draft cannot steer Codex")
@@ -357,7 +362,7 @@ func TestAgentMentionStabilitySteerAndDraftHydration(t *testing.T) {
 
 	// Editing queued run with Delegations permits empty text.
 	s.startEditQueued(v, queued[0])
-	v.editingQueueDraft = ""
+	v.setEditingQueue(queued[0].ID, "")
 	s.saveEditQueued(v)
 	tester.Frame()
 	queuedAfter := s.queuedAgentRuns(threadID)
@@ -380,16 +385,18 @@ func TestAgentMentionStabilitySteerAndDraftHydration(t *testing.T) {
 	}
 
 	// 4. Keyboard Tab in composer syncs TextKey text without stale token.
-	s.snapshot.Runs = []domain.Run{
+	snap = s.snapshot
+	snap.Runs = []domain.Run{
 		{ID: "run-idle-0", ThreadID: threadID, Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-20 * time.Second), StartedAt: now.Add(-18 * time.Second), FinishedAt: now.Add(-5 * time.Second)},
 	}
-	v.draft = ""
+	s.useSnapshot(threadID, snap)
+	v.setDraft("")
 	settle()
-	msgAcc, ok := tester.Access("消息")
+	msgAcc, ok := tester.AccessNamed("消息")
 	if !ok {
 		t.Fatalf("focus composer failed: access '消息' not found")
 	}
-	tester.ClickAt(msgAcc.Bounds.X+msgAcc.Bounds.W/2, msgAcc.Bounds.Y+msgAcc.Bounds.H/2)
+	tester.ClickAt(msgAcc.Bounds.Center())
 	settle()
 	tester.Type("@co")
 	settle()

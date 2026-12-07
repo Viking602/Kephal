@@ -9,6 +9,7 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -40,80 +41,80 @@ type palette struct {
 	Spring bool
 	Mono   bool
 
-	Canvas        ui.Color
-	Bg2           ui.Color
-	Toolbar       ui.Color
-	ToolbarBorder ui.Color
+	Canvas        style.Color
+	Bg2           style.Color
+	Toolbar       style.Color
+	ToolbarBorder style.Color
 
-	Sidebar            ui.Color
-	SidebarBorder      ui.Color
-	SidebarControl     ui.Color
-	SidebarRowHover    ui.Color
-	SidebarRowSelected ui.Color
+	Sidebar            style.Color
+	SidebarBorder      style.Color
+	SidebarControl     style.Color
+	SidebarRowHover    style.Color
+	SidebarRowSelected style.Color
 
-	Surface        ui.Color
-	SurfaceRaised  ui.Color
-	PanelOpaque    ui.Color
-	SurfaceHover   ui.Color
-	SurfacePressed ui.Color
+	Surface        style.Color
+	SurfaceRaised  style.Color
+	PanelOpaque    style.Color
+	SurfaceHover   style.Color
+	SurfacePressed style.Color
 
-	Border       ui.Color
-	BorderSubtle ui.Color
-	BorderStrong ui.Color
-	Focus        ui.Color
+	Border       style.Color
+	BorderSubtle style.Color
+	BorderStrong style.Color
+	Focus        style.Color
 
-	Text           ui.Color
-	TextMuted      ui.Color
-	TextSubtle     ui.Color
-	MultiplierText ui.Color
-	IconMuted      ui.Color
+	Text           style.Color
+	TextMuted      style.Color
+	TextSubtle     style.Color
+	MultiplierText style.Color
+	IconMuted      style.Color
 
-	Accent        ui.Color
-	AccentFill    ui.Color
-	AccentFg      ui.Color
-	AccentSurface ui.Color
-	Accent2       ui.Color
-	Accent2Fill   ui.Color
+	Accent        style.Color
+	AccentFill    style.Color
+	AccentFg      style.Color
+	AccentSurface style.Color
+	Accent2       style.Color
+	Accent2Fill   style.Color
 
-	Primary        ui.Color
-	PrimaryFill    ui.Color
-	PrimaryFg      ui.Color
-	PrimaryHover   ui.Color
-	PrimaryPressed ui.Color
+	Primary        style.Color
+	PrimaryFill    style.Color
+	PrimaryFg      style.Color
+	PrimaryHover   style.Color
+	PrimaryPressed style.Color
 
-	MessageSurface ui.Color
-	MessageBorder  ui.Color
-	CodeBg         ui.Color
-	CodeBorder     ui.Color
+	MessageSurface style.Color
+	MessageBorder  style.Color
+	CodeBg         style.Color
+	CodeBorder     style.Color
 
-	Success        ui.Color
-	SuccessSurface ui.Color
-	Warning        ui.Color
-	WarningFill    ui.Color
-	WarningSurface ui.Color
-	Danger         ui.Color
-	DangerSurface  ui.Color
-	Info           ui.Color
-	InfoSurface    ui.Color
+	Success        style.Color
+	SuccessSurface style.Color
+	Warning        style.Color
+	WarningFill    style.Color
+	WarningSurface style.Color
+	Danger         style.Color
+	DangerSurface  style.Color
+	Info           style.Color
+	InfoSurface    style.Color
 
 	// V1 Breathing Trace (tool-calls-v3 §5.10) tokens
-	RunAccent   ui.Color // --st-run: #2563EB (light) / #60A5FA (dark)
-	OkText      ui.Color // --ok:     #047857 (light) / #34D399 (dark)
-	DiffAdd     ui.Color // --add:    #047857 (light) / #34D399 (dark)
-	DiffDel     ui.Color // --del:    #BE123C (light) / #FB7185 (dark)
-	FailAccent  ui.Color // --st-fail:#BE123C (light) / #F87171 (dark)
-	WaitAccent  ui.Color // --st-wait:#9A4A06 (light) / #FBBF24 (dark)
-	HighlightBg ui.Color // --hl:     rgba(37,99,235,.10) / rgba(96,165,250,.16)
+	RunAccent   style.Color // --st-run: #2563EB (light) / #60A5FA (dark)
+	OkText      style.Color // --ok:     #047857 (light) / #34D399 (dark)
+	DiffAdd     style.Color // --add:    #047857 (light) / #34D399 (dark)
+	DiffDel     style.Color // --del:    #BE123C (light) / #FB7185 (dark)
+	FailAccent  style.Color // --st-fail:#BE123C (light) / #F87171 (dark)
+	WaitAccent  style.Color // --st-wait:#9A4A06 (light) / #FBBF24 (dark)
+	HighlightBg style.Color // --hl:     rgba(37,99,235,.10) / rgba(96,165,250,.16)
 
-	TerminalBg     ui.Color
-	TerminalFg     ui.Color
-	TerminalCursor ui.Color
+	TerminalBg     style.Color
+	TerminalFg     style.Color
+	TerminalCursor style.Color
 
-	Shadow ui.Color
+	Shadow style.Color
 
-	UltraGrad [3]ui.Color
-	FocusGrad [3]ui.Color
-	SendGrad  [2]ui.Color
+	UltraGrad [3]style.Color
+	FocusGrad [3]style.Color
+	SendGrad  [2]style.Color
 
 	// GlassLevel controls user-adjustable glass transparency in [0, 1]
 	// (0 = crisp opaque solid, 0.60 = default calibrated sweet spot, 1 = crystal clear).
@@ -138,7 +139,9 @@ type palette struct {
 	// so stateless helpers without a *desktop receiver respect reduced motion.
 	ReduceMotion bool
 
-	Transition ui.ElementTransition
+	Transition        *ui.Transition
+	TransitionAttr    style.Attr
+	InstantTransition bool
 }
 
 func (p palette) hasWallpaper() bool {
@@ -157,20 +160,20 @@ var (
 	themeFontConfigs   = map[themeFontConfigKey]*ltheme.Config{}
 )
 
-func textSelectionColor(p palette) ui.Color {
+func textSelectionColor(p palette) style.Color {
 	switch {
 	case p.Mono && p.Dark:
-		return ui.RGBA(110, 146, 200, 0.28)
+		return style.RGBA(110, 146, 200, 0.28)
 	case p.Mono:
-		return ui.RGBA(56, 78, 112, 0.22)
+		return style.RGBA(56, 78, 112, 0.22)
 	case p.Nebula && !p.Spring && p.Dark:
-		return ui.RGBA(96, 165, 250, 0.34)
+		return style.RGBA(96, 165, 250, 0.34)
 	case p.Nebula && !p.Spring && !p.Dark:
-		return ui.RGBA(79, 129, 255, 0.25)
+		return style.RGBA(79, 129, 255, 0.25)
 	case p.Dark:
-		return ui.RGBA(96, 165, 250, 0.32)
+		return style.RGBA(96, 165, 250, 0.32)
 	default:
-		return ui.RGBA(59, 130, 246, 0.24)
+		return style.RGBA(59, 130, 246, 0.24)
 	}
 }
 
@@ -196,31 +199,31 @@ const (
 )
 
 func themeScrollbarStyle(p palette) ui.ScrollbarStyle {
-	var thumb, hover, active ui.Color
+	var thumb, hover, active style.Color
 	switch {
 	case p.Dark:
-		thumb = ui.RGBA(255, 255, 255, 0.18)
-		hover = ui.RGBA(255, 255, 255, 0.34)
-		active = ui.RGBA(255, 255, 255, 0.52)
+		thumb = style.RGBA(255, 255, 255, 0.18)
+		hover = style.RGBA(255, 255, 255, 0.34)
+		active = style.RGBA(255, 255, 255, 0.52)
 	case p.Mono:
-		thumb = ui.RGBA(32, 32, 36, 0.22)
-		hover = ui.RGBA(32, 32, 36, 0.40)
-		active = ui.RGBA(32, 32, 36, 0.58)
+		thumb = style.RGBA(32, 32, 36, 0.22)
+		hover = style.RGBA(32, 32, 36, 0.40)
+		active = style.RGBA(32, 32, 36, 0.58)
 	case p.Spring:
-		thumb = ui.RGBA(48, 43, 36, 0.20)
-		hover = ui.RGBA(48, 43, 36, 0.38)
-		active = ui.RGBA(48, 43, 36, 0.56)
+		thumb = style.RGBA(48, 43, 36, 0.20)
+		hover = style.RGBA(48, 43, 36, 0.38)
+		active = style.RGBA(48, 43, 36, 0.56)
 	default:
-		thumb = ui.RGBA(34, 28, 66, 0.18)
-		hover = ui.RGBA(34, 28, 66, 0.36)
-		active = ui.RGBA(34, 28, 66, 0.54)
+		thumb = style.RGBA(34, 28, 66, 0.18)
+		hover = style.RGBA(34, 28, 66, 0.36)
+		active = style.RGBA(34, 28, 66, 0.54)
 	}
 	return ui.ScrollbarStyle{
 		TrackWidth: scrollbarTrackWidth,
 		ThumbWidth: scrollbarThumbWidth,
 		Radius:     scrollbarThumbWidth / 2,
 		MinLength:  28,
-		Track:      ui.Transparent,
+		Track:      style.Transparent,
 		Thumb:      thumb,
 		Hover:      hover,
 		Active:     active,
@@ -314,10 +317,10 @@ func lobeTokensFrom(p palette) ltheme.Tokens {
 		tk.Border = p.BorderStrong
 		tk.BorderSecondary = p.Border
 		tk.Split = p.BorderSubtle
-		tk.Fill = ui.RGBA(255, 255, 255, 0.14)
-		tk.FillSecondary = ui.RGBA(255, 255, 255, 0.09)
-		tk.FillTertiary = ui.RGBA(255, 255, 255, 0.055)
-		tk.FillQuaternary = ui.RGBA(255, 255, 255, 0.03)
+		tk.Fill = style.RGBA(255, 255, 255, 0.14)
+		tk.FillSecondary = style.RGBA(255, 255, 255, 0.09)
+		tk.FillTertiary = style.RGBA(255, 255, 255, 0.055)
+		tk.FillQuaternary = style.RGBA(255, 255, 255, 0.03)
 	} else {
 		tk = *ltheme.Light()
 		tk.BgBase = p.Canvas
@@ -333,25 +336,25 @@ func lobeTokensFrom(p palette) ltheme.Tokens {
 		tk.BorderSecondary = p.Border
 		tk.Split = p.BorderSubtle
 		if p.Mono {
-			tk.Fill = ui.RGBA(24, 24, 28, 0.068)
-			tk.FillSecondary = ui.RGBA(24, 24, 28, 0.045)
-			tk.FillTertiary = ui.RGBA(24, 24, 28, 0.028)
-			tk.FillQuaternary = ui.RGBA(24, 24, 28, 0.016)
+			tk.Fill = style.RGBA(24, 24, 28, 0.068)
+			tk.FillSecondary = style.RGBA(24, 24, 28, 0.045)
+			tk.FillTertiary = style.RGBA(24, 24, 28, 0.028)
+			tk.FillQuaternary = style.RGBA(24, 24, 28, 0.016)
 		} else if p.Spring {
-			tk.Fill = ui.RGBA(35, 41, 53, 0.095)
-			tk.FillSecondary = ui.RGBA(35, 41, 53, 0.06)
-			tk.FillTertiary = ui.RGBA(35, 41, 53, 0.038)
-			tk.FillQuaternary = ui.RGBA(35, 41, 53, 0.022)
+			tk.Fill = style.RGBA(35, 41, 53, 0.095)
+			tk.FillSecondary = style.RGBA(35, 41, 53, 0.06)
+			tk.FillTertiary = style.RGBA(35, 41, 53, 0.038)
+			tk.FillQuaternary = style.RGBA(35, 41, 53, 0.022)
 		} else if p.Nebula {
-			tk.Fill = ui.RGBA(34, 26, 82, 0.12)
-			tk.FillSecondary = ui.RGBA(34, 26, 82, 0.08)
-			tk.FillTertiary = ui.RGBA(34, 26, 82, 0.05)
-			tk.FillQuaternary = ui.RGBA(34, 26, 82, 0.03)
+			tk.Fill = style.RGBA(34, 26, 82, 0.12)
+			tk.FillSecondary = style.RGBA(34, 26, 82, 0.08)
+			tk.FillTertiary = style.RGBA(34, 26, 82, 0.05)
+			tk.FillQuaternary = style.RGBA(34, 26, 82, 0.03)
 		} else {
-			tk.Fill = ui.RGBA(18, 18, 28, 0.12)
-			tk.FillSecondary = ui.RGBA(18, 18, 28, 0.075)
-			tk.FillTertiary = ui.RGBA(18, 18, 28, 0.045)
-			tk.FillQuaternary = ui.RGBA(18, 18, 28, 0.025)
+			tk.Fill = style.RGBA(18, 18, 28, 0.12)
+			tk.FillSecondary = style.RGBA(18, 18, 28, 0.075)
+			tk.FillTertiary = style.RGBA(18, 18, 28, 0.045)
+			tk.FillQuaternary = style.RGBA(18, 18, 28, 0.025)
 		}
 	}
 	tk.Dark = p.Dark
@@ -411,56 +414,82 @@ func lobeTokensFrom(p palette) ltheme.Tokens {
 	return tk
 }
 
-func (s *desktop) isDark(c *ui.Context) bool {
-	switch s.prefs.Appearance {
+func (s *desktop) isDark() bool {
+	rx := s.rxInit()
+	switch rx.appearance.Get() {
 	case "dark":
 		return true
 	case "light":
 		return false
 	default:
-		if base := c.Theme(); base != nil {
-			return base.Dark
+		if c := s.currentViewCtx(); c != nil {
+			if base := c.Theme(); base != nil {
+				return base.Dark
+			}
 		}
 		return true
 	}
 }
 
-func (s *desktop) applyTheme(c *ui.Context) (*ltheme.Tokens, palette) {
-	dark := s.isDark(c)
-	uiFont := s.uiFontFamily()
-	codeFont := s.codeFontFamily()
-	cfg := themeConfigForFont(s.prefs.Theme, uiFont)
-	c.SetTheme(cfg.Theme(dark))
-	p := resolvePalette(s.prefs.Theme, dark, c.Preferences())
-	p.ReduceMotion = s.reduceMotion(c)
+func (s *desktop) computePalette(c *ui.Context) palette {
+	rx := s.rxInit()
+	if c == nil {
+		c = s.currentViewCtx()
+	}
+	var sysPrefs ui.Preferences
+	if c != nil {
+		sysPrefs = c.Preferences()
+	}
+	preset := rx.theme.Get()
+	dark := s.isDark()
+	uiFont := resolveUIFontStack(rx.uiFont.Get())
+	codeFont := resolveCodeFontStack(rx.codeFont.Get())
+	chatSz := float32(normalizeChatFontSize(rx.chatFontSize.Get()))
+	reduceMotion := sysPrefs.ReduceMotion || rx.reduceMotion.Get()
+	glassLevel := float32(clampGlassTransparency(rx.glassTransparency.Get())) / 100.0
+	_ = rx.wallpaper.Get()
+	_ = rx.wallpaperLoadedRev.Get()
+	wpImg, wpFit := s.resolveActiveWallpaper()
+	wpBlur := float32(clampWallpaperBlur(rx.wallpaperBlur.Get())) / 100.0
+	wpClarity := float32(0)
+	if wpImg != nil && !sysPrefs.ReduceTransparency && !glassIsSolid(glassLevel) {
+		wpClarity = float32(clampWallpaperTextClarity(rx.wallpaperTextClarity.Get())) / 100.0
+	}
+	p := resolvePalette(preset, dark, sysPrefs)
+	p.ReduceMotion = reduceMotion
 	p.UIFont = uiFont
 	p.CodeFont = codeFont
-	p.ChatFontSize = s.chatFontSize()
-	p.GlassLevel = float32(s.prefs.glassTransparency()) / 100.0
-	p.Wallpaper, p.WallpaperFit = s.resolveActiveWallpaper()
-	p.WallpaperBlur = float32(s.prefs.wallpaperBlur()) / 100.0
-	if p.hasWallpaper() && !c.Preferences().ReduceTransparency && !glassIsSolid(p.GlassLevel) {
-		p.WallpaperTextClarity = float32(s.prefs.wallpaperTextClarity()) / 100.0
-	}
+	p.ChatFontSize = chatSz
+	p.GlassLevel = glassLevel
+	p.Wallpaper, p.WallpaperFit = wpImg, wpFit
+	p.WallpaperBlur = wpBlur
+	p.WallpaperTextClarity = wpClarity
 	p = applyWallpaperTextContrast(p)
-	themeKey := s.prefs.Theme + "|" + strconv.FormatBool(dark)
-	if s.lastThemeKey != "" && s.lastThemeKey != themeKey {
-		// Hold instant color snap across the c.SetTheme rebuild + first painted frame so
-		// buttons, pills, and footers never flash stale light/dark backgrounds on switch.
-		s.themeSnapFrames = 3
-	}
-	if s.themeSnapFrames > 0 || s.themeWave.active {
-		if s.themeSnapFrames > 0 {
-			s.themeSnapFrames--
-		}
-		p.Transition = ui.ElementTransition{Duration: -1, Colors: true}
+	instant := rx.themeSnapActive.Get() || rx.themeWaveActive.Get() || s.themeSnapFrames > 0 || s.themeWave.active
+	if instant {
+		p.InstantTransition = true
+		p.Transition = nil
+		p.TransitionAttr = style.Attr{}
 	} else {
 		p.Transition = uiButtonTransition
+		p.TransitionAttr = ui.Animate(uiButtonTransition)
 	}
+	return p
+}
+
+func (s *desktop) applyTheme() (*ltheme.Tokens, palette) {
+	c := ui.Current()
+	if rx := s.rxInit(); rx.viewCtx == nil {
+		rx.bindViewContext(c)
+	}
+	p := s.pal()
+	cfg := themeConfigForFont(s.prefs.Theme, p.UIFont)
+	c.SetTheme(cfg.Theme(p.Dark))
+	themeKey := s.prefs.Theme + "|" + strconv.FormatBool(p.Dark)
 	s.lastThemeKey = themeKey
 	s.syncAppIcon(p, themeKey)
 	s.framePalette = p
-	return ltheme.TokensOf(c), p
+	return ltheme.TokensOf(), p
 }
 
 func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
@@ -472,400 +501,400 @@ func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
 	if dark {
 		p = palette{
 			Dark:               true,
-			Canvas:             ui.Hex("#0e0e11"),
-			Bg2:                ui.Hex("#0e0e11"),
-			Toolbar:            ui.Hex("#0e0e11"),
-			ToolbarBorder:      ui.Hex("#1e1e26"),
-			Sidebar:            ui.Hex("#0a0a0d"),
-			SidebarBorder:      ui.Hex("#1b1b22"),
-			SidebarControl:     ui.Hex("#15151a"),
-			SidebarRowHover:    ui.Hex("#141419"),
-			SidebarRowSelected: ui.Hex("#1a1a21"),
-			Surface:            ui.Hex("#141419"),
-			SurfaceRaised:      ui.Hex("#18181f"),
-			PanelOpaque:        ui.Hex("#18181f"),
-			SurfaceHover:       ui.Hex("#202028"),
-			SurfacePressed:     ui.Hex("#292933"),
-			Border:             ui.Hex("#24242d"),
-			BorderSubtle:       ui.Hex("#1b1b22"),
-			BorderStrong:       ui.Hex("#343440"),
-			Text:               ui.Hex("#f4f4f5"),
-			TextMuted:          ui.Hex("#a1a1aa"),
-			TextSubtle:         ui.Hex("#6b6b76"),
-			MultiplierText:     ui.Hex("#55507A"),
-			IconMuted:          ui.Hex("#858592"),
-			Accent:             ui.Hex("#7c8dff"),
-			AccentFill:         ui.Hex("#7c8dff"),
-			AccentFg:           ui.Hex("#ffffff"),
-			Accent2:            ui.Hex("#F472B6"),
-			Accent2Fill:        ui.Hex("#F472B6"),
-			Primary:            ui.Hex("#fafafa"),
-			PrimaryFill:        ui.Hex("#fafafa"),
-			PrimaryFg:          ui.Hex("#0e0e11"),
-			PrimaryHover:       ui.Hex("#e4e4e7"),
-			PrimaryPressed:     ui.Hex("#d4d4d8"),
-			MessageSurface:     ui.Hex("#16161c"),
-			MessageBorder:      ui.Hex("#24242d"),
-			CodeBg:             ui.Hex("#0b0b0e"),
-			CodeBorder:         ui.Hex("#202028"),
-			Success:            ui.Hex("#34d399"),
-			Warning:            ui.Hex("#fbbf24"),
-			WarningFill:        ui.Hex("#fbbf24"),
-			Danger:             ui.Hex("#f87171"),
-			Info:               ui.Hex("#60a5fa"),
-			TerminalBg:         ui.Hex("#08080b"),
-			TerminalFg:         ui.Hex("#ececef"),
-			Shadow:             ui.RGBA(0, 0, 0, 0.48),
-			UltraGrad:          [3]ui.Color{ui.Hex("#8B5CF6"), ui.Hex("#F472B6"), ui.Hex("#FBBF24")},
-			FocusGrad:          [3]ui.Color{ui.Hex("#8B5CF6"), ui.Hex("#22D3EE"), ui.Hex("#F472B6")},
-			SendGrad:           [2]ui.Color{ui.Hex("#8B5CF6"), ui.Hex("#22D3EE")},
+			Canvas:             style.Hex("#0e0e11"),
+			Bg2:                style.Hex("#0e0e11"),
+			Toolbar:            style.Hex("#0e0e11"),
+			ToolbarBorder:      style.Hex("#1e1e26"),
+			Sidebar:            style.Hex("#0a0a0d"),
+			SidebarBorder:      style.Hex("#1b1b22"),
+			SidebarControl:     style.Hex("#15151a"),
+			SidebarRowHover:    style.Hex("#141419"),
+			SidebarRowSelected: style.Hex("#1a1a21"),
+			Surface:            style.Hex("#141419"),
+			SurfaceRaised:      style.Hex("#18181f"),
+			PanelOpaque:        style.Hex("#18181f"),
+			SurfaceHover:       style.Hex("#202028"),
+			SurfacePressed:     style.Hex("#292933"),
+			Border:             style.Hex("#24242d"),
+			BorderSubtle:       style.Hex("#1b1b22"),
+			BorderStrong:       style.Hex("#343440"),
+			Text:               style.Hex("#f4f4f5"),
+			TextMuted:          style.Hex("#a1a1aa"),
+			TextSubtle:         style.Hex("#6b6b76"),
+			MultiplierText:     style.Hex("#55507A"),
+			IconMuted:          style.Hex("#858592"),
+			Accent:             style.Hex("#7c8dff"),
+			AccentFill:         style.Hex("#7c8dff"),
+			AccentFg:           style.Hex("#ffffff"),
+			Accent2:            style.Hex("#F472B6"),
+			Accent2Fill:        style.Hex("#F472B6"),
+			Primary:            style.Hex("#fafafa"),
+			PrimaryFill:        style.Hex("#fafafa"),
+			PrimaryFg:          style.Hex("#0e0e11"),
+			PrimaryHover:       style.Hex("#e4e4e7"),
+			PrimaryPressed:     style.Hex("#d4d4d8"),
+			MessageSurface:     style.Hex("#16161c"),
+			MessageBorder:      style.Hex("#24242d"),
+			CodeBg:             style.Hex("#0b0b0e"),
+			CodeBorder:         style.Hex("#202028"),
+			Success:            style.Hex("#34d399"),
+			Warning:            style.Hex("#fbbf24"),
+			WarningFill:        style.Hex("#fbbf24"),
+			Danger:             style.Hex("#f87171"),
+			Info:               style.Hex("#60a5fa"),
+			TerminalBg:         style.Hex("#08080b"),
+			TerminalFg:         style.Hex("#ececef"),
+			Shadow:             style.RGBA(0, 0, 0, 0.48),
+			UltraGrad:          [3]style.Color{style.Hex("#8B5CF6"), style.Hex("#F472B6"), style.Hex("#FBBF24")},
+			FocusGrad:          [3]style.Color{style.Hex("#8B5CF6"), style.Hex("#22D3EE"), style.Hex("#F472B6")},
+			SendGrad:           [2]style.Color{style.Hex("#8B5CF6"), style.Hex("#22D3EE")},
 		}
 		switch preset {
 		case "spring-missive":
 			p.Nebula = true
 			p.Spring = true
-			p.Canvas = ui.Hex("#121626")
-			p.Bg2 = ui.Hex("#161D32")
-			p.Toolbar = ui.RGBA(18, 23, 39, 0.78)
-			p.ToolbarBorder = ui.RGBA(255, 255, 255, 0.08)
-			p.Sidebar = ui.RGBA(17, 22, 37, 0.88)
-			p.SidebarBorder = ui.RGBA(255, 255, 255, 0.075)
-			p.SidebarControl = ui.RGBA(255, 255, 255, 0.055)
-			p.SidebarRowHover = ui.RGBA(255, 255, 255, 0.065)
-			p.SidebarRowSelected = ui.RGBA(36, 143, 131, 0.12)
-			p.Surface = ui.RGBA(255, 255, 255, 0.05)
-			p.SurfaceRaised = ui.RGBA(255, 255, 255, 0.08)
-			p.PanelOpaque = ui.Hex("#181E32")
-			p.SurfaceHover = ui.RGBA(255, 255, 255, 0.095)
-			p.SurfacePressed = ui.RGBA(255, 255, 255, 0.14)
-			p.Border = ui.RGBA(255, 255, 255, 0.09)
-			p.BorderSubtle = ui.RGBA(255, 255, 255, 0.055)
-			p.BorderStrong = ui.RGBA(203, 178, 125, 0.18)
-			p.Text = ui.Hex("#E1E1DC")
-			p.TextMuted = ui.Hex("#B1BACD")
-			p.TextSubtle = ui.Hex("#A1ADC4")
+			p.Canvas = style.Hex("#121626")
+			p.Bg2 = style.Hex("#161D32")
+			p.Toolbar = style.RGBA(18, 23, 39, 0.78)
+			p.ToolbarBorder = style.RGBA(255, 255, 255, 0.08)
+			p.Sidebar = style.RGBA(17, 22, 37, 0.88)
+			p.SidebarBorder = style.RGBA(255, 255, 255, 0.075)
+			p.SidebarControl = style.RGBA(255, 255, 255, 0.055)
+			p.SidebarRowHover = style.RGBA(255, 255, 255, 0.065)
+			p.SidebarRowSelected = style.RGBA(36, 143, 131, 0.12)
+			p.Surface = style.RGBA(255, 255, 255, 0.05)
+			p.SurfaceRaised = style.RGBA(255, 255, 255, 0.08)
+			p.PanelOpaque = style.Hex("#181E32")
+			p.SurfaceHover = style.RGBA(255, 255, 255, 0.095)
+			p.SurfacePressed = style.RGBA(255, 255, 255, 0.14)
+			p.Border = style.RGBA(255, 255, 255, 0.09)
+			p.BorderSubtle = style.RGBA(255, 255, 255, 0.055)
+			p.BorderStrong = style.RGBA(203, 178, 125, 0.18)
+			p.Text = style.Hex("#E1E1DC")
+			p.TextMuted = style.Hex("#B1BACD")
+			p.TextSubtle = style.Hex("#A1ADC4")
 			p.MultiplierText = p.TextSubtle
-			p.IconMuted = ui.Hex("#9EA8BE")
-			p.Primary = ui.Hex("#4AC2B2")
-			p.PrimaryFill = ui.Hex("#248F83")
-			p.PrimaryFg = ui.Hex("#FFFFFF")
-			p.PrimaryHover = ui.Hex("#2DA496")
-			p.PrimaryPressed = ui.Hex("#1D7A70")
-			p.Accent = ui.Hex("#4AC2B2")
-			p.AccentFill = ui.Hex("#248F83")
-			p.AccentFg = ui.Hex("#FFFFFF")
-			p.Accent2 = ui.Hex("#CBB27D")
-			p.Accent2Fill = ui.Hex("#BA9F68")
-			p.Warning = ui.Hex("#DFBA78")
-			p.WarningFill = ui.Hex("#CCA561")
-			p.Success = ui.Hex("#4CC39B")
-			p.Danger = ui.Hex("#DF7690")
-			p.Info = ui.Hex("#8391E8")
-			p.MessageSurface = ui.RGBA(36, 143, 131, 0.14)
-			p.MessageBorder = ui.RGBA(74, 194, 178, 0.22)
-			p.CodeBg = ui.RGBA(11, 14, 24, 0.72)
-			p.CodeBorder = ui.RGBA(255, 255, 255, 0.09)
-			p.TerminalBg = ui.RGBA(10, 13, 22, 0.88)
-			p.TerminalFg = ui.Hex("#DFE5F2")
-			p.Shadow = ui.RGBA(0, 0, 0, 0.52)
-			p.UltraGrad = [3]ui.Color{ui.Hex("#7583DC"), ui.Hex("#D4859D"), ui.Hex("#CBB27D")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#248F83"), ui.Hex("#CBB27D"), ui.Hex("#7583DC")}
-			p.SendGrad = [2]ui.Color{ui.Hex("#1E8C80"), ui.Hex("#34A99B")}
+			p.IconMuted = style.Hex("#9EA8BE")
+			p.Primary = style.Hex("#4AC2B2")
+			p.PrimaryFill = style.Hex("#248F83")
+			p.PrimaryFg = style.Hex("#FFFFFF")
+			p.PrimaryHover = style.Hex("#2DA496")
+			p.PrimaryPressed = style.Hex("#1D7A70")
+			p.Accent = style.Hex("#4AC2B2")
+			p.AccentFill = style.Hex("#248F83")
+			p.AccentFg = style.Hex("#FFFFFF")
+			p.Accent2 = style.Hex("#CBB27D")
+			p.Accent2Fill = style.Hex("#BA9F68")
+			p.Warning = style.Hex("#DFBA78")
+			p.WarningFill = style.Hex("#CCA561")
+			p.Success = style.Hex("#4CC39B")
+			p.Danger = style.Hex("#DF7690")
+			p.Info = style.Hex("#8391E8")
+			p.MessageSurface = style.RGBA(36, 143, 131, 0.14)
+			p.MessageBorder = style.RGBA(74, 194, 178, 0.22)
+			p.CodeBg = style.RGBA(11, 14, 24, 0.72)
+			p.CodeBorder = style.RGBA(255, 255, 255, 0.09)
+			p.TerminalBg = style.RGBA(10, 13, 22, 0.88)
+			p.TerminalFg = style.Hex("#DFE5F2")
+			p.Shadow = style.RGBA(0, 0, 0, 0.52)
+			p.UltraGrad = [3]style.Color{style.Hex("#7583DC"), style.Hex("#D4859D"), style.Hex("#CBB27D")}
+			p.FocusGrad = [3]style.Color{style.Hex("#248F83"), style.Hex("#CBB27D"), style.Hex("#7583DC")}
+			p.SendGrad = [2]style.Color{style.Hex("#1E8C80"), style.Hex("#34A99B")}
 		case "nebula":
 			p.Nebula = true
-			p.Canvas = ui.Hex("#110E24")
-			p.Bg2 = ui.Hex("#0C1426")
-			p.Toolbar = ui.RGBA(17, 14, 36, 0.30)
-			p.ToolbarBorder = ui.RGBA(255, 255, 255, 0.10)
-			p.Sidebar = ui.RGBA(255, 255, 255, 0.055)
-			p.SidebarBorder = ui.RGBA(255, 255, 255, 0.10)
-			p.SidebarControl = ui.RGBA(255, 255, 255, 0.06)
-			p.SidebarRowHover = ui.RGBA(255, 255, 255, 0.10)
-			p.SidebarRowSelected = ui.RGBA(255, 255, 255, 0.09)
-			p.Surface = ui.RGBA(255, 255, 255, 0.06)
-			p.SurfaceRaised = ui.RGBA(255, 255, 255, 0.09)
-			p.PanelOpaque = ui.RGB(20, 16, 44) // rgba(20,16,44,1) — opaque floating panel (R-05)
-			p.SurfaceHover = ui.RGBA(255, 255, 255, 0.10)
-			p.SurfacePressed = ui.RGBA(255, 255, 255, 0.14)
-			p.Border = ui.RGBA(255, 255, 255, 0.10)
-			p.BorderSubtle = ui.RGBA(255, 255, 255, 0.07)
-			p.BorderStrong = ui.RGBA(255, 255, 255, 0.18)
-			p.Text = ui.Hex("#E5E1F2")
-			p.TextMuted = ui.Hex("#BBB3D4")
-			p.TextSubtle = ui.Hex("#A59CBF")
+			p.Canvas = style.Hex("#110E24")
+			p.Bg2 = style.Hex("#0C1426")
+			p.Toolbar = style.RGBA(17, 14, 36, 0.30)
+			p.ToolbarBorder = style.RGBA(255, 255, 255, 0.10)
+			p.Sidebar = style.RGBA(255, 255, 255, 0.055)
+			p.SidebarBorder = style.RGBA(255, 255, 255, 0.10)
+			p.SidebarControl = style.RGBA(255, 255, 255, 0.06)
+			p.SidebarRowHover = style.RGBA(255, 255, 255, 0.10)
+			p.SidebarRowSelected = style.RGBA(255, 255, 255, 0.09)
+			p.Surface = style.RGBA(255, 255, 255, 0.06)
+			p.SurfaceRaised = style.RGBA(255, 255, 255, 0.09)
+			p.PanelOpaque = style.RGB(20, 16, 44) // rgba(20,16,44,1) — opaque floating panel (R-05)
+			p.SurfaceHover = style.RGBA(255, 255, 255, 0.10)
+			p.SurfacePressed = style.RGBA(255, 255, 255, 0.14)
+			p.Border = style.RGBA(255, 255, 255, 0.10)
+			p.BorderSubtle = style.RGBA(255, 255, 255, 0.07)
+			p.BorderStrong = style.RGBA(255, 255, 255, 0.18)
+			p.Text = style.Hex("#E5E1F2")
+			p.TextMuted = style.Hex("#BBB3D4")
+			p.TextSubtle = style.Hex("#A59CBF")
 			p.MultiplierText = p.TextSubtle
-			p.IconMuted = ui.Hex("#B2A9CB")
-			p.Primary = ui.Hex("#8B5CF6")
-			p.PrimaryFill = ui.Hex("#8B5CF6")
-			p.PrimaryFg = ui.Hex("#FFFFFF")
-			p.PrimaryHover = ui.Hex("#9B72F8")
-			p.PrimaryPressed = ui.Hex("#7C3AED")
-			p.Accent = ui.Hex("#22D3EE")
-			p.AccentFill = ui.Hex("#22D3EE")
-			p.AccentFg = ui.Hex("#FFFFFF")
-			p.Accent2 = ui.Hex("#F472B6")
-			p.Accent2Fill = ui.Hex("#F472B6")
-			p.Warning = ui.Hex("#FBBF24")
-			p.WarningFill = ui.Hex("#FBBF24")
-			p.Success = ui.Hex("#34D399")
-			p.Danger = ui.Hex("#FB7185")
-			p.Info = ui.Hex("#22D3EE")
-			p.MessageSurface = ui.RGBA(139, 92, 246, 0.28)
-			p.MessageBorder = ui.RGBA(255, 255, 255, 0.15)
-			p.CodeBg = ui.RGBA(8, 6, 20, 0.55)
-			p.CodeBorder = ui.RGBA(255, 255, 255, 0.10)
-			p.TerminalBg = ui.RGBA(6, 5, 16, 0.78)
-			p.TerminalFg = ui.Hex("#C9D3EE")
-			p.Shadow = ui.RGBA(0, 0, 0, 0.65)
+			p.IconMuted = style.Hex("#B2A9CB")
+			p.Primary = style.Hex("#8B5CF6")
+			p.PrimaryFill = style.Hex("#8B5CF6")
+			p.PrimaryFg = style.Hex("#FFFFFF")
+			p.PrimaryHover = style.Hex("#9B72F8")
+			p.PrimaryPressed = style.Hex("#7C3AED")
+			p.Accent = style.Hex("#22D3EE")
+			p.AccentFill = style.Hex("#22D3EE")
+			p.AccentFg = style.Hex("#FFFFFF")
+			p.Accent2 = style.Hex("#F472B6")
+			p.Accent2Fill = style.Hex("#F472B6")
+			p.Warning = style.Hex("#FBBF24")
+			p.WarningFill = style.Hex("#FBBF24")
+			p.Success = style.Hex("#34D399")
+			p.Danger = style.Hex("#FB7185")
+			p.Info = style.Hex("#22D3EE")
+			p.MessageSurface = style.RGBA(139, 92, 246, 0.28)
+			p.MessageBorder = style.RGBA(255, 255, 255, 0.15)
+			p.CodeBg = style.RGBA(8, 6, 20, 0.55)
+			p.CodeBorder = style.RGBA(255, 255, 255, 0.10)
+			p.TerminalBg = style.RGBA(6, 5, 16, 0.78)
+			p.TerminalFg = style.Hex("#C9D3EE")
+			p.Shadow = style.RGBA(0, 0, 0, 0.65)
 		case "graphite":
 			p.Nebula = true
 			p.Mono = true
-			p.Canvas = ui.Hex("#1E2026")
-			p.Bg2 = ui.Hex("#111317")
-			p.Toolbar = ui.Hex("#1B1D23")
-			p.ToolbarBorder = ui.RGBA(255, 255, 255, 0.12)
-			p.Sidebar = ui.Hex("#17191F")
-			p.SidebarBorder = ui.RGBA(255, 255, 255, 0.11)
-			p.SidebarControl = ui.RGBA(255, 255, 255, 0.065)
-			p.SidebarRowHover = ui.RGBA(255, 255, 255, 0.06)
-			p.SidebarRowSelected = ui.Hex("#282B33")
-			p.Surface = ui.Hex("#24272F")
-			p.SurfaceRaised = ui.Hex("#2C2F38")
-			p.PanelOpaque = ui.Hex("#22252C")
-			p.SurfaceHover = ui.Hex("#30343E")
-			p.SurfacePressed = ui.Hex("#353944")
-			p.Border = ui.RGBA(255, 255, 255, 0.105)
-			p.BorderSubtle = ui.RGBA(255, 255, 255, 0.062)
-			p.BorderStrong = ui.RGBA(255, 255, 255, 0.19)
-			p.Text = ui.Hex("#EFF1F5")
-			p.TextMuted = ui.Hex("#B6BCC7")
-			p.TextSubtle = ui.Hex("#A2A8B5")
+			p.Canvas = style.Hex("#1E2026")
+			p.Bg2 = style.Hex("#111317")
+			p.Toolbar = style.Hex("#1B1D23")
+			p.ToolbarBorder = style.RGBA(255, 255, 255, 0.12)
+			p.Sidebar = style.Hex("#17191F")
+			p.SidebarBorder = style.RGBA(255, 255, 255, 0.11)
+			p.SidebarControl = style.RGBA(255, 255, 255, 0.065)
+			p.SidebarRowHover = style.RGBA(255, 255, 255, 0.06)
+			p.SidebarRowSelected = style.Hex("#282B33")
+			p.Surface = style.Hex("#24272F")
+			p.SurfaceRaised = style.Hex("#2C2F38")
+			p.PanelOpaque = style.Hex("#22252C")
+			p.SurfaceHover = style.Hex("#30343E")
+			p.SurfacePressed = style.Hex("#353944")
+			p.Border = style.RGBA(255, 255, 255, 0.105)
+			p.BorderSubtle = style.RGBA(255, 255, 255, 0.062)
+			p.BorderStrong = style.RGBA(255, 255, 255, 0.19)
+			p.Text = style.Hex("#EFF1F5")
+			p.TextMuted = style.Hex("#B6BCC7")
+			p.TextSubtle = style.Hex("#A2A8B5")
 			p.MultiplierText = p.TextSubtle
-			p.IconMuted = ui.Hex("#9EA5B2")
-			p.Primary = ui.Hex("#EFF1F5")
-			p.PrimaryFill = ui.Hex("#E6E9EF")
-			p.PrimaryFg = ui.Hex("#16181D")
-			p.PrimaryHover = ui.Hex("#F7F8FA")
-			p.PrimaryPressed = ui.Hex("#D4D8E0")
-			p.Accent = ui.Hex("#D8DCE4")
-			p.AccentFill = ui.Hex("#BCC2CE")
-			p.AccentFg = ui.Hex("#15171C")
-			p.Accent2 = ui.Hex("#A5ACB8")
-			p.Accent2Fill = ui.Hex("#8B929F")
-			p.Warning = ui.Hex("#D6B66F")
-			p.WarningFill = ui.Hex("#C4A255")
-			p.Success = ui.Hex("#6EC6A2")
-			p.Danger = ui.Hex("#DB8D89")
-			p.Info = ui.Hex("#A6B7CC")
-			p.MessageSurface = ui.Hex("#2A2D36")
-			p.MessageBorder = ui.RGBA(255, 255, 255, 0.12)
-			p.CodeBg = ui.Hex("#16181D")
-			p.CodeBorder = ui.RGBA(255, 255, 255, 0.09)
-			p.TerminalBg = ui.Hex("#13151A")
-			p.TerminalFg = ui.Hex("#E7EAEF")
-			p.Shadow = ui.RGBA(0, 0, 0, 0.50)
-			p.UltraGrad = [3]ui.Color{ui.Hex("#78808F"), ui.Hex("#CBB073"), ui.Hex("#E5E8EE")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#7B8290"), ui.Hex("#D8DCE4"), ui.Hex("#585E6B")}
-			p.SendGrad = [2]ui.Color{ui.Hex("#383C46"), ui.Hex("#4F5563")}
+			p.IconMuted = style.Hex("#9EA5B2")
+			p.Primary = style.Hex("#EFF1F5")
+			p.PrimaryFill = style.Hex("#E6E9EF")
+			p.PrimaryFg = style.Hex("#16181D")
+			p.PrimaryHover = style.Hex("#F7F8FA")
+			p.PrimaryPressed = style.Hex("#D4D8E0")
+			p.Accent = style.Hex("#D8DCE4")
+			p.AccentFill = style.Hex("#BCC2CE")
+			p.AccentFg = style.Hex("#15171C")
+			p.Accent2 = style.Hex("#A5ACB8")
+			p.Accent2Fill = style.Hex("#8B929F")
+			p.Warning = style.Hex("#D6B66F")
+			p.WarningFill = style.Hex("#C4A255")
+			p.Success = style.Hex("#6EC6A2")
+			p.Danger = style.Hex("#DB8D89")
+			p.Info = style.Hex("#A6B7CC")
+			p.MessageSurface = style.Hex("#2A2D36")
+			p.MessageBorder = style.RGBA(255, 255, 255, 0.12)
+			p.CodeBg = style.Hex("#16181D")
+			p.CodeBorder = style.RGBA(255, 255, 255, 0.09)
+			p.TerminalBg = style.Hex("#13151A")
+			p.TerminalFg = style.Hex("#E7EAEF")
+			p.Shadow = style.RGBA(0, 0, 0, 0.50)
+			p.UltraGrad = [3]style.Color{style.Hex("#78808F"), style.Hex("#CBB073"), style.Hex("#E5E8EE")}
+			p.FocusGrad = [3]style.Color{style.Hex("#7B8290"), style.Hex("#D8DCE4"), style.Hex("#585E6B")}
+			p.SendGrad = [2]style.Color{style.Hex("#383C46"), style.Hex("#4F5563")}
 		}
 	} else {
 		p = palette{
 			Dark:               false,
-			Canvas:             ui.Hex("#ffffff"),
-			Bg2:                ui.Hex("#ffffff"),
-			Toolbar:            ui.Hex("#ffffff"),
-			ToolbarBorder:      ui.Hex("#ebebef"),
-			Sidebar:            ui.Hex("#f8f8fa"),
-			SidebarBorder:      ui.Hex("#eaeaef"),
-			SidebarControl:     ui.Hex("#efeff3"),
-			SidebarRowHover:    ui.Hex("#f1f1f5"),
-			SidebarRowSelected: ui.Hex("#ffffff"),
-			Surface:            ui.Hex("#f5f5f7"),
-			SurfaceRaised:      ui.Hex("#ffffff"),
-			PanelOpaque:        ui.Hex("#ffffff"),
-			SurfaceHover:       ui.Hex("#ececf0"),
-			SurfacePressed:     ui.Hex("#e4e4ea"),
-			Border:             ui.Hex("#e4e4ea"),
-			BorderSubtle:       ui.Hex("#efeff3"),
-			BorderStrong:       ui.Hex("#d0d0d9"),
-			Text:               ui.Hex("#111114"),
-			TextMuted:          ui.Hex("#52525c"),
-			TextSubtle:         ui.Hex("#8a8a96"),
-			MultiplierText:     ui.Hex("#67618A"),
-			IconMuted:          ui.Hex("#71717d"),
-			Accent:             ui.Hex("#4f46e5"),
-			AccentFill:         ui.Hex("#4f46e5"),
-			AccentFg:           ui.Hex("#ffffff"),
-			Accent2:            ui.Hex("#BE185D"),
-			Accent2Fill:        ui.Hex("#DB2777"),
-			Primary:            ui.Hex("#18181b"),
-			PrimaryFill:        ui.Hex("#18181b"),
-			PrimaryFg:          ui.Hex("#ffffff"),
-			PrimaryHover:       ui.Hex("#27272c"),
-			PrimaryPressed:     ui.Hex("#09090b"),
-			MessageSurface:     ui.Hex("#f5f5f7"),
-			MessageBorder:      ui.Hex("#e8e8ee"),
-			CodeBg:             ui.Hex("#f9f9fb"),
-			CodeBorder:         ui.Hex("#e6e6ec"),
-			Success:            ui.Hex("#16a34a"),
-			Warning:            ui.Hex("#d97706"),
-			WarningFill:        ui.Hex("#F59E0B"),
-			Danger:             ui.Hex("#dc2626"),
-			Info:               ui.Hex("#2563eb"),
-			TerminalBg:         ui.Hex("#f9f9fb"),
-			TerminalFg:         ui.Hex("#111114"),
-			Shadow:             ui.RGBA(9, 9, 11, 0.06),
-			UltraGrad:          [3]ui.Color{ui.Hex("#7C3AED"), ui.Hex("#DB2777"), ui.Hex("#F59E0B")},
-			FocusGrad:          [3]ui.Color{ui.Hex("#7C3AED"), ui.Hex("#0891B2"), ui.Hex("#DB2777")},
-			SendGrad:           [2]ui.Color{ui.Hex("#7C3AED"), ui.Hex("#0891B2")},
+			Canvas:             style.Hex("#ffffff"),
+			Bg2:                style.Hex("#ffffff"),
+			Toolbar:            style.Hex("#ffffff"),
+			ToolbarBorder:      style.Hex("#ebebef"),
+			Sidebar:            style.Hex("#f8f8fa"),
+			SidebarBorder:      style.Hex("#eaeaef"),
+			SidebarControl:     style.Hex("#efeff3"),
+			SidebarRowHover:    style.Hex("#f1f1f5"),
+			SidebarRowSelected: style.Hex("#ffffff"),
+			Surface:            style.Hex("#f5f5f7"),
+			SurfaceRaised:      style.Hex("#ffffff"),
+			PanelOpaque:        style.Hex("#ffffff"),
+			SurfaceHover:       style.Hex("#ececf0"),
+			SurfacePressed:     style.Hex("#e4e4ea"),
+			Border:             style.Hex("#e4e4ea"),
+			BorderSubtle:       style.Hex("#efeff3"),
+			BorderStrong:       style.Hex("#d0d0d9"),
+			Text:               style.Hex("#111114"),
+			TextMuted:          style.Hex("#52525c"),
+			TextSubtle:         style.Hex("#8a8a96"),
+			MultiplierText:     style.Hex("#67618A"),
+			IconMuted:          style.Hex("#71717d"),
+			Accent:             style.Hex("#4f46e5"),
+			AccentFill:         style.Hex("#4f46e5"),
+			AccentFg:           style.Hex("#ffffff"),
+			Accent2:            style.Hex("#BE185D"),
+			Accent2Fill:        style.Hex("#DB2777"),
+			Primary:            style.Hex("#18181b"),
+			PrimaryFill:        style.Hex("#18181b"),
+			PrimaryFg:          style.Hex("#ffffff"),
+			PrimaryHover:       style.Hex("#27272c"),
+			PrimaryPressed:     style.Hex("#09090b"),
+			MessageSurface:     style.Hex("#f5f5f7"),
+			MessageBorder:      style.Hex("#e8e8ee"),
+			CodeBg:             style.Hex("#f9f9fb"),
+			CodeBorder:         style.Hex("#e6e6ec"),
+			Success:            style.Hex("#16a34a"),
+			Warning:            style.Hex("#d97706"),
+			WarningFill:        style.Hex("#F59E0B"),
+			Danger:             style.Hex("#dc2626"),
+			Info:               style.Hex("#2563eb"),
+			TerminalBg:         style.Hex("#f9f9fb"),
+			TerminalFg:         style.Hex("#111114"),
+			Shadow:             style.RGBA(9, 9, 11, 0.06),
+			UltraGrad:          [3]style.Color{style.Hex("#7C3AED"), style.Hex("#DB2777"), style.Hex("#F59E0B")},
+			FocusGrad:          [3]style.Color{style.Hex("#7C3AED"), style.Hex("#0891B2"), style.Hex("#DB2777")},
+			SendGrad:           [2]style.Color{style.Hex("#7C3AED"), style.Hex("#0891B2")},
 		}
 		switch preset {
 		case "spring-missive":
 			p.Nebula = true
 			p.Spring = true
-			p.Canvas = ui.Hex("#FCFBF8")
-			p.Bg2 = ui.Hex("#F3F1EA")
-			p.Toolbar = ui.RGBA(248, 246, 240, 0.80)
-			p.ToolbarBorder = ui.RGBA(214, 208, 194, 0.72)
-			p.Sidebar = ui.Hex("#F3F1EA")
-			p.SidebarBorder = ui.RGBA(214, 208, 194, 0.64)
-			p.SidebarControl = ui.RGBA(252, 251, 247, 0.88)
-			p.SidebarRowHover = ui.RGBA(255, 255, 255, 0.68)
-			p.SidebarRowSelected = ui.Hex("#FFFFFF")
-			p.Surface = ui.Hex("#F7F5EE")
-			p.SurfaceRaised = ui.Hex("#FFFFFF")
-			p.PanelOpaque = ui.Hex("#FAF8F2")
-			p.SurfaceHover = ui.Hex("#EDE9DE")
-			p.SurfacePressed = ui.Hex("#E4DFD2")
-			p.Border = ui.Hex("#DFDAD0")
-			p.BorderSubtle = ui.Hex("#ECE8DE")
-			p.BorderStrong = ui.Hex("#C9C2B3")
-			p.Text = ui.Hex("#2B303A")
-			p.TextMuted = ui.Hex("#4D5666")
-			p.TextSubtle = ui.Hex("#586273")
+			p.Canvas = style.Hex("#FCFBF8")
+			p.Bg2 = style.Hex("#F3F1EA")
+			p.Toolbar = style.RGBA(248, 246, 240, 0.80)
+			p.ToolbarBorder = style.RGBA(214, 208, 194, 0.72)
+			p.Sidebar = style.Hex("#F3F1EA")
+			p.SidebarBorder = style.RGBA(214, 208, 194, 0.64)
+			p.SidebarControl = style.RGBA(252, 251, 247, 0.88)
+			p.SidebarRowHover = style.RGBA(255, 255, 255, 0.68)
+			p.SidebarRowSelected = style.Hex("#FFFFFF")
+			p.Surface = style.Hex("#F7F5EE")
+			p.SurfaceRaised = style.Hex("#FFFFFF")
+			p.PanelOpaque = style.Hex("#FAF8F2")
+			p.SurfaceHover = style.Hex("#EDE9DE")
+			p.SurfacePressed = style.Hex("#E4DFD2")
+			p.Border = style.Hex("#DFDAD0")
+			p.BorderSubtle = style.Hex("#ECE8DE")
+			p.BorderStrong = style.Hex("#C9C2B3")
+			p.Text = style.Hex("#2B303A")
+			p.TextMuted = style.Hex("#4D5666")
+			p.TextSubtle = style.Hex("#586273")
 			p.MultiplierText = p.TextSubtle
-			p.IconMuted = ui.Hex("#566071")
-			p.Primary = ui.Hex("#117A6D")
-			p.PrimaryFill = ui.Hex("#25A999")
-			p.PrimaryFg = ui.Hex("#FFFFFF")
-			p.PrimaryHover = ui.Hex("#1D9788")
-			p.PrimaryPressed = ui.Hex("#168275")
-			p.Accent = ui.Hex("#117A6D")
-			p.AccentFill = ui.Hex("#25A999")
-			p.AccentFg = ui.Hex("#FFFFFF")
-			p.Accent2 = ui.Hex("#8B6320")
-			p.Accent2Fill = ui.Hex("#E2C385")
-			p.Warning = ui.Hex("#94560A")
-			p.WarningFill = ui.Hex("#E2C385")
-			p.Success = ui.Hex("#0F7B5A")
-			p.Danger = ui.Hex("#BC3658")
-			p.Info = ui.Hex("#4A59C4")
-			p.MessageSurface = ui.Hex("#E5FAF5")
-			p.MessageBorder = ui.RGBA(37, 169, 153, 0.28)
-			p.CodeBg = ui.Hex("#FFFFFF")
-			p.CodeBorder = ui.Hex("#E2DED2")
-			p.TerminalBg = ui.Hex("#FAF8F2")
-			p.TerminalFg = ui.Hex("#242A35")
-			p.Shadow = ui.RGBA(36, 42, 53, 0.11)
-			p.UltraGrad = [3]ui.Color{ui.Hex("#6F7EE8"), ui.Hex("#E48BA4"), ui.Hex("#E2C385")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#25A999"), ui.Hex("#E2C385"), ui.Hex("#6F7EE8")}
-			p.SendGrad = [2]ui.Color{ui.Hex("#22A494"), ui.Hex("#3CC7B5")}
+			p.IconMuted = style.Hex("#566071")
+			p.Primary = style.Hex("#117A6D")
+			p.PrimaryFill = style.Hex("#25A999")
+			p.PrimaryFg = style.Hex("#FFFFFF")
+			p.PrimaryHover = style.Hex("#1D9788")
+			p.PrimaryPressed = style.Hex("#168275")
+			p.Accent = style.Hex("#117A6D")
+			p.AccentFill = style.Hex("#25A999")
+			p.AccentFg = style.Hex("#FFFFFF")
+			p.Accent2 = style.Hex("#8B6320")
+			p.Accent2Fill = style.Hex("#E2C385")
+			p.Warning = style.Hex("#94560A")
+			p.WarningFill = style.Hex("#E2C385")
+			p.Success = style.Hex("#0F7B5A")
+			p.Danger = style.Hex("#BC3658")
+			p.Info = style.Hex("#4A59C4")
+			p.MessageSurface = style.Hex("#E5FAF5")
+			p.MessageBorder = style.RGBA(37, 169, 153, 0.28)
+			p.CodeBg = style.Hex("#FFFFFF")
+			p.CodeBorder = style.Hex("#E2DED2")
+			p.TerminalBg = style.Hex("#FAF8F2")
+			p.TerminalFg = style.Hex("#242A35")
+			p.Shadow = style.RGBA(36, 42, 53, 0.11)
+			p.UltraGrad = [3]style.Color{style.Hex("#6F7EE8"), style.Hex("#E48BA4"), style.Hex("#E2C385")}
+			p.FocusGrad = [3]style.Color{style.Hex("#25A999"), style.Hex("#E2C385"), style.Hex("#6F7EE8")}
+			p.SendGrad = [2]style.Color{style.Hex("#22A494"), style.Hex("#3CC7B5")}
 		case "nebula":
 			p.Nebula = true
-			p.Canvas = ui.Hex("#F4F1FF")
-			p.Bg2 = ui.Hex("#EEF5FB")
-			p.Toolbar = ui.RGBA(255, 255, 255, 0.42)
-			p.ToolbarBorder = ui.RGBA(34, 26, 82, 0.10)
-			p.Sidebar = ui.RGBA(255, 255, 255, 0.66)
-			p.SidebarBorder = ui.RGBA(34, 26, 82, 0.10)
-			p.SidebarControl = ui.RGBA(34, 26, 82, 0.04)
-			p.SidebarRowHover = ui.RGBA(34, 26, 82, 0.06)
-			p.SidebarRowSelected = ui.RGBA(255, 255, 255, 0.90)
-			p.Surface = ui.RGBA(255, 255, 255, 0.72)
-			p.SurfaceRaised = ui.RGBA(255, 255, 255, 0.90)
-			p.PanelOpaque = ui.Hex("#F3F2F8") // opaque floating panel (R-05)
-			p.SurfaceHover = ui.RGBA(34, 26, 82, 0.06)
-			p.SurfacePressed = ui.RGBA(34, 26, 82, 0.10)
-			p.Border = ui.RGBA(34, 26, 82, 0.10)
-			p.BorderSubtle = ui.RGBA(34, 26, 82, 0.06)
-			p.BorderStrong = ui.RGBA(34, 26, 82, 0.16)
-			p.Text = ui.Hex("#2A2541")
-			p.TextMuted = ui.Hex("#504864")
-			p.TextSubtle = ui.Hex("#5F5675")
+			p.Canvas = style.Hex("#F4F1FF")
+			p.Bg2 = style.Hex("#EEF5FB")
+			p.Toolbar = style.RGBA(255, 255, 255, 0.42)
+			p.ToolbarBorder = style.RGBA(34, 26, 82, 0.10)
+			p.Sidebar = style.RGBA(255, 255, 255, 0.66)
+			p.SidebarBorder = style.RGBA(34, 26, 82, 0.10)
+			p.SidebarControl = style.RGBA(34, 26, 82, 0.04)
+			p.SidebarRowHover = style.RGBA(34, 26, 82, 0.06)
+			p.SidebarRowSelected = style.RGBA(255, 255, 255, 0.90)
+			p.Surface = style.RGBA(255, 255, 255, 0.72)
+			p.SurfaceRaised = style.RGBA(255, 255, 255, 0.90)
+			p.PanelOpaque = style.Hex("#F3F2F8") // opaque floating panel (R-05)
+			p.SurfaceHover = style.RGBA(34, 26, 82, 0.06)
+			p.SurfacePressed = style.RGBA(34, 26, 82, 0.10)
+			p.Border = style.RGBA(34, 26, 82, 0.10)
+			p.BorderSubtle = style.RGBA(34, 26, 82, 0.06)
+			p.BorderStrong = style.RGBA(34, 26, 82, 0.16)
+			p.Text = style.Hex("#2A2541")
+			p.TextMuted = style.Hex("#504864")
+			p.TextSubtle = style.Hex("#5F5675")
 			p.MultiplierText = p.TextSubtle
-			p.IconMuted = ui.Hex("#4F4970")
-			p.Primary = ui.Hex("#6D28D9")
-			p.PrimaryFill = ui.Hex("#7C3AED")
-			p.PrimaryFg = ui.Hex("#FFFFFF")
-			p.PrimaryHover = ui.Hex("#6D28D9")
-			p.PrimaryPressed = ui.Hex("#5B21B6")
-			p.Accent = ui.Hex("#0E7490")
-			p.AccentFill = ui.Hex("#0891B2")
-			p.AccentFg = ui.Hex("#FFFFFF")
-			p.Accent2 = ui.Hex("#BE185D")
-			p.Accent2Fill = ui.Hex("#DB2777")
-			p.Warning = ui.Hex("#9A4A06")
-			p.WarningFill = ui.Hex("#F59E0B")
-			p.Success = ui.Hex("#047857")
-			p.Danger = ui.Hex("#BE123C")
-			p.Info = ui.Hex("#0E7490")
-			p.MessageSurface = ui.RGBA(124, 58, 237, 0.22)
-			p.MessageBorder = ui.RGBA(34, 26, 82, 0.11)
-			p.CodeBg = ui.RGBA(34, 26, 82, 0.05)
-			p.CodeBorder = ui.RGBA(34, 26, 82, 0.10)
-			p.TerminalBg = ui.RGBA(250, 249, 255, 0.92)
-			p.TerminalFg = ui.Hex("#16203B")
-			p.Shadow = ui.RGBA(60, 44, 130, 0.21)
+			p.IconMuted = style.Hex("#4F4970")
+			p.Primary = style.Hex("#6D28D9")
+			p.PrimaryFill = style.Hex("#7C3AED")
+			p.PrimaryFg = style.Hex("#FFFFFF")
+			p.PrimaryHover = style.Hex("#6D28D9")
+			p.PrimaryPressed = style.Hex("#5B21B6")
+			p.Accent = style.Hex("#0E7490")
+			p.AccentFill = style.Hex("#0891B2")
+			p.AccentFg = style.Hex("#FFFFFF")
+			p.Accent2 = style.Hex("#BE185D")
+			p.Accent2Fill = style.Hex("#DB2777")
+			p.Warning = style.Hex("#9A4A06")
+			p.WarningFill = style.Hex("#F59E0B")
+			p.Success = style.Hex("#047857")
+			p.Danger = style.Hex("#BE123C")
+			p.Info = style.Hex("#0E7490")
+			p.MessageSurface = style.RGBA(124, 58, 237, 0.22)
+			p.MessageBorder = style.RGBA(34, 26, 82, 0.11)
+			p.CodeBg = style.RGBA(34, 26, 82, 0.05)
+			p.CodeBorder = style.RGBA(34, 26, 82, 0.10)
+			p.TerminalBg = style.RGBA(250, 249, 255, 0.92)
+			p.TerminalFg = style.Hex("#16203B")
+			p.Shadow = style.RGBA(60, 44, 130, 0.21)
 		case "graphite":
 			p.Nebula = true
 			p.Mono = true
-			p.Canvas = ui.Hex("#F6F7F9")
-			p.Bg2 = ui.Hex("#E4E7EC")
-			p.Toolbar = ui.Hex("#F3F5F8")
-			p.ToolbarBorder = ui.RGBA(255, 255, 255, 0.82)
-			p.Sidebar = ui.Hex("#F0F2F5")
-			p.SidebarBorder = ui.RGBA(255, 255, 255, 0.78)
-			p.SidebarControl = ui.RGBA(255, 255, 255, 0.68)
-			p.SidebarRowHover = ui.RGBA(255, 255, 255, 0.64)
-			p.SidebarRowSelected = ui.Hex("#FFFFFF")
-			p.Surface = ui.Hex("#EEF0F4")
-			p.SurfaceRaised = ui.Hex("#FFFFFF")
-			p.PanelOpaque = ui.Hex("#F5F6F9")
-			p.SurfaceHover = ui.Hex("#E6E9EF")
-			p.SurfacePressed = ui.Hex("#DCE0E8")
-			p.Border = ui.RGBA(22, 26, 34, 0.095)
-			p.BorderSubtle = ui.RGBA(22, 26, 34, 0.055)
-			p.BorderStrong = ui.RGBA(22, 26, 34, 0.165)
-			p.Text = ui.Hex("#181A1F")
-			p.TextMuted = ui.Hex("#383D46")
-			p.TextSubtle = ui.Hex("#474C56")
+			p.Canvas = style.Hex("#F6F7F9")
+			p.Bg2 = style.Hex("#E4E7EC")
+			p.Toolbar = style.Hex("#F3F5F8")
+			p.ToolbarBorder = style.RGBA(255, 255, 255, 0.82)
+			p.Sidebar = style.Hex("#F0F2F5")
+			p.SidebarBorder = style.RGBA(255, 255, 255, 0.78)
+			p.SidebarControl = style.RGBA(255, 255, 255, 0.68)
+			p.SidebarRowHover = style.RGBA(255, 255, 255, 0.64)
+			p.SidebarRowSelected = style.Hex("#FFFFFF")
+			p.Surface = style.Hex("#EEF0F4")
+			p.SurfaceRaised = style.Hex("#FFFFFF")
+			p.PanelOpaque = style.Hex("#F5F6F9")
+			p.SurfaceHover = style.Hex("#E6E9EF")
+			p.SurfacePressed = style.Hex("#DCE0E8")
+			p.Border = style.RGBA(22, 26, 34, 0.095)
+			p.BorderSubtle = style.RGBA(22, 26, 34, 0.055)
+			p.BorderStrong = style.RGBA(22, 26, 34, 0.165)
+			p.Text = style.Hex("#181A1F")
+			p.TextMuted = style.Hex("#383D46")
+			p.TextSubtle = style.Hex("#474C56")
 			p.MultiplierText = p.TextSubtle
-			p.IconMuted = ui.Hex("#474D57")
-			p.Primary = ui.Hex("#1B1D22")
-			p.PrimaryFill = ui.Hex("#23262D")
-			p.PrimaryFg = ui.Hex("#F5F7FA")
-			p.PrimaryHover = ui.Hex("#30343D")
-			p.PrimaryPressed = ui.Hex("#14161A")
-			p.Accent = ui.Hex("#242830")
-			p.AccentFill = ui.Hex("#343944")
-			p.AccentFg = ui.Hex("#FFFFFF")
-			p.Accent2 = ui.Hex("#484E58")
-			p.Accent2Fill = ui.Hex("#636A76")
-			p.Warning = ui.Hex("#6D551F")
-			p.WarningFill = ui.Hex("#937532")
-			p.Success = ui.Hex("#225F48")
-			p.Danger = ui.Hex("#8B3F3C")
-			p.Info = ui.Hex("#344152")
-			p.MessageSurface = ui.Hex("#FFFFFF")
-			p.MessageBorder = ui.RGBA(255, 255, 255, 0.88)
-			p.CodeBg = ui.Hex("#F3F5F8")
-			p.CodeBorder = ui.RGBA(22, 26, 34, 0.08)
-			p.TerminalBg = ui.Hex("#1D1F24")
-			p.TerminalFg = ui.Hex("#E7EAEF")
-			p.Shadow = ui.RGBA(18, 24, 34, 0.09)
-			p.UltraGrad = [3]ui.Color{ui.Hex("#4A5362"), ui.Hex("#8C743E"), ui.Hex("#3B404B")}
-			p.FocusGrad = [3]ui.Color{ui.Hex("#333842"), ui.Hex("#78808E"), ui.Hex("#23262D")}
-			p.SendGrad = [2]ui.Color{ui.Hex("#202227"), ui.Hex("#333740")}
+			p.IconMuted = style.Hex("#474D57")
+			p.Primary = style.Hex("#1B1D22")
+			p.PrimaryFill = style.Hex("#23262D")
+			p.PrimaryFg = style.Hex("#F5F7FA")
+			p.PrimaryHover = style.Hex("#30343D")
+			p.PrimaryPressed = style.Hex("#14161A")
+			p.Accent = style.Hex("#242830")
+			p.AccentFill = style.Hex("#343944")
+			p.AccentFg = style.Hex("#FFFFFF")
+			p.Accent2 = style.Hex("#484E58")
+			p.Accent2Fill = style.Hex("#636A76")
+			p.Warning = style.Hex("#6D551F")
+			p.WarningFill = style.Hex("#937532")
+			p.Success = style.Hex("#225F48")
+			p.Danger = style.Hex("#8B3F3C")
+			p.Info = style.Hex("#344152")
+			p.MessageSurface = style.Hex("#FFFFFF")
+			p.MessageBorder = style.RGBA(255, 255, 255, 0.88)
+			p.CodeBg = style.Hex("#F3F5F8")
+			p.CodeBorder = style.RGBA(22, 26, 34, 0.08)
+			p.TerminalBg = style.Hex("#1D1F24")
+			p.TerminalFg = style.Hex("#E7EAEF")
+			p.Shadow = style.RGBA(18, 24, 34, 0.09)
+			p.UltraGrad = [3]style.Color{style.Hex("#4A5362"), style.Hex("#8C743E"), style.Hex("#3B404B")}
+			p.FocusGrad = [3]style.Color{style.Hex("#333842"), style.Hex("#78808E"), style.Hex("#23262D")}
+			p.SendGrad = [2]style.Color{style.Hex("#202227"), style.Hex("#333740")}
 		}
 	}
 
@@ -889,53 +918,53 @@ func resolvePalette(preset string, dark bool, prefs ui.Preferences) palette {
 
 	// V1 Breathing Trace (tool-calls-v3 §5.10) state & highlight tokens.
 	if p.Mono && !dark {
-		p.RunAccent = ui.Hex("#3B4554")
-		p.OkText = ui.Hex("#306A4F")
-		p.DiffAdd = ui.Hex("#306A4F")
-		p.DiffDel = ui.Hex("#944743")
-		p.FailAccent = ui.Hex("#944743")
-		p.WaitAccent = ui.Hex("#765D24")
-		p.HighlightBg = ui.RGBA(47, 47, 47, 0.09)
+		p.RunAccent = style.Hex("#3B4554")
+		p.OkText = style.Hex("#306A4F")
+		p.DiffAdd = style.Hex("#306A4F")
+		p.DiffDel = style.Hex("#944743")
+		p.FailAccent = style.Hex("#944743")
+		p.WaitAccent = style.Hex("#765D24")
+		p.HighlightBg = style.RGBA(47, 47, 47, 0.09)
 	} else if p.Mono && dark {
-		p.RunAccent = ui.Hex("#A5B4C8")
-		p.OkText = ui.Hex("#6FBF9A")
-		p.DiffAdd = ui.Hex("#6FBF9A")
-		p.DiffDel = ui.Hex("#D88A86")
-		p.FailAccent = ui.Hex("#D88A86")
-		p.WaitAccent = ui.Hex("#D4B46A")
-		p.HighlightBg = ui.RGBA(255, 255, 255, 0.09)
+		p.RunAccent = style.Hex("#A5B4C8")
+		p.OkText = style.Hex("#6FBF9A")
+		p.DiffAdd = style.Hex("#6FBF9A")
+		p.DiffDel = style.Hex("#D88A86")
+		p.FailAccent = style.Hex("#D88A86")
+		p.WaitAccent = style.Hex("#D4B46A")
+		p.HighlightBg = style.RGBA(255, 255, 255, 0.09)
 	} else if p.Spring && !dark {
-		p.RunAccent = ui.Hex("#117A6D")
-		p.OkText = ui.Hex("#0F7B5A")
-		p.DiffAdd = ui.Hex("#0F7B5A")
-		p.DiffDel = ui.Hex("#BC3658")
-		p.FailAccent = ui.Hex("#BC3658")
-		p.WaitAccent = ui.Hex("#94560A")
-		p.HighlightBg = ui.RGBA(36, 179, 162, 0.11)
+		p.RunAccent = style.Hex("#117A6D")
+		p.OkText = style.Hex("#0F7B5A")
+		p.DiffAdd = style.Hex("#0F7B5A")
+		p.DiffDel = style.Hex("#BC3658")
+		p.FailAccent = style.Hex("#BC3658")
+		p.WaitAccent = style.Hex("#94560A")
+		p.HighlightBg = style.RGBA(36, 179, 162, 0.11)
 	} else if p.Spring && dark {
-		p.RunAccent = ui.Hex("#4AC2B2")
-		p.OkText = ui.Hex("#4CC39B")
-		p.DiffAdd = ui.Hex("#4CC39B")
-		p.DiffDel = ui.Hex("#DF7690")
-		p.FailAccent = ui.Hex("#DF7690")
-		p.WaitAccent = ui.Hex("#DFBA78")
-		p.HighlightBg = ui.RGBA(74, 194, 178, 0.13)
+		p.RunAccent = style.Hex("#4AC2B2")
+		p.OkText = style.Hex("#4CC39B")
+		p.DiffAdd = style.Hex("#4CC39B")
+		p.DiffDel = style.Hex("#DF7690")
+		p.FailAccent = style.Hex("#DF7690")
+		p.WaitAccent = style.Hex("#DFBA78")
+		p.HighlightBg = style.RGBA(74, 194, 178, 0.13)
 	} else if dark {
-		p.RunAccent = ui.Hex("#60A5FA")
-		p.OkText = ui.Hex("#34D399")
-		p.DiffAdd = ui.Hex("#34D399")
-		p.DiffDel = ui.Hex("#FB7185")
-		p.FailAccent = ui.Hex("#F87171")
-		p.WaitAccent = ui.Hex("#FBBF24")
-		p.HighlightBg = ui.RGBA(96, 165, 250, 0.16)
+		p.RunAccent = style.Hex("#60A5FA")
+		p.OkText = style.Hex("#34D399")
+		p.DiffAdd = style.Hex("#34D399")
+		p.DiffDel = style.Hex("#FB7185")
+		p.FailAccent = style.Hex("#F87171")
+		p.WaitAccent = style.Hex("#FBBF24")
+		p.HighlightBg = style.RGBA(96, 165, 250, 0.16)
 	} else {
-		p.RunAccent = ui.Hex("#2563EB")
-		p.OkText = ui.Hex("#047857")
-		p.DiffAdd = ui.Hex("#047857")
-		p.DiffDel = ui.Hex("#BE123C")
-		p.FailAccent = ui.Hex("#BE123C")
-		p.WaitAccent = ui.Hex("#9A4A06")
-		p.HighlightBg = ui.RGBA(37, 99, 235, 0.10)
+		p.RunAccent = style.Hex("#2563EB")
+		p.OkText = style.Hex("#047857")
+		p.DiffAdd = style.Hex("#047857")
+		p.DiffDel = style.Hex("#BE123C")
+		p.FailAccent = style.Hex("#BE123C")
+		p.WaitAccent = style.Hex("#9A4A06")
+		p.HighlightBg = style.RGBA(37, 99, 235, 0.10)
 	}
 
 	if prefs.HighContrast {
@@ -972,12 +1001,12 @@ func (p palette) editorTheme(native *ui.Theme) *editor.Theme {
 		ct.Deleted = p.Danger
 		ct.Modified = p.Accent
 	} else if p.Dark {
-		ct.Added = ui.Hex("#34d399")
-		ct.Deleted = ui.Hex("#f87171")
+		ct.Added = style.Hex("#34d399")
+		ct.Deleted = style.Hex("#f87171")
 		ct.Modified = p.Accent
 	} else {
-		ct.Added = ui.Hex("#16a34a")
-		ct.Deleted = ui.Hex("#dc2626")
+		ct.Added = style.Hex("#16a34a")
+		ct.Deleted = style.Hex("#dc2626")
 		ct.Modified = p.Accent
 	}
 	return ct
@@ -1011,14 +1040,14 @@ var (
 	}
 )
 
-func (sw projectColorSwatch) colors(dark bool) (bg, fg ui.Color) {
+func (sw projectColorSwatch) colors(dark bool) (bg, fg style.Color) {
 	if dark {
-		return ui.Hex(sw.DarkBg), ui.Hex(sw.DarkFg)
+		return style.Hex(sw.DarkBg), style.Hex(sw.DarkFg)
 	}
-	return ui.Hex(sw.LightBg), ui.Hex(sw.LightFg)
+	return style.Hex(sw.LightBg), style.Hex(sw.LightFg)
 }
 
-func projectSwatchColors(colorKey, fallbackName string, dark bool) (bg, fg, border ui.Color) {
+func projectSwatchColors(colorKey, fallbackName string, dark bool) (bg, fg, border style.Color) {
 	key := strings.ToLower(strings.TrimSpace(colorKey))
 	if key != "" {
 		for _, sw := range projectColorSwatches {
@@ -1031,7 +1060,7 @@ func projectSwatchColors(colorKey, fallbackName string, dark bool) (bg, fg, bord
 	return monogramStyle(fallbackName, dark)
 }
 
-func monogramStyle(name string, dark bool) (bg, fg, border ui.Color) {
+func monogramStyle(name string, dark bool) (bg, fg, border style.Color) {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(name))))
 	sw := projectMonogramSwatches[h.Sum32()%uint32(len(projectMonogramSwatches))]
@@ -1081,8 +1110,8 @@ func drawNebulaBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius floa
 	}
 	if dark {
 		pt.FillGradient(r, ui.LinearGradient{
-			From:  ui.Hex("#120E2A"),
-			To:    ui.Hex("#0B1528"),
+			From:  style.Hex("#120E2A"),
+			To:    style.Hex("#0B1528"),
 			Angle: 135,
 		}, radius)
 		// Top-left violet glow (#6D28D9 @ 33%)
@@ -1090,8 +1119,8 @@ func drawNebulaBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius floa
 			Center: ui.Point{X: 0.08, Y: 0.0},
 			Radius: max(r.W*0.48, 420),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#6D28D9").Alpha(0.33), At: 0},
-				{Color: ui.Hex("#6D28D9").Alpha(0), At: 0.62},
+				{Color: style.Hex("#6D28D9").Alpha(0.33), At: 0},
+				{Color: style.Hex("#6D28D9").Alpha(0), At: 0.62},
 			},
 		}, radius)
 		// Bottom-right cyan glow (#0891B2 @ 33%)
@@ -1099,8 +1128,8 @@ func drawNebulaBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius floa
 			Center: ui.Point{X: 1.0, Y: 1.0},
 			Radius: max(r.W*0.52, 460),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#0891B2").Alpha(0.33), At: 0},
-				{Color: ui.Hex("#0891B2").Alpha(0), At: 0.62},
+				{Color: style.Hex("#0891B2").Alpha(0.33), At: 0},
+				{Color: style.Hex("#0891B2").Alpha(0), At: 0.62},
 			},
 		}, radius)
 		// Upper-center-right magenta glow (#DB2777 @ 20%)
@@ -1108,40 +1137,40 @@ func drawNebulaBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius floa
 			Center: ui.Point{X: 0.62, Y: 0.30},
 			Radius: max(r.W*0.36, 340),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#DB2777").Alpha(0.20), At: 0},
-				{Color: ui.Hex("#DB2777").Alpha(0), At: 0.65},
+				{Color: style.Hex("#DB2777").Alpha(0.20), At: 0},
+				{Color: style.Hex("#DB2777").Alpha(0), At: 0.65},
 			},
 		}, radius)
 		return
 	}
 	// Light v11-light soft nebula mist
 	pt.FillGradient(r, ui.LinearGradient{
-		From:  ui.Hex("#F7F4FF"),
-		To:    ui.Hex("#EEF5FB"),
+		From:  style.Hex("#F7F4FF"),
+		To:    style.Hex("#EEF5FB"),
 		Angle: 135,
 	}, radius)
 	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.08, Y: 0.0},
 		Radius: max(r.W*0.48, 420),
 		Stops: []ui.GradientStop{
-			{Color: ui.Hex("#C4B5FD").Alpha(0.45), At: 0},
-			{Color: ui.Hex("#C4B5FD").Alpha(0), At: 0.62},
+			{Color: style.Hex("#C4B5FD").Alpha(0.45), At: 0},
+			{Color: style.Hex("#C4B5FD").Alpha(0), At: 0.62},
 		},
 	}, radius)
 	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 1.0, Y: 1.0},
 		Radius: max(r.W*0.52, 460),
 		Stops: []ui.GradientStop{
-			{Color: ui.Hex("#A5F3FC").Alpha(0.45), At: 0},
-			{Color: ui.Hex("#A5F3FC").Alpha(0), At: 0.62},
+			{Color: style.Hex("#A5F3FC").Alpha(0.45), At: 0},
+			{Color: style.Hex("#A5F3FC").Alpha(0), At: 0.62},
 		},
 	}, radius)
 	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.62, Y: 0.30},
 		Radius: max(r.W*0.36, 340),
 		Stops: []ui.GradientStop{
-			{Color: ui.Hex("#FBCFE8").Alpha(0.35), At: 0},
-			{Color: ui.Hex("#FBCFE8").Alpha(0), At: 0.65},
+			{Color: style.Hex("#FBCFE8").Alpha(0.35), At: 0},
+			{Color: style.Hex("#FBCFE8").Alpha(0), At: 0.65},
 		},
 	}, radius)
 }
@@ -1150,23 +1179,23 @@ func drawNebulaBackdropRounded(pt *ui.Painter, r ui.Rect, dark bool, radius floa
 // so every color preset (Spring, Nebula Glass, Cobalt, Astral, Ocean, Grove, Ember, Iris)
 // shares one layout architecture with zero hardcoded per-theme branches in shell widgets.
 type atelierChrome struct {
-	TopbarBg      ui.Color
-	TopbarBorder  ui.Color
-	SidebarBg     ui.Color
-	SidebarBorder ui.Color
-	SidebarShadow ui.Color
-	IslandBorder  ui.Color
-	IslandShadow  ui.Color
-	RightIslandBg ui.Color
-	RightIslandBd ui.Color
-	RightIslandSh ui.Color
-	RailActiveBg  ui.Color
-	RailActiveBd  ui.Color
-	RailActiveFg  ui.Color
-	BrandChipBg   ui.Color
-	BrandChipBd   ui.Color
-	BrandChipFg   ui.Color
-	RibbonGrad    [3]ui.Color
+	TopbarBg      style.Color
+	TopbarBorder  style.Color
+	SidebarBg     style.Color
+	SidebarBorder style.Color
+	SidebarShadow style.Color
+	IslandBorder  style.Color
+	IslandShadow  style.Color
+	RightIslandBg style.Color
+	RightIslandBd style.Color
+	RightIslandSh style.Color
+	RailActiveBg  style.Color
+	RailActiveBd  style.Color
+	RailActiveFg  style.Color
+	BrandChipBg   style.Color
+	BrandChipBd   style.Color
+	BrandChipFg   style.Color
+	RibbonGrad    [3]style.Color
 }
 
 func resolveAtelierChrome(p palette) atelierChrome {
@@ -1174,127 +1203,127 @@ func resolveAtelierChrome(p palette) atelierChrome {
 		if p.Dark {
 			return atelierChrome{
 				TopbarBg:      p.Toolbar,
-				TopbarBorder:  ui.RGBA(255, 255, 255, 0.13),
+				TopbarBorder:  style.RGBA(255, 255, 255, 0.13),
 				SidebarBg:     p.Sidebar,
-				SidebarBorder: ui.RGBA(255, 255, 255, 0.12),
-				SidebarShadow: ui.RGBA(0, 0, 0, 0.40),
-				IslandBorder:  ui.RGBA(255, 255, 255, 0.12),
-				IslandShadow:  ui.RGBA(0, 0, 0, 0.42),
+				SidebarBorder: style.RGBA(255, 255, 255, 0.12),
+				SidebarShadow: style.RGBA(0, 0, 0, 0.40),
+				IslandBorder:  style.RGBA(255, 255, 255, 0.12),
+				IslandShadow:  style.RGBA(0, 0, 0, 0.42),
 				RightIslandBg: p.Canvas,
-				RightIslandBd: ui.RGBA(255, 255, 255, 0.12),
-				RightIslandSh: ui.RGBA(0, 0, 0, 0.40),
-				RailActiveBg:  ui.RGBA(255, 255, 255, 0.13),
-				RailActiveBd:  ui.RGBA(255, 255, 255, 0.22),
+				RightIslandBd: style.RGBA(255, 255, 255, 0.12),
+				RightIslandSh: style.RGBA(0, 0, 0, 0.40),
+				RailActiveBg:  style.RGBA(255, 255, 255, 0.13),
+				RailActiveBd:  style.RGBA(255, 255, 255, 0.22),
 				RailActiveFg:  p.Text,
-				BrandChipBg:   ui.RGBA(255, 255, 255, 0.08),
-				BrandChipBd:   ui.RGBA(255, 255, 255, 0.14),
+				BrandChipBg:   style.RGBA(255, 255, 255, 0.08),
+				BrandChipBd:   style.RGBA(255, 255, 255, 0.14),
 				BrandChipFg:   p.Text,
-				RibbonGrad:    [3]ui.Color{ui.Hex("#8F96A4"), ui.Hex("#D4D8E0"), ui.Hex("#7B8290")},
+				RibbonGrad:    [3]style.Color{style.Hex("#8F96A4"), style.Hex("#D4D8E0"), style.Hex("#7B8290")},
 			}
 		}
 		return atelierChrome{
 			TopbarBg:      p.Toolbar,
-			TopbarBorder:  ui.RGBA(255, 255, 255, 0.66),
+			TopbarBorder:  style.RGBA(255, 255, 255, 0.66),
 			SidebarBg:     p.Sidebar,
-			SidebarBorder: ui.RGBA(255, 255, 255, 0.62),
-			SidebarShadow: ui.RGBA(18, 24, 34, 0.085),
-			IslandBorder:  ui.RGBA(255, 255, 255, 0.68),
-			IslandShadow:  ui.RGBA(18, 24, 34, 0.09),
+			SidebarBorder: style.RGBA(255, 255, 255, 0.62),
+			SidebarShadow: style.RGBA(18, 24, 34, 0.085),
+			IslandBorder:  style.RGBA(255, 255, 255, 0.68),
+			IslandShadow:  style.RGBA(18, 24, 34, 0.09),
 			RightIslandBg: p.Canvas,
-			RightIslandBd: ui.RGBA(255, 255, 255, 0.66),
-			RightIslandSh: ui.RGBA(18, 24, 34, 0.085),
-			RailActiveBg:  ui.RGBA(255, 255, 255, 0.72),
-			RailActiveBd:  ui.RGBA(255, 255, 255, 0.90),
+			RightIslandBd: style.RGBA(255, 255, 255, 0.66),
+			RightIslandSh: style.RGBA(18, 24, 34, 0.085),
+			RailActiveBg:  style.RGBA(255, 255, 255, 0.72),
+			RailActiveBd:  style.RGBA(255, 255, 255, 0.90),
 			RailActiveFg:  p.Text,
-			BrandChipBg:   ui.RGBA(255, 255, 255, 0.45),
-			BrandChipBd:   ui.RGBA(255, 255, 255, 0.72),
+			BrandChipBg:   style.RGBA(255, 255, 255, 0.45),
+			BrandChipBd:   style.RGBA(255, 255, 255, 0.72),
 			BrandChipFg:   p.Text,
-			RibbonGrad:    [3]ui.Color{ui.Hex("#282C34"), ui.Hex("#5B6270"), ui.Hex("#363B46")},
+			RibbonGrad:    [3]style.Color{style.Hex("#282C34"), style.Hex("#5B6270"), style.Hex("#363B46")},
 		}
 	}
 	if p.Spring {
 		if p.Dark {
 			return atelierChrome{
 				TopbarBg:      p.Toolbar,
-				TopbarBorder:  ui.RGBA(255, 255, 255, 0.13),
-				SidebarBg:     ui.RGBA(20, 26, 44, 0.80),
-				SidebarBorder: ui.RGBA(255, 255, 255, 0.12),
-				SidebarShadow: ui.RGBA(0, 0, 0, 0.42),
-				IslandBorder:  ui.RGBA(255, 255, 255, 0.12),
-				IslandShadow:  ui.RGBA(0, 0, 0, 0.44),
-				RightIslandBg: ui.Hex("#161C2E"),
-				RightIslandBd: ui.RGBA(255, 255, 255, 0.12),
-				RightIslandSh: ui.RGBA(0, 0, 0, 0.42),
-				RailActiveBg:  ui.RGBA(36, 143, 131, 0.18),
+				TopbarBorder:  style.RGBA(255, 255, 255, 0.13),
+				SidebarBg:     style.RGBA(20, 26, 44, 0.80),
+				SidebarBorder: style.RGBA(255, 255, 255, 0.12),
+				SidebarShadow: style.RGBA(0, 0, 0, 0.42),
+				IslandBorder:  style.RGBA(255, 255, 255, 0.12),
+				IslandShadow:  style.RGBA(0, 0, 0, 0.44),
+				RightIslandBg: style.Hex("#161C2E"),
+				RightIslandBd: style.RGBA(255, 255, 255, 0.12),
+				RightIslandSh: style.RGBA(0, 0, 0, 0.42),
+				RailActiveBg:  style.RGBA(36, 143, 131, 0.18),
 				RailActiveBd:  p.AccentFill.Alpha(0.34),
 				RailActiveFg:  p.Accent,
-				BrandChipBg:   ui.RGBA(203, 178, 125, 0.14),
-				BrandChipBd:   ui.RGBA(203, 178, 125, 0.26),
-				BrandChipFg:   ui.Hex("#CBB27D"),
-				RibbonGrad:    [3]ui.Color{ui.Hex("#248F83").Alpha(0.84), ui.Hex("#4AC2B2").Alpha(0.76), ui.Hex("#CBB27D").Alpha(0.70)},
+				BrandChipBg:   style.RGBA(203, 178, 125, 0.14),
+				BrandChipBd:   style.RGBA(203, 178, 125, 0.26),
+				BrandChipFg:   style.Hex("#CBB27D"),
+				RibbonGrad:    [3]style.Color{style.Hex("#248F83").Alpha(0.84), style.Hex("#4AC2B2").Alpha(0.76), style.Hex("#CBB27D").Alpha(0.70)},
 			}
 		}
 		return atelierChrome{
-			TopbarBg:      ui.Hex("#F6F4EC"),
-			TopbarBorder:  ui.RGBA(255, 255, 255, 0.72),
-			SidebarBg:     ui.Hex("#F3F1E8"),
-			SidebarBorder: ui.RGBA(255, 255, 255, 0.68),
-			SidebarShadow: ui.RGBA(36, 42, 53, 0.08),
-			IslandBorder:  ui.RGBA(255, 255, 255, 0.74),
-			IslandShadow:  ui.RGBA(36, 42, 53, 0.085),
-			RightIslandBg: ui.Hex("#FBF9F4"),
-			RightIslandBd: ui.RGBA(255, 255, 255, 0.72),
-			RightIslandSh: ui.RGBA(36, 42, 53, 0.08),
-			RailActiveBg:  ui.RGBA(255, 255, 255, 0.78),
-			RailActiveBd:  ui.RGBA(255, 255, 255, 0.92),
+			TopbarBg:      style.Hex("#F6F4EC"),
+			TopbarBorder:  style.RGBA(255, 255, 255, 0.72),
+			SidebarBg:     style.Hex("#F3F1E8"),
+			SidebarBorder: style.RGBA(255, 255, 255, 0.68),
+			SidebarShadow: style.RGBA(36, 42, 53, 0.08),
+			IslandBorder:  style.RGBA(255, 255, 255, 0.74),
+			IslandShadow:  style.RGBA(36, 42, 53, 0.085),
+			RightIslandBg: style.Hex("#FBF9F4"),
+			RightIslandBd: style.RGBA(255, 255, 255, 0.72),
+			RightIslandSh: style.RGBA(36, 42, 53, 0.08),
+			RailActiveBg:  style.RGBA(255, 255, 255, 0.78),
+			RailActiveBd:  style.RGBA(255, 255, 255, 0.92),
 			RailActiveFg:  p.Primary,
-			BrandChipBg:   ui.Hex("#F5E8CA"),
-			BrandChipBd:   ui.Hex("#D8B874").Alpha(0.65),
-			BrandChipFg:   ui.Hex("#6B501E"),
-			RibbonGrad:    [3]ui.Color{ui.Hex("#22A494"), ui.Hex("#58DFCA"), ui.Hex("#E2C385")},
+			BrandChipBg:   style.Hex("#F5E8CA"),
+			BrandChipBd:   style.Hex("#D8B874").Alpha(0.65),
+			BrandChipFg:   style.Hex("#6B501E"),
+			RibbonGrad:    [3]style.Color{style.Hex("#22A494"), style.Hex("#58DFCA"), style.Hex("#E2C385")},
 		}
 	}
 
 	if p.Nebula {
 		if p.Dark {
 			return atelierChrome{
-				TopbarBg:      ui.Hex("#161230"),
-				TopbarBorder:  ui.RGBA(255, 255, 255, 0.13),
-				SidebarBg:     ui.Hex("#15112E"),
-				SidebarBorder: ui.RGBA(255, 255, 255, 0.12),
-				SidebarShadow: ui.RGBA(0, 0, 0, 0.44),
-				IslandBorder:  ui.RGBA(255, 255, 255, 0.12),
-				IslandShadow:  ui.RGBA(0, 0, 0, 0.46),
-				RightIslandBg: ui.Hex("#181434"),
-				RightIslandBd: ui.RGBA(255, 255, 255, 0.12),
-				RightIslandSh: ui.RGBA(0, 0, 0, 0.44),
-				RailActiveBg:  ui.RGBA(139, 92, 246, 0.22),
+				TopbarBg:      style.Hex("#161230"),
+				TopbarBorder:  style.RGBA(255, 255, 255, 0.13),
+				SidebarBg:     style.Hex("#15112E"),
+				SidebarBorder: style.RGBA(255, 255, 255, 0.12),
+				SidebarShadow: style.RGBA(0, 0, 0, 0.44),
+				IslandBorder:  style.RGBA(255, 255, 255, 0.12),
+				IslandShadow:  style.RGBA(0, 0, 0, 0.46),
+				RightIslandBg: style.Hex("#181434"),
+				RightIslandBd: style.RGBA(255, 255, 255, 0.12),
+				RightIslandSh: style.RGBA(0, 0, 0, 0.44),
+				RailActiveBg:  style.RGBA(139, 92, 246, 0.22),
 				RailActiveBd:  p.PrimaryFill.Alpha(0.42),
-				RailActiveFg:  ui.Hex("#DDD6FE"),
-				BrandChipBg:   ui.RGBA(139, 92, 246, 0.22),
-				BrandChipBd:   ui.RGBA(167, 139, 250, 0.36),
-				BrandChipFg:   ui.Hex("#DDD6FE"),
-				RibbonGrad:    [3]ui.Color{ui.Hex("#8B5CF6"), ui.Hex("#38BDF8"), ui.Hex("#22D3EE")},
+				RailActiveFg:  style.Hex("#DDD6FE"),
+				BrandChipBg:   style.RGBA(139, 92, 246, 0.22),
+				BrandChipBd:   style.RGBA(167, 139, 250, 0.36),
+				BrandChipFg:   style.Hex("#DDD6FE"),
+				RibbonGrad:    [3]style.Color{style.Hex("#8B5CF6"), style.Hex("#38BDF8"), style.Hex("#22D3EE")},
 			}
 		}
 		return atelierChrome{
-			TopbarBg:      ui.Hex("#F3F0FC"),
-			TopbarBorder:  ui.RGBA(255, 255, 255, 0.72),
-			SidebarBg:     ui.Hex("#F1EEFB"),
-			SidebarBorder: ui.RGBA(255, 255, 255, 0.68),
-			SidebarShadow: ui.RGBA(68, 44, 152, 0.085),
-			IslandBorder:  ui.RGBA(255, 255, 255, 0.74),
-			IslandShadow:  ui.RGBA(68, 44, 152, 0.09),
-			RightIslandBg: ui.Hex("#F7F5FD"),
-			RightIslandBd: ui.RGBA(255, 255, 255, 0.72),
-			RightIslandSh: ui.RGBA(68, 44, 152, 0.085),
-			RailActiveBg:  ui.RGBA(255, 255, 255, 0.78),
-			RailActiveBd:  ui.RGBA(255, 255, 255, 0.92),
+			TopbarBg:      style.Hex("#F3F0FC"),
+			TopbarBorder:  style.RGBA(255, 255, 255, 0.72),
+			SidebarBg:     style.Hex("#F1EEFB"),
+			SidebarBorder: style.RGBA(255, 255, 255, 0.68),
+			SidebarShadow: style.RGBA(68, 44, 152, 0.085),
+			IslandBorder:  style.RGBA(255, 255, 255, 0.74),
+			IslandShadow:  style.RGBA(68, 44, 152, 0.09),
+			RightIslandBg: style.Hex("#F7F5FD"),
+			RightIslandBd: style.RGBA(255, 255, 255, 0.72),
+			RightIslandSh: style.RGBA(68, 44, 152, 0.085),
+			RailActiveBg:  style.RGBA(255, 255, 255, 0.78),
+			RailActiveBd:  style.RGBA(255, 255, 255, 0.92),
 			RailActiveFg:  p.Primary,
-			BrandChipBg:   ui.RGBA(124, 58, 237, 0.12),
-			BrandChipBd:   ui.RGBA(124, 58, 237, 0.26),
+			BrandChipBg:   style.RGBA(124, 58, 237, 0.12),
+			BrandChipBd:   style.RGBA(124, 58, 237, 0.26),
 			BrandChipFg:   p.Primary,
-			RibbonGrad:    [3]ui.Color{ui.Hex("#7C3AED"), ui.Hex("#3B82F6"), ui.Hex("#0891B2")},
+			RibbonGrad:    [3]style.Color{style.Hex("#7C3AED"), style.Hex("#3B82F6"), style.Hex("#0891B2")},
 		}
 	}
 
@@ -1305,19 +1334,19 @@ func resolveAtelierChrome(p palette) atelierChrome {
 			TopbarBorder:  p.ToolbarBorder,
 			SidebarBg:     p.Surface,
 			SidebarBorder: p.Border,
-			SidebarShadow: ui.RGBA(0, 0, 0, 0.36),
+			SidebarShadow: style.RGBA(0, 0, 0, 0.36),
 			IslandBorder:  p.Border,
-			IslandShadow:  ui.RGBA(0, 0, 0, 0.38),
+			IslandShadow:  style.RGBA(0, 0, 0, 0.38),
 			RightIslandBg: p.SurfaceRaised,
 			RightIslandBd: p.Border,
-			RightIslandSh: ui.RGBA(0, 0, 0, 0.36),
+			RightIslandSh: style.RGBA(0, 0, 0, 0.36),
 			RailActiveBg:  p.AccentFill.Alpha(0.18),
 			RailActiveBd:  p.AccentFill.Alpha(0.36),
 			RailActiveFg:  p.Accent,
 			BrandChipBg:   p.AccentFill.Alpha(0.18),
 			BrandChipBd:   p.AccentFill.Alpha(0.34),
 			BrandChipFg:   p.Accent,
-			RibbonGrad:    [3]ui.Color{p.SendGrad[0], p.Accent, p.SendGrad[1]},
+			RibbonGrad:    [3]style.Color{p.SendGrad[0], p.Accent, p.SendGrad[1]},
 		}
 	}
 	return atelierChrome{
@@ -1325,19 +1354,19 @@ func resolveAtelierChrome(p palette) atelierChrome {
 		TopbarBorder:  p.ToolbarBorder,
 		SidebarBg:     p.SurfaceRaised.Alpha(0.94),
 		SidebarBorder: p.Border,
-		SidebarShadow: ui.RGBA(15, 23, 42, 0.055),
+		SidebarShadow: style.RGBA(15, 23, 42, 0.055),
 		IslandBorder:  p.Border,
-		IslandShadow:  ui.RGBA(15, 23, 42, 0.055),
+		IslandShadow:  style.RGBA(15, 23, 42, 0.055),
 		RightIslandBg: p.SurfaceRaised,
 		RightIslandBd: p.Border,
-		RightIslandSh: ui.RGBA(15, 23, 42, 0.06),
-		RailActiveBg:  ui.Hex("#FFFFFF"),
+		RightIslandSh: style.RGBA(15, 23, 42, 0.06),
+		RailActiveBg:  style.Hex("#FFFFFF"),
 		RailActiveBd:  p.AccentFill.Alpha(0.30),
 		RailActiveFg:  p.Accent,
 		BrandChipBg:   p.AccentSurface,
 		BrandChipBd:   p.AccentFill.Alpha(0.28),
 		BrandChipFg:   p.Accent,
-		RibbonGrad:    [3]ui.Color{p.SendGrad[0], p.Accent, p.SendGrad[1]},
+		RibbonGrad:    [3]style.Color{p.SendGrad[0], p.Accent, p.SendGrad[1]},
 	}
 }
 
@@ -1391,9 +1420,9 @@ func drawMonoBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius fl
 	if r.W <= 0 || r.H <= 0 {
 		return
 	}
-	from, to := ui.Hex("#E9ECF0"), ui.Hex("#DFE3EA")
+	from, to := style.Hex("#E9ECF0"), style.Hex("#DFE3EA")
 	if p.Dark {
-		from, to = ui.Hex("#16181D"), ui.Hex("#0D0F13")
+		from, to = style.Hex("#16181D"), style.Hex("#0D0F13")
 	}
 	pt.FillGradient(r, ui.LinearGradient{From: from, To: to, Angle: 138}, radius)
 	if p.hasWallpaper() && !pt.Preferences().ReduceTransparency && !glassIsSolid(p.GlassLevel) {
@@ -1412,16 +1441,16 @@ func drawMonoBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius fl
 			Center: ui.Point{X: 0.10, Y: 0.03},
 			Radius: max(r.W*0.52, 440),
 			Stops: []ui.GradientStop{
-				{Color: ui.RGBA(255, 255, 255, 0.055), At: 0},
-				{Color: ui.RGBA(255, 255, 255, 0), At: 0.72},
+				{Color: style.RGBA(255, 255, 255, 0.055), At: 0},
+				{Color: style.RGBA(255, 255, 255, 0), At: 0.72},
 			},
 		}, radius)
 		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.90, Y: 0.92},
 			Radius: max(r.W*0.48, 400),
 			Stops: []ui.GradientStop{
-				{Color: ui.RGBA(176, 194, 210, 0.038), At: 0},
-				{Color: ui.RGBA(176, 194, 210, 0), At: 0.72},
+				{Color: style.RGBA(176, 194, 210, 0.038), At: 0},
+				{Color: style.RGBA(176, 194, 210, 0), At: 0.72},
 			},
 		}, radius)
 		return
@@ -1430,16 +1459,16 @@ func drawMonoBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius fl
 		Center: ui.Point{X: 0.10, Y: 0.03},
 		Radius: max(r.W*0.56, 480),
 		Stops: []ui.GradientStop{
-			{Color: ui.RGBA(255, 255, 255, 0.52), At: 0},
-			{Color: ui.RGBA(255, 255, 255, 0), At: 0.74},
+			{Color: style.RGBA(255, 255, 255, 0.52), At: 0},
+			{Color: style.RGBA(255, 255, 255, 0), At: 0.74},
 		},
 	}, radius)
 	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.88, Y: 0.90},
 		Radius: max(r.W*0.50, 420),
 		Stops: []ui.GradientStop{
-			{Color: ui.RGBA(232, 238, 245, 0.36), At: 0},
-			{Color: ui.RGBA(232, 238, 245, 0), At: 0.72},
+			{Color: style.RGBA(232, 238, 245, 0.36), At: 0},
+			{Color: style.RGBA(232, 238, 245, 0), At: 0.72},
 		},
 	}, radius)
 }
@@ -1452,9 +1481,9 @@ func drawNebulaBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 		drawNebulaBackdropRounded(pt, r, p.Dark, radius)
 		return
 	}
-	from, to := ui.Hex("#F7F4FF"), ui.Hex("#EEF5FB")
+	from, to := style.Hex("#F7F4FF"), style.Hex("#EEF5FB")
 	if p.Dark {
-		from, to = ui.Hex("#120E2A"), ui.Hex("#0B1528")
+		from, to = style.Hex("#120E2A"), style.Hex("#0B1528")
 	}
 	// 1. Solid theme gradient underlay (clean fallback for transparent PNG/SVG or Contain fit).
 	pt.FillGradient(r, ui.LinearGradient{From: from, To: to, Angle: 135}, radius)
@@ -1473,24 +1502,24 @@ func drawNebulaBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 			Center: ui.Point{X: 0.08, Y: 0.0},
 			Radius: max(r.W*0.48, 420),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#6D28D9").Alpha(0.35), At: 0},
-				{Color: ui.Hex("#6D28D9").Alpha(0), At: 0.62},
+				{Color: style.Hex("#6D28D9").Alpha(0.35), At: 0},
+				{Color: style.Hex("#6D28D9").Alpha(0), At: 0.62},
 			},
 		}, radius)
 		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 1.0, Y: 1.0},
 			Radius: max(r.W*0.52, 460),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#0891B2").Alpha(0.35), At: 0},
-				{Color: ui.Hex("#0891B2").Alpha(0), At: 0.62},
+				{Color: style.Hex("#0891B2").Alpha(0.35), At: 0},
+				{Color: style.Hex("#0891B2").Alpha(0), At: 0.62},
 			},
 		}, radius)
 		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.62, Y: 0.30},
 			Radius: max(r.W*0.36, 340),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#DB2777").Alpha(0.22), At: 0},
-				{Color: ui.Hex("#DB2777").Alpha(0), At: 0.65},
+				{Color: style.Hex("#DB2777").Alpha(0.22), At: 0},
+				{Color: style.Hex("#DB2777").Alpha(0), At: 0.65},
 			},
 		}, radius)
 		return
@@ -1499,24 +1528,24 @@ func drawNebulaBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 		Center: ui.Point{X: 0.08, Y: 0.0},
 		Radius: max(r.W*0.48, 420),
 		Stops: []ui.GradientStop{
-			{Color: ui.Hex("#C4B5FD").Alpha(0.45), At: 0},
-			{Color: ui.Hex("#C4B5FD").Alpha(0), At: 0.62},
+			{Color: style.Hex("#C4B5FD").Alpha(0.45), At: 0},
+			{Color: style.Hex("#C4B5FD").Alpha(0), At: 0.62},
 		},
 	}, radius)
 	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 1.0, Y: 1.0},
 		Radius: max(r.W*0.52, 460),
 		Stops: []ui.GradientStop{
-			{Color: ui.Hex("#A5F3FC").Alpha(0.45), At: 0},
-			{Color: ui.Hex("#A5F3FC").Alpha(0), At: 0.62},
+			{Color: style.Hex("#A5F3FC").Alpha(0.45), At: 0},
+			{Color: style.Hex("#A5F3FC").Alpha(0), At: 0.62},
 		},
 	}, radius)
 	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.62, Y: 0.30},
 		Radius: max(r.W*0.36, 340),
 		Stops: []ui.GradientStop{
-			{Color: ui.Hex("#FBCFE8").Alpha(0.35), At: 0},
-			{Color: ui.Hex("#FBCFE8").Alpha(0), At: 0.65},
+			{Color: style.Hex("#FBCFE8").Alpha(0.35), At: 0},
+			{Color: style.Hex("#FBCFE8").Alpha(0), At: 0.65},
 		},
 	}, radius)
 }
@@ -1529,9 +1558,9 @@ func drawSpringBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 		drawSpringBackdropRoundedScaled(pt, r, p.Dark, radius, p.wallpaperBlurScale)
 		return
 	}
-	from, to := ui.Hex("#F5F3EC"), ui.Hex("#EFECE4")
+	from, to := style.Hex("#F5F3EC"), style.Hex("#EFECE4")
 	if p.Dark {
-		from, to = ui.Hex("#111525"), ui.Hex("#171E35")
+		from, to = style.Hex("#111525"), style.Hex("#171E35")
 	}
 	// 1. Solid theme gradient underlay.
 	pt.FillGradient(r, ui.LinearGradient{From: from, To: to, Angle: 145}, radius)
@@ -1550,25 +1579,25 @@ func drawSpringBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 			Center: ui.Point{X: 0.08, Y: 0.02},
 			Radius: max(r.W*0.48, 420),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#248F83").Alpha(0.18), At: 0},
-				{Color: ui.Hex("#248F83").Alpha(0), At: 0.70},
+				{Color: style.Hex("#248F83").Alpha(0.18), At: 0},
+				{Color: style.Hex("#248F83").Alpha(0), At: 0.70},
 			},
 		}, radius)
 		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.58, Y: 1.02},
 			Radius: max(r.W*0.56, 480),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#6674D4").Alpha(0.19), At: 0},
-				{Color: ui.Hex("#D17D96").Alpha(0.11), At: 0.44},
-				{Color: ui.Hex("#6674D4").Alpha(0), At: 0.76},
+				{Color: style.Hex("#6674D4").Alpha(0.19), At: 0},
+				{Color: style.Hex("#D17D96").Alpha(0.11), At: 0.44},
+				{Color: style.Hex("#6674D4").Alpha(0), At: 0.76},
 			},
 		}, radius)
 		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.92, Y: 0.06},
 			Radius: max(r.W*0.34, 320),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#CBB27D").Alpha(0.11), At: 0},
-				{Color: ui.Hex("#CBB27D").Alpha(0), At: 0.68},
+				{Color: style.Hex("#CBB27D").Alpha(0.11), At: 0},
+				{Color: style.Hex("#CBB27D").Alpha(0), At: 0.68},
 			},
 		}, radius)
 		return
@@ -1577,30 +1606,30 @@ func drawSpringBackdropWithPalette(pt *ui.Painter, r ui.Rect, p palette, radius 
 		Center: ui.Point{X: 0.10, Y: 0.02},
 		Radius: max(r.W*0.50, 460),
 		Stops: []ui.GradientStop{
-			{Color: ui.Hex("#52DEC9").Alpha(0.20), At: 0},
-			{Color: ui.Hex("#52DEC9").Alpha(0), At: 0.76},
+			{Color: style.Hex("#52DEC9").Alpha(0.20), At: 0},
+			{Color: style.Hex("#52DEC9").Alpha(0), At: 0.76},
 		},
 	}, radius)
 	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.84, Y: 0.06},
 		Radius: max(r.W*0.40, 380),
 		Stops: []ui.GradientStop{
-			{Color: ui.Hex("#E5C787").Alpha(0.15), At: 0},
-			{Color: ui.Hex("#E5C787").Alpha(0), At: 0.72},
+			{Color: style.Hex("#E5C787").Alpha(0.15), At: 0},
+			{Color: style.Hex("#E5C787").Alpha(0), At: 0.72},
 		},
 	}, radius)
 	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.90, Y: 0.96},
 		Radius: max(r.W*0.56, 520),
 		Stops: []ui.GradientStop{
-			{Color: ui.Hex("#7484EC").Alpha(0.18), At: 0},
-			{Color: ui.Hex("#E78FA8").Alpha(0.12), At: 0.44},
-			{Color: ui.Hex("#7484EC").Alpha(0), At: 0.78},
+			{Color: style.Hex("#7484EC").Alpha(0.18), At: 0},
+			{Color: style.Hex("#E78FA8").Alpha(0.12), At: 0.44},
+			{Color: style.Hex("#7484EC").Alpha(0), At: 0.78},
 		},
 	}, radius)
 	if radius == 0 {
 		const step = float32(32)
-		lineCol := ui.Hex("#B8904C").Alpha(0.038)
+		lineCol := style.Hex("#B8904C").Alpha(0.038)
 		for x := r.X + step; x < r.X+r.W; x += step {
 			pt.Fill(ui.Rect{X: x, Y: r.Y, W: 1, H: r.H}, lineCol, 0)
 		}
@@ -1682,79 +1711,79 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 			pt.Fill(r, p.Canvas.Alpha(tintA), radius)
 		} else if p.Spring {
 			if p.Dark {
-				pt.Fill(r, ui.Hex("#171E32").Alpha(tintA), radius)
+				pt.Fill(r, style.Hex("#171E32").Alpha(tintA), radius)
 				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.94, Y: 0.94},
 					Radius: max(r.W*0.44, 360),
 					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#6F7EE8").Alpha(0.15), At: 0},
-						{Color: ui.Hex("#E48BA4").Alpha(0.09), At: 0.45},
-						{Color: ui.Hex("#6F7EE8").Alpha(0), At: 0.74},
+						{Color: style.Hex("#6F7EE8").Alpha(0.15), At: 0},
+						{Color: style.Hex("#E48BA4").Alpha(0.09), At: 0.45},
+						{Color: style.Hex("#6F7EE8").Alpha(0), At: 0.74},
 					},
 				}, radius)
 				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.08, Y: 0.04},
 					Radius: max(r.W*0.38, 300),
 					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#29B2A1").Alpha(0.13), At: 0},
-						{Color: ui.Hex("#29B2A1").Alpha(0), At: 0.68},
+						{Color: style.Hex("#29B2A1").Alpha(0.13), At: 0},
+						{Color: style.Hex("#29B2A1").Alpha(0), At: 0.68},
 					},
 				}, radius)
 			} else {
-				pt.Fill(r, ui.Hex("#FCFBF8").Alpha(tintA), radius)
+				pt.Fill(r, style.Hex("#FCFBF8").Alpha(tintA), radius)
 				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.94, Y: 0.94},
 					Radius: max(r.W*0.48, 420),
 					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#7484EC").Alpha(0.12), At: 0},
-						{Color: ui.Hex("#E78FA8").Alpha(0.075), At: 0.44},
-						{Color: ui.Hex("#7484EC").Alpha(0), At: 0.74},
+						{Color: style.Hex("#7484EC").Alpha(0.12), At: 0},
+						{Color: style.Hex("#E78FA8").Alpha(0.075), At: 0.44},
+						{Color: style.Hex("#7484EC").Alpha(0), At: 0.74},
 					},
 				}, radius)
 				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.08, Y: 0.04},
 					Radius: max(r.W*0.42, 340),
 					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#52DEC9").Alpha(0.11), At: 0},
-						{Color: ui.Hex("#52DEC9").Alpha(0), At: 0.70},
+						{Color: style.Hex("#52DEC9").Alpha(0.11), At: 0},
+						{Color: style.Hex("#52DEC9").Alpha(0), At: 0.70},
 					},
 				}, radius)
 			}
 		} else if p.Nebula {
 			if p.Dark {
-				pt.Fill(r, ui.RGB(18, 15, 40).Alpha(tintA), radius)
+				pt.Fill(r, style.RGB(18, 15, 40).Alpha(tintA), radius)
 				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.92, Y: 0.92},
 					Radius: max(r.W*0.44, 360),
 					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#0891B2").Alpha(0.12), At: 0},
-						{Color: ui.Hex("#0891B2").Alpha(0), At: 0.72},
+						{Color: style.Hex("#0891B2").Alpha(0.12), At: 0},
+						{Color: style.Hex("#0891B2").Alpha(0), At: 0.72},
 					},
 				}, radius)
 				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.08, Y: 0.04},
 					Radius: max(r.W*0.38, 300),
 					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#6D28D9").Alpha(0.11), At: 0},
-						{Color: ui.Hex("#6D28D9").Alpha(0), At: 0.70},
+						{Color: style.Hex("#6D28D9").Alpha(0.11), At: 0},
+						{Color: style.Hex("#6D28D9").Alpha(0), At: 0.70},
 					},
 				}, radius)
 			} else {
-				pt.Fill(r, ui.RGB(255, 255, 255).Alpha(tintA), radius)
+				pt.Fill(r, style.RGB(255, 255, 255).Alpha(tintA), radius)
 				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.94, Y: 0.94},
 					Radius: max(r.W*0.44, 380),
 					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#A5F3FC").Alpha(0.16), At: 0},
-						{Color: ui.Hex("#A5F3FC").Alpha(0), At: 0.72},
+						{Color: style.Hex("#A5F3FC").Alpha(0.16), At: 0},
+						{Color: style.Hex("#A5F3FC").Alpha(0), At: 0.72},
 					},
 				}, radius)
 				fillAmbientGradient(pt, r, ui.RadialGradient{
 					Center: ui.Point{X: 0.08, Y: 0.04},
 					Radius: max(r.W*0.38, 320),
 					Stops: []ui.GradientStop{
-						{Color: ui.Hex("#C4B5FD").Alpha(0.14), At: 0},
-						{Color: ui.Hex("#C4B5FD").Alpha(0), At: 0.70},
+						{Color: style.Hex("#C4B5FD").Alpha(0.14), At: 0},
+						{Color: style.Hex("#C4B5FD").Alpha(0), At: 0.70},
 					},
 				}, radius)
 			}
@@ -1787,8 +1816,8 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 				Center: ui.Point{X: 0.08, Y: 0.04},
 				Radius: max(r.W*0.48, 360),
 				Stops: []ui.GradientStop{
-					{Color: ui.RGBA(255, 255, 255, 0.032), At: 0},
-					{Color: ui.RGBA(255, 255, 255, 0), At: 0.74},
+					{Color: style.RGBA(255, 255, 255, 0.032), At: 0},
+					{Color: style.RGBA(255, 255, 255, 0), At: 0.74},
 				},
 			}, radius)
 		} else {
@@ -1796,8 +1825,8 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 				Center: ui.Point{X: 0.08, Y: 0.04},
 				Radius: max(r.W*0.52, 400),
 				Stops: []ui.GradientStop{
-					{Color: ui.RGBA(255, 255, 255, 0.22), At: 0},
-					{Color: ui.RGBA(255, 255, 255, 0), At: 0.74},
+					{Color: style.RGBA(255, 255, 255, 0.22), At: 0},
+					{Color: style.RGBA(255, 255, 255, 0), At: 0.74},
 				},
 			}, radius)
 		}
@@ -1812,41 +1841,41 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 		tintA := scaleGlassTint(0.80, p.GlassLevel)
 		if p.Dark {
 			tintA = scaleGlassTint(0.82, p.GlassLevel)
-			pt.Fill(r, ui.Hex("#171E32").Alpha(tintA), radius)
+			pt.Fill(r, style.Hex("#171E32").Alpha(tintA), radius)
 			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.94, Y: 0.94},
 				Radius: max(r.W*0.44, 360),
 				Stops: []ui.GradientStop{
-					{Color: ui.Hex("#6F7EE8").Alpha(0.13), At: 0},
-					{Color: ui.Hex("#E48BA4").Alpha(0.075), At: 0.45},
-					{Color: ui.Hex("#6F7EE8").Alpha(0), At: 0.74},
+					{Color: style.Hex("#6F7EE8").Alpha(0.13), At: 0},
+					{Color: style.Hex("#E48BA4").Alpha(0.075), At: 0.45},
+					{Color: style.Hex("#6F7EE8").Alpha(0), At: 0.74},
 				},
 			}, radius)
 			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.08, Y: 0.04},
 				Radius: max(r.W*0.38, 300),
 				Stops: []ui.GradientStop{
-					{Color: ui.Hex("#29B2A1").Alpha(0.11), At: 0},
-					{Color: ui.Hex("#29B2A1").Alpha(0), At: 0.68},
+					{Color: style.Hex("#29B2A1").Alpha(0.11), At: 0},
+					{Color: style.Hex("#29B2A1").Alpha(0), At: 0.68},
 				},
 			}, radius)
 		} else {
-			pt.Fill(r, ui.Hex("#FCFBF8").Alpha(tintA), radius)
+			pt.Fill(r, style.Hex("#FCFBF8").Alpha(tintA), radius)
 			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.94, Y: 0.94},
 				Radius: max(r.W*0.48, 420),
 				Stops: []ui.GradientStop{
-					{Color: ui.Hex("#7484EC").Alpha(0.095), At: 0},
-					{Color: ui.Hex("#E78FA8").Alpha(0.06), At: 0.44},
-					{Color: ui.Hex("#7484EC").Alpha(0), At: 0.74},
+					{Color: style.Hex("#7484EC").Alpha(0.095), At: 0},
+					{Color: style.Hex("#E78FA8").Alpha(0.06), At: 0.44},
+					{Color: style.Hex("#7484EC").Alpha(0), At: 0.74},
 				},
 			}, radius)
 			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.08, Y: 0.04},
 				Radius: max(r.W*0.42, 340),
 				Stops: []ui.GradientStop{
-					{Color: ui.Hex("#52DEC9").Alpha(0.09), At: 0},
-					{Color: ui.Hex("#52DEC9").Alpha(0), At: 0.70},
+					{Color: style.Hex("#52DEC9").Alpha(0.09), At: 0},
+					{Color: style.Hex("#52DEC9").Alpha(0), At: 0.70},
 				},
 			}, radius)
 		}
@@ -1856,50 +1885,50 @@ func drawAtelierIslandBgWithBypass(pt *ui.Painter, r ui.Rect, p palette, radius 
 	if p.Nebula {
 		if glassIsSolid(p.GlassLevel) || pt.Preferences().ReduceTransparency {
 			if p.Dark {
-				pt.Fill(r, ui.RGB(18, 15, 40), radius)
+				pt.Fill(r, style.RGB(18, 15, 40), radius)
 			} else {
-				pt.Fill(r, ui.Hex("#F7F5FD"), radius)
+				pt.Fill(r, style.Hex("#F7F5FD"), radius)
 			}
 			return
 		}
 		if p.Dark {
 			tintA := scaleGlassTint(0.80, p.GlassLevel)
-			pt.Fill(r, ui.RGB(18, 15, 40).Alpha(tintA), radius)
+			pt.Fill(r, style.RGB(18, 15, 40).Alpha(tintA), radius)
 			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.92, Y: 0.92},
 				Radius: max(r.W*0.44, 360),
 				Stops: []ui.GradientStop{
-					{Color: ui.Hex("#0891B2").Alpha(0.11), At: 0},
-					{Color: ui.Hex("#0891B2").Alpha(0), At: 0.72},
+					{Color: style.Hex("#0891B2").Alpha(0.11), At: 0},
+					{Color: style.Hex("#0891B2").Alpha(0), At: 0.72},
 				},
 			}, radius)
 			fillAmbientGradient(pt, r, ui.RadialGradient{
 				Center: ui.Point{X: 0.08, Y: 0.04},
 				Radius: max(r.W*0.38, 300),
 				Stops: []ui.GradientStop{
-					{Color: ui.Hex("#6D28D9").Alpha(0.10), At: 0},
-					{Color: ui.Hex("#6D28D9").Alpha(0), At: 0.70},
+					{Color: style.Hex("#6D28D9").Alpha(0.10), At: 0},
+					{Color: style.Hex("#6D28D9").Alpha(0), At: 0.70},
 				},
 			}, radius)
 			paintLiquidGlassBevel(pt, r, radius, p, false)
 			return
 		}
 		tintA := scaleGlassTint(0.78, p.GlassLevel)
-		pt.Fill(r, ui.RGB(255, 255, 255).Alpha(tintA), radius)
+		pt.Fill(r, style.RGB(255, 255, 255).Alpha(tintA), radius)
 		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.94, Y: 0.94},
 			Radius: max(r.W*0.44, 380),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#A5F3FC").Alpha(0.14), At: 0},
-				{Color: ui.Hex("#A5F3FC").Alpha(0), At: 0.72},
+				{Color: style.Hex("#A5F3FC").Alpha(0.14), At: 0},
+				{Color: style.Hex("#A5F3FC").Alpha(0), At: 0.72},
 			},
 		}, radius)
 		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.08, Y: 0.04},
 			Radius: max(r.W*0.38, 320),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#C4B5FD").Alpha(0.13), At: 0},
-				{Color: ui.Hex("#C4B5FD").Alpha(0), At: 0.70},
+				{Color: style.Hex("#C4B5FD").Alpha(0.13), At: 0},
+				{Color: style.Hex("#C4B5FD").Alpha(0), At: 0.70},
 			},
 		}, radius)
 		paintLiquidGlassBevel(pt, r, radius, p, false)
@@ -1928,41 +1957,41 @@ func drawSpringBackdropRoundedScaled(pt *ui.Painter, r ui.Rect, dark bool, radiu
 	}
 	if dark {
 		pt.FillGradient(r, ui.LinearGradient{
-			From:  ui.Hex("#111525"),
-			To:    ui.Hex("#171E35"),
+			From:  style.Hex("#111525"),
+			To:    style.Hex("#171E35"),
 			Angle: 145,
 		}, radius)
 		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.08, Y: 0.02},
 			Radius: max(r.W*0.48, 420),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#248F83").Alpha(0.14), At: 0},
-				{Color: ui.Hex("#248F83").Alpha(0), At: 0.70},
+				{Color: style.Hex("#248F83").Alpha(0.14), At: 0},
+				{Color: style.Hex("#248F83").Alpha(0), At: 0.70},
 			},
 		}, radius)
 		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.58, Y: 1.02},
 			Radius: max(r.W*0.56, 480),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#6674D4").Alpha(0.15), At: 0},
-				{Color: ui.Hex("#D17D96").Alpha(0.08), At: 0.44},
-				{Color: ui.Hex("#6674D4").Alpha(0), At: 0.76},
+				{Color: style.Hex("#6674D4").Alpha(0.15), At: 0},
+				{Color: style.Hex("#D17D96").Alpha(0.08), At: 0.44},
+				{Color: style.Hex("#6674D4").Alpha(0), At: 0.76},
 			},
 		}, radius)
 		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.92, Y: 0.06},
 			Radius: max(r.W*0.34, 320),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#CBB27D").Alpha(0.075), At: 0},
-				{Color: ui.Hex("#CBB27D").Alpha(0), At: 0.68},
+				{Color: style.Hex("#CBB27D").Alpha(0.075), At: 0},
+				{Color: style.Hex("#CBB27D").Alpha(0), At: 0.68},
 			},
 		}, radius)
 	} else {
 		// L0 Outer Luminous Silk Tray (#F5F3EC -> #EFECE4) with balanced, wide-feathered
 		// Firefly crystal-mint, champagne-gold, and iris-periwinkle/peach-rose washes.
 		pt.FillGradient(r, ui.LinearGradient{
-			From:  ui.Hex("#F5F3EC"),
-			To:    ui.Hex("#EFECE4"),
+			From:  style.Hex("#F5F3EC"),
+			To:    style.Hex("#EFECE4"),
 			Angle: 145,
 		}, radius)
 		// Wide top-left crystal-mint morning glow (broad feather avoids localized muddy patch)
@@ -1970,8 +1999,8 @@ func drawSpringBackdropRoundedScaled(pt *ui.Painter, r ui.Rect, dark bool, radiu
 			Center: ui.Point{X: 0.10, Y: 0.02},
 			Radius: max(r.W*0.50, 460),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#52DEC9").Alpha(0.15), At: 0},
-				{Color: ui.Hex("#52DEC9").Alpha(0), At: 0.76},
+				{Color: style.Hex("#52DEC9").Alpha(0.15), At: 0},
+				{Color: style.Hex("#52DEC9").Alpha(0), At: 0.76},
 			},
 		}, radius)
 		// Upper-right warm champagne-gold sunlight wash balancing top luminance left-to-right
@@ -1979,8 +2008,8 @@ func drawSpringBackdropRoundedScaled(pt *ui.Painter, r ui.Rect, dark bool, radiu
 			Center: ui.Point{X: 0.84, Y: 0.06},
 			Radius: max(r.W*0.40, 380),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#E5C787").Alpha(0.11), At: 0},
-				{Color: ui.Hex("#E5C787").Alpha(0), At: 0.72},
+				{Color: style.Hex("#E5C787").Alpha(0.11), At: 0},
+				{Color: style.Hex("#E5C787").Alpha(0), At: 0.72},
 			},
 		}, radius)
 		// Bottom-right Firefly iris-periwinkle & peach-rose starlight horizon
@@ -1988,9 +2017,9 @@ func drawSpringBackdropRoundedScaled(pt *ui.Painter, r ui.Rect, dark bool, radiu
 			Center: ui.Point{X: 0.90, Y: 0.96},
 			Radius: max(r.W*0.56, 520),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#7484EC").Alpha(0.14), At: 0},
-				{Color: ui.Hex("#E78FA8").Alpha(0.095), At: 0.44},
-				{Color: ui.Hex("#7484EC").Alpha(0), At: 0.78},
+				{Color: style.Hex("#7484EC").Alpha(0.14), At: 0},
+				{Color: style.Hex("#E78FA8").Alpha(0.095), At: 0.44},
+				{Color: style.Hex("#7484EC").Alpha(0), At: 0.78},
 			},
 		}, radius)
 
@@ -1998,7 +2027,7 @@ func drawSpringBackdropRoundedScaled(pt *ui.Painter, r ui.Rect, dark bool, radiu
 		if radius == 0 {
 			step := float32(32) * pixelScale
 			lineW := max(float32(1), pixelScale)
-			lineCol := ui.Hex("#B8904C").Alpha(0.038)
+			lineCol := style.Hex("#B8904C").Alpha(0.038)
 			for x := r.X + step; x < r.X+r.W; x += step {
 				pt.Fill(ui.Rect{X: x, Y: r.Y, W: lineW, H: r.H}, lineCol, 0)
 			}
@@ -2016,42 +2045,42 @@ func drawSpringIslandBg(pt *ui.Painter, r ui.Rect, dark bool, radius float32) {
 		return
 	}
 	if dark {
-		pt.Fill(r, ui.Hex("#171E32"), radius)
+		pt.Fill(r, style.Hex("#171E32"), radius)
 		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.94, Y: 0.94},
 			Radius: max(r.W*0.44, 360),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#6F7EE8").Alpha(0.14), At: 0},
-				{Color: ui.Hex("#E48BA4").Alpha(0.08), At: 0.45},
-				{Color: ui.Hex("#6F7EE8").Alpha(0), At: 0.74},
+				{Color: style.Hex("#6F7EE8").Alpha(0.14), At: 0},
+				{Color: style.Hex("#E48BA4").Alpha(0.08), At: 0.45},
+				{Color: style.Hex("#6F7EE8").Alpha(0), At: 0.74},
 			},
 		}, radius)
 		fillAmbientGradient(pt, r, ui.RadialGradient{
 			Center: ui.Point{X: 0.08, Y: 0.04},
 			Radius: max(r.W*0.38, 300),
 			Stops: []ui.GradientStop{
-				{Color: ui.Hex("#29B2A1").Alpha(0.12), At: 0},
-				{Color: ui.Hex("#29B2A1").Alpha(0), At: 0.68},
+				{Color: style.Hex("#29B2A1").Alpha(0.12), At: 0},
+				{Color: style.Hex("#29B2A1").Alpha(0), At: 0.68},
 			},
 		}, radius)
 		return
 	}
-	pt.Fill(r, ui.Hex("#FCFBF8"), radius)
+	pt.Fill(r, style.Hex("#FCFBF8"), radius)
 	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.94, Y: 0.94},
 		Radius: max(r.W*0.48, 420),
 		Stops: []ui.GradientStop{
-			{Color: ui.Hex("#7484EC").Alpha(0.105), At: 0},
-			{Color: ui.Hex("#E78FA8").Alpha(0.065), At: 0.44},
-			{Color: ui.Hex("#7484EC").Alpha(0), At: 0.74},
+			{Color: style.Hex("#7484EC").Alpha(0.105), At: 0},
+			{Color: style.Hex("#E78FA8").Alpha(0.065), At: 0.44},
+			{Color: style.Hex("#7484EC").Alpha(0), At: 0.74},
 		},
 	}, radius)
 	fillAmbientGradient(pt, r, ui.RadialGradient{
 		Center: ui.Point{X: 0.08, Y: 0.04},
 		Radius: max(r.W*0.42, 340),
 		Stops: []ui.GradientStop{
-			{Color: ui.Hex("#52DEC9").Alpha(0.095), At: 0},
-			{Color: ui.Hex("#52DEC9").Alpha(0), At: 0.70},
+			{Color: style.Hex("#52DEC9").Alpha(0.095), At: 0},
+			{Color: style.Hex("#52DEC9").Alpha(0), At: 0.70},
 		},
 	}, radius)
 }
@@ -2062,13 +2091,13 @@ func drawSpringIslandBg(pt *ui.Painter, r ui.Rect, dark bool, radius float32) {
 var agentHueSlots = [12]int{10, 40, 70, 100, 130, 160, 190, 220, 250, 280, 310, 340}
 
 type agentColorSpec struct {
-	Acc        ui.Color // readable accent text / active highlight (darkened in Light for >=5:1)
-	Acc2       ui.Color // brand fill / border color (shared across Dark & Light)
-	Tile       ui.Color // icon tile background
-	GradFrom   ui.Color // slider & capsule gradient start
-	GradTo     ui.Color // slider & capsule gradient end
-	LogoMono   ui.Color // tint for monochrome logos (OpenAI: #E8FFF6 dark / #065F46 light)
-	RainbowRim bool     // AGY signature 3-stop gradient tile rim
+	Acc        style.Color // readable accent text / active highlight (darkened in Light for >=5:1)
+	Acc2       style.Color // brand fill / border color (shared across Dark & Light)
+	Tile       style.Color // icon tile background
+	GradFrom   style.Color // slider & capsule gradient start
+	GradTo     style.Color // slider & capsule gradient end
+	LogoMono   style.Color // tint for monochrome logos (OpenAI: #E8FFF6 dark / #065F46 light)
+	RainbowRim bool        // AGY signature 3-stop gradient tile rim
 	Hue        int
 }
 
@@ -2137,7 +2166,7 @@ func allocateAgentHue(id string, brandHue *int, usedHues []int) int {
 }
 
 // hslColor converts HSL (h in degrees [0,360), s and l in [0,1]) to sRGB ui.Color.
-func hslColor(h, s, l float64) ui.Color {
+func hslColor(h, s, l float64) style.Color {
 	h = math.Mod(h, 360)
 	if h < 0 {
 		h += 360
@@ -2163,10 +2192,10 @@ func hslColor(h, s, l float64) ui.Color {
 	r := uint8(math.Round(math.Max(0, math.Min(1, rf+m)) * 255))
 	g := uint8(math.Round(math.Max(0, math.Min(1, gf+m)) * 255))
 	b := uint8(math.Round(math.Max(0, math.Min(1, bf+m)) * 255))
-	return ui.RGB(r, g, b)
+	return style.RGB(r, g, b)
 }
 
-func relativeLuminance(c ui.Color) float64 {
+func relativeLuminance(c style.Color) float64 {
 	lin := func(u uint8) float64 {
 		v := float64(u) / 255.0
 		if v <= 0.03928 {
@@ -2178,7 +2207,7 @@ func relativeLuminance(c ui.Color) float64 {
 }
 
 // contrastRatio computes WCAG 2.1 contrast ratio between two opaque colors.
-func contrastRatio(a, b ui.Color) float64 {
+func contrastRatio(a, b style.Color) float64 {
 	l1 := relativeLuminance(a)
 	l2 := relativeLuminance(b)
 	if l1 < l2 {
@@ -2187,11 +2216,11 @@ func contrastRatio(a, b ui.Color) float64 {
 	return (l1 + 0.05) / (l2 + 0.05)
 }
 
-var lightPanelOpaqueRef = ui.Hex("#F3F2F8")
+var lightPanelOpaqueRef = style.Hex("#F3F2F8")
 
 // solveLightAgentAcc returns HSL(h, 0.70, L) with the maximum L <= 0.50 achieving
 // contrast ratio >= 5.0 against the opaque light panel (#F3F2F8).
-func solveLightAgentAcc(h float64) ui.Color {
+func solveLightAgentAcc(h float64) style.Color {
 	lo, hi := 0.12, 0.50
 	for i := 0; i < 32; i++ {
 		mid := (lo + hi) / 2
@@ -2241,129 +2270,129 @@ func agentColors(id string, dark bool) agentColorSpec {
 	case "codex":
 		if dark {
 			return agentColorSpec{
-				Acc:      ui.Hex("#2DD4A4"),
-				Acc2:     ui.Hex("#10A37F"),
-				Tile:     ui.Hex("#0E211B"),
-				GradFrom: ui.Hex("#10A37F"),
-				GradTo:   ui.Hex("#5EEAD4"),
-				LogoMono: ui.Hex("#9BCDBE"),
+				Acc:      style.Hex("#2DD4A4"),
+				Acc2:     style.Hex("#10A37F"),
+				Tile:     style.Hex("#0E211B"),
+				GradFrom: style.Hex("#10A37F"),
+				GradTo:   style.Hex("#5EEAD4"),
+				LogoMono: style.Hex("#9BCDBE"),
 				Hue:      160,
 			}
 		}
 		return agentColorSpec{
-			Acc:      ui.Hex("#0A7456"),
-			Acc2:     ui.Hex("#10A37F"),
-			Tile:     ui.Hex("#E2F5EE"),
-			GradFrom: ui.Hex("#0E8F6E"),
-			GradTo:   ui.Hex("#22B8A0"),
-			LogoMono: ui.Hex("#276A58"),
+			Acc:      style.Hex("#0A7456"),
+			Acc2:     style.Hex("#10A37F"),
+			Tile:     style.Hex("#E2F5EE"),
+			GradFrom: style.Hex("#0E8F6E"),
+			GradTo:   style.Hex("#22B8A0"),
+			LogoMono: style.Hex("#276A58"),
 			Hue:      160,
 		}
 	case "claude":
 		if dark {
 			return agentColorSpec{
-				Acc:      ui.Hex("#E8875F"),
-				Acc2:     ui.Hex("#D97757"),
-				Tile:     ui.Hex("#2A1611"),
-				GradFrom: ui.Hex("#C2603E"),
-				GradTo:   ui.Hex("#F4B183"),
-				LogoMono: ui.Hex("#E8875F"),
+				Acc:      style.Hex("#E8875F"),
+				Acc2:     style.Hex("#D97757"),
+				Tile:     style.Hex("#2A1611"),
+				GradFrom: style.Hex("#C2603E"),
+				GradTo:   style.Hex("#F4B183"),
+				LogoMono: style.Hex("#E8875F"),
 				Hue:      18,
 			}
 		}
 		return agentColorSpec{
-			Acc:      ui.Hex("#A64824"),
-			Acc2:     ui.Hex("#D97757"),
-			Tile:     ui.Hex("#FBEAE2"),
-			GradFrom: ui.Hex("#B5532F"),
-			GradTo:   ui.Hex("#E8875F"),
-			LogoMono: ui.Hex("#A64824"),
+			Acc:      style.Hex("#A64824"),
+			Acc2:     style.Hex("#D97757"),
+			Tile:     style.Hex("#FBEAE2"),
+			GradFrom: style.Hex("#B5532F"),
+			GradTo:   style.Hex("#E8875F"),
+			LogoMono: style.Hex("#A64824"),
 			Hue:      18,
 		}
 	case "agy":
 		if dark {
 			return agentColorSpec{
-				Acc:        ui.Hex("#7C9BFF"),
-				Acc2:       ui.Hex("#4285F4"),
-				Tile:       ui.Hex("#111A33"),
-				GradFrom:   ui.Hex("#4285F4"),
-				GradTo:     ui.Hex("#A78BFA"),
-				LogoMono:   ui.Hex("#7C9BFF"),
+				Acc:        style.Hex("#7C9BFF"),
+				Acc2:       style.Hex("#4285F4"),
+				Tile:       style.Hex("#111A33"),
+				GradFrom:   style.Hex("#4285F4"),
+				GradTo:     style.Hex("#A78BFA"),
+				LogoMono:   style.Hex("#7C9BFF"),
 				RainbowRim: true,
 				Hue:        228,
 			}
 		}
 		return agentColorSpec{
-			Acc:        ui.Hex("#3A56D4"),
-			Acc2:       ui.Hex("#4285F4"),
-			Tile:       ui.Hex("#E6EBFD"),
-			GradFrom:   ui.Hex("#3B6FE0"),
-			GradTo:     ui.Hex("#7C3AED"),
-			LogoMono:   ui.Hex("#3A56D4"),
+			Acc:        style.Hex("#3A56D4"),
+			Acc2:       style.Hex("#4285F4"),
+			Tile:       style.Hex("#E6EBFD"),
+			GradFrom:   style.Hex("#3B6FE0"),
+			GradTo:     style.Hex("#7C3AED"),
+			LogoMono:   style.Hex("#3A56D4"),
 			RainbowRim: true,
 			Hue:        228,
 		}
 	case "pi":
 		if dark {
 			return agentColorSpec{
-				Acc:      ui.Hex("#C084FC"),
-				Acc2:     ui.Hex("#A855F7"),
-				Tile:     ui.Hex("#1F1233"),
-				GradFrom: ui.Hex("#9333EA"),
-				GradTo:   ui.Hex("#E879F9"),
-				LogoMono: ui.Hex("#C084FC"),
+				Acc:      style.Hex("#C084FC"),
+				Acc2:     style.Hex("#A855F7"),
+				Tile:     style.Hex("#1F1233"),
+				GradFrom: style.Hex("#9333EA"),
+				GradTo:   style.Hex("#E879F9"),
+				LogoMono: style.Hex("#C084FC"),
 				Hue:      288,
 			}
 		}
 		return agentColorSpec{
-			Acc:      ui.Hex("#7E22CE"),
-			Acc2:     ui.Hex("#9333EA"),
-			Tile:     ui.Hex("#F3E8FF"),
-			GradFrom: ui.Hex("#7E22CE"),
-			GradTo:   ui.Hex("#C026D3"),
-			LogoMono: ui.Hex("#7E22CE"),
+			Acc:      style.Hex("#7E22CE"),
+			Acc2:     style.Hex("#9333EA"),
+			Tile:     style.Hex("#F3E8FF"),
+			GradFrom: style.Hex("#7E22CE"),
+			GradTo:   style.Hex("#C026D3"),
+			LogoMono: style.Hex("#7E22CE"),
 			Hue:      288,
 		}
 	case "dim":
 		if dark {
 			return agentColorSpec{
-				Acc:      ui.Hex("#4ADE80"),
-				Acc2:     ui.Hex("#22C55E"),
-				Tile:     ui.Hex("#0D2618"),
-				GradFrom: ui.Hex("#16A34A"),
-				GradTo:   ui.Hex("#4ADE80"),
-				LogoMono: ui.Hex("#4ADE80"),
+				Acc:      style.Hex("#4ADE80"),
+				Acc2:     style.Hex("#22C55E"),
+				Tile:     style.Hex("#0D2618"),
+				GradFrom: style.Hex("#16A34A"),
+				GradTo:   style.Hex("#4ADE80"),
+				LogoMono: style.Hex("#4ADE80"),
 				Hue:      138,
 			}
 		}
 		return agentColorSpec{
-			Acc:      ui.Hex("#15803D"),
-			Acc2:     ui.Hex("#16A34A"),
-			Tile:     ui.Hex("#DCFCE7"),
-			GradFrom: ui.Hex("#15803D"),
-			GradTo:   ui.Hex("#22C55E"),
-			LogoMono: ui.Hex("#15803D"),
+			Acc:      style.Hex("#15803D"),
+			Acc2:     style.Hex("#16A34A"),
+			Tile:     style.Hex("#DCFCE7"),
+			GradFrom: style.Hex("#15803D"),
+			GradTo:   style.Hex("#22C55E"),
+			LogoMono: style.Hex("#15803D"),
 			Hue:      138,
 		}
 	case "opencode":
 		if dark {
 			return agentColorSpec{
-				Acc:      ui.Hex("#ECEAF8"),
-				Acc2:     ui.Hex("#B4AED6"),
-				Tile:     ui.Hex("#1A1730"),
-				GradFrom: ui.Hex("#9B95BE"),
-				GradTo:   ui.Hex("#ECEAF8"),
-				LogoMono: ui.Hex("#C4B9DE"),
+				Acc:      style.Hex("#ECEAF8"),
+				Acc2:     style.Hex("#B4AED6"),
+				Tile:     style.Hex("#1A1730"),
+				GradFrom: style.Hex("#9B95BE"),
+				GradTo:   style.Hex("#ECEAF8"),
+				LogoMono: style.Hex("#C4B9DE"),
 				Hue:      250,
 			}
 		}
 		return agentColorSpec{
-			Acc:      ui.Hex("#1C1838"),
-			Acc2:     ui.Hex("#4F4970"),
-			Tile:     ui.Hex("#ECEAF5"),
-			GradFrom: ui.Hex("#4F4970"),
-			GradTo:   ui.Hex("#1C1838"),
-			LogoMono: ui.Hex("#51466C"),
+			Acc:      style.Hex("#1C1838"),
+			Acc2:     style.Hex("#4F4970"),
+			Tile:     style.Hex("#ECEAF5"),
+			GradFrom: style.Hex("#4F4970"),
+			GradTo:   style.Hex("#1C1838"),
+			LogoMono: style.Hex("#51466C"),
 			Hue:      250,
 		}
 	}

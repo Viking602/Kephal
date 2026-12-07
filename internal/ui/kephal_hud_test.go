@@ -126,7 +126,7 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 			`{"step":"构建最新 Windows GUI 可执行文件","status":"pending"}]}`},
 	}
 
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	tt.Advance(420 * time.Millisecond)
@@ -162,7 +162,7 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 			t.Fatalf("turn telemetry popover missing %q, texts=%v", want, tt.Texts())
 		}
 	}
-	s.statsPopOpen = false
+	viewContext.Post(func() { s.setStatsPopOpen(false) })
 	tt.Advance(140 * time.Millisecond)
 
 	// 4. Click Header Quota pill -> pops open animated Provider Quota popover with all providers' percentages
@@ -173,7 +173,8 @@ func TestAkiviliHUDWorkbenchAndAnimations(t *testing.T) {
 	if !s.quotaPopOpen || !tt.HasText("进入配额与用量看板") || !tt.HasText("48%") || !tt.HasText("72%") {
 		t.Fatalf("header quota popover did not open with multi-provider breakdown, open=%v texts=%v", s.quotaPopOpen, tt.Texts())
 	}
-	s.quotaPopOpen = false
+	viewContext.Post(func() { s.setQuotaPopOpen(false) })
+	tt.Frame()
 
 	// 5. Render Dark mode hero + expanded track
 }
@@ -209,23 +210,23 @@ func TestAkiviliQuotaCockpitAndZeroIdleGPU(t *testing.T) {
 	}
 
 	// 1. Verify main workbench reaches 0 pending GPU frames once finite transitions settle (with animations ON!)
-	tt := ui.NewTester(s.view, 1360, 900)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 900)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("idle workbench still has continuous pending animation frames (would burn GPU at rest)")
 	}
 	// Open completed-turn telemetry popover: verify full Token + Cache Hit breakdown & 0 FPS after settle!
 	if err := tt.Click("会话遥测"); err != nil {
 		t.Fatalf("click completed turn telemetry bar: %v", err)
 	}
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1000*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1000*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("completed turn telemetry popover still has pending frames at idle (must drop to 0 FPS)")
 	}
 	for _, want := range []string{"缓存命中 99.3%", "读 5.0M · 写 0", "5.0M", "(输入 37.6k · 输出 5.8k)", "命中 99.3%", "97.9 tok/s"} {
@@ -233,19 +234,19 @@ func TestAkiviliQuotaCockpitAndZeroIdleGPU(t *testing.T) {
 			t.Fatalf("completed turn telemetry popover missing %q, texts=%v", want, tt.Texts())
 		}
 	}
-	s.statsPopOpen = false
+	viewContext.Post(func() { s.setStatsPopOpen(false) })
 	tt.Frame()
 
 	// 2. Open Settings → Usage & Stats Quota Cockpit: verify staggered arc sweep settles cleanly to 0 FPS!
-	s.openSettings(4, "")
+	viewContext.Post(func() { s.openSettings(4, "") })
 	tt.Frame()
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected smooth gauge sweep animation when opening Quota Cockpit")
 	}
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1400*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1400*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("Quota Cockpit still has pending frames after finite animations settled (must drop to 0 FPS)")
 	}
 
@@ -340,13 +341,13 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 	// strict 0 FPS idle when resting on non-Ultra effort, active <=24 FPS animation on Ultra, and strict 0 FPS on close or ReduceMotion).
 	s.modelPopOpen = true
 	s.modelProviderTab = "frequent"
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected strict 0 FPS idle when resting on non-Ultra thinking level (R-48)")
 	}
 	allBtn, okAll := tt.AccessByRole(ui.RoleButton, "全部模型")
@@ -379,7 +380,10 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 	origClaude := s.probes["claude"]
 	oauthClaude := origClaude
 	oauthClaude.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth_token", Plan: "Max 5x"}
-	s.probes["claude"] = oauthClaude
+	viewContext.Post(func() {
+		s.probes["claude"] = oauthClaude
+		s.bumpProbes()
+	})
 	tt.Frame()
 	if err := tt.Click("Claude Code"); err != nil {
 		t.Fatalf("click Claude rail icon: %v", err)
@@ -390,37 +394,43 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 	if s.modelProviderTab != "claude" || !tt.HasText("Claude Opus 5.5") {
 		t.Fatalf("clicking Claude rail icon did not switch list, tab=%q texts=%v", s.modelProviderTab, tt.Texts())
 	}
-	s.probes["claude"] = origClaude
-	// Verify Ultra tier drives active shimmer/star animation (<= 24 FPS) in Quick Agent & Effort Popover, while ReduceMotion stops it.
-	s.snapshot.Threads[0].Runtime = "codex"
-	s.snapshot.Threads[0].Model = "gpt-6.2-sol"
-	s.snapshot.Threads[0].Effort = domain.EffortUltra
-	s.modelPopOpen = false
-	s.modelEffortPopKey = "composer-model-" + s.selected
+	viewContext.Post(func() {
+		s.probes["claude"] = origClaude
+		// Verify Ultra tier drives active shimmer/star animation (<= 24 FPS) in Quick Agent & Effort Popover, while ReduceMotion stops it.
+		s.snapshot.Threads[0].Runtime = "codex"
+		s.snapshot.Threads[0].Model = "gpt-6.2-sol"
+		s.snapshot.Threads[0].Effort = domain.EffortUltra
+		s.bumpProbes()
+		s.syncThreadsSignals()
+		s.setModelPopOpen(false)
+		s.setModelPickerEffortPopup("composer-model-" + s.selected)
+	})
 	tt.Frame()
 	for range 8 {
 		tt.Advance(42 * time.Millisecond)
 	}
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected Ultra thinking tier Flow Capsule to stay animated while Quick Config popover is open (R-48)")
 	}
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 500*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 500*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("ReduceMotion must halt Ultra Flow Capsule loop animation immediately (R-48)")
 	}
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	// Closing the popover must immediately settle the main window back to strict 0 FPS idle.
-	s.modelPopOpen = false
-	s.modelEffortPopKey = ""
+	viewContext.Post(func() {
+		s.setModelPopOpen(false)
+		s.setModelPickerEffortPopup("")
+	})
 	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("Main window did not settle back to 0 FPS after closing model picker popover")
 	}
 
@@ -468,51 +478,54 @@ func TestTopAgentModelPickerAndUsageTelemetryDeck(t *testing.T) {
 		},
 	}
 
-	s.openSettings(4, "")
-	ttUsage := ui.NewTester(s.view, 1360, 1280)
-	ttUsage.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
-	ttUsage.Frame()
-	for elapsed := time.Duration(0); ttUsage.FramePending() && elapsed < 1400*time.Millisecond; elapsed += 16 * time.Millisecond {
-		ttUsage.Advance(16 * time.Millisecond)
+	viewContext.Post(func() {
+		s.bumpUsage()
+		s.openSettings(4, "")
+	})
+	tt.Resize(1360, 1280)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1400*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if ttUsage.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("Usage Telemetry Deck still has pending frames after finite entrance animations settled (must reach 0 FPS)")
 	}
 
 	for _, want := range []string{"用量与统计", "47,960", "可用 3 次", "命中 92.1%", "DimAgent", "恢复周期日程", "下次刷新", "近 14 天使用趋势", "Agent 用量构成", "项目活跃度", "常用模型", "66.4 tok/s"} {
-		if !ttUsage.HasText(want) {
-			t.Fatalf("usage telemetry deck missing %q, texts=%v", want, ttUsage.Texts())
+		if !tt.HasText(want) {
+			t.Fatalf("usage telemetry deck missing %q, texts=%v", want, tt.Texts())
 		}
 	}
 	for _, hidden := range []string{"自定义接口", "已连接 · 无配额桶"} {
-		if ttUsage.HasText(hidden) {
-			t.Fatalf("usage quota cockpit must hide non-subscription Claude/Pi entries (%q), texts=%v", hidden, ttUsage.Texts())
+		if tt.HasText(hidden) {
+			t.Fatalf("usage quota cockpit must hide non-subscription Claude/Pi entries (%q), texts=%v", hidden, tt.Texts())
 		}
 	}
 
 	// Verify Reset Schedule interactive provider & day filtering settles cleanly to 0 FPS.
-	if btn, ok := ttUsage.AccessByRole(ui.RoleRadio, "Codex"); !ok {
+	if btn, ok := tt.AccessByRole(ui.RoleRadio, "Codex"); !ok {
 		t.Fatal("missing Codex filter pill in reset schedule")
 	} else {
-		ttUsage.ClickAt(btn.Bounds.X+btn.Bounds.W/2, btn.Bounds.Y+btn.Bounds.H/2)
+		tt.ClickAt(ui.Point{X: btn.Bounds.X + btn.Bounds.W/2, Y: btn.Bounds.Y + btn.Bounds.H/2})
 	}
-	for elapsed := time.Duration(0); ttUsage.FramePending() && elapsed < 800*time.Millisecond; elapsed += 16 * time.Millisecond {
-		ttUsage.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 800*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	checked, ok := ttUsage.AccessByRole(ui.RoleRadio, "Codex")
-	if !ok || !checked.Checked || s.usagePinnedQuotaRT != "codex" || ttUsage.FramePending() {
-		t.Fatalf("reset schedule provider filter did not settle: pinned=%q pending=%v", s.usagePinnedQuotaRT, ttUsage.FramePending())
+	checked, ok := tt.AccessByRole(ui.RoleRadio, "Codex")
+	if !ok || !checked.Checked || s.usagePinnedQuotaRT != "codex" || tt.FrameRequested() {
+		t.Fatalf("reset schedule provider filter did not settle: pinned=%q pending=%v", s.usagePinnedQuotaRT, tt.FrameRequested())
 	}
-	if allBtn, ok := ttUsage.AccessByRole(ui.RoleRadio, "全部"); ok {
-		ttUsage.ClickAt(allBtn.Bounds.X+allBtn.Bounds.W/2, allBtn.Bounds.Y+allBtn.Bounds.H/2)
+	if allBtn, ok := tt.AccessByRole(ui.RoleRadio, "全部"); ok {
+		tt.ClickAt(ui.Point{X: allBtn.Bounds.X + allBtn.Bounds.W/2, Y: allBtn.Bounds.Y + allBtn.Bounds.H/2})
 	} else {
 		t.Fatal("missing All filter in reset schedule")
 	}
-	for elapsed := time.Duration(0); ttUsage.FramePending() && elapsed < 800*time.Millisecond; elapsed += 16 * time.Millisecond {
-		ttUsage.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 800*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if s.usagePinnedQuotaRT != "" || ttUsage.FramePending() {
-		t.Fatalf("reset schedule All filter did not settle: pinned=%q pending=%v", s.usagePinnedQuotaRT, ttUsage.FramePending())
+	if s.usagePinnedQuotaRT != "" || tt.FrameRequested() {
+		t.Fatalf("reset schedule All filter did not settle: pinned=%q pending=%v", s.usagePinnedQuotaRT, tt.FrameRequested())
 	}
 }
 
@@ -584,13 +597,13 @@ func TestMainWorkbenchRedesignVisualAndZeroIdleGPU(t *testing.T) {
 		{Seq: 8, ID: "m2", RunID: "r2", Kind: "usage", Title: "usage", Text: `{"input_tokens":38000,"cache_read_tokens":1450000,"output_tokens":13200,"total_tokens":1501200,"cache_known":true,"context_tokens":148200,"context_window":475000,"duration_ms":9900,"tok_per_sec":620,"service_tier":"fast"}`},
 	}
 
-	tt := ui.NewTester(s.view, 1380, 880)
+	tt, viewContext := newUITesterWithContext(s.view, 1380, 880)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("Redesigned main workbench still has pending frames at idle (must reach 0 FPS)")
 	}
 
@@ -599,46 +612,51 @@ func TestMainWorkbenchRedesignVisualAndZeroIdleGPU(t *testing.T) {
 	if !ok {
 		t.Fatal("missing sidebar footer dark-mode toggle button")
 	}
-	tt.ClickAt(themeBtn.Bounds.X+themeBtn.Bounds.W/2, themeBtn.Bounds.Y+themeBtn.Bounds.H/2)
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	tt.ClickAt(ui.Point{X: themeBtn.Bounds.X + themeBtn.Bounds.W/2, Y: themeBtn.Bounds.Y + themeBtn.Bounds.H/2})
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
 	if s.prefs.Appearance != "dark" {
 		t.Fatalf("expected Appearance='dark' after clicking toggle, got %q", s.prefs.Appearance)
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("Dark mode main workbench still has pending frames at idle (must reach 0 FPS)")
 	}
 
 	// 3. Render Active Live Turn (matching real running Codex turn with preamble + warning + live speed + tools)
 	// Verify: single unified agent header (no duplicate Codex row), single unified live speed capsule (no duplicate Ultrafast/tok/s),
 	// and pixel-aligned avatar + status + spinner!
-	s.prefs.Appearance = "light"
-	s.snapshot.Runs = []domain.Run{
-		{ID: "r1", ThreadID: th.ID, Kind: "agent", State: domain.Completed, StartedAt: now.Add(-2 * time.Minute), FinishedAt: now.Add(-35 * time.Second)},
-		{ID: "r-live", ThreadID: th.ID, Kind: "agent", State: domain.Running, StartedAt: now.Add(-26 * time.Second)},
-	}
-	v.history = []domain.Entry{
-		{Seq: 1, ID: "u1", RunID: "r1", Kind: "input", Title: "User", Text: "不要缓存空结果"},
-		{Seq: 2, ID: "a1", RunID: "r1", Kind: "assistant", Title: "Codex", Status: "completed", Text: "Codex 的空配额和超时结果已取消缓存，下次查询会直接重试。"},
-		{Seq: 3, ID: "m1", RunID: "r1", Kind: "usage", Title: "usage", Text: `{"input_tokens":32000,"cache_read_tokens":1470000,"output_tokens":13200,"total_tokens":1515200,"cache_known":true,"duration_ms":9900,"tok_per_sec":620,"service_tier":"ultrafast"}`},
-		{Seq: 4, ID: "u-live", RunID: "r-live", Kind: "input", Title: "User", Text: "检查一下代码"},
-		{Seq: 5, ID: "w-live", RunID: "r-live", Kind: "diagnostic", Title: "warning", Status: "warning", Text: "Codex ignored 1 config setting."},
-		{Seq: 6, ID: "a-live", RunID: "r-live", Kind: "assistant", Title: "Codex", Status: "completed", Text: "我会审查刚改的 Codex 配额缓存，重点看空结果是否会被复用，以及刷新失败、账号切换和并发时会显示什么。"},
-		{Seq: 7, ID: "t-live-1", RunID: "r-live", Kind: "tool", Title: "Ran command", Status: "completed", Text: "git diff internal/app/probe_cache.go"},
-		{Seq: 8, ID: "t-live-2", RunID: "r-live", Kind: "tool", Title: "Ran command", Status: "completed", Text: "go test ./internal/app"},
-		{Seq: 9, ID: "t-live-3", RunID: "r-live", Kind: "tool", Title: "Ran command", Status: "completed", Text: "rg -n probeCache internal/app"},
-		{Seq: 10, ID: "m-live", RunID: "r-live", Kind: "usage", Title: "usage", Text: `{"input_tokens":400,"cache_read_tokens":132000,"output_tokens":659,"total_tokens":133400,"cache_known":true,"context_tokens":133400,"context_window":475000,"duration_ms":300,"tok_per_sec":1261,"service_tier":"ultrafast"}`},
-	}
-	ttLive := ui.NewTester(s.view, 1380, 880)
-	ttLive.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	ttLive.Frame()
+	viewContext.Post(func() {
+		s.setAppearancePref("light")
+		s.snapshot.Runs = []domain.Run{
+			{ID: "r1", ThreadID: th.ID, Kind: "agent", State: domain.Completed, StartedAt: now.Add(-2 * time.Minute), FinishedAt: now.Add(-35 * time.Second)},
+			{ID: "r-live", ThreadID: th.ID, Kind: "agent", State: domain.Running, StartedAt: now.Add(-26 * time.Second)},
+		}
+		v.history = []domain.Entry{
+			{Seq: 1, ID: "u1", RunID: "r1", Kind: "input", Title: "User", Text: "不要缓存空结果"},
+			{Seq: 2, ID: "a1", RunID: "r1", Kind: "assistant", Title: "Codex", Status: "completed", Text: "Codex 的空配额和超时结果已取消缓存，下次查询会直接重试。"},
+			{Seq: 3, ID: "m1", RunID: "r1", Kind: "usage", Title: "usage", Text: `{"input_tokens":32000,"cache_read_tokens":1470000,"output_tokens":13200,"total_tokens":1515200,"cache_known":true,"duration_ms":9900,"tok_per_sec":620,"service_tier":"ultrafast"}`},
+			{Seq: 4, ID: "u-live", RunID: "r-live", Kind: "input", Title: "User", Text: "检查一下代码"},
+			{Seq: 5, ID: "w-live", RunID: "r-live", Kind: "diagnostic", Title: "warning", Status: "warning", Text: "Codex ignored 1 config setting."},
+			{Seq: 6, ID: "a-live", RunID: "r-live", Kind: "assistant", Title: "Codex", Status: "completed", Text: "我会审查刚改的 Codex 配额缓存，重点看空结果是否会被复用，以及刷新失败、账号切换和并发时会显示什么。"},
+			{Seq: 7, ID: "t-live-1", RunID: "r-live", Kind: "tool", Title: "Ran command", Status: "completed", Text: "git diff internal/app/probe_cache.go"},
+			{Seq: 8, ID: "t-live-2", RunID: "r-live", Kind: "tool", Title: "Ran command", Status: "completed", Text: "go test ./internal/app"},
+			{Seq: 9, ID: "t-live-3", RunID: "r-live", Kind: "tool", Title: "Ran command", Status: "completed", Text: "rg -n probeCache internal/app"},
+			{Seq: 10, ID: "m-live", RunID: "r-live", Kind: "usage", Title: "usage", Text: `{"input_tokens":400,"cache_read_tokens":132000,"output_tokens":659,"total_tokens":133400,"cache_known":true,"context_tokens":133400,"context_window":475000,"duration_ms":300,"tok_per_sec":1261,"service_tier":"ultrafast"}`},
+		}
+		v.historyRevision++
+		s.runsChanged()
+		s.syncRunsSignals()
+		v.syncTimelineSignals("r-live")
+	})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
 	// Verify composer context ring pill shows live occupancy ("28%") and opens the Context Window popover cleanly.
-	if !ttLive.HasText("28%") {
-		t.Fatalf("expected live composer context ring percentage '28%%', got texts=%v", ttLive.Texts())
+	if !tt.HasText("28%") {
+		t.Fatalf("expected live composer context ring percentage '28%%', got texts=%v", tt.Texts())
 	}
 	// Ensure no duplicate "1261 tok/s" or duplicate Codex header inside the live turn.
-	liveTexts := ttLive.Texts()
+	liveTexts := tt.Texts()
 	tpsCount := 0
 	for _, tx := range liveTexts {
 		if tx == "1261 tok/s" {
@@ -650,97 +668,106 @@ func TestMainWorkbenchRedesignVisualAndZeroIdleGPU(t *testing.T) {
 	}
 
 	// 6. Click composer Context Window ring pill and verify detailed popover + 0 FPS settle (Light & Dark).
-	s.snapshot.Runs[1].State = domain.Completed
-	s.snapshot.Runs[1].FinishedAt = now
-	v.history = append(v.history, domain.Entry{
-		Seq: 11, ID: "cmp-1", RunID: "r-live", Kind: "event", Title: "compact", Status: "completed",
-		Text: `{"trigger":"auto"}`,
+	viewContext.Post(func() {
+		s.snapshot.Runs[1].State = domain.Completed
+		s.snapshot.Runs[1].FinishedAt = now
+		s.runsChanged()
+		s.syncRunsSignals()
+		// Re-anchor latest usage after compaction to 342k / 475k (72%, elevated amber state).
+		mergeUITestHistory(v, "",
+			domain.Entry{
+				Seq: 11, ID: "cmp-1", RunID: "r-live", Kind: "event", Title: "compact", Status: "completed",
+				Text: `{"trigger":"auto"}`,
+			},
+			domain.Entry{
+				Seq: 12, ID: "m-post", RunID: "r-live", Kind: "usage", Title: "usage",
+				Text: `{"input_tokens":12000,"cache_read_tokens":324000,"output_tokens":6000,"total_tokens":342000,"cache_known":true,"context_tokens":342000,"context_window":475000,"duration_ms":2100,"tok_per_sec":840}`,
+			},
+		)
 	})
-	// Re-anchor latest usage after compaction to 342k / 475k (72%, elevated amber state).
-	v.history = append(v.history, domain.Entry{
-		Seq: 12, ID: "m-post", RunID: "r-live", Kind: "usage", Title: "usage",
-		Text: `{"input_tokens":12000,"cache_read_tokens":324000,"output_tokens":6000,"total_tokens":342000,"cache_known":true,"context_tokens":342000,"context_window":475000,"duration_ms":2100,"tok_per_sec":840}`,
-	})
-	ttCtx := ui.NewTester(s.view, 1380, 880)
-	ttCtx.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
-	ttCtx.Frame()
-	for elapsed := time.Duration(0); ttCtx.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
-		ttCtx.Advance(16 * time.Millisecond)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Frame()
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if ttCtx.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("context ring did not settle to 0 FPS at idle")
 	}
-	ctxBtn, ok := ttCtx.AccessByRole(ui.RoleButton, "上下文窗口")
+	ctxBtn, ok := tt.AccessByRole(ui.RoleButton, "上下文窗口")
 	if !ok {
 		t.Fatal("missing composer Context Window button")
 	}
-	ttCtx.ClickAt(ctxBtn.Bounds.X+ctxBtn.Bounds.W/2, ctxBtn.Bounds.Y+ctxBtn.Bounds.H/2)
-	for elapsed := time.Duration(0); ttCtx.FramePending() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
-		ttCtx.Advance(16 * time.Millisecond)
+	tt.ClickAt(ui.Point{X: ctxBtn.Bounds.X + ctxBtn.Bounds.W/2, Y: ctxBtn.Bounds.Y + ctxBtn.Bounds.H/2})
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if !s.contextPopOpen || ttCtx.FramePending() {
-		t.Fatalf("context popover did not open cleanly to 0 FPS: open=%v pending=%v", s.contextPopOpen, ttCtx.FramePending())
+	if !s.contextPopOpen || tt.FrameRequested() {
+		t.Fatalf("context popover did not open cleanly to 0 FPS: open=%v pending=%v", s.contextPopOpen, tt.FrameRequested())
 	}
 	for _, want := range []string{"上下文窗口", "72.0%", "342k", "/ 475k tokens", "剩余 133k", "模型窗口", "475k", "1 次"} {
-		if !ttCtx.HasText(want) {
-			t.Fatalf("context popover missing %q, texts=%v", want, ttCtx.Texts())
+		if !tt.HasText(want) {
+			t.Fatalf("context popover missing %q, texts=%v", want, tt.Texts())
 		}
 	}
-	for _, value := range ttCtx.Texts() {
+	for _, value := range tt.Texts() {
 		if value == "实时上报" || value == "模型规格" || strings.Contains(value, " · 475k") {
 			t.Fatalf("model window row still shows redundant metadata: %q", value)
 		}
 	}
-	if _, ok := ttCtx.AccessByRole(ui.RoleButton, "模型窗口 475k"); ok {
+	if _, ok := tt.AccessByRole(ui.RoleButton, "模型窗口 475k"); ok {
 		t.Fatal("a model with no advertised limit must show a read-only value")
 	}
-	s.prefs.Appearance = "light"
-	codex := s.probes["codex"]
-	codex.Models = []domain.ModelInfo{{
-		ID: th.Model, Name: "GPT-6.2-Sol",
-		ContextWindow: &domain.ContextWindowInfo{Default: 500_000, Max: 872_000, EffectivePercent: 95},
-	}}
-	s.probes["codex"] = codex
-	s.contextPopOpen = false
-	ttCtx = ui.NewTester(s.view, 1380, 880)
-	ttCtx.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	ttCtx.Frame()
+	viewContext.Post(func() {
+		s.setAppearancePref("light")
+		codex := s.probes["codex"]
+		codex.Models = []domain.ModelInfo{{
+			ID: th.Model, Name: "GPT-6.2-Sol",
+			ContextWindow: &domain.ContextWindowInfo{Default: 500_000, Max: 872_000, EffectivePercent: 95},
+		}}
+		s.probes["codex"] = codex
+		s.bumpProbes()
+		s.setContextPopOpen(false)
+	})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
 
 	click := func(name string) {
 		t.Helper()
-		button, ok := ttCtx.AccessByRole(ui.RoleButton, name)
+		button, ok := tt.AccessByRole(ui.RoleButton, name)
 		if !ok {
 			t.Fatalf("missing context-window button %q", name)
 		}
-		ttCtx.ClickAt(button.Bounds.X+button.Bounds.W/2, button.Bounds.Y+button.Bounds.H/2)
-		ttCtx.Frame()
+		tt.ClickAt(ui.Point{X: button.Bounds.X + button.Bounds.W/2, Y: button.Bounds.Y + button.Bounds.H/2})
+		tt.Frame()
 	}
 	click("上下文窗口")
 	click("模型窗口 475k")
 	for _, want := range []string{"272k", "500k", "872k"} {
-		if _, ok := ttCtx.AccessByRole(ui.RoleButton, want); !ok {
+		if _, ok := tt.AccessByRole(ui.RoleButton, want); !ok {
 			t.Fatalf("missing supported window choice %q", want)
 		}
 	}
-	if _, ok := ttCtx.AccessByRole(ui.RoleButton, "1M"); ok {
+	if _, ok := tt.AccessByRole(ui.RoleButton, "1M"); ok {
 		t.Fatal("872k model must not offer a 1M window")
 	}
 	click("272k")
-	if s.snapshot.Threads[0].ContextWindow != 272_000 || !ttCtx.HasText("/ 258.4k tokens") {
-		t.Fatalf("window selection did not update the session and its usage meter: %v", ttCtx.Texts())
+	if s.snapshot.Threads[0].ContextWindow != 272_000 || !tt.HasText("/ 258.4k tokens") {
+		t.Fatalf("window selection did not update the session and its usage meter: %v", tt.Texts())
 	}
-	v.history = append(v.history, domain.Entry{
-		Seq: 13, ID: "m-after-window-change", RunID: "r-live", Kind: "usage",
-		Text: `{"total_tokens":200000,"context_tokens":200000,"context_window":250000}`,
+	viewContext.Post(func() {
+		mergeUITestHistory(v, "", domain.Entry{
+			Seq: 13, ID: "m-after-window-change", RunID: "r-live", Kind: "usage",
+			Text: `{"total_tokens":200000,"context_tokens":200000,"context_window":250000}`,
+		})
 	})
-	ttCtx.Frame()
-	if !ttCtx.HasText("/ 250k tokens") {
-		t.Fatalf("runtime-reported window should replace the estimate: %v", ttCtx.Texts())
+	tt.Frame()
+	if !tt.HasText("/ 250k tokens") {
+		t.Fatalf("runtime-reported window should replace the estimate: %v", tt.Texts())
 	}
 	click("模型窗口 250k")
 	click("500k")
-	if s.snapshot.Threads[0].ContextWindow != 0 || !ttCtx.HasText("/ 475k tokens") {
-		t.Fatalf("returning to the default must clear the override: %v", ttCtx.Texts())
+	if s.snapshot.Threads[0].ContextWindow != 0 || !tt.HasText("/ 475k tokens") {
+		t.Fatalf("returning to the default must clear the override: %v", tt.Texts())
 	}
 }
 
@@ -1097,10 +1124,10 @@ func TestSettingsTabAndQuotaBarAnimationsAndZeroIdleGPU(t *testing.T) {
 	tt.Frame()
 
 	// Settle initial modal + page entrance cleanly to 0 FPS.
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("initial Settings appearance page did not settle to 0 FPS")
 	}
 
@@ -1109,16 +1136,16 @@ func TestSettingsTabAndQuotaBarAnimationsAndZeroIdleGPU(t *testing.T) {
 		t.Fatalf("click Agent Providers nav tab: %v", err)
 	}
 	tt.Advance(48 * time.Millisecond)
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("switching to Agent Providers tab should schedule page reveal and quota bar sweep frames")
 	}
 	if !tt.HasText("每周额度") || !tt.HasText("剩余 62%") {
 		t.Fatalf("expected Codex quota bucket tile in Agent Providers, texts=%v", tt.Texts())
 	}
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1000*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1000*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("Agent Providers tab & quota progress bars did not settle back to 0 FPS")
 	}
 
@@ -1127,13 +1154,13 @@ func TestSettingsTabAndQuotaBarAnimationsAndZeroIdleGPU(t *testing.T) {
 		t.Fatalf("click AGY provider card: %v", err)
 	}
 	tt.Advance(48 * time.Millisecond)
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("switching agent provider card should animate detail transition and quota progress bars")
 	}
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1100*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1100*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("AGY provider view & quota progress bars did not settle back to 0 FPS")
 	}
 
@@ -1142,13 +1169,13 @@ func TestSettingsTabAndQuotaBarAnimationsAndZeroIdleGPU(t *testing.T) {
 		t.Fatalf("click Extensions nav tab: %v", err)
 	}
 	tt.Advance(48 * time.Millisecond)
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("switching to Extensions tab should animate smoothly")
 	}
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 800*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 800*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("Extensions tab did not settle back to 0 FPS")
 	}
 
@@ -1263,12 +1290,12 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 	// 3. Direct mouse drag downward on handle -> pulls drawer open without needing a click!
 	cx := handleBack.Bounds.X + handleBack.Bounds.W/2
 	cy := handleBack.Bounds.Y + handleBack.Bounds.H/2
-	tt.Press(cx, cy)
+	tt.Press(ui.Point{X: cx, Y: cy}, 0)
 	for step := 1; step <= 8; step++ {
-		tt.Move(cx, cy+float32(step*18))
+		tt.MoveTo(ui.Point{X: cx, Y: cy + float32(step*18)})
 		tt.Advance(16 * time.Millisecond)
 	}
-	tt.Release(cx, cy+144)
+	tt.Release(ui.Point{X: cx, Y: cy + 144})
 	for range 24 {
 		tt.Advance(16 * time.Millisecond)
 	}
@@ -1277,7 +1304,7 @@ func TestPlanPulldownShadeMotionAndDrag(t *testing.T) {
 	}
 
 	// 4. Click outside scrim (left side of conversation area) -> smoothly rolls back up!
-	tt.ClickAt(handleOpen.Bounds.X-320, handleOpen.Bounds.Y)
+	tt.ClickAt(ui.Point{X: handleOpen.Bounds.X - 320, Y: handleOpen.Bounds.Y})
 	for range 24 {
 		tt.Advance(16 * time.Millisecond)
 	}
@@ -1326,7 +1353,7 @@ func TestQuotaCockpitAndPopoverSubscriptionVisibility(t *testing.T) {
 		},
 	})
 	sHidden.openSettings(4, "")
-	sHidden.quotaPopOpen = true
+	sHidden.setQuotaPopOpen(true)
 	ttHidden := ui.NewTester(sHidden.view, 1360, 860)
 	ttHidden.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	ttHidden.Frame()
@@ -1391,8 +1418,8 @@ func TestQuotaCockpitAndPopoverSubscriptionVisibility(t *testing.T) {
 		},
 	})
 	sActive.openSettings(4, "")
-	sActive.quotaPopOpen = true
-	ttActive := ui.NewTester(sActive.view, 1360, 860)
+	sActive.setQuotaPopOpen(true)
+	ttActive, viewContext := newUITesterWithContext(sActive.view, 1360, 860)
 	ttActive.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	ttActive.Frame()
 	for _, want := range []string{"Codex", "Claude Code", "Max 5x", "DimAgent", "查询配额"} {
@@ -1412,7 +1439,10 @@ func TestQuotaCockpitAndPopoverSubscriptionVisibility(t *testing.T) {
 			{ID: "dim:window:5h", Group: "Dim Cloud", Label: "5h", UsedPercent: 25, ResetsAt: now.Add(2 * time.Hour).Unix(), WindowMinutes: 300},
 		},
 	}
-	sActive.probes["dim"] = dimWithQuota
+	viewContext.Post(func() {
+		sActive.probes["dim"] = dimWithQuota
+		sActive.bumpProbes()
+	})
 	ttActive.Frame()
 	if !ttActive.HasText("75%") || !ttActive.HasText("750 积分余额") {
 		t.Fatalf("expected signed-in Dim quota gauge (75%%) and credits (750 积分余额), texts=%v", ttActive.Texts())
@@ -1481,10 +1511,10 @@ func TestQuotaCockpitMultiGroupCardClickSwitch(t *testing.T) {
 	tt := ui.NewTester(s.view, 1360, 900)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1400*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1400*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("Nebula Quota Cockpit did not settle to 0 FPS after initial open")
 	}
 
@@ -1521,7 +1551,7 @@ func TestQuotaCockpitMultiGroupCardClickSwitch(t *testing.T) {
 
 	// Hovering AGY card reveals click hint without altering card height.
 	rectBefore := agyBtn.Bounds
-	tt.Move(rectBefore.X+rectBefore.W/2, rectBefore.Y+rectBefore.H/2)
+	tt.MoveTo(ui.Point{X: rectBefore.X + rectBefore.W/2, Y: rectBefore.Y + rectBefore.H/2})
 	tt.Frame()
 	if !hasExactText("点击切换") {
 		t.Fatalf("expected hover hint '点击切换' on hovered multi-group card, texts=%v", tt.Texts())
@@ -1538,13 +1568,13 @@ func TestQuotaCockpitMultiGroupCardClickSwitch(t *testing.T) {
 	if err := tt.Click("切换配额分组 AGY"); err != nil {
 		t.Fatalf("click AGY multi-group card: %v", err)
 	}
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected smooth arc animation frame when switching quota groups")
 	}
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("Quota Cockpit did not settle back to 0 FPS after switching AGY group")
 	}
 	for _, want := range []string{"Claude 与 GPT 模型", "100%", "17%", "偏紧", "2/2"} {
@@ -1560,10 +1590,10 @@ func TestQuotaCockpitMultiGroupCardClickSwitch(t *testing.T) {
 	if err := tt.Click("切换配额分组 AGY"); err != nil {
 		t.Fatalf("click AGY card second time: %v", err)
 	}
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("Quota Cockpit did not settle back to 0 FPS after wrapping AGY group")
 	}
 	if !hasExactText("Gemini 模型") || !hasExactText("91%") || !hasExactText("41%") {
@@ -1577,10 +1607,10 @@ func TestQuotaCockpitMultiGroupCardClickSwitch(t *testing.T) {
 	if err := tt.Click("切换配额分组 DimAgent"); err != nil {
 		t.Fatalf("click Dim multi-group card: %v", err)
 	}
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("Quota Cockpit did not settle back to 0 FPS after switching Dim group")
 	}
 	if !hasExactText("Group Beta") || !hasExactText("95%") || hasExactText("Group Alpha") {
@@ -1621,7 +1651,7 @@ func TestFloatingCapsuleTopbarAndCompactQuotaPill(t *testing.T) {
 				}
 			}
 
-			tt := ui.NewTester(s.view, 1360, 860)
+			tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 			tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
@@ -1675,23 +1705,27 @@ func TestFloatingCapsuleTopbarAndCompactQuotaPill(t *testing.T) {
 			saveShotIfRequested(t, "topbar-v2-"+tc.name, tt.Image())
 
 			// Clicking the compact quota pill still opens the full multi-provider Quota Popover.
-			tt.ClickAt(quotaBtn.Bounds.X+quotaBtn.Bounds.W/2, quotaBtn.Bounds.Y+quotaBtn.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: quotaBtn.Bounds.X + quotaBtn.Bounds.W/2, Y: quotaBtn.Bounds.Y + quotaBtn.Bounds.H/2})
 			tt.Frame()
 			if !s.quotaPopOpen || !tt.HasText("进入配额与用量看板") {
 				t.Fatalf("clicking compact quota pill did not open full Quota Popover: open=%v", s.quotaPopOpen)
 			}
-			s.quotaPopOpen = false
+			viewContext.Post(func() { s.setQuotaPopOpen(false) })
 			tt.Frame()
 
 			// Pre-seed cached Git branches for headless verification, then click Git branch capsule!
-			s.topBranch.targetKey = "thread:" + s.selected
-			s.topBranch.current = "akivli/ui-redesign"
-			s.topBranch.branches = []workspace.GitBranchInfo{
-				{Name: "akivli/ui-redesign", Current: true},
-				{Name: "main"},
-				{Name: "origin/feat/remote-review", Remote: true},
-			}
-			tt.ClickAt(branchBtn.Bounds.X+branchBtn.Bounds.W/2, branchBtn.Bounds.Y+branchBtn.Bounds.H/2)
+			viewContext.Post(func() {
+				s.topBranch.targetKey = "thread:" + s.selected
+				s.topBranch.current = "akivli/ui-redesign"
+				s.topBranch.branches = []workspace.GitBranchInfo{
+					{Name: "akivli/ui-redesign", Current: true},
+					{Name: "main"},
+					{Name: "origin/feat/remote-review", Remote: true},
+				}
+				s.bumpTopBranch()
+			})
+			tt.Frame()
+			tt.ClickAt(ui.Point{X: branchBtn.Bounds.X + branchBtn.Bounds.W/2, Y: branchBtn.Bounds.Y + branchBtn.Bounds.H/2})
 			tt.Frame()
 			tt.Advance(250 * time.Millisecond)
 			if !s.workbench.topBranchMenuOpen || !tt.HasText("Git 分支") || !tt.HasText("main") || !tt.HasText("远程分支") {
@@ -1705,7 +1739,7 @@ func TestFloatingCapsuleTopbarAndCompactQuotaPill(t *testing.T) {
 			if !okMain {
 				t.Fatalf("missing branch button 'main' in popover; texts=%v", tt.Texts())
 			}
-			tt.ClickAt(mainBtn.Bounds.X+mainBtn.Bounds.W/2, mainBtn.Bounds.Y+mainBtn.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: mainBtn.Bounds.X + mainBtn.Bounds.W/2, Y: mainBtn.Bounds.Y + mainBtn.Bounds.H/2})
 			tt.Frame()
 			if s.workbench.topBranchMenuOpen || s.topBranch.current != "main" {
 				t.Fatalf("expected branch switched to main and popover closed, got open=%v current=%q",
@@ -1837,10 +1871,10 @@ func TestUsageTrendCardPeriodsSummaryTokenBreakdownAndRhythm(t *testing.T) {
 	tt := ui.NewTester(s.view, 1360, 1240)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1400*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1400*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("upgraded usage trend card did not settle to 0 FPS after entrance")
 	}
 
@@ -1861,31 +1895,31 @@ func TestUsageTrendCardPeriodsSummaryTokenBreakdownAndRhythm(t *testing.T) {
 	if err := tt.Click("7天"); err != nil {
 		t.Fatalf("click 7天 period button: %v", err)
 	}
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if s.usageTrendDays != 7 || !tt.HasText("近 7 天使用趋势") || !tt.HasText("Token 构成 · 7天") || tt.FramePending() {
-		t.Fatalf("switching to 7d failed: days=%d pending=%v texts=%v", s.usageTrendDays, tt.FramePending(), tt.Texts())
+	if s.usageTrendDays != 7 || !tt.HasText("近 7 天使用趋势") || !tt.HasText("Token 构成 · 7天") || tt.FrameRequested() {
+		t.Fatalf("switching to 7d failed: days=%d pending=%v texts=%v", s.usageTrendDays, tt.FrameRequested(), tt.Texts())
 	}
 
 	// 3. Switching to 30天 updates title & breakdown label and settles cleanly to 0 FPS.
 	if err := tt.Click("30天"); err != nil {
 		t.Fatalf("click 30天 period button: %v", err)
 	}
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if s.usageTrendDays != 30 || !tt.HasText("近 30 天使用趋势") || !tt.HasText("Token 构成 · 30天") || tt.FramePending() {
-		t.Fatalf("switching to 30d failed: days=%d pending=%v texts=%v", s.usageTrendDays, tt.FramePending(), tt.Texts())
+	if s.usageTrendDays != 30 || !tt.HasText("近 30 天使用趋势") || !tt.HasText("Token 构成 · 30天") || tt.FrameRequested() {
+		t.Fatalf("switching to 30d failed: days=%d pending=%v texts=%v", s.usageTrendDays, tt.FrameRequested(), tt.Texts())
 	}
 
 	// 4. Verify narrow responsive viewport renders cleanly without panics or pending frames.
-	tt.SetSize(640, 1100)
+	tt.Resize(640, 1100)
 	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("narrow usage trend card did not settle to 0 FPS")
 	}
 }
@@ -1990,17 +2024,17 @@ func TestUsageStatsMultiProviderOpenCodeGoAndScalableLayout(t *testing.T) {
 
 	settle := func(tt *ui.Tester, tag string) {
 		t.Helper()
-		for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1600*time.Millisecond; elapsed += 16 * time.Millisecond {
-			tt.Advance(16 * time.Millisecond)
+		for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1600*time.Millisecond; elapsed += 16 * time.Millisecond {
+			tt.Frame()
 		}
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatalf("%s did not settle to 0 FPS", tag)
 		}
 	}
 
 	// 1. Open Settings -> Usage & stats in Dark Nebula (default Gauges view)
 	s.openSettings(4, "")
-	tt := ui.NewTester(s.view, 1360, 1480)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 1480)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	settle(tt, "dark-gauges")
@@ -2057,14 +2091,20 @@ func TestUsageStatsMultiProviderOpenCodeGoAndScalableLayout(t *testing.T) {
 	}
 
 	// 4. Test Light theme in both Gauges & Compact views for visual polish inspection
-	s.usageQuotaLayout = 0
-	s.usageSchedExpanded = false
-	s.prefs.Appearance = "light"
+	viewContext.Post(func() {
+		s.usageQuotaLayout = 0
+		s.usageSchedExpanded = false
+		s.bumpUsage()
+		s.setAppearancePref("light")
+	})
 	tt.Frame()
 	settle(tt, "light-gauges")
 	saveShotIfRequested(t, "usage-multi-light-gauges", tt.Image())
 
-	s.usageQuotaLayout = 1
+	viewContext.Post(func() {
+		s.usageQuotaLayout = 1
+		s.bumpUsage()
+	})
 	tt.Frame()
 	settle(tt, "light-compact")
 	saveShotIfRequested(t, "usage-multi-light-compact", tt.Image())
@@ -2082,10 +2122,12 @@ func TestUsageStatsMultiProviderOpenCodeGoAndScalableLayout(t *testing.T) {
 	}
 
 	// 6. Verify Topbar Header Quota Popover includes OpenCode Go + API Balances & scrolls cleanly
-	s.settings = false
-	s.prefs.Appearance = "dark"
-	s.quotaPopOpen = true
-	tt.SetSize(1360, 860)
+	viewContext.Post(func() {
+		s.setSettingsOpen(false)
+		s.setAppearancePref("dark")
+		s.setQuotaPopOpen(true)
+	})
+	tt.Resize(1360, 860)
 	tt.Frame()
 	settle(tt, "topbar-popover")
 	for _, want := range []string{"OpenCode Go", "月额度", "API 账户余额", "¥110.50"} {

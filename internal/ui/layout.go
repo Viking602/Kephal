@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -28,450 +29,1070 @@ const (
 	sidePanelCloseDur = 175 * time.Millisecond
 )
 
-// panelRevealProgress drives smooth 0<->1 slide/reveal transitions for all sidebars
-// and drawers. Jumps immediately when ReduceMotion is enabled or resetNow is true
+// panelRevealAnim drives smooth 0<->1 slide/reveal transitions for all sidebars
+// and drawers. Jumps immediately when ReduceMotion is enabled or resetSeq bumps
 // (e.g. after switching threads, so panels from the previous session never ghost).
-func panelRevealProgress(el ui.Element, key string, open, reduceMotion, resetNow bool) float32 {
-	target := boolToF32(open)
-	if reduceMotion || resetNow {
-		return el.Jump(key, target)
-	}
-	dur := sidePanelOpenDur
-	if !open {
-		dur = sidePanelCloseDur
-	}
-	return clampF32(el.AnimateTo(key, target, ui.Animation{
-		Duration: dur,
+func panelRevealAnim(open func() bool, reduceMotion func() bool, resetSeq func() uint64) *ui.Animated {
+	initOpen := open != nil && ui.Untrack(open)
+	prog := ui.NewAnimated(boolToF32(initOpen), ui.Animation{
+		Duration: sidePanelOpenDur,
 		Ease:     motion.SoftEase,
-	}), 0, 1)
-}
-
-func (s *desktop) view(c *ui.Context) {
-	s.beginViewFrame(c)
-	defer s.endViewFrame()
-	width, height := c.Size()
-	if !s.starting && s.browserFull.tabID == 0 {
-		s.syncThemeWaveClock(c, width, height)
+	})
+	if open == nil {
+		return prog
 	}
-	_, p := s.applyTheme(c)
-	c.SetMenuPresentation(ui.PopoverMenus)
-	// Handle selection changes made outside selectThreadWithHistory.
-	if s.sidePanelThreadID != "" && s.selected != s.sidePanelThreadID {
-		s.rememberSessionBrowser(s.sidePanelThreadID)
-		s.closeSessionSidePanels()
-		s.restoreSessionBrowser(s.selected)
+	c := ui.Current()
+	type panelRevealKey struct {
+		open     bool
+		resetSeq uint64
 	}
-	s.sidePanelThreadID = s.selected
-	resetPanels := s.panelResetAnim
-	s.panelResetAnim = false
-
-	t, found := s.current()
-	browserHandlesEscape := s.browserOverlayHandlesEscape(c, t, found)
-	if full := s.browserFull; full.tabID != 0 {
-		tab, hasTab := full.view.tab(full.tabID)
-		switch {
-		case !found || t.ID != full.threadID || !hasTab || full.view.activeTabID != full.tabID ||
-			s.settings || s.page != wsPageBrowser || !s.prefs.ShowWorkspace:
-			s.leaveBrowserFullscreen(true)
-		case full.pageRequest && !tab.Snapshot.Fullscreen:
-			s.leaveBrowserFullscreen(false)
-		case c.Shortcut(0, ui.KeyF11) || (!browserHandlesEscape && c.Shortcut(0, ui.KeyEscape)):
-			s.leaveBrowserFullscreen(true)
-		default:
-			s.browserVisibleTab, s.browserFastInputTab = 0, 0
-			s.browser(c, p, t, full.view)
-			s.syncBrowserVisibility(s.browserVisibleTab)
-			s.syncBrowserFastInput()
+	initialized := false
+	ui.Watch(func() panelRevealKey {
+		var seq uint64
+		if resetSeq != nil {
+			seq = resetSeq()
+		}
+		return panelRevealKey{
+			open:     open(),
+			resetSeq: seq,
+		}
+	}, func(cur, prev panelRevealKey) {
+		target := boolToF32(cur.open)
+		if !initialized {
+			initialized = true
+			prog.Jump(target)
 			return
 		}
-	}
-	narrow := width < atelierCompactShellThreshold
-	settingsNarrow := width < 840
-
-	paletteOpenedByKbd := false
-	if c.Shortcut(ui.Cmd, ui.KeyK) {
-		if s.paletteOpen {
-			s.paletteOpen = false
-		} else {
-			paletteOpenedByKbd = true
-			s.openPalette()
+		rm := false
+		if reduceMotion != nil {
+			rm = ui.Untrack(reduceMotion)
 		}
+		rm = rm || ui.Untrack(c.Preferences).ReduceMotion
+		if cur.resetSeq != prev.resetSeq || rm {
+			prog.Jump(target)
+			return
+		}
+		if cur.open == prev.open {
+			return
+		}
+		dur := sidePanelOpenDur
+		if !cur.open {
+			dur = sidePanelCloseDur
+		}
+		prog.Animate(target, ui.Animation{
+			Duration: dur,
+			Ease:     motion.SoftEase,
+		})
+	})
+	return prog
+}
+
+func (s *desktop) syncAfterSelectThread() {
+	rx := s.rxInit()
+	s.setSelected(s.selected)
+	s.setProject(s.project)
+	s.setComposingNew(s.composingNew)
+	s.setSettingsOpen(s.settings)
+	s.setNarrowSidebarDrawerOpen(s.narrowSidebarDrawerOpen)
+	s.setContextPopOpen(s.contextPopOpen)
+	s.setStatsPopOpen(s.statsPopOpen)
+	if rx.workbenchMode.Peek() != s.workbench.mode {
+		rx.workbenchMode.Set(s.workbench.mode)
+		s.bumpWorkbench()
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyB) && !narrow {
-		if _, canDock := atelierSidebarBudget(width); canDock {
-			s.prefs.SidebarHidden = !s.prefs.SidebarHidden
-			s.narrowSidebarDrawerOpen = false
+	if rx.cliMode.Peek() != s.workbench.cliMode {
+		rx.cliMode.Set(s.workbench.cliMode)
+		s.bumpWorkbench()
+	}
+}
+
+func (s *desktop) syncAfterFilterChange() {
+	s.setFilterProject(s.filterProject)
+	s.bumpPrefs()
+}
+
+func (s *desktop) syncOpenPalette(openedByKbd bool) {
+	rx := s.rxInit()
+	rx.paletteOpenedByKbd.Set(openedByKbd)
+	s.openPalette()
+	s.setPaletteQuery(s.paletteQuery)
+	s.setPaletteIndex(s.paletteIndex)
+	s.setPaletteOpen(true)
+	s.requestPaletteFocus()
+}
+
+func (s *desktop) syncAfterToggleWorkspace() {
+	s.setShowWorkspace(s.prefs.ShowWorkspace)
+	s.setWsExpanded(s.wsExpanded)
+	s.setPage(s.page)
+}
+
+func (s *desktop) syncAfterOpenSettings() {
+	s.setSettingsTab(s.settingsTab)
+	s.setSettingsOpen(s.settings)
+}
+
+// handleBrowserOverlayEscape checks whether an active embedded-browser overlay
+// owns the current Escape key press, closing internal browser panels when needed.
+func (s *desktop) handleBrowserOverlayEscape(t domain.Thread, found bool) bool {
+	rx := s.rxInit()
+	if !found || !rx.showWorkspace.Peek() || rx.page.Peek() != wsPageBrowser || rx.settings.Peek() ||
+		rx.paletteOpen.Peek() || rx.imageViewerOpen.Peek() || rx.pickerOpen.Peek() || rx.needsConfirm.Peek() ||
+		rx.handoffOpen.Peek() || rx.reviewOpen.Peek() || rx.narrowSidebarDrawerOpen.Peek() {
+		return false
+	}
+	panel := s.panels[t.ID]
+	if panel == nil {
+		return false
+	}
+	v := &panel.browser
+	tab, _ := s.activeBrowserTab(v)
+	if v.menuOpen || v.site.open || (v.library.page == "" && !isBrowserNewTabURL(tab.Snapshot.URL) && v.contextMenu(tab) != nil) {
+		return true
+	}
+	if v.library.page != "" {
+		v.library.page = ""
+		panel.bumpBrowser()
+		return true
+	}
+	if v.findOpen {
+		s.closeBrowserFind(t.ID, v, tab.Snapshot.TabID)
+		panel.bumpBrowser()
+		return true
+	}
+	return false
+}
+
+func (s *desktop) view() {
+	c := ui.Current()
+	rx := s.rxInit()
+	s.initViewReactive(c)
+	s.attachViewLifecycleWatch(c)
+	c.SetMenuPresentation(ui.PopoverMenus)
+
+	// workbench-backdrop covers 100% of the window opaquely right behind the shell;
+	// clearing c.Root()'s default theme background eliminates a hidden full-window
+	// solid Fill pass on every frame (idle, scrolling, and themeWave).
+	c.Root().Style(style.Background(func() style.Color {
+		if !rx.starting.Get() {
+			return style.Transparent
+		}
+		return s.pal().Canvas
+	}))
+
+	// Mirror widget-bound signals back to plain fields so non-reactive callers stay in lockstep.
+	mainPctInit := false
+	ui.Watch(rx.mainPct.Get, func(v, _ float32) {
+		s.prefs.Main = v
+		if !mainPctInit {
+			mainPctInit = true
+			return
+		}
+		s.persistLayout()
+	})
+	ui.Watch(rx.narrowPage.Get, func(v, _ int) { s.narrowPage = v })
+	ui.Watch(rx.sidebarW.Get, func(w, _ float32) {
+		if clamped := clampSidebarWidth(w); w != clamped {
+			s.setSidebarWidth(clamped)
+		}
+	})
+	ui.Watch(rx.search.Get, func(v, _ string) { s.search = v })
+	ui.Watch(rx.projectFilterQuery.Get, func(v, _ string) { s.projectFilterQuery = v })
+	ui.Watch(rx.filterMenuOpen.Get, func(v, _ bool) { s.filterMenuOpen = v })
+	ui.Watch(rx.paletteQuery.Get, func(v, _ string) { s.paletteQuery = v })
+	ui.Watch(rx.paletteOpen.Get, func(v, _ bool) { s.paletteOpen = v })
+	ui.Watch(rx.needsConfirm.Get, func(v, _ bool) { s.needsConfirm = v })
+
+	// Handle selection changes made outside selectThreadWithHistory.
+	selInit := false
+	ui.Watch(rx.selected.Get, func(next, prev string) {
+		if !selInit {
+			selInit = true
+			s.sidePanelThreadID = next
+			return
+		}
+		if s.sidePanelThreadID != "" && next != s.sidePanelThreadID {
+			s.rememberSessionBrowser(s.sidePanelThreadID)
+			s.closeSessionSidePanels()
+			s.restoreSessionBrowser(next)
+			if rx.showWorkspace.Peek() != s.prefs.ShowWorkspace {
+				s.setShowWorkspace(s.prefs.ShowWorkspace)
+			}
+			if rx.wsExpanded.Peek() != s.wsExpanded {
+				s.setWsExpanded(s.wsExpanded)
+			}
+			if rx.page.Peek() != s.page {
+				s.setPage(s.page)
+			}
+			s.bumpPanelReset()
+		} else if prev != "" && next != prev {
+			s.bumpPanelReset()
+		}
+		s.sidePanelThreadID = next
+	})
+
+	// Clear Quota Cockpit whenever leaving Settings tab 4.
+	type settingsCockpitKey struct {
+		open bool
+		tab  int
+	}
+	ui.Watch(func() settingsCockpitKey {
+		return settingsCockpitKey{open: rx.settings.Get(), tab: rx.settingsTab.Get()}
+	}, func(k, _ settingsCockpitKey) {
+		if (!k.open || k.tab != 4) && rx.quotaCockpitOpen.Peek() {
+			s.setQuotaCockpitOpen(false)
+		}
+	})
+
+	// Auto-exit browser fullscreen if session, tab, settings, or workspace invariants break.
+	type browserFullWatchKey struct {
+		tabID         uint64
+		threadID      string
+		found         bool
+		settings      bool
+		page          int
+		showWorkspace bool
+		browserRev    uint64
+	}
+	ui.Watch(func() browserFullWatchKey {
+		tabID := rx.browserFullTabID.Get()
+		t, found := s.currentReactive()
+		var browserRev uint64
+		if tabID != 0 && found {
+			if pv := s.panels[t.ID]; pv != nil {
+				browserRev = pv.rxInit().browserRev.Get()
+			}
+		}
+		return browserFullWatchKey{
+			tabID:         tabID,
+			threadID:      t.ID,
+			found:         found,
+			settings:      rx.settings.Get(),
+			page:          rx.page.Get(),
+			showWorkspace: rx.showWorkspace.Get(),
+			browserRev:    browserRev,
+		}
+	}, func(k, _ browserFullWatchKey) {
+		if k.tabID == 0 {
+			return
+		}
+		full := s.browserFull
+		if full.tabID == 0 || full.view == nil {
+			s.setBrowserFullTabID(0)
+			return
+		}
+		tab, hasTab := full.view.tab(full.tabID)
+		switch {
+		case !k.found || k.threadID != full.threadID || !hasTab || full.view.activeTabID != full.tabID ||
+			k.settings || k.page != wsPageBrowser || !k.showWorkspace:
+			s.leaveBrowserFullscreen(true)
+			s.setBrowserFullTabID(s.browserFull.tabID)
+		case full.pageRequest && !tab.Snapshot.Fullscreen:
+			s.leaveBrowserFullscreen(false)
+			s.setBrowserFullTabID(s.browserFull.tabID)
+		}
+	})
+
+	// Drain any legacy s.notice assignment reactively into the top toast overlay.
+	ui.Watch(rx.notice.Get, func(msg, _ string) {
+		if strings.TrimSpace(msg) != "" {
+			s.drainLegacyNotice()
+		}
+	})
+
+	// Sync embedded browser visibility and fast-input state reactively (no per-frame loop).
+	type browserSyncKey struct {
+		starting       bool
+		connected      bool
+		windowHidden   bool
+		fullTabID      uint64
+		selected       string
+		showWorkspace  bool
+		page           int
+		composingNew   bool
+		wbMode         workbenchMode
+		overlayBlocked bool
+		browserRev     uint64
+	}
+	ui.Watch(func() browserSyncKey {
+		t, found := s.currentReactive()
+		fullID := rx.browserFullTabID.Get()
+		showWS := rx.showWorkspace.Get()
+		pg := rx.page.Get()
+		var browserRev uint64
+		if found && (fullID != 0 || (showWS && pg == wsPageBrowser)) {
+			if pv := s.panels[t.ID]; pv != nil {
+				browserRev = pv.rxInit().browserRev.Get()
+			}
+		}
+		blocked := rx.settings.Get() || rx.paletteOpen.Get() || rx.pickerOpen.Get() || rx.needsConfirm.Get() ||
+			rx.handoffOpen.Get() || rx.reviewOpen.Get() || rx.imageViewerOpen.Get() ||
+			rx.narrowSidebarDrawerOpen.Get() || rx.subagentPanelOpen.Get() || rx.railProjectFlyoutID.Get() != "" ||
+			rx.sidebarDragActive.Get() || rx.wsDragActive.Get() || rx.bottomDragActive.Get() ||
+			rx.filterMenuOpen.Get() || rx.quotaPopOpen.Get() || rx.statsPopOpen.Get() || rx.contextPopOpen.Get() ||
+			rx.contextWindowOptionsOpen.Get() || rx.modelPopOpen.Get() || rx.effortPopOpen.Get() || rx.speedPopOpen.Get() ||
+			rx.composerPermMenuOpen.Get() || rx.composerSpeedMenu.Get() || rx.quickSpeedMenuOpen.Get() ||
+			rx.modeMenuOpen.Get() || rx.modelPermMenuOpen.Get() || rx.newModelPopOpen.Get() || rx.newEffortPopOpen.Get() ||
+			rx.newSpeedPopOpen.Get() || rx.newProjectMenuOpen.Get() || rx.newWorkspaceMenuOpen.Get() ||
+			rx.newPermMenuOpen.Get() || rx.themeWaveActive.Get()
+		return browserSyncKey{
+			starting:       rx.starting.Get(),
+			connected:      rx.connected.Get(),
+			windowHidden:   rx.windowHidden.Get(),
+			fullTabID:      fullID,
+			selected:       t.ID,
+			showWorkspace:  showWS,
+			page:           pg,
+			composingNew:   rx.composingNew.Get(),
+			wbMode:         rx.workbenchMode.Get(),
+			overlayBlocked: blocked,
+			browserRev:     browserRev,
+		}
+	}, func(k, _ browserSyncKey) {
+		browserShown := !k.starting && (k.fullTabID != 0 || (k.showWorkspace && k.page == wsPageBrowser && !k.composingNew && k.wbMode == workbenchSessions))
+		if !browserShown {
+			s.browserVisibleTab = 0
+			s.browserFastInputTab = 0
+		}
+		s.syncBrowserVisibility(s.browserVisibleTab)
+		s.syncBrowserFastInput()
+	})
+
+	// --- Window-level shortcuts ---
+
+	ui.Shortcut(ui.Cmd, ui.KeyK, func() {
+		if rx.browserFullTabID.Peek() != 0 {
+			return
+		}
+		if rx.paletteOpen.Peek() {
+			s.setPaletteOpen(false)
+		} else {
+			s.syncOpenPalette(true)
+		}
+	})
+
+	ui.Shortcut(ui.Cmd, ui.KeyB, func() {
+		if rx.browserFullTabID.Peek() != 0 {
+			return
+		}
+		w := c.Size().Peek().Width
+		if w < atelierCompactShellThreshold {
+			return
+		}
+		if _, canDock := atelierSidebarBudget(w); canDock {
+			s.setSidebarHidden(!rx.sidebarHidden.Peek())
+			s.setNarrowSidebarDrawerOpen(false)
 		} else {
 			s.markNarrowSidebarTriggered(true)
-			s.narrowSidebarDrawerOpen = !s.narrowSidebarDrawerOpen
+			s.setNarrowSidebarDrawerOpen(!rx.narrowSidebarDrawerOpen.Peek())
 		}
-	}
-	if c.Shortcut(ui.Cmd, ui.KeyJ) && found && !s.workbench.cliMode && s.workbench.mode == workbenchSessions {
+	})
+
+	ui.Shortcut(ui.Cmd, ui.KeyJ, func() {
+		if rx.browserFullTabID.Peek() != 0 {
+			return
+		}
+		t, found := s.current()
+		if !found || rx.cliMode.Peek() || rx.workbenchMode.Peek() != workbenchSessions {
+			return
+		}
 		s.markBottomDrawerTriggered(true, false)
 		s.toggleBottomDrawer(t)
-	}
-	if c.Shortcut(ui.Cmd, ui.KeyBackslash) && !narrow {
+		s.setShowChecks(s.prefs.ShowChecks)
+	})
+
+	ui.Shortcut(ui.Cmd, ui.KeyBackslash, func() {
+		if rx.browserFullTabID.Peek() != 0 {
+			return
+		}
+		if c.Size().Peek().Width < atelierCompactShellThreshold {
+			return
+		}
+		t, found := s.current()
 		if _, wsFound := s.workspaceTarget(t, found); wsFound {
 			s.toggleWorkspacePanel()
+			s.syncAfterToggleWorkspace()
 		}
-	}
-	if c.Shortcut(ui.Cmd, ui.KeyN) && s.connected {
-		if s.workbench.cliMode {
+	})
+
+	ui.Shortcut(ui.Cmd, ui.KeyN, func() {
+		if rx.browserFullTabID.Peek() != 0 || !rx.connected.Peek() {
+			return
+		}
+		if rx.cliMode.Peek() {
 			s.openNewCLISession()
-		} else if s.project != "" {
+			s.bumpWorkbench()
+		} else if rx.project.Peek() != "" {
 			s.openNew()
+			s.setComposingNew(s.composingNew)
+			s.setProject(s.project)
 		}
+	})
+
+	cliTermCanHandle := func() *nativeTerminalView {
+		if rx.browserFullTabID.Peek() != 0 || rx.settings.Peek() || rx.paletteOpen.Peek() || rx.pickerOpen.Peek() || rx.imageViewerOpen.Peek() {
+			return nil
+		}
+		return s.activeCLIBuiltinTerminal()
 	}
-	if activeTerm := s.activeCLIBuiltinTerminal(); activeTerm != nil && !s.settings && !s.paletteOpen && !s.picker.open && !s.imageViewer.open {
-		if runtime.GOOS == "darwin" {
-			if c.Shortcut(ui.Super|ui.Shift, ui.KeyD) {
+	if runtime.GOOS == "darwin" {
+		ui.Shortcut(ui.Super|ui.Shift, ui.KeyD, func() {
+			if activeTerm := cliTermCanHandle(); activeTerm != nil {
 				activeTerm.splitActive(true)
-			} else if c.Shortcut(ui.Super, ui.KeyD) {
+				s.bumpWorkbench()
+			}
+		})
+		ui.Shortcut(ui.Super, ui.KeyD, func() {
+			if activeTerm := cliTermCanHandle(); activeTerm != nil {
 				activeTerm.splitActive(false)
-			} else if c.Shortcut(ui.Super|ui.Shift, ui.KeyEnter) {
+				s.bumpWorkbench()
+			}
+		})
+		ui.Shortcut(ui.Super|ui.Shift, ui.KeyEnter, func() {
+			if activeTerm := cliTermCanHandle(); activeTerm != nil {
 				activeTerm.toggleZoomActive()
+				s.bumpWorkbench()
 			}
-		} else {
-			if c.Shortcut(ui.Ctrl|ui.Shift, ui.KeyD) {
+		})
+	} else {
+		ui.Shortcut(ui.Ctrl|ui.Shift, ui.KeyD, func() {
+			if activeTerm := cliTermCanHandle(); activeTerm != nil {
 				activeTerm.splitActive(false)
-			} else if c.Shortcut(ui.Ctrl|ui.Shift, ui.KeyE) {
+				s.bumpWorkbench()
+			}
+		})
+		ui.Shortcut(ui.Ctrl|ui.Shift, ui.KeyE, func() {
+			if activeTerm := cliTermCanHandle(); activeTerm != nil {
 				activeTerm.splitActive(true)
+				s.bumpWorkbench()
 			}
-		}
+		})
 	}
-	if !s.settings && c.Shortcut(ui.Cmd, ui.KeyComma) {
+
+	ui.Shortcut(ui.Cmd, ui.KeyComma, func() {
+		if rx.browserFullTabID.Peek() != 0 || rx.settings.Peek() {
+			return
+		}
 		s.openSettings(-1, "")
-	}
-	if browserHandlesEscape {
-		// Escape belongs to the browser controls while an overlay is active.
-	} else if s.railProjectFlyoutID != "" && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && c.Shortcut(0, ui.KeyEscape) {
-		s.railProjectFlyoutID = ""
-	} else if s.narrowSidebarDrawerOpen && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && c.Shortcut(0, ui.KeyEscape) {
-		s.markNarrowSidebarTriggered(true)
-		s.narrowSidebarDrawerOpen = false
-	} else if s.wsExpanded && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && c.Shortcut(0, ui.KeyEscape) {
-		s.wsExpanded = false
-	} else if (s.workbench.mode == workbenchBoard || s.workbench.mode == workbenchDAG) && !s.settings && !s.paletteOpen && !s.picker.open && !s.workbench.dagTplMenuOpen && !s.workbench.dagAgentMenuOpen && !s.workbench.topBranchMenuOpen && !s.workbench.boardProjMenuOpen && !s.workbench.boardSourceMenuOpen && c.Shortcut(0, ui.KeyEscape) {
-		switch s.workbench.mode {
-		case workbenchBoard:
-			switch {
-			case s.workbench.newTaskOpen:
-				s.workbench.newTaskOpen = false
-			case s.workbench.aiGenOpen:
-				s.workbench.aiGenOpen = false
-			case s.workbench.selectedTaskID != "":
-				s.workbench.selectedTaskID = ""
-			default:
-				s.setWorkbenchMode(s.activeBaseMode())
+		s.syncAfterOpenSettings()
+	})
+
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if rx.browserFullTabID.Peek() != 0 {
+			return
+		}
+		t, found := s.current()
+		if s.handleBrowserOverlayEscape(t, found) {
+			return
+		}
+		imgOpen := rx.imageViewerOpen.Peek()
+		setOpen := rx.settings.Peek()
+		palOpen := rx.paletteOpen.Peek()
+		pickOpen := rx.pickerOpen.Peek()
+		confOpen := rx.needsConfirm.Peek()
+		wbMode := rx.workbenchMode.Peek()
+		switch {
+		case rx.railProjectFlyoutID.Peek() != "" && !imgOpen && !setOpen && !palOpen && !pickOpen:
+			s.setRailProjectFlyoutID("")
+		case rx.narrowSidebarDrawerOpen.Peek() && !imgOpen && !setOpen && !palOpen && !pickOpen:
+			s.markNarrowSidebarTriggered(true)
+			s.setNarrowSidebarDrawerOpen(false)
+		case rx.wsExpanded.Peek() && !imgOpen && !setOpen && !palOpen && !pickOpen && !confOpen:
+			s.setWsExpanded(false)
+		case (wbMode == workbenchBoard || wbMode == workbenchDAG) && !setOpen && !palOpen && !pickOpen &&
+			!s.workbench.dagTplMenuOpen && !s.workbench.dagAgentMenuOpen && !s.workbench.topBranchMenuOpen &&
+			!s.workbench.boardProjMenuOpen && !s.workbench.boardSourceMenuOpen:
+			switch wbMode {
+			case workbenchBoard:
+				switch {
+				case s.workbench.newTaskOpen:
+					s.workbench.newTaskOpen = false
+				case s.workbench.aiGenOpen:
+					s.workbench.aiGenOpen = false
+				case s.workbench.selectedTaskID != "":
+					s.workbench.selectedTaskID = ""
+				default:
+					s.setWorkbenchMode(s.activeBaseMode())
+					rx.workbenchMode.Set(s.workbench.mode)
+					rx.cliMode.Set(s.workbench.cliMode)
+				}
+				s.bumpWorkbench()
+			case workbenchDAG:
+				d := &s.workbench.dag
+				switch {
+				case d.gesture == dagGestureConnect:
+					d.gesture = dagGestureNone
+					d.connectFromNodeID = ""
+					d.connectSnapNodeID = ""
+				case d.dslMode:
+					d.dslMode = false
+					d.dslErr = ""
+				case d.addMenuOpen:
+					d.addMenuOpen = false
+				case d.selectedNodeID != "" || d.selectedEdgeIdx >= 0:
+					d.selectedNodeID = ""
+					d.selectedEdgeIdx = -1
+				default:
+					s.setWorkbenchMode(s.activeBaseMode())
+					rx.workbenchMode.Set(s.workbench.mode)
+					rx.cliMode.Set(s.workbench.cliMode)
+				}
+				s.bumpWorkbench()
 			}
-		case workbenchDAG:
-			d := &s.workbench.dag
-			switch {
-			case d.gesture == dagGestureConnect:
-				d.gesture = dagGestureNone
-				d.connectFromNodeID = ""
-				d.connectSnapNodeID = ""
-			case d.dslMode:
-				d.dslMode = false
-				d.dslErr = ""
-			case d.addMenuOpen:
-				d.addMenuOpen = false
-			case d.selectedNodeID != "" || d.selectedEdgeIdx >= 0:
-				d.selectedNodeID = ""
-				d.selectedEdgeIdx = -1
-			default:
-				s.setWorkbenchMode(s.activeBaseMode())
+		case rx.cliMode.Peek() && s.workbench.composingCLI && len(s.workbench.ternStatus.Tabs) > 0 &&
+			!s.workbench.cliProjMenuOpen && !s.workbench.cliAgentMenuOpen && !s.workbench.cliHostMenuOpen && !s.workbench.cliShellMenuOpen:
+			s.workbench.composingCLI = false
+			s.bumpWorkbench()
+		case rx.composingNew.Peek() && !imgOpen && !setOpen && !palOpen && !pickOpen && !confOpen &&
+			!rx.newModelPopOpen.Peek() && !rx.newEffortPopOpen.Peek() && !rx.newSpeedPopOpen.Peek() &&
+			!rx.newProjectMenuOpen.Peek() && !rx.newWorkspaceMenuOpen.Peek() && found:
+			s.setComposingNew(false)
+			s.triggerSessionSwitch("", t.ID)
+			if s.writes == nil || s.session(t.ID).timelineLoaded {
+				s.triggerContentReveal(-1)
+			}
+		case found && !imgOpen && !setOpen && !rx.composingNew.Peek() && !palOpen && !pickOpen &&
+			s.sessions[t.ID] != nil && s.sessions[t.ID].rxInit().planCapsuleOpen.Peek():
+			s.sessions[t.ID].setPlanCapsuleOpen(false)
+		case found && !imgOpen && !setOpen && !rx.composingNew.Peek() && !palOpen && !pickOpen && rx.subagentPanelOpen.Peek():
+			s.setSubagentPanelOpen(false)
+		case found && !imgOpen && !setOpen && !rx.composingNew.Peek() && !palOpen && !pickOpen &&
+			s.sessions[t.ID] != nil && s.sessions[t.ID].rxInit().editingQueueID.Peek() != "":
+			s.cancelEditQueued(s.sessions[t.ID])
+		case found && !imgOpen && !setOpen && !rx.composingNew.Peek() && !palOpen && !pickOpen &&
+			!confOpen && !rx.handoffOpen.Peek() && !rx.reviewOpen.Peek() &&
+			!rx.modelPopOpen.Peek() && !rx.effortPopOpen.Peek() && !rx.speedPopOpen.Peek() &&
+			!rx.composerPermMenuOpen.Peek() && !rx.composerSpeedMenu.Peek():
+			if activeRun, hasActive := s.active(t.ID); hasActive && (activeRun.State == domain.Running || activeRun.State == domain.Dispatching) {
+				s.changeRun("run.cancel", activeRun.ID)
 			}
 		}
-	} else if s.workbench.cliMode && s.workbench.composingCLI && len(s.workbench.ternStatus.Tabs) > 0 && !s.workbench.cliProjMenuOpen && !s.workbench.cliAgentMenuOpen && !s.workbench.cliHostMenuOpen && !s.workbench.cliShellMenuOpen && c.Shortcut(0, ui.KeyEscape) {
-		s.workbench.composingCLI = false
-	} else if s.composingNew && !s.imageViewer.open && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.newModelPopOpen && !s.newEffortPopOpen && !s.newSpeedPopOpen && !s.newProjectMenuOpen && !s.newWorkspaceMenuOpen && found && c.Shortcut(0, ui.KeyEscape) {
-		s.composingNew = false
-		s.triggerSessionSwitch("", t.ID)
-		if s.writes == nil || s.session(t.ID).timelineLoaded {
-			s.triggerContentReveal(-1)
+	})
+
+	cycleSubagent := func(delta int) {
+		if rx.browserFullTabID.Peek() != 0 {
+			return
 		}
-	} else if found && !s.imageViewer.open && !s.settings && !s.composingNew && !s.paletteOpen && !s.picker.open && s.sessions[t.ID] != nil && s.sessions[t.ID].planCapsuleOpen && c.Shortcut(0, ui.KeyEscape) {
-		s.sessions[t.ID].planCapsuleOpen = false
-	} else if found && !s.imageViewer.open && !s.settings && !s.composingNew && !s.paletteOpen && !s.picker.open && s.subagentPanelOpen && c.Shortcut(0, ui.KeyEscape) {
-		s.subagentPanelOpen = false
-	} else if found && !s.imageViewer.open && !s.settings && !s.composingNew && !s.paletteOpen && !s.picker.open && s.sessions[t.ID] != nil && s.sessions[t.ID].editingQueueID != "" && c.Shortcut(0, ui.KeyEscape) {
-		s.cancelEditQueued(s.sessions[t.ID])
-	} else if found && !s.imageViewer.open && !s.settings && !s.composingNew && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.handoff.open && !s.reviewOpen && !s.modelPopOpen && !s.effortPopOpen && !s.speedPopOpen && !s.composerPermMenuOpen && !s.composerSpeedMenuOpen && c.Shortcut(0, ui.KeyEscape) {
-		if activeRun, hasActive := s.active(t.ID); hasActive && (activeRun.State == domain.Running || activeRun.State == domain.Dispatching) {
-			s.changeRun("run.cancel", activeRun.ID)
+		t, found := s.current()
+		if found && rx.subagentPanelOpen.Peek() && !rx.settings.Peek() && !rx.paletteOpen.Peek() && !rx.pickerOpen.Peek() && !rx.imageViewerOpen.Peek() {
+			s.cycleSubagentPanelTab(t, delta)
 		}
 	}
-	if found && s.subagentPanelOpen && !s.settings && !s.paletteOpen && !s.picker.open && !s.imageViewer.open {
-		if c.Shortcut(ui.Cmd, ui.KeyBracketLeft) {
-			s.cycleSubagentPanelTab(t, -1)
-		} else if c.Shortcut(ui.Cmd, ui.KeyBracketRight) {
-			s.cycleSubagentPanelTab(t, 1)
+	ui.Shortcut(ui.Cmd, ui.KeyBracketLeft, func() { cycleSubagent(-1) })
+	ui.Shortcut(ui.Cmd, ui.KeyBracketRight, func() { cycleSubagent(1) })
+
+	ui.Shortcut(ui.Cmd, ui.KeyM, func() {
+		if rx.browserFullTabID.Peek() != 0 || rx.settings.Peek() || rx.paletteOpen.Peek() || rx.pickerOpen.Peek() ||
+			rx.needsConfirm.Peek() || rx.handoffOpen.Peek() || rx.reviewOpen.Peek() {
+			return
 		}
-	}
-	if c.Shortcut(ui.Cmd, ui.KeyM) && !s.settings && !s.paletteOpen && !s.picker.open && !s.needsConfirm && !s.handoff.open && !s.reviewOpen {
-		if s.composingNew {
-			if s.connected && len(s.availableRuntimes()) > 0 {
-				s.newModelPopOpen = !s.newModelPopOpen
-				if s.newModelPopOpen {
+		t, found := s.current()
+		if rx.composingNew.Peek() {
+			if rx.connected.Peek() && len(s.availableRuntimes()) > 0 {
+				next := !rx.newModelPopOpen.Peek()
+				s.setNewModelPopOpen(next)
+				if next {
 					s.prepareFullModelPicker(true, s.newRuntime)
 				}
 			}
 		} else if found && t.Role != "reviewer" {
 			_, running := s.active(t.ID)
-			if s.connected && !running {
-				s.modelPopOpen = !s.modelPopOpen
-				if s.modelPopOpen {
+			if rx.connected.Peek() && !running {
+				next := !rx.modelPopOpen.Peek()
+				s.setModelPopOpen(next)
+				if next {
 					s.prepareFullModelPicker(t.TaskID == "", t.Runtime)
 				}
 			}
 		}
-	}
-	if c.Shortcut(ui.Cmd, ui.KeyE) && found && !s.settings && !s.composingNew && !s.needsConfirm && !s.paletteOpen && !s.picker.open {
+	})
+
+	ui.Shortcut(ui.Cmd, ui.KeyE, func() {
+		if rx.browserFullTabID.Peek() != 0 {
+			return
+		}
+		t, found := s.current()
+		if !found || rx.settings.Peek() || rx.composingNew.Peek() || rx.needsConfirm.Peek() || rx.paletteOpen.Peek() || rx.pickerOpen.Peek() {
+			return
+		}
 		if s.isSettled(t.ID) {
 			s.unarchiveThread(t)
 		} else {
 			s.confirmArchiveThread(t)
 		}
-	}
+	})
 
-	if !s.settings || s.settingsTab != 4 {
-		s.quotaCockpitOpen = false
-	}
+	narrow := ui.NewMemo(func() bool {
+		return c.Size().Get().Width < atelierCompactShellThreshold
+	})
+	settingsNarrow := ui.NewMemo(func() bool {
+		return c.Size().Get().Width < 840
+	})
 
-	if !s.starting {
-		// workbench-backdrop covers 100% of the window opaquely right behind the shell;
-		// clearing c.Root()'s default theme background eliminates a hidden 5.18MP+ full-window
-		// solid Fill pass on every frame (idle, scrolling, and themeWave).
-		c.Root().Background(ui.Transparent)
-	}
-	root := ui.Column(c).Fill().TextColor(p.Text)
+	root := ui.Column().Style(
+		style.Width(style.Fill),
+		style.Height(style.Fill),
+		style.TextColor(func() style.Color { return s.pal().Text }),
+	)
 	root.ObserveInput(func(ev ui.InputEvent) {
 		if ev.Button == 0 {
 			switch ev.Kind {
 			case ui.InputPointerDown:
-				s.primaryPointerDown = true
+				if !s.primaryPointerDown {
+					s.primaryPointerDown = true
+					s.syncBrowserFastInput()
+				}
 			case ui.InputPointerUp:
-				s.primaryPointerDown = false
+				if s.primaryPointerDown {
+					s.primaryPointerDown = false
+					s.syncBrowserFastInput()
+				}
 			}
 		}
 	})
-	s.browserVisibleTab = 0
-	s.browserFastInputTab = 0
+
 	root.Children(func() {
-		if s.starting {
-			s.renderStartup(c, p)
-			return
-		}
-		s.renderWorkbenchBackdrop(c, p, width, height)
-		s.settingsOutsidePressed = false
-		// Do NOT wrap atelier-shell-root in an offscreen .Cache() during themeWave:
-		//  1. Each L1 shell background (topbar, sidebar, main island, right island) already
-		//     holds its own persistent .Cache() texture, so themeWave frames reuse them directly
-		//     with zero coordinate shifts and zero extra redraws when the wave finishes.
-		//  2. Live Liquid Glass descendants (floating composer dock, hanging task progress pill,
-		//     open plan sheet) MUST sample the real workbench-backdrop beneath the shell; an
-		//     isolated shell offscreen bitmap blinds their backdrop sampler to the wallpaper and
-		//     causes a jarring second re-render pop (10-25 RGB) the frame themeWave ends.
-		//  3. Keeps native subpixel text rendering uniform across Windows without a grayscale-AA
-		//     switch when themeWave settles.
-		shellWrap := ui.Column(c.Key("atelier-shell-root")).Fill().MinWidth(0).MinHeight(0)
-		shellWrap.Children(func() {
-			if narrow {
-				s.header(c, p, t, found, true)
-				s.noticeBar(c, p)
-				s.compactLayout(c, p, t, found, resetPanels)
-			} else {
-				s.atelierShell(c, p, t, found, resetPanels)
-			}
+		ui.Show(func() bool { return rx.browserFullTabID.Get() != 0 }, func() {
+			ui.Shortcut(0, ui.KeyF11, func() {
+				s.leaveBrowserFullscreen(true)
+				s.setBrowserFullTabID(s.browserFull.tabID)
+			})
+			ui.Shortcut(0, ui.KeyEscape, func() {
+				t, found := s.current()
+				if s.handleBrowserOverlayEscape(t, found) {
+					return
+				}
+				s.leaveBrowserFullscreen(true)
+				s.setBrowserFullTabID(s.browserFull.tabID)
+			})
+			ui.DynamicOn(rx.browserFullTabID.Get, func(tabID uint64) {
+				if tabID == 0 {
+					return
+				}
+				full := s.browserFull
+				if full.tabID == 0 || full.view == nil {
+					return
+				}
+				t, found := s.current()
+				if !found || t.ID != full.threadID {
+					return
+				}
+				s.browser(t, full.view)
+			})
+		}, func() {
+			ui.Show(func() bool { return !rx.starting.Get() }, func() {
+				s.renderWorkbenchBackdrop()
+				// Do NOT wrap atelier-shell-root in an offscreen .Cache() during themeWave:
+				//  1. Each L1 shell background (topbar, sidebar, main island, right island) already
+				//     holds its own persistent .Cache() texture, so themeWave frames reuse them directly
+				//     with zero coordinate shifts and zero extra redraws when the wave finishes.
+				//  2. Live Liquid Glass descendants (floating composer dock, hanging task progress pill,
+				//     open plan sheet) MUST sample the real workbench-backdrop beneath the shell; an
+				//     isolated shell offscreen bitmap blinds their backdrop sampler to the wallpaper and
+				//     causes a jarring second re-render pop (10-25 RGB) the frame themeWave ends.
+				//  3. Keeps native subpixel text rendering uniform across Windows without a grayscale-AA
+				//     switch when themeWave settles.
+				shellWrap := ui.Column().Key("atelier-shell-root").Style(
+					style.Width(style.Fill),
+					style.Height(style.Fill),
+					style.MinWidth(0),
+					style.MinHeight(0),
+				)
+				shellWrap.Children(func() {
+					ui.Show(narrow.Get, func() {
+						s.header(true)
+						s.compactLayout()
+					}, func() {
+						s.atelierShell()
+					})
+				})
+				ui.Show(rx.settings.Get, func() {
+					s.settingsView(settingsNarrow.Get)
+				})
+				s.dialogs()
+				s.commandPalette()
+				s.handoffDialog()
+				s.reviewDialog()
+				s.imageViewerOverlay()
+				s.renderTopToast()
+			})
+			// Mounted last so the startup overlay fades out cleanly over the revealed shell.
+			s.renderStartup()
 		})
-		if s.settings {
-			s.settingsView(c, p, settingsNarrow)
-		}
-		s.dialogs(c, p)
-		s.commandPaletteWithTrigger(c, p, paletteOpenedByKbd)
-		s.handoffDialog(c, p)
-		s.reviewDialog(c, p)
-		s.imageViewerOverlay(c, p)
-		s.renderTopToast(c, p, width)
-		if s.settingsOutsidePressed {
-			s.settingsOutsidePressed = false
-			s.settings = false
-		}
-		s.renderStartup(c, p)
 	})
-	s.syncBrowserVisibility(s.browserVisibleTab)
-	s.syncBrowserFastInput()
-	s.persistLayout()
 }
 
-func (s *desktop) mainArea(c *ui.Context, p palette, t domain.Thread, found, withSidebar, resetPanels bool) {
-	mainBg := p.Canvas
-	if p.Nebula {
-		mainBg = ui.Transparent
-	}
-	winW, winH := c.Size()
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+func (s *desktop) mainArea(withSidebar bool) {
+	c := ui.Current()
+	rx := s.rxInit()
+	winSize := c.Size()
 
-	ui.Column(c).Fill().MinWidth(0).MinHeight(0).Background(mainBg).Children(func() {
-		s.header(c, p, t, found, !withSidebar)
-		s.noticeBar(c, p)
-
-		ui.Column(c).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(func() {
-			if s.composingNew {
-				s.newSessionCanvas(c, p)
-				return
+	ui.Column().Style(
+		style.Width(style.Fill),
+		style.Height(style.Fill),
+		style.MinWidth(0),
+		style.MinHeight(0),
+		style.Background(func() style.Color {
+			p := s.pal()
+			if p.Nebula {
+				return style.Transparent
 			}
-			if s.workbench.mode != "" {
-				s.renderWorkbenchModeStage(c, p, 1)
-				return
-			}
+			return p.Canvas
+		}),
+	).Children(func() {
+		s.header(!withSidebar)
 
-			// Right Workspace Inspector (session-scoped, smooth slide open/close + draggable split when settled)
-			topWorkArea := func() {
-				wsWrap := ui.Row(c.Key("ws-panel-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
-				wsOpen := s.prefs.ShowWorkspace && found
-				wsProg := panelRevealProgress(wsWrap, "ws-panel-open", wsOpen, reduceMotion, resetPanels)
-				wsWrap.Children(func() {
-					if wsOpen && wsProg >= 0.995 {
-						ui.SplitPercent(c.Key("workspace-split"), &s.prefs.Main,
-							func() { s.conversation(c, p, t, true) },
-							func() { s.workspace(c, p, t, false) },
-						).Grow(1).MinHeight(0).Fill()
-					} else if wsProg > 0.005 && found {
-						availW := winW
-						if withSidebar {
-							availW = max(availW-s.prefs.Sidebar, 420)
-						}
-						wsTargetW := clampF32(availW*(1-s.prefs.Main/100), 280, max(320, availW*0.62))
-						ui.Column(c.Key("conv-anim-slot")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(func() {
-							s.conversation(c, p, t, true)
+		ui.Column().Style(
+			style.Grow(1),
+			style.Width(style.Fill),
+			style.MinWidth(0),
+			style.MinHeight(0),
+		).Children(func() {
+			ui.Show(rx.composingNew.Get, s.newSessionCanvas, func() {
+				ui.Show(func() bool { return rx.workbenchMode.Get() != "" }, func() {
+					s.renderWorkbenchModeStage(func() float32 { return 1 })
+				}, func() {
+					// Right Workspace Inspector (session-scoped, smooth slide open/close + draggable split when settled)
+					topWorkArea := func() {
+						wsWrap := ui.Row().Key("ws-panel-stage").Style(
+							style.Grow(1), style.Width(style.Fill), style.Height(style.Fill),
+							style.MinWidth(0), style.MinHeight(0),
+						)
+						wsOpen := ui.NewMemo(func() bool {
+							_, found := s.currentReactive()
+							return rx.showWorkspace.Get() && found
 						})
-						ui.Box(c.Key("ws-anim-slot")).Width(wsTargetW * wsProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
-							ui.Box(c).Width(wsTargetW).FillHeight().MinHeight(0).
-								Translate((1-wsProg)*24, 0).Children(func() {
-								s.workspace(c, p, t, true)
+						wsProg := panelRevealAnim(wsOpen.Get, s.reduceMotion, rx.panelResetRev.Get)
+						type wsStageMode int
+						const (
+							wsStageClosed wsStageMode = iota
+							wsStageAnim
+							wsStageSplit
+						)
+						wsMode := ui.NewMemo(func() wsStageMode {
+							_, found := s.currentReactive()
+							if !found {
+								return wsStageClosed
+							}
+							prog := clampF32(wsProg.Get(), 0, 1)
+							if wsOpen.Get() && prog >= 0.995 {
+								return wsStageSplit
+							}
+							if prog > 0.005 {
+								return wsStageAnim
+							}
+							return wsStageClosed
+						})
+						wsTargetW := func() float32 {
+							availW := winSize.Get().Width
+							if withSidebar {
+								availW = max(availW-rx.sidebarW.Get(), 420)
+							}
+							return clampF32(availW*(1-rx.mainPct.Get()/100), 280, max(320, availW*0.62))
+						}
+						wsWrap.Children(func() {
+							ui.DynamicOn(wsMode.Get, func(mode wsStageMode) {
+								switch mode {
+								case wsStageSplit:
+									ui.SplitPercent(rx.mainPct,
+										s.conversation,
+										func() { s.workspace(func() bool { return false }) },
+									).Key("workspace-split").Style(
+										style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Height(style.Fill),
+									)
+								case wsStageAnim:
+									ui.Column().Key("conv-anim-slot").Style(
+										style.Grow(1), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0),
+									).Children(s.conversation)
+									ui.Box().Key("ws-anim-slot").Style(
+										style.Width(func() float32 { return wsTargetW() * clampF32(wsProg.Get(), 0, 1) }),
+										style.Height(style.Fill), style.MinHeight(0),
+										style.Overflow(style.Clip), style.NoShrink(true),
+									).Children(func() {
+										ui.Box().Style(
+											style.Width(wsTargetW),
+											style.Height(style.Fill),
+											style.MinHeight(0),
+											ui.LivePose(func() style.Transform {
+												return style.Transform{X: (1 - clampF32(wsProg.Get(), 0, 1)) * 24}
+											}),
+										).Children(func() {
+											s.workspace(func() bool { return true })
+										})
+									})
+								default:
+									s.conversation()
+								}
 							})
 						})
-					} else {
-						s.conversation(c, p, t, found)
 					}
-				})
-			}
 
-			// Bottom Terminal / Verification Drawer (session-scoped, GPU-composited slide + draggable split when settled)
-			renderWork := func() {
-				chkWrap := ui.Column(c.Key("checks-panel-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0).Clip()
-				chkOpen := s.prefs.ShowChecks && found
-				chkKbd := s.syncBottomDrawerOpenState(chkOpen)
-				chkResized := detectHostBoundsResized(chkWrap, "checks-panel-stage")
-				availH := max(winH-56, 360)
-				if bH := chkWrap.Bounds().H; bH > 200 {
-					availH = bH
-				}
-				minTopPct, maxTopPct := atelierTerminalSplitBounds(availH)
-				minTopH := float32(160)
-				maxTopH := max(minTopH, availH-180)
-				splitTopH := clampF32(s.prefs.TerminalSplit/100*availH, minTopH, maxTopH)
-				chkTargetH := clampF32(availH-splitTopH, 180, max(220, availH*0.65))
-				chkSnap := evalDrawerReveal(c, chkWrap, "classic-checks-drawer", chkOpen, chkKbd, reduceMotion, resetPanels, s.themeWave.active || chkResized, 0, chkTargetH)
-				chkDocked := chkSnap.SettledOpen || (chkOpen && chkSnap.ReduceMotion)
-				s.syncBottomDrawerSettledState(chkDocked)
-				if !chkDocked {
-					s.bottomDragActive = false
-					s.termSplitActive = false
-				}
-				chkWrap.Children(func() {
-					s.bottomDrawerInFlight = chkSnap.InFlight && !chkSnap.ReduceMotion
-					ui.Column(c.Key("classic-conv-slot")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Clip().Children(topWorkArea)
-					s.bottomDrawerInFlight = false
-					if chkSnap.Mounted && found {
-						liveH := chkTargetH
-						if !chkSnap.ReduceMotion && !chkDocked {
-							liveH = chkTargetH * chkSnap.Progress
-						}
-						if liveH < 0 {
-							liveH = 0
-						}
-						slot := ui.Box(c.Key("classic-gitlog-slot")).FillWidth().MinWidth(0).MinHeight(0).
-							Height(liveH).Shrink(0).Clip()
-						if !chkSnap.Open {
-							slot.IgnoreInput(true)
-						}
-						if chkSnap.Opacity < 0.999 {
-							slot.Opacity(chkSnap.Opacity)
-						}
-						slot.Children(func() {
-							inner := ui.Box(c.Key("classic-gitlog-inner")).Absolute().Top(0).Left(0).Right(0).
-								Height(chkTargetH).MinWidth(0).Clip()
-							inner.Children(func() {
-								s.bottomDrawerAvailW = chkWrap.Bounds().W
-								s.bottom(c, p, t, false)
-								s.bottomDrawerAvailW = 0
-							})
-							if chkDocked {
-								s.atelierBottomResizeHandle(c, p, availH-chkTargetH, availH, minTopH, maxTopH, minTopPct, maxTopPct)
+					// Bottom Terminal / Verification Drawer (session-scoped, GPU-composited slide + draggable split when settled)
+					renderWork := func() {
+						chkWrap := ui.Column().Key("checks-panel-stage").Style(
+							style.Grow(1), style.Width(style.Fill), style.Height(style.Fill),
+							style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip),
+						)
+						chkResize := newHostResizeTracker(chkWrap)
+						chkOpen := ui.NewMemo(func() bool {
+							_, found := s.currentReactive()
+							return rx.showChecks.Get() && found
+						})
+						chkKbd := ui.NewSignal(false)
+						ui.Watch(chkOpen.Get, func(open, _ bool) {
+							chkKbd.Set(s.syncBottomDrawerOpenState(open))
+						})
+						availH := ui.NewMemo(func() float32 {
+							if sz := chkResize.Size.Get(); sz.Height > 200 {
+								return sz.Height
+							}
+							return max(winSize.Get().Height-56, 360)
+						})
+						chkTargetH := ui.NewMemo(func() float32 {
+							ah := availH.Get()
+							minTopH := float32(160)
+							maxTopH := max(minTopH, ah-180)
+							splitTopH := clampF32(rx.terminalSplit.Get()/100*ah, minTopH, maxTopH)
+							return clampF32(ah-splitTopH, 180, max(220, ah*0.65))
+						})
+						chkCtrl := newFrameAlignedDrawerReveal("classic-checks-drawer", func() drawerLayoutState {
+							return drawerLayoutState{
+								reveal: drawerRevealOpts{
+									Open:         chkOpen.Get(),
+									ByKeyboard:   chkKbd.Get(),
+									ReduceMotion: s.reduceMotion(),
+									StaticExempt: s.themeWaveActive(),
+									SlideY:       chkTargetH.Get(),
+								},
+								window:    winSize.Get(),
+								resizeSeq: chkResize.ResizeSeq.Get(),
+								resetSeq:  rx.panelResetRev.Get(),
 							}
 						})
-					}
-				})
-			}
+						chkDocked := ui.NewMemo(func() bool {
+							sn := chkCtrl.Snap()
+							return sn.SettledOpen || (chkOpen.Get() && sn.ReduceMotion)
+						})
+						ui.Watch(chkDocked.Get, func(docked, _ bool) {
+							s.syncBottomDrawerSettledState(docked)
+							if !docked {
+								s.syncBottomDrag(false)
+							}
+						})
+						ui.Watch(func() bool {
+							sn := chkCtrl.Snap()
+							return sn.InFlight && !sn.ReduceMotion
+						}, func(inFlight, _ bool) {
+							s.bottomDrawerInFlight = inFlight
+						})
+						ui.Watch(chkResize.Size.Get, func(sz, _ ui.Size) {
+							s.bottomDrawerAvailW = sz.Width
+						})
+						ui.OnCleanup(func() {
+							s.bottomDrawerInFlight = false
+							s.bottomDrawerAvailW = 0
+						})
 
-			// Right / Bottom Floating Subagent Side Panel (session-scoped, smooth non-reflow slide)
-			compactSub := winW < 1100
-			subOpen := s.subagentPanelOpen && found
-			if compactSub {
-				stage := ui.Column(c.Key("sub-panel-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0).Clip()
-				drawerH := clampF32(winH*0.48, 260, 440)
-				subResized := detectHostBoundsResized(stage, "classic-sub-bottom-stage")
-				subBotSnap := evalDrawerReveal(c, stage, "classic-sub-bottom-drawer", subOpen, false, reduceMotion, resetPanels, s.themeWave.active || subResized, 0, drawerH)
-				subBotDocked := subBotSnap.SettledOpen || (subOpen && subBotSnap.ReduceMotion)
-				stage.Children(func() {
-					ui.Column(c.Key("work-main-col")).Grow(1).FillWidth().MinWidth(0).MinHeight(0).Children(renderWork)
-					if subBotDocked && found {
-						slot := ui.Box(c.Key("sub-panel-slot")).FillWidth().Height(drawerH).Clip().Shrink(0).
-							Background(p.PanelOpaque)
-						if subBotSnap.Opacity < 0.999 {
-							slot.Opacity(subBotSnap.Opacity)
-						}
-						slot.Children(func() {
-							s.subagentPanel(c, p, t, s.sessions[t.ID], true)
-						})
-					} else if subBotSnap.Mounted && found {
-						sheet := ui.Box(c.Key("sub-panel-sheet")).Absolute().Bottom(0).Left(0).Right(0).
-							Height(drawerH).Clip().Background(p.PanelOpaque).ZIndex(2).
-							Shadow(0, -8, 20, 0, ui.RGBA(0, 0, 0, 0.14*subBotSnap.Progress))
-						if !subBotSnap.Open {
-							sheet.IgnoreInput(true)
-						}
-						if subBotSnap.TranslateY != 0 {
-							sheet.Translate(0, subBotSnap.TranslateY)
-						}
-						if subBotSnap.Opacity < 0.999 {
-							sheet.Opacity(subBotSnap.Opacity)
-						}
-						sheet.Children(func() {
-							s.subagentPanel(c, p, t, s.sessions[t.ID], true)
-						})
-					}
-				})
-			} else {
-				stage := ui.Row(c.Key("sub-panel-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
-				subProg := panelRevealProgress(stage, "sub-panel-open", subOpen, reduceMotion, resetPanels)
-				stage.Children(func() {
-					ui.Column(c.Key("work-main-col")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(renderWork)
-					if subProg > 0.005 && found {
-						const panelW = float32(438)
-						ui.Box(c.Key("sub-panel-slot")).Width(panelW * subProg).FillHeight().MinHeight(0).Clip().Shrink(0).Children(func() {
-							ui.Box(c).Width(panelW).FillHeight().MinHeight(0).
-								Opacity(clampF32(subProg*1.15, 0, 1)).
-								Translate((1-subProg)*26, 0).Children(func() {
-								s.subagentPanel(c, p, t, s.sessions[t.ID], false)
+						chkWrap.Children(func() {
+							ui.Column().Key("classic-conv-slot").Style(
+								style.Grow(1), style.Width(style.Fill), style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip),
+							).Children(topWorkArea)
+							ui.Show(func() bool {
+								_, found := s.currentReactive()
+								return chkCtrl.Snap().Mounted && found
+							}, func() {
+								slot := ui.Box().Key("classic-gitlog-slot").Style(
+									style.Width(style.Fill),
+									style.MinWidth(0),
+									style.MinHeight(0),
+									style.NoShrink(true),
+									style.Overflow(style.Clip),
+									style.Height(func() float32 {
+										sn := chkCtrl.Snap()
+										h := chkTargetH.Get()
+										if !sn.ReduceMotion && !chkDocked.Get() {
+											h *= sn.Progress
+										}
+										if h < 0 {
+											return 0
+										}
+										return h
+									}),
+									ui.LiveOpacity(func() float32 {
+										return chkCtrl.Snap().Opacity
+									}),
+								).IgnoreInput(func() bool {
+									return !chkCtrl.Snap().Open
+								})
+								slot.Children(func() {
+									inner := ui.Box().Key("classic-gitlog-inner").Style(
+										style.Position(style.Absolute),
+										style.Top(0), style.Left(0), style.Right(0),
+										style.Height(chkTargetH.Get),
+										style.MinWidth(0),
+										style.Overflow(style.Clip),
+									)
+									inner.Children(func() {
+										s.bottom(false)
+									})
+									ui.Show(chkDocked.Get, func() {
+										s.atelierBottomResizeHandle(
+											func() float32 { return availH.Get() - chkTargetH.Get() },
+											availH.Get,
+											func() float32 { return 160 },
+											func() float32 { return max(float32(160), availH.Get()-180) },
+											func() float32 {
+												minPct, _ := atelierTerminalSplitBounds(availH.Get())
+												return minPct
+											},
+											func() float32 {
+												_, maxPct := atelierTerminalSplitBounds(availH.Get())
+												return maxPct
+											},
+										)
+									})
+								})
 							})
 						})
 					}
+
+					// Right / Bottom Floating Subagent Side Panel (session-scoped, smooth non-reflow slide)
+					compactSub := ui.NewMemo(func() bool {
+						return winSize.Get().Width < 1100
+					})
+					subOpen := ui.NewMemo(func() bool {
+						_, found := s.currentReactive()
+						return rx.subagentPanelOpen.Get() && found
+					})
+
+					stage := ui.Column().Key("sub-panel-stage").Style(
+						style.Grow(1), style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0),
+						style.Dynamic(func() style.Attr {
+							if compactSub.Get() {
+								return style.Of(style.Direction(style.Vertical), style.Overflow(style.Clip))
+							}
+							return style.Direction(style.Horizontal)
+						}),
+					)
+					stage.Children(func() {
+						// Keep the conversation and Git log mounted at the subagent docking breakpoint.
+						ui.Column().Key("work-main-col").Style(
+							style.Grow(1), style.MinWidth(0), style.MinHeight(0),
+							style.Dynamic(func() style.Attr {
+								if compactSub.Get() {
+									return style.Width(style.Fill)
+								}
+								return style.Height(style.Fill)
+							}),
+						).Children(renderWork)
+						ui.Show(compactSub.Get, func() {
+							drawerH := ui.NewMemo(func() float32 {
+								return clampF32(winSize.Get().Height*0.48, 260, 440)
+							})
+							subResize := newHostResizeTracker(stage)
+							var seenSubResize, seenSubReset uint64
+							subBotCtrl := newDrawerReveal("classic-sub-bottom-drawer", func() drawerRevealOpts {
+								rSeq := subResize.ResizeSeq.Get()
+								resized := rSeq != seenSubResize
+								seenSubResize = rSeq
+								pSeq := rx.panelResetRev.Get()
+								resetNow := pSeq != seenSubReset
+								seenSubReset = pSeq
+								return drawerRevealOpts{
+									Open:         subOpen.Get(),
+									ByKeyboard:   false,
+									ReduceMotion: s.reduceMotion(),
+									ResetNow:     resetNow,
+									StaticExempt: s.themeWaveActive() || resized,
+									SlideX:       0,
+									SlideY:       drawerH.Get(),
+								}
+							})
+							subBotMode := ui.NewMemo(func() int {
+								_, found := s.currentReactive()
+								if !found {
+									return 0
+								}
+								sn := subBotCtrl.Snap()
+								if sn.SettledOpen || (subOpen.Get() && sn.ReduceMotion) {
+									return 2
+								}
+								if sn.Mounted {
+									return 1
+								}
+								return 0
+							})
+							ui.DynamicOn(subBotMode.Get, func(mode int) {
+								switch mode {
+								case 2:
+									slot := ui.Box().Key("sub-panel-slot").Style(
+										style.Width(style.Fill),
+										style.Height(drawerH.Get),
+										style.Overflow(style.Clip),
+										style.NoShrink(true),
+										style.Background(func() style.Color { return s.pal().PanelOpaque }),
+										ui.LiveOpacity(func() float32 { return subBotCtrl.Snap().Opacity }),
+									)
+									slot.Children(func() {
+										s.subagentPanel(true)
+									})
+								case 1:
+									sheet := ui.Box().Key("sub-panel-sheet").Style(
+										style.Position(style.Absolute),
+										style.Bottom(0), style.Left(0), style.Right(0),
+										style.Height(drawerH.Get),
+										style.Overflow(style.Clip),
+										style.Background(func() style.Color { return s.pal().PanelOpaque }),
+										style.ZIndex(2),
+										style.Shadow(func() style.BoxShadow {
+											return style.BoxShadow{
+												X: 0, Y: -8, Blur: 20, Spread: 0,
+												Color: style.RGBA(0, 0, 0, 0.14*subBotCtrl.Snap().Progress),
+											}
+										}),
+										ui.LivePose(func() style.Transform {
+											return style.Transform{Y: subBotCtrl.Snap().TranslateY}
+										}),
+										ui.LiveOpacity(func() float32 {
+											return subBotCtrl.Snap().Opacity
+										}),
+									).IgnoreInput(func() bool {
+										return !subBotCtrl.Snap().Open
+									})
+									sheet.Children(func() {
+										s.subagentPanel(true)
+									})
+								}
+							})
+						}, func() {
+							subProg := panelRevealAnim(subOpen.Get, s.reduceMotion, rx.panelResetRev.Get)
+							ui.Show(func() bool {
+								_, found := s.currentReactive()
+								return subProg.Get() > 0.005 && found
+							}, func() {
+								const panelW = float32(438)
+								ui.Box().Key("sub-panel-slot").Style(
+									style.Width(func() float32 { return panelW * clampF32(subProg.Get(), 0, 1) }),
+									style.Height(style.Fill), style.MinHeight(0),
+									style.Overflow(style.Clip), style.NoShrink(true),
+								).Children(func() {
+									ui.Box().Style(
+										style.Width(panelW),
+										style.Height(style.Fill),
+										style.MinHeight(0),
+										ui.LiveOpacity(func() float32 { return clampF32(subProg.Get()*1.15, 0, 1) }),
+										ui.LivePose(func() style.Transform {
+											return style.Transform{X: (1 - clampF32(subProg.Get(), 0, 1)) * 26}
+										}),
+									).Children(func() {
+										s.subagentPanel(false)
+									})
+								})
+							})
+						})
+					})
 				})
-			}
+			})
 		})
 	})
 }
@@ -479,252 +1100,503 @@ func (s *desktop) mainArea(c *ui.Context, p palette, t domain.Thread, found, wit
 // noticeBar is kept as a zero-height legacy drain hook: all notices and
 // connection alerts now render exclusively via the unified top drop-down
 // toast overlay in renderTopToast so layout never shifts.
-func (s *desktop) noticeBar(_ *ui.Context, _ palette) {
+func (s *desktop) noticeBar() {
 	s.drainLegacyNotice()
 }
 
-func (s *desktop) header(c *ui.Context, p palette, t domain.Thread, found, fullWidth bool) {
-	bar := c.TitleBar()
-	headerH := max(bar.Height, 48)
-	leftPad := float32(18)
-	if fullWidth && bar.Left > 0 {
-		leftPad = max(leftPad, bar.Left+12)
-	}
-	showWinControls := s.useCustomWindowsCaption(c)
-	rightPad := float32(14)
-	if showWinControls {
-		rightPad = 8
-	} else if bar.Right > 0 {
-		rightPad = max(rightPad, bar.Right+10)
-	}
-	width, _ := c.Size()
-	narrow := width < atelierCompactShellThreshold
+func (s *desktop) header(fullWidth bool) {
+	c := ui.Current()
+	rx := s.rxInit()
+	titleBar := c.TitleBar()
+	winSize := c.Size()
+	showWinControls := s.useCustomWindowsCaption()
+	narrow := ui.NewMemo(func() bool {
+		return winSize.Get().Width < atelierCompactShellThreshold
+	})
 
-	topPad := float32(0)
-	if p.Spring {
-		topPad = 3
-		headerH = max(headerH, 50)
-	}
-	ui.Row(c).Height(headerH).Padding(topPad, rightPad, 0, leftPad).Gap(8).AlignItems(ui.Center).Shrink(0).
-		Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.ToolbarBorder).DragWindow().Children(func() {
-		if fullWidth && s.prefs.SidebarHidden {
-			sidebarIconBtn(c, p, "expand-sidebar", s.tr("Show sidebar"), "mod+b", kubai.PanelLeft(), false, false).
-				OnClick(func() { s.prefs.SidebarHidden = false })
-		}
-		if s.composingNew {
-			proj := s.projectFor(s.project)
-			if proj.Name != "" {
-				projectBadge(c, proj, p.Dark, 21)
-				ui.Text(c, proj.Name).FontSize(13).FontWeight(540).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(160)
-				ui.Icon(c, kubai.ChevronRight()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
+	ui.Row().Style(
+		style.Gap(8),
+		style.Align(style.Center),
+		style.NoShrink(true),
+		style.BorderWidth(0, 0, 1, 0),
+		style.Dynamic(func() style.Attr {
+			p := s.pal()
+			bar := titleBar.Get()
+			headerH := max(bar.Height, 48)
+			topPad := float32(0)
+			if p.Spring {
+				topPad = 3
+				headerH = max(headerH, 50)
 			}
-			ui.Text(c, s.tr("New session")).FontSize(13.5).FontWeight(620).TextColor(p.Text).SingleLine()
-		} else if found {
-			proj := s.projectFor(t.ProjectID)
-			projectBadge(c, proj, p.Dark, 21)
-			ui.Text(c, proj.Name).FontSize(13).FontWeight(540).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(150)
-			ui.Icon(c, kubai.ChevronRight()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
-			ui.Text(c, t.Title).FontSize(13.5).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
+			leftPad := float32(18)
+			if fullWidth && bar.Left > 0 {
+				leftPad = max(leftPad, bar.Left+12)
+			}
+			rightPad := float32(14)
+			if showWinControls {
+				rightPad = 8
+			} else if bar.Right > 0 {
+				rightPad = max(rightPad, bar.Right+10)
+			}
+			return style.Of(
+				style.Height(headerH),
+				style.Padding(topPad, rightPad, 0, leftPad),
+				style.Background(p.Toolbar),
+				style.BorderColor(p.ToolbarBorder),
+			)
+		}),
+	).DragWindow().Children(func() {
+		ui.Show(func() bool { return fullWidth && rx.sidebarHidden.Get() }, func() {
+			sidebarIconBtn(s.pal, "expand-sidebar", s.trSig("Show sidebar"), "mod+b", kubai.PanelLeft(), false, false).
+				OnClick(func() { s.setSidebarHidden(false) })
+		})
 
-			if width >= 1040 {
-				ctxLabel := displayThreadBranch(t, proj)
-				ctxIcon := kubai.GitBranch()
-				if ctxLabel == "" {
-					ctxLabel = s.tr("Local folder")
-					ctxIcon = kubai.Folder()
+		ui.Show(rx.composingNew.Get, func() {
+			ui.DynamicOn(func() string {
+				proj := s.projectForReactive(rx.project.Get())
+				return proj.ID + "|" + proj.Name
+			}, func(_ string) {
+				proj := s.projectFor(rx.project.Peek())
+				if proj.Name == "" {
+					return
 				}
-				ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-					Background(p.Surface).Border(1, p.BorderSubtle).Margin(0, 0, 0, 2).Children(func() {
-					ui.Icon(c, ctxIcon).FontSize(10.5).TextColor(p.IconMuted).Shrink(0)
-					ui.Text(c, ctxLabel).FontSize(11).FontWeight(500).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(120)
-				})
-			}
-
-			if t.TaskID != "" {
-				display.Tag(c, s.tr("Worker"), display.TagProps{
-					Color: display.TagInfo,
-					Size:  ltheme.Small,
-					Round: true,
-				})
-			}
-		} else {
-			ui.Text(c, s.tr("Local workbench")).FontSize(13.5).FontWeight(620).TextColor(p.Text)
-		}
-
-		ui.Spacer(c)
-
-		if found && !s.composingNew {
-			if state := s.threadState(t.ID); state == domain.NeedsReconcile {
-				statusPill(c, s.state(state), p.Warning, p.WarningSurface, false)
-			}
-		}
-
-		if !narrow {
-			s.headerCLIGUISwitch(c, p)
-		}
-		if !narrow && width >= 980 {
-			s.headerQuotaPill(c, p)
-		}
-		if !narrow {
-			_, wsFound := s.workspaceTarget(t, found)
-			showBottomToggle := found && !s.composingNew && s.workbench.mode == workbenchSessions
-			showRightToggle := wsFound
-			const dockSlotW float32 = 56
-			dockSlot := ui.Row(c.Key("hdr-dock-toggles-wrap")).
-				Width(dockSlotW).Height(28).Gap(4).AlignItems(ui.Center).Justify(ui.End).Shrink(0)
-			if showBottomToggle || showRightToggle {
-				headerToggle := func(key, title, hk string, icon *ui.SVG, active bool, onClick func(ui.Element)) ui.Element {
-					btn := ui.ButtonBase(c.Key(key)).Label(title).Size(26, 26).Radius(7).Center().Shrink(0).
-						Cursor(ui.CursorPointer).Transition(p.Transition)
-					icCol := p.TextMuted
-					if active || btn.Hovered() {
-						btn.Background(p.SurfaceHover)
-						icCol = p.Text
-					}
-					btn.Children(func() {
-						ui.Icon(c, icon).FontSize(15).TextColor(icCol)
-					}).OnClick(func() { onClick(btn) })
-					if !btn.Focused() {
-						overlay.Tooltip(c, btn, title, overlay.TooltipProps{Hotkey: hk})
-					}
-					return btn
-				}
-				dockSlot.Children(func() {
-					if showBottomToggle {
-						checksBtn := headerToggle("show-checks", s.tr("Toggle Git log"), "mod+j", kubai.PanelBottom(), s.prefs.ShowChecks, func(btn ui.Element) {
-							s.markBottomDrawerTriggered(btn.FocusVisible(), true)
-							s.toggleBottomDrawer(t)
-						})
-						s.consumeBottomDrawerRestoreTrigger(checksBtn)
-					}
-					if showRightToggle {
-						headerToggle("toggle-workspace", s.tr("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), s.prefs.ShowWorkspace, func(_ ui.Element) {
-							s.toggleWorkspacePanel()
-						})
-					}
-				})
-			}
-		}
-		if narrow && s.narrowPage != 0 {
-			var hdrSettingsBtn ui.Element
-			hdrSettingsBtn = sidebarIconBtn(c, p, "settings-button", s.tr("Settings"), "mod+,", kubai.Settings(), false, false)
-			hdrSettingsBtn.OnClick(func() {
-				armModalTriggerFocus(hdrSettingsBtn, "settings-modal", hdrSettingsBtn.FocusVisible())
-				s.openSettings(-1, "")
+				projectBadge(proj, func() bool { return s.pal().Dark }, 21)
+				ui.Text(proj.Name).Style(
+					style.FontSize(13), style.FontWeight(540),
+					style.TextColor(func() style.Color { return s.pal().TextMuted }),
+					style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(160),
+				)
+				ui.Icon(kubai.ChevronRight()).Style(
+					style.FontSize(12.5),
+					style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+					style.NoShrink(true),
+				)
 			})
-			syncModalTriggerFocus(hdrSettingsBtn, "settings-modal", s.settings, s.paletteOpen || s.picker.open || s.needsConfirm)
-		}
+			ui.Text(s.trSig("New session")).Style(
+				style.FontSize(13.5), style.FontWeight(620),
+				style.TextColor(func() style.Color { return s.pal().Text }),
+				style.SingleLine(true),
+			)
+		}, func() {
+			ui.Show(func() bool {
+				_, found := s.currentReactive()
+				return found
+			}, func() {
+				ui.DynamicOn(func() string {
+					t, ok := s.currentReactive()
+					if !ok {
+						return ""
+					}
+					proj := s.projectForReactive(t.ProjectID)
+					return proj.ID + "|" + proj.Name
+				}, func(_ string) {
+					t, ok := s.current()
+					if !ok {
+						return
+					}
+					proj := s.projectFor(t.ProjectID)
+					projectBadge(proj, func() bool { return s.pal().Dark }, 21)
+				})
+				ui.Text(func() string {
+					t, ok := s.currentReactive()
+					if !ok {
+						return ""
+					}
+					return s.projectForReactive(t.ProjectID).Name
+				}).Style(
+					style.FontSize(13), style.FontWeight(540),
+					style.TextColor(func() style.Color { return s.pal().TextMuted }),
+					style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(150),
+				)
+				ui.Icon(kubai.ChevronRight()).Style(
+					style.FontSize(12.5),
+					style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+					style.NoShrink(true),
+				)
+				ui.Text(func() string {
+					t, ok := s.currentReactive()
+					if !ok {
+						return ""
+					}
+					return t.Title
+				}).Style(
+					style.FontSize(13.5), style.FontWeight(620),
+					style.TextColor(func() style.Color { return s.pal().Text }),
+					style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0),
+				)
+
+				ui.Show(func() bool { return winSize.Get().Width >= 1040 }, func() {
+					ui.Row().Style(
+						style.Height(22), style.Padding(0, 7), style.Gap(4), style.Radius(6),
+						style.Align(style.Center), style.NoShrink(true),
+						style.Background(func() style.Color { return s.pal().Surface }),
+						style.BorderWidth(1),
+						style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+						style.Margin(0, 0, 0, 2),
+					).Children(func() {
+						ui.Icon(func() *ui.SVG {
+							t, ok := s.currentReactive()
+							if !ok {
+								return kubai.Folder()
+							}
+							if displayThreadBranch(t, s.projectForReactive(t.ProjectID)) == "" {
+								return kubai.Folder()
+							}
+							return kubai.GitBranch()
+						}).Style(
+							style.FontSize(10.5),
+							style.TextColor(func() style.Color { return s.pal().IconMuted }),
+							style.NoShrink(true),
+						)
+						ui.Text(func() string {
+							_ = rx.language.Get()
+							t, ok := s.currentReactive()
+							if !ok {
+								return s.tr("Local folder")
+							}
+							if lbl := displayThreadBranch(t, s.projectForReactive(t.ProjectID)); lbl != "" {
+								return lbl
+							}
+							return s.tr("Local folder")
+						}).Style(
+							style.FontSize(11), style.FontWeight(500),
+							style.TextColor(func() style.Color { return s.pal().TextMuted }),
+							style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(120),
+						)
+					})
+				})
+
+				ui.Show(func() bool {
+					t, ok := s.currentReactive()
+					return ok && t.TaskID != ""
+				}, func() {
+					ui.DynamicOn(rx.language.Get, func(_ string) {
+						display.Tag(s.tr("Worker"), display.TagProps{
+							Color: display.TagInfo,
+							Size:  ltheme.Small,
+							Round: true,
+						})
+					})
+				})
+			}, func() {
+				ui.Text(s.trSig("Local workbench")).Style(
+					style.FontSize(13.5), style.FontWeight(620),
+					style.TextColor(func() style.Color { return s.pal().Text }),
+				)
+			})
+		})
+
+		ui.Spacer()
+
+		ui.Show(func() bool {
+			t, found := s.currentReactive()
+			return found && !rx.composingNew.Get() && s.threadStateReactive(t.ID) == domain.NeedsReconcile
+		}, func() {
+			statusPill(
+				func() string {
+					_ = rx.language.Get()
+					return s.state(domain.NeedsReconcile)
+				},
+				func() style.Color { return s.pal().Warning },
+				func() style.Color { return s.pal().WarningSurface },
+				false,
+			)
+		})
+
+		ui.Show(func() bool { return !narrow.Get() }, func() {
+			s.headerCLIGUISwitch()
+		})
+		ui.Show(func() bool { return !narrow.Get() && winSize.Get().Width >= 980 }, func() {
+			s.headerQuotaPill()
+		})
+
+		ui.Show(func() bool { return !narrow.Get() }, func() {
+			showBottomToggle := ui.NewMemo(func() bool {
+				_, found := s.currentReactive()
+				return found && !rx.composingNew.Get() && rx.workbenchMode.Get() == workbenchSessions
+			})
+			showRightToggle := ui.NewMemo(func() bool {
+				_, wsFound := s.workspaceTargetReactive()
+				return wsFound
+			})
+			const dockSlotW float32 = 56
+			dockSlot := ui.Row().Key("hdr-dock-toggles-wrap").Style(
+				style.Width(dockSlotW), style.Height(28), style.Gap(4),
+				style.Align(style.Center), style.Justify(style.End), style.NoShrink(true),
+			)
+			headerToggle := func(key string, title func() string, hk string, icon *ui.SVG, active func() bool, onClick func(ui.Element)) ui.Element {
+				btn := ui.ButtonBase().Key(key).Label(title).Style(
+					style.Width(26), style.Height(26),
+					style.Radius(7), style.Align(style.Center), style.Justify(style.Center),
+					style.NoShrink(true), style.Cursor(style.CursorPointer),
+					style.Dynamic(func() style.Attr {
+						p := s.pal()
+						if active() {
+							return style.Of(
+								style.Background(p.SurfaceHover),
+								style.TextColor(p.Text),
+								p.TransitionAttr,
+							)
+						}
+						return style.Of(
+							style.Background(style.Transparent),
+							style.TextColor(p.TextMuted),
+							style.Hover(style.Background(p.SurfaceHover), style.TextColor(p.Text)),
+							p.TransitionAttr,
+						)
+					}),
+				)
+				btn.Children(func() {
+					ui.Icon(icon).Style(style.FontSize(15))
+				}).OnClick(func() { onClick(btn) })
+				overlay.Tooltip(btn, title, overlay.TooltipProps{Hotkey: hk})
+				return btn
+			}
+			dockSlot.Children(func() {
+				ui.Show(showBottomToggle.Get, func() {
+					checksBtn := headerToggle("show-checks", s.trSig("Toggle Git log"), "mod+j", kubai.PanelBottom(), rx.showChecks.Get, func(btn ui.Element) {
+						s.markBottomDrawerTriggered(btn.FocusVisible(), true)
+						if t, ok := s.current(); ok {
+							s.toggleBottomDrawer(t)
+							s.setShowChecks(s.prefs.ShowChecks)
+						}
+					})
+					ui.Watch(rx.showChecks.Get, func(open, _ bool) {
+						if !open {
+							s.consumeBottomDrawerRestoreTrigger(checksBtn)
+						}
+					})
+				})
+				ui.Show(showRightToggle.Get, func() {
+					headerToggle("toggle-workspace", s.trSig("Toggle workspace panel"), "mod+\\", kubai.PanelRight(), rx.showWorkspace.Get, func(_ ui.Element) {
+						s.toggleWorkspacePanel()
+						s.syncAfterToggleWorkspace()
+					})
+				})
+			})
+		})
+
+		ui.Show(func() bool { return narrow.Get() && rx.narrowPage.Get() != 0 }, func() {
+			hdrSettingsBtn := sidebarIconBtn(s.pal, "settings-button", s.trSig("Settings"), "mod+,", kubai.Settings(), false, false)
+			focusH := syncModalTriggerFocus(hdrSettingsBtn, rx.settings.Get, func() bool {
+				return rx.paletteOpen.Peek() || rx.pickerOpen.Peek() || rx.needsConfirm.Peek()
+			})
+			hdrSettingsBtn.OnClick(func() {
+				focusH.Arm(hdrSettingsBtn.FocusVisible())
+				s.openSettings(-1, "")
+				s.syncAfterOpenSettings()
+			})
+		})
+
 		if showWinControls {
-			s.renderWindowsCaptionControls(c, p, "hdr-win-ctrl", !s.hasModalCoveringTopbar())
+			s.renderWindowsCaptionControls("hdr-win-ctrl", func() bool {
+				return !s.hasModalCoveringTopbar()
+			})
 		}
 	})
 }
 
-func (s *desktop) compactLayout(c *ui.Context, p palette, t domain.Thread, found, resetPanels bool) {
-	ui.Row(c).Padding(8, 14).Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-		glassTabs(c, p, "compact-tabs", &s.narrowPage, []glassChoice{
-			{label: s.tr("Projects"), icon: kubai.Folder()},
-			{label: s.tr("Conversation"), icon: kubai.Sparkles()},
-			{label: s.tr("Workspace"), icon: kubai.PanelRight()},
+func (s *desktop) compactLayout() {
+	rx := s.rxInit()
+	ui.Row().Style(
+		style.Padding(8, 14),
+		style.Background(func() style.Color { return s.pal().Toolbar }),
+		style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+		style.BorderWidth(0, 0, 1, 0),
+	).Children(func() {
+		ui.DynamicOn(rx.language.Get, func(_ string) {
+			glassTabs(s.pal, "compact-tabs", rx.narrowPage, []glassChoice{
+				{label: s.tr("Projects"), icon: kubai.Folder()},
+				{label: s.tr("Conversation"), icon: kubai.Sparkles()},
+				{label: s.tr("Workspace"), icon: kubai.PanelRight()},
+			})
 		})
 	})
-	pageKey := fmt.Sprintf("compact-page-%d", s.narrowPage)
-	if s.narrowPage == 1 && s.composingNew {
-		pageKey = "compact-page-new-session"
-	}
-	host := ui.Column(c.Key("compact-page-host")).Grow(1).Fill().MinWidth(0).MinHeight(0).Clip()
-	prog, dir := s.localRevealAnim(c, host, "compact-page-motion", pageKey, s.narrowPage, sidePanelOpenDur, s.reduceMotion(c))
+
+	pageKey := ui.NewMemo(func() string {
+		np := rx.narrowPage.Get()
+		if np == 1 && rx.composingNew.Get() {
+			return "compact-page-new-session"
+		}
+		return fmt.Sprintf("compact-page-%d", np)
+	})
+	host := ui.Column().Key("compact-page-host").Style(
+		style.Grow(1), style.Width(style.Fill), style.Height(style.Fill),
+		style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip),
+	)
 	host.Children(func() {
-		page := ui.Column(c.Key(pageKey)).Fill().MinWidth(0).MinHeight(0)
-		applyDirectionalReveal(page, prog, dir, true, 18, 0)
-		page.Children(func() { s.renderCompactPage(c, p, t, found, resetPanels) })
+		page := ui.Column().Key("compact-page-stage").Style(
+			style.Width(style.Fill), style.Height(style.Fill),
+			style.MinWidth(0), style.MinHeight(0),
+		)
+		s.applyTabContentReveal(page, "compact-page-motion", pageKey.Get, rx.narrowPage.Get, sidePanelOpenDur, 18, true, s.reduceMotion)
+		page.Children(func() {
+			s.renderCompactPage()
+		})
 	})
 }
 
-func (s *desktop) renderCompactPage(c *ui.Context, p palette, t domain.Thread, found, resetPanels bool) {
-	reduceMotion := s.reduceMotion(c)
-	switch s.narrowPage {
-	case 0:
-		s.sidebar(c, p, true)
-	case 1:
-		if s.composingNew {
-			s.newSessionCanvas(c, p)
-			return
-		}
-		width, height := c.Size()
-		chrome := resolveAtelierChrome(p)
-		bypassGlass := s.workbench.stageAnim.active
-		subOpen := s.subagentPanelOpen && found
-		if width < minConversationPaneWidth+minSubagentPaneWidth {
-			stage := ui.Column(c.Key("compact-sub-stage")).Grow(1).FillWidth().MinHeight(0).Clip()
-			drawerH := clampF32(height*0.48, 260, 440)
-			subResized := detectHostBoundsResized(stage, "compact-sub-stage")
-			subBotSnap := evalDrawerReveal(c, stage, "compact-sub-bottom-drawer", subOpen, false, reduceMotion, resetPanels, s.themeWave.active || subResized, 0, drawerH)
-			subBotDocked := subBotSnap.SettledOpen || (subOpen && subBotSnap.ReduceMotion)
-			stage.Children(func() {
-				ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-					s.conversation(c, p, t, found)
+func (s *desktop) renderCompactPage() {
+	c := ui.Current()
+	rx := s.rxInit()
+	ui.DynamicOn(rx.narrowPage.Get, func(np int) {
+		switch np {
+		case 0:
+			s.sidebar(true)
+		case 1:
+			ui.Show(rx.composingNew.Get, s.newSessionCanvas, func() {
+				subOpen := ui.NewMemo(func() bool {
+					_, found := s.currentReactive()
+					return rx.subagentPanelOpen.Get() && found
 				})
-				if subBotDocked && found {
-					slot := ui.Box(c.Key("compact-sub-slot")).FillWidth().Height(drawerH).Clip().Shrink(0).
-						Background(p.PanelOpaque).
-						BorderWidth(1, 0, 0, 0).BorderColor(liquidGlassBorder(p))
-					if subBotSnap.Opacity < 0.999 {
-						slot.Opacity(subBotSnap.Opacity)
-					}
-					slot.Children(func() {
-						s.subagentPanel(c, p, t, s.sessions[t.ID], true)
-					})
-				} else if subBotSnap.Mounted && found {
-					sheet := ui.Box(c.Key("compact-sub-sheet")).Absolute().Bottom(0).Left(0).Right(0).
-						Height(drawerH).Clip().Background(p.PanelOpaque).ZIndex(2).
-						BorderWidth(1, 0, 0, 0).BorderColor(liquidGlassBorder(p)).
-						Shadow(0, -8, 20, 0, ui.RGBA(0, 0, 0, 0.14*subBotSnap.Progress))
-					if !subBotSnap.Open {
-						sheet.IgnoreInput(true)
-					}
-					if subBotSnap.TranslateY != 0 {
-						sheet.Translate(0, subBotSnap.TranslateY)
-					}
-					if subBotSnap.Opacity < 0.999 {
-						sheet.Opacity(subBotSnap.Opacity)
-					}
-					sheet.Children(func() {
-						s.subagentPanel(c, p, t, s.sessions[t.ID], true)
-					})
-				}
-			})
-		} else {
-			stage := ui.Row(c.Key("compact-sub-stage")).Grow(1).Fill().MinWidth(0).MinHeight(0)
-			subProg := panelRevealProgress(stage, "compact-sub-open", subOpen, reduceMotion, resetPanels)
-			stage.Children(func() {
-				ui.Column(c).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(func() {
-					s.conversation(c, p, t, found)
+				narrowSub := ui.NewMemo(func() bool {
+					return c.Size().Get().Width < minConversationPaneWidth+minSubagentPaneWidth
 				})
-				if subProg > 0.005 && found {
-					const panelW = float32(438)
-					ui.Box(c.Key("compact-sub-slot")).Width(panelW * subProg).FillHeight().MinHeight(0).Clip().Shrink(0).
-						Material(wallpaperRightIslandMaterial(p, chrome.RightIslandBg, 0.56, 0.52, 18, bypassGlass)).
-						BorderWidth(0, 0, 0, 1).BorderColor(liquidGlassBorder(p)).Children(func() {
-						ui.Box(c).Width(panelW).FillHeight().MinHeight(0).
-							Opacity(clampF32(subProg*1.15, 0, 1)).
-							Translate((1-subProg)*26, 0).Children(func() {
-							s.subagentPanel(c, p, t, s.sessions[t.ID], false)
+				ui.Show(narrowSub.Get, func() {
+					stage := ui.Column().Key("compact-sub-stage").Style(
+						style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Overflow(style.Clip),
+					)
+					drawerH := ui.NewMemo(func() float32 {
+						return clampF32(c.Size().Get().Height*0.48, 260, 440)
+					})
+					subResize := newHostResizeTracker(stage)
+					var seenSubResize, seenSubReset uint64
+					subBotCtrl := newDrawerReveal("compact-sub-bottom-drawer", func() drawerRevealOpts {
+						rSeq := subResize.ResizeSeq.Get()
+						resized := rSeq != seenSubResize
+						seenSubResize = rSeq
+						pSeq := rx.panelResetRev.Get()
+						resetNow := pSeq != seenSubReset
+						seenSubReset = pSeq
+						return drawerRevealOpts{
+							Open:         subOpen.Get(),
+							ByKeyboard:   false,
+							ReduceMotion: s.reduceMotion(),
+							ResetNow:     resetNow,
+							StaticExempt: s.themeWaveActive() || resized,
+							SlideX:       0,
+							SlideY:       drawerH.Get(),
+						}
+					})
+					subBotMode := ui.NewMemo(func() int {
+						_, found := s.currentReactive()
+						if !found {
+							return 0
+						}
+						sn := subBotCtrl.Snap()
+						if sn.SettledOpen || (subOpen.Get() && sn.ReduceMotion) {
+							return 2
+						}
+						if sn.Mounted {
+							return 1
+						}
+						return 0
+					})
+					stage.Children(func() {
+						ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0)).Children(s.conversation)
+						ui.DynamicOn(subBotMode.Get, func(mode int) {
+							switch mode {
+							case 2:
+								slot := ui.Box().Key("compact-sub-slot").Style(
+									style.Width(style.Fill),
+									style.Height(drawerH.Get),
+									style.Overflow(style.Clip),
+									style.NoShrink(true),
+									style.Background(func() style.Color { return s.pal().PanelOpaque }),
+									style.BorderColor(func() style.Color { return liquidGlassBorder(s.pal()) }),
+									style.BorderWidth(1, 0, 0, 0),
+									ui.LiveOpacity(func() float32 { return subBotCtrl.Snap().Opacity }),
+								)
+								slot.Children(func() {
+									s.subagentPanel(true)
+								})
+							case 1:
+								sheet := ui.Box().Key("compact-sub-sheet").Style(
+									style.Position(style.Absolute),
+									style.Bottom(0), style.Left(0), style.Right(0),
+									style.Height(drawerH.Get),
+									style.Overflow(style.Clip),
+									style.Background(func() style.Color { return s.pal().PanelOpaque }),
+									style.ZIndex(2),
+									style.BorderColor(func() style.Color { return liquidGlassBorder(s.pal()) }),
+									style.BorderWidth(1, 0, 0, 0),
+									style.Shadow(func() style.BoxShadow {
+										return style.BoxShadow{
+											X: 0, Y: -8, Blur: 20, Spread: 0,
+											Color: style.RGBA(0, 0, 0, 0.14*subBotCtrl.Snap().Progress),
+										}
+									}),
+									ui.LivePose(func() style.Transform {
+										return style.Transform{Y: subBotCtrl.Snap().TranslateY}
+									}),
+									ui.LiveOpacity(func() float32 {
+										return subBotCtrl.Snap().Opacity
+									}),
+								).IgnoreInput(func() bool {
+									return !subBotCtrl.Snap().Open
+								})
+								sheet.Children(func() {
+									s.subagentPanel(true)
+								})
+							}
 						})
 					})
-				}
+				}, func() {
+					stage := ui.Row().Key("compact-sub-stage").Style(
+						style.Grow(1), style.Width(style.Fill), style.Height(style.Fill),
+						style.MinWidth(0), style.MinHeight(0),
+					)
+					subProg := panelRevealAnim(subOpen.Get, s.reduceMotion, rx.panelResetRev.Get)
+					stage.Children(func() {
+						ui.Column().Style(
+							style.Grow(1), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0),
+						).Children(s.conversation)
+						ui.Show(func() bool {
+							_, found := s.currentReactive()
+							return subProg.Get() > 0.005 && found
+						}, func() {
+							const panelW = float32(438)
+							ui.Box().Key("compact-sub-slot").Style(
+								style.Width(func() float32 { return panelW * clampF32(subProg.Get(), 0, 1) }),
+								style.Height(style.Fill), style.MinHeight(0),
+								style.Overflow(style.Clip), style.NoShrink(true),
+								style.BorderColor(func() style.Color { return liquidGlassBorder(s.pal()) }),
+								style.BorderWidth(0, 0, 0, 1),
+							).MaterialFunc(func() ui.Material {
+								p := s.pal()
+								chrome := resolveAtelierChrome(p)
+								return wallpaperRightIslandMaterial(p, chrome.RightIslandBg, 0.56, 0.52, 18, s.stageAnimActive())
+							}).Children(func() {
+								ui.Box().Style(
+									style.Width(panelW),
+									style.Height(style.Fill),
+									style.MinHeight(0),
+									ui.LiveOpacity(func() float32 { return clampF32(subProg.Get()*1.15, 0, 1) }),
+									ui.LivePose(func() style.Transform {
+										return style.Transform{X: (1 - clampF32(subProg.Get(), 0, 1)) * 26}
+									}),
+								).Children(func() {
+									s.subagentPanel(false)
+								})
+							})
+						})
+					})
+				})
+			})
+		default:
+			ui.Show(func() bool {
+				_, found := s.currentReactive()
+				return found && !rx.composingNew.Get()
+			}, func() {
+				ui.Column().Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+					s.workspace(func() bool { return false })
+					s.bottom(true)
+				})
+			}, func() {
+				s.empty(s.trSig("Choose a session"), s.trSig("Files and changes are tied to the active session."), nil, nil)
 			})
 		}
-	default:
-		if found && !s.composingNew {
-			ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-				s.workspace(c, p, t, false)
-				s.bottom(c, p, t, true)
-			})
-		} else {
-			s.empty(c, p, s.tr("Choose a session"), s.tr("Files and changes are tied to the active session."), "", nil)
-		}
-	}
+	})
 }
 
 func (s *desktop) projectFor(id string) domain.Project {
@@ -736,17 +1608,40 @@ func (s *desktop) projectFor(id string) domain.Project {
 	return domain.Project{}
 }
 
-func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
-	bar := c.TitleBar()
-	headerH := max(bar.Height, 48)
-	leftPad := float32(12)
-	if !compact && bar.Left > 0 {
-		leftPad = max(leftPad, bar.Left+10)
+func (s *desktop) projectForReactive(id string) domain.Project {
+	for _, pr := range s.rxInit().projects.Get() {
+		if pr.ID == id {
+			return pr
+		}
 	}
+	return domain.Project{}
+}
+
+func (s *desktop) threadStateReactive(id string) domain.State {
+	_ = s.rxInit().runsRev.Get()
+	return s.threadState(id)
+}
+
+func (s *desktop) workspaceTargetReactive() (domain.Thread, bool) {
+	rx := s.rxInit()
+	t, found := s.currentReactive()
+	_ = rx.composingNew.Get()
+	_ = rx.workbenchMode.Get()
+	_ = rx.cliMode.Get()
+	_ = rx.workbenchRev.Get()
+	return s.workspaceTarget(t, found)
+}
+
+func (s *desktop) sidebar(compact bool) {
+	c := ui.Current()
+	rx := s.rxInit()
+	titleBar := c.TitleBar()
 
 	openNewSession := func() {
 		if len(s.snapshot.Projects) == 0 {
 			s.pickProject()
+			s.setPickerOpen(s.picker.open)
+			s.bumpPicker()
 			return
 		}
 		targetProj := ""
@@ -765,262 +1660,510 @@ func (s *desktop) sidebar(c *ui.Context, p palette, compact bool) {
 				targetProj = s.snapshot.Projects[0].ID
 			}
 		}
-		if s.workbench.cliMode {
+		if rx.cliMode.Peek() {
 			s.openNewCLISession()
+			s.bumpWorkbench()
 			return
 		}
 		s.openNewFor(targetProj)
+		s.setComposingNew(s.composingNew)
+		s.setProject(s.project)
 	}
 
 	brandMarkBadge := func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-			kephalBrandMark(c, p, 15)
-			ui.Text(c, buildinfo.ProductName).FontSize(14).FontWeight(700).LetterSpacing(-0.2).TextColor(p.Text).SingleLine().Shrink(0)
+		ui.Row().Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+			kephalBrandMarkReactive(s.pal, 15)
+			ui.Text(buildinfo.ProductName).Style(
+				style.FontSize(14), style.FontWeight(700), style.LetterSpacing(-0.2),
+				style.TextColor(func() style.Color { return s.pal().Text }),
+				style.SingleLine(true), style.NoShrink(true),
+			)
 		})
 	}
 
-	if p.Nebula {
-		s.nebulaSidebar(c, p, openNewSession)
-		return
+	navBackDisabled := func() bool {
+		_ = rx.selected.Get()
+		_ = rx.workbenchMode.Get()
+		_ = rx.cliMode.Get()
+		_ = rx.workbenchRev.Get()
+		return !s.canNavBack()
+	}
+	navFwdDisabled := func() bool {
+		_ = rx.selected.Get()
+		_ = rx.workbenchMode.Get()
+		_ = rx.cliMode.Get()
+		_ = rx.workbenchRev.Get()
+		return !s.canNavForward()
 	}
 
-	ui.Column(c).Fill().MinHeight(0).Background(p.Sidebar).BorderWidth(0, 1, 0, 0).BorderColor(p.SidebarBorder).Children(func() {
-		if !compact {
-			hdr := ui.Row(c).Height(headerH).Padding(0, 8, 0, leftPad).Gap(6).AlignItems(ui.Center).Shrink(0).DragWindow()
-			if bar.Left == 0 {
-				hdr.BorderWidth(0, 0, 1, 0).BorderColor(p.SidebarBorder)
-			}
-			hdr.Children(func() {
-				if bar.Left > 0 {
-					// macOS titlebar: [traffic lights] [|] [A] Kephal   ← →
-					sidebarIconBtn(c, p, "collapse-sidebar", s.tr("Hide sidebar"), "mod+b", kubai.PanelLeft(), false, false).
-						OnClick(func() { s.prefs.SidebarHidden = true })
-					brandMarkBadge()
-					ui.Spacer(c)
-					ui.Row(c).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
-						sidebarIconBtn(c, p, "nav-back", s.tr("Back"), "", kubai.ArrowLeft(), false, !s.canNavBack()).
-							OnClick(s.navBack)
-						sidebarIconBtn(c, p, "nav-forward", s.tr("Forward"), "", kubai.ArrowRight(), false, !s.canNavForward()).
-							OnClick(s.navForward)
-					})
-				} else {
-					brandMarkBadge()
-					ui.Spacer(c)
-					ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-						sidebarIconBtn(c, p, "nav-back", s.tr("Back"), "", kubai.ArrowLeft(), false, !s.canNavBack()).
-							OnClick(s.navBack)
-						sidebarIconBtn(c, p, "nav-forward", s.tr("Forward"), "", kubai.ArrowRight(), false, !s.canNavForward()).
-							OnClick(s.navForward)
-						sidebarIconBtn(c, p, "collapse-sidebar", s.tr("Hide sidebar"), "mod+b", kubai.PanelLeft(), false, false).
-							OnClick(func() { s.prefs.SidebarHidden = true })
-					})
-				}
-			})
-		}
-
-		// Recessed elevated Search capsule + compact Filter / Add Project / New Session row
-		searchPadTop := float32(10)
-		if !compact && bar.Left > 0 {
-			searchPadTop = 4
-		}
-		ui.Column(c).Padding(searchPadTop, 10, 6, 10).Gap(6).Shrink(0).Children(func() {
-			ui.Row(c).Height(32).Gap(5).AlignItems(ui.Center).Children(func() {
-				searchRow := ui.Row(c).Grow(1).MinWidth(0).Height(30).Padding(0, 6, 0, 8).Gap(6).AlignItems(ui.Center)
-				styleGlassField(searchRow, p, false)
-				searchRow.Children(func() {
-					ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-					in := glassTextInput(c.Key("search-sessions"), p, &s.search).
-						Placeholder(s.tr("Search")).PlaceholderColor(p.TextSubtle).
-						Label(s.tr("Search sessions")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
-					if s.searchFocus {
-						s.searchFocus = false
-						in.Focus()
-					}
-					sbSearchRM := s.reduceMotion(c)
-					ctrlSwapTr := searchControlSwapTransition(p, sbSearchRM, s.themeWave.active)
-					if s.search != "" {
-						clr := ui.ButtonBase(c.Key("clear-search")).Label(s.tr("Clear search")).
-							Size(18, 18).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer).
-							Transition(ctrlSwapTr)
-						if clr.Hovered() {
-							clr.Background(p.SurfaceHover)
+	ui.Show(func() bool { return s.pal().Nebula }, func() {
+		s.nebulaSidebar(openNewSession)
+	}, func() {
+		ui.Column().Style(
+			style.Width(style.Fill),
+			style.Height(style.Fill),
+			style.MinHeight(0),
+			style.Background(func() style.Color { return s.pal().Sidebar }),
+			style.BorderColor(func() style.Color { return s.pal().SidebarBorder }),
+			style.BorderWidth(0, 1, 0, 0),
+		).Children(func() {
+			if !compact {
+				hdr := ui.Row().Style(
+					style.Gap(6), style.Align(style.Center), style.NoShrink(true),
+					style.Dynamic(func() style.Attr {
+						bar := titleBar.Get()
+						headerH := max(bar.Height, 48)
+						leftPad := float32(12)
+						if bar.Left > 0 {
+							leftPad = max(leftPad, bar.Left+10)
 						}
-						clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(11.5).TextColor(p.TextMuted) }).
-							OnClick(func() { s.search = ""; s.searchFocus = true })
-					} else {
-						ui.Row(c.Key("search-kbd-hint")).Height(18).Padding(0, 5).Radius(5).AlignItems(ui.Center).Shrink(0).
-							Background(p.Surface).Border(1, p.BorderSubtle).Transition(ctrlSwapTr).Children(func() {
-							ui.Text(c, shortcut("K")).Font(p.CodeFont).FontSize(9.5).TextColor(p.TextSubtle).SingleLine()
+						attrs := []style.Attr{
+							style.Height(headerH),
+							style.Padding(0, 8, 0, leftPad),
+						}
+						if bar.Left == 0 {
+							attrs = append(attrs, style.BorderWidth(0, 0, 1, 0), style.BorderColor(s.pal().SidebarBorder))
+						}
+						return style.Of(attrs...)
+					}),
+				).DragWindow()
+				hdr.Children(func() {
+					ui.Show(func() bool { return titleBar.Get().Left > 0 }, func() {
+						// macOS titlebar: [traffic lights] [|] [A] Kephal   ← →
+						sidebarIconBtn(s.pal, "collapse-sidebar", s.trSig("Hide sidebar"), "mod+b", kubai.PanelLeft(), false, false).
+							OnClick(func() { s.setSidebarHidden(true) })
+						brandMarkBadge()
+						ui.Spacer()
+						ui.Row().Style(style.Gap(1), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+							sidebarIconBtn(s.pal, "nav-back", s.trSig("Back"), "", kubai.ArrowLeft(), false, navBackDisabled).
+								OnClick(func() {
+									s.navBack()
+									s.syncAfterSelectThread()
+									s.bumpWorkbench()
+								})
+							sidebarIconBtn(s.pal, "nav-forward", s.trSig("Forward"), "", kubai.ArrowRight(), false, navFwdDisabled).
+								OnClick(func() {
+									s.navForward()
+									s.syncAfterSelectThread()
+								})
 						})
-					}
-				})
-
-				ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-					var addProjBtn ui.Element
-					if len(s.snapshot.Projects) > 0 {
-						s.sidebarProjectFilterPopover(c, p)
-						addProjBtn = sidebarIconBtn(c, p, "add-project", s.tr("Add project"), "", kubai.FolderPlus(), false, !s.connected)
-					} else {
-						addProjBtn = sidebarIconBtn(c, p, "add-project", s.tr("Open project"), "", kubai.FolderPlus(), false, !s.connected)
-					}
-					addProjBtn.OnClick(func() {
-						armModalTriggerFocus(addProjBtn, "project-picker", addProjBtn.FocusVisible())
-						s.pickProject()
-					})
-					syncModalTriggerFocus(addProjBtn, "project-picker", s.picker.open, s.settings || s.paletteOpen)
-					sidebarIconBtn(c, p, "new-session", s.tr("New session"), "mod+n", kubai.SquarePen(), s.composingNew, !s.connected || len(s.snapshot.Projects) == 0).
-						OnClick(openNewSession)
-				})
-			})
-		})
-
-		s.sidebarModeNav(c, p)
-		if s.workbench.cliMode {
-			s.sidebarCLIWorkspaceBody(c, p)
-		} else {
-		// Flat inbox thread cards
-		query := strings.ToLower(strings.TrimSpace(s.search))
-		now := c.Now()
-		var activeThreads []domain.Thread
-		if len(s.snapshot.Projects) > 0 {
-			activeThreads, _ = s.splitInboxThreads(query)
-		}
-
-		ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().ScrollbarInsets(4, 0, 6, 0).Children(func() {
-			ui.Column(c).FillWidth().Padding(4, scrollbarGutter, 12, 10).Gap(6).Children(func() {
-				if len(s.snapshot.Projects) == 0 {
-					ui.Column(c).Padding(20, 14).Gap(10).Radius(12).AlignItems(ui.Center).
-						Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
-						ui.Box(c).Size(36, 36).Radius(10).Center().Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-							ui.Icon(c, kubai.FolderPlus()).FontSize(18).TextColor(p.Accent)
+					}, func() {
+						brandMarkBadge()
+						ui.Spacer()
+						ui.Row().Style(style.Gap(2), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+							sidebarIconBtn(s.pal, "nav-back", s.trSig("Back"), "", kubai.ArrowLeft(), false, navBackDisabled).
+								OnClick(func() {
+									s.navBack()
+									s.syncAfterSelectThread()
+									s.bumpWorkbench()
+								})
+							sidebarIconBtn(s.pal, "nav-forward", s.trSig("Forward"), "", kubai.ArrowRight(), false, navFwdDisabled).
+								OnClick(func() {
+									s.navForward()
+									s.syncAfterSelectThread()
+								})
+							sidebarIconBtn(s.pal, "collapse-sidebar", s.trSig("Hide sidebar"), "mod+b", kubai.PanelLeft(), false, false).
+								OnClick(func() { s.setSidebarHidden(true) })
 						})
-						ui.Text(c, s.tr("No projects yet.")).FontSize(13).FontWeight(580).TextColor(p.Text)
-						ui.Text(c, s.tr("Import a local folder or Git repository to start creating sessions.")).
-							FontSize(12).LineHeight(1.45).TextColor(p.TextMuted).TextAlign(ui.Center)
-						lobeBtn(c, p, "empty-add-project", s.tr("Open project"), btnOpts{
-							Variant:  action.Primary,
-							Size:     ltheme.Small,
-							Icon:     kubai.FolderPlus(),
-							Disabled: !s.connected,
-						}).OnClick(s.pickProject)
 					})
-					return
-				}
+				})
+			}
 
-				if len(activeThreads) == 0 {
-					if query != "" || len(s.activeFilterProjectIDs()) > 0 || s.filterActiveOnly {
-						display.Empty(c, display.EmptyProps{
-							Icon:  kubai.Search(),
-							Title: s.tr("No matching sessions."),
-							Action: func() {
-								if len(s.activeFilterProjectIDs()) > 0 || s.filterActiveOnly || s.search != "" {
-									lobeBtn(c, p, "reset-filters", s.tr("Clear filters"), btnOpts{
-										Variant: action.Default,
-										Size:    ltheme.Small,
-									}).OnClick(func() {
-										s.search, s.filterActiveOnly = "", false
-										s.clearProjectFilter()
-									})
+			// Recessed elevated Search capsule + compact Filter / Add Project / New Session row
+			ui.Column().Style(
+				style.Gap(6), style.NoShrink(true),
+				style.Padding(func() style.Edges {
+					top := float32(10)
+					if !compact && titleBar.Get().Left > 0 {
+						top = 4
+					}
+					return style.Pad(top, 10, 6, 10)
+				}),
+			).Children(func() {
+				ui.Row().Style(style.Height(32), style.Gap(5), style.Align(style.Center)).Children(func() {
+					searchRow := ui.Row().Style(
+						style.Grow(1), style.MinWidth(0), style.Height(30),
+						style.Padding(0, 6, 0, 8), style.Gap(6), style.Align(style.Center),
+					)
+					styleGlassField(searchRow, s.pal, nil)
+					searchRow.Children(func() {
+						ui.Icon(kubai.Search()).Style(
+							style.FontSize(13),
+							style.TextColor(func() style.Color { return s.pal().IconMuted }),
+							style.NoShrink(true),
+						)
+						in := glassTextInput(s.pal, rx.search).Placeholder(s.trSig("Search"))
+						in.Key("sidebar-search").Label(s.trSig("Search sessions")).FocusRing(false).Style(
+							style.PlaceholderColor(func() style.Color { return s.pal().TextSubtle }),
+							style.Grow(1), style.MinWidth(0), style.FontSize(12.5),
+							style.TextColor(func() style.Color { return s.pal().Text }),
+						)
+						ui.Watch(rx.searchFocusRev.Get, func(rev, _ uint64) {
+							if rev > 0 || s.searchFocus {
+								s.searchFocus = false
+								in.Focus()
+							}
+						})
+						ui.Show(func() bool { return rx.search.Get() != "" }, func() {
+							clr := ui.ButtonBase().Key("clear-search").Label(s.trSig("Clear search")).Style(
+								style.Width(18), style.Height(18),
+								style.Radius(6), style.Align(style.Center), style.Justify(style.Center),
+								style.NoShrink(true), style.Cursor(style.CursorPointer),
+								style.Dynamic(func() style.Attr {
+									p := s.pal()
+									return style.Of(
+										style.Hover(style.Background(p.SurfaceHover)),
+										searchControlSwapTransition(p, s.reduceMotion(), s.themeWaveActive()),
+									)
+								}),
+							)
+							clr.Children(func() {
+								ui.Icon(kubai.X()).Style(
+									style.FontSize(11.5),
+									style.TextColor(func() style.Color { return s.pal().TextMuted }),
+								)
+							}).OnClick(func() {
+								s.setSearch("")
+								s.requestSearchFocus()
+							})
+						}, func() {
+							ui.Row().Key("search-kbd-hint").Style(
+								style.Height(18), style.Padding(0, 5), style.Radius(5),
+								style.Align(style.Center), style.NoShrink(true),
+								style.BorderWidth(1),
+								style.Dynamic(func() style.Attr {
+									p := s.pal()
+									return style.Of(
+										style.Background(p.Surface),
+										style.BorderColor(p.BorderSubtle),
+										searchControlSwapTransition(p, s.reduceMotion(), s.themeWaveActive()),
+									)
+								}),
+							).Children(func() {
+								ui.Text(shortcut("K")).Style(
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontSize(9.5),
+									style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+									style.SingleLine(true),
+								)
+							})
+						})
+					})
+
+					ui.Row().Style(style.Gap(2), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+						hasProjects := ui.NewMemo(func() bool {
+							return len(rx.projects.Get()) > 0
+						})
+						ui.Show(hasProjects.Get, func() {
+							s.sidebarProjectFilterPopover()
+						})
+						addProjBtn := sidebarIconBtn(
+							s.pal,
+							"add-project",
+							func() string {
+								_ = rx.language.Get()
+								if hasProjects.Get() {
+									return s.tr("Add project")
 								}
+								return s.tr("Open project")
 							},
+							"",
+							kubai.FolderPlus(),
+							false,
+							func() bool { return !rx.connected.Get() },
+						)
+						addFocus := syncModalTriggerFocus(addProjBtn, rx.pickerOpen.Get, func() bool {
+							return rx.settings.Peek() || rx.paletteOpen.Peek()
 						})
-					} else {
-						display.Empty(c, display.EmptyProps{
-							Icon:        kubai.SquarePen(),
-							Title:       s.tr("No sessions yet"),
-							Description: s.tr("Create a session in the selected project to start working."),
-							Action: func() {
-								lobeBtn(c, p, "empty-new-session", s.tr("New session"), btnOpts{
-									Variant:  action.Primary,
-									Size:     ltheme.Small,
-									Icon:     kubai.SquarePen(),
-									Disabled: !s.connected,
-								}).OnClick(func() { s.openNewFor(s.snapshot.Projects[0].ID) })
-							},
+						addProjBtn.OnClick(func() {
+							addFocus.Arm(addProjBtn.FocusVisible())
+							s.pickProject()
+							s.setPickerOpen(s.picker.open)
+							s.bumpPicker()
 						})
-					}
-					return
-				}
-
-				var runningThreads, idleThreads []domain.Thread
-				for _, thread := range activeThreads {
-					st := s.threadState(thread.ID)
-					if st == domain.Running || st == domain.Dispatching {
-						runningThreads = append(runningThreads, thread)
-					} else {
-						idleThreads = append(idleThreads, thread)
-					}
-				}
-				reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-				hdrTr := sidebarGroupHeaderTransition(p, reduceMotion)
-				if len(runningThreads) > 0 {
-					ui.Row(c.Key("sb-hdr-running")).FillWidth().Padding(2, 4, 0, 4).AlignItems(ui.Center).Transition(hdrTr).Children(func() {
-						ui.Text(c, s.tr("Running")).FontSize(11).FontWeight(580).TextColor(p.TextMuted).Grow(1)
-						cntEl := ui.Text(c.Key("sb-run-cnt"), fmt.Sprint(len(runningThreads))).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
-						if !reduceMotion && p.Transition.Duration >= 0 {
-							cntEl.ContentTransition(ui.ContentTransition{Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}})
-						}
+						sidebarIconBtn(
+							s.pal,
+							"new-session",
+							s.trSig("New session"),
+							"mod+n",
+							kubai.SquarePen(),
+							rx.composingNew.Get,
+							func() bool { return !rx.connected.Get() || !hasProjects.Get() },
+						).OnClick(openNewSession)
 					})
-					for _, thread := range runningThreads {
-						s.sidebarRunningCard(c, p, thread, now)
-					}
-					if len(idleThreads) > 0 {
-						ui.Row(c.Key("sb-hdr-sessions")).FillWidth().Padding(6, 4, 0, 4).AlignItems(ui.Center).Transition(hdrTr).Children(func() {
-							ui.Text(c, s.tr("Sessions")).FontSize(11).FontWeight(580).TextColor(p.TextSubtle).Grow(1)
-						})
-					}
-				}
-				for _, thread := range idleThreads {
-					s.sessionCard(c, p, thread, now)
-				}
+				})
 			})
-		})
-		}
 
-		// Balanced sidebar utility dock: Settings on left, quick tools + appearance toggle on right
-		ui.Row(c).Shrink(0).Height(44).BorderWidth(1, 0, 0, 0).BorderColor(p.SidebarBorder).
-			Padding(0, 10).Gap(4).AlignItems(ui.Center).Children(func() {
-			settingsBtn := ui.ButtonBase(c.Key("settings-button")).Label(s.tr("Settings")).
-				Height(28).Padding(0, 9, 0, 8).Gap(6).Radius(8).AlignItems(ui.Center).Shrink(0).
-				Cursor(ui.CursorPointer).Transition(p.Transition)
-			setFg := p.TextMuted
-			if settingsBtn.Hovered() {
-				settingsBtn.Background(p.SidebarRowHover)
-				setFg = p.Text
-			}
-			settingsBtn.Children(func() {
-				ui.Icon(c, kubai.Settings()).FontSize(14).TextColor(setFg).Shrink(0)
-				ui.Text(c, s.tr("Settings")).FontSize(12).FontWeight(520).TextColor(setFg).SingleLine()
-			}).OnClick(func() {
-				armModalTriggerFocus(settingsBtn, "settings-modal", settingsBtn.FocusVisible())
-				s.openSettings(-1, "")
-			})
-			if !settingsBtn.Focused() {
-				overlay.Tooltip(c, settingsBtn, s.tr("Settings"), overlay.TooltipProps{Hotkey: "mod+comma"})
-			}
-			syncModalTriggerFocus(settingsBtn, "settings-modal", s.settings, s.paletteOpen || s.picker.open || s.needsConfirm)
+			s.sidebarModeNav()
 
-			ui.Spacer(c)
-
-			ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-				sidebarIconBtn(c, p, "open-usage-stats", s.tr("Usage & stats"), "", kubai.BarChart(), false, false).
-					OnClick(func() { s.openSettings(4, "") })
-				sidebarIconBtn(c, p, "open-palette", s.tr("Command palette"), "mod+k", kubai.Command(), false, false).
-					OnClick(s.openPalette)
-				themeIcon := kubai.Moon()
-				themeTip := s.tr("Switch to dark mode")
-				if p.Dark {
-					themeIcon = kubai.Sun()
-					themeTip = s.tr("Switch to light mode")
+			ui.Show(rx.cliMode.Get, func() {
+				s.sidebarCLIWorkspaceBody()
+			}, func() {
+				type inboxSplit struct {
+					hasProjects bool
+					hasFilter   bool
+					activeCount int
+					running     []domain.Thread
+					idle        []domain.Thread
 				}
-				sidebarIconBtn(c, p, "toggle-appearance", themeTip, "", themeIcon, false, false).
-					OnClick(func() {
-						if p.Dark {
-							s.prefs.Appearance = "light"
+				inboxMemo := ui.NewMemoFunc(func() inboxSplit {
+					projs := rx.projects.Get()
+					_ = rx.threads.Get()
+					_ = rx.runsRev.Get()
+					_ = rx.filterProject.Get()
+					_ = rx.prefsRev.Get()
+					_ = rx.archivedRev.Get()
+					q := strings.ToLower(strings.TrimSpace(rx.search.Get()))
+					actOnly := rx.filterActiveOnly.Get()
+					if len(projs) == 0 {
+						return inboxSplit{}
+					}
+					activeThreads, _ := s.splitInboxThreads(q)
+					var running, idle []domain.Thread
+					for _, th := range activeThreads {
+						st := s.threadState(th.ID)
+						if st == domain.Running || st == domain.Dispatching {
+							running = append(running, th)
 						} else {
-							s.prefs.Appearance = "dark"
+							idle = append(idle, th)
+						}
+					}
+					return inboxSplit{
+						hasProjects: true,
+						hasFilter:   q != "" || len(s.activeFilterProjectIDs()) > 0 || actOnly,
+						activeCount: len(activeThreads),
+						running:     running,
+						idle:        idle,
+					}
+				}, nil)
+
+				ui.ScrollView().Style(
+					style.Grow(1), style.MinHeight(0), style.Width(style.Fill),
+				).ScrollbarInsets(style.Pad(4, 0, 6, 0)).Children(func() {
+					ui.Column().Style(
+						style.Width(style.Fill), style.Padding(4, scrollbarGutter, 12, 10), style.Gap(6),
+					).Children(func() {
+						ui.Show(func() bool { return !inboxMemo.Get().hasProjects }, func() {
+							ui.Column().Style(
+								style.Padding(20, 14), style.Gap(10), style.Radius(12), style.Align(style.Center),
+								style.Background(func() style.Color { return s.pal().SurfaceRaised }),
+								style.BorderWidth(1),
+								style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+							).Children(func() {
+								ui.Box().Style(
+									style.Width(36), style.Height(36),
+									style.Radius(10), style.Align(style.Center), style.Justify(style.Center),
+									style.Background(func() style.Color { return s.pal().AccentSurface }),
+									style.BorderWidth(1),
+									style.BorderColor(func() style.Color { return s.pal().Accent.Alpha(0.24) }),
+								).Children(func() {
+									ui.Icon(kubai.FolderPlus()).Style(
+										style.FontSize(18),
+										style.TextColor(func() style.Color { return s.pal().Accent }),
+									)
+								})
+								ui.Text(s.trSig("No projects yet.")).Style(
+									style.FontSize(13), style.FontWeight(580),
+									style.TextColor(func() style.Color { return s.pal().Text }),
+								)
+								ui.Text(s.trSig("Import a local folder or Git repository to start creating sessions.")).Style(
+									style.FontSize(12), style.LineHeight(1.45),
+									style.TextColor(func() style.Color { return s.pal().TextMuted }),
+									style.TextAlign(style.Center),
+								)
+								lobeBtn(s.pal, "empty-add-project", s.trSig("Open project"), btnOpts{
+									Variant:    action.Primary,
+									Size:       ltheme.Small,
+									Icon:       kubai.FolderPlus(),
+									DisabledFn: func() bool { return !rx.connected.Get() },
+								}).OnClick(func() {
+									s.pickProject()
+									s.setPickerOpen(s.picker.open)
+									s.bumpPicker()
+								})
+							})
+						}, func() {
+							ui.Show(func() bool { return inboxMemo.Get().activeCount == 0 }, func() {
+								ui.Show(func() bool { return inboxMemo.Get().hasFilter }, func() {
+									ui.DynamicOn(rx.language.Get, func(_ string) {
+										display.Empty(display.EmptyProps{
+											Icon:  kubai.Search(),
+											Title: s.tr("No matching sessions."),
+											Action: func() {
+												ui.Show(func() bool {
+													_ = rx.filterProject.Get()
+													_ = rx.prefsRev.Get()
+													return len(s.activeFilterProjectIDs()) > 0 || rx.filterActiveOnly.Get() || rx.search.Get() != ""
+												}, func() {
+													lobeBtn(s.pal, "reset-filters", s.trSig("Clear filters"), btnOpts{
+														Variant: action.Default,
+														Size:    ltheme.Small,
+													}).OnClick(func() {
+														s.setSearch("")
+														s.setFilterActiveOnly(false)
+														s.clearProjectFilter()
+														s.syncAfterFilterChange()
+													})
+												})
+											},
+										})
+									})
+								}, func() {
+									ui.DynamicOn(rx.language.Get, func(_ string) {
+										display.Empty(display.EmptyProps{
+											Icon:        kubai.SquarePen(),
+											Title:       s.tr("No sessions yet"),
+											Description: s.tr("Create a session in the selected project to start working."),
+											Action: func() {
+												lobeBtn(s.pal, "empty-new-session", s.trSig("New session"), btnOpts{
+													Variant:    action.Primary,
+													Size:       ltheme.Small,
+													Icon:       kubai.SquarePen(),
+													DisabledFn: func() bool { return !rx.connected.Get() },
+												}).OnClick(func() {
+													if len(s.snapshot.Projects) > 0 {
+														s.openNewFor(s.snapshot.Projects[0].ID)
+														s.setComposingNew(s.composingNew)
+														s.setProject(s.project)
+													}
+												})
+											},
+										})
+									})
+								})
+							}, func() {
+								ui.Show(func() bool { return len(inboxMemo.Get().running) > 0 }, func() {
+									ui.Row().Key("sb-hdr-running").Style(
+										style.Width(style.Fill), style.Padding(2, 4, 0, 4), style.Align(style.Center),
+										style.Dynamic(func() style.Attr {
+											return sidebarGroupHeaderTransition(s.pal(), s.reduceMotion())
+										}),
+									).Children(func() {
+										ui.Text(s.trSig("Running")).Style(
+											style.FontSize(11), style.FontWeight(580),
+											style.TextColor(func() style.Color { return s.pal().TextMuted }),
+											style.Grow(1),
+										)
+										cntEl := ui.Text(func() string {
+											return fmt.Sprint(len(inboxMemo.Get().running))
+										}).Key("sb-run-cnt").Style(
+											style.FontSize(11), style.FontFeatures("tnum"),
+											style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+											style.SingleLine(true),
+										)
+										if !s.reduceMotionPeek() && !s.palPeek().InstantTransition {
+											cntEl.ContentTransition(ui.ContentTransition{
+												Animation: ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut},
+											})
+										}
+									})
+									ui.For(func() []domain.Thread {
+										return inboxMemo.Get().running
+									}, func(th domain.Thread) string {
+										return th.ID
+									}, func(thread domain.Thread) {
+										s.sidebarRunningCard(s.palPeek(), thread, c.Now())
+									})
+									ui.Show(func() bool { return len(inboxMemo.Get().idle) > 0 }, func() {
+										ui.Row().Key("sb-hdr-sessions").Style(
+											style.Width(style.Fill), style.Padding(6, 4, 0, 4), style.Align(style.Center),
+											style.Dynamic(func() style.Attr {
+												return sidebarGroupHeaderTransition(s.pal(), s.reduceMotion())
+											}),
+										).Children(func() {
+											ui.Text(s.trSig("Sessions")).Style(
+												style.FontSize(11), style.FontWeight(580),
+												style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+												style.Grow(1),
+											)
+										})
+									})
+								})
+								ui.For(func() []domain.Thread {
+									return inboxMemo.Get().idle
+								}, func(th domain.Thread) string {
+									return th.ID
+								}, func(thread domain.Thread) {
+									s.sessionCard(thread)
+								})
+							})
+						})
+					})
+				})
+			})
+
+			// Balanced sidebar utility dock: Settings on left, quick tools + appearance toggle on right
+			ui.Row().Style(
+				style.NoShrink(true), style.Height(44),
+				style.BorderColor(func() style.Color { return s.pal().SidebarBorder }),
+				style.Padding(0, 10), style.Gap(4), style.Align(style.Center),
+				style.BorderWidth(1, 0, 0, 0),
+			).Children(func() {
+				settingsBtn := ui.ButtonBase().Key("settings-button").Label(s.trSig("Settings")).Style(
+					style.Height(28), style.Padding(0, 9, 0, 8), style.Gap(6), style.Radius(8),
+					style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+					style.Dynamic(func() style.Attr {
+						p := s.pal()
+						return style.Of(
+							style.Background(style.Transparent),
+							style.TextColor(p.TextMuted),
+							style.Hover(style.Background(p.SidebarRowHover), style.TextColor(p.Text)),
+							p.TransitionAttr,
+						)
+					}),
+				)
+				focusH := syncModalTriggerFocus(settingsBtn, rx.settings.Get, func() bool {
+					return rx.paletteOpen.Peek() || rx.pickerOpen.Peek() || rx.needsConfirm.Peek()
+				})
+				settingsBtn.Children(func() {
+					ui.Icon(kubai.Settings()).Style(style.FontSize(14), style.NoShrink(true))
+					ui.Text(s.trSig("Settings")).Style(style.FontSize(12), style.FontWeight(520), style.SingleLine(true))
+				}).OnClick(func() {
+					focusH.Arm(settingsBtn.FocusVisible())
+					s.openSettings(-1, "")
+					s.syncAfterOpenSettings()
+				})
+				overlay.Tooltip(settingsBtn, s.trSig("Settings"), overlay.TooltipProps{Hotkey: "mod+comma"})
+
+				ui.Spacer()
+
+				ui.Row().Style(style.Gap(2), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+					sidebarIconBtn(s.pal, "open-usage-stats", s.trSig("Usage & stats"), "", kubai.BarChart(), false, false).
+						OnClick(func() {
+							s.openSettings(4, "")
+							s.syncAfterOpenSettings()
+						})
+					sidebarIconBtn(s.pal, "open-palette", s.trSig("Command palette"), "mod+k", kubai.Command(), false, false).
+						OnClick(func() {
+							s.syncOpenPalette(false)
+						})
+					sidebarIconBtn(
+						s.pal,
+						"toggle-appearance",
+						func() string {
+							_ = rx.language.Get()
+							if s.pal().Dark {
+								return s.tr("Switch to light mode")
+							}
+							return s.tr("Switch to dark mode")
+						},
+						"",
+						func() *ui.SVG {
+							if s.pal().Dark {
+								return kubai.Sun()
+							}
+							return kubai.Moon()
+						},
+						false,
+						false,
+					).OnClick(func() {
+						if s.palPeek().Dark {
+							s.setAppearancePref("light")
+						} else {
+							s.setAppearancePref("dark")
 						}
 					})
+				})
 			})
 		})
 	})
@@ -1033,406 +2176,889 @@ func filterCheckIcon(checked bool) *ui.SVG {
 	return nil
 }
 
+func layoutKbd(label string, fg, border func() style.Color) {
+	ui.Row().Style(
+		style.Height(18), style.Padding(0, 5), style.Radius(5),
+		style.Align(style.Center), style.NoShrink(true),
+		style.BorderWidth(1), style.BorderColor(border),
+	).Children(func() {
+		ui.Text(label).Style(
+			style.Font(defaultCodeFont), style.FontSize(10),
+			style.TextColor(fg), style.SingleLine(true),
+		)
+	})
+}
+
 // sidebarProjectFilterPopover renders the searchable project scope filter:
 // the trigger icon transforms into the selected project's icon (or stacked icons for multi-select),
 // and each row exposes hover Project Settings (⚙) and Pin (📌) controls.
-func (s *desktop) sidebarProjectFilterPopover(c *ui.Context, p palette, wide ...bool) {
+func (s *desktop) sidebarProjectFilterPopover(wide ...bool) {
+	c := ui.Current()
+	rx := s.rxInit()
 	isWide := len(wide) > 0 && wide[0]
-	selectedIDs := s.activeFilterProjectIDs()
-	selectedProjects := make([]domain.Project, 0, len(selectedIDs))
-	selectedNames := make([]string, 0, len(selectedIDs))
-	for _, id := range selectedIDs {
-		if pr := s.projectFor(id); pr.ID != "" {
-			selectedProjects = append(selectedProjects, pr)
-			selectedNames = append(selectedNames, pr.Name)
+
+	type filterSelState struct {
+		ids      []string
+		projects []domain.Project
+		names    []string
+	}
+	selState := ui.NewMemoFunc(func() filterSelState {
+		_ = rx.projects.Get()
+		_ = rx.filterProject.Get()
+		_ = rx.prefsRev.Get()
+		ids := s.activeFilterProjectIDs()
+		projs := make([]domain.Project, 0, len(ids))
+		names := make([]string, 0, len(ids))
+		for _, id := range ids {
+			if pr := s.projectFor(id); pr.ID != "" {
+				projs = append(projs, pr)
+				names = append(names, pr.Name)
+			}
 		}
+		return filterSelState{ids: ids, projects: projs, names: names}
+	}, func(a, b filterSelState) bool {
+		return slices.Equal(a.ids, b.ids) && slices.Equal(a.names, b.names)
+	})
+
+	hasFilter := func() bool {
+		return len(selState.Get().projects) > 0 || rx.filterActiveOnly.Get()
 	}
 
-	tip := s.tr("Filter threads by project")
-	if len(selectedNames) > 0 {
-		tip += ": " + strings.Join(selectedNames, ", ")
-	}
-	if s.filterActiveOnly {
-		tip += " · " + s.tr("Active only")
+	tip := func() string {
+		_ = rx.language.Get()
+		st := selState.Get()
+		out := s.tr("Filter threads by project")
+		if len(st.names) > 0 {
+			out += ": " + strings.Join(st.names, ", ")
+		}
+		if rx.filterActiveOnly.Get() {
+			out += " · " + s.tr("Active only")
+		}
+		return out
 	}
 
-	hasFilter := len(selectedProjects) > 0 || s.filterActiveOnly
-	trigger := ui.ButtonBase(c.Key("sidebar-filter-menu")).Label(s.tr("Filter threads by project")).
-		Cursor(ui.CursorPointer).Transition(p.Transition)
+	trigger := ui.ButtonBase().Key("sidebar-filter-menu").Label(s.trSig("Filter threads by project"))
 	if isWide {
 		// Spacious, borderless project-filter trigger (30px height, 13px legible label, zero stacked white box).
-		trigger.FillWidth().Height(30).Padding(0, 7, 0, 7).Gap(7).Radius(8).AlignItems(ui.Center).
-			Background(ui.Transparent).Border(1, ui.Transparent)
-		switch {
-		case s.filterMenuOpen:
-			trigger.Background(p.SidebarRowHover)
-		case len(selectedProjects) > 0:
-			trigger.Background(p.AccentSurface).BorderColor(p.AccentFill.Alpha(0.28))
-		case trigger.Hovered():
-			trigger.Background(p.SidebarRowHover)
-		}
-		label := s.tr("All projects")
-		switch {
-		case len(selectedProjects) == 1:
-			label = selectedProjects[0].Name
-		case len(selectedProjects) > 1:
-			label = fmt.Sprintf(s.tr("%s and %d total"), selectedProjects[0].Name, len(selectedProjects))
-		}
+		trigger.Style(
+			style.Width(style.Fill), style.Height(30),
+			style.Padding(0, 7, 0, 7), style.Gap(7), style.Radius(8),
+			style.Align(style.Center), style.BorderWidth(1),
+			style.Cursor(style.CursorPointer),
+			style.Dynamic(func() style.Attr {
+				p := s.pal()
+				open := rx.filterMenuOpen.Get()
+				hasSel := len(selState.Get().projects) > 0
+				switch {
+				case open:
+					return style.Of(
+						style.Background(p.SidebarRowHover),
+						style.BorderColor(style.Transparent),
+						style.TextColor(p.Text),
+						p.TransitionAttr,
+					)
+				case hasSel:
+					return style.Of(
+						style.Background(p.AccentSurface),
+						style.BorderColor(p.AccentFill.Alpha(0.28)),
+						style.TextColor(p.Text),
+						p.TransitionAttr,
+					)
+				default:
+					return style.Of(
+						style.Background(style.Transparent),
+						style.BorderColor(style.Transparent),
+						style.TextColor(p.TextMuted),
+						style.Hover(style.Background(p.SidebarRowHover), style.TextColor(p.Text)),
+						p.TransitionAttr,
+					)
+				}
+			}),
+		)
 		trigger.Children(func() {
-			switch {
-			case len(selectedProjects) >= 2:
-				ui.Row(c).AlignItems(ui.Center).Shrink(0).Children(func() {
-					projectBadge(c, selectedProjects[0], p.Dark, 16)
-					ui.Box(c).Margin(0, 0, 0, -5).Radius(4.5).Border(1.5, p.Sidebar).Children(func() {
-						projectBadge(c, selectedProjects[1], p.Dark, 16)
+			ui.DynamicOn(func() string {
+				st := selState.Get()
+				return strings.Join(st.ids, ",") + "|" + strings.Join(st.names, ",")
+			}, func(_ string) {
+				projs := selState.Peek().projects
+				switch {
+				case len(projs) >= 2:
+					ui.Row().Style(style.Align(style.Center), style.NoShrink(true)).Children(func() {
+						projectBadge(projs[0], func() bool { return s.pal().Dark }, 16)
+						ui.Box().Style(
+							style.Margin(0, 0, 0, -5), style.Radius(4.5), style.BorderWidth(1.5),
+							style.BorderColor(func() style.Color { return s.pal().Sidebar }),
+						).Children(func() {
+							projectBadge(projs[1], func() bool { return s.pal().Dark }, 16)
+						})
 					})
-				})
-			case len(selectedProjects) == 1:
-				projectBadge(c, selectedProjects[0], p.Dark, 16)
-			default:
-				ui.Icon(c, kubai.Folder()).FontSize(14.5).TextColor(p.TextSubtle).Shrink(0)
-			}
-			lblCol := p.TextMuted
-			if len(selectedProjects) > 0 || trigger.Hovered() || s.filterMenuOpen {
-				lblCol = p.Text
-			}
-			ui.Text(c, label).FontSize(13).FontWeight(580).TextColor(lblCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-			ui.Text(c, fmt.Sprintf("%d", len(s.sortedVisibleProjects()))).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle.Alpha(0.78)).SingleLine().Shrink(0)
-			ui.Icon(c, kubai.ChevronsUpDown()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
+				case len(projs) == 1:
+					projectBadge(projs[0], func() bool { return s.pal().Dark }, 16)
+				default:
+					ui.Icon(kubai.Folder()).Style(
+						style.FontSize(14.5),
+						style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+						style.NoShrink(true),
+					)
+				}
+			})
+			ui.Text(func() string {
+				_ = rx.language.Get()
+				projs := selState.Get().projects
+				switch {
+				case len(projs) == 1:
+					return projs[0].Name
+				case len(projs) > 1:
+					return fmt.Sprintf(s.tr("%s and %d total"), projs[0].Name, len(projs))
+				default:
+					return s.tr("All projects")
+				}
+			}).Style(
+				style.FontSize(13), style.FontWeight(580),
+				style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+			)
+			ui.Text(func() string {
+				_ = rx.projects.Get()
+				return fmt.Sprintf("%d", len(s.sortedVisibleProjects()))
+			}).Style(
+				style.FontSize(11.5), style.FontFeatures("tnum"),
+				style.TextColor(func() style.Color { return s.pal().TextSubtle.Alpha(0.78) }),
+				style.SingleLine(true), style.NoShrink(true),
+			)
+			ui.Icon(kubai.ChevronsUpDown()).Style(
+				style.FontSize(12.5),
+				style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+				style.NoShrink(true),
+			)
 		})
 	} else {
-		trigger.Size(26, 26).Radius(6).Center().Shrink(0)
-	}
-	switch {
-	case isWide:
-	case s.filterMenuOpen:
-		trigger.Background(p.SidebarRowSelected)
-	case hasFilter:
-		trigger.Background(p.AccentSurface)
-	case trigger.Hovered():
-		trigger.Background(p.SidebarRowHover)
-	}
-	if !isWide {
-		trigger.Children(func() {
-			if len(selectedProjects) >= 2 {
-				ui.Row(c).AlignItems(ui.Center).Children(func() {
-					projectBadge(c, selectedProjects[0], p.Dark, 14)
-					ui.Box(c).Margin(0, 0, 0, -5).Radius(4).Border(1.5, p.Sidebar).Children(func() {
-						projectBadge(c, selectedProjects[1], p.Dark, 14)
-					})
-				})
-			} else if len(selectedProjects) == 1 {
-				projectBadge(c, selectedProjects[0], p.Dark, 17)
-			} else {
+		trigger.Style(
+			style.Width(26), style.Height(26), style.Radius(6),
+			style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+			style.Cursor(style.CursorPointer),
+			style.Dynamic(func() style.Attr {
+				p := s.pal()
+				open := rx.filterMenuOpen.Get()
+				flt := hasFilter()
+				actOnly := rx.filterActiveOnly.Get()
 				icCol := p.IconMuted
-				if hasFilter || s.filterMenuOpen || trigger.Hovered() {
+				if flt || open {
 					icCol = p.Text
 				}
-				if s.filterActiveOnly {
+				if actOnly {
 					icCol = p.Accent
 				}
-				ui.Icon(c, kubai.ListFilter()).FontSize(14.5).TextColor(icCol)
-			}
-			if s.filterActiveOnly {
-				ui.Box(c).Absolute().Top(2).Right(2).Size(5.5, 5.5).Radius(3).Background(p.Accent).Border(1, p.Sidebar)
-			}
+				switch {
+				case open:
+					return style.Of(
+						style.Background(p.SidebarRowSelected),
+						style.TextColor(icCol),
+						p.TransitionAttr,
+					)
+				case flt:
+					return style.Of(
+						style.Background(p.AccentSurface),
+						style.TextColor(icCol),
+						p.TransitionAttr,
+					)
+				default:
+					return style.Of(
+						style.Background(style.Transparent),
+						style.TextColor(icCol),
+						style.Hover(style.Background(p.SidebarRowHover), style.TextColor(p.Text)),
+						p.TransitionAttr,
+					)
+				}
+			}),
+		)
+		trigger.Children(func() {
+			ui.DynamicOn(func() string {
+				st := selState.Get()
+				return strings.Join(st.ids, ",") + "|" + strings.Join(st.names, ",")
+			}, func(_ string) {
+				projs := selState.Peek().projects
+				if len(projs) >= 2 {
+					ui.Row().Style(style.Align(style.Center)).Children(func() {
+						projectBadge(projs[0], func() bool { return s.pal().Dark }, 14)
+						ui.Box().Style(
+							style.Margin(0, 0, 0, -5), style.Radius(4), style.BorderWidth(1.5),
+							style.BorderColor(func() style.Color { return s.pal().Sidebar }),
+						).Children(func() {
+							projectBadge(projs[1], func() bool { return s.pal().Dark }, 14)
+						})
+					})
+				} else if len(projs) == 1 {
+					projectBadge(projs[0], func() bool { return s.pal().Dark }, 17)
+				} else {
+					ui.Icon(kubai.ListFilter()).Style(style.FontSize(14.5))
+				}
+			})
+			ui.Show(rx.filterActiveOnly.Get, func() {
+				ui.Box().Style(
+					style.Position(style.Absolute), style.Top(2), style.Right(2),
+					style.Width(5.5), style.Height(5.5), style.Radius(3),
+					style.Background(func() style.Color { return s.pal().Accent }),
+					style.BorderWidth(1),
+					style.BorderColor(func() style.Color { return s.pal().Sidebar }),
+				)
+			})
 		})
 	}
-	overlay.Tooltip(c, trigger, tip, overlay.TooltipProps{})
+	overlay.Tooltip(trigger, tip, overlay.TooltipProps{})
 
-	if trigger.Clicked() {
-		s.filterMenuOpen = !s.filterMenuOpen
-		if s.filterMenuOpen {
-			s.projectFilterQuery = ""
-			s.projectFilterFocus = true
+	trigger.OnClick(func() {
+		next := !rx.filterMenuOpen.Peek()
+		s.setFilterMenuOpen(next)
+		if next {
+			s.setProjectFilterQuery("")
+			s.requestProjectFilterFocus()
 		}
-	}
+	})
 
-	filterRM := s.reduceMotion(c)
-	filterInstant := s.themeWave.active || p.Transition.Duration < 0
-	filterPanelFocusWithin := false
-	filterPressedOutside := false
-	ui.PopoverBase(c.Key("sidebar-filter-pop"), trigger, &s.filterMenuOpen, func(panel ui.Element) {
-		panel.AttachTo(trigger, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
-		filterPanelFocusWithin = panel.FocusWithin()
-		filterPressedOutside = panel.PressedOutside()
-		panel.Width(284).Radius(14).Material(liquidDropdownMaterial(p, false)).
-			Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
-			Clip().TextColor(p.Text).Transition(panelCornerOpenTransition(motion.Bottom, filterRM, filterInstant))
+	popFocus := syncPopoverFocus(trigger, rx.filterMenuOpen.Get)
+
+	ui.PopoverBase(trigger, rx.filterMenuOpen, func(panel ui.Element) {
+		popFocus.TrackPanel(panel)
+		panel.Key("sidebar-filter-pop").Style(
+			style.Width(284),
+			style.Radius(14),
+			style.BorderWidth(1),
+			style.Overflow(style.Clip),
+			style.Dynamic(func() style.Attr {
+				p := s.pal()
+				rm := s.reduceMotion()
+				inst := s.themeWaveActive() || p.InstantTransition
+				return style.Of(
+					style.BorderColor(liquidGlassBorder(p)),
+					style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 34, Spread: 0, Color: liquidGlassShadow(p)}),
+					style.TextColor(p.Text),
+					panelCornerOpenTransition(motion.Bottom, rm, inst),
+				)
+			}),
+		).MaterialFunc(func() ui.Material {
+			return liquidDropdownMaterial(s.pal(), false)
+		})
 
 		panel.Children(func() {
-			ui.Column(c).FillWidth().Children(func() {
+			ui.Column().Style(style.Width(style.Fill)).Children(func() {
 				// Top search input (ComboboxSearchInput)
-				ui.Row(c).FillWidth().Height(38).Padding(0, 10).Gap(7).AlignItems(ui.Center).
-					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-					ui.Icon(c, kubai.Search()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
-					in := glassTextInput(c.Key("sidebar-filter-search"), p, &s.projectFilterQuery).
-						Placeholder(s.tr("Search projects…")).PlaceholderColor(p.TextSubtle).
-						Label(s.tr("Search projects…")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
-					if s.projectFilterFocus {
-						s.projectFilterFocus = false
-						in.Focus()
-					}
-					if s.projectFilterQuery != "" {
-						clr := ui.ButtonBase(c.Key("sidebar-filter-clear-q")).Label(s.tr("Clear search")).
-							Size(18, 18).Radius(9).Center().Shrink(0).Cursor(ui.CursorPointer)
-						if clr.Hovered() {
-							clr.Background(settingsGlassHoverBg(p))
+				ui.Row().Style(
+					style.Width(style.Fill), style.Height(38), style.Padding(0, 10), style.Gap(7),
+					style.Align(style.Center),
+					style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+					style.BorderWidth(0, 0, 1, 0),
+				).Children(func() {
+					ui.Icon(kubai.Search()).Style(
+						style.FontSize(13.5),
+						style.TextColor(func() style.Color { return s.pal().IconMuted }),
+						style.NoShrink(true),
+					)
+					in := glassTextInput(s.pal, rx.projectFilterQuery).Placeholder(s.trSig("Search projects…"))
+					in.Key("sidebar-filter-search").Label(s.trSig("Search projects…")).FocusRing(false).AutoFocus().Style(
+						style.PlaceholderColor(func() style.Color { return s.pal().TextSubtle }),
+						style.Grow(1), style.MinWidth(0), style.FontSize(12.5),
+						style.TextColor(func() style.Color { return s.pal().Text }),
+					)
+					ui.Watch(rx.projectFilterFocusRev.Get, func(rev, _ uint64) {
+						if rev > 0 || s.projectFilterFocus {
+							s.projectFilterFocus = false
+							in.Focus()
 						}
-						clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted) }).
-							OnClick(func() { s.projectFilterQuery = ""; s.projectFilterFocus = true })
-					} else {
-						nebulaKbd(c, "Esc", p.TextMuted, p.BorderStrong)
-					}
+					})
+					ui.Show(func() bool { return rx.projectFilterQuery.Get() != "" }, func() {
+						clr := ui.ButtonBase().Key("sidebar-filter-clear-q").Label(s.trSig("Clear search")).Style(
+							style.Width(18), style.Height(18), style.Radius(9),
+							style.Align(style.Center), style.Justify(style.Center),
+							style.NoShrink(true), style.Cursor(style.CursorPointer),
+							style.Dynamic(func() style.Attr {
+								return style.Hover(style.Background(settingsGlassHoverBg(s.pal())))
+							}),
+						)
+						clr.Children(func() {
+							ui.Icon(kubai.X()).Style(
+								style.FontSize(11),
+								style.TextColor(func() style.Color { return s.pal().TextMuted }),
+							)
+						}).OnClick(func() {
+							s.setProjectFilterQuery("")
+							s.requestProjectFilterFocus()
+						})
+					}, func() {
+						layoutKbd(
+							"Esc",
+							func() style.Color { return s.pal().TextMuted },
+							func() style.Color { return s.pal().BorderStrong },
+						)
+					})
 				})
 
-				// Count threads per project for crisp spec 5.1 right-aligned counts.
-				projCounts := make(map[string]int, len(s.snapshot.Projects))
-				for _, th := range s.snapshot.Threads {
-					projCounts[th.ProjectID]++
-				}
+				// Thread counts per project (reactive without rebuilding project rows)
+				projCountsMemo := ui.NewMemoFunc(func() map[string]int {
+					threads := rx.threads.Get()
+					counts := make(map[string]int, len(rx.projects.Get()))
+					for _, th := range threads {
+						counts[th.ProjectID]++
+					}
+					return counts
+				}, nil)
 
 				// Scrollable project list (All projects + active projects sorted pinned-first)
-				q := strings.ToLower(strings.TrimSpace(s.projectFilterQuery))
-				visibleProjects := s.sortedVisibleProjects()
-				var matched []domain.Project
-				for _, pr := range visibleProjects {
-					if q == "" || strings.Contains(strings.ToLower(pr.Name+" "+pr.Path), q) {
-						matched = append(matched, pr)
-					}
+				type filterRowItem struct {
+					key      string
+					isAll    bool
+					isDiv    bool
+					projID   string
+					name     string
+					pinned   bool
+					iconKind string
+					iconName string
+					iconText string
+					iconCol  string
 				}
-				showAllRow := q == "" || strings.Contains(strings.ToLower(s.tr("All projects")+" "+s.tr("Show all projects")+" all projects"), q)
-
-				ui.Scroll(c.Key("sidebar-filter-list")).MaxHeight(272).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
-					listCol := ui.Column(c.Key("sidebar-filter-col")).FillWidth().Padding(5, scrollbarGutter, 5, 5).Gap(1)
-					totalRows := len(matched)
-					if showAllRow {
-						totalRows++
+				type filterListData struct {
+					rows     []filterRowItem
+					projects map[string]domain.Project
+					empty    bool
+				}
+				filterListMemo := ui.NewMemoFunc(func() filterListData {
+					_ = rx.projects.Get()
+					_ = rx.language.Get()
+					q := strings.ToLower(strings.TrimSpace(rx.projectFilterQuery.Get()))
+					visibleProjects := s.sortedVisibleProjects()
+					var matched []domain.Project
+					projMap := make(map[string]domain.Project, len(visibleProjects))
+					for _, pr := range visibleProjects {
+						if q == "" || strings.Contains(strings.ToLower(pr.Name+" "+pr.Path), q) {
+							matched = append(matched, pr)
+							projMap[pr.ID] = pr
+						}
 					}
-					stagger := beginMenuStagger(c, listCol, "sidebar-filter", totalRows, filterRM, filterInstant)
-					rowTr := menuRowReflowTransition(p, filterRM, filterInstant)
-					var hlItems []menuHighlightItem
-					var hlOwned bool
-					hoverKey := ""
+					showAllRow := q == "" || strings.Contains(strings.ToLower(s.tr("All projects")+" "+s.tr("Show all projects")+" all projects"), q)
+					if !showAllRow && len(matched) == 0 {
+						return filterListData{empty: true}
+					}
+					rows := make([]filterRowItem, 0, len(matched)+2)
+					if showAllRow {
+						rows = append(rows, filterRowItem{key: "sidebar-filter-all", isAll: true})
+						if len(matched) > 0 {
+							rows = append(rows, filterRowItem{key: "sidebar-filter-div", isDiv: true})
+						}
+					}
+					for _, pr := range matched {
+						it := filterRowItem{
+							key:    "sidebar-filter-proj-" + pr.ID,
+							projID: pr.ID,
+							name:   pr.Name,
+							pinned: pr.Pinned,
+						}
+						if pr.Icon != nil {
+							it.iconKind = pr.Icon.Kind
+							it.iconName = pr.Icon.Name
+							it.iconText = pr.Icon.Text
+							it.iconCol = pr.Icon.Color
+						}
+						rows = append(rows, it)
+					}
+					return filterListData{rows: rows, projects: projMap}
+				}, nil)
+
+				ui.ScrollView().Key("sidebar-filter-list").Style(
+					style.MaxHeight(272), style.Width(style.Fill),
+				).ScrollbarInsets(style.Pad(4, 0, 4, 0)).Children(func() {
+					listCol := ui.Column().Key("sidebar-filter-col").Style(
+						style.Width(style.Fill), style.Padding(5, scrollbarGutter, 5, 5), style.Gap(1),
+					)
+					hlOwned := ui.NewSignal(false)
+					hoveredKey := ui.NewSignal("")
+					rowEls := make(map[string]ui.Element)
+
+					initData := ui.Untrack(filterListMemo.Get)
+					initCount := 0
+					for _, r := range initData.rows {
+						if !r.isDiv {
+							initCount++
+						}
+					}
+					rm0 := s.reduceMotionPeek()
+					instant0 := s.themeWaveActivePeek() || s.palPeek().InstantTransition
+					stagger := beginMenuStagger(listCol, "sidebar-filter", initCount, rm0, instant0)
+					mountVisIdx := 0
+
+					selectedOptionStyle := func(p palette, rowTr style.Attr) style.Attr {
+						if !glassIsSolid(p.GlassLevel) && !p.Dark {
+							return style.Of(
+								style.Background(settingsGlassActivePillBg(p)),
+								style.BorderWidth(1),
+								style.BorderColor(p.Accent.Alpha(0.32)),
+								style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 5, Spread: 0, Color: p.PrimaryFill.Alpha(0.10)}),
+								rowTr,
+							)
+						}
+						return style.Of(
+							style.Background(settingsGlassActivePillBg(p)),
+							style.BorderWidth(1),
+							style.BorderColor(p.Accent.Alpha(0.32)),
+							rowTr,
+						)
+					}
+
 					listCol.Children(func() {
-						if !showAllRow && len(matched) == 0 {
-							ui.Row(c).FillWidth().Padding(18, 10).Center().Children(func() {
-								ui.Text(c, s.tr("No matching projects.")).FontSize(12.5).TextColor(p.TextMuted)
+						ui.Show(func() bool { return filterListMemo.Get().empty }, func() {
+							ui.Row().Style(
+								style.Width(style.Fill), style.Padding(18, 10),
+								style.Align(style.Center), style.Justify(style.Center),
+							).Children(func() {
+								ui.Text(s.trSig("No matching projects.")).Style(
+									style.FontSize(12.5),
+									style.TextColor(func() style.Color { return s.pal().TextMuted }),
+								)
 							})
-							return
-						}
-
-						visIdx := 0
-						if showAllRow {
-							allSelected := len(selectedIDs) == 0
-							allText := s.tr("All projects")
-							if p.Nebula {
-								allText = s.tr("Show all projects")
-							}
-							allRow := ui.ButtonBase(c.Key("sidebar-filter-all")).Label(s.tr("All projects")).
-								FillWidth().Height(30).Padding(0, 8).Gap(9).Radius(8).
-								AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-							allHov := allRow.Hovered()
-							if allSelected {
-								styleGlassOptionRow(allRow, p, true, false)
-							} else {
-								allRow.Border(1, ui.Transparent)
-								if allHov {
-									paintElasticPillFallback(allRow, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-										paintGlassHoverHighlight(pt, p, pr, 8, alpha)
-									})
+						}, func() {
+							ui.For(func() []filterRowItem {
+								return filterListMemo.Get().rows
+							}, func(it filterRowItem) string {
+								return it.key
+							}, func(it filterRowItem) {
+								if it.isDiv {
+									div := ui.Box().Key(it.key).Style(
+										style.Width(style.Fill), style.Height(1), style.Margin(4, 4),
+										style.Background(func() style.Color { return s.pal().BorderSubtle }),
+									)
+									stagger.Apply(div, mountVisIdx, 1)
+									return
 								}
-							}
-							allRow.Transition(rowTr)
-							stagger.Apply(allRow, visIdx, 1)
-							visIdx++
-							hlItems = append(hlItems, menuHighlightItem{Key: "sidebar-filter-all", El: allRow})
-							if allHov && !allSelected {
-								hoverKey = "sidebar-filter-all"
-							}
-							allRow.Children(func() {
-								ui.Icon(c, kubai.Layers()).FontSize(14).TextColor(p.IconMuted).Shrink(0)
-								ui.Text(c, allText).FontSize(12.5).FontWeight(480).TextColor(p.Text).SingleLine().Grow(1).MinWidth(0)
-								ui.Text(c, fmt.Sprintf("%d", len(s.snapshot.Threads))).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-							}).OnClick(func() {
-								s.clearProjectFilter()
-								s.filterMenuOpen = false
-							})
-							if len(matched) > 0 {
-								div := ui.Box(c).FillWidth().Height(1).Margin(4, 4).Background(p.BorderSubtle)
-								stagger.Apply(div, visIdx, 1)
-							}
-						}
 
-						for _, pr := range matched {
-							proj := pr
-							isSelected := s.isProjectFiltered(proj.ID)
-							actionClicked := false
-							rowKey := "sidebar-filter-proj-" + proj.ID
-
-							row := ui.ButtonBase(c.Key(rowKey)).Label(s.tr("Filter by project")+": "+proj.Name).
-								FillWidth().Height(30).Padding(0, 6, 0, 8).Gap(8).Radius(8).
-								AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-							rowHov := row.Hovered()
-							if isSelected {
-								styleGlassOptionRow(row, p, true, false)
-							} else {
-								row.Border(1, ui.Transparent)
-								if rowHov {
-									paintElasticPillFallback(row, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-										paintGlassHoverHighlight(pt, p, pr, 8, alpha)
+								if it.isAll {
+									allSelected := func() bool { return len(selState.Get().ids) == 0 }
+									allHov := ui.NewSignal(false)
+									allRow := ui.ButtonBase().Key("sidebar-filter-all").Label(s.trSig("All projects")).Style(
+										style.Width(style.Fill), style.Height(30), style.Padding(0, 8), style.Gap(9),
+										style.Radius(8), style.Align(style.Center), style.Justify(style.Start),
+										style.Cursor(style.CursorPointer),
+										style.Dynamic(func() style.Attr {
+											p := s.pal()
+											rowTr := menuRowReflowTransition(p, s.reduceMotion(), s.themeWaveActive())
+											if allSelected() {
+												return selectedOptionStyle(p, rowTr)
+											}
+											return style.Of(
+												style.Background(style.Transparent),
+												style.BorderWidth(1),
+												style.BorderColor(style.Transparent),
+												rowTr,
+											)
+										}),
+									)
+									allRow.OnHover(func(in bool) {
+										allHov.Set(in)
+										if in {
+											hoveredKey.Set("sidebar-filter-all")
+										} else if hoveredKey.Peek() == "sidebar-filter-all" {
+											hoveredKey.Set("")
+										}
 									})
+									paintElasticPillFallbackReactive(
+										allRow,
+										func() bool { return allHov.Get() && !allSelected() },
+										hlOwned.Get,
+										0,
+										func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+											paintGlassHoverHighlight(pt, s.palPeek(), pr, 8, alpha)
+										},
+									)
+									stagger.Apply(allRow, mountVisIdx, 1)
+									mountVisIdx++
+									rowEls["sidebar-filter-all"] = allRow
+									ui.OnCleanup(func() {
+										if rowEls["sidebar-filter-all"] == allRow {
+											delete(rowEls, "sidebar-filter-all")
+										}
+									})
+									allRow.Children(func() {
+										ui.Icon(kubai.Layers()).Style(
+											style.FontSize(14),
+											style.TextColor(func() style.Color { return s.pal().IconMuted }),
+											style.NoShrink(true),
+										)
+										ui.Text(func() string {
+											_ = rx.language.Get()
+											if s.pal().Nebula {
+												return s.tr("Show all projects")
+											}
+											return s.tr("All projects")
+										}).Style(
+											style.FontSize(12.5), style.FontWeight(480),
+											style.TextColor(func() style.Color { return s.pal().Text }),
+											style.SingleLine(true), style.Grow(1), style.MinWidth(0),
+										)
+										ui.Text(func() string {
+											return fmt.Sprintf("%d", len(rx.threads.Get()))
+										}).Style(
+											style.FontSize(11), style.FontFeatures("tnum"),
+											style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+											style.SingleLine(true), style.NoShrink(true),
+										)
+									}).OnClick(func() {
+										s.clearProjectFilter()
+										s.syncAfterFilterChange()
+										s.setFilterMenuOpen(false)
+									})
+									return
 								}
-							}
-							row.Transition(rowTr)
-							stagger.Apply(row, visIdx, 1)
-							visIdx++
-							hlItems = append(hlItems, menuHighlightItem{Key: rowKey, El: row})
-							if rowHov && !isSelected {
-								hoverKey = rowKey
-							}
-							row.Children(func() {
-								nebulaCheckbox(c, p, isSelected)
-								projectBadge(c, proj, p.Dark, 16)
-								ui.Text(c, proj.Name).FontSize(12.5).FontWeight(480).TextColor(p.Text).
-									SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 
-								// Right actions on hover (Settings + Pin) or clean thread count when idle
-								if rowHov {
-									ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-										cfgBtn := ui.ButtonBase(c.Key("sidebar-filter-cfg-"+proj.ID)).Label(s.tr("Project settings")+": "+proj.Name).
-											Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-										if cfgBtn.Hovered() {
-											cfgBtn.Background(settingsGlassHoverBg(p))
-										}
-										cfgBtn.Children(func() {
-											ui.Icon(c, kubai.Settings()).FontSize(12.5).TextColor(p.IconMuted)
-										})
-										overlay.Tooltip(c, cfgBtn, s.tr("Project settings"), overlay.TooltipProps{})
-										if cfgBtn.Clicked() {
-											actionClicked = true
-											filterPressedOutside = true
-											s.openProjectSettings(proj.ID)
-										}
+								proj := filterListMemo.Peek().projects[it.projID]
+								if proj.ID == "" {
+									proj = s.projectFor(it.projID)
+								}
+								rowKey := it.key
+								isSelected := func() bool {
+									_ = selState.Get()
+									return s.isProjectFiltered(proj.ID)
+								}
+								rowHov := ui.NewSignal(false)
+								actionClicked := false
 
-										pinTip := s.tr("Pin project")
-										if proj.Pinned {
-											pinTip = s.tr("Unpin project")
+								row := ui.ButtonBase().Key(rowKey).Label(func() string {
+									_ = rx.language.Get()
+									return s.tr("Filter by project") + ": " + proj.Name
+								}).Style(
+									style.Width(style.Fill), style.Height(30), style.Padding(0, 6, 0, 8), style.Gap(8),
+									style.Radius(8), style.Align(style.Center), style.Justify(style.Start),
+									style.Cursor(style.CursorPointer),
+									style.Dynamic(func() style.Attr {
+										p := s.pal()
+										rowTr := menuRowReflowTransition(p, s.reduceMotion(), s.themeWaveActive())
+										if isSelected() {
+											return selectedOptionStyle(p, rowTr)
 										}
-										pinBtn := ui.ButtonBase(c.Key("sidebar-filter-pin-"+proj.ID)).Label(pinTip+": "+proj.Name).
-											Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-										if pinBtn.Hovered() {
-											pinBtn.Background(settingsGlassHoverBg(p))
-										}
-										pinCol := p.IconMuted
-										if proj.Pinned {
-											pinCol = p.Accent
-										}
-										pinBtn.Children(func() {
-											ui.Icon(c, kubai.Pin()).FontSize(12.5).TextColor(pinCol)
-										})
-										overlay.Tooltip(c, pinBtn, pinTip, overlay.TooltipProps{})
-										if pinBtn.Clicked() {
-											actionClicked = true
-											nextPinned := !proj.Pinned
-											s.updateProject(app.ProjectUpdateParams{
-												ProjectID: proj.ID,
-												Pinned:    &nextPinned,
+										return style.Of(
+											style.Background(style.Transparent),
+											style.BorderWidth(1),
+											style.BorderColor(style.Transparent),
+											rowTr,
+										)
+									}),
+								)
+								row.OnHover(func(in bool) {
+									rowHov.Set(in)
+									if in {
+										hoveredKey.Set(rowKey)
+									} else if hoveredKey.Peek() == rowKey {
+										hoveredKey.Set("")
+									}
+								})
+								paintElasticPillFallbackReactive(
+									row,
+									func() bool { return rowHov.Get() && !isSelected() },
+									hlOwned.Get,
+									0,
+									func(pt *ui.Painter, pr ui.Rect, alpha float32) {
+										paintGlassHoverHighlight(pt, s.palPeek(), pr, 8, alpha)
+									},
+								)
+								stagger.Apply(row, mountVisIdx, 1)
+								mountVisIdx++
+								rowEls[rowKey] = row
+								ui.OnCleanup(func() {
+									if rowEls[rowKey] == row {
+										delete(rowEls, rowKey)
+									}
+								})
+
+								row.Children(func() {
+									nebulaCheckbox(s.pal, isSelected)
+									projectBadge(proj, func() bool { return s.pal().Dark }, 16)
+									ui.Text(proj.Name).Style(
+										style.FontSize(12.5), style.FontWeight(480),
+										style.TextColor(func() style.Color { return s.pal().Text }),
+										style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+									)
+
+									// Right actions on hover (Settings + Pin) or clean thread count when idle
+									ui.Show(rowHov.Get, func() {
+										ui.Row().Style(style.Gap(2), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+											cfgBtn := ui.ButtonBase().Key("sidebar-filter-cfg-"+proj.ID).Label(func() string {
+												_ = rx.language.Get()
+												return s.tr("Project settings") + ": " + proj.Name
+											}).Style(
+												style.Width(22), style.Height(22), style.Radius(6),
+												style.Align(style.Center), style.Justify(style.Center),
+												style.Cursor(style.CursorPointer),
+												style.Dynamic(func() style.Attr {
+													p := s.pal()
+													return style.Of(
+														style.Hover(style.Background(settingsGlassHoverBg(p))),
+														p.TransitionAttr,
+													)
+												}),
+											)
+											cfgBtn.Children(func() {
+												ui.Icon(kubai.Settings()).Style(
+													style.FontSize(12.5),
+													style.TextColor(func() style.Color { return s.pal().IconMuted }),
+												)
 											})
-										}
-									})
-								} else {
-									ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
-										if proj.Pinned {
-											ui.Icon(c, kubai.Pin()).FontSize(11).TextColor(p.Accent).Shrink(0)
-										}
-										ui.Text(c, fmt.Sprintf("%d", projCounts[proj.ID])).FontSize(11).FontFeatures("tnum").
-											TextColor(p.TextSubtle).SingleLine()
-									})
-								}
-							})
+											overlay.Tooltip(cfgBtn, s.trSig("Project settings"), overlay.TooltipProps{})
+											cfgBtn.OnClick(func() {
+												actionClicked = true
+												popFocus.MarkPressedOutside()
+												s.setFilterMenuOpen(false)
+												s.openProjectSettings(proj.ID)
+												s.syncAfterOpenSettings()
+											})
 
-							if row.Clicked() && !actionClicked {
-								if c.Modifiers()&ui.Shift != 0 {
-									s.toggleProjectFilterKey(proj.ID)
-								} else {
-									s.setSingleProjectFilter(proj.ID)
-									s.filterMenuOpen = false
-								}
+											pinTipFn := func() string {
+												_ = rx.language.Get()
+												if proj.Pinned {
+													return s.tr("Unpin project")
+												}
+												return s.tr("Pin project")
+											}
+											pinBtn := ui.ButtonBase().Key("sidebar-filter-pin-"+proj.ID).Label(func() string {
+												return pinTipFn() + ": " + proj.Name
+											}).Style(
+												style.Width(22), style.Height(22), style.Radius(6),
+												style.Align(style.Center), style.Justify(style.Center),
+												style.Cursor(style.CursorPointer),
+												style.Dynamic(func() style.Attr {
+													p := s.pal()
+													return style.Of(
+														style.Hover(style.Background(settingsGlassHoverBg(p))),
+														p.TransitionAttr,
+													)
+												}),
+											)
+											pinBtn.Children(func() {
+												ui.Icon(kubai.Pin()).Style(
+													style.FontSize(12.5),
+													style.TextColor(func() style.Color {
+														p := s.pal()
+														if proj.Pinned {
+															return p.Accent
+														}
+														return p.IconMuted
+													}),
+												)
+											})
+											overlay.Tooltip(pinBtn, pinTipFn, overlay.TooltipProps{})
+											pinBtn.OnClick(func() {
+												actionClicked = true
+												nextPinned := !proj.Pinned
+												s.updateProject(app.ProjectUpdateParams{
+													ProjectID: proj.ID,
+													Pinned:    &nextPinned,
+												})
+											})
+										})
+									}, func() {
+										ui.Row().Style(style.Gap(5), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+											if proj.Pinned {
+												ui.Icon(kubai.Pin()).Style(
+													style.FontSize(11),
+													style.TextColor(func() style.Color { return s.pal().Accent }),
+													style.NoShrink(true),
+												)
+											}
+											ui.Text(func() string {
+												return fmt.Sprintf("%d", projCountsMemo.Get()[proj.ID])
+											}).Style(
+												style.FontSize(11), style.FontFeatures("tnum"),
+												style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+												style.SingleLine(true),
+											)
+										})
+									})
+								})
+
+								row.OnClick(func() {
+									if actionClicked {
+										actionClicked = false
+										return
+									}
+									if c.Modifiers()&ui.Shift != 0 {
+										s.toggleProjectFilterKey(proj.ID)
+										s.syncAfterFilterChange()
+									} else {
+										s.setSingleProjectFilter(proj.ID)
+										s.syncAfterFilterChange()
+										s.setFilterMenuOpen(false)
+									}
+								})
+							})
+						})
+					})
+
+					activeHoverKey := func() string {
+						data := filterListMemo.Get()
+						if data.empty {
+							return ""
+						}
+						hk := hoveredKey.Get()
+						if hk == "" {
+							return ""
+						}
+						if hk == "sidebar-filter-all" {
+							if len(selState.Get().ids) == 0 {
+								return ""
+							}
+							if _, ok := rowEls[hk]; !ok {
+								return ""
+							}
+							return hk
+						}
+						if strings.HasPrefix(hk, "sidebar-filter-proj-") {
+							pid := strings.TrimPrefix(hk, "sidebar-filter-proj-")
+							if _, ok := data.projects[pid]; !ok {
+								return ""
+							}
+							_ = selState.Get()
+							if s.isProjectFiltered(pid) {
+								return ""
 							}
 						}
-					})
-					hlSnap := attachSlidingMenuHighlight(listCol, "sidebar-filter-hl", hoverKey, hlItems, menuHighlightOpts{
-						Radius:       8,
-						ReduceMotion: filterRM,
-						Instant:      filterInstant,
-					}, func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
-						paintGlassHoverHighlight(pt, p, pr, 8, alpha)
-					})
-					hlOwned = hlSnap.Active
+						return hk
+					}
+					attachSlidingMenuHighlightReactive(
+						listCol, "sidebar-filter-hl",
+						activeHoverKey,
+						func() []menuHighlightItem {
+							rows := filterListMemo.Peek().rows
+							out := make([]menuHighlightItem, 0, len(rows))
+							for _, r := range rows {
+								if r.isDiv {
+									continue
+								}
+								if el, ok := rowEls[r.key]; ok {
+									out = append(out, menuHighlightItem{Key: r.key, El: el})
+								}
+							}
+							return out
+						},
+						func() menuHighlightOpts {
+							p := s.pal()
+							return menuHighlightOpts{
+								Radius:       8,
+								ReduceMotion: s.reduceMotion(),
+								Instant:      s.themeWaveActive() || p.InstantTransition,
+							}
+						},
+						hlOwned,
+						func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
+							paintGlassHoverHighlight(pt, s.palPeek(), pr, 8, alpha)
+						},
+					)
 				})
 
 				// Bottom strip (Spec 5.1, Screen 09): Shift multi-select hint + Project settings + Add project
-				ui.Column(c).FillWidth().BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-					if !p.Nebula {
-						actRow := ui.ButtonBase(c.Key("sidebar-filter-active")).Label(s.tr("Active only")).
-							FillWidth().Height(30).Padding(0, 10).Gap(8).AlignItems(ui.Center).Justify(ui.Start).
-							Cursor(ui.CursorPointer).Transition(p.Transition)
-						if actRow.Hovered() {
-							actRow.Background(p.SurfaceHover)
-						}
+				ui.Column().Style(
+					style.Width(style.Fill),
+					style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+					style.BorderWidth(1, 0, 0, 0),
+				).Children(func() {
+					ui.Show(func() bool { return !s.pal().Nebula }, func() {
+						actRow := ui.ButtonBase().Key("sidebar-filter-active").Label(s.trSig("Active only")).Style(
+							style.Width(style.Fill), style.Height(30), style.Padding(0, 10), style.Gap(8),
+							style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer),
+							style.Dynamic(func() style.Attr {
+								p := s.pal()
+								return style.Of(
+									style.Hover(style.Background(p.SurfaceHover)),
+									p.TransitionAttr,
+								)
+							}),
+						)
 						actRow.Children(func() {
-							nebulaCheckbox(c, p, s.filterActiveOnly)
-							ui.Text(c, s.tr("Active only")).FontSize(12).TextColor(p.Text).SingleLine().Grow(1)
-						}).OnClick(func() { s.filterActiveOnly = !s.filterActiveOnly })
-					}
-					ui.Row(c).FillWidth().Padding(5, 10, 2, 10).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, s.tr("Hold Shift to multi-select")).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+							nebulaCheckbox(s.pal, rx.filterActiveOnly)
+							ui.Text(s.trSig("Active only")).Style(
+								style.FontSize(12),
+								style.TextColor(func() style.Color { return s.pal().Text }),
+								style.SingleLine(true), style.Grow(1),
+							)
+						}).OnClick(func() {
+							s.setFilterActiveOnly(!rx.filterActiveOnly.Peek())
+						})
 					})
-					ui.Row(c).FillWidth().Height(30).Padding(0, 6, 4, 6).Gap(4).AlignItems(ui.Center).Children(func() {
-						settingsBtn := ui.ButtonBase(c.Key("sidebar-filter-settings")).Label(s.tr("Project settings")).
-							Height(24).Padding(0, 7).Gap(5).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if settingsBtn.Hovered() {
-							settingsBtn.Background(p.SurfaceHover)
-						}
+					ui.Row().Style(style.Width(style.Fill), style.Padding(5, 10, 2, 10), style.Align(style.Center)).Children(func() {
+						ui.Text(s.trSig("Hold Shift to multi-select")).Style(
+							style.FontSize(10.5),
+							style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+							style.SingleLine(true),
+						)
+					})
+					ui.Row().Style(style.Width(style.Fill), style.Height(30), style.Padding(0, 6, 4, 6), style.Gap(4), style.Align(style.Center)).Children(func() {
+						settingsBtn := ui.ButtonBase().Key("sidebar-filter-settings").Label(s.trSig("Project settings")).Style(
+							style.Height(24), style.Padding(0, 7), style.Gap(5), style.Radius(6),
+							style.Align(style.Center), style.Cursor(style.CursorPointer),
+							style.Dynamic(func() style.Attr {
+								p := s.pal()
+								return style.Of(
+									style.Hover(style.Background(p.SurfaceHover)),
+									p.TransitionAttr,
+								)
+							}),
+						)
 						settingsBtn.Children(func() {
-							ui.Icon(c, kubai.Settings()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-							ui.Text(c, s.tr("Project settings")).FontSize(11.5).FontWeight(500).TextColor(p.TextMuted).SingleLine()
+							ui.Icon(kubai.Settings()).Style(
+								style.FontSize(12),
+								style.TextColor(func() style.Color { return s.pal().IconMuted }),
+								style.NoShrink(true),
+							)
+							ui.Text(s.trSig("Project settings")).Style(
+								style.FontSize(11.5), style.FontWeight(500),
+								style.TextColor(func() style.Color { return s.pal().TextMuted }),
+								style.SingleLine(true),
+							)
 						}).OnClick(func() {
 							targetProj := ""
-							if len(selectedIDs) > 0 {
-								targetProj = selectedIDs[0]
+							if ids := s.activeFilterProjectIDs(); len(ids) > 0 {
+								targetProj = ids[0]
 							} else if cur, ok := s.current(); ok && cur.ProjectID != "" {
 								targetProj = cur.ProjectID
-							} else if len(visibleProjects) > 0 {
-								targetProj = visibleProjects[0].ID
+							} else if vis := s.sortedVisibleProjects(); len(vis) > 0 {
+								targetProj = vis[0].ID
 							}
-							filterPressedOutside = true
-							s.filterMenuOpen = false
+							popFocus.MarkPressedOutside()
+							s.setFilterMenuOpen(false)
 							s.openProjectSettings(targetProj)
+							s.syncAfterOpenSettings()
 						})
 
-						ui.Spacer(c)
+						ui.Spacer()
 
-						addProjBtn := ui.ButtonBase(c.Key("sidebar-filter-add-proj")).Label(s.tr("Add project")).
-							Height(24).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if addProjBtn.Hovered() {
-							addProjBtn.Background(p.SurfaceHover)
-						}
+						addProjBtn := ui.ButtonBase().Key("sidebar-filter-add-proj").Label(s.trSig("Add project")).Style(
+							style.Height(24), style.Padding(0, 7), style.Gap(4), style.Radius(6),
+							style.Align(style.Center), style.Cursor(style.CursorPointer),
+							style.Dynamic(func() style.Attr {
+								p := s.pal()
+								return style.Of(
+									style.Hover(style.Background(p.SurfaceHover)),
+									p.TransitionAttr,
+								)
+							}),
+						)
 						addProjBtn.Children(func() {
-							ui.Icon(c, kubai.FolderPlus()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-							ui.Text(c, s.tr("Add project")).FontSize(11.5).FontWeight(520).TextColor(p.TextMuted).SingleLine()
+							ui.Icon(kubai.FolderPlus()).Style(
+								style.FontSize(12),
+								style.TextColor(func() style.Color { return s.pal().IconMuted }),
+								style.NoShrink(true),
+							)
+							ui.Text(s.trSig("Add project")).Style(
+								style.FontSize(11.5), style.FontWeight(520),
+								style.TextColor(func() style.Color { return s.pal().TextMuted }),
+								style.SingleLine(true),
+							)
 						}).OnClick(func() {
-							filterPressedOutside = true
-							s.filterMenuOpen = false
+							popFocus.MarkPressedOutside()
+							s.setFilterMenuOpen(false)
 							s.pickProject()
+							s.setPickerOpen(s.picker.open)
+							s.bumpPicker()
 						})
 					})
 				})
 			})
 		})
-	})
-	syncPopoverFocus(trigger, "sidebar-filter-pop", s.filterMenuOpen, filterPanelFocusWithin, filterPressedOutside)
+	}, ui.Placement{Side: ui.SideBottom, Align: style.Start, Offset: 6})
 }
 
 func (s *desktop) filteredInboxThreads(query string) []domain.Thread {
@@ -1541,11 +3167,19 @@ func (s *desktop) splitInboxThreads(query string) (active, settled []domain.Thre
 	return active, settled
 }
 
-func (s *desktop) threadContextMenu(c *ui.Context, p palette, target ui.Element, t domain.Thread, branch string, settled bool) {
-	items := func() []overlay.MenuItem { return s.threadMenuItems(t, branch, settled) }
-	if key := liquidContextMenu(c, target, items, p, s.themeWave.active); key != "" {
-		s.handleThreadMenu(c, key, t, branch, settled)
+func (s *desktop) threadContextMenu(target ui.Element, t domain.Thread, branch string, settled bool) {
+	rx := s.rxInit()
+	items := func() []overlay.MenuItem {
+		_ = rx.language.Get()
+		_ = rx.projects.Get()
+		_ = rx.filterProject.Get()
+		_ = rx.prefsRev.Get()
+		_ = rx.titleGenRev.Get()
+		return s.threadMenuItems(t, branch, settled)
 	}
+	liquidContextMenu(target, items, s.pal, s.themeWaveActive, func(key string) {
+		s.handleThreadMenu(key, t, branch, settled)
+	})
 }
 
 // threadMenuItems is shared by the row context menu and the sidebar 更多 button.
@@ -1591,7 +3225,7 @@ func (s *desktop) threadMenuItems(t domain.Thread, branch string, settled bool) 
 	return items
 }
 
-func (s *desktop) handleThreadMenu(c *ui.Context, key string, t domain.Thread, branch string, settled bool) {
+func (s *desktop) handleThreadMenu(key string, t domain.Thread, branch string, settled bool) {
 	proj := s.projectFor(t.ProjectID)
 	switch key {
 	case "toggle-settle":
@@ -1608,12 +3242,14 @@ func (s *desktop) handleThreadMenu(c *ui.Context, key string, t domain.Thread, b
 		} else {
 			s.setSingleProjectFilter(proj.ID)
 		}
+		s.syncAfterFilterChange()
 	case "project-settings":
 		s.openProjectSettings(proj.ID)
+		s.syncAfterOpenSettings()
 	case "copy-branch":
-		c.WriteClipboard(branch)
+		ui.Current().Clipboard().SetText(branch)
 	case "copy-wt":
-		c.WriteClipboard(t.Worktree)
+		ui.Current().Clipboard().SetText(t.Worktree)
 	}
 }
 
@@ -1687,176 +3323,336 @@ func displayThreadBranch(t domain.Thread, proj domain.Project) string {
 	return b
 }
 
-func (s *desktop) sessionCard(c *ui.Context, p palette, t domain.Thread, now time.Time) {
-	selected := t.ID == s.visibleSessionSelection()
-	proj := s.projectFor(t.ProjectID)
-	state := s.threadState(t.ID)
-	relTime := s.formatRelativeTime(now, s.threadActivityTime(t.ID))
-	rawBranch := strings.TrimSpace(t.Branch)
-	if rawBranch == "" {
-		rawBranch = strings.TrimSpace(proj.Branch)
-	}
-	displayBranch := displayThreadBranch(t, proj)
+func (s *desktop) sessionCard(t domain.Thread) {
+	c := ui.Current()
+	rx := s.rxInit()
+	selected := ui.NewMemo(func() bool {
+		return rx.selectedSel.Is(t.ID) && !rx.composingNew.Get() && rx.workbenchMode.Get() == workbenchSessions
+	})
+	hovered := ui.NewSignal(false)
+	projMemo := ui.NewMemoFunc(func() domain.Project {
+		return s.projectForReactive(t.ProjectID)
+	}, func(a, b domain.Project) bool {
+		return a.ID == b.ID && a.Name == b.Name && a.Branch == b.Branch && a.Path == b.Path && a.Icon == b.Icon
+	})
+	stateMemo := ui.NewMemo(func() domain.State {
+		return s.threadStateReactive(t.ID)
+	})
+	relTime := ui.NewMemo(func() string {
+		_ = rx.runsRev.Get()
+		_ = rx.language.Get()
+		return s.formatRelativeTime(c.Now(), s.threadActivityTime(t.ID))
+	})
 
 	actionClicked := false
-	cardTr := sidebarRowTransition(p, c.Preferences().ReduceMotion || s.prefs.ReduceMotion)
-	card := ui.ButtonBase(c.Key(t.ID)).Label(t.Title).Column().AlignItems(ui.Stretch).Justify(ui.Start).
-		FillWidth().Padding(8, 10, 8, 11).Gap(5).Radius(8).Cursor(ui.CursorPointer).Transition(cardTr)
-
-	switch {
-	case selected:
-		selBorder := p.Border
-		if p.Dark {
-			selBorder = p.BorderStrong.Alpha(0.85)
-		}
-		card.Background(p.SidebarRowSelected).Border(1, selBorder).Clip()
-		card.Draw(func(pt *ui.Painter, r ui.Rect) {
-			barH := max(float32(0), r.H-20)
-			if barH > 4 {
-				pt.Fill(ui.Rect{X: r.X + 2.5, Y: r.Y + 10, W: 2, H: barH}, p.Primary.Alpha(0.82), 1)
+	card := ui.ButtonBase().Key(t.ID).Label(t.Title).Style(
+		style.Direction(style.Vertical),
+		style.Align(style.Stretch),
+		style.Justify(style.Start),
+		style.Width(style.Fill),
+		style.Padding(8, 10, 8, 11),
+		style.Gap(5),
+		style.Radius(8),
+		style.BorderWidth(1),
+		style.Cursor(style.CursorPointer),
+		style.Dynamic(func() style.Attr {
+			p := s.pal()
+			tr := sidebarRowTransition(p, s.reduceMotion())
+			if selected.Get() {
+				selBorder := p.Border
+				if p.Dark {
+					selBorder = p.BorderStrong.Alpha(0.85)
+				}
+				return style.Of(
+					style.Background(p.SidebarRowSelected),
+					style.BorderColor(selBorder),
+					style.Overflow(style.Clip),
+					tr,
+				)
 			}
-		})
-	case card.Hovered():
-		card.Background(p.SidebarRowHover).Border(1, ui.Transparent)
-	default:
-		card.Background(ui.Transparent).Border(1, ui.Transparent)
-	}
+			return style.Of(
+				style.Background(style.Transparent),
+				style.BorderColor(style.Transparent),
+				style.Hover(style.Background(p.SidebarRowHover)),
+				tr,
+			)
+		}),
+	)
+	card.OnHover(hovered.Set)
+
+	ui.Effect(func() {
+		_ = selected.Get()
+		_ = s.pal()
+		card.Repaint()
+	})
+	card.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if !selected.Peek() {
+			return
+		}
+		p := s.palPeek()
+		barH := max(float32(0), r.H-20)
+		if barH > 4 {
+			pt.Fill(ui.Rect{X: r.X + 2.5, Y: r.Y + 10, W: 2, H: barH}, p.Primary.Alpha(0.82), 1)
+		}
+	})
+
+	type cardStatusMode int
+	const (
+		cardStatusDefault cardStatusMode = iota
+		cardStatusRunning
+		cardStatusArchive
+	)
+	statusMode := ui.NewMemo(func() cardStatusMode {
+		st := stateMemo.Get()
+		if st == domain.Running || st == domain.Dispatching {
+			return cardStatusRunning
+		}
+		canSettle := st != domain.Cancelling && st != domain.NeedsReconcile && st != domain.Queued
+		if hovered.Get() && canSettle {
+			return cardStatusArchive
+		}
+		return cardStatusDefault
+	})
 
 	card.Children(func() {
 		// Row 1: Fixed 20px height so hovering in/out (relative time <-> settle action) never shifts card height.
-		ui.Row(c).FillWidth().Height(20).AlignItems(ui.Center).Gap(6).Children(func() {
-			projectBadge(c, proj, p.Dark, 17)
-			projCol := p.TextMuted
-			if selected {
-				projCol = p.Text.Mix(p.TextMuted, 0.45)
-			}
-			ui.Text(c, proj.Name).FontSize(12).FontWeight(520).TextColor(projCol).
-				SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+		ui.Row().Style(style.Width(style.Fill), style.Height(20), style.Align(style.Center), style.Gap(6)).Children(func() {
+			ui.DynamicOn(func() string {
+				pr := projMemo.Get()
+				return pr.ID + "|" + pr.Name
+			}, func(_ string) {
+				projectBadge(projMemo.Peek(), func() bool { return s.pal().Dark }, 17)
+			})
+			ui.Text(func() string { return projMemo.Get().Name }).Style(
+				style.FontSize(12), style.FontWeight(520),
+				style.TextColor(func() style.Color {
+					p := s.pal()
+					if selected.Get() {
+						return p.Text.Mix(p.TextMuted, 0.45)
+					}
+					return p.TextMuted
+				}),
+				style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0), style.Grow(1),
+			)
 
-			canSettle := state != domain.Running && state != domain.Dispatching && state != domain.Cancelling && state != domain.NeedsReconcile && state != domain.Queued
-			switch {
-			case state == domain.Running || state == domain.Dispatching:
-				ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
-					cardMode := orbWorking
-					if activeRun, ok := s.active(t.ID); ok {
-						var hist []domain.Entry
-						if sv := s.sessions[t.ID]; sv != nil {
-							hist = sv.history
-						}
-						cardMode = inferActiveOrbMode(hist, activeRun.ID, activeRun.State)
-					}
-					thinkingLogoOrb(c, "card-orb-"+t.ID, cardMode, 16, true, thinkingLogoSpec{
-						Brand:     modelBrandSlug(t.Runtime, s.effectiveThreadModel(t)),
-						Effort:    s.effectiveThreadEffort(t),
-						Dark:      p.Dark,
-						Theme:     p,
-						StartMark: true,
-					}, p.Text, ui.Element{}, 0, 0)
-					lbl := s.tr("Active")
-					if relTime != "" {
-						lbl += " " + relTime
-					}
-					ui.Text(c, lbl).FontSize(11).FontWeight(560).TextColor(p.Text).SingleLine()
-				})
-			case card.Hovered() && canSettle:
-				settleBtn := ui.ButtonBase(c.Key("settle-"+t.ID)).Label(s.tr("Archive session")).
-					Height(20).Padding(0, 6).Gap(3).Radius(6).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
-				if settleBtn.Hovered() {
-					settleBtn.Background(p.SurfaceHover)
+			ui.DynamicOn(statusMode.Get, func(mode cardStatusMode) {
+				switch mode {
+				case cardStatusRunning:
+					ui.Row().Style(style.Gap(5), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+						ui.Dynamic(func() {
+							p := s.pal()
+							_ = rx.runsRev.Get()
+							cardMode := orbWorking
+							if activeRun, ok := s.active(t.ID); ok {
+								var hist []domain.Entry
+								if sv := s.sessions[t.ID]; sv != nil {
+									hist = sv.history
+								}
+								cardMode = inferActiveOrbMode(hist, activeRun.ID, activeRun.State)
+							}
+							thinkingLogoOrb("card-orb-"+t.ID, cardMode, 16, true, thinkingLogoSpec{
+								Brand:     modelBrandSlug(t.Runtime, s.effectiveThreadModel(t)),
+								Effort:    s.effectiveThreadEffort(t),
+								Dark:      p.Dark,
+								Theme:     p,
+								StartMark: true,
+							}, p.Text, ui.Element{}, 0, 0)
+						})
+						ui.Text(func() string {
+							_ = rx.language.Get()
+							lbl := s.tr("Active")
+							if rt := relTime.Get(); rt != "" {
+								lbl += " " + rt
+							}
+							return lbl
+						}).Style(
+							style.FontSize(11), style.FontWeight(560),
+							style.TextColor(func() style.Color { return s.pal().Text }),
+							style.SingleLine(true),
+						)
+					})
+				case cardStatusArchive:
+					settleBtn := ui.ButtonBase().Key("settle-"+t.ID).Label(s.trSig("Archive session")).Style(
+						style.Height(20), style.Padding(0, 6), style.Gap(3), style.Radius(6),
+						style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+						style.Dynamic(func() style.Attr {
+							return style.Hover(style.Background(s.pal().SurfaceHover))
+						}),
+					)
+					settleBtn.Children(func() {
+						ui.Icon(kubai.Archive()).Style(
+							style.FontSize(11.5),
+							style.TextColor(func() style.Color { return s.pal().TextMuted }),
+							style.NoShrink(true),
+						)
+						ui.Text(s.trSig("Archive")).Style(
+							style.FontSize(11), style.FontWeight(500),
+							style.TextColor(func() style.Color { return s.pal().TextMuted }),
+							style.SingleLine(true),
+						)
+					})
+					overlay.Tooltip(settleBtn, s.trSig("Archive session"), overlay.TooltipProps{})
+					settleBtn.OnClick(func() {
+						actionClicked = true
+						s.confirmArchiveThread(t)
+					})
+				default:
+					ui.Show(func() bool { return stateMemo.Get() == domain.Failed }, func() {
+						feedback.Badge(feedback.BadgeProps{Status: feedback.BadgeError}, nil).Style(style.AlignSelf(style.Center))
+					})
+					ui.Show(func() bool {
+						st := stateMemo.Get()
+						return st == domain.Cancelling || st == domain.NeedsReconcile
+					}, func() {
+						feedback.Badge(feedback.BadgeProps{Status: feedback.BadgeWarning}, nil).Style(style.AlignSelf(style.Center))
+					})
+					ui.Show(func() bool { return relTime.Get() != "" }, func() {
+						ui.Text(relTime.Get).Style(
+							style.FontSize(11), style.FontFeatures("tnum"),
+							style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+							style.SingleLine(true), style.NoShrink(true),
+						)
+					})
 				}
-				settleBtn.Children(func() {
-					ui.Icon(c, kubai.Archive()).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
-					ui.Text(c, s.tr("Archive")).FontSize(11).FontWeight(500).TextColor(p.TextMuted).SingleLine()
-				})
-				overlay.Tooltip(c, settleBtn, s.tr("Archive session"), overlay.TooltipProps{})
-				if settleBtn.Clicked() {
-					actionClicked = true
-					s.confirmArchiveThread(t)
-				}
-			default:
-				if state == domain.Failed {
-					feedback.Badge(c, feedback.BadgeProps{Status: feedback.BadgeError}, nil).AlignSelf(ui.Center)
-				} else if state == domain.Cancelling || state == domain.NeedsReconcile {
-					feedback.Badge(c, feedback.BadgeProps{Status: feedback.BadgeWarning}, nil).AlignSelf(ui.Center)
-				}
-				if relTime != "" {
-					ui.Text(c, relTime).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				}
-			}
+			})
 		})
 
 		// Row 2: Crisp Thread Title
-		titleColor := p.Text
-		if !selected && !card.Hovered() {
-			titleColor = p.Text.Mix(p.TextMuted, 0.14)
-		}
-		ui.Text(c, t.Title).FontSize(13).FontWeight(480).TextColor(titleColor).LineHeight(1.36).
-			MaxLines(2).Ellipsis("…").MinWidth(0)
+		ui.Text(t.Title).Style(
+			style.FontSize(13), style.FontWeight(480),
+			style.TextColor(func() style.Color {
+				p := s.pal()
+				if !selected.Get() && !hovered.Get() {
+					return p.Text.Mix(p.TextMuted, 0.14)
+				}
+				return p.Text
+			}),
+			style.LineHeight(1.36), style.MaxLines(2), style.Ellipsis("…"), style.MinWidth(0),
+		)
 
 		// Row 3: Branch Name or Local Folder (+ optional Task pill) | Full-color AI Brand Logo
-		ui.Row(c).FillWidth().Height(18).AlignItems(ui.Center).Gap(6).Children(func() {
-			if displayBranch != "" {
-				ui.Row(c).AlignItems(ui.Center).Gap(4).MinWidth(0).Children(func() {
-					ui.Icon(c, kubai.GitBranch()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-					ui.Text(c, displayBranch).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0)
-				})
-			} else {
-				ui.Row(c).AlignItems(ui.Center).Gap(4).MinWidth(0).Children(func() {
-					ui.Icon(c, kubai.Folder()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-					ui.Text(c, s.tr("Local folder")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0)
-				})
-			}
+		ui.Row().Style(style.Width(style.Fill), style.Height(18), style.Align(style.Center), style.Gap(6)).Children(func() {
+			branchMemo := ui.NewMemo(func() string {
+				return displayThreadBranch(t, projMemo.Get())
+			})
+			ui.Row().Style(style.Align(style.Center), style.Gap(4), style.MinWidth(0)).Children(func() {
+				ui.Icon(func() *ui.SVG {
+					if branchMemo.Get() != "" {
+						return kubai.GitBranch()
+					}
+					return kubai.Folder()
+				}).Style(
+					style.FontSize(11),
+					style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+					style.NoShrink(true),
+				)
+				ui.Text(func() string {
+					_ = rx.language.Get()
+					if b := branchMemo.Get(); b != "" {
+						return b
+					}
+					return s.tr("Local folder")
+				}).Style(
+					style.FontSize(11.5),
+					style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+					style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0),
+				)
+			})
 			if t.TaskID != "" {
-				ui.Text(c, s.tr("Task")).FontSize(10).FontWeight(580).TextColor(p.Accent).
-					Padding(1, 5).Radius(4).Background(p.AccentSurface).SingleLine().Shrink(0)
+				ui.Text(s.trSig("Task")).Style(
+					style.FontSize(10), style.FontWeight(580),
+					style.TextColor(func() style.Color { return s.pal().Accent }),
+					style.Padding(1, 5), style.Radius(4),
+					style.Background(func() style.Color { return s.pal().AccentSurface }),
+					style.SingleLine(true), style.NoShrink(true),
+				)
 			}
-			ui.Spacer(c)
-			if p.Nebula {
-				agentTileBadge(c, t.Runtime, p.Dark, 16, false)
-			} else {
-				runtimeLogo(c, t.Runtime, 15)
-			}
+			ui.Spacer()
+			ui.Show(func() bool { return s.pal().Nebula }, func() {
+				ui.DynamicOn(func() bool { return s.pal().Dark }, func(dark bool) {
+					agentTileBadge(t.Runtime, dark, 16, false)
+				})
+			}, func() {
+				runtimeLogo(t.Runtime, 15)
+			})
 		})
 	})
-	if card.Clicked() && !actionClicked {
+
+	card.OnClick(func() {
+		if actionClicked {
+			actionClicked = false
+			return
+		}
 		s.selectThread(t)
-		s.narrowPage = 1
+		s.syncAfterSelectThread()
+		s.setNarrowPage(1)
+	})
+
+	rawBranch := strings.TrimSpace(t.Branch)
+	if rawBranch == "" {
+		rawBranch = strings.TrimSpace(s.projectFor(t.ProjectID).Branch)
 	}
-	s.threadContextMenu(c, p, card, t, rawBranch, false)
+	s.threadContextMenu(card, t, rawBranch, false)
 }
 
-func (s *desktop) empty(c *ui.Context, p palette, title, body, actionLabel string, run func()) {
-	emptyBg := p.Canvas
-	if p.Nebula {
-		emptyBg = ui.Transparent
+func (s *desktop) empty(title, body, actionLabel func() string, run func()) {
+	rx := s.rxInit()
+	if title == nil {
+		title = func() string { return "" }
 	}
-	ui.Column(c).Grow(1).MinHeight(0).MinWidth(0).FillWidth().Center().Padding(28).Background(emptyBg).Children(func() {
-		ui.Column(c).MaxWidth(440).Gap(14).AlignItems(ui.Center).Children(func() {
+	if body == nil {
+		body = func() string { return "" }
+	}
+	if actionLabel == nil {
+		actionLabel = func() string { return "" }
+	}
+	ui.Column().Style(
+		style.Grow(1), style.MinHeight(0), style.MinWidth(0), style.Width(style.Fill),
+		style.Align(style.Center), style.Justify(style.Center), style.Padding(28),
+		style.Background(func() style.Color {
+			p := s.pal()
 			if p.Nebula {
-				kephalBrandMark(c, p, 44)
-			} else {
-				heroOrbSquircle(c, p, "empty-hero-orb", 56, "")
+				return style.Transparent
 			}
-			ui.Text(c, title).FontSize(22).FontWeight(650).TextColor(p.Text).TextAlign(ui.Center)
-			ui.Text(c, body).FontSize(13.5).LineHeight(1.55).TextAlign(ui.Center).TextColor(p.TextMuted)
+			return p.Canvas
+		}),
+	).Children(func() {
+		ui.Column().Style(style.MaxWidth(440), style.Gap(14), style.Align(style.Center)).Children(func() {
+			ui.Show(func() bool { return s.pal().Nebula }, func() {
+				kephalBrandMarkReactive(s.pal, 44)
+			}, func() {
+				heroOrbSquircle(s.pal, "empty-hero-orb", 56, "")
+			})
+			ui.Text(title).Style(
+				style.FontSize(22), style.FontWeight(650),
+				style.TextColor(func() style.Color { return s.pal().Text }),
+				style.TextAlign(style.Center),
+			)
+			ui.Text(body).Style(
+				style.FontSize(13.5), style.LineHeight(1.55),
+				style.TextAlign(style.Center),
+				style.TextColor(func() style.Color { return s.pal().TextMuted }),
+			)
 
 			if run != nil {
-				if p.Nebula {
-					nebulaGradientButton(c, p, "empty-primary-action", actionLabel, kubai.Plus(), 34, !s.connected, run).Margin(8, 0, 0, 0)
-				} else {
-					lobeBtn(c, p, "empty-primary-action", actionLabel, btnOpts{
-						Variant:  action.Primary,
-						Size:     ltheme.Middle,
-						Icon:     kubai.Plus(),
-						Disabled: !s.connected,
-					}).Margin(8, 0, 0, 0).OnClick(run)
-				}
+				disabled := func() bool { return !rx.connected.Get() }
+				ui.Show(func() bool { return s.pal().Nebula }, func() {
+					nebulaGradientButton(s.pal, "empty-primary-action", actionLabel, kubai.Plus(), 34, disabled, run).
+						Style(style.Margin(8, 0, 0, 0))
+				}, func() {
+					lobeBtn(s.pal, "empty-primary-action", actionLabel, btnOpts{
+						Variant:    action.Primary,
+						Size:       ltheme.Middle,
+						Icon:       kubai.Plus(),
+						DisabledFn: disabled,
+					}).Style(style.Margin(8, 0, 0, 0)).OnClick(run)
+				})
 			}
 		})
 	})
 }
 
-func (s *desktop) stateColor(p palette, state domain.State) ui.Color {
+func (s *desktop) stateColor(p palette, state domain.State) style.Color {
 	switch state {
 	case domain.Running, domain.Dispatching:
 		return p.Accent
@@ -1920,15 +3716,8 @@ type paletteEntry struct {
 	run                                func()
 }
 
-func (s *desktop) commandPalette(c *ui.Context, p palette) {
-	s.commandPaletteWithTrigger(c, p, false)
-}
-
-func (s *desktop) commandPaletteWithTrigger(c *ui.Context, p palette, openedByKbd bool) {
-	if !s.paletteOpen {
-		return
-	}
-	t, found := s.current()
+func (s *desktop) buildPaletteEntries(t domain.Thread, found bool) []paletteEntry {
+	rx := s.rxInit()
 	var all []paletteEntry
 	for _, th := range s.snapshot.Threads {
 		if s.isSettled(th.ID) {
@@ -1947,60 +3736,87 @@ func (s *desktop) commandPaletteWithTrigger(c *ui.Context, p palette, openedByKb
 			group:     s.tr("Sessions"),
 			project:   proj.Name,
 			runtimeID: thread.Runtime,
-			run:       func() { s.selectThread(thread); s.narrowPage = 1 },
+			run: func() {
+				s.selectThread(thread)
+				s.syncAfterSelectThread()
+				s.setNarrowPage(1)
+			},
 		})
 	}
-	if s.connected && s.project != "" {
+	if rx.connected.Peek() && rx.project.Peek() != "" {
 		all = append(all, paletteEntry{
-			id: "cmd:new-session", title: s.tr("New session"), subtitle: s.projectFor(s.project).Name,
-			group: s.tr("Commands"), hotkey: "mod+n", icon: kubai.Plus(), run: s.openNew,
+			id: "cmd:new-session", title: s.tr("New session"), subtitle: s.projectFor(rx.project.Peek()).Name,
+			group: s.tr("Commands"), hotkey: "mod+n", icon: kubai.Plus(),
+			run: func() {
+				s.openNew()
+				s.setComposingNew(s.composingNew)
+				s.setProject(s.project)
+			},
 		})
 	}
-	if s.connected {
+	if rx.connected.Peek() {
 		all = append(all, paletteEntry{
 			id: "cmd:open-project", title: s.tr("Open project"), group: s.tr("Commands"),
-			icon: kubai.FolderPlus(), run: s.pickProject,
+			icon: kubai.FolderPlus(),
+			run: func() {
+				s.pickProject()
+				s.setPickerOpen(s.picker.open)
+				s.bumpPicker()
+			},
 		})
 	}
 	all = append(all,
 		paletteEntry{
 			id: "cmd:toggle-sidebar", title: s.tr("Toggle sidebar"), group: s.tr("Commands"),
-			hotkey: "mod+b", icon: kubai.PanelLeft(), run: func() { s.prefs.SidebarHidden = !s.prefs.SidebarHidden },
+			hotkey: "mod+b", icon: kubai.PanelLeft(),
+			run: func() { s.setSidebarHidden(!rx.sidebarHidden.Peek()) },
 		},
 		paletteEntry{
 			id: "cmd:archived-sessions", title: s.tr("Archived sessions"), group: s.tr("Commands"),
-			icon: kubai.Archive(), run: func() { s.openSettings(11, "") },
+			icon: kubai.Archive(),
+			run: func() {
+				s.openSettings(11, "")
+				s.syncAfterOpenSettings()
+			},
 		},
 	)
 	if found {
+		curThread := t
 		archiveTitle, archiveIcon := s.tr("Archive session"), kubai.Archive()
-		if s.isSettled(t.ID) {
+		if s.isSettled(curThread.ID) {
 			archiveTitle, archiveIcon = s.tr("Unarchive session"), kubai.RotateCcw()
 		}
 		all = append(all,
 			paletteEntry{
 				id: "cmd:settle", title: archiveTitle, group: s.tr("Commands"),
 				hotkey: "mod+e", icon: archiveIcon, run: func() {
-					if s.isSettled(t.ID) {
-						s.unarchiveThread(t)
+					if s.isSettled(curThread.ID) {
+						s.unarchiveThread(curThread)
 					} else {
-						s.confirmArchiveThread(t)
+						s.confirmArchiveThread(curThread)
 					}
 				},
 			},
 			paletteEntry{
 				id: "cmd:changes", title: s.tr("Inspect git changes"), group: s.tr("Commands"),
-				icon: kubai.FileDiff(), run: func() { s.openWorkspaceTab(1) },
+				icon: kubai.FileDiff(), run: func() {
+					s.openWorkspaceTab(1)
+					s.syncAfterToggleWorkspace()
+				},
 			},
 			paletteEntry{
 				id: "cmd:workspace", title: s.tr("Toggle workspace panel"), group: s.tr("Commands"),
 				hotkey: "mod+\\", icon: kubai.PanelRight(), run: func() {
 					s.toggleWorkspacePanel()
+					s.syncAfterToggleWorkspace()
 				},
 			},
 			paletteEntry{
 				id: "cmd:git-log", title: s.tr("Toggle Git log"), group: s.tr("Commands"),
-				hotkey: "mod+j", icon: kubai.GitBranch(), run: func() { s.toggleBottomDrawer(t) },
+				hotkey: "mod+j", icon: kubai.GitBranch(), run: func() {
+					s.toggleBottomDrawer(curThread)
+					s.setShowChecks(s.prefs.ShowChecks)
+				},
 			},
 		)
 	}
@@ -2008,483 +3824,798 @@ func (s *desktop) commandPaletteWithTrigger(c *ui.Context, p palette, openedByKb
 		paletteEntry{
 			id: "cmd:appearance", title: s.tr("Switch dark / light appearance"), group: s.tr("Commands"),
 			icon: kubai.Moon(), run: func() {
-				if s.prefs.Appearance == "dark" {
-					s.prefs.Appearance = "light"
+				if rx.appearance.Peek() == "dark" {
+					s.setAppearancePref("light")
 				} else {
-					s.prefs.Appearance = "dark"
+					s.setAppearancePref("dark")
 				}
 			},
 		},
 		paletteEntry{
 			id: "cmd:wb-board", title: "任务看板 (Task Board)", subtitle: "GitHub Issues · 人工建单 · AI 拆解任务",
-			group: s.tr("Commands"), icon: kubai.Layers(), run: func() { s.setWorkbenchMode(workbenchBoard) },
+			group: s.tr("Commands"), icon: kubai.Layers(),
+			run: func() {
+				s.setWorkbenchMode(workbenchBoard)
+				rx.workbenchMode.Set(s.workbench.mode)
+				rx.cliMode.Set(s.workbench.cliMode)
+				s.bumpWorkbench()
+			},
 		},
 		paletteEntry{
 			id: "cmd:wb-cli", title: "多标签 Agent 终端 (Tern CLI)", subtitle: "Claude · Codex · AGY 持久化多标签确认",
-			group: s.tr("Commands"), icon: kubai.Terminal(), run: func() { s.setWorkbenchMode(workbenchCLI) },
+			group: s.tr("Commands"), icon: kubai.Terminal(),
+			run: func() {
+				s.setWorkbenchMode(workbenchCLI)
+				rx.workbenchMode.Set(s.workbench.mode)
+				rx.cliMode.Set(s.workbench.cliMode)
+				s.bumpWorkbench()
+			},
 		},
 		paletteEntry{
 			id: "cmd:wb-dag", title: "DAG 可视化编排工作台", subtitle: "XYFlow · Mu/Jev 判断路由 · 黑盒容器隔离",
-			group: s.tr("Commands"), icon: kubai.GitFork(), run: func() { s.setWorkbenchMode(workbenchDAG) },
+			group: s.tr("Commands"), icon: kubai.GitFork(),
+			run: func() {
+				s.setWorkbenchMode(workbenchDAG)
+				rx.workbenchMode.Set(s.workbench.mode)
+				rx.cliMode.Set(s.workbench.cliMode)
+				s.bumpWorkbench()
+			},
 		},
 		paletteEntry{
 			id: "cmd:agents-launch", title: s.tr("Agents & Launch"), subtitle: "Codex · Claude Code · AGY",
-			group: s.tr("Commands"), icon: kubai.Terminal(), run: func() { s.openSettings(1, "") },
+			group: s.tr("Commands"), icon: kubai.Terminal(),
+			run: func() {
+				s.openSettings(1, "")
+				s.syncAfterOpenSettings()
+			},
 		},
 		paletteEntry{
 			id: "cmd:project-settings", title: s.tr("Project settings"),
-			group: s.tr("Commands"), icon: kubai.PanelsTopLeft(), run: func() { s.openProjectSettings(s.project) },
+			group: s.tr("Commands"), icon: kubai.PanelsTopLeft(),
+			run: func() {
+				s.openProjectSettings(rx.project.Peek())
+				s.syncAfterOpenSettings()
+			},
 		},
 		paletteEntry{
 			id: "cmd:settings", title: s.tr("Settings"), group: s.tr("Commands"),
-			hotkey: "mod+comma", icon: kubai.Settings(), run: func() { s.openSettings(-1, "") },
+			hotkey: "mod+comma", icon: kubai.Settings(),
+			run: func() {
+				s.openSettings(-1, "")
+				s.syncAfterOpenSettings()
+			},
 		},
 	)
+	return all
+}
 
-	query := strings.ToLower(strings.TrimSpace(s.paletteQuery))
-	var matches []paletteEntry
-	for _, item := range all {
-		if query == "" || strings.Contains(strings.ToLower(item.title+" "+item.subtitle+" "+item.group), query) {
-			matches = append(matches, item)
-		}
+func (s *desktop) commandPalette() {
+	s.renderCommandPalette(s.rxInit().paletteOpenedByKbd.Get)
+}
+
+func (s *desktop) commandPaletteWithTrigger(openedByKbd bool) {
+	s.renderCommandPalette(func() bool { return openedByKbd })
+}
+
+func (s *desktop) renderCommandPalette(openedByKbd func() bool) {
+	rx := s.rxInit()
+
+	type paletteRowItem struct {
+		key       string
+		isGroup   bool
+		group     string
+		title     string
+		subtitle  string
+		hotkey    string
+		icon      *ui.SVG
+		project   string
+		runtimeID string
 	}
-	if len(matches) == 0 {
-		s.paletteIndex = 0
-	} else if s.paletteIndex >= len(matches) {
-		s.paletteIndex = 0
-	} else if s.paletteIndex < 0 {
-		s.paletteIndex = len(matches) - 1
+	type paletteMatches struct {
+		query   string
+		entries []paletteEntry
+		rows    []paletteRowItem
+		byID    map[string]paletteEntry
 	}
 
-	reduceMotion := s.reduceMotion(c)
-	instant := s.themeWave.active
-	rowTr := searchResultRowTransition(p, reduceMotion, instant)
-	grpTr := searchGroupHeaderTransition(p, reduceMotion, instant)
-	emptyTr := searchEmptyStateTransition(p, reduceMotion, instant)
-	scrimTr := searchModalScrimTransition(p, reduceMotion, instant)
-	modalTr := searchModalSurfaceTransition(p, reduceMotion, instant, openedByKbd)
-	emitSearchFilterSnapshot("cmd-palette", searchFilterSnapshot{
-		Query:         query,
-		ResultCount:   len(matches),
-		RowTransition: rowTr,
-		ModalOpenDur:  modalTr.Duration,
-		ReduceMotion:  reduceMotion,
-	})
-
-	if p.Nebula {
-		// Spec 5.9, 30-command-palette: 600px opaque Nebula modal, 48px search header + Esc,
-		// 10.5/650 group headers, 34px rows, 30px keyboard footer.
-		ui.Overlay(c.Key("command-palette"), func() {
-			ov := ui.Column(c.Key("command-palette-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Modal().
-				Material(modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)).
-				AlignItems(ui.Center).Justify(ui.Start).Padding(110, 20, 20, 20).
-				Transition(scrimTr)
-			if ov.OverlayShortcut(0, ui.KeyEscape) {
-				s.paletteOpen = false
-			}
-			ov.Children(func() {
-				card := ui.Column(c.Key("command-palette-card")).Width(600).MaxWidth(600).Radius(16).
-					Material(liquidDialogMaterial(p, false)).Border(1, liquidGlassBorder(p)).
-					Shadow(0, 30, 80, 0, liquidGlassShadow(p)).Clip().
-					Transition(modalTr)
-				if card.PressedOutside() {
-					s.paletteOpen = false
+	buildBody := func(nebula bool) {
+		matchesMemo := ui.NewMemoFunc(func() paletteMatches {
+			_ = rx.language.Get()
+			_ = rx.threads.Get()
+			_ = rx.projects.Get()
+			_ = rx.connected.Get()
+			_ = rx.project.Get()
+			_ = rx.prefsRev.Get()
+			_ = rx.archivedRev.Get()
+			t, found := s.currentReactive()
+			all := s.buildPaletteEntries(t, found)
+			q := strings.ToLower(strings.TrimSpace(rx.paletteQuery.Get()))
+			var matches []paletteEntry
+			for _, item := range all {
+				if q == "" || strings.Contains(strings.ToLower(item.title+" "+item.subtitle+" "+item.group), q) {
+					matches = append(matches, item)
 				}
-				card.Children(func() {
-					ui.Row(c).FillWidth().Height(48).Padding(0, 14).Gap(10).AlignItems(ui.Center).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-						ui.Icon(c, kubai.Search()).FontSize(15).TextColor(p.IconMuted).Shrink(0)
-						in := glassTextInput(c.Key("palette-query"), p, &s.paletteQuery).
-							Placeholder(s.tr("Jump to session or run a command…")).PlaceholderColor(p.TextSubtle).
-							Label(s.tr("Command palette")).Grow(1).MinWidth(0).FontSize(14).TextColor(p.Text).FocusRing(false)
-						if s.paletteFocus {
-							s.paletteFocus = false
-							in.Focus()
-						}
-						in.OnTextKey(func(key ui.TextKey) bool {
-							switch key.Key {
-							case ui.KeyDown:
-								if len(matches) > 0 {
-									s.paletteIndex = (s.paletteIndex + 1) % len(matches)
-								}
-								return true
-							case ui.KeyUp:
-								if len(matches) > 0 {
-									s.paletteIndex = (s.paletteIndex - 1 + len(matches)) % len(matches)
-								}
-								return true
-							case ui.KeyEnter:
-								if len(matches) > 0 && s.paletteIndex >= 0 && s.paletteIndex < len(matches) {
-									chosen := matches[s.paletteIndex]
-									s.paletteOpen = false
-									if chosen.run != nil {
-										chosen.run()
-									}
-									return true
-								}
-							case ui.KeyEscape:
-								s.paletteOpen = false
-								return true
-							case ui.KeyK:
-								if key.Mods == ui.Cmd {
-									s.paletteOpen = false
-									return true
-								}
-							}
-							return false
-						})
-						nebulaKbd(c, "Esc", p.TextMuted, p.BorderStrong)
+			}
+			rows := make([]paletteRowItem, 0, len(matches)+2)
+			byID := make(map[string]paletteEntry, len(matches))
+			lastGroup := ""
+			for _, entry := range matches {
+				byID[entry.id] = entry
+				if entry.group != lastGroup {
+					lastGroup = entry.group
+					rows = append(rows, paletteRowItem{
+						key:     "pal-grp-" + lastGroup,
+						isGroup: true,
+						group:   lastGroup,
 					})
-
-					ui.Scroll(c.Key("palette-list")).MaxHeight(360).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
-						listCol := ui.Column(c.Key("palette-list-col")).Gap(2).Padding(6, scrollbarGutter, 6, 6).FillWidth()
-						var hlItems []menuHighlightItem
-						var selectedID, hoveredID string
-						var hlActive bool
-						paintPaletteHL := func(pt *ui.Painter, pr ui.Rect, _, selectedMix, alpha float32) {
-							paintSearchHighlight(pt, pr, 8, p.SurfaceHover, p.SidebarRowSelected, p.Border, selectedMix, alpha)
-						}
-						listCol.Children(func() {
-							if len(matches) == 0 {
-								ui.Box(c.Key("pal-empty")).FillWidth().Transition(emptyTr).Children(func() {
-									nebulaEmptyState(c, p, kubai.Search(), s.tr("No matching sessions."), "", "", nil)
-								})
-								return
-							}
-							lastGroup := ""
-							for i, item := range matches {
-								entry := item
-								if entry.group != lastGroup {
-									lastGroup = entry.group
-									ui.Text(c.Key("pal-grp-"+lastGroup), lastGroup).FontSize(10.5).FontWeight(650).TextColor(p.TextSubtle).Padding(8, 10, 4, 10).Transition(grpTr)
-								}
-								isSel := i == s.paletteIndex
-								row := ui.ButtonBase(c.Key(entry.id)).Label(entry.title).FillWidth().Height(34).
-									Padding(0, 10).Gap(10).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
-									Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(rowTr)
-								hov := row.Hovered()
-								if isSel {
-									selectedID = entry.id
-								}
-								if hov {
-									hoveredID = entry.id
-								}
-								hlItems = append(hlItems, menuHighlightItem{Key: entry.id, El: row, Selected: isSel})
-								if isSel || hov {
-									selMix := float32(0)
-									if isSel {
-										selMix = 1
-									}
-									row.Draw(func(pt *ui.Painter, r ui.Rect) {
-										if hlActive {
-											return
-										}
-										paintPaletteHL(pt, r, 0, selMix, 1)
-									})
-								}
-								row.Children(func() {
-									if entry.project != "" {
-										projectMonogram(c, entry.project, p.Dark, 18)
-									} else if entry.icon != nil {
-										ui.Icon(c, entry.icon).FontSize(14).TextColor(p.IconMuted).Shrink(0)
-									}
-									ui.Text(c, entry.title).FontSize(13).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-									if entry.subtitle != "" {
-										ui.Text(c, entry.subtitle).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(180)
-									}
-									if entry.runtimeID != "" {
-										runtimeLogo(c, entry.runtimeID, 14)
-									}
-									if entry.hotkey != "" {
-										display.Hotkey(c, entry.hotkey, display.HotkeyProps{Compact: true, Size: ltheme.Small})
-									}
-								}).OnClick(func() {
-									s.paletteOpen = false
-									if entry.run != nil {
-										entry.run()
-									}
-								})
-							}
-						})
-						if len(hlItems) > 0 {
-							activeKey, fromKbd := resolveMenuActiveHighlight(listCol, "cmd-palette-hl", selectedID, hoveredID)
-							hlSnap := attachSlidingMenuHighlight(listCol, "cmd-palette-hl", activeKey, hlItems, menuHighlightOpts{
-								ReduceMotion:      reduceMotion,
-								Instant:           instant || p.Transition.Duration < 0,
-								KeyboardTriggered: fromKbd,
-							}, paintPaletteHL)
-							hlActive = hlSnap.Active
-						}
-					})
-
-					ui.Row(c).FillWidth().Height(30).Padding(0, 14).AlignItems(ui.Center).
-						BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-						ui.Text(c, s.tr("↑ ↓ navigate · Enter select · Esc close")).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-					})
+				}
+				rows = append(rows, paletteRowItem{
+					key:       entry.id,
+					group:     entry.group,
+					title:     entry.title,
+					subtitle:  entry.subtitle,
+					hotkey:    entry.hotkey,
+					icon:      entry.icon,
+					project:   entry.project,
+					runtimeID: entry.runtimeID,
 				})
+			}
+			return paletteMatches{query: q, entries: matches, rows: rows, byID: byID}
+		}, nil)
+
+		ui.Watch(func() int { return len(matchesMemo.Get().entries) }, func(n, _ int) {
+			idx := rx.paletteIndex.Peek()
+			if n == 0 {
+				if idx != 0 {
+					s.setPaletteIndex(0)
+				}
+			} else if idx >= n {
+				s.setPaletteIndex(0)
+			} else if idx < 0 {
+				s.setPaletteIndex(n - 1)
+			}
+		})
+
+		safeIndex := ui.NewMemo(func() int {
+			n := len(matchesMemo.Get().entries)
+			if n == 0 {
+				return 0
+			}
+			idx := rx.paletteIndex.Get()
+			if idx >= n {
+				return 0
+			}
+			if idx < 0 {
+				return n - 1
+			}
+			return idx
+		})
+
+		ui.Effect(func() {
+			p := s.pal()
+			rm := s.reduceMotion()
+			inst := s.themeWaveActive()
+			m := matchesMemo.Get()
+			kbd := openedByKbd != nil && openedByKbd()
+			rowTr := searchResultRowTransition(p, rm, inst)
+			modalTr := searchModalSurfaceTransition(p, rm, inst, kbd)
+			emitSearchFilterSnapshot("cmd-palette", searchFilterSnapshot{
+				Query:         m.query,
+				ResultCount:   len(m.entries),
+				RowTransition: rowTr,
+				ModalOpenDur:  transitionDuration(modalTr, rm),
+				ReduceMotion:  rm,
 			})
 		})
-		return
+
+		handlePaletteKey := func(key ui.TextKey) bool {
+			matches := matchesMemo.Peek().entries
+			switch key.Key {
+			case ui.KeyDown:
+				if len(matches) > 0 {
+					s.setPaletteIndex((rx.paletteIndex.Peek() + 1) % len(matches))
+				}
+				return true
+			case ui.KeyUp:
+				if len(matches) > 0 {
+					s.setPaletteIndex((rx.paletteIndex.Peek() - 1 + len(matches)) % len(matches))
+				}
+				return true
+			case ui.KeyEnter:
+				idx := rx.paletteIndex.Peek()
+				if len(matches) > 0 && idx >= 0 && idx < len(matches) {
+					chosen := matches[idx]
+					s.setPaletteOpen(false)
+					if chosen.run != nil {
+						chosen.run()
+					}
+					return true
+				}
+			case ui.KeyEscape:
+				s.setPaletteOpen(false)
+				return true
+			case ui.KeyK:
+				if key.Mods == ui.Cmd {
+					s.setPaletteOpen(false)
+					return true
+				}
+			}
+			return false
+		}
+
+		renderResultsList := func(maxH float32, padEdges style.Edges, classicMode bool) {
+			scrollStyle := []style.Attr{style.MaxHeight(maxH), style.Width(style.Fill)}
+			if classicMode {
+				scrollStyle = append(scrollStyle, style.Padding(0, scrollbarCompactGutter, 0, 0))
+			}
+			ui.ScrollView().Key("palette-list").Style(scrollStyle...).ScrollbarInsets(style.Pad(4, 0, 4, 0)).Children(func() {
+				colStyle := []style.Attr{style.Gap(2), style.Width(style.Fill)}
+				if !classicMode {
+					colStyle = append(colStyle, style.Padding(padEdges))
+				}
+				listCol := ui.Column().Key("palette-list-col").Style(colStyle...)
+				hoveredID := ui.NewSignal("")
+				hlActive := ui.NewSignal(false)
+				rowEls := make(map[string]ui.Element)
+				selectedID := ui.NewMemo(func() string {
+					m := matchesMemo.Get()
+					idx := safeIndex.Get()
+					if idx >= 0 && idx < len(m.entries) {
+						return m.entries[idx].id
+					}
+					return ""
+				})
+				activeHL := resolveMenuActiveHighlight(selectedID.Get, func() string {
+					hk := hoveredID.Get()
+					if hk == "" {
+						return ""
+					}
+					if _, ok := matchesMemo.Get().byID[hk]; !ok {
+						return ""
+					}
+					return hk
+				})
+				paintHL := func(pt *ui.Painter, pr ui.Rect, _, selectedMix, alpha float32) {
+					p := s.palPeek()
+					if classicMode {
+						paintSearchHighlight(pt, pr, 8, p.Surface, p.SurfaceHover, style.Transparent, selectedMix, alpha)
+					} else {
+						paintSearchHighlight(pt, pr, 8, p.SurfaceHover, p.SidebarRowSelected, p.Border, selectedMix, alpha)
+					}
+				}
+				optsFn := func() menuHighlightOpts {
+					p := s.pal()
+					return menuHighlightOpts{
+						ReduceMotion:      s.reduceMotion(),
+						Instant:           s.themeWaveActive() || p.InstantTransition,
+						KeyboardTriggered: activeHL.Get().FromKeyboard,
+					}
+				}
+
+				listCol.Children(func() {
+					ui.Show(func() bool { return len(matchesMemo.Get().entries) == 0 }, func() {
+						ui.Box().Key("pal-empty").Style(
+							style.Width(style.Fill),
+							style.Dynamic(func() style.Attr {
+								return searchEmptyStateTransition(s.pal(), s.reduceMotion(), s.themeWaveActive())
+							}),
+						).Children(func() {
+							if classicMode {
+								ui.DynamicOn(rx.language.Get, func(_ string) {
+									display.Empty(display.EmptyProps{
+										Icon:  kubai.Search(),
+										Title: s.tr("No matching sessions."),
+									})
+								})
+							} else {
+								nebulaEmptyState(s.pal, kubai.Search(), s.trSig("No matching sessions."), "", "", nil)
+							}
+						})
+					}, func() {
+						ui.For(func() []paletteRowItem {
+							return matchesMemo.Get().rows
+						}, func(it paletteRowItem) string {
+							return it.key
+						}, func(it paletteRowItem) {
+							if it.isGroup {
+								if classicMode {
+									ui.Text(it.group).Key(it.key).Style(
+										style.FontSize(11), style.FontWeight(600),
+										style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+										style.Padding(8, 8, 4, 8),
+										style.Dynamic(func() style.Attr {
+											return searchGroupHeaderTransition(s.pal(), s.reduceMotion(), s.themeWaveActive())
+										}),
+									)
+								} else {
+									ui.Text(it.group).Key(it.key).Style(
+										style.FontSize(10.5), style.FontWeight(650),
+										style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+										style.Padding(8, 10, 4, 10),
+										style.Dynamic(func() style.Attr {
+											return searchGroupHeaderTransition(s.pal(), s.reduceMotion(), s.themeWaveActive())
+										}),
+									)
+								}
+								return
+							}
+
+							var row ui.Element
+							if classicMode {
+								row = ui.ButtonBase().Key(it.key).Label(it.title).Style(
+									style.Width(style.Fill), style.MinHeight(38), style.Padding(6, 10), style.Gap(10),
+									style.Radius(8), style.Justify(style.Start), style.Cursor(style.CursorPointer),
+									style.Dynamic(func() style.Attr {
+										return searchResultRowTransition(s.pal(), s.reduceMotion(), s.themeWaveActive())
+									}),
+								)
+							} else {
+								row = ui.ButtonBase().Key(it.key).Label(it.title).Style(
+									style.Width(style.Fill), style.Height(34), style.Padding(0, 10), style.Gap(10),
+									style.Radius(8), style.Align(style.Center), style.Justify(style.Start),
+									style.BorderWidth(1), style.BorderColor(style.Transparent),
+									style.Cursor(style.CursorPointer),
+									style.Dynamic(func() style.Attr {
+										return searchResultRowTransition(s.pal(), s.reduceMotion(), s.themeWaveActive())
+									}),
+								)
+							}
+
+							rowID := it.key
+							row.OnHover(func(in bool) {
+								if in {
+									hoveredID.Set(rowID)
+								} else if hoveredID.Peek() == rowID {
+									hoveredID.Set("")
+								}
+							})
+							paintElasticPillFallbackReactive(
+								row,
+								func() bool { return selectedID.Get() == rowID || hoveredID.Get() == rowID },
+								hlActive.Get,
+								0,
+								func(pt *ui.Painter, r ui.Rect, alpha float32) {
+									selMix := float32(0)
+									if selectedID.Peek() == rowID {
+										selMix = 1
+									}
+									paintHL(pt, r, 0, selMix, alpha)
+								},
+							)
+							rowEls[rowID] = row
+							ui.OnCleanup(func() {
+								if rowEls[rowID] == row {
+									delete(rowEls, rowID)
+								}
+							})
+
+							row.Children(func() {
+								if it.project != "" {
+									sz := float32(18)
+									if classicMode {
+										sz = 20
+									}
+									projectMonogram(it.project, func() bool { return s.pal().Dark }, sz)
+								} else if it.icon != nil {
+									icSz := float32(14)
+									if classicMode {
+										icSz = 15
+									}
+									ui.Icon(it.icon).Style(
+										style.FontSize(icSz),
+										style.TextColor(func() style.Color { return s.pal().IconMuted }),
+										style.NoShrink(true),
+									)
+								}
+								if classicMode {
+									ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+										ui.Text(it.title).Style(
+											style.FontSize(13), style.FontWeight(540),
+											style.TextColor(func() style.Color { return s.pal().Text }),
+											style.SingleLine(true), style.Ellipsis("…"),
+										)
+										if it.subtitle != "" {
+											ui.Text(it.subtitle).Style(
+												style.FontSize(11),
+												style.TextColor(func() style.Color { return s.pal().TextMuted }),
+												style.SingleLine(true), style.Ellipsis("…"),
+											)
+										}
+									})
+								} else {
+									ui.Text(it.title).Style(
+										style.FontSize(13), style.FontWeight(540),
+										style.TextColor(func() style.Color { return s.pal().Text }),
+										style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+									)
+									if it.subtitle != "" {
+										ui.Text(it.subtitle).Style(
+											style.FontSize(11),
+											style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+											style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(180),
+										)
+									}
+								}
+								if it.runtimeID != "" {
+									runtimeLogo(it.runtimeID, 14)
+								}
+								if it.hotkey != "" {
+									display.Hotkey(it.hotkey, display.HotkeyProps{Compact: true, Size: ltheme.Small})
+								}
+							}).OnClick(func() {
+								entry := matchesMemo.Peek().byID[rowID]
+								s.setPaletteOpen(false)
+								if entry.run != nil {
+									entry.run()
+								}
+							})
+						})
+					})
+				})
+
+				attachSlidingMenuHighlightReactive(
+					listCol,
+					"cmd-palette-hl",
+					func() string {
+						if len(matchesMemo.Get().entries) == 0 {
+							return ""
+						}
+						return activeHL.Get().Key
+					},
+					func() []menuHighlightItem {
+						entries := matchesMemo.Peek().entries
+						sel := selectedID.Peek()
+						out := make([]menuHighlightItem, 0, len(entries))
+						for _, entry := range entries {
+							if el, ok := rowEls[entry.id]; ok {
+								out = append(out, menuHighlightItem{Key: entry.id, El: el, Selected: entry.id == sel})
+							}
+						}
+						return out
+					},
+					optsFn,
+					hlActive,
+					paintHL,
+				)
+			})
+		}
+
+		if nebula {
+			// Spec 5.9, 30-command-palette: 600px Nebula modal, 48px search header + Esc,
+			// 10.5/650 group headers, 34px rows, 30px keyboard footer.
+			ui.Overlay(func() {
+				ov := ui.Column().Key("command-palette-scrim").Style(
+					style.Position(style.Absolute),
+					style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
+					style.Align(style.Center), style.Justify(style.Start),
+					style.Padding(110, 20, 20, 20),
+					style.Dynamic(func() style.Attr {
+						return searchModalScrimTransition(s.pal(), s.reduceMotion(), s.themeWaveActive())
+					}),
+				).Modal().MaterialFunc(func() ui.Material {
+					p := s.pal()
+					return modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)
+				})
+				ov.OverlayShortcut(0, ui.KeyEscape, func() {
+					s.setPaletteOpen(false)
+				})
+				ov.Children(func() {
+					card := ui.Column().Key("command-palette-card").Style(
+						style.Width(600), style.MaxWidth(600), style.Radius(16),
+						style.BorderWidth(1),
+						style.Overflow(style.Clip),
+						style.Dynamic(func() style.Attr {
+							p := s.pal()
+							kbd := openedByKbd != nil && openedByKbd()
+							return style.Of(
+								style.BorderColor(liquidGlassBorder(p)),
+								style.Shadow(style.BoxShadow{X: 0, Y: 30, Blur: 80, Spread: 0, Color: liquidGlassShadow(p)}),
+								searchModalSurfaceTransition(p, s.reduceMotion(), s.themeWaveActive(), kbd),
+							)
+						}),
+					).MaterialFunc(func() ui.Material {
+						return liquidDialogMaterial(s.pal(), false)
+					})
+					card.OnPressOutside(func() {
+						s.setPaletteOpen(false)
+					})
+					card.Children(func() {
+						ui.Row().Style(
+							style.Width(style.Fill), style.Height(48), style.Padding(0, 14), style.Gap(10),
+							style.Align(style.Center),
+							style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+							style.BorderWidth(0, 0, 1, 0),
+						).Children(func() {
+							ui.Icon(kubai.Search()).Style(
+								style.FontSize(15),
+								style.TextColor(func() style.Color { return s.pal().IconMuted }),
+								style.NoShrink(true),
+							)
+							in := glassTextInput(s.pal, rx.paletteQuery).
+								Placeholder(s.trSig("Jump to session or run a command…")).
+								OnTextKey(handlePaletteKey)
+							in.Key("palette-query").Label(s.trSig("Command palette")).FocusRing(false).AutoFocus().Style(
+								style.PlaceholderColor(func() style.Color { return s.pal().TextSubtle }),
+								style.Grow(1), style.MinWidth(0), style.FontSize(14),
+								style.TextColor(func() style.Color { return s.pal().Text }),
+							)
+							ui.Watch(rx.paletteFocusRev.Get, func(rev, _ uint64) {
+								if rev > 0 || s.paletteFocus {
+									s.paletteFocus = false
+									in.Focus()
+								}
+							})
+							layoutKbd(
+								"Esc",
+								func() style.Color { return s.pal().TextMuted },
+								func() style.Color { return s.pal().BorderStrong },
+							)
+						})
+
+						renderResultsList(360, style.Pad(6, scrollbarGutter, 6, 6), false)
+
+						ui.Row().Style(
+							style.Width(style.Fill), style.Height(30), style.Padding(0, 14),
+							style.Align(style.Center),
+							style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+							style.BorderWidth(1, 0, 0, 0),
+						).Children(func() {
+							ui.Text(s.trSig("↑ ↓ navigate · Enter select · Esc close")).Style(
+								style.FontSize(11),
+								style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+								style.SingleLine(true),
+							)
+						})
+					})
+				})
+			})
+			return
+		}
+
+		ui.Column().Style(style.Gap(10)).Children(func() {
+			in := s.glassSearchInput("palette-query", rx.paletteQuery, s.trSig("Jump to session or run a command…"), 32).
+				OnTextKey(handlePaletteKey)
+			in.Label(s.trSig("Command palette")).AutoFocus()
+			ui.Watch(rx.paletteFocusRev.Get, func(rev, _ uint64) {
+				if rev > 0 || s.paletteFocus {
+					s.paletteFocus = false
+					in.Focus()
+				}
+			})
+
+			renderResultsList(340, style.Pad(0), true)
+
+			layout.Divider(layout.DividerProps{})
+			ui.Row().Style(style.Gap(12), style.Align(style.Center)).Children(func() {
+				ui.Text(s.trSig("↑ ↓ navigate · Enter select · Esc close")).Style(
+					style.FontSize(11),
+					style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+				)
+			})
+		})
 	}
 
-	feedback.Modal(c.Key("command-palette"), &s.paletteOpen, feedback.ModalProps{
-		Title:    s.tr("Command palette"),
-		Width:    560,
-		NoFooter: true,
+	ui.Show(func() bool { return s.pal().Nebula }, func() {
+		ui.Show(rx.paletteOpen.Get, func() {
+			buildBody(true)
+		})
 	}, func() {
-		ui.Column(c).Gap(10).Children(func() {
-			in := s.glassSearchInput(c, p, "palette-query", &s.paletteQuery, s.tr("Jump to session or run a command…"), 32).
-				Label(s.tr("Command palette"))
-			if s.paletteFocus {
-				s.paletteFocus = false
-				in.Focus()
-			}
-			in.OnTextKey(func(key ui.TextKey) bool {
-				switch key.Key {
-				case ui.KeyDown:
-					if len(matches) > 0 {
-						s.paletteIndex = (s.paletteIndex + 1) % len(matches)
-					}
-					return true
-				case ui.KeyUp:
-					if len(matches) > 0 {
-						s.paletteIndex = (s.paletteIndex - 1 + len(matches)) % len(matches)
-					}
-					return true
-				case ui.KeyEnter:
-					if len(matches) > 0 && s.paletteIndex >= 0 && s.paletteIndex < len(matches) {
-						chosen := matches[s.paletteIndex]
-						s.paletteOpen = false
-						if chosen.run != nil {
-							chosen.run()
-						}
-						return true
-					}
-				case ui.KeyEscape:
-					s.paletteOpen = false
-					return true
-				case ui.KeyK:
-					if key.Mods == ui.Cmd {
-						s.paletteOpen = false
-						return true
-					}
-				}
-				return false
-			})
-
-			ui.Scroll(c.Key("palette-list")).MaxHeight(340).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(4, 0, 4, 0).Children(func() {
-				listCol := ui.Column(c.Key("palette-list-col")).Gap(2).FillWidth()
-				var hlItems []menuHighlightItem
-				var selectedID, hoveredID string
-				var hlActive bool
-				paintClassicHL := func(pt *ui.Painter, pr ui.Rect, _, selectedMix, alpha float32) {
-					paintSearchHighlight(pt, pr, 8, p.Surface, p.SurfaceHover, ui.Transparent, selectedMix, alpha)
-				}
-				listCol.Children(func() {
-					if len(matches) == 0 {
-						ui.Box(c.Key("pal-empty")).FillWidth().Transition(emptyTr).Children(func() {
-							display.Empty(c, display.EmptyProps{
-								Icon:  kubai.Search(),
-								Title: s.tr("No matching sessions."),
-							})
-						})
-						return
-					}
-					lastGroup := ""
-					for i, item := range matches {
-						entry := item
-						if entry.group != lastGroup {
-							lastGroup = entry.group
-							ui.Text(c.Key("pal-grp-"+lastGroup), lastGroup).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Padding(8, 8, 4, 8).Transition(grpTr)
-						}
-						isSel := i == s.paletteIndex
-						row := ui.ButtonBase(c.Key(entry.id)).Label(entry.title).FillWidth().MinHeight(38).
-							Padding(6, 10).Gap(10).Radius(8).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(rowTr)
-						hov := row.Hovered()
-						if isSel {
-							selectedID = entry.id
-						}
-						if hov {
-							hoveredID = entry.id
-						}
-						hlItems = append(hlItems, menuHighlightItem{Key: entry.id, El: row, Selected: isSel})
-						if isSel || hov {
-							selMix := float32(0)
-							if isSel {
-								selMix = 1
-							}
-							row.Draw(func(pt *ui.Painter, r ui.Rect) {
-								if hlActive {
-									return
-								}
-								paintClassicHL(pt, r, 0, selMix, 1)
-							})
-						}
-						row.Children(func() {
-							if entry.project != "" {
-								projectMonogram(c, entry.project, p.Dark, 20)
-							} else if entry.icon != nil {
-								ui.Icon(c, entry.icon).FontSize(15).TextColor(p.IconMuted).Shrink(0)
-							}
-							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-								ui.Text(c, entry.title).FontSize(13).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…")
-								if entry.subtitle != "" {
-									ui.Text(c, entry.subtitle).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-								}
-							})
-							if entry.runtimeID != "" {
-								runtimeLogo(c, entry.runtimeID, 14)
-							}
-							if entry.hotkey != "" {
-								display.Hotkey(c, entry.hotkey, display.HotkeyProps{Compact: true, Size: ltheme.Small})
-							}
-						}).OnClick(func() {
-							s.paletteOpen = false
-							if entry.run != nil {
-								entry.run()
-							}
-						})
-					}
-				})
-				if len(hlItems) > 0 {
-					activeKey, fromKbd := resolveMenuActiveHighlight(listCol, "cmd-palette-hl", selectedID, hoveredID)
-					hlSnap := attachSlidingMenuHighlight(listCol, "cmd-palette-hl", activeKey, hlItems, menuHighlightOpts{
-						ReduceMotion:      reduceMotion,
-						Instant:           instant || p.Transition.Duration < 0,
-						KeyboardTriggered: fromKbd,
-					}, paintClassicHL)
-					hlActive = hlSnap.Active
-				}
-			})
-
-			layout.Divider(c, layout.DividerProps{})
-			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, s.tr("↑ ↓ navigate · Enter select · Esc close")).FontSize(11).TextColor(p.TextSubtle)
+		ui.DynamicOn(rx.language.Get, func(_ string) {
+			feedback.Modal(rx.paletteOpen, feedback.ModalProps{
+				Title:    s.tr("Command palette"),
+				Width:    560,
+				NoFooter: true,
+			}, func() {
+				buildBody(false)
 			})
 		})
 	})
 }
 
-func (s *desktop) dialogs(c *ui.Context, p palette) {
-	s.projectPickerModal(c, p)
-	s.codexQuotaResetPickerModal(c, p)
+func (s *desktop) dialogs() {
+	rx := s.rxInit()
+	s.projectPickerModal()
+	s.codexQuotaResetPickerModal()
 
 	// Confirmation Modal (Spec 5.11, 40-remove-project-confirm: 440px, R=16, P=20, 36px Danger icon tile,
 	// mono path block, secondary Cancel + solid Danger confirmation button).
-	confirmTitle := s.confirmTitle
-	if confirmTitle == "" {
-		confirmTitle = s.tr("Confirm action")
+	type confirmViewData struct {
+		title   string
+		label   string
+		path    string
+		action  string
+		icon    *ui.SVG
+		primary bool
 	}
-	confirmAction := s.confirmAction
-	if confirmAction == "" {
-		confirmAction = s.tr("Continue")
+	confirmData := ui.NewMemo(func() confirmViewData {
+		_ = rx.confirmRev.Get()
+		_ = rx.language.Get()
+		title := s.confirmTitle
+		if title == "" {
+			title = s.tr("Confirm action")
+		}
+		act := s.confirmAction
+		if act == "" {
+			act = s.tr("Continue")
+		}
+		ic := s.confirmIcon
+		if ic == nil {
+			ic = kubai.Trash2()
+		}
+		return confirmViewData{
+			title:   title,
+			label:   s.confirmLabel,
+			path:    s.confirmPath,
+			action:  act,
+			icon:    ic,
+			primary: s.confirmPrimary,
+		}
+	})
+
+	onConfirm := func() {
+		s.setNeedsConfirm(false)
+		if s.confirm != nil {
+			s.confirm()
+		}
 	}
-	confirmIcon := s.confirmIcon
-	if confirmIcon == nil {
-		confirmIcon = kubai.Trash2()
-	}
-	if p.Nebula {
-		if s.needsConfirm {
-			reduceMotion := s.reduceMotion(c)
-			scrimTr := overlayFadeTransition(p, reduceMotion)
-			cardTr := settingsModalTransition(p, reduceMotion)
-			emitModalA11ySnapshot("confirm-modal-scrim", scrimTr, reduceMotion)
-			emitModalA11ySnapshot("confirm-modal-card", cardTr, reduceMotion)
-			ui.Overlay(c.Key("confirm-modal"), func() {
-				ov := ui.Column(c.Key("confirm-modal-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Modal().
-					Material(modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)).Center().Padding(20).
-					Transition(scrimTr)
-				if ov.OverlayShortcut(0, ui.KeyEscape) {
-					s.needsConfirm = false
-				}
+
+	ui.Show(func() bool { return s.pal().Nebula }, func() {
+		ui.Show(rx.needsConfirm.Get, func() {
+			ui.Effect(func() {
+				p := s.pal()
+				rm := s.reduceMotion()
+				emitModalA11ySnapshot("confirm-modal-scrim", overlayFadeTransition(p, rm), rm)
+				emitModalA11ySnapshot("confirm-modal-card", liquidModalPanelTransition(p, rm), rm)
+			})
+			ui.Overlay(func() {
+				ov := ui.Column().Key("confirm-modal-scrim").Style(
+					style.Position(style.Absolute),
+					style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
+					style.Align(style.Center), style.Justify(style.Center), style.Padding(20),
+					style.Dynamic(func() style.Attr {
+						return overlayFadeTransition(s.pal(), s.reduceMotion())
+					}),
+				).Modal().MaterialFunc(func() ui.Material {
+					p := s.pal()
+					return modalScrimGlassMaterial(p, nebulaModalBackdropColor(p.Dark), 7)
+				})
+				ov.OverlayShortcut(0, ui.KeyEscape, func() {
+					s.setNeedsConfirm(false)
+				})
 				ov.Children(func() {
-					card := ui.Column(c.Key("confirm-modal-card")).Width(440).MaxWidth(440).Padding(20).Gap(14).Radius(18).
-						Material(liquidDialogMaterial(p, false)).Border(1, liquidGlassBorder(p)).
-						Shadow(0, 30, 80, 0, liquidGlassShadow(p)).
-						Transition(cardTr)
-					if card.PressedOutside() {
-						s.needsConfirm = false
-					}
+					card := ui.Column().Key("confirm-modal-card").Style(
+						style.Width(440), style.MaxWidth(440), style.Padding(20), style.Gap(14),
+						style.Radius(18), style.BorderWidth(1),
+						style.Dynamic(func() style.Attr {
+							p := s.pal()
+							return style.Of(
+								style.BorderColor(liquidGlassBorder(p)),
+								style.Shadow(style.BoxShadow{X: 0, Y: 30, Blur: 80, Spread: 0, Color: liquidGlassShadow(p)}),
+								liquidModalPanelTransition(p, s.reduceMotion()),
+							)
+						}),
+					).MaterialFunc(func() ui.Material {
+						return liquidDialogMaterial(s.pal(), false)
+					})
+					card.OnPressOutside(func() {
+						s.setNeedsConfirm(false)
+					})
 					card.Children(func() {
-						tone := p.Danger
-						if s.confirmPrimary {
-							tone = p.Accent
+						tone := func() style.Color {
+							p := s.pal()
+							if confirmData.Get().primary {
+								return p.Accent
+							}
+							return p.Danger
 						}
-						ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Start).Children(func() {
-							ui.Box(c).Size(36, 36).Radius(10).Center().Shrink(0).
-								Background(tone.Alpha(0.14)).Border(1, tone.Alpha(0.32)).Children(func() {
-								ui.Icon(c, confirmIcon).FontSize(17).TextColor(tone)
+						ui.Row().Style(style.Width(style.Fill), style.Gap(12), style.Align(style.Start)).Children(func() {
+							ui.Box().Style(
+								style.Width(36), style.Height(36),
+								style.Radius(10), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+								style.Background(func() style.Color { return tone().Alpha(0.14) }),
+								style.BorderWidth(1),
+								style.BorderColor(func() style.Color { return tone().Alpha(0.32) }),
+							).Children(func() {
+								ui.Icon(func() *ui.SVG { return confirmData.Get().icon }).Style(
+									style.FontSize(17),
+									style.TextColor(tone),
+								)
 							})
-							ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
-								ui.Text(c, confirmTitle).FontSize(15).FontWeight(700).TextColor(p.Text)
-								ui.Text(c, s.confirmLabel).FontSize(12.5).LineHeight(1.55).TextColor(p.TextMuted)
+							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(6)).Children(func() {
+								ui.Text(func() string { return confirmData.Get().title }).Style(
+									style.FontSize(15), style.FontWeight(700),
+									style.TextColor(func() style.Color { return s.pal().Text }),
+								)
+								ui.Text(func() string { return confirmData.Get().label }).Style(
+									style.FontSize(12.5), style.LineHeight(1.55),
+									style.TextColor(func() style.Color { return s.pal().TextMuted }),
+								)
 							})
 						})
-						if s.confirmPath != "" {
-							ui.Row(c).FillWidth().Padding(8, 12).Radius(8).Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-								txt := ui.Text(c, s.confirmPath).FontSize(12).TextColor(p.Text).SingleLine().Ellipsis("…")
-								if !s.confirmPrimary {
-									txt.Font(p.CodeFont).FontSize(11.5)
+						ui.Show(func() bool { return confirmData.Get().path != "" }, func() {
+							ui.Row().Style(
+								style.Width(style.Fill), style.Padding(8, 12), style.Radius(8),
+								style.Background(func() style.Color { return s.pal().CodeBg }),
+								style.BorderWidth(1),
+								style.BorderColor(func() style.Color { return s.pal().CodeBorder }),
+							).Children(func() {
+								ui.Text(func() string { return confirmData.Get().path }).Style(
+									style.TextColor(func() style.Color { return s.pal().Text }),
+									style.SingleLine(true), style.Ellipsis("…"),
+									style.Dynamic(func() style.Attr {
+										if !confirmData.Get().primary {
+											return style.Of(style.Font(s.pal().CodeFont), style.FontSize(11.5))
+										}
+										return style.Of(style.FontSize(12), style.FontWeight(540))
+									}),
+								)
+							})
+						})
+						ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Justify(style.End), style.Padding(4, 0, 0, 0)).Children(func() {
+							nebulaSecondaryButton(s.pal, "dismiss-confirmation", s.trSig("Cancel"), nil, 30, false, func() {
+								s.setNeedsConfirm(false)
+							}).AutoFocus()
+							ui.DynamicOn(func() string {
+								d := confirmData.Get()
+								return fmt.Sprintf("%t|%s|%p", d.primary, d.action, d.icon)
+							}, func(_ string) {
+								d := confirmData.Peek()
+								if d.primary {
+									nebulaGradientButton(s.pal, "apply-confirmation", d.action, d.icon, 30, false, onConfirm)
 								} else {
-									txt.FontWeight(540)
+									nebulaDangerButton(s.pal, "apply-confirmation", d.action, d.icon, 30, true, false, onConfirm)
 								}
 							})
-						}
-						ui.Row(c).FillWidth().Gap(8).Justify(ui.End).Padding(4, 0, 0, 0).Children(func() {
-							nebulaSecondaryButton(c, p, "dismiss-confirmation", s.tr("Cancel"), nil, 30, false, func() {
-								s.needsConfirm = false
-							})
-							onConfirm := func() {
-								s.needsConfirm = false
-								if s.confirm != nil {
-									s.confirm()
-								}
-							}
-							if s.confirmPrimary {
-								nebulaGradientButton(c, p, "apply-confirmation", confirmAction, confirmIcon, 30, false, onConfirm)
-							} else {
-								nebulaDangerButton(c, p, "apply-confirmation", confirmAction, confirmIcon, 30, true, false, onConfirm)
-							}
 						})
 					})
 				})
 			})
-		}
-		return
-	}
-
-	feedback.Modal(c.Key("confirm-modal"), &s.needsConfirm, feedback.ModalProps{
-		Title:    confirmTitle,
-		Width:    440,
-		NoFooter: true,
+		})
 	}, func() {
-		ui.Column(c).Gap(16).Children(func() {
-			ui.Text(c, s.confirmLabel).FontSize(13).LineHeight(1.55).TextColor(p.Text)
-			if s.confirmPath != "" {
-				ui.Row(c).FillWidth().Padding(8, 12).Radius(8).Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-					txt := ui.Text(c, s.confirmPath).FontSize(12).TextColor(p.Text).SingleLine().Ellipsis("…")
-					if !s.confirmPrimary {
-						txt.Font(p.CodeFont).FontSize(11.5)
-					} else {
-						txt.FontWeight(540)
-					}
-				})
-			}
-			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-				lobeBtn(c, p, "dismiss-confirmation", s.tr("Cancel"), btnOpts{Variant: action.Default}).
-					OnClick(func() { s.needsConfirm = false })
-				btnVariant := action.Default
-				if s.confirmPrimary {
-					btnVariant = action.Primary
-				}
-				lobeBtn(c, p, "apply-confirmation", confirmAction, btnOpts{
-					Variant: btnVariant,
-					Danger:  !s.confirmPrimary,
-				}).OnClick(func() {
-					s.needsConfirm = false
-					if s.confirm != nil {
-						s.confirm()
-					}
+		ui.DynamicOn(func() string { return confirmData.Get().title }, func(title string) {
+			feedback.Modal(rx.needsConfirm, feedback.ModalProps{
+				Title:    title,
+				Width:    440,
+				NoFooter: true,
+			}, func() {
+				ui.Column().Style(style.Gap(16)).Children(func() {
+					ui.Text(func() string { return confirmData.Get().label }).Style(
+						style.FontSize(13), style.LineHeight(1.55),
+						style.TextColor(func() style.Color { return s.pal().Text }),
+					)
+					ui.Show(func() bool { return confirmData.Get().path != "" }, func() {
+						ui.Row().Style(
+							style.Width(style.Fill), style.Padding(8, 12), style.Radius(8),
+							style.Background(func() style.Color { return s.pal().CodeBg }),
+							style.BorderWidth(1),
+							style.BorderColor(func() style.Color { return s.pal().CodeBorder }),
+						).Children(func() {
+							ui.Text(func() string { return confirmData.Get().path }).Style(
+								style.TextColor(func() style.Color { return s.pal().Text }),
+								style.SingleLine(true), style.Ellipsis("…"),
+								style.Dynamic(func() style.Attr {
+									if !confirmData.Get().primary {
+										return style.Of(style.Font(s.pal().CodeFont), style.FontSize(11.5))
+									}
+									return style.Of(style.FontSize(12), style.FontWeight(540))
+								}),
+							)
+						})
+					})
+					ui.Row().Style(style.Gap(8), style.Justify(style.End)).Children(func() {
+						lobeBtn(s.pal, "dismiss-confirmation", s.trSig("Cancel"), btnOpts{Variant: action.Default}).
+							AutoFocus().OnClick(func() { s.setNeedsConfirm(false) })
+						ui.DynamicOn(func() bool { return confirmData.Get().primary }, func(primary bool) {
+							btnVariant := action.Default
+							if primary {
+								btnVariant = action.Primary
+							}
+							lobeBtn(s.pal, "apply-confirmation", func() string { return confirmData.Get().action }, btnOpts{
+								Variant: btnVariant,
+								Danger:  !primary,
+							}).OnClick(onConfirm)
+						})
+					})
 				})
 			})
 		})
@@ -2503,7 +4634,8 @@ func (s *desktop) askWith(title, label, actionLabel string, yes func()) {
 	s.confirmAction = actionLabel
 	s.confirmIcon = nil
 	s.confirm = yes
-	s.needsConfirm = true
+	s.bumpConfirm()
+	s.setNeedsConfirm(true)
 }
 
 func (s *desktop) askWithPath(title, label, path, actionLabel string, yes func()) {
@@ -2514,7 +4646,8 @@ func (s *desktop) askWithPath(title, label, path, actionLabel string, yes func()
 	s.confirmAction = actionLabel
 	s.confirmIcon = nil
 	s.confirm = yes
-	s.needsConfirm = true
+	s.bumpConfirm()
+	s.setNeedsConfirm(true)
 }
 
 func (s *desktop) askPrimary(title, label, detail, actionLabel string, icon *ui.SVG, yes func()) {
@@ -2525,7 +4658,8 @@ func (s *desktop) askPrimary(title, label, detail, actionLabel string, icon *ui.
 	s.confirmAction = actionLabel
 	s.confirmIcon = icon
 	s.confirm = yes
-	s.needsConfirm = true
+	s.bumpConfirm()
+	s.setNeedsConfirm(true)
 }
 
 func (s *desktop) changeRun(method string, id string) {

@@ -29,7 +29,7 @@ func coldStartDesktop() (*desktop, domain.Snapshot) {
 func TestColdStartRevealsReadyWorkbenchOnce(t *testing.T) {
 	s, snap := coldStartDesktop()
 	s.prefs.Appearance = "light"
-	tt := ui.NewTester(s.view, 1120, 760)
+	tt, c := newTesterWithContext(s.view, 1120, 760)
 	tt.Frame()
 	loading := s.tr("Loading…")
 	settings := s.tr("Settings")
@@ -44,14 +44,16 @@ func TestColdStartRevealsReadyWorkbenchOnce(t *testing.T) {
 	tt.Advance(startupMarkDuration)
 	saveShotIfRequested(t, "startup-loading", tt.Image())
 
-	s.connected = true
-	s.useSnapshot("", snap)
+	c.Post(func() {
+		s.setConnected(true)
+		s.useSnapshot("", snap)
+	})
 	tt.Frame()
 	if !s.starting || s.selected == "" || !tt.HasText(loading) || tt.HasText(settings) {
 		t.Fatal("the startup view should stay up until the selected conversation is ready")
 	}
 
-	s.useSnapshot(s.selected, snap)
+	c.Post(func() { s.useSnapshot(s.selected, snap) })
 	tt.Frame()
 	if s.starting || s.startup == nil || s.startup.fadingAt.IsZero() || !tt.HasText(settings) {
 		t.Fatal("the ready workbench should mount immediately under the startup fade")
@@ -64,7 +66,7 @@ func TestColdStartRevealsReadyWorkbenchOnce(t *testing.T) {
 	if !s.settings || s.startup == nil {
 		t.Fatal("the workbench should accept clicks while the startup view fades")
 	}
-	s.settings = false
+	c.Post(func() { s.setSettingsOpen(false) })
 	tt.Frame()
 	tt.Advance(startupFadeDuration)
 	if s.startup != nil || tt.HasText(loading) || !tt.HasText(settings) {
@@ -74,7 +76,7 @@ func TestColdStartRevealsReadyWorkbenchOnce(t *testing.T) {
 
 	tt.SetWindowHidden(true)
 	tt.SetWindowHidden(false)
-	s.useSnapshot(s.selected, snap)
+	c.Post(func() { s.useSnapshot(s.selected, snap) })
 	tt.Frame()
 	if s.startup != nil || tt.HasText(loading) {
 		t.Fatal("startup animation must not replay after restoring the window or refreshing data")
@@ -83,7 +85,7 @@ func TestColdStartRevealsReadyWorkbenchOnce(t *testing.T) {
 
 func TestColdStartWithReducedMotion(t *testing.T) {
 	s, _ := coldStartDesktop()
-	tt := ui.NewTester(s.view, 920, 660)
+	tt, c := newTesterWithContext(s.view, 920, 660)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	first := slices.Clone(tt.Image().Pix)
@@ -93,7 +95,7 @@ func TestColdStartWithReducedMotion(t *testing.T) {
 	}
 
 	// A connection failure ends startup and reveals the offline workbench.
-	s.starting = false
+	c.Post(func() { s.setStarting(false) })
 	tt.Frame()
 	tt.Advance(startupReducedFadeDuration / 2)
 	if s.startup == nil {

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
@@ -174,33 +175,38 @@ func hasBrandLogo(id string) bool {
 // agentTileBadge renders the signature per-agent square rounded tile (R-12, R-13, R-14):
 // distinct tile background + border (rainbow gradient rim for AGY) + official logo or
 // 1-2 letter monogram badge when no brand logo exists.
-func agentTileBadge(c *ui.Context, runtimeID string, dark bool, size float32, glow bool) ui.Element {
+func agentTileBadge(runtimeID string, dark bool, size float32, glow bool) ui.Element {
 	spec := agentColors(runtimeID, dark)
 	rad := size * 0.30
 	iconSz := size * 0.62
-	box := ui.Box(c).Size(size, size).Radius(rad).Center().Shrink(0)
+	attrs := []s.Attr{
+		s.Width(size), s.Height(size),
+		s.Radius(rad), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+	}
+	if !spec.RainbowRim {
+		attrs = append(attrs, s.Background(spec.Tile), s.BorderWidth(1), s.BorderColor(spec.Acc2.Alpha(0.53)))
+	}
+	if glow {
+		attrs = append(attrs, s.Shadow(s.BoxShadow{Blur: 8, Color: spec.Acc2.Alpha(0.22)}))
+	}
+	box := ui.Box().Style(attrs...)
 	if spec.RainbowRim {
 		box.Draw(func(pt *ui.Painter, r ui.Rect) {
 			pt.FillGradient(r, ui.LinearGradient{
 				Angle: 135,
 				Stops: []ui.GradientStop{
-					{Color: ui.Hex("#4285F4"), At: 0},
-					{Color: ui.Hex("#A142F4"), At: 0.5},
-					{Color: ui.Hex("#F4B400"), At: 1},
+					{Color: s.Hex("#4285F4"), At: 0},
+					{Color: s.Hex("#A142F4"), At: 0.5},
+					{Color: s.Hex("#F4B400"), At: 1},
 				},
 			}, rad)
 			inner := ui.Rect{X: r.X + 1, Y: r.Y + 1, W: max(float32(0), r.W-2), H: max(float32(0), r.H-2)}
 			pt.Fill(inner, spec.Tile, max(float32(0), rad-1))
 		})
-	} else {
-		box.Background(spec.Tile).Border(1, spec.Acc2.Alpha(0.53))
-	}
-	if glow {
-		box.Shadow(0, 0, 8, 0, spec.Acc2.Alpha(0.22))
 	}
 	return box.Children(func() {
 		if hasBrandLogo(runtimeID) {
-			runtimeLogoTinted(c, runtimeID, iconSz, spec.LogoMono)
+			runtimeLogoTinted(runtimeID, iconSz, spec.LogoMono)
 			return
 		}
 		// Fallback monogram badge when an agent has no logo (R-12)
@@ -212,7 +218,7 @@ func agentTileBadge(c *ui.Context, runtimeID string, dark bool, size float32, gl
 		if fs < 8 {
 			fs = 8
 		}
-		ui.Text(c, monogramLetters(name)).FontSize(fs).FontWeight(750).TextColor(spec.Acc).SingleLine()
+		ui.Text(monogramLetters(name)).Style(s.FontSize(fs), s.FontWeight(750), s.TextColor(spec.Acc), s.SingleLine(true))
 	})
 }
 
@@ -309,170 +315,266 @@ func brandSVG(slug string, preferColor bool) (svg *ui.SVG, colored bool) {
 	return svg, false
 }
 
-func brandMark(c *ui.Context, slug string, size float32) ui.Element {
-	return runtimeLogoTinted(c, slug, size, c.Theme().TextMuted)
+func brandMark(slug string, size float32) ui.Element {
+	return runtimeLogoTinted(slug, size, s.Palette.TextMuted)
 }
 
-func runtimeLogo(c *ui.Context, runtimeID string, size float32) ui.Element {
-	return brandMark(c, aiBrandSlug(runtimeID), size)
+func runtimeLogo(runtimeID string, size float32) ui.Element {
+	return brandMark(aiBrandSlug(runtimeID), size)
 }
 
-func runtimeLogoTinted(c *ui.Context, runtimeID string, size float32, monoCol ui.Color) ui.Element {
+func runtimeLogoTinted[C s.ColorValue](runtimeID string, size float32, monoCol C) ui.Element {
 	svg, colored := brandSVG(aiBrandSlug(runtimeID), true)
 	if colored {
-		return ui.Image(c, svg).Size(size, size).Fit(ui.Contain).Shrink(0)
+		return ui.Image(svg).Fit(ui.Contain).Style(s.Width(size), s.Height(size), s.NoShrink(true))
 	}
 	if svg == nil {
 		svg = kubai.Sparkles()
 	}
-	return ui.Icon(c, svg).Size(size, size).FontSize(size).TextColor(monoCol).Shrink(0)
+	return ui.Icon(svg).Style(s.Width(size), s.Height(size), s.FontSize(size), s.TextColor(monoCol), s.NoShrink(true))
 }
 
-func modelLogo(c *ui.Context, runtimeID, model string, size float32) ui.Element {
-	return brandMark(c, modelBrandSlug(runtimeID, model), size)
+func modelLogo(runtimeID, model string, size float32) ui.Element {
+	return brandMark(modelBrandSlug(runtimeID, model), size)
 }
 
-func runtimeLogoMono(c *ui.Context, runtimeID string, size float32, color ui.Color) ui.Element {
+func runtimeLogoMono[C s.ColorValue](runtimeID string, size float32, color C) ui.Element {
 	svg := aiBrandSVG(runtimeID, false)
-	return ui.Icon(c, svg).Size(size, size).TextColor(color).Shrink(0)
+	return ui.Icon(svg).Style(s.Width(size), s.Height(size), s.TextColor(color), s.NoShrink(true))
 }
 
 type btnOpts struct {
-	Variant  action.ButtonVariant
-	Size     ltheme.Size
-	Icon     *ui.SVG
-	EndIcon  *ui.SVG
-	Disabled bool
-	Loading  bool
-	Danger   bool
-	Tooltip  string
-	Hotkey   string
+	Variant    action.ButtonVariant
+	Size       ltheme.Size
+	Icon       *ui.SVG
+	IconFn     func() *ui.SVG
+	EndIcon    *ui.SVG
+	Disabled   bool
+	DisabledFn func() bool
+	Loading    bool
+	LoadingFn  func() bool
+	Danger     bool
+	Tooltip    string
+	TooltipFn  func() string
+	Hotkey     string
 }
 
-var uiButtonTransition = ui.ElementTransition{
-	Duration: 150 * time.Millisecond,
-	Ease:     ui.CubicBezier(0.32, 0.72, 0, 1),
-	Colors:   true,
+var uiButtonTransition = &ui.Transition{
+	Animation: ui.Animation{
+		Duration: 150 * time.Millisecond,
+		Ease:     ui.CubicBezier(0.32, 0.72, 0, 1),
+	},
+	Colors: true,
 }
 
-func lobeBtn(c *ui.Context, p palette, key, label string, o btnOpts) ui.Element {
-	disabled := o.Disabled || o.Loading
-	b := ui.ButtonBase(c.Key(key)).Label(label).Disabled(disabled)
-	b = action.StyleButton(c, b, "", action.ButtonProps{Variant: o.Variant, Size: o.Size}).Radius(radiusControl)
-	if o.Danger {
-		bg, border, fg := p.DangerSurface, p.Danger.Alpha(0.28), p.Danger
-		if !disabled {
-			if b.Pressed() {
-				bg = p.DangerSurface.Mix(p.Danger, 0.22)
-			} else if b.Hovered() {
-				bg = p.DangerSurface.Mix(p.Danger, 0.12)
+func lobeBtn[P paletteValue, S ui.StringValue](pal P, key string, label S, o btnOpts) ui.Element {
+	c := ui.Current()
+	isLoading := func() bool {
+		return o.Loading || (o.LoadingFn != nil && o.LoadingFn())
+	}
+	isDisabled := func() bool {
+		return o.Disabled || isLoading() || (o.DisabledFn != nil && o.DisabledFn())
+	}
+	var b ui.Element
+	if o.DisabledFn != nil || o.LoadingFn != nil {
+		b = ui.ButtonBase().Key(key).Label(label).Disabled(isDisabled)
+	} else {
+		b = ui.ButtonBase().Key(key).Label(label).Disabled(o.Disabled || o.Loading)
+	}
+	b = action.StyleButton(b, "", action.ButtonProps{Variant: o.Variant, Size: o.Size}).Style(
+		s.Radius(radiusControl),
+		s.Disabled(s.Opacity(0.45), s.Cursor(s.CursorNotAllowed)),
+		s.Dynamic(func() s.Attr {
+			p := readPalette(pal)
+			reduceMotion := p.ReduceMotion || c.Preferences().ReduceMotion
+			attrs := make([]s.Attr, 0, 8)
+			if o.Danger {
+				attrs = append(attrs,
+					s.Background(p.DangerSurface),
+					s.BorderWidth(1),
+					s.BorderColor(p.Danger.Alpha(0.28)),
+					s.TextColor(p.Danger),
+					s.Hover(s.Background(p.DangerSurface.Mix(p.Danger, 0.12))),
+					s.Pressed(s.Background(p.DangerSurface.Mix(p.Danger, 0.22))),
+				)
 			}
-		}
-		b.Background(bg).Border(1, border).TextColor(fg)
-	}
-	if disabled {
-		b.Opacity(0.45).Cursor(ui.CursorNotAllowed)
-	} else if !(p.ReduceMotion || c.Preferences().ReduceMotion) {
-		b.Transition(p.Transition)
-		if b.Pressed() && label == "" {
-			b.Scale(0.965, 0.965)
-		}
-	}
+			if !reduceMotion && !p.InstantTransition {
+				if p.Transition != nil {
+					attrs = append(attrs, ui.Animate(p.Transition))
+				}
+				if str, ok := any(label).(string); ok && str == "" {
+					attrs = append(attrs, s.Pressed(s.Scale(0.965)))
+				}
+			}
+			return s.Of(attrs...)
+		}),
+	)
 	iconSize := float32(14)
 	if o.Size == ltheme.Small {
 		iconSize = 13
 	} else if o.Size == ltheme.Large {
 		iconSize = 16
 	}
-	b.Children(func() {
-		if o.Loading {
-			spinFg := p.Text
+	renderSpinner := func() {
+		spinFg := func() s.Color {
+			p := readPalette(pal)
 			if o.Danger {
-				spinFg = p.Danger
-			} else if o.Variant == action.Primary {
-				spinFg = p.PrimaryFg
+				return p.Danger
 			}
-			paintSpinningIcon(c, key+"-spin", kubai.LoaderCircle(), iconSize, iconSize, spinFg, time.Second, p.ReduceMotion || c.Preferences().ReduceMotion)
-		} else if o.Icon != nil {
-			ui.Icon(c, o.Icon).FontSize(iconSize).Shrink(0)
+			if o.Variant == action.Primary {
+				return p.PrimaryFg
+			}
+			return p.Text
 		}
-		if label != "" {
-			ui.Text(c, label).SingleLine()
+		p0 := ui.Untrack(func() palette { return readPalette(pal) })
+		rm0 := p0.ReduceMotion || c.Preferences().ReduceMotion
+		paintSpinningIcon(key+"-spin", kubai.LoaderCircle(), iconSize, iconSize, spinFg, time.Second, rm0)
+	}
+	renderIcon := func() {
+		if o.IconFn != nil {
+			ui.Icon(o.IconFn).Style(s.FontSize(iconSize), s.NoShrink(true))
+		} else if o.Icon != nil {
+			ui.Icon(o.Icon).Style(s.FontSize(iconSize), s.NoShrink(true))
+		}
+	}
+	b.Children(func() {
+		if o.LoadingFn != nil {
+			ui.Show(isLoading, renderSpinner, renderIcon)
+		} else if o.Loading {
+			renderSpinner()
+		} else {
+			renderIcon()
+		}
+		if str, ok := any(label).(string); ok {
+			if str != "" {
+				ui.Text(str).Style(s.SingleLine(true))
+			}
+		} else {
+			ui.Show(func() bool { return readString(label) != "" }, func() {
+				ui.Text(label).Style(s.SingleLine(true))
+			})
 		}
 		if o.EndIcon != nil {
-			ui.Icon(c, o.EndIcon).FontSize(iconSize).Shrink(0)
+			ui.Icon(o.EndIcon).Style(s.FontSize(iconSize), s.NoShrink(true))
 		}
 	})
-	if o.Tooltip != "" {
-		overlay.Tooltip(c, b, o.Tooltip, overlay.TooltipProps{Hotkey: o.Hotkey})
+	if o.TooltipFn != nil {
+		overlay.Tooltip(b, o.TooltipFn, overlay.TooltipProps{Hotkey: o.Hotkey})
+	} else if o.Tooltip != "" {
+		overlay.Tooltip(b, o.Tooltip, overlay.TooltipProps{Hotkey: o.Hotkey})
 	}
 	return b
 }
 
-func toolbarIconBtn(c *ui.Context, p palette, key, title, hk string, icon *ui.SVG, active, disabled bool) ui.Element {
-	b := action.ActionIcon(c.Key(key), icon, action.ActionIconProps{
-		Variant:   action.ActionIconBorderless,
-		BlockSize: 28,
-		GlyphSize: 15,
-		Active:    active,
-	}).Disabled(disabled).Label(title)
-	if disabled {
-		b.Opacity(0.42).Cursor(ui.CursorNotAllowed)
-	}
-	if active {
-		b.Background(p.SurfaceHover).Border(1, p.Border).TextColor(p.Text)
-	}
-	if title != "" {
-		overlay.Tooltip(c, b, title, overlay.TooltipProps{Hotkey: hk})
+func iconActionBtn[P paletteValue, S ui.StringValue, I ui.SVGValue, B1 ui.BoolValue, B2 ui.BoolValue](
+	pal P, key string, title S, hk string, icon I, active B1, disabled B2, blockSize, glyphSize float32,
+) ui.Element {
+	b := ui.ButtonBase().Key(key).Label(title).Disabled(disabled).Style(
+		s.Width(blockSize), s.Height(blockSize), s.Radius(6),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.BorderWidth(1), s.Cursor(s.CursorPointer),
+		s.Disabled(s.Opacity(0.42), s.Cursor(s.CursorNotAllowed)),
+		s.Dynamic(func() s.Attr {
+			p := readPalette(pal)
+			if readBool(active) {
+				return s.Of(
+					s.Background(p.SurfaceHover),
+					s.BorderColor(p.Border),
+					s.TextColor(p.Text),
+					s.Hover(s.Background(p.SurfaceHover), s.BorderColor(p.BorderStrong), s.TextColor(p.Text)),
+					p.TransitionAttr,
+				)
+			}
+			return s.Of(
+				s.Background(s.Transparent),
+				s.BorderColor(s.Transparent),
+				s.TextColor(p.IconMuted),
+				s.Hover(s.Background(p.SurfaceHover), s.BorderColor(s.Transparent), s.TextColor(p.Text)),
+				s.Pressed(s.Background(p.SurfacePressed), s.BorderColor(s.Transparent), s.TextColor(p.Text)),
+				p.TransitionAttr,
+			)
+		}),
+	)
+	b.Children(func() {
+		ui.Icon(icon).Style(s.FontSize(glyphSize))
+	})
+	if str, ok := any(title).(string); !ok || str != "" {
+		overlay.Tooltip(b, title, overlay.TooltipProps{Hotkey: hk})
 	}
 	return b
 }
 
-func sidebarIconBtn(c *ui.Context, p palette, key, title, hk string, icon *ui.SVG, active, disabled bool) ui.Element {
-	b := action.ActionIcon(c.Key(key), icon, action.ActionIconProps{
-		Variant:   action.ActionIconBorderless,
-		BlockSize: 26,
-		GlyphSize: 14.5,
-		Active:    active,
-	}).Disabled(disabled).Label(title)
-	if disabled {
-		b.Opacity(0.42).Cursor(ui.CursorNotAllowed)
-	}
-	if active {
-		b.Background(p.SurfaceHover).Border(1, p.Border).TextColor(p.Text)
-	}
-	if title != "" {
-		overlay.Tooltip(c, b, title, overlay.TooltipProps{Hotkey: hk})
-	}
-	return b
+func toolbarIconBtn[P paletteValue, S ui.StringValue, I ui.SVGValue, B1 ui.BoolValue, B2 ui.BoolValue](
+	pal P, key string, title S, hk string, icon I, active B1, disabled B2,
+) ui.Element {
+	return iconActionBtn(pal, key, title, hk, icon, active, disabled, 28, 15)
 }
 
-func toolbarPill(c *ui.Context, p palette, key, label, tip, hk string, icon *ui.SVG, badge string, active bool) ui.Element {
-	b := ui.ButtonBase(c.Key(key)).Label(label).
-		Height(28).Padding(0, 9).Gap(6).Radius(7).AlignItems(ui.Center).Shrink(0).
-		Cursor(ui.CursorPointer).Transition(p.Transition)
-	fg := p.TextMuted
-	if active {
-		b.Background(p.SurfaceHover).Border(1, p.Border)
-		fg = p.Text
-	} else if b.Hovered() {
-		b.Background(p.Surface)
-		fg = p.Text
-	}
+func sidebarIconBtn[P paletteValue, S ui.StringValue, I ui.SVGValue, B1 ui.BoolValue, B2 ui.BoolValue](
+	pal P, key string, title S, hk string, icon I, active B1, disabled B2,
+) ui.Element {
+	return iconActionBtn(pal, key, title, hk, icon, active, disabled, 26, 14.5)
+}
+
+func toolbarPill[P paletteValue, S1 ui.StringValue, S2 ui.StringValue, S3 ui.StringValue, B ui.BoolValue](
+	pal P, key string, label S1, tip S2, hk string, icon *ui.SVG, badge S3, active B,
+) ui.Element {
+	b := ui.ButtonBase().Key(key).Label(label).Style(
+		s.Height(28), s.Padding(0, 9), s.Gap(6), s.Radius(7),
+		s.Align(s.Center), s.NoShrink(true), s.Cursor(s.CursorPointer),
+		s.BorderWidth(1),
+		s.Dynamic(func() s.Attr {
+			p := readPalette(pal)
+			if readBool(active) {
+				return s.Of(
+					s.Background(p.SurfaceHover), s.BorderColor(p.Border), s.TextColor(p.Text),
+					p.TransitionAttr,
+				)
+			}
+			return s.Of(
+				s.Background(s.Transparent), s.BorderColor(s.Transparent), s.TextColor(p.TextMuted),
+				s.Hover(s.Background(p.Surface), s.TextColor(p.Text)),
+				p.TransitionAttr,
+			)
+		}),
+	)
 	b.Children(func() {
 		if icon != nil {
-			ui.Icon(c, icon).FontSize(14).TextColor(fg).Shrink(0)
+			ui.Icon(icon).Style(s.FontSize(14), s.NoShrink(true))
 		}
-		if label != "" {
-			ui.Text(c, label).FontSize(12).FontWeight(540).TextColor(fg).SingleLine()
+		if str, ok := any(label).(string); ok {
+			if str != "" {
+				ui.Text(str).Style(s.FontSize(12), s.FontWeight(540), s.SingleLine(true))
+			}
+		} else {
+			ui.Show(func() bool { return readString(label) != "" }, func() {
+				ui.Text(label).Style(s.FontSize(12), s.FontWeight(540), s.SingleLine(true))
+			})
 		}
-		if badge != "" {
-			ui.Text(c, badge).FontSize(10).FontWeight(620).FontFeatures("tnum").
-				TextColor(p.Accent).Padding(1, 5).Radius(999).Background(p.AccentSurface).SingleLine()
+		if str, ok := any(badge).(string); ok {
+			if str != "" {
+				ui.Text(str).Style(
+					s.FontSize(10), s.FontWeight(620), s.FontFeatures("tnum"),
+					s.TextColor(func() s.Color { return readPalette(pal).Accent }),
+					s.Padding(1, 5), s.Radius(999),
+					s.Background(func() s.Color { return readPalette(pal).AccentSurface }),
+					s.SingleLine(true),
+				)
+			}
+		} else {
+			ui.Show(func() bool { return readString(badge) != "" }, func() {
+				ui.Text(badge).Style(
+					s.FontSize(10), s.FontWeight(620), s.FontFeatures("tnum"),
+					s.TextColor(func() s.Color { return readPalette(pal).Accent }),
+					s.Padding(1, 5), s.Radius(999),
+					s.Background(func() s.Color { return readPalette(pal).AccentSurface }),
+					s.SingleLine(true),
+				)
+			})
 		}
 	})
-	if tip != "" {
-		overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hk})
+	if str, ok := any(tip).(string); !ok || str != "" {
+		overlay.Tooltip(b, tip, overlay.TooltipProps{Hotkey: hk})
 	}
 	return b
 }
@@ -507,21 +609,27 @@ func projectSymbolSVG(key string) *ui.SVG {
 	return kubai.Folder()
 }
 
-func projectBadge(c *ui.Context, proj domain.Project, dark bool, size float32) ui.Element {
+func projectBadge[B ui.BoolValue](proj domain.Project, dark B, size float32) ui.Element {
 	colorKey := ""
 	if proj.Icon != nil {
 		colorKey = proj.Icon.Color
 	}
-	bg, fg, border := projectSwatchColors(colorKey, proj.Name, dark)
 	radius := size * 0.28
-	return ui.Box(c).Size(size, size).Radius(radius).Center().Shrink(0).
-		Background(bg).Border(1, border).Children(func() {
+	return ui.Box().Style(
+		s.Width(size), s.Height(size), s.Radius(radius),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.BorderWidth(1),
+		s.Dynamic(func() s.Attr {
+			bg, fg, border := projectSwatchColors(colorKey, proj.Name, readBool(dark))
+			return s.Of(s.Background(bg), s.BorderColor(border), s.TextColor(fg))
+		}),
+	).Children(func() {
 		if proj.Icon != nil && proj.Icon.Kind == "lucide" && proj.Icon.Name != "" {
 			iconSz := size * 0.58
 			if iconSz < 10 {
 				iconSz = 10
 			}
-			ui.Icon(c, projectSymbolSVG(proj.Icon.Name)).FontSize(iconSz).TextColor(fg)
+			ui.Icon(projectSymbolSVG(proj.Icon.Name)).Style(s.FontSize(iconSz))
 			return
 		}
 		text := monogramLetters(proj.Name)
@@ -532,20 +640,24 @@ func projectBadge(c *ui.Context, proj domain.Project, dark bool, size float32) u
 		if fontSize < 8.5 {
 			fontSize = 8.5
 		}
-		ui.Text(c, text).FontSize(fontSize).FontWeight(700).TextColor(fg).SingleLine()
+		ui.Text(text).Style(s.FontSize(fontSize), s.FontWeight(700), s.SingleLine(true))
 	})
 }
 
-func projectBadgeMuted(c *ui.Context, proj domain.Project, p palette, size float32) ui.Element {
+func projectBadgeMuted[P paletteValue](proj domain.Project, pal P, size float32) ui.Element {
 	radius := size * 0.28
-	return ui.Box(c).Size(size, size).Radius(radius).Center().Shrink(0).
-		Background(p.SidebarControl).Children(func() {
+	return ui.Box().Style(
+		s.Width(size), s.Height(size), s.Radius(radius),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.Background(func() s.Color { return readPalette(pal).SidebarControl }),
+		s.TextColor(func() s.Color { return readPalette(pal).TextSubtle }),
+	).Children(func() {
 		if proj.Icon != nil && proj.Icon.Kind == "lucide" && proj.Icon.Name != "" {
 			iconSz := size * 0.56
 			if iconSz < 10 {
 				iconSz = 10
 			}
-			ui.Icon(c, projectSymbolSVG(proj.Icon.Name)).FontSize(iconSz).TextColor(p.TextSubtle)
+			ui.Icon(projectSymbolSVG(proj.Icon.Name)).Style(s.FontSize(iconSz))
 			return
 		}
 		text := monogramLetters(proj.Name)
@@ -556,47 +668,64 @@ func projectBadgeMuted(c *ui.Context, proj domain.Project, p palette, size float
 		if fontSize < 8.5 {
 			fontSize = 8.5
 		}
-		ui.Text(c, text).FontSize(fontSize).FontWeight(700).TextColor(p.TextSubtle).SingleLine()
+		ui.Text(text).Style(s.FontSize(fontSize), s.FontWeight(700), s.SingleLine(true))
 	})
 }
 
-func projectMonogram(c *ui.Context, name string, dark bool, size float32) ui.Element {
-	bg, fg, border := monogramStyle(name, dark)
+func projectMonogram[B ui.BoolValue](name string, dark B, size float32) ui.Element {
 	fontSize := size * 0.48
 	if fontSize < 9 {
 		fontSize = 9
 	}
 	radius := size * 0.28
-	return ui.Box(c).Size(size, size).Radius(radius).Center().Shrink(0).
-		Background(bg).Border(1, border).Children(func() {
-		ui.Text(c, monogramLetters(name)).FontSize(fontSize).FontWeight(700).TextColor(fg).SingleLine()
+	return ui.Box().Style(
+		s.Width(size), s.Height(size), s.Radius(radius),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.BorderWidth(1),
+		s.Dynamic(func() s.Attr {
+			bg, fg, border := monogramStyle(name, readBool(dark))
+			return s.Of(s.Background(bg), s.BorderColor(border), s.TextColor(fg))
+		}),
+	).Children(func() {
+		ui.Text(monogramLetters(name)).Style(s.FontSize(fontSize), s.FontWeight(700), s.SingleLine(true))
 	})
 }
 
-func projectMonogramMuted(c *ui.Context, name string, p palette, size float32) ui.Element {
+func projectMonogramMuted[P paletteValue](name string, pal P, size float32) ui.Element {
 	fontSize := size * 0.46
 	if fontSize < 9 {
 		fontSize = 9
 	}
 	radius := size * 0.28
-	return ui.Box(c).Size(size, size).Radius(radius).Center().Shrink(0).
-		Background(p.SidebarControl).Children(func() {
-		ui.Text(c, monogramLetters(name)).FontSize(fontSize).FontWeight(700).TextColor(p.TextSubtle).SingleLine()
+	return ui.Box().Style(
+		s.Width(size), s.Height(size), s.Radius(radius),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.Background(func() s.Color { return readPalette(pal).SidebarControl }),
+		s.TextColor(func() s.Color { return readPalette(pal).TextSubtle }),
+	).Children(func() {
+		ui.Text(monogramLetters(name)).Style(s.FontSize(fontSize), s.FontWeight(700), s.SingleLine(true))
 	})
 }
 
-func statusPill(c *ui.Context, text string, fg, bg ui.Color, spinning bool) ui.Element {
-	return ui.Row(c).AlignItems(ui.Center).Gap(5).Padding(2, 8).Radius(999).Shrink(0).
-		Background(bg).Border(1, fg.Alpha(0.22)).Children(func() {
+func statusPill[S ui.StringValue, C1 s.ColorValue, C2 s.ColorValue](text S, fg C1, bg C2, spinning bool) ui.Element {
+	reduceMotion := ui.Current().Preferences().ReduceMotion
+	return ui.Row().Style(
+		s.Align(s.Center), s.Gap(5), s.Padding(2, 8), s.Radius(999), s.NoShrink(true),
+		s.Background(bg), s.BorderWidth(1),
+		s.BorderColor(func() s.Color { return readColor(fg).Alpha(0.22) }),
+	).Children(func() {
 		if spinning {
-			paintSpinningIcon(c, "", kubai.LoaderCircle(), 11, 11, fg, time.Second, c.Preferences().ReduceMotion)
+			paintSpinningIcon("", kubai.LoaderCircle(), 11, 11, fg, time.Second, reduceMotion)
 		} else {
-			ui.Box(c).Size(6, 6).Radius(3).Background(fg).Shrink(0)
+			ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(fg), s.NoShrink(true))
 		}
-		ui.Text(c, text).FontSize(11).FontWeight(560).TextColor(fg).SingleLine()
+		ui.Text(text).Style(s.FontSize(11), s.FontWeight(560), s.TextColor(fg), s.SingleLine(true))
 	})
 }
 
-func fieldLabel(c *ui.Context, p palette, text string) ui.Element {
-	return ui.Text(c, text).FontSize(12).FontWeight(560).TextColor(p.TextMuted)
+func fieldLabel[P paletteValue, S ui.StringValue](pal P, text S) ui.Element {
+	return ui.Text(text).Style(
+		s.FontSize(12), s.FontWeight(560),
+		s.TextColor(func() s.Color { return readPalette(pal).TextMuted }),
+	)
 }

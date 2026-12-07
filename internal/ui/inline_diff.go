@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/code"
@@ -648,11 +649,11 @@ func intraLineDiffSpan(oldText, newText string) (dS, dE, aS, aE int) {
 	return dS, dE, aS, aE
 }
 
-func buildHighlightedDiffLineSpans(c *ui.Context, lang string, line *inlineDiffLine, dark bool, hlBg ui.Color) []ui.Span {
+func buildHighlightedDiffLineSpans(lang string, line *inlineDiffLine, dark bool, hlBg style.Color) []ui.Span {
 	if line.SpansSet && line.SpansDark == dark {
 		return line.Spans
 	}
-	tk := ltheme.TokensOf(c)
+	tk := ltheme.TokensOf()
 	base := code.Spans(code.Theme(tk), lang, line.Text)
 	if len(base) == 0 {
 		base = []ui.Span{{Text: line.Text}}
@@ -666,7 +667,7 @@ func buildHighlightedDiffLineSpans(c *ui.Context, lang string, line *inlineDiffL
 	return base
 }
 
-func applySpanBackgroundRange(spans []ui.Span, hlStart, hlEnd int, bg ui.Color) []ui.Span {
+func applySpanBackgroundRange(spans []ui.Span, hlStart, hlEnd int, bg style.Color) []ui.Span {
 	out := make([]ui.Span, 0, len(spans)+2)
 	pos := 0
 	for _, sp := range spans {
@@ -689,8 +690,7 @@ func applySpanBackgroundRange(spans []ui.Span, hlStart, hlEnd int, bg ui.Color) 
 		if midEnd > midStart {
 			mid := sp
 			mid.Text = sp.Text[midStart:midEnd]
-			mid.Background = bg
-			mid.Radius = 2.5
+			mid.Style = style.Of(mid.Style, style.Background(bg), style.Radius(2.5))
 			out = append(out, mid)
 		}
 		// Right unhighlighted slice
@@ -706,116 +706,219 @@ func applySpanBackgroundRange(spans []ui.Span, hlStart, hlEnd int, bg ui.Color) 
 // renderCodexInlineDiffCards renders Codex-style rounded line-numbered diff cards
 // with subtle header bars, solid 2.5px red/green left accent bars, soft line washes,
 // syntax highlighting, and intra-line character diff highlights.
-func (s *desktop) renderCodexInlineDiffCards(c *ui.Context, p palette, key string, files []inlineDiffFile) {
+func (s *desktop) renderCodexInlineDiffCards(_ palette, key string, files []inlineDiffFile) {
 	if len(files) == 0 {
 		return
 	}
 
-	cardBg := ui.Hex("#FFFFFF")
-	hdrBg := ui.Hex("#F7F7F8")
-	cardBorder := p.BorderSubtle
-	delRowBg := ui.RGBA(239, 68, 68, 0.095)
-	delAccent := ui.Hex("#DC2626")
-	delNumCol := ui.Hex("#B91C1C")
-	delHlBg := ui.RGBA(239, 68, 68, 0.24)
-	addRowBg := ui.RGBA(34, 197, 94, 0.105)
-	addAccent := ui.Hex("#16A34A")
-	addNumCol := ui.Hex("#15803D")
-	addHlBg := ui.RGBA(34, 197, 94, 0.26)
-
-	if p.Dark {
-		cardBg = p.PanelOpaque.Mix(ui.Hex("#FFFFFF"), 0.025)
-		hdrBg = p.PanelOpaque.Mix(ui.Hex("#FFFFFF"), 0.05)
-		cardBorder = p.Border.Alpha(0.75)
-		delRowBg = ui.RGBA(248, 113, 113, 0.12)
-		delAccent = ui.Hex("#F87171")
-		delNumCol = ui.Hex("#FCA5A5")
-		delHlBg = ui.RGBA(248, 113, 113, 0.28)
-		addRowBg = ui.RGBA(74, 222, 128, 0.12)
-		addAccent = ui.Hex("#4ADE80")
-		addNumCol = ui.Hex("#86EFAC")
-		addHlBg = ui.RGBA(74, 222, 128, 0.26)
+	type diffCardColors struct {
+		cardBg     style.Color
+		hdrBg      style.Color
+		cardBorder style.Color
+		delRowBg   style.Color
+		delAccent  style.Color
+		delNumCol  style.Color
+		delHlBg    style.Color
+		addRowBg   style.Color
+		addAccent  style.Color
+		addNumCol  style.Color
+		addHlBg    style.Color
+	}
+	colorsFor := func(p palette) diffCardColors {
+		if p.Dark {
+			return diffCardColors{
+				cardBg:     p.PanelOpaque.Mix(style.Hex("#FFFFFF"), 0.025),
+				hdrBg:      p.PanelOpaque.Mix(style.Hex("#FFFFFF"), 0.05),
+				cardBorder: p.Border.Alpha(0.75),
+				delRowBg:   style.RGBA(248, 113, 113, 0.12),
+				delAccent:  style.Hex("#F87171"),
+				delNumCol:  style.Hex("#FCA5A5"),
+				delHlBg:    style.RGBA(248, 113, 113, 0.28),
+				addRowBg:   style.RGBA(74, 222, 128, 0.12),
+				addAccent:  style.Hex("#4ADE80"),
+				addNumCol:  style.Hex("#86EFAC"),
+				addHlBg:    style.RGBA(74, 222, 128, 0.26),
+			}
+		}
+		return diffCardColors{
+			cardBg:     style.Hex("#FFFFFF"),
+			hdrBg:      style.Hex("#F7F7F8"),
+			cardBorder: p.BorderSubtle,
+			delRowBg:   style.RGBA(239, 68, 68, 0.095),
+			delAccent:  style.Hex("#DC2626"),
+			delNumCol:  style.Hex("#B91C1C"),
+			delHlBg:    style.RGBA(239, 68, 68, 0.24),
+			addRowBg:   style.RGBA(34, 197, 94, 0.105),
+			addAccent:  style.Hex("#16A34A"),
+			addNumCol:  style.Hex("#15803D"),
+			addHlBg:    style.RGBA(34, 197, 94, 0.26),
+		}
 	}
 
-	ui.Column(c.Key(key + "/diff-cards")).FillWidth().Gap(8).Children(func() {
+	ui.Column().Key(key+"/diff-cards").Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
 		for fi := range files {
 			f := &files[fi]
 			cardKey := fmt.Sprintf("%s/df-%d", key, fi)
-			ui.Column(c.Key(cardKey)).FillWidth().Radius(10).Clip().
-				Background(cardBg).Border(1, cardBorder).Children(func() {
+			ui.Column().Key(cardKey).Style(
+				style.Width(style.Fill),
+				style.Radius(10),
+				style.Overflow(style.Clip),
+				style.BorderWidth(1),
+				s.palStyle(func(p palette) style.Attr {
+					col := colorsFor(p)
+					return style.Of(style.Background(col.cardBg), style.BorderColor(col.cardBorder))
+				}),
+			).Children(func() {
 				// Header strip: `custom_ethtool.go  +1 -1                 [Copy]`
-				ui.Row(c).FillWidth().Height(32).Padding(0, 10, 0, 12).Gap(8).
-					AlignItems(ui.Center).Background(hdrBg).
-					BorderWidth(0, 0, 1, 0).BorderColor(cardBorder).Children(func() {
-					ui.Text(c, f.FileName).FontSize(12).FontWeight(460).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+				ui.Row().Style(
+					style.Width(style.Fill),
+					style.Height(32),
+					style.Padding(0, 10, 0, 12),
+					style.Gap(8),
+					style.Align(style.Center),
+					style.BorderWidth(0, 0, 1, 0),
+					s.palStyle(func(p palette) style.Attr {
+						col := colorsFor(p)
+						return style.Of(style.Background(col.hdrBg), style.BorderColor(col.cardBorder))
+					}),
+				).Children(func() {
+					ui.Text(f.FileName).Style(
+						style.FontSize(12),
+						style.FontWeight(460),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+						style.SingleLine(true),
+						style.Ellipsis("…"),
+						style.Shrink(1),
+						style.MinWidth(0),
+					)
 					if f.Added > 0 || f.Removed > 0 {
-						ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Row().Style(style.Gap(5), style.Align(style.Center), style.NoShrink(true)).Children(func() {
 							if f.Added > 0 {
-								ui.Text(c, fmt.Sprintf("+%d", f.Added)).Font(p.CodeFont).FontFeatures("tnum").
-									FontSize(11.5).FontWeight(500).TextColor(p.DiffAdd).SingleLine()
+								ui.Textf("+%d", f.Added).Style(
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontFeatures("tnum"),
+									style.FontSize(11.5),
+									style.FontWeight(500),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.DiffAdd })),
+									style.SingleLine(true),
+								)
 							}
 							if f.Removed > 0 {
-								ui.Text(c, fmt.Sprintf("-%d", f.Removed)).Font(p.CodeFont).FontFeatures("tnum").
-									FontSize(11.5).FontWeight(500).TextColor(p.DiffDel).SingleLine()
+								ui.Textf("-%d", f.Removed).Style(
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontFeatures("tnum"),
+									style.FontSize(11.5),
+									style.FontWeight(500),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.DiffDel })),
+									style.SingleLine(true),
+								)
 							}
 						})
 					}
-					ui.Spacer(c)
+					ui.Spacer()
 					if f.RawDiff != "" {
-						action.CopyButton(c.Key(cardKey+"/copy"), f.RawDiff, action.CopyButtonProps{Size: ltheme.Small})
+						action.CopyButton(f.RawDiff, action.CopyButtonProps{Size: ltheme.Small}).Key(cardKey + "/copy")
 					}
 				})
 
 				// Diff body (horizontally + vertically scrollable with bounded height)
-				ui.Scroll(c.Key(cardKey+"/scroll")).MaxHeight(320).FillWidth().ScrollbarInsets(2, 0, 2, 0).Children(func() {
-					ui.Column(c).FillWidth().Padding(4, 0, 5, 0).Children(func() {
+				ui.ScrollView().Key(cardKey+"/scroll").Style(style.MaxHeight(320), style.Width(style.Fill)).ScrollbarInsets(style.Pad(2, 0, 2, 0)).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Padding(4, 0, 5, 0)).Children(func() {
 						for li := range f.Lines {
 							ln := &f.Lines[li]
 							if ln.Kind == diffLineMeta {
-								ui.Row(c).FillWidth().Height(20).Padding(0, 14, 0, 12).AlignItems(ui.Center).Children(func() {
-									ui.Text(c, ln.Text).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+								ui.Row().Style(style.Width(style.Fill), style.Height(20), style.Padding(0, 14, 0, 12), style.Align(style.Center)).Children(func() {
+									ui.Text(ln.Text).Style(
+										style.Font(func() string { return s.pal().CodeFont }),
+										style.FontSize(11),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+										style.SingleLine(true),
+									)
 								})
 								continue
 							}
-							var rowBg, barCol, numCol, hlBg ui.Color
-							switch ln.Kind {
-							case diffLineDel:
-								rowBg = delRowBg
-								barCol = delAccent
-								numCol = delNumCol
-								hlBg = delHlBg
-							case diffLineAdd:
-								rowBg = addRowBg
-								barCol = addAccent
-								numCol = addNumCol
-								hlBg = addHlBg
-							default:
-								numCol = p.TextSubtle
-							}
-							spans := buildHighlightedDiffLineSpans(c, f.Lang, ln, p.Dark, hlBg)
-							row := ui.Row(c).FillWidth().MinHeight(22).AlignItems(ui.Stretch)
-							if rowBg.A > 0 {
-								row.Background(rowBg)
-							}
+							row := ui.Row().Style(
+								style.Width(style.Fill),
+								style.MinHeight(22),
+								style.Align(style.Stretch),
+								s.palStyle(func(p palette) style.Attr {
+									col := colorsFor(p)
+									switch ln.Kind {
+									case diffLineDel:
+										return style.Background(col.delRowBg)
+									case diffLineAdd:
+										return style.Background(col.addRowBg)
+									default:
+										return style.Of()
+									}
+								}),
+							)
 							row.Children(func() {
 								// 2.5px left accent stripe (solid red/green on changed lines, transparent on context)
-								bar := ui.Box(c).Width(2.5).Shrink(0)
-								if barCol.A > 0 {
-									bar.Background(barCol)
-								}
+								ui.Box().Style(
+									style.Width(2.5),
+									style.NoShrink(true),
+									s.palStyle(func(p palette) style.Attr {
+										col := colorsFor(p)
+										switch ln.Kind {
+										case diffLineDel:
+											return style.Background(col.delAccent)
+										case diffLineAdd:
+											return style.Background(col.addAccent)
+										default:
+											return style.Of()
+										}
+									}),
+								)
 								// Line number gutter (right-aligned tabular monospace)
 								numStr := ""
 								if ln.LineNo > 0 {
 									numStr = strconv.Itoa(ln.LineNo)
 								}
-								ui.Row(c).Width(42).Padding(2, 10, 2, 6).Justify(ui.End).AlignItems(ui.Center).Shrink(0).Children(func() {
-									ui.Text(c, numStr).Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).
-										TextColor(numCol).SingleLine()
+								ui.Row().Style(style.Width(42), style.Padding(2, 10, 2, 6), style.Justify(style.End), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+									ui.Text(numStr).Style(
+										style.Font(func() string { return s.pal().CodeFont }),
+										style.FontFeatures("tnum"),
+										style.FontSize(11.5),
+										style.TextColor(func() style.Color {
+											p := s.pal()
+											col := colorsFor(p)
+											switch ln.Kind {
+											case diffLineDel:
+												return col.delNumCol
+											case diffLineAdd:
+												return col.addNumCol
+											default:
+												return p.TextSubtle
+											}
+										}),
+										style.SingleLine(true),
+									)
 								})
 								// Syntax-highlighted code line with intra-line diff highlight (left-aligned)
-								ui.Row(c).Grow(1).MinWidth(0).Padding(2, 14, 2, 2).Justify(ui.Start).AlignItems(ui.Center).
-									Font(p.CodeFont).FontSize(12).LineHeight(1.48).TabSize(4).Children(func() {
-									ui.RichText(c, spans...).Shrink(1).MinWidth(0)
+								ui.Row().Style(
+									style.Grow(1),
+									style.MinWidth(0),
+									style.Padding(2, 14, 2, 2),
+									style.Justify(style.Start),
+									style.Align(style.Center),
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontSize(12),
+									style.LineHeight(1.48),
+									style.TabSize(4),
+								).Children(func() {
+									ui.Spans(func() []ui.Span {
+										p := s.pal()
+										col := colorsFor(p)
+										var hlBg style.Color
+										switch ln.Kind {
+										case diffLineDel:
+											hlBg = col.delHlBg
+										case diffLineAdd:
+											hlBg = col.addHlBg
+										}
+										return buildHighlightedDiffLineSpans(f.Lang, ln, p.Dark, hlBg)
+									}).Style(style.Shrink(1), style.MinWidth(0))
 								})
 							})
 						}

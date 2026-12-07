@@ -10,6 +10,7 @@ import (
 	"kephal/internal/domain"
 	"kephal/internal/workspace"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
@@ -37,6 +38,11 @@ func newWorkspaceNavTestDesktop(t *testing.T, page int, dark bool) (*desktop, do
 	s.snapshot.Approvals = nil
 	s.prefs.Language = "en"
 	s.prefs.Theme = "nebula-glass"
+	if dark {
+		s.prefs.Appearance = "dark"
+	} else {
+		s.prefs.Appearance = "light"
+	}
 	s.prefs.ReduceMotion = false
 	s.page = page
 
@@ -52,7 +58,8 @@ func newWorkspaceNavTestDesktop(t *testing.T, page int, dark bool) (*desktop, do
 			}
 		}
 	}
-	pv := s.panel(th.ID)
+	pv := &panelView{dir: "."}
+	s.panels[th.ID] = pv
 	pv.gh.ensureDefaults()
 	return s, th, pv
 }
@@ -63,7 +70,7 @@ func newTestDiffState(path string) *editor.DiffState {
 	lang := editor.LanguageFor(path)
 	oldBuf.SetLanguage(lang)
 	newBuf.SetLanguage(lang)
-	return &editor.DiffState{Old: oldBuf, New: newBuf, Font: ui.Font{Size: 13}, Wrap: true}
+	return &editor.DiffState{Old: oldBuf, New: newBuf, Font: editor.Font{Size: 13}, Wrap: true}
 }
 
 func TestWorkspaceNavChangesListToDiffAndBack(t *testing.T) {
@@ -93,25 +100,25 @@ func TestWorkspaceNavChangesListToDiffAndBack(t *testing.T) {
 			navKey := "ws-diff-nav-" + th.ID
 			latest, _ := observePaneNav(t, navKey)
 
-			tt := ui.NewTester(func(c *ui.Context) {
-				p := resolvePalette("nebula-glass", tc.dark, c.Preferences())
-				ui.Column(c).Fill().Background(p.PanelOpaque).Children(func() {
-					s.diffPanel(c, p, th, pv)
+			tt, c := newTesterWithContext(func() {
+				p := ui.Untrack(s.pal)
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.PanelOpaque)).Children(func() {
+					s.diffPanel(p, th, pv)
 				})
 			}, 460, 620)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 
 			// Rest frame on list: 0 FPS, settled.
 			tt.Frame()
-			if latest.InFlight || tt.FramePending() {
-				t.Fatalf("initial changes list frame should settle immediately, got inFlight=%v pending=%v", latest.InFlight, tt.FramePending())
+			if latest.InFlight || tt.FrameRequested() {
+				t.Fatalf("initial changes list frame should settle immediately, got inFlight=%v pending=%v", latest.InFlight, tt.FrameRequested())
 			}
 
 			// Click first row -> open diff detail.
 			if err := tt.Click("a.go"); err != nil {
 				t.Fatalf("failed to click first change row a.go: %v", err)
 			}
-			pv.diff = newTestDiffState("a.go")
+			c.Post(func() { pv.finishDiff(pv.diffRequest, newTestDiffState("a.go"), false, nil) })
 			tt.Frame()
 
 			if !latest.InFlight || latest.Direction != 1 || latest.Duration != paneNavDur {
@@ -132,8 +139,8 @@ func TestWorkspaceNavChangesListToDiffAndBack(t *testing.T) {
 			}
 			// Settle to 0 FPS.
 			settleTesterFrames(tt, 600*time.Millisecond)
-			if latest.InFlight || latest.BodyAlpha != 1 || latest.BackOffsetX != 0 || tt.FramePending() {
-				t.Fatalf("expected diff detail to settle at 0 FPS, got %+v pending=%v", *latest, tt.FramePending())
+			if latest.InFlight || latest.BodyAlpha != 1 || latest.BackOffsetX != 0 || tt.FrameRequested() {
+				t.Fatalf("expected diff detail to settle at 0 FPS, got %+v pending=%v", *latest, tt.FrameRequested())
 			}
 
 			// Click Back -> return to changes list (stationary rows, zero Body/Back offset).
@@ -152,15 +159,15 @@ func TestWorkspaceNavChangesListToDiffAndBack(t *testing.T) {
 				t.Fatalf("expected smooth ListAlpha fade-in on return, got %.2f", latest.ListAlpha)
 			}
 			settleTesterFrames(tt, 600*time.Millisecond)
-			if latest.InFlight || tt.FramePending() {
-				t.Fatalf("expected changes list return to settle at 0 FPS, got %+v pending=%v", *latest, tt.FramePending())
+			if latest.InFlight || tt.FrameRequested() {
+				t.Fatalf("expected changes list return to settle at 0 FPS, got %+v pending=%v", *latest, tt.FrameRequested())
 			}
 
 			// Long filename + binary file + scrolled list navigation.
 			if err := tt.Click("assets/logo.png"); err != nil {
 				t.Fatalf("failed to click binary change row: %v", err)
 			}
-			pv.binaryDiff = true
+			c.Post(func() { pv.finishDiff(pv.diffRequest, nil, true, nil) })
 			tt.Frame()
 			settleTesterFrames(tt, 600*time.Millisecond)
 			if !tt.HasText("Binary file changed.") {
@@ -172,12 +179,12 @@ func TestWorkspaceNavChangesListToDiffAndBack(t *testing.T) {
 			settleTesterFrames(tt, 600*time.Millisecond)
 
 			// Scroll down in changes list and open last item cleanly.
-			tt.Scroll(200, 300, 0, 1200)
+			tt.Scroll(ui.Point{X: 200, Y: 300}, 0, 1200)
 			tt.Frame()
 			if err := tt.Click("pkg/mod15/file_15.go"); err != nil {
 				t.Fatalf("failed to click scrolled last row pkg/mod15/file_15.go: %v", err)
 			}
-			pv.diff = newTestDiffState("pkg/mod15/file_15.go")
+			c.Post(func() { pv.finishDiff(pv.diffRequest, newTestDiffState("pkg/mod15/file_15.go"), false, nil) })
 			tt.Frame()
 			if !latest.InFlight || latest.Direction != 1 {
 				t.Fatalf("expected forward nav from scrolled last row, got %+v", *latest)
@@ -189,10 +196,13 @@ func TestWorkspaceNavChangesListToDiffAndBack(t *testing.T) {
 			settleTesterFrames(tt, 600*time.Millisecond)
 
 			// Empty changes list renders cleanly at 0 FPS.
-			pv.changes = nil
+			c.Post(func() {
+				pv.changes = nil
+				pv.rxInit().changes.Set(pv.changes)
+			})
 			tt.Frame()
 			settleTesterFrames(tt, 300*time.Millisecond)
-			if !tt.HasText("Working tree clean") || tt.FramePending() {
+			if !tt.HasText("Working tree clean") || tt.FrameRequested() {
 				t.Fatalf("expected clean empty changes state settled at 0 FPS")
 			}
 		})
@@ -216,22 +226,21 @@ func TestWorkspaceNavFilesListToEditorSubfolderAndMidFlightInterrupt(t *testing.
 	navKey := "ws-file-nav-" + th.ID
 	latest, _ := observePaneNav(t, navKey)
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("nebula-glass", false, c.Preferences())
-		ui.Column(c).Fill().Background(p.PanelOpaque).Children(func() {
-			s.filePanel(c, p, th, pv)
+	tt, c := newTesterWithContext(func() {
+		p := ui.Untrack(s.pal)
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.PanelOpaque)).Children(func() {
+			s.filePanel(p, th, pv)
 		})
 	}, 460, 620)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
-	if latest.InFlight || tt.FramePending() {
+	if latest.InFlight || tt.FrameRequested() {
 		t.Fatalf("expected initial file list at rest (0 FPS)")
 	}
 
 	// Simulate async open (isOpening -> isEditor): header mounts immediately on frame N+1
 	// and finishing load into isEditor must NOT re-trigger a second page navigation!
-	pv.busy = true
-	pv.requestFile = "README.md"
+	c.Post(func() { s.setFileRequest(pv, true, "README.md") })
 	tt.Frame()
 	if !latest.InFlight || latest.Direction != 1 || latest.ViewKey != "edit:README.md" {
 		t.Fatalf("expected forward nav on async opening README.md, got %+v", *latest)
@@ -245,9 +254,10 @@ func TestWorkspaceNavFilesListToEditorSubfolderAndMidFlightInterrupt(t *testing.
 	}
 
 	// Complete RPC load: viewKey stays "edit:README.md" -> zero re-trigger!
-	pv.busy = false
-	pv.requestFile = ""
-	s.showFileInEditor(pv, workspace.File{Path: "README.md", Text: "# Hello\n\nBody text"})
+	c.Post(func() {
+		s.showFileInEditor(pv, workspace.File{Path: "README.md", Text: "# Hello\n\nBody text"})
+		s.setFileRequest(pv, false, "")
+	})
 	tt.Frame()
 	if latest.InFlight {
 		t.Fatalf("completing load into editor must not replay nav transition, got %+v", *latest)
@@ -271,7 +281,7 @@ func TestWorkspaceNavFilesListToEditorSubfolderAndMidFlightInterrupt(t *testing.
 
 	// Mid-flight interruption: open long Go file directly while returning to list!
 	longPath := "super_long_workspace_continuity_filename_example_2026.go"
-	s.showFileInEditor(pv, workspace.File{Path: longPath, Text: "package ui\n"})
+	c.Post(func() { s.showFileInEditor(pv, workspace.File{Path: longPath, Text: "package ui\n"}) })
 	tt.Frame()
 	if !latest.InFlight || latest.Direction != 1 || latest.ViewKey != "edit:"+longPath {
 		t.Fatalf("expected immediate mid-flight forward takeover, got %+v", *latest)
@@ -286,7 +296,7 @@ func TestWorkspaceNavFilesListToEditorSubfolderAndMidFlightInterrupt(t *testing.
 		t.Fatalf("expected mid-flight back cancellation to reverse immediately, got %+v", *latest)
 	}
 	settleTesterFrames(tt, 600*time.Millisecond)
-	if latest.InFlight || tt.FramePending() {
+	if latest.InFlight || tt.FrameRequested() {
 		t.Fatalf("expected mid-flight interrupted nav to settle cleanly at 0 FPS")
 	}
 
@@ -294,7 +304,10 @@ func TestWorkspaceNavFilesListToEditorSubfolderAndMidFlightInterrupt(t *testing.
 	if err := tt.Click("internal"); err != nil {
 		t.Fatalf("failed to click subfolder internal: %v", err)
 	}
-	pv.files = subFiles
+	c.Post(func() {
+		pv.files = subFiles
+		pv.rxInit().files.Set(pv.files)
+	})
 	tt.Frame()
 	if !latest.InFlight || latest.Direction != 1 || latest.Depth != 1 {
 		t.Fatalf("expected forward subfolder nav (depth 0->1), got %+v", *latest)
@@ -303,21 +316,27 @@ func TestWorkspaceNavFilesListToEditorSubfolderAndMidFlightInterrupt(t *testing.
 	if err := tt.Click("Parent folder"); err != nil {
 		t.Fatalf("failed to click Parent folder: %v", err)
 	}
-	pv.files = rootFiles
+	c.Post(func() {
+		pv.files = rootFiles
+		pv.rxInit().files.Set(pv.files)
+	})
 	tt.Frame()
 	if !latest.InFlight || latest.Direction != -1 || latest.Depth != 0 {
 		t.Fatalf("expected backward parent folder nav (depth 1->0), got %+v", *latest)
 	}
 	settleTesterFrames(tt, 600*time.Millisecond)
-	if latest.InFlight || tt.FramePending() {
+	if latest.InFlight || tt.FrameRequested() {
 		t.Fatalf("expected parent folder return to settle cleanly at 0 FPS")
 	}
 
 	// Empty folder renders cleanly.
-	pv.files = nil
+	c.Post(func() {
+		pv.files = nil
+		pv.rxInit().files.Set(pv.files)
+	})
 	tt.Frame()
 	settleTesterFrames(tt, 300*time.Millisecond)
-	if !tt.HasText("This folder is empty.") || tt.FramePending() {
+	if !tt.HasText("This folder is empty.") || tt.FrameRequested() {
 		t.Fatalf("expected empty folder settled cleanly")
 	}
 }
@@ -350,26 +369,29 @@ func TestWorkspaceNavPRAndIssueListToDetailScrollAndInterrupt(t *testing.T) {
 		navKey := "ws-pr-nav-" + th.ID
 		latest, _ := observePaneNav(t, navKey)
 
-		tt := ui.NewTester(func(c *ui.Context) {
-			p := resolvePalette("nebula-glass", true, c.Preferences())
-			ui.Column(c).Fill().Background(p.PanelOpaque).Children(func() {
-				s.prPanel(c, p, th, pv)
+		tt, c := newTesterWithContext(func() {
+			p := ui.Untrack(s.pal)
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.PanelOpaque)).Children(func() {
+				s.prPanel(p, th, pv)
 			})
 		}, 460, 560)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Frame()
-		if latest.InFlight || tt.FramePending() {
+		if latest.InFlight || tt.FrameRequested() {
 			t.Fatalf("expected PR list settled at 0 FPS")
 		}
 
 		// Scroll down to PR #14 and click it (with prDetail still nil to test summary fallback title!).
-		tt.Scroll(200, 320, 0, 1100)
+		tt.Scroll(ui.Point{X: 200, Y: 320}, 0, 1100)
 		tt.Frame()
 		longTitle := pv.gh.prList[13].Title
 		if err := tt.Click(longTitle); err != nil {
 			t.Fatalf("failed to click scrolled PR #14: %v", err)
 		}
-		pv.gh.prDetailLoading = true
+		c.Post(func() {
+			pv.gh.prDetailLoading = true
+			pv.bumpGH()
+		})
 		tt.Frame()
 		if !latest.InFlight || latest.Direction != 1 || latest.ViewKey != "pr-detail-14" {
 			t.Fatalf("expected forward PR nav, got %+v", *latest)
@@ -379,13 +401,16 @@ func TestWorkspaceNavPRAndIssueListToDetailScrollAndInterrupt(t *testing.T) {
 		}
 
 		// Populate full detail while settling.
-		pv.gh.prDetailLoading = false
-		pv.gh.prDetail = &app.GitHubPRDetail{
-			GitHubPRSummary: pv.gh.prList[13],
-			Body:            "Detailed PR description",
-		}
+		c.Post(func() {
+			pv.gh.prDetailLoading = false
+			pv.gh.prDetail = &app.GitHubPRDetail{
+				GitHubPRSummary: pv.gh.prList[13],
+				Body:            "Detailed PR description",
+			}
+			pv.bumpGH()
+		})
 		settleTesterFrames(tt, 600*time.Millisecond)
-		if latest.InFlight || tt.FramePending() {
+		if latest.InFlight || tt.FrameRequested() {
 			t.Fatalf("expected PR detail settled at 0 FPS")
 		}
 
@@ -398,7 +423,7 @@ func TestWorkspaceNavPRAndIssueListToDetailScrollAndInterrupt(t *testing.T) {
 			t.Fatalf("expected reverse PR nav, got %+v", *latest)
 		}
 		settleTesterFrames(tt, 600*time.Millisecond)
-		if latest.InFlight || tt.FramePending() {
+		if latest.InFlight || tt.FrameRequested() {
 			t.Fatalf("expected PR list return settled at 0 FPS")
 		}
 		// Scrolled item #14 should still be clickable immediately because TrackScroll preserved scroll position!
@@ -420,7 +445,7 @@ func TestWorkspaceNavPRAndIssueListToDetailScrollAndInterrupt(t *testing.T) {
 			t.Fatalf("expected immediate mid-flight reverse on PR back, got %+v", *latest)
 		}
 		settleTesterFrames(tt, 600*time.Millisecond)
-		if latest.InFlight || tt.FramePending() {
+		if latest.InFlight || tt.FrameRequested() {
 			t.Fatalf("expected interrupted PR nav settled at 0 FPS")
 		}
 	})
@@ -438,10 +463,10 @@ func TestWorkspaceNavPRAndIssueListToDetailScrollAndInterrupt(t *testing.T) {
 		navKey := "ws-issue-nav-" + th.ID
 		latest, _ := observePaneNav(t, navKey)
 
-		tt := ui.NewTester(func(c *ui.Context) {
-			p := resolvePalette("nebula-glass", false, c.Preferences())
-			ui.Column(c).Fill().Background(p.PanelOpaque).Children(func() {
-				s.issuePanel(c, p, th, pv)
+		tt, c := newTesterWithContext(func() {
+			p := ui.Untrack(s.pal)
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.PanelOpaque)).Children(func() {
+				s.issuePanel(p, th, pv)
 			})
 		}, 460, 560)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -450,10 +475,13 @@ func TestWorkspaceNavPRAndIssueListToDetailScrollAndInterrupt(t *testing.T) {
 		if err := tt.Click("Bug"); err != nil {
 			t.Fatalf("failed to click issue #7: %v", err)
 		}
-		pv.gh.issueDetail = &app.GitHubIssueDetail{
-			GitHubIssueSummary: pv.gh.issueList[0],
-			Body:               "Repro steps",
-		}
+		c.Post(func() {
+			pv.gh.issueDetail = &app.GitHubIssueDetail{
+				GitHubIssueSummary: pv.gh.issueList[0],
+				Body:               "Repro steps",
+			}
+			pv.bumpGH()
+		})
 		tt.Frame()
 		if !latest.InFlight || latest.Direction != 1 || latest.ViewKey != "issue-detail-7" {
 			t.Fatalf("expected forward issue nav, got %+v", *latest)
@@ -463,7 +491,7 @@ func TestWorkspaceNavPRAndIssueListToDetailScrollAndInterrupt(t *testing.T) {
 			t.Fatalf("expected issue detail body gated until 45%% displacement, got k=%.2f bodyAlpha=%.2f", latest.Progress, latest.BodyAlpha)
 		}
 		settleTesterFrames(tt, 600*time.Millisecond)
-		if latest.InFlight || tt.FramePending() {
+		if latest.InFlight || tt.FrameRequested() {
 			t.Fatalf("expected issue detail settled at 0 FPS")
 		}
 
@@ -475,15 +503,18 @@ func TestWorkspaceNavPRAndIssueListToDetailScrollAndInterrupt(t *testing.T) {
 			t.Fatalf("expected backward issue nav, got %+v", *latest)
 		}
 		settleTesterFrames(tt, 600*time.Millisecond)
-		if latest.InFlight || tt.FramePending() {
+		if latest.InFlight || tt.FrameRequested() {
 			t.Fatalf("expected issue return settled at 0 FPS")
 		}
 
 		// Empty issue list renders cleanly.
-		pv.gh.issueList = nil
+		c.Post(func() {
+			pv.gh.issueList = nil
+			pv.bumpGH()
+		})
 		tt.Frame()
 		settleTesterFrames(tt, 300*time.Millisecond)
-		if !tt.HasText("No issues found") || tt.FramePending() {
+		if !tt.HasText("No issues found") || tt.FrameRequested() {
 			t.Fatalf("expected empty issue list settled at 0 FPS")
 		}
 	})
@@ -496,10 +527,10 @@ func TestWorkspaceNavStaticExemptionOnWindowResize(t *testing.T) {
 	navKey := "ws-diff-nav-" + th.ID
 	latest, _ := observePaneNav(t, navKey)
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("nebula-glass", false, c.Preferences())
-		ui.Column(c).Fill().Background(p.PanelOpaque).Children(func() {
-			s.diffPanel(c, p, th, pv)
+	tt, c := newTesterWithContext(func() {
+		p := ui.Untrack(s.pal)
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.PanelOpaque)).Children(func() {
+			s.diffPanel(p, th, pv)
 		})
 	}, 460, 620)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -508,7 +539,7 @@ func TestWorkspaceNavStaticExemptionOnWindowResize(t *testing.T) {
 	if err := tt.Click("main.go"); err != nil {
 		t.Fatalf("failed to click main.go: %v", err)
 	}
-	pv.diff = newTestDiffState("main.go")
+	c.Post(func() { pv.finishDiff(pv.diffRequest, newTestDiffState("main.go"), false, nil) })
 	tt.Frame()
 	tt.Advance(48 * time.Millisecond)
 	if !latest.InFlight {
@@ -516,7 +547,7 @@ func TestWorkspaceNavStaticExemptionOnWindowResize(t *testing.T) {
 	}
 
 	// Window / pane resize triggers static exemption: snap immediately, zero resize animation.
-	tt.SetSize(640, 720)
+	tt.Resize(640, 720)
 	tt.Frame()
 	if latest.InFlight || latest.BackOffsetX != 0 || latest.BodyOffsetX != 0 || latest.BodyAlpha != 1 {
 		t.Fatalf("expected static exemption snap on resize, got %+v", *latest)
@@ -545,22 +576,24 @@ func TestWorkspaceNavReduceMotionOSAndAppPref(t *testing.T) {
 			navKey := "ws-pr-nav-" + th.ID
 			latest, _ := observePaneNav(t, navKey)
 
-			tt := ui.NewTester(func(c *ui.Context) {
-				p := resolvePalette("nebula-glass", false, c.Preferences())
-				ui.Column(c).Fill().Background(p.PanelOpaque).Children(func() {
-					s.prPanel(c, p, th, pv)
+			tt, c := newTesterWithContext(func() {
+				p := ui.Untrack(s.pal)
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.PanelOpaque)).Children(func() {
+					s.prPanel(p, th, pv)
 				})
-			}, 460, 560)
-			tt.SetPreferences(ui.Preferences{ReduceMotion: tc.osRM, TextScale: 1})
+			}, 460, 560, ui.TesterOptions{ReduceMotion: tc.osRM, Preferences: ui.Preferences{TextScale: 1}})
 			tt.Frame()
 
 			if err := tt.Click("ReduceMotion continuity check"); err != nil {
 				t.Fatalf("failed to click PR row: %v", err)
 			}
-			pv.gh.prDetail = &app.GitHubPRDetail{
-				GitHubPRSummary: pv.gh.prList[0],
-				Body:            "Body",
-			}
+			c.Post(func() {
+				pv.gh.prDetail = &app.GitHubPRDetail{
+					GitHubPRSummary: pv.gh.prList[0],
+					Body:            "Body",
+				}
+				pv.bumpGH()
+			})
 			tt.Frame()
 
 			if !latest.InFlight || !latest.ReduceMotion || latest.Duration != reduceMotionFadeDur {
@@ -574,8 +607,8 @@ func TestWorkspaceNavReduceMotionOSAndAppPref(t *testing.T) {
 				t.Fatalf("expected mid-fade StageAlpha in (0,1) at 64ms, got %.2f", latest.StageAlpha)
 			}
 			settleTesterFrames(tt, 300*time.Millisecond)
-			if latest.InFlight || latest.StageAlpha != 1 || tt.FramePending() {
-				t.Fatalf("expected ReduceMotion fade to settle cleanly at 0 FPS, got %+v pending=%v", *latest, tt.FramePending())
+			if latest.InFlight || latest.StageAlpha != 1 || tt.FrameRequested() {
+				t.Fatalf("expected ReduceMotion fade to settle cleanly at 0 FPS, got %+v pending=%v", *latest, tt.FrameRequested())
 			}
 		})
 	}
@@ -591,10 +624,10 @@ func TestWorkspaceNavKeyboardFocusAndShorterDuration(t *testing.T) {
 		navKey := "ws-diff-nav-" + th.ID
 		latest, _ := observePaneNav(t, navKey)
 
-		tt := ui.NewTester(func(c *ui.Context) {
-			p := resolvePalette("nebula-glass", false, c.Preferences())
-			ui.Column(c).Fill().Background(p.PanelOpaque).Children(func() {
-				s.diffPanel(c, p, th, pv)
+		tt, c := newTesterWithContext(func() {
+			p := ui.Untrack(s.pal)
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.PanelOpaque)).Children(func() {
+				s.diffPanel(p, th, pv)
 			})
 		}, 460, 560)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -608,7 +641,7 @@ func TestWorkspaceNavKeyboardFocusAndShorterDuration(t *testing.T) {
 			t.Fatalf("could not move keyboard focus to alpha.go")
 		}
 		tt.Key(0, ui.KeyEnter)
-		pv.diff = newTestDiffState("alpha.go")
+		c.Post(func() { pv.finishDiff(pv.diffRequest, newTestDiffState("alpha.go"), false, nil) })
 		tt.Frame()
 
 		if !latest.InFlight || !latest.KeyboardRun || latest.Duration != paneNavKeyDur {
@@ -642,10 +675,10 @@ func TestWorkspaceNavKeyboardFocusAndShorterDuration(t *testing.T) {
 		navKey := "ws-pr-nav-" + th.ID
 		latest, _ := observePaneNav(t, navKey)
 
-		tt := ui.NewTester(func(c *ui.Context) {
-			p := resolvePalette("nebula-glass", false, c.Preferences())
-			ui.Column(c).Fill().Background(p.PanelOpaque).Children(func() {
-				s.prPanel(c, p, th, pv)
+		tt, c := newTesterWithContext(func() {
+			p := ui.Untrack(s.pal)
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.PanelOpaque)).Children(func() {
+				s.prPanel(p, th, pv)
 			})
 		}, 460, 560)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -658,10 +691,13 @@ func TestWorkspaceNavKeyboardFocusAndShorterDuration(t *testing.T) {
 			t.Fatalf("could not focus PR card via Tab")
 		}
 		tt.Key(0, ui.KeyEnter)
-		pv.gh.prDetail = &app.GitHubPRDetail{
-			GitHubPRSummary: pv.gh.prList[0],
-			Body:            "Body",
-		}
+		c.Post(func() {
+			pv.gh.prDetail = &app.GitHubPRDetail{
+				GitHubPRSummary: pv.gh.prList[0],
+				Body:            "Body",
+			}
+			pv.bumpGH()
+		})
 		tt.Frame()
 		if !latest.InFlight || !latest.KeyboardRun || latest.Duration != paneNavKeyDur {
 			t.Fatalf("expected shorter 200ms keyboard PR nav, got %+v", *latest)
@@ -689,10 +725,10 @@ func TestWorkspaceNavKeyboardFocusAndShorterDuration(t *testing.T) {
 		navKey := "ws-file-nav-" + th.ID
 		latest, _ := observePaneNav(t, navKey)
 
-		tt := ui.NewTester(func(c *ui.Context) {
-			p := resolvePalette("nebula-glass", false, c.Preferences())
-			ui.Column(c).Fill().Background(p.PanelOpaque).Children(func() {
-				s.filePanel(c, p, th, pv)
+		tt, c := newTesterWithContext(func() {
+			p := ui.Untrack(s.pal)
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.PanelOpaque)).Children(func() {
+				s.filePanel(p, th, pv)
 			})
 		}, 460, 560)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -705,7 +741,7 @@ func TestWorkspaceNavKeyboardFocusAndShorterDuration(t *testing.T) {
 			t.Fatalf("could not focus file row notes.md via Tab")
 		}
 		tt.Key(0, ui.KeyEnter)
-		s.showFileInEditor(pv, workspace.File{Path: filepath.Clean("notes.md"), Text: "# Notes"})
+		c.Post(func() { s.showFileInEditor(pv, workspace.File{Path: filepath.Clean("notes.md"), Text: "# Notes"}) })
 		tt.Frame()
 		if !latest.InFlight || !latest.KeyboardRun || latest.Duration != paneNavKeyDur {
 			t.Fatalf("expected shorter 200ms keyboard file nav, got %+v", *latest)
@@ -734,10 +770,10 @@ func TestWorkspaceNavKeyboardFocusAndShorterDuration(t *testing.T) {
 		navKey := "ws-issue-nav-" + th.ID
 		latest, _ := observePaneNav(t, navKey)
 
-		tt := ui.NewTester(func(c *ui.Context) {
-			p := resolvePalette("nebula-glass", false, c.Preferences())
-			ui.Column(c).Fill().Background(p.PanelOpaque).Children(func() {
-				s.issuePanel(c, p, th, pv)
+		tt, c := newTesterWithContext(func() {
+			p := ui.Untrack(s.pal)
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.PanelOpaque)).Children(func() {
+				s.issuePanel(p, th, pv)
 			})
 		}, 460, 560)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -750,10 +786,13 @@ func TestWorkspaceNavKeyboardFocusAndShorterDuration(t *testing.T) {
 			t.Fatalf("could not focus Issue card via Tab")
 		}
 		tt.Key(0, ui.KeyEnter)
-		pv.gh.issueDetail = &app.GitHubIssueDetail{
-			GitHubIssueSummary: pv.gh.issueList[0],
-			Body:               "Issue body",
-		}
+		c.Post(func() {
+			pv.gh.issueDetail = &app.GitHubIssueDetail{
+				GitHubIssueSummary: pv.gh.issueList[0],
+				Body:               "Issue body",
+			}
+			pv.bumpGH()
+		})
 		tt.Frame()
 		if !latest.InFlight || !latest.KeyboardRun || latest.Duration != paneNavKeyDur {
 			t.Fatalf("expected shorter 200ms keyboard Issue nav, got %+v", *latest)

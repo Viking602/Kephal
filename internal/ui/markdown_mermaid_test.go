@@ -176,9 +176,9 @@ func TestHealPartialMermaidStreaming(t *testing.T) {
 			wantAbsent: []string{"N1 -->"},
 		},
 		{
-			name:   "empty-trailing-second-subgraph-pruned",
-			raw:    "flowchart TB\n    subgraph A[\"One\"]\n        N1[\"Node\"]\n    end\n    subgraph B[\"Two\"]\n",
-			wantOK: true,
+			name:        "empty-trailing-second-subgraph-pruned",
+			raw:         "flowchart TB\n    subgraph A[\"One\"]\n        N1[\"Node\"]\n    end\n    subgraph B[\"Two\"]\n",
+			wantOK:      true,
 			wantContain: []string{`N1["Node"]`},
 			wantAbsent:  []string{`subgraph B`},
 		},
@@ -383,7 +383,7 @@ func TestMarkdownMermaidLiveDrawingAndLightboxViewer(t *testing.T) {
 	// Stage 1: Opening ```mermaid with only header streamed (block.Open == true).
 	// Must render the Mermaid drawing card rather than dumping raw code.
 	setAssistantText("架构图：\n\n```mermaid\nflowchart TB\n", true)
-	tt := ui.NewTester(s.view, 1280, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -396,25 +396,28 @@ func TestMarkdownMermaidLiveDrawingAndLightboxViewer(t *testing.T) {
 
 	// Stage 2: Partial unclosed subgraph streamed while fence is STILL OPEN.
 	// Healer auto-closes `end` and renders frameA dynamically!
-	setAssistantText("架构图：\n\n```mermaid\nflowchart TB\n    subgraph Clients[\"客户端\"]\n        GUI[\"kephal gui\"]\n", true)
-	tt.Frame()
-	waitForMermaidRender := func(wantCount int) {
+	viewContext.Post(func() {
+		setAssistantText("架构图：\n\n```mermaid\nflowchart TB\n    subgraph Clients[\"客户端\"]\n        GUI[\"kephal gui\"]\n", true)
+	})
+	waitForMermaidRender := func(wantCount int, shown func() bool) {
 		t.Helper()
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
+			tt.Advance(20 * time.Millisecond)
 			mu.Lock()
 			n := len(renderedInputs)
 			mu.Unlock()
-			if n >= wantCount {
-				tt.Advance(20 * time.Millisecond)
+			if n >= wantCount && shown() {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
-			tt.Advance(20 * time.Millisecond)
 		}
-		t.Fatalf("timed out waiting for %d mermaid renders", wantCount)
+		t.Fatalf("timed out waiting for Mermaid render %d to display", wantCount)
 	}
-	waitForMermaidRender(1)
+	waitForMermaidRender(1, func() bool {
+		_, ok := tt.AccessByRole(ui.RoleButton, "查看图表")
+		return ok
+	})
 
 	mu.Lock()
 	firstRendered := renderedInputs[0]
@@ -430,7 +433,7 @@ func TestMarkdownMermaidLiveDrawingAndLightboxViewer(t *testing.T) {
 	}
 
 	// Stage 3: Clicking the diagram opens Kephal's built-in Lightbox viewer!
-	tt.ClickAt(diagBtn.Bounds.X+diagBtn.Bounds.W/2, diagBtn.Bounds.Y+diagBtn.Bounds.H/2)
+	tt.ClickAt(diagBtn.Bounds.Center())
 	tt.Frame()
 	if !s.imageViewer.open || len(s.imageViewer.items) != 1 {
 		t.Fatalf("clicking Mermaid diagram must open built-in image viewer, open=%v items=%d", s.imageViewer.open, len(s.imageViewer.items))
@@ -445,14 +448,13 @@ func TestMarkdownMermaidLiveDrawingAndLightboxViewer(t *testing.T) {
 
 	// Stage 4: While Lightbox is open, finish streaming the diagram (`block.Open == false`).
 	// Verify the renderer updates to frameB AND live-updates the open Lightbox image!
-	setAssistantText("架构图：\n\n```mermaid\nflowchart TB\n    subgraph Clients[\"客户端\"]\n        GUI[\"kephal gui\"]\n    end\n    GUI --> App[\"Daemon\"]\n```\n", false)
+	viewContext.Post(func() {
+		setAssistantText("架构图：\n\n```mermaid\nflowchart TB\n    subgraph Clients[\"客户端\"]\n        GUI[\"kephal gui\"]\n    end\n    GUI --> App[\"Daemon\"]\n```\n", false)
+	})
 	tt.Advance(220 * time.Millisecond)
-	waitForMermaidRender(2)
-	tt.Frame()
-
-	if s.imageViewer.items[0].Src != frameB.Image {
-		t.Fatalf("expected open lightbox to live-update to latest rendered frameB")
-	}
+	waitForMermaidRender(2, func() bool {
+		return s.imageViewer.open && len(s.imageViewer.items) == 1 && s.imageViewer.items[0].Src == frameB.Image
+	})
 
 	// Verify lightbox zoom & Esc close.
 	beforeScale := s.imageViewer.scale

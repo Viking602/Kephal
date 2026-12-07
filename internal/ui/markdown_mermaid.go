@@ -24,6 +24,7 @@ import (
 	cdpruntime "github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 	mmd "github.com/egoist/mygo/kephalimage/markdown"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -64,14 +65,6 @@ type mermaidRenderResult struct {
 	PNGBytes  []byte
 }
 
-type mermaidRenderOutcome struct {
-	source    string
-	dark      bool
-	streaming bool
-	res       mermaidRenderResult
-	err       error
-}
-
 type mermaidCardOptions struct {
 	Key          string
 	Tokens       *ltheme.Tokens
@@ -84,19 +77,12 @@ type mermaidCardOptions struct {
 
 type mermaidPreview struct {
 	dark            bool
-	showSource      bool
-	copiedAt        time.Time
 	image           *ui.Bitmap
-	cssW            float32
-	cssH            float32
 	pngBytes        []byte
 	renderedSource  string
 	requestedSource string
 	inFlight        bool
-	result          chan mermaidRenderOutcome
 	lastDispatch    time.Time
-	finalFailed     bool
-	finalErr        string
 }
 
 type mermaidCacheKey struct {
@@ -637,349 +623,645 @@ func hasUnclosedFlowchartBracket(s string) bool {
 	return sq > 0 || par > 0
 }
 
-func (s *desktop) markdownMermaid(c *ui.Context, block *mmd.CodeBlockView, source string, opts mermaidCardOptions) bool {
+func (s *desktop) markdownMermaid(block *mmd.CodeBlockView, source string, opts mermaidCardOptions) bool {
+	c := ui.Current()
 	if !isMermaidCodeBlock(block, source) || len(source) > maxMermaidSource {
 		return false
 	}
 	renderFn, hasCustomRenderer := getMermaidRenderFn()
-	dark := opts.Tokens != nil && opts.Tokens.Dark
+	initDark := opts.Tokens != nil && opts.Tokens.Dark
 
-	effectiveSource := strings.TrimSpace(source)
-	drawable := effectiveSource != ""
-	if block.Open {
-		effectiveSource, drawable = healPartialMermaid(source)
+	initEffective := strings.TrimSpace(source)
+	initDrawable := initEffective != ""
+	if ui.Untrack(block.Open) {
+		initEffective, initDrawable = healPartialMermaid(source)
 	}
 
 	// Avoid launching real Chrome in unrelated headless unit tests where s.ctx == nil.
 	if s.ctx == nil && !hasCustomRenderer {
-		if !drawable {
+		if !initDrawable {
 			return false
 		}
-		if _, ok := mermaidCacheGet(effectiveSource, dark); !ok {
+		if _, ok := mermaidCacheGet(initEffective, initDark); !ok {
 			return false
 		}
 	}
 
-	tk := opts.Tokens
-	if tk == nil {
-		tk = ltheme.TokensOf(c)
-	}
-	cardKey := fmt.Sprintf("mermaid-card-%s-%d", opts.Key, block.Index)
-	originKey := fmt.Sprintf("%s-mermaid-%d", opts.Key, block.Index)
+	blockID := block.SourceLine()
+	cardKey := fmt.Sprintf("mermaid-card-%s-%d", opts.Key, blockID)
+	originKey := fmt.Sprintf("%s-mermaid-%d", opts.Key, blockID)
 
-	// We use an outer column key to hold persistent UI state across frames even
-	// if we fall back to normal code block on a permanent final failure.
-	cardWrap := ui.Column(c.Key(cardKey + "-wrap")).AlignSelf(ui.Stretch).MinWidth(0)
-	state := ui.Local(cardWrap, "diagram", func() mermaidPreview { return mermaidPreview{dark: dark} })
-	if state.dark != dark {
-		state.dark = dark
-		state.renderedSource = ""
-		state.requestedSource = ""
-		state.finalFailed = false
-		state.finalErr = ""
-	}
-
-	// Drain any completed async render.
-	if state.result != nil {
-		select {
-		case out := <-state.result:
-			state.inFlight = false
-			state.result = nil
-			if out.err == nil && out.res.Image != nil {
-				mermaidCachePut(out.source, out.dark, out.res)
-				if out.dark == dark {
-					state.image = out.res.Image
-					state.cssW = out.res.CSSWidth
-					state.cssH = out.res.CSSHeight
-					state.pngBytes = out.res.PNGBytes
-					state.renderedSource = out.source
-					state.finalFailed = false
-					state.finalErr = ""
-					// If the user already opened this diagram in the lightbox while it was
-					// streaming, live-update the lightbox image so it grows in real time too.
-					if s.imageViewer.open && s.imageViewer.index >= 0 && s.imageViewer.index < len(s.imageViewer.items) {
-						if s.imageViewer.items[s.imageViewer.index].OriginKey == originKey {
-							s.imageViewer.items[s.imageViewer.index].Src = out.res.Image
-							s.imageViewer.items[s.imageViewer.index].SizeBytes = int64(len(out.res.PNGBytes))
-							s.imageViewer.items[s.imageViewer.index].CopyText = source
-						}
-					}
-				}
-			} else if !out.streaming && out.dark == dark && out.source == effectiveSource {
-				state.finalFailed = true
-				if out.err != nil {
-					state.finalErr = out.err.Error()
-				}
-			}
-		default:
-		}
-	}
-
-	// Fast-path LRU cache check (zero latency on scroll remounts / session switches).
-	if drawable && effectiveSource != state.renderedSource {
-		if cached, ok := mermaidCacheGet(effectiveSource, dark); ok {
+	state := &mermaidPreview{dark: initDark}
+	// Seed the preview before creating the bindings so a cached diagram is
+	// available on the first layout without writing signals during mount.
+	var initial mermaidRenderResult
+	if initDrawable {
+		if cached, ok := mermaidCacheGet(initEffective, initDark); ok {
+			initial = cached
 			state.image = cached.Image
-			state.cssW = cached.CSSWidth
-			state.cssH = cached.CSSHeight
 			state.pngBytes = cached.PNGBytes
-			state.renderedSource = effectiveSource
-			state.requestedSource = effectiveSource
-			state.finalFailed = false
-			state.finalErr = ""
+			state.renderedSource = initEffective
+			state.requestedSource = initEffective
+		}
+	}
+	showSourceSig := ui.NewSignal(false)
+	copiedSig := ui.NewSignal(false)
+	imgSig := ui.NewSignal(initial.Image)
+	cssWSig := ui.NewSignal(initial.CSSWidth)
+	cssHSig := ui.NewSignal(initial.CSSHeight)
+	inFlightSig := ui.NewSignal(false)
+	finalFailedSig := ui.NewSignal(false)
+	renderedSrcSig := ui.NewSignal(state.renderedSource)
+	throttleTickSig := ui.NewSignal[uint64](0)
+
+	parent := s.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	renderContext, cancelRender := context.WithCancel(parent)
+	disposed := false
+	var cancelCopyTimer func()
+	var cancelThrottleTimer func()
+	ui.OnCleanup(func() {
+		disposed = true
+		cancelRender()
+		if cancelCopyTimer != nil {
+			cancelCopyTimer()
+			cancelCopyTimer = nil
+		}
+		if cancelThrottleTimer != nil {
+			cancelThrottleTimer()
+			cancelThrottleTimer = nil
+		}
+	})
+
+	syncLightbox := func(bmp *ui.Bitmap, pngBytes []byte, rawSrc string) {
+		if bmp == nil {
+			return
+		}
+		if s.imageViewer.open && s.imageViewer.index >= 0 && s.imageViewer.index < len(s.imageViewer.items) {
+			it := &s.imageViewer.items[s.imageViewer.index]
+			if it.OriginKey == originKey && it.Src != bmp {
+				it.Src = bmp
+				it.SizeBytes = int64(len(pngBytes))
+				it.CopyText = rawSrc
+				s.bumpImageViewer()
+			}
 		}
 	}
 
-	// Keep an already-open lightbox synced when this diagram updates live during streaming.
-	if state.image != nil && s.imageViewer.open && s.imageViewer.index >= 0 && s.imageViewer.index < len(s.imageViewer.items) {
-		it := &s.imageViewer.items[s.imageViewer.index]
-		if it.OriginKey == originKey && it.Src != state.image {
-			it.Src = state.image
-			it.SizeBytes = int64(len(state.pngBytes))
-			it.CopyText = source
+	type mermaidWatchKey struct {
+		src  string
+		open bool
+		dark bool
+		tick uint64
+	}
+	ui.Watch(func() mermaidWatchKey {
+		return mermaidWatchKey{
+			src:  block.Code(),
+			open: block.Open(),
+			dark: s.pal().Dark,
+			tick: throttleTickSig.Get(),
 		}
-	}
+	}, func(cur, _ mermaidWatchKey) {
+		if disposed {
+			return
+		}
+		curSource := cur.src
+		curOpen := cur.open
+		curDark := cur.dark
+		if state.dark != curDark {
+			state.dark = curDark
+			state.renderedSource = ""
+			state.requestedSource = ""
+			renderedSrcSig.Set("")
+			finalFailedSig.Set(false)
+		}
+		eff := strings.TrimSpace(curSource)
+		drawable := eff != ""
+		if curOpen {
+			eff, drawable = healPartialMermaid(curSource)
+		}
 
-	// If the final closed diagram failed and we have never rendered an image for it
-	// (e.g. Chrome/Edge unavailable or invalid Mermaid syntax), fall back cleanly to
-	// the regular code block card so the user still sees their code cleanly.
-	if !block.Open && state.finalFailed && state.image == nil {
-		return false
-	}
+		// Fast-path LRU cache check (zero latency on scroll remounts / session switches).
+		if drawable && eff != state.renderedSource {
+			if cached, ok := mermaidCacheGet(eff, curDark); ok {
+				state.image = cached.Image
+				state.pngBytes = cached.PNGBytes
+				state.renderedSource = eff
+				state.requestedSource = eff
+				imgSig.Set(cached.Image)
+				cssWSig.Set(cached.CSSWidth)
+				cssHSig.Set(cached.CSSHeight)
+				renderedSrcSig.Set(eff)
+				finalFailedSig.Set(false)
+				syncLightbox(cached.Image, cached.PNGBytes, curSource)
+				return
+			}
+		}
 
-	now := c.Now()
-	if drawable && !state.inFlight && effectiveSource != state.requestedSource && (s.ctx != nil || hasCustomRenderer) {
+		if state.image != nil {
+			syncLightbox(state.image, state.pngBytes, curSource)
+		}
+
+		if !drawable || state.inFlight || eff == state.requestedSource || (s.ctx == nil && !hasCustomRenderer) {
+			return
+		}
+
+		now := c.Now()
 		needWait := time.Duration(0)
-		if block.Open && state.image != nil && !state.lastDispatch.IsZero() {
+		if curOpen && state.image != nil && !state.lastDispatch.IsZero() {
 			elapsed := now.Sub(state.lastDispatch)
 			if elapsed < mermaidStreamThrottle {
 				needWait = mermaidStreamThrottle - elapsed
 			}
 		}
 		if needWait > 0 {
-			c.After(needWait)
-		} else {
-			state.inFlight = true
-			state.requestedSource = effectiveSource
-			state.lastDispatch = now
-			resCh := make(chan mermaidRenderOutcome, 1)
-			state.result = resCh
-			parent := s.ctx
-			if parent == nil {
-				parent = context.Background()
+			if cancelThrottleTimer != nil {
+				cancelThrottleTimer()
 			}
-			reqSource := effectiveSource
-			reqDark := dark
-			reqStreaming := block.Open
-			go func() {
-				res, err := renderFn(parent, reqSource, reqDark)
-				resCh <- mermaidRenderOutcome{
-					source:    reqSource,
-					dark:      reqDark,
-					streaming: reqStreaming,
-					res:       res,
-					err:       err,
+			cancelThrottleTimer = c.After(needWait, func() {
+				if !disposed {
+					throttleTickSig.Set(throttleTickSig.Peek() + 1)
 				}
-				s.post(func() {})
-			}()
+			})
+			return
 		}
-	}
 
-	_, titleKey := detectMermaidKind(source)
-	diagramType := s.tr(titleKey)
-	diagramLabel := "Mermaid · " + diagramType
-	isDrawing := block.Open || (state.inFlight && state.renderedSource != effectiveSource)
-	copied := !state.copiedAt.IsZero() && now.Sub(state.copiedAt) < 1600*time.Millisecond
-	if copied {
-		c.After(1600*time.Millisecond - now.Sub(state.copiedAt))
+		state.inFlight = true
+		inFlightSig.Set(true)
+		state.requestedSource = eff
+		state.lastDispatch = now
+		reqSource := eff
+		reqDark := curDark
+		reqStreaming := curOpen
+		reqRawSource := curSource
+		go func() {
+			res, err := renderFn(renderContext, reqSource, reqDark)
+			if renderContext.Err() != nil {
+				return
+			}
+			c.Post(func() {
+				if disposed {
+					return
+				}
+				state.inFlight = false
+				inFlightSig.Set(false)
+				if err == nil && res.Image != nil {
+					mermaidCachePut(reqSource, reqDark, res)
+					if reqDark == state.dark {
+						state.image = res.Image
+						state.pngBytes = res.PNGBytes
+						state.renderedSource = reqSource
+						imgSig.Set(res.Image)
+						cssWSig.Set(res.CSSWidth)
+						cssHSig.Set(res.CSSHeight)
+						renderedSrcSig.Set(reqSource)
+						finalFailedSig.Set(false)
+						syncLightbox(res.Image, res.PNGBytes, reqRawSource)
+					}
+				} else if !reqStreaming && reqDark == state.dark && !block.Open() && strings.TrimSpace(block.Code()) == reqSource {
+					finalFailedSig.Set(true)
+				}
+				// Re-check in case newer source arrived while this render was in flight.
+				throttleTickSig.Set(throttleTickSig.Peek() + 1)
+			})
+		}()
+	})
+
+	diagramLabelFn := func() string {
+		_ = s.rxInit().language.Get()
+		_, titleKey := detectMermaidKind(block.Code())
+		return "Mermaid · " + s.tr(titleKey)
+	}
+	isDrawingFn := func() bool {
+		if block.Open() {
+			return true
+		}
+		if !inFlightSig.Get() {
+			return false
+		}
+		eff := strings.TrimSpace(block.Code())
+		return renderedSrcSig.Get() != eff
 	}
 
 	openLightbox := func(byKeyboard bool) {
-		if state.image == nil {
+		bmp := imgSig.Peek()
+		if bmp == nil {
 			return
 		}
+		rawSrc := ui.Untrack(block.Code)
+		_, titleKey := detectMermaidKind(rawSrc)
 		s.openImageViewerWithOrigin([]imageViewerItem{{
-			Name:         diagramLabel,
-			Src:          state.image,
+			Name:         "Mermaid · " + s.tr(titleKey),
+			Src:          bmp,
 			SizeBytes:    int64(len(state.pngBytes)),
 			OriginKey:    originKey,
 			OriginRadius: 8,
-			CopyText:     source,
+			CopyText:     rawSrc,
 			CopyTooltip:  s.tr("Copy Mermaid source"),
 		}}, 0, byKeyboard)
 	}
 
+	cardWrap := ui.Column().Key(cardKey+"-wrap").Style(style.AlignSelf(style.Stretch), style.MinWidth(0))
 	cardWrap.Children(func() {
-		var card ui.Element
-		if opts.Spring && !dark {
-			card = ui.Column(c.Key(cardKey)).FillWidth().Radius(11).Clip().
-				Background(ui.Hex("#FFFFFF")).
-				Border(1, ui.Hex("#E2DED2")).
-				Shadow(0, 3, 10, 0, ui.RGBA(36, 42, 53, 0.04))
-		} else {
-			card = ui.Column(c.Key(cardKey)).FillWidth().Radius(tk.BorderRadius).Clip().
-				Background(tk.FillQuaternary).
-				Border(1, tk.BorderSecondary)
+		fallbackFn := func() bool {
+			return !block.Open() && finalFailedSig.Get() && imgSig.Get() == nil
 		}
-
-		card.Children(func() {
-			// Header bar: diagram kind + live drawing indicator + Preview/Source + Copy + Zoom.
-			hdr := ui.Row(c).FillWidth().Height(32).Padding(0, 8, 0, 12).Gap(7).AlignItems(ui.Center)
-			if opts.Spring && !dark {
-				hdr.Draw(func(pt *ui.Painter, r ui.Rect) {
-					pt.FillGradient(r, ui.LinearGradient{
-						Angle: 90,
-						Stops: []ui.GradientStop{
-							{Color: ui.Hex("#F8F6F0"), At: 0},
-							{Color: ui.Hex("#F1FAF8"), At: 1},
-						},
-					}, 0)
-					pt.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, ui.Hex("#ECE8DD"), 0)
-				})
-			} else {
-				hdr.BorderWidth(0, 0, 1, 0).BorderColor(tk.BorderSecondary)
-			}
-
-			hdr.Children(func() {
-				dotCol := ui.Hex("#149B8C")
-				if opts.Spring && !dark && !isDrawing {
-					dotCol = ui.Hex("#B8904C")
-				} else if dark && !isDrawing {
-					dotCol = tk.Info
-				}
-				ui.Box(c).Size(6.5, 6.5).Radius(3.25).Background(dotCol).Shrink(0)
-				ui.Text(c, diagramLabel).Font(opts.CodeFont).FontSize(11).FontWeight(560).
-					TextColor(tk.TextSecondary).SingleLine()
-
-				if isDrawing {
-					ui.Row(c).Padding(2, 7).Radius(999).Gap(5).AlignItems(ui.Center).
-						Background(tk.Info.Alpha(0.10)).Shrink(0).Children(func() {
-						feedback.Spin(c, feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Small}, nil)
-						ui.Text(c, s.tr("Drawing diagram…")).FontSize(10.5).FontWeight(540).
-							TextColor(tk.InfoText).SingleLine()
-					})
-				}
-
-				ui.Spacer(c)
-
-				hdrBtnHover := tk.FillSecondary
-				hdrBtnFg := tk.TextSecondary
-				if opts.Spring && !dark {
-					hdrBtnHover = ui.Hex("#EEEBE0")
-					hdrBtnFg = ui.Hex("#60697A")
-				}
-
-				// Toggle Preview / Source
-				toggleLabel := s.tr("Source")
-				toggleIcon := kubai.Code()
-				if state.showSource {
-					toggleLabel = s.tr("Preview")
-					toggleIcon = kubai.Eye()
-				}
-				srcBtn := ui.ButtonBase(c.Key("mermaid-toggle-src")).Label(toggleLabel).
-					Height(22).Padding(0, 7).Gap(4).Radius(5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-				if srcBtn.Hovered() {
-					srcBtn.Background(hdrBtnHover)
-				}
-				srcBtn.Children(func() {
-					ui.Icon(c, toggleIcon).FontSize(11).TextColor(hdrBtnFg).Shrink(0)
-					ui.Text(c, toggleLabel).FontSize(11).FontWeight(520).TextColor(hdrBtnFg).SingleLine()
-				}).OnClick(func() {
-					state.showSource = !state.showSource
-				})
-
-				// Copy Mermaid source
-				copyCol := hdrBtnFg
-				copyIcon := kubai.Copy()
-				if copied {
-					copyCol = tk.Success
-					if opts.Spring && !dark {
-						copyCol = ui.Hex("#117A6D")
-					}
-					copyIcon = kubai.Check()
-				}
-				copyBtn := ui.ButtonBase(c.Key("mermaid-copy")).Label(s.tr("Copy")).
-					Height(22).Padding(0, 6).Gap(4).Radius(5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-				if copyBtn.Hovered() {
-					copyBtn.Background(hdrBtnHover)
-				}
-				copyBtn.Children(func() {
-					ui.Icon(c, copyIcon).FontSize(11).TextColor(copyCol).Shrink(0)
-				}).OnClick(func() {
-					c.WriteClipboard(source)
-					state.copiedAt = now
-				})
-
-				// Open full-screen Lightbox viewer
-				if state.image != nil {
-					zoomBtn := ui.ButtonBase(c.Key("mermaid-zoom")).Label(s.tr("Zoom in")).
-						Height(22).Padding(0, 7).Gap(4).Radius(5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-					if zoomBtn.Hovered() {
-						zoomBtn.Background(hdrBtnHover)
-					}
-					zoomBtn.Children(func() {
-						ui.Icon(c, kubai.Maximize2()).FontSize(11).TextColor(hdrBtnFg).Shrink(0)
-						ui.Text(c, s.tr("Zoom in")).FontSize(11).FontWeight(520).TextColor(hdrBtnFg).SingleLine()
-					}).OnClick(func() {
-						openLightbox(zoomBtn.FocusVisible())
-					})
-				}
+		ui.Show(fallbackFn, func() {
+			ui.Column().Key(cardKey+"-fallback").Style(
+				style.Width(style.Fill),
+				style.Overflow(style.Clip),
+				style.BorderWidth(1),
+				s.palStyle(func(p palette) style.Attr {
+					tk := ltheme.TokensOf()
+					return style.Of(
+						style.Radius(tk.BorderRadius),
+						style.Background(tk.FillQuaternary),
+						style.BorderColor(tk.BorderSecondary),
+					)
+				}),
+			).Children(func() {
+				renderSyntaxCodeReactive(
+					cardKey+"-fb-code",
+					block.Code,
+					"mermaid",
+					func() string {
+						if opts.CodeFont != "" {
+							return opts.CodeFont
+						}
+						return s.pal().CodeFont
+					},
+					opts.CodeSize,
+					1.58,
+					false,
+					12,
+					14,
+				)
 			})
+		}, func() {
+			card := ui.Column().Key(cardKey).Style(
+				style.Width(style.Fill),
+				style.Overflow(style.Clip),
+				style.BorderWidth(1),
+				s.palStyle(func(p palette) style.Attr {
+					if p.Spring && !p.Dark {
+						return style.Of(
+							style.Radius(11),
+							style.Background(style.Hex("#FFFFFF")),
+							style.BorderColor(style.Hex("#E2DED2")),
+							style.Shadow(style.BoxShadow{X: 0, Y: 3, Blur: 10, Spread: 0, Color: style.RGBA(36, 42, 53, 0.04)}),
+						)
+					}
+					tk := ltheme.TokensOf()
+					return style.Of(
+						style.Radius(tk.BorderRadius),
+						style.Background(tk.FillQuaternary),
+						style.BorderColor(tk.BorderSecondary),
+					)
+				}),
+			)
 
-			// Card Body: either syntax-highlighted source, live drawing skeleton, or interactive diagram canvas.
-			if state.showSource {
-				ui.Box(c).FillWidth().Children(func() {
-					renderSyntaxCode(c, "mermaid-src-code", source, "mermaid", opts.CodeFont, opts.CodeSize, 1.58, false, 12, 14)
-				})
-				return
-			}
-
-			canvasBg := ui.Hex("#FFFFFF")
-			if dark {
-				canvasBg = ui.Hex("#161922")
-			}
-
-			if state.image == nil {
-				lineCount := countNonEmptyLines(source)
-				ui.Column(c).FillWidth().Height(140).Center().Gap(8).Padding(16).Background(canvasBg).Children(func() {
-					feedback.Spin(c, feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Middle}, nil)
-					ui.Text(c, s.tr("Drawing diagram…")).FontSize(12.5).FontWeight(540).TextColor(tk.TextSecondary)
-					if block.Open && lineCount > 0 {
-						ui.Text(c, fmt.Sprintf(s.tr("%d lines parsed"), lineCount)).
-							Font(opts.CodeFont).FontSize(11).TextColor(tk.TextTertiary)
+			card.Children(func() {
+				// Header bar: diagram kind + live drawing indicator + Preview/Source + Copy + Zoom.
+				hdr := ui.Row().Style(
+					style.Width(style.Fill),
+					style.Height(32),
+					style.Padding(0, 8, 0, 12),
+					style.Gap(7),
+					style.Align(style.Center),
+					s.palStyle(func(p palette) style.Attr {
+						if p.Spring && !p.Dark {
+							return style.Of()
+						}
+						tk := ltheme.TokensOf()
+						return style.Of(style.BorderWidth(0, 0, 1, 0), style.BorderColor(tk.BorderSecondary))
+					}),
+				)
+				hdr.Draw(func(pt *ui.Painter, r ui.Rect) {
+					p := s.palPeek()
+					if p.Spring && !p.Dark {
+						pt.FillGradient(r, ui.LinearGradient{
+							Angle: 90,
+							Stops: []ui.GradientStop{
+								{Color: style.Hex("#F8F6F0"), At: 0},
+								{Color: style.Hex("#F1FAF8"), At: 1},
+							},
+						}, 0)
+						pt.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, style.Hex("#ECE8DD"), 0)
 					}
 				})
-				return
-			}
 
-			dispW, dispH := mermaidInlineDisplaySize(state.image, state.cssW, state.cssH)
-			ratio := dispW / max(dispH, 1)
-
-			ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(12, 14).Background(canvasBg).Children(func() {
-				const rad = float32(8)
-				imgBtn := ui.ButtonBase(c.Key(originKey)).Label(s.tr("View diagram")).
-					Width(dispW).MaxWidthPercent(100).AspectRatio(ratio).
-					Radius(rad).Clip().Cursor(ui.CursorZoomIn).
-					Transition(ui.ElementTransition{Duration: 140 * time.Millisecond})
-				if !opts.ReduceMotion && imgBtn.Pressed() {
-					imgBtn.Scale(0.985, 0.985)
+				hdrBtnStyle := s.palStyle(func(p palette) style.Attr {
+					hoverBg := ltheme.TokensOf().FillSecondary
+					if p.Spring && !p.Dark {
+						hoverBg = style.Hex("#EEEBE0")
+					}
+					return style.Hover(style.Background(hoverBg))
+				})
+				hdrBtnFg := func() style.Color {
+					p := s.pal()
+					if p.Spring && !p.Dark {
+						return style.Hex("#60697A")
+					}
+					return ltheme.TokensOf().TextSecondary
 				}
-				s.registerImageOrigin(originKey, imgBtn, rad)
-				hideOrigin := s.isImageOriginHidden(originKey, opts.ReduceMotion)
-				imgBtn.Children(func() {
-					imgEl := ui.Image(c, state.image).Fill().Fit(ui.Contain).Label(diagramLabel)
-					if hideOrigin {
-						imgEl.Opacity(0)
-					}
-					if imgBtn.Hovered() {
-						ui.Row(c).Absolute().Top(8).Right(8).Height(26).Padding(0, 9).Gap(5).Radius(7).Center().
-							Background(ui.RGBA(15, 23, 42, 0.74)).Children(func() {
-							ui.Icon(c, kubai.Maximize2()).FontSize(12).TextColor(ui.RGB(255, 255, 255))
-							ui.Text(c, s.tr("Click to zoom")).FontSize(11).FontWeight(540).
-								TextColor(ui.RGB(255, 255, 255)).SingleLine()
+
+				hdr.Children(func() {
+					ui.Box().Style(
+						style.Width(6.5),
+						style.Height(6.5),
+						style.Radius(3.25),
+						style.NoShrink(true),
+						style.Background(func() style.Color {
+							p := s.pal()
+							drawing := isDrawingFn()
+							if p.Spring && !p.Dark && !drawing {
+								return style.Hex("#B8904C")
+							}
+							if p.Dark && !drawing {
+								return ltheme.TokensOf().Info
+							}
+							return style.Hex("#149B8C")
+						}),
+					)
+					ui.Text(diagramLabelFn).Style(
+						style.Font(func() string {
+							if opts.CodeFont != "" {
+								return opts.CodeFont
+							}
+							return s.pal().CodeFont
+						}),
+						style.FontSize(11),
+						style.FontWeight(560),
+						style.TextColor(func() style.Color {
+							_ = s.pal()
+							return ltheme.TokensOf().TextSecondary
+						}),
+						style.SingleLine(true),
+					)
+
+					ui.Show(isDrawingFn, func() {
+						ui.Row().Style(
+							style.Padding(2, 7),
+							style.Radius(999),
+							style.Gap(5),
+							style.Align(style.Center),
+							style.Background(func() style.Color {
+								_ = s.pal()
+								return ltheme.TokensOf().Info.Alpha(0.10)
+							}),
+							style.NoShrink(true),
+						).Children(func() {
+							feedback.Spin(feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Small}, nil)
+							ui.Text(s.trSig("Drawing diagram…")).Style(
+								style.FontSize(10.5),
+								style.FontWeight(540),
+								style.TextColor(func() style.Color {
+									_ = s.pal()
+									return ltheme.TokensOf().InfoText
+								}),
+								style.SingleLine(true),
+							)
 						})
+					})
+
+					ui.Spacer()
+
+					// Toggle Preview / Source
+					toggleLabelFn := func() string {
+						_ = s.rxInit().language.Get()
+						if showSourceSig.Get() {
+							return s.tr("Preview")
+						}
+						return s.tr("Source")
 					}
-				}).OnClick(func() {
-					openLightbox(imgBtn.FocusVisible())
+					srcBtn := ui.ButtonBase().Key("mermaid-toggle-src").Label(toggleLabelFn).
+						Style(
+							style.Height(22),
+							style.Padding(0, 7),
+							style.Gap(4),
+							style.Radius(5),
+							style.Align(style.Center),
+							style.Cursor(style.CursorPointer),
+							hdrBtnStyle,
+						)
+					srcBtn.Children(func() {
+						ui.Icon(func() *ui.SVG {
+							if showSourceSig.Get() {
+								return kubai.Eye()
+							}
+							return kubai.Code()
+						}).Style(style.FontSize(11), style.TextColor(hdrBtnFg), style.NoShrink(true))
+						ui.Text(toggleLabelFn).Style(style.FontSize(11), style.FontWeight(520), style.TextColor(hdrBtnFg), style.SingleLine(true))
+					}).OnClick(func() {
+						showSourceSig.Set(!showSourceSig.Peek())
+					})
+
+					// Copy Mermaid source
+					copyBtn := ui.ButtonBase().Key("mermaid-copy").Label(s.trSig("Copy")).
+						Style(
+							style.Height(22),
+							style.Padding(0, 6),
+							style.Gap(4),
+							style.Radius(5),
+							style.Align(style.Center),
+							style.Cursor(style.CursorPointer),
+							hdrBtnStyle,
+						)
+					copyBtn.Children(func() {
+						ui.Icon(func() *ui.SVG {
+							if copiedSig.Get() {
+								return kubai.Check()
+							}
+							return kubai.Copy()
+						}).Style(
+							style.FontSize(11),
+							style.TextColor(func() style.Color {
+								if copiedSig.Get() {
+									p := s.pal()
+									if p.Spring && !p.Dark {
+										return style.Hex("#117A6D")
+									}
+									return ltheme.TokensOf().Success
+								}
+								return hdrBtnFg()
+							}),
+							style.NoShrink(true),
+						)
+					}).OnClick(func() {
+						c.Clipboard().SetText(ui.Untrack(block.Code))
+						copiedSig.Set(true)
+						if cancelCopyTimer != nil {
+							cancelCopyTimer()
+						}
+						cancelCopyTimer = c.After(1600*time.Millisecond, func() {
+							if !disposed {
+								copiedSig.Set(false)
+							}
+						})
+					})
+
+					// Open full-screen Lightbox viewer
+					ui.Show(func() bool { return imgSig.Get() != nil }, func() {
+						zoomBtn := ui.ButtonBase().Key("mermaid-zoom").Label(s.trSig("Zoom in")).
+							Style(
+								style.Height(22),
+								style.Padding(0, 7),
+								style.Gap(4),
+								style.Radius(5),
+								style.Align(style.Center),
+								style.Cursor(style.CursorPointer),
+								hdrBtnStyle,
+							)
+						zoomBtn.Children(func() {
+							ui.Icon(kubai.Maximize2()).Style(style.FontSize(11), style.TextColor(hdrBtnFg), style.NoShrink(true))
+							ui.Text(s.trSig("Zoom in")).Style(style.FontSize(11), style.FontWeight(520), style.TextColor(hdrBtnFg), style.SingleLine(true))
+						}).OnClick(func() {
+							openLightbox(zoomBtn.FocusVisible())
+						})
+					})
+				})
+
+				// Card Body: either syntax-highlighted source, live drawing skeleton, or interactive diagram canvas.
+				ui.Show(showSourceSig.Get, func() {
+					ui.Box().Style(style.Width(style.Fill)).Children(func() {
+						renderSyntaxCodeReactive(
+							"mermaid-src-code",
+							block.Code,
+							"mermaid",
+							func() string {
+								if opts.CodeFont != "" {
+									return opts.CodeFont
+								}
+								return s.pal().CodeFont
+							},
+							opts.CodeSize,
+							1.58,
+							false,
+							12,
+							14,
+						)
+					})
+				}, func() {
+					canvasBgFn := func() style.Color {
+						if s.pal().Dark {
+							return style.Hex("#161922")
+						}
+						return style.Hex("#FFFFFF")
+					}
+					ui.Show(func() bool { return imgSig.Get() == nil }, func() {
+						ui.Column().Style(
+							style.Width(style.Fill),
+							style.Height(140),
+							style.Align(style.Center),
+							style.Justify(style.Center),
+							style.Gap(8),
+							style.Padding(16),
+							style.Background(canvasBgFn),
+						).Children(func() {
+							feedback.Spin(feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Middle}, nil)
+							ui.Text(s.trSig("Drawing diagram…")).Style(
+								style.FontSize(12.5),
+								style.FontWeight(540),
+								style.TextColor(func() style.Color {
+									_ = s.pal()
+									return ltheme.TokensOf().TextSecondary
+								}),
+							)
+							ui.Show(func() bool { return block.Open() && countNonEmptyLines(block.Code()) > 0 }, func() {
+								ui.Text(func() string {
+									_ = s.rxInit().language.Get()
+									return fmt.Sprintf(s.tr("%d lines parsed"), countNonEmptyLines(block.Code()))
+								}).Style(
+									style.Font(func() string {
+										if opts.CodeFont != "" {
+											return opts.CodeFont
+										}
+										return s.pal().CodeFont
+									}),
+									style.FontSize(11),
+									style.TextColor(func() style.Color {
+										_ = s.pal()
+										return ltheme.TokensOf().TextTertiary
+									}),
+								)
+							})
+						})
+					}, func() {
+						ui.Column().Style(
+							style.Width(style.Fill),
+							style.Align(style.Center),
+							style.Padding(12, 14),
+							style.Background(canvasBgFn),
+						).Children(func() {
+							const rad = float32(8)
+							imgHov := ui.NewSignal(false)
+							imgBtn := ui.ButtonBase().Key(originKey).Label(s.trSig("View diagram")).
+								Style(
+									style.MaxWidth(style.Percent(100)),
+									style.Radius(rad),
+									style.Overflow(style.Clip),
+									style.Cursor(style.CursorZoomIn),
+									style.Dynamic(func() style.Attr {
+										bmp := imgSig.Get()
+										if bmp == nil {
+											return style.Of()
+										}
+										dispW, dispH := mermaidInlineDisplaySize(bmp, cssWSig.Get(), cssHSig.Get())
+										ratio := dispW / max(dispH, 1)
+										attrs := []style.Attr{
+											style.Width(dispW),
+											style.AspectRatio(ratio),
+										}
+										if !s.reduceMotion() {
+											attrs = append(attrs,
+												ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 140 * time.Millisecond, Ease: ui.EaseOut}, Position: true, Size: true, Colors: true, Shadow: true}),
+												style.Pressed(style.Scale(0.985)),
+											)
+										}
+										return style.Of(attrs...)
+									}),
+								).
+								OnHover(imgHov.Set)
+							s.registerImageOrigin(originKey, imgBtn, rad)
+							imgBtn.Children(func() {
+								ui.Image(func() ui.ImageSource { return imgSig.Get() }).
+									Fit(ui.Contain).
+									Style(
+										style.Width(style.Fill),
+										style.Height(style.Fill),
+										ui.LiveOpacity(func() float32 {
+											_ = s.rxInit().imageViewerRev.Get()
+											if s.isImageOriginHidden(originKey, s.reduceMotion()) {
+												return 0
+											}
+											return 1
+										}),
+									).
+									Label(diagramLabelFn)
+								ui.Show(imgHov.Get, func() {
+									ui.Row().Style(
+										style.Position(style.Absolute),
+										style.Top(8),
+										style.Right(8),
+										style.Height(26),
+										style.Padding(0, 9),
+										style.Gap(5),
+										style.Radius(7),
+										style.Align(style.Center),
+										style.Justify(style.Center),
+										style.Background(style.RGBA(15, 23, 42, 0.74)),
+									).Children(func() {
+										ui.Icon(kubai.Maximize2()).Style(style.FontSize(12), style.TextColor(style.RGB(255, 255, 255)))
+										ui.Text(s.trSig("Click to zoom")).Style(style.FontSize(11), style.FontWeight(540), style.TextColor(style.RGB(255, 255, 255)), style.SingleLine(true))
+									})
+								})
+							}).OnClick(func() {
+								openLightbox(imgBtn.FocusVisible())
+							})
+						})
+					})
 				})
 			})
 		})

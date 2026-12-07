@@ -327,8 +327,10 @@ func (s *desktop) loadGitHubPRs(id string, force bool) {
 		return
 	}
 	pv.gh.prLoading = true
+	pv.bumpGH()
 	if s.ctx == nil {
 		pv.gh.prLoading = false
+		pv.bumpGH()
 		return
 	}
 	tid, pid := workspaceGitHubTarget(id)
@@ -343,6 +345,7 @@ func (s *desktop) loadGitHubPRs(id string, force bool) {
 		var res app.GitHubPRListResult
 		err := s.client.Call(s.ctx, "github.pr.list", "", req, &res)
 		s.post(func() {
+			defer pv.bumpGH()
 			pv.gh.prLoading = false
 			pv.gh.prLoaded = true
 			if res.RepoSlug != "" {
@@ -373,8 +376,10 @@ func (s *desktop) loadGitHubPRDetail(id string, number int, silent bool) {
 	if !silent {
 		pv.gh.prDetailLoading = true
 	}
+	pv.bumpGH()
 	if s.ctx == nil {
 		pv.gh.prDetailLoading = false
+		pv.bumpGH()
 		return
 	}
 	tid, pid := workspaceGitHubTarget(id)
@@ -388,6 +393,7 @@ func (s *desktop) loadGitHubPRDetail(id string, number int, silent bool) {
 		var res app.GitHubPRDetail
 		err := s.client.Call(s.ctx, "github.pr.detail", "", req, &res)
 		s.post(func() {
+			defer pv.bumpGH()
 			pv.gh.prDetailLoading = false
 			if err != nil {
 				if !silent {
@@ -439,6 +445,7 @@ func (s *desktop) togglePRWatch(id string, pv *panelView, number int) {
 	pv.gh.ensureDefaults()
 	if pv.gh.prWatchEnabled && pv.gh.prWatchPR == number {
 		pv.gh.stopWatch()
+		pv.bumpGH()
 		s.pushInfoToast(fmt.Sprintf("已停止监测 PR #%d CI 状态", number))
 		return
 	}
@@ -449,6 +456,7 @@ func (s *desktop) togglePRWatch(id string, pv *panelView, number int) {
 		pv.gh.prWatchLastSig = prChecksSignature(pv.gh.prDetail.Checks)
 	}
 	pv.gh.prWatchLastAt = time.Now()
+	pv.bumpGH()
 	s.pushInfoToast(fmt.Sprintf("已开启 PR #%d CI 持续监测（每 20 秒同步）", number))
 	if s.ctx == nil {
 		return
@@ -484,6 +492,7 @@ func (s *desktop) loadPRCheckLog(id string, pv *panelView, ch app.GitHubCheck) {
 		return
 	}
 	pv.gh.prCheckLogOpen[ch.Name] = true
+	pv.bumpGH()
 	if _, ok := pv.gh.prCheckLogs[ch.Name]; ok {
 		return
 	}
@@ -491,6 +500,7 @@ func (s *desktop) loadPRCheckLog(id string, pv *panelView, ch app.GitHubCheck) {
 		return
 	}
 	pv.gh.prCheckLogLoading[ch.Name] = true
+	pv.bumpGH()
 	tid, pid := workspaceGitHubTarget(id)
 	req := app.GitHubCheckLogParams{
 		ThreadID:   tid,
@@ -504,6 +514,7 @@ func (s *desktop) loadPRCheckLog(id string, pv *panelView, ch app.GitHubCheck) {
 		var res app.GitHubCheckLogResult
 		err := s.client.Call(s.ctx, "github.pr.check_log", "", req, &res)
 		s.post(func() {
+			defer pv.bumpGH()
 			pv.gh.prCheckLogLoading[ch.Name] = false
 			if err != nil {
 				s.pushErrorToast(err.Error())
@@ -537,6 +548,7 @@ func (s *desktop) triggerPRCheckFix(t domain.Thread, pv *panelView, detail app.G
 	}
 
 	pv.gh.prFixingCI = true
+	pv.bumpGH()
 	dispatch := func() {
 		prompt := buildPRCheckFixPrompt(detail, targetCheck, pv.gh.prCheckLogs)
 		toast := fmt.Sprintf("已将 PR #%d CI 修复任务派发给当前会话 Agent", detail.Number)
@@ -548,6 +560,7 @@ func (s *desktop) triggerPRCheckFix(t domain.Thread, pv *panelView, detail app.G
 			if !ok {
 				pv.gh.prAutoFixDispatchedSig = ""
 			}
+			pv.bumpGH()
 		})
 	}
 
@@ -624,10 +637,12 @@ func (s *desktop) submitPRCommentOrReview(id string, pv *panelView, number int) 
 			}
 		}
 		pv.gh.prCommentDraft = ""
+		pv.bumpGH()
 		s.pushSaveToast(fmt.Sprintf("已提交 PR #%d 回复", number))
 		return
 	}
 	pv.gh.prCommentSending = true
+	pv.bumpGH()
 	tid, pid := workspaceGitHubTarget(id)
 	method := "github.pr.comment"
 	var payload any = app.GitHubCommentParams{
@@ -650,6 +665,7 @@ func (s *desktop) submitPRCommentOrReview(id string, pv *panelView, number int) 
 	}
 	var res app.GitHubActionResult
 	s.call(method, payload, &res, func(err error) {
+		defer pv.bumpGH()
 		pv.gh.prCommentSending = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
@@ -685,10 +701,12 @@ func (s *desktop) submitPRThreadReply(id string, pv *panelView, number int, thre
 		}
 		pv.gh.prReplyDraft = ""
 		pv.gh.prReplyThreadID = ""
+		pv.bumpGH()
 		s.pushSaveToast("已发送评审回复")
 		return
 	}
 	pv.gh.prReplySending = true
+	pv.bumpGH()
 	tid, pid := workspaceGitHubTarget(id)
 	var res app.GitHubActionResult
 	s.call("github.pr.comment", app.GitHubCommentParams{
@@ -699,6 +717,7 @@ func (s *desktop) submitPRThreadReply(id string, pv *panelView, number int, thre
 		Body:          body,
 		ReplyThreadID: threadGraphID,
 	}, &res, func(err error) {
+		defer pv.bumpGH()
 		pv.gh.prReplySending = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
@@ -724,9 +743,11 @@ func (s *desktop) togglePRReviewThreadResolve(id string, pv *panelView, number i
 				}
 			}
 		}
+		pv.bumpGH()
 		return
 	}
 	pv.gh.prActionBusy = true
+	pv.bumpGH()
 	tid, pid := workspaceGitHubTarget(id)
 	var res app.GitHubActionResult
 	s.call("github.pr.resolve_thread", app.GitHubResolveThreadParams{
@@ -736,6 +757,7 @@ func (s *desktop) togglePRReviewThreadResolve(id string, pv *panelView, number i
 		ReviewThreadID: threadGraphID,
 		Resolve:        resolve,
 	}, &res, func(err error) {
+		defer pv.bumpGH()
 		pv.gh.prActionBusy = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
@@ -754,10 +776,12 @@ func (s *desktop) mergeGitHubPR(id string, pv *panelView, number int) {
 		if pv.gh.prDetail != nil && pv.gh.prDetail.Number == number {
 			pv.gh.prDetail.State = "MERGED"
 		}
+		pv.bumpGH()
 		s.pushSaveToast(fmt.Sprintf("PR #%d 已合并", number))
 		return
 	}
 	pv.gh.prMerging = true
+	pv.bumpGH()
 	tid, pid := workspaceGitHubTarget(id)
 	var res app.GitHubActionResult
 	s.call("github.pr.merge", app.GitHubMergeParams{
@@ -768,6 +792,7 @@ func (s *desktop) mergeGitHubPR(id string, pv *panelView, number int) {
 		Method:       pv.gh.prMergeMethod,
 		DeleteBranch: pv.gh.prDeleteBranch,
 	}, &res, func(err error) {
+		defer pv.bumpGH()
 		pv.gh.prMerging = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
@@ -789,6 +814,7 @@ func (s *desktop) runGitHubPRAction(id string, pv *panelView, number int, act st
 		return
 	}
 	pv.gh.prActionBusy = true
+	pv.bumpGH()
 	tid, pid := workspaceGitHubTarget(id)
 	var res app.GitHubActionResult
 	s.call("github.pr.action", app.GitHubPRActionParams{
@@ -798,6 +824,7 @@ func (s *desktop) runGitHubPRAction(id string, pv *panelView, number int, act st
 		Number:    number,
 		Action:    act,
 	}, &res, func(err error) {
+		defer pv.bumpGH()
 		pv.gh.prActionBusy = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
@@ -821,6 +848,7 @@ func (s *desktop) createGitHubPR(id string, pv *panelView) {
 		return
 	}
 	pv.gh.prCreateSending = true
+	pv.bumpGH()
 	tid, pid := workspaceGitHubTarget(id)
 	var res app.GitHubPRCreateResult
 	s.call("github.pr.create", app.GitHubPRCreateParams{
@@ -832,6 +860,7 @@ func (s *desktop) createGitHubPR(id string, pv *panelView) {
 		Base:      strings.TrimSpace(pv.gh.prCreateBase),
 		Draft:     pv.gh.prCreateDraft,
 	}, &res, func(err error) {
+		defer pv.bumpGH()
 		pv.gh.prCreateSending = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
@@ -857,8 +886,10 @@ func (s *desktop) loadGitHubIssues(id string, force bool) {
 		return
 	}
 	pv.gh.issueLoading = true
+	pv.bumpGH()
 	if s.ctx == nil {
 		pv.gh.issueLoading = false
+		pv.bumpGH()
 		return
 	}
 	tid, pid := workspaceGitHubTarget(id)
@@ -873,6 +904,7 @@ func (s *desktop) loadGitHubIssues(id string, force bool) {
 		var res app.GitHubIssueListResult
 		err := s.client.Call(s.ctx, "github.issue.list", "", req, &res)
 		s.post(func() {
+			defer pv.bumpGH()
 			pv.gh.issueLoading = false
 			pv.gh.issueLoaded = true
 			if res.RepoSlug != "" {
@@ -900,8 +932,10 @@ func (s *desktop) loadGitHubIssueDetail(id string, number int, silent bool) {
 	if !silent {
 		pv.gh.issueDetailLoading = true
 	}
+	pv.bumpGH()
 	if s.ctx == nil {
 		pv.gh.issueDetailLoading = false
+		pv.bumpGH()
 		return
 	}
 	tid, pid := workspaceGitHubTarget(id)
@@ -915,6 +949,7 @@ func (s *desktop) loadGitHubIssueDetail(id string, number int, silent bool) {
 		var res app.GitHubIssueDetail
 		err := s.client.Call(s.ctx, "github.issue.detail", "", req, &res)
 		s.post(func() {
+			defer pv.bumpGH()
 			pv.gh.issueDetailLoading = false
 			if err != nil {
 				if !silent {
@@ -954,10 +989,12 @@ func (s *desktop) submitIssueComment(id string, pv *panelView, number int) {
 			})
 		}
 		pv.gh.issueCommentDraft = ""
+		pv.bumpGH()
 		s.pushSaveToast(fmt.Sprintf("已在 Issue #%d 发表评论", number))
 		return
 	}
 	pv.gh.issueCommentSending = true
+	pv.bumpGH()
 	tid, pid := workspaceGitHubTarget(id)
 	var res app.GitHubActionResult
 	s.call("github.issue.comment", app.GitHubCommentParams{
@@ -967,6 +1004,7 @@ func (s *desktop) submitIssueComment(id string, pv *panelView, number int) {
 		Number:    number,
 		Body:      body,
 	}, &res, func(err error) {
+		defer pv.bumpGH()
 		pv.gh.issueCommentSending = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
@@ -991,9 +1029,11 @@ func (s *desktop) setGitHubIssueState(id string, pv *panelView, number int, act 
 				pv.gh.issueDetail.State = "open"
 			}
 		}
+		pv.bumpGH()
 		return
 	}
 	pv.gh.issueActionBusy = true
+	pv.bumpGH()
 	tid, pid := workspaceGitHubTarget(id)
 	var res app.GitHubActionResult
 	s.call("github.issue.state", app.GitHubIssueStateParams{
@@ -1003,6 +1043,7 @@ func (s *desktop) setGitHubIssueState(id string, pv *panelView, number int, act 
 		Number:    number,
 		Action:    act,
 	}, &res, func(err error) {
+		defer pv.bumpGH()
 		pv.gh.issueActionBusy = false
 		if err != nil {
 			s.pushErrorToast(err.Error())

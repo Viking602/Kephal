@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"kephal/internal/app"
@@ -35,7 +36,7 @@ func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {
 	}
 	st := &app.MagpieStatus{Installed: true, BaseURL: "http://127.0.0.1:3425"}
 	s.mp.magpieStatus = st
-	tt := ui.NewTester(s.view, 1360, 880)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 880)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	settleFrames(t, tt, 400*time.Millisecond)
 
@@ -66,7 +67,7 @@ func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {
 	}
 
 	// Switch to logged-in AGY login provider: AGY native model must appear cleanly with AGY-only scope.
-	s.selectModelProvider(builtinAGYProviderID)
+	viewContext.Post(func() { s.selectModelProvider(builtinAGYProviderID) })
 	settleFrames(t, tt, 150*time.Millisecond)
 	if !tt.HasText("AGY native fixture") || !tt.HasText("Google 登录模型仅在 AGY 会话内生效。") {
 		t.Fatalf("AGY login provider view should display its native models; texts=%v", tt.Texts())
@@ -83,7 +84,7 @@ func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {
 	st.ModelCount = len(st.Models)
 	st.Version = "0.1.5235"
 
-	s.openAddProviderWizard()
+	viewContext.Post(func() { s.openAddProviderWizard() })
 	settleFrames(t, tt, 200*time.Millisecond)
 	if !tt.HasText(s.tr("Custom provider (any API endpoint)")) {
 		t.Fatal("Add Provider wizard step 1 should lead with arbitrary custom provider creation")
@@ -94,25 +95,31 @@ func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {
 	saveShotIfRequested(t, "mp-02-add-wizard-step1", tt.Image())
 
 	// Search for Magpie so its preset card is visible on screen, then select it.
-	s.mp.wizPresetSearch = "magpie"
+	viewContext.Post(func() {
+		s.mp.wizPresetSearch = "magpie"
+		s.bumpMP()
+	})
 	settleFrames(t, tt, 300*time.Millisecond)
 	mustClick(t, tt, "Magpie (Local Gateway)")
 	settleFrames(t, tt, 300*time.Millisecond)
 	if !s.mp.wizardOpen || s.mp.wizardStep != 2 {
 		t.Fatalf("selecting Magpie preset should open Step 2, got open=%v step=%d", s.mp.wizardOpen, s.mp.wizardStep)
 	}
-	s.advanceWizardToStep3()
+	viewContext.Post(func() { s.advanceWizardToStep3() })
 	settleFrames(t, tt, 250*time.Millisecond)
 	// Scroll virtualized 2-column card list to the final row to ensure all 505 models are reachable.
 	rowCount := (len(st.Models) + 1) / 2
-	s.mp.wizModelList.ScrollTo(rowCount-1, ui.End)
+	viewContext.Post(func() { s.mp.wizModelList.ScrollTo(rowCount-1, style.End) })
 	settleFrames(t, tt, 250*time.Millisecond)
 	if !tt.HasText("Fixture 504") {
 		t.Fatal("the complete discovery card grid should scroll past the old 80-model limit")
 	}
 	saveShotIfRequested(t, "mp-03-add-wizard-step3-cards", tt.Image())
 
-	s.finishAddProviderWizard()
+	viewContext.Post(func() {
+		s.finishAddProviderWizard()
+	})
+	tt.Frame()
 	if len(s.runtimeSettings.ModelProviders) != 1 || len(s.runtimeSettings.ModelProviders[0].Models) != len(st.Models) {
 		t.Fatal("finishing wizard should save the entire discovered catalog")
 	}
@@ -129,9 +136,12 @@ func TestLocalMagpieCatalogConnectsAllModelsToSelectedAgents(t *testing.T) {
 
 	oldProbe := s.probes["codex"]
 	last := len(st.Models) - 1
-	s.settingsDraft.ModelProviders[0].Models[last].Agents = []string{"pi"}
-	s.saveModelProvidersDraft()
-	s.applyRuntimeProbe("codex", oldProbe)
+	viewContext.Post(func() {
+		s.settingsDraft.ModelProviders[0].Models[last].Agents = []string{"pi"}
+		s.saveModelProvidersDraft()
+		s.applyRuntimeProbe("codex", oldProbe)
+	})
+	tt.Frame()
 	if _, ok := s.findModel("codex", lastID); ok {
 		t.Fatal("a stale probe must not restore a model removed from Codex")
 	}
@@ -268,11 +278,11 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{ds, ant, mag}
 		s.settingsDraft.ModelProviders = []domain.CustomModelProvider{ds.Clone(), ant.Clone(), mag.Clone()}
 
-		tt := ui.NewTester(s.view, 1360, 880)
+		tt, viewContext := newUITesterWithContext(s.view, 1360, 880)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 
 		// 1. Merged 2-group zero-duplication sidebar: "订阅与登录" (connected accounts ONLY) + "自定义供应商 (3)"
-		s.selectModelProvider(builtinCodexProviderID)
+		viewContext.Post(func() { s.selectModelProvider(builtinCodexProviderID) })
 		settleFrames(t, tt, 300*time.Millisecond)
 		for _, want := range []string{
 			"模型与供应商",
@@ -307,10 +317,10 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		if tt.HasText("深度思考 · 4档（low / medium / high / xhigh）") || tt.HasText("快速 · 支持快速优先推理档位") {
 			t.Fatalf("appearance=%s capability hover descriptions must not be visible before hover; got=%v", appearance, tt.Texts())
 		}
-		if info, ok := tt.Access("深度思考 · 4档"); !ok || !strings.Contains(info.Description, "low / medium / high / xhigh") {
+		if info, ok := tt.AccessNamed("深度思考 · 4档"); !ok || !strings.Contains(info.Description, "low / medium / high / xhigh") {
 			t.Fatalf("appearance=%s expected reasoning capability icon with effort tooltip description; ok=%v info=%+v", appearance, ok, info)
 		}
-		if info, ok := tt.Access("快速"); !ok || !strings.Contains(info.Description, "快速优先推理") {
+		if info, ok := tt.AccessNamed("快速"); !ok || !strings.Contains(info.Description, "快速优先推理") {
 			t.Fatalf("appearance=%s expected fast speed capability icon with tooltip description; ok=%v info=%+v", appearance, ok, info)
 		}
 		if rFast, ok := tt.Find("快速"); !ok || rFast.W > 28 || rFast.H > 28 {
@@ -322,13 +332,13 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 			if r.W > 28 || r.H > 28 {
 				t.Fatalf("appearance=%s expected compact icon-only reasoning badge (<=28x28), got rect=%+v", appearance, r)
 			}
-			tt.Move(r.X+r.W*0.5, r.Y+r.H*0.5)
+			tt.MoveTo(ui.Point{X: r.X + r.W*0.5, Y: r.Y + r.H*0.5})
 			tt.Advance(750 * time.Millisecond)
 			if !tt.HasText("深度思考 · 4档（low / medium / high / xhigh）") {
 				t.Fatalf("appearance=%s hovering reasoning capability icon did not show tooltip; texts=%v", appearance, tt.Texts())
 			}
 			saveShotIfRequested(t, "mp-codex-tooltip-"+appearance, tt.Image())
-			tt.Move(4, 4)
+			tt.MoveTo(ui.Point{X: 4, Y: 4})
 			tt.Advance(250 * time.Millisecond)
 		} else {
 			t.Fatalf("appearance=%s could not locate reasoning capability icon for hover test", appearance)
@@ -340,7 +350,7 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		}
 
 		// 1b. Subscription/Login Provider views: Claude Code (OAuth) & AGY (Google Login)
-		s.selectModelProvider(builtinClaudeProviderID)
+		viewContext.Post(func() { s.selectModelProvider(builtinClaudeProviderID) })
 		settleFrames(t, tt, 200*time.Millisecond)
 		for _, want := range []string{
 			"Claude Code",
@@ -359,7 +369,7 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		}
 		saveShotIfRequested(t, "mp-login-claude-"+appearance, tt.Image())
 
-		s.selectModelProvider(builtinAGYProviderID)
+		viewContext.Post(func() { s.selectModelProvider(builtinAGYProviderID) })
 		settleFrames(t, tt, 200*time.Millisecond)
 		for _, want := range []string{
 			"AGY",
@@ -378,16 +388,22 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		savedClaude := s.probes["claude"]
 		loggedOutClaude := savedClaude
 		loggedOutClaude.Account = &agent.AccountInfo{LoggedIn: false, AuthMethod: "none"}
-		s.probes["claude"] = loggedOutClaude
+		viewContext.Post(func() {
+			s.probes["claude"] = loggedOutClaude
+			s.bumpProbes()
+		})
 		tt.Frame()
 		if tt.HasText("Max 5x") {
 			t.Fatalf("appearance=%s unlogged-in Claude Code must be hidden from sidebar; got=%v", appearance, tt.Texts())
 		}
-		s.probes["claude"] = savedClaude
+		viewContext.Post(func() {
+			s.probes["claude"] = savedClaude
+			s.bumpProbes()
+		})
 		tt.Frame()
 
 		// 2. Custom provider detail with Model Cards + Capability Filtering (config collapsed by default)
-		s.selectModelProvider("deepseek")
+		viewContext.Post(func() { s.selectModelProvider("deepseek") })
 		settleFrames(t, tt, 250*time.Millisecond)
 		for _, want := range []string{
 			"DeepSeek",
@@ -407,30 +423,43 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		if r, ok := tt.Find("深度思考 · 3档"); !ok || r.W > 28 || r.H > 28 {
 			t.Fatalf("appearance=%s custom detail card should show compact 24x24 reasoning icon; ok=%v rect=%+v", appearance, ok, r)
 		}
-		if info, ok := tt.Access("深度思考 · 3档"); !ok || !strings.Contains(info.Description, "low / medium / high") {
+		if info, ok := tt.AccessNamed("深度思考 · 3档"); !ok || !strings.Contains(info.Description, "low / medium / high") {
 			t.Fatalf("appearance=%s custom detail missing reasoning icon tooltip metadata; ok=%v info=%+v", appearance, ok, info)
 		}
 		saveShotIfRequested(t, "mp-deepseek-cards-"+appearance, tt.Image())
 
 		// Capability Filter: filter to Vision only -> DeepSeek VL2 stays, DeepSeek V3/R1 filtered out.
-		s.mp.capFilter = "vision"
+		viewContext.Post(func() {
+			s.mp.capFilter = "vision"
+			s.bumpMP()
+		})
 		tt.Frame()
 		if !tt.HasText("DeepSeek VL2") || tt.HasText("DeepSeek V3") || tt.HasText("DeepSeek R1") {
 			t.Fatalf("appearance=%s vision capability filter failed; texts=%v", appearance, tt.Texts())
 		}
-		s.mp.capFilter = ""
+		viewContext.Post(func() {
+			s.mp.capFilter = ""
+			s.bumpMP()
+		})
+		tt.Frame()
 		// Inside the custom provider detail pane (after "连接配置"), AGY must never appear as an execution agent.
 		assertNoIneligibleAgentInModelProviders(t, appearance, "deepseek-detail", tt.Texts(), "连接配置")
 
 		// 3. Anthropic provider with Inline Model Capability Editor (config collapsed so cards + editor are visible)
-		s.selectModelProvider("anthropic-compat")
-		s.mp.editingModelIdx = 1
+		viewContext.Post(func() {
+			s.selectModelProvider("anthropic-compat")
+			s.mp.editingModelIdx = 1
+			s.bumpMP()
+		})
 		settleFrames(t, tt, 250*time.Millisecond)
 		saveShotIfRequested(t, "mp-anthropic-card-edit-"+appearance, tt.Image())
 
 		// Expand Connection Config + Custom Headers as well
-		s.mp.configOpen = true
-		s.mp.headersOpen = true
+		viewContext.Post(func() {
+			s.mp.configOpen = true
+			s.mp.headersOpen = true
+			s.bumpMP()
+		})
 		settleFrames(t, tt, 250*time.Millisecond)
 		for _, want := range []string{
 			"Anthropic Proxy",
@@ -449,7 +478,7 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		saveShotIfRequested(t, "mp-anthropic-edit-"+appearance, tt.Image())
 
 		// 3b. Magpie Gateway as an equal configured provider
-		s.selectModelProvider("magpie")
+		viewContext.Post(func() { s.selectModelProvider("magpie") })
 		tt.Frame()
 		for _, want := range []string{
 			"Magpie 多协议本地网关",
@@ -466,12 +495,12 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		if r, ok := tt.Find("路由分组"); !ok || r.W > 28 || r.H > 28 {
 			t.Fatalf("appearance=%s magpie card should use compact 24x24 routing group icon; ok=%v rect=%+v", appearance, ok, r)
 		}
-		if info, ok := tt.Access("路由分组"); !ok || !strings.Contains(info.Description, "多上游") {
+		if info, ok := tt.AccessNamed("路由分组"); !ok || !strings.Contains(info.Description, "多上游") {
 			t.Fatalf("appearance=%s magpie card missing routing group icon tooltip metadata; ok=%v info=%+v", appearance, ok, info)
 		}
 
 		// 4. Add Provider Wizard: Arbitrary Custom Provider (Chinese name + any endpoint) + Searchable Presets
-		s.openAddProviderWizard()
+		viewContext.Post(func() { s.openAddProviderWizard() })
 		tt.Frame()
 		for _, want := range []string{
 			"1. 选择供应商",
@@ -506,19 +535,25 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 		saveShotIfRequested(t, "mp-wizard1-"+appearance, tt.Image())
 
 		// Create an arbitrary custom provider with a pure-Chinese name and save directly.
-		s.startCustomProviderWizard(domain.ProviderAPIOpenAICompletions)
-		s.mp.wizDraft.Name = "公司自建中转"
-		s.mp.wizDraft.BaseURL = "https://llm-relay.corp.internal/v1"
-		s.mp.wizDraft.APIKey = "sk-corp-123456"
+		viewContext.Post(func() {
+			s.startCustomProviderWizard(domain.ProviderAPIOpenAICompletions)
+			s.mp.wizDraft.Name = "公司自建中转"
+			s.mp.wizDraft.BaseURL = "https://llm-relay.corp.internal/v1"
+			s.mp.wizDraft.APIKey = "sk-corp-123456"
+			s.bumpMP()
+		})
 		tt.Frame()
 		for _, want := range []string{"测试连接", "直接保存", "下一步：选择模型"} {
 			if !tt.HasText(want) {
 				t.Fatalf("appearance=%s custom wizard step 2 missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
-		s.advanceWizardToStep3()
-		s.mp.wizNewModelID = "corp-coder-r1"
-		s.mp.wizNewModelName = "Corp Coder R1"
+		viewContext.Post(func() {
+			s.advanceWizardToStep3()
+			s.mp.wizNewModelID = "corp-coder-r1"
+			s.mp.wizNewModelName = "Corp Coder R1"
+			s.bumpMP()
+		})
 		tt.Frame()
 		mustClick(t, tt, s.tr("Add model"))
 		tt.Frame()
@@ -527,13 +562,13 @@ func TestSettingsModelProvidersPageRendersCleanly(t *testing.T) {
 				t.Fatalf("appearance=%s custom wizard step 3 missing %q; got=%v", appearance, want, tt.Texts())
 			}
 		}
-		if _, ok := tt.Access("深度思考"); !ok {
+		if _, ok := tt.AccessNamed("深度思考"); !ok {
 			t.Fatalf("appearance=%s custom wizard step 3 missing reasoning capability icon", appearance)
 		}
-		if _, ok := tt.Access("工具调用"); !ok {
+		if _, ok := tt.AccessNamed("工具调用"); !ok {
 			t.Fatalf("appearance=%s custom wizard step 3 missing tool calling capability icon", appearance)
 		}
-		s.finishAddProviderWizard()
+		viewContext.Post(func() { s.finishAddProviderWizard() })
 		tt.Frame()
 		if !tt.HasText("公司自建中转") || !tt.HasText("Corp Coder R1") {
 			t.Fatalf("appearance=%s saved arbitrary Chinese provider missing from workbench; texts=%v", appearance, tt.Texts())
@@ -787,7 +822,7 @@ func TestModelProvidersAgentScopePopoverAndNarrowLayout(t *testing.T) {
 	s.settingsDraft.ModelProviders = []domain.CustomModelProvider{ds.Clone()}
 	s.selectModelProvider("deepseek")
 
-	tt := ui.NewTester(s.view, 1280, 960)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 960)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	settleFrames(t, tt, 300*time.Millisecond)
 
@@ -801,23 +836,25 @@ func TestModelProvidersAgentScopePopoverAndNarrowLayout(t *testing.T) {
 	}
 
 	// Switching provider closes the popover cleanly.
-	s.selectModelProvider(modelCatalogID)
+	viewContext.Post(func() {
+		s.selectModelProvider(modelCatalogID)
+	})
+	tt.Frame()
 	if s.mp.modelAgentPopOpen {
 		t.Fatalf("expected popover closed after switching provider")
 	}
 
 	// Narrow viewport renders all key Model Providers states cleanly.
-	ttNarrow := ui.NewTester(s.view, 760, 860)
-	ttNarrow.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	s.selectModelProvider("deepseek")
-	settleFrames(t, ttNarrow, 300*time.Millisecond)
-	if !ttNarrow.HasText("DeepSeek") || !ttNarrow.HasText("DeepSeek V3") {
-		t.Fatalf("narrow detail view missing expected provider/model text; got=%v", ttNarrow.Texts())
+	tt.Resize(760, 860)
+	viewContext.Post(func() { s.selectModelProvider("deepseek") })
+	settleFrames(t, tt, 300*time.Millisecond)
+	if !tt.HasText("DeepSeek") || !tt.HasText("DeepSeek V3") {
+		t.Fatalf("narrow detail view missing expected provider/model text; got=%v", tt.Texts())
 	}
-	s.openAddProviderWizard()
-	ttNarrow.Frame()
-	if !ttNarrow.HasText("1. 选择供应商") {
-		t.Fatalf("narrow wizard view missing step 1; got=%v", ttNarrow.Texts())
+	viewContext.Post(func() { s.openAddProviderWizard() })
+	tt.Frame()
+	if !tt.HasText("1. 选择供应商") {
+		t.Fatalf("narrow wizard view missing step 1; got=%v", tt.Texts())
 	}
 }
 
@@ -863,11 +900,11 @@ func TestPiChatGPTFastAndUltrafastSpeedTierUI(t *testing.T) {
 	rtPi := "pi"
 	mSol := "openai-codex/gpt-6.2-sol"
 	s.updateThreadConfig(s.selected, &rtPi, &mSol, nil, nil, nil)
-	tt := ui.NewTester(s.view, 1280, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
-	s.composerSpeedMenuOpen = true
+	viewContext.Post(func() { s.setComposerSpeedMenuOpen(true) })
 	tt.Frame()
 	if !tt.HasText("快速") || !tt.HasText("超快") {
 		t.Fatalf("expected Pi openai-codex/gpt-6.2-sol speed popover to offer Fast and Ultrafast; texts=%v", tt.Texts())
@@ -877,7 +914,7 @@ func TestPiChatGPTFastAndUltrafastSpeedTierUI(t *testing.T) {
 		t.Fatalf("expected Pi thread ServiceTier updated to ultrafast, got %+v", cur)
 	}
 
-	s.composerSpeedMenuOpen = true
+	viewContext.Post(func() { s.setComposerSpeedMenuOpen(true) })
 	tt.Frame()
 	mustClick(t, tt, "快速")
 	if cur, ok := s.current(); !ok || cur.ServiceTier != domain.TierFast {
@@ -886,25 +923,29 @@ func TestPiChatGPTFastAndUltrafastSpeedTierUI(t *testing.T) {
 
 	// 2. Switching to Pi openai-codex/gpt-6.2-astra only offers Standard + Fast (no Ultrafast).
 	mAstra := "openai-codex/gpt-6.2-astra"
-	s.updateThreadConfig(s.selected, &rtPi, &mAstra, nil, nil, nil)
-	s.composerSpeedMenuOpen = true
+	viewContext.Post(func() {
+		s.updateThreadConfig(s.selected, &rtPi, &mAstra, nil, nil, nil)
+		s.setComposerSpeedMenuOpen(true)
+	})
 	tt.Frame()
 	if !tt.HasText("快速") || tt.HasText("超快") {
 		t.Fatalf("expected Pi openai-codex/gpt-6.2-astra to offer Fast without Ultrafast")
 	}
-	s.composerSpeedMenuOpen = false
+	viewContext.Post(func() { s.setComposerSpeedMenuOpen(false) })
 
 	// 3. Switching to non-ChatGPT Pi model (ollama/glm-5.2:cloud) disables speed popover cleanly.
 	mOllama := "ollama/glm-5.2:cloud"
-	s.updateThreadConfig(s.selected, &rtPi, &mOllama, nil, nil, nil)
-	s.composerSpeedMenuOpen = true
+	viewContext.Post(func() {
+		s.updateThreadConfig(s.selected, &rtPi, &mOllama, nil, nil, nil)
+		s.setComposerSpeedMenuOpen(true)
+	})
 	tt.Frame()
 	if s.composerSpeedMenuOpen {
 		t.Fatalf("expected speed menu closed/disabled on non-speed-tier Ollama Pi model")
 	}
 
 	// 4. Settings -> Agent Providers -> Pi exposes Speed Tier selector and marks settings dirty on change.
-	s.openSettings(1, "pi")
+	viewContext.Post(func() { s.openSettings(1, "pi") })
 	settleFrames(t, tt, 300*time.Millisecond)
 	if !tt.HasText(s.tr("Speed tier")) {
 		t.Fatalf("expected Settings -> Agent Providers -> Pi to show Speed tier row")
@@ -960,7 +1001,7 @@ func TestDimSpeedTierAndNoAlternateAgentPillInPicker(t *testing.T) {
 	// (NO "切换到 Pi" text inside model rows) while clicking the row-end Quick Config pill cleanly offers Codex & Pi!
 	s.modelPopOpen = true
 	s.modelProviderTab = "codex"
-	tt := ui.NewTester(s.view, 1280, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	texts := tt.Texts()
@@ -983,19 +1024,23 @@ func TestDimSpeedTierAndNoAlternateAgentPillInPicker(t *testing.T) {
 	if !okCfg {
 		t.Fatalf("expected Codex GPT-6.2-Sol row to expose Quick Config pill; texts=%v", texts)
 	}
-	tt.ClickAt(cfgBtn.Bounds.X+cfgBtn.Bounds.W/2, cfgBtn.Bounds.Y+cfgBtn.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: cfgBtn.Bounds.X + cfgBtn.Bounds.W/2, Y: cfgBtn.Bounds.Y + cfgBtn.Bounds.H/2})
 	tt.Frame()
 	if _, okPiDeck := tt.AccessByRole(ui.RoleButton, "执行 Agent · Pi"); !okPiDeck {
 		t.Fatalf("expected Cindy Config Card to offer Pi switch for bridged GPT-6.2-Sol; texts=%v", tt.Texts())
 	}
-	s.modelPopOpen = false
-	s.modelConfigRowKey = ""
+	viewContext.Post(func() {
+		s.setModelPopOpen(false)
+		s.setModelPickerConfig("")
+	})
 
 	// 2. DimAgent with Magpie Codex model supports Fast and Ultrafast switching.
 	rtDim := "dim"
 	mSol := "magpie/codex/gpt-6.2-sol"
-	s.updateThreadConfig(s.selected, &rtDim, &mSol, nil, nil, nil)
-	s.composerSpeedMenuOpen = true
+	viewContext.Post(func() {
+		s.updateThreadConfig(s.selected, &rtDim, &mSol, nil, nil, nil)
+		s.setComposerSpeedMenuOpen(true)
+	})
 	tt.Frame()
 	if !tt.HasText("快速") || !tt.HasText("超快") {
 		t.Fatalf("expected DimAgent magpie/codex/gpt-6.2-sol to offer Fast and Ultrafast; texts=%v", tt.Texts())
@@ -1007,15 +1052,17 @@ func TestDimSpeedTierAndNoAlternateAgentPillInPicker(t *testing.T) {
 
 	// 3. DimAgent with non-tiered Claude model disables the speed popover cleanly.
 	mClaude := "magpie/yylx/claude-opus-5-5"
-	s.updateThreadConfig(s.selected, &rtDim, &mClaude, nil, nil, nil)
-	s.composerSpeedMenuOpen = true
+	viewContext.Post(func() {
+		s.updateThreadConfig(s.selected, &rtDim, &mClaude, nil, nil, nil)
+		s.setComposerSpeedMenuOpen(true)
+	})
 	tt.Frame()
 	if s.composerSpeedMenuOpen {
 		t.Fatalf("expected speed menu closed/disabled on non-tiered DimAgent Claude model")
 	}
 
 	// 4. Settings -> Agent Providers -> DimAgent exposes Speed Tier selector.
-	s.openSettings(1, "dim")
+	viewContext.Post(func() { s.openSettings(1, "dim") })
 	settleFrames(t, tt, 300*time.Millisecond)
 	if !tt.HasText(s.tr("Speed tier")) {
 		t.Fatalf("expected Settings -> Agent Providers -> DimAgent to show Speed tier row")
@@ -1164,10 +1211,10 @@ func TestModelProvidersTallViewportCatalogNoMidScreenTruncation(t *testing.T) {
 		}
 
 		// Tall desktop monitor viewport (1440x1160): must fill available height cleanly without 540px clipping.
-		tt := ui.NewTester(s.view, 1440, 1160)
+		tt, viewContext := newUITesterWithContext(s.view, 1440, 1160)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 
-		s.selectModelProvider(builtinCodexProviderID)
+		viewContext.Post(func() { s.selectModelProvider(builtinCodexProviderID) })
 		settleFrames(t, tt, 300*time.Millisecond)
 		for _, want := range []string{
 			"OpenAI (Codex)",
@@ -1183,7 +1230,7 @@ func TestModelProvidersTallViewportCatalogNoMidScreenTruncation(t *testing.T) {
 		saveShotIfRequested(t, "mp-tall-codex-"+appearance, tt.Image())
 
 		// Also inspect 26-model custom provider detail view on tall monitor (proves zero mid-screen clipping!).
-		s.selectModelProvider("magpie")
+		viewContext.Post(func() { s.selectModelProvider("magpie") })
 		settleFrames(t, tt, 250*time.Millisecond)
 		for _, want := range []string{
 			"Magpie (Local Gateway)",
@@ -1253,11 +1300,11 @@ func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
 				Account:   &agent.AccountInfo{LoggedIn: false, AuthMethod: "none"},
 			}
 
-			tt := ui.NewTester(s.view, 1360, 920)
+			tt, viewContext := newUITesterWithContext(s.view, 1360, 920)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 
 			// DimAgent keeps its native account controls in provider settings.
-			s.openSettings(1, "dim")
+			viewContext.Post(func() { s.openSettings(1, "dim") })
 			settleFrames(t, tt, 250*time.Millisecond)
 			for _, want := range []string{"dim@example.com", "Pro", "切换账号", "退出登录"} {
 				if !tt.HasText(want) {
@@ -1270,7 +1317,7 @@ func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
 			saveShotIfRequested(t, "oauth-tab1-dim-"+appearance, tt.Image())
 
 			// 2. Settings Tab 1 -> AGY shows Google account email + Switch account (no Logout button).
-			s.openSettings(1, "agy")
+			viewContext.Post(func() { s.openSettings(1, "agy") })
 			settleFrames(t, tt, 200*time.Millisecond)
 			if !tt.HasText("pilot@gmail.com") || !tt.HasText("切换账号") {
 				t.Fatalf("Tab 1 AGY missing email or Switch account; texts=%v", tt.Texts())
@@ -1280,21 +1327,24 @@ func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
 			}
 
 			// 3. Settings Tab 1 -> unlogged-in Claude Code shows OAuth Login button + live URL/code banner when running.
-			s.openSettings(1, "claude")
+			viewContext.Post(func() { s.openSettings(1, "claude") })
 			settleFrames(t, tt, 200*time.Millisecond)
 			if !tt.HasText("未登录") || !tt.HasText("OAuth 登录") {
 				t.Fatalf("Tab 1 unlogged Claude missing Not signed in / OAuth login; texts=%v", tt.Texts())
 			}
-			s.authJobs = map[string]app.AuthJob{
-				"claude": {
-					Runtime:  "claude",
-					Action:   "login",
-					State:    app.AuthRunning,
-					Message:  "等待在浏览器中完成 Claude Code OAuth 登录…",
-					AuthURL:  "https://claude.ai/oauth/authorize?code=test",
-					UserCode: "ABCD-1234",
-				},
-			}
+			viewContext.Post(func() {
+				s.authJobs = map[string]app.AuthJob{
+					"claude": {
+						Runtime:  "claude",
+						Action:   "login",
+						State:    app.AuthRunning,
+						Message:  "等待在浏览器中完成 Claude Code OAuth 登录…",
+						AuthURL:  "https://claude.ai/oauth/authorize?code=test",
+						UserCode: "ABCD-1234",
+					},
+				}
+				s.bumpSettings()
+			})
 			tt.Frame()
 			for _, want := range []string{"打开登录页", "ABCD-1234", "取消"} {
 				if !tt.HasText(want) {
@@ -1302,13 +1352,16 @@ func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
 				}
 			}
 			saveShotIfRequested(t, "oauth-tab1-claude-running-"+appearance, tt.Image())
-			delete(s.authJobs, "claude")
+			viewContext.Post(func() {
+				delete(s.authJobs, "claude")
+				s.bumpSettings()
+			})
 
 			// 4. Settings Tab 10 (Model Providers): connected logins show emails (Codex is shared by default
 			//    without a sync toggle or verbose description), while OAuth login / switch-account / logout
 			//    buttons are shown ONLY in Tab 1 (Agent Providers).
-			s.openSettings(10, "")
-			s.selectModelProvider(builtinCodexProviderID)
+			viewContext.Post(func() { s.openSettings(10, "") })
+			viewContext.Post(func() { s.selectModelProvider(builtinCodexProviderID) })
 			settleFrames(t, tt, 250*time.Millisecond)
 			for _, want := range []string{"codex@example.com", "pilot@gmail.com", "dim@example.com"} {
 				if !tt.HasText(want) {
@@ -1332,7 +1385,7 @@ func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
 
 			// 5. Settings Tab 10 -> DimAgent exclusive OAuth view shows Dim-only note + Dim Pro 1
 			//    without OAuth login/switch/logout buttons (and never leaks bridged Codex model!).
-			s.selectModelProvider(builtinDimProviderID)
+			viewContext.Post(func() { s.selectModelProvider(builtinDimProviderID) })
 			settleFrames(t, tt, 200*time.Millisecond)
 			for _, want := range []string{"dim@example.com", "Dim Pro 1", "模型列表 (1)", "OAuth 登录模型仅在 DimAgent 会话内生效。"} {
 				if !tt.HasText(want) {
@@ -1350,7 +1403,7 @@ func TestInAppNativeOAuthLoginAndAccountDisplayUI(t *testing.T) {
 			saveShotIfRequested(t, "oauth-tab10-dim-"+appearance, tt.Image())
 
 			// 6. Settings Tab 10 -> + Add provider Step 1 must NOT show official CLI OAuth login cards.
-			s.openAddProviderWizard()
+			viewContext.Post(func() { s.openAddProviderWizard() })
 			settleFrames(t, tt, 200*time.Millisecond)
 			for _, forbidden := range []string{"官方 CLI 原生 OAuth 登录", "OAuth 登录"} {
 				if tt.HasText(forbidden) {
@@ -1380,7 +1433,7 @@ func TestOpenCodeGoPresetSelectionAndProtocolSwitch(t *testing.T) {
 	s.openSettings(10, "")
 	s.openAddProviderWizard()
 
-	tt := ui.NewTester(s.view, 1360, 880)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 880)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	settleFrames(t, tt, 200*time.Millisecond)
 
@@ -1419,14 +1472,14 @@ func TestOpenCodeGoPresetSelectionAndProtocolSwitch(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected Multi-API protocol radio segment in Step 2")
 	}
-	tt.ClickAt(multiProto.Bounds.X+multiProto.Bounds.W/2, multiProto.Bounds.Y+multiProto.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: multiProto.Bounds.X + multiProto.Bounds.W/2, Y: multiProto.Bounds.Y + multiProto.Bounds.H/2})
 	settleFrames(t, tt, 400*time.Millisecond)
 	if s.mp.wizDraft.API != domain.ProviderAPIMulti || s.mp.wizDraft.BaseURL != "https://opencode.ai/inference/go" || len(s.mp.wizDraft.Agents) != 4 {
 		t.Fatalf("expected switching back to Multi-API to restore root URL & all 4 agents, got api=%q url=%q agents=%v", s.mp.wizDraft.API, s.mp.wizDraft.BaseURL, s.mp.wizDraft.Agents)
 	}
 
 	// Verify DeepSeek unified dual-protocol preset opens with Multi-API & adapts to Anthropic / back cleanly.
-	s.openAddProviderWizard()
+	viewContext.Post(func() { s.openAddProviderWizard() })
 	settleFrames(t, tt, 200*time.Millisecond)
 	mustClick(t, tt, "DeepSeek")
 	settleFrames(t, tt, 200*time.Millisecond)

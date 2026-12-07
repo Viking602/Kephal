@@ -1,13 +1,13 @@
 package ui
 
 import (
-	"fmt"
 	"testing"
 	"time"
 
 	"kephal/internal/domain"
 	"kephal/internal/workspace"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -29,7 +29,7 @@ func observeCardExpand(t *testing.T, targetKey string) (*cardExpandSnapshot, *[]
 	return &latest, &history
 }
 
-func seedSubagentCardExpandDesktop(t *testing.T, dark bool) (*desktop, domain.Thread, *sessionView, []domain.Entry) {
+func seedSubagentCardExpandDesktop(t *testing.T, dark bool) (*desktop, domain.Thread) {
 	t.Helper()
 	s := demoDesktop()
 	s.ctx = nil
@@ -90,7 +90,61 @@ func seedSubagentCardExpandDesktop(t *testing.T, dark bool) (*desktop, domain.Th
 		e1,
 		e2,
 	}
-	return s, th, v, []domain.Entry{e1, e2}
+	return s, th
+}
+
+func cardExpandSubagentView(s *desktop, th domain.Thread) {
+	rx := s.rxInit()
+	now := ui.Current().Now()
+	ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(16), style.Gap(12),
+		style.Background(s.palColor(func(p palette) style.Color { return p.Canvas }))).OnKey(func(ev ui.KeyEvent) bool {
+		if ev.Key != ui.KeyEscape || ev.Mods != 0 || !rx.subagentPanelOpen.Peek() {
+			return false
+		}
+		s.markSubagentPanelClosedByKeyboard(true)
+		s.setSubagentPanelOpen(false)
+		return true
+	}).Children(func() {
+		ui.Column().Style(style.Grow(1), style.Height(style.Fill), style.Gap(6)).Children(func() {
+			items, _ := s.threadSubagents(th)
+			for _, it := range items {
+				s.subagentCompactRow(s.palPeek(), th, it.Entry, it.Info, now, false)
+			}
+		})
+		ui.Show(rx.subagentPanelOpen.Get, func() {
+			ui.Box().Style(style.Width(420), style.Height(style.Fill)).Children(func() {
+				s.subagentPanel(false)
+			})
+		})
+	})
+}
+
+func seedWorkspaceCardExpandDesktop(t *testing.T, reduceMotion bool, filename string) *desktop {
+	t.Helper()
+	s := demoDesktop()
+	s.ctx = nil
+	s.connected = true
+	s.snapshot.Runs = nil
+	s.snapshot.Approvals = nil
+	s.prefs.Language = "en"
+	s.prefs.Theme = "nebula-glass"
+	s.prefs.Appearance = "light"
+	s.prefs.ReduceMotion = reduceMotion
+	s.prefs.ShowWorkspace = true
+	s.wsExpanded = false
+	s.page = wsPageFiles
+	s.wsOpenTabs = []int{wsPageFiles}
+
+	th, ok := s.current()
+	if !ok {
+		t.Fatal("missing active thread")
+	}
+	s.panels[th.ID] = &panelView{
+		dir:    ".",
+		loaded: true,
+		files:  []workspace.FileNode{{Name: filename, Path: filename}},
+	}
+	return s
 }
 
 func TestCardExpandSubagentRowToHeroAndBodyGate(t *testing.T) {
@@ -102,31 +156,17 @@ func TestCardExpandSubagentRowToHeroAndBodyGate(t *testing.T) {
 		{name: "dark", dark: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, th, v, _ := seedSubagentCardExpandDesktop(t, tc.dark)
+			s, th := seedSubagentCardExpandDesktop(t, tc.dark)
 			heroSnap, _ := observeCardExpand(t, "subagent-hero")
 
-			tt := ui.NewTester(func(c *ui.Context) {
-				p := resolvePalette("nebula-glass", tc.dark, c.Preferences())
-				now := c.Now()
-				ui.Row(c).Fill().Padding(16).Gap(12).Background(p.Canvas).Children(func() {
-					ui.Column(c).Grow(1).FillHeight().Gap(6).Children(func() {
-						items, _ := s.threadSubagents(th)
-						for _, it := range items {
-							s.subagentCompactRow(c, p, th, it.Entry, it.Info, now, false)
-						}
-					})
-					if s.subagentPanelOpen {
-						ui.Box(c).Width(420).FillHeight().Children(func() {
-							s.subagentPanel(c, p, th, v, false)
-						})
-					}
-				})
+			tt := ui.NewTester(func() {
+				cardExpandSubagentView(s, th)
 			}, 1100, 660)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 
 			tt.Frame()
 			settleTesterFrames(tt, 400*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("expected resting subagent rows at 0 FPS")
 			}
 
@@ -156,8 +196,8 @@ func TestCardExpandSubagentRowToHeroAndBodyGate(t *testing.T) {
 
 			// Settle cleanly at 0 FPS with exact resting scale=1, translate=0.
 			settleTesterFrames(tt, 600*time.Millisecond)
-			if heroSnap.InFlight || heroSnap.ScaleX != 1 || heroSnap.ScaleY != 1 || heroSnap.BodyAlpha != 1 || tt.FramePending() {
-				t.Fatalf("expected Hero card settled cleanly at 0 FPS, got %+v pending=%v", *heroSnap, tt.FramePending())
+			if heroSnap.InFlight || heroSnap.ScaleX != 1 || heroSnap.ScaleY != 1 || heroSnap.BodyAlpha != 1 || tt.FrameRequested() {
+				t.Fatalf("expected Hero card settled cleanly at 0 FPS, got %+v pending=%v", *heroSnap, tt.FrameRequested())
 			}
 
 			// Switch directly by clicking second (long-title) chat row -> mid-flight close interrupt!
@@ -177,7 +217,7 @@ func TestCardExpandSubagentRowToHeroAndBodyGate(t *testing.T) {
 				t.Fatalf("expected subagent panel closed immediately")
 			}
 			settleTesterFrames(tt, 400*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("expected closed subagent panel settled at 0 FPS")
 			}
 		})
@@ -185,28 +225,11 @@ func TestCardExpandSubagentRowToHeroAndBodyGate(t *testing.T) {
 }
 
 func TestCardExpandSubagentKeyboardFocusRoundTripAndShorterDuration(t *testing.T) {
-	s, th, v, _ := seedSubagentCardExpandDesktop(t, false)
+	s, th := seedSubagentCardExpandDesktop(t, false)
 	heroSnap, _ := observeCardExpand(t, "subagent-hero")
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("nebula-glass", false, c.Preferences())
-		if s.subagentPanelOpen && c.Shortcut(0, ui.KeyEscape) {
-			s.subagentPanelOpen = false
-		}
-		now := c.Now()
-		ui.Row(c).Fill().Padding(16).Gap(12).Background(p.Canvas).Children(func() {
-			ui.Column(c).Grow(1).FillHeight().Gap(6).Children(func() {
-				items, _ := s.threadSubagents(th)
-				for _, it := range items {
-					s.subagentCompactRow(c, p, th, it.Entry, it.Info, now, false)
-				}
-			})
-			if s.subagentPanelOpen {
-				ui.Box(c).Width(420).FillHeight().Children(func() {
-					s.subagentPanel(c, p, th, v, false)
-				})
-			}
-		})
+	tt := ui.NewTester(func() {
+		cardExpandSubagentView(s, th)
 	}, 1100, 660)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
@@ -241,40 +264,15 @@ func TestCardExpandSubagentKeyboardFocusRoundTripAndShorterDuration(t *testing.T
 }
 
 func TestCardExpandWorkspaceBidirectionalExpandAndRestore(t *testing.T) {
-	s := demoDesktop()
-	s.ctx = nil
-	s.connected = true
-	s.snapshot.Runs = nil
-	s.snapshot.Approvals = nil
-	s.prefs.Language = "en"
-	s.prefs.Theme = "nebula-glass"
-	s.prefs.Appearance = "light"
-	s.prefs.ReduceMotion = false
-	s.prefs.ShowWorkspace = true
-	s.wsExpanded = false
-	s.page = wsPageFiles
-	s.wsOpenTabs = []int{wsPageFiles}
-
-	th, ok := s.current()
-	if !ok {
-		t.Fatalf("missing active thread")
-	}
-	pv := s.panel(th.ID)
-	pv.dir = "."
-	pv.loaded = true
-	pv.files = []workspace.FileNode{{Name: "main.go", Path: "main.go"}}
-
+	s := seedWorkspaceCardExpandDesktop(t, false, "main.go")
 	wsSnap, _ := observeCardExpand(t, "ws-expand")
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("nebula-glass", false, c.Preferences())
-		s.atelierShell(c, p, th, true, false)
-	}, 1280, 760)
+	tt := ui.NewTester(s.atelierShell, 1280, 760)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 
 	tt.Frame()
 	settleTesterFrames(tt, 700*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatalf("expected initial docked workspace settled at 0 FPS")
 	}
 
@@ -287,8 +285,8 @@ func TestCardExpandWorkspaceBidirectionalExpandAndRestore(t *testing.T) {
 		t.Fatalf("expected ws-expand in flight, got expanded=%v snap=%+v", s.wsExpanded, *wsSnap)
 	}
 	settleTesterFrames(tt, 700*time.Millisecond)
-	if wsSnap.InFlight || tt.FramePending() {
-		t.Fatalf("expected expanded workspace settled at 0 FPS, snap=%+v pending=%v", *wsSnap, tt.FramePending())
+	if wsSnap.InFlight || tt.FrameRequested() {
+		t.Fatalf("expected expanded workspace settled at 0 FPS, snap=%+v pending=%v", *wsSnap, tt.FrameRequested())
 	}
 
 	// Click Restore split -> smooth bidirectional restore back to docked split!
@@ -304,8 +302,8 @@ func TestCardExpandWorkspaceBidirectionalExpandAndRestore(t *testing.T) {
 		t.Fatalf("expected left chat column gated while workspace begins restoring, got k=%.2f bodyAlpha=%.2f", wsSnap.Progress, wsSnap.BodyAlpha)
 	}
 	settleTesterFrames(tt, 700*time.Millisecond)
-	if wsSnap.InFlight || wsSnap.BodyAlpha != 1 || tt.FramePending() {
-		t.Fatalf("expected restored split settled at 0 FPS, snap=%+v pending=%v", *wsSnap, tt.FramePending())
+	if wsSnap.InFlight || wsSnap.BodyAlpha != 1 || tt.FrameRequested() {
+		t.Fatalf("expected restored split settled at 0 FPS, snap=%+v pending=%v", *wsSnap, tt.FrameRequested())
 	}
 
 	// Static exemption: window resize mid-flight snaps immediately.
@@ -317,7 +315,7 @@ func TestCardExpandWorkspaceBidirectionalExpandAndRestore(t *testing.T) {
 	if !wsSnap.InFlight {
 		t.Fatalf("expected ws-expand in flight before resize")
 	}
-	tt.SetSize(1420, 860)
+	tt.Resize(1420, 860)
 	tt.Frame()
 	if wsSnap.InFlight {
 		t.Fatalf("expected static exemption snap on window resize, got %+v", *wsSnap)
@@ -335,28 +333,13 @@ func TestCardExpandReduceMotionOSAndAppPref(t *testing.T) {
 		{name: "app-pref-reduce-motion", osRM: false, appPref: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, th, v, _ := seedSubagentCardExpandDesktop(t, false)
+			s, th := seedSubagentCardExpandDesktop(t, false)
 			s.prefs.ReduceMotion = tc.appPref
 			heroSnap, _ := observeCardExpand(t, "subagent-hero")
 
-			tt := ui.NewTester(func(c *ui.Context) {
-				p := resolvePalette("nebula-glass", false, c.Preferences())
-				now := c.Now()
-				ui.Row(c).Fill().Padding(16).Gap(12).Background(p.Canvas).Children(func() {
-					ui.Column(c).Grow(1).FillHeight().Gap(6).Children(func() {
-						items, _ := s.threadSubagents(th)
-						for _, it := range items {
-							s.subagentCompactRow(c, p, th, it.Entry, it.Info, now, false)
-						}
-					})
-					if s.subagentPanelOpen {
-						ui.Box(c).Width(420).FillHeight().Children(func() {
-							s.subagentPanel(c, p, th, v, false)
-						})
-					}
-				})
-			}, 1100, 660)
-			tt.SetPreferences(ui.Preferences{ReduceMotion: tc.osRM, TextScale: 1})
+			tt := ui.NewTesterWith(func() {
+				cardExpandSubagentView(s, th)
+			}, 1100, 660, ui.TesterOptions{ReduceMotion: tc.osRM, Preferences: ui.Preferences{TextScale: 1}})
 			tt.Frame()
 
 			if err := tt.Click("Explore"); err != nil {
@@ -374,38 +357,31 @@ func TestCardExpandReduceMotionOSAndAppPref(t *testing.T) {
 				t.Fatalf("expected mid-fade StageAlpha in (0,1), got %.2f", heroSnap.StageAlpha)
 			}
 			settleTesterFrames(tt, 400*time.Millisecond)
-			if heroSnap.InFlight || heroSnap.StageAlpha != 1 || tt.FramePending() {
-				t.Fatalf("expected ReduceMotion Hero expand settled at 0 FPS, snap=%+v pending=%v", *heroSnap, tt.FramePending())
+			if heroSnap.InFlight || heroSnap.StageAlpha != 1 || tt.FrameRequested() {
+				t.Fatalf("expected ReduceMotion Hero expand settled at 0 FPS, snap=%+v pending=%v", *heroSnap, tt.FrameRequested())
 			}
 
 			// Verify workspace expand/restore under ReduceMotion also uses 150ms pure fade.
 			wsSnap, _ := observeCardExpand(t, "ws-expand")
-			s.prefs.ShowWorkspace = true
-			s.wsExpanded = false
-			s.page = wsPageFiles
-			s.wsOpenTabs = []int{wsPageFiles}
-			pv := s.panel(th.ID)
-			pv.dir = "."
-			pv.loaded = true
-			pv.files = []workspace.FileNode{{Name: "a.go", Path: "a.go"}}
-
-			ttWS := ui.NewTester(func(c *ui.Context) {
-				p := resolvePalette("nebula-glass", false, c.Preferences())
-				s.atelierShell(c, p, th, true, false)
-			}, 1280, 760)
-			ttWS.SetPreferences(ui.Preferences{ReduceMotion: tc.osRM, TextScale: 1})
+			ws := seedWorkspaceCardExpandDesktop(t, tc.appPref, "a.go")
+			ttWS := ui.NewTesterWith(func() {
+				ws.rxInit().bindViewContext(ui.Current())
+				ws.atelierShell()
+			}, 1280, 760, ui.TesterOptions{
+				ReduceMotion: tc.osRM, Preferences: ui.Preferences{TextScale: 1},
+			})
 			ttWS.Frame()
 			settleTesterFrames(ttWS, 400*time.Millisecond)
 
 			if err := ttWS.Click("Expand panel"); err != nil {
-				t.Fatalf("failed to click Expand panel (%s): %v", fmt.Sprint(tc.name), err)
+				t.Fatalf("failed to click Expand panel (%s): %v", tc.name, err)
 			}
 			ttWS.Frame()
 			if !wsSnap.InFlight || !wsSnap.ReduceMotion || wsSnap.Duration != reduceMotionFadeDur {
 				t.Fatalf("expected 150ms ReduceMotion fade on ws-expand, got %+v", *wsSnap)
 			}
 			settleTesterFrames(ttWS, 400*time.Millisecond)
-			if wsSnap.InFlight || ttWS.FramePending() {
+			if wsSnap.InFlight || ttWS.FrameRequested() {
 				t.Fatalf("expected ReduceMotion ws-expand settled at 0 FPS")
 			}
 		})

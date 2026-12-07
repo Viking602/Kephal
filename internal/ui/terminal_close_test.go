@@ -18,6 +18,8 @@ func TestSessionTerminalCloseButtons(t *testing.T) {
 		t.Run(label, func(t *testing.T) {
 			s := demoDesktop()
 			s.prefs.Language = "en"
+			s.prefs.Appearance = "light"
+			s.prefs.ReduceMotion = true
 			s.prefs.ShowChecks = false
 			s.prefs.ShowWorkspace = true
 			s.page = wsPageTerminal
@@ -30,15 +32,16 @@ func TestSessionTerminalCloseButtons(t *testing.T) {
 			defer cancelView()
 			pv := s.panel(thread.ID)
 			pv.terminal = &nativeTerminalView{ctx: viewCtx, cancel: cancelView}
-			tt := ui.NewTester(func(c *ui.Context) {
-				p := resolvePalette("spring-missive", false, c.Preferences())
-				if s.prefs.ShowWorkspace {
-					s.workspace(c, p, thread, false)
-				}
+			tt, post := newTesterWithPost(func() {
+				ui.Show(s.rxInit().showWorkspace.Get, func() {
+					s.workspace(func() bool { return false })
+				})
 			}, 680, 420)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-			s.toggleWorkspacePanel()
-			s.toggleWorkspacePanel()
+			post(s.toggleWorkspacePanel)
+			tt.Frame()
+			post(s.toggleWorkspacePanel)
+			tt.Frame()
 			if pv.terminal == nil || viewCtx.Err() != nil {
 				t.Fatal("toggling workspace visibility closed the terminal")
 			}
@@ -101,6 +104,7 @@ func TestSessionTerminalCloseDuringAttachThenReopen(t *testing.T) {
 
 	s := demoDesktop()
 	s.ctx, s.client = ctx, ipc.Client{DataDir: dir}
+	s.framePalette = resolvePalette(s.prefs.Theme, true, ui.Preferences{})
 	id := s.selected
 	pv := s.panel(id)
 	pv.terminalBusy, pv.terminalAttachment = true, "opening-shell"

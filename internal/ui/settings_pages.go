@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -18,104 +19,177 @@ import (
 )
 
 // Tab 2: Shortcuts (flat hairline table directly on canvas)
-func (s *desktop) settingsShortcutsPage(c *ui.Context, p palette) {
-	s.settingsPageHeader(c, p, s.tr("Shortcuts"),
-		s.tr("Keyboard shortcuts for fast navigation across sessions, panels, and commands."), nil)
+func (s *desktop) settingsShortcutsPage() {
+	s.settingsPageHeaderReactive(
+		s.trSig("Shortcuts"),
+		s.trSig("Keyboard shortcuts for fast navigation across sessions, panels, and commands."),
+		nil,
+	)
 
 	type hkItem struct {
-		label string
-		desc  string
+		label func() string
+		desc  func() string
 		keys  string
 	}
 	navKeys := []hkItem{
-		{s.tr("Command palette"), s.tr("Jump to any session or run quick commands"), "mod+k"},
-		{s.tr("New session"), s.tr("Create a new session in the current project"), "mod+n"},
-		{s.tr("Toggle sidebar"), s.tr("Show or hide the left session list"), "mod+b"},
-		{s.tr("Settings"), s.tr("Open or close this settings page"), "mod+comma"},
+		{s.trSig("Command palette"), s.trSig("Jump to any session or run quick commands"), "mod+k"},
+		{s.trSig("New session"), s.trSig("Create a new session in the current project"), "mod+n"},
+		{s.trSig("Toggle sidebar"), s.trSig("Show or hide the left session list"), "mod+b"},
+		{s.trSig("Settings"), s.trSig("Open or close this settings page"), "mod+comma"},
 	}
 	workKeys := []hkItem{
-		{s.tr("Send"), s.tr("Send or queue the current message in composer"), "mod+enter"},
-		{s.tr("Model picker"), s.tr("Open or close the agent and model picker"), "mod+m"},
-		{s.tr("Toggle workspace panel"), s.tr("Show or hide Files, Changes, and Handoffs"), "mod+backslash"},
-		{s.tr("Toggle Git log"), s.tr("Open or collapse the Git branch commit log"), "mod+j"},
-		{s.tr("Archive session"), s.tr("Archive or unarchive the active session"), "mod+e"},
+		{s.trSig("Send"), s.trSig("Send or queue the current message in composer"), "mod+enter"},
+		{s.trSig("Model picker"), s.trSig("Open or close the agent and model picker"), "mod+m"},
+		{s.trSig("Toggle workspace panel"), s.trSig("Show or hide Files, Changes, and Handoffs"), "mod+backslash"},
+		{s.trSig("Toggle Git log"), s.trSig("Open or collapse the Git branch commit log"), "mod+j"},
+		{s.trSig("Archive session"), s.trSig("Archive or unarchive the active session"), "mod+e"},
 	}
 
-	renderGroup := func(title string, items []hkItem) {
-		s.settingsFlatGroup(c, p, title, func() {
+	renderGroup := func(title func() string, items []hkItem) {
+		s.settingsFlatGroupReactive(title, func() {
 			for i, item := range items {
 				hk := item
-				s.settingsFlatRow(c, p, hk.label, hk.desc, i < len(items)-1, func() {
-					display.Hotkey(c, hk.keys, display.HotkeyProps{Size: ltheme.Middle})
+				hasDivider := i < len(items)-1
+				s.settingsFlatRowReactive(hk.label, hk.desc, func() bool { return hasDivider }, func() {
+					display.Hotkey(hk.keys, display.HotkeyProps{Size: ltheme.Middle})
 				})
 			}
 		})
 	}
-	renderGroup(s.tr("Navigation"), navKeys)
-	renderGroup(s.tr("Conversation & Workspace"), workKeys)
+	renderGroup(s.trSig("Navigation"), navKeys)
+	renderGroup(s.trSig("Conversation & Workspace"), workKeys)
 }
 
 // Tab 3: Data & Storage (flat hairline rows + quiet destructive action row)
-func (s *desktop) settingsStoragePage(c *ui.Context, p palette) {
-	s.settingsPageHeader(c, p, s.tr("Data & Storage"),
-		s.tr("Inspect storage paths, detected CLIs, and manage the background worker process."), nil)
+func (s *desktop) settingsStoragePage() {
+	rx := s.rxInit()
+	s.settingsPageHeaderReactive(
+		s.trSig("Data & Storage"),
+		s.trSig("Inspect storage paths, detected CLIs, and manage the background worker process."),
+		nil,
+	)
 
-	dataDir := s.settingsDataDir
-	if dataDir == "" {
-		dataDir = s.client.DataDir
-	}
-	settingsPath := ""
-	if dataDir != "" {
-		settingsPath = filepath.Join(dataDir, "settings.json")
-	}
-
-	s.settingsFlatGroup(c, p, s.tr("Storage & Environment"), func() {
-		readyCount := len(s.availableRuntimes())
-		totalCount := len(domain.RegisteredRuntimes())
-		s.settingsFlatRow(c, p, s.tr("Detected agents"), s.tr("CLI availability and version detection for this machine."), true, func() {
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Text(c, fmt.Sprintf("%d / %d %s", readyCount, totalCount, s.tr("ready"))).
-					Font(p.CodeFont).FontFeatures("tnum").FontSize(12.5).TextColor(p.TextMuted).SingleLine()
-				manageBtn := ui.ButtonBase(c.Key("storage-manage-agents")).Label(s.tr("Manage")).
-					Height(28).Padding(0, 8, 0, 10).Gap(4).Radius(8).AlignItems(ui.Center).
-					Background(settingsGlassControlBg(p, false)).Border(1, settingsGlassCardBorder(p)).Cursor(ui.CursorPointer).Transition(p.Transition)
-				if manageBtn.Hovered() {
-					manageBtn.Background(settingsGlassControlBg(p, true)).BorderColor(p.BorderStrong)
-				}
-				manageBtn.Children(func() {
-					ui.Text(c, s.tr("Manage")).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine()
-					ui.Icon(c, kubai.ChevronRight()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
-				}).OnClick(func() { s.openSettings(1, s.settingsRuntime) })
-			})
-		})
-
-		s.settingsFlatRow(c, p, s.tr("Data directory"), s.tr("Stores SQLite state, isolated Git worktrees, logs, and settings."), settingsPath != "", func() {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, dataDir).Font(p.CodeFont).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(280).Selectable()
-				if dataDir != "" {
-					action.CopyButton(c.Key("copy-data-dir"), dataDir, action.CopyButtonProps{Size: ltheme.Small})
-				}
-			})
-		})
-
-		if settingsPath != "" {
-			s.settingsFlatRow(c, p, s.tr("Runtime settings file"), s.tr("Persisted JSON file for CLI executables, permissions, and extra args."), false, func() {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, settingsPath).Font(p.CodeFont).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(280).Selectable()
-					action.CopyButton(c.Key("copy-settings-file"), settingsPath, action.CopyButtonProps{Size: ltheme.Small})
-				})
-			})
+	dataDirFn := func() string {
+		_ = rx.settingsRev.Get()
+		if s.settingsDataDir != "" {
+			return s.settingsDataDir
 		}
+		return s.client.DataDir
+	}
+	settingsPathFn := func() string {
+		dir := dataDirFn()
+		if dir == "" {
+			return ""
+		}
+		return filepath.Join(dir, "settings.json")
+	}
+
+	s.settingsFlatGroupReactive(s.trSig("Storage & Environment"), func() {
+		readyLabel := func() string {
+			_ = rx.probesRev.Get()
+			_ = rx.language.Get()
+			return fmt.Sprintf("%d / %d %s", len(s.availableRuntimes()), len(domain.RegisteredRuntimes()), s.tr("ready"))
+		}
+		s.settingsFlatRowReactive(
+			s.trSig("Detected agents"),
+			s.trSig("CLI availability and version detection for this machine."),
+			func() bool { return true },
+			func() {
+				ui.Row().Style(style.Gap(10), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+					ui.Text(readyLabel).Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontFeatures("tnum"), style.FontSize(12.5),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+						style.SingleLine(true),
+					)
+					manageBtn := ui.ButtonBase().Key("storage-manage-agents").Label(s.trSig("Manage")).Style(
+						style.Height(28), style.Padding(0, 8, 0, 10), style.Gap(4), style.Radius(8),
+						style.Align(style.Center), style.BorderWidth(1), style.Cursor(style.CursorPointer),
+						style.Dynamic(func() style.Attr {
+							p := s.pal()
+							return style.Of(
+								style.Background(settingsGlassControlBg(p, false)),
+								style.BorderColor(settingsGlassCardBorder(p)),
+								style.Hover(
+									style.Background(settingsGlassControlBg(p, true)),
+									style.BorderColor(p.BorderStrong),
+								),
+								p.TransitionAttr,
+							)
+						}),
+					)
+					manageBtn.Children(func() {
+						ui.Text(s.trSig("Manage")).Style(
+							style.FontSize(12), style.FontWeight(540),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+							style.SingleLine(true),
+						)
+						ui.Icon(kubai.ChevronRight()).Style(
+							style.FontSize(13),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+							style.NoShrink(true),
+						)
+					}).OnClick(func() { s.openSettings(1, s.settingsRuntime) })
+				})
+			},
+		)
+
+		s.settingsFlatRowReactive(
+			s.trSig("Data directory"),
+			s.trSig("Stores SQLite state, isolated Git worktrees, logs, and settings."),
+			func() bool { return settingsPathFn() != "" },
+			func() {
+				ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+					ui.Text(dataDirFn).Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(12),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+						style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(280),
+					).Selectable()
+					ui.Dynamic(func() {
+						dir := dataDirFn()
+						if dir != "" {
+							action.CopyButton(dir, action.CopyButtonProps{Size: ltheme.Small}).Key("copy-data-dir")
+						}
+					})
+				})
+			},
+		)
+
+		ui.Show(func() bool { return settingsPathFn() != "" }, func() {
+			s.settingsFlatRowReactive(
+				s.trSig("Runtime settings file"),
+				s.trSig("Persisted JSON file for CLI executables, permissions, and extra args."),
+				func() bool { return false },
+				func() {
+					ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+						ui.Text(settingsPathFn).Style(
+							style.Font(func() string { return s.pal().CodeFont }),
+							style.FontSize(12),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+							style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(280),
+						).Selectable()
+						ui.Dynamic(func() {
+							sp := settingsPathFn()
+							if sp != "" {
+								action.CopyButton(sp, action.CopyButtonProps{Size: ltheme.Small}).Key("copy-settings-file")
+							}
+						})
+					})
+				},
+			)
+		})
 	})
 
 	// Quiet destructive action row (Cindy DESIGN.md §473: flat row + danger-outlined button, no red box)
-	s.settingsFlatGroup(c, p, s.tr("Danger zone"), func() {
-		s.settingsFlatRow(c, p, s.tr("Background daemon"),
-			s.tr("Closing the window stops active runs and exits the background worker together."),
-			false,
+	s.settingsFlatGroupReactive(s.trSig("Danger zone"), func() {
+		s.settingsFlatRowReactive(
+			s.trSig("Background daemon"),
+			s.trSig("Closing the window stops active runs and exits the background worker together."),
+			func() bool { return false },
 			func() {
 				doShutdown := func() {
-					s.settings = false
+					s.setSettingsOpen(false)
 					s.ask(s.tr("Stop daemon and quit"), func() {
 						s.flushDraft(s.selected)
 						s.call("shutdown", nil, nil, func(err error) {
@@ -129,429 +203,763 @@ func (s *desktop) settingsStoragePage(c *ui.Context, p palette) {
 						})
 					})
 				}
-				if p.Nebula {
-					nebulaDangerButton(c, p, "shutdown-daemon", s.tr("Stop daemon and quit"), kubai.Power(), 28, false, !s.connected, doShutdown)
-				} else {
-					lobeBtn(c, p, "shutdown-daemon", s.tr("Stop daemon and quit"), btnOpts{
-						Variant:  action.Default,
-						Size:     ltheme.Small,
-						Icon:     kubai.Power(),
-						Danger:   true,
-						Disabled: !s.connected,
+				disFn := func() bool { return !rx.connected.Get() }
+				ui.Show(func() bool { return s.pal().Nebula }, func() {
+					nebulaDangerButton(s.pal, "shutdown-daemon", s.trSig("Stop daemon and quit"), kubai.Power(), 28, false, disFn, doShutdown)
+				}, func() {
+					lobeBtn(s.pal, "shutdown-daemon", s.trSig("Stop daemon and quit"), btnOpts{
+						Variant:    action.Default,
+						Size:       ltheme.Small,
+						Icon:       kubai.Power(),
+						Danger:     true,
+						DisabledFn: disFn,
 					}).OnClick(doShutdown)
-				}
-			})
+				})
+			},
+		)
 	})
 }
 
 // Tab 4: Usage & stats (Kephal Horizontal Quota Deck + 7-Day Reset Schedule + Telemetry Bento)
-func (s *desktop) settingsUsagePage(c *ui.Context, p palette, narrow bool) {
-	s.settingsPageHeader(c, p, s.tr("Usage & stats"),
-		s.tr("Overview of sessions, agent turns, token usage, and project activity on this machine."), func() {
-			settingsGlassButton(c, p, "usage-header-refresh", s.tr("Refresh quota"), kubai.RefreshCw(), true, s.probing || s.providerQuotasLoading, false, func() {
-				s.probeForceQuota()
-				s.loadUsageStats()
-			})
-		})
+func (s *desktop) settingsUsagePage(narrow func() bool) {
+	rx := s.rxInit()
+	s.settingsPageHeaderReactive(
+		s.trSig("Usage & stats"),
+		s.trSig("Overview of sessions, agent turns, token usage, and project activity on this machine."),
+		func() {
+			settingsGlassButton(
+				s.pal,
+				"usage-header-refresh",
+				s.trSig("Refresh quota"),
+				kubai.RefreshCw(),
+				true,
+				func() bool {
+					_ = rx.probesRev.Get()
+					_ = rx.usageRev.Get()
+					return s.probing || s.providerQuotasLoading
+				},
+				false,
+				func() {
+					s.probeForceQuota()
+					s.loadUsageStats()
+				},
+			)
+		},
+	)
 
-	s.settingsQuotaDashboard(c, p, narrow)
-	s.settingsUsageTelemetryDeck(c, p, narrow)
+	s.settingsQuotaDashboard(narrow)
+	s.settingsUsageTelemetryDeck(narrow)
 }
 
 // --- Tab 5: Project Settings (unified frosted glass section cards) ---
 
-func (s *desktop) settingsProjectsPage(c *ui.Context, p palette) {
-	allProjects := s.sortedAllProjects()
-	if len(allProjects) == 0 {
-		s.settingsPageHeader(c, p, s.tr("Project"),
-			s.tr("Add a project from the sidebar to configure it here."), nil)
-		ui.Column(c).FillWidth().Padding(32, 24).Gap(12).Radius(radiusCard).Clip().AlignItems(ui.Center).
-			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
-			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
-			ui.Box(c).Size(40, 40).Radius(10).Center().Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-				ui.Icon(c, kubai.FolderPlus()).FontSize(20).TextColor(p.Accent)
-			})
-			ui.Text(c, s.tr("No projects added yet.")).FontSize(14).FontWeight(600).TextColor(p.Text)
-			ui.Text(c, s.tr("Add a project from the sidebar to configure it here.")).FontSize(12.5).TextColor(p.TextMuted)
-			lobeBtn(c, p, "settings-proj-empty-add", s.tr("Add project"), btnOpts{
-				Variant:  action.Primary,
-				Size:     ltheme.Middle,
-				Icon:     kubai.FolderPlus(),
-				Disabled: !s.connected,
-			}).OnClick(s.pickProject)
-		})
-		return
-	}
+func (s *desktop) settingsProjectsPage() {
+	rx := s.rxInit()
 
-	// Ensure a valid project is selected
-	proj := s.projectFor(s.settingsProjectID)
-	if proj.ID == "" {
-		if cur := s.projectFor(s.project); cur.ID != "" {
-			proj = cur
-		} else {
-			proj = allProjects[0]
+	allProjectsMemo := ui.NewMemoFunc(func() []domain.Project {
+		_ = rx.projects.Get()
+		_ = rx.settingsRev.Get()
+		return s.sortedAllProjects()
+	}, nil)
+
+	resolveActiveProject := func() domain.Project {
+		all := allProjectsMemo.Get()
+		if len(all) == 0 {
+			return domain.Project{}
 		}
-		s.settingsProjectID = proj.ID
-	}
-
-	// Keep inline Name input draft synced when switching projects or after external update
-	if s.settingsProjectNameID != proj.ID {
-		s.settingsProjectNameID = proj.ID
-		s.settingsProjectNameDraft = proj.Name
-		s.settingsProjectNameFocused = false
-		if proj.Icon != nil {
-			s.settingsProjectIconText = proj.Icon.Text
-		} else {
-			s.settingsProjectIconText = ""
+		if id := rx.settingsProjectID.Get(); id != "" {
+			if pr := s.projectFor(id); pr.ID != "" {
+				return pr
+			}
 		}
+		if curID := rx.project.Get(); curID != "" {
+			if cur := s.projectFor(curID); cur.ID != "" {
+				return cur
+			}
+		}
+		return all[0]
 	}
 
-	// 1. Top Scope Sentence Bar: 设置应用于 [AI Kephal ⌄] ... [+ 添加项目]
-	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Padding(0, 2).Children(func() {
-		ui.Text(c, s.tr("Applying settings for")).FontSize(13.5).TextColor(p.TextMuted).SingleLine().Shrink(0)
-		s.settingsProjectScopeSelector(c, p, proj, allProjects)
-		ui.Spacer(c)
-		settingsGlassButton(c, p, "settings-projects-add", s.tr("Add project"), kubai.FolderPlus(), true, false, !s.connected, s.pickProject)
+	type projSyncState struct {
+		id       string
+		name     string
+		iconText string
+	}
+	ui.Watch(func() projSyncState {
+		pr := resolveActiveProject()
+		iconText := ""
+		if pr.Icon != nil {
+			iconText = pr.Icon.Text
+		}
+		return projSyncState{id: pr.ID, name: pr.Name, iconText: iconText}
+	}, func(cur, prev projSyncState) {
+		if cur.id == "" {
+			return
+		}
+		if s.settingsProjectID != cur.id {
+			s.settingsProjectID = cur.id
+		}
+		if rx.settingsProjectID.Peek() != cur.id {
+			rx.settingsProjectID.Set(cur.id)
+		}
+		if s.settingsProjectNameID != cur.id || (cur.name != prev.name && !s.settingsProjectNameFocused) {
+			s.settingsProjectNameID = cur.id
+			s.settingsProjectNameDraft = cur.name
+			if rx.settingsProjectNameDraft.Peek() != cur.name {
+				rx.settingsProjectNameDraft.Set(cur.name)
+			}
+			if cur.id != prev.id {
+				s.settingsProjectNameFocused = false
+			}
+		}
+		if cur.id != prev.id || cur.iconText != prev.iconText {
+			s.settingsProjectIconText = cur.iconText
+			if rx.settingsProjectIconText.Peek() != cur.iconText {
+				rx.settingsProjectIconText.Set(cur.iconText)
+			}
+		}
 	})
 
-	// 2. Project detail sections with smooth reveal when switching selected project
-	projOrder := 0
-	for i, pr := range allProjects {
-		if pr.ID == proj.ID {
-			projOrder = i
-			break
-		}
-	}
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	projProg, projDir, _ := s.settingsSubAnim.eval(c, "proj:"+proj.ID, projOrder, settingsSubRevealDur, reduceMotion, s.themeWave.active)
-	projBody := ui.Column(c.Key("settings-proj-body-" + proj.ID)).FillWidth().Gap(16)
-	if projProg < 0.999 {
-		projBody.Translate(0, (1-projProg)*10*projDir).Opacity(0.18 + 0.82*projProg)
-	}
-	projBody.Children(func() {
-		// 2. Harmonized Frosted Info Callout Strip
-		ui.Row(c).FillWidth().Padding(11, 14).Gap(9).Radius(12).Clip().AlignItems(ui.Center).
-			Material(translucentGlassMaterial(p, settingsSurfaceBase(p), 0.42, 0.36)).
-			Border(1, p.Accent.Alpha(0.24)).Children(func() {
-			ui.Icon(c, kubai.Info()).FontSize(14.5).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, s.tr("Manage this project's name, icon, pin/archive status, default model, and workspace mode here.")).
-				FontSize(12.5).LineHeight(1.4).TextColor(p.TextMuted).Grow(1).MinWidth(0)
+	ui.Watch(rx.settingsProjectNameDraft.Get, func(v, _ string) {
+		s.settingsProjectNameDraft = v
+	})
+	ui.Watch(rx.settingsProjectWorkspaceMenu.Get, func(v, _ bool) {
+		s.settingsProjectWorkspaceMenu = v
+	})
+
+	ui.Show(func() bool { return len(allProjectsMemo.Get()) == 0 }, func() {
+		s.settingsPageHeaderReactive(
+			s.trSig("Project"),
+			s.trSig("Add a project from the sidebar to configure it here."),
+			nil,
+		)
+		ui.Column().Style(
+			style.Width(style.Fill), style.Padding(32, 24), style.Gap(12), style.Radius(radiusCard),
+			style.Overflow(style.Clip), style.Align(style.Center), style.BorderWidth(1),
+			style.BorderColor(s.palColor(settingsGlassCardBorder)),
+			style.Shadow(func() style.BoxShadow {
+				return style.BoxShadow{X: 0, Y: 2, Blur: 10, Spread: 0, Color: settingsGlassCardShadow(s.pal())}
+			}),
+		).MaterialFunc(func() ui.Material {
+			return settingsGlassCardMaterial(s.pal())
+		}).Children(func() {
+			ui.Box().Style(
+				style.Width(40), style.Height(40), style.Radius(10),
+				style.Align(style.Center), style.Justify(style.Center),
+				style.Background(s.palColor(func(p palette) style.Color { return p.AccentSurface })),
+				style.BorderWidth(1),
+				style.BorderColor(s.palColor(func(p palette) style.Color { return p.Accent.Alpha(0.24) })),
+			).Children(func() {
+				ui.Icon(kubai.FolderPlus()).Style(
+					style.FontSize(20),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+				)
+			})
+			ui.Text(s.trSig("No projects added yet.")).Style(
+				style.FontSize(14), style.FontWeight(600),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+			)
+			ui.Text(s.trSig("Add a project from the sidebar to configure it here.")).Style(
+				style.FontSize(12.5),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+			)
+			lobeBtn(s.pal, "settings-proj-empty-add", s.trSig("Add project"), btnOpts{
+				Variant:    action.Primary,
+				Size:       ltheme.Middle,
+				Icon:       kubai.FolderPlus(),
+				DisabledFn: func() bool { return !rx.connected.Get() },
+			}).OnClick(s.pickProject)
+		})
+	}, func() {
+		// 1. Top Scope Sentence Bar: Applying settings for [Project ⌄] ... [+ Add project]
+		ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center), style.Padding(0, 2)).Children(func() {
+			ui.Text(s.trSig("Applying settings for")).Style(
+				style.FontSize(13.5),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+				style.SingleLine(true), style.NoShrink(true),
+			)
+			s.settingsProjectScopeSelector(resolveActiveProject, allProjectsMemo.Get)
+			ui.Spacer()
+			settingsGlassButton(
+				s.pal,
+				"settings-projects-add",
+				s.trSig("Add project"),
+				kubai.FolderPlus(),
+				true,
+				false,
+				func() bool { return !rx.connected.Get() },
+				s.pickProject,
+			)
 		})
 
-		// 3. Section 1: Project Overview (Name, Project Icon, Pin, Archive)
-		commitName := func() {
-			next := strings.TrimSpace(s.settingsProjectNameDraft)
-			if next == "" {
-				s.settingsProjectNameDraft = proj.Name
-				return
-			}
-			if next == proj.Name {
-				return
-			}
-			s.updateProject(app.ProjectUpdateParams{
-				ProjectID: proj.ID,
-				Name:      &next,
-			})
-		}
-		baseFolderName := lastPathSegment(proj.Path)
-		canResetName := baseFolderName != "" && proj.Name != baseFolderName
-
-		s.settingsBoxGroup(c, p, "", func() {
-			// Row: Name
-			var nameReset func()
-			if canResetName {
-				nameReset = func() {
-					s.settingsResetIconButton(c, p, "proj-name-reset-"+proj.ID, s.tr("Reset name"), func() {
-						n := baseFolderName
-						s.settingsProjectNameDraft = n
-						s.updateProject(app.ProjectUpdateParams{ProjectID: proj.ID, Name: &n})
-					})
+		// 2. Project detail sections with smooth reveal when switching selected project
+		projOrderFn := func() int {
+			curID := resolveActiveProject().ID
+			for i, pr := range allProjectsMemo.Get() {
+				if pr.ID == curID {
+					return i
 				}
 			}
-			s.settingsBoxRow(c, p, s.tr("Name"),
-				s.tr("The name for this project in the sidebar and session lists."),
-				true, nameReset, func() {
-					box := ui.Row(c).Width(240).Height(32).Padding(0, 10).AlignItems(ui.Center)
-					styleGlassField(box, p, false)
-					box.Children(func() {
-						in := glassTextInput(c.Key("proj-name-input-"+proj.ID), p, &s.settingsProjectNameDraft).
-							Label(s.tr("Project name")).Grow(1).MinWidth(0).FontSize(13).TextColor(p.Text).FocusRing(false)
-						in.OnSubmit(commitName)
-						focused := in.Focused()
-						if s.settingsProjectNameFocused && !focused {
-							commitName()
-						}
-						s.settingsProjectNameFocused = focused
-					})
-				})
-
-			// Row: Project Icon
-			iconDesc := s.tr("Automatic")
-			if proj.Icon != nil && !proj.Icon.IsZero() {
-				if proj.Icon.Kind == "lucide" && proj.Icon.Name != "" {
-					iconDesc = proj.Icon.Name
-					if proj.Icon.Color != "" {
-						iconDesc += " · " + proj.Icon.Color
-					}
-				} else {
-					lbl := strings.TrimSpace(proj.Icon.Text)
-					if lbl == "" {
-						lbl = monogramLetters(proj.Name)
-					}
-					iconDesc = strings.ToUpper(lbl)
-					if proj.Icon.Color != "" {
-						iconDesc += " · " + proj.Icon.Color
-					}
-				}
-			}
-			var iconReset func()
-			if proj.Icon != nil && !proj.Icon.IsZero() {
-				iconReset = func() {
-					s.settingsResetIconButton(c, p, "proj-icon-reset-"+proj.ID, s.tr("Reset icon"), func() {
-						s.settingsProjectIconText = ""
-						s.updateProject(app.ProjectUpdateParams{ProjectID: proj.ID, ResetIcon: true})
-					})
-				}
-			}
-			s.settingsBoxRow(c, p, s.tr("Project icon"), iconDesc, true, iconReset, func() {
-				s.settingsProjectIconControl(c, p, proj)
-			})
-
-			// Row: Pin
-			s.settingsBoxRow(c, p, s.tr("Pin"),
-				s.tr("Pinned projects come first in project pickers."),
-				true, nil, func() {
-					nebulaToggleSwitch(c, p, "proj-pin-switch-"+proj.ID, s.tr("Pin project"), proj.Pinned, false, func(next bool) {
-						s.updateProject(app.ProjectUpdateParams{
-							ProjectID: proj.ID,
-							Pinned:    &next,
-						})
-					})
-				})
-
-			// Row: Archive
-			archiveDesc := s.tr("Hides the project from project pickers. Threads and files are kept.")
-			archiveBtnLabel := s.tr("Archive")
-			archiveAriaLabel := s.tr("Archive") + ": " + proj.Name
-			if proj.Archived {
-				archiveDesc = s.tr("Hidden from project pickers. Threads and files are kept.")
-				archiveBtnLabel = s.tr("Unarchive")
-				archiveAriaLabel = s.tr("Unarchive") + ": " + proj.Name
-			}
-			s.settingsBoxRow(c, p, s.tr("Archive"), archiveDesc, false, nil, func() {
-				settingsGlassButton(c, p, "proj-archive-btn-"+proj.ID, archiveBtnLabel, nil, false, false, false, func() {
-					next := !proj.Archived
-					s.updateProject(app.ProjectUpdateParams{
-						ProjectID: proj.ID,
-						Archived:  &next,
-					})
-				}).Label(archiveAriaLabel)
-			})
-		})
-
-		// 4. Section 2: New sessions (Default Model + Effort/Speed + Workspace mode)
-		effRT := proj.DefaultRuntime
-		if effRT == "" {
-			if s.prefs.LastRuntime != "" && s.probes[s.prefs.LastRuntime].Available {
-				effRT = s.prefs.LastRuntime
-			} else if avail := s.availableRuntimes(); len(avail) > 0 {
-				effRT = avail[0]
-			} else {
-				effRT = "codex"
-			}
-		}
-		rtCfg := s.runtimeSettings.ConfigFor(effRT)
-		hasModelOverride := proj.DefaultRuntime != "" || proj.DefaultModel != "" ||
-			proj.DefaultEffort != domain.EffortDefault || proj.DefaultServiceTier != domain.TierDefault
-		modelDesc := s.tr("Model for new sessions in this project.")
-		if !hasModelOverride {
-			modelDesc += " " + s.tr("Follow global default") + "."
+			return 0
 		}
 
-		s.settingsBoxGroup(c, p, s.tr("New sessions"), func() {
-			var modelReset func()
-			if hasModelOverride {
-				modelReset = func() {
-					s.settingsResetIconButton(c, p, "proj-model-reset-"+proj.ID, s.tr("Reset to global default"), func() {
-						s.updateProject(app.ProjectUpdateParams{
-							ProjectID:          proj.ID,
-							ResetModelDefaults: true,
-						})
-					})
-				}
-			}
-			s.settingsBoxRow(c, p, s.tr("Model"), modelDesc, true, modelReset, func() {
-				// Fused single capsule showing [Logo] Model Effort ⌄, opening full 3-pane picker directly
-				s.composerModelPopover(c, p, composerPickerOpts{
-					Key:            "proj-default-model-" + proj.ID,
-					AllowSwitchRT:  true,
-					RuntimeID:      effRT,
-					Model:          proj.DefaultModel,
-					FallbackModel:  rtCfg.Model,
-					Effort:         proj.DefaultEffort,
-					SpeedTier:      proj.DefaultServiceTier,
-					PermissionMode: rtCfg.Mode,
-					Disabled:       false,
-					QuickOpen:      &s.settingsProjectEffortPopOpen,
-					FullOpen:       &s.settingsProjectModelPopOpen,
-					StartFull:      true,
-					OnSelectModel: func(rt, model string) {
-						r, m := rt, model
-						s.updateProject(app.ProjectUpdateParams{
-							ProjectID:      proj.ID,
-							DefaultRuntime: &r,
-							DefaultModel:   &m,
-						})
-					},
-					OnSelectEffort: func(next domain.EffortLevel) {
-						r, e := effRT, next
-						s.updateProject(app.ProjectUpdateParams{
-							ProjectID:      proj.ID,
-							DefaultRuntime: &r,
-							DefaultEffort:  &e,
-						})
-					},
-					OnSelectSpeed: func(next domain.ServiceTier) {
-						r, sp := effRT, next
-						s.updateProject(app.ProjectUpdateParams{
-							ProjectID:          proj.ID,
-							DefaultRuntime:     &r,
-							DefaultServiceTier: &sp,
-						})
-					},
-				})
+		projBody := ui.Column().Key("settings-proj-body").Style(style.Width(style.Fill), style.Gap(16))
+		s.applyTabContentReveal(
+			projBody,
+			"settings-proj-reveal",
+			func() string { return "proj:" + resolveActiveProject().ID },
+			projOrderFn,
+			settingsSubRevealDur,
+			10,
+			false,
+			s.reduceMotion,
+		)
+		projBody.Children(func() {
+			// Harmonized Frosted Info Callout Strip
+			ui.Row().Style(
+				style.Width(style.Fill), style.Padding(11, 14), style.Gap(9), style.Radius(12),
+				style.Overflow(style.Clip), style.Align(style.Center), style.BorderWidth(1),
+				style.BorderColor(s.palColor(func(p palette) style.Color { return p.Accent.Alpha(0.24) })),
+			).MaterialFunc(func() ui.Material {
+				p := s.pal()
+				return translucentGlassMaterial(p, settingsSurfaceBase(p), 0.42, 0.36)
+			}).Children(func() {
+				ui.Icon(kubai.Info()).Style(
+					style.FontSize(14.5),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+					style.NoShrink(true),
+				)
+				ui.Text(s.trSig("Manage this project's name, icon, pin/archive status, default model, and workspace mode here.")).Style(
+					style.FontSize(12.5), style.LineHeight(1.4),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+					style.Grow(1), style.MinWidth(0),
+				)
 			})
 
-			// Row: Workspace mode
-			s.settingsBoxRow(c, p, s.tr("Workspace"),
-				s.tr("Where new sessions in this project start."),
-				false, nil, func() {
-					if !proj.HasGitBaseline() {
-						ui.Row(c).Height(30).Padding(0, 10).Gap(6).Radius(8).AlignItems(ui.Center).
-							Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-							ui.Icon(c, kubai.Folder()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-							ui.Text(c, s.tr("Plain folder mode")).FontSize(12.5).TextColor(p.TextMuted).SingleLine()
-						})
+			activeIDMemo := ui.NewMemoFunc(func() string { return resolveActiveProject().ID }, nil)
+			ui.Dynamic(func() {
+				projID := activeIDMemo.Get()
+				if projID == "" {
+					return
+				}
+				projFn := func() domain.Project {
+					_ = rx.projects.Get()
+					_ = rx.settingsRev.Get()
+					return s.projectFor(projID)
+				}
+				commitName := func() {
+					pr := ui.Untrack(projFn)
+					next := strings.TrimSpace(rx.settingsProjectNameDraft.Peek())
+					if next == "" {
+						s.settingsProjectNameDraft = pr.Name
+						rx.settingsProjectNameDraft.Set(pr.Name)
 						return
 					}
+					if next == pr.Name {
+						return
+					}
+					s.updateProject(app.ProjectUpdateParams{
+						ProjectID: pr.ID,
+						Name:      &next,
+					})
+				}
 
-					effWS := proj.EffectiveWorkspaceMode()
-					wsLabel := s.tr("Current checkout")
-					if effWS == domain.WorkspaceWorktree {
-						wsLabel = s.tr("Isolated worktree")
-					}
-					wsItems := []overlay.MenuItem{
-						{
-							Key:   string(domain.WorkspaceLocal),
-							Label: s.tr("Current checkout"),
-							Icon: func() *ui.SVG {
-								if effWS == domain.WorkspaceLocal {
-									return kubai.Check()
-								}
-								return nil
-							}(),
-						},
-						{
-							Key:   string(domain.WorkspaceWorktree),
-							Label: s.tr("Isolated worktree"),
-							Icon: func() *ui.SVG {
-								if effWS == domain.WorkspaceWorktree {
-									return kubai.Check()
-								}
-								return nil
-							}(),
-						},
-					}
-					chosenWS := liquidDropdownMenu(c, "proj-ws-mode-"+proj.ID, &s.settingsProjectWorkspaceMenu, func() []overlay.MenuItem { return wsItems }, p, s.themeWave.active, func(trigger ui.Element) {
-						hovered := trigger.Hovered() || s.settingsProjectWorkspaceMenu
-						trigger.Label(s.tr("Workspace")+": "+wsLabel).
-							Height(30).Padding(0, 10).Gap(8).Radius(8).AlignItems(ui.Center).
-							Background(settingsGlassControlBg(p, hovered)).Border(1, settingsGlassCardBorder(p)).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if hovered {
-							trigger.BorderColor(p.BorderStrong)
+				ui.Column().Key("settings-proj-sections-"+projID).Style(style.Width(style.Fill), style.Gap(16)).Children(func() {
+					// Section 1: Project Overview (Name, Project Icon, Pin, Archive)
+					s.settingsFlatGroupReactive(nil, func() {
+						// Row: Name
+						canResetName := func() bool {
+							pr := projFn()
+							base := lastPathSegment(pr.Path)
+							return base != "" && pr.Name != base
 						}
-						trigger.Children(func() {
-							ui.Text(c, wsLabel).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine()
-							ui.Icon(c, kubai.ChevronDown()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+						s.settingsBoxRowReactive(
+							s.trSig("Name"),
+							s.trSig("The name for this project in the sidebar and session lists."),
+							func() bool { return true },
+							func() {
+								ui.Show(canResetName, func() {
+									s.settingsResetIconButtonReactive("proj-name-reset-"+projID, s.trSig("Reset name"), func() {
+										pr := ui.Untrack(projFn)
+										n := lastPathSegment(pr.Path)
+										if n == "" {
+											return
+										}
+										s.settingsProjectNameDraft = n
+										rx.settingsProjectNameDraft.Set(n)
+										s.updateProject(app.ProjectUpdateParams{ProjectID: pr.ID, Name: &n})
+									})
+								})
+							},
+							func() {
+								box := ui.Row().Style(style.Width(240), style.Height(32), style.Padding(0, 10), style.Align(style.Center))
+								styleGlassField(box, s.pal, nil)
+								box.Children(func() {
+									in := glassTextInput(s.pal, rx.settingsProjectNameDraft)
+									in.OnSubmit(commitName).
+										Key("proj-name-input-"+projID).
+										Label(s.trSig("Project name")).
+										FocusRing(false).
+										Style(
+											style.Grow(1), style.MinWidth(0), style.FontSize(13),
+											style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+										).
+										OnFocus(func(focused bool) {
+											wasFocused := s.settingsProjectNameFocused
+											s.settingsProjectNameFocused = focused
+											if wasFocused && !focused {
+												commitName()
+											}
+										})
+								})
+							},
+						)
+
+						// Row: Project Icon
+						iconDescFn := func() string {
+							_ = rx.language.Get()
+							pr := projFn()
+							if pr.Icon == nil || pr.Icon.IsZero() {
+								return s.tr("Automatic")
+							}
+							if pr.Icon.Kind == "lucide" && pr.Icon.Name != "" {
+								desc := pr.Icon.Name
+								if pr.Icon.Color != "" {
+									desc += " · " + pr.Icon.Color
+								}
+								return desc
+							}
+							lbl := strings.TrimSpace(pr.Icon.Text)
+							if lbl == "" {
+								lbl = monogramLetters(pr.Name)
+							}
+							desc := strings.ToUpper(lbl)
+							if pr.Icon.Color != "" {
+								desc += " · " + pr.Icon.Color
+							}
+							return desc
+						}
+						s.settingsBoxRowReactive(
+							s.trSig("Project icon"),
+							iconDescFn,
+							func() bool { return true },
+							func() {
+								ui.Show(func() bool {
+									pr := projFn()
+									return pr.Icon != nil && !pr.Icon.IsZero()
+								}, func() {
+									s.settingsResetIconButtonReactive("proj-icon-reset-"+projID, s.trSig("Reset icon"), func() {
+										s.settingsProjectIconText = ""
+										rx.settingsProjectIconText.Set("")
+										s.updateProject(app.ProjectUpdateParams{ProjectID: projID, ResetIcon: true})
+									})
+								})
+							},
+							func() {
+								s.settingsProjectIconControl(projID, projFn)
+							},
+						)
+
+						// Row: Pin
+						s.settingsBoxRowReactive(
+							s.trSig("Pin"),
+							s.trSig("Pinned projects come first in project pickers."),
+							func() bool { return true },
+							nil,
+							func() {
+								nebulaToggleSwitch(
+									s.pal,
+									"proj-pin-switch-"+projID,
+									s.trSig("Pin project"),
+									func() bool { return projFn().Pinned },
+									false,
+									func(next bool) {
+										s.updateProject(app.ProjectUpdateParams{
+											ProjectID: projID,
+											Pinned:    &next,
+										})
+									},
+								)
+							},
+						)
+
+						// Row: Archive
+						archiveDescFn := func() string {
+							_ = rx.language.Get()
+							if projFn().Archived {
+								return s.tr("Hidden from project pickers. Threads and files are kept.")
+							}
+							return s.tr("Hides the project from project pickers. Threads and files are kept.")
+						}
+						archiveBtnLabelFn := func() string {
+							_ = rx.language.Get()
+							if projFn().Archived {
+								return s.tr("Unarchive")
+							}
+							return s.tr("Archive")
+						}
+						archiveAriaLabelFn := func() string {
+							pr := projFn()
+							return archiveBtnLabelFn() + ": " + pr.Name
+						}
+						s.settingsBoxRowReactive(
+							s.trSig("Archive"),
+							archiveDescFn,
+							func() bool { return false },
+							nil,
+							func() {
+								settingsGlassButton(s.pal, "proj-archive-btn-"+projID, archiveBtnLabelFn, nil, false, false, false, func() {
+									next := !ui.Untrack(projFn).Archived
+									s.updateProject(app.ProjectUpdateParams{
+										ProjectID: projID,
+										Archived:  &next,
+									})
+								}).Label(archiveAriaLabelFn)
+							},
+						)
+					})
+
+					// Section 2: New sessions (Default Model + Effort/Speed + Workspace mode)
+					effRTFn := func() string {
+						_ = rx.probesRev.Get()
+						_ = rx.prefsRev.Get()
+						pr := projFn()
+						if pr.DefaultRuntime != "" {
+							return pr.DefaultRuntime
+						}
+						if s.prefs.LastRuntime != "" && s.probes[s.prefs.LastRuntime].Available {
+							return s.prefs.LastRuntime
+						}
+						if avail := s.availableRuntimes(); len(avail) > 0 {
+							return avail[0]
+						}
+						return "codex"
+					}
+					hasModelOverrideFn := func() bool {
+						pr := projFn()
+						return pr.DefaultRuntime != "" || pr.DefaultModel != "" ||
+							pr.DefaultEffort != domain.EffortDefault || pr.DefaultServiceTier != domain.TierDefault
+					}
+					modelDescFn := func() string {
+						_ = rx.language.Get()
+						desc := s.tr("Model for new sessions in this project.")
+						if !hasModelOverrideFn() {
+							desc += " " + s.tr("Follow global default") + "."
+						}
+						return desc
+					}
+
+					s.settingsFlatGroupReactive(s.trSig("New sessions"), func() {
+						s.settingsBoxRowReactive(
+							s.trSig("Model"),
+							modelDescFn,
+							func() bool { return true },
+							func() {
+								ui.Show(hasModelOverrideFn, func() {
+									s.settingsResetIconButtonReactive("proj-model-reset-"+projID, s.trSig("Reset to global default"), func() {
+										s.updateProject(app.ProjectUpdateParams{
+											ProjectID:          projID,
+											ResetModelDefaults: true,
+										})
+									})
+								})
+							},
+							func() {
+								// Fused single capsule showing [Logo] Model Effort ⌄, opening full 3-pane picker directly
+								ui.Dynamic(func() {
+									pr := projFn()
+									effRT := effRTFn()
+									rtCfg := s.runtimeSettings.ConfigFor(effRT)
+									s.composerModelPopover(s.palPeek(), composerPickerOpts{
+										Key:            "proj-default-model-" + projID,
+										AllowSwitchRT:  true,
+										RuntimeID:      effRT,
+										Model:          pr.DefaultModel,
+										FallbackModel:  rtCfg.Model,
+										Effort:         pr.DefaultEffort,
+										SpeedTier:      pr.DefaultServiceTier,
+										PermissionMode: rtCfg.Mode,
+										Disabled:       false,
+										QuickOpen:      &s.settingsProjectEffortPopOpen,
+										FullOpen:       &s.settingsProjectModelPopOpen,
+										StartFull:      true,
+										OnSelectModel: func(rt, model string) {
+											r, m := rt, model
+											s.updateProject(app.ProjectUpdateParams{
+												ProjectID:      projID,
+												DefaultRuntime: &r,
+												DefaultModel:   &m,
+											})
+										},
+										OnSelectEffort: func(next domain.EffortLevel) {
+											r, e := effRT, next
+											s.updateProject(app.ProjectUpdateParams{
+												ProjectID:      projID,
+												DefaultRuntime: &r,
+												DefaultEffort:  &e,
+											})
+										},
+										OnSelectSpeed: func(next domain.ServiceTier) {
+											r, sp := effRT, next
+											s.updateProject(app.ProjectUpdateParams{
+												ProjectID:          projID,
+												DefaultRuntime:     &r,
+												DefaultServiceTier: &sp,
+											})
+										},
+									})
+								})
+							},
+						)
+
+						// Row: Workspace mode
+						s.settingsBoxRowReactive(
+							s.trSig("Workspace"),
+							s.trSig("Where new sessions in this project start."),
+							func() bool { return false },
+							nil,
+							func() {
+								ui.Show(func() bool { return !projFn().HasGitBaseline() }, func() {
+									ui.Row().Style(
+										style.Height(30), style.Padding(0, 10), style.Gap(6), style.Radius(8),
+										style.Align(style.Center),
+										style.Background(s.palColor(func(p palette) style.Color { return p.Surface })),
+										style.BorderWidth(1),
+										style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+									).Children(func() {
+										ui.Icon(kubai.Folder()).Style(
+											style.FontSize(13),
+											style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+											style.NoShrink(true),
+										)
+										ui.Text(s.trSig("Plain folder mode")).Style(
+											style.FontSize(12.5),
+											style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+											style.SingleLine(true),
+										)
+									})
+								}, func() {
+									effWSFn := func() domain.WorkspaceMode { return projFn().EffectiveWorkspaceMode() }
+									wsLabelFn := func() string {
+										_ = rx.language.Get()
+										if effWSFn() == domain.WorkspaceWorktree {
+											return s.tr("Isolated worktree")
+										}
+										return s.tr("Current checkout")
+									}
+									wsItemsFn := func() []overlay.MenuItem {
+										_ = rx.language.Get()
+										effWS := effWSFn()
+										return []overlay.MenuItem{
+											{
+												Key:   string(domain.WorkspaceLocal),
+												Label: s.tr("Current checkout"),
+												Icon: func() *ui.SVG {
+													if effWS == domain.WorkspaceLocal {
+														return kubai.Check()
+													}
+													return nil
+												}(),
+											},
+											{
+												Key:   string(domain.WorkspaceWorktree),
+												Label: s.tr("Isolated worktree"),
+												Icon: func() *ui.SVG {
+													if effWS == domain.WorkspaceWorktree {
+														return kubai.Check()
+													}
+													return nil
+												}(),
+											},
+										}
+									}
+									liquidDropdownMenu(
+										"proj-ws-mode-"+projID,
+										rx.settingsProjectWorkspaceMenu,
+										wsItemsFn,
+										s.pal,
+										s.themeWaveActive,
+										func(trigger ui.Element) {
+											trigger.Label(func() string { return s.tr("Workspace") + ": " + wsLabelFn() }).Style(
+												style.Height(30), style.Padding(0, 10), style.Gap(8), style.Radius(8),
+												style.Align(style.Center), style.BorderWidth(1), style.Cursor(style.CursorPointer),
+												style.Dynamic(func() style.Attr {
+													p := s.pal()
+													if rx.settingsProjectWorkspaceMenu.Get() {
+														return style.Of(
+															style.Background(settingsGlassControlBg(p, true)),
+															style.BorderColor(p.BorderStrong),
+															p.TransitionAttr,
+														)
+													}
+													return style.Of(
+														style.Background(settingsGlassControlBg(p, false)),
+														style.BorderColor(settingsGlassCardBorder(p)),
+														style.Hover(
+															style.Background(settingsGlassControlBg(p, true)),
+															style.BorderColor(p.BorderStrong),
+														),
+														p.TransitionAttr,
+													)
+												}),
+											).Children(func() {
+												ui.Text(wsLabelFn).Style(
+													style.FontSize(12.5), style.FontWeight(500),
+													style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+													style.SingleLine(true),
+												)
+												ui.Icon(kubai.ChevronDown()).Style(
+													style.FontSize(13),
+													style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+													style.NoShrink(true),
+												)
+											})
+										},
+										func(chosenWS string) {
+											nextWS := domain.WorkspaceMode(chosenWS)
+											if nextWS != ui.Untrack(effWSFn) {
+												s.updateProject(app.ProjectUpdateParams{
+													ProjectID:     projID,
+													WorkspaceMode: &nextWS,
+												})
+											}
+										},
+									)
+								})
+							},
+						)
+					})
+
+					// Section 3: Project Extension Overrides (Skills / MCP / Plugins / Hooks)
+					ui.Dynamic(func() {
+						_ = rx.extRev.Get()
+						s.settingsProjectExtensionsSection(s.palPeek(), projFn())
+					})
+
+					// Section 4: Checkouts (Local folder & Git repository status)
+					s.settingsFlatGroupReactive(s.trSig("Checkouts"), func() {
+						ui.Row().Style(
+							style.Width(style.Fill), style.Padding(11, 18),
+							style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+							style.BorderWidth(0, 0, 1, 0),
+						).Children(func() {
+							ui.Text(s.trSig("Local checkout directory and Git status. Removing a project never touches files on disk.")).Style(
+								style.FontSize(12), style.LineHeight(1.45),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+							)
+						})
+						ui.Row().Style(style.Width(style.Fill), style.Padding(14, 18), style.Gap(14), style.Align(style.Center)).Children(func() {
+							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
+								ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+									ui.Text(func() string {
+										_ = rx.hostName.Get()
+										return s.displayHostName()
+									}).Style(
+										style.FontSize(13.5), style.FontWeight(580),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+										style.SingleLine(true),
+									)
+									ui.Show(func() bool {
+										pr := projFn()
+										return pr.HasGitBaseline() && pr.Branch != ""
+									}, func() {
+										ui.Row().Style(
+											style.Height(20), style.Padding(0, 7), style.Gap(4), style.Radius(999),
+											style.Align(style.Center), style.NoShrink(true),
+											style.Background(s.palColor(func(p palette) style.Color { return settingsGlassTint(p, 0.54, 0.42) })),
+											style.BorderWidth(1),
+											style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+										).Children(func() {
+											ui.Icon(kubai.GitBranch()).Style(
+												style.FontSize(10.5),
+												style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+												style.NoShrink(true),
+											)
+											ui.Text(func() string { return projFn().Branch }).Style(
+												style.Font(func() string { return s.pal().CodeFont }),
+												style.FontSize(11),
+												style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+												style.SingleLine(true),
+											)
+										})
+									}, func() {
+										ui.Text(s.trSig("Plain folder mode")).Style(
+											style.FontSize(11),
+											style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+											style.Padding(1, 7), style.Radius(999),
+											style.Background(s.palColor(func(p palette) style.Color { return settingsGlassTint(p, 0.54, 0.42) })),
+											style.BorderWidth(1),
+											style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+											style.SingleLine(true), style.NoShrink(true),
+										)
+									})
+								})
+								ui.Show(func() bool { return projFn().Path != "" }, func() {
+									ui.Text(func() string { return projFn().Path }).Style(
+										style.Font(func() string { return s.pal().CodeFont }),
+										style.FontSize(12),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+										style.SingleLine(true), style.Ellipsis("…"),
+									).Selectable()
+								})
+							})
+
+							ui.Row().Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+								ui.Show(func() bool { return projFn().Path != "" }, func() {
+									ui.Dynamic(func() {
+										path := projFn().Path
+										if path != "" {
+											action.CopyButton(path, action.CopyButtonProps{Size: ltheme.Small}).Key("proj-copy-path-" + projID)
+										}
+									})
+									openLabelFn := func() string {
+										_ = rx.language.Get()
+										if runtime.GOOS == "darwin" {
+											return s.tr("Open in Finder")
+										}
+										return s.tr("Open folder")
+									}
+									settingsGlassButton(s.pal, "proj-open-folder-"+projID, openLabelFn, kubai.FolderOpen(), false, false, false, func() {
+										s.openFolderInOS(ui.Untrack(projFn).Path)
+									})
+								})
+							})
 						})
 					})
-					if chosenWS != "" {
-						nextWS := domain.WorkspaceMode(chosenWS)
-						if nextWS != effWS {
-							s.updateProject(app.ProjectUpdateParams{
-								ProjectID:     proj.ID,
-								WorkspaceMode: &nextWS,
-							})
-						}
-					}
-				})
-		})
 
-		// 5. Section 3: Project Extension Overrides (Skills / MCP / Plugins / Hooks)
-		s.settingsProjectExtensionsSection(c, p, proj)
-
-		// 6. Section 4: Checkouts (Local folder & Git repository status)
-		s.settingsBoxGroup(c, p, s.tr("Checkouts"), func() {
-			ui.Row(c).FillWidth().Padding(11, 18).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				ui.Text(c, s.tr("Local checkout directory and Git status. Removing a project never touches files on disk.")).
-					FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
-			})
-			ui.Row(c).FillWidth().Padding(14, 18).Gap(14).AlignItems(ui.Center).Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, s.displayHostName()).FontSize(13.5).FontWeight(580).TextColor(p.Text).SingleLine()
-						if proj.HasGitBaseline() && proj.Branch != "" {
-							ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).
-								Background(settingsGlassTint(p, 0.54, 0.42)).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
-								ui.Icon(c, kubai.GitBranch()).FontSize(10.5).TextColor(p.IconMuted).Shrink(0)
-								ui.Text(c, proj.Branch).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine()
-							})
-						} else {
-							ui.Text(c, s.tr("Plain folder mode")).FontSize(11).TextColor(p.TextSubtle).
-								Padding(1, 7).Radius(999).Background(settingsGlassTint(p, 0.54, 0.42)).Border(1, p.BorderSubtle).SingleLine().Shrink(0)
-						}
+					// Section 5: Danger (Remove project without touching files on disk)
+					s.settingsFlatGroupReactive(s.trSig("Danger"), func() {
+						s.settingsBoxRowReactive(
+							s.trSig("Remove project"),
+							s.trSig("Deletes the project entry and its sessions. Files on disk are not touched."),
+							func() bool { return false },
+							nil,
+							func() {
+								ariaLabel := func() string {
+									_ = rx.language.Get()
+									return s.tr("Remove project") + ": " + projFn().Name
+								}
+								disFn := func() bool { return !rx.connected.Get() }
+								doRemove := func() {
+									s.confirmRemoveProject(ui.Untrack(projFn))
+								}
+								ui.Show(func() bool { return s.pal().Nebula }, func() {
+									nebulaDangerButton(s.pal, "settings-remove-proj-"+projID, s.trSig("Remove project"), kubai.Trash2(), 28, false, disFn, doRemove).
+										Label(ariaLabel)
+								}, func() {
+									lobeBtn(s.pal, "settings-remove-proj-"+projID, s.trSig("Remove project"), btnOpts{
+										Variant:    action.Default,
+										Size:       ltheme.Small,
+										Icon:       kubai.Trash2(),
+										Danger:     true,
+										DisabledFn: disFn,
+									}).Label(ariaLabel).OnClick(doRemove)
+								})
+							},
+						)
 					})
-					if proj.Path != "" {
-						ui.Text(c, proj.Path).Font(p.CodeFont).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Selectable()
-					}
-				})
-
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-					if proj.Path != "" {
-						action.CopyButton(c.Key("proj-copy-path-"+proj.ID), proj.Path, action.CopyButtonProps{Size: ltheme.Small})
-						openLabel := s.tr("Open folder")
-						if runtime.GOOS == "darwin" {
-							openLabel = s.tr("Open in Finder")
-						}
-						settingsGlassButton(c, p, "proj-open-folder-"+proj.ID, openLabel, kubai.FolderOpen(), false, false, false, func() {
-							s.openFolderInOS(proj.Path)
-						})
-					}
 				})
 			})
-		})
-
-		// 6. Section 4: Danger (Remove project without touching files on disk)
-		s.settingsBoxGroup(c, p, s.tr("Danger"), func() {
-			s.settingsBoxRow(c, p, s.tr("Remove project"),
-				s.tr("Deletes the project entry and its sessions. Files on disk are not touched."),
-				false, nil, func() {
-					if p.Nebula {
-						nebulaDangerButton(c, p, "settings-remove-proj-"+proj.ID, s.tr("Remove project"), kubai.Trash2(), 28, false, !s.connected, func() {
-							s.confirmRemoveProject(proj)
-						}).Label(s.tr("Remove project") + ": " + proj.Name)
-					} else {
-						lobeBtn(c, p, "settings-remove-proj-"+proj.ID, s.tr("Remove project"), btnOpts{
-							Variant:  action.Default,
-							Size:     ltheme.Small,
-							Icon:     kubai.Trash2(),
-							Danger:   true,
-							Disabled: !s.connected,
-						}).Label(s.tr("Remove project") + ": " + proj.Name).OnClick(func() {
-							s.confirmRemoveProject(proj)
-						})
-					}
-				})
 		})
 	})
 }
@@ -571,167 +979,319 @@ func lastPathSegment(raw string) string {
 	return clean
 }
 
-func (s *desktop) settingsProjectScopeSelector(c *ui.Context, p palette, current domain.Project, allProjects []domain.Project) {
-	trigger := ui.ButtonBase(c.Key("settings-project-scope-trigger")).Label(s.tr("Project")+": "+current.Name).
-			Height(30).Padding(0, 10, 0, 8).Gap(7).Radius(radiusControl).AlignItems(ui.Center).
-		Cursor(ui.CursorPointer).Transition(p.Transition)
-	hovered := trigger.Hovered() || s.settingsProjectPopOpen
-	trigger.Background(settingsGlassControlBg(p, hovered)).Border(1, settingsGlassCardBorder(p))
-	if hovered {
-		trigger.BorderColor(p.BorderStrong)
-	}
-	if !glassIsSolid(p.GlassLevel) {
-		trigger.Shadow(0, 1, 4, 0, settingsGlassCardShadow(p))
-	}
-	trigger.Children(func() {
-		projectBadge(c, current, p.Dark, 18)
-		ui.Text(c, current.Name).FontSize(13).FontWeight(560).TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(200)
-		if current.Archived {
-			ui.Text(c, s.tr("Archived")).FontSize(10.5).TextColor(p.TextSubtle).
-				Padding(1, 5).Radius(4).Background(p.Surface).SingleLine().Shrink(0)
-		}
-		ui.Icon(c, kubai.ChevronDown()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
+func (s *desktop) settingsProjectScopeSelector(currentFn func() domain.Project, allProjectsFn func() []domain.Project) {
+	rx := s.rxInit()
+	ui.Watch(rx.settingsProjectPopOpen.Get, func(v, _ bool) {
+		s.settingsProjectPopOpen = v
 	})
-	if trigger.Clicked() {
-		s.settingsProjectPopOpen = !s.settingsProjectPopOpen
-		if s.settingsProjectPopOpen {
-			s.settingsProjectQuery = ""
-		}
-	}
+	ui.Watch(rx.settingsProjectQuery.Get, func(v, _ string) {
+		s.settingsProjectQuery = v
+	})
 
-	ui.PopoverBase(c.Key("settings-project-scope-pop"), trigger, &s.settingsProjectPopOpen, func(panel ui.Element) {
-		panel.AttachTo(trigger, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(296).Radius(radiusShell).Material(liquidDropdownMaterial(p, false)).
-			Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
-			Clip().TextColor(p.Text).Transition(motion.Popup())
+	trigger := ui.ButtonBase().Key("settings-project-scope-trigger").Label(func() string {
+		_ = rx.language.Get()
+		return s.tr("Project") + ": " + currentFn().Name
+	}).Style(
+		style.Height(30), style.Padding(0, 10, 0, 8), style.Gap(7), style.Radius(radiusControl),
+		style.Align(style.Center), style.BorderWidth(1), style.Cursor(style.CursorPointer),
+		style.Dynamic(func() style.Attr {
+			p := s.pal()
+			var sh style.Attr
+			if !glassIsSolid(p.GlassLevel) {
+				sh = style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 4, Spread: 0, Color: settingsGlassCardShadow(p)})
+			}
+			if rx.settingsProjectPopOpen.Get() {
+				return style.Of(
+					style.Background(settingsGlassControlBg(p, true)),
+					style.BorderColor(p.BorderStrong),
+					sh,
+					p.TransitionAttr,
+				)
+			}
+			return style.Of(
+				style.Background(settingsGlassControlBg(p, false)),
+				style.BorderColor(settingsGlassCardBorder(p)),
+				style.Hover(
+					style.Background(settingsGlassControlBg(p, true)),
+					style.BorderColor(p.BorderStrong),
+				),
+				sh,
+				p.TransitionAttr,
+			)
+		}),
+	)
+	trigger.Children(func() {
+		ui.Dynamic(func() {
+			projectBadge(currentFn(), func() bool { return s.pal().Dark }, 18)
+		})
+		ui.Text(func() string { return currentFn().Name }).Style(
+			style.FontSize(13), style.FontWeight(560),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+			style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(200),
+		)
+		ui.Show(func() bool { return currentFn().Archived }, func() {
+			ui.Text(s.trSig("Archived")).Style(
+				style.FontSize(10.5),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+				style.Padding(1, 5), style.Radius(4),
+				style.Background(s.palColor(func(p palette) style.Color { return p.Surface })),
+				style.SingleLine(true), style.NoShrink(true),
+			)
+		})
+		ui.Icon(kubai.ChevronDown()).Style(
+			style.FontSize(13),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+			style.NoShrink(true),
+		)
+	}).OnClick(func() {
+		next := !rx.settingsProjectPopOpen.Peek()
+		s.settingsProjectPopOpen = next
+		rx.settingsProjectPopOpen.Set(next)
+		if next {
+			s.settingsProjectQuery = ""
+			rx.settingsProjectQuery.Set("")
+		}
+	})
+
+	ui.PopoverBase(trigger, rx.settingsProjectPopOpen, func(panel ui.Element) {
+		panel.Key("settings-project-scope-pop").Style(
+			style.Width(296), style.Radius(radiusShell), style.BorderWidth(1),
+			style.Overflow(style.Clip),
+			style.Dynamic(func() style.Attr {
+				p := s.pal()
+				return style.Of(
+					style.BorderColor(liquidGlassBorder(p)),
+					style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 34, Spread: 0, Color: liquidGlassShadow(p)}),
+					style.TextColor(p.Text),
+					motion.Popup(),
+				)
+			}),
+		).MaterialFunc(func() ui.Material {
+			return liquidDropdownMaterial(s.pal(), false)
+		})
 
 		panel.Children(func() {
-			ui.Column(c).FillWidth().Children(func() {
+			ui.Column().Style(style.Width(style.Fill)).Children(func() {
 				// Search bar when there are multiple projects
-				if len(allProjects) > 3 {
-					ui.Row(c).FillWidth().Height(36).Padding(0, 10).Gap(7).AlignItems(ui.Center).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-						ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-						glassTextInput(c.Key("settings-proj-scope-search"), p, &s.settingsProjectQuery).
-							Placeholder(s.tr("Search projects…")).PlaceholderColor(p.TextSubtle).
-							Label(s.tr("Search projects…")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
+				ui.Show(func() bool { return len(allProjectsFn()) > 3 }, func() {
+					ui.Row().Style(
+						style.Width(style.Fill), style.Height(36), style.Padding(0, 10), style.Gap(7),
+						style.Align(style.Center),
+						style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+						style.BorderWidth(0, 0, 1, 0),
+					).Children(func() {
+						ui.Icon(kubai.Search()).Style(
+							style.FontSize(13),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+							style.NoShrink(true),
+						)
+						in := glassTextInput(s.pal, rx.settingsProjectQuery)
+						in.Placeholder(s.trSig("Search projects…")).
+							Key("settings-proj-scope-search").
+							Label(s.trSig("Search projects…")).
+							FocusRing(false).
+							Style(
+								style.PlaceholderColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+								style.Grow(1), style.MinWidth(0), style.FontSize(12.5),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+							)
 					})
-				}
+				})
 
-				q := strings.ToLower(strings.TrimSpace(s.settingsProjectQuery))
-				var activeList, archivedList []domain.Project
-				for _, pr := range allProjects {
-					if q != "" && !strings.Contains(strings.ToLower(pr.Name+" "+pr.Path), q) {
-						continue
-					}
-					if pr.Archived {
-						archivedList = append(archivedList, pr)
-					} else {
-						activeList = append(activeList, pr)
-					}
-				}
-
-				ui.Scroll(c.Key("settings-proj-scope-list")).MaxHeight(280).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
-					ui.Column(c).FillWidth().Padding(5, scrollbarGutter, 5, 5).Gap(1).Children(func() {
-						if len(activeList) == 0 && len(archivedList) == 0 {
-							ui.Row(c).FillWidth().Padding(16, 10).Center().Children(func() {
-								ui.Text(c, s.tr("No matching projects.")).FontSize(12.5).TextColor(p.TextMuted)
-							})
-							return
-						}
-
-						renderItem := func(pr domain.Project) {
-							item := pr
-							sel := item.ID == current.ID
-							row := ui.ButtonBase(c.Key("settings-scope-opt-"+item.ID)).Label(item.Name).
-								FillWidth().Padding(7, 8).Gap(9).Radius(8).AlignItems(ui.Center).
-								Justify(ui.Start).Cursor(ui.CursorPointer)
-							styleGlassOptionRow(row, p, sel, row.Hovered())
-							row.Children(func() {
-								projectBadge(c, item, p.Dark, 18)
-								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-									ui.Text(c, item.Name).FontSize(12.5).FontWeight(490).TextColor(p.Text).SingleLine().Ellipsis("…")
-									if item.Path != "" {
-										ui.Text(c, item.Path).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-									}
-								})
-								if item.Pinned && !item.Archived {
-									ui.Icon(c, kubai.Pin()).FontSize(11.5).TextColor(p.Accent).Shrink(0)
+				ui.ScrollView().Key("settings-proj-scope-list").Style(style.MaxHeight(280), style.Width(style.Fill)).ScrollbarInsets(style.Pad(4, 0, 4, 0)).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Padding(5, scrollbarGutter, 5, 5), style.Gap(1)).Children(func() {
+						ui.Dynamic(func() {
+							q := strings.ToLower(strings.TrimSpace(rx.settingsProjectQuery.Get()))
+							var activeList, archivedList []domain.Project
+							for _, pr := range allProjectsFn() {
+								if q != "" && !strings.Contains(strings.ToLower(pr.Name+" "+pr.Path), q) {
+									continue
 								}
-								if sel {
-									ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
+								if pr.Archived {
+									archivedList = append(archivedList, pr)
+								} else {
+									activeList = append(activeList, pr)
 								}
-							}).OnClick(func() {
-								s.settingsProjectID = item.ID
-								s.settingsProjectNameID = ""
-								s.settingsProjectPopOpen = false
-							})
-						}
-
-						for _, pr := range activeList {
-							renderItem(pr)
-						}
-						if len(archivedList) > 0 {
-							if len(activeList) > 0 {
-								ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle).Margin(4, 6)
 							}
-							ui.Text(c, s.tr("Archived")).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Padding(4, 8, 2, 8)
-							for _, pr := range archivedList {
+							if len(activeList) == 0 && len(archivedList) == 0 {
+								ui.Row().Style(style.Width(style.Fill), style.Padding(16, 10), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+									ui.Text(s.trSig("No matching projects.")).Style(
+										style.FontSize(12.5),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+									)
+								})
+								return
+							}
+
+							renderItem := func(pr domain.Project) {
+								item := pr
+								selFn := func() bool { return item.ID == currentFn().ID }
+								row := ui.ButtonBase().Key("settings-scope-opt-"+item.ID).Label(item.Name).Style(
+									style.Width(style.Fill), style.Padding(7, 8), style.Gap(9), style.Radius(8),
+									style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer),
+								)
+								styleGlassOptionRow(row, s.pal, selFn)
+								row.Children(func() {
+									projectBadge(item, func() bool { return s.pal().Dark }, 18)
+									ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+										ui.Text(item.Name).Style(
+											style.FontSize(12.5), style.FontWeight(490),
+											style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+											style.SingleLine(true), style.Ellipsis("…"),
+										)
+										if item.Path != "" {
+											ui.Text(item.Path).Style(
+												style.Font(func() string { return s.pal().CodeFont }),
+												style.FontSize(10.5),
+												style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+												style.SingleLine(true), style.Ellipsis("…"),
+											)
+										}
+									})
+									if item.Pinned && !item.Archived {
+										ui.Icon(kubai.Pin()).Style(
+											style.FontSize(11.5),
+											style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+											style.NoShrink(true),
+										)
+									}
+									ui.Show(selFn, func() {
+										ui.Icon(kubai.Check()).Style(
+											style.FontSize(13),
+											style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+											style.NoShrink(true),
+										)
+									})
+								}).OnClick(func() {
+									s.settingsProjectID = item.ID
+									rx.settingsProjectID.Set(item.ID)
+									s.settingsProjectNameID = ""
+									s.settingsProjectPopOpen = false
+									rx.settingsProjectPopOpen.Set(false)
+									s.bumpSettings()
+								})
+							}
+
+							for _, pr := range activeList {
 								renderItem(pr)
 							}
-						}
+							if len(archivedList) > 0 {
+								if len(activeList) > 0 {
+									ui.Box().Style(
+										style.Width(style.Fill), style.Height(1),
+										style.Background(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+										style.Margin(4, 6),
+									)
+								}
+								ui.Text(s.trSig("Archived")).Style(
+									style.FontSize(11), style.FontWeight(600),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+									style.Padding(4, 8, 2, 8),
+								)
+								for _, pr := range archivedList {
+									renderItem(pr)
+								}
+							}
+						})
 					})
 				})
 			})
 		})
-	})
+	}, ui.Placement{Side: ui.SideBottom, Align: style.Start, Offset: 6})
 }
 
-func (s *desktop) settingsProjectIconControl(c *ui.Context, p palette, proj domain.Project) {
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-		projectBadge(c, proj, p.Dark, 24)
+func (s *desktop) settingsProjectIconControl(projID string, projFn func() domain.Project) {
+	rx := s.rxInit()
+	ui.Watch(rx.settingsProjectIconPopOpen.Get, func(v, _ bool) {
+		s.settingsProjectIconPopOpen = v
+	})
+	ui.Watch(rx.settingsProjectIconText.Get, func(v, _ string) {
+		s.settingsProjectIconText = v
+	})
 
-		btn := ui.ButtonBase(c.Key("proj-choose-icon-"+proj.ID)).Label(s.tr("Choose icon")).
-			Height(30).Padding(0, 11).Radius(8).AlignItems(ui.Center).
-			Cursor(ui.CursorPointer).Transition(p.Transition)
-		btnHov := btn.Hovered() || s.settingsProjectIconPopOpen
-		btn.Background(settingsGlassControlBg(p, btnHov)).Border(1, settingsGlassCardBorder(p))
-		if btnHov {
-			btn.BorderColor(p.BorderStrong)
-		}
-		btn.Children(func() {
-			ui.Text(c, s.tr("Choose icon")).FontSize(12.5).FontWeight(520).TextColor(p.Text).SingleLine()
+	ui.Row().Style(style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+		ui.Dynamic(func() {
+			projectBadge(projFn(), func() bool { return s.pal().Dark }, 24)
 		})
-		if btn.Clicked() {
-			s.settingsProjectIconPopOpen = !s.settingsProjectIconPopOpen
-			if s.settingsProjectIconPopOpen {
-				if proj.Icon != nil {
-					s.settingsProjectIconText = proj.Icon.Text
-				} else {
-					s.settingsProjectIconText = ""
+
+		btn := ui.ButtonBase().Key("proj-choose-icon-"+projID).Label(s.trSig("Choose icon")).Style(
+			style.Height(30), style.Padding(0, 11), style.Radius(8),
+			style.Align(style.Center), style.BorderWidth(1), style.Cursor(style.CursorPointer),
+			style.Dynamic(func() style.Attr {
+				p := s.pal()
+				if rx.settingsProjectIconPopOpen.Get() {
+					return style.Of(
+						style.Background(settingsGlassControlBg(p, true)),
+						style.BorderColor(p.BorderStrong),
+						p.TransitionAttr,
+					)
 				}
+				return style.Of(
+					style.Background(settingsGlassControlBg(p, false)),
+					style.BorderColor(settingsGlassCardBorder(p)),
+					style.Hover(
+						style.Background(settingsGlassControlBg(p, true)),
+						style.BorderColor(p.BorderStrong),
+					),
+					p.TransitionAttr,
+				)
+			}),
+		)
+		btn.Children(func() {
+			ui.Text(s.trSig("Choose icon")).Style(
+				style.FontSize(12.5), style.FontWeight(520),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+				style.SingleLine(true),
+			)
+		}).OnClick(func() {
+			next := !rx.settingsProjectIconPopOpen.Peek()
+			s.settingsProjectIconPopOpen = next
+			rx.settingsProjectIconPopOpen.Set(next)
+			if next {
+				pr := ui.Untrack(projFn)
+				txt := ""
+				if pr.Icon != nil {
+					txt = pr.Icon.Text
+				}
+				s.settingsProjectIconText = txt
+				rx.settingsProjectIconText.Set(txt)
 			}
-		}
+		})
 
-		ui.PopoverBase(c.Key("proj-icon-pop-"+proj.ID), btn, &s.settingsProjectIconPopOpen, func(panel ui.Element) {
-			panel.AttachTo(btn, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-			panel.Width(284).Padding(14).Radius(radiusShell).Material(liquidPopoverMaterial(p, false)).
-				Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
-				Clip().TextColor(p.Text).Transition(motion.Popup())
+		ui.PopoverBase(btn, rx.settingsProjectIconPopOpen, func(panel ui.Element) {
+			panel.Key("proj-icon-pop-"+projID).Style(
+				style.Width(284), style.Padding(14), style.Radius(radiusShell), style.BorderWidth(1),
+				style.Overflow(style.Clip),
+				style.Dynamic(func() style.Attr {
+					p := s.pal()
+					return style.Of(
+						style.BorderColor(liquidGlassBorder(p)),
+						style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 34, Spread: 0, Color: liquidGlassShadow(p)}),
+						style.TextColor(p.Text),
+						motion.Popup(),
+					)
+				}),
+			).MaterialFunc(func() ui.Material {
+				return liquidPopoverMaterial(s.pal(), false)
+			})
 
-			curKind := "monogram"
-			curColor := ""
-			curSym := "folder"
-			curText := ""
-			if proj.Icon != nil {
-				if proj.Icon.Kind == "lucide" {
-					curKind = "lucide"
+			type iconParts struct {
+				kind, color, sym, text string
+			}
+			curIconParts := func() iconParts {
+				out := iconParts{kind: "monogram", sym: "folder"}
+				pr := projFn()
+				if pr.Icon != nil {
+					if pr.Icon.Kind == "lucide" {
+						out.kind = "lucide"
+					}
+					out.color = pr.Icon.Color
+					if pr.Icon.Name != "" {
+						out.sym = pr.Icon.Name
+					}
+					out.text = pr.Icon.Text
 				}
-				curColor = proj.Icon.Color
-				if proj.Icon.Name != "" {
-					curSym = proj.Icon.Name
-				}
-				curText = proj.Icon.Text
+				return out
 			}
 
 			applyIcon := func(kind, color, name, text string) {
@@ -742,115 +1302,183 @@ func (s *desktop) settingsProjectIconControl(c *ui.Context, p palette, proj doma
 					Text:  strings.ToUpper(strings.TrimSpace(text)),
 				}
 				s.updateProject(app.ProjectUpdateParams{
-					ProjectID: proj.ID,
+					ProjectID: projID,
 					Icon:      ic,
 				})
 			}
 
 			panel.Children(func() {
-				ui.Column(c).FillWidth().Gap(12).Children(func() {
-					kind := 0
-					if curKind == "lucide" {
-						kind = 1
+				ui.Column().Style(style.Width(style.Fill), style.Gap(12)).Children(func() {
+					kindIdxFn := func() int {
+						if curIconParts().kind == "lucide" {
+							return 1
+						}
+						return 0
 					}
-					settingsGlassSegmented(c, p, "project-icon-kind", []string{s.tr("Monogram"), s.tr("Symbol")}, kind, func(next int) {
+					settingsGlassSegmented(s.pal, "project-icon-kind", []string{s.tr("Monogram"), s.tr("Symbol")}, kindIdxFn, func(next int) {
+						parts := ui.Untrack(curIconParts)
 						if next == 1 {
-							applyIcon("lucide", curColor, curSym, "")
+							applyIcon("lucide", parts.color, parts.sym, "")
 						} else {
-							applyIcon("monogram", curColor, "", curText)
+							applyIcon("monogram", parts.color, "", parts.text)
 						}
 					})
 
 					// Color swatches row (8 curated T3 colors)
-					ui.Column(c).FillWidth().Gap(6).Children(func() {
-						ui.Text(c, s.tr("Color")).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle)
-						ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
+						ui.Text(s.trSig("Color")).Style(
+							style.FontSize(11.5), style.FontWeight(600),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+						)
+						ui.Row().Style(style.Width(style.Fill), style.Justify(style.SpaceBetween), style.Align(style.Center)).Children(func() {
 							for _, sw := range projectColorSwatches {
 								swatch := sw
-								sel := curColor == swatch.Key
-								b := ui.ButtonBase(c.Key("icon-col-"+swatch.Key)).Label(swatch.Key).
-									Size(24, 24).Radius(12).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-								if sel {
-									b.Border(2, p.Text)
-								}
+								b := ui.ButtonBase().Key("icon-col-"+swatch.Key).Label(swatch.Key).Style(
+									style.Width(24), style.Height(24), style.Radius(12),
+									style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+									style.Dynamic(func() style.Attr {
+										p := s.pal()
+										if curIconParts().color == swatch.Key {
+											return style.Of(
+												style.BorderWidth(2),
+												style.BorderColor(p.Text),
+												p.TransitionAttr,
+											)
+										}
+										return p.TransitionAttr
+									}),
+								)
 								b.Children(func() {
-									_, ink := swatch.colors(p.Dark)
-									ui.Box(c).Size(16, 16).Radius(8).Background(ink)
+									ui.Box().Style(
+										style.Width(16), style.Height(16), style.Radius(8),
+										style.Background(func() style.Color {
+											_, ink := swatch.colors(s.pal().Dark)
+											return ink
+										}),
+									)
 								}).OnClick(func() {
-									applyIcon(curKind, swatch.Key, curSym, curText)
+									parts := ui.Untrack(curIconParts)
+									applyIcon(parts.kind, swatch.Key, parts.sym, parts.text)
 								})
 							}
 						})
 					})
 
-					if curKind == "lucide" {
+					ui.Show(func() bool {
+						return curIconParts().kind == "lucide"
+					}, func() {
 						// 12 Lucide symbol grid (2 rows x 6 cols)
-						ui.Column(c).FillWidth().Gap(6).Children(func() {
-							ui.Text(c, s.tr("Symbol")).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle)
+						ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
+							ui.Text(s.trSig("Symbol")).Style(
+								style.FontSize(11.5), style.FontWeight(600),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+							)
 							for rowIdx := 0; rowIdx < len(projectSymbols); rowIdx += 6 {
 								end := min(rowIdx+6, len(projectSymbols))
-								ui.Row(c).FillWidth().Justify(ui.SpaceBetween).Gap(4).Children(func() {
+								ui.Row().Style(style.Width(style.Fill), style.Justify(style.SpaceBetween), style.Gap(4)).Children(func() {
 									for _, sym := range projectSymbols[rowIdx:end] {
 										sp := sym
-										sel := curSym == sp.Key
-										sb := ui.ButtonBase(c.Key("icon-sym-"+sp.Key)).Label(sp.Key).
-											Size(38, 34).Radius(8).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-										if sel {
-											sb.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.45))
-										} else if sb.Hovered() {
-											sb.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-										} else {
-											sb.Background(settingsGlassTint(p, 0.50, 0.34)).Border(1, settingsGlassCardBorder(p))
+										selFn := func() bool {
+											return curIconParts().sym == sp.Key
 										}
-										icCol := p.IconMuted
-										if sel {
-											icCol = p.Accent
-										}
+										sb := ui.ButtonBase().Key("icon-sym-"+sp.Key).Label(sp.Key).Style(
+											style.Width(38), style.Height(34), style.Radius(8),
+											style.Align(style.Center), style.Justify(style.Center),
+											style.BorderWidth(1), style.Cursor(style.CursorPointer),
+											style.Dynamic(func() style.Attr {
+												p := s.pal()
+												if selFn() {
+													return style.Of(
+														style.Background(settingsGlassActivePillBg(p)),
+														style.BorderColor(p.Accent.Alpha(0.45)),
+														p.TransitionAttr,
+													)
+												}
+												return style.Of(
+													style.Background(settingsGlassTint(p, 0.50, 0.34)),
+													style.BorderColor(settingsGlassCardBorder(p)),
+													style.Hover(
+														style.Background(settingsGlassHoverBg(p)),
+														style.BorderColor(settingsGlassHoverBorder(p)),
+													),
+													p.TransitionAttr,
+												)
+											}),
+										)
 										sb.Children(func() {
-											ui.Icon(c, sp.Icon()).FontSize(16).TextColor(icCol)
+											ui.Icon(sp.Icon()).Style(
+												style.FontSize(16),
+												style.TextColor(func() style.Color {
+													p := s.pal()
+													if selFn() {
+														return p.Accent
+													}
+													return p.IconMuted
+												}),
+											)
 										}).OnClick(func() {
-											applyIcon("lucide", curColor, sp.Key, "")
+											parts := ui.Untrack(curIconParts)
+											applyIcon("lucide", parts.color, sp.Key, "")
 										})
 									}
 								})
 							}
 						})
-					} else {
+					}, func() {
 						// Custom 1-2 character monogram input
-						ui.Column(c).FillWidth().Gap(6).Children(func() {
-							ui.Text(c, s.tr("Custom text")).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle)
-							box := ui.Row(c).FillWidth().Height(32).Padding(0, 10).AlignItems(ui.Center)
-							styleGlassField(box, p, false).Children(func() {
-								in := glassTextInput(c.Key("icon-mono-text-"+proj.ID), p, &s.settingsProjectIconText).
-									Placeholder(monogramLetters(proj.Name)).PlaceholderColor(p.TextSubtle).
-									Label(s.tr("Custom text")).Grow(1).MinWidth(0).FontSize(13).TextColor(p.Text).FocusRing(false)
-								if in.Changed() {
-									runes := []rune(strings.ToUpper(strings.TrimSpace(s.settingsProjectIconText)))
-									if len(runes) > 2 {
-										runes = runes[:2]
-										s.settingsProjectIconText = string(runes)
-									}
-									applyIcon("monogram", curColor, "", string(runes))
-								}
+						ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
+							ui.Text(s.trSig("Custom text")).Style(
+								style.FontSize(11.5), style.FontWeight(600),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+							)
+							box := ui.Row().Style(style.Width(style.Fill), style.Height(32), style.Padding(0, 10), style.Align(style.Center))
+							styleGlassField(box, s.pal, nil).Children(func() {
+								in := glassTextInput(s.pal, rx.settingsProjectIconText)
+								in.Placeholder(func() string { return monogramLetters(projFn().Name) }).
+									OnChange(func() {
+										val := rx.settingsProjectIconText.Peek()
+										runes := []rune(strings.ToUpper(strings.TrimSpace(val)))
+										if len(runes) > 2 {
+											runes = runes[:2]
+											trimmed := string(runes)
+											s.settingsProjectIconText = trimmed
+											rx.settingsProjectIconText.Set(trimmed)
+										}
+										parts := ui.Untrack(curIconParts)
+										applyIcon("monogram", parts.color, "", string(runes))
+									}).
+									Key("proj-icon-text-"+projID).
+									Label(s.trSig("Custom text")).
+									FocusRing(false).
+									Style(
+										style.PlaceholderColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+										style.Grow(1), style.MinWidth(0), style.FontSize(13),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+									)
 							})
 						})
-					}
+					})
 
 					// Footer: Reset to Automatic
-					ui.Row(c).FillWidth().Padding(8, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).
-						AlignItems(ui.Center).Justify(ui.End).Children(func() {
-						lobeBtn(c, p, "icon-reset-auto-"+proj.ID, s.tr("Reset icon"), btnOpts{
+					ui.Row().Style(
+						style.Width(style.Fill), style.Padding(8, 0, 0, 0),
+						style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+						style.Align(style.Center), style.Justify(style.End), style.BorderWidth(1, 0, 0, 0),
+					).Children(func() {
+						lobeBtn(s.pal, "icon-reset-auto-"+projID, s.trSig("Reset icon"), btnOpts{
 							Variant: action.Default,
 							Size:    ltheme.Small,
 							Icon:    kubai.Undo2(),
 						}).OnClick(func() {
 							s.settingsProjectIconText = ""
-							s.updateProject(app.ProjectUpdateParams{ProjectID: proj.ID, ResetIcon: true})
+							rx.settingsProjectIconText.Set("")
+							s.updateProject(app.ProjectUpdateParams{ProjectID: projID, ResetIcon: true})
 							s.settingsProjectIconPopOpen = false
+							rx.settingsProjectIconPopOpen.Set(false)
 						})
 					})
 				})
 			})
-		})
+		}, ui.Placement{Side: ui.SideBottom, Align: style.End, Offset: 6})
 	})
 }

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"kephal/internal/app"
@@ -172,133 +173,232 @@ func (s *desktop) loginProviderAuthBadge(rtID string) string {
 	}
 }
 
+type mpNativeCardRow struct {
+	key      string
+	isHeader bool
+	rowIdx   int
+	cols     int
+	count    int
+	id0      string
+	id1      string
+	rev      uint64
+	lang     string
+	bridgeOn bool
+	loggedIn bool
+}
+
 // --- Subscription / OAuth Login Provider Detail View (Claude Code / AGY / DimAgent) ---
 
-func (s *desktop) settingsExclusiveLoginProviderDetail(c *ui.Context, p palette, rtID string, narrow bool) {
+func (s *desktop) settingsExclusiveLoginProviderDetail(_ palette, rtID string, narrow bool) {
+	rx := s.rxInit()
 	rtID = strings.ToLower(strings.TrimSpace(rtID))
 	desc, ok := domain.RuntimeByID(rtID)
 	if !ok {
 		desc = domain.RuntimeDescriptor{ID: rtID, Name: runtimeName(rtID), Short: runtimeShortName(rtID)}
 	}
-	acc := s.resolvedExclusiveLoginAccount(rtID)
-	loggedIn := s.isLoginAccountConnected(rtID)
-	nativeModels := s.detectedExclusiveLoginModels(rtID)
-
-	q := strings.ToLower(strings.TrimSpace(s.mp.loginModelQuery))
-	hasSpeed := false
-	visible := make([]domain.ModelInfo, 0, len(nativeModels))
-	for _, m := range nativeModels {
-		caps := m.ResolveCapabilities(rtID)
-		if caps.HasFastTier || caps.HasUltrafast {
-			hasSpeed = true
-		}
-		if q != "" && !modelCatalogMatches(q, m.Name, m.ID, m.Description) {
-			continue
-		}
-		if !mpCapabilityMatchesFilter(caps, s.mp.loginCapFilter) {
-			continue
-		}
-		visible = append(visible, m)
-	}
-
 	title := s.loginProviderDisplayName(rtID)
-	authBadge := s.loginProviderAuthBadge(rtID)
-	var signInHint, scopeNote string
-	switch rtID {
-	case "claude":
-		signInHint = s.tr("Sign in with Claude Code (`claude login`) to load OAuth subscription models.")
-		scopeNote = s.tr("OAuth login models apply only within Claude Code sessions.")
-	case "agy":
-		signInHint = s.tr("Sign in with AGY (`agy`) to load Google account models.")
-		scopeNote = s.tr("Google login models apply only within AGY sessions.")
-	case "dim":
-		signInHint = s.tr("Sign in with DimAgent OAuth to load Dim native models.")
-		scopeNote = s.tr("OAuth login models apply only within DimAgent sessions.")
-	default:
-		signInHint = fmt.Sprintf(s.tr("Sign in with %s to load native account models."), desc.Name)
-		scopeNote = fmt.Sprintf(s.tr("Native account models apply only within %s sessions."), desc.Name)
+
+	signInHintFn := func() string {
+		switch rtID {
+		case "claude":
+			return s.tr("Sign in with Claude Code (`claude login`) to load OAuth subscription models.")
+		case "agy":
+			return s.tr("Sign in with AGY (`agy`) to load Google account models.")
+		case "dim":
+			return s.tr("Sign in with DimAgent OAuth to load Dim native models.")
+		default:
+			return fmt.Sprintf(s.tr("Sign in with %s to load native account models."), desc.Name)
+		}
 	}
+	scopeNoteFn := func() string {
+		switch rtID {
+		case "claude":
+			return s.tr("OAuth login models apply only within Claude Code sessions.")
+		case "agy":
+			return s.tr("Google login models apply only within AGY sessions.")
+		case "dim":
+			return s.tr("OAuth login models apply only within DimAgent sessions.")
+		default:
+			return fmt.Sprintf(s.tr("Native account models apply only within %s sessions."), desc.Name)
+		}
+	}
+
+	computeModels := func() (nativeModels, visible []domain.ModelInfo, hasSpeed bool, q string) {
+		_ = rx.probesRev.Get()
+		_ = rx.settingsRev.Get()
+		_ = rx.mpRev.Get()
+		nativeModels = s.detectedExclusiveLoginModels(rtID)
+		q = strings.ToLower(strings.TrimSpace(s.mp.loginModelQuery))
+		visible = make([]domain.ModelInfo, 0, len(nativeModels))
+		for _, m := range nativeModels {
+			caps := m.ResolveCapabilities(rtID)
+			if caps.HasFastTier || caps.HasUltrafast {
+				hasSpeed = true
+			}
+			if q != "" && !modelCatalogMatches(q, m.Name, m.ID, m.Description) {
+				continue
+			}
+			if !mpCapabilityMatchesFilter(caps, s.mp.loginCapFilter) {
+				continue
+			}
+			visible = append(visible, m)
+		}
+		return nativeModels, visible, hasSpeed, q
+	}
+
+	loginSearchSig := s.mpBoundStringSignal(
+		func() string { return s.mp.loginModelQuery },
+		func(v string) { s.mp.loginModelQuery = v },
+	)
 
 	renderLoginHeader := func() {
-		ui.Column(c).FillWidth().Gap(10).Padding(0, 0, 10, 0).Children(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Gap(10), style.Padding(0, 0, 10, 0)).Children(func() {
 			// 1. Clean Cindy-style Subscription / Login Provider Hero Card
-			ui.Column(c.Key("mp-login-hero-"+rtID)).FillWidth().Radius(radiusCard).Clip().
-				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
-				Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
-				ui.Row(c).FillWidth().Padding(12, 15).Gap(12).AlignItems(ui.Center).Wrap().Children(func() {
-					tone := ""
-					if loggedIn {
-						tone = "success"
-					}
-					s.mpBrandTileNamed(c, p, rtID, title, 36, tone)
+			ui.Column().Key("mp-login-hero-"+rtID).Style(
+				style.Width(style.Fill), style.Radius(radiusCard), style.Overflow(style.Clip),
+				style.BorderWidth(1),
+				s.palStyle(func(p palette) style.Attr {
+					return style.Of(
+						style.BorderColor(settingsGlassCardBorder(p)),
+						style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 10, Spread: 0, Color: settingsGlassCardShadow(p)}),
+					)
+				}),
+			).MaterialFunc(func() ui.Material { return settingsGlassCardMaterial(s.pal()) }).Children(func() {
+				ui.Dynamic(func() {
+					_ = rx.probesRev.Get()
+					_ = rx.settingsRev.Get()
+					_ = rx.mpRev.Get()
+					_ = rx.language.Get()
+					acc := s.resolvedExclusiveLoginAccount(rtID)
+					loggedIn := s.isLoginAccountConnected(rtID)
+					authBadge := s.loginProviderAuthBadge(rtID)
+					signInHint := signInHintFn()
 
-					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-							ui.Text(c, title).FontSize(15).FontWeight(660).TextColor(p.Text).SingleLine()
-							if authBadge != "" {
-								s.mpQuietBadge(c, p, authBadge, false, false)
-							}
-							if acc != nil && strings.TrimSpace(acc.Plan) != "" {
-								s.mpQuietBadge(c, p, acc.Plan, true, false)
-							}
-							if loggedIn {
-								s.mpStatusDotPill(c, p, "ok", s.tr("Connected"))
-							} else {
-								s.mpStatusDotPill(c, p, "muted", s.tr("Not signed in"))
-							}
-						})
-						sub := signInHint
-						if acc != nil && acc.LoggedIn {
-							switch {
-							case strings.TrimSpace(acc.Email) != "" && strings.TrimSpace(acc.Workspace) != "" && !strings.EqualFold(acc.Email, acc.Workspace):
-								sub = fmt.Sprintf("%s · %s", acc.Email, acc.Workspace)
-							case strings.TrimSpace(acc.Email) != "":
-								sub = acc.Email
-							case strings.TrimSpace(acc.Workspace) != "":
-								sub = acc.Workspace
-							case strings.TrimSpace(acc.AuthMethod) != "":
-								sub = fmt.Sprintf("%s · %s", desc.Name, acc.AuthMethod)
-							default:
-								sub = fmt.Sprintf(s.tr("%s account signed in"), desc.Name)
-							}
+					ui.Row().Style(style.Width(style.Fill), style.Padding(12, 15), style.Gap(12), style.Align(style.Center), style.Wrap(true)).Children(func() {
+						tone := ""
+						if loggedIn {
+							tone = "success"
 						}
-						ui.Text(c, sub).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+						s.mpBrandTileNamed(s.palPeek(), rtID, title, 36, tone)
+
+						ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+							ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Wrap(true)).Children(func() {
+								ui.Text(title).Style(
+									style.FontSize(15), style.FontWeight(660),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+									style.SingleLine(true),
+								)
+								if authBadge != "" {
+									s.mpQuietBadge(s.palPeek(), authBadge, false, false)
+								}
+								if acc != nil && strings.TrimSpace(acc.Plan) != "" {
+									s.mpQuietBadge(s.palPeek(), acc.Plan, true, false)
+								}
+								if loggedIn {
+									s.mpStatusDotPill(s.palPeek(), "ok", s.tr("Connected"))
+								} else {
+									s.mpStatusDotPill(s.palPeek(), "muted", s.tr("Not signed in"))
+								}
+							})
+							sub := signInHint
+							if acc != nil && acc.LoggedIn {
+								switch {
+								case strings.TrimSpace(acc.Email) != "" && strings.TrimSpace(acc.Workspace) != "" && !strings.EqualFold(acc.Email, acc.Workspace):
+									sub = fmt.Sprintf("%s · %s", acc.Email, acc.Workspace)
+								case strings.TrimSpace(acc.Email) != "":
+									sub = acc.Email
+								case strings.TrimSpace(acc.Workspace) != "":
+									sub = acc.Workspace
+								case strings.TrimSpace(acc.AuthMethod) != "":
+									sub = fmt.Sprintf("%s · %s", desc.Name, acc.AuthMethod)
+								default:
+									sub = fmt.Sprintf(s.tr("%s account signed in"), desc.Name)
+								}
+							}
+							ui.Text(sub).Style(
+								style.FontSize(11.5),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+								style.SingleLine(true), style.Ellipsis("…"),
+							)
+						})
 					})
 				})
 
 				// Calm Execution Agent Scope Strip (unified with Custom Providers)
-				ui.Row(c).FillWidth().Padding(9, 15).Gap(8).AlignItems(ui.Center).Wrap().
-					Background(settingsGlassTint(p, 0.26, 0.22)).
-					BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-					ui.Text(c, s.tr("Execution agents")).FontSize(11).FontWeight(560).TextColor(p.TextSubtle).SingleLine()
-					s.mpQuietAgentChip(c, p, rtID)
-					ui.Text(c, scopeNote).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+				ui.Row().Style(
+					style.Width(style.Fill), style.Padding(9, 15), style.Gap(8), style.Align(style.Center), style.Wrap(true),
+					style.BorderWidth(1, 0, 0, 0),
+					s.palStyle(func(p palette) style.Attr {
+						return style.Of(
+							style.Background(settingsGlassTint(p, 0.26, 0.22)),
+							style.BorderColor(p.BorderSubtle),
+						)
+					}),
+				).Children(func() {
+					ui.Text(s.trSig("Execution agents")).Style(
+						style.FontSize(11), style.FontWeight(560),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+						style.SingleLine(true),
+					)
+					s.mpQuietAgentChip(s.palPeek(), rtID)
+					ui.Text(func() string {
+						_ = rx.language.Get()
+						return scopeNoteFn()
+					}).Style(
+						style.FontSize(11),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+						style.SingleLine(true), style.Ellipsis("…"),
+					)
 				})
 			})
 
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Padding(0, 2).Children(func() {
-				ui.Text(c, fmt.Sprintf("%s (%d)", s.tr("Models"), len(visible))).
-					FontSize(12.5).FontWeight(620).TextColor(p.TextSubtle).SingleLine()
-				ui.Spacer(c)
-				if len(nativeModels) >= 4 || q != "" {
-					ui.Box(c).Width(200).Shrink(0).Children(func() {
-						s.glassSearchInput(c, p, "mp-login-search-"+rtID, &s.mp.loginModelQuery, s.tr("Search models…"), 30)
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true), style.Padding(0, 2)).Children(func() {
+				ui.Text(func() string {
+					_ = rx.language.Get()
+					_, visible, _, _ := computeModels()
+					return fmt.Sprintf("%s (%d)", s.tr("Models"), len(visible))
+				}).Style(
+					style.FontSize(12.5), style.FontWeight(620),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+					style.SingleLine(true),
+				)
+				ui.Spacer()
+				ui.Show(func() bool {
+					nativeModels, _, _, q := computeModels()
+					return len(nativeModels) >= 4 || q != ""
+				}, func() {
+					ui.Box().Style(style.Width(200), style.NoShrink(true)).Children(func() {
+						s.glassSearchInput("mp-login-search-"+rtID, loginSearchSig, s.trSig("Search models…"), 30)
+					})
+				})
+			})
+
+			ui.Show(func() bool {
+				nativeModels, _, _, _ := computeModels()
+				return len(nativeModels) > 0
+			}, func() {
+				s.mpCapabilityFilterBarReactive("mp-login-"+rtID, &s.mp.loginCapFilter, func() bool {
+					_, _, hasSpeed, _ := computeModels()
+					return hasSpeed
+				})
+			})
+
+			ui.Dynamic(func() {
+				_ = rx.language.Get()
+				nativeModels, visible, _, _ := computeModels()
+				if len(nativeModels) == 0 {
+					s.settingsFlatGroup(s.palPeek(), "", func() {
+						nebulaEmptyState(s.pal, kubai.KeyRound(), s.trSig("No models available"), func() string {
+							_ = rx.language.Get()
+							return signInHintFn()
+						}, "", nil)
+					})
+				} else if len(visible) == 0 {
+					s.settingsFlatGroup(s.palPeek(), "", func() {
+						nebulaEmptyState(s.pal, kubai.Search(), s.trSig("No matching models"), "", "", nil)
 					})
 				}
 			})
-
-			if len(nativeModels) > 0 {
-				s.mpCapabilityFilterBar(c, p, "mp-login-"+rtID, &s.mp.loginCapFilter, hasSpeed)
-			}
-			if len(nativeModels) == 0 {
-				s.settingsFlatGroup(c, p, "", func() {
-					nebulaEmptyState(c, p, kubai.KeyRound(), s.tr("No models available"), signInHint, "", nil)
-				})
-			} else if len(visible) == 0 {
-				s.settingsFlatGroup(c, p, "", func() {
-					nebulaEmptyState(c, p, kubai.Search(), s.tr("No matching models"), "", "", nil)
-				})
-			}
 		})
 	}
 
@@ -306,15 +406,32 @@ func (s *desktop) settingsExclusiveLoginProviderDetail(c *ui.Context, p palette,
 	if narrow {
 		cols = 1
 	}
-	renderLoginRow := func(rowIdx int) {
-		start := rowIdx * cols
-		end := min(start+cols, len(visible))
-		ui.Box(c.Key(fmt.Sprintf("mp-login-grid-%s-%d", rtID, rowIdx))).FillWidth().Padding(0, 0, 10, 0).Children(func() {
-			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
-				for _, mItem := range visible[start:end] {
-					m := mItem
+
+	findNativeModel := func(id string) (domain.ModelInfo, bool) {
+		for _, m := range s.detectedExclusiveLoginModels(rtID) {
+			if m.ID == id {
+				return m, true
+			}
+		}
+		return domain.ModelInfo{}, false
+	}
+
+	renderLoginRow := func(r mpNativeCardRow) {
+		ids := []string{r.id0}
+		if r.count > 1 {
+			ids = append(ids, r.id1)
+		}
+		ui.Box().Key(fmt.Sprintf("mp-login-grid-%s-%d", rtID, r.rowIdx)).Style(style.Width(style.Fill), style.Padding(0, 0, 10, 0)).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Stretch)).Children(func() {
+				rendered := 0
+				for _, mid := range ids {
+					m, found := findNativeModel(mid)
+					if !found {
+						continue
+					}
+					rendered++
 					caps := m.ResolveCapabilities(rtID)
-					s.mpModelCard(c, p, mpModelCardOpts{
+					s.mpModelCard(s.palPeek(), mpModelCardOpts{
 						Key:         "mp-login-card-" + rtID + "-" + m.ID,
 						LogoRuntime: rtID,
 						LogoModelID: m.ID,
@@ -323,59 +440,88 @@ func (s *desktop) settingsExclusiveLoginProviderDetail(c *ui.Context, p palette,
 						Caps:        caps,
 						TopRight: func() {
 							if m.IsDefault {
-								s.mpQuietBadge(c, p, s.tr("Default"), true, false)
+								s.mpQuietBadge(s.palPeek(), s.tr("Default"), true, false)
 							}
 						},
 						FooterLeft: func() {
-							s.mpQuietAgentChip(c, p, rtID)
+							s.mpQuietAgentChip(s.palPeek(), rtID)
 						},
 					})
 				}
-				for pad := end - start; pad < cols; pad++ {
-					mpModelCardGridPlaceholder(c)
+				for pad := rendered; pad < r.cols; pad++ {
+					mpModelCardGridPlaceholder()
 				}
 			})
 		})
 	}
 
-	rowCount := (len(visible) + cols - 1) / cols
+	buildCardRows := func(includeHeader bool) []mpNativeCardRow {
+		_, visible, _, _ := computeModels()
+		probeRev := rx.probesRev.Get()
+		lang := rx.language.Get()
+		rowCount := (len(visible) + cols - 1) / cols
+		capN := rowCount
+		if includeHeader {
+			capN++
+		}
+		out := make([]mpNativeCardRow, 0, capN)
+		if includeHeader {
+			out = append(out, mpNativeCardRow{key: "__login_hdr__" + rtID, isHeader: true})
+		}
+		for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
+			start := rowIdx * cols
+			end := min(start+cols, len(visible))
+			item := mpNativeCardRow{
+				rowIdx: rowIdx,
+				cols:   cols,
+				count:  end - start,
+				id0:    visible[start].ID,
+				rev:    probeRev,
+				lang:   lang,
+			}
+			if end-start > 1 {
+				item.id1 = visible[start+1].ID
+			}
+			item.key = fmt.Sprintf("r:%d:%s|%s", rowIdx, item.id0, item.id1)
+			out = append(out, item)
+		}
+		return out
+	}
+
 	if narrow {
 		renderLoginHeader()
-		for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
-			renderLoginRow(rowIdx)
-		}
+		ui.For(func() []mpNativeCardRow { return buildCardRows(false) }, func(r mpNativeCardRow) string { return r.key }, renderLoginRow)
 		return
 	}
 
-	totalItems := 1 + rowCount
-	s.mp.loginList.Key = func(i int) any {
-		if i == 0 {
-			return "__login_hdr__" + rtID
-		}
-		start := (i - 1) * cols
-		if start < len(visible) {
-			return visible[start].ID
-		}
-		return i
-	}
-	ui.List(c.Key("mp-login-list-"+rtID), &s.mp.loginList, totalItems, func(i int) {
-		if i == 0 {
-			renderLoginHeader()
-			return
-		}
-		renderLoginRow(i - 1)
-	}).FillWidth().Grow(1).MinHeight(0).Padding(0, 14, 14, 0).ScrollbarInsets(4, 0, 10, 0)
+	listEl := ui.List(
+		func() []mpNativeCardRow { return buildCardRows(true) },
+		func(r mpNativeCardRow) string { return r.key },
+		func(r mpNativeCardRow, _ ui.ListRow) {
+			if r.isHeader {
+				renderLoginHeader()
+				return
+			}
+			renderLoginRow(r)
+		},
+	)
+	listEl.TrackScroll(s.mp.loginList.ensureScroll())
+	s.mp.loginList.boundsFn = listEl.Bounds
+	s.mp.loginList.scrollTo = listEl.ScrollTo
+	listEl.Key("mp-login-list-"+rtID).
+		Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0), style.Padding(0, 14, 14, 0)).
+		ScrollbarInsets(style.Pad(4, 0, 10, 0))
 }
 
 // settingsModelProvidersEmptyWelcome renders a clean onboarding view when the user
 // has neither any logged-in official CLI accounts nor any custom providers configured yet.
-func (s *desktop) settingsModelProvidersEmptyWelcome(c *ui.Context, p palette) {
-	ui.Column(c).FillWidth().Gap(14).Children(func() {
-		s.settingsFlatGroup(c, p, "", func() {
-			nebulaEmptyState(c, p, kubai.Layers(),
-				s.tr("No connected model providers"),
-				s.tr("Sign in to an official CLI account (Codex, Claude Code, AGY) or add any custom API provider to inspect and use models here."),
-				s.tr("Add provider"),
+func (s *desktop) settingsModelProvidersEmptyWelcome(_ palette) {
+	ui.Column().Style(style.Width(style.Fill), style.Gap(14)).Children(func() {
+		s.settingsFlatGroup(s.palPeek(), "", func() {
+			nebulaEmptyState(s.pal, kubai.Layers(),
+				s.trSig("No connected model providers"),
+				s.trSig("Sign in to an official CLI account (Codex, Claude Code, AGY) or add any custom API provider to inspect and use models here."),
+				s.trSig("Add provider"),
 				s.openAddProviderWizard,
 			)
 		})

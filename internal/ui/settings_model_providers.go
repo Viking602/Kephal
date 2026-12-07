@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
@@ -69,6 +70,42 @@ func parseExclusiveLoginProviderID(sel string) (string, bool) {
 	}
 }
 
+// mpVirtualListState tracks persistent scroll state and active list element hooks
+// (Bounds / ScrollTo) for virtualized ui.List surfaces in Model Providers.
+type mpVirtualListState struct {
+	scroll   *ui.ScrollState
+	boundsFn func() ui.Rect
+	scrollTo func(i int, align style.Alignment, a ...ui.Animation)
+}
+
+func (l *mpVirtualListState) ensureScroll() *ui.ScrollState {
+	if l.scroll == nil {
+		l.scroll = ui.NewScrollState()
+	}
+	return l.scroll
+}
+
+func (l *mpVirtualListState) reset() {
+	if l.scroll != nil {
+		l.scroll.ScrollTo(0, 0)
+	}
+	l.boundsFn = nil
+	l.scrollTo = nil
+}
+
+func (l *mpVirtualListState) Bounds() ui.Rect {
+	if l != nil && l.boundsFn != nil {
+		return l.boundsFn()
+	}
+	return ui.Rect{}
+}
+
+func (l *mpVirtualListState) ScrollTo(i int, align style.Alignment, a ...ui.Animation) {
+	if l != nil && l.scrollTo != nil {
+		l.scrollTo(i, align, a...)
+	}
+}
+
 type modelProvidersUIState struct {
 	selectedID      string
 	presetPicker    bool // legacy alias kept in sync with wizardOpen for tests
@@ -85,7 +122,7 @@ type modelProvidersUIState struct {
 	wizModelFilter  string
 	wizModelScope   string // "" | "groups"
 	wizCapFilter    string // "" | "reasoning" | "vision" | "tools" | "longctx" | "fast"
-	wizModelList    ui.ListState
+	wizModelList    mpVirtualListState
 	wizHeadersOpen  bool
 	wizNewHdrKey    string
 	wizNewHdrVal    string
@@ -112,21 +149,21 @@ type modelProvidersUIState struct {
 	fetchErr       string
 	fetched        []domain.CustomModelEntry
 	fetchFilter    string
-	fetchedList    ui.ListState
-	providerModels ui.ListState
+	fetchedList    mpVirtualListState
+	providerModels mpVirtualListState
 	codexHostAuth  *agent.AccountInfo
 
-	agentFilter      string
-	providerSearch   string
-	modelFilter      string
-	modelScope       string // "" | "enabled" | "groups"
-	capFilter        string // "" | "reasoning" | "vision" | "tools" | "longctx" | "fast"
+	agentFilter          string
+	providerSearch       string
+	modelFilter          string
+	modelScope           string // "" | "enabled" | "groups"
+	capFilter            string // "" | "reasoning" | "vision" | "tools" | "longctx" | "fast"
 	codexModelQuery      string
 	codexCapFilter       string
-	codexList            ui.ListState
+	codexList            mpVirtualListState
 	loginModelQuery      string
 	loginCapFilter       string
-	loginList            ui.ListState
+	loginList            mpVirtualListState
 	manualAddOpen        bool
 	editingModelIdx      int // 1-based index of expanded model capability editor; 0 = none
 	editingModelKey      string
@@ -136,7 +173,7 @@ type modelProvidersUIState struct {
 	catalogAgent         string
 	catalogQuery         string
 	catalogCapFilter     string
-	catalogList          ui.ListState
+	catalogList          mpVirtualListState
 
 	modelAgentPopKey  string
 	modelAgentPopOpen bool
@@ -146,6 +183,34 @@ type modelProvidersUIState struct {
 	magpieDetecting      bool
 	magpieProbed         bool
 	magpieSyncing        bool
+}
+
+func (s *desktop) mpBoundStringSignal(get func() string, set func(string)) *ui.Signal[string] {
+	return s.mpBoundStringSignalOpts(get, set, false)
+}
+
+func (s *desktop) mpBoundStringSignalOpts(get func() string, set func(string), bumpSettings bool) *ui.Signal[string] {
+	rx := s.rxInit()
+	sig := ui.NewSignal(get())
+	ui.Watch(sig.Get, func(v, _ string) {
+		if get() != v {
+			set(v)
+			s.bumpMP()
+			if bumpSettings {
+				s.bumpSettings()
+			}
+		}
+	})
+	ui.Watch(func() string {
+		_ = rx.mpRev.Get()
+		_ = rx.settingsRev.Get()
+		return get()
+	}, func(cur, _ string) {
+		if sig.Peek() != cur {
+			sig.Set(cur)
+		}
+	})
+	return sig
 }
 
 func (s *desktop) modelProvidersNavBadge() string {
@@ -216,336 +281,523 @@ func (s *desktop) totalCatalogModelCount() int {
 	return total
 }
 
+type mpDetailTarget struct {
+	selID   string
+	provIdx int
+}
+
 // Tab 10: Model Providers — Split-pane Provider Workbench (left provider list + right model card canvas)
 // with graceful narrow collapse, full arbitrary provider support, and rich per-model capability cards.
-func (s *desktop) settingsModelProvidersPage(c *ui.Context, p palette, narrow bool) {
+func (s *desktop) settingsModelProvidersPage(_ palette, narrow bool) {
+	rx := s.rxInit()
 	s.ensureSettingsInit()
 	if s.mp.presetPicker && !s.mp.wizardOpen {
-		s.openAddProviderWizard()
+		s.initAddProviderWizardState()
 	}
 
-	s.settingsPageHeader(c, p,
-		s.tr("Model Providers"),
-		s.tr("Connect any custom or preset model provider, inspect model capabilities on cards, and route models across compatible agents."),
-		func() {
-			if s.mp.wizardOpen {
-				settingsGlassButton(c, p, "mp-close-wizard-top", s.tr("Close"), kubai.X(), true, false, false, func() {
-					s.closeAddProviderWizard()
+	ui.Dynamic(func() {
+		_ = rx.language.Get()
+		p := s.pal()
+		s.settingsPageHeader(p,
+			s.tr("Model Providers"),
+			s.tr("Connect any custom or preset model provider, inspect model capabilities on cards, and route models across compatible agents."),
+			func() {
+				ui.Show(func() bool {
+					_ = rx.mpRev.Get()
+					return s.mp.wizardOpen
+				}, func() {
+					ui.Dynamic(func() {
+						_ = rx.language.Get()
+						settingsGlassButton(s.pal(), "mp-close-wizard-top", s.tr("Close"), kubai.X(), true, false, false, func() {
+							s.closeAddProviderWizard()
+						})
+					})
+				}, func() {
+					ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
+						ui.Dynamic(func() {
+							_ = rx.probesRev.Get()
+							_ = rx.connected.Get()
+							_ = rx.language.Get()
+							settingsGlassButton(s.pal(), "mp-refresh-catalog", s.tr("Refresh models"), kubai.RefreshCw(), true, s.probing, !s.connected, func() {
+								s.probeWith(true)
+								s.bumpProbes()
+							})
+						})
+						lobeBtn(s.pal, "mp-add-provider-btn", s.trSig("Add provider"), btnOpts{
+							Variant: action.Primary,
+							Size:    ltheme.Small,
+							Icon:    kubai.Plus(),
+						}).OnClick(s.openAddProviderWizard)
+					})
 				})
-				return
-			}
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				settingsGlassButton(c, p, "mp-refresh-catalog", s.tr("Refresh models"), kubai.RefreshCw(), true, s.probing, !s.connected, func() {
-					s.probeWith(true)
-				})
-				lobeBtn(c, p, "mp-add-provider-btn", s.tr("Add provider"), btnOpts{
-					Variant: action.Primary,
-					Size:    ltheme.Small,
-					Icon:    kubai.Plus(),
-				}).OnClick(s.openAddProviderWizard)
-			})
-		},
-	)
+			},
+		)
+	})
 
-	if s.mp.wizardOpen {
-		s.settingsAddProviderWizard(c, p, narrow)
-		return
-	}
-
-	providers := s.settingsDraft.ModelProviders
-	selectedIdx := s.ensureSelectedModelProvider(providers)
-
-	renderDetail := func(selectedOrder int, detailNarrow bool) {
-		reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-		subProg, subDir, _ := s.settingsSubAnim.eval(c, "mp:"+s.mp.selectedID, selectedOrder, settingsSubRevealDur, reduceMotion, s.themeWave.active)
-		detailWrap := ui.Column(c.Key("mp-detail-" + s.mp.selectedID)).FillWidth().Gap(10)
-		if !detailNarrow {
-			detailWrap.Grow(1).FillHeight().MinHeight(0)
-		}
-		if subProg < 0.999 {
-			detailWrap.Translate((1-subProg)*12*subDir, 0).Opacity(0.20 + 0.80*subProg)
-		}
-		detailWrap.Children(func() {
-			if loginRT, isExclusiveLogin := parseExclusiveLoginProviderID(s.mp.selectedID); isExclusiveLogin {
-				s.settingsExclusiveLoginProviderDetail(c, p, loginRT, detailNarrow)
-				return
-			}
-			switch s.mp.selectedID {
-			case builtinCodexProviderID:
-				s.settingsBuiltinCodexDetail(c, p, detailNarrow)
-			default:
-				if selectedIdx >= 0 && selectedIdx < len(providers) {
-					s.settingsProviderDetailEditor(c, p, selectedIdx, detailNarrow)
-				} else {
-					s.settingsModelProvidersEmptyWelcome(c, p)
-				}
-			}
+	ui.Show(func() bool {
+		_ = rx.mpRev.Get()
+		return s.mp.wizardOpen
+	}, func() {
+		s.settingsAddProviderWizard(s.palPeek(), narrow)
+	}, func() {
+		targetMemo := ui.NewMemo(func() mpDetailTarget {
+			_ = rx.mpRev.Get()
+			_ = rx.settingsRev.Get()
+			_ = rx.probesRev.Get()
+			_ = rx.usageRev.Get()
+			providers := s.settingsDraft.ModelProviders
+			idx := s.ensureSelectedModelProvider(providers)
+			return mpDetailTarget{selID: s.mp.selectedID, provIdx: idx}
 		})
-	}
 
-	if narrow {
-		selectedOrder := s.settingsProviderStrip(c, p, providers, selectedIdx, true)
-		renderDetail(selectedOrder, true)
-		return
-	}
+		renderDetail := func(detailNarrow bool) {
+			detailWrap := ui.Column().Key("mp-detail-stage").Style(style.Width(style.Fill), style.Gap(10))
+			if !detailNarrow {
+				detailWrap.Style(style.Grow(1), style.Height(style.Fill), style.MinHeight(0))
+			}
+			s.applyTabContentReveal(
+				detailWrap,
+				"mp-detail",
+				func() string {
+					return "mp:" + targetMemo.Get().selID
+				},
+				func() int {
+					_ = targetMemo.Get()
+					return s.providerSelectedOrder(s.settingsDraft.ModelProviders)
+				},
+				settingsSubRevealDur,
+				12,
+				true,
+				s.reduceMotion,
+			)
+			detailWrap.Children(func() {
+				ui.Dynamic(func() {
+					tgt := targetMemo.Get()
+					if loginRT, isExclusiveLogin := parseExclusiveLoginProviderID(tgt.selID); isExclusiveLogin {
+						s.settingsExclusiveLoginProviderDetail(s.palPeek(), loginRT, detailNarrow)
+						return
+					}
+					switch tgt.selID {
+					case builtinCodexProviderID:
+						s.settingsBuiltinCodexDetail(s.palPeek(), detailNarrow)
+					default:
+						if tgt.provIdx >= 0 && tgt.provIdx < len(s.settingsDraft.ModelProviders) {
+							s.settingsProviderDetailEditor(s.palPeek(), tgt.provIdx, detailNarrow)
+						} else {
+							s.settingsModelProvidersEmptyWelcome(s.palPeek())
+						}
+					}
+				})
+			})
+		}
 
-	// Desktop Full-Height Left-Right Split Workbench (zero nested scrollbars or 540px clipping)
-	ui.Row(c.Key("mp-split-workbench")).FillWidth().Grow(1).MinHeight(0).Gap(14).AlignItems(ui.Stretch).Children(func() {
-		selectedOrder := s.settingsProviderSidebar(c, p, providers, selectedIdx)
-		ui.Column(c.Key("mp-right-pane")).Grow(1).FillHeight().MinWidth(0).MinHeight(0).Children(func() {
-			renderDetail(selectedOrder, false)
+		if narrow {
+			s.settingsProviderStripReactive(true, func() []domain.CustomModelProvider {
+				return s.settingsDraft.ModelProviders
+			})
+			renderDetail(true)
+			return
+		}
+
+		// Desktop Full-Height Left-Right Split Workbench (zero nested scrollbars or 540px clipping)
+		ui.Row().Key("mp-split-workbench").Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0), style.Gap(14), style.Align(style.Stretch)).Children(func() {
+			s.settingsProviderSidebar(s.palPeek(), s.settingsDraft.ModelProviders, -1)
+			ui.Column().Key("mp-right-pane").Style(style.Grow(1), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+				renderDetail(false)
+			})
 		})
 	})
 }
 
 // --- Desktop Left Provider Sidebar (Merged Cindy-style: Connected Logins + Custom Providers) ---
 
-func (s *desktop) settingsProviderSidebar(c *ui.Context, p palette, providers []domain.CustomModelProvider, selectedIdx int) int {
-	codexAcc := s.resolvedCodexHostAccount()
-	nativeCodexCount := len(s.detectedNativeCodexModels())
-	searchQ := strings.ToLower(strings.TrimSpace(s.mp.providerSearch))
+func (s *desktop) settingsProviderSidebar(_ palette, _ []domain.CustomModelProvider, _ int) int {
+	rx := s.rxInit()
+	searchSig := s.mpBoundStringSignal(
+		func() string { return s.mp.providerSearch },
+		func(v string) { s.mp.providerSearch = v },
+	)
 
-	ui.Column(c.Key("mp-provider-sidebar")).Width(224).Shrink(0).FillHeight().MinHeight(0).Radius(radiusCard).Clip().
-		Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
-		Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
-
-		// Top Search Box
-		ui.Box(c).FillWidth().Shrink(0).Padding(10, 10, 9, 10).
-			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-			s.glassSearchInput(c, p, "mp-rail-search", &s.mp.providerSearch, s.tr("Search providers…"), 30)
+	ui.Column().Key("mp-provider-sidebar").Style(
+		style.Width(224), style.NoShrink(true), style.Height(style.Fill), style.MinHeight(0),
+		style.Radius(radiusCard), style.Overflow(style.Clip), style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			return style.Of(
+				style.BorderColor(settingsGlassCardBorder(p)),
+				style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 10, Spread: 0, Color: settingsGlassCardShadow(p)}),
+			)
+		}),
+	).MaterialFunc(func() ui.Material { return settingsGlassCardMaterial(s.pal()) }).Children(func() {
+		// Top Search Box (stays persistently mounted so typing never loses focus)
+		ui.Box().Style(
+			style.Width(style.Fill), style.NoShrink(true), style.Padding(10, 10, 9, 10),
+			style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+			style.BorderWidth(0, 0, 1, 0),
+		).Children(func() {
+			s.glassSearchInput("mp-rail-search", searchSig, s.trSig("Search providers…"), 30)
 		})
 
 		// Independently scrollable Provider List (Zero duplication, zero unlogged-in accounts)
-		ui.Scroll(c.Key("mp-sidebar-scroll")).Grow(1).MinHeight(0).FillWidth().ScrollbarInsets(4, 0, 4, 0).Children(func() {
-			ui.Column(c).FillWidth().Padding(8, scrollbarGutter, 10, 8).Gap(12).Children(func() {
-				renderRow := func(item mpStripCardItem) {
-					row := ui.ButtonBase(c.Key(item.key)).Label(item.label).
-						FillWidth().Height(46).Padding(0, 9).Gap(9).Radius(radiusControl).
-						AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-					switch {
-					case item.active && p.Nebula:
-						row.Border(1, ui.Transparent).Draw(func(pt *ui.Painter, r ui.Rect) {
-							paintLiquidActivePill(pt, r, radiusControl, p, 1)
-						})
-					case item.active:
-						row.Background(p.SidebarRowSelected).Border(1, p.Accent.Alpha(0.55))
-					case row.Hovered():
-						row.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-					default:
-						row.Background(ui.Transparent).Border(1, ui.Transparent)
-					}
-					row.Children(func() {
-						tone := ""
-						if item.active {
-							tone = "accent"
-						}
-						s.mpBrandTileNamed(c, p, item.logoSlug, item.title, 26, tone)
+		ui.ScrollView().Key("mp-sidebar-scroll").Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).ScrollbarInsets(style.Pad(4, 0, 4, 0)).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(8, scrollbarGutter, 10, 8), style.Gap(12)).Children(func() {
+				ui.Dynamic(func() {
+					_ = rx.mpRev.Get()
+					_ = rx.settingsRev.Get()
+					_ = rx.probesRev.Get()
+					_ = rx.language.Get()
+					p := s.palPeek()
+					providers := s.settingsDraft.ModelProviders
+					selectedIdx := s.ensureSelectedModelProvider(providers)
+					codexAcc := s.resolvedCodexHostAccount()
+					nativeCodexCount := len(s.detectedNativeCodexModels())
+					searchQ := strings.ToLower(strings.TrimSpace(s.mp.providerSearch))
 
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(5).Children(func() {
-								txtCol := p.TextMuted
-								if item.active || row.Hovered() {
-									txtCol = p.Text
-								}
-								fw := 550
+					renderRow := func(item mpStripCardItem) {
+						hovered := ui.NewSignal(false)
+						row := ui.ButtonBase().Key(item.key).Label(item.label).Style(
+							style.Width(style.Fill), style.Height(46), style.Padding(0, 9), style.Gap(9),
+							style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start),
+							style.Cursor(style.CursorPointer), style.BorderWidth(1),
+							s.palStyle(func(cp palette) style.Attr {
 								if item.active {
-									fw = 620
+									if cp.Nebula {
+										return style.Of(
+											style.Background(style.Transparent),
+											style.BorderColor(style.Transparent),
+											cp.TransitionAttr,
+										)
+									}
+									return style.Of(
+										style.Background(cp.SidebarRowSelected),
+										style.BorderColor(cp.Accent.Alpha(0.55)),
+										cp.TransitionAttr,
+									)
 								}
-								ui.Text(c, item.title).FontSize(12.5).FontWeight(fw).TextColor(txtCol).
-									SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-								if item.countStr != "" {
-									cntCol := p.TextSubtle
+								return style.Of(
+									style.Background(style.Transparent),
+									style.BorderColor(style.Transparent),
+									style.Hover(
+										style.Background(settingsGlassHoverBg(cp)),
+										style.BorderColor(settingsGlassHoverBorder(cp)),
+									),
+									cp.TransitionAttr,
+								)
+							}),
+						)
+						row.OnHover(func(in bool) { hovered.Set(in) })
+						if item.active {
+							ui.Effect(func() {
+								_ = s.pal()
+								row.Repaint()
+							})
+							row.Draw(func(pt *ui.Painter, r ui.Rect) {
+								cp := s.palPeek()
+								if cp.Nebula {
+									paintLiquidActivePill(pt, r, radiusControl, cp, 1)
+								}
+							})
+						}
+						row.Children(func() {
+							tone := ""
+							if item.active {
+								tone = "accent"
+							}
+							s.mpBrandTileNamed(p, item.logoSlug, item.title, 26, tone)
+
+							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+								ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(5)).Children(func() {
+									fw := style.Weight(550)
 									if item.active {
-										cntCol = p.Accent
+										fw = 620
 									}
-									ui.Text(c, item.countStr).Font(p.CodeFont).FontFeatures("tnum").
-										FontSize(11).FontWeight(580).TextColor(cntCol).SingleLine().Shrink(0)
-								} else if item.dotColor != nil {
-									ui.Box(c).Size(6, 6).Radius(3).Background(*item.dotColor).Shrink(0)
-								}
-							})
-							ui.Text(c, item.sub).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-						})
-					}).OnClick(item.onClick)
-				}
-
-				// === Group 1: Connected Subscriptions & Account Logins (ONLY logged-in accounts!) ===
-				type loginProviderEntry struct {
-					rtID     string
-					targetID string
-					title    string
-					logoSlug string
-					keywords string
-				}
-				allLoginCandidates := []loginProviderEntry{
-					{rtID: "codex", targetID: builtinCodexProviderID, title: "OpenAI (Codex)", logoSlug: "openai", keywords: "openai codex chatgpt oauth subscription"},
-					{rtID: "claude", targetID: builtinClaudeProviderID, title: "Claude Code", logoSlug: "claude", keywords: "claude code oauth anthropic subscription"},
-					{rtID: "agy", targetID: builtinAGYProviderID, title: "AGY", logoSlug: "agy", keywords: "agy google antigravity gemini login"},
-					{rtID: "dim", targetID: builtinDimProviderID, title: "DimAgent", logoSlug: "dim", keywords: "dim dimagent native login"},
-				}
-
-				var visibleLogins []loginProviderEntry
-				for _, le := range allLoginCandidates {
-					if !s.isLoginAccountConnected(le.rtID) {
-						continue
-					}
-					if searchQ == "" ||
-						strings.Contains(strings.ToLower(le.title), searchQ) ||
-						strings.Contains(le.keywords, searchQ) {
-						visibleLogins = append(visibleLogins, le)
-					}
-				}
-				if len(visibleLogins) > 0 {
-					ui.Column(c).FillWidth().Gap(3).Children(func() {
-						ui.Text(c, s.tr("Subscriptions & logins")).FontSize(11).FontWeight(620).
-							TextColor(p.TextSubtle).Padding(2, 6, 3, 6).SingleLine()
-
-						for _, le := range visibleLogins {
-							item := le
-							dot := p.Success
-							var sub string
-							var modelCnt int
-							if item.rtID == "codex" {
-								modelCnt = nativeCodexCount
-								sub = s.formatLoginAccountSidebarSub("codex", codexAcc, modelCnt)
-							} else {
-								modelCnt = len(s.detectedExclusiveLoginModels(item.rtID))
-								acc := s.resolvedExclusiveLoginAccount(item.rtID)
-								sub = s.formatLoginAccountSidebarSub(item.rtID, acc, modelCnt)
-							}
-							renderRow(mpStripCardItem{
-								id:       item.targetID,
-								key:      "mp-rail-login-" + item.rtID,
-								label:    item.title,
-								title:    item.title,
-								sub:      sub,
-								logoSlug: item.logoSlug,
-								dotColor: &dot,
-								active:   s.mp.selectedID == item.targetID,
-								onClick:  func() { s.selectModelProvider(item.targetID) },
-							})
-						}
-					})
-				}
-
-				// === Group 2: Custom Providers (API Keys, Relays, Local Runtimes & Gateways) ===
-				var filteredProvs []int
-				for i := range providers {
-					prov := providers[i]
-					if searchQ != "" &&
-						!strings.Contains(strings.ToLower(prov.Name), searchQ) &&
-						!strings.Contains(strings.ToLower(prov.ID), searchQ) &&
-						!strings.Contains(strings.ToLower(prov.BaseURL), searchQ) {
-						continue
-					}
-					filteredProvs = append(filteredProvs, i)
-				}
-
-				if len(filteredProvs) > 0 || (len(providers) == 0 && searchQ == "") {
-					ui.Column(c).FillWidth().Gap(3).Children(func() {
-						ui.Row(c).FillWidth().Padding(2, 6, 3, 6).AlignItems(ui.Center).Gap(5).Children(func() {
-							hdr := s.tr("Custom providers")
-							if len(providers) > 0 {
-								hdr = fmt.Sprintf("%s (%d)", hdr, len(providers))
-							}
-							ui.Text(c, hdr).FontSize(11).FontWeight(620).TextColor(p.TextSubtle).SingleLine().Grow(1).MinWidth(0)
-							miniAdd := ui.ButtonBase(c.Key("mp-rail-quick-add")).Label(s.tr("Add provider")).
-								Size(21, 21).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-							if miniAdd.Hovered() {
-								miniAdd.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.35))
-							} else {
-								miniAdd.Border(1, ui.Transparent)
-							}
-							miniAdd.Children(func() {
-								icCol := p.IconMuted
-								if miniAdd.Hovered() {
-									icCol = p.Accent
-								}
-								ui.Icon(c, kubai.Plus()).FontSize(12).TextColor(icCol)
-							}).OnClick(s.openAddProviderWizard)
-							overlay.Tooltip(c, miniAdd, s.tr("Add provider"), overlay.TooltipProps{})
-						})
-
-						if len(providers) == 0 && searchQ == "" {
-							emptyBtn := ui.ButtonBase(c.Key("mp-rail-empty-add")).Label(s.tr("Add any provider")).
-								FillWidth().Padding(12, 10).Gap(5).Radius(10).Column().AlignItems(ui.Center).
-								Cursor(ui.CursorPointer).Transition(p.Transition)
-							if emptyBtn.Hovered() {
-								emptyBtn.Background(p.AccentSurface.Alpha(0.45)).Border(1, p.Accent.Alpha(0.45))
-							} else {
-								emptyBtn.Background(settingsGlassTint(p, 0.32, 0.24)).Border(1, p.BorderSubtle)
-							}
-							emptyBtn.Children(func() {
-								ui.Box(c).Size(26, 26).Radius(7).Center().Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).Children(func() {
-									ui.Icon(c, kubai.Plus()).FontSize(13).TextColor(p.Accent)
+									ui.Text(item.title).Style(
+										style.FontSize(12.5), style.FontWeight(fw),
+										style.TextColor(func() style.Color {
+											cp := s.pal()
+											if item.active || hovered.Get() {
+												return cp.Text
+											}
+											return cp.TextMuted
+										}),
+										style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+									)
+									if item.countStr != "" {
+										ui.Text(item.countStr).Style(
+											style.Font(func() string { return s.pal().CodeFont }),
+											style.FontFeatures("tnum"), style.FontSize(11), style.FontWeight(580),
+											style.TextColor(func() style.Color {
+												cp := s.pal()
+												if item.active {
+													return cp.Accent
+												}
+												return cp.TextSubtle
+											}),
+											style.SingleLine(true), style.NoShrink(true),
+										)
+									} else if item.dotColor != nil {
+										dotFn := item.dotColorFn
+										if dotFn != nil {
+											ui.Box().Style(style.Width(6), style.Height(6), style.Radius(3), style.Background(dotFn), style.NoShrink(true))
+										} else {
+											dot := *item.dotColor
+											ui.Box().Style(style.Width(6), style.Height(6), style.Radius(3), style.Background(dot), style.NoShrink(true))
+										}
+									}
 								})
-								ui.Text(c, s.tr("Add any provider")).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine()
-								ui.Text(c, s.tr("OpenAI, Anthropic, Gemini, relays, Ollama, Magpie…")).
-									FontSize(10.5).LineHeight(1.38).TextColor(p.TextSubtle).TextAlign(ui.Center)
-							}).OnClick(s.openAddProviderWizard)
-						} else {
-							for _, idx := range filteredProvs {
-								prov := providers[idx]
-								enabledCnt := 0
-								for _, m := range prov.Models {
-									if m.Enabled {
-										enabledCnt++
-									}
+								ui.Text(item.sub).Style(
+									style.FontSize(11),
+									style.TextColor(s.palColor(func(cp palette) style.Color { return cp.TextSubtle })),
+									style.SingleLine(true), style.Ellipsis("…"),
+								)
+							})
+						}).OnClick(item.onClick)
+					}
+
+					// === Group 1: Connected Subscriptions & Account Logins (ONLY logged-in accounts!) ===
+					type loginProviderEntry struct {
+						rtID     string
+						targetID string
+						title    string
+						logoSlug string
+						keywords string
+					}
+					allLoginCandidates := []loginProviderEntry{
+						{rtID: "codex", targetID: builtinCodexProviderID, title: "OpenAI (Codex)", logoSlug: "openai", keywords: "openai codex chatgpt oauth subscription"},
+						{rtID: "claude", targetID: builtinClaudeProviderID, title: "Claude Code", logoSlug: "claude", keywords: "claude code oauth anthropic subscription"},
+						{rtID: "agy", targetID: builtinAGYProviderID, title: "AGY", logoSlug: "agy", keywords: "agy google antigravity gemini login"},
+						{rtID: "dim", targetID: builtinDimProviderID, title: "DimAgent", logoSlug: "dim", keywords: "dim dimagent native login"},
+					}
+
+					var visibleLogins []loginProviderEntry
+					for _, le := range allLoginCandidates {
+						if !s.isLoginAccountConnected(le.rtID) {
+							continue
+						}
+						if searchQ == "" ||
+							strings.Contains(strings.ToLower(le.title), searchQ) ||
+							strings.Contains(le.keywords, searchQ) {
+							visibleLogins = append(visibleLogins, le)
+						}
+					}
+					if len(visibleLogins) > 0 {
+						ui.Column().Style(style.Width(style.Fill), style.Gap(3)).Children(func() {
+							ui.Text(s.tr("Subscriptions & logins")).Style(
+								style.FontSize(11), style.FontWeight(620),
+								style.TextColor(s.palColor(func(cp palette) style.Color { return cp.TextSubtle })),
+								style.Padding(2, 6, 3, 6), style.SingleLine(true),
+							)
+
+							for _, le := range visibleLogins {
+								item := le
+								dot := p.Success
+								var sub string
+								var modelCnt int
+								if item.rtID == "codex" {
+									modelCnt = nativeCodexCount
+									sub = s.formatLoginAccountSidebarSub("codex", codexAcc, modelCnt)
+								} else {
+									modelCnt = len(s.detectedExclusiveLoginModels(item.rtID))
+									acc := s.resolvedExclusiveLoginAccount(item.rtID)
+									sub = s.formatLoginAccountSidebarSub(item.rtID, acc, modelCnt)
 								}
-								dot := p.TextSubtle.Alpha(0.42)
-								if prov.Enabled {
-									dot = p.Success
-								}
-								sub := fmt.Sprintf("%s · %s", providerProtocolShortLabelFor(s, prov.API), fmt.Sprintf(s.tr("%d models"), enabledCnt))
-								provID := prov.ID
 								renderRow(mpStripCardItem{
-									id:       provID,
-									key:      "mp-rail-" + provID,
-									label:    prov.Name,
-									title:    prov.Name,
-									sub:      sub,
-									logoSlug: provID,
-									dotColor: &dot,
-									active:   idx == selectedIdx && s.mp.selectedID == provID,
-									onClick:  func() { s.selectModelProvider(provID) },
+									id:         item.targetID,
+									key:        "mp-rail-login-" + item.rtID,
+									label:      item.title,
+									title:      item.title,
+									sub:        sub,
+									logoSlug:   item.logoSlug,
+									dotColor:   &dot,
+									dotColorFn: s.palColor(func(cp palette) style.Color { return cp.Success }),
+									active:     s.mp.selectedID == item.targetID,
+									onClick:    func() { s.selectModelProvider(item.targetID) },
 								})
 							}
-						}
-					})
-				}
+						})
+					}
 
-				if len(visibleLogins) == 0 && len(filteredProvs) == 0 && searchQ != "" {
-					ui.Row(c.Key("mp-sidebar-empty")).FillWidth().Padding(12, 6).Justify(ui.Center).Children(func() {
-						ui.Text(c, s.tr("No matching providers")).FontSize(11.5).TextColor(p.TextSubtle)
-					})
-				}
+					// === Group 2: Custom Providers (API Keys, Relays, Local Runtimes & Gateways) ===
+					var filteredProvs []int
+					for i := range providers {
+						prov := providers[i]
+						if searchQ != "" &&
+							!strings.Contains(strings.ToLower(prov.Name), searchQ) &&
+							!strings.Contains(strings.ToLower(prov.ID), searchQ) &&
+							!strings.Contains(strings.ToLower(prov.BaseURL), searchQ) {
+							continue
+						}
+						filteredProvs = append(filteredProvs, i)
+					}
+
+					if len(filteredProvs) > 0 || (len(providers) == 0 && searchQ == "") {
+						ui.Column().Style(style.Width(style.Fill), style.Gap(3)).Children(func() {
+							ui.Row().Style(style.Width(style.Fill), style.Padding(2, 6, 3, 6), style.Align(style.Center), style.Gap(5)).Children(func() {
+								hdr := s.tr("Custom providers")
+								if len(providers) > 0 {
+									hdr = fmt.Sprintf("%s (%d)", hdr, len(providers))
+								}
+								ui.Text(hdr).Style(
+									style.FontSize(11), style.FontWeight(620),
+									style.TextColor(s.palColor(func(cp palette) style.Color { return cp.TextSubtle })),
+									style.SingleLine(true), style.Grow(1), style.MinWidth(0),
+								)
+								miniAdd := ui.ButtonBase().Key("mp-rail-quick-add").Label(s.trSig("Add provider")).Style(
+									style.Width(21), style.Height(21), style.Radius(5),
+									style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+									style.Cursor(style.CursorPointer), style.BorderWidth(1),
+									s.palStyle(func(cp palette) style.Attr {
+										return style.Of(
+											style.BorderColor(style.Transparent),
+											style.TextColor(cp.IconMuted),
+											style.Hover(
+												style.Background(cp.AccentSurface),
+												style.BorderColor(cp.Accent.Alpha(0.35)),
+												style.TextColor(cp.Accent),
+											),
+											cp.TransitionAttr,
+										)
+									}),
+								)
+								miniAdd.Children(func() {
+									ui.Icon(kubai.Plus()).Style(style.FontSize(12))
+								}).OnClick(s.openAddProviderWizard)
+								overlay.Tooltip(miniAdd, s.trSig("Add provider"), overlay.TooltipProps{})
+							})
+
+							if len(providers) == 0 && searchQ == "" {
+								emptyBtn := ui.ButtonBase().Key("mp-rail-empty-add").Label(s.trSig("Add any provider")).Style(
+									style.Width(style.Fill), style.Padding(12, 10), style.Gap(5), style.Radius(10),
+									style.Direction(style.Vertical), style.Align(style.Center), style.Cursor(style.CursorPointer),
+									style.BorderWidth(1),
+									s.palStyle(func(cp palette) style.Attr {
+										return style.Of(
+											style.Background(settingsGlassTint(cp, 0.32, 0.24)),
+											style.BorderColor(cp.BorderSubtle),
+											style.Hover(
+												style.Background(cp.AccentSurface.Alpha(0.45)),
+												style.BorderColor(cp.Accent.Alpha(0.45)),
+											),
+											cp.TransitionAttr,
+										)
+									}),
+								)
+								emptyBtn.Children(func() {
+									ui.Box().Style(
+										style.Width(26), style.Height(26), style.Radius(7),
+										style.Align(style.Center), style.Justify(style.Center),
+										style.BorderWidth(1),
+										s.palStyle(func(cp palette) style.Attr {
+											return style.Of(
+												style.Background(cp.AccentSurface),
+												style.BorderColor(cp.Accent.Alpha(0.28)),
+											)
+										}),
+									).Children(func() {
+										ui.Icon(kubai.Plus()).Style(
+											style.FontSize(13),
+											style.TextColor(s.palColor(func(cp palette) style.Color { return cp.Accent })),
+										)
+									})
+									ui.Text(s.trSig("Add any provider")).Style(
+										style.FontSize(12), style.FontWeight(600),
+										style.TextColor(s.palColor(func(cp palette) style.Color { return cp.Text })),
+										style.SingleLine(true),
+									)
+									ui.Text(s.trSig("OpenAI, Anthropic, Gemini, relays, Ollama, Magpie…")).Style(
+										style.FontSize(10.5), style.LineHeight(1.38),
+										style.TextColor(s.palColor(func(cp palette) style.Color { return cp.TextSubtle })),
+										style.TextAlign(style.Center),
+									)
+								}).OnClick(s.openAddProviderWizard)
+							} else {
+								for _, idx := range filteredProvs {
+									prov := providers[idx]
+									enabledCnt := 0
+									for _, m := range prov.Models {
+										if m.Enabled {
+											enabledCnt++
+										}
+									}
+									provEnabled := prov.Enabled
+									dot := p.TextSubtle.Alpha(0.42)
+									if provEnabled {
+										dot = p.Success
+									}
+									sub := fmt.Sprintf("%s · %s", providerProtocolShortLabelFor(s, prov.API), fmt.Sprintf(s.tr("%d models"), enabledCnt))
+									provID := prov.ID
+									renderRow(mpStripCardItem{
+										id:       provID,
+										key:      "mp-rail-" + provID,
+										label:    prov.Name,
+										title:    prov.Name,
+										sub:      sub,
+										logoSlug: provID,
+										dotColor: &dot,
+										dotColorFn: func() style.Color {
+											cp := s.pal()
+											if provEnabled {
+												return cp.Success
+											}
+											return cp.TextSubtle.Alpha(0.42)
+										},
+										active:  idx == selectedIdx && s.mp.selectedID == provID,
+										onClick: func() { s.selectModelProvider(provID) },
+									})
+								}
+							}
+						})
+					}
+
+					if len(visibleLogins) == 0 && len(filteredProvs) == 0 && searchQ != "" {
+						ui.Row().Key("mp-sidebar-empty").Style(style.Width(style.Fill), style.Padding(12, 6), style.Justify(style.Center)).Children(func() {
+							ui.Text(s.trSig("No matching providers")).Style(
+								style.FontSize(11.5),
+								style.TextColor(s.palColor(func(cp palette) style.Color { return cp.TextSubtle })),
+							)
+						})
+					}
+				})
 			})
 		})
 
 		// Pinned Bottom Add Provider CTA when user already has providers
-		if len(providers) > 0 {
-			ui.Box(c).FillWidth().Shrink(0).Padding(8, 9, 9, 9).BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-				addBtn := ui.ButtonBase(c.Key("mp-sidebar-add-btn")).Label(s.tr("Add provider")).
-					FillWidth().Height(32).Gap(5).Radius(8).AlignItems(ui.Center).Justify(ui.Center).
-					Cursor(ui.CursorPointer).Transition(p.Transition)
-				if addBtn.Hovered() {
-					addBtn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.42))
-				} else {
-					addBtn.Background(settingsGlassControlBg(p, false)).Border(1, p.Border)
-				}
+		ui.Show(func() bool {
+			_ = rx.mpRev.Get()
+			_ = rx.settingsRev.Get()
+			return len(s.settingsDraft.ModelProviders) > 0
+		}, func() {
+			ui.Box().Style(
+				style.Width(style.Fill), style.NoShrink(true), style.Padding(8, 9, 9, 9),
+				style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+				style.BorderWidth(1, 0, 0, 0),
+			).Children(func() {
+				addBtn := ui.ButtonBase().Key("mp-sidebar-add-btn").Label(s.trSig("Add provider")).Style(
+					style.Width(style.Fill), style.Height(32), style.Gap(5), style.Radius(8),
+					style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+					style.BorderWidth(1),
+					s.palStyle(func(p palette) style.Attr {
+						return style.Of(
+							style.Background(settingsGlassControlBg(p, false)),
+							style.BorderColor(p.Border),
+							style.TextColor(p.Text),
+							style.Hover(
+								style.Background(p.AccentSurface),
+								style.BorderColor(p.Accent.Alpha(0.42)),
+								style.TextColor(p.Accent),
+							),
+							p.TransitionAttr,
+						)
+					}),
+				)
 				addBtn.Children(func() {
-					fg := p.Text
-					if addBtn.Hovered() {
-						fg = p.Accent
-					}
-					ui.Icon(c, kubai.Plus()).FontSize(13).TextColor(fg).Shrink(0)
-					ui.Text(c, s.tr("Add provider")).FontSize(12).FontWeight(560).TextColor(fg).SingleLine()
+					ui.Icon(kubai.Plus()).Style(style.FontSize(13), style.NoShrink(true))
+					ui.Text(s.trSig("Add provider")).Style(style.FontSize(12), style.FontWeight(560), style.SingleLine(true))
 				}).OnClick(s.openAddProviderWizard)
 			})
-		}
+		})
 	})
 
-	return s.providerSelectedOrder(providers)
+	return s.providerSelectedOrder(s.settingsDraft.ModelProviders)
 }
 
 func (s *desktop) providerSelectedOrder(providers []domain.CustomModelProvider) int {
@@ -570,82 +822,81 @@ func (s *desktop) providerSelectedOrder(providers []domain.CustomModelProvider) 
 // --- Narrow / Compact Horizontal Provider Card Strip (keeps animated grid reflow continuity) ---
 
 type mpStripCardItem struct {
-	id       string
-	key      string
-	label    string
-	title    string
-	sub      string
-	logoSlug string
-	useLayer bool
-	dotColor *ui.Color
-	countStr string
-	active   bool
-	onClick  func()
+	id         string
+	key        string
+	label      string
+	title      string
+	sub        string
+	logoSlug   string
+	useLayer   bool
+	dotColor   *style.Color
+	dotColorFn func() style.Color
+	countStr   string
+	active     bool
+	onClick    func()
 }
 
-func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []domain.CustomModelProvider, selectedIdx int, narrow bool) int {
-	if s.mp.agentFilter != "" && !domain.IsCustomProviderEligibleRuntime(s.mp.agentFilter) {
-		s.mp.agentFilter = ""
-	}
-	codexAcc := s.resolvedCodexHostAccount()
-	codexLoggedIn := s.isLoginAccountConnected("codex")
-	bridgeOn := s.settingsDraft.IsCodexPiBridgeEnabled()
-	nativeCodexCount := len(s.detectedNativeCodexModels())
-	syncedIDs := codexSyncedRuntimeIDs()
+type mpStripComputed struct {
+	items   []mpStripCardItem
+	cols    int
+	itemIDs []string
+}
 
-	agentFilter := strings.ToLower(strings.TrimSpace(s.mp.agentFilter))
-	searchQ := strings.ToLower(strings.TrimSpace(s.mp.providerSearch))
-	reduceMotion := s.reduceMotion(c)
+func (s *desktop) settingsProviderStrip(_ palette, providers []domain.CustomModelProvider, _ int, narrow bool) int {
+	return s.settingsProviderStripReactive(narrow, func() []domain.CustomModelProvider {
+		return providers
+	})
+}
 
-	stripWrap := ui.Column(c.Key("mp-provider-strip-wrap")).FillWidth().Gap(10)
-	stripWrap.Children(func() {
-		ui.Row(c.Key("mp-strip-toolbar")).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-			ui.Text(c, s.tr("Providers")).FontSize(12).FontWeight(620).TextColor(p.TextSubtle).Padding(0, 4, 0, 2).SingleLine()
-			ui.Box(c).Size(3, 3).Radius(2).Background(p.BorderStrong).Shrink(0)
-			ui.Text(c, s.tr("Agent filter")).FontSize(11.5).FontWeight(540).TextColor(p.TextSubtle).SingleLine()
+func (s *desktop) settingsProviderStripReactive(narrow bool, getProviders func() []domain.CustomModelProvider) int {
+	rx := s.rxInit()
+	const cardH float32 = 58
 
-			s.mpAgentLensPill(c, p, "mp-agent-filter-clear", "", s.tr("All"), s.mp.agentFilter == "", func() {
-				s.mp.agentFilter = ""
-			})
-			for _, desc := range domain.CustomProviderRuntimes() {
-				rt := desc.ID
-				active := s.mp.agentFilter == rt
-				s.mpAgentLensPill(c, p, "mp-compat-"+rt, rt, runtimeName(rt), active, func() {
-					if s.mp.agentFilter == rt {
-						s.mp.agentFilter = ""
-					} else {
-						s.mp.agentFilter = rt
-					}
-				})
-			}
+	searchSig := s.mpBoundStringSignal(
+		func() string { return s.mp.providerSearch },
+		func(v string) { s.mp.providerSearch = v },
+	)
 
-			ui.Spacer(c)
+	computeStrip := func() mpStripComputed {
+		_ = rx.mpRev.Get()
+		_ = rx.settingsRev.Get()
+		_ = rx.probesRev.Get()
+		_ = rx.language.Get()
+		p := s.palPeek()
+		providers := getProviders()
+		selectedIdx := s.ensureSelectedModelProvider(providers)
 
-			if len(providers) >= 4 || searchQ != "" {
-				ui.Box(c).Width(196).Shrink(0).Children(func() {
-					s.glassSearchInput(c, p, "mp-rail-search", &s.mp.providerSearch, s.tr("Search providers…"), 28)
-				})
-			}
-		})
+		af := strings.ToLower(strings.TrimSpace(s.mp.agentFilter))
+		if af != "" && !domain.IsCustomProviderEligibleRuntime(af) {
+			af = ""
+		}
+		searchQ := strings.ToLower(strings.TrimSpace(s.mp.providerSearch))
+
+		codexAcc := s.resolvedCodexHostAccount()
+		codexLoggedIn := s.isLoginAccountConnected("codex")
+		bridgeOn := s.settingsDraft.IsCodexPiBridgeEnabled()
+		nativeCodexCount := len(s.detectedNativeCodexModels())
+		syncedIDs := codexSyncedRuntimeIDs()
 
 		var items []mpStripCardItem
 
 		// 1. Connected Subscriptions & Logins (only genuinely logged-in accounts)
 		if codexLoggedIn &&
-			(agentFilter == "" || agentFilter == "codex" || (bridgeOn && slices.Contains(syncedIDs, agentFilter))) &&
+			(af == "" || af == "codex" || (bridgeOn && slices.Contains(syncedIDs, af))) &&
 			(searchQ == "" || strings.Contains("openai codex", searchQ)) {
 			dot := p.Success
 			sub := s.formatLoginAccountSidebarSub("codex", codexAcc, nativeCodexCount)
 			items = append(items, mpStripCardItem{
-				id:       builtinCodexProviderID,
-				key:      "mp-rail-login-codex",
-				label:    "OpenAI (Codex)",
-				title:    "OpenAI (Codex)",
-				sub:      sub,
-				logoSlug: "openai",
-				dotColor: &dot,
-				active:   s.mp.selectedID == builtinCodexProviderID,
-				onClick:  func() { s.selectModelProvider(builtinCodexProviderID) },
+				id:         builtinCodexProviderID,
+				key:        "mp-rail-login-codex",
+				label:      "OpenAI (Codex)",
+				title:      "OpenAI (Codex)",
+				sub:        sub,
+				logoSlug:   "openai",
+				dotColor:   &dot,
+				dotColorFn: s.palColor(func(cp palette) style.Color { return cp.Success }),
+				active:     s.mp.selectedID == builtinCodexProviderID,
+				onClick:    func() { s.selectModelProvider(builtinCodexProviderID) },
 			})
 		}
 
@@ -662,7 +913,7 @@ func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []do
 			if !s.isLoginAccountConnected(item.rtID) {
 				continue
 			}
-			if agentFilter != "" && agentFilter != item.rtID {
+			if af != "" && af != item.rtID {
 				continue
 			}
 			if searchQ != "" && !strings.Contains(strings.ToLower(item.title), searchQ) {
@@ -673,15 +924,16 @@ func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []do
 			acc := s.resolvedExclusiveLoginAccount(item.rtID)
 			sub := s.formatLoginAccountSidebarSub(item.rtID, acc, len(models))
 			items = append(items, mpStripCardItem{
-				id:       item.targetID,
-				key:      "mp-rail-login-" + item.rtID,
-				label:    item.title,
-				title:    item.title,
-				sub:      sub,
-				logoSlug: item.rtID,
-				dotColor: &dot,
-				active:   s.mp.selectedID == item.targetID,
-				onClick:  func() { s.selectModelProvider(item.targetID) },
+				id:         item.targetID,
+				key:        "mp-rail-login-" + item.rtID,
+				label:      item.title,
+				title:      item.title,
+				sub:        sub,
+				logoSlug:   item.rtID,
+				dotColor:   &dot,
+				dotColorFn: s.palColor(func(cp palette) style.Color { return cp.Success }),
+				active:     s.mp.selectedID == item.targetID,
+				onClick:    func() { s.selectModelProvider(item.targetID) },
 			})
 		}
 
@@ -690,7 +942,7 @@ func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []do
 			idx := i
 			prov := providers[idx]
 			norm := prov.Clone()
-			if agentFilter != "" && !norm.SupportsRuntime(agentFilter) && !slices.Contains(norm.Agents, agentFilter) {
+			if af != "" && !norm.SupportsRuntime(af) && !slices.Contains(norm.Agents, af) {
 				continue
 			}
 			if searchQ != "" &&
@@ -705,8 +957,9 @@ func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []do
 					enabledCnt++
 				}
 			}
+			provEnabled := prov.Enabled
 			dot := p.TextSubtle.Alpha(0.42)
-			if prov.Enabled {
+			if provEnabled {
 				dot = p.Success
 			}
 			sub := fmt.Sprintf("%s · %s", providerProtocolShortLabelFor(s, prov.API), fmt.Sprintf(s.tr("%d models"), enabledCnt))
@@ -719,20 +972,16 @@ func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []do
 				sub:      sub,
 				logoSlug: provID,
 				dotColor: &dot,
-				active:   idx == selectedIdx && s.mp.selectedID == provID,
-				onClick:  func() { s.selectModelProvider(provID) },
+				dotColorFn: func() style.Color {
+					cp := s.pal()
+					if provEnabled {
+						return cp.Success
+					}
+					return cp.TextSubtle.Alpha(0.42)
+				},
+				active:  idx == selectedIdx && s.mp.selectedID == provID,
+				onClick: func() { s.selectModelProvider(provID) },
 			})
-		}
-
-		const cardH float32 = 58
-		if len(items) == 0 {
-			beginGridReflow(c, stripWrap, "mp-provider-grid", nil, 0, cardH, 8, narrow, reduceMotion, s.themeWave.active)
-			ui.Row(c.Key("mp-provider-empty")).FillWidth().Padding(14, 16).Radius(12).AlignItems(ui.Center).Justify(ui.Center).
-				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
-				Transition(searchEmptyStateTransition(p, reduceMotion, s.themeWave.active)).Children(func() {
-				ui.Text(c, s.tr("No matching providers")).FontSize(12.5).TextColor(p.TextSubtle)
-			})
-			return
 		}
 
 		cols := len(items)
@@ -740,184 +989,389 @@ func (s *desktop) settingsProviderStrip(c *ui.Context, p palette, providers []do
 			cols = min(len(items), 2)
 		} else if cols > 4 {
 			cols = 4
-		} else if cols < 3 {
+		} else if cols < 3 && cols > 0 {
 			cols = 3
 		}
 		itemIDs := make([]string, len(items))
 		for i, it := range items {
 			itemIDs[i] = it.id
 		}
-		reflow := beginGridReflow(c, stripWrap, "mp-provider-grid", itemIDs, cols, cardH, 8, narrow, reduceMotion, s.themeWave.active)
+		return mpStripComputed{items: items, cols: cols, itemIDs: itemIDs}
+	}
 
-		ui.Column(c.Key("mp-provider-strip")).FillWidth().Gap(8).Children(func() {
-			for rowStart := 0; rowStart < len(items); rowStart += cols {
-				rowEnd := min(rowStart+cols, len(items))
-				rowIdx := rowStart / cols
-				ui.Row(c.Key(fmt.Sprintf("mp-provider-row-%d", rowIdx))).FillWidth().Gap(8).Children(func() {
-					for colIdx, it := range items[rowStart:rowEnd] {
-						cardItem := it
-						card := ui.ButtonBase(c.Key(cardItem.key)).Label(cardItem.label).
-							Grow(1).Basis(0).MinWidth(0).Height(cardH).
-							Padding(0, 12).Gap(10).Radius(12).AlignItems(ui.Center).
-							Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-						reflow.apply(card, cardItem.id, rowIdx, colIdx)
-						switch {
-						case cardItem.active && p.Nebula:
-							card.Background(p.AccentSurface).Border(1.5, p.Accent)
-							card.Shadow(0, 4, 14, 0, p.Accent.Alpha(0.14))
-						case cardItem.active:
-							card.Background(p.SidebarRowSelected).Border(1.5, p.Accent)
-						case card.Hovered():
-							card.Background(settingsGlassControlBg(p, true)).Border(1.5, p.BorderStrong)
-						default:
-							card.Background(settingsGlassTint(p, 0.58, 0.52)).Border(1.5, p.Border)
-						}
+	stripMemo := ui.NewMemoFunc(computeStrip, nil)
 
-						card.Children(func() {
-							if cardItem.useLayer {
-								tileBg, tileBd, iconCol := settingsGlassTint(p, 0.62, 0.44), p.BorderSubtle, p.Text
-								if cardItem.active {
-									tileBg, tileBd, iconCol = p.Accent.Alpha(0.12), p.Accent.Alpha(0.30), p.Accent
-								}
-								ui.Box(c).Size(30, 30).Radius(8).Center().Shrink(0).
-									Background(tileBg).Border(1, tileBd).Children(func() {
-									ui.Icon(c, kubai.Layers()).FontSize(15).TextColor(iconCol)
-								})
-							} else {
-								tone := ""
-								if cardItem.active {
-									tone = "accent"
-								}
-								s.mpBrandTileNamed(c, p, cardItem.logoSlug, cardItem.title, 30, tone)
-							}
+	stripWrap := ui.Column().Key("mp-provider-strip-wrap").Style(style.Width(style.Fill), style.Gap(10))
+	reflow := newGridReflow(stripWrap, "mp-provider-grid", func() gridReflowSpec {
+		st := stripMemo.Get()
+		return gridReflowSpec{
+			ItemIDs:      st.itemIDs,
+			Cols:         st.cols,
+			CardH:        cardH,
+			Gap:          8,
+			Narrow:       narrow,
+			ReduceMotion: s.reduceMotion(),
+			Instant:      s.themeWaveActive(),
+		}
+	})
 
-							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-									txtCol := p.TextMuted
-									if cardItem.active || card.Hovered() {
-										txtCol = p.Text
-									}
-									ui.Text(c, cardItem.title).FontSize(13).FontWeight(580).TextColor(txtCol).
-										SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-									if cardItem.countStr != "" {
-										cntCol := p.TextSubtle
-										if cardItem.active {
-											cntCol = p.Accent
-										}
-										ui.Text(c, cardItem.countStr).Font(p.CodeFont).FontFeatures("tnum").
-											FontSize(11).FontWeight(560).TextColor(cntCol).SingleLine().Shrink(0)
-									} else if cardItem.dotColor != nil {
-										ui.Box(c).Size(6, 6).Radius(3).Background(*cardItem.dotColor).Shrink(0)
-									}
-								})
-								ui.Text(c, cardItem.sub).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-							})
-						}).OnClick(cardItem.onClick)
+	stripWrap.Children(func() {
+		ui.Row().Key("mp-strip-toolbar").Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+			ui.Text(s.trSig("Providers")).Style(
+				style.FontSize(12), style.FontWeight(620),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+				style.Padding(0, 4, 0, 2), style.SingleLine(true),
+			)
+			ui.Box().Style(
+				style.Width(3), style.Height(3), style.Radius(2),
+				style.Background(s.palColor(func(p palette) style.Color { return p.BorderStrong })),
+				style.NoShrink(true),
+			)
+			ui.Text(s.trSig("Agent filter")).Style(
+				style.FontSize(11.5), style.FontWeight(540),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+				style.SingleLine(true),
+			)
+
+			s.mpAgentLensPill(s.palPeek(), "mp-agent-filter-clear", "", s.trSig("All"), func() bool {
+				_ = rx.mpRev.Get()
+				af := strings.TrimSpace(s.mp.agentFilter)
+				return af == "" || !domain.IsCustomProviderEligibleRuntime(af)
+			}, func() {
+				s.mp.agentFilter = ""
+				s.bumpMP()
+			})
+			for _, desc := range domain.CustomProviderRuntimes() {
+				rt := desc.ID
+				s.mpAgentLensPill(s.palPeek(), "mp-compat-"+rt, rt, func() string { return runtimeName(rt) }, func() bool {
+					_ = rx.mpRev.Get()
+					return s.mp.agentFilter == rt
+				}, func() {
+					if s.mp.agentFilter == rt {
+						s.mp.agentFilter = ""
+					} else {
+						s.mp.agentFilter = rt
 					}
-					for pad := rowEnd - rowStart; pad < cols; pad++ {
-						ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(cardH).Padding(0, 12).Border(1.5, ui.Transparent)
-					}
+					s.bumpMP()
 				})
 			}
+
+			ui.Spacer()
+
+			ui.Show(func() bool {
+				_ = rx.mpRev.Get()
+				_ = rx.settingsRev.Get()
+				return len(getProviders()) >= 4 || strings.TrimSpace(s.mp.providerSearch) != ""
+			}, func() {
+				ui.Box().Style(style.Width(196), style.NoShrink(true)).Children(func() {
+					s.glassSearchInput("mp-rail-search", searchSig, s.trSig("Search providers…"), 28)
+				})
+			})
+		})
+
+		ui.Dynamic(func() {
+			st := stripMemo.Get()
+			if len(st.items) == 0 {
+				ui.Row().Key("mp-provider-empty").Style(
+					style.Width(style.Fill), style.Padding(14, 16), style.Radius(12),
+					style.Align(style.Center), style.Justify(style.Center), style.BorderWidth(1),
+					s.palStyle(func(p palette) style.Attr {
+						return style.Of(
+							style.BorderColor(settingsGlassCardBorder(p)),
+							searchEmptyStateTransition(p, s.reduceMotion(), s.themeWaveActive()),
+						)
+					}),
+				).MaterialFunc(func() ui.Material { return settingsGlassCardMaterial(s.pal()) }).Children(func() {
+					ui.Text(s.trSig("No matching providers")).Style(
+						style.FontSize(12.5),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+					)
+				})
+				return
+			}
+
+			cols := st.cols
+			if cols < 1 {
+				cols = 1
+			}
+			ui.Column().Key("mp-provider-strip").Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+				for rowStart := 0; rowStart < len(st.items); rowStart += cols {
+					rowEnd := min(rowStart+cols, len(st.items))
+					rowIdx := rowStart / cols
+					ui.Row().Key(fmt.Sprintf("mp-provider-row-%d", rowIdx)).Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+						for colIdx, it := range st.items[rowStart:rowEnd] {
+							cardItem := it
+							rIdx, cIdx := rowIdx, colIdx
+							hovered := ui.NewSignal(false)
+							card := ui.ButtonBase().Key(cardItem.key).Label(cardItem.label).Style(
+								style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(cardH),
+								style.Padding(0, 12), style.Gap(10), style.Radius(12),
+								style.Align(style.Center), style.Justify(style.Start),
+								style.Cursor(style.CursorPointer), style.BorderWidth(1.5),
+								s.palStyle(func(cp palette) style.Attr {
+									if cardItem.active {
+										if cp.Nebula {
+											return style.Of(
+												style.Background(cp.AccentSurface),
+												style.BorderColor(cp.Accent),
+												style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: 0, Color: cp.Accent.Alpha(0.14)}),
+												cp.TransitionAttr,
+											)
+										}
+										return style.Of(
+											style.Background(cp.SidebarRowSelected),
+											style.BorderColor(cp.Accent),
+											cp.TransitionAttr,
+										)
+									}
+									return style.Of(
+										style.Background(settingsGlassTint(cp, 0.58, 0.52)),
+										style.BorderColor(cp.Border),
+										style.Hover(
+											style.Background(settingsGlassControlBg(cp, true)),
+											style.BorderColor(cp.BorderStrong),
+										),
+										cp.TransitionAttr,
+									)
+								}),
+							)
+							card.OnHover(func(in bool) { hovered.Set(in) })
+							reflow.Bind(card, cardItem.id, func() int { return rIdx }, func() int { return cIdx })
+
+							card.Children(func() {
+								if cardItem.useLayer {
+									ui.Box().Style(
+										style.Width(30), style.Height(30), style.Radius(8),
+										style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+										style.BorderWidth(1),
+										s.palStyle(func(cp palette) style.Attr {
+											if cardItem.active {
+												return style.Of(
+													style.Background(cp.Accent.Alpha(0.12)),
+													style.BorderColor(cp.Accent.Alpha(0.30)),
+													style.TextColor(cp.Accent),
+												)
+											}
+											return style.Of(
+												style.Background(settingsGlassTint(cp, 0.62, 0.44)),
+												style.BorderColor(cp.BorderSubtle),
+												style.TextColor(cp.Text),
+											)
+										}),
+									).Children(func() {
+										ui.Icon(kubai.Layers()).Style(style.FontSize(15))
+									})
+								} else {
+									tone := ""
+									if cardItem.active {
+										tone = "accent"
+									}
+									s.mpBrandTileNamed(s.palPeek(), cardItem.logoSlug, cardItem.title, 30, tone)
+								}
+
+								ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+									ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+										ui.Text(cardItem.title).Style(
+											style.FontSize(13), style.FontWeight(580),
+											style.TextColor(func() style.Color {
+												cp := s.pal()
+												if cardItem.active || hovered.Get() {
+													return cp.Text
+												}
+												return cp.TextMuted
+											}),
+											style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+										)
+										if cardItem.countStr != "" {
+											ui.Text(cardItem.countStr).Style(
+												style.Font(func() string { return s.pal().CodeFont }),
+												style.FontFeatures("tnum"), style.FontSize(11), style.FontWeight(560),
+												style.TextColor(func() style.Color {
+													cp := s.pal()
+													if cardItem.active {
+														return cp.Accent
+													}
+													return cp.TextSubtle
+												}),
+												style.SingleLine(true), style.NoShrink(true),
+											)
+										} else if cardItem.dotColor != nil {
+											if cardItem.dotColorFn != nil {
+												ui.Box().Style(style.Width(6), style.Height(6), style.Radius(3), style.Background(cardItem.dotColorFn), style.NoShrink(true))
+											} else {
+												dot := *cardItem.dotColor
+												ui.Box().Style(style.Width(6), style.Height(6), style.Radius(3), style.Background(dot), style.NoShrink(true))
+											}
+										}
+									})
+									ui.Text(cardItem.sub).Style(
+										style.FontSize(11),
+										style.TextColor(s.palColor(func(cp palette) style.Color { return cp.TextSubtle })),
+										style.SingleLine(true), style.Ellipsis("…"),
+									)
+								})
+							}).OnClick(cardItem.onClick)
+						}
+						for pad := rowEnd - rowStart; pad < cols; pad++ {
+							ui.Box().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(cardH), style.Padding(0, 12), style.BorderWidth(1.5), style.BorderColor(style.Transparent))
+						}
+					})
+				}
+			})
 		})
 	})
 
-	return s.providerSelectedOrder(providers)
+	return s.providerSelectedOrder(getProviders())
 }
 
 // --- Built-in OpenAI (Codex) Source Detail Panel (Model Cards) ---
 
-func (s *desktop) settingsBuiltinCodexDetail(c *ui.Context, p palette, narrow bool) {
-	codexAcc := s.resolvedCodexHostAccount()
-	loggedIn := s.isLoginAccountConnected("codex")
-	bridgeOn := s.settingsDraft.IsCodexPiBridgeEnabled()
-	nativeModels := s.detectedNativeCodexModels()
+func (s *desktop) settingsBuiltinCodexDetail(_ palette, narrow bool) {
+	rx := s.rxInit()
 	syncedIDs := codexSyncedRuntimeIDs()
 
-	q := strings.ToLower(strings.TrimSpace(s.mp.codexModelQuery))
-	hasSpeed := false
-	visible := make([]domain.ModelInfo, 0, len(nativeModels))
-	for _, m := range nativeModels {
-		caps := m.ResolveCapabilities("codex")
-		if caps.HasFastTier || caps.HasUltrafast {
-			hasSpeed = true
+	computeCodex := func() (nativeModels, visible []domain.ModelInfo, hasSpeed bool, q string) {
+		_ = rx.probesRev.Get()
+		_ = rx.settingsRev.Get()
+		_ = rx.mpRev.Get()
+		nativeModels = s.detectedNativeCodexModels()
+		q = strings.ToLower(strings.TrimSpace(s.mp.codexModelQuery))
+		visible = make([]domain.ModelInfo, 0, len(nativeModels))
+		for _, m := range nativeModels {
+			caps := m.ResolveCapabilities("codex")
+			if caps.HasFastTier || caps.HasUltrafast {
+				hasSpeed = true
+			}
+			if q != "" && !strings.Contains(strings.ToLower(m.ID), q) && !strings.Contains(strings.ToLower(m.Name), q) {
+				continue
+			}
+			if !mpCapabilityMatchesFilter(caps, s.mp.codexCapFilter) {
+				continue
+			}
+			visible = append(visible, m)
 		}
-		if q != "" && !strings.Contains(strings.ToLower(m.ID), q) && !strings.Contains(strings.ToLower(m.Name), q) {
-			continue
-		}
-		if !mpCapabilityMatchesFilter(caps, s.mp.codexCapFilter) {
-			continue
-		}
-		visible = append(visible, m)
+		return nativeModels, visible, hasSpeed, q
 	}
 
-	renderCodexHeader := func() {
-		ui.Column(c).FillWidth().Gap(10).Padding(0, 0, 10, 0).Children(func() {
-			// 1. Compact Hero Card (Codex login & native models are shared by default)
-			ui.Column(c.Key("mp-codex-hero")).FillWidth().Radius(radiusCard).Clip().
-				Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
-				Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Children(func() {
-				ui.Row(c).FillWidth().Padding(12, 15).Gap(12).AlignItems(ui.Center).Wrap().Children(func() {
-					tone := ""
-					if loggedIn {
-						tone = "success"
-					}
-					s.mpBrandTileNamed(c, p, "openai", "OpenAI (Codex)", 36, tone)
+	codexSearchSig := s.mpBoundStringSignal(
+		func() string { return s.mp.codexModelQuery },
+		func(v string) { s.mp.codexModelQuery = v },
+	)
 
-					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-							ui.Text(c, "OpenAI (Codex)").FontSize(15).FontWeight(660).TextColor(p.Text).SingleLine()
-							if loggedIn && codexAcc.Plan != "" {
-								s.mpQuietBadge(c, p, codexAcc.Plan, true, false)
-							}
-							if loggedIn {
-								s.mpStatusDotPill(c, p, "ok", s.tr("Connected"))
-							} else {
-								s.mpStatusDotPill(c, p, "muted", s.tr("Codex not signed in"))
-							}
-						})
-						sub := s.tr("Sign in with Codex CLI (`codex login`) to enable automatic bridging.")
+	renderCodexHeader := func() {
+		ui.Column().Style(style.Width(style.Fill), style.Gap(10), style.Padding(0, 0, 10, 0)).Children(func() {
+			// 1. Compact Hero Card (Codex login & native models are shared by default)
+			ui.Column().Key("mp-codex-hero").Style(
+				style.Width(style.Fill), style.Radius(radiusCard), style.Overflow(style.Clip),
+				style.BorderWidth(1),
+				s.palStyle(func(p palette) style.Attr {
+					return style.Of(
+						style.BorderColor(settingsGlassCardBorder(p)),
+						style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 10, Spread: 0, Color: settingsGlassCardShadow(p)}),
+					)
+				}),
+			).MaterialFunc(func() ui.Material { return settingsGlassCardMaterial(s.pal()) }).Children(func() {
+				ui.Dynamic(func() {
+					_ = rx.probesRev.Get()
+					_ = rx.settingsRev.Get()
+					_ = rx.mpRev.Get()
+					_ = rx.language.Get()
+					codexAcc := s.resolvedCodexHostAccount()
+					loggedIn := s.isLoginAccountConnected("codex")
+
+					ui.Row().Style(style.Width(style.Fill), style.Padding(12, 15), style.Gap(12), style.Align(style.Center), style.Wrap(true)).Children(func() {
+						tone := ""
 						if loggedIn {
-							switch {
-							case codexAcc.Email != "" && strings.TrimSpace(codexAcc.Workspace) != "" && !strings.EqualFold(codexAcc.Email, codexAcc.Workspace):
-								sub = fmt.Sprintf("%s · %s", codexAcc.Email, codexAcc.Workspace)
-							case codexAcc.Email != "":
-								sub = codexAcc.Email
-							case strings.EqualFold(codexAcc.AuthMethod, "api_key"):
-								sub = s.tr("Codex API Key detected")
-							default:
-								sub = s.tr("Codex ChatGPT OAuth detected")
-							}
+							tone = "success"
 						}
-						ui.Text(c, sub).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+						s.mpBrandTileNamed(s.palPeek(), "openai", "OpenAI (Codex)", 36, tone)
+
+						ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+							ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Wrap(true)).Children(func() {
+								ui.Text("OpenAI (Codex)").Style(
+									style.FontSize(15), style.FontWeight(660),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+									style.SingleLine(true),
+								)
+								if loggedIn && codexAcc != nil && codexAcc.Plan != "" {
+									s.mpQuietBadge(s.palPeek(), codexAcc.Plan, true, false)
+								}
+								if loggedIn {
+									s.mpStatusDotPill(s.palPeek(), "ok", s.tr("Connected"))
+								} else {
+									s.mpStatusDotPill(s.palPeek(), "muted", s.tr("Codex not signed in"))
+								}
+							})
+							sub := s.tr("Sign in with Codex CLI (`codex login`) to enable automatic bridging.")
+							if loggedIn && codexAcc != nil {
+								switch {
+								case codexAcc.Email != "" && strings.TrimSpace(codexAcc.Workspace) != "" && !strings.EqualFold(codexAcc.Email, codexAcc.Workspace):
+									sub = fmt.Sprintf("%s · %s", codexAcc.Email, codexAcc.Workspace)
+								case codexAcc.Email != "":
+									sub = codexAcc.Email
+								case strings.EqualFold(codexAcc.AuthMethod, "api_key"):
+									sub = s.tr("Codex API Key detected")
+								default:
+									sub = s.tr("Codex ChatGPT OAuth detected")
+								}
+							}
+							ui.Text(sub).Style(
+								style.FontSize(11.5),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+								style.SingleLine(true), style.Ellipsis("…"),
+							)
+						})
 					})
 				})
 			})
 
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Padding(0, 2).Children(func() {
-				ui.Text(c, fmt.Sprintf("%s (%d)", s.tr("Models"), len(visible))).
-					FontSize(12.5).FontWeight(620).TextColor(p.TextSubtle).SingleLine()
-				ui.Spacer(c)
-				if len(nativeModels) >= 4 || q != "" {
-					ui.Box(c).Width(200).Shrink(0).Children(func() {
-						s.glassSearchInput(c, p, "mp-codex-search", &s.mp.codexModelQuery, s.tr("Search models…"), 30)
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true), style.Padding(0, 2)).Children(func() {
+				ui.Text(func() string {
+					_ = rx.language.Get()
+					_, visible, _, _ := computeCodex()
+					return fmt.Sprintf("%s (%d)", s.tr("Models"), len(visible))
+				}).Style(
+					style.FontSize(12.5), style.FontWeight(620),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+					style.SingleLine(true),
+				)
+				ui.Spacer()
+				ui.Show(func() bool {
+					nativeModels, _, _, q := computeCodex()
+					return len(nativeModels) >= 4 || q != ""
+				}, func() {
+					ui.Box().Style(style.Width(200), style.NoShrink(true)).Children(func() {
+						s.glassSearchInput("mp-codex-search", codexSearchSig, s.trSig("Search models…"), 30)
+					})
+				})
+			})
+
+			ui.Show(func() bool {
+				nativeModels, _, _, _ := computeCodex()
+				return len(nativeModels) > 0
+			}, func() {
+				s.mpCapabilityFilterBarReactive("mp-codex", &s.mp.codexCapFilter, func() bool {
+					_, _, hasSpeed, _ := computeCodex()
+					return hasSpeed
+				})
+			})
+
+			ui.Dynamic(func() {
+				_ = rx.language.Get()
+				nativeModels, visible, _, _ := computeCodex()
+				if len(nativeModels) == 0 {
+					s.settingsFlatGroup(s.palPeek(), "", func() {
+						nebulaEmptyState(s.pal, kubai.Layers(),
+							s.trSig("No models available"),
+							s.trSig("Sign in with Codex CLI (`codex login`) to view and share native Codex models."),
+							"", nil)
+					})
+				} else if len(visible) == 0 {
+					s.settingsFlatGroup(s.palPeek(), "", func() {
+						nebulaEmptyState(s.pal, kubai.Search(), s.trSig("No matching models"), "", "", nil)
 					})
 				}
 			})
-
-			if len(nativeModels) > 0 {
-				s.mpCapabilityFilterBar(c, p, "mp-codex", &s.mp.codexCapFilter, hasSpeed)
-			}
-			if len(nativeModels) == 0 {
-				s.settingsFlatGroup(c, p, "", func() {
-					nebulaEmptyState(c, p, kubai.Layers(), s.tr("No models available"),
-						s.tr("Sign in with Codex CLI (`codex login`) to view and share native Codex models."), "", nil)
-				})
-			} else if len(visible) == 0 {
-				s.settingsFlatGroup(c, p, "", func() {
-					nebulaEmptyState(c, p, kubai.Search(), s.tr("No matching models"), "", "", nil)
-				})
-			}
 		})
 	}
 
@@ -925,15 +1379,32 @@ func (s *desktop) settingsBuiltinCodexDetail(c *ui.Context, p palette, narrow bo
 	if narrow {
 		cols = 1
 	}
-	renderCodexRow := func(rowIdx int) {
-		start := rowIdx * cols
-		end := min(start+cols, len(visible))
-		ui.Box(c.Key(fmt.Sprintf("mp-codex-grid-r-%d", rowIdx))).FillWidth().Padding(0, 0, 10, 0).Children(func() {
-			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
-				for _, mItem := range visible[start:end] {
-					m := mItem
+
+	findCodexModel := func(id string) (domain.ModelInfo, bool) {
+		for _, m := range s.detectedNativeCodexModels() {
+			if m.ID == id {
+				return m, true
+			}
+		}
+		return domain.ModelInfo{}, false
+	}
+
+	renderCodexRow := func(r mpNativeCardRow) {
+		ids := []string{r.id0}
+		if r.count > 1 {
+			ids = append(ids, r.id1)
+		}
+		ui.Box().Key(fmt.Sprintf("mp-codex-grid-r-%d", r.rowIdx)).Style(style.Width(style.Fill), style.Padding(0, 0, 10, 0)).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Stretch)).Children(func() {
+				rendered := 0
+				for _, mid := range ids {
+					m, found := findCodexModel(mid)
+					if !found {
+						continue
+					}
+					rendered++
 					caps := m.ResolveCapabilities("codex")
-					s.mpModelCard(c, p, mpModelCardOpts{
+					s.mpModelCard(s.palPeek(), mpModelCardOpts{
 						Key:         "mp-codex-card-" + m.ID,
 						LogoRuntime: "codex",
 						LogoModelID: m.ID,
@@ -942,396 +1413,705 @@ func (s *desktop) settingsBuiltinCodexDetail(c *ui.Context, p palette, narrow bo
 						Caps:        caps,
 						TopRight: func() {
 							if m.IsDefault {
-								s.mpQuietBadge(c, p, s.tr("Default"), true, false)
+								s.mpQuietBadge(s.palPeek(), s.tr("Default"), true, false)
 							}
 						},
 						FooterLeft: func() {
-							s.mpQuietAgentChip(c, p, "codex")
-							if bridgeOn && loggedIn {
+							s.mpQuietAgentChip(s.palPeek(), "codex")
+							if r.bridgeOn && r.loggedIn {
 								for _, sid := range syncedIDs {
-									s.mpQuietAgentChip(c, p, sid)
+									s.mpQuietAgentChip(s.palPeek(), sid)
 								}
 							}
 						},
 					})
 				}
-				for pad := end - start; pad < cols; pad++ {
-					mpModelCardGridPlaceholder(c)
+				for pad := rendered; pad < r.cols; pad++ {
+					mpModelCardGridPlaceholder()
 				}
 			})
 		})
 	}
 
-	rowCount := (len(visible) + cols - 1) / cols
+	buildRows := func(includeHeader bool) []mpNativeCardRow {
+		_, visible, _, _ := computeCodex()
+		probeRev := rx.probesRev.Get()
+		lang := rx.language.Get()
+		bridgeOn := s.settingsDraft.IsCodexPiBridgeEnabled()
+		loggedIn := s.isLoginAccountConnected("codex")
+		rowCount := (len(visible) + cols - 1) / cols
+		capN := rowCount
+		if includeHeader {
+			capN++
+		}
+		out := make([]mpNativeCardRow, 0, capN)
+		if includeHeader {
+			out = append(out, mpNativeCardRow{key: "__codex_hdr__", isHeader: true})
+		}
+		for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
+			start := rowIdx * cols
+			end := min(start+cols, len(visible))
+			item := mpNativeCardRow{
+				rowIdx:   rowIdx,
+				cols:     cols,
+				count:    end - start,
+				id0:      visible[start].ID,
+				rev:      probeRev,
+				lang:     lang,
+				bridgeOn: bridgeOn,
+				loggedIn: loggedIn,
+			}
+			if end-start > 1 {
+				item.id1 = visible[start+1].ID
+			}
+			item.key = fmt.Sprintf("r:%d:%s|%s", rowIdx, item.id0, item.id1)
+			out = append(out, item)
+		}
+		return out
+	}
+
 	if narrow {
 		renderCodexHeader()
-		for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
-			renderCodexRow(rowIdx)
-		}
+		ui.For(func() []mpNativeCardRow { return buildRows(false) }, func(r mpNativeCardRow) string { return r.key }, renderCodexRow)
 		return
 	}
 
-	totalItems := 1 + rowCount
-	s.mp.codexList.Key = func(i int) any {
-		if i == 0 {
-			return "__codex_hdr__"
-		}
-		start := (i - 1) * cols
-		if start < len(visible) {
-			return visible[start].ID
-		}
-		return i
-	}
-	ui.List(c.Key("mp-codex-list"), &s.mp.codexList, totalItems, func(i int) {
-		if i == 0 {
-			renderCodexHeader()
-			return
-		}
-		renderCodexRow(i - 1)
-	}).FillWidth().Grow(1).MinHeight(0).Padding(0, 14, 14, 0).ScrollbarInsets(4, 0, 10, 0)
+	listEl := ui.List(
+		func() []mpNativeCardRow { return buildRows(true) },
+		func(r mpNativeCardRow) string { return r.key },
+		func(r mpNativeCardRow, _ ui.ListRow) {
+			if r.isHeader {
+				renderCodexHeader()
+				return
+			}
+			renderCodexRow(r)
+		},
+	)
+	listEl.TrackScroll(s.mp.codexList.ensureScroll())
+	s.mp.codexList.boundsFn = listEl.Bounds
+	s.mp.codexList.scrollTo = listEl.ScrollTo
+	listEl.Key("mp-codex-list").
+		Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0), style.Padding(0, 14, 14, 0)).
+		ScrollbarInsets(style.Pad(4, 0, 10, 0))
 }
 
 // --- Sticky Save Footer ---
 
-func (s *desktop) settingsModelProvidersFooter(c *ui.Context, p palette, padX, maxW float32) {
-	dirty := s.modelProvidersDirty()
-	if s.mp.wizardOpen || (!dirty && !s.settingsSaving) {
-		return
+func (s *desktop) settingsModelProvidersFooter(_ palette, padX, maxW float32) {
+	rx := s.rxInit()
+	isDirty := func() bool {
+		_ = rx.mpRev.Get()
+		_ = rx.settingsRev.Get()
+		return s.modelProvidersDirty()
 	}
-	ui.Row(c.Key("settings-mp-footer")).FillWidth().Shrink(0).Justify(ui.Center).
-		Padding(12, padX).Material(translucentGlassMaterial(p, settingsRailBase(p), 0.56, 0.50)).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-		ui.Row(c).FillWidth().MaxWidth(maxW).MinWidth(0).Gap(10).AlignItems(ui.Center).Children(func() {
-			if dirty {
-				ui.Box(c).Size(7, 7).Radius(4).Background(p.Warning).Shrink(0)
-				ui.Text(c, s.tr("Unsaved changes")).FontSize(12).FontWeight(550).TextColor(p.Warning).Grow(1)
-			} else {
-				ui.Spacer(c)
-			}
+	isSaving := func() bool {
+		_ = rx.mpRev.Get()
+		_ = rx.settingsRev.Get()
+		return s.settingsSaving
+	}
+	showFooter := func() bool {
+		_ = rx.mpRev.Get()
+		_ = rx.settingsRev.Get()
+		return !s.mp.wizardOpen && (s.modelProvidersDirty() || s.settingsSaving)
+	}
+	onRevert := func() {
+		s.resetModelProvidersDraft()
+		s.bumpMP()
+		s.bumpSettings()
+	}
+	onSave := func() {
+		s.saveModelProvidersDraft()
+		s.bumpMP()
+		s.bumpSettings()
+	}
 
-			if p.Nebula {
-				nebulaSecondaryButton(c, p, "mp-reset-btn", s.tr("Revert"), kubai.RotateCcw(), 28, !dirty || s.settingsSaving, s.resetModelProvidersDraft)
-				nebulaGradientButton(c, p, "mp-save-btn", s.tr("Save & apply"), kubai.Save(), 28, !dirty || s.settingsSaving, s.saveModelProvidersDraft)
-			} else {
-				lobeBtn(c, p, "mp-reset-btn", s.tr("Revert"), btnOpts{
-					Variant:  action.Default,
-					Size:     ltheme.Small,
-					Icon:     kubai.RotateCcw(),
-					Disabled: !dirty || s.settingsSaving,
-				}).OnClick(s.resetModelProvidersDraft)
+	ui.Show(showFooter, func() {
+		ui.Row().Key("settings-mp-footer").Style(
+			style.Width(style.Fill), style.NoShrink(true), style.Justify(style.Center),
+			style.Padding(12, padX),
+			style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+			style.BorderWidth(1, 0, 0, 0),
+		).MaterialFunc(func() ui.Material {
+			p := s.pal()
+			return translucentGlassMaterial(p, settingsRailBase(p), 0.56, 0.50)
+		}).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.MaxWidth(maxW), style.MinWidth(0), style.Gap(10), style.Align(style.Center)).Children(func() {
+				ui.Show(isDirty, func() {
+					ui.Box().Style(
+						style.Width(7), style.Height(7), style.Radius(4),
+						style.Background(s.palColor(func(p palette) style.Color { return p.Warning })),
+						style.NoShrink(true),
+					)
+					ui.Text(s.trSig("Unsaved changes")).Style(
+						style.FontSize(12), style.FontWeight(550),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.Warning })),
+						style.Grow(1),
+					)
+				}, func() {
+					ui.Spacer()
+				})
 
-				lobeBtn(c, p, "mp-save-btn", s.tr("Save & apply"), btnOpts{
-					Variant:  action.Primary,
-					Size:     ltheme.Small,
-					Icon:     kubai.Save(),
-					Loading:  s.settingsSaving,
-					Disabled: !dirty,
-				}).OnClick(s.saveModelProvidersDraft)
-			}
+				disabledRevert := func() bool { return !isDirty() || isSaving() }
+				disabledSave := func() bool { return !isDirty() || isSaving() }
+
+				ui.Show(func() bool { return s.pal().Nebula }, func() {
+					nebulaSecondaryButton(s.pal, "mp-reset-btn", s.trSig("Revert"), kubai.RotateCcw(), 28, disabledRevert, onRevert)
+					nebulaGradientButton(s.pal, "mp-save-btn", s.trSig("Save & apply"), kubai.Save(), 28, disabledSave, onSave)
+				}, func() {
+					lobeBtn(s.pal, "mp-reset-btn", s.trSig("Revert"), btnOpts{
+						Variant:    action.Default,
+						Size:       ltheme.Small,
+						Icon:       kubai.RotateCcw(),
+						DisabledFn: disabledRevert,
+					}).OnClick(onRevert)
+
+					lobeBtn(s.pal, "mp-save-btn", s.trSig("Save & apply"), btnOpts{
+						Variant:    action.Primary,
+						Size:       ltheme.Small,
+						Icon:       kubai.Save(),
+						LoadingFn:  isSaving,
+						DisabledFn: func() bool { return !isDirty() },
+					}).OnClick(onSave)
+				})
+			})
 		})
 	})
 }
 
 // --- Unified Kephal Frosted Glass Primitives for Model Providers ---
 
-func (s *desktop) mpAgentLensPill(c *ui.Context, p palette, key, rt, label string, active bool, onClick func()) {
-	btn := ui.ButtonBase(c.Key(key)).Label(label).
-		Height(26).Padding(0, 9).Gap(5).Radius(8).AlignItems(ui.Center).Shrink(0).
-		Cursor(ui.CursorPointer).Transition(p.Transition)
-	switch {
-	case active:
-		btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.40))
-	case btn.Hovered():
-		btn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-	default:
-		btn.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
-	}
-	txtCol := p.TextMuted
-	if active {
-		txtCol = p.Accent
-	} else if btn.Hovered() {
-		txtCol = p.Text
-	}
+func (s *desktop) mpAgentLensPill(_ palette, key, rt string, label func() string, active func() bool, onClick func()) {
+	btn := ui.ButtonBase().Key(key).Label(label).Style(
+		style.Height(26), style.Padding(0, 9), style.Gap(5), style.Radius(8),
+		style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+		style.BorderWidth(1),
+		style.Dynamic(func() style.Attr {
+			p := s.pal()
+			if active != nil && active() {
+				return style.Of(
+					style.Background(p.AccentSurface),
+					style.BorderColor(p.Accent.Alpha(0.40)),
+					style.TextColor(p.Accent),
+					p.TransitionAttr,
+				)
+			}
+			return style.Of(
+				style.Background(settingsGlassTint(p, 0.44, 0.34)),
+				style.BorderColor(p.BorderSubtle),
+				style.TextColor(p.TextMuted),
+				style.Hover(
+					style.Background(settingsGlassHoverBg(p)),
+					style.BorderColor(settingsGlassHoverBorder(p)),
+					style.TextColor(p.Text),
+				),
+				p.TransitionAttr,
+			)
+		}),
+	)
 	btn.Children(func() {
 		if rt == "" {
-			ui.Icon(c, kubai.Globe()).FontSize(12).TextColor(txtCol).Shrink(0)
+			ui.Icon(kubai.Globe()).Style(style.FontSize(12), style.NoShrink(true))
 		} else {
-			runtimeLogo(c, rt, 13)
+			runtimeLogo(rt, 13)
 		}
-		ui.Text(c, label).FontSize(11.5).FontWeight(540).TextColor(txtCol).SingleLine()
+		ui.Text(label).Style(style.FontSize(11.5), style.FontWeight(540), style.SingleLine(true))
 	}).OnClick(onClick)
 }
 
-func (s *desktop) mpGlassTextField(c *ui.Context, p palette, key string, val *string, placeholder string, mono bool, height float32) {
+func (s *desktop) mpGlassTextField(key string, value *ui.Signal[string], placeholder func() string, mono bool, height float32) *ui.TextInputElement {
 	if height <= 0 {
 		height = 34
 	}
-	box := ui.Row(c.Key(key+"-box")).FillWidth().Height(height).Padding(0, 11).AlignItems(ui.Center)
-	styleGlassField(box, p, false)
+	box := ui.Row().Key(key+"-box").Style(style.Width(style.Fill), style.Height(height), style.Padding(0, 11), style.Align(style.Center))
+	styleGlassField(box, s.pal, nil)
+	var in *ui.TextInputElement
 	box.Children(func() {
-		in := glassTextInput(c.Key(key), p, val).
-			Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
-			Label(placeholder).Grow(1).MinWidth(0).TextColor(p.Text).FocusRing(false)
+		in = glassTextInput(s.pal, value)
+		in.Placeholder(placeholder)
 		if mono {
-			in.Font(p.CodeFont).FontSize(12)
+			in.Key(key).Label(placeholder).FocusRing(false).Style(
+				style.PlaceholderColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+				style.Grow(1), style.MinWidth(0),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+				style.Font(func() string { return s.pal().CodeFont }),
+				style.FontSize(12),
+			)
 		} else {
-			in.FontSize(12.5)
+			in.Key(key).Label(placeholder).FocusRing(false).Style(
+				style.PlaceholderColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+				style.Grow(1), style.MinWidth(0),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+				style.FontSize(12.5),
+			)
 		}
 	})
+	return in
 }
 
-func (s *desktop) mpBrandTile(c *ui.Context, p palette, brandID string, size float32, tone string) {
-	s.mpBrandTileNamed(c, p, brandID, brandID, size, tone)
+func (s *desktop) mpBoundTextField(key string, get func() string, set func(string), bumpSettings bool, placeholder func() string, mono bool, height float32) *ui.TextInputElement {
+	sig := s.mpBoundStringSignalOpts(get, set, bumpSettings)
+	return s.mpGlassTextField(key, sig, placeholder, mono, height)
 }
 
-func (s *desktop) mpModelIconTile(c *ui.Context, p palette, rt, modelID string) {
-	ui.Box(c).Size(30, 30).Radius(8).Center().Shrink(0).
-		Background(settingsGlassTint(p, 0.50, 0.36)).Border(1, p.BorderSubtle).Children(func() {
-		modelLogo(c, rt, modelID, 16)
+func (s *desktop) mpBrandTile(p palette, brandID string, size float32, tone string) {
+	s.mpBrandTileNamed(p, brandID, brandID, size, tone)
+}
+
+func (s *desktop) mpModelIconTile(_ palette, rt, modelID string) {
+	ui.Box().Style(
+		style.Width(30), style.Height(30), style.Radius(8),
+		style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+		style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			return style.Of(
+				style.Background(settingsGlassTint(p, 0.50, 0.36)),
+				style.BorderColor(p.BorderSubtle),
+			)
+		}),
+	).Children(func() {
+		modelLogo(rt, modelID, 16)
 	})
 }
 
-func (s *desktop) mpStatusDotPill(c *ui.Context, p palette, state, label string) {
-	bg, bd, fg, dot := p.Surface, p.BorderSubtle, p.TextSubtle, p.TextSubtle.Alpha(0.45)
-	showDot := false
-	switch state {
-	case "ok":
-		bg, bd, fg, dot, showDot = p.SuccessSurface, p.Success.Alpha(0.26), p.Success, p.Success, true
-	case "accent":
-		bg, bd, fg, dot, showDot = p.AccentSurface, p.Accent.Alpha(0.28), p.Accent, p.Accent, true
-	case "warn":
-		bg, bd, fg, dot, showDot = p.WarningSurface, p.Warning.Alpha(0.28), p.Warning, p.Warning, true
+func (s *desktop) mpStatusDotPill(_ palette, state, label string) {
+	pillColors := func(p palette) (bg, bd, fg, dot style.Color, showDot bool) {
+		bg, bd, fg, dot = p.Surface, p.BorderSubtle, p.TextSubtle, p.TextSubtle.Alpha(0.45)
+		switch state {
+		case "ok":
+			bg, bd, fg, dot, showDot = p.SuccessSurface, p.Success.Alpha(0.26), p.Success, p.Success, true
+		case "accent":
+			bg, bd, fg, dot, showDot = p.AccentSurface, p.Accent.Alpha(0.28), p.Accent, p.Accent, true
+		case "warn":
+			bg, bd, fg, dot, showDot = p.WarningSurface, p.Warning.Alpha(0.28), p.Warning, p.Warning, true
+		}
+		return bg, bd, fg, dot, showDot
 	}
-	ui.Row(c).Height(20).Padding(0, 8).Gap(5).Radius(999).AlignItems(ui.Center).Shrink(0).
-		Background(bg).Border(1, bd).Children(func() {
+	showDot := state == "ok" || state == "accent" || state == "warn"
+	ui.Row().Style(
+		style.Height(20), style.Padding(0, 8), style.Gap(5), style.Radius(999),
+		style.Align(style.Center), style.NoShrink(true), style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			bg, bd, fg, _, _ := pillColors(p)
+			return style.Of(style.Background(bg), style.BorderColor(bd), style.TextColor(fg))
+		}),
+	).Children(func() {
 		if showDot {
-			ui.Box(c).Size(6, 6).Radius(3).Background(dot).Shrink(0)
+			ui.Box().Style(
+				style.Width(6), style.Height(6), style.Radius(3), style.NoShrink(true),
+				style.Background(func() style.Color {
+					_, _, _, dot, _ := pillColors(s.pal())
+					return dot
+				}),
+			)
 		}
-		ui.Text(c, label).FontSize(11).FontWeight(580).TextColor(fg).SingleLine()
+		ui.Text(label).Style(style.FontSize(11), style.FontWeight(580), style.SingleLine(true))
 	})
 }
 
-func (s *desktop) mpQuietBadge(c *ui.Context, p palette, label string, accent, mono bool) {
-	bg, bd, fg := settingsGlassTrackBg(p), p.BorderSubtle, p.TextMuted
-	if accent {
-		bg, bd, fg = p.AccentSurface, p.Accent.Alpha(0.28), p.Accent
-	}
-	ui.Row(c).Height(19).Padding(0, 6).Radius(radiusBadge).AlignItems(ui.Center).Shrink(0).
-		Background(bg).Border(1, bd).Children(func() {
-		t := ui.Text(c, label).FontSize(10.5).FontWeight(560).TextColor(fg).SingleLine()
+func (s *desktop) mpQuietBadge(_ palette, label string, accent, mono bool) {
+	ui.Row().Style(
+		style.Height(19), style.Padding(0, 6), style.Radius(radiusBadge),
+		style.Align(style.Center), style.NoShrink(true), style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			bg, bd, fg := settingsGlassTrackBg(p), p.BorderSubtle, p.TextMuted
+			if accent {
+				bg, bd, fg = p.AccentSurface, p.Accent.Alpha(0.28), p.Accent
+			}
+			return style.Of(style.Background(bg), style.BorderColor(bd), style.TextColor(fg))
+		}),
+	).Children(func() {
 		if mono {
-			t.Font(p.CodeFont).FontFeatures("tnum")
+			ui.Text(label).Style(
+				style.FontSize(10.5), style.FontWeight(560), style.SingleLine(true),
+				style.Font(func() string { return s.pal().CodeFont }),
+				style.FontFeatures("tnum"),
+			)
+		} else {
+			ui.Text(label).Style(style.FontSize(10.5), style.FontWeight(560), style.SingleLine(true))
 		}
 	})
 }
 
-func (s *desktop) mpQuietAgentChip(c *ui.Context, p palette, rt string) {
-	ui.Row(c).Height(22).Padding(0, 7, 0, 5).Gap(5).Radius(6).AlignItems(ui.Center).Shrink(0).
-		Background(settingsGlassTint(p, 0.48, 0.36)).Border(1, p.BorderSubtle).Children(func() {
-		runtimeLogo(c, rt, 12)
-		ui.Text(c, runtimeShortName(rt)).FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+func (s *desktop) mpQuietAgentChip(_ palette, rt string) {
+	ui.Row().Style(
+		style.Height(22), style.Padding(0, 7, 0, 5), style.Gap(5), style.Radius(6),
+		style.Align(style.Center), style.NoShrink(true), style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			return style.Of(
+				style.Background(settingsGlassTint(p, 0.48, 0.36)),
+				style.BorderColor(p.BorderSubtle),
+			)
+		}),
+	).Children(func() {
+		runtimeLogo(rt, 12)
+		ui.Text(runtimeShortName(rt)).Style(
+			style.FontSize(11), style.FontWeight(540),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+			style.SingleLine(true),
+		)
 	})
 }
 
-func (s *desktop) renderAgentSelectChip(c *ui.Context, p palette, key, rt string, cap *domain.CustomProviderCapability, selected, disabled bool, onClick func()) {
-	btn := ui.ButtonBase(c.Key(key)).Label(runtimeName(rt)).
-		Height(30).Padding(0, 10, 0, 8).Gap(6).Radius(8).
-		AlignItems(ui.Center).Shrink(0).Disabled(disabled).Transition(p.Transition)
-	switch {
-	case disabled:
-		btn.Opacity(0.38).Cursor(ui.CursorNotAllowed).Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle)
-	case selected:
-		btn.Cursor(ui.CursorPointer).Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.45))
-	case btn.Hovered():
-		btn.Cursor(ui.CursorPointer).Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-	default:
-		btn.Cursor(ui.CursorPointer).Background(settingsGlassTint(p, 0.48, 0.36)).Border(1, p.Border)
-	}
+func (s *desktop) renderAgentSelectChip(_ palette, key, rt string, cap *domain.CustomProviderCapability, selected, disabled func() bool, onClick func()) {
+	isSel := func() bool { return selected != nil && selected() }
+	isDis := func() bool { return disabled != nil && disabled() }
+
+	btn := ui.ButtonBase().Key(key).Label(runtimeName(rt)).Disabled(isDis).Style(
+		style.Height(30), style.Padding(0, 10, 0, 8), style.Gap(6), style.Radius(8),
+		style.Align(style.Center), style.NoShrink(true), style.BorderWidth(1),
+		style.Dynamic(func() style.Attr {
+			p := s.pal()
+			if isDis() {
+				return style.Of(
+					style.Opacity(0.38),
+					style.Cursor(style.CursorNotAllowed),
+					style.Background(settingsGlassTrackBg(p)),
+					style.BorderColor(p.BorderSubtle),
+					p.TransitionAttr,
+				)
+			}
+			if isSel() {
+				return style.Of(
+					style.Cursor(style.CursorPointer),
+					style.Background(p.AccentSurface),
+					style.BorderColor(p.Accent.Alpha(0.45)),
+					p.TransitionAttr,
+				)
+			}
+			return style.Of(
+				style.Cursor(style.CursorPointer),
+				style.Background(settingsGlassTint(p, 0.48, 0.36)),
+				style.BorderColor(p.Border),
+				style.Hover(
+					style.Background(settingsGlassHoverBg(p)),
+					style.BorderColor(settingsGlassHoverBorder(p)),
+				),
+				p.TransitionAttr,
+			)
+		}),
+	)
 	btn.Children(func() {
-		runtimeLogo(c, rt, 14)
-		col := p.TextMuted
-		if selected {
-			col = p.Text
-		}
-		ui.Text(c, runtimeName(rt)).FontSize(12).FontWeight(540).TextColor(col).SingleLine()
-		if selected {
-			ui.Icon(c, kubai.Check()).FontSize(11.5).TextColor(p.Accent).Shrink(0)
-		}
+		runtimeLogo(rt, 14)
+		ui.Text(runtimeName(rt)).Style(
+			style.FontSize(12), style.FontWeight(540),
+			style.TextColor(func() style.Color {
+				p := s.pal()
+				if isSel() {
+					return p.Text
+				}
+				return p.TextMuted
+			}),
+			style.SingleLine(true),
+		)
+		ui.Show(isSel, func() {
+			ui.Icon(kubai.Check()).Style(
+				style.FontSize(11.5),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+				style.NoShrink(true),
+			)
+		})
 	})
-	if !disabled && onClick != nil {
-		btn.OnClick(onClick)
+	if onClick != nil {
+		btn.OnClick(func() {
+			if !ui.Untrack(isDis) {
+				onClick()
+			}
+		})
 	}
-	if disabled && cap != nil && len(cap.SupportedAPIs) > 0 {
-		overlay.Tooltip(c, btn, fmt.Sprintf(s.tr("Supported protocols: %s"), formatSupportedProtocolList(cap)), overlay.TooltipProps{})
+	if cap != nil && len(cap.SupportedAPIs) > 0 {
+		rx := s.rxInit()
+		overlay.Tooltip(btn, func() string {
+			_ = rx.language.Get()
+			if !isDis() {
+				return ""
+			}
+			return fmt.Sprintf(s.tr("Supported protocols: %s"), formatSupportedProtocolList(cap))
+		}, overlay.TooltipProps{})
 	}
 }
 
-func (s *desktop) renderSmallTogglePill(c *ui.Context, p palette, key, label string, active bool, onClick func()) {
-	btn := ui.ButtonBase(c.Key(key)).Label(label).
-		Height(24).Padding(0, 9).Gap(4).Radius(radiusPill).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-	if active {
-		btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.42))
-	} else if btn.Hovered() {
-		btn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-	} else {
-		btn.Background(settingsGlassTint(p, 0.42, 0.32)).Border(1, p.BorderSubtle)
-	}
+func (s *desktop) renderSmallTogglePill(_ palette, key string, label func() string, active func() bool, onClick func()) {
+	isActive := func() bool { return active != nil && active() }
+	btn := ui.ButtonBase().Key(key).Label(label).Style(
+		style.Height(24), style.Padding(0, 9), style.Gap(4), style.Radius(radiusPill),
+		style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+		style.BorderWidth(1),
+		style.Dynamic(func() style.Attr {
+			p := s.pal()
+			if isActive() {
+				return style.Of(
+					style.Background(p.AccentSurface),
+					style.BorderColor(p.Accent.Alpha(0.42)),
+					style.TextColor(p.Accent),
+					p.TransitionAttr,
+				)
+			}
+			return style.Of(
+				style.Background(settingsGlassTint(p, 0.42, 0.32)),
+				style.BorderColor(p.BorderSubtle),
+				style.TextColor(p.TextMuted),
+				style.Hover(
+					style.Background(settingsGlassHoverBg(p)),
+					style.BorderColor(settingsGlassHoverBorder(p)),
+				),
+				p.TransitionAttr,
+			)
+		}),
+	)
 	btn.Children(func() {
-		col := p.TextMuted
-		if active {
-			col = p.Accent
-		}
-		ui.Text(c, label).FontSize(11).FontWeight(540).TextColor(col).SingleLine()
+		ui.Text(label).Style(style.FontSize(11), style.FontWeight(540), style.SingleLine(true))
 	}).OnClick(onClick)
 }
 
-func (s *desktop) renderSmallIconTogglePill(c *ui.Context, p palette, key, label string, icon *ui.SVG, active bool, onClick func()) {
-	btn := ui.ButtonBase(c.Key(key)).Label(label).
-		Height(25).Padding(0, 9).Gap(4.5).Radius(radiusPill).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-	if active {
-		btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.42))
-	} else if btn.Hovered() {
-		btn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-	} else {
-		btn.Background(settingsGlassTint(p, 0.42, 0.32)).Border(1, p.BorderSubtle)
-	}
+func (s *desktop) renderSmallIconTogglePill(_ palette, key string, label func() string, icon *ui.SVG, active func() bool, onClick func()) {
+	isActive := func() bool { return active != nil && active() }
+	btn := ui.ButtonBase().Key(key).Label(label).Style(
+		style.Height(25), style.Padding(0, 9), style.Gap(4.5), style.Radius(radiusPill),
+		style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+		style.BorderWidth(1),
+		style.Dynamic(func() style.Attr {
+			p := s.pal()
+			if isActive() {
+				return style.Of(
+					style.Background(p.AccentSurface),
+					style.BorderColor(p.Accent.Alpha(0.42)),
+					style.TextColor(p.Accent),
+					p.TransitionAttr,
+				)
+			}
+			return style.Of(
+				style.Background(settingsGlassTint(p, 0.42, 0.32)),
+				style.BorderColor(p.BorderSubtle),
+				style.TextColor(p.TextMuted),
+				style.Hover(
+					style.Background(settingsGlassHoverBg(p)),
+					style.BorderColor(settingsGlassHoverBorder(p)),
+				),
+				p.TransitionAttr,
+			)
+		}),
+	)
 	btn.Children(func() {
-		col := p.TextMuted
-		if active {
-			col = p.Accent
-		}
 		if icon != nil {
-			ui.Icon(c, icon).FontSize(11).TextColor(col).Shrink(0)
+			ui.Icon(icon).Style(style.FontSize(11), style.NoShrink(true))
 		}
-		ui.Text(c, label).FontSize(11).FontWeight(540).TextColor(col).SingleLine()
+		ui.Text(label).Style(style.FontSize(11), style.FontWeight(540), style.SingleLine(true))
 	}).OnClick(onClick)
+}
+
+type mpAgentScopeState struct {
+	api          domain.ProviderAPI
+	parentAgents []string
+	effAgents    []string
+	hasOverride  bool
+}
+
+func (st mpAgentScopeState) matchesParent() bool {
+	if !st.hasOverride {
+		return true
+	}
+	if len(st.effAgents) != len(st.parentAgents) {
+		return false
+	}
+	for _, a := range st.parentAgents {
+		if !slices.Contains(st.effAgents, a) {
+			return false
+		}
+	}
+	return true
 }
 
 // mpModelAgentScopePill renders a compact frosted pill with active agent logos that opens a
 // Liquid Glass checklist popover to configure per-model execution agents cleanly on each card.
 func (s *desktop) mpModelAgentScopePill(
-	c *ui.Context,
-	p palette,
 	key string,
-	api domain.ProviderAPI,
-	parentAgents []string,
-	effAgents []string,
-	hasOverride bool,
+	getState func() mpAgentScopeState,
 	onToggle func(rt string),
 	onReset func(),
 ) {
+	rx := s.rxInit()
 	eligible := domain.CustomProviderRuntimes()
-	isOpen := s.mp.modelAgentPopOpen && s.mp.modelAgentPopKey == key
-	matchesParent := !hasOverride || (len(effAgents) == len(parentAgents) && func() bool {
-		for _, a := range parentAgents {
-			if !slices.Contains(effAgents, a) {
-				return false
-			}
+	popOpen := ui.NewSignal(s.mp.modelAgentPopOpen && s.mp.modelAgentPopKey == key)
+
+	ui.Watch(popOpen.Get, func(open, prev bool) {
+		if prev && !open && s.mp.modelAgentPopKey == key && s.mp.modelAgentPopOpen {
+			s.mp.modelAgentPopOpen = false
+			s.bumpMP()
 		}
-		return true
-	}())
-
-	var triggerLabel string
-	switch {
-	case matchesParent:
-		triggerLabel = s.tr("Provider default")
-	case len(effAgents) == 1:
-		triggerLabel = fmt.Sprintf(s.tr("Only %s"), runtimeShortName(effAgents[0]))
-	default:
-		triggerLabel = fmt.Sprintf("%d/%d", len(effAgents), len(parentAgents))
-	}
-
-	btn := ui.ButtonBase(c.Key("mp-scope-btn-"+key)).Label(triggerLabel).
-		Height(24).Padding(0, 7).Gap(4.5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-		Cursor(ui.CursorPointer).Transition(p.Transition)
-	switch {
-	case isOpen:
-		btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.45))
-	case !matchesParent:
-		btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.32))
-	case btn.Hovered():
-		btn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-	default:
-		btn.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
-	}
-
-	fg := p.TextMuted
-	if isOpen || !matchesParent {
-		fg = p.Accent
-	}
-	btn.Children(func() {
-		ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
-			maxIcons := min(len(effAgents), 4)
-			for i := 0; i < maxIcons; i++ {
-				runtimeLogo(c, effAgents[i], 11.5)
-			}
-		})
-		ui.Text(c, triggerLabel).FontSize(10.5).FontWeight(540).TextColor(fg).SingleLine()
-		ui.Icon(c, kubai.ChevronDown()).FontSize(10).TextColor(fg.Alpha(0.75)).Shrink(0)
+	})
+	ui.Watch(func() bool {
+		_ = rx.mpRev.Get()
+		return s.mp.modelAgentPopOpen && s.mp.modelAgentPopKey == key
+	}, func(shouldOpen, _ bool) {
+		if popOpen.Peek() != shouldOpen {
+			popOpen.Set(shouldOpen)
+		}
 	})
 
-	if btn.Clicked() {
-		if isOpen {
+	triggerLabelFn := func() string {
+		_ = rx.language.Get()
+		st := getState()
+		switch {
+		case st.matchesParent():
+			return s.tr("Provider default")
+		case len(st.effAgents) == 1:
+			return fmt.Sprintf(s.tr("Only %s"), runtimeShortName(st.effAgents[0]))
+		default:
+			return fmt.Sprintf("%d/%d", len(st.effAgents), len(st.parentAgents))
+		}
+	}
+
+	btn := ui.ButtonBase().Key("mp-scope-btn-"+key).Label(triggerLabelFn).Style(
+		style.Height(24), style.Padding(0, 7), style.Gap(4.5), style.Radius(radiusControl),
+		style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+		style.BorderWidth(1),
+		style.Dynamic(func() style.Attr {
+			p := s.pal()
+			st := getState()
+			open := popOpen.Get()
+			matches := st.matchesParent()
+			if open {
+				return style.Of(
+					style.Background(p.AccentSurface),
+					style.BorderColor(p.Accent.Alpha(0.45)),
+					style.TextColor(p.Accent),
+					p.TransitionAttr,
+				)
+			}
+			if !matches {
+				return style.Of(
+					style.Background(p.AccentSurface),
+					style.BorderColor(p.Accent.Alpha(0.32)),
+					style.TextColor(p.Accent),
+					p.TransitionAttr,
+				)
+			}
+			return style.Of(
+				style.Background(settingsGlassTint(p, 0.44, 0.34)),
+				style.BorderColor(p.BorderSubtle),
+				style.TextColor(p.TextMuted),
+				style.Hover(
+					style.Background(settingsGlassHoverBg(p)),
+					style.BorderColor(settingsGlassHoverBorder(p)),
+				),
+				p.TransitionAttr,
+			)
+		}),
+	)
+
+	btn.Children(func() {
+		ui.Dynamic(func() {
+			st := getState()
+			ui.Row().Style(style.Gap(3), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+				maxIcons := min(len(st.effAgents), 4)
+				for i := 0; i < maxIcons; i++ {
+					runtimeLogo(st.effAgents[i], 11.5)
+				}
+			})
+		})
+		ui.Text(triggerLabelFn).Style(style.FontSize(10.5), style.FontWeight(540), style.SingleLine(true))
+		ui.Icon(kubai.ChevronDown()).Style(style.FontSize(10), style.Opacity(0.75), style.NoShrink(true))
+	})
+
+	btn.OnClick(func() {
+		if popOpen.Peek() {
 			s.mp.modelAgentPopOpen = false
+			popOpen.Set(false)
 		} else {
 			s.mp.modelAgentPopKey = key
 			s.mp.modelAgentPopOpen = true
+			popOpen.Set(true)
 		}
-	}
+		s.bumpMP()
+	})
 
-	if s.mp.modelAgentPopKey != key {
-		return
-	}
-
-	ui.PopoverBase(c.Key("mp-scope-pop-"+key), btn, &s.mp.modelAgentPopOpen, func(panel ui.Element) {
-		panel.AttachTo(btn, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(248).Padding(10).Radius(14).Material(liquidPopoverMaterial(p, false)).
-			Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
-			Clip().TextColor(p.Text).Transition(motion.Popup())
+	ui.PopoverBase(btn, popOpen, func(panel ui.Element) {
+		panel.Key("mp-scope-pop-"+key).Style(
+			style.Width(248), style.Padding(10), style.Radius(14),
+			style.BorderWidth(1), style.Overflow(style.Clip),
+			s.palStyle(func(p palette) style.Attr {
+				return style.Of(
+					style.BorderColor(liquidGlassBorder(p)),
+					style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 34, Spread: 0, Color: liquidGlassShadow(p)}),
+					style.TextColor(p.Text),
+					panelCornerOpenTransition(motion.Bottom, s.reduceMotion(), p.InstantTransition),
+				)
+			}),
+		).MaterialFunc(func() ui.Material {
+			return liquidPopoverMaterial(s.pal(), false)
+		})
 
 		panel.Children(func() {
-			ui.Column(c).FillWidth().Gap(6).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(0, 2, 2, 2).Children(func() {
-					ui.Text(c, s.tr("Agent scope")).FontSize(12).FontWeight(620).TextColor(p.Text).SingleLine()
-					ui.Spacer(c)
-					if !matchesParent && onReset != nil {
-						rst := ui.ButtonBase(c.Key("mp-scope-rst-"+key)).Label(s.tr("Inherit provider default")).
-							Height(20).Padding(0, 6).Radius(5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-						if rst.Hovered() {
-							rst.Background(settingsGlassHoverBg(p))
-						}
-						rst.Children(func() {
-							ui.Text(c, s.tr("Inherit provider default")).FontSize(10.5).FontWeight(550).TextColor(p.Accent).SingleLine()
-						}).OnClick(onReset)
+			ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Padding(0, 2, 2, 2)).Children(func() {
+					ui.Text(s.trSig("Agent scope")).Style(
+						style.FontSize(12), style.FontWeight(620),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+						style.SingleLine(true),
+					)
+					ui.Spacer()
+					if onReset != nil {
+						ui.Show(func() bool { return !getState().matchesParent() }, func() {
+							rst := ui.ButtonBase().Key("mp-scope-rst-"+key).Label(s.trSig("Inherit provider default")).Style(
+								style.Height(20), style.Padding(0, 6), style.Radius(5),
+								style.Align(style.Center), style.Cursor(style.CursorPointer),
+								s.palStyle(func(p palette) style.Attr {
+									return style.Hover(style.Background(settingsGlassHoverBg(p)))
+								}),
+							)
+							rst.Children(func() {
+								ui.Text(s.trSig("Inherit provider default")).Style(
+									style.FontSize(10.5), style.FontWeight(550),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+									style.SingleLine(true),
+								)
+							}).OnClick(onReset)
+						})
 					}
 				})
 
 				for _, desc := range eligible {
 					rtID := desc.ID
-					allowed := slices.Contains(parentAgents, rtID) && domain.ProviderAPISupportsRuntime(api, rtID)
-					checked := allowed && slices.Contains(effAgents, rtID)
-					row := ui.ButtonBase(c.Key("mp-scope-opt-"+key+"-"+rtID)).Label(runtimeName(rtID)).
-						FillWidth().Height(30).Padding(0, 8).Gap(8).Radius(8).
-						AlignItems(ui.Center).Justify(ui.Start).Disabled(!allowed)
-					if !allowed {
-						row.Opacity(0.42).Cursor(ui.CursorNotAllowed)
-					} else {
-						row.Cursor(ui.CursorPointer)
-						styleGlassOptionRow(row, p, checked, row.Hovered())
+					isAllowed := func() bool {
+						st := getState()
+						return slices.Contains(st.parentAgents, rtID) && domain.ProviderAPISupportsRuntime(st.api, rtID)
 					}
+					isChecked := func() bool {
+						st := getState()
+						return slices.Contains(st.parentAgents, rtID) &&
+							domain.ProviderAPISupportsRuntime(st.api, rtID) &&
+							slices.Contains(st.effAgents, rtID)
+					}
+					row := ui.ButtonBase().Key("mp-scope-opt-"+key+"-"+rtID).Label(runtimeName(rtID)).
+						Disabled(func() bool { return !isAllowed() }).
+						Style(
+							style.Width(style.Fill), style.Height(30), style.Padding(0, 8), style.Gap(8),
+							style.Radius(8), style.Align(style.Center), style.Justify(style.Start),
+							style.Dynamic(func() style.Attr {
+								if !isAllowed() {
+									return style.Of(style.Opacity(0.42), style.Cursor(style.CursorNotAllowed))
+								}
+								return style.Cursor(style.CursorPointer)
+							}),
+							glassOptionRowStyle(s.pal, isChecked),
+						)
 					row.Children(func() {
-						nebulaCheckbox(c, p, checked)
-						runtimeLogo(c, rtID, 14)
-						ui.Text(c, runtimeName(rtID)).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine().Grow(1).MinWidth(0)
+						nebulaCheckbox(s.pal, isChecked)
+						runtimeLogo(rtID, 14)
+						ui.Text(runtimeName(rtID)).Style(
+							style.FontSize(12), style.FontWeight(540),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+							style.SingleLine(true), style.Grow(1), style.MinWidth(0),
+						)
 					}).OnClick(func() {
-						if allowed && onToggle != nil {
+						if ui.Untrack(isAllowed) && onToggle != nil {
 							onToggle(rtID)
 						}
 					})
 				}
 			})
 		})
-	})
+	}, ui.Placement{Side: ui.SideBottom, Align: style.Start, Offset: 6})
 }
 
 func toggleAgentInOverride(api domain.ProviderAPI, current []string, rtID string) []string {
@@ -1471,10 +2251,10 @@ func (s *desktop) selectModelProvider(id string) {
 	s.mp.agentOwnershipFilter = ""
 	s.mp.catalogQuery = ""
 	s.mp.catalogCapFilter = ""
-	s.mp.providerModels = ui.ListState{}
-	s.mp.catalogList = ui.ListState{}
-	s.mp.codexList = ui.ListState{}
-	s.mp.loginList = ui.ListState{}
+	s.mp.providerModels.reset()
+	s.mp.catalogList.reset()
+	s.mp.codexList.reset()
+	s.mp.loginList.reset()
 	s.mp.manualAddOpen = false
 	s.mp.editingModelIdx = 0
 	s.mp.editingModelKey = ""
@@ -1487,6 +2267,7 @@ func (s *desktop) selectModelProvider(id string) {
 	s.mp.newModelTools = true
 	s.mp.newModelAgents = nil
 	s.mp.modelAgentPopOpen = false
+	s.bumpMP()
 }
 
 func (s *desktop) moveModelProvider(idx, delta int) {
@@ -1496,6 +2277,8 @@ func (s *desktop) moveModelProvider(idx, delta int) {
 		return
 	}
 	list[idx], list[next] = list[next], list[idx]
+	s.bumpMP()
+	s.bumpSettings()
 }
 
 func (s *desktop) nextUniqueProviderID(raw string) string {
@@ -1551,6 +2334,8 @@ func (s *desktop) addProviderFromPreset(pre domain.CustomProviderPreset) {
 	s.selectModelProvider(prov.ID)
 	s.mp.configOpen = true
 	s.mp.showAPIKey = true
+	s.bumpMP()
+	s.bumpSettings()
 }
 
 func (s *desktop) duplicateModelProviderAt(idx int) {
@@ -1563,6 +2348,7 @@ func (s *desktop) duplicateModelProviderAt(idx int) {
 	cp.Name = cp.Name + " (" + s.tr("Copy") + ")"
 	s.settingsDraft.ModelProviders = append(list, cp)
 	s.selectModelProvider(cp.ID)
+	s.bumpSettings()
 }
 
 func (s *desktop) removeModelProviderAt(idx int) {
@@ -1583,6 +2369,7 @@ func (s *desktop) removeModelProviderAt(idx int) {
 		nextIdx := min(idx, len(s.settingsDraft.ModelProviders)-1)
 		s.selectModelProvider(s.settingsDraft.ModelProviders[nextIdx].ID)
 	}
+	s.bumpSettings()
 }
 
 func (s *desktop) mergeMagpieCatalogIntoProvider(idx int, discovered []domain.CustomModelEntry) (added, updated int) {
@@ -1613,6 +2400,10 @@ func (s *desktop) mergeMagpieCatalogIntoProvider(idx int, discovered []domain.Cu
 		existingIdx[key] = len(prov.Models)
 		prov.Models = append(prov.Models, entry)
 		added++
+	}
+	if added > 0 || updated > 0 {
+		s.bumpMP()
+		s.bumpSettings()
 	}
 	return added, updated
 }
@@ -1668,6 +2459,8 @@ func (s *desktop) commitManualModelAdd(idx int) {
 	s.mp.newModelVision = false
 	s.mp.newModelTools = true
 	s.mp.newModelAgents = nil
+	s.bumpMP()
+	s.bumpSettings()
 }
 
 func providerProtocolShortLabelFor(s *desktop, api domain.ProviderAPI) string {

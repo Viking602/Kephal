@@ -69,10 +69,10 @@ func TestPeerMessageBubblesRenderAndNavigate(t *testing.T) {
 	tester := ui.NewTester(s.view, 1280, 960)
 	tester.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tester.Frame()
-	for elapsed := time.Duration(0); tester.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+	for elapsed := time.Duration(0); tester.FrameRequested() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
 		tester.Advance(16 * time.Millisecond)
 	}
-	if tester.FramePending() {
+	if tester.FrameRequested() {
 		t.Fatal("peer message bubbles did not settle to 0 FPS at idle")
 	}
 
@@ -116,7 +116,7 @@ func TestPeerMessageBubblesRenderAndNavigate(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected clickable sender session button %q, texts=%v", senderThread.Title, texts)
 	}
-	tester.ClickAt(btn.Bounds.X+btn.Bounds.W/2, btn.Bounds.Y+btn.Bounds.H/2)
+	tester.ClickAt(btn.Bounds.Center())
 	tester.Frame()
 	if s.selected != senderThread.ID {
 		t.Fatalf("expected clicking sender session chip to switch to %q, got %q", senderThread.ID, s.selected)

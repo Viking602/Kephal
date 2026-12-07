@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/style"
 
 	"kephal/internal/domain"
 )
@@ -38,7 +38,7 @@ type pickerCanonicalModel struct {
 	ClientLocked   bool              // true for AGY & Claude Code OAuth (and DimAgent native)
 }
 
-func pickerGroupAccent(g pickerProviderGroup, p palette) (acc, acc2 ui.Color) {
+func pickerGroupAccent(g pickerProviderGroup, p palette) (acc, acc2 style.Color) {
 	if g.LoginRT != "" {
 		spec := agentColors(g.LoginRT, p.Dark)
 		return spec.Acc, spec.Acc2
@@ -738,18 +738,18 @@ func (s *desktop) toggleCanonicalFavorite(cm pickerCanonicalModel) {
 	s.toggleFavoriteModel(rt, mid)
 }
 
-func (s *desktop) renderPickerGroupBadge(c *ui.Context, p palette, g pickerProviderGroup, size float32, active bool) {
+func (s *desktop) renderPickerGroupBadge(p palette, g pickerProviderGroup, size float32, active bool) {
 	if g.LoginRT != "" {
-		agentTileBadge(c, g.LoginRT, p.Dark, size, active)
+		agentTileBadge(g.LoginRT, p.Dark, size, active)
 		return
 	}
 	if g.Key == "local:pi" {
-		agentTileBadge(c, "pi", p.Dark, size, active)
+		agentTileBadge("pi", p.Dark, size, active)
 		return
 	}
 	tone := ""
 	if active {
 		tone = "accent"
 	}
-	s.mpBrandTileNamed(c, p, g.BrandID, g.Name, size, tone)
+	s.mpBrandTileNamed(p, g.BrandID, g.Name, size, tone)
 }

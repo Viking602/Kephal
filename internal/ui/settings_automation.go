@@ -5,240 +5,463 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"kephal/internal/ui/kubai"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 const cuaGitHubURL = "https://github.com/trycua/cua"
 
 // Tab 7: Automation — Cindy-style host-managed Computer Automation (cua-driver).
-func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) {
-	if !s.computer.loaded && !s.computer.loading && s.connected {
-		s.loadComputerStatus(false)
+func (s *desktop) settingsAutomationPage(narrow func() bool) {
+	rx := s.rxInit()
+	isNarrow := func() bool { return narrow != nil && narrow() }
+
+	ui.Watch(func() bool {
+		_ = rx.computerRev.Get()
+		return rx.connected.Get() && !s.computer.loaded && !s.computer.loading
+	}, func(need, _ bool) {
+		if need {
+			s.loadComputerStatus(false)
+		}
+	})
+
+	ui.Watch(func() string {
+		_ = rx.computerRev.Get()
+		return strings.TrimSpace(s.computer.err)
+	}, func(msg, _ string) {
+		if msg != "" {
+			s.computer.err = ""
+			s.pushErrorToast(msg)
+		}
+	})
+
+	compState := func() domain.ComputerState {
+		_ = rx.computerRev.Get()
+		return s.computer.state
+	}
+	installingFn := func() bool { return compState().Install.Status == "running" }
+	enabledFn := func() bool { return compState().Config.Enabled }
+	showPermsFn := func() bool {
+		return runtime.GOOS == "darwin" || compState().Status.PermissionState.Required
+	}
+	showInstallLogFn := func() bool {
+		job := compState().Install
+		return job.Status == "running" || (job.Status == "failed" && len(job.Logs) > 0)
 	}
 
-	s.settingsPageHeader(c, p, s.tr("Automation"),
-		s.tr("Let connected agents inspect and interact with desktop apps safely."), func() {
-			settingsGlassButton(c, p, "cua-refresh-btn", s.tr("Refresh"), kubai.RefreshCw(), false, s.computer.loading, false, func() {
-				s.loadComputerStatus(true)
-			})
-		})
-
-	if s.computer.err != "" {
-		s.pushErrorToast(s.computer.err)
-		s.computer.err = ""
-	}
-	reduceMotion := s.reduceMotion(c)
-
-	st := s.computer.state
-	drv := st.Status
-	perm := drv.PermissionState
-	job := st.Install
-	upd := st.Update
-	installing := job.Status == "running"
-	enabled := st.Config.Enabled
+	s.settingsPageHeaderReactive(
+		s.trSig("Automation"),
+		s.trSig("Let connected agents inspect and interact with desktop apps safely."),
+		func() {
+			settingsGlassButton(
+				s.pal,
+				"cua-refresh-btn",
+				s.trSig("Refresh"),
+				kubai.RefreshCw(),
+				false,
+				func() bool {
+					_ = rx.computerRev.Get()
+					return s.computer.loading
+				},
+				false,
+				func() { s.loadComputerStatus(true) },
+			)
+		},
+	)
 
 	// --- Primary Card: Computer Automation ---
-	s.settingsFlatGroup(c, p, s.tr("Computer automation"), func() {
+	s.settingsFlatGroupReactive(s.trSig("Computer automation"), func() {
 		// 1. Master toggle row
-		s.settingsFlatRow(c, p,
-			s.tr("Enable desktop automation"),
-			s.tr("Allow connected agents to view windows, click, type, and verify native desktop apps."),
-			true,
+		s.settingsFlatRowReactive(
+			s.trSig("Enable desktop automation"),
+			s.trSig("Allow connected agents to view windows, click, type, and verify native desktop apps."),
+			func() bool { return true },
 			func() {
-				ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
-					statusLbl, statusCol, statusBg := s.computerStatusBadge(p, enabled, installing, drv, perm)
-					ui.Box(c).Height(22).Padding(0, 8).Radius(999).Center().Shrink(0).
-						Background(statusBg).Border(1, statusCol.Alpha(0.28)).Children(func() {
-						ui.Text(c, statusLbl).FontSize(11).FontWeight(580).TextColor(statusCol).SingleLine()
+				ui.Row().Style(style.Gap(10), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+					statusInfo := func() (string, style.Color, style.Color) {
+						_ = rx.language.Get()
+						p := s.pal()
+						st := compState()
+						return s.computerStatusBadge(p, st.Config.Enabled, st.Install.Status == "running", st.Status, st.Status.PermissionState)
+					}
+					ui.Box().Style(
+						style.Height(22), style.Padding(0, 8), style.Radius(999),
+						style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+						style.BorderWidth(1),
+						style.Dynamic(func() style.Attr {
+							_, col, bg := statusInfo()
+							return style.Of(
+								style.Background(bg),
+								style.BorderColor(col.Alpha(0.28)),
+							)
+						}),
+					).Children(func() {
+						ui.Text(func() string {
+							lbl, _, _ := statusInfo()
+							return lbl
+						}).Style(
+							style.FontSize(11), style.FontWeight(580),
+							style.TextColor(func() style.Color {
+								_, col, _ := statusInfo()
+								return col
+							}),
+							style.SingleLine(true),
+						)
 					})
-					nebulaToggleSwitch(c, p, "cua-master-toggle", s.tr("Enable desktop automation"),
-						enabled, s.computer.toggling || installing, func(next bool) {
-							s.toggleComputerUse(next)
-						})
+					nebulaToggleSwitch(
+						s.pal,
+						"cua-master-toggle",
+						s.trSig("Enable desktop automation"),
+						enabledFn,
+						func() bool {
+							_ = rx.computerRev.Get()
+							return s.computer.toggling || installingFn()
+						},
+						func(next bool) { s.toggleComputerUse(next) },
+					)
 				})
-			})
+			},
+		)
 
 		// 2. Driver installation & version row
-		drvTitle := s.tr("Desktop automation driver")
-		var drvDesc string
-		switch {
-		case installing:
-			drvDesc = s.tr("Installing or updating desktop driver…")
-		case drv.Installed:
-			verLabel := drv.Version
-			if verLabel == "" {
-				verLabel = s.tr("installed")
-			} else if !strings.HasPrefix(verLabel, "v") {
-				verLabel = "v" + verLabel
+		drvDescFn := func() string {
+			_ = rx.language.Get()
+			st := compState()
+			drv := st.Status
+			switch {
+			case st.Install.Status == "running":
+				return s.tr("Installing or updating desktop driver…")
+			case drv.Installed:
+				verLabel := drv.Version
+				if verLabel == "" {
+					verLabel = s.tr("installed")
+				} else if !strings.HasPrefix(verLabel, "v") {
+					verLabel = "v" + verLabel
+				}
+				daemonLabel := s.tr("Not running")
+				if drv.DaemonRunning {
+					daemonLabel = s.tr("Running")
+				}
+				return fmt.Sprintf("%s · %s", verLabel, daemonLabel)
+			default:
+				return s.tr("Not installed yet. Install the driver to enable OS permissions and background control.")
 			}
-			daemonLabel := s.tr("Not running")
-			if drv.DaemonRunning {
-				daemonLabel = s.tr("Running")
-			}
-			drvDesc = fmt.Sprintf("%s · %s", verLabel, daemonLabel)
-		default:
-			drvDesc = s.tr("Not installed yet. Install the driver to enable OS permissions and background control.")
 		}
 
-		showPerms := runtime.GOOS == "darwin" || perm.Required
-		showInstallLog := installing || (job.Status == "failed" && len(job.Logs) > 0)
-		s.settingsFlatRow(c, p, drvTitle, drvDesc, showPerms || showInstallLog || true, func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-				if installing {
-					lobeBtn(c, p, "cua-install-cancel", s.tr("Cancel"), btnOpts{
-						Variant: action.Default,
-						Size:    ltheme.Small,
-						Icon:    kubai.X(),
-					}).OnClick(s.cancelComputerInstall)
-					return
+		s.settingsFlatRowReactive(
+			s.trSig("Desktop automation driver"),
+			drvDescFn,
+			func() bool { return true },
+			func() {
+				type drvActionKey struct {
+					installing bool
+					installed  bool
+					hasUpdate  bool
+					latestVer  string
 				}
-				if !drv.Installed {
-					lobeBtn(c, p, "cua-install-btn", s.tr("Install driver"), btnOpts{
-						Variant: action.Primary,
-						Size:    ltheme.Small,
-						Icon:    kubai.Download(),
-					}).OnClick(s.startComputerInstall)
-					return
-				}
-				if upd.UpdateAvailable && upd.LatestVersion != "" {
-					lobeBtn(c, p, "cua-update-btn", fmt.Sprintf("%s v%s", s.tr("Update to"), upd.LatestVersion), btnOpts{
-						Variant: action.Primary,
-						Size:    ltheme.Small,
-						Icon:    kubai.ArrowUpCircle(),
-					}).OnClick(func() {
-						s.startComputerUpdate(upd.LatestVersion)
+				actionKeyMemo := ui.NewMemoFunc(func() drvActionKey {
+					st := compState()
+					return drvActionKey{
+						installing: st.Install.Status == "running",
+						installed:  st.Status.Installed,
+						hasUpdate:  st.Update.UpdateAvailable && st.Update.LatestVersion != "",
+						latestVer:  st.Update.LatestVersion,
+					}
+				}, nil)
+				ui.Row().Style(style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+					ui.Dynamic(func() {
+						ak := actionKeyMemo.Get()
+						if ak.installing {
+							lobeBtn(s.pal, "cua-install-cancel", s.trSig("Cancel"), btnOpts{
+								Variant: action.Default,
+								Size:    ltheme.Small,
+								Icon:    kubai.X(),
+							}).OnClick(s.cancelComputerInstall)
+							return
+						}
+						if !ak.installed {
+							lobeBtn(s.pal, "cua-install-btn", s.trSig("Install driver"), btnOpts{
+								Variant: action.Primary,
+								Size:    ltheme.Small,
+								Icon:    kubai.Download(),
+							}).OnClick(s.startComputerInstall)
+							return
+						}
+						if ak.hasUpdate {
+							ver := ak.latestVer
+							lobeBtn(s.pal, "cua-update-btn", func() string {
+								_ = rx.language.Get()
+								return fmt.Sprintf("%s v%s", s.tr("Update to"), ver)
+							}, btnOpts{
+								Variant: action.Primary,
+								Size:    ltheme.Small,
+								Icon:    kubai.ArrowUpCircle(),
+							}).OnClick(func() {
+								s.startComputerUpdate(ver)
+							})
+						}
+						settingsGlassButton(
+							s.pal,
+							"cua-check-update-btn",
+							s.trSig("Check for updates"),
+							kubai.RefreshCw(),
+							false,
+							func() bool {
+								_ = rx.computerRev.Get()
+								return s.computer.checkingUpdate
+							},
+							false,
+							func() { s.checkComputerUpdate(true) },
+						)
 					})
-				}
-				settingsGlassButton(c, p, "cua-check-update-btn", s.tr("Check for updates"), kubai.RefreshCw(), false, s.computer.checkingUpdate, false, func() {
-					s.checkComputerUpdate(true)
 				})
-			})
-		})
+			},
+		)
 
 		// 3. Install log output (while running or after failure)
-		s.animatedDisclosure(c, "cua-install-log", showInstallLog, reduceMotion, func() {
-			ui.Column(c).FillWidth().Padding(10, 16, 12, 16).Gap(6).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				start := 0
-				if len(job.Logs) > 8 {
-					start = len(job.Logs) - 8
-				}
-				logText := strings.Join(job.Logs[start:], "\n")
-				ui.Box(c).FillWidth().Padding(10, 12).Radius(8).
-					Background(settingsGlassTint(p, 0.36, 0.32)).Border(1, p.BorderSubtle).Children(func() {
-					ui.Text(c, logText).Font(p.CodeFont).FontSize(11).LineHeight(1.5).TextColor(p.TextMuted).Selectable()
+		s.animatedDisclosure("cua-install-log", showInstallLogFn, s.reduceMotion, func() {
+			ui.Column().Style(
+				style.Width(style.Fill), style.Padding(10, 16, 12, 16), style.Gap(6),
+				style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+				style.BorderWidth(0, 0, 1, 0),
+			).Children(func() {
+				ui.Box().Style(
+					style.Width(style.Fill), style.Padding(10, 12), style.Radius(8),
+					style.Background(s.palColor(func(p palette) style.Color { return settingsGlassTint(p, 0.36, 0.32) })),
+					style.BorderWidth(1),
+					style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+				).Children(func() {
+					ui.Text(func() string {
+						logs := compState().Install.Logs
+						start := 0
+						if len(logs) > 8 {
+							start = len(logs) - 8
+						}
+						return strings.Join(logs[start:], "\n")
+					}).Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(11), style.LineHeight(1.5),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+					).Selectable()
 				})
 			})
 		})
 
 		// 4. macOS Permissions section (Accessibility & Screen Recording)
-		if showPerms {
-			ui.Column(c).FillWidth().Padding(12, 16, 14, 16).Gap(10).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Icon(c, kubai.ShieldCheck()).FontSize(14).TextColor(p.Accent).Shrink(0)
-					ui.Text(c, s.tr("macOS permissions")).FontSize(13).FontWeight(600).TextColor(p.Text).Grow(1).MinWidth(0)
-					if s.computer.waitingForPermissions || s.computer.permPolling {
-						ui.Text(c, s.tr("Checking automatically…")).FontSize(11.5).TextColor(p.Accent).SingleLine().Shrink(0)
-					}
+		ui.Show(showPermsFn, func() {
+			ui.Column().Style(
+				style.Width(style.Fill), style.Padding(12, 16, 14, 16), style.Gap(10),
+				style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+				style.BorderWidth(0, 0, 1, 0),
+			).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+					ui.Icon(kubai.ShieldCheck()).Style(
+						style.FontSize(14),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+						style.NoShrink(true),
+					)
+					ui.Text(s.trSig("macOS permissions")).Style(
+						style.FontSize(13), style.FontWeight(600),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+						style.Grow(1), style.MinWidth(0),
+					)
+					ui.Show(func() bool {
+						_ = rx.computerRev.Get()
+						return s.computer.waitingForPermissions || s.computer.permPolling
+					}, func() {
+						ui.Text(s.trSig("Checking automatically…")).Style(
+							style.FontSize(11.5),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+							style.SingleLine(true), style.NoShrink(true),
+						)
+					})
 				})
 
 				permRow := func() {
-					s.computerPermissionCard(c, p, "cua-perm-ax",
-						s.tr("Accessibility"),
-						s.tr("Read UI elements and perform clicks or typing."),
-						perm.Accessibility, false,
-						func() { s.openComputerPermissionsPane("accessibility") })
-
-					srState := perm.ScreenRecordingCapturable
-					if srState == "" || srState == domain.PermUnknown {
-						srState = perm.ScreenRecording
-					}
-					s.computerPermissionCard(c, p, "cua-perm-sr",
-						s.tr("Screen Recording"),
-						s.tr("Capture window screenshots to locate controls and verify results."),
-						srState, perm.StaleScreenRecordingGrant,
-						func() { s.openComputerPermissionsPane("screen_recording") })
+					s.computerPermissionCard(
+						"cua-perm-ax",
+						s.trSig("Accessibility"),
+						s.trSig("Read UI elements and perform clicks or typing."),
+						func() domain.ComputerPermissionDetail {
+							return compState().Status.PermissionState.Accessibility
+						},
+						func() bool { return false },
+						func() { s.openComputerPermissionsPane("accessibility") },
+					)
+					s.computerPermissionCard(
+						"cua-perm-sr",
+						s.trSig("Screen Recording"),
+						s.trSig("Capture window screenshots to locate controls and verify results."),
+						func() domain.ComputerPermissionDetail {
+							perm := compState().Status.PermissionState
+							srState := perm.ScreenRecordingCapturable
+							if srState == "" || srState == domain.PermUnknown {
+								srState = perm.ScreenRecording
+							}
+							return srState
+						},
+						func() bool {
+							return compState().Status.PermissionState.StaleScreenRecordingGrant
+						},
+						func() { s.openComputerPermissionsPane("screen_recording") },
+					)
 				}
-				if narrow {
-					ui.Column(c).FillWidth().Gap(8).Children(permRow)
-				} else {
-					ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(permRow)
-				}
-
-				s.animatedDisclosure(c, "cua-stale-sr-warn", perm.StaleScreenRecordingGrant, reduceMotion, func() {
-					ui.Row(c).FillWidth().Padding(9, 12).Gap(8).Radius(8).AlignItems(ui.Center).
-						Background(p.WarningSurface).Border(1, p.Warning.Alpha(0.32)).Children(func() {
-						ui.Icon(c, kubai.TriangleAlert()).FontSize(13.5).TextColor(p.Warning).Shrink(0)
-						ui.Text(c, s.tr("Screen Recording appears toggled on but capture failed (stale grant). Toggle CuaDriver off and back on in macOS Screen Recording settings, then click Recheck.")).
-							FontSize(11.5).LineHeight(1.45).TextColor(p.Text).Grow(1).MinWidth(0)
-					})
+				ui.Show(isNarrow, func() {
+					ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(permRow)
+				}, func() {
+					ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Stretch)).Children(permRow)
 				})
-				if !perm.StaleScreenRecordingGrant && perm.Guidance != "" && perm.Status != domain.PermGranted && drv.Installed {
-					ui.Text(c, perm.Guidance).FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted)
-				}
 
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-					settingsGlassButton(c, p, "cua-recheck-perms", s.tr("Recheck permissions"), kubai.RefreshCw(), false, s.computer.loading, !drv.Installed, func() {
-						s.loadComputerStatus(true)
-					})
-					if drv.Installed && perm.Status != domain.PermGranted {
-						settingsGlassButton(c, p, "cua-grant-prompt", s.tr("Open CuaDriver permission guide"), kubai.ExternalLink(), false, false, false, func() {
+				s.animatedDisclosure(
+					"cua-stale-sr-warn",
+					func() bool { return compState().Status.PermissionState.StaleScreenRecordingGrant },
+					s.reduceMotion,
+					func() {
+						ui.Row().Style(
+							style.Width(style.Fill), style.Padding(9, 12), style.Gap(8), style.Radius(8),
+							style.Align(style.Center),
+							style.Background(s.palColor(func(p palette) style.Color { return p.WarningSurface })),
+							style.BorderWidth(1),
+							style.BorderColor(s.palColor(func(p palette) style.Color { return p.Warning.Alpha(0.32) })),
+						).Children(func() {
+							ui.Icon(kubai.TriangleAlert()).Style(
+								style.FontSize(13.5),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Warning })),
+								style.NoShrink(true),
+							)
+							ui.Text(s.trSig("Screen Recording appears toggled on but capture failed (stale grant). Toggle CuaDriver off and back on in macOS Screen Recording settings, then click Recheck.")).Style(
+								style.FontSize(11.5), style.LineHeight(1.45),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+								style.Grow(1), style.MinWidth(0),
+							)
+						})
+					},
+				)
+
+				ui.Show(func() bool {
+					st := compState()
+					perm := st.Status.PermissionState
+					return !perm.StaleScreenRecordingGrant && perm.Guidance != "" && perm.Status != domain.PermGranted && st.Status.Installed
+				}, func() {
+					ui.Text(func() string { return compState().Status.PermissionState.Guidance }).Style(
+						style.FontSize(11.5), style.LineHeight(1.45),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+					)
+				})
+
+				ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
+					settingsGlassButton(
+						s.pal,
+						"cua-recheck-perms",
+						s.trSig("Recheck permissions"),
+						kubai.RefreshCw(),
+						false,
+						func() bool {
+							_ = rx.computerRev.Get()
+							return s.computer.loading
+						},
+						func() bool { return !compState().Status.Installed },
+						func() { s.loadComputerStatus(true) },
+					)
+					ui.Show(func() bool {
+						st := compState()
+						return st.Status.Installed && st.Status.PermissionState.Status != domain.PermGranted
+					}, func() {
+						settingsGlassButton(s.pal, "cua-grant-prompt", s.trSig("Open CuaDriver permission guide"), kubai.ExternalLink(), false, false, false, func() {
 							s.openComputerPermissionsPane("")
 						})
-					}
+					})
 				})
 			})
-		}
+		})
 
 		// 5. Collapsible Technical Details (smooth height/opacity/chevron disclosure)
-		detOpen := s.computer.detailsExpanded
-		detRoot := ui.Column(c.Key("cua-details-root")).FillWidth().Padding(10, 16, 12, 16).Gap(0)
-		detProg := s.animatedDisclosureProgress(detRoot, "cua-det-fold", detOpen, reduceMotion)
+		detOpen := ui.NewSignal(s.computer.detailsExpanded)
+		detOpenFn := detOpen.Get
+		detRoot := ui.Column().Key("cua-details-root").Style(style.Width(style.Fill), style.Padding(10, 16, 12, 16), style.Gap(0))
+		detProg := s.animatedDisclosureProgress(detOpenFn, s.reduceMotion)
 
 		detRoot.Children(func() {
-			detBtn := ui.ButtonBase(c.Key("cua-details-toggle")).Label(s.tr("Technical details")).
-				Expanded(detOpen).FillWidth().Height(24).Gap(6).Justify(ui.Start).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer)
+			detBtn := ui.ButtonBase().Key("cua-details-toggle").Label(s.trSig("Technical details")).
+				Expanded(detOpenFn).Style(
+				style.Width(style.Fill), style.Height(24), style.Gap(6),
+				style.Justify(style.Start), style.Align(style.Center), style.Cursor(style.CursorPointer),
+			)
 			detBtn.Children(func() {
-				ui.Icon(c, kubai.ChevronRight()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * detProg)
-				ui.Text(c, s.tr("Technical details")).FontSize(12).FontWeight(560).TextColor(p.TextMuted).SingleLine()
-				ui.Spacer(c)
-				if drv.AppBundlePath != "" {
-					ui.Text(c, "CuaDriver.app").Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-				}
+				ui.Icon(kubai.ChevronRight()).Style(
+					style.FontSize(12.5),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+					style.NoShrink(true),
+					ui.LivePose(func() style.Transform {
+						return style.Transform{Rotate: 90 * detProg.Get()}
+					}),
+				)
+				ui.Text(s.trSig("Technical details")).Style(
+					style.FontSize(12), style.FontWeight(560),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+					style.SingleLine(true),
+				)
+				ui.Spacer()
+				ui.Show(func() bool { return compState().Status.AppBundlePath != "" }, func() {
+					ui.Text("CuaDriver.app").Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(11),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+						style.SingleLine(true),
+					)
+				})
 			}).OnClick(func() {
-				s.computer.detailsExpanded = !s.computer.detailsExpanded
+				s.computer.detailsExpanded = !detOpen.Peek()
+				detOpen.Set(s.computer.detailsExpanded)
 			})
 
-			s.animatedDisclosureBody(c, detRoot, "cua-details", detOpen, detProg, func() {
-				ui.Box(c).FillWidth().Padding(8, 0, 0, 0).Children(func() {
-					kv := func(k, v string) {
-						if strings.TrimSpace(v) == "" {
-							v = "—"
-						}
-						ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, k).FontSize(11.5).FontWeight(540).TextColor(p.TextSubtle).Width(138).SingleLine().Shrink(0)
-							ui.Text(c, v).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).Selectable()
+			s.animatedDisclosureBody("cua-details", detOpenFn, detProg, func() {
+				ui.Box().Style(style.Width(style.Fill), style.Padding(8, 0, 0, 0)).Children(func() {
+					kv := func(k, v func() string) {
+						ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Center)).Children(func() {
+							ui.Text(k).Style(
+								style.FontSize(11.5), style.FontWeight(540),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+								style.Width(138), style.SingleLine(true), style.NoShrink(true),
+							)
+							ui.Text(func() string {
+								val := strings.TrimSpace(v())
+								if val == "" {
+									return "—"
+								}
+								return val
+							}).Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontSize(11.5),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+								style.Grow(1), style.MinWidth(0),
+							).Selectable()
 						})
 					}
-					ui.Column(c).FillWidth().Padding(8, 12).Gap(5).Radius(8).
-						Background(settingsGlassTint(p, 0.34, 0.28)).Border(1, p.BorderSubtle).Children(func() {
-						kv(s.tr("MCP server"), domain.BuiltinComputerMCPID)
-						kv(s.tr("Driver binary"), drv.BinaryPath)
+					ui.Column().Style(
+						style.Width(style.Fill), style.Padding(8, 12), style.Gap(5), style.Radius(8),
+						style.Background(s.palColor(func(p palette) style.Color { return settingsGlassTint(p, 0.34, 0.28) })),
+						style.BorderWidth(1),
+						style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+					).Children(func() {
+						kv(s.trSig("MCP server"), func() string { return domain.BuiltinComputerMCPID })
+						kv(s.trSig("Driver binary"), func() string { return compState().Status.BinaryPath })
 						if runtime.GOOS == "darwin" {
-							kv(s.tr("App bundle"), drv.AppBundlePath)
-							kv(s.tr("TCC attribution"), perm.Attribution)
+							kv(s.trSig("App bundle"), func() string { return compState().Status.AppBundlePath })
+							kv(s.trSig("TCC attribution"), func() string { return compState().Status.PermissionState.Attribution })
 						}
-						if drv.DaemonRunning && drv.DaemonPID > 0 {
-							kv(s.tr("Daemon PID"), fmt.Sprintf("%d", drv.DaemonPID))
-						}
-						ui.Row(c).Padding(4, 0, 0, 0).Gap(8).Children(func() {
-							settingsGlassButton(c, p, "cua-open-github", s.tr("View trycua/cua on GitHub"), kubai.ExternalLink(), true, false, false, func() {
+						ui.Show(func() bool {
+							drv := compState().Status
+							return drv.DaemonRunning && drv.DaemonPID > 0
+						}, func() {
+							kv(s.trSig("Daemon PID"), func() string { return fmt.Sprintf("%d", compState().Status.DaemonPID) })
+						})
+						ui.Row().Style(style.Padding(4, 0, 0, 0), style.Gap(8)).Children(func() {
+							settingsGlassButton(s.pal, "cua-open-github", s.trSig("View trycua/cua on GitHub"), kubai.ExternalLink(), true, false, false, func() {
 								openExternalURL(cuaGitHubURL)
 							})
 						})
@@ -249,34 +472,44 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 	})
 
 	// --- Safeguards Summary Card ---
-	s.settingsFlatGroup(c, p, s.tr("Active safety guards"), func() {
+	s.settingsFlatGroupReactive(s.trSig("Active safety guards"), func() {
 		guards := []struct {
-			title string
-			desc  string
+			title func() string
+			desc  func() string
 		}{
 			{
-				s.tr("Unified guarded gateway"),
-				s.tr("All desktop actions pass through a single guarded channel, preventing duplicate tool conflicts."),
+				s.trSig("Unified guarded gateway"),
+				s.trSig("All desktop actions pass through a single guarded channel, preventing duplicate tool conflicts."),
 			},
 			{
-				s.tr("Bypass protection"),
-				s.tr("Blocks agents from simulating mouse or keyboard input directly through shell scripts."),
+				s.trSig("Bypass protection"),
+				s.trSig("Blocks agents from simulating mouse or keyboard input directly through shell scripts."),
 			},
 			{
-				s.tr("Password & system shortcut protection"),
-				s.tr("Refuses typing into password or secure fields and blocks lock-screen, logout, and sleep shortcuts."),
+				s.trSig("Password & system shortcut protection"),
+				s.trSig("Refuses typing into password or secure fields and blocks lock-screen, logout, and sleep shortcuts."),
 			},
 			{
-				s.tr("User-first control"),
-				s.tr("Automatically yields whenever you are using the mouse or keyboard, preferring non-intrusive background actions."),
+				s.trSig("User-first control"),
+				s.trSig("Automatically yields whenever you are using the mouse or keyboard, preferring non-intrusive background actions."),
 			},
 		}
 		for i, g := range guards {
 			item := g
-			s.settingsFlatRow(c, p, item.title, item.desc, i < len(guards)-1, func() {
-				ui.Box(c).Height(20).Padding(0, 7).Radius(999).Center().Shrink(0).
-					Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.26)).Children(func() {
-					ui.Text(c, s.tr("Active")).FontSize(10.5).FontWeight(580).TextColor(p.Success).SingleLine()
+			divider := i < len(guards)-1
+			s.settingsFlatRowReactive(item.title, item.desc, func() bool { return divider }, func() {
+				ui.Box().Style(
+					style.Height(20), style.Padding(0, 7), style.Radius(999),
+					style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+					style.Background(s.palColor(func(p palette) style.Color { return p.SuccessSurface })),
+					style.BorderWidth(1),
+					style.BorderColor(s.palColor(func(p palette) style.Color { return p.Success.Alpha(0.26) })),
+				).Children(func() {
+					ui.Text(s.trSig("Active")).Style(
+						style.FontSize(10.5), style.FontWeight(580),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.Success })),
+						style.SingleLine(true),
+					)
 				})
 			})
 		}
@@ -284,53 +517,82 @@ func (s *desktop) settingsAutomationPage(c *ui.Context, p palette, narrow bool) 
 }
 
 func (s *desktop) computerPermissionCard(
-	c *ui.Context,
-	p palette,
-	key, title, desc string,
-	state domain.ComputerPermissionDetail,
-	stale bool,
+	key string,
+	title, desc func() string,
+	stateFn func() domain.ComputerPermissionDetail,
+	staleFn func() bool,
 	onOpen func(),
 ) {
-	badgeText := s.tr("Unknown")
-	badgeCol := p.TextMuted
-	badgeBg := settingsGlassTint(p, 0.44, 0.34)
-	switch {
-	case stale:
-		badgeText = s.tr("Stale grant")
-		badgeCol = p.Warning
-		badgeBg = p.WarningSurface
-	case state == domain.PermGranted:
-		badgeText = s.tr("Granted")
-		badgeCol = p.Success
-		badgeBg = p.SuccessSurface
-	case state == domain.PermDenied:
-		badgeText = s.tr("Missing")
-		badgeCol = p.Danger
-		badgeBg = p.DangerSurface
-	case state == domain.PermNotRequired:
-		badgeText = s.tr("Not required")
-		badgeCol = p.TextSubtle
+	rx := s.rxInit()
+	badgeInfo := func() (string, style.Color, style.Color) {
+		_ = rx.language.Get()
+		p := s.pal()
+		state := stateFn()
+		stale := staleFn()
+		switch {
+		case stale:
+			return s.tr("Stale grant"), p.Warning, p.WarningSurface
+		case state == domain.PermGranted:
+			return s.tr("Granted"), p.Success, p.SuccessSurface
+		case state == domain.PermDenied:
+			return s.tr("Missing"), p.Danger, p.DangerSurface
+		case state == domain.PermNotRequired:
+			return s.tr("Not required"), p.TextSubtle, settingsGlassTint(p, 0.44, 0.34)
+		default:
+			return s.tr("Unknown"), p.TextMuted, settingsGlassTint(p, 0.44, 0.34)
+		}
 	}
 
-	ui.Column(c.Key(key)).Grow(1).MinWidth(0).Padding(11, 13).Gap(8).Radius(10).
-		Background(settingsGlassTint(p, 0.36, 0.30)).Border(1, p.BorderSubtle).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c, title).FontSize(12.5).FontWeight(600).TextColor(p.Text).Grow(1).MinWidth(0)
-			ui.Box(c).Height(20).Padding(0, 7).Radius(999).Center().Shrink(0).
-				Background(badgeBg).Border(1, badgeCol.Alpha(0.28)).Children(func() {
-				ui.Text(c, badgeText).FontSize(10.5).FontWeight(580).TextColor(badgeCol).SingleLine()
+	ui.Column().Key(key).Style(
+		style.Grow(1), style.MinWidth(0), style.Padding(11, 13), style.Gap(8), style.Radius(10),
+		style.Background(s.palColor(func(p palette) style.Color { return settingsGlassTint(p, 0.36, 0.30) })),
+		style.BorderWidth(1),
+		style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+	).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+			ui.Text(title).Style(
+				style.FontSize(12.5), style.FontWeight(600),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+				style.Grow(1), style.MinWidth(0),
+			)
+			ui.Box().Style(
+				style.Height(20), style.Padding(0, 7), style.Radius(999),
+				style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+				style.BorderWidth(1),
+				style.Dynamic(func() style.Attr {
+					_, col, bg := badgeInfo()
+					return style.Of(
+						style.Background(bg),
+						style.BorderColor(col.Alpha(0.28)),
+					)
+				}),
+			).Children(func() {
+				ui.Text(func() string {
+					lbl, _, _ := badgeInfo()
+					return lbl
+				}).Style(
+					style.FontSize(10.5), style.FontWeight(580),
+					style.TextColor(func() style.Color {
+						_, col, _ := badgeInfo()
+						return col
+					}),
+					style.SingleLine(true),
+				)
 			})
 		})
-		ui.Text(c, desc).FontSize(11.5).LineHeight(1.45).TextColor(p.TextMuted)
-		if state != domain.PermGranted || stale {
-			ui.Row(c).Padding(2, 0, 0, 0).Children(func() {
-				settingsGlassButton(c, p, key+"-open", s.tr("Open System Settings"), kubai.ExternalLink(), false, false, false, onOpen)
+		ui.Text(desc).Style(
+			style.FontSize(11.5), style.LineHeight(1.45),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+		)
+		ui.Show(func() bool { return stateFn() != domain.PermGranted || staleFn() }, func() {
+			ui.Row().Style(style.Padding(2, 0, 0, 0)).Children(func() {
+				settingsGlassButton(s.pal, key+"-open", s.trSig("Open System Settings"), kubai.ExternalLink(), false, false, false, onOpen)
 			})
-		}
+		})
 	})
 }
 
-func (s *desktop) computerStatusBadge(p palette, enabled, installing bool, drv domain.ComputerDriverStatus, perm domain.ComputerPermissionState) (string, ui.Color, ui.Color) {
+func (s *desktop) computerStatusBadge(p palette, enabled, installing bool, drv domain.ComputerDriverStatus, perm domain.ComputerPermissionState) (string, style.Color, style.Color) {
 	switch {
 	case installing:
 		return s.tr("Installing…"), p.Accent, p.AccentSurface

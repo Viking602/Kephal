@@ -1,39 +1,50 @@
 package ui
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 )
 
-// Keep MyGo in charge of the edit commands, selection, undo history and
-// keyboard focus. Only replace the stock popover's panel and row styling.
-func glassEditMenu(target ui.Element, p palette) ui.Element {
-	return target.PopoverMenu(func(m *ui.Menu) { m.EditItems() }, glassContextMenuOptions(p))
-}
-
-func glassContextMenuOptions(p palette) ui.PopoverMenuOptions {
-	return ui.PopoverMenuOptions{
-		Panel: func(panel ui.Element) {
-			panel.AttachedOrigin().Background(ui.Transparent)
-			styleLiquidMenuPanelDir(panel, p, motion.Bottom, false)
-		},
-		Item: func(row ui.Element) {
-			row.Height(30).Padding(0, 9).Gap(8).Radius(radiusMenuRow).FontSize(13).
-				Background(ui.Transparent).Border(1, ui.Transparent).TextColor(p.Text)
-			if row.IsDisabled() {
-				row.TextColor(p.TextMuted)
-			} else if row.Highlighted() {
-				bg, border := liquidMenuHighlightColors(p)
-				row.Background(bg).BorderColor(border)
-			}
-		},
+// styleGlassMenu styles a MyGo 1.0 popover context menu with Kephal's Liquid Glass
+// panel look while letting MyGo remain in charge of edit commands, selection, undo
+// history, and keyboard focus.
+func styleGlassMenu(m *ui.Menu, p palette) {
+	if m == nil {
+		return
 	}
+	m.Style(
+		s.Padding(liquidMenuPadding),
+		s.Radius(radiusShell),
+		s.BorderWidth(shellBorderInset),
+		s.BorderColor(liquidGlassBorder(p)),
+		s.Shadow(s.BoxShadow{Y: 16, Blur: 40, Color: liquidGlassShadow(p)}),
+		// MyGo pads each menu item by 4 DIPs above and below the label.
+		s.FontSize(13),
+		s.FixedLineHeight(22),
+		s.TextColor(p.Text),
+		panelCornerOpenTransition(motion.Bottom, p.ReduceMotion, p.InstantTransition),
+	)
 }
 
-func glassTextInput(c *ui.Context, p palette, value *string) ui.Element {
-	return glassEditMenu(ui.TextInputBase(c, value), p)
+// glassEditMenu attaches a styled Liquid Glass edit context menu to target.
+func glassEditMenu(target ui.Element, pal func() palette) ui.Element {
+	return target.PopoverMenu(func(m *ui.Menu) {
+		if pal != nil {
+			styleGlassMenu(m, ui.Untrack(pal))
+		}
+		m.EditItems()
+	})
 }
 
-func glassTextArea(c *ui.Context, p palette, value *string) ui.Element {
-	return glassEditMenu(ui.TextAreaBase(c, value), p)
+func glassTextInput(pal func() palette, value *ui.Signal[string]) *ui.TextInputElement {
+	el := ui.TextInputBase(value)
+	glassEditMenu(el.Element, pal)
+	return el
+}
+
+func glassTextArea(pal func() palette, value *ui.Signal[string]) *ui.TextAreaElement {
+	el := ui.TextAreaBase(value)
+	glassEditMenu(el.Element, pal)
+	return el
 }

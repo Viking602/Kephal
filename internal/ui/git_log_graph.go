@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"kephal/internal/ui/kubai"
@@ -208,10 +209,10 @@ func buildGitGraph(commits []workspace.GitCommitInfo) []gitGraphRow {
 
 // gitGraphLaneColor derives commit-graph lane colors strictly from active theme tokens
 // (design.md §3.2 / §3.3 / §11), honoring FireFly, Nebula Glass, and monochrome Graphite.
-func gitGraphLaneColor(p palette, colorIdx int) ui.Color {
+func gitGraphLaneColor(p palette, colorIdx int) s.Color {
 	if p.Mono {
 		// Graphite industrial monochrome: distinct cool-slate & subtle semantic accents.
-		colors := [...]ui.Color{
+		colors := [...]s.Color{
 			p.Primary,
 			p.Info,
 			p.Success,
@@ -221,7 +222,7 @@ func gitGraphLaneColor(p palette, colorIdx int) ui.Color {
 		}
 		return colors[colorIdx%len(colors)]
 	}
-	colors := [...]ui.Color{
+	colors := [...]s.Color{
 		p.Primary,
 		p.Accent2,
 		p.Info,
@@ -343,11 +344,11 @@ func paintGitGraphCell(pt *ui.Painter, bounds ui.Rect, row gitGraphRow, p palett
 	if row.IsHead {
 		// Active HEAD: crisp outer focus ring + solid inner dot
 		outerR := r + 2.2
-		pt.Stroke(ui.Rect{X: nx - outerR, Y: cy - outerR, W: outerR * 2, H: outerR * 2}, nodeCol.Alpha(0.52), outerR, 1.35)
+		pt.Border(ui.Rect{X: nx - outerR, Y: cy - outerR, W: outerR * 2, H: outerR * 2}, nodeCol.Alpha(0.52), 1.35, outerR)
 		pt.Fill(ui.Rect{X: nx - r, Y: cy - r, W: r * 2, H: r * 2}, nodeCol, r)
 	} else if row.IsMerge {
 		// Merge commit: genuinely hollow geometric ring over translucent glass
-		pt.Stroke(ui.Rect{X: nx - r, Y: cy - r, W: r * 2, H: r * 2}, nodeCol, r, 1.8)
+		pt.Border(ui.Rect{X: nx - r, Y: cy - r, W: r * 2, H: r * 2}, nodeCol, 1.8, r)
 	} else {
 		pt.Fill(ui.Rect{X: nx - r, Y: cy - r, W: r * 2, H: r * 2}, nodeCol, r)
 	}
@@ -355,7 +356,7 @@ func paintGitGraphCell(pt *ui.Painter, bounds ui.Rect, row gitGraphRow, p palett
 
 // gitRefPillColors derives IntelliJ GitRefManager ref label styles strictly from active theme tokens
 // (design.md §3.2, §3.3, §11 — adapts harmoniously across FireFly, Nebula Glass, and Graphite).
-func gitRefPillColors(p palette, kind string) (bg, border, fg ui.Color) {
+func gitRefPillColors(p palette, kind string) (bg, border, fg s.Color) {
 	fillA := float32(0.11)
 	bdA := float32(0.32)
 	if p.Dark {
@@ -390,7 +391,7 @@ func gitRefPillColors(p palette, kind string) (bg, border, fg ui.Color) {
 
 // renderGitRefBadges renders IntelliJ-style inline ref labels (HEAD, local, remote, tag)
 // with an optional maxVisible cap (0 = show all) and a compact "+N" overflow badge.
-func renderGitRefBadges(c *ui.Context, p palette, refs []workspace.GitRefInfo, maxVisible int, keyPrefix string) {
+func renderGitRefBadges[P paletteValue](pal P, refs []workspace.GitRefInfo, maxVisible int, keyPrefix string) {
 	if len(refs) == 0 {
 		return
 	}
@@ -405,27 +406,54 @@ func renderGitRefBadges(c *ui.Context, p palette, refs []workspace.GitRefInfo, m
 		pillMaxW = 106
 	}
 	for i, r := range shown {
-		bg, bd, fg := gitRefPillColors(p, r.Kind)
+		kind := r.Kind
 		label := r.Name
-		if r.Kind == workspace.GitRefHead && r.Name != "HEAD" {
+		if kind == workspace.GitRefHead && r.Name != "HEAD" {
 			label = "HEAD → " + r.Name
 		}
-		ui.Row(c.Key(fmt.Sprintf("%s-ref-%d-%s", keyPrefix, i, r.Name))).
-			Height(18).Padding(0, 5.5).Gap(3).Radius(radiusBadge).AlignItems(ui.Center).Shrink(0).
-			Background(bg).Border(1, bd).Children(func() {
-			if r.Kind == workspace.GitRefHead || r.Kind == workspace.GitRefLocal {
-				ui.Icon(c, kubai.GitBranch()).FontSize(9.5).TextColor(fg).Shrink(0)
+		ui.Row().Key(fmt.Sprintf("%s-ref-%d-%s", keyPrefix, i, r.Name)).
+			Style(
+				s.Height(18), s.Padding(0, 5.5), s.Gap(3), s.Radius(radiusBadge),
+				s.Align(s.Center), s.NoShrink(true), s.BorderWidth(1),
+				s.Dynamic(func() s.Attr {
+					bg, bd, _ := gitRefPillColors(readPalette(pal), kind)
+					return s.Of(s.Background(bg), s.BorderColor(bd))
+				}),
+			).Children(func() {
+			if kind == workspace.GitRefHead || kind == workspace.GitRefLocal {
+				ui.Icon(kubai.GitBranch()).Style(
+					s.FontSize(9.5),
+					s.TextColor(func() s.Color {
+						_, _, fg := gitRefPillColors(readPalette(pal), kind)
+						return fg
+					}),
+					s.NoShrink(true),
+				)
 			}
-			ui.Text(c, label).Font(p.CodeFont).FontSize(10.5).FontWeight(580).
-				TextColor(fg).SingleLine().Ellipsis("…").MaxWidth(pillMaxW)
+			ui.Text(label).Style(
+				s.FontSize(10.5), s.FontWeight(580), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(pillMaxW),
+				s.Dynamic(func() s.Attr {
+					p := readPalette(pal)
+					_, _, fg := gitRefPillColors(p, kind)
+					return s.Of(s.Font(p.CodeFont), s.TextColor(fg))
+				}),
+			)
 		})
 	}
 	if extra > 0 {
-		ui.Row(c.Key(keyPrefix+"-ref-more")).
-			Height(18).Padding(0, 5).Radius(radiusBadge).AlignItems(ui.Center).Shrink(0).
-			Background(p.Surface.Alpha(0.72)).Border(1, p.BorderSubtle).Children(func() {
-			ui.Text(c, fmt.Sprintf("+%d", extra)).FontSize(10).FontWeight(560).
-				FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+		ui.Row().Key(keyPrefix+"-ref-more").
+			Style(
+				s.Height(18), s.Padding(0, 5), s.Radius(radiusBadge),
+				s.Align(s.Center), s.NoShrink(true), s.BorderWidth(1),
+				s.Dynamic(func() s.Attr {
+					p := readPalette(pal)
+					return s.Of(s.Background(p.Surface.Alpha(0.72)), s.BorderColor(p.BorderSubtle))
+				}),
+			).Children(func() {
+			ui.Textf("+%d", extra).Style(
+				s.FontSize(10), s.FontWeight(560), s.FontFeatures("tnum"), s.SingleLine(true),
+				s.TextColor(func() s.Color { return readPalette(pal).TextMuted }),
+			)
 		})
 	}
 }

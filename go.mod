@@ -4,12 +4,15 @@ go 1.27.4
 
 require (
 	github.com/Microsoft/go-winio v0.6.2
+	github.com/MoeForge/moego v0.1.0-alpha.5
+	github.com/MoeForge/moejs v0.1.1
 	github.com/chromedp/cdproto v0.0.0-20250724212937-08a3db8b4327
 	github.com/chromedp/chromedp v0.14.2
 	github.com/ebitengine/purego v0.11.1
-	github.com/egoist/mygo v0.10.0
+	github.com/egoist/mygo v1.0.0-beta.2
 	github.com/egoist/mygo/kephalimage v0.0.0
 	github.com/gobwas/ws v1.4.0
+	github.com/klauspost/compress v1.20.5
 	github.com/lobehub/lobe-mygo v0.0.0-20261116124832-d88b4ad7f238
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/sergeymakinen/go-ico v1.0.0
@@ -25,13 +28,13 @@ require (
 
 replace github.com/egoist/mygo/kephalimage => ./internal/mygoimage
 
+replace github.com/lobehub/lobe-mygo => ./internal/lobemygo
+
 replace kephal-browser-engine => ./sidecar/browser-engine
 
 replace kephal.dev/machframe => ./sidecar/browser-engine/machframe
 
 require (
-	github.com/MoeForge/moego v0.1.0-alpha.5 // indirect
-	github.com/MoeForge/moejs v0.1.1 // indirect
 	github.com/chromedp/sysutil v1.1.0 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/go-json-experiment/json v0.0.0-20250725192818-e39067aee2d2 // indirect
@@ -40,7 +43,6 @@ require (
 	github.com/gobwas/pool v0.2.1 // indirect
 	github.com/google/jsonschema-go v0.4.3 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect

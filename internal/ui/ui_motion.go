@@ -2,9 +2,11 @@ package ui
 
 import (
 	"math"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"kephal/internal/ui/kubai"
@@ -88,8 +90,8 @@ var disclosureOpenEase = ui.CubicBezier(0.22, 1.0, 0.36, 1.0)
 // to inspect live pill geometry, stretch, compression, and settle state per frame.
 var testElasticPillObserver func(key string, snap elasticPillSnapshot)
 
-// testMenuHighlightObserver and testMenuStaggerObserver are nil in production
-// and hooked only by unit tests to inspect sliding highlight & stagger timing.
+// test*Observer hooks are nil in production and attached only by unit tests to
+// inspect continuity curves, stagger timing, reflow routing, and a11y invariants.
 var (
 	testMenuHighlightObserver func(key string, snap menuHighlightSnapshot)
 	testMenuStaggerObserver   func(key string, itemIdx int, opacity float32)
@@ -103,20 +105,682 @@ var (
 	testModalA11yObserver     func(key string, snap modalA11ySnapshot)
 )
 
-func (s *desktop) reduceMotion(c *ui.Context) bool {
-	return c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+// reduceMotion reports whether reduced motion is enabled by either OS preferences
+// or the app preference signal (tracked).
+func (s *desktop) reduceMotion() bool {
+	return s.reduceMotionIn(s.currentViewCtx())
+}
+
+func (s *desktop) reduceMotionIn(c *ui.Context) bool {
+	return (c != nil && c.Preferences().ReduceMotion) || s.rxInit().reduceMotion.Get()
+}
+
+// reduceMotionPeek reads reduced-motion state without subscribing to reactive signals
+// (for Draw callbacks, handlers, and Watch apply functions).
+func (s *desktop) reduceMotionPeek() bool {
+	return ui.Untrack(s.reduceMotion)
+}
+
+func (s *desktop) themeWaveActive() bool {
+	return s.rxInit().themeWaveActive.Get() || s.themeWave.active
+}
+
+func (s *desktop) themeWaveActivePeek() bool {
+	return s.rxInit().themeWaveActive.Peek() || s.themeWave.active
+}
+
+// transitionMeta records duration and displacement metadata for cached preset
+// style.Attr transition bundles so a11y and continuity tests can inspect them.
+type transitionMeta struct {
+	Duration        time.Duration
+	ExitDuration    time.Duration
+	Position        bool
+	HasDisplacement bool
+}
+
+var (
+	instantTransitionAttr = style.Of(
+		ui.Animate(nil),
+		style.Enter(),
+		style.Exit(),
+	)
+
+	reduceMotionFadeAttr = style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: reduceMotionFadeDur, Ease: ui.EaseOut},
+			ExitDuration: reduceMotionFadeDur,
+			ExitEase:     ui.EaseOut,
+			Opacity:      true,
+		}),
+		style.Enter(style.Opacity(0)),
+		style.Exit(style.Opacity(0)),
+	)
+
+	panelCornerTopAttr    = buildPanelCornerOpenAttr(motion.Top, false)
+	panelCornerBottomAttr = buildPanelCornerOpenAttr(motion.Bottom, false)
+	panelCornerLeftAttr   = buildPanelCornerOpenAttr(motion.Left, false)
+	panelCornerRightAttr  = buildPanelCornerOpenAttr(motion.Right, false)
+	upwardPopupAttr       = buildPanelCornerOpenAttr(motion.Top, true)
+
+	menuRowReflowRMAttr = ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: reduceMotionFadeDur, Ease: ui.EaseOut},
+		Colors:    true,
+	})
+	menuRowReflowAttr = ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: menuRowReflowDur, Ease: ui.EaseInOut},
+		Position:  true,
+		Colors:    true,
+	})
+
+	overlayFadeAttr = style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: 160 * time.Millisecond, Ease: ui.EaseOut},
+			ExitDuration: 120 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+			Opacity:      true,
+		}),
+		style.Enter(style.Opacity(0)),
+		style.Exit(style.Opacity(0)),
+	)
+
+	liquidModalPanelAttr = motion.Modal()
+
+	searchModalSurfacePtrAttr = buildSearchModalSurfaceAttr(searchModalOpenDur)
+	searchModalSurfaceKbdAttr = buildSearchModalSurfaceAttr(searchModalKeyOpenDur)
+
+	searchResultRowRMAttr = style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: reduceMotionFadeDur, Ease: ui.EaseOut},
+			ExitDuration: reduceMotionFadeDur,
+			ExitEase:     ui.EaseOut,
+			Colors:       true,
+			Opacity:      true,
+		}),
+		style.Enter(style.Opacity(0)),
+		style.Exit(style.Opacity(0)),
+	)
+	searchResultRowAttr = style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: searchRowSlideDur, Ease: ui.EaseInOut},
+			ExitDuration: searchRowExitDur,
+			ExitEase:     ui.EaseOut,
+			Position:     true,
+			Colors:       true,
+			Opacity:      true,
+			Pose:         true,
+		}),
+		style.Enter(style.Opacity(0), style.Y(-4)),
+		style.Exit(style.Opacity(0), style.Scale(0.98)),
+	)
+
+	searchGroupHeaderAttr = style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: searchRowSlideDur, Ease: ui.EaseInOut},
+			ExitDuration: searchRowExitDur,
+			ExitEase:     ui.EaseOut,
+			Position:     true,
+			Colors:       true,
+			Opacity:      true,
+			Pose:         true,
+		}),
+		style.Enter(style.Opacity(0), style.Y(-3)),
+		style.Exit(style.Opacity(0)),
+	)
+
+	searchControlSwapAttr = style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: searchControlSwapDur, Ease: motion.SoftEase},
+			ExitDuration: 100 * time.Millisecond,
+			ExitEase:     ui.EaseOut,
+		}),
+		style.Enter(style.Opacity(0), style.X(6), style.Scale(0.92)),
+		style.Exit(style.Opacity(0), style.X(4), style.Scale(0.92)),
+	)
+
+	searchEmptyStateAttr = style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: 180 * time.Millisecond, Ease: motion.SoftEase},
+			ExitDuration: 90 * time.Millisecond,
+			ExitEase:     ui.EaseOut,
+		}),
+		style.Enter(style.Opacity(0), style.Y(4)),
+		style.Exit(style.Opacity(0)),
+	)
+
+	searchBarRevealAttr = style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: 200 * time.Millisecond, Ease: motion.SoftEase},
+			ExitDuration: 140 * time.Millisecond,
+			ExitEase:     ui.EaseInOut,
+		}),
+		style.Enter(style.Opacity(0), style.Y(-6)),
+		style.Exit(style.Opacity(0), style.Y(-4)),
+	)
+
+	cardExpandPtrAttr = buildCardExpandAttr(cardExpandDur)
+	cardExpandKbdAttr = buildCardExpandAttr(cardExpandKeyDur)
+
+	drawerRevealTopPtrAttr    = buildDrawerRevealAttr(motion.Top, drawerOpenDur)
+	drawerRevealTopKbdAttr    = buildDrawerRevealAttr(motion.Top, drawerKeyOpenDur)
+	drawerRevealBottomPtrAttr = buildDrawerRevealAttr(motion.Bottom, drawerOpenDur)
+	drawerRevealBottomKbdAttr = buildDrawerRevealAttr(motion.Bottom, drawerKeyOpenDur)
+	drawerRevealLeftPtrAttr   = buildDrawerRevealAttr(motion.Left, drawerOpenDur)
+	drawerRevealLeftKbdAttr   = buildDrawerRevealAttr(motion.Left, drawerKeyOpenDur)
+	drawerRevealRightPtrAttr  = buildDrawerRevealAttr(motion.Right, drawerOpenDur)
+	drawerRevealRightKbdAttr  = buildDrawerRevealAttr(motion.Right, drawerKeyOpenDur)
+
+	gridReflowTransitionAttr = style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: gridReflowSameRowDur, Ease: ui.EaseInOut},
+			ExitDuration: searchRowExitDur,
+			ExitEase:     ui.EaseOut,
+			Position:     true,
+			Opacity:      true,
+			Pose:         true,
+		}),
+		style.Enter(style.Opacity(0), style.Scale(0.97)),
+		style.Exit(style.Opacity(0), style.Scale(0.97)),
+	)
+
+	quotaCardEnterAttr = style.Of(
+		ui.Animate(&ui.Transition{
+			Animation: ui.Animation{Duration: 260 * time.Millisecond, Ease: disclosureOpenEase},
+		}),
+		style.Enter(style.Opacity(0), style.Scale(0.975), style.Y(6)),
+	)
+
+	transitionMetaMap = map[style.Attr]transitionMeta{
+		instantTransitionAttr:     {Duration: -1, ExitDuration: -1, Position: false, HasDisplacement: false},
+		reduceMotionFadeAttr:      {Duration: reduceMotionFadeDur, ExitDuration: reduceMotionFadeDur, Position: false, HasDisplacement: false},
+		panelCornerTopAttr:        {Duration: menuPanelOpenDur, ExitDuration: menuPanelCloseDur, HasDisplacement: true},
+		panelCornerBottomAttr:     {Duration: menuPanelOpenDur, ExitDuration: menuPanelCloseDur, HasDisplacement: true},
+		panelCornerLeftAttr:       {Duration: menuPanelOpenDur, ExitDuration: menuPanelCloseDur, HasDisplacement: true},
+		panelCornerRightAttr:      {Duration: menuPanelOpenDur, ExitDuration: menuPanelCloseDur, HasDisplacement: true},
+		upwardPopupAttr:           {Duration: menuPanelOpenDur, ExitDuration: menuPanelCloseDur, Position: true, HasDisplacement: true},
+		menuRowReflowRMAttr:       {Duration: reduceMotionFadeDur, ExitDuration: reduceMotionFadeDur, Position: false, HasDisplacement: false},
+		menuRowReflowAttr:         {Duration: menuRowReflowDur, ExitDuration: menuRowReflowDur, Position: true, HasDisplacement: true},
+		overlayFadeAttr:           {Duration: 160 * time.Millisecond, ExitDuration: 120 * time.Millisecond, HasDisplacement: false},
+		liquidModalPanelAttr:      {Duration: 220 * time.Millisecond, ExitDuration: 120 * time.Millisecond, HasDisplacement: true},
+		settingsModalPanelAttr:    {Duration: 180 * time.Millisecond, ExitDuration: 130 * time.Millisecond, Position: true, HasDisplacement: true},
+		searchModalSurfacePtrAttr: {Duration: searchModalOpenDur, ExitDuration: searchModalCloseDur, Position: true, HasDisplacement: true},
+		searchModalSurfaceKbdAttr: {Duration: searchModalKeyOpenDur, ExitDuration: searchModalCloseDur, Position: true, HasDisplacement: true},
+		searchResultRowRMAttr:     {Duration: reduceMotionFadeDur, ExitDuration: reduceMotionFadeDur, Position: false, HasDisplacement: false},
+		searchResultRowAttr:       {Duration: searchRowSlideDur, ExitDuration: searchRowExitDur, Position: true, HasDisplacement: true},
+		searchGroupHeaderAttr:     {Duration: searchRowSlideDur, ExitDuration: searchRowExitDur, Position: true, HasDisplacement: true},
+		searchControlSwapAttr:     {Duration: searchControlSwapDur, ExitDuration: 100 * time.Millisecond, HasDisplacement: true},
+		searchEmptyStateAttr:      {Duration: 180 * time.Millisecond, ExitDuration: 90 * time.Millisecond, HasDisplacement: true},
+		searchBarRevealAttr:       {Duration: 200 * time.Millisecond, ExitDuration: 140 * time.Millisecond, HasDisplacement: true},
+		cardExpandPtrAttr:         {Duration: cardExpandDur, ExitDuration: drawerCloseDur, HasDisplacement: true},
+		cardExpandKbdAttr:         {Duration: cardExpandKeyDur, ExitDuration: drawerCloseDur, HasDisplacement: true},
+		drawerRevealTopPtrAttr:    {Duration: drawerOpenDur, ExitDuration: drawerCloseDur, HasDisplacement: true},
+		drawerRevealTopKbdAttr:    {Duration: drawerKeyOpenDur, ExitDuration: drawerCloseDur, HasDisplacement: true},
+		drawerRevealBottomPtrAttr: {Duration: drawerOpenDur, ExitDuration: drawerCloseDur, HasDisplacement: true},
+		drawerRevealBottomKbdAttr: {Duration: drawerKeyOpenDur, ExitDuration: drawerCloseDur, HasDisplacement: true},
+		drawerRevealLeftPtrAttr:   {Duration: drawerOpenDur, ExitDuration: drawerCloseDur, HasDisplacement: true},
+		drawerRevealLeftKbdAttr:   {Duration: drawerKeyOpenDur, ExitDuration: drawerCloseDur, HasDisplacement: true},
+		drawerRevealRightPtrAttr:  {Duration: drawerOpenDur, ExitDuration: drawerCloseDur, HasDisplacement: true},
+		drawerRevealRightKbdAttr:  {Duration: drawerKeyOpenDur, ExitDuration: drawerCloseDur, HasDisplacement: true},
+		gridReflowTransitionAttr:  {Duration: gridReflowSameRowDur, ExitDuration: searchRowExitDur, Position: true, HasDisplacement: true},
+		quotaCardEnterAttr:        {Duration: 260 * time.Millisecond, HasDisplacement: true},
+	}
+)
+
+func buildPanelCornerOpenAttr(dir motion.Side, withPosition bool) style.Attr {
+	var enterOffset, exitOffset style.Attr
+	switch dir {
+	case motion.Top:
+		enterOffset = style.Y(7)
+		exitOffset = style.Y(5)
+	case motion.Left:
+		enterOffset = style.X(7)
+		exitOffset = style.X(5)
+	case motion.Right:
+		enterOffset = style.X(-7)
+		exitOffset = style.X(-5)
+	default: // motion.Bottom
+		enterOffset = style.Y(-7)
+		exitOffset = style.Y(-5)
+	}
+	tr := &ui.Transition{
+		Animation:    ui.Animation{Duration: menuPanelOpenDur, Ease: motion.SoftEase},
+		ExitDuration: menuPanelCloseDur,
+		ExitEase:     ui.EaseInOut,
+		Flip:         true,
+	}
+	if withPosition {
+		tr.Position = true
+		tr.Opacity = true
+		tr.Pose = true
+	}
+	return style.Of(
+		ui.Animate(tr),
+		style.Enter(style.Opacity(0), enterOffset),
+		style.Exit(style.Opacity(0), exitOffset),
+	)
+}
+
+func buildSearchModalSurfaceAttr(dur time.Duration) style.Attr {
+	return style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: dur, Ease: motion.SoftEase},
+			ExitDuration: searchModalCloseDur,
+			ExitEase:     ui.EaseInOut,
+			Position:     true,
+			Opacity:      true,
+			Pose:         true,
+		}),
+		style.Enter(style.Opacity(0), style.Y(-10), style.Scale(0.975)),
+		style.Exit(style.Opacity(0), style.Y(-6), style.Scale(0.985)),
+	)
+}
+
+func buildCardExpandAttr(dur time.Duration) style.Attr {
+	return style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: dur, Ease: motion.SoftEase},
+			ExitDuration: drawerCloseDur,
+			ExitEase:     ui.EaseInOut,
+		}),
+		style.Enter(style.Opacity(0), style.Scale(0.96), style.Y(6)),
+		style.Exit(style.Opacity(0), style.Scale(0.97), style.Y(4)),
+	)
+}
+
+func buildDrawerRevealAttr(from motion.Side, dur time.Duration) style.Attr {
+	var pos style.Attr
+	switch from {
+	case motion.Right:
+		pos = style.TranslatePercent(100, 0)
+	case motion.Left:
+		pos = style.TranslatePercent(-100, 0)
+	case motion.Top:
+		pos = style.TranslatePercent(0, -100)
+	default: // motion.Bottom
+		pos = style.TranslatePercent(0, 100)
+	}
+	return style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: dur, Ease: motion.SoftEase},
+			ExitDuration: drawerCloseDur,
+			ExitEase:     motion.SoftEase,
+		}),
+		style.Enter(pos),
+		style.Exit(pos),
+	)
+}
+
+func lookupTransitionMeta(tr style.Attr, reduceMotion bool) transitionMeta {
+	if m, ok := transitionMetaMap[tr]; ok {
+		return m
+	}
+	if tr == (style.Attr{}) {
+		return transitionMeta{Duration: -1, ExitDuration: -1}
+	}
+	if reduceMotion {
+		return transitionMeta{
+			Duration:        reduceMotionFadeDur,
+			ExitDuration:    reduceMotionFadeDur,
+			HasDisplacement: false,
+		}
+	}
+	return transitionMeta{
+		Duration:        180 * time.Millisecond,
+		ExitDuration:    130 * time.Millisecond,
+		HasDisplacement: true,
+	}
+}
+
+func transitionDuration(tr style.Attr, reduceMotion bool) time.Duration {
+	return lookupTransitionMeta(tr, reduceMotion).Duration
 }
 
 // reduceMotionFadeTransition returns a 150ms pure opacity fade with zero displacement
 // or scaling, used for enter/exit surfaces when ReduceMotion is enabled.
-func reduceMotionFadeTransition() ui.ElementTransition {
-	return ui.ElementTransition{
-		Enter:    &ui.Motion{Opacity: 0},
-		Exit:     &ui.Motion{Opacity: 0},
-		Duration: reduceMotionFadeDur,
-		Ease:     ui.EaseOut,
+func reduceMotionFadeTransition() style.Attr {
+	return reduceMotionFadeAttr
+}
+
+// panelCornerOpenTransition returns a crisp directional glide + opacity transition for
+// desktop menus, popovers, and inline pickers (spec §2f & §3: 240ms SoftEase; under
+// ReduceMotion falls back to a 150ms pure opacity fade). Uses pure translation + opacity
+// (no Scale) so mygo's TranslationFolder keeps nested scroll/list clips on the GPU fast
+// path instead of triggering per-frame CPU clip-mask rasterization.
+func panelCornerOpenTransition(dir motion.Side, reduceMotion, instant bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return reduceMotionFadeAttr
+	}
+	switch dir {
+	case motion.Top:
+		return panelCornerTopAttr
+	case motion.Left:
+		return panelCornerLeftAttr
+	case motion.Right:
+		return panelCornerRightAttr
+	default:
+		return panelCornerBottomAttr
 	}
 }
+
+func (s *desktop) upwardPopupTransition() style.Attr {
+	if s.themeWaveActive() {
+		return instantTransitionAttr
+	}
+	if s.reduceMotion() {
+		return reduceMotionFadeAttr
+	}
+	return upwardPopupAttr
+}
+
+// menuRowReflowTransition animates sibling menu/picker rows smoothly into their new
+// vertical slots when items are filtered, pinned, inserted, or removed (no jump).
+func menuRowReflowTransition(p palette, reduceMotion, instant bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return menuRowReflowRMAttr
+	}
+	if p.InstantTransition {
+		return instantTransitionAttr
+	}
+	return menuRowReflowAttr
+}
+
+// overlayFadeTransition animates modal and sheet backdrops with a smooth opacity fade,
+// falling back to a 150ms pure fade under ReduceMotion.
+func overlayFadeTransition(p palette, reduceMotion bool) style.Attr {
+	if reduceMotion {
+		return reduceMotionFadeAttr
+	}
+	if p.InstantTransition {
+		return instantTransitionAttr
+	}
+	return overlayFadeAttr
+}
+
+// liquidModalPanelTransition returns motion.Modal() normally, or a 150ms pure opacity
+// fade with zero scale/Y displacement under ReduceMotion (spec §5).
+func liquidModalPanelTransition(p palette, reduceMotion bool) style.Attr {
+	if reduceMotion {
+		return reduceMotionFadeAttr
+	}
+	if p.InstantTransition {
+		return instantTransitionAttr
+	}
+	return liquidModalPanelAttr
+}
+
+// searchModalScrimTransition animates the scrim behind search overlays (command palette,
+// Spotlight project picker), preserving a 150ms pure opacity fade under ReduceMotion.
+func searchModalScrimTransition(p palette, reduceMotion, instant bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return reduceMotionFadeAttr
+	}
+	if p.InstantTransition {
+		return instantTransitionAttr
+	}
+	return overlayFadeAttr
+}
+
+// searchModalSurfaceTransition animates the command palette / project picker card into
+// the top-center search slot along motion.SoftEase (shorter on keyboard triggers). Under
+// ReduceMotion, displacement and scale are removed in favor of a 150ms pure opacity fade.
+func searchModalSurfaceTransition(p palette, reduceMotion, instant, byKeyboard bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return reduceMotionFadeAttr
+	}
+	if p.InstantTransition {
+		return instantTransitionAttr
+	}
+	if byKeyboard {
+		return searchModalSurfaceKbdAttr
+	}
+	return searchModalSurfacePtrAttr
+}
+
+// searchResultRowTransition moves matched rows smoothly from their previous coordinates into
+// filtered result slots (180ms EaseInOut, GPU transform Position) while fading out non-matching
+// rows within the first ~35% (65ms). Under ReduceMotion, only a 150ms pure opacity fade runs.
+func searchResultRowTransition(p palette, reduceMotion, instant bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return searchResultRowRMAttr
+	}
+	if p.InstantTransition {
+		return instantTransitionAttr
+	}
+	return searchResultRowAttr
+}
+
+// searchGroupHeaderTransition keeps section headings aligned with filtering rows via Position
+// glide and fast exit fade, falling back to a 150ms opacity fade under ReduceMotion.
+func searchGroupHeaderTransition(p palette, reduceMotion, instant bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return searchResultRowRMAttr
+	}
+	if p.InstantTransition {
+		return instantTransitionAttr
+	}
+	return searchGroupHeaderAttr
+}
+
+// searchControlSwapTransition slides in/out inline clear/cancel buttons and hotkey hints at the
+// trailing edge of a search input, or fades smoothly over 150ms under ReduceMotion.
+func searchControlSwapTransition(p palette, reduceMotion, instant bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return reduceMotionFadeAttr
+	}
+	if p.InstantTransition {
+		return instantTransitionAttr
+	}
+	return searchControlSwapAttr
+}
+
+// searchEmptyStateTransition fades empty search results smoothly in/out when filtering empties
+// or repopulates a list.
+func searchEmptyStateTransition(p palette, reduceMotion, instant bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return reduceMotionFadeAttr
+	}
+	if p.InstantTransition {
+		return instantTransitionAttr
+	}
+	return searchEmptyStateAttr
+}
+
+// searchBarRevealTransition smoothly reveals a search panel or inline search header.
+func searchBarRevealTransition(p palette, reduceMotion, instant bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return reduceMotionFadeAttr
+	}
+	if p.InstantTransition {
+		return instantTransitionAttr
+	}
+	return searchBarRevealAttr
+}
+
+// sharedPaneTransition builds a GPU transform-only Magic-Move transition
+// (Match + Fly + ScaleContent) for shared icons/containers navigating between a
+// list row and its detail header. Disabled under ReduceMotion or instant frames.
+func sharedPaneTransition(matchKey any, reduceMotion, instant, byKeyboard bool) style.Attr {
+	if matchKey == nil || reduceMotion || instant {
+		return instantTransitionAttr
+	}
+	dur := paneNavDur
+	if byKeyboard {
+		dur = paneNavKeyDur
+	}
+	return ui.Animate(&ui.Transition{
+		Animation:    ui.Animation{Duration: dur, Ease: motion.SoftEase},
+		Match:        matchKey,
+		Fly:          true,
+		ScaleContent: true,
+	})
+}
+
+// sharedNavElementTransition is an alias for sharedPaneTransition preserved for
+// workspace navigation callers.
+func sharedNavElementTransition(matchKey any, reduceMotion, instant, byKeyboard bool) style.Attr {
+	return sharedPaneTransition(matchKey, reduceMotion, instant, byKeyboard)
+}
+
+// applySharedNavText attaches shared-element Match+Fly together with single-element
+// glyph Morph (ContentTransition{Morph: true}) so titles changing size between a list
+// row and detail header scale directly without node duplication or cross-fade.
+func applySharedNavText(el ui.Element, matchKey any, reduceMotion, instant, byKeyboard bool) ui.Element {
+	if matchKey == nil || reduceMotion || instant {
+		return el
+	}
+	dur := paneNavDur
+	if byKeyboard {
+		dur = paneNavKeyDur
+	}
+	el.Style(ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: dur, Ease: motion.SoftEase},
+		Match:     matchKey,
+		Fly:       true,
+	})).ContentTransition(ui.ContentTransition{
+		Morph:     true,
+		Animation: ui.Animation{Duration: dur, Ease: motion.SoftEase},
+	})
+	return el
+}
+
+// cardExpandTransition returns a soft card-expansion enter/exit transition (shorter on
+// keyboard triggers; 150ms pure opacity fade under ReduceMotion).
+func cardExpandTransition(reduceMotion, instant, byKeyboard bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return reduceMotionFadeAttr
+	}
+	if byKeyboard {
+		return cardExpandKbdAttr
+	}
+	return cardExpandPtrAttr
+}
+
+// drawerRevealTransition returns a composited opaque edge-slide transition for drawers
+// (shorter on keyboard triggers; 150ms pure opacity fade under ReduceMotion).
+func drawerRevealTransition(from motion.Side, reduceMotion, instant, byKeyboard bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return reduceMotionFadeAttr
+	}
+	switch from {
+	case motion.Top:
+		if byKeyboard {
+			return drawerRevealTopKbdAttr
+		}
+		return drawerRevealTopPtrAttr
+	case motion.Left:
+		if byKeyboard {
+			return drawerRevealLeftKbdAttr
+		}
+		return drawerRevealLeftPtrAttr
+	case motion.Right:
+		if byKeyboard {
+			return drawerRevealRightKbdAttr
+		}
+		return drawerRevealRightPtrAttr
+	default:
+		if byKeyboard {
+			return drawerRevealBottomKbdAttr
+		}
+		return drawerRevealBottomPtrAttr
+	}
+}
+
+// kanbanCardTransition configures cross-column flight (Match+Fly) and same-column
+// sibling reflow (Position) for task board cards. Under ReduceMotion, falls back to
+// a 150ms pure opacity fade; under window resize / instant frames, snaps immediately.
+func kanbanCardTransition(matchKey any, reduceMotion, instant bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return reduceMotionFadeAttr
+	}
+	return style.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: kanbanCardMoveDur, Ease: motion.SoftEase},
+			ExitDuration: kanbanCardExitDur,
+			ExitEase:     ui.EaseOut,
+			Match:        matchKey,
+			Fly:          true,
+			ScaleContent: true,
+			Position:     true,
+			Opacity:      true,
+			Pose:         true,
+		}),
+		style.Enter(style.Opacity(0), style.Y(-6), style.Scale(0.98)),
+		style.Exit(style.Opacity(0), style.Scale(0.96)),
+	)
+}
+
+// gridReflowTransition configures smooth GPU position reflow and enter/exit fades for
+// regular grid cards, falling back to a 150ms pure opacity fade under ReduceMotion.
+func gridReflowTransition(reduceMotion, instant bool) style.Attr {
+	if instant {
+		return instantTransitionAttr
+	}
+	if reduceMotion {
+		return reduceMotionFadeAttr
+	}
+	return gridReflowTransitionAttr
+}
+
+// quotaCardEnterTransition returns a refined entrance transition for dynamically
+// appearing quota cards and chips (skipped under ReduceMotion / theme wave).
+func (s *desktop) quotaCardEnterTransition(reduceMotion bool) style.Attr {
+	if reduceMotion || s.themeWaveActive() {
+		return instantTransitionAttr
+	}
+	return quotaCardEnterAttr
+}
+
+// withEnterMotion composes base with a smooth mount-entrance motion unless
+// ReduceMotion, a theme wave, or instant transitions are active.
+func (s *desktop) withEnterMotion(base style.Attr, reduceMotion bool, enter ...style.Attr) style.Attr {
+	if reduceMotion || s.themeWaveActive() || base == instantTransitionAttr || len(enter) == 0 {
+		return base
+	}
+	return style.Of(
+		base,
+		ui.Animate(&ui.Transition{
+			Animation: ui.Animation{Duration: 220 * time.Millisecond, Ease: disclosureOpenEase},
+		}),
+		style.Enter(enter...),
+	)
+}
+
+// --- Shared Elastic Pill (Fine-Grained MyGo 1.0 Reactive) ---
 
 type elasticPillAxis uint8
 
@@ -173,266 +837,19 @@ func extractElasticPillCoords(r ui.Rect, opts elasticPillOpts) (start, end, cros
 	return r.X, r.X + r.W, r.Y, r.H
 }
 
-// attachElasticPill coordinates a single shared selection capsule across tab or segmented
-// control items inside track. Coordinates are measured relative to track.LayoutBounds(),
-// so containers inside ui.Scroll / ui.ScrollHorizontal never drift on scroll.
-//
-// During flight the leading edge advances ahead of the trailing edge along motion.SoftEase
-// (cubic-bezier(.32, .72, 0, 1)), stretching the capsule and compressing its cross-axis by
-// up to opts.MaxCrossSqueeze (~15% for horizontal pills) before restoring cleanly at rest.
-// Hitboxes stay completely stationary, mid-flight retargeting takes over smoothly, window
-// resize snaps immediately (static exemption), and ReduceMotion snaps position with a 150ms
-// opacity fade.
-func attachElasticPill(
-	track ui.Element,
-	key string,
-	activeKey string,
-	items []elasticPillItem,
-	opts elasticPillOpts,
-	paint func(pt *ui.Painter, pillRect ui.Rect, alpha float32),
-) elasticPillSnapshot {
-	st := ui.Local(track, "ep:"+key, func() elasticPillState { return elasticPillState{} })
-
-	emit := func(snap elasticPillSnapshot) elasticPillSnapshot {
-		st.lastSnap = snap
-		if testElasticPillObserver != nil {
-			testElasticPillObserver(key, snap)
-		}
-		return snap
+func computeElasticPillSqueeze(st *elasticPillState, opts elasticPillOpts, animS, animE, animNat float32, inFlight bool) float32 {
+	if !inFlight || opts.MaxCrossSqueeze <= 0 || st.travelDist <= 0 {
+		return 0
 	}
-
-	trackRect := track.LayoutBounds()
-	hasTrack := trackRect.W > 1 && trackRect.H > 1
-
-	anyFocusVisible := opts.KeyboardTriggered
-	var activeEl, prevEl ui.Element
-	var hasActiveEl, hasPrevEl bool
-	for _, it := range items {
-		if it.El.FocusVisible() {
-			anyFocusVisible = true
-		}
-		if it.Key == activeKey {
-			activeEl = it.El
-			hasActiveEl = true
-		}
-		if st.lastActiveKey != "" && st.lastActiveKey != activeKey && it.Key == st.lastActiveKey {
-			prevEl = it.El
-			hasPrevEl = true
-		}
+	if animE < animS {
+		animS, animE = animE, animS
 	}
-
-	relRect := func(el ui.Element) (ui.Rect, bool) {
-		b := el.LayoutBounds()
-		if b.W <= 0.5 || b.H <= 0.5 {
-			return ui.Rect{}, false
-		}
-		return ui.Rect{
-			X: b.X - trackRect.X,
-			Y: b.Y - trackRect.Y,
-			W: b.W,
-			H: b.H,
-		}, true
+	excess := max(float32(0), (animE-animS)-animNat)
+	if excess <= 0.25 {
+		return 0
 	}
-
-	if !hasTrack || !hasActiveEl {
-		st.lastActiveKey = activeKey
-		st.tracked = false
-		return emit(elasticPillSnapshot{Active: false, Alpha: 1})
-	}
-	targetR, ok := relRect(activeEl)
-	if !ok {
-		st.lastActiveKey = activeKey
-		st.tracked = false
-		return emit(elasticPillSnapshot{Active: false, Alpha: 1})
-	}
-
-	kS := "ep-s:" + key
-	kE := "ep-e:" + key
-	kNat := "ep-n:" + key
-	kCP := "ep-cp:" + key
-	kCS := "ep-cs:" + key
-	kAlpha := "ep-a:" + key
-
-	tStart, tEnd, tCP, tCS := extractElasticPillCoords(targetR, opts)
-	tLen := max(float32(0), tEnd-tStart)
-
-	jumpAll := func(sVal, eVal, natVal, cpVal, csVal, alphaVal float32) (float32, float32, float32, float32, float32, float32) {
-		return track.Jump(kS, sVal),
-			track.Jump(kE, eVal),
-			track.Jump(kNat, natVal),
-			track.Jump(kCP, cpVal),
-			track.Jump(kCS, csVal),
-			track.Jump(kAlpha, alphaVal)
-	}
-
-	// On the first layout pass after mount, if the user already switched away from the
-	// mount-frame selection, seed the motion channels at the previous item so the very
-	// first click glides seamlessly from A -> B instead of snapping.
-	if !st.tracked {
-		st.lastTrackW = trackRect.W
-		st.lastTrackH = trackRect.H
-		if hasPrevEl && !opts.Instant && !opts.ReduceMotion {
-			if prevR, prevOK := relRect(prevEl); prevOK {
-				pStart, pEnd, pCP, pCS := extractElasticPillCoords(prevR, opts)
-				pLen := max(float32(0), pEnd-pStart)
-				jumpAll(pStart, pEnd, pLen, pCP, pCS, 1)
-				st.curStart = pStart
-				st.curEnd = pEnd
-				st.tracked = true
-			}
-		}
-		if !st.tracked {
-			animS, animE, animNat, animCP, animCS, animA := jumpAll(tStart, tEnd, tLen, tCP, tCS, 1)
-			st.curStart = animS
-			st.curEnd = animE
-			st.travelDist = 0
-			st.tracked = true
-			if opts.ReduceMotion && st.lastActiveKey != "" && st.lastActiveKey != activeKey && !opts.Instant {
-				track.Jump(kAlpha, 0)
-				animA = track.AnimateTo(kAlpha, 1, ui.Animation{
-					Duration:  reduceMotionFadeDur,
-					Ease:      ui.EaseOut,
-					NonMotion: true,
-				})
-			}
-			st.lastActiveKey = activeKey
-			pillR := buildElasticPillRect(opts.Axis, animS, animE, animCP, animCS, 0)
-			if paint != nil {
-				localR, localA := pillR, animA
-				track.Draw(func(pt *ui.Painter, r ui.Rect) {
-					paint(pt, ui.Rect{X: r.X + localR.X, Y: r.Y + localR.Y, W: localR.W, H: localR.H}, localA)
-				})
-			}
-			return emit(elasticPillSnapshot{
-				Active:     true,
-				Rect:       pillR,
-				RestLength: animNat,
-				CrossSize:  animCS,
-				Alpha:      animA,
-				InFlight:   !track.Settled(kAlpha),
-			})
-		}
-	}
-
-	trackResized := absF32(trackRect.W-st.lastTrackW) > 1.0 || absF32(trackRect.H-st.lastTrackH) > 1.0
-	st.lastTrackW = trackRect.W
-	st.lastTrackH = trackRect.H
-	selectionChanged := activeKey != st.lastActiveKey
-	wasInFlight := st.lastSnap.InFlight
-
-	var animS, animE, animNat, animCP, animCS, animA float32
-	var squeeze float32
-
-	fadeAnim := ui.Animation{
-		Duration:  reduceMotionFadeDur,
-		Ease:      ui.EaseOut,
-		NonMotion: true,
-	}
-
-	switch {
-	case opts.Instant || trackResized:
-		// Static exemption: theme waves and window/breakpoint resizes snap cleanly with zero travel.
-		animS, animE, animNat, animCP, animCS, animA = jumpAll(tStart, tEnd, tLen, tCP, tCS, 1)
-		st.lastActiveKey = activeKey
-		st.travelDist = 0
-
-	case opts.ReduceMotion:
-		// Section 5 ReduceMotion: zero displacement/scale, preserve state switch + 150ms fade.
-		animS = track.Jump(kS, tStart)
-		animE = track.Jump(kE, tEnd)
-		animNat = track.Jump(kNat, tLen)
-		animCP = track.Jump(kCP, tCP)
-		animCS = track.Jump(kCS, tCS)
-		st.travelDist = 0
-		if selectionChanged {
-			st.lastActiveKey = activeKey
-			track.Jump(kAlpha, 0)
-			animA = track.AnimateTo(kAlpha, 1, fadeAnim)
-		} else {
-			animA = track.AnimateTo(kAlpha, 1, fadeAnim)
-		}
-
-	case !selectionChanged && !wasInFlight:
-		// At rest on the same active tab: track micro layout shifts (e.g. badge counts) without wiggle.
-		animS, animE, animNat, animCP, animCS, animA = jumpAll(tStart, tEnd, tLen, tCP, tCS, 1)
-		st.travelDist = 0
-
-	default:
-		if selectionChanged {
-			curCenter := (st.curStart + st.curEnd) * 0.5
-			targetCenter := (tStart + tEnd) * 0.5
-			st.movingForward = targetCenter >= curCenter
-			st.travelDist = absF32(targetCenter - curCenter)
-			st.keyboardFlight = anyFocusVisible
-			st.lastActiveKey = activeKey
-		}
-		leadDur := elasticPillLeadDur
-		trailDelay := elasticPillTrailDelay
-		trailDur := elasticPillTrailDur
-		midDur := elasticPillMidDur
-		if st.keyboardFlight {
-			leadDur = elasticPillKeyLeadDur
-			trailDelay = elasticPillKeyTrailDelay
-			trailDur = elasticPillKeyTrailDur
-			midDur = elasticPillKeyMidDur
-		}
-		if selectionChanged && wasInFlight {
-			// Mid-flight rapid retargeting reacts immediately from the live frame with no delay hitch.
-			trailDelay = 0
-		}
-		leadAnim := ui.Animation{Duration: leadDur, Ease: motion.SoftEase}
-		trailAnim := ui.Animation{Duration: trailDur, Delay: trailDelay, Ease: motion.SoftEase}
-		midAnim := ui.Animation{Duration: midDur, Ease: motion.SoftEase}
-
-		if st.movingForward {
-			animS = track.AnimateTo(kS, tStart, trailAnim)
-			animE = track.AnimateTo(kE, tEnd, leadAnim)
-		} else {
-			animS = track.AnimateTo(kS, tStart, leadAnim)
-			animE = track.AnimateTo(kE, tEnd, trailAnim)
-		}
-		animNat = track.AnimateTo(kNat, tLen, midAnim)
-		animCP = track.AnimateTo(kCP, tCP, midAnim)
-		animCS = track.AnimateTo(kCS, tCS, midAnim)
-		animA = track.AnimateTo(kAlpha, 1, fadeAnim)
-
-		if animE < animS {
-			animS, animE = animE, animS
-		}
-		curLen := animE - animS
-		excess := max(float32(0), curLen-animNat)
-		if opts.MaxCrossSqueeze > 0 && excess > 0.25 {
-			refStretch := max(float32(14), st.travelDist*0.38)
-			squeeze = opts.MaxCrossSqueeze * clamp01(excess/refStretch)
-		}
-	}
-
-	st.curStart = animS
-	st.curEnd = animE
-	inFlight := !track.Settled(kS) || !track.Settled(kE) || !track.Settled(kNat) ||
-		!track.Settled(kCP) || !track.Settled(kCS) || !track.Settled(kAlpha)
-	if !inFlight {
-		squeeze = 0
-		st.travelDist = 0
-	}
-
-	pillR := buildElasticPillRect(opts.Axis, animS, animE, animCP, animCS, squeeze)
-	if paint != nil {
-		localR, localA := pillR, clamp01(animA)
-		track.Draw(func(pt *ui.Painter, r ui.Rect) {
-			paint(pt, ui.Rect{X: r.X + localR.X, Y: r.Y + localR.Y, W: localR.W, H: localR.H}, localA)
-		})
-	}
-
-	return emit(elasticPillSnapshot{
-		Active:       true,
-		Rect:         pillR,
-		RestLength:   animNat,
-		CrossSize:    animCS,
-		SqueezeRatio: squeeze,
-		Alpha:        clamp01(animA),
-		InFlight:     inFlight,
-	})
+	refStretch := max(float32(14), st.travelDist*0.38)
+	return opts.MaxCrossSqueeze * clamp01(excess/refStretch)
 }
 
 func buildElasticPillRect(axis elasticPillAxis, start, end, crossPos, crossSize, squeeze float32) ui.Rect {
@@ -448,27 +865,355 @@ func buildElasticPillRect(axis elasticPillAxis, start, end, crossPos, crossSize,
 	return ui.Rect{X: start, Y: cp, W: mainLen, H: cs}
 }
 
-// paintElasticPillFallback paints the resting indicator on the active button ONLY during
-// mount frame 0 before track.LayoutBounds() is available, preventing any 1-frame flash.
-func paintElasticPillFallback(
-	btn ui.Element,
-	glideActive *bool,
-	underlineH float32,
-	paint func(pt *ui.Painter, pr ui.Rect, alpha float32),
+// paintElasticPillFallbackReactive paints the resting indicator on the active item ONLY
+// during mount frame 0 before track.LayoutBounds() is available, preventing any 1-frame
+// flash. Reads zero signals inside Draw by syncing state via ui.Effect.
+func paintElasticPillFallbackReactive(
+	item ui.Element,
+	active func() bool,
+	glideActive func() bool,
+	inset float32,
+	paint func(pt *ui.Painter, r ui.Rect, alpha float32),
 ) {
 	if paint == nil {
 		return
 	}
-	btn.Draw(func(pt *ui.Painter, r ui.Rect) {
-		if glideActive != nil && *glideActive {
+	var isActive, isGlide, initialized bool
+	ui.Effect(func() {
+		a := active == nil || active()
+		g := glideActive != nil && glideActive()
+		if !initialized {
+			isActive = a
+			isGlide = g
+			initialized = true
+			return
+		}
+		if a != isActive || g != isGlide {
+			isActive = a
+			isGlide = g
+			item.Repaint()
+		}
+	})
+	item.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if !isActive || isGlide {
 			return
 		}
 		pr := r
-		if underlineH > 0 {
-			pr = ui.Rect{X: r.X, Y: r.Y + r.H - underlineH, W: r.W, H: underlineH}
+		if inset > 0 {
+			pr = ui.Rect{X: r.X, Y: r.Y + r.H - inset, W: r.W, H: inset}
 		}
 		paint(pt, pr, 1)
 	})
+}
+
+// attachElasticPillReactive coordinates a single shared elastic selection capsule across
+// tab or segmented-control items inside track using MyGo 1.0's ui.NewAnimated, ui.Watch,
+// and ui.Effect. Coordinates are measured relative to track.LayoutBounds() so containers
+// inside ScrollView never drift on scroll. track.Draw reads ONLY .Peek().
+func attachElasticPillReactive(
+	track ui.Element,
+	key string,
+	activeKey func() string,
+	items []elasticPillItem,
+	optsFn func() elasticPillOpts,
+	glideActive *ui.Signal[bool],
+	paint func(pt *ui.Painter, pillRect ui.Rect, alpha float32),
+) {
+	c := ui.Current()
+	fadeAnim := ui.Animation{
+		Duration:  reduceMotionFadeDur,
+		Ease:      ui.EaseOut,
+		NonMotion: true,
+	}
+	animS := ui.NewAnimated(0, fadeAnim)
+	animE := ui.NewAnimated(0, fadeAnim)
+	animNat := ui.NewAnimated(0, fadeAnim)
+	animCP := ui.NewAnimated(0, fadeAnim)
+	animCS := ui.NewAnimated(0, fadeAnim)
+	animA := ui.NewAnimated(1, fadeAnim)
+
+	st := &elasticPillState{}
+	var curOpts elasticPillOpts
+	if optsFn != nil {
+		curOpts = ui.Untrack(optsFn)
+	}
+	syncRev := ui.NewSignal[uint64](0)
+
+	jumpAll := func(sVal, eVal, natVal, cpVal, csVal, alphaVal float32) {
+		animS.Jump(sVal)
+		animE.Jump(eVal)
+		animNat.Jump(natVal)
+		animCP.Jump(cpVal)
+		animCS.Jump(csVal)
+		animA.Jump(alphaVal)
+	}
+
+	trackSize := track.Size()
+	type elasticWatchKey struct {
+		activeKey string
+		size      ui.Size
+		opts      elasticPillOpts
+		osRM      bool
+	}
+
+	ui.Watch(func() elasticWatchKey {
+		ak := ""
+		if activeKey != nil {
+			ak = activeKey()
+		}
+		sz := trackSize.Get()
+		var opts elasticPillOpts
+		if optsFn != nil {
+			opts = optsFn()
+		}
+		osRM := c.Preferences().ReduceMotion
+		return elasticWatchKey{activeKey: ak, size: sz, opts: opts, osRM: osRM}
+	}, func(cur, _ elasticWatchKey) {
+		opts := cur.opts
+		opts.ReduceMotion = opts.ReduceMotion || cur.osRM
+		curOpts = opts
+
+		trackRect := track.LayoutBounds()
+		hasTrack := trackRect.W > 1 && trackRect.H > 1
+
+		anyFocusVisible := opts.KeyboardTriggered
+		var activeEl, prevEl ui.Element
+		var hasActiveEl, hasPrevEl bool
+		for _, it := range items {
+			if it.El.FocusVisible() {
+				anyFocusVisible = true
+			}
+			if it.Key == cur.activeKey {
+				activeEl = it.El
+				hasActiveEl = true
+			}
+			if st.lastActiveKey != "" && st.lastActiveKey != cur.activeKey && it.Key == st.lastActiveKey {
+				prevEl = it.El
+				hasPrevEl = true
+			}
+		}
+
+		relRect := func(el ui.Element) (ui.Rect, bool) {
+			b := el.LayoutBounds()
+			if b.W <= 0.5 || b.H <= 0.5 {
+				return ui.Rect{}, false
+			}
+			return ui.Rect{
+				X: b.X - trackRect.X,
+				Y: b.Y - trackRect.Y,
+				W: b.W,
+				H: b.H,
+			}, true
+		}
+
+		if !hasTrack || !hasActiveEl {
+			st.lastActiveKey = cur.activeKey
+			st.tracked = false
+			if glideActive != nil && glideActive.Peek() {
+				glideActive.Set(false)
+			}
+			syncRev.Set(syncRev.Peek() + 1)
+			return
+		}
+		targetR, ok := relRect(activeEl)
+		if !ok {
+			st.lastActiveKey = cur.activeKey
+			st.tracked = false
+			if glideActive != nil && glideActive.Peek() {
+				glideActive.Set(false)
+			}
+			syncRev.Set(syncRev.Peek() + 1)
+			return
+		}
+
+		tStart, tEnd, tCP, tCS := extractElasticPillCoords(targetR, opts)
+		tLen := max(float32(0), tEnd-tStart)
+
+		if !st.tracked {
+			st.lastTrackW = trackRect.W
+			st.lastTrackH = trackRect.H
+			if hasPrevEl && !opts.Instant && !opts.ReduceMotion {
+				if prevR, prevOK := relRect(prevEl); prevOK {
+					pStart, pEnd, pCP, pCS := extractElasticPillCoords(prevR, opts)
+					pLen := max(float32(0), pEnd-pStart)
+					jumpAll(pStart, pEnd, pLen, pCP, pCS, 1)
+					st.curStart = pStart
+					st.curEnd = pEnd
+					st.tracked = true
+				}
+			}
+			if !st.tracked {
+				jumpAll(tStart, tEnd, tLen, tCP, tCS, 1)
+				st.curStart = tStart
+				st.curEnd = tEnd
+				st.travelDist = 0
+				st.tracked = true
+				if opts.ReduceMotion && st.lastActiveKey != "" && st.lastActiveKey != cur.activeKey && !opts.Instant {
+					animA.Jump(0)
+					animA.Animate(1, fadeAnim)
+				}
+				st.lastActiveKey = cur.activeKey
+				if glideActive != nil && !glideActive.Peek() {
+					glideActive.Set(true)
+				}
+				syncRev.Set(syncRev.Peek() + 1)
+				return
+			}
+		}
+
+		trackResized := absF32(trackRect.W-st.lastTrackW) > 1.0 || absF32(trackRect.H-st.lastTrackH) > 1.0
+		st.lastTrackW = trackRect.W
+		st.lastTrackH = trackRect.H
+		selectionChanged := cur.activeKey != st.lastActiveKey
+		wasInFlight := st.lastSnap.InFlight
+
+		switch {
+		case opts.Instant || trackResized:
+			// Static exemption: theme waves and window/breakpoint resizes snap cleanly with zero travel.
+			jumpAll(tStart, tEnd, tLen, tCP, tCS, 1)
+			st.curStart = tStart
+			st.curEnd = tEnd
+			st.lastActiveKey = cur.activeKey
+			st.travelDist = 0
+
+		case opts.ReduceMotion:
+			// Section 5 ReduceMotion: zero displacement/scale, preserve state switch + 150ms fade.
+			animS.Jump(tStart)
+			animE.Jump(tEnd)
+			animNat.Jump(tLen)
+			animCP.Jump(tCP)
+			animCS.Jump(tCS)
+			st.curStart = tStart
+			st.curEnd = tEnd
+			st.travelDist = 0
+			if selectionChanged {
+				st.lastActiveKey = cur.activeKey
+				animA.Jump(0)
+				animA.Animate(1, fadeAnim)
+			} else {
+				animA.Animate(1, fadeAnim)
+			}
+
+		case !selectionChanged && !wasInFlight:
+			// At rest on the same active tab: track micro layout shifts without wiggle.
+			jumpAll(tStart, tEnd, tLen, tCP, tCS, 1)
+			st.curStart = tStart
+			st.curEnd = tEnd
+			st.travelDist = 0
+
+		default:
+			if selectionChanged {
+				curS, curE := animS.Peek(), animE.Peek()
+				curCenter := (curS + curE) * 0.5
+				targetCenter := (tStart + tEnd) * 0.5
+				st.movingForward = targetCenter >= curCenter
+				st.travelDist = absF32(targetCenter - curCenter)
+				st.keyboardFlight = anyFocusVisible
+				st.lastActiveKey = cur.activeKey
+			}
+			leadDur := elasticPillLeadDur
+			trailDelay := elasticPillTrailDelay
+			trailDur := elasticPillTrailDur
+			midDur := elasticPillMidDur
+			if st.keyboardFlight {
+				leadDur = elasticPillKeyLeadDur
+				trailDelay = elasticPillKeyTrailDelay
+				trailDur = elasticPillKeyTrailDur
+				midDur = elasticPillKeyMidDur
+			}
+			if selectionChanged && wasInFlight {
+				// Mid-flight rapid retargeting reacts immediately from the live frame with no delay hitch.
+				trailDelay = 0
+			}
+			leadAnim := ui.Animation{Duration: leadDur, Ease: motion.SoftEase}
+			trailAnim := ui.Animation{Duration: trailDur, Delay: trailDelay, Ease: motion.SoftEase}
+			midAnim := ui.Animation{Duration: midDur, Ease: motion.SoftEase}
+
+			if st.movingForward {
+				animS.Animate(tStart, trailAnim)
+				animE.Animate(tEnd, leadAnim)
+			} else {
+				animS.Animate(tStart, leadAnim)
+				animE.Animate(tEnd, trailAnim)
+			}
+			animNat.Animate(tLen, midAnim)
+			animCP.Animate(tCP, midAnim)
+			animCS.Animate(tCS, midAnim)
+			animA.Animate(1, fadeAnim)
+		}
+
+		if glideActive != nil && !glideActive.Peek() {
+			glideActive.Set(true)
+		}
+		syncRev.Set(syncRev.Peek() + 1)
+	})
+
+	ui.Effect(func() {
+		sVal := animS.Get()
+		eVal := animE.Get()
+		natVal := animNat.Get()
+		cpVal := animCP.Get()
+		csVal := animCS.Get()
+		aVal := clamp01(animA.Get())
+		inFlight := !animS.Settled() || !animE.Settled() || !animNat.Settled() ||
+			!animCP.Settled() || !animCS.Settled() || !animA.Settled()
+		_ = syncRev.Get()
+
+		if !st.tracked {
+			snap := elasticPillSnapshot{Active: false, Alpha: 1}
+			st.lastSnap = snap
+			if testElasticPillObserver != nil {
+				testElasticPillObserver(key, snap)
+			}
+			return
+		}
+
+		if eVal < sVal {
+			sVal, eVal = eVal, sVal
+		}
+		squeeze := computeElasticPillSqueeze(st, curOpts, sVal, eVal, natVal, inFlight)
+		if !inFlight {
+			squeeze = 0
+			st.travelDist = 0
+		}
+		st.curStart = sVal
+		st.curEnd = eVal
+		pillR := buildElasticPillRect(curOpts.Axis, sVal, eVal, cpVal, csVal, squeeze)
+		snap := elasticPillSnapshot{
+			Active:       true,
+			Rect:         pillR,
+			RestLength:   natVal,
+			CrossSize:    csVal,
+			SqueezeRatio: squeeze,
+			Alpha:        aVal,
+			InFlight:     inFlight,
+		}
+		st.lastSnap = snap
+		if testElasticPillObserver != nil {
+			testElasticPillObserver(key, snap)
+		}
+		track.Repaint()
+	})
+
+	if paint != nil {
+		track.Draw(func(pt *ui.Painter, r ui.Rect) {
+			if !st.tracked {
+				return
+			}
+			sVal := animS.Peek()
+			eVal := animE.Peek()
+			natVal := animNat.Peek()
+			cpVal := animCP.Peek()
+			csVal := animCS.Peek()
+			aVal := clamp01(animA.Peek())
+			if aVal <= 0.005 {
+				return
+			}
+			squeeze := computeElasticPillSqueeze(st, curOpts, sVal, eVal, natVal, st.lastSnap.InFlight)
+			pillR := buildElasticPillRect(curOpts.Axis, sVal, eVal, cpVal, csVal, squeeze)
+			paint(pt, ui.Rect{X: r.X + pillR.X, Y: r.Y + pillR.Y, W: pillR.W, H: pillR.H}, aVal)
+		})
+	}
 }
 
 // paintLiquidElasticPill paints a Liquid Glass active pill inside track.Draw or a frame-0
@@ -478,7 +1223,7 @@ func paintLiquidElasticPill(
 	p palette,
 	pr ui.Rect,
 	radius float32,
-	borderCol, shadowCol ui.Color,
+	borderCol, shadowCol style.Color,
 	shadowBlur float32,
 	bypass bool,
 	alpha float32,
@@ -504,182 +1249,186 @@ func paintLiquidElasticPill(
 		pt.FillRadii(pr, radii, scaleColorAlpha(fill, alpha))
 	}
 	if borderCol.A > 0 {
-		pt.Stroke(pr, scaleColorAlpha(borderCol, alpha), rad, 1)
+		pt.Border(pr, scaleColorAlpha(borderCol, alpha), 1, rad)
 	}
 }
 
-type tabContentFadeState struct {
-	key string
+// --- Directional Tab & Local Reveal (Fine-Grained MyGo 1.0 Reactive) ---
+
+// revealAnimHandle holds the animated progress and directional sign (+1 forward,
+// -1 backward, 0 settled or ReduceMotion pure fade) for a reactive content reveal.
+type revealAnimHandle struct {
+	Progress *ui.Animated
+	Dir      *ui.Signal[float32]
+}
+
+func cubicEaseOut(t float32) float32 {
+	inv := 1 - t
+	return 1 - inv*inv*inv
+}
+
+// localRevealAnim starts settled and glides between keys when motion is enabled.
+func (s *desktop) localRevealAnim(
+	_ string,
+	activeKey func() string,
+	order func() int,
+	dur time.Duration,
+	reduceMotion func() bool,
+) *revealAnimHandle {
+	return s.newRevealAnim(activeKey, order, dur, reduceMotion, 0)
+}
+
+func (s *desktop) newRevealAnim(
+	activeKey func() string,
+	order func() int,
+	dur time.Duration,
+	reduceMotion func() bool,
+	reducedMotionFade time.Duration,
+) *revealAnimHandle {
+	prog := ui.NewAnimated(1, ui.Animation{Duration: dur, Ease: cubicEaseOut})
+	dirSig := ui.NewSignal[float32](0)
+	if activeKey == nil {
+		return &revealAnimHandle{Progress: prog, Dir: dirSig}
+	}
+
+	type revealKey struct {
+		active  string
+		order   int
+		reduced bool
+		bypass  bool
+	}
+	initialized := false
+	ui.Watch(func() revealKey {
+		ak := activeKey()
+		ord := 0
+		if order != nil {
+			ord = order()
+		}
+		rm := s.reduceMotion() || (reduceMotion != nil && reduceMotion())
+		return revealKey{active: ak, order: ord, reduced: rm, bypass: s.themeWaveActive()}
+	}, func(cur, prev revealKey) {
+		if !initialized {
+			initialized = true
+			return
+		}
+		changed := cur.active != prev.active
+		snapReduced := cur.reduced && (reducedMotionFade == 0 || (!prev.reduced && !changed))
+		if cur.bypass || snapReduced {
+			dirSig.Set(0)
+			prog.Jump(1)
+			return
+		}
+		if !changed {
+			return
+		}
+		if cur.reduced {
+			dirSig.Set(0)
+			prog.Jump(0)
+			prog.Animate(1, ui.Animation{Duration: reducedMotionFade, Ease: ui.EaseOut, NonMotion: true})
+			return
+		}
+		d := float32(1)
+		if prev.active != "" && cur.order < prev.order {
+			d = -1
+		}
+		dirSig.Set(d)
+		prog.Jump(0)
+		prog.Set(1)
+	})
+
+	return &revealAnimHandle{Progress: prog, Dir: dirSig}
 }
 
 // applyTabContentReveal slides tab body content smoothly from the selected tab's side in
-// normal motion, and falls back to a pure 150ms opacity fade (zero displacement/scale)
-// under ReduceMotion.
+// normal motion via paint-only ui.LivePose + ui.LiveOpacity, and falls back to a pure
+// 150ms opacity fade (zero displacement/scale) under ReduceMotion.
 func (s *desktop) applyTabContentReveal(
-	c *ui.Context,
-	host, stage ui.Element,
-	key, activeKey string,
-	order int,
+	stage ui.Element,
+	_ string,
+	activeKey func() string,
+	order func() int,
 	dur time.Duration,
 	slidePx float32,
-	horizontal, reduceMotion bool,
-) {
-	if s.themeWave.active {
-		return
-	}
-	if reduceMotion {
-		st := ui.Local(host, key+"-rm-fade", func() tabContentFadeState { return tabContentFadeState{key: activeKey} })
-		fadeKey := key + "-rm-op"
-		fadeAnim := ui.Animation{Duration: reduceMotionFadeDur, Ease: ui.EaseOut, NonMotion: true}
-		var op float32
-		if st.key != activeKey {
-			st.key = activeKey
-			host.Jump(fadeKey, 0)
-			op = host.AnimateTo(fadeKey, 1, fadeAnim)
-		} else {
-			op = host.AnimateTo(fadeKey, 1, fadeAnim)
-		}
-		if op < 0.999 {
-			stage.Opacity(clamp01(op))
-		}
-		return
-	}
-	prog, dir := s.localRevealAnim(c, host, key, activeKey, order, dur, false)
-	if prog < 0.999 {
-		if dir == 0 {
-			dir = 1
-		}
-		if horizontal {
-			stage.Translate((1-prog)*slidePx*dir, 0).Opacity(0.2 + 0.8*prog)
-		} else {
-			stage.Translate(0, (1-prog)*slidePx*dir).Opacity(0.2 + 0.8*prog)
-		}
-	}
+	horizontal bool,
+	reduceMotion func() bool,
+) *revealAnimHandle {
+	h := s.newRevealAnim(activeKey, order, dur, reduceMotion, reduceMotionFadeDur)
+	stage.Style(
+		ui.LivePose(func() style.Transform {
+			p := h.Progress.Get()
+			d := h.Dir.Get()
+			if p >= 0.999 || d == 0 {
+				return style.Transform{}
+			}
+			off := (1 - p) * slidePx * d
+			if horizontal {
+				return style.Transform{X: off}
+			}
+			return style.Transform{Y: off}
+		}),
+		ui.LiveOpacity(func() float32 {
+			p := h.Progress.Get()
+			d := h.Dir.Get()
+			if p >= 0.999 {
+				return 1
+			}
+			if d == 0 {
+				return clamp01(p)
+			}
+			return clamp01(0.2 + 0.8*p)
+		}),
+	)
+	return h
 }
 
-// panelCornerOpenTransition returns a crisp directional glide + opacity transition for
-// desktop menus, popovers, and inline pickers (spec §2f & §3: 240ms SoftEase; under
-// ReduceMotion falls back to a 150ms pure opacity fade). Uses pure translation + opacity
-// (no Scale) so mygo's TranslationFolder keeps nested scroll/list clips on the GPU fast
-// path instead of triggering per-frame CPU raster.(*clipMasker) mask rasterization.
-func panelCornerOpenTransition(dir motion.Side, reduceMotion, instant bool) ui.ElementTransition {
-	if instant {
-		return ui.ElementTransition{Duration: -1}
-	}
-	if reduceMotion {
-		return reduceMotionFadeTransition()
-	}
-	enter := ui.Motion{Opacity: 0, Flip: true}
-	exit := ui.Motion{Opacity: 0, Flip: true}
-	switch dir {
-	case motion.Top:
-		enter.Y = 7
-		exit.Y = 5
-	case motion.Left:
-		enter.X = 7
-		exit.X = 5
-	case motion.Right:
-		enter.X = -7
-		exit.X = -5
-	default: // motion.Bottom
-		enter.Y = -7
-		exit.Y = -5
-	}
-	return ui.ElementTransition{
-		Duration:     menuPanelOpenDur,
-		Ease:         motion.SoftEase,
-		ExitDuration: menuPanelCloseDur,
-		ExitEase:     ui.EaseInOut,
-		Enter:        &enter,
-		Exit:         &exit,
-	}
-}
-
-func (s *desktop) upwardPopupTransition(c *ui.Context) ui.ElementTransition {
-	if s.themeWave.active {
-		return ui.ElementTransition{Duration: -1}
-	}
-	if s.reduceMotion(c) {
-		return reduceMotionFadeTransition()
-	}
-	tr := panelCornerOpenTransition(motion.Top, false, false)
-	tr.Position = true
-	return tr
-}
-
-// menuRowReflowTransition animates sibling menu/picker rows smoothly into their new
-// vertical slots when items are filtered, pinned, inserted, or removed (no jump).
-func menuRowReflowTransition(p palette, reduceMotion, instant bool) ui.ElementTransition {
-	if instant || p.Transition.Duration < 0 {
-		return ui.ElementTransition{Duration: -1}
-	}
-	if reduceMotion {
-		return ui.ElementTransition{
-			Duration: reduceMotionFadeDur,
-			Ease:     ui.EaseOut,
-			Colors:   true,
-		}
-	}
-	return ui.ElementTransition{
-		Duration: menuRowReflowDur,
-		Ease:     ui.EaseInOut,
-		Position: true,
-		Colors:   true,
-	}
-}
-
-type menuStaggerState struct {
-	openedAt time.Time
-}
+// --- Menu Stagger & Sliding Menu Highlight ---
 
 // menuStaggerTracker sequences menu item fade-ins at 25ms intervals after the hosting
-// panel has expanded past halfway, settling strictly to 0 FPS once complete.
+// panel has expanded past halfway, driven by a single ui.Keyframes clock and paint-only
+// ui.LiveOpacity, settling strictly to 0 FPS once complete.
 type menuStaggerTracker struct {
 	key     string
-	elapsed time.Duration
+	elapsed *ui.Animated
 	active  bool
 }
 
-func beginMenuStagger(c *ui.Context, host ui.Element, key string, itemCount int, reduceMotion, instant bool) menuStaggerTracker {
+func beginMenuStagger(host ui.Element, key string, itemCount int, reduceMotion, instant bool) menuStaggerTracker {
+	_ = host
 	if reduceMotion || instant || itemCount <= 0 {
 		return menuStaggerTracker{key: key, active: false}
 	}
-	st := ui.Local(host, "ms:"+key, func() menuStaggerState {
-		return menuStaggerState{openedAt: c.Now()}
-	})
-	elapsed := c.Now().Sub(st.openedAt)
-	if elapsed < 0 {
-		elapsed = 0
-	}
 	capped := min(itemCount, menuStaggerMaxItems)
 	maxEnd := menuStaggerBaseDelay + time.Duration(capped-1)*menuStaggerStep + menuStaggerItemDur
-	if elapsed >= maxEnd {
-		return menuStaggerTracker{key: key, elapsed: elapsed, active: false}
-	}
-	c.AnimationFrame()
+	elapsed := ui.Keyframes([]ui.Keyframe{
+		{At: 0, Value: 0},
+		{At: maxEnd, Value: float32(maxEnd), Ease: ui.Linear},
+	})
 	return menuStaggerTracker{key: key, elapsed: elapsed, active: true}
 }
 
+func evalMenuStaggerOp(elapsed time.Duration, idx int) float32 {
+	slot := min(max(idx, 0), menuStaggerMaxItems-1)
+	start := menuStaggerBaseDelay + time.Duration(slot)*menuStaggerStep
+	switch {
+	case elapsed <= start:
+		return 0
+	case elapsed >= start+menuStaggerItemDur:
+		return 1
+	default:
+		u := clamp01(float32(elapsed-start) / float32(menuStaggerItemDur))
+		inv := 1 - u
+		return 1 - inv*inv
+	}
+}
+
 func (m menuStaggerTracker) Multiplier(idx int) float32 {
-	if !m.active {
+	if !m.active || m.elapsed == nil {
 		if testMenuStaggerObserver != nil && idx >= 0 && idx < menuStaggerMaxItems {
 			testMenuStaggerObserver(m.key, idx, 1)
 		}
 		return 1
 	}
-	slot := min(max(idx, 0), menuStaggerMaxItems-1)
-	start := menuStaggerBaseDelay + time.Duration(slot)*menuStaggerStep
-	var op float32
-	switch {
-	case m.elapsed <= start:
-		op = 0
-	case m.elapsed >= start+menuStaggerItemDur:
-		op = 1
-	default:
-		u := clamp01(float32(m.elapsed-start) / float32(menuStaggerItemDur))
-		inv := 1 - u
-		op = 1 - inv*inv
-	}
+	op := evalMenuStaggerOp(time.Duration(m.elapsed.Get()), idx)
 	if testMenuStaggerObserver != nil && idx >= 0 && idx < menuStaggerMaxItems {
 		testMenuStaggerObserver(m.key, idx, op)
 	}
@@ -687,11 +1436,19 @@ func (m menuStaggerTracker) Multiplier(idx int) float32 {
 }
 
 func (m menuStaggerTracker) Apply(row ui.Element, idx int, baseOpacity float32) float32 {
-	mult := m.Multiplier(idx)
-	if mult < 0.999 {
-		row.Opacity(clamp01(baseOpacity * mult))
+	if !m.active || m.elapsed == nil {
+		if testMenuStaggerObserver != nil && idx >= 0 && idx < menuStaggerMaxItems {
+			testMenuStaggerObserver(m.key, idx, 1)
+		}
+		if baseOpacity < 0.999 {
+			row.Style(ui.LiveOpacity(clamp01(baseOpacity)))
+		}
+		return 1
 	}
-	return mult
+	row.Style(ui.LiveOpacity(func() float32 {
+		return clamp01(baseOpacity * m.Multiplier(idx))
+	}))
+	return evalMenuStaggerOp(time.Duration(m.elapsed.Peek()), idx)
 }
 
 type menuHighlightItem struct {
@@ -718,21 +1475,113 @@ type menuHighlightSnapshot struct {
 	ActiveKey string
 }
 
+// motionTrack is a paint-clock-driven scalar curve used by paint-only highlight tracks
+// so updates triggered from ui.Watch apply closures animate cleanly at display cadence
+// via Painter.Now() + Painter.AnimationFrame() without leaking or resetting across calls.
+type motionTrack struct {
+	from, to float32
+	startAt  time.Time
+	dur      time.Duration
+	ease     ui.Easing
+	active   bool
+}
+
+func (t *motionTrack) jump(v float32) {
+	t.from, t.to = v, v
+	t.dur = 0
+	t.active = false
+}
+
+func (t *motionTrack) eval(now time.Time) (float32, bool) {
+	if !t.active || t.dur <= 0 {
+		t.active = false
+		return t.to, false
+	}
+	el := now.Sub(t.startAt)
+	if el <= 0 {
+		return t.from, true
+	}
+	if el >= t.dur {
+		t.from = t.to
+		t.active = false
+		return t.to, false
+	}
+	raw := clamp01(float32(el) / float32(t.dur))
+	k := raw
+	if t.ease != nil {
+		k = t.ease(raw)
+	}
+	return t.from + (t.to-t.from)*k, true
+}
+
+func (t *motionTrack) toTarget(now time.Time, target float32, dur time.Duration, ease ui.Easing) {
+	cur, _ := t.eval(now)
+	if dur <= 0 || absF32(cur-target) <= 0.001 {
+		t.jump(target)
+		return
+	}
+	if t.active && absF32(t.to-target) <= 0.001 {
+		return
+	}
+	t.from = cur
+	t.to = target
+	t.startAt = now
+	t.dur = dur
+	t.ease = ease
+	t.active = true
+}
+
+type menuHLRegistryKey struct {
+	host ui.Element
+	key  string
+}
+
 type menuHighlightState struct {
 	tracked       bool
+	visible       bool
 	hasLastRect   bool
+	drawInstalled bool
 	lastRect      ui.Rect
 	lastActiveKey string
 	lastHostW     float32
 	lastHostH     float32
 	lastSnap      menuHighlightSnapshot
+
+	x, y, w, h  motionTrack
+	alpha       motionTrack
+	danger, sel motionTrack
+	paint       func(pt *ui.Painter, pr ui.Rect, dangerMix, selectedMix, alpha float32)
+}
+
+var (
+	menuHLRegistryMu sync.Mutex
+	menuHLRegistry   = map[menuHLRegistryKey]*menuHighlightState{}
+)
+
+func getMenuHighlightState(host ui.Element, key string) *menuHighlightState {
+	menuHLRegistryMu.Lock()
+	defer menuHLRegistryMu.Unlock()
+	rk := menuHLRegistryKey{host: host, key: key}
+	if st, ok := menuHLRegistry[rk]; ok {
+		return st
+	}
+	if len(menuHLRegistry) > 64 {
+		for k := range menuHLRegistry {
+			if !k.host.Valid() {
+				delete(menuHLRegistry, k)
+			}
+		}
+	}
+	st := &menuHighlightState{}
+	menuHLRegistry[rk] = st
+	return st
 }
 
 // attachSlidingMenuHighlight renders a single highlight capsule that glides smoothly
 // (140ms ease-in-out for pointer, 110ms for keyboard) across hovered or keyboard-selected
-// menu items inside host. Coordinates are relative to host.LayoutBounds() so scrolled
-// menus stay locked in place, hitboxes never move, resize snaps immediately, and
-// ReduceMotion snaps position with a 150ms fade.
+// menu items inside host. Safe to call repeatedly from ui.Watch apply closures (as in
+// frosted_glass.go): all animation runs purely at paint time via pt.Now() +
+// pt.AnimationFrame(), settling strictly to 0 FPS at rest.
 func attachSlidingMenuHighlight(
 	host ui.Element,
 	key string,
@@ -741,7 +1590,8 @@ func attachSlidingMenuHighlight(
 	opts menuHighlightOpts,
 	paint func(pt *ui.Painter, pr ui.Rect, dangerMix, selectedMix, alpha float32),
 ) menuHighlightSnapshot {
-	st := ui.Local(host, "mh:"+key, func() menuHighlightState { return menuHighlightState{} })
+	st := getMenuHighlightState(host, key)
+	st.paint = paint
 
 	emit := func(snap menuHighlightSnapshot) menuHighlightSnapshot {
 		st.lastSnap = snap
@@ -750,6 +1600,73 @@ func attachSlidingMenuHighlight(
 		}
 		return snap
 	}
+
+	ensureDraw := func() {
+		if st.drawInstalled {
+			return
+		}
+		st.drawInstalled = true
+		host.Draw(func(pt *ui.Painter, r ui.Rect) {
+			now := pt.Now()
+			curX, mX := st.x.eval(now)
+			curY, mY := st.y.eval(now)
+			curW, mW := st.w.eval(now)
+			curH, mH := st.h.eval(now)
+			curA, mA := st.alpha.eval(now)
+			curD, mD := st.danger.eval(now)
+			curS, mS := st.sel.eval(now)
+			inFlight := mX || mY || mW || mH || mA || mD || mS
+
+			if !st.visible && curA <= 0.005 {
+				st.tracked = false
+				st.lastActiveKey = ""
+				curA = 0
+				inFlight = false
+			}
+
+			curR := ui.Rect{X: curX, Y: curY, W: curW, H: curH}
+			if st.visible && curW > 0.5 && curH > 0.5 {
+				st.lastRect = curR
+				st.hasLastRect = true
+			} else if !st.visible {
+				curR = st.lastRect
+			}
+
+			aVal := clamp01(curA)
+			if st.hasLastRect && aVal > 0.005 && st.paint != nil {
+				st.paint(
+					pt,
+					ui.Rect{X: r.X + curR.X, Y: r.Y + curR.Y, W: curR.W, H: curR.H},
+					clamp01(curD),
+					clamp01(curS),
+					aVal,
+				)
+			}
+
+			if st.hasLastRect || st.visible {
+				snap := menuHighlightSnapshot{
+					Active:    true,
+					Visible:   st.visible,
+					Rect:      curR,
+					Alpha:     aVal,
+					InFlight:  inFlight,
+					ActiveKey: st.lastActiveKey,
+				}
+				st.lastSnap = snap
+				if testMenuHighlightObserver != nil {
+					testMenuHighlightObserver(key, snap)
+				}
+			}
+
+			if inFlight {
+				pt.AnimationFrame()
+			}
+		})
+	}
+
+	c := ui.Current()
+	now := c.Now()
+	opts.ReduceMotion = opts.ReduceMotion || c.Preferences().ReduceMotion
 
 	hostRect := host.LayoutBounds()
 	hasHost := hostRect.W > 1 && hostRect.H > 1
@@ -787,59 +1704,47 @@ func attachSlidingMenuHighlight(
 	if !hasHost {
 		st.lastActiveKey = activeKey
 		st.tracked = false
+		st.visible = false
 		return emit(menuHighlightSnapshot{Active: false, Visible: activeKey != "", Alpha: 1, ActiveKey: activeKey})
 	}
 
-	kX := "mh-x:" + key
-	kY := "mh-y:" + key
-	kW := "mh-w:" + key
-	kH := "mh-h:" + key
-	kA := "mh-a:" + key
-	kDanger := "mh-d:" + key
-	kSel := "mh-s:" + key
+	ensureDraw()
 
-	fadeAnim := ui.Animation{Duration: menuHighlightFadeDur, Ease: ui.EaseOut, NonMotion: true}
-	rmFadeAnim := ui.Animation{Duration: reduceMotionFadeDur, Ease: ui.EaseOut, NonMotion: true}
-	colorAnim := ui.Animation{Duration: menuHighlightGlideDur, Ease: ui.EaseInOut, NonMotion: true}
-
-	// No active item: fade highlight out cleanly in place, and reset tracking once invisible
-	// so the next hover fades in freshly at the new item instead of jumping from an old spot.
+	// No active item: fade highlight out cleanly in place, resetting tracking once invisible.
 	if !hasActive {
 		st.lastHostW = hostRect.W
 		st.lastHostH = hostRect.H
+		st.visible = false
 		if !st.hasLastRect {
-			host.Jump(kA, 0)
+			st.alpha.jump(0)
 			st.lastActiveKey = ""
 			st.tracked = false
+			host.Repaint()
 			return emit(menuHighlightSnapshot{Active: true, Visible: false, Alpha: 0})
 		}
-		var animA float32
 		if opts.Instant {
-			animA = host.Jump(kA, 0)
+			st.alpha.jump(0)
+			st.danger.jump(0)
+			st.sel.jump(0)
 		} else {
-			animA = host.AnimateTo(kA, 0, fadeAnim)
+			st.alpha.toTarget(now, 0, menuHighlightFadeDur, ui.EaseOut)
+			st.danger.toTarget(now, 0, menuHighlightGlideDur, ui.EaseInOut)
+			st.sel.toTarget(now, 0, menuHighlightGlideDur, ui.EaseInOut)
 		}
-		animDanger := host.AnimateTo(kDanger, 0, colorAnim)
-		animSel := host.AnimateTo(kSel, 0, colorAnim)
-		inFlight := !host.Settled(kA)
-		if animA <= 0.005 {
+		curA, mA := st.alpha.eval(now)
+		if curA <= 0.005 {
 			st.tracked = false
 			st.lastActiveKey = ""
-			animA = 0
+			curA = 0
+			mA = false
 		}
-		rLocal := st.lastRect
-		if paint != nil && animA > 0.005 {
-			localR, dMix, sMix, aVal := rLocal, clamp01(animDanger), clamp01(animSel), clamp01(animA)
-			host.Draw(func(pt *ui.Painter, r ui.Rect) {
-				paint(pt, ui.Rect{X: r.X + localR.X, Y: r.Y + localR.Y, W: localR.W, H: localR.H}, dMix, sMix, aVal)
-			})
-		}
+		host.Repaint()
 		return emit(menuHighlightSnapshot{
 			Active:   true,
 			Visible:  false,
-			Rect:     rLocal,
-			Alpha:    clamp01(animA),
-			InFlight: inFlight,
+			Rect:     st.lastRect,
+			Alpha:    clamp01(curA),
+			InFlight: mA,
 		})
 	}
 
@@ -851,62 +1756,54 @@ func attachSlidingMenuHighlight(
 
 	targetDanger := boolToF32(activeItem.Danger)
 	targetSel := boolToF32(activeItem.Selected)
-
 	hostResized := st.tracked && (absF32(hostRect.W-st.lastHostW) > 1.0 || absF32(hostRect.H-st.lastHostH) > 1.0)
 	st.lastHostW = hostRect.W
 	st.lastHostH = hostRect.H
-
-	var animX, animY, animW, animH, animA, animDanger, animSel float32
+	st.visible = true
 	selectionChanged := activeKey != st.lastActiveKey
 
 	if !st.tracked {
-		// Seed from previous item if user already moved on frame 1 right after mount.
 		if hasPrev && !opts.Instant && !opts.ReduceMotion {
 			if prevR, prevOK := relRect(prevItem.El); prevOK {
-				host.Jump(kX, prevR.X)
-				host.Jump(kY, prevR.Y)
-				host.Jump(kW, prevR.W)
-				host.Jump(kH, prevR.H)
-				host.Jump(kA, 1)
-				host.Jump(kDanger, boolToF32(prevItem.Danger))
-				host.Jump(kSel, boolToF32(prevItem.Selected))
+				st.x.jump(prevR.X)
+				st.y.jump(prevR.Y)
+				st.w.jump(prevR.W)
+				st.h.jump(prevR.H)
+				st.alpha.jump(1)
+				st.danger.jump(boolToF32(prevItem.Danger))
+				st.sel.jump(boolToF32(prevItem.Selected))
 				st.tracked = true
 			}
 		}
 		if !st.tracked {
-			animX = host.Jump(kX, targetR.X)
-			animY = host.Jump(kY, targetR.Y)
-			animW = host.Jump(kW, targetR.W)
-			animH = host.Jump(kH, targetR.H)
-			animDanger = host.Jump(kDanger, targetDanger)
-			animSel = host.Jump(kSel, targetSel)
+			st.x.jump(targetR.X)
+			st.y.jump(targetR.Y)
+			st.w.jump(targetR.W)
+			st.h.jump(targetR.H)
+			st.danger.jump(targetDanger)
+			st.sel.jump(targetSel)
 			if opts.Instant || st.lastActiveKey == activeKey {
-				animA = host.Jump(kA, 1)
+				st.alpha.jump(1)
 			} else {
-				host.Jump(kA, 0)
+				st.alpha.jump(0)
+				fadeDur := menuHighlightFadeDur
 				if opts.ReduceMotion {
-					animA = host.AnimateTo(kA, 1, rmFadeAnim)
-				} else {
-					animA = host.AnimateTo(kA, 1, fadeAnim)
+					fadeDur = reduceMotionFadeDur
 				}
+				st.alpha.toTarget(now, 1, fadeDur, ui.EaseOut)
 			}
 			st.tracked = true
 			st.lastActiveKey = activeKey
-			curR := ui.Rect{X: animX, Y: animY, W: animW, H: animH}
-			st.lastRect = curR
+			st.lastRect = targetR
 			st.hasLastRect = true
-			if paint != nil && animA > 0.005 {
-				localR, dMix, sMix, aVal := curR, clamp01(animDanger), clamp01(animSel), clamp01(animA)
-				host.Draw(func(pt *ui.Painter, r ui.Rect) {
-					paint(pt, ui.Rect{X: r.X + localR.X, Y: r.Y + localR.Y, W: localR.W, H: localR.H}, dMix, sMix, aVal)
-				})
-			}
+			curA, mA := st.alpha.eval(now)
+			host.Repaint()
 			return emit(menuHighlightSnapshot{
 				Active:    true,
 				Visible:   true,
-				Rect:      curR,
-				Alpha:     clamp01(animA),
-				InFlight:  !host.Settled(kA),
+				Rect:      targetR,
+				Alpha:     clamp01(curA),
+				InFlight:  mA,
 				ActiveKey: activeKey,
 			})
 		}
@@ -914,66 +1811,112 @@ func attachSlidingMenuHighlight(
 
 	switch {
 	case opts.Instant || hostResized:
-		animX = host.Jump(kX, targetR.X)
-		animY = host.Jump(kY, targetR.Y)
-		animW = host.Jump(kW, targetR.W)
-		animH = host.Jump(kH, targetR.H)
-		animDanger = host.Jump(kDanger, targetDanger)
-		animSel = host.Jump(kSel, targetSel)
-		animA = host.Jump(kA, 1)
+		st.x.jump(targetR.X)
+		st.y.jump(targetR.Y)
+		st.w.jump(targetR.W)
+		st.h.jump(targetR.H)
+		st.danger.jump(targetDanger)
+		st.sel.jump(targetSel)
+		st.alpha.jump(1)
 		st.lastActiveKey = activeKey
 
 	case opts.ReduceMotion:
-		animX = host.Jump(kX, targetR.X)
-		animY = host.Jump(kY, targetR.Y)
-		animW = host.Jump(kW, targetR.W)
-		animH = host.Jump(kH, targetR.H)
-		animDanger = host.Jump(kDanger, targetDanger)
-		animSel = host.Jump(kSel, targetSel)
+		st.x.jump(targetR.X)
+		st.y.jump(targetR.Y)
+		st.w.jump(targetR.W)
+		st.h.jump(targetR.H)
+		st.danger.jump(targetDanger)
+		st.sel.jump(targetSel)
 		if selectionChanged {
 			st.lastActiveKey = activeKey
-			host.Jump(kA, 0)
-			animA = host.AnimateTo(kA, 1, rmFadeAnim)
-		} else {
-			animA = host.AnimateTo(kA, 1, rmFadeAnim)
+			st.alpha.jump(0)
 		}
+		st.alpha.toTarget(now, 1, reduceMotionFadeDur, ui.EaseOut)
 
 	default:
 		glideDur := menuHighlightGlideDur
 		if anyFocusVisible {
 			glideDur = menuHighlightKeyDur
 		}
-		glideAnim := ui.Animation{Duration: glideDur, Ease: ui.EaseInOut}
-		animX = host.AnimateTo(kX, targetR.X, glideAnim)
-		animY = host.AnimateTo(kY, targetR.Y, glideAnim)
-		animW = host.AnimateTo(kW, targetR.W, glideAnim)
-		animH = host.AnimateTo(kH, targetR.H, glideAnim)
-		animDanger = host.AnimateTo(kDanger, targetDanger, colorAnim)
-		animSel = host.AnimateTo(kSel, targetSel, colorAnim)
-		animA = host.AnimateTo(kA, 1, fadeAnim)
+		st.x.toTarget(now, targetR.X, glideDur, ui.EaseInOut)
+		st.y.toTarget(now, targetR.Y, glideDur, ui.EaseInOut)
+		st.w.toTarget(now, targetR.W, glideDur, ui.EaseInOut)
+		st.h.toTarget(now, targetR.H, glideDur, ui.EaseInOut)
+		st.danger.toTarget(now, targetDanger, menuHighlightGlideDur, ui.EaseInOut)
+		st.sel.toTarget(now, targetSel, menuHighlightGlideDur, ui.EaseInOut)
+		st.alpha.toTarget(now, 1, menuHighlightFadeDur, ui.EaseOut)
 		st.lastActiveKey = activeKey
 	}
 
-	curR := ui.Rect{X: animX, Y: animY, W: animW, H: animH}
+	curX, mX := st.x.eval(now)
+	curY, mY := st.y.eval(now)
+	curW, mW := st.w.eval(now)
+	curH, mH := st.h.eval(now)
+	curA, mA := st.alpha.eval(now)
+	_, mD := st.danger.eval(now)
+	_, mS := st.sel.eval(now)
+	curR := ui.Rect{X: curX, Y: curY, W: curW, H: curH}
 	st.lastRect = curR
 	st.hasLastRect = true
-	inFlight := !host.Settled(kX) || !host.Settled(kY) || !host.Settled(kW) || !host.Settled(kH) ||
-		!host.Settled(kA) || !host.Settled(kDanger) || !host.Settled(kSel)
-
-	if paint != nil && animA > 0.005 {
-		localR, dMix, sMix, aVal := curR, clamp01(animDanger), clamp01(animSel), clamp01(animA)
-		host.Draw(func(pt *ui.Painter, r ui.Rect) {
-			paint(pt, ui.Rect{X: r.X + localR.X, Y: r.Y + localR.Y, W: localR.W, H: localR.H}, dMix, sMix, aVal)
-		})
-	}
+	inFlight := mX || mY || mW || mH || mA || mD || mS
+	host.Repaint()
 
 	return emit(menuHighlightSnapshot{
 		Active:    true,
 		Visible:   true,
 		Rect:      curR,
-		Alpha:     clamp01(animA),
+		Alpha:     clamp01(curA),
 		InFlight:  inFlight,
 		ActiveKey: activeKey,
+	})
+}
+
+// attachSlidingMenuHighlightReactive wires ui.Watch over activeKey, host.Size(), and
+// optsFn to drive attachSlidingMenuHighlight automatically on every reactive change.
+func attachSlidingMenuHighlightReactive(
+	host ui.Element,
+	key string,
+	activeKey func() string,
+	items func() []menuHighlightItem,
+	optsFn func() menuHighlightOpts,
+	glideActive *ui.Signal[bool],
+	paint func(pt *ui.Painter, pr ui.Rect, dangerMix, selectedMix, alpha float32),
+) {
+	c := ui.Current()
+	hostSize := host.Size()
+	type hlWatchKey struct {
+		active string
+		size   ui.Size
+		opts   menuHighlightOpts
+		osRM   bool
+	}
+	ui.Watch(func() hlWatchKey {
+		ak := ""
+		if activeKey != nil {
+			ak = activeKey()
+		}
+		var opts menuHighlightOpts
+		if optsFn != nil {
+			opts = optsFn()
+		}
+		osRM := c.Preferences().ReduceMotion
+		return hlWatchKey{
+			active: ak,
+			size:   hostSize.Get(),
+			opts:   opts,
+			osRM:   osRM,
+		}
+	}, func(cur, _ hlWatchKey) {
+		var list []menuHighlightItem
+		if items != nil {
+			list = items()
+		}
+		opts := cur.opts
+		opts.ReduceMotion = opts.ReduceMotion || cur.osRM
+		snap := attachSlidingMenuHighlight(host, key, cur.active, list, opts, paint)
+		if glideActive != nil && glideActive.Peek() != snap.Active {
+			glideActive.Set(snap.Active)
+		}
 	})
 }
 
@@ -987,12 +1930,12 @@ func paintGlassHoverHighlight(pt *ui.Painter, p palette, pr ui.Rect, radius, alp
 	if !glassIsSolid(p.GlassLevel) {
 		sh := p.Shadow.Alpha(0.18)
 		if p.Dark {
-			sh = ui.RGBA(0, 0, 0, 0.24)
+			sh = style.RGBA(0, 0, 0, 0.24)
 		}
 		pt.Shadow(pr, rad, 0, 1, 6, 0, scaleColorAlpha(sh, alpha))
 	}
 	pt.Fill(pr, scaleColorAlpha(settingsGlassHoverBg(p), alpha), rad)
-	pt.Stroke(pr, scaleColorAlpha(settingsGlassHoverBorder(p), alpha), rad, 1)
+	pt.Border(pr, scaleColorAlpha(settingsGlassHoverBorder(p), alpha), 1, rad)
 }
 
 // paintGlassRowHighlight paints a unified selected/hover capsule (for slash & @ mention menus),
@@ -1011,7 +1954,7 @@ func paintGlassRowHighlight(pt *ui.Painter, p palette, pr ui.Rect, radius, selec
 	bd := hoverBd.Mix(selBd, clamp01(selectedMix))
 
 	if !glassIsSolid(p.GlassLevel) {
-		var sh ui.Color
+		var sh style.Color
 		if selectedMix >= 0.5 {
 			if !p.Dark {
 				sh = p.PrimaryFill.Alpha(0.10)
@@ -1019,7 +1962,7 @@ func paintGlassRowHighlight(pt *ui.Painter, p palette, pr ui.Rect, radius, selec
 		} else {
 			sh = p.Shadow.Alpha(0.18)
 			if p.Dark {
-				sh = ui.RGBA(0, 0, 0, 0.24)
+				sh = style.RGBA(0, 0, 0, 0.24)
 			}
 		}
 		if sh.A > 0 {
@@ -1027,10 +1970,10 @@ func paintGlassRowHighlight(pt *ui.Painter, p palette, pr ui.Rect, radius, selec
 		}
 	}
 	pt.Fill(pr, scaleColorAlpha(bg, alpha), rad)
-	pt.Stroke(pr, scaleColorAlpha(bd, alpha), rad, 1)
+	pt.Border(pr, scaleColorAlpha(bd, alpha), 1, rad)
 }
 
-func liquidMenuHighlightColors(p palette) (bg, border ui.Color) {
+func liquidMenuHighlightColors(p palette) (bg, border style.Color) {
 	return settingsGlassHoverBg(p).Mix(p.Accent, 0.12), settingsGlassHoverBorder(p).Mix(p.Accent, 0.24)
 }
 
@@ -1048,12 +1991,27 @@ func paintLiquidMenuHighlight(pt *ui.Painter, p palette, pr ui.Rect, radius, dan
 	if !glassIsSolid(p.GlassLevel) && dm < 0.95 {
 		sh := p.Shadow.Alpha(0.18)
 		if p.Dark {
-			sh = ui.RGBA(0, 0, 0, 0.24)
+			sh = style.RGBA(0, 0, 0, 0.24)
 		}
 		pt.Shadow(pr, rad, 0, 1, 6, 0, scaleColorAlpha(sh, alpha*(1-dm)))
 	}
 	pt.Fill(pr, scaleColorAlpha(bg, alpha), rad)
-	pt.Stroke(pr, scaleColorAlpha(bd, alpha), rad, 1)
+	pt.Border(pr, scaleColorAlpha(bd, alpha), 1, rad)
+}
+
+// paintSearchHighlight paints a single sliding selection/hover highlight capsule inside
+// search result lists (command palette, project picker) matching the resting row visuals 1:1.
+func paintSearchHighlight(pt *ui.Painter, pr ui.Rect, radius float32, hoverBg, selBg, selBorder style.Color, selectedMix, alpha float32) {
+	if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+		return
+	}
+	rad := min(radius, min(pr.W, pr.H)*0.5)
+	sm := clamp01(selectedMix)
+	bg := hoverBg.Mix(selBg, sm)
+	pt.Fill(pr, scaleColorAlpha(bg, alpha), rad)
+	if selBorder.A > 0 && sm > 0.01 {
+		pt.Border(pr, scaleColorAlpha(selBorder, alpha*sm), 1, rad)
+	}
 }
 
 type menuPointerKbdState struct {
@@ -1062,147 +2020,273 @@ type menuPointerKbdState struct {
 	preferHover     bool
 }
 
-// resolveMenuActiveHighlight arbitrates between pointer hover and keyboard ↑/↓ selection:
-// moving the pointer to a new row follows the pointer, while changing keyboard selection
-// yields immediately back to the keyboard cursor even if the pointer rests over another row.
-func resolveMenuActiveHighlight(host ui.Element, key, selectedKey, hoveredKey string) (activeKey string, fromKeyboard bool) {
-	st := ui.Local(host, "mpk:"+key, func() menuPointerKbdState {
-		return menuPointerKbdState{lastSelectedKey: selectedKey}
-	})
-	if selectedKey != st.lastSelectedKey {
-		st.preferHover = false
-		st.lastSelectedKey = selectedKey
-		st.lastHoveredKey = hoveredKey
-	} else if hoveredKey != st.lastHoveredKey {
-		st.preferHover = hoveredKey != ""
-		st.lastHoveredKey = hoveredKey
-	}
-	if st.preferHover && hoveredKey != "" {
-		return hoveredKey, false
-	}
-	if selectedKey != "" {
-		return selectedKey, true
-	}
-	return hoveredKey, false
+// menuActiveHighlight holds the arbitrated active menu row key and whether it
+// originated from keyboard navigation.
+type menuActiveHighlight struct {
+	Key          string
+	FromKeyboard bool
 }
 
-type popoverFocusState struct {
-	wasOpen          bool
+// resolveMenuActiveHighlight returns a Memo arbitrating between pointer hover and
+// keyboard ↑/↓ selection: moving the pointer follows the pointer, while changing
+// keyboard selection yields immediately back to the keyboard cursor even if the
+// pointer rests over another row.
+func resolveMenuActiveHighlight(selectedKey, hoveredKey func() string) *ui.Memo[menuActiveHighlight] {
+	st := &menuPointerKbdState{}
+	initialized := false
+	return ui.NewMemo(func() menuActiveHighlight {
+		sel := ""
+		if selectedKey != nil {
+			sel = selectedKey()
+		}
+		hov := ""
+		if hoveredKey != nil {
+			hov = hoveredKey()
+		}
+		if !initialized {
+			initialized = true
+			st.lastSelectedKey = sel
+			st.lastHoveredKey = hov
+		} else if sel != st.lastSelectedKey {
+			st.preferHover = false
+			st.lastSelectedKey = sel
+			st.lastHoveredKey = hov
+		} else if hov != st.lastHoveredKey {
+			st.preferHover = hov != ""
+			st.lastHoveredKey = hov
+		}
+		if st.preferHover && hov != "" {
+			return menuActiveHighlight{Key: hov, FromKeyboard: false}
+		}
+		if sel != "" {
+			return menuActiveHighlight{Key: sel, FromKeyboard: true}
+		}
+		return menuActiveHighlight{Key: hov, FromKeyboard: false}
+	})
+}
+
+// --- Popover & Modal Focus Restoration ---
+
+// popoverFocusHandle tracks popover open/close transitions on anchor so closing via
+// Escape or keyboard selection returns focus cleanly to anchor without stealing focus
+// when the user clicks an outside control.
+type popoverFocusHandle struct {
+	JustOpenedByKbd  *ui.Signal[bool]
 	hadFocusChild    bool
 	kbdOpened        bool
 	dismissedOutside bool
 }
 
-// syncPopoverFocus tracks popover open/close transitions on anchor so closing via Escape
-// or keyboard selection returns focus cleanly to anchor without stealing focus when the
-// user clicks an outside control.
-func syncPopoverFocus(anchor ui.Element, key string, isOpen, panelFocusWithin, pressedOutside bool) (justOpenedByKbd bool) {
-	st := ui.Local(anchor, "pf:"+key, func() popoverFocusState { return popoverFocusState{} })
-	if isOpen {
-		if !st.wasOpen {
-			st.kbdOpened = anchor.FocusVisible() || anchor.Focused()
-			st.hadFocusChild = false
-			st.dismissedOutside = false
-			justOpenedByKbd = st.kbdOpened
-		}
-		if panelFocusWithin {
-			st.hadFocusChild = true
-		}
-		if pressedOutside {
-			st.dismissedOutside = true
-		}
-		st.wasOpen = true
-		return justOpenedByKbd
+// MarkPressedOutside notes that the popover was dismissed by pressing outside so focus
+// is not stolen back to the anchor.
+func (h *popoverFocusHandle) MarkPressedOutside() {
+	if h != nil {
+		h.dismissedOutside = true
 	}
-	if st.wasOpen {
-		if !pressedOutside && !st.dismissedOutside && (st.hadFocusChild || st.kbdOpened) {
-			anchor.Focus()
-		}
-		st.wasOpen = false
-		st.hadFocusChild = false
-		st.kbdOpened = false
-		st.dismissedOutside = false
-	}
-	return false
 }
 
-// animatedDisclosureProgress evaluates a smooth 0..1 progress curve on host for
-// collapsible panels and rotating chevrons. Settles strictly to 0 FPS at rest and
-// snaps immediately under ReduceMotion or active theme-wave transitions.
-func (s *desktop) animatedDisclosureProgress(host ui.Element, key string, open, reduceMotion bool) float32 {
-	target := boolToF32(open)
-	if reduceMotion || s.themeWave.active {
-		return host.Jump(key, target)
-	}
-	dur := disclosureCloseDur
-	ease := ui.EaseInOut
-	if open {
-		dur = disclosureOpenDur
-		ease = disclosureOpenEase
-	}
-	return host.AnimateWith(key, target, dur, ease)
-}
-
-// animatedDisclosureBody renders a zero-flash height + opacity + Y-glide disclosure
-// body controlled by a progress value previously evaluated on host.
-// Using host's cached natural height prevents the classic 1-frame open height flash.
-func (s *desktop) animatedDisclosureBody(c *ui.Context, host ui.Element, key string, open bool, prog float32, content func()) {
-	if !open && prog <= 0.001 {
+// TrackPanel binds focus-within tracking and outside-press detection to an open popover panel.
+func (h *popoverFocusHandle) TrackPanel(panel ui.Element) {
+	if h == nil {
 		return
 	}
-	clip := ui.Column(c.Key(key + "-clip")).FillWidth().Shrink(0)
-	var inner ui.Element
-	clip.Children(func() {
-		inner = ui.Column(c.Key(key + "-inner")).FillWidth().Shrink(0)
-		if prog < 0.999 {
-			inner.Opacity(clamp01(prog * 1.45)).Translate(0, -(1-prog)*8)
-		}
-		inner.Children(content)
+	panel.OnPressOutside(func() {
+		h.dismissedOutside = true
 	})
-	measuredH := ui.Local(host, key+"-h", func() *float32 { h := float32(0); return &h })
-	if bh := inner.Bounds().H; bh > 0 {
-		**measuredH = bh
+	ui.Watch(panel.FocusWithin, func(within, _ bool) {
+		if within {
+			h.hadFocusChild = true
+		}
+	})
+}
+
+// syncPopoverFocus watches isOpen on anchor and restores keyboard focus to anchor
+// when the popover closes without an outside press.
+func syncPopoverFocus(anchor ui.Element, isOpen func() bool) *popoverFocusHandle {
+	h := &popoverFocusHandle{
+		JustOpenedByKbd: ui.NewSignal(false),
 	}
-	if prog < 0.999 {
-		clip.ClipY().Height(prog * **measuredH)
+	if isOpen == nil {
+		return h
+	}
+	wasOpen := false
+	ui.Watch(isOpen, func(open, _ bool) {
+		if open {
+			if !wasOpen {
+				h.kbdOpened = anchor.FocusVisible() || anchor.Focused()
+				h.hadFocusChild = false
+				h.dismissedOutside = false
+				h.JustOpenedByKbd.Set(h.kbdOpened)
+			}
+			wasOpen = true
+			return
+		}
+		if wasOpen {
+			if !h.dismissedOutside && (h.hadFocusChild || h.kbdOpened) {
+				anchor.Focus()
+			}
+			wasOpen = false
+			h.hadFocusChild = false
+			h.kbdOpened = false
+			h.dismissedOutside = false
+			h.JustOpenedByKbd.Set(false)
+		}
+	})
+	return h
+}
+
+// modalTriggerFocus coordinates keyboard focus return to a modal's trigger button.
+type modalTriggerFocus struct {
+	armed bool
+}
+
+// Arm marks trigger as the keyboard focus-return target right before opening a modal.
+func (m *modalTriggerFocus) Arm(byKeyboard bool) {
+	if m != nil && byKeyboard {
+		m.armed = true
 	}
 }
 
-// animatedDisclosureOn mounts a zero-gap smooth height/opacity disclosure anchored
-// on an always-mounted parent host element. When closed and settled, it mounts no
-// child element at all so parent flexbox Gap is never inflated.
-func (s *desktop) animatedDisclosureOn(c *ui.Context, host ui.Element, key string, open, reduceMotion bool, content func()) float32 {
-	prog := s.animatedDisclosureProgress(host, key+"-prog", open, reduceMotion)
-	s.animatedDisclosureBody(c, host, key, open, prog, content)
+// syncModalTriggerFocus returns keyboard focus to trigger once a modal closes, unless
+// suppressRestore returns true (e.g. a chosen command opened another surface intentionally).
+func syncModalTriggerFocus(trigger ui.Element, isOpen, suppressRestore func() bool) *modalTriggerFocus {
+	m := &modalTriggerFocus{}
+	if isOpen == nil {
+		return m
+	}
+	wasOpen := false
+	ui.Watch(isOpen, func(open, _ bool) {
+		if open {
+			if !wasOpen && trigger.FocusVisible() {
+				m.armed = true
+			}
+			wasOpen = true
+			return
+		}
+		if wasOpen {
+			suppress := suppressRestore != nil && ui.Untrack(suppressRestore)
+			if m.armed && !suppress {
+				trigger.Focus()
+			}
+			wasOpen = false
+			m.armed = false
+		}
+	})
+	return m
+}
+
+// --- Animated Disclosures (Fine-Grained MyGo 1.0 Reactive) ---
+
+// animatedDisclosureProgress returns a *ui.Animated tracking a smooth 0..1 progress curve
+// for collapsible panels and rotating chevrons. Settles strictly to 0 FPS at rest and
+// snaps immediately under ReduceMotion or active theme-wave transitions.
+func (s *desktop) animatedDisclosureProgress(open, reduceMotion func() bool) *ui.Animated {
+	initVal := float32(0)
+	if open != nil && ui.Untrack(open) {
+		initVal = 1
+	}
+	prog := ui.NewAnimated(initVal, ui.Animation{Duration: disclosureOpenDur, Ease: disclosureOpenEase})
+	if open == nil {
+		return prog
+	}
+	initialized := false
+	ui.Watch(open, func(isOpen, _ bool) {
+		if !initialized {
+			initialized = true
+			return
+		}
+		target := boolToF32(isOpen)
+		rm := s.reduceMotionPeek()
+		if reduceMotion != nil {
+			rm = rm || ui.Untrack(reduceMotion)
+		}
+		if rm || s.themeWaveActivePeek() {
+			prog.Jump(target)
+			return
+		}
+		if isOpen {
+			prog.Animate(target, ui.Animation{Duration: disclosureOpenDur, Ease: disclosureOpenEase})
+		} else {
+			prog.Animate(target, ui.Animation{Duration: disclosureCloseDur, Ease: ui.EaseInOut})
+		}
+	})
 	return prog
 }
 
-// animatedDisclosure renders a self-hosted disclosure (suitable inside zero-gap
-// containers such as settingsFlatGroup).
-func (s *desktop) animatedDisclosure(c *ui.Context, key string, open, reduceMotion bool, content func()) float32 {
-	host := ui.Column(c.Key(key + "-host")).FillWidth().Shrink(0)
-	prog := s.animatedDisclosureProgress(host, key+"-prog", open, reduceMotion)
-	if open || prog > 0.001 {
-		host.Children(func() {
-			s.animatedDisclosureBody(c, host, key, open, prog, content)
+// animatedDisclosureBody renders a zero-flash height + opacity + Y-glide disclosure body
+// controlled by prog. When closed and settled, ui.Show mounts no child elements so parent
+// flexbox Gap is never inflated.
+func (s *desktop) animatedDisclosureBody(key string, open func() bool, prog *ui.Animated, content func()) {
+	measuredH := ui.NewSignal[float32](0)
+	ui.Show(func() bool {
+		if open != nil && open() {
+			return true
+		}
+		return prog != nil && prog.Get() > 0.001
+	}, func() {
+		clip := ui.Column().Key(key+"-clip").Style(
+			style.Width(style.Fill),
+			style.NoShrink(true),
+			style.Dynamic(func() style.Attr {
+				if prog == nil {
+					return style.Attr{}
+				}
+				p := prog.Get()
+				if p >= 0.999 {
+					return style.Attr{}
+				}
+				h := measuredH.Get()
+				if h <= 0 {
+					return style.Of(style.Overflow(style.ClipY), style.Height(0))
+				}
+				return style.Of(style.Overflow(style.ClipY), style.Height(p*h))
+			}),
+		)
+		clip.Children(func() {
+			inner := ui.Column().Key(key+"-inner").Style(
+				style.Width(style.Fill),
+				style.NoShrink(true),
+				ui.LiveOpacity(func() float32 {
+					if prog == nil {
+						return 1
+					}
+					p := prog.Get()
+					if p >= 0.999 {
+						return 1
+					}
+					return clamp01(p * 1.45)
+				}),
+				ui.LivePose(func() style.Transform {
+					if prog == nil {
+						return style.Transform{}
+					}
+					p := prog.Get()
+					if p >= 0.999 {
+						return style.Transform{}
+					}
+					return style.Transform{Y: -(1 - p) * 8}
+				}),
+			)
+			innerSize := inner.Size()
+			ui.Watch(innerSize.Get, func(sz, _ ui.Size) {
+				if sz.Height > 0 {
+					measuredH.Set(sz.Height)
+				}
+			})
+			inner.Children(content)
 		})
-	}
+	})
+}
+
+// animatedDisclosure renders a zero-gap reactive height/opacity disclosure and returns
+// its progress *ui.Animated (e.g. for rotating a chevron in lockstep).
+func (s *desktop) animatedDisclosure(key string, open, reduceMotion func() bool, content func()) *ui.Animated {
+	prog := s.animatedDisclosureProgress(open, reduceMotion)
+	s.animatedDisclosureBody(key, open, prog, content)
 	return prog
 }
 
-// localRevealAnim evaluates a deterministic directional slide+fade transition stored
-// locally on host via ui.Local. First render initializes cleanly to settled state
-// (0 extra frames); switching activeKey triggers a smooth ease-out glide.
-func (s *desktop) localRevealAnim(c *ui.Context, host ui.Element, key, activeKey string, order int, dur time.Duration, reduceMotion bool) (float32, float32) {
-	anim := ui.Local(host, key, func() *settingsRevealAnim {
-		return &settingsRevealAnim{
-			key:       activeKey,
-			lastOrder: order,
-		}
-	})
-	prog, dir, _ := (*anim).eval(c, activeKey, order, dur, reduceMotion, s.themeWave.active)
-	return prog, dir
-}
+// --- Single-Pane List <-> Detail Navigation Continuity ---
 
 // paneNavSnapshot describes the per-frame continuity state of a single-pane
 // list <-> detail navigation transition (spec §2a, §3, §4, §5).
@@ -1228,7 +2312,6 @@ type paneNavState struct {
 	viewKey            string
 	depth              int
 	dir                float32
-	startedAt          time.Time
 	dur                time.Duration
 	active             bool
 	reduceMotionRun    bool
@@ -1242,499 +2325,321 @@ type paneNavState struct {
 	wantRestoreTrigger bool
 }
 
-// sharedNavElementTransition builds a GPU transform-only Magic-Move transition
-// (Match + Fly + ScaleContent) for shared icons/containers navigating between a
-// list row and its detail header. Disabled under ReduceMotion or instant frames.
-func sharedNavElementTransition(matchKey any, reduceMotion, instant, byKeyboard bool) ui.ElementTransition {
-	if matchKey == nil || reduceMotion || instant {
-		return ui.ElementTransition{Duration: -1}
+// paneNavController manages reactive list <-> detail navigation continuity,
+// keyboard focus handoff, and static resize exemption for a persistent pane host.
+type paneNavController struct {
+	Snapshot *ui.Memo[paneNavSnapshot]
+	st       *paneNavState
+}
+
+func (c *paneNavController) Snap() paneNavSnapshot {
+	if c == nil || c.Snapshot == nil {
+		return paneNavSnapshot{Progress: 1, BackAlpha: 1, BodyAlpha: 1, ListAlpha: 1, StageAlpha: 1}
 	}
-	dur := paneNavDur
-	if byKeyboard {
-		dur = paneNavKeyDur
+	return c.Snapshot.Get()
+}
+
+func (c *paneNavController) SnapPeek() paneNavSnapshot {
+	if c == nil || c.Snapshot == nil {
+		return paneNavSnapshot{Progress: 1, BackAlpha: 1, BodyAlpha: 1, ListAlpha: 1, StageAlpha: 1}
 	}
-	return ui.ElementTransition{
-		Match:        matchKey,
-		Fly:          true,
-		ScaleContent: true,
-		Duration:     dur,
-		Ease:         motion.SoftEase,
+	return c.Snapshot.Peek()
+}
+
+// MarkDrill records the list row that initiated a forward drill-in navigation.
+func (c *paneNavController) MarkDrill(rowKey string, byKeyboard bool) {
+	if c == nil || c.st == nil {
+		return
+	}
+	c.st.lastTriggerKey = rowKey
+	c.st.pendingKbd = byKeyboard
+	c.st.wantFocusBack = byKeyboard
+	c.st.wantRestoreTrigger = false
+}
+
+// MarkBack records a back navigation from detail -> list.
+func (c *paneNavController) MarkBack(byKeyboard bool) {
+	if c == nil || c.st == nil {
+		return
+	}
+	c.st.pendingKbd = byKeyboard
+	c.st.wantFocusBack = false
+	if byKeyboard && c.st.lastTriggerKey != "" {
+		c.st.wantRestoreTrigger = true
 	}
 }
 
-// applySharedNavText attaches shared-element Match+Fly together with single-element
-// glyph Morph (ContentTransition{Morph: true}) so titles changing size between a list
-// row and detail header scale directly without node duplication or cross-fade.
-func applySharedNavText(el ui.Element, matchKey any, reduceMotion, instant, byKeyboard bool) ui.Element {
-	if matchKey == nil || reduceMotion || instant {
-		return el
+// KeyboardFlight reports whether the active or pending navigation was keyboard-triggered.
+func (c *paneNavController) KeyboardFlight() bool {
+	if c == nil || c.st == nil {
+		return false
 	}
-	dur := paneNavDur
-	if byKeyboard {
-		dur = paneNavKeyDur
+	return c.st.kbdRun || c.st.pendingKbd
+}
+
+// ConsumeFocusBack focuses backBtn once when a detail page is opened by keyboard.
+func (c *paneNavController) ConsumeFocusBack(backBtn ui.Element) {
+	if c == nil || c.st == nil {
+		return
 	}
-	el.Transition(ui.ElementTransition{
-		Match:    matchKey,
-		Fly:      true,
-		Duration: dur,
-		Ease:     motion.SoftEase,
-	}).ContentTransition(ui.ContentTransition{
-		Morph:     true,
-		Animation: &ui.Animation{Duration: dur, Ease: motion.SoftEase},
-	})
-	return el
-}
-
-// markPaneNavDrill records the list row that initiated a forward drill-in navigation.
-// Keyboard-triggered drill-ins use the shorter keyboard duration and move focus onto
-// the detail back button.
-func markPaneNavDrill(host ui.Element, key, rowKey string, byKeyboard bool) {
-	st := ui.Local(host, "pn:"+key, func() paneNavState { return paneNavState{} })
-	st.lastTriggerKey = rowKey
-	st.pendingKbd = byKeyboard
-	st.wantFocusBack = byKeyboard
-	st.wantRestoreTrigger = false
-}
-
-// markPaneNavBack records a back navigation from detail -> list. Keyboard-triggered
-// backs use the shorter duration and restore focus to the triggering list row.
-func markPaneNavBack(host ui.Element, key string, byKeyboard bool) {
-	st := ui.Local(host, "pn:"+key, func() paneNavState { return paneNavState{} })
-	st.pendingKbd = byKeyboard
-	st.wantFocusBack = false
-	if byKeyboard && st.lastTriggerKey != "" {
-		st.wantRestoreTrigger = true
-	}
-}
-
-// paneNavKeyboardFlight reports whether the active or pending navigation on host was
-// keyboard-triggered so shared-element transitions match the shorter 200ms curve.
-func paneNavKeyboardFlight(host ui.Element, key string) bool {
-	st := ui.Local(host, "pn:"+key, func() paneNavState { return paneNavState{} })
-	return st.kbdRun || st.pendingKbd
-}
-
-// consumePaneNavFocusBack focuses backBtn once when a detail page is opened by keyboard.
-func consumePaneNavFocusBack(host ui.Element, key string, backBtn ui.Element) {
-	st := ui.Local(host, "pn:"+key, func() paneNavState { return paneNavState{} })
-	if st.wantFocusBack {
-		st.wantFocusBack = false
+	if c.st.wantFocusBack {
+		c.st.wantFocusBack = false
 		backBtn.Focus()
 	}
 }
 
-// consumePaneNavRestoreRow restores keyboard focus to the originating list row when
-// returning from detail via keyboard.
-func consumePaneNavRestoreRow(host ui.Element, key, rowKey string, rowEl ui.Element) {
-	st := ui.Local(host, "pn:"+key, func() paneNavState { return paneNavState{} })
-	if st.wantRestoreTrigger && st.lastTriggerKey == rowKey {
-		st.wantRestoreTrigger = false
+// ConsumeRestoreRow restores keyboard focus to the originating list row when returning via keyboard.
+func (c *paneNavController) ConsumeRestoreRow(rowKey string, rowEl ui.Element) {
+	if c == nil || c.st == nil {
+		return
+	}
+	if c.st.wantRestoreTrigger && c.st.lastTriggerKey == rowKey {
+		c.st.wantRestoreTrigger = false
 		rowEl.Focus()
 	}
 }
 
-// clearPaneNavPendingRestore drops any unsatisfied restore request after the list view
-// renders so a deleted or filtered-out row cannot steal focus later.
-func clearPaneNavPendingRestore(host ui.Element, key string) {
-	st := ui.Local(host, "pn:"+key, func() paneNavState { return paneNavState{} })
-	st.wantRestoreTrigger = false
+// ClearPendingRestore drops any unsatisfied restore request after the list view mounts.
+func (c *paneNavController) ClearPendingRestore() {
+	if c == nil || c.st == nil {
+		return
+	}
+	c.st.wantRestoreTrigger = false
 }
 
-// evalPaneNavTransition drives deterministic single-pane list <-> detail navigation
-// along motion.SoftEase (280ms pointer, 200ms keyboard), gating destination-only detail
-// body fade-in until >=45% displacement, keeping returning list rows stationary for
-// unbroken hit targets, snapping immediately on pane/window resize (static exemption),
-// and falling back to a 150ms pure opacity fade under ReduceMotion.
+// evalPaneNavTransition creates a reactive paneNavController driving deterministic
+// single-pane list <-> detail navigation along motion.SoftEase (280ms pointer, 200ms
+// keyboard), gating destination-only detail body fade-in until >=45% displacement,
+// keeping returning list rows stationary, snapping on resize, and falling back to a
+// 150ms pure opacity fade under ReduceMotion.
 func (s *desktop) evalPaneNavTransition(
-	c *ui.Context,
 	host ui.Element,
-	key, viewKey string,
-	depth int,
-	reduceMotion bool,
-) paneNavSnapshot {
-	st := ui.Local(host, "pn:"+key, func() paneNavState { return paneNavState{} })
-	emit := func(snap paneNavSnapshot) paneNavSnapshot {
-		if testPaneNavObserver != nil {
-			testPaneNavObserver(key, snap)
+	key string,
+	viewKey func() string,
+	depth func() int,
+	reduceMotion func() bool,
+) *paneNavController {
+	c := ui.Current()
+	st := &paneNavState{}
+	rawAnim := ui.NewAnimated(1, ui.Animation{Duration: paneNavDur, Ease: ui.Linear})
+	rev := ui.NewSignal[uint64](0)
+	hostSize := host.Size()
+
+	type paneWatchKey struct {
+		viewKey string
+		depth   int
+		size    ui.Size
+		rm      bool
+		wave    bool
+	}
+
+	ui.Watch(func() paneWatchKey {
+		vk := ""
+		if viewKey != nil {
+			vk = viewKey()
 		}
-		return snap
-	}
-
-	hb := host.LayoutBounds()
-	hostResized := st.hasHostSize && hb.W > 1 && hb.H > 1 &&
-		(absF32(hb.W-st.lastHostW) > 1.0 || absF32(hb.H-st.lastHostH) > 1.0)
-	if hb.W > 1 && hb.H > 1 {
-		st.lastHostW, st.lastHostH, st.hasHostSize = hb.W, hb.H, true
-	}
-
-	settled := func() paneNavSnapshot {
-		return emit(paneNavSnapshot{
-			ViewKey:      viewKey,
-			Depth:        depth,
-			Direction:    0,
-			Progress:     1,
-			BackOffsetX:  0,
-			BackAlpha:    1,
-			BodyOffsetX:  0,
-			BodyAlpha:    1,
-			ListAlpha:    1,
-			StageAlpha:   1,
-			Duration:     0,
-			InFlight:     false,
-			KeyboardRun:  false,
-			ReduceMotion: reduceMotion,
-		})
-	}
-
-	if !st.initialized {
-		st.initialized = true
-		st.viewKey = viewKey
-		st.depth = depth
-		st.active = false
-		st.pendingKbd = false
-		st.kbdRun = false
-		return settled()
-	}
-
-	viewChanged := viewKey != st.viewKey
-	if viewChanged {
-		switch {
-		case depth > st.depth:
-			st.dir = 1
-		case depth < st.depth:
-			st.dir = -1
-		default:
-			st.dir = 1
+		dp := 0
+		if depth != nil {
+			dp = depth()
 		}
-		st.viewKey = viewKey
-		st.depth = depth
-		st.kbdRun = st.pendingKbd
-		st.pendingKbd = false
+		rm := s.reduceMotionIn(c)
+		if reduceMotion != nil && reduceMotion() {
+			rm = true
+		}
+		return paneWatchKey{
+			viewKey: vk,
+			depth:   dp,
+			size:    hostSize.Get(),
+			rm:      rm,
+			wave:    s.themeWaveActive(),
+		}
+	}, func(cur, _ paneWatchKey) {
+		hb := host.LayoutBounds()
+		hostResized := st.hasHostSize && hb.W > 1 && hb.H > 1 &&
+			(absF32(hb.W-st.lastHostW) > 1.0 || absF32(hb.H-st.lastHostH) > 1.0)
+		if hb.W > 1 && hb.H > 1 {
+			st.lastHostW, st.lastHostH, st.hasHostSize = hb.W, hb.H, true
+		}
 
-		if s.themeWave.active {
+		if !st.initialized {
+			st.initialized = true
+			st.viewKey = cur.viewKey
+			st.depth = cur.depth
 			st.active = false
-			return settled()
+			st.pendingKbd = false
+			st.kbdRun = false
+			st.reduceMotionRun = cur.rm
+			rawAnim.Jump(1)
+			rev.Set(rev.Peek() + 1)
+			return
 		}
-		st.startedAt = c.Now()
-		st.active = true
-		if reduceMotion {
-			st.reduceMotionRun = true
-			st.dur = reduceMotionFadeDur
-		} else {
-			st.reduceMotionRun = false
-			st.dur = paneNavDur
-			if st.kbdRun {
+
+		if cur.viewKey != st.viewKey {
+			switch {
+			case cur.depth > st.depth:
+				st.dir = 1
+			case cur.depth < st.depth:
+				st.dir = -1
+			default:
+				st.dir = 1
+			}
+			st.viewKey = cur.viewKey
+			st.depth = cur.depth
+			st.kbdRun = st.pendingKbd
+			st.pendingKbd = false
+
+			if cur.wave {
+				st.active = false
+				rawAnim.Jump(1)
+				rev.Set(rev.Peek() + 1)
+				return
+			}
+			st.active = true
+			st.reduceMotionRun = cur.rm
+			if cur.rm {
+				st.dur = reduceMotionFadeDur
+			} else if st.kbdRun {
 				st.dur = paneNavKeyDur
+			} else {
+				st.dur = paneNavDur
+			}
+			rawAnim.Jump(0)
+			rawAnim.Animate(1, ui.Animation{Duration: st.dur, Ease: ui.Linear, NonMotion: cur.rm})
+			rev.Set(rev.Peek() + 1)
+			return
+		}
+
+		if (hostResized || cur.wave) && st.active {
+			// Static exemption: resizing the window or dragging the pane splitter snaps immediately.
+			st.active = false
+			st.kbdRun = false
+			rawAnim.Jump(1)
+			rev.Set(rev.Peek() + 1)
+		}
+	})
+
+	snapMemo := ui.NewMemo(func() paneNavSnapshot {
+		raw := clamp01(rawAnim.Get())
+		settled := rawAnim.Settled()
+		_ = rev.Get()
+
+		if !st.active || settled || raw >= 0.999 {
+			st.active = false
+			st.kbdRun = false
+			return paneNavSnapshot{
+				ViewKey:      st.viewKey,
+				Depth:        st.depth,
+				Direction:    0,
+				Progress:     1,
+				BackOffsetX:  0,
+				BackAlpha:    1,
+				BodyOffsetX:  0,
+				BodyAlpha:    1,
+				ListAlpha:    1,
+				StageAlpha:   1,
+				Duration:     0,
+				InFlight:     false,
+				KeyboardRun:  false,
+				ReduceMotion: st.reduceMotionRun,
 			}
 		}
-	} else if hostResized && st.active {
-		// Static exemption: resizing the window or dragging the pane splitter snaps immediately.
-		st.active = false
-		st.kbdRun = false
-		return settled()
-	} else if s.themeWave.active && st.active {
-		st.active = false
-		st.kbdRun = false
-		return settled()
-	}
 
-	if !st.active {
-		return settled()
-	}
+		if st.reduceMotionRun {
+			k := ui.EaseOut(raw)
+			return paneNavSnapshot{
+				ViewKey:      st.viewKey,
+				Depth:        st.depth,
+				Direction:    st.dir,
+				Progress:     k,
+				BackOffsetX:  0,
+				BackAlpha:    1,
+				BodyOffsetX:  0,
+				BodyAlpha:    1,
+				ListAlpha:    1,
+				StageAlpha:   k,
+				Duration:     st.dur,
+				InFlight:     true,
+				KeyboardRun:  st.kbdRun,
+				ReduceMotion: true,
+			}
+		}
 
-	elapsed := c.Now().Sub(st.startedAt)
-	if elapsed < 0 {
-		elapsed = 0
-	}
-	if st.dur <= 0 || elapsed >= st.dur {
-		st.active = false
-		st.kbdRun = false
-		return settled()
-	}
+		k := motion.SoftEase(raw)
+		if st.dir >= 0 {
+			return paneNavSnapshot{
+				ViewKey:      st.viewKey,
+				Depth:        st.depth,
+				Direction:    1,
+				Progress:     k,
+				BackOffsetX:  -(1 - k) * 10,
+				BackAlpha:    clamp01(k * 1.65),
+				BodyOffsetX:  (1 - k) * 10,
+				BodyAlpha:    clamp01((k - 0.45) / 0.55),
+				ListAlpha:    1,
+				StageAlpha:   1,
+				Duration:     st.dur,
+				InFlight:     true,
+				KeyboardRun:  st.kbdRun,
+				ReduceMotion: false,
+			}
+		}
 
-	raw := clamp01(float32(elapsed) / float32(st.dur))
-	c.AnimationFrame()
-
-	if st.reduceMotionRun || reduceMotion {
-		k := ui.EaseOut(raw)
-		return emit(paneNavSnapshot{
-			ViewKey:      viewKey,
-			Depth:        depth,
-			Direction:    st.dir,
+		return paneNavSnapshot{
+			ViewKey:      st.viewKey,
+			Depth:        st.depth,
+			Direction:    -1,
 			Progress:     k,
 			BackOffsetX:  0,
 			BackAlpha:    1,
 			BodyOffsetX:  0,
 			BodyAlpha:    1,
-			ListAlpha:    1,
-			StageAlpha:   k,
-			Duration:     st.dur,
-			InFlight:     true,
-			KeyboardRun:  st.kbdRun,
-			ReduceMotion: true,
-		})
-	}
-
-	k := motion.SoftEase(raw)
-	if st.dir >= 0 {
-		return emit(paneNavSnapshot{
-			ViewKey:      viewKey,
-			Depth:        depth,
-			Direction:    1,
-			Progress:     k,
-			BackOffsetX:  -(1 - k) * 10,
-			BackAlpha:    clamp01(k * 1.65),
-			BodyOffsetX:  (1 - k) * 10,
-			BodyAlpha:    clamp01((k - 0.45) / 0.55),
-			ListAlpha:    1,
+			ListAlpha:    0.22 + 0.78*k,
 			StageAlpha:   1,
 			Duration:     st.dur,
 			InFlight:     true,
 			KeyboardRun:  st.kbdRun,
 			ReduceMotion: false,
-		})
-	}
-
-	return emit(paneNavSnapshot{
-		ViewKey:      viewKey,
-		Depth:        depth,
-		Direction:    -1,
-		Progress:     k,
-		BackOffsetX:  0,
-		BackAlpha:    1,
-		BodyOffsetX:  0,
-		BodyAlpha:    1,
-		ListAlpha:    0.22 + 0.78*k,
-		StageAlpha:   1,
-		Duration:     st.dur,
-		InFlight:     true,
-		KeyboardRun:  st.kbdRun,
-		ReduceMotion: false,
+		}
 	})
+
+	ui.Effect(func() {
+		sn := snapMemo.Get()
+		if testPaneNavObserver != nil {
+			testPaneNavObserver(key, sn)
+		}
+	})
+
+	return &paneNavController{
+		Snapshot: snapMemo,
+		st:       st,
+	}
 }
+
+// --- Search / Filter & HUD Continuity ---
 
 // searchFilterSnapshot exposes search/filter list transition parameters to unit tests.
 type searchFilterSnapshot struct {
-	Query         string
-	ResultCount   int
-	RowTransition ui.ElementTransition
-	ModalOpenDur  time.Duration
-	ReduceMotion  bool
+	Query              string
+	ResultCount        int
+	RowTransition      style.Attr
+	RowPosition        bool
+	RowDuration        time.Duration
+	RowExitDuration    time.Duration
+	RowHasDisplacement bool
+	ModalOpenDur       time.Duration
+	ReduceMotion       bool
 }
 
 func emitSearchFilterSnapshot(key string, snap searchFilterSnapshot) {
-	if testSearchFilterObserver != nil {
-		testSearchFilterObserver(key, snap)
-	}
-}
-
-// searchModalScrimTransition animates the scrim behind search overlays (command palette,
-// Spotlight project picker), preserving a 150ms pure opacity fade under ReduceMotion.
-func searchModalScrimTransition(p palette, reduceMotion, instant bool) ui.ElementTransition {
-	if instant || p.Transition.Duration < 0 {
-		return ui.ElementTransition{Duration: -1}
-	}
-	if reduceMotion {
-		return reduceMotionFadeTransition()
-	}
-	return ui.ElementTransition{
-		Duration:     160 * time.Millisecond,
-		Ease:         ui.EaseOut,
-		ExitDuration: 120 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
-		Enter:        &ui.Motion{Opacity: 0},
-		Exit:         &ui.Motion{Opacity: 0},
-	}
-}
-
-// searchModalSurfaceTransition animates the command palette / project picker card into
-// the top-center search slot along motion.SoftEase (shorter on keyboard triggers). Under
-// ReduceMotion, displacement and scale are removed in favor of a 150ms pure opacity fade.
-func searchModalSurfaceTransition(p palette, reduceMotion, instant, byKeyboard bool) ui.ElementTransition {
-	if instant || p.Transition.Duration < 0 {
-		return ui.ElementTransition{Duration: -1}
-	}
-	if reduceMotion {
-		return reduceMotionFadeTransition()
-	}
-	dur := searchModalOpenDur
-	if byKeyboard {
-		dur = searchModalKeyOpenDur
-	}
-	return ui.ElementTransition{
-		Duration:     dur,
-		Ease:         motion.SoftEase,
-		ExitDuration: searchModalCloseDur,
-		ExitEase:     ui.EaseInOut,
-		Position:     true,
-		Enter:        &ui.Motion{Opacity: 0, Y: -10, Scale: 0.975},
-		Exit:         &ui.Motion{Opacity: 0, Y: -6, Scale: 0.985},
-	}
-}
-
-// searchResultRowTransition moves matched rows smoothly from their previous coordinates into
-// filtered result slots (180ms EaseInOut, GPU transform Position) while fading out non-matching
-// rows within the first ~35% (65ms). Under ReduceMotion, only a 150ms pure opacity fade runs.
-func searchResultRowTransition(p palette, reduceMotion, instant bool) ui.ElementTransition {
-	if instant || p.Transition.Duration < 0 {
-		return ui.ElementTransition{Duration: -1}
-	}
-	if reduceMotion {
-		return ui.ElementTransition{
-			Duration:     reduceMotionFadeDur,
-			Ease:         ui.EaseOut,
-			ExitDuration: reduceMotionFadeDur,
-			ExitEase:     ui.EaseOut,
-			Colors:       true,
-			Enter:        &ui.Motion{Opacity: 0},
-			Exit:         &ui.Motion{Opacity: 0},
-		}
-	}
-	return ui.ElementTransition{
-		Duration:     searchRowSlideDur,
-		Ease:         ui.EaseInOut,
-		ExitDuration: searchRowExitDur,
-		ExitEase:     ui.EaseOut,
-		Position:     true,
-		Colors:       true,
-		Enter:        &ui.Motion{Opacity: 0, Y: -4},
-		Exit:         &ui.Motion{Opacity: 0, Scale: 0.98},
-	}
-}
-
-// searchGroupHeaderTransition keeps section headings aligned with filtering rows via Position
-// glide and fast exit fade, falling back to a 150ms opacity fade under ReduceMotion.
-func searchGroupHeaderTransition(p palette, reduceMotion, instant bool) ui.ElementTransition {
-	if instant || p.Transition.Duration < 0 {
-		return ui.ElementTransition{Duration: -1}
-	}
-	if reduceMotion {
-		return ui.ElementTransition{
-			Duration:     reduceMotionFadeDur,
-			Ease:         ui.EaseOut,
-			ExitDuration: reduceMotionFadeDur,
-			ExitEase:     ui.EaseOut,
-			Colors:       true,
-			Enter:        &ui.Motion{Opacity: 0},
-			Exit:         &ui.Motion{Opacity: 0},
-		}
-	}
-	return ui.ElementTransition{
-		Duration:     searchRowSlideDur,
-		Ease:         ui.EaseInOut,
-		ExitDuration: searchRowExitDur,
-		ExitEase:     ui.EaseOut,
-		Position:     true,
-		Colors:       true,
-		Enter:        &ui.Motion{Opacity: 0, Y: -3},
-		Exit:         &ui.Motion{Opacity: 0},
-	}
-}
-
-// searchControlSwapTransition slides in/out inline clear/cancel buttons and hotkey hints at the
-// trailing edge of a search input, or fades smoothly over 150ms under ReduceMotion.
-func searchControlSwapTransition(p palette, reduceMotion, instant bool) ui.ElementTransition {
-	if instant || p.Transition.Duration < 0 {
-		return ui.ElementTransition{Duration: -1}
-	}
-	if reduceMotion {
-		return reduceMotionFadeTransition()
-	}
-	return ui.ElementTransition{
-		Duration:     searchControlSwapDur,
-		Ease:         motion.SoftEase,
-		ExitDuration: 100 * time.Millisecond,
-		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, X: 6, Scale: 0.92},
-		Exit:         &ui.Motion{Opacity: 0, X: 4, Scale: 0.92},
-	}
-}
-
-// searchEmptyStateTransition fades empty search results smoothly in/out when filtering empties
-// or repopulates a list.
-func searchEmptyStateTransition(p palette, reduceMotion, instant bool) ui.ElementTransition {
-	if instant || p.Transition.Duration < 0 {
-		return ui.ElementTransition{Duration: -1}
-	}
-	if reduceMotion {
-		return reduceMotionFadeTransition()
-	}
-	return ui.ElementTransition{
-		Duration:     180 * time.Millisecond,
-		Ease:         motion.SoftEase,
-		ExitDuration: 90 * time.Millisecond,
-		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, Y: 4},
-		Exit:         &ui.Motion{Opacity: 0},
-	}
-}
-
-// searchBarRevealTransition smoothly reveals a search panel or inline search header.
-func searchBarRevealTransition(p palette, reduceMotion, instant bool) ui.ElementTransition {
-	if instant || p.Transition.Duration < 0 {
-		return ui.ElementTransition{Duration: -1}
-	}
-	if reduceMotion {
-		return reduceMotionFadeTransition()
-	}
-	return ui.ElementTransition{
-		Duration:     200 * time.Millisecond,
-		Ease:         motion.SoftEase,
-		ExitDuration: 140 * time.Millisecond,
-		ExitEase:     ui.EaseInOut,
-		Enter:        &ui.Motion{Opacity: 0, Y: -6},
-		Exit:         &ui.Motion{Opacity: 0, Y: -4},
-	}
-}
-
-// paintSearchHighlight paints a single sliding selection/hover highlight capsule inside
-// search result lists (command palette, project picker) matching the resting row visuals 1:1.
-func paintSearchHighlight(pt *ui.Painter, pr ui.Rect, radius float32, hoverBg, selBg, selBorder ui.Color, selectedMix, alpha float32) {
-	if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+	if testSearchFilterObserver == nil {
 		return
 	}
-	rad := min(radius, min(pr.W, pr.H)*0.5)
-	sm := clamp01(selectedMix)
-	bg := hoverBg.Mix(selBg, sm)
-	pt.Fill(pr, scaleColorAlpha(bg, alpha), rad)
-	if selBorder.A > 0 && sm > 0.01 {
-		pt.Stroke(pr, scaleColorAlpha(selBorder, alpha*sm), rad, 1)
-	}
-}
-
-type modalTriggerFocusState struct {
-	wasOpen bool
-	armed   bool
-}
-
-// armModalTriggerFocus marks trigger as the keyboard focus-return target right before
-// opening a modal (only armed when activated via keyboard / FocusVisible).
-func armModalTriggerFocus(trigger ui.Element, key string, byKeyboard bool) {
-	if !byKeyboard {
-		return
-	}
-	st := ui.Local(trigger, "mtf:"+key, func() modalTriggerFocusState { return modalTriggerFocusState{} })
-	st.armed = true
-}
-
-// syncModalTriggerFocus returns keyboard focus to trigger once a modal closes, unless
-// suppressRestore is true (e.g. a chosen command opened another surface intentionally).
-func syncModalTriggerFocus(trigger ui.Element, key string, isOpen, suppressRestore bool) {
-	st := ui.Local(trigger, "mtf:"+key, func() modalTriggerFocusState { return modalTriggerFocusState{} })
-	if isOpen {
-		if !st.wasOpen && trigger.FocusVisible() {
-			st.armed = true
-		}
-		st.wasOpen = true
-		return
-	}
-	if st.wasOpen {
-		if st.armed && !suppressRestore {
-			trigger.Focus()
-		}
-		st.wasOpen = false
-		st.armed = false
-	}
+	m := lookupTransitionMeta(snap.RowTransition, snap.ReduceMotion)
+	snap.RowPosition = m.Position
+	snap.RowDuration = m.Duration
+	snap.RowExitDuration = m.ExitDuration
+	snap.RowHasDisplacement = m.HasDisplacement
+	testSearchFilterObserver(key, snap)
 }
 
 // hudContinuitySnapshot reports live interpolation state for HUD gauges,
@@ -1763,13 +2668,13 @@ func applyNumericContentTransition(el ui.Element, reduceMotion, instant bool) ui
 	}
 	if reduceMotion {
 		el.ContentTransition(ui.ContentTransition{
-			Animation: &ui.Animation{Duration: reduceMotionFadeDur, Ease: ui.EaseOut, NonMotion: true},
+			Animation: ui.Animation{Duration: reduceMotionFadeDur, Ease: ui.EaseOut, NonMotion: true},
 		})
 		return el
 	}
 	el.ContentTransition(ui.ContentTransition{
 		Numeric:   true,
-		Animation: &ui.Animation{Duration: hudNumberAnimDur, Ease: motion.SoftEase},
+		Animation: ui.Animation{Duration: hudNumberAnimDur, Ease: motion.SoftEase},
 	})
 	return el
 }
@@ -1785,62 +2690,50 @@ func applySummaryTextTransition(el ui.Element, reduceMotion, instant bool) ui.El
 		dur = reduceMotionFadeDur
 	}
 	el.ContentTransition(ui.ContentTransition{
-		Animation: &ui.Animation{Duration: dur, Ease: ui.EaseOut, NonMotion: true},
+		Animation: ui.Animation{Duration: dur, Ease: ui.EaseOut, NonMotion: true},
 	})
 	return el
 }
 
-type summaryLaunchState struct {
-	startedAt time.Time
-	fromRect  ui.Rect
-	active    bool
-}
-
 // applySummaryOriginGlide smoothly glides a summary glyph (such as a ring gauge) from its
-// anchor capsule rect into its resting position inside an opening popover along motion.SoftEase.
-// Zero reflow (GPU Transform only), disabled under ReduceMotion or instant frames, and settles at 0 FPS.
-func applySummaryOriginGlide(c *ui.Context, host, target ui.Element, key string, fromRect ui.Rect, reduceMotion, instant bool) float32 {
+// anchor capsule rect into its resting position inside an opening popover along motion.SoftEase
+// using paint-only ui.LivePose. Disabled under ReduceMotion or instant frames, settles at 0 FPS.
+func applySummaryOriginGlide(target ui.Element, fromRect ui.Rect, reduceMotion, instant bool) *ui.Animated {
 	if reduceMotion || instant || fromRect.W <= 0.5 || fromRect.H <= 0.5 {
-		return 1
+		return ui.NewAnimated(1, ui.Animation{Duration: menuPanelOpenDur, Ease: motion.SoftEase})
 	}
-	st := ui.Local(host, "sog:"+key, func() summaryLaunchState {
-		return summaryLaunchState{
-			startedAt: c.Now(),
-			fromRect:  fromRect,
-			active:    true,
-		}
+	prog := ui.Keyframes([]ui.Keyframe{
+		{At: 0, Value: 0},
+		{At: menuPanelOpenDur, Value: 1, Ease: motion.SoftEase},
 	})
-	if !st.active {
-		return 1
-	}
-	elapsed := c.Now().Sub(st.startedAt)
-	if elapsed < 0 {
-		elapsed = 0
-	}
-	if elapsed >= menuPanelOpenDur {
-		st.active = false
-		return 1
-	}
-	raw := clamp01(float32(elapsed) / float32(menuPanelOpenDur))
-	k := motion.SoftEase(raw)
-	c.AnimationFrame()
-
-	tb := target.Bounds()
-	if tb.W > 0.5 && tb.H > 0.5 {
-		fromCX := st.fromRect.X + st.fromRect.W*0.5
-		fromCY := st.fromRect.Y + st.fromRect.H*0.5
+	targetSize := target.Size()
+	target.Style(ui.LivePose(func() style.Transform {
+		k := prog.Get()
+		_ = targetSize.Get()
+		if k >= 0.999 {
+			return style.Transform{}
+		}
+		tb := target.LayoutBounds()
+		if tb.W <= 0.5 || tb.H <= 0.5 {
+			return style.Transform{}
+		}
+		fromCX := fromRect.X + fromRect.W*0.5
+		fromCY := fromRect.Y + fromRect.H*0.5
 		toCX := tb.X + tb.W*0.5
 		toCY := tb.Y + tb.H*0.5
 		dx := (fromCX - toCX) * (1 - k)
 		dy := (fromCY - toCY) * (1 - k)
-		srcScale := clampF32(st.fromRect.W/tb.W, 0.5, 1.5)
+		srcScale := clampF32(fromRect.W/tb.W, 0.5, 1.5)
 		sc := srcScale + (1-srcScale)*k
-		if absF32(dx) > 0.25 || absF32(dy) > 0.25 || absF32(sc-1) > 0.005 {
-			target.Scale(sc, sc).Translate(dx, dy)
+		if absF32(dx) <= 0.25 && absF32(dy) <= 0.25 && absF32(sc-1) <= 0.005 {
+			return style.Transform{}
 		}
-	}
-	return k
+		return style.Transform{X: dx, Y: dy, Scale: sc}
+	}))
+	return prog
 }
+
+// --- Card Expand Continuity ---
 
 // cardExpandSnapshot exposes per-frame card-expansion continuity telemetry (subagent
 // chat row -> right Hero card, and workspace right island expand <-> restore) for tests.
@@ -1867,16 +2760,17 @@ func emitCardExpandSnapshot(key string, snap cardExpandSnapshot) {
 }
 
 type subagentCardOrigin struct {
-	itemID      string
-	rowRect     ui.Rect
-	avatarRect  ui.Rect
-	titleRect   ui.Rect
-	byKeyboard  bool
-	seq         uint64
+	itemID     string
+	rowRect    ui.Rect
+	avatarRect ui.Rect
+	titleRect  ui.Rect
+	byKeyboard bool
+	seq        uint64
 }
 
 type subagentCardExpandStore struct {
 	origin            subagentCardOrigin
+	originSeq         *ui.Signal[uint64]
 	wasPanelOpen      bool
 	openedByKeyboard  bool
 	lastTriggerItemID string
@@ -1894,7 +2788,9 @@ func (s *desktop) subagentExpandStore() *subagentCardExpandStore {
 	defer subagentExpandMu.Unlock()
 	st := subagentExpandStores[s]
 	if st == nil {
-		st = &subagentCardExpandStore{}
+		st = &subagentCardExpandStore{
+			originSeq: ui.NewSignal[uint64](0),
+		}
 		subagentExpandStores[s] = st
 	}
 	return st
@@ -1904,14 +2800,14 @@ func (s *desktop) subagentExpandStore() *subagentCardExpandStore {
 // right before opening or focusing the right-side subagent detail panel.
 func (s *desktop) recordSubagentCardOrigin(itemID string, rowRect, avatarRect, titleRect ui.Rect, byKeyboard bool) {
 	st := s.subagentExpandStore()
-	st.origin.seq++
+	nextSeq := st.origin.seq + 1
 	st.origin = subagentCardOrigin{
 		itemID:     itemID,
 		rowRect:    rowRect,
 		avatarRect: avatarRect,
 		titleRect:  titleRect,
 		byKeyboard: byKeyboard,
-		seq:        st.origin.seq,
+		seq:        nextSeq,
 	}
 	st.lastTriggerItemID = itemID
 	if byKeyboard {
@@ -1922,6 +2818,7 @@ func (s *desktop) recordSubagentCardOrigin(itemID string, rowRect, avatarRect, t
 		st.openedByKeyboard = false
 		st.wantFocusClose = false
 	}
+	st.originSeq.Set(nextSeq)
 }
 
 // syncSubagentPanelOpenState tracks open -> close transitions (whether closed via button
@@ -1970,7 +2867,6 @@ func (s *desktop) consumeSubagentRestoreRow(itemID string, rowBtn ui.Element) {
 type subagentHeroExpandLocal struct {
 	seenSeq         uint64
 	active          bool
-	startedAt       time.Time
 	dur             time.Duration
 	byKeyboard      bool
 	reduceMotionRun bool
@@ -1981,164 +2877,236 @@ type subagentHeroExpandLocal struct {
 	hasHostSize     bool
 }
 
-// evalSubagentHeroExpand drives GPU-transform card expansion from a clicked subagent
-// chat row into the right subagentPanel Hero identity card: card outer bounds morph
-// along motion.SoftEase (260ms pointer / 190ms keyboard), avatar & title scale directly
-// with zero crossfade duplication, destination-only badges & body fade in after >=45%
-// progress, resize snaps immediately (static exemption), and ReduceMotion uses 150ms fade.
+// evalSubagentHeroExpand drives paint-only GPU-transform card expansion from a clicked
+// subagent chat row into the right subagentPanel Hero identity card: card outer bounds
+// morph along motion.SoftEase (260ms pointer / 190ms keyboard), avatar & title scale
+// directly via ui.LivePose with zero crossfade duplication, destination-only badges &
+// body fade in after >=45% progress, resize snaps immediately, and ReduceMotion uses 150ms fade.
 func (s *desktop) evalSubagentHeroExpand(
-	c *ui.Context,
 	host, heroCard, avatarEl, titleEl ui.Element,
-	itemID string,
-	reduceMotion bool,
-) cardExpandSnapshot {
-	st := ui.Local(host, "sub-hero-exp", func() subagentHeroExpandLocal { return subagentHeroExpandLocal{} })
+	itemID func() string,
+	reduceMotion func() bool,
+) *ui.Memo[cardExpandSnapshot] {
+	c := ui.Current()
 	store := s.subagentExpandStore()
+	st := &subagentHeroExpandLocal{}
+	rawAnim := ui.NewAnimated(1, ui.Animation{Duration: cardExpandDur, Ease: ui.Linear})
+	rev := ui.NewSignal[uint64](0)
+	hostSize := host.Size()
+	heroSize := heroCard.Size()
 
-	hb := host.LayoutBounds()
-	hostResized := st.hasHostSize && hb.W > 1 && hb.H > 1 &&
-		(absF32(hb.W-st.lastHostW) > 1.0 || absF32(hb.H-st.lastHostH) > 1.0)
-	if hb.W > 1 && hb.H > 1 {
-		st.lastHostW, st.lastHostH, st.hasHostSize = hb.W, hb.H, true
+	type heroWatchKey struct {
+		itemID string
+		seq    uint64
+		size   ui.Size
+		rm     bool
+		wave   bool
 	}
 
-	settled := func() cardExpandSnapshot {
-		snap := cardExpandSnapshot{
-			ItemID:       itemID,
-			Mode:         "subagent-hero",
-			Progress:     1,
-			ScaleX:       1,
-			ScaleY:       1,
-			BodyAlpha:    1,
-			StageAlpha:   1,
-			InFlight:     false,
-			ReduceMotion: reduceMotion,
+	ui.Watch(func() heroWatchKey {
+		id := ""
+		if itemID != nil {
+			id = itemID()
 		}
-		emitCardExpandSnapshot("subagent-hero", snap)
-		return snap
-	}
+		rm := s.reduceMotionIn(c)
+		if reduceMotion != nil && reduceMotion() {
+			rm = true
+		}
+		return heroWatchKey{
+			itemID: id,
+			seq:    store.originSeq.Get(),
+			size:   hostSize.Get(),
+			rm:     rm,
+			wave:   s.themeWaveActive(),
+		}
+	}, func(cur, _ heroWatchKey) {
+		hb := host.LayoutBounds()
+		hostResized := st.hasHostSize && hb.W > 1 && hb.H > 1 &&
+			(absF32(hb.W-st.lastHostW) > 1.0 || absF32(hb.H-st.lastHostH) > 1.0)
+		if hb.W > 1 && hb.H > 1 {
+			st.lastHostW, st.lastHostH, st.hasHostSize = hb.W, hb.H, true
+		}
 
-	if store.origin.seq != 0 && store.origin.seq != st.seenSeq && store.origin.itemID == itemID {
-		st.seenSeq = store.origin.seq
-		st.itemID = itemID
-		st.origin = store.origin
-		st.byKeyboard = store.origin.byKeyboard
-		if s.themeWave.active {
-			st.active = false
-			return settled()
-		}
-		st.startedAt = c.Now()
-		st.active = true
-		if reduceMotion {
-			st.reduceMotionRun = true
-			st.dur = reduceMotionFadeDur
-		} else {
-			st.reduceMotionRun = false
-			st.dur = cardExpandDur
-			if st.byKeyboard {
+		if cur.seq != 0 && cur.seq != st.seenSeq && store.origin.itemID == cur.itemID {
+			st.seenSeq = cur.seq
+			st.itemID = cur.itemID
+			st.origin = store.origin
+			st.byKeyboard = store.origin.byKeyboard
+			if cur.wave {
+				st.active = false
+				rawAnim.Jump(1)
+				rev.Set(rev.Peek() + 1)
+				return
+			}
+			st.active = true
+			st.reduceMotionRun = cur.rm
+			if cur.rm {
+				st.dur = reduceMotionFadeDur
+			} else if st.byKeyboard {
 				st.dur = cardExpandKeyDur
+			} else {
+				st.dur = cardExpandDur
+			}
+			rawAnim.Jump(0)
+			rawAnim.Animate(1, ui.Animation{Duration: st.dur, Ease: ui.Linear, NonMotion: cur.rm})
+			rev.Set(rev.Peek() + 1)
+			return
+		}
+
+		if st.active && (st.itemID != cur.itemID || hostResized || cur.wave) {
+			st.active = false
+			st.itemID = cur.itemID
+			rawAnim.Jump(1)
+			rev.Set(rev.Peek() + 1)
+			return
+		}
+		if st.itemID != cur.itemID {
+			st.itemID = cur.itemID
+			rev.Set(rev.Peek() + 1)
+		}
+	})
+
+	snapMemo := ui.NewMemo(func() cardExpandSnapshot {
+		raw := clamp01(rawAnim.Get())
+		settled := rawAnim.Settled()
+		_ = rev.Get()
+		_ = heroSize.Get()
+
+		if !st.active || settled || raw >= 0.999 {
+			st.active = false
+			return cardExpandSnapshot{
+				ItemID:       st.itemID,
+				Mode:         "subagent-hero",
+				Progress:     1,
+				ScaleX:       1,
+				ScaleY:       1,
+				BodyAlpha:    1,
+				StageAlpha:   1,
+				InFlight:     false,
+				ReduceMotion: st.reduceMotionRun,
 			}
 		}
-	} else if st.active && (st.itemID != itemID || hostResized || s.themeWave.active) {
-		st.active = false
-		return settled()
-	}
 
-	if !st.active {
-		return settled()
-	}
+		if st.reduceMotionRun {
+			k := ui.EaseOut(raw)
+			return cardExpandSnapshot{
+				ItemID:       st.itemID,
+				Mode:         "subagent-hero",
+				Progress:     k,
+				ScaleX:       1,
+				ScaleY:       1,
+				BodyAlpha:    1,
+				StageAlpha:   k,
+				Duration:     st.dur,
+				InFlight:     true,
+				KeyboardRun:  st.byKeyboard,
+				ReduceMotion: true,
+			}
+		}
 
-	elapsed := c.Now().Sub(st.startedAt)
-	if elapsed < 0 {
-		elapsed = 0
-	}
-	if st.dur <= 0 || elapsed >= st.dur {
-		st.active = false
-		return settled()
-	}
+		k := motion.SoftEase(raw)
+		bodyAlpha := clamp01((k - 0.45) / 0.55)
+		tx, ty := float32(0), float32(0)
+		sx, sy := float32(1), float32(1)
 
-	raw := clamp01(float32(elapsed) / float32(st.dur))
-	c.AnimationFrame()
+		heroB := heroCard.LayoutBounds()
+		srcB := st.origin.rowRect
+		if heroB.W > 1 && heroB.H > 1 && srcB.W > 1 && srcB.H > 1 {
+			srcCX, srcCY := srcB.X+srcB.W*0.5, srcB.Y+srcB.H*0.5
+			dstCX, dstCY := heroB.X+heroB.W*0.5, heroB.Y+heroB.H*0.5
+			dx := clampF32(srcCX-dstCX, -360, 360)
+			dy := clampF32(srcCY-dstCY, -280, 280)
+			tx = dx * (1 - k)
+			ty = dy * (1 - k)
+			initSX := clampF32(srcB.W/heroB.W, 0.72, 1.08)
+			initSY := clampF32(srcB.H/heroB.H, 0.48, 1.0)
+			sx = initSX + (1-initSX)*k
+			sy = initSY + (1-initSY)*k
+		} else {
+			tx = -22 * (1 - k)
+			sx = 0.94 + 0.06*k
+			sy = 0.94 + 0.06*k
+		}
 
-	if st.reduceMotionRun || reduceMotion {
-		k := ui.EaseOut(raw)
-		snap := cardExpandSnapshot{
-			ItemID:       itemID,
+		return cardExpandSnapshot{
+			ItemID:       st.itemID,
 			Mode:         "subagent-hero",
 			Progress:     k,
-			ScaleX:       1,
-			ScaleY:       1,
-			BodyAlpha:    1,
-			StageAlpha:   k,
+			TranslateX:   tx,
+			TranslateY:   ty,
+			ScaleX:       sx,
+			ScaleY:       sy,
+			BodyAlpha:    bodyAlpha,
+			StageAlpha:   1,
 			Duration:     st.dur,
 			InFlight:     true,
 			KeyboardRun:  st.byKeyboard,
-			ReduceMotion: true,
+			ReduceMotion: false,
 		}
-		emitCardExpandSnapshot("subagent-hero", snap)
-		return snap
+	})
+
+	heroCard.Style(
+		style.ZIndex(func() int {
+			sn := snapMemo.Get()
+			if sn.InFlight && !sn.ReduceMotion {
+				return 2
+			}
+			return 0
+		}),
+		ui.LivePose(func() style.Transform {
+			sn := snapMemo.Get()
+			if !sn.InFlight || sn.ReduceMotion {
+				return style.Transform{}
+			}
+			return style.Transform{
+				X:      sn.TranslateX,
+				Y:      sn.TranslateY,
+				ScaleX: sn.ScaleX,
+				ScaleY: sn.ScaleY,
+			}
+		}),
+	)
+
+	if avatarEl.Valid() {
+		avatarEl.Style(ui.LivePose(func() style.Transform {
+			sn := snapMemo.Get()
+			if !sn.InFlight || sn.ReduceMotion {
+				return style.Transform{}
+			}
+			avScale := float32(19.0/34.0) + float32(1.0-19.0/34.0)*sn.Progress
+			if absF32(avScale-1) <= 0.005 {
+				return style.Transform{}
+			}
+			return style.Transform{Scale: avScale}
+		}))
 	}
 
-	k := motion.SoftEase(raw)
-	bodyAlpha := clamp01((k - 0.45) / 0.55)
-	tx, ty := float32(0), float32(0)
-	sx, sy := float32(1), float32(1)
-
-	heroB := heroCard.Bounds()
-	srcB := st.origin.rowRect
-	if heroB.W > 1 && heroB.H > 1 && srcB.W > 1 && srcB.H > 1 {
-		srcCX, srcCY := srcB.X+srcB.W*0.5, srcB.Y+srcB.H*0.5
-		dstCX, dstCY := heroB.X+heroB.W*0.5, heroB.Y+heroB.H*0.5
-		// Clamp travel span gently so cross-pane flight feels crisp inside desktop bounds.
-		dx := clampF32(srcCX-dstCX, -360, 360)
-		dy := clampF32(srcCY-dstCY, -280, 280)
-		tx = dx * (1 - k)
-		ty = dy * (1 - k)
-		initSX := clampF32(srcB.W/heroB.W, 0.72, 1.08)
-		initSY := clampF32(srcB.H/heroB.H, 0.48, 1.0)
-		sx = initSX + (1-initSX)*k
-		sy = initSY + (1-initSY)*k
-		heroCard.ZIndex(2).Scale(sx, sy).Translate(tx, ty)
-	} else {
-		// Frame-0 mount before Hero bounds are known: subtle anchored lift from left-side chat column.
-		tx = -22 * (1 - k)
-		sx = 0.94 + 0.06*k
-		sy = 0.94 + 0.06*k
-		heroCard.ZIndex(2).Scale(sx, sy).Translate(tx, ty)
+	if titleEl.Valid() {
+		titleEl.Style(ui.LivePose(func() style.Transform {
+			sn := snapMemo.Get()
+			if !sn.InFlight || sn.ReduceMotion {
+				return style.Transform{}
+			}
+			tScale := float32(12.5/14.5) + float32(1.0-12.5/14.5)*sn.Progress
+			if absF32(tScale-1) <= 0.005 {
+				return style.Transform{}
+			}
+			return style.Transform{
+				OriginX: style.Frac(0),
+				OriginY: style.Frac(0.5),
+				Scale:   tScale,
+			}
+		}))
 	}
 
-	// Direct single-element scale on avatar (19->34) & title (12.5->14.5) with zero crossfade duplication.
-	if avatarEl != (ui.Element{}) {
-		avScale := float32(19.0/34.0) + float32(1.0-19.0/34.0)*k
-		if absF32(avScale-1) > 0.005 {
-			avatarEl.Scale(avScale, avScale)
-		}
-	}
-	if titleEl != (ui.Element{}) {
-		tScale := float32(12.5/14.5) + float32(1.0-12.5/14.5)*k
-		if absF32(tScale-1) > 0.005 {
-			titleEl.TransformOrigin(0, 0.5).Scale(tScale, tScale)
-		}
-	}
+	ui.Effect(func() {
+		emitCardExpandSnapshot("subagent-hero", snapMemo.Get())
+	})
 
-	snap := cardExpandSnapshot{
-		ItemID:       itemID,
-		Mode:         "subagent-hero",
-		Progress:     k,
-		TranslateX:   tx,
-		TranslateY:   ty,
-		ScaleX:       sx,
-		ScaleY:       sy,
-		BodyAlpha:    bodyAlpha,
-		StageAlpha:   1,
-		Duration:     st.dur,
-		InFlight:     true,
-		KeyboardRun:  st.byKeyboard,
-		ReduceMotion: false,
-	}
-	emitCardExpandSnapshot("subagent-hero", snap)
-	return snap
+	return snapMemo
 }
+
+// --- Kanban & Grid Layout Reflow Continuity ---
 
 // wsBoardCardMatch identifies a task board card across columns so MyGo's Match+Fly
 // lifts and flies the card smoothly from its old column into its new column while
@@ -2163,51 +3131,55 @@ func emitKanbanCardReflow(itemID string, snap kanbanCardReflowSnapshot) {
 	}
 }
 
-type hostBoundsResizeLocal struct {
-	hasPrev bool
-	lastW   float32
-	lastH   float32
+// hostResizeTracker tracks layout size changes on a persistent host element to enforce
+// static resize exemptions without polling or ui.Local.
+type hostResizeTracker struct {
+	ResizeSeq *ui.Signal[uint64]
+	Size      ui.Reader[ui.Size]
 }
 
-// detectHostBoundsResized returns true on frames where host's laid-out width or height
-// changed (window resize / split drag), enforcing the static exemption in spec §4.
-func detectHostBoundsResized(host ui.Element, key string) bool {
-	st := ui.Local(host, "hbr:"+key, func() hostBoundsResizeLocal { return hostBoundsResizeLocal{} })
-	b := host.Bounds()
-	if b.W <= 1 && b.H <= 1 {
-		return false
-	}
-	if !st.hasPrev {
-		st.lastW, st.lastH, st.hasPrev = b.W, b.H, true
-		return false
-	}
-	resized := absF32(b.W-st.lastW) > 1.5 || absF32(b.H-st.lastH) > 1.5
-	st.lastW, st.lastH = b.W, b.H
-	return resized
+// newHostResizeTracker watches host.Size() and bumps ResizeSeq whenever laid-out width
+// or height shifts by more than 1.5 DIPs.
+func newHostResizeTracker(host ui.Element) *hostResizeTracker {
+	seq := ui.NewSignal[uint64](0)
+	szReader := host.Size()
+	var hasPrev bool
+	var lastW, lastH float32
+	ui.Watch(szReader.Get, func(sz, _ ui.Size) {
+		if sz.Width <= 1 && sz.Height <= 1 {
+			return
+		}
+		if !hasPrev {
+			lastW, lastH, hasPrev = sz.Width, sz.Height, true
+			return
+		}
+		if absF32(sz.Width-lastW) > 1.5 || absF32(sz.Height-lastH) > 1.5 {
+			lastW, lastH = sz.Width, sz.Height
+			seq.Set(seq.Peek() + 1)
+		}
+	})
+	return &hostResizeTracker{ResizeSeq: seq, Size: szReader}
 }
 
-// kanbanCardTransition configures cross-column flight (Match+Fly) and same-column
-// sibling reflow (Position) for task board cards. Under ReduceMotion, falls back to
-// a 150ms pure opacity fade; under window resize / instant frames, snaps immediately.
-func kanbanCardTransition(matchKey any, reduceMotion, instant bool) ui.ElementTransition {
-	if instant {
-		return ui.ElementTransition{Duration: -1}
+// breakpointTracker watches a responsive breakpoint boolean and bumps ChangeSeq on flips.
+type breakpointTracker struct {
+	ChangeSeq *ui.Signal[uint64]
+}
+
+func newBreakpointTracker(flag func() bool) *breakpointTracker {
+	seq := ui.NewSignal[uint64](0)
+	if flag == nil {
+		return &breakpointTracker{ChangeSeq: seq}
 	}
-	if reduceMotion {
-		return reduceMotionFadeTransition()
-	}
-	return ui.ElementTransition{
-		Match:        matchKey,
-		Fly:          true,
-		ScaleContent: true,
-		Position:     true,
-		Duration:     kanbanCardMoveDur,
-		Ease:         motion.SoftEase,
-		ExitDuration: kanbanCardExitDur,
-		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, Y: -6, Scale: 0.98},
-		Exit:         &ui.Motion{Opacity: 0, Scale: 0.96},
-	}
+	initialized := false
+	ui.Watch(flag, func(_, _ bool) {
+		if !initialized {
+			initialized = true
+			return
+		}
+		seq.Set(seq.Peek() + 1)
+	})
+	return &breakpointTracker{ChangeSeq: seq}
 }
 
 // gridReflowPhase identifies the active stage of a grid card's layout reflow.
@@ -2285,12 +3257,24 @@ type gridReflowLocal struct {
 	anims       map[string]*gridItemAnim
 }
 
-type gridReflowFrame struct {
-	c              *ui.Context
+type gridReflowSpec struct {
+	ItemIDs      []string
+	Cols         int
+	CardH        float32
+	Gap          float32
+	Narrow       bool
+	ReduceMotion bool
+	Instant      bool
+}
+
+type gridReflowController struct {
 	gridKey        string
 	st             *gridReflowLocal
+	clock          *ui.Animated
+	rev            *ui.Signal[uint64]
 	hostW          float32
-	now            time.Time
+	baseAt         time.Time
+	maxDur         time.Duration
 	reduceMotion   bool
 	staticExempt   bool
 	hasMovingItems bool
@@ -2365,399 +3349,442 @@ func evalGridItemLiveOrigin(anim *gridItemAnim, now time.Time, hostW float32) (v
 	}
 }
 
-// beginGridReflow snapshots regular grid card coordinates on a persistent host and starts
-// GPU-only reflow animations whenever item membership or order changes (filtering, sorting,
-// inserting, deleting). Window resize and responsive breakpoint changes are statically exempt.
-// Cross-row items strictly exit along their old row edge and enter along their new row edge,
-// never traversing the grid diagonally (spec §2h).
-func beginGridReflow(
-	c *ui.Context,
-	host ui.Element,
-	gridKey string,
-	itemIDs []string,
-	cols int,
-	cardH, gap float32,
-	narrow, reduceMotion, instant bool,
-) *gridReflowFrame {
-	st := ui.Local(host, "grid-reflow:"+gridKey, func() gridReflowLocal {
-		return gridReflowLocal{
-			prevSlots: make(map[string]gridSlotPos),
-			anims:     make(map[string]*gridItemAnim),
-		}
-	})
-	now := c.Now()
-	hostW := host.Bounds().W
-	if hostW <= 1 && st.lastHostW > 1 {
-		hostW = st.lastHostW
+// newGridReflow creates a reactive gridReflowController on a persistent host that tracks
+// regular grid card coordinates and drives paint-only reflow transforms (same-row horizontal
+// glide, strict non-diagonal cross-row edge exit/enter, static resize/breakpoint exemption,
+// and 150ms ReduceMotion fade) via ui.Watch + ui.NewAnimated + ui.LivePose/ui.LiveOpacity.
+func newGridReflow(host ui.Element, gridKey string, spec func() gridReflowSpec) *gridReflowController {
+	c := ui.Current()
+	st := &gridReflowLocal{
+		prevSlots: make(map[string]gridSlotPos),
+		anims:     make(map[string]*gridItemAnim),
+	}
+	ctrl := &gridReflowController{
+		gridKey: gridKey,
+		st:      st,
+		clock:   ui.NewAnimated(1, ui.Animation{Duration: gridReflowCrossDur, Ease: ui.Linear}),
+		rev:     ui.NewSignal[uint64](0),
+	}
+	hostSize := host.Size()
+
+	type gridWatchKey struct {
+		orderKey     string
+		cols         int
+		cardH        float32
+		gap          float32
+		narrow       bool
+		reduceMotion bool
+		instant      bool
+		hostW        float32
 	}
 
-	buildSlots := func(ids []string, colCount int, w float32) map[string]gridSlotPos {
-		m := make(map[string]gridSlotPos, len(ids))
-		if colCount < 1 {
-			colCount = 1
+	var latestIDs []string
+	ui.Watch(func() gridWatchKey {
+		sp := gridReflowSpec{}
+		if spec != nil {
+			sp = spec()
 		}
-		for i, id := range ids {
-			r, col := i/colCount, i%colCount
-			slot := gridSlotPos{row: r, col: col, cols: colCount}
-			if w > 1 {
-				slot.x, slot.y, slot.w = computeGridSlotXY(r, col, colCount, w, cardH, gap)
-				slot.hasXY = true
+		sz := hostSize.Get()
+		rm := sp.ReduceMotion || c.Preferences().ReduceMotion
+		latestIDs = sp.ItemIDs
+		return gridWatchKey{
+			orderKey:     strings.Join(sp.ItemIDs, "\x00"),
+			cols:         sp.Cols,
+			cardH:        sp.CardH,
+			gap:          sp.Gap,
+			narrow:       sp.Narrow,
+			reduceMotion: rm,
+			instant:      sp.Instant,
+			hostW:        sz.Width,
+		}
+	}, func(cur, _ gridWatchKey) {
+		now := c.Now()
+		itemIDs := latestIDs
+		hostW := cur.hostW
+		if hostW <= 1 {
+			hostW = host.LayoutBounds().W
+		}
+		if hostW <= 1 && st.lastHostW > 1 {
+			hostW = st.lastHostW
+		}
+
+		buildSlots := func(ids []string, colCount int, w float32) map[string]gridSlotPos {
+			m := make(map[string]gridSlotPos, len(ids))
+			if colCount < 1 {
+				colCount = 1
 			}
-			m[id] = slot
+			for i, id := range ids {
+				r, col := i/colCount, i%colCount
+				slot := gridSlotPos{row: r, col: col, cols: colCount}
+				if w > 1 {
+					slot.x, slot.y, slot.w = computeGridSlotXY(r, col, colCount, w, cur.cardH, cur.gap)
+					slot.hasXY = true
+				}
+				m[id] = slot
+			}
+			return m
 		}
-		return m
-	}
 
-	if !st.initialized {
-		st.initialized = true
-		st.lastHostW = hostW
-		st.lastNarrow = narrow
-		st.lastCols = cols
-		st.prevOrder = append([]string(nil), itemIDs...)
-		st.prevSlots = buildSlots(itemIDs, cols, hostW)
-		return &gridReflowFrame{
-			c:            c,
-			gridKey:      gridKey,
-			st:           st,
-			hostW:        hostW,
-			now:          now,
-			reduceMotion: reduceMotion,
+		ctrl.hostW = hostW
+		ctrl.reduceMotion = cur.reduceMotion
+
+		if !st.initialized {
+			st.initialized = true
+			st.lastHostW = hostW
+			st.lastNarrow = cur.narrow
+			st.lastCols = cur.cols
+			st.prevOrder = append([]string(nil), itemIDs...)
+			st.prevSlots = buildSlots(itemIDs, cur.cols, hostW)
+			ctrl.staticExempt = false
+			ctrl.hasMovingItems = false
+			ctrl.clock.Jump(1)
+			ctrl.rev.Set(ctrl.rev.Peek() + 1)
+			return
 		}
-	}
 
-	widthChanged := st.lastHostW > 1 && hostW > 1 && absF32(hostW-st.lastHostW) > 1.5
-	breakpointChanged := narrow != st.lastNarrow
-	staticExempt := widthChanged || breakpointChanged || instant
+		widthChanged := st.lastHostW > 1 && hostW > 1 && absF32(hostW-st.lastHostW) > 1.5
+		breakpointChanged := cur.narrow != st.lastNarrow
+		staticExempt := widthChanged || breakpointChanged || cur.instant
 
-	if staticExempt {
-		st.lastHostW = hostW
-		st.lastNarrow = narrow
-		st.lastCols = cols
-		st.prevOrder = append([]string(nil), itemIDs...)
-		st.prevSlots = buildSlots(itemIDs, cols, hostW)
-		clear(st.anims)
-		return &gridReflowFrame{
-			c:            c,
-			gridKey:      gridKey,
-			st:           st,
-			hostW:        hostW,
-			now:          now,
-			reduceMotion: reduceMotion,
-			staticExempt: true,
+		if staticExempt {
+			st.lastHostW = hostW
+			st.lastNarrow = cur.narrow
+			st.lastCols = cur.cols
+			st.prevOrder = append([]string(nil), itemIDs...)
+			st.prevSlots = buildSlots(itemIDs, cur.cols, hostW)
+			clear(st.anims)
+			ctrl.staticExempt = true
+			ctrl.hasMovingItems = false
+			ctrl.maxDur = 0
+			ctrl.clock.Jump(1)
+			ctrl.rev.Set(ctrl.rev.Peek() + 1)
+			return
 		}
-	}
 
-	if st.lastHostW <= 1 && hostW > 1 {
-		st.lastHostW = hostW
-		// Backfill exact coordinates for frame-0 slots captured before initial layout.
-		for id, prev := range st.prevSlots {
-			if !prev.hasXY {
-				prev.x, prev.y, prev.w = computeGridSlotXY(prev.row, prev.col, prev.cols, hostW, cardH, gap)
-				prev.hasXY = true
-				st.prevSlots[id] = prev
+		ctrl.staticExempt = false
+
+		if st.lastHostW <= 1 && hostW > 1 {
+			st.lastHostW = hostW
+			for id, prev := range st.prevSlots {
+				if !prev.hasXY {
+					prev.x, prev.y, prev.w = computeGridSlotXY(prev.row, prev.col, prev.cols, hostW, cur.cardH, cur.gap)
+					prev.hasXY = true
+					st.prevSlots[id] = prev
+				}
 			}
 		}
-	}
 
-	curSlots := buildSlots(itemIDs, cols, hostW)
-	orderChanged := !gridOrderEqual(st.prevOrder, itemIDs) || (len(itemIDs) > 0 && st.lastCols != cols)
+		curSlots := buildSlots(itemIDs, cur.cols, hostW)
+		orderChanged := !gridOrderEqual(st.prevOrder, itemIDs) || (len(itemIDs) > 0 && st.lastCols != cur.cols)
+		if !orderChanged {
+			return
+		}
 
-	if orderChanged {
+		// Evaluate current live animation time before capturing mid-flight origins.
+		evalNow := now
+		if ctrl.maxDur > 0 && !ctrl.baseAt.IsZero() {
+			evalNow = ctrl.baseAt.Add(time.Duration(float64(ctrl.maxDur) * float64(clamp01(ctrl.clock.Peek()))))
+		}
+
 		hadPrevItems := len(st.prevOrder) > 0
 		nextAnims := make(map[string]*gridItemAnim, len(itemIDs))
+		var maxDur time.Duration
+		allRM := true
 		for _, id := range itemIDs {
-			cur := curSlots[id]
+			cslot := curSlots[id]
 			prev, existed := st.prevSlots[id]
-			if existed && cur.hasXY {
+			if existed && cslot.hasXY {
 				if !prev.hasXY && hostW > 1 {
-					prev.x, prev.y, prev.w = computeGridSlotXY(prev.row, prev.col, prev.cols, hostW, cardH, gap)
+					prev.x, prev.y, prev.w = computeGridSlotXY(prev.row, prev.col, prev.cols, hostW, cur.cardH, cur.gap)
 					prev.hasXY = true
 				}
 				startRow, startCol := prev.row, prev.col
 				startX, startY, startW := prev.x, prev.y, prev.w
 				if existing := st.anims[id]; existing != nil && existing.active {
-					startRow, startX, startY = evalGridItemLiveOrigin(existing, now, hostW)
+					startRow, startX, startY = evalGridItemLiveOrigin(existing, evalNow, hostW)
 					startW = existing.newW
 				}
-				moved := startRow != cur.row || startCol != cur.col || absF32(startX-cur.x) > 0.5 || absF32(startY-cur.y) > 0.5
+				moved := startRow != cslot.row || startCol != cslot.col || absF32(startX-cslot.x) > 0.5 || absF32(startY-cslot.y) > 0.5
 				if moved {
-					if reduceMotion {
-						nextAnims[id] = &gridItemAnim{
-							active:          true,
-							startedAt:       now,
-							dur:             reduceMotionFadeDur,
-							kind:            gridReflowReduceFade,
-							oldRow:          startRow,
-							oldCol:          startCol,
-							newRow:          cur.row,
-							newCol:          cur.col,
-							oldX:            startX,
-							oldY:            startY,
-							oldW:            startW,
-							newX:            cur.x,
-							newY:            cur.y,
-							newW:            cur.w,
+					var a *gridItemAnim
+					if cur.reduceMotion {
+						a = &gridItemAnim{
+							active: true, startedAt: now, dur: reduceMotionFadeDur, kind: gridReflowReduceFade,
+							oldRow: startRow, oldCol: startCol, newRow: cslot.row, newCol: cslot.col,
+							oldX: startX, oldY: startY, oldW: startW, newX: cslot.x, newY: cslot.y, newW: cslot.w,
 							reduceMotionRun: true,
 						}
-					} else if startRow == cur.row {
-						nextAnims[id] = &gridItemAnim{
-							active:    true,
-							startedAt: now,
-							dur:       gridReflowSameRowDur,
-							kind:      gridReflowSameRow,
-							oldRow:    startRow,
-							oldCol:    startCol,
-							newRow:    cur.row,
-							newCol:    cur.col,
-							oldX:      startX,
-							oldY:      startY,
-							oldW:      startW,
-							newX:      cur.x,
-							newY:      cur.y,
-							newW:      cur.w,
+					} else if startRow == cslot.row {
+						a = &gridItemAnim{
+							active: true, startedAt: now, dur: gridReflowSameRowDur, kind: gridReflowSameRow,
+							oldRow: startRow, oldCol: startCol, newRow: cslot.row, newCol: cslot.col,
+							oldX: startX, oldY: startY, oldW: startW, newX: cslot.x, newY: cslot.y, newW: cslot.w,
 						}
+						allRM = false
 					} else {
-						nextAnims[id] = &gridItemAnim{
-							active:    true,
-							startedAt: now,
-							dur:       gridReflowCrossDur,
-							kind:      gridReflowCrossExit,
-							oldRow:    startRow,
-							oldCol:    startCol,
-							newRow:    cur.row,
-							newCol:    cur.col,
-							oldX:      startX,
-							oldY:      startY,
-							oldW:      startW,
-							newX:      cur.x,
-							newY:      cur.y,
-							newW:      cur.w,
+						a = &gridItemAnim{
+							active: true, startedAt: now, dur: gridReflowCrossDur, kind: gridReflowCrossExit,
+							oldRow: startRow, oldCol: startCol, newRow: cslot.row, newCol: cslot.col,
+							oldX: startX, oldY: startY, oldW: startW, newX: cslot.x, newY: cslot.y, newW: cslot.w,
 						}
+						allRM = false
+					}
+					nextAnims[id] = a
+					if a.dur > maxDur {
+						maxDur = a.dur
 					}
 				}
 			} else if !existed {
 				kind := gridReflowEnterNew
 				dur := gridReflowEnterDur
-				if reduceMotion {
+				if cur.reduceMotion {
 					kind = gridReflowReduceFade
 					dur = reduceMotionFadeDur
+				} else {
+					allRM = false
 				}
-				nextAnims[id] = &gridItemAnim{
-					active:          true,
-					startedAt:       now,
-					dur:             dur,
-					kind:            kind,
-					oldRow:          cur.row,
-					oldCol:          cur.col,
-					newRow:          cur.row,
-					newCol:          cur.col,
-					oldX:            cur.x,
-					oldY:            cur.y,
-					oldW:            cur.w,
-					newX:            cur.x,
-					newY:            cur.y,
-					newW:            cur.w,
-					reduceMotionRun: reduceMotion,
-					fromEmpty:       !hadPrevItems,
+				a := &gridItemAnim{
+					active: true, startedAt: now, dur: dur, kind: kind,
+					oldRow: cslot.row, oldCol: cslot.col, newRow: cslot.row, newCol: cslot.col,
+					oldX: cslot.x, oldY: cslot.y, oldW: cslot.w, newX: cslot.x, newY: cslot.y, newW: cslot.w,
+					reduceMotionRun: cur.reduceMotion, fromEmpty: !hadPrevItems,
+				}
+				nextAnims[id] = a
+				if a.dur > maxDur {
+					maxDur = a.dur
 				}
 			}
 		}
+
 		st.anims = nextAnims
 		st.prevOrder = append([]string(nil), itemIDs...)
 		st.prevSlots = curSlots
-		st.lastCols = cols
-	}
+		st.lastCols = cur.cols
 
-	hasMoving := false
-	for _, anim := range st.anims {
-		if anim.active && (anim.kind == gridReflowSameRow || anim.kind == gridReflowCrossExit) {
-			hasMoving = true
-			break
+		hasMoving := false
+		for _, anim := range st.anims {
+			if anim.active && (anim.kind == gridReflowSameRow || anim.kind == gridReflowCrossExit) {
+				hasMoving = true
+				break
+			}
 		}
-	}
+		ctrl.hasMovingItems = hasMoving
+		ctrl.baseAt = now
+		ctrl.maxDur = maxDur
 
-	return &gridReflowFrame{
-		c:              c,
-		gridKey:        gridKey,
-		st:             st,
-		hostW:          hostW,
-		now:            now,
-		reduceMotion:   reduceMotion,
-		staticExempt:   false,
-		hasMovingItems: hasMoving,
-	}
+		if maxDur > 0 {
+			ctrl.clock.Jump(0)
+			ctrl.clock.Animate(1, ui.Animation{Duration: maxDur, Ease: ui.Linear, NonMotion: allRM})
+		} else {
+			ctrl.clock.Jump(1)
+		}
+		ctrl.rev.Set(ctrl.rev.Peek() + 1)
+	})
+
+	return ctrl
 }
 
-// apply evaluates and attaches GPU-only reflow transforms (Translate/Opacity/ZIndex) to card.
-func (f *gridReflowFrame) apply(card ui.Element, itemID string, rowIdx, colIdx int) {
-	if f == nil || f.st == nil {
-		return
-	}
-	anim := f.st.anims[itemID]
-	if anim == nil || !anim.active || f.staticExempt {
-		emitGridReflowSnapshot(f.gridKey, gridReflowSnapshot{
-			ItemID:       itemID,
-			OldRow:       rowIdx,
-			OldCol:       colIdx,
-			NewRow:       rowIdx,
-			NewCol:       colIdx,
-			Phase:        gridReflowIdle,
-			Progress:     1,
-			Opacity:      1,
-			InFlight:     false,
-			ReduceMotion: f.reduceMotion,
-			StaticExempt: f.staticExempt,
-		})
-		return
-	}
-
-	elapsed := f.now.Sub(anim.startedAt)
-	if elapsed < 0 {
-		elapsed = 0
-	}
-	if anim.dur <= 0 || elapsed >= anim.dur {
-		anim.active = false
-		emitGridReflowSnapshot(f.gridKey, gridReflowSnapshot{
-			ItemID:       itemID,
-			OldRow:       anim.oldRow,
-			OldCol:       anim.oldCol,
-			NewRow:       rowIdx,
-			NewCol:       colIdx,
-			Phase:        gridReflowIdle,
-			Progress:     1,
-			Opacity:      1,
-			Duration:     anim.dur,
-			InFlight:     false,
-			ReduceMotion: f.reduceMotion || anim.reduceMotionRun,
-		})
-		return
-	}
-
-	raw := clamp01(float32(elapsed) / float32(anim.dur))
-	f.c.AnimationFrame()
-
-	if anim.reduceMotionRun || f.reduceMotion {
-		k := ui.EaseOut(raw)
-		alpha := k
-		if anim.oldRow != anim.newRow || anim.oldCol != anim.newCol {
-			alpha = 0.2 + 0.8*k
+// Bind attaches paint-only ui.LivePose, ui.LiveOpacity, and reactive ZIndex bindings for
+// one grid card and notifies testGridReflowObserver as its reflow progresses.
+func (ctrl *gridReflowController) Bind(card ui.Element, itemID string, rowIdx, colIdx func() int) *ui.Memo[gridReflowSnapshot] {
+	snapMemo := ui.NewMemo(func() gridReflowSnapshot {
+		rawClock := clamp01(ctrl.clock.Get())
+		settled := ctrl.clock.Settled()
+		_ = ctrl.rev.Get()
+		rIdx, cIdx := 0, 0
+		if rowIdx != nil {
+			rIdx = rowIdx()
 		}
-		card.Opacity(alpha)
-		emitGridReflowSnapshot(f.gridKey, gridReflowSnapshot{
-			ItemID:       itemID,
-			OldRow:       anim.oldRow,
-			OldCol:       anim.oldCol,
-			NewRow:       rowIdx,
-			NewCol:       colIdx,
-			Phase:        gridReflowReduceFade,
-			Progress:     k,
-			TranslateX:   0,
-			TranslateY:   0,
-			Opacity:      alpha,
-			ZIndex:       0,
-			Duration:     reduceMotionFadeDur,
-			InFlight:     true,
-			ReduceMotion: true,
-		})
-		return
-	}
+		if colIdx != nil {
+			cIdx = colIdx()
+		}
 
-	switch anim.kind {
-	case gridReflowSameRow:
-		k := ui.EaseInOut(raw)
-		tx := (anim.oldX - anim.newX) * (1 - k)
-		card.Translate(tx, 0).ZIndex(2)
-		emitGridReflowSnapshot(f.gridKey, gridReflowSnapshot{
-			ItemID:     itemID,
-			OldRow:     anim.oldRow,
-			OldCol:     anim.oldCol,
-			NewRow:     rowIdx,
-			NewCol:     colIdx,
-			Phase:      gridReflowSameRow,
-			Progress:   k,
-			TranslateX: tx,
-			TranslateY: 0,
-			Opacity:    1,
-			ZIndex:     2,
-			Duration:   anim.dur,
-			InFlight:   true,
-		})
+		anim := ctrl.st.anims[itemID]
+		if anim == nil || !anim.active || ctrl.staticExempt {
+			return gridReflowSnapshot{
+				ItemID:       itemID,
+				OldRow:       rIdx,
+				OldCol:       cIdx,
+				NewRow:       rIdx,
+				NewCol:       cIdx,
+				Phase:        gridReflowIdle,
+				Progress:     1,
+				Opacity:      1,
+				InFlight:     false,
+				ReduceMotion: ctrl.reduceMotion,
+				StaticExempt: ctrl.staticExempt,
+			}
+		}
 
-	case gridReflowCrossExit:
-		const split = float32(0.44)
-		oldRowDeltaY := anim.oldY - anim.newY
-		exitX, enterStartX := gridCrossRowBounds(anim, f.hostW)
-		if raw < split {
-			u := ui.EaseIn(clamp01(raw / split))
-			curX := anim.oldX + (exitX-anim.oldX)*u
-			tx := curX - anim.newX
-			ty := oldRowDeltaY
-			alpha := clamp01(1 - u)
-			card.Translate(tx, ty).Opacity(alpha).ZIndex(2)
-			emitGridReflowSnapshot(f.gridKey, gridReflowSnapshot{
+		elapsed := time.Duration(float64(ctrl.maxDur) * float64(rawClock))
+		if settled || anim.dur <= 0 || elapsed >= anim.dur {
+			anim.active = false
+			return gridReflowSnapshot{
 				ItemID:       itemID,
 				OldRow:       anim.oldRow,
 				OldCol:       anim.oldCol,
-				NewRow:       rowIdx,
-				NewCol:       colIdx,
-				Phase:        gridReflowCrossExit,
+				NewRow:       rIdx,
+				NewCol:       cIdx,
+				Phase:        gridReflowIdle,
+				Progress:     1,
+				Opacity:      1,
+				Duration:     anim.dur,
+				InFlight:     false,
+				ReduceMotion: ctrl.reduceMotion || anim.reduceMotionRun,
+			}
+		}
+
+		raw := clamp01(float32(elapsed) / float32(anim.dur))
+
+		if anim.reduceMotionRun || ctrl.reduceMotion {
+			k := ui.EaseOut(raw)
+			alpha := k
+			if anim.oldRow != anim.newRow || anim.oldCol != anim.newCol {
+				alpha = 0.2 + 0.8*k
+			}
+			return gridReflowSnapshot{
+				ItemID:       itemID,
+				OldRow:       anim.oldRow,
+				OldCol:       anim.oldCol,
+				NewRow:       rIdx,
+				NewCol:       cIdx,
+				Phase:        gridReflowReduceFade,
+				Progress:     k,
+				Opacity:      alpha,
+				Duration:     reduceMotionFadeDur,
+				InFlight:     true,
+				ReduceMotion: true,
+			}
+		}
+
+		switch anim.kind {
+		case gridReflowSameRow:
+			k := ui.EaseInOut(raw)
+			tx := (anim.oldX - anim.newX) * (1 - k)
+			return gridReflowSnapshot{
+				ItemID:     itemID,
+				OldRow:     anim.oldRow,
+				OldCol:     anim.oldCol,
+				NewRow:     rIdx,
+				NewCol:     cIdx,
+				Phase:      gridReflowSameRow,
+				Progress:   k,
+				TranslateX: tx,
+				TranslateY: 0,
+				Opacity:    1,
+				ZIndex:     2,
+				Duration:   anim.dur,
+				InFlight:   true,
+			}
+
+		case gridReflowCrossExit:
+			const split = float32(0.44)
+			oldRowDeltaY := anim.oldY - anim.newY
+			exitX, enterStartX := gridCrossRowBounds(anim, ctrl.hostW)
+			if raw < split {
+				u := ui.EaseIn(clamp01(raw / split))
+				curX := anim.oldX + (exitX-anim.oldX)*u
+				tx := curX - anim.newX
+				ty := oldRowDeltaY
+				alpha := clamp01(1 - u)
+				return gridReflowSnapshot{
+					ItemID:       itemID,
+					OldRow:       anim.oldRow,
+					OldCol:       anim.oldCol,
+					NewRow:       rIdx,
+					NewCol:       cIdx,
+					Phase:        gridReflowCrossExit,
+					Progress:     raw,
+					TranslateX:   tx,
+					TranslateY:   ty,
+					OldRowDeltaY: oldRowDeltaY,
+					Opacity:      alpha,
+					ZIndex:       2,
+					Duration:     anim.dur,
+					InFlight:     true,
+				}
+			}
+			u := motion.SoftEase(clamp01((raw - split) / (1 - split)))
+			curX := enterStartX + (anim.newX-enterStartX)*u
+			tx := curX - anim.newX
+			alpha := clamp01(u * 1.45)
+			return gridReflowSnapshot{
+				ItemID:       itemID,
+				OldRow:       anim.oldRow,
+				OldCol:       anim.oldCol,
+				NewRow:       rIdx,
+				NewCol:       cIdx,
+				Phase:        gridReflowCrossEnter,
 				Progress:     raw,
 				TranslateX:   tx,
-				TranslateY:   ty,
+				TranslateY:   0,
 				OldRowDeltaY: oldRowDeltaY,
 				Opacity:      alpha,
 				ZIndex:       2,
 				Duration:     anim.dur,
 				InFlight:     true,
-			})
-			return
-		}
-		u := motion.SoftEase(clamp01((raw - split) / (1 - split)))
-		curX := enterStartX + (anim.newX-enterStartX)*u
-		tx := curX - anim.newX
-		alpha := clamp01(u * 1.45)
-		card.Translate(tx, 0).Opacity(alpha).ZIndex(2)
-		emitGridReflowSnapshot(f.gridKey, gridReflowSnapshot{
-			ItemID:       itemID,
-			OldRow:       anim.oldRow,
-			OldCol:       anim.oldCol,
-			NewRow:       rowIdx,
-			NewCol:       colIdx,
-			Phase:        gridReflowCrossEnter,
-			Progress:     raw,
-			TranslateX:   tx,
-			TranslateY:   0,
-			OldRowDeltaY: oldRowDeltaY,
-			Opacity:      alpha,
-			ZIndex:       2,
-			Duration:     anim.dur,
-			InFlight:     true,
-		})
+			}
 
-	case gridReflowEnterNew:
-		k := motion.SoftEase(raw)
-		alpha := k
-		if f.hasMovingItems && !anim.fromEmpty {
-			// Spec §3: destination-only items fade in after surrounding displacement passes ~45%.
-			alpha = clamp01((raw - 0.35) / 0.65)
+		case gridReflowEnterNew:
+			k := motion.SoftEase(raw)
+			alpha := k
+			if ctrl.hasMovingItems && !anim.fromEmpty {
+				alpha = clamp01((raw - 0.35) / 0.65)
+			}
+			return gridReflowSnapshot{
+				ItemID:   itemID,
+				OldRow:   anim.oldRow,
+				OldCol:   anim.oldCol,
+				NewRow:   rIdx,
+				NewCol:   cIdx,
+				Phase:    gridReflowEnterNew,
+				Progress: k,
+				Opacity:  alpha,
+				ZIndex:   0,
+				Duration: anim.dur,
+				InFlight: true,
+			}
 		}
-		sc := 0.97 + 0.03*k
-		card.Opacity(alpha).Scale(sc, sc)
-		emitGridReflowSnapshot(f.gridKey, gridReflowSnapshot{
+
+		return gridReflowSnapshot{
 			ItemID:   itemID,
-			OldRow:   anim.oldRow,
-			OldCol:   anim.oldCol,
-			NewRow:   rowIdx,
-			NewCol:   colIdx,
-			Phase:    gridReflowEnterNew,
-			Progress: k,
-			Opacity:  alpha,
-			ZIndex:   0,
-			Duration: anim.dur,
-			InFlight: true,
-		})
-	}
+			OldRow:   rIdx,
+			OldCol:   cIdx,
+			NewRow:   rIdx,
+			NewCol:   cIdx,
+			Phase:    gridReflowIdle,
+			Progress: 1,
+			Opacity:  1,
+		}
+	})
+
+	card.Style(
+		style.ZIndex(func() int { return snapMemo.Get().ZIndex }),
+		ui.LiveOpacity(func() float32 { return snapMemo.Get().Opacity }),
+		ui.LivePose(func() style.Transform {
+			sn := snapMemo.Get()
+			if !sn.InFlight || sn.ReduceMotion {
+				return style.Transform{}
+			}
+			if sn.Phase == gridReflowEnterNew {
+				sc := 0.97 + 0.03*sn.Progress
+				return style.Transform{Scale: sc}
+			}
+			if sn.TranslateX == 0 && sn.TranslateY == 0 {
+				return style.Transform{}
+			}
+			return style.Transform{X: sn.TranslateX, Y: sn.TranslateY}
+		}),
+	)
+
+	ui.Effect(func() {
+		emitGridReflowSnapshot(ctrl.gridKey, snapMemo.Get())
+	})
+
+	return snapMemo
 }
+
+// --- Composited Drawer Continuity ---
 
 // drawerRevealSnapshot exposes per-frame GPU-composited drawer state to unit tests.
 type drawerRevealSnapshot struct {
@@ -2783,229 +3810,253 @@ func emitDrawerRevealSnapshot(key string, snap drawerRevealSnapshot) {
 	}
 }
 
-type breakpointFlagLocal struct {
-	hasPrev  bool
-	lastFlag bool
+type drawerRevealOpts struct {
+	Open         bool
+	ByKeyboard   bool
+	ReduceMotion bool
+	ResetNow     bool
+	StaticExempt bool
+	SlideX       float32
+	SlideY       float32
 }
 
-// detectBreakpointChanged returns true on the single frame where a responsive
-// breakpoint boolean flips (e.g. dock <-> overlay), enforcing spec §4 static exemption.
-func detectBreakpointChanged(host ui.Element, key string, flag bool) bool {
-	st := ui.Local(host, "bpc:"+key, func() breakpointFlagLocal { return breakpointFlagLocal{} })
-	if !st.hasPrev {
-		st.hasPrev, st.lastFlag = true, flag
-		return false
-	}
-	changed := st.lastFlag != flag
-	st.lastFlag = flag
-	return changed
-}
-
-type drawerRevealLocal struct {
+type drawerRevealState struct {
 	initialized     bool
 	wasOpen         bool
-	active          bool
-	startedAt       time.Time
 	dur             time.Duration
-	fromProg        float32
-	toProg          float32
-	curProg         float32
 	byKeyboard      bool
 	reduceMotionRun bool
+	staticExempt    bool
+	slideX          float32
+	slideY          float32
 }
 
-// evalDrawerReveal drives GPU-only composited slide/fade transitions for bottom and
-// narrow overlay drawers without animating layout width/height:
+type drawerRevealController struct {
+	Snapshot *ui.Memo[drawerRevealSnapshot]
+}
+
+func (c *drawerRevealController) Snap() drawerRevealSnapshot {
+	if c == nil || c.Snapshot == nil {
+		return drawerRevealSnapshot{}
+	}
+	return c.Snapshot.Get()
+}
+
+func (c *drawerRevealController) SnapPeek() drawerRevealSnapshot {
+	if c == nil || c.Snapshot == nil {
+		return drawerRevealSnapshot{}
+	}
+	return c.Snapshot.Peek()
+}
+
+// newDrawerReveal creates a reactive drawerRevealController driving GPU-only composited
+// slide/fade transitions for bottom and narrow overlay drawers without animating layout
+// width/height:
 //   - Normal motion: slides along motion.SoftEase at full Opacity=1.0 (opaque panel, no
 //     underlying text bleed-through), shorter on keyboard triggers, mid-flight reversals
-//     take over seamlessly from the live progress frame.
+//     take over seamlessly from the live progress frame with proportional duration.
 //   - ReduceMotion: removes all displacement (TranslateX/Y == 0) and performs a 150ms pure
 //     opacity fade (0 <-> 1).
-//   - Static exemption (window resize / breakpoint change) & resetNow: snaps immediately.
-func evalDrawerReveal(
-	c *ui.Context,
-	host ui.Element,
-	key string,
-	open, byKeyboard, reduceMotion, resetNow, staticExempt bool,
-	slideX, slideY float32,
-) drawerRevealSnapshot {
-	st := ui.Local(host, "drawer-reveal:"+key, func() drawerRevealLocal { return drawerRevealLocal{} })
-	now := c.Now()
-
-	emit := func(snap drawerRevealSnapshot) drawerRevealSnapshot {
-		emitDrawerRevealSnapshot(key, snap)
-		return snap
+//   - Static exemption (window resize / breakpoint change) & ResetNow: snaps immediately.
+func newDrawerReveal(key string, optsFn func() drawerRevealOpts) *drawerRevealController {
+	c := ui.Current()
+	initOpts := drawerRevealOpts{}
+	if optsFn != nil {
+		initOpts = ui.Untrack(optsFn)
+	}
+	initProg := boolToF32(initOpts.Open)
+	progAnim := ui.NewAnimated(initProg, ui.Animation{Duration: drawerOpenDur, Ease: motion.SoftEase})
+	rev := ui.NewSignal[uint64](0)
+	st := &drawerRevealState{
+		wasOpen:         initOpts.Open,
+		reduceMotionRun: initOpts.ReduceMotion,
+		slideX:          initOpts.SlideX,
+		slideY:          initOpts.SlideY,
 	}
 
-	if !st.initialized {
-		st.initialized = true
-		st.wasOpen = open
-		st.curProg = boolToF32(open)
-		st.fromProg = st.curProg
-		st.toProg = st.curProg
-		st.active = false
-	} else if resetNow || staticExempt {
-		st.wasOpen = open
-		st.active = false
-		st.curProg = boolToF32(open)
-		st.fromProg = st.curProg
-		st.toProg = st.curProg
-		st.byKeyboard = false
-		st.reduceMotionRun = reduceMotion
-		return emit(drawerRevealSnapshot{
-			Key:          key,
-			Open:         open,
-			Progress:     st.curProg,
-			Opacity:      st.curProg,
-			ScrimAlpha:   st.curProg,
-			Mounted:      open,
-			SettledOpen:  open,
-			InFlight:     false,
-			ReduceMotion: reduceMotion,
-			StaticExempt: staticExempt,
-		})
-	} else if open != st.wasOpen {
-		// Capture live progress before reversing mid-flight.
-		if st.active && st.dur > 0 {
-			el := now.Sub(st.startedAt)
-			if el < 0 {
-				el = 0
+	if optsFn != nil {
+		type drawerWatchKey struct {
+			opts drawerRevealOpts
+			osRM bool
+		}
+		ui.Watch(func() drawerWatchKey {
+			o := optsFn()
+			osRM := c.Preferences().ReduceMotion
+			return drawerWatchKey{opts: o, osRM: osRM}
+		}, func(cur, _ drawerWatchKey) {
+			o := cur.opts
+			rm := o.ReduceMotion || cur.osRM
+			st.slideX = o.SlideX
+			st.slideY = o.SlideY
+
+			if !st.initialized {
+				st.initialized = true
+				st.wasOpen = o.Open
+				st.reduceMotionRun = rm
+				st.staticExempt = o.StaticExempt
+				progAnim.Jump(boolToF32(o.Open))
+				rev.Set(rev.Peek() + 1)
+				return
 			}
-			if el >= st.dur {
-				st.curProg = st.toProg
-			} else {
-				raw := clamp01(float32(el) / float32(st.dur))
-				ease := motion.SoftEase(raw)
-				if st.reduceMotionRun || reduceMotion {
-					ease = ui.EaseOut(raw)
+
+			if o.ResetNow || o.StaticExempt {
+				st.wasOpen = o.Open
+				st.byKeyboard = false
+				st.reduceMotionRun = rm
+				st.staticExempt = o.StaticExempt
+				st.dur = 0
+				progAnim.Jump(boolToF32(o.Open))
+				rev.Set(rev.Peek() + 1)
+				return
+			}
+
+			st.staticExempt = false
+			if o.Open != st.wasOpen {
+				curProg := clamp01(progAnim.Peek())
+				toProg := boolToF32(o.Open)
+				st.wasOpen = o.Open
+				st.byKeyboard = o.ByKeyboard
+				st.reduceMotionRun = rm
+
+				baseDur := drawerOpenDur
+				switch {
+				case rm:
+					baseDur = reduceMotionFadeDur
+				case o.Open && o.ByKeyboard:
+					baseDur = drawerKeyOpenDur
+				case !o.Open:
+					baseDur = drawerCloseDur
 				}
-				st.curProg = clamp01(st.fromProg + (st.toProg-st.fromProg)*ease)
+				span := absF32(toProg - curProg)
+				switch {
+				case span < 0.01:
+					st.dur = 0
+					progAnim.Jump(toProg)
+				case span < 0.99:
+					scaled := time.Duration(float64(baseDur) * float64(span))
+					if scaled < 60*time.Millisecond {
+						scaled = 60 * time.Millisecond
+					}
+					st.dur = scaled
+					ease := motion.SoftEase
+					if rm {
+						ease = ui.EaseOut
+					}
+					progAnim.Animate(toProg, ui.Animation{Duration: scaled, Ease: ease, NonMotion: rm})
+				default:
+					st.dur = baseDur
+					ease := motion.SoftEase
+					if rm {
+						ease = ui.EaseOut
+					}
+					progAnim.Animate(toProg, ui.Animation{Duration: baseDur, Ease: ease, NonMotion: rm})
+				}
+				rev.Set(rev.Peek() + 1)
+				return
 			}
-		}
-		st.wasOpen = open
-		st.fromProg = st.curProg
-		st.toProg = boolToF32(open)
-		st.startedAt = now
-		st.active = true
-		st.byKeyboard = byKeyboard
-		st.reduceMotionRun = reduceMotion
-
-		baseDur := drawerOpenDur
-		switch {
-		case reduceMotion:
-			baseDur = reduceMotionFadeDur
-		case open && byKeyboard:
-			baseDur = drawerKeyOpenDur
-		case !open:
-			baseDur = drawerCloseDur
-		}
-		span := absF32(st.toProg - st.fromProg)
-		if span < 0.01 {
-			st.active = false
-			st.curProg = st.toProg
-			st.dur = 0
-		} else if span < 0.99 {
-			scaled := time.Duration(float64(baseDur) * float64(span))
-			if scaled < 60*time.Millisecond {
-				scaled = 60 * time.Millisecond
-			}
-			st.dur = scaled
-		} else {
-			st.dur = baseDur
-		}
-	}
-
-	if st.active {
-		el := now.Sub(st.startedAt)
-		if el < 0 {
-			el = 0
-		}
-		if st.dur <= 0 || el >= st.dur {
-			st.curProg = st.toProg
-			st.active = false
-		} else {
-			raw := clamp01(float32(el) / float32(st.dur))
-			ease := motion.SoftEase(raw)
-			if st.reduceMotionRun || reduceMotion {
-				ease = ui.EaseOut(raw)
-			}
-			st.curProg = clamp01(st.fromProg + (st.toProg-st.fromProg)*ease)
-			c.AnimationFrame()
-		}
-	}
-
-	prog := st.curProg
-	mounted := open || st.active || prog > 0.005
-	settledOpen := open && !st.active && prog >= 0.995
-	rm := st.reduceMotionRun || reduceMotion
-
-	if !mounted {
-		return emit(drawerRevealSnapshot{
-			Key:          key,
-			Open:         open,
-			Progress:     0,
-			Opacity:      0,
-			ScrimAlpha:   0,
-			Mounted:      false,
-			SettledOpen:  false,
-			InFlight:     false,
-			Duration:     st.dur,
-			KeyboardRun:  st.byKeyboard,
-			ReduceMotion: rm,
+			rev.Set(rev.Peek() + 1)
 		})
 	}
-	if settledOpen {
-		return emit(drawerRevealSnapshot{
-			Key:          key,
-			Open:         open,
-			Progress:     1,
-			TranslateX:   0,
-			TranslateY:   0,
-			Opacity:      1,
-			ScrimAlpha:   1,
-			Mounted:      true,
-			SettledOpen:  true,
-			InFlight:     false,
-			Duration:     st.dur,
-			KeyboardRun:  st.byKeyboard,
-			ReduceMotion: rm,
-		})
-	}
-	if rm {
-		return emit(drawerRevealSnapshot{
+
+	snapMemo := ui.NewMemo(func() drawerRevealSnapshot {
+		prog := clamp01(progAnim.Get())
+		inFlight := !progAnim.Settled()
+		_ = rev.Get()
+
+		open := st.wasOpen
+		rm := st.reduceMotionRun
+		if st.staticExempt {
+			return drawerRevealSnapshot{
+				Key:          key,
+				Open:         open,
+				Progress:     prog,
+				Opacity:      prog,
+				ScrimAlpha:   prog,
+				Mounted:      open,
+				SettledOpen:  open,
+				InFlight:     false,
+				ReduceMotion: rm,
+				StaticExempt: true,
+			}
+		}
+
+		mounted := open || inFlight || prog > 0.005
+		settledOpen := open && !inFlight && prog >= 0.995
+
+		if !mounted {
+			return drawerRevealSnapshot{
+				Key:          key,
+				Open:         open,
+				Progress:     0,
+				Opacity:      0,
+				ScrimAlpha:   0,
+				Mounted:      false,
+				SettledOpen:  false,
+				InFlight:     false,
+				Duration:     st.dur,
+				KeyboardRun:  st.byKeyboard,
+				ReduceMotion: rm,
+			}
+		}
+		if settledOpen {
+			return drawerRevealSnapshot{
+				Key:          key,
+				Open:         open,
+				Progress:     1,
+				TranslateX:   0,
+				TranslateY:   0,
+				Opacity:      1,
+				ScrimAlpha:   1,
+				Mounted:      true,
+				SettledOpen:  true,
+				InFlight:     false,
+				Duration:     st.dur,
+				KeyboardRun:  st.byKeyboard,
+				ReduceMotion: rm,
+			}
+		}
+		if rm {
+			return drawerRevealSnapshot{
+				Key:          key,
+				Open:         open,
+				Progress:     prog,
+				TranslateX:   0,
+				TranslateY:   0,
+				Opacity:      prog,
+				ScrimAlpha:   prog,
+				Mounted:      true,
+				SettledOpen:  false,
+				InFlight:     inFlight,
+				Duration:     reduceMotionFadeDur,
+				KeyboardRun:  st.byKeyboard,
+				ReduceMotion: true,
+			}
+		}
+
+		// Normal composited slide: keep expanded drawer surface fully opaque (Opacity=1)
+		// so underlying conversation text never bleeds through during travel.
+		return drawerRevealSnapshot{
 			Key:          key,
 			Open:         open,
 			Progress:     prog,
-			TranslateX:   0,
-			TranslateY:   0,
-			Opacity:      prog,
+			TranslateX:   (1 - prog) * st.slideX,
+			TranslateY:   (1 - prog) * st.slideY,
+			Opacity:      1,
 			ScrimAlpha:   prog,
 			Mounted:      true,
 			SettledOpen:  false,
-			InFlight:     st.active,
-			Duration:     reduceMotionFadeDur,
+			InFlight:     inFlight,
+			Duration:     st.dur,
 			KeyboardRun:  st.byKeyboard,
-			ReduceMotion: true,
-		})
-	}
-
-	// Normal composited slide: keep expanded drawer surface fully opaque (Opacity=1)
-	// so underlying conversation text never bleeds through during travel.
-	return emit(drawerRevealSnapshot{
-		Key:          key,
-		Open:         open,
-		Progress:     prog,
-		TranslateX:   (1 - prog) * slideX,
-		TranslateY:   (1 - prog) * slideY,
-		Opacity:      1,
-		ScrimAlpha:   prog,
-		Mounted:      true,
-		SettledOpen:  false,
-		InFlight:     st.active,
-		Duration:     st.dur,
-		KeyboardRun:  st.byKeyboard,
-		ReduceMotion: false,
+			ReduceMotion: false,
+		}
 	})
+
+	ui.Effect(func() {
+		emitDrawerRevealSnapshot(key, snapMemo.Get())
+	})
+
+	return &drawerRevealController{Snapshot: snapMemo}
 }
 
 type drawerFocusStore struct {
@@ -3153,6 +4204,8 @@ func (s *desktop) consumeNarrowSidebarRestoreTrigger(el ui.Element) {
 	}
 }
 
+// --- Modal Accessibility Telemetry ---
+
 // modalA11ySnapshot exposes modal/dialog transition properties to Section 5 audit tests.
 type modalA11ySnapshot struct {
 	Key             string
@@ -3161,94 +4214,120 @@ type modalA11ySnapshot struct {
 	ReduceMotion    bool
 }
 
-func emitModalA11ySnapshot(key string, tr ui.ElementTransition, reduceMotion bool) {
+func emitModalA11ySnapshot(key string, tr style.Attr, reduceMotion bool) {
 	if testModalA11yObserver == nil {
 		return
 	}
-	hasDisp := tr.Position || tr.Width || tr.Height
-	if tr.Enter != nil && (tr.Enter.X != 0 || tr.Enter.Y != 0 || (tr.Enter.Scale != 0 && tr.Enter.Scale != 1)) {
-		hasDisp = true
-	}
-	if tr.Exit != nil && (tr.Exit.X != 0 || tr.Exit.Y != 0 || (tr.Exit.Scale != 0 && tr.Exit.Scale != 1)) {
-		hasDisp = true
-	}
+	m := lookupTransitionMeta(tr, reduceMotion)
 	testModalA11yObserver(key, modalA11ySnapshot{
 		Key:             key,
-		Duration:        tr.Duration,
-		HasDisplacement: hasDisp,
+		Duration:        m.Duration,
+		HasDisplacement: m.HasDisplacement,
 		ReduceMotion:    reduceMotion,
 	})
 }
 
-// liquidModalPanelTransition returns motion.Modal() normally, or a 150ms pure opacity
-// fade with zero scale/Y displacement under ReduceMotion (spec §5).
-func liquidModalPanelTransition(p palette, reduceMotion bool) ui.ElementTransition {
-	if p.Transition.Duration < 0 {
-		return ui.ElementTransition{Duration: -1}
-	}
-	if reduceMotion {
-		return reduceMotionFadeTransition()
-	}
-	return motion.Modal()
-}
+// --- Quota Indicators & Reveal Choreography ---
 
 // quotaSpinnerIcon renders a smoothly rotating LoaderCircle while active and
-// switches cleanly back to a static idleIcon (0 FPS) once settled.
-func (s *desktop) quotaSpinnerIcon(c *ui.Context, host ui.Element, key string, size float32, col ui.Color, active bool, idleIcon *ui.SVG, reduceMotion bool) {
-	start := ui.Local(host, key+"-spin", func() *time.Time { t := time.Time{}; return &t })
-	if !active {
-		**start = time.Time{}
-		ui.Icon(c, idleIcon).FontSize(size).TextColor(col).Shrink(0)
-		return
-	}
-	ic := ui.Icon(c, kubai.LoaderCircle()).FontSize(size).TextColor(col).Shrink(0)
-	if reduceMotion || s.themeWave.active {
-		return
-	}
-	now := c.Now()
-	if (**start).IsZero() {
-		**start = now
-	}
-	elapsedMs := float64(now.Sub(**start).Milliseconds())
-	if elapsedMs < 0 {
-		elapsedMs = 0
-	}
-	angle := float32(math.Mod(elapsedMs, 900.0) / 900.0 * 360.0)
-	ic.Rotate(angle)
-	c.AnimationFrame()
+// switches cleanly back to a static idleIcon (0 FPS) once settled or under ReduceMotion.
+func (s *desktop) quotaSpinnerIcon(
+	size float32,
+	col func() style.Color,
+	active func() bool,
+	idleIcon *ui.SVG,
+	reduceMotion func() bool,
+) {
+	ui.Show(active, func() {
+		ui.Show(func() bool {
+			rm := s.reduceMotion()
+			if reduceMotion != nil && reduceMotion() {
+				rm = true
+			}
+			return !rm && !s.themeWaveActive()
+		}, func() {
+			spin := ui.Loop(900*time.Millisecond, ui.Linear)
+			ui.Icon(kubai.LoaderCircle()).Style(
+				style.FontSize(size),
+				style.TextColor(col),
+				style.NoShrink(true),
+				ui.LivePose(func() style.Transform {
+					return style.Transform{Rotate: spin.Get() * 360}
+				}),
+			)
+		}, func() {
+			ui.Icon(kubai.LoaderCircle()).Style(
+				style.FontSize(size),
+				style.TextColor(col),
+				style.NoShrink(true),
+			)
+		})
+	}, func() {
+		ui.Icon(idleIcon).Style(
+			style.FontSize(size),
+			style.TextColor(col),
+			style.NoShrink(true),
+		)
+	})
 }
 
 // quotaQueryShimmerBarOn renders a compact 3px indeterminate sweeping accent bar
 // wrapped in a smooth height disclosure while a provider quota query is in flight.
 // Runs paint-only at 30 FPS while active and settles strictly to 0 FPS when done.
-func (s *desktop) quotaQueryShimmerBarOn(c *ui.Context, host ui.Element, p palette, key string, active, reduceMotion bool, topPad, bottomPad float32) {
-	start := ui.Local(host, key+"-shimmer-start", func() *time.Time { t := time.Time{}; return &t })
-	if active {
-		if (**start).IsZero() {
-			**start = c.Now()
-		}
-	} else {
-		**start = time.Time{}
-	}
-	s.animatedDisclosureOn(c, host, key+"-shimmer-fold", active, reduceMotion, func() {
-		wrap := ui.Box(c).FillWidth().Padding(topPad, 0, bottomPad, 0).Shrink(0)
+func (s *desktop) quotaQueryShimmerBarOn(
+	pal func() palette,
+	key string,
+	active, reduceMotion func() bool,
+	topPad, bottomPad float32,
+) {
+	var startAt time.Time
+	var isActive bool
+	var isRM bool
+
+	s.animatedDisclosure(key+"-shimmer-fold", active, reduceMotion, func() {
+		wrap := ui.Box().Style(
+			style.Width(style.Fill),
+			style.Padding(topPad, 0, bottomPad, 0),
+			style.NoShrink(true),
+		)
 		wrap.Children(func() {
-			track := ui.Box(c.Key(key + "-shimmer-track")).FillWidth().Height(3).Shrink(0)
-			startAt := **start
-			isActive := active
-			rm := reduceMotion || s.themeWave.active
-			accent := p.Accent
-			trackCol := p.Accent.Alpha(0.14)
-			if p.Dark {
-				trackCol = p.Accent.Alpha(0.18)
-			}
+			track := ui.Box().Key(key+"-shimmer-track").Style(
+				style.Width(style.Fill),
+				style.Height(3),
+				style.NoShrink(true),
+			)
+			ui.Effect(func() {
+				c := ui.Current()
+				act := active != nil && active()
+				rm := s.reduceMotionIn(c) || s.themeWaveActive()
+				if reduceMotion != nil && reduceMotion() {
+					rm = true
+				}
+				if pal != nil {
+					_ = pal()
+				}
+				if act && startAt.IsZero() {
+					startAt = c.Now()
+				} else if !act {
+					startAt = time.Time{}
+				}
+				isActive = act
+				isRM = rm
+				track.Repaint()
+			})
 			track.Draw(func(pt *ui.Painter, r ui.Rect) {
-				if r.W <= 1 || r.H <= 0.5 {
+				if r.W <= 1 || r.H <= 0.5 || pal == nil {
 					return
 				}
+				p := ui.Untrack(pal)
 				rad := r.H / 2
+				accent := p.Accent
+				trackCol := p.Accent.Alpha(0.14)
+				if p.Dark {
+					trackCol = p.Accent.Alpha(0.18)
+				}
 				pt.Fill(r, trackCol, rad)
-				if rm {
+				if isRM || pt.ReduceMotion() {
 					bw := r.W * 0.44
 					pt.Fill(ui.Rect{X: r.X + (r.W-bw)*0.5, Y: r.Y, W: bw, H: r.H}, accent.Alpha(0.55), rad)
 					return
@@ -3275,104 +4354,82 @@ func (s *desktop) quotaQueryShimmerBarOn(c *ui.Context, host ui.Element, p palet
 	})
 }
 
-type quotaRevealLocal struct {
-	hadBuckets bool
-	wasProbing bool
-	revealAt   time.Time
+// quotaRevealHandle exposes reactive entrance timestamps and 0..1 cubic ease-out progress
+// when per-runtime quota buckets arrive or finish probing.
+type quotaRevealHandle struct {
+	EnterAt    *ui.Signal[time.Time]
+	RevealProg *ui.Animated
 }
 
 // trackQuotaReveal observes per-runtime bucket arrival (!hadBuckets -> hasBuckets)
-// and probe completion (wasProbing -> !probing && hasBuckets) on host using the
-// deterministic UI clock c.Now(), returning:
-//   - enterAt: timestamp passed to animatedFluidFuelBar / cockpitArcGauge so gauges
-//     sweep smoothly from 0% when quota arrives or refreshes
-//   - revealProg: 0..1 ease-out entrance progress for fading/gliding newly arrived
-//     quota content into place (settles cleanly to 1.0 at 0 FPS).
+// and probe completion (wasProbing -> !probing && hasBuckets) using ui.Watch +
+// ui.NewAnimated, settling strictly to 1.0 at 0 FPS.
 func (s *desktop) trackQuotaReveal(
-	c *ui.Context,
-	host ui.Element,
-	key string,
-	hasBuckets, probing, reduceMotion bool,
-	fallbackEnterAt time.Time,
-) (time.Time, float32) {
-	st := ui.Local(host, key, func() *quotaRevealLocal {
-		return &quotaRevealLocal{
-			hadBuckets: hasBuckets,
-			wasProbing: probing,
+	hasBuckets, probing, reduceMotion func() bool,
+	fallbackEnterAt func() time.Time,
+) *quotaRevealHandle {
+	c := ui.Current()
+	initEnter := time.Time{}
+	if fallbackEnterAt != nil {
+		initEnter = ui.Untrack(fallbackEnterAt)
+	}
+	enterAt := ui.NewSignal(initEnter)
+	revealProg := ui.NewAnimated(1, ui.Animation{Duration: quotaRevealDur, Ease: cubicEaseOut})
+
+	type quotaStateKey struct {
+		hasBuckets bool
+		probing    bool
+		rm         bool
+	}
+	initialized := false
+	var lastRevealAt time.Time
+	ui.Watch(func() quotaStateKey {
+		hb := hasBuckets != nil && hasBuckets()
+		pr := probing != nil && probing()
+		rm := s.reduceMotionIn(c) || s.themeWaveActive()
+		if reduceMotion != nil && reduceMotion() {
+			rm = true
+		}
+		return quotaStateKey{hasBuckets: hb, probing: pr, rm: rm}
+	}, func(cur, prev quotaStateKey) {
+		if !initialized {
+			initialized = true
+			if cur.rm {
+				enterAt.Set(time.Time{})
+				revealProg.Jump(1)
+			}
+			return
+		}
+		if cur.rm {
+			enterAt.Set(time.Time{})
+			revealProg.Jump(1)
+			return
+		}
+		justArrived := !prev.hasBuckets && cur.hasBuckets
+		justFinishedProbe := prev.probing && !cur.probing && cur.hasBuckets
+		if justArrived || justFinishedProbe {
+			lastRevealAt = c.Now()
+			revealProg.Jump(0)
+			revealProg.Animate(1, ui.Animation{Duration: quotaRevealDur, Ease: cubicEaseOut})
+		}
+		fb := time.Time{}
+		if fallbackEnterAt != nil {
+			fb = ui.Untrack(fallbackEnterAt)
+		}
+		if !lastRevealAt.IsZero() && lastRevealAt.After(fb) {
+			enterAt.Set(lastRevealAt)
+		} else {
+			enterAt.Set(fb)
 		}
 	})
-	now := c.Now()
-	justArrived := !(*st).hadBuckets && hasBuckets
-	justFinishedProbe := (*st).wasProbing && !probing && hasBuckets
-	if justArrived || justFinishedProbe {
-		if !reduceMotion && !s.themeWave.active {
-			(*st).revealAt = now
-		}
-	}
-	(*st).hadBuckets = hasBuckets
-	(*st).wasProbing = probing
 
-	if reduceMotion || s.themeWave.active {
-		return time.Time{}, 1
-	}
-
-	enterAt := fallbackEnterAt
-	if !(*st).revealAt.IsZero() && (*st).revealAt.After(enterAt) {
-		enterAt = (*st).revealAt
-	}
-
-	revealProg := float32(1)
-	if !(*st).revealAt.IsZero() {
-		elapsed := now.Sub((*st).revealAt)
-		if elapsed < 0 {
-			revealProg = 0
-			c.AnimationFrame()
-		} else if elapsed < quotaRevealDur {
-			frac := clamp01(float32(elapsed) / float32(quotaRevealDur))
-			inv := 1 - frac
-			revealProg = 1 - inv*inv*inv
-			c.AnimationFrame()
-		}
-	}
-	return enterAt, revealProg
-}
-
-// quotaCardEnterTransition returns a refined entrance transition for dynamically
-// appearing quota cards and chips (skipped under ReduceMotion / theme wave).
-func (s *desktop) quotaCardEnterTransition(reduceMotion bool) ui.ElementTransition {
-	if reduceMotion || s.themeWave.active {
-		return ui.ElementTransition{Duration: -1}
-	}
-	return ui.ElementTransition{
-		Enter: &ui.Motion{
-			Opacity: 0,
-			Scale:   0.975,
-			Y:       6,
-		},
-		Duration: 260 * time.Millisecond,
-		Ease:     disclosureOpenEase,
+	return &quotaRevealHandle{
+		EnterAt:    enterAt,
+		RevealProg: revealProg,
 	}
 }
 
-// withEnterMotion clones base and attaches a smooth mount-entrance motion unless
-// ReduceMotion or a theme wave is active.
-func (s *desktop) withEnterMotion(base ui.ElementTransition, reduceMotion bool, enter ui.Motion) ui.ElementTransition {
-	if reduceMotion || s.themeWave.active || base.Duration < 0 {
-		return base
-	}
-	t := base
-	if t.Duration == 0 {
-		t.Duration = 220 * time.Millisecond
-	}
-	if t.Ease == nil {
-		t.Ease = disclosureOpenEase
-	}
-	m := enter
-	t.Enter = &m
-	return t
-}
-
-// settingsStatusLabel returns a localized short status string for querying states.
+// queryingQuotaLabel returns a localized short status string for querying states.
 func (s *desktop) queryingQuotaLabel() string {
 	if s.isZH() {
 		return "正在查询配额…"

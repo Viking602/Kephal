@@ -12,6 +12,7 @@ import (
 	"kephal/internal/browser"
 	"kephal/internal/domain"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -113,14 +114,14 @@ func TestBrowserFastInputAndCursorBypass(t *testing.T) {
 	h.setVisibleTab(7)
 	h.setFastInputState(7)
 	h.recordSurfaceBox(7, ui.Rect{X: 100, Y: 50, W: 800, H: 600})
-	h.recordBuiltCursor(ui.CursorDefault)
+	h.recordBuiltCursor(style.CursorDefault)
 
 	var sent []browser.HostMsg
 	h.sendHook = func(msg browser.HostMsg) { sent = append(sent, msg) }
 
-	var asyncCursors, syncCursors []ui.Cursor
-	h.setNativeCursor = func(c uint8) { asyncCursors = append(asyncCursors, ui.Cursor(c)) }
-	h.setNativeCursorNow = func(c uint8) { syncCursors = append(syncCursors, ui.Cursor(c)) }
+	var asyncCursors, syncCursors []style.CursorShape
+	h.setNativeCursor = func(c uint8) { asyncCursors = append(asyncCursors, style.CursorShape(c)) }
+	h.setNativeCursorNow = func(c uint8) { syncCursors = append(syncCursors, style.CursorShape(c)) }
 
 	// 1. Wheel inside unoccluded browser bypasses MyGo runtime and sends local coords.
 	if !h.handleFastSurfaceEvent(browserSurfaceInputEvent{
@@ -152,7 +153,7 @@ func TestBrowserFastInputAndCursorBypass(t *testing.T) {
 	if needRebuild := h.handleCursorUpdate(7, browser.CursorPointer); needRebuild {
 		t.Fatal("OnCursor inside fast surface must not request a full s.view() rebuild")
 	}
-	if len(asyncCursors) != 1 || asyncCursors[0] != ui.CursorPointer {
+	if len(asyncCursors) != 1 || asyncCursors[0] != style.CursorPointer {
 		t.Fatalf("expected native cursor Pointer, got %v", asyncCursors)
 	}
 
@@ -168,7 +169,7 @@ func TestBrowserFastInputAndCursorBypass(t *testing.T) {
 	if h.handleFastSurfaceEvent(browserSurfaceInputEvent{kind: fastEventPointerMove, x: 20, y: 20}) {
 		t.Fatal("PointerMove leaving browser must pass through to MyGo")
 	}
-	if len(syncCursors) != 1 || syncCursors[0] != ui.CursorDefault {
+	if len(syncCursors) != 1 || syncCursors[0] != style.CursorDefault {
 		t.Fatalf("expected sync cursor restore to Default on leave, got %v", syncCursors)
 	}
 
@@ -176,7 +177,7 @@ func TestBrowserFastInputAndCursorBypass(t *testing.T) {
 	if h.handleFastSurfaceEvent(browserSurfaceInputEvent{kind: fastEventPointerMove, x: 200, y: 120}) {
 		t.Fatal("first PointerMove entering browser must pass through to MyGo once")
 	}
-	if len(asyncCursors) != 2 || asyncCursors[1] != ui.CursorPointer {
+	if len(asyncCursors) != 2 || asyncCursors[1] != style.CursorPointer {
 		t.Fatalf("expected entry to re-apply cached CEF cursor Pointer, got %v", asyncCursors)
 	}
 
@@ -267,6 +268,7 @@ func TestBrowserSurfacePacerSmoothsBunchedCEFDelivery(t *testing.T) {
 			}
 
 			h := newBrowserSurfaceHub()
+			h.updateTextureFn = mockBrowserTextureUpdater
 			h.nowFn = func() time.Time { return now }
 			h.afterFunc = func(d time.Duration, fn func()) paceTimerHandle {
 				ft := &fakePaceTimer{due: now.Add(d), fn: fn}
@@ -451,6 +453,7 @@ func TestBrowserSurfacePacerHoldsEarlyRepaintAndSettlesIdle(t *testing.T) {
 	wakes := 0
 
 	h := newBrowserSurfaceHub()
+	h.updateTextureFn = mockBrowserTextureUpdater
 	h.nowFn = func() time.Time { return now }
 	h.afterFunc = func(d time.Duration, fn func()) paceTimerHandle {
 		ft := &fakePaceTimer{due: now.Add(d), fn: fn}

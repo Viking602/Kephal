@@ -18,7 +18,8 @@ func TestBrowserTabTitleChangeTransitionsWidthCloseAndPlusInLockstep(t *testing.
 	s.snapshot.Approvals = nil
 	s.page = wsPageBrowser
 	s.wsOpenTabs = []int{wsPageBrowser}
-	v := &s.panel(s.selected).browser
+	pv := s.panel(s.selected)
+	v := &pv.browser
 	v.loaded, v.lastThreadID, v.activeTabID = true, s.selected, 10
 	v.engine.Status = browser.EngineReady
 	v.tabs = []browser.TabRecord{{
@@ -29,7 +30,7 @@ func TestBrowserTabTitleChangeTransitionsWidthCloseAndPlusInLockstep(t *testing.
 		},
 	}}
 
-	tt := ui.NewTester(s.view, 1440, 820)
+	tt, post := newTesterWithPost(s.view, 1440, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	settleFrames(t, tt, 600*time.Millisecond)
 
@@ -54,8 +55,11 @@ func TestBrowserTabTitleChangeTransitionsWidthCloseAndPlusInLockstep(t *testing.
 	baseGap := wideAddX - wideCloseX
 
 	// Navigate to a shorter title ("Google"), matching the user's screenshot transition.
-	v.tabs[0].Snapshot.URL = "https://www.google.com/"
-	v.tabs[0].Snapshot.Title = "Google"
+	post(func() {
+		v.tabs[0].Snapshot.URL = "https://www.google.com/"
+		v.tabs[0].Snapshot.Title = "Google"
+		pv.bumpBrowser()
+	})
 	tt.Frame()
 	tt.Advance(65 * time.Millisecond)
 
@@ -81,13 +85,16 @@ func TestBrowserTabTitleChangeTransitionsWidthCloseAndPlusInLockstep(t *testing.
 	if math.Abs(float64(midGap-baseGap)) > 2.5 {
 		t.Fatalf("expected + button and close button to stay in lockstep, gap wide=%.1f mid=%.1f narrow=%.1f", baseGap, midGap, narrowAddX-narrowCloseX)
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected tab transition to settle cleanly to 0 FPS")
 	}
 
 	// Reverse transition: narrow ("Google") -> wide ("Google Doodles - Google").
-	v.tabs[0].Snapshot.URL = "https://doodles.google/"
-	v.tabs[0].Snapshot.Title = "Google Doodles - Google"
+	post(func() {
+		v.tabs[0].Snapshot.URL = "https://doodles.google/"
+		v.tabs[0].Snapshot.Title = "Google Doodles - Google"
+		pv.bumpBrowser()
+	})
 	tt.Frame()
 	tt.Advance(65 * time.Millisecond)
 	growW, growCloseX, growAddX := measure("Google Doodles - Google")
@@ -101,14 +108,17 @@ func TestBrowserTabTitleChangeTransitionsWidthCloseAndPlusInLockstep(t *testing.
 		t.Fatalf("expected + button to glide right on expand, got narrow=%.1f mid=%.1f wide=%.1f", narrowAddX, growAddX, wideAddX)
 	}
 	settleFrames(t, tt, 700*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected expand transition to settle cleanly to 0 FPS")
 	}
 
 	// Under ReduceMotion, width changes snap immediately without animating.
-	s.prefs.ReduceMotion = true
+	post(func() { s.setReduceMotionPref(true) })
 	tt.Frame()
-	v.tabs[0].Snapshot.Title = "Google"
+	post(func() {
+		v.tabs[0].Snapshot.Title = "Google"
+		pv.bumpBrowser()
+	})
 	tt.Frame()
 	rmW, _, rmAddX := measure("Google")
 	if math.Abs(float64(rmW-narrowW)) > 1 || math.Abs(float64(rmAddX-narrowAddX)) > 1 {

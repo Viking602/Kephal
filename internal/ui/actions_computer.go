@@ -47,6 +47,7 @@ func (s *desktop) loadComputerStatus(freshProbe bool) {
 		return
 	}
 	s.computer.loading = true
+	s.bumpComputer()
 	go func() {
 		var st domain.ComputerState
 		timeout := 12 * time.Second
@@ -61,6 +62,7 @@ func (s *desktop) loadComputerStatus(freshProbe bool) {
 		s.post(func() {
 			s.computer.loading = false
 			if err != nil {
+				s.bumpComputer()
 				s.pushErrorToast(err.Error())
 				return
 			}
@@ -68,6 +70,8 @@ func (s *desktop) loadComputerStatus(freshProbe bool) {
 			s.computer.state = st
 			s.runtimeSettings.ComputerUse = st.Config
 			s.settingsDraft.ComputerUse = st.Config
+			s.bumpComputer()
+			s.bumpSettings()
 			if st.Install.Status == "running" {
 				s.ensureComputerInstallPoll()
 			}
@@ -100,6 +104,7 @@ func (s *desktop) toggleComputerUse(want bool) {
 	if !want {
 		s.computer.waitingForPermissions = false
 		s.computer.autoEnableAfterInstall = false
+		s.bumpComputer()
 		s.setComputerEnabled(false)
 		return
 	}
@@ -107,12 +112,14 @@ func (s *desktop) toggleComputerUse(want bool) {
 	// Turning ON: if cua-driver isn't installed yet, start install and auto-enable on completion.
 	if s.computer.loaded && !s.computer.state.Status.Installed {
 		s.computer.autoEnableAfterInstall = true
+		s.bumpComputer()
 		s.startComputerInstall()
 		return
 	}
 
 	// Probe fresh status + permissions before enabling so macOS TCC is verified accurately.
 	s.computer.toggling = true
+	s.bumpComputer()
 	go func() {
 		var st domain.ComputerState
 		ctx, cancel := context.WithTimeout(s.ctx, 18*time.Second)
@@ -123,6 +130,7 @@ func (s *desktop) toggleComputerUse(want bool) {
 		s.post(func() {
 			s.computer.toggling = false
 			if err != nil {
+				s.bumpComputer()
 				s.pushErrorToast(err.Error())
 				return
 			}
@@ -130,16 +138,19 @@ func (s *desktop) toggleComputerUse(want bool) {
 			s.computer.state = st
 			if !st.Status.Installed {
 				s.computer.autoEnableAfterInstall = true
+				s.bumpComputer()
 				s.startComputerInstall()
 				return
 			}
 			if st.Status.PermissionState.Required && st.Status.PermissionState.Status != domain.PermGranted {
 				s.computer.waitingForPermissions = true
+				s.bumpComputer()
 				s.pushInfoToast(s.tr("Grant macOS permissions to CuaDriver below — Computer Automation will enable automatically once ready."))
 				s.startComputerPermissionPoll()
 				return
 			}
 			s.computer.waitingForPermissions = false
+			s.bumpComputer()
 			s.setComputerEnabled(true)
 		})
 	}()
@@ -150,6 +161,7 @@ func (s *desktop) setComputerEnabled(enabled bool) {
 		return
 	}
 	s.computer.toggling = true
+	s.bumpComputer()
 	go func() {
 		var st domain.ComputerState
 		ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
@@ -160,6 +172,7 @@ func (s *desktop) setComputerEnabled(enabled bool) {
 		s.post(func() {
 			s.computer.toggling = false
 			if err != nil {
+				s.bumpComputer()
 				s.pushErrorToast(err.Error())
 				return
 			}
@@ -173,6 +186,8 @@ func (s *desktop) setComputerEnabled(enabled bool) {
 			} else {
 				s.pushSaveToast(s.tr("Computer Automation disabled."))
 			}
+			s.bumpComputer()
+			s.bumpSettings()
 		})
 	}()
 }
@@ -183,6 +198,7 @@ func (s *desktop) checkComputerUpdate(force bool) {
 	}
 	s.computer.checkingUpdate = true
 	s.computer.err = ""
+	s.bumpComputer()
 	go func() {
 		var upd domain.ComputerUpdateInfo
 		ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
@@ -191,10 +207,12 @@ func (s *desktop) checkComputerUpdate(force bool) {
 		s.post(func() {
 			s.computer.checkingUpdate = false
 			if err != nil {
+				s.bumpComputer()
 				s.pushErrorToast(err.Error())
 				return
 			}
 			s.computer.state.Update = upd
+			s.bumpComputer()
 			if upd.Error != "" {
 				s.pushErrorToast(upd.Error)
 			} else if upd.UpdateAvailable {
@@ -211,6 +229,7 @@ func (s *desktop) startComputerInstall() {
 		return
 	}
 	s.computer.err = ""
+	s.bumpComputer()
 	s.pushInfoToast(s.tr("Installing cua-driver…"))
 	go func() {
 		var job domain.ComputerInstallJob
@@ -221,9 +240,11 @@ func (s *desktop) startComputerInstall() {
 			if err != nil {
 				s.pushErrorToast(err.Error())
 				s.computer.autoEnableAfterInstall = false
+				s.bumpComputer()
 				return
 			}
 			s.computer.state.Install = job
+			s.bumpComputer()
 			s.ensureComputerInstallPoll()
 		})
 	}()
@@ -234,6 +255,7 @@ func (s *desktop) startComputerUpdate(targetVersion string) {
 		return
 	}
 	s.computer.err = ""
+	s.bumpComputer()
 	s.pushInfoToast(s.tr("Updating cua-driver…"))
 	go func() {
 		var job domain.ComputerInstallJob
@@ -246,6 +268,7 @@ func (s *desktop) startComputerUpdate(targetVersion string) {
 				return
 			}
 			s.computer.state.Install = job
+			s.bumpComputer()
 			s.ensureComputerInstallPoll()
 		})
 	}()
@@ -256,6 +279,7 @@ func (s *desktop) cancelComputerInstall() {
 		return
 	}
 	s.computer.autoEnableAfterInstall = false
+	s.bumpComputer()
 	go func() {
 		var job domain.ComputerInstallJob
 		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
@@ -263,6 +287,7 @@ func (s *desktop) cancelComputerInstall() {
 		cancel()
 		s.post(func() {
 			s.computer.state.Install = job
+			s.bumpComputer()
 		})
 	}()
 }
@@ -272,6 +297,7 @@ func (s *desktop) ensureComputerInstallPoll() {
 		return
 	}
 	s.computer.installPolling = true
+	s.bumpComputer()
 	go func() {
 		ticker := time.NewTicker(700 * time.Millisecond)
 		defer ticker.Stop()
@@ -296,6 +322,7 @@ func (s *desktop) ensureComputerInstallPoll() {
 							s.computer.state.Install = domain.ComputerInstallJob{}
 						}
 						s.computer.autoEnableAfterInstall = false
+						s.bumpComputer()
 						s.pushErrorToast(err.Error())
 					})
 					return
@@ -324,6 +351,7 @@ func (s *desktop) ensureComputerInstallPoll() {
 							s.pushInfoToast(s.tr("Installation cancelled."))
 						}
 					}
+					s.bumpComputer()
 				})
 				if done {
 					return
@@ -338,6 +366,7 @@ func (s *desktop) openComputerPermissionsPane(pane string) {
 		return
 	}
 	s.computer.err = ""
+	s.bumpComputer()
 	go func() {
 		var st domain.ComputerState
 		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
@@ -351,6 +380,7 @@ func (s *desktop) openComputerPermissionsPane(pane string) {
 				return
 			}
 			s.computer.state = st
+			s.bumpComputer()
 			if st.Status.PermissionState.Required && st.Status.PermissionState.Status != domain.PermGranted {
 				s.startComputerPermissionPoll()
 			}
@@ -363,6 +393,7 @@ func (s *desktop) startComputerPermissionPoll() {
 		return
 	}
 	s.computer.permPolling = true
+	s.bumpComputer()
 	go func() {
 		ticker := time.NewTicker(1500 * time.Millisecond)
 		defer ticker.Stop()
@@ -382,6 +413,7 @@ func (s *desktop) startComputerPermissionPoll() {
 						attempts <= 80
 					if !shouldContinue {
 						s.computer.permPolling = false
+						s.bumpComputer()
 					}
 					close(waitDone)
 				})
@@ -416,6 +448,7 @@ func (s *desktop) startComputerPermissionPoll() {
 							s.setComputerEnabled(true)
 						}
 					}
+					s.bumpComputer()
 					close(doneCh)
 				})
 				select {

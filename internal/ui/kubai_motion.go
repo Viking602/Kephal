@@ -5,6 +5,7 @@ import (
 	"math"
 	"sync"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -34,9 +35,9 @@ const (
 )
 
 type kubaiMotionColors struct {
-	Primary   ui.Color // Main outer strokes
-	Secondary ui.Color // Inner detail ("lit") strokes & accents
-	Tint      ui.Color // Subtle shell surface tint fill
+	Primary   s.Color // Main outer strokes
+	Secondary s.Color // Inner detail ("lit") strokes & accents
+	Tint      s.Color // Subtle shell surface tint fill
 }
 
 // resolveKubaiThemeColors derives crisp two-tone line-duo colors directly from the
@@ -79,14 +80,14 @@ func resolveKubaiThemeColors(p palette, dark bool, phase orbPhase) kubaiMotionCo
 	}
 
 	// Active & Idle phases follow the active theme's signature color harmony.
-	var prim, sec ui.Color
+	var prim, sec s.Color
 	switch {
 	case p.Mono && p.Dark:
-		prim = ui.Hex("#D4D4DA")
-		sec = ui.Hex("#8E8E96")
+		prim = s.Hex("#D4D4DA")
+		sec = s.Hex("#8E8E96")
 	case p.Mono:
-		prim = ui.Hex("#2F2F33")
-		sec = ui.Hex("#6B6B73")
+		prim = s.Hex("#2F2F33")
+		sec = s.Hex("#6B6B73")
 	case p.Spring && p.Dark:
 		prim = p.Primary // #4AC2B2 firefly mint-teal
 		sec = p.Accent2  // #CBB27D warm champagne firefly gold
@@ -94,8 +95,8 @@ func resolveKubaiThemeColors(p palette, dark bool, phase orbPhase) kubaiMotionCo
 		prim = p.Primary // #117A6D architectural emerald-teal
 		sec = p.Primary.Mix(p.Accent2, 0.36)
 	case p.Nebula && p.Dark:
-		prim = p.Primary.Mix(ui.Hex("#FFFFFF"), 0.14) // luminous nebula violet
-		sec = p.Accent                                // #22D3EE electric cyan
+		prim = p.Primary.Mix(s.Hex("#FFFFFF"), 0.14) // luminous nebula violet
+		sec = p.Accent                               // #22D3EE electric cyan
 	case p.Nebula && !p.Dark:
 		prim = p.Primary // #6D28D9 royal violet
 		sec = p.Accent   // #0E7490 deep cyan
@@ -401,9 +402,9 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 		return
 	}
 	a := getKubaiMotionAssets()
-	prim := cols.Primary.Alpha(float32(cols.Primary.A) / 255.0 * opacity)
-	sec := cols.Secondary.Alpha(float32(cols.Secondary.A) / 255.0 * opacity)
-	tint := cols.Tint.Alpha(float32(cols.Tint.A) / 255.0 * opacity)
+	prim := cols.Primary.Alpha(opacity)
+	sec := cols.Secondary.Alpha(opacity)
+	tint := cols.Tint.Alpha(opacity)
 
 	if !animate {
 		t = 0
@@ -427,12 +428,12 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 			smScale = float32(0.96 + 0.28*w2)
 			smAlpha = float32(0.72 + 0.28*w2)
 		}
-		pt.Transform(ui.Rotation(bigRot).Then(ui.Scaling(bigScale, bigScale)), ox(11), oy(13), func() {
+		pt.Transform(ui.Rotation(bigRot).Then(ui.Scaling(bigScale, bigScale)).Around(ox(11), oy(13)), func() {
 			pt.Icon(a.sparklesBigFill, dst, tint)
 			pt.Icon(a.sparklesBigStroke, dst, prim)
 		})
-		pt.Transform(ui.Scaling(smScale, smScale), ox(19), oy(5), func() {
-			pt.Icon(a.sparklesSmall, dst, sec.Alpha(smAlpha*opacity))
+		pt.Transform(ui.Scaling(smScale, smScale).Around(ox(19), oy(5)), func() {
+			pt.Icon(a.sparklesSmall, dst, sec.Alpha(smAlpha))
 		})
 
 	case kubaiMotionBrain:
@@ -447,10 +448,10 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 			foldA = float32(0.62 + 0.38*pulse)
 			tintBoost = float32(0.85 + 0.45*pulse)
 		}
-		pt.Transform(ui.Scaling(scale, scale), ox(12), oy(12), func() {
-			pt.Icon(a.brainFill, dst, tint.Alpha(float32(tint.A)/255.0*tintBoost))
+		pt.Transform(ui.Scaling(scale, scale).Around(ox(12), oy(12)), func() {
+			pt.Icon(a.brainFill, dst, tint.Alpha(tintBoost))
 			pt.Icon(a.brainStroke, dst, prim)
-			pt.Icon(a.brainFolds, dst, sec.Alpha(foldA*opacity))
+			pt.Icon(a.brainFolds, dst, sec.Alpha(foldA))
 		})
 
 	case kubaiMotionTerminal:
@@ -464,16 +465,16 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 			blink := 0.5 + 0.5*math.Sin(t*5.4)
 			curA = float32(0.16 + 0.84*blink*blink)
 		}
-		pt.Transform(ui.Translation(dx, 0), ox(8.5), oy(12), func() {
+		pt.Transform(ui.Translation(dx, 0).Around(ox(8.5), oy(12)), func() {
 			pt.Icon(a.termPrompt, dst, sec)
 		})
-		pt.Icon(a.termCursor, dst, sec.Alpha(curA*opacity))
+		pt.Icon(a.termCursor, dst, sec.Alpha(curA))
 
 	case kubaiMotionRadar:
 		// Concentric radar rings with smooth 360° rotating sweep arm & subtle sector glow.
 		pt.Icon(a.radarRingFill, dst, tint)
 		pt.Icon(a.radarRingStroke, dst, prim)
-		pt.Icon(a.radarInner, dst, sec.Alpha(0.55*opacity))
+		pt.Icon(a.radarInner, dst, sec.Alpha(0.55))
 		rotDeg := float32(0)
 		dotScale := float32(1.0)
 		if animate {
@@ -483,12 +484,12 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 			cx, cy := ox(12), oy(12)
 			rad := dst.W * (7.2 / 24.0)
 			headRad := float32((float64(rotDeg) - 45.0) * math.Pi / 180.0)
-			paintOrbArc(pt, cx, cy, rad, rad, headRad-0.95, 0.95, max(1.2, dst.W*0.09), sec.Alpha(0.24*opacity))
+			paintOrbArc(pt, cx, cy, rad, rad, headRad-0.95, 0.95, max(1.2, dst.W*0.09), sec.Alpha(0.24))
 		}
-		pt.Transform(ui.Rotation(rotDeg), ox(12), oy(12), func() {
+		pt.Transform(ui.Rotation(rotDeg).Around(ox(12), oy(12)), func() {
 			pt.Icon(a.radarSweep, dst, sec)
 		})
-		pt.Transform(ui.Scaling(dotScale, dotScale), ox(12), oy(12), func() {
+		pt.Transform(ui.Scaling(dotScale, dotScale).Around(ox(12), oy(12)), func() {
 			pt.Icon(a.radarDot, dst, prim)
 		})
 
@@ -502,8 +503,8 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 			rot = float32(5.5 * math.Sin(t*3.8))
 			inkA = float32(0.45 + 0.55*(0.5+0.5*math.Sin(t*3.8-0.6)))
 		}
-		pt.Icon(a.pencilInk, dst, sec.Alpha(inkA*opacity))
-		pt.Transform(ui.Translation(dx, dy).Then(ui.Rotation(rot)), ox(6), oy(18), func() {
+		pt.Icon(a.pencilInk, dst, sec.Alpha(inkA))
+		pt.Transform(ui.Translation(dx, dy).Then(ui.Rotation(rot)).Around(ox(6), oy(18)), func() {
 			pt.Icon(a.pencilFill, dst, tint)
 			pt.Icon(a.pencilStroke, dst, prim)
 			pt.Icon(a.pencilBand, dst, sec)
@@ -517,9 +518,9 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 			rot = float32(10.0 * math.Sin(t*3.2))
 			liqY = float32(0.45*math.Sin(t*3.2+1.2)) * unit
 		}
-		pt.Transform(ui.Rotation(rot), ox(12), oy(21), func() {
+		pt.Transform(ui.Rotation(rot).Around(ox(12), oy(21)), func() {
 			pt.Icon(a.flaskFill, dst, tint)
-			pt.Transform(ui.Translation(0, liqY), ox(12), oy(14), func() {
+			pt.Transform(ui.Translation(0, liqY).Around(ox(12), oy(14)), func() {
 				pt.Icon(a.flaskLiquid, dst, sec)
 			})
 			pt.Icon(a.flaskStroke, dst, prim)
@@ -529,7 +530,7 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 	case kubaiMotionGlobe:
 		// Crisp globe with smoothly turning meridian longitude lines.
 		pt.Icon(a.globeFill, dst, tint)
-		pt.Icon(a.globeEquator, dst, sec.Alpha(0.75*opacity))
+		pt.Icon(a.globeEquator, dst, sec.Alpha(0.75))
 		sxW, sxE := float32(1.0), float32(1.0)
 		if animate {
 			ph := math.Mod(t*0.65, 1.0)
@@ -537,10 +538,10 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 			sxW = float32(0.35 + 0.95*math.Abs(math.Cos(ph*math.Pi)))
 			sxE = float32(0.35 + 0.95*math.Abs(math.Sin(ph*math.Pi)))
 		}
-		pt.Transform(ui.Scaling(sxW, 1), ox(12), oy(12), func() {
+		pt.Transform(ui.Scaling(sxW, 1).Around(ox(12), oy(12)), func() {
 			pt.Icon(a.globeWest, dst, sec)
 		})
-		pt.Transform(ui.Scaling(sxE, 1), ox(12), oy(12), func() {
+		pt.Transform(ui.Scaling(sxE, 1).Around(ox(12), oy(12)), func() {
 			pt.Icon(a.globeEast, dst, sec)
 		})
 		pt.Icon(a.globeRing, dst, prim)
@@ -553,11 +554,11 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 			rot = float32(-math.Mod(t*160.0, 360.0))
 			eyeScale = float32(0.92 + 0.14*(0.5+0.5*math.Sin(t*3.4)))
 		}
-		pt.Transform(ui.Rotation(rot), ox(12), oy(12), func() {
+		pt.Transform(ui.Rotation(rot).Around(ox(12), oy(12)), func() {
 			pt.Icon(a.hurrArm0, dst, prim)
 			pt.Icon(a.hurrArm1, dst, sec)
 		})
-		pt.Transform(ui.Scaling(eyeScale, eyeScale), ox(12), oy(12), func() {
+		pt.Transform(ui.Scaling(eyeScale, eyeScale).Around(ox(12), oy(12)), func() {
 			pt.Icon(a.hurrEyeFill, dst, tint)
 			pt.Icon(a.hurrEyeStroke, dst, prim)
 		})
@@ -573,16 +574,16 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 			clapRot = float32(16.0 * env * math.Sin(cyc*16.0-0.45))
 			waveA = float32(0.30 + 0.70*env)
 		}
-		pt.Transform(ui.Rotation(clapRot), ox(12), oy(3), func() {
+		pt.Transform(ui.Rotation(clapRot).Around(ox(12), oy(3)), func() {
 			pt.Icon(a.bellClapper, dst, sec)
 		})
-		pt.Transform(ui.Rotation(bodyRot), ox(12), oy(3), func() {
+		pt.Transform(ui.Rotation(bodyRot).Around(ox(12), oy(3)), func() {
 			pt.Icon(a.bellFill, dst, tint)
 			pt.Icon(a.bellStroke, dst, prim)
 			pt.Icon(a.bellRim, dst, prim)
 		})
-		pt.Icon(a.bellWL, dst, sec.Alpha(waveA*opacity))
-		pt.Icon(a.bellWR, dst, sec.Alpha(waveA*opacity))
+		pt.Icon(a.bellWL, dst, sec.Alpha(waveA))
+		pt.Icon(a.bellWR, dst, sec.Alpha(waveA))
 
 	case kubaiMotionHourglass:
 		// Smooth periodic 180° flip with calm dwell between flips.
@@ -603,9 +604,9 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 			}
 			sandScale = float32(0.55 + 0.45*math.Abs(math.Cos(u*math.Pi*2.0)))
 		}
-		pt.Transform(ui.Rotation(rot), ox(12), oy(12), func() {
+		pt.Transform(ui.Rotation(rot).Around(ox(12), oy(12)), func() {
 			pt.Icon(a.hgFill, dst, tint)
-			pt.Transform(ui.Scaling(1, sandScale), ox(12), oy(20), func() {
+			pt.Transform(ui.Scaling(1, sandScale).Around(ox(12), oy(20)), func() {
 				pt.Icon(a.hgSand, dst, sec)
 			})
 			pt.Icon(a.hgStroke, dst, prim)
@@ -637,13 +638,13 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 				}
 				la = float32(0.58 + 0.42*math.Max(0, 1.0-d*0.75))
 			}
-			pt.Icon(a.listLines[i], dst, prim.Alpha(la*opacity))
+			pt.Icon(a.listLines[i], dst, prim.Alpha(la))
 		}
-		pt.Transform(ui.Scaling(c1Scale, c1Scale), ox(6), oy(7), func() {
-			pt.Icon(a.listC1, dst, sec.Alpha(c1A*opacity))
+		pt.Transform(ui.Scaling(c1Scale, c1Scale).Around(ox(6), oy(7)), func() {
+			pt.Icon(a.listC1, dst, sec.Alpha(c1A))
 		})
-		pt.Transform(ui.Scaling(c2Scale, c2Scale), ox(6), oy(17), func() {
-			pt.Icon(a.listC2, dst, sec.Alpha(c2A*opacity))
+		pt.Transform(ui.Scaling(c2Scale, c2Scale).Around(ox(6), oy(17)), func() {
+			pt.Icon(a.listC2, dst, sec.Alpha(c2A))
 		})
 
 	case kubaiMotionListTodo:
@@ -673,7 +674,7 @@ func paintKubaiMotionIcon(pt *ui.Painter, kind kubaiMotionKind, dst ui.Rect, t f
 			} else {
 				spokeA = float32(0.30 + 0.70*(1.0-float64(i)/8.0))
 			}
-			pt.Icon(a.loaderSpokes[i], dst, col.Alpha(spokeA*opacity))
+			pt.Icon(a.loaderSpokes[i], dst, col.Alpha(spokeA))
 		}
 
 	case kubaiMotionCircleCheck:

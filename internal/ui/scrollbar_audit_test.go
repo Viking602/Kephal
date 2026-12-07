@@ -41,7 +41,7 @@ func TestThemeScrollbarStyleSleekAndTranslucent(t *testing.T) {
 }
 
 func TestScrollbarsNeverOccludeContentAndRenderCleanly(t *testing.T) {
-	setupCodexSettings := func(theme, appearance string) (*desktop, *ui.Tester, *ui.Rect, *ui.Rect) {
+	setupCodexSettings := func(theme, appearance string) (*desktop, *ui.Tester, func(func())) {
 		s := demoDesktop()
 		s.prefs.Language = "zh-Hans"
 		s.prefs.Theme = theme
@@ -92,16 +92,11 @@ func TestScrollbarsNeverOccludeContentAndRenderCleanly(t *testing.T) {
 		s.openSettings(10, "")
 		s.selectModelProvider(builtinCodexProviderID)
 
-		var codexRect, provRect ui.Rect
-		tt := ui.NewTester(func(c *ui.Context) {
-			s.view(c)
-			codexRect = s.mp.codexList.Bounds(c)
-			provRect = s.mp.providerModels.Bounds(c)
-		}, 1360, 860)
+		tt, post := newTesterWithPost(s.view, 1360, 860)
 		tt.SetDark(appearance == "dark")
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		settleFrames(t, tt, 350*time.Millisecond)
-		return s, tt, &codexRect, &provRect
+		return s, tt, post
 	}
 
 	// 1. Settings Tab 10: OpenAI (Codex) right-hand virtualized list (exact screenshot scenario)
@@ -115,13 +110,13 @@ func TestScrollbarsNeverOccludeContentAndRenderCleanly(t *testing.T) {
 		{"spring-dark", "spring-missive", "dark"},
 	} {
 		t.Run("settings-codex-"+tc.name, func(t *testing.T) {
-			_, tt, codexRectPtr, _ := setupCodexSettings(tc.theme, tc.appearance)
-			listRect := *codexRectPtr
+			s, tt, _ := setupCodexSettings(tc.theme, tc.appearance)
+			listRect := s.mp.codexList.Bounds()
 			if listRect.W <= 0 || listRect.H <= 0 {
 				t.Fatalf("expected non-empty mp-codex-list bounds, got %+v", listRect)
 			}
 			// Hover inside the scrollable list so the vertical scrollbar visibly paints.
-			tt.Move(listRect.X+listRect.W*0.5, listRect.Y+listRect.H*0.5)
+			tt.MoveTo(listRect.Center())
 			tt.Frame()
 
 			trackLeft := listRect.X + listRect.W - scrollbarTrackWidth
@@ -152,7 +147,7 @@ func TestScrollbarsNeverOccludeContentAndRenderCleanly(t *testing.T) {
 
 			// Also capture hovering directly over the scrollbar track (Hover state) in spring-light.
 			if tc.name == "spring-light" {
-				tt.Move(listRect.X+listRect.W-scrollbarTrackWidth/2, listRect.Y+listRect.H*0.35)
+				tt.MoveTo(ui.Point{X: listRect.X + listRect.W - scrollbarTrackWidth/2, Y: listRect.Y + listRect.H*0.35})
 				tt.Frame()
 				saveShotIfRequested(t, "scrollbar-mp-spring-light-track-hover", tt.Image())
 			}
@@ -161,16 +156,15 @@ func TestScrollbarsNeverOccludeContentAndRenderCleanly(t *testing.T) {
 
 	// 2. Settings Tab 10: Custom Provider detail right-hand virtualized list (with toggle switches on cards)
 	t.Run("settings-custom-provider", func(t *testing.T) {
-		s, tt, _, provRectPtr := setupCodexSettings("spring-missive", "light")
-		s.selectModelProvider("openrouter")
+		s, tt, post := setupCodexSettings("spring-missive", "light")
+		post(func() { s.selectModelProvider("openrouter") })
 		settleFrames(t, tt, 250*time.Millisecond)
-		tt.Frame() // read post-layout ListState bounds after the freshly mounted list settles at 0 FPS
 
-		listRect := *provRectPtr
+		listRect := s.mp.providerModels.Bounds()
 		if listRect.W <= 0 || listRect.H <= 0 {
 			t.Fatalf("expected non-empty mp-provider-models bounds, got %+v", listRect)
 		}
-		tt.Move(listRect.X+listRect.W*0.5, listRect.Y+listRect.H*0.5)
+		tt.MoveTo(listRect.Center())
 		tt.Frame()
 
 		trackLeft := listRect.X + listRect.W - scrollbarTrackWidth
@@ -189,7 +183,7 @@ func TestScrollbarsNeverOccludeContentAndRenderCleanly(t *testing.T) {
 		saveShotIfRequested(t, "scrollbar-mp-custom-spring-light", tt.Image())
 	})
 
-	// 3. Cindy Compact Model Picker (`*-models-scroll`) — verify rows & star buttons stay strictly clear of scrollbar track
+	// 3. Composer model picker: rows and star buttons stay clear of the scrollbar track.
 	for _, appearance := range []string{"light", "dark"} {
 		t.Run("model-picker-"+appearance, func(t *testing.T) {
 			s := demoDesktop()
@@ -215,19 +209,32 @@ func TestScrollbarsNeverOccludeContentAndRenderCleanly(t *testing.T) {
 			s.modelPopOpen = true
 			s.modelProviderTab = ""
 
-			var scrollRect ui.Rect
-			tt := ui.NewTester(func(c *ui.Context) {
-				s.view(c)
-				scrollRect = s.modelListScroll.Bounds(c)
-			}, 1280, 820)
+			tt := ui.NewTester(s.view, 1280, 820)
 			tt.SetDark(appearance == "dark")
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			settleFrames(t, tt, 300*time.Millisecond)
 
-			if scrollRect.W <= 0 || scrollRect.H <= 0 {
-				t.Fatalf("expected non-empty modelListScroll bounds, got %+v", scrollRect)
+			var scrollRect ui.Rect
+			nodes := tt.Access().Nodes
+			for _, node := range nodes {
+				if !strings.HasPrefix(node.Label, "GPT-5.") || node.Bounds.W <= 0 || node.Bounds.H <= 0 {
+					continue
+				}
+				for i := node.Parent; i >= 0; i = nodes[i].Parent {
+					if nodes[i].Role == ui.RoleList {
+						b := nodes[i].Bounds
+						scrollRect = ui.Rect{X: float32(b.X), Y: float32(b.Y), W: float32(b.W), H: float32(b.H)}
+						break
+					}
+				}
+				if scrollRect.W > 0 {
+					break
+				}
 			}
-			tt.Move(scrollRect.X+scrollRect.W*0.5, scrollRect.Y+scrollRect.H*0.5)
+			if scrollRect.W <= 0 || scrollRect.H <= 0 {
+				t.Fatalf("expected visible model list bounds, got %+v", scrollRect)
+			}
+			tt.MoveTo(scrollRect.Center())
 			tt.Frame()
 
 			trackLeft := scrollRect.X + scrollRect.W - scrollbarTrackWidth
@@ -281,7 +288,7 @@ func TestScrollbarsNeverOccludeContentAndRenderCleanly(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected sidebar thread row to render")
 		}
-		tt.Move(rowRect.X+rowRect.W*0.5, rowRect.Y+rowRect.H*0.5)
+		tt.MoveTo(rowRect.Center())
 		tt.Frame()
 		saveShotIfRequested(t, "scrollbar-sidebar-spring-light", tt.Image())
 	})

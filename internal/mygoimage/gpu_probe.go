@@ -91,7 +91,7 @@ type gpuTimer interface {
 }
 
 // NewGPUProbe constructs a GPUProbe for view.
-func NewGPUProbe(view func(c *ui.Context), opts GPUProbeOptions) (*GPUProbe, error) {
+func NewGPUProbe(view func(), opts GPUProbeOptions) (*GPUProbe, error) {
 	if opts.Width <= 0 {
 		opts.Width = 1280
 	}
@@ -148,10 +148,21 @@ func (p *GPUProbe) Close() {
 	}
 }
 
+// Do runs fn on the probe's reactive graph outside a frame.
+func (p *GPUProbe) Do(fn func()) {
+	if p != nil && p.rec != nil && fn != nil {
+		p.rec.Do(fn)
+	}
+}
+
 // Step builds the frame at time at, runs Differ + Part damage analysis, inspects
 // all backdrop effects and cached canvases, and times the frame on GPU when enabled.
-func (p *GPUProbe) Step(at time.Duration) (FrameGPUReport, error) {
-	s := p.rec.Frame(at)
+func (p *GPUProbe) Step(at time.Duration, fn ...func()) (FrameGPUReport, error) {
+	var before func()
+	if len(fn) > 0 {
+		before = fn[0]
+	}
+	s := p.rec.Frame(at, before)
 	rep := FrameGPUReport{
 		AdapterName: p.adapterName,
 		Software:    p.software,
@@ -347,7 +358,7 @@ type OpKindTiming struct {
 // each operation category (effects, shadows, images, gradients, fills, glyphs)
 // and returning the largest pixel-area operations.
 func (p *GPUProbe) DiagnoseFrame(at time.Duration) (OpKindTiming, error) {
-	s := p.rec.Frame(at)
+	s := p.rec.Frame(at, nil)
 	var out OpKindTiming
 	if p.gpu == nil {
 		return out, nil

@@ -9,6 +9,7 @@ import (
 	"kephal/internal/domain"
 	"kephal/internal/ui/kubai"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -27,6 +28,7 @@ func (s *desktop) finishBrowserContextMenu(v *browserView, tabID, menuID uint64,
 		return
 	}
 	v.lastContextMenu = key
+	v.bump()
 	if !s.connected || s.ctx == nil {
 		return
 	}
@@ -35,7 +37,10 @@ func (s *desktop) finishBrowserContextMenu(v *browserView, tabID, menuID uint64,
 			TabID: tabID, ID: menuID, Action: command,
 		}, nil)
 		if err != nil && command != "dismiss" {
-			s.postBrowser(v, func() { v.issue = err.Error() })
+			s.postBrowser(v, func() {
+				v.issue = err.Error()
+				v.bump()
+			})
 		}
 	}()
 }
@@ -48,10 +53,12 @@ func browserMenuOrigin(pointer, viewport, size float32) float32 {
 	return min(max(edge, pointer), max(edge, viewport-size-edge))
 }
 
-func (s *desktop) browserPageContextMenu(c *ui.Context, p palette, t domain.Thread, v *browserView, tab browser.TabRecord, menu *browser.PageContextMenu) {
+func (s *desktop) browserPageContextMenu(t domain.Thread, v *browserView, tab browser.TabRecord, menu *browser.PageContextMenu) {
+	c := ui.Current()
 	tabID := tab.Snapshot.TabID
 	run := func(command string) {
 		s.finishBrowserContextMenu(v, tabID, menu.ID, command)
+		s.bumpBrowserView(t.ID, v)
 	}
 	type menuAction struct {
 		label, hotkey string
@@ -62,7 +69,7 @@ func (s *desktop) browserPageContextMenu(c *ui.Context, p palette, t domain.Thre
 	var groups [][]menuAction
 	copyItem := func(label, hotkey, value string, disabled bool) menuAction {
 		return menuAction{label, hotkey, kubai.Copy(), disabled, func() {
-			c.WriteClipboard(value)
+			c.Clipboard().SetText(value)
 			run("dismiss")
 		}}
 	}
@@ -143,23 +150,35 @@ func (s *desktop) browserPageContextMenu(c *ui.Context, p palette, t domain.Thre
 	left := browserMenuOrigin(float32(menu.X), width, panelWidth)
 	top := browserMenuOrigin(float32(menu.Y), height, min(maxHeight, contentHeight))
 
-	anchor := ui.Box(c.Key(fmt.Sprintf("browser-page-menu-anchor-%d-%d", tabID, menu.ID))).
-		Absolute().Left(left).Top(top).Size(0, 0).IgnoreInput(true)
-	open := true
-	popup := ui.ContextMenuBase(c, anchor, &open)
-	popup.Popup(func(panel ui.Element) {
-		s.styleBrowserPopover(c, p, panel.Clip(), 236, 5)
-		panel.MaxHeight(maxHeight).AttachedOrigin().Label(s.tr("Page menu"))
-		for i, group := range groups {
-			if i > 0 {
-				browserMenuDivider(c, p)
-			}
-			for _, item := range group {
-				s.browserMenuItem(c, p, popup, item.label, item.hotkey, item.icon, item.disabled, item.run)
-			}
+	open := ui.NewSignal(true)
+	popup := ui.MenuBase(open)
+	popup.Trigger.Key(fmt.Sprintf("browser-page-menu-anchor-%d-%d", tabID, menu.ID)).
+		IgnoreInput(true).TabStop(false).AccessHidden(true).
+		Style(
+			style.Position(style.Absolute),
+			style.Left(left),
+			style.Top(top),
+			style.Width(0),
+			style.Height(0),
+		)
+	ui.Watch(open.Get, func(isOpen, _ bool) {
+		if !isOpen {
+			run("dismiss")
 		}
 	})
-	if !open {
-		run("dismiss")
-	}
+	popup.Popup(func(panel ui.Element) {
+		panel.Label(s.trSig("Page menu")).Style(
+			style.MaxHeight(maxHeight),
+			style.Overflow(style.Clip),
+		)
+		s.styleBrowserPopover(panel, 236, 5)
+		for i, group := range groups {
+			if i > 0 {
+				browserMenuDivider(s.pal)
+			}
+			for _, item := range group {
+				s.browserMenuItem(popup, item.label, item.hotkey, item.icon, item.disabled, item.run)
+			}
+		}
+	}, ui.Placement{Side: ui.SideBottom, Align: style.Start, Offset: 0, EdgeMargin: 6})
 }

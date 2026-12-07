@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/egoist/mygo"
+	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -109,6 +110,15 @@ func (s *desktop) anyOverlayOverWebView() bool {
 		s.workbench.cliHostMenuOpen || s.workbench.cliShellMenuOpen || s.workbench.cliProjMenuOpen || s.workbench.cliAgentMenuOpen
 }
 
+func (s *desktop) anyOverlayOverWebViewReactive() bool {
+	rx := s.rxInit()
+	wrx := s.wbRx()
+	return rx.settings.Get() || rx.paletteOpen.Get() || rx.pickerOpen.Get() || rx.narrowSidebarDrawerOpen.Get() ||
+		wrx.dagTplMenuOpen.Get() || wrx.dagAgentMenuOpen.Get() || wrx.dagCtxMenuOpen.Get() ||
+		wrx.cliHostMenuOpen.Get() || wrx.cliShellMenuOpen.Get() || wrx.cliProjMenuOpen.Get() || wrx.cliAgentMenuOpen.Get() ||
+		s.workbench.wsOverlayOpen || s.workbench.topBranchMenuOpen
+}
+
 // activeStageUsesNativeWebView reports whether the currently displayed workbench stage
 // embeds a native OS child WebView (external Tern portal). Avoiding per-frame container
 // transforms on native WebView hosts prevents Windows DWM / WebView2 HWND stutter.
@@ -141,38 +151,72 @@ func (s *desktop) activeStageUsesNativeWebView() bool {
 }
 
 // workbenchBackButton renders an unmistakable `← 返回对话 / 返回终端` exit button on Board & DAG views.
-func (s *desktop) workbenchBackButton(c *ui.Context, p palette, key string) {
-	lbl := "Back"
-	if s.isZH() {
-		if s.workbench.cliMode {
-			lbl = "返回终端"
-		} else {
-			lbl = "返回对话"
+func (s *desktop) workbenchBackButton(key string) {
+	rx := s.rxInit()
+	lblFn := func() string {
+		_ = rx.language.Get()
+		cli := rx.cliMode.Get()
+		if !s.isZH() {
+			return "Back"
 		}
+		if cli {
+			return "返回终端"
+		}
+		return "返回对话"
 	}
-	btn := ui.ButtonBase(c.Key(key)).Label(lbl).
-		Height(28).Padding(0, 9).Gap(4).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-		Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer).Transition(p.Transition)
-	if btn.Hovered() {
-		btn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
-	}
+	btn := ui.ButtonBase().Key(key).Label(lblFn).Style(
+		mygostyle.Height(28),
+		mygostyle.Padding(0, 9),
+		mygostyle.Gap(4),
+		mygostyle.Radius(radiusControl),
+		mygostyle.Align(mygostyle.Center),
+		mygostyle.NoShrink(true),
+		mygostyle.BorderWidth(1),
+		mygostyle.Cursor(mygostyle.CursorPointer),
+		mygostyle.Dynamic(func() mygostyle.Attr {
+			p := s.pal()
+			return mygostyle.Of(
+				mygostyle.Background(p.Surface),
+				mygostyle.BorderColor(p.Border),
+				mygostyle.Hover(mygostyle.Of(
+					mygostyle.Background(p.SurfaceHover),
+					mygostyle.BorderColor(p.Accent.Alpha(0.55)),
+				)),
+				p.TransitionAttr,
+			)
+		}),
+	)
 	btn.Children(func() {
-		ui.Icon(c, kubai.ArrowLeft()).FontSize(12.5).TextColor(p.Text).Shrink(0)
-		ui.Text(c, lbl).FontSize(12).FontWeight(580).TextColor(p.Text).SingleLine()
+		ui.Icon(kubai.ArrowLeft()).Style(
+			mygostyle.FontSize(12.5),
+			mygostyle.NoShrink(true),
+			mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+		)
+		ui.Text(lblFn).Style(
+			mygostyle.FontSize(12),
+			mygostyle.FontWeight(580),
+			mygostyle.SingleLine(true),
+			mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+		)
 	}).OnClick(func() {
 		s.setWorkbenchMode(s.activeBaseMode())
 	})
 }
 
-func (s *desktop) renderWorkbenchModeStage(c *ui.Context, p palette, nativeReveal float32) {
-	switch s.workbench.mode {
-	case workbenchBoard:
-		s.taskBoardStage(c, p)
-	case workbenchCLI:
-		s.ternCLIStage(c, p, nativeReveal)
-	case workbenchDAG:
-		s.dagWorkflowStage(c, p, nativeReveal)
-	}
+// renderWorkbenchModeStage mounts the active workbench surface (Task Board, CLI Workbench,
+// or DAG Studio) reactively in response to rx.workbenchMode.
+func (s *desktop) renderWorkbenchModeStage(nativeReveal func() float32) {
+	rx := s.rxInit()
+	ui.DynamicOn(rx.workbenchMode.Get, func(mode workbenchMode) {
+		switch mode {
+		case workbenchBoard:
+			s.taskBoardStage()
+		case workbenchCLI:
+			s.ternCLIStage(nativeReveal)
+		case workbenchDAG:
+			s.dagWorkflowStage(nativeReveal)
+		}
+	})
 }
 
 func (s *desktop) refreshTernStatus() {
@@ -189,10 +233,12 @@ func (s *desktop) refreshTernStatusForce(force bool) {
 		return
 	}
 	s.workbench.ternLoading = true
+	s.wbRx().ternLoading.Set(true)
 	gen := s.workbench.ternStatusGen
 	var out app.TernStatus
 	s.callQuiet("tern.status", struct{}{}, &out, func(err error) {
 		s.workbench.ternLoading = false
+		s.wbRx().ternLoading.Set(false)
 		if s.workbench.ternStatusGen != gen {
 			// Local CLI tab mutations (close/spawn) happened while this snapshot
 			// was in flight; discard the stale payload and fetch a fresh snapshot.
@@ -203,6 +249,7 @@ func (s *desktop) refreshTernStatusForce(force bool) {
 		s.workbench.ternFetchedAt = time.Now()
 		if err != nil {
 			s.workbench.ternStatus.Diagnostic = err.Error()
+			s.bumpCLI()
 			return
 		}
 		if len(s.workbench.closingBlocks) > 0 && len(out.Tabs) > 0 {
@@ -268,6 +315,8 @@ func (s *desktop) refreshTernStatusForce(force bool) {
 				}
 			}
 		}
+		s.wbRx().activeBlockID.Set(s.workbench.activeBlockID)
+		s.bumpCLI()
 	})
 }
 
@@ -283,13 +332,18 @@ func (s *desktop) refreshActiveTernPreview() {
 	}, &capRes, func(err error) {
 		if err == nil {
 			s.workbench.activeCaptText = capRes.Text
+			s.bumpCLI()
 		}
 	})
 }
 
 func (s *desktop) selectTernTab(tb app.TernTab) {
+	wrx := s.wbRx()
 	s.workbench.composingCLI = false
 	s.workbench.activeBlockID = tb.BlockID
+	wrx.composingCLI.Set(false)
+	wrx.activeBlockID.Set(tb.BlockID)
+	s.bumpCLI()
 	if strings.HasPrefix(tb.BlockID, "vpty-") {
 		s.ensureCLIBuiltinPTYAttached(tb.BlockID)
 	}
@@ -307,6 +361,7 @@ func (s *desktop) selectTernTab(tb app.TernTab) {
 }
 
 func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
+	wrx := s.wbRx()
 	prompt := strings.TrimSpace(initialPrompt)
 	if strings.TrimSpace(name) == "" {
 		if prompt != "" {
@@ -321,6 +376,7 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 		}
 	}
 	s.workbench.composingCLI = false
+	wrx.composingCLI.Set(false)
 	s.ensureCLICapsDefaults()
 	cfg := domain.NormalizeCLITerminalConfig(s.cliTerm.draft)
 	if s.writes == nil {
@@ -341,9 +397,11 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 		}
 		s.workbench.ternStatus.Tabs = append(s.workbench.ternStatus.Tabs, tb)
 		s.workbench.activeBlockID = id
+		wrx.activeBlockID.Set(id)
 		if prompt != "" {
 			s.workbench.activeCaptText = fmt.Sprintf("[%s] %s\n> %s", strings.ToUpper(agentKind), name, prompt)
 		}
+		s.bumpCLI()
 		return
 	}
 	var created app.TernTab
@@ -356,17 +414,21 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 		ShellOverride: cfg.Shell,
 	}
 	if cfg.Host == domain.CLITermHostBuiltin {
-		params.Colors = s.prefs.TerminalAppearance.resolve(s.framePalette).defaultColors()
+		params.Colors = s.prefs.TerminalAppearance.resolve(s.palPeek()).defaultColors()
 	}
+	s.bumpCLI()
 	s.call("tern.spawn", params, &created, func(err error) {
 		if err == nil && created.BlockID != "" {
 			s.workbench.ternStatusGen++
 			s.workbench.composingCLI = false
 			s.workbench.lastSeenSpawnBlk = created.BlockID
 			s.workbench.activeBlockID = created.BlockID
+			wrx.composingCLI.Set(false)
+			wrx.activeBlockID.Set(created.BlockID)
 			if strings.HasPrefix(created.BlockID, "vpty-") {
 				s.ensureCLIBuiltinPTYAttached(created.BlockID)
 			}
+			s.bumpCLI()
 			s.refreshTernStatus()
 		}
 	})
@@ -391,12 +453,17 @@ func (s *desktop) submitCLICompose() {
 	if !s.connected {
 		return
 	}
+	wrx := s.wbRx()
 	ag := s.workbench.cliAgent
 	if ag == "" {
 		ag = "claude"
 	}
 	prompt := strings.TrimSpace(s.workbench.cliPromptDraft)
+	if prompt == "" {
+		prompt = strings.TrimSpace(wrx.cliPromptDraft.Peek())
+	}
 	s.workbench.cliPromptDraft = ""
+	wrx.cliPromptDraft.Set("")
 	s.spawnTernAgentTab(ag, "", prompt)
 }
 
@@ -406,6 +473,7 @@ func (s *desktop) sendTernInputTo(blockID, kind, value string) {
 	}
 	if s.writes == nil {
 		s.workbench.activeCaptText += "\n> " + value
+		s.bumpCLI()
 		return
 	}
 	s.callQuiet("tern.send", app.TernSendParams{
@@ -419,54 +487,59 @@ func (s *desktop) sendTernInputTo(blockID, kind, value string) {
 	})
 }
 
-func (s *desktop) ternTabContextMenu(c *ui.Context, p palette, target ui.Element, tb app.TernTab) {
-	openLbl, approveLbl, ctrlcLbl, closeLbl := "Open in Browser", "Approve (y + Enter)", "Interrupt (Ctrl+C)", "Close Tab"
-	if s.isZH() {
-		openLbl = "在浏览器中打开"
-		approveLbl = "同意放行 (y + Enter)"
-		ctrlcLbl = "发送中断 (Ctrl+C)"
-		closeLbl = "关闭标签"
-	}
+func (s *desktop) ternTabContextMenu(target ui.Element, tb app.TernTab) {
 	extURL := s.workbench.ternStatus.WebGPUURL
 	if extURL == "" {
 		extURL = tb.PortalURL
 	}
-	items := []overlay.MenuItem{
-		{Key: "open-browser", Label: openLbl, Icon: kubai.ExternalLink(), Disabled: extURL == ""},
-		{Divider: true},
-		{Key: "approve-y", Label: approveLbl, Icon: kubai.Check()},
-		{Key: "ctrl-c", Label: ctrlcLbl, Icon: kubai.Square()},
-	}
-	var term *nativeTerminalView
-	var paneID int
-	if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {
-		if d := pv.term.display.Load(); d != nil && len(d.panes) == 1 {
-			if pane := d.panes[d.active]; pane != nil && !pane.Ended {
-				term, paneID = pv.term, d.active
-				items = append(items, overlay.MenuItem{Divider: true},
-					overlay.MenuItem{Key: "split-right", Label: s.tr("Split right"), Icon: kubai.PanelRight()},
-					overlay.MenuItem{Key: "split-below", Label: s.tr("Split below"), Icon: kubai.PanelBottom()},
-				)
+	buildItems := func() []overlay.MenuItem {
+		openLbl, approveLbl, ctrlcLbl, closeLbl := "Open in Browser", "Approve (y + Enter)", "Interrupt (Ctrl+C)", "Close Tab"
+		if s.isZH() {
+			openLbl = "在浏览器中打开"
+			approveLbl = "同意放行 (y + Enter)"
+			ctrlcLbl = "发送中断 (Ctrl+C)"
+			closeLbl = "关闭标签"
+		}
+		items := []overlay.MenuItem{
+			{Key: "open-browser", Label: openLbl, Icon: kubai.ExternalLink(), Disabled: extURL == ""},
+			{Divider: true},
+			{Key: "approve-y", Label: approveLbl, Icon: kubai.Check()},
+			{Key: "ctrl-c", Label: ctrlcLbl, Icon: kubai.Square()},
+		}
+		if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {
+			if d := pv.term.display.Load(); d != nil && len(d.panes) == 1 {
+				if pane := d.panes[d.active]; pane != nil && !pane.Ended {
+					items = append(items, overlay.MenuItem{Divider: true},
+						overlay.MenuItem{Key: "split-right", Label: s.tr("Split right"), Icon: kubai.PanelRight()},
+						overlay.MenuItem{Key: "split-below", Label: s.tr("Split below"), Icon: kubai.PanelBottom()},
+					)
+				}
 			}
 		}
+		items = append(items, overlay.MenuItem{Divider: true}, overlay.MenuItem{Key: "close-tab", Label: closeLbl, Icon: kubai.Trash2()})
+		return items
 	}
-	items = append(items, overlay.MenuItem{Divider: true}, overlay.MenuItem{Key: "close-tab", Label: closeLbl, Icon: kubai.Trash2()})
-	choice := liquidContextMenu(c, target, func() []overlay.MenuItem { return items }, p, s.themeWave.active)
-	switch choice {
-	case "open-browser":
-		openExternalURL(extURL)
-	case "approve-y":
-		s.sendTernInputTo(tb.BlockID, "text", "y\n")
-	case "ctrl-c":
-		s.sendTernInputTo(tb.BlockID, "keys", "ctrl+c")
-	case "split-right", "split-below":
-		if term != nil {
-			term.zoom = 0
-			term.send("split", app.TerminalControl{Pane: paneID, Vertical: choice == "split-below"})
+	liquidContextMenu(target, buildItems, s.pal, s.themeWaveActive, func(choice string) {
+		switch choice {
+		case "open-browser":
+			openExternalURL(extURL)
+		case "approve-y":
+			s.sendTernInputTo(tb.BlockID, "text", "y\n")
+		case "ctrl-c":
+			s.sendTernInputTo(tb.BlockID, "keys", "ctrl+c")
+		case "split-right", "split-below":
+			if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {
+				if d := pv.term.display.Load(); d != nil && len(d.panes) == 1 {
+					if pane := d.panes[d.active]; pane != nil && !pane.Ended {
+						pv.term.zoom = 0
+						pv.term.send("split", app.TerminalControl{Pane: d.active, Vertical: choice == "split-below"})
+					}
+				}
+			}
+		case "close-tab":
+			s.closeTernTab(tb.BlockID)
 		}
-	case "close-tab":
-		s.closeTernTab(tb.BlockID)
-	}
+	})
 }
 
 func (s *desktop) isBlockClosing(blockID string) bool {
@@ -481,6 +554,7 @@ func (s *desktop) closeTernTab(blockID string) {
 	if blockID == "" || s.isBlockClosing(blockID) {
 		return
 	}
+	wrx := s.wbRx()
 	if s.workbench.closingBlocks == nil {
 		s.workbench.closingBlocks = make(map[string]struct{})
 	}
@@ -510,7 +584,9 @@ func (s *desktop) closeTernTab(blockID string) {
 			}
 			s.workbench.activeBlockID = kept[nextIdx].BlockID
 		}
+		wrx.activeBlockID.Set(s.workbench.activeBlockID)
 	}
+	s.bumpCLI()
 	if s.writes == nil {
 		delete(s.workbench.closingBlocks, blockID)
 		return
@@ -586,341 +662,656 @@ func (s *desktop) activeCLIBuiltinTerminal() *nativeTerminalView {
 // ternCLIStage replaces the main UI conversation island with the Multi-Tab Agent CLI Workbench.
 // Supports native PTY tabs, Tern daemon tabs, and External Managed Terminal tabs
 // with smooth directional transitions between Launchpad and active tabs.
-func (s *desktop) ternCLIStage(c *ui.Context, p palette, nativeReveal float32) {
+func (s *desktop) ternCLIStage(nativeReveal func() float32) {
+	rx := s.rxInit()
+	wrx := s.wbRx()
 	s.ensureCLICapsDefaults()
 	if !s.workbench.ternLoaded && !s.workbench.ternLoading {
-		s.refreshTernStatusForce(false)
-	}
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	zh := s.isZH()
-	st := s.workbench.ternStatus
-	var activeTab *app.TernTab
-	activeIdx := 0
-	for i := range st.Tabs {
-		if st.Tabs[i].BlockID == s.workbench.activeBlockID {
-			activeTab = &st.Tabs[i]
-			activeIdx = i
-			break
-		}
-	}
-	if activeTab == nil && len(st.Tabs) > 0 {
-		activeTab = &st.Tabs[0]
-		activeIdx = 0
-		s.workbench.activeBlockID = activeTab.BlockID
+		ui.Current().Post(func() { s.refreshTernStatusForce(false) })
 	}
 
-	subKey := "cli:compose"
-	subOrder := 0
-	if activeTab != nil && !s.workbench.composingCLI {
-		subKey = "cli:tab:" + activeTab.BlockID
-		subOrder = activeIdx + 1
-	}
-	// Bypass inner subview reveal while the outer GUI <-> CLI stage glide is running so we
-	// never stack two simultaneous container animations on the same frame.
-	subProg, subDir, _ := s.workbench.cliSubViewAnim.eval(c, subKey, subOrder, cliSubViewRevealDur, reduceMotion, s.themeWave.active || s.workbench.stageAnim.active)
-
-	ui.Column(c.Key("wb-tern-cli-stage")).Fill().MinWidth(0).MinHeight(0).Clip().Children(func() {
-		if activeTab == nil || s.workbench.composingCLI {
-			wrap := ui.Column(c.Key("cli-sub-compose-wrap")).Grow(1).Fill().MinWidth(0).MinHeight(0)
-			applyDirectionalReveal(wrap, subProg, subDir, false, 12, 0)
-			wrap.Children(func() {
-				s.cliComposeStage(c, p, activeTab)
-			})
-			return
-		}
-
-		isBuiltin := activeTab.HostKind == domain.CLITermHostBuiltin || strings.HasPrefix(activeTab.BlockID, "vpty-")
-		var activeTerm *nativeTerminalView
-		if isBuiltin && s.workbench.cliPTYs != nil {
-			if pv := s.workbench.cliPTYs[activeTab.BlockID]; pv != nil {
-				activeTerm = pv.term
+	resolveActiveTab := func() (*app.TernTab, int) {
+		_ = rx.workbenchRev.Get()
+		_ = rx.cliTermRev.Get()
+		_ = wrx.cliRev.Get()
+		activeID := wrx.activeBlockID.Get()
+		tabs := s.workbench.ternStatus.Tabs
+		for i := range tabs {
+			if tabs[i].BlockID == activeID {
+				cp := tabs[i]
+				return &cp, i
 			}
 		}
-		paneCount := activeTerm.paneCount()
-		isZoomed := activeTerm.isZoomed()
+		if len(tabs) > 0 {
+			cp := tabs[0]
+			return &cp, 0
+		}
+		return nil, 0
+	}
 
-		// ── Restrained Single-Line Terminal Workbench Header ──
-		hdrRow := ui.Row(c.Key("tern-active-hdr")).FillWidth().Height(38).Padding(0, 12).Gap(8).
-			AlignItems(ui.Center).Shrink(0).
-			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
-		applyDirectionalReveal(hdrRow, nativeReveal, -1, true, 12, 0)
-		hdrRow.Children(func() {
-			titleGrp := ui.Row(c).Gap(7).AlignItems(ui.Center).MinWidth(0).Shrink(1)
-			if subProg < 0.999 {
-				titleGrp.Translate(0, (1-subProg)*6*subDir)
+	subHandle := s.localRevealAnim(
+		"cli-sub-view",
+		func() string {
+			tab, _ := resolveActiveTab()
+			if tab != nil && !wrx.composingCLI.Get() {
+				return "cli:tab:" + tab.BlockID
 			}
-			titleGrp.Children(func() {
-				tabStatus, tabStatuses := s.cliTabProgramStatus(*activeTab)
-				dot := p.TextSubtle.Alpha(0.55)
-				if tabStatus != nil {
-					dot = resolveProgramStatusVisual(p, *tabStatus).dot
-				} else if activeTab.Live {
-					dot = p.Success
-				}
-				ui.Box(c).Size(6.5, 6.5).Radius(3.5).Background(dot).Shrink(0)
-				if activeTab.AgentKind != "shell" {
-					runtimeLogo(c, cliLogoID(activeTab.AgentKind), 13.5)
-				} else {
-					ui.Icon(c, kubai.Terminal()).FontSize(13.5).TextColor(p.TextMuted).Shrink(0)
-				}
-				ui.Text(c, s.cliTabDisplayTitle(*activeTab)).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
-				if tabStatus != nil {
-					s.renderProgramStatusPill(c, p, "cli-hdr-osc7501", *tabStatus, tabStatuses, 240)
-				}
+			return "cli:compose"
+		},
+		func() int {
+			tab, idx := resolveActiveTab()
+			if tab != nil && !wrx.composingCLI.Get() {
+				return idx + 1
+			}
+			return 0
+		},
+		cliSubViewRevealDur,
+		func() bool { return s.reduceMotion() || s.stageAnimActive() },
+	)
+	ui.Effect(func() {
+		_ = subHandle.Progress.Get()
+		s.workbench.cliSubViewAnim.active = !subHandle.Progress.Settled()
+	})
 
-				hostLbl := activeTab.HostLabel
-				if hostLbl == "" {
-					hostLbl = tern.HostDisplayLabel(activeTab.HostID, zh)
-				}
-				if hostLbl != "" || activeTab.ShellLabel != "" {
-					ui.Box(c).Width(1).Height(11).Background(p.BorderSubtle).Shrink(0)
-					ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
-						if hostLbl != "" {
-							ui.Text(c, hostLbl).FontSize(11).FontWeight(500).TextColor(p.TextSubtle).SingleLine()
-						}
-						if hostLbl != "" && activeTab.ShellLabel != "" {
-							ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle.Alpha(0.65)).SingleLine()
-						}
-						if activeTab.ShellLabel != "" {
-							ui.Text(c, activeTab.ShellLabel).Font(p.CodeFont).FontSize(11).FontWeight(520).TextColor(p.TextMuted).SingleLine()
-						}
-					})
-				}
-				if paneCount > 1 {
-					paneLbl := fmt.Sprintf("%d panes", paneCount)
-					if zh {
-						paneLbl = fmt.Sprintf("%d 窗格", paneCount)
+	ui.Column().Key("wb-tern-cli-stage").Style(
+		mygostyle.Width(mygostyle.Fill),
+		mygostyle.Height(mygostyle.Fill),
+		mygostyle.MinWidth(0),
+		mygostyle.MinHeight(0),
+		mygostyle.Overflow(mygostyle.Clip),
+	).Children(func() {
+		ui.DynamicOn(func() string {
+			tab, _ := resolveActiveTab()
+			if tab == nil || wrx.composingCLI.Get() {
+				return "compose"
+			}
+			return "tab:" + tab.BlockID
+		}, func(modeKey string) {
+			if modeKey == "compose" {
+				wrap := ui.Column().Key("cli-sub-compose-wrap").Style(
+					mygostyle.Grow(1),
+					mygostyle.Width(mygostyle.Fill),
+					mygostyle.Height(mygostyle.Fill),
+					mygostyle.MinWidth(0),
+					mygostyle.MinHeight(0),
+				)
+				applyDirectionalRevealReactive(wrap, subHandle.Progress.Get, subHandle.Dir.Get, func() bool { return false }, 12)
+				wrap.Children(func() {
+					s.cliComposeStage()
+				})
+				return
+			}
+
+			tabID := strings.TrimPrefix(modeKey, "tab:")
+			findTab := func() (app.TernTab, bool) {
+				_ = rx.workbenchRev.Get()
+				_ = rx.cliTermRev.Get()
+				_ = wrx.cliRev.Get()
+				for _, tb := range s.workbench.ternStatus.Tabs {
+					if tb.BlockID == tabID {
+						return tb, true
 					}
-					if isZoomed {
-						if zh {
-							paneLbl = fmt.Sprintf("已最大化 · %d", paneCount)
+				}
+				return app.TernTab{}, false
+			}
+			type tabLookup struct {
+				tab app.TernTab
+				ok  bool
+			}
+			initial := ui.Untrack(func() tabLookup {
+				tab, ok := findTab()
+				return tabLookup{tab: tab, ok: ok}
+			})
+			if !initial.ok {
+				return
+			}
+			initialTab := initial.tab
+
+			isBuiltin := initialTab.HostKind == domain.CLITermHostBuiltin || strings.HasPrefix(initialTab.BlockID, "vpty-")
+			activeTermFn := func() *nativeTerminalView {
+				_ = rx.cliTermRev.Get()
+				_ = wrx.cliRev.Get()
+				if isBuiltin && s.workbench.cliPTYs != nil {
+					if pv := s.workbench.cliPTYs[tabID]; pv != nil {
+						return pv.term
+					}
+				}
+				return nil
+			}
+
+			// ── Restrained Single-Line Terminal Workbench Header ──
+			hdrRow := ui.Row().Key("tern-active-hdr").Style(
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.Height(38),
+				mygostyle.Padding(0, 12),
+				mygostyle.Gap(8),
+				mygostyle.Align(mygostyle.Center),
+				mygostyle.NoShrink(true),
+				mygostyle.BorderWidth(0, 0, 1, 0),
+				mygostyle.Dynamic(func() mygostyle.Attr {
+					p := s.pal()
+					return mygostyle.Of(
+						mygostyle.Background(p.Toolbar),
+						mygostyle.BorderColor(p.BorderSubtle),
+					)
+				}),
+			)
+			applyDirectionalRevealReactive(hdrRow, nativeReveal, func() float32 { return -1 }, func() bool { return true }, 12)
+			hdrRow.Children(func() {
+				titleGrp := ui.Row().Style(
+					mygostyle.Gap(7),
+					mygostyle.Align(mygostyle.Center),
+					mygostyle.MinWidth(0),
+					mygostyle.Shrink(1),
+					ui.LivePose(func() mygostyle.Transform {
+						p := subHandle.Progress.Get()
+						if p >= 0.999 {
+							return mygostyle.Transform{}
+						}
+						return mygostyle.Transform{Y: (1 - p) * 6 * subHandle.Dir.Get()}
+					}),
+				)
+				titleGrp.Children(func() {
+					ui.Dynamic(func() {
+						_ = rx.language.Get()
+						tb, found := findTab()
+						if !found {
+							tb = initialTab
+						}
+						zh := s.isZH()
+						tabStatus, tabStatuses := s.cliTabProgramStatus(tb)
+						ui.Box().Style(
+							mygostyle.Width(6.5),
+							mygostyle.Height(6.5),
+							mygostyle.Radius(3.5),
+							mygostyle.NoShrink(true),
+							mygostyle.Background(func() mygostyle.Color {
+								p := s.pal()
+								if tabStatus != nil {
+									return resolveProgramStatusVisual(p, *tabStatus).dot
+								}
+								if tb.Live {
+									return p.Success
+								}
+								return p.TextSubtle.Alpha(0.55)
+							}),
+						)
+						if tb.AgentKind != "shell" {
+							runtimeLogo(cliLogoID(tb.AgentKind), 13.5)
 						} else {
-							paneLbl = fmt.Sprintf("Zoomed · %d", paneCount)
+							ui.Icon(kubai.Terminal()).Style(
+								mygostyle.FontSize(13.5),
+								mygostyle.NoShrink(true),
+								mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
+							)
 						}
+						ui.Text(s.cliTabDisplayTitle(tb)).Style(
+							mygostyle.FontSize(12.5),
+							mygostyle.FontWeight(600),
+							mygostyle.SingleLine(true),
+							mygostyle.Ellipsis("…"),
+							mygostyle.Shrink(1),
+							mygostyle.MinWidth(0),
+							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+						)
+						if tabStatus != nil {
+							s.renderProgramStatusPill(s.palPeek(), "cli-hdr-osc7501", *tabStatus, tabStatuses, 240)
+						}
+
+						hostLbl := tb.HostLabel
+						if hostLbl == "" {
+							hostLbl = tern.HostDisplayLabel(tb.HostID, zh)
+						}
+						if hostLbl != "" || tb.ShellLabel != "" {
+							ui.Box().Style(
+								mygostyle.Width(1),
+								mygostyle.Height(11),
+								mygostyle.NoShrink(true),
+								mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.BorderSubtle })),
+							)
+							ui.Row().Style(mygostyle.Gap(5), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
+								if hostLbl != "" {
+									ui.Text(hostLbl).Style(
+										mygostyle.FontSize(11),
+										mygostyle.FontWeight(500),
+										mygostyle.SingleLine(true),
+										mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+									)
+								}
+								if hostLbl != "" && tb.ShellLabel != "" {
+									ui.Text("·").Style(
+										mygostyle.FontSize(11),
+										mygostyle.SingleLine(true),
+										mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle.Alpha(0.65) })),
+									)
+								}
+								if tb.ShellLabel != "" {
+									ui.Text(tb.ShellLabel).Style(
+										mygostyle.FontSize(11),
+										mygostyle.FontWeight(520),
+										mygostyle.SingleLine(true),
+										mygostyle.Dynamic(func() mygostyle.Attr {
+											p := s.pal()
+											return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.TextMuted))
+										}),
+									)
+								}
+							})
+						}
+
+						activeTerm := activeTermFn()
+						paneCount := activeTerm.paneCount()
+						isZoomed := activeTerm.isZoomed()
+						if paneCount > 1 {
+							paneLbl := fmt.Sprintf("%d panes", paneCount)
+							if zh {
+								paneLbl = fmt.Sprintf("%d 窗格", paneCount)
+							}
+							if isZoomed {
+								if zh {
+									paneLbl = fmt.Sprintf("已最大化 · %d", paneCount)
+								} else {
+									paneLbl = fmt.Sprintf("Zoomed · %d", paneCount)
+								}
+							}
+							ui.Row().Key("cli-hdr-pane-badge").Style(
+								mygostyle.Height(19),
+								mygostyle.Padding(0, 6),
+								mygostyle.Radius(5),
+								mygostyle.Align(mygostyle.Center),
+								mygostyle.NoShrink(true),
+								mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.AccentSurface })),
+							).Children(func() {
+								ui.Text(paneLbl).Style(
+									mygostyle.FontSize(10.5),
+									mygostyle.FontWeight(580),
+									mygostyle.FontFeatures("tnum"),
+									mygostyle.SingleLine(true),
+									mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+								)
+							})
+						}
+					})
+				})
+
+				ui.Spacer()
+
+				ui.Show(func() bool {
+					tb, ok := findTab()
+					return ok && compactPathTail(tb.Cwd) != ""
+				}, func() {
+					ui.Text(func() string {
+						tb, _ := findTab()
+						return compactPathTail(tb.Cwd)
+					}).Style(
+						mygostyle.FontSize(11),
+						mygostyle.SingleLine(true),
+						mygostyle.Ellipsis("…"),
+						mygostyle.MaxWidth(190),
+						mygostyle.Dynamic(func() mygostyle.Attr {
+							p := s.pal()
+							return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.TextSubtle))
+						}),
+					)
+					ui.Box().Style(
+						mygostyle.Width(1),
+						mygostyle.Height(11),
+						mygostyle.NoShrink(true),
+						mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.BorderSubtle })),
+					)
+				})
+
+				hdrIconBtn := func(key string, tip func() string, hotkey string, icon func() *ui.SVG, active func() bool, danger bool, onClick func()) {
+					hov := ui.NewSignal(false)
+					isAct := func() bool { return active != nil && active() }
+					b := ui.ButtonBase().Key(key).Label(tip).Style(
+						mygostyle.Width(26),
+						mygostyle.Height(26),
+						mygostyle.Radius(7),
+						mygostyle.Align(mygostyle.Center),
+						mygostyle.Justify(mygostyle.Center),
+						mygostyle.NoShrink(true),
+						mygostyle.Cursor(mygostyle.CursorPointer),
+						mygostyle.Dynamic(func() mygostyle.Attr {
+							p := s.pal()
+							bg := mygostyle.Transparent
+							switch {
+							case isAct():
+								bg = p.AccentSurface
+							case hov.Get():
+								if danger {
+									bg = p.DangerSurface
+								} else {
+									bg = p.SurfaceHover
+								}
+							}
+							return mygostyle.Of(mygostyle.Background(bg), p.TransitionAttr)
+						}),
+					)
+					b.OnHover(func(in bool) { hov.Set(in) })
+					b.Children(func() {
+						ui.Icon(icon).Style(
+							mygostyle.FontSize(13),
+							mygostyle.TextColor(func() mygostyle.Color {
+								p := s.pal()
+								switch {
+								case isAct():
+									return p.Accent
+								case hov.Get():
+									if danger {
+										return p.Danger
+									}
+									return p.Text
+								default:
+									return p.IconMuted
+								}
+							}),
+						)
+					}).OnClick(onClick)
+					overlay.Tooltip(b, tip, overlay.TooltipProps{Hotkey: hotkey})
+				}
+
+				// Built-in PTY Split & Zoom controls directly in the single consolidated header bar.
+				ui.Show(func() bool { return activeTermFn() != nil }, func() {
+					splitRightHotkey := "ctrl+shift+d"
+					splitBelowHotkey := "ctrl+shift+e"
+					if runtime.GOOS == "darwin" {
+						splitRightHotkey = "mod+d"
+						splitBelowHotkey = "mod+shift+d"
 					}
-					ui.Row(c.Key("cli-hdr-pane-badge")).Height(19).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
-						Background(p.AccentSurface).Children(func() {
-						ui.Text(c, paneLbl).FontSize(10.5).FontWeight(580).FontFeatures("tnum").TextColor(p.Accent).SingleLine()
+					hdrIconBtn("cli-hdr-split-right", s.trSig("Split right"), splitRightHotkey, func() *ui.SVG { return kubai.PanelRight() }, nil, false, func() {
+						if t := activeTermFn(); t != nil {
+							t.splitActive(false)
+						}
+					})
+					hdrIconBtn("cli-hdr-split-below", s.trSig("Split below"), splitBelowHotkey, func() *ui.SVG { return kubai.PanelBottom() }, nil, false, func() {
+						if t := activeTermFn(); t != nil {
+							t.splitActive(true)
+						}
+					})
+					ui.Show(func() bool { return activeTermFn().paneCount() > 1 }, func() {
+						hdrIconBtn(
+							"cli-hdr-pane-zoom",
+							func() string {
+								_ = rx.language.Get()
+								if activeTermFn().isZoomed() {
+									return s.tr("Restore panes")
+								}
+								return s.tr("Maximize pane")
+							},
+							"",
+							func() *ui.SVG {
+								if activeTermFn().isZoomed() {
+									return kubai.Minimize2()
+								}
+								return kubai.Maximize2()
+							},
+							func() bool { return activeTermFn().isZoomed() },
+							false,
+							func() {
+								if t := activeTermFn(); t != nil {
+									t.toggleZoomActive()
+								}
+							},
+						)
+					})
+					ui.Box().Style(
+						mygostyle.Width(1),
+						mygostyle.Height(11),
+						mygostyle.NoShrink(true),
+						mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.BorderSubtle })),
+					)
+				})
+
+				hdrIconBtn("cli-hdr-new", s.trPairSig("New terminal", "新建终端"), "mod+n", func() *ui.SVG { return kubai.Plus() }, nil, false, s.openNewCLISession)
+				if strings.HasPrefix(tabID, "vpty-") || strings.HasPrefix(tabID, "ext-") {
+					hdrIconBtn("cli-hdr-ext-open", s.trPairSig("Open in external terminal", "在外部托管终端中打开"), "", func() *ui.SVG { return kubai.ExternalLink() }, nil, false, func() {
+						s.relaunchCLITab(tabID, "")
 					})
 				}
-			})
-
-			ui.Spacer(c)
-
-			if shortCwd := compactPathTail(activeTab.Cwd); shortCwd != "" {
-				ui.Text(c, shortCwd).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(190)
-				ui.Box(c).Width(1).Height(11).Background(p.BorderSubtle).Shrink(0)
-			}
-
-			hdrIconBtn := func(key, tip, hotkey string, icon *ui.SVG, active, danger bool, onClick func()) {
-				b := ui.ButtonBase(c.Key(key)).Label(tip).Size(26, 26).Radius(7).Center().Shrink(0).
-					Cursor(ui.CursorPointer).Transition(p.Transition)
-				fg := p.IconMuted
-				switch {
-				case active:
-					b.Background(p.AccentSurface)
-					fg = p.Accent
-				case b.Hovered():
-					if danger {
-						b.Background(p.DangerSurface)
-						fg = p.Danger
+				hdrIconBtn("cli-hdr-settings", s.trPairSig("Terminal appearance & settings", "终端外观与 Shell 设置"), "", func() *ui.SVG { return kubai.SlidersHorizontal() }, nil, false, func() {
+					if isBuiltin {
+						s.openTerminalAppearance()
 					} else {
-						b.Background(p.SurfaceHover)
-						fg = p.Text
+						s.openSettings(9, "")
 					}
-				}
-				b.Children(func() {
-					ui.Icon(c, icon).FontSize(13).TextColor(fg)
-				}).OnClick(onClick)
-				if !b.Focused() {
-					overlay.Tooltip(c, b, tip, overlay.TooltipProps{Hotkey: hotkey})
-				}
-			}
+				})
+				hdrIconBtn("cli-hdr-close", s.trPairSig("Close tab", "关闭当前终端标签"), "", func() *ui.SVG { return kubai.X() }, nil, true, func() {
+					s.closeTernTab(tabID)
+				})
+			})
+			s.ternTabContextMenu(hdrRow, initialTab)
 
-			// Built-in PTY Split & Zoom controls directly in the single consolidated header bar.
-			if activeTerm != nil {
-				splitRightHotkey := "ctrl+shift+d"
-				splitBelowHotkey := "ctrl+shift+e"
-				if runtime.GOOS == "darwin" {
-					splitRightHotkey = "mod+d"
-					splitBelowHotkey = "mod+shift+d"
-				}
-				hdrIconBtn("cli-hdr-split-right", s.tr("Split right"), splitRightHotkey, kubai.PanelRight(), false, false, func() {
-					activeTerm.splitActive(false)
-				})
-				hdrIconBtn("cli-hdr-split-below", s.tr("Split below"), splitBelowHotkey, kubai.PanelBottom(), false, false, func() {
-					activeTerm.splitActive(true)
-				})
-				if paneCount > 1 {
-					zoomIcon, zoomTip := kubai.Maximize2(), s.tr("Maximize pane")
-					if isZoomed {
-						zoomIcon, zoomTip = kubai.Minimize2(), s.tr("Restore panes")
-					}
-					hdrIconBtn("cli-hdr-pane-zoom", zoomTip, "", zoomIcon, isZoomed, false, func() {
-						activeTerm.toggleZoomActive()
-					})
-				}
-				ui.Box(c).Width(1).Height(11).Background(p.BorderSubtle).Shrink(0)
+			// ── Main Viewport (pure GPU slide for native panels; zero HWND move on WebView) ──
+			bodyWrap := ui.Column().Key("cli-sub-viewport-wrap").Style(
+				mygostyle.Grow(1),
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.MinHeight(0),
+			)
+			isNativeWebView := s.win != nil && !s.anyOverlayOverWebView() &&
+				!isBuiltin && initialTab.HostKind != "external" && !strings.HasPrefix(initialTab.BlockID, "ext-") &&
+				initialTab.PortalURL != ""
+			if !isNativeWebView {
+				applyDirectionalRevealReactive(bodyWrap, subHandle.Progress.Get, subHandle.Dir.Get, func() bool { return false }, 10)
 			}
-
-			newTip := "New terminal"
-			extTip := "Open in external terminal"
-			cfgTip := "Terminal appearance & settings"
-			clsTip := "Close tab"
-			if zh {
-				newTip = "新建终端"
-				extTip = "在外部托管终端中打开"
-				cfgTip = "终端外观与 Shell 设置"
-				clsTip = "关闭当前终端标签"
-			}
-			hdrIconBtn("cli-hdr-new", newTip, "mod+n", kubai.Plus(), false, false, s.openNewCLISession)
-			if strings.HasPrefix(activeTab.BlockID, "vpty-") || strings.HasPrefix(activeTab.BlockID, "ext-") {
-				hdrIconBtn("cli-hdr-ext-open", extTip, "", kubai.ExternalLink(), false, false, func() {
-					s.relaunchCLITab(activeTab.BlockID, "")
-				})
-			}
-			hdrIconBtn("cli-hdr-settings", cfgTip, "", kubai.SlidersHorizontal(), false, false, func() {
-				if isBuiltin {
-					s.openTerminalAppearance()
-				} else {
-					s.openSettings(9, "")
+			bodyWrap.Children(func() {
+				switch {
+				case isBuiltin:
+					s.cliBuiltinTerminalViewport(initialTab)
+				case initialTab.HostKind == "external" || strings.HasPrefix(initialTab.BlockID, "ext-"):
+					s.cliExternalTerminalViewport(initialTab)
+				default:
+					s.cliTernPortalViewport(initialTab)
 				}
 			})
-			hdrIconBtn("cli-hdr-close", clsTip, "", kubai.X(), false, true, func() {
-				s.closeTernTab(activeTab.BlockID)
-			})
-		})
-		s.ternTabContextMenu(c, p, hdrRow, *activeTab)
-
-		// ── Main Viewport (pure GPU slide for native panels; zero HWND move on WebView) ──
-		bodyWrap := ui.Column(c.Key("cli-sub-viewport-wrap")).Grow(1).FillWidth().MinHeight(0)
-		isNativeWebView := s.win != nil && !s.anyOverlayOverWebView() &&
-			activeTab.HostKind != domain.CLITermHostBuiltin && !strings.HasPrefix(activeTab.BlockID, "vpty-") &&
-			activeTab.HostKind != "external" && !strings.HasPrefix(activeTab.BlockID, "ext-") &&
-			activeTab.PortalURL != ""
-		if !isNativeWebView {
-			applyDirectionalReveal(bodyWrap, subProg, subDir, false, 10, 0)
-		}
-		bodyWrap.Children(func() {
-			switch {
-			case activeTab.HostKind == domain.CLITermHostBuiltin || strings.HasPrefix(activeTab.BlockID, "vpty-"):
-				s.cliBuiltinTerminalViewport(c, p, *activeTab)
-			case activeTab.HostKind == "external" || strings.HasPrefix(activeTab.BlockID, "ext-"):
-				s.cliExternalTerminalViewport(c, p, *activeTab)
-			default:
-				s.cliTernPortalViewport(c, p, *activeTab)
-			}
 		})
 	})
 }
 
-func (s *desktop) cliBuiltinTerminalViewport(c *ui.Context, p palette, tb app.TernTab) {
-	zh := s.isZH()
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
+func (s *desktop) cliBuiltinTerminalViewport(tb app.TernTab) {
+	c := ui.Current()
+	rx := s.rxInit()
+	wrx := s.wbRx()
 	pv := s.cliPTYView(tb.BlockID)
 	if pv.term == nil && !pv.busy && !s.isBlockClosing(tb.BlockID) && s.connected && s.ctx != nil && strings.HasPrefix(tb.BlockID, "vpty-") {
-		s.ensureCLIBuiltinPTYAttached(tb.BlockID)
-	}
-	if pv.term != nil {
-		pv.term.codexCLI = tb.AgentKind == "codex"
-		s.nativeTerminal(c.Key("cli-builtin-pty-"+tb.BlockID), p, pv.term, terminalCLI).Grow(1).FillWidth().MinHeight(0)
-		return
+		c.Post(func() { s.ensureCLIBuiltinPTYAttached(tb.BlockID) })
 	}
 
-	// Connecting / Demo headless preview fallback
-	style := s.prefs.TerminalAppearance.resolve(p)
-	ui.Column(c.Key("cli-builtin-fallback-"+tb.BlockID)).Grow(1).FillWidth().MinHeight(0).
-		Background(style.backdrop).Padding(16, 18).Gap(10).Children(func() {
-		if pv.busy {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				paintSpinningIcon(c, "cli-pty-spin-"+tb.BlockID, kubai.LoaderCircle(), 14, 14, p.Accent, 850*time.Millisecond, reduceMotion)
-				msg := "Starting built-in terminal…"
-				if zh {
-					msg = "正在启动内置终端…"
-				}
-				ui.Text(c, msg).FontSize(12.5).TextColor(p.TextMuted)
-			})
+	ui.Dynamic(func() {
+		_ = rx.cliTermRev.Get()
+		_ = wrx.cliRev.Get()
+		_ = rx.workbenchRev.Get()
+		pv := s.cliPTYView(tb.BlockID)
+		if pv.term != nil {
+			pv.term.codexCLI = tb.AgentKind == "codex"
+			s.nativeTerminal(pv.term, terminalCLI).Style(
+				mygostyle.Grow(1),
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.MinHeight(0),
+			)
 			return
 		}
-		if pv.issue != "" {
-			s.pushErrorToast(pv.issue)
-			pv.issue = ""
-		}
-		preview := s.workbench.activeCaptText
-		if strings.TrimSpace(preview) == "" {
-			preview = fmt.Sprintf("[%s · %s · %s] %s", strings.ToUpper(tb.AgentKind), tb.HostLabel, tb.ShellLabel, tb.Title)
-		}
-		ui.Text(c, preview).Font(style.font.Family).FontSize(style.font.Size).LineHeight(1.5).TextColor(style.foreground).Selectable()
+
+		// Connecting / Demo headless preview fallback
+		ui.Column().Key("cli-builtin-fallback-"+tb.BlockID).Style(
+			mygostyle.Grow(1),
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.MinHeight(0),
+			mygostyle.Padding(16, 18),
+			mygostyle.Gap(10),
+			mygostyle.Background(func() mygostyle.Color {
+				return s.prefs.TerminalAppearance.resolve(s.pal()).backdrop
+			}),
+		).Children(func() {
+			if pv.busy {
+				ui.Row().Style(mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
+					paintSpinningIcon(
+						"cli-pty-spin-"+tb.BlockID,
+						kubai.LoaderCircle(),
+						14, 14,
+						s.palColor(func(p palette) mygostyle.Color { return p.Accent }),
+						850*time.Millisecond,
+						s.reduceMotion,
+					)
+					ui.Text(s.trPairSig("Starting built-in terminal…", "正在启动内置终端…")).Style(
+						mygostyle.FontSize(12.5),
+						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
+					)
+				})
+				return
+			}
+			if pv.issue != "" {
+				issue := pv.issue
+				pv.issue = ""
+				c.Post(func() { s.pushErrorToast(issue) })
+			}
+			preview := s.workbench.activeCaptText
+			if strings.TrimSpace(preview) == "" {
+				preview = fmt.Sprintf("[%s · %s · %s] %s", strings.ToUpper(tb.AgentKind), tb.HostLabel, tb.ShellLabel, tb.Title)
+			}
+			ui.Text(preview).Style(
+				mygostyle.LineHeight(1.5),
+				mygostyle.Dynamic(func() mygostyle.Attr {
+					st := s.prefs.TerminalAppearance.resolve(s.pal())
+					return mygostyle.Of(
+						mygostyle.Font(st.font.Family),
+						mygostyle.FontSize(st.font.Size),
+						mygostyle.TextColor(st.foreground),
+					)
+				}),
+			).Selectable()
+		})
 	})
 }
 
-func (s *desktop) cliExternalTerminalViewport(c *ui.Context, p palette, tb app.TernTab) {
-	zh := s.isZH()
-	ui.Scroll(c.Key("cli-ext-scroll-"+tb.BlockID)).Grow(1).FillWidth().MinHeight(0).Children(func() {
-		ui.Column(c).FillWidth().MinHeight(420).Center().Padding(28, 24).Children(func() {
-			ui.Column(c).MaxWidth(560).FillWidth().Padding(22, 24).Gap(14).Radius(14).
-				Background(p.Surface).Border(1, p.Border).Shadow(0, 6, 22, 0, p.Shadow.Alpha(0.24)).Children(func() {
-				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
-					ui.Box(c).Size(42, 42).Radius(11).Center().Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.35)).Children(func() {
-						ui.Icon(c, kubai.AppWindow()).FontSize(20).TextColor(p.Accent)
+func (s *desktop) cliExternalTerminalViewport(tb app.TernTab) {
+	rx := s.rxInit()
+	ui.ScrollView().Key("cli-ext-scroll-"+tb.BlockID).Style(
+		mygostyle.Grow(1),
+		mygostyle.Width(mygostyle.Fill),
+		mygostyle.MinHeight(0),
+	).Children(func() {
+		ui.Column().Style(
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.MinHeight(420),
+			mygostyle.Align(mygostyle.Center),
+			mygostyle.Justify(mygostyle.Center),
+			mygostyle.Padding(28, 24),
+		).Children(func() {
+			ui.Column().Style(
+				mygostyle.MaxWidth(560),
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.Padding(22, 24),
+				mygostyle.Gap(14),
+				mygostyle.Radius(14),
+				mygostyle.BorderWidth(1),
+				mygostyle.Dynamic(func() mygostyle.Attr {
+					p := s.pal()
+					return mygostyle.Of(
+						mygostyle.Background(p.Surface),
+						mygostyle.BorderColor(p.Border),
+						mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 6, Blur: 22, Spread: 0, Color: p.Shadow.Alpha(0.24)}),
+					)
+				}),
+			).Children(func() {
+				ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(12), mygostyle.Align(mygostyle.Center)).Children(func() {
+					ui.Box().Style(
+						mygostyle.Width(42),
+						mygostyle.Height(42),
+						mygostyle.Radius(11),
+						mygostyle.Align(mygostyle.Center),
+						mygostyle.Justify(mygostyle.Center),
+						mygostyle.BorderWidth(1),
+						mygostyle.Dynamic(func() mygostyle.Attr {
+							p := s.pal()
+							return mygostyle.Of(
+								mygostyle.Background(p.AccentSurface),
+								mygostyle.BorderColor(p.Accent.Alpha(0.35)),
+							)
+						}),
+					).Children(func() {
+						ui.Icon(kubai.AppWindow()).Style(
+							mygostyle.FontSize(20),
+							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+						)
 					})
-					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-						hdr := fmt.Sprintf("Launched in %s", tb.HostLabel)
-						sub := "This Agent CLI session is running inside your chosen external terminal program."
-						if zh {
-							hdr = fmt.Sprintf("已在 %s 托管启动", tb.HostLabel)
-							sub = "当前 Agent CLI 会话已由你选择的外部终端程序托管运行，可随时重新拉起或切换终端配置。"
-						}
-						ui.Text(c, hdr).FontSize(15.5).FontWeight(650).TextColor(p.Text)
-						ui.Text(c, sub).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
+					ui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Gap(3)).Children(func() {
+						ui.Text(s.trPairSig(
+							fmt.Sprintf("Launched in %s", tb.HostLabel),
+							fmt.Sprintf("已在 %s 托管启动", tb.HostLabel),
+						)).Style(
+							mygostyle.FontSize(15.5),
+							mygostyle.FontWeight(650),
+							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+						)
+						ui.Text(s.trPairSig(
+							"This Agent CLI session is running inside your chosen external terminal program.",
+							"当前 Agent CLI 会话已由你选择的外部终端程序托管运行，可随时重新拉起或切换终端配置。",
+						)).Style(
+							mygostyle.FontSize(12),
+							mygostyle.LineHeight(1.45),
+							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
+						)
 					})
 				})
 
-				metaRow := func(k, v string) {
+				metaRow := func(enK, zhK, v string) {
 					if strings.TrimSpace(v) == "" {
 						return
 					}
-					ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, k).FontSize(11.5).FontWeight(560).TextColor(p.TextSubtle).Width(86).SingleLine().Shrink(0)
-						ui.Text(c, v).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).Selectable()
+					ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10), mygostyle.Align(mygostyle.Center)).Children(func() {
+						ui.Text(s.trPairSig(enK, zhK)).Style(
+							mygostyle.FontSize(11.5),
+							mygostyle.FontWeight(560),
+							mygostyle.Width(86),
+							mygostyle.SingleLine(true),
+							mygostyle.NoShrink(true),
+							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+						)
+						ui.Text(v).Style(
+							mygostyle.FontSize(11.5),
+							mygostyle.Grow(1),
+							mygostyle.MinWidth(0),
+							mygostyle.Dynamic(func() mygostyle.Attr {
+								p := s.pal()
+								return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.TextMuted))
+							}),
+						).Selectable()
 					})
 				}
-				ui.Column(c).FillWidth().Padding(11, 13).Gap(6).Radius(10).
-					Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
-					if zh {
-						metaRow("托管终端", tb.HostLabel)
-						metaRow("启动 Shell", tb.ShellLabel)
-						metaRow("工作目录", tb.Cwd)
-						metaRow("启动命令", tb.Command)
-						if tb.PID > 0 {
-							metaRow("进程 PID", fmt.Sprint(tb.PID))
-						}
-					} else {
-						metaRow("Host", tb.HostLabel)
-						metaRow("Shell", tb.ShellLabel)
-						metaRow("CWD", tb.Cwd)
-						metaRow("Command", tb.Command)
-						if tb.PID > 0 {
-							metaRow("PID", fmt.Sprint(tb.PID))
-						}
+				ui.Column().Style(
+					mygostyle.Width(mygostyle.Fill),
+					mygostyle.Padding(11, 13),
+					mygostyle.Gap(6),
+					mygostyle.Radius(10),
+					mygostyle.BorderWidth(1),
+					mygostyle.Dynamic(func() mygostyle.Attr {
+						p := s.pal()
+						return mygostyle.Of(
+							mygostyle.Background(p.SurfaceRaised),
+							mygostyle.BorderColor(p.BorderSubtle),
+						)
+					}),
+				).Children(func() {
+					metaRow("Host", "托管终端", tb.HostLabel)
+					metaRow("Shell", "启动 Shell", tb.ShellLabel)
+					metaRow("CWD", "工作目录", tb.Cwd)
+					metaRow("Command", "启动命令", tb.Command)
+					if tb.PID > 0 {
+						metaRow("PID", "进程 PID", fmt.Sprint(tb.PID))
 					}
 				})
 
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-					reopenLbl, settingsLbl := "Re-open Terminal Window", "Terminal & Shell Settings"
-					if zh {
-						reopenLbl = "重新打开外部终端"
-						settingsLbl = "更改托管终端 / Shell"
-					}
-					lobeBtn(c, p, "cli-ext-reopen-"+tb.BlockID, reopenLbl, btnOpts{
-						Variant:  action.Primary,
-						Size:     ltheme.Small,
-						Icon:     kubai.ExternalLink(),
-						Disabled: !s.connected,
+				ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center), mygostyle.Wrap(true)).Children(func() {
+					lobeBtn(s.pal, "cli-ext-reopen-"+tb.BlockID, s.trPairSig("Re-open Terminal Window", "重新打开外部终端"), btnOpts{
+						Variant:    action.Primary,
+						Size:       ltheme.Small,
+						Icon:       kubai.ExternalLink(),
+						DisabledFn: func() bool { return !rx.connected.Get() },
 					}).OnClick(func() {
 						s.relaunchCLITab(tb.BlockID, "")
 					})
-					lobeBtn(c, p, "cli-ext-settings-"+tb.BlockID, settingsLbl, btnOpts{
+					lobeBtn(s.pal, "cli-ext-settings-"+tb.BlockID, s.trPairSig("Terminal & Shell Settings", "更改托管终端 / Shell"), btnOpts{
 						Variant: action.Default,
 						Size:    ltheme.Small,
 						Icon:    kubai.SlidersHorizontal(),
@@ -933,29 +1324,53 @@ func (s *desktop) cliExternalTerminalViewport(c *ui.Context, p palette, tb app.T
 	})
 }
 
-func (s *desktop) cliTernPortalViewport(c *ui.Context, p palette, tb app.TernTab) {
-	themeMode := "light"
-	if p.Dark {
-		themeMode = "dark"
-	}
-	targetURL := tb.PortalURL
-	if targetURL != "" {
-		targetURL += "&theme=" + themeMode
-	}
-	if !s.anyOverlayOverWebView() {
-		if wv := s.syncTernWebView(targetURL); wv != nil {
-			ui.WebView(c.Key("tern-agent-webview"), wv).Grow(1).FillWidth().MinHeight(0)
-			return
+func (s *desktop) cliTernPortalViewport(tb app.TernTab) {
+	rx := s.rxInit()
+	wrx := s.wbRx()
+	ui.Dynamic(func() {
+		overlayOpen := s.anyOverlayOverWebViewReactive()
+		dark := s.pal().Dark
+		if !overlayOpen {
+			themeMode := "light"
+			if dark {
+				themeMode = "dark"
+			}
+			targetURL := tb.PortalURL
+			if targetURL != "" {
+				targetURL += "&theme=" + themeMode
+			}
+			if wv := s.syncTernWebView(targetURL); wv != nil {
+				ui.WebView(wv).Key("tern-agent-webview").Style(
+					mygostyle.Grow(1),
+					mygostyle.Width(mygostyle.Fill),
+					mygostyle.MinHeight(0),
+				)
+				return
+			}
 		}
-	}
-	// Native preview fallback (used in headless unit tests, before portal URL resolves, or while native menu is open)
-	ui.Scroll(c.Key("tern-headless-preview")).Grow(1).FillWidth().MinHeight(0).
-		Background(ui.Hex("#0F111A")).Padding(14, 16).Children(func() {
-		preview := s.workbench.activeCaptText
-		if strings.TrimSpace(preview) == "" {
-			preview = fmt.Sprintf("[%s] %s (%s)\nWaiting for live Tern frame…", strings.ToUpper(tb.AgentKind), tb.Title, tb.BlockID)
-		}
-		ui.Text(c, preview).Font(p.CodeFont).FontSize(12.5).LineHeight(1.48).TextColor(ui.Hex("#E4E7F2")).Selectable()
+		// Native preview fallback (used in headless unit tests, before portal URL resolves, or while native menu is open)
+		ui.ScrollView().Key("tern-headless-preview").Style(
+			mygostyle.Grow(1),
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.MinHeight(0),
+			mygostyle.Background(mygostyle.Hex("#0F111A")),
+			mygostyle.Padding(14, 16),
+		).Children(func() {
+			ui.Text(func() string {
+				_ = rx.workbenchRev.Get()
+				_ = wrx.cliRev.Get()
+				preview := s.workbench.activeCaptText
+				if strings.TrimSpace(preview) == "" {
+					preview = fmt.Sprintf("[%s] %s (%s)\nWaiting for live Tern frame…", strings.ToUpper(tb.AgentKind), tb.Title, tb.BlockID)
+				}
+				return preview
+			}).Style(
+				mygostyle.FontSize(12.5),
+				mygostyle.LineHeight(1.48),
+				mygostyle.TextColor(mygostyle.Hex("#E4E7F2")),
+				mygostyle.Font(func() string { return s.pal().CodeFont }),
+			).Selectable()
+		})
 	})
 }
 
@@ -1003,644 +1418,1357 @@ func cliAgentLaunchSpecs(zh bool) []cliAgentLaunchSpec {
 	}
 }
 
+// styleCLIComposeBar applies reactive Liquid Glass / Atelier chrome to the CLI launchpad
+// command bar without relying on Wave B's chat_composer helpers.
+func (s *desktop) styleCLIComposeBar(card ui.Element, focused *ui.Signal[bool], rad float32) {
+	card.Style(
+		mygostyle.Radius(rad),
+		mygostyle.BorderWidth(1),
+		mygostyle.Dynamic(func() mygostyle.Attr {
+			p := s.pal()
+			foc := focused.Get()
+			bg := p.SurfaceRaised
+			bd := p.Border
+			sh := mygostyle.BoxShadow{X: 0, Y: 2, Blur: 10, Spread: 0, Color: mygostyle.RGBA(9, 9, 11, 0.06)}
+			if p.Dark {
+				bd = p.BorderStrong.Alpha(0.85)
+				sh = mygostyle.BoxShadow{X: 0, Y: 3, Blur: 14, Spread: 0, Color: mygostyle.RGBA(0, 0, 0, 0.34)}
+			}
+			if p.Nebula {
+				bg = floatingDockGlassTint(p, foc)
+				bd = floatingDockGlassBorder(p)
+				sh = mygostyle.BoxShadow{X: 0, Y: 6, Blur: 22, Spread: 0, Color: floatingDockGlassShadow(p)}
+			}
+			if foc {
+				bd = p.Accent.Alpha(0.65)
+				sh = mygostyle.BoxShadow{X: 0, Y: 6, Blur: 24, Spread: 0, Color: p.Accent.Alpha(0.16)}
+			}
+			return mygostyle.Of(
+				mygostyle.Background(bg),
+				mygostyle.BorderColor(bd),
+				mygostyle.Shadow(sh),
+				p.TransitionAttr,
+			)
+		}),
+	)
+}
+
 // cliComposeStage renders the redesigned Terminal-First Studio Launchpad:
 // a compact workspace context bar (project path + Host/Shell pills), a Spotlight/Warp-style
 // single-line command & initial-prompt bar, and a spacious responsive 2×3 1-click launch grid.
-func (s *desktop) cliComposeStage(c *ui.Context, p palette, existingTab *app.TernTab) {
+func (s *desktop) cliComposeStage() {
+	rx := s.rxInit()
+	wrx := s.wbRx()
 	s.ensureCLICapsDefaults()
 	if !s.cliTerm.loaded && !s.cliTerm.loading && s.connected {
-		s.loadCLITerminalConfig(false)
-	}
-	if len(s.snapshot.Projects) == 0 {
-		s.empty(c, p, s.tr("Open a local project"),
-			s.tr("Choose a local folder or Git repository to start working."),
-			s.tr("Open project"), s.pickProject)
-		return
+		ui.Current().Post(func() { s.loadCLITerminalConfig(false) })
 	}
 	if s.workbench.cliAgent == "" {
 		s.workbench.cliAgent = "claude"
 	}
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	projID := s.activeBoardProjectID()
-	proj := s.projectFor(projID)
-	zh := s.isZH()
-	specs := cliAgentLaunchSpecs(zh)
-	shellLbl := s.activeCLIShellLabel()
 
-	// Clean 3-band deterministic stagger entrance (pure Translate, strictly 0-FPS settling).
-	stagKey := fmt.Sprintf("compose:%d", s.workbench.cliComposeGen)
-	rawStag := s.workbench.cliComposeAnim.evalRaw(c, stagKey, cliComposeStagDur, reduceMotion, s.themeWave.active)
-	bHead := staggerBandProgress(rawStag, 0.00, 0.54)
-	bBar := staggerBandProgress(rawStag, 0.16, 0.78)
-	bGrid := staggerBandProgress(rawStag, 0.30, 1.00)
+	ui.Watch(wrx.cliProjMenuOpen.Get, func(cur, _ bool) { s.workbench.cliProjMenuOpen = cur })
+	ui.Watch(wrx.cliAgentMenuOpen.Get, func(cur, _ bool) { s.workbench.cliAgentMenuOpen = cur })
+	ui.Watch(wrx.cliHostMenuOpen.Get, func(cur, _ bool) { s.workbench.cliHostMenuOpen = cur })
+	ui.Watch(wrx.cliShellMenuOpen.Get, func(cur, _ bool) { s.workbench.cliShellMenuOpen = cur })
 
-	// Target agent switch micro-glide inside the command bar pill.
-	agProg, agDir, _ := s.workbench.cliAgentAnim.eval(c, "ag:"+s.workbench.cliAgent, cliAgentOrder(s.workbench.cliAgent), cliAgentPopDur, reduceMotion, s.themeWave.active)
+	ui.Show(func() bool { return len(rx.projects.Get()) == 0 }, func() {
+		s.empty(
+			s.trSig("Open a local project"),
+			s.trSig("Choose a local folder or Git repository to start working."),
+			s.trSig("Open project"),
+			s.pickProject,
+		)
+	}, func() {
+		// Clean 3-band deterministic stagger entrance (pure Translate via ui.LivePose, strictly 0-FPS settling).
+		stagAnim := s.workbench.cliComposeAnim.newAnim(
+			func() string { return fmt.Sprintf("compose:%d", wrx.cliComposeGen.Get()) },
+			cliComposeStagDur,
+			s.reduceMotion,
+			s.themeWaveActive,
+		)
 
-	scroll := ui.Scroll(c.Key("cli-compose-scroll")).Grow(1).FillWidth().MinHeight(0)
-	centerH := max(scroll.Bounds().H, 460)
-	scroll.Children(func() {
-		ui.Column(c).FillWidth().MinHeight(centerH).Center().Padding(24, 28, 68, 28).Children(func() {
-			content := ui.Column(c.Key("cli-compose-studio")).MaxWidth(760).FillWidth().Gap(18)
-			content.Children(func() {
-				// ── Band 1: Optional Back Chip + Consolidated Workspace Context Header ──
-				headCol := ui.Column(c).FillWidth().Gap(10)
-				if bHead < 0.999 {
-					headCol.Translate(0, (1-bHead)*8)
-				}
-				headCol.Children(func() {
-					if existingTab != nil {
-						activeTitle := s.cliTabDisplayTitle(*existingTab)
-						backLbl := fmt.Sprintf("Back to %s", activeTitle)
-						if zh {
-							backLbl = fmt.Sprintf("返回 %s", activeTitle)
-						}
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-							backBtn := ui.ButtonBase(c.Key("cli-compose-back")).Label(backLbl).
-					Height(26).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).
-								Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
-							if !reduceMotion {
-								backBtn.Transition(p.Transition)
+		// Target agent switch micro-glide inside the command bar pill.
+		curAgentFn := func() string {
+			_ = wrx.cliRev.Get()
+			ag := wrx.cliAgent.Get()
+			if s.workbench.cliAgent != "" && s.workbench.cliAgent != ag {
+				ag = s.workbench.cliAgent
+			}
+			if ag == "" {
+				return "claude"
+			}
+			return ag
+		}
+		agHandle := s.localRevealAnim(
+			"cli-agent-pop",
+			func() string { return "ag:" + curAgentFn() },
+			func() int { return cliAgentOrder(curAgentFn()) },
+			cliAgentPopDur,
+			s.reduceMotion,
+		)
+		ui.Effect(func() {
+			_ = agHandle.Progress.Get()
+			s.workbench.cliAgentAnim.active = !agHandle.Progress.Settled()
+		})
+
+		scroll := ui.ScrollView().Key("cli-compose-scroll").Style(
+			mygostyle.Grow(1),
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.MinHeight(0),
+		)
+		scrollSize := scroll.Size()
+
+		scroll.Children(func() {
+			ui.Column().Style(
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.MinHeight(func() float32 { return max(scrollSize.Get().Height, 460) }),
+				mygostyle.Align(mygostyle.Center),
+				mygostyle.Justify(mygostyle.Center),
+				mygostyle.Padding(24, 28, 68, 28),
+			).Children(func() {
+				content := ui.Column().Key("cli-compose-studio").Style(
+					mygostyle.MaxWidth(760),
+					mygostyle.Width(mygostyle.Fill),
+					mygostyle.Gap(18),
+				)
+				contentSize := content.Size()
+				content.Children(func() {
+					// ── Band 1: Optional Back Chip + Consolidated Workspace Context Header ──
+					headCol := ui.Column().Style(
+						mygostyle.Width(mygostyle.Fill),
+						mygostyle.Gap(10),
+						ui.LivePose(func() mygostyle.Transform {
+							b := staggerBandProgress(stagAnim.Get(), 0.00, 0.54)
+							if b >= 0.999 {
+								return mygostyle.Transform{}
 							}
-							if backBtn.Hovered() {
-								backBtn.Background(p.SurfaceHover).BorderColor(p.Border)
+							return mygostyle.Transform{Y: (1 - b) * 8}
+						}),
+					)
+					headCol.Children(func() {
+						ui.Show(func() bool {
+							_ = rx.workbenchRev.Get()
+							_ = wrx.cliRev.Get()
+							return len(s.workbench.ternStatus.Tabs) > 0
+						}, func() {
+							backLblFn := func() string {
+								_ = rx.workbenchRev.Get()
+								_ = wrx.cliRev.Get()
+								_ = rx.language.Get()
+								tabs := s.workbench.ternStatus.Tabs
+								if len(tabs) == 0 {
+									return ""
+								}
+								active := tabs[0]
+								for _, tb := range tabs {
+									if tb.BlockID == s.workbench.activeBlockID {
+										active = tb
+										break
+									}
+								}
+								title := s.cliTabDisplayTitle(active)
+								if s.isZH() {
+									return fmt.Sprintf("返回 %s", title)
+								}
+								return fmt.Sprintf("Back to %s", title)
 							}
-							backBtn.Children(func() {
-								ui.Icon(c, kubai.ArrowLeft()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
-								ui.Text(c, backLbl).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(260)
-								nebulaKbd(c, "Esc", p.TextSubtle, p.BorderSubtle)
-							}).OnClick(func() {
-								s.workbench.composingCLI = false
+							ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center)).Children(func() {
+								backBtn := ui.ButtonBase().Key("cli-compose-back").Label(backLblFn).Style(
+									mygostyle.Height(26),
+									mygostyle.Padding(0, 9),
+									mygostyle.Gap(5),
+									mygostyle.Radius(radiusControl),
+									mygostyle.Align(mygostyle.Center),
+									mygostyle.BorderWidth(1),
+									mygostyle.Cursor(mygostyle.CursorPointer),
+									mygostyle.Dynamic(func() mygostyle.Attr {
+										p := s.pal()
+										base := mygostyle.Of(
+											mygostyle.Background(p.Surface),
+											mygostyle.BorderColor(p.BorderSubtle),
+											mygostyle.Hover(mygostyle.Of(
+												mygostyle.Background(p.SurfaceHover),
+												mygostyle.BorderColor(p.Border),
+											)),
+										)
+										if s.reduceMotion() {
+											return base
+										}
+										return mygostyle.Of(base, p.TransitionAttr)
+									}),
+								)
+								backBtn.Children(func() {
+									ui.Icon(kubai.ArrowLeft()).Style(
+										mygostyle.FontSize(12),
+										mygostyle.NoShrink(true),
+										mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
+									)
+									ui.Text(backLblFn).Style(
+										mygostyle.FontSize(11.5),
+										mygostyle.FontWeight(540),
+										mygostyle.SingleLine(true),
+										mygostyle.Ellipsis("…"),
+										mygostyle.MaxWidth(260),
+										mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
+									)
+									// Inline Esc keycap badge
+									ui.Row().Style(
+										mygostyle.Height(16),
+										mygostyle.Padding(0, 4.5),
+										mygostyle.Radius(4),
+										mygostyle.Align(mygostyle.Center),
+										mygostyle.Justify(mygostyle.Center),
+										mygostyle.BorderWidth(1),
+										mygostyle.BorderColor(s.palColor(func(p palette) mygostyle.Color { return p.BorderSubtle })),
+									).Children(func() {
+										ui.Text("Esc").Style(
+											mygostyle.FontSize(9.5),
+											mygostyle.FontWeight(560),
+											mygostyle.SingleLine(true),
+											mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+										)
+									})
+								}).OnClick(func() {
+									s.workbench.composingCLI = false
+									wrx.composingCLI.Set(false)
+									s.bumpCLI()
+								})
 							})
 						})
-					}
 
-					ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Wrap().Children(func() {
-						// Left: Project badge + crisp workspace title + inline project path switcher
-						ui.Row(c).Gap(11).AlignItems(ui.Center).MinWidth(0).Grow(1).Children(func() {
-							if proj.Name != "" {
-								projectBadge(c, proj, p.Dark, 32)
-							} else {
-								kephalBrandMark(c, p, 32)
-							}
-							ui.Column(c).Gap(2).MinWidth(0).Grow(1).AlignItems(ui.Start).Children(func() {
-								headline := "New Terminal"
-								if zh {
+						ui.Row().Style(
+							mygostyle.Width(mygostyle.Fill),
+							mygostyle.Gap(12),
+							mygostyle.Align(mygostyle.Center),
+							mygostyle.Wrap(true),
+						).Children(func() {
+							// Left: Project badge + crisp workspace title + inline project path switcher
+							ui.Row().Style(mygostyle.Gap(11), mygostyle.Align(mygostyle.Center), mygostyle.MinWidth(0), mygostyle.Grow(1)).Children(func() {
+								ui.Dynamic(func() {
+									_ = rx.project.Get()
+									_ = rx.projects.Get()
+									_ = rx.filterProject.Get()
+									projID := s.activeBoardProjectID()
+									proj := s.projectForReactive(projID)
 									if proj.Name != "" {
-										headline = fmt.Sprintf("在 %s 启动终端", proj.Name)
+										projectBadge(proj, func() bool { return s.pal().Dark }, 32)
 									} else {
-										headline = "新建终端"
+										kephalBrandMarkReactive(s.pal, 32)
 									}
-								} else if proj.Name != "" {
-									headline = fmt.Sprintf("New Terminal in %s", proj.Name)
-								}
-								ui.Text(c, headline).FontSize(18.5).FontWeight(650).TextColor(p.Text).SingleLine().Ellipsis("…")
-
-								pathLbl := compactPathTail(proj.Path)
-								if pathLbl == "" {
-									pathLbl = s.tr("Switch project")
-								}
-								swBtn := ui.ButtonBase(c.Key("cli-proj-switch")).Label(s.tr("Switch project")).
-									Height(20).Padding(0, 5, 0, 0).Gap(4).Radius(5).AlignItems(ui.Center).Justify(ui.Start).
-									Cursor(ui.CursorPointer)
-								if !reduceMotion {
-									swBtn.Transition(p.Transition)
-								}
-								if swBtn.Hovered() || s.workbench.cliProjMenuOpen {
-									swBtn.Background(p.SurfaceHover).Padding(0, 6)
-								}
-								swBtn.Children(func() {
-									ui.Icon(c, kubai.Folder()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-									ui.Text(c, pathLbl).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(280)
-									ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-								})
-								liquidPopover(c, "cli-proj-switch-pop", swBtn, &s.workbench.cliProjMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
-									ui.Column(c).Width(312).Gap(3).Children(func() {
-										ui.Row(c).FillWidth().Padding(2, 6, 4, 8).AlignItems(ui.Center).Children(func() {
-											ui.Text(c, s.tr("Projects")).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).Grow(1)
-											addRow := ui.ButtonBase(c.Key("cli-proj-pop-add")).Label(s.tr("Add project")).
-												Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).
-												Cursor(ui.CursorPointer).Transition(p.Transition)
-											if addRow.Hovered() {
-												addRow.Background(p.SurfaceHover)
+									ui.Column().Style(mygostyle.Gap(2), mygostyle.MinWidth(0), mygostyle.Grow(1), mygostyle.Align(mygostyle.Start)).Children(func() {
+										ui.Text(func() string {
+											_ = rx.language.Get()
+											if s.isZH() {
+												if proj.Name != "" {
+													return fmt.Sprintf("在 %s 启动终端", proj.Name)
+												}
+												return "新建终端"
 											}
-											addRow.Children(func() {
-												ui.Icon(c, kubai.FolderPlus()).FontSize(12).TextColor(p.Accent).Shrink(0)
-												ui.Text(c, s.tr("Add project")).FontSize(11.5).FontWeight(550).TextColor(p.Accent).SingleLine()
-											}).OnClick(func() {
-												s.workbench.cliProjMenuOpen = false
-												s.pickProject()
-											})
+											if proj.Name != "" {
+												return fmt.Sprintf("New Terminal in %s", proj.Name)
+											}
+											return "New Terminal"
+										}).Style(
+											mygostyle.FontSize(18.5),
+											mygostyle.FontWeight(650),
+											mygostyle.SingleLine(true),
+											mygostyle.Ellipsis("…"),
+											mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+										)
+
+										pathLblFn := func() string {
+											_ = rx.language.Get()
+											if pl := compactPathTail(proj.Path); pl != "" {
+												return pl
+											}
+											return s.tr("Switch project")
+										}
+										swHov := ui.NewSignal(false)
+										swBtn := ui.ButtonBase().Key("cli-proj-switch").Label(s.trSig("Switch project")).Style(
+											mygostyle.Height(20),
+											mygostyle.Gap(4),
+											mygostyle.Radius(5),
+											mygostyle.Align(mygostyle.Center),
+											mygostyle.Justify(mygostyle.Start),
+											mygostyle.Cursor(mygostyle.CursorPointer),
+											mygostyle.Dynamic(func() mygostyle.Attr {
+												p := s.pal()
+												var a mygostyle.Attr
+												if swHov.Get() || wrx.cliProjMenuOpen.Get() {
+													a = mygostyle.Of(mygostyle.Background(p.SurfaceHover), mygostyle.Padding(0, 6))
+												} else {
+													a = mygostyle.Of(mygostyle.Background(mygostyle.Transparent), mygostyle.Padding(0, 5, 0, 0))
+												}
+												if s.reduceMotion() {
+													return a
+												}
+												return mygostyle.Of(a, p.TransitionAttr)
+											}),
+										)
+										swBtn.OnHover(func(in bool) { swHov.Set(in) })
+										swBtn.Children(func() {
+											ui.Icon(kubai.Folder()).Style(
+												mygostyle.FontSize(11),
+												mygostyle.NoShrink(true),
+												mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+											)
+											ui.Text(pathLblFn).Style(
+												mygostyle.FontSize(11.5),
+												mygostyle.SingleLine(true),
+												mygostyle.Ellipsis("…"),
+												mygostyle.MaxWidth(280),
+												mygostyle.Dynamic(func() mygostyle.Attr {
+													p := s.pal()
+													return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.TextMuted))
+												}),
+											)
+											ui.Icon(kubai.ChevronDown()).Style(
+												mygostyle.FontSize(11),
+												mygostyle.NoShrink(true),
+												mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+											)
 										})
-										ui.Scroll(c.Key("cli-proj-pop-scroll")).MaxHeight(240).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-											ui.Column(c).FillWidth().Gap(2).Children(func() {
-												for _, pr := range s.sortedVisibleProjects() {
-													item := pr
-													sel := item.ID == projID
-													row := ui.ButtonBase(c.Key("cli-proj-opt-" + item.ID)).Label(item.Name).
-														FillWidth().Padding(7, 8).Gap(9).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
-														Cursor(ui.CursorPointer).Transition(p.Transition)
-													if sel {
-														row.Background(p.SidebarRowSelected)
-													} else if row.Hovered() {
-														row.Background(p.SurfaceHover)
-													}
-													row.Children(func() {
-														projectBadge(c, item, p.Dark, 18)
-														ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-															ui.Text(c, item.Name).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…")
-															if item.Path != "" {
-																ui.Text(c, item.Path).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+										liquidPopover("cli-proj-switch-pop", swBtn, wrx.cliProjMenuOpen, overlay.Bottom, s.pal, s.themeWaveActive, func() {
+											ui.Column().Style(mygostyle.Width(312), mygostyle.Gap(3)).Children(func() {
+												ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Padding(2, 6, 4, 8), mygostyle.Align(mygostyle.Center)).Children(func() {
+													ui.Text(s.trSig("Projects")).Style(
+														mygostyle.FontSize(11.5),
+														mygostyle.FontWeight(600),
+														mygostyle.Grow(1),
+														mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+													)
+													addRow := ui.ButtonBase().Key("cli-proj-pop-add").Label(s.trSig("Add project")).Style(
+														mygostyle.Height(22),
+														mygostyle.Padding(0, 7),
+														mygostyle.Gap(4),
+														mygostyle.Radius(6),
+														mygostyle.Align(mygostyle.Center),
+														mygostyle.Cursor(mygostyle.CursorPointer),
+														mygostyle.Dynamic(func() mygostyle.Attr {
+															p := s.pal()
+															return mygostyle.Of(mygostyle.Hover(mygostyle.Background(p.SurfaceHover)), p.TransitionAttr)
+														}),
+													)
+													addRow.Children(func() {
+														ui.Icon(kubai.FolderPlus()).Style(
+															mygostyle.FontSize(12),
+															mygostyle.NoShrink(true),
+															mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+														)
+														ui.Text(s.trSig("Add project")).Style(
+															mygostyle.FontSize(11.5),
+															mygostyle.FontWeight(550),
+															mygostyle.SingleLine(true),
+															mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+														)
+													}).OnClick(func() {
+														s.workbench.cliProjMenuOpen = false
+														wrx.cliProjMenuOpen.Set(false)
+														s.pickProject()
+													})
+												})
+												ui.ScrollView().Key("cli-proj-pop-scroll").Style(
+													mygostyle.MaxHeight(240),
+													mygostyle.Width(mygostyle.Fill),
+													mygostyle.Padding(0, scrollbarCompactGutter, 0, 0),
+												).ScrollbarInsets(mygostyle.Pad(2, 0, 2, 0)).Children(func() {
+													ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(2)).Children(func() {
+														ui.Dynamic(func() {
+															_ = rx.projects.Get()
+															curID := s.activeBoardProjectID()
+															for _, pr := range s.sortedVisibleProjects() {
+																item := pr
+																sel := item.ID == curID
+																rHov := ui.NewSignal(false)
+																row := ui.ButtonBase().Key("cli-proj-opt-"+item.ID).Label(item.Name).Style(
+																	mygostyle.Width(mygostyle.Fill),
+																	mygostyle.Padding(7, 8),
+																	mygostyle.Gap(9),
+																	mygostyle.Radius(8),
+																	mygostyle.Align(mygostyle.Center),
+																	mygostyle.Justify(mygostyle.Start),
+																	mygostyle.Cursor(mygostyle.CursorPointer),
+																	mygostyle.Dynamic(func() mygostyle.Attr {
+																		p := s.pal()
+																		bg := mygostyle.Transparent
+																		if sel {
+																			bg = p.SidebarRowSelected
+																		} else if rHov.Get() {
+																			bg = p.SurfaceHover
+																		}
+																		return mygostyle.Of(mygostyle.Background(bg), p.TransitionAttr)
+																	}),
+																)
+																row.OnHover(func(in bool) { rHov.Set(in) })
+																row.Children(func() {
+																	projectBadge(item, func() bool { return s.pal().Dark }, 18)
+																	ui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Gap(1)).Children(func() {
+																		ui.Text(item.Name).Style(
+																			mygostyle.FontSize(12.5),
+																			mygostyle.FontWeight(500),
+																			mygostyle.SingleLine(true),
+																			mygostyle.Ellipsis("…"),
+																			mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+																		)
+																		if item.Path != "" {
+																			ui.Text(item.Path).Style(
+																				mygostyle.FontSize(10.5),
+																				mygostyle.SingleLine(true),
+																				mygostyle.Ellipsis("…"),
+																				mygostyle.Dynamic(func() mygostyle.Attr {
+																					p := s.pal()
+																					return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.TextSubtle))
+																				}),
+																			)
+																		}
+																	})
+																	if sel {
+																		ui.Icon(kubai.Check()).Style(
+																			mygostyle.FontSize(13.5),
+																			mygostyle.NoShrink(true),
+																			mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+																		)
+																	}
+																}).OnClick(func() {
+																	s.selectWorkbenchProject(item.ID)
+																	s.workbench.cliProjMenuOpen = false
+																	wrx.cliProjMenuOpen.Set(false)
+																})
 															}
 														})
-														if sel {
-															ui.Icon(c, kubai.Check()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
-														}
-													}).OnClick(func() {
-														s.selectWorkbenchProject(item.ID)
-														s.workbench.cliProjMenuOpen = false
 													})
-												}
+												})
 											})
 										})
 									})
 								})
 							})
-						})
 
-						// Right: Low-chrome Host · Shell · Customize environment bar
-						ui.Row(c.Key("cli-host-shell-strip")).Gap(6).AlignItems(ui.Center).Shrink(0).Wrap().Children(func() {
-							s.cliLaunchpadHostShellPills(c, p, zh, reduceMotion)
+							// Right: Low-chrome Host · Shell · Customize environment bar
+							ui.Row().Key("cli-host-shell-strip").Style(
+								mygostyle.Gap(6),
+								mygostyle.Align(mygostyle.Center),
+								mygostyle.NoShrink(true),
+								mygostyle.Wrap(true),
+							).Children(func() {
+								s.cliLaunchpadHostShellPills()
+							})
 						})
 					})
-				})
 
-				// ── Band 2: Compact Single-Line Spotlight / Warp Command & Initial-Prompt Bar ──
-				barRad := float32(12)
-				cmdBar := ui.Row(c.Key("cli-compose-card")).FillWidth().Height(48).Padding(0, 7, 0, 8).Gap(8).
-					Radius(barRad).AlignItems(ui.Center)
-				if bBar < 0.999 {
-					cmdBar.Translate(0, (1-bBar)*10)
-				}
-				paintComposerChrome(cmdBar, p, cmdBar.FocusWithin(), false, barRad, false)
-				cmdBar.Children(func() {
-					// Compact Agent Target selector pill
-					targetName := cliAgentShortName(s.workbench.cliAgent, zh)
-					agentBtnLbl := "Target Agent: " + cliAgentDisplayName(s.workbench.cliAgent, zh)
-					if zh {
-						agentBtnLbl = "目标 Agent：" + cliAgentDisplayName(s.workbench.cliAgent, zh)
-					}
-					agentBtn := ui.ButtonBase(c.Key("cli-agent-target-btn")).Label(agentBtnLbl).
-						Height(32).Padding(0, 9).Gap(6).Radius(8).AlignItems(ui.Center).Shrink(0).
-						Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
-					if !reduceMotion {
-						agentBtn.Transition(p.Transition)
-					}
-					if agentBtn.Hovered() || s.workbench.cliAgentMenuOpen {
-						agentBtn.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
-					}
-					agentBtn.Children(func() {
-						inner := ui.Row(c).Gap(6).AlignItems(ui.Center)
-						if agProg < 0.999 {
-							inner.Translate((1-agProg)*5*agDir, 0)
-						}
-						inner.Children(func() {
-							if s.workbench.cliAgent != "shell" {
-								runtimeLogo(c, cliLogoID(s.workbench.cliAgent), 14.5)
-							} else {
-								ui.Icon(c, kubai.Terminal()).FontSize(14).TextColor(p.Accent).Shrink(0)
+					// ── Band 2: Compact Single-Line Spotlight / Warp Command & Initial-Prompt Bar ──
+					barRad := float32(12)
+					barFocused := ui.NewSignal(false)
+					cmdBar := ui.Row().Key("cli-compose-card").Style(
+						mygostyle.Width(mygostyle.Fill),
+						mygostyle.Height(48),
+						mygostyle.Padding(0, 7, 0, 8),
+						mygostyle.Gap(8),
+						mygostyle.Align(mygostyle.Center),
+						ui.LivePose(func() mygostyle.Transform {
+							b := staggerBandProgress(stagAnim.Get(), 0.16, 0.78)
+							if b >= 0.999 {
+								return mygostyle.Transform{}
 							}
-							ui.Text(c.Key("cli-agent-target-name"), targetName).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine()
-						})
-						ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
-					})
-					liquidPopover(c, "cli-agent-target-pop", agentBtn, &s.workbench.cliAgentMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
-						ui.Column(c).Width(268).Gap(2).Children(func() {
-							hdr := "Target CLI Agent"
+							return mygostyle.Transform{Y: (1 - b) * 10}
+						}),
+					)
+					s.styleCLIComposeBar(cmdBar, barFocused, barRad)
+					cmdBar.Children(func() {
+						// Compact Agent Target selector pill
+						agentBtnLblFn := func() string {
+							_ = rx.language.Get()
+							zh := s.isZH()
+							name := cliAgentDisplayName(curAgentFn(), zh)
 							if zh {
-								hdr = "选择命令行目标"
+								return "目标 Agent：" + name
 							}
-							ui.Text(c, hdr).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
-							for _, sp := range specs {
-								spec := sp
-								sel := s.workbench.cliAgent == spec.key
-								row := ui.ButtonBase(c.Key("cli-target-opt-"+spec.key)).Label(spec.name).
-									FillWidth().Padding(7, 8).Gap(9).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
-									Cursor(ui.CursorPointer)
-								if !reduceMotion {
-									row.Transition(p.Transition)
+							return "Target Agent: " + name
+						}
+						agHov := ui.NewSignal(false)
+						agentBtn := ui.ButtonBase().Key("cli-agent-target-btn").Label(agentBtnLblFn).Style(
+							mygostyle.Height(32),
+							mygostyle.Padding(0, 9),
+							mygostyle.Gap(6),
+							mygostyle.Radius(8),
+							mygostyle.Align(mygostyle.Center),
+							mygostyle.NoShrink(true),
+							mygostyle.BorderWidth(1),
+							mygostyle.Cursor(mygostyle.CursorPointer),
+							mygostyle.Dynamic(func() mygostyle.Attr {
+								p := s.pal()
+								bg, bd := p.SurfaceRaised, p.BorderSubtle
+								if agHov.Get() || wrx.cliAgentMenuOpen.Get() {
+									bg, bd = p.SurfaceHover, p.BorderStrong
 								}
-								if sel {
-									row.Background(p.SidebarRowSelected)
-								} else if row.Hovered() {
-									row.Background(p.SurfaceHover)
+								if s.reduceMotion() {
+									return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd))
 								}
-								row.Children(func() {
-									if spec.key != "shell" {
-										runtimeLogo(c, cliLogoID(spec.key), 15)
+								return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd), p.TransitionAttr)
+							}),
+						)
+						agentBtn.OnHover(func(in bool) { agHov.Set(in) })
+						agentBtn.Children(func() {
+							inner := ui.Row().Style(
+								mygostyle.Gap(6),
+								mygostyle.Align(mygostyle.Center),
+								ui.LivePose(func() mygostyle.Transform {
+									p := agHandle.Progress.Get()
+									if p >= 0.999 {
+										return mygostyle.Transform{}
+									}
+									return mygostyle.Transform{X: (1 - p) * 5 * agHandle.Dir.Get()}
+								}),
+							)
+							inner.Children(func() {
+								ui.Dynamic(func() {
+									ag := curAgentFn()
+									if ag != "shell" {
+										runtimeLogo(cliLogoID(ag), 14.5)
 									} else {
-										ui.Icon(c, kubai.Terminal()).FontSize(14.5).TextColor(p.TextMuted).Shrink(0)
+										ui.Icon(kubai.Terminal()).Style(
+											mygostyle.FontSize(14),
+											mygostyle.NoShrink(true),
+											mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+										)
 									}
-									ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-										ui.Text(c, spec.name).FontSize(12.5).FontWeight(550).TextColor(p.Text).SingleLine().Ellipsis("…")
-										ui.Text(c, spec.desc).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-									})
-									if sel {
-										ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
-									}
-								}).OnClick(func() {
-									s.workbench.cliAgent = spec.key
-									s.workbench.cliAgentMenuOpen = false
-									s.workbench.cliPromptFocus = true
 								})
-							}
+								ui.Text(func() string {
+									_ = rx.language.Get()
+									return cliAgentShortName(curAgentFn(), s.isZH())
+								}).Key("cli-agent-target-name").Style(
+									mygostyle.FontSize(12),
+									mygostyle.FontWeight(600),
+									mygostyle.SingleLine(true),
+									mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+								)
+							})
+							ui.Icon(kubai.ChevronDown()).Style(
+								mygostyle.FontSize(11.5),
+								mygostyle.NoShrink(true),
+								mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+							)
 						})
-					})
-
-					ui.Box(c).Width(1).Height(18).Background(p.BorderSubtle).Shrink(0)
-					ui.Text(c, "›").Font(p.CodeFont).FontSize(15).FontWeight(700).TextColor(p.Accent).Shrink(0)
-
-					ph := fmt.Sprintf("Initial prompt for %s (Enter to launch, or leave empty)…", targetName)
-					if zh {
-						ph = fmt.Sprintf("输入给 %s 的首条指令回车启动，或留空直接按 Enter 打开终端…", targetName)
-					}
-					in := glassTextInput(c.Key("cli-compose-input"), p, &s.workbench.cliPromptDraft).
-						Placeholder(ph).PlaceholderColor(p.TextSubtle).
-						Label("CLI Initial Prompt").Grow(1).MinWidth(0).
-						FontSize(13).TextColor(p.Text).FocusRing(false)
-					in.OnSubmit(s.submitCLICompose)
-					if s.workbench.cliPromptFocus {
-						s.workbench.cliPromptFocus = false
-						in.Focus()
-					}
-
-					if strings.TrimSpace(s.workbench.cliPromptDraft) != "" {
-						clrTip := "Clear"
-						if zh {
-							clrTip = "清空"
-						}
-						clr := ui.ButtonBase(c.Key("cli-compose-clear")).Label(clrTip).
-							Size(22, 22).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
-						if clr.Hovered() {
-							clr.Background(p.SurfaceHover)
-						}
-						clr.Children(func() {
-							ui.Icon(c, kubai.X()).FontSize(11.5).TextColor(p.TextMuted)
-						}).OnClick(func() {
-							s.workbench.cliPromptDraft = ""
-							s.workbench.cliPromptFocus = true
-						})
-					}
-
-					hasDraft := strings.TrimSpace(s.workbench.cliPromptDraft) != ""
-					startLbl := "Open ↵"
-					if hasDraft {
-						startLbl = "Send ↵"
-					}
-					if zh {
-						if hasDraft {
-							startLbl = "发送启动 ↵"
-						} else {
-							startLbl = "打开终端 ↵"
-						}
-					}
-					lobeBtn(c, p, "cli-compose-launch", startLbl, btnOpts{
-						Variant:  action.Primary,
-						Size:     ltheme.Small,
-						Icon:     kubai.Play(),
-						Disabled: !s.connected,
-					}).OnClick(s.submitCLICompose)
-				})
-
-				// ── Band 3: Spacious Responsive 2×3 1-Click Quick-Launch Grid ──
-				gridWrap := ui.Column(c.Key("cli-agent-cards-grid")).FillWidth().Gap(10)
-				if bGrid < 0.999 {
-					gridWrap.Translate(0, (1-bGrid)*12)
-				}
-				cols := 3
-				if w := content.Bounds().W; w > 0 && w < 660 {
-					cols = 2
-				}
-				gridWrap.Children(func() {
-					ui.Row(c).FillWidth().Padding(0, 2).AlignItems(ui.Center).Children(func() {
-						secLbl := "Quick Launch · Click any card to open terminal"
-						hintLbl := "Ctrl+N New · Ctrl+Shift+D Split"
-						if runtime.GOOS == "darwin" {
-							hintLbl = "⌘N New · ⌘D Split"
-						}
-						if zh {
-							secLbl = "快速启动 · 点击即开终端"
-							if runtime.GOOS == "darwin" {
-								hintLbl = "⌘N 新建 · ⌘D 分屏"
-							} else {
-								hintLbl = "Ctrl+N 新建 · Ctrl+Shift+D 分屏"
-							}
-						}
-						ui.Text(c, secLbl).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Grow(1).MinWidth(0)
-						ui.Text(c, hintLbl).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.85)).SingleLine().Shrink(0)
-					})
-
-					for start := 0; start < len(specs); start += cols {
-						end := start + cols
-						if end > len(specs) {
-							end = len(specs)
-						}
-						ui.Row(c.Key(fmt.Sprintf("cli-agent-row-%d", start))).FillWidth().Gap(10).Children(func() {
-							for _, sp := range specs[start:end] {
-								spec := sp
-								isTarget := s.workbench.cliAgent == spec.key
-								cmdHint := cliAgentCommandHint(spec.key, shellLbl)
-								card := ui.ButtonBase(c.Key("cli-pick-agent-" + spec.key)).Label(spec.name).
-									Grow(1).Basis(0).MinWidth(0).Padding(13, 14).Gap(8).Radius(11).
-									Column().AlignItems(ui.Start).Disabled(!s.connected)
-								if !reduceMotion {
-									card.Transition(p.Transition)
-								}
-								if !s.connected {
-									card.Opacity(0.55).Cursor(ui.CursorNotAllowed)
-								} else {
-									card.Cursor(ui.CursorPointer)
-								}
-								hov := card.Hovered() && s.connected
-								switch {
-								case hov:
-									card.Background(p.SurfaceRaised).Border(1, p.Accent.Alpha(0.55))
-								case isTarget:
-									card.Background(p.SurfaceRaised.Alpha(0.88)).Border(1, p.Accent.Alpha(0.32))
-								default:
-									card.Background(p.Surface).Border(1, p.BorderSubtle)
-								}
-								card.Children(func() {
-									ui.Row(c).FillWidth().Gap(9).AlignItems(ui.Center).Children(func() {
-										if spec.key != "shell" {
-											agentTileBadge(c, cliLogoID(spec.key), p.Dark, 28, isTarget || hov)
-										} else {
-											icBg := p.SurfaceRaised
-											icCol := p.TextMuted
-											if hov || isTarget {
-												icBg = p.AccentSurface
-												icCol = p.Accent
+						liquidPopover("cli-agent-target-pop", agentBtn, wrx.cliAgentMenuOpen, overlay.Bottom, s.pal, s.themeWaveActive, func() {
+							ui.Column().Style(mygostyle.Width(268), mygostyle.Gap(2)).Children(func() {
+								ui.Text(s.trPairSig("Target CLI Agent", "选择命令行目标")).Style(
+									mygostyle.FontSize(11),
+									mygostyle.FontWeight(600),
+									mygostyle.Padding(2, 8, 4, 8),
+									mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+								)
+								ui.Dynamic(func() {
+									_ = rx.language.Get()
+									curAg := curAgentFn()
+									for _, sp := range cliAgentLaunchSpecs(s.isZH()) {
+										spec := sp
+										sel := curAg == spec.key
+										rHov := ui.NewSignal(false)
+										row := ui.ButtonBase().Key("cli-target-opt-"+spec.key).Label(spec.name).Style(
+											mygostyle.Width(mygostyle.Fill),
+											mygostyle.Padding(7, 8),
+											mygostyle.Gap(9),
+											mygostyle.Radius(8),
+											mygostyle.Align(mygostyle.Center),
+											mygostyle.Justify(mygostyle.Start),
+											mygostyle.Cursor(mygostyle.CursorPointer),
+											mygostyle.Dynamic(func() mygostyle.Attr {
+												p := s.pal()
+												bg := mygostyle.Transparent
+												if sel {
+													bg = p.SidebarRowSelected
+												} else if rHov.Get() {
+													bg = p.SurfaceHover
+												}
+												if s.reduceMotion() {
+													return mygostyle.Background(bg)
+												}
+												return mygostyle.Of(mygostyle.Background(bg), p.TransitionAttr)
+											}),
+										)
+										row.OnHover(func(in bool) { rHov.Set(in) })
+										row.Children(func() {
+											if spec.key != "shell" {
+												runtimeLogo(cliLogoID(spec.key), 15)
+											} else {
+												ui.Icon(kubai.Terminal()).Style(
+													mygostyle.FontSize(14.5),
+													mygostyle.NoShrink(true),
+													mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
+												)
 											}
-											ui.Box(c).Size(28, 28).Radius(8).Center().Background(icBg).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
-												ui.Icon(c, kubai.Terminal()).FontSize(14).TextColor(icCol)
+											ui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Gap(1)).Children(func() {
+												ui.Text(spec.name).Style(
+													mygostyle.FontSize(12.5),
+													mygostyle.FontWeight(550),
+													mygostyle.SingleLine(true),
+													mygostyle.Ellipsis("…"),
+													mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+												)
+												ui.Text(spec.desc).Style(
+													mygostyle.FontSize(10.5),
+													mygostyle.SingleLine(true),
+													mygostyle.Ellipsis("…"),
+													mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+												)
 											})
-										}
-										ui.Row(c).Grow(1).MinWidth(0).Gap(5).AlignItems(ui.Center).Children(func() {
-											ui.Text(c, spec.name).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine().Ellipsis("…")
-											if isTarget {
-												ui.Box(c).Size(5.5, 5.5).Radius(3).Background(p.Accent).Shrink(0)
+											if sel {
+												ui.Icon(kubai.Check()).Style(
+													mygostyle.FontSize(13),
+													mygostyle.NoShrink(true),
+													mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+												)
 											}
+										}).OnClick(func() {
+											s.workbench.cliAgent = spec.key
+											s.workbench.cliAgentMenuOpen = false
+											s.workbench.cliPromptFocus = true
+											wrx.cliAgent.Set(spec.key)
+											wrx.cliAgentMenuOpen.Set(false)
+											bumpU64(wrx.cliPromptFocusRev)
+											s.bumpCLI()
 										})
-										if hov {
-											launchCue := "Open ↵"
-											if zh {
-												launchCue = "打开 ↵"
-											}
-											ui.Text(c, launchCue).FontSize(10.5).FontWeight(600).TextColor(p.Accent).SingleLine().Shrink(0)
-										} else {
-											ui.Row(c).Height(19).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
-												Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
-												ui.Text(c, cmdHint).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+									}
+								})
+							})
+						})
+
+						ui.Box().Style(
+							mygostyle.Width(1),
+							mygostyle.Height(18),
+							mygostyle.NoShrink(true),
+							mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.BorderSubtle })),
+						)
+						ui.Text("›").Style(
+							mygostyle.FontSize(15),
+							mygostyle.FontWeight(700),
+							mygostyle.NoShrink(true),
+							mygostyle.Dynamic(func() mygostyle.Attr {
+								p := s.pal()
+								return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.Accent))
+							}),
+						)
+
+						phFn := func() string {
+							_ = rx.language.Get()
+							zh := s.isZH()
+							targetName := cliAgentShortName(curAgentFn(), zh)
+							if zh {
+								return fmt.Sprintf("输入给 %s 的首条指令回车启动，或留空直接按 Enter 打开终端…", targetName)
+							}
+							return fmt.Sprintf("Initial prompt for %s (Enter to launch, or leave empty)…", targetName)
+						}
+						in := glassTextInput(s.pal, wrx.cliPromptDraft)
+						in.Placeholder(phFn).OnChange(func() {
+							s.workbench.cliPromptDraft = wrx.cliPromptDraft.Peek()
+						}).OnSubmit(s.submitCLICompose)
+						in.Key("cli-compose-prompt").Label("CLI Initial Prompt").FocusRing(false).OnFocus(func(f bool) {
+							barFocused.Set(f)
+						}).Style(
+							mygostyle.Grow(1),
+							mygostyle.MinWidth(0),
+							mygostyle.FontSize(13),
+							mygostyle.Dynamic(func() mygostyle.Attr {
+								p := s.pal()
+								return mygostyle.Of(mygostyle.PlaceholderColor(p.TextSubtle), mygostyle.TextColor(p.Text))
+							}),
+						)
+						if s.workbench.cliPromptFocus {
+							s.workbench.cliPromptFocus = false
+							in.AutoFocus()
+						}
+						ui.Watch(wrx.cliPromptFocusRev.Get, func(cur, prev uint64) {
+							if cur > prev {
+								s.workbench.cliPromptFocus = false
+								in.Focus()
+							}
+						})
+
+						hasDraftFn := func() bool {
+							return strings.TrimSpace(wrx.cliPromptDraft.Get()) != "" || strings.TrimSpace(s.workbench.cliPromptDraft) != ""
+						}
+						ui.Show(hasDraftFn, func() {
+							clr := ui.ButtonBase().Key("cli-compose-clear").Label(s.trPairSig("Clear", "清空")).Style(
+								mygostyle.Width(22),
+								mygostyle.Height(22),
+								mygostyle.Radius(6),
+								mygostyle.Align(mygostyle.Center),
+								mygostyle.Justify(mygostyle.Center),
+								mygostyle.NoShrink(true),
+								mygostyle.Cursor(mygostyle.CursorPointer),
+								mygostyle.Dynamic(func() mygostyle.Attr {
+									return mygostyle.Hover(mygostyle.Background(s.pal().SurfaceHover))
+								}),
+							)
+							clr.Children(func() {
+								ui.Icon(kubai.X()).Style(
+									mygostyle.FontSize(11.5),
+									mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
+								)
+							}).OnClick(func() {
+								s.workbench.cliPromptDraft = ""
+								wrx.cliPromptDraft.Set("")
+								bumpU64(wrx.cliPromptFocusRev)
+							})
+						})
+
+						startLblFn := func() string {
+							_ = rx.language.Get()
+							hasDraft := hasDraftFn()
+							if s.isZH() {
+								if hasDraft {
+									return "发送启动 ↵"
+								}
+								return "打开终端 ↵"
+							}
+							if hasDraft {
+								return "Send ↵"
+							}
+							return "Open ↵"
+						}
+						lobeBtn(s.pal, "cli-compose-launch", startLblFn, btnOpts{
+							Variant:    action.Primary,
+							Size:       ltheme.Small,
+							Icon:       kubai.Play(),
+							DisabledFn: func() bool { return !rx.connected.Get() },
+						}).OnClick(s.submitCLICompose)
+					})
+
+					// ── Band 3: Spacious Responsive 2×3 1-Click Quick-Launch Grid ──
+					gridWrap := ui.Column().Key("cli-agent-cards-grid").Style(
+						mygostyle.Width(mygostyle.Fill),
+						mygostyle.Gap(10),
+						ui.LivePose(func() mygostyle.Transform {
+							b := staggerBandProgress(stagAnim.Get(), 0.30, 1.00)
+							if b >= 0.999 {
+								return mygostyle.Transform{}
+							}
+							return mygostyle.Transform{Y: (1 - b) * 12}
+						}),
+					)
+					gridWrap.Children(func() {
+						ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Padding(0, 2), mygostyle.Align(mygostyle.Center)).Children(func() {
+							ui.Text(s.trPairSig("Quick Launch · Click any card to open terminal", "快速启动 · 点击即开终端")).Style(
+								mygostyle.FontSize(11.5),
+								mygostyle.FontWeight(600),
+								mygostyle.SingleLine(true),
+								mygostyle.Grow(1),
+								mygostyle.MinWidth(0),
+								mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+							)
+							ui.Text(func() string {
+								_ = rx.language.Get()
+								if s.isZH() {
+									if runtime.GOOS == "darwin" {
+										return "⌘N 新建 · ⌘D 分屏"
+									}
+									return "Ctrl+N 新建 · Ctrl+Shift+D 分屏"
+								}
+								if runtime.GOOS == "darwin" {
+									return "⌘N New · ⌘D Split"
+								}
+								return "Ctrl+N New · Ctrl+Shift+D Split"
+							}).Style(
+								mygostyle.FontSize(10.5),
+								mygostyle.SingleLine(true),
+								mygostyle.NoShrink(true),
+								mygostyle.Dynamic(func() mygostyle.Attr {
+									p := s.pal()
+									return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.TextSubtle.Alpha(0.85)))
+								}),
+							)
+						})
+
+						ui.Dynamic(func() {
+							_ = rx.language.Get()
+							_ = rx.cliTermRev.Get()
+							zh := s.isZH()
+							specs := cliAgentLaunchSpecs(zh)
+							shellLbl := s.activeCLIShellLabel()
+							cols := 3
+							if w := contentSize.Get().Width; w > 0 && w < 660 {
+								cols = 2
+							}
+							for start := 0; start < len(specs); start += cols {
+								end := min(start+cols, len(specs))
+								ui.Row().Key(fmt.Sprintf("cli-agent-row-%d", start)).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10)).Children(func() {
+									for _, sp := range specs[start:end] {
+										spec := sp
+										isTargetFn := func() bool { return curAgentFn() == spec.key }
+										cmdHint := cliAgentCommandHint(spec.key, shellLbl)
+										cardHov := ui.NewSignal(false)
+										disFn := func() bool { return !rx.connected.Get() }
+										hovActFn := func() bool { return cardHov.Get() && !disFn() }
+
+										card := ui.ButtonBase().Key("cli-pick-agent-"+spec.key).Label(spec.name).Disabled(disFn).Style(
+											mygostyle.Grow(1),
+											mygostyle.Basis(0),
+											mygostyle.MinWidth(0),
+											mygostyle.Padding(13, 14),
+											mygostyle.Gap(8),
+											mygostyle.Radius(11),
+											mygostyle.Direction(mygostyle.Vertical),
+											mygostyle.Align(mygostyle.Start),
+											mygostyle.BorderWidth(1),
+											mygostyle.Dynamic(func() mygostyle.Attr {
+												p := s.pal()
+												var bg, bd mygostyle.Color
+												switch {
+												case hovActFn():
+													bg, bd = p.SurfaceRaised, p.Accent.Alpha(0.55)
+												case isTargetFn():
+													bg, bd = p.SurfaceRaised.Alpha(0.88), p.Accent.Alpha(0.32)
+												default:
+													bg, bd = p.Surface, p.BorderSubtle
+												}
+												cur := mygostyle.CursorPointer
+												op := float32(1)
+												if disFn() {
+													cur = mygostyle.CursorNotAllowed
+													op = 0.55
+												}
+												a := mygostyle.Of(
+													mygostyle.Background(bg),
+													mygostyle.BorderColor(bd),
+													mygostyle.Cursor(cur),
+													mygostyle.Opacity(op),
+												)
+												if s.reduceMotion() {
+													return a
+												}
+												return mygostyle.Of(a, p.TransitionAttr)
+											}),
+										)
+										card.OnHover(func(in bool) { cardHov.Set(in) })
+										card.Children(func() {
+											ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(9), mygostyle.Align(mygostyle.Center)).Children(func() {
+												if spec.key != "shell" {
+													ui.Dynamic(func() {
+														agentTileBadge(cliLogoID(spec.key), s.pal().Dark, 28, isTargetFn() || hovActFn())
+													})
+												} else {
+													ui.Box().Style(
+														mygostyle.Width(28),
+														mygostyle.Height(28),
+														mygostyle.Radius(8),
+														mygostyle.Align(mygostyle.Center),
+														mygostyle.Justify(mygostyle.Center),
+														mygostyle.NoShrink(true),
+														mygostyle.BorderWidth(1),
+														mygostyle.Dynamic(func() mygostyle.Attr {
+															p := s.pal()
+															bg := p.SurfaceRaised
+															if hovActFn() || isTargetFn() {
+																bg = p.AccentSurface
+															}
+															return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(p.BorderSubtle))
+														}),
+													).Children(func() {
+														ui.Icon(kubai.Terminal()).Style(
+															mygostyle.FontSize(14),
+															mygostyle.TextColor(func() mygostyle.Color {
+																p := s.pal()
+																if hovActFn() || isTargetFn() {
+																	return p.Accent
+																}
+																return p.TextMuted
+															}),
+														)
+													})
+												}
+												ui.Row().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Gap(5), mygostyle.Align(mygostyle.Center)).Children(func() {
+													ui.Text(spec.name).Style(
+														mygostyle.FontSize(13),
+														mygostyle.FontWeight(620),
+														mygostyle.SingleLine(true),
+														mygostyle.Ellipsis("…"),
+														mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+													)
+													ui.Show(isTargetFn, func() {
+														ui.Box().Style(
+															mygostyle.Width(5.5),
+															mygostyle.Height(5.5),
+															mygostyle.Radius(3),
+															mygostyle.NoShrink(true),
+															mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+														)
+													})
+												})
+												ui.Show(hovActFn, func() {
+													ui.Text(s.trPairSig("Open ↵", "打开 ↵")).Style(
+														mygostyle.FontSize(10.5),
+														mygostyle.FontWeight(600),
+														mygostyle.SingleLine(true),
+														mygostyle.NoShrink(true),
+														mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+													)
+												}, func() {
+													ui.Row().Style(
+														mygostyle.Height(19),
+														mygostyle.Padding(0, 6),
+														mygostyle.Radius(5),
+														mygostyle.Align(mygostyle.Center),
+														mygostyle.NoShrink(true),
+														mygostyle.BorderWidth(1),
+														mygostyle.Dynamic(func() mygostyle.Attr {
+															p := s.pal()
+															return mygostyle.Of(mygostyle.Background(p.SurfaceRaised), mygostyle.BorderColor(p.BorderSubtle))
+														}),
+													).Children(func() {
+														ui.Text(cmdHint).Style(
+															mygostyle.FontSize(10),
+															mygostyle.SingleLine(true),
+															mygostyle.Dynamic(func() mygostyle.Attr {
+																p := s.pal()
+																return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.TextSubtle))
+															}),
+														)
+													})
+												})
 											})
-										}
-									})
-									ui.Text(c, spec.desc).FontSize(11.5).LineHeight(1.4).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-								}).OnClick(func() {
-									s.workbench.cliAgent = spec.key
-									s.submitCLICompose()
+											ui.Text(spec.desc).Style(
+												mygostyle.FontSize(11.5),
+												mygostyle.LineHeight(1.4),
+												mygostyle.SingleLine(true),
+												mygostyle.Ellipsis("…"),
+												mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
+											)
+										}).OnClick(func() {
+											s.workbench.cliAgent = spec.key
+											wrx.cliAgent.Set(spec.key)
+											s.submitCLICompose()
+										})
+									}
 								})
 							}
 						})
-					}
+					})
 				})
 			})
 		})
 	})
 }
 
-func (s *desktop) cliLaunchpadHostShellPills(c *ui.Context, p palette, zh, reduceMotion bool) {
-	cfg := domain.NormalizeCLITerminalConfig(s.cliTerm.draft)
+func (s *desktop) cliLaunchpadHostShellPills() {
+	rx := s.rxInit()
+	wrx := s.wbRx()
 
 	// Pill 1: Managed Terminal Host Picker (compact low-chrome)
-	hostTip := "Managed terminal"
-	if zh {
-		hostTip = "托管终端"
+	hostLblFn := func() string {
+		_ = rx.cliTermRev.Get()
+		_ = rx.language.Get()
+		return s.activeCLIHostLabel()
 	}
-	hostLbl := s.activeCLIHostLabel()
-	hostBtn := ui.ButtonBase(c.Key("cli-host-picker-btn")).Label(hostTip + ": " + hostLbl).
-		Height(26).Padding(0, 8).Gap(5).Radius(radiusControl).AlignItems(ui.Center).
-		Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
-	if !reduceMotion {
-		hostBtn.Transition(p.Transition)
+	hostAriaFn := func() string {
+		_ = rx.language.Get()
+		if s.isZH() {
+			return "托管终端: " + hostLblFn()
+		}
+		return "Managed terminal: " + hostLblFn()
 	}
-	if hostBtn.Hovered() || s.workbench.cliHostMenuOpen {
-		hostBtn.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
-	}
-	hostBtn.Children(func() {
-		ui.Icon(c, kubai.AppWindow()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-		ui.Text(c.Key("cli-host-pill-val"), hostLbl).FontSize(11.5).FontWeight(550).TextColor(p.TextMuted).SingleLine()
-		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-	})
-	liquidPopover(c, "cli-host-picker-pop", hostBtn, &s.workbench.cliHostMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
-		ui.Column(c).Width(292).Gap(3).Children(func() {
-			hdr := "Select managed terminal program"
-			if zh {
-				hdr = "选择托管启动终端程序"
+	hostHov := ui.NewSignal(false)
+	hostBtn := ui.ButtonBase().Key("cli-host-picker-btn").Label(hostAriaFn).Style(
+		mygostyle.Height(26),
+		mygostyle.Padding(0, 8),
+		mygostyle.Gap(5),
+		mygostyle.Radius(radiusControl),
+		mygostyle.Align(mygostyle.Center),
+		mygostyle.BorderWidth(1),
+		mygostyle.Cursor(mygostyle.CursorPointer),
+		mygostyle.Dynamic(func() mygostyle.Attr {
+			p := s.pal()
+			bg, bd := p.Surface, p.BorderSubtle
+			if hostHov.Get() || wrx.cliHostMenuOpen.Get() {
+				bg, bd = p.SurfaceHover, p.BorderStrong
 			}
-			ui.Text(c, hdr).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
-			ui.Scroll(c.Key("cli-host-pop-scroll")).MaxHeight(250).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-				ui.Column(c).FillWidth().Gap(2).Children(func() {
-					for _, hOpt := range s.cliTerm.caps.Hosts {
-						h := hOpt
-						sel := cfg.Host == h.ID
-						unavailable := !cliHostSelectable(h)
-						dimmed := unavailable && !sel
-						name := h.Name
-						if zh && h.NameZH != "" {
-							name = h.NameZH
-						}
-						row := ui.ButtonBase(c.Key("cli-pop-host-"+h.ID)).Label(name).
-							FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
-							Disabled(dimmed)
-						if dimmed {
-							row.Cursor(ui.CursorNotAllowed).Opacity(0.56)
-						} else {
-							row.Cursor(ui.CursorPointer)
-						}
-						if sel {
-							row.Background(p.SidebarRowSelected)
-						} else if !dimmed && row.Hovered() {
-							row.Background(p.SurfaceHover)
-						}
-						row.Children(func() {
-							dotCol := p.Success
-							txtCol := p.Text
-							if h.ID == domain.CLITermHostBuiltin {
-								dotCol = p.Accent
-							} else if dimmed {
-								dotCol = p.TextSubtle
-								txtCol = p.TextSubtle
+			if s.reduceMotion() {
+				return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd))
+			}
+			return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd), p.TransitionAttr)
+		}),
+	)
+	hostBtn.OnHover(func(in bool) { hostHov.Set(in) })
+	hostBtn.Children(func() {
+		ui.Icon(kubai.AppWindow()).Style(
+			mygostyle.FontSize(11.5),
+			mygostyle.NoShrink(true),
+			mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.IconMuted })),
+		)
+		ui.Text(hostLblFn).Key("cli-host-pill-val").Style(
+			mygostyle.FontSize(11.5),
+			mygostyle.FontWeight(550),
+			mygostyle.SingleLine(true),
+			mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
+		)
+		ui.Icon(kubai.ChevronDown()).Style(
+			mygostyle.FontSize(11),
+			mygostyle.NoShrink(true),
+			mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+		)
+	})
+	liquidPopover("cli-host-picker-pop", hostBtn, wrx.cliHostMenuOpen, overlay.Bottom, s.pal, s.themeWaveActive, func() {
+		ui.Column().Style(mygostyle.Width(292), mygostyle.Gap(3)).Children(func() {
+			ui.Text(s.trPairSig("Select managed terminal program", "选择托管启动终端程序")).Style(
+				mygostyle.FontSize(11.5),
+				mygostyle.FontWeight(600),
+				mygostyle.Padding(2, 8, 4, 8),
+				mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+			)
+			ui.ScrollView().Key("cli-host-pop-scroll").Style(
+				mygostyle.MaxHeight(250),
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.Padding(0, scrollbarCompactGutter, 0, 0),
+			).ScrollbarInsets(mygostyle.Pad(2, 0, 2, 0)).Children(func() {
+				ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(2)).Children(func() {
+					ui.Dynamic(func() {
+						_ = rx.cliTermRev.Get()
+						_ = rx.language.Get()
+						zh := s.isZH()
+						cfg := domain.NormalizeCLITerminalConfig(s.cliTerm.draft)
+						for _, hOpt := range s.cliTerm.caps.Hosts {
+							h := hOpt
+							sel := cfg.Host == h.ID
+							unavailable := !cliHostSelectable(h)
+							dimmed := unavailable && !sel
+							name := h.Name
+							if zh && h.NameZH != "" {
+								name = h.NameZH
 							}
-							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-								ui.Text(c, name).FontSize(12).FontWeight(520).TextColor(txtCol).SingleLine().Ellipsis("…")
-								if h.Path != "" && h.Path != "embedded" {
-									ui.Text(c, h.Path).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+							rHov := ui.NewSignal(false)
+							row := ui.ButtonBase().Key("cli-pop-host-"+h.ID).Label(name).Disabled(dimmed).Style(
+								mygostyle.Width(mygostyle.Fill),
+								mygostyle.Padding(7, 8),
+								mygostyle.Gap(8),
+								mygostyle.Radius(8),
+								mygostyle.Align(mygostyle.Center),
+								mygostyle.Justify(mygostyle.Start),
+								mygostyle.Dynamic(func() mygostyle.Attr {
+									p := s.pal()
+									bg := mygostyle.Transparent
+									if sel {
+										bg = p.SidebarRowSelected
+									} else if !dimmed && rHov.Get() {
+										bg = p.SurfaceHover
+									}
+									if dimmed {
+										return mygostyle.Of(mygostyle.Background(bg), mygostyle.Opacity(0.56), mygostyle.Cursor(mygostyle.CursorNotAllowed))
+									}
+									return mygostyle.Of(mygostyle.Background(bg), mygostyle.Cursor(mygostyle.CursorPointer))
+								}),
+							)
+							row.OnHover(func(in bool) { rHov.Set(in) })
+							row.Children(func() {
+								ui.Box().Style(
+									mygostyle.Width(6),
+									mygostyle.Height(6),
+									mygostyle.Radius(3),
+									mygostyle.NoShrink(true),
+									mygostyle.Background(func() mygostyle.Color {
+										p := s.pal()
+										if h.ID == domain.CLITermHostBuiltin {
+											return p.Accent
+										}
+										if dimmed {
+											return p.TextSubtle
+										}
+										return p.Success
+									}),
+								)
+								ui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Gap(1)).Children(func() {
+									ui.Text(name).Style(
+										mygostyle.FontSize(12),
+										mygostyle.FontWeight(520),
+										mygostyle.SingleLine(true),
+										mygostyle.Ellipsis("…"),
+										mygostyle.TextColor(func() mygostyle.Color {
+											p := s.pal()
+											if dimmed {
+												return p.TextSubtle
+											}
+											return p.Text
+										}),
+									)
+									if h.Path != "" && h.Path != "embedded" {
+										ui.Text(h.Path).Style(
+											mygostyle.FontSize(10),
+											mygostyle.SingleLine(true),
+											mygostyle.Ellipsis("…"),
+											mygostyle.Dynamic(func() mygostyle.Attr {
+												p := s.pal()
+												return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.TextSubtle))
+											}),
+										)
+									}
+								})
+								if sel {
+									ui.Icon(kubai.Check()).Style(
+										mygostyle.FontSize(13),
+										mygostyle.NoShrink(true),
+										mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+									)
+								} else if unavailable {
+									ui.Text(s.trPairSig("Not found", "未安装")).Style(
+										mygostyle.FontSize(10),
+										mygostyle.SingleLine(true),
+										mygostyle.NoShrink(true),
+										mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+									)
 								}
-							})
-							if sel {
-								ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
-							} else if unavailable {
-								lbl := "Not found"
-								if zh {
-									lbl = "未安装"
+							}).OnClick(func() {
+								if unavailable {
+									return
 								}
-								ui.Text(c, lbl).FontSize(10).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-							}
-						}).OnClick(func() {
-							if unavailable {
-								return
-							}
-							s.workbench.cliHostMenuOpen = false
-							if h.ID == domain.CLITermHostCustom {
+								s.workbench.cliHostMenuOpen = false
+								wrx.cliHostMenuOpen.Set(false)
+								if h.ID == domain.CLITermHostCustom {
+									next := s.cliTerm.draft
+									next.Host = domain.CLITermHostCustom
+									s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
+									s.bumpCLITerm()
+									s.openSettings(9, "")
+									return
+								}
 								next := s.cliTerm.draft
-								next.Host = domain.CLITermHostCustom
-								s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
-								s.openSettings(9, "")
-								return
-							}
-							next := s.cliTerm.draft
-							next.Host = h.ID
-							s.saveCLITerminalConfig(next)
-						})
-					}
+								next.Host = h.ID
+								s.saveCLITerminalConfig(next)
+							})
+						}
+					})
 				})
 			})
 		})
 	})
 
 	// Pill 2: Shell Picker (compact low-chrome)
-	shellTip := "Launch shell"
-	if zh {
-		shellTip = "启动 Shell"
+	shellLblFn := func() string {
+		_ = rx.cliTermRev.Get()
+		_ = rx.language.Get()
+		return s.activeCLIShellLabel()
 	}
-	shellLbl := s.activeCLIShellLabel()
-	shellBtn := ui.ButtonBase(c.Key("cli-shell-picker-btn")).Label(shellTip + ": " + shellLbl).
-		Height(26).Padding(0, 8).Gap(5).Radius(radiusControl).AlignItems(ui.Center).
-		Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
-	if !reduceMotion {
-		shellBtn.Transition(p.Transition)
+	shellAriaFn := func() string {
+		_ = rx.language.Get()
+		if s.isZH() {
+			return "启动 Shell: " + shellLblFn()
+		}
+		return "Launch shell: " + shellLblFn()
 	}
-	if shellBtn.Hovered() || s.workbench.cliShellMenuOpen {
-		shellBtn.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
-	}
-	shellBtn.Children(func() {
-		ui.Icon(c, kubai.Terminal()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-		ui.Text(c.Key("cli-shell-pill-val"), shellLbl).Font(p.CodeFont).FontSize(11).FontWeight(550).TextColor(p.TextMuted).SingleLine()
-		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-	})
-	liquidPopover(c, "cli-shell-picker-pop", shellBtn, &s.workbench.cliShellMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
-		ui.Column(c).Width(272).Gap(3).Children(func() {
-			hdr := "Select launch shell"
-			if zh {
-				hdr = "选择终端启动 Shell"
+	shellHov := ui.NewSignal(false)
+	shellBtn := ui.ButtonBase().Key("cli-shell-picker-btn").Label(shellAriaFn).Style(
+		mygostyle.Height(26),
+		mygostyle.Padding(0, 8),
+		mygostyle.Gap(5),
+		mygostyle.Radius(radiusControl),
+		mygostyle.Align(mygostyle.Center),
+		mygostyle.BorderWidth(1),
+		mygostyle.Cursor(mygostyle.CursorPointer),
+		mygostyle.Dynamic(func() mygostyle.Attr {
+			p := s.pal()
+			bg, bd := p.Surface, p.BorderSubtle
+			if shellHov.Get() || wrx.cliShellMenuOpen.Get() {
+				bg, bd = p.SurfaceHover, p.BorderStrong
 			}
-			ui.Text(c, hdr).FontSize(11.5).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
-			ui.Scroll(c.Key("cli-shell-pop-scroll")).MaxHeight(250).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-				ui.Column(c).FillWidth().Gap(2).Children(func() {
-					for _, shOpt := range s.cliTerm.caps.Shells {
-						sh := shOpt
-						sel := cfg.Shell == sh.ID
-						unavailable := !cliShellSelectable(sh)
-						dimmed := unavailable && !sel
-						name := sh.Name
-						if zh && sh.NameZH != "" {
-							name = sh.NameZH
-						}
-						row := ui.ButtonBase(c.Key("cli-pop-shell-"+sh.ID)).Label(name).
-							FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
-							Disabled(dimmed)
-						if dimmed {
-							row.Cursor(ui.CursorNotAllowed).Opacity(0.56)
-						} else {
-							row.Cursor(ui.CursorPointer)
-						}
-						if sel {
-							row.Background(p.SidebarRowSelected)
-						} else if !dimmed && row.Hovered() {
-							row.Background(p.SurfaceHover)
-						}
-						row.Children(func() {
-							dotCol := p.Success
-							txtCol := p.Text
-							if dimmed {
-								dotCol = p.TextSubtle
-								txtCol = p.TextSubtle
-							} else if sel {
-								dotCol = p.Accent
+			if s.reduceMotion() {
+				return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd))
+			}
+			return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd), p.TransitionAttr)
+		}),
+	)
+	shellBtn.OnHover(func(in bool) { shellHov.Set(in) })
+	shellBtn.Children(func() {
+		ui.Icon(kubai.Terminal()).Style(
+			mygostyle.FontSize(11.5),
+			mygostyle.NoShrink(true),
+			mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.IconMuted })),
+		)
+		ui.Text(shellLblFn).Key("cli-shell-pill-val").Style(
+			mygostyle.FontSize(11),
+			mygostyle.FontWeight(550),
+			mygostyle.SingleLine(true),
+			mygostyle.Dynamic(func() mygostyle.Attr {
+				p := s.pal()
+				return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.TextMuted))
+			}),
+		)
+		ui.Icon(kubai.ChevronDown()).Style(
+			mygostyle.FontSize(11),
+			mygostyle.NoShrink(true),
+			mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+		)
+	})
+	liquidPopover("cli-shell-picker-pop", shellBtn, wrx.cliShellMenuOpen, overlay.Bottom, s.pal, s.themeWaveActive, func() {
+		ui.Column().Style(mygostyle.Width(272), mygostyle.Gap(3)).Children(func() {
+			ui.Text(s.trPairSig("Select launch shell", "选择终端启动 Shell")).Style(
+				mygostyle.FontSize(11.5),
+				mygostyle.FontWeight(600),
+				mygostyle.Padding(2, 8, 4, 8),
+				mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+			)
+			ui.ScrollView().Key("cli-shell-pop-scroll").Style(
+				mygostyle.MaxHeight(250),
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.Padding(0, scrollbarCompactGutter, 0, 0),
+			).ScrollbarInsets(mygostyle.Pad(2, 0, 2, 0)).Children(func() {
+				ui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(2)).Children(func() {
+					ui.Dynamic(func() {
+						_ = rx.cliTermRev.Get()
+						_ = rx.language.Get()
+						zh := s.isZH()
+						cfg := domain.NormalizeCLITerminalConfig(s.cliTerm.draft)
+						for _, shOpt := range s.cliTerm.caps.Shells {
+							sh := shOpt
+							sel := cfg.Shell == sh.ID
+							unavailable := !cliShellSelectable(sh)
+							dimmed := unavailable && !sel
+							name := sh.Name
+							if zh && sh.NameZH != "" {
+								name = sh.NameZH
 							}
-							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-								ui.Text(c, name).FontSize(12).FontWeight(520).TextColor(txtCol).SingleLine().Ellipsis("…")
-								if sh.Path != "" {
-									ui.Text(c, sh.Path).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
+							rHov := ui.NewSignal(false)
+							row := ui.ButtonBase().Key("cli-pop-shell-"+sh.ID).Label(name).Disabled(dimmed).Style(
+								mygostyle.Width(mygostyle.Fill),
+								mygostyle.Padding(7, 8),
+								mygostyle.Gap(8),
+								mygostyle.Radius(8),
+								mygostyle.Align(mygostyle.Center),
+								mygostyle.Justify(mygostyle.Start),
+								mygostyle.Dynamic(func() mygostyle.Attr {
+									p := s.pal()
+									bg := mygostyle.Transparent
+									if sel {
+										bg = p.SidebarRowSelected
+									} else if !dimmed && rHov.Get() {
+										bg = p.SurfaceHover
+									}
+									if dimmed {
+										return mygostyle.Of(mygostyle.Background(bg), mygostyle.Opacity(0.56), mygostyle.Cursor(mygostyle.CursorNotAllowed))
+									}
+									return mygostyle.Of(mygostyle.Background(bg), mygostyle.Cursor(mygostyle.CursorPointer))
+								}),
+							)
+							row.OnHover(func(in bool) { rHov.Set(in) })
+							row.Children(func() {
+								ui.Box().Style(
+									mygostyle.Width(6),
+									mygostyle.Height(6),
+									mygostyle.Radius(3),
+									mygostyle.NoShrink(true),
+									mygostyle.Background(func() mygostyle.Color {
+										p := s.pal()
+										if dimmed {
+											return p.TextSubtle
+										}
+										if sel {
+											return p.Accent
+										}
+										return p.Success
+									}),
+								)
+								ui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Gap(1)).Children(func() {
+									ui.Text(name).Style(
+										mygostyle.FontSize(12),
+										mygostyle.FontWeight(520),
+										mygostyle.SingleLine(true),
+										mygostyle.Ellipsis("…"),
+										mygostyle.TextColor(func() mygostyle.Color {
+											p := s.pal()
+											if dimmed {
+												return p.TextSubtle
+											}
+											return p.Text
+										}),
+									)
+									if sh.Path != "" {
+										ui.Text(sh.Path).Style(
+											mygostyle.FontSize(10),
+											mygostyle.SingleLine(true),
+											mygostyle.Ellipsis("…"),
+											mygostyle.Dynamic(func() mygostyle.Attr {
+												p := s.pal()
+												return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.TextSubtle))
+											}),
+										)
+									}
+								})
+								if sel {
+									ui.Icon(kubai.Check()).Style(
+										mygostyle.FontSize(13),
+										mygostyle.NoShrink(true),
+										mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+									)
+								} else if unavailable {
+									ui.Text(s.trPairSig("Not found", "未安装")).Style(
+										mygostyle.FontSize(10),
+										mygostyle.SingleLine(true),
+										mygostyle.NoShrink(true),
+										mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+									)
 								}
-							})
-							if sel {
-								ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent).Shrink(0)
-							} else if unavailable {
-								lbl := "Not found"
-								if zh {
-									lbl = "未安装"
+							}).OnClick(func() {
+								if unavailable {
+									return
 								}
-								ui.Text(c, lbl).FontSize(10).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-							}
-						}).OnClick(func() {
-							if unavailable {
-								return
-							}
-							s.workbench.cliShellMenuOpen = false
-							if sh.ID == domain.CLIShellCustom {
+								s.workbench.cliShellMenuOpen = false
+								wrx.cliShellMenuOpen.Set(false)
+								if sh.ID == domain.CLIShellCustom {
+									next := s.cliTerm.draft
+									next.Shell = domain.CLIShellCustom
+									s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
+									s.bumpCLITerm()
+									s.openSettings(9, "")
+									return
+								}
 								next := s.cliTerm.draft
-								next.Shell = domain.CLIShellCustom
-								s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
-								s.openSettings(9, "")
-								return
-							}
-							next := s.cliTerm.draft
-							next.Shell = sh.ID
-							s.saveCLITerminalConfig(next)
-						})
-					}
+								next.Shell = sh.ID
+								s.saveCLITerminalConfig(next)
+							})
+						}
+					})
 				})
 			})
 		})
 	})
 
 	// Compact icon trigger for full CLI Terminal Settings (Tab 9)
-	cfgLbl := "CLI terminal settings"
-	if zh {
-		cfgLbl = "终端与 Shell 设置"
-	}
-	cfgBtn := ui.ButtonBase(c.Key("cli-open-term-settings")).Label(cfgLbl).
-		Size(26, 26).Radius(7).Center().Shrink(0).
-		Background(ui.Transparent).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
-	if !reduceMotion {
-		cfgBtn.Transition(p.Transition)
-	}
-	cfgFg := p.IconMuted
-	if cfgBtn.Hovered() {
-		cfgBtn.Background(p.SurfaceHover).BorderColor(p.Border)
-		cfgFg = p.Text
-	}
+	cfgLbl := s.trPairSig("CLI terminal settings", "终端与 Shell 设置")
+	cfgHov := ui.NewSignal(false)
+	cfgBtn := ui.ButtonBase().Key("cli-open-term-settings").Label(cfgLbl).Style(
+		mygostyle.Width(26),
+		mygostyle.Height(26),
+		mygostyle.Radius(7),
+		mygostyle.Align(mygostyle.Center),
+		mygostyle.Justify(mygostyle.Center),
+		mygostyle.NoShrink(true),
+		mygostyle.BorderWidth(1),
+		mygostyle.Cursor(mygostyle.CursorPointer),
+		mygostyle.Dynamic(func() mygostyle.Attr {
+			p := s.pal()
+			bg, bd := mygostyle.Transparent, p.BorderSubtle
+			if cfgHov.Get() {
+				bg, bd = p.SurfaceHover, p.Border
+			}
+			if s.reduceMotion() {
+				return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd))
+			}
+			return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd), p.TransitionAttr)
+		}),
+	)
+	cfgBtn.OnHover(func(in bool) { cfgHov.Set(in) })
 	cfgBtn.Children(func() {
-		ui.Icon(c, kubai.SlidersHorizontal()).FontSize(12).TextColor(cfgFg)
+		ui.Icon(kubai.SlidersHorizontal()).Style(
+			mygostyle.FontSize(12),
+			mygostyle.TextColor(func() mygostyle.Color {
+				p := s.pal()
+				if cfgHov.Get() {
+					return p.Text
+				}
+				return p.IconMuted
+			}),
+		)
 	}).OnClick(func() {
 		s.openSettings(9, "")
 	})
-	if !cfgBtn.Focused() {
-		overlay.Tooltip(c, cfgBtn, cfgLbl, overlay.TooltipProps{})
-	}
+	overlay.Tooltip(cfgBtn, cfgLbl, overlay.TooltipProps{})
 }
 
 func (s *desktop) ensureDAGLoaded() {
@@ -1659,6 +2787,7 @@ func (s *desktop) launchDAGWithLeadAgent() {
 	if !s.connected || s.workbench.dagLaunching {
 		return
 	}
+	wrx := s.wbRx()
 	tpl := s.workbench.dagTemplate
 	if tpl == "" {
 		tpl = "pr_merge"
@@ -1668,10 +2797,14 @@ func (s *desktop) launchDAGWithLeadAgent() {
 		rt = "claude"
 	}
 	goal := strings.TrimSpace(s.workbench.dagGoalDraft)
+	if goal == "" {
+		goal = strings.TrimSpace(wrx.dagGoalDraft.Peek())
+	}
 	projID := s.activeBoardProjectID()
 
 	if s.writes == nil {
 		s.workbench.dagGoalDraft = ""
+		wrx.dagGoalDraft.Set("")
 		tabTitle := fmt.Sprintf("DAG主管 · %s", strings.ToUpper(rt))
 		s.spawnTernAgentTab(rt, tabTitle, goal)
 		s.workbench.boardState.Items = append([]app.BoardItem{{
@@ -1683,28 +2816,37 @@ func (s *desktop) launchDAGWithLeadAgent() {
 			Workflow:      tpl,
 			TernBlockID:   s.workbench.activeBlockID,
 		}}, s.workbench.boardState.Items...)
+		s.bumpBoard()
 		s.setWorkbenchMode(workbenchCLI)
 		return
 	}
 
 	s.workbench.dagLaunching = true
+	wrx.dagLaunching.Set(true)
+	s.bumpDAG()
 	var res app.BoardLaunchResult
 	s.call("board.launch_dag", app.BoardLaunchDAGParams{
-		Colors:    s.prefs.TerminalAppearance.resolve(s.framePalette).defaultColors(),
+		Colors:    s.prefs.TerminalAppearance.resolve(s.palPeek()).defaultColors(),
 		ProjectID: projID,
 		Template:  tpl,
 		Runtime:   rt,
 		Goal:      goal,
 	}, &res, func(err error) {
 		s.workbench.dagLaunching = false
+		wrx.dagLaunching.Set(false)
 		if err == nil {
 			s.workbench.dagGoalDraft = ""
+			wrx.dagGoalDraft.Set("")
 			s.workbench.boardState.Items = append([]app.BoardItem{res.Item}, s.workbench.boardState.Items...)
 			s.workbench.composingCLI = false
 			s.workbench.lastSeenSpawnBlk = res.Tab.BlockID
 			s.workbench.activeBlockID = res.Tab.BlockID
+			wrx.composingCLI.Set(false)
+			wrx.activeBlockID.Set(res.Tab.BlockID)
+			s.bumpBoard()
 			s.setWorkbenchMode(workbenchCLI)
 		}
+		s.bumpDAG()
 	})
 }
 
@@ -1745,333 +2887,599 @@ func dagLeadShortName(key string) string {
 
 // dagWorkflowStage renders the 100% native GPU-drawn DAG Workflow Orchestrator & Node Plugin Studio
 // with zero WebView dependencies and a single consolidated Atelier top bar.
-func (s *desktop) dagWorkflowStage(c *ui.Context, p palette, nativeReveal float32) {
-	s.ensureDAGLoaded()
+func (s *desktop) dagWorkflowStage(nativeReveal func() float32) {
+	rx := s.rxInit()
+	wrx := s.wbRx()
+	s.ensureDAGStudioDefaults()
 	if s.workbench.dagTemplate == "" {
 		s.workbench.dagTemplate = "pr_merge"
 	}
 	if s.workbench.dagLeadAgent == "" {
 		s.workbench.dagLeadAgent = "claude"
 	}
-	zh := s.isZH()
-	reduceMotion := s.reduceMotion(c)
+	if !s.workbench.dag.loaded && !s.workbench.dag.loading {
+		ui.Current().Post(func() { s.ensureDAGLoaded() })
+	}
+
+	ui.Watch(wrx.dagTplMenuOpen.Get, func(cur, _ bool) { s.workbench.dagTplMenuOpen = cur })
+	ui.Watch(wrx.dagAgentMenuOpen.Get, func(cur, _ bool) { s.workbench.dagAgentMenuOpen = cur })
+
 	d := &s.workbench.dag
 
-	ui.Column(c.Key("wb-dag-workflow-stage")).Fill().MinWidth(0).MinHeight(0).Children(func() {
-		toolbar := ui.Row(c.Key("dag-single-topbar")).FillWidth().Height(48).Padding(0, 14).Gap(8).AlignItems(ui.Center).Shrink(0).
-			Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
-		applyDirectionalReveal(toolbar, nativeReveal, -1, true, 12, 0)
+	ui.Column().Key("wb-dag-workflow-stage").Style(
+		mygostyle.Width(mygostyle.Fill),
+		mygostyle.Height(mygostyle.Fill),
+		mygostyle.MinWidth(0),
+		mygostyle.MinHeight(0),
+	).Children(func() {
+		toolbar := ui.Row().Key("dag-single-topbar").Style(
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.MinWidth(0),
+			mygostyle.MinHeight(48),
+			mygostyle.Padding(8, 14),
+			mygostyle.Gap(8),
+			mygostyle.Align(mygostyle.Center),
+			mygostyle.Wrap(true),
+			mygostyle.NoShrink(true),
+			mygostyle.BorderWidth(0, 0, 1, 0),
+			mygostyle.Dynamic(func() mygostyle.Attr {
+				p := s.pal()
+				return mygostyle.Of(mygostyle.Background(p.Toolbar), mygostyle.BorderColor(p.BorderSubtle))
+			}),
+		)
+		applyDirectionalRevealReactive(toolbar, nativeReveal, func() float32 { return -1 }, func() bool { return true }, 12)
 		toolbar.Children(func() {
-			s.workbenchBackButton(c, p, "dag-exit-back")
-			ui.Box(c).Width(1).Height(16).Background(p.BorderSubtle).Shrink(0)
-
-			ui.Box(c).Size(24, 24).Radius(7).Center().Shrink(0).
-				Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).Children(func() {
-				ui.Icon(c, kubai.GitFork()).FontSize(13.5).TextColor(p.Accent)
+			s.workbenchBackButton("dag-exit-back")
+			ui.Box().Style(
+				mygostyle.Width(1),
+				mygostyle.Height(16),
+				mygostyle.NoShrink(true),
+				mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.BorderSubtle })),
+			)
+			ui.Box().Style(
+				mygostyle.Width(24),
+				mygostyle.Height(24),
+				mygostyle.Radius(7),
+				mygostyle.Align(mygostyle.Center),
+				mygostyle.Justify(mygostyle.Center),
+				mygostyle.NoShrink(true),
+				mygostyle.BorderWidth(1),
+				mygostyle.Dynamic(func() mygostyle.Attr {
+					p := s.pal()
+					return mygostyle.Of(
+						mygostyle.Background(p.AccentSurface),
+						mygostyle.BorderColor(p.Accent.Alpha(0.28)),
+					)
+				}),
+			).Children(func() {
+				ui.Icon(kubai.GitFork()).Style(
+					mygostyle.FontSize(13.5),
+					mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+				)
 			})
 
 			// Liquid Glass Elastic Studio Mode Switch: [模板编辑器 | 节点编辑器]
-			s.renderDAGStudioSubTabSwitch(c, p, zh, reduceMotion)
+			s.renderDAGStudioSubTabSwitch()
 
-			if s.workbench.dagSubTab == 1 {
-				subHint := "Declarative Node Plugin Studio · nodes/<id>/node.json"
-				backTpl := "Back to Canvas →"
-				if zh {
-					subHint = "声明式节点插件工作台 · 定义端口、沙盒规则、配置表单与脚本/Prompt"
-					backTpl = "去模板画布组装 →"
+			ui.Show(func() bool { return wrx.dagSubTab.Get() == 1 }, func() {
+				ui.Text(s.trPairSig(
+					"Declarative Node Plugin Studio · nodes/<id>/node.json",
+					"声明式节点插件工作台 · 定义端口、沙盒规则、配置表单与脚本/Prompt",
+				)).Style(
+					mygostyle.FontSize(11.5),
+					mygostyle.SingleLine(true),
+					mygostyle.Ellipsis("…"),
+					mygostyle.Width(0),
+					mygostyle.Grow(1),
+					mygostyle.MinWidth(0),
+					mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+				)
+				s.wbLiquidPillBtn("dag-node-to-tpl", s.trPairSig("Back to Canvas →", "去模板画布组装 →"), kubai.GitFork(), nil, true, false).
+					OnClick(func() {
+						s.workbench.dagSubTab = 0
+						wrx.dagSubTab.Set(0)
+						s.bumpDAG()
+					})
+			}, func() {
+				// 1. Workflow Template / Custom Workflow Dropdown Button
+				curTplLblFn := func() string {
+					_ = wrx.dagRev.Get()
+					_ = rx.language.Get()
+					if name := strings.TrimSpace(d.workflow.Name); name != "" {
+						return name
+					}
+					return dagTemplateDisplayLabel(wrx.dagTemplate.Get(), s.isZH())
 				}
-				ui.Text(c, subHint).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-				s.ghLiquidPillBtn(c, p, "dag-node-to-tpl", backTpl, kubai.GitFork(), false, true, false).
-					OnClick(func() { s.workbench.dagSubTab = 0 })
-				return
-			}
-
-			// 1. Workflow Template / Custom Workflow Dropdown Button
-			curTplLbl := strings.TrimSpace(d.workflow.Name)
-			if curTplLbl == "" {
-				curTplLbl = dagTemplateDisplayLabel(s.workbench.dagTemplate, zh)
-			}
-			tplBtn := ui.ButtonBase(c.Key("dag-tpl-dropdown")).Label(curTplLbl).
-			Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-				Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer)
-			if tplBtn.Hovered() || s.workbench.dagTplMenuOpen {
-				tplBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
-			}
-			tplBtn.Children(func() {
-				ui.Icon(c, kubai.Layers()).FontSize(12).TextColor(p.Accent).Shrink(0)
-				ui.Text(c, curTplLbl).FontSize(12).FontWeight(590).TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(176)
-				ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
-			}).OnClick(func() {
-				s.workbench.dagTplMenuOpen = !s.workbench.dagTplMenuOpen
-			})
-			ui.PopoverBase(c.Key("dag-tpl-dropdown-pop"), tplBtn, &s.workbench.dagTplMenuOpen, func(panel ui.Element) {
-				panel.AttachTo(tplBtn, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
-				styleLiquidMenuPanel(panel, p, s.themeWave.active)
-				panel.Children(func() {
-					ui.Column(c).MinWidth(248).Gap(2).Children(func() {
-						wfList := d.workflows
-						if len(wfList) == 0 {
-							wfList = s.workbench.ternStatus.Workflows
+				tplHov := ui.NewSignal(false)
+				tplBtn := ui.ButtonBase().Key("dag-tpl-dropdown").Label(curTplLblFn).Style(
+					mygostyle.Height(28),
+					mygostyle.Padding(0, 9),
+					mygostyle.Gap(5),
+					mygostyle.Radius(radiusControl),
+					mygostyle.Align(mygostyle.Center),
+					mygostyle.NoShrink(true),
+					mygostyle.BorderWidth(1),
+					mygostyle.Cursor(mygostyle.CursorPointer),
+					mygostyle.Dynamic(func() mygostyle.Attr {
+						p := s.pal()
+						bg, bd := p.Surface, p.Border
+						if tplHov.Get() || wrx.dagTplMenuOpen.Get() {
+							bg, bd = p.SurfaceHover, p.Accent.Alpha(0.55)
 						}
-						if len(wfList) == 0 {
-							for _, key := range []string{"pr_merge", "bug_fix", "feature"} {
-								k := key
-								lbl := dagTemplateDisplayLabel(k, zh)
-								it := overlay.MenuItem{Key: k, Label: lbl, Icon: kubai.GitFork()}
-								if s.workbench.dagTemplate == k {
-									it.Icon = kubai.Check()
-								}
-								row := ui.ButtonBase(c.Key("dag-tpl-opt-" + k))
-								renderLiquidMenuItem(c, row, it, p)
-								row.OnClick(func() {
-									s.workbench.dagTplMenuOpen = false
-									s.loadDAGStudioTemplate(k)
-								})
+						return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd))
+					}),
+				)
+				tplBtn.OnHover(func(in bool) { tplHov.Set(in) })
+				tplBtn.Children(func() {
+					ui.Icon(kubai.Layers()).Style(
+						mygostyle.FontSize(12),
+						mygostyle.NoShrink(true),
+						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Accent })),
+					)
+					ui.Text(curTplLblFn).Style(
+						mygostyle.FontSize(12),
+						mygostyle.FontWeight(590),
+						mygostyle.SingleLine(true),
+						mygostyle.Ellipsis("…"),
+						mygostyle.MaxWidth(176),
+						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+					)
+					ui.Icon(kubai.ChevronDown()).Style(
+						mygostyle.FontSize(11.5),
+						mygostyle.NoShrink(true),
+						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+					)
+				})
+				liquidPopover("dag-tpl-dropdown-pop", tplBtn, wrx.dagTplMenuOpen, overlay.Bottom, s.pal, s.themeWaveActive, func() {
+					ui.Column().Style(mygostyle.MinWidth(248), mygostyle.Gap(2)).Children(func() {
+						ui.Dynamic(func() {
+							_ = wrx.dagRev.Get()
+							_ = rx.language.Get()
+							zh := s.isZH()
+							curTpl := wrx.dagTemplate.Get()
+							wfList := d.workflows
+							if len(wfList) == 0 {
+								wfList = s.workbench.ternStatus.Workflows
 							}
-						} else {
-							for _, wf := range wfList {
-								w := wf
-								it := overlay.MenuItem{Key: w.ID, Label: w.Name, Icon: kubai.GitFork()}
-								if s.workbench.dagTemplate == w.ID {
-									it.Icon = kubai.Check()
+							if len(wfList) == 0 {
+								for _, key := range []string{"pr_merge", "bug_fix", "feature"} {
+									k := key
+									lbl := dagTemplateDisplayLabel(k, zh)
+									it := overlay.MenuItem{Key: k, Label: lbl, Icon: kubai.GitFork()}
+									if curTpl == k {
+										it.Icon = kubai.Check()
+									}
+									row := ui.ButtonBase().Key("dag-tpl-opt-" + k)
+									renderLiquidMenuItem(row, it, s.pal)
+									row.OnClick(func() {
+										s.workbench.dagTplMenuOpen = false
+										wrx.dagTplMenuOpen.Set(false)
+										s.loadDAGStudioTemplate(k)
+									})
 								}
-								row := ui.ButtonBase(c.Key("dag-tpl-opt-" + w.ID))
-								renderLiquidMenuItem(c, row, it, p)
-								row.OnClick(func() {
-									s.workbench.dagTplMenuOpen = false
-									s.loadDAGStudioTemplate(w.ID)
-								})
+							} else {
+								for _, wf := range wfList {
+									w := wf
+									it := overlay.MenuItem{Key: w.ID, Label: w.Name, Icon: kubai.GitFork()}
+									if curTpl == w.ID {
+										it.Icon = kubai.Check()
+									}
+									row := ui.ButtonBase().Key("dag-tpl-opt-" + w.ID)
+									renderLiquidMenuItem(row, it, s.pal)
+									row.OnClick(func() {
+										s.workbench.dagTplMenuOpen = false
+										wrx.dagTplMenuOpen.Set(false)
+										s.loadDAGStudioTemplate(w.ID)
+									})
+								}
 							}
-						}
-						ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
-						newCustomLbl := "+ New Blank Workflow"
-						if zh {
-							newCustomLbl = "+ 新建空白自定义工作流"
-						}
-						newRow := ui.ButtonBase(c.Key("dag-tpl-new-custom"))
-						renderLiquidMenuItem(c, newRow, overlay.MenuItem{Key: "new", Label: newCustomLbl, Icon: kubai.Plus()}, p)
-						newRow.OnClick(func() {
-							s.workbench.dagTplMenuOpen = false
-							s.createBlankDAGWorkflow()
+							ui.Box().Style(
+								mygostyle.Width(mygostyle.Fill),
+								mygostyle.Height(1),
+								mygostyle.Margin(4, 6),
+								mygostyle.Background(s.palColor(func(p palette) mygostyle.Color { return p.BorderSubtle })),
+							)
+							newCustomLbl := "+ New Blank Workflow"
+							if zh {
+								newCustomLbl = "+ 新建空白自定义工作流"
+							}
+							newRow := ui.ButtonBase().Key("dag-tpl-new-custom")
+							renderLiquidMenuItem(newRow, overlay.MenuItem{Key: "new", Label: newCustomLbl, Icon: kubai.Plus()}, s.pal)
+							newRow.OnClick(func() {
+								s.workbench.dagTplMenuOpen = false
+								wrx.dagTplMenuOpen.Set(false)
+								s.createBlankDAGWorkflow()
+							})
 						})
 					})
 				})
-			})
 
-			// 1.5 Live / Recent DAG Runs Dropdown (T9.1) + Untrusted Packages Trigger (T9.3)
-			s.renderDAGRunsDropdown(c, p, zh)
-			s.renderDAGUntrustedPill(c, p, zh)
+				// 1.5 Live / Recent DAG Runs Dropdown (T9.1) + Untrusted Packages Trigger (T9.3)
+				s.renderDAGRunsDropdown()
+				s.renderDAGUntrustedPill()
 
-			// 2. Lead Agent Dropdown Button
-			leadName := dagLeadShortName(s.workbench.dagLeadAgent)
-			agBtn := ui.ButtonBase(c.Key("dag-agent-dropdown")).Label(leadName).
-			Height(28).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-				Background(p.Surface).Border(1, p.Border).Cursor(ui.CursorPointer)
-			if agBtn.Hovered() || s.workbench.dagAgentMenuOpen {
-				agBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.55))
-			}
-			agBtn.Children(func() {
-				runtimeLogo(c, cliLogoID(s.workbench.dagLeadAgent), 12.5)
-				ui.Text(c, leadName).FontSize(12).FontWeight(580).TextColor(p.Text).SingleLine()
-				ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
-			}).OnClick(func() {
-				s.workbench.dagAgentMenuOpen = !s.workbench.dagAgentMenuOpen
-			})
-			ui.PopoverBase(c.Key("dag-agent-dropdown-pop"), agBtn, &s.workbench.dagAgentMenuOpen, func(panel ui.Element) {
-				panel.AttachTo(agBtn, ui.AnchorBottomStart, ui.AnchorTopStart).Margin(6, 0, 0, 0).AttachedOrigin()
-				styleLiquidMenuPanel(panel, p, s.themeWave.active)
-				panel.Children(func() {
-					ui.Column(c).MinWidth(196).Gap(2).Children(func() {
-						for _, opt := range []struct{ key, name string }{
-							{"claude", "Claude Code"},
-							{"codex", "OpenAI Codex"},
-							{"agy", "Antigravity (AGY)"},
-							{"pi", "Pi"},
-							{"dim", "DimAgent"},
-						} {
-							o := opt
-							ic := kubai.Bot()
-							if s.workbench.dagLeadAgent == o.key {
-								ic = kubai.Check()
+				// 2. Lead Agent Dropdown Button
+				leadNameFn := func() string { return dagLeadShortName(wrx.dagLeadAgent.Get()) }
+				agHov := ui.NewSignal(false)
+				agBtn := ui.ButtonBase().Key("dag-agent-dropdown").Label(leadNameFn).Style(
+					mygostyle.Height(28),
+					mygostyle.Padding(0, 9),
+					mygostyle.Gap(5),
+					mygostyle.Radius(radiusControl),
+					mygostyle.Align(mygostyle.Center),
+					mygostyle.NoShrink(true),
+					mygostyle.BorderWidth(1),
+					mygostyle.Cursor(mygostyle.CursorPointer),
+					mygostyle.Dynamic(func() mygostyle.Attr {
+						p := s.pal()
+						bg, bd := p.Surface, p.Border
+						if agHov.Get() || wrx.dagAgentMenuOpen.Get() {
+							bg, bd = p.SurfaceHover, p.Accent.Alpha(0.55)
+						}
+						return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(bd))
+					}),
+				)
+				agBtn.OnHover(func(in bool) { agHov.Set(in) })
+				agBtn.Children(func() {
+					ui.Dynamic(func() {
+						runtimeLogo(cliLogoID(wrx.dagLeadAgent.Get()), 12.5)
+					})
+					ui.Text(leadNameFn).Style(
+						mygostyle.FontSize(12),
+						mygostyle.FontWeight(580),
+						mygostyle.SingleLine(true),
+						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+					)
+					ui.Icon(kubai.ChevronDown()).Style(
+						mygostyle.FontSize(11.5),
+						mygostyle.NoShrink(true),
+						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+					)
+				})
+				liquidPopover("dag-agent-dropdown-pop", agBtn, wrx.dagAgentMenuOpen, overlay.Bottom, s.pal, s.themeWaveActive, func() {
+					ui.Column().Style(mygostyle.MinWidth(196), mygostyle.Gap(2)).Children(func() {
+						ui.Dynamic(func() {
+							curLead := wrx.dagLeadAgent.Get()
+							for _, opt := range []struct{ key, name string }{
+								{"claude", "Claude Code"},
+								{"codex", "OpenAI Codex"},
+								{"agy", "Antigravity (AGY)"},
+								{"pi", "Pi"},
+								{"dim", "DimAgent"},
+							} {
+								o := opt
+								ic := kubai.Bot()
+								if curLead == o.key {
+									ic = kubai.Check()
+								}
+								row := ui.ButtonBase().Key("dag-agent-opt-" + o.key)
+								renderLiquidMenuItem(row, overlay.MenuItem{Key: o.key, Label: o.name, Icon: ic}, s.pal)
+								row.OnClick(func() {
+									s.workbench.dagLeadAgent = o.key
+									s.workbench.dagAgentMenuOpen = false
+									wrx.dagLeadAgent.Set(o.key)
+									wrx.dagAgentMenuOpen.Set(false)
+								})
 							}
-							row := ui.ButtonBase(c.Key("dag-agent-opt-" + o.key))
-							renderLiquidMenuItem(c, row, overlay.MenuItem{Key: o.key, Label: o.name, Icon: ic}, p)
-							row.OnClick(func() {
-								s.workbench.dagLeadAgent = o.key
-								s.workbench.dagAgentMenuOpen = false
-							})
-						}
+						})
 					})
 				})
-			})
 
-			// 3. Inline Workflow Goal Input
-			goalPH := "Enter goal to run workflow (leave empty for template default)…"
-			startLbl := "Run Flow"
-			runJudgeLbl := "Test Gate"
-			if zh {
-				goalPH = "输入任务目标回车启动主管执行（留空使用模板默认目标）…"
-				startLbl = "启动编排"
-				runJudgeLbl = "试跑门禁"
-			}
-			inBox := ui.Row(c).Grow(1).MinWidth(110).Height(29).Padding(0, 10).Gap(6).AlignItems(ui.Center)
-			styleGlassField(inBox, p, false)
-			inBox.Children(func() {
-				ui.Icon(c, kubai.Terminal()).FontSize(12).TextColor(p.TextSubtle).Shrink(0)
-				glassTextInput(c.Key("dag-goal-input"), p, &s.workbench.dagGoalDraft).
-					Placeholder(goalPH).PlaceholderColor(p.TextSubtle).
-					Label("DAG Workflow Goal").Grow(1).MinWidth(0).FontSize(12).TextColor(p.Text).FocusRing(false).
-					OnSubmit(s.launchDAGWithLeadAgent)
-			})
+				// 3. Inline Workflow Goal Input
+				goalPH := s.trPairSig(
+					"Enter goal to run workflow (leave empty for template default)…",
+					"输入任务目标回车启动主管执行（留空使用模板默认目标）…",
+				)
+				inBox := ui.Row().Style(
+					mygostyle.Width(110),
+					mygostyle.Grow(1),
+					mygostyle.MinWidth(110),
+					mygostyle.Height(29),
+					mygostyle.Padding(0, 10),
+					mygostyle.Gap(6),
+					mygostyle.Align(mygostyle.Center),
+				)
+				styleGlassField(inBox, s.pal, nil)
+				inBox.Children(func() {
+					ui.Icon(kubai.Terminal()).Style(
+						mygostyle.FontSize(12),
+						mygostyle.NoShrink(true),
+						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+					)
+					in := glassTextInput(s.pal, wrx.dagGoalDraft)
+					in.Placeholder(goalPH).OnChange(func() {
+						s.workbench.dagGoalDraft = wrx.dagGoalDraft.Peek()
+					}).OnSubmit(s.launchDAGWithLeadAgent)
+					in.Key("dag-goal-input").Label("DAG Workflow Goal").FocusRing(false).Style(
+						mygostyle.Grow(1),
+						mygostyle.MinWidth(0),
+						mygostyle.FontSize(12),
+						mygostyle.Dynamic(func() mygostyle.Attr {
+							p := s.pal()
+							return mygostyle.Of(mygostyle.PlaceholderColor(p.TextSubtle), mygostyle.TextColor(p.Text))
+						}),
+					)
+				})
 
-			// 4. Direct Headless DAG Engine CTA + Legacy Lead Agent Launch + mude-1.0 Gate Test
-			runDAGLbl := "Run DAG"
-			if zh {
-				runDAGLbl = "运行 DAG"
-			}
-			s.ghLiquidPillBtn(c, p, "dag-run-headless-btn", runDAGLbl, kubai.Play(), d.startingDAGRun, true, false).
-				Disabled(!s.connected || d.startingDAGRun).
-				OnClick(s.startHeadlessDAGRun)
-
-			runBtn := ui.ButtonBase(c.Key("dag-launch-lead-btn")).Label(startLbl).
-				Height(28).Padding(0, 11).Gap(5).Radius(8).AlignItems(ui.Center).Shrink(0).
-				Disabled(!s.connected || s.workbench.dagLaunching).Transition(p.Transition)
-			if !s.connected || s.workbench.dagLaunching {
-				runBtn.Opacity(0.48).Cursor(ui.CursorNotAllowed)
-			} else {
-				runBtn.Cursor(ui.CursorPointer)
-			}
-			runHov := runBtn.Hovered()
-			runBtn.Draw(func(pt *ui.Painter, r ui.Rect) {
-				drawAtelierPrimaryCTA(pt, r, p, 8, runHov)
-			})
-			ctaFg := ui.Hex("#FFFFFF")
-			if p.Dark {
-				ctaFg = p.Text
-			}
-			runBtn.Children(func() {
-				ui.Icon(c, kubai.Play()).FontSize(12).TextColor(ctaFg).Shrink(0)
-				ui.Text(c, startLbl).FontSize(12).FontWeight(600).TextColor(ctaFg).SingleLine()
-			}).OnClick(s.launchDAGWithLeadAgent)
-
-			s.ghLiquidPillBtn(c, p, "dag-run-judge", runJudgeLbl, kubai.Sparkles(), s.workbench.judgeRunning, false, false).
-				Disabled(!s.connected || s.workbench.judgeRunning).
-				OnClick(func() {
-					if s.writes == nil {
-						return
+				// Keep the run actions together when the toolbar wraps.
+				ui.Row().Style(mygostyle.Gap(8), mygostyle.Align(mygostyle.Center), mygostyle.NoShrink(true)).Children(func() {
+					startingFn := func() bool {
+						_ = wrx.dagRev.Get()
+						return d.startingDAGRun
 					}
-					s.workbench.judgeRunning = true
-					s.workbench.judgeErr = ""
-					var out app.JudgeWorkflowResult
-					s.call("judge.run_demo", struct{}{}, &out, func(err error) {
-						s.workbench.judgeRunning = false
-						if err != nil {
-							return
-						}
-						s.workbench.judgeResult = &out
+					s.wbLiquidPillBtn("dag-run-headless-btn", s.trPairSig("Run DAG", "运行 DAG"), kubai.Play(), startingFn, true, false).
+						Disabled(func() bool { return !rx.connected.Get() || startingFn() }).
+						OnClick(s.startHeadlessDAGRun)
+
+					startLbl := s.trPairSig("Run Flow", "启动编排")
+					runDisFn := func() bool { return !rx.connected.Get() || wrx.dagLaunching.Get() }
+					runHov := ui.NewSignal(false)
+					runBtn := ui.ButtonBase().Key("dag-launch-lead-btn").Label(startLbl).Disabled(runDisFn).Style(
+						mygostyle.Height(28),
+						mygostyle.Padding(0, 11),
+						mygostyle.Gap(5),
+						mygostyle.Radius(8),
+						mygostyle.Align(mygostyle.Center),
+						mygostyle.NoShrink(true),
+						mygostyle.Dynamic(func() mygostyle.Attr {
+							p := s.pal()
+							if runDisFn() {
+								return mygostyle.Of(mygostyle.Opacity(0.48), mygostyle.Cursor(mygostyle.CursorNotAllowed), p.TransitionAttr)
+							}
+							return mygostyle.Of(mygostyle.Cursor(mygostyle.CursorPointer), p.TransitionAttr)
+						}),
+					)
+					runBtn.OnHover(func(in bool) { runHov.Set(in) })
+					ui.Effect(func() {
+						_ = runHov.Get()
+						_ = s.pal()
+						runBtn.Repaint()
 					})
+					runBtn.Draw(func(pt *ui.Painter, r ui.Rect) {
+						drawAtelierPrimaryCTA(pt, r, s.palPeek(), 8, runHov.Peek())
+					})
+					ctaFg := func() mygostyle.Color {
+						p := s.pal()
+						if p.Dark {
+							return p.Text
+						}
+						return mygostyle.Hex("#FFFFFF")
+					}
+					runBtn.Children(func() {
+						ui.Icon(kubai.Play()).Style(mygostyle.FontSize(12), mygostyle.TextColor(ctaFg), mygostyle.NoShrink(true))
+						ui.Text(startLbl).Style(mygostyle.FontSize(12), mygostyle.FontWeight(600), mygostyle.TextColor(ctaFg), mygostyle.SingleLine(true))
+					}).OnClick(s.launchDAGWithLeadAgent)
+
+					s.wbLiquidPillBtn("dag-run-judge", s.trPairSig("Test Gate", "试跑门禁"), kubai.Sparkles(), wrx.judgeRunning.Get, false, false).
+						Disabled(func() bool { return !rx.connected.Get() || wrx.judgeRunning.Get() }).
+						OnClick(func() {
+							if s.writes == nil {
+								return
+							}
+							s.workbench.judgeRunning = true
+							s.workbench.judgeErr = ""
+							wrx.judgeRunning.Set(true)
+							s.bumpDAG()
+							var out app.JudgeWorkflowResult
+							s.call("judge.run_demo", struct{}{}, &out, func(err error) {
+								s.workbench.judgeRunning = false
+								wrx.judgeRunning.Set(false)
+								if err != nil {
+									s.pushErrorToast(err.Error())
+									s.bumpDAG()
+									return
+								}
+								s.workbench.judgeResult = &out
+								s.bumpDAG()
+							})
+						})
 				})
+			})
 		})
 
-		if s.workbench.judgeErr != "" {
-			s.pushErrorToast(s.workbench.judgeErr)
-			s.workbench.judgeErr = ""
-		}
-		if res := s.workbench.judgeResult; res != nil {
-			ui.Column(c.Key("dag-judge-trace-banner")).FillWidth().Padding(10, 16).Gap(6).Shrink(0).
-				Background(p.SurfaceRaised).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					display.Tag(c, fmt.Sprintf("%s · %dms", res.Model, res.TotalMs), display.TagProps{Color: display.TagSuccess, Size: ltheme.Small})
-					ui.Text(c, fmt.Sprintf("最终路由结论: %s", res.FinalOutcome)).FontSize(12).FontWeight(620).TextColor(p.Text)
-					ui.Spacer(c)
-					cls := ui.ButtonBase(c.Key("dag-judge-close")).Label("Dismiss").Size(20, 20).Radius(5).Center().Cursor(ui.CursorPointer)
-					cls.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextSubtle) }).
-						OnClick(func() { s.workbench.judgeResult = nil })
+		ui.Dynamic(func() {
+			_ = wrx.dagRev.Get()
+			res := s.workbench.judgeResult
+			if res == nil {
+				return
+			}
+			ui.Column().Key("dag-judge-trace-banner").Style(
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.Padding(10, 16),
+				mygostyle.Gap(6),
+				mygostyle.NoShrink(true),
+				mygostyle.BorderWidth(0, 0, 1, 0),
+				mygostyle.Dynamic(func() mygostyle.Attr {
+					p := s.pal()
+					return mygostyle.Of(mygostyle.Background(p.SurfaceRaised), mygostyle.BorderColor(p.Border))
+				}),
+			).Children(func() {
+				ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
+					display.Tag(fmt.Sprintf("%s · %dms", res.Model, res.TotalMs), display.TagProps{Color: display.TagSuccess, Size: ltheme.Small})
+					ui.Textf("最终路由结论: %s", res.FinalOutcome).Style(
+						mygostyle.FontSize(12),
+						mygostyle.FontWeight(620),
+						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+					)
+					ui.Spacer()
+					cls := ui.ButtonBase().Key("dag-judge-close").Label("Dismiss").Style(
+						mygostyle.Width(20),
+						mygostyle.Height(20),
+						mygostyle.Radius(5),
+						mygostyle.Align(mygostyle.Center),
+						mygostyle.Justify(mygostyle.Center),
+						mygostyle.Cursor(mygostyle.CursorPointer),
+					)
+					cls.Children(func() {
+						ui.Icon(kubai.X()).Style(
+							mygostyle.FontSize(11),
+							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextSubtle })),
+						)
+					}).OnClick(func() {
+						s.workbench.judgeResult = nil
+						s.bumpDAG()
+					})
 				})
 				for _, st := range res.Steps {
 					step := st
-					ui.Row(c.Key("judge-step-" + step.StepID)).FillWidth().Padding(5, 10).Gap(10).Radius(7).
-						AlignItems(ui.Center).Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-						ui.Text(c, step.Title).FontSize(12).FontWeight(600).TextColor(p.Text).Shrink(0)
-						ui.Text(c, step.Scenario).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-						ui.Text(c, fmt.Sprintf("→ %s · %dms", step.RouteReason, step.LatencyMs)).
-							Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.Accent).SingleLine().Shrink(0)
+					ui.Row().Key("judge-step-"+step.StepID).Style(
+						mygostyle.Width(mygostyle.Fill),
+						mygostyle.Padding(5, 10),
+						mygostyle.Gap(10),
+						mygostyle.Radius(7),
+						mygostyle.Align(mygostyle.Center),
+						mygostyle.BorderWidth(1),
+						mygostyle.Dynamic(func() mygostyle.Attr {
+							p := s.pal()
+							return mygostyle.Of(mygostyle.Background(p.Surface), mygostyle.BorderColor(p.BorderSubtle))
+						}),
+					).Children(func() {
+						ui.Text(step.Title).Style(
+							mygostyle.FontSize(12),
+							mygostyle.FontWeight(600),
+							mygostyle.NoShrink(true),
+							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.Text })),
+						)
+						ui.Text(step.Scenario).Style(
+							mygostyle.FontSize(11.5),
+							mygostyle.SingleLine(true),
+							mygostyle.Ellipsis("…"),
+							mygostyle.Grow(1),
+							mygostyle.MinWidth(0),
+							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
+						)
+						ui.Textf("→ %s · %dms", step.RouteReason, step.LatencyMs).Style(
+							mygostyle.FontSize(11),
+							mygostyle.FontWeight(600),
+							mygostyle.SingleLine(true),
+							mygostyle.NoShrink(true),
+							mygostyle.Dynamic(func() mygostyle.Attr {
+								p := s.pal()
+								return mygostyle.Of(mygostyle.Font(p.CodeFont), mygostyle.TextColor(p.Accent))
+							}),
+						)
 					})
 				}
 			})
-		}
+		})
 
 		// ── 100% Native GPU Body (Zero WebView) ──
-		if s.workbench.dagSubTab == 1 {
-			s.renderNativeDAGNodeStudio(c, p)
-			return
-		}
-		s.renderNativeDAGTemplateStudio(c, p)
+		ui.Show(func() bool { return wrx.dagSubTab.Get() == 1 }, func() {
+			s.renderNativeDAGNodeStudio()
+		}, func() {
+			s.renderNativeDAGTemplateStudio()
+		})
 	})
 }
 
-func (s *desktop) renderDAGStudioSubTabSwitch(c *ui.Context, p palette, zh, reduceMotion bool) {
+func (s *desktop) renderDAGStudioSubTabSwitch() {
+	wrx := s.wbRx()
 	tabs := []struct {
-		idx   int
-		key   string
-		label string
-		icon  *ui.SVG
+		idx  int
+		key  string
+		en   string
+		zh   string
+		icon *ui.SVG
 	}{
-		{0, "tpl", "Template Editor", kubai.GitFork()},
-		{1, "nodes", "Node Editor", kubai.Blocks()},
+		{0, "tpl", "Template Editor", "模板编辑器", kubai.GitFork()},
+		{1, "nodes", "Node Editor", "节点编辑器", kubai.Blocks()},
 	}
-	if zh {
-		tabs[0].label = "模板编辑器"
-		tabs[1].label = "节点编辑器"
-	}
-	bg, border := glassChoiceTrackColors(p)
-	track := ui.Row(c.Key("dag-studio-tabs")).Role(ui.RoleTabList).FocusGroup(ui.Horizontal).Padding(2.5).Gap(2).Radius(radiusPill).Shrink(0).
-		Background(bg).Border(1, border)
+	track := ui.Row().Key("dag-studio-tabs").Role(ui.RoleTabList).FocusGroup(ui.Horizontal).Style(
+		mygostyle.Padding(2.5),
+		mygostyle.Gap(2),
+		mygostyle.Radius(radiusPill),
+		mygostyle.NoShrink(true),
+		mygostyle.BorderWidth(1),
+		mygostyle.Dynamic(func() mygostyle.Attr {
+			bg, border := glassChoiceTrackColors(s.pal())
+			return mygostyle.Of(mygostyle.Background(bg), mygostyle.BorderColor(border))
+		}),
+	)
 	var pillItems []elasticPillItem
-	var glide bool
+	glideActive := ui.NewSignal(false)
 	paintPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-		paintLiquidActivePill(pt, pr, pr.H/2, p, alpha)
+		paintLiquidActivePill(pt, pr, pr.H/2, s.palPeek(), alpha)
 	}
 	track.Children(func() {
 		for _, tb := range tabs {
 			opt := tb
-			active := s.workbench.dagSubTab == opt.idx
-			btn := ui.ButtonBase(c.Key("dag-subtab-"+opt.key)).Role(ui.RoleTab).Label(opt.label).AccessSelected(active).
-				Height(24).Padding(0, 9).Gap(5).Radius(radiusPill).AlignItems(ui.Center).
-				Border(1, ui.Transparent).Cursor(ui.CursorPointer)
-			applyGlassButtonMotion(btn, p, reduceMotion, false)
+			lbl := s.trPairSig(opt.en, opt.zh)
+			activeFn := func() bool { return wrx.dagSubTab.Get() == opt.idx }
+			hov := ui.NewSignal(false)
+			btn := ui.ButtonBase().Key("dag-subtab-"+opt.key).Role(ui.RoleTab).Label(lbl).AccessSelected(activeFn).Style(
+				mygostyle.Height(24),
+				mygostyle.Padding(0, 9),
+				mygostyle.Gap(5),
+				mygostyle.Radius(radiusPill),
+				mygostyle.Align(mygostyle.Center),
+				mygostyle.BorderWidth(1),
+				mygostyle.BorderColor(mygostyle.Transparent),
+				mygostyle.Cursor(mygostyle.CursorPointer),
+				mygostyle.Dynamic(func() mygostyle.Attr {
+					p := s.pal()
+					bg := mygostyle.Transparent
+					if !activeFn() && hov.Get() {
+						bg = settingsGlassHoverBg(p)
+					}
+					return mygostyle.Of(mygostyle.Background(bg), p.TransitionAttr)
+				}),
+			)
+			btn.OnHover(func(in bool) { hov.Set(in) })
+			paintElasticPillFallbackReactive(btn, activeFn, glideActive.Get, 0, paintPill)
 			pillItems = append(pillItems, elasticPillItem{Key: opt.key, El: btn})
-			fg := p.TextMuted
-			fw := 510
-			if active {
-				paintElasticPillFallback(btn, &glide, 0, paintPill)
-				fg = p.Text
-				fw = 600
-			} else if btn.Hovered() {
-				btn.Background(settingsGlassHoverBg(p))
-				fg = p.Text
-			}
 			btn.Children(func() {
-				icCol := p.IconMuted
-				if active {
-					icCol = p.Accent
-				}
-				ui.Icon(c, opt.icon).FontSize(12).TextColor(icCol).Shrink(0)
-				ui.Text(c, opt.label).FontSize(11.5).FontWeight(fw).TextColor(fg).SingleLine()
+				ui.Icon(opt.icon).Style(
+					mygostyle.FontSize(12),
+					mygostyle.NoShrink(true),
+					mygostyle.TextColor(func() mygostyle.Color {
+						p := s.pal()
+						if activeFn() {
+							return p.Accent
+						}
+						return p.IconMuted
+					}),
+				)
+				ui.Text(lbl).Style(
+					mygostyle.FontSize(11.5),
+					mygostyle.SingleLine(true),
+					mygostyle.Dynamic(func() mygostyle.Attr {
+						p := s.pal()
+						if activeFn() {
+							return mygostyle.Of(mygostyle.FontWeight(600), mygostyle.TextColor(p.Text))
+						}
+						if hov.Get() {
+							return mygostyle.Of(mygostyle.FontWeight(510), mygostyle.TextColor(p.Text))
+						}
+						return mygostyle.Of(mygostyle.FontWeight(510), mygostyle.TextColor(p.TextMuted))
+					}),
+				)
 			}).OnClick(func() {
 				s.workbench.dagSubTab = opt.idx
+				wrx.dagSubTab.Set(opt.idx)
+				s.bumpDAG()
 			})
 		}
 	})
-	activeKey := "tpl"
-	if s.workbench.dagSubTab == 1 {
-		activeKey = "nodes"
-	}
-	snap := attachElasticPill(track, "dag-studio-tabs-pill", activeKey, pillItems, elasticPillOpts{
-		Axis:            elasticPillHorizontal,
-		MaxCrossSqueeze: 0.14,
-		ReduceMotion:    reduceMotion,
-		Instant:         p.Transition.Duration < 0 || s.themeWave.active,
-	}, paintPill)
-	glide = snap.Active
+	attachElasticPillReactive(
+		track,
+		"dag-studio-tabs-pill",
+		func() string {
+			if wrx.dagSubTab.Get() == 1 {
+				return "nodes"
+			}
+			return "tpl"
+		},
+		pillItems,
+		func() elasticPillOpts {
+			p := s.pal()
+			return elasticPillOpts{
+				Axis:            elasticPillHorizontal,
+				MaxCrossSqueeze: 0.14,
+				ReduceMotion:    s.reduceMotion(),
+				Instant:         p.InstantTransition || s.themeWaveActive(),
+			}
+		},
+		glideActive,
+		paintPill,
+	)
 }

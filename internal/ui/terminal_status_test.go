@@ -59,9 +59,10 @@ func TestOSC7501PaneDeltaPreservationAndWorkspaceHeader(t *testing.T) {
 		t.Fatalf("status lost across text-only delta: %+v", cur)
 	}
 
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt, post := newTesterWithPost(func() {
+		c := ui.Current()
 		p := resolvePalette("system", false, c.Preferences())
-		s.terminalPanel(c, p, thread, pv)
+		s.terminalPanel(p, thread, pv)
 	}, 620, 300)
 	tt.Frame()
 	if !tt.HasText("Working") || !tt.HasText("65%") || !tt.HasText("Compiling crates") {
@@ -72,7 +73,6 @@ func TestOSC7501PaneDeltaPreservationAndWorkspaceHeader(t *testing.T) {
 	}
 
 	// Update to blocked permission in Chinese.
-	s.prefs.Language = "zh-Hans"
 	if err := v.apply(terminal.Frame{
 		Sequence: 3, BaseSequence: 2, Active: 1,
 		Panes: []terminal.PaneFrame{{
@@ -89,13 +89,16 @@ func TestOSC7501PaneDeltaPreservationAndWorkspaceHeader(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	post(func() {
+		s.setLanguagePref("zh-Hans")
+		v.bumpRev()
+	})
 	tt.Frame()
 	if !tt.HasText("待审批") || !tt.HasText("Apply 3 to add?") {
 		t.Fatalf("workspace terminal header missing zh blocked OSC 7501 status: %v", tt.Texts())
 	}
 
 	// Clear status reverts cleanly back to Attached.
-	s.prefs.Language = "en"
 	if err := v.apply(terminal.Frame{
 		Sequence: 4, BaseSequence: 3, Active: 1,
 		Panes: []terminal.PaneFrame{{
@@ -107,6 +110,10 @@ func TestOSC7501PaneDeltaPreservationAndWorkspaceHeader(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	post(func() {
+		s.setLanguagePref("en")
+		v.bumpRev()
+	})
 	tt.Frame()
 	if !tt.HasText("Attached") || tt.HasText("Permission") {
 		t.Fatalf("workspace terminal header did not revert to Attached after clear: %v", tt.Texts())
@@ -154,10 +161,7 @@ func TestOSC7501CLISidebarAndHeaderDisplay(t *testing.T) {
 		},
 	}
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("system", false, c.Preferences())
-		s.sidebarCLIWorkspaceBody(c, p)
-	}, 280, 420)
+	tt, post := newTesterWithPost(s.sidebarCLIWorkspaceBody, 280, 420)
 	tt.Frame()
 	if !tt.HasText("Question · Choose deployment target") || !tt.HasText("Working 42% · Running tests") {
 		t.Fatalf("CLI sidebar tabs missing OSC 7501 headlines: %v", tt.Texts())
@@ -185,7 +189,10 @@ func TestOSC7501CLISidebarAndHeaderDisplay(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.workbench.cliPTYs = map[string]*cliPTYClientView{"vpty-1": {term: v}}
+	post(func() {
+		s.cliPTYView("vpty-1").term = v
+		s.bumpCLITerm()
+	})
 	tt.Frame()
 	if !tt.HasText("Done · Refactor complete") {
 		t.Fatalf("live PTY OSC 7501 status did not override tab snapshot: %v", tt.Texts())

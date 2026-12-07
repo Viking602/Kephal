@@ -6,29 +6,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
-	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"kephal/internal/domain"
 	"kephal/internal/ui/kubai"
 )
-
-type disclosureOpenState struct {
-	open bool
-	last bool
-}
-
-type repairedTextCache struct {
-	raw   string
-	fixed string
-}
-
-type diffCounterAnimState struct {
-	initialized bool
-	wasLive     bool
-	lastAdded   int
-	lastRemoved int
-}
 
 func clamp01(v float32) float32 {
 	if v < 0 {
@@ -40,112 +23,184 @@ func clamp01(v float32) float32 {
 	return v
 }
 
+// liveClockSignal returns a reactive time signal that ticks every interval while active
+// and cancels its timer on unmount. When active is false, zero timers are scheduled.
+func liveClockSignal(active bool, interval time.Duration) *ui.Signal[time.Time] {
+	c := ui.Current()
+	sig := ui.NewSignal(c.Now())
+	if !active || interval <= 0 {
+		return sig
+	}
+	var cancel func()
+	stop := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	}
+	var tick func()
+	tick = func() {
+		cancel = c.After(interval, func() {
+			cancel = nil
+			sig.Set(c.Now())
+			tick()
+		})
+	}
+	tick()
+	ui.OnCleanup(stop)
+	return sig
+}
+
+// liveClockSignalFunc returns a reactive time signal that ticks every interval while
+// active() is true, cancelling immediately whenever active() becomes false or the scope unmounts.
+func liveClockSignalFunc(active func() bool, interval time.Duration) *ui.Signal[time.Time] {
+	c := ui.Current()
+	sig := ui.NewSignal(c.Now())
+	if active == nil || interval <= 0 {
+		return sig
+	}
+	var cancel func()
+	stop := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	}
+	var tick func()
+	tick = func() {
+		if !ui.Untrack(active) {
+			stop()
+			return
+		}
+		cancel = c.After(interval, func() {
+			cancel = nil
+			if !ui.Untrack(active) {
+				return
+			}
+			sig.Set(c.Now())
+			tick()
+		})
+	}
+	ui.Watch(active, func(on, _ bool) {
+		if on {
+			if cancel == nil {
+				sig.Set(c.Now())
+				tick()
+			}
+		} else {
+			stop()
+		}
+	})
+	ui.OnCleanup(stop)
+	return sig
+}
+
 // animatedDiffStats renders crisp tabular +added / -removed line counts.
-// While an edit is actively streaming (or transitioning from live -> settled),
-// counts roll smoothly between updates with an upward spring hop and subtle
-// surface glow; already-settled historical entries render statically without bounce.
-func animatedDiffStats(c *ui.Context, p palette, key string, added, removed int, running bool) {
+// While an edit is actively streaming, counts roll smoothly in with a subtle upward hop
+// and surface glow; already-settled historical entries render statically at 0 FPS.
+func animatedDiffStats[P paletteValue](pal P, key string, added, removed int, running bool) {
 	if added <= 0 && removed <= 0 {
 		return
 	}
-	row := ui.Row(c.Key(key)).AlignItems(ui.Center).Gap(3).Shrink(0)
-	st := ui.Local(row, "diff-anim", func() diffCounterAnimState {
-		return diffCounterAnimState{}
-	})
-	if !st.initialized {
-		st.initialized = true
-		st.wasLive = running
-		if running {
-			row.Jump("add-val", 0)
-			row.Jump("del-val", 0)
-			if added > 0 {
-				row.Jump("add-hop", 1)
-			}
-			if removed > 0 {
-				row.Jump("del-hop", 1)
-			}
-		} else {
-			row.Jump("add-val", float32(added))
-			row.Jump("del-val", float32(removed))
-			row.Jump("add-hop", 0)
-			row.Jump("del-hop", 0)
+	var addVal, delVal, addHop, delHop *ui.Animated
+	if running {
+		if added > 0 {
+			addVal = ui.Keyframes([]ui.Keyframe{
+				{At: 0, Value: 0},
+				{At: 340 * time.Millisecond, Value: float32(added), Ease: ui.EaseOut},
+			})
+			addHop = ui.Keyframes([]ui.Keyframe{
+				{At: 0, Value: 1},
+				{At: 380 * time.Millisecond, Value: 0, Ease: ui.EaseOut},
+			})
 		}
-		st.lastAdded, st.lastRemoved = added, removed
-	} else {
-		if running {
-			st.wasLive = true
-		}
-		if st.wasLive || running {
-			if added != st.lastAdded {
-				row.Jump("add-hop", 1)
-				st.lastAdded = added
-			}
-			if removed != st.lastRemoved {
-				row.Jump("del-hop", 1)
-				st.lastRemoved = removed
-			}
-		} else {
-			row.Jump("add-val", float32(added))
-			row.Jump("del-val", float32(removed))
-			st.lastAdded, st.lastRemoved = added, removed
+		if removed > 0 {
+			delVal = ui.Keyframes([]ui.Keyframe{
+				{At: 0, Value: 0},
+				{At: 340 * time.Millisecond, Value: float32(removed), Ease: ui.EaseOut},
+			})
+			delHop = ui.Keyframes([]ui.Keyframe{
+				{At: 0, Value: 1},
+				{At: 380 * time.Millisecond, Value: 0, Ease: ui.EaseOut},
+			})
 		}
 	}
 
-	addF := row.AnimateTo("add-val", float32(added), motion.Smooth(340*time.Millisecond))
-	delF := row.AnimateTo("del-val", float32(removed), motion.Smooth(340*time.Millisecond))
-	addHop := row.AnimateTo("add-hop", 0, motion.Bouncy(380*time.Millisecond))
-	delHop := row.AnimateTo("del-hop", 0, motion.Bouncy(380*time.Millisecond))
-
-	dispAdded := max(0, int(math.Round(float64(addF))))
-	dispRemoved := max(0, int(math.Round(float64(delF))))
-
+	row := ui.Row().Key(key).Style(style.Align(style.Center), style.Gap(3), style.NoShrink(true))
 	row.Children(func() {
-		if added > 0 || dispAdded > 0 {
-			glow := clamp01(addHop)
-			bgAlpha := clamp01(0.18 * glow)
-			fg := p.DiffAdd
-			chip := ui.Box(c.Key(key+"/add")).Padding(0, 1).Radius(3.5).Shrink(0)
-			if bgAlpha > 0.01 {
-				chip.Background(p.SuccessSurface.Alpha(bgAlpha))
-			}
-			if addHop != 0 {
-				chip.Translate(0, -1.5*addHop)
+		if added > 0 {
+			chip := ui.Box().Key(key+"/add").Style(style.Padding(0, 1), style.Radius(3.5), style.NoShrink(true))
+			if addHop != nil {
+				chip.Style(
+					style.Background(func() style.Color {
+						a := clamp01(0.18 * clamp01(addHop.Get()))
+						if a <= 0.01 {
+							return style.Transparent
+						}
+						return readPalette(pal).SuccessSurface.Alpha(a)
+					}),
+					ui.LivePose(func() style.Transform {
+						h := addHop.Get()
+						if h == 0 {
+							return style.Transform{}
+						}
+						return style.Transform{Y: -1.5 * h}
+					}),
+				)
 			}
 			chip.Children(func() {
-				ui.Text(c, fmt.Sprintf("+%d", dispAdded)).Font(p.CodeFont).FontFeatures("tnum").
-					FontSize(12).FontWeight(460).TextColor(fg).SingleLine()
+				textStyle := style.Of(
+					style.Font(func() string { return readPalette(pal).CodeFont }),
+					style.FontFeatures("tnum"), style.FontSize(12), style.FontWeight(460),
+					style.TextColor(func() style.Color { return readPalette(pal).DiffAdd }),
+					style.SingleLine(true),
+				)
+				if addVal != nil {
+					ui.Text(func() string {
+						return fmt.Sprintf("+%d", max(0, int(math.Round(float64(addVal.Get())))))
+					}).Style(textStyle)
+				} else {
+					ui.Textf("+%d", added).Style(textStyle)
+				}
 			})
 		}
-		if removed > 0 || dispRemoved > 0 {
-			glow := clamp01(delHop)
-			bgAlpha := clamp01(0.18 * glow)
-			fg := p.DiffDel
-			chip := ui.Box(c.Key(key+"/del")).Padding(0, 1).Radius(3.5).Shrink(0)
-			if bgAlpha > 0.01 {
-				chip.Background(p.DangerSurface.Alpha(bgAlpha))
-			}
-			if delHop != 0 {
-				chip.Translate(0, -1.5*delHop)
+		if removed > 0 {
+			chip := ui.Box().Key(key+"/del").Style(style.Padding(0, 1), style.Radius(3.5), style.NoShrink(true))
+			if delHop != nil {
+				chip.Style(
+					style.Background(func() style.Color {
+						a := clamp01(0.18 * clamp01(delHop.Get()))
+						if a <= 0.01 {
+							return style.Transparent
+						}
+						return readPalette(pal).DangerSurface.Alpha(a)
+					}),
+					ui.LivePose(func() style.Transform {
+						h := delHop.Get()
+						if h == 0 {
+							return style.Transform{}
+						}
+						return style.Transform{Y: -1.5 * h}
+					}),
+				)
 			}
 			chip.Children(func() {
-				ui.Text(c, fmt.Sprintf("-%d", dispRemoved)).Font(p.CodeFont).FontFeatures("tnum").
-					FontSize(12).FontWeight(460).TextColor(fg).SingleLine()
+				textStyle := style.Of(
+					style.Font(func() string { return readPalette(pal).CodeFont }),
+					style.FontFeatures("tnum"), style.FontSize(12), style.FontWeight(460),
+					style.TextColor(func() style.Color { return readPalette(pal).DiffDel }),
+					style.SingleLine(true),
+				)
+				if delVal != nil {
+					ui.Text(func() string {
+						return fmt.Sprintf("-%d", max(0, int(math.Round(float64(delVal.Get())))))
+					}).Style(textStyle)
+				} else {
+					ui.Textf("-%d", removed).Style(textStyle)
+				}
 			})
 		}
 	})
-}
-
-func syncDisclosureState(el ui.Element, expanded map[string]bool, key string) *bool {
-	st := ui.Local(el, "open:"+key, func() disclosureOpenState {
-		cur := expanded[key]
-		return disclosureOpenState{open: cur, last: cur}
-	})
-	if st.open != st.last {
-		expanded[key] = st.open
-	}
-	cur := expanded[key]
-	st.open, st.last = cur, cur
-	return &st.open
 }
 
 type toolGroupSummary struct {
@@ -204,11 +259,12 @@ func toolCategoryOrbPhase(pt parsedTool) orbPhase {
 	}
 }
 
-func (s *desktop) toolGroup(c *ui.Context, p palette, v *sessionView, row *timelineRow) {
-	s.v1ExploreGroup(c, p, v, row)
+func (s *desktop) toolGroup(p palette, v *sessionView, row *timelineRow) {
+	s.v1ExploreGroup(p, v, row)
 }
 
-func (s *desktop) toolGroupEntry(c *ui.Context, p palette, v *sessionView, row *timelineRow, index int) {
+func (s *desktop) toolGroupEntry(p palette, v *sessionView, row *timelineRow, index int) {
+	c := ui.Current()
 	top, bottom := float32(0), float32(0)
 	if index == 0 {
 		top = 2
@@ -220,29 +276,28 @@ func (s *desktop) toolGroupEntry(c *ui.Context, p palette, v *sessionView, row *
 	e := row.tools[index]
 	pt := summary.tools[index]
 	dur := entryDuration(e, c.Now(), pt.IsRunning)
-	if pt.IsRunning {
-		c.After(250 * time.Millisecond)
-	}
-	ui.Box(c).FillWidth().Padding(top, 0, bottom, 13).Children(func() {
-		ui.Column(c).FillWidth().Padding(1, 0, bottom, 12).
-			BorderWidth(0, 0, 0, 1.5).BorderColor(p.BorderSubtle).Children(func() {
-			s.v1RenderStep(c, p, v, e, pt, 1, dur, 0, 0, true)
+	ui.Box().Style(style.Width(style.Fill), style.Padding(top, 0, bottom, 13)).Children(func() {
+		ui.Column().Style(
+			style.Width(style.Fill), style.Padding(1, 0, bottom, 12),
+			style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+			style.BorderWidth(0, 0, 0, 1.5),
+		).Children(func() {
+			s.v1RenderStep(p, v, e, pt, 1, dur, 0, 0, true)
 		})
 	})
 }
 
-func (s *desktop) toolItem(c *ui.Context, p palette, v *sessionView, e domain.Entry) {
+func (s *desktop) toolItem(p palette, v *sessionView, e domain.Entry) {
+	c := ui.Current()
 	pt := s.classifyToolEntry(e)
 	dur := entryDuration(e, c.Now(), pt.IsRunning)
-	if pt.IsRunning {
-		c.After(250 * time.Millisecond)
-	}
-	s.v1RenderStep(c, p, v, e, pt, 1, dur, 0, 0, false)
+	s.v1RenderStep(p, v, e, pt, 1, dur, 0, 0, false)
 }
 
-func (s *desktop) toolEntryRow(c *ui.Context, p palette, v *sessionView, e domain.Entry, pt parsedTool) {
+func (s *desktop) toolEntryRow(p palette, v *sessionView, e domain.Entry, pt parsedTool) {
+	c := ui.Current()
 	dur := entryDuration(e, c.Now(), pt.IsRunning)
-	s.v1RenderStep(c, p, v, e, pt, 1, dur, 0, 0, false)
+	s.v1RenderStep(p, v, e, pt, 1, dur, 0, 0, false)
 }
 
 func boolToF32(v bool) float32 {
@@ -306,36 +361,6 @@ func reasoningBodyWithoutHeadline(body, headline string) string {
 		return trimmed
 	}
 	return ""
-}
-
-func syncLiveReasoningDisclosure(el ui.Element, expanded map[string]bool, key string, defaultOpen bool) *bool {
-	type reasoningDisclosureState struct {
-		open        bool
-		last        bool
-		lastDefault bool
-		userSet     bool
-	}
-	st := ui.Local(el, "open:"+key, func() reasoningDisclosureState {
-		cur := defaultOpen
-		if explicit, ok := expanded[key]; ok {
-			cur = explicit
-		}
-		return reasoningDisclosureState{open: cur, last: cur, lastDefault: defaultOpen}
-	})
-	if st.open != st.last {
-		st.userSet = true
-		expanded[key] = st.open
-	}
-	if explicit, ok := expanded[key]; ok {
-		st.open = explicit
-		st.userSet = true
-	} else if st.userSet || defaultOpen != st.lastDefault {
-		st.userSet = false
-		st.open = defaultOpen
-	}
-	st.last = st.open
-	st.lastDefault = defaultOpen
-	return &st.open
 }
 
 // pickReasoningGroupHeadline chooses the most informative summary line across a
@@ -410,16 +435,17 @@ func isTailTimelineEntry(e domain.Entry, history []domain.Entry) bool {
 	return true
 }
 
-// liveReasoningAppearProgress returns (raw, eased, seenLive) over 280ms for a newly arriving
-// reasoning block during an active turn (covering both streaming blocks and burst-completed
-// thinking summaries via v.liveArrived). Pre-loaded history returns (1, 1, false) at 0 FPS.
-func (s *desktop) liveReasoningAppearProgress(c *ui.Context, v *sessionView, entries []domain.Entry, live, reduceMotion bool) (float32, float32, bool) {
+// liveReasoningAppearAnim returns an animated raw 0..1 progress value over 280ms for a newly
+// arriving reasoning block during an active turn (covering both streaming blocks and burst-
+// completed thinking summaries via v.liveArrived). Settled/historical blocks return (nil, seenLive).
+func (s *desktop) liveReasoningAppearAnim(v *sessionView, entries []domain.Entry, live bool) (*ui.Animated, bool) {
 	if len(entries) == 0 {
-		return 1, 1, false
+		return nil, false
 	}
+	c := ui.Current()
 	leadID := entries[0].ID
 	if leadID == "" {
-		return 1, 1, false
+		return nil, false
 	}
 	arrived := live
 	if !arrived && v != nil {
@@ -442,19 +468,26 @@ func (s *desktop) liveReasoningAppearProgress(c *ui.Context, v *sessionView, ent
 		s.msgAppear[key] = at
 	}
 	if at.IsZero() {
-		return 1, 1, false
+		return nil, false
 	}
-	if reduceMotion || s.bgResumeSnap || s.windowHidden {
-		return 1, 1, true
+	if s.reduceMotionPeek() || s.bgResumeSnap || s.windowHidden {
+		return nil, true
 	}
 	const dur = 280 * time.Millisecond
 	el := c.Now().Sub(at)
 	if el >= dur {
-		return 1, 1, true
+		return nil, true
 	}
-	raw := clamp01(float32(el) / float32(dur))
-	c.AnimationFrame()
-	return raw, ui.CubicBezier(0.22, 1.0, 0.36, 1.0)(raw), true
+	startRaw := clamp01(float32(el) / float32(dur))
+	rem := dur - el
+	if rem < time.Millisecond {
+		return nil, true
+	}
+	anim := ui.Keyframes([]ui.Keyframe{
+		{At: 0, Value: startRaw},
+		{At: rem, Value: 1, Ease: ui.Linear},
+	})
+	return anim, true
 }
 
 // reasoningBlock renders consecutive reasoning entries under one persistent
@@ -465,15 +498,17 @@ func (s *desktop) liveReasoningAppearProgress(c *ui.Context, v *sessionView, ent
 //     smoothly beneath each other with the same ink reveal.
 //   - settled: calm Brain + "思考了 N 秒" (or "思考了 N 秒 · M 段") morphing cleanly in place
 //     with zero layout shift (click header to fold/unfold on demand).
-func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *sessionView, entries []domain.Entry, isRunActive, defaultOpen bool) {
+func (s *desktop) reasoningBlock(_ palette, t domain.Thread, v *sessionView, entries []domain.Entry, isRunActive, defaultOpen bool) {
+	c := ui.Current()
 	if len(entries) == 0 {
 		return
 	}
+	rx := s.rxInit()
 	lead := entries[0]
 	tail := entries[len(entries)-1]
 	now := c.Now()
 
-	var totalDur time.Duration
+	var initialDur time.Duration
 	nonEmpty := make([]domain.Entry, 0, len(entries))
 	rawLive := false
 	anyRevealing := false
@@ -482,7 +517,7 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 		if itemLive {
 			rawLive = true
 		}
-		totalDur += entryDuration(item, now, itemLive)
+		initialDur += entryDuration(item, now, itemLive)
 		if strings.TrimSpace(item.Text) != "" {
 			nonEmpty = append(nonEmpty, item)
 		}
@@ -494,213 +529,365 @@ func (s *desktop) reasoningBlock(c *ui.Context, p palette, t domain.Thread, v *s
 	graceHold := !rawLive && isRunActive && isTail && v != nil &&
 		(anyRevealing || v.liveReasonGraceActive[lead.ID])
 	live := rawLive || graceHold
-	if len(nonEmpty) == 0 && !live && totalDur < 2500*time.Millisecond {
+	if len(nonEmpty) == 0 && !live && initialDur < 2500*time.Millisecond {
 		// SPEC §5.3: Hide empty settled reasoning blocks shorter than 2.5s.
 		return
 	}
-	if rawLive {
-		c.After(250 * time.Millisecond)
+
+	nowSig := liveClockSignal(rawLive, 250*time.Millisecond)
+	totalDurFn := func() time.Duration {
+		if !rawLive {
+			return initialDur
+		}
+		cur := nowSig.Get()
+		var d time.Duration
+		for _, item := range entries {
+			itemLive := isReasoningEntryLive(item, v.history, isRunActive)
+			d += entryDuration(item, cur, itemLive)
+		}
+		return d
 	}
 
 	key := lead.ID + "/reasoning"
-	zh := s.isZH()
 	headline := pickReasoningGroupHeadline(entries)
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
 	hasBody := len(nonEmpty) > 0
-	icTr := traceIconCrossfadeTransition(p, reduceMotion)
+	appearRaw, seenLive := s.liveReasoningAppearAnim(v, entries, live)
+	appearEase := ui.CubicBezier(0.22, 1.0, 0.36, 1.0)
 
-	appearRaw, appearK, seenLive := s.liveReasoningAppearProgress(c, v, entries, live, reduceMotion)
-	root := ui.Column(c.Key(key + "/root")).FillWidth()
-	openPtr := syncLiveReasoningDisclosure(root, v.expanded, key, defaultOpen)
-	open := *openPtr
-	foldDur := 200 * time.Millisecond
-	foldEase := ui.EaseInOut
-	if open {
-		foldDur = 240 * time.Millisecond
-		foldEase = ui.EaseOut
+	initOpen := defaultOpen
+	if v != nil {
+		if explicit, ok := v.expanded[key]; ok {
+			initOpen = explicit
+		}
 	}
-	prog := root.AnimateWith("fold", boolToF32(open), foldDur, foldEase)
-	if v != nil && prog > 0.001 && prog < 0.999 {
-		v.list.HoldPlace()
+	openSig := ui.NewSignal(initOpen)
+	if v != nil {
+		ui.Watch(func() bool { return v.isExpanded(key) }, func(_, _ bool) {
+			if explicit, ok := v.expanded[key]; ok && openSig.Peek() != explicit {
+				openSig.Set(explicit)
+			}
+		})
 	}
-	bodyAppearK := float32(1)
-	if appearK < 0.999 {
-		bodyRaw := clamp01((appearRaw - 0.10) / 0.90)
-		bodyAppearK = ui.CubicBezier(0.22, 1.0, 0.36, 1.0)(bodyRaw)
-	}
-	effProg := prog * bodyAppearK
+	prog := s.animatedDisclosureProgress(openSig.Get, s.reduceMotion)
+	hovered := ui.NewSignal(false)
 
+	root := ui.Column().Key(key + "/root").Style(style.Width(style.Fill))
 	root.Children(func() {
-		hdrClip := ui.Box(c.Key(key + "/hdr-clip")).FillWidth()
-		if appearK < 0.999 {
-			hdrClip.ClipY().Height(24 * appearK).Opacity(ui.EaseOut(clamp01(appearRaw * 1.5)))
+		hdrClip := ui.Box().Key(key + "/hdr-clip").Style(style.Width(style.Fill))
+		if appearRaw != nil {
+			hdrClip.Style(
+				style.Dynamic(func() style.Attr {
+					k := appearEase(appearRaw.Get())
+					if k >= 0.999 {
+						return style.Attr{}
+					}
+					return style.Of(style.Overflow(style.ClipY), style.Height(24*k))
+				}),
+				ui.LiveOpacity(func() float32 {
+					raw := appearRaw.Get()
+					if raw >= 0.999 {
+						return 1
+					}
+					return ui.EaseOut(clamp01(raw * 1.5))
+				}),
+			)
 		}
 		hdrClip.Children(func() {
-			hdrRow := ui.Row(c.Key(key + "/hdr-row")).FillWidth().AlignItems(ui.Center).Gap(6).Shrink(0)
-			if appearK < 0.999 {
-				hdrRow.Translate(0, -24*(1-appearK))
+			hdrRow := ui.Row().Key(key+"/hdr-row").Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6), style.NoShrink(true))
+			if appearRaw != nil {
+				hdrRow.Style(ui.LivePose(func() style.Transform {
+					k := appearEase(appearRaw.Get())
+					if k >= 0.999 {
+						return style.Transform{}
+					}
+					return style.Transform{Y: -24 * (1 - k)}
+				}))
 			}
 			hdrRow.Children(func() {
-				tr := ui.ButtonBase(c.Key(key+"/toggle")).Expanded(open).Grow(1).MinWidth(0).
-					Height(24).Padding(0, 6, 0, 2).Gap(6).Radius(6).
-					AlignItems(ui.Center).Justify(ui.Start).Transition(p.Transition)
+				tr := ui.ButtonBase().Key(key+"/toggle").Expanded(openSig.Get).Style(
+					style.Grow(1), style.MinWidth(0), style.Height(24),
+					style.Padding(0, 6, 0, 2), style.Gap(6), style.Radius(6),
+					style.Align(style.Center), style.Justify(style.Start),
+					s.palStyle(func(p palette) style.Attr {
+						if hasBody {
+							return style.Of(
+								style.Cursor(style.CursorPointer),
+								style.Hover(style.Background(p.SurfaceHover.Alpha(0.55))),
+								p.TransitionAttr,
+							)
+						}
+						return p.TransitionAttr
+					}),
+				)
 				if hasBody {
-					tr.Cursor(ui.CursorPointer).OnClick(func() {
-						*openPtr = !*openPtr
+					tr.OnHover(func(in bool) { hovered.Set(in) }).OnClick(func() {
+						next := !openSig.Peek()
+						openSig.Set(next)
 						if v != nil {
-							v.list.HoldPlace()
+							v.setExpanded(key, next)
 						}
 					})
-					if tr.Hovered() {
-						tr.Background(p.SurfaceHover.Alpha(0.55))
-					}
 				} else {
 					tr.Disabled(true)
 				}
 
 				tr.Children(func() {
-					ui.Box(c.Key(key+"/ic-slot")).Size(20, 20).Center().Shrink(0).Children(func() {
+					ui.Box().Key(key+"/ic-slot").Style(
+						style.Width(20), style.Height(20),
+						style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+					).Children(func() {
+						icStyle := s.palStyle(func(p palette) style.Attr {
+							return traceIconCrossfadeTransition(p, s.reduceMotion())
+						})
 						if live {
-							ui.Box(c.Key(key+"/live-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
-								v1LiveStepIcon(c, key+"/live-ic", kubai.Brain(), 13.5, p.RunAccent, reduceMotion)
+							ui.Box().Key(key+"/live-wrap").Style(
+								style.Width(20), style.Height(20),
+								style.Align(style.Center), style.Justify(style.Center),
+								icStyle,
+							).Children(func() {
+								v1LiveStepIcon(key+"/live-ic", kubai.Brain(), 13.5, s.palColor(func(p palette) style.Color { return p.RunAccent }), s.reduceMotion)
 							})
 						} else {
-							ui.Box(c.Key(key+"/ok-wrap")).Size(20, 20).Center().Transition(icTr).Children(func() {
-								ui.Icon(c, kubai.Brain()).Size(13, 13).FontSize(13).TextColor(reasoningNarrationIcon(p)).Shrink(0)
+							ui.Box().Key(key+"/ok-wrap").Style(
+								style.Width(20), style.Height(20),
+								style.Align(style.Center), style.Justify(style.Center),
+								icStyle,
+							).Children(func() {
+								ui.Icon(kubai.Brain()).Style(
+									style.Width(13), style.Height(13), style.FontSize(13),
+									style.TextColor(s.palColor(func(p palette) style.Color { return reasoningNarrationIcon(p) })),
+									style.NoShrink(true),
+								)
 							})
 						}
 					})
 
-					ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-						var label string
-						if live {
-							if zh {
-								label = "思考中"
-							} else {
-								label = s.tr("Thinking…")
-							}
-						} else if len(entries) > 1 {
-							if totalDur >= time.Second {
+					ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Gap(6), style.Align(style.Center)).Children(func() {
+						hdrLabel := func() string {
+							_ = rx.language.Get()
+							zh := s.isZH()
+							if live {
 								if zh {
-									label = fmt.Sprintf("思考了 %s · %d 段", formatWorkDuration(totalDur, true, false), len(entries))
-								} else {
-									label = fmt.Sprintf("Thought for %s · %d notes", formatWorkDuration(totalDur, false, false), len(entries))
+									return "思考中"
 								}
-							} else if zh {
-								label = fmt.Sprintf("已思考 · %d 段", len(entries))
-							} else {
-								label = fmt.Sprintf("Thought · %d notes", len(entries))
+								return s.tr("Thinking…")
 							}
-						} else if totalDur >= time.Second {
+							d := totalDurFn()
+							if len(entries) > 1 {
+								if d >= time.Second {
+									if zh {
+										return fmt.Sprintf("思考了 %s · %d 段", formatWorkDuration(d, true, false), len(entries))
+									}
+									return fmt.Sprintf("Thought for %s · %d notes", formatWorkDuration(d, false, false), len(entries))
+								}
+								if zh {
+									return fmt.Sprintf("已思考 · %d 段", len(entries))
+								}
+								return fmt.Sprintf("Thought · %d notes", len(entries))
+							}
+							if d >= time.Second {
+								if zh {
+									return "思考了 " + formatWorkDuration(d, true, false)
+								}
+								return "Thought for " + formatWorkDuration(d, false, false)
+							}
 							if zh {
-								label = "思考了 " + formatWorkDuration(totalDur, true, false)
-							} else {
-								label = "Thought for " + formatWorkDuration(totalDur, false, false)
+								return "已思考"
 							}
-						} else if zh {
-							label = "已思考"
-						} else {
-							label = "Thought"
+							return "Thought"
 						}
-						fg := p.TextSubtle
-						if live {
-							fg = p.TextMuted
-						}
-						hdrEl := liveText(c, key+"/hdr-lbl", label, live, reduceMotion).
-							FontSize(12).FontWeight(540).FontFeatures("tnum").TextColor(fg).SingleLine().Shrink(0)
-						if !reduceMotion {
+						hdrEl := liveText(key+"/hdr-lbl", hdrLabel, live, s.reduceMotion).Style(
+							style.FontSize(12), style.FontWeight(540), style.FontFeatures("tnum"),
+							style.TextColor(s.palColor(func(p palette) style.Color {
+								if live {
+									return p.TextMuted
+								}
+								return p.TextSubtle
+							})),
+							style.SingleLine(true), style.NoShrink(true),
+						)
+						if !s.reduceMotionPeek() {
 							hdrEl.ContentTransition(traceTextMorph(false, false))
 						}
 
-						if live && totalDur >= 2*time.Second {
-							ui.Text(c.Key(key+"/live-dur"), formatWorkDuration(totalDur, zh, true)).
-								FontSize(11.5).FontWeight(480).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0).
-								Transition(traceStopBtnTransition(p, reduceMotion))
+						if live {
+							ui.Show(func() bool { return totalDurFn() >= 2*time.Second }, func() {
+								ui.Text(func() string {
+									_ = rx.language.Get()
+									return formatWorkDuration(totalDurFn(), s.isZH(), true)
+								}).Key(key+"/live-dur").Style(
+									style.FontSize(11.5), style.FontWeight(480), style.FontFeatures("tnum"),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+									style.SingleLine(true), style.NoShrink(true),
+									s.palStyle(func(p palette) style.Attr {
+										return traceStopBtnTransition(p, s.reduceMotion())
+									}),
+								)
+							})
 						}
 
-						if (!open || prog < 0.85) && headline != "" {
-							prevOp := clamp01((1 - prog) * 1.45)
-							if prevOp > 0.01 {
-								ui.Row(c.Key(key + "/prev-wrap")).Gap(6).AlignItems(ui.Center).MinWidth(0).Shrink(1).Opacity(prevOp).Children(func() {
-									ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle.Alpha(0.75)).SingleLine().Shrink(0)
-									ui.Text(c.Key(key+"/headline"), headline).FontSize(12).TextColor(p.TextSubtle).
-										SingleLine().Ellipsis("…").MinWidth(0)
+						if headline != "" {
+							ui.Show(func() bool { return !openSig.Get() || prog.Get() < 0.85 }, func() {
+								ui.Row().Key(key+"/prev-wrap").Style(
+									style.Gap(6), style.Align(style.Center), style.MinWidth(0), style.Shrink(1),
+									ui.LiveOpacity(func() float32 {
+										return clamp01((1 - prog.Get()) * 1.45)
+									}),
+								).Children(func() {
+									ui.Text("·").Style(
+										style.FontSize(11.5),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle.Alpha(0.75) })),
+										style.SingleLine(true), style.NoShrink(true),
+									)
+									ui.Text(headline).Key(key+"/headline").Style(
+										style.FontSize(12),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+										style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0),
+									)
 								})
-							}
+							})
 						}
 					})
 
-					if hasBody && (tr.Hovered() || !open || prog < 0.999) {
-						ui.Icon(c, kubai.ChevronRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.TextSubtle).Shrink(0).Rotate(90 * prog)
+					if hasBody {
+						ui.Show(func() bool {
+							return hovered.Get() || !openSig.Get() || prog.Get() < 0.999
+						}, func() {
+							ui.Icon(kubai.ChevronRight()).Style(
+								style.Width(11.5), style.Height(11.5), style.FontSize(11.5),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+								style.NoShrink(true),
+								ui.LivePose(func() style.Transform {
+									return style.Transform{Rotate: 90 * prog.Get()}
+								}),
+							)
+						})
 					}
 				})
 
 				if live && isRunActive && lead.RunID != "" {
-					s.v1InterruptButton(c, p, lead.RunID, zh)
+					s.v1InterruptButton(s.palPeek(), lead.RunID, s.isZH())
 				}
 			})
 		})
 
-		if hasBody && (open || prog > 0.001) {
-			clip := ui.Column(c.Key(key + "/body-clip")).FillWidth().Shrink(0)
-			var inner ui.Element
-			clip.Children(func() {
-				inner = ui.Column(c.Key(key+"/body-inner")).FillWidth().Shrink(0).Padding(0, 0, 0, 11.25)
-				if effProg < 0.999 {
-					opScale := float32(1.45)
-					if !open {
-						opScale = 1.35
-					}
-					inner.Opacity(clamp01(effProg*opScale)).Translate(0, -(1-effProg)*7)
-				}
-				inner.Children(func() {
-					bodyCol := ui.Column(c.Key(key+"/body")).FillWidth().Gap(6).
-						Padding(2, 4, 6, 17.5)
-					bodyCol.Children(func() {
-						for idx, item := range nonEmpty {
-							itemRawLive := isReasoningEntryLive(item, v.history, isRunActive)
-							itemArrived := v != nil && v.liveArrived[item.ID]
-							itemLiveAnim := itemRawLive || itemArrived
-							seg := ui.Box(c.Key(item.ID + "/seg")).FillWidth()
-							if !reduceMotion && idx > 0 && (itemLiveAnim || live || seenLive) {
-								seg.Transition(traceCollapseTransition(p, false))
-							}
-							seg.Children(func() {
-								mdEl := s.chatMarkdownNarration(c, t, item.ID+"/think-md", normalizeReasoningMarkdown(item.Text), lmarkdown.MarkdownProps{
-									Variant:     lmarkdown.Chat,
-									FontSize:    max(12, p.ChatFontSize-1.5),
-									LineHeight:  1.58,
-									Animated:    itemLiveAnim && !reduceMotion,
-									Smoothing:   lmarkdown.Silky,
-									Granularity: lmarkdown.ByWord,
-								})
-								if itemArrived {
-									delete(v.liveArrived, item.ID)
-								}
-								if isRunActive && open && v != nil {
-									revealed := !itemRawLive && chatMarkdownRevealed(mdEl)
-									if v.entryRevealing == nil {
-										v.entryRevealing = make(map[string]bool, 16)
-									}
-									if revealed {
-										delete(v.entryRevealing, item.ID)
-									} else if itemLiveAnim || v.entryRevealing[item.ID] {
-										v.entryRevealing[item.ID] = true
-									}
-								} else if v != nil {
-									delete(v.entryRevealing, item.ID)
-								}
-							})
+		if hasBody {
+			renderBody := func() {
+				bodyCol := ui.Column().Key(key+"/body").Style(style.Width(style.Fill), style.Gap(6), style.Padding(2, 4, 6, 17.5))
+				bodyCol.Children(func() {
+					pNow := s.palPeek()
+					rmNow := s.reduceMotionPeek()
+					for idx, item := range nonEmpty {
+						itemRawLive := isReasoningEntryLive(item, v.history, isRunActive)
+						itemArrived := v != nil && v.liveArrived[item.ID]
+						itemLiveAnim := itemRawLive || itemArrived
+						seg := ui.Box().Key(item.ID + "/seg").Style(style.Width(style.Fill))
+						if idx > 0 && (itemLiveAnim || live || seenLive) {
+							seg.Style(s.palStyle(func(p palette) style.Attr {
+								return traceCollapseTransition(p, s.reduceMotion())
+							}))
 						}
+						seg.Children(func() {
+							mdEl := s.chatMarkdownNarration(t, item.ID+"/think-md", normalizeReasoningMarkdown(item.Text), lmarkdown.MarkdownProps{
+								Variant:     lmarkdown.Chat,
+								FontSize:    max(12, pNow.ChatFontSize-1.5),
+								LineHeight:  1.58,
+								Animated:    itemLiveAnim && !rmNow,
+								Smoothing:   lmarkdown.Silky,
+								Granularity: lmarkdown.ByWord,
+							})
+							if itemArrived {
+								delete(v.liveArrived, item.ID)
+							}
+							if isRunActive && openSig.Peek() && v != nil {
+								revealed := !itemRawLive && chatMarkdownRevealed(mdEl)
+								if v.entryRevealing == nil {
+									v.entryRevealing = make(map[string]bool, 16)
+								}
+								if revealed {
+									delete(v.entryRevealing, item.ID)
+								} else if itemLiveAnim || v.entryRevealing[item.ID] {
+									v.entryRevealing[item.ID] = true
+								}
+							} else if v != nil {
+								delete(v.entryRevealing, item.ID)
+							}
+						})
+					}
+				})
+			}
+
+			if appearRaw == nil {
+				s.animatedDisclosureBody(key+"/body", openSig.Get, prog, func() {
+					ui.Column().Style(style.Width(style.Fill), style.NoShrink(true), style.Padding(0, 0, 0, 11.25)).Children(renderBody)
+				})
+			} else {
+				effProg := func() float32 {
+					raw := appearRaw.Get()
+					bodyK := float32(1)
+					if raw < 0.999 {
+						bodyK = appearEase(clamp01((raw - 0.10) / 0.90))
+					}
+					return prog.Get() * bodyK
+				}
+				measuredH := ui.NewSignal[float32](0)
+				ui.Show(func() bool {
+					return openSig.Get() || prog.Get() > 0.001
+				}, func() {
+					clip := ui.Column().Key(key+"/body-clip").Style(
+						style.Width(style.Fill), style.NoShrink(true),
+						style.Dynamic(func() style.Attr {
+							ep := effProg()
+							if ep >= 0.999 {
+								return style.Attr{}
+							}
+							h := measuredH.Get()
+							if h <= 0 {
+								return style.Of(style.Overflow(style.ClipY), style.Height(0))
+							}
+							return style.Of(style.Overflow(style.ClipY), style.Height(ep*h))
+						}),
+					)
+					clip.Children(func() {
+						inner := ui.Column().Key(key+"/body-inner").Style(
+							style.Width(style.Fill), style.NoShrink(true), style.Padding(0, 0, 0, 11.25),
+							ui.LiveOpacity(func() float32 {
+								ep := effProg()
+								if ep >= 0.999 {
+									return 1
+								}
+								opScale := float32(1.45)
+								if !openSig.Get() {
+									opScale = 1.35
+								}
+								return clamp01(ep * opScale)
+							}),
+							ui.LivePose(func() style.Transform {
+								ep := effProg()
+								if ep >= 0.999 {
+									return style.Transform{}
+								}
+								return style.Transform{Y: -(1 - ep) * 7}
+							}),
+						)
+						innerSize := inner.Size()
+						ui.Watch(innerSize.Get, func(sz, _ ui.Size) {
+							if sz.Height > 0 {
+								measuredH.Set(sz.Height)
+							}
+						})
+						inner.Children(renderBody)
 					})
 				})
-			})
-			measuredH := ui.Local(root, "body-h:"+key, func() *float32 { h := float32(0); return &h })
-			if bh := inner.Bounds().H; bh > 0 {
-				**measuredH = bh
 			}
-			if effProg < 0.999 {
-				clip.ClipY().Height(effProg * **measuredH)
+			if v != nil {
+				ui.Watch(openSig.Get, func(isOpen, _ bool) {
+					if !isOpen {
+						for _, item := range entries {
+							delete(v.entryRevealing, item.ID)
+						}
+					}
+				})
 			}
 		} else if v != nil {
 			for _, item := range entries {

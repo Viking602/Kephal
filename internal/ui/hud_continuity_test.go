@@ -7,6 +7,7 @@ import (
 	"kephal/internal/domain"
 	agent "kephal/internal/runtime"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -50,6 +51,12 @@ func newHUDContinuityTestDesktop(t *testing.T, dark bool) (*desktop, domain.Thre
 	return s, th
 }
 
+func setHUDTestUsage(v *sessionView, usage domain.UsageMetrics) {
+	v.history = []domain.Entry{{Seq: 1, ID: "hud-usage", RunID: "hud-turn", Kind: "usage", Text: domain.MarshalUsage(usage)}}
+	v.historyRevision++
+	v.syncTimelineSignals("")
+}
+
 func TestHUDContinuityContextAndTelemetryPopovers(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -60,37 +67,32 @@ func TestHUDContinuityContextAndTelemetryPopovers(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, th := newHUDContinuityTestDesktop(t, tc.dark)
-			stats := liveSessionStats{
-				HasData:          true,
-				Turns:            4,
-				Steps:            18,
-				Records:          26,
-				ToolCalls:        9,
+			v := s.session(th.ID)
+			usage := domain.UsageMetrics{
 				InputTokens:      32000,
 				OutputTokens:     14000,
 				CacheReadTokens:  84000,
 				CacheWriteTokens: 6000,
 				TotalTokens:      136000,
 				CacheKnown:       true,
-				OverallSpeed:     48.5,
-				TurnDuration:     12 * time.Second,
-				TotalDuration:    45 * time.Second,
+				TokensPerSec:     48.5,
+				DurationMs:       12000,
 				ContextWindow:    200000,
 				ContextTokens:    84000,
-				ContextPercent:   42.0,
 			}
+			setHUDTestUsage(v, usage)
 
 			ctxSnap, _ := observeHUDContinuity(t, "composer-ctx-pop-"+th.ID)
 			statsSnap, _ := observeHUDContinuity(t, "composer-stats-pop-"+th.ID)
 
-			tt := ui.NewTester(func(c *ui.Context) {
-				p := resolvePalette("nebula-glass", tc.dark, c.Preferences())
-				ui.Column(c).Fill().Padding(24).Justify(ui.SpaceBetween).Background(p.Canvas).Children(func() {
-					ui.Row(c).FillWidth().Justify(ui.End).Gap(10).Children(func() {
-						s.sessionTelemetryPill(c, p, th, stats, domain.Run{}, false, true)
+			tt, c := newTesterWithContext(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(24), style.Justify(style.SpaceBetween),
+					style.Background(s.palColor(func(p palette) style.Color { return p.Canvas }))).Children(func() {
+					ui.Row().Style(style.Width(style.Fill), style.Justify(style.End), style.Gap(10)).Children(func() {
+						s.sessionTelemetryPill(true)
 					})
-					ui.Row(c).FillWidth().Justify(ui.End).Gap(10).Children(func() {
-						s.composerContextPill(c, p, th, stats)
+					ui.Row().Style(style.Width(style.Fill), style.Justify(style.End), style.Gap(10)).Children(func() {
+						s.composerContextPill(th)
 					})
 				})
 			}, 760, 560)
@@ -98,7 +100,7 @@ func TestHUDContinuityContextAndTelemetryPopovers(t *testing.T) {
 
 			tt.Frame()
 			settleTesterFrames(tt, 600*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("expected resting HUD pills to settle at 0 FPS")
 			}
 
@@ -119,15 +121,15 @@ func TestHUDContinuityContextAndTelemetryPopovers(t *testing.T) {
 			}
 			// Live context percent update animates smoothly then settles at 0 FPS.
 			settleTesterFrames(tt, 600*time.Millisecond)
-			stats.ContextTokens = 172000
-			stats.ContextPercent = 86.0
+			usage.ContextTokens = 172000
+			c.Post(func() { setHUDTestUsage(v, usage) })
 			tt.Frame()
 			tt.Advance(64 * time.Millisecond)
 			if !ctxSnap.InFlight {
 				t.Fatalf("expected live context bar interpolation in flight at 64ms")
 			}
 			settleTesterFrames(tt, 600*time.Millisecond)
-			if ctxSnap.InFlight || tt.FramePending() {
+			if ctxSnap.InFlight || tt.FrameRequested() {
 				t.Fatalf("expected context popover settled at 0 FPS")
 			}
 			// Escape closes popover and restores keyboard focus to trigger capsule.
@@ -154,7 +156,7 @@ func TestHUDContinuityContextAndTelemetryPopovers(t *testing.T) {
 				t.Fatalf("expected Turn telemetry chevron/stagger active at 64ms")
 			}
 			settleTesterFrames(tt, 600*time.Millisecond)
-			if statsSnap.InFlight || tt.FramePending() {
+			if statsSnap.InFlight || tt.FrameRequested() {
 				t.Fatalf("expected Turn telemetry popover settled at 0 FPS")
 			}
 			// Rapid close settles cleanly.
@@ -163,7 +165,7 @@ func TestHUDContinuityContextAndTelemetryPopovers(t *testing.T) {
 			}
 			tt.Frame()
 			settleTesterFrames(tt, 500*time.Millisecond)
-			if s.statsPopOpen || tt.FramePending() {
+			if s.statsPopOpen || tt.FrameRequested() {
 				t.Fatalf("expected Turn telemetry closed & settled at 0 FPS")
 			}
 		})
@@ -193,13 +195,13 @@ func TestHUDContinuityHeaderQuotaPillAndMultiGroupCard(t *testing.T) {
 	dotsSnap, _ := observeHUDContinuity(t, "quota-group-dots-codex")
 	dialSnap, _ := observeHUDContinuity(t, "neb-dial-codex-0")
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("nebula-glass", false, c.Preferences())
-		ui.Column(c).Fill().Padding(20).Gap(16).Background(p.Canvas).Children(func() {
-			ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
-				s.headerQuotaPill(c, p)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(20), style.Gap(16),
+			style.Background(s.palColor(func(p palette) style.Color { return p.Canvas }))).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Justify(style.End)).Children(func() {
+				s.headerQuotaPill()
 			})
-			s.settingsQuotaDashboard(c, p, false)
+			s.settingsQuotaDashboard(nil)
 		})
 	}, 920, 680)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -207,7 +209,7 @@ func TestHUDContinuityHeaderQuotaPillAndMultiGroupCard(t *testing.T) {
 	// Initial render & settle entrance sweep.
 	tt.Frame()
 	settleTesterFrames(tt, 1200*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatalf("expected quota dashboard to settle at 0 FPS after mount sweep")
 	}
 	if len(dotsSnap.Values) != 2 || dotsSnap.Values[0] < 11.5 || dotsSnap.Values[1] > 4.5 {
@@ -255,8 +257,8 @@ func TestHUDContinuityHeaderQuotaPillAndMultiGroupCard(t *testing.T) {
 	}
 	tt.Frame()
 	settleTesterFrames(tt, 900*time.Millisecond)
-	if dotsSnap.InFlight || dialSnap.InFlight || tt.FramePending() {
-		t.Fatalf("expected multi-group card settled at 0 FPS after rapid toggle, dots=%+v dial=%+v pending=%v", *dotsSnap, *dialSnap, tt.FramePending())
+	if dotsSnap.InFlight || dialSnap.InFlight || tt.FrameRequested() {
+		t.Fatalf("expected multi-group card settled at 0 FPS after rapid toggle, dots=%+v dial=%+v pending=%v", *dotsSnap, *dialSnap, tt.FrameRequested())
 	}
 	if dialSnap.Value < 84 || dotsSnap.Values[0] < 11.5 {
 		t.Fatalf("expected Group 0 fully restored (dial=%.1f dots=%v)", dialSnap.Value, dotsSnap.Values)
@@ -272,19 +274,19 @@ func TestHUDContinuityAgentStackedBarMetricSwitch(t *testing.T) {
 		Threads:     10,
 		TotalTokens: 1000000,
 		ByRuntime: []domain.RuntimeUsageStat{
-			{Runtime: "codex", Threads: 8, Turns: 30, TotalTokens: 200000},  // 20% tokens -> 80% threads
-			{Runtime: "claude", Threads: 1, Turns: 5, TotalTokens: 700000},  // 70% tokens -> 10% threads
-			{Runtime: "agy", Threads: 1, Turns: 5, TotalTokens: 100000},     // 10% tokens -> 10% threads
+			{Runtime: "codex", Threads: 8, Turns: 30, TotalTokens: 200000}, // 20% tokens -> 80% threads
+			{Runtime: "claude", Threads: 1, Turns: 5, TotalTokens: 700000}, // 70% tokens -> 10% threads
+			{Runtime: "agy", Threads: 1, Turns: 5, TotalTokens: 100000},    // 10% tokens -> 10% threads
 		},
 	}
 
 	barSnap, _ := observeHUDContinuity(t, "usage-agent-stacked-bar")
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("nebula-glass", true, c.Preferences())
-		ui.Scroll(c).Fill().Background(p.Canvas).Children(func() {
-			ui.Column(c).FillWidth().Padding(20).Children(func() {
-				s.settingsUsageTelemetryDeck(c, p, false)
+	tt, c := newTesterWithContext(func() {
+		ui.ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill),
+			style.Background(s.palColor(func(p palette) style.Color { return p.Canvas }))).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(20)).Children(func() {
+				s.settingsUsageTelemetryDeck(nil)
 			})
 		})
 	}, 920, 960)
@@ -297,7 +299,10 @@ func TestHUDContinuityAgentStackedBarMetricSwitch(t *testing.T) {
 	}
 
 	// Toggle Tokens (0) -> Conversation/Threads (1): stacked bar smoothly interpolates 20->80 and 70->10!
-	s.usageAgentMetric = 1
+	c.Post(func() {
+		s.usageAgentMetric = 1
+		s.bumpUsage()
+	})
 	tt.Frame()
 	tt.Advance(64 * time.Millisecond)
 	if !barSnap.InFlight {
@@ -309,20 +314,23 @@ func TestHUDContinuityAgentStackedBarMetricSwitch(t *testing.T) {
 
 	// Settle cleanly to [80, 10, 10] at 0 FPS.
 	settleTesterFrames(tt, 600*time.Millisecond)
-	if barSnap.InFlight || tt.FramePending() {
-		t.Fatalf("expected stacked bar settled at 0 FPS, snap=%+v pending=%v", *barSnap, tt.FramePending())
+	if barSnap.InFlight || tt.FrameRequested() {
+		t.Fatalf("expected stacked bar settled at 0 FPS, snap=%+v pending=%v", *barSnap, tt.FrameRequested())
 	}
 	if barSnap.Values[0] < 79 || barSnap.Values[0] > 81 || barSnap.Values[1] < 9 || barSnap.Values[1] > 11 {
 		t.Fatalf("expected final Threads split [80, 10, 10], got %v", barSnap.Values)
 	}
 
 	// Zero/empty runtime stats stay safe and settled.
-	s.usageStats.ByRuntime = nil
-	s.usageStats.Threads = 0
-	s.usageStats.TotalTokens = 0
+	c.Post(func() {
+		s.usageStats.ByRuntime = nil
+		s.usageStats.Threads = 0
+		s.usageStats.TotalTokens = 0
+		s.bumpUsage()
+	})
 	tt.Frame()
 	settleTesterFrames(tt, 400*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatalf("expected empty usage deck settled at 0 FPS")
 	}
 }
@@ -363,12 +371,10 @@ func TestHUDContinuityReduceMotionOSAndAppPref(t *testing.T) {
 					{Runtime: "claude", Threads: 1, TotalTokens: 900},
 				},
 			}
-			stats := liveSessionStats{
-				HasData:        true,
-				ContextWindow:  200000,
-				ContextTokens:  100000,
-				ContextPercent: 50,
-			}
+			setHUDTestUsage(s.session(th.ID), domain.UsageMetrics{
+				ContextWindow: 200000,
+				ContextTokens: 100000,
+			})
 			s.contextPopOpen = true
 
 			ctxSnap, _ := observeHUDContinuity(t, "composer-ctx-pop-"+th.ID)
@@ -376,17 +382,16 @@ func TestHUDContinuityReduceMotionOSAndAppPref(t *testing.T) {
 			dialSnap, _ := observeHUDContinuity(t, "neb-dial-codex-0")
 			barSnap, _ := observeHUDContinuity(t, "usage-agent-stacked-bar")
 
-			tt := ui.NewTester(func(c *ui.Context) {
-				p := resolvePalette("nebula-glass", false, c.Preferences())
-				ui.Scroll(c).Fill().Background(p.Canvas).Children(func() {
-					ui.Column(c).FillWidth().Padding(20).Gap(12).Children(func() {
-						s.composerContextPill(c, p, th, stats)
-						s.settingsQuotaDashboard(c, p, false)
-						s.settingsUsageTelemetryDeck(c, p, false)
+			tt, c := newTesterWithContext(func() {
+				ui.ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill),
+					style.Background(s.palColor(func(p palette) style.Color { return p.Canvas }))).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Padding(20), style.Gap(12)).Children(func() {
+						s.composerContextPill(th)
+						s.settingsQuotaDashboard(nil)
+						s.settingsUsageTelemetryDeck(nil)
 					})
 				})
-			}, 920, 960)
-			tt.SetPreferences(ui.Preferences{ReduceMotion: tc.osRM, TextScale: 1})
+			}, 920, 960, ui.TesterOptions{ReduceMotion: tc.osRM, Preferences: ui.Preferences{TextScale: 1}})
 
 			tt.Frame()
 			if !ctxSnap.ReduceMotion || ctxSnap.PopoverDur != reduceMotionFadeDur {
@@ -394,8 +399,11 @@ func TestHUDContinuityReduceMotionOSAndAppPref(t *testing.T) {
 			}
 
 			// Switching group & stacked bar metric snaps immediately with zero displacement.
-			s.quotaCardGroupIdx = map[string]int{"codex": 1}
-			s.usageAgentMetric = 1
+			c.Post(func() {
+				s.quotaCardGroupIdx = map[string]int{"codex": 1}
+				s.usageAgentMetric = 1
+				s.bumpUsage()
+			})
 			tt.Frame()
 			if dotsSnap.InFlight || !dotsSnap.ReduceMotion || dotsSnap.Values[1] < 11.9 {
 				t.Fatalf("expected dots snapped immediately under ReduceMotion, got %+v", *dotsSnap)
@@ -407,7 +415,7 @@ func TestHUDContinuityReduceMotionOSAndAppPref(t *testing.T) {
 				t.Fatalf("expected stacked bar snapped immediately to [90, 10] under ReduceMotion, got %+v", *barSnap)
 			}
 			settleTesterFrames(tt, 300*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("expected ReduceMotion HUD surfaces settled cleanly at 0 FPS")
 			}
 		})

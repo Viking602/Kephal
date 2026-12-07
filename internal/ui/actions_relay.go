@@ -13,18 +13,18 @@ import (
 )
 
 type relayUIState struct {
-	loaded  bool
-	loading bool
-	saving  bool
-	pairing bool
+	loaded     bool
+	loading    bool
+	saving     bool
+	pairing    bool
 	clientBusy bool
-	polling bool
+	polling    bool
 
-	state          domain.RelayState
-	err            string
-	info           string
-	lastToastErr   string
-	lastPairedKey  string
+	state         domain.RelayState
+	err           string
+	info          string
+	lastToastErr  string
+	lastPairedKey string
 
 	// Host draft inputs
 	draftLoaded bool
@@ -41,7 +41,7 @@ type relayUIState struct {
 
 	// Cached decoded QR PNG bitmap
 	qrCachedB64 string
-	qrBitmap    ui.ImageSource
+	qrBitmap    *ui.Bitmap
 }
 
 func (s *desktop) relayNavBadge() string {
@@ -102,9 +102,11 @@ func (s *desktop) applyRelayState(st domain.RelayState) {
 	if st.Pairing.Active || st.Status == "connecting" {
 		s.ensureRelayPoll()
 	}
+	s.bumpRelay()
+	s.bumpSettings()
 }
 
-func (s *desktop) relayQRImage() ui.ImageSource {
+func (s *desktop) relayQRImage() *ui.Bitmap {
 	b64 := strings.TrimSpace(s.relay.state.Pairing.QRPNGBase64)
 	if b64 == "" {
 		return nil
@@ -134,6 +136,7 @@ func (s *desktop) loadRelayStatusWithToast(notify bool) {
 		return
 	}
 	s.relay.loading = true
+	s.bumpRelay()
 	go func() {
 		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 		var st domain.RelayState
@@ -142,6 +145,7 @@ func (s *desktop) loadRelayStatusWithToast(notify bool) {
 		s.post(func() {
 			s.relay.loading = false
 			if err != nil {
+				s.bumpRelay()
 				s.pushErrorToast(err.Error())
 				return
 			}
@@ -183,6 +187,7 @@ func (s *desktop) ensureRelayPoll() {
 					}
 					if !s.settings || s.settingsTab != 8 || (!st.Pairing.Active && st.Status != "connecting") {
 						s.relay.polling = false
+						s.bumpRelay()
 						stop = true
 					}
 				})
@@ -211,6 +216,7 @@ func (s *desktop) saveRelayConfig(enabled bool) {
 	s.relay.saving = true
 	s.relay.err = ""
 	s.relay.info = ""
+	s.bumpRelay()
 	hostName := strings.TrimSpace(s.relay.hostName)
 	regKey := strings.TrimSpace(s.relay.regKey)
 	go func() {
@@ -227,6 +233,8 @@ func (s *desktop) saveRelayConfig(enabled bool) {
 			s.relay.saving = false
 			if st.Status != "" || st.Config.RelayURL != "" {
 				s.applyRelayState(st)
+			} else {
+				s.bumpRelay()
 			}
 			if err != nil {
 				s.pushErrorToast(err.Error())
@@ -248,6 +256,7 @@ func (s *desktop) startRelayPairing() {
 	s.relay.pairing = true
 	s.relay.err = ""
 	s.relay.info = ""
+	s.bumpRelay()
 	go func() {
 		ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
 		var st domain.RelayState
@@ -256,6 +265,7 @@ func (s *desktop) startRelayPairing() {
 		s.post(func() {
 			s.relay.pairing = false
 			if err != nil {
+				s.bumpRelay()
 				s.pushErrorToast(err.Error())
 				return
 			}
@@ -295,6 +305,7 @@ func (s *desktop) createRelayDirectInvite() {
 	s.relay.pairing = true
 	s.relay.err = ""
 	s.relay.info = ""
+	s.bumpRelay()
 	go func() {
 		ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 		var st domain.RelayState
@@ -303,6 +314,7 @@ func (s *desktop) createRelayDirectInvite() {
 		s.post(func() {
 			s.relay.pairing = false
 			if err != nil {
+				s.bumpRelay()
 				s.pushErrorToast(err.Error())
 				return
 			}
@@ -317,6 +329,7 @@ func (s *desktop) revokeRelayPeer(peerID string) {
 	}
 	s.relay.err = ""
 	s.relay.info = ""
+	s.bumpRelay()
 	go func() {
 		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 		var st domain.RelayState
@@ -358,6 +371,7 @@ func (s *desktop) pairRemoteRelayHost() {
 	s.relay.clientBusy = true
 	s.relay.err = ""
 	s.relay.info = ""
+	s.bumpRelay()
 	go func() {
 		ctx, cancel := context.WithTimeout(s.ctx, 35*time.Second)
 		var st domain.RelayState
@@ -366,6 +380,7 @@ func (s *desktop) pairRemoteRelayHost() {
 		s.post(func() {
 			s.relay.clientBusy = false
 			if err != nil {
+				s.bumpRelay()
 				s.pushErrorToast(err.Error())
 				return
 			}
@@ -384,6 +399,7 @@ func (s *desktop) connectRemoteRelayHost(hostID string) {
 	s.relay.clientBusy = true
 	s.relay.err = ""
 	s.relay.info = ""
+	s.bumpRelay()
 	go func() {
 		ctx, cancel := context.WithTimeout(s.ctx, 25*time.Second)
 		var st domain.RelayState
@@ -392,6 +408,7 @@ func (s *desktop) connectRemoteRelayHost(hostID string) {
 		s.post(func() {
 			s.relay.clientBusy = false
 			if err != nil {
+				s.bumpRelay()
 				s.pushErrorToast(err.Error())
 				return
 			}
@@ -451,6 +468,7 @@ func (s *desktop) pingRemoteRelayHost() {
 	}
 	s.relay.clientBusy = true
 	s.relay.err = ""
+	s.bumpRelay()
 	go func() {
 		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 		var st domain.RelayState
@@ -459,6 +477,7 @@ func (s *desktop) pingRemoteRelayHost() {
 		s.post(func() {
 			s.relay.clientBusy = false
 			if err != nil {
+				s.bumpRelay()
 				s.pushErrorToast(err.Error())
 				return
 			}

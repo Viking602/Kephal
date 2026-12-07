@@ -4,37 +4,39 @@ import (
 	"image"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 func TestFileIconsFollowAppearance(t *testing.T) {
 	files := []string{"go.mod", "go.sum", ".gitignore", "README.md", "report.pdf", "index.tsx"}
-	dark := false
-	background := ui.Hex("#EAE7E2")
-	tt := ui.NewTester(func(c *ui.Context) {
-		c.SetTheme(themeConfigFor("spring-missive").Theme(dark))
-		ui.Column(c).Fill().Background(background).Children(func() {
-			ui.Row(c).Children(func() {
+	background := ui.NewSignal(s.Hex("#EAE7E2"))
+	cfg := themeConfigFor("spring-missive")
+	tt := ui.NewTester(func() {
+		ui.Current().SetThemes(cfg.Theme(false), cfg.Theme(true))
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(background)).Children(func() {
+			ui.Row().Children(func() {
 				for _, name := range files {
-					fileIconView(c, name, 24)
+					fileIconView(name, 24)
 				}
 			})
-			ui.Row(c).Children(func() {
+			ui.Row().Children(func() {
 				for _, name := range files {
 					icon, ok := fileLinkInlineIcon(name, 25)
 					if !ok {
 						t.Fatalf("no inline icon for %s", name)
 					}
-					ui.Box(c).Size(24, 24).Draw(icon.Draw)
+					ui.Box().Style(s.Width(24), s.Height(24)).Draw(icon.Draw)
 				}
 			})
 		})
-	}, len(files)*24, 48)
+	}, float32(len(files)*24), 48)
 
 	check := func(mode string) {
 		img := tt.Image()
+		bg := background.Peek()
 		corner := img.RGBAAt(0, 0)
-		if corner.R != background.R || corner.G != background.G || corner.B != background.B {
+		if corner.R != bg.R || corner.G != bg.G || corner.B != bg.B {
 			t.Fatalf("%s icons were not drawn on the requested background", mode)
 		}
 		for i, name := range files {
@@ -44,8 +46,8 @@ func TestFileIconsFollowAppearance(t *testing.T) {
 				for y := rect.Min.Y; y < rect.Max.Y; y++ {
 					for x := rect.Min.X; x < rect.Max.X; x++ {
 						pixel := img.RGBAAt(x, y)
-						ink := ui.RGB(pixel.R, pixel.G, pixel.B)
-						if contrastRatio(ink, background) >= 3 {
+						ink := s.RGB(pixel.R, pixel.G, pixel.B)
+						if contrastRatio(ink, bg) >= 3 {
 							visible++
 						}
 					}
@@ -58,25 +60,23 @@ func TestFileIconsFollowAppearance(t *testing.T) {
 		saveShotIfRequested(t, "file-icons-"+mode, img)
 	}
 	check("light")
-	dark = true
-	background = ui.Hex("#484C64")
-	tt.Frame()
+	background.Set(s.Hex("#484C64"))
+	tt.SetDark(true)
 	check("dark")
 }
 
 func TestBrandMarksRespectTintAndArtwork(t *testing.T) {
-	tint := ui.Hex("#628AB1")
-	dark := false
-	tt := ui.NewTester(func(c *ui.Context) {
-		c.SetTheme(themeConfigFor("spring-missive").Theme(dark))
-		ui.Row(c).Fill().Background(ui.Hex("#DBD7D1")).Children(func() {
-			runtimeLogoTinted(c, "ollama", 32, tint)
-			runtimeLogoTinted(c, "agy", 32, tint)
+	tint := s.Hex("#628AB1")
+	cfg := themeConfigFor("spring-missive")
+	tt := ui.NewTester(func() {
+		ui.Current().SetThemes(cfg.Theme(false), cfg.Theme(true))
+		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Hex("#DBD7D1"))).Children(func() {
+			runtimeLogoTinted("ollama", 32, tint)
+			runtimeLogoTinted("agy", 32, tint)
 		})
 	}, 64, 32)
 	light := tt.Image()
-	dark = true
-	tt.Frame()
+	tt.SetDark(true)
 	darkImg := tt.Image()
 	for _, img := range []*image.RGBA{light, darkImg} {
 		found := false

@@ -14,9 +14,11 @@ import (
 	"kephal/internal/domain"
 	"kephal/internal/ui/kubai"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -41,7 +43,7 @@ func (s *desktop) ensureBrowserSynced(t domain.Thread, v *browserView) {
 		return
 	}
 	// The engine can stay ready when the GUI's separate surface connection is lost.
-	if v.loaded && s.ctx != nil && v.engine.Status == browser.EngineReady && v.engine.SocketPath != "" {
+	if v.loaded && s.ctx != nil && s.browserSurface != nil && v.engine.Status == browser.EngineReady && v.engine.SocketPath != "" {
 		s.browserSurface.syncConnect(s.ctx, v.engine.SocketPath, true, s.postSafe)
 	}
 	// Poll periodically while downloading/extracting/connecting so progress bar updates smoothly.
@@ -97,6 +99,7 @@ func (s *desktop) refreshBrowserState(threadID string, v *browserView) {
 			if err != nil {
 				return
 			}
+			defer s.bumpBrowserView(threadID, v)
 			v.loaded = true
 			v.engine = resp.Engine
 			if v.engine.Status != browser.EngineReady {
@@ -196,11 +199,14 @@ func (s *desktop) selectBrowserTab(threadID string, v *browserView, tabID uint64
 			s.finishBrowserContextMenu(v, previous.Snapshot.TabID, menu.ID, "dismiss")
 		}
 	}
-	v.menuOpen, v.findOpen, v.findQuery = false, false, ""
+	v.setMenuOpen(false)
+	v.setFindOpen(false)
+	v.setFindQuery("")
 	v.cancelFind()
-	v.library.page = ""
+	v.setLibraryPage("")
 	v.activeTabID = tabID
 	v.revealTabID = tabID
+	s.bumpBrowserView(threadID, v)
 	if s.browserSurface != nil {
 		s.browserSurface.clearLastResize(tabID)
 	}
@@ -296,13 +302,7 @@ func (s *desktop) openBrowserTabWithPreview(threadID string, v *browserView, raw
 			}
 			v.activeTabID = rec.Snapshot.TabID
 			v.revealTabID = rec.Snapshot.TabID
-			v.addressTabID = rec.Snapshot.TabID
-			v.addressSyncedURL = rec.Snapshot.URL
-			if isBrowserNewTabURL(rec.Snapshot.URL) {
-				v.addressDraft = ""
-			} else {
-				v.addressDraft = rec.Snapshot.URL
-			}
+			v.setAddress(rec.Snapshot.TabID, rec.Snapshot.URL)
 			found := false
 			for i := range v.tabs {
 				if v.tabs[i].Snapshot.TabID == rec.Snapshot.TabID {
@@ -315,6 +315,7 @@ func (s *desktop) openBrowserTabWithPreview(threadID string, v *browserView, raw
 				v.tabs = append(v.tabs, rec)
 			}
 			v.tabRevision++
+			defer s.bumpBrowserView(threadID, v)
 			s.refreshBrowserState(threadID, v)
 		}) && closePreview != nil {
 			closePreview()
@@ -393,9 +394,8 @@ func (s *desktop) openBrowserNewTab(threadID string, v *browserView, private boo
 			v.activeTabID = secondRec.Snapshot.TabID
 			v.revealTabID = secondRec.Snapshot.TabID
 			v.tabRevision++
-			v.addressTabID = secondRec.Snapshot.TabID
-			v.addressSyncedURL = secondRec.Snapshot.URL
-			v.addressDraft = ""
+			defer s.bumpBrowserView(threadID, v)
+			v.setAddress(secondRec.Snapshot.TabID, secondRec.Snapshot.URL)
 			s.refreshBrowserState(threadID, v)
 		})
 	}()
@@ -431,6 +431,7 @@ func (s *desktop) closeBrowserTab(threadID string, v *browserView, tabID uint64)
 			}
 			v.tabs = slices.DeleteFunc(v.tabs, func(tab browser.TabRecord) bool { return tab.Snapshot.TabID == tabID })
 			v.tabRevision++
+			defer s.bumpBrowserView(threadID, v)
 			t, found := s.current()
 			t, found = s.workspaceTarget(t, found)
 			inWorkspace := found && t.ID == threadID
@@ -440,7 +441,9 @@ func (s *desktop) closeBrowserTab(threadID string, v *browserView, tabID uint64)
 			}
 			if v.activeTabID == tabID {
 				v.activeTabID = 0
-				v.menuOpen, v.findOpen, v.findQuery = false, false, ""
+				v.setMenuOpen(false)
+				v.setFindOpen(false)
+				v.setFindQuery("")
 				v.cancelFind()
 				s.reconcileActiveBrowserTab(v)
 			}
@@ -493,6 +496,7 @@ func (s *desktop) browserTabAction(threadID string, v *browserView, tabID uint64
 			if err != nil {
 				if act == "focus" && v.wakeRequested == tabID {
 					v.wakeErr = err.Error()
+					s.bumpBrowserView(threadID, v)
 				}
 				s.pushErrorToast(err.Error())
 				return
@@ -619,6 +623,7 @@ func (s *desktop) startBrowserInstall(threadID string, v *browserView) {
 			}
 			v.engine.Install = st
 			v.engine.Status = st.Status
+			s.bumpBrowserView(threadID, v)
 			s.refreshBrowserState(threadID, v)
 		})
 	}()
@@ -641,6 +646,7 @@ func (s *desktop) ensureBrowserEngine(threadID string, v *browserView) {
 				return
 			}
 			v.engine = info
+			s.bumpBrowserView(threadID, v)
 			s.refreshBrowserState(threadID, v)
 		})
 	}()
@@ -664,11 +670,11 @@ func displayElidedURL(raw string, maxHost int) string {
 }
 
 type chromePalette struct {
-	toolbarBg     ui.Color
-	toolbarBorder ui.Color
-	navIcon       ui.Color
-	privateTint   ui.Color
-	privateBg     ui.Color
+	toolbarBg     style.Color
+	toolbarBorder style.Color
+	navIcon       style.Color
+	privateTint   style.Color
+	privateBg     style.Color
 }
 
 func resolveBrowserChromePalette(p palette, isPrivate bool) chromePalette {
@@ -685,466 +691,615 @@ func resolveBrowserChromePalette(p palette, isPrivate bool) chromePalette {
 	return cp
 }
 
-func styleBrowserChromeButton(btn ui.Element, p palette, active, reduceMotion bool) ui.Color {
-	btn.Cursor(ui.CursorPointer).Background(ui.Transparent).Border(1, ui.Transparent)
-	if !reduceMotion {
-		btn.Transition(p.Transition)
-	}
-	if active {
-		btn.Background(settingsGlassActivePillBg(p)).BorderColor(p.Accent.Alpha(0.25))
-		return p.Accent
-	}
-	if !btn.IsDisabled() && (btn.Pressed() || btn.Hovered() || btn.Focused()) {
-		btn.Background(settingsGlassHoverBg(p)).BorderColor(settingsGlassHoverBorder(p))
-		return p.Text
-	}
-	return p.IconMuted
-}
-
-type browserTabIcon struct {
-	data  string
-	image ui.ImageSource
-}
-
-func renderBrowserTabIcon(c *ui.Context, p palette, tabRec browser.TabRecord, fg ui.Color, reduceMotion bool) {
-	host := ui.Box(c.Key("browser-tab-icon")).Size(16, 16).Center().Shrink(0)
-	cached := ui.Local(host, "favicon", func() browserTabIcon { return browserTabIcon{} })
-	data := tabRec.Snapshot.Favicon
-	if cached.data != data {
-		*cached = browserTabIcon{data: data}
-		mime, encoded, ok := strings.Cut(data, ",")
-		if ok && (mime == "data:image/png;base64" || mime == "data:image/svg+xml;base64") {
-			if raw, err := base64.StdEncoding.DecodeString(encoded); err == nil {
-				cached.image, _ = ui.DecodeImage(raw)
-			}
+func renderBrowserTabIcon[P paletteValue, C style.ColorValue, B ui.BoolValue](pal P, tab browser.TabRecord, fg C, reduceMotion B) {
+	read := func() palette { return readPalette(pal) }
+	var favicon ui.ImageSource
+	mime, data, ok := strings.Cut(tab.Snapshot.Favicon, ",")
+	if ok && (mime == "data:image/png;base64" || mime == "data:image/svg+xml;base64") {
+		if raw, err := base64.StdEncoding.DecodeString(data); err == nil {
+			favicon, _ = ui.DecodeImage(raw)
 		}
 	}
-	private := tabRec.Snapshot.Context.Kind == "private"
-	kindKey := "globe"
-	switch {
-	case cached.image != nil:
-		kindKey = "fav"
-	case private:
-		kindKey = "private"
-	}
-	host.Children(func() {
-		slot := ui.Box(c.Key("browser-tab-icon-slot-" + kindKey)).Absolute().Fill().Center()
-		if !reduceMotion {
-			slot.Transition(ui.ElementTransition{
-				Duration: 180 * time.Millisecond,
-				Ease:     ui.EaseOut,
-				Enter:    &ui.Motion{Opacity: 0, Scale: 0.85},
-				Exit:     &ui.Motion{Opacity: 0, Scale: 0.85},
-			})
+
+	private := tab.Snapshot.Context.Kind == "private"
+	ui.Box().Key("browser-tab-icon").Style(
+		style.Width(16), style.Height(16), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+	).Children(func() {
+		kind := "globe"
+		switch {
+		case favicon != nil:
+			kind = "fav"
+		case private:
+			kind = "private"
 		}
-		slot.Children(func() {
-			switch kindKey {
-			case "fav":
-				img := ui.Image(c.Key("browser-favicon"), cached.image).Size(16, 16).Fit(ui.Contain)
-				if !reduceMotion {
-					img.ContentTransition(ui.ContentTransition{
-						Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut},
-					})
+		ui.Box().Key("browser-tab-icon-slot-"+kind).Style(
+			style.Position(style.Absolute), style.Width(style.Fill), style.Height(style.Fill),
+			style.Align(style.Center), style.Justify(style.Center),
+			style.Dynamic(func() style.Attr {
+				if readBool(reduceMotion) {
+					return style.Attr{}
 				}
+				fade := style.Opacity(0)
+				return style.Of(
+					style.Enter(fade), style.Exit(fade),
+					ui.Animate(&ui.Transition{Opacity: true, Animation: ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}}),
+				)
+			}),
+		).Children(func() {
+			switch kind {
+			case "fav":
+				ui.Image(func() ui.ImageSource { return favicon }).Fit(ui.Contain).Key("browser-favicon").
+					Style(style.Width(16), style.Height(16))
 			case "private":
-				ui.Icon(c, kubai.ShieldCheck()).FontSize(12.5).TextColor(resolveBrowserChromePalette(p, true).privateTint)
+				ui.Icon(kubai.ShieldCheck()).Style(style.FontSize(12.5), style.TextColor(func() style.Color { return read().Accent }))
 			default:
-				ui.Icon(c, kubai.Globe()).FontSize(12.5).TextColor(fg)
+				ui.Icon(kubai.Globe()).Style(style.FontSize(12.5), style.TextColor(fg))
 			}
 		})
-		if tabRec.Unseen {
-			ui.Box(c).Absolute().Bottom(0).Right(0).Size(6, 6).Radius(3).Background(p.Accent).IgnoreInput(true)
+		if tab.Unseen {
+			ui.Box().Style(
+				style.Position(style.Absolute), style.Bottom(0), style.Right(0), style.Width(6), style.Height(6), style.Radius(3),
+				style.Background(func() style.Color { return read().Accent }),
+			).IgnoreInput(true)
 		}
-		if private && cached.image != nil {
-			ui.Icon(c, kubai.ShieldCheck()).Absolute().Top(0).Right(0).FontSize(8).
-				Background(p.Surface).TextColor(resolveBrowserChromePalette(p, true).privateTint).IgnoreInput(true)
+		if private && favicon != nil {
+			ui.Icon(kubai.ShieldCheck()).Style(
+				style.Position(style.Absolute), style.Top(0), style.Right(0), style.FontSize(8),
+				style.Background(func() style.Color { return read().Surface }), style.TextColor(func() style.Color { return read().Accent }),
+			).IgnoreInput(true)
 		}
 	})
 }
 
 // browserToolbar renders the active workspace tab's address and navigation controls.
-func (s *desktop) browserToolbar(c *ui.Context, p palette, t domain.Thread, v *browserView, activeTab *browser.TabRecord) {
-	hasTab := activeTab != nil
-	var tabID uint64
-	var canBack, canFwd, loading, isPrivate bool
-	var curURL string
-	var zoom float64 = 1.0
-	if hasTab {
-		tabID = activeTab.Snapshot.TabID
-		canBack = activeTab.Snapshot.CanGoBack
-		canFwd = activeTab.Snapshot.CanGoForward
-		loading = activeTab.Snapshot.Loading
-		curURL = activeTab.Snapshot.URL
-		isPrivate = activeTab.Snapshot.Context.Kind == "private"
-		if activeTab.Snapshot.Zoom > 0 {
-			zoom = activeTab.Snapshot.Zoom
+func (s *desktop) browserToolbar(t domain.Thread, v *browserView, active func() browser.TabRecord) {
+	rx := v.rxInit()
+	ui.OnCleanup(func() { v.addressFocused = false })
+	private := func() bool { return active().Snapshot.Context.Kind == "private" }
+	loading := func() bool {
+		tab := active().Snapshot
+		return tab.Loading && !isBrowserNewTabURL(tab.URL)
+	}
+	zoom := func() float64 {
+		if z := active().Snapshot.Zoom; z > 0 {
+			return z
+		}
+		return 1
+	}
+	type addressTarget struct {
+		tabID uint64
+		url   string
+	}
+	ui.Watch(func() addressTarget {
+		tab := active().Snapshot
+		return addressTarget{tab.TabID, tab.URL}
+	}, func(k, _ addressTarget) {
+		if v.addressTabID != k.tabID || !v.addressFocused && v.addressSyncedURL != k.url {
+			v.setAddress(k.tabID, k.url)
+		}
+	})
+	run := func(action string) func() {
+		return func() {
+			v.setMenuOpen(false)
+			tab, _ := s.activeBrowserTab(v)
+			s.browserTabAction(t.ID, v, tab.Snapshot.TabID, action, false)
 		}
 	}
-	cp := resolveBrowserChromePalette(p, isPrivate)
-	reduceMotion := s.reduceMotion(c)
-	isHTTP := strings.HasPrefix(strings.ToLower(curURL), "http://") || strings.HasPrefix(strings.ToLower(curURL), "https://")
-	isNTP := !hasTab || isBrowserNewTabURL(curURL)
-	if isNTP {
-		loading = false
-	}
 
-	ui.Column(c.Key("browser-toolbar-wrap")).FillWidth().Background(cp.toolbarBg).
-		BorderWidth(0, 0, 1, 0).BorderColor(cp.toolbarBorder).Children(func() {
-		ui.Row(c.Key("browser-toolbar")).FillWidth().Height(42).Padding(0, 10).Gap(7).
-			AlignItems(ui.Center).Children(func() {
-			chromeIconBtn := func(key, label string, ic *ui.SVG, disabled bool, onClick func()) {
-				s.browserIconButton(c, p, key, label, ic, disabled, false, onClick)
-			}
-
-			// Left navigation cluster: Back, Forward, Reload/Stop
-			ui.Row(c.Key("bnav-cluster")).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-				chromeIconBtn("bnav-back", s.tr("Back"), kubai.ArrowLeft(), !hasTab || !canBack, func() {
-					v.menuOpen = false
-					s.browserTabAction(t.ID, v, tabID, "back", false)
-				})
-				chromeIconBtn("bnav-fwd", s.tr("Forward"), kubai.ArrowRight(), !hasTab || !canFwd, func() {
-					v.menuOpen = false
-					s.browserTabAction(t.ID, v, tabID, "forward", false)
-				})
-				if loading {
-					stop := ui.ButtonBase(c.Key("bnav-reload")).Label(s.tr("Stop")).
-						Size(28, 28).Radius(8).Center().Shrink(0)
-					fg := styleBrowserChromeButton(stop, p, false, reduceMotion)
+	ui.Column().Key("browser-toolbar-wrap").Style(
+		style.Width(style.Fill), style.BorderWidth(0, 0, 1, 0),
+		s.palStyle(func(p palette) style.Attr {
+			cp := resolveBrowserChromePalette(p, private())
+			return style.Of(style.Background(cp.toolbarBg), style.BorderColor(cp.toolbarBorder))
+		}),
+	).Children(func() {
+		ui.Row().Key("browser-toolbar").Style(
+			style.Width(style.Fill), style.Height(42), style.Padding(0, 10), style.Gap(7), style.Align(style.Center),
+		).Children(func() {
+			ui.Row().Key("bnav-cluster").Style(style.Gap(2), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+				s.browserIconButton("bnav-back", s.trSig("Back"), kubai.ArrowLeft(),
+					func() bool { return !active().Snapshot.CanGoBack }, nil, run("back"))
+				s.browserIconButton("bnav-fwd", s.trSig("Forward"), kubai.ArrowRight(),
+					func() bool { return !active().Snapshot.CanGoForward }, nil, run("forward"))
+				ui.Show(loading, func() {
+					stop := ui.ButtonBase().Key("bnav-reload").Label(s.trSig("Stop")).Style(
+						style.Width(28), style.Height(28), style.Radius(8),
+						style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+						browserChromeButtonStyle(s.pal, nil, nil, s.reduceMotion),
+					)
 					stop.Children(func() {
-						wsSpinnerRing(c, p, "browser-reload-spinner", 14, fg, reduceMotion)
-					}).OnClick(func() {
-						v.menuOpen = false
-						s.browserTabAction(t.ID, v, tabID, "stop", false)
-					})
-				} else {
-					chromeIconBtn("bnav-reload", s.tr("Reload"), kubai.RotateCw(), !hasTab || isNTP, func() {
-						v.menuOpen = false
-						s.browserTabAction(t.ID, v, tabID, "reload", false)
-					})
-				}
-			})
-
-			// Sync address draft before TextInputBase renders so URL updates appear on frame 1
-			if !v.addressFocused && (v.addressTabID != tabID || v.addressSyncedURL != curURL) {
-				v.addressTabID = tabID
-				v.addressSyncedURL = curURL
-				if isBrowserNewTabURL(curURL) {
-					v.addressDraft = ""
-				} else {
-					v.addressDraft = curURL
-				}
-			}
-
-			omnibox := ui.Row(c.Key("bnav-omnibox")).Grow(1).MinWidth(0).Height(30).Padding(0, 7, 0, 3).Gap(4).
-				AlignItems(ui.Center).Clip()
-			styleGlassField(omnibox, p, false)
-
-			var addrInput ui.Element
-			omnibox.Children(func() {
-				s.browserSiteBadge(c, p, v, activeTab, cp, reduceMotion)
-
-				addrInput = glassTextInput(c.Key("browser-address-input"), p, &v.addressDraft).
-					Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).
-					FocusRing(false).Label(s.tr("Address bar")).
-					Placeholder(s.tr("Search or enter web address")).
-					PlaceholderColor(p.TextSubtle).
-					OnSubmit(func() {
-						v.menuOpen = false
-						v.library.page = ""
-						s.navigateBrowserTab(t.ID, v, tabID, v.addressDraft)
-					})
-
-				// Private / Incognito pill inside Omnibox
-				if isPrivate {
-					ui.Row(c.Key("bnav-private-pill")).Height(20).Padding(0, 7).Gap(4).Radius(10).
-						AlignItems(ui.Center).Shrink(0).Background(cp.privateBg).Children(func() {
-						ui.Icon(c, kubai.ShieldCheck()).FontSize(10.5).TextColor(cp.privateTint)
-						ui.Text(c, s.tr("Private")).FontSize(10.5).FontWeight(580).TextColor(cp.privateTint).SingleLine()
-					})
-				}
-
-				// Chrome Zoom pill inside Omnibox when zoomed != 100%
-				if hasTab && (zoom < 0.99 || zoom > 1.01) {
-					pct := fmt.Sprintf("%d%%", int(zoom*100+0.5))
-					zBtn := ui.ButtonBase(c.Key("bnav-zoom-reset")).Label(s.tr("Reset zoom")).
-						Height(20).Padding(0, 7).Radius(10).Center().Shrink(0).
-						Background(p.Accent.Alpha(0.14)).Cursor(ui.CursorPointer)
-					if !reduceMotion {
-						zBtn.Transition(ui.ElementTransition{
-							Duration: 180 * time.Millisecond,
-							Ease:     ui.EaseOut,
-							Colors:   true,
-							Enter:    &ui.Motion{Opacity: 0, Collapse: true},
-							Exit:     &ui.Motion{Opacity: 0, Collapse: true},
-						})
-					}
-					if zBtn.Hovered() {
-						zBtn.Background(p.Accent.Alpha(0.22))
-					}
-					zBtn.Children(func() {
-						ui.Text(c, pct).Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine()
-					}).OnClick(func() {
-						s.browserTabZoom(t.ID, v, tabID, 0)
-					})
-				}
-			})
-			v.addressFocused = addrInput.Focused()
-
-			// Keep the controls aligned as a new tab navigates to a website.
-			ui.Row(c.Key("bnav-actions")).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-				chromeIconBtn("bnav-ext", s.tr("Open in external browser"), kubai.ExternalLink(), !isHTTP, func() {
-					v.menuOpen = false
-					openExternalURL(curURL)
+						paintSpinningIcon("browser-reload-spinner", kubai.LoaderCircle(), 14, 14,
+							s.palColor(func(p palette) style.Color { return p.IconMuted }), time.Second, s.reduceMotion)
+					}).OnClick(run("stop"))
+				}, func() {
+					s.browserIconButton("bnav-reload", s.trSig("Reload"), kubai.RotateCw(),
+						func() bool { return isBrowserNewTabURL(active().Snapshot.URL) }, nil, run("reload"))
 				})
-				s.browserToolbarMenu(c, p, t, v, activeTab)
+			})
+
+			omnibox := ui.Row().Key("bnav-omnibox").Style(
+				style.Grow(1), style.MinWidth(0), style.Height(30), style.Padding(0, 7, 0, 3), style.Gap(4),
+				style.Align(style.Center), style.Overflow(style.Clip), glassFieldStyle(s.pal, nil),
+			)
+			omnibox.Children(func() {
+				s.browserSiteBadge(t, v)
+				glassTextInput(s.pal, rx.address).
+					Placeholder(s.trSig("Search or enter web address")).
+					OnChange(func() { v.addressDraft = rx.address.Peek() }).
+					OnSubmit(func() {
+						v.setMenuOpen(false)
+						v.setLibraryPage("")
+						s.bumpBrowserView(t.ID, v)
+						tab, _ := s.activeBrowserTab(v)
+						s.navigateBrowserTab(t.ID, v, tab.Snapshot.TabID, rx.address.Peek())
+					}).
+					OnTextKey(func(k ui.TextKey) bool {
+						if k.Key != ui.KeyEscape || k.Mods != 0 {
+							return false
+						}
+						tab, _ := s.activeBrowserTab(v)
+						url := tab.Snapshot.URL
+						if isBrowserNewTabURL(url) {
+							url = ""
+						}
+						if k.Text() == url {
+							return false
+						}
+						v.setAddress(tab.Snapshot.TabID, tab.Snapshot.URL)
+						return true
+					}).
+					FocusRing(false).Key("bnav-address").Label(s.trSig("Address bar")).
+					Style(
+						style.Grow(1), style.MinWidth(0), style.FontSize(12.5),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+						style.PlaceholderColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+					).OnFocus(func(focused bool) {
+					v.addressFocused = focused
+					if !focused {
+						tab, _ := s.activeBrowserTab(v)
+						if v.addressSyncedURL != tab.Snapshot.URL {
+							v.setAddress(tab.Snapshot.TabID, tab.Snapshot.URL)
+						}
+					}
+				})
+
+				ui.Show(private, func() {
+					ui.Row().Key("bnav-private-pill").Style(
+						style.Height(20), style.Padding(0, 7), style.Gap(4), style.Radius(10),
+						style.Align(style.Center), style.NoShrink(true),
+						style.Background(s.palColor(func(p palette) style.Color { return p.Accent.Alpha(0.13) })),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+					).Children(func() {
+						ui.Icon(kubai.ShieldCheck()).Style(style.FontSize(10.5))
+						ui.Text(s.trSig("Private")).Style(style.FontSize(10.5), style.FontWeight(580), style.SingleLine(true))
+					})
+				})
+
+				ui.Show(func() bool { return zoom() < 0.99 || zoom() > 1.01 }, func() {
+					ui.ButtonBase().Key("bnav-zoom-reset").Label(s.trSig("Reset zoom")).Style(
+						style.Height(20), style.Padding(0, 7), style.Radius(10),
+						style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+						s.palStyle(func(p palette) style.Attr {
+							return style.Of(
+								style.Background(p.Accent.Alpha(0.14)), style.Hover(style.Background(p.Accent.Alpha(0.22))),
+								style.Font(p.CodeFont), style.TextColor(p.Accent), p.TransitionAttr,
+							)
+						}),
+					).Children(func() {
+						ui.Text(func() string { return fmt.Sprintf("%d%%", int(zoom()*100+0.5)) }).Style(
+							style.FontFeatures("tnum"), style.FontSize(10.5), style.FontWeight(580), style.SingleLine(true),
+						)
+					}).OnClick(func() {
+						tab, _ := s.activeBrowserTab(v)
+						s.browserTabZoom(t.ID, v, tab.Snapshot.TabID, 0)
+					})
+				})
+			})
+
+			ui.Row().Key("bnav-actions").Style(style.Gap(2), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+				s.browserIconButton("bnav-ext", s.trSig("Open in external browser"), kubai.ExternalLink(), func() bool {
+					url := strings.ToLower(active().Snapshot.URL)
+					return !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://")
+				}, nil, func() {
+					v.setMenuOpen(false)
+					tab, _ := s.activeBrowserTab(v)
+					openExternalURL(tab.Snapshot.URL)
+				})
+				s.browserToolbarMenu(t, v)
 			})
 		})
 	})
 }
 
-// browserFindOverlay keeps the find controls above the current page.
-func (s *desktop) browserFindOverlay(c *ui.Context, p palette, t domain.Thread, v *browserView, tab browser.TabRecord) {
-	tabID := tab.Snapshot.TabID
-	find := func(forward, next bool) {
-		s.browserFind(t.ID, v, tabID, v.findQuery, forward, next)
-	}
-	panel := ui.Row(c.Key("browser-find-bar")).Absolute().Top(8).Right(8).Height(43).Gap(4).AlignItems(ui.Center)
-	s.styleBrowserPopover(c, p, panel, 365, 5)
-	panel.Children(func() {
-		s.browserSearchField(c, p, "browser-find-input", &v.findQuery, s.tr("Find in page…"),
-			func() { find(true, false) }, func() { find(true, true) }).Grow(1).Height(30)
-		if v.findQuery != "" {
-			ui.Text(c, fmt.Sprintf("%d / %d", tab.FindActive, tab.FindCount)).
-				Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted).SingleLine().Shrink(0)
+func (s *desktop) browserFindOverlay(t domain.Thread, v *browserView, active func() browser.TabRecord, viewportWidth func() float32) {
+	rx := v.rxInit()
+	ui.Watch(rx.findOpen.Get, func(open, prev bool) {
+		if !open && prev && v.findOpen {
+			tab, _ := s.activeBrowserTab(v)
+			s.closeBrowserFind(t.ID, v, tab.Snapshot.TabID)
 		}
-		s.browserIconButton(c, p, "bfind-prev", s.tr("Previous match"), kubai.ChevronUp(),
-			tab.FindCount == 0, false, func() { find(false, true) })
-		s.browserIconButton(c, p, "bfind-next", s.tr("Next match"), kubai.ChevronDown(),
-			tab.FindCount == 0, false, func() { find(true, true) })
-		s.browserIconButton(c, p, "bfind-close", s.tr("Close find bar"), kubai.X(), false, false,
-			func() { s.closeBrowserFind(t.ID, v, tabID) })
+	})
+	size := func() float32 {
+		if width := viewportWidth(); width > 0 {
+			return min(365, max(1, width-12))
+		}
+		return s.browserPopoverWidth(365)
+	}
+	anchor := ui.Box().Key("browser-find-anchor").IgnoreInput(true).Style(
+		style.Position(style.Absolute), style.Right(8), style.Top(0), style.Width(size), style.Height(0),
+	)
+	liquidPopover("browser-find-bar", anchor, rx.findOpen, overlay.Bottom, s.pal, s.stageAnimActive, func() {
+		find := func(forward, next bool) {
+			tab, _ := s.activeBrowserTab(v)
+			v.findQuery = rx.findQuery.Peek()
+			s.browserFind(t.ID, v, tab.Snapshot.TabID, v.findQuery, forward, next)
+		}
+		closeFind := func() {
+			tab, _ := s.activeBrowserTab(v)
+			s.closeBrowserFind(t.ID, v, tab.Snapshot.TabID)
+		}
+		ui.Row().Style(style.Width(func() float32 { return max(1, size()-16) }), style.Height(30), style.Gap(4), style.Align(style.Center)).Children(func() {
+			s.browserSearchField("browser-find-input", rx.findQuery, s.trSig("Find in page…"),
+				func() { find(true, false) }, func() { find(true, true) }).Style(style.Grow(1), style.Height(30))
+			ui.Show(func() bool { return rx.findQuery.Get() != "" }, func() {
+				ui.Text(func() string {
+					tab := active()
+					return fmt.Sprintf("%d / %d", tab.FindActive, tab.FindCount)
+				}).Style(
+					style.Font(func() string { return s.pal().CodeFont }), style.FontFeatures("tnum"), style.FontSize(11),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.NoShrink(true),
+				)
+			})
+			disabled := func() bool { return active().FindCount == 0 }
+			s.browserIconButton("bfind-prev", s.trSig("Previous match"), kubai.ChevronUp(), disabled, nil, func() { find(false, true) })
+			s.browserIconButton("bfind-next", s.trSig("Next match"), kubai.ChevronDown(), disabled, nil, func() { find(true, true) })
+			s.browserIconButton("bfind-close", s.trSig("Close find bar"), kubai.X(), nil, nil, closeFind)
+		})
 	})
 }
 
 func (s *desktop) closeBrowserFind(threadID string, v *browserView, tabID uint64) {
-	v.findOpen, v.findQuery = false, ""
+	v.setFindOpen(false)
+	v.setFindQuery("")
 	s.browserFind(threadID, v, tabID, "", true, false)
+	s.bumpBrowserView(threadID, v)
 }
 
-func (s *desktop) browserContextBars(c *ui.Context, p palette, t domain.Thread, v *browserView, tab browser.TabRecord) {
-	tabID := tab.Snapshot.TabID
-	var download *browser.DownloadFile
-	for i := range tab.Downloads {
-		file := &tab.Downloads[i]
-		if file.State == browser.DownloadWaiting || file.State == browser.DownloadPending || file.State == browser.DownloadPaused {
-			download = file
-			break
+func (s *desktop) browserContextBars(t domain.Thread, v *browserView, active func() browser.TabRecord) {
+	firstDownload := func() (browser.DownloadFile, bool) {
+		for _, file := range active().Downloads {
+			if file.State == browser.DownloadWaiting || file.State == browser.DownloadPending || file.State == browser.DownloadPaused {
+				return file, true
+			}
 		}
+		return browser.DownloadFile{}, false
 	}
-	if download == nil && !v.engine.Hung && tab.FilePicker == nil && tab.Refusal == "" && tab.BlockedPopup == "" &&
-		tab.PendingDialog == nil && tab.PendingPerm == nil && tab.Snapshot.LoadError == "" {
-		return
+	hasNotices := func() bool {
+		tab := active()
+		_, downloading := firstDownload()
+		return downloading || v.engine.Hung || tab.FilePicker != nil || tab.Refusal != "" || tab.BlockedPopup != "" ||
+			tab.PendingDialog != nil || tab.PendingPerm != nil || tab.Snapshot.LoadError != ""
 	}
 
-	button := func(key, label string, primary, disabled bool, run func()) {
+	c := ui.Current()
+	guarded := ui.NewSignal(false)
+	var cancelGuard func()
+	ui.Watch(func() time.Time {
+		tab := active()
+		if tab.Snapshot.AgentDriven {
+			return tab.RevealedAt
+		}
+		return time.Time{}
+	}, func(revealed, _ time.Time) {
+		if cancelGuard != nil {
+			cancelGuard()
+		}
+		left := time.Until(revealed.Add(agentPromptGuardWindow))
+		guarded.Set(!revealed.IsZero() && left > 0)
+		if guarded.Peek() {
+			cancelGuard = c.After(left, func() { guarded.Set(false) })
+		}
+	})
+	ui.OnCleanup(func() {
+		if cancelGuard != nil {
+			cancelGuard()
+		}
+	})
+
+	button := func(key, label string, primary bool, disabled func() bool, run func()) {
 		variant := action.Default
 		if primary {
 			variant = action.Primary
 		}
-		lobeBtn(c, p, key, s.tr(label), btnOpts{Variant: variant, Size: ltheme.Small, Disabled: disabled}).OnClick(run)
+		lobeBtn(s.pal, key, s.trSig(label), btnOpts{Variant: variant, Size: ltheme.Small, DisabledFn: disabled}).OnClick(run)
 	}
-	guarded := isAgentPromptGuarded(tab)
-	ui.Column(c.Key("browser-notices")).FillWidth().Padding(6, 10).Gap(5).Background(p.Toolbar).Children(func() {
-		if tab.FilePicker != nil {
-			s.browserFilePickerBar(c, p, v, tab)
-		}
-		if download != nil {
-			s.browserDownloadRow(c, p, v, *download)
-		}
-		if v.engine.Hung {
-			browserNoticeRow(c, p, "browser-hung-bar", s.tr("Browser engine is unresponsive."), kubai.ShieldAlert(), true, func() {
-				button("browser-hung-recover", "Reconnect", false, false, func() { s.ensureBrowserEngine(t.ID, v) })
-			})
-		}
-		if tab.Refusal != "" {
-			message := fmt.Sprintf("%s (%s)", s.tr("Navigation blocked by browser security policy"), tab.Refusal)
-			browserNoticeRow(c, p, "browser-refusal-bar", message, kubai.ShieldAlert(), true, nil)
-		}
-		if tab.BlockedPopup != "" {
-			message := s.tr("Popup blocked") + " · " + displayElidedURL(tab.BlockedPopup, 48)
-			browserNoticeRow(c, p, "browser-popup-bar", message, kubai.Info(), false, func() {
-				button("bpopup-allow", "Open in Tab", true, guarded, func() {
-					s.openBrowserTab(t.ID, v, tab.BlockedPopup, tab.Snapshot.Context.Kind == "private")
-				})
-			})
-		}
-		if dlg := tab.PendingDialog; dlg != nil {
-			if v.dialogID != dlg.ID {
-				v.dialogID, v.dialogInput = dlg.ID, dlg.DefaultText
-			}
-			answer := func(accept bool) {
-				s.browserAnswerDialog(t.ID, v, tabID, dlg.ID, accept, v.dialogInput)
-			}
-			ui.Column(c.Key(fmt.Sprintf("browser-dlg-%d", dlg.ID))).FillWidth().Padding(8, 10).Gap(6).Radius(9).
-				Background(settingsGlassControlBg(p, false)).Border(1, p.BorderSubtle).Children(func() {
-				ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, kubai.Info()).FontSize(14).TextColor(p.Accent).Shrink(0)
-					title := dlg.Origin
-					if title == "" {
-						title = s.tr("Page dialog")
-					}
-					ui.Text(c, title).FontSize(12).FontWeight(600).TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
-				})
-				if dlg.Message != "" {
-					ui.Text(c, dlg.Message).FontSize(12).TextColor(p.TextMuted).Selectable().Wrap()
+	ui.Show(hasNotices, func() {
+		ui.Column().Key("browser-notices").Style(
+			style.Width(style.Fill), style.Padding(6, 10), style.Gap(5),
+			style.Background(s.palColor(func(p palette) style.Color { return p.Toolbar })),
+		).Children(func() {
+			ui.DynamicOn(func() *browser.PageFilePicker { return active().FilePicker }, func(request *browser.PageFilePicker) {
+				if request != nil {
+					s.browserFilePickerBar(v, ui.Untrack(active))
 				}
-				if dlg.Kind == browser.DialogPrompt {
-					glassFieldInput(c.Key("browser-dlg-input"), p, &v.dialogInput, field.InputProps{
-						Placeholder: s.tr("Enter response…"), Size: ltheme.Small,
-					}).Label(s.tr("Prompt input")).OnSubmit(func() {
-						if !guarded {
-							answer(true)
-						}
+			})
+			ui.DynamicOn(func() browser.DownloadFile {
+				file, _ := firstDownload()
+				return file
+			}, func(file browser.DownloadFile) {
+				if file.ID != "" {
+					s.browserDownloadRow(v, file)
+				}
+			})
+			ui.Show(func() bool {
+				_ = s.browserStateRev(t.ID, v)
+				return v.engine.Hung
+			}, func() {
+				browserNoticeRow(s.pal, "browser-hung-bar", s.trSig("Browser engine is unresponsive."), kubai.ShieldAlert(), true, func() {
+					button("browser-hung-recover", "Reconnect", false, nil, func() { s.ensureBrowserEngine(t.ID, v) })
+				})
+			})
+			ui.Show(func() bool { return active().Refusal != "" }, func() {
+				browserNoticeRow(s.pal, "browser-refusal-bar", func() string {
+					return fmt.Sprintf("%s (%s)", s.trSig("Navigation blocked by browser security policy")(), active().Refusal)
+				}, kubai.ShieldAlert(), true, nil)
+			})
+			ui.Show(func() bool { return active().BlockedPopup != "" }, func() {
+				browserNoticeRow(s.pal, "browser-popup-bar", func() string {
+					return s.trSig("Popup blocked")() + " · " + displayElidedURL(active().BlockedPopup, 48)
+				}, kubai.Info(), false, func() {
+					button("bpopup-allow", "Open in Tab", true, guarded.Get, func() {
+						tab, _ := s.activeBrowserTab(v)
+						s.openBrowserTab(t.ID, v, tab.BlockedPopup, tab.Snapshot.Context.Kind == "private")
 					})
+				})
+			})
+
+			type pendingDialog struct {
+				tabID  uint64
+				dialog browser.PageDialog
+			}
+			ui.DynamicOn(func() pendingDialog {
+				tab := active()
+				if tab.PendingDialog == nil {
+					return pendingDialog{}
 				}
-				ui.Row(c).Gap(6).Justify(ui.End).Children(func() {
-					if dlg.Kind != browser.DialogAlert {
-						button("bdlg-cancel", "Cancel", false, guarded, func() {
-							s.browserAnswerDialog(t.ID, v, tabID, dlg.ID, false, "")
+				return pendingDialog{tab.Snapshot.TabID, *tab.PendingDialog}
+			}, func(prompt pendingDialog) {
+				if prompt.tabID == 0 {
+					return
+				}
+				dlg, tabID := prompt.dialog, prompt.tabID
+				if v.dialogID != dlg.ID {
+					v.dialogID, v.dialogInput = dlg.ID, dlg.DefaultText
+				}
+				draft := ui.NewSignal(v.dialogInput)
+				answer := func(accept bool) {
+					s.browserAnswerDialog(t.ID, v, tabID, dlg.ID, accept, draft.Peek())
+				}
+				ui.Column().Key(fmt.Sprintf("browser-dlg-%d", dlg.ID)).Style(
+					style.Width(style.Fill), style.Padding(8, 10), style.Gap(6), style.Radius(9), style.BorderWidth(1),
+					s.palStyle(func(p palette) style.Attr {
+						return style.Of(style.Background(settingsGlassControlBg(p, false)), style.BorderColor(p.BorderSubtle))
+					}),
+				).Children(func() {
+					ui.Row().Style(style.Gap(7), style.Align(style.Center)).Children(func() {
+						ui.Icon(kubai.Info()).Style(
+							style.FontSize(14), style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })), style.NoShrink(true),
+						)
+						ui.Text(func() string {
+							if dlg.Origin != "" {
+								return dlg.Origin
+							}
+							return s.trSig("Page dialog")()
+						}).Style(
+							style.FontSize(12), style.FontWeight(600), style.MinWidth(0), style.SingleLine(true), style.Ellipsis("…"),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+						)
+					})
+					if dlg.Message != "" {
+						ui.Text(dlg.Message).Style(style.FontSize(12), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted }))).Selectable()
+					}
+					if dlg.Kind == browser.DialogPrompt {
+						glassFieldInput(s.pal, draft, field.InputProps{Size: ltheme.Small}).
+							Placeholder(s.trSig("Enter response…")).OnChange(func() { v.dialogInput = draft.Peek() }).OnSubmit(func() {
+							if !guarded.Peek() {
+								answer(true)
+							}
 						})
 					}
-					button("bdlg-ok", "Confirm", true, guarded, func() { answer(true) })
+					ui.Row().Style(style.Gap(6), style.Justify(style.End)).Children(func() {
+						if dlg.Kind != browser.DialogAlert {
+							button("bdlg-cancel", "Cancel", false, guarded.Get, func() {
+								s.browserAnswerDialog(t.ID, v, tabID, dlg.ID, false, "")
+							})
+						}
+						button("bdlg-ok", "Confirm", true, guarded.Get, func() { answer(true) })
+					})
 				})
 			})
-		}
-		if perm := tab.PendingPerm; perm != nil {
-			var kinds []string
-			for _, kind := range perm.Kinds {
-				key := "Site permission: " + string(kind)
-				label := s.tr(key)
-				if label == key {
-					label = s.tr(string(kind))
-				}
-				kinds = append(kinds, label)
+
+			type pendingPermission struct {
+				tabID      uint64
+				permission *browser.PermissionPrompt
+				remember   bool
 			}
-			message := fmt.Sprintf("%s %s · %s", perm.Origin, s.tr("requests permission"), strings.Join(kinds, ", "))
-			browserNoticeRow(c, p, fmt.Sprintf("browser-perm-%d", perm.ID), message, kubai.ShieldCheck(), false, func() {
-				button("bperm-deny", "Deny", false, false, func() {
-					s.browserAnswerPermission(t.ID, v, tabID, perm.ID, false, false, false)
-				})
-				if perm.IsMedia {
-					button("bperm-once", "Allow once", false, guarded, func() {
-						s.browserAnswerPermission(t.ID, v, tabID, perm.ID, true, false, false)
-					})
+			ui.DynamicOn(func() pendingPermission {
+				tab := active()
+				perm := tab.PendingPerm
+				if perm == nil {
+					return pendingPermission{}
 				}
 				remember := perm.IsMedia && perm.Origin == perm.TopOrigin && tab.Snapshot.Context.Kind != "private" && !tab.Snapshot.AgentDriven
-				if remember || !perm.IsMedia {
-					label := "Allow"
-					if remember {
-						label = "Always allow"
-					}
-					button("bperm-always", label, true, guarded, func() {
-						s.browserAnswerPermission(t.ID, v, tabID, perm.ID, true, false, remember)
-					})
+				return pendingPermission{tab.Snapshot.TabID, perm, remember}
+			}, func(prompt pendingPermission) {
+				perm, tabID := prompt.permission, prompt.tabID
+				if perm == nil {
+					return
 				}
+				message := func() string {
+					_ = s.rxInit().language.Get()
+					kinds := make([]string, 0, len(perm.Kinds))
+					for _, kind := range perm.Kinds {
+						key := "Site permission: " + string(kind)
+						label := s.tr(key)
+						if label == key {
+							label = s.tr(string(kind))
+						}
+						kinds = append(kinds, label)
+					}
+					return fmt.Sprintf("%s %s · %s", perm.Origin, s.tr("requests permission"), strings.Join(kinds, ", "))
+				}
+				browserNoticeRow(s.pal, fmt.Sprintf("browser-perm-%d", perm.ID), message, kubai.ShieldCheck(), false, func() {
+					button("bperm-deny", "Deny", false, nil, func() {
+						s.browserAnswerPermission(t.ID, v, tabID, perm.ID, false, false, false)
+					})
+					if perm.IsMedia {
+						button("bperm-once", "Allow once", false, guarded.Get, func() {
+							s.browserAnswerPermission(t.ID, v, tabID, perm.ID, true, false, false)
+						})
+					}
+					if prompt.remember || !perm.IsMedia {
+						label := "Allow"
+						if prompt.remember {
+							label = "Always allow"
+						}
+						button("bperm-always", label, true, guarded.Get, func() {
+							s.browserAnswerPermission(t.ID, v, tabID, perm.ID, true, false, prompt.remember)
+						})
+					}
+				})
 			})
-		}
-		if err := tab.Snapshot.LoadError; err != "" {
-			browserNoticeRow(c, p, "browser-load-err", s.tr("Page failed to load")+" · "+err, kubai.ShieldAlert(), true, func() {
-				button("berr-reload", "Reload", false, false, func() { s.browserTabAction(t.ID, v, tabID, "reload", true) })
+			ui.Show(func() bool { return active().Snapshot.LoadError != "" }, func() {
+				browserNoticeRow(s.pal, "browser-load-err", func() string {
+					return s.trSig("Page failed to load")() + " · " + active().Snapshot.LoadError
+				}, kubai.ShieldAlert(), true, func() {
+					button("berr-reload", "Reload", false, nil, func() {
+						tab, _ := s.activeBrowserTab(v)
+						s.browserTabAction(t.ID, v, tab.Snapshot.TabID, "reload", true)
+					})
+				})
 			})
-		}
+		})
 	})
 }
 
 // browserSetupView presents the browser installation state in the workspace.
-func (s *desktop) browserSetupView(c *ui.Context, p palette, t domain.Thread, v *browserView) {
-	st := v.engine.Status
-	inst := v.engine.Install
-	chrome := resolveAtelierChrome(p)
-	bypassGlass := s.workbench.stageAnim.active
-
-	ui.Column(c.Key("browser-setup")).Fill().Grow(1).Padding(18).Center().Children(func() {
-		ui.Column(c.Key("browser-setup-card")).FillWidth().MaxWidth(356).Padding(24, 20, 20, 20).Gap(14).
-			Radius(16).AlignItems(ui.Center).
-			Material(shellGlassMaterial(p, chrome.TopbarBg, 0.68, 0.70, 24, bypassGlass)).
-			Border(1, floatingDockGlassBorder(p)).
-			Shadow(0, 10, 32, 0, floatingDockGlassShadow(p)).Children(func() {
-			ui.Box(c).Size(50, 50).Radius(15).Center().
-				Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, false, bypassGlass)).
-				Border(1, floatingDockGlassBorder(p)).
-				Shadow(0, 4, 16, 0, floatingDockGlassShadow(p)).Children(func() {
-				ui.Icon(c, kubai.Globe()).FontSize(23).TextColor(p.Accent)
+func (s *desktop) browserSetupView(t domain.Thread, v *browserView) {
+	status := func() browser.EngineStatus {
+		_ = s.browserStateRev(t.ID, v)
+		return v.engine.Status
+	}
+	install := func() browser.InstallState {
+		_ = s.browserStateRev(t.ID, v)
+		return v.engine.Install
+	}
+	progress := func() float32 {
+		inst := install()
+		if inst.TotalBytes <= 0 {
+			return 0
+		}
+		return min(1, float32(inst.DownloadedBytes)/float32(inst.TotalBytes))
+	}
+	accent := s.palColor(func(p palette) style.Color { return p.Accent })
+	ui.Column().Key("browser-setup").Style(
+		style.Width(style.Fill), style.Height(style.Fill), style.Grow(1),
+		style.Padding(18), style.Align(style.Center), style.Justify(style.Center),
+	).Children(func() {
+		ui.Column().Key("browser-setup-card").Style(
+			style.Width(style.Fill), style.MaxWidth(356), style.Padding(24, 20, 20, 20),
+			style.Gap(14), style.Radius(16), style.Align(style.Center), style.BorderWidth(1),
+			style.BorderColor(s.palColor(floatingDockGlassBorder)),
+			style.Shadow(func() style.BoxShadow {
+				return style.BoxShadow{Y: 10, Blur: 32, Color: floatingDockGlassShadow(s.pal())}
+			}),
+		).MaterialFunc(func() ui.Material {
+			p := s.pal()
+			return shellGlassMaterial(p, resolveAtelierChrome(p).TopbarBg, 0.68, 0.70, 24, s.stageAnimActive())
+		}).Children(func() {
+			ui.Box().Style(
+				style.Width(50), style.Height(50), style.Radius(15), style.Align(style.Center), style.Justify(style.Center),
+				style.BorderWidth(1), style.BorderColor(s.palColor(floatingDockGlassBorder)),
+				style.Shadow(func() style.BoxShadow {
+					return style.BoxShadow{Y: 4, Blur: 16, Color: floatingDockGlassShadow(s.pal())}
+				}),
+			).MaterialFunc(func() ui.Material {
+				p := s.pal()
+				return liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, false, s.stageAnimActive())
+			}).Children(func() {
+				ui.Icon(kubai.Globe()).Style(style.FontSize(23), style.TextColor(accent))
 			})
+			ui.Text(s.trSig("Built-in Browser")).Style(
+				style.FontSize(15), style.FontWeight(630), style.TextAlign(style.Center),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+			)
 
-			ui.Column(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, s.tr("Built-in Browser")).
-					FontSize(15).FontWeight(630).TextColor(p.Text).TextAlign(ui.Center)
-			})
-
-			switch st {
-			case browser.EngineDownloading:
-				pct := float32(0)
-				if inst.TotalBytes > 0 {
-					pct = float32(inst.DownloadedBytes) / float32(inst.TotalBytes)
-					if pct > 1 {
-						pct = 1
-					}
-				}
-				ui.Column(c).FillWidth().Gap(7).Padding(4, 2).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-						ui.Text(c, s.tr("Preparing browser component…")).FontSize(11.5).FontWeight(560).TextColor(p.Text)
-						ui.Spacer(c)
-						if inst.TotalBytes > 0 {
-							ui.Text(c, fmt.Sprintf("%.1f / %.1f MB · %d%%",
-								float64(inst.DownloadedBytes)/(1024*1024),
-								float64(inst.TotalBytes)/(1024*1024),
-								int(pct*100+0.5))).
-								Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted)
-						} else if inst.DownloadedBytes > 0 {
-							ui.Text(c, fmt.Sprintf("%.1f MB", float64(inst.DownloadedBytes)/(1024*1024))).
-								Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted)
-						}
+			ui.DynamicOn(status, func(st browser.EngineStatus) {
+				switch st {
+				case browser.EngineDownloading:
+					ui.Column().Style(style.Width(style.Fill), style.Gap(7), style.Padding(4, 2)).Children(func() {
+						ui.Row().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
+							ui.Text(s.trSig("Preparing browser component…")).Style(
+								style.FontSize(11.5), style.FontWeight(560), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+							)
+							ui.Spacer()
+							ui.Text(func() string {
+								inst := install()
+								const mb = 1024 * 1024
+								if inst.TotalBytes > 0 {
+									return fmt.Sprintf("%.1f / %.1f MB · %d%%",
+										float64(inst.DownloadedBytes)/mb, float64(inst.TotalBytes)/mb, int(progress()*100+0.5))
+								}
+								if inst.DownloadedBytes > 0 {
+									return fmt.Sprintf("%.1f MB", float64(inst.DownloadedBytes)/mb)
+								}
+								return ""
+							}).Style(
+								style.Font(func() string { return s.pal().CodeFont }), style.FontFeatures("tnum"), style.FontSize(11),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+							)
+						})
+						browserProgressBar(s.pal, progress)
 					})
-					browserProgressBar(c, p, pct)
-				})
-
-			case browser.EngineVerifying:
-				ui.Row(c).Padding(7, 12).Gap(7).Radius(9).AlignItems(ui.Center).
-					Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-					ui.Icon(c, kubai.ShieldCheck()).FontSize(13).TextColor(p.Accent)
-					ui.Text(c, s.tr("Verifying browser component…")).FontSize(11.5).FontWeight(560).TextColor(p.Accent)
-				})
-
-			case browser.EngineConnecting:
-				ui.Row(c).Padding(7, 12).Gap(7).Radius(9).AlignItems(ui.Center).
-					Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-					ui.Icon(c, kubai.Globe()).FontSize(13).TextColor(p.Accent)
-					ui.Text(c, s.tr("Starting built-in browser…")).FontSize(11.5).FontWeight(560).TextColor(p.Accent)
-				})
-
-			case browser.EngineFailed:
-				errMsg := strings.TrimSpace(inst.Error)
-				if errMsg == "" {
-					errMsg = s.tr("Unable to start the built-in browser. Please try again.")
-				}
-				ui.Row(c).FillWidth().Padding(8, 10).Gap(7).Radius(9).AlignItems(ui.Start).
-					Background(p.DangerSurface.Alpha(0.8)).Border(1, p.Danger.Alpha(0.28)).Children(func() {
-					ui.Icon(c, kubai.ShieldAlert()).FontSize(13).TextColor(p.Danger).Shrink(0)
-					ui.Text(c, errMsg).FontSize(11.5).LineHeight(1.45).TextColor(p.Danger).Selectable().Grow(1)
-				})
-			}
-
-			ui.Column(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				if st == browser.EngineNotInstalled || st == browser.EngineFailed {
-					label := s.tr("Install Browser Component")
-					if st == browser.EngineFailed {
-						label = s.tr("Retry")
+				case browser.EngineVerifying, browser.EngineConnecting:
+					icon, label := kubai.ShieldCheck(), "Verifying browser component…"
+					if st == browser.EngineConnecting {
+						icon, label = kubai.Globe(), "Starting built-in browser…"
 					}
-					nebulaGradientButton(c, p, "browser-install-btn", label, kubai.Download(), 32, !s.connected,
-						func() { s.startBrowserInstall(t.ID, v) })
+					ui.Row().Style(
+						style.Padding(7, 12), style.Gap(7), style.Radius(9), style.Align(style.Center), style.BorderWidth(1),
+						s.palStyle(func(p palette) style.Attr {
+							return style.Of(style.Background(p.Accent.Alpha(0.10)), style.BorderColor(p.Accent.Alpha(0.24)), style.TextColor(p.Accent))
+						}),
+					).Children(func() {
+						ui.Icon(icon).Style(style.FontSize(13))
+						ui.Text(s.trSig(label)).Style(style.FontSize(11.5), style.FontWeight(560))
+					})
+				case browser.EngineFailed:
+					browserNoticeRow(s.pal, "browser-install-error", func() string {
+						if msg := strings.TrimSpace(install().Error); msg != "" {
+							return msg
+						}
+						return s.trSig("Unable to start the built-in browser. Please try again.")()
+					}, kubai.ShieldAlert(), true, nil)
 				}
-				settingsGlassButton(c, p, "browser-setup-chrome", s.tr("Open in Google Chrome"), kubai.ExternalLink(),
+			})
+
+			ui.Column().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+				ui.Show(func() bool {
+					st := status()
+					return st == browser.EngineNotInstalled || st == browser.EngineFailed
+				}, func() {
+					label := func() string {
+						if status() == browser.EngineFailed {
+							return s.trSig("Retry")()
+						}
+						return s.trSig("Install Browser Component")()
+					}
+					nebulaGradientButton(s.pal, "browser-install-btn", label, kubai.Download(), 32,
+						func() bool { return !s.rxInit().connected.Get() }, func() { s.startBrowserInstall(t.ID, v) })
+				})
+				settingsGlassButton(s.pal, "browser-setup-chrome", s.trSig("Open in Google Chrome"), kubai.ExternalLink(),
 					false, false, false, func() { s.openChrome(v, nil, false) })
 			})
 		})
@@ -1152,98 +1307,112 @@ func (s *desktop) browserSetupView(c *ui.Context, p palette, t domain.Thread, v 
 }
 
 // browserNewTabPage renders the workspace's new-tab shortcuts and address field.
-func (s *desktop) browserNewTabPage(c *ui.Context, p palette, t domain.Thread, v *browserView, activeTab *browser.TabRecord) {
-	isPrivate := activeTab != nil && activeTab.Snapshot.Context.Kind == "private"
-	cp := resolveBrowserChromePalette(p, isPrivate)
-	reduceMotion := s.reduceMotion(c)
-
-	var targetTabID uint64
-	if activeTab != nil {
-		targetTabID = activeTab.Snapshot.TabID
-	}
+func (s *desktop) browserNewTabPage(t domain.Thread, v *browserView, active func() browser.TabRecord) {
+	query := v.rxInit().newTabQuery
+	private := func() bool { return active().Snapshot.Context.Kind == "private" }
 	goURL := func(raw string) {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
+		if raw = strings.TrimSpace(raw); raw == "" {
 			return
 		}
-		v.menuOpen = false
+		v.setMenuOpen(false)
 		v.ntpDraft = ""
-		if targetTabID != 0 {
-			s.navigateBrowserTab(t.ID, v, targetTabID, trimmed)
+		query.Set("")
+		tab, _ := s.activeBrowserTab(v)
+		if tab.Snapshot.TabID != 0 {
+			s.navigateBrowserTab(t.ID, v, tab.Snapshot.TabID, raw)
 		} else {
-			s.openBrowserTab(t.ID, v, trimmed, isPrivate)
+			s.openBrowserTab(t.ID, v, raw, false)
 		}
 	}
-
-	ui.Column(c.Key("browser-ntp")).Fill().Grow(1).Padding(16).Center().Gap(16).Children(func() {
-		ui.Column(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			if isPrivate {
-				ui.Box(c).Size(56, 56).Radius(28).Center().
-					Background(cp.privateBg).Border(1, cp.privateTint.Alpha(0.32)).Children(func() {
-					ui.Icon(c, kubai.ShieldCheck()).FontSize(26).TextColor(cp.privateTint)
+	accent := s.palColor(func(p palette) style.Color { return p.Accent })
+	ui.Column().Key("browser-ntp").Style(
+		style.Width(style.Fill), style.Height(style.Fill), style.Grow(1),
+		style.Padding(16), style.Align(style.Center), style.Justify(style.Center), style.Gap(16),
+	).Children(func() {
+		ui.Column().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+			ui.Show(private, func() {
+				ui.Box().Style(
+					style.Width(56), style.Height(56), style.Radius(28), style.Align(style.Center), style.Justify(style.Center),
+					style.BorderWidth(1), style.BorderColor(s.palColor(func(p palette) style.Color { return p.Accent.Alpha(0.32) })),
+					style.Background(s.palColor(func(p palette) style.Color { return p.Accent.Alpha(0.13) })),
+				).Children(func() {
+					ui.Icon(kubai.ShieldCheck()).Style(style.FontSize(26), style.TextColor(accent))
 				})
-				ui.Text(c, s.tr("Private browsing")).FontSize(17).FontWeight(620).TextColor(p.Text)
-			} else {
-				ui.Box(c).Size(46, 46).Radius(14).Center().
-					Background(settingsGlassControlBg(p, false)).Border(1, p.BorderSubtle).Children(func() {
-					ui.Icon(c, kubai.Globe()).FontSize(22).TextColor(p.Accent)
+				ui.Text(s.trSig("Private browsing")).Style(
+					style.FontSize(17), style.FontWeight(620), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+				)
+			}, func() {
+				ui.Box().Style(
+					style.Width(46), style.Height(46), style.Radius(14), style.Align(style.Center), style.Justify(style.Center),
+					style.BorderWidth(1), style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+					style.Background(s.palColor(func(p palette) style.Color { return settingsGlassControlBg(p, false) })),
+				).Children(func() {
+					ui.Icon(kubai.Globe()).Style(style.FontSize(22), style.TextColor(accent))
 				})
-			}
+			})
 		})
 
-		searchBox := ui.Row(c.Key("browser-ntp-search")).FillWidth().MaxWidth(440).Height(40).
-			Padding(0, 6, 0, 11).Gap(8).AlignItems(ui.Center)
-		styleGlassField(searchBox, p, false)
-		searchBox.Children(func() {
-			ui.Icon(c, kubai.Search()).FontSize(15).TextColor(p.TextSubtle).Shrink(0)
-			glassTextInput(c.Key("browser-ntp-input"), p, &v.ntpDraft).
-				Grow(1).MinWidth(0).FontSize(13).TextColor(p.Text).FocusRing(false).
-				Label(s.tr("Search or enter web address")).
-				Placeholder(s.tr("Search or enter web address")).
-				PlaceholderColor(p.TextSubtle).
-				OnSubmit(func() { goURL(v.ntpDraft) })
-			if strings.TrimSpace(v.ntpDraft) != "" {
-				s.browserIconButton(c, p, "browser-ntp-go", s.tr("Go"), kubai.ArrowRight(), false, true,
-					func() { goURL(v.ntpDraft) })
-			}
+		ui.Row().Key("browser-ntp-search").Style(
+			style.Width(style.Fill), style.MaxWidth(440), style.Height(40), style.Padding(0, 6, 0, 11),
+			style.Gap(8), style.Align(style.Center), glassFieldStyle(s.pal, nil),
+		).Children(func() {
+			subtle := s.palColor(func(p palette) style.Color { return p.TextSubtle })
+			ui.Icon(kubai.Search()).Style(style.FontSize(15), style.TextColor(subtle), style.NoShrink(true))
+			label := s.trSig("Search or enter web address")
+			submit := func() { goURL(query.Peek()) }
+			glassTextInput(s.pal, query).Placeholder(label).
+				OnChange(func() { v.ntpDraft = query.Peek() }).OnSubmit(submit).FocusRing(false).Key("browser-ntp-input").Label(label).
+				Style(
+					style.Grow(1), style.MinWidth(0), style.FontSize(13), style.PlaceholderColor(subtle),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+				)
+			ui.Show(func() bool { return strings.TrimSpace(query.Get()) != "" }, func() {
+				s.browserIconButton("browser-ntp-go", s.trSig("Go"), kubai.ArrowRight(), nil, func() bool { return true }, submit)
+			})
 		})
 
-		ui.Row(c.Key("browser-ntp-shortcuts")).FillWidth().MaxWidth(440).Gap(6).
-			AlignItems(ui.Start).Justify(ui.Center).Children(func() {
-			shortcuts := []struct {
-				key   string
-				label string
-				url   string
-				icon  *ui.SVG
-				tint  ui.Color
-			}{
-				{"preset-3000", ":3000", "http://127.0.0.1:3000", kubai.Terminal(), p.Accent},
-				{"preset-5173", ":5173", "http://127.0.0.1:5173", kubai.Code(), p.Accent},
-				{"preset-8080", ":8080", "http://127.0.0.1:8080", kubai.Globe(), p.Accent},
-				{"preset-google", "Google", "https://www.google.com", kubai.Search(), p.IconMuted},
-				{"preset-github", "GitHub", "https://github.com", kubai.GitBranch(), p.Text},
-			}
-			for _, sc := range shortcuts {
-				item := sc
-				tile := ui.ButtonBase(c.Key(item.key)).Label(item.label).
-					Width(66).MinWidth(38).Shrink(1).Padding(6, 2).Gap(5).Radius(9).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-				applyGlassButtonMotion(tile, p, reduceMotion, false)
-				styleGlassOptionRow(tile, p, false, tile.Hovered() || tile.Focused())
-				tile.Children(func() {
-					ui.Column(c).Gap(5).AlignItems(ui.Center).MinWidth(0).Children(func() {
-						ui.Box(c).Size(32, 32).Radius(8).Center().
-							Background(settingsGlassControlBg(p, false)).Children(func() {
-							ui.Icon(c, item.icon).FontSize(15).TextColor(item.tint)
+		type shortcut struct {
+			key, label, url string
+			icon            *ui.SVG
+			tint            func() style.Color
+		}
+		shortcuts := []shortcut{
+			{"preset-3000", ":3000", "http://127.0.0.1:3000", kubai.Terminal(), accent},
+			{"preset-5173", ":5173", "http://127.0.0.1:5173", kubai.Code(), accent},
+			{"preset-8080", ":8080", "http://127.0.0.1:8080", kubai.Globe(), accent},
+			{"preset-google", "Google", "https://www.google.com", kubai.Search(), s.palColor(func(p palette) style.Color { return p.IconMuted })},
+			{"preset-github", "GitHub", "https://github.com", kubai.GitBranch(), s.palColor(func(p palette) style.Color { return p.Text })},
+		}
+		ui.Row().Key("browser-ntp-shortcuts").Style(
+			style.Width(style.Fill), style.MaxWidth(440), style.Gap(6), style.Align(style.Start), style.Justify(style.Center),
+		).Children(func() {
+			ui.For(shortcuts, func(item shortcut) string { return item.key }, func(item shortcut) {
+				ui.ButtonBase().Key(item.key).Label(item.label).Style(
+					style.Width(66), style.MinWidth(38), style.Shrink(1), style.Padding(6, 2), style.Gap(5),
+					style.Radius(9), style.Align(style.Center), style.Cursor(style.CursorPointer),
+					glassOptionRowStyle(s.pal, nil),
+				).Children(func() {
+					ui.Column().Style(style.Gap(5), style.Align(style.Center), style.MinWidth(0)).Children(func() {
+						ui.Box().Style(
+							style.Width(32), style.Height(32), style.Radius(8), style.Align(style.Center), style.Justify(style.Center),
+							style.Background(s.palColor(func(p palette) style.Color { return settingsGlassControlBg(p, false) })),
+						).Children(func() {
+							ui.Icon(item.icon).Style(style.FontSize(15), style.TextColor(item.tint))
 						})
-						ui.Text(c, item.label).FontSize(11).FontWeight(510).TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
+						ui.Text(item.label).Style(
+							style.FontSize(11), style.FontWeight(510), style.MinWidth(0), style.SingleLine(true), style.Ellipsis("…"),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+						)
 					})
 				}).OnClick(func() { goURL(item.url) })
-			}
+			})
 		})
 
-		if isPrivate {
-			ui.Text(c, s.tr("Pages you view in this tab stay isolated and are cleared when closed.")).
-				FontSize(11.5).LineHeight(1.5).TextColor(p.TextSubtle).TextAlign(ui.Center).MaxWidth(340)
-		}
+		ui.Show(private, func() {
+			ui.Text(s.trSig("Pages you view in this tab stay isolated and are cleared when closed.")).Style(
+				style.FontSize(11.5), style.LineHeight(1.5), style.TextAlign(style.Center), style.MaxWidth(340),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+			)
+		})
 	})
 }

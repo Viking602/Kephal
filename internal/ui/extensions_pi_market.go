@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
 
 	"kephal/internal/app"
 	"kephal/internal/domain"
@@ -20,8 +20,13 @@ import (
 // the requested sub-tab (0=Overview, 1=Plugins management, 2=Plugin marketplace).
 func (s *desktop) openPiPluginsPage(subTab int) {
 	s.openSettings(1, "pi")
-	s.ext.piRuntimeSubTab = subTab
 	s.ensureExtensionsInit()
+	s.setPiPluginsSubTab(subTab)
+}
+
+func (s *desktop) setPiPluginsSubTab(subTab int) {
+	s.ext.piRuntimeSubTab = subTab
+	s.bumpExt()
 	if subTab == 2 {
 		s.ensurePiMarketplaceLoaded()
 	}
@@ -38,15 +43,16 @@ func (s *desktop) loadPiMarketplace(force, appendMore bool) {
 	if s.ctx == nil {
 		return
 	}
+	if s.ext.piMarketLoading || s.ext.piMarketLoadingMore {
+		return
+	}
 	if appendMore {
-		if s.ext.piMarketLoadingMore || s.ext.piMarketLoading || !s.ext.piMarketHasMore {
+		if !s.ext.piMarketHasMore {
 			return
 		}
 		s.ext.piMarketLoadingMore = true
 	} else {
-		if s.ext.piMarketLoading {
-			return
-		}
+		s.ext.piMarketQuery = s.extRx().piMarketQuery.Peek()
 		s.ext.piMarketLoading = true
 		s.ext.piMarketErr = ""
 	}
@@ -62,10 +68,12 @@ func (s *desktop) loadPiMarketplace(force, appendMore bool) {
 		Limit:    24,
 		Force:    force,
 	}
+	s.bumpExt()
 	go func() {
 		var res domain.PiMarketplaceSearchResult
 		err := s.client.Call(s.ctx, "extensions.pi_market.search", "", params, &res)
 		s.post(func() {
+			defer s.bumpExt()
 			if appendMore {
 				s.ext.piMarketLoadingMore = false
 			} else {
@@ -85,8 +93,10 @@ func (s *desktop) loadPiMarketplace(force, appendMore bool) {
 					seen[strings.ToLower(p.Name)] = true
 				}
 				for _, p := range res.Packages {
-					if !seen[strings.ToLower(p.Name)] {
+					key := strings.ToLower(p.Name)
+					if !seen[key] {
 						s.ext.piMarketPackages = append(s.ext.piMarketPackages, p)
+						seen[key] = true
 					}
 				}
 			} else {
@@ -103,6 +113,7 @@ func (s *desktop) inspectPiMarketplacePackage(pkg domain.PiMarketplacePackage, f
 		return
 	}
 	s.ext.piMarketExpandedPkg = name
+	defer s.bumpExt()
 	if s.ext.piMarketChecking == nil {
 		s.ext.piMarketChecking = map[string]bool{}
 	}
@@ -130,6 +141,7 @@ func (s *desktop) inspectPiMarketplacePackage(pkg domain.PiMarketplacePackage, f
 		var res domain.PiCompatCheckResult
 		err := s.client.Call(s.ctx, "extensions.pi_market.check_compat", "", app.PiCompatCheckParams{Source: src}, &res)
 		s.post(func() {
+			defer s.bumpExt()
 			delete(s.ext.piMarketChecking, name)
 			if err != nil {
 				s.ext.piMarketCompatErr[name] = err.Error()
@@ -166,6 +178,7 @@ func (s *desktop) installPiMarketplacePackage(pkg domain.PiMarketplacePackage) {
 		return
 	}
 	s.ext.piMarketInstalling[name] = true
+	s.bumpExt()
 	src := pkg.Source
 	if src == "" {
 		src = "npm:" + name
@@ -176,6 +189,7 @@ func (s *desktop) installPiMarketplacePackage(pkg domain.PiMarketplacePackage) {
 		Worktree:    s.activeExtensionsWorktree(),
 		ProjectPath: s.activeExtensionsProjectPath(),
 	}, &st, func(err error) {
+		defer s.bumpExt()
 		delete(s.ext.piMarketInstalling, name)
 		if err != nil {
 			s.pushErrorToast(err.Error())
@@ -215,12 +229,14 @@ func (s *desktop) updatePiMarketplacePackage(pkg domain.PiMarketplacePackage) {
 		return
 	}
 	s.ext.piMarketInstalling[name] = true
+	s.bumpExt()
 	var st domain.ExtensionsState
 	s.callQuiet("extensions.plugin.update_pi", app.UpdatePiPluginParams{
 		Key:         pkg.InstalledKey,
 		Worktree:    s.activeExtensionsWorktree(),
 		ProjectPath: s.activeExtensionsProjectPath(),
 	}, &st, func(err error) {
+		defer s.bumpExt()
 		delete(s.ext.piMarketInstalling, name)
 		if err != nil {
 			s.pushErrorToast(err.Error())
@@ -234,7 +250,9 @@ func (s *desktop) updatePiMarketplacePackage(pkg domain.PiMarketplacePackage) {
 }
 
 func (s *desktop) checkManualPiInstallCompat() {
-	src := strings.TrimSpace(s.ext.installPiPluginSource)
+	source := s.extRx().installPiPluginSource
+	raw := source.Peek()
+	src := strings.TrimSpace(raw)
 	if src == "" {
 		s.pushWarningToast(s.trPair("Enter a Pi package source or local path first", "请先输入 Pi 插件源（npm:/git:/URL）或本地路径"))
 		return
@@ -242,16 +260,19 @@ func (s *desktop) checkManualPiInstallCompat() {
 	if s.ctx == nil || s.ext.installPiCheckLoading {
 		return
 	}
+	s.ext.installPiPluginSource = raw
 	s.ext.installPiCheckLoading = true
 	s.ext.installPiCheckSource = src
 	s.ext.installPiCheckResult = nil
 	s.ext.installPiCheckErr = ""
+	s.bumpExt()
 	go func() {
 		var res domain.PiCompatCheckResult
 		err := s.client.Call(s.ctx, "extensions.pi_market.check_compat", "", app.PiCompatCheckParams{Source: src}, &res)
 		s.post(func() {
+			defer s.bumpExt()
 			s.ext.installPiCheckLoading = false
-			if strings.TrimSpace(s.ext.installPiPluginSource) != src {
+			if strings.TrimSpace(source.Peek()) != src {
 				return
 			}
 			if err != nil {
@@ -333,10 +354,10 @@ func (s *desktop) pushPiInstallSuccessToast(st domain.ExtensionsState, name, src
 
 // --- Reusable Compatibility Display Components ---
 
-func (s *desktop) piCompatBadge(c *ui.Context, p palette, rep domain.PiCompatReport) {
+func (s *desktop) piCompatBadge(p palette, rep domain.PiCompatReport) {
 	var (
-		bg    ui.Color
-		fg    ui.Color
+		bg    style.Color
+		fg    style.Color
 		ic    *ui.SVG
 		label string
 	)
@@ -362,10 +383,9 @@ func (s *desktop) piCompatBadge(c *ui.Context, p palette, rep domain.PiCompatRep
 		bg, fg, ic = settingsGlassTint(p, 0.48, 0.36), p.TextMuted, kubai.CircleHelp()
 		label = s.trPair("Unchecked", "待检测")
 	}
-	ui.Row(c).Padding(1.5, 6.5).Gap(4).Radius(999).AlignItems(ui.Center).
-		Background(bg).Border(1, fg.Alpha(0.28)).Shrink(0).Children(func() {
-		ui.Icon(c, ic).FontSize(10.5).TextColor(fg).Shrink(0)
-		ui.Text(c, label).FontSize(10.5).FontWeight(600).TextColor(fg).SingleLine()
+	ui.Row().Style(style.Padding(1.5, 6.5), style.Gap(4), style.Radius(999), style.Align(style.Center), style.Background(bg), style.BorderWidth(1), style.BorderColor(fg.Alpha(0.28)), style.NoShrink(true)).Children(func() {
+		ui.Icon(ic).Style(style.FontSize(10.5), style.TextColor(fg), style.NoShrink(true))
+		ui.Text(label).Style(style.FontSize(10.5), style.FontWeight(600), style.TextColor(fg), style.SingleLine(true))
 	})
 }
 
@@ -394,11 +414,11 @@ func (s *desktop) piCompatCapLabel(capID string) string {
 	}
 }
 
-func (s *desktop) piCompatReportPanel(c *ui.Context, p palette, key string, rep domain.PiCompatReport, meta *domain.PiCompatCheckResult) {
+func (s *desktop) piCompatReportPanel(p palette, key string, rep domain.PiCompatReport, meta *domain.PiCompatCheckResult) {
 	var (
-		bg     ui.Color
-		border ui.Color
-		accent ui.Color
+		bg     style.Color
+		border style.Color
+		accent style.Color
 		ic     *ui.SVG
 	)
 	switch rep.Level {
@@ -416,20 +436,18 @@ func (s *desktop) piCompatReportPanel(c *ui.Context, p palette, key string, rep 
 	if s.isZH() && strings.TrimSpace(rep.SummaryZH) != "" {
 		summary = rep.SummaryZH
 	}
-
-	ui.Column(c.Key("pi-compat-panel-"+key)).FillWidth().Padding(10, 12).Gap(8).Radius(10).
-		Background(bg).Border(1, border).Children(func() {
+	ui.Column().Key("pi-compat-panel-"+key).Style(style.Width(style.Fill), style.Padding(10, 12), style.Gap(8), style.Radius(10), style.Background(bg), style.BorderWidth(1), style.BorderColor(border)).Children(func() {
 		// Verdict Header
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Wrap().Children(func() {
-			ui.Icon(c, ic).FontSize(14).TextColor(accent).Shrink(0)
-			ui.Text(c, summary).FontSize(12).FontWeight(620).TextColor(accent)
-			ui.Spacer(c)
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(7), style.Wrap(true)).Children(func() {
+			ui.Icon(ic).Style(style.FontSize(14), style.TextColor(accent), style.NoShrink(true))
+			ui.Text(summary).Style(style.FontSize(12), style.FontWeight(620), style.TextColor(accent))
+			ui.Spacer()
 			tag := s.trPair("Pre-check", "预检")
 			if rep.Inspected {
 				tag = s.trPair("Manifest & API checked", "深度兼容已检")
 			}
-			ui.Row(c).Padding(1.5, 6).Radius(999).Background(settingsGlassTint(p, 0.55, 0.42)).Border(1, p.BorderSubtle).Children(func() {
-				ui.Text(c, tag).FontSize(10).FontWeight(560).TextColor(p.TextMuted).SingleLine()
+			ui.Row().Style(style.Padding(1.5, 6), style.Radius(999), style.Background(func() style.Color { return settingsGlassTint(s.pal(), 0.55, 0.42) }), style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().BorderSubtle })).Children(func() {
+				ui.Text(tag).Style(style.FontSize(10), style.FontWeight(560), style.TextColor(func() style.Color { return s.pal().TextMuted }), style.SingleLine(true))
 			})
 		})
 
@@ -454,10 +472,10 @@ func (s *desktop) piCompatReportPanel(c *ui.Context, p palette, key string, rep 
 			pills = append(pills, s.trPair("Has install script", "含安装脚本"))
 		}
 		if len(pills) > 0 {
-			ui.Row(c).FillWidth().Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Wrap(true), style.Align(style.Center)).Children(func() {
 				for _, txt := range pills {
-					ui.Row(c).Padding(1.5, 7).Radius(6).Background(settingsGlassTint(p, 0.54, 0.42)).Border(1, p.BorderSubtle).Children(func() {
-						ui.Text(c, txt).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+					ui.Row().Style(style.Padding(1.5, 7), style.Radius(6), style.Background(func() style.Color { return settingsGlassTint(s.pal(), 0.54, 0.42) }), style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().BorderSubtle })).Children(func() {
+						ui.Text(txt).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontSize(10.5), style.TextColor(func() style.Color { return s.pal().TextMuted }), style.SingleLine(true))
 					})
 				}
 			})
@@ -465,15 +483,15 @@ func (s *desktop) piCompatReportPanel(c *ui.Context, p palette, key string, rep 
 
 		// Detailed Findings
 		if len(rep.Issues) == 0 && rep.Level == domain.PiCompatCompatible {
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, kubai.CheckCircle2()).FontSize(12.5).TextColor(p.Success).Shrink(0)
-				ui.Text(c, s.trPair(
+			ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+				ui.Icon(kubai.CheckCircle2()).Style(style.FontSize(12.5), style.TextColor(func() style.Color { return s.pal().Success }), style.NoShrink(true))
+				ui.Text(s.trPairSig(
 					"No platform restrictions, Anthropic policy conflicts, or TUI blockers detected. Safe to run privately in Kephal.",
 					"未检测到系统平台限制、Anthropic 策略冲突或 TUI 阻塞依赖，可在 Kephal 0 侵入隔离环境中正常运行。",
-				)).FontSize(11.5).LineHeight(1.4).TextColor(p.TextMuted).Grow(1).MinWidth(0)
+				)).Style(style.FontSize(11.5), style.LineHeight(1.4), style.TextColor(func() style.Color { return s.pal().TextMuted }), style.Grow(1), style.MinWidth(0))
 			})
 		} else {
-			ui.Column(c).FillWidth().Gap(6).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
 				for _, is := range rep.Issues {
 					iCol := p.Accent
 					iIcon := kubai.Info()
@@ -495,12 +513,12 @@ func (s *desktop) piCompatReportPanel(c *ui.Context, p palette, key string, rep 
 							detail = is.DetailZH
 						}
 					}
-					ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Start).Children(func() {
-						ui.Icon(c, iIcon).FontSize(12.5).TextColor(iCol).Margin(2, 0, 0, 0).Shrink(0)
-						ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-							ui.Text(c, title).FontSize(11.5).FontWeight(600).TextColor(p.Text)
+					ui.Row().Style(style.Width(style.Fill), style.Gap(7), style.Align(style.Start)).Children(func() {
+						ui.Icon(iIcon).Style(style.FontSize(12.5), style.TextColor(iCol), style.Margin(2, 0, 0, 0), style.NoShrink(true))
+						ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1.5)).Children(func() {
+							ui.Text(title).Style(style.FontSize(11.5), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().Text }))
 							if detail != "" {
-								ui.Text(c, detail).FontSize(11).LineHeight(1.4).TextColor(p.TextMuted).MaxLines(3)
+								ui.Text(detail).Style(style.FontSize(11), style.LineHeight(1.4), style.TextColor(func() style.Color { return s.pal().TextMuted }), style.MaxLines(3))
 							}
 						})
 					})
@@ -512,30 +530,36 @@ func (s *desktop) piCompatReportPanel(c *ui.Context, p palette, key string, rep 
 
 // --- Pi Dedicated Plugin Management Sub-Tab (Agent Providers -> Pi -> Plugins) ---
 
-func (s *desktop) settingsPiPluginsManageSection(c *ui.Context, p palette, host ui.Element, narrow bool) {
-	reduceMotion := s.reduceMotion(c)
-	s.settingsPiInstallDrawer(c, p, host, reduceMotion)
+func (s *desktop) settingsPiPluginsManageSection(_ palette, _ ui.Element, narrow bool) {
+	rx := s.rxInit()
+	s.settingsPiInstallDrawer()
 
 	// 0-Intrusion isolation summary banner + quick jump to Pi Plugin Marketplace
-	ui.Row(c).FillWidth().Padding(11, 14).Gap(10).Radius(11).AlignItems(ui.Center).Wrap().
-		Background(settingsGlassTint(p, 0.50, 0.40)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-		ui.Icon(c, kubai.ShieldCheck()).FontSize(16).TextColor(p.Accent).Shrink(0)
-		ui.Column(c).Grow(1).MinWidth(200).Gap(2).Children(func() {
-			ui.Text(c, s.trPair(
+	ui.Row().Style(style.Width(style.Fill), style.Padding(11, 14), style.Gap(10), style.Radius(11), style.Align(style.Center), style.Wrap(true), style.Background(func() style.Color { return settingsGlassTint(s.pal(), 0.50, 0.40) }), style.BorderWidth(1), style.BorderColor(func() style.Color { return settingsGlassCardBorder(s.pal()) })).Children(func() {
+		ui.Icon(kubai.ShieldCheck()).Style(style.FontSize(16), style.TextColor(func() style.Color { return s.pal().Accent }), style.NoShrink(true))
+		ui.Column().Style(style.Grow(1), style.MinWidth(200), style.Gap(2)).Children(func() {
+			ui.Text(s.trPairSig(
 				"Pi Plugins · 0-Intrusion Isolated Management",
 				"Pi 插件管理 · 私有化 0 侵入隔离",
-			)).FontSize(12.5).FontWeight(620).TextColor(p.Text)
-			ui.Text(c, s.trPair(
+			)).Style(style.FontSize(12.5), style.FontWeight(620), style.TextColor(func() style.Color { return s.pal().Text }))
+			ui.Text(s.trPairSig(
 				"Installed Pi packages live strictly inside Kephal's private pi-store and mount cleanly via -e per session without touching host ~/.pi/agent. Skills bundled in Pi packages can also be shared with other agents.",
 				"所有 Pi 插件严格安装于 Kephal 私有 pi-store，按会话通过 -e 精准挂载，0 侵入不污染宿主 ~/.pi/agent；插件内附带的 Skill 还可跨 Agent 复用。",
-			)).FontSize(11.5).LineHeight(1.42).TextColor(p.TextMuted)
+			)).Style(style.FontSize(11.5), style.LineHeight(1.42), style.TextColor(func() style.Color { return s.pal().TextMuted }))
 		})
-		settingsGlassButton(c, p, "pi-manage-go-market", s.trPair("Browse market", "前往插件市场"), kubai.Sparkles(), true, false, false, func() {
-			s.ext.piRuntimeSubTab = 2
-			s.ensurePiMarketplaceLoaded()
+		nebulaGradientButton(s.pal, "pi-manage-go-market", s.trPairSig("Browse market", "前往插件市场"), kubai.Sparkles(), 28, false, func() {
+			s.setPiPluginsSubTab(2)
 		})
 	})
 
+	ui.Dynamic(func() {
+		_ = rx.extRev.Get()
+		_ = rx.language.Get()
+		s.renderPiPluginLists(s.pal(), narrow)
+	})
+}
+
+func (s *desktop) renderPiPluginLists(p palette, narrow bool) {
 	var piPlugins []domain.PluginItem
 	for _, pl := range s.ext.state.Plugins {
 		if pl.Format == domain.PluginFormatPi || len(pl.PiNativeExtra) > 0 {
@@ -543,30 +567,30 @@ func (s *desktop) settingsPiPluginsManageSection(c *ui.Context, p palette, host 
 		}
 	}
 
-	s.settingsFlatGroup(c, p, fmt.Sprintf(s.trPair("Installed Pi plugins (%d)", "已安装 Pi 插件 (%d)"), len(piPlugins)), func() {
+	s.settingsFlatGroup(p, fmt.Sprintf(s.trPair("Installed Pi plugins (%d)", "已安装 Pi 插件 (%d)"), len(piPlugins)), func() {
 		if len(piPlugins) == 0 {
-			ui.Column(c).FillWidth().Padding(28, 18).AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Icon(c, kubai.Puzzle()).FontSize(20).TextColor(p.TextSubtle)
-				ui.Text(c, s.trPair("No Pi plugins installed yet", "暂未安装任何 Pi 插件")).
-					FontSize(13).FontWeight(580).TextColor(p.TextMuted)
-				ui.Text(c, s.trPair(
+			ui.Column().Style(style.Width(style.Fill), style.Padding(28, 18), style.Align(style.Center), style.Gap(8)).Children(func() {
+				ui.Icon(kubai.Puzzle()).Style(style.FontSize(20), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
+				ui.Text(s.trPairSig("No Pi plugins installed yet", "暂未安装任何 Pi 插件")).
+					Style(style.FontSize(13), style.FontWeight(580), style.TextColor(func() style.Color { return s.pal().TextMuted }))
+				ui.Text(s.trPairSig(
 					"Explore the Pi Plugin Marketplace with pre-install compatibility checks, or install directly from npm:/git: or a local .ts/.js file.",
 					"可前往 Pi 插件市场按兼容状态一键私有化安装，或手动输入 npm:/git: 地址及本地 .ts/.js 文件安装。",
-				)).FontSize(12).TextColor(p.TextSubtle)
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-					settingsGlassButton(c, p, "pi-empty-open-market", s.trPair("Open Pi Marketplace", "浏览 Pi 插件市场"), kubai.Sparkles(), true, false, false, func() {
-						s.ext.piRuntimeSubTab = 2
-						s.ensurePiMarketplaceLoaded()
+				)).Style(style.FontSize(12), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
+				ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
+					nebulaGradientButton(s.pal, "pi-empty-open-market", s.trPairSig("Open Pi Marketplace", "浏览 Pi 插件市场"), kubai.Sparkles(), 28, false, func() {
+						s.setPiPluginsSubTab(2)
 					})
-					settingsGlassButton(c, p, "pi-empty-custom-install", s.trPair("Install by source", "手动源安装"), kubai.Plus(), false, false, false, func() {
+					settingsGlassButton(s.pal, "pi-empty-custom-install", s.trPair("Install by source", "手动源安装"), kubai.Plus(), false, false, false, func() {
 						s.ext.installPiPluginOpen = true
+						s.bumpExt()
 					})
 				})
 			})
 			return
 		}
 		for idx, pl := range piPlugins {
-			s.settingsPluginRow(c, p, pl, idx < len(piPlugins)-1, narrow)
+			s.settingsPluginRow(p, pl, idx < len(piPlugins)-1, func() bool { return narrow })
 		}
 	})
 
@@ -578,21 +602,21 @@ func (s *desktop) settingsPiPluginsManageSection(c *ui.Context, p palette, host 
 		}
 	}
 	if len(hostPi) > 0 {
-		s.settingsFlatGroup(c, p, fmt.Sprintf(s.trPair("Detected in host ~/.pi/agent (%d)", "本机宿主 ~/.pi/agent 发现的插件 (%d)"), len(hostPi)), func() {
+		s.settingsFlatGroup(p, fmt.Sprintf(s.trPair("Detected in host ~/.pi/agent (%d)", "本机宿主 ~/.pi/agent 发现的插件 (%d)"), len(hostPi)), func() {
 			for idx, cand := range hostPi {
 				item := cand
-				ui.Column(c.Key("pi-rt-host-pl-" + item.Key)).FillWidth().Children(func() {
-					ui.Row(c).FillWidth().Padding(10, 16).Gap(12).AlignItems(ui.Center).Children(func() {
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
-								ui.Text(c, item.Name).FontSize(13).FontWeight(580).TextColor(p.Text).SingleLine()
+				ui.Column().Key("pi-rt-host-pl-" + item.Key).Style(style.Width(style.Fill)).Children(func() {
+					ui.Row().Style(style.Width(style.Fill), style.Padding(10, 16), style.Gap(12), style.Align(style.Center)).Children(func() {
+						ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+							ui.Row().Style(style.Gap(7), style.Align(style.Center), style.Wrap(true)).Children(func() {
+								ui.Text(item.Name).Style(style.FontSize(13), style.FontWeight(580), style.TextColor(func() style.Color { return s.pal().Text }), style.SingleLine(true))
 								if item.Version != "" {
-									ui.Text(c, "v"+strings.TrimPrefix(item.Version, "v")).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+									ui.Text("v"+strings.TrimPrefix(item.Version, "v")).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontSize(11), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.SingleLine(true))
 								}
-								s.extensionOriginBadge(c, p, item.Origin)
+								s.extensionOriginBadge(p, item.Origin)
 							})
 							if item.Description != "" {
-								ui.Text(c, item.Description).FontSize(11.5).TextColor(p.TextMuted).MaxLines(2)
+								ui.Text(item.Description).Style(style.FontSize(11.5), style.TextColor(func() style.Color { return s.pal().TextMuted }), style.MaxLines(2))
 							}
 							metaLine := fmt.Sprintf(s.tr("%d skills · %d MCP · %d hooks"), item.SkillCount, item.MCPCount, item.HookCount)
 							if len(item.PiNativeExtra) > 0 {
@@ -601,21 +625,21 @@ func (s *desktop) settingsPiPluginsManageSection(c *ui.Context, p palette, host 
 							if item.Source != "" {
 								metaLine += " · " + item.Source
 							}
-							ui.Text(c, metaLine).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+							ui.Text(metaLine).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontSize(11), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.SingleLine(true))
 						})
 						if item.Imported {
-							ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-								ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
-								ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
+							ui.Row().Style(style.Padding(4, 10), style.Gap(4), style.Radius(999), style.Background(func() style.Color { return s.pal().SuccessSurface }), style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().Success.Alpha(0.25) })).Children(func() {
+								ui.Icon(kubai.Check()).Style(style.FontSize(11), style.TextColor(func() style.Color { return s.pal().Success }))
+								ui.Text(s.trSig("Imported")).Style(style.FontSize(11), style.FontWeight(560), style.TextColor(func() style.Color { return s.pal().Success }), style.SingleLine(true))
 							})
 						} else {
-							settingsGlassButton(c, p, "pi-rt-imp-host-"+item.Key, s.trPair("Privatize & import", "私有化导入"), kubai.Download(), true, s.ext.hostImporting[item.Key], false, func() {
+							settingsGlassButton(s.pal, "pi-rt-imp-host-"+item.Key, s.trPair("Privatize & import", "私有化导入"), kubai.Download(), true, s.ext.hostImporting[item.Key], false, func() {
 								s.importHostPluginCandidate(item)
 							})
 						}
 					})
 					if idx < len(hostPi)-1 {
-						ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+						ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(func() style.Color { return s.pal().BorderSubtle }))
 					}
 				})
 			}
@@ -625,316 +649,341 @@ func (s *desktop) settingsPiPluginsManageSection(c *ui.Context, p palette, host 
 
 // --- Pi Plugin Marketplace Sub-Tab UI (Agent Providers -> Pi -> Plugin Market) ---
 
-func (s *desktop) settingsPiMarketplaceSection(c *ui.Context, p palette, host ui.Element, narrow bool) {
-	s.ensurePiMarketplaceLoaded()
+func (s *desktop) settingsPiMarketplaceSection(_ palette, _ ui.Element, narrow bool) {
+	rx := s.rxInit()
+	query := s.extRx().piMarketQuery
+	busy := func() bool {
+		_ = rx.extRev.Get()
+		return s.ext.piMarketLoading || s.ext.piMarketLoadingMore
+	}
+	ui.Watch(func() bool {
+		return rx.connected.Get() && !busy() &&
+			((!s.ext.piMarketLoaded && s.ext.piMarketErr == "") ||
+				(query.Get() == "" && s.ext.piMarketQuery != ""))
+	}, func(load, _ bool) {
+		if load {
+			s.loadPiMarketplace(false, false)
+		}
+	})
 
 	// Top 0-Intrusion + Compatibility Overview Banner
-	ui.Row(c).FillWidth().Padding(11, 14).Gap(10).Radius(11).AlignItems(ui.Center).
-		Background(settingsGlassTint(p, 0.50, 0.40)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-		runtimeLogo(c, "pi", 18)
-		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-			ui.Text(c, s.trPair(
+	ui.Row().Style(style.Width(style.Fill), style.Padding(11, 14), style.Gap(10), style.Radius(11), style.Align(style.Center), style.Background(func() style.Color { return settingsGlassTint(s.pal(), 0.50, 0.40) }), style.BorderWidth(1), style.BorderColor(func() style.Color { return settingsGlassCardBorder(s.pal()) })).Children(func() {
+		runtimeLogo("pi", 18)
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+			ui.Text(s.trPairSig(
 				"Pi Plugin Marketplace · 0-Intrusion Private Store",
 				"Pi 插件市场 · 0 侵入私有安装与兼容预检",
-			)).FontSize(12.5).FontWeight(620).TextColor(p.Text)
-			ui.Text(c, s.trPair(
+			)).Style(style.FontSize(12.5), style.FontWeight(620), style.TextColor(func() style.Color { return s.pal().Text }))
+			ui.Text(s.trPairSig(
 				"Browse official npm Pi packages (keywords:pi-package). Click any plugin to inspect Kephal compatibility (OS/CPU, headless RPC, MCP overlap, no-Anthropic policy) before installing privately into Kephal's isolated pi-store.",
 				"实时检索 npm 官方 Pi 插件生态（keywords:pi-package）。安装前自动检测系统架构、无头 RPC 适配、MCP 重叠与禁用策略，所有插件均隔离安装于 Kephal 私有 pi-store，0 侵入宿主 ~/.pi。",
-			)).FontSize(11.5).LineHeight(1.42).TextColor(p.TextMuted)
+			)).Style(style.FontSize(11.5), style.LineHeight(1.42), style.TextColor(func() style.Color { return s.pal().TextMuted }))
 		})
 	})
 
 	// Search Bar + Sort Control
-	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-		box := ui.Row(c).Grow(1).MinWidth(220).Height(34).Padding(0, 10).Gap(7).AlignItems(ui.Center)
-		styleGlassField(box, p, false).Children(func() {
-			ui.Icon(c, kubai.Search()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
-			glassTextInput(c.Key("ext-pi-market-search"), p, &s.ext.piMarketQuery).
-				Placeholder(s.trPair("Search Pi plugins (e.g. web, subagent, safety, skills)…", "搜索 Pi 插件（如 web、subagent、safety、skills）…")).
-				PlaceholderColor(p.TextSubtle).
-				Label(s.trPair("Search Pi plugins", "搜索 Pi 插件")).
-				Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false).
-				OnSubmit(func() {
-					s.loadPiMarketplace(false, false)
-				})
-			if s.ext.piMarketQuery != "" {
-				clr := ui.ButtonBase(c.Key("ext-pi-market-search-clr")).Label(s.tr("Clear search")).
-					Size(18, 18).Radius(9).Center().Cursor(ui.CursorPointer)
-				clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted) }).
-					OnClick(func() {
-						s.ext.piMarketQuery = ""
-						s.loadPiMarketplace(false, false)
-					})
-			}
+	ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
+		ui.Column().Style(style.Grow(1), style.MinWidth(220)).Children(func() {
+			s.glassSearchInput("ext-pi-market-search", query,
+				s.trPairSig("Search Pi plugins (e.g. web, subagent, safety, skills)…", "搜索 Pi 插件（如 web、subagent、safety、skills）…"), 34).
+				OnSubmit(func() { s.loadPiMarketplace(false, false) })
 		})
-		lobeBtn(c, p, "ext-pi-market-search-go", s.trPair("Search", "搜索"), btnOpts{
-			Variant: action.Primary,
-			Size:    ltheme.Small,
-			Icon:    kubai.Search(),
-			Loading: s.ext.piMarketLoading,
-		}).OnClick(func() {
+		nebulaGradientButton(s.pal, "ext-pi-market-search-go", s.trPairSig("Search", "搜索"), kubai.Search(), 28, busy, func() {
 			s.loadPiMarketplace(false, false)
 		})
 
-		sortIdx := 0
-		switch s.ext.piMarketSort {
-		case "updated":
-			sortIdx = 1
-		case "relevance":
-			sortIdx = 2
-		}
-		settingsGlassSegmented(c, p, "ext-pi-market-sort", []string{
-			s.trPair("Popular", "热门"),
-			s.trPair("Updated", "最新"),
-			s.trPair("Relevance", "相关"),
-		}, sortIdx, func(idx int) {
-			switch idx {
-			case 1:
-				s.ext.piMarketSort = "updated"
-			case 2:
-				s.ext.piMarketSort = "relevance"
-			default:
-				s.ext.piMarketSort = "popular"
+		sortOpen := ui.NewSignal(false)
+		sortItems := func() []overlay.MenuItem {
+			_ = rx.language.Get()
+			return []overlay.MenuItem{
+				{Key: "popular", Label: s.trPair("Popular", "热门")},
+				{Key: "updated", Label: s.trPair("Updated", "最新")},
+				{Key: "relevance", Label: s.trPair("Relevance", "相关")},
 			}
-			s.loadPiMarketplace(false, false)
+		}
+		sortLabel := func() string {
+			_ = rx.extRev.Get()
+			items := sortItems()
+			for _, item := range items {
+				if item.Key == s.ext.piMarketSort {
+					return item.Label
+				}
+			}
+			return items[0].Label
+		}
+		liquidDropdownMenu("ext-pi-market-sort", sortOpen, sortItems, s.pal, s.themeWaveActive, func(trigger ui.Element) {
+			trigger.Label(sortLabel).Expanded(sortOpen).Disabled(busy).Style(
+				style.Height(28), style.Padding(0, 9), style.Gap(5), style.Align(style.Center),
+				style.Radius(8), style.Cursor(style.CursorPointer), glassFieldStyle(s.pal, nil),
+			).Children(func() {
+				ui.Text(sortLabel).Style(style.FontSize(11.5), style.TextColor(func() style.Color { return s.pal().TextMuted }))
+				ui.Icon(kubai.ChevronDown()).Style(style.FontSize(11), style.TextColor(func() style.Color { return s.pal().IconMuted }))
+			})
+		}, func(key string) {
+			if !ui.Untrack(busy) && key != s.ext.piMarketSort {
+				s.ext.piMarketSort = key
+				s.bumpExt()
+				s.loadPiMarketplace(false, false)
+			}
 		})
 	})
 
 	// Category Pills + Compatible-Only Filter
 	type catOpt struct {
 		id    string
-		label string
+		label func() string
 	}
 	cats := []catOpt{
-		{"all", s.trPair("All", "全部")},
-		{"tools", s.trPair("Tools & Search", "工具与检索")},
-		{"skills", s.trPair("Skills & Guides", "技能与规范")},
-		{"workflow", s.trPair("Workflow & Agents", "工作流与安全")},
-		{"ui", s.trPair("UI & Themes", "界面与主题")},
+		{"all", s.trPairSig("All", "全部")},
+		{"tools", s.trPairSig("Tools & Search", "工具与检索")},
+		{"skills", s.trPairSig("Skills & Guides", "技能与规范")},
+		{"workflow", s.trPairSig("Workflow & Agents", "工作流与安全")},
+		{"ui", s.trPairSig("UI & Themes", "界面与主题")},
 	}
-	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+	ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center), style.Wrap(true)).Children(func() {
 		for _, cat := range cats {
-			cur := cat
-			active := s.ext.piMarketCategory == cur.id || (s.ext.piMarketCategory == "" && cur.id == "all")
-			btn := ui.ButtonBase(c.Key("ext-pi-cat-"+cur.id)).Label(cur.label).
-				Height(26).Padding(0, 10).Radius(8).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Transition(p.Transition)
-			if active {
-				btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.38))
-			} else if btn.Hovered() {
-				btn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-			} else {
-				btn.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
+			active := func() bool {
+				_ = rx.extRev.Get()
+				return firstNonEmptyUI(s.ext.piMarketCategory, "all") == cat.id
 			}
-			fg := p.TextMuted
-			if active {
-				fg = p.Accent
-			}
-			btn.Children(func() {
-				ui.Text(c, cur.label).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
+			ui.ButtonBase().Key("ext-pi-cat-"+cat.id).Label(cat.label).Disabled(busy).Style(
+				style.Height(26), style.Padding(0, 10), style.Align(style.Center), style.Radius(8),
+				style.Cursor(style.CursorPointer), glassOptionRowStyle(s.pal, active),
+			).Children(func() {
+				ui.Text(cat.label).Style(style.FontSize(11.5), style.FontWeight(520), style.SingleLine(true),
+					style.TextColor(func() style.Color {
+						p := s.pal()
+						if active() {
+							return p.Accent
+						}
+						return p.TextMuted
+					}),
+				)
 			}).OnClick(func() {
-				if s.ext.piMarketCategory != cur.id {
-					s.ext.piMarketCategory = cur.id
+				if !ui.Untrack(active) {
+					s.ext.piMarketCategory = cat.id
+					s.bumpExt()
 					s.loadPiMarketplace(false, false)
 				}
 			})
 		}
 
-		ui.Spacer(c)
+		ui.Spacer()
 
-		compatBtn := ui.ButtonBase(c.Key("ext-pi-compat-only")).Label(s.trPair("Compatible only", "仅看兼容")).
-			Height(26).Padding(0, 9).Gap(5).Radius(8).AlignItems(ui.Center).
-			Cursor(ui.CursorPointer).Transition(p.Transition)
-		if s.ext.piMarketCompatOnly {
-			compatBtn.Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.36))
-		} else if compatBtn.Hovered() {
-			compatBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-		} else {
-			compatBtn.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
-		}
-		cCol := p.TextMuted
-		if s.ext.piMarketCompatOnly {
-			cCol = p.Success
-		}
-		compatBtn.Children(func() {
-			ui.Icon(c, kubai.ShieldCheck()).FontSize(12).TextColor(cCol).Shrink(0)
-			ui.Text(c, s.trPair("Compatible only", "仅看兼容")).FontSize(11.5).FontWeight(520).TextColor(cCol).SingleLine()
-		}).OnClick(func() {
-			s.ext.piMarketCompatOnly = !s.ext.piMarketCompatOnly
+		ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+			label := s.trPairSig("Compatible only", "仅看兼容")
+			ui.Text(label).Style(style.FontSize(11.5), style.TextColor(func() style.Color { return s.pal().TextMuted }))
+			nebulaToggleSwitch(s.pal, "ext-pi-compat-only", label, func() bool {
+				_ = rx.extRev.Get()
+				return s.ext.piMarketCompatOnly
+			}, false, func(checked bool) {
+				s.ext.piMarketCompatOnly = checked
+				s.bumpExt()
+			})
 		})
 	})
+	s.renderPiMarketplaceResults(narrow, busy)
+}
 
+func (s *desktop) renderPiMarketplaceResults(narrow bool, busy func() bool) {
+	rx := s.rxInit()
 	// Filter displayed packages when "Compatible only" is active
-	visible := make([]domain.PiMarketplacePackage, 0, len(s.ext.piMarketPackages))
-	for _, pkg := range s.ext.piMarketPackages {
-		effCompat := pkg.Compat
-		if cached, ok := s.ext.piMarketCompatCache[pkg.Name]; ok {
-			effCompat = cached.Compat
+	type marketRow struct {
+		pkg     domain.PiMarketplacePackage
+		divider bool
+	}
+	rows := ui.NewMemoFunc(func() []marketRow {
+		_ = rx.extRev.Get()
+		visible := make([]marketRow, 0, len(s.ext.piMarketPackages))
+		for _, pkg := range s.ext.piMarketPackages {
+			if cached, ok := s.ext.piMarketCompatCache[pkg.Name]; ok {
+				pkg.Compat = cached.Compat
+			}
+			if s.ext.piMarketCompatOnly && pkg.Compat.Level == domain.PiCompatIncompatible {
+				continue
+			}
+			visible = append(visible, marketRow{pkg: pkg, divider: true})
 		}
-		if s.ext.piMarketCompatOnly && effCompat.Level == domain.PiCompatIncompatible {
-			continue
+		if len(visible) > 0 && !s.ext.piMarketHasMore {
+			visible[len(visible)-1].divider = false
 		}
-		visible = append(visible, pkg)
+		return visible
+	}, nil)
+
+	groupTitle := func() string {
+		_ = rx.language.Get()
+		count := len(rows.Get())
+		if s.ext.piMarketTotal > 0 {
+			return fmt.Sprintf(s.trPair("Pi Plugin Marketplace (%d shown · %s total)", "Pi 插件市场（显示 %d · 共 %s 个插件）"),
+				count, formatCompactInt(int64(s.ext.piMarketTotal)))
+		}
+		if count > 0 {
+			return fmt.Sprintf(s.trPair("Pi Plugin Marketplace (%d)", "Pi 插件市场（%d）"), count)
+		}
+		return s.trPair("Pi Plugin Marketplace", "Pi 插件市场")
 	}
 
-	groupTitle := s.trPair("Pi Plugin Marketplace", "Pi 插件市场")
-	if s.ext.piMarketTotal > 0 {
-		groupTitle = fmt.Sprintf(
-			s.trPair("Pi Plugin Marketplace (%d shown · %s total)", "Pi 插件市场（显示 %d · 共 %s 个插件）"),
-			len(visible), formatCompactInt(int64(s.ext.piMarketTotal)),
-		)
-	} else if len(visible) > 0 {
-		groupTitle = fmt.Sprintf(s.trPair("Pi Plugin Marketplace (%d)", "Pi 插件市场（%d）"), len(visible))
-	}
-
-	s.settingsFlatGroup(c, p, groupTitle, func() {
-		if s.ext.piMarketLoading && len(visible) == 0 {
-			ui.Column(c).FillWidth().Padding(30, 18).AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Icon(c, kubai.LoaderCircle()).FontSize(20).TextColor(p.Accent)
-				ui.Text(c, s.trPair("Loading Pi plugin marketplace from npm registry…", "正在从 npm 插件市场加载 Pi 插件列表…")).
-					FontSize(12.5).TextColor(p.TextMuted)
+	s.settingsFlatGroupReactive(groupTitle, func() {
+		ui.For(rows.Get, func(row marketRow) string { return row.pkg.Name }, func(row marketRow) {
+			s.settingsPiMarketplaceRow(row.pkg, row.divider, narrow)
+		})
+		ui.Show(func() bool { return len(rows.Get()) == 0 }, func() {
+			ui.Dynamic(func() {
+				_ = rx.extRev.Get()
+				_ = rx.language.Get()
+				s.renderPiMarketplaceEmpty(s.pal())
 			})
-			return
-		}
-		if s.ext.piMarketErr != "" && len(visible) == 0 {
-			ui.Column(c).FillWidth().Padding(26, 18).AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Icon(c, kubai.WifiOff()).FontSize(20).TextColor(p.Danger)
-				ui.Text(c, s.trPair("Could not reach Pi plugin marketplace", "暂时无法连接 Pi 插件市场")).
-					FontSize(13).FontWeight(580).TextColor(p.Text)
-				ui.Text(c, s.ext.piMarketErr).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).MaxLines(3)
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					settingsGlassButton(c, p, "ext-pi-market-retry", s.trPair("Retry", "重试"), kubai.RefreshCw(), true, s.ext.piMarketLoading, false, func() {
-						s.loadPiMarketplace(true, false)
-					})
-					settingsGlassButton(c, p, "ext-pi-market-manual-fb", s.trPair("Install by source", "手动输入源安装"), kubai.Puzzle(), false, false, false, func() {
-						s.ext.piRuntimeSubTab = 1
-						s.ext.installPiPluginOpen = true
-					})
-				})
-			})
-			return
-		}
-		if len(visible) == 0 {
-			ui.Column(c).FillWidth().Padding(28, 18).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Icon(c, kubai.Puzzle()).FontSize(20).TextColor(p.TextSubtle)
-				ui.Text(c, s.trPair("No matching Pi plugins found", "未找到匹配的 Pi 插件")).
-					FontSize(13).FontWeight(560).TextColor(p.TextMuted)
-				ui.Text(c, s.trPair("Try another search term, clear filters, or install directly from npm:/git: source.", "请尝试更换关键词、放宽兼容筛选，或手动输入 npm:/git: 地址安装。")).
-					FontSize(12).TextColor(p.TextSubtle)
-			})
-			return
-		}
-
-		for idx, pkg := range visible {
-			s.settingsPiMarketplaceRow(c, p, pkg, idx < len(visible)-1 || s.ext.piMarketHasMore, narrow)
-		}
-
-		if s.ext.piMarketHasMore {
-			ui.Row(c).FillWidth().Padding(11, 16).AlignItems(ui.Center).Justify(ui.Center).Gap(10).Children(func() {
-				settingsGlassButton(c, p, "ext-pi-market-more", s.trPair("Load more plugins", "加载更多插件"), kubai.ChevronDown(), false, s.ext.piMarketLoadingMore, false, func() {
+		})
+		ui.Show(func() bool {
+			_ = rx.extRev.Get()
+			return s.ext.piMarketHasMore
+		}, func() {
+			ui.Row().Style(style.Width(style.Fill), style.Padding(11, 16), style.Align(style.Center), style.Justify(style.Center), style.Gap(10)).Children(func() {
+				nebulaSecondaryButton(s.pal, "ext-pi-market-more", s.trPairSig("Load more plugins", "加载更多插件"), kubai.ChevronDown(), 28, busy, func() {
 					s.loadPiMarketplace(false, true)
 				})
 			})
-		}
+		})
 	})
 }
 
-func (s *desktop) settingsPiMarketplaceRow(c *ui.Context, p palette, pkg domain.PiMarketplacePackage, dividerBelow, narrow bool) {
-	item := pkg
-	expanded := s.ext.piMarketExpandedPkg == item.Name
-	checking := s.ext.piMarketChecking[item.Name]
-	installing := s.ext.piMarketInstalling[item.Name]
-	cachedCheck, hasCheck := s.ext.piMarketCompatCache[item.Name]
-	checkErr := s.ext.piMarketCompatErr[item.Name]
+func (s *desktop) renderPiMarketplaceEmpty(p palette) {
+	if s.ext.piMarketLoading {
+		ui.Column().Style(style.Width(style.Fill), style.Padding(30, 18), style.Align(style.Center), style.Gap(8)).Children(func() {
+			ui.Icon(kubai.LoaderCircle()).Style(style.FontSize(20), style.TextColor(func() style.Color { return s.pal().Accent }))
+			ui.Text(s.trPairSig("Loading Pi plugin marketplace from npm registry…", "正在从 npm 插件市场加载 Pi 插件列表…")).
+				Style(style.FontSize(12.5), style.TextColor(func() style.Color { return s.pal().TextMuted }))
+		})
+		return
+	}
+	if s.ext.piMarketErr != "" {
+		ui.Column().Style(style.Width(style.Fill), style.Padding(26, 18), style.Align(style.Center), style.Gap(8)).Children(func() {
+			ui.Icon(kubai.WifiOff()).Style(style.FontSize(20), style.TextColor(func() style.Color { return s.pal().Danger }))
+			ui.Text(s.trPairSig("Could not reach Pi plugin marketplace", "暂时无法连接 Pi 插件市场")).
+				Style(style.FontSize(13), style.FontWeight(580), style.TextColor(func() style.Color { return s.pal().Text }))
+			ui.Text(s.ext.piMarketErr).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontSize(11), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.MaxLines(3))
+			ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+				settingsGlassButton(s.pal, "ext-pi-market-retry", s.trPair("Retry", "重试"), kubai.RefreshCw(), true, s.ext.piMarketLoading, false, func() {
+					s.loadPiMarketplace(true, false)
+				})
+				settingsGlassButton(s.pal, "ext-pi-market-manual-fb", s.trPair("Install by source", "手动输入源安装"), kubai.Puzzle(), false, false, false, func() {
+					s.setPiPluginsSubTab(1)
+					s.ext.installPiPluginOpen = true
+					s.bumpExt()
+				})
+			})
+		})
+		return
+	}
+	ui.Column().Style(style.Width(style.Fill), style.Padding(28, 18), style.Align(style.Center), style.Gap(6)).Children(func() {
+		ui.Icon(kubai.Puzzle()).Style(style.FontSize(20), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
+		ui.Text(s.trPairSig("No matching Pi plugins found", "未找到匹配的 Pi 插件")).
+			Style(style.FontSize(13), style.FontWeight(560), style.TextColor(func() style.Color { return s.pal().TextMuted }))
+		ui.Text(s.trPairSig("Try another search term, clear filters, or install directly from npm:/git: source.", "请尝试更换关键词、放宽兼容筛选，或手动输入 npm:/git: 地址安装。")).
+			Style(style.FontSize(12), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
+	})
+}
 
-	effCompat := item.Compat
-	if hasCheck {
-		effCompat = cachedCheck.Compat
+func (s *desktop) settingsPiMarketplaceRow(item domain.PiMarketplacePackage, dividerBelow, narrow bool) {
+	rx := s.rxInit()
+	expanded := func() bool {
+		_ = rx.extRev.Get()
+		return s.ext.piMarketExpandedPkg == item.Name
+	}
+	checking := func() bool {
+		_ = rx.extRev.Get()
+		return s.ext.piMarketChecking[item.Name]
+	}
+	installing := func() bool {
+		_ = rx.extRev.Get()
+		return s.ext.piMarketInstalling[item.Name]
+	}
+	toggleExpanded := func() {
+		if ui.Untrack(expanded) {
+			s.ext.piMarketExpandedPkg = ""
+			s.bumpExt()
+		} else {
+			s.inspectPiMarketplacePackage(item, false)
+		}
 	}
 	hasUpdate := item.Installed && item.InstalledVersion != "" && item.Version != "" && item.InstalledVersion != item.Version
 
-	reduceMotion := s.reduceMotion(c)
-	rowHost := ui.Column(c.Key("ext-pi-mkt-row-" + item.Name)).FillWidth()
-	expProg := s.animatedDisclosureProgress(rowHost, "ext-pi-mkt-fold-"+item.Name, expanded, reduceMotion)
+	rowHost := ui.Column().Key("ext-pi-mkt-row-" + item.Name).Style(style.Width(style.Fill))
+	expProg := s.animatedDisclosureProgress(expanded, s.reduceMotion)
 	rowHost.Children(func() {
-		row := ui.Row(c).FillWidth().Padding(12, 16).Gap(12).AlignItems(ui.Center)
-		if narrow {
-			row.Wrap()
-		}
+		row := ui.Row().Style(style.Width(style.Fill), style.Padding(12, 16), style.Gap(12), style.Align(style.Center), style.Wrap(narrow))
 		row.Children(func() {
-			expBtn := ui.ButtonBase(c.Key("ext-pi-mkt-exp-"+item.Name)).Label(item.Name).
-				Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer)
-			if expBtn.Hovered() {
-				expBtn.Background(settingsGlassHoverBg(p))
-			}
-			expBtn.Children(func() {
-				ui.Icon(c, kubai.ChevronRight()).FontSize(13).TextColor(p.IconMuted).Rotate(90 * expProg)
-			}).OnClick(func() {
-				if expanded {
-					s.ext.piMarketExpandedPkg = ""
-				} else {
-					s.inspectPiMarketplacePackage(item, false)
-				}
-			})
+			ui.ButtonBase().Key("ext-pi-mkt-exp-"+item.Name).Label(item.Name).Expanded(expanded).Style(
+				style.Width(24), style.Height(24), style.Radius(6), style.Align(style.Center), style.Justify(style.Center),
+				style.Cursor(style.CursorPointer), s.palStyle(func(p palette) style.Attr {
+					return style.Hover(style.Background(settingsGlassHoverBg(p)))
+				}),
+			).Children(func() {
+				ui.Icon(kubai.ChevronRight()).Style(style.FontSize(13), style.TextColor(func() style.Color { return s.pal().IconMuted }), ui.LivePose(func() style.Transform {
+					return style.Transform{Rotate: 90 * expProg.Get()}
+				}))
+			}).OnClick(toggleExpanded)
 
-			ui.Column(c).Grow(1).MinWidth(190).Gap(4).Children(func() {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-					ui.Text(c, item.Name).FontSize(13).FontWeight(620).TextColor(p.Text).SingleLine()
+			ui.Column().Style(style.Grow(1), style.MinWidth(190), style.Gap(4)).Children(func() {
+				ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Wrap(true)).Children(func() {
+					ui.Text(item.Name).Style(style.FontSize(13), style.FontWeight(620), style.TextColor(func() style.Color { return s.pal().Text }), style.SingleLine(true))
 					if item.Version != "" {
-						ui.Text(c, "v"+strings.TrimPrefix(item.Version, "v")).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+						ui.Text("v"+strings.TrimPrefix(item.Version, "v")).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontSize(11), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.SingleLine(true))
 					}
-					s.piCompatBadge(c, p, effCompat)
+					ui.Dynamic(func() {
+						_ = rx.language.Get()
+						s.piCompatBadge(s.pal(), item.Compat)
+					})
 					if item.Category != "" {
-						ui.Row(c).Padding(1.5, 6).Radius(5).Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle).Shrink(0).Children(func() {
-							ui.Text(c, s.piMarketCategoryLabel(item.Category)).FontSize(10).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+						ui.Row().Style(style.Padding(1.5, 6), style.Radius(5), style.Background(func() style.Color { return settingsGlassTint(s.pal(), 0.44, 0.34) }), style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().BorderSubtle }), style.NoShrink(true)).Children(func() {
+							ui.Text(s.piMarketCategoryLabel(item.Category)).Style(style.FontSize(10), style.FontWeight(540), style.TextColor(func() style.Color { return s.pal().TextMuted }), style.SingleLine(true))
 						})
 					}
 					if item.Installed {
-						ui.Row(c).Padding(1.5, 6.5).Gap(3.5).Radius(999).AlignItems(ui.Center).
-							Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.28)).Shrink(0).Children(func() {
-							ui.Icon(c, kubai.Check()).FontSize(10).TextColor(p.Success).Shrink(0)
+						ui.Row().Style(style.Padding(1.5, 6.5), style.Gap(3.5), style.Radius(999), style.Align(style.Center), style.Background(func() style.Color { return s.pal().SuccessSurface }), style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().Success.Alpha(0.28) }), style.NoShrink(true)).Children(func() {
+							ui.Icon(kubai.Check()).Style(style.FontSize(10), style.TextColor(func() style.Color { return s.pal().Success }), style.NoShrink(true))
 							lbl := s.trPair("Installed", "已安装")
 							if hasUpdate {
 								lbl = fmt.Sprintf(s.trPair("Update v%s→v%s", "可更新 v%s→v%s"), strings.TrimPrefix(item.InstalledVersion, "v"), strings.TrimPrefix(item.Version, "v"))
 							}
-							ui.Text(c, lbl).FontSize(10).FontWeight(600).TextColor(p.Success).SingleLine()
+							ui.Text(lbl).Style(style.FontSize(10), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().Success }), style.SingleLine(true))
 						})
 					}
 				})
 
 				if item.Description != "" {
-					ui.Text(c, item.Description).FontSize(11.5).LineHeight(1.42).TextColor(p.TextMuted).MaxLines(2)
+					ui.Text(item.Description).Style(style.FontSize(11.5), style.LineHeight(1.42), style.TextColor(func() style.Color { return s.pal().TextMuted }), style.MaxLines(2))
 				}
 
 				// Stats & keyword meta line
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+				ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
 					if item.MonthlyDownloads > 0 {
-						ui.Row(c).Gap(3.5).AlignItems(ui.Center).Children(func() {
-							ui.Icon(c, kubai.Download()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
-							ui.Text(c, formatCompactInt(item.MonthlyDownloads)+s.trPair("/mo", "/月")).
-								Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+						ui.Row().Style(style.Gap(3.5), style.Align(style.Center)).Children(func() {
+							ui.Icon(kubai.Download()).Style(style.FontSize(10.5), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.NoShrink(true))
+							ui.Text(formatCompactInt(item.MonthlyDownloads)+s.trPair("/mo", "/月")).
+								Style(style.Font(func() string { return s.pal().CodeFont }), style.FontFeatures("tnum"), style.FontSize(10.5), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.SingleLine(true))
 						})
 					}
 					if item.Author != "" {
-						ui.Text(c, "@"+item.Author).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+						ui.Text("@"+item.Author).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontSize(10.5), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.SingleLine(true))
 					}
 					if item.License != "" {
-						ui.Text(c, item.License).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+						ui.Text(item.License).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontSize(10.5), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.SingleLine(true))
 					}
 					if dateStr := formatShortISODate(item.UpdatedAt); dateStr != "" {
-						ui.Text(c, dateStr).Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
+						ui.Text(dateStr).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontFeatures("tnum"), style.FontSize(10.5), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.SingleLine(true))
 					}
 					maxKw := min(len(item.Keywords), 3)
 					for i := 0; i < maxKw; i++ {
-						ui.Row(c).Padding(1, 5.5).Radius(4).Background(settingsGlassTint(p, 0.38, 0.30)).Children(func() {
-							ui.Text(c, item.Keywords[i]).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+						ui.Row().Style(style.Padding(1, 5.5), style.Radius(4), style.Background(func() style.Color { return settingsGlassTint(s.pal(), 0.38, 0.30) })).Children(func() {
+							ui.Text(item.Keywords[i]).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontSize(10), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.SingleLine(true))
 						})
 					}
 				})
 			})
 
 			// Right Action Strip
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+			ui.Row().Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true)).Children(func() {
 				extLink := item.RepositoryURL
 				if extLink == "" {
 					extLink = item.HomepageURL
@@ -943,15 +992,12 @@ func (s *desktop) settingsPiMarketplaceRow(c *ui.Context, p palette, pkg domain.
 					extLink = item.NPMURL
 				}
 				if extLink != "" {
-					linkBtn := ui.ButtonBase(c.Key("ext-pi-mkt-link-"+item.Name)).Label(s.trPair("Open package page", "打开主页")).
-						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-					if linkBtn.Hovered() {
-						linkBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-					} else {
-						linkBtn.Border(1, ui.Transparent)
-					}
+					linkBtn := ui.ButtonBase().Key("ext-pi-mkt-link-"+item.Name).Label(s.trPairSig("Open package page", "打开主页")).Style(
+						style.Width(26), style.Height(26), style.Radius(7), style.Align(style.Center), style.Justify(style.Center),
+						style.Cursor(style.CursorPointer), glassOptionRowStyle(s.pal, nil),
+					)
 					linkBtn.Children(func() {
-						ui.Icon(c, kubai.ExternalLink()).FontSize(12.5).TextColor(p.IconMuted)
+						ui.Icon(kubai.ExternalLink()).Style(style.FontSize(12.5), style.TextColor(func() style.Color { return s.pal().IconMuted }))
 					}).OnClick(func() {
 						openExternalURL(extLink)
 					})
@@ -959,137 +1005,115 @@ func (s *desktop) settingsPiMarketplaceRow(c *ui.Context, p palette, pkg domain.
 
 				if item.Installed {
 					if hasUpdate {
-						settingsGlassButton(c, p, "ext-pi-mkt-upd-"+item.Name, s.trPair("Update", "更新"), kubai.RefreshCw(), true, installing, false, func() {
+						settingsGlassButton(s.pal, "ext-pi-mkt-upd-"+item.Name, s.trPair("Update", "更新"), kubai.RefreshCw(), true, installing, false, func() {
 							s.updatePiMarketplacePackage(item)
 						})
 					}
-					settingsGlassButton(c, p, "ext-pi-mkt-manage-"+item.Name, s.trPair("Manage", "管理"), kubai.Sliders(), false, false, false, func() {
-						s.ext.piRuntimeSubTab = 1
+					settingsGlassButton(s.pal, "ext-pi-mkt-manage-"+item.Name, s.trPair("Manage", "管理"), kubai.Sliders(), false, false, false, func() {
+						s.setPiPluginsSubTab(1)
 						if item.InstalledKey != "" {
 							if s.ext.pluginExpanded == nil {
 								s.ext.pluginExpanded = map[string]bool{}
 							}
 							s.ext.pluginExpanded[item.InstalledKey] = true
+							s.bumpExt()
 						}
 					})
 				} else {
-					btnLabel := s.trPair("Check & Install", "检测并安装")
-					if expanded {
-						btnLabel = s.trPair("Hide check", "收起检测")
-					}
-					settingsGlassButton(c, p, "ext-pi-mkt-check-"+item.Name, btnLabel, kubai.ShieldCheck(), !expanded && effCompat.Level != domain.PiCompatIncompatible, checking, false, func() {
-						if expanded {
-							s.ext.piMarketExpandedPkg = ""
-						} else {
-							s.inspectPiMarketplacePackage(item, false)
+					btnLabel := func() string {
+						_ = rx.language.Get()
+						if expanded() {
+							return s.trPair("Hide check", "收起检测")
 						}
-					})
+						return s.trPair("Check & Install", "检测并安装")
+					}
+					settingsGlassButton(s.pal, "ext-pi-mkt-check-"+item.Name, btnLabel, kubai.ShieldCheck(), true, checking, false, toggleExpanded)
 				}
 			})
 		})
 
 		// Expandable Pre-Install Compatibility Inspection Drawer (inline under this card!)
-		s.animatedDisclosureBody(c, rowHost, "ext-pi-mkt-det-"+item.Name, expanded, expProg, func() {
-			ui.Column(c).FillWidth().Padding(0, 16, 13, 52).Gap(8).Children(func() {
-				if checking {
-					ui.Row(c).FillWidth().Padding(10, 12).Gap(8).Radius(10).AlignItems(ui.Center).
-						Background(settingsGlassTint(p, 0.44, 0.36)).Border(1, p.BorderSubtle).Children(func() {
-						ui.Icon(c, kubai.LoaderCircle()).FontSize(14).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, s.trPair(
-							"Fetching package.json manifest & running Kephal compatibility check…",
-							"正在拉取 package.json 清单并进行 Kephal 兼容性深度检测…",
-						)).FontSize(12).TextColor(p.TextMuted)
-					})
-					return
-				}
-				if checkErr != "" {
-					ui.Row(c).FillWidth().Padding(9, 12).Gap(8).Radius(10).AlignItems(ui.Center).Wrap().
-						Background(p.DangerSurface.Alpha(0.55)).Border(1, p.Danger.Alpha(0.30)).Children(func() {
-						ui.Icon(c, kubai.CircleAlert()).FontSize(13.5).TextColor(p.Danger).Shrink(0)
-						ui.Text(c, s.trPair("Compatibility check failed: ", "兼容性检测失败：")+checkErr).
-							FontSize(11.5).TextColor(p.Danger).Grow(1).MinWidth(0)
-						settingsGlassButton(c, p, "ext-pi-mkt-recheck-"+item.Name, s.trPair("Retry", "重试"), kubai.RefreshCw(), false, false, false, func() {
-							s.inspectPiMarketplacePackage(item, true)
+		s.animatedDisclosureBody("ext-pi-mkt-det-"+item.Name, expanded, expProg, func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(0, 16, 13, 52), style.Gap(8)).Children(func() {
+				ui.Dynamic(func() {
+					_ = rx.extRev.Get()
+					_ = rx.language.Get()
+					p := s.pal()
+					if checking() {
+						ui.Row().Style(style.Width(style.Fill), style.Padding(10, 12), style.Gap(8), style.Radius(10), style.Align(style.Center), style.Background(func() style.Color { return settingsGlassTint(s.pal(), 0.44, 0.36) }), style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().BorderSubtle })).Children(func() {
+							ui.Icon(kubai.LoaderCircle()).Style(style.FontSize(14), style.TextColor(func() style.Color { return s.pal().Accent }), style.NoShrink(true))
+							ui.Text(s.trPairSig(
+								"Fetching package.json manifest & running Kephal compatibility check…",
+								"正在拉取 package.json 清单并进行 Kephal 兼容性深度检测…",
+							)).Style(style.FontSize(12), style.TextColor(func() style.Color { return s.pal().TextMuted }))
 						})
-					})
-				}
-
-				var metaPtr *domain.PiCompatCheckResult
-				if hasCheck {
-					cp := cachedCheck
-					metaPtr = &cp
-				}
-				s.piCompatReportPanel(c, p, "mkt-"+item.Name, effCompat, metaPtr)
-
-				// Footer bar with install command preview, links, and explicit compatibility-aware install button
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-					ui.Row(c).Padding(3, 8).Gap(5).Radius(6).AlignItems(ui.Center).
-						Background(settingsGlassTint(p, 0.46, 0.36)).Border(1, p.BorderSubtle).Children(func() {
-						ui.Icon(c, kubai.Terminal()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-						ui.Text(c, item.Source).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine()
-					})
-					if item.NPMURL != "" {
-						settingsGlassButton(c, p, "ext-pi-mkt-npm-"+item.Name, "npm", kubai.ExternalLink(), false, false, false, func() {
-							openExternalURL(item.NPMURL)
+						return
+					}
+					if checkErr := s.ext.piMarketCompatErr[item.Name]; checkErr != "" {
+						ui.Row().Style(style.Width(style.Fill), style.Padding(9, 12), style.Gap(8), style.Radius(10), style.Align(style.Center), style.Wrap(true), style.Background(func() style.Color { return s.pal().DangerSurface.Alpha(0.55) }), style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().Danger.Alpha(0.30) })).Children(func() {
+							ui.Icon(kubai.CircleAlert()).Style(style.FontSize(13.5), style.TextColor(func() style.Color { return s.pal().Danger }), style.NoShrink(true))
+							ui.Text(s.trPair("Compatibility check failed: ", "兼容性检测失败：")+checkErr).
+								Style(style.FontSize(11.5), style.TextColor(func() style.Color { return s.pal().Danger }), style.Grow(1), style.MinWidth(0))
+							settingsGlassButton(s.pal, "ext-pi-mkt-recheck-"+item.Name, s.trPair("Retry", "重试"), kubai.RefreshCw(), false, false, false, func() {
+								s.inspectPiMarketplacePackage(item, true)
+							})
 						})
 					}
-					if item.RepositoryURL != "" {
-						settingsGlassButton(c, p, "ext-pi-mkt-repo-"+item.Name, "GitHub", kubai.ExternalLink(), false, false, false, func() {
-							openExternalURL(item.RepositoryURL)
-						})
-					}
-					ui.Spacer(c)
 
-					switch {
-					case item.Installed:
-						ui.Row(c).Padding(4, 10).Gap(4).Radius(999).AlignItems(ui.Center).
-							Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.28)).Children(func() {
-							ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
-							ui.Text(c, s.trPair("Installed privately", "已私有化安装")).FontSize(11).FontWeight(580).TextColor(p.Success).SingleLine()
-						})
-					case effCompat.HardBlocked:
-						lobeBtn(c, p, "ext-pi-mkt-blocked-"+item.Name, s.trPair("Blocked · Incompatible", "不可安装（不兼容）"), btnOpts{
-							Variant:  action.Default,
-							Size:     ltheme.Small,
-							Icon:     kubai.Ban(),
-							Danger:   true,
-							Disabled: true,
-						})
-					case effCompat.Level == domain.PiCompatIncompatible:
-						lobeBtn(c, p, "ext-pi-mkt-force-"+item.Name, s.trPair("Install anyway (not recommended)", "仍要强制安装（不推荐）"), btnOpts{
-							Variant: action.Default,
-							Size:    ltheme.Small,
-							Icon:    kubai.TriangleAlert(),
-							Danger:  true,
-							Loading: installing,
-						}).OnClick(func() {
-							s.installPiMarketplacePackage(item)
-						})
-					case effCompat.Level == domain.PiCompatPartial:
-						lobeBtn(c, p, "ext-pi-mkt-install-warn-"+item.Name, s.trPair("Install with caveats (0-intrusion)", "了解注意事项，私有安装"), btnOpts{
-							Variant: action.Primary,
-							Size:    ltheme.Small,
-							Icon:    kubai.Download(),
-							Loading: installing,
-						}).OnClick(func() {
-							s.installPiMarketplacePackage(item)
-						})
-					default:
-						lobeBtn(c, p, "ext-pi-mkt-install-"+item.Name, s.trPair("Install privately (0-intrusion)", "确认私有化安装（0 侵入）"), btnOpts{
-							Variant: action.Primary,
-							Size:    ltheme.Small,
-							Icon:    kubai.Download(),
-							Loading: installing,
-						}).OnClick(func() {
-							s.installPiMarketplacePackage(item)
-						})
+					var metaPtr *domain.PiCompatCheckResult
+					effCompat := item.Compat
+					if cached, ok := s.ext.piMarketCompatCache[item.Name]; ok {
+						metaPtr = &cached
+						effCompat = cached.Compat
 					}
+					s.piCompatReportPanel(p, "mkt-"+item.Name, effCompat, metaPtr)
+
+					// Footer bar with install command preview, links, and explicit compatibility-aware install button
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+						ui.Row().Style(style.Padding(3, 8), style.Gap(5), style.Radius(6), style.Align(style.Center), style.Background(func() style.Color { return settingsGlassTint(s.pal(), 0.46, 0.36) }), style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().BorderSubtle })).Children(func() {
+							ui.Icon(kubai.Terminal()).Style(style.FontSize(11), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.NoShrink(true))
+							ui.Text(item.Source).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontSize(11), style.TextColor(func() style.Color { return s.pal().TextMuted }), style.SingleLine(true))
+						})
+						if item.NPMURL != "" {
+							settingsGlassButton(s.pal, "ext-pi-mkt-npm-"+item.Name, "npm", kubai.ExternalLink(), false, false, false, func() {
+								openExternalURL(item.NPMURL)
+							})
+						}
+						if item.RepositoryURL != "" {
+							settingsGlassButton(s.pal, "ext-pi-mkt-repo-"+item.Name, "GitHub", kubai.ExternalLink(), false, false, false, func() {
+								openExternalURL(item.RepositoryURL)
+							})
+						}
+						ui.Spacer()
+
+						switch {
+						case item.Installed:
+							ui.Row().Style(style.Padding(4, 10), style.Gap(4), style.Radius(999), style.Align(style.Center), style.Background(func() style.Color { return s.pal().SuccessSurface }), style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().Success.Alpha(0.28) })).Children(func() {
+								ui.Icon(kubai.Check()).Style(style.FontSize(11), style.TextColor(func() style.Color { return s.pal().Success }))
+								ui.Text(s.trPairSig("Installed privately", "已私有化安装")).Style(style.FontSize(11), style.FontWeight(580), style.TextColor(func() style.Color { return s.pal().Success }), style.SingleLine(true))
+							})
+						case effCompat.HardBlocked:
+							nebulaDangerButton(s.pal, "ext-pi-mkt-blocked-"+item.Name, s.trPairSig("Blocked · Incompatible", "不可安装（不兼容）"), kubai.Ban(), 28, false, true, nil)
+						case effCompat.Level == domain.PiCompatIncompatible:
+							nebulaDangerButton(s.pal, "ext-pi-mkt-force-"+item.Name, s.trPairSig("Install anyway (not recommended)", "仍要强制安装（不推荐）"), kubai.TriangleAlert(), 28, false, installing, func() {
+								s.installPiMarketplacePackage(item)
+							})
+						case effCompat.Level == domain.PiCompatPartial:
+							nebulaGradientButton(s.pal, "ext-pi-mkt-install-warn-"+item.Name, s.trPairSig("Install with caveats (0-intrusion)", "了解注意事项，私有安装"), kubai.Download(), 28, installing, func() {
+								s.installPiMarketplacePackage(item)
+							})
+						default:
+							nebulaGradientButton(s.pal, "ext-pi-mkt-install-"+item.Name, s.trPairSig("Install privately (0-intrusion)", "确认私有化安装（0 侵入）"), kubai.Download(), 28, installing, func() {
+								s.installPiMarketplacePackage(item)
+							})
+						}
+					})
 				})
 			})
 		})
 
 		if dividerBelow {
-			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+			ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(func() style.Color { return s.pal().BorderSubtle }))
 		}
 	})
 }

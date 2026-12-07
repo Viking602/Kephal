@@ -233,7 +233,7 @@ type sessionView struct {
 	annotationsPopOpen       bool
 	annotationsFocusComposer bool
 	activeAnnotationPinID    string
-	list                     ui.ListState
+	rx                       *sessionSignals
 	timelineScroll           *ui.ScrollState
 	lastTimelineY            float32
 	listPinnedEnd            bool
@@ -301,6 +301,7 @@ func shortcut(key string) string {
 }
 
 type panelView struct {
+	rx                                         *panelSignals
 	dir                                        string
 	fileFilter                                 string
 	files                                      []workspace.FileNode
@@ -316,7 +317,7 @@ type panelView struct {
 	check                                      string
 	busy                                       bool
 	loaded, saving, listingChanges, binaryDiff bool
-	fileList, changeList                       ui.ListState
+	fileScroll, changeScroll                   *ui.ScrollState
 	requestFile                                string
 	mdPreview                                  bool
 	mdPreviewPath                              string
@@ -333,6 +334,8 @@ type panelView struct {
 }
 
 type desktop struct {
+	rx *desktopSignals
+
 	// msgAppear notes when each assistant message was first seen streaming (zero time:
 	// first seen already complete, e.g. history), so arrival motion never replays.
 	msgAppear map[string]time.Time
@@ -444,10 +447,10 @@ type desktop struct {
 	settingsTitleModelPopOpen    bool
 	settingsUIFontPopOpen        bool
 	settingsUIFontQuery          string
-	settingsUIFontList           ui.ListState
+	settingsUIFontScroll         *ui.ScrollState
 	settingsCodeFontPopOpen      bool
 	settingsCodeFontQuery        string
-	settingsCodeFontList         ui.ListState
+	settingsCodeFontScroll       *ui.ScrollState
 	titleGenInFlight             map[string]bool
 	runtimeSettings              domain.RuntimeSettings
 	settingsDraft                domain.RuntimeSettings
@@ -509,9 +512,8 @@ type desktop struct {
 	modelSearchFocus             bool
 	modelSelectedIdx             int
 	modelLastSearchKey           string
-	modelList                    ui.ListState
-	modelListScroll              ui.ScrollState
-	modelRailScroll              ui.ScrollState
+	modelListScroll              *ui.ScrollState
+	modelRailScroll              *ui.ScrollState
 	modelRailHoverRT             string
 	modelAgentMenuRT             string
 	modelManageOpen              bool
@@ -591,7 +593,7 @@ type desktop struct {
 	selectedSubagentID           string
 	page                         int
 	wsOpenTabs                   []int
-	wsTabScroll                  ui.ScrollState
+	wsTabScroll                  *ui.ScrollState
 	wsPrevPage                   int
 	wsExpanded                   bool
 	narrowPage                   int
@@ -717,9 +719,11 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 	if s.prefs.Settled == nil {
 		s.prefs.Settled = make(map[string]bool)
 	}
-	s.lastPrefs = clonePrefs(s.prefs)
-	s.selected = s.prefs.Thread
-	s.target.Store(s.selected)
+		s.rxInit()
+		s.lastPrefs = clonePrefs(s.prefs)
+		s.selected = s.prefs.Thread
+		s.rxInit().selected.Set(s.selected)
+		s.target.Store(s.selected)
 	var closeOnce sync.Once
 	shutdownAll := func() {
 		closeOnce.Do(func() {
@@ -796,7 +800,7 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 		go s.watch()
 		go func() {
 			name := localHostDisplayName(s.ctx)
-			s.post(func() { s.hostName = name })
+			s.post(func() { s.setHostName(name) })
 		}()
 	})
 	err := mygo.App.Run()
@@ -928,6 +932,7 @@ func (s *desktop) wake() {
 
 func (s *desktop) retryConnect() {
 	s.disconnectDismissed = false
+	s.rxInit().disconnectDismissed.Set(false)
 	if s.retryConnectCh != nil {
 		select {
 		case s.retryConnectCh <- struct{}{}:
@@ -951,10 +956,15 @@ func (s *desktop) watch() {
 			err := s.ensure(s.ctx)
 			if err != nil {
 				s.post(func() {
-					s.starting, s.connected = false, false
+					s.setStarting(false)
+					s.setConnected(false)
 					s.wasDisconnected = true
 					s.disconnectDismissed = false
 					s.reconnectedUntil = time.Time{}
+					rx := s.rxInit()
+					rx.wasDisconnected.Set(true)
+					rx.disconnectDismissed.Set(false)
+					rx.reconnectedUntil.Set(time.Time{})
 				})
 				if !s.wait(2 * time.Second) {
 					return
@@ -966,11 +976,16 @@ func (s *desktop) watch() {
 			clear(cursors)
 			dirty = nil
 			s.post(func() {
+				rx := s.rxInit()
 				if s.wasDisconnected {
 					s.reconnectedUntil = time.Now().Add(2 * time.Second)
+					rx.reconnectedUntil.Set(s.reconnectedUntil)
 				}
-				s.connected, s.wasDisconnected, s.disconnectDismissed = true, false, false
-				s.notice = ""
+				s.setConnected(true)
+				s.wasDisconnected, s.disconnectDismissed = false, false
+				rx.wasDisconnected.Set(false)
+				rx.disconnectDismissed.Set(false)
+				s.setNotice("")
 				s.loadSettings()
 				s.loadInstallStatus()
 				s.loadAuthStatus()
@@ -996,10 +1011,15 @@ func (s *desktop) watch() {
 		if err := s.client.Call(s.ctx, "snapshot", "", reqParams, &snap); err != nil {
 			attached = false
 			s.post(func() {
-				s.starting, s.connected = false, false
+				s.setStarting(false)
+				s.setConnected(false)
 				s.wasDisconnected = true
 				s.disconnectDismissed = false
 				s.reconnectedUntil = time.Time{}
+				rx := s.rxInit()
+				rx.wasDisconnected.Set(true)
+				rx.disconnectDismissed.Set(false)
+				rx.reconnectedUntil.Set(time.Time{})
 			})
 			if !s.wait(time.Second) {
 				return
@@ -1063,10 +1083,14 @@ func (s *desktop) follow(id string, seq int64) (bool, []string) {
 				return true, nil
 			}
 			s.post(func() {
-				s.connected = false
+				s.setConnected(false)
 				s.wasDisconnected = true
 				s.disconnectDismissed = false
 				s.reconnectedUntil = time.Time{}
+				rx := s.rxInit()
+				rx.wasDisconnected.Set(true)
+				rx.disconnectDismissed.Set(false)
+				rx.reconnectedUntil.Set(time.Time{})
 			})
 			return false, nil
 		}
@@ -1242,9 +1266,10 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 		defer func() {
 			// The first snapshot may pick a fallback thread. Wait for that
 			// thread's own snapshot before revealing its conversation.
-			s.starting = s.selected != "" && s.selected != id
+			s.setStarting(s.selected != "" && s.selected != id)
 		}()
 	}
+	prevSnap := s.snapshot
 	if !slices.EqualFunc(s.snapshot.Runs, snap.Runs, sameTimelineRun) {
 		s.runsChanged()
 	}
@@ -1254,19 +1279,21 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 	// would otherwise keep a second set of entries and stale output alive.
 	s.snapshot.Timeline = nil
 	s.snapshot.ExtraTimelines = nil
+	s.syncSnapshotSignals(prevSnap, s.snapshot)
 	if s.filterProject != "" && s.projectFor(s.filterProject).ID == "" {
 		s.filterProject = ""
+		s.rxInit().filterProject.Set("")
 	}
 	if s.project != "" && s.projectFor(s.project).ID == "" {
-		s.project = ""
+		s.setProject("")
 	}
 	if s.project == "" && len(snap.Projects) > 0 {
-		s.project = snap.Projects[0].ID
+		s.setProject(snap.Projects[0].ID)
 	}
 	if s.selected != "" {
 		if _, ok := s.current(); !ok {
 			s.closeSessionSidePanels()
-			s.selected = ""
+			s.setSelected("")
 			s.prefs.Thread = ""
 			s.target.Store("")
 			if first, ok := s.firstActiveThread(""); ok && !s.composingNew && s.workbench.mode == workbenchSessions {
@@ -1287,7 +1314,7 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 			s.refreshBrowserState(t.ID, &s.panel(t.ID).browser)
 		}
 		if s.project == "" {
-			s.project = t.ProjectID
+			s.setProject(t.ProjectID)
 		}
 		view := s.session(t.ID)
 		wasLoaded := view.timelineLoaded
@@ -1295,8 +1322,9 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 			view.savedDraft, view.loadedDraft = t.Draft, true
 			view.savedDelegations = cloneAgentMentionsUI(t.DraftDelegations)
 			if !view.editingDraft {
-				view.draft = t.Draft
+				view.setDraft(t.Draft)
 				view.delegations = cloneAgentMentionsUI(t.DraftDelegations)
+				view.rxInit().delegations.Set(view.delegations)
 			}
 			s.refreshPanel()
 			if s.prefs.BottomTab == 1 {
@@ -1306,6 +1334,11 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 		view.applyTimeline(domain.ThreadTimeline{Entries: snap.Timeline, HasOlder: snap.HasOlder, Delta: snap.TimelineDelta})
 		view.timelineLoaded = true
 		view.loadingSince = time.Time{}
+		activeRunID := ""
+		if ar, hasActive := s.active(t.ID); hasActive {
+			activeRunID = ar.ID
+		}
+		view.syncTimelineSignals(activeRunID)
 		if s.isBackgroundFrameStalled(time.Now()) {
 			s.bgStalledUpdates++
 			s.syncBackgroundSnapshot(t.ID, view)
@@ -1362,6 +1395,11 @@ func (s *desktop) applyBackgroundThreadTimeline(threadID string, tl domain.Threa
 		}
 	}
 	s.syncBackgroundSnapshot(threadID, view)
+	activeRunID := ""
+	if ar, hasActive := s.active(threadID); hasActive {
+		activeRunID = ar.ID
+	}
+	view.syncTimelineSignals(activeRunID)
 }
 
 const backgroundFrameStallThreshold = 400 * time.Millisecond
@@ -1370,51 +1408,48 @@ func (s *desktop) attachWindowLifecycleTracking() {
 	if s.win == nil {
 		return
 	}
+	rx := s.rxInit()
 	s.windowStateInit = true
 	s.windowFocused = true
 	s.windowHidden = s.win.IsMinimized()
 	s.winMaximized = s.win.IsMaximized()
 	s.winFullScreen = s.win.IsFullScreen()
+	rx.windowFocused.Set(true)
+	rx.windowHidden.Set(s.windowHidden)
+	rx.winMaximized.Set(s.winMaximized)
+	rx.winFullScreen.Set(s.winFullScreen)
 	s.win.OnFocus(func() { s.onWindowFocused() })
 	s.win.OnBlur(func() {
 		s.windowStateInit = true
 		s.windowFocused = false
-		if s.win != nil {
-			s.win.Invalidate()
-		}
+		rx.windowFocused.Set(false)
 	})
 	s.win.OnMinimize(func() {
 		s.windowStateInit = true
 		s.windowHidden = true
+		rx.windowHidden.Set(true)
 	})
 	s.win.OnRestore(func() { s.onWindowRestored() })
 	s.win.OnMaximize(func() {
 		s.winMaximized = true
-		if s.win != nil {
-			s.win.Invalidate()
-		}
+		rx.winMaximized.Set(true)
 	})
 	s.win.OnUnmaximize(func() {
 		s.winMaximized = false
-		if s.win != nil {
-			s.win.Invalidate()
-		}
+		rx.winMaximized.Set(false)
 	})
 	s.win.OnEnterFullScreen(func() {
 		s.winFullScreen = true
-		if s.win != nil {
-			s.win.Invalidate()
-		}
+		rx.winFullScreen.Set(true)
 	})
 	s.win.OnLeaveFullScreen(func() {
 		s.winFullScreen = false
-		if s.win != nil {
-			s.win.Invalidate()
-		}
+		rx.winFullScreen.Set(false)
 	})
 }
 
 func (s *desktop) onWindowFocused() {
+	rx := s.rxInit()
 	s.windowStateInit = true
 	s.windowFocused = true
 	if s.win != nil {
@@ -1423,18 +1458,16 @@ func (s *desktop) onWindowFocused() {
 	if !s.windowHidden && s.shouldSnapOnResume(time.Now()) {
 		s.bgResumeSnap = true
 	}
-	if s.win != nil {
-		s.win.Invalidate()
-	}
+	rx.windowFocused.Set(true)
+	rx.windowHidden.Set(s.windowHidden)
 }
 
 func (s *desktop) onWindowRestored() {
+	rx := s.rxInit()
 	s.windowStateInit = true
 	s.windowHidden = false
 	s.bgResumeSnap = true
-	if s.win != nil {
-		s.win.Invalidate()
-	}
+	rx.windowHidden.Set(false)
 }
 
 func (s *desktop) isBackgroundFrameStalled(wallNow time.Time) bool {
@@ -1454,46 +1487,39 @@ func (s *desktop) shouldSnapOnResume(wallNow time.Time) bool {
 	return !s.lastViewWallAt.IsZero() && wallNow.Sub(s.lastViewWallAt) >= backgroundFrameStallThreshold
 }
 
-func (s *desktop) beginViewFrame(c *ui.Context) {
-	now := c.Now()
-	hidden := c.WindowHidden()
-	active := c.WindowActive()
-	wasHidden := s.windowHidden
-	wasFocused := s.windowFocused
-	inited := s.windowStateInit
-
-	s.windowStateInit = true
-	s.windowHidden = hidden
-	s.windowFocused = active
-
-	var frameGap time.Duration
-	if !s.lastViewFrameAt.IsZero() {
-		frameGap = now.Sub(s.lastViewFrameAt)
-	}
-	wokeFromHidden := wasHidden && !hidden
-	wokeFromUnfocusedStall := inited && !wasFocused && active &&
-		(s.bgStalledUpdates > 0 || frameGap >= backgroundFrameStallThreshold)
-	// While unfocused & occluded (e.g. Windows DWM 1-FPS DXGI wait behind a maximized window),
-	// snap each throttled tick straight to current state instead of accumulating catch-up backlog.
-	occludedTick := inited && !active && !hidden && frameGap >= backgroundFrameStallThreshold
-
-	if wokeFromHidden || wokeFromUnfocusedStall || occludedTick {
-		s.bgResumeSnap = true
-	}
-	if !hidden {
-		s.lastViewFrameAt = now
-		s.lastViewWallAt = time.Now()
-		s.bgStalledUpdates = 0
-	}
-}
-
-func (s *desktop) endViewFrame() {
-	if !s.windowHidden {
-		s.bgResumeSnap = false
-		if v := s.sessions[s.selected]; v != nil {
-			v.snapStreamOnEnter = false
+// attachViewLifecycleWatch syncs MyGo 1.0's reactive WindowHidden/WindowActive readers
+// with desktop's background stall tracking.
+func (s *desktop) attachViewLifecycleWatch(c *ui.Context) {
+	rx := s.rxInit()
+	type winState struct{ hidden, active bool }
+	ui.Watch(func() winState {
+		return winState{hidden: c.WindowHidden().Get(), active: c.WindowActive().Get()}
+	}, func(cur, prev winState) {
+		now := c.Now()
+		wasHidden := s.windowHidden
+		wasFocused := s.windowFocused
+		inited := s.windowStateInit
+		s.windowStateInit = true
+		s.windowHidden = cur.hidden
+		s.windowFocused = cur.active
+		rx.windowHidden.Set(cur.hidden)
+		rx.windowFocused.Set(cur.active)
+		var frameGap time.Duration
+		if !s.lastViewFrameAt.IsZero() {
+			frameGap = now.Sub(s.lastViewFrameAt)
 		}
-	}
+		wokeFromHidden := wasHidden && !cur.hidden
+		wokeFromUnfocusedStall := inited && !wasFocused && cur.active &&
+			(s.bgStalledUpdates > 0 || frameGap >= backgroundFrameStallThreshold)
+		if wokeFromHidden || wokeFromUnfocusedStall {
+			s.bgResumeSnap = true
+		}
+		if !cur.hidden {
+			s.lastViewFrameAt = now
+			s.lastViewWallAt = time.Now()
+			s.bgStalledUpdates = 0
+		}
+	})
 }
 
 // syncBackgroundSnapshot keeps session arrival/settle state current while the UI frame
@@ -1570,7 +1596,9 @@ func (s *desktop) session(id string) *sessionView {
 		s.sessions = make(map[string]*sessionView)
 	}
 	if s.sessions[id] == nil {
-		s.sessions[id] = &sessionView{expanded: make(map[string]bool)}
+		v := &sessionView{expanded: make(map[string]bool), timelineScroll: ui.NewScrollState()}
+		v.rxInit()
+		s.sessions[id] = v
 	}
 	return s.sessions[id]
 }
@@ -1580,7 +1608,9 @@ func (s *desktop) panel(id string) *panelView {
 		s.panels = make(map[string]*panelView)
 	}
 	if s.panels[id] == nil {
-		s.panels[id] = &panelView{dir: "."}
+		pv := &panelView{dir: ".", fileScroll: ui.NewScrollState(), changeScroll: ui.NewScrollState()}
+		pv.rxInit()
+		s.panels[id] = pv
 	}
 	return s.panels[id]
 }
@@ -1624,13 +1654,14 @@ func (s *desktop) displayHostName() string {
 // (subagent panel, right workspace inspector, bottom terminal/verification drawer,
 // and image viewer) so panels from one thread never leak into another thread.
 func (s *desktop) closeSessionSidePanels() {
-	s.subagentPanelOpen = false
-	s.selectedSubagentID = ""
-	s.subagentFilterAgent = ""
-	s.prefs.ShowWorkspace = false
-	s.wsExpanded = false
-	s.prefs.ShowChecks = false
+	s.setSubagentPanelOpen(false)
+	s.setSelectedSubagentID("")
+	s.setSubagentFilterAgent("")
+	s.setShowWorkspace(false)
+	s.setWsExpanded(false)
+	s.setShowChecks(false)
 	s.imageViewer.open = false
+	s.rxInit().imageViewerOpen.Set(false)
 	s.panelResetAnim = true
 }
 

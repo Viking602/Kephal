@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	"kephal/internal/domain"
@@ -39,29 +40,50 @@ func (reset codexQuotaResetView) quotaSynced(quota *agent.QuotaInfo) bool {
 	return quota.ResetCredits != reset.beforeCredits || known >= quota.ResetCredits
 }
 
-func (s *desktop) codexQuotaResetButton(c *ui.Context, p palette, account *agent.AccountInfo, quota *agent.QuotaInfo) {
-	reset := s.codexQuotaReset
-	count := 0
-	if quota != nil {
-		count = quota.ResetCredits
-	}
-	label := fmt.Sprintf("%s ×%d", s.tr("Quota resets"), count)
-	if !reset.busy && reset.request.MatchesAccount(account) {
-		label = s.tr("Retry quota reset")
-		if reset.confirmed {
-			label = s.tr("Sync reset result")
+func (s *desktop) codexQuotaResetButton(p palette, account *agent.AccountInfo, quota *agent.QuotaInfo) {
+	rx := s.rxInit()
+	ui.Dynamic(func() {
+		_ = rx.codexQuotaResetRev.Get()
+		probesRev := rx.probesRev.Get()
+		connected := rx.connected.Get()
+		_ = rx.language.Get()
+		curP := p
+		if rx.viewBound {
+			curP = s.pal()
 		}
-	}
-	canReset := account != nil && account.LoggedIn && account.AuthMethod == "chatgpt" && account.Email != ""
-	minWidth := float32(132)
-	if s.isZH() {
-		minWidth = 108
-	}
-	button := settingsGlassButton(c, p, "codex-quota-reset", label, kubai.RotateCcw(), false, reset.busy,
-		!canReset || !s.connected || s.ctx == nil, s.requestCodexQuotaReset).
-		Height(26).MinWidth(minWidth).
-		Transition(ui.ElementTransition{Duration: p.Transition.Duration, Ease: p.Transition.Ease, Colors: true})
-	overlay.Tooltip(c, button, s.tr("Codex reset cards"), overlay.TooltipProps{})
+		acc, q := account, quota
+		if probesRev > 0 {
+			if info, ok := s.probes["codex"]; ok {
+				if info.Account != nil {
+					acc = info.Account
+				}
+				if info.Quota != nil {
+					q = info.Quota
+				}
+			}
+		}
+		reset := s.codexQuotaReset
+		count := 0
+		if q != nil {
+			count = q.ResetCredits
+		}
+		label := fmt.Sprintf("%s ×%d", s.tr("Quota resets"), count)
+		if !reset.busy && reset.request.MatchesAccount(acc) {
+			label = s.tr("Retry quota reset")
+			if reset.confirmed {
+				label = s.tr("Sync reset result")
+			}
+		}
+		canReset := acc != nil && acc.LoggedIn && acc.AuthMethod == "chatgpt" && acc.Email != ""
+		minWidth := float32(132)
+		if s.isZH() {
+			minWidth = 108
+		}
+		button := settingsGlassButton(curP, "codex-quota-reset", label, kubai.RotateCcw(), false, reset.busy,
+			!canReset || !connected || s.ctx == nil, s.requestCodexQuotaReset).
+			Style(style.Height(26), style.MinWidth(minWidth), curP.TransitionAttr)
+		overlay.Tooltip(button, s.tr("Codex reset cards"), overlay.TooltipProps{})
+	})
 }
 
 func (s *desktop) requestCodexQuotaReset() {
@@ -83,6 +105,7 @@ func (s *desktop) requestCodexQuotaReset() {
 		return
 	}
 	s.codexQuotaResetPicker = codexQuotaResetPicker{open: true, account: account}
+	s.bumpCodexQuotaReset()
 	if len(info.Quota.ResetCards) == 0 {
 		s.probeManualQuota("codex")
 	}
@@ -94,6 +117,7 @@ func (s *desktop) confirmCodexQuotaResetCard(card agent.QuotaResetCredit) {
 	request.CreditID = card.ID
 	request.IdempotencyKey = domain.ID()
 	picker.open = false
+	s.bumpCodexQuotaReset()
 	identity := request.Email
 	if request.Workspace != "" {
 		identity += " · " + request.Workspace
@@ -110,6 +134,7 @@ func (s *desktop) confirmCodexQuotaResetCard(card agent.QuotaResetCredit) {
 	s.askWithPath(s.tr("Reset Codex usage"), message, identity,
 		s.tr("Use one reset"), func() { s.startCodexQuotaReset(request) })
 	s.confirmIcon = kubai.RotateCcw()
+	s.bumpConfirm()
 }
 
 func (s *desktop) startCodexQuotaReset(request agent.QuotaResetParams) {
@@ -142,6 +167,7 @@ func (s *desktop) startCodexQuotaReset(request agent.QuotaResetParams) {
 		s.codexQuotaReset = codexQuotaResetView{request: request, beforeCredits: info.Quota.ResetCredits}
 	}
 	s.codexQuotaReset.busy = true
+	s.bumpCodexQuotaReset()
 	go func() {
 		var result agent.QuotaResetResult
 		err := s.client.Call(s.ctx, "codex.quota.reset", "", request, &result)
@@ -152,6 +178,7 @@ func (s *desktop) startCodexQuotaReset(request agent.QuotaResetParams) {
 func (s *desktop) finishCodexQuotaReset(result agent.QuotaResetResult, err error) {
 	reset := &s.codexQuotaReset
 	reset.busy = false
+	defer s.bumpCodexQuotaReset()
 	info := s.probes["codex"]
 	if !reset.request.MatchesAccount(info.Account) {
 		*reset = codexQuotaResetView{}
@@ -164,6 +191,7 @@ func (s *desktop) finishCodexQuotaReset(result agent.QuotaResetResult, err error
 	if result.Quota != nil {
 		info.Quota = result.Quota
 		s.probes["codex"] = info
+		s.bumpProbes()
 	}
 	switch result.Outcome {
 	case agent.QuotaResetApplied, agent.QuotaResetAlreadyRedeemed:

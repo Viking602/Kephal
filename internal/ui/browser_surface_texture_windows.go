@@ -3,8 +3,8 @@ package ui
 import (
 	"kephal/internal/browser"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/kephalimage"
+	"github.com/egoist/mygo/ui"
 )
 
 func updateBrowserTexture(old ui.ImageSource, frame browser.TextureFrame) (ui.ImageSource, bool) {

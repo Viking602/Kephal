@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"kephal/internal/domain"
@@ -330,7 +331,7 @@ func TestWallpaperEndToEndThemesClarityAndEffects(t *testing.T) {
 	} {
 		t.Run(tc.theme+"-"+tc.appearance, func(t *testing.T) {
 			s := buildScene(tc.theme, tc.appearance)
-			tt := ui.NewTester(s.view, 1360, 860)
+			tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, ReduceTransparency: false, TextScale: 1})
 			tt.Frame()
@@ -342,30 +343,32 @@ func TestWallpaperEndToEndThemesClarityAndEffects(t *testing.T) {
 			if err != nil {
 				t.Fatalf("import vivid wallpaper: %v", err)
 			}
-			s.applyCustomWallpaperPath(imported)
-			s.prefs.setWallpaperBlur(0) // sharp wallpaper to isolate GlassTransparency axis first
+			viewContext.Post(func() {
+				s.applyCustomWallpaperPath(imported)
+				s.setWallpaperBlurPref(0) // sharp wallpaper to isolate GlassTransparency axis first
+			})
 
 			// 1. Axis A: Global GlassTransparency (0% solid -> 60% default -> 100% crystal) reveals wallpaper monotonically!
-			s.prefs.setGlassTransparency(0)
+			viewContext.Post(func() { s.setGlassTransparencyPref(0) })
 			tt.Frame()
 			tt.Advance(220 * time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("%s/%s 0%% glass must settle strictly to 0 FPS", tc.theme, tc.appearance)
 			}
 			imgG0 := tt.Image()
 
-			s.prefs.setGlassTransparency(defaultGlassTransparency)
+			viewContext.Post(func() { s.setGlassTransparencyPref(defaultGlassTransparency) })
 			tt.Frame()
 			tt.Advance(220 * time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("%s/%s 60%% glass must settle strictly to 0 FPS", tc.theme, tc.appearance)
 			}
 			imgG60 := tt.Image()
 
-			s.prefs.setGlassTransparency(100)
+			viewContext.Post(func() { s.setGlassTransparencyPref(100) })
 			tt.Frame()
 			tt.Advance(220 * time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("%s/%s 100%% glass must settle strictly to 0 FPS", tc.theme, tc.appearance)
 			}
 			imgG100 := tt.Image()
@@ -385,21 +388,23 @@ func TestWallpaperEndToEndThemesClarityAndEffects(t *testing.T) {
 			}
 
 			// 2. Axis B: Independent WallpaperBlur (0% sharp -> 25% default -> 100% deep bokeh) strictly softens edges!
-			s.prefs.setGlassTransparency(85)
-			s.prefs.setWallpaperBlur(0)
+			viewContext.Post(func() {
+				s.setGlassTransparencyPref(85)
+				s.setWallpaperBlurPref(0)
+			})
 			tt.Frame()
 			tt.Advance(220 * time.Millisecond)
 			imgB0 := tt.Image()
 
-			s.prefs.setWallpaperBlur(defaultWallpaperBlur)
+			viewContext.Post(func() { s.setWallpaperBlurPref(defaultWallpaperBlur) })
 			tt.Frame()
 			tt.Advance(220 * time.Millisecond)
 			imgB25 := tt.Image()
 
-			s.prefs.setWallpaperBlur(100)
+			viewContext.Post(func() { s.setWallpaperBlurPref(100) })
 			tt.Frame()
 			tt.Advance(220 * time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("%s/%s 100%% blur must settle strictly to 0 FPS", tc.theme, tc.appearance)
 			}
 			imgB100 := tt.Image()
@@ -413,10 +418,10 @@ func TestWallpaperEndToEndThemesClarityAndEffects(t *testing.T) {
 			}
 
 			// 3. Global GlassTransparency == 0% hides wallpaper cleanly back to solid opaque theme.
-			s.prefs.setGlassTransparency(0)
+			viewContext.Post(func() { s.setGlassTransparencyPref(0) })
 			tt.Frame()
 			imgSolidWP := tt.Image()
-			s.prefs.Wallpaper = ""
+			viewContext.Post(func() { s.setWallpaperPref("") })
 			tt.Frame()
 			imgSolidNoWP := tt.Image()
 			if dSolid := avgRegionRGBDiff(imgSolidWP, imgSolidNoWP, 340, 140, 1260, 640, 12); dSolid > 0.5 {
@@ -424,12 +429,14 @@ func TestWallpaperEndToEndThemesClarityAndEffects(t *testing.T) {
 			}
 
 			// 4. System ReduceTransparency also cleanly hides wallpaper (accessibility preserved).
-			s.prefs.Wallpaper = imported
-			s.prefs.setGlassTransparency(defaultGlassTransparency)
+			viewContext.Post(func() {
+				s.setWallpaperPref(imported)
+				s.setGlassTransparencyPref(defaultGlassTransparency)
+			})
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, ReduceTransparency: true, TextScale: 1})
 			tt.Frame()
 			imgRedTransWP := tt.Image()
-			s.prefs.Wallpaper = ""
+			viewContext.Post(func() { s.setWallpaperPref("") })
 			tt.Frame()
 			imgRedTransNoWP := tt.Image()
 			if dRT := avgRegionRGBDiff(imgRedTransWP, imgRedTransNoWP, 340, 140, 1260, 640, 12); dRT > 0.5 {
@@ -437,12 +444,19 @@ func TestWallpaperEndToEndThemesClarityAndEffects(t *testing.T) {
 			}
 
 			// 5. Theme reveal circular wave works cleanly with wallpaper active and settles to 0 FPS.
-			s.prefs.Wallpaper = imported
-			s.prefs.ReduceMotion = false
+			viewContext.Post(func() {
+				s.setWallpaperPref(imported)
+				s.setReduceMotionPref(false)
+			})
 			tt.SetPreferences(ui.Preferences{ReduceMotion: false, ReduceTransparency: false, TextScale: 1})
 			tt.Frame()
-			pNow := resolvePalette(tc.theme, tc.appearance == "dark", ui.Preferences{})
-			s.toggleAppearanceFrom(&ui.Context{}, pNow, ui.Rect{X: 20, Y: 800, W: 28, H: 28})
+			label := s.tr("Switch to dark mode")
+			if tc.appearance == "dark" {
+				label = s.tr("Switch to light mode")
+			}
+			if err := tt.Click(label); err != nil {
+				t.Fatal(err)
+			}
 			if !s.themeWave.active {
 				t.Fatalf("%s/%s expected theme reveal wave to activate", tc.theme, tc.appearance)
 			}
@@ -510,7 +524,7 @@ func TestWallpaperEndToEndThemesClarityAndEffects(t *testing.T) {
 		s := buildScene("spring-missive", "light")
 		s.settings = true
 		s.settingsTab = 0
-		tt := ui.NewTester(s.view, 1360, 860)
+		tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, ReduceTransparency: false, TextScale: 1})
 		tt.Frame()
@@ -532,7 +546,7 @@ func TestWallpaperEndToEndThemesClarityAndEffects(t *testing.T) {
 		}
 
 		// Scroll down to bring Wallpaper blur, text clarity & fit controls into full view.
-		tt.Scroll(700, 500, 0, 440)
+		tt.Scroll(ui.Point{X: 700, Y: 500}, 0, 440)
 		tt.Frame()
 		tt.Advance(240 * time.Millisecond)
 		saveShotIfRequested(t, "settings-text-clarity-light", tt.Image())
@@ -551,7 +565,7 @@ func TestWallpaperEndToEndThemesClarityAndEffects(t *testing.T) {
 		}
 
 		// Mutate blur and click Reset button to restore default 25%.
-		s.prefs.setWallpaperBlur(80)
+		viewContext.Post(func() { s.setWallpaperBlurPref(80) })
 		tt.Frame()
 		if _, ok := tt.Find("80%"); !ok {
 			t.Fatal("expected updated wallpaper blur readout 80%")
@@ -565,7 +579,7 @@ func TestWallpaperEndToEndThemesClarityAndEffects(t *testing.T) {
 		}
 
 		// Mutate text clarity and click Reset button to restore default 50%.
-		s.prefs.setWallpaperTextClarity(90)
+		viewContext.Post(func() { s.setWallpaperTextClarityPref(90) })
 		tt.Frame()
 		if _, ok := tt.Find("90%"); !ok {
 			t.Fatal("expected updated text clarity readout 90%")
@@ -588,7 +602,7 @@ func TestWallpaperEndToEndThemesClarityAndEffects(t *testing.T) {
 		}
 
 		// When global glass transparency is 0%, verify the one-click "恢复 60% 毛玻璃" helper appears and works.
-		s.prefs.setGlassTransparency(0)
+		viewContext.Post(func() { s.setGlassTransparencyPref(0) })
 		tt.Frame()
 		if err := tt.Click("恢复 60% 毛玻璃"); err != nil {
 			t.Fatalf("click restore 60%% glass helper: %v", err)
@@ -599,13 +613,13 @@ func TestWallpaperEndToEndThemesClarityAndEffects(t *testing.T) {
 			t.Fatalf("expected helper button to restore %d%% glass transparency, got %d%%", defaultGlassTransparency, s.prefs.glassTransparency())
 		}
 		tt.Advance(4 * time.Second)
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("expected Settings wallpaper page to settle strictly to 0 FPS")
 		}
 	})
 }
 
-func colorLuma(c ui.Color) float64 {
+func colorLuma(c style.Color) float64 {
 	return 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
 }
 
@@ -686,7 +700,7 @@ func TestWallpaperTextClarityOpticalAndReadability(t *testing.T) {
 		mdMain0 := chatMarkdownThemeForClarity(&tk, true, false, 14, 1.64, "", "", 0)
 		mdMain100 := chatMarkdownThemeForClarity(&tk, true, false, 14, 1.64, "", "", 1.0)
 
-		for name, levels := range map[string][3]ui.Color{
+		for name, levels := range map[string][3]style.Color{
 			"main":      {c0.Text, c50.Text, c100.Text},
 			"secondary": {c0.TextMuted, c50.TextMuted, c100.TextMuted},
 			"metadata":  {c0.TextSubtle, c50.TextSubtle, c100.TextSubtle},
@@ -752,21 +766,21 @@ func TestWallpaperTextClarityOpticalAndReadability(t *testing.T) {
 				t.Fatalf("import scenic wallpaper: %v", err)
 			}
 			s.applyCustomWallpaperPath(imported)
-			s.prefs.setGlassTransparency(85)
-			s.prefs.setWallpaperBlur(0)
+			s.setGlassTransparencyPref(85)
+			s.setWallpaperBlurPref(0)
 
-			tt := ui.NewTester(s.view, 1360, 860)
+			tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, ReduceTransparency: false, TextScale: 1})
 			tt.Frame()
 			tt.Advance(240 * time.Millisecond)
 
 			renderAt := func(clarity int) *image.RGBA {
-				s.prefs.setWallpaperTextClarity(clarity)
+				viewContext.Post(func() { s.setWallpaperTextClarityPref(clarity) })
 				tt.Frame()
 				tt.Advance(240 * time.Millisecond)
 				tt.Advance(4 * time.Second)
-				if tt.FramePending() {
+				if tt.FrameRequested() {
 					t.Fatalf("%s clarity=%d%% must settle strictly to 0 FPS", appearance, clarity)
 				}
 				img := tt.Image()

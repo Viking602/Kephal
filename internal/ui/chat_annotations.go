@@ -2,8 +2,10 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
@@ -11,6 +13,16 @@ import (
 	"kephal/internal/domain"
 	"kephal/internal/ui/kubai"
 )
+
+func syncSessionAnnotations(v *sessionView) {
+	if v == nil {
+		return
+	}
+	vrx := v.rxInit()
+	vrx.annotations.Set(slices.Clone(v.annotations))
+	vrx.annotationsPopOpen.Set(v.annotationsPopOpen)
+	vrx.activeAnnotationPinID.Set(v.activeAnnotationPinID)
+}
 
 func (s *desktop) resolveAnnotationThreadID(threadID string) string {
 	if id := strings.TrimSpace(threadID); id != "" {
@@ -58,6 +70,7 @@ func (s *desktop) addSelectionAnnotation(threadID, sourceKey, quote string, anch
 	v.annotationsGen++
 	v.annotationsFocusComposer = true
 	v.activeAnnotationPinID = ""
+	syncSessionAnnotations(v)
 	return id
 }
 
@@ -87,6 +100,7 @@ func (s *desktop) removeSelectionAnnotation(threadID, annID string) {
 	if len(v.annotations) == 0 {
 		v.annotationsPopOpen = false
 	}
+	syncSessionAnnotations(v)
 }
 
 func (s *desktop) clearSelectionAnnotations(threadID string) {
@@ -102,6 +116,7 @@ func (s *desktop) clearSelectionAnnotations(threadID string) {
 	v.annotationsGen++
 	v.annotationsPopOpen = false
 	v.activeAnnotationPinID = ""
+	syncSessionAnnotations(v)
 }
 
 func blockquoteLines(quote string) string {
@@ -153,211 +168,434 @@ func (s *desktop) annotationCountLabel(n int) string {
 	return fmt.Sprintf(s.tr("%d comments"), n)
 }
 
-func (s *desktop) composerAnnotationsStrip(c *ui.Context, p palette, t domain.Thread, v *sessionView) {
-	if v == nil || len(v.annotations) == 0 {
+func (s *desktop) composerAnnotationsStrip(_ palette, t domain.Thread, v *sessionView) {
+	if v == nil {
 		return
 	}
-	lbl := s.annotationCountLabel(len(v.annotations))
-	ui.Row(c.Key("composer-ann-strip-"+t.ID)).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-		btn := ui.ButtonBase(c.Key("composer-annotations-"+t.ID)).Label(lbl).
-			Height(28).Padding(0, 10).Gap(6).Radius(10).
-			AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-		if btn.Hovered() || v.annotationsPopOpen {
-			btn.Background(settingsGlassHoverBg(p)).Border(1, p.Accent.Alpha(0.45))
-		} else {
-			btn.Background(settingsGlassTint(p, 0.72, 0.42)).Border(1, p.Border).
-				Shadow(0, 1, 3, 0, p.Shadow.Alpha(0.35))
-		}
-		icCol := p.TextMuted
-		if btn.Hovered() || v.annotationsPopOpen {
-			icCol = p.Accent
-		}
-		btn.Children(func() {
-			ui.Icon(c, kubai.MessageSquare()).Size(13, 13).FontSize(13).TextColor(icCol).Shrink(0)
-			ui.Text(c, lbl).FontSize(12).FontWeight(560).TextColor(p.Text).SingleLine()
-		}).OnClick(func() {
-			v.annotationsPopOpen = !v.annotationsPopOpen
-		})
+	vrx := v.rxInit()
+	ui.Watch(vrx.annotationsPopOpen.Get, func(open, _ bool) {
+		v.annotationsPopOpen = open
+	})
 
-		ui.PopoverBase(c.Key("composer-annotations-pop-"+t.ID), btn, &v.annotationsPopOpen, func(panel ui.Element) {
-			panel.AttachTo(btn, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 8, 0).AttachedOrigin()
-			panel.Width(364).Radius(14).
-				Material(liquidPopoverMaterial(p, false)).
-				Border(1, liquidGlassBorder(p)).
-				Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
-				Clip().TextColor(p.Text).Transition(motion.Popup())
-			threadID := t.ID
-			panel.Children(func() {
-				ui.Column(c).FillWidth().Padding(10, 12).Gap(8).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Icon(c, kubai.MessageSquare()).Size(13, 13).FontSize(13).TextColor(ui.Hex("#0A84FF")).Shrink(0)
-						ui.Text(c, fmt.Sprintf("%s (%d)", s.tr("Quoted comments"), len(v.annotations))).
-							FontSize(12.5).FontWeight(620).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine()
-						clrBtn := ui.ButtonBase(c.Key("composer-ann-clear-"+threadID)).Label(s.tr("Clear all")).
-							Height(22).Padding(0, 8).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-						if clrBtn.Hovered() {
-							clrBtn.Background(settingsGlassHoverBg(p))
+	ui.Show(func() bool { return len(vrx.annotations.Get()) > 0 }, func() {
+		lblFn := func() string {
+			_ = s.rxInit().language.Get()
+			return s.annotationCountLabel(len(vrx.annotations.Get()))
+		}
+		ui.Row().Key("composer-ann-strip-"+t.ID).Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+			btnHov := ui.NewSignal(false)
+			btn := ui.ButtonBase().Key("composer-annotations-" + t.ID).Label(lblFn).
+				Style(
+					style.Height(28),
+					style.Padding(0, 10),
+					style.Gap(6),
+					style.Radius(10),
+					style.Align(style.Center),
+					style.BorderWidth(1),
+					style.Cursor(style.CursorPointer),
+					s.palStyle(func(p palette) style.Attr {
+						if btnHov.Get() || vrx.annotationsPopOpen.Get() {
+							return style.Of(
+								p.TransitionAttr,
+								style.Background(settingsGlassHoverBg(p)),
+								style.BorderColor(p.Accent.Alpha(0.45)),
+							)
 						}
-						clrBtn.Children(func() {
-							ui.Text(c, s.tr("Clear all")).FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-						}).OnClick(func() {
-							s.clearSelectionAnnotations(threadID)
-						})
-					})
+						return style.Of(
+							p.TransitionAttr,
+							style.Background(settingsGlassTint(p, 0.72, 0.42)),
+							style.BorderColor(p.Border),
+							style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.Shadow.Alpha(0.35)}),
+						)
+					}),
+				).
+				OnHover(btnHov.Set)
+			btn.Children(func() {
+				ui.Icon(kubai.MessageSquare()).Style(
+					style.Width(13),
+					style.Height(13),
+					style.FontSize(13),
+					style.TextColor(func() style.Color {
+						p := s.pal()
+						if btnHov.Get() || vrx.annotationsPopOpen.Get() {
+							return p.Accent
+						}
+						return p.TextMuted
+					}),
+					style.NoShrink(true),
+				)
+				ui.Text(lblFn).Style(
+					style.FontSize(12),
+					style.FontWeight(560),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+					style.SingleLine(true),
+				)
+			}).OnClick(func() {
+				next := !vrx.annotationsPopOpen.Peek()
+				v.annotationsPopOpen = next
+				vrx.annotationsPopOpen.Set(next)
+			})
 
-					ui.Scroll(c.Key("composer-ann-scroll-"+threadID)).FillWidth().MaxHeight(260).Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-						ui.Column(c).FillWidth().Gap(8).Children(func() {
-							for i := range v.annotations {
-								annID := v.annotations[i].ID
-								quoteText := v.annotations[i].Quote
-								card := ui.Column(c.Key("composer-ann-card-"+annID)).FillWidth().Padding(8, 10).Gap(6).
-									Radius(10).Background(settingsGlassTint(p, 0.56, 0.34)).Border(1, p.BorderSubtle)
-								card.Children(func() {
-									ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(7).Children(func() {
-										ui.Box(c).Size(18, 18).Radius(9, 9, 9, 2).Center().Shrink(0).
-											Background(ui.Hex("#0A84FF")).Children(func() {
-											ui.Text(c, fmt.Sprintf("%d", i+1)).FontSize(10).FontWeight(700).
-												FontFeatures("tnum").TextColor(ui.RGB(255, 255, 255)).SingleLine()
+			ui.PopoverBase(btn, vrx.annotationsPopOpen, func(panel ui.Element) {
+				threadID := t.ID
+				panel.Key("composer-annotations-pop-"+threadID).Style(
+					style.Width(364),
+					style.Radius(14),
+					style.BorderWidth(1),
+					style.Overflow(style.Clip),
+					motion.Popup(),
+					s.palStyle(func(p palette) style.Attr {
+						return style.Of(
+							style.BorderColor(liquidGlassBorder(p)),
+							style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 34, Spread: 0, Color: liquidGlassShadow(p)}),
+							style.TextColor(p.Text),
+						)
+					}),
+				).MaterialFunc(func() ui.Material {
+					return liquidPopoverMaterial(s.pal(), s.themeWaveActive())
+				})
+				panel.Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Padding(10, 12), style.Gap(8)).Children(func() {
+						ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+							ui.Icon(kubai.MessageSquare()).Style(
+								style.Width(13),
+								style.Height(13),
+								style.FontSize(13),
+								style.TextColor(style.Hex("#0A84FF")),
+								style.NoShrink(true),
+							)
+							ui.Text(func() string {
+								_ = s.rxInit().language.Get()
+								return fmt.Sprintf("%s (%d)", s.tr("Quoted comments"), len(vrx.annotations.Get()))
+							}).Style(
+								style.FontSize(12.5),
+								style.FontWeight(620),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+								style.Grow(1),
+								style.MinWidth(0),
+								style.SingleLine(true),
+							)
+							clrBtn := ui.ButtonBase().Key("composer-ann-clear-" + threadID).Label(s.trSig("Clear all")).
+								Style(
+									style.Height(22),
+									style.Padding(0, 8),
+									style.Radius(6),
+									style.Align(style.Center),
+									style.Justify(style.Center),
+									style.Cursor(style.CursorPointer),
+									s.palStyle(func(p palette) style.Attr {
+										return style.Of(p.TransitionAttr, style.Hover(style.Background(settingsGlassHoverBg(p))))
+									}),
+								)
+							clrBtn.Children(func() {
+								ui.Text(s.trSig("Clear all")).Style(
+									style.FontSize(11),
+									style.FontWeight(540),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+									style.SingleLine(true),
+								)
+							}).OnClick(func() {
+								s.clearSelectionAnnotations(threadID)
+							})
+						})
+
+						ui.ScrollView().Key("composer-ann-scroll-"+threadID).Style(style.Width(style.Fill), style.MaxHeight(260), style.Padding(0, scrollbarCompactGutter, 0, 0)).ScrollbarInsets(style.Pad(2, 0, 2, 0)).Children(func() {
+							ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+								ui.Dynamic(func() {
+									anns := vrx.annotations.Get()
+									for i := range anns {
+										idx := i
+										annID := anns[idx].ID
+										quoteText := anns[idx].Quote
+										noteSig := ui.NewSignal(anns[idx].Note)
+										card := ui.Column().Key("composer-ann-card-"+annID).Style(
+											style.Width(style.Fill),
+											style.Padding(8, 10),
+											style.Gap(6),
+											style.Radius(10),
+											style.BorderWidth(1),
+											s.palStyle(func(p palette) style.Attr {
+												return style.Of(
+													style.Background(settingsGlassTint(p, 0.56, 0.34)),
+													style.BorderColor(p.BorderSubtle),
+												)
+											}),
+										)
+										card.Children(func() {
+											ui.Row().Style(style.Width(style.Fill), style.Align(style.Start), style.Gap(7)).Children(func() {
+												ui.Box().Style(
+													style.Width(18),
+													style.Height(18),
+													style.Align(style.Center),
+													style.Justify(style.Center),
+													style.NoShrink(true),
+													style.Background(style.Hex("#0A84FF")),
+													style.Radius(9, 9, 9, 2),
+												).Children(func() {
+													ui.Textf("%d", idx+1).Style(style.FontSize(10), style.FontWeight(700), style.FontFeatures("tnum"), style.TextColor(style.RGB(255, 255, 255)), style.SingleLine(true))
+												})
+												ui.Box().Style(
+													style.Grow(1),
+													style.MinWidth(0),
+													style.Padding(1, 0, 1, 8),
+													style.BorderColor(style.Hex("#0A84FF").Alpha(0.75)),
+													style.BorderWidth(0, 0, 0, 2),
+												).Children(func() {
+													ui.Text(quoteText).Style(
+														style.FontSize(11.5),
+														style.LineHeight(1.42),
+														style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+														style.MaxLines(2),
+														style.Ellipsis("…"),
+													)
+												})
+												rmHov := ui.NewSignal(false)
+												rmBtn := ui.ButtonBase().Key("composer-ann-rm-"+annID).
+													Label(fmt.Sprintf("%s #%d", s.tr("Remove"), idx+1)).
+													Style(
+														style.Width(20),
+														style.Height(20),
+														style.Radius(6),
+														style.Align(style.Center),
+														style.Justify(style.Center),
+														style.NoShrink(true),
+														style.Cursor(style.CursorPointer),
+														s.palStyle(func(p palette) style.Attr {
+															return style.Hover(style.Background(p.DangerSurface))
+														}),
+													).
+													OnHover(rmHov.Set)
+												rmBtn.Children(func() {
+													ui.Icon(kubai.X()).Style(
+														style.Width(11.5),
+														style.Height(11.5),
+														style.FontSize(11.5),
+														style.TextColor(func() style.Color {
+															p := s.pal()
+															if rmHov.Get() {
+																return p.Danger
+															}
+															return p.TextSubtle
+														}),
+													)
+												}).OnClick(func() {
+													s.removeSelectionAnnotation(threadID, annID)
+												})
+											})
+											inp := glassFieldInput(s.pal, noteSig, field.InputProps{
+												Placeholder: s.tr("Add a note (optional)…"),
+												Size:        ltheme.Small,
+											})
+											inp.Key("composer-ann-note-" + annID).OnChange(func() {
+												val := noteSig.Peek()
+												for j := range v.annotations {
+													if v.annotations[j].ID == annID {
+														v.annotations[j].Note = val
+														break
+													}
+												}
+											}).Style(style.Width(style.Fill))
 										})
-										ui.Box(c).Grow(1).MinWidth(0).Padding(1, 0, 1, 8).
-											BorderWidth(0, 0, 0, 2).BorderColor(ui.Hex("#0A84FF").Alpha(0.75)).Children(func() {
-											ui.Text(c, quoteText).FontSize(11.5).LineHeight(1.42).
-												TextColor(p.TextMuted).MaxLines(2).Ellipsis("…")
-										})
-										rmBtn := ui.ButtonBase(c.Key("composer-ann-rm-"+annID)).
-											Label(fmt.Sprintf("%s #%d", s.tr("Remove"), i+1)).
-											Size(20, 20).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
-										if rmBtn.Hovered() {
-											rmBtn.Background(p.DangerSurface)
-										}
-										rmIconCol := p.TextSubtle
-										if rmBtn.Hovered() {
-											rmIconCol = p.Danger
-										}
-										rmBtn.Children(func() {
-											ui.Icon(c, kubai.X()).Size(11.5, 11.5).FontSize(11.5).TextColor(rmIconCol)
-										}).OnClick(func() {
-											s.removeSelectionAnnotation(threadID, annID)
-										})
-									})
-									glassFieldInput(c.Key("ann-note-"+annID), p, &v.annotations[i].Note, field.InputProps{
-										Placeholder: s.tr("Add a note (optional)…"),
-										Size:        ltheme.Small,
-									}).FillWidth()
+									}
 								})
-							}
+							})
 						})
 					})
 				})
-			})
+			}, ui.Placement{Side: ui.SideTop, Align: style.Start, Offset: 8})
 		})
 	})
 }
 
-func (s *desktop) renderMessageAnnotationPins(c *ui.Context, p palette, threadID, sourceKey string, host ui.Element) {
+func (s *desktop) renderMessageAnnotationPins(_ palette, threadID, sourceKey string, host ui.Element) {
 	targetID := s.resolveAnnotationThreadID(threadID)
 	if targetID == "" || sourceKey == "" {
 		return
 	}
 	v := s.session(targetID)
-	if len(v.annotations) == 0 {
-		return
-	}
-	type indexedAnn struct {
-		sliceIdx  int
-		globalIdx int
-	}
-	var matches []indexedAnn
-	for i := range v.annotations {
-		if v.annotations[i].SourceKey == sourceKey {
-			matches = append(matches, indexedAnn{sliceIdx: i, globalIdx: i + 1})
-		}
-	}
-	if len(matches) == 0 {
-		return
-	}
+	vrx := v.rxInit()
 
-	hb := host.Bounds()
-	for _, m := range matches {
-		idx := m.sliceIdx
-		globalIdx := m.globalIdx
-		annID := v.annotations[idx].ID
-		pinX := v.annotations[idx].AnchorX
-		pinY := v.annotations[idx].AnchorY
-		if hb.W > 32 {
-			pinX = clampF32(pinX, 6, hb.W-26)
+	ui.Dynamic(func() {
+		anns := vrx.annotations.Get()
+		if len(anns) == 0 {
+			return
 		}
-		if hb.H > 28 {
-			pinY = clampF32(pinY, 0, hb.H-24)
+		type indexedAnn struct {
+			ann       chatQuoteAnnotation
+			globalIdx int
 		}
-		wasOpen := v.activeAnnotationPinID == annID
-		pinOpen := wasOpen
-		pin := ui.ButtonBase(c.Key("ann-pin-"+annID)).
-			Label(fmt.Sprintf("%s %d", s.tr("Annotation"), globalIdx)).
-			Absolute().Left(pinX).Top(pinY).ZIndex(5).
-			Size(22, 22).Radius(11, 11, 11, 3).Center().
-			Background(ui.Hex("#0A84FF")).
-			Shadow(0, 2, 8, 0, ui.RGBA(10, 132, 255, 0.35)).
-			Cursor(ui.CursorPointer).Transition(p.Transition)
-		if pin.Hovered() || pinOpen {
-			pin.Background(ui.Hex("#0070E0")).Shadow(0, 4, 12, 0, ui.RGBA(10, 132, 255, 0.48))
-		}
-		pin.Children(func() {
-			ui.Text(c, fmt.Sprintf("%d", globalIdx)).FontSize(11).FontWeight(700).
-				FontFeatures("tnum").TextColor(ui.RGB(255, 255, 255)).SingleLine()
-		}).OnClick(func() {
-			if v.activeAnnotationPinID == annID {
-				v.activeAnnotationPinID = ""
-			} else {
-				v.activeAnnotationPinID = annID
+		var matches []indexedAnn
+		for i, a := range anns {
+			if a.SourceKey == sourceKey {
+				matches = append(matches, indexedAnn{ann: a, globalIdx: i + 1})
 			}
-		})
-
-		ui.PopoverBase(c.Key("ann-pin-pop-"+annID), pin, &pinOpen, func(panel ui.Element) {
-			panel.AttachTo(pin, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, 6, 0).AttachedOrigin()
-			panel.Width(300).Radius(12).
-				Material(liquidPopoverMaterial(p, false)).
-				Border(1, liquidGlassBorder(p)).
-				Shadow(0, 12, 28, 0, liquidGlassShadow(p)).
-				Clip().TextColor(p.Text).Transition(motion.Popup())
-			panel.Children(func() {
-				ui.Column(c).FillWidth().Padding(10, 12).Gap(8).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Box(c).Size(18, 18).Radius(9, 9, 9, 2).Center().Shrink(0).
-							Background(ui.Hex("#0A84FF")).Children(func() {
-							ui.Text(c, fmt.Sprintf("%d", globalIdx)).FontSize(10).FontWeight(700).
-								FontFeatures("tnum").TextColor(ui.RGB(255, 255, 255)).SingleLine()
-						})
-						ui.Text(c, s.tr("Annotation")).FontSize(12).FontWeight(600).TextColor(p.Text).Grow(1).SingleLine()
-						rmBtn := ui.ButtonBase(c.Key("ann-pin-rm-"+annID)).Label(s.tr("Remove")).
-							Height(22).Padding(0, 7).Radius(6).Center().Cursor(ui.CursorPointer)
-						if rmBtn.Hovered() {
-							rmBtn.Background(p.DangerSurface)
-						}
-						rmCol := p.TextSubtle
-						if rmBtn.Hovered() {
-							rmCol = p.Danger
-						}
-						rmBtn.Children(func() {
-							ui.Text(c, s.tr("Remove")).FontSize(11).TextColor(rmCol).SingleLine()
-						}).OnClick(func() {
-							s.removeSelectionAnnotation(targetID, annID)
-						})
-					})
-					ui.Box(c).FillWidth().Padding(2, 0, 2, 8).
-						BorderWidth(0, 0, 0, 2).BorderColor(ui.Hex("#0A84FF").Alpha(0.75)).Children(func() {
-						ui.Text(c, v.annotations[idx].Quote).FontSize(11.5).LineHeight(1.42).
-							TextColor(p.TextMuted).MaxLines(3).Ellipsis("…")
-					})
-					glassFieldInput(c.Key("ann-pin-note-"+annID), p, &v.annotations[idx].Note, field.InputProps{
-						Placeholder: s.tr("Add a note (optional)…"),
-						Size:        ltheme.Small,
-					}).FillWidth()
-				})
-			})
-		})
-		if wasOpen && !pinOpen && v.activeAnnotationPinID == annID {
-			v.activeAnnotationPinID = ""
 		}
-	}
+		if len(matches) == 0 {
+			return
+		}
+
+		for _, m := range matches {
+			ann := m.ann
+			globalIdx := m.globalIdx
+			annID := ann.ID
+			pinOpenSig := ui.NewSignal(vrx.activeAnnotationPinID.Peek() == annID)
+			ui.Watch(vrx.activeAnnotationPinID.Get, func(activeID, _ string) {
+				want := activeID == annID
+				if pinOpenSig.Peek() != want {
+					pinOpenSig.Set(want)
+				}
+			})
+			ui.Watch(pinOpenSig.Get, func(open, prev bool) {
+				if prev && !open && v.activeAnnotationPinID == annID {
+					v.activeAnnotationPinID = ""
+					vrx.activeAnnotationPinID.Set("")
+				}
+			})
+
+			pinHov := ui.NewSignal(false)
+			pin := ui.ButtonBase().Key("ann-pin-"+annID).
+				Label(fmt.Sprintf("%s %d", s.tr("Annotation"), globalIdx)).
+				Style(
+					style.Position(style.Absolute),
+					style.Width(22),
+					style.Height(22),
+					style.ZIndex(5),
+					style.Align(style.Center),
+					style.Justify(style.Center),
+					style.Cursor(style.CursorPointer),
+					style.Radius(11, 11, 11, 3),
+					style.Dynamic(func() style.Attr {
+						sz := host.Size().Get()
+						pinX := ann.AnchorX
+						pinY := ann.AnchorY
+						if sz.Width > 32 {
+							pinX = clampF32(pinX, 6, sz.Width-26)
+						}
+						if sz.Height > 28 {
+							pinY = clampF32(pinY, 0, sz.Height-24)
+						}
+						p := s.pal()
+						bg := style.Hex("#0A84FF")
+						sh := style.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: 0, Color: style.RGBA(10, 132, 255, 0.35)}
+						if pinHov.Get() || pinOpenSig.Get() {
+							bg = style.Hex("#0070E0")
+							sh = style.BoxShadow{X: 0, Y: 4, Blur: 12, Spread: 0, Color: style.RGBA(10, 132, 255, 0.48)}
+						}
+						return style.Of(p.TransitionAttr, style.Left(pinX), style.Top(pinY), style.Background(bg), style.Shadow(sh))
+					}),
+				).
+				OnHover(pinHov.Set)
+			pin.Children(func() {
+				ui.Textf("%d", globalIdx).Style(style.FontSize(11), style.FontWeight(700), style.FontFeatures("tnum"), style.TextColor(style.RGB(255, 255, 255)), style.SingleLine(true))
+			}).OnClick(func() {
+				if v.activeAnnotationPinID == annID {
+					v.activeAnnotationPinID = ""
+					vrx.activeAnnotationPinID.Set("")
+				} else {
+					v.activeAnnotationPinID = annID
+					vrx.activeAnnotationPinID.Set(annID)
+				}
+			})
+
+			ui.PopoverBase(pin, pinOpenSig, func(panel ui.Element) {
+				noteSig := ui.NewSignal(ann.Note)
+				panel.Key("ann-pin-pop-"+annID).Style(
+					style.Width(300),
+					style.Radius(12),
+					style.BorderWidth(1),
+					style.Overflow(style.Clip),
+					motion.Popup(),
+					s.palStyle(func(p palette) style.Attr {
+						return style.Of(
+							style.BorderColor(liquidGlassBorder(p)),
+							style.Shadow(style.BoxShadow{X: 0, Y: 12, Blur: 28, Spread: 0, Color: liquidGlassShadow(p)}),
+							style.TextColor(p.Text),
+						)
+					}),
+				).MaterialFunc(func() ui.Material {
+					return liquidPopoverMaterial(s.pal(), s.themeWaveActive())
+				})
+				panel.Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Padding(10, 12), style.Gap(8)).Children(func() {
+						ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+							ui.Box().Style(
+								style.Width(18),
+								style.Height(18),
+								style.Align(style.Center),
+								style.Justify(style.Center),
+								style.NoShrink(true),
+								style.Background(style.Hex("#0A84FF")),
+								style.Radius(9, 9, 9, 2),
+							).Children(func() {
+								ui.Textf("%d", globalIdx).Style(style.FontSize(10), style.FontWeight(700), style.FontFeatures("tnum"), style.TextColor(style.RGB(255, 255, 255)), style.SingleLine(true))
+							})
+							ui.Text(s.trSig("Annotation")).Style(
+								style.FontSize(12),
+								style.FontWeight(600),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+								style.Grow(1),
+								style.SingleLine(true),
+							)
+							rmHov := ui.NewSignal(false)
+							rmBtn := ui.ButtonBase().Key("ann-pin-rm-" + annID).Label(s.trSig("Remove")).
+								Style(
+									style.Height(22),
+									style.Padding(0, 7),
+									style.Radius(6),
+									style.Align(style.Center),
+									style.Justify(style.Center),
+									style.Cursor(style.CursorPointer),
+									s.palStyle(func(p palette) style.Attr {
+										return style.Hover(style.Background(p.DangerSurface))
+									}),
+								).
+								OnHover(rmHov.Set)
+							rmBtn.Children(func() {
+								ui.Text(s.trSig("Remove")).Style(
+									style.FontSize(11),
+									style.TextColor(func() style.Color {
+										p := s.pal()
+										if rmHov.Get() {
+											return p.Danger
+										}
+										return p.TextSubtle
+									}),
+									style.SingleLine(true),
+								)
+							}).OnClick(func() {
+								s.removeSelectionAnnotation(targetID, annID)
+							})
+						})
+						ui.Box().Style(
+							style.Width(style.Fill),
+							style.Padding(2, 0, 2, 8),
+							style.BorderColor(style.Hex("#0A84FF").Alpha(0.75)),
+							style.BorderWidth(0, 0, 0, 2),
+						).Children(func() {
+							ui.Text(ann.Quote).Style(
+								style.FontSize(11.5),
+								style.LineHeight(1.42),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+								style.MaxLines(3),
+								style.Ellipsis("…"),
+							)
+						})
+						inp := glassFieldInput(s.pal, noteSig, field.InputProps{
+							Placeholder: s.tr("Add a note (optional)…"),
+							Size:        ltheme.Small,
+						})
+						inp.Key("ann-pin-note-" + annID).OnChange(func() {
+							val := noteSig.Peek()
+							for j := range v.annotations {
+								if v.annotations[j].ID == annID {
+									v.annotations[j].Note = val
+									break
+								}
+							}
+						}).Style(style.Width(style.Fill))
+					})
+				})
+			}, ui.Placement{Side: ui.SideTop, Align: style.Center, Offset: 6})
+		}
+	})
 }

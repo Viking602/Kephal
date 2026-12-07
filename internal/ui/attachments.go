@@ -17,27 +17,22 @@ import (
 	"sync"
 	"time"
 
-	"kephal/internal/domain"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
-	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	_ "golang.org/x/image/webp"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 type attStripAnim struct {
-	curH       float32
-	fromH      float32
-	targetH    float32
-	startedAt  time.Time
-	duration   time.Duration
-	lastItems  []domain.Attachment
-	fromSend   bool
-	seeded     bool
-	lastCount  int
-	lastFrameT time.Time
+	fromSend bool
+	hAnim    *ui.Animated
+	opAnim   *ui.Animated
+	lastSig  *ui.Signal[[]domain.Attachment]
 }
 
 const (
@@ -47,6 +42,21 @@ const (
 	attStripExitDur             = 155 * time.Millisecond
 	attStripManualDur           = 165 * time.Millisecond
 )
+
+func (st *attStripAnim) rxInit(initial []domain.Attachment) {
+	if st.hAnim == nil {
+		initH := float32(0)
+		initOp := float32(0)
+		if len(initial) > 0 {
+			initH = attStripOpenHeight
+			initOp = 1
+		}
+		st.hAnim = ui.NewAnimated(initH, ui.Animation{Duration: attStripEnterDur, Ease: motion.SoftEase})
+		st.opAnim = ui.NewAnimated(initOp, ui.Animation{Duration: attStripEnterDur, Ease: ui.EaseOut, NonMotion: true})
+		st.lastSig = ui.NewSignalFunc(slices.Clone(initial), slices.Equal)
+		ui.OnCleanup(func() { *st = attStripAnim{} })
+	}
+}
 
 func (s *desktop) attStripState(key string) *attStripAnim {
 	if s.composerAttAnims == nil {
@@ -66,97 +76,44 @@ func (s *desktop) markComposerAttachmentsCleared(keyPrefix string, fromSend bool
 	if s.composerAttAnims == nil {
 		return
 	}
-	if st := s.composerAttAnims[keyPrefix]; st != nil {
+	if st := s.composerAttAnims[keyPrefix]; st != nil && st.hAnim != nil {
 		st.fromSend = fromSend
 	}
 }
 
-func (s *desktop) evalAttStripAnim(c *ui.Context, keyPrefix string, items []domain.Attachment, reduceMotion bool) (st *attStripAnim, curH, curOp float32, active bool) {
-	st = s.attStripState(keyPrefix)
-	now := c.Now()
-	count := len(items)
-	wantH := float32(0)
-	if count > 0 {
-		wantH = attStripOpenHeight
-		st.lastItems = append(st.lastItems[:0], items...)
-		st.fromSend = false
+func (s *desktop) attachmentsSigFor(dst *[]domain.Attachment) *ui.Signal[[]domain.Attachment] {
+	rx := s.rxInit()
+	if dst == &s.newAttachments {
+		return rx.newAttachments
 	}
-	if !st.seeded {
-		st.seeded = true
-		st.curH = wantH
-		st.fromH = wantH
-		st.targetH = wantH
-		st.lastCount = count
-		st.lastFrameT = now
-		if count == 0 {
-			st.lastItems = nil
-		}
-		return st, curH, boolToF32(count > 0), false
-	}
-	if wantH != st.targetH {
-		st.fromH = st.curH
-		st.targetH = wantH
-		st.startedAt = now
-		switch {
-		case reduceMotion:
-			st.duration = 0
-		case wantH > st.fromH:
-			st.duration = attStripEnterDur
-		case st.fromSend:
-			st.duration = attStripExitDur
-		default:
-			st.duration = attStripManualDur
+	for _, v := range s.sessions {
+		if v != nil && &v.attachments == dst {
+			return v.rxInit().attachments
 		}
 	}
-	st.lastCount = count
-	st.lastFrameT = now
+	return nil
+}
 
-	if st.duration <= 0 || st.startedAt.IsZero() {
-		st.curH = st.targetH
-		if st.targetH == 0 {
-			st.lastItems = nil
-			st.fromSend = false
-		}
-		return st, st.curH, boolToF32(st.curH > 0.5), false
+func (s *desktop) syncAttachmentsSignal(dst *[]domain.Attachment) {
+	if dst == nil {
+		return
 	}
-
-	elapsed := now.Sub(st.startedAt)
-	if elapsed >= st.duration {
-		st.curH = st.targetH
-		st.startedAt = time.Time{}
-		if st.targetH == 0 {
-			st.lastItems = nil
-			st.fromSend = false
-		}
-		return st, st.curH, boolToF32(st.curH > 0.5), false
+	if sig := s.attachmentsSigFor(dst); sig != nil {
+		sig.Set(slices.Clone(*dst))
 	}
-
-	raw := clamp01(float32(elapsed) / float32(st.duration))
-	eased := motion.SoftEase(raw)
-	st.curH = st.fromH + (st.targetH-st.fromH)*eased
-	if st.targetH > st.fromH {
-		curOp = ui.EaseOut(clamp01(raw * 1.35))
-	} else if st.fromSend {
-		// On send, dissolve the composer thumbnail briskly (~65ms) so the user never sees
-		// duplicate thumbnails simultaneously in both the composer and the launched bubble,
-		// while the composer height still glides smoothly downward over 155ms.
-		curOp = 1 - ui.EaseOut(clamp01(raw*2.4))
-	} else {
-		curOp = 1 - ui.EaseOut(clamp01(raw*1.65))
-	}
-	c.AnimationFrame()
-	return st, st.curH, clamp01(curOp), true
 }
 
 // composerAttachmentInset returns the synchronized bottom scroll inset (0..58px) matching the
 // composer attachment strip's live animated height when adding/removing attachments.
 // On send (fromSend=true), drops immediately to the final resting inset (0) so the timeline
 // scrolls straight to the sent media bubble's true landing Y without overscrolling and sinking back.
-func (s *desktop) composerAttachmentInset(c *ui.Context, keyPrefix string, items []domain.Attachment, reduceMotion bool) float32 {
-	st, curH, _, _ := s.evalAttStripAnim(c, keyPrefix, items, reduceMotion)
+func (s *desktop) composerAttachmentInset(keyPrefix string, items []domain.Attachment, _ bool) float32 {
+	st := s.attStripState(keyPrefix)
+	st.rxInit(items)
 	if len(items) == 0 && st.fromSend {
 		return 0
 	}
+	curH := st.hAnim.Get()
 	if curH <= 0.5 {
 		return 0
 	}
@@ -466,6 +423,7 @@ func (s *desktop) stageImageAttachment(dst *[]domain.Attachment, raw []byte, nam
 		return
 	}
 	*dst = append(*dst, att)
+	s.syncAttachmentsSignal(dst)
 }
 
 func extractAllFiles(data transfer.Data) []string {
@@ -512,20 +470,21 @@ func firstClipboardImageFormat(formats []transfer.Format) (transfer.Format, bool
 
 // handleComposerPaste intercepts Cmd+V / Ctrl+V / Edit->Paste on composer textareas.
 // A clipboard file list or copied image is staged as an attachment.
-func (s *desktop) handleComposerPaste(c *ui.Context, dst *[]domain.Attachment, pastedText string) bool {
-	if c == nil || dst == nil {
+func (s *desktop) handleComposerPaste(dst *[]domain.Attachment, pastedText string) bool {
+	if dst == nil {
 		return false
 	}
-	svc := c.Services()
-	formats := svc.ClipboardFormats()
+	clip := ui.Current().Clipboard()
+	formats := clip.Formats()
 	if len(formats) == 0 {
 		return false
 	}
 
 	if slices.Contains(formats, transfer.FileList) {
-		if paths := extractAllFiles(svc.ReadClipboardData(transfer.FileList)); len(paths) > 0 {
+		if paths := extractAllFiles(clip.Data(transfer.FileList)); len(paths) > 0 {
 			attachments, err := s.stageAttachmentPaths(paths, maxComposerAttachments-len(*dst))
 			*dst = append(*dst, attachments...)
+			s.syncAttachmentsSignal(dst)
 			if err != nil {
 				s.pushWarningToast(s.tr(err.Error()))
 			}
@@ -537,7 +496,7 @@ func (s *desktop) handleComposerPaste(c *ui.Context, dst *[]domain.Attachment, p
 	if imgFmt, ok := firstClipboardImageFormat(formats); ok {
 		trimmed := strings.TrimSpace(pastedText)
 		if trimmed == "" || isLikelyImageNameOrURL(trimmed) {
-			data := svc.ReadClipboardData(imgFmt)
+			data := clip.Data(imgFmt)
 			if raw, err := data.Read(imgFmt); err == nil && len(raw) > 0 {
 				name := "image" + extForImageMIME(string(imgFmt))
 				if isLikelyImageNameOrURL(trimmed) && !strings.Contains(trimmed, "://") {
@@ -556,43 +515,77 @@ var composerAttachmentDropOptions = transfer.DropOptions{
 	Operations: transfer.Copy,
 }
 
-func (s *desktop) handleComposerDrop(card ui.Element, dst *[]domain.Attachment) bool {
+func (s *desktop) handleComposerDrop(card ui.Element, dst *[]domain.Attachment) func() bool {
 	if dst == nil {
-		return false
+		return func() bool { return false }
 	}
-	_, over := ui.DataDragOver(card, composerAttachmentDropOptions)
-	fileOver := card.FileDragOver()
-	paths := card.DroppedFiles()
-	if drop, dropped := ui.DropData(card, composerAttachmentDropOptions); dropped {
-		paths = append(paths, extractAllFiles(drop.Data)...)
+	dataOver := ui.NewSignal(false)
+	fileOver := ui.NewSignal(false)
+
+	stagePaths := func(paths []string) {
 		if len(paths) == 0 {
-			if imgFmt, ok := firstClipboardImageFormat(drop.Data.Formats()); ok {
-				if raw, err := drop.Data.Read(imgFmt); err == nil && len(raw) > 0 {
-					s.stageImageAttachment(dst, raw, "image"+extForImageMIME(string(imgFmt)))
-				}
-			}
+			return
 		}
-	}
-	if len(paths) > 0 {
 		attachments, err := s.stageAttachmentPaths(paths, maxComposerAttachments-len(*dst))
 		*dst = append(*dst, attachments...)
+		s.syncAttachmentsSignal(dst)
 		if err != nil {
 			s.pushWarningToast(s.tr(err.Error()))
 		}
 	}
-	return over || fileOver
+
+	card.OnFileDragOver(func(over bool) {
+		fileOver.Set(over)
+	}).OnFileDrop(func(files []string) {
+		fileOver.Set(false)
+		stagePaths(files)
+	}).OnDataDragOver(func(offer transfer.Offer, over bool) {
+		if !over {
+			dataOver.Set(false)
+			return
+		}
+		_, matched := offer.Preferred(composerAttachmentDropOptions.Formats...)
+		dataOver.Set(matched)
+	}).OnDataDrop(composerAttachmentDropOptions, func(drop transfer.Drop) {
+		dataOver.Set(false)
+		paths := extractAllFiles(drop.Data)
+		if len(paths) > 0 {
+			stagePaths(paths)
+			return
+		}
+		if imgFmt, ok := firstClipboardImageFormat(drop.Data.Formats()); ok {
+			if raw, err := drop.Data.Read(imgFmt); err == nil && len(raw) > 0 {
+				s.stageImageAttachment(dst, raw, "image"+extForImageMIME(string(imgFmt)))
+			}
+		}
+	})
+
+	return func() bool {
+		return dataOver.Get() || fileOver.Get()
+	}
 }
 
-func (s *desktop) composerAttachmentButton(c *ui.Context, p palette, key string, size float32, dst *[]domain.Attachment) {
-	btn := ui.ButtonBase(c.Key(key)).Label(s.tr("Attach files")).
-		Size(size, size).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-	if btn.Hovered() {
-		btn.Background(p.SurfaceHover)
-	}
+func (s *desktop) composerAttachmentButton(_ palette, key string, size float32, dst *[]domain.Attachment) {
+	btn := ui.ButtonBase().Key(key).Label(s.trSig("Attach files")).
+		Style(
+			style.Width(size),
+			style.Height(size),
+			style.Radius(7),
+			style.Align(style.Center),
+			style.Justify(style.Center),
+			style.NoShrink(true),
+			style.Cursor(style.CursorPointer),
+			s.palStyle(func(p palette) style.Attr {
+				return style.Of(p.TransitionAttr, style.Hover(style.Background(p.SurfaceHover)))
+			}),
+		)
 	btn.Children(func() {
-		ui.Icon(c, kubai.Paperclip()).FontSize(14.5).TextColor(p.IconMuted)
+		ui.Icon(kubai.Paperclip()).Style(
+			style.FontSize(14.5),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+		)
 	}).OnClick(func() { s.openAttachmentPicker(dst) })
-	overlay.Tooltip(c, btn, s.tr("Attach files (or paste or drop them)"), overlay.TooltipProps{})
+	overlay.Tooltip(btn, s.trSig("Attach files (or paste or drop them)"), overlay.TooltipProps{})
 }
 
 func (s *desktop) openAttachmentPicker(dst *[]domain.Attachment) {
@@ -618,6 +611,7 @@ func (s *desktop) openAttachmentPicker(dst *[]domain.Attachment) {
 		s.post(func() {
 			count := min(len(staged), maxComposerAttachments-len(*dst))
 			*dst = append(*dst, staged[:count]...)
+			s.syncAttachmentsSignal(dst)
 			if count < len(staged) {
 				s.pushWarningToast(s.tr(attachmentLimitMessage))
 			} else if err != nil {
@@ -640,110 +634,220 @@ func formatByteSize(n int64) string {
 	}
 }
 
-func (s *desktop) composerAttachmentsStrip(c *ui.Context, p palette, keyPrefix string, dst *[]domain.Attachment) {
+func (s *desktop) composerAttachmentsStrip(_ palette, keyPrefix string, dst *[]domain.Attachment) {
 	if dst == nil {
 		return
 	}
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	st, curH, curOp, active := s.evalAttStripAnim(c, keyPrefix, *dst, reduceMotion)
-	items := *dst
-	exiting := len(items) == 0
-	if exiting {
-		if !active || curH <= 0.5 || len(st.lastItems) == 0 {
+	sig := s.attachmentsSigFor(dst)
+	if sig == nil {
+		sig = ui.NewSignalFunc(slices.Clone(*dst), nil)
+	}
+	st := s.attStripState(keyPrefix)
+	st.rxInit(sig.Peek())
+
+	ui.WatchFunc(sig.Get, func(items, _ []domain.Attachment) {
+		reduce := s.reduceMotionPeek()
+		if len(items) > 0 {
+			st.lastSig.Set(slices.Clone(items))
+			st.fromSend = false
+			if st.hAnim.Target() == attStripOpenHeight {
+				return
+			}
+			if reduce {
+				st.hAnim.Jump(attStripOpenHeight)
+				st.opAnim.Jump(1)
+			} else {
+				st.hAnim.Animate(attStripOpenHeight, ui.Animation{Duration: attStripEnterDur, Ease: motion.SoftEase})
+				st.opAnim.Animate(1, ui.Animation{Duration: 135 * time.Millisecond, Ease: ui.EaseOut, NonMotion: true})
+			}
 			return
 		}
-		items = st.lastItems
-	}
-
-	wrap := ui.Box(c.Key(keyPrefix + "-att-strip-wrap")).FillWidth().Clip()
-	if active || exiting {
-		wrap.Height(curH)
-	}
-	if exiting {
-		wrap.PassThrough()
-	}
-	wrap.Children(func() {
-		row := ui.Row(c.Key(keyPrefix + "-att-strip")).FillWidth().Wrap().Gap(8).Padding(0, 0, 4, 0)
-		if active {
-			row.Opacity(curOp)
-			if exiting && st.fromSend {
-				// Gently lift thumbnails upward as they dissolve into the launched media bubble.
-				row.Translate(0, -(1-curOp)*12).Scale(0.96+0.04*curOp, 0.96+0.04*curOp)
-			} else if !exiting {
-				row.Translate(0, (1-curOp)*6)
-			}
+		if st.hAnim.Target() == 0 {
+			return
 		}
-		row.Children(func() {
-			for idx, item := range items {
-				i := idx
-				att := item
-				cardKey := fmt.Sprintf("%s-att-%d-%s", keyPrefix, i, att.ID)
-				bmp := s.renderAttachmentBitmap(att)
-				width := float32(58)
-				if bmp == nil {
-					width = 172
-				}
-				tile := ui.Box(c.Key(cardKey)).Size(width, 58).Radius(10).
-					Background(p.Surface).Border(1, p.Border).Clip()
-				if !p.Dark {
-					tile.Shadow(0, 1, 4, 0, ui.RGBA(15, 23, 42, 0.06))
-				}
-				tile.Children(func() {
-					if bmp != nil {
-						preview := ui.ButtonBase(c.Key(cardKey + "-open")).Label(att.Name).Fill().Cursor(ui.CursorZoomIn)
-						s.registerImageOrigin(cardKey, preview, 10)
-						hideOrigin := s.isImageOriginHidden(cardKey, s.reduceMotion(c))
-						preview.Children(func() {
-							imgEl := ui.Image(c, bmp).Fill().Fit(ui.Cover)
-							if hideOrigin {
-								imgEl.Opacity(0)
-							}
-						}).OnClick(func() {
-							if !exiting {
-								s.openAttachmentGalleryFrom(*dst, i, keyPrefix+"-att", 10, preview.FocusVisible())
-							}
-						})
-					} else {
-						attachmentFileLabel(c, p, att, 26)
-					}
+		if reduce {
+			st.hAnim.Jump(0)
+			st.opAnim.Jump(0)
+			return
+		}
+		hDur, opDur := attStripManualDur, 100*time.Millisecond
+		if st.fromSend {
+			hDur, opDur = attStripExitDur, 65*time.Millisecond
+		}
+		st.hAnim.Animate(0, ui.Animation{Duration: hDur, Ease: motion.SoftEase})
+		st.opAnim.Animate(0, ui.Animation{Duration: opDur, Ease: ui.EaseOut, NonMotion: true})
+	}, slices.Equal)
+	ui.Watch(func() bool {
+		return st.hAnim.Get() == 0 && st.hAnim.Settled()
+	}, func(closed, _ bool) {
+		if closed {
+			st.lastSig.Set(nil)
+			st.fromSend = false
+		}
+	})
 
-					if !exiting {
-						rm := ui.ButtonBase(c.Key(cardKey+"-rm")).Label(s.tr("Remove attachment")).
-							Absolute().Top(3).Right(3).Size(18, 18).Radius(9).Center().
-							Background(ui.RGBA(15, 23, 42, 0.76)).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if rm.Hovered() {
-							rm.Background(p.Danger)
+	visibleFn := func() bool {
+		if len(sig.Get()) > 0 {
+			return true
+		}
+		return st.hAnim.Get() > 0.5 && len(st.lastSig.Get()) > 0
+	}
+
+	ui.Show(visibleFn, func() {
+		exitingFn := func() bool { return len(sig.Get()) == 0 }
+		wrap := ui.Box().Key(keyPrefix+"-att-strip-wrap").
+			PassThrough(exitingFn).
+			Style(
+				style.Width(style.Fill),
+				style.Overflow(style.Clip),
+				style.Dynamic(func() style.Attr {
+					h := st.hAnim.Get()
+					if !st.hAnim.Settled() || exitingFn() {
+						return style.Height(max(0, h))
+					}
+					return style.Of()
+				}),
+			)
+		wrap.Children(func() {
+			row := ui.Row().Key(keyPrefix+"-att-strip").Style(
+				style.Width(style.Fill),
+				style.Wrap(true),
+				style.Gap(8),
+				style.Padding(0, 0, 4, 0),
+				ui.LiveOpacity(st.opAnim),
+				ui.LivePose(func() style.Transform {
+					op := st.opAnim.Get()
+					if op >= 0.999 && !exitingFn() {
+						return style.Transform{}
+					}
+					if exitingFn() && st.fromSend {
+						sc := 0.96 + 0.04*op
+						return style.Transform{Y: -(1 - op) * 12, ScaleX: sc, ScaleY: sc}
+					}
+					if !exitingFn() {
+						return style.Transform{Y: (1 - op) * 6}
+					}
+					return style.Transform{}
+				}),
+			)
+			row.Children(func() {
+				ui.Dynamic(func() {
+					items := sig.Get()
+					exiting := len(items) == 0
+					if exiting {
+						items = st.lastSig.Get()
+					}
+					for idx, item := range items {
+						i := idx
+						att := item
+						cardKey := fmt.Sprintf("%s-att-%d-%s", keyPrefix, i, att.ID)
+						bmp := s.renderAttachmentBitmap(att)
+						width := float32(58)
+						if bmp == nil {
+							width = 172
 						}
-						rm.Children(func() {
-							ui.Icon(c, kubai.X()).FontSize(10.5).TextColor(ui.RGB(255, 255, 255))
-						}).OnClick(func() {
-							if i >= 0 && i < len(*dst) {
-								*dst = append((*dst)[:i], (*dst)[i+1:]...)
-								if len(*dst) == 0 {
-									s.markComposerAttachmentsCleared(keyPrefix, false)
+						tile := ui.Box().Key(cardKey).Style(
+							style.Width(width),
+							style.Height(58),
+							style.Radius(10),
+							style.BorderWidth(1),
+							style.Overflow(style.Clip),
+							s.palStyle(func(p palette) style.Attr {
+								attrs := []style.Attr{
+									style.Background(p.Surface),
+									style.BorderColor(p.Border),
 								}
+								if !p.Dark {
+									attrs = append(attrs, style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 4, Spread: 0, Color: style.RGBA(15, 23, 42, 0.06)}))
+								}
+								return style.Of(attrs...)
+							}),
+						)
+						tile.Children(func() {
+							if bmp != nil {
+								preview := ui.ButtonBase().Key(cardKey+"-open").Label(att.Name).Style(style.Width(style.Fill), style.Height(style.Fill), style.Cursor(style.CursorZoomIn))
+								s.registerImageOrigin(cardKey, preview, 10)
+								preview.Children(func() {
+									ui.Image(bmp).Fit(ui.Cover).Style(
+										style.Width(style.Fill),
+										style.Height(style.Fill),
+										ui.LiveOpacity(func() float32 {
+											_ = s.rxInit().imageViewerRev.Get()
+											if s.isImageOriginHidden(cardKey, s.reduceMotion()) {
+												return 0
+											}
+											return 1
+										}),
+									)
+								}).OnClick(func() {
+									if len(*dst) > 0 {
+										s.openAttachmentGalleryFrom(*dst, i, keyPrefix+"-att", 10, preview.FocusVisible())
+									}
+								})
+							} else {
+								attachmentFileLabel(s.pal, att, 26)
+							}
+
+							if !exiting {
+								rm := ui.ButtonBase().Key(cardKey+"-rm").Label(s.trSig("Remove attachment")).
+									Style(
+										style.Position(style.Absolute),
+										style.Top(3),
+										style.Right(3),
+										style.Width(18),
+										style.Height(18),
+										style.Radius(9),
+										style.Align(style.Center),
+										style.Justify(style.Center),
+										style.Background(style.RGBA(15, 23, 42, 0.76)),
+										style.Cursor(style.CursorPointer),
+										s.palStyle(func(p palette) style.Attr {
+											return style.Of(p.TransitionAttr, style.Hover(style.Background(p.Danger)))
+										}),
+									)
+								rm.Children(func() {
+									ui.Icon(kubai.X()).Style(style.FontSize(10.5), style.TextColor(style.RGB(255, 255, 255)))
+								}).OnClick(func() {
+									if i >= 0 && i < len(*dst) {
+										*dst = append((*dst)[:i], (*dst)[i+1:]...)
+										if len(*dst) == 0 {
+											s.markComposerAttachmentsCleared(keyPrefix, false)
+										}
+										s.syncAttachmentsSignal(dst)
+									}
+								})
 							}
 						})
+						if !exiting {
+							tip := att.Name
+							if sz := formatByteSize(att.SizeBytes); sz != "" {
+								tip += " · " + sz
+							}
+							overlay.Tooltip(tile, tip, overlay.TooltipProps{})
+						}
 					}
 				})
-				if !exiting {
-					tip := att.Name
-					if sz := formatByteSize(att.SizeBytes); sz != "" {
-						tip += " · " + sz
-					}
-					overlay.Tooltip(c, tile, tip, overlay.TooltipProps{})
-				}
-			}
+			})
 		})
 	})
 }
 
-func attachmentFileLabel(c *ui.Context, p palette, att domain.Attachment, rightPadding float32) {
-	ui.Row(c).Fill().Padding(0, rightPadding, 0, 10).Gap(8).AlignItems(ui.Center).Children(func() {
-		fileIconView(c, att.Name, 18)
-		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-			ui.Text(c, att.Name).FontSize(12).TextColor(p.Text).SingleLine().Ellipsis("…").FillWidth()
-			ui.Text(c, formatByteSize(att.SizeBytes)).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+func attachmentFileLabel[P paletteValue](pal P, att domain.Attachment, rightPadding float32) {
+	ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(0, rightPadding, 0, 10), style.Gap(8), style.Align(style.Center)).Children(func() {
+		fileIconView(att.Name, 18)
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+			ui.Text(att.Name).Style(
+				style.FontSize(12),
+				style.TextColor(func() style.Color { return readPalette(pal).Text }),
+				style.SingleLine(true),
+				style.Ellipsis("…"),
+				style.Width(style.Fill),
+			)
+			ui.Text(formatByteSize(att.SizeBytes)).Style(
+				style.FontSize(10.5),
+				style.TextColor(func() style.Color { return readPalette(pal).TextMuted }),
+				style.SingleLine(true),
+			)
 		})
 	})
 }
@@ -786,7 +890,7 @@ func attachmentDisplaySize(bmp *ui.Bitmap, single bool) (float32, float32) {
 	return w, h
 }
 
-func (s *desktop) messageAttachmentGrid(c *ui.Context, p palette, keyPrefix string, atts []domain.Attachment) {
+func (s *desktop) messageAttachmentGrid(_ palette, keyPrefix string, atts []domain.Attachment) {
 	if len(atts) == 0 {
 		return
 	}
@@ -798,22 +902,31 @@ func (s *desktop) messageAttachmentGrid(c *ui.Context, p palette, keyPrefix stri
 		}
 	}
 	multiImages := imgCount > 1
-	frameBg := p.SurfaceRaised
-	frameBorder := p.Border.Alpha(0.75)
-	if p.Dark {
-		frameBg = p.Canvas
-		frameBorder = p.BorderStrong.Alpha(0.70)
-	}
-	ui.Row(c.Key(keyPrefix + "-msg-atts")).Wrap().Gap(6).Children(func() {
+	frameStyle := s.palStyle(func(p palette) style.Attr {
+		frameBg := p.SurfaceRaised
+		frameBorder := p.Border.Alpha(0.75)
+		if p.Dark {
+			frameBg = p.Canvas
+			frameBorder = p.BorderStrong.Alpha(0.70)
+		}
+		return style.Of(style.Background(frameBg), style.BorderWidth(1), style.BorderColor(frameBorder))
+	})
+	ui.Row().Key(keyPrefix+"-msg-atts").Style(style.Wrap(true), style.Gap(6)).Children(func() {
 		for idx, item := range atts {
+			i := idx
 			att := item
-			cardKey := fmt.Sprintf("%s-ma-%d-%s", keyPrefix, idx, att.ID)
+			cardKey := fmt.Sprintf("%s-ma-%d-%s", keyPrefix, i, att.ID)
 			bmp := s.renderAttachmentBitmap(att)
 			var tile ui.Element
 			if bmp == nil {
-				tile = ui.Box(c.Key(cardKey)).Label(att.Name).Size(200, 52).Radius(10).
-					Background(frameBg).Border(1, frameBorder).Clip()
-				tile.Children(func() { attachmentFileLabel(c, p, att, 10) })
+				tile = ui.Box().Key(cardKey).Label(att.Name).Style(
+					style.Width(200),
+					style.Height(52),
+					style.Radius(10),
+					style.Overflow(style.Clip),
+					frameStyle,
+				)
+				tile.Children(func() { attachmentFileLabel(s.pal, att, 10) })
 			} else {
 				var w, h float32
 				fitMode := ui.Cover
@@ -834,27 +947,39 @@ func (s *desktop) messageAttachmentGrid(c *ui.Context, p palette, keyPrefix stri
 						}
 					}
 				}
-				tile = ui.ButtonBase(c.Key(cardKey)).Label(att.Name).Size(w, h).Radius(10).
-					Background(frameBg).Border(1, frameBorder).Clip().Cursor(ui.CursorZoomIn).Transition(p.Transition)
-				if tile.Hovered() {
-					tile.BorderColor(p.Accent.Alpha(0.55))
-				}
+				tile = ui.ButtonBase().Key(cardKey).Label(att.Name).Style(
+					style.Width(w),
+					style.Height(h),
+					style.Radius(10),
+					style.Overflow(style.Clip),
+					style.Cursor(style.CursorZoomIn),
+					frameStyle,
+					s.palStyle(func(p palette) style.Attr {
+						return style.Of(p.TransitionAttr, style.Hover(style.BorderColor(p.Accent.Alpha(0.55))))
+					}),
+				)
 				s.registerImageOrigin(cardKey, tile, 10)
-				hideOrigin := s.isImageOriginHidden(cardKey, s.reduceMotion(c))
 				tile.Children(func() {
-					imgEl := ui.Image(c, bmp).Fill().Fit(fitMode)
-					if hideOrigin {
-						imgEl.Opacity(0)
-					}
+					ui.Image(bmp).Fit(fitMode).Style(
+						style.Width(style.Fill),
+						style.Height(style.Fill),
+						ui.LiveOpacity(func() float32 {
+							_ = s.rxInit().imageViewerRev.Get()
+							if s.isImageOriginHidden(cardKey, s.reduceMotion()) {
+								return 0
+							}
+							return 1
+						}),
+					)
 				}).OnClick(func() {
-					s.openAttachmentGalleryFrom(atts, idx, keyPrefix+"-ma", 10, tile.FocusVisible())
+					s.openAttachmentGalleryFrom(atts, i, keyPrefix+"-ma", 10, tile.FocusVisible())
 				})
 			}
 			tip := att.Name
 			if sz := formatByteSize(att.SizeBytes); sz != "" {
 				tip += " · " + sz
 			}
-			overlay.Tooltip(c, tile, tip, overlay.TooltipProps{})
+			overlay.Tooltip(tile, tip, overlay.TooltipProps{})
 		}
 	})
 }

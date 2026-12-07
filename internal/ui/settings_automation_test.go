@@ -55,12 +55,12 @@ func TestSettingsAutomationTechnicalDetailsDisclosureAndCopy(t *testing.T) {
 		t.Fatalf("click Technical details: %v", err)
 	}
 	tt.Frame()
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected Technical details disclosure animation to be active right after click")
 	}
 	// Advance a couple frames so inner height is measured and animated mid-flight (~80ms).
 	for range 5 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	guardMid, okMid := tt.Find("内置安全防护")
 	if !okMid {
@@ -81,7 +81,7 @@ func TestSettingsAutomationTechnicalDetailsDisclosureAndCopy(t *testing.T) {
 	if !(closedY < midY && midY < openY) {
 		t.Fatalf("expected smooth animated expansion pushing lower card down (closedY=%.1f < midY=%.1f < openY=%.1f)", closedY, midY, openY)
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected Technical details open animation to settle cleanly to 0 FPS")
 	}
 
@@ -99,7 +99,7 @@ func TestSettingsAutomationTechnicalDetailsDisclosureAndCopy(t *testing.T) {
 	}
 	tt.Frame()
 	for range 5 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	guardClosing, _ := tt.Find("内置安全防护")
 	if !(closedY < guardClosing.Y && guardClosing.Y < openY) {
@@ -112,7 +112,7 @@ func TestSettingsAutomationTechnicalDetailsDisclosureAndCopy(t *testing.T) {
 	if dy := guardFinal.Y - closedY; dy < -1.5 || dy > 1.5 {
 		t.Fatalf("expected lower card to return cleanly to closedY=%.1f, got %.1f", closedY, guardFinal.Y)
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected Technical details close animation to settle cleanly to 0 FPS")
 	}
 }

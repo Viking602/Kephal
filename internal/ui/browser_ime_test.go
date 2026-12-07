@@ -5,6 +5,7 @@ import (
 
 	"kephal/internal/browser"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -23,10 +24,10 @@ func newTestBrowserSurfaceTester(t *testing.T, tabID uint64) (*ui.Tester, *brows
 			URL:   "https://example.com",
 		},
 	}
-	tt := ui.NewTester(func(c *ui.Context) {
-		_, p := s.applyTheme(c)
-		ui.Box(c).Fill().Children(func() {
-			renderBrowserSurface(c, p, s, tab, browserSurfaceHooks{})
+	tt := ui.NewTester(func() {
+		_, p := s.applyTheme()
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			renderBrowserSurface(p, s, tab, browserSurfaceHooks{})
 		})
 	}, 640, 480)
 	tt.Frame()
@@ -36,7 +37,7 @@ func newTestBrowserSurfaceTester(t *testing.T, tabID uint64) (*ui.Tester, *brows
 func TestBrowserSurfaceEnablesIMEAndUpdatesCaretOnClick(t *testing.T) {
 	tt, _, _ := newTestBrowserSurfaceTester(t, 42)
 
-	tt.ClickAt(180, 220)
+	tt.ClickAt(ui.Point{X: 180, Y: 220})
 
 	active, noIME := tt.TextInputActive()
 	if !active || noIME {
@@ -51,7 +52,7 @@ func TestBrowserSurfaceEnablesIMEAndUpdatesCaretOnClick(t *testing.T) {
 	}
 
 	// Clicking another input moves the IME candidate anchor.
-	tt.ClickAt(320, 140)
+	tt.ClickAt(ui.Point{X: 320, Y: 140})
 	caret2, ok := tt.TextCaret()
 	if !ok || caret2.X < 319 || caret2.X > 321 || caret2.Y < 129 || caret2.Y > 131 {
 		t.Fatalf("IME caret did not follow second click at (320,140): ok=%v rect=%+v", ok, caret2)
@@ -61,7 +62,7 @@ func TestBrowserSurfaceEnablesIMEAndUpdatesCaretOnClick(t *testing.T) {
 func TestBrowserSurfaceChineseIMECommitCancelAndKeyUpFiltering(t *testing.T) {
 	tt, hub, sent := newTestBrowserSurfaceTester(t, 7)
 
-	tt.ClickAt(120, 160)
+	tt.ClickAt(ui.Point{X: 120, Y: 160})
 	*sent = nil
 
 	// 1. Standard Chinese Pinyin composition -> commit -> trailing end-composition empty compose.
@@ -71,7 +72,7 @@ func TestBrowserSurfaceChineseIMECommitCancelAndKeyUpFiltering(t *testing.T) {
 	// Windows WM_IME_ENDCOMPOSITION / Linux preedit-end emit empty Compose after TextInput.
 	tt.Compose("", 0)
 	// Windows can also emit a trailing WM_KEYUP(VK_RETURN) whose WM_KEYDOWN was VK_PROCESSKEY.
-	tt.KeyUp(ui.KeyEnter)
+	tt.KeyUp(0, ui.KeyEnter)
 
 	if len(*sent) != 3 {
 		t.Fatalf("expected exactly 3 IME messages (2 preedit + 1 commit, no spurious cancel/keyup), got %d: %+v", len(*sent), *sent)
@@ -102,8 +103,8 @@ func TestBrowserSurfaceChineseIMECommitCancelAndKeyUpFiltering(t *testing.T) {
 	*sent = nil
 	tt.Compose("zhong", 5)
 	// Keys pressed while composing must not leak into CEF.
-	tt.KeyDown(ui.KeyBackspace)
-	tt.KeyUp(ui.KeyBackspace)
+	tt.KeyPress(0, ui.KeyBackspace)
+	tt.KeyRelease(0, ui.KeyBackspace)
 	tt.Compose("", 0)
 	if len(*sent) != 2 {
 		t.Fatalf("expected preedit + cancel only while composing, got %d: %+v", len(*sent), *sent)
@@ -114,11 +115,11 @@ func TestBrowserSurfaceChineseIMECommitCancelAndKeyUpFiltering(t *testing.T) {
 
 	// 4. Normal non-IME ASCII and Enter keydown+keyup still work as expected.
 	*sent = nil
-	tt.KeyDown(ui.KeyW)
+	tt.KeyPress(0, ui.KeyW)
 	tt.Type("w")
-	tt.KeyUp(ui.KeyW)
-	tt.KeyDown(ui.KeyEnter)
-	tt.KeyUp(ui.KeyEnter)
+	tt.KeyRelease(0, ui.KeyW)
+	tt.KeyPress(0, ui.KeyEnter)
+	tt.KeyRelease(0, ui.KeyEnter)
 	if len(*sent) != 5 {
 		t.Fatalf("expected W press, character and release, then Enter press and release, got %+v", *sent)
 	}
@@ -141,9 +142,9 @@ func TestBrowserSurfaceChineseIMECommitCancelAndKeyUpFiltering(t *testing.T) {
 	// A game must receive the release even if focus leaves while a key is held.
 	*sent = nil
 	hub.setVisibleTab(7)
-	tt.KeyDown(ui.KeySpace)
+	tt.KeyPress(0, ui.KeySpace)
 	hub.setVisibleTab(8)
-	tt.KeyUp(ui.KeySpace)
+	tt.KeyRelease(0, ui.KeySpace)
 	if len(*sent) != 2 || !(*sent)[0].Down || (*sent)[1].Down || (*sent)[1].Text != " " {
 		t.Fatalf("expected Space press and release when switching tabs, got %+v", *sent)
 	}

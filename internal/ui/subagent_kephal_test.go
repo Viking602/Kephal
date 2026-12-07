@@ -17,9 +17,10 @@ func TestKephalSubagentParsingDeduplicationAndToolClassify(t *testing.T) {
 	s.snapshot.Approvals = nil
 	s.selected = s.snapshot.Threads[0].ID
 	thID := s.selected
-	s.snapshot.Runs = []domain.Run{
+	runs := []domain.Run{
 		{ID: "run-vx", ThreadID: thID, Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-5 * time.Second), StartedAt: now.Add(-5 * time.Second), FinishedAt: now},
 	}
+	s.snapshot.Runs = runs
 
 	entries := []domain.Entry{
 		{Seq: 1, ID: "in-1", RunID: "run-vx", Kind: "input", Title: "User", Text: "启动codex subagent 使用Astra 6.2 进行 review"},
@@ -113,7 +114,6 @@ func TestKephalSubagentParsingDeduplicationAndToolClassify(t *testing.T) {
 
 	// 6. Render Subagent Panel across Spring Missive & Nebula (Dark/Light), verify 0 FPS idle settle,
 	//    structured badges, multi-tab switcher, and accordion toggles.
-	s.snapshot.Threads[0].Runtime = "agy"
 	for _, tc := range []struct {
 		name       string
 		theme      string
@@ -125,21 +125,24 @@ func TestKephalSubagentParsingDeduplicationAndToolClassify(t *testing.T) {
 		{"spring-dark", "spring", "dark"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			s := nebulaDemoDesktop(tc.appearance)
 			s.prefs.Theme = tc.theme
-			s.prefs.Appearance = tc.appearance
 			s.prefs.Language = "zh-CN"
+			s.snapshot.Threads[0].Runtime = "agy"
+			s.snapshot.Runs = runs
 			s.sessions[thID] = &sessionView{history: entries, expanded: map[string]bool{}}
-			s.subagentPanelOpen = true
-			s.selectedSubagentID = "run-vx/vsub-1"
+			s.setSelected(thID)
+			s.setSubagentPanelOpen(true)
+			s.setSelectedSubagentID("run-vx/vsub-1")
 
 			tt := ui.NewTester(s.view, 1420, 880)
 			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 			tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 			tt.Frame()
-			for elapsed := time.Duration(0); tt.FramePending() && elapsed < 600*time.Millisecond; elapsed += 16 * time.Millisecond {
+			for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 600*time.Millisecond; elapsed += 16 * time.Millisecond {
 				tt.Advance(16 * time.Millisecond)
 			}
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("%s: expected settled subagent panel to reach 0 FPS at idle", tc.name)
 			}
 
@@ -157,7 +160,7 @@ func TestKephalSubagentParsingDeduplicationAndToolClassify(t *testing.T) {
 				t.Fatalf("%s: click task prompt accordion: %v", tc.name, err)
 			}
 			tt.Frame()
-			for elapsed := time.Duration(0); tt.FramePending() && elapsed < 400*time.Millisecond; elapsed += 16 * time.Millisecond {
+			for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 400*time.Millisecond; elapsed += 16 * time.Millisecond {
 				tt.Advance(16 * time.Millisecond)
 			}
 			if !tt.HasText("读取 app.go") || !tt.HasText("review repo") {
@@ -205,8 +208,9 @@ func TestLiveWorkBarShowsSubagentsFromEarlierSegment(t *testing.T) {
 	if latest.key != workSegmentKey(runID, 1) {
 		t.Fatalf("latest live bar = %q, want second tool segment", latest.key)
 	}
-	tt := ui.NewTester(func(c *ui.Context) {
-		s.v1LiveWorkBar(c, resolvePalette(s.prefs.Theme, true, c.Preferences()), thread, v, latest)
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		s.v1LiveWorkBar(resolvePalette(s.prefs.Theme, true, c.Preferences()), thread, v, latest)
 	}, 1000, 360)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()

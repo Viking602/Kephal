@@ -4,7 +4,7 @@ import (
 	"math"
 	"strings"
 
-	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/style"
 	"kephal/internal/domain"
 )
 
@@ -144,12 +144,12 @@ type orbParams struct {
 	DepthFade      float64
 	Opacity        float64
 	ColorMode      orbColorMode
-	Primary        ui.Color
-	Secondary      ui.Color
-	PrimaryLight   ui.Color
-	SecondaryLight ui.Color
-	Multi          []ui.Color
-	Accent         ui.Color
+	Primary        style.Color
+	Secondary      style.Color
+	PrimaryLight   style.Color
+	SecondaryLight style.Color
+	Multi          []style.Color
+	Accent         style.Color
 	StateAccent    orbStateAccent
 	Highlight      float64
 	Chroma         float64
@@ -249,11 +249,11 @@ func defaultOrbParams() orbParams {
 		DepthFade:      1.0,
 		Opacity:        1.0,
 		ColorMode:      colorModeBrand,
-		Primary:        ui.Hex("#8B5CF6"),
-		Secondary:      ui.Hex("#22D3EE"),
-		PrimaryLight:   ui.Hex("#6D28D9"),
-		SecondaryLight: ui.Hex("#0E7490"),
-		Accent:         ui.Hex("#F59E0B"),
+		Primary:        style.Hex("#8B5CF6"),
+		Secondary:      style.Hex("#22D3EE"),
+		PrimaryLight:   style.Hex("#6D28D9"),
+		SecondaryLight: style.Hex("#0E7490"),
+		Accent:         style.Hex("#F59E0B"),
 		Highlight:      0.08,
 		Chroma:         0.85,
 		Glow:           0.25,
@@ -329,10 +329,10 @@ var orbPhaseBaseTable = map[orbPhase]orbPhaseOverride{
 var builtInOrbPresets = map[string]orbPreset{
 	"codex": func() orbPreset {
 		b := defaultOrbParams()
-		b.Primary = ui.Hex("#2DD4A4")
-		b.Secondary = ui.Hex("#10A37F")
-		b.PrimaryLight = ui.Hex("#0A7456")
-		b.SecondaryLight = ui.Hex("#065F46")
+		b.Primary = style.Hex("#2DD4A4")
+		b.Secondary = style.Hex("#10A37F")
+		b.PrimaryLight = style.Hex("#0A7456")
+		b.SecondaryLight = style.Hex("#065F46")
 		b.Loop = loopKnot
 		b.ColorMode = colorModeBrand
 		b.Speed = 1.0
@@ -342,7 +342,7 @@ var builtInOrbPresets = map[string]orbPreset{
 		b.Dots = 1.0
 		b.DotSize = 0.92
 		b.Highlight = 0.05
-		b.Accent = ui.Hex("#E8FFF6")
+		b.Accent = style.Hex("#E8FFF6")
 		b.Chroma = 0.9
 		b.Glow = 0.3
 		b.Aura = 0.3
@@ -362,10 +362,10 @@ var builtInOrbPresets = map[string]orbPreset{
 	}(),
 	"claude": func() orbPreset {
 		b := defaultOrbParams()
-		b.Primary = ui.Hex("#E8875F")
-		b.Secondary = ui.Hex("#F2B48F")
-		b.PrimaryLight = ui.Hex("#A64824")
-		b.SecondaryLight = ui.Hex("#C2522D")
+		b.Primary = style.Hex("#E8875F")
+		b.Secondary = style.Hex("#F2B48F")
+		b.PrimaryLight = style.Hex("#A64824")
+		b.SecondaryLight = style.Hex("#C2522D")
 		b.Loop = loopBurst
 		b.ColorMode = colorModeDual
 		b.Speed = 0.78
@@ -375,7 +375,7 @@ var builtInOrbPresets = map[string]orbPreset{
 		b.Dots = 1.1
 		b.DotSize = 1.08
 		b.Highlight = 0.08
-		b.Accent = ui.Hex("#FFE2C6")
+		b.Accent = style.Hex("#FFE2C6")
 		b.Chroma = 0.92
 		b.Glow = 0.4
 		b.Aura = 0.45
@@ -395,16 +395,16 @@ var builtInOrbPresets = map[string]orbPreset{
 	}(),
 	"agy": func() orbPreset {
 		b := defaultOrbParams()
-		b.Primary = ui.Hex("#7C9BFF")
-		b.Secondary = ui.Hex("#4285F4")
-		b.PrimaryLight = ui.Hex("#3A56D4")
-		b.SecondaryLight = ui.Hex("#2157E2")
-		b.Multi = []ui.Color{
-			ui.Hex("#3186FF"),
-			ui.Hex("#00B95C"),
-			ui.Hex("#FFEE48"),
-			ui.Hex("#FC413D"),
-			ui.Hex("#3186FF"),
+		b.Primary = style.Hex("#7C9BFF")
+		b.Secondary = style.Hex("#4285F4")
+		b.PrimaryLight = style.Hex("#3A56D4")
+		b.SecondaryLight = style.Hex("#2157E2")
+		b.Multi = []style.Color{
+			style.Hex("#3186FF"),
+			style.Hex("#00B95C"),
+			style.Hex("#FFEE48"),
+			style.Hex("#FC413D"),
+			style.Hex("#3186FF"),
 		}
 		b.Loop = loopFloat
 		b.ColorMode = colorModeMulti
@@ -434,10 +434,10 @@ var builtInOrbPresets = map[string]orbPreset{
 	}(),
 	"opencode": func() orbPreset {
 		b := defaultOrbParams()
-		b.Primary = ui.Hex("#ECEAF8")
-		b.Secondary = ui.Hex("#B4AED6")
-		b.PrimaryLight = ui.Hex("#1C1838")
-		b.SecondaryLight = ui.Hex("#4F4970")
+		b.Primary = style.Hex("#ECEAF8")
+		b.Secondary = style.Hex("#B4AED6")
+		b.PrimaryLight = style.Hex("#1C1838")
+		b.SecondaryLight = style.Hex("#4F4970")
 		b.Loop = loopFrame
 		b.ColorMode = colorModeMono
 		b.Speed = 1.0
@@ -460,10 +460,10 @@ var builtInOrbPresets = map[string]orbPreset{
 	}(),
 	"pi": func() orbPreset {
 		b := defaultOrbParams()
-		b.Primary = ui.Hex("#C084FC")
-		b.Secondary = ui.Hex("#A855F7")
-		b.PrimaryLight = ui.Hex("#7E22CE")
-		b.SecondaryLight = ui.Hex("#9333EA")
+		b.Primary = style.Hex("#C084FC")
+		b.Secondary = style.Hex("#A855F7")
+		b.PrimaryLight = style.Hex("#7E22CE")
+		b.SecondaryLight = style.Hex("#9333EA")
 		b.Loop = loopHelix
 		b.ColorMode = colorModeDual
 		b.Speed = 1.05
@@ -473,7 +473,7 @@ var builtInOrbPresets = map[string]orbPreset{
 		b.Dots = 1.0
 		b.DotSize = 0.94
 		b.Highlight = 0.08
-		b.Accent = ui.Hex("#F5D0FE")
+		b.Accent = style.Hex("#F5D0FE")
 		b.Chroma = 0.9
 		b.Glow = 0.32
 		b.Aura = 0.28
@@ -490,10 +490,10 @@ var builtInOrbPresets = map[string]orbPreset{
 	}(),
 	"dim": func() orbPreset {
 		b := defaultOrbParams()
-		b.Primary = ui.Hex("#4ADE80")
-		b.Secondary = ui.Hex("#22C55E")
-		b.PrimaryLight = ui.Hex("#15803D")
-		b.SecondaryLight = ui.Hex("#16A34A")
+		b.Primary = style.Hex("#4ADE80")
+		b.Secondary = style.Hex("#22C55E")
+		b.PrimaryLight = style.Hex("#15803D")
+		b.SecondaryLight = style.Hex("#16A34A")
 		b.Loop = loopHelix
 		b.ColorMode = colorModeDual
 		b.Speed = 1.08
@@ -503,7 +503,7 @@ var builtInOrbPresets = map[string]orbPreset{
 		b.Dots = 1.0
 		b.DotSize = 0.96
 		b.Highlight = 0.1
-		b.Accent = ui.Hex("#BBF7D0")
+		b.Accent = style.Hex("#BBF7D0")
 		b.Chroma = 0.92
 		b.Glow = 0.32
 		b.Aura = 0.28
@@ -706,37 +706,37 @@ func resolveOrbParams(agentID string, phase orbPhase, effort domain.EffortLevel)
 	return p
 }
 
-func orbStateAccentColor(dark bool, acc orbStateAccent) ui.Color {
+func orbStateAccentColor(dark bool, acc orbStateAccent) style.Color {
 	switch acc {
 	case stateAccentWait:
 		if dark {
-			return ui.Hex("#FBBF24")
+			return style.Hex("#FBBF24")
 		}
-		return ui.Hex("#D97706")
+		return style.Hex("#D97706")
 	case stateAccentConfirm:
 		if dark {
-			return ui.Hex("#F472B6")
+			return style.Hex("#F472B6")
 		}
-		return ui.Hex("#BE185D")
+		return style.Hex("#BE185D")
 	case stateAccentFail:
 		if dark {
-			return ui.Hex("#F87171")
+			return style.Hex("#F87171")
 		}
-		return ui.Hex("#BE123C")
+		return style.Hex("#BE123C")
 	case stateAccentDone:
 		if dark {
-			return ui.Hex("#34D399")
+			return style.Hex("#34D399")
 		}
-		return ui.Hex("#047857")
+		return style.Hex("#047857")
 	default:
 		if dark {
-			return ui.Hex("#22D3EE")
+			return style.Hex("#22D3EE")
 		}
-		return ui.Hex("#0E7490")
+		return style.Hex("#0E7490")
 	}
 }
 
-func satStatusColor(dark bool, st satStatus, execPrimary ui.Color) ui.Color {
+func satStatusColor(dark bool, st satStatus, execPrimary style.Color) style.Color {
 	switch st {
 	case satRun:
 		return execPrimary
@@ -748,9 +748,9 @@ func satStatusColor(dark bool, st satStatus, execPrimary ui.Color) ui.Color {
 		return orbStateAccentColor(dark, stateAccentFail)
 	default:
 		if dark {
-			return ui.Hex("#7C76A3")
+			return style.Hex("#7C76A3")
 		}
-		return ui.Hex("#8E88B0")
+		return style.Hex("#8E88B0")
 	}
 }
 

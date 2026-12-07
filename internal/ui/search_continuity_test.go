@@ -7,6 +7,7 @@ import (
 	"kephal/internal/browser"
 	"kephal/internal/domain"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -83,10 +84,10 @@ func TestSearchContinuityCommandPaletteFilterGlideAndFocus(t *testing.T) {
 			snap := observeSearchFilter(t, "cmd-palette")
 			hlLatest, hlHist := observeSearchHighlight(t, "cmd-palette-hl")
 
-			tt := ui.NewTester(func(c *ui.Context) {
-				p := resolvePalette(tc.preset, tc.dark, c.Preferences())
-				ui.Box(c).Fill().Background(p.Canvas).Children(func() {
-					s.commandPaletteWithTrigger(c, p, openedByKbd)
+			tt, c := newTesterWithContext(func() {
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill),
+					style.Background(s.palColor(func(p palette) style.Color { return p.Canvas }))).Children(func() {
+					s.commandPaletteWithTrigger(openedByKbd)
 				})
 			}, 900, 640)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -95,8 +96,8 @@ func TestSearchContinuityCommandPaletteFilterGlideAndFocus(t *testing.T) {
 			if !tt.Focused("Command palette") {
 				t.Fatalf("expected Command palette input focused on open")
 			}
-			if !snap.RowTransition.Position || snap.RowTransition.Duration != searchRowSlideDur || snap.RowTransition.ExitDuration != searchRowExitDur {
-				t.Fatalf("expected Position slide (%v) + fast exit (%v), got %+v", searchRowSlideDur, searchRowExitDur, snap.RowTransition)
+			if !snap.RowPosition || snap.RowDuration != searchRowSlideDur || snap.RowExitDuration != searchRowExitDur {
+				t.Fatalf("expected Position slide (%v) + fast exit (%v), got %+v", searchRowSlideDur, searchRowExitDur, *snap)
 			}
 			if snap.ModalOpenDur != searchModalKeyOpenDur {
 				t.Fatalf("expected keyboard-triggered modal open dur %v, got %v", searchModalKeyOpenDur, snap.ModalOpenDur)
@@ -106,7 +107,7 @@ func TestSearchContinuityCommandPaletteFilterGlideAndFocus(t *testing.T) {
 				t.Fatalf("expected multiple command palette entries, got %d", initialCount)
 			}
 			settleTesterFrames(tt, 500*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("expected palette to settle cleanly at 0 FPS")
 			}
 
@@ -127,35 +128,35 @@ func TestSearchContinuityCommandPaletteFilterGlideAndFocus(t *testing.T) {
 				t.Fatalf("expected sliding highlight to glide smoothly on KeyDown")
 			}
 			settleTesterFrames(tt, 400*time.Millisecond)
-			if hlLatest.Rect.Y <= startY+5 || tt.FramePending() {
-				t.Fatalf("expected highlight settled on next row (startY=%.1f endY=%.1f pending=%v)", startY, hlLatest.Rect.Y, tt.FramePending())
+			if hlLatest.Rect.Y <= startY+5 || tt.FrameRequested() {
+				t.Fatalf("expected highlight settled on next row (startY=%.1f endY=%.1f pending=%v)", startY, hlLatest.Rect.Y, tt.FrameRequested())
 			}
 
 			// Narrow query -> matches slide up, non-matching fade out; then zero matches -> empty state.
-			s.paletteQuery = "settings"
+			c.Post(func() { s.setPaletteQuery("settings") })
 			tt.Frame()
 			if snap.ResultCount == 0 || snap.ResultCount >= initialCount {
 				t.Fatalf("expected narrowed matches for 'settings', got %d (initial %d)", snap.ResultCount, initialCount)
 			}
 			tt.Advance(48 * time.Millisecond) // rapid mid-flight query change
-			s.paletteQuery = "zzz_no_such_command_xyz"
+			c.Post(func() { s.setPaletteQuery("zzz_no_such_command_xyz") })
 			tt.Frame()
 			if snap.ResultCount != 0 || !tt.HasText("No matching sessions.") {
 				t.Fatalf("expected empty search state, got count=%d", snap.ResultCount)
 			}
 			settleTesterFrames(tt, 500*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("expected empty state settled at 0 FPS")
 			}
 
 			// Clear query -> full results slide back cleanly.
-			s.paletteQuery = ""
+			c.Post(func() { s.setPaletteQuery("") })
 			tt.Frame()
 			if snap.ResultCount != initialCount {
 				t.Fatalf("expected restored result count %d, got %d", initialCount, snap.ResultCount)
 			}
 			settleTesterFrames(tt, 500*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("expected restored palette settled at 0 FPS")
 			}
 
@@ -174,19 +175,22 @@ func TestSearchContinuityCommandPaletteFilterGlideAndFocus(t *testing.T) {
 		s := newSearchTestDesktop(t, "nebula-glass", false)
 		snap := observeSearchFilter(t, "cmd-palette")
 
-		tt := ui.NewTester(func(c *ui.Context) {
-			p := resolvePalette("nebula-glass", false, c.Preferences())
-			ui.Column(c).Fill().Padding(20).Background(p.Canvas).Children(func() {
-				var trigger ui.Element
-				trigger = ui.ButtonBase(c.Key("test-rail-search")).Label("Command palette trigger").
-					Width(140).Height(32).Center().Children(func() {
-					ui.Text(c, "Search").FontSize(12).TextColor(p.Text)
-				}).OnClick(func() {
-					armModalTriggerFocus(trigger, "cmd-palette", trigger.FocusVisible())
-					s.openPalette()
+		tt := ui.NewTester(func() {
+			rx := s.rxInit()
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(20),
+				style.Background(s.palColor(func(p palette) style.Color { return p.Canvas }))).Children(func() {
+				trigger := ui.ButtonBase().Key("test-rail-search").Label("Command palette trigger").
+					Style(style.Width(140), style.Height(32), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+					ui.Text("Search").Style(style.FontSize(12), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
 				})
-				syncModalTriggerFocus(trigger, "cmd-palette", s.paletteOpen, s.settings || s.picker.open)
-				s.commandPaletteWithTrigger(c, p, false)
+				focus := syncModalTriggerFocus(trigger, rx.paletteOpen.Get, func() bool {
+					return rx.settings.Peek() || rx.pickerOpen.Peek()
+				})
+				trigger.OnClick(func() {
+					focus.Arm(trigger.FocusVisible())
+					s.syncOpenPalette(false)
+				})
+				s.commandPaletteWithTrigger(false)
 			})
 		}, 900, 640)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -221,20 +225,14 @@ func TestSearchContinuityCommandPaletteFilterGlideAndFocus(t *testing.T) {
 
 func TestSearchContinuitySidebarInlineSearchRevealAndClear(t *testing.T) {
 	s := newSearchTestDesktop(t, "nebula-glass", false)
-	th, _ := s.current()
-	p := resolvePalette("nebula-glass", false, ui.Preferences{})
-	chrome := resolveAtelierChrome(p)
-
-	tt := ui.NewTester(func(c *ui.Context) {
-		pal := resolvePalette("nebula-glass", false, c.Preferences())
-		ch := resolveAtelierChrome(pal)
-		ui.Box(c).Fill().Background(pal.Canvas).Children(func() {
-			ui.Column(c).Width(260).FillHeight().Children(func() {
-				s.atelierExpandedSidebar(c, pal, ch, th, true, true)
+	tt, c := newTesterWithContext(func() {
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill),
+			style.Background(s.palColor(func(p palette) style.Color { return p.Canvas }))).Children(func() {
+			ui.Column().Style(style.Width(260), style.Height(style.Fill)).Children(func() {
+				s.atelierExpandedSidebar(func() bool { return true })
 			})
 		})
 	}, 420, 720)
-	_ = chrome
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	settleTesterFrames(tt, 500*time.Millisecond)
@@ -243,13 +241,13 @@ func TestSearchContinuitySidebarInlineSearchRevealAndClear(t *testing.T) {
 	}
 
 	// Activate inline search -> smooth disclosure animation into active state.
-	s.search = "demo"
+	c.Post(func() { s.setSearch("demo") })
 	tt.Frame()
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatalf("expected animated disclosure frame pending when opening inline search")
 	}
 	settleTesterFrames(tt, 500*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatalf("expected inline search disclosure to settle at 0 FPS")
 	}
 
@@ -262,7 +260,7 @@ func TestSearchContinuitySidebarInlineSearchRevealAndClear(t *testing.T) {
 		t.Fatalf("expected search cleared")
 	}
 	settleTesterFrames(tt, 500*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatalf("expected collapsed inline search to settle at 0 FPS")
 	}
 }
@@ -280,16 +278,11 @@ func TestSearchContinuityProjectPickerSourcesAndLocalDirs(t *testing.T) {
 	dirSnap := observeSearchFilter(t, "picker-local")
 	dirHL, dirHLHist := observeSearchHighlight(t, "picker-dir-hl")
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("nebula-glass", true, c.Preferences())
-		ui.Box(c).Fill().Background(p.Canvas).Children(func() {
-			s.projectPickerModal(c, p)
-		})
-	}, 900, 680)
+	tt, c := newTesterWithContext(s.projectPickerModal, 900, 680)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 
 	tt.Frame()
-	if srcSnap.ResultCount != 4 || !srcSnap.RowTransition.Position || srcSnap.RowTransition.ExitDuration != searchRowExitDur {
+	if srcSnap.ResultCount != 4 || !srcSnap.RowPosition || srcSnap.RowExitDuration != searchRowExitDur {
 		t.Fatalf("expected 4 sources with Position+fast-exit transition, got %+v", *srcSnap)
 	}
 	settleTesterFrames(tt, 500*time.Millisecond)
@@ -306,12 +299,18 @@ func TestSearchContinuityProjectPickerSourcesAndLocalDirs(t *testing.T) {
 	}
 
 	// Filter sources -> narrow & empty & restore.
-	s.picker.sourceQuery = "github"
+	c.Post(func() {
+		s.picker.sourceQuery = "github"
+		s.notifyPickerChanged()
+	})
 	tt.Frame()
 	if srcSnap.ResultCount != 1 {
 		t.Fatalf("expected 1 matching source for 'github', got %d", srcSnap.ResultCount)
 	}
-	s.picker.sourceQuery = "no-such-source"
+	c.Post(func() {
+		s.picker.sourceQuery = "no-such-source"
+		s.notifyPickerChanged()
+	})
 	tt.Frame()
 	if srcSnap.ResultCount != 0 || !tt.HasText("No matching sources") {
 		t.Fatalf("expected empty sources message")
@@ -319,38 +318,47 @@ func TestSearchContinuityProjectPickerSourcesAndLocalDirs(t *testing.T) {
 	settleTesterFrames(tt, 400*time.Millisecond)
 
 	// Switch to Local folder mode with synthetic visibleDirs and test filtering + highlight glide.
-	s.picker.mode = pickerModeLocal
-	s.picker.pathInput = "/tmp/"
-	s.picker.dirIndex = 0
-	s.picker.visibleDirs = []dirRowItem{
-		{name: "..", fullPath: "/", isUp: true},
-		{name: "alpha", fullPath: "/tmp/alpha", hint: "Git"},
-		{name: "beta-project", fullPath: "/tmp/beta-project", hint: "Git"},
-		{name: "gamma-very-long-workspace-folder-name", fullPath: "/tmp/gamma-very-long-workspace-folder-name"},
-	}
+	c.Post(func() {
+		s.picker.mode = pickerModeLocal
+		s.picker.pathInput = "/tmp/"
+		s.picker.dirIndex = 0
+		s.picker.visibleDirs = []dirRowItem{
+			{name: "..", fullPath: "/", isUp: true},
+			{name: "alpha", fullPath: "/tmp/alpha", hint: "Git"},
+			{name: "beta-project", fullPath: "/tmp/beta-project", hint: "Git"},
+			{name: "gamma-very-long-workspace-folder-name", fullPath: "/tmp/gamma-very-long-workspace-folder-name"},
+		}
+		s.notifyPickerChanged()
+	})
 	tt.Frame()
 	settleTesterFrames(tt, 500*time.Millisecond)
-	if dirSnap.ResultCount != 4 || !dirSnap.RowTransition.Position {
+	if dirSnap.ResultCount != 4 || !dirSnap.RowPosition {
 		t.Fatalf("expected 4 local dirs with Position transition, got %+v", *dirSnap)
 	}
 	dirStartY := dirHL.Rect.Y
 	*dirHLHist = nil
-	s.picker.dirIndex = 2
+	c.Post(func() {
+		s.picker.dirIndex = 2
+		s.notifyPickerChanged()
+	})
 	tt.Frame()
 	tt.Advance(32 * time.Millisecond)
 	settleTesterFrames(tt, 400*time.Millisecond)
-	if dirHL.Rect.Y <= dirStartY+20 || tt.FramePending() {
-		t.Fatalf("expected dir highlight settled on index 2 (start=%.1f end=%.1f pending=%v)", dirStartY, dirHL.Rect.Y, tt.FramePending())
+	if dirHL.Rect.Y <= dirStartY+20 || tt.FrameRequested() {
+		t.Fatalf("expected dir highlight settled on index 2 (start=%.1f end=%.1f pending=%v)", dirStartY, dirHL.Rect.Y, tt.FrameRequested())
 	}
 
 	// Filter down to 1 matching dir -> slide up & settle cleanly at 0 FPS.
-	s.picker.visibleDirs = []dirRowItem{
-		{name: "gamma-very-long-workspace-folder-name", fullPath: "/tmp/gamma-very-long-workspace-folder-name"},
-	}
-	s.picker.dirIndex = 0
+	c.Post(func() {
+		s.picker.visibleDirs = []dirRowItem{
+			{name: "gamma-very-long-workspace-folder-name", fullPath: "/tmp/gamma-very-long-workspace-folder-name"},
+		}
+		s.picker.dirIndex = 0
+		s.notifyPickerChanged()
+	})
 	tt.Frame()
 	settleTesterFrames(tt, 500*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatalf("expected filtered local dir list settled at 0 FPS")
 	}
 }
@@ -372,22 +380,22 @@ func TestSearchContinuityBrowserLibraryBookmarksHistoryDownloadsTabs(t *testing.
 
 	snap := observeSearchFilter(t, "browser-library")
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("nebula-glass", false, c.Preferences())
-		ui.Box(c).Fill().Background(p.Canvas).Children(func() {
-			s.browserLibrary(c, p, th, bv, false)
+	tt, c := newTesterWithContext(func() {
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill),
+			style.Background(s.palColor(func(p palette) style.Color { return p.Canvas }))).Children(func() {
+			s.browserLibrary(s.palPeek(), th, bv, false)
 		})
 	}, 780, 560)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 
 	tt.Frame()
-	if snap.ResultCount != 3 || !snap.RowTransition.Position || snap.RowTransition.Duration != searchRowSlideDur || snap.RowTransition.ExitDuration != searchRowExitDur {
+	if snap.ResultCount != 3 || !snap.RowPosition || snap.RowDuration != searchRowSlideDur || snap.RowExitDuration != searchRowExitDur {
 		t.Fatalf("expected 3 bookmarks with search row transition, got %+v", *snap)
 	}
 	settleTesterFrames(tt, 500*time.Millisecond)
 
 	// Narrow query -> 1 match slides up, 2 fade out.
-	bv.library.query = "github"
+	c.Post(func() { bv.setLibraryQuery("github") })
 	tt.Frame()
 	if snap.ResultCount != 1 {
 		t.Fatalf("expected 1 bookmark matching 'github', got %d", snap.ResultCount)
@@ -395,7 +403,7 @@ func TestSearchContinuityBrowserLibraryBookmarksHistoryDownloadsTabs(t *testing.
 	settleTesterFrames(tt, 500*time.Millisecond)
 
 	// No match -> empty state with Clear search button recovers cleanly.
-	bv.library.query = "not-found-keyword"
+	c.Post(func() { bv.setLibraryQuery("not-found-keyword") })
 	tt.Frame()
 	if snap.ResultCount != 0 || !tt.HasText("No matching results") {
 		t.Fatalf("expected No matching results empty state")
@@ -411,18 +419,21 @@ func TestSearchContinuityBrowserLibraryBookmarksHistoryDownloadsTabs(t *testing.
 	settleTesterFrames(tt, 500*time.Millisecond)
 
 	// Downloads page search filtering also transitions cleanly to 0 FPS.
-	bv.library.page = "downloads"
+	c.Post(func() {
+		bv.setLibraryPage("downloads")
+		s.bumpBrowserView(th.ID, bv)
+	})
 	tt.Frame()
 	if snap.ResultCount != 2 {
 		t.Fatalf("expected 2 downloads, got %d", snap.ResultCount)
 	}
-	bv.library.query = "archive"
+	c.Post(func() { bv.setLibraryQuery("archive") })
 	tt.Frame()
 	if snap.ResultCount != 1 {
 		t.Fatalf("expected 1 filtered download, got %d", snap.ResultCount)
 	}
 	settleTesterFrames(tt, 500*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatalf("expected browser library settled at 0 FPS")
 	}
 }
@@ -447,29 +458,23 @@ func TestSearchContinuityReduceMotionOSAndAppPref(t *testing.T) {
 			snap := observeSearchFilter(t, "cmd-palette")
 			hlLatest := observeMenuHighlight(t, "cmd-palette-hl")
 
-			tt := ui.NewTester(func(c *ui.Context) {
-				p := resolvePalette("nebula-glass", false, c.Preferences())
-				ui.Box(c).Fill().Background(p.Canvas).Children(func() {
-					s.commandPaletteWithTrigger(c, p, true)
+			tt := ui.NewTesterWith(func() {
+				s.rxInit().bindViewContext(ui.Current())
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill),
+					style.Background(s.palColor(func(p palette) style.Color { return p.Canvas }))).Children(func() {
+					s.commandPaletteWithTrigger(true)
 				})
-			}, 900, 640)
-			tt.SetPreferences(ui.Preferences{ReduceMotion: tc.osRM, TextScale: 1})
+			}, 900, 640, ui.TesterOptions{ReduceMotion: tc.osRM, Preferences: ui.Preferences{TextScale: 1}})
 
 			tt.Frame()
 			if !snap.ReduceMotion {
 				t.Fatalf("expected ReduceMotion detected")
 			}
-			if snap.RowTransition.Position {
-				t.Fatalf("expected Position displacement disabled under ReduceMotion")
+			if snap.RowPosition || snap.RowHasDisplacement {
+				t.Fatalf("expected zero displacement and scale under ReduceMotion, got %+v", *snap)
 			}
-			if snap.RowTransition.Duration != reduceMotionFadeDur || snap.RowTransition.ExitDuration != reduceMotionFadeDur {
-				t.Fatalf("expected 150ms pure fade under ReduceMotion, got dur=%v exit=%v", snap.RowTransition.Duration, snap.RowTransition.ExitDuration)
-			}
-			if snap.RowTransition.Enter == nil || snap.RowTransition.Enter.Y != 0 || snap.RowTransition.Enter.Scale != 0 {
-				t.Fatalf("expected zero Enter displacement/scale under ReduceMotion, got %+v", snap.RowTransition.Enter)
-			}
-			if snap.RowTransition.Exit == nil || snap.RowTransition.Exit.Y != 0 || snap.RowTransition.Exit.Scale != 0 {
-				t.Fatalf("expected zero Exit displacement/scale under ReduceMotion, got %+v", snap.RowTransition.Exit)
+			if snap.RowDuration != reduceMotionFadeDur || snap.RowExitDuration != reduceMotionFadeDur {
+				t.Fatalf("expected 150ms pure fade under ReduceMotion, got dur=%v exit=%v", snap.RowDuration, snap.RowExitDuration)
 			}
 			if snap.ModalOpenDur != reduceMotionFadeDur {
 				t.Fatalf("expected 150ms modal fade under ReduceMotion, got %v", snap.ModalOpenDur)
@@ -484,7 +489,7 @@ func TestSearchContinuityReduceMotionOSAndAppPref(t *testing.T) {
 				t.Fatalf("expected highlight Y snapped immediately to next row under ReduceMotion (prev=%.1f cur=%.1f)", prevY, hlLatest.Rect.Y)
 			}
 			settleTesterFrames(tt, 300*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("expected ReduceMotion palette settled at 0 FPS")
 			}
 		})

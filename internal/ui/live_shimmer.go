@@ -6,6 +6,7 @@ import (
 
 	"kephal/internal/ui/kubai"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -30,26 +31,9 @@ const (
 	// liveShimmerFade is how long a label takes to settle from shimmering to solid.
 	liveShimmerFade = 280 * time.Millisecond
 	// liveShimmerStep paces live shimmer updates at ~30 FPS (via c.After) instead of
-	// pinning rt.animating=true at 120-500Hz full view rebuilds while tasks run.
+	// pinning continuous 120-500Hz full view rebuilds while tasks run.
 	liveShimmerStep = 33 * time.Millisecond
 )
-
-// livePhase returns the shared live-motion phase in [0, 1) and schedules the next paced
-// step via c.After (30 FPS during the sweep, sleeping through the 912ms rest period) so
-// active runs never saturate high-refresh displays with 240-500Hz full view rebuilds.
-func livePhase(c *ui.Context) float32 {
-	phase := liveShimmerPhaseAt(c.Now())
-	if phase >= liveShimmerSweep {
-		rem := time.Duration(float64(1-phase) * float64(liveShimmerPeriod))
-		if rem < 16*time.Millisecond {
-			rem = 16 * time.Millisecond
-		}
-		c.After(rem)
-	} else {
-		c.After(liveShimmerStep)
-	}
-	return phase
-}
 
 // liveShimmerPhaseAt maps a wall-clock instant onto the shared cycle, so every live label
 // on screen (and every window repaint) agrees on where the band is.
@@ -94,7 +78,7 @@ func liveShimmerMask(phase, amount float32) ui.LinearGradient {
 	stops := make([]ui.GradientStop, 0, samples+1)
 	for i := 0; i <= samples; i++ {
 		x := float32(i) / samples
-		stops = append(stops, ui.GradientStop{Color: ui.RGBA(0, 0, 0, liveShimmerAlpha(x, center, amount)), At: x})
+		stops = append(stops, ui.GradientStop{Color: s.RGBA(0, 0, 0, liveShimmerAlpha(x, center, amount)), At: x})
 	}
 	return ui.LinearGradient{Angle: 90, Stops: stops}
 }
@@ -102,19 +86,67 @@ func liveShimmerMask(phase, amount float32) ui.LinearGradient {
 // liveText renders a status label that shimmers while active and settles in place.
 //
 // The element key is identical in the active and settled states, so "正在测试" → "运行测试"
-// morphs inside one element instead of unmounting a shiny label and mounting a plain one
-// (the old swap jumped straight from 28% to 100% opacity, which read as a flash). The
-// shimmer amount itself eases out over liveShimmerFade.
-func liveText(c *ui.Context, key, text string, active, reduceMotion bool) ui.Element {
-	el := ui.Text(c.Key(key), text)
-	target := float32(0)
-	if active && !reduceMotion {
-		target = 1
+// morphs inside one element instead of unmounting a shiny label and mounting a plain one.
+// The shimmer amount itself eases out over liveShimmerFade and updates only the retained
+// element's mask at ~30 FPS during sweeps (sleeping through the rest period).
+func liveText[S ui.StringValue, B1 ui.BoolValue, B2 ui.BoolValue](key string, text S, active B1, reduceMotion B2) ui.Element {
+	c := ui.Current()
+	el := ui.Text(text).Key(key)
+	target := func() float32 {
+		sysRM := c.Preferences().ReduceMotion
+		act := readBool(active)
+		rm := readBool(reduceMotion)
+		if act && !rm && !sysRM {
+			return 1
+		}
+		return 0
 	}
-	amt := el.AnimateWith("live-shine", target, liveShimmerFade, ui.EaseInOut)
-	if amt > 0.002 {
-		el.MaskLinearGradient(liveShimmerMask(livePhase(c), amt))
+	amt := ui.AnimateTo(target, ui.Animation{Duration: liveShimmerFade, Ease: ui.EaseInOut})
+
+	var cancel func()
+	stopTimer := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
 	}
+	ui.OnCleanup(stopTimer)
+
+	var applyMask func(a float32)
+	schedule := func(a float32) {
+		stopTimer()
+		if !el.Valid() || a <= 0.002 {
+			return
+		}
+		phase := liveShimmerPhaseAt(c.Now())
+		delay := liveShimmerStep
+		if phase >= liveShimmerSweep {
+			rem := time.Duration(float64(1-phase) * float64(liveShimmerPeriod))
+			if rem < 16*time.Millisecond {
+				rem = 16 * time.Millisecond
+			}
+			delay = rem
+		}
+		cancel = c.After(delay, func() {
+			cancel = nil
+			if !el.Valid() {
+				return
+			}
+			applyMask(amt.Peek())
+		})
+	}
+	applyMask = func(a float32) {
+		if a <= 0.002 {
+			stopTimer()
+			el.Mask()
+			return
+		}
+		phase := liveShimmerPhaseAt(c.Now())
+		el.Mask(ui.Mask{Image: liveShimmerMask(phase, a)})
+		schedule(a)
+	}
+
+	ui.Watch(amt.Get, func(a, _ float32) { applyMask(a) })
 	return el
 }
 
@@ -125,16 +157,34 @@ func liveBreathAt(now time.Time) float32 {
 	return float32(0.62 + 0.38*(0.5+0.5*math.Cos(2*math.Pi*ph)))
 }
 
-// liveBreath is the shared breathing opacity for live glyphs, peaking as each shimmer
-// sweep starts so icon and label pulse together.
-func liveBreath(c *ui.Context) float32 {
-	c.After(liveShimmerStep)
-	return liveBreathAt(c.Now())
+func readColorValue[C s.ColorValue](v C) s.Color {
+	var zero s.Color
+	switch x := any(v).(type) {
+	case s.Color:
+		return x
+	case func() s.Color:
+		if x == nil {
+			return zero
+		}
+		return x()
+	case *ui.Signal[s.Color]:
+		if x == nil {
+			return zero
+		}
+		return x.Get()
+	case *ui.Memo[s.Color]:
+		if x == nil {
+			return zero
+		}
+		return x.Get()
+	default:
+		return zero
+	}
 }
 
 // paintSpinningIcon renders a continuously rotating vector icon purely inside a retained
-// Painter.Draw callback paced at 30 FPS (MyGo repaintParts, ZERO s.view() rebuilds).
-func paintSpinningIcon(c *ui.Context, key string, icon *ui.SVG, boxSize, iconSize float32, color ui.Color, period time.Duration, reduceMotion bool) ui.Element {
+// Painter.Draw callback paced at 30 FPS (paint-only, ZERO view rebuilds).
+func paintSpinningIcon[C s.ColorValue, B ui.BoolValue](key string, icon *ui.SVG, boxSize, iconSize float32, color C, period time.Duration, reduceMotion B) ui.Element {
 	if icon == nil {
 		icon = kubai.Loader()
 	}
@@ -146,11 +196,23 @@ func paintSpinningIcon(c *ui.Context, key string, icon *ui.SVG, boxSize, iconSiz
 	}
 	var box ui.Element
 	if key != "" {
-		box = ui.Box(c.Key(key))
+		box = ui.Box().Key(key)
 	} else {
-		box = ui.Box(c)
+		box = ui.Box()
 	}
-	box.Size(boxSize, boxSize).Center().Shrink(0)
+	box.Style(
+		s.Width(boxSize), s.Height(boxSize),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+	)
+	_, staticCol := any(color).(s.Color)
+	_, staticRM := any(reduceMotion).(bool)
+	if !staticCol || !staticRM {
+		ui.Effect(func() {
+			_ = readColorValue(color)
+			_ = readBool(reduceMotion)
+			box.Repaint()
+		})
+	}
 	box.Draw(func(pt *ui.Painter, r ui.Rect) {
 		ir := ui.Rect{
 			X: r.X + (r.W-iconSize)*0.5,
@@ -158,16 +220,18 @@ func paintSpinningIcon(c *ui.Context, key string, icon *ui.SVG, boxSize, iconSiz
 			W: iconSize,
 			H: iconSize,
 		}
-		if reduceMotion {
-			pt.Icon(icon, ir, color)
+		col := ui.Untrack(func() s.Color { return readColorValue(color) })
+		rm := ui.Untrack(func() bool { return readBool(reduceMotion) }) || pt.Preferences().ReduceMotion
+		if rm {
+			pt.Icon(icon, ir, col)
 			return
 		}
 		p := int64(period)
 		ns := ((pt.Now().UnixNano() % p) + p) % p
 		deg := float32(ns) / float32(p) * 360
 		cx, cy := r.X+r.W*0.5, r.Y+r.H*0.5
-		pt.Transform(ui.Rotation(deg), cx, cy, func() {
-			pt.Icon(icon, ir, color)
+		pt.Transform(ui.Rotation(deg).Around(cx, cy), func() {
+			pt.Icon(icon, ir, col)
 		})
 		pt.AnimationFrameRate(30)
 	})
@@ -175,8 +239,8 @@ func paintSpinningIcon(c *ui.Context, key string, icon *ui.SVG, boxSize, iconSiz
 }
 
 // paintBreathingIcon renders a gently breathing vector icon purely inside a retained
-// Painter.Draw callback paced at 30 FPS (MyGo repaintParts, ZERO s.view() rebuilds).
-func paintBreathingIcon(c *ui.Context, key string, icon *ui.SVG, boxSize, iconSize float32, color ui.Color, reduceMotion bool) ui.Element {
+// Painter.Draw callback paced at 30 FPS (paint-only, ZERO view rebuilds).
+func paintBreathingIcon[C s.ColorValue, B ui.BoolValue](key string, icon *ui.SVG, boxSize, iconSize float32, color C, reduceMotion B) ui.Element {
 	if icon == nil {
 		icon = kubai.Terminal()
 	}
@@ -185,11 +249,23 @@ func paintBreathingIcon(c *ui.Context, key string, icon *ui.SVG, boxSize, iconSi
 	}
 	var box ui.Element
 	if key != "" {
-		box = ui.Box(c.Key(key))
+		box = ui.Box().Key(key)
 	} else {
-		box = ui.Box(c)
+		box = ui.Box()
 	}
-	box.Size(boxSize, boxSize).Center().Shrink(0)
+	box.Style(
+		s.Width(boxSize), s.Height(boxSize),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+	)
+	_, staticCol := any(color).(s.Color)
+	_, staticRM := any(reduceMotion).(bool)
+	if !staticCol || !staticRM {
+		ui.Effect(func() {
+			_ = readColorValue(color)
+			_ = readBool(reduceMotion)
+			box.Repaint()
+		})
+	}
 	box.Draw(func(pt *ui.Painter, r ui.Rect) {
 		ir := ui.Rect{
 			X: r.X + (r.W-iconSize)*0.5,
@@ -197,11 +273,13 @@ func paintBreathingIcon(c *ui.Context, key string, icon *ui.SVG, boxSize, iconSi
 			W: iconSize,
 			H: iconSize,
 		}
-		if reduceMotion {
-			pt.Icon(icon, ir, color)
+		col := ui.Untrack(func() s.Color { return readColorValue(color) })
+		rm := ui.Untrack(func() bool { return readBool(reduceMotion) }) || pt.Preferences().ReduceMotion
+		if rm {
+			pt.Icon(icon, ir, col)
 			return
 		}
-		pt.Icon(icon, ir, color.Alpha(liveBreathAt(pt.Now())))
+		pt.Icon(icon, ir, col.Alpha(liveBreathAt(pt.Now())))
 		pt.AnimationFrameRate(30)
 	})
 	return box
@@ -209,6 +287,6 @@ func paintBreathingIcon(c *ui.Context, key string, icon *ui.SVG, boxSize, iconSi
 
 // reasoningNarrationIcon is the colour of a settled reasoning row's Brain glyph: a step
 // quieter than tool icons, so thoughts sit between the action rows as narration.
-func reasoningNarrationIcon(p palette) ui.Color {
+func reasoningNarrationIcon(p palette) s.Color {
 	return p.TextSubtle.Alpha(0.85)
 }

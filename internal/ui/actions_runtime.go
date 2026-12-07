@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/ui"
 	"kephal/internal/app"
 	"kephal/internal/domain"
 	agent "kephal/internal/runtime"
@@ -71,9 +70,13 @@ func (s *desktop) togglePinAgent(id string) {
 	}
 	if idx := slices.Index(s.prefs.PinnedAgents, norm); idx >= 0 {
 		s.prefs.PinnedAgents = slices.Delete(slices.Clone(s.prefs.PinnedAgents), idx, idx+1)
+		s.bumpPrefs()
+		s.persistLayout()
 		return
 	}
 	s.prefs.PinnedAgents = append(slices.Clone(s.prefs.PinnedAgents), norm)
+	s.bumpPrefs()
+	s.persistLayout()
 }
 
 func (s *desktop) isAgentHidden(id string) bool {
@@ -90,11 +93,15 @@ func (s *desktop) setAgentHidden(id string, hidden bool) {
 	if hidden {
 		if idx < 0 {
 			s.prefs.HiddenAgents = append(slices.Clone(s.prefs.HiddenAgents), norm)
+			s.bumpPrefs()
+			s.persistLayout()
 		}
 		return
 	}
 	if idx >= 0 {
 		s.prefs.HiddenAgents = slices.Delete(slices.Clone(s.prefs.HiddenAgents), idx, idx+1)
+		s.bumpPrefs()
+		s.persistLayout()
 	}
 }
 
@@ -110,6 +117,8 @@ func (s *desktop) moveAgentOrder(id string, delta int) {
 	}
 	order[idx], order[next] = order[next], order[idx]
 	s.prefs.AgentOrder = order
+	s.bumpPrefs()
+	s.persistLayout()
 }
 
 func (s *desktop) ensureSettingsInit() {
@@ -155,19 +164,23 @@ func (s *desktop) syncDraftEnvText() {
 
 func (s *desktop) openSettings(tab int, rt string) {
 	s.ensureSettingsInit()
+	rx := s.rxInit()
 	wasOpen := s.settings
 	if tab >= 0 {
-		s.settingsTab = tab
+		s.setSettingsTab(tab)
 	}
 	if rt != "" {
 		s.settingsRuntime = rt
+		rx.settingsRuntime.Set(rt)
 	}
-	s.settings = true
+	s.setSettingsOpen(true)
 	if !wasOpen {
 		s.archivedUI = archivedSessionsUIState{}
+		s.bumpArchived()
 	}
 	if tab == 9 {
 		s.cliTerm.showAppearance = false
+		s.bumpCLITerm()
 	}
 	s.settingsPageAnim = settingsRevealAnim{}
 	s.settingsSubAnim = settingsRevealAnim{}
@@ -175,9 +188,14 @@ func (s *desktop) openSettings(tab int, rt string) {
 	s.settingsSaved = false
 	s.settingsErr = ""
 	s.settingsTitleModelPopOpen = false
+	rx.settingsTitleModelPopOpen.Set(false)
 	s.settingsUIFontPopOpen = false
+	rx.settingsUIFontPopOpen.Set(false)
 	s.settingsCodeFontPopOpen = false
+	rx.settingsCodeFontPopOpen.Set(false)
 	s.mp.modelAgentPopOpen = false
+	s.bumpSettings()
+	s.bumpMP()
 	s.loadInstallStatus()
 	s.loadAuthStatus()
 	if s.connected {
@@ -214,6 +232,7 @@ func (s *desktop) loadUsageStats() {
 		s.post(func() {
 			s.usageStats = stats
 			s.usageStatsLoaded = true
+			s.bumpUsage()
 		})
 	}()
 }
@@ -225,6 +244,8 @@ func (s *desktop) loadProviderQuotas(force bool) {
 	if len(s.runtimeSettings.ModelProviders) == 0 && !force {
 		if len(s.providerQuotas) > 0 {
 			s.providerQuotas = nil
+			s.bumpUsage()
+			s.bumpProbes()
 		}
 		return
 	}
@@ -232,6 +253,8 @@ func (s *desktop) loadProviderQuotas(force bool) {
 		return
 	}
 	s.providerQuotasLoading = true
+	s.bumpUsage()
+	s.bumpProbes()
 	go func() {
 		var res app.ProviderQuotasResult
 		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
@@ -239,10 +262,11 @@ func (s *desktop) loadProviderQuotas(force bool) {
 		cancel()
 		s.post(func() {
 			s.providerQuotasLoading = false
-			if err != nil {
-				return
+			if err == nil {
+				s.providerQuotas = res.Providers
 			}
-			s.providerQuotas = res.Providers
+			s.bumpUsage()
+			s.bumpProbes()
 		})
 	}()
 }
@@ -297,6 +321,7 @@ func (s *desktop) reconcileInstalledProbe(rt string, job app.InstallJob) {
 		}
 	}
 	s.probes[rt] = info
+	s.bumpProbes()
 }
 
 func (s *desktop) probeIsStaleForInstallJob(rt string, job app.InstallJob) bool {
@@ -414,6 +439,8 @@ func (s *desktop) applyInstallStatus(status app.InstallStatusResponse) {
 	if len(refreshForced) > 0 {
 		s.probeRuntimesWithQueue(refreshForced, true, false, false, true)
 	}
+	s.bumpSettings()
+	s.bumpProbes()
 }
 
 func (s *desktop) loadInstallStatus() {
@@ -434,6 +461,7 @@ func (s *desktop) loadInstallStatus() {
 		s.post(func() {
 			if len(status.Options) > 0 && (hasStatus || s.installOptions == nil) {
 				s.installOptions = status.Options
+				s.bumpSettings()
 			}
 			if !hasStatus {
 				return
@@ -483,6 +511,8 @@ func (s *desktop) ensureInstallPoll() {
 								delete(s.installJobs, rt)
 							}
 						}
+						s.bumpSettings()
+						s.bumpProbes()
 						s.pushErrorToast(err.Error())
 					})
 					return
@@ -517,6 +547,7 @@ func (s *desktop) startInstall(rt, method string) {
 func (s *desktop) startInstallAction(rt, method string, update bool) {
 	s.ensureSettingsInit()
 	s.installMethodMenu = false
+	s.rxInit().installMethodMenu.Set(false)
 	if s.installJobs[rt].State == app.InstallRunning {
 		return
 	}
@@ -534,6 +565,8 @@ func (s *desktop) startInstallAction(rt, method string, update bool) {
 		Message:   msg,
 		StartedAt: time.Now().UTC(),
 	}
+	s.bumpSettings()
+	s.bumpProbes()
 	if s.writes == nil {
 		return
 	}
@@ -552,6 +585,8 @@ func (s *desktop) startInstallAction(rt, method string, update bool) {
 				State:   app.InstallFailed,
 				Message: err.Error(),
 			}
+			s.bumpSettings()
+			s.bumpProbes()
 			s.pushErrorToast(err.Error())
 			return
 		}
@@ -565,6 +600,8 @@ func (s *desktop) startInstallAction(rt, method string, update bool) {
 			return
 		}
 		s.installJobs[rt] = job
+		s.bumpSettings()
+		s.bumpProbes()
 		s.ensureInstallPoll()
 	})
 }
@@ -576,6 +613,8 @@ func (s *desktop) cancelInstall(rt string) {
 		j.State = app.InstallCancelled
 		j.Message = "Installation cancelled."
 		s.installJobs[rt] = j
+		s.bumpSettings()
+		s.bumpProbes()
 		s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rt), s.tr("installation cancelled")))
 		return
 	}
@@ -590,6 +629,8 @@ func (s *desktop) cancelInstall(rt string) {
 func (s *desktop) dismissInstallJob(rt string) {
 	if s.installJobs != nil && s.installJobs[rt].State != app.InstallRunning {
 		delete(s.installJobs, rt)
+		s.bumpSettings()
+		s.bumpProbes()
 	}
 }
 
@@ -650,6 +691,9 @@ func (s *desktop) applyAuthStatus(status app.AuthStatusResponse) {
 		slices.Sort(finishedRTs)
 		s.probeRuntimesWithQueue(finishedRTs, true, true, false, true)
 	}
+	s.bumpSettings()
+	s.bumpProbes()
+	s.bumpMP()
 }
 
 func (s *desktop) loadAuthStatus() {
@@ -707,6 +751,9 @@ func (s *desktop) ensureAuthPoll() {
 								delete(s.authJobs, rt)
 							}
 						}
+						s.bumpSettings()
+						s.bumpProbes()
+						s.bumpMP()
 						s.pushErrorToast(err.Error())
 					})
 					return
@@ -751,6 +798,9 @@ func (s *desktop) startRuntimeAuthLogin(rt string) {
 		Message:   fmt.Sprintf(s.tr("Waiting for %s OAuth login in browser…"), runtimeName(rt)),
 		StartedAt: time.Now().UTC(),
 	}
+	s.bumpSettings()
+	s.bumpProbes()
+	s.bumpMP()
 	if s.writes == nil {
 		return
 	}
@@ -768,6 +818,9 @@ func (s *desktop) startRuntimeAuthLogin(rt string) {
 				State:   app.AuthFailed,
 				Message: err.Error(),
 			}
+			s.bumpSettings()
+			s.bumpProbes()
+			s.bumpMP()
 			s.pushErrorToast(err.Error())
 			return
 		}
@@ -781,6 +834,9 @@ func (s *desktop) startRuntimeAuthLogin(rt string) {
 			return
 		}
 		s.authJobs[rt] = job
+		s.bumpSettings()
+		s.bumpProbes()
+		s.bumpMP()
 		s.ensureAuthPoll()
 	})
 }
@@ -801,6 +857,9 @@ func (s *desktop) startRuntimeAuthLogout(rt string) {
 		Message:   fmt.Sprintf(s.tr("Signing out of %s…"), runtimeName(rt)),
 		StartedAt: time.Now().UTC(),
 	}
+	s.bumpSettings()
+	s.bumpProbes()
+	s.bumpMP()
 	if s.writes == nil {
 		return
 	}
@@ -818,6 +877,9 @@ func (s *desktop) startRuntimeAuthLogout(rt string) {
 				State:   app.AuthFailed,
 				Message: err.Error(),
 			}
+			s.bumpSettings()
+			s.bumpProbes()
+			s.bumpMP()
 			s.pushErrorToast(err.Error())
 			return
 		}
@@ -831,6 +893,9 @@ func (s *desktop) startRuntimeAuthLogout(rt string) {
 			return
 		}
 		s.authJobs[rt] = job
+		s.bumpSettings()
+		s.bumpProbes()
+		s.bumpMP()
 		s.ensureAuthPoll()
 	})
 }
@@ -843,6 +908,9 @@ func (s *desktop) cancelRuntimeAuth(rt string) {
 		j.State = app.AuthCancelled
 		j.Message = s.tr("Sign-in cancelled.")
 		s.authJobs[rt] = j
+		s.bumpSettings()
+		s.bumpProbes()
+		s.bumpMP()
 		s.pushInfoToast(fmt.Sprintf("%s %s", runtimeName(rt), s.tr("sign-in cancelled")))
 		return
 	}
@@ -862,6 +930,8 @@ func (s *desktop) sendRuntimeAuthInput(rt, text string) {
 		return
 	}
 	s.authInputText[rt] = ""
+	s.bumpSettings()
+	s.bumpMP()
 	if s.writes == nil {
 		return
 	}
@@ -875,6 +945,9 @@ func (s *desktop) sendRuntimeAuthInput(rt, text string) {
 func (s *desktop) dismissRuntimeAuthJob(rt string) {
 	if s.authJobs != nil && s.authJobs[rt].State != app.AuthRunning {
 		delete(s.authJobs, rt)
+		s.bumpSettings()
+		s.bumpProbes()
+		s.bumpMP()
 	}
 }
 
@@ -921,7 +994,11 @@ func (s *desktop) loadSettings() {
 				s.cliTerm.draft = cfg
 				s.cliTerm.caps.Config = cfg
 				s.invalidateCLIPreviewCache()
+				s.bumpCLITerm()
 			}
+			s.bumpSettings()
+			s.bumpMP()
+			s.bumpUsage()
 		})
 	}()
 }
@@ -982,15 +1059,19 @@ func (s *desktop) saveRuntimeSettings() {
 		s.applySavedProviderModels()
 		s.syncDraftEnvText()
 		s.settingsSaved = true
+		s.bumpSettings()
+		s.bumpMP()
 		s.pushSaveToast(s.tr("Saved and applied to daemon"))
 		return
 	}
 	s.settingsSaving = true
+	s.bumpSettings()
 	var state app.SettingsState
 	s.callQuiet("settings.save", clean, &state, func(err error) {
 		s.settingsSaving = false
 		if err != nil {
 			s.settingsErr = ""
+			s.bumpSettings()
 			s.pushErrorToast(err.Error())
 			return
 		}
@@ -1001,6 +1082,8 @@ func (s *desktop) saveRuntimeSettings() {
 		s.syncDraftEnvText()
 		s.settingsSaved = true
 		s.settingsErr = ""
+		s.bumpSettings()
+		s.bumpMP()
 		s.pushSaveToast(s.tr("Saved and applied to daemon"))
 		s.probe()
 	})
@@ -1025,6 +1108,8 @@ func (s *desktop) resetModelProvidersDraft() {
 	s.settingsDraft.AutoSyncLocalMagpie = cp.AutoSyncLocalMagpie
 	s.mp.fetched = nil
 	s.mp.fetchErr = ""
+	s.bumpSettings()
+	s.bumpMP()
 	s.pushInfoToast(s.tr("Reverted unsaved model provider changes"))
 }
 
@@ -1056,6 +1141,8 @@ func (s *desktop) saveModelProviderSettings(next domain.RuntimeSettings, applyDr
 			s.settingsDraft.AutoSyncLocalMagpie = draft.AutoSyncLocalMagpie
 		}
 		s.applySavedProviderModels()
+		s.bumpSettings()
+		s.bumpMP()
 		s.pushSaveToast(s.tr("Model providers saved"))
 	}
 	if s.writes == nil {
@@ -1063,10 +1150,14 @@ func (s *desktop) saveModelProviderSettings(next domain.RuntimeSettings, applyDr
 		return
 	}
 	s.settingsSaving = true
+	s.bumpSettings()
+	s.bumpMP()
 	var state app.SettingsState
 	s.callQuiet("settings.save", clean, &state, func(err error) {
 		s.settingsSaving = false
 		if err != nil {
+			s.bumpSettings()
+			s.bumpMP()
 			s.pushErrorToast(err.Error())
 			return
 		}
@@ -1078,6 +1169,7 @@ func (s *desktop) saveModelProviderSettings(next domain.RuntimeSettings, applyDr
 }
 
 func (s *desktop) applySavedProviderModels() {
+	changed := false
 	for _, rt := range domain.CustomProviderRuntimeIDs() {
 		info, known := s.probes[rt]
 		info.Models = domain.MergeConfiguredModelCatalog(rt, info.Models, s.runtimeSettings.ModelProviders)
@@ -1086,7 +1178,11 @@ func (s *desktop) applySavedProviderModels() {
 				s.probes = make(map[string]agent.Info)
 			}
 			s.probes[rt] = info
+			changed = true
 		}
+	}
+	if changed {
+		s.bumpProbes()
 	}
 }
 
@@ -1099,7 +1195,9 @@ func (s *desktop) applyRuntimeProbe(rt string, info agent.Info) {
 	if rt == "codex" && reset.confirmed && !reset.busy && reset.request.MatchesAccount(info.Account) &&
 		reset.quotaSynced(info.Quota) {
 		*reset = codexQuotaResetView{}
+		s.bumpCodexQuotaReset()
 	}
+	s.bumpProbes()
 }
 
 func (s *desktop) hydrateModelCatalogNow() {
@@ -1129,12 +1227,14 @@ func (s *desktop) fetchRemoteProviderModels(prov domain.CustomModelProvider) {
 	}
 	if !s.connected || s.ctx == nil {
 		s.mp.fetchErr = s.tr("Daemon is not connected.")
+		s.bumpMP()
 		return
 	}
 	s.mp.fetching = true
 	s.mp.fetchErr = ""
 	s.mp.fetched = nil
 	s.mp.fetchFilter = ""
+	s.bumpMP()
 	req := fetchProviderModelsParams(prov)
 	go func() {
 		var res app.FetchProviderModelsResult
@@ -1143,6 +1243,7 @@ func (s *desktop) fetchRemoteProviderModels(prov domain.CustomModelProvider) {
 		cancel()
 		s.post(func() {
 			s.mp.fetching = false
+			defer s.bumpMP()
 			if s.mp.selectedID != prov.ID {
 				return
 			}
@@ -1159,7 +1260,6 @@ func (s *desktop) fetchRemoteProviderModels(prov domain.CustomModelProvider) {
 				return
 			}
 			s.mp.fetched = res.Models
-			s.mp.fetchedList = ui.ListState{}
 		})
 	}()
 }
@@ -1185,6 +1285,7 @@ func (s *desktop) testProviderConnectionRPC(prov domain.CustomModelProvider, for
 		} else {
 			s.mp.testResult = res
 		}
+		s.bumpMP()
 		return
 	}
 	s.mp.testing = true
@@ -1193,6 +1294,7 @@ func (s *desktop) testProviderConnectionRPC(prov domain.CustomModelProvider, for
 	} else {
 		s.mp.testResult = nil
 	}
+	s.bumpMP()
 	endpoint := fetchProviderModelsParams(prov)
 	req := app.TestProviderConnectionParams{
 		API:     endpoint.API,
@@ -1207,6 +1309,7 @@ func (s *desktop) testProviderConnectionRPC(prov domain.CustomModelProvider, for
 		cancel()
 		s.post(func() {
 			s.mp.testing = false
+			defer s.bumpMP()
 			var current domain.CustomModelProvider
 			if forWizard {
 				if !s.mp.wizardOpen {
@@ -1245,6 +1348,7 @@ func (s *desktop) fetchWizardModels(prov domain.CustomModelProvider) {
 	s.mp.wizFetching = true
 	s.mp.wizFetchErr = ""
 	s.mp.wizFetchID++
+	s.bumpMP()
 	id := s.mp.wizFetchID
 	req := fetchProviderModelsParams(prov)
 	go func() {
@@ -1257,6 +1361,7 @@ func (s *desktop) fetchWizardModels(prov domain.CustomModelProvider) {
 				return
 			}
 			s.mp.wizFetching = false
+			defer s.bumpMP()
 			if !s.mp.wizardOpen || !reflect.DeepEqual(req, fetchProviderModelsParams(s.mp.wizDraft)) {
 				return
 			}
@@ -1281,6 +1386,7 @@ func (s *desktop) detectLocalMagpieAsync() {
 		return
 	}
 	s.mp.magpieDetecting = true
+	s.bumpMP()
 	go func() {
 		var status app.MagpieStatus
 		ctx, cancel := context.WithTimeout(s.ctx, 2500*time.Millisecond)
@@ -1294,6 +1400,7 @@ func (s *desktop) detectLocalMagpieAsync() {
 				status.Error = err.Error()
 			}
 			s.mp.magpieStatus = &status
+			s.bumpMP()
 			if err == nil && status.Running && status.Error == "" && len(status.Models) > 0 && s.runtimeSettings.IsAutoSyncLocalMagpieEnabled() {
 				s.loadSettings()
 			}
@@ -1310,12 +1417,14 @@ func (s *desktop) syncMagpieProviderModels(idx int) {
 	}
 	if !s.connected || s.ctx == nil {
 		s.mp.fetchErr = s.tr("Daemon is not connected.")
+		s.bumpMP()
 		return
 	}
 	prov := s.settingsDraft.ModelProviders[idx].Clone()
 	provID := prov.ID
 	s.mp.magpieSyncing = true
 	s.mp.fetchErr = ""
+	s.bumpMP()
 	req := app.DetectMagpieParams{
 		BaseURL: prov.BaseURL,
 		APIKey:  prov.APIKey,
@@ -1328,6 +1437,7 @@ func (s *desktop) syncMagpieProviderModels(idx int) {
 		cancel()
 		s.post(func() {
 			s.mp.magpieSyncing = false
+			defer s.bumpMP()
 			targetIdx := slices.IndexFunc(s.settingsDraft.ModelProviders, func(p domain.CustomModelProvider) bool { return p.ID == provID })
 			if targetIdx < 0 || !reflect.DeepEqual(fetchProviderModelsParams(prov), fetchProviderModelsParams(s.settingsDraft.ModelProviders[targetIdx])) {
 				return
@@ -1349,6 +1459,7 @@ func (s *desktop) syncMagpieProviderModels(idx int) {
 				return
 			}
 			added, updated := s.mergeMagpieCatalogIntoProvider(targetIdx, status.Models)
+			s.bumpSettings()
 			if status.Version != "" {
 				s.pushInfoToast(fmt.Sprintf(s.tr("Synced Magpie v%s · %d added, %d updated"), status.Version, added, updated))
 			} else {
@@ -1367,6 +1478,7 @@ func (s *desktop) saveTitleGeneratorSettings(cfg domain.TitleGeneratorConfig) {
 	prevRuntime, prevDraft := s.runtimeSettings.TitleGenerator, s.settingsDraft.TitleGenerator
 	s.runtimeSettings.TitleGenerator = cleanCfg
 	s.settingsDraft.TitleGenerator = cleanCfg
+	s.bumpSettings()
 	toastMsg := "Title generator settings saved"
 	if s.isZH() {
 		toastMsg = "已保存标题生成设置"
@@ -1377,17 +1489,20 @@ func (s *desktop) saveTitleGeneratorSettings(cfg domain.TitleGeneratorConfig) {
 	}
 	next := s.runtimeSettings.Clone()
 	s.settingsSaving = true
+	s.bumpSettings()
 	var state app.SettingsState
 	s.callQuiet("settings.save", next, &state, func(err error) {
 		s.settingsSaving = false
 		if err != nil {
 			s.runtimeSettings.TitleGenerator = prevRuntime
 			s.settingsDraft.TitleGenerator = prevDraft
+			s.bumpSettings()
 			s.pushErrorToast(err.Error())
 			return
 		}
 		s.runtimeSettings.TitleGenerator = state.Settings.TitleGenerator
 		s.settingsDraft.TitleGenerator = state.Settings.TitleGenerator
+		s.bumpSettings()
 		s.pushSaveToast(toastMsg)
 	})
 }
@@ -1398,6 +1513,7 @@ func (s *desktop) resetRuntimeDraft(rt string) {
 	s.settingsEnvText[rt] = ""
 	s.settingsErr = ""
 	s.settingsSaved = false
+	s.bumpSettings()
 	if s.isZH() {
 		s.pushInfoToast(fmt.Sprintf("已重置 %s 草稿，点击「保存并应用」生效", runtimeName(rt)))
 	} else {
@@ -1419,6 +1535,7 @@ func (s *desktop) pickExecutable(rt string) {
 				s.settingsDraft.Runtimes[rt] = cfg
 				s.settingsSaved = false
 				s.settingsErr = ""
+				s.bumpSettings()
 			}
 		})
 	}()
@@ -1631,8 +1748,10 @@ func (s *desktop) probeRuntimesWithQueue(runtimeIDs []string, force, manualQuota
 							if s.newModel == "" || staleLast {
 								if cfgModel := strings.TrimSpace(s.runtimeSettings.ConfigFor(rt).Model); cfgModel != "" {
 									s.newModel = cfgModel
+									s.rxInit().newModel.Set(cfgModel)
 								} else if def, ok := s.defaultModelFor(rt); ok {
 									s.newModel = def.ID
+									s.rxInit().newModel.Set(def.ID)
 								}
 							}
 						}
@@ -1643,6 +1762,9 @@ func (s *desktop) probeRuntimesWithQueue(runtimeIDs []string, force, manualQuota
 					s.probeRuntimesWithQueue([]string{rt}, pending.force, pending.manualQuota, pending.coldStart, true)
 				}
 				s.probing = len(s.probingRT) > 0
+				s.bumpProbes()
+				s.bumpUsage()
+				s.bumpSettings()
 				if batch != nil {
 					if !stale {
 						batch.hadFresh = true
@@ -1691,5 +1813,8 @@ func (s *desktop) probeRuntimesWithQueue(runtimeIDs []string, force, manualQuota
 	}
 	if launched {
 		s.probing = true
+		s.bumpProbes()
+		s.bumpUsage()
+		s.bumpSettings()
 	}
 }

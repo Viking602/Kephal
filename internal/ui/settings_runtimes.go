@@ -3,12 +3,13 @@ package ui
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -18,207 +19,1430 @@ import (
 	"kephal/internal/ui/kubai"
 )
 
-// Tab 1: Agent Providers — Sleek inline provider card strip inside the modal sheet
-// (no jarring 3rd column) with automatic search filter when >5 agents are registered.
-func (s *desktop) settingsRuntimesPage(c *ui.Context, p palette, narrow bool) {
-	rt := s.settingsRuntime
-	if rt == "" {
-		rt = "codex"
+func (s *desktop) activeSettingsRuntime() string {
+	if rt := s.rxInit().settingsRuntime.Get(); rt != "" {
+		return rt
 	}
+	return "codex"
+}
 
-	s.settingsPageHeader(c, p, s.tr("Agent providers"),
-		s.tr("Configure local Agent CLIs, installation, default permissions, models, and thinking levels."),
+func (s *desktop) settingsRuntimesPage(narrow func() bool) {
+	if narrow == nil {
+		narrow = func() bool { return false }
+	}
+	rx := s.rxInit()
+	registered := domain.RegisteredRuntimes()
+	rt := s.activeSettingsRuntime
+	s.settingsPageHeaderReactive(s.trSig("Agent providers"),
+		s.trSig("Configure local Agent CLIs, installation, default permissions, models, and thinking levels."),
 		func() {
-			if !narrow {
-				settingsGlassButton(c, p, "settings-probe-top", s.tr("Refresh status"), kubai.RefreshCw(), true, s.probing, false, func() {
-					s.refreshRuntimeStatusFromSettings(rt)
-				})
-			}
-		})
+			ui.Show(func() bool { return !narrow() }, func() {
+				settingsGlassButton(s.pal, "settings-probe-top", s.trSig("Refresh status"), kubai.RefreshCw(), true,
+					func() bool { _ = rx.probesRev.Get(); return s.probing }, false,
+					func() { s.refreshRuntimeStatusFromSettings(ui.Untrack(rt)) })
+			})
+		},
+	)
 
-	regRTs := domain.RegisteredRuntimes()
-	if len(regRTs) > 5 {
-		box := ui.Row(c).FillWidth().Height(34).Padding(0, 10, 0, 12).Gap(7).AlignItems(ui.Center)
-		styleGlassField(box, p, false).Children(func() {
-			ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.TextSubtle).Shrink(0)
-			glassTextInput(c.Key("settings-agent-search"), p, &s.settingsRuntimeQuery).
-				Placeholder(s.tr("Search agents…")).PlaceholderColor(p.TextSubtle).
-				Label(s.tr("Search agents…")).FontSize(12.5).TextColor(p.Text).FocusRing(false).
-				Grow(1).MinWidth(0)
-			if strings.TrimSpace(s.settingsRuntimeQuery) != "" {
-				clr := ui.ButtonBase(c.Key("clear-agent-search")).Label(s.tr("Dismiss")).
-					Size(20, 20).Radius(radiusBadge).Center().Shrink(0).Cursor(ui.CursorPointer)
-				if clr.Hovered() {
-					clr.Background(p.SurfaceHover)
+	if len(registered) > 5 {
+		ui.Watch(rx.settingsRuntimeQuery.Get, func(text, _ string) { s.settingsRuntimeQuery = text })
+		s.glassSearchInput("settings-runtime-search", rx.settingsRuntimeQuery, s.trSig("Search agents…"), 34)
+	}
+
+	ids := ui.NewMemoFunc(func() []string {
+		query := strings.ToLower(strings.TrimSpace(rx.settingsRuntimeQuery.Get()))
+		if query != "" {
+			_ = rx.probesRev.Get()
+		}
+		var visible []string
+		for _, desc := range registered {
+			id := desc.ID
+			if query == "" || strings.Contains(strings.ToLower(runtimeName(id)), query) ||
+				strings.Contains(strings.ToLower(id), query) || strings.Contains(strings.ToLower(s.probes[id].Path), query) {
+				visible = append(visible, id)
+			}
+		}
+		return visible
+	}, slices.Equal)
+	columns := func() int {
+		if narrow() {
+			return max(1, min(len(ids.Get()), 2))
+		}
+		if len(ids.Get()) > 5 {
+			return 4
+		}
+		return max(1, len(ids.Get()))
+	}
+	strip := ui.Column().Key("settings-provider-strip-wrap").Style(style.Width(style.Fill))
+	reflow := newGridReflow(strip, "settings-runtimes-grid", func() gridReflowSpec {
+		return gridReflowSpec{
+			ItemIDs: ids.Get(), Cols: columns(), CardH: 56, Gap: 8, Narrow: narrow(),
+			ReduceMotion: s.reduceMotion(), Instant: s.themeWaveActive(),
+		}
+	})
+	type runtimeRow struct {
+		index, columns int
+		items          []string
+	}
+	strip.Children(func() {
+		ui.Show(func() bool { return len(ids.Get()) == 0 }, func() {
+			ui.Text(s.trSig("No matching agents")).Key("settings-provider-empty").Style(
+				style.FontSize(12), style.Padding(12, 6),
+				s.palStyle(func(p palette) style.Attr {
+					return style.Of(style.TextColor(p.TextSubtle), searchEmptyStateTransition(p, s.reduceMotion(), s.themeWaveActive()))
+				}),
+			)
+		}, func() {
+			ui.Column().Key("settings-provider-strip").Role(ui.RoleTabList).FocusGroup(ui.Horizontal|ui.Vertical).
+				Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+				rows := func() []runtimeRow {
+					list, cols := ids.Get(), columns()
+					result := make([]runtimeRow, 0, (len(list)+cols-1)/cols)
+					for start := 0; start < len(list); start += cols {
+						result = append(result, runtimeRow{start / cols, cols, list[start:min(start+cols, len(list))]})
+					}
+					return result
 				}
-				clr.Children(func() {
-					ui.Icon(c, kubai.X()).FontSize(11.5).TextColor(p.TextSubtle)
-				}).OnClick(func() { s.settingsRuntimeQuery = "" })
-			}
-		})
-	}
-
-	query := strings.ToLower(strings.TrimSpace(s.settingsRuntimeQuery))
-	var visibleRTs []domain.RuntimeDescriptor
-	for _, rtDesc := range regRTs {
-		itemRT := rtDesc.ID
-		name := runtimeName(itemRT)
-		info := s.probes[itemRT]
-		if query != "" &&
-			!strings.Contains(strings.ToLower(name), query) &&
-			!strings.Contains(strings.ToLower(itemRT), query) &&
-			!strings.Contains(strings.ToLower(info.Path), query) {
-			continue
-		}
-		visibleRTs = append(visibleRTs, rtDesc)
-	}
-	reduceMotion := s.reduceMotion(c)
-	stripWrap := ui.Column(c.Key("settings-provider-strip-wrap")).FillWidth()
-	stripWrap.Children(func() {
-		if len(visibleRTs) == 0 {
-			beginGridReflow(c, stripWrap, "settings-runtimes-grid", nil, 0, 56, 8, narrow, reduceMotion, s.themeWave.active)
-			ui.Text(c.Key("settings-provider-empty"), s.tr("No matching agents")).
-				FontSize(12).TextColor(p.TextSubtle).Padding(12, 6).
-				Transition(searchEmptyStateTransition(p, reduceMotion, s.themeWave.active))
-			return
-		}
-		cols := len(visibleRTs)
-		if narrow {
-			cols = min(len(visibleRTs), 2)
-		} else if cols > 5 {
-			cols = 4
-		}
-		visibleIDs := make([]string, len(visibleRTs))
-		for i, rtDesc := range visibleRTs {
-			visibleIDs[i] = rtDesc.ID
-		}
-		reflow := beginGridReflow(c, stripWrap, "settings-runtimes-grid", visibleIDs, cols, 56, 8, narrow, reduceMotion, s.themeWave.active)
-
-		ui.Column(c.Key("settings-provider-strip")).Role(ui.RoleTabList).FocusGroup(ui.Horizontal | ui.Vertical).
-			FillWidth().Gap(8).Children(func() {
-			for rowStart := 0; rowStart < len(visibleRTs); rowStart += cols {
-				rowEnd := min(rowStart+cols, len(visibleRTs))
-				rowIdx := rowStart / cols
-				ui.Row(c.Key(fmt.Sprintf("settings-provider-row-%d", rowIdx))).FillWidth().Gap(8).Children(func() {
-					for colIdx, rtDesc := range visibleRTs[rowStart:rowEnd] {
-						itemRT := rtDesc.ID
-						name := runtimeName(itemRT)
-						info := s.probes[itemRT]
-						selected := rt == itemRT
-						cfg := s.settingsDraft.ConfigFor(itemRT)
-						job := s.installJobs[itemRT]
-
-						card := ui.ButtonBase(c.Key("settings-rt-row-"+itemRT)).Role(ui.RoleTab).Label(name).AccessSelected(selected).
-							Grow(1).Basis(0).MinWidth(0).Height(56).
-							Padding(0, 11).Gap(9).Radius(radiusCard).AlignItems(ui.Center).
-							Justify(ui.Start).Cursor(ui.CursorPointer).Transition(p.Transition)
-						reflow.apply(card, itemRT, rowIdx, colIdx)
-						switch {
-						case selected:
-							card.Draw(func(pt *ui.Painter, r ui.Rect) {
-								paintLiquidActivePill(pt, r, radiusCard, p, 1)
-							})
-						case card.Hovered():
-							card.Background(settingsGlassControlBg(p, true)).Border(1, p.BorderStrong)
-						default:
-							card.Background(settingsGlassControlBg(p, false)).Border(1, settingsGlassCardBorder(p))
+				ui.For(rows, func(row runtimeRow) int { return row.index }, func(row runtimeRow) {
+					ui.Row().Key(fmt.Sprintf("settings-provider-row-%d", row.index)).Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+						for col, id := range row.items {
+							card := s.settingsRuntimeCard(id, rt)
+							reflow.Bind(card, id, func() int { return row.index }, func() int { return col })
 						}
-						card.Children(func() {
-							if p.Nebula {
-								agentTileBadge(c, itemRT, p.Dark, 26, selected)
-							} else {
-								runtimeLogo(c, itemRT, 18)
-							}
-							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-									txtCol := p.TextMuted
-									if selected {
-										txtCol = p.Text
-									} else if card.Hovered() {
-										txtCol = p.Text
-									}
-									ui.Text(c, name).FontSize(13).FontWeight(540).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-									switch {
-									case job.State == app.InstallRunning:
-										ui.Box(c).Size(6, 6).Radius(3).Background(p.Accent).Shrink(0)
-									case info.Available && info.UpdateAvailable && info.LatestVersion != "":
-										ui.Row(c).Height(16).Padding(0, 5).Gap(2).Radius(999).AlignItems(ui.Center).Shrink(0).
-											Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-											ui.Icon(c, kubai.ArrowUp()).FontSize(9.5).TextColor(p.Accent)
-										})
-									case info.Available:
-										ui.Box(c).Size(6, 6).Radius(3).Background(p.Success).Shrink(0)
-									default:
-										ui.Box(c).Size(6, 6).Radius(3).Background(p.TextSubtle.Alpha(0.42)).Shrink(0)
-									}
-								})
-								var sub string
-								switch {
-								case job.State == app.InstallRunning:
-									if job.Action == "update" {
-										sub = s.tr("Updating…")
-									} else {
-										sub = s.tr("Installing…")
-									}
-								case info.Available:
-									ver := shortVersionLabel(info.Version)
-									meta := s.permissionModeLabel(cfg.Mode)
-									if domain.RuntimeSupportsSubscriptionQuota(itemRT) {
-										if info.Account != nil && info.Account.Plan != "" {
-											meta = info.Account.Plan
-										}
-									} else if itemRT != "pi" && info.Account != nil && info.Account.LoggedIn {
-										if lbl := s.authMethodDisplay(itemRT, info.Account.AuthMethod); lbl != "" {
-											meta = lbl
-										}
-									}
-									if ver != "" {
-										sub = ver + " · " + meta
-									} else {
-										sub = meta
-									}
-								default:
-									sub = s.tr("Not installed")
-								}
-								subCol := p.TextSubtle
-								if job.State == app.InstallRunning {
-									subCol = p.Accent
-								}
-								ui.Text(c, sub).FontSize(11).TextColor(subCol).SingleLine().Ellipsis("…")
-							})
-						}).OnClick(func() {
-							s.settingsRuntime = itemRT
-							s.settingsModelPopOpen = false
-							s.installMethodMenu = false
-							s.settingsErr = ""
-						})
-					}
-					for pad := rowEnd - rowStart; pad < cols; pad++ {
-						ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(56)
-					}
+						for pad := len(row.items); pad < row.columns; pad++ {
+							ui.Box().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(56))
+						}
+					})
 				})
-			}
+			})
 		})
 	})
 
-	// Provider detail form with directional horizontal slide/fade on provider switch
-	rtOrder := 0
-	for i, rtDesc := range regRTs {
-		if rtDesc.ID == rt {
-			rtOrder = i
-			break
+	order := func() int {
+		return slices.IndexFunc(registered, func(desc domain.RuntimeDescriptor) bool { return desc.ID == rt() })
+	}
+	detail := ui.Column().Style(style.Width(style.Fill))
+	s.applyTabContentReveal(detail, "rt-detail-reveal", rt, order, settingsSubRevealDur, 16, true, s.reduceMotion)
+	ui.Watch(rt, func(current, prev string) {
+		if current != prev {
+			s.settingsQuotaEntered = ui.Current().Now()
+		}
+	})
+	detail.Children(func() {
+		ui.DynamicOn(rt, func(id string) {
+			ui.Column().Key("rt-editor-" + id).Style(style.Width(style.Fill)).Children(func() {
+				s.settingsProviderDetail(id, narrow)
+			})
+		})
+	})
+}
+
+func (s *desktop) settingsRuntimeCard(id string, rt func() string) ui.Element {
+	rx := s.rxInit()
+	info := func() agent.Info { _ = rx.probesRev.Get(); return s.probes[id] }
+	job := func() app.InstallJob { _ = rx.settingsRev.Get(); return s.installJobs[id] }
+	selected := func() bool { return rt() == id }
+	name := runtimeName(id)
+	card := ui.ButtonBase().Key("settings-rt-row-"+id).Role(ui.RoleTab).Label(name).AccessSelected(selected).Style(
+		style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(56), style.Padding(0, 11), style.Gap(9),
+		style.Radius(radiusCard), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer), style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			if selected() {
+				return style.Of(style.BorderColor(style.Transparent), style.Background(style.Transparent), style.TextColor(p.Text), p.TransitionAttr)
+			}
+			return style.Of(
+				style.Background(settingsGlassControlBg(p, false)), style.BorderColor(settingsGlassCardBorder(p)), style.TextColor(p.TextMuted),
+				style.Hover(style.Background(settingsGlassControlBg(p, true)), style.BorderColor(p.BorderStrong), style.TextColor(p.Text)),
+				p.TransitionAttr,
+			)
+		}),
+	)
+	ui.Effect(func() { _ = s.pal(); _ = selected(); card.Repaint() })
+	card.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if ui.Untrack(selected) {
+			paintLiquidActivePill(pt, r, radiusCard, s.palPeek(), 1)
+		}
+	})
+	card.Children(func() {
+		s.settingsRuntimeLogo(id, 26, 18, selected)
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+				ui.Text(name).Style(style.FontSize(13), style.FontWeight(540), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0))
+				ui.Show(func() bool {
+					i := info()
+					return job().State != app.InstallRunning && i.Available && i.UpdateAvailable && i.LatestVersion != ""
+				}, func() {
+					ui.Row().Style(
+						style.Height(16), style.Padding(0, 5), style.Radius(999), style.Align(style.Center), style.NoShrink(true), style.BorderWidth(1),
+						s.palStyle(func(p palette) style.Attr {
+							return style.Of(style.Background(p.AccentSurface), style.BorderColor(p.Accent.Alpha(0.24)), style.TextColor(p.Accent))
+						}),
+					).Children(func() { ui.Icon(kubai.ArrowUp()).Style(style.FontSize(9.5)) })
+				}, func() {
+					ui.Box().Style(style.Width(6), style.Height(6), style.Radius(3), style.NoShrink(true),
+						style.Background(s.palColor(func(p palette) style.Color {
+							switch {
+							case job().State == app.InstallRunning:
+								return p.Accent
+							case info().Available:
+								return p.Success
+							default:
+								return p.TextSubtle.Alpha(0.42)
+							}
+						})))
+				})
+			})
+			ui.Text(func() string {
+				_ = rx.language.Get()
+				if current := job(); current.State == app.InstallRunning {
+					if current.Action == "update" {
+						return s.tr("Updating…")
+					}
+					return s.tr("Installing…")
+				}
+				i := info()
+				if !i.Available {
+					return s.tr("Not installed")
+				}
+				_ = rx.settingsRev.Get()
+				meta := s.permissionModeLabel(s.settingsDraft.ConfigFor(id).Mode)
+				if domain.RuntimeSupportsSubscriptionQuota(id) {
+					if i.Account != nil && i.Account.Plan != "" {
+						meta = i.Account.Plan
+					}
+				} else if id != "pi" && i.Account != nil && i.Account.LoggedIn {
+					if label := s.authMethodDisplay(id, i.Account.AuthMethod); label != "" {
+						meta = label
+					}
+				}
+				if version := shortVersionLabel(i.Version); version != "" {
+					return version + " · " + meta
+				}
+				return meta
+			}).Style(style.FontSize(11), style.SingleLine(true), style.Ellipsis("…"),
+				style.TextColor(s.palColor(func(p palette) style.Color {
+					if job().State == app.InstallRunning {
+						return p.Accent
+					}
+					return p.TextSubtle
+				})))
+		})
+	}).OnClick(func() {
+		s.settingsRuntime = id
+		rx.settingsRuntime.Set(id)
+		s.settingsModelPopOpen = false
+		rx.settingsModelPopOpen.Set(false)
+		s.installMethodMenu = false
+		rx.installMethodMenu.Set(false)
+		s.settingsErr = ""
+		s.bumpSettings()
+	})
+	return card
+}
+
+func (s *desktop) settingsRuntimeLogo(rt string, badgeSize, logoSize float32, highlight func() bool) {
+	ui.Show(func() bool { return s.pal().Nebula }, func() {
+		ui.Dynamic(func() {
+			agentTileBadge(rt, s.pal().Dark, badgeSize, highlight())
+		})
+	}, func() {
+		if badgeSize == 26 {
+			runtimeLogo(rt, logoSize)
+			return
+		}
+		ui.Box().Style(
+			style.Width(42), style.Height(42), style.Radius(10), style.Align(style.Center), style.Justify(style.Center),
+			style.NoShrink(true), style.BorderWidth(1),
+			s.palStyle(func(p palette) style.Attr {
+				return style.Of(style.Background(p.Surface), style.BorderColor(p.BorderSubtle), p.TransitionAttr)
+			}),
+		).Children(func() { runtimeLogo(rt, logoSize) })
+	})
+}
+
+func (s *desktop) settingsProviderDetail(rt string, narrow func() bool) {
+	rx := s.rxInit()
+	info := func() agent.Info { _ = rx.probesRev.Get(); return s.probes[rt] }
+	ui.Column().Key("rt-detail-col-"+rt).Style(style.Width(style.Fill), style.Padding(16, 0, 24, 0), style.Gap(18)).Children(func() {
+		s.settingsRuntimeHero(rt, narrow)
+		subtab := func() int {
+			if rt != "pi" {
+				return 0
+			}
+			_ = rx.extRev.Get()
+			return s.ext.piRuntimeSubTab
+		}
+		if rt == "pi" {
+			s.settingsPiRuntimeTabs(subtab)
+		}
+		ui.Show(func() bool { return subtab() == 0 }, func() {
+			s.animatedDisclosure("rt-acc-quota-card-"+rt, func() bool {
+				i := info()
+				return rt != "pi" && i.Available && (i.Account != nil || i.Quota != nil || app.RuntimeSupportsNativeOAuth(rt))
+			}, s.reduceMotion, func() {
+				ui.DynamicOn(narrow, func(compact bool) {
+					s.settingsProviderAccountQuotaCard(s.palPeek(), rt, agent.Info{}, compact)
+				})
+			})
+			s.settingsRuntimeDefaults(rt, narrow)
+			s.settingsRuntimeFields(rt)
+		}, func() {
+			stage := ui.Column().Style(style.Width(style.Fill), style.Gap(14))
+			s.applyTabContentReveal(stage, "pi-rt-sub-anim", func() string { return fmt.Sprintf("pi-sub:%d", subtab()) },
+				subtab, 190*time.Millisecond, 14, true, s.reduceMotion)
+			stage.Children(func() {
+				ui.Dynamic(func() {
+					switch subtab() {
+					case 1:
+						s.settingsPiPluginsManageSection(s.palPeek(), stage, narrow())
+					case 2:
+						s.settingsPiMarketplaceSection(s.palPeek(), stage, narrow())
+					}
+				})
+			})
+		})
+	})
+}
+
+func (s *desktop) settingsRuntimeHero(rt string, narrow func() bool) {
+	rx := s.rxInit()
+	info := func() agent.Info { _ = rx.probesRev.Get(); return s.probes[rt] }
+	job := func() app.InstallJob { _ = rx.settingsRev.Get(); return s.installJobs[rt] }
+	running := func() bool { return job().State == app.InstallRunning }
+	ink := s.palColor(func(p palette) style.Color { return p.Text })
+	subtle := s.palColor(func(p palette) style.Color { return p.TextSubtle })
+	muted := s.palColor(func(p palette) style.Color { return p.TextMuted })
+	font := func() string { return s.pal().CodeFont }
+	ui.Column().Key("rt-hero-"+rt).Style(
+		style.Width(style.Fill), style.Padding(16, 18), style.Gap(12), style.Radius(radiusCard), style.Overflow(style.Clip),
+		style.BorderWidth(1), style.BorderColor(s.palColor(settingsGlassCardBorder)),
+		style.Shadow(func() style.BoxShadow {
+			return style.BoxShadow{Y: 2, Blur: 10, Color: settingsGlassCardShadow(s.pal())}
+		}),
+	).MaterialFunc(func() ui.Material { return settingsGlassCardMaterial(s.pal()) }).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(14), runtimeSettingsCompactRow(narrow)).
+			Children(func() {
+				ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Align(style.Center), style.Gap(13)).Children(func() {
+					s.settingsRuntimeLogo(rt, 40, 24, func() bool { return info().Available })
+					ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
+						ui.Row().Style(style.Gap(7), style.Align(style.Center), style.Wrap(true)).Children(func() {
+							ui.Text(runtimeName(rt)).Style(style.FontSize(16.5), style.FontWeight(660), style.TextColor(ink), style.SingleLine(true))
+							ui.Show(func() bool { return shortVersionLabel(info().Version) != "" }, func() {
+								ui.Text(func() string { return "v" + shortVersionLabel(info().Version) }).Style(
+									style.Padding(2, 7), style.Radius(6), style.Font(font), style.FontFeatures("tnum"),
+									style.FontSize(11), style.FontWeight(540), style.TextColor(muted), style.SingleLine(true),
+									style.Background(s.palColor(func(p palette) style.Color { return p.Surface })),
+								)
+							})
+							ui.Show(func() bool { return info().Available }, func() {
+								ui.Text(s.trSig("Ready")).Style(style.Padding(2, 7), style.Radius(999), style.FontSize(11),
+									style.FontWeight(580), style.TextColor(s.palColor(func(p palette) style.Color { return p.Success })),
+									style.Background(s.palColor(func(p palette) style.Color { return p.SuccessSurface })), style.SingleLine(true))
+							}, func() {
+								ui.Show(func() bool { return !running() }, func() {
+									ui.Text(s.trSig("Not installed")).Style(style.Padding(2, 7), style.FontSize(11), style.TextColor(subtle))
+								})
+							})
+							ui.Show(func() bool {
+								i := info()
+								return i.Available && !i.UpdateAvailable && i.LatestVersion != "" && !running()
+							}, func() {
+								ui.Row().Style(style.Gap(4), style.Align(style.Center), style.TextColor(subtle)).Children(func() {
+									ui.Icon(kubai.Check()).Style(style.FontSize(10.5))
+									ui.Text(s.trSig("Up to date")).Style(style.FontSize(11), style.SingleLine(true))
+								})
+							})
+						})
+						ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+							ui.Text(func() string {
+								if path := info().Path; path != "" {
+									return path
+								}
+								return s.trSig("Not detected on PATH — install directly inside Kephal or pick an executable below.")()
+							}).Style(
+								style.Font(font), style.FontSize(11.5), style.TextColor(subtle), style.SingleLine(true),
+								style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+							).Selectable()
+							ui.DynamicOn(func() string { return info().Path }, func(path string) {
+								if path != "" {
+									action.CopyButton(path, action.CopyButtonProps{Size: ltheme.Small}).Key("copy-rt-path-" + rt)
+								}
+							})
+						})
+					})
+				})
+				ui.Show(running, func() {
+					lobeBtn(s.pal, "cancel-install-"+rt, func() string {
+						if job().Action == "update" {
+							return s.trSig("Cancel update")()
+						}
+						return s.trSig("Cancel install")()
+					}, btnOpts{Size: ltheme.Small, Icon: kubai.X(), Danger: true}).OnClick(func() { s.cancelInstall(rt) })
+				}, func() {
+					type installTarget struct {
+						installed bool
+						latest    string
+					}
+					ui.DynamicOn(func() installTarget {
+						i := info()
+						if i.Available && i.UpdateAvailable {
+							return installTarget{true, i.LatestVersion}
+						}
+						return installTarget{installed: i.Available}
+					}, func(target installTarget) {
+						if !target.installed || target.latest != "" {
+							s.installActionButtons(rt, target.installed, target.latest)
+						}
+					})
+				})
+			})
+		var lastVisible app.InstallJob
+		visible := func() bool { state := job().State; return state != "" && state != app.InstallIdle }
+		ui.Watch(job, func(current, _ app.InstallJob) {
+			if current.State != "" && current.State != app.InstallIdle {
+				lastVisible = current
+			}
+		})
+		s.animatedDisclosure("rt-install-job-"+rt, visible, s.reduceMotion, func() {
+			s.installJobPanel(rt, func() app.InstallJob {
+				if current := job(); current.State != "" && current.State != app.InstallIdle {
+					return current
+				}
+				return lastVisible
+			})
+		})
+	})
+}
+
+func runtimeSettingsCompactRow(narrow func() bool) style.Attr {
+	return style.Dynamic(func() style.Attr {
+		if narrow() {
+			return style.Of(style.Direction(style.Vertical), style.Align(style.Stretch))
+		}
+		return style.Attr{}
+	})
+}
+
+func (s *desktop) settingsPiRuntimeTabs(subtab func() int) {
+	rx := s.rxInit()
+	ui.Watch(rx.connected.Get, func(connected, _ bool) {
+		if connected {
+			s.ensureExtensionsInit()
+		}
+	})
+	selectTab := func(index int) {
+		s.ext.agentScopePopOpen = false
+		s.setPiPluginsSubTab(index)
+		if index == 1 && !s.ext.loaded && !s.ext.loading {
+			s.loadExtensions(true)
 		}
 	}
-	subProg, subDir, subEntered := s.settingsSubAnim.eval(c, "rt:"+rt, rtOrder, settingsSubRevealDur, reduceMotion, s.themeWave.active)
-	if !subEntered.IsZero() && subEntered.After(s.settingsQuotaEntered) {
-		s.settingsQuotaEntered = subEntered
+	pluginCount := ui.NewMemo(func() int {
+		_ = rx.extRev.Get()
+		count := 0
+		for _, plugin := range s.ext.state.Plugins {
+			if plugin.Format == domain.PluginFormatPi || len(plugin.PiNativeExtra) > 0 {
+				count++
+			}
+		}
+		return count
+	})
+	ui.Row().Key("pi-rt-subtab-bar").Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
+		ui.Dynamic(func() {
+			_ = rx.language.Get()
+			settingsGlassSegmented(s.pal, "pi-rt-subtab", []string{
+				s.trPair("Overview & config", "概览与配置"),
+				fmt.Sprintf("%s (%d)", s.trPair("Plugins", "插件管理"), pluginCount.Get()),
+				s.trPair("Plugin Market", "插件市场"),
+			}, subtab, selectTab)
+		})
+		ui.Spacer()
+		ui.DynamicOn(subtab, func(tab int) {
+			switch tab {
+			case 1:
+				settingsGlassButton(s.pal, "pi-rt-install-plugin-btn", s.trPairSig("Install Pi plugin", "手动源安装"), kubai.Plus(), true, false, false, func() {
+					s.ext.installPiPluginOpen = !s.ext.installPiPluginOpen
+					s.bumpExt()
+				})
+				settingsGlassButton(s.pal, "pi-rt-refresh-plugins-btn", s.trSig("Refresh"), kubai.RefreshCw(), false,
+					func() bool { _ = rx.extRev.Get(); return s.ext.loading }, false, func() { s.loadExtensionsWithToast(true, true) })
+			case 2:
+				settingsGlassButton(s.pal, "pi-rt-market-custom-btn", s.trPairSig("Custom source", "手动源安装"), kubai.Puzzle(), false, false, false, func() {
+					s.ext.installPiPluginOpen = true
+					selectTab(1)
+				})
+				settingsGlassButton(s.pal, "pi-rt-market-refresh-btn", s.trPairSig("Refresh market", "刷新市场"), kubai.RefreshCw(), false,
+					func() bool { _ = rx.extRev.Get(); return s.ext.piMarketLoading }, false, func() { s.loadPiMarketplace(true, false) })
+			}
+		})
+	})
+}
+
+func (s *desktop) updateRuntimeDraft(rt string, change func(*domain.RuntimeConfig)) {
+	s.ensureSettingsInit()
+	cfg := s.settingsDraft.ConfigFor(rt)
+	change(&cfg)
+	s.settingsDraft.Runtimes[rt] = cfg
+	s.settingsSaved = false
+	s.settingsErr = ""
+	s.bumpSettings()
+}
+
+func (s *desktop) settingsRuntimeDefaults(rt string, narrow func() bool) {
+	rx := s.rxInit()
+	config := func() domain.RuntimeConfig { _ = rx.settingsRev.Get(); return s.settingsDraft.ConfigFor(rt) }
+	model := ui.NewMemo(func() string { return config().Model })
+	modeOptions := ui.NewMemoFunc(func() []modeOptionSpec {
+		_ = rx.language.Get()
+		return s.runtimeModeSpecs(rt)
+	}, slices.Equal)
+	isOrchestrator := func() bool {
+		_ = rx.probesRev.Get()
+		return s.isAGYOrchestrator(rt, model.Get())
 	}
-	detailWrap := ui.Column(c.Key("rt-editor-" + rt)).FillWidth()
-	if subProg < 0.999 {
-		detailWrap.Translate((1-subProg)*16*subDir, 0).Opacity(0.18 + 0.82*subProg)
+	muted := s.palColor(func(p palette) style.Color { return p.TextMuted })
+	s.settingsFlatGroupReactive(s.trSig("Default behavior"), func() {
+		modeIndex := func() int {
+			mode := config().Mode
+			return max(0, slices.IndexFunc(modeOptions.Get(), func(opt modeOptionSpec) bool { return opt.mode == mode }))
+		}
+		s.settingsFlatRowReactive(s.trSig("Default permissions"), func() string {
+			return modeOptions.Get()[modeIndex()].desc
+		}, func() bool { return true }, func() {
+			ui.DynamicOn(func() string { return rx.language.Get() }, func(_ string) {
+				opts := modeOptions.Peek()
+				choices := make([]glassChoice, len(opts))
+				for i, opt := range opts {
+					choices[i] = glassChoice{id: string(opt.mode), label: opt.title, icon: opt.icon}
+				}
+				current := ui.NewSignal(ui.Untrack(modeIndex))
+				ui.Watch(modeIndex, func(index, _ int) { current.Set(index) })
+				glassSegmentedChoices(s.pal, "mode-"+rt, current, choices).Label(s.trSig("Default permissions")).OnChange(func() {
+					s.updateRuntimeDraft(rt, func(cfg *domain.RuntimeConfig) { cfg.Mode = opts[current.Peek()].mode })
+				})
+			})
+		})
+
+		s.settingsFlatRowReactive(s.trSig("Default model"), s.trSig("Applied when a session leaves the model blank."),
+			func() bool { return true }, func() {
+				ui.Column().Style(style.Width(240), style.MinWidth(120), style.Shrink(1)).Children(func() {
+					s.modelSelectorPill("settings-model-"+rt, rt, model.Get, "", s.bindPickerOpen(&s.settingsModelPopOpen), false, true, overlay.Bottom, func(chosen string) {
+						s.updateRuntimeDraft(rt, func(cfg *domain.RuntimeConfig) { cfg.Model = chosen })
+					})
+				})
+			},
+		)
+
+		if domain.RuntimeSupportsSpeed(rt) {
+			speeds := ui.NewMemoFunc(func() []speedTierSpec {
+				_ = rx.probesRev.Get()
+				_ = rx.language.Get()
+				if specs := s.serviceTiersForModel(rt, model.Get()); len(specs) != 0 {
+					return specs
+				}
+				return s.codexSpeedSpecs()
+			}, slices.Equal)
+			ui.Dynamic(func() {
+				specs := speeds.Get()
+				p := s.pal()
+				choices := make([]glassChoice, len(specs))
+				for i, spec := range specs {
+					bg, border, fg, icon := speedTierColors(p, spec.tier)
+					choices[i] = glassChoice{id: string(spec.tier), label: spec.label, icon: icon}
+					if spec.tier != domain.TierStandard {
+						choices[i].fill, choices[i].rim, choices[i].ink = bg, border, fg
+					}
+				}
+				index := func() int {
+					_ = rx.probesRev.Get()
+					cfg := config()
+					tier := s.resolvedServiceTier(rt, cfg.Model, cfg.ServiceTier)
+					if tier == domain.TierStandard && cfg.ServiceTier != domain.TierDefault {
+						tier = cfg.ServiceTier
+					}
+					return max(0, slices.IndexFunc(specs, func(spec speedTierSpec) bool { return spec.tier == tier }))
+				}
+				s.settingsFlatRowReactive(s.trSig("Speed tier"), func() string { return specs[index()].desc },
+					func() bool { return true }, func() {
+						current := ui.NewSignal(ui.Untrack(index))
+						ui.Watch(index, func(next, _ int) { current.Set(next) })
+						glassSegmentedChoices(s.pal, "speed-"+rt, current, choices).Label(s.trSig("Speed tier")).OnChange(func() {
+							s.updateRuntimeDraft(rt, func(cfg *domain.RuntimeConfig) { cfg.ServiceTier = specs[current.Peek()].tier })
+						})
+					},
+				)
+			})
+		}
+
+		orchKey := func() string {
+			if isOrchestrator() {
+				return "orchestrator"
+			}
+			return "effort"
+		}
+		stage := ui.Column().Key("rt-effort-orch-host-" + rt).Style(style.Width(style.Fill))
+		s.applyTabContentReveal(stage, "rt-effort-orch-anim-"+rt, orchKey, func() int {
+			if isOrchestrator() {
+				return 1
+			}
+			return 0
+		}, 200*time.Millisecond, 8, false, s.reduceMotion)
+		stage.Children(func() {
+			ui.Show(isOrchestrator, func() {
+				type roles struct {
+					model  string
+					config domain.OrchestratorConfig
+				}
+				ui.DynamicOn(func() roles {
+					cfg := config()
+					key := roles{model: cfg.Model}
+					if cfg.Orchestrator != nil {
+						key.config = *cfg.Orchestrator
+					}
+					return key
+				}, func(_ roles) {
+					ui.DynamicOn(narrow, func(compact bool) {
+						s.settingsOrchestratorRows(s.palPeek(), rt, ui.Untrack(config), compact)
+					})
+				})
+			}, func() {
+				available := ui.NewMemoFunc(func() []domain.EffortLevel {
+					_ = rx.probesRev.Get()
+					return s.effortsForModel(rt, model.Get())
+				}, slices.Equal)
+				dark := ui.NewMemo(func() bool { return s.pal().Dark })
+				ui.Dynamic(func() {
+					_ = rx.language.Get()
+					levels := available.Get()
+					if len(levels) == 0 {
+						return
+					}
+					choices := make([]glassChoice, len(levels))
+					for i, level := range levels {
+						choices[i] = glassChoice{id: string(level), label: s.effortLabel(level)}
+						if level == domain.EffortUltra {
+							accent := ultraAccentColor(dark.Get())
+							choices[i].fill, choices[i].rim, choices[i].ink = accent.Alpha(0.14), accent.Alpha(0.38), accent
+						}
+					}
+					index := func() int { return effortIndex(levels, config().Effort) }
+					desc := func() string {
+						_ = rx.language.Get()
+						_ = rx.probesRev.Get()
+						level := levels[index()]
+						text := s.effortDescription(level)
+						if level == domain.EffortDefault {
+							if def := s.defaultEffortForModel(rt, model.Get()); def != domain.EffortDefault {
+								text += " (" + s.effortLabel(def) + ")"
+							}
+						}
+						return text
+					}
+					ui.Column().Style(style.Width(style.Fill), style.Padding(14, 18), style.Gap(8)).Children(func() {
+						ui.Row().Style(style.Width(style.Fill), style.Gap(12), style.Align(style.Center), runtimeSettingsCompactRow(narrow)).Children(func() {
+							ui.Text(s.trSig("Thinking level")).Style(style.FontSize(13.5), style.FontWeight(580), style.Grow(1), style.MinWidth(0),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
+							current := ui.NewSignal(ui.Untrack(index))
+							ui.Watch(index, func(i, _ int) { current.Set(i) })
+							glassSegmentedChoices(s.pal, "settings-effort-"+rt, current, choices).Label(s.trSig("Thinking level")).OnChange(func() {
+								s.updateRuntimeDraft(rt, func(cfg *domain.RuntimeConfig) { cfg.Effort = levels[current.Peek()] })
+							})
+						})
+						ui.Text(desc).Style(style.FontSize(12), style.LineHeight(1.45), style.TextColor(muted))
+					})
+				})
+			})
+		})
+	})
+}
+
+func (s *desktop) settingsRuntimeFields(rt string) {
+	rx := s.rxInit()
+	cfg := s.settingsDraft.ConfigFor(rt)
+	executable := ui.NewSignal(cfg.Executable)
+	args := ui.NewSignal(cfg.ExtraArgs)
+	env := ui.NewSignal(s.settingsEnvText[rt])
+	ui.Watch(func() string {
+		_ = rx.settingsRev.Get()
+		return s.settingsDraft.ConfigFor(rt).Executable
+	}, func(next, _ string) { executable.Set(next) })
+	ui.Watch(func() string {
+		_ = rx.settingsRev.Get()
+		return s.settingsDraft.ConfigFor(rt).ExtraArgs
+	}, func(next, _ string) { args.Set(next) })
+	ui.Watch(func() string { _ = rx.settingsRev.Get(); return s.settingsEnvText[rt] },
+		func(next, _ string) { env.Set(next) })
+
+	exePlaceholder := func() string {
+		_ = rx.probesRev.Get()
+		if path := s.probes[rt].Path; path != "" {
+			return s.trSig("Auto-detected")() + ": " + path
+		}
+		return s.trSig("Auto-detect from PATH")() + " (" + rt + ")"
 	}
-	detailWrap.Children(func() {
-		s.settingsProviderDetail(c, p, rt, narrow)
+	extraError := ui.NewMemo(func() string {
+		_, err := agent.SplitArgs(args.Get())
+		if err != nil {
+			return err.Error()
+		}
+		return ""
+	})
+	type envParse struct {
+		count   int
+		problem string
+	}
+	parsedEnv := ui.NewMemo(func() envParse {
+		items, err := agent.ParseEnvLines(env.Get())
+		if err != nil {
+			return envParse{problem: err.Error()}
+		}
+		return envParse{count: len(items)}
+	})
+	font := func() string { return s.pal().CodeFont }
+
+	s.settingsFlatGroupReactive(s.trSig("Runtime"), func() {
+		s.settingsFlatRowReactive(s.trSig("Executable path"), nil, func() bool { return true }, func() {
+			ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Width(370), style.MinWidth(150), style.Shrink(1)).Children(func() {
+				ui.Column().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+					in := glassFieldInput(s.pal, executable, field.InputProps{Variant: field.InputOutlined, Size: ltheme.Small})
+					in.Placeholder(exePlaceholder).OnChange(func() {
+						s.updateRuntimeDraft(rt, func(cfg *domain.RuntimeConfig) { cfg.Executable = executable.Peek() })
+					}).Key("rt-executable-"+rt).Label(s.trSig("Executable path")).Style(style.Font(font), style.FontSize(12))
+				})
+				settingsGlassButton(s.pal, "browse-exe-"+rt, s.trSig("Browse…"), kubai.FolderOpen(), false, false, false, func() { s.pickExecutable(rt) })
+				ui.Show(func() bool { return strings.TrimSpace(executable.Get()) != "" }, func() {
+					s.settingsResetIconButtonReactive("clear-exe-"+rt, s.trSig("Reset"), func() {
+						s.updateRuntimeDraft(rt, func(cfg *domain.RuntimeConfig) { cfg.Executable = "" })
+					})
+				})
+			})
+		})
+		s.settingsFlatRowReactive(s.trSig("Extra CLI arguments"), func() string {
+			if problem := extraError.Get(); problem != "" {
+				return problem
+			}
+			return s.trSig("Parsed safely into argv tokens without a shell.")()
+		}, func() bool { return true }, func() {
+			ui.Column().Style(style.Width(260), style.MinWidth(120), style.Shrink(1)).Children(func() {
+				in := glassFieldInput(s.pal, args, field.InputProps{
+					Placeholder: runtimeExtraArgsPlaceholder(rt), Variant: field.InputBorderless, Size: ltheme.Small,
+				})
+				in.Invalid(func() bool { return extraError.Get() != "" }).OnChange(func() {
+					s.updateRuntimeDraft(rt, func(cfg *domain.RuntimeConfig) { cfg.ExtraArgs = args.Peek() })
+				}).Key("rt-extra-"+rt).Label(s.trSig("Extra CLI arguments")).Style(
+					style.Font(font), style.FontSize(12), style.Padding(0, 8), style.MinHeight(28),
+					glassFieldStyle(s.pal, func() bool { return extraError.Get() != "" }),
+				)
+			})
+		})
+
+		explicit := ui.NewSignal(false)
+		expanded := func() bool {
+			open := rx.settingsEnvOpen.Get()
+			return open || !explicit.Get() && strings.TrimSpace(env.Get()) != ""
+		}
+		s.settingsFlatRowReactive(s.trSig("Custom environment variables"), func() string {
+			if count := parsedEnv.Get().count; count > 0 {
+				return fmt.Sprintf("%d", count)
+			}
+			return s.trSig("Optional")()
+		}, nil, func() {
+			nebulaToggleSwitch(s.pal, "toggle-env-"+rt, s.trSig("Custom environment variables"), expanded, false, func(next bool) {
+				explicit.Set(true)
+				s.settingsEnvOpen = next
+				rx.settingsEnvOpen.Set(next)
+				s.bumpSettings()
+			})
+		})
+		s.animatedDisclosure("rt-env-body-"+rt, expanded, s.reduceMotion, func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(0, 16, 14, 16), style.Gap(6)).Children(func() {
+				ta := glassFieldTextArea(s.pal, env, field.TextAreaProps{
+					Placeholder: runtimeEnvPlaceholder(rt), Variant: field.InputBorderless, MinRows: 2, MaxRows: 4,
+				})
+				ta.Invalid(func() bool { return parsedEnv.Get().problem != "" }).OnChange(func() {
+					s.ensureSettingsInit()
+					s.settingsEnvText[rt] = env.Peek()
+					s.settingsSaved = false
+					s.settingsErr = ""
+					s.bumpSettings()
+				}).Key("rt-env-"+rt).Label(s.trSig("Custom environment variables")).Style(
+					style.Font(font), style.FontSize(12), style.Padding(6, 8),
+					glassFieldStyle(s.pal, func() bool { return parsedEnv.Get().problem != "" }),
+				)
+				ui.Text(func() string {
+					if problem := parsedEnv.Get().problem; problem != "" {
+						return problem
+					}
+					return s.trSig("One KEY=VALUE per line (lines starting with # are ignored).")()
+				}).Style(style.FontSize(12), style.TextColor(s.palColor(func(p palette) style.Color {
+					if parsedEnv.Get().problem != "" {
+						return p.Danger
+					}
+					return p.TextSubtle
+				})))
+			})
+		})
+	})
+}
+
+func (s *desktop) settingsProviderAccountQuotaCard(_ palette, rt string, initial agent.Info, narrow bool) {
+	rx := s.rxInit()
+	info := func() agent.Info {
+		_ = rx.probesRev.Get()
+		if live, ok := s.probes[rt]; ok {
+			return live
+		}
+		return initial
+	}
+	quota := func() *agent.QuotaInfo { return info().Quota }
+	hasBuckets := func() bool { q := quota(); return q != nil && len(q.Buckets) > 0 }
+	note := func() string {
+		if q := quota(); q != nil {
+			return q.Note
+		}
+		return ""
+	}
+	probing := func() bool { _ = rx.probesRev.Get(); return s.isProbingRuntime(rt) }
+	official := func() bool {
+		_ = rx.probesRev.Get()
+		_ = rx.settingsRev.Get()
+		_ = rx.mpRev.Get()
+		return s.isLoginAccountConnected(rt)
+	}
+	account := func() (agent.AccountInfo, bool) {
+		if acc := info().Account; acc != nil {
+			return *acc, true
+		}
+		if hasBuckets() {
+			return agent.AccountInfo{LoggedIn: true}, true
+		}
+		return agent.AccountInfo{}, app.RuntimeSupportsNativeOAuth(rt)
+	}
+	manualQuota := func() bool { return domain.RuntimeSupportsManualQuotaRefresh(rt) && official() }
+	tokenNote := func() bool {
+		a, ok := account()
+		if !ok || !a.LoggedIn || hasBuckets() || official() {
+			return false
+		}
+		return a.Endpoint != "" || slices.Contains([]string{"auth_token", "api_key", "openai_api_key", "anthropic_api_key", "gemini-api-key"}, a.AuthMethod)
+	}
+	darkInk := s.palColor(func(p palette) style.Color { return p.Text })
+	muted := s.palColor(func(p palette) style.Color { return p.TextMuted })
+	subtle := s.palColor(func(p palette) style.Color { return p.TextSubtle })
+	accent := s.palColor(func(p palette) style.Color { return p.Accent })
+	font := func() string { return s.pal().CodeFont }
+	reveal := s.trackQuotaReveal(hasBuckets, probing, s.reduceMotion, func() time.Time {
+		return s.settingsQuotaEntered
+	})
+
+	s.settingsFlatGroupReactive(s.trSig("Account & quota"), func() {
+		card := ui.Column().Key("rt-acc-quota-host-" + rt).Style(style.Width(style.Fill))
+		card.Children(func() {
+			ui.Show(func() bool { _, ok := account(); return ok }, func() {
+				ui.Row().Style(
+					style.Width(style.Fill), style.Padding(14, 18), style.Gap(12), style.Align(style.Center),
+					runtimeSettingsCompactRow(func() bool { return narrow }),
+					s.palStyle(func(p palette) style.Attr {
+						_ = rx.settingsRev.Get()
+						state := s.authJobs[rt].State
+						if hasBuckets() || note() != "" || tokenNote() || manualQuota() || probing() || state != "" && state != app.AuthIdle {
+							return style.Of(style.BorderWidth(0, 0, 1, 0), style.BorderColor(p.BorderSubtle))
+						}
+						return style.Attr{}
+					}),
+				).Children(func() {
+					ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Gap(11), style.Align(style.Center)).Children(func() {
+						ui.Box().Style(
+							style.Width(32), style.Height(32), style.Radius(8), style.Align(style.Center), style.Justify(style.Center),
+							style.NoShrink(true), style.BorderWidth(1),
+							s.palStyle(func(p palette) style.Attr {
+								a, _ := account()
+								if a.LoggedIn {
+									return style.Of(style.Background(p.SuccessSurface), style.BorderColor(p.Success.Alpha(0.24)), style.TextColor(p.Success))
+								}
+								return style.Of(style.Background(p.WarningSurface), style.BorderColor(p.Warning.Alpha(0.24)), style.TextColor(p.Warning))
+							}),
+						).Children(func() {
+							ui.Icon(func() *ui.SVG {
+								a, _ := account()
+								if a.LoggedIn {
+									return kubai.UserCheck()
+								}
+								return kubai.UserX()
+							}).Style(style.FontSize(15))
+						})
+
+						primary := func() string {
+							_ = rx.language.Get()
+							a, _ := account()
+							return s.formatAccountPrimaryLabel(rt, &a)
+						}
+						plan := func() string {
+							a, _ := account()
+							return strings.TrimSpace(a.Plan)
+						}
+						ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+							ui.Row().Style(style.Gap(7), style.Align(style.Center), style.Wrap(true)).Children(func() {
+								ui.Text(primary).Style(style.FontSize(13.5), style.FontWeight(600), style.TextColor(darkInk), style.SingleLine(true), style.Ellipsis("…"))
+								if domain.RuntimeSupportsSubscriptionQuota(rt) {
+									ui.Show(func() bool { return plan() != "" }, func() {
+										ui.Text(plan).Style(
+											style.Padding(2, 7), style.Radius(999), style.FontSize(11), style.FontWeight(620),
+											style.NoShrink(true), style.SingleLine(true), style.TextColor(accent),
+											style.Background(s.palColor(func(p palette) style.Color { return p.AccentSurface })),
+										)
+									})
+								}
+								ui.Show(func() bool {
+									a, _ := account()
+									return a.Workspace != "" && !strings.EqualFold(a.Workspace, primary())
+								}, func() {
+									ui.Text(func() string { a, _ := account(); return a.Workspace }).
+										Style(style.Padding(2, 7), style.Radius(6), style.FontSize(11), style.TextColor(muted), style.SingleLine(true))
+								})
+							})
+							ui.Text(func() string {
+								_ = rx.language.Get()
+								a, _ := account()
+								if !a.LoggedIn {
+									return s.nativeOAuthSignInHint(rt)
+								}
+								var parts []string
+								if a.Email != "" || a.Workspace != "" {
+									if method := s.authMethodDisplay(rt, a.AuthMethod); method != "" {
+										parts = append(parts, method)
+									}
+								}
+								if a.Endpoint != "" {
+									parts = append(parts, a.Endpoint)
+								}
+								if len(parts) == 0 {
+									return s.tr("Signed in via local CLI credentials.")
+								}
+								return strings.Join(parts, " · ")
+							}).Style(style.FontSize(12), style.TextColor(muted), style.SingleLine(true), style.Ellipsis("…"))
+						})
+					})
+
+					s.renderNativeOAuthActionButtons(s.palPeek(), "rt-oauth-"+rt, rt, ui.Untrack(official), initial.Available)
+					if domain.IsCustomProviderEligibleRuntime(rt) {
+						settingsGlassButton(s.pal, "rt-open-mp-"+rt, s.trSig("Model Providers"), kubai.Layers(), true, false, false, func() {
+							s.openSettings(10, "")
+						})
+					}
+					ui.Row().Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+						ui.Show(func() bool { q := quota(); return q != nil && q.Unlimited }, func() {
+							ui.Row().Style(
+								style.Height(26), style.Padding(0, 9), style.Gap(5), style.Radius(7), style.Align(style.Center),
+								s.palStyle(func(p palette) style.Attr {
+									return style.Of(style.Background(p.SuccessSurface), style.TextColor(p.Success))
+								}),
+							).Children(func() {
+								ui.Icon(kubai.Sparkles()).Style(style.FontSize(12))
+								ui.Text(s.trSig("Unlimited")).Style(style.FontSize(11.5), style.FontWeight(580), style.SingleLine(true))
+							})
+						}, func() {
+							ui.Show(func() bool { q := quota(); return q != nil && q.Credits != "" }, func() {
+								ui.Row().Style(
+									style.Height(26), style.Padding(0, 9), style.Gap(5), style.Radius(7), style.Align(style.Center),
+									style.Background(s.palColor(func(p palette) style.Color { return p.Surface })),
+								).Children(func() {
+									ui.Icon(kubai.Coins()).Style(style.FontSize(12), style.TextColor(accent))
+									ui.Text(s.trSig("Credits")).Style(style.FontSize(11.5), style.TextColor(muted), style.SingleLine(true))
+									ui.Text(func() string {
+										if q := quota(); q != nil {
+											return q.Credits
+										}
+										return ""
+									}).Style(style.Font(font), style.FontFeatures("tnum"), style.FontSize(12), style.FontWeight(640), style.TextColor(darkInk), style.SingleLine(true))
+								})
+							})
+						})
+						if rt == "codex" {
+							ui.Show(func() bool {
+								_ = rx.codexQuotaResetRev.Get()
+								a, _ := account()
+								q := quota()
+								return q != nil && q.ResetCredits > 0 || s.codexQuotaReset.request.MatchesAccount(&a)
+							}, func() {
+								ui.Dynamic(func() {
+									a, _ := account()
+									s.codexQuotaResetButton(s.palPeek(), &a, quota())
+								})
+							})
+						} else {
+							ui.Show(func() bool { q := quota(); return q != nil && q.ResetCredits > 0 }, func() {
+								ui.Text(func() string {
+									if q := quota(); q != nil {
+										return fmt.Sprintf("%s ×%d", s.trSig("Quota resets")(), q.ResetCredits)
+									}
+									return ""
+								}).Style(style.Font(font), style.FontFeatures("tnum"), style.FontSize(11.5), style.TextColor(muted), style.SingleLine(true))
+							})
+						}
+						ui.Show(func() bool { return manualQuota() && hasBuckets() }, func() {
+							s.settingsQuotaRefreshButton("settings-refresh-quota-"+rt, "Refresh quota", rt, probing)
+						})
+					})
+				})
+			})
+
+			s.renderNativeOAuthJobBanner(s.palPeek(), "rt-oauth-banner-"+rt, rt)
+			s.quotaQueryShimmerBarOn(s.pal, "rt-quota-shimmer-"+rt, probing, s.reduceMotion, 0, 0)
+			s.animatedDisclosure("rt-quota-note-"+rt, func() bool { return note() != "" }, s.reduceMotion, func() {
+				ui.Text(func() string {
+					text := s.trSig(note())()
+					if text != "" && hasBuckets() {
+						text += " · " + s.trSig("Last fetched quota")()
+					}
+					return text
+				}).Style(
+					style.Width(style.Fill), style.Padding(10, 18), style.FontSize(12),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Warning })),
+				)
+			})
+
+			s.animatedDisclosure("rt-quota-buckets-"+rt, hasBuckets, s.reduceMotion, func() {
+				s.settingsQuotaBuckets(rt, quota, reveal, narrow)
+			})
+			ui.Show(tokenNote, func() {
+				ui.Row().Style(style.Width(style.Fill), style.Padding(11, 18), style.Gap(7), style.Align(style.Center), style.TextColor(subtle)).Children(func() {
+					ui.Icon(kubai.Info()).Style(style.FontSize(12.5), style.NoShrink(true))
+					ui.Text(s.trSig("No fixed quota window reported for custom endpoint / token auth.")).
+						Style(style.FontSize(12), style.Grow(1), style.MinWidth(0))
+				})
+			}, func() {
+				s.animatedDisclosure("rt-manual-empty-"+rt, func() bool { return manualQuota() && !hasBuckets() }, s.reduceMotion, func() {
+					ui.Row().Style(
+						style.Width(style.Fill), style.Padding(12, 18), style.Gap(10), style.Align(style.Center),
+						runtimeSettingsCompactRow(func() bool { return narrow }),
+					).Children(func() {
+						ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Gap(8), style.Align(style.Center)).Children(func() {
+							ink := s.palColor(func(p palette) style.Color {
+								if probing() {
+									return p.Accent
+								}
+								return p.TextMuted
+							})
+							s.quotaSpinnerIcon(13, ink, probing, kubai.Gauge(), s.reduceMotion)
+							ui.Text(func() string {
+								if probing() {
+									_ = rx.language.Get()
+									return s.queryingQuotaLabel()
+								}
+								return s.trSig("Quota syncs on startup and randomly as tasks progress.")()
+							}).Style(style.FontSize(12), style.TextColor(ink), style.Grow(1), style.MinWidth(0))
+						})
+						s.settingsQuotaRefreshButton("settings-check-quota-"+rt, "Check quota", rt, probing)
+					})
+				})
+				s.animatedDisclosure("rt-other-probing-"+rt, func() bool {
+					return !manualQuota() && !hasBuckets() && probing()
+				}, s.reduceMotion, func() {
+					ui.Row().Style(style.Width(style.Fill), style.Padding(12, 18), style.Gap(8), style.Align(style.Center)).Children(func() {
+						s.quotaSpinnerIcon(13, accent, probing, kubai.Gauge(), s.reduceMotion)
+						ui.Text(func() string { _ = rx.language.Get(); return s.queryingQuotaLabel() }).
+							Style(style.FontSize(12), style.TextColor(accent), style.Grow(1), style.MinWidth(0))
+					})
+				})
+			})
+		})
+	})
+}
+
+func (s *desktop) settingsQuotaRefreshButton(key, label, rt string, probing func() bool) {
+	settingsGlassButton(s.pal, key, func() string {
+		if probing() {
+			_ = s.rxInit().language.Get()
+			return s.queryingShortLabel()
+		}
+		return s.trSig(label)()
+	}, kubai.RefreshCw(), true, probing, false, func() { s.probeManualQuota(rt) })
+}
+
+func (s *desktop) settingsQuotaBuckets(rt string, quota func() *agent.QuotaInfo, reveal *quotaRevealHandle, narrow bool) {
+	type group struct {
+		name  string
+		index int
+	}
+	groups := ui.NewMemoFunc(func() []group {
+		var result []group
+		seen := make(map[string]bool)
+		if q := quota(); q != nil {
+			for _, b := range q.Buckets {
+				name := strings.TrimSpace(b.Group)
+				if !seen[name] {
+					seen[name] = true
+					result = append(result, group{name, len(result)})
+				}
+			}
+		}
+		return result
+	}, slices.Equal)
+	ui.Column().Key("rt-quota-buckets-inner-"+rt).Style(
+		style.Width(style.Fill), style.Padding(14, 18, 16, 18), style.Gap(14),
+		ui.LiveOpacity(func() float32 { return 0.18 + 0.82*reveal.RevealProg.Get() }),
+		ui.LivePose(func() style.Transform { return style.Transform{Y: (1 - reveal.RevealProg.Get()) * 8} }),
+	).Children(func() {
+		ui.For(groups.Get, func(g group) string { return g.name }, func(g group) {
+			bucketList := ui.NewMemoFunc(func() []agent.QuotaBucket {
+				var result []agent.QuotaBucket
+				if q := quota(); q != nil {
+					for _, b := range q.Buckets {
+						if strings.TrimSpace(b.Group) == g.name {
+							result = append(result, b)
+						}
+					}
+				}
+				return result
+			}, slices.Equal)
+			buckets := bucketList.Get
+			ui.Column().Key(fmt.Sprintf("quota-grp-%s-%d", rt, g.index)).Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+				if g.name != "" {
+					ui.Show(func() bool { return len(groups.Get()) > 1 }, func() {
+						ui.Row().Style(
+							style.Gap(6), style.Align(style.Center),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+						).Children(func() {
+							ui.Icon(kubai.Layers()).Style(style.FontSize(12), style.NoShrink(true))
+							ui.Text(s.trSig(g.name)).Style(style.FontSize(12), style.FontWeight(600), style.SingleLine(true))
+						})
+					})
+				}
+				cols := 2
+				if narrow {
+					cols = 1
+				}
+				ui.For(func() []int {
+					list := buckets()
+					rows := make([]int, (len(list)+cols-1)/cols)
+					for i := range rows {
+						rows[i] = i * cols
+					}
+					return rows
+				}, func(start int) int { return start }, func(start int) {
+					ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Stretch)).Children(func() {
+						for idx := start; idx < start+cols; idx++ {
+							ui.Show(func() bool { return idx < len(buckets()) }, func() {
+								s.quotaBucketTile(func() agent.QuotaBucket {
+									list := buckets()
+									if idx < len(list) {
+										return list[idx]
+									}
+									return agent.QuotaBucket{}
+								}, fmt.Sprintf("qb-%s-%d-%d", rt, g.index, idx), idx, reveal.EnterAt.Get)
+							})
+						}
+					})
+				})
+			})
+		})
+	})
+}
+
+func (s *desktop) quotaBucketTile(bucket func() agent.QuotaBucket, key string, seq int, enterAt func() time.Time) {
+	remaining := func() float32 { return 100 - clampF32(float32(bucket().UsedPercent), 0, 100) }
+	fill := s.palColor(func(p palette) style.Color {
+		switch pct := remaining(); {
+		case pct < 10:
+			return p.Danger
+		case pct < 30:
+			return p.Warning
+		default:
+			return p.Success
+		}
+	})
+	font := func() string { return s.pal().CodeFont }
+	subtle := s.palColor(func(p palette) style.Color { return p.TextSubtle })
+	ui.Column().Key(key).Style(
+		style.Grow(1), style.MinWidth(0), style.Padding(11, 13), style.Gap(8), style.Radius(radiusCard), style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			return style.Of(style.Background(settingsGlassTint(p, 0.42, 0.34)), style.BorderColor(p.BorderSubtle), p.TransitionAttr)
+		}),
+	).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+			ui.Text(func() string {
+				_ = s.rxInit().language.Get()
+				return s.quotaWindowLabel(bucket())
+			}).Style(
+				style.FontSize(12.5), style.FontWeight(580), style.SingleLine(true), style.Grow(1), style.MinWidth(0),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+			)
+			ui.Text(func() string {
+				if pct := int(math.Round(float64(remaining()))); pct > 0 {
+					return fmt.Sprintf("%s %d%%", s.trSig("Remaining")(), pct)
+				}
+				return s.trSig("Credits depleted")()
+			}).Style(
+				style.Font(font), style.FontFeatures("tnum"), style.FontSize(12), style.FontWeight(640),
+				style.TextColor(fill), style.SingleLine(true), style.NoShrink(true),
+			)
+		})
+		animatedFluidFuelBarReactive(key+"-bar", 6, remaining, enterAt, time.Duration(seq)*55*time.Millisecond, fill,
+			s.palColor(func(p palette) style.Color { return p.TextSubtle.Alpha(0.16) }),
+			func() bool { return s.reduceMotion() || s.themeWaveActive() })
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+			ui.Text(func() string {
+				_ = s.rxInit().language.Get()
+				return fmt.Sprintf(s.trPair("%d%% used", "已使用 %d%%"), int(math.Round(float64(100-remaining()))))
+			}).Style(style.Font(font), style.FontFeatures("tnum"), style.FontSize(11), style.TextColor(subtle), style.SingleLine(true))
+			ui.Spacer()
+			reset := func() string {
+				_ = s.rxInit().language.Get()
+				return s.formatQuotaReset(bucket().ResetsAt)
+			}
+			ui.Show(func() bool { return reset() != "" }, func() {
+				ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+					ui.Icon(kubai.Clock()).Style(style.FontSize(10.5), style.TextColor(subtle), style.NoShrink(true))
+					ui.Text(reset).Style(style.Font(font), style.FontSize(11), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true))
+				})
+			})
+		})
+	})
+}
+
+func (s *desktop) installMethodLabel(method string) string {
+	switch strings.ToLower(strings.TrimSpace(method)) {
+	case "official":
+		return s.tr("Official installer")
+	case "winget":
+		return "WinGet"
+	case "brew":
+		return "Homebrew"
+	case "npm":
+		return "npm"
+	default:
+		return method
+	}
+}
+
+func (s *desktop) installActionButtons(rt string, installed bool, latest string) {
+	rx := s.rxInit()
+	label := s.trSig("Install now")
+	icon := kubai.Download()
+	if installed {
+		label = func() string { return s.trSig("Update to")() + " v" + latest }
+		icon = kubai.ArrowUpCircle()
+	}
+	disabled := func() bool { return !rx.connected.Get() }
+	ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+		lobeBtn(s.pal, "install-btn-"+rt, label, btnOpts{
+			Variant: action.Primary, Size: ltheme.Small, Icon: icon, DisabledFn: disabled,
+		}).OnClick(func() { s.startInstallAction(rt, "", installed) })
+		ui.Show(func() bool {
+			_ = rx.settingsRev.Get()
+			return len(s.installOptions[rt]) > 1
+		}, func() {
+			method := ui.NewSignal("")
+			ui.DynamicOn(func() string { return rx.language.Get() }, func(_ string) {
+				label := s.tr("Install method")
+				glassSelectField(s.pal, method, label, func() []field.SelectOption {
+					_ = rx.settingsRev.Get()
+					available := s.installOptions[rt]
+					options := make([]field.SelectOption, 0, len(available))
+					for _, option := range available {
+						name := s.installMethodLabel(option.ID)
+						if option.Recommended {
+							name += " (" + s.tr("Recommended") + ")"
+						}
+						if !option.Available {
+							name += " · " + s.tr("Unavailable")
+						}
+						options = append(options, field.SelectOption{Value: option.ID, Label: name, Icon: kubai.Download(), Disabled: !option.Available})
+					}
+					return options
+				}).Key("install-method-menu-" + rt + "-trigger").Disabled(disabled).OnChange(func() {
+					chosen := method.Peek()
+					method.Set("")
+					if chosen != "" {
+						s.startInstallAction(rt, chosen, installed)
+					}
+				})
+			})
+		})
+	})
+}
+
+func (s *desktop) installJobPanel(rt string, job func() app.InstallJob) {
+	color := func(p palette) (bg, border, ink style.Color) {
+		switch job().State {
+		case app.InstallSucceeded:
+			return p.SuccessSurface, p.Success.Alpha(0.32), p.Success
+		case app.InstallFailed:
+			return p.DangerSurface.Alpha(0.65), p.Danger.Alpha(0.32), p.Danger
+		case app.InstallCancelled:
+			return p.WarningSurface, p.Warning.Alpha(0.32), p.Warning
+		default:
+			return p.AccentSurface.Alpha(0.60), p.Accent.Alpha(0.28), p.Accent
+		}
+	}
+	ink := s.palColor(func(p palette) style.Color { _, _, fg := color(p); return fg })
+	muted := s.palColor(func(p palette) style.Color { return p.TextMuted })
+	font := func() string { return s.pal().CodeFont }
+	running := func() bool { return job().State == app.InstallRunning }
+	headline := func() string {
+		_ = s.rxInit().language.Get()
+		current := job()
+		isUpdate := current.Action == "update"
+		verb := "Installing"
+		if isUpdate {
+			verb = "Updating"
+		}
+		switch current.State {
+		case app.InstallSucceeded:
+			verb = "installed successfully"
+			if isUpdate {
+				verb = "updated successfully"
+			}
+			text := runtimeName(rt) + " " + s.tr(verb)
+			if current.Version != "" {
+				text += " · " + current.Version
+			}
+			return text
+		case app.InstallFailed:
+			verb = "installation failed"
+			if isUpdate {
+				verb = "update failed"
+			}
+		case app.InstallCancelled:
+			verb = "installation cancelled"
+			if isUpdate {
+				verb = "update cancelled"
+			}
+		default:
+			text := s.tr(verb) + " " + runtimeName(rt)
+			if current.Method != "" {
+				text += " (" + s.installMethodLabel(current.Method) + ")"
+			}
+			return text + "…"
+		}
+		return runtimeName(rt) + " " + s.tr(verb)
+	}
+
+	ui.Column().Key("install-panel-"+rt).Style(
+		style.Width(style.Fill), style.Padding(10, 12), style.Gap(8), style.Radius(radiusCard), style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			bg, border, _ := color(p)
+			return style.Of(style.Background(bg), style.BorderColor(border))
+		}),
+	).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+			ui.Show(running, func() {
+				paintSpinningIcon("install-spin-"+rt, kubai.LoaderCircle(), 15, 15, ink, time.Second, s.reduceMotion)
+			}, func() {
+				ui.Icon(func() *ui.SVG {
+					switch job().State {
+					case app.InstallSucceeded:
+						return kubai.CircleCheck()
+					case app.InstallFailed:
+						return kubai.TriangleAlert()
+					default:
+						return kubai.Info()
+					}
+				}).Style(style.FontSize(15), style.TextColor(ink), style.NoShrink(true))
+			})
+			ui.Text(headline).Style(
+				style.FontSize(12.5), style.FontWeight(560), style.Grow(1), style.MinWidth(0),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+			)
+			ui.Show(func() bool {
+				return job().State == app.InstallFailed || job().State == app.InstallCancelled
+			}, func() {
+				lobeBtn(s.pal, "retry-install-"+rt, s.trSig("Retry"), btnOpts{Size: ltheme.Small, Icon: kubai.RefreshCw()}).OnClick(func() {
+					current := ui.Untrack(job)
+					s.startInstallAction(rt, current.Method, current.Action == "update")
+				})
+			})
+			ui.Show(func() bool { return !running() }, func() {
+				ui.ButtonBase().Key("dismiss-install-"+rt).Label(s.trSig("Dismiss")).Style(
+					style.Width(22), style.Height(22), style.Radius(6), style.Align(style.Center), style.Justify(style.Center),
+					style.NoShrink(true), style.Cursor(style.CursorPointer), style.TextColor(muted),
+					s.palStyle(func(p palette) style.Attr { return style.Hover(style.Background(p.SurfaceHover)) }),
+				).Children(func() {
+					ui.Icon(kubai.X()).Style(style.FontSize(12))
+				}).OnClick(func() { s.dismissInstallJob(rt) })
+			})
+		})
+		ui.Show(func() bool { j := job(); return j.State == app.InstallFailed && j.Message != "" }, func() {
+			ui.Text(func() string { return job().Message }).Style(style.FontSize(11.5), style.TextColor(muted)).Selectable()
+		})
+		ui.Show(func() bool { j := job(); return j.State == app.InstallSucceeded && j.BinaryPath != "" }, func() {
+			ui.Text(func() string { return job().BinaryPath }).Style(
+				style.Font(font), style.FontSize(11), style.TextColor(muted), style.SingleLine(true), style.Ellipsis("…"),
+			).Selectable()
+		})
+		output := func() string { return strings.TrimSpace(job().Output) }
+		ui.Show(func() bool {
+			state := job().State
+			return (state == app.InstallRunning || state == app.InstallFailed) && output() != ""
+		}, func() {
+			ui.ScrollView().Key("install-log-"+rt).Style(
+				style.MaxHeight(120), style.Width(style.Fill), style.Radius(6),
+				style.Background(s.palColor(func(p palette) style.Color { return p.CodeBg })),
+			).ScrollbarInsets(style.Pad(2, 0, 2, 0)).Children(func() {
+				ui.Text(output).Style(
+					style.Padding(8, scrollbarGutter, 8, 10), style.Font(font), style.FontSize(11), style.LineHeight(1.45), style.TextColor(muted),
+				).Selectable()
+			})
+		})
+	})
+}
+
+func (s *desktop) settingsRuntimesFooter(padX, maxW func() float32) {
+	rx := s.rxInit()
+	dirty := ui.NewMemo(func() bool {
+		_ = rx.settingsRev.Get()
+		return s.settingsDirty()
+	})
+	invalid := ui.NewMemo(func() bool {
+		_ = rx.settingsRev.Get()
+		rt := s.activeSettingsRuntime()
+		_, envErr := agent.ParseEnvLines(s.settingsEnvText[rt])
+		_, extraErr := agent.SplitArgs(s.settingsDraft.ConfigFor(rt).ExtraArgs)
+		return envErr != nil || extraErr != nil
+	})
+	saving := func() bool { _ = rx.settingsRev.Get(); return s.settingsSaving }
+	disabled := func() bool {
+		_ = rx.settingsRev.Get()
+		return invalid.Get() || saving() || (!dirty.Get() && !s.settingsSaved && s.settingsLoaded)
+	}
+	ui.Watch(func() string { _ = rx.settingsRev.Get(); return s.settingsErr }, func(err, _ string) {
+		if err != "" {
+			s.settingsErr = ""
+			s.pushErrorToast(err)
+		}
+	})
+	reset := func() { s.resetRuntimeDraft(ui.Untrack(s.activeSettingsRuntime)) }
+	ui.Row().Key("settings-rt-footer").Style(
+		style.Width(style.Fill), style.NoShrink(true), style.Justify(style.Center),
+		style.Dynamic(func() style.Attr { return style.Padding(12, padX()) }),
+		style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })), style.BorderWidth(1, 0, 0, 0),
+	).MaterialFunc(func() ui.Material {
+		p := s.pal()
+		return translucentGlassMaterial(p, settingsRailBase(p), 0.56, 0.50)
+	}).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.MaxWidth(maxW), style.MinWidth(0), style.Gap(10), style.Align(style.Center)).Children(func() {
+			ui.Show(dirty.Get, func() {
+				warning := s.palColor(func(p palette) style.Color { return p.Warning })
+				ui.Box().Style(style.Width(7), style.Height(7), style.Radius(4), style.Background(warning), style.NoShrink(true))
+				ui.Text(s.trSig("Unsaved changes")).Style(style.FontSize(12), style.FontWeight(540), style.TextColor(warning), style.Grow(1))
+			}, func() {
+				ui.Text(s.trSig("Changes apply immediately to new turns after saving.")).Style(
+					style.FontSize(12), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.Grow(1),
+				)
+			})
+			ui.DynamicOn(s.activeSettingsRuntime, func(rt string) {
+				ui.Show(func() bool { return s.pal().Nebula }, func() {
+					nebulaSecondaryButton(s.pal, "reset-rt-"+rt, s.trSig("Reset"), kubai.RotateCcw(), 28, false, reset)
+					nebulaGradientButton(s.pal, "save-runtime-settings", s.trSig("Save & apply"), kubai.Save(), 28, disabled, s.saveRuntimeSettings)
+				}, func() {
+					lobeBtn(s.pal, "reset-rt-"+rt, s.trSig("Reset"), btnOpts{Size: ltheme.Small, Icon: kubai.RotateCcw()}).OnClick(reset)
+					lobeBtn(s.pal, "save-runtime-settings", s.trSig("Save & apply"), btnOpts{
+						Variant: action.Primary, Size: ltheme.Small, Icon: kubai.Save(), LoadingFn: saving, DisabledFn: disabled,
+					}).OnClick(s.saveRuntimeSettings)
+				})
+			})
+		})
 	})
 }
 
@@ -339,1008 +1563,6 @@ func (s *desktop) formatQuotaReset(resetsAt int64) string {
 		return tm.Format("01-02 15:04") + " 重置"
 	}
 	return "Resets " + tm.Format("Jan 2 15:04")
-}
-
-func (s *desktop) settingsProviderDetail(c *ui.Context, p palette, rt string, narrow bool) {
-	info := s.probes[rt]
-	cfg := s.settingsDraft.ConfigFor(rt)
-	job := s.installJobs[rt]
-	installOpts := s.installOptions[rt]
-	envText := s.settingsEnvText[rt]
-	parsedEnv, envErr := agent.ParseEnvLines(envText)
-	_, extraErr := agent.SplitArgs(cfg.ExtraArgs)
-	reduceMotion := s.reduceMotion(c)
-
-	detailCol := ui.Column(c.Key("rt-detail-col-"+rt)).FillWidth().Padding(16, 0, 24, 0).Gap(18)
-	detailCol.Children(func() {
-		// 1. Hero Provider Card
-		hero := ui.Column(c.Key("rt-hero-"+rt)).FillWidth().Padding(16, 18).Gap(12).Radius(radiusCard).Clip().
-			Material(settingsGlassCardMaterial(p)).Border(1, settingsGlassCardBorder(p)).
-			Shadow(0, 2, 10, 0, settingsGlassCardShadow(p)).Transition(p.Transition)
-		lastJob := ui.Local(hero, "rt-last-job-"+rt, func() *app.InstallJob { return &app.InstallJob{} })
-		jobVisible := job.State != "" && job.State != app.InstallIdle
-		if jobVisible {
-			**lastJob = job
-		}
-		hero.Children(func() {
-			topRow := ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(14)
-			if narrow {
-				topRow.Column().AlignItems(ui.Stretch)
-			}
-			topRow.Children(func() {
-				ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(13).Children(func() {
-					if p.Nebula {
-						agentTileBadge(c, rt, p.Dark, 40, info.Available)
-					} else {
-						ui.Box(c).Size(42, 42).Radius(10).Center().Shrink(0).
-							Background(p.Surface).Border(1, p.BorderSubtle).Transition(p.Transition).Children(func() {
-							runtimeLogo(c, rt, 24)
-						})
-					}
-					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-						ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, runtimeName(rt)).FontSize(16.5).FontWeight(660).TextColor(p.Text).SingleLine()
-							if ver := shortVersionLabel(info.Version); ver != "" {
-								ui.Row(c).Height(20).Padding(0, 7).Radius(6).AlignItems(ui.Center).Shrink(0).
-									Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-									ui.Text(c, "v"+ver).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-								})
-							}
-							switch {
-							case info.Available:
-								ui.Row(c).Height(20).Padding(0, 7).Gap(5).Radius(999).AlignItems(ui.Center).Shrink(0).
-									Background(p.SuccessSurface).Children(func() {
-									ui.Box(c).Size(6, 6).Radius(3).Background(p.Success).Shrink(0)
-									ui.Text(c, s.tr("Ready")).FontSize(11).FontWeight(580).TextColor(p.Success).SingleLine()
-								})
-							case job.State != app.InstallRunning:
-								ui.Row(c).Height(20).Padding(0, 7).Radius(999).AlignItems(ui.Center).Shrink(0).
-									Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-									ui.Text(c, s.tr("Not installed")).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-								})
-							}
-							// Show a quiet "Up to date" badge only when upstream version was checked and matches.
-							if info.Available && info.LatestVersion != "" && !info.UpdateAvailable && job.State != app.InstallRunning {
-								ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
-									Background(p.Surface).Children(func() {
-									ui.Icon(c, kubai.Check()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
-									ui.Text(c, s.tr("Up to date")).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-								})
-							}
-						})
-						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-							pathText := info.Path
-							if pathText == "" {
-								pathText = s.tr("Not detected on PATH — install directly inside Kephal or pick an executable below.")
-							}
-							ui.Text(c, pathText).Font(p.CodeFont).FontSize(11.5).TextColor(p.TextSubtle).
-								SingleLine().Ellipsis("…").Selectable().Grow(1).MinWidth(0)
-							if info.Path != "" {
-								action.CopyButton(c.Key("copy-rt-path-"+rt), info.Path, action.CopyButtonProps{Size: ltheme.Small})
-							}
-						})
-					})
-				})
-
-				// Only show install button when missing, or Update button when a newer version is actually available.
-				switch {
-				case job.State == app.InstallRunning:
-					cancelLbl := s.tr("Cancel install")
-					if job.Action == "update" {
-						cancelLbl = s.tr("Cancel update")
-					}
-					lobeBtn(c, p, "cancel-install-"+rt, cancelLbl, btnOpts{
-						Variant: action.Default,
-						Size:    ltheme.Small,
-						Icon:    kubai.X(),
-						Danger:  true,
-					}).OnClick(func() { s.cancelInstall(rt) })
-				case !info.Available:
-					s.installActionButtons(c, p, rt, installOpts, false, "")
-				case info.UpdateAvailable && info.LatestVersion != "":
-					s.installActionButtons(c, p, rt, installOpts, true, info.LatestVersion)
-				}
-			})
-
-			s.animatedDisclosureOn(c, hero, "rt-install-job-"+rt, jobVisible, reduceMotion, func() {
-				showJob := job
-				if !jobVisible {
-					showJob = **lastJob
-				}
-				if showJob.State != "" && showJob.State != app.InstallIdle {
-					s.installJobPanel(c, p, rt, showJob)
-				}
-			})
-		})
-
-		// For Pi runtime, surface dedicated sub-tabs right below the hero card:
-		// 0=Overview & config, 1=Plugin Management, 2=Plugin Marketplace.
-		if rt == "pi" {
-			s.ensureExtensionsInit()
-			piInstalledCount := 0
-			for _, pl := range s.ext.state.Plugins {
-				if pl.Format == domain.PluginFormatPi || len(pl.PiNativeExtra) > 0 {
-					piInstalledCount++
-				}
-			}
-			ui.Row(c.Key("pi-rt-subtab-bar")).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
-				settingsGlassSegmented(c, p, "pi-rt-subtab", []string{
-					s.trPair("Overview & config", "概览与配置"),
-					fmt.Sprintf("%s (%d)", s.trPair("Plugins", "插件管理"), piInstalledCount),
-					s.trPair("Plugin Market", "插件市场"),
-				}, s.ext.piRuntimeSubTab, func(idx int) {
-					s.ext.piRuntimeSubTab = idx
-					s.ext.agentScopePopOpen = false
-					if idx == 1 && !s.ext.loaded {
-						s.loadExtensions(true)
-					}
-					if idx == 2 {
-						s.ensurePiMarketplaceLoaded()
-					}
-				})
-				ui.Spacer(c)
-				switch s.ext.piRuntimeSubTab {
-				case 1:
-					ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-						settingsGlassButton(c, p, "pi-rt-install-plugin-btn", s.trPair("Install Pi plugin", "手动源安装"), kubai.Plus(), true, false, false, func() {
-							s.ext.installPiPluginOpen = !s.ext.installPiPluginOpen
-						})
-						settingsGlassButton(c, p, "pi-rt-refresh-plugins-btn", s.tr("Refresh"), kubai.RefreshCw(), false, s.ext.loading, false, func() {
-							s.loadExtensionsWithToast(true, true)
-						})
-					})
-				case 2:
-					ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-						settingsGlassButton(c, p, "pi-rt-market-custom-btn", s.trPair("Custom source", "手动源安装"), kubai.Puzzle(), false, false, false, func() {
-							s.ext.piRuntimeSubTab = 1
-							s.ext.installPiPluginOpen = true
-						})
-						settingsGlassButton(c, p, "pi-rt-market-refresh-btn", s.trPair("Refresh market", "刷新市场"), kubai.RefreshCw(), false, s.ext.piMarketLoading, false, func() {
-							s.loadPiMarketplace(true, false)
-						})
-					})
-				}
-			})
-
-			if s.ext.piRuntimeSubTab == 1 || s.ext.piRuntimeSubTab == 2 {
-				subProg, subDir := s.localRevealAnim(c, detailCol, "pi-rt-sub-anim", fmt.Sprintf("pi-sub:%d", s.ext.piRuntimeSubTab), s.ext.piRuntimeSubTab, 190*time.Millisecond, reduceMotion)
-				piSubStage := ui.Column(c.Key(fmt.Sprintf("pi-rt-substage-%d", s.ext.piRuntimeSubTab))).FillWidth().Gap(14)
-				if subProg < 0.999 {
-					piSubStage.Translate((1-subProg)*14*subDir, 0).Opacity(0.20 + 0.80*subProg)
-				}
-				piSubStage.Children(func() {
-					if s.ext.piRuntimeSubTab == 1 {
-						s.settingsPiPluginsManageSection(c, p, piSubStage, narrow)
-					} else {
-						s.settingsPiMarketplaceSection(c, p, piSubStage, narrow)
-					}
-				})
-				return
-			}
-		}
-
-		// 2. Account & Quota Card (smooth disclosure when CLI becomes ready or account/quota arrives)
-		showAccQuota := rt != "pi" && info.Available && (info.Account != nil || info.Quota != nil || app.RuntimeSupportsNativeOAuth(rt))
-		s.animatedDisclosureOn(c, detailCol, "rt-acc-quota-card-"+rt, showAccQuota, reduceMotion, func() {
-			s.settingsProviderAccountQuotaCard(c, p, rt, info, narrow)
-		})
-
-		// 3. Default Behavior Card
-		modeOptions := s.runtimeModeSpecs(rt)
-		modeChoices := make([]glassChoice, len(modeOptions))
-		modeIndex := 0
-		for i, opt := range modeOptions {
-			modeChoices[i] = glassChoice{id: string(opt.mode), label: opt.title, icon: opt.icon}
-			if opt.mode == domain.NormalizePermissionMode(cfg.Mode) {
-				modeIndex = i
-			}
-		}
-
-		s.settingsBoxGroup(c, p, s.tr("Default behavior"), func() {
-			// Row A: Default permissions
-			ui.Column(c).FillWidth().Padding(14, 18).Gap(8).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				topRow := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center)
-				if narrow {
-					topRow.Column().AlignItems(ui.Stretch)
-				}
-				topRow.Children(func() {
-					ui.Text(c, s.tr("Default permissions")).FontSize(13.5).FontWeight(580).TextColor(p.Text).Grow(1).MinWidth(0)
-
-					track := glassSegmentedChoices(c, p, "mode-"+rt, &modeIndex, modeChoices).Label(s.tr("Default permissions"))
-					if track.Changed() {
-						updated := s.settingsDraft.ConfigFor(rt)
-						updated.Mode = modeOptions[modeIndex].mode
-						s.settingsDraft.Runtimes[rt] = updated
-						s.settingsSaved = false
-						s.settingsErr = ""
-					}
-				})
-				ui.Text(c, modeOptions[modeIndex].desc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
-			})
-
-			// Row B: Default model
-			modelRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(16).AlignItems(ui.Center).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
-			if narrow {
-				modelRow.Column().AlignItems(ui.Stretch)
-			}
-			modelRow.Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-					ui.Text(c, s.tr("Default model")).FontSize(13.5).FontWeight(580).TextColor(p.Text)
-					ui.Text(c, s.tr("Applied when a session leaves the model blank.")).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
-				})
-				box := ui.Column(c).Shrink(0)
-				if narrow {
-					box.FillWidth()
-				} else {
-					box.Width(240)
-				}
-				box.Children(func() {
-					s.modelSelectorPill(
-						c, p,
-						"settings-model-"+rt,
-						rt,
-						cfg.Model,
-						"",
-						&s.settingsModelPopOpen,
-						false,
-						true,
-						overlay.Bottom,
-						func(chosen string) {
-							updated := s.settingsDraft.ConfigFor(rt)
-							updated.Model = chosen
-							s.settingsDraft.Runtimes[rt] = updated
-							s.settingsSaved = false
-						},
-					)
-				})
-			})
-
-			// Row B2: Speed Tier (Codex & Pi ChatGPT/Codex models)
-			if domain.RuntimeSupportsSpeed(rt) {
-				speedSpecs := s.serviceTiersForModel(rt, cfg.Model)
-				if len(speedSpecs) == 0 {
-					speedSpecs = s.codexSpeedSpecs()
-				}
-				effTier := s.resolvedServiceTier(rt, cfg.Model, cfg.ServiceTier)
-				if effTier == domain.TierStandard && cfg.ServiceTier != domain.TierDefault {
-					effTier = domain.NormalizeServiceTier(cfg.ServiceTier)
-				}
-				speedChoices := make([]glassChoice, len(speedSpecs))
-				speedIndex := 0
-				for i, sp := range speedSpecs {
-					bg, border, fg, icon := speedTierColors(p, sp.tier)
-					choice := glassChoice{id: string(sp.tier), label: sp.label, icon: icon}
-					if sp.tier != domain.TierStandard {
-						choice.fill, choice.rim, choice.ink = bg, border, fg
-					}
-					speedChoices[i] = choice
-					if effTier == sp.tier {
-						speedIndex = i
-					}
-				}
-				speedRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(16).AlignItems(ui.Center).
-					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
-				if narrow {
-					speedRow.Column().AlignItems(ui.Stretch)
-				}
-				speedRow.Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-						ui.Text(c, s.tr("Speed tier")).FontSize(13.5).FontWeight(580).TextColor(p.Text)
-						ui.Text(c, speedSpecs[speedIndex].desc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
-					})
-					track := glassSegmentedChoices(c, p, "speed-"+rt, &speedIndex, speedChoices).Label(s.tr("Speed tier"))
-					if track.Changed() {
-						updated := s.settingsDraft.ConfigFor(rt)
-						updated.ServiceTier = speedSpecs[speedIndex].tier
-						s.settingsDraft.Runtimes[rt] = updated
-						s.settingsSaved = false
-						s.settingsErr = ""
-					}
-				})
-			}
-
-			// Row C: Default Thinking Level (or AGY Orchestrator Planner & Executor rows) with smooth mode reveal
-			isOrch := s.isAGYOrchestrator(rt, cfg.Model)
-			orchHost := ui.Column(c.Key("rt-effort-orch-host-" + rt)).FillWidth()
-			orchKey := "effort"
-			orchOrder := 0
-			if isOrch {
-				orchKey = "orch"
-				orchOrder = 1
-			}
-			orchProg, orchDir := s.localRevealAnim(c, orchHost, "rt-effort-orch-anim", orchKey, orchOrder, 200*time.Millisecond, reduceMotion)
-			orchHost.Children(func() {
-				stage := ui.Column(c.Key("rt-effort-orch-stage-" + rt + "-" + orchKey)).FillWidth()
-				if orchProg < 0.999 {
-					stage.Translate(0, (1-orchProg)*8*orchDir).Opacity(0.20 + 0.80*orchProg)
-				}
-				stage.Children(func() {
-					if isOrch {
-						s.settingsOrchestratorRows(c, p, rt, cfg, narrow)
-					} else {
-						effortLevels := s.effortsForModel(rt, cfg.Model)
-						effIndex := effortIndex(effortLevels, cfg.Effort)
-						activeEffort := effortLevels[effIndex]
-						effortDesc := s.effortDescription(activeEffort)
-						if activeEffort == domain.EffortDefault {
-							if def := s.defaultEffortForModel(rt, cfg.Model); def != domain.EffortDefault {
-								effortDesc += " (" + s.effortLabel(def) + ")"
-							}
-						}
-						ui.Column(c).FillWidth().Padding(14, 18).Gap(8).Children(func() {
-							effTop := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center)
-							if narrow {
-								effTop.Column().AlignItems(ui.Stretch)
-							}
-							effTop.Children(func() {
-								ui.Text(c, s.tr("Thinking level")).FontSize(13.5).FontWeight(580).TextColor(p.Text).Grow(1).MinWidth(0)
-
-								choices := make([]glassChoice, len(effortLevels))
-								for i, level := range effortLevels {
-									choice := glassChoice{id: string(level), label: s.effortLabel(level)}
-									if level == domain.EffortUltra {
-										accent := ultraAccentColor(p.Dark)
-										choice.fill, choice.rim, choice.ink = accent.Alpha(0.14), accent.Alpha(0.38), accent
-									}
-									choices[i] = choice
-								}
-								track := glassSegmentedChoices(c, p, "settings-effort-"+rt, &effIndex, choices).Label(s.tr("Thinking level"))
-								if track.Changed() {
-									updated := s.settingsDraft.ConfigFor(rt)
-									updated.Effort = effortLevels[effIndex]
-									s.settingsDraft.Runtimes[rt] = updated
-									s.settingsSaved = false
-								}
-							})
-							ui.Text(c, effortDesc).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
-						})
-					}
-				})
-			})
-		})
-
-		// 4. Runtime & CLI Card
-		s.settingsBoxGroup(c, p, s.tr("Runtime"), func() {
-			// Executable Path
-			ui.Column(c).FillWidth().Padding(14, 18).Gap(8).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				ui.Text(c, s.tr("Executable path")).FontSize(13.5).FontWeight(580).TextColor(p.Text)
-				exeVal := cfg.Executable
-				exePlaceholder := s.tr("Auto-detect from PATH") + " (" + rt + ")"
-				if info.Path != "" {
-					exePlaceholder = s.tr("Auto-detected") + ": " + info.Path
-				}
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-						in := glassFieldInput(c.Key("exe-"+rt), p, &exeVal, field.InputProps{
-							Placeholder: exePlaceholder,
-							Variant:     field.InputOutlined,
-							Size:        ltheme.Small,
-						}).Font(p.CodeFont).FontSize(12).Label(s.tr("Executable path"))
-						if in.Changed() {
-							updated := s.settingsDraft.ConfigFor(rt)
-							updated.Executable = exeVal
-							s.settingsDraft.Runtimes[rt] = updated
-							s.settingsSaved = false
-						}
-					})
-					settingsGlassButton(c, p, "browse-exe-"+rt, s.tr("Browse…"), kubai.FolderOpen(), false, false, false,
-						func() { s.pickExecutable(rt) })
-					if strings.TrimSpace(exeVal) != "" {
-						s.settingsResetIconButton(c, p, "clear-exe-"+rt, s.tr("Reset"), func() {
-							updated := s.settingsDraft.ConfigFor(rt)
-							updated.Executable = ""
-							s.settingsDraft.Runtimes[rt] = updated
-							s.settingsSaved = false
-						})
-					}
-				})
-			})
-
-			// Extra CLI Arguments
-			extraVal := cfg.ExtraArgs
-			extraRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(16).AlignItems(ui.Center).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
-			if narrow {
-				extraRow.Column().AlignItems(ui.Stretch)
-			}
-			extraRow.Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-					ui.Text(c, s.tr("Extra CLI arguments")).FontSize(13.5).FontWeight(580).TextColor(p.Text)
-					if extraErr != nil {
-						ui.Text(c, extraErr.Error()).FontSize(12).TextColor(p.Danger)
-					} else {
-						ui.Text(c, s.tr("Parsed safely into argv tokens without a shell.")).FontSize(12).TextColor(p.TextMuted)
-					}
-				})
-				inWrap := ui.Column(c).Shrink(0)
-				if narrow {
-					inWrap.FillWidth()
-				} else {
-					inWrap.Width(260)
-				}
-				inWrap.Children(func() {
-					in := glassFieldInput(c.Key("extra-"+rt), p, &extraVal, field.InputProps{
-						Placeholder: runtimeExtraArgsPlaceholder(rt),
-						Variant:     field.InputOutlined,
-						Size:        ltheme.Small,
-						Invalid:     extraErr != nil,
-					}).Font(p.CodeFont).FontSize(12).Label(s.tr("Extra CLI arguments"))
-					if in.Changed() {
-						updated := s.settingsDraft.ConfigFor(rt)
-						updated.ExtraArgs = extraVal
-						s.settingsDraft.Runtimes[rt] = updated
-						s.settingsSaved = false
-					}
-				})
-			})
-
-			// Custom Environment Variables (smooth rotating chevron + height/opacity/Y-glide disclosure)
-			envOpen := s.settingsEnvOpen || strings.TrimSpace(envText) != "" || envErr != nil
-			envRoot := ui.Column(c.Key("rt-env-root-"+rt)).FillWidth().Padding(10, 18, 12, 18).Gap(0)
-			envProg := s.animatedDisclosureProgress(envRoot, "rt-env-fold-"+rt, envOpen, reduceMotion)
-			envRoot.Children(func() {
-				hdr := ui.ButtonBase(c.Key("toggle-env-" + rt)).Label(s.tr("Custom environment variables")).
-					Expanded(envOpen).FillWidth().Height(30).Gap(7).Justify(ui.Start).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer)
-				hdr.Children(func() {
-					ui.Icon(c, kubai.ChevronRight()).FontSize(14).TextColor(p.IconMuted).Shrink(0).Rotate(90 * envProg)
-					ui.Text(c, s.tr("Custom environment variables")).FontSize(13.5).FontWeight(580).TextColor(p.Text).Grow(1)
-					if len(parsedEnv) > 0 {
-						ui.Text(c, fmt.Sprintf("%d", len(parsedEnv))).Font(p.CodeFont).FontFeatures("tnum").
-							FontSize(12).TextColor(p.Accent).SingleLine()
-					} else {
-						ui.Text(c, s.tr("Optional")).FontSize(12).TextColor(p.TextSubtle).SingleLine()
-					}
-				}).OnClick(func() { s.settingsEnvOpen = !envOpen })
-
-				s.animatedDisclosureBody(c, envRoot, "rt-env-body-"+rt, envOpen, envProg, func() {
-					ui.Column(c).FillWidth().Padding(10, 0, 0, 21).Gap(6).Children(func() {
-						envBuf := s.settingsEnvText[rt]
-						ta := glassFieldTextArea(c.Key("env-"+rt), p, &envBuf, field.TextAreaProps{
-							Placeholder: runtimeEnvPlaceholder(rt),
-							Variant:     field.InputOutlined,
-							MinRows:     2,
-							MaxRows:     4,
-							Invalid:     envErr != nil,
-						}).Font(p.CodeFont).FontSize(12).Label(s.tr("Custom environment variables"))
-						if ta.Changed() {
-							s.settingsEnvText[rt] = envBuf
-							s.settingsSaved = false
-						}
-						if envErr != nil {
-							ui.Text(c, envErr.Error()).FontSize(12).TextColor(p.Danger)
-						} else {
-							ui.Text(c, s.tr("One KEY=VALUE per line (lines starting with # are ignored).")).FontSize(12).TextColor(p.TextSubtle)
-						}
-					})
-				})
-			})
-		})
-	})
-}
-
-func (s *desktop) settingsProviderAccountQuotaCard(c *ui.Context, p palette, rt string, info agent.Info, narrow bool) {
-	acc := info.Account
-	quota := info.Quota
-	hasBuckets := quota != nil && len(quota.Buckets) > 0
-	hasQuotaNote := quota != nil && quota.Note != ""
-	probingRT := s.isProbingRuntime(rt)
-	reduceMotion := s.reduceMotion(c)
-	if acc == nil && hasBuckets {
-		// Defensive fallback: if live quota buckets are available while account/read timed out,
-		// still render an account header row instead of showing orphan quota bars.
-		acc = &agent.AccountInfo{LoggedIn: true}
-	}
-	if acc == nil && app.RuntimeSupportsNativeOAuth(rt) {
-		acc = &agent.AccountInfo{LoggedIn: false}
-	}
-	officialLoggedIn := s.isLoginAccountConnected(rt)
-	hasAuthBanner := s.authJobs != nil && s.authJobs[rt].State != "" && s.authJobs[rt].State != app.AuthIdle
-	hasResetCredits := quota != nil && quota.ResetCredits > 0
-	showCodexReset := rt == "codex" && (hasResetCredits || s.codexQuotaReset.request.MatchesAccount(acc))
-	showTokenNote := acc != nil && acc.LoggedIn && !hasBuckets && !officialLoggedIn && (acc.Endpoint != "" || acc.AuthMethod == "auth_token" || acc.AuthMethod == "api_key" || acc.AuthMethod == "openai_api_key" || acc.AuthMethod == "anthropic_api_key" || acc.AuthMethod == "gemini-api-key")
-	manualQuotaCap := domain.RuntimeSupportsManualQuotaRefresh(rt)
-	showManualQuota := manualQuotaCap && officialLoggedIn
-
-	s.settingsBoxGroup(c, p, s.tr("Account & quota"), func() {
-		cardHost := ui.Column(c.Key("rt-acc-quota-host-" + rt)).FillWidth()
-		enterAt, revProg := s.trackQuotaReveal(c, cardHost, "rt-quota-rev-"+rt, hasBuckets, probingRT, reduceMotion, s.settingsQuotaEntered)
-		cardHost.Children(func() {
-			// Top row: Logged-in account identity + credits/resets chips
-			if acc != nil {
-				accRow := ui.Row(c).FillWidth().Padding(14, 18).Gap(12).AlignItems(ui.Center)
-				if hasBuckets || hasQuotaNote || showTokenNote || showManualQuota || probingRT || hasAuthBanner {
-					accRow.BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle)
-				}
-				if narrow {
-					accRow.Column().AlignItems(ui.Stretch)
-				}
-				accRow.Children(func() {
-					ui.Row(c).Grow(1).MinWidth(0).Gap(11).AlignItems(ui.Center).Children(func() {
-						tileBg, tileBd, tileFg, ic := p.SuccessSurface, p.Success.Alpha(0.24), p.Success, kubai.UserCheck()
-						if !acc.LoggedIn {
-							tileBg, tileBd, tileFg, ic = p.WarningSurface, p.Warning.Alpha(0.24), p.Warning, kubai.UserX()
-						}
-						ui.Box(c).Size(32, 32).Radius(8).Center().Shrink(0).
-							Background(tileBg).Border(1, tileBd).Children(func() {
-							ui.Icon(c, ic).FontSize(15).TextColor(tileFg)
-						})
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
-								primary := s.formatAccountPrimaryLabel(rt, acc)
-								ui.Text(c, primary).FontSize(13.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…")
-								planBadge := ""
-								if domain.RuntimeSupportsSubscriptionQuota(rt) {
-									planBadge = strings.TrimSpace(acc.Plan)
-								}
-								if planBadge != "" {
-									ui.Row(c).Height(19).Padding(0, 7).Radius(999).AlignItems(ui.Center).Shrink(0).
-										Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-										ui.Text(c, planBadge).FontSize(11).FontWeight(620).TextColor(p.Accent).SingleLine()
-									})
-								}
-								if acc.Workspace != "" && !strings.EqualFold(acc.Workspace, primary) {
-									ui.Row(c).Height(19).Padding(0, 7).Radius(6).AlignItems(ui.Center).Shrink(0).
-										Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-										ui.Text(c, acc.Workspace).FontSize(11).TextColor(p.TextMuted).SingleLine()
-									})
-								}
-							})
-							var subParts []string
-							if !acc.LoggedIn {
-								subParts = append(subParts, s.nativeOAuthSignInHint(rt))
-							} else {
-								if acc.Email != "" || acc.Workspace != "" {
-									if m := s.authMethodDisplay(rt, acc.AuthMethod); m != "" {
-										subParts = append(subParts, m)
-									}
-								}
-								if acc.Endpoint != "" {
-									subParts = append(subParts, acc.Endpoint)
-								}
-								if len(subParts) == 0 {
-									subParts = append(subParts, s.tr("Signed in via local CLI credentials."))
-								}
-							}
-							ui.Text(c, strings.Join(subParts, " · ")).FontSize(12).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-						})
-					})
-
-					if app.RuntimeSupportsNativeOAuth(rt) {
-						s.renderNativeOAuthActionButtons(c, p, "rt-oauth-"+rt, rt, officialLoggedIn, info.Available)
-					}
-
-					if domain.IsCustomProviderEligibleRuntime(rt) {
-						settingsGlassButton(c, p, "rt-open-mp-"+rt, s.tr("Model Providers"), kubai.Layers(), true, false, false, func() {
-							s.openSettings(10, "")
-						})
-					}
-
-					if (quota != nil && (quota.Unlimited || quota.Credits != "")) || hasResetCredits || showCodexReset || (showManualQuota && hasBuckets) {
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-							if quota != nil && quota.Unlimited {
-								ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-									Background(p.SuccessSurface).Children(func() {
-									ui.Icon(c, kubai.Sparkles()).FontSize(12).TextColor(p.Success).Shrink(0)
-									ui.Text(c, s.tr("Unlimited")).FontSize(11.5).FontWeight(580).TextColor(p.Success).SingleLine()
-								})
-							} else if quota != nil && quota.Credits != "" {
-								ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-									Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-									ui.Icon(c, kubai.Coins()).FontSize(12).TextColor(p.Accent).Shrink(0)
-									ui.Text(c, s.tr("Credits")).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-									ui.Text(c, quota.Credits).Font(p.CodeFont).FontFeatures("tnum").FontSize(12).FontWeight(640).TextColor(p.Text).SingleLine()
-								})
-							}
-							if showCodexReset {
-								s.codexQuotaResetButton(c, p, acc, quota)
-							} else if hasResetCredits {
-								ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-									Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-									ui.Icon(c, kubai.RotateCcw()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-									ui.Text(c, fmt.Sprintf("%s ×%d", s.tr("Quota resets"), quota.ResetCredits)).
-										Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-								})
-							}
-							if showManualQuota && hasBuckets {
-								refLbl := s.tr("Refresh quota")
-								if probingRT {
-									refLbl = s.queryingShortLabel()
-								}
-								settingsGlassButton(c, p, "settings-refresh-quota-"+rt, refLbl, kubai.RefreshCw(), true, probingRT, false, func() {
-									s.probeManualQuota(rt)
-								})
-							}
-						})
-					}
-				})
-			}
-
-			// Live native OAuth login/logout progress & browser link strip
-			s.renderNativeOAuthJobBanner(c, p, "rt-oauth-banner-"+rt, rt)
-
-			// Smooth querying shimmer strip while probing this runtime's quota
-			s.quotaQueryShimmerBarOn(c, cardHost, p, "rt-quota-shimmer-"+rt, probingRT, reduceMotion, 0, 0)
-
-			s.animatedDisclosureOn(c, cardHost, "rt-quota-note-"+rt, hasQuotaNote, reduceMotion, func() {
-				if quota == nil {
-					return
-				}
-				note := s.tr(quota.Note)
-				if hasBuckets {
-					note += " · " + s.tr("Last fetched quota")
-				}
-				ui.Row(c).FillWidth().Padding(10, 18).Children(func() {
-					ui.Text(c, note).FontSize(12).TextColor(p.Warning)
-				})
-			})
-
-			// Quota Buckets grouped cleanly by model family / bucket group (smooth reveal on arrival)
-			s.animatedDisclosureOn(c, cardHost, "rt-quota-buckets-"+rt, hasBuckets, reduceMotion, func() {
-				if quota == nil || len(quota.Buckets) == 0 {
-					return
-				}
-				type bucketGroup struct {
-					name    string
-					buckets []agent.QuotaBucket
-				}
-				var groups []bucketGroup
-				groupIdx := map[string]int{}
-				for _, b := range quota.Buckets {
-					gName := strings.TrimSpace(b.Group)
-					idx, ok := groupIdx[gName]
-					if !ok {
-						idx = len(groups)
-						groupIdx[gName] = idx
-						groups = append(groups, bucketGroup{name: gName})
-					}
-					groups[idx].buckets = append(groups[idx].buckets, b)
-				}
-				showGroupHeaders := len(groups) > 1
-
-				bucketsCol := ui.Column(c.Key("rt-quota-buckets-inner-"+rt)).FillWidth().Padding(14, 18, 16, 18).Gap(14)
-				if revProg < 0.999 {
-					bucketsCol.Opacity(0.18+0.82*revProg).Translate(0, (1-revProg)*8)
-				}
-				bucketsCol.Children(func() {
-					tileSeq := 0
-					for gi, grp := range groups {
-						ui.Column(c.Key(fmt.Sprintf("quota-grp-%s-%d", rt, gi))).FillWidth().Gap(8).Children(func() {
-							if showGroupHeaders && grp.name != "" {
-								ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-									ui.Icon(c, kubai.Layers()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-									ui.Text(c, s.tr(grp.name)).FontSize(12).FontWeight(600).TextColor(p.TextMuted).SingleLine()
-								})
-							}
-							// Render buckets in rows of 2 on desktop, stacked on narrow viewports
-							perRow := 2
-							if narrow || len(grp.buckets) == 1 {
-								perRow = 1
-							}
-							for start := 0; start < len(grp.buckets); start += perRow {
-								end := min(start+perRow, len(grp.buckets))
-								ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
-									for bi := start; bi < end; bi++ {
-										s.quotaBucketTile(c, p, fmt.Sprintf("qb-%s-%d-%d", rt, gi, bi), grp.buckets[bi], tileSeq, enterAt)
-										tileSeq++
-									}
-								})
-							}
-						})
-					}
-				})
-			})
-
-			if showTokenNote {
-				ui.Row(c).FillWidth().Padding(11, 18).Gap(7).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, kubai.Info()).FontSize(12.5).TextColor(p.TextSubtle).Shrink(0)
-					ui.Text(c, s.tr("No fixed quota window reported for custom endpoint / token auth.")).
-						FontSize(12).TextColor(p.TextSubtle).Grow(1).MinWidth(0)
-				})
-			} else if showManualQuota {
-				s.animatedDisclosureOn(c, cardHost, "rt-manual-empty-"+rt, !hasBuckets, reduceMotion, func() {
-					row := ui.Row(c).FillWidth().Padding(12, 18).Gap(10).AlignItems(ui.Center)
-					if narrow {
-						row.Column().AlignItems(ui.Stretch)
-					}
-					row.Children(func() {
-						ui.Row(c).Grow(1).MinWidth(0).Gap(8).AlignItems(ui.Center).Children(func() {
-							icCol := p.TextSubtle
-							if probingRT {
-								icCol = p.Accent
-							}
-							s.quotaSpinnerIcon(c, cardHost, "rt-manual-prompt-spin-"+rt, 13, icCol, probingRT, kubai.Gauge(), reduceMotion)
-							promptTxt := s.tr("Quota syncs on startup and randomly as tasks progress.")
-							txtCol := p.TextMuted
-							if probingRT {
-								promptTxt = s.queryingQuotaLabel()
-								txtCol = p.Accent
-							}
-							ui.Text(c, promptTxt).FontSize(12).TextColor(txtCol).Grow(1).MinWidth(0)
-						})
-						chkLbl := s.tr("Check quota")
-						if probingRT {
-							chkLbl = s.queryingShortLabel()
-						}
-						settingsGlassButton(c, p, "settings-check-quota-"+rt, chkLbl, kubai.RefreshCw(), true, probingRT, false, func() {
-							s.probeManualQuota(rt)
-						})
-					})
-				})
-			} else {
-				// Smooth querying status row while fetching initial quota for auto-polled providers
-				s.animatedDisclosureOn(c, cardHost, "rt-other-probing-"+rt, !hasBuckets && probingRT, reduceMotion, func() {
-					ui.Row(c).FillWidth().Padding(12, 18).Gap(8).AlignItems(ui.Center).Children(func() {
-						s.quotaSpinnerIcon(c, cardHost, "rt-other-probe-spin-"+rt, 13, p.Accent, true, kubai.Gauge(), reduceMotion)
-						ui.Text(c, s.queryingQuotaLabel()).FontSize(12).TextColor(p.Accent).Grow(1).MinWidth(0)
-					})
-				})
-			}
-		})
-	})
-}
-
-func (s *desktop) quotaBucketTile(c *ui.Context, p palette, key string, b agent.QuotaBucket, seq int, enterAt time.Time) {
-	used := b.UsedPercent
-	if used < 0 {
-		used = 0
-	}
-	if used > 100 {
-		used = 100
-	}
-	rem := 100.0 - used
-	remInt := int(math.Round(rem))
-	usedInt := int(math.Round(used))
-
-	barCol := p.Success
-	if rem < 10 {
-		barCol = p.Danger
-	} else if rem < 30 {
-		barCol = p.Warning
-	}
-	reduceMotion := s.reduceMotion(c) || s.themeWave.active
-	if reduceMotion {
-		enterAt = time.Time{}
-	}
-	stagger := time.Duration(seq) * 55 * time.Millisecond
-
-	ui.Column(c.Key(key)).Grow(1).MinWidth(0).Padding(11, 13).Gap(8).Radius(radiusCard).
-		Background(settingsGlassTint(p, 0.42, 0.34)).Border(1, p.BorderSubtle).Transition(p.Transition).Children(func() {
-		// Top row: window title + remaining percentage
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c, s.quotaWindowLabel(b)).FontSize(12.5).FontWeight(580).TextColor(p.Text).SingleLine().Grow(1).MinWidth(0)
-			remText := fmt.Sprintf("%s %d%%", s.tr("Remaining"), remInt)
-			if remInt <= 0 {
-				remText = s.tr("Credits depleted")
-			}
-			ui.Text(c, remText).Font(p.CodeFont).FontFeatures("tnum").FontSize(12).FontWeight(640).TextColor(barCol).SingleLine().Shrink(0)
-		})
-
-		// Fluid animated remaining-capacity progress bar (smooth sweep on tab/agent switch + live value updates, 0 FPS at rest)
-		animatedFluidFuelBar(c, key+"-bar", 6, float32(rem), enterAt, stagger, barCol, p.TextSubtle.Alpha(0.16), reduceMotion)
-
-		// Bottom metadata: used % + reset time
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			usedLbl := fmt.Sprintf("%d%% used", usedInt)
-			if s.isZH() {
-				usedLbl = fmt.Sprintf("已使用 %d%%", usedInt)
-			}
-			ui.Text(c, usedLbl).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextSubtle).SingleLine()
-			ui.Spacer(c)
-			if resetStr := s.formatQuotaReset(b.ResetsAt); resetStr != "" {
-				ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-					ui.Icon(c, kubai.Clock()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
-					ui.Text(c, resetStr).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).TextColor(p.TextMuted).SingleLine()
-				})
-			}
-		})
-	})
-}
-
-func (s *desktop) installMethodLabel(method string) string {
-	switch strings.ToLower(strings.TrimSpace(method)) {
-	case "official":
-		return s.tr("Official installer")
-	case "winget":
-		return "WinGet"
-	case "brew":
-		return "Homebrew"
-	case "npm":
-		return "npm"
-	default:
-		return method
-	}
-}
-
-func (s *desktop) installActionButtons(c *ui.Context, p palette, rt string, opts []app.InstallOption, installed bool, latestVer string) {
-	label := s.tr("Install now")
-	icon := kubai.Download()
-	variant := action.Primary
-	if installed {
-		label = s.tr("Update")
-		if latestVer != "" {
-			label = s.tr("Update to") + " v" + latestVer
-		}
-		icon = kubai.ArrowUpCircle()
-		variant = action.Primary
-	}
-	ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-		lobeBtn(c, p, "install-btn-"+rt, label, btnOpts{
-			Variant:  variant,
-			Size:     ltheme.Small,
-			Icon:     icon,
-			Disabled: !s.connected,
-		}).OnClick(func() { s.startInstallAction(rt, "", installed) })
-
-		if len(opts) > 1 {
-			menuItems := make([]overlay.MenuItem, 0, len(opts))
-			for _, o := range opts {
-				lbl := s.installMethodLabel(o.ID)
-				if o.Recommended {
-					lbl += " (" + s.tr("Recommended") + ")"
-				}
-				if !o.Available {
-					lbl += " · " + s.tr("Unavailable")
-				}
-				menuItems = append(menuItems, overlay.MenuItem{
-					Key:      o.ID,
-					Label:    lbl,
-					Icon:     kubai.Download(),
-					Disabled: !o.Available,
-				})
-			}
-			chosen := liquidDropdownMenu(c, "install-method-menu-"+rt, &s.installMethodMenu, func() []overlay.MenuItem { return menuItems }, p, s.themeWave.active, func(trigger ui.Element) {
-				trigger.Size(28, 28).Radius(radiusControl).Center().Shrink(0).Disabled(!s.connected).
-					Background(p.Surface).Border(1, p.BorderSubtle).Cursor(ui.CursorPointer)
-				if trigger.Hovered() || s.installMethodMenu {
-					trigger.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
-				}
-				trigger.Children(func() {
-					ui.Icon(c, kubai.ChevronDown()).FontSize(13).TextColor(p.TextMuted)
-				})
-			})
-			if chosen != "" {
-				s.startInstallAction(rt, chosen, installed)
-			}
-		}
-	})
-}
-
-func (s *desktop) installJobPanel(c *ui.Context, p palette, rt string, job app.InstallJob) {
-	isUpdate := job.Action == "update"
-	bg, border, iconColor := p.AccentSurface.Alpha(0.6), p.Accent.Alpha(0.28), p.Accent
-	verbRunning := s.tr("Installing")
-	verbOK := s.tr("installed successfully")
-	verbFail := s.tr("installation failed")
-	verbCancel := s.tr("installation cancelled")
-	if isUpdate {
-		verbRunning = s.tr("Updating")
-		verbOK = s.tr("updated successfully")
-		verbFail = s.tr("update failed")
-		verbCancel = s.tr("update cancelled")
-	}
-	headline := fmt.Sprintf("%s %s…", verbRunning, runtimeName(rt))
-	if job.Method != "" {
-		headline = fmt.Sprintf("%s %s (%s)…", verbRunning, runtimeName(rt), s.installMethodLabel(job.Method))
-	}
-	switch job.State {
-	case app.InstallSucceeded:
-		bg, border, iconColor = p.SuccessSurface, p.Success.Alpha(0.32), p.Success
-		headline = fmt.Sprintf("%s %s", runtimeName(rt), verbOK)
-		if job.Version != "" {
-			headline += " · " + job.Version
-		}
-	case app.InstallFailed:
-		bg, border, iconColor = p.DangerSurface.Alpha(0.65), p.Danger.Alpha(0.32), p.Danger
-		headline = fmt.Sprintf("%s %s", runtimeName(rt), verbFail)
-	case app.InstallCancelled:
-		bg, border, iconColor = p.WarningSurface, p.Warning.Alpha(0.32), p.Warning
-		headline = fmt.Sprintf("%s %s", runtimeName(rt), verbCancel)
-	}
-
-	ui.Column(c.Key("install-panel-"+rt)).FillWidth().Padding(10, 12).Gap(8).Radius(radiusCard).
-		Background(bg).Border(1, border).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			switch job.State {
-			case app.InstallRunning:
-				feedback.Spin(c, feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Small}, nil)
-			case app.InstallSucceeded:
-				ui.Icon(c, kubai.CircleCheck()).FontSize(15).TextColor(iconColor).Shrink(0)
-			case app.InstallFailed:
-				ui.Icon(c, kubai.TriangleAlert()).FontSize(15).TextColor(iconColor).Shrink(0)
-			default:
-				ui.Icon(c, kubai.Info()).FontSize(15).TextColor(iconColor).Shrink(0)
-			}
-			ui.Text(c, headline).FontSize(12.5).FontWeight(560).TextColor(p.Text).Grow(1).MinWidth(0)
-
-			if job.State == app.InstallFailed || job.State == app.InstallCancelled {
-				lobeBtn(c, p, "retry-install-"+rt, s.tr("Retry"), btnOpts{
-					Variant: action.Default,
-					Size:    ltheme.Small,
-					Icon:    kubai.RefreshCw(),
-				}).OnClick(func() { s.startInstallAction(rt, job.Method, isUpdate) })
-			}
-			if job.State != app.InstallRunning {
-				dismiss := ui.ButtonBase(c.Key("dismiss-install-"+rt)).Label(s.tr("Dismiss")).
-					Size(22, 22).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
-				if dismiss.Hovered() {
-					dismiss.Background(p.SurfaceHover)
-				}
-				dismiss.Children(func() { ui.Icon(c, kubai.X()).FontSize(12).TextColor(p.TextMuted) }).
-					OnClick(func() { s.dismissInstallJob(rt) })
-			}
-		})
-
-		if job.State == app.InstallFailed && job.Message != "" {
-			ui.Text(c, job.Message).FontSize(11.5).TextColor(p.TextMuted).Selectable()
-		}
-		if job.State == app.InstallSucceeded && job.BinaryPath != "" {
-			ui.Text(c, job.BinaryPath).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Selectable()
-		}
-		if strings.TrimSpace(job.Output) != "" && (job.State == app.InstallRunning || job.State == app.InstallFailed) {
-			ui.Scroll(c.Key("install-log-" + rt)).MaxHeight(120).FillWidth().Radius(6).
-				Background(p.CodeBg).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-				ui.Column(c).FillWidth().Padding(8, scrollbarGutter, 8, 10).Children(func() {
-					ui.Text(c, strings.TrimSpace(job.Output)).Font(p.CodeFont).FontSize(11).LineHeight(1.45).
-						TextColor(p.TextMuted).Selectable()
-				})
-			})
-		}
-	})
-}
-
-func (s *desktop) settingsRuntimesFooter(c *ui.Context, p palette, padX, maxW float32) {
-	rt := s.settingsRuntime
-	if rt == "" {
-		rt = "codex"
-	}
-	cfg := s.settingsDraft.ConfigFor(rt)
-	_, envErr := agent.ParseEnvLines(s.settingsEnvText[rt])
-	_, extraErr := agent.SplitArgs(cfg.ExtraArgs)
-	dirty := s.settingsDirty()
-	hasErr := envErr != nil || extraErr != nil
-
-	if s.settingsErr != "" {
-		s.pushErrorToast(s.settingsErr)
-		s.settingsErr = ""
-	}
-	ui.Row(c.Key("settings-rt-footer")).FillWidth().Shrink(0).Justify(ui.Center).
-		Padding(12, padX).Material(translucentGlassMaterial(p, settingsRailBase(p), 0.56, 0.50)).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-		ui.Row(c).FillWidth().MaxWidth(maxW).MinWidth(0).Gap(10).AlignItems(ui.Center).Children(func() {
-			switch {
-			case dirty:
-				ui.Box(c).Size(7, 7).Radius(4).Background(p.Warning).Shrink(0)
-				ui.Text(c, s.tr("Unsaved changes")).FontSize(12).FontWeight(540).TextColor(p.Warning).Grow(1)
-			default:
-				ui.Text(c, s.tr("Changes apply immediately to new turns after saving.")).FontSize(12).TextColor(p.TextSubtle).Grow(1)
-			}
-
-			if p.Nebula {
-				nebulaSecondaryButton(c, p, "reset-rt-"+rt, s.tr("Reset"), kubai.RotateCcw(), 28, false, func() {
-					s.resetRuntimeDraft(rt)
-				})
-				nebulaGradientButton(c, p, "save-runtime-settings", s.tr("Save & apply"), kubai.Save(), 28,
-					hasErr || s.settingsSaving || (!dirty && !s.settingsSaved && s.settingsLoaded), s.saveRuntimeSettings)
-			} else {
-				lobeBtn(c, p, "reset-rt-"+rt, s.tr("Reset"), btnOpts{
-					Variant: action.Default,
-					Size:    ltheme.Small,
-					Icon:    kubai.RotateCcw(),
-				}).OnClick(func() { s.resetRuntimeDraft(rt) })
-
-				lobeBtn(c, p, "save-runtime-settings", s.tr("Save & apply"), btnOpts{
-					Variant:  action.Primary,
-					Size:     ltheme.Small,
-					Icon:     kubai.Save(),
-					Loading:  s.settingsSaving,
-					Disabled: hasErr || (!dirty && !s.settingsSaved && s.settingsLoaded),
-				}).OnClick(s.saveRuntimeSettings)
-			}
-		})
-	})
 }
 
 type modeOptionSpec struct {
@@ -1467,24 +1689,24 @@ func (s *desktop) permissionModeLabel(mode domain.PermissionMode) string {
 	return s.permissionModeFullLabel(mode)
 }
 
-func (s *desktop) permissionModeBadge(c *ui.Context, p palette, mode domain.PermissionMode) {
-	m := domain.NormalizePermissionMode(mode)
-	label := s.permissionModeFullLabel(m)
-	icon := permissionModeIcon(m)
-	switch m {
-	case domain.ModeAuto, domain.ModeAutoAcceptEdits:
-		ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
-			Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.32)).Children(func() {
-			ui.Icon(c, icon).FontSize(11).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, label).FontSize(10.5).FontWeight(600).TextColor(p.Accent).SingleLine()
-		})
-	default:
-		ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
-			Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-			ui.Icon(c, icon).FontSize(11).TextColor(p.IconMuted).Shrink(0)
-			ui.Text(c, label).FontSize(10.5).FontWeight(550).TextColor(p.TextMuted).SingleLine()
-		})
-	}
+func (s *desktop) permissionModeBadge(_ palette, mode domain.PermissionMode) {
+	mode = domain.NormalizePermissionMode(mode)
+	ui.Row().Style(
+		style.Height(20), style.Padding(0, 7), style.Gap(4), style.Radius(999),
+		style.Align(style.Center), style.NoShrink(true), style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			if mode == domain.ModeAuto || mode == domain.ModeAutoAcceptEdits {
+				return style.Of(style.Background(p.AccentSurface), style.BorderColor(p.Accent.Alpha(0.32)), style.TextColor(p.Accent))
+			}
+			return style.Of(style.Background(p.Surface), style.BorderColor(p.BorderSubtle), style.TextColor(p.TextMuted))
+		}),
+	).Children(func() {
+		ui.Icon(permissionModeIcon(mode)).Style(style.FontSize(11), style.NoShrink(true))
+		ui.Text(func() string {
+			_ = s.rxInit().language.Get()
+			return s.permissionModeFullLabel(mode)
+		}).Style(style.FontSize(10.5), style.FontWeight(550), style.SingleLine(true))
+	})
 }
 
 func runtimeExtraArgsPlaceholder(rt string) string {

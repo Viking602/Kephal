@@ -2,10 +2,12 @@ package ui
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"kephal/internal/domain"
 )
@@ -71,6 +73,401 @@ type timelineCache struct {
 	expanded                      map[string]bool
 	disclosures                   map[string]*disclosureAnim
 	listRows                      []timelineListRow
+	wake                          timelineWake
+	resumeFrame                   time.Time
+	viewport                      timelineViewport
+	hookInspector                 turnHookInspector
+}
+
+type timelineViewport struct {
+	size      ui.Size
+	suspended bool
+	anchor    string
+	offset    float32
+}
+
+// timelineWake requests the next structural update only while a disclosure,
+// settle, or live-trace grace period is pending.
+type timelineWake struct {
+	frame, structure bool
+	delay            time.Duration
+}
+
+func (w *timelineWake) after(delay time.Duration) {
+	if delay > 0 && (w.delay == 0 || delay < w.delay) {
+		w.delay = delay
+	}
+}
+
+type chatTimelineItem struct {
+	key  string
+	data *ui.Signal[timelineListRow]
+}
+
+// The timeline model patches active reasoning and tool entries in place.
+// A mounted row needs its own snapshot to detect those changes.
+func snapshotTimelineRow(row timelineRow) timelineRow {
+	row.tools = slices.Clone(row.tools)
+	row.folded = snapshotTimelineRows(row.folded)
+	return row
+}
+
+func snapshotTimelineRows(rows []timelineRow) []timelineRow {
+	cloned := slices.Clone(rows)
+	for i := range cloned {
+		cloned[i] = snapshotTimelineRow(cloned[i])
+	}
+	return cloned
+}
+
+func (s *desktop) timeline(thread func() domain.Thread, v *sessionView, queued func() []domain.Run, bottomInset func() float32) {
+	c := ui.Current()
+	rx, vrx := s.rxInit(), v.rxInit()
+	id := ui.Untrack(thread).ID
+	items := ui.NewSignalFunc([]chatTimelineItem(nil), slices.Equal)
+	byKey := make(map[string]chatTimelineItem)
+	mounted := make(map[string]ui.Element)
+	suspended := func() bool {
+		win := c.Size().Get()
+		return rx.windowHidden.Get() || win.Height <= 1 || win.Width <= 1
+	}
+	topPad := func() float32 {
+		_ = rx.runsRev.Get()
+		_, running := s.active(id)
+		if thread().TaskID == "" && s.hasVisiblePlanPulldown(v, running) {
+			return 30
+		}
+		return 16
+	}
+	list := ui.List(items, func(item chatTimelineItem) string { return item.key }, func(item chatTimelineItem, slot ui.ListRow) {
+		mounted[item.key] = slot.Element()
+		ui.OnCleanup(func() { delete(mounted, item.key) })
+		chatLane(func() { s.chatTimelineRow(thread, v, item, slot.Index, queued) })
+	}).FollowEnd().Style(
+		style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Height(style.Fill),
+		style.PaddingX(22), style.PaddingTop(topPad), style.PaddingBottom(bottomInset),
+		style.Dynamic(func() style.Attr {
+			if suspended() {
+				// A minimized window can report a tiny surface. Keep the list's
+				// measured row heights and anchor until its viewport is usable.
+				size := v.timelineCache.viewport.size
+				return style.Of(style.MinWidth(size.Width), style.MinHeight(size.Height))
+			}
+			return style.Attr{}
+		}),
+	)
+	v.trackTimelineScroll(list.Key("timeline").Label(s.trSig("Conversation")))
+	listSize := list.Size()
+	clearResume := func(now time.Time) {
+		// Virtual rows first mounted by this layout must also see the snap.
+		v.timelineCache.resumeFrame = now
+		v.snapStreamOnEnter = false
+		s.bgResumeSnap = false
+		if v.listPinnedEnd {
+			list.ScrollToEnd()
+		}
+	}
+	resume := ui.OnFrame(func(frame ui.Frame) bool {
+		clearResume(frame.Now)
+		return false
+	})
+	resume.Stop()
+	type resumeState struct{ suspended, focused, laidOut bool }
+	ui.Watch(func() resumeState {
+		return resumeState{suspended(), rx.windowFocused.Get(), listSize.Get().Height > 1}
+	}, func(state, prev resumeState) {
+		if state.suspended {
+			resume.Stop()
+			return
+		}
+		if !state.laidOut || (!v.snapStreamOnEnter && !s.bgResumeSnap) {
+			return
+		}
+		if !prev.laidOut {
+			clearResume(c.Now())
+		} else {
+			resume.Start()
+		}
+	})
+	snapScroll := func() bool {
+		_ = rx.stageAnimActive.Get()
+		return s.reduceMotion() || suspended() || s.bottomDrawerInFlight
+	}
+	ui.Watch(snapScroll, func(snap, _ bool) {
+		if snap {
+			list.FollowAnimation(ui.Animation{Duration: time.Nanosecond})
+		} else {
+			list.FollowAnimation(ui.Animation{Spring: ui.SpringOptions{Duration: 220 * time.Millisecond}})
+		}
+	})
+	type viewportState struct {
+		y, maxY   float32
+		size      ui.Size
+		suspended bool
+	}
+	ui.Watch(func() viewportState {
+		return viewportState{
+			y: v.timelineScroll.Y(), maxY: v.timelineScroll.MaxY(), size: listSize.Get(), suspended: suspended(),
+		}
+	}, func(state, _ viewportState) {
+		viewport := &v.timelineCache.viewport
+		if state.suspended {
+			if !viewport.suspended && !v.listPinnedEnd {
+				list.HoldPlace()
+			}
+			viewport.suspended = true
+			return
+		}
+		if viewport.suspended {
+			viewport.suspended = false
+			if v.listPinnedEnd {
+				list.ScrollToEnd()
+			} else {
+				list.HoldPlace()
+				rows := items.Peek()
+				if index := slices.IndexFunc(rows, func(item chatTimelineItem) bool { return item.key == viewport.anchor }); index >= 0 {
+					// Restore a viewport starting at the saved offset in its
+					// first row. Pixel totals before that row may be estimates.
+					height := max(0, viewport.size.Height-topPad()-bottomInset())
+					list.Reveal(index, viewport.offset, height)
+				}
+			}
+			return
+		}
+		if state.size.Height <= 1 || state.size.Width <= 1 {
+			return
+		}
+		if v.listLastH > 1 && v.listPinnedEnd && absF32(state.size.Height-v.listLastH) > 1 {
+			list.ScrollToEnd()
+		}
+		v.listLastH = state.size.Height
+		viewport.size = state.size
+		if !s.bottomDrawerInFlight {
+			v.listPinnedEnd = state.maxY-state.y <= 0.5
+			rows := items.Peek()
+			if first, _ := list.Visible(); first >= 0 && first < len(rows) {
+				key := rows[first].key
+				if row, ok := mounted[key]; ok {
+					viewport.anchor = key
+					viewport.offset = max(0, list.LayoutBounds().Y+topPad()-row.LayoutBounds().Y)
+				}
+			}
+		}
+	})
+	ui.Watch(func() style.Edges {
+		top := topPad()
+		bottom := max(float32(8), bottomInset()-16)
+		if h := listSize.Get().Height; h > 0 {
+			bottom = min(bottom, max(float32(8), h-top-64))
+		}
+		return style.Pad(top, 2, bottom, 0)
+	}, func(insets, _ style.Edges) { list.ScrollbarInsets(insets) })
+
+	updateItems := func(rows []timelineListRow, older, hasQueue bool) {
+		next := make([]chatTimelineItem, 0, len(rows)+2)
+		seen := make(map[string]struct{}, len(rows)+2)
+		appendRow := func(row timelineListRow) {
+			item, exists := byKey[row.key]
+			if row.model != nil && row.model.kind == timelineRowChanges {
+				row.changeReveal = v.turnChangesReveal[row.model.key]
+			}
+			if !exists || !reflect.DeepEqual(item.data.Peek(), row) {
+				if row.model != nil {
+					snapshot := snapshotTimelineRow(*row.model)
+					row.model = &snapshot
+				}
+				row.items = snapshotTimelineRows(row.items)
+				if exists {
+					item.data.Set(row)
+				} else {
+					item = chatTimelineItem{row.key, ui.NewSignalFunc(row, nil)}
+					byKey[row.key] = item
+				}
+			}
+			next = append(next, item)
+			seen[row.key] = struct{}{}
+		}
+		if older {
+			appendRow(timelineListRow{kind: timelineListOlder, key: "load-older-" + id})
+		}
+		for i, row := range rows {
+			if i == 0 && older {
+				row.gap = 16
+			}
+			appendRow(row)
+		}
+		if hasQueue {
+			gap := float32(0)
+			if len(next) > 0 {
+				gap = 16
+			}
+			appendRow(timelineListRow{kind: timelineListQueued, key: "queue-stack-" + id, gap: gap})
+		}
+		for key := range byKey {
+			if _, keep := seen[key]; !keep {
+				delete(byKey, key)
+			}
+		}
+		v.timelineCount = len(next)
+		items.Set(next)
+	}
+	initialized := false
+
+	// Structural updates run on model changes or a pending animation deadline.
+	// Per-entry Markdown owns its own text and completion signals.
+	pulse := ui.NewSignal[uint64](0)
+	tick := func() { pulse.Set(pulse.Peek() + 1) }
+	frames := ui.OnFrame(func(ui.Frame) bool {
+		tick()
+		return true
+	})
+	frames.Stop()
+	var cancel func()
+	ui.OnCleanup(func() {
+		if cancel != nil {
+			cancel()
+		}
+	})
+	type timelineInput struct {
+		history, runs, tick uint64
+		worktree            string
+		reduce, snap, older bool
+		open                []string
+		queued              []domain.Run
+	}
+	ui.WatchFunc(func() timelineInput {
+		keys := vrx.expanded.Keys()
+		slices.Sort(keys)
+		return timelineInput{
+			history: vrx.historyRev.Get(), runs: rx.runsRev.Get(), tick: pulse.Get(), worktree: thread().Worktree,
+			reduce: s.reduceMotion() || s.themeWaveActive(), snap: rx.windowHidden.Get() || s.snapTimelineStream(v, c.Now()),
+			older: vrx.older.Get(), open: keys, queued: queued(),
+		}
+	}, func(input, prev timelineInput) {
+		stable := input.runs == prev.runs && input.older == prev.older && input.reduce == prev.reduce &&
+			input.snap == prev.snap && input.worktree == prev.worktree && slices.Equal(input.open, prev.open) &&
+			slices.EqualFunc(input.queued, prev.queued, sameTimelineRun)
+		if stable && input.history != prev.history && input.tick == prev.tick && s.updateStreamingAssistantRows(v, prev.history) {
+			return
+		}
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		t := ui.Untrack(thread)
+		reduceMotion := input.reduce || input.snap
+		s.syncQueuePromotions(v, input.queued, reduceMotion)
+		s.syncLiveEntryArrivals(v, reduceMotion)
+		model := s.cachedTimelineRows(id, v)
+		cache := &v.timelineCache
+		cache.wake = timelineWake{}
+		s.syncOlderHistoryReveal(v, reduceMotion)
+		s.syncTurnSettleStates(t, v, model, reduceMotion)
+		s.syncTurnChangesReveal(v, model, reduceMotion)
+		s.syncLiveTraceGrace(v, model[cache.firstLiveRow:], reduceMotion)
+		if s.syncDisclosureAnims(v, model, reduceMotion, input.tick != prev.tick) || !slices.Equal(input.open, prev.open) {
+			list.HoldPlace()
+		}
+
+		if !initialized || !stable || input.history != prev.history || cache.wake.structure {
+			initialized = true
+			updateItems(s.buildTimelineListRows(v, model), input.older, len(input.queued) > 0)
+		}
+		if cache.wake.frame {
+			frames.Start()
+		} else {
+			frames.Stop()
+			if cache.wake.delay > 0 {
+				cancel = c.After(cache.wake.delay, tick)
+			}
+		}
+	}, func(a, b timelineInput) bool { return reflect.DeepEqual(a, b) })
+}
+
+func (s *desktop) snapTimelineStream(v *sessionView, now time.Time) bool {
+	return s.bgResumeSnap || v.snapStreamOnEnter || v.timelineCache.resumeFrame == now
+}
+
+func (s *desktop) chatTimelineRow(thread func() domain.Thread, v *sessionView, item chatTimelineItem, index func() int, queued func() []domain.Run) {
+	ui.Box().Style(style.Height(func() float32 {
+		row := item.data.Get()
+		gap := row.gap
+		if row.disclosure != nil {
+			gap *= row.disclosure.revealProgress()
+		}
+		if row.settle != nil {
+			gap *= 1 - row.settle.foldingProgress()
+		}
+		if change := row.changeReveal; change != nil && change.revealPhase() == changesRevealing {
+			gap *= clamp01(change.revealProgress())
+		}
+		return gap
+	}))
+	initial := item.data.Peek()
+	wrap := ui.Column().Style(style.Width(style.Fill), style.MinWidth(0))
+	if anim := v.olderRowReveal(initial, ui.Untrack(index), s.reduceMotionPeek()); anim != nil {
+		wrap.Style(ui.LiveOpacity(anim), ui.LivePose(func() style.Transform {
+			return style.Transform{Y: -(1 - anim.Get()) * 16}
+		}))
+	}
+	wrap.Children(func() {
+		ui.Show(func() bool {
+			row := item.data.Get()
+			return row.kind == timelineListContent && row.model != nil && row.model.kind == timelineRowEntry && row.model.entry.Kind == "assistant" && !row.folded
+		}, func() {
+			s.assistantEntry(thread, v, func() timelineRow { return *item.data.Get().model })
+		}, func() {
+			switch initial.kind {
+			case timelineListOlder:
+				s.loadEarlierMessagesRow(ui.Untrack(thread), v)
+			case timelineListQueued:
+				s.queuedStack(thread, v, queued)
+			default:
+				rx := s.rxInit()
+				state := ui.NewMemo(func() domain.State {
+					_ = rx.runsRev.Get()
+					if model := item.data.Get().model; model != nil {
+						return s.runStateFor(model.runID)
+					}
+					return ""
+				})
+				ui.Dynamic(func() {
+					_ = rx.language.Get()
+					_ = state.Get()
+					row := item.data.Get()
+					if model := row.model; model != nil {
+						switch model.kind {
+						case timelineRowToolGroup:
+							_ = v.isExpanded(model.key + "/group")
+						case timelineRowWorkHeader, timelineRowInterruptedBar:
+							_ = v.isExpanded(model.key)
+						}
+					}
+					s.renderTimelineListRow(s.pal(), thread(), v, row)
+				})
+			}
+		})
+	})
+}
+
+// updateStreamingAssistantRows advances the cached model without notifying the
+// virtual list when the only changed data already reached its Markdown readers.
+func (s *desktop) updateStreamingAssistantRows(v *sessionView, previous uint64) bool {
+	cache := &v.timelineCache
+	if cache.rows == nil || cache.historyRevision != previous || !v.onlyStreamContentChangedSince(previous) || len(v.streamPositions) == 0 {
+		return false
+	}
+	for _, pos := range v.streamPositions {
+		if v.history[pos].Kind != "assistant" {
+			return false
+		}
+	}
+	if !s.patchStreamingRows(v) {
+		return false
+	}
+	cache.historyRevision = v.historyRevision
+	v.streamPositions = v.streamPositions[:0]
+	return true
 }
 
 func (s *desktop) retainTimelineCache(v *sessionView) {
@@ -317,7 +714,9 @@ func sameTimelineEntry(a, b domain.Entry) bool {
 
 func sameTimelineRun(a, b domain.Run) bool {
 	return a.ID == b.ID && a.ThreadID == b.ThreadID && a.Kind == b.Kind && a.TaskID == b.TaskID &&
-		a.State == b.State && a.StartedAt == b.StartedAt && a.CreatedAt == b.CreatedAt && a.FinishedAt == b.FinishedAt
+		a.State == b.State && a.StartedAt.Equal(b.StartedAt) && a.CreatedAt.Equal(b.CreatedAt) && a.FinishedAt.Equal(b.FinishedAt) &&
+		a.Detail == b.Detail && a.Input == b.Input && slices.Equal(a.Attachments, b.Attachments) &&
+		slices.Equal(a.Skills, b.Skills) && agentMentionsEqualUI(a.Delegations, b.Delegations)
 }
 
 // markParallelSteps annotates consecutive overlapping timelineRowToolStep rows
@@ -1337,8 +1736,8 @@ func (s *desktop) workHeaderLabel(d time.Duration, live bool) string {
 }
 
 // liveRunElapsed is THE live run duration (turn header, sidebar card, title pill all read
-// it): now − StartedAt (or CreatedAt), refreshed every second.
-func liveRunElapsed(c *ui.Context, run domain.Run) (time.Duration, bool) {
+// it): now minus StartedAt, or CreatedAt before dispatch.
+func liveRunElapsed(run domain.Run, now time.Time) (time.Duration, bool) {
 	start := run.StartedAt
 	if start.IsZero() {
 		start = run.CreatedAt
@@ -1346,10 +1745,10 @@ func liveRunElapsed(c *ui.Context, run domain.Run) (time.Duration, bool) {
 	if start.IsZero() {
 		return 0, false
 	}
-	el := c.Now().Sub(start)
+	el := now.Sub(start)
 	if el < 0 {
 		el = 0
 	}
-	c.After(time.Second)
+
 	return el, true
 }

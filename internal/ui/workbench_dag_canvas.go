@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -124,8 +125,8 @@ type dagStudioUIState struct {
 	autoAttachedInitialRun bool
 	activeRunID            string
 	activeRun              *app.DAGRunSnapshotResult
-	humanNoteDraft string
-	resolvingHuman bool
+	humanNoteDraft         string
+	resolvingHuman         bool
 
 	// Validation, cycle back-edge prompt, and untrusted project package review (T9.3)
 	validationErrs     []tern.ValidationError
@@ -136,7 +137,7 @@ type dagStudioUIState struct {
 }
 
 type dagKindVisual struct {
-	color ui.Color
+	color style.Color
 	label string
 	icon  *ui.SVG
 }
@@ -144,42 +145,50 @@ type dagKindVisual struct {
 func resolveDAGKindVisual(kind string, p palette) dagKindVisual {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "trigger":
-		c := ui.Hex("#06B6D4")
+		c := style.Hex("#06B6D4")
 		if !p.Dark {
-			c = ui.Hex("#0891B2")
+			c = style.Hex("#0891B2")
 		}
 		return dagKindVisual{color: c, label: "Trigger", icon: kubai.Zap()}
 	case "verification", "blackbox":
-		c := ui.Hex("#F43F5E")
+		c := style.Hex("#F43F5E")
 		if !p.Dark {
-			c = ui.Hex("#E11D48")
+			c = style.Hex("#E11D48")
 		}
 		return dagKindVisual{color: c, label: "Blackbox", icon: kubai.FlaskConical()}
 	case "exec", "shell":
-		c := ui.Hex("#14B8A6")
+		c := style.Hex("#14B8A6")
 		if !p.Dark {
-			c = ui.Hex("#0D9488")
+			c = style.Hex("#0D9488")
 		}
 		return dagKindVisual{color: c, label: "Exec", icon: kubai.Terminal()}
 	case "judge", "jev":
-		c := ui.Hex("#F59E0B")
+		c := style.Hex("#F59E0B")
 		if !p.Dark {
-			c = ui.Hex("#D97706")
+			c = style.Hex("#D97706")
 		}
 		return dagKindVisual{color: c, label: "Judge", icon: kubai.Sparkles()}
 	case "gate":
-		c := ui.Hex("#10B981")
+		c := style.Hex("#10B981")
 		if !p.Dark {
-			c = ui.Hex("#059669")
+			c = style.Hex("#059669")
 		}
 		return dagKindVisual{color: c, label: "Gate", icon: kubai.ShieldCheck()}
 	default:
-		c := ui.Hex("#8B5CF6")
+		c := style.Hex("#8B5CF6")
 		if !p.Dark {
-			c = ui.Hex("#6D28D9")
+			c = style.Hex("#6D28D9")
 		}
 		return dagKindVisual{color: c, label: "Agent", icon: kubai.Bot()}
 	}
+}
+
+func dagMeasureSpan(pt *ui.Painter, span ui.Span, maxW float32) (float32, float32) {
+	l := pt.ShapeText(span.Text, span.Style, maxW)
+	if l == nil {
+		return 0, 0
+	}
+	return l.Width, l.Height
 }
 
 func dagNodeOutputs(n app.DAGNode) []string {
@@ -384,10 +393,12 @@ func (s *desktop) ensureDAGStudioDefaults() {
 func (s *desktop) loadDAGStudioTemplate(templateID string) {
 	s.ensureDAGStudioDefaults()
 	d := &s.workbench.dag
+	wrx := s.wbRx()
 	if strings.TrimSpace(templateID) == "" {
 		templateID = "pr_merge"
 	}
 	s.workbench.dagTemplate = templateID
+	wrx.dagTemplate.Set(templateID)
 	d.selectedNodeID = ""
 	d.selectedEdgeIdx = -1
 	d.hoveredNodeID = ""
@@ -396,6 +407,7 @@ func (s *desktop) loadDAGStudioTemplate(templateID string) {
 	d.activeRunID = ""
 	d.activeRun = nil
 	d.dslMode = false
+	wrx.dagDSLMode.Set(false)
 	d.dslErr = ""
 	d.validationErrs = nil
 	d.cyclePromptEdgeIdx = -1
@@ -409,12 +421,17 @@ func (s *desktop) loadDAGStudioTemplate(templateID string) {
 	d.loadedTemplateID = templateID
 	d.dirty = false
 	d.needsFit = true
+	if d.lastCanvasRect.W > 60 && d.lastCanvasRect.H > 60 {
+		s.fitAndCenterDAGCanvas(d.lastCanvasRect)
+	}
 
 	if s.writes == nil || !s.connected {
 		d.loaded = true
+		s.bumpDAG()
 		return
 	}
 	d.loading = true
+	s.bumpDAG()
 	var out app.DAGStudioState
 	s.callQuiet("dag.studio.get", app.DAGStudioParams{TemplateID: templateID}, &out, func(err error) {
 		d.loading = false
@@ -424,6 +441,7 @@ func (s *desktop) loadDAGStudioTemplate(templateID string) {
 				d.workflow = out.Workflow
 				d.loadedTemplateID = out.Workflow.ID
 				s.workbench.dagTemplate = out.Workflow.ID
+				wrx.dagTemplate.Set(out.Workflow.ID)
 			}
 			if len(out.Workflows) > 0 {
 				d.workflows = out.Workflows
@@ -434,7 +452,11 @@ func (s *desktop) loadDAGStudioTemplate(templateID string) {
 			}
 			d.dirty = false
 			d.needsFit = true
+			if d.lastCanvasRect.W > 60 && d.lastCanvasRect.H > 60 {
+				s.fitAndCenterDAGCanvas(d.lastCanvasRect)
+			}
 		}
+		s.bumpDAG()
 		s.refreshDAGRuns("")
 		s.refreshDAGCatalog()
 	})
@@ -458,6 +480,7 @@ func (s *desktop) saveDAGWorkflow(explicit bool) {
 			s.focusDAGValidationError(verrs[0])
 			s.pushErrorToast(verrs[0].Message)
 		}
+		s.bumpDAG()
 		return
 	}
 	d.validationErrs = nil
@@ -486,9 +509,11 @@ func (s *desktop) saveDAGWorkflow(explicit bool) {
 				s.pushSaveToast("Workflow template saved")
 			}
 		}
+		s.bumpDAG()
 		return
 	}
 	d.saving = true
+	s.bumpDAG()
 	var out app.DAGStudioState
 	s.callQuiet("dag.workflow.save", d.workflow, &out, func(err error) {
 		d.saving = false
@@ -510,11 +535,13 @@ func (s *desktop) saveDAGWorkflow(explicit bool) {
 			d.validationErrs = []tern.ValidationError{{Code: "save_failed", Message: err.Error()}}
 			s.pushErrorToast(err.Error())
 		}
+		s.bumpDAG()
 	})
 }
 
 func (s *desktop) createBlankDAGWorkflow() {
 	d := &s.workbench.dag
+	wrx := s.wbRx()
 	id := fmt.Sprintf("tpl_%d", time.Now().Unix()%100000)
 	name := fmt.Sprintf("自定义模板 %s", time.Now().Format("15:04"))
 	if !s.isZH() {
@@ -523,14 +550,19 @@ func (s *desktop) createBlankDAGWorkflow() {
 	d.workflow = tern.BlankDAGWorkflow(id, name)
 	d.loadedTemplateID = id
 	s.workbench.dagTemplate = id
+	wrx.dagTemplate.Set(id)
 	d.selectedNodeID = "n1"
 	d.selectedEdgeIdx = -1
 	d.needsFit = true
+	if d.lastCanvasRect.W > 60 && d.lastCanvasRect.H > 60 {
+		s.fitAndCenterDAGCanvas(d.lastCanvasRect)
+	}
 	s.saveDAGWorkflow(true)
 }
 
 func (s *desktop) duplicateDAGWorkflow() {
 	d := &s.workbench.dag
+	wrx := s.wbRx()
 	raw, _ := json.Marshal(d.workflow)
 	var cp app.DAGWorkflow
 	_ = json.Unmarshal(raw, &cp)
@@ -543,11 +575,13 @@ func (s *desktop) duplicateDAGWorkflow() {
 	d.workflow = cp
 	d.loadedTemplateID = cp.ID
 	s.workbench.dagTemplate = cp.ID
+	wrx.dagTemplate.Set(cp.ID)
 	s.saveDAGWorkflow(true)
 }
 
 func (s *desktop) deleteOrResetDAGWorkflow() {
 	d := &s.workbench.dag
+	wrx := s.wbRx()
 	delID := d.workflow.ID
 	if delID == "" {
 		return
@@ -569,7 +603,12 @@ func (s *desktop) deleteOrResetDAGWorkflow() {
 		}
 		d.loadedTemplateID = d.workflow.ID
 		s.workbench.dagTemplate = d.workflow.ID
+		wrx.dagTemplate.Set(d.workflow.ID)
 		d.needsFit = true
+		if d.lastCanvasRect.W > 60 && d.lastCanvasRect.H > 60 {
+			s.fitAndCenterDAGCanvas(d.lastCanvasRect)
+		}
+		s.bumpDAG()
 		return
 	}
 	var out app.DAGStudioState
@@ -578,23 +617,30 @@ func (s *desktop) deleteOrResetDAGWorkflow() {
 			d.workflow = out.Workflow
 			d.loadedTemplateID = out.Workflow.ID
 			s.workbench.dagTemplate = out.Workflow.ID
+			wrx.dagTemplate.Set(out.Workflow.ID)
 			if len(out.Workflows) > 0 {
 				d.workflows = out.Workflows
 				s.workbench.ternStatus.Workflows = out.Workflows
 			}
 			d.needsFit = true
+			if d.lastCanvasRect.W > 60 && d.lastCanvasRect.H > 60 {
+				s.fitAndCenterDAGCanvas(d.lastCanvasRect)
+			}
 			if s.isZH() {
 				s.pushSaveToast("已删除 / 重置模板")
 			} else {
 				s.pushSaveToast("Template deleted / reset")
 			}
 		}
+		s.bumpDAG()
 	})
 }
 
 func (s *desktop) addDAGNodeFromPlugin(np app.DAGNodePlugin) {
 	d := &s.workbench.dag
+	wrx := s.wbRx()
 	d.addMenuOpen = false
+	wrx.dagAddMenuOpen.Set(false)
 	d.locked = false
 	id := fmt.Sprintf("n%d", time.Now().UnixNano()%1000000)
 	vw := d.lastCanvasRect.W
@@ -845,6 +891,9 @@ func (s *desktop) autoLayoutDAGWorkflow() {
 	}
 	d.dirty = true
 	d.needsFit = true
+	if d.lastCanvasRect.W > 60 && d.lastCanvasRect.H > 60 {
+		s.fitAndCenterDAGCanvas(d.lastCanvasRect)
+	}
 	s.saveDAGWorkflow(false)
 }
 
@@ -855,6 +904,7 @@ func (s *desktop) fitAndCenterDAGCanvas(canvasRect ui.Rect) {
 		d.panX = 0
 		d.panY = 0
 		d.needsFit = false
+		s.bumpDAG()
 		return
 	}
 	if canvasRect.W < 80 || canvasRect.H < 80 {
@@ -906,6 +956,7 @@ func (s *desktop) fitAndCenterDAGCanvas(canvasRect ui.Rect) {
 	d.panX = float32(math.Round(float64((canvasRect.W-graphW*sc)*0.5 - minX*sc)))
 	d.panY = float32(math.Round(float64(padTop + (availH-graphH*sc)*0.5 - minY*sc)))
 	d.needsFit = false
+	s.bumpDAG()
 }
 
 func (s *desktop) zoomDAGCanvasAt(newScale, anchorSX, anchorSY float32) {
@@ -923,6 +974,7 @@ func (s *desktop) zoomDAGCanvasAt(newScale, anchorSX, anchorSY float32) {
 	d.scale = clamped
 	d.panX = anchorSX - wx*clamped
 	d.panY = anchorSY - wy*clamped
+	s.bumpDAGCanvas()
 }
 
 func (s *desktop) launchSingleDAGNode(n app.DAGNode) {
@@ -933,16 +985,18 @@ func (s *desktop) launchSingleDAGNode(n app.DAGNode) {
 	if s.writes == nil || !s.connected {
 		d.launchOK = true
 		d.launchMsg = fmt.Sprintf("已模拟启动节点 [%s]", n.Title)
+		s.bumpDAG()
 		s.spawnTernAgentTab(n.Runner, "DAG · "+n.Title, n.Prompt)
 		return
 	}
 	d.launchingNode = true
 	d.launchMsg = ""
+	s.bumpDAG()
 	var out app.DAGLaunchNodeResult
 	s.call("dag.node.launch", app.DAGLaunchNodeParams{
 		ProjectID: s.activeBoardProjectID(),
 		Title:     n.Title,
-		Colors:    s.prefs.TerminalAppearance.resolve(s.framePalette).defaultColors(),
+		Colors:    s.prefs.TerminalAppearance.resolve(s.palPeek()).defaultColors(),
 		Kind:      n.Kind,
 		Runner:    n.Runner,
 		Sandbox:   n.Sandbox,
@@ -953,6 +1007,7 @@ func (s *desktop) launchSingleDAGNode(n app.DAGNode) {
 		if err != nil {
 			d.launchOK = false
 			d.launchMsg = err.Error()
+			s.bumpDAG()
 			return
 		}
 		d.launchOK = out.OK
@@ -960,12 +1015,14 @@ func (s *desktop) launchSingleDAGNode(n app.DAGNode) {
 		if out.OK && out.BlockID != "" {
 			s.workbench.lastSeenSpawnBlk = out.BlockID
 			s.workbench.activeBlockID = out.BlockID
+			s.wbRx().activeBlockID.Set(out.BlockID)
 			s.refreshTernStatus()
 		}
+		s.bumpDAG()
 	})
 }
 
-func (s *desktop) openDAGDSLMode() {
+func (s *desktop) ensureDAGDSLEditor() {
 	d := &s.workbench.dag
 	raw, _ := json.MarshalIndent(d.workflow, "", "  ")
 	text := string(raw) + "\n"
@@ -973,11 +1030,19 @@ func (s *desktop) openDAGDSLMode() {
 	buf.SetLanguage(editor.LanguageFor("workflow.json"))
 	d.dslEditor = &editor.State{
 		Buffer:   buf,
-		Font:     ui.Font{Family: s.codeFontFamily(), Size: 12.5},
+		Font:     editor.Font{Family: s.codeFontFamily(), Size: 12.5},
 		SoftWrap: false,
 	}
+}
+
+func (s *desktop) openDAGDSLMode() {
+	d := &s.workbench.dag
+	wrx := s.wbRx()
+	s.ensureDAGDSLEditor()
 	d.dslErr = ""
 	d.dslMode = true
+	wrx.dagDSLMode.Set(true)
+	s.bumpDAG()
 }
 
 func (s *desktop) formatDAGDSLEditor() {
@@ -988,27 +1053,33 @@ func (s *desktop) formatDAGDSLEditor() {
 	var parsed any
 	if err := json.Unmarshal([]byte(d.dslEditor.Buffer.String()), &parsed); err != nil {
 		d.dslErr = "JSON: " + err.Error()
+		s.bumpDAG()
 		return
 	}
 	pretty, err := json.MarshalIndent(parsed, "", "  ")
 	if err != nil {
 		d.dslErr = err.Error()
+		s.bumpDAG()
 		return
 	}
 	buf := editor.NewBuffer(string(pretty) + "\n")
 	buf.SetLanguage(editor.LanguageFor("workflow.json"))
 	d.dslEditor.Buffer = buf
+	d.dslEditor.Refresh()
 	d.dslErr = ""
+	s.bumpDAG()
 }
 
 func (s *desktop) applyDAGDSLEditor() {
 	d := &s.workbench.dag
+	wrx := s.wbRx()
 	if d.dslEditor == nil || d.dslEditor.Buffer == nil {
 		return
 	}
 	var parsed app.DAGWorkflow
 	if err := json.Unmarshal([]byte(d.dslEditor.Buffer.String()), &parsed); err != nil {
 		d.dslErr = "JSON: " + err.Error()
+		s.bumpDAG()
 		return
 	}
 	if len(parsed.Nodes) == 0 {
@@ -1017,6 +1088,7 @@ func (s *desktop) applyDAGDSLEditor() {
 		} else {
 			d.dslErr = "nodes array is empty"
 		}
+		s.bumpDAG()
 		return
 	}
 	if parsed.ID == "" {
@@ -1028,365 +1100,637 @@ func (s *desktop) applyDAGDSLEditor() {
 	d.workflow = parsed
 	d.loadedTemplateID = parsed.ID
 	s.workbench.dagTemplate = parsed.ID
+	wrx.dagTemplate.Set(parsed.ID)
 	d.selectedNodeID = ""
 	d.selectedEdgeIdx = -1
 	d.dslErr = ""
 	d.dslMode = false
+	wrx.dagDSLMode.Set(false)
 	d.needsFit = true
+	if d.lastCanvasRect.W > 60 && d.lastCanvasRect.H > 60 {
+		s.fitAndCenterDAGCanvas(d.lastCanvasRect)
+	}
 	s.saveDAGWorkflow(true)
+}
+
+// wbGhostIconBtn renders a 26×26 reactive ghost icon button with tooltip for Workbench/DAG toolbars.
+func (s *desktop) wbGhostIconBtn(
+	key string,
+	tip func() string,
+	icon func() *ui.SVG,
+	active func() bool,
+	danger bool,
+) ui.Element {
+	hovered := ui.NewSignal(false)
+	isActive := func() bool {
+		if active != nil {
+			return active()
+		}
+		return false
+	}
+	btn := ui.ButtonBase().Key(key).Label(tip).Style(
+		style.Width(26), style.Height(26), style.Radius(7),
+		style.Align(style.Center), style.Justify(style.Center),
+		style.NoShrink(true), style.Cursor(style.CursorPointer),
+		style.Dynamic(func() style.Attr {
+			p := s.pal()
+			if danger {
+				bg := style.Transparent
+				if hovered.Get() {
+					bg = p.DangerSurface
+				}
+				return style.Of(style.Background(bg), p.TransitionAttr)
+			}
+			if isActive() {
+				return style.Of(
+					style.Background(p.AccentSurface),
+					style.BorderWidth(1),
+					style.BorderColor(p.Accent.Alpha(0.45)),
+					p.TransitionAttr,
+				)
+			}
+			bg := style.Transparent
+			if hovered.Get() {
+				bg = p.SurfaceHover
+			}
+			return style.Of(style.Background(bg), style.BorderWidth(0), p.TransitionAttr)
+		}),
+	)
+	btn.OnHover(func(in bool) { hovered.Set(in) })
+	btn.Children(func() {
+		ui.Dynamic(func() {
+			ic := icon()
+			if ic == nil {
+				return
+			}
+			ui.Icon(ic).Style(
+				style.FontSize(12.5),
+				style.TextColor(func() style.Color {
+					p := s.pal()
+					if danger {
+						if hovered.Get() {
+							return p.Danger
+						}
+						return p.IconMuted
+					}
+					if isActive() {
+						return p.Accent
+					}
+					if hovered.Get() {
+						return p.Text
+					}
+					return p.IconMuted
+				}),
+			)
+		})
+	})
+	overlay.Tooltip(btn, tip, overlay.TooltipProps{})
+	return btn
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
 // NATIVE GPU TEMPLATE STUDIO (Canvas + Floating Glass Toolbars + Inspector)
 // ══════════════════════════════════════════════════════════════════════════════
 
-func (s *desktop) renderNativeDAGTemplateStudio(c *ui.Context, p palette) {
+func (s *desktop) renderNativeDAGTemplateStudio() {
 	s.ensureDAGStudioDefaults()
 	d := &s.workbench.dag
-	zh := s.isZH()
-	reduceMotion := s.reduceMotion(c)
+	wrx := s.wbRx()
 
-	// Keyboard shortcuts when canvas is active and no text input has focus.
-	if !c.FocusTakesText() {
-		if c.Shortcut(ui.Cmd, ui.KeyS) {
-			if d.dslMode {
-				s.applyDAGDSLEditor()
-			} else {
-				s.saveDAGWorkflow(true)
-			}
+	// Keyboard shortcuts guarded at invocation time via ui.Current().FocusTakesText().
+	ui.Shortcut(ui.Cmd, ui.KeyS, func() {
+		if ui.Current().FocusTakesText() {
+			return
 		}
-		if !d.dslMode {
-			if c.Shortcut(ui.Cmd, ui.Key0) {
-				s.fitAndCenterDAGCanvas(d.lastCanvasRect)
-			}
-			if !d.locked && (c.Shortcut(0, ui.KeyDelete) || c.Shortcut(0, ui.KeyBackspace)) {
-				if d.selectedNodeID != "" || d.selectedEdgeIdx >= 0 {
-					s.deleteSelectedDAGEntity()
-				}
-			}
+		if d.dslMode {
+			s.applyDAGDSLEditor()
+		} else {
+			s.saveDAGWorkflow(true)
+		}
+	})
+	ui.Shortcut(ui.Cmd, ui.Key0, func() {
+		if ui.Current().FocusTakesText() || d.dslMode {
+			return
+		}
+		s.fitAndCenterDAGCanvas(d.lastCanvasRect)
+	})
+	deleteEntity := func() {
+		if ui.Current().FocusTakesText() || d.dslMode || d.locked {
+			return
+		}
+		if d.selectedNodeID != "" || d.selectedEdgeIdx >= 0 {
+			s.deleteSelectedDAGEntity()
 		}
 	}
+	ui.Shortcut(0, ui.KeyDelete, deleteEntity)
+	ui.Shortcut(0, ui.KeyBackspace, deleteEntity)
 
-	// JSON DSL Editor full overlay view (native Zed-style editor.View!)
-	if d.dslMode {
-		s.renderNativeDAGDSLPane(c, p, zh)
-		return
+	isDSL := func() bool {
+		_ = wrx.dagRev.Get()
+		return wrx.dagDSLMode.Get() || d.dslMode
 	}
 
-	hasInspector := d.selectedNodeID != "" || (d.selectedEdgeIdx >= 0 && d.selectedEdgeIdx < len(d.workflow.Edges))
+	ui.Show(isDSL, func() {
+		// JSON DSL Editor full overlay view (native Zed-style editor.View!)
+		s.renderNativeDAGDSLPane()
+	}, func() {
+		hasInspector := func() bool {
+			_ = wrx.dagRev.Get()
+			return d.selectedNodeID != "" || (d.selectedEdgeIdx >= 0 && d.selectedEdgeIdx < len(d.workflow.Edges))
+		}
 
-	ui.Row(c.Key("dag-template-split")).Grow(1).Fill().MinWidth(0).MinHeight(0).Children(func() {
-		// Left/Main Area: Infinite Native GPU Canvas + Floating Glass Controls
-		stage := ui.Box(c.Key("dag-canvas-host")).Grow(1).Fill().MinWidth(0).MinHeight(0).Clip()
-		stage.Children(func() {
-			s.renderNativeDAGCanvas(c, p, zh)
-			s.renderDAGFloatingTopToolbar(c, p, zh, reduceMotion)
-			s.renderDAGValidationOverlay(c, p, zh)
-			s.renderDAGRunFloatingBanner(c, p, zh)
-			s.renderDAGHumanGateOverlay(c, p, zh)
-			s.renderDAGFloatingBottomControls(c, p, zh, reduceMotion)
-			s.renderDAGTrustConfirmDialog(c, p, zh)
-			s.renderDAGCanvasContextMenu(c, p, zh)
+		ui.Row().Key("dag-template-split").Style(style.Grow(1), style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+			// Left/Main Area: Infinite Native GPU Canvas + Floating Glass Controls
+			stage := ui.Box().Key("dag-canvas-host").Style(style.Grow(1), style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip))
+			stage.Children(func() {
+				s.renderNativeDAGCanvas()
+				s.renderDAGFloatingTopToolbar()
+				s.renderDAGValidationOverlay()
+				s.renderDAGRunFloatingBanner()
+				s.renderDAGHumanGateOverlay()
+				s.renderDAGFloatingBottomControls()
+				s.renderDAGTrustConfirmDialog()
+				s.renderDAGCanvasContextMenu()
+			})
+
+			// Right Area: Smooth Node / Edge Inspector Panel
+			ui.Show(hasInspector, func() {
+				s.renderDAGInspectorPanel()
+			})
 		})
-
-		// Right Area: Smooth Node / Edge Inspector Panel
-		if hasInspector {
-			s.renderDAGInspectorPanel(c, p, zh, reduceMotion)
-		}
 	})
 }
 
-func (s *desktop) renderNativeDAGDSLPane(c *ui.Context, p palette, zh bool) {
+func (s *desktop) renderNativeDAGDSLPane() {
 	d := &s.workbench.dag
+	wrx := s.wbRx()
 	if d.dslEditor == nil {
-		s.openDAGDSLMode()
+		s.ensureDAGDSLEditor()
 	}
-	ui.Column(c.Key("dag-dsl-root")).Grow(1).Fill().MinWidth(0).MinHeight(0).Children(func() {
-		ui.Row(c).FillWidth().Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).Shrink(0).
-			Background(p.Surface.Alpha(0.65)).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-			title := "Workflow JSON DSL"
-			fmtLbl := "Format"
-			applyLbl := "Apply & Save"
-			if zh {
-				title = "模板 JSON DSL 源码"
-				fmtLbl = "格式化"
-				applyLbl = "应用到画布并保存"
-			}
-			s.renderDAGModeSwitch(c, p, zh)
-			ui.Icon(c, kubai.Code()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, title).FontSize(12.5).FontWeight(630).TextColor(p.Text).MinWidth(0).Shrink(1).SingleLine().Ellipsis("…")
-			if d.dslErr != "" {
-				nebulaStatusPill(c, d.dslErr, p.Danger)
-			}
-			ui.Spacer(c)
-			lobeBtn(c, p, "dag-dsl-format", fmtLbl, btnOpts{
+
+	ui.Effect(func() {
+		p := s.pal()
+		native := ui.Current().Theme()
+		if d.dslEditor == nil {
+			return
+		}
+		d.dslEditor.Font.Family = p.CodeFont
+		edTheme := p.editorTheme(native)
+		edTheme.Background = p.CodeBg
+		edTheme.ActiveLine = p.Accent.Alpha(0.06)
+		d.dslEditor.Theme = edTheme
+		d.dslEditor.Refresh()
+	})
+
+	ui.Column().Key("dag-dsl-root").Style(style.Grow(1), style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+		ui.Row().Style(
+			style.Width(style.Fill), style.Height(42), style.Padding(0, 14), style.Gap(8),
+			style.Align(style.Center), style.NoShrink(true),
+			style.Background(func() style.Color { return s.pal().Surface.Alpha(0.65) }),
+			style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+			style.BorderWidth(0, 0, 1, 0),
+		).Children(func() {
+			s.renderDAGModeSwitch()
+			ui.Icon(kubai.Code()).Style(style.FontSize(13.5), style.TextColor(func() style.Color { return s.pal().Accent }), style.NoShrink(true))
+			ui.Text(func() string {
+				if s.isZH() {
+					return "模板 JSON DSL 源码"
+				}
+				return "Workflow JSON DSL"
+			}).Style(
+				style.FontSize(12.5), style.FontWeight(630),
+				style.TextColor(func() style.Color { return s.pal().Text }),
+				style.MinWidth(0), style.Shrink(1), style.SingleLine(true), style.Ellipsis("…"),
+			)
+			ui.Dynamic(func() {
+				_ = wrx.dagRev.Get()
+				if d.dslErr != "" {
+					nebulaStatusPill(d.dslErr, s.pal().Danger)
+				}
+			})
+			ui.Spacer()
+			lobeBtn(s.pal, "dag-dsl-format", func() string {
+				if s.isZH() {
+					return "格式化"
+				}
+				return "Format"
+			}, btnOpts{
 				Variant: action.Default,
 				Size:    ltheme.Small,
 				Icon:    kubai.AlignLeft(),
 			}).OnClick(s.formatDAGDSLEditor)
-			lobeBtn(c, p, "dag-dsl-apply", applyLbl, btnOpts{
+			lobeBtn(s.pal, "dag-dsl-apply", func() string {
+				if s.isZH() {
+					return "应用到画布并保存"
+				}
+				return "Apply & Save"
+			}, btnOpts{
 				Variant: action.Primary,
 				Size:    ltheme.Small,
 				Icon:    kubai.Check(),
 			}).OnClick(s.applyDAGDSLEditor)
 		})
 
-		d.dslEditor.Font.Family = p.CodeFont
-		edTheme := p.editorTheme(c.Theme())
-		edTheme.Background = p.CodeBg
-		edTheme.ActiveLine = p.Accent.Alpha(0.06)
-		d.dslEditor.Theme = edTheme
-		editor.View(c.Key("dag-dsl-editor"), d.dslEditor).Grow(1).FillWidth().MinHeight(0)
+		editor.View(d.dslEditor).Key("dag-dsl-editor").Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0))
 	})
 }
 
-func (s *desktop) renderDAGModeSwitch(c *ui.Context, p palette, zh bool) {
+func (s *desktop) renderDAGModeSwitch() {
 	d := &s.workbench.dag
+	wrx := s.wbRx()
 	mode := 0
 	if d.dslMode {
 		mode = 1
 	}
-	choices := []glassChoice{
-		{label: "Canvas", icon: kubai.GitFork()},
-		{label: "JSON", icon: kubai.Code()},
-	}
-	if zh {
-		choices[0].label = "画布"
-		choices[1].label = "DSL"
-	}
-	if glassSegmentedChoices(c, p, "dag-view-mode", &mode, choices).Changed() {
-		if mode == 1 {
-			s.openDAGDSLMode()
-		} else {
-			d.dslMode = false
-			d.dslErr = ""
+	modeSig := ui.NewSignal(mode)
+	ui.Watch(wrx.dagDSLMode.Get, func(cur, _ bool) {
+		want := 0
+		if cur {
+			want = 1
 		}
-	}
+		if modeSig.Peek() != want {
+			modeSig.Set(want)
+		}
+	})
+	ui.Watch(modeSig.Get, func(cur, prev int) {
+		if cur == prev {
+			return
+		}
+		if cur == 1 {
+			if !d.dslMode {
+				s.openDAGDSLMode()
+			}
+		} else {
+			if d.dslMode {
+				d.dslMode = false
+				d.dslErr = ""
+				wrx.dagDSLMode.Set(false)
+				s.bumpDAG()
+			}
+		}
+	})
+	ui.DynamicOn(func() bool { return s.isZH() }, func(zh bool) {
+		choices := []glassChoice{
+			{label: "Canvas", icon: kubai.GitFork()},
+			{label: "JSON", icon: kubai.Code()},
+		}
+		if zh {
+			choices[0].label = "画布"
+			choices[1].label = "DSL"
+		}
+		glassSegmentedChoices(s.pal, "dag-view-mode", modeSig, choices)
+	})
 }
 
-func (s *desktop) renderDAGFloatingTopToolbar(c *ui.Context, p palette, zh, reduceMotion bool) {
+func (s *desktop) renderDAGFloatingTopToolbar() {
 	d := &s.workbench.dag
-	bypass := s.ghGlassBypass()
+	wrx := s.wbRx()
 
-	bar := ui.Row(c.Key("dag-float-top-bar")).Absolute().Left(14).Top(12).ZIndex(10).
-		Height(36).Padding(0, 8).Gap(6).Radius(radiusShell).AlignItems(ui.Center).
-		Background(p.PanelOpaque).Border(1, p.Border).Shadow(0, 8, 24, 0, p.Shadow.Alpha(0.22))
+	nameSig := ui.NewSignal(d.workflow.Name)
+	ui.Watch(wrx.dagRev.Get, func(_, _ uint64) {
+		if nameSig.Peek() != d.workflow.Name {
+			nameSig.Set(d.workflow.Name)
+		}
+	})
+	ui.Watch(wrx.dagAddMenuOpen.Get, func(cur, _ bool) {
+		d.addMenuOpen = cur
+	})
+
+	bar := ui.Row().Key("dag-float-top-bar").Style(
+		style.Position(style.Absolute), style.Left(14), style.Top(12), style.ZIndex(10),
+		style.Height(36), style.Padding(0, 8), style.Gap(6), style.Radius(radiusShell),
+		style.Align(style.Center),
+		style.Background(func() style.Color { return s.pal().PanelOpaque }),
+		style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().Border }),
+		style.Dynamic(func() style.Attr {
+			return style.Shadow(style.BoxShadow{X: 0, Y: 8, Blur: 24, Spread: 0, Color: s.pal().Shadow.Alpha(0.22)})
+		}),
+	)
 	bar.Children(func() {
-		s.renderDAGModeSwitch(c, p, zh)
+		s.renderDAGModeSwitch()
 
-		ui.Box(c).Width(1).Height(16).Background(p.BorderSubtle).Shrink(0)
+		ui.Box().Style(style.Width(1), style.Height(16), style.Background(func() style.Color { return s.pal().BorderSubtle }), style.NoShrink(true))
 
 		// Inline Editable Template Name
-		nameBox := ui.Row(c).Width(168).Height(25).Padding(0, 8).AlignItems(ui.Center)
-		styleGlassField(nameBox, p, false)
-		namePH := "Template name"
-		if zh {
-			namePH = "编排模板名称"
+		nameBox := ui.Row().Style(style.Width(168), style.Height(25), style.Padding(0, 8), style.Align(style.Center))
+		styleGlassField(nameBox, s.pal, nil)
+		namePH := func() string {
+			if s.isZH() {
+				return "编排模板名称"
+			}
+			return "Template name"
 		}
 		nameBox.Children(func() {
-			in := glassTextInput(c.Key("dag-wf-name-input"), p, &d.workflow.Name).
-				Placeholder(namePH).PlaceholderColor(p.TextSubtle).
-				Label(namePH).Grow(1).MinWidth(0).FontSize(11.5).FontWeight(600).TextColor(p.Text).FocusRing(false)
-			if in.Changed() {
+			in := glassTextInput(s.pal, nameSig)
+			in.Placeholder(namePH)
+			in.OnChange(func() {
+				d.workflow.Name = nameSig.Peek()
 				d.dirty = true
-			}
-			in.OnSubmit(func() { s.saveDAGWorkflow(true) })
+				s.bumpDAGCanvas()
+			})
+			in.OnSubmit(func() {
+				d.workflow.Name = nameSig.Peek()
+				s.saveDAGWorkflow(true)
+			})
+			in.Key("dag-tpl-name-in").Label(namePH).FocusRing(false).Style(
+				style.PlaceholderColor(func() style.Color { return s.pal().TextSubtle }),
+				style.Grow(1), style.MinWidth(0), style.FontSize(11.5), style.FontWeight(600),
+				style.TextColor(func() style.Color { return s.pal().Text }),
+			)
 		})
 
 		// + Add Node from Plugin Library Popover
-		addLbl := "Add Node"
-		if zh {
-			addLbl = "添加节点"
+		addLbl := func() string {
+			if s.isZH() {
+				return "添加节点"
+			}
+			return "Add Node"
 		}
-		addBtn := ui.ButtonBase(c.Key("dag-add-node-btn")).Label(addLbl).
-			Height(26).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-			Background(p.SurfaceRaised).Border(1, p.Border).Cursor(ui.CursorPointer)
-		if addBtn.Hovered() || d.addMenuOpen {
-			addBtn.Background(p.SurfaceHover).BorderColor(p.Accent.Alpha(0.5))
-		}
-		addBtn.Children(func() {
-			ui.Icon(c, kubai.Plus()).FontSize(12).TextColor(p.Accent).Shrink(0)
-			ui.Text(c, addLbl).FontSize(11.5).FontWeight(580).TextColor(p.Text).SingleLine()
-			ui.Icon(c, kubai.ChevronDown()).FontSize(10.5).TextColor(p.TextSubtle).Shrink(0)
-		})
-		liquidPopover(c, "dag-add-node-pop", addBtn, &d.addMenuOpen, overlay.Bottom, p, s.themeWave.active, func() {
-			ui.Column(c).Width(300).Gap(3).Children(func() {
-				hdr := "Node Plugin Library"
-				if zh {
-					hdr = "从节点插件库添加"
+		addHov := ui.NewSignal(false)
+		addBtn := ui.ButtonBase().Key("dag-add-node-btn").Label(addLbl).Style(
+			style.Height(26), style.Padding(0, 9), style.Gap(5), style.Radius(radiusControl),
+			style.Align(style.Center), style.NoShrink(true),
+			style.BorderWidth(1), style.Cursor(style.CursorPointer),
+			style.Dynamic(func() style.Attr {
+				p := s.pal()
+				if addHov.Get() || wrx.dagAddMenuOpen.Get() {
+					return style.Of(style.Background(p.SurfaceHover), style.BorderColor(p.Accent.Alpha(0.5)))
 				}
-				ui.Text(c, hdr).FontSize(11).FontWeight(620).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
-				ui.Scroll(c.Key("dag-add-node-scroll")).MaxHeight(320).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).Children(func() {
-					ui.Column(c).FillWidth().Gap(2).Children(func() {
-						for _, plug := range d.plugins {
-							np := plug
-							vis := resolveDAGKindVisual(np.Category, p)
-							row := ui.ButtonBase(c.Key("dag-pal-" + np.ID)).Label(np.Name).
-								FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).
-								Cursor(ui.CursorPointer)
-							if row.Hovered() {
-								row.Background(p.SurfaceHover)
-							}
-							row.Children(func() {
-								ui.Box(c).Size(24, 24).Radius(6.5).Center().Shrink(0).
-									Background(vis.color.Alpha(0.14)).Border(1, vis.color.Alpha(0.32)).Children(func() {
-									ui.Icon(c, vis.icon).FontSize(12.5).TextColor(vis.color)
-								})
-								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-									ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
-										ui.Text(c, np.Name).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-										ui.Row(c).Height(16).Padding(0, 5).Radius(4.5).Center().Shrink(0).
-											Background(vis.color.Alpha(0.14)).Children(func() {
-											ui.Text(c, vis.label).FontSize(9.5).FontWeight(640).TextColor(vis.color).SingleLine()
-										})
+				return style.Of(style.Background(p.SurfaceRaised), style.BorderColor(p.Border))
+			}),
+		)
+		addBtn.OnHover(func(in bool) { addHov.Set(in) })
+		addBtn.Children(func() {
+			ui.Icon(kubai.Plus()).Style(style.FontSize(12), style.TextColor(func() style.Color { return s.pal().Accent }), style.NoShrink(true))
+			ui.Text(addLbl).Style(style.FontSize(11.5), style.FontWeight(580), style.TextColor(func() style.Color { return s.pal().Text }), style.SingleLine(true))
+			ui.Icon(kubai.ChevronDown()).Style(style.FontSize(10.5), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.NoShrink(true))
+		})
+		liquidPopover("dag-add-node-pop", addBtn, wrx.dagAddMenuOpen, overlay.Bottom, s.pal, s.themeWaveActive, func() {
+			ui.Column().Style(style.Width(300), style.Gap(3)).Children(func() {
+				ui.Text(func() string {
+					if s.isZH() {
+						return "从节点插件库添加"
+					}
+					return "Node Plugin Library"
+				}).Style(style.FontSize(11), style.FontWeight(620), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.Padding(2, 8, 4, 8))
+				ui.ScrollView().Key("dag-add-node-scroll").Style(style.MaxHeight(320), style.Width(style.Fill), style.Padding(0, scrollbarCompactGutter, 0, 0)).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Gap(2)).Children(func() {
+						ui.Dynamic(func() {
+							_ = wrx.dagRev.Get()
+							for _, plug := range d.plugins {
+								np := plug
+								row := ui.ButtonBase().Key("dag-pal-"+np.ID).Label(np.Name).Style(
+									style.Width(style.Fill), style.Padding(7, 8), style.Gap(8), style.Radius(8),
+									style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer),
+									style.Dynamic(func() style.Attr {
+										return style.Hover(style.Background(s.pal().SurfaceHover))
+									}),
+								)
+								row.Children(func() {
+									ui.Box().Style(
+										style.Width(24), style.Height(24), style.Radius(6.5),
+										style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+										style.BorderWidth(1),
+										style.Dynamic(func() style.Attr {
+											vis := resolveDAGKindVisual(np.Category, s.pal())
+											return style.Of(style.Background(vis.color.Alpha(0.14)), style.BorderColor(vis.color.Alpha(0.32)))
+										}),
+									).Children(func() {
+										vis0 := resolveDAGKindVisual(np.Category, s.palPeek())
+										ui.Icon(vis0.icon).Style(style.FontSize(12.5), style.TextColor(func() style.Color {
+											return resolveDAGKindVisual(np.Category, s.pal()).color
+										}))
 									})
-									if np.Description != "" {
-										ui.Text(c, np.Description).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-									}
+									ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+										ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Align(style.Center)).Children(func() {
+											ui.Text(np.Name).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().Text }), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0))
+											ui.Row().Style(
+												style.Height(16), style.Padding(0, 5), style.Radius(4.5),
+												style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+												style.Background(func() style.Color {
+													return resolveDAGKindVisual(np.Category, s.pal()).color.Alpha(0.14)
+												}),
+											).Children(func() {
+												vis0 := resolveDAGKindVisual(np.Category, s.palPeek())
+												ui.Text(vis0.label).Style(style.FontSize(9.5), style.FontWeight(640), style.TextColor(func() style.Color {
+													return resolveDAGKindVisual(np.Category, s.pal()).color
+												}), style.SingleLine(true))
+											})
+										})
+										if np.Description != "" {
+											ui.Text(np.Description).Style(style.FontSize(10.5), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.SingleLine(true), style.Ellipsis("…"))
+										}
+									})
+								}).OnClick(func() {
+									s.addDAGNodeFromPlugin(np)
 								})
-							}).OnClick(func() {
-								s.addDAGNodeFromPlugin(np)
-							})
-						}
+							}
+						})
 					})
 				})
-				ui.Box(c).FillWidth().Height(1).Margin(3, 6).Background(p.BorderSubtle)
-				newPlugLbl := "+ Create custom node plugin →"
-				if zh {
-					newPlugLbl = "+ 去节点编辑器新建插件 →"
+				ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Margin(3, 6), style.Background(func() style.Color { return s.pal().BorderSubtle }))
+				newPlugLbl := func() string {
+					if s.isZH() {
+						return "+ 去节点编辑器新建插件 →"
+					}
+					return "+ Create custom node plugin →"
 				}
-				jumpRow := ui.ButtonBase(c.Key("dag-pal-new-plugin")).Label(newPlugLbl).
-					FillWidth().Padding(7, 8).Gap(6).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-				if jumpRow.Hovered() {
-					jumpRow.Background(p.AccentSurface)
-				}
+				jumpRow := ui.ButtonBase().Key("dag-pal-new-plugin").Label(newPlugLbl).Style(
+					style.Width(style.Fill), style.Padding(7, 8), style.Gap(6), style.Radius(8),
+					style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer),
+					style.Dynamic(func() style.Attr {
+						return style.Hover(style.Background(s.pal().AccentSurface))
+					}),
+				)
 				jumpRow.Children(func() {
-					ui.Icon(c, kubai.Blocks()).FontSize(12.5).TextColor(p.Accent).Shrink(0)
-					ui.Text(c, newPlugLbl).FontSize(11.5).FontWeight(600).TextColor(p.Accent).SingleLine()
+					ui.Icon(kubai.Blocks()).Style(style.FontSize(12.5), style.TextColor(func() style.Color { return s.pal().Accent }), style.NoShrink(true))
+					ui.Text(newPlugLbl).Style(style.FontSize(11.5), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().Accent }), style.SingleLine(true))
 				}).OnClick(func() {
 					d.addMenuOpen = false
+					wrx.dagAddMenuOpen.Set(false)
 					s.workbench.dagSubTab = 1
+					wrx.dagSubTab.Set(1)
+					s.bumpDAG()
 				})
 			})
 		})
 
 		// Auto-Layout Button
-		layoutLbl := "Auto Layout"
-		if zh {
-			layoutLbl = "自动排版"
-		}
-		s.ghGhostIconBtn(c, p, "dag-auto-layout", layoutLbl, kubai.WandSparkles(), false, false).
-			OnClick(s.autoLayoutDAGWorkflow)
+		s.wbGhostIconBtn("dag-auto-layout", func() string {
+			if s.isZH() {
+				return "自动排版"
+			}
+			return "Auto Layout"
+		}, func() *ui.SVG { return kubai.WandSparkles() }, nil, false).OnClick(s.autoLayoutDAGWorkflow)
 
 		// Duplicate / Reset / Delete actions
-		dupLbl := "Duplicate template"
-		delLbl := "Reset / Delete template"
-		if zh {
-			dupLbl = "另存为副本"
-			delLbl = "重置 / 删除当前模板"
-		}
-		s.ghGhostIconBtn(c, p, "dag-dup-tpl", dupLbl, kubai.Copy(), false, false).
-			OnClick(s.duplicateDAGWorkflow)
-		s.ghGhostIconBtn(c, p, "dag-del-tpl", delLbl, kubai.Trash2(), false, false).
-			OnClick(s.deleteOrResetDAGWorkflow)
+		s.wbGhostIconBtn("dag-dup-tpl", func() string {
+			if s.isZH() {
+				return "另存为副本"
+			}
+			return "Duplicate template"
+		}, func() *ui.SVG { return kubai.Copy() }, nil, false).OnClick(s.duplicateDAGWorkflow)
 
-		ui.Box(c).Width(1).Height(16).Background(p.BorderSubtle).Shrink(0)
+		s.wbGhostIconBtn("dag-del-tpl", func() string {
+			if s.isZH() {
+				return "重置 / 删除当前模板"
+			}
+			return "Reset / Delete template"
+		}, func() *ui.SVG { return kubai.Trash2() }, nil, false).OnClick(s.deleteOrResetDAGWorkflow)
+
+		ui.Box().Style(style.Width(1), style.Height(16), style.Background(func() style.Color { return s.pal().BorderSubtle }), style.NoShrink(true))
 
 		// Save button with live dirty dot
-		saveLbl := "Save"
-		if zh {
-			saveLbl = "保存"
-		}
-		saveBtn := ui.ButtonBase(c.Key("dag-save-tpl")).Label(saveLbl).
-			Height(25).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-			Cursor(ui.CursorPointer).Transition(p.Transition)
-		if d.dirty {
-			saveBtn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.5))
-		} else {
-			saveBtn.Background(p.Surface).Border(1, p.BorderSubtle)
-			if saveBtn.Hovered() {
-				saveBtn.Background(p.SurfaceHover).BorderColor(p.Border)
+		saveLbl := func() string {
+			if s.isZH() {
+				return "保存"
 			}
+			return "Save"
 		}
-		saveFg := p.Text
-		if d.dirty {
-			saveFg = p.Accent
+		isDirty := func() bool {
+			_ = wrx.dagRev.Get()
+			_ = wrx.dagCanvasRev.Get()
+			return d.dirty
 		}
+		saveHov := ui.NewSignal(false)
+		saveBtn := ui.ButtonBase().Key("dag-save-tpl").Label(saveLbl).Style(
+			style.Height(25), style.Padding(0, 9), style.Gap(5), style.Radius(7),
+			style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+			style.BorderWidth(1),
+			style.Dynamic(func() style.Attr {
+				p := s.pal()
+				if isDirty() {
+					return style.Of(style.Background(p.AccentSurface), style.BorderColor(p.Accent.Alpha(0.5)), p.TransitionAttr)
+				}
+				if saveHov.Get() {
+					return style.Of(style.Background(p.SurfaceHover), style.BorderColor(p.Border), p.TransitionAttr)
+				}
+				return style.Of(style.Background(p.Surface), style.BorderColor(p.BorderSubtle), p.TransitionAttr)
+			}),
+		)
+		saveBtn.OnHover(func(in bool) { saveHov.Set(in) })
 		saveBtn.Children(func() {
-			if d.dirty {
-				ui.Box(c).Size(5.5, 5.5).Radius(3).Background(p.Accent).Shrink(0)
-			} else {
-				ui.Icon(c, kubai.Save()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-			}
-			ui.Text(c, saveLbl).FontSize(11.5).FontWeight(590).TextColor(saveFg).SingleLine()
+			ui.Show(isDirty, func() {
+				ui.Box().Style(style.Width(5.5), style.Height(5.5), style.Radius(3), style.Background(func() style.Color { return s.pal().Accent }), style.NoShrink(true))
+			}, func() {
+				ui.Icon(kubai.Save()).Style(style.FontSize(11.5), style.TextColor(func() style.Color { return s.pal().IconMuted }), style.NoShrink(true))
+			})
+			ui.Text(saveLbl).Style(
+				style.FontSize(11.5), style.FontWeight(590),
+				style.TextColor(func() style.Color {
+					if isDirty() {
+						return s.pal().Accent
+					}
+					return s.pal().Text
+				}),
+				style.SingleLine(true),
+			)
 		}).OnClick(func() { s.saveDAGWorkflow(true) })
-
-		_ = reduceMotion
-		_ = bypass
 	})
 }
 
-func (s *desktop) renderDAGFloatingBottomControls(c *ui.Context, p palette, zh, reduceMotion bool) {
+func (s *desktop) renderDAGFloatingBottomControls() {
 	d := &s.workbench.dag
-	bar := ui.Row(c.Key("dag-float-bottom-bar")).Absolute().Left(14).Bottom(14).ZIndex(10).
-		Height(34).Padding(0, 7).Gap(4).Radius(10).AlignItems(ui.Center).
-		Background(p.PanelOpaque).Border(1, p.Border).Shadow(0, 8, 22, 0, p.Shadow.Alpha(0.20))
+	wrx := s.wbRx()
+
+	bar := ui.Row().Key("dag-float-bottom-bar").Style(
+		style.Position(style.Absolute), style.Left(14), style.Bottom(14), style.ZIndex(10),
+		style.Height(34), style.Padding(0, 7), style.Gap(4), style.Radius(10),
+		style.Align(style.Center),
+		style.Background(func() style.Color { return s.pal().PanelOpaque }),
+		style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().Border }),
+		style.Dynamic(func() style.Attr {
+			return style.Shadow(style.BoxShadow{X: 0, Y: 8, Blur: 22, Spread: 0, Color: s.pal().Shadow.Alpha(0.20)})
+		}),
+	)
 	bar.Children(func() {
-		fitTip := "Fit to canvas (⌘0)"
-		lockTip := "Lock canvas dragging"
-		if zh {
-			fitTip = "自动居中适应画布"
-			if d.locked {
-				lockTip = "已锁定拖拽（点击解锁）"
-			} else {
-				lockTip = "允许拖拽（点击锁定）"
+		s.wbGhostIconBtn("dag-ctrl-fit", func() string {
+			if s.isZH() {
+				return "自动居中适应画布"
 			}
-		}
-		s.ghGhostIconBtn(c, p, "dag-ctrl-fit", fitTip, kubai.LocateFixed(), false, false).
-			OnClick(func() { s.fitAndCenterDAGCanvas(d.lastCanvasRect) })
-
-		lockIcon := kubai.Unlock()
-		if d.locked {
-			lockIcon = kubai.Lock()
-		}
-		s.ghGhostIconBtn(c, p, "dag-ctrl-lock", lockTip, lockIcon, d.locked, false).
-			OnClick(func() { d.locked = !d.locked })
-
-		ui.Box(c).Width(1).Height(15).Background(p.BorderSubtle).Shrink(0)
-
-		zOutTip, zInTip := "Zoom out", "Zoom in"
-		if zh {
-			zOutTip = "缩小"
-			zInTip = "放大"
-		}
-		cx := d.lastCanvasRect.W * 0.5
-		cy := d.lastCanvasRect.H * 0.5
-		s.ghGhostIconBtn(c, p, "dag-ctrl-zoom-out", zOutTip, kubai.ZoomOut(), false, false).
-			OnClick(func() { s.zoomDAGCanvasAt(d.scale/1.15, cx, cy) })
-
-		pctLbl := fmt.Sprintf("%d%%", int(math.Round(float64(d.scale*100))))
-		pctBtn := ui.ButtonBase(c.Key("dag-ctrl-zoom-pct")).Label("Reset zoom to 100%").
-			Height(24).MinWidth(42).Padding(0, 5).Radius(6).Center().Cursor(ui.CursorPointer)
-		if pctBtn.Hovered() {
-			pctBtn.Background(p.SurfaceHover)
-		}
-		pctBtn.Children(func() {
-			ui.Text(c, pctLbl).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).FontWeight(580).TextColor(p.TextMuted).SingleLine()
-		}).OnClick(func() {
-			s.zoomDAGCanvasAt(1.0, cx, cy)
+			return "Fit to canvas (⌘0)"
+		}, func() *ui.SVG { return kubai.LocateFixed() }, nil, false).OnClick(func() {
+			s.fitAndCenterDAGCanvas(d.lastCanvasRect)
 		})
 
-		s.ghGhostIconBtn(c, p, "dag-ctrl-zoom-in", zInTip, kubai.ZoomIn(), false, false).
-			OnClick(func() { s.zoomDAGCanvasAt(d.scale*1.15, cx, cy) })
-
-		ui.Box(c).Width(1).Height(15).Background(p.BorderSubtle).Shrink(0)
-
-		stat := fmt.Sprintf("%d nodes · %d edges", len(d.workflow.Nodes), len(d.workflow.Edges))
-		if zh {
-			stat = fmt.Sprintf("%d 节点 · %d 连线", len(d.workflow.Nodes), len(d.workflow.Edges))
+		isLocked := func() bool {
+			_ = wrx.dagRev.Get()
+			_ = wrx.dagCanvasRev.Get()
+			return d.locked
 		}
-		ui.Text(c, stat).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).Padding(0, 5).SingleLine()
-		_ = reduceMotion
+		s.wbGhostIconBtn("dag-ctrl-lock", func() string {
+			if s.isZH() {
+				if isLocked() {
+					return "已锁定拖拽（点击解锁）"
+				}
+				return "允许拖拽（点击锁定）"
+			}
+			return "Lock canvas dragging"
+		}, func() *ui.SVG {
+			if isLocked() {
+				return kubai.Lock()
+			}
+			return kubai.Unlock()
+		}, isLocked, false).OnClick(func() {
+			d.locked = !d.locked
+			s.bumpDAGCanvas()
+		})
+
+		ui.Box().Style(style.Width(1), style.Height(15), style.Background(func() style.Color { return s.pal().BorderSubtle }), style.NoShrink(true))
+
+		s.wbGhostIconBtn("dag-ctrl-zoom-out", func() string {
+			if s.isZH() {
+				return "缩小"
+			}
+			return "Zoom out"
+		}, func() *ui.SVG { return kubai.ZoomOut() }, nil, false).OnClick(func() {
+			s.zoomDAGCanvasAt(d.scale/1.15, d.lastCanvasRect.W*0.5, d.lastCanvasRect.H*0.5)
+		})
+
+		pctBtn := ui.ButtonBase().Key("dag-ctrl-zoom-pct").Label("Reset zoom to 100%").Style(
+			style.Height(24), style.MinWidth(42), style.Padding(0, 5), style.Radius(6),
+			style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+			style.Dynamic(func() style.Attr {
+				return style.Hover(style.Background(s.pal().SurfaceHover))
+			}),
+		)
+		pctBtn.Children(func() {
+			ui.Text(func() string {
+				_ = wrx.dagCanvasRev.Get()
+				_ = wrx.dagRev.Get()
+				return fmt.Sprintf("%d%%", int(math.Round(float64(d.scale*100))))
+			}).Style(
+				style.Font(func() string { return s.pal().CodeFont }),
+				style.FontFeatures("tnum"), style.FontSize(11), style.FontWeight(580),
+				style.TextColor(func() style.Color { return s.pal().TextMuted }),
+				style.SingleLine(true),
+			)
+		}).OnClick(func() {
+			s.zoomDAGCanvasAt(1.0, d.lastCanvasRect.W*0.5, d.lastCanvasRect.H*0.5)
+		})
+
+		s.wbGhostIconBtn("dag-ctrl-zoom-in", func() string {
+			if s.isZH() {
+				return "放大"
+			}
+			return "Zoom in"
+		}, func() *ui.SVG { return kubai.ZoomIn() }, nil, false).OnClick(func() {
+			s.zoomDAGCanvasAt(d.scale*1.15, d.lastCanvasRect.W*0.5, d.lastCanvasRect.H*0.5)
+		})
+
+		ui.Box().Style(style.Width(1), style.Height(15), style.Background(func() style.Color { return s.pal().BorderSubtle }), style.NoShrink(true))
+
+		ui.Text(func() string {
+			_ = wrx.dagRev.Get()
+			if s.isZH() {
+				return fmt.Sprintf("%d 节点 · %d 连线", len(d.workflow.Nodes), len(d.workflow.Edges))
+			}
+			return fmt.Sprintf("%d nodes · %d edges", len(d.workflow.Nodes), len(d.workflow.Edges))
+		}).Style(
+			style.FontFeatures("tnum"), style.FontSize(10.5),
+			style.TextColor(func() style.Color { return s.pal().TextSubtle }),
+			style.Padding(0, 5), style.SingleLine(true),
+		)
 	})
 }
 
@@ -1460,7 +1804,7 @@ func (s *desktop) hitTestDAGCanvas(sx, sy float32) (kind string, nodeID string, 
 	}
 
 	// 2. Output & Input ports (topmost order — reverse slice order).
-	hitR2 := (dagPortHitR / max(sc, 0.5))
+	hitR2 := dagPortHitR / max(sc, 0.5)
 	hitR2 *= hitR2
 	for i := len(d.workflow.Nodes) - 1; i >= 0; i-- {
 		n := d.workflow.Nodes[i]
@@ -1555,61 +1899,145 @@ func (s *desktop) panToMinimapPoint(sx, sy float32) {
 	wy := minY + (sy-oy)/ms
 	d.panX = d.lastCanvasRect.W*0.5 - wx*d.scale
 	d.panY = d.lastCanvasRect.H*0.5 - wy*d.scale
+	s.bumpDAGCanvas()
 }
 
-func (s *desktop) renderNativeDAGCanvas(c *ui.Context, p palette, zh bool) {
+func (s *desktop) renderNativeDAGCanvas() {
 	d := &s.workbench.dag
-	canvas := ui.Box(c.Key("dag-native-canvas")).Absolute().Left(0).Top(0).Right(0).Bottom(0).Focusable()
-	rNow := canvas.Bounds()
-	if rNow.W > 60 && rNow.H > 60 {
-		d.lastCanvasRect = rNow
-		if d.needsFit {
-			s.fitAndCenterDAGCanvas(rNow)
-		}
-	}
+	wrx := s.wbRx()
 
-	// Cursor feedback based on active gesture & hover target.
-	switch {
-	case d.gesture == dagGesturePan:
-		canvas.Cursor(ui.CursorGrabbing)
-	case d.gesture == dagGestureConnect || d.hoveredOutNodeID != "":
-		canvas.Cursor(ui.CursorCrosshair)
-	case d.gesture == dagGestureNodeDrag:
-		canvas.Cursor(ui.CursorGrabbing)
-	case d.hoveredNodeID != "" || d.hoveredEdgeIdx >= 0:
+	canvas := ui.Box().Key("dag-native-canvas").Focusable().Style(
+		style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
+		style.Cursor(func() style.CursorShape {
+			_ = wrx.dagCanvasRev.Get()
+			_ = wrx.dagRev.Get()
+			switch {
+			case d.gesture == dagGesturePan:
+				return style.CursorGrabbing
+			case d.gesture == dagGestureConnect || d.hoveredOutNodeID != "":
+				return style.CursorCrosshair
+			case d.gesture == dagGestureNodeDrag:
+				return style.CursorGrabbing
+			case d.hoveredNodeID != "" || d.hoveredEdgeIdx >= 0:
+				if d.locked {
+					return style.CursorPointer
+				}
+				return style.CursorGrab
+			case !d.locked:
+				return style.CursorGrab
+			default:
+				return style.CursorDefault
+			}
+		}),
+	)
+
+	// Track canvas layout box and run deferred initial fit once real bounds arrive.
+	canvasSz := canvas.Size()
+	ui.Watch(canvasSz.Get, func(sz, _ ui.Size) {
+		rNow := canvas.LayoutBounds()
+		if rNow.W <= 0 && sz.Width > 0 {
+			rNow = ui.Rect{W: sz.Width, H: sz.Height}
+		}
+		if rNow.W > 60 && rNow.H > 60 {
+			d.lastCanvasRect = rNow
+			if d.needsFit {
+				s.fitAndCenterDAGCanvas(rNow)
+			}
+		}
+	})
+
+	// Repaint GPU canvas whenever DAG data, camera/hover/drag, palette, or language changes.
+	ui.Effect(func() {
+		_ = wrx.dagCanvasRev.Get()
+		_ = wrx.dagRev.Get()
+		_ = s.pal()
+		_ = s.isZH()
+		_ = canvasSz.Get()
+		canvas.Repaint()
+	})
+
+	// Wheel / touchpad scroll zoom
+	canvas.OnScroll(func(ev ui.ScrollEvent) bool {
 		if d.locked {
-			canvas.Cursor(ui.CursorPointer)
-		} else {
-			canvas.Cursor(ui.CursorGrab)
+			return true
 		}
-	case !d.locked:
-		canvas.Cursor(ui.CursorGrab)
-	default:
-		canvas.Cursor(ui.CursorDefault)
-	}
+		factor := float32(math.Exp(float64(-ev.DY * 0.0018)))
+		s.zoomDAGCanvasAt(d.scale*factor, ev.X, ev.Y)
+		return true
+	})
 
-	// Unified GPU Canvas Pointer, Wheel & Pinch Input Handler
-	canvas.HandleInput(func(ev ui.InputEvent) bool {
+	// Trackpad pinch zoom
+	canvas.OnPinch(func(ev ui.Pinch) {
+		if d.locked {
+			return
+		}
+		s.zoomDAGCanvasAt(d.scale*ev.Scale, ev.X, ev.Y)
+	})
+
+	// Idle pointer hover tracking (no button pressed)
+	canvas.OnPointerMove(func(x, y float32) {
+		if d.gesture != dagGestureNone {
+			return
+		}
+		hitKind, hitNode, hitPort, hitEdge := s.hitTestDAGCanvas(x, y)
+		prevNode := d.hoveredNodeID
+		prevEdge := d.hoveredEdgeIdx
+		prevOutNode := d.hoveredOutNodeID
+		prevOutPort := d.hoveredOutPort
+		prevInNode := d.hoveredInNodeID
+
+		d.hoveredNodeID = ""
+		d.hoveredEdgeIdx = -1
+		d.hoveredOutNodeID = ""
+		d.hoveredOutPort = ""
+		d.hoveredInNodeID = ""
+		switch hitKind {
+		case "out_port":
+			d.hoveredOutNodeID = hitNode
+			d.hoveredOutPort = hitPort
+			d.hoveredNodeID = hitNode
+		case "in_port":
+			d.hoveredInNodeID = hitNode
+			d.hoveredNodeID = hitNode
+		case "node":
+			d.hoveredNodeID = hitNode
+		case "edge":
+			d.hoveredEdgeIdx = hitEdge
+		}
+		if d.hoveredNodeID != prevNode || d.hoveredEdgeIdx != prevEdge ||
+			d.hoveredOutNodeID != prevOutNode || d.hoveredOutPort != prevOutPort ||
+			d.hoveredInNodeID != prevInNode {
+			s.bumpDAGCanvas()
+		}
+	})
+
+	canvas.OnHover(func(in bool) {
+		if !in && d.gesture == dagGestureNone {
+			if d.hoveredNodeID != "" || d.hoveredEdgeIdx != -1 || d.hoveredOutNodeID != "" || d.hoveredInNodeID != "" {
+				d.hoveredNodeID = ""
+				d.hoveredEdgeIdx = -1
+				d.hoveredOutNodeID = ""
+				d.hoveredOutPort = ""
+				d.hoveredInNodeID = ""
+				s.bumpDAGCanvas()
+			}
+		}
+	})
+
+	// Unified GPU Canvas Pointer Press / Drag / Connect / Release state machine
+	canvas.OnPointer(func(ev ui.PointerEvent) {
+		// Ensure lastCanvasRect is fresh before any hit-test or context menu positioning.
+		if b := canvas.LayoutBounds(); b.W > 60 && b.H > 60 {
+			d.lastCanvasRect = b
+		}
 		switch ev.Kind {
-		case ui.InputScroll:
-			if d.locked {
-				return true
-			}
-			factor := float32(math.Exp(float64(-ev.DY * 0.0018)))
-			s.zoomDAGCanvasAt(d.scale*factor, ev.X, ev.Y)
-			return true
-
-		case ui.InputZoom:
-			if d.locked {
-				return true
-			}
-			s.zoomDAGCanvasAt(d.scale*ev.Scale, ev.X, ev.Y)
-			return true
-
-		case ui.InputPointerDown:
+		case ui.PointerPress:
 			d.addMenuOpen = false
+			wrx.dagAddMenuOpen.Set(false)
 			d.inspRunnerMenuOpen = false
+			wrx.dagInspRunnerMenuOpen.Set(false)
 			d.ctxMenuOpen = false
+			wrx.dagCtxMenuOpen.Set(false)
 			d.hasGuideX = false
 			d.hasGuideY = false
 
@@ -1623,6 +2051,7 @@ func (s *desktop) renderNativeDAGCanvas(c *ui.Context, p palette, zh bool) {
 				d.ctxMenuEdgeIdx = hitEdge
 				d.ctxMenuGen++
 				d.ctxMenuOpen = true
+				wrx.dagCtxMenuOpen.Set(true)
 				switch hitKind {
 				case "node", "in_port", "out_port":
 					d.selectedNodeID = hitNode
@@ -1634,18 +2063,20 @@ func (s *desktop) renderNativeDAGCanvas(c *ui.Context, p palette, zh bool) {
 					d.selectedEdgeIdx = hitEdge
 					d.launchMsg = ""
 				}
-				return true
+				s.bumpDAG()
+				return
 			}
 
 			// Middle mouse button always pans.
 			if ev.Button == 2 && !d.locked {
 				d.gesture = dagGesturePan
-				d.dragStartX, d.dragStartY = ev.X, ev.Y
+				d.dragStartX, d.dragStartY = ev.Window.X, ev.Window.Y
 				d.dragOrigPanX, d.dragOrigPanY = d.panX, d.panY
-				return true
+				s.bumpDAGCanvas()
+				return
 			}
 			if ev.Button != 0 {
-				return false
+				return
 			}
 
 			hitKind, hitNode, hitPort, hitEdge := s.hitTestDAGCanvas(ev.X, ev.Y)
@@ -1653,7 +2084,7 @@ func (s *desktop) renderNativeDAGCanvas(c *ui.Context, p palette, zh bool) {
 			case "minimap":
 				d.gesture = dagGestureMinimap
 				s.panToMinimapPoint(ev.X, ev.Y)
-				return true
+				return
 
 			case "out_port":
 				if !d.locked {
@@ -1663,11 +2094,13 @@ func (s *desktop) renderNativeDAGCanvas(c *ui.Context, p palette, zh bool) {
 					d.connectCurX = (ev.X - d.panX) / d.scale
 					d.connectCurY = (ev.Y - d.panY) / d.scale
 					d.connectSnapNodeID = ""
-					return true
+					s.bumpDAGCanvas()
+					return
 				}
 				d.selectedNodeID = hitNode
 				d.selectedEdgeIdx = -1
-				return true
+				s.bumpDAG()
+				return
 
 			case "node", "in_port":
 				d.selectedNodeID = hitNode
@@ -1678,32 +2111,36 @@ func (s *desktop) renderNativeDAGCanvas(c *ui.Context, p palette, zh bool) {
 						d.gesture = dagGestureNone
 						s.openDAGNodeThread(d.activeRun.Caller.ThreadID, d.activeRun.Run.ProjectID)
 					}
-					return true
+					s.bumpDAG()
+					return
 				}
 				if ev.Clicks >= 2 && d.activeRun != nil {
 					d.gesture = dagGestureNone
 					s.openDAGNodeByCurrentMode(d.activeRun.Run.ID, hitNode)
-					return true
+					s.bumpDAG()
+					return
 				}
 				if !d.locked {
 					for _, n := range d.workflow.Nodes {
 						if n.ID == hitNode {
 							d.gesture = dagGestureNodeDrag
 							d.dragNodeID = hitNode
-							d.dragStartX, d.dragStartY = ev.X, ev.Y
+							d.dragStartX, d.dragStartY = ev.Window.X, ev.Window.Y
 							d.dragOrigNodeX, d.dragOrigNodeY = n.X, n.Y
 							d.dragMoved = false
 							break
 						}
 					}
 				}
-				return true
+				s.bumpDAG()
+				return
 
 			case "edge":
 				d.selectedNodeID = ""
 				d.selectedEdgeIdx = hitEdge
 				d.launchMsg = ""
-				return true
+				s.bumpDAG()
+				return
 
 			default:
 				d.selectedNodeID = ""
@@ -1711,26 +2148,32 @@ func (s *desktop) renderNativeDAGCanvas(c *ui.Context, p palette, zh bool) {
 				d.launchMsg = ""
 				if !d.locked {
 					d.gesture = dagGesturePan
-					d.dragStartX, d.dragStartY = ev.X, ev.Y
+					d.dragStartX, d.dragStartY = ev.Window.X, ev.Window.Y
 					d.dragOrigPanX, d.dragOrigPanY = d.panX, d.panY
 				}
-				return true
+				s.bumpDAG()
+				return
 			}
 
-		case ui.InputPointerMove:
+		case ui.PointerMove:
 			switch d.gesture {
 			case dagGestureMinimap:
 				s.panToMinimapPoint(ev.X, ev.Y)
-				return true
+				return
 
 			case dagGesturePan:
-				d.panX = d.dragOrigPanX + (ev.X - d.dragStartX)
-				d.panY = d.dragOrigPanY + (ev.Y - d.dragStartY)
-				return true
+				d.panX = d.dragOrigPanX + (ev.Window.X - d.dragStartX)
+				d.panY = d.dragOrigPanY + (ev.Window.Y - d.dragStartY)
+				s.bumpDAGCanvas()
+				return
 
 			case dagGestureNodeDrag:
-				dx := (ev.X - d.dragStartX) / d.scale
-				dy := (ev.Y - d.dragStartY) / d.scale
+				sc := d.scale
+				if sc <= 0 {
+					sc = 1
+				}
+				dx := (ev.Window.X - d.dragStartX) / sc
+				dy := (ev.Window.Y - d.dragStartY) / sc
 				if dx*dx+dy*dy > 4 {
 					d.dragMoved = true
 				}
@@ -1763,11 +2206,16 @@ func (s *desktop) renderNativeDAGCanvas(c *ui.Context, p palette, zh bool) {
 						break
 					}
 				}
-				return true
+				s.bumpDAGCanvas()
+				return
 
 			case dagGestureConnect:
-				wx := (ev.X - d.panX) / d.scale
-				wy := (ev.Y - d.panY) / d.scale
+				sc := d.scale
+				if sc <= 0 {
+					sc = 1
+				}
+				wx := (ev.X - d.panX) / sc
+				wy := (ev.Y - d.panY) / sc
 				d.connectCurX = wx
 				d.connectCurY = wy
 				d.connectSnapNodeID = ""
@@ -1786,50 +2234,34 @@ func (s *desktop) renderNativeDAGCanvas(c *ui.Context, p palette, zh bool) {
 						d.connectSnapNodeID = n.ID
 					}
 				}
-				return true
-
-			default:
-				// Idle hover tracking for crisp hover borders & port cursor feedback.
-				hitKind, hitNode, hitPort, hitEdge := s.hitTestDAGCanvas(ev.X, ev.Y)
-				d.hoveredNodeID = ""
-				d.hoveredEdgeIdx = -1
-				d.hoveredOutNodeID = ""
-				d.hoveredOutPort = ""
-				d.hoveredInNodeID = ""
-				switch hitKind {
-				case "out_port":
-					d.hoveredOutNodeID = hitNode
-					d.hoveredOutPort = hitPort
-					d.hoveredNodeID = hitNode
-				case "in_port":
-					d.hoveredInNodeID = hitNode
-					d.hoveredNodeID = hitNode
-				case "node":
-					d.hoveredNodeID = hitNode
-				case "edge":
-					d.hoveredEdgeIdx = hitEdge
-				}
-				return false
+				s.bumpDAGCanvas()
+				return
 			}
 
-		case ui.InputPointerUp:
+		case ui.PointerRelease, ui.PointerCancel:
 			if ev.Button == 1 {
-				return true
+				return
 			}
 			g := d.gesture
 			d.gesture = dagGestureNone
 			d.hasGuideX = false
 			d.hasGuideY = false
-			if ev.Canceled {
-				return true
+			if ev.Kind == ui.PointerCancel {
+				d.connectFromNodeID = ""
+				d.connectFromPort = ""
+				d.connectSnapNodeID = ""
+				s.bumpDAGCanvas()
+				return
 			}
 			switch g {
 			case dagGestureNodeDrag:
 				if d.dragMoved {
 					d.dirty = true
 					s.saveDAGWorkflow(false)
+				} else {
+					s.bumpDAGCanvas()
 				}
-				return true
+				return
 
 			case dagGestureConnect:
 				targetID := d.connectSnapNodeID
@@ -1845,6 +2277,7 @@ func (s *desktop) renderNativeDAGCanvas(c *ui.Context, p palette, zh bool) {
 					if existsIdx >= 0 {
 						d.selectedNodeID = ""
 						d.selectedEdgeIdx = existsIdx
+						s.bumpDAG()
 					} else {
 						d.workflow.Edges = append(d.workflow.Edges, app.DAGEdge{
 							From:     d.connectFromNodeID,
@@ -1872,42 +2305,48 @@ func (s *desktop) renderNativeDAGCanvas(c *ui.Context, p palette, zh bool) {
 							} else {
 								s.pushErrorToast("Cycle detected: mark this edge as a Back-Edge")
 							}
+							s.bumpDAG()
 						} else {
 							d.cyclePromptEdgeIdx = -1
 							s.saveDAGWorkflow(false)
 						}
 					}
+				} else {
+					s.bumpDAGCanvas()
 				}
 				d.connectFromNodeID = ""
 				d.connectFromPort = ""
 				d.connectSnapNodeID = ""
-				return true
+				return
+
+			default:
+				s.bumpDAGCanvas()
 			}
 		}
-		return false
 	})
 
-	// ── Pure Native GPU Vector Painting Pass ──
+	// ── Pure Native GPU Vector Painting Pass (strictly .Peek() / s.palPeek() — zero tracked reads!) ──
 	canvas.Draw(func(pt *ui.Painter, r ui.Rect) {
 		if r.W <= 2 || r.H <= 2 {
 			return
 		}
+		p := s.palPeek()
+		zh := ui.Untrack(s.isZH)
 		pt.Clip(r, 0, func() {
 			s.paintDAGCanvasBackdropAndGrid(pt, r, p)
-			s.paintDAGWorldLayer(pt, r, p)
+			s.paintDAGWorldLayer(pt, r, p, zh)
 			if r.W > 360 && r.H > 220 && len(d.workflow.Nodes) > 0 {
 				s.paintDAGMinimap(pt, r, p)
 			}
 		})
 	})
-	_ = zh
 }
 
 func (s *desktop) paintDAGCanvasBackdropAndGrid(pt *ui.Painter, r ui.Rect, p palette) {
 	d := &s.workbench.dag
 	// Rich, theme-native studio backdrop (opaque deep cosmic dark or crisp luminous light)
 	// without mixing translucent white Surface RGB channels into dark mode.
-	var bgTop, bgBot ui.Color
+	var bgTop, bgBot style.Color
 	if p.Dark {
 		bgTop = p.Canvas
 		bgBot = p.Bg2
@@ -1915,8 +2354,8 @@ func (s *desktop) paintDAGCanvasBackdropAndGrid(pt *ui.Painter, r ui.Rect, p pal
 			bgBot = p.Canvas
 		}
 	} else {
-		bgTop = p.Canvas.Mix(ui.Hex("#FFFFFF"), 0.55)
-		bgBot = p.Bg2.Mix(ui.Hex("#FFFFFF"), 0.45)
+		bgTop = p.Canvas.Mix(style.Hex("#FFFFFF"), 0.55)
+		bgBot = p.Bg2.Mix(style.Hex("#FFFFFF"), 0.45)
 	}
 	pt.FillGradient(r, ui.LinearGradient{
 		Angle: 145,
@@ -1947,11 +2386,11 @@ func (s *desktop) paintDAGCanvasBackdropAndGrid(pt *ui.Painter, r ui.Rect, p pal
 		offY += step
 	}
 
-	dotCol := ui.RGBA(255, 255, 255, 0.085)
-	majorCol := ui.RGBA(255, 255, 255, 0.165)
+	dotCol := style.RGBA(255, 255, 255, 0.085)
+	majorCol := style.RGBA(255, 255, 255, 0.165)
 	if !p.Dark {
-		dotCol = ui.RGBA(46, 42, 92, 0.14)
-		majorCol = ui.RGBA(46, 42, 92, 0.25)
+		dotCol = style.RGBA(46, 42, 92, 0.14)
+		majorCol = style.RGBA(46, 42, 92, 0.25)
 	}
 	majorStep := step * 4
 	mOffX := float32(math.Mod(float64(d.panX), float64(majorStep)))
@@ -1977,16 +2416,16 @@ func (s *desktop) paintDAGCanvasBackdropAndGrid(pt *ui.Painter, r ui.Rect, p pal
 	}
 }
 
-func (s *desktop) paintDAGWorldLayer(pt *ui.Painter, r ui.Rect, p palette) {
+func (s *desktop) paintDAGWorldLayer(pt *ui.Painter, r ui.Rect, p palette, zh bool) {
 	d := &s.workbench.dag
 	sc := d.scale
 	if sc <= 0 {
 		sc = 1
 	}
 
-	// MyGo Transform.Then applies t first, then next: scale first, then translate.
+	// MyGo Matrix.Then applies t first, then next: scale first, then translate.
 	worldTransform := ui.Scaling(sc, sc).Then(ui.Translation(r.X+d.panX, r.Y+d.panY))
-	pt.Transform(worldTransform, 0, 0, func() {
+	pt.Transform(worldTransform.Around(0, 0), func() {
 		nodeByID := make(map[string]app.DAGNode, len(d.workflow.Nodes))
 		for _, n := range d.workflow.Nodes {
 			nodeByID[n.ID] = n
@@ -2010,13 +2449,13 @@ func (s *desktop) paintDAGWorldLayer(pt *ui.Painter, r ui.Rect, p palette) {
 		// 2. Bezier Edges + Directional Arrowheads + Midpoint Condition Pills
 		masterR, masterRoots, hasMaster := s.dagMasterCardSpec()
 		if hasMaster {
-			masterCol := ui.Hex("#6366F1")
+			masterCol := style.Hex("#6366F1")
 			if p.Dark {
-				masterCol = ui.Hex("#A5B4FC")
+				masterCol = style.Hex("#A5B4FC")
 			}
-			dispatchLbl := "主控调度"
-			if !s.isZH() {
-				dispatchLbl = "dispatch"
+			dispatchLbl := "dispatch"
+			if zh {
+				dispatchLbl = "主控调度"
 			}
 			mx1 := masterR.X + masterR.W
 			my1 := masterR.Y + masterR.H*0.5
@@ -2068,25 +2507,25 @@ func (s *desktop) paintDAGWorldLayer(pt *ui.Painter, r ui.Rect, p palette) {
 
 		// 4. GPU-Rendered DAG Node Cards (paint selected node last so its shadow & glow sit on top)
 		if hasMaster && d.selectedNodeID != dagMasterNodeID {
-			s.paintDAGMasterCard(pt, p, masterR, false)
+			s.paintDAGMasterCard(pt, p, masterR, false, zh)
 		}
 		for _, n := range d.workflow.Nodes {
 			if n.ID == d.selectedNodeID {
 				continue
 			}
-			s.paintDAGNodeCard(pt, p, n, false)
+			s.paintDAGNodeCard(pt, p, n, false, zh)
 		}
 		if d.selectedNodeID == dagMasterNodeID && hasMaster {
-			s.paintDAGMasterCard(pt, p, masterR, true)
+			s.paintDAGMasterCard(pt, p, masterR, true, zh)
 		} else if d.selectedNodeID != "" {
 			if sel, ok := nodeByID[d.selectedNodeID]; ok {
-				s.paintDAGNodeCard(pt, p, sel, true)
+				s.paintDAGNodeCard(pt, p, sel, true, zh)
 			}
 		}
 	})
 }
 
-func (s *desktop) paintDAGBezierEdge(pt *ui.Painter, p palette, x1, y1, x2, y2 float32, label string, srcColor ui.Color, selected, hovered, preview, backEdge, invalid bool) {
+func (s *desktop) paintDAGBezierEdge(pt *ui.Painter, p palette, x1, y1, x2, y2 float32, label string, srcColor style.Color, selected, hovered, preview, backEdge, invalid bool) {
 	c1x, c1y, c2x, c2y := dagEdgeControlPoints(x1, y1, x2, y2)
 
 	var path ui.Path
@@ -2154,25 +2593,28 @@ func (s *desktop) paintDAGBezierEdge(pt *ui.Painter, p palette, x1, y1, x2, y2 f
 		return
 	}
 	mx, my := cubicBezierPoint(x1, y1, c1x, c1y, c2x, c2y, x2, y2, 0.5)
-	span := ui.Span{
-		Text:   label,
-		Font:   p.CodeFont,
-		Size:   10,
-		Weight: 580,
-		Color:  p.TextMuted,
-	}
+	txtCol := p.TextMuted
 	if selected {
-		span.Color = p.Warning
+		txtCol = p.Warning
 	} else if hovered || preview {
-		span.Color = strokeCol
+		txtCol = strokeCol
 	}
-	tw, th := pt.MeasureText(160, span)
+	span := ui.Span{
+		Text: label,
+		Style: style.Of(
+			style.Font(p.CodeFont),
+			style.FontSize(10),
+			style.FontWeight(580),
+			style.TextColor(txtCol),
+		),
+	}
+	tw, th := dagMeasureSpan(pt, span, 160)
 	pillW := clampF32(tw+18, 34, 168)
 	pillH := max(float32(21), th+6)
 	pillR := ui.Rect{X: mx - pillW*0.5, Y: my - pillH*0.5, W: pillW, H: pillH}
 	pillBg := p.PanelOpaque
 	if !p.Dark {
-		pillBg = ui.Hex("#FFFFFF")
+		pillBg = style.Hex("#FFFFFF")
 	}
 	pillBd := p.BorderStrong
 	if selected {
@@ -2182,7 +2624,7 @@ func (s *desktop) paintDAGBezierEdge(pt *ui.Painter, p palette, x1, y1, x2, y2 f
 	}
 	pt.Shadow(pillR, pillH*0.5, 0, 2, 7, 0, p.Shadow.Alpha(0.20))
 	pt.Fill(pillR, pillBg, pillH*0.5)
-	pt.Stroke(pillR, pillBd, pillH*0.5, 1)
+	pt.Border(pillR, pillBd, 1, pillH*0.5)
 	pt.Clip(pillR, pillH*0.5, func() {
 		pt.RichText(pillR.X+(pillW-tw)*0.5, pillR.Y+(pillH-th)*0.5, pillW, span)
 	})
@@ -2196,35 +2638,34 @@ func truncateRunes(s string, maxLen int) string {
 	return string(r[:maxLen]) + "…"
 }
 
-func (s *desktop) paintDAGMasterCard(pt *ui.Painter, p palette, cardR ui.Rect, selected bool) {
+func (s *desktop) paintDAGMasterCard(pt *ui.Painter, p palette, cardR ui.Rect, selected, zh bool) {
 	d := &s.workbench.dag
 	snap := d.activeRun
 	if snap == nil {
 		return
 	}
-	zh := s.isZH()
 	rtID, title, agentPill, modelEffort, channelLbl, threadID := dagCallerDisplayInfo(snap, zh)
-	masterCol := ui.Hex("#6366F1")
+	masterCol := style.Hex("#6366F1")
 	if p.Dark {
-		masterCol = ui.Hex("#A5B4FC")
+		masterCol = style.Hex("#A5B4FC")
 	}
 	hovered := d.hoveredNodeID == dagMasterNodeID
 	const cardRad float32 = 12
 
 	if selected {
 		pt.Shadow(cardR, cardRad, 0, 8, 26, 0, p.Shadow.Alpha(0.32))
-		pt.Stroke(insetRect(cardR, -2.5), masterCol.Alpha(0.34), cardRad+2.5, 3.0)
+		pt.Border(insetRect(cardR, -2.5), masterCol.Alpha(0.34), 3.0, cardRad+2.5)
 	} else if hovered {
 		pt.Shadow(cardR, cardRad, 0, 8, 22, 0, masterCol.Alpha(0.24))
 	} else {
 		pt.Shadow(cardR, cardRad, 0, 5, 16, 0, p.Shadow.Alpha(0.18))
 	}
 
-	cardBg := ui.Hex("#FFFFFF")
+	cardBg := style.Hex("#FFFFFF")
 	if p.Dark {
-		cardBg = p.PanelOpaque.Mix(ui.Hex("#26224A"), 0.28)
+		cardBg = p.PanelOpaque.Mix(style.Hex("#26224A"), 0.28)
 		if p.Mono {
-			cardBg = p.PanelOpaque.Mix(ui.Hex("#2A2A30"), 0.35)
+			cardBg = p.PanelOpaque.Mix(style.Hex("#2A2A30"), 0.35)
 		}
 	}
 	pt.Fill(cardR, cardBg, cardRad)
@@ -2250,7 +2691,7 @@ func (s *desktop) paintDAGMasterCard(pt *ui.Painter, p palette, cardR ui.Rect, s
 
 		icBox := ui.Rect{X: cardR.X + 10, Y: cardR.Y + 9, W: 22, H: 22}
 		pt.Fill(icBox, masterCol.Alpha(0.18), 6)
-		pt.Stroke(icBox, masterCol.Alpha(0.38), 6, 1)
+		pt.Border(icBox, masterCol.Alpha(0.38), 1, 6)
 		if logoSVG != nil {
 			pt.Icon(logoSVG, insetRect(icBox, 4.5), masterCol)
 		} else {
@@ -2261,19 +2702,19 @@ func (s *desktop) paintDAGMasterCard(pt *ui.Painter, p palette, cardR ui.Rect, s
 		if zh {
 			badgeText = "主控"
 		}
-		badgeSpan := ui.Span{Text: badgeText, Size: 9.5, Weight: 680, Color: masterCol}
-		bw, bh := pt.MeasureText(80, badgeSpan)
+		badgeSpan := ui.Span{Text: badgeText, Style: style.Of(style.FontSize(9.5), style.FontWeight(680), style.TextColor(masterCol))}
+		bw, bh := dagMeasureSpan(pt, badgeSpan, 80)
 		badgeW := bw + 12
 		badgeH := float32(18)
 		badgeR := ui.Rect{X: cardR.X + cardR.W - badgeW - 10, Y: cardR.Y + 11, W: badgeW, H: badgeH}
 		pt.Fill(badgeR, masterCol.Alpha(0.15), 9)
-		pt.Stroke(badgeR, masterCol.Alpha(0.38), 9, 1)
+		pt.Border(badgeR, masterCol.Alpha(0.38), 1, 9)
 		pt.RichText(badgeR.X+6, badgeR.Y+(badgeH-bh)*0.5, badgeW, badgeSpan)
 
 		titleX := cardR.X + 38
 		titleMaxW := max(float32(40), badgeR.X-titleX-8)
-		titleSpan := ui.Span{Text: truncateRunes(title, 18), Font: p.UIFont, Size: 12.2, Weight: 660, Color: p.Text}
-		_, th := pt.MeasureText(titleMaxW, titleSpan)
+		titleSpan := ui.Span{Text: truncateRunes(title, 18), Style: style.Of(style.Font(p.UIFont), style.FontSize(12.2), style.FontWeight(660), style.TextColor(p.Text))}
+		_, th := dagMeasureSpan(pt, titleSpan, titleMaxW)
 		pt.Clip(ui.Rect{X: titleX, Y: cardR.Y + 6, W: titleMaxW, H: 28}, 0, func() {
 			pt.RichText(titleX, cardR.Y+2+(dagNodeHeaderH-th)*0.5, titleMaxW, titleSpan)
 		})
@@ -2281,15 +2722,15 @@ func (s *desktop) paintDAGMasterCard(pt *ui.Painter, p palette, cardR ui.Rect, s
 		// Prominent Master Agent + Model + Effort Row
 		rowY := cardR.Y + dagNodeHeaderH + 7
 		curX := cardR.X + 12
-		aSpan := ui.Span{Text: agentPill, Font: p.CodeFont, Size: 9.8, Weight: 660, Color: masterCol}
-		aw, ah := pt.MeasureText(120, aSpan)
+		aSpan := ui.Span{Text: agentPill, Style: style.Of(style.Font(p.CodeFont), style.FontSize(9.8), style.FontWeight(660), style.TextColor(masterCol))}
+		aw, ah := dagMeasureSpan(pt, aSpan, 120)
 		apW := aw + 12
 		if logoSVG != nil {
 			apW += 13
 		}
 		aPill := ui.Rect{X: curX, Y: rowY, W: apW, H: 20}
 		pt.Fill(aPill, masterCol.Alpha(0.13), 5.5)
-		pt.Stroke(aPill, masterCol.Alpha(0.35), 5.5, 1)
+		pt.Border(aPill, masterCol.Alpha(0.35), 1, 5.5)
 		tx := aPill.X + 6
 		if logoSVG != nil {
 			pt.Icon(logoSVG, ui.Rect{X: aPill.X + 5, Y: aPill.Y + 4.5, W: 11, H: 11}, masterCol)
@@ -2301,12 +2742,12 @@ func (s *desktop) paintDAGMasterCard(pt *ui.Painter, p palette, cardR ui.Rect, s
 		if modelEffort != "" {
 			availW := cardR.X + cardR.W - 12 - curX
 			if availW > 36 {
-				mSpan := ui.Span{Text: truncateRunes(modelEffort, int(max(10, availW/5.8))), Font: p.CodeFont, Size: 9.4, Weight: 600, Color: p.Text}
-				mw, mh := pt.MeasureText(availW-8, mSpan)
+				mSpan := ui.Span{Text: truncateRunes(modelEffort, int(max(10, availW/5.8))), Style: style.Of(style.Font(p.CodeFont), style.FontSize(9.4), style.FontWeight(600), style.TextColor(p.Text))}
+				mw, mh := dagMeasureSpan(pt, mSpan, availW-8)
 				mW := min(availW, mw+11)
 				mPill := ui.Rect{X: curX, Y: rowY, W: mW, H: 20}
 				pt.Fill(mPill, p.Surface, 5.5)
-				pt.Stroke(mPill, p.BorderSubtle, 5.5, 1)
+				pt.Border(mPill, p.BorderSubtle, 1, 5.5)
 				pt.Clip(mPill, 5.5, func() {
 					pt.RichText(mPill.X+5.5, mPill.Y+(20-mh)*0.5, mW-7, mSpan)
 				})
@@ -2322,22 +2763,24 @@ func (s *desktop) paintDAGMasterCard(pt *ui.Painter, p palette, cardR ui.Rect, s
 			descR := ui.Rect{X: cardR.X + 12, Y: cardR.Y + dagNodeHeaderH + 33, W: cardR.W - 24, H: 36}
 			pt.Clip(descR, 0, func() {
 				pt.RichText(descR.X, descR.Y, descR.W, ui.Span{
-					Text:   truncateRunes(goalText, 46),
-					Font:   p.UIFont,
-					Size:   10.8,
-					Weight: 430,
-					Color:  p.TextMuted,
+					Text: truncateRunes(goalText, 46),
+					Style: style.Of(
+						style.Font(p.UIFont),
+						style.FontSize(10.8),
+						style.FontWeight(430),
+						style.TextColor(p.TextMuted),
+					),
 				})
 			})
 		}
 
 		// Bottom strip: channel + click hint
 		metaY := cardR.Y + cardR.H - 25
-		chSpan := ui.Span{Text: channelLbl, Font: p.CodeFont, Size: 9.2, Weight: 580, Color: p.TextSubtle}
-		cw, ch := pt.MeasureText(120, chSpan)
+		chSpan := ui.Span{Text: channelLbl, Style: style.Of(style.Font(p.CodeFont), style.FontSize(9.2), style.FontWeight(580), style.TextColor(p.TextSubtle))}
+		cw, ch := dagMeasureSpan(pt, chSpan, 120)
 		chR := ui.Rect{X: cardR.X + 12, Y: metaY, W: cw + 10, H: 18}
 		pt.Fill(chR, p.Surface, 5)
-		pt.Stroke(chR, p.BorderSubtle, 5, 1)
+		pt.Border(chR, p.BorderSubtle, 1, 5)
 		pt.RichText(chR.X+5, chR.Y+(18-ch)*0.5, cw+2, chSpan)
 
 		if threadID != "" {
@@ -2345,8 +2788,8 @@ func (s *desktop) paintDAGMasterCard(pt *ui.Painter, p palette, cardR ui.Rect, s
 			if zh {
 				hint = "双击看主控对话 →"
 			}
-			hSpan := ui.Span{Text: hint, Font: p.UIFont, Size: 9.4, Weight: 560, Color: masterCol}
-			hw, hh := pt.MeasureText(120, hSpan)
+			hSpan := ui.Span{Text: hint, Style: style.Of(style.Font(p.UIFont), style.FontSize(9.4), style.FontWeight(560), style.TextColor(masterCol))}
+			hw, hh := dagMeasureSpan(pt, hSpan, 120)
 			pt.RichText(cardR.X+cardR.W-hw-12, metaY+(18-hh)*0.5, hw+2, hSpan)
 		}
 	})
@@ -2357,7 +2800,7 @@ func (s *desktop) paintDAGMasterCard(pt *ui.Painter, p palette, cardR ui.Rect, s
 		bdCol = masterCol
 		bdW = 2.1
 	}
-	pt.Stroke(cardR, bdCol, cardRad, bdW)
+	pt.Border(cardR, bdCol, bdW, cardRad)
 
 	// Right-side dispatch port dot
 	ox, oy := cardR.X+cardR.W, cardR.Y+cardR.H*0.5
@@ -2366,7 +2809,7 @@ func (s *desktop) paintDAGMasterCard(pt *ui.Painter, p palette, cardR ui.Rect, s
 	pt.StrokePath(oStroke.Circle(ox, oy, dagPortDrawR), 2.0, cardBg)
 }
 
-func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, selected bool) {
+func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, selected, zh bool) {
 	d := &s.workbench.dag
 	vis := resolveDAGKindVisual(n.Kind, p)
 	nh := dagNodeHeight(n)
@@ -2384,13 +2827,13 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 	// 1. Ambient Elevation Shadow + Selection Halo
 	if selected {
 		pt.Shadow(cardR, cardRad, 0, 8, 26, 0, p.Shadow.Alpha(0.32))
-		pt.Stroke(insetRect(cardR, -2.5), p.Accent.Alpha(0.28), cardRad+2.5, 3.0)
+		pt.Border(insetRect(cardR, -2.5), p.Accent.Alpha(0.28), 3.0, cardRad+2.5)
 	} else if hasLive && (liveNS.State == string(tern.NodeRunning) || liveNS.State == string(tern.NodeWaitingHuman)) {
 		pt.Shadow(cardR, cardRad, 0, 8, 24, 0, liveCol.Alpha(0.28))
-		pt.Stroke(insetRect(cardR, -2.0), liveCol.Alpha(0.34), cardRad+2.0, 2.4)
+		pt.Border(insetRect(cardR, -2.0), liveCol.Alpha(0.34), 2.4, cardRad+2.0)
 	} else if snapTarget {
 		pt.Shadow(cardR, cardRad, 0, 8, 22, 0, p.Accent.Alpha(0.26))
-		pt.Stroke(insetRect(cardR, -2), p.Accent.Alpha(0.45), cardRad+2, 2.5)
+		pt.Border(insetRect(cardR, -2), p.Accent.Alpha(0.45), 2.5, cardRad+2)
 	} else if hovered {
 		pt.Shadow(cardR, cardRad, 0, 8, 22, 0, p.Shadow.Alpha(0.24))
 	} else {
@@ -2398,11 +2841,11 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 	}
 
 	// 2. Card Base Fill (deep crisp obsidian in dark mode, pure crisp white in light mode)
-	cardBg := ui.Hex("#FFFFFF")
+	cardBg := style.Hex("#FFFFFF")
 	if p.Dark {
-		cardBg = p.PanelOpaque.Mix(ui.Hex("#26224A"), 0.22)
+		cardBg = p.PanelOpaque.Mix(style.Hex("#26224A"), 0.22)
 		if p.Mono {
-			cardBg = p.PanelOpaque.Mix(ui.Hex("#2A2A30"), 0.35)
+			cardBg = p.PanelOpaque.Mix(style.Hex("#2A2A30"), 0.35)
 		}
 	}
 	pt.Fill(cardR, cardBg, cardRad)
@@ -2436,10 +2879,10 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 			}
 		}
 
-		// Header icon tile (22x22): prefer actual Agent brand logo so Claude / Pi / Codex / AGY are recognizable at a glance.
+		// Header icon tile (22x22)
 		icBox := ui.Rect{X: cardR.X + 10, Y: cardR.Y + 9, W: 22, H: 22}
 		pt.Fill(icBox, vis.color.Alpha(0.16), 6)
-		pt.Stroke(icBox, vis.color.Alpha(0.32), 6, 1)
+		pt.Border(icBox, vis.color.Alpha(0.32), 1, 6)
 		if logoSVG != nil {
 			pt.Icon(logoSVG, insetRect(icBox, 4.5), vis.color)
 		} else {
@@ -2462,13 +2905,13 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 				badgeText = fmt.Sprintf("%s #%d", liveLabel, liveNS.Attempts)
 			}
 		}
-		badgeSpan := ui.Span{Text: badgeText, Size: 9.5, Weight: 650, Color: badgeColor}
-		bw, bh := pt.MeasureText(110, badgeSpan)
+		badgeSpan := ui.Span{Text: badgeText, Style: style.Of(style.FontSize(9.5), style.FontWeight(650), style.TextColor(badgeColor))}
+		bw, bh := dagMeasureSpan(pt, badgeSpan, 110)
 		badgeW := bw + 12
 		badgeH := float32(18)
 		badgeR := ui.Rect{X: cardR.X + cardR.W - badgeW - 10, Y: cardR.Y + 11, W: badgeW, H: badgeH}
 		pt.Fill(badgeR, badgeColor.Alpha(0.14), 9)
-		pt.Stroke(badgeR, badgeColor.Alpha(0.32), 9, 1)
+		pt.Border(badgeR, badgeColor.Alpha(0.32), 1, 9)
 		pt.RichText(badgeR.X+6, badgeR.Y+(badgeH-bh)*0.5, badgeW, badgeSpan)
 
 		// Node Title (clipped cleanly between icon and badge)
@@ -2476,13 +2919,15 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 		titleMaxW := max(float32(40), badgeR.X-titleX-8)
 		titleClip := ui.Rect{X: titleX, Y: cardR.Y + 6, W: titleMaxW, H: 28}
 		titleSpan := ui.Span{
-			Text:   truncateRunes(n.Title, 18),
-			Font:   p.UIFont,
-			Size:   12.5,
-			Weight: 640,
-			Color:  p.Text,
+			Text: truncateRunes(n.Title, 18),
+			Style: style.Of(
+				style.Font(p.UIFont),
+				style.FontSize(12.5),
+				style.FontWeight(640),
+				style.TextColor(p.Text),
+			),
 		}
-		_, th := pt.MeasureText(titleMaxW, titleSpan)
+		_, th := dagMeasureSpan(pt, titleSpan, titleMaxW)
 		pt.Clip(titleClip, 0, func() {
 			pt.RichText(titleX, cardR.Y+2+(dagNodeHeaderH-th)*0.5, titleMaxW, titleSpan)
 		})
@@ -2499,16 +2944,16 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 		// Prominent Agent + Model + Effort Identity Strip (directly beneath header divider)
 		agentRowY := cardR.Y + dagNodeHeaderH + 6
 		agentCurX := bodyX
-		agentLabel := dagAgentDisplayLabel(runnerID, s.isZH())
-		aSpan := ui.Span{Text: agentLabel, Font: p.CodeFont, Size: 9.8, Weight: 650, Color: vis.color}
-		aw, ah := pt.MeasureText(118, aSpan)
+		agentLabel := dagAgentDisplayLabel(runnerID, zh)
+		aSpan := ui.Span{Text: agentLabel, Style: style.Of(style.Font(p.CodeFont), style.FontSize(9.8), style.FontWeight(650), style.TextColor(vis.color))}
+		aw, ah := dagMeasureSpan(pt, aSpan, 118)
 		aPillW := aw + 12
 		if logoSVG != nil {
 			aPillW += 13
 		}
 		aPill := ui.Rect{X: agentCurX, Y: agentRowY, W: aPillW, H: 20}
 		pt.Fill(aPill, vis.color.Alpha(0.13), 5.5)
-		pt.Stroke(aPill, vis.color.Alpha(0.34), 5.5, 1)
+		pt.Border(aPill, vis.color.Alpha(0.34), 1, 5.5)
 		atx := aPill.X + 6
 		if logoSVG != nil {
 			pt.Icon(logoSVG, ui.Rect{X: aPill.X + 5, Y: aPill.Y + 4.5, W: 11, H: 11}, vis.color)
@@ -2521,12 +2966,12 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 			availMW := cardR.X + cardR.W - 12 - agentCurX
 			if availMW > 38 {
 				mShort := truncateRunes(modelBadge, int(max(10, availMW/5.8)))
-				mSpan := ui.Span{Text: mShort, Font: p.CodeFont, Size: 9.4, Weight: 580, Color: p.Text}
-				mw, mh := pt.MeasureText(availMW-8, mSpan)
+				mSpan := ui.Span{Text: mShort, Style: style.Of(style.Font(p.CodeFont), style.FontSize(9.4), style.FontWeight(580), style.TextColor(p.Text))}
+				mw, mh := dagMeasureSpan(pt, mSpan, availMW-8)
 				mW := min(availMW, mw+11)
 				mPill := ui.Rect{X: agentCurX, Y: agentRowY, W: mW, H: 20}
 				pt.Fill(mPill, p.Surface, 5.5)
-				pt.Stroke(mPill, p.BorderSubtle, 5.5, 1)
+				pt.Border(mPill, p.BorderSubtle, 1, 5.5)
 				pt.Clip(mPill, 5.5, func() {
 					pt.RichText(mPill.X+5.5, mPill.Y+(20-mh)*0.5, mW-7, mSpan)
 				})
@@ -2545,20 +2990,21 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 			descClip := ui.Rect{X: bodyX, Y: cardR.Y + dagNodeHeaderH + 31, W: bodyW, H: 36}
 			pt.Clip(descClip, 0, func() {
 				pt.RichText(bodyX, descClip.Y, bodyW, ui.Span{
-					Text:   truncateRunes(descText, 44),
-					Font:   p.UIFont,
-					Size:   10.8,
-					Weight: 420,
-					Color:  p.TextMuted,
+					Text: truncateRunes(descText, 44),
+					Style: style.Of(
+						style.Font(p.UIFont),
+						style.FontSize(10.8),
+						style.FontWeight(420),
+						style.TextColor(p.TextMuted),
+					),
 				})
 			})
 		}
 
-		// Bottom Meta Strip: Sandbox Badge + optional Join/Loop tags (spans full card width cleanly below ports!)
+		// Bottom Meta Strip: Sandbox Badge + optional Join/Loop tags
 		metaY := cardR.Y + nh - 26
 		curX := bodyX
 
-		// Sandbox isolation pill (highlights `deny` blackbox isolation in rose and `readonly` in info blue)
 		sbText := strings.TrimSpace(n.Sandbox)
 		if sbText == "" && n.SandboxCfg != nil {
 			sbText = formatDAGSandboxMounts(*n.SandboxCfg)
@@ -2582,12 +3028,12 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 					sbBg = p.Info.Alpha(0.11)
 					sbBd = p.Info.Alpha(0.28)
 				}
-				sbSpan := ui.Span{Text: sbShort, Font: p.CodeFont, Size: 9.2, Weight: 560, Color: sbColor}
-				sw, sh := pt.MeasureText(availSbW-8, sbSpan)
+				sbSpan := ui.Span{Text: sbShort, Style: style.Of(style.Font(p.CodeFont), style.FontSize(9.2), style.FontWeight(560), style.TextColor(sbColor))}
+				sw, sh := dagMeasureSpan(pt, sbSpan, availSbW-8)
 				sbW := min(availSbW, sw+12)
 				sbR := ui.Rect{X: curX, Y: metaY, W: sbW, H: 19}
 				pt.Fill(sbR, sbBg, 5.5)
-				pt.Stroke(sbR, sbBd, 5.5, 1)
+				pt.Border(sbR, sbBd, 1, 5.5)
 				pt.Clip(sbR, 5.5, func() {
 					pt.RichText(sbR.X+6, sbR.Y+(19-sh)*0.5, sbW-8, sbSpan)
 				})
@@ -2596,13 +3042,13 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 		}
 
 		if strings.EqualFold(strings.TrimSpace(n.Join), "all") {
-			jSpan := ui.Span{Text: "join:all", Font: p.CodeFont, Size: 9.0, Weight: 600, Color: p.Accent}
-			jw, jh := pt.MeasureText(60, jSpan)
+			jSpan := ui.Span{Text: "join:all", Style: style.Of(style.Font(p.CodeFont), style.FontSize(9.0), style.FontWeight(600), style.TextColor(p.Accent))}
+			jw, jh := dagMeasureSpan(pt, jSpan, 60)
 			jW := jw + 10
 			if curX+jW <= cardR.X+cardR.W-10 {
 				jR := ui.Rect{X: curX, Y: metaY, W: jW, H: 19}
 				pt.Fill(jR, p.AccentSurface, 5.5)
-				pt.Stroke(jR, p.Accent.Alpha(0.32), 5.5, 1)
+				pt.Border(jR, p.Accent.Alpha(0.32), 1, 5.5)
 				pt.RichText(jR.X+5, jR.Y+(19-jh)*0.5, jw+2, jSpan)
 			}
 		}
@@ -2613,17 +3059,20 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 				continue
 			}
 			_, py := dagOutputPortPos(n, outName)
-			pSpan := ui.Span{
-				Text:   truncateRunes(outName, 12),
-				Font:   p.CodeFont,
-				Size:   9.2,
-				Weight: 580,
-				Color:  p.TextSubtle,
-			}
+			portTxtCol := p.TextSubtle
 			if d.hoveredOutNodeID == n.ID && d.hoveredOutPort == outName {
-				pSpan.Color = vis.color
+				portTxtCol = vis.color
 			}
-			pw, ph := pt.MeasureText(82, pSpan)
+			pSpan := ui.Span{
+				Text: truncateRunes(outName, 12),
+				Style: style.Of(
+					style.Font(p.CodeFont),
+					style.FontSize(9.2),
+					style.FontWeight(580),
+					style.TextColor(portTxtCol),
+				),
+			}
+			pw, ph := dagMeasureSpan(pt, pSpan, 82)
 			pt.RichText(cardR.X+cardR.W-pw-12, py-ph*0.5, pw+2, pSpan)
 		}
 	})
@@ -2650,7 +3099,7 @@ func (s *desktop) paintDAGNodeCard(pt *ui.Painter, p palette, n app.DAGNode, sel
 		bdCol = vis.color.Alpha(0.65)
 		bdW = 1.4
 	}
-	pt.Stroke(cardR, bdCol, cardRad, bdW)
+	pt.Border(cardR, bdCol, bdW, cardRad)
 
 	// 5. Input Port (left edge)
 	ix, iy := dagInputPortPos(n)
@@ -2703,7 +3152,7 @@ func (s *desktop) paintDAGMinimap(pt *ui.Painter, r ui.Rect, p palette) {
 
 	pt.Shadow(mm, 10, 0, 6, 18, 0, p.Shadow.Alpha(0.22))
 	pt.Fill(mm, p.PanelOpaque.Alpha(0.94), 10)
-	pt.Stroke(mm, p.Border, 10, 1)
+	pt.Border(mm, p.Border, 1, 10)
 
 	gw := max(float32(1), maxX-minX)
 	gh := max(float32(1), maxY-minY)
@@ -2761,7 +3210,7 @@ func (s *desktop) paintDAGMinimap(pt *ui.Painter, r ui.Rect, p palette) {
 			H: viewWH * ms,
 		}
 		pt.Fill(vr, p.Accent.Alpha(0.10), 3)
-		pt.Stroke(vr, p.Accent.Alpha(0.75), 3, 1.2)
+		pt.Border(vr, p.Accent.Alpha(0.75), 1.2, 3)
 	})
 }
 
@@ -2794,534 +3243,821 @@ func dagRunnerDisplayShort(runner string) string {
 // RIGHT-SIDE NODE / EDGE INSPECTOR PANEL (Native MyGo UI)
 // ══════════════════════════════════════════════════════════════════════════════
 
-func (s *desktop) renderDAGInspectorPanel(c *ui.Context, p palette, zh, reduceMotion bool) {
+func (s *desktop) renderDAGInspectorPanel() {
 	d := &s.workbench.dag
+	wrx := s.wbRx()
 
-	ui.Column(c.Key("dag-inspector-panel")).Width(338).FillHeight().MinHeight(0).Shrink(0).
-		Background(p.PanelOpaque).BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
-		// Master Controller Inspector
-		if d.selectedNodeID == dagMasterNodeID && d.activeRun != nil {
-			s.renderDAGMasterInspectorPanel(c, p, zh)
-			return
-		}
-		// Edge Inspector
-		if d.selectedNodeID == "" && d.selectedEdgeIdx >= 0 && d.selectedEdgeIdx < len(d.workflow.Edges) {
-			edge := &d.workflow.Edges[d.selectedEdgeIdx]
-			var fromNode, toNode *app.DAGNode
-			for i := range d.workflow.Nodes {
-				if d.workflow.Nodes[i].ID == edge.From {
-					fromNode = &d.workflow.Nodes[i]
-				}
-				if d.workflow.Nodes[i].ID == edge.To {
-					toNode = &d.workflow.Nodes[i]
-				}
+	ui.Column().Key("dag-inspector-panel").Style(
+		style.Width(338), style.Height(style.Fill), style.MinHeight(0), style.NoShrink(true),
+		style.Background(func() style.Color { return s.pal().PanelOpaque }),
+		style.BorderColor(func() style.Color { return s.pal().Border }),
+		style.BorderWidth(0, 0, 0, 1),
+	).Children(func() {
+		// Keyed by selected entity identity so typing in inputs does NOT rebuild/steal focus.
+		ui.DynamicOn(func() string {
+			_ = wrx.dagRev.Get()
+			runID := ""
+			if d.activeRun != nil {
+				runID = d.activeRun.Run.ID
 			}
-			ui.Row(c).FillWidth().Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).Shrink(0).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				hdr := "Edge Routing"
-				if zh {
-					hdr = "连线条件配置"
-				}
-				ui.Icon(c, kubai.Link2()).FontSize(13.5).TextColor(p.Warning).Shrink(0)
-				ui.Text(c, hdr).FontSize(13).FontWeight(640).TextColor(p.Text).Grow(1).SingleLine()
-				cls := ui.ButtonBase(c.Key("dag-edge-insp-close")).Label("Close").Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer)
-				if cls.Hovered() {
-					cls.Background(p.SurfaceHover)
-				}
-				cls.Children(func() { ui.Icon(c, kubai.X()).FontSize(12.5).TextColor(p.TextMuted) }).
-					OnClick(func() { d.selectedEdgeIdx = -1 })
+			return fmt.Sprintf("%s|%s|%d|%s", d.loadedTemplateID, d.selectedNodeID, d.selectedEdgeIdx, runID)
+		}, func(_ string) {
+			// Master Controller Inspector
+			if d.selectedNodeID == dagMasterNodeID && d.activeRun != nil {
+				s.renderDAGMasterInspectorPanel()
+				return
+			}
+			// Edge Inspector
+			if d.selectedNodeID == "" && d.selectedEdgeIdx >= 0 && d.selectedEdgeIdx < len(d.workflow.Edges) {
+				s.renderDAGEdgeInspectorBody(d.selectedEdgeIdx)
+				return
+			}
+			// Node Instance Inspector
+			if d.selectedNodeID != "" {
+				s.renderDAGNodeInspectorBody(d.selectedNodeID)
+			}
+		})
+	})
+}
+
+func (s *desktop) renderDAGEdgeInspectorBody(edgeIdx int) {
+	d := &s.workbench.dag
+	wrx := s.wbRx()
+	if edgeIdx < 0 || edgeIdx >= len(d.workflow.Edges) {
+		return
+	}
+	edge := &d.workflow.Edges[edgeIdx]
+	var fromNode, toNode *app.DAGNode
+	for i := range d.workflow.Nodes {
+		if d.workflow.Nodes[i].ID == edge.From {
+			fromNode = &d.workflow.Nodes[i]
+		}
+		if d.workflow.Nodes[i].ID == edge.To {
+			toNode = &d.workflow.Nodes[i]
+		}
+	}
+
+	ui.Row().Style(
+		style.Width(style.Fill), style.Height(42), style.Padding(0, 14), style.Gap(8),
+		style.Align(style.Center), style.NoShrink(true),
+		style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+		style.BorderWidth(0, 0, 1, 0),
+	).Children(func() {
+		ui.Icon(kubai.Link2()).Style(style.FontSize(13.5), style.TextColor(func() style.Color { return s.pal().Warning }), style.NoShrink(true))
+		ui.Text(func() string {
+			if s.isZH() {
+				return "连线条件配置"
+			}
+			return "Edge Routing"
+		}).Style(style.FontSize(13), style.FontWeight(640), style.TextColor(func() style.Color { return s.pal().Text }), style.Grow(1), style.SingleLine(true))
+		cls := ui.ButtonBase().Key("dag-edge-insp-close").Label("Close").Style(
+			style.Width(24), style.Height(24), style.Radius(6),
+			style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+			style.Dynamic(func() style.Attr { return style.Hover(style.Background(s.pal().SurfaceHover)) }),
+		)
+		cls.Children(func() {
+			ui.Icon(kubai.X()).Style(style.FontSize(12.5), style.TextColor(func() style.Color { return s.pal().TextMuted }))
+		}).OnClick(func() {
+			d.selectedEdgeIdx = -1
+			s.bumpDAG()
+		})
+	})
+
+	ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.Padding(14, 14), style.Gap(12)).Children(func() {
+		fromTitle := edge.From
+		if fromNode != nil {
+			fromTitle = fromNode.Title
+		}
+		toTitle := edge.To
+		if toNode != nil {
+			toTitle = toNode.Title
+		}
+		ui.Column().Style(
+			style.Width(style.Fill), style.Padding(10, 11), style.Gap(6), style.Radius(9),
+			style.Background(func() style.Color { return s.pal().Surface }),
+			style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+		).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+				ui.Text(fromTitle).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().Text }), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1))
+				ui.Icon(kubai.ArrowRight()).Style(style.FontSize(12), style.TextColor(func() style.Color { return s.pal().Accent }), style.NoShrink(true))
+				ui.Text(toTitle).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().Text }), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1))
 			})
+		})
 
-			ui.Column(c).Grow(1).FillWidth().Padding(14, 14).Gap(12).Children(func() {
-				fromTitle := edge.From
-				if fromNode != nil {
-					fromTitle = fromNode.Title
-				}
-				toTitle := edge.To
-				if toNode != nil {
-					toTitle = toNode.Title
-				}
-				ui.Column(c).FillWidth().Padding(10, 11).Gap(6).Radius(9).
-					Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, fromTitle).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1)
-						ui.Icon(c, kubai.ArrowRight()).FontSize(12).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, toTitle).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1)
-					})
-				})
-
-				if fromNode != nil {
-					outs := dagNodeOutputs(*fromNode)
-					ui.Column(c).FillWidth().Gap(5).Children(func() {
-						lbl := "Source Output Port"
-						if zh {
-							lbl = "起点输出分支桩"
-						}
-						ui.Text(c, lbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle)
-						ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
-							for _, op := range outs {
-								port := op
-								active := edge.FromPort == port
-								btn := ui.ButtonBase(c.Key("dag-edge-port-" + port)).Label(port).
-									Height(24).Padding(0, 8).Radius(6).Center().Cursor(ui.CursorPointer)
-								if active {
-									btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.5))
-								} else {
-									btn.Background(p.Surface).Border(1, p.BorderSubtle)
-								}
-								fg := p.TextMuted
-								if active {
-									fg = p.Accent
-								}
-								btn.Children(func() {
-									ui.Text(c, port).Font(p.CodeFont).FontSize(11).TextColor(fg).SingleLine()
-								}).OnClick(func() {
-									edge.FromPort = port
-									if strings.TrimSpace(edge.Label) == "" {
-										edge.Label = port
-									}
-									d.dirty = true
-									s.saveDAGWorkflow(false)
-								})
-							}
-						})
-					})
-				}
-
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					lbl := "Condition / Label"
-					if zh {
-						lbl = "流转条件 / 分支标签"
+		if fromNode != nil {
+			outs := dagNodeOutputs(*fromNode)
+			ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
+				ui.Text(func() string {
+					if s.isZH() {
+						return "起点输出分支桩"
 					}
-					ui.Text(c, lbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle)
-					box := ui.Row(c).FillWidth().Height(32).Padding(0, 9).AlignItems(ui.Center)
-					styleGlassField(box, p, false)
-					box.Children(func() {
-						in := glassTextInput(c.Key("dag-edge-label-in"), p, &edge.Label).
-							Placeholder("accepted / retry < 3").PlaceholderColor(p.TextSubtle).
-							Label(lbl).Grow(1).MinWidth(0).Font(p.CodeFont).FontSize(12).TextColor(p.Text).FocusRing(false)
-						if in.Changed() {
-							d.dirty = true
+					return "Source Output Port"
+				}).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
+				ui.Row().Style(style.Width(style.Fill), style.Wrap(true), style.Gap(5)).Children(func() {
+					for _, op := range outs {
+						port := op
+						isAct := func() bool {
+							_ = wrx.dagRev.Get()
+							_ = wrx.dagCanvasRev.Get()
+							return edgeIdx < len(d.workflow.Edges) && d.workflow.Edges[edgeIdx].FromPort == port
 						}
-						in.OnSubmit(func() { s.saveDAGWorkflow(false) })
-					})
-				})
-
-				// Back-Edge (Loop) toggle (T9.3)
-				ui.Column(c).FillWidth().Padding(9, 10).Gap(6).Radius(9).
-					Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-						beLbl := "Back-Edge (Loop)"
-						if zh {
-							beLbl = "回环边 (BackEdge)"
-						}
-						ui.Text(c, beLbl).FontSize(11.5).FontWeight(620).TextColor(p.Text).Grow(1)
-						nebulaToggleSwitch(c, p, fmt.Sprintf("dag-edge-backedge-%d", d.selectedEdgeIdx), beLbl, edge.BackEdge, false, func(next bool) {
-							edge.BackEdge = next
-							if next {
-								d.cyclePromptEdgeIdx = -1
-								// Ensure target loop head has a valid MaxLoops cap if unset.
-								if toNode != nil && toNode.MaxLoops <= 0 {
-									toNode.MaxLoops = 3
+						btn := ui.ButtonBase().Key("dag-edge-port-"+port).Label(port).Style(
+							style.Height(24), style.Padding(0, 8), style.Radius(6),
+							style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+							style.BorderWidth(1),
+							style.Dynamic(func() style.Attr {
+								p := s.pal()
+								if isAct() {
+									return style.Of(style.Background(p.AccentSurface), style.BorderColor(p.Accent.Alpha(0.5)))
 								}
+								return style.Of(style.Background(p.Surface), style.BorderColor(p.BorderSubtle))
+							}),
+						)
+						btn.Children(func() {
+							ui.Text(port).Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontSize(11),
+								style.TextColor(func() style.Color {
+									if isAct() {
+										return s.pal().Accent
+									}
+									return s.pal().TextMuted
+								}),
+								style.SingleLine(true),
+							)
+						}).OnClick(func() {
+							if edgeIdx >= len(d.workflow.Edges) {
+								return
+							}
+							e := &d.workflow.Edges[edgeIdx]
+							e.FromPort = port
+							if strings.TrimSpace(e.Label) == "" {
+								e.Label = port
 							}
 							d.dirty = true
 							s.saveDAGWorkflow(false)
 						})
-					})
-					beHint := "Mark cyclic retry edges explicitly so validation accepts bounded loops."
-					if zh {
-						beHint = "成环边需显式开启回环边标注，并在目标节点设置最大循环次数（MaxLoops）。"
 					}
-					ui.Text(c, beHint).FontSize(10.5).LineHeight(1.35).TextColor(p.TextSubtle)
 				})
+			})
+		}
 
-				ui.Spacer(c)
-
-				delLbl := "Delete Edge"
-				if zh {
-					delLbl = "删除此连线"
+		lblSig := ui.NewSignal(edge.Label)
+		ui.Watch(wrx.dagRev.Get, func(_, _ uint64) {
+			if edgeIdx < len(d.workflow.Edges) && lblSig.Peek() != d.workflow.Edges[edgeIdx].Label {
+				lblSig.Set(d.workflow.Edges[edgeIdx].Label)
+			}
+		})
+		ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+			lblFn := func() string {
+				if s.isZH() {
+					return "流转条件 / 分支标签"
 				}
-				nebulaDangerButton(c, p, "dag-edge-del", delLbl, kubai.Trash2(), 30, false, false, s.deleteSelectedDAGEntity).FillWidth()
+				return "Condition / Label"
+			}
+			ui.Text(lblFn).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
+			box := ui.Row().Style(style.Width(style.Fill), style.Height(32), style.Padding(0, 9), style.Align(style.Center))
+			styleGlassField(box, s.pal, nil)
+			box.Children(func() {
+				in := glassTextInput(s.pal, lblSig)
+				in.Placeholder("accepted / retry < 3")
+				in.OnChange(func() {
+					if edgeIdx < len(d.workflow.Edges) {
+						d.workflow.Edges[edgeIdx].Label = lblSig.Peek()
+						d.dirty = true
+						s.bumpDAGCanvas()
+					}
+				})
+				in.OnSubmit(func() {
+					if edgeIdx < len(d.workflow.Edges) {
+						d.workflow.Edges[edgeIdx].Label = lblSig.Peek()
+						s.saveDAGWorkflow(false)
+					}
+				})
+				in.Key(fmt.Sprintf("dag-edge-label-%d", edgeIdx)).Label(lblFn).FocusRing(false).Style(
+					style.PlaceholderColor(func() style.Color { return s.pal().TextSubtle }),
+					style.Grow(1), style.MinWidth(0),
+					style.Font(func() string { return s.pal().CodeFont }),
+					style.FontSize(12),
+					style.TextColor(func() style.Color { return s.pal().Text }),
+				)
 			})
-			return
-		}
-
-		// Node Instance Inspector
-		var node *app.DAGNode
-		for i := range d.workflow.Nodes {
-			if d.workflow.Nodes[i].ID == d.selectedNodeID {
-				node = &d.workflow.Nodes[i]
-				break
-			}
-		}
-		if node == nil {
-			d.selectedNodeID = ""
-			return
-		}
-		if d.inspSyncNodeID != node.ID {
-			d.inspSyncNodeID = node.ID
-			d.inspOutputsDraft = strings.Join(dagNodeOutputs(*node), ", ")
-			d.inspMaxLoopsDraft = strconv.Itoa(node.MaxLoops)
-			d.inspTimeoutSecDraft = strconv.Itoa(node.TimeoutSec)
-		}
-		vis := resolveDAGKindVisual(node.Kind, p)
-
-		// Header
-		ui.Row(c).FillWidth().Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).Shrink(0).
-			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-			ui.Box(c).Size(22, 22).Radius(6).Center().Shrink(0).Background(vis.color.Alpha(0.16)).Children(func() {
-				ui.Icon(c, vis.icon).FontSize(12).TextColor(vis.color)
-			})
-			hdr := "Node Configuration"
-			if zh {
-				hdr = "节点实例配置"
-			}
-			ui.Text(c, hdr).FontSize(13).FontWeight(640).TextColor(p.Text).Grow(1).SingleLine()
-			cls := ui.ButtonBase(c.Key("dag-node-insp-close")).Label("Close").Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer)
-			if cls.Hovered() {
-				cls.Background(p.SurfaceHover)
-			}
-			cls.Children(func() { ui.Icon(c, kubai.X()).FontSize(12.5).TextColor(p.TextMuted) }).
-				OnClick(func() { d.selectedNodeID = "" })
 		})
 
-		ui.Scroll(c.Key("dag-node-insp-scroll")).Grow(1).MinHeight(0).FillWidth().Padding(12, 14).Children(func() {
-			ui.Column(c).FillWidth().Gap(11).Children(func() {
-				// Prototype plugin link bar
-				plugID := node.PluginID
-				if plugID == "" {
-					plugID = "custom"
+		// Back-Edge (Loop) toggle (T9.3)
+		ui.Column().Style(
+			style.Width(style.Fill), style.Padding(9, 10), style.Gap(6), style.Radius(9),
+			style.Background(func() style.Color { return s.pal().Surface }),
+			style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+		).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+				beLbl := func() string {
+					if s.isZH() {
+						return "回环边 (BackEdge)"
+					}
+					return "Back-Edge (Loop)"
 				}
-				ui.Row(c).FillWidth().Padding(7, 9).Gap(6).Radius(8).AlignItems(ui.Center).
-					Background(p.AccentSurface.Alpha(0.65)).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-					ui.Icon(c, kubai.Blocks()).FontSize(12).TextColor(p.Accent).Shrink(0)
-					ui.Text(c, plugID).Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-					edLbl := "Edit Plugin →"
-					if zh {
-						edLbl = "编辑原型 →"
+				ui.Text(beLbl).Style(style.FontSize(11.5), style.FontWeight(620), style.TextColor(func() style.Color { return s.pal().Text }), style.Grow(1))
+				nebulaToggleSwitch(s.pal, fmt.Sprintf("dag-edge-backedge-%d", edgeIdx), beLbl, func() bool {
+					_ = wrx.dagRev.Get()
+					return edgeIdx < len(d.workflow.Edges) && d.workflow.Edges[edgeIdx].BackEdge
+				}, false, func(next bool) {
+					if edgeIdx >= len(d.workflow.Edges) {
+						return
 					}
-					eb := ui.ButtonBase(c.Key("dag-insp-jump-plugin")).Label(edLbl).
-						Height(21).Padding(0, 7).Radius(5.5).Center().Background(p.SurfaceRaised).Border(1, p.Border).Cursor(ui.CursorPointer)
-					eb.Children(func() {
-						ui.Text(c, edLbl).FontSize(10.5).FontWeight(580).TextColor(p.Accent).SingleLine()
-					}).OnClick(func() {
-						if node.PluginID != "" {
-							d.ns.activePluginID = node.PluginID
-						}
-						s.workbench.dagSubTab = 1
-					})
-				})
-
-				// Live Run State & Attempt Timeline (when observing a DAG run)
-				if d.activeRun != nil {
-					s.renderDAGNodeRunSection(c, p, zh, *node)
-				}
-
-				// Node Title
-				dagFieldBox(c, p, "dag-insp-title-"+node.ID, func() string {
-					if zh {
-						return "画布显示名称"
-					}
-					return "Display Title"
-				}(), &node.Title, false, func() { d.dirty = true }, func() { s.saveDAGWorkflow(false) })
-
-				// Node Description
-				dagFieldBox(c, p, "dag-insp-desc-"+node.ID, func() string {
-					if zh {
-						return "职责摘要"
-					}
-					return "Summary"
-				}(), &node.Desc, false, func() { d.dirty = true }, func() { s.saveDAGWorkflow(false) })
-
-				// Dynamic Plugin Properties Schema Form
-				var plug *app.DAGNodePlugin
-				for i := range d.plugins {
-					if d.plugins[i].ID == node.PluginID {
-						plug = &d.plugins[i]
-						break
-					}
-				}
-				if plug != nil && len(plug.Properties) > 0 {
-					ui.Column(c).FillWidth().Padding(9, 10).Gap(7).Radius(9).
-						Background(p.Surface).Border(1, p.Accent.Alpha(0.28)).Children(func() {
-						pHdr := "Plugin Properties"
-						if zh {
-							pHdr = "节点插件参数 (Properties)"
-						}
-						ui.Text(c, pHdr).FontSize(11).FontWeight(640).TextColor(p.Accent)
-						if node.PropValues == nil {
-							node.PropValues = make(map[string]string)
-						}
-						for _, prop := range plug.Properties {
-							pr := prop
-							curVal, exists := node.PropValues[pr.Name]
-							if !exists {
-								curVal = pr.Default
-							}
-							lbl := pr.Label
-							if lbl == "" {
-								lbl = pr.Name
-							}
-							if pr.Type == "boolean" {
-								on := strings.EqualFold(curVal, "true") || curVal == "1"
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-									ui.Text(c, lbl).FontSize(11.5).TextColor(p.Text).Grow(1).SingleLine().Ellipsis("…")
-									nebulaToggleSwitch(c, p, "dag-prop-bool-"+node.ID+"-"+pr.Name, lbl, on, false, func(next bool) {
-										if next {
-											node.PropValues[pr.Name] = "true"
-										} else {
-											node.PropValues[pr.Name] = "false"
-										}
-										d.dirty = true
-										s.saveDAGWorkflow(false)
-									})
-								})
-							} else {
-								valCopy := curVal
-								dagFieldBox(c, p, "dag-prop-"+node.ID+"-"+pr.Name, fmt.Sprintf("%s (%s)", lbl, pr.Name), &valCopy, true, func() {
-									node.PropValues[pr.Name] = valCopy
-									d.dirty = true
-								}, func() {
-									s.saveDAGWorkflow(false)
-								})
-							}
-						}
-					})
-				}
-
-				// Runner selector chips
-				ui.Column(c).FillWidth().Gap(5).Children(func() {
-					rLbl := "Runner Override"
-					if zh {
-						rLbl = "执行器覆盖"
-					}
-					ui.Text(c, rLbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle)
-					ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
-						for _, rn := range []string{"claude", "codex", "agy", "pi", "dim", "shell", "mude-1.0", "human"} {
-							rID := rn
-							active := strings.EqualFold(node.Runner, rID)
-							btn := ui.ButtonBase(c.Key("dag-insp-rn-"+rID)).Label(rID).
-								Height(24).Padding(0, 7.5).Gap(4).Radius(6.5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-							if active {
-								btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.5))
-							} else {
-								btn.Background(p.Surface).Border(1, p.BorderSubtle)
-							}
-							fg := p.TextMuted
-							if active {
-								fg = p.Text
-							}
-							btn.Children(func() {
-								ui.Text(c, dagRunnerDisplayShort(rID)).FontSize(10.5).FontWeight(560).TextColor(fg).SingleLine()
-							}).OnClick(func() {
-								node.Runner = rID
-								d.dirty = true
-								s.saveDAGWorkflow(false)
-							})
-						}
-					})
-				})
-
-				// Multi-branch Output Ports
-				dagFieldBox(c, p, "dag-insp-outputs-"+node.ID, func() string {
-					if zh {
-						return "多分支出口桩 (逗号分隔)"
-					}
-					return "Output Ports (comma-separated)"
-				}(), &d.inspOutputsDraft, true, func() {
-					raw := strings.Split(d.inspOutputsDraft, ",")
-					outs := make([]string, 0, len(raw))
-					for _, part := range raw {
-						if trimmed := strings.TrimSpace(part); trimmed != "" {
-							outs = append(outs, trimmed)
+					d.workflow.Edges[edgeIdx].BackEdge = next
+					if next {
+						d.cyclePromptEdgeIdx = -1
+						if toNode != nil && toNode.MaxLoops <= 0 {
+							toNode.MaxLoops = 3
 						}
 					}
-					if len(outs) == 0 {
-						outs = []string{"next"}
-					}
-					node.Outputs = outs
 					d.dirty = true
-				}, func() { s.saveDAGWorkflow(false) })
-
-				// Scheduling Controls: Join, MaxLoops, TimeoutSec (T9.3)
-				ui.Column(c).FillWidth().Padding(9, 10).Gap(8).Radius(9).
-					Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-					sHdr := "Scheduling & Limits"
-					if zh {
-						sHdr = "调度汇合与上限"
-					}
-					ui.Text(c, sHdr).FontSize(11).FontWeight(630).TextColor(p.TextSubtle)
-
-					// Join mode selector ("all" | "any")
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-						jLbl := "Join Mode"
-						if zh {
-							jLbl = "汇合策略 (Join)"
-						}
-						ui.Text(c, jLbl).FontSize(11).TextColor(p.TextMuted).Grow(1)
-						curJoin := strings.ToLower(strings.TrimSpace(node.Join))
-						if curJoin == "" {
-							curJoin = "all"
-						}
-						for _, jm := range []string{"all", "any"} {
-							modeVal := jm
-							active := curJoin == modeVal
-							jb := ui.ButtonBase(c.Key("dag-insp-join-"+node.ID+"-"+modeVal)).Label(modeVal).
-								Height(22).Padding(0, 9).Radius(6).Center().Cursor(ui.CursorPointer)
-							if active {
-								jb.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.5))
-							} else {
-								jb.Background(p.PanelOpaque).Border(1, p.BorderSubtle)
-							}
-							fg := p.TextMuted
-							if active {
-								fg = p.Accent
-							}
-							jb.Children(func() {
-								ui.Text(c, modeVal).Font(p.CodeFont).FontSize(10.5).FontWeight(600).TextColor(fg).SingleLine()
-							}).OnClick(func() {
-								node.Join = modeVal
-								d.dirty = true
-								s.saveDAGWorkflow(false)
-							})
-						}
-					})
-
-					ui.Row(c).FillWidth().Gap(8).Children(func() {
-						ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-							mlLbl := "Max Loops"
-							if zh {
-								mlLbl = "最大循环 (MaxLoops)"
-							}
-							dagFieldBox(c, p, "dag-insp-maxloops-"+node.ID, mlLbl, &d.inspMaxLoopsDraft, true, func() {
-								if v, err := strconv.Atoi(strings.TrimSpace(d.inspMaxLoopsDraft)); err == nil && v >= 0 {
-									node.MaxLoops = v
-									d.dirty = true
-								}
-							}, func() {
-								if v, err := strconv.Atoi(strings.TrimSpace(d.inspMaxLoopsDraft)); err == nil && v >= 0 {
-									node.MaxLoops = v
-								} else {
-									d.inspMaxLoopsDraft = strconv.Itoa(node.MaxLoops)
-								}
-								s.saveDAGWorkflow(false)
-							})
-						})
-						ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-							toLbl := "Timeout (sec)"
-							if zh {
-								toLbl = "超时秒数 (TimeoutSec)"
-							}
-							dagFieldBox(c, p, "dag-insp-timeout-"+node.ID, toLbl, &d.inspTimeoutSecDraft, true, func() {
-								if v, err := strconv.Atoi(strings.TrimSpace(d.inspTimeoutSecDraft)); err == nil && v >= 0 {
-									node.TimeoutSec = v
-									d.dirty = true
-								}
-							}, func() {
-								if v, err := strconv.Atoi(strings.TrimSpace(d.inspTimeoutSecDraft)); err == nil && v >= 0 {
-									node.TimeoutSec = v
-								} else {
-									d.inspTimeoutSecDraft = strconv.Itoa(node.TimeoutSec)
-								}
-								s.saveDAGWorkflow(false)
-							})
-						})
-					})
+					s.saveDAGWorkflow(false)
 				})
-
-				// Sandbox Boundary
-				dagFieldBox(c, p, "dag-insp-sandbox-"+node.ID, func() string {
-					if zh {
-						return "沙盒隔离边界"
-					}
-					return "Sandbox Isolation"
-				}(), &node.Sandbox, true, func() { d.dirty = true }, func() { s.saveDAGWorkflow(false) })
-
-				// Prompt / Script Override
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					lbl := "Prompt / Script Override"
-					if zh {
-						lbl = "本实例指令 / 脚本覆盖"
-					}
-					ui.Text(c, lbl).FontSize(11).FontWeight(600).TextColor(p.TextSubtle)
-					box := ui.Column(c).FillWidth().MinHeight(104).Padding(8, 9)
-					styleGlassField(box, p, false)
-					box.Children(func() {
-						ta := glassTextArea(c.Key("dag-insp-prompt-"+node.ID), p, &node.Prompt).Label(lbl).
-							FillWidth().MinHeight(88).Font(p.CodeFont).FontSize(11.5).LineHeight(1.45).TextColor(p.Text).FocusRing(false)
-						if ta.Changed() {
-							d.dirty = true
-						}
-					})
-				})
-
-				if d.launchMsg != "" {
-					col := p.Warning
-					if d.launchOK {
-						col = p.Success
-					}
-					ui.Row(c).FillWidth().Padding(7, 9).Radius(7.5).Background(col.Alpha(0.12)).Border(1, col.Alpha(0.32)).Children(func() {
-						ui.Text(c, d.launchMsg).FontSize(11).LineHeight(1.4).TextColor(col)
-					})
-				}
 			})
+			ui.Text(func() string {
+				if s.isZH() {
+					return "成环边需显式开启回环边标注，并在目标节点设置最大循环次数（MaxLoops）。"
+				}
+				return "Mark cyclic retry edges explicitly so validation accepts bounded loops."
+			}).Style(style.FontSize(10.5), style.LineHeight(1.35), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
 		})
 
-		// Footer Actions: Run Single Node | Duplicate | Delete
-		ui.Row(c).FillWidth().Padding(10, 14).Gap(6).AlignItems(ui.Center).Shrink(0).
-			BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
-			runLbl := "Run Node"
-			if zh {
-				runLbl = "单独运行节点"
-			}
-			lobeBtn(c, p, "dag-insp-launch", runLbl, btnOpts{
-				Variant:  action.Primary,
-				Size:     ltheme.Small,
-				Icon:     kubai.Play(),
-				Loading:  d.launchingNode,
-				Disabled: d.launchingNode,
-			}).OnClick(func() { s.launchSingleDAGNode(*node) })
+		ui.Spacer()
 
-			dupTip := "Duplicate node"
-			if zh {
-				dupTip = "复制节点"
+		nebulaDangerButton(s.pal, "dag-edge-del", func() string {
+			if s.isZH() {
+				return "删除此连线"
 			}
-			s.ghGhostIconBtn(c, p, "dag-insp-dup", dupTip, kubai.Copy(), false, false).
-				OnClick(s.duplicateSelectedDAGNode)
-
-			ui.Spacer(c)
-
-			delBtn := ui.ButtonBase(c.Key("dag-insp-del")).Label("Delete").
-				Size(26, 26).Radius(7).Center().Shrink(0).Cursor(ui.CursorPointer).
-				Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.32))
-			if delBtn.Hovered() {
-				delBtn.Background(p.Danger.Alpha(0.24))
-			}
-			delBtn.Children(func() {
-				ui.Icon(c, kubai.Trash2()).FontSize(12.5).TextColor(p.Danger)
-			}).OnClick(s.deleteSelectedDAGEntity)
-		})
-		_ = reduceMotion
+			return "Delete Edge"
+		}, kubai.Trash2(), 30, false, false, s.deleteSelectedDAGEntity).Style(style.Width(style.Fill))
 	})
 }
 
-func dagFieldBox(c *ui.Context, p palette, key, label string, val *string, mono bool, onChange, onSubmit func()) {
-	ui.Column(c).FillWidth().Gap(4).Children(func() {
-		ui.Text(c, label).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-		box := ui.Row(c).FillWidth().Height(30).Padding(0, 9).AlignItems(ui.Center)
-		styleGlassField(box, p, false)
+func (s *desktop) renderDAGNodeInspectorBody(nodeID string) {
+	d := &s.workbench.dag
+	wrx := s.wbRx()
+	findNode := func() *app.DAGNode {
+		for i := range d.workflow.Nodes {
+			if d.workflow.Nodes[i].ID == nodeID {
+				return &d.workflow.Nodes[i]
+			}
+		}
+		return nil
+	}
+	node := findNode()
+	if node == nil {
+		return
+	}
+	if d.inspSyncNodeID != node.ID {
+		d.inspSyncNodeID = node.ID
+		d.inspOutputsDraft = strings.Join(dagNodeOutputs(*node), ", ")
+		d.inspMaxLoopsDraft = strconv.Itoa(node.MaxLoops)
+		d.inspTimeoutSecDraft = strconv.Itoa(node.TimeoutSec)
+	}
+	vis0 := resolveDAGKindVisual(node.Kind, s.palPeek())
+
+	// Header
+	ui.Row().Style(
+		style.Width(style.Fill), style.Height(42), style.Padding(0, 14), style.Gap(8),
+		style.Align(style.Center), style.NoShrink(true),
+		style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+		style.BorderWidth(0, 0, 1, 0),
+	).Children(func() {
+		ui.Box().Style(
+			style.Width(22), style.Height(22), style.Radius(6),
+			style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+			style.Background(func() style.Color { return resolveDAGKindVisual(node.Kind, s.pal()).color.Alpha(0.16) }),
+		).Children(func() {
+			ui.Icon(vis0.icon).Style(style.FontSize(12), style.TextColor(func() style.Color {
+				return resolveDAGKindVisual(node.Kind, s.pal()).color
+			}))
+		})
+		ui.Text(func() string {
+			if s.isZH() {
+				return "节点实例配置"
+			}
+			return "Node Configuration"
+		}).Style(style.FontSize(13), style.FontWeight(640), style.TextColor(func() style.Color { return s.pal().Text }), style.Grow(1), style.SingleLine(true))
+		cls := ui.ButtonBase().Key("dag-node-insp-close").Label("Close").Style(
+			style.Width(24), style.Height(24), style.Radius(6),
+			style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+			style.Dynamic(func() style.Attr { return style.Hover(style.Background(s.pal().SurfaceHover)) }),
+		)
+		cls.Children(func() {
+			ui.Icon(kubai.X()).Style(style.FontSize(12.5), style.TextColor(func() style.Color { return s.pal().TextMuted }))
+		}).OnClick(func() {
+			d.selectedNodeID = ""
+			s.bumpDAG()
+		})
+	})
+
+	ui.ScrollView().Key("dag-node-insp-scroll").Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Padding(12, 14)).Children(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Gap(11)).Children(func() {
+			// Prototype plugin link bar
+			plugID := node.PluginID
+			if plugID == "" {
+				plugID = "custom"
+			}
+			ui.Row().Style(
+				style.Width(style.Fill), style.Padding(7, 9), style.Gap(6), style.Radius(8), style.Align(style.Center),
+				style.Background(func() style.Color { return s.pal().AccentSurface.Alpha(0.65) }),
+				style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().Accent.Alpha(0.24) }),
+			).Children(func() {
+				ui.Icon(kubai.Blocks()).Style(style.FontSize(12), style.TextColor(func() style.Color { return s.pal().Accent }), style.NoShrink(true))
+				ui.Text(plugID).Style(
+					style.Font(func() string { return s.pal().CodeFont }),
+					style.FontSize(11), style.FontWeight(600),
+					style.TextColor(func() style.Color { return s.pal().Text }),
+					style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+				)
+				edLbl := func() string {
+					if s.isZH() {
+						return "编辑原型 →"
+					}
+					return "Edit Plugin →"
+				}
+				eb := ui.ButtonBase().Key("dag-insp-jump-plugin").Label(edLbl).Style(
+					style.Height(21), style.Padding(0, 7), style.Radius(5.5),
+					style.Align(style.Center), style.Justify(style.Center),
+					style.Background(func() style.Color { return s.pal().SurfaceRaised }),
+					style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().Border }),
+					style.Cursor(style.CursorPointer),
+				)
+				eb.Children(func() {
+					ui.Text(edLbl).Style(style.FontSize(10.5), style.FontWeight(580), style.TextColor(func() style.Color { return s.pal().Accent }), style.SingleLine(true))
+				}).OnClick(func() {
+					if n := findNode(); n != nil && n.PluginID != "" {
+						d.ns.activePluginID = n.PluginID
+					}
+					s.workbench.dagSubTab = 1
+					wrx.dagSubTab.Set(1)
+					s.bumpDAG()
+				})
+			})
+
+			// Live Run State & Attempt Timeline (when observing a DAG run)
+			ui.Dynamic(func() {
+				_ = wrx.dagRev.Get()
+				if d.activeRun != nil {
+					if cur := findNode(); cur != nil {
+						s.renderDAGNodeRunSection(*cur)
+					}
+				}
+			})
+
+			// Node Title
+			dagFieldBox(s.pal, "dag-insp-title-"+node.ID, func() string {
+				if s.isZH() {
+					return "画布显示名称"
+				}
+				return "Display Title"
+			}, &node.Title, false, func() {
+				d.dirty = true
+				s.bumpDAGCanvas()
+			}, func() { s.saveDAGWorkflow(false) })
+
+			// Node Description
+			dagFieldBox(s.pal, "dag-insp-desc-"+node.ID, func() string {
+				if s.isZH() {
+					return "职责摘要"
+				}
+				return "Summary"
+			}, &node.Desc, false, func() {
+				d.dirty = true
+				s.bumpDAGCanvas()
+			}, func() { s.saveDAGWorkflow(false) })
+
+			// Dynamic Plugin Properties Schema Form
+			var plug *app.DAGNodePlugin
+			for i := range d.plugins {
+				if d.plugins[i].ID == node.PluginID {
+					plug = &d.plugins[i]
+					break
+				}
+			}
+			if plug != nil && len(plug.Properties) > 0 {
+				ui.Column().Style(
+					style.Width(style.Fill), style.Padding(9, 10), style.Gap(7), style.Radius(9),
+					style.Background(func() style.Color { return s.pal().Surface }),
+					style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().Accent.Alpha(0.28) }),
+				).Children(func() {
+					ui.Text(func() string {
+						if s.isZH() {
+							return "节点插件参数 (Properties)"
+						}
+						return "Plugin Properties"
+					}).Style(style.FontSize(11), style.FontWeight(640), style.TextColor(func() style.Color { return s.pal().Accent }))
+					if node.PropValues == nil {
+						node.PropValues = make(map[string]string)
+					}
+					for _, prop := range plug.Properties {
+						pr := prop
+						curVal, exists := node.PropValues[pr.Name]
+						if !exists {
+							curVal = pr.Default
+						}
+						lbl := pr.Label
+						if lbl == "" {
+							lbl = pr.Name
+						}
+						if pr.Type == "boolean" {
+							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+								ui.Text(lbl).Style(style.FontSize(11.5), style.TextColor(func() style.Color { return s.pal().Text }), style.Grow(1), style.SingleLine(true), style.Ellipsis("…"))
+								nebulaToggleSwitch(s.pal, "dag-prop-bool-"+node.ID+"-"+pr.Name, lbl, func() bool {
+									_ = wrx.dagRev.Get()
+									v := curVal
+									if n := findNode(); n != nil && n.PropValues != nil {
+										if pv, ok := n.PropValues[pr.Name]; ok {
+											v = pv
+										}
+									}
+									return strings.EqualFold(v, "true") || v == "1"
+								}, false, func(next bool) {
+									if n := findNode(); n != nil {
+										if n.PropValues == nil {
+											n.PropValues = make(map[string]string)
+										}
+										if next {
+											n.PropValues[pr.Name] = "true"
+										} else {
+											n.PropValues[pr.Name] = "false"
+										}
+										d.dirty = true
+										s.saveDAGWorkflow(false)
+									}
+								})
+							})
+						} else {
+							valCopy := curVal
+							dagFieldBox(s.pal, "dag-prop-"+node.ID+"-"+pr.Name, func() string {
+								return fmt.Sprintf("%s (%s)", lbl, pr.Name)
+							}, &valCopy, true, func() {
+								if n := findNode(); n != nil {
+									if n.PropValues == nil {
+										n.PropValues = make(map[string]string)
+									}
+									n.PropValues[pr.Name] = valCopy
+									d.dirty = true
+									s.bumpDAGCanvas()
+								}
+							}, func() {
+								s.saveDAGWorkflow(false)
+							})
+						}
+					}
+				})
+			}
+
+			// Runner selector chips
+			ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
+				ui.Text(func() string {
+					if s.isZH() {
+						return "执行器覆盖"
+					}
+					return "Runner Override"
+				}).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
+				ui.Row().Style(style.Width(style.Fill), style.Wrap(true), style.Gap(4)).Children(func() {
+					for _, rn := range []string{"claude", "codex", "agy", "pi", "dim", "shell", "mude-1.0", "human"} {
+						rID := rn
+						isAct := func() bool {
+							_ = wrx.dagRev.Get()
+							_ = wrx.dagCanvasRev.Get()
+							n := findNode()
+							return n != nil && strings.EqualFold(n.Runner, rID)
+						}
+						btn := ui.ButtonBase().Key("dag-insp-rn-"+rID).Label(rID).Style(
+							style.Height(24), style.Padding(0, 7.5), style.Gap(4), style.Radius(6.5),
+							style.Align(style.Center), style.Cursor(style.CursorPointer),
+							style.BorderWidth(1),
+							style.Dynamic(func() style.Attr {
+								p := s.pal()
+								if isAct() {
+									return style.Of(style.Background(p.AccentSurface), style.BorderColor(p.Accent.Alpha(0.5)))
+								}
+								return style.Of(style.Background(p.Surface), style.BorderColor(p.BorderSubtle))
+							}),
+						)
+						btn.Children(func() {
+							ui.Text(dagRunnerDisplayShort(rID)).Style(
+								style.FontSize(10.5), style.FontWeight(560),
+								style.TextColor(func() style.Color {
+									if isAct() {
+										return s.pal().Text
+									}
+									return s.pal().TextMuted
+								}),
+								style.SingleLine(true),
+							)
+						}).OnClick(func() {
+							if n := findNode(); n != nil {
+								n.Runner = rID
+								d.dirty = true
+								s.saveDAGWorkflow(false)
+							}
+						})
+					}
+				})
+			})
+
+			// Multi-branch Output Ports
+			dagFieldBox(s.pal, "dag-insp-outputs-"+node.ID, func() string {
+				if s.isZH() {
+					return "多分支出口桩 (逗号分隔)"
+				}
+				return "Output Ports (comma-separated)"
+			}, &d.inspOutputsDraft, true, func() {
+				raw := strings.Split(d.inspOutputsDraft, ",")
+				outs := make([]string, 0, len(raw))
+				for _, part := range raw {
+					if trimmed := strings.TrimSpace(part); trimmed != "" {
+						outs = append(outs, trimmed)
+					}
+				}
+				if len(outs) == 0 {
+					outs = []string{"next"}
+				}
+				if n := findNode(); n != nil {
+					n.Outputs = outs
+					d.dirty = true
+					s.bumpDAGCanvas()
+				}
+			}, func() { s.saveDAGWorkflow(false) })
+
+			// Scheduling Controls: Join, MaxLoops, TimeoutSec (T9.3)
+			ui.Column().Style(
+				style.Width(style.Fill), style.Padding(9, 10), style.Gap(8), style.Radius(9),
+				style.Background(func() style.Color { return s.pal().Surface }),
+				style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+			).Children(func() {
+				ui.Text(func() string {
+					if s.isZH() {
+						return "调度汇合与上限"
+					}
+					return "Scheduling & Limits"
+				}).Style(style.FontSize(11), style.FontWeight(630), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
+
+				// Join mode selector ("all" | "any")
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+					ui.Text(func() string {
+						if s.isZH() {
+							return "汇合策略 (Join)"
+						}
+						return "Join Mode"
+					}).Style(style.FontSize(11), style.TextColor(func() style.Color { return s.pal().TextMuted }), style.Grow(1))
+					for _, jm := range []string{"all", "any"} {
+						modeVal := jm
+						isAct := func() bool {
+							_ = wrx.dagRev.Get()
+							_ = wrx.dagCanvasRev.Get()
+							n := findNode()
+							if n == nil {
+								return false
+							}
+							curJoin := strings.ToLower(strings.TrimSpace(n.Join))
+							if curJoin == "" {
+								curJoin = "all"
+							}
+							return curJoin == modeVal
+						}
+						jb := ui.ButtonBase().Key("dag-insp-join-"+node.ID+"-"+modeVal).Label(modeVal).Style(
+							style.Height(22), style.Padding(0, 9), style.Radius(6),
+							style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+							style.BorderWidth(1),
+							style.Dynamic(func() style.Attr {
+								p := s.pal()
+								if isAct() {
+									return style.Of(style.Background(p.AccentSurface), style.BorderColor(p.Accent.Alpha(0.5)))
+								}
+								return style.Of(style.Background(p.PanelOpaque), style.BorderColor(p.BorderSubtle))
+							}),
+						)
+						jb.Children(func() {
+							ui.Text(modeVal).Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontSize(10.5), style.FontWeight(600),
+								style.TextColor(func() style.Color {
+									if isAct() {
+										return s.pal().Accent
+									}
+									return s.pal().TextMuted
+								}),
+								style.SingleLine(true),
+							)
+						}).OnClick(func() {
+							if n := findNode(); n != nil {
+								n.Join = modeVal
+								d.dirty = true
+								s.saveDAGWorkflow(false)
+							}
+						})
+					}
+				})
+
+				ui.Row().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+					ui.Column().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+						dagFieldBox(s.pal, "dag-insp-maxloops-"+node.ID, func() string {
+							if s.isZH() {
+								return "最大循环 (MaxLoops)"
+							}
+							return "Max Loops"
+						}, &d.inspMaxLoopsDraft, true, func() {
+							if v, err := strconv.Atoi(strings.TrimSpace(d.inspMaxLoopsDraft)); err == nil && v >= 0 {
+								if n := findNode(); n != nil {
+									n.MaxLoops = v
+									d.dirty = true
+									s.bumpDAGCanvas()
+								}
+							}
+						}, func() {
+							if n := findNode(); n != nil {
+								if v, err := strconv.Atoi(strings.TrimSpace(d.inspMaxLoopsDraft)); err == nil && v >= 0 {
+									n.MaxLoops = v
+								} else {
+									d.inspMaxLoopsDraft = strconv.Itoa(n.MaxLoops)
+								}
+								s.saveDAGWorkflow(false)
+							}
+						})
+					})
+					ui.Column().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+						dagFieldBox(s.pal, "dag-insp-timeout-"+node.ID, func() string {
+							if s.isZH() {
+								return "超时秒数 (TimeoutSec)"
+							}
+							return "Timeout (sec)"
+						}, &d.inspTimeoutSecDraft, true, func() {
+							if v, err := strconv.Atoi(strings.TrimSpace(d.inspTimeoutSecDraft)); err == nil && v >= 0 {
+								if n := findNode(); n != nil {
+									n.TimeoutSec = v
+									d.dirty = true
+									s.bumpDAGCanvas()
+								}
+							}
+						}, func() {
+							if n := findNode(); n != nil {
+								if v, err := strconv.Atoi(strings.TrimSpace(d.inspTimeoutSecDraft)); err == nil && v >= 0 {
+									n.TimeoutSec = v
+								} else {
+									d.inspTimeoutSecDraft = strconv.Itoa(n.TimeoutSec)
+								}
+								s.saveDAGWorkflow(false)
+							}
+						})
+					})
+				})
+			})
+
+			// Sandbox Boundary
+			dagFieldBox(s.pal, "dag-insp-sandbox-"+node.ID, func() string {
+				if s.isZH() {
+					return "沙盒隔离边界"
+				}
+				return "Sandbox Isolation"
+			}, &node.Sandbox, true, func() {
+				d.dirty = true
+				s.bumpDAGCanvas()
+			}, func() { s.saveDAGWorkflow(false) })
+
+			// Prompt / Script Override
+			promptSig := ui.NewSignal(node.Prompt)
+			ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+				lblFn := func() string {
+					if s.isZH() {
+						return "本实例指令 / 脚本覆盖"
+					}
+					return "Prompt / Script Override"
+				}
+				ui.Text(lblFn).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
+				box := ui.Column().Style(style.Width(style.Fill), style.MinHeight(104), style.Padding(8, 9))
+				styleGlassField(box, s.pal, nil)
+				box.Children(func() {
+					ta := glassTextArea(s.pal, promptSig)
+					ta.OnChange(func() {
+						if n := findNode(); n != nil {
+							n.Prompt = promptSig.Peek()
+							d.dirty = true
+							s.bumpDAGCanvas()
+						}
+					})
+					ta.Key("dag-insp-prompt-"+node.ID).Label(lblFn).FocusRing(false).Style(
+						style.Width(style.Fill), style.MinHeight(88),
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(11.5), style.LineHeight(1.45),
+						style.TextColor(func() style.Color { return s.pal().Text }),
+					)
+				})
+			})
+
+			// Launch feedback banner
+			ui.Dynamic(func() {
+				_ = wrx.dagRev.Get()
+				if d.launchMsg == "" {
+					return
+				}
+				colFn := func() style.Color {
+					if d.launchOK {
+						return s.pal().Success
+					}
+					return s.pal().Warning
+				}
+				ui.Row().Style(
+					style.Width(style.Fill), style.Padding(7, 9), style.Radius(7.5),
+					style.Background(func() style.Color { return colFn().Alpha(0.12) }),
+					style.BorderWidth(1), style.BorderColor(func() style.Color { return colFn().Alpha(0.32) }),
+				).Children(func() {
+					ui.Text(d.launchMsg).Style(style.FontSize(11), style.LineHeight(1.4), style.TextColor(colFn))
+				})
+			})
+		})
+	})
+
+	// Footer Actions: Run Single Node | Duplicate | Delete
+	ui.Row().Style(
+		style.Width(style.Fill), style.Padding(10, 14), style.Gap(6),
+		style.Align(style.Center), style.NoShrink(true),
+		style.BorderColor(func() style.Color { return s.pal().BorderSubtle }),
+		style.BorderWidth(1, 0, 0, 0),
+	).Children(func() {
+		lobeBtn(s.pal, "dag-insp-launch", func() string {
+			if s.isZH() {
+				return "单独运行节点"
+			}
+			return "Run Node"
+		}, btnOpts{
+			Variant: action.Primary,
+			Size:    ltheme.Small,
+			Icon:    kubai.Play(),
+			LoadingFn: func() bool {
+				_ = wrx.dagRev.Get()
+				return d.launchingNode
+			},
+			DisabledFn: func() bool {
+				_ = wrx.dagRev.Get()
+				return d.launchingNode
+			},
+		}).OnClick(func() {
+			if cur := findNode(); cur != nil {
+				s.launchSingleDAGNode(*cur)
+			}
+		})
+
+		s.wbGhostIconBtn("dag-insp-dup", func() string {
+			if s.isZH() {
+				return "复制节点"
+			}
+			return "Duplicate node"
+		}, func() *ui.SVG { return kubai.Copy() }, nil, false).OnClick(s.duplicateSelectedDAGNode)
+
+		ui.Spacer()
+
+		delBtn := ui.ButtonBase().Key("dag-insp-del").Label("Delete").Style(
+			style.Width(26), style.Height(26), style.Radius(7),
+			style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+			style.Cursor(style.CursorPointer),
+			style.Background(func() style.Color { return s.pal().DangerSurface }),
+			style.BorderWidth(1), style.BorderColor(func() style.Color { return s.pal().Danger.Alpha(0.32) }),
+			style.Dynamic(func() style.Attr { return style.Hover(style.Background(s.pal().Danger.Alpha(0.24))) }),
+		)
+		delBtn.Children(func() {
+			ui.Icon(kubai.Trash2()).Style(style.FontSize(12.5), style.TextColor(func() style.Color { return s.pal().Danger }))
+		}).OnClick(s.deleteSelectedDAGEntity)
+	})
+}
+
+func dagFieldBox(pal func() palette, key string, label func() string, val *string, mono bool, onChange, onSubmit func()) {
+	sig := ui.NewSignal(*val)
+	ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+		ui.Text(label).Style(
+			style.FontSize(11), style.FontWeight(600),
+			style.TextColor(func() style.Color { return pal().TextSubtle }),
+			style.SingleLine(true), style.Ellipsis("…"),
+		)
+		box := ui.Row().Style(style.Width(style.Fill), style.Height(30), style.Padding(0, 9), style.Align(style.Center))
+		styleGlassField(box, pal, nil)
 		box.Children(func() {
-			in := glassTextInput(c.Key(key), p, val).Label(label).Grow(1).MinWidth(0).FontSize(11.5).TextColor(p.Text).FocusRing(false)
-			if mono {
-				in.Font(p.CodeFont)
-			}
-			if in.Changed() && onChange != nil {
-				onChange()
-			}
+			in := glassTextInput(pal, sig)
+			in.OnChange(func() {
+				*val = sig.Peek()
+				if onChange != nil {
+					onChange()
+				}
+			})
 			if onSubmit != nil {
-				in.OnSubmit(onSubmit)
+				in.OnSubmit(func() {
+					*val = sig.Peek()
+					onSubmit()
+				})
 			}
+			attrs := []style.Attr{
+				style.Grow(1), style.MinWidth(0), style.FontSize(11.5),
+				style.TextColor(func() style.Color { return pal().Text }),
+			}
+			if mono {
+				attrs = append(attrs, style.Font(func() string { return pal().CodeFont }))
+			}
+			in.Key(key).Label(label).FocusRing(false).Style(attrs...)
 		})
 	})
 }

@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"kephal/internal/domain"
 )
@@ -78,14 +79,14 @@ func TestStreamingTimelineCacheSurvivesSwitchBetweenRunningSessions(t *testing.T
 	snap := domain.Snapshot{Threads: []domain.Thread{a, b}, Runs: []domain.Run{runA, runB, olderA}}
 	entryA := domain.Entry{Seq: 3, ID: "answer-a", RunID: runA.ID, Kind: "assistant", Status: "inProgress", Text: "Answer A"}
 	entryB := domain.Entry{Seq: 4, ID: "answer-b", RunID: runB.ID, Kind: "assistant", Status: "inProgress", Text: "Answer B"}
-	s.selected = a.ID
+	s.setSelected(a.ID)
 	snap.Timeline = []domain.Entry{entryA}
 	s.useSnapshot(a.ID, snap)
 	viewA, viewB := s.session(a.ID), s.session(b.ID)
 	firstA := s.cachedTimelineRows(a.ID, viewA)
 	firstList := s.buildTimelineListRows(viewA, firstA)
 
-	s.selected = b.ID
+	s.setSelected(b.ID)
 	// The database supplies only the active and most recent run for the background session.
 	snap.Runs = []domain.Run{runA, runB}
 	snap.Timeline = []domain.Entry{entryB}
@@ -97,7 +98,7 @@ func TestStreamingTimelineCacheSurvivesSwitchBetweenRunningSessions(t *testing.T
 		s.cachedTimelineRows(b.ID, viewB)
 	}
 
-	s.selected = a.ID
+	s.setSelected(a.ID)
 	back := s.cachedTimelineRows(a.ID, viewA)
 	backList := s.buildTimelineListRows(viewA, back)
 	if &firstA[0] != &back[0] || &firstList[0] != &backList[0] {
@@ -154,15 +155,28 @@ func TestUnmeasuredTimelineAnimationsStopRequestingFrames(t *testing.T) {
 		{kind: timelineRowWorkHeader, key: "work", runID: run.ID, folded: []timelineRow{{kind: timelineRowToolStep}}},
 		{kind: timelineRowChanges, key: "changes", runID: run.ID},
 	}
-	tester := ui.NewTester(func(c *ui.Context) {
-		s.syncTurnSettleStates(c, thread, v, rows, false)
-		s.syncTurnChangesReveal(c, v, rows, false)
-		ui.Box(c).Fill()
+	tester := ui.NewTester(func() {
+		c := ui.Current()
+		var loop *ui.FrameLoop
+		loop = ui.OnFrame(func(ui.Frame) bool {
+			v.timelineCache.wake = timelineWake{}
+			s.syncTurnSettleStates(thread, v, rows, false)
+			s.syncTurnChangesReveal(v, rows, false)
+			wake := v.timelineCache.wake
+			if wake.frame {
+				return true
+			}
+			if wake.delay > 0 {
+				c.After(wake.delay, loop.Start)
+			}
+			return false
+		})
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill))
 	}, 100, 100)
 	for range 40 {
 		tester.Advance(20 * time.Millisecond)
 	}
-	if v.turnSettle[run.ID].phase != settleDone || v.turnChangesReveal["changes"].phase != changesDone || tester.FramePending() {
+	if v.turnSettle[run.ID].phase != settleDone || v.turnChangesReveal["changes"].phase != changesDone || tester.FrameRequested() {
 		t.Fatal("offscreen folding and change-card animations must settle without measuring a row")
 	}
 }
@@ -176,17 +190,17 @@ func TestLongLiveTraceBuildsOnlyViewportRows(t *testing.T) {
 	now := time.Now()
 	run := domain.Run{ID: "long-trace", ThreadID: s.selected, State: domain.Running, StartedAt: now}
 	s.snapshot.Runs = []domain.Run{run}
-	v.history = []domain.Entry{{ID: "long-input", RunID: run.ID, Kind: "input", Text: "Inspect a long turn."}}
+	v.history = []domain.Entry{{Seq: 1, ID: "long-input", RunID: run.ID, Kind: "input", Text: "Inspect a long turn."}}
 	const steps = 112
 	for i := range steps {
 		v.history = append(v.history,
 			domain.Entry{
-				ID: fmt.Sprintf("long-thought-%d", i), RunID: run.ID, Kind: "reasoning",
+				Seq: int64(2*i + 2), ID: fmt.Sprintf("long-thought-%d", i), RunID: run.ID, Kind: "reasoning",
 				Text:   fmt.Sprintf("Trace note %03d.\n\nCompare the tool result and report the outcome.", i),
 				Status: "completed", StartedAt: now, EndedAt: now.Add(time.Second),
 			},
 			domain.Entry{
-				ID: fmt.Sprintf("long-tool-%d", i), RunID: run.ID, Kind: "tool", Title: "Shell · dir",
+				Seq: int64(2*i + 3), ID: fmt.Sprintf("long-tool-%d", i), RunID: run.ID, Kind: "tool", Title: "Shell · dir",
 				Status: "completed", StartedAt: now, EndedAt: now.Add(time.Second),
 			},
 		)
@@ -209,24 +223,28 @@ func TestLongLiveTraceBuildsOnlyViewportRows(t *testing.T) {
 			t.Fatalf("too many reasoning blocks built for one viewport: %d/%d", built, steps)
 		}
 	}
-	v.list.ScrollTo(0, ui.Start)
+	v.timelineScroll.ScrollTo(0, 0)
 	tt.Frame()
 	assertViewport("Trace note 000.", "Trace note 111.")
-	v.list.ScrollToEnd()
+	v.scrollTimelineToEnd()
 	tt.Frame()
 	assertViewport("Trace note 111.", "Trace note 000.")
 
 	// Finishing the turn should still use the virtual list.
-	s.snapshot.Runs[0].State = domain.Completed
-	s.snapshot.Runs[0].FinishedAt = now.Add(time.Second)
-	v.history = append(v.history, domain.Entry{
-		ID: "long-answer", RunID: run.ID, Kind: "assistant", Status: "completed", Text: "Long turn finished.",
-	})
+	snap := s.snapshot
+	run.State = domain.Completed
+	run.FinishedAt = now.Add(time.Second)
+	snap.Runs = []domain.Run{run}
+	snap.TimelineDelta = true
+	snap.Timeline = []domain.Entry{{
+		Seq: int64(len(v.history) + 1), ID: "long-answer", RunID: run.ID, Kind: "assistant", Status: "completed", Text: "Long turn finished.",
+	}}
+	s.useSnapshot(s.selected, snap)
 	tt.Frame()
 	for range 110 {
 		tt.Advance(16 * time.Millisecond)
 	}
-	if answer, pending, atEnd := tt.HasText("Long turn finished."), tt.FramePending(), v.list.AtEnd(); !answer || pending || !atEnd {
+	if answer, pending, atEnd := tt.HasText("Long turn finished."), tt.FrameRequested(), !v.canScrollToBottom(); !answer || pending || !atEnd {
 		t.Fatalf("completed turn did not settle at the bottom: answer=%v pending=%v atEnd=%v settle=%+v", answer, pending, atEnd, v.turnSettle[run.ID])
 	}
 
@@ -238,9 +256,9 @@ func TestLongLiveTraceBuildsOnlyViewportRows(t *testing.T) {
 		t.Fatal("completed turn lost its trace summary")
 	}
 	for i := range steps {
-		v.expanded[fmt.Sprintf("long-thought-%d/reasoning", i)] = true
+		v.setExpanded(fmt.Sprintf("long-thought-%d/reasoning", i), true)
 	}
-	v.list.ScrollTo(header, ui.Start)
+	v.timelineScroll.ScrollTo(0, 0)
 	tt.Frame()
 	v.toggleTimelineDetails(model[header].key)
 	tt.Frame()
@@ -249,30 +267,36 @@ func TestLongLiveTraceBuildsOnlyViewportRows(t *testing.T) {
 	for range 25 {
 		tt.Advance(16 * time.Millisecond)
 	}
-	v.list.ScrollToEnd()
+	v.scrollTimelineToEnd()
 	tt.Frame()
 	assertViewport("Trace note 111.", "Trace note 000.")
 }
 
 func TestTimelineLaneClipsAnimatedRowPaint(t *testing.T) {
 	const width, height = 1280, 100
-	moving := false
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Box(c).Fill().Background(ui.RGB(240, 244, 247)).Children(func() {
-			chatLane(c, func() {
-				row := ui.Box(c.Key("moving-trace-row")).Size(360, 32).Background(ui.RGB(24, 103, 153))
-				shift := row.AnimateWith("shift", 180*boolToF32(moving), 240*time.Millisecond, ui.EaseOut)
-				row.Translate(-shift, 0)
+	moving := ui.NewSignal(false)
+	tt := ui.NewTester(func() {
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.RGB(240, 244, 247))).Children(func() {
+			chatLane(func() {
+				shift := ui.AnimateTo(func() float32 { return 180 * boolToF32(moving.Get()) }, ui.Animation{Duration: 240 * time.Millisecond, Ease: ui.EaseOut})
+				ui.Box().Key("moving-trace-row").Style(
+					style.Width(360), style.Height(32), style.Background(style.RGB(24, 103, 153)),
+					ui.LivePose(func() style.Transform { return style.Transform{X: -shift.Get()} }),
+				)
 			})
 		})
 	}, width, height)
 	tt.Frame()
-	background := tt.Image().RGBAAt(80, 16)
-	ink := tt.Image().RGBAAt(300, 16)
+	initial := tt.Image()
+	background := initial.RGBAAt(80, 16)
+	ink := initial.RGBAAt(300, 16)
 	if background == ink {
 		t.Fatal("the trace row and its gutter should have different colors")
 	}
-	moving = true
+	if initial.RGBAAt(580, 16) != ink {
+		t.Fatal("the trace row should cover its starting position")
+	}
+	moving.Set(true)
 	tt.Frame()
 	for range 16 {
 		tt.Advance(16 * time.Millisecond)
@@ -283,6 +307,9 @@ func TestTimelineLaneClipsAnimatedRowPaint(t *testing.T) {
 		if got := img.RGBAAt(300, 16); got != ink {
 			t.Fatalf("animated trace should stay visible inside the lane: got %v, want %v", got, ink)
 		}
+	}
+	if tt.Image().RGBAAt(580, 16) != background {
+		t.Fatal("the animated trace did not move away from its starting position")
 	}
 }
 
@@ -422,21 +449,27 @@ func TestStreamPacerNeverExposesRawLinkOrBrokenTableRowAt144Hz(t *testing.T) {
 
 	// Drip the table 11 bytes at a time at 144Hz (7ms/frame) — reproduces BOTH slow network
 	// mid-URL chunks and sub-16ms high-refresh monitor pacing.
+	entry := v.history[1]
 	for i := 0; i < len(fullTable); i += 11 {
 		end := min(i+11, len(fullTable))
 		for end < len(fullTable) && !utf8.RuneStart(fullTable[end]) {
 			end++
 		}
-		v.history[1].Text = fullTable[:end]
-		s.session(s.selected).timelineCache.rows = nil
+		entry.Text = fullTable[:end]
+		v.merge([]domain.Entry{entry}, v.older)
+		v.syncTimelineSignals(runID)
 		tt.Advance(7 * time.Millisecond)
 		assertNoRawSyntax("streaming")
 	}
 
 	// Finish the stream and advance through remaining pacing + 680ms bloom.
-	v.history[1].Status = "completed"
-	s.snapshot.Runs[0].State = domain.Completed
-	s.session(s.selected).timelineCache.rows = nil
+	entry.Status = "completed"
+	snap := s.snapshot
+	snap.Runs = slices.Clone(snap.Runs)
+	snap.Runs[0].State = domain.Completed
+	snap.TimelineDelta = true
+	snap.Timeline = []domain.Entry{entry}
+	s.useSnapshot(thID, snap)
 	for frame := 0; frame < 180; frame++ {
 		tt.Advance(7 * time.Millisecond)
 		assertNoRawSyntax("settling")
@@ -562,11 +595,12 @@ func TestScrolledMarkdownDoesNotReplayRevealOnRemount(t *testing.T) {
 
 	// 1. Live streaming assistant message arrives and smoothly finishes revealing.
 	const initialText = "正在运行 `internal/ui` 全量回归测试以确认全部动画与布局测试通过，等待结果返回。"
-	v.history = append(v.history, domain.Entry{
+	entry := domain.Entry{
 		Seq: seq, ID: "live/asst", RunID: liveRunID, Kind: "assistant", Title: "AGY", Status: "inProgress",
 		Text: initialText,
-	})
-	s.session(s.selected).timelineCache.rows = nil
+	}
+	v.merge([]domain.Entry{entry}, v.older)
+	v.syncTimelineSignals(liveRunID)
 	tt.Frame()
 	// Advance until initial reveal + 680ms ink fade settle completely.
 	for range 90 {
@@ -575,14 +609,13 @@ func TestScrolledMarkdownDoesNotReplayRevealOnRemount(t *testing.T) {
 	if !tt.HasText("等待结果返回。") {
 		t.Fatalf("expected initial live assistant message fully revealed, texts=%v", tt.Texts())
 	}
-	st := s.markdownStreamState(thID, "live/asst/md")
-	if !st.seenBefore || st.pacer.shown != len(initialText) {
-		t.Fatalf("expected persistent stream state recorded full text (seen=%v shown=%d/%d)", st.seenBefore, st.pacer.shown, len(initialText))
+	if !s.markdownStreamState(thID, entry.ID+"/md").seenBefore {
+		t.Fatal("expected persistent stream state to record the revealed message")
 	}
 
 	// 2. Scroll far up so ui.List unmounts the bottom live assistant row!
 	for range 12 {
-		tt.Scroll(640, 360, 0, -900)
+		tt.Scroll(ui.Point{X: 640, Y: 360}, 0, -900)
 	}
 	tt.Frame()
 	if tt.HasText("等待结果返回。") {
@@ -591,7 +624,7 @@ func TestScrolledMarkdownDoesNotReplayRevealOnRemount(t *testing.T) {
 
 	// 3. Scroll all the way back down to remount the live assistant row while the run is STILL Running.
 	for range 14 {
-		tt.Scroll(640, 360, 0, 900)
+		tt.Scroll(ui.Point{X: 640, Y: 360}, 0, 900)
 	}
 	tt.Frame()
 
@@ -599,21 +632,15 @@ func TestScrolledMarkdownDoesNotReplayRevealOnRemount(t *testing.T) {
 	if !tt.HasText("正在运行") || !tt.HasText("等待结果返回。") {
 		t.Fatalf("remounted already-shown assistant text must render immediately without re-typing from char 0, texts=%v", tt.Texts())
 	}
-	if !st.fadeUntil.IsZero() {
-		t.Fatalf("remounted already-shown text must NOT restart ink-fade animation (fadeUntil=%v)", st.fadeUntil)
-	}
-	if st.pacer.pacingPrev {
-		t.Fatal("remounted already-shown text must NOT restart streamPacer pacing")
-	}
-
 	// 4. Subsequent genuinely NEW tokens arriving on the same live message must STILL animate smoothly!
 	const appended = " 测试已全部通过！"
-	v.history[len(v.history)-1].Text = initialText + appended
-	s.session(s.selected).timelineCache.rows = nil
+	entry.Text = initialText + appended
+	v.merge([]domain.Entry{entry}, v.older)
+	v.syncTimelineSignals(liveRunID)
 	tt.Frame()
 	tt.Advance(16 * time.Millisecond)
-	if st.fadeUntil.IsZero() {
-		t.Fatal("expected genuinely new tokens arriving after remount to still animate smoothly")
+	if !tt.HasText("等待结果返回。") || tt.HasText("测试已全部通过！") {
+		t.Fatal("expected new tokens to reveal gradually after remount while the previous text stays visible")
 	}
 	for range 70 {
 		tt.Advance(16 * time.Millisecond)

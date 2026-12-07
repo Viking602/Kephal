@@ -170,18 +170,34 @@ func TestCodexFileCitationStreamingNeverLeaksRawDirectiveAndRendersLink(t *testi
 	}
 
 	// 2. End-to-end 144Hz streaming render test inside chat view.
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 820)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 
-	assertNoRawDirective := func(phase string) {
+	assertNoRawDirective := func(phase string, offset int) {
 		t.Helper()
 		for _, txt := range tt.Texts() {
 			if strings.Contains(txt, "codex-file-citation") || strings.Contains(txt, "artifact_kind") || strings.Contains(txt, "purpose=") || strings.Contains(txt, "file:///") {
-				t.Fatalf("%s: raw codex citation leaked into UI: %q", phase, txt)
+				t.Fatalf("%s at byte %d: raw codex citation leaked into UI: %q", phase, offset, txt)
 			}
 		}
+	}
+	applyReply := func(text string, done bool) {
+		viewContext.Post(func() {
+			reply := v.history[1]
+			reply.Text = text
+			snap := s.snapshot
+			if done {
+				reply.Status = "completed"
+				run := snap.Runs[0]
+				run.State = domain.Completed
+				snap.Runs = []domain.Run{run}
+			}
+			snap.Timeline = []domain.Entry{reply}
+			snap.TimelineDelta = true
+			s.useSnapshot(thID, snap)
+		})
 	}
 
 	for i := 0; i < len(full); i += 9 {
@@ -189,22 +205,21 @@ func TestCodexFileCitationStreamingNeverLeaksRawDirectiveAndRendersLink(t *testi
 		for end < len(full) && !utf8.RuneStart(full[end]) {
 			end++
 		}
-		v.history[1].Text = full[:end]
-		s.session(s.selected).timelineCache.rows = nil
+		applyReply(full[:end], false)
 		tt.Advance(7 * time.Millisecond)
-		assertNoRawDirective("streaming")
+		assertNoRawDirective("streaming", end)
 	}
 
-	v.history[1].Status = "completed"
-	s.snapshot.Runs[0].State = domain.Completed
-	s.session(s.selected).timelineCache.rows = nil
+	applyReply(full, true)
 	for frame := 0; frame < 180; frame++ {
 		tt.Advance(7 * time.Millisecond)
-		assertNoRawDirective("settling")
+		assertNoRawDirective("settling", len(full))
 	}
 
-	if !tt.HasText("2026年11月CPU日报缺报主机.xlsx") || !tt.HasText("file_icons.go:466") {
-		t.Fatalf("expected clean rendered file citation links, got texts=%v", tt.Texts())
+	for _, label := range []string{"2026年11月CPU日报缺报主机.xlsx", "file_icons.go:466"} {
+		if _, ok := tt.AccessByRole(ui.RoleLink, label); !ok {
+			t.Fatalf("expected clean rendered file citation link %q, got texts=%v", label, tt.Texts())
+		}
 	}
 
 	// Also verify cleanSubagentPreview strips codex file citation syntax down to clean filename.

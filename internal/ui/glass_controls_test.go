@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"kephal/internal/domain"
@@ -37,7 +38,7 @@ func TestRuntimeSettingsChoiceMotion(t *testing.T) {
 		}
 		start := seen[row.key]
 		wantX := option.Bounds.X - track.Bounds.X
-		tt.ClickAt(option.Bounds.X+option.Bounds.W/2, option.Bounds.Y+option.Bounds.H/2)
+		tt.ClickAt(ui.Point{X: option.Bounds.X + option.Bounds.W/2, Y: option.Bounds.Y + option.Bounds.H/2})
 		moved := false
 		for i := 0; i < 32; i++ {
 			tt.Advance(16 * time.Millisecond)
@@ -89,11 +90,11 @@ func TestGlassSettingsControls(t *testing.T) {
 			s.prefs.Theme, s.prefs.Appearance, s.prefs.Language = "spring-missive", appearance, "zh-Hans"
 			s.snapshot.Approvals, s.snapshot.Runs = nil, nil
 			s.openSettings(0, "")
-			tt := ui.NewTester(s.view, 1360, 1240)
+			tt, viewContext := newUITesterWithContext(s.view, 1360, 1240)
 			tt.SetLocale("zh-Hans")
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
-			tt.Scroll(1040, 830, 0, 1500)
+			tt.Scroll(ui.Point{X: 1040, Y: 830}, 0, 1500)
 
 			split := s.tr("Split diff")
 			if err := tt.Click(split); err != nil {
@@ -106,11 +107,11 @@ func TestGlassSettingsControls(t *testing.T) {
 			if s.prefs.DiffSplit {
 				t.Fatal("the arrow key did not select the adjacent diff layout")
 			}
-			tt.Move(980, 900)
+			tt.MoveTo(ui.Point{X: 980, Y: 900})
 			tt.Advance(500 * time.Millisecond)
 			saveShotIfRequested(t, "glass-settings-choices-"+appearance, tt.Image())
 
-			s.openSettings(1, "codex")
+			viewContext.Post(func() { s.openSettings(1, "codex") })
 			tt.Frame()
 			for _, field := range []struct{ label, value string }{
 				{s.tr("Executable path"), `C:\Tools\Codex\codex.exe`},
@@ -120,7 +121,7 @@ func TestGlassSettingsControls(t *testing.T) {
 				if !ok {
 					t.Fatalf("missing runtime field %q", field.label)
 				}
-				tt.ClickAt(input.Bounds.X+input.Bounds.W/2, input.Bounds.Y+input.Bounds.H/2)
+				tt.ClickAt(ui.Point{X: input.Bounds.X + input.Bounds.W/2, Y: input.Bounds.Y + input.Bounds.H/2})
 				tt.Command("selectAll")
 				tt.Type(field.value)
 			}
@@ -146,25 +147,25 @@ func TestGlassSettingsControls(t *testing.T) {
 func TestGlassSwitchAndPasswordField(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Language = "en"
-	p := resolvePalette("spring-missive", false, ui.Preferences{})
-	enabled := false
+	s.prefs.Appearance = "light"
+	enabled := ui.NewSignal(false)
 	const sample = "sample input"
-	value := sample
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Padding(12).Gap(10).Children(func() {
-			nebulaToggleSwitch(c, p, "toggle", "Enable option", enabled, false, func(next bool) { enabled = next })
-			s.glassPasswordField(c, p, "password", &value, field.InputProps{}).Label("Password")
+	value := ui.NewSignal(sample)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Padding(12), style.Gap(10)).Children(func() {
+			nebulaToggleSwitch(s.pal, "toggle", "Enable option", enabled, false, enabled.Set)
+			s.glassPasswordField("password", value, field.InputProps{}).Label("Password")
 		})
 	}, 320, 180)
 	tt.Frame()
 	if err := tt.Click("Enable option"); err != nil {
 		t.Fatal(err)
 	}
-	if !enabled {
+	if !enabled.Peek() {
 		t.Fatal("the switch stayed off after clicking it")
 	}
 	tt.Key(0, ui.KeySpace)
-	if enabled {
+	if enabled.Peek() {
 		t.Fatal("the switch stayed on after pressing Space")
 	}
 	input, ok := tt.AccessByRole(ui.RoleTextField, "Password")
@@ -182,7 +183,7 @@ func TestGlassSwitchAndPasswordField(t *testing.T) {
 		t.Fatal(err)
 	}
 	input, ok = tt.AccessByRole(ui.RoleTextField, "Password")
-	if !ok || !input.Password || input.Value != "" || value != sample {
+	if !ok || !input.Password || input.Value != "" || value.Peek() != sample {
 		t.Fatal("hiding the password should mask the original value")
 	}
 }

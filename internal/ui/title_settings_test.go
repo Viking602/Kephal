@@ -52,7 +52,7 @@ func TestTitleGeneratorSettingsAndModelPicker(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	// Scroll Settings Tab 0 down so the "任务标题生成" card is fully in view.
-	tt.Wheel(800, 480, 0, 520)
+	tt.Wheel(ui.Point{X: 800, Y: 480}, 0, 520, false, 0)
 	tt.Frame()
 
 	if !tt.HasText("任务标题生成") {
@@ -70,7 +70,7 @@ func TestTitleGeneratorSettingsAndModelPicker(t *testing.T) {
 	if !okToggle || !toggleBtn.Checked {
 		t.Fatal("expected the auto-title switch to start enabled")
 	}
-	tt.ClickAt(toggleBtn.Bounds.X+toggleBtn.Bounds.W/2, toggleBtn.Bounds.Y+toggleBtn.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: toggleBtn.Bounds.X + toggleBtn.Bounds.W/2, Y: toggleBtn.Bounds.Y + toggleBtn.Bounds.H/2})
 	tt.Frame()
 	if s.runtimeSettings.TitleGenerator.IsEnabled() {
 		t.Fatal("expected auto-generate session title to be disabled after toggle")
@@ -79,7 +79,7 @@ func TestTitleGeneratorSettingsAndModelPicker(t *testing.T) {
 		t.Fatal("expected settingsDraft.TitleGenerator to stay synced with runtimeSettings")
 	}
 	// Toggle back on.
-	tt.ClickAt(toggleBtn.Bounds.X+toggleBtn.Bounds.W/2, toggleBtn.Bounds.Y+toggleBtn.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: toggleBtn.Bounds.X + toggleBtn.Bounds.W/2, Y: toggleBtn.Bounds.Y + toggleBtn.Bounds.H/2})
 	tt.Frame()
 	if !s.runtimeSettings.TitleGenerator.IsEnabled() {
 		t.Fatal("expected auto-generate session title to be re-enabled")
@@ -110,7 +110,7 @@ func TestTitleGeneratorSettingsAndModelPicker(t *testing.T) {
 	if !okAGY {
 		t.Fatal("missing AGY rail button in title model picker")
 	}
-	tt.ClickAt(agyBtn.Bounds.X+agyBtn.Bounds.W/2, agyBtn.Bounds.Y+agyBtn.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: agyBtn.Bounds.X + agyBtn.Bounds.W/2, Y: agyBtn.Bounds.Y + agyBtn.Bounds.H/2})
 	tt.Frame()
 	if err := tt.Click("Gemini 2.5 Flash"); err != nil {
 		t.Fatalf("click Gemini 2.5 Flash: %v", err)

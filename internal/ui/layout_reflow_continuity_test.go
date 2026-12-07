@@ -9,10 +9,11 @@ import (
 	"kephal/internal/app"
 	"kephal/internal/domain"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func observeKanbanReflow(t *testing.T) *map[string]kanbanCardReflowSnapshot {
+func observeKanbanReflow(t *testing.T, s *desktop) *map[string]kanbanCardReflowSnapshot {
 	t.Helper()
 	latest := make(map[string]kanbanCardReflowSnapshot)
 	prev := testKanbanCardObserver
@@ -20,7 +21,13 @@ func observeKanbanReflow(t *testing.T) *map[string]kanbanCardReflowSnapshot {
 		if prev != nil {
 			prev(itemID, snap)
 		}
-		latest[itemID] = snap
+		// Both columns can emit a snapshot while the old card is exiting.
+		for _, item := range s.workbench.boardState.Items {
+			if item.ID == itemID && item.Column == snap.Column {
+				latest[itemID] = snap
+				break
+			}
+		}
 	}
 	t.Cleanup(func() { testKanbanCardObserver = prev })
 	return &latest
@@ -111,19 +118,21 @@ func TestLayoutReflowKanbanCrossColumnAndSiblings(t *testing.T) {
 					{ID: "t-6", Title: "Completed last task", Column: "done", AssignedAgent: "codex"},
 				},
 			}
-			snaps := observeKanbanReflow(t)
+			snaps := observeKanbanReflow(t, s)
 
-			tt := ui.NewTester(func(c *ui.Context) {
+			tt, testCtx := newTesterWithContext(func() {
+				c := ui.Current()
 				p := resolvePalette("nebula-glass", tc.dark, c.Preferences())
-				ui.Column(c.Key("board-test-root")).Fill().Background(p.Canvas).Children(func() {
-					s.renderKanbanColumns(c, p, s.workbench.boardState.Items)
+
+				ui.Column().Key("board-test-root").Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.Canvas)).Children(func() {
+					s.renderKanbanColumns(p, s.workbench.boardState.Items)
 				})
 			}, 1280, 720)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 
 			tt.Frame()
 			settleTesterFrames(tt, 400*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("expected resting kanban board at 0 FPS")
 			}
 
@@ -176,12 +185,12 @@ func TestLayoutReflowKanbanCrossColumnAndSiblings(t *testing.T) {
 			if (*snaps)["t-2"].Column != "in_progress" {
 				t.Fatalf("expected sibling t-2 advanced to in_progress mid-flight, got %+v", (*snaps)["t-2"])
 			}
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("expected kanban board settled at 0 FPS after rapid advances")
 			}
 
 			// Window resize static exemption: cards must snap without reflow animation.
-			// Track all frames during SetSize (SetSize triggers internal layout + settle).
+			// Track the layout frames triggered by Resize.
 			var sawKanbanResizeExempt bool
 			prevObs := testKanbanCardObserver
 			testKanbanCardObserver = func(itemID string, snap kanbanCardReflowSnapshot) {
@@ -192,7 +201,7 @@ func TestLayoutReflowKanbanCrossColumnAndSiblings(t *testing.T) {
 					sawKanbanResizeExempt = true
 				}
 			}
-			tt.SetSize(960, 720)
+			tt.Resize(960, 720)
 			tt.Frame()
 			testKanbanCardObserver = prevObs
 			if !sawKanbanResizeExempt {
@@ -207,10 +216,13 @@ func TestLayoutReflowKanbanCrossColumnAndSiblings(t *testing.T) {
 			}
 
 			// Empty board state renders cleanly at 0 FPS without panicking.
-			s.workbench.boardState.Items = nil
+			testCtx.Post(func() {
+				s.workbench.boardState.Items = nil
+				s.bumpBoard()
+			})
 			tt.Frame()
 			settleTesterFrames(tt, 400*time.Millisecond)
-			if !tt.HasText("已完成") || tt.FramePending() {
+			if !tt.HasText("已完成") || tt.FrameRequested() {
 				t.Fatalf("expected empty kanban board settled cleanly at 0 FPS")
 			}
 		})
@@ -227,13 +239,16 @@ func TestLayoutReflowSettingsRuntimesGridNonDiagonalAndInterruption(t *testing.T
 
 	s := newLayoutReflowDesktop(false)
 	s.settingsRuntime = regRTs[0].ID
+	query := s.rxInit().settingsRuntimeQuery
 
 	latest, history := observeGridReflow(t, "settings-runtimes-grid")
 
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt, testCtx := newTesterWithContext(func() {
+		c := ui.Current()
 		p := resolvePalette("nebula-glass", false, c.Preferences())
-		ui.Column(c.Key("rt-grid-test-root")).Fill().Padding(16, 20).Background(p.Canvas).Children(func() {
-			s.settingsRuntimesPage(c, p, true)
+
+		ui.Column().Key("rt-grid-test-root").Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(16, 20), style.Background(p.Canvas)).Children(func() {
+			s.settingsRuntimesPage(func() bool { return true })
 		})
 	}, 640, 720)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -247,7 +262,7 @@ func TestLayoutReflowSettingsRuntimesGridNonDiagonalAndInterruption(t *testing.T
 
 	// Filter to crossItem so it moves UP from (row=1, col=0) -> (row=0, col=0).
 	clear(*history)
-	s.settingsRuntimeQuery = crossItem.ID
+	testCtx.Post(func() { query.Set(crossItem.ID) })
 	tt.Frame()
 	for i := 0; i < 20; i++ {
 		tt.Advance(16 * time.Millisecond)
@@ -286,7 +301,7 @@ func TestLayoutReflowSettingsRuntimesGridNonDiagonalAndInterruption(t *testing.T
 	// Clear filter so crossItem moves DOWN from (row=0, col=0) -> (row=1, col=0):
 	// must exit trailing edge of row 0 and enter leading edge of row 1 without diagonal travel.
 	clear(*history)
-	s.settingsRuntimeQuery = ""
+	testCtx.Post(func() { query.Set("") })
 	tt.Frame()
 	for i := 0; i < 20; i++ {
 		tt.Advance(16 * time.Millisecond)
@@ -316,10 +331,10 @@ func TestLayoutReflowSettingsRuntimesGridNonDiagonalAndInterruption(t *testing.T
 
 	// Mid-flight interruption: start filtering, reverse back after 60ms before Phase 2 finishes.
 	clear(*history)
-	s.settingsRuntimeQuery = crossItem.ID
+	testCtx.Post(func() { query.Set(crossItem.ID) })
 	tt.Frame()
 	tt.Advance(60 * time.Millisecond)
-	s.settingsRuntimeQuery = ""
+	testCtx.Post(func() { query.Set("") })
 	tt.Frame()
 	for i := 0; i < 20; i++ {
 		tt.Advance(16 * time.Millisecond)
@@ -331,15 +346,15 @@ func TestLayoutReflowSettingsRuntimesGridNonDiagonalAndInterruption(t *testing.T
 	}
 
 	// Empty filter state and recovery.
-	s.settingsRuntimeQuery = "___no_matching_agent_xyz___"
+	testCtx.Post(func() { query.Set("___no_matching_agent_xyz___") })
 	tt.Frame()
 	if !tt.HasText("No matching agents") {
 		t.Fatalf("expected 'No matching agents' empty state on zero-match query")
 	}
-	s.settingsRuntimeQuery = ""
+	testCtx.Post(func() { query.Set("") })
 	tt.Frame()
 	settleTesterFrames(tt, 400*time.Millisecond)
-	if !tt.HasText(runtimeName(crossItem.ID)) || tt.FramePending() {
+	if !tt.HasText(runtimeName(crossItem.ID)) || tt.FrameRequested() {
 		t.Fatalf("expected grid cards recovered and settled at 0 FPS after clearing empty query")
 	}
 }
@@ -355,14 +370,17 @@ func TestLayoutReflowModelProvidersGridSameRowCrossRowAndStaticExemption(t *test
 		{ID: "prov-zeta", Name: "Zeta Shared", API: domain.ProviderAPIMagpie, Enabled: true, Agents: []string{"claude", "codex"}},
 	}
 	s.mp.selectedID = modelCatalogID
-	narrow := false
-
 	latest, history := observeGridReflow(t, "mp-provider-grid")
 
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt, testCtx := newTesterWithContext(func() {
+		c := ui.Current()
 		p := resolvePalette("nebula-glass", true, c.Preferences())
-		ui.Column(c.Key("mp-grid-test-root")).Fill().Padding(16, 20).Background(p.Canvas).Children(func() {
-			s.settingsProviderStrip(c, p, providers, 0, narrow)
+		windowSize := c.Size()
+
+		ui.Column().Key("mp-grid-test-root").Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(16, 20), style.Background(p.Canvas)).Children(func() {
+			ui.DynamicOn(func() bool { return windowSize.Get().Width < 700 }, func(narrow bool) {
+				s.settingsProviderStrip(p, providers, 0, narrow)
+			})
 		})
 	}, 1100, 720)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -374,7 +392,10 @@ func TestLayoutReflowModelProvidersGridSameRowCrossRowAndStaticExemption(t *test
 	// Filter to "claude" agent: hides builtin-codex (unless bridge) and prov-beta.
 	// Row-0 items shift horizontally (SameRow), while row-1 providers move up to row 0 (CrossRow)!
 	clear(*history)
-	s.mp.agentFilter = "claude"
+	testCtx.Post(func() {
+		s.mp.agentFilter = "claude"
+		s.bumpMP()
+	})
 	tt.Frame()
 	for i := 0; i < 20; i++ {
 		tt.Advance(16 * time.Millisecond)
@@ -405,12 +426,15 @@ func TestLayoutReflowModelProvidersGridSameRowCrossRowAndStaticExemption(t *test
 	}
 
 	// Static exemption 1: window resize within wide breakpoint snaps immediately.
-	s.mp.agentFilter = ""
+	testCtx.Post(func() {
+		s.mp.agentFilter = ""
+		s.bumpMP()
+	})
 	tt.Frame()
 	settleTesterFrames(tt, 400*time.Millisecond)
 
 	clear(*history)
-	tt.SetSize(920, 720)
+	tt.Resize(920, 720)
 	tt.Frame()
 	var sawResizeExempt bool
 	for _, f := range (*history)["prov-alpha"] {
@@ -425,28 +449,28 @@ func TestLayoutReflowModelProvidersGridSameRowCrossRowAndStaticExemption(t *test
 		t.Fatalf("expected static exemption recorded on window resize, latest=%+v", (*latest)["prov-alpha"])
 	}
 
-	// Static exemption 2: responsive breakpoint switch (wide 4-col -> narrow 2-col) snaps immediately.
+	// The responsive breakpoint mounts the narrow grid directly at its new positions.
+	wideRow := (*latest)["prov-gamma"].NewRow
 	clear(*history)
-	narrow = true
-	tt.SetSize(620, 720)
+	tt.Resize(620, 720)
 	tt.Frame()
-	var sawBreakpointExempt bool
-	for _, f := range (*history)["prov-gamma"] {
+	breakpointFrames := (*history)["prov-gamma"]
+	for _, f := range breakpointFrames {
 		if f.InFlight || f.TranslateX != 0 || f.TranslateY != 0 {
 			t.Fatalf("responsive breakpoint switch must not animate grid cards, got %+v", f)
 		}
-		if f.StaticExempt {
-			sawBreakpointExempt = true
-		}
 	}
-	if !sawBreakpointExempt {
-		t.Fatalf("expected static exemption recorded on responsive narrow breakpoint switch, latest=%+v", (*latest)["prov-gamma"])
+	if len(breakpointFrames) == 0 || (*latest)["prov-gamma"].NewRow <= wideRow {
+		t.Fatalf("expected provider to mount directly in its narrow-grid row, wide row=%d latest=%+v", wideRow, (*latest)["prov-gamma"])
 	}
 
 	// Filtering INSIDE steady narrow 2-col layout DOES animate non-diagonally.
 	tt.Frame() // establish steady narrow host width
 	clear(*history)
-	s.mp.providerSearch = "shared"
+	testCtx.Post(func() {
+		s.mp.providerSearch = "shared"
+		s.bumpMP()
+	})
 	tt.Frame()
 	for i := 0; i < 20; i++ {
 		tt.Advance(16 * time.Millisecond)
@@ -469,7 +493,10 @@ func TestLayoutReflowModelProvidersGridSameRowCrossRowAndStaticExemption(t *test
 	}
 
 	// Empty provider search state renders cleanly.
-	s.mp.providerSearch = "___no_matching_provider___"
+	testCtx.Post(func() {
+		s.mp.providerSearch = "___no_matching_provider___"
+		s.bumpMP()
+	})
 	tt.Frame()
 	if !tt.HasText("No matching providers") {
 		t.Fatalf("expected 'No matching providers' empty state on zero-match search")
@@ -501,17 +528,19 @@ func TestLayoutReflowReduceMotionOSAndAppPref(t *testing.T) {
 				{ID: "p5", Name: "Five", API: domain.ProviderAPIMagpie, Enabled: true, Agents: []string{"claude", "codex"}},
 			}
 
-			kanbanSnaps := observeKanbanReflow(t)
+			kanbanSnaps := observeKanbanReflow(t, s)
 			gridLatest, gridHistory := observeGridReflow(t, "mp-provider-grid")
 
-			tt := ui.NewTester(func(c *ui.Context) {
+			tt, testCtx := newTesterWithContext(func() {
+				c := ui.Current()
+				s.rxInit().bindViewContext(c)
 				p := resolvePalette("nebula-glass", false, c.Preferences())
-				ui.Column(c.Key("rm-reflow-root")).Fill().Padding(12, 16).Gap(12).Background(p.Canvas).Children(func() {
-					s.settingsProviderStrip(c, p, providers, 0, false)
-					s.renderKanbanColumns(c, p, s.workbench.boardState.Items)
+
+				ui.Column().Key("rm-reflow-root").Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(12, 16), style.Gap(12), style.Background(p.Canvas)).Children(func() {
+					s.settingsProviderStrip(p, providers, 0, false)
+					s.renderKanbanColumns(p, s.workbench.boardState.Items)
 				})
-			}, 1100, 760)
-			tt.SetPreferences(ui.Preferences{ReduceMotion: tc.osRM, TextScale: 1})
+			}, 1100, 760, ui.TesterOptions{ReduceMotion: tc.osRM, Preferences: ui.Preferences{TextScale: 1}})
 
 			tt.Frame()
 			tt.Frame()
@@ -524,7 +553,10 @@ func TestLayoutReflowReduceMotionOSAndAppPref(t *testing.T) {
 
 			// 2. Grid reflow under ReduceMotion: zero displacement, 150ms pure fade.
 			clear(*gridHistory)
-			s.mp.agentFilter = "claude"
+			testCtx.Post(func() {
+				s.mp.agentFilter = "claude"
+				s.bumpMP()
+			})
 			tt.Frame()
 			for i := 0; i < 14; i++ {
 				tt.Advance(16 * time.Millisecond)

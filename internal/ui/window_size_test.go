@@ -309,7 +309,7 @@ func TestMinimumResizePreservesComposerLayout(t *testing.T) {
 			s.subagentPanelOpen = tc.showSub
 			s.prefs.ShowChecks = tc.showTerm
 			s.prefs.TerminalSplit = 18 // extreme low saved terminal split
-			tt := ui.NewTester(s.view, tc.w, tc.h)
+			tt, viewContext := newUITesterWithContext(s.view, float32(tc.w), float32(tc.h))
 			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
@@ -327,9 +327,9 @@ func TestMinimumResizePreservesComposerLayout(t *testing.T) {
 				if div, okDiv := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize sidebar")); okDiv {
 					cx := div.Bounds.X + div.Bounds.W/2
 					cy := div.Bounds.Y + div.Bounds.H/2
-					tt.Press(cx, cy)
-					tt.Move(cx+260, cy)
-					tt.Release(cx+260, cy)
+					tt.Press(ui.Point{X: cx, Y: cy}, 0)
+					tt.MoveTo(ui.Point{X: cx + 260, Y: cy})
+					tt.Release(ui.Point{X: cx + 260, Y: cy})
 					tt.Frame()
 				} else {
 					t.Fatal("expected sidebar splitter for dragSide test")
@@ -340,7 +340,7 @@ func TestMinimumResizePreservesComposerLayout(t *testing.T) {
 				// then hover & drag the Workspace gutter hard leftward to verify:
 				// 1) it renders a short centered pill (never a full-height vertical bar), and
 				// 2) dragging left stops cleanly at minConversationPaneWidth.
-				s.prefs.Sidebar = sidebarDefaultWidth
+				viewContext.Post(func() { s.setSidebarWidth(sidebarDefaultWidth) })
 				tt.Frame()
 				wsDiv, foundDiv := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize workspace"))
 				if !foundDiv {
@@ -348,7 +348,7 @@ func TestMinimumResizePreservesComposerLayout(t *testing.T) {
 				}
 				cx := wsDiv.Bounds.X + wsDiv.Bounds.W/2
 				cy := wsDiv.Bounds.Y + wsDiv.Bounds.H/2
-				tt.Move(cx, cy)
+				tt.MoveTo(ui.Point{X: cx, Y: cy})
 				tt.Frame()
 				// Verify no full-height vertical bar: top of gutter stays pure backdrop, while center shows hover pill.
 				imgHover := tt.Image()
@@ -361,9 +361,9 @@ func TestMinimumResizePreservesComposerLayout(t *testing.T) {
 				if absInt(int(topPx.R)-int(botPx.R)) > 12 || absInt(int(topPx.G)-int(botPx.G)) > 12 || absInt(int(topPx.B)-int(botPx.B)) > 12 {
 					t.Fatalf("expected clean top/bottom workspace gutter without full-height bar (top=%+v bot=%+v)", topPx, botPx)
 				}
-				tt.Press(cx, cy)
-				tt.Move(cx-380, cy)
-				tt.Release(cx-380, cy)
+				tt.Press(ui.Point{X: cx, Y: cy}, 0)
+				tt.MoveTo(ui.Point{X: cx - 380, Y: cy})
+				tt.Release(ui.Point{X: cx - 380, Y: cy})
 				tt.Frame()
 				tt.Advance(50 * time.Millisecond)
 				if s.prefs.SidebarHidden {
@@ -435,7 +435,7 @@ func TestSplitterClickKeepsWallpaperPanelsStable(t *testing.T) {
 				t.Fatal("splitter missing")
 			}
 			x, y := div.Bounds.X+div.Bounds.W/2, div.Bounds.Y+div.Bounds.H/2
-			tt.Move(x, y)
+			tt.MoveTo(ui.Point{X: x, Y: y})
 			before := tt.Image()
 			main, sidebar := s.prefs.Main, s.prefs.Sidebar
 			assertStable := func(phase string) {
@@ -448,13 +448,13 @@ func TestSplitterClickKeepsWallpaperPanelsStable(t *testing.T) {
 				}
 			}
 
-			tt.Press(x, y)
+			tt.Press(ui.Point{X: x, Y: y}, 0)
 			tt.Advance(16 * time.Millisecond)
 			assertStable("press")
-			tt.Move(x, y+8)
+			tt.MoveTo(ui.Point{X: x, Y: y + 8})
 			tt.Advance(16 * time.Millisecond)
 			assertStable("vertical motion")
-			tt.Release(x, y+8)
+			tt.Release(ui.Point{X: x, Y: y + 8})
 			tt.Advance(16 * time.Millisecond)
 			assertStable("release")
 		})
@@ -490,11 +490,11 @@ func TestWideScreenCollapsedSidebarWorkspaceSplitDrag(t *testing.T) {
 	//    it MUST stay pinned at the drop position instead of snapping back to 42% (~1038px)!
 	cx := wsDiv.Bounds.X + wsDiv.Bounds.W/2
 	cy := wsDiv.Bounds.Y + wsDiv.Bounds.H/2
-	tt.Press(cx, cy)
-	tt.Move(cx-460, cy)
+	tt.Press(ui.Point{X: cx, Y: cy}, 0)
+	tt.MoveTo(ui.Point{X: cx - 460, Y: cy})
 	tt.Frame()
 	wsMidDrag, _ := tt.AccessByRole(ui.RoleSplitter, s.tr("Resize workspace"))
-	tt.Release(cx-460, cy)
+	tt.Release(ui.Point{X: cx - 460, Y: cy})
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
 
@@ -516,9 +516,9 @@ func TestWideScreenCollapsedSidebarWorkspaceSplitDrag(t *testing.T) {
 	// 2. From that minimum position, dragging rightward MUST immediately move the splitter right and stay there.
 	cx = wsAfterLeft.Bounds.X + wsAfterLeft.Bounds.W/2
 	cy = wsAfterLeft.Bounds.Y + wsAfterLeft.Bounds.H/2
-	tt.Press(cx, cy)
-	tt.Move(cx+320, cy)
-	tt.Release(cx+320, cy)
+	tt.Press(ui.Point{X: cx, Y: cy}, 0)
+	tt.MoveTo(ui.Point{X: cx + 320, Y: cy})
+	tt.Release(ui.Point{X: cx + 320, Y: cy})
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
 
@@ -531,9 +531,9 @@ func TestWideScreenCollapsedSidebarWorkspaceSplitDrag(t *testing.T) {
 	// 3. Dragging all the way right stops at minWorkspacePaneWidth (252px) and stays there (no snap back to 86%).
 	cx = wsAfterRight.Bounds.X + wsAfterRight.Bounds.W/2
 	cy = wsAfterRight.Bounds.Y + wsAfterRight.Bounds.H/2
-	tt.Press(cx, cy)
-	tt.Move(cx+1600, cy)
-	tt.Release(cx+1600, cy)
+	tt.Press(ui.Point{X: cx, Y: cy}, 0)
+	tt.MoveTo(ui.Point{X: cx + 1600, Y: cy})
+	tt.Release(ui.Point{X: cx + 1600, Y: cy})
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
 
@@ -552,9 +552,9 @@ func TestWideScreenCollapsedSidebarWorkspaceSplitDrag(t *testing.T) {
 	}
 	scx := sbDiv.Bounds.X + sbDiv.Bounds.W/2
 	scy := sbDiv.Bounds.Y + sbDiv.Bounds.H/2
-	tt.Press(scx, scy)
-	tt.Move(scx+160, scy)
-	tt.Release(scx+160, scy)
+	tt.Press(ui.Point{X: scx, Y: scy}, 0)
+	tt.MoveTo(ui.Point{X: scx + 160, Y: scy})
+	tt.Release(ui.Point{X: scx + 160, Y: scy})
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
 	if s.prefs.SidebarHidden {

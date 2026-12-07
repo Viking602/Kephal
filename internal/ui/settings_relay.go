@@ -5,397 +5,708 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
+	"kephal/internal/domain"
 	"kephal/internal/ui/kubai"
 )
 
 // Tab 8: Remote Access — Zero-account E2EE KephalRelayHost & KephalRelayClient control center.
-func (s *desktop) settingsRelayPage(c *ui.Context, p palette, narrow bool) {
-	if !s.relay.loaded && !s.relay.loading && s.connected {
-		s.loadRelayStatus()
+func (s *desktop) settingsRelayPage(narrow func() bool) {
+	rx := s.rxInit()
+	isNarrow := func() bool { return narrow != nil && narrow() }
+
+	relayURLSig := ui.NewSignal(s.relay.relayURL)
+	hostNameSig := ui.NewSignal(s.relay.hostName)
+	regKeySig := ui.NewSignal(s.relay.regKey)
+	clientQRURISig := ui.NewSignal(s.relay.clientQRURI)
+	clientURLSig := ui.NewSignal(s.relay.clientURL)
+	clientCodeSig := ui.NewSignal(s.relay.clientCode)
+
+	ui.Watch(func() bool {
+		_ = rx.relayRev.Get()
+		return rx.connected.Get() && !s.relay.loaded && !s.relay.loading
+	}, func(need, _ bool) {
+		if need {
+			s.loadRelayStatus()
+		}
+	})
+
+	ui.Watch(rx.relayRev.Get, func(_, _ uint64) {
+		if relayURLSig.Peek() != s.relay.relayURL {
+			relayURLSig.Set(s.relay.relayURL)
+		}
+		if hostNameSig.Peek() != s.relay.hostName {
+			hostNameSig.Set(s.relay.hostName)
+		}
+		if regKeySig.Peek() != s.relay.regKey {
+			regKeySig.Set(s.relay.regKey)
+		}
+		if clientQRURISig.Peek() != s.relay.clientQRURI {
+			clientQRURISig.Set(s.relay.clientQRURI)
+		}
+		if clientURLSig.Peek() != s.relay.clientURL {
+			clientURLSig.Set(s.relay.clientURL)
+		}
+		if clientCodeSig.Peek() != s.relay.clientCode {
+			clientCodeSig.Set(s.relay.clientCode)
+		}
+		if msg := strings.TrimSpace(s.relay.err); msg != "" {
+			s.relay.err = ""
+			s.pushErrorToast(msg)
+		}
+		if errMsg := strings.TrimSpace(s.relay.state.LastError); errMsg != "" {
+			s.relay.state.LastError = ""
+			s.pushErrorToast(errMsg)
+		}
+	})
+
+	relayState := func() domain.RelayState {
+		_ = rx.relayRev.Get()
+		return s.relay.state
 	}
 
-	s.settingsPageHeader(c, p, s.tr("Remote Access"),
-		s.tr("Zero-account end-to-end encrypted relay for mobile and peer PC access."), func() {
-			settingsGlassButton(c, p, "relay-refresh-btn", s.tr("Refresh"), kubai.RefreshCw(), false, s.relay.loading, false, func() {
-				s.loadRelayStatusWithToast(true)
-			})
-		})
-
-	st := s.relay.state
-	reduceMotion := s.reduceMotion(c)
-	if msg := strings.TrimSpace(s.relay.err); msg != "" {
-		s.pushErrorToast(msg)
-		s.relay.err = ""
-	}
-	if errMsg := strings.TrimSpace(st.LastError); errMsg != "" {
-		s.pushErrorToast(errMsg)
-		s.relay.state.LastError = ""
-	}
+	s.settingsPageHeaderReactive(
+		s.trSig("Remote Access"),
+		s.trSig("Zero-account end-to-end encrypted relay for mobile and peer PC access."),
+		func() {
+			settingsGlassButton(
+				s.pal,
+				"relay-refresh-btn",
+				s.trSig("Refresh"),
+				kubai.RefreshCw(),
+				false,
+				func() bool {
+					_ = rx.relayRev.Get()
+					return s.relay.loading
+				},
+				false,
+				func() { s.loadRelayStatusWithToast(true) },
+			)
+		},
+	)
 
 	// --- Section 1: Host PC (KephalRelayHost) ---
-	s.settingsFlatGroup(c, p, s.tr("Host PC (Accept remote connections)"), func() {
-		statusLbl, statusCol, statusBg := s.relayStatusBadge(p, st.Status, st.ConnectedCount)
-		s.settingsFlatRow(c, p,
-			s.tr("Enable Relay Host"),
-			s.tr("Publish this Kephal daemon over an outbound E2EE WebSocket tunnel. No account or public IP required."),
-			true,
+	s.settingsFlatGroupReactive(s.trSig("Host PC (Accept remote connections)"), func() {
+		statusInfo := func() (string, style.Color, style.Color) {
+			_ = rx.language.Get()
+			st := relayState()
+			return s.relayStatusBadge(s.pal(), st.Status, st.ConnectedCount)
+		}
+		s.settingsFlatRowReactive(
+			s.trSig("Enable Relay Host"),
+			s.trSig("Publish this Kephal daemon over an outbound E2EE WebSocket tunnel. No account or public IP required."),
+			func() bool { return true },
 			func() {
-				ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
-					ui.Box(c).Height(22).Padding(0, 8).Radius(999).Center().Shrink(0).
-						Background(statusBg).Border(1, statusCol.Alpha(0.28)).Children(func() {
-						ui.Text(c, statusLbl).FontSize(11).FontWeight(580).TextColor(statusCol).SingleLine()
+				ui.Row().Style(style.Gap(10), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+					ui.Box().Style(
+						style.Height(22), style.Padding(0, 8), style.Radius(999),
+						style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+						style.BorderWidth(1),
+						style.Dynamic(func() style.Attr {
+							_, col, bg := statusInfo()
+							return style.Of(
+								style.Background(bg),
+								style.BorderColor(col.Alpha(0.28)),
+							)
+						}),
+					).Children(func() {
+						ui.Text(func() string {
+							lbl, _, _ := statusInfo()
+							return lbl
+						}).Style(
+							style.FontSize(11), style.FontWeight(580),
+							style.TextColor(func() style.Color {
+								_, col, _ := statusInfo()
+								return col
+							}),
+							style.SingleLine(true),
+						)
 					})
-					nebulaToggleSwitch(c, p, "relay-master-toggle", s.tr("Enable Relay Host"),
-						st.Config.Enabled, s.relay.saving, func(next bool) {
-							s.saveRelayConfig(next)
-						})
+					nebulaToggleSwitch(
+						s.pal,
+						"relay-master-toggle",
+						s.trSig("Enable Relay Host"),
+						func() bool { return relayState().Config.Enabled },
+						func() bool {
+							_ = rx.relayRev.Get()
+							return s.relay.saving
+						},
+						func(next bool) { s.saveRelayConfig(next) },
+					)
 				})
-			})
+			},
+		)
 
 		// Relay configuration inputs
-		ui.Column(c).FillWidth().Padding(13, 16).Gap(11).
-			BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
+		ui.Column().Style(
+			style.Width(style.Fill), style.Padding(13, 16), style.Gap(11),
+			style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+			style.BorderWidth(0, 0, 1, 0),
+		).Children(func() {
 			// Relay URL
-			ui.Column(c).FillWidth().Gap(5).Children(func() {
-				ui.Text(c, s.tr("Relay server URL")).FontSize(12.5).FontWeight(560).TextColor(p.Text)
-				ui.Text(c, s.tr("Cloudflare Workers or self-hosted kephal-relay URL (leave blank until deployed).")).
-					FontSize(11.5).LineHeight(1.4).TextColor(p.TextMuted)
-				glassFieldInput(c.Key("relay-url-input"), p, &s.relay.relayURL, field.InputProps{
+			ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
+				ui.Text(s.trSig("Relay server URL")).Style(
+					style.FontSize(12.5), style.FontWeight(560),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+				)
+				ui.Text(s.trSig("Cloudflare Workers or self-hosted kephal-relay URL (leave blank until deployed).")).Style(
+					style.FontSize(11.5), style.LineHeight(1.4),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+				)
+				glassFieldInput(s.pal, relayURLSig, field.InputProps{
 					Placeholder: "https://kephal-relay.<your-subdomain>.workers.dev",
 					Size:        ltheme.Middle,
-				}).FillWidth()
+				}).OnChange(func() {
+					s.relay.relayURL = relayURLSig.Peek()
+					s.bumpRelay()
+				}).Key("relay-url-input").Style(style.Width(style.Fill))
 			})
 
 			// Host name + optional registration key
-			if narrow {
-				s.relayHostMetaInputs(c, p, true)
-			} else {
-				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Start).Children(func() {
-					s.relayHostMetaInputs(c, p, false)
+			ui.Show(isNarrow, func() {
+				s.relayHostMetaInputs(true, hostNameSig, regKeySig)
+			}, func() {
+				ui.Row().Style(style.Width(style.Fill), style.Gap(12), style.Align(style.Start)).Children(func() {
+					s.relayHostMetaInputs(false, hostNameSig, regKeySig)
 				})
-			}
+			})
 
 			// Actions & fingerprint strip
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).MinWidth(0).Children(func() {
-					ui.Icon(c, kubai.ShieldCheck()).FontSize(13).TextColor(p.OkText).Shrink(0)
-					meta := s.tr("End-to-End Encrypted · P-256 ECDH + AES-256-GCM")
-					if st.HostFingerprint != "" {
-						meta += " · ID " + st.HostFingerprint[:min(8, len(st.HostFingerprint))]
-					}
-					ui.Text(c, meta).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MinWidth(0)
+			ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
+				ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Grow(1), style.MinWidth(0)).Children(func() {
+					ui.Icon(kubai.ShieldCheck()).Style(
+						style.FontSize(13),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.OkText })),
+						style.NoShrink(true),
+					)
+					ui.Text(func() string {
+						_ = rx.language.Get()
+						meta := s.tr("End-to-End Encrypted · P-256 ECDH + AES-256-GCM")
+						if fp := relayState().HostFingerprint; fp != "" {
+							meta += " · ID " + fp[:min(8, len(fp))]
+						}
+						return meta
+					}).Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(11),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+						style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0),
+					)
 				})
-				if st.Status == "connected" || st.Config.Enabled {
-					lobeBtn(c, p, "relay-disconnect-btn", s.tr("Disconnect"), btnOpts{
-						Variant:  action.Default,
-						Size:     ltheme.Small,
-						Icon:     kubai.WifiOff(),
-						Disabled: s.relay.saving,
-					}).OnClick(func() {
-						s.saveRelayConfig(false)
-					})
-				}
-				saveLbl := s.tr("Save & Connect")
-				if strings.TrimSpace(s.relay.relayURL) == "" {
-					saveLbl = s.tr("Save settings")
-				}
-				lobeBtn(c, p, "relay-save-connect-btn", saveLbl, btnOpts{
+				ui.Show(func() bool {
+					st := relayState()
+					return st.Status == "connected" || st.Config.Enabled
+				}, func() {
+					lobeBtn(s.pal, "relay-disconnect-btn", s.trSig("Disconnect"), btnOpts{
+						Variant: action.Default,
+						Size:    ltheme.Small,
+						Icon:    kubai.WifiOff(),
+						DisabledFn: func() bool {
+							_ = rx.relayRev.Get()
+							return s.relay.saving
+						},
+					}).OnClick(func() { s.saveRelayConfig(false) })
+				})
+				lobeBtn(s.pal, "relay-save-connect-btn", func() string {
+					_ = rx.language.Get()
+					if strings.TrimSpace(relayURLSig.Get()) == "" {
+						return s.tr("Save settings")
+					}
+					return s.tr("Save & Connect")
+				}, btnOpts{
 					Variant: action.Primary,
 					Size:    ltheme.Small,
 					Icon:    kubai.Wifi(),
-					Loading: s.relay.saving,
+					LoadingFn: func() bool {
+						_ = rx.relayRev.Get()
+						return s.relay.saving
+					},
 				}).OnClick(func() {
-					wantOn := strings.TrimSpace(s.relay.relayURL) != ""
+					wantOn := strings.TrimSpace(relayURLSig.Peek()) != ""
 					s.saveRelayConfig(wantOn)
 				})
 			})
 		})
 
 		// Pairing controls row
-		canPair := strings.TrimSpace(s.relay.relayURL) != "" || st.Config.RelayURL != ""
-		s.settingsFlatRow(c, p,
-			s.tr("Pair a new device"),
-			s.tr("Generate a 5-minute SPAKE2 short code & QR code to issue a unique 256-bit key per device."),
-			st.Pairing.Active,
+		canPairFn := func() bool {
+			return strings.TrimSpace(relayURLSig.Get()) != "" || relayState().Config.RelayURL != ""
+		}
+		pairingActiveFn := func() bool { return relayState().Pairing.Active }
+
+		s.settingsFlatRowReactive(
+			s.trSig("Pair a new device"),
+			s.trSig("Generate a 5-minute SPAKE2 short code & QR code to issue a unique 256-bit key per device."),
+			pairingActiveFn,
 			func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-					if st.Pairing.Active {
-						lobeBtn(c, p, "relay-pair-cancel-btn", s.tr("Cancel pairing"), btnOpts{
+				ui.Row().Style(style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+					ui.Show(pairingActiveFn, func() {
+						lobeBtn(s.pal, "relay-pair-cancel-btn", s.trSig("Cancel pairing"), btnOpts{
 							Variant: action.Default,
 							Size:    ltheme.Small,
 							Icon:    kubai.X(),
 						}).OnClick(s.cancelRelayPairing)
-					} else {
-						settingsGlassButton(c, p, "relay-direct-invite-btn", s.tr("Direct QR invite"), kubai.Link2(), false, s.relay.pairing, !canPair, func() {
-							s.createRelayDirectInvite()
-						})
-						lobeBtn(c, p, "relay-pair-start-btn", s.tr("Generate pairing code"), btnOpts{
-							Variant:  action.Primary,
-							Size:     ltheme.Small,
-							Icon:     kubai.KeyRound(),
-							Loading:  s.relay.pairing,
-							Disabled: !canPair,
+					}, func() {
+						settingsGlassButton(
+							s.pal,
+							"relay-direct-invite-btn",
+							s.trSig("Direct QR invite"),
+							kubai.Link2(),
+							false,
+							func() bool {
+								_ = rx.relayRev.Get()
+								return s.relay.pairing
+							},
+							func() bool { return !canPairFn() },
+							s.createRelayDirectInvite,
+						)
+						lobeBtn(s.pal, "relay-pair-start-btn", s.trSig("Generate pairing code"), btnOpts{
+							Variant: action.Primary,
+							Size:    ltheme.Small,
+							Icon:    kubai.KeyRound(),
+							LoadingFn: func() bool {
+								_ = rx.relayRev.Get()
+								return s.relay.pairing
+							},
+							DisabledFn: func() bool { return !canPairFn() },
 						}).OnClick(s.startRelayPairing)
-					}
+					})
 				})
-			})
+			},
+		)
 
 		// Active pairing QR + Short Code panel (smooth disclosure)
-		s.animatedDisclosure(c, "relay-pairing-panel", st.Pairing.Active, reduceMotion, func() {
-			s.relayActivePairingPanel(c, p, narrow)
+		s.animatedDisclosure("relay-pairing-panel", pairingActiveFn, s.reduceMotion, func() {
+			s.relayActivePairingPanel(isNarrow)
 		})
 	})
 
 	// --- Section 2: Paired Devices ---
-	s.settingsFlatGroup(c, p, fmt.Sprintf("%s (%d)", s.tr("Paired Devices"), len(st.Peers)), func() {
-		if len(st.Peers) == 0 {
-			ui.Row(c).FillWidth().Padding(16, 16).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, s.tr("No paired devices yet. Generate a pairing code to connect your phone or another PC.")).
-					FontSize(12.5).LineHeight(1.45).TextColor(p.TextMuted)
+	s.settingsFlatGroupReactive(func() string {
+		_ = rx.language.Get()
+		return fmt.Sprintf("%s (%d)", s.tr("Paired Devices"), len(relayState().Peers))
+	}, func() {
+		ui.Show(func() bool { return len(relayState().Peers) == 0 }, func() {
+			ui.Row().Style(style.Width(style.Fill), style.Padding(16, 16), style.Align(style.Center)).Children(func() {
+				ui.Text(s.trSig("No paired devices yet. Generate a pairing code to connect your phone or another PC.")).Style(
+					style.FontSize(12.5), style.LineHeight(1.45),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+				)
 			})
-			return
-		}
-		for i, peer := range st.Peers {
-			pr := peer
-			divider := i < len(st.Peers)-1
-			label := pr.Label
-			if label == "" {
-				label = pr.PeerID
-			}
-			meta := pr.PeerID
-			if pr.Online && pr.SAS != "" {
-				meta = fmt.Sprintf("%s · SAS %s", pr.PeerID, pr.SAS)
-			} else if pr.LastSeenAt != "" {
-				if ts, err := time.Parse(time.RFC3339Nano, pr.LastSeenAt); err == nil {
-					meta = fmt.Sprintf("%s · %s", pr.PeerID, ts.Local().Format("01-02 15:04"))
-				}
-			}
-			s.settingsFlatRow(c, p, label, meta, divider, func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-					lbl := s.tr("Offline")
-					col := p.TextSubtle
-					bg := p.SurfaceHover
-					if pr.Online {
-						lbl = s.tr("Online")
-						col = p.OkText
-						bg = p.OkText.Alpha(0.12)
+		}, func() {
+			ui.For(
+				func() []domain.RelayPeerView { return relayState().Peers },
+				func(pr domain.RelayPeerView) string { return pr.PeerID },
+				func(initialPeer domain.RelayPeerView) {
+					peerID := initialPeer.PeerID
+					peerFn := func() domain.RelayPeerView {
+						for _, p := range relayState().Peers {
+							if p.PeerID == peerID {
+								return p
+							}
+						}
+						return initialPeer
 					}
-					ui.Box(c).Height(20).Padding(0, 8).Radius(999).Center().Shrink(0).
-						Background(bg).Border(1, col.Alpha(0.25)).Children(func() {
-						ui.Text(c, lbl).FontSize(10.5).FontWeight(580).TextColor(col).SingleLine()
-					})
-					if pr.Mode != "static" {
-						lobeBtn(c, p, "relay-revoke-"+pr.PeerID, s.tr("Revoke"), btnOpts{
-							Variant: action.Default,
-							Size:    ltheme.Small,
-							Icon:    kubai.Trash2(),
-						}).OnClick(func() {
-							s.revokeRelayPeer(pr.PeerID)
+					dividerFn := func() bool {
+						peers := relayState().Peers
+						return len(peers) > 0 && peers[len(peers)-1].PeerID != peerID
+					}
+					labelFn := func() string {
+						pr := peerFn()
+						if pr.Label != "" {
+							return pr.Label
+						}
+						return pr.PeerID
+					}
+					metaFn := func() string {
+						pr := peerFn()
+						if pr.Online && pr.SAS != "" {
+							return fmt.Sprintf("%s · SAS %s", pr.PeerID, pr.SAS)
+						}
+						if pr.LastSeenAt != "" {
+							if ts, err := time.Parse(time.RFC3339Nano, pr.LastSeenAt); err == nil {
+								return fmt.Sprintf("%s · %s", pr.PeerID, ts.Local().Format("01-02 15:04"))
+							}
+						}
+						return pr.PeerID
+					}
+
+					s.settingsFlatRowReactive(labelFn, metaFn, dividerFn, func() {
+						ui.Row().Style(style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+							badgeInfo := func() (string, style.Color, style.Color) {
+								_ = rx.language.Get()
+								p := s.pal()
+								if peerFn().Online {
+									return s.tr("Online"), p.OkText, p.OkText.Alpha(0.12)
+								}
+								return s.tr("Offline"), p.TextSubtle, p.SurfaceHover
+							}
+							ui.Box().Style(
+								style.Height(20), style.Padding(0, 8), style.Radius(999),
+								style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+								style.BorderWidth(1),
+								style.Dynamic(func() style.Attr {
+									_, col, bg := badgeInfo()
+									return style.Of(
+										style.Background(bg),
+										style.BorderColor(col.Alpha(0.25)),
+									)
+								}),
+							).Children(func() {
+								ui.Text(func() string {
+									lbl, _, _ := badgeInfo()
+									return lbl
+								}).Style(
+									style.FontSize(10.5), style.FontWeight(580),
+									style.TextColor(func() style.Color {
+										_, col, _ := badgeInfo()
+										return col
+									}),
+									style.SingleLine(true),
+								)
+							})
+							ui.Show(func() bool { return peerFn().Mode != "static" }, func() {
+								lobeBtn(s.pal, "relay-revoke-"+peerID, s.trSig("Revoke"), btnOpts{
+									Variant: action.Default,
+									Size:    ltheme.Small,
+									Icon:    kubai.Trash2(),
+								}).OnClick(func() { s.revokeRelayPeer(peerID) })
+							})
 						})
-					}
-				})
-			})
-		}
+					})
+				},
+			)
+		})
 	})
 
 	// --- Section 3: Peer PC Client Mode (KephalRelayClient) ---
-	s.settingsFlatGroup(c, p, s.tr("Connect to a Remote Host (Peer Client)"), func() {
-		cl := st.Client
-		s.animatedDisclosure(c, "relay-client-connected", cl.Connected, reduceMotion, func() {
-			sub := fmt.Sprintf("%s · SAS %s", cl.RelayURL, cl.SAS)
-			if cl.RTTMs > 0 {
-				sub += fmt.Sprintf(" · %dms", cl.RTTMs)
-			}
-			s.settingsFlatRow(c, p, cl.HostName, sub, true, func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-					ui.Box(c).Height(22).Padding(0, 8).Radius(999).Center().Shrink(0).
-						Background(p.OkText.Alpha(0.12)).Border(1, p.OkText.Alpha(0.28)).Children(func() {
-						ui.Text(c, s.tr("Connected")).FontSize(11).FontWeight(580).TextColor(p.OkText).SingleLine()
+	s.settingsFlatGroupReactive(s.trSig("Connect to a Remote Host (Peer Client)"), func() {
+		clientFn := func() domain.RelayClientView { return relayState().Client }
+
+		s.animatedDisclosure("relay-client-connected", func() bool { return clientFn().Connected }, s.reduceMotion, func() {
+			s.settingsFlatRowReactive(
+				func() string { return clientFn().HostName },
+				func() string {
+					cl := clientFn()
+					sub := fmt.Sprintf("%s · SAS %s", cl.RelayURL, cl.SAS)
+					if cl.RTTMs > 0 {
+						sub += fmt.Sprintf(" · %dms", cl.RTTMs)
+					}
+					return sub
+				},
+				func() bool { return true },
+				func() {
+					ui.Row().Style(style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+						ui.Box().Style(
+							style.Height(22), style.Padding(0, 8), style.Radius(999),
+							style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+							style.Background(s.palColor(func(p palette) style.Color { return p.OkText.Alpha(0.12) })),
+							style.BorderWidth(1),
+							style.BorderColor(s.palColor(func(p palette) style.Color { return p.OkText.Alpha(0.28) })),
+						).Children(func() {
+							ui.Text(s.trSig("Connected")).Style(
+								style.FontSize(11), style.FontWeight(580),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.OkText })),
+								style.SingleLine(true),
+							)
+						})
+						settingsGlassButton(
+							s.pal,
+							"relay-client-ping-btn",
+							s.trSig("Ping"),
+							kubai.RefreshCw(),
+							false,
+							func() bool {
+								_ = rx.relayRev.Get()
+								return s.relay.clientBusy
+							},
+							false,
+							s.pingRemoteRelayHost,
+						)
+						lobeBtn(s.pal, "relay-client-disc-btn", s.trSig("Disconnect"), btnOpts{
+							Variant: action.Default,
+							Size:    ltheme.Small,
+							Icon:    kubai.WifiOff(),
+						}).OnClick(s.disconnectRemoteRelayHost)
 					})
-					settingsGlassButton(c, p, "relay-client-ping-btn", s.tr("Ping"), kubai.RefreshCw(), false, s.relay.clientBusy, false, func() {
-						s.pingRemoteRelayHost()
-					})
-					lobeBtn(c, p, "relay-client-disc-btn", s.tr("Disconnect"), btnOpts{
-						Variant: action.Default,
-						Size:    ltheme.Small,
-						Icon:    kubai.WifiOff(),
-					}).OnClick(s.disconnectRemoteRelayHost)
-				})
-			})
+				},
+			)
 		})
 
 		// Pair new remote host form
-		pairForm := ui.Column(c.Key("relay-client-pair-form")).FillWidth().Padding(13, 16).Gap(10).
-			BorderWidth(0, 0, func() float32 {
-				if len(cl.SavedHosts) > 0 {
-					return 1
+		modeIdxFn := func() int {
+			_ = rx.relayRev.Get()
+			return s.relay.clientMode
+		}
+		pairForm := ui.Column().Key("relay-client-pair-form").Style(
+			style.Width(style.Fill), style.Padding(13, 16), style.Gap(10),
+			style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+			style.Dynamic(func() style.Attr {
+				if len(clientFn().SavedHosts) > 0 {
+					return style.BorderWidth(0, 0, 1, 0)
 				}
-				return 0
-			}(), 0).BorderColor(p.BorderSubtle)
-		modeProg, modeDir := s.localRevealAnim(c, pairForm, "relay-client-mode-anim", fmt.Sprintf("mode:%d", s.relay.clientMode), s.relay.clientMode, 190*time.Millisecond, reduceMotion)
+				return style.BorderWidth(0)
+			}),
+		)
 		pairForm.Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-				settingsGlassSegmented(c, p, "relay-client-mode",
-					[]string{s.tr("Pair with QR URI"), s.tr("Pair with Short Code")},
-					s.relay.clientMode, func(idx int) { s.relay.clientMode = idx })
-				ui.Spacer(c)
-				lobeBtn(c, p, "relay-client-pair-btn", s.tr("Pair & Connect"), btnOpts{
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10)).Children(func() {
+				ui.Dynamic(func() {
+					_ = rx.language.Get()
+					settingsGlassSegmented(
+						s.pal,
+						"relay-client-mode",
+						[]string{s.tr("Pair with QR URI"), s.tr("Pair with Short Code")},
+						modeIdxFn,
+						func(idx int) {
+							s.relay.clientMode = idx
+							s.bumpRelay()
+						},
+					)
+				})
+				ui.Spacer()
+				lobeBtn(s.pal, "relay-client-pair-btn", s.trSig("Pair & Connect"), btnOpts{
 					Variant: action.Primary,
 					Size:    ltheme.Small,
 					Icon:    kubai.Plug(),
-					Loading: s.relay.clientBusy,
+					LoadingFn: func() bool {
+						_ = rx.relayRev.Get()
+						return s.relay.clientBusy
+					},
 				}).OnClick(s.pairRemoteRelayHost)
 			})
 
-			modeStage := ui.Column(c.Key(fmt.Sprintf("relay-client-mode-stage-%d", s.relay.clientMode))).FillWidth()
-			if modeProg < 0.999 {
-				modeStage.Translate((1-modeProg)*12*modeDir, 0).Opacity(0.20 + 0.80*modeProg)
-			}
+			modeStage := ui.Column().Key("relay-client-mode-stage").Style(style.Width(style.Fill))
+			s.applyTabContentReveal(
+				modeStage,
+				"relay-client-mode-anim",
+				func() string { return fmt.Sprintf("mode:%d", modeIdxFn()) },
+				modeIdxFn,
+				190*time.Millisecond,
+				12,
+				true,
+				s.reduceMotion,
+			)
 			modeStage.Children(func() {
-				if s.relay.clientMode == 0 {
-					glassFieldInput(c.Key("relay-client-qr-in"), p, &s.relay.clientQRURI, field.InputProps{
+				ui.Show(func() bool { return modeIdxFn() == 0 }, func() {
+					glassFieldInput(s.pal, clientQRURISig, field.InputProps{
 						Placeholder: "kephal-relay://pair?v=1&r=...&c=7K4M-9P2X",
 						Size:        ltheme.Middle,
-					}).FillWidth()
-				} else {
-					ui.Row(c).FillWidth().Gap(10).Children(func() {
-						ui.Box(c).Grow(2).MinWidth(0).Children(func() {
-							glassFieldInput(c.Key("relay-client-url-in"), p, &s.relay.clientURL, field.InputProps{
+					}).OnChange(func() {
+						s.relay.clientQRURI = clientQRURISig.Peek()
+						s.bumpRelay()
+					}).Key("relay-client-qr-uri").Style(style.Width(style.Fill))
+				}, func() {
+					ui.Row().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
+						ui.Box().Style(style.Grow(2), style.MinWidth(0)).Children(func() {
+							glassFieldInput(s.pal, clientURLSig, field.InputProps{
 								Placeholder: "https://kephal-relay.<your-subdomain>.workers.dev",
 								Size:        ltheme.Middle,
-							}).FillWidth()
+							}).OnChange(func() {
+								s.relay.clientURL = clientURLSig.Peek()
+								s.bumpRelay()
+							}).Key("relay-client-url").Style(style.Width(style.Fill))
 						})
-						ui.Box(c).Grow(1).MinWidth(140).Children(func() {
-							glassFieldInput(c.Key("relay-client-code-in"), p, &s.relay.clientCode, field.InputProps{
+						ui.Box().Style(style.Grow(1), style.MinWidth(140)).Children(func() {
+							glassFieldInput(s.pal, clientCodeSig, field.InputProps{
 								Placeholder: "7K4M-9P2X",
 								Size:        ltheme.Middle,
-							}).FillWidth()
+							}).OnChange(func() {
+								s.relay.clientCode = clientCodeSig.Peek()
+								s.bumpRelay()
+							}).Key("relay-client-code").Style(style.Width(style.Fill))
 						})
 					})
-				}
+				})
 			})
 		})
 
 		// Saved Remote Hosts list
-		for i, sh := range cl.SavedHosts {
-			hostItem := sh
-			divider := i < len(cl.SavedHosts)-1
-			title := hostItem.HostName
-			if title == "" {
-				title = hostItem.PeerID
-			}
-			isCurrent := cl.Connected && cl.HostID == hostItem.ID
-			s.settingsFlatRow(c, p, title, hostItem.RelayURL, divider, func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-					if !isCurrent {
-						lobeBtn(c, p, "relay-connect-"+hostItem.ID, s.tr("Connect"), btnOpts{
-							Variant: action.Default,
-							Size:    ltheme.Small,
-							Icon:    kubai.Wifi(),
-							Loading: s.relay.clientBusy,
-						}).OnClick(func() {
-							s.connectRemoteRelayHost(hostItem.ID)
-						})
+		ui.For(
+			func() []domain.RelaySavedHost { return clientFn().SavedHosts },
+			func(sh domain.RelaySavedHost) string { return sh.ID },
+			func(initialHost domain.RelaySavedHost) {
+				hostID := initialHost.ID
+				hostFn := func() domain.RelaySavedHost {
+					for _, h := range clientFn().SavedHosts {
+						if h.ID == hostID {
+							return h
+						}
 					}
-					lobeBtn(c, p, "relay-remove-"+hostItem.ID, s.tr("Remove"), btnOpts{
-						Variant: action.Default,
-						Size:    ltheme.Small,
-						Icon:    kubai.Trash2(),
-					}).OnClick(func() {
-						s.removeRemoteRelayHost(hostItem.ID)
-					})
-				})
-			})
-		}
+					return initialHost
+				}
+				dividerFn := func() bool {
+					hosts := clientFn().SavedHosts
+					return len(hosts) > 0 && hosts[len(hosts)-1].ID != hostID
+				}
+				titleFn := func() string {
+					h := hostFn()
+					if h.HostName != "" {
+						return h.HostName
+					}
+					return h.PeerID
+				}
+				isCurrentFn := func() bool {
+					cl := clientFn()
+					return cl.Connected && cl.HostID == hostID
+				}
+
+				s.settingsFlatRowReactive(
+					titleFn,
+					func() string { return hostFn().RelayURL },
+					dividerFn,
+					func() {
+						ui.Row().Style(style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+							ui.Show(func() bool { return !isCurrentFn() }, func() {
+								lobeBtn(s.pal, "relay-connect-"+hostID, s.trSig("Connect"), btnOpts{
+									Variant: action.Default,
+									Size:    ltheme.Small,
+									Icon:    kubai.Wifi(),
+									LoadingFn: func() bool {
+										_ = rx.relayRev.Get()
+										return s.relay.clientBusy
+									},
+								}).OnClick(func() { s.connectRemoteRelayHost(hostID) })
+							})
+							lobeBtn(s.pal, "relay-remove-"+hostID, s.trSig("Remove"), btnOpts{
+								Variant: action.Default,
+								Size:    ltheme.Small,
+								Icon:    kubai.Trash2(),
+							}).OnClick(func() { s.removeRemoteRelayHost(hostID) })
+						})
+					},
+				)
+			},
+		)
 	})
 }
 
-func (s *desktop) relayHostMetaInputs(c *ui.Context, p palette, stack bool) {
-	col1 := ui.Column(c).Gap(5)
+func (s *desktop) relayHostMetaInputs(stack bool, hostNameSig, regKeySig *ui.Signal[string]) {
+	var sizeAttr style.Attr
 	if stack {
-		col1.FillWidth()
+		sizeAttr = style.Width(style.Fill)
 	} else {
-		col1.Grow(1).MinWidth(0)
+		sizeAttr = style.Of(style.Grow(1), style.MinWidth(0))
 	}
-	col1.Children(func() {
-		ui.Text(c, s.tr("Host display name")).FontSize(12).FontWeight(560).TextColor(p.Text)
-		glassFieldInput(c.Key("relay-hostname-input"), p, &s.relay.hostName, field.InputProps{
+
+	ui.Column().Style(style.Gap(5), sizeAttr).Children(func() {
+		ui.Text(s.trSig("Host display name")).Style(
+			style.FontSize(12), style.FontWeight(560),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+		)
+		glassFieldInput(s.pal, hostNameSig, field.InputProps{
 			Placeholder: "My Mac Studio",
 			Size:        ltheme.Middle,
-		}).FillWidth()
+		}).OnChange(func() {
+			s.relay.hostName = hostNameSig.Peek()
+			s.bumpRelay()
+		}).Key("relay-host-name-input").Style(style.Width(style.Fill))
 	})
 
-	col2 := ui.Column(c).Gap(5)
-	if stack {
-		col2.FillWidth()
-	} else {
-		col2.Grow(1).MinWidth(0)
-	}
-	col2.Children(func() {
-		ui.Text(c, s.tr("Registration key (optional)")).FontSize(12).FontWeight(560).TextColor(p.Text)
-		s.glassPasswordField(c, p, "relay-regkey-input", &s.relay.regKey, field.InputProps{
+	ui.Column().Style(style.Gap(5), sizeAttr).Children(func() {
+		ui.Text(s.trSig("Registration key (optional)")).Style(
+			style.FontSize(12), style.FontWeight(560),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+		)
+		s.glassPasswordField("relay-regkey-input", regKeySig, field.InputProps{
 			Placeholder: "RELAY_REGISTRATION_KEY",
 			Size:        ltheme.Middle,
-		}).FillWidth()
+		}).OnChange(func() {
+			s.relay.regKey = regKeySig.Peek()
+			s.bumpRelay()
+		}).Style(style.Width(style.Fill))
 	})
 }
 
-func (s *desktop) relayActivePairingPanel(c *ui.Context, p palette, narrow bool) {
-	pr := s.relay.state.Pairing
-	qrImg := s.relayQRImage()
+func (s *desktop) relayActivePairingPanel(isNarrow func() bool) {
+	rx := s.rxInit()
+	pairingFn := func() domain.RelayPairingView {
+		_ = rx.relayRev.Get()
+		return s.relay.state.Pairing
+	}
 
 	renderBody := func() {
-		if qrImg != nil {
-			ui.Box(c).Size(176, 176).Padding(8).Radius(12).Shrink(0).Center().
-				Background(ui.Hex("#FFFFFF")).Border(1, p.BorderSubtle).Children(func() {
-				ui.Image(c, qrImg).Size(160, 160).Fit(ui.Contain).Label("Kephal Relay Pairing QR")
+		ui.Show(func() bool {
+			_ = rx.relayRev.Get()
+			return s.relayQRImage() != nil
+		}, func() {
+			ui.Box().Style(
+				style.Width(176), style.Height(176), style.Padding(8), style.Radius(12),
+				style.NoShrink(true), style.Align(style.Center), style.Justify(style.Center),
+				style.Background(style.Hex("#FFFFFF")),
+				style.BorderWidth(1),
+				style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+			).Children(func() {
+				ui.Image(func() ui.ImageSource {
+					_ = rx.relayRev.Get()
+					return s.relayQRImage()
+				}).Fit(ui.Contain).Style(style.Width(160), style.Height(160)).Label("Kephal Relay Pairing QR")
 			})
-		}
-		ui.Column(c).Grow(1).MinWidth(0).Gap(8).Children(func() {
-			ui.Text(c, s.tr("Scan with mobile or enter short code on a peer PC")).
-				FontSize(13).FontWeight(600).TextColor(p.Text)
-			if pr.PairingCode != "" {
-				ui.Row(c).Padding(10, 14).Radius(10).AlignItems(ui.Center).Gap(10).
-					Background(p.CodeBg).Border(1, p.CodeBorder).Children(func() {
-					ui.Text(c, pr.PairingCode).Font(p.CodeFont).FontFeatures("tnum").
-						FontSize(22).FontWeight(700).TextColor(p.Accent).Selectable()
-					ui.Spacer(c)
-					settingsGlassButton(c, p, "relay-copy-code-btn", s.tr("Copy code"), kubai.Copy(), false, false, false, func() {
-						c.WriteClipboard(pr.PairingCode)
+		})
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(8)).Children(func() {
+			ui.Text(s.trSig("Scan with mobile or enter short code on a peer PC")).Style(
+				style.FontSize(13), style.FontWeight(600),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+			)
+			ui.Show(func() bool { return pairingFn().PairingCode != "" }, func() {
+				ui.Row().Style(
+					style.Padding(10, 14), style.Radius(10), style.Align(style.Center), style.Gap(10),
+					style.Background(s.palColor(func(p palette) style.Color { return p.CodeBg })),
+					style.BorderWidth(1),
+					style.BorderColor(s.palColor(func(p palette) style.Color { return p.CodeBorder })),
+				).Children(func() {
+					ui.Text(func() string { return pairingFn().PairingCode }).Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontFeatures("tnum"), style.FontSize(22), style.FontWeight(700),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+					).Selectable()
+					ui.Spacer()
+					settingsGlassButton(s.pal, "relay-copy-code-btn", s.trSig("Copy code"), kubai.Copy(), false, false, false, func() {
+						code := ui.Untrack(pairingFn).PairingCode
+						ui.Current().Clipboard().SetText(code)
 						s.pushSaveToast(s.tr("Pairing code copied"))
 					})
 				})
-			}
-			if pr.QRURI != "" {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, pr.QRURI).Font(p.CodeFont).FontSize(11).TextColor(p.TextMuted).
-						SingleLine().Ellipsis("…").Grow(1).MinWidth(0).Selectable()
-					settingsGlassButton(c, p, "relay-copy-uri-btn", s.tr("Copy QR URI"), kubai.Copy(), false, false, false, func() {
-						c.WriteClipboard(pr.QRURI)
+			})
+			ui.Show(func() bool { return pairingFn().QRURI != "" }, func() {
+				ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+					ui.Text(func() string { return pairingFn().QRURI }).Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(11),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+						style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+					).Selectable()
+					settingsGlassButton(s.pal, "relay-copy-uri-btn", s.trSig("Copy QR URI"), kubai.Copy(), false, false, false, func() {
+						uri := ui.Untrack(pairingFn).QRURI
+						ui.Current().Clipboard().SetText(uri)
 						s.pushSaveToast(s.tr("QR URI copied"))
 					})
 				})
-			}
-			hint := s.tr("One-time code expires in 5 minutes · Protected by SPAKE2 P-256")
-			if pr.Kind == "direct" {
-				hint = s.tr("Direct credential QR · Single scan without rendezvous")
-			}
-			ui.Text(c, hint).FontSize(11.5).LineHeight(1.4).TextColor(p.TextSubtle)
+			})
+			ui.Text(func() string {
+				_ = rx.language.Get()
+				if pairingFn().Kind == "direct" {
+					return s.tr("Direct credential QR · Single scan without rendezvous")
+				}
+				return s.tr("One-time code expires in 5 minutes · Protected by SPAKE2 P-256")
+			}).Style(
+				style.FontSize(11.5), style.LineHeight(1.4),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+			)
 		})
 	}
 
-	if narrow {
-		ui.Column(c).FillWidth().Padding(14, 16).Gap(14).AlignItems(ui.Center).Children(renderBody)
-	} else {
-		ui.Row(c).FillWidth().Padding(14, 16).Gap(18).AlignItems(ui.Center).Children(renderBody)
-	}
+	ui.Show(isNarrow, func() {
+		ui.Column().Style(style.Width(style.Fill), style.Padding(14, 16), style.Gap(14), style.Align(style.Center)).Children(renderBody)
+	}, func() {
+		ui.Row().Style(style.Width(style.Fill), style.Padding(14, 16), style.Gap(18), style.Align(style.Center)).Children(renderBody)
+	})
 }
 
-func (s *desktop) relayStatusBadge(p palette, status string, connectedCount int) (string, ui.Color, ui.Color) {
+func (s *desktop) relayStatusBadge(p palette, status string, connectedCount int) (string, style.Color, style.Color) {
 	switch status {
 	case "connected":
 		lbl := s.tr("Connected")

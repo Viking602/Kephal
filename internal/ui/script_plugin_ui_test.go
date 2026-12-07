@@ -51,7 +51,7 @@ func TestScriptPluginSettingsUIAndTopbarBadge(t *testing.T) {
 		},
 	}
 
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, ReduceTransparency: false, TextScale: 1})
 	tt.Frame()
@@ -61,15 +61,17 @@ func TestScriptPluginSettingsUIAndTopbarBadge(t *testing.T) {
 	if _, ok := tt.Find("PR Guardian · 3"); !ok {
 		t.Fatal("expected topbar to render declarative plugin badge 'PR Guardian · 3'")
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected topbar with plugin badge to settle strictly to 0 FPS")
 	}
 
 	// 2. Open Settings -> Extensions -> Plugins tab and inspect script plugin controls.
-	s.settings = true
-	s.settingsTab = 6
-	s.ext.subTab = 2
-	s.ext.pluginExpanded = map[string]bool{"managed-plugin:pr-guardian": true}
+	viewContext.Post(func() {
+		s.ext.subTab = 2
+		s.ext.pluginExpanded = map[string]bool{"managed-plugin:pr-guardian": true}
+		s.bumpExt()
+		s.openSettings(6, "")
+	})
 	tt.Frame()
 	tt.Advance(240 * time.Millisecond)
 
@@ -93,7 +95,7 @@ func TestScriptPluginSettingsUIAndTopbarBadge(t *testing.T) {
 	}
 
 	tt.Advance(4 * time.Second)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected Extensions Plugins UI to settle strictly to 0 FPS")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/shader"
 )
@@ -68,16 +69,18 @@ func Fragment(dst vec4, pos vec2) vec4 {
 		base = mix(base, oldPx, t)
 	}
 	if RingAlpha > 0.03 && CurR > 6.0 {
+		ring := vec4(RingCol.rgb*RingCol.a, RingCol.a)
+		sheen := vec4(SheenCol.rgb*SheenCol.a, SheenCol.a)
 		glow := vec4(0.0)
 		if d < CurR-2.2 {
 			g := clamp((d-(CurR-30.0))/27.8, 0.0, 1.0)
-			glow = SheenCol * g
+			glow = sheen * g
 		} else if d < CurR {
 			g := clamp((d-(CurR-2.2))/2.2, 0.0, 1.0)
-			glow = mix(SheenCol, RingCol, g)
+			glow = mix(sheen, ring, g)
 		} else {
 			g := clamp((CurR+2.5-d)/2.5, 0.0, 1.0)
-			glow = RingCol * g
+			glow = ring * g
 		}
 		return glow + base*(1.0-glow.a)
 	}
@@ -93,21 +96,16 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	return themeWaveShader
 }
 
-func premulVec4(c ui.Color) (r, g, b, a float32) {
-	a = float32(c.A) / 255.0
-	return (float32(c.R) / 255.0) * a, (float32(c.G) / 255.0) * a, (float32(c.B) / 255.0) * a, a
-}
-
 type backdropCacheKey struct {
 	theme         string
 	dark          bool
 	mono          bool
 	spring        bool
 	nebula        bool
-	canvas        ui.Color
-	accent        ui.Color
-	send0         ui.Color
-	send1         ui.Color
+	canvas        style.Color
+	accent        style.Color
+	send0         style.Color
+	send1         style.Color
 	pixW          int
 	pixH          int
 	scale         float32
@@ -183,24 +181,66 @@ type themeWaveState struct {
 	fromTheme   string
 	toDark      bool
 	values      *shader.Values
+	cancel      func()
 }
 
 func (w *themeWaveState) clear() {
+	if w.cancel != nil {
+		w.cancel()
+	}
 	gen, vals := w.gen, w.values
 	*w = themeWaveState{gen: gen, values: vals}
+}
+
+func (s *desktop) scheduleThemeWaveStep(c *ui.Context, gen uint64) {
+	wave := &s.themeWave
+	if !wave.active || wave.gen != gen {
+		return
+	}
+	delay := min(themeWaveStep, max(0, themeWaveDuration-c.Now().Sub(wave.startedAt)))
+	wave.cancel = c.After(delay, func() { s.stepThemeWave(c, gen) })
+}
+
+func (s *desktop) stepThemeWave(c *ui.Context, gen uint64) {
+	if !s.themeWave.active || s.themeWave.gen != gen {
+		return
+	}
+	s.themeWave.cancel = nil
+	rx := s.rxInit()
+	reduceMotion := s.reduceMotionIn(c)
+	now := c.Now()
+	if s.themeWave.startedAt.IsZero() {
+		s.themeWave.startedAt = now
+	}
+	elapsed := now.Sub(s.themeWave.startedAt)
+	if reduceMotion || elapsed >= themeWaveDuration {
+		s.themeWave.clear()
+		rx.themeWaveActive.Set(false)
+		rx.themeWaveProgress.Set(1)
+		return
+	}
+	raw := clampF32(float32(elapsed)/float32(themeWaveDuration), 0, 1)
+	rx.themeWaveProgress.Set(raw)
+	s.scheduleThemeWaveStep(c, gen)
 }
 
 // toggleAppearanceFrom flips Light <-> Dark immediately (0ms latency) with an
 // outward circular GPU reveal wave radiating from btnRect's center.
 // Respects ReduceMotion with an instantaneous switch.
-func (s *desktop) toggleAppearanceFrom(c *ui.Context, p palette, btnRect ui.Rect) {
+func (s *desktop) toggleAppearanceFrom(p palette, btnRect ui.Rect) {
+	c := ui.Current()
+	rx := s.rxInit()
+	if !p.Text.IsSet() {
+		p = s.palPeek()
+	}
 	nextDark := !p.Dark
 	nextAppearance := "dark"
 	if !nextDark {
 		nextAppearance = "light"
 	}
 
-	winW, winH := c.Size()
+	sz := c.Size().Peek()
+	winW, winH := sz.Width, sz.Height
 	ox, oy := float32(28), max(float32(28), winH-56)
 	if btnRect.W > 0 && btnRect.H > 0 {
 		ox = btnRect.X + btnRect.W/2
@@ -213,11 +253,13 @@ func (s *desktop) toggleAppearanceFrom(c *ui.Context, p palette, btnRect ui.Rect
 	nextGen := s.themeWave.gen + 1
 	vals := s.themeWave.values
 	s.themeWave.clear()
-	s.prefs.Appearance = nextAppearance
 	// Ping-pong cached backdrop canvases so the outgoing backdrop stays warm in GPU VRAM
 	// with zero Frame-0 re-blur, and toggling back reuses the prior mode's canvas too.
 	s.backdropOld, s.backdropCur = s.backdropCur, s.backdropOld
 	if reduceMotion {
+		rx.themeWaveActive.Set(false)
+		rx.themeWaveProgress.Set(0)
+		s.setAppearancePref(nextAppearance)
 		return
 	}
 
@@ -231,6 +273,15 @@ func (s *desktop) toggleAppearanceFrom(c *ui.Context, p palette, btnRect ui.Rect
 		toDark:      nextDark,
 		values:      vals,
 	}
+	rx.themeWaveActive.Set(true)
+	rx.themeWaveProgress.Set(0)
+	s.setAppearancePref(nextAppearance)
+	// Start on the first frame after the toggle, when the outgoing backdrop
+	// is drawn with the wave radius at zero.
+	s.themeWave.cancel = ui.OnFrame(func(ui.Frame) bool {
+		s.stepThemeWave(c, nextGen)
+		return false
+	}).Stop
 }
 
 func maxCornerDist(ox, oy, w, h float32) float32 {
@@ -239,97 +290,75 @@ func maxCornerDist(ox, oy, w, h float32) float32 {
 	return float32(math.Hypot(float64(dx), float64(dy)))
 }
 
-// syncThemeWaveClock initializes or expires the active Light <-> Dark reveal wave
-// at the start of view() before applyTheme() runs so s.themeWave.active and p.Transition
-// stay synchronized on every frame, including the final settled frame.
-func (s *desktop) syncThemeWaveClock(c *ui.Context, winW, winH float32) {
-	if !s.themeWave.active || winW <= 0 || winH <= 0 {
-		return
-	}
-	now := c.Now()
-	if s.themeWave.startedAt.IsZero() {
-		s.themeWave.startedAt = now
-		return
-	}
-	if now.Sub(s.themeWave.startedAt) >= themeWaveDuration {
-		s.themeWave.clear()
-	}
-}
-
 // renderWorkbenchBackdrop renders the cached L0 atmospheric/wallpaper backdrop and,
 // during an active Light <-> Dark reveal wave, blends the cached new and old backdrops
 // plus the luminous wavefront rim in a single GPU Fragment shader pass.
-func (s *desktop) renderWorkbenchBackdrop(c *ui.Context, p palette, winW, winH float32) {
-	waveActive := false
-	var (
-		ox, oy, curR, ringAlpha float32
-		ringCol, sheenCol       ui.Color
-		fromPal                 palette
-		fromTheme               string
-	)
-	if s.themeWave.active && winW > 0 && winH > 0 {
-		now := c.Now()
-		if s.themeWave.startedAt.IsZero() {
-			s.themeWave.startedAt = now
-		}
-		elapsed := now.Sub(s.themeWave.startedAt)
-		if elapsed >= themeWaveDuration {
-			s.themeWave.clear()
-		} else {
-			waveActive = true
-			if rem := themeWaveDuration - elapsed; rem < themeWaveStep {
-				c.After(rem)
-			} else {
-				c.After(themeWaveStep)
-			}
-			raw := clampF32(float32(elapsed)/float32(themeWaveDuration), 0, 1)
-			e := clampF32(themeWaveEase(raw), 0, 1)
+func (s *desktop) renderWorkbenchBackdrop() {
+	c := ui.Current()
+	rx := s.rxInit()
 
-			ox = clampF32(s.themeWave.originX, 1, winW-1)
-			oy = clampF32(s.themeWave.originY, 1, winH-1)
-			rMax := maxCornerDist(ox, oy, winW, winH) + 28
-			curR = e * rMax
+	el := ui.Box().Key("workbench-backdrop").Style(
+		style.Position(style.Absolute),
+		style.Top(0), style.Bottom(0), style.Left(0), style.Right(0),
+		style.ZIndex(-2),
+	).IgnoreInput(true)
 
-			fade := 1 - raw
-			ringAlpha = fade * fade * clampF32(raw*8, 0, 1)
-			ringCol = p.Accent.Alpha(0.34 * ringAlpha)
-			if !p.Dark {
-				ringCol = p.Accent.Alpha(0.30 * ringAlpha)
-			}
-			sheenCol = p.Accent.Alpha(0.09 * ringAlpha)
-			fromPal = s.themeWave.fromPalette
-			fromTheme = s.themeWave.fromTheme
-			if fromTheme == "" {
-				fromTheme = s.prefs.Theme
-			}
-		}
-	}
+	ui.Effect(func() {
+		_ = s.pal()
+		_ = rx.theme.Get()
+		_ = rx.themeWaveActive.Get()
+		_ = rx.themeWaveProgress.Get()
+		_ = c.Size().Get()
+		_ = c.Preferences()
+		el.Repaint()
+	})
 
-	curTheme := s.prefs.Theme
-	ui.Box(c.Key("workbench-backdrop")).Absolute().Top(0).Bottom(0).Left(0).Right(0).
-		ZIndex(-2).IgnoreInput(true).Draw(func(pt *ui.Painter, r ui.Rect) {
+	el.Draw(func(pt *ui.Painter, r ui.Rect) {
 		if r.W <= 0 || r.H <= 0 {
 			return
 		}
+		p := s.palPeek()
+		curTheme := rx.theme.Peek()
 		scale := pt.Scale()
 		newBmp := ensureBackdropCanvas(&s.backdropCur, pt, p, curTheme, r, scale)
-		if !waveActive {
+		if !rx.themeWaveActive.Peek() || !s.themeWave.active {
 			pt.Image(newBmp, r, ui.FillBox)
 			return
 		}
+
+		raw := clampF32(rx.themeWaveProgress.Peek(), 0, 1)
+		e := clampF32(themeWaveEase(raw), 0, 1)
+
+		ox := clampF32(s.themeWave.originX, 1, max(float32(1), r.W-1))
+		oy := clampF32(s.themeWave.originY, 1, max(float32(1), r.H-1))
+		rMax := maxCornerDist(ox, oy, r.W, r.H) + 28
+		curR := e * rMax
+
+		fade := 1 - raw
+		ringAlpha := fade * fade * clampF32(raw*8, 0, 1)
+		ringCol := p.Accent.Alpha(0.34 * ringAlpha)
+		if !p.Dark {
+			ringCol = p.Accent.Alpha(0.30 * ringAlpha)
+		}
+		sheenCol := p.Accent.Alpha(0.09 * ringAlpha)
+
+		fromPal := s.themeWave.fromPalette
+		fromTheme := s.themeWave.fromTheme
+		if fromTheme == "" {
+			fromTheme = curTheme
+		}
+
 		oldBmp := ensureBackdropCanvas(&s.backdropOld, pt, fromPal, fromTheme, r, scale)
 		sh := getThemeWaveShader()
 		if s.themeWave.values == nil {
 			s.themeWave.values = sh.NewValues()
 		}
-		rr, rg, rb, ra := premulVec4(ringCol)
-		sr, sg, sb, sa := premulVec4(sheenCol)
 		s.themeWave.values.
 			Vec2(themeWaveUOrigin, ox, oy).
 			Float(themeWaveUCurR, curR).
 			Float(themeWaveURingAlpha, ringAlpha).
-			Vec4(themeWaveURingCol, rr, rg, rb, ra).
-			Vec4(themeWaveUSheenCol, sr, sg, sb, sa)
+			Color(themeWaveURingCol, ringCol).
+			Color(themeWaveUSheenCol, sheenCol)
 		sh.Draw(pt, r, shader.Options{
 			Values: s.themeWave.values,
 			Images: [4]*ui.Bitmap{newBmp, oldBmp},

@@ -8,10 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"kephal/internal/domain"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"kephal/internal/ui/kubai"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
+	"kephal/internal/domain"
+	"kephal/internal/ui/kubai"
 )
 
 type changeTreeNode struct {
@@ -307,10 +309,10 @@ func (s *desktop) extractTurnChangesFromTools(rows []timelineRow, worktree strin
 }
 
 func (s *desktop) openTurnChangesDiff(t domain.Thread, tc domain.TurnChanges, filePath string) {
-	s.prefs.ShowWorkspace = true
+	s.setShowWorkspace(true)
 	pv := s.panel(t.ID)
 	if t.HasGitBaseline() {
-		s.page = wsPageChanges
+		s.setPage(wsPageChanges)
 		if filePath == "" && len(tc.Files) == 1 {
 			filePath = tc.Files[0].Path
 		}
@@ -324,7 +326,7 @@ func (s *desktop) openTurnChangesDiff(t domain.Thread, tc domain.TurnChanges, fi
 		return
 	}
 	// Plain folder fallback: open the target file in Workspace -> Files tab.
-	s.page = 0
+	s.setPage(0)
 	target := filePath
 	if target == "" && len(tc.Files) > 0 {
 		target = tc.Files[0].Path
@@ -346,56 +348,100 @@ func (s *desktop) turnChangesTitle(count int) string {
 	return fmt.Sprintf("%d changed files", count)
 }
 
-func renderDiffDeltaPair(c *ui.Context, p palette, added, removed int, fontSize float32, fontWeight int) {
+func renderDiffDeltaPair[P paletteValue](pal P, added, removed int, fontSize float32, fontWeight int) {
 	if added <= 0 && removed <= 0 {
 		return
 	}
-	pillStyle := p.Nebula && fontSize >= 12
-	ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+	pillStyleFn := func() bool {
+		return readPalette(pal).Nebula && fontSize >= 12
+	}
+	ui.Row().Style(style.Align(style.Center), style.Gap(6), style.NoShrink(true)).Children(func() {
 		if added > 0 {
-			if pillStyle {
-				addBg := p.Success.Alpha(0.11)
-				addBd := p.Success.Alpha(0.24)
-				if p.Dark {
-					addBg = p.Success.Alpha(0.15)
-					addBd = p.Success.Alpha(0.28)
-				}
-				ui.Row(c).Height(20).Padding(0, 6.5).Radius(10).Center().Shrink(0).
-					Background(addBg).Border(1, addBd).Children(func() {
-					ui.Text(c, fmt.Sprintf("+%d", added)).
-						Font(p.CodeFont).FontFeatures("tnum").FontSize(fontSize-1).FontWeight(fontWeight).
-						TextColor(p.Success).SingleLine()
+			ui.Show(pillStyleFn, func() {
+				ui.Row().Style(
+					style.Height(20),
+					style.Padding(0, 6.5),
+					style.Radius(10),
+					style.Align(style.Center),
+					style.Justify(style.Center),
+					style.NoShrink(true),
+					style.BorderWidth(1),
+					style.Dynamic(func() style.Attr {
+						p := readPalette(pal)
+						addBg := p.Success.Alpha(0.11)
+						addBd := p.Success.Alpha(0.24)
+						if p.Dark {
+							addBg = p.Success.Alpha(0.15)
+							addBd = p.Success.Alpha(0.28)
+						}
+						return style.Of(style.Background(addBg), style.BorderColor(addBd))
+					}),
+				).Children(func() {
+					ui.Textf("+%d", added).Style(
+						style.Font(func() string { return readPalette(pal).CodeFont }),
+						style.FontFeatures("tnum"),
+						style.FontSize(fontSize-1),
+						style.FontWeight(style.Weight(fontWeight)),
+						style.TextColor(func() style.Color { return readPalette(pal).Success }),
+						style.SingleLine(true),
+					)
 				})
-			} else {
-				ui.Text(c, fmt.Sprintf("+%d", added)).
-					Font(p.CodeFont).FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
-					TextColor(p.Success).SingleLine()
-			}
+			}, func() {
+				ui.Textf("+%d", added).Style(
+					style.Font(func() string { return readPalette(pal).CodeFont }),
+					style.FontFeatures("tnum"),
+					style.FontSize(fontSize),
+					style.FontWeight(style.Weight(fontWeight)),
+					style.TextColor(func() style.Color { return readPalette(pal).Success }),
+					style.SingleLine(true),
+				)
+			})
 		}
 		if removed > 0 {
-			if pillStyle {
-				delBg := p.Danger.Alpha(0.11)
-				delBd := p.Danger.Alpha(0.24)
-				if p.Dark {
-					delBg = p.Danger.Alpha(0.15)
-					delBd = p.Danger.Alpha(0.28)
-				}
-				ui.Row(c).Height(20).Padding(0, 6.5).Radius(10).Center().Shrink(0).
-					Background(delBg).Border(1, delBd).Children(func() {
-					ui.Text(c, fmt.Sprintf("-%d", removed)).
-						Font(p.CodeFont).FontFeatures("tnum").FontSize(fontSize-1).FontWeight(fontWeight).
-						TextColor(p.Danger).SingleLine()
+			ui.Show(pillStyleFn, func() {
+				ui.Row().Style(
+					style.Height(20),
+					style.Padding(0, 6.5),
+					style.Radius(10),
+					style.Align(style.Center),
+					style.Justify(style.Center),
+					style.NoShrink(true),
+					style.BorderWidth(1),
+					style.Dynamic(func() style.Attr {
+						p := readPalette(pal)
+						delBg := p.Danger.Alpha(0.11)
+						delBd := p.Danger.Alpha(0.24)
+						if p.Dark {
+							delBg = p.Danger.Alpha(0.15)
+							delBd = p.Danger.Alpha(0.28)
+						}
+						return style.Of(style.Background(delBg), style.BorderColor(delBd))
+					}),
+				).Children(func() {
+					ui.Textf("-%d", removed).Style(
+						style.Font(func() string { return readPalette(pal).CodeFont }),
+						style.FontFeatures("tnum"),
+						style.FontSize(fontSize-1),
+						style.FontWeight(style.Weight(fontWeight)),
+						style.TextColor(func() style.Color { return readPalette(pal).Danger }),
+						style.SingleLine(true),
+					)
 				})
-			} else {
-				ui.Text(c, fmt.Sprintf("-%d", removed)).
-					Font(p.CodeFont).FontFeatures("tnum").FontSize(fontSize).FontWeight(fontWeight).
-					TextColor(p.Danger).SingleLine()
-			}
+			}, func() {
+				ui.Textf("-%d", removed).Style(
+					style.Font(func() string { return readPalette(pal).CodeFont }),
+					style.FontFeatures("tnum"),
+					style.FontSize(fontSize),
+					style.FontWeight(style.Weight(fontWeight)),
+					style.TextColor(func() style.Color { return readPalette(pal).Danger }),
+					style.SingleLine(true),
+				)
+			})
 		}
 	})
 }
 
-func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
+func (s *desktop) turnChangesCard(_ palette, t domain.Thread, v *sessionView, row timelineRow) {
 	if row.turnChanges == nil || len(row.turnChanges.Files) == 0 {
 		return
 	}
@@ -407,124 +453,226 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 	var dirKeys []string
 	collectChangeTreeDirKeys(row.key, tree, &dirKeys)
 	hasDirs := len(dirKeys) > 0
-	allExpanded := hasDirs
-	for _, k := range dirKeys {
-		if !v.expanded[k] {
-			allExpanded = false
-			break
+	allExpandedFn := func() bool {
+		if !hasDirs {
+			return false
 		}
-	}
-
-	cardBg := p.Surface.Alpha(0.42)
-	cardBd := p.BorderSubtle
-	if p.Nebula {
-		if p.Dark {
-			cardBg = ui.RGBA(255, 255, 255, 0.048)
-			cardBd = ui.RGBA(255, 255, 255, 0.11)
-		} else {
-			cardBg = ui.RGBA(255, 255, 255, 0.42)
-			cardBd = ui.RGBA(255, 255, 255, 0.72)
+		for _, k := range dirKeys {
+			if !v.isExpanded(k) {
+				return false
+			}
 		}
-	} else if !p.Dark {
-		cardBg = p.PanelOpaque.Alpha(0.54)
+		return true
 	}
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion || s.bgResumeSnap
-	folderTr := traceCollapseTransition(p, reduceMotion)
 
 	renderCard := func() {
-		card := ui.Column(c.Key(row.key)).FillWidth().Margin(2, 0, 2, 0).Padding(7, 10, 7, 10).Gap(4).
-			Radius(radiusCard).Background(cardBg).Border(1, cardBd)
+		card := ui.Column().Key(row.key).Style(
+			style.Width(style.Fill),
+			style.Margin(2, 0, 2, 0),
+			style.Padding(7, 10, 7, 10),
+			style.Gap(4),
+			style.Radius(radiusCard),
+			style.BorderWidth(1),
+			s.palStyle(func(p palette) style.Attr {
+				cardBg := p.Surface.Alpha(0.42)
+				cardBd := p.BorderSubtle
+				if p.Nebula {
+					if p.Dark {
+						cardBg = style.RGBA(255, 255, 255, 0.048)
+						cardBd = style.RGBA(255, 255, 255, 0.11)
+					} else {
+						cardBg = style.RGBA(255, 255, 255, 0.42)
+						cardBd = style.RGBA(255, 255, 255, 0.72)
+					}
+				} else if !p.Dark {
+					cardBg = p.PanelOpaque.Alpha(0.54)
+				}
+				return style.Of(style.Background(cardBg), style.BorderColor(cardBd))
+			}),
+		)
 
 		card.Children(func() {
 			// Header row: "17 个已更改的文件  +425  -241              ↕  [diff] 打开差异"
-			ui.Row(c).FillWidth().MinHeight(24).AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.MinHeight(24), style.Align(style.Center), style.Gap(8)).Children(func() {
 				fileCount := len(tc.Files) + tc.TruncatedCount
-				ui.Text(c, s.turnChangesTitle(fileCount)).
-					FontSize(12.5).FontWeight(580).FontFeatures("tnum").
-					TextColor(p.TextMuted).SingleLine()
-				renderDiffDeltaPair(c, p, tc.Added, tc.Removed, 12, 580)
+				ui.Text(func() string {
+					_ = s.rxInit().language.Get()
+					return s.turnChangesTitle(fileCount)
+				}).Style(
+					style.FontSize(12.5),
+					style.FontWeight(580),
+					style.FontFeatures("tnum"),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+					style.SingleLine(true),
+				)
+				renderDiffDeltaPair(s.pal, tc.Added, tc.Removed, 12, 580)
 
-				ui.Spacer(c)
+				ui.Spacer()
 
 				if hasDirs {
-					toggleTip := s.tr("Expand all")
-					toggleIcon := kubai.ChevronsUpDown()
-					if allExpanded {
-						toggleTip = s.tr("Collapse all")
-						toggleIcon = kubai.ChevronsDownUp()
-					}
-					toggleBtn := ui.ButtonBase(c.Key(row.key+"/toggle-all")).Label(toggleTip).
-						Size(26, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
-					styleFileListAction(toggleBtn, p)
-					icCol := p.IconMuted
-					if toggleBtn.Hovered() || toggleBtn.FocusVisible() {
-						icCol = p.Text
-					}
-					toggleBtn.Children(func() {
-						ui.Icon(c, toggleIcon).Size(13.5, 13.5).FontSize(13.5).TextColor(icCol)
-					}).OnClick(func() {
-						next := !allExpanded
-						for _, k := range dirKeys {
-							if next {
-								v.expanded[k] = true
-							} else {
-								delete(v.expanded, k)
-							}
+					toggleTipFn := func() string {
+						_ = s.rxInit().language.Get()
+						if allExpandedFn() {
+							return s.tr("Collapse all")
 						}
-						v.list.HoldPlace()
+						return s.tr("Expand all")
+					}
+					toggleHov := ui.NewSignal(false)
+					toggleBtn := ui.ButtonBase().Key(row.key+"/toggle-all").Label(toggleTipFn).
+						Style(
+							style.Width(26),
+							style.Height(24),
+							style.Radius(6),
+							style.Align(style.Center),
+							style.Justify(style.Center),
+							style.NoShrink(true),
+							style.Cursor(style.CursorPointer),
+						).
+						OnHover(toggleHov.Set)
+					styleFileListAction(toggleBtn, s.pal)
+					toggleBtn.Children(func() {
+						ui.Icon(func() *ui.SVG {
+							if allExpandedFn() {
+								return kubai.ChevronsDownUp()
+							}
+							return kubai.ChevronsUpDown()
+						}).Style(
+							style.Width(13.5),
+							style.Height(13.5),
+							style.FontSize(13.5),
+							style.TextColor(func() style.Color {
+								p := s.pal()
+								if toggleHov.Get() {
+									return p.Text
+								}
+								return p.IconMuted
+							}),
+						)
+					}).OnClick(func() {
+						next := !allExpandedFn()
+						for _, k := range dirKeys {
+							v.setExpanded(k, next)
+						}
 					})
-					overlay.Tooltip(c, toggleBtn, toggleTip, overlay.TooltipProps{})
+					overlay.Tooltip(toggleBtn, toggleTipFn, overlay.TooltipProps{})
 				}
 
-				diffBtn := ui.ButtonBase(c.Key(row.key+"/open-diff")).Label(s.tr("Open diff")).
-					Height(24).Padding(0, 7).Gap(5).Radius(6).AlignItems(ui.Center).Shrink(0).
-					Cursor(ui.CursorPointer)
-				styleFileListAction(diffBtn, p)
-				diffFg := p.TextMuted
-				if diffBtn.Hovered() || diffBtn.FocusVisible() {
-					diffFg = p.Text
-				}
+				diffHov := ui.NewSignal(false)
+				diffBtn := ui.ButtonBase().Key(row.key+"/open-diff").Label(s.trSig("Open diff")).
+					Style(
+						style.Height(24),
+						style.Padding(0, 7),
+						style.Gap(5),
+						style.Radius(6),
+						style.Align(style.Center),
+						style.NoShrink(true),
+						style.Cursor(style.CursorPointer),
+					).
+					OnHover(diffHov.Set)
+				styleFileListAction(diffBtn, s.pal)
 				diffBtn.Children(func() {
-					ui.Icon(c, kubai.FileDiff()).Size(13, 13).FontSize(13).TextColor(diffFg).Shrink(0)
-					ui.Text(c, s.tr("Open diff")).FontSize(12).FontWeight(520).TextColor(diffFg).SingleLine()
+					diffFg := func() style.Color {
+						p := s.pal()
+						if diffHov.Get() {
+							return p.Text
+						}
+						return p.TextMuted
+					}
+					ui.Icon(kubai.FileDiff()).Style(style.Width(13), style.Height(13), style.FontSize(13), style.TextColor(diffFg), style.NoShrink(true))
+					ui.Text(s.trSig("Open diff")).Style(style.FontSize(12), style.FontWeight(520), style.TextColor(diffFg), style.SingleLine(true))
 				}).OnClick(func() {
 					s.openTurnChangesDiff(t, tc, "")
 				})
 			})
 
 			// Clean collapsible folder/file tree without vertical left rail line
-			ui.Column(c.Key(row.key+"/tree")).FillWidth().Padding(2, 0, 0, 0).Gap(1).Children(func() {
+			ui.Column().Key(row.key+"/tree").Style(style.Width(style.Fill), style.Padding(2, 0, 0, 0), style.Gap(1)).Children(func() {
 				var renderNodes func(nodes []*changeTreeNode, depth int)
 				renderNodes = func(nodes []*changeTreeNode, depth int) {
 					for _, node := range nodes {
 						n := node
 						if n.IsDir {
 							dirKey := row.key + "/dir/" + n.Key
-							open := v.expanded[dirKey]
+							openFn := func() bool { return v.isExpanded(dirKey) }
 							leftPad := float32(6 + depth*16)
-							dirBtn := ui.ButtonBase(c.Key(dirKey)).Label(n.Name).Expanded(open).
-								FillWidth().Height(30).Padding(0, 8, 0, leftPad).Gap(7).Radius(6).
-								Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-							styleFileListAction(dirBtn, p)
-							prog := dirBtn.Animate("open", boolToF32(open), 140*time.Millisecond)
-							dirBtn.Children(func() {
-								ui.Icon(c, kubai.ChevronRight()).Size(12, 12).FontSize(12).
-									TextColor(p.IconMuted).Shrink(0).Rotate(90 * prog)
-								folderIcon := kubai.Folder()
+							dirBtn := ui.ButtonBase().Key(dirKey).Label(n.Name).Expanded(openFn).
+								Style(
+									style.Width(style.Fill),
+									style.Height(30),
+									style.Padding(0, 8, 0, leftPad),
+									style.Gap(7),
+									style.Radius(6),
+									style.Justify(style.Start),
+									style.Align(style.Center),
+									style.Cursor(style.CursorPointer),
+								)
+							styleFileListAction(dirBtn, s.pal)
+							rotAnim := ui.NewAnimated(boolToF32(v.expanded[dirKey])*90, ui.Animation{Duration: 140 * time.Millisecond, Ease: ui.EaseOut})
+							ui.Watch(openFn, func(open, _ bool) {
+								target := float32(0)
 								if open {
-									folderIcon = kubai.FolderOpen()
+									target = 90
 								}
-								ui.Icon(c, folderIcon).Size(14, 14).FontSize(14).TextColor(p.IconMuted).Shrink(0)
-								ui.Text(c, n.Name).Font(p.CodeFont).FontSize(12.5).FontWeight(460).
-									TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-								renderDiffDeltaPair(c, p, n.Added, n.Removed, 12, 560)
+								if s.reduceMotionPeek() {
+									rotAnim.Jump(target)
+								} else {
+									rotAnim.Set(target)
+								}
+							})
+							dirBtn.Children(func() {
+								ui.Icon(kubai.ChevronRight()).Style(
+									style.Width(12),
+									style.Height(12),
+									style.FontSize(12),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+									style.NoShrink(true),
+									ui.LivePose(ui.AnimatedPose{Rotate: rotAnim}),
+								)
+								ui.Icon(func() *ui.SVG {
+									if openFn() {
+										return kubai.FolderOpen()
+									}
+									return kubai.Folder()
+								}).Style(
+									style.Width(14),
+									style.Height(14),
+									style.FontSize(14),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+									style.NoShrink(true),
+								)
+								ui.Text(n.Name).Style(
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontSize(12.5),
+									style.FontWeight(460),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+									style.SingleLine(true),
+									style.Ellipsis("…"),
+									style.Grow(1),
+									style.MinWidth(0),
+								)
+								renderDiffDeltaPair(s.pal, n.Added, n.Removed, 12, 560)
 							}).OnClick(func() {
 								v.toggleTimelineDetails(dirKey)
 							})
-							if open && len(n.Children) > 0 {
-								ui.Column(c.Key(dirKey+"/children")).FillWidth().Gap(1).Clip().
-									Transition(folderTr).Children(func() {
-									renderNodes(n.Children, depth+1)
+							if len(n.Children) > 0 {
+								ui.Show(openFn, func() {
+									ui.Column().Key(dirKey+"/children").Style(
+										style.Width(style.Fill),
+										style.Gap(1),
+										style.Overflow(style.Clip),
+										s.palStyle(func(p palette) style.Attr {
+											if p.InstantTransition || s.reduceMotion() {
+												return style.Attr{}
+											}
+											return style.Of(style.Enter(style.Opacity(0), style.Y(-4)), style.Exit(style.Opacity(0), style.Y(-4)),
+												ui.Animate(&ui.Transition{
+													Animation:    ui.Animation{Duration: 210 * time.Millisecond, Ease: motion.SoftEase},
+													ExitDuration: 160 * time.Millisecond, ExitEase: motion.SoftEase, Opacity: true, Pose: true,
+												}))
+										}),
+									).Children(func() {
+										renderNodes(n.Children, depth+1)
+									})
 								})
 							}
 							continue
@@ -535,26 +683,65 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 						if !hasDirs && depth == 0 {
 							leftPad = 8
 						}
-						fileBtn := ui.ButtonBase(c.Key(fileKey)).Label(n.Key).
-							FillWidth().Height(28).Padding(0, 8, 0, leftPad).Gap(7).Radius(6).
-							Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-						styleFileListAction(fileBtn, p)
+						fileBtn := ui.ButtonBase().Key(fileKey).Label(n.Key).
+							Style(
+								style.Width(style.Fill),
+								style.Height(28),
+								style.Padding(0, 8, 0, leftPad),
+								style.Gap(7),
+								style.Radius(6),
+								style.Justify(style.Start),
+								style.Align(style.Center),
+								style.Cursor(style.CursorPointer),
+							)
+						styleFileListAction(fileBtn, s.pal)
 						fileBtn.Children(func() {
-							fileIconView(c, n.Key, 14)
-							ui.Text(c, n.Name).Font(p.CodeFont).FontSize(12).FontWeight(450).
-								TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							fileIconView(n.Key, 14)
+							ui.Text(n.Name).Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontSize(12),
+								style.FontWeight(450),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+								style.SingleLine(true),
+								style.Ellipsis("…"),
+								style.Grow(1),
+								style.MinWidth(0),
+							)
 							if n.Status == "A" || n.Status == "?" {
-								ui.Text(c, "A").Font(p.CodeFont).FontSize(10).FontWeight(650).
-									TextColor(p.Success).Padding(0, 4.5).Radius(4).Background(p.SuccessSurface).SingleLine().Shrink(0)
+								ui.Text("A").Style(
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontSize(10),
+									style.FontWeight(650),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.Success })),
+									style.Padding(0, 4.5),
+									style.Radius(4),
+									style.Background(s.palColor(func(p palette) style.Color { return p.SuccessSurface })),
+									style.SingleLine(true),
+									style.NoShrink(true),
+								)
 							} else if n.Status == "D" {
-								ui.Text(c, "D").Font(p.CodeFont).FontSize(10).FontWeight(650).
-									TextColor(p.Danger).Padding(0, 4.5).Radius(4).Background(p.DangerSurface).SingleLine().Shrink(0)
+								ui.Text("D").Style(
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontSize(10),
+									style.FontWeight(650),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.Danger })),
+									style.Padding(0, 4.5),
+									style.Radius(4),
+									style.Background(s.palColor(func(p palette) style.Color { return p.DangerSurface })),
+									style.SingleLine(true),
+									style.NoShrink(true),
+								)
 							}
 							if n.Binary {
-								ui.Text(c, s.tr("Binary")).Font(p.CodeFont).FontSize(11).
-									TextColor(p.TextSubtle).SingleLine().Shrink(0)
+								ui.Text(s.trSig("Binary")).Style(
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontSize(11),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+									style.SingleLine(true),
+									style.NoShrink(true),
+								)
 							} else {
-								renderDiffDeltaPair(c, p, n.Added, n.Removed, 12, 560)
+								renderDiffDeltaPair(s.pal, n.Added, n.Removed, 12, 560)
 							}
 						}).OnClick(func() {
 							s.openTurnChangesDiff(t, tc, n.Key)
@@ -563,40 +750,79 @@ func (s *desktop) turnChangesCard(c *ui.Context, p palette, t domain.Thread, v *
 				}
 				renderNodes(tree, 0)
 				if tc.TruncatedCount > 0 {
-					moreText := fmt.Sprintf("…and %d more files", tc.TruncatedCount)
-					if s.isZH() {
-						moreText = fmt.Sprintf("…另有 %d 个文件", tc.TruncatedCount)
-					}
-					ui.Row(c).FillWidth().Padding(4, 8, 2, 8).Children(func() {
-						ui.Text(c, moreText).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+					ui.Row().Style(style.Width(style.Fill), style.Padding(4, 8, 2, 8)).Children(func() {
+						ui.Text(func() string {
+							_ = s.rxInit().language.Get()
+							if s.isZH() {
+								return fmt.Sprintf("…另有 %d 个文件", tc.TruncatedCount)
+							}
+							return fmt.Sprintf("…and %d more files", tc.TruncatedCount)
+						}).Style(
+							style.FontSize(11.5),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+							style.SingleLine(true),
+						)
 					})
 				}
 			})
 		})
 	}
 
-	if rev := v.turnChangesReveal[row.key]; rev != nil && rev.phase == changesRevealing && !reduceMotion {
-		k := clamp01(rev.progress)
-		clip := ui.Column(c.Key(row.key + "/reveal-clip")).FillWidth().Shrink(0)
-		var inner ui.Element
-		clip.Children(func() {
-			inner = ui.Column(c.Key(row.key + "/reveal-inner")).FillWidth().Shrink(0)
-			if k < 0.999 {
-				inner.Opacity(clamp01(k*1.45)).Translate(0, (1-k)*8)
-			}
-			inner.Children(renderCard)
-		})
-		if h := inner.Bounds().H; h > 0 {
-			rev.naturalH = h
-		}
-		if rev.naturalH > 0 {
-			if k < 0.999 {
-				clip.ClipY().Height(rev.naturalH * k)
-			}
-		} else {
-			clip.ClipY().Height(0)
-		}
+	rev := v.turnChangesReveal[row.key]
+	if rev == nil {
+		renderCard()
 		return
 	}
-	renderCard()
+	rev.rxInit()
+	clip := ui.Column().Key(row.key+"/reveal-clip").Style(
+		style.Width(style.Fill),
+		style.NoShrink(true),
+		style.Dynamic(func() style.Attr {
+			if rev.revealPhase() != changesRevealing || s.reduceMotion() {
+				return style.Of()
+			}
+			k := clamp01(rev.revealProgress())
+			natH := rev.revealNaturalH()
+			if natH > 0 {
+				if k < 0.999 {
+					return style.Of(style.Overflow(style.Clip), style.Height(natH*k))
+				}
+				return style.Of()
+			}
+			return style.Of(style.Overflow(style.Clip), style.Height(0))
+		}),
+	)
+	var inner ui.Element
+	clip.Children(func() {
+		inner = ui.Column().Key(row.key+"/reveal-inner").Style(
+			style.Width(style.Fill),
+			style.NoShrink(true),
+			ui.LiveOpacity(func() float32 {
+				if rev.revealPhase() != changesRevealing || s.reduceMotion() {
+					return 1
+				}
+				k := clamp01(rev.revealProgress())
+				if k < 0.999 {
+					return clamp01(k * 1.45)
+				}
+				return 1
+			}),
+			ui.LivePose(func() style.Transform {
+				if rev.revealPhase() != changesRevealing || s.reduceMotion() {
+					return style.Transform{}
+				}
+				k := clamp01(rev.revealProgress())
+				if k < 0.999 {
+					return style.Transform{Y: (1 - k) * 8}
+				}
+				return style.Transform{}
+			}),
+		)
+		inner.Children(renderCard)
+	})
+	ui.Watch(inner.Size().Get, func(size, _ ui.Size) {
+		if size.Height > 0 {
+			rev.setNaturalH(size.Height)
+		}
+	})
 }
