@@ -88,17 +88,18 @@ func TestSlashMenuPerAgentIsolationAndSkillInvocation(t *testing.T) {
 	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	settle := func() {
 		tester.Frame()
-		for elapsed := time.Duration(0); tester.FramePending() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
+		for elapsed := time.Duration(0); tester.FrameRequested() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
 			tester.Advance(16 * time.Millisecond)
 		}
-		if tester.FramePending() {
+		if tester.FrameRequested() {
 			t.Fatal("UI did not settle to 0 FPS at idle")
 		}
 	}
 
 	// 1. Default thread is Codex: typing "/" shows Codex skills & commands, NOT Claude's sc:analyze or AGY's /grill-me.
-	v.draft = "/"
+	v.setDraft("/")
 	v.skills = []domain.SkillInvocation{{Name: "vibe-product-polish", Path: `D:\code\Akivili\.agents\skills\vibe-product-polish\SKILL.md`}}
+	s.syncSkillsSignal(&v.skills)
 	settle()
 
 	if !tester.HasText("$frontend-design") || !tester.HasText("/fast") || !tester.HasText("/compact") {
@@ -117,7 +118,7 @@ func TestSlashMenuPerAgentIsolationAndSkillInvocation(t *testing.T) {
 	claudeRT := "claude"
 	claudeModel := "claude-opus-4-6"
 	s.updateThreadConfig(threadID, &claudeRT, &claudeModel, nil, nil, nil)
-	v.draft = "/"
+	v.setDraft("/")
 	settle()
 
 	if len(v.skills) != 0 {
@@ -134,7 +135,7 @@ func TestSlashMenuPerAgentIsolationAndSkillInvocation(t *testing.T) {
 	agyRT := "agy"
 	agyModel := "gemini-4-neon"
 	s.updateThreadConfig(threadID, &agyRT, &agyModel, nil, nil, nil)
-	v.draft = "/"
+	v.setDraft("/")
 	settle()
 
 	if !tester.HasText("$agy-customizations") || !tester.HasText("/grill-me") || !tester.HasText("/boost") {
@@ -145,7 +146,7 @@ func TestSlashMenuPerAgentIsolationAndSkillInvocation(t *testing.T) {
 	}
 
 	// 4. Inline "$" trigger filters strictly to skills and clicking a skill attaches a chip & cleans up "$token".
-	v.draft = "帮我分析一下 $agy"
+	v.setDraft("帮我分析一下 $agy")
 	settle()
 	if !tester.HasText("$agy-customizations") {
 		t.Fatal("expected $agy inline trigger to open skill menu with agy-customizations")
@@ -157,7 +158,7 @@ func TestSlashMenuPerAgentIsolationAndSkillInvocation(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected clickable skill row agy-customizations, texts=%v", tester.Texts())
 	}
-	tester.ClickAt(skillRow.Bounds.X+skillRow.Bounds.W/2, skillRow.Bounds.Y+skillRow.Bounds.H/2)
+	tester.ClickAt(skillRow.Bounds.Center())
 	settle()
 	if len(v.skills) != 1 || v.skills[0].Name != "agy-customizations" {
 		t.Fatalf("expected agy-customizations attached as skill chip, got %+v", v.skills)
@@ -177,7 +178,7 @@ func TestSlashMenuPerAgentIsolationAndSkillInvocation(t *testing.T) {
 	}
 
 	// 6. Direct host slash commands work for the active agent (/diff opens Changes panel, /effort updates effort).
-	v.draft = "/diff"
+	v.setDraft("/diff")
 	tgt := slashMenuTarget{
 		keyPrefix: "sess-" + threadID,
 		threadID:  threadID,
@@ -196,7 +197,7 @@ func TestSlashMenuPerAgentIsolationAndSkillInvocation(t *testing.T) {
 	// Switch back to Codex and test Codex-only /fast host command.
 	codexRT := "codex"
 	s.updateThreadConfig(threadID, &codexRT, nil, nil, nil, nil)
-	v.draft = "/fast"
+	v.setDraft("/fast")
 	tgt.runtimeID = "codex"
 	if !s.tryExecuteHostSlashCommand(tgt) {
 		t.Fatal("expected /fast to execute on Codex")
@@ -225,7 +226,7 @@ func TestNewSessionSlashMenuAndAgentSwitching(t *testing.T) {
 	tester.Frame()
 
 	// Typing "$" on the new-session composer opens the Codex skill menu.
-	s.newDraft = "$"
+	s.setNewComposerDraft("$")
 	tester.Frame()
 
 	if !tester.HasText("$frontend-design") {
@@ -236,14 +237,14 @@ func TestNewSessionSlashMenuAndAgentSwitching(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected frontend-design skill row, texts=%v", tester.Texts())
 	}
-	tester.ClickAt(row.Bounds.X+row.Bounds.W/2, row.Bounds.Y+row.Bounds.H/2)
+	tester.ClickAt(row.Bounds.Center())
 	tester.Frame()
 	if len(s.newSkills) != 1 || s.newSkills[0].Name != "frontend-design" {
 		t.Fatalf("expected frontend-design attached on new session, got %+v", s.newSkills)
 	}
 	// Switching new-session agent to Claude reconciles out Codex-only skills & switches catalog to Claude!
 	s.selectNewModel("claude", "claude-opus-4-6")
-	s.newDraft = "/"
+	s.setNewComposerDraft("/")
 	tester.Frame()
 	if len(s.newSkills) != 0 {
 		t.Fatalf("expected Codex-only skill removed when switching new-session agent to Claude, got %+v", s.newSkills)

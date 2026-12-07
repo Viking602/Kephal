@@ -10,68 +10,62 @@ import (
 )
 
 func TestAGYBackgroundSubagentsShowBottomLiveBarBelowWaitingMessage(t *testing.T) {
-	now := time.Now().UTC()
-	s := nebulaDemoDesktop("light")
-	s.prefs.Language = "zh-CN"
-	s.prefs.ShowWorkspace = false
-	s.prefs.ShowChecks = false
-	s.snapshot.Approvals = nil
-	thread := s.snapshot.Threads[0]
-	thread.Runtime = "agy"
-	s.snapshot.Threads[0] = thread
-	s.selected = thread.ID
-
-	const runID = "run-agy-bg-wait"
-	s.snapshot.Runs = []domain.Run{{
-		ID:        runID,
-		ThreadID:  thread.ID,
-		Kind:      "agent",
-		State:     domain.Running,
-		CreatedAt: now.Add(-45 * time.Second),
-		StartedAt: now.Add(-45 * time.Second),
-	}}
-
-	v := &sessionView{
-		expanded: map[string]bool{},
-		history: []domain.Entry{
-			{Seq: 1, ID: "in-1", RunID: runID, Kind: "input", Title: "User", Text: "排查所有可能阻塞线程的问题"},
-			{
-				Seq: 2, ID: "call_sub_1", RunID: runID, Kind: "tool", Title: "invoke_subagent", Status: "inProgress",
-				StartedAt: now.Add(-40 * time.Second),
-				Text:      `{"Role":"Store Lock Auditor","TypeName":"research","Prompt":"Audit store locks","background":true,"conversationId":"child-1","_stepCount":12,"_steps":[{"tool":"read_file","target":"internal/store/runs.go","status":"inProgress"}]}`,
-			},
-			{
-				Seq: 3, ID: "call_sub_2", RunID: runID, Kind: "tool", Title: "invoke_subagent", Status: "inProgress",
-				StartedAt: now.Add(-40 * time.Second),
-				Text:      `{"Role":"UI Queue Auditor","TypeName":"research","Prompt":"Audit UI writeLoop","background":true,"conversationId":"child-2","_stepCount":8,"_steps":[{"tool":"read_file","target":"internal/ui/ui.go","status":"inProgress"}]}`,
-			},
-			{
-				Seq: 4, ID: "think-23", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "completed",
-				StartedAt: now.Add(-12 * time.Second), EndedAt: now.Add(-10 * time.Second),
-				Text: "Pointer move messages drop silently under high-frequency conditions.",
-			},
-			{
-				Seq: 5, ID: "msg-24", RunID: runID, Kind: "assistant", Title: "AGY", Status: "completed",
-				StartedAt: now.Add(-10 * time.Second), EndedAt: now.Add(-9 * time.Second),
-				Text: "正在等待各子模块深度审计结果汇总，随后将统一修复所有可能导致线程/会话阻塞或卡死的问题。",
-			},
-		},
-	}
-	s.sessions[thread.ID] = v
-
 	for _, tc := range []struct {
-		name       string
-		msgStatus  string
+		name      string
+		msgStatus string
 	}{
 		{"settled-waiting-message", "completed"},
 		{"open-waiting-message", "inProgress"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v.history[4].Status = tc.msgStatus
-			v.timelineCache.rows = nil
-			v.subagents = nil
-			s.subagentPanelOpen = false
-			s.selectedSubagentID = ""
+			now := time.Now().UTC()
+			s := nebulaDemoDesktop("light")
+			s.prefs.Language = "zh-CN"
+			s.prefs.ShowWorkspace = false
+			s.prefs.ShowChecks = false
+			s.snapshot.Approvals = nil
+			thread := s.snapshot.Threads[0]
+			thread.Runtime = "agy"
+			s.snapshot.Threads[0] = thread
+			s.selected = thread.ID
+
+			const runID = "run-agy-bg-wait"
+			s.snapshot.Runs = []domain.Run{{
+				ID:        runID,
+				ThreadID:  thread.ID,
+				Kind:      "agent",
+				State:     domain.Running,
+				CreatedAt: now.Add(-45 * time.Second),
+				StartedAt: now.Add(-45 * time.Second),
+			}}
+
+			v := &sessionView{
+				expanded: map[string]bool{},
+				history: []domain.Entry{
+					{Seq: 1, ID: "in-1", RunID: runID, Kind: "input", Title: "User", Text: "排查所有可能阻塞线程的问题"},
+					{
+						Seq: 2, ID: "call_sub_1", RunID: runID, Kind: "tool", Title: "invoke_subagent", Status: "inProgress",
+						StartedAt: now.Add(-40 * time.Second),
+						Text:      `{"Role":"Store Lock Auditor","TypeName":"research","Prompt":"Audit store locks","background":true,"conversationId":"child-1","_stepCount":12,"_steps":[{"tool":"read_file","target":"internal/store/runs.go","status":"inProgress"}]}`,
+					},
+					{
+						Seq: 3, ID: "call_sub_2", RunID: runID, Kind: "tool", Title: "invoke_subagent", Status: "inProgress",
+						StartedAt: now.Add(-40 * time.Second),
+						Text:      `{"Role":"UI Queue Auditor","TypeName":"research","Prompt":"Audit UI writeLoop","background":true,"conversationId":"child-2","_stepCount":8,"_steps":[{"tool":"read_file","target":"internal/ui/ui.go","status":"inProgress"}]}`,
+					},
+					{
+						Seq: 4, ID: "think-23", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "completed",
+						StartedAt: now.Add(-12 * time.Second), EndedAt: now.Add(-10 * time.Second),
+						Text: "Pointer move messages drop silently under high-frequency conditions.",
+					},
+					{
+						Seq: 5, ID: "msg-24", RunID: runID, Kind: "assistant", Title: "AGY", Status: tc.msgStatus,
+						StartedAt: now.Add(-10 * time.Second), EndedAt: now.Add(-9 * time.Second),
+						Text: "正在等待各子模块深度审计结果汇总，随后将统一修复所有可能导致线程/会话阻塞或卡死的问题。",
+					},
+				},
+			}
+			s.sessions[thread.ID] = v
 
 			rows := s.buildTimelineRows(thread.ID, v.history)
 			var liveBars []timelineRow

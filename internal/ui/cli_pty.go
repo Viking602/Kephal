@@ -103,6 +103,7 @@ func (s *desktop) ensureCLIBuiltinPTYAttached(blockID string) {
 	pv.busy = true
 	pv.attachCancel = attachCancel
 	pv.issue = ""
+	s.bumpCLITerm()
 	token := domain.ID()
 	colors := s.prefs.TerminalAppearance.resolve(s.framePalette).defaultColors()
 	go func() {
@@ -116,12 +117,14 @@ func (s *desktop) ensureCLIBuiltinPTYAttached(blockID string) {
 				if pv.term == view && s.workbench.cliPTYs[blockID] == pv {
 					s.releaseCLIBuiltinPTY(blockID)
 					s.refreshTernStatus()
+					s.bumpCLITerm()
 				}
 			})
 		})
 		canceled := attachCtx.Err() != nil
 		attachCancel()
 		if !s.post(func() {
+			defer s.bumpCLITerm()
 			pv.busy = false
 			pv.attachCancel = nil
 			if canceled || pv.closed || s.isBlockClosing(blockID) || s.workbench.cliPTYs[blockID] != pv {

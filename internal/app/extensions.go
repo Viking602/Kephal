@@ -846,6 +846,7 @@ func (a *App) prepareRuntimeSpec(spec *agent.Spec, settings domain.RuntimeSettin
 	if spec.Run.Kind == "agent" || spec.Run.Kind == "review" || spec.Thread.Role == "title" {
 		spec.Profile = a.materializeProfile(spec, settings)
 	}
+	a.applySandboxToSpec(spec)
 }
 
 func (a *App) materializeProfile(spec *agent.Spec, rtSettings domain.RuntimeSettings) *agent.RuntimeProfile {

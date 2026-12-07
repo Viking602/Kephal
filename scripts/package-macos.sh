@@ -178,8 +178,8 @@ BRPLIST
 HPLIST
     BUNDLED_HELPERS+=("$HAPP")
   done
-  rm -f "$TMP_HELPER_BIN"
-  cat > "$BR_APP/engine.json" <<ENGJSON
+  rm -f "$TMP_HELPER_BIN" "$BR_APP/engine.json"
+  cat > "$BR_APP/Contents/Resources/engine.json" <<ENGJSON
 {
   "version": "${ENGINE_VER}",
   "cef_version": "${CEF_FULL_VERSION}",

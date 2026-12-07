@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -81,15 +82,19 @@ func TestReasoningLiveAutoExpandAndSettledDisclosure(t *testing.T) {
 	//    into ONE TurnSummary receipt ("已工作 11 秒") and keeps ONLY the final output visible.
 	//    Clicking the receipt expands the completed work with thinking blocks COLLAPSED by default
 	//    (even if the thought was toggled while running), showing "思考了 7 秒" + first-line preview.
-	s.snapshot.Runs[0].State = domain.Completed
-	s.snapshot.Runs[0].FinishedAt = now
-	v.history[1].Status = "completed"
-	v.history[1].StartedAt = now.Add(-11 * time.Second)
-	v.history[1].EndedAt = now.Add(-4 * time.Second)
-	v.history = append(v.history, domain.Entry{
+	snap := s.snapshot
+	snap.Runs = slices.Clone(snap.Runs)
+	snap.Runs[0].State = domain.Completed
+	snap.Runs[0].FinishedAt = now
+	snap.Timeline = slices.Clone(v.history)
+	snap.Timeline[1].Status = "completed"
+	snap.Timeline[1].StartedAt = now.Add(-11 * time.Second)
+	snap.Timeline[1].EndedAt = now.Add(-4 * time.Second)
+	snap.Timeline = append(snap.Timeline, domain.Entry{
 		Seq: 3, ID: "th-asst", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed",
 		Text: "已定位原因并修复。",
 	})
+	s.useSnapshot(threadID, snap)
 	tt.Frame()
 
 	if !tt.HasText("已工作 11 秒") || !tt.HasText("已定位原因并修复。") || tt.HasText("default_reasoning_summary") {

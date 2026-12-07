@@ -356,9 +356,7 @@ func TestProjectPickerDirectoryGesturesAndCaret(t *testing.T) {
 	seed(child+"nested/", "leaf")
 	t.Cleanup(s.cancelDirScan)
 	s.enterPickerMode(pickerModeLocal)
-	tt := ui.NewTester(func(c *ui.Context) {
-		s.projectPickerModal(c, resolvePalette("spring-missive", false, c.Preferences()))
-	}, 820, 620)
+	tt := ui.NewTester(s.projectPickerModal, 820, 620)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	tt.Key(0, ui.KeyHome)
@@ -366,8 +364,8 @@ func TestProjectPickerDirectoryGesturesAndCaret(t *testing.T) {
 	if !ok {
 		t.Fatal("folder row missing")
 	}
-	x, y := row.Bounds.X+row.Bounds.W/2, row.Bounds.Y+row.Bounds.H/2
-	tt.ClickAt(x, y)
+	rowCenter := row.Bounds.Center()
+	tt.ClickAt(rowCenter)
 	if got := s.picker.pathInput; got != child {
 		t.Fatalf("click opened %q, want %q", got, child)
 	}
@@ -383,8 +381,8 @@ func TestProjectPickerDirectoryGesturesAndCaret(t *testing.T) {
 	}
 	tt.Key(0, ui.KeyBackspace)
 	tt.Advance(time.Second)
-	tt.ClickAt(x, y)
-	tt.ClickAt(x, y)
+	tt.ClickAt(rowCenter)
+	tt.ClickCount(rowCenter, 2)
 	if got := s.picker.pathInput; got != child+"nested/" {
 		t.Fatalf("double-click navigated more than once: %q", got)
 	}
@@ -427,22 +425,23 @@ func TestProjectPickerHoverDragAndHeldEnter(t *testing.T) {
 				t.Fatal("local folder source missing")
 			}
 			x, y := row.Bounds.X+32, row.Bounds.Y+row.Bounds.H/2
-			tt.Move(x, y)
-			tt.Scroll(x, y, 0, 30)
+			tt.MoveTo(ui.Point{X: x, Y: y})
+			tt.Scroll(ui.Point{X: x, Y: y}, 0, 30)
 			if highlight.ActiveKey != "src-new" || s.picker.mode != pickerModeSources {
 				t.Fatalf("pointer movement changed keyboard target to %q", highlight.ActiveKey)
 			}
-			tt.Press(x, y)
-			tt.Release(x+28, y)
+			tt.Press(ui.Point{X: x, Y: y}, 0)
+			tt.Release(ui.Point{X: x + 28, Y: y})
 			if s.picker.mode != pickerModeSources {
 				t.Fatal("dragging across a source activated it")
 			}
 			tt.Key(0, ui.KeyDown)
 			settleTesterFrames(tt, 450*time.Millisecond)
 			saveShotIfRequested(t, "project-sources-"+appearance, tt.Image())
-			tt.KeyDown(ui.KeyEnter)
-			tt.KeyRepeat(0, ui.KeyEnter)
-			tt.KeyUp(ui.KeyEnter)
+			// The Tester can hold a key through frames but cannot inject a native repeat event.
+			tt.KeyPress(0, ui.KeyEnter)
+			tt.Advance(time.Second)
+			tt.KeyRelease(0, ui.KeyEnter)
 			if s.picker.mode != pickerModeLocal || s.picker.submitting || s.picker.pathInput != root {
 				t.Fatalf("holding Enter repeated the action on the new page: mode=%d submitting=%v", s.picker.mode, s.picker.submitting)
 			}
@@ -471,14 +470,12 @@ func TestProjectPickerNativeDestinationFocus(t *testing.T) {
 		s.writes = make(chan func(context.Context), 1)
 		s.openProjectPicker()
 		s.enterPickerMode(mode)
-		tt := ui.NewTester(func(c *ui.Context) {
-			s.projectPickerModal(c, resolvePalette(s.prefs.Theme, false, c.Preferences()))
-		}, 820, 620)
+		tt, viewContext := newUITesterWithContext(s.projectPickerModal, 820, 620)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
 		tt.Type("repo")
 		path := filepath.FromSlash("D:/资料/工作 📁")
-		s.acceptNativePickerDirectory(path, true)
+		viewContext.Post(func() { s.acceptNativePickerDirectory(path, true) })
 		tt.Frame()
 		tt.Type("/child")
 		if s.picker.nameOrURL != "repo" || s.picker.destParent != toSlashPath(path)+"/child" {
@@ -530,9 +527,7 @@ func TestProjectPickerKeyboardKeepsSelectedFolderVisible(t *testing.T) {
 	s.putDirCache(cacheKeyForDir(root), listing)
 	s.picker.pathInput = formatBrowsedDirPath(root)
 	s.enterPickerMode(pickerModeLocal)
-	tt := ui.NewTester(func(c *ui.Context) {
-		s.projectPickerModal(c, resolvePalette(s.prefs.Theme, false, c.Preferences()))
-	}, 820, 620)
+	tt := ui.NewTester(s.projectPickerModal, 820, 620)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	for range len(s.picker.visibleDirs) + 2 {

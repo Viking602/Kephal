@@ -72,11 +72,12 @@ type remoteImageEntry struct {
 }
 
 var (
-	remoteImageMu    sync.RWMutex
-	remoteImageSeq   uint64
-	remoteImageCache = map[string]*remoteImageEntry{}
-	remoteImageSem   = make(chan struct{}, 6)
-	remoteHTTPClient = newSafeRemoteImageHTTPClient()
+	remoteImageMu        sync.RWMutex
+	remoteImageSeq       uint64
+	remoteImageCache     = map[string]*remoteImageEntry{}
+	remoteImageSem       = make(chan struct{}, 6)
+	remoteHTTPClient     = newSafeRemoteImageHTTPClient()
+	remoteMarkdownImgRev = ui.NewSignal[uint64](0)
 )
 
 const (
@@ -299,7 +300,13 @@ func (s *desktop) loadRemoteMarkdownImage(rawURL string) (ui.ImageSource, int64,
 		}
 		remoteImageMu.Unlock()
 		if err == nil && src != nil {
-			s.post(func() {})
+			s.post(func() {
+				remoteMarkdownImgRev.Set(remoteMarkdownImgRev.Peek() + 1)
+			})
+		} else {
+			s.post(func() {
+				remoteMarkdownImgRev.Set(remoteMarkdownImgRev.Peek() + 1)
+			})
 		}
 	}()
 	return nil, 0, remoteImgLoading

@@ -6,6 +6,7 @@ import (
 
 	"kephal/internal/domain"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -69,13 +70,13 @@ func TestA11yModalReduceMotionPureFadeOSAndAppPref(t *testing.T) {
 			s.prefs.ReduceMotion = tc.appRM
 			snaps := observeModalA11y(t)
 
-			tt := ui.NewTester(s.view, 1200, 760)
+			tt, c := newTesterWithContext(s.view, 1200, 760)
 			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 			tt.SetPreferences(ui.Preferences{ReduceMotion: tc.osRM, TextScale: 1})
 			tt.Frame()
 
 			// 1. Settings modal under ReduceMotion: 150ms pure opacity fade, ZERO Y/Position displacement.
-			s.openSettings(0, "")
+			c.Post(func() { s.openSettings(0, "") })
 			tt.Frame()
 			for _, key := range []string{"settings-dim", "settings-workspace"} {
 				snap, ok := (*snaps)[key]
@@ -86,13 +87,11 @@ func TestA11yModalReduceMotionPureFadeOSAndAppPref(t *testing.T) {
 					t.Fatalf("%s under ReduceMotion must be 150ms pure fade (no displacement), got %+v", key, snap)
 				}
 			}
-			s.settings = false
+			c.Post(func() { s.setSettingsOpen(false) })
 			tt.Frame()
 
 			// 2. Confirm modal under ReduceMotion: 150ms pure opacity fade, ZERO displacement.
-			s.needsConfirm = true
-			s.confirmTitle = "Delete item"
-			s.confirmLabel = "Confirm removal"
+			c.Post(func() { s.askWith("Delete item", "Confirm removal", "", func() {}) })
 			tt.Frame()
 			for _, key := range []string{"confirm-modal-scrim", "confirm-modal-card"} {
 				snap, ok := (*snaps)[key]
@@ -103,12 +102,15 @@ func TestA11yModalReduceMotionPureFadeOSAndAppPref(t *testing.T) {
 					t.Fatalf("%s under ReduceMotion must be 150ms pure fade (no displacement), got %+v", key, snap)
 				}
 			}
-			s.needsConfirm = false
+			c.Post(func() { s.setNeedsConfirm(false) })
 			tt.Frame()
 
 			// 3. Liquid modal dialogs (handoffDialog & reviewDialog) under ReduceMotion: 150ms pure opacity fade.
-			s.handoff.open = true
-			s.handoff.source = s.selected
+			c.Post(func() {
+				s.handoff.source = s.selected
+				s.bumpHandoff()
+				s.setHandoffOpen(true)
+			})
 			tt.Frame()
 			for _, key := range []string{"handoff-modal-backdrop", "handoff-modal-panel"} {
 				snap, ok := (*snaps)[key]
@@ -119,14 +121,16 @@ func TestA11yModalReduceMotionPureFadeOSAndAppPref(t *testing.T) {
 					t.Fatalf("%s under ReduceMotion must be 150ms pure fade (no displacement), got %+v", key, snap)
 				}
 			}
-			s.handoff.open = false
+			c.Post(func() { s.setHandoffOpen(false) })
 			tt.Frame()
 
-			s.reviewOpen = true
-			s.review = domain.Review{
-				SnapshotID: "snap-1234567890ab",
-				Verdict:    domain.Verdict{Decision: "accepted"},
-			}
+			c.Post(func() {
+				s.review = domain.Review{
+					SnapshotID: "snap-1234567890ab",
+					Verdict:    domain.Verdict{Decision: "accepted"},
+				}
+				s.setReviewOpen(true)
+			})
 			tt.Frame()
 			for _, key := range []string{"review-modal-backdrop", "review-modal-panel"} {
 				snap, ok := (*snaps)[key]
@@ -137,10 +141,10 @@ func TestA11yModalReduceMotionPureFadeOSAndAppPref(t *testing.T) {
 					t.Fatalf("%s under ReduceMotion must be 150ms pure fade (no displacement), got %+v", key, snap)
 				}
 			}
-			s.reviewOpen = false
+			c.Post(func() { s.setReviewOpen(false) })
 			tt.Frame()
 			settleTesterFrames(tt, 350*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("expected settled 0 FPS after dismissing ReduceMotion modals")
 			}
 		})
@@ -150,11 +154,11 @@ func TestA11yModalReduceMotionPureFadeOSAndAppPref(t *testing.T) {
 	t.Run("normal-motion-retains-displacement", func(t *testing.T) {
 		s := newA11yAuditDesktop(false)
 		snaps := observeModalA11y(t)
-		tt := ui.NewTester(s.view, 1200, 760)
+		tt, c := newTesterWithContext(s.view, 1200, 760)
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Frame()
-		s.openSettings(0, "")
+		c.Post(func() { s.openSettings(0, "") })
 		tt.Frame()
 		snap := (*snaps)["settings-workspace"]
 		if snap.ReduceMotion || !snap.HasDisplacement || snap.Duration <= 0 {
@@ -229,15 +233,13 @@ func TestA11yModalFocusInAndFocusRestoreRoundTrip(t *testing.T) {
 
 	t.Run("confirm-and-liquid-dialogs-safe-initial-focus", func(t *testing.T) {
 		s := newA11yAuditDesktop(false)
-		tt := ui.NewTester(s.view, 1200, 760)
+		tt, c := newTesterWithContext(s.view, 1200, 760)
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Frame()
 
 		// Confirm modal focuses safe Cancel button by default, Esc dismisses cleanly.
-		s.needsConfirm = true
-		s.confirmTitle = "Delete project"
-		s.confirmLabel = "Remove workspace reference?"
+		c.Post(func() { s.askWith("Delete project", "Remove workspace reference?", "", func() {}) })
 		tt.Frame()
 		if !tt.Focused("Cancel") {
 			t.Fatalf("expected confirm modal initial focus on safe 'Cancel' button")
@@ -249,11 +251,13 @@ func TestA11yModalFocusInAndFocusRestoreRoundTrip(t *testing.T) {
 		}
 
 		// Liquid modal dialog (reviewDialog) moves initial focus to Close button, Esc dismisses.
-		s.reviewOpen = true
-		s.review = domain.Review{
-			SnapshotID: "snap-abcdef012345",
-			Verdict:    domain.Verdict{Decision: "accepted"},
-		}
+		c.Post(func() {
+			s.review = domain.Review{
+				SnapshotID: "snap-abcdef012345",
+				Verdict:    domain.Verdict{Decision: "accepted"},
+			}
+			s.setReviewOpen(true)
+		})
 		tt.Frame()
 		if !tt.Focused("Close") {
 			t.Fatalf("expected reviewDialog initial focus on 'Close' control")
@@ -269,23 +273,20 @@ func TestA11yModalFocusInAndFocusRestoreRoundTrip(t *testing.T) {
 func TestA11yAppPrefReduceMotionHonoredAcrossWidgets(t *testing.T) {
 	s := newA11yAuditDesktop(true)
 	s.prefs.ReduceMotion = true // app preference ON while OS preference stays OFF!
-	checked := false
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("nebula-glass", true, c.Preferences())
-		p.ReduceMotion = s.reduceMotion(c)
-		ui.Column(c.Key("a11y-widget-root")).Fill().Padding(16).Gap(12).Background(p.Canvas).Children(func() {
-			nebulaToggleSwitch(c, p, "audit-toggle", "Audit toggle", checked, false, func(v bool) {
-				checked = v
-			})
-			lobeBtn(c, p, "audit-btn", "Audit Action", btnOpts{})
-			orbitalStatusNode(c, "audit-orb", 16, true, false, p)
-			settingsGlassButton(c, p, "audit-glass", "Refresh", nil, false, false, false, func() {})
+	checked := ui.NewSignal(false)
+	tt := ui.NewTester(func() {
+		ui.Column().Key("a11y-widget-root").Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(16), style.Gap(12),
+			style.Background(s.palColor(func(p palette) style.Color { return p.Canvas }))).Children(func() {
+			nebulaToggleSwitch(s.pal, "audit-toggle", "Audit toggle", checked, false, checked.Set)
+			lobeBtn(s.pal, "audit-btn", "Audit Action", btnOpts{})
+			orbitalStatusNode("audit-orb", 16, true, false, s.palPeek())
+			settingsGlassButton(s.palPeek(), "audit-glass", "Refresh", nil, false, false, false, func() {})
 		})
 	}, 480, 320)
 	// OS ReduceMotion explicitly FALSE: verifies p.ReduceMotion / s.prefs.ReduceMotion alone suppresses motion.
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatalf("expected 0 FPS on active orbitalStatusNode & widgets when app ReduceMotion=true (OS=false)")
 	}
 
@@ -294,11 +295,11 @@ func TestA11yAppPrefReduceMotionHonoredAcrossWidgets(t *testing.T) {
 		t.Fatalf("click Audit toggle: %v", err)
 	}
 	tt.Frame()
-	if !checked {
+	if !checked.Peek() {
 		t.Fatalf("expected Audit toggle checked=true")
 	}
 	settleTesterFrames(tt, 250*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatalf("expected nebulaToggleSwitch settled at 0 FPS under app ReduceMotion=true")
 	}
 }

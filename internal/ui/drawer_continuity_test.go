@@ -97,9 +97,8 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 
 			viewFn := s.view
 			if tc.classic {
-				viewFn = func(c *ui.Context) {
-					p := resolvePalette(tc.theme, tc.dark, c.Preferences())
-					s.mainArea(c, p, th, true, true, false)
+				viewFn = func() {
+					s.mainArea(true)
 				}
 			}
 			tt := ui.NewTester(viewFn, 1200, 760)
@@ -110,8 +109,8 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 
 			tt.Frame()
 			settleTesterFrames(tt, 400*time.Millisecond)
-			if latest.Mounted || tt.FramePending() {
-				t.Fatalf("expected closed bottom drawer settled at 0 FPS, got %+v pending=%v", *latest, tt.FramePending())
+			if latest.Mounted || tt.FrameRequested() {
+				t.Fatalf("expected closed bottom drawer settled at 0 FPS, got %+v pending=%v", *latest, tt.FrameRequested())
 			}
 
 			// 1. Click header toggle -> GPU-composited opaque slide up (zero height reflow).
@@ -146,8 +145,8 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 			if !sawSlideFrame {
 				t.Fatalf("expected active in-flight slide frames while opening bottom drawer")
 			}
-			if !latest.SettledOpen || latest.InFlight || latest.TranslateY != 0 || latest.Opacity != 1 || tt.FramePending() {
-				t.Fatalf("expected bottom drawer handed off to settled split at 0 FPS, got %+v pending=%v", *latest, tt.FramePending())
+			if !latest.SettledOpen || latest.InFlight || latest.TranslateY != 0 || latest.Opacity != 1 || tt.FrameRequested() {
+				t.Fatalf("expected bottom drawer handed off to settled split at 0 FPS, got %+v pending=%v", *latest, tt.FrameRequested())
 			}
 
 			// 2. Switch All branches <-> Current branch scope: shared elastic pill runs & settles at 0 FPS.
@@ -175,8 +174,8 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 			}
 			tt.Frame()
 			settleTesterFrames(tt, 400*time.Millisecond)
-			if s.panel(th.ID).gitLog.branchFilter != "" || tt.FramePending() {
-				t.Fatalf("expected All branches scope settled at 0 FPS (filter=%q pending=%v)", s.panel(th.ID).gitLog.branchFilter, tt.FramePending())
+			if s.panel(th.ID).gitLog.branchFilter != "" || tt.FrameRequested() {
+				t.Fatalf("expected All branches scope settled at 0 FPS (filter=%q pending=%v)", s.panel(th.ID).gitLog.branchFilter, tt.FrameRequested())
 			}
 
 			// 3. Mid-flight interruption: start closing, reverse back open at 32ms from live progress.
@@ -184,7 +183,7 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 				t.Fatalf("click close git log drawer: %v", err)
 			}
 			tt.Frame()
-			tt.Advance(32 * time.Millisecond)
+			tt.Frame()
 			if !latest.InFlight || latest.Open || latest.Progress <= 0.1 || latest.Progress >= 0.95 {
 				t.Fatalf("expected mid-flight closing progress in (0.1, 0.95), got %+v", *latest)
 			}
@@ -192,13 +191,12 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 			if err := tt.Click("Toggle Git log"); err != nil {
 				t.Fatalf("click mid-flight reopen git log drawer: %v", err)
 			}
-			tt.Frame()
 			if !latest.Open || !latest.InFlight || latest.Progress <= 0.05 || latest.Duration >= drawerOpenDur {
 				t.Fatalf("expected seamless mid-flight reversal from %.2f without reset to 0 (dur < %v), got %+v",
 					midProg, drawerOpenDur, *latest)
 			}
 			settleTesterFrames(tt, 400*time.Millisecond)
-			if !latest.SettledOpen || tt.FramePending() {
+			if !latest.SettledOpen || tt.FrameRequested() {
 				t.Fatalf("expected reopened drawer settled cleanly at 0 FPS, got %+v", *latest)
 			}
 
@@ -206,13 +204,14 @@ func TestDrawerContinuityBottomTerminalNebulaAndClassic(t *testing.T) {
 			if err := tt.Click("Toggle Git log"); err != nil {
 				t.Fatalf("click close before resize: %v", err)
 			}
-			tt.Frame()
-			tt.Advance(48 * time.Millisecond)
+			for range 3 {
+				tt.Frame()
+			}
 			if !latest.InFlight {
 				t.Fatalf("expected drawer closing in flight before resize")
 			}
 			*history = nil
-			tt.SetSize(1060, 700)
+			tt.Resize(1060, 700)
 			tt.Frame()
 			var sawExempt bool
 			for _, f := range *history {
@@ -239,7 +238,7 @@ func TestDrawerContinuityNarrowOverlayWorkspaceAndSidebar(t *testing.T) {
 
 	tt.Frame()
 	settleTesterFrames(tt, 400*time.Millisecond)
-	if sbLatest.Mounted || wsLatest.Mounted || tt.FramePending() {
+	if sbLatest.Mounted || wsLatest.Mounted || tt.FrameRequested() {
 		t.Fatalf("expected narrow overlays closed at 0 FPS")
 	}
 
@@ -260,8 +259,8 @@ func TestDrawerContinuityNarrowOverlayWorkspaceAndSidebar(t *testing.T) {
 			t.Fatalf("sidebar overlay frame %d must be opaque horizontal slide, got %+v", idx, f)
 		}
 	}
-	if !sbLatest.SettledOpen || sbLatest.TranslateX != 0 || tt.FramePending() {
-		t.Fatalf("expected sidebar overlay settled at 0 FPS, got %+v pending=%v", *sbLatest, tt.FramePending())
+	if !sbLatest.SettledOpen || sbLatest.TranslateX != 0 || tt.FrameRequested() {
+		t.Fatalf("expected sidebar overlay settled at 0 FPS, got %+v pending=%v", *sbLatest, tt.FrameRequested())
 	}
 
 	// Dismiss narrow sidebar drawer via Escape -> smooth slide-out & unmount.
@@ -271,7 +270,7 @@ func TestDrawerContinuityNarrowOverlayWorkspaceAndSidebar(t *testing.T) {
 		t.Fatalf("expected sidebar overlay sliding out on Escape, got open=%v snap=%+v", s.narrowSidebarDrawerOpen, *sbLatest)
 	}
 	settleTesterFrames(tt, 400*time.Millisecond)
-	if sbLatest.Mounted || tt.FramePending() {
+	if sbLatest.Mounted || tt.FrameRequested() {
 		t.Fatalf("expected sidebar overlay unmounted at 0 FPS, got %+v", *sbLatest)
 	}
 
@@ -292,13 +291,13 @@ func TestDrawerContinuityNarrowOverlayWorkspaceAndSidebar(t *testing.T) {
 			t.Fatalf("workspace overlay frame %d must be opaque horizontal slide, got %+v", idx, f)
 		}
 	}
-	if !wsLatest.SettledOpen || wsLatest.TranslateX != 0 || tt.FramePending() {
-		t.Fatalf("expected workspace overlay settled at 0 FPS, got %+v pending=%v", *wsLatest, tt.FramePending())
+	if !wsLatest.SettledOpen || wsLatest.TranslateX != 0 || tt.FrameRequested() {
+		t.Fatalf("expected workspace overlay settled at 0 FPS, got %+v pending=%v", *wsLatest, tt.FrameRequested())
 	}
 
 	// 3. Responsive breakpoint static exemption: widening 760px -> 1280px switches overlay -> docked with ZERO overlay slide.
 	*wsHist = nil
-	tt.SetSize(1280, 760)
+	tt.Resize(1280, 760)
 	tt.Frame()
 	var sawBreakpointExempt bool
 	for _, f := range *wsHist {
@@ -401,9 +400,9 @@ func TestDrawerContinuityReduceMotionOSAndAppPref(t *testing.T) {
 					}
 				}
 			}
-			if !sawChkFade || !chkLatest.SettledOpen || chkLatest.Opacity != 1 || tt.FramePending() {
+			if !sawChkFade || !chkLatest.SettledOpen || chkLatest.Opacity != 1 || tt.FrameRequested() {
 				t.Fatalf("expected 150ms fade and 0 FPS settle for bottom drawer, sawFade=%v latest=%+v pending=%v",
-					sawChkFade, *chkLatest, tt.FramePending())
+					sawChkFade, *chkLatest, tt.FrameRequested())
 			}
 
 			// 2. Narrow sidebar overlay drawer under ReduceMotion: 150ms pure opacity fade, ZERO displacement.
@@ -426,9 +425,9 @@ func TestDrawerContinuityReduceMotionOSAndAppPref(t *testing.T) {
 					}
 				}
 			}
-			if !sawSBFade || !sbLatest.SettledOpen || sbLatest.Opacity != 1 || tt.FramePending() {
+			if !sawSBFade || !sbLatest.SettledOpen || sbLatest.Opacity != 1 || tt.FrameRequested() {
 				t.Fatalf("expected 150ms fade and 0 FPS settle for sidebar overlay, sawFade=%v latest=%+v pending=%v",
-					sawSBFade, *sbLatest, tt.FramePending())
+					sawSBFade, *sbLatest, tt.FrameRequested())
 			}
 		})
 	}
@@ -445,7 +444,7 @@ func TestBottomDrawerLockstepComposerLiftContinuity(t *testing.T) {
 	seedDemoGitLog(s.panel(th.ID), th)
 	latest, _ := observeDrawerReveal(t, "atelier-checks-drawer")
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, c := newTesterWithContext(s.view, 1280, 820)
 	tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
@@ -491,13 +490,12 @@ func TestBottomDrawerLockstepComposerLiftContinuity(t *testing.T) {
 	if err := tt.Click("Toggle Git log"); err != nil {
 		t.Fatalf("click Toggle Git log: %v", err)
 	}
-	tt.Frame()
 	assertNoJumpPillStrobe("open-frame0")
 	var midYs []float32
 	var lastInFlightImg *image.RGBA
 	var firstToolbarW float32
 	for i := 1; i <= 14; i++ {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 		assertNoJumpPillStrobe(fmt.Sprintf("open-step-%d", i))
 		if latest.InFlight {
 			midYs = append(midYs, composerY())
@@ -535,8 +533,8 @@ func TestBottomDrawerLockstepComposerLiftContinuity(t *testing.T) {
 	openY := composerY()
 	settledImg := tt.Image()
 	saveFrame("open-settled.png", settledImg)
-	if !latest.SettledOpen || tt.FramePending() {
-		t.Fatalf("expected bottom drawer settled open at 0 FPS, latest=%+v pending=%v", *latest, tt.FramePending())
+	if !latest.SettledOpen || tt.FrameRequested() {
+		t.Fatalf("expected bottom drawer settled open at 0 FPS, latest=%+v pending=%v", *latest, tt.FrameRequested())
 	}
 	if !(openY < closedY-150) {
 		t.Fatalf("expected Composer significantly lifted when open: closedY=%.1f openY=%.1f", closedY, openY)
@@ -561,9 +559,9 @@ func TestBottomDrawerLockstepComposerLiftContinuity(t *testing.T) {
 	prevSplit := s.prefs.TerminalSplit
 	sx := splitter.Bounds.X + splitter.Bounds.W/2
 	sy := splitter.Bounds.Y + splitter.Bounds.H/2
-	tt.Press(sx, sy)
-	tt.Move(sx, sy-64)
-	tt.Release(sx, sy-64)
+	tt.Press(ui.Point{X: sx, Y: sy}, 0)
+	tt.MoveTo(ui.Point{X: sx, Y: sy - 64})
+	tt.Release(ui.Point{X: sx, Y: sy - 64})
 	tt.Frame()
 	if !(s.prefs.TerminalSplit < prevSplit-4) {
 		t.Fatalf("expected dragging Resize Git log upward to decrease TerminalSplit: before=%.1f after=%.1f", prevSplit, s.prefs.TerminalSplit)
@@ -573,7 +571,7 @@ func TestBottomDrawerLockstepComposerLiftContinuity(t *testing.T) {
 		t.Fatalf("expected Composer to lift further after dragging splitter up: openY=%.1f resizedY=%.1f", openY, resizedY)
 	}
 	// Restore original split before verifying close flight from openY.
-	s.prefs.TerminalSplit = 62
+	c.Post(func() { s.setTerminalSplit(62) })
 	tt.Frame()
 	settleTesterFrames(tt, 100*time.Millisecond)
 	openY = composerY()
@@ -582,14 +580,13 @@ func TestBottomDrawerLockstepComposerLiftContinuity(t *testing.T) {
 	if err := tt.Click("Toggle Git log"); err != nil {
 		t.Fatalf("click close Toggle Git log: %v", err)
 	}
-	tt.Frame()
 	closeStartY := composerY()
 	if drop := absF32(closeStartY - openY); drop > 4 {
 		t.Fatalf("Composer teleported downward on close frame 0: openY=%.1f closeStartY=%.1f", openY, closeStartY)
 	}
 	var closeYs []float32
 	for i := 1; i <= 12; i++ {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 		assertNoJumpPillStrobe(fmt.Sprintf("close-step-%d", i))
 		if latest.InFlight {
 			closeYs = append(closeYs, composerY())
@@ -603,7 +600,7 @@ func TestBottomDrawerLockstepComposerLiftContinuity(t *testing.T) {
 	}
 	settleTesterFrames(tt, 400*time.Millisecond)
 	finalY := composerY()
-	if absF32(finalY-closedY) > 1.5 || tt.FramePending() {
-		t.Fatalf("expected Composer returned cleanly to closedY=%.1f at 0 FPS, got %.1f pending=%v", closedY, finalY, tt.FramePending())
+	if absF32(finalY-closedY) > 1.5 || tt.FrameRequested() {
+		t.Fatalf("expected Composer returned cleanly to closedY=%.1f at 0 FPS, got %.1f pending=%v", closedY, finalY, tt.FrameRequested())
 	}
 }

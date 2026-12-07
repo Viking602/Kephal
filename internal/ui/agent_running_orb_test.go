@@ -7,6 +7,7 @@ import (
 
 	"kephal/internal/domain"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -76,9 +77,9 @@ func TestDimWaitActivityAndApproval(t *testing.T) {
 		{Seq: 1, ID: "prompt", RunID: run.ID, Kind: "input", Text: "等待后台测试结果"},
 		wait,
 	}
-	v.expanded[workSegmentKey(run.ID, 0)] = true
+	v.setExpanded(workSegmentKey(run.ID, 0), true)
 
-	tt := ui.NewTester(s.view, 1200, 760)
+	tt, c := newTesterWithContext(s.view, 1200, 760, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	if !tt.HasText("等待中") || !tt.HasText("正在等待后台任务或新消息") || tt.HasText("等待审批") {
@@ -94,17 +95,33 @@ func TestDimWaitActivityAndApproval(t *testing.T) {
 		}
 	}
 	checkActivity(phaseToolWait, nowKindExec)
-	s.snapshot.Approvals = []domain.Approval{{ID: "permission", ThreadID: th.ID, RunID: run.ID, Method: "dim/approval/exec"}}
-	checkActivity(phaseApproval, nowKindWait)
+	c.Post(func() {
+		prev := s.snapshot
+		s.snapshot.Approvals = []domain.Approval{{ID: "permission", ThreadID: th.ID, RunID: run.ID, Method: "dim/approval/exec"}}
+		s.syncSnapshotSignals(prev, s.snapshot)
+	})
 	tt.Frame()
+	checkActivity(phaseApproval, nowKindWait)
 	if !tt.HasText("等待审批") {
 		t.Fatal("pending Dim permission request should override the wait badge")
 	}
-	s.snapshot.Approvals[0].Decision = "approved"
+	c.Post(func() {
+		prev := s.snapshot
+		approved := s.snapshot.Approvals[0]
+		approved.Decision = "approved"
+		s.snapshot.Approvals = []domain.Approval{approved}
+		s.syncSnapshotSignals(prev, s.snapshot)
+	})
+	tt.Frame()
 	checkActivity(phaseToolWait, nowKindExec)
 
-	v.history[1].Status = "completed"
-	v.history[1].Text += "\nwait ended: timeout"
+	c.Post(func() {
+		v.history[1].Status = "completed"
+		v.history[1].Text += "\nwait ended: timeout"
+		v.historyRevision++
+		v.syncTimelineSignals(run.ID)
+	})
+	tt.Frame()
 	checkActivity(phaseThinking, nowKindThink)
 	if pt := s.classifyToolEntry(v.history[1]); pt.IsRunning || pt.IsRealError || pt.Label != "等待结束" {
 		t.Fatalf("timed out wait should be a finished tool step: %+v", pt)
@@ -117,9 +134,9 @@ func TestDimWaitActivityAndApproval(t *testing.T) {
 func TestAgentRunningOrbReduceMotionAndSettleZeroFPS(t *testing.T) {
 	// 1. ReduceMotion on an active thinking orb must render at 0 FPS (no continuous frames).
 	t.Run("reduce-motion-0fps", func(t *testing.T) {
-		tt := ui.NewTester(func(c *ui.Context) {
-			ui.Box(c).Fill().Center().Children(func() {
-				agentOrb(c, "rm-orb", "claude", phaseThinking, 44, true, agentOrbOpts{
+		tt := ui.NewTester(func() {
+			ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+				agentOrb("rm-orb", "claude", phaseThinking, 44, true, agentOrbOpts{
 					Dark:         true,
 					ReduceMotion: true,
 					Satellites: []satOrbSpec{
@@ -134,7 +151,7 @@ func TestAgentRunningOrbReduceMotionAndSettleZeroFPS(t *testing.T) {
 		}, 120, 120)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Advance(200 * time.Millisecond)
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("agentOrb with ReduceMotion=true must settle to 0 FPS")
 		}
 	})
@@ -145,25 +162,27 @@ func TestAgentRunningOrbReduceMotionAndSettleZeroFPS(t *testing.T) {
 		ph := ph
 		phName := fmt.Sprintf("phase-%d", ph)
 		t.Run("settle-0fps-"+phName, func(t *testing.T) {
-			cur := phaseThinking
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Box(c).Fill().Center().Children(func() {
-					agentOrb(c, "settle-"+phName, "codex", cur, 34, true, agentOrbOpts{
-						Dark: true,
-					}, ui.Element{}, 0, 0)
+			cur := ui.NewSignal(phaseThinking)
+			tt := ui.NewTester(func() {
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+					ui.DynamicOn(cur.Get, func(phase orbPhase) {
+						agentOrb("settle-"+phName, "codex", phase, 34, true, agentOrbOpts{
+							Dark: true,
+						}, ui.Element{}, 0, 0)
+					})
 				})
 			}, 100, 100)
 			tt.Advance(300 * time.Millisecond)
-			cur = ph
+			cur.Set(ph)
 			tt.Frame()
 			tt.Advance(100 * time.Millisecond)
-			if !tt.FramePending() {
+			if !tt.FrameRequested() {
 				t.Fatalf("phase %d should still be contracting 100ms after the run stopped", ph)
 			}
 			settled := false
 			for i := 0; i < 12; i++ {
 				tt.Advance(40 * time.Millisecond)
-				if !tt.FramePending() {
+				if !tt.FrameRequested() {
 					settled = true
 					break
 				}
@@ -173,13 +192,13 @@ func TestAgentRunningOrbReduceMotionAndSettleZeroFPS(t *testing.T) {
 			}
 		})
 		t.Run("settled-mount-static-"+phName, func(t *testing.T) {
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Box(c).Fill().Center().Children(func() {
-					agentOrb(c, "mount-"+phName, "claude", ph, 34, true, agentOrbOpts{Dark: false}, ui.Element{}, 0, 0)
+			tt := ui.NewTester(func() {
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+					agentOrb("mount-"+phName, "claude", ph, 34, true, agentOrbOpts{Dark: false}, ui.Element{}, 0, 0)
 				})
 			}, 100, 100)
 			tt.Advance(40 * time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("freshly mounted settled orb (phase %d) must render at 0 FPS", ph)
 			}
 		})
@@ -225,7 +244,7 @@ func TestSubagentPanelOverflowFilteringAndCompactDrawer(t *testing.T) {
 	}
 	s.sessions[thID] = &sessionView{history: entries, expanded: map[string]bool{}}
 
-	tt := ui.NewTester(s.view, 1420, 880)
+	tt, c := newTesterWithContext(s.view, 1420, 880, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -239,27 +258,28 @@ func TestSubagentPanelOverflowFilteringAndCompactDrawer(t *testing.T) {
 	}
 
 	// 1. Expand live work bar -> timeline overflow: 8 subagents show "展开其余 4 个子智能体" button.
-	s.sessions[thID].expanded[workSegmentKey("run-ov", 0)] = true
+	v := s.session(thID)
+	c.Post(func() { v.setExpanded(workSegmentKey("run-ov", 0), true) })
 	tt.Frame()
 	if err := tt.Click("展开其余 4 个子智能体"); err != nil {
 		t.Fatalf("expected 6+ timeline overflow button after expanding work-hdr, got err: %v", err)
 	}
 	tt.Frame()
-	if !s.sessions[thID].expanded["sub-more-sub-1"] {
+	if !v.isExpanded("sub-more-sub-1") {
 		t.Fatal("clicking overflow toggle should expand all 8 subagents")
 	}
 	// Scroll timeline to bottom so "收起子智能体" clears the floating bottom composer, then collapse.
-	s.sessions[thID].list.ScrollTo(999, ui.End)
+	c.Post(v.scrollTimelineToEnd)
 	tt.Frame()
 	if err := tt.Click("收起子智能体"); err != nil {
 		t.Fatalf("expected collapse button after expanding overflow, got err: %v", err)
 	}
-	if s.sessions[thID].expanded["sub-more-sub-1"] {
+	if v.isExpanded("sub-more-sub-1") {
 		t.Fatal("clicking collapse button should collapse back to 4 visible subagents")
 	}
 
 	// 2. Open dedicated Subagent Side Panel via header/capsule toggle.
-	s.subagentPanelOpen = true
+	c.Post(func() { s.setSubagentPanelOpen(true) })
 	tt.Frame()
 
 	// 3. Filter chips appear when >= 6 subagents; clicking Claude filters to Claude subagents.
@@ -278,23 +298,29 @@ func TestSubagentPanelOverflowFilteringAndCompactDrawer(t *testing.T) {
 	}
 
 	// 5. Compact <640px renders bottom drawer cleanly without panic.
-	s.subagentPanelOpen = true
-	s.narrowPage = 1
-	tc := ui.NewTester(s.view, 580, 840)
-	tc.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	tc.Frame()
+	c.Post(func() {
+		s.setSubagentPanelOpen(true)
+		s.setNarrowPage(1)
+	})
+	tt.Resize(580, 840)
+	tt.Frame()
 }
 
 func TestMessageArrivalMotionOnlyForLiveReplies(t *testing.T) {
 	s := &desktop{}
 	var histK, liveK float32
 	var histLive, liveSeen bool
-	streaming := true
-	tt := ui.NewTester(func(c *ui.Context) {
-		histK, histLive = s.messageAppear(c, "hist-1", false, false)
-		liveK, liveSeen = s.messageAppear(c, "live-1", streaming, false)
+	var c *ui.Context
+	tt := ui.NewTester(func() {
+		c = ui.Current()
+		histK, histLive = s.messageAppear("hist-1", false, false)
+		liveK, liveSeen = s.messageAppear("live-1", true, false)
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), s.messageArrivalOpacity("live-1", true))
 	}, 40, 40)
-	tt.Frame()
+	sampleLive := func(streaming bool) {
+		c.Post(func() { liveK, liveSeen = s.messageAppear("live-1", streaming, false) })
+		tt.Frame()
+	}
 	if histK != 1 || histLive {
 		t.Fatalf("history message must render static at once, got k=%.2f live=%v", histK, histLive)
 	}
@@ -302,24 +328,25 @@ func TestMessageArrivalMotionOnlyForLiveReplies(t *testing.T) {
 		t.Fatalf("new streaming message should start its arrival, got k=%.2f", liveK)
 	}
 	tt.Advance(120 * time.Millisecond)
+	sampleLive(true)
 	if !(liveK > 0.3 && liveK < 1) {
 		t.Fatalf("arrival should be mid-way at 120ms, got %.2f", liveK)
 	}
 	tt.Advance(200 * time.Millisecond)
+	sampleLive(true)
 	if liveK != 1 {
 		t.Fatalf("arrival should finish within 240ms, got %.2f", liveK)
 	}
-	streaming = false
-	tt.Frame()
+	sampleLive(false)
 	tt.Advance(20 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("arrival motion must return to 0 FPS once finished")
 	}
 	if liveK != 1 {
 		t.Fatal("finished message must not replay its arrival")
 	}
 	var rmK float32
-	rmT := ui.NewTester(func(c *ui.Context) { rmK, _ = s.messageAppear(c, "live-rm", true, true) }, 40, 40)
+	rmT := ui.NewTester(func() { rmK, _ = s.messageAppear("live-rm", true, true) }, 40, 40)
 	rmT.Frame()
 	if rmK != 1 {
 		t.Fatalf("ReduceMotion must show new replies at once, got %.2f", rmK)
@@ -335,7 +362,7 @@ func TestSidebarLiveCardShowsRunDuration(t *testing.T) {
 		ID: "run-sb-live", ThreadID: s.selected, Kind: "agent", State: domain.Running,
 		StartedAt: now.Add(-63 * time.Second),
 	}}
-	tt := ui.NewTester(s.view, 1180, 680)
+	tt := ui.NewTesterWith(s.view, 1180, 680, ui.TesterOptions{Now: now})
 	tt.Frame()
 	if !tt.HasText("1 分 3 秒") {
 		t.Fatal("sidebar live card should show the live run duration (1 分 3 秒), not a relative time")

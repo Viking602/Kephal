@@ -40,7 +40,7 @@ func TestNewSessionStarterCards(t *testing.T) {
 					t.Fatalf("starter %q is not aligned with the previous card: %+v vs %+v", label, card.Bounds, prev)
 				}
 				prev = card.Bounds
-				tt.Move(card.Bounds.X+card.Bounds.W/2, card.Bounds.Y+card.Bounds.H/2)
+				tt.MoveTo(card.Bounds.Center())
 				tt.Advance(160 * time.Millisecond)
 				if hovered, _ := tt.AccessByRole(ui.RoleButton, label); hovered.Bounds != card.Bounds {
 					t.Fatalf("starter %q moved on hover: %+v to %+v", label, card.Bounds, hovered.Bounds)

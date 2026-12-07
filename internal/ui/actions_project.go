@@ -43,13 +43,21 @@ func (s *desktop) upsertProjectLocally(proj domain.Project) {
 	if proj.ID == "" {
 		return
 	}
+	replaced := false
 	for i := range s.snapshot.Projects {
 		if s.snapshot.Projects[i].ID == proj.ID {
 			s.snapshot.Projects[i] = proj
-			return
+			replaced = true
+			break
 		}
 	}
-	s.snapshot.Projects = append(s.snapshot.Projects, proj)
+	if !replaced {
+		s.snapshot.Projects = append(s.snapshot.Projects, proj)
+	}
+	rx := s.rxInit()
+	rx.projects.Set(s.snapshot.Projects)
+	bumpU64(rx.snapshotRev)
+	s.bumpSettings()
 }
 
 func (s *desktop) confirmRemoveProject(proj domain.Project) {
@@ -165,15 +173,27 @@ func (s *desktop) applyProjectRemovedLocally(projectID string) {
 	}
 
 	if s.filterProject == projectID {
-		s.filterProject = ""
+		s.setFilterProject("")
 	}
 	if len(s.filterProjects) > 0 {
 		s.filterProjects = slices.DeleteFunc(slices.Clone(s.filterProjects), func(id string) bool {
 			return id == projectID
 		})
 		if len(s.filterProjects) == 1 {
-			s.filterProject = s.filterProjects[0]
+			s.setFilterProject(s.filterProjects[0])
 		}
+		s.bumpPrefs()
+	}
+	rx := s.rxInit()
+	rx.projects.Set(s.snapshot.Projects)
+	rx.threads.Set(s.snapshot.Threads)
+	rx.runs.Set(s.snapshot.Runs)
+	rx.runsRev.Set(s.runsRevision)
+	rx.approvals.Set(s.snapshot.Approvals)
+	rx.tasks.Set(s.snapshot.Tasks)
+	bumpU64(rx.snapshotRev)
+	if len(removedThreads) > 0 {
+		s.bumpArchived()
 	}
 	if s.settingsProjectID == projectID {
 		s.settingsProjectID = ""
@@ -181,28 +201,30 @@ func (s *desktop) applyProjectRemovedLocally(projectID string) {
 		if all := s.sortedAllProjects(); len(all) > 0 {
 			s.settingsProjectID = all[0].ID
 		}
+		rx.settingsProjectID.Set(s.settingsProjectID)
+		s.bumpSettings()
 	}
 	if s.project == projectID {
 		if vis := s.sortedVisibleProjects(); len(vis) > 0 {
-			s.project = vis[0].ID
+			s.setProject(vis[0].ID)
 		} else if len(s.snapshot.Projects) > 0 {
-			s.project = s.snapshot.Projects[0].ID
+			s.setProject(s.snapshot.Projects[0].ID)
 		} else {
-			s.project = ""
+			s.setProject("")
 		}
 	}
 	if removedThreads[s.selected] {
 		s.closeSessionSidePanels()
-		s.selected = ""
+		s.setSelected("")
 		s.prefs.Thread = ""
 		s.target.Store("")
 		if len(s.snapshot.Threads) > 0 {
 			s.selectThreadWithHistory(s.snapshot.Threads[0], false)
 		} else {
-			s.composingNew = false
+			s.setComposingNew(false)
 		}
 	} else if len(s.snapshot.Projects) == 0 {
-		s.composingNew = false
+		s.setComposingNew(false)
 	}
 	if s.writes != nil {
 		s.wake()
@@ -211,14 +233,20 @@ func (s *desktop) applyProjectRemovedLocally(projectID string) {
 
 // openProjectSettings jumps straight into Settings -> Projects focused on projectID.
 func (s *desktop) openProjectSettings(projectID string) {
-	s.filterMenuOpen = false
-	s.newProjectMenuOpen = false
-	s.newWorkspaceMenuOpen = false
+	rx := s.rxInit()
+	s.setFilterMenuOpen(false)
+	s.setNewProjectMenuOpen(false)
+	s.setNewWorkspaceMenuOpen(false)
 	s.settingsProjectPopOpen = false
+	rx.settingsProjectPopOpen.Set(false)
 	s.settingsProjectIconPopOpen = false
+	rx.settingsProjectIconPopOpen.Set(false)
 	s.settingsProjectModelPopOpen = false
+	rx.settingsProjectModelPopOpen.Set(false)
 	s.settingsProjectEffortPopOpen = false
+	rx.settingsProjectEffortPopOpen.Set(false)
 	s.settingsProjectWorkspaceMenu = false
+	rx.settingsProjectWorkspaceMenu.Set(false)
 	if projectID != "" {
 		s.settingsProjectID = projectID
 	} else if s.settingsProjectID == "" {
@@ -226,6 +254,7 @@ func (s *desktop) openProjectSettings(projectID string) {
 			s.settingsProjectID = all[0].ID
 		}
 	}
+	rx.settingsProjectID.Set(s.settingsProjectID)
 	s.settingsProjectNameID = ""
 	s.openSettings(5, "")
 }
@@ -307,8 +336,9 @@ func (s *desktop) setSingleProjectFilter(projectID string) {
 		s.clearProjectFilter()
 		return
 	}
-	s.filterProject = projectID
 	s.filterProjects = []string{projectID}
+	s.setFilterProject(projectID)
+	s.bumpPrefs()
 }
 
 func (s *desktop) toggleProjectFilterKey(projectID string) {
@@ -323,15 +353,17 @@ func (s *desktop) toggleProjectFilterKey(projectID string) {
 	}
 	s.filterProjects = cur
 	if len(cur) == 1 {
-		s.filterProject = cur[0]
+		s.setFilterProject(cur[0])
 	} else {
-		s.filterProject = ""
+		s.setFilterProject("")
 	}
+	s.bumpPrefs()
 }
 
 func (s *desktop) clearProjectFilter() {
-	s.filterProject = ""
 	s.filterProjects = nil
+	s.setFilterProject("")
+	s.bumpPrefs()
 }
 
 func (s *desktop) updateProject(params app.ProjectUpdateParams) {
@@ -390,15 +422,16 @@ func (s *desktop) applyProjectUpdatedLocally(params app.ProjectUpdateParams) {
 			if pr.Archived {
 				// Archived projects are removed from active sidebar filters.
 				if s.filterProject == pr.ID {
-					s.filterProject = ""
+					s.setFilterProject("")
 				}
 				if len(s.filterProjects) > 0 {
 					s.filterProjects = slices.DeleteFunc(slices.Clone(s.filterProjects), func(id string) bool {
 						return id == pr.ID
 					})
 					if len(s.filterProjects) == 1 {
-						s.filterProject = s.filterProjects[0]
+						s.setFilterProject(s.filterProjects[0])
 					}
+					s.bumpPrefs()
 				}
 			}
 		}
@@ -424,6 +457,10 @@ func (s *desktop) applyProjectUpdatedLocally(params app.ProjectUpdateParams) {
 		if params.WorkspaceMode != nil {
 			pr.WorkspaceMode = domain.NormalizeWorkspaceMode(*params.WorkspaceMode)
 		}
+		rx := s.rxInit()
+		rx.projects.Set(s.snapshot.Projects)
+		bumpU64(rx.snapshotRev)
+		s.bumpSettings()
 		break
 	}
 }
@@ -448,6 +485,8 @@ func (s *desktop) toggleFavoriteModel(rt, modelID string) {
 	} else {
 		s.prefs.FavoriteModels[key] = true
 	}
+	s.bumpPrefs()
+	s.persistLayout()
 }
 
 func (s *desktop) openFolderInOS(dirPath string) {

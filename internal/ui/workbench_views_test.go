@@ -4,9 +4,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"kephal/internal/app"
 	"kephal/internal/domain"
-	"github.com/egoist/mygo/ui"
 )
 
 func TestWorkbenchNavigationBoardCLIAndDAGViews(t *testing.T) {
@@ -45,7 +45,7 @@ func TestWorkbenchNavigationBoardCLIAndDAGViews(t *testing.T) {
 		Tabs:      nil, // Start with 0 tabs to verify first-time CLI onboarding launchpad
 	}
 
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -60,7 +60,7 @@ func TestWorkbenchNavigationBoardCLIAndDAGViews(t *testing.T) {
 	if !tt.HasText("任务看板") || !tt.HasText("编写播放器切页帧率黑盒基准") {
 		t.Fatalf("expected Task Board content rendered, texts=%v", tt.Texts())
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected Task Board view to settle cleanly to 0 FPS")
 	}
 
@@ -93,8 +93,12 @@ func TestWorkbenchNavigationBoardCLIAndDAGViews(t *testing.T) {
 	if !s.workbench.composingCLI {
 		t.Fatal("expected composingCLI=true after clicking 新建终端")
 	}
-	s.workbench.cliAgent = "claude"
-	s.workbench.cliPromptDraft = "审查当前分支改动并运行测试"
+	viewContext.Post(func() {
+		s.workbench.cliAgent = "claude"
+		s.workbench.cliPromptDraft = "审查当前分支改动并运行测试"
+		s.wbRx().cliAgent.Set(s.workbench.cliAgent)
+		s.wbRx().cliPromptDraft.Set(s.workbench.cliPromptDraft)
+	})
 	tt.Frame()
 	if err := tt.Click("发送启动 ↵"); err != nil {
 		t.Fatalf("click 发送启动 ↵: %v", err)
@@ -104,7 +108,7 @@ func TestWorkbenchNavigationBoardCLIAndDAGViews(t *testing.T) {
 		t.Fatalf("expected 2 agent tabs after prompt launch, got %d", len(s.workbench.ternStatus.Tabs))
 	}
 	tt.Advance(300 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected Multi-Tab Agent CLI view to settle cleanly to 0 FPS")
 	}
 
@@ -144,11 +148,14 @@ func TestWorkbenchNavigationBoardCLIAndDAGViews(t *testing.T) {
 	}
 	tt.Frame()
 	tt.Advance(400 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected DAG Workflow view to settle cleanly to 0 FPS")
 	}
 
-	s.workbench.dagGoalDraft = "验收播放器切页帧率修复"
+	viewContext.Post(func() {
+		s.workbench.dagGoalDraft = "验收播放器切页帧率修复"
+		s.wbRx().dagGoalDraft.Set(s.workbench.dagGoalDraft)
+	})
 	tt.Frame()
 	if err := tt.Click("启动编排"); err != nil {
 		t.Fatalf("click 启动编排: %v", err)
@@ -177,7 +184,7 @@ func TestCLITerminalSettingsAndModeSwitchAnimations(t *testing.T) {
 	s.workbench.ternStatus = app.TernStatus{Available: true}
 
 	// Enable full animations (ReduceMotion: false) to verify both motion activation AND strict 0-FPS settle.
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	tt.Advance(500 * time.Millisecond)
@@ -187,7 +194,7 @@ func TestCLITerminalSettingsAndModeSwitchAnimations(t *testing.T) {
 		t.Fatalf("click CLI: %v", err)
 	}
 	tt.Frame()
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected active switch animations right after flipping GUI -> CLI")
 	}
 	if !tt.HasText("内置终端") || !tt.HasText("终端与 Shell 设置") || !tt.HasText("快速启动 · 点击即开终端") {
@@ -197,7 +204,7 @@ func TestCLITerminalSettingsAndModeSwitchAnimations(t *testing.T) {
 	for i := 0; i < 6; i++ {
 		tt.Advance(120 * time.Millisecond)
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected GUI -> CLI launchpad animations to settle cleanly to 0 FPS")
 	}
 
@@ -209,10 +216,14 @@ func TestCLITerminalSettingsAndModeSwitchAnimations(t *testing.T) {
 	if !s.workbench.cliAgentMenuOpen {
 		t.Fatal("expected command-bar target agent popover open")
 	}
-	s.workbench.cliAgent = "codex"
-	s.workbench.cliAgentMenuOpen = false
+	viewContext.Post(func() {
+		s.workbench.cliAgent = "codex"
+		s.workbench.cliAgentMenuOpen = false
+		s.wbRx().cliAgent.Set(s.workbench.cliAgent)
+		s.wbRx().cliAgentMenuOpen.Set(false)
+	})
 	tt.Frame()
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected target pill micro-glide when switching selected CLI agent")
 	}
 	for i := 0; i < 6; i++ {
@@ -247,18 +258,18 @@ func TestCLITerminalSettingsAndModeSwitchAnimations(t *testing.T) {
 		t.Fatalf("click first CLI tab in sidebar: %v", err)
 	}
 	tt.Frame()
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected spring glide & viewport animation when switching CLI tabs")
 	}
 	for i := 0; i < 6; i++ {
 		tt.Advance(120 * time.Millisecond)
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected CLI tab switch animations to settle cleanly to 0 FPS")
 	}
 
 	// 4. Open CLI Terminal Settings (Tab 9) via Launchpad button, verify custom host & custom shell disclosures.
-	s.openSettings(9, "")
+	viewContext.Post(func() { s.openSettings(9, "") })
 	tt.Frame()
 	if !tt.HasText("CLI 终端与 Shell") || !tt.HasText("托管启动终端程序") || !tt.HasText("终端启动 Shell") || !tt.HasText("启动命令预览") {
 		t.Fatalf("expected CLI Terminal settings page rendered, texts=%v", tt.Texts())
@@ -277,7 +288,7 @@ func TestCLITerminalSettingsAndModeSwitchAnimations(t *testing.T) {
 	if !tt.HasText("自定义托管终端可执行文件路径") || !tt.HasText("自定义 Shell 可执行文件路径") {
 		t.Fatalf("expected custom host & shell disclosure inputs rendered, texts=%v", tt.Texts())
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected CLI Terminal settings disclosures to settle cleanly to 0 FPS")
 	}
 
@@ -340,12 +351,12 @@ func TestTopDropDownSaveToastLifecycle(t *testing.T) {
 	s.workbench.ternLoaded = true
 	s.workbench.ternStatus = app.TernStatus{Available: true}
 
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 
 	// 1. Open CLI Terminal Settings and click a shell option -> triggers top drop-down toast above Settings.
-	s.openSettings(9, "")
+	viewContext.Post(func() { s.openSettings(9, "") })
 	tt.Frame()
 	for i := 0; i < 5; i++ {
 		tt.Advance(80 * time.Millisecond)
@@ -355,7 +366,7 @@ func TestTopDropDownSaveToastLifecycle(t *testing.T) {
 	}
 
 	// Trigger save via saveCLITerminalConfig (same path as clicking any host/shell option).
-	s.saveCLITerminalConfig(s.cliTerm.draft)
+	viewContext.Post(func() { s.saveCLITerminalConfig(s.cliTerm.draft) })
 	tt.Frame()
 	if s.topToast.phase != topToastEntering {
 		t.Fatalf("expected toast to enter drop-down animation on save, got phase=%d", s.topToast.phase)
@@ -363,7 +374,7 @@ func TestTopDropDownSaveToastLifecycle(t *testing.T) {
 	if !tt.HasText("已保存托管终端与 Shell 设置") {
 		t.Fatalf("expected top drop-down save toast visible, texts=%v", tt.Texts())
 	}
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected active drop-down animation frames while entering")
 	}
 
@@ -381,7 +392,7 @@ func TestTopDropDownSaveToastLifecycle(t *testing.T) {
 	}
 
 	// 3. Pushing a second save toast while holding updates the text and resets the timer smoothly.
-	s.saveRuntimeSettings()
+	viewContext.Post(s.saveRuntimeSettings)
 	tt.Frame()
 	wantSaved := s.tr("Saved and applied to daemon")
 	if !tt.HasText(wantSaved) {
@@ -397,7 +408,7 @@ func TestTopDropDownSaveToastLifecycle(t *testing.T) {
 	if s.topToast.phase != topToastLeaving {
 		t.Fatalf("expected toast to begin retracting upward after hold, got phase=%d", s.topToast.phase)
 	}
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected active animation frames while retracting upward")
 	}
 
@@ -409,12 +420,12 @@ func TestTopDropDownSaveToastLifecycle(t *testing.T) {
 	if tt.HasText(wantSaved) {
 		t.Fatal("expected retracted toast to no longer be rendered")
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected retracted toast to settle cleanly to 0 FPS")
 	}
 
 	// 6. Manual dismiss button click retracts cleanly AND must NOT close the Settings modal underneath.
-	s.pushSaveToast("已保存扩展配置")
+	viewContext.Post(func() { s.pushSaveToast("已保存扩展配置") })
 	tt.Frame()
 	tt.Advance(320 * time.Millisecond)
 	if !tt.HasText("已保存扩展配置") {
@@ -431,9 +442,9 @@ func TestTopDropDownSaveToastLifecycle(t *testing.T) {
 		t.Fatalf("expected dismiss click to trigger smooth slide-up retraction, got phase=%d", s.topToast.phase)
 	}
 	tt.Advance(260 * time.Millisecond)
-	if s.topToast.phase != topToastIdle || tt.HasText("已保存扩展配置") || tt.FramePending() {
+	if s.topToast.phase != topToastIdle || tt.HasText("已保存扩展配置") || tt.FrameRequested() {
 		t.Fatalf("expected manually dismissed toast to finish retracting to idle/0-FPS, phase=%d pending=%v",
-			s.topToast.phase, tt.FramePending())
+			s.topToast.phase, tt.FrameRequested())
 	}
 }
 
@@ -465,17 +476,20 @@ func TestCLIModeSyncsWithTerminalSettingsChange(t *testing.T) {
 	}
 	s.workbench.activeBlockID = "171798691843"
 
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
 	// Switch Managed Terminal Host from Tern -> Built-in terminal + PowerShell in Settings.
-	s.saveCLITerminalConfig(domain.CLITerminalConfig{
-		Host:  domain.CLITermHostBuiltin,
-		Shell: domain.CLIShellPowerShell,
+	viewContext.Post(func() {
+		s.saveCLITerminalConfig(domain.CLITerminalConfig{
+			Host:  domain.CLITermHostBuiltin,
+			Shell: domain.CLIShellPowerShell,
+		})
+		// Saving Agent Providers settings should keep the new CLI terminal settings.
+		s.saveRuntimeSettings()
 	})
-	// Saving Agent Providers settings afterwards must preserve CLITerminal (settingsDraft stayed synced).
-	s.saveRuntimeSettings()
+	tt.Frame()
 	if s.runtimeSettings.CLITerminal.Host != domain.CLITermHostBuiltin || s.runtimeSettings.CLITerminal.Shell != domain.CLIShellPowerShell {
 		t.Fatalf("saveRuntimeSettings clobbered CLITerminal: %+v", s.runtimeSettings.CLITerminal)
 	}
@@ -489,7 +503,7 @@ func TestCLIModeSyncsWithTerminalSettingsChange(t *testing.T) {
 	}
 
 	// Flip to CLI Mode and verify synced Host & Shell are shown cleanly in both sidebar and Launchpad.
-	s.setCLIMode(true)
+	viewContext.Post(func() { s.setCLIMode(true) })
 	tt.Frame()
 	if tt.HasText("CLAUDE #1") {
 		t.Fatal("stale Tern tab must not reappear after switching terminal host in Settings")
@@ -524,7 +538,7 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 	}
 	s.workbench.activeBlockID = "vpty-1"
 
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	for i := 0; i < 6; i++ {
@@ -565,7 +579,7 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 	if switchElapsed > 800*time.Millisecond {
 		t.Fatalf("GUI -> CLI transition too slow: %d frames took %v", frames, switchElapsed)
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected GUI -> CLI transition to settle strictly to 0 FPS")
 	}
 
@@ -597,7 +611,8 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 
 	// 4. Open Right Workspace Panel in CLI mode and verify it renders cleanly alongside CLI stage
 	//    even when no GUI thread is selected (project-backed CLI workspace).
-	s.selected = ""
+	viewContext.Post(func() { s.setSelected("") })
+	tt.Frame()
 	if err := tt.Click(s.tr("Toggle workspace panel")); err != nil {
 		t.Fatalf("click right workspace panel toggle in CLI mode: %v", err)
 	}
@@ -611,12 +626,13 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 	if !tt.HasText(s.tr("Files")) || !tt.HasText(s.tr("Changes")) {
 		t.Fatalf("expected right Workspace Panel tabs rendered in CLI mode, texts=%v", tt.Texts())
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected CLI + Right Workspace Panel to settle strictly to 0 FPS")
 	}
 
 	// 5. Switch CLI -> GUI and verify [桌面 | 终端] stays locked at the exact same X coordinate.
-	s.selected = s.snapshot.Threads[0].ID
+	viewContext.Post(func() { s.setSelected(s.snapshot.Threads[0].ID) })
+	tt.Frame()
 	if err := tt.Click("桌面"); err != nil {
 		t.Fatalf("click GUI: %v", err)
 	}
@@ -636,7 +652,7 @@ func TestCLIModeRightPanelFixedTogglePositionAndSmoothSwitch(t *testing.T) {
 	}
 
 	// Switch language, then return to Desktop before the terminal slide finishes.
-	s.prefs.Language = "en"
+	viewContext.Post(func() { s.setLanguagePref("en") })
 	tt.Frame()
 	mustClick(t, tt, "Terminal")
 	if !s.workbench.stageAnim.active {
@@ -665,21 +681,21 @@ func TestRedesignedCLITerminalWorkbenchFlows(t *testing.T) {
 	s.prefs.ShowChecks = false
 	s.workbench.ternLoaded = true
 	s.workbench.ternStatus = app.TernStatus{Available: true}
+	s.prefs.Appearance = "light"
 	s.setCLIMode(true)
 
-	s.prefs.Appearance = "light"
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	tt.Frame()
 	saveShotIfRequested(t, "cli-redesign-launchpad-light", tt.Image())
 
-	s.prefs.Appearance = "dark"
+	viewContext.Post(func() { s.setAppearancePref("dark") })
 	tt.Frame()
 	tt.Frame()
 	saveShotIfRequested(t, "cli-redesign-launchpad-dark", tt.Image())
-	s.prefs.Appearance = "light"
+	viewContext.Post(func() { s.setAppearancePref("light") })
 	tt.Frame()
 
 	// 1. Redundant Launchpad DAG/Board buttons & old sidebar env summary box must be gone.
@@ -712,7 +728,7 @@ func TestRedesignedCLITerminalWorkbenchFlows(t *testing.T) {
 	}
 
 	// 3. Narrow width cleanly reflows the grid to 2 columns (AGY moves to row 2 below Claude).
-	tt.SetSize(780, 760)
+	tt.Resize(780, 760)
 	tt.Frame()
 	tt.Frame()
 	claudeNarrowBtn, okCN := tt.AccessByRole(ui.RoleButton, "Claude Code")
@@ -727,7 +743,7 @@ func TestRedesignedCLITerminalWorkbenchFlows(t *testing.T) {
 	}
 
 	// Restore desktop width and verify sidebar quick local shell + 1-click Pi launch + quick-close × without bleed.
-	tt.SetSize(1360, 860)
+	tt.Resize(1360, 860)
 	tt.Frame()
 	tt.Frame()
 	if err := tt.Click("快速打开本地 Shell"); err != nil {
@@ -757,7 +773,7 @@ func TestRedesignedCLITerminalWorkbenchFlows(t *testing.T) {
 		t.Fatalf("expected Pi tab closed leaving shell tab, got %+v", s.workbench.ternStatus.Tabs)
 	}
 	tt.Advance(200 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected ReduceMotion redesigned CLI workbench to settle cleanly to 0 FPS")
 	}
 }
@@ -839,18 +855,20 @@ func TestRedesignedTaskBoardAndNativeDAGStudio(t *testing.T) {
 		},
 	}
 
-	tt := ui.NewTester(s.view, 1440, 880)
+	tt, viewContext := newUITesterWithContext(s.view, 1440, 880)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 
 	// ── 1. Task Board Light & Dark Snapshots + Filter + Inspector ──
-	s.setWorkbenchMode(workbenchBoard)
-	s.prefs.Appearance = "light"
+	viewContext.Post(func() {
+		s.setWorkbenchMode(workbenchBoard)
+		s.setAppearancePref("light")
+	})
 	tt.Frame()
 	tt.Frame()
 	saveShotIfRequested(t, "board-redesign-light", tt.Image())
 
-	s.prefs.Appearance = "dark"
+	viewContext.Post(func() { s.setAppearancePref("dark") })
 	tt.Frame()
 	tt.Advance(250 * time.Millisecond)
 	tt.Frame()
@@ -889,26 +907,29 @@ func TestRedesignedTaskBoardAndNativeDAGStudio(t *testing.T) {
 		t.Fatalf("expected imported badge for #42 and import CTA for #57")
 	}
 	saveShotIfRequested(t, "board-issues-dark", tt.Image())
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected redesigned Task Board to settle cleanly to 0 FPS")
 	}
 
 	// ── 2. Native GPU DAG Studio (ZERO WebView) ──
-	s.setWorkbenchMode(workbenchDAG)
-	s.workbench.dagSubTab = 0
-	s.prefs.Appearance = "light"
+	viewContext.Post(func() {
+		s.workbench.dagSubTab = 0
+		s.wbRx().dagSubTab.Set(0)
+		s.setWorkbenchMode(workbenchDAG)
+		s.setAppearancePref("light")
+	})
 	tt.Frame()
 	tt.Frame()
 	if s.activeStageUsesNativeWebView() {
 		t.Fatal("DAG stage MUST NOT report activeStageUsesNativeWebView() == true")
 	}
 	// Verify zero WebViews exist anywhere on the DAG canvas!
-	if wv := tt.WebViewAt(720, 440); wv != nil {
+	if wv := tt.WebViewAt(ui.Point{X: 720, Y: 440}); wv != nil {
 		t.Fatalf("DAG stage MUST NOT embed any WebView, got %T", wv)
 	}
 	saveShotIfRequested(t, "dag-canvas-light", tt.Image())
 
-	s.prefs.Appearance = "dark"
+	viewContext.Post(func() { s.setAppearancePref("dark") })
 	tt.Frame()
 	tt.Advance(250 * time.Millisecond)
 	tt.Frame()
@@ -929,7 +950,7 @@ func TestRedesignedTaskBoardAndNativeDAGStudio(t *testing.T) {
 	}
 	n4ScreenX := canvasR.X + d.panX + (n4.X+dagNodeW*0.5)*d.scale
 	n4ScreenY := canvasR.Y + d.panY + (n4.Y+dagNodeHeight(n4)*0.5)*d.scale
-	tt.ClickAt(n4ScreenX, n4ScreenY)
+	tt.ClickAt(ui.Point{X: n4ScreenX, Y: n4ScreenY})
 	tt.Frame()
 	if d.selectedNodeID != "n4" || !tt.HasText("节点实例配置") {
 		t.Fatalf("expected clicking canvas node n4 to select it & open inspector, selected=%q", d.selectedNodeID)
@@ -938,9 +959,9 @@ func TestRedesignedTaskBoardAndNativeDAGStudio(t *testing.T) {
 
 	// Drag node n4 by +50,+35 DIPs on canvas and verify its world position moved.
 	origX, origY := n4.X, n4.Y
-	tt.Press(n4ScreenX, n4ScreenY)
-	tt.Move(n4ScreenX+50, n4ScreenY+35)
-	tt.Release(n4ScreenX+50, n4ScreenY+35)
+	tt.Press(ui.Point{X: n4ScreenX, Y: n4ScreenY}, 0)
+	tt.MoveTo(ui.Point{X: n4ScreenX + 50, Y: n4ScreenY + 35})
+	tt.Release(ui.Point{X: n4ScreenX + 50, Y: n4ScreenY + 35})
 	tt.Frame()
 	for _, n := range d.workflow.Nodes {
 		if n.ID == "n4" {
@@ -952,9 +973,12 @@ func TestRedesignedTaskBoardAndNativeDAGStudio(t *testing.T) {
 	}
 
 	// Close inspector & fit canvas so all 6 nodes are centered, then drag wire from n6[done] back to n4 -> creates feedback loop edge!
-	d.selectedNodeID = ""
+	viewContext.Post(func() {
+		d.selectedNodeID = ""
+		s.bumpDAG()
+	})
 	tt.Frame()
-	s.fitAndCenterDAGCanvas(d.lastCanvasRect)
+	viewContext.Post(func() { s.fitAndCenterDAGCanvas(d.lastCanvasRect) })
 	tt.Frame()
 	canvasR = d.lastCanvasRect
 	prevEdges := len(d.workflow.Edges)
@@ -973,9 +997,9 @@ func TestRedesignedTaskBoardAndNativeDAGStudio(t *testing.T) {
 	startSY := canvasR.Y + d.panY + oy*d.scale
 	endSX := canvasR.X + d.panX + ix*d.scale
 	endSY := canvasR.Y + d.panY + iy*d.scale
-	tt.Press(startSX, startSY)
-	tt.Move(endSX, endSY)
-	tt.Release(endSX, endSY)
+	tt.Press(ui.Point{X: startSX, Y: startSY}, 0)
+	tt.MoveTo(ui.Point{X: endSX, Y: endSY})
+	tt.Release(ui.Point{X: endSX, Y: endSY})
 	tt.Frame()
 	if len(d.workflow.Edges) != prevEdges+1 {
 		t.Fatalf("expected wire drag n6[done]->n4 to create new edge, edges before=%d after=%d", prevEdges, len(d.workflow.Edges))
@@ -984,7 +1008,7 @@ func TestRedesignedTaskBoardAndNativeDAGStudio(t *testing.T) {
 
 	// Wheel zoom changes scale.
 	scaleBefore := d.scale
-	tt.Wheel(canvasR.X+canvasR.W*0.5, canvasR.Y+canvasR.H*0.5, 0, -120)
+	tt.Wheel(ui.Point{X: canvasR.X + canvasR.W*0.5, Y: canvasR.Y + canvasR.H*0.5}, 0, -120, false, 0)
 	tt.Frame()
 	if d.scale <= scaleBefore {
 		t.Fatalf("expected wheel zoom-in to increase scale, before=%.3f after=%.3f", scaleBefore, d.scale)
@@ -1025,14 +1049,14 @@ func TestRedesignedTaskBoardAndNativeDAGStudio(t *testing.T) {
 	}
 	saveShotIfRequested(t, "dag-nodes-dark", tt.Image())
 
-	s.prefs.Appearance = "light"
+	viewContext.Post(func() { s.setAppearancePref("light") })
 	tt.Frame()
 	tt.Advance(250 * time.Millisecond)
 	tt.Frame()
 	saveShotIfRequested(t, "dag-nodes-light", tt.Image())
 
 	tt.Advance(250 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected Native DAG Studio to settle cleanly to 0 FPS")
 	}
 }
@@ -1049,7 +1073,7 @@ func TestCLISidebarMatchesDesktopSidebarStyleAndGeometry(t *testing.T) {
 			s.workbench.ternLoaded = true
 			s.workbench.ternStatus = app.TernStatus{Available: true, Version: "tern 0.9.36"}
 
-			tt := ui.NewTester(s.view, 1360, 860)
+			tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
 			tt.Frame()
@@ -1065,7 +1089,7 @@ func TestCLISidebarMatchesDesktopSidebarStyleAndGeometry(t *testing.T) {
 			saveShotIfRequested(t, "sidebar-desktop-"+appearance, tt.Image())
 
 			// Switch to Terminal (CLI) mode and verify identical CTA geometry + flat borderless fill.
-			s.setCLIMode(true)
+			viewContext.Post(func() { s.setCLIMode(true) })
 			tt.Frame()
 			tt.Frame()
 

@@ -74,7 +74,7 @@ func TestLongTurnDisclosureReusesRowsDuringScroll(t *testing.T) {
 	if header == nil || header.traceStats.Steps != 156 || header.traceStats.EditedFiles != 61 || header.traceStats.RealFailures != 12 {
 		t.Fatal("missing long turn with 156 steps, 61 files and 12 failures")
 	}
-	v.expanded[header.key] = true
+	v.setExpanded(header.key, true)
 	collapsed = s.timelineListRows(s.selected, v)
 	segment := settledSegmentKey(id, 0)
 	v.toggleTimelineDetails(segment)
@@ -139,12 +139,12 @@ func TestHistoryScrollCachesFollowUpdates(t *testing.T) {
 	plan.Text = `[{"step":"verify","status":"completed"}]`
 	sub.Status = "failed"
 	v.merge([]domain.Entry{older, sub, plan}, false)
-	s.selectedSubagentID = older.ID
+	s.setSelectedSubagentID(older.ID)
 	again, _ = s.threadSubagents(th)
 	if len(again) != 1 || again[0].Entry.ID != older.ID {
 		t.Fatal("paging older entries did not refresh the selected run")
 	}
-	s.selectedSubagentID = ""
+	s.setSelectedSubagentID("")
 	again, _ = s.threadSubagents(th)
 	next, _ = s.sessionPlan(v)
 	if len(again) != 1 || !again[0].Info.IsError || !next.AllDone {
@@ -174,8 +174,8 @@ func BenchmarkLongTurnScroll(b *testing.B) {
 				b.Fatal("missing long turn receipt")
 			}
 			if expanded {
-				v.expanded[header] = true
-				v.expanded[settledSegmentKey(id, 0)] = true
+				v.setExpanded(header, true)
+				v.setExpanded(settledSegmentKey(id, 0), true)
 			}
 			rows := s.timelineListRows(s.selected, v)
 			var first int
@@ -190,7 +190,7 @@ func BenchmarkLongTurnScroll(b *testing.B) {
 			var at time.Duration
 			for i := 0; i < 12; i++ {
 				at += 150 * time.Millisecond
-				rec.Frame(at)
+				rec.Frame(at, nil)
 			}
 			start, span := first-4, 6
 			if expanded {
@@ -203,12 +203,19 @@ func BenchmarkLongTurnScroll(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				phase := i % (2 * span)
-				v.list.ScrollTo(start+min(phase, 2*span-phase), ui.Start)
 				at += time.Second / 60
-				rec.Frame(at)
+				rec.Frame(at, func() {
+					scrollBenchmarkToApproximateRow(v, start+min(phase, 2*span-phase))
+				})
 			}
 		})
 	}
+}
+
+func scrollBenchmarkToApproximateRow(v *sessionView, row int) {
+	last := max(1, v.timelineCount-1)
+	fraction := float32(min(max(row, 0), last)) / float32(last)
+	v.timelineScroll.ScrollTo(0, fraction*v.timelineScroll.MaxY())
 }
 
 // Exercise update frames while the user is scrolling away from the active tool.
@@ -288,7 +295,7 @@ func TestCodexStreamUpdatesVisibleRowsInPlace(t *testing.T) {
 			child := &row.folded[j]
 			if len(child.tools) == 1 && child.tools[0].ID == cmd.ID {
 				step = child
-				v.expanded[row.key] = true
+				v.setExpanded(row.key, true)
 			}
 		}
 	}
@@ -363,7 +370,7 @@ func BenchmarkRunningTurnScroll(b *testing.B) {
 			at := time.Second
 			for i := 0; i < 12; i++ {
 				at += 150 * time.Millisecond
-				rec.Frame(at)
+				rec.Frame(at, nil)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -372,11 +379,12 @@ func BenchmarkRunningTurnScroll(b *testing.B) {
 				last.Text = stdout + last.OutputTail
 				last.OutputBytes += len(last.OutputTail)
 				last.OutputLines++
-				s.useSnapshot(s.selected, snap)
 				phase := i % 36
-				v.list.ScrollTo(3+min(phase, 36-phase), ui.Start)
 				at += time.Second / 60
-				rec.Frame(at)
+				rec.Frame(at, func() {
+					s.useSnapshot(s.selected, snap)
+					scrollBenchmarkToApproximateRow(v, 3+min(phase, 36-phase))
+				})
 			}
 		})
 	}

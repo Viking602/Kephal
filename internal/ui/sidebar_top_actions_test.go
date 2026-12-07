@@ -3,18 +3,15 @@ package ui
 import (
 	"image"
 	"testing"
-
-	"github.com/egoist/mygo/ui"
-	"kephal/internal/domain"
 )
 
 func TestSidebarTopActionsDoNotShowSelectedState(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Language = "zh-Hans"
 	s.prefs.ReduceMotion = true
-	p := resolvePalette("spring-missive", false, ui.Preferences{ReduceMotion: true, TextScale: 1})
-	tt := ui.NewTester(func(c *ui.Context) {
-		s.atelierExpandedSidebar(c, p, resolveAtelierChrome(p), domain.Thread{}, false, true)
+	s.prefs.Appearance = "light"
+	tt, viewContext := newUITesterWithContext(func() {
+		s.atelierExpandedSidebar(func() bool { return true })
 	}, 320, 640)
 	region := image.Rect(12, 12, 270, 116)
 	before := tt.Image()
@@ -22,7 +19,10 @@ func TestSidebarTopActionsDoNotShowSelectedState(t *testing.T) {
 		mode string
 		new  bool
 	}{{workbenchBoard, false}, {workbenchDAG, false}, {workbenchDAG, true}} {
-		s.workbench.mode, s.composingNew = state.mode, state.new
+		viewContext.Post(func() {
+			s.setWorkbenchMode(state.mode)
+			s.setComposingNew(state.new)
+		})
 		tt.Frame()
 		after := tt.Image()
 		for y := region.Min.Y; y < region.Max.Y; y++ {

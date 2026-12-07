@@ -11,15 +11,18 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 	mmd "github.com/egoist/mygo/kephalimage/markdown"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	mdparser "github.com/egoist/mygo/ui/markdown/parser"
 	"github.com/lobehub/lobe-mygo/pkg/code"
 	lmarkdown "github.com/lobehub/lobe-mygo/pkg/markdown"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"kephal/internal/domain"
 	"kephal/internal/ui/kubai"
@@ -450,14 +453,14 @@ func isBinaryFileFormat(filePath string) bool {
 }
 
 // fileIconView renders a full-color file-type icon element for lists, tool rows, and file headers.
-func fileIconView(c *ui.Context, filePath string, size float32) ui.Element {
+func fileIconView(filePath string, size float32) ui.Element {
 	svg := fileIconForPath(filePath)
-	return ui.Image(c, svg).Size(size, size).Fit(ui.Contain).Shrink(0)
+	return ui.Image(svg).Fit(ui.Contain).Style(style.Width(size), style.Height(size), style.NoShrink(true))
 }
 
 // folderIconView renders a crisp filled two-tone folder icon for workspace trees.
-func folderIconView(c *ui.Context, size float32) ui.Element {
-	return ui.Image(c, fileIconFolder).Size(size, size).Fit(ui.Contain).Shrink(0)
+func folderIconView(size float32) ui.Element {
+	return ui.Image(fileIconFolder).Fit(ui.Contain).Style(style.Width(size), style.Height(size), style.NoShrink(true))
 }
 
 // fileLinkInlineIcon implements mmd.Options.LinkIcon, drawing a crisp baseline-aligned
@@ -831,14 +834,32 @@ func (s *desktop) markdownStreamState(threadID, key string) *chatMarkdownStreamS
 	return st
 }
 
+var (
+	chatMDRevealedMu sync.RWMutex
+	chatMDRevealed   = map[ui.Element]func() bool{}
+)
+
+func registerChatMDRevealed(el ui.Element, fn func() bool) {
+	chatMDRevealedMu.Lock()
+	chatMDRevealed[el] = fn
+	chatMDRevealedMu.Unlock()
+	ui.OnCleanup(func() {
+		chatMDRevealedMu.Lock()
+		delete(chatMDRevealed, el)
+		chatMDRevealedMu.Unlock()
+	})
+}
+
 // chatMarkdownRevealed reports whether a chatMarkdown element has finished both
 // rate-smoothed pacing and per-span ink fade-in.
 func chatMarkdownRevealed(el ui.Element) bool {
-	pacing := ui.Local(el, "chat-md-pacing", func() *bool { b := false; return &b })
-	if pacing != nil && *pacing != nil && **pacing {
-		return false
+	chatMDRevealedMu.RLock()
+	fn := chatMDRevealed[el]
+	chatMDRevealedMu.RUnlock()
+	if fn == nil {
+		return true
 	}
-	return mmd.Revealed(el)
+	return fn()
 }
 
 func chatMarkdownTheme(tk *ltheme.Tokens, fontSize, lineHeight float32) *mmd.Theme {
@@ -870,8 +891,8 @@ func chatMarkdownThemeForClarity(tk *ltheme.Tokens, spring, muted bool, fontSize
 	codeFg := tk.Text
 	codeBg := tk.FillSecondary
 	if spring && !tk.Dark {
-		codeFg = ui.Hex("#117A6D")
-		codeBg = ui.RGBA(36, 179, 162, 0.095)
+		codeFg = style.Hex("#117A6D")
+		codeBg = style.RGBA(36, 179, 162, 0.095)
 	}
 	if muted {
 		// Calm editorial narration tone for reasoning/thinking blocks: stays clearly
@@ -883,12 +904,12 @@ func chatMarkdownThemeForClarity(tk *ltheme.Tokens, spring, muted bool, fontSize
 		itemSpacing = 0.28
 		if spring && !tk.Dark {
 			textFg = tk.TextTertiary
-			codeFg = ui.Hex("#4B6463")
-			codeBg = ui.RGBA(36, 179, 162, 0.065)
+			codeFg = style.Hex("#4B6463")
+			codeBg = style.RGBA(36, 179, 162, 0.065)
 		} else if spring && tk.Dark {
 			textFg = tk.TextTertiary
-			codeFg = ui.Hex("#84C6BD")
-			codeBg = ui.RGBA(79, 226, 205, 0.08)
+			codeFg = style.Hex("#84C6BD")
+			codeBg = style.RGBA(79, 226, 205, 0.08)
 		} else {
 			codeFg = tk.TextSecondary
 			codeBg = tk.FillQuaternary
@@ -912,8 +933,8 @@ func chatMarkdownThemeForClarity(tk *ltheme.Tokens, spring, muted bool, fontSize
 			textFg = textFg.Mix(primaryInk, k)
 			strongFg = strongFg.Mix(primaryInk, k)
 			if spring && !tk.Dark {
-				codeFg = codeFg.Mix(ui.Hex("#043D36"), k*0.75)
-				codeBg = ui.RGBA(36, 179, 162, 0.095+0.055*k)
+				codeFg = codeFg.Mix(style.Hex("#043D36"), k*0.75)
+				codeBg = style.RGBA(36, 179, 162, 0.095+0.055*k)
 			} else {
 				codeFg = codeFg.Mix(primaryInk, k*0.70)
 			}
@@ -934,7 +955,7 @@ func chatMarkdownThemeForClarity(tk *ltheme.Tokens, spring, muted bool, fontSize
 		Muted:            mutedFg,
 		Link:             linkFg,
 		Strong:           strongFg,
-		StrongWeight:     strongWeight,
+		StrongWeight:     style.Weight(strongWeight),
 		Code:             codeFg,
 		CodeBackground:   codeBg,
 		CodeSize:         0.875,
@@ -943,7 +964,7 @@ func chatMarkdownThemeForClarity(tk *ltheme.Tokens, spring, muted bool, fontSize
 		QuoteBar:         quoteBarCol,
 		QuoteText:        quoteTextFg,
 		QuoteBarWidth:    3,
-		Alerts:           [5]ui.Color{tk.Info, tk.Success, tk.Purple, tk.Warning, tk.Error},
+		Alerts:           [5]style.Color{tk.Info, tk.Success, tk.Purple, tk.Warning, tk.Error},
 		Rule:             ruleCol,
 		TableBorder:      tk.BorderSecondary,
 		TableHeader:      tk.FillQuaternary,
@@ -965,7 +986,7 @@ func chatMarkdownThemeForClarity(tk *ltheme.Tokens, spring, muted bool, fontSize
 		if i == 0 {
 			w = 650
 		}
-		th.Headings[i] = mmd.HeadingStyle{Size: headingSizes[i], Weight: w, Color: headingBaseFg, Top: headingTop[i], Bottom: headingBot[i]}
+		th.Headings[i] = mmd.HeadingStyle{Size: headingSizes[i], Weight: style.Weight(w), Color: headingBaseFg, Top: headingTop[i], Bottom: headingBot[i]}
 	}
 	return th
 }
@@ -978,12 +999,11 @@ type cachedCodeSpans struct {
 
 // renderSyntaxCode renders syntax-highlighted code with an explicit configurable monospace font
 // (bypassing lobe-mygo/pkg/code's internal hardcoded Font("monospace")).
-func renderSyntaxCode(c *ui.Context, key, src, lang, fontFamily string, fontSize, lineHeight float32, wrap bool, padV, padH float32) ui.Element {
-	tk := ltheme.TokensOf(c)
-	trimmed := strings.TrimRight(strings.TrimLeft(src, "\r\n"), " \t\r\n")
-	if fontFamily == "" {
-		fontFamily = defaultCodeFont
-	}
+func renderSyntaxCode(key, src, lang, fontFamily string, fontSize, lineHeight float32, wrap bool, padV, padH float32) ui.Element {
+	return renderSyntaxCodeReactive(key, func() string { return src }, lang, func() string { return fontFamily }, fontSize, lineHeight, wrap, padV, padH)
+}
+
+func renderSyntaxCodeReactive(key string, srcFn func() string, lang string, fontFamilyFn func() string, fontSize, lineHeight float32, wrap bool, padV, padH float32) ui.Element {
 	if fontSize <= 0 {
 		fontSize = 12
 	}
@@ -992,34 +1012,49 @@ func renderSyntaxCode(c *ui.Context, key, src, lang, fontFamily string, fontSize
 	}
 	var outer ui.Element
 	if wrap {
-		outer = ui.Column(c.Key(key))
+		outer = ui.Column().Key(key)
 	} else {
-		outer = ui.ScrollHorizontal(c.Key(key))
+		outer = ui.ScrollView().Style(style.Direction(style.Horizontal), style.Overflow(style.ScrollX)).Key(key)
 	}
-	hl := ui.Local(outer, "code-spans", func() cachedCodeSpans { return cachedCodeSpans{} })
-	if hl.src != trimmed || hl.lang != lang || hl.dark != tk.Dark {
-		*hl = cachedCodeSpans{
-			src:   trimmed,
-			lang:  lang,
-			dark:  tk.Dark,
-			spans: code.Spans(code.Theme(tk), lang, trimmed),
+	outer.Direction(ui.LeftToRight).Style(
+		style.AlignSelf(style.Stretch),
+		style.Font(func() string {
+			if f := fontFamilyFn(); f != "" {
+				return f
+			}
+			return defaultCodeFont
+		}),
+		style.FontSize(fontSize),
+		style.LineHeight(lineHeight),
+		style.TabSize(4),
+	)
+	var hl cachedCodeSpans
+	spansFn := func() []ui.Span {
+		tk := ltheme.TokensOf()
+		trimmed := strings.TrimRight(strings.TrimLeft(srcFn(), "\r\n"), " \t\r\n")
+		if hl.src != trimmed || hl.lang != lang || hl.dark != tk.Dark {
+			hl = cachedCodeSpans{
+				src:   trimmed,
+				lang:  lang,
+				dark:  tk.Dark,
+				spans: code.Spans(code.Theme(tk), lang, trimmed),
+			}
 		}
+		return hl.spans
 	}
-	outer.AlignSelf(ui.Stretch).Direction(ui.LeftToRight).
-		Font(fontFamily).FontSize(fontSize).LineHeight(lineHeight).TabSize(4)
 	outer.Children(func() {
 		padBottom := padV
 		if !wrap && padV > 0 {
 			padBottom = max(padV, scrollbarGutter)
 		}
-		inner := ui.Column(c).Padding(padV, padH, padBottom, padH)
+		innerAttrs := []style.Attr{style.Padding(padV, padH, padBottom, padH)}
 		if !wrap {
-			inner.Shrink(0)
+			innerAttrs = append(innerAttrs, style.Shrink(0))
 		}
-		inner.Children(func() {
-			rt := ui.RichText(c, hl.spans...)
+		ui.Column().Style(innerAttrs...).Children(func() {
+			rt := ui.Spans(spansFn)
 			if !wrap {
-				rt.NoWrap()
+				rt.Style(style.NoWrap(true))
 			}
 		})
 	})
@@ -1029,231 +1064,232 @@ func renderSyntaxCode(c *ui.Context, key, src, lang, fontFamily string, fontSize
 // chatMarkdown renders Markdown with Lobe's chat typography, syntax-highlighted code blocks,
 // colored inline file-type icons on file links, click-to-open in Workspace,
 // and right-click file actions.
-func (s *desktop) chatMarkdown(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps) ui.Element {
-	return s.chatMarkdownWith(c, t, key, src, p, false, t.Worktree)
+func (s *desktop) chatMarkdown(t domain.Thread, key, src string, p lmarkdown.MarkdownProps) ui.Element {
+	return s.chatMarkdownWith(t, key, src, p, false, t.Worktree)
 }
 
 // chatMarkdownNarration renders muted editorial Markdown for reasoning/thinking narration,
 // keeping bold summaries calm and whisper-light beneath primary assistant prose.
-func (s *desktop) chatMarkdownNarration(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps) ui.Element {
-	return s.chatMarkdownWith(c, t, key, src, p, true, t.Worktree)
+func (s *desktop) chatMarkdownNarration(t domain.Thread, key, src string, p lmarkdown.MarkdownProps) ui.Element {
+	return s.chatMarkdownWith(t, key, src, p, true, t.Worktree)
 }
 
-func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src string, p lmarkdown.MarkdownProps, muted bool, linkBase string) ui.Element {
-	tk := ltheme.TokensOf(c)
-	spring := s.prefs.Theme == "spring-missive"
-	uiFont := s.uiFontFamily()
-	codeFont := s.codeFontFamily()
-	fontSize := p.FontSize
-	if fontSize <= 0 {
-		fontSize = s.chatFontSize()
-	}
+func (s *desktop) chatMarkdownWith(t domain.Thread, key, src string, p lmarkdown.MarkdownProps, muted bool, linkBase string) ui.Element {
+	return s.chatMarkdownCore(t, key, func() string { return src }, func() bool { return !p.Animated }, p.Animated, p, muted, linkBase)
+}
+
+// chatMarkdownStream renders a fine-grained reactive streaming Markdown entry driven
+// directly by per-entry text/done signals via mmd.Stream so incoming text deltas update
+// ONLY the active streaming paragraph with zero full-timeline rebuild.
+func (s *desktop) chatMarkdownStream(t domain.Thread, key string, textSig *ui.Signal[string], doneSig *ui.Signal[bool], p lmarkdown.MarkdownProps, muted bool, linkBase string) ui.Element {
+	return s.chatMarkdownCore(t, key, textSig.Get, doneSig.Get, true, p, muted, linkBase)
+}
+
+type chatMarkdownThemeKey struct {
+	dark        bool
+	spring      bool
+	muted       bool
+	fontSize    float32
+	lineH       float32
+	uiFont      string
+	codeFont    string
+	textClarity float32
+	reduce      bool
+	full        bool
+	streaming   bool
+}
+
+func (s *desktop) chatMarkdownCore(t domain.Thread, key string, srcFn func() string, doneFn func() bool, useStream bool, p lmarkdown.MarkdownProps, muted bool, linkBase string) ui.Element {
+	c := ui.Current()
 	lineH := p.LineHeight
 	if lineH <= 0 {
 		lineH = 1.64
 	}
 
-	root := ui.Column(c.Key(key)).AlignSelf(ui.Stretch)
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	st := *ui.Local(root, "chat-md", func() *chatMarkdownViewState { return &chatMarkdownViewState{} })
-	sourceChanged := st.source != src
-	if sourceChanged {
-		if st.codeBlocks != nil && !strings.HasPrefix(src, st.source) {
-			st.codeBlocks = nil
-		}
-		st.source = src
-		st.large = len(src) >= 3072 && strings.Count(src, "\n") >= 32
-		st.details, st.hasDetails = splitTopLevelMarkdownDetails(src)
-		st.sourceReady = false
-	}
+	root := ui.Column().Key(key).Style(style.AlignSelf(style.Stretch))
 
-	// Render top-level GFM <details><summary>...</summary>...</details> as genuine
-	// interactive collapsible disclosure cards with smooth chevron rotation & reveal.
-	if st.hasDetails {
-		root.Gap(6).Children(func() {
-			for idx, segItem := range st.details {
-				seg := segItem
-				i := idx
-				if !seg.isDetails {
-					s.chatMarkdownWith(c, t, fmt.Sprintf("%s/seg-%d", key, i), seg.body, p, muted, linkBase)
-					continue
-				}
-				detKey := fmt.Sprintf("%s/det-%d", key, i)
-				card := ui.Column(c.Key(detKey)).AlignSelf(ui.Stretch).Radius(10).Clip().
-					Background(tk.FillQuaternary).Border(1, tk.BorderSecondary)
-				openPtr := ui.Local(card, "det-open", func() *bool { v := seg.defaultOpen; return &v })
-				isOpen := **openPtr
-				prog := panelRevealProgress(card, "det-prog", isOpen, reduceMotion, false)
-				card.Children(func() {
-					hdr := ui.ButtonBase(c.Key(detKey+"-hdr")).Label(seg.summary).
-						FillWidth().MinHeight(32).Padding(6, 10).Gap(7).
-						AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-					if !reduceMotion {
-						hdr.Transition(ui.ElementTransition{Duration: 150 * time.Millisecond})
+	// Check initial source for top-level GFM <details><summary>...</summary>...</details>.
+	initSrc := ui.Untrack(srcFn)
+	initDone := ui.Untrack(doneFn)
+	if initDone {
+		if details, hasDetails := splitTopLevelMarkdownDetails(initSrc); hasDetails {
+			root.Style(style.Gap(6)).Children(func() {
+				for idx, segItem := range details {
+					seg := segItem
+					i := idx
+					if !seg.isDetails {
+						s.chatMarkdownWith(t, fmt.Sprintf("%s/seg-%d", key, i), seg.body, p, muted, linkBase)
+						continue
 					}
-					if hdr.Hovered() {
-						hdr.Background(tk.FillTertiary)
-					}
-					hdr.Children(func() {
-						chevCol := tk.TextSecondary
-						if isOpen || hdr.Hovered() {
-							chevCol = tk.Primary
-						}
-						ui.Icon(c, kubai.ChevronRight()).FontSize(12.5).TextColor(chevCol).
-							Rotate(prog * 90).Shrink(0)
-						ui.Text(c, seg.summary).FontSize(max(fontSize-1, 11.5)).FontWeight(580).
-							TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-					}).OnClick(func() {
-						**openPtr = !**openPtr
-					})
-
-					if prog > 0.01 && strings.TrimSpace(seg.body) != "" {
-						bodyWrap := ui.Column(c.Key(detKey+"-body")).FillWidth().
-							Padding(6, 12, 10, 26).
-							BorderWidth(1, 0, 0, 0).BorderColor(tk.BorderSecondary.Alpha(0.6 * prog)).
-							Opacity(prog)
-						if prog < 0.999 {
-							bodyWrap.Translate(0, (1-prog)*-6)
-						}
-						nestedProps := p
-						nestedProps.Animated = false
-						nestedProps.Smoothing = 0
-						bodyWrap.Children(func() {
-							s.chatMarkdownWith(c, t, fmt.Sprintf("%s/det-md-%d", key, i), seg.body, nestedProps, muted, linkBase)
+					detKey := fmt.Sprintf("%s/det-%d", key, i)
+					openSig := ui.NewSignal(seg.defaultOpen)
+					prog := panelRevealAnim(openSig.Get, s.reduceMotion, nil)
+					card := ui.Column().Key(detKey).Style(
+						style.AlignSelf(style.Stretch),
+						style.Radius(10),
+						style.Overflow(style.Clip),
+						style.BorderWidth(1),
+						s.palStyle(func(pal palette) style.Attr {
+							tk := ltheme.TokensOf()
+							return style.Of(style.Background(tk.FillQuaternary), style.BorderColor(tk.BorderSecondary))
+						}),
+					)
+					card.Children(func() {
+						hdrHov := ui.NewSignal(false)
+						hdr := ui.ButtonBase().Key(detKey+"-hdr").Label(seg.summary).
+							Style(
+								style.Width(style.Fill),
+								style.MinHeight(32),
+								style.Padding(6, 10),
+								style.Gap(7),
+								style.Align(style.Center),
+								style.Justify(style.Start),
+								style.Cursor(style.CursorPointer),
+								s.palStyle(func(pal palette) style.Attr {
+									tk := ltheme.TokensOf()
+									attrs := []style.Attr{style.Hover(style.Background(tk.FillTertiary))}
+									if !s.reduceMotion() {
+										attrs = append(attrs, ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut}, Colors: true}))
+									}
+									return style.Of(attrs...)
+								}),
+							).
+							OnHover(hdrHov.Set)
+						hdr.Children(func() {
+							ui.Icon(kubai.ChevronRight()).Style(
+								style.FontSize(12.5),
+								style.TextColor(func() style.Color {
+									_ = s.pal()
+									tk := ltheme.TokensOf()
+									if openSig.Get() || hdrHov.Get() {
+										return tk.Primary
+									}
+									return tk.TextSecondary
+								}),
+								style.NoShrink(true),
+								ui.LivePose(func() style.Transform {
+									return style.Transform{Rotate: prog.Get() * 90}
+								}),
+							)
+							ui.Text(seg.summary).Style(
+								style.FontSize(func() float32 {
+									fs := p.FontSize
+									if fs <= 0 {
+										_ = s.rxInit().chatFontSize.Get()
+										fs = s.chatFontSize()
+									}
+									return max(fs-1, 11.5)
+								}),
+								style.FontWeight(580),
+								style.TextColor(func() style.Color {
+									_ = s.pal()
+									return ltheme.TokensOf().Text
+								}),
+								style.Grow(1),
+								style.MinWidth(0),
+								style.SingleLine(true),
+								style.Ellipsis("…"),
+							)
+						}).OnClick(func() {
+							openSig.Set(!openSig.Peek())
 						})
-					}
-				})
-			}
-		})
-		return root
-	}
 
-	textClarity := s.activeWallpaperTextClarity(c)
-	styleChanged := !st.set || st.dark != tk.Dark || st.spring != spring || st.muted != muted ||
-		st.fontSize != fontSize || st.lineH != lineH || st.uiFont != uiFont || st.codeFont != codeFont ||
-		st.textClarity != textClarity
-	if styleChanged {
-		st.opts.Theme = chatMarkdownThemeForClarity(tk, spring, muted, fontSize, lineH, uiFont, codeFont, textClarity)
-		st.dark, st.spring, st.muted, st.fontSize, st.lineH = tk.Dark, spring, muted, fontSize, lineH
-		st.uiFont, st.codeFont, st.textClarity, st.set = uiFont, codeFont, textClarity, true
-	}
-	remeasureBlocks := styleChanged
-	if !st.sourceReady || st.sourceDark != tk.Dark {
-		previous := st.normalized
-		st.normalized = normalizeMarkdownDirectives(normalizeGitHubMarkdownHTML(src, tk.Dark))
-		if st.large && (previous == "" || !strings.HasPrefix(st.normalized, previous)) {
-			remeasureBlocks = true
+						if strings.TrimSpace(seg.body) != "" {
+							ui.Show(func() bool { return prog.Get() > 0.01 }, func() {
+								nestedProps := p
+								nestedProps.Animated = false
+								nestedProps.Smoothing = 0
+								ui.Column().Key(detKey+"-body").Style(
+									style.Width(style.Fill),
+									style.Padding(6, 12, 10, 26),
+									style.BorderWidth(1, 0, 0, 0),
+									style.BorderColor(func() style.Color {
+										_ = s.pal()
+										return ltheme.TokensOf().BorderSecondary.Alpha(0.6 * clamp01(prog.Get()))
+									}),
+									ui.LiveOpacity(prog),
+									ui.LivePose(func() style.Transform {
+										v := prog.Get()
+										if v < 0.999 {
+											return style.Transform{Y: (1 - v) * -6}
+										}
+										return style.Transform{}
+									}),
+								).Children(func() {
+									s.chatMarkdownWith(t, fmt.Sprintf("%s/det-md-%d", key, i), seg.body, nestedProps, muted, linkBase)
+								})
+							})
+						}
+					})
+				}
+			})
+			return root
 		}
-		st.hasImages = strings.Contains(st.normalized, "![")
-		st.sourceDark, st.sourceReady = tk.Dark, true
 	}
-	o := &st.opts
-	now := c.Now()
-	normSrc := st.normalized
 
-	// Detect ui.List unmount -> remount: if this markdown entry was already rendered before
-	// (persist.seenBefore) and its DOM/element node just mounted fresh (firstMount), snap all
-	// already-present text immediately with zero re-typing or ink-fade replay.
-	mounted := ui.Local(root, "chat-md-mounted", func() *bool { b := false; return &b })
-	firstMount := !**mounted
-	**mounted = true
+	st := &chatMarkdownViewState{}
+	normSrcFn := func() string {
+		raw := srcFn()
+		dark := s.pal().Dark
+		if !st.sourceReady || st.source != raw || st.sourceDark != dark {
+			if st.codeBlocks != nil && !strings.HasPrefix(raw, st.source) {
+				st.codeBlocks = nil
+			}
+			st.source = raw
+			st.sourceDark = dark
+			st.normalized = normalizeMarkdownDirectives(normalizeGitHubMarkdownHTML(raw, dark))
+			st.hasImages = strings.Contains(st.normalized, "![")
+			st.large = len(raw) >= 3072 && strings.Count(raw, "\n") >= 32
+			st.sourceReady = true
+		}
+		return st.normalized
+	}
+
 	persist := s.markdownStreamState(t.ID, key)
-	remounted := firstMount && persist.seenBefore
-	if len(normSrc) > 0 {
+	remounted := persist.seenBefore
+	if len(initSrc) > 0 {
 		persist.seenBefore = true
 	}
 
-	displaySrc := normSrc
-	pacing := false
-	snapped := false
-	sessionSnap := false
-	if v := s.sessions[t.ID]; v != nil {
-		sessionSnap = v.snapStreamOnEnter
-	}
-	snapNow := s.bgResumeSnap || remounted || sessionSnap
-	usePacer := p.Smoothing == lmarkdown.Silky || p.Animated || persist.pacer.liveSeen
-	if usePacer {
-		displaySrc, pacing, snapped = persist.pacer.stepWithOpts(now, normSrc, p.Animated, reduceMotion, snapNow)
-		if pacing {
-			// Pace streaming text reveal at ~60 FPS via c.After instead of pinning
-			// rt.animating=true at 240-500Hz full Markdown re-layouts on high-refresh displays.
-			c.After(16 * time.Millisecond)
+	themeKeyFn := func() chatMarkdownThemeKey {
+		pal := s.pal()
+		fs := p.FontSize
+		if fs <= 0 {
+			_ = s.rxInit().chatFontSize.Get()
+			fs = s.chatFontSize()
+		}
+		return chatMarkdownThemeKey{
+			dark:        pal.Dark,
+			spring:      pal.Spring,
+			muted:       muted,
+			fontSize:    fs,
+			lineH:       lineH,
+			uiFont:      pal.UIFont,
+			codeFont:    pal.CodeFont,
+			textClarity: s.activeWallpaperTextClarity(),
+			reduce:      s.reduceMotion(),
+			full:        p.FullFeaturedCodeBlock,
+			streaming:   useStream && !s.reduceMotion(),
 		}
 	}
-	// streamPacer already paces and snaps to syntax-safe Markdown boundaries (complete
-	// links, table rows, emphasis delimiters, code fences). Give mmd.Stream a 1µs CatchUp
-	// so high-refresh displays (120/144/240Hz) never split an atomic link or table row back
-	// apart mid-frame while still stamping a fresh revealMark for the smooth ink bloom.
-	reveal := mmd.Reveal{Unit: mmd.ByCharacter, CatchUp: 1 * time.Microsecond, Fade: 360 * time.Millisecond}
-	switch p.Smoothing {
-	case lmarkdown.Realtime:
-		reveal.Fade = 200 * time.Millisecond
-	case lmarkdown.Silky:
-		reveal.Fade = 680 * time.Millisecond
+	var timelineScroll *ui.ScrollState
+	if session := s.sessions[t.ID]; session != nil {
+		timelineScroll = session.timelineScroll
 	}
-	if reduceMotion || snapped || snapNow {
-		persist.fadeUntil = time.Time{}
-		reveal = mmd.Reveal{Unit: mmd.AtOnce, Fade: -1}
-	} else if len(displaySrc) > persist.lastLen && (p.Animated || persist.pacer.liveSeen) {
-		persist.fadeUntil = now.Add(reveal.Fade)
-	}
-	persist.lastLen = len(displaySrc)
-	fading := !reduceMotion && !persist.fadeUntil.IsZero() && now.Before(persist.fadeUntil)
-	if fading {
-		// Markdown drives visible ink fades. The deadline also clears our reveal
-		// flag when the renderer has no visible span to animate.
-		c.After(persist.fadeUntil.Sub(now))
-	} else {
-		persist.fadeUntil = time.Time{}
-	}
-	o.Reveal = &reveal
-	o.LinkIcon = fileLinkInlineIcon
+	large := ui.NewMemo(func() bool {
+		if timelineScroll == nil {
+			return false
+		}
+		normSrcFn()
+		return st.large
+	})
+	viewport := st.viewport.watch(root, timelineScroll, large.Get, func() bool {
+		return useStream && !doneFn() && !s.reduceMotion()
+	}, themeKeyFn)
+
 	openLink := func(dest string) {
 		s.openMarkdownLinkFrom(t, linkBase, dest)
 	}
-	o.OnLink = openLink
-	o.LinkMenu = func(m *ui.Menu, dest string) {
-		if parsed, ok := parseFileLinkDest(dest); ok {
-			absPath, _, _ := resolveFilePathForThread(parsed.Path, linkBase)
-			if isLocalWebDocument(absPath) {
-				if m.Item(s.tr("Open in browser")).Chosen() {
-					openLink(dest)
-				}
-				_, relPath, inWT := resolveFilePathForThread(absPath, t.Worktree)
-				if inWT && t.ID != "" && m.Item(s.tr("Open source")).Chosen() {
-					s.prefs.ShowWorkspace = true
-					s.openWorkspacePage(wsPageFiles)
-					s.openFileEditor(t.ID, relPath)
-				}
-			} else if absPath != "" && isPreviewableImagePath(absPath) {
-				if m.Item(s.tr("Preview image")).Chosen() {
-					s.openImageFile(absPath, "")
-				}
-			} else if filepath.IsAbs(absPath) && t.ID != "" {
-				if m.Item(s.tr("Open file")).Chosen() {
-					openLink(dest)
-				}
-			}
-			if filepath.IsAbs(absPath) && m.Item(s.tr("Open with default app")).Chosen() {
-				s.openFileWithDefaultApp(absPath)
-			}
-			if m.Item(s.tr("Copy path")).Chosen() {
-				copyVal := absPath
-				if copyVal == "" {
-					copyVal = parsed.Path
-				}
-				c.WriteClipboard(copyVal)
-			}
-			if absPath != "" {
-				if m.Item(s.tr("Reveal in Finder")).Chosen() {
-					s.revealFileInOS(absPath)
-				}
-			}
-			m.Separator()
-		}
-		m.EditItems()
-	}
-
 	resolveLocalImg := func(raw string) string {
 		dest := strings.TrimSpace(raw)
 		if dest == "" {
@@ -1275,116 +1311,182 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 		}
 		return ""
 	}
-	o.LoadImage = func(dest string) (ui.ImageSource, error) {
-		if isRemoteImageURL(dest) {
-			src, _, st := s.loadRemoteMarkdownImage(dest)
-			if st == remoteImgReady && src != nil {
-				return src, nil
-			}
-			return nil, os.ErrNotExist
-		}
-		abs := resolveLocalImg(dest)
-		if abs == "" {
-			return nil, os.ErrNotExist
-		}
-		src, _, err := s.loadPreviewImageRender(abs)
-		if src == nil && err == nil {
-			return nil, os.ErrNotExist
-		}
-		return src, err
-	}
-	streamNow := (p.Animated || pacing || fading) && !reduceMotion
-	windowBlocks := st.large && s.sessions[t.ID] != nil
-	canSkip := windowBlocks && st.viewport.canSkip(c, root, s.sessions[t.ID], remeasureBlocks, streamNow)
-	o.Block = func(bc *ui.Context, d *mdparser.Document, blockIdx int) bool {
-		b := d.Block(blockIdx)
-		if windowBlocks && st.viewport.placeholder(bc, d, b, canSkip, st.hasImages, streamNow) {
-			return true
-		}
-		if !st.hasImages || b.Kind != mdparser.Paragraph {
-			return false
-		}
-		inlines := d.Inlines(blockIdx)
-		if len(inlines) == 0 {
-			return false
-		}
-		type mdImgRef struct {
-			abs     string
-			imgURL  string
-			linkURL string
-			alt     string
-			src     ui.ImageSource
-			size    int64
-			remote  bool
-			state   remoteImageState
-		}
-		var refs []mdImgRef
-		parseImgNode := func(imgIdx int, linkDest string) (mdImgRef, bool) {
-			n := &inlines[imgIdx]
-			if n.Kind != mdparser.Image || n.Pending {
-				return mdImgRef{}, false
-			}
-			alt := strings.TrimSpace(mdparser.PlainText(inlines[imgIdx+1 : n.Next]))
-			if isRemoteImageURL(n.Dest) {
-				src, sz, st := s.loadRemoteMarkdownImage(n.Dest)
-				if alt == "" {
-					alt = path.Base(strings.Split(n.Dest, "?")[0])
-				}
-				return mdImgRef{
-					imgURL:  n.Dest,
-					linkURL: linkDest,
-					alt:     alt,
-					src:     src,
-					size:    sz,
-					remote:  true,
-					state:   st,
-				}, true
-			}
-			abs := resolveLocalImg(n.Dest)
-			if abs == "" {
-				return mdImgRef{}, false
-			}
-			if alt == "" {
-				alt = filepath.Base(abs)
-			}
-			src, sz, _ := s.loadPreviewImageRender(abs)
-			return mdImgRef{
-				abs:     abs,
-				linkURL: linkDest,
-				alt:     alt,
-				src:     src,
-				size:    sz,
-			}, true
-		}
 
-		for k := 0; k < len(inlines); k = inlines[k].Next {
-			n := &inlines[k]
-			switch n.Kind {
-			case mdparser.Image:
-				ref, ok := parseImgNode(k, "")
-				if !ok {
+	revealed := ui.NewSignal(true)
+	var mounted bool
+	type renderKey struct {
+		theme  chatMarkdownThemeKey
+		large  bool
+		window *markdownBlockWindow
+	}
+	root.Children(func() {
+		// Block hooks rerun on source edits. Swap the Markdown view only when
+		// the set of measured placeholders changes, keeping the chat row mounted.
+		ui.DynamicOn(func() renderKey {
+			return renderKey{themeKeyFn(), large.Get(), viewport.Get()}
+		}, func(keyState renderKey) {
+			tkKey := keyState.theme
+			window := keyState.window
+			if window != nil && window.theme != tkKey {
+				window = nil
+			}
+			tk := ltheme.TokensOf()
+			o := &mmd.Options{
+				Theme: chatMarkdownThemeForClarity(tk, tkKey.spring, tkKey.muted, tkKey.fontSize, tkKey.lineH, tkKey.uiFont, tkKey.codeFont, tkKey.textClarity),
+			}
+			reveal := mmd.Reveal{Unit: mmd.ByCharacter, CatchUp: 120 * time.Millisecond, Fade: 360 * time.Millisecond}
+			switch p.Smoothing {
+			case lmarkdown.Realtime:
+				reveal.Fade = 200 * time.Millisecond
+			case lmarkdown.Silky:
+				reveal.Fade = 520 * time.Millisecond
+			}
+			sessionSnap := false
+			if v := s.sessions[t.ID]; v != nil {
+				sessionSnap = v.snapStreamOnEnter
+			}
+			if tkKey.reduce || s.bgResumeSnap || remounted || mounted || sessionSnap {
+				reveal = mmd.Reveal{Unit: mmd.AtOnce, Fade: -1}
+			}
+			mounted = true
+			o.Reveal = &reveal
+			o.LinkIcon = fileLinkInlineIcon
+			o.OnLink = openLink
+			o.StyleMenu = func(m *ui.Menu) {
+				styleGlassMenu(m, s.palPeek())
+			}
+			o.LinkMenu = func(m *ui.Menu, dest string) {
+				if parsed, ok := parseFileLinkDest(dest); ok {
+					absPath, _, _ := resolveFilePathForThread(parsed.Path, linkBase)
+					if isLocalWebDocument(absPath) {
+						m.Item(s.tr("Open in browser")).OnClick(func() {
+							openLink(dest)
+						})
+						_, relPath, inWT := resolveFilePathForThread(absPath, t.Worktree)
+						if inWT && t.ID != "" {
+							m.Item(s.tr("Open source")).OnClick(func() {
+								s.setShowWorkspace(true)
+								s.openWorkspacePage(wsPageFiles)
+								s.openFileEditor(t.ID, relPath)
+							})
+						}
+					} else if absPath != "" && isPreviewableImagePath(absPath) {
+						m.Item(s.tr("Preview image")).OnClick(func() {
+							s.openImageFile(absPath, "")
+						})
+					} else if filepath.IsAbs(absPath) && t.ID != "" {
+						m.Item(s.tr("Open file")).OnClick(func() {
+							openLink(dest)
+						})
+					}
+					if filepath.IsAbs(absPath) {
+						m.Item(s.tr("Open with default app")).OnClick(func() {
+							s.openFileWithDefaultApp(absPath)
+						})
+					}
+					m.Item(s.tr("Copy path")).OnClick(func() {
+						copyVal := absPath
+						if copyVal == "" {
+							copyVal = parsed.Path
+						}
+						c.Clipboard().SetText(copyVal)
+					})
+					if absPath != "" {
+						m.Item(s.tr("Reveal in Finder")).OnClick(func() {
+							s.revealFileInOS(absPath)
+						})
+					}
+					m.Separator()
+				}
+				m.EditItems()
+			}
+			o.LoadImage = func(dest string) (ui.ImageSource, error) {
+				if isRemoteImageURL(dest) {
+					src, _, imgSt := s.loadRemoteMarkdownImage(dest)
+					if imgSt == remoteImgReady && src != nil {
+						return src, nil
+					}
+					return nil, os.ErrNotExist
+				}
+				abs := resolveLocalImg(dest)
+				if abs == "" {
+					return nil, os.ErrNotExist
+				}
+				src, _, err := s.loadPreviewImageRender(abs)
+				if src == nil && err == nil {
+					return nil, os.ErrNotExist
+				}
+				return src, err
+			}
+
+			o.Block = func(d *mdparser.Document, blockIdx int) bool {
+				b := d.Block(blockIdx)
+				if keyState.large && st.viewport.placeholder(d, b, window) {
+					return true
+				}
+				if !st.hasImages || b.Kind != mdparser.Paragraph {
 					return false
 				}
-				refs = append(refs, ref)
-			case mdparser.Link:
-				if n.Pending {
+				inlines := d.Inlines(blockIdx)
+				if len(inlines) == 0 {
 					return false
 				}
-				// Match linked images / action badges such as [![Fix in Cursor](img)](url).
-				linkEnd := n.Next
-				innerCount := 0
-				for j := k + 1; j < linkEnd; j = inlines[j].Next {
-					in := &inlines[j]
-					switch in.Kind {
+				type mdImgSpec struct {
+					dest    string
+					linkURL string
+					alt     string
+				}
+				var specs []mdImgSpec
+				parseImgSpec := func(imgIdx int, linkDest string) (mdImgSpec, bool) {
+					n := &inlines[imgIdx]
+					if n.Kind != mdparser.Image || n.Pending {
+						return mdImgSpec{}, false
+					}
+					alt := strings.TrimSpace(mdparser.PlainText(inlines[imgIdx+1 : n.Next]))
+					if !isRemoteImageURL(n.Dest) && resolveLocalImg(n.Dest) == "" {
+						return mdImgSpec{}, false
+					}
+					return mdImgSpec{dest: n.Dest, linkURL: linkDest, alt: alt}, true
+				}
+				for k := 0; k < len(inlines); k = inlines[k].Next {
+					n := &inlines[k]
+					switch n.Kind {
 					case mdparser.Image:
-						ref, ok := parseImgNode(j, n.Dest)
+						sp, ok := parseImgSpec(k, "")
 						if !ok {
 							return false
 						}
-						refs = append(refs, ref)
-						innerCount++
+						specs = append(specs, sp)
+					case mdparser.Link:
+						if n.Pending {
+							return false
+						}
+						linkEnd := n.Next
+						innerCount := 0
+						for j := k + 1; j < linkEnd; j = inlines[j].Next {
+							in := &inlines[j]
+							switch in.Kind {
+							case mdparser.Image:
+								sp, ok := parseImgSpec(j, n.Dest)
+								if !ok {
+									return false
+								}
+								specs = append(specs, sp)
+								innerCount++
+							case mdparser.Text:
+								if strings.TrimSpace(in.Text) != "" {
+									return false
+								}
+							case mdparser.SoftBreak, mdparser.LineBreak:
+							default:
+								return false
+							}
+						}
+						if innerCount == 0 {
+							return false
+						}
 					case mdparser.Text:
-						if strings.TrimSpace(in.Text) != "" {
+						if strings.TrimSpace(n.Text) != "" {
 							return false
 						}
 					case mdparser.SoftBreak, mdparser.LineBreak:
@@ -1392,331 +1494,664 @@ func (s *desktop) chatMarkdownWith(c *ui.Context, t domain.Thread, key, src stri
 						return false
 					}
 				}
-				if innerCount == 0 {
+				if len(specs) == 0 {
 					return false
 				}
-			case mdparser.Text:
-				if strings.TrimSpace(n.Text) != "" {
-					return false
-				}
-			case mdparser.SoftBreak, mdparser.LineBreak:
-			default:
-				return false
-			}
-		}
-		if len(refs) == 0 {
-			return false
-		}
-		var gallery []imageViewerItem
-		galleryIdx := make([]int, len(refs))
-		for i, r := range refs {
-			if r.linkURL == "" && r.src != nil {
-				galleryIdx[i] = len(gallery)
-				pStr := r.abs
-				if pStr == "" {
-					pStr = r.imgURL
-				}
-				originKey := fmt.Sprintf("%s-mdimg-%d-%d", key, blockIdx, i)
-				gallery = append(gallery, imageViewerItem{Path: pStr, Name: r.alt, Src: r.src, SizeBytes: r.size, OriginKey: originKey, OriginRadius: 10})
-			} else {
-				galleryIdx[i] = -1
-			}
-		}
-		ui.Row(bc.Key(fmt.Sprintf("%s-mdimgs-%d", key, blockIdx))).Wrap().Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).Margin(4, 0).Children(func() {
-			for idx, r := range refs {
-				i := idx
-				ref := r
-				if ref.src == nil {
-					// While loading or offline, render linked badges (like "Fix in Cursor" / "Fix in Web")
-					// as sleek clickable glass pills instead of raw HTML or broken boxes!
-					pill := ui.ButtonBase(bc.Key(fmt.Sprintf("%s-mdimg-fb-%d-%d", key, blockIdx, i))).Label(ref.alt).
-						Height(28).Padding(0, 10).Gap(6).Radius(8).AlignItems(ui.Center).
-						Background(tk.FillSecondary).Border(1, tk.BorderSecondary).Transition(ui.ElementTransition{Duration: 150 * time.Millisecond})
-					if ref.linkURL != "" {
-						pill.Cursor(ui.CursorPointer)
-						if pill.Hovered() {
-							pill.Background(tk.FillTertiary)
+
+				ui.Dynamic(func() {
+					_ = remoteMarkdownImgRev.Get()
+					type mdImgRef struct {
+						abs     string
+						imgURL  string
+						linkURL string
+						alt     string
+						src     ui.ImageSource
+						size    int64
+					}
+					refs := make([]mdImgRef, 0, len(specs))
+					for _, sp := range specs {
+						if isRemoteImageURL(sp.dest) {
+							src, sz, _ := s.loadRemoteMarkdownImage(sp.dest)
+							alt := sp.alt
+							if alt == "" {
+								alt = path.Base(strings.Split(sp.dest, "?")[0])
+							}
+							refs = append(refs, mdImgRef{imgURL: sp.dest, linkURL: sp.linkURL, alt: alt, src: src, size: sz})
+							continue
+						}
+						abs := resolveLocalImg(sp.dest)
+						alt := sp.alt
+						if alt == "" {
+							alt = filepath.Base(abs)
+						}
+						src, sz, _ := s.loadPreviewImageRender(abs)
+						refs = append(refs, mdImgRef{abs: abs, linkURL: sp.linkURL, alt: alt, src: src, size: sz})
+					}
+					var gallery []imageViewerItem
+					galleryIdx := make([]int, len(refs))
+					for i, r := range refs {
+						if r.linkURL == "" && r.src != nil {
+							galleryIdx[i] = len(gallery)
+							pStr := r.abs
+							if pStr == "" {
+								pStr = r.imgURL
+							}
+							originKey := fmt.Sprintf("%s-mdimg-%d-%d", key, blockIdx, i)
+							gallery = append(gallery, imageViewerItem{Path: pStr, Name: r.alt, Src: r.src, SizeBytes: r.size, OriginKey: originKey, OriginRadius: 10})
+						} else {
+							galleryIdx[i] = -1
 						}
 					}
-					pill.Children(func() {
-						ic := kubai.Image()
-						if ref.linkURL != "" {
-							ic = kubai.ExternalLink()
+					ui.Row().Key(fmt.Sprintf("%s-mdimgs-%d", key, blockIdx)).Style(style.Wrap(true), style.Gap(8), style.Align(style.Center), style.AlignSelf(style.Stretch), style.Margin(4, 0)).Children(func() {
+						for idx, r := range refs {
+							i := idx
+							ref := r
+							if ref.src == nil {
+								pillAttrs := []style.Attr{
+									style.Height(28),
+									style.Padding(0, 10),
+									style.Gap(6),
+									style.Radius(8),
+									style.Align(style.Center),
+									style.BorderWidth(1),
+									s.palStyle(func(pal palette) style.Attr {
+										curTk := ltheme.TokensOf()
+										a := []style.Attr{
+											style.Background(curTk.FillSecondary),
+											style.BorderColor(curTk.BorderSecondary),
+										}
+										if ref.linkURL != "" {
+											a = append(a, style.Cursor(style.CursorPointer), style.Hover(style.Background(curTk.FillTertiary)))
+										}
+										if !s.reduceMotion() {
+											a = append(a, ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut}, Position: true, Size: true, Colors: true, Shadow: true}))
+										}
+										return style.Of(a...)
+									}),
+								}
+								pill := ui.ButtonBase().Key(fmt.Sprintf("%s-mdimg-fb-%d-%d", key, blockIdx, i)).Label(ref.alt).Style(pillAttrs...)
+								pill.Children(func() {
+									ic := kubai.Image()
+									if ref.linkURL != "" {
+										ic = kubai.ExternalLink()
+									}
+									ui.Icon(ic).Style(style.FontSize(12.5), style.TextColor(func() style.Color {
+										_ = s.pal()
+										return ltheme.TokensOf().TextSecondary
+									}), style.NoShrink(true))
+									ui.Text(ref.alt).Style(style.FontSize(12), style.FontWeight(560), style.TextColor(func() style.Color {
+										_ = s.pal()
+										return ltheme.TokensOf().Text
+									}), style.SingleLine(true))
+								})
+								if ref.linkURL != "" {
+									pill.OnClick(func() { openLink(ref.linkURL) })
+								}
+								continue
+							}
+							iw, ih := ui.ImageSize(ref.src)
+							dispW, dispH := iw, ih
+							if hw, hh, hasHint := lookupMarkdownImageSizeHint(ref.imgURL); hasHint {
+								switch {
+								case hw > 0 && hh > 0:
+									dispW, dispH = hw, hh
+								case hw > 0 && iw > 0 && ih > 0:
+									dispW, dispH = hw, ih*(hw/iw)
+								case hh > 0 && iw > 0 && ih > 0:
+									dispW, dispH = iw*(hh/ih), hh
+								}
+							}
+							if dispW <= 0 || dispH <= 0 {
+								dispW, dispH = 120, 28
+							}
+							isCompactBadge := dispH <= 44 && dispW <= 260
+							maxW, maxH := float32(480), float32(320)
+							if len(refs) > 1 && !isCompactBadge {
+								maxW, maxH = 260, 200
+							}
+							if scale := min(maxW/dispW, maxH/dispH, 1); scale < 1 {
+								dispW *= scale
+								dispH *= scale
+							}
+							rad := float32(10)
+							if isCompactBadge {
+								rad = 6
+							}
+							cur := style.CursorZoomIn
+							if ref.linkURL != "" {
+								cur = style.CursorPointer
+							}
+							originKey := fmt.Sprintf("%s-mdimg-%d-%d", key, blockIdx, i)
+							imgHov := ui.NewSignal(false)
+							btn := ui.ButtonBase().Key(originKey).Label(ref.alt).
+								Style(
+									style.Width(dispW),
+									style.Height(dispH),
+									style.Radius(rad),
+									style.Overflow(style.Clip),
+									style.Cursor(cur),
+									s.palStyle(func(pal palette) style.Attr {
+										curTk := ltheme.TokensOf()
+										a := []style.Attr{}
+										if !isCompactBadge {
+											a = append(a, style.Background(curTk.FillQuaternary), style.BorderWidth(1), style.BorderColor(curTk.BorderSecondary))
+										}
+										if !s.reduceMotion() {
+											a = append(a,
+												ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 140 * time.Millisecond, Ease: ui.EaseOut}, Position: true, Size: true, Colors: true, Shadow: true}),
+												style.Pressed(style.Scale(0.96)),
+											)
+										}
+										return style.Of(a...)
+									}),
+								).
+								OnHover(imgHov.Set)
+							if ref.linkURL == "" {
+								s.registerImageOrigin(originKey, btn, rad)
+							}
+							srcCopy := ref.src
+							btn.Children(func() {
+								ui.Image(func() ui.ImageSource { return srcCopy }).
+									Fit(ui.Contain).
+									Style(
+										style.Width(style.Fill),
+										style.Height(style.Fill),
+										ui.LiveOpacity(func() float32 {
+											if ref.linkURL != "" {
+												return 1
+											}
+											_ = s.rxInit().imageViewerRev.Get()
+											if s.isImageOriginHidden(originKey, s.reduceMotion()) {
+												return 0
+											}
+											return 1
+										}),
+									).
+									Label(ref.alt)
+								if !isCompactBadge && ref.linkURL == "" {
+									ui.Show(imgHov.Get, func() {
+										ui.Row().Style(
+											style.Position(style.Absolute),
+											style.Top(8),
+											style.Right(8),
+											style.Width(26),
+											style.Height(26),
+											style.Radius(7),
+											style.Align(style.Center),
+											style.Justify(style.Center),
+											style.Background(style.RGBA(15, 23, 42, 0.72)),
+										).Children(func() {
+											ui.Icon(kubai.Maximize2()).Style(style.FontSize(13), style.TextColor(style.RGB(255, 255, 255)))
+										})
+									})
+								}
+							}).OnClick(func() {
+								if ref.linkURL != "" {
+									openLink(ref.linkURL)
+								} else if gi := galleryIdx[i]; gi >= 0 && gi < len(gallery) {
+									s.openImageViewerWithOrigin(gallery, gi, btn.FocusVisible())
+								}
+							})
 						}
-						ui.Icon(bc, ic).FontSize(12.5).TextColor(tk.TextSecondary).Shrink(0)
-						ui.Text(bc, ref.alt).FontSize(12).FontWeight(560).TextColor(tk.Text).SingleLine()
 					})
-					if ref.linkURL != "" {
-						pill.OnClick(func() { openLink(ref.linkURL) })
+				})
+				return true
+			}
+
+			codeSize := o.Theme.FontSize * 0.875
+			full := tkKey.full
+			o.CodeBlock = func(b *mmd.CodeBlockView) {
+				initBody := ui.Untrack(b.Code)
+				if s.markdownMermaid(b, initBody, mermaidCardOptions{
+					Key:          key,
+					Tokens:       tk,
+					Spring:       tkKey.spring,
+					CodeFont:     tkKey.codeFont,
+					CodeSize:     codeSize,
+					ReduceMotion: tkKey.reduce,
+					Full:         full,
+				}) {
+					return
+				}
+				var saved *markdownCodeState
+				if timelineScroll != nil {
+					if st.codeBlocks == nil {
+						st.codeBlocks = make(map[int]*markdownCodeState)
 					}
-					continue
-				}
-				iw, ih := ui.ImageSize(ref.src)
-				dispW, dispH := iw, ih
-				if hw, hh, hasHint := lookupMarkdownImageSizeHint(ref.imgURL); hasHint {
-					switch {
-					case hw > 0 && hh > 0:
-						dispW, dispH = hw, hh
-					case hw > 0 && iw > 0 && ih > 0:
-						dispW, dispH = hw, ih*(hw/iw)
-					case hh > 0 && iw > 0 && ih > 0:
-						dispW, dispH = iw*(hh/ih), hh
+					lineKey := b.SourceLine()
+					saved = st.codeBlocks[lineKey]
+					if saved == nil {
+						saved = &markdownCodeState{
+							scroll:    ui.NewScrollState(),
+							collapsed: ui.NewSignal(false),
+						}
+						st.codeBlocks[lineKey] = saved
 					}
 				}
-				if dispW <= 0 || dispH <= 0 {
-					dispW, dispH = 120, 28
-				}
-				isCompactBadge := dispH <= 44 && dispW <= 260
-				maxW, maxH := float32(480), float32(320)
-				if len(refs) > 1 && !isCompactBadge {
-					maxW, maxH = 260, 200
-				}
-				if scale := min(maxW/dispW, maxH/dispH, 1); scale < 1 {
-					dispW *= scale
-					dispH *= scale
-				}
-				rad := float32(10)
-				if isCompactBadge {
-					rad = 6
-				}
-				cur := ui.CursorZoomIn
-				if ref.linkURL != "" {
-					cur = ui.CursorPointer
-				}
-				originKey := fmt.Sprintf("%s-mdimg-%d-%d", key, blockIdx, i)
-				btn := ui.ButtonBase(bc.Key(originKey)).Label(ref.alt).
-					Size(dispW, dispH).Radius(rad).Clip().Cursor(cur).Transition(ui.ElementTransition{Duration: 140 * time.Millisecond})
-				if !isCompactBadge {
-					btn.Background(tk.FillQuaternary).Border(1, tk.BorderSecondary)
-				}
-				if !reduceMotion && btn.Pressed() {
-					btn.Scale(0.96, 0.96)
-				}
-				if ref.linkURL == "" {
-					s.registerImageOrigin(originKey, btn, rad)
-				}
-				hideOrigin := ref.linkURL == "" && s.isImageOriginHidden(originKey, reduceMotion)
-				btn.Children(func() {
-					imgEl := ui.Image(bc, ref.src).Fill().Fit(ui.Contain).Label(ref.alt)
-					if hideOrigin {
-						imgEl.Opacity(0)
+				drawCode := func(codeKey string, lineHeight, padV, padH float32) ui.Element {
+					el := renderSyntaxCodeReactive(
+						codeKey,
+						b.Code,
+						b.Language,
+						func() string { return tkKey.codeFont },
+						codeSize,
+						lineHeight,
+						false,
+						padV,
+						padH,
+					)
+					if saved != nil && saved.scroll != nil {
+						el.TrackScroll(saved.scroll)
 					}
-					if btn.Hovered() && !isCompactBadge && ref.linkURL == "" {
-						ui.Row(bc).Absolute().Top(8).Right(8).Size(26, 26).Radius(7).Center().
-							Background(ui.RGBA(15, 23, 42, 0.72)).Children(func() {
-							ui.Icon(bc, kubai.Maximize2()).FontSize(13).TextColor(ui.RGB(255, 255, 255))
+					return el
+				}
+				langLabel := code.LanguageName(b.Language)
+				if strings.TrimSpace(langLabel) == "" {
+					langLabel = "Code"
+				}
+
+				initTrimmed := strings.TrimRight(initBody, "\n")
+				if !full && !ui.Untrack(b.Open) && !strings.Contains(initTrimmed, "\n") && utf8.RuneCountInString(initTrimmed) <= 32 {
+					copiedSig := ui.NewSignal(false)
+					var cancelCopy func()
+					ui.OnCleanup(func() {
+						if cancelCopy != nil {
+							cancelCopy()
+						}
+					})
+					snip := ui.Row().Style(
+						style.AlignSelf(style.Stretch),
+						style.Align(style.Center),
+						style.Gap(8),
+						style.Height(36),
+						style.Padding(0, 8, 0, 12),
+						style.Radius(tk.BorderRadius),
+						style.Overflow(style.Clip),
+						style.Background(func() style.Color {
+							_ = s.pal()
+							return ltheme.TokensOf().FillTertiary
+						}),
+					)
+					snip.Children(func() {
+						drawCode("snip-code", 1.4, 0, 0).Style(style.Grow(1), style.MinWidth(0))
+						copyBtn := ui.ButtonBase().Label(s.trSig("Copy")).Style(
+							style.Width(24),
+							style.Height(24),
+							style.Radius(6),
+							style.Align(style.Center),
+							style.Justify(style.Center),
+							style.NoShrink(true),
+							style.Cursor(style.CursorPointer),
+							s.palStyle(func(pal palette) style.Attr {
+								return style.Hover(style.Background(ltheme.TokensOf().FillSecondary))
+							}),
+						)
+						copyBtn.Children(func() {
+							ui.Icon(func() *ui.SVG {
+								if copiedSig.Get() {
+									return kubai.Check()
+								}
+								return kubai.Copy()
+							}).Style(
+								style.FontSize(12),
+								style.TextColor(func() style.Color {
+									_ = s.pal()
+									curTk := ltheme.TokensOf()
+									if copiedSig.Get() {
+										return curTk.Success
+									}
+									return curTk.TextSecondary
+								}),
+							)
+						}).OnClick(func() {
+							c.Clipboard().SetText(strings.TrimRight(ui.Untrack(b.Code), "\n"))
+							copiedSig.Set(true)
+							if cancelCopy != nil {
+								cancelCopy()
+							}
+							cancelCopy = c.After(1600*time.Millisecond, func() {
+								copiedSig.Set(false)
+							})
+						})
+					})
+					return
+				}
+
+				if tkKey.spring && !tkKey.dark && full {
+					copiedSig := ui.NewSignal(false)
+					var cancelCopy func()
+					ui.OnCleanup(func() {
+						if cancelCopy != nil {
+							cancelCopy()
+						}
+					})
+					card := ui.Column().Style(
+						style.Width(style.Fill),
+						style.Radius(11),
+						style.Overflow(style.Clip),
+						style.Background(style.Hex("#FFFFFF")),
+						style.BorderWidth(1),
+						style.BorderColor(style.Hex("#E2DED2")),
+						style.Shadow(style.BoxShadow{X: 0, Y: 3, Blur: 10, Spread: 0, Color: style.RGBA(36, 42, 53, 0.04)}),
+					)
+					card.Children(func() {
+						hdr := ui.Row().Style(style.Width(style.Fill), style.Height(30), style.Padding(0, 10, 0, 12), style.Gap(7), style.Align(style.Center))
+						hdr.Draw(func(pt *ui.Painter, r ui.Rect) {
+							pt.FillGradient(r, ui.LinearGradient{
+								Angle: 90,
+								Stops: []ui.GradientStop{
+									{Color: style.Hex("#F8F6F0"), At: 0},
+									{Color: style.Hex("#F1FAF8"), At: 1},
+								},
+							}, 0)
+							pt.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, style.Hex("#ECE8DD"), 0)
+						})
+						hdr.Children(func() {
+							// Antique brass gold dot (v2 Light Porcelain Code Header)
+							ui.Box().Style(style.Width(6.5), style.Height(6.5), style.Radius(3.25), style.Background(style.Hex("#B8904C")), style.NoShrink(true))
+							ui.Text(langLabel).Style(style.Font(tkKey.codeFont), style.FontSize(11), style.FontWeight(560), style.TextColor(tk.TextSecondary), style.SingleLine(true))
+							ui.Spacer()
+							copyBtn := ui.ButtonBase().Label(s.trSig("Copy")).Style(
+								style.Height(22),
+								style.Padding(0, 7),
+								style.Gap(4),
+								style.Radius(5),
+								style.Align(style.Center),
+								style.Cursor(style.CursorPointer),
+								style.Hover(style.Background(style.Hex("#EEEBE0"))),
+							)
+							copyBtn.Children(func() {
+								ui.Icon(func() *ui.SVG {
+									if copiedSig.Get() {
+										return kubai.Check()
+									}
+									return kubai.Copy()
+								}).Style(
+									style.FontSize(11),
+									style.TextColor(func() style.Color {
+										if copiedSig.Get() {
+											return style.Hex("#117A6D")
+										}
+										return style.Hex("#60697A")
+									}),
+									style.NoShrink(true),
+								)
+							}).OnClick(func() {
+								c.Clipboard().SetText(ui.Untrack(b.Code))
+								copiedSig.Set(true)
+								if cancelCopy != nil {
+									cancelCopy()
+								}
+								cancelCopy = c.After(1600*time.Millisecond, func() {
+									copiedSig.Set(false)
+								})
+							})
+						})
+						ui.Box().Style(style.Width(style.Fill)).Children(func() {
+							drawCode("sc-body", 1.58, 12, 14)
+						})
+					})
+					return
+				}
+
+				copiedSig := ui.NewSignal(false)
+				var cancelCopy func()
+				ui.OnCleanup(func() {
+					if cancelCopy != nil {
+						cancelCopy()
+					}
+				})
+				openSig := ui.NewSignal(true)
+				if saved != nil && saved.collapsed != nil {
+					openSig.Set(!saved.collapsed.Peek())
+				}
+				codeOpenFn := func() bool {
+					if !full {
+						return true
+					}
+					return openSig.Get()
+				}
+				codeProg := s.animatedDisclosureProgress(codeOpenFn, s.reduceMotion)
+
+				card := ui.Column().Style(
+					style.AlignSelf(style.Stretch),
+					style.Radius(tk.BorderRadius),
+					style.Overflow(style.Clip),
+					style.BorderWidth(1),
+					s.palStyle(func(pal palette) style.Attr {
+						curTk := ltheme.TokensOf()
+						return style.Of(style.Background(curTk.FillQuaternary), style.BorderColor(curTk.BorderSecondary))
+					}),
+				)
+				card.Children(func() {
+					if full {
+						hdrRow := ui.Row().Style(
+							style.AlignSelf(style.Stretch),
+							style.Height(32),
+							style.Padding(0, 8, 0, 12),
+							style.Gap(6),
+							style.Align(style.Center),
+							style.Dynamic(func() style.Attr {
+								pr := codeProg.Get()
+								if pr <= 0.05 {
+									return style.Of()
+								}
+								_ = s.pal()
+								return style.Of(style.BorderWidth(0, 0, 1, 0), style.BorderColor(ltheme.TokensOf().BorderSecondary.Alpha(clamp01(pr))))
+							}),
+						)
+						hdrRow.Children(func() {
+							ui.Text(langLabel).Style(
+								style.Font(tkKey.codeFont),
+								style.FontSize(11.5),
+								style.FontWeight(540),
+								style.TextColor(func() style.Color {
+									_ = s.pal()
+									return ltheme.TokensOf().TextSecondary
+								}),
+								style.SingleLine(true),
+							)
+							ui.Spacer()
+							copyBtn := ui.ButtonBase().Label(s.trSig("Copy")).Style(
+								style.Height(22),
+								style.Padding(0, 7),
+								style.Gap(4),
+								style.Radius(5),
+								style.Align(style.Center),
+								style.Cursor(style.CursorPointer),
+								s.palStyle(func(pal palette) style.Attr {
+									return style.Hover(style.Background(ltheme.TokensOf().FillSecondary))
+								}),
+							)
+							copyBtn.Children(func() {
+								ui.Icon(func() *ui.SVG {
+									if copiedSig.Get() {
+										return kubai.Check()
+									}
+									return kubai.Copy()
+								}).Style(
+									style.FontSize(11.5),
+									style.TextColor(func() style.Color {
+										_ = s.pal()
+										curTk := ltheme.TokensOf()
+										if copiedSig.Get() {
+											return curTk.Success
+										}
+										return curTk.TextSecondary
+									}),
+									style.NoShrink(true),
+								)
+							}).OnClick(func() {
+								c.Clipboard().SetText(ui.Untrack(b.Code))
+								copiedSig.Set(true)
+								if cancelCopy != nil {
+									cancelCopy()
+								}
+								cancelCopy = c.After(1600*time.Millisecond, func() {
+									copiedSig.Set(false)
+								})
+							})
+							toggleBtn := ui.ButtonBase().Label(s.trSig("Toggle code block")).Style(
+								style.Width(22),
+								style.Height(22),
+								style.Radius(5),
+								style.Align(style.Center),
+								style.Justify(style.Center),
+								style.Cursor(style.CursorPointer),
+								s.palStyle(func(pal palette) style.Attr {
+									return style.Hover(style.Background(ltheme.TokensOf().FillSecondary))
+								}),
+							)
+							toggleBtn.Children(func() {
+								ui.Icon(kubai.ChevronRight()).Style(
+									style.FontSize(12),
+									style.TextColor(func() style.Color {
+										_ = s.pal()
+										return ltheme.TokensOf().TextSecondary
+									}),
+									ui.LivePose(func() style.Transform {
+										return style.Transform{Rotate: 90 * codeProg.Get()}
+									}),
+								)
+							}).OnClick(func() {
+								next := !openSig.Peek()
+								openSig.Set(next)
+								if saved != nil && saved.collapsed != nil {
+									saved.collapsed.Set(!next)
+								}
+							})
 						})
 					}
-				}).OnClick(func() {
-					if ref.linkURL != "" {
-						openLink(ref.linkURL)
-					} else if gi := galleryIdx[i]; gi >= 0 && gi < len(gallery) {
-						s.openImageViewerWithOrigin(gallery, gi, btn.FocusVisible())
-					}
+					s.animatedDisclosureBody("cb-body-fold", codeOpenFn, codeProg, func() {
+						drawCode("cb-body", 1.58, 12, 14)
+					})
 				})
 			}
-		})
-		return true
-	}
 
-	// The Markdown renderer adds a layout container to every block when a
-	// block override is installed. Only image galleries need that override.
-	if !st.hasImages && !windowBlocks {
-		o.Block = nil
-	}
-	codeSize := o.Theme.FontSize * 0.875
-	full := p.FullFeaturedCodeBlock
-	o.CodeBlock = func(c *ui.Context, b *mmd.CodeBlockView) {
-		body := b.Code()
-		if s.markdownMermaid(c, b, body, mermaidCardOptions{
-			Key:          key,
-			Tokens:       tk,
-			Spring:       spring,
-			CodeFont:     codeFont,
-			CodeSize:     codeSize,
-			ReduceMotion: reduceMotion,
-			Full:         full,
-		}) {
-			return
-		}
-		trimmed := strings.TrimRight(body, "\n")
-		var saved *markdownCodeState
-		if windowBlocks {
-			if st.codeBlocks == nil {
-				st.codeBlocks = make(map[int]*markdownCodeState)
+			var mdView *mmd.ViewElement
+			if tkKey.streaming {
+				mdView = mmd.Stream(normSrcFn, doneFn, o)
+			} else {
+				mdView = mmd.View(normSrcFn, o)
 			}
-			saved = st.codeBlocks[b.Index]
-			if saved == nil {
-				saved = &markdownCodeState{}
-				st.codeBlocks[b.Index] = saved
-			}
-		}
-		drawCode := func(key, source string, lineHeight, padV, padH float32) ui.Element {
-			el := renderSyntaxCode(c, key, source, b.Language, codeFont, codeSize, lineHeight, false, padV, padH)
-			if saved != nil {
-				el.TrackScroll(&saved.scroll)
-			}
-			return el
-		}
-		langLabel := code.LanguageName(b.Language)
-		if strings.TrimSpace(langLabel) == "" {
-			langLabel = "Code"
-		}
-		if !full && !strings.Contains(trimmed, "\n") && utf8.RuneCountInString(trimmed) <= 32 {
-			snip := ui.Row(c).AlignSelf(ui.Stretch).AlignItems(ui.Center).Gap(8).Height(36).Padding(0, 8, 0, 12).
-				Radius(tk.BorderRadius).Clip().Background(tk.FillTertiary)
-			copiedAt := ui.Local(snip, "snip-copied", func() time.Time { return time.Time{} })
-			snip.Children(func() {
-				drawCode("snip-code", trimmed, 1.4, 0, 0).Grow(1).MinWidth(0)
-				copied := !copiedAt.IsZero() && c.Now().Sub(*copiedAt) < 1600*time.Millisecond
-				copyCol := tk.TextSecondary
-				copyIcon := kubai.Copy()
-				if copied {
-					copyCol = tk.Success
-					copyIcon = kubai.Check()
-				}
-				copyBtn := ui.ButtonBase(c).Label(s.tr("Copy")).Size(24, 24).Radius(6).Center().Shrink(0).Cursor(ui.CursorPointer)
-				if copyBtn.Hovered() {
-					copyBtn.Background(tk.FillSecondary)
-				}
-				copyBtn.Children(func() {
-					ui.Icon(c, copyIcon).FontSize(12).TextColor(copyCol)
-				}).OnClick(func() {
-					c.WriteClipboard(trimmed)
-					*copiedAt = c.Now()
-				})
-			})
-			return
-		}
-		if spring && !tk.Dark && full {
-			card := ui.Column(c).FillWidth().Radius(11).Clip().Background(ui.Hex("#FFFFFF")).
-				Border(1, ui.Hex("#E2DED2")).Shadow(0, 3, 10, 0, ui.RGBA(36, 42, 53, 0.04))
-			copiedAt := ui.Local(card, "sc-copied", func() time.Time { return time.Time{} })
-			card.Children(func() {
-				hdr := ui.Row(c).FillWidth().Height(30).Padding(0, 10, 0, 12).Gap(7).AlignItems(ui.Center)
-				hdr.Draw(func(pt *ui.Painter, r ui.Rect) {
-					pt.FillGradient(r, ui.LinearGradient{
-						Angle: 90,
-						Stops: []ui.GradientStop{
-							{Color: ui.Hex("#F8F6F0"), At: 0},
-							{Color: ui.Hex("#F1FAF8"), At: 1},
-						},
-					}, 0)
-					pt.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, ui.Hex("#ECE8DD"), 0)
-				})
-				hdr.Children(func() {
-					// Antique brass gold dot (v2 Light Porcelain Code Header)
-					ui.Box(c).Size(6.5, 6.5).Radius(3.25).Background(ui.Hex("#B8904C")).Shrink(0)
-					ui.Text(c, langLabel).Font(codeFont).FontSize(11).FontWeight(560).TextColor(tk.TextSecondary).SingleLine()
-					ui.Spacer(c)
-					copied := !copiedAt.IsZero() && c.Now().Sub(*copiedAt) < 1600*time.Millisecond
-					copyBtn := ui.ButtonBase(c).Label(s.tr("Copy")).Height(22).Padding(0, 7).Gap(4).Radius(5).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer)
-					if copyBtn.Hovered() {
-						copyBtn.Background(ui.Hex("#EEEBE0"))
-					}
-					copyCol := ui.Hex("#60697A")
-					copyIcon := kubai.Copy()
-					if copied {
-						copyCol = ui.Hex("#117A6D")
-						copyIcon = kubai.Check()
-					}
-					copyBtn.Children(func() {
-						ui.Icon(c, copyIcon).FontSize(11).TextColor(copyCol).Shrink(0)
-					}).OnClick(func() {
-						c.WriteClipboard(body)
-						*copiedAt = c.Now()
-					})
-				})
-				ui.Box(c).FillWidth().Children(func() {
-					drawCode("sc-body", body, 1.58, 12, 14)
-				})
-			})
-			return
-		}
-		card := ui.Column(c).AlignSelf(ui.Stretch).Radius(tk.BorderRadius).Clip().
-			Background(tk.FillQuaternary).Border(1, tk.BorderSecondary)
-		copiedAt := ui.Local(card, "cb-copied", func() time.Time { return time.Time{} })
-		open := ui.Local(card, "cb-open", func() bool { return true })
-		if saved != nil {
-			*open = !saved.collapsed
-		}
-		codeOpen := !full || *open
-		codeProg := s.animatedDisclosureProgress(card, "cb-fold", codeOpen, reduceMotion)
-		card.Children(func() {
-			if full {
-				hdrRow := ui.Row(c).AlignSelf(ui.Stretch).Height(32).Padding(0, 8, 0, 12).Gap(6).AlignItems(ui.Center)
-				if codeProg > 0.05 {
-					hdrRow.BorderWidth(0, 0, 1, 0).BorderColor(tk.BorderSecondary.Alpha(clamp01(codeProg)))
-				}
-				hdrRow.Children(func() {
-					ui.Text(c, langLabel).Font(codeFont).FontSize(11.5).FontWeight(540).TextColor(tk.TextSecondary).SingleLine()
-					ui.Spacer(c)
-					copied := !copiedAt.IsZero() && c.Now().Sub(*copiedAt) < 1600*time.Millisecond
-					copyCol := tk.TextSecondary
-					copyIcon := kubai.Copy()
-					if copied {
-						copyCol = tk.Success
-						copyIcon = kubai.Check()
-					}
-					copyBtn := ui.ButtonBase(c).Label(s.tr("Copy")).Height(22).Padding(0, 7).Gap(4).Radius(5).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer)
-					if copyBtn.Hovered() {
-						copyBtn.Background(tk.FillSecondary)
-					}
-					copyBtn.Children(func() {
-						ui.Icon(c, copyIcon).FontSize(11.5).TextColor(copyCol).Shrink(0)
-					}).OnClick(func() {
-						c.WriteClipboard(body)
-						*copiedAt = c.Now()
-					})
-					toggleBtn := ui.ButtonBase(c).Label(s.tr("Toggle code block")).Size(22, 22).Radius(5).Center().Cursor(ui.CursorPointer)
-					if toggleBtn.Hovered() {
-						toggleBtn.Background(tk.FillSecondary)
-					}
-					toggleBtn.Children(func() {
-						ui.Icon(c, kubai.ChevronRight()).FontSize(12).TextColor(tk.TextSecondary).Rotate(90 * codeProg)
-					}).OnClick(func() {
-						*open = !*open
-						if saved != nil {
-							saved.collapsed = !*open
-						}
-					})
-				})
-			}
-			s.animatedDisclosureBody(c, card, "cb-body-fold", codeOpen, codeProg, func() {
-				drawCode("cb-body", body, 1.58, 12, 14)
-			})
+			ui.Watch(mdView.Revealed().Get, func(value, _ bool) { revealed.Set(value) })
+			s.attachMarkdownSelectionActions(mdView.Element, t.ID, key, normSrcFn)
 		})
-	}
-
-	selPalette := s.framePalette
-	if selPalette.Text.A == 0 {
-		selPalette = resolvePalette(s.prefs.Theme, tk.Dark, c.Preferences())
-	}
-	menuOptions := glassContextMenuOptions(selPalette)
-	o.MenuOptions = &menuOptions
-	var md ui.Element
-	root.Children(func() {
-		if streamNow {
-			md = mmd.Stream(c, displaySrc, o)
-		} else {
-			md = mmd.View(c, displaySrc, o)
-		}
-		s.renderMessageAnnotationPins(c, selPalette, t.ID, key, root)
+		s.renderMessageAnnotationPins(s.palPeek(), t.ID, key, root)
 	})
-	pFlag := ui.Local(md, "chat-md-pacing", func() *bool { b := false; return &b })
-	**pFlag = pacing || fading
 
-	var selectedParts []ui.SelectedText
-	if md.FocusWithin() {
-		selectedParts = md.SelectedTexts()
+	registerChatMDRevealed(root, revealed.Get)
+	return root
+}
+
+func (s *desktop) attachMarkdownSelectionActions(host ui.Element, threadID, key string, fullText func() string) {
+	c := ui.Current()
+	selected := ui.NewMemo(func() string { return joinSelectedMarkdownTexts(host.SelectedTexts()) })
+	dismissed := ui.NewSignal("")
+	var dragStart, dragEnd ui.Point
+	host.OnPointer(func(ev ui.PointerEvent) {
+		if ev.Button != 0 {
+			return
+		}
+		switch ev.Kind {
+		case ui.PointerPress:
+			dragStart, dragEnd = ui.Point{X: ev.X, Y: ev.Y}, ui.Point{X: ev.X, Y: ev.Y}
+			dismissed.Set("")
+		case ui.PointerMove, ui.PointerRelease:
+			dragEnd = ui.Point{X: ev.X, Y: ev.Y}
+		}
+	})
+	add := func(text string) {
+		s.addSelectionAnnotation(threadID, key, text, max(dragStart.X, dragEnd.X)+6, max(dragStart.Y, dragEnd.Y)-10)
+		dismissed.Set(text)
 	}
-	hasSel := len(selectedParts) > 0
-	selText := ""
-	if hasSel {
-		selText = joinSelectedMarkdownTexts(selectedParts)
+	copyText := func(text, selection string) {
+		c.Clipboard().SetText(text)
+		dismissed.Set(selection)
 	}
-	s.attachSelectionContextMenu(c, selPalette, root, t.ID, key, hasSel, selText, strings.TrimSpace(normSrc))
-	return md
+
+	// The view's own menu forwards inline link actions. Intercept only the
+	// secondary press with an active selection, keeping the view's focus.
+	var selectionMenuPress bool
+	host.ObserveInput(func(ev ui.InputEvent) {
+		if ev.Kind != ui.InputPointerDown {
+			return
+		}
+		secondary := ev.Button == 1 || runtime.GOOS == "darwin" && ev.Button == 0 && ev.Mods&ui.Ctrl != 0
+		selectionMenuPress = secondary && selected.Peek() != ""
+		if selectionMenuPress {
+			c.Post(func() { selectionMenuPress = false })
+		}
+	})
+	ui.Box().Key(key+"/sel-menu-target").Style(
+		style.Position(style.Absolute), style.Top(0), style.Bottom(0), style.Left(0), style.Right(0),
+	).HitTest(func(_, _ float32, _ ui.Rect) bool {
+		return selectionMenuPress
+	}).KeepFocus().PopoverMenu(func(m *ui.Menu) {
+		selectionMenuPress = false
+		text := selected.Peek()
+		if text == "" {
+			return
+		}
+		styleGlassMenu(m, s.palPeek())
+		if s.resolveAnnotationThreadID(threadID) != "" {
+			m.Item(s.tr("Add to conversation")).OnClick(func() { add(text) })
+			m.Separator()
+		}
+		m.Item(s.tr("Copy")).Shortcut(ui.Cmd, ui.KeyC).OnClick(func() { copyText(text, text) })
+		if full := strings.TrimSpace(ui.Untrack(fullText)); full != "" && full != strings.TrimSpace(text) {
+			m.Separator()
+			m.Item(s.tr("Copy full text")).OnClick(func() { copyText(full, text) })
+		}
+	})
+
+	ui.Show(func() bool {
+		if host.Selecting() {
+			return false
+		}
+		text := selected.Get()
+		if text == "" || text == dismissed.Get() {
+			return false
+		}
+		rx := s.rxInit()
+		return threadID != "" || !rx.composingNew.Get() && rx.selected.Get() != ""
+	}, func() {
+		parts := ui.Untrack(host.SelectedTexts)
+		if len(parts) == 0 {
+			return
+		}
+		ui.AttachTo(parts[0].Element, ui.Placement{Side: ui.SideTop, Align: style.Center, Offset: 8}, func(panel ui.Element) {
+			panel.Key(key + "/sel-pill").KeepFocus().Style(s.palStyle(func(p palette) style.Attr {
+				return style.Of(
+					style.Direction(style.Horizontal), style.Align(style.Center), style.Height(34),
+					style.Padding(3), style.Radius(radiusCard), style.BorderWidth(1),
+					style.BorderColor(liquidGlassBorder(p)),
+					style.Shadow(style.BoxShadow{Y: 6, Blur: 20, Color: liquidGlassShadow(p)}),
+					panelCornerOpenTransition(motion.Top, p.ReduceMotion, p.InstantTransition),
+				)
+			})).MaterialFunc(func() ui.Material { return liquidPopoverMaterial(s.pal(), false) }).Children(func() {
+				button := func(id, label string, action func(string)) {
+					lbl := s.trSig(label)
+					ui.ButtonBase().Key(key+"/sel-pill-"+id).KeepFocus().Label(lbl).Style(
+						style.Height(28), style.Padding(0, 11), style.Radius(radiusControl),
+						style.Align(style.Center), style.Cursor(style.CursorPointer),
+						s.palStyle(func(p palette) style.Attr {
+							return style.Of(style.Hover(style.Background(settingsGlassHoverBg(p))), p.TransitionAttr)
+						}),
+					).OnClick(func() {
+						if text := selected.Peek(); text != "" {
+							action(text)
+						}
+					}).Children(func() {
+						ui.Text(lbl).Style(style.FontSize(12.5), style.FontWeight(540), style.SingleLine(true),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
+					})
+				}
+				button("add", "Add to conversation", add)
+				ui.Box().Style(style.Width(1), style.Height(16), style.Margin(0, 2), style.NoShrink(true),
+					style.Background(s.palColor(func(p palette) style.Color { return p.BorderSubtle })))
+				button("copy", "Copy", func(text string) { copyText(text, text) })
+			})
+		})
+	})
 }

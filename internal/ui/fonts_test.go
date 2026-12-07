@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -140,9 +141,10 @@ func TestClientFontConfigurationSettingsAndLiveApply(t *testing.T) {
 	s.prefs.CodeFont = bundledMonoFont
 	s.prefs.ChatFontSize = 15
 	var observedThemeFont string
-	var observedPrimary ui.Color
-	ttTheme := ui.NewTester(func(c *ui.Context) {
-		tk, p := s.applyTheme(c)
+	var observedPrimary style.Color
+	ttTheme := ui.NewTester(func() {
+		c := ui.Current()
+		tk, p := s.applyTheme()
 		observedThemeFont = c.Theme().Font
 		observedPrimary = tk.Primary
 		if p.UIFont != resolveUIFontStack("Inter") || p.CodeFont != resolveCodeFontStack(bundledMonoFont) || p.ChatFontSize != 15 {
@@ -162,26 +164,28 @@ func TestClientFontConfigurationSettingsAndLiveApply(t *testing.T) {
 	for _, appearance := range []string{"light", "dark"} {
 		d := nebulaDemoDesktop(appearance)
 		d.prefs.Theme = "spring-missive"
-		tt := ui.NewTester(d.view, 1360, 860)
+		tt, viewContext := newUITesterWithContext(d.view, 1360, 860)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
 
 		// Open Settings -> General & Appearance and scroll down so the full Typography card (including live preview) is visible.
-		d.settings = true
-		d.settingsTab = 0
+		viewContext.Post(func() { d.openSettings(0, "") })
 		tt.Frame()
-		tt.Wheel(800, 480, 0, 340)
+		tt.Wheel(ui.Point{X: 800, Y: 480}, 0, 340, false, 0)
 		tt.Frame()
 		if !tt.HasText("字体与排版") || !tt.HasText("界面字体") || !tt.HasText("代码字体") || !tt.HasText("正文字号") {
 			t.Fatalf("%s: expected Typography section labels in Settings", appearance)
 		}
 
 		// Open Code font picker popover and let popup transition finish.
-		d.settingsCodeFontPopOpen = true
+		viewContext.Post(func() {
+			d.settingsCodeFontPopOpen = true
+			d.rxInit().settingsCodeFontPopOpen.Set(true)
+		})
+		tt.Frame()
 		if !d.hasSettingsChildOverlay() {
 			t.Fatalf("%s: expected hasSettingsChildOverlay() == true when code font picker is open", appearance)
 		}
-		tt.Frame()
 		tt.Advance(250 * time.Millisecond)
 		tt.Frame()
 		if !tt.HasText(bundledMonoFont) {
@@ -189,9 +193,12 @@ func TestClientFontConfigurationSettingsAndLiveApply(t *testing.T) {
 		}
 
 		// Select bundled OpenSI Mono + 15px size, close popover, verify live preview + reset button.
-		d.prefs.CodeFont = bundledMonoFont
-		d.prefs.ChatFontSize = 15
-		d.settingsCodeFontPopOpen = false
+		viewContext.Post(func() {
+			d.setCodeFontPref(bundledMonoFont)
+			d.setChatFontSizePref(15)
+			d.settingsCodeFontPopOpen = false
+			d.rxInit().settingsCodeFontPopOpen.Set(false)
+		})
 		tt.Frame()
 		tt.Advance(200 * time.Millisecond)
 		tt.Frame()
@@ -199,10 +206,12 @@ func TestClientFontConfigurationSettingsAndLiveApply(t *testing.T) {
 			t.Fatalf("%s: expected Reset to system defaults button when custom font is active", appearance)
 		}
 
-		// Clicking reset restores system defaults cleanly.
-		d.prefs.UIFont = ""
-		d.prefs.CodeFont = ""
-		d.prefs.ChatFontSize = 0
+		// Restore system defaults and check the resolved fonts and size.
+		viewContext.Post(func() {
+			d.setUIFontPref("")
+			d.setCodeFontPref("")
+			d.setChatFontSizePref(0)
+		})
 		tt.Frame()
 		if d.uiFontFamily() != defaultUIFont || d.codeFontFamily() != defaultCodeFont || d.chatFontSize() != defaultChatFontSize {
 			t.Fatalf("%s: expected defaults after reset", appearance)

@@ -8,6 +8,7 @@ import (
 	"time"
 	"unsafe"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"kephal/internal/browser"
 )
@@ -45,8 +46,8 @@ func TestBrowserTextureArrivalWakesParkedPaint(t *testing.T) {
 	texture := browser.TextureFrame{Handle: 1, ID: 1, Width: 10, Height: 10}
 	h.updateTextureMain(7, pendingSurfaceFrame{texture: texture})
 	h.repaintUntil = time.Now().Add(browserRepaintBurstWindow)
-	view := ui.NewTester(func(c *ui.Context) {
-		ui.Box(c).Fill().Draw(func(p *ui.Painter, _ ui.Rect) {
+	view := ui.NewTester(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Draw(func(p *ui.Painter, _ ui.Rect) {
 			if active, _ := h.drainForDraw(7); active {
 				h.schedulePaint(p, 7)
 			}

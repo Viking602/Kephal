@@ -26,6 +26,7 @@ import (
 	"kephal/internal/workspace"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
@@ -208,6 +209,20 @@ func demoDesktop() *desktop {
 	return s
 }
 
+func mergeUITestHistory(v *sessionView, activeRunID string, entries ...domain.Entry) {
+	v.merge(entries, v.older)
+	v.syncTimelineSignals(activeRunID)
+}
+
+func newUITesterWithContext(view func(), width, height float32) (*ui.Tester, *ui.Context) {
+	var ctx *ui.Context
+	tt := ui.NewTester(func() {
+		ctx = ui.Current()
+		view()
+	}, width, height)
+	return tt, ctx
+}
+
 func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 	t.Run("new-session-unified-model-picker-light", func(t *testing.T) {
 		s := demoDesktop()
@@ -226,8 +241,11 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		s.openNew()
 		s.newRuntime = "claude"
 		s.newModel = "opus"
-		s.newModelPopOpen = true
-		tt := ui.NewTester(s.view, 1420, 900)
+		rx := s.rxInit()
+		rx.newRuntime.Set(s.newRuntime)
+		rx.newModel.Set(s.newModel)
+		s.setNewModelPopOpen(true)
+		tt, viewContext := newUITesterWithContext(s.view, 1420, 900)
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
@@ -256,13 +274,13 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 			t.Fatalf("expected Flow Capsule slider inside quick config popover, got ok=%v bounds=%+v", ok, slInfo.Bounds)
 		}
 		cy := slInfo.Bounds.Y + slInfo.Bounds.H/2
-		tt.Press(slInfo.Bounds.X+slInfo.Bounds.W*0.50, cy)
-		tt.Move(slInfo.Bounds.X+slInfo.Bounds.W*0.96, cy)
+		tt.Press(ui.Point{X: slInfo.Bounds.X + slInfo.Bounds.W*0.50, Y: cy}, 0)
+		tt.MoveTo(ui.Point{X: slInfo.Bounds.X + slInfo.Bounds.W*0.96, Y: cy})
 		tt.Advance(24 * time.Millisecond)
 		if s.newEffort != domain.EffortUltra {
 			t.Fatalf("dragging slider to right edge did not live-update to Ultra, got %q", s.newEffort)
 		}
-		tt.Release(slInfo.Bounds.X+slInfo.Bounds.W*0.96, cy)
+		tt.Release(ui.Point{X: slInfo.Bounds.X + slInfo.Bounds.W*0.96, Y: cy})
 		tt.Advance(400 * time.Millisecond)
 		if !tt.HasText("Ultra") || tt.HasText("使用额度消耗更快") {
 			t.Fatal("quick config popover should show Ultra cleanly without descriptive quota bloat (R-24)")
@@ -289,16 +307,21 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if err := tt.Click("GPT-6.2-Sol"); err != nil {
 			t.Fatalf("select GPT-6.2-Sol: %v", err)
 		}
-		s.newModelPopOpen = false
-		s.modelEffortPopKey = ""
-		s.newSpeedPopOpen = true
+		viewContext.Post(func() {
+			s.setNewModelPopOpen(false)
+			s.setModelPickerEffortPopup("")
+			s.setNewSpeedPopOpen(true)
+		})
 		tt.Frame()
 		if !tt.HasText("超快") {
 			t.Fatal("gpt-6.2-sol should advertise Ultrafast speed tier in standalone toolbar speed menu")
 		}
-		s.newSpeedPopOpen = false
-		s.newModel = "gpt-6.1-terra"
-		s.newSpeedPopOpen = true
+		viewContext.Post(func() {
+			s.setNewSpeedPopOpen(false)
+			s.newModel = "gpt-6.1-terra"
+			rx.newModel.Set(s.newModel)
+			s.setNewSpeedPopOpen(true)
+		})
 		tt.Frame()
 		if tt.HasText("超快") {
 			t.Fatal("GPT-6.1 Terra must not show unsupported Ultrafast speed tier")
@@ -306,17 +329,23 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if !tt.HasText("快速") {
 			t.Fatal("GPT-6.1 Terra should still show Fast speed tier in standalone toolbar speed menu")
 		}
-		s.newSpeedPopOpen = false
+		viewContext.Post(func() { s.setNewSpeedPopOpen(false) })
 
 		// Verify empty live probe never falls back to hardcoded mock models
-		s.newEffortPopOpen = false
-		s.newModelPopOpen = true
-		s.probes["codex"] = agent.Info{Available: true, Version: "0.171.0"}
-		s.probes["claude"] = agent.Info{Available: true, Version: "2.1.328"}
-		s.probes["agy"] = agent.Info{Available: true, Version: "1.5.13"}
-		s.newModel = ""
-		s.runtimeSettings = domain.DefaultRuntimeSettings()
-		s.modelProviderTab = "claude"
+		viewContext.Post(func() {
+			s.setNewEffortPopOpen(false)
+			s.setNewModelPopOpen(true)
+			s.probes["codex"] = agent.Info{Available: true, Version: "0.171.0"}
+			s.probes["claude"] = agent.Info{Available: true, Version: "2.1.328"}
+			s.probes["agy"] = agent.Info{Available: true, Version: "1.5.13"}
+			s.newModel = ""
+			s.runtimeSettings = domain.DefaultRuntimeSettings()
+			s.modelProviderTab = "claude"
+			rx.newModel.Set(s.newModel)
+			rx.modelProviderTab.Set(s.modelProviderTab)
+			s.bumpProbes()
+			s.bumpSettings()
+		})
 		tt.Frame()
 		if tt.HasText("claude-sonnet-4-6") || tt.HasText("gpt-5.4") {
 			t.Fatal("empty probe must never fall back to mock models")
@@ -333,7 +362,7 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		s.prefs.ShowChecks = false
 		s.prefs.ShowWorkspace = false
 		s.openNew()
-		tt := ui.NewTester(s.view, 1420, 900)
+		tt, viewContext := newUITesterWithContext(s.view, 1420, 900)
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
@@ -371,13 +400,13 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		}
 
 		// Verify new-session workspace mode defaults to local checkout (worktree OFF) and offers opt-in worktree for Git projects.
-		for i := range s.snapshot.Projects {
-			if s.snapshot.Projects[i].ID == "proj-2" {
-				s.snapshot.Projects[i].GitRoot = s.snapshot.Projects[i].Path
-				s.snapshot.Projects[i].BaseCommit = "46b9620f4ee3da35e1dfd355d29aebb66afa9678"
-			}
-		}
-		s.openNewFor("proj-2")
+		project := s.projectFor("proj-2")
+		project.GitRoot = project.Path
+		project.BaseCommit = "46b9620f4ee3da35e1dfd355d29aebb66afa9678"
+		viewContext.Post(func() {
+			s.upsertProjectLocally(project)
+			s.openNewFor("proj-2")
+		})
 		tt.Frame()
 		if s.newWorkspaceMode != domain.WorkspaceLocal {
 			t.Fatalf("expected default newWorkspaceMode=local, got %q", s.newWorkspaceMode)
@@ -406,11 +435,13 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 
 		// Also verify clicking the fused Codex pill on an active thread opens the v10/v11-light
 		// Model Picker directly, while the standalone Permission toolbar button opens permission mode (R-38).
-		s.composingNew = false
-		s.selected = "thr-1"
-		s.modelPopOpen = false
-		s.effortPopOpen = false
-		s.composerPermMenuOpen = false
+		viewContext.Post(func() {
+			s.setComposingNew(false)
+			s.setSelected("thr-1")
+			s.setModelPopOpen(false)
+			s.setEffortPopOpen(false)
+			s.setComposerPermMenuOpen(false)
+		})
 		tt.Frame()
 		if err := tt.Click("GPT-6.2-Sol 高"); err != nil {
 			t.Fatalf("click fused thread model+effort pill: %v", err)
@@ -424,8 +455,10 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if s.modelPopOpen || s.modelEffortPopKey == "" || !tt.HasText("思考等级") {
 			t.Fatalf("right zone of twin pill did not open Quick Agent & Effort popover (open=%v key=%q)", s.modelPopOpen, s.modelEffortPopKey)
 		}
-		s.modelEffortPopKey = ""
-		s.modelPopOpen = false
+		viewContext.Post(func() {
+			s.setModelPickerEffortPopup("")
+			s.setModelPopOpen(false)
+		})
 		tt.Frame()
 		if err := tt.Click("完全访问"); err != nil {
 			t.Fatalf("click standalone toolbar permission button on active thread: %v", err)
@@ -452,13 +485,18 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		s.newModel = "gpt-6.2-sol"
 		s.newEffort = domain.EffortXHigh
 		s.newServiceTier = domain.TierStandard
-		tt := ui.NewTester(s.view, 1420, 900)
+		rx := s.rxInit()
+		rx.newRuntime.Set(s.newRuntime)
+		rx.newModel.Set(s.newModel)
+		rx.newEffort.Set(s.newEffort)
+		rx.newServiceTier.Set(s.newServiceTier)
+		tt, viewContext := newUITesterWithContext(s.view, 1420, 900)
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
 
 		// Verify standalone Speed toolbar popover selects Fast / Ultrafast cleanly (R-38)
-		s.newSpeedPopOpen = true
+		viewContext.Post(func() { s.setNewSpeedPopOpen(true) })
 		tt.Frame()
 		if !tt.HasText("标准") || !tt.HasText("快速") || !tt.HasText("超快") {
 			t.Fatal("standalone speed toolbar popover did not render speed tiers")
@@ -469,7 +507,7 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if s.newServiceTier != domain.TierFast {
 			t.Fatalf("expected Fast selected, got tier=%q", s.newServiceTier)
 		}
-		s.newSpeedPopOpen = true
+		viewContext.Post(func() { s.setNewSpeedPopOpen(true) })
 		tt.Frame()
 		if err := tt.Click("超快"); err != nil {
 			t.Fatalf("select Ultrafast from speed popover: %v", err)
@@ -477,7 +515,7 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if s.newServiceTier != domain.TierUltrafast {
 			t.Fatalf("expected Ultrafast selected, got tier=%q", s.newServiceTier)
 		}
-		s.newSpeedPopOpen = false
+		viewContext.Post(func() { s.setNewSpeedPopOpen(false) })
 		tt.Frame()
 
 		// Open Cindy v2 Model Picker popover via a real user click on left zone, then open Quick Effort Popover via right zone
@@ -503,14 +541,14 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		}
 		cy := slInfo.Bounds.Y + slInfo.Bounds.H/2
 		// Press near middle and drag smoothly to Ultra (94%)
-		tt.Press(slInfo.Bounds.X+slInfo.Bounds.W*0.60, cy)
-		tt.Move(slInfo.Bounds.X+slInfo.Bounds.W*0.94, cy)
+		tt.Press(ui.Point{X: slInfo.Bounds.X + slInfo.Bounds.W*0.60, Y: cy}, 0)
+		tt.MoveTo(ui.Point{X: slInfo.Bounds.X + slInfo.Bounds.W*0.94, Y: cy})
 		tt.Advance(48 * time.Millisecond)
 		if s.newEffort != domain.EffortUltra {
 			t.Fatalf("expected live Ultra transition while dragging, got %q", s.newEffort)
 		}
 		// Release into Ultra; no descriptive quota warning text (R-24)
-		tt.Release(slInfo.Bounds.X+slInfo.Bounds.W*0.94, cy)
+		tt.Release(ui.Point{X: slInfo.Bounds.X + slInfo.Bounds.W*0.94, Y: cy})
 		tt.Advance(420 * time.Millisecond)
 		if !tt.HasText("Ultra") || tt.HasText("使用额度消耗更快") {
 			t.Fatal("Ultra Flow Capsule should render cleanly without descriptive bloat")
@@ -535,7 +573,7 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 			t.Fatalf("picking new model should commit and auto-close picker (model=%q open=%v)", s.newModel, s.newModelPopOpen)
 		}
 		// Re-open picker and click the already-selected model -> closes the popover cleanly!
-		s.newModelPopOpen = true
+		viewContext.Post(func() { s.setNewModelPopOpen(true) })
 		tt.Frame()
 		if err := tt.Click("GPT-6.2-Astra"); err != nil {
 			t.Fatalf("click active GPT-6.2-Astra to close: %v", err)
@@ -553,7 +591,7 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		s.snapshot.Projects[0].GitRoot = s.snapshot.Projects[0].Path
 		s.snapshot.Projects[0].BaseCommit = "deadbeef"
 		s.openProjectSettings("proj-1")
-		tt := ui.NewTester(s.view, 1420, 900)
+		tt, viewContext := newUITesterWithContext(s.view, 1420, 900)
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
@@ -576,7 +614,10 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if pr := s.projectFor("proj-1"); pr.Icon == nil || pr.Icon.Color != "rose" {
 			t.Fatalf("expected proj-1 icon color rose, got %+v", pr.Icon)
 		}
-		s.settingsProjectIconPopOpen = false
+		viewContext.Post(func() {
+			s.settingsProjectIconPopOpen = false
+			s.rxInit().settingsProjectIconPopOpen.Set(false)
+		})
 		tt.Frame()
 
 		// Real click: toggle Pin and Archive on proj-1
@@ -600,9 +641,9 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		}
 
 		// Select proj-2 (lobe-workbench, no running tasks), scroll Danger Zone into view, and click Remove project
-		s.openProjectSettings("proj-2")
+		viewContext.Post(func() { s.openProjectSettings("proj-2") })
 		tt.Frame()
-		tt.Wheel(800, 500, 0, 260)
+		tt.Wheel(ui.Point{X: 800, Y: 500}, 0, 260, false, 0)
 		tt.Frame()
 		if err := tt.Click("移除项目: lobe-workbench"); err != nil {
 			t.Fatalf("click Remove project button: %v", err)
@@ -690,7 +731,7 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 			{Seq: 9, ID: "r1/asst-2", RunID: "run-1", Kind: "assistant", Title: "Codex", Status: "inProgress",
 				Text: "确认当前工作树是「翼控」前端。主要代码集中在变更、发布和变更防御。"},
 		}
-		tt := ui.NewTester(s.view, 1420, 900)
+		tt, viewContext := newUITesterWithContext(s.view, 1420, 900)
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Frame()
@@ -707,7 +748,7 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 			t.Fatalf("live intermediate steps should stay collapsed by default, got texts=%v", tt.Texts())
 		}
 		// Expand the 5-tool segment on demand to verify flat Codex-style tool list (no nested ExploreGroup).
-		v.expanded[workSegmentKey("run-1", 0)] = true
+		viewContext.Post(func() { v.setExpanded(workSegmentKey("run-1", 0), true) })
 		tt.Frame()
 		if !tt.HasText("已读取 axios.ts") || !tt.HasText("已对“usePolling|fetchSheet”进行搜索") ||
 			!tt.HasText("已列出 views/iteration 中的文件") || !tt.HasText("Command failed (python3") {
@@ -729,7 +770,7 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if !okBefore || !okBubble {
 			t.Fatalf("expected user bubble and reasoning row bounds (bubble=%v row=%v)", okBubble, okBefore)
 		}
-		tt.Move(bubbleRect.X+bubbleRect.W/2, bubbleRect.Y+bubbleRect.H/2)
+		tt.MoveTo(ui.Point{X: bubbleRect.X + bubbleRect.W/2, Y: bubbleRect.Y + bubbleRect.H/2})
 		for range 8 {
 			tt.Advance(24 * time.Millisecond)
 		}
@@ -737,7 +778,7 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 		if beforeRect.Y != afterRect.Y {
 			t.Fatalf("hovering user bubble shifted content below: beforeY=%.1f afterY=%.1f", beforeRect.Y, afterRect.Y)
 		}
-		tt.Move(10, 10)
+		tt.MoveTo(ui.Point{X: 10, Y: 10})
 		for range 8 {
 			tt.Advance(24 * time.Millisecond)
 		}
@@ -753,7 +794,7 @@ func TestWorkbenchPopoversProjectsAndStreamingInteractions(t *testing.T) {
 			tt.Advance(24 * time.Millisecond)
 		}
 		// Type draft while running -> composer shows Steer + compact Stop + Queue button
-		v.draft = "重点看一下发布审批链路的错误处理"
+		viewContext.Post(func() { v.setDraft("重点看一下发布审批链路的错误处理") })
 		tt.Frame()
 		if !tt.HasText("引导") {
 			t.Fatal("expected inline Steer button inside composer when typing during active Codex turn")
@@ -769,7 +810,7 @@ func TestComposerRunningActionGestures(t *testing.T) {
 	s.snapshot.Runs[0].State = domain.Running
 	v := s.session(s.selected)
 	v.draft = "先检查目录选择器"
-	tt := ui.NewTester(s.view, 1120, 740)
+	tt, viewContext := newUITesterWithContext(s.view, 1120, 740)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	button := func(label string) ui.Rect {
@@ -786,20 +827,20 @@ func TestComposerRunningActionGestures(t *testing.T) {
 	}
 	saveShotIfRequested(t, "composer-running-actions", tt.Image())
 	x, y := steer.X+6, steer.Y+steer.H/2
-	tt.Press(x, y)
-	tt.Release(x+18, y)
+	tt.Press(ui.Point{X: x, Y: y}, 0)
+	tt.Release(ui.Point{X: x + 18, Y: y})
 	if v.draft == "" {
 		t.Fatal("drag inside Steer consumed the draft")
 	}
-	tt.ClickAt(x+18, y)
+	tt.ClickAt(ui.Point{X: x + 18, Y: y})
 	if v.draft != "" || len(v.history) == 0 || v.history[len(v.history)-1].Kind != "steer" {
 		t.Fatal("single click did not steer the active run")
 	}
-	v.draft = "加入队列"
+	viewContext.Post(func() { v.setDraft("加入队列") })
 	tt.Frame()
 	queue = button("Queue message")
 	x, y = queue.X+queue.W/2, queue.Y+queue.H/2
-	tt.ClickAt(x, y)
+	tt.ClickAt(ui.Point{X: x, Y: y})
 	if v.draft != "" || s.snapshot.Runs[0].State != domain.Queued {
 		t.Fatal("single click did not queue the draft")
 	}
@@ -807,15 +848,19 @@ func TestComposerRunningActionGestures(t *testing.T) {
 	if x < stop.X || x > stop.X+stop.W || y < stop.Y || y > stop.Y+stop.H {
 		t.Fatalf("expected Stop in the former Queue slot, got %v for %v", stop, queue)
 	}
-	s.lastPrefs = clonePrefs(s.prefs)
-	v.timelineLoaded = true
-	s.writes = make(chan func(context.Context), 4)
-	tt.ClickAt(x, y)
+	viewContext.Post(func() {
+		s.lastPrefs = clonePrefs(s.prefs)
+		v.timelineLoaded = true
+		v.rxInit().timelineLoaded.Set(true)
+		s.writes = make(chan func(context.Context), 4)
+	})
+	tt.Frame()
+	tt.ClickCount(ui.Point{X: x, Y: y}, 2)
 	if len(s.writes) != 0 {
 		t.Fatal("second click passed through Queue to Stop")
 	}
 	tt.Advance(time.Second)
-	tt.ClickAt(x, y)
+	tt.ClickAt(ui.Point{X: x, Y: y})
 	if len(s.writes) != 1 {
 		t.Fatal("a separate click on Stop should cancel the run")
 	}
@@ -828,7 +873,7 @@ func TestUIInteractions(t *testing.T) {
 	s.prefs.ShowChecks = false
 	s.session("thr-1").history = nil
 
-	tt := ui.NewTester(s.view, 1420, 900)
+	tt, viewContext := newUITesterWithContext(s.view, 1420, 900)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -874,17 +919,21 @@ func TestUIInteractions(t *testing.T) {
 	}
 
 	// Filter by project and active status
-	s.filterProject = "proj-2"
+	viewContext.Post(func() { s.setFilterProject("proj-2") })
 	tt.Frame()
 	if act, set := s.splitInboxThreads(""); len(act) != 1 || act[0].ID != "thr-4" || len(set) != 1 || set[0].ID != "thr-5" {
 		t.Fatalf("project filter split returned active=%v settled=%v", act, set)
 	}
-	s.filterProject = ""
-	s.filterActiveOnly = true
+	viewContext.Post(func() {
+		s.setFilterProject("")
+		s.setFilterActiveOnly(true)
+	})
+	tt.Frame()
 	if got := s.filteredInboxThreads(""); len(got) != 1 || got[0].ID != "thr-2" {
 		t.Fatalf("active filter returned %v", got)
 	}
-	s.filterActiveOnly = false
+	viewContext.Post(func() { s.setFilterActiveOnly(false) })
+	tt.Frame()
 
 	// Archive / Unarchive current session via Cmd/Ctrl+E (archive requires confirmation)
 	if s.isSettled("thr-1") {
@@ -903,14 +952,16 @@ func TestUIInteractions(t *testing.T) {
 	if tt.HasText("已收尾") {
 		t.Fatal("home sidebar must not render legacy 已收尾 section")
 	}
-	s.setSettled("thr-1", false)
+	viewContext.Post(func() { s.setSettled("thr-1", false) })
+	tt.Frame()
 	if s.isSettled("thr-1") {
 		t.Fatal("unarchiving thr-1 failed")
 	}
-	s.selected = "thr-1"
+	viewContext.Post(func() { s.setSelected("thr-1") })
 	tt.Frame()
 	// Running threads stay active even if marked archived
-	s.setSettled("thr-2", true)
+	viewContext.Post(func() { s.setSettled("thr-2", true) })
+	tt.Frame()
 	if s.isSettled("thr-2") {
 		t.Fatal("running thread should remain active")
 	}
@@ -967,7 +1018,7 @@ func TestUIInteractions(t *testing.T) {
 	}
 
 	// Interactive Cindy v2 Model Picker -> 1-click select & auto-close -> open Quick Config Popover -> drag slider to Ultra
-	s.modelPopOpen = true
+	viewContext.Post(func() { s.setModelPopOpen(true) })
 	tt.Frame()
 	if err := tt.Click("GPT-6.2-Astra"); err != nil {
 		t.Fatalf("select GPT-6.2-Astra from model popover: %v", err)
@@ -986,8 +1037,8 @@ func TestUIInteractions(t *testing.T) {
 		t.Fatal("expected tactile thinking slider inside Quick Config popover")
 	}
 	cy := slInfo.Bounds.Y + slInfo.Bounds.H/2
-	tt.Press(slInfo.Bounds.X+slInfo.Bounds.W*0.96, cy)
-	tt.Release(slInfo.Bounds.X+slInfo.Bounds.W*0.96, cy)
+	tt.Press(ui.Point{X: slInfo.Bounds.X + slInfo.Bounds.W*0.96, Y: cy}, 0)
+	tt.Release(ui.Point{X: slInfo.Bounds.X + slInfo.Bounds.W*0.96, Y: cy})
 	tt.Frame()
 	if cur, ok := s.current(); !ok || cur.Effort != domain.EffortUltra {
 		t.Fatalf("effort did not update to ultra: %+v", cur)
@@ -995,7 +1046,7 @@ func TestUIInteractions(t *testing.T) {
 	if tt.HasText("使用额度消耗更快") {
 		t.Fatal("thinking deck must not show descriptive quota warning text (R-24)")
 	}
-	s.modelEffortPopKey = ""
+	viewContext.Post(func() { s.setModelPickerEffortPopup("") })
 	tt.Frame()
 
 	// Right-zone quick pill reopens Quick Config popover cleanly + clicking step label restores effort
@@ -1011,12 +1062,17 @@ func TestUIInteractions(t *testing.T) {
 	if cur, ok := s.current(); !ok || cur.Effort != domain.EffortHigh {
 		t.Fatalf("clicking step label 高 did not update effort, got %q", cur.Effort)
 	}
-	s.modelEffortPopKey = ""
-	s.modelPopOpen = false
+	viewContext.Post(func() {
+		s.setModelPickerEffortPopup("")
+		s.setModelPopOpen(false)
+	})
 
 	// Mid-session agent switching inside existing Codex thread: open picker, switch rail to Claude Code, select Claude Opus 5.5
-	s.modelPopOpen = true
-	s.modelProviderTab = ""
+	viewContext.Post(func() {
+		s.setModelPopOpen(true)
+		s.modelProviderTab = ""
+		s.rxInit().modelProviderTab.Set("")
+	})
 	tt.Frame()
 	if err := tt.Click("Claude Code"); err != nil {
 		t.Fatalf("click Claude Code rail button in existing session picker: %v", err)
@@ -1029,22 +1085,26 @@ func TestUIInteractions(t *testing.T) {
 	}
 	// Restore back to Codex GPT-6.2-Astra so subsequent speed/steer checks in this test keep working.
 	rtBack, mBack := "codex", "gpt-6.2-astra"
-	s.updateThreadConfig(s.selected, &rtBack, &mBack, nil, nil, nil)
-	s.effortPopOpen = false
-	s.modelPopOpen = false
+	viewContext.Post(func() {
+		s.updateThreadConfig(s.selected, &rtBack, &mBack, nil, nil, nil)
+		s.setEffortPopOpen(false)
+		s.setModelPopOpen(false)
+	})
 	tt.Frame()
 	tt.Frame()
 
 	// GPT-6.2-Astra does NOT support Ultrafast; switch back to GPT-6.2-Sol then use standalone toolbar Speed button (R-38)
-	s.composerSpeedMenuOpen = true
+	viewContext.Post(func() { s.setComposerSpeedMenuOpen(true) })
 	tt.Frame()
 	if tt.HasText("超快") {
 		t.Fatal("GPT-6.2-Astra should not offer Ultrafast speed tier")
 	}
-	s.composerSpeedMenuOpen = false
-	mSol := "gpt-6.2-sol"
-	s.updateThreadConfig(s.selected, &rtBack, &mSol, nil, nil, nil)
-	s.composerSpeedMenuOpen = true
+	viewContext.Post(func() {
+		s.setComposerSpeedMenuOpen(false)
+		mSol := "gpt-6.2-sol"
+		s.updateThreadConfig(s.selected, &rtBack, &mSol, nil, nil, nil)
+		s.setComposerSpeedMenuOpen(true)
+	})
 	tt.Frame()
 	if err := tt.Click("超快"); err != nil {
 		t.Fatalf("select Ultrafast from standalone toolbar speed popover: %v", err)
@@ -1052,7 +1112,7 @@ func TestUIInteractions(t *testing.T) {
 	if cur, ok := s.current(); !ok || cur.ServiceTier != domain.TierUltrafast {
 		t.Fatalf("speed tier did not update to ultrafast: %+v", cur)
 	}
-	s.composerSpeedMenuOpen = true
+	viewContext.Post(func() { s.setComposerSpeedMenuOpen(true) })
 	tt.Frame()
 	if err := tt.Click("标准"); err != nil {
 		t.Fatalf("select Standard from standalone toolbar speed popover: %v", err)
@@ -1060,8 +1120,10 @@ func TestUIInteractions(t *testing.T) {
 	if cur, ok := s.current(); !ok || cur.ServiceTier != domain.TierStandard {
 		t.Fatalf("speed tier did not update to explicit standard: %+v", cur)
 	}
-	s.composerSpeedMenuOpen = false
-	s.modelPopOpen = false
+	viewContext.Post(func() {
+		s.setComposerSpeedMenuOpen(false)
+		s.setModelPopOpen(false)
+	})
 	tt.Frame()
 
 	// Usage metrics parsing backwards compatibility (legacy integer vs structured JSON)
@@ -1079,7 +1141,7 @@ func TestUIInteractions(t *testing.T) {
 	if !s.composingNew {
 		t.Fatal("Cmd/Ctrl+N did not enter new session canvas")
 	}
-	s.newModelPopOpen = true
+	viewContext.Post(func() { s.setNewModelPopOpen(true) })
 	tt.Frame()
 	if err := tt.Click("Claude Code"); err != nil {
 		t.Fatalf("filter Claude Code on provider rail: %v", err)
@@ -1090,8 +1152,10 @@ func TestUIInteractions(t *testing.T) {
 	if s.newRuntime != "claude" || s.newModel != "sonnet" {
 		t.Fatalf("unified picker did not switch runtime+model: rt=%q model=%q", s.newRuntime, s.newModel)
 	}
-	s.newDraft = "检查登录鉴权流程并补全单元测试"
-	s.sendNewSession()
+	viewContext.Post(func() {
+		s.setNewComposerDraft("检查登录鉴权流程并补全单元测试")
+		s.sendNewSession()
+	})
 	tt.Frame()
 	if s.composingNew {
 		t.Fatal("sendNewSession did not transition into the created session")
@@ -1101,7 +1165,7 @@ func TestUIInteractions(t *testing.T) {
 	}
 
 	// In-app one-click install directly from Settings (and cancel)
-	s.openSettings(1, "agy")
+	viewContext.Post(func() { s.openSettings(1, "agy") })
 	tt.Frame()
 	if err := tt.Click("一键安装"); err != nil {
 		t.Fatalf("click one-click install for AGY: %v", err)
@@ -1116,11 +1180,11 @@ func TestUIInteractions(t *testing.T) {
 	if s.installJobs["agy"].State != app.InstallCancelled {
 		t.Fatalf("expected AGY install state cancelled, got %+v", s.installJobs["agy"])
 	}
-	s.settings = false
+	viewContext.Post(func() { s.setSettingsOpen(false) })
 	tt.Frame()
 
 	// Spotlight Add Project & Fast Directory Picker interactions
-	s.pickProject()
+	viewContext.Post(func() { s.pickProject() })
 	tt.Frame()
 	if !s.picker.open || s.picker.mode != pickerModeSources {
 		t.Fatalf("pickProject did not open Spotlight sources modal: %+v", s.picker)
@@ -1132,11 +1196,14 @@ func TestUIInteractions(t *testing.T) {
 		t.Fatalf("expected pickerModeLocal, got %d", s.picker.mode)
 	}
 	// Seed cached folder entries so UI test clicks deterministically without external disk assumptions
-	s.picker.pathInput = "D:/code"
-	s.putDirCache(cacheKeyForDir(filepath.FromSlash("D:/")), &cachedDirListing{
-		entries: []cachedDirEntry{{name: "code", lowerName: "code"}}, fetchedAt: time.Now(),
+	viewContext.Post(func() {
+		s.picker.pathInput = "D:/code"
+		s.putDirCache(cacheKeyForDir(filepath.FromSlash("D:/")), &cachedDirListing{
+			entries: []cachedDirEntry{{name: "code", lowerName: "code"}}, fetchedAt: time.Now(),
+		})
+		s.syncPickerSignals()
+		s.refreshDirBrowser(false)
 	})
-	s.refreshDirBrowser(false)
 	tt.Frame()
 	if err := tt.Click("code"); err != nil {
 		t.Fatalf("click directory row to drill in: %v", err)
@@ -1156,16 +1223,21 @@ func TestUIInteractions(t *testing.T) {
 	if s.picker.mode != pickerModeGitHub {
 		t.Fatalf("expected pickerModeGitHub, got %d", s.picker.mode)
 	}
-	s.closeProjectPicker()
+	viewContext.Post(func() { s.closeProjectPicker() })
 	tt.Frame()
 
 	// Queue & Steering Messages interactions: queue, collapse/expand, inline edit, promote-to-steer, cancel
-	s.selectThread(s.snapshot.Threads[1]) // thr-1 (note sendNewSession prepended a new thread at index 0)
-	s.snapshot.Runs[0].State = domain.Running
-	s.snapshot.Runs[0].ThreadID = s.selected
-	q1 := domain.Run{ID: "ui-q-1", ThreadID: s.selected, Kind: "agent", State: domain.Queued, Input: "第一条排队消息", CreatedAt: time.Now()}
-	q2 := domain.Run{ID: "ui-q-2", ThreadID: s.selected, Kind: "agent", State: domain.Queued, Input: "第二条排队消息", CreatedAt: time.Now()}
-	s.snapshot.Runs = append([]domain.Run{q2, q1}, s.snapshot.Runs...)
+	thread := s.snapshot.Threads[1] // sendNewSession prepended a thread.
+	q1 := domain.Run{ID: "ui-q-1", ThreadID: thread.ID, Kind: "agent", State: domain.Queued, Input: "第一条排队消息", CreatedAt: time.Now()}
+	q2 := domain.Run{ID: "ui-q-2", ThreadID: thread.ID, Kind: "agent", State: domain.Queued, Input: "第二条排队消息", CreatedAt: time.Now()}
+	viewContext.Post(func() {
+		s.selectThread(thread)
+		s.snapshot.Runs[0].State = domain.Running
+		s.snapshot.Runs[0].ThreadID = s.selected
+		s.snapshot.Runs = append([]domain.Run{q2, q1}, s.snapshot.Runs...)
+		s.runsChanged()
+		s.syncRunsSignals()
+	})
 	tt.Frame()
 	tt.Frame()
 	if got := s.queuedAgentRuns(s.selected); len(got) != 2 || got[0].ID != "ui-q-1" || got[1].ID != "ui-q-2" {
@@ -1186,8 +1258,10 @@ func TestUIInteractions(t *testing.T) {
 	}
 	// Inline edit queued message + save
 	vSel := s.session(s.selected)
-	s.startEditQueued(vSel, q1)
-	vSel.editingQueueDraft = "第一条排队消息（已修改）"
+	viewContext.Post(func() {
+		s.startEditQueued(vSel, q1)
+		vSel.setEditingQueue(q1.ID, "第一条排队消息（已修改）")
+	})
 	tt.Frame()
 	if err := tt.Click("保存"); err != nil {
 		t.Fatalf("save edited queued message: %v", err)
@@ -1363,7 +1437,7 @@ func TestComposerMessageLaunch(t *testing.T) {
 			s.snapshot.Approvals = nil
 			v := s.session(s.selected)
 			v.draft = message
-			tt := ui.NewTester(s.view, 1160, 640)
+			tt, viewContext := newUITesterWithContext(s.view, 1160, 640)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: tc.reduce, TextScale: 1})
 			tt.Frame()
 			if tc.reduce {
@@ -1407,10 +1481,14 @@ func TestComposerMessageLaunch(t *testing.T) {
 			// Dispatching an already sent item must not replay the composer animation.
 			run := s.snapshot.Runs[0]
 			run.State = domain.Completed
-			s.snapshot.Runs[0] = run
-			v.history = append(v.history, domain.Entry{
-				Seq: 6, ID: run.ID + "/input", RunID: run.ID,
-				Kind: "input", Title: "User", Text: run.Input,
+			viewContext.Post(func() {
+				s.snapshot.Runs[0] = run
+				s.runsChanged()
+				s.syncRunsSignals()
+				mergeUITestHistory(v, "", domain.Entry{
+					Seq: 6, ID: run.ID + "/input", RunID: run.ID,
+					Kind: "input", Title: "User", Text: run.Input,
+				})
 			})
 			tt.Frame()
 			persisted, ok := tt.Find(message)
@@ -1422,7 +1500,7 @@ func TestComposerMessageLaunch(t *testing.T) {
 			}
 
 			// Opening the drawer animates it into view and reduces the height available for the landing.
-			s.prefs.ShowChecks = true
+			viewContext.Post(func() { s.setShowChecks(true) })
 			tt.Frame()
 			tt.Advance(250 * time.Millisecond)
 			tt.Frame()
@@ -1432,11 +1510,13 @@ func TestComposerMessageLaunch(t *testing.T) {
 
 			// Once the assistant replies to the sent message, the send lift must release
 			// so finished replies sit cleanly right above the composer without excessive whitespace.
-			s.prefs.ShowChecks = false
-			v.history = append(v.history, domain.Entry{
-				Seq: 7, ID: run.ID + "/asst", RunID: run.ID,
-				Kind: "assistant", Title: "AGY", Status: "completed",
-				Text: "已完成提交并核对远端分支状态。",
+			viewContext.Post(func() {
+				s.setShowChecks(false)
+				mergeUITestHistory(v, "", domain.Entry{
+					Seq: 7, ID: run.ID + "/asst", RunID: run.ID,
+					Kind: "assistant", Title: "AGY", Status: "completed",
+					Text: "已完成提交并核对远端分支状态。",
+				})
 			})
 			tt.Frame()
 			tt.Advance(250 * time.Millisecond)
@@ -1452,7 +1532,7 @@ func TestComposerMessageLaunch(t *testing.T) {
 			// compAfter.Y is the TextArea top (~14px inside the composer card); verify Codex-style breathing gap (~50-85px to TextArea, ~36-70px to card border).
 			gapToInput := compAfter.Y - (replyRect.Y + replyRect.H)
 			if gapToInput > 90 || gapToInput < 36 {
-				t.Fatalf("expected Codex-style resting gap above composer after reply, got %.1fpx (replyBottom=%.1f inputY=%.1f atEnd=%v scrollY=%.1f)", gapToInput, replyRect.Y+replyRect.H, compAfter.Y, v.list.AtEnd(), v.timelineScroll.Y)
+				t.Fatalf("expected Codex-style resting gap above composer after reply, got %.1fpx (replyBottom=%.1f inputY=%.1f atEnd=%v scrollY=%.1f)", gapToInput, replyRect.Y+replyRect.H, compAfter.Y, v.listPinnedEnd, v.timelineScroll.Y())
 			}
 		})
 	}
@@ -1483,7 +1563,7 @@ func TestFloatingFrostedComposerPassThrough(t *testing.T) {
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
 			// Scroll back up to the top so message cards visibly scroll behind the floating frosted composer & pill!
-			s.session(s.selected).list.ScrollTo(0, ui.Start)
+			s.session(s.selected).timelineScroll.ScrollTo(0, 0)
 			tt.Frame()
 			tt.Frame()
 			if !tt.HasText("滚动到底部 · 2 条已排队") {
@@ -1585,7 +1665,7 @@ func TestTimelineVirtualizesExpandedTools(t *testing.T) {
 	}
 	v.history = append(v.history, domain.Entry{Seq: 122, ID: "scroll-reply", RunID: runID, Kind: "assistant", Text: "日志已检查。"})
 
-	tt := ui.NewTester(s.view, 1000, 720)
+	tt, viewContext := newUITesterWithContext(s.view, 1000, 720)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	if err := tt.Click("已工作 12 秒"); err != nil {
@@ -1598,17 +1678,17 @@ func TestTimelineVirtualizesExpandedTools(t *testing.T) {
 		t.Fatal("the expanded tool segment should virtualize and build nearby tools only")
 	}
 
-	before := v.timelineScroll.Y
-	tt.Scroll(640, 360, 0, 5000)
+	before := v.timelineScroll.Y()
+	tt.Scroll(ui.Point{X: 640, Y: 360}, 0, 5000)
 	if !tt.HasText("log-119.txt") || tt.HasText("log-000.txt") {
 		t.Fatal("scrolling should realize the later tools and release the earlier ones")
 	}
-	if v.timelineScroll.Y <= before || v.scrollUntil.IsZero() {
+	if v.timelineScroll.Y() <= before || v.scrollUntil.IsZero() {
 		t.Fatal("the floating composer should track timeline scrolling")
 	}
 	lastTool := v.history[len(v.history)-2]
 	lastTool.Text = `{"path":"updated-log.txt"}`
-	v.merge([]domain.Entry{lastTool}, false)
+	viewContext.Post(func() { mergeUITestHistory(v, "", lastTool) })
 	tt.Frame()
 	if !tt.HasText("updated-log.txt") || tt.HasText("log-119.txt") {
 		t.Fatal("the visible tool row should update when history changes")
@@ -1645,7 +1725,7 @@ func TestLiveStatusInlineUnderWorkDivider(t *testing.T) {
 
 	// V1 Breathing Trace: quiet agent identity header + sole bottom NowLine (status + Esc 中断,
 	// with no duration shown on thinking and no duplicate "正在工作 …" divider above it).
-	status, okStatus := tt.Access("思考中")
+	status, okStatus := tt.AccessNamed("思考中")
 	stop, okStop := tt.AccessByRole(ui.RoleButton, "中断")
 	if !okStatus || !okStop {
 		t.Fatalf("expected V1 NowLine with status and Esc 中断 (status=%v stop=%v)", okStatus, okStop)
@@ -1659,7 +1739,7 @@ func TestLiveStatusInlineUnderWorkDivider(t *testing.T) {
 	if dy := (stop.Bounds.Y + stop.Bounds.H/2) - (status.Bounds.Y + status.Bounds.H/2); dy < -4 || dy > 4 || stop.Bounds.X <= status.Bounds.X {
 		t.Fatalf("expected Esc 中断 on the same NowLine row right of status, got status=%+v stop=%+v", status.Bounds, stop.Bounds)
 	}
-	if in, ok := tt.Access("继续分析"); ok {
+	if in, ok := tt.AccessNamed("继续分析"); ok {
 		if dy := status.Bounds.Y - (in.Bounds.Y + in.Bounds.H); dy < 0 || dy > 140 {
 			t.Fatalf("expected V1 NowLine directly below the turn header & prompt, got prompt=%+v status=%+v", in.Bounds, status.Bounds)
 		}
@@ -2035,27 +2115,39 @@ func TestFileLinkDefaultAppMenu(t *testing.T) {
 	tt := ui.NewTester(s.view, 1100, 760)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
+	openLinkMenu := func(label string) []string {
+		t.Helper()
+		link, ok := tt.AccessByRole(ui.RoleLink, label)
+		if !ok || link.Bounds.Empty() {
+			t.Fatalf("could not find the visible link %q", label)
+		}
+		tt.RightClickAt(link.Bounds.Center())
+		var items []string
+		for _, item := range tt.AccessAll() {
+			if item.Role == ui.RoleMenuItem {
+				items = append(items, item.Name)
+			}
+		}
+		if len(items) == 0 {
+			t.Fatalf("no menu opened for link %q", label)
+		}
+		return items
+	}
 	for _, tc := range []struct {
 		link string
 		want []string
 	}{
-		{"\uFFFC\u2060报告", []string{"打开文件", "用默认程序打开", "复制路径"}},
-		{"\uFFFC\u2060预览", []string{"预览图片", "用默认程序打开", "复制路径"}},
-		{"\uFFFC\u2060外部文档", []string{"打开文件", "用默认程序打开", "复制路径"}},
+		{"报告", []string{"打开文件", "用默认程序打开", "复制路径"}},
+		{"预览", []string{"预览图片", "用默认程序打开", "复制路径"}},
+		{"外部文档", []string{"打开文件", "用默认程序打开", "复制路径"}},
 	} {
-		if err := tt.RightClick(tc.link); err != nil {
-			t.Fatal(err)
-		}
-		items := tt.Menu()
+		items := openLinkMenu(tc.link)
 		if len(items) < len(tc.want) || !slices.Equal(items[:len(tc.want)], tc.want) {
 			t.Fatalf("menu for %q = %v, want prefix %v", tc.link, items, tc.want)
 		}
-		tt.CloseMenu()
+		tt.Key(0, ui.KeyEscape)
 	}
-	if err := tt.RightClick("网站"); err != nil {
-		t.Fatal(err)
-	}
-	if slices.Contains(tt.Menu(), "用默认程序打开") {
+	if slices.Contains(openLinkMenu("网站"), "用默认程序打开") {
 		t.Fatal("the default file app action was shown for a web link")
 	}
 }
@@ -2088,17 +2180,16 @@ func TestChatOpensLocalFilesInWorkspace(t *testing.T) {
 		ID: "assistant/local-report", Kind: "assistant", Title: "AGY",
 		Text: "[设计报告](" + link.String() + ")",
 	}}
-	tester := ui.NewTester(s.view, 1440, 900)
+	tester, viewContext := newUITesterWithContext(s.view, 1440, 900)
 	tester.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tester.Frame()
 	clickFileLink := func(label string) {
 		t.Helper()
-		bounds, ok := tester.Find("\uFFFC\u2060" + label)
-		if !ok {
-			t.Fatalf("could not find file link %q", label)
+		link, ok := tester.AccessByRole(ui.RoleLink, label)
+		if !ok || link.Bounds.Empty() {
+			t.Fatalf("could not find the visible file link %q", label)
 		}
-		// The paragraph can extend past the link. Click its leading file icon.
-		tester.ClickAt(bounds.X+5, bounds.Y+bounds.H/2)
+		tester.ClickAt(link.Bounds.Center())
 	}
 	clickFileLink("设计报告")
 	settleFrames(t, tester, 450*time.Millisecond)
@@ -2112,7 +2203,8 @@ func TestChatOpensLocalFilesInWorkspace(t *testing.T) {
 		t.Fatalf("expected the linked source file in the same directory, got %q", pv.file.Path)
 	}
 
-	s.openFile(s.selected, "report.xlsx")
+	viewContext.Post(func() { s.openFile(s.selected, "report.xlsx") })
+	tester.Frame()
 	if pv.file.Path != data || !pv.file.Binary || pv.edit != nil {
 		t.Fatalf("expected the large spreadsheet to open as a binary file in the panel, got %q", pv.file.Path)
 	}
@@ -2189,7 +2281,7 @@ func TestComposerFileAttachments(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tt := ui.NewTester(s.view, 1160, 720)
+	tt, viewContext := newUITesterWithContext(s.view, 1160, 720)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	if !tt.HasText("添加附件") {
@@ -2207,7 +2299,7 @@ func TestComposerFileAttachments(t *testing.T) {
 	tt.Frame()
 
 	composer, ok := tt.Find(s.tr("Message"))
-	if !ok || !tt.DropFiles(composer.X+8, composer.Y+8, sheet) {
+	if !ok || !tt.DropFiles(ui.Point{X: composer.X + 8, Y: composer.Y + 8}, sheet) {
 		t.Fatal("expected the composer to accept a dropped CSV")
 	}
 	v := s.session(s.selected)
@@ -2239,7 +2331,7 @@ func TestComposerFileAttachments(t *testing.T) {
 		t.Fatal("expected an attachment-only message with both file cards in the queue")
 	}
 
-	s.openNew()
+	viewContext.Post(func() { s.openNew() })
 	tt.Frame()
 	if !tt.HasText("添加附件") {
 		t.Fatal("expected the new session to offer the same attachment button")
@@ -2480,7 +2572,7 @@ func TestSubagentDisplayCards(t *testing.T) {
 	}
 
 	// Render collapsed view first: main reply stays primary; subagents are calm work-bar chips.
-	tt := ui.NewTester(s.view, 1180, 920)
+	tt, viewContext := newUITesterWithContext(s.view, 1180, 920)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -2495,7 +2587,7 @@ func TestSubagentDisplayCards(t *testing.T) {
 	}
 
 	// Expand live work bar: compact subagent group appears seamlessly inside the turn trace with zero divider line.
-	v.expanded[workSegmentKey("run-live-sub", 0)] = true
+	viewContext.Post(func() { v.setExpanded(workSegmentKey("run-live-sub", 0), true) })
 	tt.Frame()
 	if !tt.HasText("深度扫描拦截器与会话状态") || !tt.HasText("Explore") || !tt.HasText("端到端回归测试执行") {
 		t.Fatal("expected compact subagent group rows inside expanded live turn trace")
@@ -2678,7 +2770,7 @@ func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
 	v.expanded[workSegmentKey("run-edit-live", 0)] = true
 	v.expanded["e2/live-fc/group"] = true
 
-	tt := ui.NewTester(s.view, 1180, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1180, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 
@@ -2700,7 +2792,9 @@ func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
 	}
 
 	// Stream a second patch chunk (+30 -4) while still running, then advance to settle
-	v.history[5].Text = liveChunk2
+	edit := v.history[5]
+	edit.Text = liveChunk2
+	viewContext.Post(func() { mergeUITestHistory(v, edit.RunID, edit) })
 	tt.Advance(90 * time.Millisecond)
 	tt.Advance(500 * time.Millisecond)
 
@@ -2715,7 +2809,7 @@ func TestEditLineStatsMultiFileAndRollingAnimation(t *testing.T) {
 	}
 
 	// 6. Switching Light -> Dark must snap selected sidebar card background immediately (no white-on-light flash)
-	s.prefs.Appearance = "dark"
+	viewContext.Post(func() { s.setAppearancePref("dark") })
 	tt.Frame()
 	if rect, ok := tt.Find("重绘工作台桌面 UI"); ok {
 		img := tt.Image()
@@ -2799,22 +2893,30 @@ func TestTimelineQuotaNoticeAnimatesOnceOnArrival(t *testing.T) {
 			history := domain.Entry{Seq: 1, ID: "history-quota", RunID: run.ID, Kind: "event", Title: "ratelimit", Text: `{"usedPercent":80}`}
 			v.merge([]domain.Entry{history}, false)
 			p := resolvePalette("spring-missive", false, ui.Preferences{})
-			tt := ui.NewTesterWith(func(c *ui.Context) {
-				s.syncLiveEntryArrivals(v, s.reduceMotion(c))
-				ui.Column(c).Fill().Background(p.Canvas).Children(func() {
-					for _, entry := range v.history {
-						s.entry(c, p, th, v, timelineRow{entry: entry})
-					}
+			var viewContext *ui.Context
+			tt := ui.NewTesterWith(func() {
+				viewContext = ui.Current()
+				historyRev := v.rxInit().historyRev
+				ui.Watch(historyRev.Get, func(_, _ uint64) {
+					s.syncLiveEntryArrivals(v, s.reduceMotionPeek())
 				})
-			}, 760, 120, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: reduceMotion}})
-			if !tt.HasText("80%") || tt.FramePending() {
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.Canvas)).Children(func() {
+					ui.For(func() []domain.Entry {
+						_ = historyRev.Get()
+						return v.history
+					}, func(entry domain.Entry) string { return entry.ID }, func(entry domain.Entry) {
+						s.entry(p, th, v, timelineRow{entry: entry})
+					})
+				})
+			}, 760, 120, ui.TesterOptions{ReduceMotion: reduceMotion})
+			if !tt.HasText("80%") || tt.FrameRequested() {
 				t.Fatal("loaded quota notice must render without an entrance animation")
 			}
 
 			live := domain.Entry{Seq: 2, ID: "live-quota", RunID: run.ID, Kind: "event", Title: "ratelimit", Text: `{"usedPercent":87}`}
-			v.merge([]domain.Entry{live}, false)
+			viewContext.Post(func() { mergeUITestHistory(v, run.ID, live) })
 			tt.Frame()
-			if got := tt.FramePending(); got == reduceMotion {
+			if got := tt.FrameRequested(); got == reduceMotion {
 				t.Fatalf("quota notice has pending animation frame=%t with Reduce Motion=%t", got, reduceMotion)
 			}
 			if !reduceMotion {
@@ -2826,14 +2928,14 @@ func TestTimelineQuotaNoticeAnimatesOnceOnArrival(t *testing.T) {
 					t.Fatal("quota notice must render distinct start, middle, and settled frames")
 				}
 			}
-			if !tt.HasText("87%") || tt.FramePending() {
+			if !tt.HasText("87%") || tt.FrameRequested() {
 				t.Fatal("quota notice must settle after its entrance")
 			}
 			live.Text = `{"usedPercent":89}`
-			v.merge([]domain.Entry{live}, false)
+			viewContext.Post(func() { mergeUITestHistory(v, run.ID, live) })
 			tt.Frame()
-			if !tt.HasText("89%") || tt.FramePending() {
-				t.Fatalf("quota update did not settle in one frame: pending=%v texts=%v", tt.FramePending(), tt.Texts())
+			if !tt.HasText("89%") || tt.FrameRequested() {
+				t.Fatalf("quota update did not settle in one frame: pending=%v texts=%v", tt.FrameRequested(), tt.Texts())
 			}
 		})
 	}
@@ -2862,7 +2964,7 @@ func TestTurnWarningsPopover(t *testing.T) {
 		{Seq: 6, ID: "quota", RunID: runID, Kind: "event", Title: "ratelimit", Status: "warning", Text: `{"usedPercent":86}`},
 	}
 
-	tt := ui.NewTester(s.view, 1220, 800)
+	tt, viewContext := newUITesterWithContext(s.view, 1220, 800)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	if _, ok := tt.Find("提醒"); !ok {
@@ -2873,24 +2975,31 @@ func TestTurnWarningsPopover(t *testing.T) {
 	}
 
 	const lastWarning = "Last warning: verify the new configuration."
+	entries := make([]domain.Entry, 0, 15)
+	firstSeq := int64(len(v.history) + 1)
 	for i := 0; i < 12; i++ {
 		message := fmt.Sprintf("Warning %d: A configuration setting will be removed in an upcoming release.", i+1)
 		if i == 11 {
 			message = lastWarning
 		}
-		v.history = append(v.history, domain.Entry{
-			Seq: int64(len(v.history) + 1), ID: fmt.Sprintf("warning-%d", i), RunID: runID,
+		entries = append(entries, domain.Entry{
+			Seq: firstSeq + int64(i), ID: fmt.Sprintf("warning-%d", i), RunID: runID,
 			Kind: "diagnostic", Title: "warning", Status: "warning", Text: message,
 		})
 	}
-	seq := int64(len(v.history))
-	v.history = append(v.history,
+	seq := firstSeq + int64(len(entries)) - 1
+	entries = append(entries,
 		domain.Entry{Seq: seq + 1, ID: "preamble", RunID: runID, Kind: "assistant", Title: "Codex", Text: "我先检查项目入口。"},
 		domain.Entry{Seq: seq + 2, ID: "thinking", RunID: runID, Kind: "reasoning", Text: "检查依赖和测试。"},
 		domain.Entry{Seq: seq + 3, ID: "reply", RunID: runID, Kind: "assistant", Title: "Codex", Text: "项目入口和测试已经检查完毕。"},
 	)
-	s.snapshot.Runs[0].State = domain.Completed
-	s.snapshot.Runs[0].FinishedAt = now
+	viewContext.Post(func() {
+		s.snapshot.Runs[0].State = domain.Completed
+		s.snapshot.Runs[0].FinishedAt = now
+		s.runsChanged()
+		s.syncRunsSignals()
+		mergeUITestHistory(v, "", entries...)
+	})
 	tt.Frame()
 
 	var anchors []string
@@ -2909,7 +3018,7 @@ func TestTurnWarningsPopover(t *testing.T) {
 	if !ok {
 		t.Fatal("missing warning icon on the reply")
 	}
-	tt.Move(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
+	tt.MoveTo(ui.Point{X: bounds.X + bounds.W/2, Y: bounds.Y + bounds.H/2})
 	if !tt.HasText("computer_use.windows.always_allowed_app_ids") || !tt.HasText("async_compaction") {
 		t.Fatalf("expected both full warnings on initial hover, got %v", tt.Texts())
 	}
@@ -2921,18 +3030,21 @@ func TestTurnWarningsPopover(t *testing.T) {
 		t.Fatal("missing warning list on hover")
 	}
 	x, y := list.X+list.W/2, list.Y+list.H/2
-	tt.Move(x, y)
+	tt.MoveTo(ui.Point{X: x, Y: y})
 	tt.Advance(250 * time.Millisecond)
 	if !tt.HasText("async_compaction") {
 		t.Fatal("warning list closed while moving into it")
 	}
-	tt.Scroll(x, y, 0, 1500)
+	tt.Scroll(ui.Point{X: x, Y: y}, 0, 1500)
 	tt.Advance(250 * time.Millisecond)
 	last, ok := tt.Find(lastWarning)
-	if !ok || last.Y < list.Y || last.Y+last.H > list.Y+list.H {
+	// The last row ends flush with the list bottom; float32 layout sums can
+	// overshoot that edge by a few hundred-thousandths of a pixel.
+	const edge = 0.01
+	if !ok || last.Y < list.Y-edge || last.Y+last.H > list.Y+list.H+edge {
 		t.Fatalf("scroll did not bring the last warning into view, list=%+v last=%+v", list, last)
 	}
-	tt.Move(10, 10)
+	tt.MoveTo(ui.Point{X: 10, Y: 10})
 	tt.Advance(300 * time.Millisecond)
 	if tt.HasText("async_compaction") {
 		t.Fatal("warning list stayed open after leaving the icon and panel")
@@ -2940,7 +3052,7 @@ func TestTurnWarningsPopover(t *testing.T) {
 	if err := tt.Click("提醒"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Move(10, 10)
+	tt.MoveTo(ui.Point{X: 10, Y: 10})
 	tt.Advance(300 * time.Millisecond)
 	if _, ok := tt.Find("本轮提醒"); !ok {
 		t.Fatal("click should keep the warning list open after the pointer leaves")
@@ -2950,7 +3062,11 @@ func TestTurnWarningsPopover(t *testing.T) {
 		t.Fatal("Escape should close the pinned warning list")
 	}
 
-	v.history = v.history[:6]
+	viewContext.Post(func() {
+		v.history = v.history[:6]
+		v.historyRevision++
+		v.syncTimelineSignals("")
+	})
 	tt.Frame()
 	if _, ok := tt.Find("提醒"); !ok {
 		t.Fatal("warning icon was lost for a turn that ended without a reply")
@@ -3053,7 +3169,7 @@ func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
 	s.probes["agy"] = agyInfo
 
 	s.openSettings(1, "agy")
-	tt := ui.NewTester(s.view, 1420, 920)
+	tt, viewContext := newUITesterWithContext(s.view, 1420, 920)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -3074,7 +3190,7 @@ func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
 	}
 
 	// Switch to Codex: must show account email, plan badge, and quota.
-	s.openSettings(1, "codex")
+	viewContext.Post(func() { s.openSettings(1, "codex") })
 	tt.Frame()
 	for _, want := range []string{"账号与额度", "viking962@icloud.com", "Pro", "每周额度"} {
 		if !tt.HasText(want) {
@@ -3085,7 +3201,10 @@ func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
 	// Even if a probe transiently has Quota buckets without Account, still render a signed-in header row.
 	codexNoAcc := s.probes["codex"]
 	codexNoAcc.Account = nil
-	s.probes["codex"] = codexNoAcc
+	viewContext.Post(func() {
+		s.probes["codex"] = codexNoAcc
+		s.bumpProbes()
+	})
 	tt.Frame()
 	if !tt.HasText("ChatGPT 账号") || !tt.HasText("每周额度") {
 		t.Fatalf("expected fallback signed-in account row when Account is nil alongside quota buckets, texts=%v", tt.Texts())
@@ -3093,12 +3212,15 @@ func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
 	if btn, ok := tt.AccessByRole(ui.RoleButton, "可用重置 ×3"); !ok || !btn.Disabled {
 		t.Fatal("reset credits without account identity should remain read-only")
 	}
-	s.probes["codex"] = codexInfo
-	s.openSettings(1, "agy")
+	viewContext.Post(func() {
+		s.probes["codex"] = codexInfo
+		s.bumpProbes()
+		s.openSettings(1, "agy")
+	})
 	tt.Frame()
 
 	// Switch to Codex: must show Update button + email + Pro + credits + reset credits + quota
-	s.settingsRuntime = "codex"
+	viewContext.Post(func() { s.openSettings(1, "codex") })
 	tt.Frame()
 	tt.Advance(220 * time.Millisecond)
 	for _, want := range []string{"v0.167.2", "更新至 v0.171.0", "viking962@icloud.com", "Pro", "47,960", "可用重置 ×3", "剩余 82%", "剩余 96%"} {
@@ -3108,7 +3230,7 @@ func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
 	}
 
 	// Switch to Claude Code: must show Update button + OAuth account + Max 20x + 5h/7d quota
-	s.settingsRuntime = "claude"
+	viewContext.Post(func() { s.openSettings(1, "claude") })
 	tt.Frame()
 	tt.Advance(220 * time.Millisecond)
 	for _, want := range []string{"v2.1.292", "更新至 v2.1.329", "dev@anthropic-team.io", "Max 20x", "剩余 26%", "剩余 72%"} {
@@ -3121,8 +3243,11 @@ func TestSettingsAgentProvidersAccountQuotaAndUpdateUI(t *testing.T) {
 	claudeNone := s.probes["claude"]
 	claudeNone.Quota = nil
 	claudeNone.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "none"}
-	s.probes["claude"] = claudeNone
-	s.openSettings(4, "")
+	viewContext.Post(func() {
+		s.probes["claude"] = claudeNone
+		s.bumpProbes()
+		s.openSettings(4, "")
+	})
 	tt.Frame()
 	if tt.HasText("none") {
 		t.Fatalf("Claude Code card must NOT display raw auth method 'none', texts=%v", tt.Texts())
@@ -3291,7 +3416,7 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 	}
 
 	// Hover the first (selected) card: "归档" appears, height & sibling position must remain identical (0px jump).
-	tt.Move(card1Idle.Bounds.X+card1Idle.Bounds.W*0.5, card1Idle.Bounds.Y+card1Idle.Bounds.H*0.5)
+	tt.MoveTo(ui.Point{X: card1Idle.Bounds.X + card1Idle.Bounds.W*0.5, Y: card1Idle.Bounds.Y + card1Idle.Bounds.H*0.5})
 	tt.Advance(200 * time.Millisecond)
 
 	if !tt.HasText("归档") {
@@ -3310,7 +3435,7 @@ func TestSidebarCardHoverStabilityAndBranchDisplay(t *testing.T) {
 	}
 
 	// Hover the second (unselected) card: must also remain identically sized.
-	tt.Move(card2Idle.Bounds.X+card2Idle.Bounds.W*0.5, card2Idle.Bounds.Y+card2Idle.Bounds.H*0.5)
+	tt.MoveTo(ui.Point{X: card2Idle.Bounds.X + card2Idle.Bounds.W*0.5, Y: card2Idle.Bounds.Y + card2Idle.Bounds.H*0.5})
 	tt.Advance(200 * time.Millisecond)
 
 	card2Hover, ok2b := tt.AccessByRole(ui.RoleButton, "优化侧边栏卡片交互与分支展示")
@@ -3815,7 +3940,7 @@ func TestCodexNonBlockingAskUIAndSteerSubmission(t *testing.T) {
 		t.Fatalf("non-blocking ask must not hijack NowLine into waiting state: %+v", nowInfo)
 	}
 
-	tt := ui.NewTester(s.view, 1200, 820)
+	tt, viewContext := newUITesterWithContext(s.view, 1200, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	if !tt.HasText("异步提问") || !tt.HasText("后台继续运行") || !tt.HasText("Prefer JSON or YAML output?") {
@@ -3823,17 +3948,20 @@ func TestCodexNonBlockingAskUIAndSteerSubmission(t *testing.T) {
 	}
 
 	// 3. Persistent async_user_input event card renders above composer, submits via steer while active without clobbering draft, and dismisses
-	s.snapshot.Approvals = nil
-	v.history = append(v.history, domain.Entry{
-		Seq:    3,
-		ID:     "async-ask-msg-1",
-		RunID:  runID,
-		Kind:   "event",
-		Title:  "async_user_input",
-		Status: "completed",
-		Text:   `{"isBlocking":false,"delivery":"async","questions":[{"id":"q-0","question":"Should I also update the README?","isOther":true,"options":[{"label":"Yes, update README"},{"label":"Skip README"}]}]}`,
+	viewContext.Post(func() {
+		prev := s.snapshot
+		s.snapshot.Approvals = nil
+		s.syncSnapshotSignals(prev, s.snapshot)
+		mergeUITestHistory(v, runID, domain.Entry{
+			Seq:    3,
+			ID:     "async-ask-msg-1",
+			RunID:  runID,
+			Kind:   "event",
+			Title:  "async_user_input",
+			Status: "completed",
+			Text:   `{"isBlocking":false,"delivery":"async","questions":[{"id":"q-0","question":"Should I also update the README?","isOther":true,"options":[{"label":"Yes, update README"},{"label":"Skip README"}]}]}`,
+		})
 	})
-	v.historyRevision++
 	tt.Frame()
 	if !tt.HasText("Should I also update the README?") || !tt.HasText("Yes, update README") {
 		t.Fatalf("expected async_user_input interactive card above composer, got texts=%v", tt.Texts())
@@ -3859,19 +3987,21 @@ func TestCodexNonBlockingAskUIAndSteerSubmission(t *testing.T) {
 	}
 
 	// 4. After turn completes (idle), answering a fresh async_user_input queues a new follow-up run
-	s.snapshot.Runs[0].State = domain.Completed
-	s.snapshot.Runs[0].FinishedAt = now
-	s.runsChanged()
-	v.history = append(v.history, domain.Entry{
-		Seq:    5,
-		ID:     "async-ask-msg-2",
-		RunID:  runID,
-		Kind:   "event",
-		Title:  "async_user_input",
-		Status: "completed",
-		Text:   `{"isBlocking":false,"delivery":"async","questions":[{"id":"q-0","question":"Tag release after build?","isOther":true,"options":[{"label":"Tag v1.2.0"},{"label":"No tag"}]}]}`,
+	viewContext.Post(func() {
+		s.snapshot.Runs[0].State = domain.Completed
+		s.snapshot.Runs[0].FinishedAt = now
+		s.runsChanged()
+		s.syncRunsSignals()
+		mergeUITestHistory(v, "", domain.Entry{
+			Seq:    5,
+			ID:     "async-ask-msg-2",
+			RunID:  runID,
+			Kind:   "event",
+			Title:  "async_user_input",
+			Status: "completed",
+			Text:   `{"isBlocking":false,"delivery":"async","questions":[{"id":"q-0","question":"Tag release after build?","isOther":true,"options":[{"label":"Tag v1.2.0"},{"label":"No tag"}]}]}`,
+		})
 	})
-	v.historyRevision++
 	tt.Frame()
 	if err := tt.Click("Tag v1.2.0"); err != nil {
 		t.Fatalf("click idle async option: %v", err)
@@ -3890,10 +4020,13 @@ func TestCodexNonBlockingAskUIAndSteerSubmission(t *testing.T) {
 	}
 
 	// 5. A subsequent user input entry must automatically retire earlier unanswered async asks
-	v.history = append(v.history,
-		domain.Entry{Seq: 6, ID: "async-ask-old", RunID: runID, Kind: "event", Title: "async_user_input", Status: "completed", Text: `{"questions":[{"id":"q-0","question":"Old question?"}]}`},
-		domain.Entry{Seq: 7, ID: "new-user-in", RunID: "run-next", Kind: "input", Title: "User", Text: "New prompt"},
-	)
+	viewContext.Post(func() {
+		mergeUITestHistory(v, "",
+			domain.Entry{Seq: 6, ID: "async-ask-old", RunID: runID, Kind: "event", Title: "async_user_input", Status: "completed", Text: `{"questions":[{"id":"q-0","question":"Old question?"}]}`},
+			domain.Entry{Seq: 7, ID: "new-user-in", RunID: "run-next", Kind: "input", Title: "User", Text: "New prompt"},
+		)
+	})
+	tt.Frame()
 	if got := pendingAsyncUserInputEntries(v); len(got) != 0 {
 		t.Fatalf("expected older async_user_input before Kind=input retired, got %+v", got)
 	}

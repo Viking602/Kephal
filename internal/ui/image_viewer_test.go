@@ -68,7 +68,7 @@ func TestToolImageThumbnail(t *testing.T) {
 		{Seq: 1, ID: "view-image", RunID: runID, Kind: "tool", Title: "Image · " + file, Status: "completed", Text: `{"path":"turn warnings hover.png"}`},
 		{Seq: 2, ID: "missing-image", RunID: runID, Kind: "tool", Title: "Image · " + filepath.Join(dir, "missing.png"), Status: "completed"},
 	}
-	v.expanded[workSegmentKey(runID, 0)] = true
+	v.setExpanded(workSegmentKey(runID, 0), true)
 	tt := ui.NewTester(s.view, 1000, 720)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
@@ -85,11 +85,11 @@ func TestToolImageThumbnail(t *testing.T) {
 		t.Fatalf("expected a compact V1 168x104 thumbnail, got %+v", thumb.Bounds)
 	}
 
-	tt.ClickAt(thumb.Bounds.X+thumb.Bounds.W/2, thumb.Bounds.Y+thumb.Bounds.H/2)
+	tt.ClickAt(thumb.Bounds.Center())
 	if view := &s.imageViewer; !view.open || len(view.items) != 1 || view.items[0].Path != file {
 		t.Fatalf("thumbnail should open the original image, got %+v", view)
 	}
-	if v.expanded["view-image"] {
+	if v.isExpanded("view-image") {
 		t.Fatal("clicking the thumbnail should not expand tool output")
 	}
 	if w, h := ui.ImageSize(s.imageViewer.items[0].Src); w != 960 || h != 540 {
@@ -106,7 +106,7 @@ func TestBuiltInImageViewerGalleryZoomRotateAndWorkspacePreview(t *testing.T) {
 	s.prefs.Appearance = "light"
 	s.prefs.ShowWorkspace = true
 	s.prefs.ShowChecks = false
-	s.page = 0
+	s.page = wsPageFiles
 	for i := range s.snapshot.Threads {
 		if s.snapshot.Threads[i].ID == s.selected {
 			s.snapshot.Threads[i].Worktree = dir
@@ -119,9 +119,10 @@ func TestBuiltInImageViewerGalleryZoomRotateAndWorkspacePreview(t *testing.T) {
 		{Name: "dashboard-preview.png", Path: "dashboard-preview.png"},
 		{Name: "mobile-dark.png", Path: "mobile-dark.png"},
 	}
+	pv.rxInit().files.Set(pv.files)
 	s.openFile(s.selected, "dashboard-preview.png")
 
-	tt := ui.NewTester(s.view, 1380, 880)
+	tt, post := newTesterWithPost(s.view, 1380, 880)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -175,18 +176,23 @@ func TestBuiltInImageViewerGalleryZoomRotateAndWorkspacePreview(t *testing.T) {
 
 	// 4. Markdown image link opens built-in viewer directly (never OS fallback)
 	curT, _ := s.current()
-	s.openMarkdownLink(curT, img1)
+	post(func() { s.openMarkdownLink(curT, img1) })
+	tt.Frame()
 	if !s.imageViewer.open || s.imageViewer.items[0].Path != img1 {
 		t.Fatalf("expected openMarkdownLink on image file to open built-in viewer, got open=%v items=%+v", s.imageViewer.open, s.imageViewer.items)
 	}
-	s.closeImageViewer()
+	post(s.closeImageViewer)
+	tt.Frame()
 
 	// 5. Message attachment gallery opens built-in viewer at clicked index
-	s.openAttachmentGallery([]domain.Attachment{
-		{ID: "a1", Name: "dashboard-preview.png", Path: img1},
-		{ID: "doc", Name: "notes.md", Path: "notes.md", MIMEType: "text/markdown"},
-		{ID: "a2", Name: "mobile-dark.png", Path: img2},
-	}, 2)
+	post(func() {
+		s.openAttachmentGallery([]domain.Attachment{
+			{ID: "a1", Name: "dashboard-preview.png", Path: img1},
+			{ID: "doc", Name: "notes.md", Path: "notes.md", MIMEType: "text/markdown"},
+			{ID: "a2", Name: "mobile-dark.png", Path: img2},
+		}, 2)
+	})
+	tt.Frame()
 	if !s.imageViewer.open || s.imageViewer.index != 1 || len(s.imageViewer.items) != 2 {
 		t.Fatalf("expected attachment gallery open at index 1, got open=%v idx=%d len=%d",
 			s.imageViewer.open, s.imageViewer.index, len(s.imageViewer.items))

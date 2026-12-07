@@ -1,13 +1,13 @@
 package ui
 
 import (
-	"fmt"
 	"testing"
 	"time"
 
 	"kephal/internal/domain"
 	"kephal/internal/ui/kubai"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 )
@@ -47,7 +47,7 @@ func TestMenuCornerOpenAnd25msStagger(t *testing.T) {
 		{name: "dark", dark: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			open := false
+			open := ui.NewSignal(false)
 			chosen := ""
 			staggerOps := observeMenuStagger(t, "dd-stagger-menu")
 
@@ -60,19 +60,18 @@ func TestMenuCornerOpenAnd25msStagger(t *testing.T) {
 				{Key: "del", Label: "Delete", Icon: kubai.Trash2(), Danger: true},
 			}
 
-			tt := ui.NewTester(func(c *ui.Context) {
+			tt := ui.NewTester(func() {
+				c := ui.Current()
 				p := resolvePalette("nebula-glass", tc.dark, c.Preferences())
-				ui.Box(c).Fill().Padding(24).AlignItems(ui.Start).Children(func() {
-					if picked := liquidDropdownMenu(c, "dd-stagger", &open, func() []overlay.MenuItem {
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(24), style.Align(style.Start)).Children(func() {
+					liquidDropdownMenu("dd-stagger", open, func() []overlay.MenuItem {
 						return menuItems
-					}, p, false, func(trigger ui.Element) {
-						trigger.Label("More actions").Height(28).Padding(0, 10).Radius(8).
-							Background(p.Surface).Border(1, p.BorderSubtle).Children(func() {
-							ui.Text(c, "More").FontSize(12).TextColor(p.Text).SingleLine()
+					}, func() palette { return p }, nil, func(trigger ui.Element) {
+						trigger.Label("More actions").Style(style.Height(28), style.Padding(0, 10), style.Radius(8),
+							style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.BorderSubtle)).Children(func() {
+							ui.Text("More").Style(style.FontSize(12), style.TextColor(p.Text), style.SingleLine(true))
 						})
-					}); picked != "" {
-						chosen = picked
-					}
+					}, func(key string) { chosen = key })
 				})
 			}, 480, 360)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -81,18 +80,18 @@ func TestMenuCornerOpenAnd25msStagger(t *testing.T) {
 			if err := tt.Click("More actions"); err != nil {
 				t.Fatalf("open dropdown: %v", err)
 			}
-			if !open {
+			if !open.Peek() {
 				t.Fatal("expected dropdown open after click")
 			}
 
 			// Immediately after opening (t=32ms): panel is expanding, items have not started fading in yet.
-			tt.Advance(32 * time.Millisecond)
+			tt.Frame()
 			if staggerOps[0] != 0 || staggerOps[1] != 0 {
 				t.Fatalf("expected items to wait until panel expands past halfway (~65ms), got ops=%v", staggerOps)
 			}
 
 			// At t=80ms (65ms < 80ms < 90ms): item 0 is fading in while item 1 (25ms later) is still 0.
-			tt.Advance(48 * time.Millisecond)
+			tt.Advance(32 * time.Millisecond)
 			if staggerOps[0] <= 0 || staggerOps[0] >= 1 {
 				t.Fatalf("expected item 0 mid-fade at 80ms, got %.3f", staggerOps[0])
 			}
@@ -101,7 +100,7 @@ func TestMenuCornerOpenAnd25msStagger(t *testing.T) {
 			}
 
 			// At t=112ms: strict staggered wave op[0] > op[1] > op[2] >= 0.
-			tt.Advance(32 * time.Millisecond)
+			tt.Advance(16 * time.Millisecond)
 			if !(staggerOps[0] > staggerOps[1] && staggerOps[1] > staggerOps[2]) {
 				t.Fatalf("expected monotonic 25ms stagger wave at 112ms, got op0=%.3f op1=%.3f op2=%.3f",
 					staggerOps[0], staggerOps[1], staggerOps[2])
@@ -109,7 +108,7 @@ func TestMenuCornerOpenAnd25msStagger(t *testing.T) {
 
 			// Must settle cleanly to 0 FPS within 500ms with all items at opacity 1.
 			settleTesterFrames(tt, 500*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatal("dropdown did not settle strictly to 0 FPS")
 			}
 			for i := 0; i < 5; i++ {
@@ -119,21 +118,21 @@ func TestMenuCornerOpenAnd25msStagger(t *testing.T) {
 			}
 
 			// Reopen and verify input is NEVER locked mid-stagger: clicking item 2 at 32ms works immediately.
-			open = false
+			open.Set(false)
 			tt.Frame()
 			settleTesterFrames(tt, 350*time.Millisecond)
 			if err := tt.Click("More actions"); err != nil {
 				t.Fatalf("reopen dropdown: %v", err)
 			}
-			tt.Advance(32 * time.Millisecond)
+			tt.Frame()
 			if err := tt.Click("Duplicate"); err != nil {
 				t.Fatalf("click item mid-stagger must not be blocked: %v", err)
 			}
-			if chosen != "dup" || open {
-				t.Fatalf("expected immediate selection mid-stagger: chosen=%q open=%v", chosen, open)
+			if chosen != "dup" || open.Peek() {
+				t.Fatalf("expected immediate selection mid-stagger: chosen=%q open=%v", chosen, open.Peek())
 			}
 			settleTesterFrames(tt, 400*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatal("closed dropdown exit did not settle to 0 FPS")
 			}
 		})
@@ -141,7 +140,7 @@ func TestMenuCornerOpenAnd25msStagger(t *testing.T) {
 }
 
 func TestMenuSlidingHighlightGlideDangerAndLeaveFade(t *testing.T) {
-	open := true
+	open := ui.NewSignal(true)
 	hlLatest := observeMenuHighlight(t, "dd-hl-menu-hl")
 
 	menuItems := []overlay.MenuItem{
@@ -151,16 +150,17 @@ func TestMenuSlidingHighlightGlideDangerAndLeaveFade(t *testing.T) {
 		{Key: "delete", Label: "Delete item", Danger: true},
 	}
 
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := ui.NewTester(func() {
+		c := ui.Current()
 		p := resolvePalette("nebula-glass", false, c.Preferences())
-		ui.Box(c).Fill().Padding(24).AlignItems(ui.Start).Children(func() {
-			liquidDropdownMenu(c, "dd-hl", &open, func() []overlay.MenuItem {
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(24), style.Align(style.Start)).Children(func() {
+			liquidDropdownMenu("dd-hl", open, func() []overlay.MenuItem {
 				return menuItems
-			}, p, false, func(trigger ui.Element) {
-				trigger.Label("Menu").Height(28).Padding(0, 10).Radius(8).Children(func() {
-					ui.Text(c, "Menu").FontSize(12).TextColor(p.Text).SingleLine()
+			}, func() palette { return p }, nil, func(trigger ui.Element) {
+				trigger.Label("Menu").Style(style.Height(28), style.Padding(0, 10), style.Radius(8)).Children(func() {
+					ui.Text("Menu").Style(style.FontSize(12), style.TextColor(p.Text), style.SingleLine(true))
 				})
-			})
+			}, nil)
 		})
 	}, 480, 360)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -175,7 +175,7 @@ func TestMenuSlidingHighlightGlideDangerAndLeaveFade(t *testing.T) {
 	}
 
 	// Hover first item -> fades in cleanly at item 0.
-	tt.Move(r0.X+r0.W*0.5, r0.Y+r0.H*0.5)
+	tt.MoveTo(r0.Center())
 	tt.Frame()
 	settleTesterFrames(tt, 350*time.Millisecond)
 	if !hlLatest.Active || !hlLatest.Visible || hlLatest.Alpha < 0.99 {
@@ -184,7 +184,7 @@ func TestMenuSlidingHighlightGlideDangerAndLeaveFade(t *testing.T) {
 	y0 := hlLatest.Rect.Y
 
 	// Move pointer to third item -> glides smoothly with intermediate Y strictly between y0 and y2.
-	tt.Move(r2.X+r2.W*0.5, r2.Y+r2.H*0.5)
+	tt.MoveTo(r2.Center())
 	tt.Frame()
 	tt.Advance(48 * time.Millisecond)
 	if !hlLatest.InFlight {
@@ -201,10 +201,10 @@ func TestMenuSlidingHighlightGlideDangerAndLeaveFade(t *testing.T) {
 	}
 
 	// Rapid mid-flight redirect directly onto Danger item ("Delete item").
-	tt.Move(r3.X+r3.W*0.5, r3.Y+r3.H*0.5)
+	tt.MoveTo(r3.Center())
 	tt.Frame()
 	settleTesterFrames(tt, 400*time.Millisecond)
-	if tt.FramePending() || hlLatest.InFlight {
+	if tt.FrameRequested() || hlLatest.InFlight {
 		t.Fatalf("highlight did not settle to 0 FPS after rapid hover redirect: %+v", *hlLatest)
 	}
 	wantY3 := y0 + (r3.Y - r0.Y)
@@ -213,15 +213,14 @@ func TestMenuSlidingHighlightGlideDangerAndLeaveFade(t *testing.T) {
 	}
 
 	// Move pointer outside menu -> highlight fades out smoothly to alpha=0 and settles to 0 FPS.
-	tt.Move(450, 340)
-	tt.Frame()
-	tt.Advance(48 * time.Millisecond)
+	tt.MoveTo(ui.Point{X: 450, Y: 340})
+	tt.Advance(16 * time.Millisecond)
 	if hlLatest.Alpha <= 0.05 || hlLatest.Alpha >= 0.98 {
 		t.Fatalf("expected smooth leave fade at 48ms, got alpha=%.3f", hlLatest.Alpha)
 	}
 	settleTesterFrames(tt, 300*time.Millisecond)
-	if tt.FramePending() || hlLatest.Alpha != 0 {
-		t.Fatalf("highlight did not fade completely out to 0 FPS: pending=%v snap=%+v", tt.FramePending(), *hlLatest)
+	if tt.FrameRequested() || hlLatest.Alpha != 0 {
+		t.Fatalf("highlight did not fade completely out to 0 FPS: pending=%v snap=%+v", tt.FrameRequested(), *hlLatest)
 	}
 }
 
@@ -229,23 +228,23 @@ func TestMenuContextMenuStaggerAndHighlight(t *testing.T) {
 	chosen := ""
 	hlLatest := observeMenuHighlight(t, "liquid-ctx-hl")
 
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := ui.NewTester(func() {
+		c := ui.Current()
 		p := resolvePalette("nebula-glass", true, c.Preferences())
-		ui.Box(c).Fill().Padding(24).Children(func() {
-			card := ui.Box(c.Key("ctx-target")).Size(220, 90).Radius(10).Background(p.Surface).
-				Border(1, p.BorderSubtle).Center().Label("Context Target")
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(24)).Children(func() {
+			card := ui.Box().Key("ctx-target").Label("Context Target").
+				Style(style.Width(220), style.Height(90), style.Radius(10), style.Background(p.Surface),
+					style.BorderWidth(1), style.BorderColor(p.BorderSubtle), style.Align(style.Center), style.Justify(style.Center))
 			card.Children(func() {
-				ui.Text(c, "Right-click me").FontSize(13).TextColor(p.Text)
+				ui.Text("Right-click me").Style(style.FontSize(13), style.TextColor(p.Text))
 			})
-			if picked := liquidContextMenu(c, card, func() []overlay.MenuItem {
+			liquidContextMenu(card, func() []overlay.MenuItem {
 				return []overlay.MenuItem{
 					{Key: "copy", Label: "Copy link"},
 					{Key: "open", Label: "Open in panel"},
 					{Key: "remove", Label: "Remove", Danger: true},
 				}
-			}, p, false); picked != "" {
-				chosen = picked
-			}
+			}, func() palette { return p }, nil, func(key string) { chosen = key })
 		})
 	}, 480, 360)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -264,10 +263,10 @@ func TestMenuContextMenuStaggerAndHighlight(t *testing.T) {
 	if !ok1 || !ok2 {
 		t.Fatalf("missing context menu items: ok1=%v ok2=%v", ok1, ok2)
 	}
-	tt.Move(rCopy.X+10, rCopy.Y+10)
+	tt.MoveTo(ui.Point{X: rCopy.X + 10, Y: rCopy.Y + 10})
 	tt.Frame()
 	settleTesterFrames(tt, 300*time.Millisecond)
-	tt.Move(rRem.X+10, rRem.Y+10)
+	tt.MoveTo(ui.Point{X: rRem.X + 10, Y: rRem.Y + 10})
 	tt.Frame()
 	tt.Advance(48 * time.Millisecond)
 	if !hlLatest.InFlight {
@@ -282,7 +281,7 @@ func TestMenuContextMenuStaggerAndHighlight(t *testing.T) {
 		t.Fatalf("want chosen=open, got %q", chosen)
 	}
 	settleTesterFrames(tt, 400*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("context menu did not settle to 0 FPS after selection")
 	}
 }
@@ -290,7 +289,7 @@ func TestMenuContextMenuStaggerAndHighlight(t *testing.T) {
 func TestMenuReduceMotion150msFadeNoStaggerNoDisplacement(t *testing.T) {
 	for _, mode := range []string{"os-pref", "app-pref"} {
 		t.Run(mode, func(t *testing.T) {
-			open := true
+			open := ui.NewSignal(true)
 			hlLatest := observeMenuHighlight(t, "dd-rm-menu-hl")
 			staggerOps := observeMenuStagger(t, "dd-rm-menu")
 
@@ -300,26 +299,22 @@ func TestMenuReduceMotion150msFadeNoStaggerNoDisplacement(t *testing.T) {
 				{Key: "c", Label: "Gamma Action"},
 			}
 
-			tt := ui.NewTester(func(c *ui.Context) {
+			tt := ui.NewTesterWith(func() {
+				c := ui.Current()
 				p := resolvePalette("nebula-glass", false, c.Preferences())
 				if mode == "app-pref" {
 					p.ReduceMotion = true
 				}
-				ui.Box(c).Fill().Padding(20).AlignItems(ui.Start).Children(func() {
-					liquidDropdownMenu(c, "dd-rm", &open, func() []overlay.MenuItem {
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(20), style.Align(style.Start)).Children(func() {
+					liquidDropdownMenu("dd-rm", open, func() []overlay.MenuItem {
 						return menuItems
-					}, p, false, func(trigger ui.Element) {
-						trigger.Label("Trigger").Height(26).Padding(0, 8).Children(func() {
-							ui.Text(c, "Trigger").FontSize(12).TextColor(p.Text)
+					}, func() palette { return p }, nil, func(trigger ui.Element) {
+						trigger.Label("Trigger").Style(style.Height(26), style.Padding(0, 8)).Children(func() {
+							ui.Text("Trigger").Style(style.FontSize(12), style.TextColor(p.Text))
 						})
-					})
+					}, nil)
 				})
-			}, 420, 280)
-			if mode == "os-pref" {
-				tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-			} else {
-				tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
-			}
+			}, 420, 280, ui.TesterOptions{ReduceMotion: mode == "os-pref", Preferences: ui.Preferences{TextScale: 1}})
 
 			tt.Frame()
 			// Under ReduceMotion, item stagger must NOT hide items (no wave delay).
@@ -332,49 +327,50 @@ func TestMenuReduceMotion150msFadeNoStaggerNoDisplacement(t *testing.T) {
 
 			rA, _ := tt.Find("Alpha Action")
 			rC, _ := tt.Find("Gamma Action")
-			tt.Move(rA.X+10, rA.Y+10)
+			tt.MoveTo(ui.Point{X: rA.X + 10, Y: rA.Y + 10})
 			tt.Frame()
 			settleTesterFrames(tt, 300*time.Millisecond)
 			yA := hlLatest.Rect.Y
 			wantYC := yA + (rC.Y - rA.Y)
 
 			// Move to Gamma: position MUST snap immediately (zero displacement) with ~150ms fade.
-			tt.Move(rC.X+10, rC.Y+10)
-			tt.Frame()
+			tt.MoveTo(ui.Point{X: rC.X + 10, Y: rC.Y + 10})
 			if absF32(hlLatest.Rect.Y-wantYC) > 0.15 {
 				t.Fatalf("ReduceMotion highlight must snap Y immediately: got=%.2f want=%.2f", hlLatest.Rect.Y, wantYC)
 			}
-			tt.Advance(64 * time.Millisecond)
+			tt.Advance(32 * time.Millisecond)
 			if hlLatest.Alpha <= 0.10 || hlLatest.Alpha >= 0.98 {
 				t.Fatalf("expected ~150ms fade under ReduceMotion at 64ms, got alpha=%.3f", hlLatest.Alpha)
 			}
 			settleTesterFrames(tt, 250*time.Millisecond)
-			if tt.FramePending() || hlLatest.Alpha != 1 {
-				t.Fatalf("ReduceMotion highlight fade did not settle cleanly: pending=%v snap=%+v", tt.FramePending(), *hlLatest)
+			if tt.FrameRequested() || hlLatest.Alpha != 1 {
+				t.Fatalf("ReduceMotion highlight fade did not settle cleanly: pending=%v snap=%+v", tt.FrameRequested(), *hlLatest)
 			}
 		})
 	}
 }
 
 func TestMenuKeyboardFocusOpenAndRestoreOnEscape(t *testing.T) {
-	open := false
-	draft := ""
+	open := ui.NewSignal(false)
+	draft := ui.NewSignal("")
 
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := ui.NewTester(func() {
+		c := ui.Current()
 		p := resolvePalette("nebula-glass", false, c.Preferences())
-		ui.Row(c).Fill().Padding(24).Gap(180).AlignItems(ui.Start).Children(func() {
-			liquidDropdownMenu(c, "dd-focus", &open, func() []overlay.MenuItem {
+		ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(24), style.Gap(180), style.Align(style.Start)).Children(func() {
+			liquidDropdownMenu("dd-focus", open, func() []overlay.MenuItem {
 				return []overlay.MenuItem{
 					{Key: "one", Label: "First Action"},
 					{Key: "two", Label: "Second Action"},
 				}
-			}, p, false, func(trigger ui.Element) {
-				trigger.Label("Focus Trigger").Height(28).Padding(0, 10).Radius(8).Children(func() {
-					ui.Text(c, "Focus Trigger").FontSize(12).TextColor(p.Text)
+			}, func() palette { return p }, nil, func(trigger ui.Element) {
+				trigger.Label("Focus Trigger").Style(style.Height(28), style.Padding(0, 10), style.Radius(8)).Children(func() {
+					ui.Text("Focus Trigger").Style(style.FontSize(12), style.TextColor(p.Text))
 				})
-			})
-			ui.TextInputBase(c.Key("outside-input"), &draft).Label("Outside Input").
-				Width(180).Height(28).Padding(0, 8).Background(p.Surface).Border(1, p.BorderSubtle)
+			}, nil)
+
+			ui.TextInputBase(draft).Key("outside-input").Label("Outside Input").
+				Style(style.Width(180), style.Height(28), style.Padding(0, 8), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.BorderSubtle))
 		})
 	}, 480, 320)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
@@ -388,7 +384,7 @@ func TestMenuKeyboardFocusOpenAndRestoreOnEscape(t *testing.T) {
 	}
 	tt.Key(0, ui.KeySpace)
 	tt.Frame()
-	if !open {
+	if !open.Peek() {
 		t.Fatal("expected Space to open dropdown menu")
 	}
 	if !tt.Focused("First Action") {
@@ -398,7 +394,7 @@ func TestMenuKeyboardFocusOpenAndRestoreOnEscape(t *testing.T) {
 	// Escape closes menu AND restores focus back to Focus Trigger.
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
-	if open {
+	if open.Peek() {
 		t.Fatal("expected Escape to close dropdown menu")
 	}
 	if !tt.Focused("Focus Trigger") {
@@ -409,14 +405,14 @@ func TestMenuKeyboardFocusOpenAndRestoreOnEscape(t *testing.T) {
 	if err := tt.Click("Focus Trigger"); err != nil {
 		t.Fatalf("click trigger: %v", err)
 	}
-	if !open {
+	if !open.Peek() {
 		t.Fatal("expected dropdown open")
 	}
 	if err := tt.Click("Outside Input"); err != nil {
 		t.Fatalf("click outside input: %v", err)
 	}
 	tt.Frame()
-	if open {
+	if open.Peek() {
 		t.Fatal("expected clicking outside to close dropdown")
 	}
 	if !tt.Focused("Outside Input") {
@@ -444,7 +440,7 @@ func TestMenuSlashAndMentionSlidingHighlightKbdVsHover(t *testing.T) {
 		v.slashMenu.selected = 0
 
 		hlLatest := observeMenuHighlight(t, "sess-"+thID+"-slash-hl")
-		tt := ui.NewTester(s.view, 1280, 820)
+		tt, c := newTesterWithContext(s.view, 1280, 820)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Frame()
 		settleTesterFrames(tt, 600*time.Millisecond)
@@ -455,7 +451,10 @@ func TestMenuSlashAndMentionSlidingHighlightKbdVsHover(t *testing.T) {
 		y0 := hlLatest.Rect.Y
 
 		// Keyboard ↓ moves selection to item 1 -> highlight glides smoothly downward.
-		v.slashMenu.selected = 1
+		c.Post(func() {
+			v.slashMenu.selected = 1
+			s.bumpSlashMenuTarget(slashMenuTarget{threadID: thID, menu: &v.slashMenu})
+		})
 		tt.Frame()
 		tt.Advance(32 * time.Millisecond)
 		if !hlLatest.InFlight {
@@ -465,7 +464,7 @@ func TestMenuSlashAndMentionSlidingHighlightKbdVsHover(t *testing.T) {
 		if hlLatest.Rect.Y <= y0+20 {
 			t.Fatalf("expected slash highlight Y to advance from %.1f, got %.1f", y0, hlLatest.Rect.Y)
 		}
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("slash menu highlight did not settle to 0 FPS")
 		}
 	})
@@ -484,11 +483,11 @@ func TestMenuSlashAndMentionSlidingHighlightKbdVsHover(t *testing.T) {
 
 		thID := s.selected
 		v := s.session(thID)
-		v.draft = "@"
+		v.setDraft("@")
 		v.agentMentionMenu.selected = 0
 
 		hlLatest := observeMenuHighlight(t, "sess-"+thID+"-mention-hl")
-		tt := ui.NewTester(s.view, 1280, 820)
+		tt, c := newTesterWithContext(s.view, 1280, 820)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Frame()
 		settleTesterFrames(tt, 600*time.Millisecond)
@@ -497,7 +496,10 @@ func TestMenuSlashAndMentionSlidingHighlightKbdVsHover(t *testing.T) {
 			t.Fatalf("expected @ mention highlight active, got %+v", *hlLatest)
 		}
 		y0 := hlLatest.Rect.Y
-		v.agentMentionMenu.selected = 1
+		c.Post(func() {
+			v.agentMentionMenu.selected = 1
+			s.bumpAgentMentionTarget(agentMentionTarget{menu: &v.agentMentionMenu})
+		})
 		tt.Frame()
 		tt.Advance(32 * time.Millisecond)
 		if !hlLatest.InFlight {
@@ -507,7 +509,7 @@ func TestMenuSlashAndMentionSlidingHighlightKbdVsHover(t *testing.T) {
 		if hlLatest.Rect.Y <= y0+20 {
 			t.Fatalf("expected @ mention highlight Y to move down: before=%.1f after=%.1f", y0, hlLatest.Rect.Y)
 		}
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("@ mention highlight did not settle to 0 FPS")
 		}
 	})
@@ -541,17 +543,17 @@ func TestMenuSidebarProjectFilterAndModelPickerContinuity(t *testing.T) {
 		if !ok1 || !ok2 {
 			t.Fatalf("missing project rows in filter popover: ok1=%v ok2=%v", ok1, ok2)
 		}
-		tt.Move(rBeta.X+16, rBeta.Y+12)
+		tt.MoveTo(ui.Point{X: rBeta.X + 16, Y: rBeta.Y + 12})
 		tt.Frame()
 		settleTesterFrames(tt, 350*time.Millisecond)
-		tt.Move(rGamma.X+16, rGamma.Y+12)
+		tt.MoveTo(ui.Point{X: rGamma.X + 16, Y: rGamma.Y + 12})
 		tt.Frame()
 		tt.Advance(48 * time.Millisecond)
 		if !hlLatest.InFlight {
 			t.Fatalf("expected sidebar filter hover highlight gliding at 48ms, got %+v", *hlLatest)
 		}
 		settleTesterFrames(tt, 400*time.Millisecond)
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("sidebar filter hover highlight did not settle to 0 FPS")
 		}
 
@@ -565,7 +567,7 @@ func TestMenuSidebarProjectFilterAndModelPickerContinuity(t *testing.T) {
 		if !tt.HasText(s.tr("No matching projects.")) {
 			t.Fatalf("expected empty filter message, texts=%v", tt.Texts())
 		}
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("empty filter state did not settle to 0 FPS")
 		}
 		saveShotIfRequested(t, "sidebar-project-filter-empty", tt.Image())
@@ -585,15 +587,12 @@ func TestMenuSidebarProjectFilterAndModelPickerContinuity(t *testing.T) {
 			t.Fatalf("expected >= 3 permission modes, got %d", len(modes))
 		}
 		open := true
-		mode := modes[0]
 
 		hlLatest := observeMenuHighlight(t, "test-perm-perm-hl")
-		tt := ui.NewTester(func(c *ui.Context) {
-			_, p := s.applyTheme(c)
-			ui.Box(c).Fill().Padding(40).AlignItems(ui.Start).Children(func() {
-				s.permissionModePopover(c, p, "test-perm", mode, &open, overlay.Bottom, false, func(next domain.PermissionMode) {
-					mode = next
-				})
+		tt := ui.NewTester(func() {
+			s.initViewReactive(ui.Current())
+			ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(40), style.Align(style.Start)).Children(func() {
+				s.permissionModePopover(s.palPeek(), "test-perm", modes[0], &open, overlay.Bottom, false, nil)
 			})
 		}, 520, 420)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -605,19 +604,18 @@ func TestMenuSidebarProjectFilterAndModelPickerContinuity(t *testing.T) {
 		if !ok1 || !ok2 {
 			t.Fatalf("missing permission mode rows: ok1=%v ok2=%v", ok1, ok2)
 		}
-		tt.Move(r1.X+16, r1.Y+12)
+		tt.MoveTo(ui.Point{X: r1.X + 16, Y: r1.Y + 12})
 		tt.Frame()
 		settleTesterFrames(tt, 350*time.Millisecond)
-		tt.Move(r2.X+16, r2.Y+12)
+		tt.MoveTo(ui.Point{X: r2.X + 16, Y: r2.Y + 12})
 		tt.Frame()
 		tt.Advance(48 * time.Millisecond)
 		if !hlLatest.InFlight {
 			t.Fatalf("expected permission popover highlight gliding at 48ms, got %+v", *hlLatest)
 		}
 		settleTesterFrames(tt, 400*time.Millisecond)
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("permission mode popover did not settle to 0 FPS")
 		}
-		_ = fmt.Sprintf("%v", mode)
 	})
 }

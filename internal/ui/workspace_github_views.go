@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	mmd "github.com/egoist/mygo/kephalimage/markdown"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
@@ -18,1412 +20,1549 @@ import (
 	"kephal/internal/ui/kubai"
 )
 
-// --- Shared Frosted & Liquid Glass Micro-Helpers for Right Dock Panels ---
+func (s *desktop) ghGlassBypass() bool { return s.stageAnimActive() }
 
-func (s *desktop) ghGlassBypass() bool {
-	return s.workbench.stageAnim.active
+// Keep RPC drafts in sync with retained inputs, including resets from RPC callbacks.
+func panelDraft(revision *ui.Signal[uint64], draft *string, bump func()) (*ui.Signal[string], func()) {
+	value := ui.NewSignal(*draft)
+	ui.Watch(func() string {
+		_ = revision.Get()
+		return *draft
+	}, func(text, _ string) {
+		value.Set(text)
+	})
+	return value, func() {
+		*draft = value.Peek()
+		bump()
+	}
 }
 
-func (s *desktop) ghGhostIconBtn(c *ui.Context, p palette, key, tip string, icon *ui.SVG, active, busy bool) ui.Element {
-	bypass := s.ghGlassBypass()
-	reduceMotion := s.reduceMotion(c)
-	btn := ui.ButtonBase(c.Key(key)).Label(tip).Disabled(busy).
-		Size(26, 26).Radius(radiusControl).Center().Shrink(0).Cursor(ui.CursorPointer)
-	applyGlassButtonMotion(btn, p, reduceMotion, true)
-	icCol := p.IconMuted
-	if active {
-		btn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceRaised, true, bypass)).
-			Border(1, floatingDockGlassBorder(p))
-		icCol = p.Accent
-	} else if btn.Hovered() && !busy {
-		btn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, false), p.SurfaceHover, true, bypass)).
-			Border(1, floatingDockGlassBorder(p).Alpha(0.65))
-		icCol = p.Text
-	} else {
-		btn.Border(1, ui.Transparent)
-	}
-	btn.Children(func() {
-		ic := ui.Icon(c, icon).Size(13, 13).FontSize(13).TextColor(icCol)
-		if busy {
-			ic.Rotate(wsSpinAngle(c, reduceMotion))
-		}
-	})
-	overlay.Tooltip(c, btn, tip, overlay.TooltipProps{})
+func (s *desktop) ghGhostIconBtn(key string, tip func() string, icon *ui.SVG, active, busy func() bool) ui.Element {
+	btn := ui.ButtonBase().Key(key).Label(tip).Disabled(busy).Style(style.Width(26), style.Height(26), style.Radius(radiusControl),
+		style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer))
+	s.styleGitHubIconButton(btn, icon, active, busy)
+	overlay.Tooltip(btn, tip, overlay.TooltipProps{})
 	return btn
 }
 
-func (s *desktop) ghLiquidPillBtn(c *ui.Context, p palette, key, label string, icon *ui.SVG, active, accent, danger bool) ui.Element {
-	bypass := s.ghGlassBypass()
-	reduceMotion := s.reduceMotion(c)
-	btn := ui.ButtonBase(c.Key(key)).Label(label).
-		Height(26).Padding(0, 9).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-		Cursor(ui.CursorPointer)
-	applyGlassButtonMotion(btn, p, reduceMotion, false)
-	tint := floatingDockGlassTint(p, active)
-	bd := floatingDockGlassBorder(p)
-	fg := p.TextMuted
-	icCol := p.IconMuted
-	switch {
-	case danger:
-		tint = p.Danger.Alpha(0.14)
-		bd = p.Danger.Alpha(0.32)
-		fg = p.Danger
-		icCol = p.Danger
-	case active || accent:
-		tint = p.Accent.Alpha(0.14)
-		bd = p.Accent.Alpha(0.35)
-		fg = p.Accent
-		icCol = p.Accent
-	case btn.Hovered():
-		fg = p.Text
-		icCol = p.Text
-	}
-	if active || accent || danger || btn.Hovered() {
-		btn.Material(liquidPillMaterial(p, tint, p.SurfaceRaised, true, bypass)).
-			Border(1, bd)
-	} else {
-		btn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, false), p.Surface, true, bypass)).
-			Border(1, floatingDockGlassBorder(p).Alpha(0.7))
-	}
-	btn.Children(func() {
-		if icon != nil {
-			ui.Icon(c, icon).FontSize(12).TextColor(icCol).Shrink(0)
+func (s *desktop) styleGitHubIconButton(btn ui.Element, icon *ui.SVG, active, busy func() bool) {
+	hover := workspaceHover(btn)
+	visible := func() bool { return active() || hover.Get() && !busy() }
+	btn.Style(style.Width(26), style.Height(26), style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Center),
+		style.NoShrink(true), style.Cursor(style.CursorPointer), style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+			border := style.Transparent
+			if visible() {
+				border = floatingDockGlassBorder(p)
+			}
+			return style.Of(p.TransitionAttr, style.BorderColor(border))
+		})).MaterialFunc(func() ui.Material {
+		if !visible() {
+			return nil
 		}
-		ui.Text(c, label).FontSize(11.5).FontWeight(530).TextColor(fg).SingleLine()
+		p, selected := s.pal(), active()
+		return liquidPillMaterial(p, floatingDockGlassTint(p, selected), p.SurfaceRaised, true, s.ghGlassBypass())
+	})
+	fg := s.palColor(func(p palette) style.Color {
+		if active() {
+			return p.Accent
+		}
+		if hover.Get() && !busy() {
+			return p.Text
+		}
+		return p.IconMuted
+	})
+	btn.Children(func() {
+		ui.Show(busy, func() {
+			paintSpinningIcon("", icon, 13, 13, fg, 850*time.Millisecond, s.reduceMotion)
+		}, func() { ui.Icon(icon).Style(style.FontSize(13), style.TextColor(fg)) })
+	})
+}
+
+func (s *desktop) ghLiquidPillBtn(key string, label func() string, icon func() *ui.SVG, active func() bool, accent, danger bool) ui.Element {
+	btn := ui.ButtonBase().Key(key).Label(label).Style(style.Height(26), style.Padding(0, 9), style.Gap(5), style.Radius(radiusControl),
+		style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer), style.BorderWidth(1))
+	hover := workspaceHover(btn)
+	colors := func(p palette) (tint, border, text, glyph style.Color) {
+		switch {
+		case danger:
+			return p.Danger.Alpha(0.14), p.Danger.Alpha(0.32), p.Danger, p.Danger
+		case active() || accent:
+			return p.Accent.Alpha(0.14), p.Accent.Alpha(0.35), p.Accent, p.Accent
+		case hover.Get():
+			return floatingDockGlassTint(p, false), floatingDockGlassBorder(p), p.Text, p.Text
+		default:
+			return floatingDockGlassTint(p, false), floatingDockGlassBorder(p).Alpha(0.7), p.TextMuted, p.IconMuted
+		}
+	}
+	btn.Style(s.palStyle(func(p palette) style.Attr {
+		_, border, _, _ := colors(p)
+		return style.Of(style.BorderColor(border), p.TransitionAttr)
+	})).MaterialFunc(func() ui.Material {
+		p := s.pal()
+		tint, _, _, _ := colors(p)
+		fallback := p.Surface
+		if active() || accent || danger || hover.Get() {
+			fallback = p.SurfaceRaised
+		}
+		return liquidPillMaterial(p, tint, fallback, true, s.ghGlassBypass())
+	})
+	btn.Children(func() {
+		ui.Icon(icon).Style(style.FontSize(12), style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color {
+			_, _, _, fg := colors(p)
+			return fg
+		})))
+		ui.Text(label).Style(style.FontSize(11.5), style.FontWeight(530), style.SingleLine(true), style.TextColor(s.palColor(func(p palette) style.Color {
+			_, _, fg, _ := colors(p)
+			return fg
+		})))
 	})
 	return btn
 }
 
-// ghComposerSubmitBtn renders a crisp, refined Kephal-style primary submit pill for
-// PR/Issue Liquid Glass composers (subtle frosted capsule when empty, luminous gradient CTA when ready).
-func (s *desktop) ghComposerSubmitBtn(c *ui.Context, p palette, key, label string, enabled, loading bool, onClick func()) {
-	reduceMotion := s.reduceMotion(c)
-	btn := ui.ButtonBase(c.Key(key)).Label(label).Disabled(!enabled || loading).
-		Height(28).Padding(0, 12).Gap(5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0)
-	if enabled && !loading {
-		btn.Cursor(ui.CursorPointer)
-		applyGlassButtonMotion(btn, p, reduceMotion, false)
-		hov := btn.Hovered()
-		btn.Draw(func(pt *ui.Painter, r ui.Rect) {
-			drawAtelierPrimaryCTA(pt, r, p, radiusControl, hov)
+func (s *desktop) ghPillAction(key string, label func() string, icon *ui.SVG, accent, danger bool, click func()) {
+	s.ghLiquidPillBtn(key, label, func() *ui.SVG { return icon }, func() bool { return false }, accent, danger).OnClick(click)
+}
+
+func (s *desktop) ghComposerSubmitBtn(key string, label func() string, enabled, loading func() bool, onClick func()) {
+	ready := func() bool { return enabled() && !loading() }
+	btn := ui.ButtonBase().Key(key).Label(label).Disabled(func() bool { return !ready() }).
+		Style(style.Height(28), style.Padding(0, 12), style.Gap(5), style.Radius(radiusControl), style.Align(style.Center), style.NoShrink(true),
+			s.palStyle(func(p palette) style.Attr {
+				return style.Of(p.TransitionAttr, style.Cursor(style.CursorPointer),
+					style.Disabled(style.Cursor(style.CursorNotAllowed), style.Background(p.Surface.Alpha(0.55)), style.BorderWidth(1), style.BorderColor(p.BorderSubtle.Alpha(0.75))))
+			}))
+	hover := workspaceHover(btn)
+	ui.Effect(func() {
+		_ = ready()
+		_ = hover.Get()
+		_ = s.pal()
+		btn.Repaint()
+	})
+	btn.Draw(func(pt *ui.Painter, bounds ui.Rect) {
+		if ui.Untrack(ready) {
+			drawAtelierPrimaryCTA(pt, bounds, s.palPeek(), radiusControl, hover.Peek())
+		}
+	})
+	btn.Children(func() {
+		fg := s.palColor(func(p palette) style.Color {
+			if !ready() {
+				return p.TextSubtle.Alpha(0.75)
+			}
+			if p.Dark {
+				return p.Text
+			}
+			return style.Hex("#FFFFFF")
 		})
-	} else {
-		btn.Cursor(ui.CursorNotAllowed).
-			Background(p.Surface.Alpha(0.55)).
-			Border(1, p.BorderSubtle.Alpha(0.75))
-	}
-	fg := ui.Hex("#FFFFFF")
-	if !enabled || loading {
-		fg = p.TextSubtle.Alpha(0.75)
-	} else if p.Dark {
-		fg = p.Text
-	}
-	btn.Children(func() {
-		if loading {
-			wsSpinnerRing(c, p, key+"-spin", 12, fg, reduceMotion)
-		} else {
-			ui.Icon(c, kubai.SendHorizontal()).FontSize(12).TextColor(fg).Shrink(0)
-		}
-		ui.Text(c, label).FontSize(12).FontWeight(590).TextColor(fg).SingleLine()
+		ui.Show(loading, func() {
+			paintSpinningIcon(key+"-spin", kubai.LoaderCircle(), 12, 12, fg, 850*time.Millisecond, s.reduceMotion)
+		}, func() {
+			ui.Icon(kubai.SendHorizontal()).Style(style.FontSize(12), style.TextColor(fg), style.NoShrink(true))
+		})
+		ui.Text(label).Style(style.FontSize(12), style.FontWeight(590), style.TextColor(fg), style.SingleLine(true))
 	}).OnClick(onClick)
 }
 
-// --- PR Panel View ---
-
 type (
-	wsPRNumMatch      struct{ threadID string; num int }
-	wsPRTitleMatch    struct{ threadID string; num int }
-	wsIssueNumMatch   struct{ threadID string; num int }
-	wsIssueTitleMatch struct{ threadID string; num int }
+	wsPRNumMatch struct {
+		threadID string
+		num      int
+	}
+	wsPRTitleMatch struct {
+		threadID string
+		num      int
+	}
+	wsIssueNumMatch struct {
+		threadID string
+		num      int
+	}
+	wsIssueTitleMatch struct {
+		threadID string
+		num      int
+	}
 )
 
-func (s *desktop) prPanel(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
-	pv.gh.ensureDefaults()
-	if !pv.gh.prLoaded && !pv.gh.prLoading && s.ctx != nil {
-		s.loadGitHubPRs(t.ID, false)
-	}
+func ghValue[T comparable](pv *panelView, read func(*ghPanelState) T) func() T {
+	return ui.NewMemo(func() T {
+		_ = pv.rxInit().ghRev.Get()
+		return read(&pv.gh)
+	}).Get
+}
 
-	reduceMotion := s.reduceMotion(c)
-	rank := 0
-	viewKey := "pr-list"
-	if pv.gh.prSelected > 0 {
-		rank = 1
-		viewKey = fmt.Sprintf("pr-detail-%d", pv.gh.prSelected)
-	}
-	navKey := "ws-pr-nav-" + t.ID
-	host := ui.Column(c.Key("pr-view-host-" + t.ID)).Grow(1).FillWidth().MinHeight(0).Clip()
-	nav := s.evalPaneNavTransition(c, host, navKey, viewKey, rank, reduceMotion)
-	listScroll := ui.Local(host, "pr-list-scroll-state-"+t.ID, func() ui.ScrollState { return ui.ScrollState{} })
-	host.Children(func() {
-		stage := ui.Column(c.Key("pr-view-stage-" + t.ID)).Grow(1).FillWidth().MinHeight(0)
-		if nav.ReduceMotion && nav.InFlight {
-			stage.Opacity(nav.StageAlpha)
-		}
-		stage.Children(func() {
-			if pv.gh.prSelected > 0 {
-				s.prDetailView(c, p, t, pv, host, navKey, nav)
-				return
+func (s *desktop) prPanel(_ palette, t domain.Thread, pv *panelView) {
+	s.githubPane(t, pv, "pr", ghValue(pv, func(g *ghPanelState) int { return g.prSelected }),
+		func() {
+			if !pv.gh.prLoaded && !pv.gh.prLoading && s.ctx != nil {
+				s.loadGitHubPRs(t.ID, false)
 			}
-			s.prListView(c, p, t, pv, host, navKey, nav, listScroll)
+		},
+		func(nav *paneNavController, scroll *ui.ScrollState) { s.prListView(t, pv, nav, scroll) },
+		func(nav *paneNavController, num int) { s.prDetailView(t, pv, nav, num) })
+}
+
+func (s *desktop) issuePanel(_ palette, t domain.Thread, pv *panelView) {
+	s.githubPane(t, pv, "issue", ghValue(pv, func(g *ghPanelState) int { return g.issueSelected }),
+		func() {
+			if !pv.gh.issueLoaded && !pv.gh.issueLoading && s.ctx != nil {
+				s.loadGitHubIssues(t.ID, false)
+			}
+		},
+		func(nav *paneNavController, scroll *ui.ScrollState) { s.issueListView(t, pv, nav, scroll) },
+		func(nav *paneNavController, num int) { s.issueDetailView(t, pv, nav, num) })
+}
+
+func (s *desktop) githubPane(t domain.Thread, pv *panelView, key string, selected func() int, load func(),
+	list func(*paneNavController, *ui.ScrollState), detail func(*paneNavController, int),
+) {
+	ui.Watch(s.rxInit().connected.Get, func(_, _ bool) {
+		if pv.gh.prFilter == "" || pv.gh.issueFilter == "" || pv.gh.prReviewMode == "" || pv.gh.prMergeMethod == "" {
+			pv.gh.ensureDefaults()
+			pv.bumpGH()
+		}
+		load()
+	})
+	host := ui.Column().Key(key+"-view-host-"+t.ID).Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Overflow(style.Clip))
+	nav := s.evalPaneNavTransition(host, "ws-"+key+"-nav-"+t.ID, func() string {
+		if number := selected(); number > 0 {
+			return fmt.Sprintf("%s-detail-%d", key, number)
+		}
+		return key + "-list"
+	}, func() int {
+		if selected() > 0 {
+			return 1
+		}
+		return 0
+	}, s.reduceMotion)
+	scroll := ui.NewScrollState()
+	host.Children(func() {
+		stage := ui.Column().Key(key+"-view-stage-"+t.ID).Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0))
+		workspaceNavStage(stage, nav)
+		stage.Children(func() {
+			ui.DynamicOn(selected, func(number int) {
+				if number > 0 {
+					detail(nav, number)
+				} else {
+					list(nav, scroll)
+				}
+			})
 		})
 	})
 }
 
-func (s *desktop) prListView(c *ui.Context, p palette, t domain.Thread, pv *panelView, navHost ui.Element, navKey string, nav paneNavSnapshot, listScroll *ui.ScrollState) {
-	defer clearPaneNavPendingRestore(navHost, navKey)
-	bypass := s.ghGlassBypass()
-	reduceMotion := s.reduceMotion(c)
-	instant := s.themeWave.active
-	kbdFlight := paneNavKeyboardFlight(navHost, navKey)
+type githubFilter struct{ id, label string }
 
-	// Airy frosted toolbar: Liquid Glass segmented filter + quiet Create & Refresh
-	ui.Column(c).Padding(10, 14, 9, 14).Gap(8).Shrink(0).
-		BorderWidth(0, 0, 1, 0).BorderColor(liquidGlassBorder(p).Alpha(0.45)).Children(func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			filters := []struct{ id, label string }{
-				{"open", s.tr("Open")},
-				{"merged", s.tr("Merged")},
-				{"closed", s.tr("Closed")},
-				{"all", s.tr("All")},
-			}
-			trackBg, trackBorder := glassChoiceTrackColors(p)
-			filterTrack := ui.Row(c.Key("pr-filter-track-"+t.ID)).Padding(2).Gap(2).Radius(radiusPill).
-				Background(trackBg).Border(1, trackBorder).Shrink(0)
-			var filterItems []elasticPillItem
-			var filterGlide bool
-			paintFilterPill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-				paintLiquidElasticPill(pt, p, pr, pr.H/2, floatingDockGlassBorder(p), ui.Transparent, 0, bypass, alpha)
-			}
-			filterTrack.Children(func() {
-				for _, fl := range filters {
-					f := fl
-					active := pv.gh.prFilter == f.id
-					btn := ui.ButtonBase(c.Key("pr-filter-"+f.id)).Label(f.label).
-						Height(22).Padding(0, 8).Radius(radiusPill).Center().Border(1, ui.Transparent).Cursor(ui.CursorPointer)
-					applyGlassButtonMotion(btn, p, reduceMotion, false)
-					filterItems = append(filterItems, elasticPillItem{Key: f.id, El: btn})
-					fg := p.TextMuted
-					if active {
-						paintElasticPillFallback(btn, &filterGlide, 0, paintFilterPill)
-						fg = p.Text
-					} else if btn.Hovered() {
-						btn.Background(p.SurfaceHover.Alpha(0.55))
-						fg = p.Text
+func (s *desktop) githubFilters(key, threadID string, filters []githubFilter, active func() string, onChange func(string)) {
+	track := ui.Row().Key(key+"-track-"+threadID).Style(style.Padding(2), style.Gap(2), style.Radius(radiusPill), style.BorderWidth(1), style.NoShrink(true),
+		s.palStyle(func(p palette) style.Attr {
+			bg, border := glassChoiceTrackColors(p)
+			return style.Of(style.Background(bg), style.BorderColor(border))
+		}))
+	glide := ui.NewSignal(false)
+	items := make([]elasticPillItem, 0, len(filters))
+	paint := func(pt *ui.Painter, r ui.Rect, alpha float32) {
+		p := s.palPeek()
+		paintLiquidElasticPill(pt, p, r, r.H/2, floatingDockGlassBorder(p), style.Transparent, 0, s.rxInit().stageAnimActive.Peek(), alpha)
+	}
+	track.Children(func() {
+		for _, filter := range filters {
+			label := s.trSig(filter.label)
+			selected := func() bool { return active() == filter.id }
+			btn := ui.ButtonBase().Key(key+"-"+filter.id).Label(label).AccessSelected(selected).
+				Style(style.Height(22), style.Padding(0, 8), style.Radius(radiusPill), style.Align(style.Center), style.Justify(style.Center),
+					style.Cursor(style.CursorPointer), s.palStyle(func(p palette) style.Attr {
+						return style.Of(p.TransitionAttr, style.Hover(style.Background(p.SurfaceHover.Alpha(0.55))))
+					}))
+			items = append(items, elasticPillItem{Key: filter.id, El: btn})
+			paintElasticPillFallbackReactive(btn, selected, glide.Get, 0, paint)
+			btn.Children(func() {
+				ui.Text(label).Style(style.FontSize(11), style.FontWeight(490), style.SingleLine(true), style.TextColor(s.palColor(func(p palette) style.Color {
+					if selected() {
+						return p.Text
 					}
-					btn.Children(func() {
-						ui.Text(c, f.label).FontSize(11).FontWeight(490).TextColor(fg).SingleLine()
-					}).OnClick(func() {
-						if pv.gh.prFilter != f.id {
-							pv.gh.prFilter = f.id
-							pv.gh.prList = nil
-							s.loadGitHubPRs(t.ID, true)
-						}
-					})
+					return p.TextMuted
+				})))
+			}).OnClick(func() {
+				if !ui.Untrack(selected) {
+					onChange(filter.id)
 				}
 			})
-			filterSnap := attachElasticPill(filterTrack, "pr-filter-"+t.ID, pv.gh.prFilter, filterItems, elasticPillOpts{
-				Axis:            elasticPillHorizontal,
-				MaxCrossSqueeze: 0.15,
-				ReduceMotion:    reduceMotion,
-				Instant:         p.Transition.Duration < 0 || s.themeWave.active,
-			}, paintFilterPill)
-			filterGlide = filterSnap.Active
+		}
+	})
+	attachElasticPillReactive(track, key+"-"+threadID, active, items, func() elasticPillOpts {
+		return elasticPillOpts{Axis: elasticPillHorizontal, MaxCrossSqueeze: 0.15, ReduceMotion: s.reduceMotion(), Instant: s.themeWaveActive()}
+	}, glide, paint)
+}
 
-			ui.Spacer(c)
-
-			s.ghLiquidPillBtn(c, p, "pr-toggle-create", s.tr("Create PR"), kubai.Plus(), pv.gh.prCreating, false, false).
-				OnClick(func() { pv.gh.prCreating = !pv.gh.prCreating })
-
-			s.ghGhostIconBtn(c, p, "pr-refresh", s.tr("Refresh"), kubai.RefreshCw(), false, pv.gh.prLoading).
-				OnClick(func() { s.loadGitHubPRs(t.ID, true) })
+func (s *desktop) githubListToolbar(key string, t domain.Thread, pv *panelView, filters []githubFilter, active func() string,
+	filter func(string), search *ui.Signal[string], onSearch func(), searchLabel string, loading func() bool, refresh func(), create func(),
+) {
+	ui.Column().Style(style.Padding(10, 14, 9, 14), style.Gap(8), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0),
+		style.BorderColor(s.palColor(func(p palette) style.Color { return liquidGlassBorder(p).Alpha(0.45) }))).Children(func() {
+		ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+			s.githubFilters(key+"-filter", t.ID, filters, active, filter)
+			ui.Spacer()
+			if create != nil {
+				s.ghLiquidPillBtn("pr-toggle-create", s.trSig("Create PR"), kubai.Plus,
+					ghValue(pv, func(g *ghPanelState) bool { return g.prCreating }), false, false).OnClick(create)
+			}
+			s.ghGhostIconBtn(key+"-refresh", s.trSig("Refresh"), kubai.RefreshCw(), func() bool { return false }, loading).OnClick(refresh)
 		})
-
-		// Search + subtle repo switcher chip
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				glassFieldInput(c.Key("pr-search"), p, &pv.gh.prSearch, field.InputProps{
-					Placeholder: s.tr("Filter PRs…"),
-					Prefix:      kubai.Search(),
-					Variant:     field.InputOutlined,
-					Size:        ltheme.Small,
-				}).Label(s.tr("Filter PRs…"))
+		ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+			ui.Column().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+				glassFieldInput(s.pal, search, field.InputProps{Placeholder: ui.Untrack(s.trSig(searchLabel)), Prefix: kubai.Search(),
+					Variant: field.InputOutlined, Size: ltheme.Small}).OnChange(onSearch).Label(s.trSig(searchLabel))
 			})
-			repoLbl := pv.gh.repoSlug
-			if repoLbl == "" {
-				repoLbl = "owner/repo"
-			}
-			repoBtn := ui.ButtonBase(c.Key("pr-edit-repo")).Label(s.tr("Change repository")).
-				Height(26).Padding(0, 8).Gap(5).Radius(7.5).AlignItems(ui.Center).Shrink(0).
-				Cursor(ui.CursorPointer).Transition(p.Transition)
-			if repoBtn.Hovered() || pv.gh.repoEdit {
-				repoBtn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, false), p.SurfaceHover, true, bypass)).
-					Border(1, floatingDockGlassBorder(p))
-			} else {
-				repoBtn.Background(p.Surface.Alpha(0.35)).Border(1, liquidGlassBorder(p).Alpha(0.5))
-			}
-			repoBtn.Children(func() {
-				ui.Icon(c, kubai.FolderGit2()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-				ui.Text(c, repoLbl).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(135)
-			}).OnClick(func() {
+			repo := ghValue(pv, func(g *ghPanelState) string { return firstNonEmptyUI(g.repoSlug, "owner/repo") })
+			s.ghLiquidPillBtn(key+"-edit-repo", repo, kubai.FolderGit2,
+				ghValue(pv, func(g *ghPanelState) bool { return g.repoEdit }), false, false).Label(s.trSig("Change repository")).
+				Style(style.MaxWidth(170), style.Overflow(style.Clip)).OnClick(func() {
 				pv.gh.repoEdit = !pv.gh.repoEdit
 				if pv.gh.repoEdit {
 					pv.gh.repoDraft = pv.gh.repoSlug
 				}
+				pv.bumpGH()
 			})
 		})
+		s.animatedDisclosure(key+"-repo-editor", ghValue(pv, func(g *ghPanelState) bool { return g.repoEdit }), s.reduceMotion, func() {
+			s.renderGitHubRepoEditor(pv, refresh)
+		})
+	})
+}
 
-		if pv.gh.repoEdit {
-			s.renderGitHubRepoEditor(c, p, t, pv, true)
+func (s *desktop) renderGitHubRepoEditor(pv *panelView, refresh func()) {
+	value, onChange := panelDraft(pv.rxInit().ghRev, &pv.gh.repoDraft, pv.bumpGH)
+	ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+		ui.Column().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+			glassFieldInput(s.pal, value, field.InputProps{Placeholder: "owner/repo", Prefix: kubai.FolderGit2(),
+				Variant: field.InputOutlined, Size: ltheme.Small}).OnChange(onChange).Label("owner/repo").
+				Style(style.Font(func() string { return s.pal().CodeFont }))
+		})
+		lobeBtn(s.pal, "gh-repo-apply", s.trSig("Connect repo"), btnOpts{Variant: action.Primary, Size: ltheme.Small,
+			DisabledFn: func() bool { return strings.TrimSpace(value.Get()) == "" }}).OnClick(func() {
+			pv.gh.repoSlug, pv.gh.repoEdit = strings.TrimSpace(value.Peek()), false
+			pv.bumpGH()
+			refresh()
+		})
+	})
+}
+
+func (s *desktop) githubGlassCard(card ui.Element, selected func() bool, alpha float32) {
+	card.Style(s.palStyle(func(p palette) style.Attr {
+		return style.Of(style.BorderWidth(1), style.BorderColor(floatingDockGlassBorder(p)),
+			style.Shadow(style.BoxShadow{Y: 6, Blur: 20, Color: floatingDockGlassShadow(p)}))
+	})).MaterialFunc(func() ui.Material {
+		p := s.pal()
+		tint := floatingDockGlassTint(p, selected())
+		return liquidDockMaterial(p, tint, frostedOpaqueFallback(tint), alpha, s.ghGlassBypass())
+	})
+}
+
+func (s *desktop) renderCreatePRForm(t domain.Thread, pv *panelView) {
+	rev := pv.rxInit().ghRev
+	title, onTitle := panelDraft(rev, &pv.gh.prCreateTitle, pv.bumpGH)
+	base, onBase := panelDraft(rev, &pv.gh.prCreateBase, pv.bumpGH)
+	body, onBody := panelDraft(rev, &pv.gh.prCreateBody, pv.bumpGH)
+	loading := ghValue(pv, func(g *ghPanelState) bool { return g.prCreateSending })
+	draft := ghValue(pv, func(g *ghPanelState) bool { return g.prCreateDraft })
+	card := ui.Column().Key("pr-create-form").Style(style.Margin(10, 14, 4, 14), style.Padding(12, 14), style.Gap(8), style.Radius(13), style.NoShrink(true))
+	s.githubGlassCard(card, func() bool { return true }, 0.5)
+	card.Children(func() {
+		ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+			ui.Icon(kubai.GitPullRequest()).Style(style.FontSize(13.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })))
+			ui.Text(s.trSig("New Pull Request")).Style(style.FontSize(12.5), style.FontWeight(620), style.Grow(1),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
+			branch := ghValue(pv, func(g *ghPanelState) string { return g.branch })
+			ui.Show(func() bool { return branch() != "" }, func() {
+				ui.Text(branch).Style(style.Padding(1, 7), style.Radius(radiusPill), style.FontSize(10.5), style.SingleLine(true),
+					s.palStyle(func(p palette) style.Attr {
+						return style.Of(style.Font(p.CodeFont), style.TextColor(p.Accent), style.Background(p.AccentSurface.Alpha(0.85)))
+					}))
+			})
+		})
+		glassFieldInput(s.pal, title, field.InputProps{Placeholder: s.tr("PR title"), Variant: field.InputOutlined, Size: ltheme.Small}).
+			OnChange(onTitle).Label(s.trSig("PR title"))
+		glassFieldInput(s.pal, base, field.InputProps{Placeholder: s.tr("Base branch (optional)"), Variant: field.InputOutlined, Size: ltheme.Small}).
+			OnChange(onBase).Label(s.trSig("Base branch (optional)")).Style(style.Font(func() string { return s.pal().CodeFont }))
+		glassFieldTextArea(s.pal, body, field.TextAreaProps{Placeholder: s.tr("Describe this pull request in Markdown…"), MinRows: 3}).OnChange(onBody)
+		ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+			s.ghLiquidPillBtn("pr-create-draft", s.trSig("Create as draft"), func() *ui.SVG {
+				if draft() {
+					return kubai.Check()
+				}
+				return kubai.CircleSlash()
+			}, draft, false, false).OnClick(func() {
+				pv.gh.prCreateDraft = !pv.gh.prCreateDraft
+				pv.bumpGH()
+			})
+			ui.Spacer()
+			lobeBtn(s.pal, "pr-create-cancel", s.trSig("Cancel"), btnOpts{Variant: action.Text, Size: ltheme.Small}).OnClick(func() {
+				pv.gh.prCreating = false
+				pv.bumpGH()
+			})
+			lobeBtn(s.pal, "pr-create-submit", s.trSig("Create PR"), btnOpts{Variant: action.Primary, Size: ltheme.Small,
+				DisabledFn: func() bool { return strings.TrimSpace(title.Get()) == "" || loading() }, LoadingFn: loading}).
+				OnClick(func() { s.createGitHubPR(t.ID, pv) })
+		})
+	})
+}
+
+type githubListStatus struct {
+	loading, hasItems, matching, searched bool
+	noRepo, unavailable                   bool
+	authErr                               string
+}
+
+func (s *desktop) githubListContent(key string, pv *panelView, nav *paneNavController, scroll *ui.ScrollState,
+	status func() githubListStatus, noun string, icon *ui.SVG, clear, refresh, rows func(),
+) {
+	ui.DynamicOn(status, func(st githubListStatus) {
+		p := s.palPeek()
+		switch {
+		case st.loading && !st.hasItems:
+			s.wsLoadingView(p, key+"-list-loading", s.tr("Loading "+noun+"…"), 3)
+		case st.unavailable || st.authErr != "":
+			s.wsEmptyState(p, key+"-gh-missing", icon, s.tr("GitHub CLI required"),
+				firstNonEmptyUI(st.authErr, "安装 gh 并运行 gh auth login 即可管理 PR、评审、CI 检查与合并。"), s.tr("Refresh"), refresh)
+		case st.noRepo:
+			ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.Padding(24, 20), style.Gap(12), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+				s.wsEmptyState(p, key+"-no-repo", kubai.FolderGit2(), s.tr("No GitHub repository detected"), s.tr("Enter owner/repo (e.g. owner/repo)"), "", nil)
+				ui.Box().Style(style.Width(style.Fill), style.MaxWidth(320)).Children(func() { s.renderGitHubRepoEditor(pv, refresh) })
+			})
+		case !st.matching && st.searched:
+			s.wsEmptyState(p, key+"-search-empty", kubai.Search(), s.tr("No matching "+noun),
+				s.tr("Try another keyword or clear the search filter."), s.tr("Clear search"), clear)
+		case !st.matching && !st.loading:
+			s.wsEmptyState(p, key+"-list-empty", icon, s.tr("No "+noun+" found"),
+				s.tr("No "+noun+" under this filter yet."), s.tr("Refresh"), refresh)
 		}
 	})
-
-	if pv.gh.prCreating {
-		s.renderCreatePRForm(c, p, t, pv)
-	}
-
-	if pv.gh.prLoading && len(pv.gh.prList) == 0 {
-		s.wsLoadingView(c, p, "pr-list-loading", s.tr("Loading pull requests…"), 3)
-		return
-	}
-
-	if pv.gh.prLoaded && !pv.gh.ghAvailable && len(pv.gh.prList) == 0 {
-		s.wsEmptyState(c, p, "pr-gh-missing", kubai.GitPullRequest(), s.tr("GitHub CLI required"),
-			firstNonEmptyUI(pv.gh.ghAuthErr, "安装 gh 并运行 gh auth login 即可管理 PR、评审、CI 检查与合并。"), s.tr("Refresh"), func() {
-				s.loadGitHubPRs(t.ID, true)
-			})
-		return
-	}
-	if pv.gh.prLoaded && !pv.gh.ghAuthed && pv.gh.ghAuthErr != "" && len(pv.gh.prList) == 0 {
-		s.wsEmptyState(c, p, "pr-gh-unauthed", kubai.ShieldAlert(), s.tr("GitHub CLI required"),
-			pv.gh.ghAuthErr, s.tr("Refresh"), func() {
-				s.loadGitHubPRs(t.ID, true)
-			})
-		return
-	}
-	if pv.gh.prLoaded && pv.gh.repoSlug == "" && len(pv.gh.prList) == 0 {
-		ui.Column(c).Grow(1).FillWidth().Padding(24, 20).Gap(12).Center().Children(func() {
-			s.wsEmptyState(c, p, "pr-no-repo", kubai.FolderGit2(), s.tr("No GitHub repository detected"),
-				s.tr("Enter owner/repo (e.g. owner/repo)"), "", nil)
-			ui.Box(c).FillWidth().MaxWidth(320).Children(func() {
-				s.renderGitHubRepoEditor(c, p, t, pv, true)
+	// Keep the list and its scroll position while a refresh is in flight.
+	ui.Show(func() bool {
+		st := status()
+		return st.hasItems && st.loading
+	}, func() { ui.Dynamic(func() { wsShimmerBar(s.pal(), key+"-sync-bar", s.reduceMotion()) }) })
+	ui.Show(func() bool {
+		st := status()
+		return st.matching || st.hasItems && !st.searched
+	}, func() {
+		wrap := ui.Column().Key(key+"-list-body").Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0))
+		workspaceNavBody(wrap, nav, true)
+		wrap.Children(func() {
+			ui.ScrollView().Key(key+"-list-scroll").TrackScroll(scroll).Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Padding(8, 12, 16, 12)).Children(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Gap(2)).Children(rows)
 			})
 		})
-		return
-	}
+	})
+}
 
-	query := strings.ToLower(strings.TrimSpace(pv.gh.prSearch))
-	filtered := make([]app.GitHubPRSummary, 0, len(pv.gh.prList))
-	for _, pr := range pv.gh.prList {
-		if query != "" {
-			hay := strings.ToLower(fmt.Sprintf("#%d %s %s %s %s", pr.Number, pr.Title, pr.HeadRef, pr.Author, strings.Join(pr.Labels, " ")))
-			if !strings.Contains(hay, query) {
-				continue
+func (s *desktop) prListView(t domain.Thread, pv *panelView, nav *paneNavController, scroll *ui.ScrollState) {
+	g := &pv.gh
+	rev := pv.rxInit().ghRev
+	refresh := func() { s.loadGitHubPRs(t.ID, true) }
+	search, onSearch := panelDraft(rev, &g.prSearch, pv.bumpGH)
+	query := ui.NewMemo(func() string { return strings.ToLower(strings.TrimSpace(search.Get())) })
+	results := func() []app.GitHubPRSummary {
+		_ = rev.Get()
+		q := query.Get()
+		var filtered []app.GitHubPRSummary
+		for _, pr := range g.prList {
+			if q == "" || strings.Contains(strings.ToLower(fmt.Sprintf("#%d %s %s %s %s", pr.Number, pr.Title, pr.HeadRef, pr.Author, strings.Join(pr.Labels, " "))), q) {
+				filtered = append(filtered, pr)
 			}
 		}
-		filtered = append(filtered, pr)
+		return filtered
 	}
-
-	if len(filtered) == 0 {
-		if query != "" {
-			if pv.gh.prLoading {
-				wsShimmerBar(c, p, "pr-search-sync-bar", reduceMotion)
+	s.githubListToolbar("pr", t, pv, []githubFilter{{"open", "Open"}, {"merged", "Merged"}, {"closed", "Closed"}, {"all", "All"}},
+		ghValue(pv, func(g *ghPanelState) string { return firstNonEmptyUI(g.prFilter, "open") }), func(filter string) {
+			g.prFilter, g.prList = filter, nil
+			pv.bumpGH()
+			refresh()
+		}, search, onSearch, "Filter PRs…", ghValue(pv, func(g *ghPanelState) bool { return g.prLoading }), refresh, func() {
+			g.prCreating = !g.prCreating
+			pv.bumpGH()
+		})
+	s.animatedDisclosure("pr-create-disclosure", ghValue(pv, func(g *ghPanelState) bool { return g.prCreating }), s.reduceMotion,
+		func() { s.renderCreatePRForm(t, pv) })
+	status := ghValue(pv, func(g *ghPanelState) githubListStatus {
+		st := githubListStatus{loading: g.prLoading, hasItems: len(g.prList) != 0, matching: len(results()) != 0, searched: query.Get() != ""}
+		if g.prLoaded && !st.hasItems {
+			st.noRepo = g.repoSlug == ""
+			st.unavailable = !g.ghAvailable
+			if !g.ghAuthed {
+				st.authErr = g.ghAuthErr
 			}
-			s.wsEmptyState(c, p, "pr-search-empty", kubai.Search(), s.tr("No matching pull requests"),
-				s.tr("Try another keyword or clear the search filter."), s.tr("Clear search"), func() {
-					pv.gh.prSearch = ""
-				})
-			return
 		}
-		if !pv.gh.prLoading {
-			s.wsEmptyState(c, p, "pr-list-empty", kubai.GitPullRequest(), s.tr("No pull requests found"),
-				s.tr("No pull requests under this filter yet."), s.tr("Refresh"), func() {
-					s.loadGitHubPRs(t.ID, true)
+		return st
+	})
+	s.githubListContent("pr", pv, nav, scroll, status, "pull requests", kubai.GitPullRequest(), func() { search.Set(""); onSearch() }, refresh, func() {
+		ui.For(results, func(pr app.GitHubPRSummary) int { return pr.Number }, func(pr app.GitHubPRSummary) {
+			s.prListRow(t, nav, pr)
+		})
+	})
+}
+
+func (s *desktop) githubListRow(key, title string, active bool) ui.Element {
+	return ui.ButtonBase().Key(key).Label(title).Style(style.Width(style.Fill), style.Padding(11, 12), style.Radius(11),
+		style.Direction(style.Vertical), style.Gap(5), style.Align(style.Stretch), style.Cursor(style.CursorPointer), style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			bg, border := style.Transparent, style.Transparent
+			if active {
+				bg, border = p.Accent.Alpha(0.055), p.Accent.Alpha(0.22)
+			}
+			return style.Of(style.Background(bg), style.BorderColor(border), p.TransitionAttr,
+				style.Hover(style.Background(p.SurfaceHover), style.BorderColor(floatingDockGlassBorder(p))))
+		}))
+}
+
+func (s *desktop) prListRow(t domain.Thread, nav *paneNavController, pr app.GitHubPRSummary) {
+	rowKey := fmt.Sprintf("pr-%d", pr.Number)
+	row := s.githubListRow(fmt.Sprintf("pr-card-%d", pr.Number), pr.Title, pr.IsCurrentBranch)
+	nav.ConsumeRestoreRow(rowKey, row)
+	row.Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Start)).Children(func() {
+			ui.Icon(kubai.GitPullRequest()).Style(style.FontSize(14.5), style.Margin(2, 0, 0, 0), style.NoShrink(true),
+				style.TextColor(s.palColor(func(p palette) style.Color { return prStateColor(p, pr.State, pr.IsDraft) })))
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
+				s.githubNumberAndTitle("pr-row", t, nav, pr.Number, pr.Title, true, func() {
+					if pr.IsCurrentBranch {
+						s.workspaceStatusChip(s.trSig("Current branch"), func(p palette) (style.Color, style.Color) { return p.AccentSurface, p.Accent })
+					}
+					if pr.IsDraft {
+						s.workspaceStatusChip(s.trSig("Draft"), func(p palette) (style.Color, style.Color) { return p.Surface, p.TextMuted })
+					}
+					ui.Spacer()
+					s.renderPRCheckSummaryPill(pr)
 				})
-			return
-		}
-	}
-
-	if pv.gh.prLoading {
-		wsShimmerBar(c, p, "pr-sync-bar", reduceMotion)
-	}
-
-	// Clean hairline-separated PR list directly on frosted glass canvas
-	listWrap := ui.Column(c.Key("pr-list-body-" + t.ID)).Grow(1).FillWidth().MinHeight(0)
-	if nav.InFlight && nav.Direction < 0 && !nav.ReduceMotion {
-		listWrap.Opacity(nav.ListAlpha)
-	}
-	listWrap.Children(func() {
-		ui.Scroll(c.Key("pr-list-scroll")).TrackScroll(listScroll).Grow(1).FillWidth().MinHeight(0).Padding(8, 12, 16, 12).Children(func() {
-			ui.Column(c).FillWidth().Gap(2).Children(func() {
-				for i, item := range filtered {
-					pr := item
-					rowKey := fmt.Sprintf("pr-%d", pr.Number)
-					row := ui.ButtonBase(c.Key(fmt.Sprintf("pr-card-%d", pr.Number))).Label(pr.Title).
-						FillWidth().Padding(11, 12).Radius(11).Column().Gap(5).AlignItems(ui.Stretch).
-						Cursor(ui.CursorPointer)
-					consumePaneNavRestoreRow(navHost, navKey, rowKey, row)
-					applyGlassButtonMotion(row, p, reduceMotion, false)
-					hovered := row.Hovered()
-					if hovered {
-						row.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceHover, true, bypass)).
-							Border(1, floatingDockGlassBorder(p)).
-							Shadow(0, 3, 12, 0, floatingDockGlassShadow(p))
-					} else if pr.IsCurrentBranch {
-						row.Background(p.Accent.Alpha(0.055)).Border(1, p.Accent.Alpha(0.22))
+				ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
+					branch := pr.HeadRef
+					if branch != "" {
+						if pr.BaseRef != "" {
+							branch += " → " + pr.BaseRef
+						}
+						ui.Text(branch).Style(style.FontSize(10.5), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0), s.workspaceCodeStyle())
 					} else {
-						row.Border(1, ui.Transparent)
+						ui.Spacer()
 					}
-					row.Children(func() {
-						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Start).Children(func() {
-							stCol := prStateColor(p, pr.State, pr.IsDraft)
-							ui.Icon(c, kubai.GitPullRequest()).FontSize(14.5).TextColor(stCol).Margin(2, 0, 0, 0).Shrink(0)
-							ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-									applySharedNavText(
-										ui.Text(c.Key(fmt.Sprintf("pr-row-num-%d", pr.Number)), fmt.Sprintf("#%d", pr.Number)).Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine().Shrink(0),
-										wsPRNumMatch{t.ID, pr.Number}, reduceMotion, instant, kbdFlight,
-									)
-									if pr.IsCurrentBranch {
-										ui.Text(c, s.tr("Current branch")).FontSize(10).FontWeight(600).
-											TextColor(p.Accent).Padding(1, 6).Radius(999).Background(p.AccentSurface.Alpha(0.85)).SingleLine().Shrink(0)
-									}
-									if pr.IsDraft {
-										ui.Text(c, s.tr("Draft")).FontSize(10).FontWeight(550).
-											TextColor(p.TextMuted).Padding(1, 6).Radius(999).Background(p.Surface.Alpha(0.75)).SingleLine().Shrink(0)
-									}
-									ui.Spacer(c)
-									s.renderPRCheckSummaryPill(c, p, pr)
-								})
-								applySharedNavText(
-									ui.Text(c.Key(fmt.Sprintf("pr-row-title-%d", pr.Number)), pr.Title).FontSize(13).FontWeight(600).TextColor(p.Text).LineHeight(1.38),
-									wsPRTitleMatch{t.ID, pr.Number}, reduceMotion, instant, kbdFlight,
-								)
-								ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-									if pr.HeadRef != "" {
-										branchTxt := pr.HeadRef
-										if pr.BaseRef != "" {
-											branchTxt += " → " + pr.BaseRef
-										}
-										ui.Text(c, branchTxt).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).
-											SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-									} else {
-										ui.Spacer(c)
-									}
-									if pr.Additions > 0 || pr.Deletions > 0 {
-										renderDiffDeltaPair(c, p, pr.Additions, pr.Deletions, 10.5, 580)
-									}
-								})
-								ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-									if pr.Author != "" {
-										ui.Text(c, "@"+pr.Author).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-									}
-									if pr.ReviewDecision != "" {
-										s.renderReviewDecisionChip(c, p, pr.ReviewDecision)
-									}
-									if pr.CommentsCount > 0 {
-										ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
-											ui.Icon(c, kubai.MessageSquare()).FontSize(10.5).TextColor(p.TextSubtle)
-											ui.Text(c, fmt.Sprint(pr.CommentsCount)).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-										})
-									}
-									ui.Spacer(c)
-									if rel := ghRelativeTime(pr.UpdatedAt, s.isZH()); rel != "" {
-										ui.Text(c, rel).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-									}
-								})
-							})
-						})
-					}).OnClick(func() {
-						markPaneNavDrill(navHost, navKey, rowKey, row.FocusVisible())
-						s.loadGitHubPRDetail(t.ID, pr.Number, false)
-					})
-					if i < len(filtered)-1 && !hovered {
-						ui.Box(c).FillWidth().Height(1).Margin(0, 10).Background(p.BorderSubtle.Alpha(0.45))
-					}
-				}
+					renderDiffDeltaPair(s.pal, pr.Additions, pr.Deletions, 10.5, 580)
+				})
+				s.githubListMetadata(pr.Author, pr.ReviewDecision, pr.CommentsCount, pr.UpdatedAt)
 			})
 		})
-		clearPaneNavPendingRestore(navHost, navKey)
+	}).OnClick(func() {
+		nav.MarkDrill(rowKey, row.FocusVisible())
+		s.loadGitHubPRDetail(t.ID, pr.Number, false)
 	})
+	s.workspaceHairline()
 }
 
-func (s *desktop) renderGitHubRepoEditor(c *ui.Context, p palette, t domain.Thread, pv *panelView, forPR bool) {
-	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			glassFieldInput(c.Key("gh-repo-override"), p, &pv.gh.repoDraft, field.InputProps{
-				Placeholder: "owner/repo",
-				Prefix:      kubai.FolderGit2(),
-				Variant:     field.InputOutlined,
-				Size:        ltheme.Small,
-			}).Label("owner/repo").Font(p.CodeFont)
-		})
-		lobeBtn(c, p, "gh-repo-apply", s.tr("Connect repo"), btnOpts{
-			Variant:  action.Primary,
-			Size:     ltheme.Small,
-			Disabled: strings.TrimSpace(pv.gh.repoDraft) == "",
-		}).OnClick(func() {
-			pv.gh.repoSlug = strings.TrimSpace(pv.gh.repoDraft)
-			pv.gh.repoEdit = false
-			if forPR {
-				s.loadGitHubPRs(t.ID, true)
-			} else {
-				s.loadGitHubIssues(t.ID, true)
-			}
-		})
-	})
-}
-
-func (s *desktop) renderCreatePRForm(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
-	bypass := s.ghGlassBypass()
-	tint := floatingDockGlassTint(p, true)
-	ui.Column(c.Key("pr-create-form")).Margin(10, 14, 4, 14).Padding(12, 14).Gap(8).Radius(13).Shrink(0).
-		Material(liquidDockMaterial(p, tint, frostedOpaqueFallback(tint), 0.5, bypass)).
-		Border(1, floatingDockGlassBorder(p)).
-		Shadow(0, 6, 20, 0, floatingDockGlassShadow(p)).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Icon(c, kubai.GitPullRequest()).FontSize(13.5).TextColor(p.Accent)
-			ui.Text(c, s.tr("New Pull Request")).FontSize(12.5).FontWeight(620).TextColor(p.Text).Grow(1)
-			if pv.gh.branch != "" {
-				ui.Text(c, pv.gh.branch).Font(p.CodeFont).FontSize(10.5).TextColor(p.Accent).
-					Padding(1, 7).Radius(999).Background(p.AccentSurface.Alpha(0.85)).SingleLine()
-			}
-		})
-		glassFieldInput(c.Key("pr-create-title"), p, &pv.gh.prCreateTitle, field.InputProps{
-			Placeholder: s.tr("PR title"),
-			Variant:     field.InputOutlined,
-			Size:        ltheme.Small,
-		}).Label(s.tr("PR title"))
-		glassFieldInput(c.Key("pr-create-base"), p, &pv.gh.prCreateBase, field.InputProps{
-			Placeholder: s.tr("Base branch (optional)"),
-			Variant:     field.InputOutlined,
-			Size:        ltheme.Small,
-		}).Label(s.tr("Base branch (optional)")).Font(p.CodeFont)
-		glassFieldTextArea(c.Key("pr-create-body"), p, &pv.gh.prCreateBody, field.TextAreaProps{
-			Placeholder: s.tr("Describe this pull request in Markdown…"),
-			MinRows:     3,
-		})
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			draftIc := kubai.CircleSlash()
-			if pv.gh.prCreateDraft {
-				draftIc = kubai.Check()
-			}
-			s.ghLiquidPillBtn(c, p, "pr-create-draft", s.tr("Create as draft"), draftIc, pv.gh.prCreateDraft, false, false).
-				OnClick(func() { pv.gh.prCreateDraft = !pv.gh.prCreateDraft })
-
-			ui.Spacer(c)
-			lobeBtn(c, p, "pr-create-cancel", s.tr("Cancel"), btnOpts{
-				Variant: action.Text,
-				Size:    ltheme.Small,
-			}).OnClick(func() { pv.gh.prCreating = false })
-			lobeBtn(c, p, "pr-create-submit", s.tr("Create PR"), btnOpts{
-				Variant:  action.Primary,
-				Size:     ltheme.Small,
-				Disabled: strings.TrimSpace(pv.gh.prCreateTitle) == "" || pv.gh.prCreateSending,
-				Loading:  pv.gh.prCreateSending,
-			}).OnClick(func() { s.createGitHubPR(t.ID, pv) })
-		})
-	})
-}
-
-func (s *desktop) prDetailView(c *ui.Context, p palette, t domain.Thread, pv *panelView, navHost ui.Element, navKey string, nav paneNavSnapshot) {
-	detail := pv.gh.prDetail
-	num := pv.gh.prSelected
-	bypass := s.ghGlassBypass()
-	reduceMotion := s.reduceMotion(c)
-	instant := s.themeWave.active
-	kbdFlight := paneNavKeyboardFlight(navHost, navKey)
-	ready := detail != nil && detail.Number == num
-	headerTitle := ""
-	if ready {
-		headerTitle = detail.Title
-	} else {
-		for _, item := range pv.gh.prList {
-			if item.Number == num {
-				headerTitle = item.Title
-				break
+func (s *desktop) issueListView(t domain.Thread, pv *panelView, nav *paneNavController, scroll *ui.ScrollState) {
+	g := &pv.gh
+	rev := pv.rxInit().ghRev
+	refresh := func() { s.loadGitHubIssues(t.ID, true) }
+	search, onSearch := panelDraft(rev, &g.issueSearch, pv.bumpGH)
+	query := ui.NewMemo(func() string { return strings.ToLower(strings.TrimSpace(search.Get())) })
+	results := func() []app.GitHubIssueSummary {
+		_ = rev.Get()
+		q := query.Get()
+		var filtered []app.GitHubIssueSummary
+		for _, issue := range g.issueList {
+			if q == "" || strings.Contains(strings.ToLower(fmt.Sprintf("#%d %s %s %s", issue.Number, issue.Title, issue.Author, strings.Join(issue.Labels, " "))), q) {
+				filtered = append(filtered, issue)
 			}
 		}
+		return filtered
 	}
-
-	// Unified Editorial PR Header (1 compact frosted chrome block, zero stacked divider bloat)
-	chrome := resolveAtelierChrome(p)
-	hdrBottomPad := float32(0)
-	if !ready {
-		hdrBottomPad = 10
-	}
-	ui.Column(c).Padding(10, 16, hdrBottomPad, 16).Gap(7).Shrink(0).
-		Material(shellGlassMaterial(p, chrome.RightIslandBg, 0.30, 0.30, 14, bypass)).
-		BorderWidth(0, 0, 1, 0).BorderColor(liquidGlassBorder(p).Alpha(0.5)).Children(func() {
-		// Top utility line: ← PR 列表  #2 [开放]    [持续监测] [↗] [↻] [⋯]
-		ui.Row(c).FillWidth().Height(26).Gap(6).AlignItems(ui.Center).Children(func() {
-			backBtn := ui.ButtonBase(c.Key("pr-detail-back")).Label(s.tr("Back to PR list")).
-				Height(24).Padding(0, 6, 0, 2).Gap(3).Radius(7).AlignItems(ui.Center).Shrink(0).
-				Cursor(ui.CursorPointer)
-			applyGlassButtonMotion(backBtn, p, reduceMotion, false)
-			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
-				backBtn.Translate(nav.BackOffsetX, 0).Opacity(nav.BackAlpha)
-			}
-			consumePaneNavFocusBack(navHost, navKey, backBtn)
-			backFg := p.TextMuted
-			if backBtn.Hovered() {
-				backBtn.Background(p.SurfaceHover.Alpha(0.6))
-				backFg = p.Text
-			}
-			backBtn.Children(func() {
-				ui.Icon(c, kubai.ChevronLeft()).FontSize(13.5).TextColor(backFg)
-				ui.Text(c, s.tr("Back to PRs")).FontSize(11.5).FontWeight(540).TextColor(backFg).SingleLine()
+	s.githubListToolbar("issue", t, pv, []githubFilter{{"open", "Open"}, {"closed", "Closed"}, {"all", "All"}},
+		ghValue(pv, func(g *ghPanelState) string { return firstNonEmptyUI(g.issueFilter, "open") }), func(filter string) {
+			g.issueFilter, g.issueList = filter, nil
+			pv.bumpGH()
+			refresh()
+		}, search, onSearch, "Filter issues…", ghValue(pv, func(g *ghPanelState) bool { return g.issueLoading }), refresh, nil)
+	status := ghValue(pv, func(g *ghPanelState) githubListStatus {
+		return githubListStatus{loading: g.issueLoading, hasItems: len(g.issueList) != 0, matching: len(results()) != 0,
+			searched: query.Get() != "", noRepo: g.issueLoaded && g.repoSlug == "" && len(g.issueList) == 0}
+	})
+	s.githubListContent("issue", pv, nav, scroll, status, "issues", kubai.CircleAlert(), func() { search.Set(""); onSearch() }, refresh, func() {
+		ui.For(results, func(issue app.GitHubIssueSummary) int { return issue.Number }, func(issue app.GitHubIssueSummary) {
+			rowKey := fmt.Sprintf("issue-%d", issue.Number)
+			row := s.githubListRow(fmt.Sprintf("issue-card-%d", issue.Number), issue.Title, false)
+			nav.ConsumeRestoreRow(rowKey, row)
+			row.Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Start)).Children(func() {
+					icon := kubai.CircleAlert()
+					if issue.State == "closed" {
+						icon = kubai.CircleCheck()
+					}
+					ui.Icon(icon).Style(style.FontSize(14), style.Margin(2, 0, 0, 0), style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color {
+						if issue.State == "closed" {
+							return p.Accent
+						}
+						return p.Success
+					})))
+					ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
+						s.githubNumberAndTitle("issue-row", t, nav, issue.Number, issue.Title, false, nil)
+						s.githubLabels(issue.Labels)
+						s.githubListMetadata(issue.Author, "", issue.CommentsCount, issue.UpdatedAt)
+					})
+				})
 			}).OnClick(func() {
-				markPaneNavBack(navHost, navKey, backBtn.FocusVisible())
-				pv.gh.prSelected = 0
-				pv.gh.prMoreMenuOpen = false
-				pv.gh.prMergeMenuOpen = false
+				nav.MarkDrill(rowKey, row.FocusVisible())
+				s.loadGitHubIssueDetail(t.ID, issue.Number, false)
 			})
+			s.workspaceHairline()
+		})
+	})
+}
 
-			applySharedNavText(
-				ui.Text(c.Key(fmt.Sprintf("pr-det-num-%d", num)), fmt.Sprintf("#%d", num)).Font(p.CodeFont).FontSize(11.5).FontWeight(620).TextColor(p.TextSubtle).SingleLine().Shrink(0),
-				wsPRNumMatch{t.ID, num}, reduceMotion, instant, kbdFlight,
-			)
-			if ready {
-				badgeWrap := ui.Row(c.Key(fmt.Sprintf("pr-det-state-wrap-%d", num))).AlignItems(ui.Center).Shrink(0)
-				if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
-					badgeWrap.Opacity(nav.BodyAlpha)
-				}
-				badgeWrap.Children(func() {
-					s.renderPRStateBadge(c, p, detail.State, detail.IsDraft)
+func (s *desktop) githubNumberAndTitle(key string, t domain.Thread, nav *paneNavController, num int, title string, pr bool, metadata func()) {
+	numMatch, titleMatch := any(wsIssueNumMatch{t.ID, num}), any(wsIssueTitleMatch{t.ID, num})
+	if pr {
+		numMatch, titleMatch = wsPRNumMatch{t.ID, num}, wsPRTitleMatch{t.ID, num}
+	}
+	rm, instant, kbd := s.reduceMotionPeek(), s.themeWaveActivePeek(), nav.KeyboardFlight()
+	ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+		applySharedNavText(ui.Textf("#%d", num).Key(fmt.Sprintf("%s-num-%d", key, num)).Style(style.FontSize(11), style.FontWeight(600),
+			style.SingleLine(true), style.NoShrink(true), s.workspaceCodeStyle()), numMatch, rm, instant, kbd)
+		if metadata != nil {
+			metadata()
+		}
+	})
+	applySharedNavText(ui.Text(title).Key(fmt.Sprintf("%s-title-%d", key, num)).Style(style.FontSize(13), style.FontWeight(600), style.LineHeight(1.38),
+		style.TextColor(s.palColor(func(p palette) style.Color { return p.Text }))), titleMatch, rm, instant, kbd)
+}
+
+func (s *desktop) workspaceCodeStyle() style.Attr {
+	return s.palStyle(func(p palette) style.Attr { return style.Of(style.Font(p.CodeFont), style.TextColor(p.TextSubtle)) })
+}
+
+func (s *desktop) workspaceHairline() {
+	ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Margin(0, 10),
+		style.Background(s.palColor(func(p palette) style.Color { return p.BorderSubtle.Alpha(0.45) })))
+}
+
+func (s *desktop) githubListMetadata(author, review string, comments int, updated time.Time) {
+	ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
+		color := s.palColor(func(p palette) style.Color { return p.TextSubtle })
+		if author != "" {
+			ui.Text("@"+author).Style(style.FontSize(11), style.TextColor(color), style.SingleLine(true))
+		}
+		s.renderReviewDecisionChip(review)
+		if comments > 0 {
+			ui.Icon(kubai.MessageSquare()).Style(style.FontSize(10.5), style.TextColor(color))
+			ui.Text(fmt.Sprint(comments)).Style(style.FontSize(10.5), style.SingleLine(true), s.workspaceCodeStyle())
+		}
+		ui.Spacer()
+		ui.Text(s.ghTime(updated)).Style(style.FontSize(10.5), style.TextColor(color), style.SingleLine(true), style.NoShrink(true))
+	})
+}
+
+func (s *desktop) ghTime(t time.Time) func() string {
+	return func() string {
+		_ = s.rxInit().language.Get()
+		return ghRelativeTime(t, s.isZH())
+	}
+}
+
+func (s *desktop) workspaceStatusChip(label func() string, colors func(palette) (style.Color, style.Color)) {
+	ui.Text(label).Style(style.FontSize(10), style.FontWeight(600), style.Padding(1.5, 7), style.Radius(radiusPill), style.SingleLine(true), style.NoShrink(true),
+		s.palStyle(func(p palette) style.Attr {
+			bg, fg := colors(p)
+			return style.Of(style.Background(bg.Alpha(0.85)), style.TextColor(fg))
+		}))
+}
+
+func (s *desktop) githubLabels(labels []string) {
+	if len(labels) == 0 {
+		return
+	}
+	ui.Row().Style(style.Width(style.Fill), style.Gap(4), style.Wrap(true)).Children(func() {
+		for _, label := range labels {
+			s.workspaceStatusChip(func() string { return label }, func(p palette) (style.Color, style.Color) {
+				return p.Surface.Alpha(0.65), p.TextMuted
+			})
+		}
+	})
+}
+
+func (s *desktop) githubDetailHeader(key string, t domain.Thread, num int, nav *paneNavController, title func() string, back func(), controls, metadata func()) {
+	isPR := key == "pr"
+	backLabel, backTip := "Back to Issues", "Back to Issue list"
+	numMatch, titleMatch := any(wsIssueNumMatch{t.ID, num}), any(wsIssueTitleMatch{t.ID, num})
+	if isPR {
+		backLabel, backTip = "Back to PRs", "Back to PR list"
+		numMatch, titleMatch = wsPRNumMatch{t.ID, num}, wsPRTitleMatch{t.ID, num}
+	}
+	rm, instant, kbd := s.reduceMotionPeek(), s.themeWaveActivePeek(), nav.KeyboardFlight()
+	ui.Column().Style(style.Padding(10, 16, 0, 16), style.Gap(7), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0),
+		style.BorderColor(s.palColor(func(p palette) style.Color { return liquidGlassBorder(p).Alpha(0.5) }))).
+		MaterialFunc(func() ui.Material {
+			p := s.pal()
+			return shellGlassMaterial(p, resolveAtelierChrome(p).RightIslandBg, 0.30, 0.30, 14, s.ghGlassBypass())
+		}).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Height(26), style.Gap(6), style.Align(style.Center)).Children(func() {
+			btn := ui.ButtonBase().Key(key+"-detail-back").Label(s.trSig(backTip)).Style(style.Height(24), style.Padding(0, 6, 0, 2), style.Gap(3),
+				style.Radius(7), style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer), s.palStyle(func(p palette) style.Attr {
+					return style.Of(p.TransitionAttr, style.Hover(style.Background(p.SurfaceHover.Alpha(0.6))))
+				}))
+			workspaceNavBack(btn, nav)
+			fg := s.palColor(func(p palette) style.Color { return p.TextMuted })
+			btn.Children(func() {
+				ui.Icon(kubai.ChevronLeft()).Style(style.FontSize(13.5), style.TextColor(fg))
+				ui.Text(s.trSig(backLabel)).Style(style.FontSize(11.5), style.FontWeight(540), style.TextColor(fg), style.SingleLine(true))
+			}).OnClick(func() {
+				nav.MarkBack(btn.FocusVisible())
+				back()
+			})
+			applySharedNavText(ui.Textf("#%d", num).Key(fmt.Sprintf("%s-det-num-%d", key, num)).Style(style.FontSize(11.5),
+				style.FontWeight(620), style.SingleLine(true), style.NoShrink(true), s.workspaceCodeStyle()), numMatch, rm, instant, kbd)
+			controls()
+		})
+		applySharedNavText(ui.Text(title).Key(fmt.Sprintf("%s-det-title-%d", key, num)).Style(style.FontSize(15), style.FontWeight(650), style.LetterSpacing(-0.2),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })), style.LineHeight(1.36)).Selectable(), titleMatch, rm, instant, kbd)
+		metadata()
+	})
+}
+
+func (s *desktop) githubDetailBody(key string, num int, nav *paneNavController, ready, loading func() bool,
+	loadingText, missingText string, icon *ui.SVG, refresh, body func(),
+) {
+	ui.Show(func() bool { return ready() && loading() }, func() {
+		ui.Dynamic(func() { wsShimmerBar(s.pal(), fmt.Sprintf("%s-detail-sync-%d", key, num), s.reduceMotion()) })
+	})
+	host := ui.Column().Key(fmt.Sprintf("%s-detail-body-host-%d", key, num)).
+		Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Overflow(style.Clip))
+	workspaceNavBody(host, nav, false)
+	host.Children(func() {
+		stage := ui.Column().Key(fmt.Sprintf("%s-detail-body-stage-%d", key, num)).Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0))
+		rank := func() int {
+			if ready() {
+				return 2
+			}
+			if loading() {
+				return 0
+			}
+			return 1
+		}
+		s.applyTabContentReveal(stage, key+"-detail-load-anim", func() string { return fmt.Sprint(rank()) }, rank, 190*time.Millisecond, 10, false, s.reduceMotion)
+		stage.Children(func() {
+			ui.Show(ready, body, func() {
+				ui.Show(loading, func() {
+					s.wsDetailLoadingView(s.palPeek(), fmt.Sprintf("%s-detail-loading-%d", key, num), s.tr(loadingText))
+				}, func() {
+					s.wsEmptyState(s.palPeek(), key+"-detail-empty", icon, s.tr(missingText),
+						s.tr("Retry to fetch details from GitHub."), s.tr("Refresh"), refresh)
 				})
-			}
-			ui.Spacer(c)
-
-			utilRow := ui.Row(c.Key(fmt.Sprintf("pr-det-util-%d", num))).Gap(6).AlignItems(ui.Center).Shrink(0)
-			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
-				utilRow.Opacity(nav.BodyAlpha)
-			}
-			utilRow.Children(func() {
-				if ready {
-					watching := pv.gh.prWatchEnabled && pv.gh.prWatchPR == num
-					watchLbl := s.tr("Watch CI")
-					if watching {
-						watchLbl = s.tr("Watching CI")
-					}
-					s.ghLiquidPillBtn(c, p, "pr-watch-toggle", watchLbl, kubai.Radar(), watching, false, false).
-						OnClick(func() { s.togglePRWatch(t.ID, pv, num) })
-
-					if detail.URL != "" {
-						s.ghGhostIconBtn(c, p, "pr-open-url", s.tr("Open on GitHub"), kubai.ExternalLink(), false, false).
-							OnClick(func() { s.openFolderInOS(detail.URL) })
-					}
-				}
-				s.ghGhostIconBtn(c, p, "pr-detail-refresh", s.tr("Refresh"), kubai.RefreshCw(), false, pv.gh.prDetailLoading).
-					OnClick(func() { s.loadGitHubPRDetail(t.ID, num, false) })
-
-				// Liquid Glass overflow menu for secondary lifecycle actions (Draft/Ready, Checkout, Update branch, Close/Reopen)
-				if ready && detail.State != "MERGED" {
-					moreBtn := s.ghGhostIconBtn(c, p, "pr-more-btn", s.tr("More actions"), kubai.Ellipsis(), pv.gh.prMoreMenuOpen, false)
-					liquidPopover(c, "pr-more-pop", moreBtn, &pv.gh.prMoreMenuOpen, overlay.Bottom, p, bypass, func() {
-						ui.Column(c).Width(176).Gap(2).Children(func() {
-							menuItem := func(key, label string, icon *ui.SVG, danger bool, onClick func()) {
-								r := ui.ButtonBase(c.Key(key)).Label(label).FillWidth().Height(30).Padding(0, 9).Gap(8).
-									Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-								styleGlassOptionRow(r, p, false, r.Hovered())
-								fg := p.Text
-								icCol := p.IconMuted
-								if danger {
-									fg = p.Danger
-									icCol = p.Danger
-								}
-								r.Children(func() {
-									ui.Icon(c, icon).FontSize(13).TextColor(icCol).Shrink(0)
-									ui.Text(c, label).FontSize(12).FontWeight(520).TextColor(fg).SingleLine()
-								}).OnClick(func() {
-									pv.gh.prMoreMenuOpen = false
-									onClick()
-								})
-							}
-							if detail.State == "OPEN" {
-								if detail.IsDraft {
-									menuItem("pr-m-ready", s.tr("Ready for review"), kubai.Check(), false, func() {
-										s.runGitHubPRAction(t.ID, pv, detail.Number, "ready")
-									})
-								} else {
-									menuItem("pr-m-draft", s.tr("Convert to draft"), kubai.CircleSlash(), false, func() {
-										s.runGitHubPRAction(t.ID, pv, detail.Number, "draft")
-									})
-								}
-								menuItem("pr-m-update", s.tr("Update branch"), kubai.RefreshCw(), false, func() {
-									s.runGitHubPRAction(t.ID, pv, detail.Number, "update_branch")
-								})
-								menuItem("pr-m-checkout", s.tr("Checkout PR"), kubai.GitBranch(), false, func() {
-									s.runGitHubPRAction(t.ID, pv, detail.Number, "checkout")
-								})
-								ui.Box(c).FillWidth().Height(1).Margin(3, 6).Background(p.BorderSubtle.Alpha(0.6))
-								menuItem("pr-m-close", s.tr("Close PR"), kubai.X(), true, func() {
-									s.ask(fmt.Sprintf("%s #%d?", s.tr("Close PR"), detail.Number), func() {
-										s.runGitHubPRAction(t.ID, pv, detail.Number, "close")
-									})
-								})
-							} else if detail.State == "CLOSED" {
-								menuItem("pr-m-reopen", s.tr("Reopen PR"), kubai.GitPullRequest(), false, func() {
-									s.runGitHubPRAction(t.ID, pv, detail.Number, "reopen")
-								})
-							}
-						})
-					})
-				}
 			})
 		})
+	})
+}
 
-		if headerTitle != "" {
-			// Editorial PR Title (shared element morph from list row card title)
-			applySharedNavText(
-				ui.Text(c.Key(fmt.Sprintf("pr-det-title-%d", num)), headerTitle).FontSize(15).FontWeight(650).LetterSpacing(-0.2).TextColor(p.Text).LineHeight(1.36).Selectable(),
-				wsPRTitleMatch{t.ID, num}, reduceMotion, instant, kbdFlight,
-			)
+func (s *desktop) prDetailView(t domain.Thread, pv *panelView, nav *paneNavController, num int) {
+	g := &pv.gh
+	detail := ui.NewMemo(ghValue(pv, func(g *ghPanelState) *app.GitHubPRDetail {
+		if g.prDetail != nil && g.prDetail.Number == num {
+			return g.prDetail
 		}
-
-		if ready {
-			metaWrap := ui.Column(c.Key(fmt.Sprintf("pr-det-meta-%d", num))).FillWidth().Gap(7)
-			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
-				metaWrap.Opacity(nav.BodyAlpha)
+		return nil
+	}))
+	ready := func() bool { return detail.Get() != nil }
+	loading := ghValue(pv, func(g *ghPanelState) bool { return g.prDetailLoading })
+	refresh := func() { s.loadGitHubPRDetail(t.ID, num, false) }
+	title := ghValue(pv, func(g *ghPanelState) string {
+		if d := detail.Get(); d != nil {
+			return d.Title
+		}
+		for _, pr := range g.prList {
+			if pr.Number == num {
+				return pr.Title
 			}
-			metaWrap.Children(func() {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "@"+detail.Author).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine().Shrink(0)
-					ui.Text(c, "·").FontSize(11.5).TextColor(p.TextSubtle).Shrink(0)
-					ui.Text(c, detail.HeadRef+" → "+detail.BaseRef).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).
-						SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-					renderDiffDeltaPair(c, p, detail.Additions, detail.Deletions, 11, 580)
+		}
+		return ""
+	})
+	s.githubDetailHeader("pr", t, num, nav, title, func() {
+		g.prSelected, g.prMoreMenuOpen, g.prMergeMenuOpen = 0, false, false
+		pv.bumpGH()
+	}, func() {
+		ui.Show(ready, func() {
+			ui.DynamicOn(func() struct {
+				state string
+				draft bool
+			} {
+				d := detail.Get()
+				if d == nil {
+					return struct {
+						state string
+						draft bool
+					}{}
+				}
+				return struct {
+					state string
+					draft bool
+				}{d.State, d.IsDraft}
+			}, func(st struct {
+				state string
+				draft bool
+			}) {
+				s.renderPRStateBadge(st.state, st.draft)
+			})
+		})
+		ui.Spacer()
+		utils := ui.Row().Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true))
+		workspaceNavBody(utils, nav, false)
+		utils.Children(func() {
+			ui.Show(ready, func() {
+				s.prWatchButton("pr-watch-toggle", t, pv, num)
+				ui.Show(func() bool { return detail.Get() != nil && detail.Get().URL != "" }, func() {
+					s.ghGhostIconBtn("pr-open-url", s.trSig("Open on GitHub"), kubai.ExternalLink(), func() bool { return false }, func() bool { return false }).
+						OnClick(func() {
+							if d := detail.Peek(); d != nil {
+								s.openFolderInOS(d.URL)
+							}
+						})
 				})
-				if len(detail.Labels) > 0 || detail.ReviewDecision != "" || len(detail.Reviewers) > 0 {
-					ui.Row(c).FillWidth().Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
-						if detail.ReviewDecision != "" {
-							s.renderReviewDecisionChip(c, p, detail.ReviewDecision)
-						}
-						for _, lb := range detail.Labels {
-							ui.Text(c, lb).FontSize(10).FontWeight(530).TextColor(p.TextMuted).
-								Padding(1.5, 7).Radius(999).Background(p.Surface.Alpha(0.55)).Border(1, liquidGlassBorder(p).Alpha(0.5)).SingleLine()
-						}
-						for _, rv := range detail.Reviewers {
-							ui.Text(c, "@"+rv).FontSize(10).TextColor(p.TextSubtle).
-								Padding(1.5, 6).Radius(999).Background(p.Surface.Alpha(0.45)).SingleLine()
-						}
-					})
-				}
-
-				// Minimal underline sub-tabs
-				discCount := len(detail.Comments) + len(detail.Reviews) + len(detail.ReviewThreads)
-				subTabs := []struct {
-					idx   int
-					label string
-					badge string
-					alert bool
-				}{
-					{0, s.tr("Overview & Discussion"), countBadge(discCount), false},
-					{1, s.tr("Checks & Fix"), countBadge(len(detail.Checks)), detail.CheckFailCount > 0},
-					{2, s.tr("Changed files"), countBadge(len(detail.Files)), false},
-				}
-				subTabTrack := ui.Row(c.Key("pr-subtabs")).FillWidth().Gap(14).AlignItems(ui.End).Margin(2, 0, 0, 0)
-				var subTabItems []elasticPillItem
-				var subTabGlide bool
-				paintSubTabBar := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-					if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
+			})
+			s.ghGhostIconBtn("pr-detail-refresh", s.trSig("Refresh"), kubai.RefreshCw(), func() bool { return false }, loading).OnClick(refresh)
+			ui.Show(func() bool { return detail.Get() != nil && detail.Get().State != "MERGED" }, func() {
+				s.prActionsMenu(t, pv, detail)
+			})
+		})
+	}, func() {
+		ui.Show(ready, func() {
+			meta := ui.Column().Key(fmt.Sprintf("pr-det-meta-%d", num)).Style(style.Gap(7), style.Width(style.Fill))
+			workspaceNavBody(meta, nav, false)
+			meta.Children(func() {
+				ui.DynamicOn(detail.Get, func(d *app.GitHubPRDetail) {
+					if d == nil {
 						return
 					}
-					pt.FillRadii(pr, [4]float32{2, 2, 0, 0}, scaleColorAlpha(p.Accent, alpha))
-				}
-				subTabTrack.Children(func() {
-					for _, st := range subTabs {
-						tab := st
-						active := pv.gh.prSubTab == tab.idx
-						btn := ui.ButtonBase(c.Key(fmt.Sprintf("pr-subtab-%d", tab.idx))).Label(tab.label).
-							Height(30).Column().Justify(ui.SpaceBetween).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-						applyGlassButtonMotion(btn, p, reduceMotion, false)
-						subTabItems = append(subTabItems, elasticPillItem{Key: fmt.Sprintf("%d", tab.idx), El: btn})
-						if active {
-							paintElasticPillFallback(btn, &subTabGlide, 2, paintSubTabBar)
-						}
-						fg := p.TextMuted
-						if active {
-							fg = p.Text
-						} else if btn.Hovered() {
-							fg = p.Text
-						}
-						btn.Children(func() {
-							ui.Row(c).Grow(1).Gap(5).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, tab.label).FontSize(12).FontWeight(490).TextColor(fg).SingleLine()
-								if tab.badge != "" {
-									if tab.alert {
-										ui.Text(c, tab.badge).FontSize(10).FontWeight(640).FontFeatures("tnum").
-											TextColor(p.Danger).Padding(0, 5).Radius(999).Background(p.DangerSurface.Alpha(0.9)).SingleLine()
-									} else {
-										ui.Text(c, tab.badge).FontSize(11).FontWeight(540).FontFeatures("tnum").
-											TextColor(p.TextSubtle).SingleLine()
-									}
-								}
+					ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+						ui.Text("@"+d.Author).Style(style.FontSize(11.5), style.FontWeight(540), style.SingleLine(true),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+						ui.Text(d.HeadRef+" → "+d.BaseRef).Style(style.FontSize(11), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0), s.workspaceCodeStyle())
+						renderDiffDeltaPair(s.pal, d.Additions, d.Deletions, 11, 580)
+					})
+					ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Wrap(true), style.Align(style.Center)).Children(func() {
+						s.renderReviewDecisionChip(d.ReviewDecision)
+						s.githubLabels(d.Labels)
+						for _, reviewer := range d.Reviewers {
+							s.workspaceStatusChip(func() string { return "@" + reviewer }, func(p palette) (style.Color, style.Color) {
+								return p.Surface, p.TextSubtle
 							})
-							ui.Box(c).FillWidth().Height(2)
-						}).OnClick(func() { pv.gh.prSubTab = tab.idx })
-					}
+						}
+					})
 				})
-				subTabSnap := attachElasticPill(subTabTrack, "pr-subtabs", fmt.Sprintf("%d", pv.gh.prSubTab), subTabItems, elasticPillOpts{
-					Axis:            elasticPillHorizontal,
-					UnderlineHeight: 2,
-					ReduceMotion:    reduceMotion,
-					Instant:         p.Transition.Duration < 0 || s.themeWave.active,
-				}, paintSubTabBar)
-				subTabGlide = subTabSnap.Active
+				s.prSubTabs(pv, detail)
+			})
+		}, func() { ui.Box().Style(style.Height(4)) })
+	})
+	s.githubDetailBody("pr", num, nav, ready, loading, "Loading pull request…", "Unable to load pull request", kubai.GitPullRequest(), refresh, func() {
+		s.prBody(t, pv, num, detail)
+	})
+}
+
+func (s *desktop) prWatchButton(key string, t domain.Thread, pv *panelView, num int) {
+	watching := ghValue(pv, func(g *ghPanelState) bool { return g.prWatchEnabled && g.prWatchPR == num })
+	label := func() string {
+		if watching() {
+			return s.trSig("Watching CI")()
+		}
+		return s.trSig("Watch CI")()
+	}
+	s.ghLiquidPillBtn(key, label, kubai.Radar, watching, false, false).OnClick(func() { s.togglePRWatch(t.ID, pv, num) })
+}
+
+func (s *desktop) prActionsMenu(t domain.Thread, pv *panelView, detail *ui.Memo[*app.GitHubPRDetail]) {
+	open := ui.NewSignal(false)
+	ui.Watch(open.Get, func(value, _ bool) {
+		if value != pv.gh.prMoreMenuOpen {
+			pv.gh.prMoreMenuOpen = value
+			pv.bumpGH()
+		}
+	})
+	items := func() []overlay.MenuItem {
+		d := detail.Get()
+		if d == nil {
+			return nil
+		}
+		tr := func(value string) string { return s.trSig(value)() }
+		switch d.State {
+		case "OPEN":
+			first := overlay.MenuItem{Key: "draft", Label: tr("Convert to draft"), Icon: kubai.CircleSlash()}
+			if d.IsDraft {
+				first = overlay.MenuItem{Key: "ready", Label: tr("Ready for review"), Icon: kubai.Check()}
+			}
+			return []overlay.MenuItem{
+				first,
+				{Key: "update_branch", Label: tr("Update branch"), Icon: kubai.RefreshCw()},
+				{Key: "checkout", Label: tr("Checkout PR"), Icon: kubai.GitBranch()},
+				{Divider: true},
+				{Key: "close", Label: tr("Close PR"), Icon: kubai.X(), Danger: true},
+			}
+		case "CLOSED":
+			return []overlay.MenuItem{{Key: "reopen", Label: tr("Reopen PR"), Icon: kubai.GitPullRequest()}}
+		default:
+			return nil
+		}
+	}
+	s.githubMoreMenu("pr-more", open, items, func(action string) {
+		d := detail.Peek()
+		if d == nil {
+			return
+		}
+		run := func() { s.runGitHubPRAction(t.ID, pv, d.Number, action) }
+		if action == "close" {
+			s.ask(fmt.Sprintf("%s #%d?", s.tr("Close PR"), d.Number), run)
+		} else {
+			run()
+		}
+	})
+}
+
+func (s *desktop) githubMoreMenu(key string, open *ui.Signal[bool], items func() []overlay.MenuItem, selectItem func(string)) {
+	label := s.trSig("More actions")
+	liquidDropdownMenu(key, open, items, s.pal, s.ghGlassBypass, func(btn ui.Element) {
+		btn.Key(key + "-btn").Label(label)
+		s.styleGitHubIconButton(btn, kubai.Ellipsis(), open.Get, func() bool { return false })
+		overlay.Tooltip(btn, label, overlay.TooltipProps{})
+	}, selectItem)
+}
+
+func (s *desktop) prSubTabs(pv *panelView, detail *ui.Memo[*app.GitHubPRDetail]) {
+	track := ui.Row().Key("pr-subtabs").Style(style.Width(style.Fill), style.Gap(14), style.Align(style.End), style.Margin(2, 0, 0, 0))
+	glide := ui.NewSignal(false)
+	subTab := ghValue(pv, func(g *ghPanelState) int { return g.prSubTab })
+	var items []elasticPillItem
+	paint := func(pt *ui.Painter, r ui.Rect, alpha float32) {
+		pt.FillRadii(r, [4]float32{2, 2, 0, 0}, scaleColorAlpha(s.palPeek().Accent, alpha))
+	}
+	track.Children(func() {
+		for index, key := range []string{"Overview & Discussion", "Checks & Fix", "Changed files"} {
+			label := s.trSig(key)
+			selected := func() bool { return subTab() == index }
+			btn := ui.ButtonBase().Key(fmt.Sprintf("pr-subtab-%d", index)).Label(label).AccessSelected(selected).
+				Style(style.Height(30), style.Direction(style.Vertical), style.Justify(style.SpaceBetween), style.Align(style.Center), style.Cursor(style.CursorPointer))
+			items = append(items, elasticPillItem{Key: fmt.Sprint(index), El: btn})
+			paintElasticPillFallbackReactive(btn, selected, glide.Get, 2, paint)
+			btn.Children(func() {
+				ui.Row().Style(style.Grow(1), style.Gap(5), style.Align(style.Center)).Children(func() {
+					ui.Text(label).Style(style.FontSize(12), style.FontWeight(490), style.SingleLine(true), style.TextColor(s.palColor(func(p palette) style.Color {
+						if selected() {
+							return p.Text
+						}
+						return p.TextMuted
+					})))
+					badge := func() string {
+						d := detail.Get()
+						if d == nil {
+							return ""
+						}
+						counts := [...]int{len(d.Comments) + len(d.Reviews) + len(d.ReviewThreads), len(d.Checks), len(d.Files)}
+						return countBadge(counts[index])
+					}
+					ui.Show(func() bool { return badge() != "" }, func() {
+						s.workspaceStatusChip(badge, func(p palette) (style.Color, style.Color) {
+							if d := detail.Get(); index == 1 && d != nil && d.CheckFailCount > 0 {
+								return p.DangerSurface, p.Danger
+							}
+							return style.Transparent, p.TextSubtle
+						})
+					})
+				})
+				ui.Box().Style(style.Width(style.Fill), style.Height(2))
+			}).OnClick(func() {
+				pv.gh.prSubTab = index
+				pv.bumpGH()
 			})
 		}
 	})
+	attachElasticPillReactive(track, "pr-subtabs", func() string { return fmt.Sprint(subTab()) }, items, func() elasticPillOpts {
+		return elasticPillOpts{Axis: elasticPillHorizontal, UnderlineHeight: 2, ReduceMotion: s.reduceMotion(), Instant: s.themeWaveActive()}
+	}, glide, paint)
+}
 
-	if ready && pv.gh.prDetailLoading {
-		wsShimmerBar(c, p, fmt.Sprintf("pr-detail-sync-%d", num), reduceMotion)
-	}
-
-	bodyStateKey := fmt.Sprintf("pr-body-load-%d", num)
-	bodyRank := 0
-	if ready {
-		bodyStateKey = fmt.Sprintf("pr-body-ready-%d", num)
-		bodyRank = 1
-	} else if !pv.gh.prDetailLoading {
-		bodyStateKey = fmt.Sprintf("pr-body-empty-%d", num)
-		bodyRank = 1
-	}
-	detailHost := ui.Column(c.Key(fmt.Sprintf("pr-detail-body-host-%d", num))).Grow(1).FillWidth().MinHeight(0).Clip()
-	dProg, dDir := s.localRevealAnim(c, detailHost, "pr-detail-load-anim", bodyStateKey, bodyRank, 190*time.Millisecond, reduceMotion)
-	detailHost.Children(func() {
-		stage := ui.Column(c.Key("pr-detail-body-stage-" + bodyStateKey)).Grow(1).FillWidth().MinHeight(0)
-		alpha := float32(1)
-		tx, ty := float32(0), float32(0)
-		if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
-			alpha *= nav.BodyAlpha
-			tx += nav.BodyOffsetX
-		}
-		if dProg < 0.999 {
-			alpha *= 0.18 + 0.82*dProg
-			ty += (1 - dProg) * 10 * dDir
-		}
-		if tx != 0 || ty != 0 {
-			stage.Translate(tx, ty)
-		}
-		if alpha < 0.999 {
-			stage.Opacity(clamp01(alpha))
-		}
+func (s *desktop) prBody(t domain.Thread, pv *panelView, num int, detail *ui.Memo[*app.GitHubPRDetail]) {
+	ui.Box().Key(fmt.Sprintf("pr-detail-stage-%d", num)).Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Overflow(style.Clip)).Children(func() {
+		subTab := ghValue(pv, func(g *ghPanelState) int { return g.prSubTab })
+		stage := ui.Column().Key(fmt.Sprintf("pr-sub-host-%d", num)).Style(style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip))
+		s.applyTabContentReveal(stage, "pr-subtab-anim", func() string { return fmt.Sprint(subTab()) }, subTab, 190*time.Millisecond, 14, true, s.reduceMotion)
 		stage.Children(func() {
-			if !ready {
-				if pv.gh.prDetailLoading {
-					s.wsDetailLoadingView(c, p, fmt.Sprintf("pr-detail-loading-%d", num), s.tr("Loading pull request…"))
+			ui.DynamicOn(subTab, func(tab int) {
+				switch tab {
+				case 1:
+					s.prChecksTab(t, pv, num, detail)
+				case 2:
+					s.prFilesTab(t, num, detail)
+				default:
+					s.prOverviewTab(t, pv, num, detail)
+				}
+			})
+		})
+		scrim := ui.Box().Key("pr-merge-bottom-scrim").Style(style.Position(style.Absolute), style.Bottom(0), style.Left(0), style.Right(0), style.Height(38))
+		ui.Effect(func() {
+			_ = s.rxInit().theme.Get()
+			_ = s.pal()
+			scrim.Repaint()
+		})
+		scrim.Draw(func(pt *ui.Painter, r ui.Rect) {
+			p := s.palPeek()
+			fade := resolveAtelierChrome(p).RightIslandBg
+			if p.Dark {
+				fade = p.Canvas
+			}
+			pt.FillGradient(r, ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
+				{Color: fade.Alpha(0), At: 0}, {Color: fade.Alpha(0.72), At: 0.72}, {Color: fade.Alpha(0.92), At: 1},
+			}}, 0)
+		})
+		ui.Box().Key("pr-merge-float-wrap").Style(style.Position(style.Absolute), style.Bottom(12), style.Left(12), style.Right(12)).Children(func() {
+			s.prMergeDock(t, pv, num, detail)
+		})
+	})
+}
+
+func (s *desktop) githubDetailScroll(key string, pad style.Attr, content func()) {
+	ui.ScrollView().Key(key).Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), pad,
+		style.Background(s.palColor(func(p palette) style.Color { return p.Canvas.Alpha(0.18) }))).Children(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Gap(14)).Children(content)
+	})
+}
+
+func workspaceMarkdown[S ui.StringValue](s *desktop, t domain.Thread, key string, text S, base string, fontSize, lineHeight float32) {
+	source := func() string { return readString(text) }
+	ui.Show(func() bool {
+		doc := strings.ToLower(source())
+		return strings.Contains(doc, "![") || strings.Contains(doc, "<img") ||
+			strings.Contains(doc, "<picture") || strings.Contains(doc, "<details")
+	}, func() {
+		// The shared Markdown renderer adds the image gallery and interactive details.
+		s.chatMarkdownCore(t, key, source, func() bool { return true }, false,
+			lmarkdown.MarkdownProps{FontSize: fontSize, LineHeight: lineHeight}, false, base)
+	}, func() {
+		type markdownStyle struct {
+			preset           string
+			dark, spring     bool
+			uiFont, codeFont string
+			clarity          float32
+		}
+		normalized := ui.NewMemo(func() string {
+			return normalizeMarkdownDirectives(normalizeGitHubMarkdownHTML(source(), s.pal().Dark))
+		})
+		ui.DynamicOn(func() markdownStyle {
+			rx := s.rxInit()
+			_ = rx.wallpaperTextClarity.Get()
+			p := s.pal()
+			return markdownStyle{preset: rx.theme.Get(), dark: p.Dark, spring: p.Spring, uiFont: p.UIFont, codeFont: p.CodeFont,
+				clarity: s.activeWallpaperTextClarity()}
+		}, func(appearance markdownStyle) {
+			mmd.View(normalized, &mmd.Options{
+				Theme:     chatMarkdownThemeForClarity(ltheme.TokensOf(), appearance.spring, false, fontSize, lineHeight, appearance.uiFont, appearance.codeFont, appearance.clarity),
+				OnLink:    func(dest string) { s.openMarkdownLinkFrom(t, base, dest) },
+				StyleMenu: func(menu *ui.Menu) { styleGlassMenu(menu, s.palPeek()) },
+				LinkIcon:  fileLinkInlineIcon,
+			}).Key(key)
+		})
+	})
+}
+
+func (s *desktop) githubDescription(t domain.Thread, key string, body func() string) {
+	ui.Show(func() bool { return strings.TrimSpace(body()) != "" }, func() {
+		workspaceMarkdown(s, t, key, body, t.Worktree, 13, 1.62)
+	}, func() {
+		ui.Text(s.trSig("No description provided.")).Style(style.FontSize(12.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+	})
+}
+
+func (s *desktop) githubDiscussionHeader(icon *ui.SVG, label string, count func() int) {
+	ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+		ui.Icon(icon).Style(style.FontSize(12.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })))
+		ui.Text(func() string { return fmt.Sprintf("%s · %d", s.trSig(label)(), count()) }).Style(style.FontSize(11.5), style.FontWeight(610),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+	})
+}
+
+func (s *desktop) githubComment(t domain.Thread, key, author, association, review string, at time.Time, text string) {
+	ui.Column().Key(key).Style(style.Width(style.Fill), style.Padding(8, 2, 10, 2), style.Gap(5), style.BorderWidth(0, 0, 1, 0),
+		style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle.Alpha(0.45) }))).Children(func() {
+		ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+			ui.Text("@"+author).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })), style.SingleLine(true))
+			s.renderReviewDecisionChip(review)
+			if association != "" && association != "NONE" {
+				s.workspaceStatusChip(func() string { return strings.ToLower(association) }, func(p palette) (style.Color, style.Color) {
+					return p.Surface, p.TextSubtle
+				})
+			}
+			ui.Spacer()
+			ui.Text(s.ghTime(at)).Style(style.FontSize(10.5), style.SingleLine(true), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+		})
+		if strings.TrimSpace(text) != "" {
+			workspaceMarkdown(s, t, key+"-md", text, t.Worktree, 12.5, 1.58)
+		}
+	})
+}
+
+func githubCommentKey(comment app.GitHubComment) string {
+	return firstNonEmptyUI(comment.ID, comment.URL, comment.Author+"-"+comment.CreatedAt.String()+"-"+comment.Body)
+}
+
+func (s *desktop) prOverviewTab(t domain.Thread, pv *panelView, num int, detail *ui.Memo[*app.GitHubPRDetail]) {
+	key := fmt.Sprintf("pr-%d", num)
+	s.githubDetailScroll(fmt.Sprintf("pr-overview-scroll-%d", num), style.Padding(16, 20, 108, 20), func() {
+		ui.DynamicOn(detail.Get, func(d *app.GitHubPRDetail) {
+			if d == nil {
+				return
+			}
+			unresolved := countUnresolvedReviewThreads(d)
+			if d.CheckFailCount == 0 && unresolved == 0 && d.Mergeable != "CONFLICTING" {
+				return
+			}
+			ui.Row().Style(style.Width(style.Fill), style.Gap(7), style.Wrap(true), style.Align(style.Center)).Children(func() {
+				if d.CheckFailCount > 0 {
+					s.ghPillAction("pr-quick-fix-ci", func() string { return fmt.Sprintf("%s (%d)", s.trSig("Fix failed checks")(), d.CheckFailCount) },
+						kubai.Wrench(), true, false, func() { s.triggerPRCheckFix(t, pv, *d, "") })
+				}
+				if unresolved > 0 {
+					s.ghPillAction("pr-quick-fix-review", func() string { return fmt.Sprintf("%s (%d)", s.trSig("Fix review feedback")(), unresolved) },
+						kubai.WandSparkles(), false, false, func() {
+							s.dispatchPromptToSession(t.ID, buildPRReviewFixPrompt(*d), fmt.Sprintf("已将 PR #%d 的 %d 条评审意见派发给 Agent 修复", num, unresolved))
+						})
+				}
+				if d.Mergeable == "CONFLICTING" {
+					s.ghPillAction("pr-quick-fix-conflict", s.trSig("Resolve conflicts"), kubai.GitCompare(), false, true, func() {
+						s.dispatchPromptToSession(t.ID, buildPRConflictFixPrompt(*d), fmt.Sprintf("已派发 Agent 解决 PR #%d 合并冲突", num))
+					})
+				}
+			})
+		})
+		s.githubDescription(t, fmt.Sprintf("pr-body-md-%d", num), func() string {
+			if d := detail.Get(); d != nil {
+				return d.Body
+			}
+			return ""
+		})
+		s.workspaceHairline()
+		threads := func() []app.GitHubReviewThread {
+			if d := detail.Get(); d != nil {
+				return d.ReviewThreads
+			}
+			return nil
+		}
+		ui.Show(func() bool { return len(threads()) > 0 }, func() {
+			s.githubDiscussionHeader(kubai.Code(), "Inline review threads", func() int { return len(threads()) })
+			ui.For(threads, func(th app.GitHubReviewThread) string { return th.ID }, func(th app.GitHubReviewThread) { s.prReviewThread(t, pv, num, th) })
+		})
+		reviews := func() []app.GitHubReview {
+			if d := detail.Get(); d != nil {
+				return d.Reviews
+			}
+			return nil
+		}
+		ui.Show(func() bool { return len(reviews()) > 0 }, func() {
+			s.githubDiscussionHeader(kubai.ShieldCheck(), "Reviews", func() int { return len(reviews()) })
+			ui.For(reviews, func(rv app.GitHubReview) string {
+				return firstNonEmptyUI(rv.ID, rv.URL, rv.Author+"-"+rv.SubmittedAt.String()+"-"+rv.Body)
+			}, func(rv app.GitHubReview) {
+				s.githubComment(t, key+"-review-"+firstNonEmptyUI(rv.ID, rv.URL, rv.SubmittedAt.String()), rv.Author, "", rv.State, rv.SubmittedAt, rv.Body)
+			})
+		})
+		comments := func() []app.GitHubComment {
+			if d := detail.Get(); d != nil {
+				return d.Comments
+			}
+			return nil
+		}
+		s.githubDiscussionHeader(kubai.MessageSquare(), "Discussion", func() int { return len(comments()) })
+		ui.Show(func() bool { return len(comments())+len(reviews())+len(threads()) == 0 }, s.githubNoComments)
+		ui.For(comments, githubCommentKey, func(comment app.GitHubComment) {
+			s.githubComment(t, key+"-comment-"+githubCommentKey(comment), comment.Author, comment.AuthorAssociation, "", comment.CreatedAt, comment.Body)
+		})
+		s.githubComposer("pr", t, pv, num, &pv.gh.prCommentDraft, &pv.gh.prCommentPreview,
+			ghValue(pv, func(g *ghPanelState) bool { return g.prCommentSending }), func() { s.submitPRCommentOrReview(t.ID, pv, num) })
+	})
+}
+
+func (s *desktop) githubNoComments() {
+	ui.Text(s.trSig("No comments yet")).Style(style.FontSize(12), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+}
+
+func (s *desktop) prReviewThread(t domain.Thread, pv *panelView, num int, th app.GitHubReviewThread) {
+	ui.Column().Key(fmt.Sprintf("pr-rthread-%d-%s", num, th.ID)).Style(style.Width(style.Fill), style.Padding(11, 13), style.Radius(11), style.Gap(8),
+		style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+			return style.Of(style.Background(p.SurfaceRaised.Alpha(0.48)), style.BorderColor(liquidGlassBorder(p).Alpha(0.65)))
+		})).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+			fileIconView(th.Path, 13)
+			loc, line := th.Path, th.Line
+			if line == 0 {
+				line = th.OriginalLine
+			}
+			if line > 0 {
+				loc = fmt.Sprintf("%s:%d", th.Path, line)
+			}
+			ui.Text(loc).Style(style.FontSize(11.5), style.FontWeight(580), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0), s.workspaceCodeStyle())
+			if th.IsOutdated {
+				s.workspaceStatusChip(s.trSig("Outdated"), func(p palette) (style.Color, style.Color) { return p.Surface, p.TextSubtle })
+			}
+			label, tip := "Unresolved", "Resolve"
+			if th.IsResolved {
+				label, tip = "Resolved", "Unresolve"
+			}
+			btn := ui.ButtonBase().Key("pr-th-res-"+th.ID).Label(s.trSig(label)).Style(style.Height(20), style.Align(style.Center),
+				style.Justify(style.Center), style.Cursor(style.CursorPointer))
+			btn.Children(func() {
+				s.workspaceStatusChip(s.trSig(label), func(p palette) (style.Color, style.Color) {
+					if th.IsResolved {
+						return p.SuccessSurface, p.Success
+					}
+					return p.WarningSurface, p.Warning
+				})
+			}).OnClick(func() { s.togglePRReviewThreadResolve(t.ID, pv, num, th.ID, !th.IsResolved) })
+			overlay.Tooltip(btn, s.trSig(tip), overlay.TooltipProps{})
+		})
+		if text := strings.TrimSpace(th.DiffHunk); text != "" {
+			ui.Box().Style(style.Width(style.Fill), style.Padding(7, 9), style.Radius(8), style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+				return style.Of(style.Background(p.CodeBg.Alpha(0.65)), style.BorderColor(p.BorderSubtle.Alpha(0.55)))
+			})).Children(func() {
+				ui.Text(text).Style(style.FontSize(10.5), style.LineHeight(1.45), s.workspaceCodeStyle()).Selectable()
+			})
+		}
+		for i, comment := range th.Comments {
+			s.githubComment(t, fmt.Sprintf("pr-th-%s-%d", th.ID, i), comment.Author, "", "", comment.CreatedAt, comment.Body)
+		}
+		replying := ghValue(pv, func(g *ghPanelState) bool { return g.prReplyThreadID == th.ID })
+		ui.Show(replying, func() {
+			s.prThreadReply(t, pv, num, th.ID)
+		}, func() {
+			s.ghPillAction("pr-reply-open-"+th.ID, s.trSig("Reply to thread"), kubai.MessageSquare(), false, false, func() {
+				pv.gh.prReplyThreadID, pv.gh.prReplyDraft = th.ID, ""
+				pv.bumpGH()
+			})
+		})
+	})
+}
+
+func (s *desktop) prThreadReply(t domain.Thread, pv *panelView, num int, thread string) {
+	draft, onChange := panelDraft(pv.rxInit().ghRev, &pv.gh.prReplyDraft, pv.bumpGH)
+	loading := ghValue(pv, func(g *ghPanelState) bool { return g.prReplySending })
+	enabled := func() bool { return strings.TrimSpace(draft.Get()) != "" }
+	submit := func() { s.submitPRThreadReply(t.ID, pv, num, thread) }
+	card := ui.Column().Key("pr-reply-card-"+thread).Style(style.Width(style.Fill), style.Radius(radiusCard), style.Overflow(style.Clip),
+		style.Margin(4, 0, 0, 0), style.Padding(9, 11, 8, 11), style.Gap(6))
+	s.githubGlassCard(card, card.FocusWithin, 0.46)
+	card.Children(func() {
+		glassFieldTextArea(s.pal, draft, field.TextAreaProps{Placeholder: s.tr("Write a reply in Markdown…"), MinRows: 2, MaxRows: 5}).
+			OnChange(onChange).OnTextKey(githubSubmitShortcut(enabled, loading, submit)).Label(s.trSig("Reply"))
+		ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+			ui.Text(shortcut("↵")).Style(style.FontSize(10), s.workspaceCodeStyle())
+			ui.Spacer()
+			lobeBtn(s.pal, "pr-reply-cancel-"+thread, s.trSig("Cancel"), btnOpts{Variant: action.Text, Size: ltheme.Small}).OnClick(func() {
+				pv.gh.prReplyThreadID, pv.gh.prReplyDraft = "", ""
+				pv.bumpGH()
+			})
+			s.ghComposerSubmitBtn("pr-reply-send-"+thread, s.trSig("Reply"), enabled, loading, submit)
+		})
+	})
+}
+
+func githubSubmitShortcut(enabled, loading func() bool, submit func()) func(ui.TextKey) bool {
+	return func(key ui.TextKey) bool {
+		if key.Key != ui.KeyEnter || key.Mods != ui.Cmd || !ui.Untrack(enabled) || ui.Untrack(loading) {
+			return false
+		}
+		submit()
+		return true
+	}
+}
+
+func (s *desktop) githubComposer(key string, t domain.Thread, pv *panelView, num int, modelDraft *string, modelPreview *bool,
+	loading func() bool, submit func(),
+) {
+	draft, onChange := panelDraft(pv.rxInit().ghRev, modelDraft, pv.bumpGH)
+	preview := ghValue(pv, func(_ *ghPanelState) bool { return *modelPreview })
+	isPR := key == "pr"
+	enabled := func() bool {
+		_ = pv.rxInit().ghRev.Get()
+		return strings.TrimSpace(draft.Get()) != "" || isPR && pv.gh.prReviewMode == "APPROVE"
+	}
+	card := ui.Column().Key(key+"-composer").Style(style.Width(style.Fill), style.Radius(radiusShell), style.Overflow(style.Clip))
+	s.githubGlassCard(card, card.FocusWithin, 0.46)
+	card.Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Padding(8, 12, 7, 12), style.Gap(4), style.Align(style.Center), style.BorderWidth(0, 0, 1, 0),
+			style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle.Alpha(0.45) }))).Children(func() {
+			if isPR {
+				for _, mode := range []githubFilter{{"COMMENT", "Comment"}, {"APPROVE", "Approve"}, {"REQUEST_CHANGES", "Request changes"}} {
+					selected := ghValue(pv, func(g *ghPanelState) bool { return g.prReviewMode == mode.id })
+					btn := ui.ButtonBase().Key("pr-revmode-"+mode.id).Label(s.trSig(mode.label)).AccessSelected(selected).Style(style.Height(24),
+						style.Padding(0, 9), style.Radius(radiusPill), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+						s.palStyle(func(p palette) style.Attr {
+							bg, fg := style.Transparent, p.TextMuted
+							if selected() {
+								bg, fg = p.AccentSurface, p.Accent
+							}
+							return style.Of(style.Background(bg), style.TextColor(fg), style.Hover(style.Background(p.SurfaceHover)), p.TransitionAttr)
+						}))
+					btn.Children(func() {
+						ui.Text(s.trSig(mode.label)).Style(style.FontSize(11.5), style.FontWeight(490), style.SingleLine(true))
+					}).OnClick(func() {
+						pv.gh.prReviewMode = mode.id
+						pv.bumpGH()
+					})
+				}
+			} else {
+				ui.Text(s.trSig("Comment")).Style(style.FontSize(11.5), style.FontWeight(580), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+			}
+			ui.Spacer()
+			s.ghLiquidPillBtn(key+"-compose-prev", func() string {
+				if preview() {
+					return s.trSig("Edit")()
+				}
+				return s.trSig("Preview")()
+			}, func() *ui.SVG {
+				if preview() {
+					return kubai.Code()
+				}
+				return kubai.Eye()
+			}, preview, false, false).OnClick(func() {
+				*modelPreview = !*modelPreview
+				pv.bumpGH()
+			})
+		})
+		editor := ui.Column().Key(key+"-comp-body-host").Style(style.Width(style.Fill), style.Padding(10, 14, 6, 14), style.Overflow(style.Clip))
+		rank := func() int {
+			if preview() {
+				return 1
+			}
+			return 0
+		}
+		s.applyTabContentReveal(editor, key+"-comp-mode-anim", func() string { return fmt.Sprint(rank()) }, rank, 170*time.Millisecond, 10, true, s.reduceMotion)
+		editor.Children(func() {
+			ui.Show(preview, func() {
+				ui.Box().Style(style.Width(style.Fill), style.MinHeight(58), style.Padding(2, 0)).Children(func() {
+					ui.Show(func() bool { return strings.TrimSpace(draft.Get()) != "" }, func() {
+						workspaceMarkdown(s, t, fmt.Sprintf("%s-draft-prev-%d", key, num), draft, t.Worktree, 12.5, 1.56)
+					}, func() {
+						ui.Text(s.trSig("Empty Markdown document")).Style(style.FontSize(12), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+					})
+				})
+			}, func() {
+				glassFieldTextArea(s.pal, draft, field.TextAreaProps{Placeholder: s.tr("Write a comment or review in Markdown…"), MinRows: 2, MaxRows: 6}).
+					OnChange(onChange).OnTextKey(githubSubmitShortcut(enabled, loading, submit)).Label(s.trSig("Comment"))
+			})
+		})
+		ui.Row().Style(style.Width(style.Fill), style.Padding(4, 12, 10, 14), style.Gap(8), style.Align(style.Center)).Children(func() {
+			label := s.trSig("Comment")
+			if isPR {
+				label = s.trSig("Submit")
+			}
+			ui.Text(func() string { return shortcut("↵") + " " + label() }).Style(style.FontSize(10.5), s.workspaceCodeStyle())
+			ui.Spacer()
+			s.ghComposerSubmitBtn(key+"-comment-submit", label, enabled, loading, submit)
+		})
+	})
+}
+
+func (s *desktop) prChecksTab(t domain.Thread, pv *panelView, num int, detail *ui.Memo[*app.GitHubPRDetail]) {
+	fixing := ghValue(pv, func(g *ghPanelState) bool { return g.prFixingCI })
+	checks := func() []app.GitHubCheck {
+		if d := detail.Get(); d != nil {
+			return d.Checks
+		}
+		return nil
+	}
+	s.githubDetailScroll(fmt.Sprintf("pr-checks-scroll-%d", num), style.Padding(14, 16, 108, 16), func() {
+		card := ui.Column().Key("pr-ci-summary").Style(style.Width(style.Fill), style.Padding(12, 14), style.Radius(13), style.Gap(9))
+		s.githubGlassCard(card, func() bool { return true }, 0.48)
+		card.Children(func() {
+			ui.DynamicOn(detail.Get, func(d *app.GitHubPRDetail) {
+				if d == nil {
 					return
 				}
-				s.wsEmptyState(c, p, "pr-detail-empty", kubai.GitPullRequest(),
-					s.tr("Unable to load pull request"), s.tr("Retry to fetch details from GitHub."), s.tr("Refresh"), func() {
-						s.loadGitHubPRDetail(t.ID, num, false)
+				icon, label := kubai.CircleCheck(), "All checks passed"
+				color := func(p palette) style.Color { return p.Success }
+				switch d.CheckSummary {
+				case "fail":
+					icon, label, color = kubai.CircleAlert(), "Checks failing", func(p palette) style.Color { return p.Danger }
+				case "pending":
+					icon, label, color = kubai.Clock(), "Checks in progress", func(p palette) style.Color { return p.Warning }
+				case "none", "":
+					icon, label, color = kubai.CircleHelp(), "No CI checks reported", func(p palette) style.Color { return p.TextSubtle }
+				}
+				ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
+					ui.Icon(icon).Style(style.FontSize(16), style.TextColor(s.palColor(color)), style.NoShrink(true))
+					ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+						ui.Text(s.trSig(label)).Style(style.FontSize(13), style.FontWeight(630), style.SingleLine(true),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
+						ui.Text(ghValue(pv, func(g *ghPanelState) string {
+							text := fmt.Sprintf("✓ %d  ·  × %d  ·  ● %d", d.CheckPassCount, d.CheckFailCount, d.CheckPendingCount)
+							if !g.prWatchLastAt.IsZero() {
+								text += "  ·  " + g.prWatchLastAt.Local().Format("15:04:05")
+							}
+							return text
+						})).Style(style.FontFeatures("tnum"), style.FontSize(10.5), style.SingleLine(true), s.workspaceCodeStyle())
 					})
-				return
-			}
-
-			// Full-height body container where scrollable PR content flows RIGHT UNDERNEATH
-			// the floating Liquid Glass Merge Dock so live optical lens refraction is unmistakable.
-			ui.Box(c.Key(fmt.Sprintf("pr-detail-stage-%d", num))).Grow(1).FillWidth().MinHeight(0).Clip().Children(func() {
-				subHost := ui.Column(c.Key(fmt.Sprintf("pr-sub-host-%d", num))).Fill().MinWidth(0).MinHeight(0).Clip()
-				subHost.Children(func() {
-					subStage := ui.Column(c.Key(fmt.Sprintf("pr-sub-stage-%d-%d", num, pv.gh.prSubTab))).Fill().MinWidth(0).MinHeight(0)
-					s.applyTabContentReveal(c, subHost, subStage, "pr-subtab-anim", fmt.Sprintf("pr:%d:sub:%d", num, pv.gh.prSubTab), pv.gh.prSubTab, 190*time.Millisecond, 14, true, reduceMotion)
-					subStage.Children(func() {
-						switch pv.gh.prSubTab {
-						case 1:
-							s.prChecksTab(c, p, t, pv, detail)
-						case 2:
-							s.prFilesTab(c, p, t, pv, detail)
-						default:
-							s.prOverviewTab(c, p, t, pv, detail)
-						}
-					})
-				})
-
-				// Soft bottom vignette fade so scrolling text dissolves cleanly into the glass edge
-				// beneath the floating Liquid Glass Merge Dock (never sliced harshly at the 12px gap).
-				ui.Box(c.Key("pr-merge-bottom-scrim")).Absolute().Bottom(0).Left(0).Right(0).Height(38).
-					Draw(func(pt *ui.Painter, r ui.Rect) {
-						fadeCol := chrome.RightIslandBg
-						if p.Dark {
-							fadeCol = p.Canvas
-						}
-						pt.FillGradient(r, ui.LinearGradient{
-							Angle: 180,
-							Stops: []ui.GradientStop{
-								{Color: fadeCol.Alpha(0), At: 0},
-								{Color: fadeCol.Alpha(0.72), At: 0.72},
-								{Color: fadeCol.Alpha(0.92), At: 1},
-							},
-						}, 0)
-					})
-
-				// Floating Liquid Glass Merge Dock overlaid at bottom (live optical refraction over scrolled PR content)
-				ui.Box(c.Key("pr-merge-float-wrap")).Absolute().Bottom(12).Left(12).Right(12).Children(func() {
-					s.prMergeDock(c, p, t, pv, detail)
 				})
 			})
+			ui.Row().Style(style.Width(style.Fill), style.Gap(7), style.Wrap(true), style.Align(style.Center)).Children(func() {
+				s.prWatchButton("pr-chk-watch", t, pv, num)
+				autoFix := ghValue(pv, func(g *ghPanelState) bool { return g.prWatchAutoFix })
+				s.ghLiquidPillBtn("pr-chk-autofix", s.trSig("Auto-fix on CI failure"), func() *ui.SVG {
+					if autoFix() {
+						return kubai.Check()
+					}
+					return kubai.CircleSlash()
+				}, autoFix, false, false).OnClick(func() {
+					pv.gh.prWatchAutoFix = !pv.gh.prWatchAutoFix
+					pv.bumpGH()
+				})
+				ui.Show(func() bool { return detail.Get() != nil && detail.Get().CheckFailCount > 0 }, func() {
+					lobeBtn(s.pal, "pr-chk-fix-all", s.trSig("Fix failed checks"), btnOpts{Variant: action.Primary, Size: ltheme.Small, Icon: kubai.Wrench(), LoadingFn: fixing}).
+						OnClick(func() {
+							if d := detail.Peek(); d != nil {
+								s.triggerPRCheckFix(t, pv, *d, "")
+							}
+						})
+				})
+			})
+		})
+		ui.Show(func() bool { return len(checks()) == 0 }, func() {
+			s.wsEmptyState(s.palPeek(), "pr-checks-empty", kubai.ListChecks(), s.tr("No CI checks reported"), "", "", nil)
+		})
+		ui.For(checks, func(ch app.GitHubCheck) [3]string { return [3]string{ch.Name, ch.Workflow, ch.DetailsURL} }, func(ch app.GitHubCheck) {
+			s.prCheckRow(t, pv, detail, ch, fixing)
 		})
 	})
 }
 
-func (s *desktop) prOverviewTab(c *ui.Context, p palette, t domain.Thread, pv *panelView, detail *app.GitHubPRDetail) {
-	unresolved := countUnresolvedReviewThreads(detail)
-	bypass := s.ghGlassBypass()
-
-	ui.Scroll(c.Key(fmt.Sprintf("pr-overview-scroll-%d", detail.Number))).Grow(1).FillWidth().MinHeight(0).
-		Background(p.Canvas.Alpha(0.18)).Padding(16, 20, 108, 20).Children(func() {
-		ui.Column(c).FillWidth().Gap(14).Children(func() {
-			// Liquid Glass quick-repair bar when CI fails, review comments remain, or merge conflicts exist
-			if detail.CheckFailCount > 0 || unresolved > 0 || detail.Mergeable == "CONFLICTING" {
-				ui.Row(c).FillWidth().Gap(7).Wrap().AlignItems(ui.Center).Children(func() {
-					if detail.CheckFailCount > 0 {
-						s.ghLiquidPillBtn(c, p, "pr-quick-fix-ci", fmt.Sprintf("%s (%d)", s.tr("Fix failed checks"), detail.CheckFailCount), kubai.Wrench(), false, true, false).
-							OnClick(func() { s.triggerPRCheckFix(t, pv, *detail, "") })
-					}
-					if unresolved > 0 {
-						s.ghLiquidPillBtn(c, p, "pr-quick-fix-review", fmt.Sprintf("%s (%d)", s.tr("Fix review feedback"), unresolved), kubai.WandSparkles(), false, false, false).
-							OnClick(func() {
-								prompt := buildPRReviewFixPrompt(*detail)
-								s.dispatchPromptToSession(t.ID, prompt, fmt.Sprintf("已将 PR #%d 的 %d 条评审意见派发给 Agent 修复", detail.Number, unresolved))
-							})
-					}
-					if detail.Mergeable == "CONFLICTING" {
-						s.ghLiquidPillBtn(c, p, "pr-quick-fix-conflict", s.tr("Resolve conflicts"), kubai.GitCompare(), false, false, true).
-							OnClick(func() {
-								prompt := buildPRConflictFixPrompt(*detail)
-								s.dispatchPromptToSession(t.ID, prompt, fmt.Sprintf("已派发 Agent 解决 PR #%d 合并冲突", detail.Number))
-							})
-					}
-				})
-			}
-
-			// PR Body rendered DIRECTLY on the clean frosted canvas (no card-in-card borders!)
-			if strings.TrimSpace(detail.Body) == "" {
-				ui.Text(c, s.tr("No description provided.")).FontSize(12.5).TextColor(p.TextSubtle)
-			} else {
-				s.chatMarkdown(c, t, fmt.Sprintf("pr-body-md-%d", detail.Number), detail.Body, lmarkdown.MarkdownProps{
-					Variant:    lmarkdown.Default,
-					FontSize:   13,
-					LineHeight: 1.62,
-				})
-			}
-
-			// Hairline section divider before discussions
-			ui.Box(c).FillWidth().Height(1).Margin(2, 0).Background(p.BorderSubtle.Alpha(0.55))
-
-			// Inline Review Threads (translucent glass sheets with crisp left accent rail)
-			if len(detail.ReviewThreads) > 0 {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Icon(c, kubai.Code()).FontSize(12.5).TextColor(p.Accent)
-					ui.Text(c, fmt.Sprintf("%s · %d", s.tr("Inline review threads"), len(detail.ReviewThreads))).
-						FontSize(11.5).FontWeight(610).TextColor(p.TextMuted)
-				})
-				for ti, thItem := range detail.ReviewThreads {
-					th := thItem
-					thIdx := ti
-					ui.Column(c.Key(fmt.Sprintf("pr-rthread-%d-%s", detail.Number, th.ID))).
-						FillWidth().Padding(11, 13).Radius(11).Gap(8).
-						Background(p.SurfaceRaised.Alpha(0.48)).Border(1, liquidGlassBorder(p).Alpha(0.65)).Children(func() {
-						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-							fileIconView(c, th.Path, 13)
-							loc := th.Path
-							ln := th.Line
-							if ln == 0 {
-								ln = th.OriginalLine
-							}
-							if ln > 0 {
-								loc = fmt.Sprintf("%s:%d", th.Path, ln)
-							}
-							ui.Text(c, loc).Font(p.CodeFont).FontSize(11.5).FontWeight(580).TextColor(p.Text).
-								SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-							if th.IsOutdated {
-								ui.Text(c, s.tr("Outdated")).FontSize(10).TextColor(p.TextSubtle).
-									Padding(1, 6).Radius(999).Background(p.Surface.Alpha(0.6)).SingleLine().Shrink(0)
-							}
-							resLbl := s.tr("Unresolved")
-							resBg, resFg := p.WarningSurface.Alpha(0.85), p.Warning
-							if th.IsResolved {
-								resLbl = s.tr("Resolved")
-								resBg, resFg = p.SuccessSurface.Alpha(0.85), p.Success
-							}
-							resBtn := ui.ButtonBase(c.Key(fmt.Sprintf("pr-th-res-%d", thIdx))).Label(resLbl).
-								Height(20).Padding(0, 7).Radius(999).Center().Shrink(0).
-								Background(resBg).Border(1, resFg.Alpha(0.25)).Cursor(ui.CursorPointer)
-							resBtn.Children(func() {
-								ui.Text(c, resLbl).FontSize(10).FontWeight(600).TextColor(resFg).SingleLine()
-							}).OnClick(func() {
-								s.togglePRReviewThreadResolve(t.ID, pv, detail.Number, th.ID, !th.IsResolved)
-							})
-							tip := s.tr("Resolve")
-							if th.IsResolved {
-								tip = s.tr("Unresolve")
-							}
-							overlay.Tooltip(c, resBtn, tip, overlay.TooltipProps{})
-						})
-
-						if strings.TrimSpace(th.DiffHunk) != "" {
-							ui.Box(c).FillWidth().Padding(7, 9).Radius(8).
-								Background(p.CodeBg.Alpha(0.65)).Border(1, p.BorderSubtle.Alpha(0.55)).Children(func() {
-								ui.Text(c, th.DiffHunk).Font(p.CodeFont).FontSize(10.5).LineHeight(1.45).TextColor(p.TextMuted).Selectable()
-							})
-						}
-
-						for ci, cm := range th.Comments {
-							ui.Column(c.Key(fmt.Sprintf("pr-th-c-%d-%d", thIdx, ci))).FillWidth().Gap(3).
-								Padding(5, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle.Alpha(0.45)).Children(func() {
-								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-									ui.Text(c, "@"+cm.Author).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine()
-									ui.Spacer(c)
-									ui.Text(c, ghRelativeTime(cm.CreatedAt, s.isZH())).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-								})
-								s.chatMarkdown(c, t, fmt.Sprintf("pr-th-md-%d-%s-%d", detail.Number, th.ID, ci), cm.Body, lmarkdown.MarkdownProps{
-									Variant:    lmarkdown.Default,
-									FontSize:   12.5,
-									LineHeight: 1.56,
-								})
-							})
-						}
-
-						if pv.gh.prReplyThreadID == th.ID {
-							reduceMotion := s.reduceMotion(c)
-							replyCard := ui.Column(c.Key("pr-reply-card-" + th.ID)).FillWidth().Radius(radiusCard).Clip().Margin(4, 0, 0, 0).Transition(p.Transition)
-							replyFocused := replyCard.FocusWithin()
-							replyTint := floatingDockGlassTint(p, replyFocused)
-							replyCard.Material(liquidDockMaterial(p, replyTint, frostedOpaqueFallback(replyTint), 0.46, bypass))
-							paintComposerChrome(replyCard, p, replyFocused, false, radiusCard, true)
-							replyCard.Children(func() {
-								ui.Column(c).FillWidth().Padding(9, 11, 8, 11).Gap(6).Children(func() {
-									glassTextArea(c.Key("pr-reply-ta-"+th.ID), p, &pv.gh.prReplyDraft).
-										Placeholder(s.tr("Write a reply in Markdown…")).PlaceholderColor(p.TextSubtle).
-										Label(s.tr("Reply")).FillWidth().Lines(2, 5).Padding(1, 0).
-										FontSize(12.5).LineHeight(1.5).TextColor(p.Text).FocusRing(false).
-										OnTextKey(func(key ui.TextKey) bool {
-											if key.Key == ui.KeyEnter && key.Mods == ui.Cmd && strings.TrimSpace(pv.gh.prReplyDraft) != "" && !pv.gh.prReplySending {
-												s.submitPRThreadReply(t.ID, pv, detail.Number, th.ID)
-												return true
-											}
-											return false
-										})
-									ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-										ui.Text(c, shortcut("↵")).Font(p.CodeFont).FontSize(10).TextColor(p.TextSubtle.Alpha(0.75))
-										ui.Spacer(c)
-										cancelBtn := ui.ButtonBase(c.Key("pr-reply-cancel-"+th.ID)).Label(s.tr("Cancel")).
-											Height(24).Padding(0, 8).Radius(7).Center().Cursor(ui.CursorPointer)
-										applyGlassButtonMotion(cancelBtn, p, reduceMotion, false)
-										if cancelBtn.Hovered() {
-											cancelBtn.Background(p.SurfaceHover.Alpha(0.6))
-										}
-										cancelBtn.Children(func() {
-											ui.Text(c, s.tr("Cancel")).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-										}).OnClick(func() {
-											pv.gh.prReplyThreadID = ""
-											pv.gh.prReplyDraft = ""
-										})
-										s.ghComposerSubmitBtn(c, p, "pr-reply-send-"+th.ID, s.tr("Reply"), strings.TrimSpace(pv.gh.prReplyDraft) != "" && !pv.gh.prReplySending, pv.gh.prReplySending, func() {
-											s.submitPRThreadReply(t.ID, pv, detail.Number, th.ID)
-										})
-									})
-								})
-							})
-						} else {
-							s.ghLiquidPillBtn(c, p, "pr-reply-open-"+th.ID, s.tr("Reply to thread"), kubai.MessageSquare(), false, false, false).
-								AlignSelf(ui.Start).OnClick(func() {
-								pv.gh.prReplyThreadID = th.ID
-								pv.gh.prReplyDraft = ""
-							})
-						}
-					})
-				}
-			}
-
-			// Reviews & General Discussion Stream (clean hairline-separated editorial blocks)
-			if len(detail.Reviews) > 0 {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Icon(c, kubai.ShieldCheck()).FontSize(12.5).TextColor(p.Accent)
-					ui.Text(c, fmt.Sprintf("%s · %d", s.tr("Reviews"), len(detail.Reviews))).
-						FontSize(11.5).FontWeight(610).TextColor(p.TextMuted)
-				})
-				for ri, rvItem := range detail.Reviews {
-					rv := rvItem
-					ui.Column(c.Key(fmt.Sprintf("pr-rev-%d-%d", detail.Number, ri))).
-						FillWidth().Padding(8, 2, 10, 2).Gap(5).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle.Alpha(0.45)).Children(func() {
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, "@"+rv.Author).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine()
-							s.renderReviewDecisionChip(c, p, rv.State)
-							ui.Spacer(c)
-							ui.Text(c, ghRelativeTime(rv.SubmittedAt, s.isZH())).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-						})
-						if strings.TrimSpace(rv.Body) != "" {
-							s.chatMarkdown(c, t, fmt.Sprintf("pr-rev-md-%d-%d", detail.Number, ri), rv.Body, lmarkdown.MarkdownProps{
-								Variant:    lmarkdown.Default,
-								FontSize:   12.5,
-								LineHeight: 1.58,
-							})
-						}
-					})
-				}
-			}
-
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Icon(c, kubai.MessageSquare()).FontSize(12.5).TextColor(p.Accent)
-				ui.Text(c, fmt.Sprintf("%s · %d", s.tr("Discussion"), len(detail.Comments))).
-					FontSize(11.5).FontWeight(610).TextColor(p.TextMuted)
-			})
-			if len(detail.Comments) == 0 && len(detail.Reviews) == 0 && len(detail.ReviewThreads) == 0 {
-				ui.Text(c, s.tr("No comments yet")).FontSize(12).TextColor(p.TextSubtle)
-			}
-			for ci, cmItem := range detail.Comments {
-				cm := cmItem
-				ui.Column(c.Key(fmt.Sprintf("pr-comment-%d-%d", detail.Number, ci))).
-					FillWidth().Padding(8, 2, 10, 2).Gap(5).
-					BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle.Alpha(0.45)).Children(func() {
-					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "@"+cm.Author).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine()
-						if cm.AuthorAssociation != "" && cm.AuthorAssociation != "NONE" {
-							ui.Text(c, strings.ToLower(cm.AuthorAssociation)).FontSize(10).TextColor(p.TextSubtle).
-								Padding(1, 5).Radius(999).Background(p.Surface.Alpha(0.55)).SingleLine()
-						}
-						ui.Spacer(c)
-						ui.Text(c, ghRelativeTime(cm.CreatedAt, s.isZH())).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-					})
-					s.chatMarkdown(c, t, fmt.Sprintf("pr-cm-md-%d-%d", detail.Number, ci), cm.Body, lmarkdown.MarkdownProps{
-						Variant:    lmarkdown.Default,
-						FontSize:   12.5,
-						LineHeight: 1.58,
-					})
-				})
-			}
-
-			// Borderless Liquid Glass Comment / Review Composer (native Kephal composer aesthetics, zero double border)
-			reduceMotion := s.reduceMotion(c)
-			compCard := ui.Column(c.Key("pr-composer")).FillWidth().Radius(radiusShell).Clip().Transition(p.Transition)
-			compFocused := compCard.FocusWithin()
-			compTint := floatingDockGlassTint(p, compFocused)
-			compCard.Material(liquidDockMaterial(p, compTint, frostedOpaqueFallback(compTint), 0.46, bypass))
-			paintComposerChrome(compCard, p, compFocused, false, radiusShell, true)
-			compCard.Children(func() {
-				ui.Column(c).FillWidth().Children(func() {
-					// Subtle top mode bar: 评论 | 批准 | 要求修改  ···  预览/编辑
-					ui.Row(c).FillWidth().Padding(8, 12, 7, 12).Gap(4).AlignItems(ui.Center).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle.Alpha(0.45)).Children(func() {
-						modes := []struct{ id, label string }{
-							{"COMMENT", s.tr("Comment")},
-							{"APPROVE", s.tr("Approve")},
-							{"REQUEST_CHANGES", s.tr("Request changes")},
-						}
-						for _, md := range modes {
-							m := md
-							act := pv.gh.prReviewMode == m.id
-							mb := ui.ButtonBase(c.Key("pr-revmode-"+m.id)).Label(m.label).
-								Height(24).Padding(0, 9).Radius(radiusPill).Center().Cursor(ui.CursorPointer)
-							applyGlassButtonMotion(mb, p, reduceMotion, false)
-							fg := p.TextMuted
-							if act {
-								mb.Material(liquidPillMaterial(p, p.Accent.Alpha(0.14), p.AccentSurface, true, bypass)).
-									Border(1, p.Accent.Alpha(0.32))
-								fg = p.Accent
-							} else if mb.Hovered() {
-								mb.Background(p.SurfaceHover.Alpha(0.55))
-								fg = p.Text
-							}
-							mb.Children(func() {
-								ui.Text(c, m.label).FontSize(11.5).FontWeight(490).TextColor(fg).SingleLine()
-							}).OnClick(func() { pv.gh.prReviewMode = m.id })
-						}
-						ui.Spacer(c)
-						ic := kubai.Eye()
-						lbl := s.tr("Preview")
-						if pv.gh.prCommentPreview {
-							ic = kubai.Code()
-							lbl = s.tr("Edit")
-						}
-						prevToggle := ui.ButtonBase(c.Key("pr-compose-prev")).Label(lbl).
-							Height(24).Padding(0, 8).Gap(4).Radius(radiusControl).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-						applyGlassButtonMotion(prevToggle, p, reduceMotion, false)
-						pCol := p.TextMuted
-						if pv.gh.prCommentPreview {
-							prevToggle.Material(liquidPillMaterial(p, p.Accent.Alpha(0.12), p.AccentSurface, true, bypass)).
-								Border(1, p.Accent.Alpha(0.28))
-							pCol = p.Accent
-						} else if prevToggle.Hovered() {
-							prevToggle.Background(p.SurfaceHover.Alpha(0.55))
-							pCol = p.Text
-						}
-						prevToggle.Children(func() {
-							ui.Icon(c, ic).FontSize(11.5).TextColor(pCol)
-							ui.Text(c, lbl).FontSize(11.5).FontWeight(530).TextColor(pCol).SingleLine()
-						}).OnClick(func() { pv.gh.prCommentPreview = !pv.gh.prCommentPreview })
-					})
-
-					// Borderless editing / live preview body with smooth switch transition
-					compModeRank := 0
-					compModeKey := "edit"
-					if pv.gh.prCommentPreview {
-						compModeRank = 1
-						compModeKey = "prev"
-					}
-					bodyHost := ui.Column(c.Key("pr-comp-body-host")).FillWidth().Padding(10, 14, 6, 14).Clip()
-					bProg, bDir := s.localRevealAnim(c, bodyHost, "pr-comp-mode-anim", fmt.Sprintf("pr:%d:%s", detail.Number, compModeKey), compModeRank, 170*time.Millisecond, reduceMotion)
-					bodyHost.Children(func() {
-						inner := ui.Column(c.Key("pr-comp-inner-" + compModeKey)).FillWidth()
-						if bProg < 0.999 {
-							inner.Translate((1-bProg)*10*bDir, 0).Opacity(0.25 + 0.75*bProg)
-						}
-						inner.Children(func() {
-							if pv.gh.prCommentPreview {
-								ui.Box(c).FillWidth().MinHeight(58).Padding(2, 0).Children(func() {
-									if strings.TrimSpace(pv.gh.prCommentDraft) == "" {
-										ui.Text(c, s.tr("Empty Markdown document")).FontSize(12).TextColor(p.TextSubtle)
-									} else {
-										s.chatMarkdown(c, t, fmt.Sprintf("pr-draft-prev-%d", detail.Number), pv.gh.prCommentDraft, lmarkdown.MarkdownProps{
-											Variant:    lmarkdown.Default,
-											FontSize:   12.5,
-											LineHeight: 1.56,
-										})
-									}
-								})
-							} else {
-								glassTextArea(c.Key("pr-comment-ta"), p, &pv.gh.prCommentDraft).
-									Placeholder(s.tr("Write a comment or review in Markdown…")).PlaceholderColor(p.TextSubtle).
-									Label(s.tr("Comment")).FillWidth().Lines(2, 6).Padding(2, 0).
-									FontSize(13).LineHeight(1.55).TextColor(p.Text).FocusRing(false).
-									OnTextKey(func(key ui.TextKey) bool {
-										canSub := pv.gh.prReviewMode == "APPROVE" || strings.TrimSpace(pv.gh.prCommentDraft) != ""
-										if key.Key == ui.KeyEnter && key.Mods == ui.Cmd && canSub && !pv.gh.prCommentSending {
-											s.submitPRCommentOrReview(t.ID, pv, detail.Number)
-											return true
-										}
-										return false
-									})
-							}
-						})
-					})
-
-					// Sleek footer bar: shortcut hint + tactile primary submit capsule
-					ui.Row(c).FillWidth().Padding(4, 12, 10, 14).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, shortcut("↵")+" "+s.tr("Submit")).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.75))
-						ui.Spacer(c)
-						canSubmit := (pv.gh.prReviewMode == "APPROVE" || strings.TrimSpace(pv.gh.prCommentDraft) != "") && !pv.gh.prCommentSending
-						s.ghComposerSubmitBtn(c, p, "pr-comment-submit", s.tr("Submit"), canSubmit, pv.gh.prCommentSending, func() {
-							s.submitPRCommentOrReview(t.ID, pv, detail.Number)
-						})
-					})
-				})
-			})
-		})
-	})
-}
-
-func (s *desktop) prChecksTab(c *ui.Context, p palette, t domain.Thread, pv *panelView, detail *app.GitHubPRDetail) {
-	bypass := s.ghGlassBypass()
-	ui.Scroll(c.Key(fmt.Sprintf("pr-checks-scroll-%d", detail.Number))).Grow(1).FillWidth().MinHeight(0).
-		Background(p.Canvas.Alpha(0.18)).Padding(14, 16, 108, 16).Children(func() {
-		ui.Column(c).FillWidth().Gap(12).Children(func() {
-			// Liquid Glass Monitor & Auto-Repair Summary Card
-			dockTint := floatingDockGlassTint(p, true)
-			ui.Column(c).FillWidth().Padding(12, 14).Radius(13).Gap(9).
-				Material(liquidDockMaterial(p, dockTint, frostedOpaqueFallback(dockTint), 0.48, bypass)).
-				Border(1, floatingDockGlassBorder(p)).
-				Shadow(0, 5, 18, 0, floatingDockGlassShadow(p)).Children(func() {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					stIcon := kubai.CircleCheck()
-					stCol := p.Success
-					stTitle := s.tr("All checks passed")
-					switch detail.CheckSummary {
-					case "fail":
-						stIcon, stCol, stTitle = kubai.CircleAlert(), p.Danger, s.tr("Checks failing")
-					case "pending":
-						stIcon, stCol, stTitle = kubai.Clock(), p.Warning, s.tr("Checks in progress")
-					case "none":
-						stIcon, stCol, stTitle = kubai.CircleHelp(), p.TextSubtle, s.tr("No CI checks reported")
-					}
-					ui.Icon(c, stIcon).FontSize(16).TextColor(stCol).Shrink(0)
-					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-						ui.Text(c, stTitle).FontSize(13).FontWeight(630).TextColor(p.Text).SingleLine()
-						counts := fmt.Sprintf("✓ %d  ·  × %d  ·  ● %d", detail.CheckPassCount, detail.CheckFailCount, detail.CheckPendingCount)
-						if !pv.gh.prWatchLastAt.IsZero() {
-							counts += "  ·  " + pv.gh.prWatchLastAt.Local().Format("15:04:05")
-						}
-						ui.Text(c, counts).Font(p.CodeFont).FontFeatures("tnum").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-					})
-				})
-
-				ui.Row(c).FillWidth().Gap(7).Wrap().AlignItems(ui.Center).Children(func() {
-					watching := pv.gh.prWatchEnabled && pv.gh.prWatchPR == detail.Number
-					watchLbl := s.tr("Watch CI")
-					if watching {
-						watchLbl = s.tr("Watching CI")
-					}
-					s.ghLiquidPillBtn(c, p, "pr-chk-watch", watchLbl, kubai.Radar(), watching, false, false).
-						OnClick(func() { s.togglePRWatch(t.ID, pv, detail.Number) })
-
-					afIc := kubai.CircleSlash()
-					if pv.gh.prWatchAutoFix {
-						afIc = kubai.Check()
-					}
-					s.ghLiquidPillBtn(c, p, "pr-chk-autofix", s.tr("Auto-fix on CI failure"), afIc, pv.gh.prWatchAutoFix, false, false).
-						OnClick(func() { pv.gh.prWatchAutoFix = !pv.gh.prWatchAutoFix })
-
-					if detail.CheckFailCount > 0 {
-						lobeBtn(c, p, "pr-chk-fix-all", s.tr("Fix failed checks"), btnOpts{
-							Variant: action.Primary,
-							Size:    ltheme.Small,
-							Icon:    kubai.Wrench(),
-							Loading: pv.gh.prFixingCI,
-						}).OnClick(func() { s.triggerPRCheckFix(t, pv, *detail, "") })
-					}
-				})
-			})
-
-			if len(detail.Checks) == 0 {
-				s.wsEmptyState(c, p, "pr-checks-empty", kubai.ListChecks(), s.tr("No CI checks reported"), "", "", nil)
-				return
-			}
-
-			// Hairline-separated check rows
-			ui.Column(c).FillWidth().Gap(2).Children(func() {
-				for i, chkItem := range detail.Checks {
-					ch := chkItem
-					isFail := prCheckIsFail(ch)
-					isPass := prCheckIsPass(ch)
-					icon := kubai.Clock()
-					icCol := p.Warning
-					if isFail {
-						icon, icCol = kubai.CircleAlert(), p.Danger
-					} else if isPass {
-						icon, icCol = kubai.CircleCheck(), p.Success
-					}
-
-					ui.Column(c.Key(fmt.Sprintf("pr-chk-row-%d-%s", i, ch.Name))).
-						FillWidth().Padding(10, 6).Gap(7).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle.Alpha(0.45)).Children(func() {
-						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Icon(c, icon).FontSize(14.5).TextColor(icCol).Shrink(0)
-							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-								ui.Text(c, ch.Name).FontSize(12.5).FontWeight(580).TextColor(p.Text).SingleLine().Ellipsis("…")
-								meta := ch.Workflow
-								if !ch.StartedAt.IsZero() && !ch.CompletedAt.IsZero() && ch.CompletedAt.After(ch.StartedAt) {
-									dur := ch.CompletedAt.Sub(ch.StartedAt).Round(time.Second)
-									if meta != "" {
-										meta += " · "
-									}
-									meta += dur.String()
-								}
-								if meta != "" {
-									ui.Text(c, meta).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-								}
-							})
-							if ch.DetailsURL != "" {
-								s.ghGhostIconBtn(c, p, fmt.Sprintf("pr-chk-ext-%d", i), s.tr("Open on GitHub"), kubai.ExternalLink(), false, false).
-									OnClick(func() { s.openFolderInOS(ch.DetailsURL) })
-							}
-						})
-
-						if strings.TrimSpace(ch.Summary) != "" {
-							ui.Text(c, strings.TrimSpace(ch.Summary)).FontSize(11.5).TextColor(p.TextMuted).LineHeight(1.45)
-						}
-
-						if isFail {
-							logOpen := pv.gh.prCheckLogOpen[ch.Name]
-							logLoading := pv.gh.prCheckLogLoading[ch.Name]
-							ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-								logLbl := s.tr("View failed log")
-								if logOpen {
-									logLbl = s.tr("Hide log")
-								}
-								s.ghLiquidPillBtn(c, p, fmt.Sprintf("pr-chk-log-%d", i), logLbl, kubai.ScrollText(), logOpen, false, false).
-									OnClick(func() {
-										if logOpen {
-											pv.gh.prCheckLogOpen[ch.Name] = false
-										} else {
-											s.loadPRCheckLog(t.ID, pv, ch)
-										}
-									})
-								lobeBtn(c, p, fmt.Sprintf("pr-chk-fix-%d", i), s.tr("Fix this check"), btnOpts{
-									Variant: action.Primary,
-									Size:    ltheme.Small,
-									Icon:    kubai.Wrench(),
-									Loading: pv.gh.prFixingCI,
-								}).OnClick(func() { s.triggerPRCheckFix(t, pv, *detail, ch.Name) })
-							})
-
-							if logOpen {
-								logText := pv.gh.prCheckLogs[ch.Name]
-								ui.Scroll(c.Key(fmt.Sprintf("pr-chk-log-box-%d", i))).FillWidth().MaxHeight(220).
-									Padding(9, scrollbarGutter, 9, 11).ScrollbarInsets(2, 0, 2, 0).Radius(9).Background(p.CodeBg.Alpha(0.72)).Border(1, liquidGlassBorder(p).Alpha(0.55)).Children(func() {
-									if logText == "" && logLoading {
-										rm := s.reduceMotion(c)
-										ui.Row(c).Gap(7).AlignItems(ui.Center).Padding(4, 0).Children(func() {
-											wsSpinnerRing(c, p, fmt.Sprintf("pr-chk-log-spin-%d", i), 12, p.Accent, rm)
-											liveText(c, fmt.Sprintf("pr-chk-log-lbl-%d", i), s.tr("Loading…"), true, rm).
-												FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-										})
-										return
-									}
-									ui.Text(c, logText).Font(p.CodeFont).FontSize(10.5).LineHeight(1.48).TextColor(p.TextMuted).Selectable()
-								})
-							}
-						}
-					})
-				}
-			})
-		})
-	})
-}
-
-func (s *desktop) prFilesTab(c *ui.Context, p palette, t domain.Thread, pv *panelView, detail *app.GitHubPRDetail) {
-	if len(detail.Files) == 0 {
-		s.wsEmptyState(c, p, "pr-files-empty", kubai.FileDiff(), s.tr("No changed files"), "", "", nil)
-		return
+func (s *desktop) prCheckRow(t domain.Thread, pv *panelView, detail *ui.Memo[*app.GitHubPRDetail], ch app.GitHubCheck, fixing func() bool) {
+	key := fmt.Sprintf("pr-chk-%s-%s-%s", ch.Workflow, ch.Name, ch.DetailsURL)
+	failed := prCheckIsFail(ch)
+	succeeded := prCheckIsPass(ch)
+	icon := kubai.Clock()
+	if failed {
+		icon = kubai.CircleAlert()
+	} else if succeeded {
+		icon = kubai.CircleCheck()
 	}
-	bypass := s.ghGlassBypass()
-	ui.Scroll(c.Key(fmt.Sprintf("pr-files-scroll-%d", detail.Number))).Grow(1).FillWidth().MinHeight(0).
-		Background(p.Canvas.Alpha(0.18)).Padding(8, 12, 108, 12).Children(func() {
-		ui.Column(c).FillWidth().Gap(2).Children(func() {
-			for i, fItem := range detail.Files {
-				f := fItem
-				base := path.Base(f.Path)
-				dir := path.Dir(f.Path)
-				row := ui.ButtonBase(c.Key(fmt.Sprintf("pr-file-%d-%s", i, f.Path))).Label(f.Path).
-					FillWidth().MinHeight(38).Padding(6, 10).Gap(9).Radius(9).Justify(ui.Start).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Transition(p.Transition)
-				if row.Hovered() {
-					row.Material(liquidPillMaterial(p, floatingDockGlassTint(p, false), p.SurfaceHover, true, bypass)).
-						Border(1, floatingDockGlassBorder(p).Alpha(0.7))
-				} else {
-					row.Border(1, ui.Transparent)
+	ui.Column().Key(key).Style(style.Width(style.Fill), style.Padding(10, 6), style.Gap(7), style.BorderWidth(0, 0, 1, 0),
+		style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle.Alpha(0.45) }))).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
+			ui.Icon(icon).Style(style.FontSize(14.5), style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color {
+				switch {
+				case failed:
+					return p.Danger
+				case succeeded:
+					return p.Success
+				default:
+					return p.Warning
 				}
-				row.Children(func() {
-					stChar := "M"
-					switch strings.ToLower(f.Status) {
-					case "added":
-						stChar = "A"
-					case "deleted", "removed":
-						stChar = "D"
-					case "renamed":
-						stChar = "R"
+			})))
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+				ui.Text(ch.Name).Style(style.FontSize(12.5), style.FontWeight(580), style.SingleLine(true), style.Ellipsis("…"),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
+				meta := ch.Workflow
+				if !ch.StartedAt.IsZero() && ch.CompletedAt.After(ch.StartedAt) {
+					duration := ch.CompletedAt.Sub(ch.StartedAt).Round(time.Second).String()
+					if meta != "" {
+						meta += " · "
 					}
-					stBg, stFg := gitStatusPalette(p, stChar)
-					ui.Box(c).MinWidth(18).Height(18).Padding(0, 4).Radius(5).Center().Shrink(0).
-						Background(stBg.Alpha(0.85)).Border(1, stFg.Alpha(0.24)).Children(func() {
-						ui.Text(c, stChar).Font(p.CodeFont).FontSize(10).FontWeight(660).TextColor(stFg).SingleLine()
-					})
-					fileIconView(c, f.Path, 14)
-					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-						ui.Text(c, base).FontSize(12.5).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…")
-						if dir != "." && dir != "" {
-							ui.Text(c, dir).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-						}
-					})
-					renderDiffDeltaPair(c, p, f.Additions, f.Deletions, 11, 580)
-				}).OnClick(func() {
-					s.openWorkspacePage(wsPageFiles)
-					s.openFile(t.ID, f.Path)
-				})
+					meta += duration
+				}
+				if meta != "" {
+					ui.Text(meta).Style(style.FontSize(10.5), style.SingleLine(true), style.Ellipsis("…"), s.workspaceCodeStyle())
+				}
+			})
+			if ch.DetailsURL != "" {
+				s.ghGhostIconBtn(key+"-ext", s.trSig("Open on GitHub"), kubai.ExternalLink(), func() bool { return false }, func() bool { return false }).
+					OnClick(func() { s.openFolderInOS(ch.DetailsURL) })
 			}
 		})
+		if summary := strings.TrimSpace(ch.Summary); summary != "" {
+			ui.Text(summary).Style(style.FontSize(11.5), style.LineHeight(1.45), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+		}
+		if !failed {
+			return
+		}
+		open := ghValue(pv, func(g *ghPanelState) bool { return g.prCheckLogOpen[ch.Name] })
+		loading := ghValue(pv, func(g *ghPanelState) bool { return g.prCheckLogLoading[ch.Name] && g.prCheckLogs[ch.Name] == "" })
+		ui.Row().Style(style.Gap(7), style.Align(style.Center)).Children(func() {
+			s.ghLiquidPillBtn(key+"-log", func() string {
+				if open() {
+					return s.trSig("Hide log")()
+				}
+				return s.trSig("View failed log")()
+			}, kubai.ScrollText, open, false, false).OnClick(func() {
+				if pv.gh.prCheckLogOpen[ch.Name] {
+					pv.gh.prCheckLogOpen[ch.Name] = false
+					pv.bumpGH()
+				} else {
+					s.loadPRCheckLog(t.ID, pv, ch)
+				}
+			})
+			lobeBtn(s.pal, key+"-fix", s.trSig("Fix this check"), btnOpts{Variant: action.Primary, Size: ltheme.Small, Icon: kubai.Wrench(), LoadingFn: fixing}).OnClick(func() {
+				if d := detail.Peek(); d != nil {
+					s.triggerPRCheckFix(t, pv, *d, ch.Name)
+				}
+			})
+		})
+		s.animatedDisclosure(key+"-log-disclosure", open, s.reduceMotion, func() {
+			ui.ScrollView().Key(key+"-log-box").Style(style.Width(style.Fill), style.MaxHeight(220), style.Padding(9, scrollbarGutter, 9, 11), style.Radius(9),
+				style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+					return style.Of(style.Background(p.CodeBg.Alpha(0.72)), style.BorderColor(liquidGlassBorder(p).Alpha(0.55)))
+				})).ScrollbarInsets(style.Pad(2, 0, 2, 0)).Children(func() {
+				ui.Show(loading, func() {
+					ui.Row().Style(style.Gap(7), style.Align(style.Center), style.Padding(4, 0)).Children(func() {
+						paintSpinningIcon(key+"-log-spin", kubai.LoaderCircle(), 12, 12, s.palColor(func(p palette) style.Color { return p.Accent }), 850*time.Millisecond, s.reduceMotion)
+						liveText(key+"-log-lbl", s.trSig("Loading…"), true, s.reduceMotion).
+							Style(style.FontSize(11.5), style.SingleLine(true), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+					})
+				}, func() {
+					ui.Text(ghValue(pv, func(g *ghPanelState) string { return g.prCheckLogs[ch.Name] })).Style(style.FontSize(10.5), style.LineHeight(1.48), s.workspaceCodeStyle()).Selectable()
+				})
+			})
+		})
+	})
+}
+
+func (s *desktop) prFilesTab(t domain.Thread, num int, detail *ui.Memo[*app.GitHubPRDetail]) {
+	files := func() []app.GitHubPRFile {
+		if d := detail.Get(); d != nil {
+			return d.Files
+		}
+		return nil
+	}
+	ui.Show(func() bool { return len(files()) > 0 }, func() {
+		s.githubDetailScroll(fmt.Sprintf("pr-files-scroll-%d", num), style.Padding(8, 12, 108, 12), func() {
+			ui.Column().Style(style.Width(style.Fill), style.Gap(2)).Children(func() {
+				ui.For(files, func(f app.GitHubPRFile) string { return f.Path }, func(f app.GitHubPRFile) {
+					row := ui.ButtonBase().Key("pr-file-"+f.Path).Label(f.Path).Style(style.Width(style.Fill), style.MinHeight(38),
+						style.Padding(6, 10), style.Gap(9), style.Radius(9), style.Justify(style.Start), style.Align(style.Center), style.Cursor(style.CursorPointer))
+					styleFileListAction(row, s.pal)
+					row.Children(func() {
+						status := "M"
+						switch strings.ToLower(f.Status) {
+						case "added":
+							status = "A"
+						case "deleted", "removed":
+							status = "D"
+						case "renamed":
+							status = "R"
+						}
+						s.workspaceStatusChip(func() string { return status }, func(p palette) (style.Color, style.Color) { return gitStatusPalette(p, status) })
+						fileIconView(f.Path, 14)
+						ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+							ui.Text(path.Base(f.Path)).Style(style.FontSize(12.5), style.FontWeight(540), style.SingleLine(true), style.Ellipsis("…"),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
+							if dir := path.Dir(f.Path); dir != "." {
+								ui.Text(dir).Style(style.FontSize(10.5), style.SingleLine(true), style.Ellipsis("…"), s.workspaceCodeStyle())
+							}
+						})
+						renderDiffDeltaPair(s.pal, f.Additions, f.Deletions, 11, 580)
+					}).OnClick(func() {
+						s.openWorkspacePage(wsPageFiles)
+						s.openFile(t.ID, f.Path)
+					})
+				})
+			})
+		})
+	}, func() {
+		s.wsEmptyState(s.palPeek(), "pr-files-empty", kubai.FileDiff(), s.tr("No changed files"), "", "", nil)
 	})
 }
 
@@ -1438,723 +1577,231 @@ func prMergeMethodLabel(s *desktop, method string) string {
 	}
 }
 
-// prMergeDock renders a sleek, compact floating Liquid Glass merge capsule (zero footer clutter).
-func (s *desktop) prMergeDock(c *ui.Context, p palette, t domain.Thread, pv *panelView, detail *app.GitHubPRDetail) {
-	bypass := s.ghGlassBypass()
-	dockTint := floatingDockGlassTint(p, false)
-
-	ui.Column(c.Key("pr-merge-dock")).FillWidth().Padding(10, 13).Gap(7).Radius(15).Shrink(0).
-		Material(liquidDockMaterial(p, dockTint, frostedOpaqueFallback(dockTint), 0.42, bypass)).
-		Border(1, floatingDockGlassBorder(p)).
-		Shadow(0, 10, 28, 0, floatingDockGlassShadow(p)).Children(func() {
-		if detail.State == "MERGED" {
-			ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, kubai.CircleCheck()).FontSize(14).TextColor(p.Success)
-				ui.Text(c, fmt.Sprintf("PR #%d %s", detail.Number, s.tr("Merged"))).FontSize(12).FontWeight(600).TextColor(p.Success)
-			})
-			return
+func (s *desktop) prMergeDock(t domain.Thread, pv *panelView, num int, detail *ui.Memo[*app.GitHubPRDetail]) {
+	card := ui.Column().Key("pr-merge-dock").Style(style.Width(style.Fill), style.Padding(10, 13), style.Gap(7), style.Radius(15), style.NoShrink(true))
+	s.githubGlassCard(card, func() bool { return false }, 0.42)
+	card.Children(func() {
+		state := func() string {
+			if d := detail.Get(); d != nil {
+				return d.State
+			}
+			return ""
 		}
-		if detail.State == "CLOSED" {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, kubai.CircleSlash()).FontSize(14).TextColor(p.TextSubtle)
-				ui.Text(c, fmt.Sprintf("PR #%d %s", detail.Number, s.tr("Closed"))).FontSize(12).TextColor(p.TextMuted).Grow(1)
-				s.ghLiquidPillBtn(c, p, "pr-reopen", s.tr("Reopen PR"), kubai.GitPullRequest(), false, false, false).
-					OnClick(func() { s.runGitHubPRAction(t.ID, pv, detail.Number, "reopen") })
-			})
-			return
-		}
+		ui.DynamicOn(state, func(st string) {
+			switch st {
+			case "MERGED":
+				ui.Text(func() string { return fmt.Sprintf("PR #%d %s", num, s.trSig("Merged")()) }).Style(style.FontSize(12), style.FontWeight(600),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Success })))
+			case "CLOSED":
+				ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+					ui.Text(func() string { return fmt.Sprintf("PR #%d %s", num, s.trSig("Closed")()) }).Style(style.FontSize(12), style.Grow(1),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+					s.ghPillAction("pr-reopen", s.trSig("Reopen PR"), kubai.GitPullRequest(), false, false,
+						func() { s.runGitHubPRAction(t.ID, pv, num, "reopen") })
+				})
+			case "OPEN":
+				s.prMergeStatus(t, pv, num, detail)
+				ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+					method, onMethod := panelDraft(pv.rxInit().ghRev, &pv.gh.prMergeMethod, pv.bumpGH)
+					ui.Watch(method.Get, func(value, _ string) {
+						if value != pv.gh.prMergeMethod {
+							onMethod()
+						}
+					})
+					glassSelectField(s.pal, method, s.tr("Merge strategy"), func() []field.SelectOption {
+						var options []field.SelectOption
+						_ = s.rxInit().language.Get()
+						for _, value := range []string{"squash", "merge", "rebase"} {
+							options = append(options, field.SelectOption{Value: value, Label: prMergeMethodLabel(s, value)})
+						}
+						return options
+					}).Key("pr-merge-strategy")
+					deleteBranch := ghValue(pv, func(g *ghPanelState) bool { return g.prDeleteBranch })
+					s.ghLiquidPillBtn("pr-merge-delbr", s.trSig("Delete branch"), kubai.GitBranch, deleteBranch, false, false).
+						AccessSelected(deleteBranch).OnClick(func() {
+						pv.gh.prDeleteBranch = !pv.gh.prDeleteBranch
+						pv.bumpGH()
+					})
+					ui.Spacer()
+					merging := ghValue(pv, func(g *ghPanelState) bool { return g.prMerging })
+					lobeBtn(s.pal, "pr-merge-btn", s.trSig("Merge PR"), btnOpts{Variant: action.Primary, Size: ltheme.Small, Icon: kubai.GitPullRequest(),
+						LoadingFn: merging, DisabledFn: func() bool {
+							d := detail.Get()
+							return d == nil || d.IsDraft || d.Mergeable == "CONFLICTING" || merging()
+						}}).OnClick(func() {
+						s.ask(fmt.Sprintf("%s (#%d · %s)", s.tr("Confirm merge PR"), num, strings.ToUpper(pv.gh.prMergeMethod)),
+							func() { s.mergeGitHubPR(t.ID, pv, num) })
+					})
+				})
+			}
+		})
+	})
+}
 
-		// Line 1: concise mergeability indicator
-		stIcon := kubai.CircleCheck()
-		stCol := p.Success
-		stTxt := s.tr("Mergeable")
+func (s *desktop) prMergeStatus(t domain.Thread, pv *panelView, num int, detail *ui.Memo[*app.GitHubPRDetail]) {
+	ui.DynamicOn(func() string {
+		d := detail.Get()
+		if d == nil {
+			return ""
+		}
 		switch {
-		case detail.Mergeable == "CONFLICTING" || detail.MergeStateStatus == "DIRTY":
-			stIcon, stCol, stTxt = kubai.TriangleAlert(), p.Danger, s.tr("Has merge conflicts")
-		case detail.MergeStateStatus == "BEHIND":
-			stIcon, stCol, stTxt = kubai.Clock(), p.Warning, s.tr("Branch behind base")
-		case detail.MergeStateStatus == "BLOCKED" || detail.MergeStateStatus == "UNSTABLE" || detail.CheckFailCount > 0:
-			stIcon, stCol, stTxt = kubai.ShieldAlert(), p.Warning, s.tr("Merge blocked")
+		case d.Mergeable == "CONFLICTING" || d.MergeStateStatus == "DIRTY":
+			return "conflict"
+		case d.MergeStateStatus == "BEHIND":
+			return "behind"
+		case d.MergeStateStatus == "BLOCKED" || d.MergeStateStatus == "UNSTABLE" || d.CheckFailCount > 0:
+			return "blocked"
+		default:
+			return "mergeable"
 		}
-		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, stIcon).FontSize(13).TextColor(stCol).Shrink(0)
-			ui.Text(c, stTxt).FontSize(11.5).FontWeight(560).TextColor(stCol).Grow(1).MinWidth(0).SingleLine()
-			if detail.MergeStateStatus == "BEHIND" {
-				s.ghLiquidPillBtn(c, p, "pr-update-branch", s.tr("Update branch"), kubai.RefreshCw(), false, false, false).
-					OnClick(func() { s.runGitHubPRAction(t.ID, pv, detail.Number, "update_branch") })
+	}, func(status string) {
+		icon, label := kubai.CircleCheck(), "Mergeable"
+		color := func(p palette) style.Color { return p.Success }
+		switch status {
+		case "conflict":
+			icon, label, color = kubai.TriangleAlert(), "Has merge conflicts", func(p palette) style.Color { return p.Danger }
+		case "behind":
+			icon, label, color = kubai.Clock(), "Branch behind base", func(p palette) style.Color { return p.Warning }
+		case "blocked":
+			icon, label, color = kubai.ShieldAlert(), "Merge blocked", func(p palette) style.Color { return p.Warning }
+		case "":
+			return
+		}
+		ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+			ui.Icon(icon).Style(style.FontSize(13), style.NoShrink(true), style.TextColor(s.palColor(color)))
+			ui.Text(s.trSig(label)).Style(style.FontSize(11.5), style.FontWeight(560), style.Grow(1), style.MinWidth(0), style.SingleLine(true), style.TextColor(s.palColor(color)))
+			if status == "behind" {
+				s.ghPillAction("pr-update-branch", s.trSig("Update branch"), kubai.RefreshCw(), false, false,
+					func() { s.runGitHubPRAction(t.ID, pv, num, "update_branch") })
 			}
-		})
-
-		// Line 2: Compact Liquid Glass strategy dropdown + Primary Merge PR button
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			stratLbl := prMergeMethodLabel(s, pv.gh.prMergeMethod)
-			if pv.gh.prDeleteBranch {
-				stratLbl += " · -br"
-			}
-			stratBtn := ui.ButtonBase(c.Key("pr-merge-strategy")).Label(s.tr("Merge strategy")).
-				Height(28).Padding(0, 9).Gap(5).Radius(8).AlignItems(ui.Center).Shrink(0).
-				Material(liquidPillMaterial(p, floatingDockGlassTint(p, false), p.Surface, true, bypass)).
-				Border(1, floatingDockGlassBorder(p)).Cursor(ui.CursorPointer)
-			applyGlassButtonMotion(stratBtn, p, s.reduceMotion(c), false)
-			stratBtn.Children(func() {
-				ui.Text(c, stratLbl).FontSize(11.5).FontWeight(550).TextColor(p.Text).SingleLine()
-				ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(p.TextSubtle)
-			})
-			liquidPopover(c, "pr-merge-strat-pop", stratBtn, &pv.gh.prMergeMenuOpen, overlay.Top, p, bypass, func() {
-				ui.Column(c).Width(196).Gap(2).Children(func() {
-					methods := []struct{ id, label string }{
-						{"squash", s.tr("Squash & merge")},
-						{"merge", s.tr("Merge commit")},
-						{"rebase", s.tr("Rebase & merge")},
-					}
-					for _, mt := range methods {
-						m := mt
-						sel := pv.gh.prMergeMethod == m.id
-						row := ui.ButtonBase(c.Key("pr-merge-m-"+m.id)).Label(m.label).
-							FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(8).
-							AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-						styleGlassOptionRow(row, p, sel, row.Hovered())
-						row.Children(func() {
-							ui.Text(c, m.label).FontSize(12).FontWeight(540).TextColor(p.Text).Grow(1).SingleLine()
-							if sel {
-								ui.Icon(c, kubai.Check()).FontSize(12.5).TextColor(p.Accent)
-							}
-						}).OnClick(func() {
-							pv.gh.prMergeMethod = m.id
-							pv.gh.prMergeMenuOpen = false
-						})
-					}
-					ui.Box(c).FillWidth().Height(1).Margin(3, 6).Background(p.BorderSubtle.Alpha(0.6))
-					delRow := ui.ButtonBase(c.Key("pr-merge-delbr")).Label(s.tr("Delete branch")).
-						FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(8).
-						AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-					styleGlassOptionRow(delRow, p, pv.gh.prDeleteBranch, delRow.Hovered())
-					delRow.Children(func() {
-						ui.Text(c, s.tr("Delete branch")).FontSize(12).FontWeight(520).TextColor(p.Text).Grow(1).SingleLine()
-						if pv.gh.prDeleteBranch {
-							ui.Icon(c, kubai.Check()).FontSize(12.5).TextColor(p.Accent)
-						}
-					}).OnClick(func() { pv.gh.prDeleteBranch = !pv.gh.prDeleteBranch })
-				})
-			})
-
-			ui.Spacer(c)
-
-			applyGlassButtonMotion(lobeBtn(c, p, "pr-merge-btn", s.tr("Merge PR"), btnOpts{
-				Variant:  action.Primary,
-				Size:     ltheme.Small,
-				Icon:     kubai.GitPullRequest(),
-				Disabled: detail.IsDraft || detail.Mergeable == "CONFLICTING" || pv.gh.prMerging,
-				Loading:  pv.gh.prMerging,
-			}), p, s.reduceMotion(c), false).OnClick(func() {
-				methodName := strings.ToUpper(pv.gh.prMergeMethod)
-				s.ask(fmt.Sprintf("%s (#%d · %s)", s.tr("Confirm merge PR"), detail.Number, methodName), func() {
-					s.mergeGitHubPR(t.ID, pv, detail.Number)
-				})
-			})
 		})
 	})
 }
 
-// --- Issue Panel View ---
-
-func (s *desktop) issuePanel(c *ui.Context, p palette, t domain.Thread, pv *panelView) {
-	pv.gh.ensureDefaults()
-	if !pv.gh.issueLoaded && !pv.gh.issueLoading && s.ctx != nil {
-		s.loadGitHubIssues(t.ID, false)
-	}
-
-	reduceMotion := s.reduceMotion(c)
-	rank := 0
-	viewKey := "issue-list"
-	if pv.gh.issueSelected > 0 {
-		rank = 1
-		viewKey = fmt.Sprintf("issue-detail-%d", pv.gh.issueSelected)
-	}
-	navKey := "ws-issue-nav-" + t.ID
-	host := ui.Column(c.Key("issue-view-host-" + t.ID)).Grow(1).FillWidth().MinHeight(0).Clip()
-	nav := s.evalPaneNavTransition(c, host, navKey, viewKey, rank, reduceMotion)
-	listScroll := ui.Local(host, "issue-list-scroll-state-"+t.ID, func() ui.ScrollState { return ui.ScrollState{} })
-	host.Children(func() {
-		stage := ui.Column(c.Key("issue-view-stage-" + t.ID)).Grow(1).FillWidth().MinHeight(0)
-		if nav.ReduceMotion && nav.InFlight {
-			stage.Opacity(nav.StageAlpha)
+func (s *desktop) issueDetailView(t domain.Thread, pv *panelView, nav *paneNavController, num int) {
+	g := &pv.gh
+	detail := ui.NewMemo(ghValue(pv, func(g *ghPanelState) *app.GitHubIssueDetail {
+		if g.issueDetail != nil && g.issueDetail.Number == num {
+			return g.issueDetail
 		}
-		stage.Children(func() {
-			if pv.gh.issueSelected > 0 {
-				s.issueDetailView(c, p, t, pv, host, navKey, nav)
-				return
+		return nil
+	}))
+	ready := func() bool { return detail.Get() != nil }
+	loading := ghValue(pv, func(g *ghPanelState) bool { return g.issueDetailLoading })
+	refresh := func() { s.loadGitHubIssueDetail(t.ID, num, false) }
+	title := ghValue(pv, func(g *ghPanelState) string {
+		if d := detail.Get(); d != nil {
+			return d.Title
+		}
+		for _, issue := range g.issueList {
+			if issue.Number == num {
+				return issue.Title
 			}
-			s.issueListView(c, p, t, pv, host, navKey, nav, listScroll)
-		})
+		}
+		return ""
 	})
-}
-
-func (s *desktop) issueListView(c *ui.Context, p palette, t domain.Thread, pv *panelView, navHost ui.Element, navKey string, nav paneNavSnapshot, listScroll *ui.ScrollState) {
-	defer clearPaneNavPendingRestore(navHost, navKey)
-	bypass := s.ghGlassBypass()
-	reduceMotion := s.reduceMotion(c)
-	instant := s.themeWave.active
-	kbdFlight := paneNavKeyboardFlight(navHost, navKey)
-
-	ui.Column(c).Padding(10, 14, 9, 14).Gap(8).Shrink(0).
-		BorderWidth(0, 0, 1, 0).BorderColor(liquidGlassBorder(p).Alpha(0.45)).Children(func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			filters := []struct{ id, label string }{
-				{"open", s.tr("Open")},
-				{"closed", s.tr("Closed")},
-				{"all", s.tr("All")},
-			}
-			trackBg, trackBorder := glassChoiceTrackColors(p)
-			issueTrack := ui.Row(c.Key("issue-filter-track-"+t.ID)).Padding(2).Gap(2).Radius(radiusPill).
-				Background(trackBg).Border(1, trackBorder).Shrink(0)
-			var issueItems []elasticPillItem
-			var issueGlide bool
-			paintIssuePill := func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-				paintLiquidElasticPill(pt, p, pr, pr.H/2, floatingDockGlassBorder(p), ui.Transparent, 0, bypass, alpha)
-			}
-			issueTrack.Children(func() {
-				for _, fl := range filters {
-					f := fl
-					active := pv.gh.issueFilter == f.id
-					btn := ui.ButtonBase(c.Key("issue-filter-"+f.id)).Label(f.label).
-						Height(22).Padding(0, 8).Radius(radiusPill).Center().Border(1, ui.Transparent).Cursor(ui.CursorPointer)
-					applyGlassButtonMotion(btn, p, reduceMotion, false)
-					issueItems = append(issueItems, elasticPillItem{Key: f.id, El: btn})
-					fg := p.TextMuted
-					if active {
-						paintElasticPillFallback(btn, &issueGlide, 0, paintIssuePill)
-						fg = p.Text
-					} else if btn.Hovered() {
-						btn.Background(p.SurfaceHover.Alpha(0.55))
-						fg = p.Text
-					}
-					btn.Children(func() {
-						ui.Text(c, f.label).FontSize(11).FontWeight(490).TextColor(fg).SingleLine()
-					}).OnClick(func() {
-						if pv.gh.issueFilter != f.id {
-							pv.gh.issueFilter = f.id
-							pv.gh.issueList = nil
-							s.loadGitHubIssues(t.ID, true)
+	s.githubDetailHeader("issue", t, num, nav, title, func() {
+		g.issueSelected, g.issueMoreMenuOpen = 0, false
+		pv.bumpGH()
+	}, func() {
+		ui.Show(ready, func() {
+			closed := func() bool { return detail.Get() != nil && detail.Get().State == "closed" }
+			s.workspaceStatusChip(func() string {
+				if closed() {
+					return s.trSig("Closed")()
+				}
+				return s.trSig("Open")()
+			}, func(p palette) (style.Color, style.Color) {
+				if closed() {
+					return p.AccentSurface, p.Accent
+				}
+				return p.SuccessSurface, p.Success
+			})
+		})
+		ui.Spacer()
+		utils := ui.Row().Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true))
+		workspaceNavBody(utils, nav, false)
+		utils.Children(func() {
+			ui.Show(func() bool { return detail.Get() != nil && detail.Get().URL != "" }, func() {
+				s.ghGhostIconBtn("issue-open-url", s.trSig("Open on GitHub"), kubai.ExternalLink(), func() bool { return false }, func() bool { return false }).
+					OnClick(func() {
+						if d := detail.Peek(); d != nil {
+							s.openFolderInOS(d.URL)
 						}
 					})
-				}
 			})
-			issueSnap := attachElasticPill(issueTrack, "issue-filter-"+t.ID, pv.gh.issueFilter, issueItems, elasticPillOpts{
-				Axis:            elasticPillHorizontal,
-				MaxCrossSqueeze: 0.15,
-				ReduceMotion:    reduceMotion,
-				Instant:         p.Transition.Duration < 0 || s.themeWave.active,
-			}, paintIssuePill)
-			issueGlide = issueSnap.Active
-
-			ui.Spacer(c)
-
-			s.ghGhostIconBtn(c, p, "issue-refresh", s.tr("Refresh"), kubai.RefreshCw(), false, pv.gh.issueLoading).
-				OnClick(func() { s.loadGitHubIssues(t.ID, true) })
-		})
-
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				glassFieldInput(c.Key("issue-search"), p, &pv.gh.issueSearch, field.InputProps{
-					Placeholder: s.tr("Filter issues…"),
-					Prefix:      kubai.Search(),
-					Variant:     field.InputOutlined,
-					Size:        ltheme.Small,
-				}).Label(s.tr("Filter issues…"))
-			})
-			repoLbl := pv.gh.repoSlug
-			if repoLbl == "" {
-				repoLbl = "owner/repo"
-			}
-			repoBtn := ui.ButtonBase(c.Key("issue-edit-repo")).Label(s.tr("Change repository")).
-				Height(26).Padding(0, 8).Gap(5).Radius(7.5).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
-			if repoBtn.Hovered() || pv.gh.repoEdit {
-				repoBtn.Material(liquidPillMaterial(p, floatingDockGlassTint(p, false), p.SurfaceHover, true, bypass)).
-					Border(1, floatingDockGlassBorder(p))
-			} else {
-				repoBtn.Background(p.Surface.Alpha(0.35)).Border(1, liquidGlassBorder(p).Alpha(0.5))
-			}
-			repoBtn.Children(func() {
-				ui.Icon(c, kubai.FolderGit2()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-				ui.Text(c, repoLbl).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MaxWidth(135)
-			}).OnClick(func() {
-				pv.gh.repoEdit = !pv.gh.repoEdit
-				if pv.gh.repoEdit {
-					pv.gh.repoDraft = pv.gh.repoSlug
-				}
-			})
-		})
-
-		if pv.gh.repoEdit {
-			s.renderGitHubRepoEditor(c, p, t, pv, false)
-		}
-	})
-
-	if pv.gh.issueLoading && len(pv.gh.issueList) == 0 {
-		s.wsLoadingView(c, p, "issue-list-loading", s.tr("Loading issues…"), 3)
-		return
-	}
-
-	if pv.gh.issueLoaded && pv.gh.repoSlug == "" && len(pv.gh.issueList) == 0 {
-		ui.Column(c).Grow(1).FillWidth().Padding(24, 20).Gap(12).Center().Children(func() {
-			s.wsEmptyState(c, p, "issue-no-repo", kubai.FolderGit2(), s.tr("No GitHub repository detected"),
-				s.tr("Enter owner/repo (e.g. owner/repo)"), "", nil)
-			ui.Box(c).FillWidth().MaxWidth(320).Children(func() {
-				s.renderGitHubRepoEditor(c, p, t, pv, false)
-			})
-		})
-		return
-	}
-
-	query := strings.ToLower(strings.TrimSpace(pv.gh.issueSearch))
-	filtered := make([]app.GitHubIssueSummary, 0, len(pv.gh.issueList))
-	for _, it := range pv.gh.issueList {
-		if query != "" {
-			hay := strings.ToLower(fmt.Sprintf("#%d %s %s %s", it.Number, it.Title, it.Author, strings.Join(it.Labels, " ")))
-			if !strings.Contains(hay, query) {
-				continue
-			}
-		}
-		filtered = append(filtered, it)
-	}
-
-	if len(filtered) == 0 {
-		if query != "" {
-			if pv.gh.issueLoading {
-				wsShimmerBar(c, p, "issue-search-sync-bar", reduceMotion)
-			}
-			s.wsEmptyState(c, p, "issue-search-empty", kubai.Search(), s.tr("No matching issues"),
-				s.tr("Try another keyword or clear the search filter."), s.tr("Clear search"), func() {
-					pv.gh.issueSearch = ""
+			s.ghGhostIconBtn("issue-detail-refresh", s.trSig("Refresh"), kubai.RefreshCw(), func() bool { return false }, loading).OnClick(refresh)
+			ui.Show(ready, func() {
+				open := ui.NewSignal(false)
+				ui.Watch(open.Get, func(value, _ bool) {
+					if g.issueMoreMenuOpen != value {
+						g.issueMoreMenuOpen = value
+						pv.bumpGH()
+					}
 				})
-			return
-		}
-		if !pv.gh.issueLoading {
-			s.wsEmptyState(c, p, "issue-list-empty", kubai.CircleAlert(), s.tr("No issues found"),
-				s.tr("No issues under this filter yet."), s.tr("Refresh"), func() {
-					s.loadGitHubIssues(t.ID, true)
-				})
-			return
-		}
-	}
-
-	if pv.gh.issueLoading {
-		wsShimmerBar(c, p, "issue-sync-bar", reduceMotion)
-	}
-
-	listWrap := ui.Column(c.Key("issue-list-body-" + t.ID)).Grow(1).FillWidth().MinHeight(0)
-	if nav.InFlight && nav.Direction < 0 && !nav.ReduceMotion {
-		listWrap.Opacity(nav.ListAlpha)
-	}
-	listWrap.Children(func() {
-		ui.Scroll(c.Key("issue-list-scroll")).TrackScroll(listScroll).Grow(1).FillWidth().MinHeight(0).Padding(8, 12, 16, 12).Children(func() {
-			ui.Column(c).FillWidth().Gap(2).Children(func() {
-				for i, item := range filtered {
-					iss := item
-					rowKey := fmt.Sprintf("issue-%d", iss.Number)
-					row := ui.ButtonBase(c.Key(fmt.Sprintf("issue-card-%d", iss.Number))).Label(iss.Title).
-						FillWidth().Padding(11, 12).Radius(11).Column().Gap(5).AlignItems(ui.Stretch).
-						Cursor(ui.CursorPointer)
-					consumePaneNavRestoreRow(navHost, navKey, rowKey, row)
-					applyGlassButtonMotion(row, p, reduceMotion, false)
-					hovered := row.Hovered()
-					if hovered {
-						row.Material(liquidPillMaterial(p, floatingDockGlassTint(p, true), p.SurfaceHover, true, bypass)).
-							Border(1, floatingDockGlassBorder(p)).
-							Shadow(0, 3, 12, 0, floatingDockGlassShadow(p))
+				s.githubMoreMenu("issue-more", open, func() []overlay.MenuItem {
+					if d := detail.Get(); d != nil && d.State == "closed" {
+						return []overlay.MenuItem{{Key: "reopen", Label: s.trSig("Reopen Issue")(), Icon: kubai.CircleAlert()}}
+					}
+					return []overlay.MenuItem{{Key: "close", Label: s.trSig("Close Issue")(), Icon: kubai.X(), Danger: true}}
+				}, func(action string) {
+					run := func() { s.setGitHubIssueState(t.ID, pv, num, action) }
+					if action == "close" {
+						s.ask(fmt.Sprintf("%s #%d?", s.tr("Close Issue"), num), run)
 					} else {
-						row.Border(1, ui.Transparent)
+						run()
 					}
-					row.Children(func() {
-						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Start).Children(func() {
-							stIc := kubai.CircleAlert()
-							stCol := p.Success
-							if iss.State == "closed" {
-								stIc, stCol = kubai.CircleCheck(), p.Accent
-							}
-							ui.Icon(c, stIc).FontSize(14).TextColor(stCol).Margin(2, 0, 0, 0).Shrink(0)
-							ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-									applySharedNavText(
-										ui.Text(c.Key(fmt.Sprintf("issue-row-num-%d", iss.Number)), fmt.Sprintf("#%d", iss.Number)).Font(p.CodeFont).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).SingleLine(),
-										wsIssueNumMatch{t.ID, iss.Number}, reduceMotion, instant, kbdFlight,
-									)
-									ui.Spacer(c)
-									if iss.CommentsCount > 0 {
-										ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
-											ui.Icon(c, kubai.MessageSquare()).FontSize(10.5).TextColor(p.TextSubtle)
-											ui.Text(c, fmt.Sprint(iss.CommentsCount)).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-										})
-									}
-								})
-								applySharedNavText(
-									ui.Text(c.Key(fmt.Sprintf("issue-row-title-%d", iss.Number)), iss.Title).FontSize(13).FontWeight(600).TextColor(p.Text).LineHeight(1.38),
-									wsIssueTitleMatch{t.ID, iss.Number}, reduceMotion, instant, kbdFlight,
-								)
-								if len(iss.Labels) > 0 {
-									ui.Row(c).FillWidth().Gap(4).Wrap().Children(func() {
-										for _, lb := range iss.Labels {
-											ui.Text(c, lb).FontSize(10).FontWeight(530).TextColor(p.TextMuted).
-												Padding(1, 6).Radius(999).Background(p.Surface.Alpha(0.55)).Border(1, liquidGlassBorder(p).Alpha(0.5)).SingleLine()
-										}
-									})
-								}
-								ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-									if iss.Author != "" {
-										ui.Text(c, "@"+iss.Author).FontSize(11).TextColor(p.TextSubtle).SingleLine()
-									}
-									ui.Spacer(c)
-									if rel := ghRelativeTime(iss.UpdatedAt, s.isZH()); rel != "" {
-										ui.Text(c, rel).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-									}
-								})
-							})
-						})
-					}).OnClick(func() {
-						markPaneNavDrill(navHost, navKey, rowKey, row.FocusVisible())
-						s.loadGitHubIssueDetail(t.ID, iss.Number, false)
-					})
-					if i < len(filtered)-1 && !hovered {
-						ui.Box(c).FillWidth().Height(1).Margin(0, 10).Background(p.BorderSubtle.Alpha(0.45))
-					}
-				}
-			})
-		})
-	})
-}
-
-func (s *desktop) issueDetailView(c *ui.Context, p palette, t domain.Thread, pv *panelView, navHost ui.Element, navKey string, nav paneNavSnapshot) {
-	detail := pv.gh.issueDetail
-	num := pv.gh.issueSelected
-	bypass := s.ghGlassBypass()
-	reduceMotion := s.reduceMotion(c)
-	instant := s.themeWave.active
-	kbdFlight := paneNavKeyboardFlight(navHost, navKey)
-	ready := detail != nil && detail.Number == num
-	headerTitle := ""
-	if ready {
-		headerTitle = detail.Title
-	} else {
-		for _, item := range pv.gh.issueList {
-			if item.Number == num {
-				headerTitle = item.Title
-				break
-			}
-		}
-	}
-	chrome := resolveAtelierChrome(p)
-
-	ui.Column(c).Padding(10, 16, 10, 16).Gap(7).Shrink(0).
-		Material(shellGlassMaterial(p, chrome.RightIslandBg, 0.30, 0.30, 14, bypass)).
-		BorderWidth(0, 0, 1, 0).BorderColor(liquidGlassBorder(p).Alpha(0.5)).Children(func() {
-		ui.Row(c).FillWidth().Height(26).Gap(6).AlignItems(ui.Center).Children(func() {
-			backBtn := ui.ButtonBase(c.Key("issue-detail-back")).Label(s.tr("Back to Issue list")).
-				Height(24).Padding(0, 6, 0, 2).Gap(3).Radius(7).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
-			applyGlassButtonMotion(backBtn, p, reduceMotion, false)
-			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
-				backBtn.Translate(nav.BackOffsetX, 0).Opacity(nav.BackAlpha)
-			}
-			consumePaneNavFocusBack(navHost, navKey, backBtn)
-			backFg := p.TextMuted
-			if backBtn.Hovered() {
-				backBtn.Background(p.SurfaceHover.Alpha(0.6))
-				backFg = p.Text
-			}
-			backBtn.Children(func() {
-				ui.Icon(c, kubai.ChevronLeft()).FontSize(13.5).TextColor(backFg)
-				ui.Text(c, s.tr("Back to Issues")).FontSize(11.5).FontWeight(540).TextColor(backFg).SingleLine()
-			}).OnClick(func() {
-				markPaneNavBack(navHost, navKey, backBtn.FocusVisible())
-				pv.gh.issueSelected = 0
-				pv.gh.issueMoreMenuOpen = false
-			})
-
-			applySharedNavText(
-				ui.Text(c.Key(fmt.Sprintf("issue-det-num-%d", num)), fmt.Sprintf("#%d", num)).Font(p.CodeFont).FontSize(11.5).FontWeight(620).TextColor(p.TextSubtle).SingleLine(),
-				wsIssueNumMatch{t.ID, num}, reduceMotion, instant, kbdFlight,
-			)
-			if ready {
-				lbl := s.tr("Open")
-				bg, fg := p.SuccessSurface.Alpha(0.85), p.Success
-				if detail.State == "closed" {
-					lbl = s.tr("Closed")
-					bg, fg = p.AccentSurface.Alpha(0.85), p.Accent
-				}
-				stateTxt := ui.Text(c, lbl).FontSize(10).FontWeight(620).TextColor(fg).Padding(1.5, 7).Radius(999).Background(bg).SingleLine()
-				if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
-					stateTxt.Opacity(nav.BodyAlpha)
-				}
-			}
-			ui.Spacer(c)
-			utilRow := ui.Row(c.Key(fmt.Sprintf("issue-det-util-%d", num))).Gap(6).AlignItems(ui.Center).Shrink(0)
-			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
-				utilRow.Opacity(nav.BodyAlpha)
-			}
-			utilRow.Children(func() {
-				if ready && detail.URL != "" {
-					s.ghGhostIconBtn(c, p, "issue-open-url", s.tr("Open on GitHub"), kubai.ExternalLink(), false, false).
-						OnClick(func() { s.openFolderInOS(detail.URL) })
-				}
-				s.ghGhostIconBtn(c, p, "issue-detail-refresh", s.tr("Refresh"), kubai.RefreshCw(), false, pv.gh.issueDetailLoading).
-					OnClick(func() { s.loadGitHubIssueDetail(t.ID, num, false) })
-
-				if ready {
-					moreBtn := s.ghGhostIconBtn(c, p, "issue-more-btn", s.tr("More actions"), kubai.Ellipsis(), pv.gh.issueMoreMenuOpen, false)
-					liquidPopover(c, "issue-more-pop", moreBtn, &pv.gh.issueMoreMenuOpen, overlay.Bottom, p, bypass, func() {
-						ui.Column(c).Width(164).Gap(2).Children(func() {
-							if detail.State == "closed" {
-								r := ui.ButtonBase(c.Key("issue-reopen")).Label(s.tr("Reopen Issue")).
-									FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-								styleGlassOptionRow(r, p, false, r.Hovered())
-								r.Children(func() {
-									ui.Icon(c, kubai.CircleAlert()).FontSize(13).TextColor(p.Success)
-									ui.Text(c, s.tr("Reopen Issue")).FontSize(12).FontWeight(520).TextColor(p.Text)
-								}).OnClick(func() {
-									pv.gh.issueMoreMenuOpen = false
-									s.setGitHubIssueState(t.ID, pv, detail.Number, "reopen")
-								})
-							} else {
-								r := ui.ButtonBase(c.Key("issue-close")).Label(s.tr("Close Issue")).
-									FillWidth().Height(30).Padding(0, 9).Gap(8).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-								styleGlassOptionRow(r, p, false, r.Hovered())
-								r.Children(func() {
-									ui.Icon(c, kubai.X()).FontSize(13).TextColor(p.Danger)
-									ui.Text(c, s.tr("Close Issue")).FontSize(12).FontWeight(520).TextColor(p.Danger)
-								}).OnClick(func() {
-									pv.gh.issueMoreMenuOpen = false
-									s.ask(fmt.Sprintf("%s #%d?", s.tr("Close Issue"), detail.Number), func() {
-										s.setGitHubIssueState(t.ID, pv, detail.Number, "close")
-									})
-								})
-							}
-						})
-					})
-				}
-			})
-		})
-
-		if headerTitle != "" {
-			applySharedNavText(
-				ui.Text(c.Key(fmt.Sprintf("issue-det-title-%d", num)), headerTitle).FontSize(15).FontWeight(650).LetterSpacing(-0.2).TextColor(p.Text).LineHeight(1.36).Selectable(),
-				wsIssueTitleMatch{t.ID, num}, reduceMotion, instant, kbdFlight,
-			)
-		}
-
-		if ready {
-			metaRow := ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center)
-			if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
-				metaRow.Opacity(nav.BodyAlpha)
-			}
-			metaRow.Children(func() {
-				ui.Text(c, "@"+detail.Author).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted)
-				if rel := ghRelativeTime(detail.CreatedAt, s.isZH()); rel != "" {
-					ui.Text(c, "· "+rel).FontSize(11).TextColor(p.TextSubtle)
-				}
-				if detail.Milestone != "" {
-					ui.Text(c, detail.Milestone).FontSize(10).TextColor(p.Accent).Padding(1.5, 7).Radius(999).Background(p.AccentSurface.Alpha(0.85))
-				}
-				for _, lb := range detail.Labels {
-					ui.Text(c, lb).FontSize(10).TextColor(p.TextMuted).Padding(1.5, 7).Radius(999).Background(p.Surface.Alpha(0.55)).Border(1, liquidGlassBorder(p).Alpha(0.5))
-				}
-				ui.Spacer(c)
-				applyGlassButtonMotion(lobeBtn(c, p, "issue-work-agent", s.tr("Work on Issue"), btnOpts{
-					Variant: action.Primary,
-					Size:    ltheme.Small,
-					Icon:    kubai.Sparkles(),
-				}), p, reduceMotion, false).OnClick(func() {
-					prompt := buildIssueWorkPrompt(*detail)
-					s.dispatchPromptToSession(t.ID, prompt, fmt.Sprintf("已将 Issue #%d 派发给当前会话 Agent 处理", detail.Number))
 				})
 			})
-		}
-	})
-
-	if ready && pv.gh.issueDetailLoading {
-		wsShimmerBar(c, p, fmt.Sprintf("issue-detail-sync-%d", num), reduceMotion)
-	}
-
-	bodyStateKey := fmt.Sprintf("issue-body-load-%d", num)
-	bodyRank := 0
-	if ready {
-		bodyStateKey = fmt.Sprintf("issue-body-ready-%d", num)
-		bodyRank = 1
-	} else if !pv.gh.issueDetailLoading {
-		bodyStateKey = fmt.Sprintf("issue-body-empty-%d", num)
-		bodyRank = 1
-	}
-	detailHost := ui.Column(c.Key(fmt.Sprintf("issue-detail-body-host-%d", num))).Grow(1).FillWidth().MinHeight(0).Clip()
-	dProg, dDir := s.localRevealAnim(c, detailHost, "issue-detail-load-anim", bodyStateKey, bodyRank, 190*time.Millisecond, reduceMotion)
-	detailHost.Children(func() {
-		stage := ui.Column(c.Key("issue-detail-body-stage-" + bodyStateKey)).Grow(1).FillWidth().MinHeight(0)
-		alpha := float32(1)
-		tx, ty := float32(0), float32(0)
-		if nav.InFlight && nav.Direction > 0 && !nav.ReduceMotion {
-			alpha *= nav.BodyAlpha
-			tx += nav.BodyOffsetX
-		}
-		if dProg < 0.999 {
-			alpha *= 0.18 + 0.82*dProg
-			ty += (1 - dProg) * 10 * dDir
-		}
-		if tx != 0 || ty != 0 {
-			stage.Translate(tx, ty)
-		}
-		if alpha < 0.999 {
-			stage.Opacity(clamp01(alpha))
-		}
-		stage.Children(func() {
-			if !ready {
-				if pv.gh.issueDetailLoading {
-					s.wsDetailLoadingView(c, p, fmt.Sprintf("issue-detail-loading-%d", num), s.tr("Loading issue…"))
+		})
+	}, func() {
+		meta := ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center), style.Padding(0, 0, 9, 0))
+		workspaceNavBody(meta, nav, false)
+		meta.Children(func() {
+			ui.DynamicOn(detail.Get, func(d *app.GitHubIssueDetail) {
+				if d == nil {
 					return
 				}
-				s.wsEmptyState(c, p, "issue-detail-empty", kubai.CircleAlert(),
-					s.tr("Unable to load issue"), s.tr("Retry to fetch details from GitHub."), s.tr("Refresh"), func() {
-						s.loadGitHubIssueDetail(t.ID, num, false)
-					})
-				return
-			}
-
-			ui.Scroll(c.Key(fmt.Sprintf("issue-detail-scroll-%d", detail.Number))).Grow(1).FillWidth().MinHeight(0).
-				Background(p.Canvas.Alpha(0.24)).Padding(16, 20, 22, 20).Children(func() {
-				ui.Column(c).FillWidth().Gap(14).Children(func() {
-					// Direct borderless Markdown Issue body
-					if strings.TrimSpace(detail.Body) == "" {
-						ui.Text(c, s.tr("No description provided.")).FontSize(12.5).TextColor(p.TextSubtle)
-					} else {
-						s.chatMarkdown(c, t, fmt.Sprintf("issue-body-md-%d", detail.Number), detail.Body, lmarkdown.MarkdownProps{
-							Variant:    lmarkdown.Default,
-							FontSize:   13,
-							LineHeight: 1.62,
-						})
-					}
-
-					ui.Box(c).FillWidth().Height(1).Margin(2, 0).Background(p.BorderSubtle.Alpha(0.55))
-
-					ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Icon(c, kubai.MessageSquare()).FontSize(12.5).TextColor(p.Accent)
-						ui.Text(c, fmt.Sprintf("%s · %d", s.tr("Discussion"), len(detail.Comments))).
-							FontSize(11.5).FontWeight(610).TextColor(p.TextMuted)
-					})
-					if len(detail.Comments) == 0 {
-						ui.Text(c, s.tr("No comments yet")).FontSize(12).TextColor(p.TextSubtle)
-					}
-					for ci, cmItem := range detail.Comments {
-						cm := cmItem
-						ui.Column(c.Key(fmt.Sprintf("issue-cm-%d-%d", detail.Number, ci))).
-							FillWidth().Padding(8, 2, 10, 2).Gap(5).
-							BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle.Alpha(0.45)).Children(func() {
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, "@"+cm.Author).FontSize(12).FontWeight(600).TextColor(p.Text).SingleLine()
-								ui.Spacer(c)
-								ui.Text(c, ghRelativeTime(cm.CreatedAt, s.isZH())).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-							})
-							s.chatMarkdown(c, t, fmt.Sprintf("issue-cm-md-%d-%d", detail.Number, ci), cm.Body, lmarkdown.MarkdownProps{
-								Variant:    lmarkdown.Default,
-								FontSize:   12.5,
-								LineHeight: 1.58,
-							})
-						})
-					}
-
-					// Borderless Liquid Glass Issue Reply Composer
-					compCard := ui.Column(c.Key("issue-composer")).FillWidth().Radius(radiusShell).Clip().Transition(p.Transition)
-					compFocused := compCard.FocusWithin()
-					compTint := floatingDockGlassTint(p, compFocused)
-					compCard.Material(liquidDockMaterial(p, compTint, frostedOpaqueFallback(compTint), 0.46, bypass))
-					paintComposerChrome(compCard, p, compFocused, false, radiusShell, true)
-					compCard.Children(func() {
-						ui.Column(c).FillWidth().Children(func() {
-							ui.Row(c).FillWidth().Padding(8, 12, 7, 14).AlignItems(ui.Center).
-								BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle.Alpha(0.45)).Children(func() {
-								ui.Text(c, s.tr("Comment")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-								ui.Spacer(c)
-								ic := kubai.Eye()
-								lbl := s.tr("Preview")
-								if pv.gh.issueCommentPreview {
-									ic = kubai.Code()
-									lbl = s.tr("Edit")
-								}
-								prevToggle := ui.ButtonBase(c.Key("issue-compose-prev")).Label(lbl).
-									Height(24).Padding(0, 8).Gap(4).Radius(radiusControl).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-								applyGlassButtonMotion(prevToggle, p, reduceMotion, false)
-								pCol := p.TextMuted
-								if pv.gh.issueCommentPreview {
-									prevToggle.Material(liquidPillMaterial(p, p.Accent.Alpha(0.12), p.AccentSurface, true, bypass)).
-										Border(1, p.Accent.Alpha(0.28))
-									pCol = p.Accent
-								} else if prevToggle.Hovered() {
-									prevToggle.Background(p.SurfaceHover.Alpha(0.55))
-									pCol = p.Text
-								}
-								prevToggle.Children(func() {
-									ui.Icon(c, ic).FontSize(11.5).TextColor(pCol)
-									ui.Text(c, lbl).FontSize(11.5).FontWeight(530).TextColor(pCol).SingleLine()
-								}).OnClick(func() { pv.gh.issueCommentPreview = !pv.gh.issueCommentPreview })
-							})
-
-							compModeRank := 0
-							compModeKey := "edit"
-							if pv.gh.issueCommentPreview {
-								compModeRank = 1
-								compModeKey = "prev"
-							}
-							bodyHost := ui.Column(c.Key("issue-comp-body-host")).FillWidth().Padding(10, 14, 6, 14).Clip()
-							bProg, bDir := s.localRevealAnim(c, bodyHost, "issue-comp-mode-anim", fmt.Sprintf("iss:%d:%s", detail.Number, compModeKey), compModeRank, 170*time.Millisecond, reduceMotion)
-							bodyHost.Children(func() {
-								inner := ui.Column(c.Key("issue-comp-inner-" + compModeKey)).FillWidth()
-								if bProg < 0.999 {
-									inner.Translate((1-bProg)*10*bDir, 0).Opacity(0.25 + 0.75*bProg)
-								}
-								inner.Children(func() {
-									if pv.gh.issueCommentPreview {
-										ui.Box(c).FillWidth().MinHeight(58).Padding(2, 0).Children(func() {
-											if strings.TrimSpace(pv.gh.issueCommentDraft) == "" {
-												ui.Text(c, s.tr("Empty Markdown document")).FontSize(12).TextColor(p.TextSubtle)
-											} else {
-												s.chatMarkdown(c, t, fmt.Sprintf("issue-draft-prev-%d", detail.Number), pv.gh.issueCommentDraft, lmarkdown.MarkdownProps{
-													Variant:    lmarkdown.Default,
-													FontSize:   12.5,
-													LineHeight: 1.56,
-												})
-											}
-										})
-									} else {
-										glassTextArea(c.Key("issue-comment-ta"), p, &pv.gh.issueCommentDraft).
-											Placeholder(s.tr("Write a comment or review in Markdown…")).PlaceholderColor(p.TextSubtle).
-											Label(s.tr("Comment")).FillWidth().Lines(2, 6).Padding(2, 0).
-											FontSize(13).LineHeight(1.55).TextColor(p.Text).FocusRing(false).
-											OnTextKey(func(key ui.TextKey) bool {
-												if key.Key == ui.KeyEnter && key.Mods == ui.Cmd && strings.TrimSpace(pv.gh.issueCommentDraft) != "" && !pv.gh.issueCommentSending {
-													s.submitIssueComment(t.ID, pv, detail.Number)
-													return true
-												}
-												return false
-											})
-									}
-								})
-							})
-
-							ui.Row(c).FillWidth().Padding(4, 12, 10, 14).Gap(8).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, shortcut("↵")+" "+s.tr("Comment")).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.75))
-								ui.Spacer(c)
-								canSubmit := strings.TrimSpace(pv.gh.issueCommentDraft) != "" && !pv.gh.issueCommentSending
-								s.ghComposerSubmitBtn(c, p, "issue-comment-submit", s.tr("Comment"), canSubmit, pv.gh.issueCommentSending, func() {
-									s.submitIssueComment(t.ID, pv, detail.Number)
-								})
-							})
-						})
-					})
+				ui.Text("@"+d.Author).Style(style.FontSize(11.5), style.FontWeight(540), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+				ui.Text(s.ghTime(d.CreatedAt)).Style(style.FontSize(11), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+				if d.Milestone != "" {
+					s.workspaceStatusChip(func() string { return d.Milestone }, func(p palette) (style.Color, style.Color) { return p.AccentSurface, p.Accent })
+				}
+				s.githubLabels(d.Labels)
+				ui.Spacer()
+				lobeBtn(s.pal, "issue-work-agent", s.trSig("Work on Issue"), btnOpts{Variant: action.Primary, Size: ltheme.Small, Icon: kubai.Sparkles()}).OnClick(func() {
+					s.dispatchPromptToSession(t.ID, buildIssueWorkPrompt(*d), fmt.Sprintf("已将 Issue #%d 派发给当前会话 Agent 处理", num))
 				})
 			})
 		})
 	})
+	s.githubDetailBody("issue", num, nav, ready, loading, "Loading issue…", "Unable to load issue", kubai.CircleAlert(), refresh, func() {
+		s.githubDetailScroll(fmt.Sprintf("issue-detail-scroll-%d", num), style.Padding(16, 20, 22, 20), func() {
+			s.githubDescription(t, fmt.Sprintf("issue-body-md-%d", num), func() string {
+				if d := detail.Get(); d != nil {
+					return d.Body
+				}
+				return ""
+			})
+			s.workspaceHairline()
+			comments := func() []app.GitHubComment {
+				if d := detail.Get(); d != nil {
+					return d.Comments
+				}
+				return nil
+			}
+			s.githubDiscussionHeader(kubai.MessageSquare(), "Discussion", func() int { return len(comments()) })
+			ui.Show(func() bool { return len(comments()) == 0 }, s.githubNoComments)
+			ui.For(comments, githubCommentKey, func(comment app.GitHubComment) {
+				s.githubComment(t, fmt.Sprintf("issue-%d-comment-%s", num, githubCommentKey(comment)), comment.Author, "", "", comment.CreatedAt, comment.Body)
+			})
+			s.githubComposer("issue", t, pv, num, &g.issueCommentDraft, &g.issueCommentPreview,
+				ghValue(pv, func(g *ghPanelState) bool { return g.issueCommentSending }), func() { s.submitIssueComment(t.ID, pv, num) })
+		})
+	})
 }
 
-// --- Shared Small Badge Renderers ---
-
-func prStateColor(p palette, state string, draft bool) ui.Color {
+func prStateColor(p palette, state string, draft bool) style.Color {
 	if draft {
 		return p.TextSubtle
 	}
@@ -2168,61 +1815,55 @@ func prStateColor(p palette, state string, draft bool) ui.Color {
 	}
 }
 
-func (s *desktop) renderPRStateBadge(c *ui.Context, p palette, state string, draft bool) {
-	lbl := s.tr("Open")
-	bg, fg := p.SuccessSurface.Alpha(0.85), p.Success
+func (s *desktop) renderPRStateBadge(state string, draft bool) {
+	label := "Open"
+	background := func(p palette) style.Color { return p.SuccessSurface }
 	switch {
 	case strings.EqualFold(state, "MERGED"):
-		lbl, bg, fg = s.tr("Merged"), p.AccentSurface.Alpha(0.85), p.Accent
+		label, background = "Merged", func(p palette) style.Color { return p.AccentSurface }
 	case strings.EqualFold(state, "CLOSED"):
-		lbl, bg, fg = s.tr("Closed"), p.DangerSurface.Alpha(0.85), p.Danger
+		label, background = "Closed", func(p palette) style.Color { return p.DangerSurface }
 	case draft:
-		lbl, bg, fg = s.tr("Draft"), p.Surface.Alpha(0.75), p.TextMuted
+		label, background = "Draft", func(p palette) style.Color { return p.Surface }
 	}
-	ui.Text(c, lbl).FontSize(10).FontWeight(620).TextColor(fg).
-		Padding(1.5, 7).Radius(999).Background(bg).SingleLine().Shrink(0)
+	s.workspaceStatusChip(s.trSig(label), func(p palette) (style.Color, style.Color) {
+		return background(p), prStateColor(p, state, draft && label == "Draft")
+	})
 }
 
-func (s *desktop) renderReviewDecisionChip(c *ui.Context, p palette, decision string) {
-	var lbl string
-	var bg, fg ui.Color
+func (s *desktop) renderReviewDecisionChip(decision string) {
 	switch strings.ToUpper(decision) {
 	case "APPROVED":
-		lbl, bg, fg = s.tr("Approved"), p.SuccessSurface.Alpha(0.85), p.Success
+		s.workspaceStatusChip(s.trSig("Approved"), func(p palette) (style.Color, style.Color) { return p.SuccessSurface, p.Success })
 	case "CHANGES_REQUESTED":
-		lbl, bg, fg = s.tr("Changes requested"), p.DangerSurface.Alpha(0.85), p.Danger
+		s.workspaceStatusChip(s.trSig("Changes requested"), func(p palette) (style.Color, style.Color) { return p.DangerSurface, p.Danger })
 	case "REVIEW_REQUIRED":
-		lbl, bg, fg = s.tr("Review required"), p.WarningSurface.Alpha(0.85), p.Warning
+		s.workspaceStatusChip(s.trSig("Review required"), func(p palette) (style.Color, style.Color) { return p.WarningSurface, p.Warning })
 	case "COMMENTED":
-		lbl, bg, fg = s.tr("Comment"), p.Surface.Alpha(0.65), p.TextMuted
-	default:
-		return
+		s.workspaceStatusChip(s.trSig("Comment"), func(p palette) (style.Color, style.Color) { return p.Surface, p.TextMuted })
 	}
-	ui.Text(c, lbl).FontSize(10).FontWeight(600).TextColor(fg).
-		Padding(1.5, 6.5).Radius(999).Background(bg).SingleLine().Shrink(0)
 }
 
-func (s *desktop) renderPRCheckSummaryPill(c *ui.Context, p palette, pr app.GitHubPRSummary) {
+func (s *desktop) renderPRCheckSummaryPill(pr app.GitHubPRSummary) {
 	total := pr.CheckPassCount + pr.CheckFailCount + pr.CheckPendingCount
 	if total == 0 {
 		return
 	}
-	var icon *ui.SVG
-	var bg, fg ui.Color
-	var txt string
+	icon, count := kubai.CircleCheck(), pr.CheckPassCount
+	colors := func(p palette) (style.Color, style.Color) { return p.SuccessSurface, p.Success }
 	switch pr.CheckSummary {
 	case "fail":
-		icon, bg, fg = kubai.CircleAlert(), p.DangerSurface.Alpha(0.88), p.Danger
-		txt = fmt.Sprintf("%d/%d", pr.CheckFailCount, total)
+		icon, count = kubai.CircleAlert(), pr.CheckFailCount
+		colors = func(p palette) (style.Color, style.Color) { return p.DangerSurface, p.Danger }
 	case "pending":
-		icon, bg, fg = kubai.Clock(), p.WarningSurface.Alpha(0.88), p.Warning
-		txt = fmt.Sprintf("%d/%d", pr.CheckPassCount, total)
-	default:
-		icon, bg, fg = kubai.CircleCheck(), p.SuccessSurface.Alpha(0.88), p.Success
-		txt = fmt.Sprintf("%d/%d", pr.CheckPassCount, total)
+		icon = kubai.Clock()
+		colors = func(p palette) (style.Color, style.Color) { return p.WarningSurface, p.Warning }
 	}
-	ui.Row(c).Gap(3.5).Padding(1.5, 6).Radius(999).AlignItems(ui.Center).Background(bg).Shrink(0).Children(func() {
-		ui.Icon(c, icon).FontSize(10).TextColor(fg)
-		ui.Text(c, txt).Font(p.CodeFont).FontFeatures("tnum").FontSize(10).FontWeight(620).TextColor(fg).SingleLine()
+	ui.Row().Style(style.Gap(3.5), style.Padding(1.5, 6), style.Radius(radiusPill), style.Align(style.Center), style.NoShrink(true), s.palStyle(func(p palette) style.Attr {
+		bg, fg := colors(p)
+		return style.Of(style.Background(bg.Alpha(0.88)), style.TextColor(fg), style.Font(p.CodeFont))
+	})).Children(func() {
+		ui.Icon(icon).Style(style.FontSize(10))
+		ui.Textf("%d/%d", count, total).Style(style.FontFeatures("tnum"), style.FontSize(10), style.FontWeight(620), style.SingleLine(true))
 	})
 }

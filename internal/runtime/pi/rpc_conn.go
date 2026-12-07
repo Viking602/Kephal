@@ -15,6 +15,7 @@ import (
 
 	"kephal/internal/platform"
 	"kephal/internal/runtime/stdio"
+	"kephal/internal/sandbox"
 )
 
 // Pi headless RPC transport (`pi --mode rpc`).
@@ -145,12 +146,12 @@ type rpcConn struct {
 	closeOnce      sync.Once
 }
 
-func openRPCConn(ctx context.Context, threadKey, launchSig string, resolved platform.ResolvedExecutable, cwd string, args, env []string) (*rpcConn, error) {
+func openRPCConn(ctx context.Context, threadKey, launchSig string, sb *sandbox.Policy, resolved platform.ResolvedExecutable, cwd string, args, env []string) (*rpcConn, error) {
 	full := make([]string, 0, len(resolved.PrefixArgs)+len(args))
 	full = append(full, resolved.PrefixArgs...)
 	full = append(full, args...)
 	life, closeLife := context.WithCancel(context.Background())
-	proc, err := stdio.Open(life, resolved.Path, cwd, full, env)
+	proc, err := stdio.OpenSandboxed(life, sb, resolved.Path, cwd, full, env)
 	if err != nil {
 		closeLife()
 		return nil, err

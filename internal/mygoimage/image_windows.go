@@ -28,6 +28,7 @@ type SharedBGRA struct {
 }
 
 func (s *SharedBGRA) Update(handle uintptr, id uint64, w, h int, fallback func()) {
+	imagesrc.Enable()
 	s.img.W, s.img.H = w, h
 	s.surface = scene.Surface{Format: scene.SurfaceBGRA, Native: handle, NativeID: id}
 	s.img.Surface = &s.surface

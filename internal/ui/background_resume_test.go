@@ -119,7 +119,7 @@ func TestBackgroundHiddenAndRestoreNoCatchUpExplosion(t *testing.T) {
 	}
 	s.useSnapshot("th-bg", initialSnap)
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, c := newTesterWithContext(s.view, 1280, 820, ui.TesterOptions{Now: now})
 	tt.Frame()
 	if !tt.HasText("Initial") {
 		t.Fatalf("expected foreground streaming to begin pacing initial text, got %v", tt.Texts())
@@ -147,7 +147,7 @@ func TestBackgroundHiddenAndRestoreNoCatchUpExplosion(t *testing.T) {
 			OutputTokens: 1850, TotalTokens: 16850, TokensPerSec: 92.4, DurationMs: 20000,
 		})},
 	}
-	s.useSnapshot("th-bg", bgSnap)
+	c.Post(func() { s.useSnapshot("th-bg", bgSnap) })
 	tt.Advance(10 * time.Second)
 
 	v := s.session("th-bg")
@@ -187,7 +187,7 @@ func TestBackgroundHiddenAndRestoreNoCatchUpExplosion(t *testing.T) {
 			OutputTokens: 2100, TotalTokens: 17100, TokensPerSec: 94.0, DurationMs: 22300,
 		})},
 	}
-	s.useSnapshot("th-bg", doneSnap)
+	c.Post(func() { s.useSnapshot("th-bg", doneSnap) })
 	tt.Advance(5 * time.Second)
 
 	// Restore after run completed in background: must already be settled (settleDone),
@@ -204,40 +204,44 @@ func TestBackgroundHiddenAndRestoreNoCatchUpExplosion(t *testing.T) {
 		t.Fatal("completed background entry must not remain in v.entryRevealing after restore")
 	}
 	tt.Advance(350 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("restored completed turn must settle to 0 FPS without replaying stale animations")
 	}
 
 	// Verify unfocused occluded return-to-focus (Windows covered behind maximized window:
 	// SetWindowActive(false), not minimized) also snaps cleanly without catch-up replay.
 	run2Start := now.Add(20 * time.Second)
-	s.useSnapshot("th-bg", domain.Snapshot{
-		Projects: initialSnap.Projects,
-		Threads:  initialSnap.Threads,
-		Runs: []domain.Run{
-			doneSnap.Runs[0],
-			{ID: "run-2", ThreadID: "th-bg", Kind: "agent", State: domain.Running, Input: "Unfocused test", StartedAt: run2Start},
-		},
-		Timeline: append(append([]domain.Entry(nil), doneSnap.Timeline...),
-			domain.Entry{Seq: 5, ID: "e-u2", RunID: "run-2", Kind: "user", Text: "Unfocused test"},
-			domain.Entry{Seq: 6, ID: "e-a2", RunID: "run-2", Kind: "assistant", Title: "Codex", Status: "inProgress", Text: "Start"},
-		),
+	c.Post(func() {
+		s.useSnapshot("th-bg", domain.Snapshot{
+			Projects: initialSnap.Projects,
+			Threads:  initialSnap.Threads,
+			Runs: []domain.Run{
+				doneSnap.Runs[0],
+				{ID: "run-2", ThreadID: "th-bg", Kind: "agent", State: domain.Running, Input: "Unfocused test", StartedAt: run2Start},
+			},
+			Timeline: append(append([]domain.Entry(nil), doneSnap.Timeline...),
+				domain.Entry{Seq: 5, ID: "e-u2", RunID: "run-2", Kind: "user", Text: "Unfocused test"},
+				domain.Entry{Seq: 6, ID: "e-a2", RunID: "run-2", Kind: "assistant", Title: "Codex", Status: "inProgress", Text: "Start"},
+			),
+		})
 	})
 	tt.Frame()
 	tt.SetWindowActive(false)
 	tt.Frame()
 	unfocusedBody := "Start " + strings.Repeat("后台未获焦窗口被其他全屏应用遮挡期间生成的文本内容。", 40) + " UNFOCUSED_TAIL_OK"
-	s.useSnapshot("th-bg", domain.Snapshot{
-		Projects: initialSnap.Projects,
-		Threads:  initialSnap.Threads,
-		Runs: []domain.Run{
-			doneSnap.Runs[0],
-			{ID: "run-2", ThreadID: "th-bg", Kind: "agent", State: domain.Running, Input: "Unfocused test", StartedAt: run2Start},
-		},
-		Timeline: append(append([]domain.Entry(nil), doneSnap.Timeline...),
-			domain.Entry{Seq: 5, ID: "e-u2", RunID: "run-2", Kind: "user", Text: "Unfocused test"},
-			domain.Entry{Seq: 6, ID: "e-a2", RunID: "run-2", Kind: "assistant", Title: "Codex", Status: "inProgress", Text: unfocusedBody},
-		),
+	c.Post(func() {
+		s.useSnapshot("th-bg", domain.Snapshot{
+			Projects: initialSnap.Projects,
+			Threads:  initialSnap.Threads,
+			Runs: []domain.Run{
+				doneSnap.Runs[0],
+				{ID: "run-2", ThreadID: "th-bg", Kind: "agent", State: domain.Running, Input: "Unfocused test", StartedAt: run2Start},
+			},
+			Timeline: append(append([]domain.Entry(nil), doneSnap.Timeline...),
+				domain.Entry{Seq: 5, ID: "e-u2", RunID: "run-2", Kind: "user", Text: "Unfocused test"},
+				domain.Entry{Seq: 6, ID: "e-a2", RunID: "run-2", Kind: "assistant", Title: "Codex", Status: "inProgress", Text: unfocusedBody},
+			),
+		})
 	})
 	// 1. Unfocused on a visible monitor (SetWindowActive(false), not hidden, normal 60Hz frames):
 	// streaming MUST continue making smooth progress in the background (never frozen).
@@ -251,8 +255,11 @@ func TestBackgroundHiddenAndRestoreNoCatchUpExplosion(t *testing.T) {
 
 	// 2. Unfocused & DWM-occluded behind a maximized window (frame loop stalled >= 1s):
 	// returning focus must snap cleanly to the full text with zero catch-up burst.
-	s.lastViewFrameAt = s.lastViewFrameAt.Add(-1200 * time.Millisecond)
-	s.lastViewWallAt = s.lastViewWallAt.Add(-1200 * time.Millisecond)
+	c.Post(func() {
+		s.lastViewFrameAt = s.lastViewFrameAt.Add(-1200 * time.Millisecond)
+		s.lastViewWallAt = s.lastViewWallAt.Add(-1200 * time.Millisecond)
+	})
+	tt.Frame()
 	tt.SetWindowActive(true)
 	tt.Frame()
 	if !tt.HasText("UNFOCUSED_TAIL_OK") {
@@ -313,12 +320,12 @@ func TestBackgroundSessionStreamsContinuouslyAndSwitchesBackWithoutBulkDump(t *t
 			{Seq: 2, ID: "a-m1", RunID: runA.ID, Kind: "assistant", Title: "AGY", Status: "inProgress", Text: "正在分析项目结构…"},
 		},
 	})
-	tt := ui.NewTester(s.view, 1280, 840)
+	tt, c := newTesterWithContext(s.view, 1280, 840, ui.TesterOptions{Now: now})
 	tt.Frame()
 	tt.Advance(180 * time.Millisecond)
 
 	// Step 2: Switch to Session B while Session A keeps running in the background.
-	s.selectThread(thB)
+	c.Post(func() { s.selectThread(thB) })
 	bgText := "正在分析项目结构…\n\n" + strings.Repeat("后台会话持续流式输出的消息内容，切换回来时应立即呈现在最新位置。", 18) + " BG_STREAM_LIVE_TAIL"
 	askAppr := domain.Approval{
 		ID:        "appr-ask-a1",
@@ -330,24 +337,26 @@ func TestBackgroundSessionStreamsContinuouslyAndSwitchesBackWithoutBulkDump(t *t
 		State:     "pending",
 		ExpiresAt: now.Add(8 * time.Minute),
 	}
-	s.useSnapshot(thB.ID, domain.Snapshot{
-		Projects: []domain.Project{proj},
-		Threads:  []domain.Thread{thA, thB},
-		Runs:     []domain.Run{runA},
-		Timeline: []domain.Entry{
-			{Seq: 1, ID: "b-u1", RunID: "run-b1", Kind: "user", Text: "Session B hello"},
-			{Seq: 2, ID: "b-m1", RunID: "run-b1", Kind: "assistant", Title: "Codex", Status: "completed", Text: "Session B reply"},
-		},
-		ExtraTimelines: map[string]domain.ThreadTimeline{
-			thA.ID: {
-				Entries: []domain.Entry{
-					{Seq: 1, ID: "a-u1", RunID: runA.ID, Kind: "user", Text: runA.Input},
-					{Seq: 2, ID: "a-t1", RunID: runA.ID, Kind: "tool", Title: "mcp__kephal__ask_user", Status: "inProgress", Text: `{"questions":[{"header":"范围","question":"需要修改哪些模块？"}]}`},
-					{Seq: 3, ID: "a-m1", RunID: runA.ID, Kind: "assistant", Title: "AGY", Status: "inProgress", Text: bgText},
+	c.Post(func() {
+		s.useSnapshot(thB.ID, domain.Snapshot{
+			Projects: []domain.Project{proj},
+			Threads:  []domain.Thread{thA, thB},
+			Runs:     []domain.Run{runA},
+			Timeline: []domain.Entry{
+				{Seq: 1, ID: "b-u1", RunID: "run-b1", Kind: "user", Text: "Session B hello"},
+				{Seq: 2, ID: "b-m1", RunID: "run-b1", Kind: "assistant", Title: "Codex", Status: "completed", Text: "Session B reply"},
+			},
+			ExtraTimelines: map[string]domain.ThreadTimeline{
+				thA.ID: {
+					Entries: []domain.Entry{
+						{Seq: 1, ID: "a-u1", RunID: runA.ID, Kind: "user", Text: runA.Input},
+						{Seq: 2, ID: "a-t1", RunID: runA.ID, Kind: "tool", Title: "mcp__kephal__ask_user", Status: "inProgress", Text: `{"questions":[{"header":"范围","question":"需要修改哪些模块？"}]}`},
+						{Seq: 3, ID: "a-m1", RunID: runA.ID, Kind: "assistant", Title: "AGY", Status: "inProgress", Text: bgText},
+					},
 				},
 			},
-		},
-		Approvals: []domain.Approval{askAppr},
+			Approvals: []domain.Approval{askAppr},
+		})
 	})
 	tt.Frame()
 
@@ -369,7 +378,7 @@ func TestBackgroundSessionStreamsContinuouslyAndSwitchesBackWithoutBulkDump(t *t
 	// Step 3: Switch BACK to Session A (WITHOUT waiting for another snapshot RPC!).
 	// On the VERY FIRST FRAME, the background-streamed tail and interactive multi-select
 	// question card must already be visible immediately (zero bulk-dump wait).
-	s.selectThread(thA)
+	c.Post(func() { s.selectThread(thA) })
 	tt.Frame()
 	if !tt.HasText("BG_STREAM_LIVE_TAIL") {
 		t.Fatalf("expected background-streamed text immediately on frame 0 after switching back to Session A, texts=%v", tt.Texts())
@@ -404,40 +413,42 @@ func TestSessionSwitchShowsLatestAfterReadingHistory(t *testing.T) {
 			v.history = append(v.history, domain.Entry{Seq: int64(i + 1), ID: id, RunID: id, Kind: "input", Text: id})
 		}
 		v.timelineLoaded = true
+		v.historyRevision++
+		v.syncTimelineSignals("")
 	}
 
-	tt := ui.NewTester(s.view, 1280, 840)
+	tt, c := newTesterWithContext(s.view, 1280, 840)
 	assertPosition := func(thread domain.Thread, atEnd bool) {
 		t.Helper()
 		if s.selected != thread.ID {
 			t.Fatalf("expected session %q selected, got %q", thread.ID, s.selected)
 		}
-		if got := s.session(thread.ID).list.AtEnd(); got != atEnd || tt.HasText(thread.ID+" message 39") != atEnd || tt.HasText(thread.ID+" message 00") == atEnd {
+		if got := !s.session(thread.ID).canScrollToBottom(); got != atEnd || tt.HasText(thread.ID+" message 39") != atEnd || tt.HasText(thread.ID+" message 00") == atEnd {
 			t.Fatalf("session %q should show atEnd=%v, got %v; texts=%v", thread.ID, atEnd, got, tt.Texts())
 		}
 	}
 
-	s.selectThread(a)
+	c.Post(func() { s.selectThread(a) })
 	tt.Frame()
-	s.session(a.ID).list.ScrollTo(0, ui.Start)
-	tt.Frame()
-	assertPosition(a, false)
-
-	s.selectThread(a)
+	c.Post(func() { s.session(a.ID).timelineScroll.ScrollTo(0, 0) })
 	tt.Frame()
 	assertPosition(a, false)
 
-	s.selectThread(b)
+	c.Post(func() { s.selectThread(a) })
+	tt.Frame()
+	assertPosition(a, false)
+
+	c.Post(func() { s.selectThread(b) })
 	tt.Frame()
 	assertPosition(b, true)
-	s.session(b.ID).list.ScrollTo(0, ui.Start)
+	c.Post(func() { s.session(b.ID).timelineScroll.ScrollTo(0, 0) })
 	tt.Frame()
 	assertPosition(b, false)
 
-	s.navBack()
+	c.Post(s.navBack)
 	tt.Frame()
 	assertPosition(a, true)
-	s.navForward()
+	c.Post(s.navForward)
 	tt.Frame()
 	assertPosition(b, true)
 }
@@ -473,31 +484,41 @@ func TestMinimizeRestoreKeepsConversationScrollPosition(t *testing.T) {
 			}
 			s.useSnapshot(s.selected, snap)
 			v := s.session(s.selected)
-			tt := ui.NewTester(s.view, 1120, 740)
+			tt, c := newTesterWithContext(s.view, 1120, 740)
 			tt.Frame()
 			settleTesterFrames(tt, time.Second)
 			var historyY float32
 			if tc.readHistory {
-				v.list.ScrollTo(10, ui.Start)
+				c.Post(func() { v.timelineScroll.ScrollTo(0, 0) })
 				tt.Frame()
-				tt.Scroll(700, 300, 0, 27)
-				r, ok := tt.Find("message-10")
+				viewport, ok := tt.Find(s.tr("Conversation"))
 				if !ok {
-					t.Fatal("history row is missing before minimize")
+					t.Fatal("conversation is missing before minimize")
 				}
-				historyY = r.Y
+				foundHistory := false
+				for i := 0; i < 30; i++ {
+					if r, found := tt.Find("message-10"); found && r.Y >= viewport.Y && r.Y < viewport.Y+viewport.H/2 {
+						historyY = r.Y
+						foundHistory = true
+						break
+					}
+					tt.Scroll(viewport.Center(), 0, 120)
+				}
+				if !foundHistory {
+					t.Fatal("could not scroll to the history row before minimize")
+				}
 			}
 			assertPosition := func(phase string, atLatest bool) {
 				t.Helper()
 				scroll := v.timelineScroll
-				if scroll == nil || scroll.MaxY <= 0 {
+				if scroll == nil || scroll.MaxY() <= 0 {
 					t.Fatalf("%s: expected a scrollable conversation", phase)
 				}
-				if end, jump := v.list.AtEnd(), tt.HasText(s.tr("Scroll to bottom")); end != atLatest || jump == atLatest {
-					t.Fatalf("%s: atEnd=%v jump=%v, want atEnd=%v; offset %.1f of %.1f", phase, end, jump, atLatest, scroll.Y, scroll.MaxY)
+				if end, jump := !v.canScrollToBottom(), tt.HasText(s.tr("Scroll to bottom")); end != atLatest || jump == atLatest {
+					t.Fatalf("%s: atEnd=%v jump=%v, want atEnd=%v; offset %.1f of %.1f", phase, end, jump, atLatest, scroll.Y(), scroll.MaxY())
 				}
 				if atLatest {
-					if gap := scroll.MaxY - scroll.Y; gap > 1 {
+					if gap := scroll.MaxY() - scroll.Y(); gap > 1 {
 						t.Fatalf("%s: %.1f pixels short of the latest message", phase, gap)
 					}
 					return
@@ -511,24 +532,24 @@ func TestMinimizeRestoreKeepsConversationScrollPosition(t *testing.T) {
 			if !tc.resizeBeforeHide {
 				tt.SetWindowHidden(true)
 			}
-			tt.SetSize(1, 1)
+			tt.Resize(1, 1)
 			if tc.resizeBeforeHide {
 				tt.SetWindowHidden(true)
 			}
 			if tc.appendHidden {
 				snap.Timeline = append(snap.Timeline, domain.Entry{Seq: 37, ID: "tail", RunID: "message-35", Kind: "assistant", Status: "completed", Text: strings.Repeat("Background output.\n\n", 40)})
 				snap.Runs = queue
-				s.useSnapshot(s.selected, snap)
+				c.Post(func() { s.useSnapshot(s.selected, snap) })
 			}
 			tt.Frame()
 			tt.Advance(time.Second)
-			tt.SetSize(1120, 740)
-			s.onWindowRestored()
+			tt.Resize(1120, 740)
+			c.Post(s.onWindowRestored)
 			tt.SetWindowHidden(false)
 			assertPosition("first visible frame", !tc.readHistory)
 			tt.SetWindowActive(true)
 			for i := 0; i < 20; i++ {
-				tt.Advance(16 * time.Millisecond)
+				tt.Frame()
 				assertPosition("restored", !tc.readHistory)
 			}
 			if tc.readHistory {

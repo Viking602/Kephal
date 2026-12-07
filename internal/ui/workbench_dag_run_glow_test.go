@@ -13,9 +13,9 @@ import (
 	"kephal/internal/tern"
 )
 
-// rynFixRunDesktop shows the ryn_fix canvas with a run attached in which n1 has
-// finished (firing `pushed`), n2 runs and the rest wait.
-func rynFixRunDesktop(t *testing.T, theme, appearance string, reduceMotion bool) (*desktop, *ui.Tester) {
+// rynFixRunDesktop shows the ryn_fix canvas with a run attached. Node n1
+// finished (firing `pushed`) and n2 has the specified state.
+func rynFixRunDesktop(t *testing.T, theme, appearance string, reduceMotion bool, activeNodeState tern.NodeExecState) (*desktop, *ui.Tester, *ui.Context) {
 	t.Helper()
 	s := demoDesktop()
 	s.snapshot.Runs = nil
@@ -34,15 +34,15 @@ func rynFixRunDesktop(t *testing.T, theme, appearance string, reduceMotion bool)
 		Run: store.DAGRunRecord{ID: "run-glow", WorkflowID: "ryn_fix", State: string(tern.RunRunning)},
 		Nodes: []store.DAGNodeStateRecord{
 			{NodeID: "n1", State: string(tern.NodeDone), LastPortsJSON: `["pushed"]`},
-			{NodeID: "n2", State: string(tern.NodeRunning)},
+			{NodeID: "n2", State: string(activeNodeState)},
 			{NodeID: "n3", State: string(tern.NodePending)},
 			{NodeID: "n4", State: string(tern.NodePending)},
 			{NodeID: "n5", State: string(tern.NodePending)},
 		},
 	}
-	tt := ui.NewTester(s.view, 1600, 980)
+	tt, c := newTesterWithContext(s.view, 1600, 980)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: reduceMotion, TextScale: 1})
-	return s, tt
+	return s, tt, c
 }
 
 // dagHaloContrast is how far the pixels just above node id's card differ from
@@ -88,7 +88,7 @@ func TestDAGRunningNodeGlowsAcrossThemes(t *testing.T) {
 		{"graphite", "dark"}, {"graphite", "light"},
 	} {
 		name := th.theme + "/" + th.appearance
-		s, tt := rynFixRunDesktop(t, th.theme, th.appearance, true)
+		s, tt, _ := rynFixRunDesktop(t, th.theme, th.appearance, true, tern.NodeRunning)
 		for i := 0; i < 4; i++ {
 			tt.Frame()
 		}
@@ -108,7 +108,7 @@ func TestDAGRunningNodeGlowsAcrossThemes(t *testing.T) {
 			t.Fatalf("%s: running halo contrast %.1f vs idle card %.1f; want a clearly visible halo", name, run, idle)
 		}
 		// Reduce motion: a static highlight that asks for no frames.
-		if tt.FramePending() {
+		if tt.FrameRequested() || tt.Timers() > 0 {
 			t.Fatalf("%s: a static running highlight must not keep redrawing", name)
 		}
 	}
@@ -118,8 +118,12 @@ func TestDAGRunningNodeGlowsAcrossThemes(t *testing.T) {
 // the node runs, eases out over 200 ms when it ends, and the idle canvas then
 // asks for no frames at all.
 func TestDAGRunningNodeGlowTransitionsAndIdlesOut(t *testing.T) {
-	s, tt := rynFixRunDesktop(t, "spring-missive", "dark", false)
+	s, tt, c := rynFixRunDesktop(t, "spring-missive", "dark", false, tern.NodePending)
 	d := &s.workbench.dag
+	c.Post(func() {
+		d.activeRun.Nodes[1].State = string(tern.NodeRunning)
+		s.bumpDAG()
+	})
 	tt.Frame()
 	if got := d.runGlowAmount("n2"); got != 0 {
 		t.Fatalf("glow must start at 0 on its first frame, got %.2f", got)
@@ -133,7 +137,8 @@ func TestDAGRunningNodeGlowTransitionsAndIdlesOut(t *testing.T) {
 	if got := d.runGlowAmount("n2"); got != 1 {
 		t.Fatalf("glow settled = %.2f, want 1", got)
 	}
-	if !d.runGlowPulse || !tt.FramePending() {
+	// Canvas paint can request a timed repaint at its ambient rate.
+	if !d.runGlowPulse || (!tt.FrameRequested() && tt.Timers() == 0) {
 		t.Fatal("a running node breathes: expected ambient frames while it runs")
 	}
 	// The pulse repaints without rebuilding or re-routing.
@@ -148,7 +153,10 @@ func TestDAGRunningNodeGlowTransitionsAndIdlesOut(t *testing.T) {
 		t.Fatal("repainting the pulse must reuse the cached routes")
 	}
 	// The run moves on: n2 finished, nothing runs.
-	d.activeRun.Nodes[1].State = string(tern.NodeDone)
+	c.Post(func() {
+		d.activeRun.Nodes[1].State = string(tern.NodeDone)
+		s.bumpDAG()
+	})
 	tt.Frame()
 	if got := d.runGlowAmount("n2"); got != 1 || d.runGlowPulse {
 		t.Fatalf("glow must ease out from 1 without pulsing, got %.2f pulse=%v", got, d.runGlowPulse)
@@ -162,14 +170,14 @@ func TestDAGRunningNodeGlowTransitionsAndIdlesOut(t *testing.T) {
 	if got := d.runGlowAmount("n2"); got != 0 || len(d.runGlow) != 0 {
 		t.Fatalf("glow must be gone after 300ms, got %.2f (%d anims)", got, len(d.runGlow))
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() || tt.Timers() > 0 {
 		t.Fatal("an idle canvas (nothing running) must ask for no frames")
 	}
 }
 
 // The edge that fed the running node is lit; the others are not.
 func TestDAGRunningNodeLightsItsIncomingEdge(t *testing.T) {
-	s, tt := rynFixRunDesktop(t, "spring-missive", "dark", true)
+	s, tt, _ := rynFixRunDesktop(t, "spring-missive", "dark", true, tern.NodeRunning)
 	for i := 0; i < 3; i++ {
 		tt.Frame()
 	}

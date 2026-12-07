@@ -1031,3 +1031,28 @@ func TestPairingWaitsForClientBeforeClosingHostSocket(t *testing.T) {
 		t.Fatalf("SAS/PeerID mismatch: client=%+v host=%+v", cliRes, hostRes)
 	}
 }
+
+// A frame can arrive before the receiving side calls OnMessage (the host
+// announces the socket as open before its handler runs). It must reach the
+// first handler, in order, and only once.
+func TestVirtualWSKeepsFramesUntilFirstHandler(t *testing.T) {
+	var l virtualWSListeners
+	buf := []byte("first")
+	l.deliverMessage(buf, false)
+	copy(buf, "XXXXX") // the reader may reuse its frame buffer
+	l.deliverMessage([]byte{1, 2}, true)
+
+	var got []string
+	l.OnMessage(func(data []byte, isBin bool) { got = append(got, fmt.Sprintf("%q/%v", data, isBin)) })
+	var second []string
+	l.OnMessage(func(data []byte, _ bool) { second = append(second, string(data)) })
+	l.deliverMessage([]byte("third"), false)
+
+	want := []string{`"first"/false`, `"\x01\x02"/true`, `"third"/false`}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("first handler got %v, want %v", got, want)
+	}
+	if fmt.Sprint(second) != "[third]" {
+		t.Fatalf("later handler got %v, want only frames after it registered", second)
+	}
+}

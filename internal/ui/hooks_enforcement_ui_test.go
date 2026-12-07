@@ -47,7 +47,7 @@ func TestSettingsHooksEnforcementAndActiveHooks(t *testing.T) {
 		s.prefs.Appearance = "light"
 		s.openSettings(6, "")
 		s.ext = extUIState{loaded: true, subTab: 3, state: state}
-		tt := ui.NewTester(s.view, 1280, 1400)
+		tt, view := newUITesterWithContext(s.view, 1280, 1400)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
 		for _, want := range []string{
@@ -65,9 +65,10 @@ func TestSettingsHooksEnforcementAndActiveHooks(t *testing.T) {
 			}
 		}
 
-		s.ext.agentFilterRT = "claude"
-		tt = ui.NewTester(s.view, 1280, 1400)
-		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+		view.Post(func() {
+			s.ext.agentFilterRT = "claude"
+			s.bumpExt()
+		})
 		tt.Frame()
 		for _, want := range []string{s.tr("Kephal managed"), s.tr("Project"), "context-mode", s.tr("Host CLI")} {
 			if !tt.HasText(want) {
@@ -114,6 +115,9 @@ func TestHostImportLiveStates(t *testing.T) {
 				if !tt.HasText(w) {
 					t.Fatalf("lang=%s hostTab=%d missing %q, texts=%v", lang, tc.hostTab, w, tt.Texts())
 				}
+			}
+			if sw, ok := tt.AccessByRole(ui.RoleSwitch, s.tr("Follow host config live")); !ok || !sw.Checked || sw.Disabled {
+				t.Fatalf("lang=%s hostTab=%d expected the enabled live follow switch, got %+v", lang, tc.hostTab, sw)
 			}
 		}
 	}

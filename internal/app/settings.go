@@ -177,6 +177,7 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 	clean.Relay = domain.NormalizeRelayConfig(settings.Relay)
 	clean.CLITerminal = domain.NormalizeCLITerminalConfig(settings.CLITerminal)
 	clean.Storage = domain.NormalizeStorageConfig(settings.Storage)
+	clean.Sandbox = domain.NormalizeSandboxConfig(settings.Sandbox)
 
 	// Codex login & native models are always shared by default across OpenAI Responses runtimes.
 	bridge := true
@@ -295,6 +296,9 @@ func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, erro
 	if err != nil {
 		return SettingsState{}, err
 	}
+	// The sandbox section is owned by sandbox.config.save; a generic settings save
+	// from a stale UI draft must never silently weaken the user's isolation choice.
+	clean.Sandbox = a.runtimeSettings().Sandbox.Clone()
 	if err := SaveRuntimeSettings(a.dataDir, clean); err != nil {
 		return SettingsState{}, err
 	}

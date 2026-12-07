@@ -61,11 +61,12 @@ func TestFrostedGlassHierarchyAndReduceTransparency(t *testing.T) {
 			tt.Frame()
 			// Scroll to middle so messages & code blocks sit underneath BOTH the top frosted
 			// session header AND the bottom frosted composer + jump pill!
-			s.session(s.selected).list.ScrollTo(1, ui.Start)
+			scroll := s.session(s.selected).timelineScroll
+			scroll.ScrollTo(0, scroll.MaxY()/2)
 			tt.Frame()
 			tt.Advance(220 * time.Millisecond)
 
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("%s/%s idle frosted workbench must settle strictly to 0 FPS", tc.theme, tc.appearance)
 			}
 			glassImg := tt.Image()
@@ -73,7 +74,7 @@ func TestFrostedGlassHierarchyAndReduceTransparency(t *testing.T) {
 			// Verify ReduceTransparency cleanly switches frosted panes to crisp opaque fallbacks.
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, ReduceTransparency: true, TextScale: 1})
 			tt.Frame()
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("%s/%s ReduceTransparency workbench must settle to 0 FPS", tc.theme, tc.appearance)
 			}
 			opaqueImg := tt.Image()
@@ -96,7 +97,7 @@ func TestFrostedGlassHierarchyAndReduceTransparency(t *testing.T) {
 
 			// Verify glass stays LIVE during active scrolling (never snaps opaque while moving!).
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, ReduceTransparency: false, TextScale: 1})
-			tt.Scroll(760, 420, 0, 120)
+			tt.Scroll(ui.Point{X: 760, Y: 420}, 0, 120)
 			v := s.session(s.selected)
 			if v.scrollUntil.IsZero() {
 				t.Fatalf("%s/%s expected scroll tracking to register active scroll", tc.theme, tc.appearance)
@@ -231,11 +232,12 @@ func TestGlassTransparencySliderAndScaling(t *testing.T) {
 	for _, appearance := range []string{"light", "dark"} {
 		t.Run(appearance, func(t *testing.T) {
 			s := buildScene(appearance)
-			tt := ui.NewTester(s.view, 1360, 860)
+			tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, ReduceTransparency: false, TextScale: 1})
 			tt.Frame()
-			s.session(s.selected).list.ScrollTo(1, ui.Start)
+			scroll := s.session(s.selected).timelineScroll
+			viewContext.Post(func() { scroll.ScrollTo(0, scroll.MaxY()/2) })
 			tt.Frame()
 			tt.Advance(220 * time.Millisecond)
 
@@ -243,19 +245,19 @@ func TestGlassTransparencySliderAndScaling(t *testing.T) {
 			img60 := tt.Image()
 
 			// Capture 0% (solid opaque)
-			s.prefs.setGlassTransparency(0)
+			viewContext.Post(func() { s.setGlassTransparencyPref(0) })
 			tt.Frame()
 			tt.Advance(220 * time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("%s 0%% glass must settle strictly to 0 FPS", appearance)
 			}
 			img0 := tt.Image()
 
 			// Capture 100% (crystal clear)
-			s.prefs.setGlassTransparency(100)
+			viewContext.Post(func() { s.setGlassTransparencyPref(100) })
 			tt.Frame()
 			tt.Advance(220 * time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("%s 100%% glass must settle strictly to 0 FPS", appearance)
 			}
 			img100 := tt.Image()
@@ -284,8 +286,10 @@ func TestGlassTransparencySliderAndScaling(t *testing.T) {
 
 			// 4. Open Settings -> General & Appearance, inspect slider, 100% readout, Reset button,
 			// AND verify the Settings modal sheet itself responds live to GlassLevel (0% vs 60% vs 100%).
-			s.settings = true
-			s.settingsTab = 0
+			viewContext.Post(func() {
+				s.setSettingsTab(0)
+				s.setSettingsOpen(true)
+			})
 			tt.Frame()
 			tt.Advance(240 * time.Millisecond)
 
@@ -309,16 +313,16 @@ func TestGlassTransparencySliderAndScaling(t *testing.T) {
 			if _, ok := tt.Find("60%"); !ok {
 				t.Fatalf("%s expected readout to update back to 60%% after reset", appearance)
 			}
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("%s settings page after reset must settle strictly to 0 FPS", appearance)
 			}
 			settingsImg60 := tt.Image()
 
 			// Switch Settings sheet to 0% solid and verify Settings modal sheet + nav rail visibly change.
-			s.prefs.setGlassTransparency(0)
+			viewContext.Post(func() { s.setGlassTransparencyPref(0) })
 			tt.Frame()
 			tt.Advance(240 * time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("%s settings page at 0%% must settle strictly to 0 FPS", appearance)
 			}
 			settingsImg0 := tt.Image()
@@ -385,11 +389,11 @@ func TestNewSessionReturnPreservesHeaderTransparency(t *testing.T) {
 	}
 	s.applyCustomWallpaperPath(imported)
 	s.topToast = topToastState{} // clear transient wallpaper toast so its drop shadow doesn't overlap top of header
-	s.prefs.setWallpaperBlur(defaultWallpaperBlur)
+	s.setWallpaperBlurPref(defaultWallpaperBlur)
 
 	th1 := s.snapshot.Threads[0]
 	th2 := s.snapshot.Threads[1]
-	s.selected = th1.ID
+	s.setSelected(th1.ID)
 	s.session(th1.ID).history = []domain.Entry{
 		{Seq: 1, ID: "n-1", RunID: "r-1", Kind: "input", Text: "检查顶部透明状态"},
 		{Seq: 2, ID: "n-2", RunID: "r-1", Kind: "assistant", Status: "completed", Text: "返回会话时标题栏应保持透明玻璃态，不应闪烁为实心白色。"},
@@ -399,7 +403,7 @@ func TestNewSessionReturnPreservesHeaderTransparency(t *testing.T) {
 		{Seq: 2, ID: "n-4", RunID: "r-2", Kind: "assistant", Status: "completed", Text: "第二个会话内容。"},
 	}
 
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, ReduceTransparency: false, TextScale: 1})
 	tt.Frame()
@@ -425,7 +429,7 @@ func TestNewSessionReturnPreservesHeaderTransparency(t *testing.T) {
 	assertHeaderTranslucent("initial-settled", hdrBefore)
 
 	// 1. Switch to New Session (新建会话), let it settle, then switch back to th1 AND th2.
-	s.openNew()
+	viewContext.Post(func() { s.openNew() })
 	tt.Frame()
 	tt.Advance(300 * time.Millisecond)
 	if !s.composingNew {
@@ -433,7 +437,7 @@ func TestNewSessionReturnPreservesHeaderTransparency(t *testing.T) {
 	}
 
 	// Switch from New Session back to th1: Frame 1 MUST keep settled translucent header (stageAnim inactive).
-	s.selectThread(th1)
+	viewContext.Post(func() { s.selectThread(th1) })
 	tt.Frame()
 	if s.workbench.stageAnim.active {
 		t.Fatal("returning from New Session to an existing session must not activate stageAnim and bypass header glass")
@@ -447,10 +451,10 @@ func TestNewSessionReturnPreservesHeaderTransparency(t *testing.T) {
 	assertHeaderTranslucent("return-from-new-session-60ms", tt.Image())
 
 	// Also verify New Session -> a DIFFERENT session (th2) stays translucent on Frame 1.
-	s.openNew()
+	viewContext.Post(func() { s.openNew() })
 	tt.Frame()
 	tt.Advance(260 * time.Millisecond)
-	s.selectThread(th2)
+	viewContext.Post(func() { s.selectThread(th2) })
 	tt.Frame()
 	if s.workbench.stageAnim.active {
 		t.Fatal("switching from New Session to another session must not activate stageAnim")
@@ -458,10 +462,10 @@ func TestNewSessionReturnPreservesHeaderTransparency(t *testing.T) {
 	assertHeaderTranslucent("return-from-new-session-to-th2-frame1", tt.Image())
 
 	// 2. Also verify returning from Task Board -> Session stays translucent on Frame 1.
-	s.setWorkbenchMode(workbenchBoard)
+	viewContext.Post(func() { s.setWorkbenchMode(workbenchBoard) })
 	tt.Frame()
 	tt.Advance(260 * time.Millisecond)
-	s.selectThread(th1)
+	viewContext.Post(func() { s.selectThread(th1) })
 	tt.Frame()
 	if s.workbench.stageAnim.active {
 		t.Fatal("returning from Task Board to a session must not activate stageAnim")
@@ -503,7 +507,7 @@ func TestAppearanceTogglePreservesHeaderGlassWithoutOpaqueFlash(t *testing.T) {
 				t.Fatalf("import vivid wallpaper: %v", err)
 			}
 			s.applyCustomWallpaperPath(imported)
-			s.prefs.setWallpaperBlur(defaultWallpaperBlur)
+			s.setWallpaperBlurPref(defaultWallpaperBlur)
 		}
 
 		// Populate enough conversation content that text sits directly behind the
@@ -517,7 +521,6 @@ func TestAppearanceTogglePreservesHeaderGlassWithoutOpaqueFlash(t *testing.T) {
 		}
 		v := s.session(s.selected)
 		v.history = entries
-		v.list.FollowEnd = true
 
 		tt := ui.NewTester(s.view, 1360, 860)
 		tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
@@ -629,7 +632,7 @@ func TestHeaderGlassUniformAcrossWidthWithoutScopedBlurSeam(t *testing.T) {
 	}
 	s.applyCustomWallpaperPath(imported)
 	s.topToast = topToastState{} // clear transient wallpaper toast so its drop shadow doesn't overlap top of header
-	s.prefs.setWallpaperBlur(defaultWallpaperBlur)
+	s.setWallpaperBlurPref(defaultWallpaperBlur)
 
 	var entries []domain.Entry
 	for i := 1; i <= 10; i++ {
@@ -640,7 +643,6 @@ func TestHeaderGlassUniformAcrossWidthWithoutScopedBlurSeam(t *testing.T) {
 	}
 	v := s.session(s.selected)
 	v.history = entries
-	v.list.FollowEnd = true
 
 	tt := ui.NewTester(s.view, 1600, 900)
 	tt.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
@@ -716,7 +718,7 @@ func TestAppearanceToggleZeroDoubleRenderAcrossChromeAndComposer(t *testing.T) {
 			}
 			s.applyCustomWallpaperPath(imported)
 			s.topToast = topToastState{}
-			s.prefs.setWallpaperBlur(defaultWallpaperBlur)
+			s.setWallpaperBlurPref(defaultWallpaperBlur)
 		}
 
 		var entries []domain.Entry
@@ -735,7 +737,6 @@ func TestAppearanceToggleZeroDoubleRenderAcrossChromeAndComposer(t *testing.T) {
 		})
 		v := s.session(s.selected)
 		v.history = entries
-		v.list.FollowEnd = true
 		v.planCapsuleOpen = openPlanSheet
 
 		tt := ui.NewTester(s.view, 1360, 860)

@@ -4,6 +4,7 @@ import (
 	"math"
 	"unicode/utf8"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -21,90 +22,90 @@ const (
 )
 
 var boxArms = [128]uint8{
-	0x00: armL1 | armR1,                         // ─
-	0x01: armL2 | armR2,                         // ━
-	0x02: armU1 | armD1,                         // │
-	0x03: armU2 | armD2,                         // ┃
-	0x0c: armR1 | armD1,                         // ┌
-	0x0d: armR2 | armD1,                         // ┍
-	0x0e: armR1 | armD2,                         // ┎
-	0x0f: armR2 | armD2,                         // ┏
-	0x10: armL1 | armD1,                         // ┐
-	0x11: armL2 | armD1,                         // ┑
-	0x12: armL1 | armD2,                         // ┒
-	0x13: armL2 | armD2,                         // ┓
-	0x14: armR1 | armU1,                         // └
-	0x15: armR2 | armU1,                         // ┕
-	0x16: armR1 | armU2,                         // ┖
-	0x17: armR2 | armU2,                         // ┗
-	0x18: armL1 | armU1,                         // ┘
-	0x19: armL2 | armU1,                         // ┙
-	0x1a: armL1 | armU2,                         // ┚
-	0x1b: armL2 | armU2,                         // ┛
-	0x1c: armU1 | armD1 | armR1,                 // ├
-	0x1d: armU1 | armD1 | armR2,                 // ┝
-	0x1e: armU2 | armD1 | armR1,                 // ┞
-	0x1f: armU1 | armD2 | armR1,                 // ┟
-	0x20: armU2 | armD2 | armR1,                 // ┠
-	0x21: armU2 | armD1 | armR2,                 // ┡
-	0x22: armU1 | armD2 | armR2,                 // ┢
-	0x23: armU2 | armD2 | armR2,                 // ┣
-	0x24: armU1 | armD1 | armL1,                 // ┤
-	0x25: armU1 | armD1 | armL2,                 // ┥
-	0x26: armU2 | armD1 | armL1,                 // ┦
-	0x27: armU1 | armD2 | armL1,                 // ┧
-	0x28: armU2 | armD2 | armL1,                 // ┨
-	0x29: armU2 | armD1 | armL2,                 // ┩
-	0x2a: armU1 | armD2 | armL2,                 // ┪
-	0x2b: armU2 | armD2 | armL2,                 // ┫
-	0x2c: armL1 | armR1 | armD1,                 // ┬
-	0x2d: armL2 | armR1 | armD1,                 // ┭
-	0x2e: armL1 | armR2 | armD1,                 // ┮
-	0x2f: armL2 | armR2 | armD1,                 // ┯
-	0x30: armL1 | armR1 | armD2,                 // ┰
-	0x31: armL2 | armR1 | armD2,                 // ┱
-	0x32: armL1 | armR2 | armD2,                 // ┲
-	0x33: armL2 | armR2 | armD2,                 // ┳
-	0x34: armL1 | armR1 | armU1,                 // ┴
-	0x35: armL2 | armR1 | armU1,                 // ┵
-	0x36: armL1 | armR2 | armU1,                 // ┶
-	0x37: armL2 | armR2 | armU1,                 // ┷
-	0x38: armL1 | armR1 | armU2,                 // ┸
-	0x39: armL2 | armR1 | armU2,                 // ┹
-	0x3a: armL1 | armR2 | armU2,                 // ┺
-	0x3b: armL2 | armR2 | armU2,                 // ┻
-	0x3c: armL1 | armR1 | armU1 | armD1,         // ┼
-	0x3d: armL2 | armR1 | armU1 | armD1,         // ┽
-	0x3e: armL1 | armR2 | armU1 | armD1,         // ┾
-	0x3f: armL2 | armR2 | armU1 | armD1,         // ┿
-	0x40: armL1 | armR1 | armU2 | armD1,         // ╀
-	0x41: armL1 | armR1 | armU1 | armD2,         // ╁
-	0x42: armL1 | armR1 | armU2 | armD2,         // ╂
-	0x43: armL2 | armR1 | armU2 | armD1,         // ╃
-	0x44: armL1 | armR2 | armU2 | armD1,         // ╄
-	0x45: armL2 | armR1 | armU1 | armD2,         // ╅
-	0x46: armL1 | armR2 | armU1 | armD2,         // ╆
-	0x47: armL2 | armR2 | armU2 | armD1,         // ╇
-	0x48: armL2 | armR2 | armU1 | armD2,         // ╈
-	0x49: armL2 | armR1 | armU2 | armD2,         // ╉
-	0x4a: armL1 | armR2 | armU2 | armD2,         // ╊
-	0x4b: armL2 | armR2 | armU2 | armD2,         // ╋
-	0x6d: armR1 | armD1,                         // ╭
-	0x6e: armL1 | armD1,                         // ╮
-	0x6f: armL1 | armU1,                         // ╯
-	0x70: armR1 | armU1,                         // ╰
-	0x74: armL1,                                 // ╴
-	0x75: armU1,                                 // ╵
-	0x76: armR1,                                 // ╶
-	0x77: armD1,                                 // ╷
-	0x78: armL2,                                 // ╸
-	0x79: armU2,                                 // ╹
-	0x7a: armR2,                                 // ╺
-	0x7b: armD2,                                 // ╻
-	0x7c: armL1 | armR2,                         // ╼
-	0x7d: armU1 | armD2,                         // ╽
-	0x7e: armL2 | armR1,                         // ╾
-	0x7f: armU2 | armD1,                         // ╿
+	0x00: armL1 | armR1,                 // ─
+	0x01: armL2 | armR2,                 // ━
+	0x02: armU1 | armD1,                 // │
+	0x03: armU2 | armD2,                 // ┃
+	0x0c: armR1 | armD1,                 // ┌
+	0x0d: armR2 | armD1,                 // ┍
+	0x0e: armR1 | armD2,                 // ┎
+	0x0f: armR2 | armD2,                 // ┏
+	0x10: armL1 | armD1,                 // ┐
+	0x11: armL2 | armD1,                 // ┑
+	0x12: armL1 | armD2,                 // ┒
+	0x13: armL2 | armD2,                 // ┓
+	0x14: armR1 | armU1,                 // └
+	0x15: armR2 | armU1,                 // ┕
+	0x16: armR1 | armU2,                 // ┖
+	0x17: armR2 | armU2,                 // ┗
+	0x18: armL1 | armU1,                 // ┘
+	0x19: armL2 | armU1,                 // ┙
+	0x1a: armL1 | armU2,                 // ┚
+	0x1b: armL2 | armU2,                 // ┛
+	0x1c: armU1 | armD1 | armR1,         // ├
+	0x1d: armU1 | armD1 | armR2,         // ┝
+	0x1e: armU2 | armD1 | armR1,         // ┞
+	0x1f: armU1 | armD2 | armR1,         // ┟
+	0x20: armU2 | armD2 | armR1,         // ┠
+	0x21: armU2 | armD1 | armR2,         // ┡
+	0x22: armU1 | armD2 | armR2,         // ┢
+	0x23: armU2 | armD2 | armR2,         // ┣
+	0x24: armU1 | armD1 | armL1,         // ┤
+	0x25: armU1 | armD1 | armL2,         // ┥
+	0x26: armU2 | armD1 | armL1,         // ┦
+	0x27: armU1 | armD2 | armL1,         // ┧
+	0x28: armU2 | armD2 | armL1,         // ┨
+	0x29: armU2 | armD1 | armL2,         // ┩
+	0x2a: armU1 | armD2 | armL2,         // ┪
+	0x2b: armU2 | armD2 | armL2,         // ┫
+	0x2c: armL1 | armR1 | armD1,         // ┬
+	0x2d: armL2 | armR1 | armD1,         // ┭
+	0x2e: armL1 | armR2 | armD1,         // ┮
+	0x2f: armL2 | armR2 | armD1,         // ┯
+	0x30: armL1 | armR1 | armD2,         // ┰
+	0x31: armL2 | armR1 | armD2,         // ┱
+	0x32: armL1 | armR2 | armD2,         // ┲
+	0x33: armL2 | armR2 | armD2,         // ┳
+	0x34: armL1 | armR1 | armU1,         // ┴
+	0x35: armL2 | armR1 | armU1,         // ┵
+	0x36: armL1 | armR2 | armU1,         // ┶
+	0x37: armL2 | armR2 | armU1,         // ┷
+	0x38: armL1 | armR1 | armU2,         // ┸
+	0x39: armL2 | armR1 | armU2,         // ┹
+	0x3a: armL1 | armR2 | armU2,         // ┺
+	0x3b: armL2 | armR2 | armU2,         // ┻
+	0x3c: armL1 | armR1 | armU1 | armD1, // ┼
+	0x3d: armL2 | armR1 | armU1 | armD1, // ┽
+	0x3e: armL1 | armR2 | armU1 | armD1, // ┾
+	0x3f: armL2 | armR2 | armU1 | armD1, // ┿
+	0x40: armL1 | armR1 | armU2 | armD1, // ╀
+	0x41: armL1 | armR1 | armU1 | armD2, // ╁
+	0x42: armL1 | armR1 | armU2 | armD2, // ╂
+	0x43: armL2 | armR1 | armU2 | armD1, // ╃
+	0x44: armL1 | armR2 | armU2 | armD1, // ╄
+	0x45: armL2 | armR1 | armU1 | armD2, // ╅
+	0x46: armL1 | armR2 | armU1 | armD2, // ╆
+	0x47: armL2 | armR2 | armU2 | armD1, // ╇
+	0x48: armL2 | armR2 | armU1 | armD2, // ╈
+	0x49: armL2 | armR1 | armU2 | armD2, // ╉
+	0x4a: armL1 | armR2 | armU2 | armD2, // ╊
+	0x4b: armL2 | armR2 | armU2 | armD2, // ╋
+	0x6d: armR1 | armD1,                 // ╭
+	0x6e: armL1 | armD1,                 // ╮
+	0x6f: armL1 | armU1,                 // ╯
+	0x70: armR1 | armU1,                 // ╰
+	0x74: armL1,                         // ╴
+	0x75: armU1,                         // ╵
+	0x76: armR1,                         // ╶
+	0x77: armD1,                         // ╷
+	0x78: armL2,                         // ╸
+	0x79: armU2,                         // ╹
+	0x7a: armR2,                         // ╺
+	0x7b: armD2,                         // ╻
+	0x7c: armL1 | armR2,                 // ╼
+	0x7d: armU1 | armD2,                 // ╽
+	0x7e: armL2 | armR1,                 // ╾
+	0x7f: armU2 | armD1,                 // ╿
 }
 
 // quadrantMask encodes [UL, UR, LL, LR] quadrants for U+2596..U+259F.
@@ -124,7 +125,7 @@ var quadrantMask = [10]uint8{
 // paintBoxOrBlock procedurally renders Unicode Box Drawing (U+2500..U+257F) and
 // Block Elements (U+2580..U+259F) with crisp pixel-aligned geometry, avoiding
 // HarfBuzz text shaping and eliminating inter-cell font seams.
-func paintBoxOrBlock(paint *ui.Painter, r ui.Rect, txt string, fg ui.Color) bool {
+func paintBoxOrBlock(paint *ui.Painter, r ui.Rect, txt string, fg s.Color) bool {
 	if len(txt) != 3 || txt[0] != 0xe2 || (txt[1] != 0x94 && txt[1] != 0x95 && txt[1] != 0x96) {
 		return false
 	}

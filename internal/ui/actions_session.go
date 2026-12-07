@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -15,9 +16,36 @@ import (
 	"kephal/internal/ui/kubai"
 )
 
+func (v *sessionView) scrollTimelineToEnd() {
+	if v == nil {
+		return
+	}
+	v.rxInit()
+	v.listPinnedEnd = true
+	if v.timelineScroll != nil {
+		v.timelineScroll.ScrollTo(0, math.MaxFloat32)
+	}
+}
+
+func (s *desktop) syncRunsSignals() {
+	rx := s.rxInit()
+	rx.runs.Set(s.snapshot.Runs)
+	rx.runsRev.Set(s.runsRevision)
+	bumpU64(rx.snapshotRev)
+}
+
+func (s *desktop) syncThreadsSignals() {
+	rx := s.rxInit()
+	rx.threads.Set(s.snapshot.Threads)
+	bumpU64(rx.snapshotRev)
+}
+
 func (s *desktop) triggerContentReveal(dir float32) {
 	s.contentRevealDir = dir
 	s.contentRevealGen++
+	if gen := s.contentRevealAnim.generation; gen != nil {
+		gen.Set(s.contentRevealGen)
+	}
 }
 
 func (s *desktop) triggerSessionSwitch(fromID, toID string) {
@@ -35,7 +63,7 @@ func (s *desktop) triggerSessionSwitch(fromID, toID string) {
 		}
 	}
 	s.sessionSwitchDir = dir
-	s.sessionSwitchGen++
+	s.bumpSessionSwitchGen()
 }
 
 func (s *desktop) selectThread(t domain.Thread) {
@@ -43,24 +71,28 @@ func (s *desktop) selectThread(t domain.Thread) {
 }
 
 func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
-	if s.collapsed == nil {
-		s.collapsed = make(map[string]bool)
-	}
+	rx := s.rxInit()
 	wasNew := s.composingNew
 	wasComposing := wasNew || s.workbench.mode != ""
 	prevSelected := s.selected
 	if t.ID != prevSelected {
 		s.rememberSessionBrowser(prevSelected)
 	}
-	s.collapsed[t.ProjectID] = false
-	s.composingNew = false
+	s.setCollapsed(t.ProjectID, false)
+	s.setComposingNew(false)
+	wbChanged := s.workbench.mode != "" || s.workbench.cliMode
 	s.workbench.mode = ""
+	rx.workbenchMode.Set("")
 	s.workbench.cliMode = false
+	rx.cliMode.Set(false)
 	s.prefs.CLIMode = false
-	s.settings = false
-	s.narrowSidebarDrawerOpen = false
-	s.contextPopOpen = false
-	s.statsPopOpen = false
+	if wbChanged {
+		s.bumpWorkbench()
+	}
+	s.setSettingsOpen(false)
+	s.setNarrowSidebarDrawerOpen(false)
+	s.setContextPopOpen(false)
+	s.setStatsPopOpen(false)
 	if record && t.ID != "" {
 		if s.navPos < 0 || s.navPos >= len(s.navHistory) || s.navHistory[s.navPos] != t.ID {
 			if s.navPos >= 0 && s.navPos+1 < len(s.navHistory) {
@@ -83,18 +115,18 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 				s.triggerContentReveal(-1)
 			}
 		}
+		s.persistLayout()
 		return
 	}
 	view := s.session(t.ID)
-	view.list.ScrollToEnd()
+	view.scrollTimelineToEnd()
 	if wasComposing {
 		s.triggerSessionSwitch("", t.ID)
 	} else {
 		s.triggerSessionSwitch(prevSelected, t.ID)
 	}
-	if s.writes == nil || view.timelineLoaded {
-		s.triggerContentReveal(s.sessionSwitchDir)
-	} else {
+	reveal := s.writes == nil || view.timelineLoaded
+	if !reveal {
 		// Wait to play content entrance animation until useSnapshot loads this thread's history.
 		s.contentRevealAnim.seenGen = s.contentRevealGen
 		s.contentRevealAnim.active = false
@@ -102,12 +134,17 @@ func (s *desktop) selectThreadWithHistory(t domain.Thread, record bool) {
 	}
 	s.flushDraft(prevSelected)
 	s.closeSessionSidePanels()
-	s.selected, s.project, s.prefs.Thread = t.ID, t.ProjectID, t.ID
+	s.setSelected(t.ID)
+	if reveal {
+		s.triggerContentReveal(s.sessionSwitchDir)
+	}
+	s.setProject(t.ProjectID)
+	s.prefs.Thread = t.ID
 	s.prefs.Project = t.ProjectID
 	s.sidePanelThreadID = t.ID
 	s.restoreSessionBrowser(t.ID)
 	s.target.Store(t.ID)
-	s.notice = ""
+	s.setNotice("")
 	s.persistLayout()
 	s.wake()
 	s.refreshPanel()
@@ -134,6 +171,7 @@ func (s *desktop) navBack() {
 	}
 	if s.workbench.cliMode && s.workbench.composingCLI && len(s.workbench.ternStatus.Tabs) > 0 {
 		s.workbench.composingCLI = false
+		s.bumpWorkbench()
 		return
 	}
 	if !s.canNavBack() {
@@ -350,6 +388,7 @@ func (s *desktop) sendAsyncAskAnswer(id, activeRunID string, hasActive bool, tex
 				Seq: seq, ID: activeRunID + "/steer-" + domain.ID()[:8], RunID: activeRunID,
 				Kind: "steer", Text: text, Status: "acknowledged",
 			})
+			v.syncTimelineSignals(activeRunID)
 		} else {
 			newRun := domain.Run{
 				ID: "run-q-" + domain.ID()[:8], ThreadID: id, Kind: "agent",
@@ -357,8 +396,9 @@ func (s *desktop) sendAsyncAskAnswer(id, activeRunID string, hasActive bool, tex
 			}
 			s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
 			s.runsChanged()
+			s.syncRunsSignals()
 		}
-		v.list.ScrollToEnd()
+		v.scrollTimelineToEnd()
 		return
 	}
 	var input any = app.TextParams{ThreadID: id, Text: text}
@@ -378,8 +418,9 @@ func (s *desktop) sendAsyncAskAnswer(id, activeRunID string, hasActive bool, tex
 			if !seen {
 				s.snapshot.Runs = append([]domain.Run{sent}, s.snapshot.Runs...)
 				s.runsChanged()
+				s.syncRunsSignals()
 			}
-			v.list.ScrollToEnd()
+			v.scrollTimelineToEnd()
 		}
 	})
 }
@@ -425,6 +466,7 @@ func (s *desktop) sendDraft(id, method, run string) {
 				Seq: seq, ID: run + "/steer-" + domain.ID()[:8], RunID: run,
 				Kind: "steer", Text: sendText, Skills: skills, Delegations: delegations, Attachments: atts, Status: "acknowledged",
 			})
+			v.syncTimelineSignals(run)
 			v.markMessageSentWithTrajectory(messageLaunchOpts{
 				runID:       run,
 				isSteer:     true,
@@ -440,6 +482,7 @@ func (s *desktop) sendDraft(id, method, run string) {
 			}
 			s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
 			s.runsChanged()
+			s.syncRunsSignals()
 			v.markMessageSentWithTrajectory(messageLaunchOpts{
 				runID:       newRun.ID,
 				hasMedia:    hasMedia,
@@ -449,57 +492,76 @@ func (s *desktop) sendDraft(id, method, run string) {
 				originRect:  originRect,
 			})
 		}
-		v.draft, v.savedDraft, v.editingDraft = "", "", false
+		v.setDraft("")
+		v.savedDraft, v.editingDraft = "", false
 		if len(v.attachments) > 0 {
 			s.markComposerAttachmentsCleared("sess-"+id, true)
 		}
+		vrx := v.rxInit()
 		v.attachments = nil
+		vrx.attachments.Set(nil)
 		v.skills = nil
+		vrx.skills.Set(nil)
 		v.delegations = nil
+		vrx.delegations.Set(nil)
 		v.savedDelegations = nil
 		v.delegationsGen++
 		v.annotations = nil
+		vrx.annotations.Set(nil)
 		v.annotationsPopOpen = false
+		vrx.annotationsPopOpen.Set(false)
 		v.activeAnnotationPinID = ""
+		vrx.activeAnnotationPinID.Set("")
 		v.annotationsGen++
 		v.slashMenu.manualOpen = false
 		v.slashMenu.dismissedDraft = ""
 		v.agentMentionMenu.dismissedDraft = ""
 		v.agentMentionMenu.closeChipPopovers("")
-		v.list.ScrollToEnd()
+		bumpU64(vrx.slashMenuRev)
+		bumpU64(vrx.mentionMenuRev)
+		v.scrollTimelineToEnd()
 		return
 	}
 	_, wasActive := s.active(id)
 	expectImmediate := method == "run.send" && !wasActive && len(s.queuedAgentRuns(id)) == 0
 	s.flushDraft(id)
-	v.sending = true
+	v.setSending(true)
 	var input any = app.TextParams{ThreadID: id, Text: sendText, Attachments: atts, Skills: skills, Delegations: delegations}
 	if method == "run.steer" {
 		input = app.SteerParams{RunID: run, Text: sendText, Attachments: atts, Skills: skills, Delegations: delegations}
 	}
 	var sent domain.Run
 	s.call(method, input, &sent, func(err error) {
-		v.sending = false
+		v.setSending(false)
 		if err == nil {
+			vrx := v.rxInit()
 			v.savedDraft = ""
 			if len(v.attachments) > 0 {
 				s.markComposerAttachmentsCleared("sess-"+id, true)
 			}
 			v.attachments = nil
+			vrx.attachments.Set(nil)
 			v.skills = nil
+			vrx.skills.Set(nil)
 			if v.delegationsGen == sentGen {
 				v.delegations = nil
+				vrx.delegations.Set(nil)
 				v.savedDelegations = nil
 			}
 			if v.annotationsGen == sentAnnGen {
 				v.annotations = nil
+				vrx.annotations.Set(nil)
 				v.annotationsPopOpen = false
+				vrx.annotationsPopOpen.Set(false)
 				v.activeAnnotationPinID = ""
+				vrx.activeAnnotationPinID.Set("")
 			}
 			v.slashMenu.manualOpen = false
 			v.slashMenu.dismissedDraft = ""
 			v.agentMentionMenu.dismissedDraft = ""
 			v.agentMentionMenu.closeChipPopovers("")
+			bumpU64(vrx.slashMenuRev)
+			bumpU64(vrx.mentionMenuRev)
 			if method == "run.send" {
 				v.markMessageSentWithTrajectory(messageLaunchOpts{
 					runID:           sent.ID,
@@ -533,6 +595,7 @@ func (s *desktop) sendDraft(id, method, run string) {
 						}
 						s.snapshot.Runs = append([]domain.Run{sent}, s.snapshot.Runs...)
 						s.runsChanged()
+						s.syncRunsSignals()
 					}
 				}
 			} else if method == "run.steer" {
@@ -545,10 +608,10 @@ func (s *desktop) sendDraft(id, method, run string) {
 				})
 			}
 			if rawDraft == v.draft || strings.TrimSpace(v.draft) == text {
-				v.draft = ""
+				v.setDraft("")
 			}
 			v.editingDraft = v.draft != "" || len(v.delegations) > 0
-			v.list.ScrollToEnd()
+			v.scrollTimelineToEnd()
 		}
 		s.flushDraft(id)
 	})
@@ -575,13 +638,11 @@ func (s *desktop) queuedAgentRuns(threadID string) []domain.Run {
 }
 
 func (s *desktop) startEditQueued(v *sessionView, r domain.Run) {
-	v.editingQueueID = r.ID
-	v.editingQueueDraft = r.Input
+	v.setEditingQueue(r.ID, r.Input)
 }
 
 func (s *desktop) cancelEditQueued(v *sessionView) {
-	v.editingQueueID = ""
-	v.editingQueueDraft = ""
+	v.setEditingQueue("", "")
 }
 
 func (s *desktop) saveEditQueued(v *sessionView) {
@@ -601,11 +662,11 @@ func (s *desktop) saveEditQueued(v *sessionView) {
 	for i := range s.snapshot.Runs {
 		if s.snapshot.Runs[i].ID == runID && s.snapshot.Runs[i].State == domain.Queued {
 			s.snapshot.Runs[i].Input = text
+			s.syncRunsSignals()
 			break
 		}
 	}
-	v.editingQueueID = ""
-	v.editingQueueDraft = ""
+	v.setEditingQueue("", "")
 	if s.writes == nil {
 		return
 	}
@@ -630,6 +691,7 @@ func (s *desktop) promoteQueued(t domain.Thread, r domain.Run, promotion app.Pro
 				if s.snapshot.Runs[i].ID == r.ID {
 					s.snapshot.Runs[i].State = domain.Cancelled
 					s.runsChanged()
+					s.syncRunsSignals()
 					break
 				}
 			}
@@ -639,7 +701,8 @@ func (s *desktop) promoteQueued(t domain.Thread, r domain.Run, promotion app.Pro
 				Seq: seq, ID: active.ID + "/steer-" + r.ID, RunID: active.ID,
 				Kind: "steer", Text: r.Input, Skills: r.Skills, Delegations: r.Delegations, Attachments: r.Attachments, Status: "acknowledged",
 			})
-			v.list.ScrollToEnd()
+			v.syncTimelineSignals(active.ID)
+			v.scrollTimelineToEnd()
 			return
 		}
 		// Move to end of s.snapshot.Runs (oldest/first in FIFO order)
@@ -655,12 +718,14 @@ func (s *desktop) promoteQueued(t domain.Thread, r domain.Run, promotion app.Pro
 			s.snapshot.Runs = append(s.snapshot.Runs[:idx], s.snapshot.Runs[idx+1:]...)
 			s.snapshot.Runs = append(s.snapshot.Runs, item)
 			s.runsChanged()
+			s.syncRunsSignals()
 		}
 		return
 	}
 	s.call("run.promote", promotion, nil, func(err error) {
 		if err != nil {
 			delete(v.promotedRunIDs, r.ID)
+			s.syncRunsSignals()
 		}
 	})
 }
@@ -674,6 +739,7 @@ func (s *desktop) cancelQueued(t domain.Thread, r domain.Run) {
 		if s.snapshot.Runs[i].ID == r.ID && s.snapshot.Runs[i].State == domain.Queued {
 			s.snapshot.Runs[i].State = domain.Cancelled
 			s.runsChanged()
+			s.syncRunsSignals()
 			break
 		}
 	}
@@ -685,7 +751,7 @@ func (s *desktop) cancelQueued(t domain.Thread, r domain.Run) {
 
 func (s *desktop) openNewFor(projectID string) {
 	if projectID != "" {
-		s.project = projectID
+		s.setProject(projectID)
 	}
 	s.openNew()
 }
@@ -696,30 +762,38 @@ func (s *desktop) openNew() {
 		return
 	}
 	s.ensureSettingsInit()
+	rx := s.rxInit()
 	wasComposing := s.composingNew
 	s.rememberSessionBrowser(s.selected)
 	s.closeSessionSidePanels()
-	s.settings = false
-	s.narrowSidebarDrawerOpen = false
+	s.setSettingsOpen(false)
+	s.setNarrowSidebarDrawerOpen(false)
+	wbChanged := s.workbench.mode != "" || s.workbench.cliMode
 	s.workbench.mode = ""
+	rx.workbenchMode.Set("")
 	s.workbench.cliMode = false
-	s.composingNew = true
+	rx.cliMode.Set(false)
+	if wbChanged {
+		s.bumpWorkbench()
+	}
+	s.setComposingNew(true)
 	if !wasComposing {
 		s.triggerSessionSwitch(s.selected, "")
 		s.triggerContentReveal(1)
 	}
 	s.newDraftFocus = true
-	s.newModelPopOpen = false
-	s.newEffortPopOpen = false
+	s.setNewModelPopOpen(false)
+	s.setNewEffortPopOpen(false)
 	s.quickSpeedMenuOpen = false
-	s.newProjectMenuOpen = false
-	s.narrowPage = 1
+	rx.quickSpeedMenuOpen.Set(false)
+	s.setNewProjectMenuOpen(false)
+	s.setNarrowPage(1)
 
 	if s.project == "" {
 		if vis := s.sortedVisibleProjects(); len(vis) > 0 {
-			s.project = vis[0].ID
+			s.setProject(vis[0].ID)
 		} else if len(s.snapshot.Projects) > 0 {
-			s.project = s.snapshot.Projects[0].ID
+			s.setProject(s.snapshot.Projects[0].ID)
 		}
 	}
 	activeProj := s.projectFor(s.project)
@@ -743,6 +817,7 @@ func (s *desktop) openNew() {
 		chosenRT = "codex"
 	}
 	s.newRuntime = chosenRT
+	rx.newRuntime.Set(chosenRT)
 	cfg := s.runtimeSettings.ConfigFor(chosenRT)
 	liveModels := s.runtimeModels(chosenRT)
 	projMatchesRT := activeProj.DefaultRuntime == "" || activeProj.DefaultRuntime == chosenRT
@@ -758,6 +833,7 @@ func (s *desktop) openNew() {
 	} else {
 		s.newModel = ""
 	}
+	rx.newModel.Set(s.newModel)
 	if len(liveModels) == 0 && !s.isProbingRuntime(chosenRT) {
 		s.probe()
 	}
@@ -766,15 +842,18 @@ func (s *desktop) openNew() {
 	} else {
 		s.newEffort = cfg.Effort
 	}
+	rx.newEffort.Set(s.newEffort)
 	s.newModelEfforts = make(map[string]domain.EffortLevel)
 	effInitModel := s.effectiveModelID(chosenRT, s.newModel, cfg.Model)
 	if k := domain.ModelEffortKey(chosenRT, effInitModel); k != "" {
 		s.newModelEfforts[k] = s.resolvedEffort(chosenRT, effInitModel, s.newEffort)
 	}
 	s.newPermMode = domain.EffectiveMode("", cfg.Mode)
-	s.newPermMenuOpen = false
+	rx.newPermMode.Set(s.newPermMode)
+	s.setNewPermMenuOpen(false)
 	s.newWorkspaceMode = activeProj.EffectiveWorkspaceMode()
-	s.newWorkspaceMenuOpen = false
+	rx.newWorkspaceMode.Set(s.newWorkspaceMode)
+	s.setNewWorkspaceMenuOpen(false)
 	if domain.RuntimeSupportsSpeed(chosenRT) {
 		if projMatchesRT && activeProj.DefaultServiceTier != domain.TierDefault {
 			s.newServiceTier = domain.NormalizeServiceTier(activeProj.DefaultServiceTier)
@@ -786,6 +865,7 @@ func (s *desktop) openNew() {
 	} else {
 		s.newServiceTier = domain.TierDefault
 	}
+	rx.newServiceTier.Set(s.newServiceTier)
 	if chosenRT == "agy" {
 		s.newOrchestrator = domain.NormalizeOrchestratorConfig(cfg.Orchestrator)
 	} else {
@@ -796,6 +876,7 @@ func (s *desktop) openNew() {
 	s.newSlashMenu.selected = 0
 	s.newSlashMenu.lastFilterKey = ""
 	s.reconcileSkillsForRuntime(&s.newSkills, s.newRuntime, activeProj.Path)
+	rx.newSkills.Set(s.newSkills)
 }
 
 // resolveEffortOnModelSelect computes the target effort when switching to (rt, modelID)
@@ -838,13 +919,17 @@ func (s *desktop) selectNewModel(rt, model string) {
 		s.newModelEfforts[pk] = prevResolvedEff
 	}
 
+	rx := s.rxInit()
 	s.newRuntime = rt
+	rx.newRuntime.Set(rt)
 	s.newModel = strings.TrimSpace(model)
+	rx.newModel.Set(s.newModel)
 	s.prefs.LastRuntime = rt
 	s.prefs.LastModel = s.newModel
 	if prevRT != rt {
 		cfg := s.runtimeSettings.ConfigFor(rt)
 		s.newPermMode = domain.EffectiveMode("", cfg.Mode)
+		rx.newPermMode.Set(s.newPermMode)
 		if domain.RuntimeSupportsSpeed(rt) {
 			s.newServiceTier = domain.NormalizeServiceTier(cfg.ServiceTier)
 		} else {
@@ -858,10 +943,12 @@ func (s *desktop) selectNewModel(rt, model string) {
 		s.newSlashMenu.selected = 0
 		s.newSlashMenu.lastFilterKey = ""
 		s.reconcileSkillsForRuntime(&s.newSkills, rt, s.projectFor(s.project).Path)
+		rx.newSkills.Set(s.newSkills)
 	}
 	effTargetModel := s.effectiveModelID(rt, s.newModel, s.runtimeSettings.ConfigFor(rt).Model)
 	nextEff := s.resolveEffortOnModelSelect(s.newModelEfforts, rt, effTargetModel, prevResolvedEff)
 	s.newEffort = nextEff
+	rx.newEffort.Set(nextEff)
 	if nk := domain.ModelEffortKey(rt, effTargetModel); nk != "" {
 		s.newModelEfforts[nk] = nextEff
 	}
@@ -874,17 +961,19 @@ func (s *desktop) selectNewModel(rt, model string) {
 			s.newServiceTier = s.defaultServiceTierForModel(rt, s.newModel)
 		}
 	}
+	rx.newServiceTier.Set(s.newServiceTier)
+	s.bumpPrefs()
 }
 
 func (s *desktop) openPalette() {
-	s.paletteOpen = true
-	s.paletteQuery = ""
-	s.paletteIndex = 0
-	s.paletteFocus = true
+	s.setPaletteOpen(true)
+	s.setPaletteQuery("")
+	s.setPaletteIndex(0)
+	s.requestPaletteFocus()
 }
 
 func (s *desktop) toggleBottomDrawer(t domain.Thread) {
-	s.prefs.ShowChecks = !s.prefs.ShowChecks
+	s.setShowChecks(!s.prefs.ShowChecks)
 	if s.prefs.ShowChecks && t.ID != "" {
 		s.ensureGitLogLoaded(t, true)
 	}
@@ -892,10 +981,10 @@ func (s *desktop) toggleBottomDrawer(t domain.Thread) {
 
 func (s *desktop) openWorkspaceTab(page int) {
 	if s.prefs.ShowWorkspace && s.page == page {
-		s.prefs.ShowWorkspace = false
+		s.setShowWorkspace(false)
 		return
 	}
-	s.prefs.ShowWorkspace = true
+	s.setShowWorkspace(true)
 	s.openWorkspacePage(page)
 }
 
@@ -957,8 +1046,9 @@ func (s *desktop) dispatchPromptToSessionWithDone(targetThreadID, text, toastMsg
 	tid := s.resolveWorkspaceSessionTarget(targetThreadID)
 	if tid == "" {
 		s.newDraft = text
-		s.composingNew = true
-		s.wsExpanded = false
+		s.rxInit().newDraft.Set(text)
+		s.setComposingNew(true)
+		s.setWsExpanded(false)
 		if toastMsg != "" {
 			s.pushInfoToast(toastMsg)
 		}
@@ -969,7 +1059,7 @@ func (s *desktop) dispatchPromptToSessionWithDone(targetThreadID, text, toastMsg
 	}
 
 	s.setSettled(tid, false)
-	s.wsExpanded = false
+	s.setWsExpanded(false)
 	v := s.session(tid)
 	if s.writes == nil {
 		newRun := domain.Run{
@@ -982,7 +1072,8 @@ func (s *desktop) dispatchPromptToSessionWithDone(targetThreadID, text, toastMsg
 		}
 		s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
 		s.runsChanged()
-		v.list.ScrollToEnd()
+		s.syncRunsSignals()
+		v.scrollTimelineToEnd()
 		if toastMsg != "" {
 			s.pushSaveToast(toastMsg)
 		}
@@ -1012,9 +1103,10 @@ func (s *desktop) dispatchPromptToSessionWithDone(targetThreadID, text, toastMsg
 			if !seen {
 				s.snapshot.Runs = append([]domain.Run{sent}, s.snapshot.Runs...)
 				s.runsChanged()
+				s.syncRunsSignals()
 			}
 		}
-		v.list.ScrollToEnd()
+		v.scrollTimelineToEnd()
 		if toastMsg != "" {
 			s.pushSaveToast(toastMsg)
 		}
@@ -1084,14 +1176,16 @@ func (s *desktop) sendNewSession() {
 	rawText := text
 	originRect := s.newComposerInputRect
 
+	rx := s.rxInit()
 	s.prefs.LastRuntime = rt
 	s.prefs.LastModel = strings.TrimSpace(s.newModel)
-	s.newModelPopOpen = false
-	s.newEffortPopOpen = false
+	s.setNewModelPopOpen(false)
+	s.setNewEffortPopOpen(false)
 	s.quickSpeedMenuOpen = false
-	s.newSpeedPopOpen = false
-	s.newProjectMenuOpen = false
-	s.newWorkspaceMenuOpen = false
+	rx.quickSpeedMenuOpen.Set(false)
+	s.setNewSpeedPopOpen(false)
+	s.setNewProjectMenuOpen(false)
+	s.setNewWorkspaceMenuOpen(false)
 	s.newSlashMenu.manualOpen = false
 	s.newSlashMenu.dismissedDraft = ""
 	s.newAgentMentionMenu.dismissedDraft = ""
@@ -1158,6 +1252,8 @@ func (s *desktop) sendNewSession() {
 		}
 		s.snapshot.Runs = append([]domain.Run{newRun}, s.snapshot.Runs...)
 		s.runsChanged()
+		s.syncThreadsSignals()
+		s.syncRunsSignals()
 		s.session(created.ID).markMessageSentWithTrajectory(messageLaunchOpts{
 			runID:           newRun.ID,
 			hasMedia:        len(atts) > 0,
@@ -1168,16 +1264,21 @@ func (s *desktop) sendNewSession() {
 			originRect:      originRect,
 		})
 		s.newDraft = ""
+		rx.newDraft.Set("")
 		s.newAttachments = nil
+		rx.newAttachments.Set(nil)
 		s.newSkills = nil
+		rx.newSkills.Set(nil)
 		s.newDelegations = nil
+		rx.newDelegations.Set(nil)
 		s.newAgentMentionMenu.closeChipPopovers("")
-		s.composingNew = false
+		s.setComposingNew(false)
 		s.selectThread(created)
 		return
 	}
 
 	s.newSending = true
+	rx.newSending.Set(true)
 	var t domain.Thread
 	s.call("thread.create", app.CreateParams{
 		ProjectID:      s.project,
@@ -1193,20 +1294,26 @@ func (s *desktop) sendNewSession() {
 	}, &t, func(err error) {
 		if err != nil {
 			s.newSending = false
+			rx.newSending.Set(false)
 			return
 		}
 		s.newDraft = ""
+		rx.newDraft.Set("")
 		if len(s.newAttachments) > 0 {
 			s.markComposerAttachmentsCleared("new", true)
 		}
 		s.newAttachments = nil
+		rx.newAttachments.Set(nil)
 		s.newSkills = nil
+		rx.newSkills.Set(nil)
 		s.newDelegations = nil
+		rx.newDelegations.Set(nil)
 		s.newAgentMentionMenu.closeChipPopovers("")
-		s.composingNew = false
+		s.setComposingNew(false)
 		view := s.session(t.ID)
 		view.timelineLoaded = true
-		view.sending = true
+		view.rxInit().timelineLoaded.Set(true)
+		view.setSending(true)
 		s.selectThread(t)
 		if s.runtimeSettings.TitleGenerator.IsEnabled() && strings.TrimSpace(rawText) != "" {
 			s.generateThreadTitle(t.ID, rawText, t.Title, false)
@@ -1214,20 +1321,25 @@ func (s *desktop) sendNewSession() {
 		var sent domain.Run
 		s.call("run.send", app.TextParams{ThreadID: t.ID, Text: rawText, Attachments: atts, Skills: skills, Delegations: delegations}, &sent, func(sendErr error) {
 			s.newSending = false
+			rx.newSending.Set(false)
 			view := s.session(t.ID)
-			view.sending = false
+			view.setSending(false)
 			if sendErr != nil {
+				vrx := view.rxInit()
 				if view.draft == "" {
-					view.draft = rawText
+					view.setDraft(rawText)
 				}
 				if len(view.attachments) == 0 && len(atts) > 0 {
 					view.attachments = append([]domain.Attachment(nil), atts...)
+					vrx.attachments.Set(view.attachments)
 				}
 				if len(view.skills) == 0 && len(skills) > 0 {
 					view.skills = append([]domain.SkillInvocation(nil), skills...)
+					vrx.skills.Set(view.skills)
 				}
 				if len(view.delegations) == 0 && len(delegations) > 0 {
 					view.delegations = cloneAgentMentionsUI(delegations)
+					vrx.delegations.Set(view.delegations)
 					view.delegationsGen++
 				}
 				view.editingDraft = view.draft != "" || len(view.delegations) > 0
@@ -1242,7 +1354,7 @@ func (s *desktop) sendNewSession() {
 				skillCount:      len(skills),
 				originRect:      originRect,
 			})
-			view.list.ScrollToEnd()
+			view.scrollTimelineToEnd()
 		})
 	})
 }
@@ -1260,6 +1372,7 @@ func (s *desktop) setThreadOrchestrator(threadID string, orch *domain.Orchestrat
 	for i := range s.snapshot.Threads {
 		if s.snapshot.Threads[i].ID == threadID {
 			s.snapshot.Threads[i].Orchestrator = clean
+			s.syncThreadsSignals()
 			break
 		}
 	}
@@ -1349,8 +1462,10 @@ func (s *desktop) updateThreadConfig(threadID string, runtimeID *string, model *
 					v.slashMenu.selected = 0
 					v.slashMenu.lastFilterKey = ""
 					s.reconcileSkillsForRuntime(&v.skills, current.Runtime, current.Worktree)
+					v.rxInit().skills.Set(v.skills)
 				}
 			}
+			s.syncThreadsSignals()
 			break
 		}
 	}
@@ -1386,6 +1501,7 @@ func (s *desktop) setThreadContextWindow(t domain.Thread, choice domain.ContextW
 				current.Model = updated.Model
 				current.ContextWindow = updated.ContextWindow
 				current.ContextWindowSeq = updated.ContextWindowSeq
+				s.syncThreadsSignals()
 				break
 			}
 		}
@@ -1448,6 +1564,7 @@ func (s *desktop) generateThreadTitle(threadID, prompt, expectedTitle string, fo
 		return
 	}
 	s.titleGenInFlight[threadID] = true
+	s.bumpTitleGen()
 	params := app.GenerateTitleParams{
 		ThreadID:      threadID,
 		Prompt:        prompt,
@@ -1461,6 +1578,7 @@ func (s *desktop) generateThreadTitle(threadID, prompt, expectedTitle string, fo
 		cancel()
 		s.post(func() {
 			delete(s.titleGenInFlight, threadID)
+			s.bumpTitleGen()
 			if err != nil {
 				if force {
 					s.pushErrorToast(err.Error())
@@ -1471,6 +1589,7 @@ func (s *desktop) generateThreadTitle(threadID, prompt, expectedTitle string, fo
 				for i := range s.snapshot.Threads {
 					if s.snapshot.Threads[i].ID == updated.ID {
 						s.snapshot.Threads[i].Title = updated.Title
+						s.syncThreadsSignals()
 						break
 					}
 				}
@@ -1552,6 +1671,7 @@ func (s *desktop) setSettled(id string, settled bool) {
 	} else {
 		delete(s.prefs.Settled, id)
 	}
+	s.bumpPrefs()
 	if !s.canArchiveThread(id) {
 		return
 	}
@@ -1574,6 +1694,9 @@ func (s *desktop) setSettled(id string, settled bool) {
 		}
 		break
 	}
+	s.syncThreadsSignals()
+	s.bumpArchived()
+	s.persistLayout()
 	if s.writes == nil || strings.TrimSpace(s.client.DataDir) == "" {
 		return
 	}
@@ -1622,7 +1745,7 @@ func (s *desktop) archiveThread(t domain.Thread) {
 			s.selectThread(next)
 		} else {
 			s.closeSessionSidePanels()
-			s.selected = ""
+			s.setSelected("")
 			s.prefs.Thread = ""
 			s.target.Store("")
 		}

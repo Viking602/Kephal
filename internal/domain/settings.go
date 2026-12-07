@@ -593,6 +593,7 @@ type RuntimeSettings struct {
 	Relay               RelayConfig              `json:"relay,omitempty"`
 	CLITerminal         CLITerminalConfig        `json:"cli_terminal,omitempty"`
 	Storage             StorageConfig            `json:"storage,omitempty"`
+	Sandbox             SandboxConfig            `json:"sandbox,omitempty"`
 }
 
 // IsCodexPiBridgeEnabled reports whether Codex credentials and models should be bridged into Pi.
@@ -644,6 +645,7 @@ func (s RuntimeSettings) Clone() RuntimeSettings {
 		Relay:               NormalizeRelayConfig(s.Relay),
 		CLITerminal:         NormalizeCLITerminalConfig(s.CLITerminal),
 		Storage:             NormalizeStorageConfig(s.Storage),
+		Sandbox:             NormalizeSandboxConfig(s.Sandbox),
 	}
 	if len(s.ModelProviders) > 0 {
 		out.ModelProviders = make([]CustomModelProvider, 0, len(s.ModelProviders))

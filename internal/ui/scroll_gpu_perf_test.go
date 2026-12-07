@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	kephalimage "github.com/egoist/mygo/kephalimage"
+	"github.com/egoist/mygo/ui"
 
 	"kephal/internal/browser"
 	"kephal/internal/domain"
@@ -66,7 +66,7 @@ func buildScrollGPUBenchDesktop(t *testing.T, showWorkspace bool, withWallpaper 
 				Kind:   "assistant",
 				Title:  "Codex",
 				Status: "completed",
-				Text: fmt.Sprintf("## 第 %d 轮分析结论\n\n- 检查 `workbench-backdrop.Cache()` 是否在滚动帧零重绘\n- 核查 `OpEffect{Backdrop: true}` 的 `down` 降采样倍数与每帧纹理采样次数\n- 确认 `Differ.AddBackdrops` 不会因背景静态模糊触发全屏级联\n\n```go\nfunc renderScrollFrame(w, h int) float64 {\n\t// 2560x1440 @ 500Hz => 2.0 ms budget per frame\n\treturn float64(w*h) / 1e6\n}\n```\n", i),
+				Text:   fmt.Sprintf("## 第 %d 轮分析结论\n\n- 检查 `workbench-backdrop.Cache()` 是否在滚动帧零重绘\n- 核查 `OpEffect{Backdrop: true}` 的 `down` 降采样倍数与每帧纹理采样次数\n- 确认 `Differ.AddBackdrops` 不会因背景静态模糊触发全屏级联\n\n```go\nfunc renderScrollFrame(w, h int) float64 {\n\t// 2560x1440 @ 500Hz => 2.0 ms budget per frame\n\treturn float64(w*h) / 1e6\n}\n```\n", i),
 			},
 		)
 		seq += 2
@@ -111,7 +111,6 @@ func buildScrollGPUBenchDesktop(t *testing.T, showWorkspace bool, withWallpaper 
 	s.snapshot.Runs = runs
 	v := s.session(s.selected)
 	v.history = entries
-	v.list.FollowEnd = false
 
 	var wpPath string
 	if withWallpaper {
@@ -149,13 +148,15 @@ func TestMainWindowScrollGPU(t *testing.T) {
 		withWallpaper bool
 		activeRun     bool
 		scroll        bool
-		browserScroll bool
+		browser       bool
+		scale         float32
 	}{
-		{"SplitWorkspace_Wallpaper", true, true, false, true, false},
-		{"SinglePane_Wallpaper", false, true, false, true, false},
-		{"SplitWorkspace_NoWallpaper", true, false, false, true, false},
-		{"ActiveSpinnerIdle_Wallpaper", true, true, true, false, false},
-		{"BrowserScroll_Wallpaper", true, true, false, false, true},
+		{name: "SplitWorkspace_Wallpaper", showWorkspace: true, withWallpaper: true, scroll: true, scale: 1},
+		{name: "SinglePane_Wallpaper", withWallpaper: true, scroll: true, scale: 1},
+		{name: "SplitWorkspace_NoWallpaper", showWorkspace: true, scroll: true, scale: 1},
+		{name: "ActiveSpinnerIdle_Wallpaper", showWorkspace: true, withWallpaper: true, activeRun: true, scale: 1},
+		{name: "BrowserScroll_Wallpaper", showWorkspace: true, withWallpaper: true, browser: true, scale: 1},
+		{name: "ChatScrollBesideBrowser_Retina", showWorkspace: true, withWallpaper: true, browser: true, scroll: true, scale: 2},
 	}
 
 	for _, sc := range scenarios {
@@ -163,9 +164,9 @@ func TestMainWindowScrollGPU(t *testing.T) {
 			s, _ := buildScrollGPUBenchDesktop(t, sc.showWorkspace, sc.withWallpaper, sc.activeRun)
 			v := s.session(s.selected)
 			var benchBrowserFrame *image.RGBA
-			if sc.browserScroll {
+			if sc.browser {
 				s.browserSurface = newBrowserSurfaceHub()
-				s.page = wsPageBrowser
+				s.setPage(wsPageBrowser)
 				pv := s.panel(s.selected)
 				pv.browser.loaded = true
 				pv.browser.lastThreadID = s.selected
@@ -192,10 +193,14 @@ func TestMainWindowScrollGPU(t *testing.T) {
 				s.browserSurface.updateBitmapMainScaled(77, 1, benchBrowserFrame)
 			}
 
-			probe, err := kephalimage.NewGPUProbe(s.view, kephalimage.GPUProbeOptions{
+			var post func(func())
+			probe, err := kephalimage.NewGPUProbe(func() {
+				post = ui.Current().Post
+				s.view()
+			}, kephalimage.GPUProbeOptions{
 				Width:     winW,
 				Height:    winH,
-				Scale:     1,
+				Scale:     sc.scale,
 				FrameRate: winHz,
 				Preferences: ui.Preferences{
 					ReduceMotion:       false,
@@ -209,13 +214,17 @@ func TestMainWindowScrollGPU(t *testing.T) {
 			}
 			defer probe.Close()
 
-			// Warm up past initial panel/stage reveal animations (~1.5s) so we measure a settled
-			// production window, then prime the list at row 2 so jump-latest pill is visible.
+			// Let the initial reveals settle, then scroll away from the end to show the jump pill.
 			const stepDT = 2 * time.Millisecond // 500 Hz display pacing
 			var at time.Duration
+			var scrollStep float32
 			for i := 0; i < 30; i++ {
 				if sc.scroll && i == 25 {
-					v.list.ScrollTo(2, ui.Start)
+					scrollStep = v.timelineScroll.MaxY() / 11
+					if scrollStep <= 0 {
+						t.Fatal("chat timeline did not overflow")
+					}
+					post(func() { v.timelineScroll.ScrollTo(0, 2*scrollStep) })
 				}
 				at += 50 * time.Millisecond
 				if _, err := probe.Step(at); err != nil {
@@ -230,7 +239,7 @@ func TestMainWindowScrollGPU(t *testing.T) {
 				}
 			}
 
-			// Measure 20 frames (either scrolling the list across rows, or idling with active spinner).
+			// Measure 20 frames of timeline scrolling, browser updates, or an active spinner.
 			const measureFrames = 20
 			var (
 				totalGPUWhole   time.Duration
@@ -244,15 +253,23 @@ func TestMainWindowScrollGPU(t *testing.T) {
 				finalDamageSum  float64
 				lastRep         kephalimage.FrameGPUReport
 			)
-			rows := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 2}
+			positions := [measureFrames]int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 2}
+			startY := v.timelineScroll.Y()
 			for i := 0; i < measureFrames; i++ {
 				if sc.scroll {
-					v.list.ScrollTo(rows[i%len(rows)], ui.Start)
+					scrollY := float32(positions[i]) * scrollStep
+					if sc.browser {
+						// Trackpad-sized moves with the neighbouring browser frame held still.
+						scrollY = startY + float32(i+1)*3.25
+					}
+					post(func() { v.timelineScroll.ScrollTo(0, scrollY) })
 					at += stepDT
-				} else if sc.browserScroll {
+				} else if sc.browser {
 					// Simulate a new browser frame arriving at 250Hz (4ms) during scrolling.
-					benchBrowserFrame.Pix[0] = uint8(i * 11)
-					s.browserSurface.updateBitmapMainScaled(77, 1, benchBrowserFrame)
+					post(func() {
+						benchBrowserFrame.Pix[0] = uint8(i * 11)
+						s.browserSurface.updateBitmapMainScaled(77, 1, benchBrowserFrame)
+					})
 					at += 4 * time.Millisecond
 				} else {
 					// Active spinner advances at 30fps (~33ms).
@@ -321,6 +338,9 @@ func TestMainWindowScrollGPU(t *testing.T) {
 			}
 
 			// Regression guards: keep GPU scroll work lean across every mode.
+			if sc.browser && sc.scroll && v.timelineScroll.Y() <= startY {
+				t.Fatalf("chat did not scroll beside the browser: offset %.2f -> %.2f", startY, v.timelineScroll.Y())
+			}
 			if canvasRedraws != 0 {
 				t.Fatalf("[%s] expected 0 cached canvas redraws during steady scrolling/idle, got %d", sc.name, canvasRedraws)
 			}
@@ -335,7 +355,7 @@ func TestMainWindowScrollGPU(t *testing.T) {
 				t.Fatalf("[%s] active backdrop blur taps = %.2fM, expected <= 2.50M (avoid down=1 full-res blur cliffs)",
 					sc.name, float64(lastRep.BackdropTapsActive)/1e6)
 			}
-			if !sc.scroll && !sc.browserScroll {
+			if !sc.scroll && !sc.browser {
 				if avgFinal := finalDamageSum / measureFrames; avgFinal > 10.0 {
 					t.Fatalf("[%s] active spinner idle damage = %.1f%%, expected <= 10.0%% (must not cascade to whole frame)", sc.name, avgFinal)
 				}
@@ -343,7 +363,7 @@ func TestMainWindowScrollGPU(t *testing.T) {
 					t.Fatalf("[%s] active spinner idle should not trigger >1 backdrop pass, got %d", sc.name, lastRep.ActiveBackdropCount)
 				}
 			}
-			if sc.browserScroll {
+			if sc.browser && !sc.scroll {
 				if lastRep.ActiveBackdropCount != 0 {
 					t.Fatalf("[%s] browser frame update must trigger 0 backdrop passes, got %d", sc.name, lastRep.ActiveBackdropCount)
 				}
@@ -376,7 +396,11 @@ func TestThemeWaveGPUProfile(t *testing.T) {
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
 			s, _ := buildScrollGPUBenchDesktop(t, sc.showWorkspace, sc.withWallpaper, false)
-			probe, err := kephalimage.NewGPUProbe(s.view, kephalimage.GPUProbeOptions{
+			var post func(func())
+			probe, err := kephalimage.NewGPUProbe(func() {
+				post = ui.Current().Post
+				s.view()
+			}, kephalimage.GPUProbeOptions{
 				Width:     winW,
 				Height:    winH,
 				Scale:     scale,
@@ -402,38 +426,42 @@ func TestThemeWaveGPUProfile(t *testing.T) {
 				}
 			}
 
-			// Trigger Light -> Dark reveal wave from bottom-left sidebar theme toggle button
-			// using s.framePalette (preserving the active custom wallpaper bitmap, just like real clicks!).
-			s.toggleAppearanceFrom(&ui.Context{}, s.framePalette, ui.Rect{X: 252, Y: winH/scale - 36, W: 28, H: 28})
-			if !s.themeWave.active {
-				t.Fatal("expected themeWave to activate")
+			// Start the wave at the sidebar theme button using the recorder's clock.
+			triggerWave := func() {
+				post(func() {
+					s.toggleAppearanceFrom(s.palPeek(), ui.Rect{X: 252, Y: winH/scale - 36, W: 28, H: 28})
+				})
 			}
+			triggerWave()
 
 			const dt = themeWaveStep // Real paced 60 FPS themeWave cadence
 			var (
-				frames          int
-				totalGPU        time.Duration
-				totalEncode     time.Duration
-				totalNoBD       time.Duration
-				maxGPU          time.Duration
-				maxEncode       time.Duration
-				canvasRedraws   int
-				maskedClipOps   int
-				totalTaps       int64
-				midAt           time.Duration
-				lastRep         kephalimage.FrameGPUReport
-				frame1Redraws   int
-				steadyRedraws   int
-				steadyFrames    int
-				steadyTotalGPU  time.Duration
-				steadyEncode    time.Duration
-				steadyTaps      int64
+				frames         int
+				totalGPU       time.Duration
+				totalEncode    time.Duration
+				totalNoBD      time.Duration
+				maxGPU         time.Duration
+				maxEncode      time.Duration
+				canvasRedraws  int
+				maskedClipOps  int
+				totalTaps      int64
+				midAt          time.Duration
+				lastRep        kephalimage.FrameGPUReport
+				frame1Redraws  int
+				steadyRedraws  int
+				steadyFrames   int
+				steadyTotalGPU time.Duration
+				steadyEncode   time.Duration
+				steadyTaps     int64
 			)
 			for i := 0; i < 40; i++ {
 				at += dt
 				rep, err := probe.Step(at)
 				if err != nil {
 					t.Fatalf("wave step %d: %v", i, err)
+				}
+				if i == 0 && !s.themeWave.active {
+					t.Fatal("expected themeWave to activate")
 				}
 				lastRep = rep
 				frames++
@@ -519,7 +547,7 @@ func TestThemeWaveGPUProfile(t *testing.T) {
 			}
 			if midAt > 0 && testing.Verbose() {
 				// Re-trigger and diagnose exact mid-wave frame on hardware GPU.
-				s.toggleAppearanceFrom(&ui.Context{}, s.framePalette, ui.Rect{X: 252, Y: winH/scale - 36, W: 28, H: 28})
+				triggerWave()
 				at += dt
 				_, _ = probe.Step(at)
 				at += 120 * time.Millisecond
@@ -631,7 +659,11 @@ func TestNewSessionModelPickerOpenGPUPerf(t *testing.T) {
 	}}
 	s.openNew()
 
-	probe, err := kephalimage.NewGPUProbe(s.view, kephalimage.GPUProbeOptions{
+	var post func(func())
+	probe, err := kephalimage.NewGPUProbe(func() {
+		post = ui.Current().Post
+		s.view()
+	}, kephalimage.GPUProbeOptions{
 		Width:     winW,
 		Height:    winH,
 		Scale:     scale,
@@ -658,8 +690,10 @@ func TestNewSessionModelPickerOpenGPUPerf(t *testing.T) {
 	}
 
 	// Open the full model picker on New Session and time every single frame of the 240ms animation!
-	s.newModelPopOpen = true
-	s.prepareFullModelPicker(true, s.newRuntime)
+	post(func() {
+		s.prepareFullModelPicker(true, s.newRuntime)
+		s.setNewModelPopOpen(true)
+	})
 
 	const stepDT = 8333 * time.Microsecond // 120 Hz ProMotion
 	var (

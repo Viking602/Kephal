@@ -6,6 +6,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"kephal/internal/app"
 	"kephal/internal/terminal"
@@ -37,18 +38,19 @@ func TestCLITerminalCodexPromptPixels(t *testing.T) {
 		{Index: 2, ID: 6}, {Index: 3, ID: 7, Runs: line},
 		{Index: 4, ID: 8}, {Index: 5, ID: 9}, {Index: 6, ID: 10},
 	}
-	left, right := ui.Hex("#28527a"), ui.Hex("#d9b880")
+	left, right := style.Hex("#28527a"), style.Hex("#d9b880")
 	for _, theme := range []struct {
 		name         string
-		bg, fg       ui.Color
+		bg, fg       style.Color
 		shade, alpha float64
 	}{
-		{"dark", ui.Hex("#102838"), ui.Hex("#4beb74"), 255, 0.16},
-		{"light", ui.Hex("#f2dfbc"), ui.Hex("#7a1240"), 0, 0.02},
+		{"dark", style.Hex("#102838"), style.Hex("#4beb74"), 255, 0.16},
+		{"light", style.Hex("#f2dfbc"), style.Hex("#7a1240"), 0, 0.02},
 	} {
 		for _, kind := range []string{"codex", "shell"} {
 			t.Run(theme.name+"/"+kind, func(t *testing.T) {
 				s := demoDesktop()
+				s.prefs.Appearance = theme.name
 				a := &s.prefs.TerminalAppearance
 				a.Background, a.Foreground, a.FontSize = theme.bg, theme.fg, 18
 				v := &nativeTerminalView{ctx: context.Background(), queue: make(chan terminalRequest, 32), panes: make(map[int]*terminalViewport)}
@@ -60,24 +62,27 @@ func TestCLITerminalCodexPromptPixels(t *testing.T) {
 				}
 				tb := app.TernTab{BlockID: "vpty-test", AgentKind: kind}
 				s.cliPTYView(tb.BlockID).term = v
-				tt := ui.NewTester(func(c *ui.Context) {
-					p := resolvePalette("system", theme.name == "dark", c.Preferences())
-					ui.Column(c).Fill().Background(left).Draw(func(pt *ui.Painter, r ui.Rect) {
+				tt, post := newTesterWithPost(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(left)).Draw(func(pt *ui.Painter, r ui.Rect) {
 						r.W /= 2
 						r.X += r.W
 						pt.Fill(r, right, 0)
-					}).Children(func() { s.cliBuiltinTerminalViewport(c, p, tb) })
+					}).Children(func() { s.cliBuiltinTerminalViewport(tb) })
 				}, 400, 240)
 				tt.Frame()
 				vp := v.panes[1]
-				tt.Wheel(40, 40, 0, -10*vp.cellH)
+				scrollPoint := ui.Point{X: 40, Y: 40}
+				tt.Wheel(scrollPoint, 0, -10*vp.cellH, true, 0)
 				tt.Frame()
 				grid, ok := tt.Find(s.tr("Terminal"))
 				if !ok || vp.offset != len(history) {
 					t.Fatalf("could not scroll to prompt: grid=%v offset=%d", grid, vp.offset)
 				}
 				for _, transparency := range []int{0, 100} {
-					a.BackgroundTransparency = terminalPercent{Set: true, Value: transparency}
+					post(func() {
+						a.BackgroundTransparency = terminalPercent{Set: true, Value: transparency}
+						s.bumpPrefs()
+					})
 					tt.Frame()
 					check := func(label string, row int, prompt, text bool) {
 						t.Helper()
@@ -85,7 +90,7 @@ func TestCLITerminalCodexPromptPixels(t *testing.T) {
 						y := int(grid.Y + 3 + (float32(row)+0.5)*vp.cellH)
 						for _, sample := range []struct {
 							col  int
-							wall ui.Color
+							wall style.Color
 						}{{9, left}, {30, right}} {
 							x := int(grid.X + 5 + (float32(sample.col)+0.5)*vp.cellW)
 							want := color.RGBA{68, 68, 68, 255}
@@ -121,13 +126,13 @@ func TestCLITerminalCodexPromptPixels(t *testing.T) {
 						check(label, i, true, i > 0 && i < 4)
 					}
 					check("unrelated output", 6, false, true)
-					tt.Wheel(40, 40, 0, 2.5*vp.cellH)
+					tt.Wheel(scrollPoint, 0, 2.5*vp.cellH, true, 0)
 					tt.Frame()
 					if vp.offset != 1 {
 						t.Fatalf("expected continuation at top, offset=%d", vp.offset)
 					}
 					check("first continuation with marker above viewport", 0, true, true)
-					tt.Wheel(40, 40, 0, -10*vp.cellH)
+					tt.Wheel(scrollPoint, 0, -10*vp.cellH, true, 0)
 					tt.Frame()
 				}
 			})

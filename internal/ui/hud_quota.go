@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
@@ -32,129 +33,231 @@ var (
 	hudRibbonAnim = motion.Smooth(320 * time.Millisecond)
 )
 
-type arcGaugeColorState struct {
-	initialized bool
-	from        ui.Color
-	target      ui.Color
-}
-
-// cockpitArcGauge draws Kephal's signature open-bottom 270° instrument arc gauge
-// (sweeping smoothly from -135° to +135° with a luminous end-cap node).
-// Supports both smooth mount-entrance sweep (bounded to 420ms) and live value transitions
-// via finite AnimateTo, dropping to 0 FPS (0% GPU) immediately upon settling.
-func cockpitArcGauge(c *ui.Context, key string, diameter, stroke, pct float32, enterAt time.Time, delay time.Duration, fg, track ui.Color, center func()) ui.Element {
-	return cockpitArcGaugeWithMotion(c, key, diameter, stroke, pct, enterAt, delay, fg, track, c.Preferences().ReduceMotion, center)
-}
-
-func cockpitArcGaugeWithMotion(c *ui.Context, key string, diameter, stroke, pct float32, enterAt time.Time, delay time.Duration, fg, track ui.Color, reduceMotion bool, center func()) ui.Element {
-	clamped := pct
-	if clamped < 0 {
-		clamped = 0
-	}
-	if clamped > 100 {
-		clamped = 100
-	}
-	el := ui.Box(c.Key(key)).Size(diameter, diameter).Center().Shrink(0)
-	rm := reduceMotion || c.Preferences().ReduceMotion
-	anim := hudGaugeAnim
-	anim.Delay = delay
-
-	var shown float32
-	paintFg := fg
-	colMoving := false
-	if rm {
-		shown = el.Jump("cockpit-arc", clamped)
-		el.Jump("arc-col-k", 1)
-	} else {
-		shown = el.AnimateTo("cockpit-arc", clamped, anim)
-		cst := ui.Local(el, "arc-col-st", func() arcGaugeColorState {
-			return arcGaugeColorState{initialized: true, from: fg, target: fg}
-		})
-		colAnim := hudGaugeAnim
-		colAnim.Delay = 0
-		if cst.target != fg {
-			curK := el.AnimateTo("arc-col-k", 1, colAnim)
-			cst.from = cst.from.Mix(cst.target, clamp01(curK))
-			cst.target = fg
-			el.Jump("arc-col-k", 0)
-		}
-		colK := el.AnimateTo("arc-col-k", 1, colAnim)
-		paintFg = cst.from.Mix(cst.target, clamp01(colK))
-		colMoving = !el.Settled("arc-col-k")
-	}
-
-	emitHUDContinuity(key, hudContinuitySnapshot{
-		Value:        shown,
-		Target:       clamped,
-		InFlight:     !el.Settled("cockpit-arc") || colMoving,
-		ReduceMotion: rm,
-	})
-
+func paintCockpitArcGauge(
+	pt *ui.Painter,
+	r ui.Rect,
+	stroke, shown float32,
+	enterAt time.Time,
+	delay time.Duration,
+	paintFg, track style.Color,
+	rm bool,
+) {
 	const (
 		startDeg = -135.0
 		sweepDeg = 270.0
 		enterDur = 420 * time.Millisecond
 	)
+	cx, cy := r.X+r.W/2, r.Y+r.H/2
+	rad := min(r.W, r.H)/2 - stroke/2 - 1.5
+	if rad <= 2 {
+		return
+	}
+	buildArc := func(frac float64) (ui.Path, float32, float32) {
+		var path ui.Path
+		steps := max(10, int(72*frac))
+		var endX, endY float32
+		for i := 0; i <= steps; i++ {
+			deg := startDeg + sweepDeg*frac*float64(i)/float64(steps)
+			radian := deg * math.Pi / 180.0
+			x := cx + rad*float32(math.Sin(radian))
+			y := cy - rad*float32(math.Cos(radian))
+			if i == 0 {
+				path.MoveTo(x, y)
+			} else {
+				path.LineTo(x, y)
+			}
+			endX, endY = x, y
+		}
+		return path, endX, endY
+	}
+
+	bgArc, _, _ := buildArc(1.0)
+	pt.StrokePath(bgArc.Cap(ui.RoundCap), stroke, track)
+
+	enterMult := float64(1.0)
+	if !rm && !enterAt.IsZero() {
+		elapsed := pt.Now().Sub(enterAt) - delay
+		if elapsed < 0 {
+			enterMult = 0
+			pt.AnimationFrameRate(60)
+		} else if elapsed < enterDur {
+			u := float64(elapsed) / float64(enterDur)
+			// Smooth cubic ease-out: fast lift, silk landing
+			inv := 1.0 - u
+			enterMult = 1.0 - inv*inv*inv
+			pt.AnimationFrameRate(60)
+		}
+	}
+
+	frac := (float64(shown) / 100.0) * enterMult
+	if frac <= 0.004 {
+		rad0 := startDeg * math.Pi / 180.0
+		sx := cx + rad*float32(math.Sin(rad0))
+		sy := cy - rad*float32(math.Cos(rad0))
+		var dot ui.Path
+		pt.FillPath(dot.Circle(sx, sy, stroke*0.56), paintFg)
+		return
+	}
+	if frac > 1 {
+		frac = 1
+	}
+	fgArc, ex, ey := buildArc(frac)
+	pt.StrokePath(fgArc.Cap(ui.RoundCap), stroke, paintFg)
+	var tipHalo, tipCore ui.Path
+	pt.FillPath(tipHalo.Circle(ex, ey, stroke*0.72), paintFg.Alpha(0.28))
+	pt.FillPath(tipCore.Circle(ex, ey, stroke*0.38), style.RGB(255, 255, 255).Alpha(0.85))
+}
+
+// cockpitArcGaugeReactive draws Kephal's signature open-bottom 270° instrument arc gauge
+// with fine-grained MyGo 1.0 reactivity: smooth arc & color transitions on live target updates,
+// optional bounded 420ms mount-entrance sweep, and strictly 0 FPS at idle.
+func cockpitArcGaugeReactive(
+	key string,
+	diameter, stroke float32,
+	pct func() float32,
+	enterAt func() time.Time,
+	delay func() time.Duration,
+	fg, track func() style.Color,
+	reduceMotion func() bool,
+	center func(),
+) ui.Element {
+	c := ui.Current()
+	el := ui.Box().Key(key).Style(
+		style.Width(diameter), style.Height(diameter),
+		style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+	)
+
+	clampPct := func() float32 {
+		if pct == nil {
+			return 0
+		}
+		return clampF32(pct(), 0, 100)
+	}
+	isRM := func() bool {
+		return (reduceMotion != nil && reduceMotion()) || c.Preferences().ReduceMotion
+	}
+
+	initPct := ui.Untrack(clampPct)
+	initFg := style.Transparent
+	if fg != nil {
+		initFg = ui.Untrack(fg)
+	}
+	shownAnim := ui.NewAnimated(initPct, hudGaugeAnim)
+	colAnim := ui.NewAnimated(1, hudGaugeAnim)
+	colFrom := initFg
+	colTarget := initFg
+
+	type arcWatchKey struct {
+		pct float32
+		fg  style.Color
+		rm  bool
+	}
+	watchInit := false
+	ui.Watch(func() arcWatchKey {
+		col := style.Transparent
+		if fg != nil {
+			col = fg()
+		}
+		return arcWatchKey{pct: clampPct(), fg: col, rm: isRM()}
+	}, func(cur, prev arcWatchKey) {
+		if !watchInit {
+			watchInit = true
+			colFrom = cur.fg
+			colTarget = cur.fg
+			if cur.rm {
+				shownAnim.Jump(cur.pct)
+				colAnim.Jump(1)
+			}
+			return
+		}
+		if cur.pct != prev.pct {
+			if cur.rm {
+				shownAnim.Jump(cur.pct)
+			} else {
+				shownAnim.Animate(cur.pct, hudGaugeAnim)
+			}
+		}
+		if cur.fg != prev.fg {
+			if cur.rm {
+				colFrom = cur.fg
+				colTarget = cur.fg
+				colAnim.Jump(1)
+			} else {
+				curK := clamp01(colAnim.Peek())
+				colFrom = colFrom.Mix(colTarget, curK)
+				colTarget = cur.fg
+				colAnim.Jump(0)
+				colAnim.Animate(1, hudGaugeAnim)
+			}
+		}
+	})
+
+	ui.Effect(func() {
+		sh := shownAnim.Get()
+		_ = colAnim.Get()
+		if track != nil {
+			_ = track()
+		}
+		if enterAt != nil {
+			_ = enterAt()
+		}
+		tgt := clampPct()
+		rm := isRM()
+		emitHUDContinuity(key, hudContinuitySnapshot{
+			Value:        sh,
+			Target:       tgt,
+			InFlight:     !shownAnim.Settled() || !colAnim.Settled(),
+			ReduceMotion: rm,
+		})
+		el.Repaint()
+	})
+
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
-		cx, cy := r.X+r.W/2, r.Y+r.H/2
-		rad := min(r.W, r.H)/2 - stroke/2 - 1.5
-		if rad <= 2 {
-			return
+		sh := shownAnim.Peek()
+		paintFg := colFrom.Mix(colTarget, clamp01(colAnim.Peek()))
+		trCol := style.Transparent
+		if track != nil {
+			trCol = ui.Untrack(track)
 		}
-		buildArc := func(frac float64) (ui.Path, float32, float32) {
-			var path ui.Path
-			steps := max(10, int(72*frac))
-			var endX, endY float32
-			for i := 0; i <= steps; i++ {
-				deg := startDeg + sweepDeg*frac*float64(i)/float64(steps)
-				radian := deg * math.Pi / 180.0
-				x := cx + rad*float32(math.Sin(radian))
-				y := cy - rad*float32(math.Cos(radian))
-				if i == 0 {
-					path.MoveTo(x, y)
-				} else {
-					path.LineTo(x, y)
-				}
-				endX, endY = x, y
-			}
-			return path, endX, endY
+		var ea time.Time
+		if enterAt != nil {
+			ea = ui.Untrack(enterAt)
 		}
+		var d time.Duration
+		if delay != nil {
+			d = ui.Untrack(delay)
+		}
+		rm := ui.Untrack(isRM) || pt.Preferences().ReduceMotion
+		paintCockpitArcGauge(pt, r, stroke, sh, ea, d, paintFg, trCol, rm)
+	})
 
-		bgArc, _, _ := buildArc(1.0)
-		pt.StrokePath(bgArc.Cap(ui.RoundCap), stroke, track)
+	if center != nil {
+		el.Children(center)
+	}
+	return el
+}
 
-		enterMult := float64(1.0)
-		if !rm && !enterAt.IsZero() {
-			elapsed := pt.Now().Sub(enterAt) - delay
-			if elapsed < 0 {
-				enterMult = 0
-				pt.AnimationFrameRate(60)
-			} else if elapsed < enterDur {
-				u := float64(elapsed) / float64(enterDur)
-				// Smooth cubic ease-out: fast lift, silk landing
-				inv := 1.0 - u
-				enterMult = 1.0 - inv*inv*inv
-				pt.AnimationFrameRate(60)
-			}
-		}
+// cockpitArcGauge draws Kephal's signature open-bottom 270° instrument arc gauge
+// (sweeping smoothly from -135° to +135° with a luminous end-cap node).
+func cockpitArcGauge(key string, diameter, stroke, pct float32, enterAt time.Time, delay time.Duration, fg, track style.Color, center func()) ui.Element {
+	return cockpitArcGaugeWithMotion(key, diameter, stroke, pct, enterAt, delay, fg, track, false, center)
+}
 
-		frac := (float64(shown) / 100.0) * enterMult
-		if frac <= 0.004 {
-			rad0 := startDeg * math.Pi / 180.0
-			sx := cx + rad*float32(math.Sin(rad0))
-			sy := cy - rad*float32(math.Cos(rad0))
-			var dot ui.Path
-			pt.FillPath(dot.Circle(sx, sy, stroke*0.56), paintFg)
-			return
-		}
-		if frac > 1 {
-			frac = 1
-		}
-		fgArc, ex, ey := buildArc(frac)
-		pt.StrokePath(fgArc.Cap(ui.RoundCap), stroke, paintFg)
-		var tipHalo, tipCore ui.Path
-		pt.FillPath(tipHalo.Circle(ex, ey, stroke*0.72), paintFg.Alpha(0.28))
-		pt.FillPath(tipCore.Circle(ex, ey, stroke*0.38), ui.RGB(255, 255, 255).Alpha(0.85))
+func cockpitArcGaugeWithMotion(key string, diameter, stroke, pct float32, enterAt time.Time, delay time.Duration, fg, track style.Color, reduceMotion bool, center func()) ui.Element {
+	clamped := clampF32(pct, 0, 100)
+	el := ui.Box().Key(key).Style(
+		style.Width(diameter), style.Height(diameter),
+		style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+	)
+	rm := reduceMotion || ui.Current().Preferences().ReduceMotion
+	emitHUDContinuity(key, hudContinuitySnapshot{
+		Value:        clamped,
+		Target:       clamped,
+		InFlight:     false,
+		ReduceMotion: rm,
+	})
+	el.Draw(func(pt *ui.Painter, r ui.Rect) {
+		paintCockpitArcGauge(pt, r, stroke, clamped, enterAt, delay, fg, track, rm || pt.Preferences().ReduceMotion)
 	})
 	if center != nil {
 		el.Children(center)
@@ -162,24 +265,99 @@ func cockpitArcGaugeWithMotion(c *ui.Context, key string, diameter, stroke, pct 
 	return el
 }
 
-// animatedFuelBar renders a sleek horizontal meter whose width animates smoothly
-// via finite AnimateTo (zero ongoing GPU cost once settled).
-func animatedFuelBar(c *ui.Context, key string, w, h, pct float32, delay time.Duration, fg, track ui.Color) ui.Element {
-	clamped := pct
-	if clamped < 0 {
-		clamped = 0
+// animatedFuelBarReactive renders a sleek horizontal meter whose width animates smoothly
+// via a retained *ui.Animated (zero ongoing GPU cost once settled).
+func animatedFuelBarReactive(
+	key string,
+	w, h float32,
+	pct func() float32,
+	delay time.Duration,
+	fg, track func() style.Color,
+	reduceMotion func() bool,
+) ui.Element {
+	c := ui.Current()
+	el := ui.Box().Key(key).Style(style.Width(w), style.Height(h), style.NoShrink(true))
+	clampPct := func() float32 {
+		if pct == nil {
+			return 0
+		}
+		return clampF32(pct(), 0, 100)
 	}
-	if clamped > 100 {
-		clamped = 100
+	isRM := func() bool {
+		return (reduceMotion != nil && reduceMotion()) || c.Preferences().ReduceMotion
 	}
-	el := ui.Box(c.Key(key)).Size(w, h).Shrink(0)
-	anim := hudBarAnim
-	anim.Delay = delay
-	shown := el.AnimateTo("fuel-pct", clamped, anim)
+	animCfg := hudBarAnim
+	animCfg.Delay = delay
+	shownAnim := ui.NewAnimated(ui.Untrack(clampPct), animCfg)
+
+	type fuelKey struct {
+		pct float32
+		rm  bool
+	}
+	watchInit := false
+	ui.Watch(func() fuelKey {
+		return fuelKey{pct: clampPct(), rm: isRM()}
+	}, func(cur, prev fuelKey) {
+		if !watchInit {
+			watchInit = true
+			if cur.rm {
+				shownAnim.Jump(cur.pct)
+			}
+			return
+		}
+		if cur.pct != prev.pct {
+			if cur.rm {
+				shownAnim.Jump(cur.pct)
+			} else {
+				shownAnim.Animate(cur.pct, animCfg)
+			}
+		}
+	})
+
+	ui.Effect(func() {
+		_ = shownAnim.Get()
+		if fg != nil {
+			_ = fg()
+		}
+		if track != nil {
+			_ = track()
+		}
+		el.Repaint()
+	})
+
+	el.Draw(func(pt *ui.Painter, r ui.Rect) {
+		shown := shownAnim.Peek()
+		clamped := ui.Untrack(clampPct)
+		fgCol := style.Transparent
+		if fg != nil {
+			fgCol = ui.Untrack(fg)
+		}
+		trCol := style.Transparent
+		if track != nil {
+			trCol = ui.Untrack(track)
+		}
+		rad := r.H / 2
+		pt.Fill(r, trCol, rad)
+		fillW := r.W * (shown / 100)
+		if clamped > 0 && fillW < r.H {
+			fillW = min(r.W, r.H)
+		}
+		if fillW > 0.5 {
+			pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, fgCol, rad)
+		}
+	})
+	return el
+}
+
+// animatedFuelBar renders a sleek horizontal meter with static inputs.
+func animatedFuelBar(key string, w, h, pct float32, delay time.Duration, fg, track style.Color) ui.Element {
+	_ = delay
+	clamped := clampF32(pct, 0, 100)
+	el := ui.Box().Key(key).Style(style.Width(w), style.Height(h), style.NoShrink(true))
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
 		rad := r.H / 2
 		pt.Fill(r, track, rad)
-		fillW := r.W * (shown / 100)
+		fillW := r.W * (clamped / 100)
 		if clamped > 0 && fillW < r.H {
 			fillW = min(r.W, r.H)
 		}
@@ -193,18 +371,36 @@ func animatedFuelBar(c *ui.Context, key string, w, h, pct float32, delay time.Du
 // orbitalStatusNode paints Kephal's theme-adaptive Kubai Line task progress status glyph.
 // Active mode runs smooth vector animation (list-checks in headers, 8-spoke loader in compact tabs);
 // settled/idle modes render crisp static Kubai Line icons at strictly 0 FPS.
-func orbitalStatusNode(c *ui.Context, key string, size float32, active, done bool, p palette) ui.Element {
-	el := ui.Box(c.Key(key)).Size(size, size).Center().Shrink(0)
-	reduceMotion := p.ReduceMotion || c.Preferences().ReduceMotion
+func orbitalStatusNode[P paletteValue, B1, B2 ui.BoolValue](key string, size float32, active B1, done B2, pal P) ui.Element {
+	el := ui.Box().Key(key).Style(
+		style.Width(size), style.Height(size),
+		style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+	)
+	_, staticPal := any(pal).(palette)
+	_, staticAct := any(active).(bool)
+	_, staticDone := any(done).(bool)
+	if !staticPal || !staticAct || !staticDone {
+		ui.Effect(func() {
+			_ = readPalette(pal)
+			_ = readBool(active)
+			_ = readBool(done)
+			el.Repaint()
+		})
+	}
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
+		p := ui.Untrack(func() palette { return readPalette(pal) })
+		act := ui.Untrack(func() bool { return readBool(active) })
+		dn := ui.Untrack(func() bool { return readBool(done) })
+		reduceMotion := p.ReduceMotion || pt.Preferences().ReduceMotion
+
 		var kind kubaiMotionKind
 		var cols kubaiMotionColors
 		anim := false
 		switch {
-		case done:
+		case dn:
 			kind = kubaiMotionCircleCheck
 			cols = resolveKubaiThemeColors(p, p.Dark, phaseDone)
-		case active:
+		case act:
 			if size >= 15 {
 				kind = kubaiMotionListChecks
 			} else {
@@ -242,7 +438,7 @@ func quotaRemainingPct(b agent.QuotaBucket) float64 {
 	return rem
 }
 
-func hudHealthColor(p palette, remPct float64) ui.Color {
+func hudHealthColor(p palette, remPct float64) style.Color {
 	switch {
 	case remPct <= 5:
 		return p.Danger
@@ -270,8 +466,8 @@ type providerQuotaOverview struct {
 	WeeklyRem        float64
 	HasWeekly        bool
 	StatusText       string
-	StatusFg         ui.Color
-	StatusBg         ui.Color
+	StatusFg         style.Color
+	StatusBg         style.Color
 	QuotaNote        string
 	Credits          string
 	ResetCredits     int
@@ -307,7 +503,7 @@ func groupQuotaBuckets(buckets []agent.QuotaBucket) []quotaBucketGroup {
 	return groups
 }
 
-func (s *desktop) quotaStatusForBuckets(p palette, buckets []agent.QuotaBucket, note string) (statusText string, statusFg, statusBg ui.Color) {
+func (s *desktop) quotaStatusForBuckets(p palette, buckets []agent.QuotaBucket, note string) (statusText string, statusFg, statusBg style.Color) {
 	minRem := 100.0
 	for _, b := range buckets {
 		if rem := quotaRemainingPct(b); rem < minRem {
@@ -768,363 +964,605 @@ func (s *desktop) formatResetMilestone(unixSec int64, now time.Time) string {
 // 1. Topbar Provider Fuel Telemetry Pill + Animated Popup
 // ============================================================================
 
-func (s *desktop) headerQuotaPill(c *ui.Context, p palette) {
-	items := s.collectQuotaOverviews(p)
-	if len(items) == 0 {
-		return
-	}
-	reduceMotion := s.reduceMotion(c)
+type headerQuotaSummary struct {
+	items      []providerQuotaOverview
+	summaryPct float64
+	tipText    string
+}
 
-	// Pick the primary remaining percentage to surface on the compact capsule:
-	// surface critically low quota (<=20%) immediately; otherwise prefer the active thread's
-	// runtime quota, falling back to the tightest remaining quota across connected providers.
-	activeRT := ""
-	if s.composingNew {
-		activeRT = s.newRuntime
-	} else if cur, ok := s.current(); ok {
-		activeRT = cur.Runtime
-	}
-	summaryPct := -1.0
-	minPct := 101.0
-	activePct := -1.0
-	tipParts := make([]string, 0, len(items))
-	for _, it := range items {
-		_, wpct := nebulaTightestWindow(s, it)
-		if wpct < minPct {
-			minPct = wpct
-		}
-		if strings.EqualFold(it.Runtime, activeRT) {
-			activePct = wpct
-		}
-		tipParts = append(tipParts, fmt.Sprintf("%s %.0f%%", it.ShortName, math.Round(wpct)))
-	}
-	switch {
-	case minPct <= 20:
-		summaryPct = minPct
-	case activePct >= 0:
-		summaryPct = activePct
-	default:
-		summaryPct = minPct
-	}
-	if summaryPct < 0 || summaryPct > 100 {
-		summaryPct = 0
-	}
-
-	pillBg := ui.RGBA(255, 255, 255, 0.44)
-	pillHov := ui.RGBA(255, 255, 255, 0.68)
-	trackCol := ui.RGBA(24, 28, 36, 0.12)
-	barCol := p.Primary.Alpha(0.80)
+func headerQuotaPillColors(p palette, summaryPct float64) (pillBg, pillHov, trackCol, barCol, pctCol style.Color) {
+	pillBg = style.RGBA(255, 255, 255, 0.44)
+	pillHov = style.RGBA(255, 255, 255, 0.68)
+	trackCol = style.RGBA(24, 28, 36, 0.12)
+	barCol = p.Primary.Alpha(0.80)
 	if p.Mono && !p.Dark {
-		pillBg = ui.RGBA(255, 255, 255, 0.36)
-		pillHov = ui.RGBA(255, 255, 255, 0.58)
-		barCol = ui.RGBA(32, 36, 44, 0.76)
+		pillBg = style.RGBA(255, 255, 255, 0.36)
+		pillHov = style.RGBA(255, 255, 255, 0.58)
+		barCol = style.RGBA(32, 36, 44, 0.76)
 	} else if p.Spring && !p.Dark {
-		trackCol = ui.RGBA(36, 48, 52, 0.13)
-		barCol = ui.Hex("#1E8C80")
+		trackCol = style.RGBA(36, 48, 52, 0.13)
+		barCol = style.Hex("#1E8C80")
 	} else if p.Nebula && !p.Dark {
-		trackCol = ui.RGBA(48, 36, 108, 0.13)
-		barCol = ui.Hex("#6D28D9")
+		trackCol = style.RGBA(48, 36, 108, 0.13)
+		barCol = style.Hex("#6D28D9")
 	} else if p.Dark {
-		pillBg = ui.RGBA(255, 255, 255, 0.085)
-		pillHov = ui.RGBA(255, 255, 255, 0.135)
-		trackCol = ui.RGBA(255, 255, 255, 0.15)
-		barCol = ui.RGBA(232, 234, 242, 0.80)
+		pillBg = style.RGBA(255, 255, 255, 0.085)
+		pillHov = style.RGBA(255, 255, 255, 0.135)
+		trackCol = style.RGBA(255, 255, 255, 0.15)
+		barCol = style.RGBA(232, 234, 242, 0.80)
 		if p.Spring {
-			barCol = ui.Hex("#4AC2B2")
+			barCol = style.Hex("#4AC2B2")
 		} else if p.Nebula && !p.Mono {
-			barCol = ui.Hex("#A78BFA")
+			barCol = style.Hex("#A78BFA")
 		}
 	}
-	pctCol := p.Text
+	pctCol = p.Text
 	if summaryPct <= 20 {
 		barCol = hudHealthColor(p, summaryPct)
 		pctCol = barCol
 	}
+	return pillBg, pillHov, trackCol, barCol, pctCol
+}
 
-	btn := ui.ButtonBase(c.Key("header-quota-pill")).Label(s.tr("Provider quota")).
-		Height(28).Padding(0, 11, 0, 10).Gap(7).Radius(14).
-		AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).
-		Background(pillBg).Border(1, ui.Transparent).
-		Transition(s.withEnterMotion(p.Transition, reduceMotion, ui.Motion{Opacity: 0, Scale: 0.96, Y: -3}))
-	if btn.Hovered() || s.quotaPopOpen {
-		btn.Background(pillHov).BorderColor(p.Border)
-	}
+func (s *desktop) headerQuotaPill() {
+	c := ui.Current()
+	prefersReducedMotion := func() bool { return s.reduceMotionIn(c) }
+	rx := s.rxInit()
 
-	chevProg := s.animatedDisclosureProgress(btn, "hdr-quota-chev", s.quotaPopOpen, reduceMotion)
-	popSt := ui.Local(btn, "hdr-quota-pop-open-st", func() *struct {
-		wasOpen bool
-		entered time.Time
-	} {
-		return &struct {
-			wasOpen bool
-			entered time.Time
-		}{}
-	})
-	if s.quotaPopOpen && !(*popSt).wasOpen {
-		(*popSt).entered = c.Now()
-	}
-	(*popSt).wasOpen = s.quotaPopOpen
-	popEntered := (*popSt).entered
+	summaryMemo := ui.NewMemoFunc(func() headerQuotaSummary {
+		p := s.pal()
+		_ = rx.usageRev.Get()
+		_ = rx.probesRev.Get()
+		_ = rx.settingsRev.Get()
+		_ = rx.language.Get()
+		composing := rx.composingNew.Get()
+		newRT := rx.newRuntime.Get()
+		_ = rx.newModel.Get()
+		cur, hasCur := s.currentReactive()
+		_ = rx.runsRev.Get()
 
-	caption := s.tr("Provider quota")
-	if !s.isZH() {
-		caption = "Quota"
-	}
-
-	btn.Children(func() {
-		ui.Icon(c, kubai.Puzzle()).FontSize(12).TextColor(p.TextMuted).Shrink(0)
-		ui.Text(c, caption).FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine().Shrink(0)
-		animatedFuelBar(c, "hdr-fuel-summary", 36, 4.5, float32(summaryPct), 0, barCol, trackCol)
-		applyNumericContentTransition(
-			ui.Text(c.Key("hdr-quota-pct-summary"), fmt.Sprintf("%.0f%%", math.Round(summaryPct))).FontSize(11.5).FontWeight(620).
-				FontFeatures("tnum").TextColor(pctCol).SingleLine(),
-			reduceMotion, s.themeWave.active,
-		)
-	}).OnClick(func() {
-		s.quotaPopOpen = !s.quotaPopOpen
-		if s.quotaPopOpen && s.connected {
-			// Quota is refreshed silently in the background by daemon RunQuotaPolling;
-			// opening the popover only hydrates the latest in-memory cache with zero live probe.
-			s.hydrateCachedQuota("")
-			s.loadProviderQuotas(false)
+		items := s.collectQuotaOverviews(p)
+		if len(items) == 0 {
+			return headerQuotaSummary{}
 		}
-	})
-	if !btn.Focused() && !s.quotaPopOpen && len(tipParts) > 0 {
-		overlay.Tooltip(c, btn, strings.Join(tipParts, " · "), overlay.TooltipProps{})
-	}
+		// Surface critically low quota (<=20%) immediately; otherwise prefer the active thread's
+		// runtime quota, falling back to the tightest remaining quota across connected providers.
+		activeRT := ""
+		if composing {
+			activeRT = newRT
+		} else if hasCur {
+			activeRT = cur.Runtime
+		}
+		minPct := 101.0
+		activePct := -1.0
+		tipParts := make([]string, 0, len(items))
+		for _, it := range items {
+			_, wpct := nebulaTightestWindow(s, it)
+			if wpct < minPct {
+				minPct = wpct
+			}
+			if strings.EqualFold(it.Runtime, activeRT) {
+				activePct = wpct
+			}
+			tipParts = append(tipParts, fmt.Sprintf("%s %.0f%%", it.ShortName, math.Round(wpct)))
+		}
+		var summaryPct float64
+		switch {
+		case minPct <= 20:
+			summaryPct = minPct
+		case activePct >= 0:
+			summaryPct = activePct
+		default:
+			summaryPct = minPct
+		}
+		if summaryPct < 0 || summaryPct > 100 {
+			summaryPct = 0
+		}
+		return headerQuotaSummary{
+			items:      items,
+			summaryPct: summaryPct,
+			tipText:    strings.Join(tipParts, " · "),
+		}
+	}, nil)
 
-	var popFocusWithin, popPressedOutside bool
-	ui.PopoverBase(c.Key("header-quota-pop"), btn, &s.quotaPopOpen, func(panel ui.Element) {
-		popTr := panelCornerOpenTransition(motion.Bottom, reduceMotion, s.themeWave.active)
-		panel.AttachTo(btn, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(392).Radius(16).Material(liquidPopoverMaterial(p, false)).Border(1, liquidGlassBorder(p)).
-			Shadow(0, 16, 38, 0, liquidGlassShadow(p)).Clip().TextColor(p.Text).Transition(popTr)
-		popFocusWithin = panel.FocusWithin()
-		popPressedOutside = panel.PressedOutside()
-		now := c.Now()
-		emitHUDContinuity("header-quota-pop", hudContinuitySnapshot{
-			Value:        chevProg,
-			Target:       boolToF32(s.quotaPopOpen),
-			PopoverDur:   popTr.Duration,
-			InFlight:     !btn.Settled("hdr-quota-chev"),
-			ReduceMotion: reduceMotion,
+	ui.Show(func() bool { return len(summaryMemo.Get().items) > 0 }, func() {
+		popEntered := ui.NewSignal(time.Time{})
+		wasOpen := rx.quotaPopOpen.Peek()
+		ui.Watch(rx.quotaPopOpen.Get, func(open, _ bool) {
+			s.quotaPopOpen = open
+			if open && !wasOpen {
+				popEntered.Set(c.Now())
+			}
+			wasOpen = open
 		})
-		panel.Children(func() {
-			ui.Column(c).FillWidth().Padding(14, 14, 10, 14).Gap(10).Children(func() {
-				hdrWrap := ui.Column(c.Key("hdr-quota-pop-hdr")).FillWidth()
-				hdrWrap.Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-						ui.Row(c).AlignItems(ui.Center).Gap(6).Grow(1).MinWidth(0).Children(func() {
-							ui.Icon(c, kubai.Gauge()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
-							ui.Text(c, s.tr("Quota snapshot")).FontSize(13).FontWeight(640).TextColor(p.Text).SingleLine()
-						})
-						isBusy := s.probing || s.providerQuotasLoading
-						refBtn := ui.ButtonBase(c.Key("hdr-quota-refresh")).Label(s.tr("Refresh quota")).
-							Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-							Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if isBusy {
-							refBtn.Opacity(0.78)
-						}
-						if refBtn.Hovered() {
-							refBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-						}
-						refBtn.Children(func() {
-							s.quotaSpinnerIcon(c, refBtn, "hdr-quota-ref-spin", 11, p.IconMuted, isBusy, kubai.RefreshCw(), reduceMotion)
-							refLbl := s.tr("Refresh quota")
-							if isBusy {
-								refLbl = s.queryingShortLabel()
-							}
-							ui.Text(c, refLbl).FontSize(11).TextColor(p.TextMuted).SingleLine()
-						}).OnClick(func() { s.probeForceQuota() })
-					})
-					s.quotaQueryShimmerBarOn(c, hdrWrap, p, "hdr-quota-shimmer", s.probing || s.providerQuotasLoading, reduceMotion, 7, 0)
-				})
 
-				balances := s.collectProviderBalances()
-				renderPopoverItems := func() {
-					seenRT := make(map[string]bool, len(items))
-					for i, it := range items {
-						item := it
-						seenRT[item.Runtime] = true
-						if i > 0 {
-							ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-						}
-						enterAt, revProg := s.trackQuotaReveal(c, panel, "hdr-pop-rev-"+item.Runtime, len(item.Buckets) > 0, s.isProbingRuntime(item.Runtime), reduceMotion, popEntered)
-						provCol := ui.Column(c.Key("hdr-quota-prov-"+item.Runtime)).FillWidth().Gap(7).Padding(2, 0).
-							Transition(s.quotaCardEnterTransition(reduceMotion))
-						if revProg < 0.999 {
-							provCol.Opacity(0.18 + 0.82*revProg).Translate(0, (1-revProg)*6)
-						}
-						provCol.Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-								if item.IsCustomProvider {
-									s.mpBrandTileNamed(c, p, item.LogoSlug, item.Name, 20, "")
-								} else {
-									agentTileBadge(c, item.Runtime, p.Dark, 20, false)
-								}
-								ui.Text(c, item.Name).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
-								if item.Plan != "" {
-									ui.Text(c, item.Plan).FontSize(11).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-								} else {
-									ui.Spacer(c)
-								}
-								nebulaStatusPill(c, item.StatusText, item.StatusFg)
-							})
-
-							for bi, b := range item.Buckets {
-								rem := quotaRemainingPct(b)
-								barCol := hudHealthColor(p, rem)
-								lbl := s.formatBucketWindowLabel(b)
-								if b.Group != "" {
-									lbl = s.tr(b.Group) + " · " + lbl
-								}
-								resetTxt := s.formatResetCountdown(b.ResetsAt, now)
-								ui.Column(c).FillWidth().Gap(4).Children(func() {
-									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-										ui.Text(c, lbl).FontSize(11.5).FontWeight(500).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-										if resetTxt != "" {
-											ui.Text(c, resetTxt).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-										}
-										applyNumericContentTransition(
-											ui.Text(c.Key(fmt.Sprintf("pop-pct-%s-%d", item.Runtime, bi)), fmt.Sprintf("%.0f%%", math.Round(rem))).FontSize(11.5).FontWeight(650).
-												FontFeatures("tnum").TextColor(barCol).MinWidth(44).TextAlign(ui.End).SingleLine().Shrink(0),
-											reduceMotion, s.themeWave.active,
-										)
-									})
-									animatedFluidFuelBar(c, fmt.Sprintf("pop-bar-%s-%d", item.Runtime, bi), 6, float32(rem), enterAt, time.Duration(bi)*45*time.Millisecond, barCol, trackCol, reduceMotion)
-								})
-							}
-							if item.Credits != "" || item.ResetCredits > 0 {
-								var creditParts []string
-								if item.Credits != "" {
-									creditParts = append(creditParts, s.formatQuotaCreditsLabel(item.Credits))
-								}
-								if item.ResetCredits > 0 {
-									if s.isZH() {
-										creditParts = append(creditParts, fmt.Sprintf("可用 %d 次", item.ResetCredits))
-									} else {
-										creditParts = append(creditParts, fmt.Sprintf("%d resets", item.ResetCredits))
-									}
-								}
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(5).Padding(2, 0, 0, 0).Children(func() {
-									ui.Icon(c, kubai.Coins()).FontSize(10.5).TextColor(p.Warning).Shrink(0)
-									ui.Text(c, strings.Join(creditParts, " · ")).FontSize(10.5).FontFeatures("tnum").
-										TextColor(p.TextSubtle).SingleLine().Ellipsis("…")
-								})
-							}
-						})
-					}
-
-					// Show connected subscription providers currently without quota buckets (e.g. Dim before manual refresh, or Codex/AGY/Claude before first bucket arrives)
-					for _, rtDesc := range domain.RegisteredRuntimes() {
-						if seenRT[rtDesc.ID] {
-							continue
-						}
-						info, ok := s.probes[rtDesc.ID]
-						if !ok || !runtimeHasActiveSubscriptionQuota(rtDesc.ID, info) {
-							continue
-						}
-						ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-						unloadedWrap := ui.Column(c.Key("hdr-quota-unloaded-" + rtDesc.ID)).FillWidth()
-						manualRefresh := domain.RuntimeSupportsManualQuotaRefresh(rtDesc.ID)
-						rtID := rtDesc.ID
-						rtProbing := s.isProbingRuntime(rtID)
-						unloadedWrap.Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(2, 0).Children(func() {
-								agentTileBadge(c, rtDesc.ID, p.Dark, 20, false)
-								ui.Text(c, rtDesc.Name).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
-								ui.Spacer(c)
-								if manualRefresh {
-									chk := ui.ButtonBase(c.Key("hdr-quota-check-"+rtID)).Label(s.tr("Check quota")).
-										Height(20).Padding(0, 8).Gap(4).Radius(9).AlignItems(ui.Center).Shrink(0).
-										Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).
-										Cursor(ui.CursorPointer).Transition(p.Transition)
-									if rtProbing {
-										chk.Opacity(0.84)
-									}
-									if chk.Hovered() {
-										chk.Background(p.Accent.Alpha(0.16)).BorderColor(p.Accent.Alpha(0.40))
-									}
-									chk.Children(func() {
-										s.quotaSpinnerIcon(c, chk, "hdr-spin-"+rtID, 10, p.Accent, rtProbing, kubai.RefreshCw(), reduceMotion)
-										chkLbl := s.tr("Check quota")
-										if rtProbing {
-											chkLbl = s.queryingShortLabel()
-										}
-										ui.Text(c, chkLbl).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
-									}).OnClick(func() { s.probeManualQuota(rtID) })
-								} else if rtProbing {
-									ui.Row(c).Height(18).Padding(0, 7).Gap(4).Radius(9).AlignItems(ui.Center).
-										Background(p.Accent.Alpha(0.10)).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-										s.quotaSpinnerIcon(c, unloadedWrap, "hdr-spin-"+rtID, 10, p.Accent, true, kubai.RefreshCw(), reduceMotion)
-										ui.Text(c, s.queryingShortLabel()).FontSize(10).FontWeight(560).TextColor(p.Accent).SingleLine()
-									})
-								} else {
-									ui.Row(c).Height(18).Padding(0, 7).Radius(9).AlignItems(ui.Center).
-										Background(settingsGlassTint(p, 0.52, 0.36)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-										ui.Text(c, s.tr("Connected · No quota buckets")).FontSize(10).TextColor(p.TextSubtle).SingleLine()
-									})
-								}
-							})
-							if manualRefresh || rtProbing {
-								s.quotaQueryShimmerBarOn(c, unloadedWrap, p, "hdr-shimmer-"+rtDesc.ID, rtProbing, reduceMotion, 6, 2)
-							}
-						})
-					}
-
-					if len(balances) > 0 {
-						ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-						ui.Column(c.Key("hdr-quota-balances")).FillWidth().Gap(6).Padding(2, 0).Children(func() {
-							ui.Text(c, s.tr("API balances")).FontSize(10.5).FontWeight(580).TextColor(p.TextSubtle).SingleLine()
-							ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
-								for _, bal := range balances {
-									bItem := bal
-									valCol := p.Text
-									if bItem.BalanceStatus == "empty" {
-										valCol = p.Danger
-									} else if bItem.BalanceStatus == "low" {
-										valCol = p.Warning
-									}
-									ui.Row(c.Key("hdr-bal-"+bItem.ProviderID)).Height(24).Padding(0, 8).Gap(5).Radius(8).
-										AlignItems(ui.Center).Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle).Children(func() {
-										runtimeLogo(c, bItem.ProviderID, 12.5)
-										ui.Text(c, bItem.ProviderName).FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
-										ui.Text(c, bItem.Balance).Font(p.CodeFont).FontFeatures("tnum").FontSize(11).FontWeight(640).TextColor(valCol).SingleLine()
-									})
-								}
-							})
-						})
-					}
+		btn := ui.ButtonBase().Key("header-quota-pill").Label(s.trSig("Provider quota")).Style(
+			style.Height(28), style.Padding(0, 11, 0, 10), style.Gap(7), style.Radius(14),
+			style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+			style.BorderWidth(1),
+			style.Dynamic(func() style.Attr {
+				p := s.pal()
+				rm := prefersReducedMotion()
+				sum := summaryMemo.Get()
+				pillBg, pillHov, _, _, _ := headerQuotaPillColors(p, sum.summaryPct)
+				enterTr := s.withEnterMotion(p.TransitionAttr, rm, style.Opacity(0), style.Scale(0.96), style.Y(-3))
+				if rx.quotaPopOpen.Get() {
+					return style.Of(
+						style.Background(pillHov),
+						style.BorderColor(p.Border),
+						enterTr,
+					)
 				}
+				return style.Of(
+					style.Background(pillBg),
+					style.BorderColor(style.Transparent),
+					style.Hover(style.Background(pillHov), style.BorderColor(p.Border)),
+					enterTr,
+				)
+			}),
+		)
 
-				if len(items) >= 4 || (len(items) >= 3 && len(balances) > 0) {
-					ui.Scroll(c.Key("hdr-quota-scroll")).MaxHeight(390).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-						ui.Column(c).FillWidth().Gap(10).Children(renderPopoverItems)
-					})
-				} else {
-					renderPopoverItems()
-				}
+		chevProg := s.animatedDisclosureProgress(rx.quotaPopOpen.Get, prefersReducedMotion)
 
-				ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-				openDash := ui.ButtonBase(c.Key("hdr-quota-open-dashboard")).Label(s.tr("Open quota cockpit")).
-					FillWidth().Height(30).Padding(0, 10).Gap(6).Radius(8).
-					AlignItems(ui.Center).Justify(ui.SpaceBetween).Cursor(ui.CursorPointer).
-					Background(p.Accent.Alpha(0.08)).Border(1, p.Accent.Alpha(0.20)).Transition(p.Transition)
-				if openDash.Hovered() {
-					openDash.Background(p.Accent.Alpha(0.14)).BorderColor(p.Accent.Alpha(0.36))
+		btn.Children(func() {
+			ui.Icon(kubai.Puzzle()).Style(
+				style.FontSize(12), style.NoShrink(true),
+				style.TextColor(func() style.Color { return s.pal().TextMuted }),
+			)
+			ui.Text(func() string {
+				_ = rx.language.Get()
+				if s.isZH() {
+					return s.tr("Provider quota")
 				}
-				openDash.Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Icon(c, kubai.Gauge()).FontSize(13).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, s.tr("Open quota & usage cockpit")).FontSize(12).FontWeight(580).TextColor(p.Accent).SingleLine()
-					})
-					ui.Icon(c, kubai.ArrowRight()).FontSize(13).TextColor(p.Accent).Shrink(0)
-				}).OnClick(func() {
-					s.quotaPopOpen = false
-					s.openSettings(4, "")
+				return "Quota"
+			}).Style(
+				style.FontSize(11.5), style.FontWeight(540), style.SingleLine(true), style.NoShrink(true),
+				style.TextColor(func() style.Color { return s.pal().Text }),
+			)
+			animatedFuelBarReactive(
+				"hdr-fuel-summary", 36, 4.5,
+				func() float32 { return float32(summaryMemo.Get().summaryPct) },
+				0,
+				func() style.Color {
+					_, _, _, barCol, _ := headerQuotaPillColors(s.pal(), summaryMemo.Get().summaryPct)
+					return barCol
+				},
+				func() style.Color {
+					_, _, trackCol, _, _ := headerQuotaPillColors(s.pal(), summaryMemo.Get().summaryPct)
+					return trackCol
+				},
+				prefersReducedMotion,
+			)
+			pctText := ui.Text(func() string {
+				return fmt.Sprintf("%.0f%%", math.Round(summaryMemo.Get().summaryPct))
+			}).Key("hdr-quota-pct-summary").Style(
+				style.FontSize(11.5), style.FontWeight(620), style.FontFeatures("tnum"), style.SingleLine(true),
+				style.TextColor(func() style.Color {
+					_, _, _, _, pctCol := headerQuotaPillColors(s.pal(), summaryMemo.Get().summaryPct)
+					return pctCol
+				}),
+			)
+			applyNumericContentTransition(pctText, ui.Untrack(prefersReducedMotion), s.themeWaveActivePeek())
+		}).OnClick(func() {
+			next := !rx.quotaPopOpen.Peek()
+			s.setQuotaPopOpen(next)
+			if next && s.connected {
+				// Quota is refreshed silently in the background by daemon RunQuotaPolling;
+				// opening the popover only hydrates the latest in-memory cache with zero live probe.
+				s.hydrateCachedQuota("")
+				s.loadProviderQuotas(false)
+			}
+		})
+
+		overlay.Tooltip(btn, func() string {
+			if rx.quotaPopOpen.Get() || btn.Focused() {
+				return ""
+			}
+			return summaryMemo.Get().tipText
+		}, overlay.TooltipProps{})
+
+		popFocus := syncPopoverFocus(btn, rx.quotaPopOpen.Get)
+
+		isBusy := func() bool {
+			_ = rx.probesRev.Get()
+			_ = rx.usageRev.Get()
+			return s.probing || s.providerQuotasLoading
+		}
+
+		ui.PopoverBase(btn, rx.quotaPopOpen, func(panel ui.Element) {
+			panel.Key("header-quota-pop").Style(
+				style.Width(392), style.Radius(16), style.BorderWidth(1), style.Overflow(style.Clip),
+				style.Dynamic(func() style.Attr {
+					p := s.pal()
+					rm := prefersReducedMotion()
+					popTr := panelCornerOpenTransition(motion.Bottom, rm, s.themeWaveActive())
+					return style.Of(
+						style.BorderColor(liquidGlassBorder(p)),
+						style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 38, Spread: 0, Color: liquidGlassShadow(p)}),
+						style.TextColor(p.Text),
+						popTr,
+					)
+				}),
+			).MaterialFunc(func() ui.Material {
+				return liquidPopoverMaterial(s.pal(), false)
+			})
+			popFocus.TrackPanel(panel)
+
+			ui.Effect(func() {
+				rm := prefersReducedMotion()
+				instant := s.themeWaveActive()
+				popTr := panelCornerOpenTransition(motion.Bottom, rm, instant)
+				open := rx.quotaPopOpen.Get()
+				cv := chevProg.Get()
+				emitHUDContinuity("header-quota-pop", hudContinuitySnapshot{
+					Value:        cv,
+					Target:       boolToF32(open),
+					PopoverDur:   transitionDuration(popTr, rm),
+					InFlight:     !chevProg.Settled(),
+					ReduceMotion: rm,
 				})
 			})
-		})
+
+			panel.Children(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Padding(14, 14, 10, 14), style.Gap(10)).Children(func() {
+					hdrWrap := ui.Column().Key("hdr-quota-pop-hdr").Style(style.Width(style.Fill))
+					hdrWrap.Children(func() {
+						ui.Row().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
+							ui.Row().Style(style.Align(style.Center), style.Gap(6), style.Grow(1), style.MinWidth(0)).Children(func() {
+								ui.Icon(kubai.Gauge()).Style(
+									style.FontSize(13.5), style.NoShrink(true),
+									style.TextColor(func() style.Color { return s.pal().Accent }),
+								)
+								ui.Text(s.trSig("Quota snapshot")).Style(
+									style.FontSize(13), style.FontWeight(640), style.SingleLine(true),
+									style.TextColor(func() style.Color { return s.pal().Text }),
+								)
+							})
+							refBtn := ui.ButtonBase().Key("hdr-quota-refresh").Label(s.trSig("Refresh quota")).Style(
+								style.Height(22), style.Padding(0, 7), style.Gap(4), style.Radius(6),
+								style.Align(style.Center), style.NoShrink(true), style.BorderWidth(1),
+								style.BorderColor(style.Transparent), style.Cursor(style.CursorPointer),
+								style.Dynamic(func() style.Attr {
+									p := s.pal()
+									attrs := []style.Attr{
+										style.Hover(
+											style.Background(settingsGlassHoverBg(p)),
+											style.BorderColor(settingsGlassHoverBorder(p)),
+										),
+										p.TransitionAttr,
+									}
+									if isBusy() {
+										attrs = append(attrs, style.Opacity(0.78))
+									}
+									return style.Of(attrs...)
+								}),
+							)
+							refBtn.Children(func() {
+								s.quotaSpinnerIcon(
+									11,
+									func() style.Color { return s.pal().IconMuted },
+									isBusy,
+									kubai.RefreshCw(),
+									prefersReducedMotion,
+								)
+								ui.Text(func() string {
+									_ = rx.language.Get()
+									if isBusy() {
+										return s.queryingShortLabel()
+									}
+									return s.tr("Refresh quota")
+								}).Style(
+									style.FontSize(11), style.SingleLine(true),
+									style.TextColor(func() style.Color { return s.pal().TextMuted }),
+								)
+							}).OnClick(func() { s.probeForceQuota() })
+						})
+						s.quotaQueryShimmerBarOn(s.pal, "hdr-quota-shimmer", isBusy, prefersReducedMotion, 7, 0)
+					})
+
+					ui.Dynamic(func() {
+						p := s.pal()
+						_ = rx.language.Get()
+						_ = rx.probesRev.Get()
+						_ = rx.usageRev.Get()
+						sum := summaryMemo.Get()
+						items := sum.items
+						balances := s.collectProviderBalances()
+						_, _, trackCol, _, _ := headerQuotaPillColors(p, sum.summaryPct)
+						now := c.Now()
+						reduceMotion := prefersReducedMotion()
+						instant := s.themeWaveActive()
+
+						renderPopoverItems := func() {
+							seenRT := make(map[string]bool, len(items))
+							for i, it := range items {
+								item := it
+								seenRT[item.Runtime] = true
+								if i > 0 {
+									ui.Box().Style(
+										style.Width(style.Fill), style.Height(1),
+										style.Background(func() style.Color { return s.pal().BorderSubtle }),
+									)
+								}
+								rtKey := item.Runtime
+								rev := s.trackQuotaReveal(
+									func() bool { return len(item.Buckets) > 0 },
+									func() bool {
+										_ = rx.probesRev.Get()
+										return s.isProbingRuntime(rtKey)
+									},
+									prefersReducedMotion,
+									popEntered.Get,
+								)
+								provCol := ui.Column().Key("hdr-quota-prov-"+item.Runtime).Style(
+									style.Width(style.Fill), style.Gap(7), style.Padding(2, 0),
+									s.quotaCardEnterTransition(reduceMotion),
+									ui.LiveOpacity(func() float32 {
+										rp := rev.RevealProg.Get()
+										if rp >= 0.999 {
+											return 1
+										}
+										return clamp01(0.18 + 0.82*rp)
+									}),
+									ui.LivePose(func() style.Transform {
+										rp := rev.RevealProg.Get()
+										if rp >= 0.999 {
+											return style.Transform{}
+										}
+										return style.Transform{Y: (1 - rp) * 6}
+									}),
+								)
+								provCol.Children(func() {
+									ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+										if item.IsCustomProvider {
+											s.mpBrandTileNamed(p, item.LogoSlug, item.Name, 20, "")
+										} else {
+											agentTileBadge(item.Runtime, p.Dark, 20, false)
+										}
+										ui.Text(item.Name).Style(
+											style.FontSize(12.5), style.FontWeight(620), style.SingleLine(true),
+											style.TextColor(p.Text),
+										)
+										if item.Plan != "" {
+											ui.Text(item.Plan).Style(
+												style.FontSize(11), style.SingleLine(true), style.Ellipsis("…"),
+												style.Grow(1), style.MinWidth(0), style.TextColor(p.TextSubtle),
+											)
+										} else {
+											ui.Spacer()
+										}
+										nebulaStatusPill(item.StatusText, item.StatusFg)
+									})
+
+									for bi, b := range item.Buckets {
+										rem := quotaRemainingPct(b)
+										barCol := hudHealthColor(p, rem)
+										lbl := s.formatBucketWindowLabel(b)
+										if b.Group != "" {
+											lbl = s.tr(b.Group) + " · " + lbl
+										}
+										resetTxt := s.formatResetCountdown(b.ResetsAt, now)
+										ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+											ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+												ui.Text(lbl).Style(
+													style.FontSize(11.5), style.FontWeight(500), style.TextColor(p.TextMuted),
+													style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+												)
+												if resetTxt != "" {
+													ui.Text(resetTxt).Style(
+														style.FontSize(10.5), style.FontFeatures("tnum"),
+														style.TextColor(p.TextSubtle), style.SingleLine(true), style.NoShrink(true),
+													)
+												}
+												applyNumericContentTransition(
+													ui.Textf("%.0f%%", math.Round(rem)).Key(fmt.Sprintf("pop-pct-%s-%d", item.Runtime, bi)).Style(
+														style.FontSize(11.5), style.FontWeight(650), style.FontFeatures("tnum"),
+														style.TextColor(barCol), style.MinWidth(44), style.TextAlign(style.End),
+														style.SingleLine(true), style.NoShrink(true),
+													),
+													reduceMotion, instant,
+												)
+											})
+											animatedFluidFuelBar(
+												fmt.Sprintf("pop-bar-%s-%d", item.Runtime, bi),
+												6, float32(rem), rev.EnterAt.Peek(),
+												time.Duration(bi)*45*time.Millisecond,
+												barCol, trackCol, reduceMotion,
+											)
+										})
+									}
+									if item.Credits != "" || item.ResetCredits > 0 {
+										var creditParts []string
+										if item.Credits != "" {
+											creditParts = append(creditParts, s.formatQuotaCreditsLabel(item.Credits))
+										}
+										if item.ResetCredits > 0 {
+											if s.isZH() {
+												creditParts = append(creditParts, fmt.Sprintf("可用 %d 次", item.ResetCredits))
+											} else {
+												creditParts = append(creditParts, fmt.Sprintf("%d resets", item.ResetCredits))
+											}
+										}
+										ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(5), style.Padding(2, 0, 0, 0)).Children(func() {
+											ui.Icon(kubai.Coins()).Style(style.FontSize(10.5), style.TextColor(p.Warning), style.NoShrink(true))
+											ui.Text(strings.Join(creditParts, " · ")).Style(
+												style.FontSize(10.5), style.FontFeatures("tnum"), style.TextColor(p.TextSubtle),
+												style.SingleLine(true), style.Ellipsis("…"),
+											)
+										})
+									}
+								})
+							}
+
+							// Show connected subscription providers currently without quota buckets
+							for _, rtDesc := range domain.RegisteredRuntimes() {
+								if seenRT[rtDesc.ID] {
+									continue
+								}
+								info, ok := s.probes[rtDesc.ID]
+								if !ok || !runtimeHasActiveSubscriptionQuota(rtDesc.ID, info) {
+									continue
+								}
+								ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(p.BorderSubtle))
+								rtID := rtDesc.ID
+								manualRefresh := domain.RuntimeSupportsManualQuotaRefresh(rtID)
+								rtProbingFn := func() bool {
+									_ = rx.probesRev.Get()
+									return s.isProbingRuntime(rtID)
+								}
+								rtProbing := rtProbingFn()
+
+								ui.Column().Key("hdr-quota-unloaded-" + rtID).Style(style.Width(style.Fill)).Children(func() {
+									ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Padding(2, 0)).Children(func() {
+										agentTileBadge(rtID, p.Dark, 20, false)
+										ui.Text(rtDesc.Name).Style(style.FontSize(12.5), style.FontWeight(600), style.TextColor(p.Text), style.SingleLine(true))
+										ui.Spacer()
+										if manualRefresh {
+											chkStyle := []style.Attr{
+												style.Height(20), style.Padding(0, 8), style.Gap(4), style.Radius(9),
+												style.Align(style.Center), style.NoShrink(true),
+												style.Background(p.Accent.Alpha(0.10)),
+												style.BorderWidth(1), style.BorderColor(p.Accent.Alpha(0.24)),
+												style.Cursor(style.CursorPointer),
+												style.Hover(
+													style.Background(p.Accent.Alpha(0.16)),
+													style.BorderColor(p.Accent.Alpha(0.40)),
+												),
+												p.TransitionAttr,
+											}
+											if rtProbing {
+												chkStyle = append(chkStyle, style.Opacity(0.84))
+											}
+											ui.ButtonBase().Key("hdr-quota-check-"+rtID).Label(s.tr("Check quota")).
+												Style(chkStyle...).Children(func() {
+												s.quotaSpinnerIcon(
+													10,
+													func() style.Color { return s.pal().Accent },
+													rtProbingFn,
+													kubai.RefreshCw(),
+													prefersReducedMotion,
+												)
+												chkLbl := s.tr("Check quota")
+												if rtProbing {
+													chkLbl = s.queryingShortLabel()
+												}
+												ui.Text(chkLbl).Style(style.FontSize(10), style.FontWeight(560), style.TextColor(p.Accent), style.SingleLine(true))
+											}).OnClick(func() { s.probeManualQuota(rtID) })
+										} else if rtProbing {
+											ui.Row().Style(
+												style.Height(18), style.Padding(0, 7), style.Gap(4), style.Radius(9),
+												style.Align(style.Center), style.Background(p.Accent.Alpha(0.10)),
+												style.BorderWidth(1), style.BorderColor(p.Accent.Alpha(0.24)),
+											).Children(func() {
+												s.quotaSpinnerIcon(
+													10,
+													func() style.Color { return s.pal().Accent },
+													func() bool { return true },
+													kubai.RefreshCw(),
+													prefersReducedMotion,
+												)
+												ui.Text(s.queryingShortLabel()).Style(style.FontSize(10), style.FontWeight(560), style.TextColor(p.Accent), style.SingleLine(true))
+											})
+										} else {
+											ui.Row().Style(
+												style.Height(18), style.Padding(0, 7), style.Radius(9), style.Align(style.Center),
+												style.Background(settingsGlassTint(p, 0.52, 0.36)),
+												style.BorderWidth(1), style.BorderColor(settingsGlassCardBorder(p)),
+											).Children(func() {
+												ui.Text(s.tr("Connected · No quota buckets")).Style(style.FontSize(10), style.TextColor(p.TextSubtle), style.SingleLine(true))
+											})
+										}
+									})
+									if manualRefresh || rtProbing {
+										s.quotaQueryShimmerBarOn(s.pal, "hdr-shimmer-"+rtID, rtProbingFn, prefersReducedMotion, 6, 2)
+									}
+								})
+							}
+
+							if len(balances) > 0 {
+								ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(p.BorderSubtle))
+								ui.Column().Key("hdr-quota-balances").Style(style.Width(style.Fill), style.Gap(6), style.Padding(2, 0)).Children(func() {
+									ui.Text(s.tr("API balances")).Style(style.FontSize(10.5), style.FontWeight(580), style.TextColor(p.TextSubtle), style.SingleLine(true))
+									ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Wrap(true)).Children(func() {
+										for _, bal := range balances {
+											bItem := bal
+											valCol := p.Text
+											if bItem.BalanceStatus == "empty" {
+												valCol = p.Danger
+											} else if bItem.BalanceStatus == "low" {
+												valCol = p.Warning
+											}
+											ui.Row().Key("hdr-bal-"+bItem.ProviderID).Style(
+												style.Height(24), style.Padding(0, 8), style.Gap(5), style.Radius(8),
+												style.Align(style.Center), style.Background(settingsGlassTint(p, 0.44, 0.34)),
+												style.BorderWidth(1), style.BorderColor(p.BorderSubtle),
+											).Children(func() {
+												runtimeLogo(bItem.ProviderID, 12.5)
+												ui.Text(bItem.ProviderName).Style(style.FontSize(11), style.FontWeight(540), style.TextColor(p.TextMuted), style.SingleLine(true))
+												ui.Text(bItem.Balance).Style(
+													style.Font(p.CodeFont), style.FontFeatures("tnum"), style.FontSize(11),
+													style.FontWeight(640), style.TextColor(valCol), style.SingleLine(true),
+												)
+											})
+										}
+									})
+								})
+							}
+						}
+
+						if len(items) >= 4 || (len(items) >= 3 && len(balances) > 0) {
+							ui.ScrollView().Key("hdr-quota-scroll").Style(
+								style.MaxHeight(390), style.Width(style.Fill),
+								style.Padding(0, scrollbarCompactGutter, 0, 0),
+							).ScrollbarInsets(style.Pad(2, 0, 2, 0)).Children(func() {
+								ui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(renderPopoverItems)
+							})
+						} else {
+							renderPopoverItems()
+						}
+					})
+
+					ui.Box().Style(
+						style.Width(style.Fill), style.Height(1),
+						style.Background(func() style.Color { return s.pal().BorderSubtle }),
+					)
+					ui.ButtonBase().Key("hdr-quota-open-dashboard").Label(s.trSig("Open quota cockpit")).Style(
+						style.Width(style.Fill), style.Height(30), style.Padding(0, 10), style.Gap(6),
+						style.Radius(8), style.Align(style.Center), style.Justify(style.SpaceBetween),
+						style.Cursor(style.CursorPointer), style.BorderWidth(1),
+						style.Dynamic(func() style.Attr {
+							p := s.pal()
+							return style.Of(
+								style.Background(p.Accent.Alpha(0.08)),
+								style.BorderColor(p.Accent.Alpha(0.20)),
+								style.Hover(
+									style.Background(p.Accent.Alpha(0.14)),
+									style.BorderColor(p.Accent.Alpha(0.36)),
+								),
+								p.TransitionAttr,
+							)
+						}),
+					).Children(func() {
+						ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+							ui.Icon(kubai.Gauge()).Style(
+								style.FontSize(13), style.NoShrink(true),
+								style.TextColor(func() style.Color { return s.pal().Accent }),
+							)
+							ui.Text(s.trSig("Open quota & usage cockpit")).Style(
+								style.FontSize(12), style.FontWeight(580), style.SingleLine(true),
+								style.TextColor(func() style.Color { return s.pal().Accent }),
+							)
+						})
+						ui.Icon(kubai.ArrowRight()).Style(
+							style.FontSize(13), style.NoShrink(true),
+							style.TextColor(func() style.Color { return s.pal().Accent }),
+						)
+					}).OnClick(func() {
+						s.setQuotaPopOpen(false)
+						s.openSettings(4, "")
+					})
+				})
+			})
+		}, ui.Placement{Side: ui.SideBottom, Align: style.End, Offset: 6})
 	})
-	syncPopoverFocus(btn, "header-quota-pop", s.quotaPopOpen, popFocusWithin, popPressedOutside)
 }

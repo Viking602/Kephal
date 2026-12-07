@@ -2,8 +2,8 @@ package ui
 
 import (
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/kephalimage"
+	"github.com/egoist/mygo/ui"
 )
 
 func (h *browserSurfaceHub) windowContent(view mygo.Content) mygo.Content {

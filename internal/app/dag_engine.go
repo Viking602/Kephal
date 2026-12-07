@@ -316,7 +316,7 @@ func (e *dagEngine) runnerFor(node tern.ResolvedNode) nodeRunner {
 	}
 	switch node.RunnerKind {
 	case "exec":
-		return &dagShellRunner{}
+		return &dagShellRunner{engine: e}
 	case "agent":
 		return &dagAgentRunner{engine: e}
 	case "jev":
@@ -418,7 +418,9 @@ func (e *dagEngine) StartRun(ctx context.Context, spec dagRunStartSpec) (store.D
 		return store.DAGRunSnapshot{}, fmt.Errorf("%w: workflow validation failed: %s", domain.ErrInvalid, strings.Join(msgs, "; "))
 	}
 	if spec.RequireIsolation && spec.Workflow.HasDegradedIsolation() {
-		return store.DAGRunSnapshot{}, fmt.Errorf("%w: sandbox_unsupported: workflow requires container or deny mount isolation unavailable on host", domain.ErrInvalid)
+		if state, warns := e.app.dagIsolation(spec.Workflow, spec.Cwd); state == "degraded" {
+			return store.DAGRunSnapshot{}, fmt.Errorf("%w: sandbox_unsupported: workflow requires container or deny mount isolation unavailable with the selected sandbox backend (%s)", domain.ErrInvalid, strings.Join(warns, "; "))
+		}
 	}
 
 	runID := newDAGRunID()
@@ -484,7 +486,7 @@ func (e *dagEngine) StartRun(ctx context.Context, spec dagRunStartSpec) (store.D
 	}
 
 	ctrl := e.newController(runRec, spec.Workflow, props, spec.Depth)
-	writeDAGRunJSON(runRec)
+	e.writeRunJSON(runRec)
 	writeDAGCallerFile(runDir, spec.Caller)
 
 	e.mu.Lock()
@@ -1377,28 +1379,25 @@ func dagRunWorkflowAndProps(run store.DAGRunRecord) (tern.ResolvedWorkflow, map[
 // `kephal flow status` by the time waiting callers wake up.
 func (e *dagEngine) commitDAGStep(ctx context.Context, mut store.DAGStepMutation) error {
 	if mut.Run != nil {
-		writeDAGRunJSON(*mut.Run)
+		e.writeRunJSON(*mut.Run)
 	}
 	return e.app.db.CommitDAGStep(ctx, mut)
 }
 
 // updateDAGRun is commitDAGStep for a run-record-only change.
 func (e *dagEngine) updateDAGRun(ctx context.Context, run store.DAGRunRecord) error {
-	writeDAGRunJSON(run)
+	e.writeRunJSON(run)
 	return e.app.db.UpdateDAGRun(ctx, run)
 }
 
-func writeDAGRunJSON(run store.DAGRunRecord) {
+// writeRunJSON mirrors run to <run_dir>/run.json, with the isolation state
+// and warnings computed the same way `kephal flow status` reports them.
+func (e *dagEngine) writeRunJSON(run store.DAGRunRecord) {
 	if strings.TrimSpace(run.RunDir) == "" {
 		return
 	}
 	wf, props, _ := dagRunWorkflowAndProps(run)
-	isolation := "standard"
-	var warnings []string
-	if wf.HasDegradedIsolation() {
-		isolation = "degraded"
-		warnings = []string{"container/deny isolation degraded: executed on host"}
-	}
+	isolation, warnings := e.app.dagIsolation(wf, run.Cwd)
 	var ports []string
 	if strings.TrimSpace(run.TerminalPortsJSON) != "" {
 		_ = json.Unmarshal([]byte(run.TerminalPortsJSON), &ports)

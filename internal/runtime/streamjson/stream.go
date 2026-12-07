@@ -490,7 +490,7 @@ func (a Adapter) executeAttempt(
 		}
 		if sess == nil {
 			life, closeLife := context.WithCancel(context.Background())
-			p, err := stdio.Open(life, resolved.Path, spec.Thread.Worktree, fullArgs, env)
+			p, err := stdio.OpenSandboxed(life, spec.Sandbox, resolved.Path, spec.Thread.Worktree, fullArgs, env)
 			if err != nil {
 				closeLife()
 				return agent.Result(domain.Failed, err.Error()), false
@@ -502,7 +502,7 @@ func (a Adapter) executeAttempt(
 			proc = p
 		}
 	} else {
-		p, err := stdio.Open(ctx, resolved.Path, spec.Thread.Worktree, fullArgs, env)
+		p, err := stdio.OpenSandboxed(ctx, spec.Sandbox, resolved.Path, spec.Thread.Worktree, fullArgs, env)
 		if err != nil {
 			return agent.Result(domain.Failed, err.Error()), false
 		}

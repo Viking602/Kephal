@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"image/color"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,8 +22,11 @@ func TestAGYWritePreviewShowsFullCountAndOnlyKnownFilenames(t *testing.T) {
 	if pt.Object != "theme.go" || pt.Added != 1969 || len(diff) != 1 || diff[0].FileName != "theme.go" || diff[0].Added != 1969 || len(diff[0].Lines) != 2 {
 		t.Fatalf("write summary %q +%d, diff %+v", pt.Object, pt.Added, diff)
 	}
-	tt := ui.NewTester(func(c *ui.Context) {
-		s.renderCodexStepSummary(c, resolvePalette("system", false, c.Preferences()), "write", pt, 1, false, 0, true)
+	summary := ui.NewSignalFunc(pt, nil)
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		p := resolvePalette("system", false, c.Preferences())
+		ui.Dynamic(func() { s.renderCodexStepSummary(p, "write", summary.Get(), 1, false, 0, true) })
 	}, 420, 50)
 	tt.Frame()
 	if !tt.HasText("已编辑 theme.go") || !tt.HasText("+1969") {
@@ -30,6 +34,7 @@ func TestAGYWritePreviewShowsFullCountAndOnlyKnownFilenames(t *testing.T) {
 	}
 	entry.Text = `{"Content":"first\nsecond` + domain.TruncatedOutputSuffix
 	pt = s.classifyToolEntry(entry)
+	summary.Set(pt)
 	tt.Frame()
 	if !tt.HasText("已编辑（文件名未记录）") || tt.HasText("已编辑 文件") || singleEditRowFileKey(pt) != "" || pt.Added != 0 {
 		t.Fatalf("unidentified write has a filename or partial line count: %v", tt.Texts())
@@ -65,8 +70,8 @@ func TestMultiFileEditUsesIndependentFileRows(t *testing.T) {
 		{Seq: 2, ID: "multi-edit", RunID: runID, Kind: "tool", Title: "File changes", Status: "completed", Text: patch},
 		{Seq: 3, ID: "multi-reply", RunID: runID, Kind: "assistant", Status: "completed", Text: "Done."},
 	}
-	v.expanded["work-hdr/"+runID] = true
-	v.expanded[settledSegmentKey(runID, 0)] = true
+	v.setExpanded("work-hdr/"+runID, true)
+	v.setExpanded(settledSegmentKey(runID, 0), true)
 	tt := ui.NewTester(s.view, 1360, 950)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
@@ -353,7 +358,11 @@ func TestQueuePromotionToConversationAnimation(t *testing.T) {
 		{Seq: 2, ID: "qp/a0", RunID: "run-active-0", Kind: "assistant", Title: "Codex", Status: "completed", Text: "已完成模块梳理。"},
 	}
 
-	tt := ui.NewTester(s.view, 1200, 780)
+	var c *ui.Context
+	tt := ui.NewTester(func() {
+		c = ui.Current()
+		s.view()
+	}, 1200, 780)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	tt.Advance(80 * time.Millisecond)
@@ -364,14 +373,17 @@ func TestQueuePromotionToConversationAnimation(t *testing.T) {
 
 	// 1. Turn 0 completes and run-q-promo-1 automatically transitions from Queued -> Dispatching
 	//    and enters v.history as a real user input bubble.
-	s.snapshot.Runs[2].State = domain.Completed
-	s.snapshot.Runs[2].FinishedAt = tt.Now()
-	s.snapshot.Runs[1].State = domain.Dispatching
-	s.snapshot.Runs[1].StartedAt = tt.Now()
-	v.history = append(v.history, domain.Entry{
+	snap := s.snapshot
+	snap.Runs = slices.Clone(snap.Runs)
+	snap.Runs[2].State = domain.Completed
+	snap.Runs[2].FinishedAt = c.Now()
+	snap.Runs[1].State = domain.Dispatching
+	snap.Runs[1].StartedAt = c.Now()
+	snap.TimelineDelta = true
+	snap.Timeline = []domain.Entry{{
 		Seq: 3, ID: "qp/in1", RunID: "run-q-promo-1", Kind: "input", Title: "User", Text: "第一条排队消息（自动进入会话）",
-	})
-	s.session(s.selected).timelineCache.rows = nil
+	}}
+	s.useSnapshot(thID, snap)
 	tt.Frame()
 
 	if v.queuePromotions["run-q-promo-1"] == nil {
@@ -404,8 +416,10 @@ func TestQueuePromotionToConversationAnimation(t *testing.T) {
 
 	// 2. While run-q-promo-1 is running, clicking "立即发送" on run-q-promo-2 (Codex live steer)
 	//    must also trigger a smooth queuePromotions entrance animation on the steer bubble!
-	s.snapshot.Runs[1].State = domain.Running
-	s.session(s.selected).timelineCache.rows = nil
+	snap = s.snapshot
+	snap.Runs = slices.Clone(snap.Runs)
+	snap.Runs[1].State = domain.Running
+	s.useSnapshot(thID, snap)
 	tt.Frame()
 	if err := tt.Click("立即发送"); err != nil {
 		t.Fatalf("click Send now on second queued item: %v", err)
@@ -467,7 +481,8 @@ func TestMediaMessageSendSmoothTransition(t *testing.T) {
 
 	v := s.session(s.selected)
 	v.attachments = []domain.Attachment{att1}
-	v.draft = "看看这张图的发送过渡是否自然"
+	s.syncAttachmentsSignal(&v.attachments)
+	v.setDraft("看看这张图的发送过渡是否自然")
 
 	tt := ui.NewTester(s.view, 1200, 820)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
@@ -476,15 +491,16 @@ func TestMediaMessageSendSmoothTransition(t *testing.T) {
 
 	// Capture composer attachment strip height while image is staged.
 	stStrip := s.attStripState("sess-" + s.selected)
-	if stStrip.curH < attStripOpenHeight-1 {
-		t.Fatalf("expected staged attachment strip open at %.0fpx, got %.1f", attStripOpenHeight, stStrip.curH)
+	if openH := stStrip.hAnim.Peek(); openH < attStripOpenHeight-1 {
+		t.Fatalf("expected staged attachment strip open at %.0fpx, got %.1f", attStripOpenHeight, openH)
 	}
 
 	// Send image + text message!
 	if err := tt.Click(s.tr("Send")); err != nil {
 		t.Fatalf("click Send: %v", err)
 	}
-	tt.Advance(24 * time.Millisecond)
+	// Click already rendered the first frame. Sample the next frame of the collapse.
+	tt.Frame()
 
 	if !v.sentMessage.hasMedia {
 		t.Fatal("expected sentMessage.hasMedia=true when sending with an image")
@@ -493,9 +509,9 @@ func TestMediaMessageSendSmoothTransition(t *testing.T) {
 		t.Fatalf("media bubble should not apply extra lift (got %.1f), keeping natural Codex gap", v.sentMessage.lift)
 	}
 	// 1. Composer attachment strip must collapse smoothly over multiple frames (NOT snap to 0 in 1 frame!).
-	midStripH := stStrip.curH
+	midStripH := stStrip.hAnim.Peek()
 	if midStripH <= 4 || midStripH >= attStripOpenHeight-1 {
-		t.Fatalf("expected composer attachment strip to glide smoothly mid-collapse at 24ms, got %.1f (open=%.0f)", midStripH, attStripOpenHeight)
+		t.Fatalf("expected composer attachment strip to glide smoothly mid-collapse, got %.1f (open=%.0f)", midStripH, attStripOpenHeight)
 	}
 
 	// Track sent text vertical trajectory: must glide smoothly upward with ZERO downward sink-back or overshoot!
@@ -505,7 +521,7 @@ func TestMediaMessageSendSmoothTransition(t *testing.T) {
 	}
 	minY := r0.Y
 	for range 28 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 		if r, ok := tt.Find("看看这张图的发送过渡是否自然"); ok {
 			if r.Y < minY {
 				minY = r.Y
@@ -523,22 +539,23 @@ func TestMediaMessageSendSmoothTransition(t *testing.T) {
 	if rSettled.Y-minY > 1.5 {
 		t.Fatalf("media bubble overshot or sank back downward: minY=%.1f settledY=%.1f", minY, rSettled.Y)
 	}
-	if stStrip.curH != 0 || !v.sentMessage.acceptedAt.IsZero() {
-		t.Fatalf("expected strip collapse & media send animation to finish cleanly, stripH=%.1f launch=%+v", stStrip.curH, v.sentMessage)
+	if closedH := stStrip.hAnim.Peek(); closedH != 0 || !v.sentMessage.acceptedAt.IsZero() {
+		t.Fatalf("expected strip collapse & media send animation to finish cleanly, stripH=%.1f launch=%+v", closedH, v.sentMessage)
 	}
 
 	// 2. Verify multi-image uniform grid renders cleanly with equal tile heights and 0 FPS at idle.
-	v.history = append(v.history, domain.Entry{
+	v.merge([]domain.Entry{{
 		Seq: 99, ID: "multi-img-entry", RunID: "run-multi-img", Kind: "input", Title: "User",
 		Text:        "两张不同比例的截图",
 		Attachments: []domain.Attachment{att1, att2},
-	})
-	s.session(s.selected).timelineCache.rows = nil
+	}}, v.older)
+	active, _ := s.active(s.selected)
+	v.syncTimelineSignals(active.ID)
 	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 600*time.Millisecond; elapsed += 16 * time.Millisecond {
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 600*time.Millisecond; elapsed += 16 * time.Millisecond {
 		tt.Advance(16 * time.Millisecond)
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected 0 FPS at idle after media message settles")
 	}
 	b1, ok1 := tt.AccessByRole(ui.RoleButton, "ui-shot-1.png")

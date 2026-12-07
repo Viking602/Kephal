@@ -11,6 +11,12 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func syncTraceHistory(s *desktop, v *sessionView) {
+	active, _ := s.active(s.selected)
+	v.historyRevision++
+	v.syncTimelineSignals(active.ID)
+}
+
 func TestV3ShellUnwrapAndToolClassification(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Language = "zh-CN"
@@ -282,7 +288,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 				Text:       "=== RUN   TestOrderCancelConcurrent\n=== RUN   TestOrderCancelConcurrent/webhook_race\n--- PASS: TestOrderCancelConcurrent (0.31s)"},
 		}
 
-		tt := ui.NewTester(s.view, 1340, 1020)
+		tt, c := newTesterWithContext(s.view, 1340, 1020, ui.TesterOptions{Now: now})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Advance(500 * time.Millisecond)
 
@@ -304,7 +310,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		}
 
 		// User clicks the live work bar to inspect live steps on demand (flat Codex-style tool list, no ExploreGroup nesting).
-		v.expanded[workSegmentKey(runID, 0)] = true
+		c.Post(func() { v.setExpanded(workSegmentKey(runID, 0), true) })
 		tt.Frame()
 		tt.Advance(240 * time.Millisecond)
 
@@ -327,7 +333,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 			t.Fatalf("running command must not auto-expand LiveSlice output until user clicks the step, texts=%v", tt.Texts())
 		}
 		// Clicking a failed step opens its flat borderless inspector on demand.
-		v.expanded["a/fail"] = true
+		c.Post(func() { v.setExpanded("a/fail", true) })
 		tt.Frame()
 		tt.Advance(220 * time.Millisecond)
 		if !tt.HasText("order_test.go:142: expected status=cancelled, got paid") {
@@ -373,7 +379,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 			{Seq: 13, ID: "b3/res", RunID: "b-intr", Kind: "result", Status: string(domain.Interrupted), Text: "Codex confirmed interruption."},
 		}
 
-		tt := ui.NewTester(s.view, 1340, 1020)
+		tt := ui.NewTesterWith(s.view, 1340, 1020, ui.TesterOptions{Now: now})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
 
@@ -416,7 +422,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 				Text:      `{"nickname":"RouteScanner","agentPath":"/root/route_scan","description":"扫描前端路由权限守卫","model":"gpt-5.4","effort":"medium","executorAgent":"codex","prompt":"遍历前端路由表，核对所有需要鉴权的页面是否正确接入 beforeEach 守卫。","_stepCount":3,"_steps":[{"tool":"Glob","target":"src/router/**"},{"tool":"Read","target":"src/router/guard.ts"},{"tool":"Grep","target":"requiresAuth"}]}`},
 		}
 
-		tt := ui.NewTester(s.view, 1420, 860)
+		tt, c := newTesterWithContext(s.view, 1420, 860, ui.TesterOptions{Now: now})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
 
@@ -426,7 +432,7 @@ func TestV3BreathingTraceVisualShowcase(t *testing.T) {
 		}
 
 		// Expand work trace and click the compact AuthAuditor row directly to open the 448px right-side SubagentPanel
-		v.expanded[workSegmentKey(runID, 0)] = true
+		c.Post(func() { v.setExpanded(workSegmentKey(runID, 0), true) })
 		tt.Frame()
 		if err := tt.Click("AuthAuditor"); err != nil {
 			t.Fatalf("expected compact 'AuthAuditor' row inside expanded trace, err=%v", err)
@@ -530,10 +536,10 @@ func TestPerActivityPhaseAndSettledTraceZeroFPS(t *testing.T) {
 	}
 	// First render collapsed: settled turn folds intermediate process (thoughts, preambles, tools)
 	// into ONE TurnSummary receipt ("已工作 52 秒"), keeping ONLY the final reply visible and 0 FPS.
-	tz := ui.NewTester(sSettled.view, 1280, 960)
+	tz, c := newTesterWithContext(sSettled.view, 1280, 960, ui.TesterOptions{Now: now})
 	tz.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tz.Advance(450 * time.Millisecond)
-	if tz.FramePending() {
+	if tz.FrameRequested() {
 		t.Fatal("settled trace must settle strictly to 0 FPS")
 	}
 	if !tz.HasText("已工作 52 秒") || !tz.HasText("测试与 Windows 构建均已通过。") {
@@ -544,10 +550,10 @@ func TestPerActivityPhaseAndSettledTraceZeroFPS(t *testing.T) {
 	}
 
 	// Expand the settled work receipt to verify grouped thoughts, preambles, PowerShell here-string cleanup, and 0 FPS settle.
-	vSettled.expanded["work-hdr/settled-0fps-run"] = true
+	c.Post(func() { vSettled.setExpanded("work-hdr/settled-0fps-run", true) })
 	tz.Frame()
 	tz.Advance(450 * time.Millisecond)
-	if tz.FramePending() {
+	if tz.FrameRequested() {
 		t.Fatal("expanded settled trace must settle strictly to 0 FPS")
 	}
 	if !tz.HasText("Verifying Windows GUI subsystem & binary output") || !tz.HasText("6 段") || !tz.HasText("已核对改动，开始编译与单元测试。") {
@@ -617,7 +623,7 @@ func TestInterleavedProseNeverFoldsAndSmoothStreaming(t *testing.T) {
 		t.Fatalf("expected 2 inline assistant rows, 1 inline reasoning row, 2 tool segment bars, 1 live bar; got asst=%d reason=%d bars=%d live=%d", inlineAsst, inlineReason, workBars, liveBars)
 	}
 
-	tt := ui.NewTester(s.view, 1280, 860)
+	tt, c := newTesterWithContext(s.view, 1280, 860, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Advance(400 * time.Millisecond)
 
@@ -629,25 +635,31 @@ func TestInterleavedProseNeverFoldsAndSmoothStreaming(t *testing.T) {
 	}
 
 	// 2. Final reply streams smoothly below the settled tool segments, then settles cleanly to 0 FPS!
-	v.history[5].Status = "completed"
-	v.history[5].EndedAt = now.Add(-2 * time.Second)
-	v.history = append(v.history, domain.Entry{
-		Seq: 7, ID: "il/a3", RunID: liveRunID, Kind: "assistant", Title: "AGY", Status: "inProgress",
-		Text: "排查完成：这是流畅的流式输出测试段落，包含英文 identifier 和中文内容。",
+	c.Post(func() {
+		v.history[5].Status = "completed"
+		v.history[5].EndedAt = now.Add(-2 * time.Second)
+		v.history = append(v.history, domain.Entry{
+			Seq: 7, ID: "il/a3", RunID: liveRunID, Kind: "assistant", Title: "AGY", Status: "inProgress",
+			Text: "排查完成：这是流畅的流式输出测试段落，包含英文 identifier 和中文内容。",
+		})
+		syncTraceHistory(s, v)
 	})
-	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(60 * time.Millisecond)
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected smooth silky streaming reveal to keep animating frames while text fades in")
 	}
 
 	// Complete the run: settled turn collapses intermediate process into ONE work receipt,
 	// keeps ONLY the final reply visible, and finishes pacing + 680ms ink fade cleanly to 0 FPS!
-	s.snapshot.Runs[0].State = domain.Completed
-	s.snapshot.Runs[0].FinishedAt = now
-	v.history[6].Status = "completed"
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		s.snapshot.Runs[0].State = domain.Completed
+		s.snapshot.Runs[0].FinishedAt = now
+		v.history[6].Status = "completed"
+		s.runsChanged()
+		s.syncRunsSignals()
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 	for range 120 {
 		tt.Advance(20 * time.Millisecond)
@@ -658,23 +670,27 @@ func TestInterleavedProseNeverFoldsAndSmoothStreaming(t *testing.T) {
 	if tt.HasText("好，我先检查一下当前机器的运行环境。") {
 		t.Fatalf("settled turn must fold intermediate preambles behind the TurnSummary receipt, texts=%v", tt.Texts())
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("streamed reply must settle strictly to 0 FPS after pacer & fade complete")
 	}
 
 	// 3. Interrupted turn collapses intermediate process inside ONE unified InterruptedBar with Continue button!
 	intrRunID := "interleaved-intr"
-	s.snapshot.Runs = append(s.snapshot.Runs, domain.Run{
-		ID: intrRunID, ThreadID: thID, Kind: "agent", State: domain.Interrupted,
-		StartedAt: now.Add(-5 * time.Second), FinishedAt: now.Add(-1 * time.Second),
+	c.Post(func() {
+		s.snapshot.Runs = append(s.snapshot.Runs, domain.Run{
+			ID: intrRunID, ThreadID: thID, Kind: "agent", State: domain.Interrupted,
+			StartedAt: now.Add(-5 * time.Second), FinishedAt: now.Add(-1 * time.Second),
+		})
+		v.history = append(v.history,
+			domain.Entry{Seq: 8, ID: "ii/in", RunID: intrRunID, Kind: "input", Title: "User", Text: "继续重构"},
+			domain.Entry{Seq: 9, ID: "ii/a1", RunID: intrRunID, Kind: "assistant", Title: "AGY", Status: "completed", Text: "我已经开始重构，先运行一次测试。"},
+			domain.Entry{Seq: 10, ID: "ii/t1", RunID: intrRunID, Kind: "tool", Title: "Shell · go test ./...", Status: "interrupted", StartedAt: now.Add(-4 * time.Second), EndedAt: now.Add(-1 * time.Second)},
+			domain.Entry{Seq: 11, ID: "ii/res", RunID: intrRunID, Kind: "result", Status: string(domain.Interrupted), Text: "Interrupted"},
+		)
+		s.runsChanged()
+		s.syncRunsSignals()
+		syncTraceHistory(s, v)
 	})
-	v.history = append(v.history,
-		domain.Entry{Seq: 8, ID: "ii/in", RunID: intrRunID, Kind: "input", Title: "User", Text: "继续重构"},
-		domain.Entry{Seq: 9, ID: "ii/a1", RunID: intrRunID, Kind: "assistant", Title: "AGY", Status: "completed", Text: "我已经开始重构，先运行一次测试。"},
-		domain.Entry{Seq: 10, ID: "ii/t1", RunID: intrRunID, Kind: "tool", Title: "Shell · go test ./...", Status: "interrupted", StartedAt: now.Add(-4 * time.Second), EndedAt: now.Add(-1 * time.Second)},
-		domain.Entry{Seq: 11, ID: "ii/res", RunID: intrRunID, Kind: "result", Status: string(domain.Interrupted), Text: "Interrupted"},
-	)
-	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	tt.Advance(300 * time.Millisecond)
 	if !tt.HasText("继续") || tt.HasText("我已经开始重构，先运行一次测试。") {
@@ -721,7 +737,7 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 			Text: `{"input_tokens":18000,"cache_read_tokens":124000,"output_tokens":420,"total_tokens":142420,"cache_known":true,"context_tokens":142420,"context_window":475000,"duration_ms":21000,"tok_per_sec":23.1,"service_tier":"ultrafast"}`},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, c := newTesterWithContext(s.view, 1280, 820, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	tt.Advance(240 * time.Millisecond)
@@ -740,13 +756,15 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 	//    500+ tok/s Ultrafast burst); verify the rate-smoothed stream pacer still glides smoothly across
 	//    multiple frames with a visible liquid ink-fade trail (NEVER dumping the full burst in 1 frame)
 	//    and zero vertical anchor jump!
-	v.history = append(v.history,
-		domain.Entry{Seq: 8, ID: "sp/t1", RunID: runID, Kind: "tool", Title: "Shell · git ls-files | xargs wc -l", Status: "completed (0)",
-			StartedAt: now.Add(-10 * time.Second), EndedAt: now.Add(-8 * time.Second), Text: " 64210 total"},
-		domain.Entry{Seq: 9, ID: "sp/a2", RunID: runID, Kind: "assistant", Title: "Codex", Status: "inProgress",
-			Text: "统计已完成：当前 Akivili 主工作树共包含 **64,210 行**有效源码，相比上一轮清理减少了 `1,840` 行冗余实现。\n\n主要变化集中在以下三个维度：\n- `internal/ui/chat.go`：由单一临界阻尼滚动控制器驱动，彻底消除多弹簧叠加抖动。\n- `internal/ui/file_icons.go`：引入抗突发的平滑节拍器与 680ms 逐词淡入曲线，即使极速模型输出也保持丝滑液态渐显。\n- `internal/ui/breathing_trace.go`：结束后自动折叠中间过程只保留最终回答，并保留每轮对话之间的柔和分隔线。"},
-	)
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		v.history = append(v.history,
+			domain.Entry{Seq: 8, ID: "sp/t1", RunID: runID, Kind: "tool", Title: "Shell · git ls-files | xargs wc -l", Status: "completed (0)",
+				StartedAt: now.Add(-10 * time.Second), EndedAt: now.Add(-8 * time.Second), Text: " 64210 total"},
+			domain.Entry{Seq: 9, ID: "sp/a2", RunID: runID, Kind: "assistant", Title: "Codex", Status: "inProgress",
+				Text: "统计已完成：当前 Akivili 主工作树共包含 **64,210 行**有效源码，相比上一轮清理减少了 `1,840` 行冗余实现。\n\n主要变化集中在以下三个维度：\n- `internal/ui/chat.go`：由单一临界阻尼滚动控制器驱动，彻底消除多弹簧叠加抖动。\n- `internal/ui/file_icons.go`：引入抗突发的平滑节拍器与 680ms 逐词淡入曲线，即使极速模型输出也保持丝滑液态渐显。\n- `internal/ui/breathing_trace.go`：结束后自动折叠中间过程只保留最终回答，并保留每轮对话之间的柔和分隔线。"},
+		)
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 
 	anchorY := func() (float32, bool) {
@@ -764,7 +782,7 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 	}
 	prevY := y0
 	for range 28 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 		if y, ok := anchorY(); ok {
 			diff := y - prevY
 			if diff < 0 {
@@ -782,10 +800,14 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 	//    - Does NOT abruptly rip out intermediate rows mid-stream (waits for liquid reveal + breathing beat);
 	//    - Smoothly collapses intermediate rows over 340ms (zero >32px single-frame teleport on the final reply);
 	//    - Settles strictly to 0 FPS with collapsed "已工作 21 秒" receipt + ONLY final output + multi-turn divider!
-	s.snapshot.Runs[0].State = domain.Completed
-	s.snapshot.Runs[0].FinishedAt = now
-	v.history[len(v.history)-1].Status = "completed"
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		s.snapshot.Runs[0].State = domain.Completed
+		s.snapshot.Runs[0].FinishedAt = now
+		v.history[len(v.history)-1].Status = "completed"
+		s.runsChanged()
+		s.syncRunsSignals()
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 
 	// Immediately on turn/completed (while sp/a2 is still revealing), intro prose MUST still stay in place!
@@ -802,7 +824,7 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 	var maxStepJump float32
 	midCaptured := false
 	for range 160 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 		if st := v.turnSettle[runID]; st != nil && st.phase == settleFolding && st.progress > 0.35 && st.progress < 0.75 && !midCaptured {
 			midCaptured = true
 		}
@@ -831,21 +853,25 @@ func TestSpringMissiveLiveReasoningAndSmoothStreaming(t *testing.T) {
 	if !tt.HasText("已工作 21 秒") || !tt.HasText("柔和分隔线") {
 		t.Fatalf("completed turn must show collapsed '已工作 21 秒' receipt and full final reply, texts=%v", tt.Texts())
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("Spring Missive streamed turn must settle strictly to 0 FPS after completion")
 	}
 
 	// Prepend a prior completed turn to verify the clean multi-turn divider in Spring Missive Light & Dark.
 	prevRunID := "spring-prev-run"
-	s.snapshot.Runs = append([]domain.Run{{
-		ID: prevRunID, ThreadID: thID, Kind: "agent", State: domain.Completed,
-		CreatedAt: now.Add(-90 * time.Second), StartedAt: now.Add(-90 * time.Second), FinishedAt: now.Add(-82 * time.Second),
-	}}, s.snapshot.Runs...)
-	v.history = append([]domain.Entry{
-		{Seq: -2, ID: "sp0/in", RunID: prevRunID, Kind: "input", Title: "User", Text: "帮我清理一下多余的测试文件"},
-		{Seq: -1, ID: "sp0/a1", RunID: prevRunID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "已完成清理，移除了冗余快照脚本并保留核心回归用例。"},
-	}, v.history...)
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		s.snapshot.Runs = append([]domain.Run{{
+			ID: prevRunID, ThreadID: thID, Kind: "agent", State: domain.Completed,
+			CreatedAt: now.Add(-90 * time.Second), StartedAt: now.Add(-90 * time.Second), FinishedAt: now.Add(-82 * time.Second),
+		}}, s.snapshot.Runs...)
+		v.history = append([]domain.Entry{
+			{Seq: -2, ID: "sp0/in", RunID: prevRunID, Kind: "input", Title: "User", Text: "帮我清理一下多余的测试文件"},
+			{Seq: -1, ID: "sp0/a1", RunID: prevRunID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "已完成清理，移除了冗余快照脚本并保留核心回归用例。"},
+		}, v.history...)
+		s.runsChanged()
+		s.syncRunsSignals()
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 }
 
@@ -884,11 +910,11 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 			Text:      "**先定位思考与工具段切换逻辑**\n检查 `internal/ui/chat.go` 中的 `buildTimelineRows` 和 `v1LiveWorkBar`。"},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, c := newTesterWithContext(s.view, 1280, 820, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	for range 20 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if !tt.HasText("思考中") || !tt.HasText("先定位思考与工具段切换逻辑") {
 		t.Fatalf("expected live Thinking[1] visible, texts=%v", tt.Texts())
@@ -896,13 +922,13 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 
 	// 0b. Thinking[1] finishes on the backend, followed by a 180ms gap before Tool[1] starts:
 	//     MUST NOT flash a phantom second "思考中" row or snap prematurely while revealing/in 380ms grace!
-	v.history[1].Status = "completed"
-	v.history[1].EndedAt = tt.Now()
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		v.history[1].Status = "completed"
+		v.history[1].EndedAt = c.Now()
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
-	for range 10 {
-		tt.Advance(18 * time.Millisecond)
-	}
+	tt.Advance(164 * time.Millisecond)
 	// Timeline must have ONLY Thinking[1] (never a second phantom live-tail row);
 	// the streamlined Codex sidebar no longer duplicates a "思考中" badge.
 	thinkGapCount := 0
@@ -918,13 +944,15 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 
 	// 1. Tool[1] starts directly below Thinking[1] inside the same unified live-trace spine:
 	//    must smoothly unfold over 280ms (not hard-pop in 1 frame).
-	v.history = append(v.history,
-		domain.Entry{Seq: 3, ID: "st/t1", RunID: runID, Kind: "tool", Title: `Shell · rg -n "v1LiveWorkBar" internal/ui`, Status: "inProgress", StartedAt: tt.Now()},
-	)
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		v.history = append(v.history,
+			domain.Entry{Seq: 3, ID: "st/t1", RunID: runID, Kind: "tool", Title: `Shell · rg -n "v1LiveWorkBar" internal/ui`, Status: "inProgress", StartedAt: c.Now()},
+		)
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 	tt.Advance(64 * time.Millisecond)
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected Thinking[1] -> Tool[1] unfold transition to be actively animating at 64ms")
 	}
 	tt.Advance(320 * time.Millisecond)
@@ -937,9 +965,11 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	}
 
 	// 2. Tool[1] finishes -> 100ms inter-tool gap (<320ms grace): MUST hold stationary without spawning a separate 思考中 row!
-	v.history[2].Status = "completed (0)"
-	v.history[2].EndedAt = tt.Now()
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		v.history[2].Status = "completed (0)"
+		v.history[2].EndedAt = c.Now()
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
 	if !tt.HasText("正在搜索") || !tt.HasText("中断") {
@@ -947,10 +977,12 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	}
 
 	// 3. Tool[2] arrives 100ms later -> morphs cleanly in-place on the exact same row (zero Y jump)!
-	v.history = append(v.history,
-		domain.Entry{Seq: 4, ID: "st/t2", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat", Status: "inProgress", StartedAt: tt.Now()},
-	)
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		v.history = append(v.history,
+			domain.Entry{Seq: 4, ID: "st/t2", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat", Status: "inProgress", StartedAt: c.Now()},
+		)
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 	tt.Advance(360 * time.Millisecond)
 	if !tt.HasText("正在查 git") || !tt.HasText("调用了 2 个工具") {
@@ -976,7 +1008,7 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 		t.Fatal("expected clicking running live tool bar to start disclosureAnim")
 	}
 	for range 20 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if !tt.HasText("已对“v1LiveWorkBar”进行搜索") || !tt.HasText("git diff --stat") {
 		t.Fatalf("expected expanded live tool segment to list all tools directly without sub-grouping, texts=%v", tt.Texts())
@@ -985,18 +1017,20 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 		t.Fatalf("collapse live tool segment: %v", err)
 	}
 	for range 20 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 
 	// 4. Tool[2] completes and pauses > 420ms -> stays on the EXACT SAME stationary bar (ZERO splitting into
 	//    a second bottom "思考中" row!), smoothly flipping only the front active slot to "思考中" while
 	//    preserving exact Y position and tool counts!
-	v.history[3].Status = "completed (0)"
-	v.history[3].EndedAt = tt.Now()
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		v.history[3].Status = "completed (0)"
+		v.history[3].EndedAt = c.Now()
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 	for range 45 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if !tt.HasText("调用了 2 个工具") || !tt.HasText("思考中") {
 		t.Fatalf("expected unified live bar '思考中 · 调用了 2 个工具' after inter-tool pause, texts=%v", tt.Texts())
@@ -1015,14 +1049,16 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 
 	// 4b. Tool[3] arrives -> stays on the EXACT SAME bar (zero vertical jump) and runs a smooth
 	//     vertical roller flip from "思考中" -> "正在编辑"!
-	v.history = append(v.history,
-		domain.Entry{Seq: 5, ID: "st/t3", RunID: runID, Kind: "tool", Title: "edit_file", Status: "inProgress", StartedAt: tt.Now(), Text: `{"Path":"internal/ui/trace_bars.go"}`},
-	)
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		v.history = append(v.history,
+			domain.Entry{Seq: 5, ID: "st/t3", RunID: runID, Kind: "tool", Title: "edit_file", Status: "inProgress", StartedAt: c.Now(), Text: `{"Path":"internal/ui/trace_bars.go"}`},
+		)
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 	tt.Advance(64 * time.Millisecond)
 	for range 32 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if !tt.HasText("正在编辑") || !tt.HasText("调用了 3 个工具") {
 		t.Fatalf("expected Tool[3] to flip cleanly in place to '正在编辑 · 调用了 3 个工具', texts=%v", tt.Texts())
@@ -1034,22 +1070,21 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 	if dy := stopTool3.Bounds.Y - stopTool2.Bounds.Y; dy < -1.5 || dy > 1.5 {
 		t.Fatalf("expected zero vertical jump across Tool[2] -> pause -> Tool[3]: tool2.Y=%.1f tool3.Y=%.1f", stopTool2.Bounds.Y, stopTool3.Bounds.Y)
 	}
-	v.history[4].Status = "completed (0)"
-	v.history[4].EndedAt = tt.Now()
-
-	// 5. Thinking[2] starts below -> ONLY NOW does the tool segment settle once into "调用了 3 个工具"
-	//    with a smooth 260ms in-place settle morph (gliding "调用了 3 个工具" leftward instead of
-	//    teleporting) while Thinking[2] unfolds smoothly over 280ms below it!
+	// 5. Thinking[2] unfolds below the tool segment as the tool count glides left.
 	liveTool3CountRect, okLiveCount := tt.Find("调用了 3 个工具")
 	if !okLiveCount {
 		t.Fatal("expected live '调用了 3 个工具' before Thinking[2] starts")
 	}
-	v.history = append(v.history,
-		domain.Entry{Seq: 6, ID: "st/th2", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
-			StartedAt: tt.Now(),
-			Text:      "**已确认工具返回结果，准备整理最终回复**\n核心改动收敛在 `syncLiveTraceGrace` 与统一竖脊过渡。"},
-	)
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		v.history[4].Status = "completed (0)"
+		v.history[4].EndedAt = c.Now()
+		v.history = append(v.history,
+			domain.Entry{Seq: 6, ID: "st/th2", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
+				StartedAt: c.Now(),
+				Text:      "**已确认工具返回结果，准备整理最终回复**\n核心改动收敛在 `syncLiveTraceGrace` 与统一竖脊过渡。"},
+		)
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 	tt.Advance(80 * time.Millisecond)
 	if len(v.toolSettleAnims) == 0 {
@@ -1060,7 +1095,7 @@ func TestSpringMissiveThinkingToolTransitions(t *testing.T) {
 		t.Fatal("missing '调用了 3 个工具' mid-settle at 80ms")
 	}
 	for range 32 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if len(v.toolSettleAnims) != 0 {
 		t.Fatalf("expected toolBarSettleAnim to finish and clean up cleanly, remaining=%d", len(v.toolSettleAnims))
@@ -1115,11 +1150,11 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 			Text:      "**检查当前代码改动**\n先核对工作树中的未提交修改与测试状态。"},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, c := newTesterWithContext(s.view, 1280, 820, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	for range 24 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	rSeg1, ok1 := tt.Find("检查当前代码改动")
 	if !ok1 {
@@ -1127,17 +1162,19 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 	}
 
 	// Segment 1 completes and Segment 2 starts immediately in the same run.
-	v.history[1].Status = "completed"
-	v.history[1].EndedAt = now.Add(-7 * time.Second)
-	v.history = append(v.history, domain.Entry{
-		Seq: 3, ID: "seg/th2", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
-		StartedAt: now.Add(-7 * time.Second),
-		Text:      "**核对当前分支改动**\nChecking prior notes and git worktree diff.",
+	c.Post(func() {
+		v.history[1].Status = "completed"
+		v.history[1].EndedAt = now.Add(-7 * time.Second)
+		v.history = append(v.history, domain.Entry{
+			Seq: 3, ID: "seg/th2", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
+			StartedAt: now.Add(-7 * time.Second),
+			Text:      "**核对当前分支改动**\nChecking prior notes and git worktree diff.",
+		})
+		syncTraceHistory(s, v)
 	})
-	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 26 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	// Must stay ONE unified live block (never split into a settled "思考了" block + a separate "思考中" block).
 	if tt.HasText("思考了") {
@@ -1155,17 +1192,19 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 	}
 
 	// Segment 2 completes and Segment 3 ("Reviewing source changes") starts streaming.
-	v.history[2].Status = "completed"
-	v.history[2].EndedAt = now.Add(-2 * time.Second)
-	v.history = append(v.history, domain.Entry{
-		Seq: 4, ID: "seg/th3", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
-		StartedAt: now.Add(-2 * time.Second),
-		Text:      "**Reviewing source changes**",
+	c.Post(func() {
+		v.history[2].Status = "completed"
+		v.history[2].EndedAt = now.Add(-2 * time.Second)
+		v.history = append(v.history, domain.Entry{
+			Seq: 4, ID: "seg/th3", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress",
+			StartedAt: now.Add(-2 * time.Second),
+			Text:      "**Reviewing source changes**",
+		})
+		syncTraceHistory(s, v)
 	})
-	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 12 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if tt.HasText("思考了") || tt.HasText("2 段") {
 		t.Fatalf("segment 3 streaming must remain inside ONE unified live block without '2 段' split, texts=%v", tt.Texts())
@@ -1184,12 +1223,14 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 	if !ok3Before {
 		t.Fatalf("missing segment 3 rect before completion, texts=%v", tt.Texts())
 	}
-	v.history[3].Status = "completed"
-	v.history[3].EndedAt = now
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		v.history[3].Status = "completed"
+		v.history[3].EndedAt = now
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 	for range 10 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 		if r1, ok := tt.Find("检查当前代码改动"); ok {
 			if dy := r1.Y - rSeg1.Y; dy < -1.5 || dy > 1.5 {
 				t.Fatalf("segment 1 teleported upon segment 3 completion: base=%.1f now=%.1f", rSeg1.Y, r1.Y)
@@ -1208,14 +1249,16 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 	}
 
 	// Tool call starts right below the unified 3-segment thinking block.
-	v.history = append(v.history, domain.Entry{
-		Seq: 5, ID: "seg/t1", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat",
-		Status: "inProgress", StartedAt: tt.Now(),
+	c.Post(func() {
+		v.history = append(v.history, domain.Entry{
+			Seq: 5, ID: "seg/t1", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat",
+			Status: "inProgress", StartedAt: c.Now(),
+		})
+		syncTraceHistory(s, v)
 	})
-	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 28 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if !tt.HasText("3 段") || !tt.HasText("正在查 git") || !tt.HasText("Reviewing source changes") {
 		t.Fatalf("expected unified block settled in-place as '3 段' with tool running below, texts=%v", tt.Texts())
@@ -1227,23 +1270,27 @@ func TestSpringMissiveSegmentedReasoningSmoothMerge(t *testing.T) {
 	}
 
 	// Finish tool & turn -> settles smoothly to 0 FPS.
-	v.history[4].Status = "completed (0)"
-	v.history[4].EndedAt = tt.Now()
-	v.history = append(v.history, domain.Entry{
-		Seq: 6, ID: "seg/asst", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed",
-		Text: "已完成所有分段思考与差异核对，无异常冲突。",
+	c.Post(func() {
+		v.history[4].Status = "completed (0)"
+		v.history[4].EndedAt = c.Now()
+		v.history = append(v.history, domain.Entry{
+			Seq: 6, ID: "seg/asst", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed",
+			Text: "已完成所有分段思考与差异核对，无异常冲突。",
+		})
+		s.snapshot.Runs[0].State = domain.Completed
+		s.snapshot.Runs[0].FinishedAt = c.Now()
+		s.runsChanged()
+		s.syncRunsSignals()
+		syncTraceHistory(s, v)
 	})
-	s.snapshot.Runs[0].State = domain.Completed
-	s.snapshot.Runs[0].FinishedAt = tt.Now()
-	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 120 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if !tt.HasText("已完成所有分段思考与差异核对，无异常冲突。") {
 		t.Fatalf("expected final answer visible after smooth fold, texts=%v", tt.Texts())
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("segmented thinking turn must settle strictly to 0 FPS after completion")
 	}
 }
@@ -1301,11 +1348,11 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 			Text: "已为已结算工作摘要与探索工具组补齐平滑展开与收起动画，展开时标题锚定不动，正文柔和顺滑下推。"},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt := ui.NewTesterWith(s.view, 1280, 820, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	tt.Advance(200 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("initial settled turn must rest at 0 FPS")
 	}
 	hdrRect0, okHdr0 := tt.Find("已工作 1 分 46 秒")
@@ -1335,7 +1382,7 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	midYCount := 0
 	midSnapSaved := false
 	for range 26 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 		if anim := v.disclosureAnims[hdrKey]; anim != nil && anim.progress > 0.25 && anim.progress < 0.78 && !midSnapSaved {
 			midSnapSaved = true
 		}
@@ -1352,7 +1399,7 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	if len(v.disclosureAnims) != 0 {
 		t.Fatalf("expected disclosure animation to finish cleanly, remaining=%v", v.disclosureAnims)
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expanded turn summary must settle strictly to 0 FPS")
 	}
 	if !tt.HasText("先定位列表展开与折叠的渲染链路") || !tt.HasText("修正首帧测量高度与 ClipY 裁剪") {
@@ -1373,10 +1420,10 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 		t.Fatal("expected nested tool segment click to start disclosureAnim")
 	}
 	for range 24 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
-	if len(v.disclosureAnims) != 0 || tt.FramePending() {
-		t.Fatalf("nested tool segment expand must settle cleanly to 0 FPS (anims=%d pending=%v)", len(v.disclosureAnims), tt.FramePending())
+	if len(v.disclosureAnims) != 0 || tt.FrameRequested() {
+		t.Fatalf("nested tool segment expand must settle cleanly to 0 FPS (anims=%d pending=%v)", len(v.disclosureAnims), tt.FrameRequested())
 	}
 	if !tt.HasText("已对“toggleTimelineDetails”进行搜索") || !tt.HasText("已读取 chat.go") || !tt.HasText("git diff --stat internal/ui/chat.go") {
 		t.Fatalf("expected flat tool list directly inside expanded segment, texts=%v", tt.Texts())
@@ -1406,7 +1453,7 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	thinkExpandSteps := 0
 	thinkExpandSnap := false
 	for range 24 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 		if r, ok := tt.Find(siblingAnchor); ok {
 			if r.Y > prevExpY+1 {
 				thinkExpandSteps++
@@ -1420,8 +1467,8 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	if thinkExpandSteps < 3 {
 		t.Fatalf("expected thinking block expand to smoothly glide sibling rows over multiple frames (steps=%d)", thinkExpandSteps)
 	}
-	if !tt.HasText("timelineListRows") || tt.FramePending() {
-		t.Fatalf("expanded thinking block must reveal body and rest at 0 FPS (pending=%v)", tt.FramePending())
+	if !tt.HasText("timelineListRows") || tt.FrameRequested() {
+		t.Fatalf("expanded thinking block must reveal body and rest at 0 FPS (pending=%v)", tt.FrameRequested())
 	}
 	exploreExpanded, _ := tt.Find(siblingAnchor)
 	if err := tt.Click("思考了 9 秒"); err != nil {
@@ -1432,7 +1479,7 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	thinkCollapseSteps := 0
 	thinkCollapseSnap := false
 	for range 22 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 		if r, ok := tt.Find(siblingAnchor); ok {
 			if r.Y < prevExpY-1 {
 				thinkCollapseSteps++
@@ -1446,8 +1493,8 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	if thinkCollapseSteps < 3 {
 		t.Fatalf("expected thinking block collapse to smoothly glide sibling rows over multiple frames (steps=%d)", thinkCollapseSteps)
 	}
-	if tt.HasText("timelineListRows") || !tt.HasText("先定位列表展开与折叠的渲染链路") || tt.FramePending() {
-		t.Fatalf("collapsed thinking block must hide body, show headline preview, and rest at 0 FPS (pending=%v)", tt.FramePending())
+	if tt.HasText("timelineListRows") || !tt.HasText("先定位列表展开与折叠的渲染链路") || tt.FrameRequested() {
+		t.Fatalf("collapsed thinking block must hide body, show headline preview, and rest at 0 FPS (pending=%v)", tt.FrameRequested())
 	}
 
 	// 3. Click "已工作 1 分 46 秒" again to collapse -> verify smooth multi-frame collapse & 0 FPS rest.
@@ -1460,7 +1507,7 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	collapseSteps := 0
 	collapseSnapSaved := false
 	for range 24 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 		if anim := v.disclosureAnims[hdrKey]; anim != nil && anim.progress > 0.20 && anim.progress < 0.78 && !collapseSnapSaved {
 			collapseSnapSaved = true
 		}
@@ -1474,8 +1521,8 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 	if !collapseSnapSaved || collapseSteps < 3 {
 		t.Fatalf("expected smooth multi-frame collapse glide (snap=%v steps=%d)", collapseSnapSaved, collapseSteps)
 	}
-	if tt.HasText("先定位列表展开与折叠的渲染链路") || tt.FramePending() {
-		t.Fatalf("collapsed turn summary must hide folded steps and settle to 0 FPS (pending=%v)", tt.FramePending())
+	if tt.HasText("先定位列表展开与折叠的渲染链路") || tt.FrameRequested() {
+		t.Fatalf("collapsed turn summary must hide folded steps and settle to 0 FPS (pending=%v)", tt.FrameRequested())
 	}
 
 	// 4. Interruptible mid-flight reversal: click Open, advance 96ms, immediately click Close -> smooth return to 0 FPS.
@@ -1483,16 +1530,16 @@ func TestSpringMissiveTurnSummaryExpandCollapseAnimation(t *testing.T) {
 		t.Fatalf("re-open for reversal check: %v", err)
 	}
 	for range 6 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if err := tt.Click("已工作 1 分 46 秒"); err != nil {
 		t.Fatalf("mid-flight reverse close: %v", err)
 	}
 	for range 24 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
-	if v.expanded[hdrKey] || len(v.disclosureAnims) != 0 || tt.FramePending() {
-		t.Fatalf("mid-flight reversal must cleanly finish closed at 0 FPS (expanded=%v anims=%d pending=%v)", v.expanded[hdrKey], len(v.disclosureAnims), tt.FramePending())
+	if v.expanded[hdrKey] || len(v.disclosureAnims) != 0 || tt.FrameRequested() {
+		t.Fatalf("mid-flight reversal must cleanly finish closed at 0 FPS (expanded=%v anims=%d pending=%v)", v.expanded[hdrKey], len(v.disclosureAnims), tt.FrameRequested())
 	}
 }
 
@@ -1534,23 +1581,25 @@ func TestSpringMissiveInterleavedCompletedProseSmoothReveal(t *testing.T) {
 			Text:      "**Preparing changes for commit**\n\n**Staging tested changes**"},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, c := newTesterWithContext(s.view, 1280, 820, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	for range 12 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 
 	// Mid-turn commentary arrives ALREADY "completed" in the SAME frame as the next running tool!
-	v.history[2].Status = "completed"
-	v.history[2].EndedAt = now.Add(-2 * time.Second)
-	v.history = append(v.history,
-		domain.Entry{Seq: 4, ID: "mp/c1", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed",
-			Text: "这 5 个文件的全量 Go 测试和 `go vet` 都已通过，正在提交并推送。"},
-		domain.Entry{Seq: 5, ID: "mp/t2", RunID: runID, Kind: "tool", Title: "Shell · python3 scripts/commit_and_push.py", Status: "inProgress",
-			StartedAt: tt.Now()},
-	)
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		v.history[2].Status = "completed"
+		v.history[2].EndedAt = now.Add(-2 * time.Second)
+		v.history = append(v.history,
+			domain.Entry{Seq: 4, ID: "mp/c1", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed",
+				Text: "这 5 个文件的全量 Go 测试和 `go vet` 都已通过，正在提交并推送。"},
+			domain.Entry{Seq: 5, ID: "mp/t2", RunID: runID, Kind: "tool", Title: "Shell · python3 scripts/commit_and_push.py", Status: "inProgress",
+				StartedAt: c.Now()},
+		)
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 
 	// Frame 0 MUST NOT slam the entire mid-turn prose sentence onto screen instantaneously!
@@ -1560,18 +1609,18 @@ func TestSpringMissiveInterleavedCompletedProseSmoothReveal(t *testing.T) {
 	if !v.entryRevealing["mp/c1"] {
 		t.Fatal("expected mid-turn prose to be actively revealing via streamPacer + ink fade")
 	}
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected active animation frames while mid-turn prose streams in")
 	}
 
 	// Capture mid-stream liquid ink-bloom frame in spring-missive Light & Dark.
 	for range 6 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 
 	// Advance until pacing + 680ms ink bloom finish: full sentence visible and entryRevealing cleared.
 	for range 65 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if !tt.HasText("正在提交并推送。") {
 		t.Fatalf("expected full mid-turn prose revealed after silky stream, texts=%v", tt.Texts())
@@ -1581,24 +1630,28 @@ func TestSpringMissiveInterleavedCompletedProseSmoothReveal(t *testing.T) {
 	}
 
 	// Finish run with a fast 1-shot completed final reply -> must ALSO stream smoothly before folding & rest at 0 FPS!
-	v.history[4].Status = "completed (0)"
-	v.history[4].EndedAt = tt.Now()
-	v.history = append(v.history, domain.Entry{
-		Seq: 6, ID: "mp/final", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed",
-		Text: "已成功提交并推送至远端分支，所有测试和静态检查均已通过。",
+	c.Post(func() {
+		v.history[4].Status = "completed (0)"
+		v.history[4].EndedAt = c.Now()
+		v.history = append(v.history, domain.Entry{
+			Seq: 6, ID: "mp/final", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed",
+			Text: "已成功提交并推送至远端分支，所有测试和静态检查均已通过。",
+		})
+		s.snapshot.Runs[0].State = domain.Completed
+		s.snapshot.Runs[0].FinishedAt = c.Now()
+		s.runsChanged()
+		s.syncRunsSignals()
+		syncTraceHistory(s, v)
 	})
-	s.snapshot.Runs[0].State = domain.Completed
-	s.snapshot.Runs[0].FinishedAt = tt.Now()
-	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	if tt.HasText("静态检查均已通过。") {
 		t.Fatal("fast 1-shot completed final reply slammed onto screen in 1 frame instead of streaming smoothly")
 	}
 	for range 120 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
-	if !tt.HasText("静态检查均已通过。") || tt.FramePending() {
-		t.Fatalf("fast completed final reply must finish streaming, fold process smoothly, and settle to 0 FPS (pending=%v)", tt.FramePending())
+	if !tt.HasText("静态检查均已通过。") || tt.FrameRequested() {
+		t.Fatalf("fast completed final reply must finish streaming, fold process smoothly, and settle to 0 FPS (pending=%v)", tt.FrameRequested())
 	}
 }
 
@@ -1662,24 +1715,24 @@ func TestAGYEditLineCountsMergedDiffAndThinking(t *testing.T) {
 	}
 
 	// Expand the settled turn receipt first: tool calls stay folded inside "调用了 4 个工具" until clicked.
-	v.expanded["work-hdr/"+runID] = true
-	v.expanded["agy/e2"] = true // latest entry ID of the merged `nebula_sidebar.go ×2` row
+	v.setExpanded("work-hdr/"+runID, true)
+	v.setExpanded("agy/e2", true) // latest entry ID of the merged `nebula_sidebar.go ×2` row
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, c := newTesterWithContext(s.view, 1280, 820, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	for range 20 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if !tt.HasText("调用了 4 个工具") || tt.HasText("pill_helper.go") {
 		t.Fatalf("expected settled turn to fold tool calls into '调用了 4 个工具' until expanded, texts=%v", tt.Texts())
 	}
 
 	// Expand the nested tool segment to inspect merged edit counts + formatted unified diff.
-	v.expanded["work-seg/"+runID+"/0"] = true
+	c.Post(func() { v.setExpanded("work-seg/"+runID+"/0", true) })
 	tt.Frame()
 	for range 20 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 
 	// 1. AGY thinking block is rendered.
@@ -1769,15 +1822,15 @@ func TestExploreGroupExpandCollapseAnimationLiveAndSettled(t *testing.T) {
 		// for live runs, the live work header itself ("调用了 5 个工具") starts collapsed.
 		segKey := workSegmentKey(runID, 0)
 		if !liveRun {
-			v.expanded["work-hdr/"+runID] = true
+			v.setExpanded("work-hdr/"+runID, true)
 			segKey = "work-seg/" + runID + "/0"
 		}
 
-		tt := ui.NewTester(s.view, 1280, 820)
+		tt := ui.NewTesterWith(s.view, 1280, 820, ui.TesterOptions{Now: now})
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Frame()
 		for range 12 {
-			tt.Advance(16 * time.Millisecond)
+			tt.Frame()
 		}
 
 		// 1. Click "调用了 5 个工具" to expand: MUST start disclosureAnim smoothly (zero snap)
@@ -1792,7 +1845,7 @@ func TestExploreGroupExpandCollapseAnimationLiveAndSettled(t *testing.T) {
 		}
 		expandMidFrames := 0
 		for range 26 {
-			tt.Advance(16 * time.Millisecond)
+			tt.Frame()
 			if a := v.disclosureAnims[segKey]; a != nil && a.progress > 0.05 && a.progress < 0.95 {
 				expandMidFrames++
 			}
@@ -1811,7 +1864,7 @@ func TestExploreGroupExpandCollapseAnimationLiveAndSettled(t *testing.T) {
 		if tt.HasText("探索") {
 			t.Fatalf("must not render nested ExploreGroup (live=%v), texts=%v", liveRun, tt.Texts())
 		}
-		if !liveRun && tt.FramePending() {
+		if !liveRun && tt.FrameRequested() {
 			t.Fatal("settled tool segment expand must rest at 0 FPS")
 		}
 
@@ -1825,7 +1878,7 @@ func TestExploreGroupExpandCollapseAnimationLiveAndSettled(t *testing.T) {
 		}
 		collapseMidFrames := 0
 		for range 24 {
-			tt.Advance(16 * time.Millisecond)
+			tt.Frame()
 			if a := v.disclosureAnims[segKey]; a != nil && a.progress > 0.05 && a.progress < 0.95 {
 				collapseMidFrames++
 			}
@@ -1842,13 +1895,13 @@ func TestExploreGroupExpandCollapseAnimationLiveAndSettled(t *testing.T) {
 			t.Fatalf("re-open tool segment for reversal (live=%v): %v", liveRun, err)
 		}
 		for range 6 {
-			tt.Advance(16 * time.Millisecond)
+			tt.Frame()
 		}
 		if err := tt.Click("调用了 5 个工具"); err != nil {
 			t.Fatalf("mid-flight reverse close tool segment (live=%v): %v", liveRun, err)
 		}
 		for range 24 {
-			tt.Advance(16 * time.Millisecond)
+			tt.Frame()
 		}
 		if len(v.disclosureAnims) != 0 || tt.HasText("spring_layout.go") {
 			t.Fatalf("tool segment mid-flight reversal must settle closed cleanly (live=%v anims=%d)", liveRun, len(v.disclosureAnims))
@@ -1914,8 +1967,10 @@ func TestInitialDispatchDoesNotShowQueuedAndTurnHeaderLayout(t *testing.T) {
 		CreatedAt: now.Add(-2 * time.Second),
 		StartedAt: now.Add(-2 * time.Second),
 	}}
-	s.session(s.selected).timelineCache.rows = nil
-	tt := ui.NewTester(s.view, 1280, 820)
+	s.runsChanged()
+	s.syncRunsSignals()
+	syncTraceHistory(s, v)
+	tt := ui.NewTesterWith(s.view, 1280, 820, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	if tt.HasText("排队中") || tt.HasText("已排队") {
@@ -1953,7 +2008,7 @@ func TestLiveToolCallUnfoldAnimationAndSummaryOnlyCollapsedBar(t *testing.T) {
 		{Seq: 2, ID: "tu/a1", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "我先暂存相关文件并检查编辑差异。"},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, c := newTesterWithContext(s.view, 1280, 820, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	tt.Advance(200 * time.Millisecond)
@@ -1961,27 +2016,29 @@ func TestLiveToolCallUnfoldAnimationAndSummaryOnlyCollapsedBar(t *testing.T) {
 	// 1. A new tool call arrives AFTER assistant prose (creating a brand-new live-trace list row).
 	//    It must unfold smoothly across multiple frames instead of slamming at full height on Frame 0,
 	//    and while collapsed must show ONLY summary counts (never raw command/path arguments).
-	v.history = append(v.history,
-		domain.Entry{Seq: 3, ID: "tu/ed1", RunID: runID, Kind: "tool", Title: "File changes", Status: "completed",
-			StartedAt: tt.Now().Add(-4 * time.Second), EndedAt: tt.Now().Add(-2 * time.Second),
-			Text: "internal/ui/nebula_sidebar.go\n@@ -1 +1,2 @@\n-old\n+new\n"},
-		domain.Entry{Seq: 4, ID: "tu/git1", RunID: runID, Kind: "tool", Title: "Shell · git add internal/ui/nebula_sidebar.go internal/ui/chat.go",
-			Status: "inProgress", StartedAt: tt.Now().Add(-9 * time.Second)},
-	)
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		v.history = append(v.history,
+			domain.Entry{Seq: 3, ID: "tu/ed1", RunID: runID, Kind: "tool", Title: "File changes", Status: "completed",
+				StartedAt: c.Now().Add(-4 * time.Second), EndedAt: c.Now().Add(-2 * time.Second),
+				Text: "internal/ui/nebula_sidebar.go\n@@ -1 +1,2 @@\n-old\n+new\n"},
+			domain.Entry{Seq: 4, ID: "tu/git1", RunID: runID, Kind: "tool", Title: "Shell · git add internal/ui/nebula_sidebar.go internal/ui/chat.go",
+				Status: "inProgress", StartedAt: c.Now().Add(-9 * time.Second)},
+		)
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 
 	if !v.liveArrived["tu/ed1"] || !v.liveArrived["tu/git1"] {
 		t.Fatalf("expected newly arrived live tools to be marked in v.liveArrived, got %+v", v.liveArrived)
 	}
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("newly arrived tool bar must animate smoothly across frames instead of snapping in 1 frame")
 	}
 	// On Frame 0, entrance progress starts at 0 and smoothly unfolds over 240ms.
 	midFrames := 0
 	for range 18 {
-		tt.Advance(16 * time.Millisecond)
-		if tt.FramePending() {
+		tt.Frame()
+		if tt.FrameRequested() {
 			midFrames++
 		}
 	}
@@ -1998,12 +2055,14 @@ func TestLiveToolCallUnfoldAnimationAndSummaryOnlyCollapsedBar(t *testing.T) {
 
 	// 2. When the tool finishes and settles as a mid-turn segment, it still hides raw tool arguments
 	//    and shows ONLY summary counts until clicked to expand.
-	v.history[3].Status = "completed (0)"
-	v.history[3].EndedAt = tt.Now()
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		v.history[3].Status = "completed (0)"
+		v.history[3].EndedAt = c.Now()
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 	for range 30 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if !tt.HasText("调用了 2 个工具") || !tt.HasText("编辑了 1 次") {
 		t.Fatalf("expected settled collapsed tool segment summary ('调用了 2 个工具' + '编辑了 1 次'), texts=%v", tt.Texts())
@@ -2087,7 +2146,7 @@ func TestCollapsedToolBarWrenchIconAndSettledSegmentFolding(t *testing.T) {
 			Text: "当前工作区没有任何待提交或待推送的修改。"},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt := ui.NewTesterWith(s.view, 1280, 820, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	tt.Advance(200 * time.Millisecond)
@@ -2098,9 +2157,9 @@ func TestCollapsedToolBarWrenchIconAndSettledSegmentFolding(t *testing.T) {
 		t.Fatalf("click settled turn header: %v", err)
 	}
 	for range 26 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expanded settled turn header must settle to 0 FPS")
 	}
 	if !tt.HasText("调用了 1 个工具") || !tt.HasText("思考了 3 秒") || !tt.HasText("思考了 1 秒") {
@@ -2126,7 +2185,7 @@ func TestCollapsedToolBarWrenchIconAndSettledSegmentFolding(t *testing.T) {
 	prevY := thinkBefore.Y
 	glideSteps := 0
 	for range 26 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 		if r, ok := tt.Find("思考了 3 秒"); ok {
 			if r.Y > prevY+1 {
 				glideSteps++
@@ -2137,8 +2196,8 @@ func TestCollapsedToolBarWrenchIconAndSettledSegmentFolding(t *testing.T) {
 	if glideSteps < 3 {
 		t.Fatalf("expected smooth multi-frame glide when expanding settled tool segment, steps=%d", glideSteps)
 	}
-	if len(v.disclosureAnims) != 0 || tt.FramePending() {
-		t.Fatalf("expanded settled tool segment must settle cleanly to 0 FPS (anims=%d pending=%v)", len(v.disclosureAnims), tt.FramePending())
+	if len(v.disclosureAnims) != 0 || tt.FrameRequested() {
+		t.Fatalf("expanded settled tool segment must settle cleanly to 0 FPS (anims=%d pending=%v)", len(v.disclosureAnims), tt.FrameRequested())
 	}
 	if !tt.HasText("fetch origin --prune") {
 		t.Fatalf("expected underlying git command visible after expanding tool segment, texts=%v", tt.Texts())
@@ -2187,11 +2246,11 @@ func TestCompletedTurnCollapsesWithAnimationAfterExpandingFirstLiveSegment(t *te
 			Text: "429 Too Many Requests"},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, c := newTesterWithContext(s.view, 1280, 820, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	for range 10 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 
 	// User clicks the first live tool segment ("调用了 1 个工具") while the turn is still active.
@@ -2199,7 +2258,7 @@ func TestCompletedTurnCollapsesWithAnimationAfterExpandingFirstLiveSegment(t *te
 		t.Fatalf("click first live tool segment: %v", err)
 	}
 	for range 20 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	seg0Key := workSegmentKey(runID, 0)
 	if !v.expanded[seg0Key] {
@@ -2213,26 +2272,32 @@ func TestCompletedTurnCollapsesWithAnimationAfterExpandingFirstLiveSegment(t *te
 	}
 
 	// Final reply streams in and the turn completes while live segment 0 is still expanded.
-	v.history = append(v.history, domain.Entry{
-		Seq: 6, ID: "sc/asst", RunID: runID, Kind: "assistant", Title: "AGY", Status: "inProgress",
-		Text: "已定位原因：上游触发 429 限流导致静默重试等待，窗口解除后已自动恢复执行。",
+	c.Post(func() {
+		v.history = append(v.history, domain.Entry{
+			Seq: 6, ID: "sc/asst", RunID: runID, Kind: "assistant", Title: "AGY", Status: "inProgress",
+			Text: "已定位原因：上游触发 429 限流导致静默重试等待，窗口解除后已自动恢复执行。",
+		})
+		syncTraceHistory(s, v)
 	})
-	s.session(s.selected).timelineCache.rows = nil
 	tt.Frame()
 	for range 6 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 
-	s.snapshot.Runs[0].State = domain.Completed
-	s.snapshot.Runs[0].FinishedAt = now
-	v.history[len(v.history)-1].Status = "completed"
-	s.session(s.selected).timelineCache.rows = nil
+	c.Post(func() {
+		s.snapshot.Runs[0].State = domain.Completed
+		s.snapshot.Runs[0].FinishedAt = now
+		v.history[len(v.history)-1].Status = "completed"
+		s.runsChanged()
+		s.syncRunsSignals()
+		syncTraceHistory(s, v)
+	})
 	tt.Frame()
 
 	// Verify smooth multi-frame settleFolding animation runs and preserves unique row keys.
 	midFoldingFrames := 0
 	for range 120 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 		if st := v.turnSettle[runID]; st != nil && st.phase == settleFolding {
 			if st.progress > 0.15 && st.progress < 0.85 {
 				midFoldingFrames++
@@ -2269,7 +2334,7 @@ func TestCompletedTurnCollapsesWithAnimationAfterExpandingFirstLiveSegment(t *te
 	if !tt.HasText("已工作 30 秒") || !tt.HasText("已定位原因：上游触发 429 限流导致静默重试等待") {
 		t.Fatalf("expected collapsed turn summary and final answer visible, texts=%v", tt.Texts())
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("settled completed turn must rest at 0 FPS")
 	}
 
@@ -2282,7 +2347,7 @@ func TestCompletedTurnCollapsesWithAnimationAfterExpandingFirstLiveSegment(t *te
 		t.Fatalf("expected opening disclosureAnim after clicking settled summary, anims=%v", v.disclosureAnims)
 	}
 	for range 24 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
 	if !tt.HasText("先读取截图确认界面状态") || !tt.HasText("调用了 1 个工具") {
 		t.Fatalf("expected expanded settled steps visible on demand, texts=%v", tt.Texts())
@@ -2295,9 +2360,9 @@ func TestCompletedTurnCollapsesWithAnimationAfterExpandingFirstLiveSegment(t *te
 		t.Fatalf("expected closing disclosureAnim after clicking settled summary again, anims=%v", v.disclosureAnims)
 	}
 	for range 24 {
-		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
 	}
-	if tt.HasText("先读取截图确认界面状态") || tt.FramePending() {
-		t.Fatalf("expected settled summary to re-collapse cleanly to 0 FPS, pending=%v texts=%v", tt.FramePending(), tt.Texts())
+	if tt.HasText("先读取截图确认界面状态") || tt.FrameRequested() {
+		t.Fatalf("expected settled summary to re-collapse cleanly to 0 FPS, pending=%v texts=%v", tt.FrameRequested(), tt.Texts())
 	}
 }

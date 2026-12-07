@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -17,7 +18,7 @@ import (
 )
 
 // thoughtCountChip renders the flat "思考 N 次" metadata item (no pill border, no particle orb).
-func (s *desktop) thoughtCountChip(c *ui.Context, p palette, runtimeID, key string, n int) {
+func (s *desktop) thoughtCountChip(p palette, runtimeID, key string, n int) {
 	_ = runtimeID
 	lbl := s.tr("Thought")
 	if n > 1 {
@@ -27,51 +28,54 @@ func (s *desktop) thoughtCountChip(c *ui.Context, p palette, runtimeID, key stri
 			lbl = fmt.Sprintf("%d thoughts", n)
 		}
 	}
-	ui.Row(c.Key(key)).Height(20).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-		ui.Text(c, "·").FontSize(12).TextColor(p.TextSubtle.Alpha(0.60)).SingleLine().Shrink(0)
-		ui.Icon(c, kubai.Brain()).Size(12, 12).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-		ui.Text(c, lbl).FontSize(12).FontWeight(500).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+	ui.Row().Key(key).Style(style.Height(20), style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+		ui.Text("·").Style(style.FontSize(12), style.TextColor(p.TextSubtle.Alpha(0.60)), style.SingleLine(true), style.NoShrink(true))
+
+		ui.Icon(kubai.Brain()).Style(style.Width(12), style.Height(12)).Style(style.FontSize(12), style.TextColor(p.IconMuted), style.NoShrink(true))
+
+		ui.Text(lbl).Style(style.FontSize(12), style.FontWeight(500), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.SingleLine(true))
 	})
 }
 
-func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
+func (s *desktop) liveStatusRow(p palette, t domain.Thread, v *sessionView, row timelineRow) {
+	rx := s.rxInit()
 	run, ok := s.run(row.runID)
 	if !ok {
 		return
 	}
-	liveUsage, hasLiveUsage := usageForRun(v.history, run.ID)
 	active := run.State == domain.Running || run.State == domain.Dispatching || run.State == domain.Cancelling
 
 	if run.State == domain.NeedsReconcile && p.Nebula {
 		// Spec 5.6, 04-workbench-needs-confirm: Full-width Accent2 45% card with unknown outcome badge & actions.
-		ui.Column(c.Key(row.key)).FillWidth().Padding(14, 16).Radius(14).Gap(10).
-			Background(p.Surface).Border(1, p.Accent2.Alpha(0.45)).Children(func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, kubai.CircleHelp()).FontSize(16).TextColor(p.Accent2).Shrink(0)
-				ui.Text(c, s.tr("Needs reconciliation")+" · "+s.tr("Stopped when the application closed.")).
-					FontSize(13).FontWeight(640).TextColor(p.Text).Grow(1).MinWidth(0)
-				nebulaStatusPill(c, s.tr("Outcome unknown"), p.Accent2)
+		ui.Column().Key(row.key).Style(style.Width(style.Fill), style.Padding(14, 16), style.Radius(14), style.Gap(10), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Accent2.Alpha(0.45))).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
+				ui.Icon(kubai.CircleHelp()).Style(style.FontSize(16), style.TextColor(p.Accent2), style.NoShrink(true))
+
+				ui.Text(s.tr("Needs reconciliation")+" · "+s.tr("Stopped when the application closed.")).
+					Style(style.FontSize(13), style.FontWeight(640), style.TextColor(p.Text), style.Grow(1), style.MinWidth(0))
+				nebulaStatusPill(s.tr("Outcome unknown"), p.Accent2)
 			})
 			if detail := strings.TrimSpace(run.Detail); detail != "" {
-				ui.Text(c, detail).FontSize(12.5).LineHeight(1.5).TextColor(p.TextMuted).Selectable()
+				ui.Text(detail).Style(style.FontSize(12.5), style.LineHeight(1.5), style.TextColor(p.TextMuted)).Selectable()
 			}
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				nebulaGradientButton(c, p, "ack-reconcile", s.tr("I checked the worktree, resume queue."), kubai.Check(), 30, false, func() {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
+				nebulaGradientButton(s.pal, "ack-reconcile", s.tr("I checked the worktree, resume queue."), kubai.Check(), 30, false, func() {
 					s.changeRun("run.reconcile", run.ID)
 				})
-				nebulaSecondaryButton(c, p, "reconcile-term-"+run.ID, s.tr("Open terminal"), kubai.Terminal(), 30, false, func() {
-					s.prefs.ShowWorkspace = true
+				nebulaSecondaryButton(s.pal, "reconcile-term-"+run.ID, s.tr("Open terminal"), kubai.Terminal(), 30, false, func() {
+					s.setShowWorkspace(true)
 					s.openWorkspacePage(wsPageTerminal)
 				})
-				ui.Spacer(c)
-				skipBtn := ui.ButtonBase(c.Key("reconcile-skip-"+run.ID)).Label(s.tr("Skip unconfirmed turn")).
-					Height(28).Padding(0, 10).Gap(5).Radius(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(p.Transition)
-				if skipBtn.Hovered() {
-					skipBtn.Background(p.SurfaceHover)
-				}
+				ui.Spacer()
+
+				skipBtn := ui.ButtonBase().Key("reconcile-skip-"+run.ID).Label(s.tr("Skip unconfirmed turn")).
+					Style(style.Height(28), style.Padding(0, 10), style.Gap(5), style.Radius(7), style.Align(style.Center), style.Cursor(style.CursorPointer)).Style(p.TransitionAttr)
+
+				skipBtn.Style(style.Hover(style.Background(p.SurfaceHover)))
 				skipBtn.Children(func() {
-					ui.Icon(c, kubai.SkipForward()).FontSize(12.5).TextColor(p.TextMuted).Shrink(0)
-					ui.Text(c, s.tr("Skip unconfirmed turn")).FontSize(12).TextColor(p.TextMuted).SingleLine()
+					ui.Icon(kubai.SkipForward()).Style(style.FontSize(12.5), style.TextColor(p.TextMuted), style.NoShrink(true))
+
+					ui.Text(s.tr("Skip unconfirmed turn")).Style(style.FontSize(12), style.TextColor(p.TextMuted), style.SingleLine(true))
 				}).OnClick(func() {
 					s.changeRun("run.reconcile", run.ID)
 				})
@@ -80,7 +84,7 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 		return
 	}
 
-	ui.Row(c.Key(row.key)).FillWidth().Height(28).Gap(8).AlignItems(ui.Center).Padding(0, 2).Children(func() {
+	ui.Row().Key(row.key).Style(style.Width(style.Fill), style.Height(28), style.Gap(8), style.Align(style.Center), style.Padding(0, 2)).Children(func() {
 		_, subs := s.collectSubagentsForRun(v, run.ID, t.Runtime)
 		zh := s.isZH()
 		agentTitle := runtimeName(t.Runtime)
@@ -89,121 +93,62 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 			// V1 Breathing Trace top agent identity row: lightweight brand mark + agent name +
 			// optional subagent panel toggle; the sole live orb, status text, timer, and [Esc] 中断
 			// live in v1NowLine at the bottom of the active turn (SPEC §5.1, §5.5).
-			ui.Row(c.Key(row.key + "/live-hdr")).Height(26).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Box(c).Size(20, 20).Radius(6).Center().Shrink(0).
-					Background(p.SurfaceRaised).Border(1, p.BorderSubtle).Children(func() {
-					runtimeLogo(c, t.Runtime, 12.5)
+			ui.Row().Key(row.key+"/live-hdr").Style(style.Height(26), style.Gap(7), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+				ui.Box().Style(style.Width(20), style.Height(20)).Style(style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Background(p.SurfaceRaised), style.BorderWidth(1), style.BorderColor(p.BorderSubtle)).Children(func() {
+					runtimeLogo(t.Runtime, 12.5)
 				})
-				ui.Text(c, agentTitle).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
+
+				ui.Text(agentTitle).Style(style.FontSize(12.5), style.FontWeight(620), style.TextColor(p.Text), style.SingleLine(true))
 
 				if len(subs) > 0 {
-					ui.Box(c).Width(1).Height(13).Background(p.Border).Shrink(0)
-					subBtn := ui.ButtonBase(c.Key(row.key+"/subs-toggle")).Label(s.tr("Toggle subagents panel")).
-						Height(22).Padding(0, 7, 0, 5).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-						Cursor(ui.CursorPointer).Transition(p.Transition)
-					if s.subagentPanelOpen {
-						subBtn.Background(p.Primary.Alpha(0.14))
-					} else if subBtn.Hovered() {
-						subBtn.Background(p.SurfaceHover)
-					}
+					ui.Box().Style(style.Width(1), style.Height(13), style.Background(p.Border), style.NoShrink(true))
+					subBtn := ui.ButtonBase().Key(row.key+"/subs-toggle").Label(s.tr("Toggle subagents panel")).
+						Style(style.Height(22), style.Padding(0, 7, 0, 5), style.Gap(5), style.Radius(7), style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer)).Style(p.TransitionAttr)
+
+					subBtn.Style(style.Hover(style.Background(p.SurfaceHover)),
+						style.When(rx.subagentPanelOpen, style.Background(p.Primary.Alpha(0.14))))
 					subBtn.Children(func() {
-						stackedSubagentLogos(c, p, row.key+"/subs-logos", subs, 15, 3)
+						stackedSubagentLogos(p, row.key+"/subs-logos", subs, 15, 3)
 						subTxt := fmt.Sprintf("%d %s", len(subs), s.tr("subagents"))
 						if !zh && len(subs) == 1 {
 							subTxt = "1 subagent"
 						}
-						ui.Text(c, subTxt).FontSize(11).FontWeight(580).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
+
+						ui.Text(subTxt).Style(style.FontSize(11), style.FontWeight(580), style.FontFeatures("tnum"), style.TextColor(p.TextMuted), style.SingleLine(true))
 					}).OnClick(func() {
-						s.subagentPanelOpen = !s.subagentPanelOpen
+						s.setSubagentPanelOpen(!rx.subagentPanelOpen.Peek())
 					})
-					overlay.Tooltip(c, subBtn, s.tr("Toggle subagents panel"), overlay.TooltipProps{})
+					overlay.Tooltip(subBtn, s.tr("Toggle subagents panel"), overlay.TooltipProps{})
 				}
 			})
 		} else {
-			avatar := ui.Box(c).Size(22, 22).Radius(7).Center().Shrink(0).
-				Background(p.SurfaceRaised).Border(1, p.Border)
+			avatar := ui.Box().Style(style.Width(22), style.Height(22)).Style(style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Background(p.SurfaceRaised), style.BorderWidth(1), style.BorderColor(p.Border))
 			avatar.Children(func() {
-				runtimeLogoTinted(c, t.Runtime, 13.5, p.Text)
+				runtimeLogoTinted(t.Runtime, 13.5, p.Text)
 			})
-			ui.Icon(c, kubai.TriangleAlert()).Size(13.5, 13.5).FontSize(13.5).TextColor(p.Warning).Shrink(0)
-			ui.Text(c, agentTitle+" · "+s.state(run.State)).FontSize(12.5).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+
+			ui.Icon(kubai.TriangleAlert()).Style(style.Width(13.5), style.Height(13.5)).Style(style.FontSize(13.5), style.TextColor(p.Warning), style.NoShrink(true))
+
+			ui.Text(agentTitle+" · "+s.state(run.State)).Style(style.FontSize(12.5), style.FontWeight(540), style.TextColor(p.TextMuted), style.SingleLine(true))
 		}
-		s.turnHooks(c, p, row.key, row.hooks, active)
-		s.turnWarnings(c, p, row.key, row.warnings)
+		s.turnHooks(v, row.key, row.hooks, active)
+		s.turnWarnings(p, row.key, row.warnings)
 
 		if active {
 			hairline := p.BorderSubtle
 			if p.Dark {
 				hairline = p.Border.Alpha(0.68)
 			}
-			ui.Box(c).Grow(1).MinWidth(16).Height(1).Background(hairline)
+
+			ui.Box().Style(style.Grow(1), style.MinWidth(16), style.Height(1), style.Background(hairline))
 		} else {
-			ui.Spacer(c)
+			ui.Spacer()
 		}
 
-		if hasLiveUsage && (liveUsage.TokensPerSec > 0 || liveUsage.OutputTokens > 0) {
-			livePill := ui.Row(c.Key("live-speed-"+run.ID)).Height(24).Padding(0, 8).Gap(6).Radius(7).
-				AlignItems(ui.Center).Shrink(0).Background(p.Surface).Border(1, p.BorderSubtle)
-			sessionSnap := false
-			scrolling := false
-			if v := s.sessions[run.ThreadID]; v != nil {
-				sessionSnap = v.snapStreamOnEnter
-				scrolling = c.Now().Before(v.scrollUntil)
-			}
-			snapLive := s.bgResumeSnap || sessionSnap || scrolling || c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-			var animTPS float64
-			var animOut int64
-			if snapLive {
-				animTPS = float64(livePill.Jump("live-tps", float32(liveUsage.TokensPerSec)))
-				animOut = int64(livePill.Jump("live-out", float32(liveUsage.OutputTokens)) + 0.5)
-			} else {
-				animTPS = float64(livePill.Spring("live-tps", float32(liveUsage.TokensPerSec), ui.SpringOptions{
-					Duration:  220 * time.Millisecond,
-					Bounce:    0.04,
-					Precision: 0.1,
-				}))
-				animOut = int64(livePill.Spring("live-out", float32(liveUsage.OutputTokens), ui.SpringOptions{
-					Duration:  220 * time.Millisecond,
-					Bounce:    0.04,
-					Precision: 0.5,
-				}) + 0.5)
-			}
-			if animTPS < 0 {
-				animTPS = 0
-			}
-			if animOut < 0 {
-				animOut = 0
-			}
-			effTier := domain.EffectiveServiceTier(domain.ServiceTier(liveUsage.ServiceTier), domain.TierStandard)
-			livePill.Children(func() {
-				ui.Box(c).Size(5.5, 5.5).Radius(3).Background(p.Success).Shrink(0)
-				if animTPS > 0 {
-					ui.Text(c, formatSpeedTPS(animTPS)).Font(p.CodeFont).FontFeatures("tnum").
-						FontSize(11).FontWeight(580).TextColor(p.TextMuted).SingleLine()
-				}
-				if animOut > 0 {
-					if animTPS > 0 {
-						ui.Text(c, "·").FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-					}
-					ui.Text(c, formatTokenCount(animOut)+" tok").Font(p.CodeFont).FontFeatures("tnum").
-						FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-				}
-				if effTier != domain.TierStandard {
-					_, _, tierFg, tierIc := speedTierColors(p, effTier)
-					ui.Box(c).Width(1).Height(10).Background(p.Border).Shrink(0)
-					ui.Row(c).Gap(3.5).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Icon(c, tierIc).Size(10.5, 10.5).FontSize(10.5).TextColor(tierFg).Shrink(0)
-						ui.Text(c, s.speedTierLabel(effTier)).FontSize(10.5).FontWeight(580).TextColor(tierFg).SingleLine()
-					})
-				}
-			})
-			if tip := s.formatUsageTooltip(liveUsage); tip != "" {
-				overlay.Tooltip(c, livePill, tip, overlay.TooltipProps{})
-			}
-		}
+		s.liveUsagePill(v, run.ID)
 
 		if run.State == domain.NeedsReconcile {
-			lobeBtn(c, p, "ack-reconcile", s.tr("Acknowledge unknown result"), btnOpts{
+			lobeBtn(p, "ack-reconcile", s.tr("Acknowledge unknown result"), btnOpts{
 				Variant: action.Default,
 				Size:    ltheme.Small,
 				Icon:    kubai.TriangleAlert(),
@@ -216,89 +161,166 @@ func (s *desktop) liveStatusRow(c *ui.Context, p palette, t domain.Thread, v *se
 	})
 }
 
-type turnWarningsState struct {
-	open, pinned, dismissed bool
-	closeAt                 time.Time
-}
-
-func (s *desktop) turnWarnings(c *ui.Context, p palette, key string, messages []string) {
-	if len(messages) == 0 {
-		return
-	}
-	icon := ui.ButtonBase(c.Key(key+"/warnings")).Label(s.tr("Warning")).
-		Size(22, 19).Radius(5).Center().Shrink(0).Cursor(ui.CursorPointer)
-	state := ui.Local(icon, "warnings", func() turnWarningsState { return turnWarningsState{} })
-	hovered := icon.Hovered()
-	if !hovered {
-		state.dismissed = false
-	}
-	if icon.Clicked() {
-		state.pinned = !state.pinned
-		state.open = state.pinned
-		state.dismissed = !state.pinned
-	}
-	if hovered && !state.dismissed {
-		state.open = true
-	}
-	if hovered || state.open || icon.FocusVisible() {
-		icon.Background(p.Warning.Alpha(0.12))
-	}
-	icon.Children(func() {
-		icFg := p.Warning.Alpha(0.84)
-		if hovered || state.open {
-			icFg = p.Warning
-		}
-		ui.Icon(c, kubai.TriangleAlert()).FontSize(12.5).TextColor(icFg)
+func (s *desktop) liveUsagePill(v *sessionView, runID string) {
+	c := ui.Current()
+	vrx := v.rxInit()
+	revision := ui.NewMemo(func() uint64 {
+		_ = vrx.historyRev.Get()
+		return v.usageRevision
 	})
-
-	panel := ui.PopoverBase(c.Key(key+"/warning-popover"), icon, &state.open, func(panel ui.Element) {
-		width, height := c.Size()
-		panel.AttachTo(icon, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 5, 0).AttachedOrigin().
-			Width(min(400, max(0, width-20))).Padding(5).Radius(12).Clip().
-			Material(liquidPopoverMaterial(p, false)).Border(1, liquidGlassBorder(p)).
-			Shadow(0, 12, 30, 0, liquidGlassShadow(p)).Transition(s.upwardPopupTransition(c))
-		ui.Scroll(c.Key(key + "/warning-list")).Label(s.tr("Warnings in this turn")).
-			MaxHeight(min(280, max(0, height-48))).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).KeepScrollbars(true).Children(func() {
-			ui.Column(c).FillWidth().Children(func() {
-				for i, message := range messages {
-					if i > 0 {
-						ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-					}
-					ui.Text(c, message).FillWidth().Padding(7, 8).
-						FontSize(12).LineHeight(1.4).TextColor(p.Text).Selectable()
+	usage := ui.NewMemo(func() domain.UsageMetrics {
+		_ = revision.Get()
+		m, _ := usageForRun(v.history, runID)
+		return m
+	})
+	ui.Show(func() bool {
+		m := usage.Get()
+		return m.TokensPerSec > 0 || m.OutputTokens > 0
+	}, func() {
+		st := ui.Row().Key("live-speed-"+runID).Style(
+			style.Height(24), style.Padding(0, 8), style.Gap(6), style.Radius(7), style.Align(style.Center), style.NoShrink(true),
+			style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+				return style.Of(style.Background(p.Surface), style.BorderColor(p.BorderSubtle))
+			}),
+		)
+		spring := ui.Animation{Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.04, Precision: 0.1}}
+		tps := ui.NewAnimated(float32(usage.Peek().TokensPerSec), spring)
+		output := ui.NewAnimated(float32(usage.Peek().OutputTokens), spring)
+		ui.Watch(usage.Get, func(m, _ domain.UsageMetrics) {
+			if s.snapTimelineStream(v, c.Now()) || v.timelineScrolling(c.Now()) || s.reduceMotionPeek() {
+				tps.Jump(float32(m.TokensPerSec))
+				output.Jump(float32(m.OutputTokens))
+			} else {
+				tps.Set(float32(m.TokensPerSec))
+				output.Set(float32(m.OutputTokens))
+			}
+		})
+		st.Children(func() {
+			ui.Box().Style(style.Width(5.5), style.Height(5.5), style.Radius(3),
+				style.Background(s.palColor(func(p palette) style.Color { return p.Success })), style.NoShrink(true))
+			font := style.Font(func() string { return s.pal().CodeFont })
+			ui.Show(func() bool { return usage.Get().TokensPerSec > 0 }, func() {
+				ui.Text(func() string { return formatSpeedTPS(float64(max(0, tps.Get()))) }).Style(font,
+					style.FontFeatures("tnum"), style.FontSize(11), style.FontWeight(580),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true))
+			})
+			ui.Show(func() bool { return usage.Get().OutputTokens > 0 }, func() {
+				fg := style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle }))
+				ui.Show(func() bool { return usage.Get().TokensPerSec > 0 }, func() {
+					ui.Text("·").Style(style.FontSize(10.5), fg, style.SingleLine(true))
+				})
+				ui.Text(func() string { return formatTokenCount(int64(max(0, output.Get())+0.5)) + " tok" }).
+					Style(font, style.FontFeatures("tnum"), style.FontSize(10.5), fg, style.SingleLine(true))
+			})
+			ui.DynamicOn(func() domain.ServiceTier {
+				return domain.EffectiveServiceTier(domain.ServiceTier(usage.Get().ServiceTier), domain.TierStandard)
+			}, func(tier domain.ServiceTier) {
+				if tier != domain.TierStandard {
+					ui.Dynamic(func() {
+						p := s.pal()
+						_ = s.rxInit().language.Get()
+						ui.Box().Style(style.Width(1), style.Height(10), style.Background(p.Border), style.NoShrink(true))
+						s.speedTierBadge(p, tier)
+					})
 				}
 			})
 		})
+		overlay.Tooltip(st, func() string {
+			_ = s.rxInit().language.Get()
+			return s.formatUsageTooltip(usage.Get())
+		}, overlay.TooltipProps{})
 	})
-	panelHovered := panel.Hovered()
-	switch {
-	case panel.Dismissed():
-		*state = turnWarningsState{dismissed: hovered}
-		c.After(0)
-	case !state.open || state.pinned || hovered || panelHovered:
-		state.closeAt = time.Time{}
-	default:
-		now := c.Now()
-		if state.closeAt.IsZero() {
-			// Leave a short gap for the pointer to move from the icon into the panel.
-			state.closeAt = now.Add(180 * time.Millisecond)
-		}
-		remaining := state.closeAt.Sub(now)
-		if remaining <= 0 {
-			state.open = false
-		}
-		c.After(max(0, remaining))
-	}
-	icon.Expanded(state.open)
 }
 
-func (s *desktop) foldedPreambleEntry(c *ui.Context, t domain.Thread, e domain.Entry) {
+func (s *desktop) turnWarnings(_ palette, key string, messages []string) {
+	if len(messages) == 0 {
+		return
+	}
+	c := ui.Current()
+	open := ui.NewSignal(false)
+	var overIcon, overPanel, pinned, dismissed bool
+	var closeTimer func()
+	cancelClose := func() {
+		if closeTimer != nil {
+			closeTimer()
+			closeTimer = nil
+		}
+	}
+	ui.OnCleanup(cancelClose)
+	delayClose := func() {
+		cancelClose()
+		if open.Peek() && !overIcon && !overPanel && !pinned {
+			closeTimer = c.After(180*time.Millisecond, func() {
+				closeTimer = nil
+				open.Set(false)
+			})
+		}
+	}
+	ui.Watch(open.Get, func(on, _ bool) {
+		if !on {
+			cancelClose()
+			overPanel, pinned, dismissed = false, false, overIcon
+		}
+	})
+	icon := ui.ButtonBase().Key(key+"/warnings").Label(s.trSig("Warning")).Style(
+		style.Width(22), style.Height(19), style.Radius(5), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+		s.palStyle(func(p palette) style.Attr {
+			highlight := style.Of(style.Background(p.Warning.Alpha(0.12)), style.TextColor(p.Warning))
+			return style.Of(style.TextColor(p.Warning.Alpha(0.84)), style.Hover(highlight), style.FocusVisible(highlight), style.When(open, highlight))
+		}),
+	).OnHover(func(in bool) {
+		overIcon = in
+		if in {
+			cancelClose()
+			if !dismissed {
+				open.Set(true)
+			}
+		} else {
+			dismissed = false
+			delayClose()
+		}
+	}).OnClick(func() {
+		pinned = !pinned
+		open.Set(pinned)
+	})
+	icon.Children(func() { ui.Icon(kubai.TriangleAlert()).Style(style.FontSize(12.5)) })
+	ui.PopoverBase(icon, open, func(panel ui.Element) {
+		panel.Key(key+"/warning-popover").Style(
+			style.Width(func() float32 { return min(400, max(0, c.Size().Get().Width-20)) }),
+			style.Padding(5), style.Radius(12), style.Overflow(style.Clip), style.BorderWidth(1),
+			s.palStyle(func(p palette) style.Attr {
+				return style.Of(style.BorderColor(liquidGlassBorder(p)), style.Shadow(style.BoxShadow{Y: 12, Blur: 30, Color: liquidGlassShadow(p)}), s.upwardPopupTransition())
+			}),
+		).MaterialFunc(func() ui.Material { return liquidPopoverMaterial(s.pal(), false) }).OnHover(func(in bool) {
+			overPanel = in
+			delayClose()
+		})
+		panel.Children(func() {
+			ui.ScrollView().Key(key+"/warning-list").Label(s.trSig("Warnings in this turn")).Style(
+				style.MaxHeight(func() float32 { return min(280, max(0, c.Size().Get().Height-48)) }),
+				style.Width(style.Fill), style.Padding(0, scrollbarCompactGutter, 0, 0),
+			).ScrollbarInsets(style.Pad(2, 0, 2, 0)).KeepScrollbars(true).Children(func() {
+				ui.Column().Style(style.Width(style.Fill)).Children(func() {
+					for i, message := range messages {
+						if i > 0 {
+							ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(s.palColor(func(p palette) style.Color { return p.BorderSubtle })))
+						}
+						ui.Text(message).Style(style.Width(style.Fill), style.Padding(7, 8), style.FontSize(12), style.LineHeight(1.4),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text }))).Selectable()
+					}
+				})
+			})
+		})
+	}, ui.Placement{Side: ui.SideTop, Offset: 5})
+}
+
+func (s *desktop) foldedPreambleEntry(t domain.Thread, e domain.Entry) {
 	body := strings.TrimSpace(e.Text)
 	if body == "" {
 		return
 	}
-	ui.Column(c.Key("folded-asst-"+e.ID)).FillWidth().MinWidth(0).Padding(4, 2).Children(func() {
-		s.chatMarkdown(c, t, e.ID+"/folded-md", body, lmarkdown.MarkdownProps{
+	ui.Column().Key("folded-asst-"+e.ID).Style(style.Width(style.Fill), style.MinWidth(0), style.Padding(4, 2)).Children(func() {
+		s.chatMarkdown(t, e.ID+"/folded-md", body, lmarkdown.MarkdownProps{
 			Variant:    lmarkdown.Chat,
 			FontSize:   13,
 			LineHeight: 1.5,
@@ -306,89 +328,114 @@ func (s *desktop) foldedPreambleEntry(c *ui.Context, t domain.Thread, e domain.E
 	})
 }
 
-func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sessionView, queued []domain.Run) {
-	dashedBorder := p.BorderStrong
-	if !p.Dark {
-		dashedBorder = ui.RGB(0xC6, 0xCA, 0xD2)
+func (s *desktop) queuedStack(thread func() domain.Thread, v *sessionView, queued func() []domain.Run) {
+	id := ui.Untrack(thread).ID
+	vrx := v.rxInit()
+	expanded := func() bool { return !vrx.queueCollapsed.Get() || len(queued()) == 1 }
+	collapsed := func() bool { return !expanded() }
+	type queueItem struct {
+		run       domain.Run
+		timestamp string
 	}
-	bubbleBg := p.Surface.Alpha(0.45)
-	if !p.Dark {
-		bubbleBg = p.Canvas
-	}
-
-	reduceMotion := s.reduceMotion(c)
-	stackCol := ui.Column(c.Key("queue-stack-col-" + t.ID)).FillWidth().AlignItems(ui.End).Gap(10)
-	expanded := !(v.queueCollapsed && len(queued) > 1)
-	expProg := s.animatedDisclosureProgress(stackCol, "queue-stack-exp", expanded, reduceMotion)
-
-	stackCol.Children(func() {
-		if len(queued) > 1 {
-			s.animatedDisclosureBody(c, stackCol, "queue-summary-"+t.ID, !expanded, 1-expProg, func() {
-				ui.Column(c).FillWidth().AlignItems(ui.End).Children(func() {
-					summary := ui.ButtonBase(c.Key("queue-collapsed-summary")).Label(s.tr("Expand")).
-						MaxWidth(580).Padding(9, 14).Radius(16).Gap(8).AlignItems(ui.Center).
-						Background(bubbleBg).Border(1, dashedBorder).BorderStyle(ui.BorderDashed).
-						Cursor(ui.CursorPointer).Transition(p.Transition)
-					v.animateSentMessage(c, summary, queued[len(queued)-1].ID)
-					if summary.Hovered() {
-						summary.Background(p.SurfaceHover.Alpha(0.75))
-					}
-					summary.Children(func() {
-						ui.Icon(c, kubai.Clock()).FontSize(13).TextColor(p.TextMuted).Shrink(0)
-						ui.Text(c, fmt.Sprintf("%d %s", len(queued), s.tr("queued messages"))).
-							FontSize(12.5).FontWeight(560).TextColor(p.TextMuted).SingleLine().Shrink(0)
-						rawPreview := queued[0].Input
-						if pm, ok := domain.ParsePeerMessage(rawPreview); ok {
-							sender, _, _, _ := s.resolvePeerSender(pm, "")
-							rawPreview = fmt.Sprintf("[%s · %s] %s", s.tr("Peer session"), sender, pm.Body)
-						}
-						if preview := strings.TrimSpace(strings.ReplaceAll(rawPreview, "\n", " ")); preview != "" {
-							ui.Text(c, "·").FontSize(12).TextColor(p.TextSubtle).Shrink(0)
-							ui.Text(c, preview).FontSize(12.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(300)
-						}
-					}).OnClick(func() { v.queueCollapsed = false })
-				})
-			})
-		}
-
-		s.animatedDisclosureBody(c, stackCol, "queue-items-"+t.ID, expanded, expProg, func() {
-			ui.Column(c).FillWidth().AlignItems(ui.End).Gap(10).Children(func() {
-				prevMinute := ""
-				for i, item := range queued {
-					r := item
-					ts := ""
-					if !r.CreatedAt.IsZero() {
-						hhmm := r.CreatedAt.Local().Format("15:04")
-						if i == 0 || hhmm != prevMinute {
-							ts = hhmm
-						}
-						prevMinute = hhmm
-					}
-					s.queuedMessageItem(c, p, t, v, r, ts, bubbleBg, dashedBorder)
+	stack := ui.Column().Key("queue-stack-col-"+id).Style(style.Width(style.Fill), style.Align(style.End), style.Gap(10))
+	stack.Children(func() {
+		s.animatedDisclosure("queue-summary-"+id, collapsed, s.reduceMotion, func() {
+			ui.Dynamic(func() {
+				runs := queued()
+				if len(runs) > 0 {
+					_ = s.rxInit().language.Get()
+					s.queuedSummary(s.pal(), v, runs)
 				}
 			})
 		})
-
-		if len(queued) > 1 {
-			ui.Row(c).FillWidth().Justify(ui.End).Padding(0, 4).Children(func() {
-				toggleKey := "queue-collapse-btn"
-				toggleLbl := s.tr("Collapse")
-				if !expanded {
-					toggleKey = "queue-expand-btn"
-					toggleLbl = s.tr("Expand")
-				}
-				btn := ui.ButtonBase(c.Key(toggleKey)).Label(toggleLbl).
-					Height(22).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Transition(p.Transition)
-				if btn.Hovered() {
-					btn.Background(p.SurfaceHover)
-				}
-				btn.Children(func() {
-					ui.Text(c, toggleLbl).FontSize(12).TextColor(p.TextMuted).SingleLine()
-					ui.Icon(c, kubai.ChevronDown()).FontSize(13).TextColor(p.TextMuted).Shrink(0).Rotate(180 * expProg)
-				}).OnClick(func() { v.queueCollapsed = !v.queueCollapsed })
+		s.animatedDisclosure("queue-items-"+id, expanded, s.reduceMotion, func() {
+			ui.Column().Style(style.Width(style.Fill), style.Align(style.End), style.Gap(10)).Children(func() {
+				ui.For(func() []queueItem {
+					runs := queued()
+					rows := make([]queueItem, 0, len(runs))
+					prevMinute := ""
+					for _, run := range runs {
+						text := ""
+						if !run.CreatedAt.IsZero() {
+							minute := run.CreatedAt.Local().Format("15:04")
+							if minute != prevMinute {
+								text = minute
+							}
+							prevMinute = minute
+						}
+						rows = append(rows, queueItem{run, text})
+					}
+					return rows
+				}, func(item queueItem) string { return item.run.ID }, func(item queueItem) {
+					ui.Dynamic(func() {
+						p, t := s.pal(), thread()
+						_ = s.rxInit().language.Get()
+						_ = s.rxInit().runsRev.Get()
+						bg, border := queuedBubbleColors(p)
+						s.queuedMessageItem(p, t, v, item.run, item.timestamp, bg, border)
+					})
+				})
 			})
-		}
+		})
+		ui.Show(func() bool { return len(queued()) > 1 }, func() {
+			label := func() string {
+				if collapsed() {
+					return s.trSig("Expand")()
+				}
+				return s.trSig("Collapse")()
+			}
+			ui.Row().Style(style.Width(style.Fill), style.Justify(style.End), style.Padding(0, 4)).Children(func() {
+				ui.DynamicOn(expanded, func(on bool) {
+					key := "queue-expand-btn"
+					if on {
+						key = "queue-collapse-btn"
+					}
+					btn := ui.ButtonBase().Key(key).Label(label).Expanded(expanded).Style(
+						style.Height(22), style.Padding(0, 6), style.Gap(4), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer),
+						s.palStyle(func(p palette) style.Attr {
+							return style.Of(style.TextColor(p.TextMuted), style.Hover(style.Background(p.SurfaceHover)), p.TransitionAttr)
+						}),
+					)
+					btn.Children(func() {
+						ui.Text(label).Style(style.FontSize(12), style.SingleLine(true))
+						ui.Icon(kubai.ChevronDown()).Style(style.FontSize(13), style.NoShrink(true), style.Rotate(180*boolToF32(on)))
+					}).OnClick(func() { v.setQueueCollapsed(on) })
+				})
+			})
+		})
+	})
+}
+
+func queuedBubbleColors(p palette) (bg, border style.Color) {
+	if !p.Dark {
+		return p.Canvas, style.RGB(0xC6, 0xCA, 0xD2)
+	}
+	return p.Surface.Alpha(0.45), p.BorderStrong
+}
+
+func (s *desktop) queuedSummary(p palette, v *sessionView, queued []domain.Run) {
+	bg, border := queuedBubbleColors(p)
+	ui.Column().Style(style.Width(style.Fill), style.Align(style.End)).Children(func() {
+		summary := ui.ButtonBase().Key("queue-collapsed-summary").Label(s.trSig("Expand")).Style(
+			style.MaxWidth(580), style.Padding(9, 14), style.Radius(16), style.Gap(8), style.Align(style.Center),
+			style.Background(bg), style.BorderWidth(1), style.BorderColor(border), style.BorderStyle(style.Dashed), style.Cursor(style.CursorPointer),
+			style.Hover(style.Background(p.SurfaceHover.Alpha(0.75))), p.TransitionAttr,
+		)
+		v.animateSentMessage(summary, queued[len(queued)-1].ID)
+		summary.Children(func() {
+			ui.Icon(kubai.Clock()).Style(style.FontSize(13), style.TextColor(p.TextMuted), style.NoShrink(true))
+			ui.Textf("%d %s", len(queued), s.tr("queued messages")).
+				Style(style.FontSize(12.5), style.FontWeight(560), style.TextColor(p.TextMuted), style.SingleLine(true), style.NoShrink(true))
+			raw := queued[0].Input
+			if pm, ok := domain.ParsePeerMessage(raw); ok {
+				sender, _, _, _ := s.resolvePeerSender(pm, "")
+				raw = fmt.Sprintf("[%s · %s] %s", s.tr("Peer session"), sender, pm.Body)
+			}
+			if preview := strings.TrimSpace(strings.ReplaceAll(raw, "\n", " ")); preview != "" {
+				ui.Text("·").Style(style.FontSize(12), style.TextColor(p.TextSubtle), style.NoShrink(true))
+				ui.Text(preview).Style(style.FontSize(12.5), style.TextColor(p.TextSubtle), style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(300))
+			}
+		}).OnClick(func() { v.setQueueCollapsed(false) })
 	})
 }
 
@@ -397,85 +444,85 @@ func (s *desktop) queuedStack(c *ui.Context, p palette, t domain.Thread, v *sess
 // ambient lift, crisp specular rim, and directional glass bevel.
 func styleUserMessageBubble(bubble ui.Element, p palette) float32 {
 	if !p.Nebula {
-		bubble.Background(p.MessageSurface).Border(1, p.MessageBorder)
+		bubble.Style(style.Background(p.MessageSurface), style.BorderWidth(1), style.BorderColor(p.MessageBorder))
 		return 18
 	}
 	const rad = radiusShell
-	bubble.Radius(rad, rad, radiusBadge, rad).Draw(func(pt *ui.Painter, r ui.Rect) {
+	bubble.Style(style.Radius(rad, rad, radiusBadge, rad)).Draw(func(pt *ui.Painter, r ui.Rect) {
 		if glassIsSolid(p.GlassLevel) || pt.Preferences().ReduceTransparency {
 			pt.Fill(r, p.MessageSurface, rad)
-			pt.Stroke(r, p.MessageBorder, rad, 1)
+			pt.Border(r, p.MessageBorder, 1, rad)
 			return
 		}
 		switch {
 		case p.Mono:
 			if p.Dark {
-				pt.Shadow(r, rad, 0, 4, 14, 0, ui.RGBA(0, 0, 0, 0.30))
+				pt.Shadow(r, rad, 0, 4, 14, 0, style.RGBA(0, 0, 0, 0.30))
 				pt.FillGradient(r, ui.LinearGradient{
 					Angle: 138,
 					Stops: []ui.GradientStop{
-						{Color: ui.RGBA(255, 255, 255, 0.095), At: 0},
-						{Color: ui.RGBA(255, 255, 255, 0.055), At: 1},
+						{Color: style.RGBA(255, 255, 255, 0.095), At: 0},
+						{Color: style.RGBA(255, 255, 255, 0.055), At: 1},
 					},
 				}, rad)
-				pt.Stroke(r, ui.RGBA(255, 255, 255, 0.15), rad, 1)
+				pt.Border(r, style.RGBA(255, 255, 255, 0.15), 1, rad)
 			} else {
-				pt.Shadow(r, rad, 0, 4, 14, 0, ui.RGBA(18, 24, 34, 0.075))
+				pt.Shadow(r, rad, 0, 4, 14, 0, style.RGBA(18, 24, 34, 0.075))
 				pt.FillGradient(r, ui.LinearGradient{
 					Angle: 138,
 					Stops: []ui.GradientStop{
-						{Color: ui.RGBA(255, 255, 255, 0.72), At: 0},
-						{Color: ui.RGBA(236, 241, 244, 0.56), At: 1},
+						{Color: style.RGBA(255, 255, 255, 0.72), At: 0},
+						{Color: style.RGBA(236, 241, 244, 0.56), At: 1},
 					},
 				}, rad)
-				pt.Stroke(r, ui.RGBA(255, 255, 255, 0.86), rad, 1)
+				pt.Border(r, style.RGBA(255, 255, 255, 0.86), 1, rad)
 			}
 		case p.Spring:
 			if p.Dark {
-				pt.Shadow(r, rad, 0, 4, 14, 0, ui.RGBA(0, 0, 0, 0.30))
+				pt.Shadow(r, rad, 0, 4, 14, 0, style.RGBA(0, 0, 0, 0.30))
 				pt.FillGradient(r, ui.LinearGradient{
 					Angle: 136,
 					Stops: []ui.GradientStop{
-						{Color: ui.RGBA(46, 152, 140, 0.20), At: 0},
-						{Color: ui.RGBA(203, 178, 125, 0.12), At: 1},
+						{Color: style.RGBA(46, 152, 140, 0.20), At: 0},
+						{Color: style.RGBA(203, 178, 125, 0.12), At: 1},
 					},
 				}, rad)
-				pt.Stroke(r, ui.RGBA(218, 248, 242, 0.19), rad, 1)
+				pt.Border(r, style.RGBA(218, 248, 242, 0.19), 1, rad)
 			} else {
-				pt.Shadow(r, rad, 0, 4, 14, 0, ui.RGBA(22, 88, 82, 0.085))
+				pt.Shadow(r, rad, 0, 4, 14, 0, style.RGBA(22, 88, 82, 0.085))
 				pt.FillGradient(r, ui.LinearGradient{
 					Angle: 136,
 					Stops: []ui.GradientStop{
-						{Color: ui.RGBA(244, 254, 250, 0.82), At: 0},
-						{Color: ui.RGBA(228, 247, 241, 0.68), At: 0.56},
-						{Color: ui.RGBA(252, 246, 234, 0.64), At: 1},
+						{Color: style.RGBA(244, 254, 250, 0.82), At: 0},
+						{Color: style.RGBA(228, 247, 241, 0.68), At: 0.56},
+						{Color: style.RGBA(252, 246, 234, 0.64), At: 1},
 					},
 				}, rad)
-				pt.Stroke(r, ui.RGBA(255, 255, 255, 0.88), rad, 1)
+				pt.Border(r, style.RGBA(255, 255, 255, 0.88), 1, rad)
 			}
 		default:
 			// Nebula Glass
 			if p.Dark {
-				pt.Shadow(r, rad, 0, 4, 14, 0, ui.RGBA(0, 0, 0, 0.30))
+				pt.Shadow(r, rad, 0, 4, 14, 0, style.RGBA(0, 0, 0, 0.30))
 				pt.FillGradient(r, ui.LinearGradient{
 					Angle: 136,
 					Stops: []ui.GradientStop{
-						{Color: ui.RGBA(139, 92, 246, 0.22), At: 0},
-						{Color: ui.RGBA(56, 189, 248, 0.13), At: 1},
+						{Color: style.RGBA(139, 92, 246, 0.22), At: 0},
+						{Color: style.RGBA(56, 189, 248, 0.13), At: 1},
 					},
 				}, rad)
-				pt.Stroke(r, ui.RGBA(232, 226, 255, 0.19), rad, 1)
+				pt.Border(r, style.RGBA(232, 226, 255, 0.19), 1, rad)
 			} else {
-				pt.Shadow(r, rad, 0, 4, 14, 0, ui.RGBA(46, 32, 118, 0.085))
+				pt.Shadow(r, rad, 0, 4, 14, 0, style.RGBA(46, 32, 118, 0.085))
 				pt.FillGradient(r, ui.LinearGradient{
 					Angle: 136,
 					Stops: []ui.GradientStop{
-						{Color: ui.RGBA(248, 246, 255, 0.84), At: 0},
-						{Color: ui.RGBA(234, 230, 254, 0.68), At: 0.56},
-						{Color: ui.RGBA(228, 244, 254, 0.62), At: 1},
+						{Color: style.RGBA(248, 246, 255, 0.84), At: 0},
+						{Color: style.RGBA(234, 230, 254, 0.68), At: 0.56},
+						{Color: style.RGBA(228, 244, 254, 0.62), At: 1},
 					},
 				}, rad)
-				pt.Stroke(r, ui.RGBA(255, 255, 255, 0.88), rad, 1)
+				pt.Border(r, style.RGBA(255, 255, 255, 0.88), 1, rad)
 			}
 		}
 		paintLiquidGlassBevel(pt, r, rad, p, false)
@@ -484,11 +531,13 @@ func styleUserMessageBubble(bubble ui.Element, p palette) float32 {
 }
 
 func (s *desktop) queuedMessageItem(
-	c *ui.Context, p palette, t domain.Thread, v *sessionView,
+	p palette, t domain.Thread, v *sessionView,
 	r domain.Run, timestamp string,
-	bubbleBg, dashedBorder ui.Color,
+	bubbleBg, dashedBorder style.Color,
 ) {
-	item := ui.Column(c.Key("queued-item-" + r.ID)).FillWidth().AlignItems(ui.End).Gap(4)
+	c := ui.Current()
+	vrx := v.rxInit()
+	item := ui.Column().Key("queued-item-"+r.ID).Style(style.Width(style.Fill), style.Align(style.End), style.Gap(4))
 	active, hasActive := s.active(t.ID)
 	promotion := app.QueuePromotionFor(r, t, active)
 	sendNowTip := s.tr("Move to front of queue")
@@ -501,202 +550,199 @@ func (s *desktop) queuedMessageItem(
 	// When a message was just sent on an idle thread, Claim() promotes it from Queued -> Dispatching
 	// within ~15ms. Render it directly in its settled solid user-bubble look during that brief window
 	// so large image bubbles never flash a dashed queue card + action bar before solidifying.
-	seamlessImmediate := r.ID == v.sentMessage.runID && v.sentMessage.expectImmediate && !hasActive &&
-		!v.sentMessage.acceptedAt.IsZero() && time.Since(v.sentMessage.acceptedAt) < 500*time.Millisecond
+	launch := v.sentMessage
+	remaining := 500*time.Millisecond - time.Since(launch.acceptedAt)
+	seamlessImmediate := ui.NewSignal(r.ID == launch.runID && launch.expectImmediate && !hasActive && remaining > 0)
+	if seamlessImmediate.Peek() {
+		ui.OnCleanup(c.After(remaining, func() { seamlessImmediate.Set(false) }))
+	}
 	item.Children(func() {
-		if seamlessImmediate {
-			txt := strings.TrimSpace(r.Input)
-			hasAtts := len(r.Attachments) > 0
-			bubble := ui.Column(c.Key("queued-imm-"+r.ID)).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
-			sentActive, sentProg := v.animateSentMessage(c, bubble, r.ID)
-			sheenRad := styleUserMessageBubble(bubble, p)
-			if hasAtts && txt == "" && len(r.Skills) == 0 && len(r.Delegations) == 0 {
-				bubble.Padding(6).Radius(14)
-				sheenRad = 14
-			} else if hasAtts {
-				bubble.Padding(7, 7, 10, 7).Radius(16, 16, 6, 16)
-				sheenRad = 14
-			}
-			if sentActive && !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
-				paintBubbleLaunchSheen(bubble, p, sheenRad, sentProg, false)
-			}
-			bubble.Children(func() {
-				s.messageDelegationBadges(c, p, "q-"+r.ID, r.Delegations)
-				if len(r.Skills) > 0 {
-					s.messageSkillBadges(c, p, "q-"+r.ID, r.Skills)
+		ui.Dynamic(func() {
+			if seamlessImmediate.Get() {
+				txt := strings.TrimSpace(r.Input)
+				hasAtts := len(r.Attachments) > 0
+				bubble := ui.Column().Key("queued-imm-"+r.ID).Style(style.Gap(8), style.MinWidth(0), style.MaxWidth(580), style.Padding(10, 15), style.Radius(18, 18, 6, 18))
+				sentProg := v.animateSentMessage(bubble, r.ID)
+				sheenRad := styleUserMessageBubble(bubble, p)
+				if hasAtts && txt == "" && len(r.Skills) == 0 && len(r.Delegations) == 0 {
+					bubble.Style(style.Padding(6), style.Radius(14))
+					sheenRad = 14
+				} else if hasAtts {
+					bubble.Style(style.Padding(7, 7, 10, 7), style.Radius(16, 16, 6, 16))
+					sheenRad = 14
 				}
-				if hasAtts {
-					s.messageAttachmentGrid(c, p, "q-"+r.ID, r.Attachments)
-				}
-				if txt != "" {
-					qTxtKey := r.ID + "/q-txt"
-					txtWrap := ui.Column(c.Key(qTxtKey + "-wrap"))
+				s.paintBubbleLaunchSheen(bubble, sheenRad, sentProg, false)
+				bubble.Children(func() {
+					s.messageDelegationBadges(p, "q-"+r.ID, r.Delegations)
+					if len(r.Skills) > 0 {
+						s.messageSkillBadges(p, "q-"+r.ID, r.Skills)
+					}
 					if hasAtts {
-						txtWrap.Padding(0, 6)
+						s.messageAttachmentGrid(p, "q-"+r.ID, r.Attachments)
 					}
-					var txtEl ui.Element
-					txtWrap.Children(func() {
-						txtEl = ui.Text(c.Key(qTxtKey), txt).FontSize(p.ChatFontSize).LineHeight(1.56).TextColor(p.Text).Selectable()
-						s.renderMessageAnnotationPins(c, p, t.ID, qTxtKey, txtWrap)
-					})
-					s.attachSelectableTextMenu(c, p, txtEl, t.ID, qTxtKey, txt)
-				}
-			})
-			// Match user-msg copy-row height (24px - 6px margin) so handoff to input entry has 0px shift.
-			ui.Box(c).Height(18)
-			return
-		}
-		if v.editingQueueID == r.ID {
-			qHasEditPayload := len(r.Delegations) > 0 || len(r.Attachments) > 0 || len(r.Skills) > 0
-			card := ui.Column(c.Key("queued-edit-card-"+r.ID)).FillWidth().MaxWidth(580).Padding(10, 12, 8, 12).Radius(16).
-				Gap(8).Background(p.SurfaceRaised).Border(1, p.Accent.Alpha(0.75)).Shadow(0, 4, 14, 0, p.Shadow)
-			card.Children(func() {
-				s.messageDelegationBadges(c, p, "queued-edit-"+r.ID, r.Delegations)
-				editor := *ui.Local(card, "draftEditor", func() *composerDraftEditor { return &composerDraftEditor{} })
-				editor.textArea(c.Key("queued-edit-ta-"+r.ID), p, &v.editingQueueDraft, nil).
-					Label(s.tr("Edit")).FillWidth().Lines(2, 6).Padding(2, 2).
-					FontSize(13.5).LineHeight(1.5).TextColor(p.Text).FocusRing(false).
-					OnTextKey(editor.keyHandler(&v.editingQueueDraft, func(key ui.TextKey) bool {
-						if key.Key == ui.KeyEscape {
-							s.cancelEditQueued(v)
-							return true
+					if txt != "" {
+						qTxtKey := r.ID + "/q-txt"
+						txtWrap := ui.Column().Key(qTxtKey + "-wrap").Selectable()
+						if hasAtts {
+							txtWrap.Style(style.Padding(0, 6))
 						}
-						if key.Key == ui.KeyEnter && key.Mods == ui.Cmd {
-							s.saveEditQueued(v)
-							return true
-						}
-						return false
-					}))
-				ui.Row(c).FillWidth().Justify(ui.End).Gap(6).AlignItems(ui.Center).Children(func() {
-					lobeBtn(c, p, "queued-edit-cancel-"+r.ID, s.tr("Cancel"), btnOpts{
-						Variant: action.Default,
-						Size:    ltheme.Small,
-					}).OnClick(func() { s.cancelEditQueued(v) })
-					lobeBtn(c, p, "queued-edit-save-"+r.ID, s.tr("Save"), btnOpts{
-						Variant:  action.Primary,
-						Size:     ltheme.Small,
-						Disabled: (!qHasEditPayload && strings.TrimSpace(v.editingQueueDraft) == "") || len(v.editingQueueDraft) > app.MaxInput,
-					}).OnClick(func() { s.saveEditQueued(v) })
+						txtWrap.Children(func() {
+							ui.Text(txt).Key(qTxtKey).Style(style.FontSize(p.ChatFontSize), style.LineHeight(1.56), style.TextColor(p.Text))
+							s.renderMessageAnnotationPins(p, t.ID, qTxtKey, txtWrap)
+						})
+						s.attachSelectionContextMenu(txtWrap, t.ID, qTxtKey, func() string { return txt })
+					}
 				})
-			})
-			return
-		}
+				// Match user-msg copy-row height (24px - 6px margin) so handoff to input entry has 0px shift.
+				ui.Box().Style(style.Height(18))
+				return
+			}
 
-		// Dashed rounded queued message bubble
-		qTxt := strings.TrimSpace(r.Input)
-		qPeer, qIsPeer := domain.ParsePeerMessage(qTxt)
-		qHasAtts := len(r.Attachments) > 0
-		qBorder := dashedBorder
-		if qIsPeer {
-			qBorder = p.Info.Alpha(0.45)
-		}
-		qBubble := ui.Column(c.Key("queued-bub-"+r.ID)).MaxWidth(580).Gap(8).Padding(9, 14).Radius(18).
-			Background(bubbleBg).Border(1, qBorder).BorderStyle(ui.BorderDashed)
-		if qIsPeer {
-			qBubble.Radius(14)
-		}
-		sentActive, sentProg := v.animateSentMessage(c, qBubble, r.ID)
-		qRad := float32(18)
-		if qIsPeer {
-			qRad = 14
-		}
-		if qHasAtts && qTxt == "" && len(r.Skills) == 0 && len(r.Delegations) == 0 {
-			qBubble.Padding(6).Radius(14)
-			qRad = 14
-		} else if qHasAtts {
-			qBubble.Padding(7, 7, 10, 7).Radius(16)
-			qRad = 16
-		}
-		if sentActive && !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
-			paintBubbleLaunchSheen(qBubble, p, qRad, sentProg, false)
-		}
-		qBubble.Children(func() {
+			if vrx.editingQueueID.Get() == r.ID {
+				qHasEditPayload := len(r.Delegations) > 0 || len(r.Attachments) > 0 || len(r.Skills) > 0
+
+				card := ui.Column().Key("queued-edit-card-"+r.ID).Style(style.Width(style.Fill), style.MaxWidth(580), style.Padding(10, 12, 8, 12), style.Radius(16), style.Gap(8), style.Background(p.SurfaceRaised), style.BorderWidth(1), style.BorderColor(p.Accent.Alpha(0.75)), style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: 0, Color: p.Shadow}))
+				card.Children(func() {
+					s.messageDelegationBadges(p, "queued-edit-"+r.ID, r.Delegations)
+
+					draft := vrx.editingQueueDraft
+					editor := glassTextArea(s.pal, draft).Lines(2, 6).
+						OnChange(func() { v.setEditingQueue(r.ID, draft.Peek()) }).
+						OnTextKey(func(key ui.TextKey) bool {
+							if key.Key == ui.KeyEscape {
+								s.cancelEditQueued(v)
+								return true
+							}
+							if key.Key == ui.KeyEnter && key.Mods == ui.Cmd {
+								v.setEditingQueue(r.ID, key.Text())
+								s.saveEditQueued(v)
+								return true
+							}
+							return false
+						})
+					input := editor.FocusRing(false).Style(style.Width(style.Fill), style.Padding(2), style.FontSize(13.5), style.LineHeight(1.5), style.TextColor(p.Text)).
+						Label(s.trSig("Edit"))
+					ui.OnCleanup(c.After(0, func() { input.Focus(ui.FocusOptions{PreventScroll: true}) }))
+					ui.Row().Style(style.Width(style.Fill), style.Justify(style.End), style.Gap(6), style.Align(style.Center)).Children(func() {
+						lobeBtn(p, "queued-edit-cancel-"+r.ID, s.tr("Cancel"), btnOpts{
+							Variant: action.Default,
+							Size:    ltheme.Small,
+						}).OnClick(func() { s.cancelEditQueued(v) })
+						lobeBtn(p, "queued-edit-save-"+r.ID, s.tr("Save"), btnOpts{
+							Variant: action.Primary,
+							Size:    ltheme.Small,
+							DisabledFn: func() bool {
+								value := draft.Get()
+								return (!qHasEditPayload && strings.TrimSpace(value) == "") || len(value) > app.MaxInput
+							},
+						}).OnClick(func() { s.saveEditQueued(v) })
+					})
+				})
+				return
+			}
+
+			// Dashed rounded queued message bubble
+			qTxt := strings.TrimSpace(r.Input)
+			qPeer, qIsPeer := domain.ParsePeerMessage(qTxt)
+			qHasAtts := len(r.Attachments) > 0
+			qBorder := dashedBorder
 			if qIsPeer {
-				senderTitle, senderRT, _, _ := s.resolvePeerSender(qPeer, "")
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Row(c).Height(19).Padding(0, 6).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
-						Background(p.Info.Alpha(0.14)).Children(func() {
-						ui.Icon(c, kubai.Link2()).Size(10.5, 10.5).FontSize(10.5).TextColor(p.Info).Shrink(0)
-						ui.Text(c, s.tr("Peer session")).FontSize(10.5).FontWeight(600).TextColor(p.Info).SingleLine()
+				qBorder = p.Info.Alpha(0.45)
+			}
+			qBubble := ui.Column().Key("queued-bub-"+r.ID).Style(style.MaxWidth(580), style.Gap(8), style.Padding(9, 14), style.Radius(18), style.Background(bubbleBg), style.BorderWidth(1), style.BorderColor(qBorder), style.BorderStyle(style.Dashed))
+			if qIsPeer {
+				qBubble.Style(style.Radius(14))
+			}
+			sentProg := v.animateSentMessage(qBubble, r.ID)
+			qRad := float32(18)
+			if qIsPeer {
+				qRad = 14
+			}
+			if qHasAtts && qTxt == "" && len(r.Skills) == 0 && len(r.Delegations) == 0 {
+				qBubble.Style(style.Padding(6), style.Radius(14))
+				qRad = 14
+			} else if qHasAtts {
+				qBubble.Style(style.Padding(7, 7, 10, 7), style.Radius(16))
+				qRad = 16
+			}
+			s.paintBubbleLaunchSheen(qBubble, qRad, sentProg, false)
+			qBubble.Children(func() {
+				if qIsPeer {
+					senderTitle, senderRT, _, _ := s.resolvePeerSender(qPeer, "")
+					ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+						ui.Row().Style(style.Height(19), style.Padding(0, 6), style.Gap(4), style.Radius(999), style.Align(style.Center), style.NoShrink(true), style.Background(p.Info.Alpha(0.14))).Children(func() {
+							ui.Icon(kubai.Link2()).Style(style.Width(10.5), style.Height(10.5)).Style(style.FontSize(10.5), style.TextColor(p.Info), style.NoShrink(true))
+
+							ui.Text(s.tr("Peer session")).Style(style.FontSize(10.5), style.FontWeight(600), style.TextColor(p.Info), style.SingleLine(true))
+						})
+
+						ui.Text(s.tr("From")).Style(style.FontSize(11), style.TextColor(p.TextSubtle), style.SingleLine(true), style.NoShrink(true))
+						if senderRT != "" {
+							runtimeLogo(senderRT, 11.5)
+						}
+
+						ui.Text(senderTitle).Style(style.FontSize(11.5), style.FontWeight(600), style.TextColor(p.Text), style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(300))
 					})
-					ui.Text(c, s.tr("From")).FontSize(11).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-					if senderRT != "" {
-						runtimeLogo(c, senderRT, 11.5)
-					}
-					ui.Text(c, senderTitle).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine().Ellipsis("…").MaxWidth(300)
-				})
-				ui.Box(c).FillWidth().Height(1).Background(p.Info.Alpha(0.16))
-				qTxt = strings.TrimSpace(qPeer.Body)
-			}
-			s.messageDelegationBadges(c, p, "q-"+r.ID, r.Delegations)
-			if len(r.Skills) > 0 {
-				s.messageSkillBadges(c, p, "q-"+r.ID, r.Skills)
-			}
-			if qHasAtts {
-				s.messageAttachmentGrid(c, p, "q-"+r.ID, r.Attachments)
-			}
-			if qTxt != "" {
-				qpTxtKey := r.ID + "/qp-txt"
-				txtWrap := ui.Column(c.Key(qpTxtKey + "-wrap"))
-				if qHasAtts {
-					txtWrap.Padding(0, 6)
+
+					ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(p.Info.Alpha(0.16)))
+					qTxt = strings.TrimSpace(qPeer.Body)
 				}
-				var txtEl ui.Element
-				txtWrap.Children(func() {
-					txtEl = ui.Text(c.Key(qpTxtKey), qTxt).FontSize(13.5).LineHeight(1.5).TextColor(p.Text.Alpha(0.88)).Selectable()
-					s.renderMessageAnnotationPins(c, p, t.ID, qpTxtKey, txtWrap)
-				})
-				s.attachSelectableTextMenu(c, p, txtEl, t.ID, qpTxtKey, qTxt)
-			}
-		})
+				s.messageDelegationBadges(p, "q-"+r.ID, r.Delegations)
+				if len(r.Skills) > 0 {
+					s.messageSkillBadges(p, "q-"+r.ID, r.Skills)
+				}
+				if qHasAtts {
+					s.messageAttachmentGrid(p, "q-"+r.ID, r.Attachments)
+				}
+				if qTxt != "" {
+					qpTxtKey := r.ID + "/qp-txt"
+					txtWrap := ui.Column().Key(qpTxtKey + "-wrap").Selectable()
+					if qHasAtts {
+						txtWrap.Style(style.Padding(0, 6))
+					}
+					txtWrap.Children(func() {
+						ui.Text(qTxt).Key(qpTxtKey).Style(style.FontSize(13.5), style.LineHeight(1.5), style.TextColor(p.Text.Alpha(0.88)))
+						s.renderMessageAnnotationPins(p, t.ID, qpTxtKey, txtWrap)
+					})
+					s.attachSelectionContextMenu(txtWrap, t.ID, qpTxtKey, func() string { return qTxt })
+				}
+			})
 
-		// Subtle right-aligned inline action bar: [HH:MM] [↑ Send now] [✎] [×]
-		qActions := ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(0, 4)
-		if sentActive && sentProg < 0.78 {
-			qActions.Opacity(0)
-		}
-		qActions.Children(func() {
-			if timestamp != "" {
-				ui.Text(c, timestamp).FontSize(11.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Margin(0, 4, 0, 0)
-			}
+			// Subtle right-aligned inline action bar: [HH:MM] [↑ Send now] [✎] [×]
+			qActions := ui.Row().Style(style.Align(style.Center), style.Gap(6), style.Padding(0, 4))
+			styleLaunchingMeta(qActions, sentProg)
 
-			sendNow := ui.ButtonBase(c.Key("queued-send-now-"+r.ID)).Label(s.tr("Send now")).
-				Height(22).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Transition(p.Transition)
-			fg := p.TextMuted
-			if sendNow.Hovered() {
-				sendNow.Background(p.SurfaceHover)
-				fg = p.Text
-			}
-			sendNow.Children(func() {
-				ui.Icon(c, kubai.ArrowUp()).FontSize(12).TextColor(fg).Shrink(0)
-				ui.Text(c, s.tr("Send now")).FontSize(12).FontWeight(500).TextColor(fg).SingleLine()
-			}).OnClick(func() { s.promoteQueued(t, r, promotion) })
-			overlay.Tooltip(c, sendNow, sendNowTip, overlay.TooltipProps{})
+			qActions.Children(func() {
+				if timestamp != "" {
+					ui.Text(timestamp).Style(style.FontSize(11.5), style.FontFeatures("tnum"), style.TextColor(p.TextSubtle), style.SingleLine(true), style.Margin(0, 4, 0, 0))
+				}
 
-			editBtn := ui.ButtonBase(c.Key("queued-edit-"+r.ID)).Label(s.tr("Edit")).
-				Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-			editFg := p.TextMuted
-			if editBtn.Hovered() {
-				editBtn.Background(p.SurfaceHover)
-				editFg = p.Text
-			}
-			editBtn.Children(func() {
-				ui.Icon(c, kubai.Pencil()).FontSize(12.5).TextColor(editFg)
-			}).OnClick(func() { s.startEditQueued(v, r) })
-			overlay.Tooltip(c, editBtn, s.tr("Edit"), overlay.TooltipProps{})
+				sendNow := ui.ButtonBase().Key("queued-send-now-"+r.ID).Label(s.tr("Send now")).
+					Style(style.Height(22), style.Padding(0, 6), style.Gap(4), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer)).Style(p.TransitionAttr)
+				sendNow.Style(style.TextColor(p.TextMuted), style.Hover(style.Background(p.SurfaceHover), style.TextColor(p.Text)))
+				sendNow.Children(func() {
+					ui.Icon(kubai.ArrowUp()).Style(style.FontSize(12), style.NoShrink(true))
 
-			delBtn := ui.ButtonBase(c.Key("queued-cancel-"+r.ID)).Label(s.tr("Remove from queue")).
-				Size(22, 22).Radius(6).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-			delFg := p.TextMuted
-			if delBtn.Hovered() {
-				delBtn.Background(p.DangerSurface)
-				delFg = p.Danger
-			}
-			delBtn.Children(func() {
-				ui.Icon(c, kubai.X()).FontSize(13).TextColor(delFg)
-			}).OnClick(func() { s.cancelQueued(t, r) })
-			overlay.Tooltip(c, delBtn, s.tr("Remove from queue"), overlay.TooltipProps{})
+					ui.Text(s.tr("Send now")).Style(style.FontSize(12), style.FontWeight(500), style.SingleLine(true))
+				}).OnClick(func() { s.promoteQueued(t, r, promotion) })
+				overlay.Tooltip(sendNow, sendNowTip, overlay.TooltipProps{})
+
+				editBtn := ui.ButtonBase().Key("queued-edit-"+r.ID).Label(s.tr("Edit")).
+					Style(style.Width(22), style.Height(22)).Style(style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Style(p.TransitionAttr)
+				editBtn.Style(style.TextColor(p.TextMuted), style.Hover(style.Background(p.SurfaceHover), style.TextColor(p.Text)))
+				editBtn.Children(func() {
+					ui.Icon(kubai.Pencil()).Style(style.FontSize(12.5))
+				}).OnClick(func() { s.startEditQueued(v, r) })
+				overlay.Tooltip(editBtn, s.tr("Edit"), overlay.TooltipProps{})
+
+				delBtn := ui.ButtonBase().Key("queued-cancel-"+r.ID).Label(s.tr("Remove from queue")).
+					Style(style.Width(22), style.Height(22)).Style(style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Style(p.TransitionAttr)
+				delBtn.Style(style.TextColor(p.TextMuted), style.Hover(style.Background(p.DangerSurface), style.TextColor(p.Danger)))
+				delBtn.Children(func() {
+					ui.Icon(kubai.X()).Style(style.FontSize(13))
+				}).OnClick(func() { s.cancelQueued(t, r) })
+				overlay.Tooltip(delBtn, s.tr("Remove from queue"), overlay.TooltipProps{})
+			})
 		})
 	})
 }
@@ -785,7 +831,7 @@ func isFirstAssistantInRun(history []domain.Entry, e domain.Entry) bool {
 	return true
 }
 
-func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineRow) {
+func (s *desktop) entry(p palette, t domain.Thread, v *sessionView, row timelineRow) {
 	e := row.entry
 	isRunActive := false
 	if r, ok := s.run(e.RunID); ok && (r.State == domain.Running || r.State == domain.Dispatching) {
@@ -795,7 +841,7 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 	switch e.Kind {
 	case "input":
 		if pm, ok := domain.ParsePeerMessage(e.Text); ok {
-			s.peerMessageBubble(c, p, v, e, pm, false, false)
+			s.peerMessageBubble(p, t, e, pm, false, false)
 			return
 		}
 		label := s.tr("You")
@@ -803,61 +849,56 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 			label = s.tr(e.Title)
 		}
 		body := strings.TrimSpace(e.Text)
-		ui.Column(c.Key("user-msg-"+e.ID)).FillWidth().AlignItems(ui.End).Margin(0, 0, -6, 0).Children(func() {
+		ui.Column().Key("user-msg-"+e.ID).Style(style.Width(style.Fill), style.Align(style.End), style.Margin(0, 0, -6, 0)).Children(func() {
 			// Shrink-wrapped bubble + reserved copy footer row so hovering ONLY the bubble
 			// fades in the copy icon smoothly with zero vertical layout shift.
-			bubbleWrap := ui.Column(c.Key("user-wrap-" + e.ID)).AlignItems(ui.End).MaxWidth(580).Gap(0)
+			bubbleWrap := ui.Column().Key("user-wrap-"+e.ID).Style(style.Align(style.End), style.MaxWidth(580), style.Gap(0))
 			bubbleWrap.Children(func() {
-				bubble := ui.Column(c.Key("user-bub-"+e.ID)).Gap(8).MinWidth(0).MaxWidth(580).Padding(10, 15).Radius(18, 18, 6, 18)
-				sentActive, sentProg := v.animateSentMessage(c, bubble, e.RunID)
-				promoteActive, promoteProg := false, float32(1)
-				if !sentActive {
-					promoteActive, promoteProg = v.animateQueuePromotion(c, bubble, e.RunID)
+				bubble := ui.Column().Key("user-bub-"+e.ID).Style(style.Gap(8), style.MinWidth(0), style.MaxWidth(580), style.Padding(10, 15), style.Radius(18, 18, 6, 18))
+				sent := v.animateSentMessage(bubble, e.RunID)
+				var promoted *ui.Animated
+				if sent == nil {
+					promoted = v.animateQueuePromotion(bubble, e.RunID)
 				}
 				sheenRad := styleUserMessageBubble(bubble, p)
 				hasAtts := len(e.Attachments) > 0
 				if body == "" && hasAtts && len(e.Skills) == 0 && len(e.Delegations) == 0 && (e.Title == "" || e.Title == "User") {
-					bubble.Padding(6).Radius(14)
+					bubble.Style(style.Padding(6), style.Radius(14))
 					sheenRad = 14
 				} else if hasAtts {
-					bubble.Padding(7, 7, 10, 7).Radius(16, 16, 6, 16)
+					bubble.Style(style.Padding(7, 7, 10, 7), style.Radius(16, 16, 6, 16))
 					sheenRad = 14
 				}
-				if !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
-					if promoteActive {
-						paintBubbleLaunchSheen(bubble, p, sheenRad, promoteProg, true)
-					} else if sentActive {
-						paintBubbleLaunchSheen(bubble, p, sheenRad, sentProg, false)
-					}
-				}
+				s.paintBubbleLaunchSheen(bubble, sheenRad, sent, false)
+				s.paintBubbleLaunchSheen(bubble, sheenRad, promoted, true)
 				bubble.Children(func() {
 					if e.Title != "User" && e.Title != "" {
-						display.Tag(c, label, display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
+						display.Tag(label, display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
 					}
-					s.messageDelegationBadges(c, p, e.ID, e.Delegations)
+					s.messageDelegationBadges(p, e.ID, e.Delegations)
 					if len(e.Skills) > 0 {
-						s.messageSkillBadges(c, p, e.ID, e.Skills)
+						s.messageSkillBadges(p, e.ID, e.Skills)
 					}
 					if hasAtts {
-						s.messageAttachmentGrid(c, p, e.ID, e.Attachments)
+						s.messageAttachmentGrid(p, e.ID, e.Attachments)
 					}
 					if body != "" {
 						bodyTxtKey := e.ID + "/body-txt"
-						txtWrap := ui.Column(c.Key(bodyTxtKey + "-wrap"))
+						txtWrap := ui.Column().Key(bodyTxtKey + "-wrap").Selectable()
 						if hasAtts {
-							txtWrap.Padding(0, 6)
+							txtWrap.Style(style.Padding(0, 6))
 						}
-						var txtEl ui.Element
 						txtWrap.Children(func() {
-							txtEl = ui.Text(c.Key(bodyTxtKey), body).FontSize(p.ChatFontSize).LineHeight(1.56).TextColor(p.Text).Selectable()
-							s.renderMessageAnnotationPins(c, p, t.ID, bodyTxtKey, txtWrap)
+							ui.Text(body).Key(bodyTxtKey).Style(style.FontSize(p.ChatFontSize), style.LineHeight(1.56), style.TextColor(p.Text))
+							s.renderMessageAnnotationPins(p, t.ID, bodyTxtKey, txtWrap)
 						})
-						s.attachSelectableTextMenu(c, p, txtEl, t.ID, bodyTxtKey, body)
+						s.attachSelectionContextMenu(txtWrap, t.ID, bodyTxtKey, func() string { return body })
 					}
+
 					if r, ok := s.run(e.RunID); ok && r.State == domain.Queued {
-						ui.Row(c).Justify(ui.End).Gap(6).AlignItems(ui.Center).Children(func() {
-							display.Tag(c, s.tr("Queued"), display.TagProps{Color: display.TagWarning, Size: ltheme.Small, Round: true})
-							lobeBtn(c, p, e.ID+"/remove", s.tr("Withdraw"), btnOpts{
+						ui.Row().Style(style.Justify(style.End), style.Gap(6), style.Align(style.Center)).Children(func() {
+							display.Tag(s.tr("Queued"), display.TagProps{Color: display.TagWarning, Size: ltheme.Small, Round: true})
+							lobeBtn(p, e.ID+"/remove", s.tr("Withdraw"), btnOpts{
 								Variant: action.Text,
 								Size:    ltheme.Small,
 								Danger:  true,
@@ -866,223 +907,35 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					}
 				})
 
-				showCopy := body != "" && (bubbleWrap.Hovered() || bubbleWrap.FocusWithin())
-				copyOpTarget := float32(0)
-				if showCopy {
-					copyOpTarget = 1
+				if body != "" {
+					visible, opacity := chatCopyReveal(bubbleWrap, s.reduceMotion)
+					ui.Row().Style(style.Height(24), style.Justify(style.End), style.Align(style.Center), style.Padding(2, 4, 0, 4), ui.LiveOpacity(opacity)).
+						IgnoreInput(func() bool { return !visible() }).Children(func() {
+						action.CopyButton(body, action.CopyButtonProps{Size: ltheme.Small}).Key(e.ID + "/copy-input")
+					})
+				} else {
+					ui.Box().Style(style.Height(24))
 				}
-				copyOp := bubbleWrap.Animate("copy-op", copyOpTarget, 140*time.Millisecond)
-				copyRow := ui.Row(c).Height(24).Justify(ui.End).AlignItems(ui.Center).Padding(2, 4, 0, 4).Opacity(copyOp)
-				if !showCopy {
-					copyRow.PassThrough()
-				}
-				copyRow.Children(func() {
-					if body != "" {
-						action.CopyButton(c.Key(e.ID+"/copy-input"), body, action.CopyButtonProps{Size: ltheme.Small})
-					}
-				})
 			})
 		})
 
 	case "reasoning":
-		s.reasoningBlock(c, p, t, v, reasoningRowEntries(row), isRunActive, true)
+		s.reasoningBlock(p, t, v, reasoningRowEntries(row), isRunActive, true)
 
 	case "assistant":
-		if strings.TrimSpace(e.Text) == "" {
-			return
-		}
-		rt := t.Runtime
-		switch strings.ToLower(strings.TrimSpace(e.Title)) {
-		case "codex":
-			rt = "codex"
-		case "claude code", "claude":
-			rt = "claude"
-		case "agy":
-			rt = "agy"
-		case "pi":
-			rt = "pi"
-		case "dim", "dimagent", "dimcode":
-			rt = "dim"
-		}
-		headerName := e.Title
-		if headerName == "" {
-			headerName = runtimeName(rt)
-		}
-		isStreaming := isRunActive && row.isStreaming
-		liveArrived := v != nil && v.liveArrived[e.ID]
-		liveAnimate := isStreaming || liveArrived
-		if liveAnimate && e.RunID != "" {
-			if v.streamedRuns == nil {
-				v.streamedRuns = make(map[string]bool, 8)
-			}
-			v.streamedRuns[e.RunID] = true
-		}
-		// During an active run, the live work bar already represents agent identity; on settled
-		// turns show the header once (avoiding repeated avatar headers across multi-paragraph turns).
-		showHeader := !isRunActive && row.forceHeader
-
-		msgReduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-		appearK, seenLive := s.messageAppear(c, e.ID, liveAnimate, msgReduceMotion)
-		asstCol := ui.Column(c.Key("asst-msg-"+e.ID)).Gap(7).Padding(2, 2).MinWidth(0).FillWidth()
-		if appearK < 1 {
-			asstCol.Opacity(appearK)
-		}
-		asstCol.Children(func() {
-			var m domain.UsageMetrics
-			hasUsage := !isRunActive && row.usage != nil
-			if hasUsage {
-				m = *row.usage
-			}
-			showUsage := hasUsage && (m.TokensPerSec > 0 || m.TotalTokens > 0 || m.OutputTokens > 0)
-			showHeaderCopy := showHeader && !isStreaming && !showUsage && (asstCol.Hovered() || asstCol.FocusWithin())
-
-			if showHeader {
-				ui.Row(c).FillWidth().Height(24).AlignItems(ui.Center).Gap(8).Children(func() {
-					avatar := ui.Box(c).Size(22, 22).Radius(7).Center().Shrink(0).
-						Background(p.SurfaceRaised).Border(1, p.Border)
-					avatar.Children(func() {
-						runtimeLogo(c, rt, 13.5)
-					})
-					ui.Text(c, headerName).FontSize(12.5).FontWeight(620).TextColor(p.Text).SingleLine()
-					s.turnWarnings(c, p, row.key, row.warnings)
-					s.turnHooks(c, p, row.key, row.hooks, isStreaming)
-					ui.Spacer(c)
-					if !isStreaming && !showUsage {
-						opTarget := float32(0)
-						if showHeaderCopy {
-							opTarget = 1
-						}
-						copyOp := asstCol.Animate("asst-hdr-copy", opTarget, 140*time.Millisecond)
-						copyBox := ui.Row(c).AlignItems(ui.Center).Shrink(0).Opacity(copyOp)
-						if !showHeaderCopy {
-							copyBox.PassThrough()
-						}
-						copyBox.Children(func() {
-							action.CopyButton(c.Key(e.ID+"/copy-asst-hdr"), normalizeMarkdownDirectives(e.Text), action.CopyButtonProps{Size: ltheme.Small})
-						})
-					}
-				})
-			}
-
-			mdEl := s.chatMarkdown(c, t, e.ID+"/md", strings.TrimRight(e.Text, " \t\r\n"), lmarkdown.MarkdownProps{
-				Variant:               lmarkdown.Chat,
-				FontSize:              p.ChatFontSize,
-				LineHeight:            1.64,
-				FullFeaturedCodeBlock: true,
-				Animated:              liveAnimate && !msgReduceMotion,
-				Smoothing:             lmarkdown.Silky,
-				Granularity:           lmarkdown.ByWord,
-			})
-			if liveArrived {
-				// One-shot kick: streamPacer (liveSeen) & fadeUntil now carry the entire
-				// liquid reveal and 680ms ink bloom to completion and settle cleanly at 0 FPS.
-				delete(v.liveArrived, e.ID)
-			}
-			revealed := !isStreaming && chatMarkdownRevealed(mdEl)
-			if v.entryRevealing == nil {
-				v.entryRevealing = make(map[string]bool, 16)
-			}
-			if revealed {
-				delete(v.entryRevealing, e.ID)
-			} else {
-				v.entryRevealing[e.ID] = true
-			}
-
-			if revealed && (showUsage || (!showHeader && (len(row.warnings) > 0 || len(row.hooks) > 0))) {
-				showFooterCopy := asstCol.Hovered() || asstCol.FocusWithin()
-				copyTarget := float32(0)
-				if showFooterCopy {
-					copyTarget = 1
-				}
-				copyOp := asstCol.Animate("asst-foot-copy", copyTarget, 140*time.Millisecond)
-
-				footRow := ui.Row(c.Key(e.ID+"/footer")).FillWidth().Height(22).AlignItems(ui.Center).Gap(7).Padding(2, 0, 0, 0)
-				footAppearK, _ := s.messageAppear(c, e.ID+"/footer", (seenLive || v.seenLiveRuns[e.RunID]), msgReduceMotion)
-				if footAppearK < 0.999 && !msgReduceMotion && !s.bgResumeSnap {
-					footRow.Opacity(footAppearK)
-				}
-				footRow.Children(func() {
-					if !showHeader {
-						s.turnWarnings(c, p, row.key, row.warnings)
-						s.turnHooks(c, p, row.key, row.hooks, isStreaming)
-					}
-					if showUsage {
-						if m.TokensPerSec > 0 {
-							ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
-								ui.Icon(c, kubai.Activity()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-								ui.Text(c, formatSpeedTPS(m.TokensPerSec)).FontFeatures("tnum").
-									FontSize(11).FontWeight(560).TextColor(p.TextMuted).SingleLine()
-							})
-						}
-						var parts []string
-						if m.OutputTokens > 0 {
-							parts = append(parts, s.tr("Output")+" "+formatTokenCount(m.OutputTokens))
-						}
-						if m.TotalTokens > 0 {
-							parts = append(parts, s.tr("Total")+" "+formatTokenCount(m.TotalTokens)+" tok")
-						}
-						if m.DurationMs > 0 {
-							parts = append(parts, fmt.Sprintf("%.1fs", float64(m.DurationMs)/1000.0))
-						}
-						if len(parts) > 0 {
-							if m.TokensPerSec > 0 {
-								ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle).SingleLine()
-							}
-							ui.Text(c, strings.Join(parts, " · ")).FontFeatures("tnum").
-								FontSize(11).TextColor(p.TextSubtle).SingleLine()
-						}
-						if hitPct, ok := m.CacheHitRate(); ok {
-							hitLbl := fmt.Sprintf("%s %.1f%%", s.tr("Hit"), hitPct)
-							if !s.isZH() {
-								hitLbl = fmt.Sprintf("%.1f%% cache", hitPct)
-							}
-							if hitPct >= 50 {
-								hitBg := p.SuccessSurface.Alpha(0.78)
-								hitFg := p.Success
-								if p.Dark {
-									hitBg = p.Success.Alpha(0.10)
-									hitFg = p.Success.Alpha(0.86)
-								}
-								ui.Row(c).Height(18).Padding(0, 6).Radius(5).AlignItems(ui.Center).Shrink(0).
-									Background(hitBg).Children(func() {
-									ui.Text(c, hitLbl).FontFeatures("tnum").
-										FontSize(10.5).FontWeight(540).TextColor(hitFg).SingleLine()
-								})
-							} else {
-								if len(parts) > 0 || m.TokensPerSec > 0 {
-									ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle).SingleLine()
-								}
-								ui.Text(c, hitLbl).FontFeatures("tnum").
-									FontSize(11).FontWeight(540).TextColor(p.TextSubtle).SingleLine()
-							}
-						}
-						if m.ServiceTier != "" {
-							s.speedTierBadge(c, p, domain.ServiceTier(m.ServiceTier))
-						}
-					}
-					ui.Spacer(c)
-					copyBox := ui.Row(c).AlignItems(ui.Center).Shrink(0).Opacity(copyOp)
-					if !showFooterCopy {
-						copyBox.PassThrough()
-					}
-					copyBox.Children(func() {
-						action.CopyButton(c.Key(e.ID+"/copy-asst"), normalizeMarkdownDirectives(e.Text), action.CopyButtonProps{Size: ltheme.Small})
-					})
-				})
-			}
-		})
+		s.assistantEntry(func() domain.Thread { return t }, v, func() timelineRow { return row })
 
 	case "result":
-		s.resultNotice(c, p, t, v, e)
+		s.resultNotice(p, t, v, e)
 
 	case "usage":
 		if m, ok := domain.ParseUsage(e.Text); ok {
-			ui.Row(c).AlignItems(ui.Center).Gap(8).Padding(0, 2).Children(func() {
+			ui.Row().Style(style.Align(style.Center), style.Gap(8), style.Padding(0, 2)).Children(func() {
 				if m.TokensPerSec > 0 {
-					ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-						ui.Icon(c, kubai.Activity()).FontSize(11.5).TextColor(p.Success).Shrink(0)
-						ui.Text(c, formatSpeedTPS(m.TokensPerSec)).FontFeatures("tnum").
-							FontSize(11).FontWeight(560).TextColor(p.TextMuted).SingleLine()
+					ui.Row().Style(style.Align(style.Center), style.Gap(4)).Children(func() {
+						ui.Icon(kubai.Activity()).Style(style.FontSize(11.5), style.TextColor(p.Success), style.NoShrink(true))
+
+						ui.Text(formatSpeedTPS(m.TokensPerSec)).Style(style.FontFeatures("tnum"), style.FontSize(11), style.FontWeight(560), style.TextColor(p.TextMuted), style.SingleLine(true))
 					})
 				}
 				var parts []string
@@ -1096,12 +949,11 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					parts = append(parts, fmt.Sprintf("%.1fs", float64(m.DurationMs)/1000.0))
 				}
 				if len(parts) > 0 {
-					ui.Text(c, strings.Join(parts, " · ")).FontFeatures("tnum").
-						FontSize(11).TextColor(p.TextSubtle).SingleLine()
+					ui.Text(strings.Join(parts, " · ")).Style(style.FontFeatures("tnum"), style.FontSize(11), style.TextColor(p.TextSubtle), style.SingleLine(true))
 				}
 				if hitPct, ok := m.CacheHitRate(); ok {
 					if len(parts) > 0 {
-						ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle).SingleLine()
+						ui.Text("·").Style(style.FontSize(11), style.TextColor(p.TextSubtle), style.SingleLine(true))
 					}
 					hitCol := p.TextSubtle
 					if hitPct >= 50 {
@@ -1111,20 +963,20 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					if !s.isZH() {
 						hitLbl = fmt.Sprintf("%.1f%% cache", hitPct)
 					}
-					ui.Text(c, hitLbl).FontFeatures("tnum").
-						FontSize(11).FontWeight(540).TextColor(hitCol).SingleLine()
+
+					ui.Text(hitLbl).Style(style.FontFeatures("tnum"), style.FontSize(11), style.FontWeight(540), style.TextColor(hitCol), style.SingleLine(true))
 				}
 				if m.ServiceTier != "" {
-					s.speedTierBadge(c, p, domain.ServiceTier(m.ServiceTier))
+					s.speedTierBadge(p, domain.ServiceTier(m.ServiceTier))
 				}
 			})
 		} else {
-			ui.Text(c, s.tr(e.Title)+"  "+e.Text).FontSize(11.5).Font(p.CodeFont).TextColor(p.TextSubtle)
+			ui.Text(s.tr(e.Title)+"  "+e.Text).Style(style.FontSize(11.5), style.Font(p.CodeFont), style.TextColor(p.TextSubtle))
 		}
 
 	case "steer":
 		if pm, ok := domain.ParsePeerMessage(e.Text); ok {
-			s.peerMessageBubble(c, p, v, e, pm, true, false)
+			s.peerMessageBubble(p, t, e, pm, true, false)
 			return
 		}
 		if domain.IsPeerSteerEntryID(e.ID) {
@@ -1132,50 +984,42 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 				SenderTitle: strings.TrimSpace(e.Title),
 				Body:        strings.TrimSpace(e.Text),
 			}
-			s.peerMessageBubble(c, p, v, e, fallback, true, fallback.Body == "")
+			s.peerMessageBubble(p, t, e, fallback, true, fallback.Body == "")
 			return
 		}
-		steerWrap := ui.Column(c.Key("steer-" + e.ID)).FillWidth().AlignItems(ui.End).Gap(4)
+		steerWrap := ui.Column().Key("steer-"+e.ID).Style(style.Width(style.Fill), style.Align(style.End), style.Gap(4))
 		steerWrap.Children(func() {
-			steerBubble := ui.Column(c.Key("steer-bub-"+e.ID)).MaxWidth(580).Padding(9, 14).Radius(18).
-				Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.32))
-			sentActive, sentProg := v.animateSentSteer(c, steerBubble, e.RunID, e.Text)
-			promoteActive, promoteProg := false, float32(1)
-			if !sentActive {
-				promoteActive, promoteProg = v.animateQueuePromotion(c, steerBubble, e.ID)
-			}
-			if !c.Preferences().ReduceMotion && !s.prefs.ReduceMotion {
-				if promoteActive {
-					paintBubbleLaunchSheen(steerBubble, p, 18, promoteProg, true)
-				} else if sentActive {
-					paintBubbleLaunchSheen(steerBubble, p, 18, sentProg, false)
-				}
+			steerBubble := ui.Column().Key("steer-bub-"+e.ID).Style(style.MaxWidth(580), style.Padding(9, 14), style.Radius(18), style.Background(p.AccentSurface), style.BorderWidth(1), style.BorderColor(p.Accent.Alpha(0.32)))
+			sent := v.animateSentSteer(steerBubble, e.RunID, e.Text)
+			if sent != nil {
+				s.paintBubbleLaunchSheen(steerBubble, 18, sent, false)
+			} else {
+				s.paintBubbleLaunchSheen(steerBubble, 18, v.animateQueuePromotion(steerBubble, e.ID), true)
 			}
 			steerBubble.Children(func() {
-				s.messageDelegationBadges(c, p, e.ID, e.Delegations)
+				s.messageDelegationBadges(p, e.ID, e.Delegations)
 				if len(e.Skills) > 0 {
-					s.messageSkillBadges(c, p, e.ID, e.Skills)
+					s.messageSkillBadges(p, e.ID, e.Skills)
 				}
 				if len(e.Attachments) > 0 {
-					s.messageAttachmentGrid(c, p, e.ID, e.Attachments)
+					s.messageAttachmentGrid(p, e.ID, e.Attachments)
 				}
 				steerTxt := strings.TrimSpace(e.Text)
 				steerKey := e.ID + "/steer-txt"
-				steerWrap := ui.Column(c.Key(steerKey + "-wrap"))
-				var steerEl ui.Element
+				steerWrap := ui.Column().Key(steerKey + "-wrap").Selectable()
 				steerWrap.Children(func() {
-					steerEl = ui.Text(c.Key(steerKey), steerTxt).FontSize(13.5).LineHeight(1.5).TextColor(p.Text).Selectable()
-					s.renderMessageAnnotationPins(c, p, t.ID, steerKey, steerWrap)
+					ui.Text(steerTxt).Key(steerKey).Style(style.FontSize(13.5), style.LineHeight(1.5), style.TextColor(p.Text))
+					s.renderMessageAnnotationPins(p, t.ID, steerKey, steerWrap)
 				})
-				s.attachSelectableTextMenu(c, p, steerEl, t.ID, steerKey, steerTxt)
+				s.attachSelectionContextMenu(steerWrap, t.ID, steerKey, func() string { return steerTxt })
 			})
-			steerMeta := ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(0, 4)
-			if sentActive && sentProg < 0.78 {
-				steerMeta.Opacity(0)
-			}
+			steerMeta := ui.Row().Style(style.Align(style.Center), style.Gap(6), style.Padding(0, 4))
+			styleLaunchingMeta(steerMeta, sent)
+
 			steerMeta.Children(func() {
-				ui.Icon(c, kubai.CornerDownRight()).FontSize(12).TextColor(p.Accent).Shrink(0)
-				ui.Text(c, s.tr("Steering message")).FontSize(11.5).FontWeight(540).TextColor(p.Accent).SingleLine()
+				ui.Icon(kubai.CornerDownRight()).Style(style.FontSize(12), style.TextColor(p.Accent), style.NoShrink(true))
+
+				ui.Text(s.tr("Steering message")).Style(style.FontSize(11.5), style.FontWeight(540), style.TextColor(p.Accent), style.SingleLine(true))
 				if e.Status != "" {
 					stCol := p.TextSubtle
 					switch e.Status {
@@ -1186,8 +1030,10 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 					case "declined", "not_delivered", "unknown":
 						stCol = p.Warning
 					}
-					ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle)
-					ui.Text(c, s.tr(e.Status)).FontSize(11.5).TextColor(stCol).SingleLine()
+
+					ui.Text("·").Style(style.FontSize(11), style.TextColor(p.TextSubtle))
+
+					ui.Text(s.tr(e.Status)).Style(style.FontSize(11.5), style.TextColor(stCol), style.SingleLine(true))
 				}
 			})
 		})
@@ -1201,32 +1047,387 @@ func (s *desktop) entry(c *ui.Context, p palette, t domain.Thread, v *sessionVie
 		if e.Status == "pending" {
 			note = s.tr("Switched agent · next message carries session context")
 		}
-		s.centeredEventDivider(c, p, "handoff-"+e.ID, func() {
+		s.centeredEventDivider(p, "handoff-"+e.ID, func() {
 			if fromRT != "" {
-				runtimeLogo(c, fromRT, 12)
-				ui.Text(c, runtimeName(fromRT)).FontSize(11.5).FontWeight(540).TextColor(p.TextMuted).SingleLine().Shrink(0)
-				ui.Icon(c, kubai.ArrowRight()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
+				runtimeLogo(fromRT, 12)
+
+				ui.Text(runtimeName(fromRT)).Style(style.FontSize(11.5), style.FontWeight(540), style.TextColor(p.TextMuted), style.SingleLine(true), style.NoShrink(true))
+
+				ui.Icon(kubai.ArrowRight()).Style(style.FontSize(11), style.TextColor(p.TextSubtle), style.NoShrink(true))
 			}
 			if toRT != "" {
-				runtimeLogo(c, toRT, 12)
-				ui.Text(c, runtimeName(toRT)).FontSize(11.5).FontWeight(600).TextColor(p.Text).SingleLine().Shrink(0)
+				runtimeLogo(toRT, 12)
+
+				ui.Text(runtimeName(toRT)).Style(style.FontSize(11.5), style.FontWeight(600), style.TextColor(p.Text), style.SingleLine(true), style.NoShrink(true))
 			}
-			dividerDot(c, p)
-			ui.Text(c, note).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+			dividerDot(p)
+
+			ui.Text(note).Style(style.FontSize(11.5), style.TextColor(p.TextMuted), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0), style.Shrink(1))
 		})
 
 	case "task":
-		s.taskTimelineCard(c, p, t, e)
+		s.taskTimelineCard(p, t, e)
+		s.chatHandoffs(t, e.ID)
 
 	case "plan":
-		s.planCard(c, p, t, v, e, isRunActive)
+		s.planCard(p, t, v, e, isRunActive)
 
 	case "event", "diagnostic":
-		s.runtimeEventEntry(c, p, v, e, isRunActive)
+		s.runtimeEventEntry(p, v, e, isRunActive)
 
 	default:
-		s.toolItem(c, p, v, e)
+		s.toolItem(p, v, e)
 	}
+}
+
+func (s *desktop) chatHandoffs(t domain.Thread, entryID string) {
+	open := ui.NewSignal(false)
+	label := s.trSig("Handoffs")
+	btn := settingsGlassButton(s.pal, "task-handoffs-"+entryID, label, kubai.GitFork(), true, false, false, nil).
+		Style(style.AlignSelf(style.Start), style.Height(24), style.Margin(0, 0, 0, 15))
+	liquidPopover("task-handoffs-pop-"+entryID, btn, open, overlay.Top, s.pal, s.themeWaveActive, func() {
+		c := ui.Current()
+		ui.Column().Style(
+			style.Width(func() float32 { return min(400, max(0, c.Size().Get().Width-24)) }),
+			style.Height(func() float32 { return min(360, max(0, c.Size().Get().Height-60)) }),
+		).Children(func() { s.tasks(s.palPeek(), t) })
+	})
+}
+
+func (s *desktop) assistantEntry(thread func() domain.Thread, v *sessionView, row func() timelineRow) {
+	initial := ui.Untrack(row)
+	e := initial.entry
+	t := ui.Untrack(thread)
+	rx := s.rxInit()
+	data := v.entryDataSig(e)
+	active := ui.NewMemo(func() bool {
+		_ = rx.runsRev.Get()
+		state := s.runStateFor(e.RunID)
+		return state == domain.Dispatching || state == domain.Running
+	})
+	done := !active.Peek() || !initial.isStreaming || strings.EqualFold(e.Status, "completed")
+	textSig := v.entryTextSig(e.ID, e.Text)
+	doneSig := v.entryDoneSig(e.ID, done)
+	// Some runtimes omit a completion status from a reply followed by a
+	// newer entry in the same run. The timeline knows which reply is the tail.
+	ui.Watch(func() [2]bool {
+		return [2]bool{active.Get() && row().isStreaming, doneSig.Get()}
+	}, func(state, _ [2]bool) {
+		if !state[0] && !state[1] {
+			doneSig.Set(true)
+		}
+	})
+	arrived := v.liveArrived[e.ID]
+	live := !done || arrived
+	delete(v.liveArrived, e.ID)
+	if live && e.RunID != "" {
+		if v.streamedRuns == nil {
+			v.streamedRuns = make(map[string]bool, 8)
+		}
+		v.streamedRuns[e.RunID] = true
+	}
+
+	showHeader := ui.NewMemo(func() bool { return !active.Get() && row().forceHeader })
+	usage := ui.NewMemo(func() domain.UsageMetrics {
+		if m := row().usage; !active.Get() && m != nil {
+			return *m
+		}
+		return domain.UsageMetrics{}
+	})
+	showUsage := func() bool {
+		m := usage.Get()
+		return m.TokensPerSec > 0 || m.TotalTokens > 0 || m.OutputTokens > 0
+	}
+	type sender struct{ runtime, name string }
+	identity := ui.NewMemo(func() sender {
+		title := data.Get().Title
+		rt := assistantRuntime(thread().Runtime, title)
+		if title == "" {
+			title = runtimeName(rt)
+		}
+		return sender{rt, title}
+	})
+	col := ui.Column().Key("asst-msg-"+e.ID).Style(
+		style.Gap(7), style.Padding(2, 2), style.MinWidth(0), style.Width(style.Fill), s.messageArrivalOpacity(e.ID, live),
+	)
+	copyVisible, copyOpacity := chatCopyReveal(col, s.reduceMotion)
+	copy := func(key string) {
+		ui.Row().Style(style.Align(style.Center), style.NoShrink(true), ui.LiveOpacity(copyOpacity)).
+			IgnoreInput(func() bool { return !copyVisible() }).Children(func() {
+			s.copyAssistantText(key, textSig)
+		})
+	}
+	meta := func() {
+		ui.Dynamic(func() {
+			m := row()
+			p := s.pal()
+			s.turnWarnings(p, m.key, m.warnings)
+			s.turnHooks(v, m.key, m.hooks, !doneSig.Get())
+		})
+	}
+	col.Children(func() {
+		ui.Show(showHeader, func() {
+			ui.Row().Style(style.Width(style.Fill), style.Height(24), style.Align(style.Center), style.Gap(8)).Children(func() {
+				avatar := ui.Box().Style(
+					style.Width(22), style.Height(22), style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+					style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+						return style.Of(style.Background(p.SurfaceRaised), style.BorderColor(p.Border))
+					}),
+				)
+				avatar.Children(func() {
+					ui.DynamicOn(func() string { return identity.Get().runtime }, func(rt string) { runtimeLogo(rt, 13.5) })
+				})
+				ui.Text(func() string { return identity.Get().name }).Style(style.FontSize(12.5), style.FontWeight(620),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })), style.SingleLine(true))
+				meta()
+				ui.Spacer()
+				ui.Show(func() bool { return doneSig.Get() && !showUsage() }, func() { copy(e.ID + "/copy-asst-hdr") })
+			})
+		})
+
+		key := e.ID + "/md"
+		shown, revealed := s.paceAssistantText(t.ID, key, v, textSig, func() bool {
+			return active.Get() && row().isStreaming && !doneSig.Get()
+		}, arrived)
+		ui.Show(func() bool { return shown.Get() != "" || revealed.Get() }, func() {
+			s.chatMarkdownCore(t, key, shown.Get, revealed.Get, live, lmarkdown.MarkdownProps{
+				Variant: lmarkdown.Chat, LineHeight: 1.64, FullFeaturedCodeBlock: true,
+			}, false, t.Worktree)
+		})
+		ui.Watch(revealed.Get, func(ready, _ bool) {
+			if ready {
+				delete(v.entryRevealing, e.ID)
+			} else {
+				if v.entryRevealing == nil {
+					v.entryRevealing = make(map[string]bool, 16)
+				}
+				v.entryRevealing[e.ID] = true
+			}
+		})
+		ui.OnCleanup(func() { delete(v.entryRevealing, e.ID) })
+		ui.Show(func() bool {
+			if !revealed.Get() {
+				return false
+			}
+			m := row()
+			return showUsage() || (!showHeader.Get() && len(m.warnings)+len(m.hooks) > 0)
+		}, func() {
+			foot := ui.Row().Key(e.ID+"/footer").Style(
+				style.Width(style.Fill), style.Height(22), style.Align(style.Center), style.Gap(7), style.Padding(2, 0, 0, 0),
+				s.messageArrivalOpacity(e.ID+"/footer", live || v.seenLiveRuns[e.RunID]),
+			)
+			foot.Children(func() {
+				ui.Show(func() bool { return !showHeader.Get() }, meta)
+				ui.Show(showUsage, func() {
+					ui.Dynamic(func() {
+						_ = rx.language.Get()
+						s.assistantUsage(s.pal(), usage.Get())
+					})
+				})
+				ui.Spacer()
+				copy(e.ID + "/copy-asst")
+			})
+		})
+	})
+}
+
+// Pace the Markdown source before handing it to the retained renderer. Each
+// update ends at a complete link, table row, or other safe text boundary.
+func (s *desktop) paceAssistantText(threadID, key string, v *sessionView, source *ui.Signal[string], streaming func() bool, arrived bool) (*ui.Signal[string], *ui.Signal[bool]) {
+	c := ui.Current()
+	rx := s.rxInit()
+	state := s.markdownStreamState(threadID, key)
+	shown := ui.NewSignal("")
+	revealed := ui.NewSignal(false)
+	type streamInput struct {
+		text                           string
+		live, reduced, hidden, focused bool
+	}
+	var input streamInput
+	var lastStep time.Time
+	var cancel func()
+	stop := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	}
+	ui.OnCleanup(stop)
+	const interval = 16 * time.Millisecond
+	var step func(time.Time, bool)
+	step = func(now time.Time, snap bool) {
+		stop()
+		if input.hidden {
+			return
+		}
+		active := input.live || (arrived && !state.pacer.initialized)
+		prefix, pacing, _ := state.pacer.stepWithOpts(now, input.text, active, input.reduced, snap)
+		if !input.reduced && (active || pacing) {
+			// Holding an incomplete link can leave an emphasis opener at
+			// the end of the prefix. Recheck that new edge before publishing.
+			for end := safeMarkdownStreamEnd(prefix, true); end < len(prefix); end = safeMarkdownStreamEnd(prefix, true) {
+				prefix = prefix[:end]
+			}
+		}
+		if prefix != "" {
+			// This prefix has already reached its display position. The
+			// renderer can heal its open tail without pacing its bytes again.
+			state.seenBefore = true
+		}
+		lastStep = now
+		shown.Set(prefix)
+		revealed.Set(!input.live && !pacing)
+		if pacing {
+			cancel = c.After(interval, func() {
+				cancel = nil
+				step(c.Now(), false)
+			})
+		}
+	}
+	ui.Watch(func() streamInput {
+		return streamInput{source.Get(), streaming(), s.reduceMotion(), rx.windowHidden.Get(), rx.windowFocused.Get()}
+	}, func(next, _ streamInput) {
+		input = next
+		now := c.Now()
+		snap := s.snapTimelineStream(v, now) || (lastStep.IsZero() && state.pacer.initialized)
+		if cancel != nil && !snap && !next.hidden && !next.reduced && now.Sub(lastStep) < interval {
+			return
+		}
+		step(now, snap)
+	})
+	return shown, revealed
+}
+
+func assistantRuntime(fallback, title string) string {
+	switch strings.ToLower(strings.TrimSpace(title)) {
+	case "codex":
+		return "codex"
+	case "claude code", "claude":
+		return "claude"
+	case "agy":
+		return "agy"
+	case "pi":
+		return "pi"
+	case "dim", "dimagent", "dimcode":
+		return "dim"
+	default:
+		return fallback
+	}
+}
+
+func (s *desktop) assistantUsage(p palette, m domain.UsageMetrics) {
+	if m.TokensPerSec > 0 {
+		ui.Row().Style(style.Align(style.Center), style.Gap(4), style.NoShrink(true)).Children(func() {
+			ui.Icon(kubai.Activity()).Style(style.Width(11.5), style.Height(11.5), style.FontSize(11.5), style.TextColor(p.IconMuted), style.NoShrink(true))
+			ui.Text(formatSpeedTPS(m.TokensPerSec)).Style(style.FontFeatures("tnum"), style.FontSize(11), style.FontWeight(560), style.TextColor(p.TextMuted), style.SingleLine(true))
+		})
+	}
+	var parts []string
+	if m.OutputTokens > 0 {
+		parts = append(parts, s.tr("Output")+" "+formatTokenCount(m.OutputTokens))
+	}
+	if m.TotalTokens > 0 {
+		parts = append(parts, s.tr("Total")+" "+formatTokenCount(m.TotalTokens)+" tok")
+	}
+	if m.DurationMs > 0 {
+		parts = append(parts, fmt.Sprintf("%.1fs", float64(m.DurationMs)/1000.0))
+	}
+	if len(parts) > 0 {
+		if m.TokensPerSec > 0 {
+			ui.Text("·").Style(style.FontSize(11), style.TextColor(p.TextSubtle), style.SingleLine(true))
+		}
+		ui.Text(strings.Join(parts, " · ")).Style(style.FontFeatures("tnum"), style.FontSize(11), style.TextColor(p.TextSubtle), style.SingleLine(true))
+	}
+	if percent, ok := m.CacheHitRate(); ok {
+		label := fmt.Sprintf("%.1f%% cache", percent)
+		if s.isZH() {
+			label = fmt.Sprintf("%s %.1f%%", s.tr("Hit"), percent)
+		}
+		if percent >= 50 {
+			bg, fg := p.SuccessSurface.Alpha(0.78), p.Success
+			if p.Dark {
+				bg, fg = p.Success.Alpha(0.10), p.Success.Alpha(0.86)
+			}
+			ui.Row().Style(style.Height(18), style.Padding(0, 6), style.Radius(5), style.Align(style.Center), style.NoShrink(true), style.Background(bg)).Children(func() {
+				ui.Text(label).Style(style.FontFeatures("tnum"), style.FontSize(10.5), style.FontWeight(540), style.TextColor(fg), style.SingleLine(true))
+			})
+		} else {
+			if len(parts) > 0 || m.TokensPerSec > 0 {
+				ui.Text("·").Style(style.FontSize(11), style.TextColor(p.TextSubtle), style.SingleLine(true))
+			}
+			ui.Text(label).Style(style.FontFeatures("tnum"), style.FontSize(11), style.FontWeight(540), style.TextColor(p.TextSubtle), style.SingleLine(true))
+		}
+	}
+	if m.ServiceTier != "" {
+		s.speedTierBadge(p, domain.ServiceTier(m.ServiceTier))
+	}
+}
+
+func chatCopyReveal(host ui.Element, reduced func() bool) (func() bool, *ui.Animated) {
+	hover := ui.NewSignal(false)
+	visible := func() bool { return hover.Get() || host.FocusWithin() }
+	host.OnHover(hover.Set)
+	alpha := ui.NewAnimated(0, ui.Animation{Duration: 140 * time.Millisecond, NonMotion: true})
+	ui.Watch(func() [2]bool { return [2]bool{visible(), reduced()} }, func(state, _ [2]bool) {
+		if state[1] {
+			alpha.Jump(boolToF32(state[0]))
+		} else {
+			alpha.Set(boolToF32(state[0]))
+		}
+	})
+	return visible, alpha
+}
+
+func (s *desktop) copyAssistantText(key string, source *ui.Signal[string]) {
+	c := ui.Current()
+	copied := ui.NewSignal(false)
+	var cancel func()
+	ui.OnCleanup(func() {
+		if cancel != nil {
+			cancel()
+		}
+	})
+	label := func() string {
+		if copied.Get() {
+			return s.trSig("Copied")()
+		}
+		return s.trSig("Copy")()
+	}
+	btn := ui.ButtonBase().Key(key).Label(label).Style(
+		style.Width(24), style.Height(24), style.Radius(4), style.Align(style.Center), style.Justify(style.Center),
+		style.Cursor(style.CursorPointer), s.palStyle(func(p palette) style.Attr {
+			return style.Of(style.TextColor(p.TextMuted), style.Hover(style.Background(p.SurfaceHover), style.TextColor(p.Text)),
+				style.When(copied, style.TextColor(p.Success)), p.TransitionAttr)
+		}),
+	)
+	btn.Children(func() {
+		ui.Icon(func() *ui.SVG {
+			if copied.Get() {
+				return kubai.Check()
+			}
+			return kubai.Copy()
+		}).Style(style.FontSize(14))
+	}).OnClick(func() {
+		c.Clipboard().SetText(normalizeMarkdownDirectives(source.Peek()))
+		copied.Set(true)
+		if cancel != nil {
+			cancel()
+		}
+		cancel = c.After(2*time.Second, func() {
+			cancel = nil
+			copied.Set(false)
+		})
+	})
+	overlay.Tooltip(btn, label, overlay.TooltipProps{})
+}
+
+func styleLaunchingMeta(el ui.Element, launch *ui.Animated) {
+	if launch == nil {
+		return
+	}
+	visible := func() bool { return launch.Get() >= 0.78 }
+	el.Style(ui.LiveOpacity(func() float32 { return boolToF32(visible()) })).
+		IgnoreInput(func() bool { return !visible() })
 }
 
 func resultDisplayWidth(s string) int {
@@ -1241,7 +1442,7 @@ func resultDisplayWidth(s string) int {
 	return cols
 }
 
-func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *sessionView, e domain.Entry) {
+func (s *desktop) resultNotice(p palette, t domain.Thread, v *sessionView, e domain.Entry) {
 	state := domain.State(e.Status)
 	title := s.state(state)
 	detail := strings.TrimSpace(s.tr(strings.TrimSpace(e.Text)))
@@ -1276,59 +1477,61 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 		if zh {
 			contLbl = "继续"
 		}
-		ui.Box(c.Key("failed-card-"+e.ID)).FillWidth().Padding(4, 0, 6, 4).Children(func() {
-			ui.Column(c).FillWidth().Padding(2, 0, 4, 14).Gap(6).
-				BorderWidth(0, 0, 0, 2).BorderColor(p.FailAccent.Alpha(0.80)).Children(func() {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
-						ui.Icon(c, kubai.CircleAlert()).Size(14, 14).FontSize(14).TextColor(p.FailAccent).Shrink(0)
+		ui.Box().Key("failed-card-"+e.ID).Style(style.Width(style.Fill), style.Padding(4, 0, 6, 4)).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(2, 0, 4, 14), style.Gap(6), style.BorderColor(p.FailAccent.Alpha(0.80)), style.BorderWidth(0, 0, 0, 2)).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
+					ui.Box().Style(style.Width(20), style.Height(20)).Style(style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true)).Children(func() {
+						ui.Icon(kubai.CircleAlert()).Style(style.Width(14), style.Height(14)).Style(style.FontSize(14), style.TextColor(p.FailAccent), style.NoShrink(true))
 					})
-					ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, orbAgentDisplayName(t.Runtime)+" · "+orbPhaseStatusText(phaseError, zh)).
-							FontSize(12.5).FontWeight(620).TextColor(p.FailAccent).SingleLine()
-						ui.Text(c, s.tr("Runtime error")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+					ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Gap(6), style.Align(style.Center)).Children(func() {
+						ui.Text(orbAgentDisplayName(t.Runtime)+" · "+orbPhaseStatusText(phaseError, zh)).
+							Style(style.FontSize(12.5), style.FontWeight(620), style.TextColor(p.FailAccent), style.SingleLine(true))
+
+						ui.Text(s.tr("Runtime error")).Style(style.FontSize(11.5), style.TextColor(p.TextSubtle), style.SingleLine(true))
 					})
-					contBtn := ui.ButtonBase(c.Key("failed-continue-"+e.ID)).Label(contLbl).
-						Height(22).Padding(0, 8).Gap(5).Radius(5).AlignItems(ui.Center).Shrink(0).
-						Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.28)).
-						Cursor(ui.CursorPointer).Disabled(!s.connected).Transition(p.Transition)
-					if contBtn.Hovered() {
-						contBtn.Background(p.Accent.Alpha(0.18)).BorderColor(p.Accent.Alpha(0.45))
-					}
+
+					contBtn := ui.ButtonBase().Key("failed-continue-"+e.ID).Label(contLbl).
+						Style(style.Height(22), style.Padding(0, 8), style.Gap(5), style.Radius(5), style.Align(style.Center), style.NoShrink(true), style.Background(p.AccentSurface), style.BorderWidth(1), style.BorderColor(p.Accent.Alpha(0.28)), style.Cursor(style.CursorPointer)).Disabled(func() bool { return !s.rxInit().connected.Get() }).Style(p.TransitionAttr)
+
+					contBtn.Style(style.Hover(style.Background(p.Accent.Alpha(0.18)), style.BorderColor(p.Accent.Alpha(0.45))))
 					contBtn.Children(func() {
-						ui.Icon(c, kubai.CornerDownRight()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Accent).Shrink(0)
-						ui.Text(c, contLbl).FontSize(11.5).FontWeight(600).TextColor(p.Accent).SingleLine()
+						ui.Icon(kubai.CornerDownRight()).Style(style.Width(11.5), style.Height(11.5)).Style(style.FontSize(11.5), style.TextColor(p.Accent), style.NoShrink(true))
+
+						ui.Text(contLbl).Style(style.FontSize(11.5), style.FontWeight(600), style.TextColor(p.Accent), style.SingleLine(true))
 					}).OnClick(func() {
-						v.draft = contLbl
+						v.setDraft(contLbl)
 						s.send(t.ID)
 					})
+
 					if r, ok := s.run(e.RunID); ok && strings.TrimSpace(r.Input) != "" {
 						retryInput := r.Input
-						retryBtn := ui.ButtonBase(c.Key("failed-retry-"+e.ID)).Label(s.tr("Retry")).
-							Height(22).Padding(0, 7).Gap(5).Radius(5).AlignItems(ui.Center).Shrink(0).
-							Cursor(ui.CursorPointer).Disabled(!s.connected).Transition(p.Transition)
-						if retryBtn.Hovered() {
-							retryBtn.Background(p.SurfaceHover)
-						}
+						retryBtn := ui.ButtonBase().Key("failed-retry-"+e.ID).Label(s.tr("Retry")).
+							Style(style.Height(22), style.Padding(0, 7), style.Gap(5), style.Radius(5), style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer)).Disabled(func() bool { return !s.rxInit().connected.Get() }).Style(p.TransitionAttr)
+
+						retryBtn.Style(style.Hover(style.Background(p.SurfaceHover)))
 						retryBtn.Children(func() {
-							ui.Icon(c, kubai.RotateCw()).Size(11.5, 11.5).FontSize(11.5).TextColor(p.Text).Shrink(0)
-							ui.Text(c, s.tr("Retry")).FontSize(11.5).FontWeight(560).TextColor(p.Text).SingleLine()
+							ui.Icon(kubai.RotateCw()).Style(style.Width(11.5), style.Height(11.5)).Style(style.FontSize(11.5), style.TextColor(p.Text), style.NoShrink(true))
+
+							ui.Text(s.tr("Retry")).Style(style.FontSize(11.5), style.FontWeight(560), style.TextColor(p.Text), style.SingleLine(true))
 						}).OnClick(func() {
-							v.draft = retryInput
+							v.setDraft(retryInput)
 							s.send(t.ID)
 						})
 					}
+
 					if detail != "" {
 						diagPayload := fmt.Sprintf("runtime=%s run=%s\n%s", t.Runtime, e.RunID, detail)
-						ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-							ui.Text(c, s.tr("Copy diagnostics")).FontSize(11).TextColor(p.TextMuted).SingleLine()
-							action.CopyButton(c.Key("failed-copy-"+e.ID), diagPayload, action.CopyButtonProps{Size: ltheme.Small})
+						ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+							ui.Text(s.tr("Copy diagnostics")).Style(style.FontSize(11), style.TextColor(p.TextMuted), style.SingleLine(true))
+
+							action.CopyButton(diagPayload, action.CopyButtonProps{Size: ltheme.Small}).Key("failed-copy-" + e.ID)
 						})
 					}
 				})
+
 				if detail != "" {
-					ui.Scroll(c.Key("failed-scroll-"+e.ID)).MaxHeight(130).FillWidth().Padding(2, scrollbarCompactGutter, 2, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-						ui.Text(c, detail).Font(p.CodeFont).FontSize(11.5).LineHeight(1.5).TextColor(p.FailAccent).Selectable()
+					ui.ScrollView().Key("failed-scroll-"+e.ID).Style(style.MaxHeight(130), style.Width(style.Fill), style.Padding(2, scrollbarCompactGutter, 2, 0)).ScrollbarInsets(style.Pad(2, 0, 2, 0)).Children(func() {
+						ui.Text(detail).Style(style.Font(p.CodeFont), style.FontSize(11.5), style.LineHeight(1.5), style.TextColor(p.FailAccent)).Selectable()
 					})
 				}
 			})
@@ -1338,33 +1541,38 @@ func (s *desktop) resultNotice(c *ui.Context, p palette, t domain.Thread, v *ses
 
 	if state == domain.Interrupted && p.Nebula {
 		// Flat borderless interrupted trace row (no pill card).
-		ui.Row(c.Key("interrupted-card-"+e.ID)).FillWidth().Height(30).Padding(0, 4).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(20, 20).Center().Shrink(0).Children(func() {
-				ui.Icon(c, kubai.CirclePause()).Size(14, 14).FontSize(14).TextColor(p.TextMuted).Shrink(0)
+		ui.Row().Key("interrupted-card-"+e.ID).Style(style.Width(style.Fill), style.Height(30), style.Padding(0, 4), style.Gap(8), style.Align(style.Center)).Children(func() {
+			ui.Box().Style(style.Width(20), style.Height(20)).Style(style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true)).Children(func() {
+				ui.Icon(kubai.CirclePause()).Style(style.Width(14), style.Height(14)).Style(style.FontSize(14), style.TextColor(p.TextMuted), style.NoShrink(true))
 			})
-			ui.Text(c, orbAgentDisplayName(t.Runtime)+" · "+orbPhaseStatusText(phaseInterrupted, s.isZH())).
-				FontSize(12.5).FontWeight(560).TextColor(p.TextMuted).SingleLine()
+
+			ui.Text(orbAgentDisplayName(t.Runtime)+" · "+orbPhaseStatusText(phaseInterrupted, s.isZH())).
+				Style(style.FontSize(12.5), style.FontWeight(560), style.TextColor(p.TextMuted), style.SingleLine(true))
+
 			if detail != "" && detail != title {
-				ui.Text(c, "· "+detail).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").MaxWidth(320)
+				ui.Text("· "+detail).Style(style.FontSize(11.5), style.TextColor(p.TextSubtle), style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(320))
 			}
 		})
 		return
 	}
 
 	isMultiLine := strings.Contains(detail, "\n") || resultDisplayWidth(detail) > 76
+
 	if !isMultiLine {
-		s.centeredEventDivider(c, p, "result-"+e.ID, func() {
-			ui.Icon(c, iconSVG).FontSize(12).TextColor(accent).Shrink(0)
-			ui.Text(c, title).FontSize(11.5).FontWeight(580).TextColor(titleCol).SingleLine().Shrink(0)
+		s.centeredEventDivider(p, "result-"+e.ID, func() {
+			ui.Icon(iconSVG).Style(style.FontSize(12), style.TextColor(accent), style.NoShrink(true))
+
+			ui.Text(title).Style(style.FontSize(11.5), style.FontWeight(580), style.TextColor(titleCol), style.SingleLine(true), style.NoShrink(true))
 			if detail != "" && detail != title {
-				dividerDot(c, p)
-				ui.Text(c, detail).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+				dividerDot(p)
+
+				ui.Text(detail).Style(style.FontSize(11.5), style.TextColor(p.TextMuted), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0), style.Shrink(1))
 			}
 		})
 		return
 	}
 
-	s.expandableCenteredEventDivider(c, p, v, "result:"+e.ID, iconSVG, accent, false, title, titleCol, detail)
+	s.expandableCenteredEventDivider(p, v, "result:"+e.ID, iconSVG, accent, false, title, titleCol, detail)
 }
 
 func (s *desktop) resolvePeerSender(pm domain.PeerMessageEnvelope, fallbackTitle string) (title, runtimeID string, target domain.Thread, hasThread bool) {
@@ -1402,11 +1610,10 @@ func (s *desktop) resolvePeerSender(pm domain.PeerMessageEnvelope, fallbackTitle
 // with a fixed structured header strip and distinct blue-slate card chrome so it is
 // immediately distinguishable from human-authored messages and attributes the sending session.
 func (s *desktop) peerMessageBubble(
-	c *ui.Context, p palette, v *sessionView,
+	p palette, t domain.Thread,
 	e domain.Entry, pm domain.PeerMessageEnvelope,
 	isSteer, legacyEmpty bool,
 ) {
-	_ = v
 	senderTitle, senderRT, targetThread, hasThread := s.resolvePeerSender(pm, e.Title)
 	body := strings.TrimSpace(pm.Body)
 
@@ -1428,40 +1635,38 @@ func (s *desktop) peerMessageBubble(
 	if isSteer {
 		wrapKey = "peer-steer-" + e.ID
 	}
-	ui.Column(c.Key(wrapKey)).FillWidth().AlignItems(ui.End).Children(func() {
-		bubbleWrap := ui.Column(c.Key(wrapKey + "/wrap")).AlignItems(ui.End).MaxWidth(580).Gap(4)
+	ui.Column().Key(wrapKey).Style(style.Width(style.Fill), style.Align(style.End)).Children(func() {
+		bubbleWrap := ui.Column().Key(wrapKey+"/wrap").Style(style.Align(style.End), style.MaxWidth(580), style.Gap(4))
 		bubbleWrap.Children(func() {
-			bubble := ui.Column(c.Key(wrapKey+"/bub")).MinWidth(240).MaxWidth(580).
-				Radius(14, 14, 4, 14).Clip().
-				Background(peerBg).Border(1, peerBorder)
+			bubble := ui.Column().Key(wrapKey+"/bub").Style(style.MinWidth(240), style.MaxWidth(580), style.Overflow(style.Clip), style.Background(peerBg), style.BorderWidth(1), style.BorderColor(peerBorder), style.Radius(14, 14, 4, 14))
 			if !p.Dark {
-				bubble.Shadow(0, 2, 10, 0, peerAccent.Alpha(0.08))
+				bubble.Style(style.Shadow(style.BoxShadow{Y: 2, Blur: 10, Color: peerAccent.Alpha(0.08)}))
 			}
 			bubble.Children(func() {
 				// 1. Fixed structured header strip: [Peer session badge] · From · [Agent logo + Sender session title]
-				ui.Row(c.Key(wrapKey+"/hdr")).FillWidth().Padding(7, 12).Gap(7).AlignItems(ui.Center).
-					Background(peerHeaderBg).Children(func() {
-					ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(999).AlignItems(ui.Center).Shrink(0).
-						Background(peerBadgeBg).Children(func() {
-						ui.Icon(c, kubai.Link2()).Size(11, 11).FontSize(11).TextColor(peerAccent).Shrink(0)
-						ui.Text(c, s.tr("Peer session")).FontSize(10.5).FontWeight(600).TextColor(peerAccent).SingleLine()
+
+				ui.Row().Key(wrapKey+"/hdr").Style(style.Width(style.Fill), style.Padding(7, 12), style.Gap(7), style.Align(style.Center), style.Background(peerHeaderBg)).Children(func() {
+					ui.Row().Style(style.Height(20), style.Padding(0, 7), style.Gap(4), style.Radius(999), style.Align(style.Center), style.NoShrink(true), style.Background(peerBadgeBg)).Children(func() {
+						ui.Icon(kubai.Link2()).Style(style.Width(11), style.Height(11)).Style(style.FontSize(11), style.TextColor(peerAccent), style.NoShrink(true))
+
+						ui.Text(s.tr("Peer session")).Style(style.FontSize(10.5), style.FontWeight(600), style.TextColor(peerAccent), style.SingleLine(true))
 					})
-					ui.Text(c, s.tr("From")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine().Shrink(0)
+
+					ui.Text(s.tr("From")).Style(style.FontSize(11.5), style.TextColor(p.TextSubtle), style.SingleLine(true), style.NoShrink(true))
 
 					if hasThread {
-						senderBtn := ui.ButtonBase(c.Key(wrapKey+"/sender")).Label(senderTitle).
-							Height(22).Padding(0, 6).Gap(5).Radius(6).AlignItems(ui.Center).MinWidth(0).
-							Cursor(ui.CursorPointer).Transition(p.Transition)
-						if senderBtn.Hovered() {
-							senderBtn.Background(peerAccent.Alpha(0.14))
-						}
+						senderBtn := ui.ButtonBase().Key(wrapKey+"/sender").Label(senderTitle).
+							Style(style.Height(22), style.Padding(0, 6), style.Gap(5), style.Radius(6), style.Align(style.Center), style.MinWidth(0), style.Cursor(style.CursorPointer)).Style(p.TransitionAttr)
+
+						senderBtn.Style(style.Hover(style.Background(peerAccent.Alpha(0.14))))
 						senderBtn.Children(func() {
 							if senderRT != "" {
-								runtimeLogo(c, senderRT, 12)
+								runtimeLogo(senderRT, 12)
 							}
-							ui.Text(c, senderTitle).FontSize(12).FontWeight(600).TextColor(p.Text).
-								SingleLine().Ellipsis("…").MaxWidth(310)
-							ui.Icon(c, kubai.ArrowRight()).Size(11, 11).FontSize(11).TextColor(peerAccent.Alpha(0.82)).Shrink(0)
+
+							ui.Text(senderTitle).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(p.Text), style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(310))
+
+							ui.Icon(kubai.ArrowRight()).Style(style.Width(11), style.Height(11)).Style(style.FontSize(11), style.TextColor(peerAccent.Alpha(0.82)), style.NoShrink(true))
 						}).OnClick(func() {
 							s.selectThread(targetThread)
 						})
@@ -1469,60 +1674,52 @@ func (s *desktop) peerMessageBubble(
 						if senderRT != "" {
 							tip += " (" + runtimeName(senderRT) + ")"
 						}
-						overlay.Tooltip(c, senderBtn, tip, overlay.TooltipProps{})
+						overlay.Tooltip(senderBtn, tip, overlay.TooltipProps{})
 					} else {
-						ui.Row(c).Height(22).Padding(0, 4).Gap(5).AlignItems(ui.Center).MinWidth(0).Children(func() {
+						ui.Row().Style(style.Height(22), style.Padding(0, 4), style.Gap(5), style.Align(style.Center), style.MinWidth(0)).Children(func() {
 							if senderRT != "" {
-								runtimeLogo(c, senderRT, 12)
+								runtimeLogo(senderRT, 12)
 							}
-							ui.Text(c, senderTitle).FontSize(12).FontWeight(600).TextColor(p.Text).
-								SingleLine().Ellipsis("…").MaxWidth(320)
+
+							ui.Text(senderTitle).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(p.Text), style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(320))
 						})
 					}
 				})
 
 				// Hairline divider separating fixed header from message body
-				ui.Box(c).FillWidth().Height(1).Background(peerDivider)
+
+				ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(peerDivider))
 
 				// 2. Fixed body area
-				ui.Column(c.Key(wrapKey+"/body")).FillWidth().Padding(9, 13, 10, 13).Gap(6).Children(func() {
+				ui.Column().Key(wrapKey+"/body").Style(style.Width(style.Fill), style.Padding(9, 13, 10, 13), style.Gap(6)).Children(func() {
 					if body != "" {
 						peerKey := wrapKey + "/peer-txt"
-						peerWrap := ui.Column(c.Key(peerKey + "-wrap")).FillWidth()
-						var peerEl ui.Element
+						peerWrap := ui.Column().Key(peerKey + "-wrap").Style(style.Width(style.Fill)).Selectable()
 						peerWrap.Children(func() {
-							peerEl = ui.Text(c.Key(peerKey), body).FontSize(p.ChatFontSize).LineHeight(1.56).TextColor(p.Text).Selectable()
-							s.renderMessageAnnotationPins(c, p, "", peerKey, peerWrap)
+							ui.Text(body).Key(peerKey).Style(style.FontSize(p.ChatFontSize), style.LineHeight(1.56), style.TextColor(p.Text))
+							s.renderMessageAnnotationPins(p, t.ID, peerKey, peerWrap)
 						})
-						s.attachSelectableTextMenu(c, p, peerEl, "", peerKey, body)
+						s.attachSelectionContextMenu(peerWrap, t.ID, peerKey, func() string { return body })
 					} else if legacyEmpty {
-						ui.Text(c, s.tr("Earlier peer message (content not recorded)")).
-							FontSize(12.5).LineHeight(1.45).TextColor(p.TextSubtle)
+						ui.Text(s.tr("Earlier peer message (content not recorded)")).
+							Style(style.FontSize(12.5), style.LineHeight(1.45), style.TextColor(p.TextSubtle))
 					}
 				})
 			})
 
 			// 3. Fixed meta footer row below bubble
-			showCopy := body != "" && (bubbleWrap.Hovered() || bubbleWrap.FocusWithin())
-			copyTarget := float32(0)
-			if showCopy {
-				copyTarget = 1
-			}
-			copyOp := bubbleWrap.Animate("peer-copy-op", copyTarget, 140*time.Millisecond)
 
-			ui.Row(c.Key(wrapKey+"/meta")).AlignItems(ui.Center).Gap(6).Padding(0, 4).Children(func() {
+			visible, opacity := chatCopyReveal(bubbleWrap, s.reduceMotion)
+			ui.Row().Key(wrapKey+"/meta").Style(style.Align(style.Center), style.Gap(6), style.Padding(0, 4)).Children(func() {
 				if body != "" {
-					copyBox := ui.Row(c).AlignItems(ui.Center).Shrink(0).Opacity(copyOp)
-					if !showCopy {
-						copyBox.PassThrough()
-					}
-					copyBox.Children(func() {
-						action.CopyButton(c.Key(e.ID+"/copy-peer"), body, action.CopyButtonProps{Size: ltheme.Small})
+					ui.Row().Style(style.Align(style.Center), style.NoShrink(true), ui.LiveOpacity(opacity)).
+						IgnoreInput(func() bool { return !visible() }).Children(func() {
+						action.CopyButton(body, action.CopyButtonProps{Size: ltheme.Small}).Key(e.ID + "/copy-peer")
 					})
 				}
-				ui.Icon(c, kubai.CornerDownRight()).FontSize(12).TextColor(peerAccent).Shrink(0)
+				ui.Icon(kubai.CornerDownRight()).Style(style.FontSize(12), style.TextColor(peerAccent), style.NoShrink(true))
 				if isSteer {
-					ui.Text(c, s.tr("Peer steering")).FontSize(11.5).FontWeight(540).TextColor(peerAccent).SingleLine()
+					ui.Text(s.tr("Peer steering")).Style(style.FontSize(11.5), style.FontWeight(540), style.TextColor(peerAccent), style.SingleLine(true))
 					if e.Status != "" {
 						stCol := p.TextSubtle
 						switch e.Status {
@@ -1533,14 +1730,16 @@ func (s *desktop) peerMessageBubble(
 						case "declined", "not_delivered", "unknown":
 							stCol = p.Warning
 						}
-						ui.Text(c, "·").FontSize(11).TextColor(p.TextSubtle)
-						ui.Text(c, s.tr(e.Status)).FontSize(11.5).TextColor(stCol).SingleLine()
+
+						ui.Text("·").Style(style.FontSize(11), style.TextColor(p.TextSubtle))
+
+						ui.Text(s.tr(e.Status)).Style(style.FontSize(11.5), style.TextColor(stCol), style.SingleLine(true))
 					}
 				} else {
-					ui.Text(c, s.tr("Peer wake")).FontSize(11.5).FontWeight(540).TextColor(peerAccent).SingleLine()
+					ui.Text(s.tr("Peer wake")).Style(style.FontSize(11.5), style.FontWeight(540), style.TextColor(peerAccent), style.SingleLine(true))
 					if r, ok := s.run(e.RunID); ok && r.State == domain.Queued {
-						display.Tag(c, s.tr("Queued"), display.TagProps{Color: display.TagWarning, Size: ltheme.Small, Round: true})
-						lobeBtn(c, p, e.ID+"/remove", s.tr("Withdraw"), btnOpts{
+						display.Tag(s.tr("Queued"), display.TagProps{Color: display.TagWarning, Size: ltheme.Small, Round: true})
+						lobeBtn(p, e.ID+"/remove", s.tr("Withdraw"), btnOpts{
 							Variant: action.Text,
 							Size:    ltheme.Small,
 							Danger:  true,

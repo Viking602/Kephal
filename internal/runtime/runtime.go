@@ -11,6 +11,7 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"kephal/internal/domain"
+	"kephal/internal/sandbox"
 )
 
 type Capability struct {
@@ -102,6 +103,9 @@ type Spec struct {
 	ModelProviders []domain.CustomModelProvider
 	ProxyBaseURL   string
 	ProxyToken     string
+	// Sandbox, when non-nil, wraps every agent process this spec launches in the
+	// selected OS-level sandbox (bwrap, podman, ...). Nil runs on the host.
+	Sandbox *sandbox.Policy
 }
 
 // RuntimeProfile holds materialized clean-startup isolation overrides (CLI args,

@@ -2,7 +2,6 @@ package ui
 
 import (
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -18,7 +17,7 @@ func TestGlassComposerEditMenu(t *testing.T) {
 			s.prefs.Appearance = appearance
 			s.prefs.Language = "zh-Hans"
 			s.openNew()
-			s.newDraft = "需要复制的草稿"
+			s.setNewComposerDraft("需要复制的草稿")
 			tt := ui.NewTester(s.view, 1280, 860)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.SetLocale("zh-Hans")
@@ -29,8 +28,8 @@ func TestGlassComposerEditMenu(t *testing.T) {
 			}
 			tt.Command("selectAll")
 			tt.Key(ui.Shift, ui.KeyF10)
-			if !slices.Contains(tt.Menu(), "复制") {
-				t.Fatalf("Shift+F10 did not open the edit menu: %q", tt.Menu())
+			if item, ok := tt.AccessByRole(ui.RoleMenuItem, "复制"); !ok || item.Disabled {
+				t.Fatalf("Shift+F10 did not open the edit menu with Copy enabled: %q", tt.Texts())
 			}
 			tt.Key(0, ui.KeyEscape)
 			if !tt.Focused(message) {
@@ -43,12 +42,10 @@ func TestGlassComposerEditMenu(t *testing.T) {
 			if !ok || copyRow.H != 30 {
 				t.Fatalf("expected the shared 30px glass menu row, got %+v", copyRow)
 			}
-			tt.Move(copyRow.X+copyRow.W/2, copyRow.Y+copyRow.H/2)
+			tt.MoveTo(copyRow.Center())
 			tt.Advance(250 * time.Millisecond)
 			saveShotIfRequested(t, "glass-composer-edit-menu-"+appearance, tt.Image())
-			if err := tt.ChooseMenuItem("复制"); err != nil {
-				t.Fatal(err)
-			}
+			tt.ClickAt(copyRow.Center())
 			if tt.Clipboard() != s.newDraft {
 				t.Fatalf("copy did not use the composer selection: %q", tt.Clipboard())
 			}
@@ -74,30 +71,40 @@ func TestGlassMarkdownContextMenus(t *testing.T) {
 			tt.Frame()
 			for _, menu := range []struct {
 				target, action, clipboard, shot string
+				link                            bool
 			}{
-				{"Windows 便携包已构建完成。", "复制为 Markdown", markdown, "glass-markdown-menu-"},
-				{"\uFFFC\u2060构建预览", "复制路径", filepath.Join(worktree, "dist", "preview.png"), "glass-attachment-menu-"},
+				{"Windows 便携包已构建完成。", "复制为 Markdown", markdown, "glass-markdown-menu-", false},
+				{"构建预览", "复制路径", filepath.Join(worktree, "dist", "preview.png"), "glass-attachment-menu-", true},
 			} {
-				target, ok := tt.Find(menu.target)
-				if !ok {
-					t.Fatalf("could not find the context menu target %q", menu.target)
+				var target ui.Rect
+				var ok bool
+				if menu.link {
+					var link ui.AccessInfo
+					link, ok = tt.AccessByRole(ui.RoleLink, menu.target)
+					target = link.Bounds
+				} else {
+					target, ok = tt.Find(menu.target)
 				}
-				tt.RightClickAt(target.X+min(target.W/2, 90), target.Y+target.H/2)
+				if !ok || target.Empty() {
+					t.Fatalf("could not find the visible context menu target %q at %+v", menu.target, target)
+				}
+				tt.RightClickAt(ui.Point{X: target.X + min(target.W/2, 90), Y: target.Y + target.H/2})
 				row, ok := tt.Find(menu.action)
 				if !ok || row.H < 29.99 || row.H > 30.01 {
-					t.Fatalf("expected a 30px glass menu row for %q, got %+v in %q", menu.action, row, tt.Menu())
+					t.Fatalf("expected a 30px glass menu row for %q at %v, got %+v in %q", menu.action, target, row, tt.Texts())
 				}
 				copyItem, ok := tt.AccessByRole(ui.RoleMenuItem, "复制")
 				if !ok || !copyItem.Disabled {
 					t.Fatal("Copy should be disabled when there is no text selection")
 				}
-				tt.Move(row.X+row.W/2, row.Y+row.H/2)
+				tt.MoveTo(row.Center())
 				tt.Advance(250 * time.Millisecond)
 				saveShotIfRequested(t, menu.shot+appearance, tt.Image())
 				tt.Key(0, ui.KeyEnter)
 				if tt.Clipboard() != menu.clipboard {
 					t.Fatalf("%s copied %q, want %q", menu.action, tt.Clipboard(), menu.clipboard)
 				}
+				tt.Advance(250 * time.Millisecond)
 			}
 		})
 	}

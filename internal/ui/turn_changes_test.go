@@ -4,11 +4,13 @@ import (
 	"errors"
 	"image/color"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"kephal/internal/domain"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
@@ -162,10 +164,10 @@ func TestTurnChangesCardRenderAndInteractions(t *testing.T) {
 	tester := ui.NewTester(s.view, 1280, 820)
 	tester.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tester.Frame()
-	for elapsed := time.Duration(0); tester.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+	for elapsed := time.Duration(0); tester.FrameRequested() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
 		tester.Advance(16 * time.Millisecond)
 	}
-	if tester.FramePending() {
+	if tester.FrameRequested() {
 		t.Fatal("turn changes card did not settle to 0 FPS at idle")
 	}
 
@@ -175,8 +177,8 @@ func TestTurnChangesCardRenderAndInteractions(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected button with label %q, texts=%v", label, tester.Texts())
 		}
-		tester.ClickAt(btn.Bounds.X+btn.Bounds.W/2, btn.Bounds.Y+btn.Bounds.H/2)
-		for elapsed := time.Duration(0); tester.FramePending() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tester.ClickAt(btn.Bounds.Center())
+		for elapsed := time.Duration(0); tester.FrameRequested() && elapsed < 900*time.Millisecond; elapsed += 16 * time.Millisecond {
 			tester.Advance(16 * time.Millisecond)
 		}
 	}
@@ -196,7 +198,7 @@ func TestTurnChangesCardRenderAndInteractions(t *testing.T) {
 	if !tester.HasText("chat.go") || !tester.HasText("handoff.go") {
 		t.Fatalf("expected nested files 'chat.go' and 'handoff.go' after expanding all, texts=%v", tester.Texts())
 	}
-	if tester.FramePending() {
+	if tester.FrameRequested() {
 		t.Fatal("expanded turn changes card did not settle to 0 FPS")
 	}
 
@@ -216,8 +218,8 @@ func TestTurnChangesCardRenderAndInteractions(t *testing.T) {
 	}
 
 	// Click "打开差异" -> opens Changes tab list (clearing single-file diff when >1 files).
-	s.prefs.ShowWorkspace = false
-	s.page = 0
+	s.setShowWorkspace(false)
+	s.setPage(0)
 	tester.Frame()
 	clickButton("打开差异")
 	if !s.prefs.ShowWorkspace || s.page != 1 {
@@ -232,6 +234,7 @@ func TestTurnChangesFileRowColors(t *testing.T) {
 	for _, mode := range []string{"light", "dark"} {
 		t.Run(mode, func(t *testing.T) {
 			s := demoDesktop()
+			s.prefs.Appearance = mode
 			thread, _ := s.current()
 			view := s.session(thread.ID)
 			changes := domain.TurnChanges{Added: 40, Removed: 13, Files: []domain.ChangedFile{
@@ -243,11 +246,12 @@ func TestTurnChangesFileRowColors(t *testing.T) {
 			p := resolvePalette("spring-missive", dark, ui.Preferences{})
 			p.Transition = uiButtonTransition
 			p.Wallpaper = presetWallpaperBitmap("alpine-dusk", true)
-			tt := ui.NewTester(func(c *ui.Context) {
+			tt := ui.NewTester(func() {
+				c := ui.Current()
 				c.SetTheme(themeConfigFor("spring-missive").Theme(dark))
-				ui.Column(c).Fill().Padding(12).Draw(func(pt *ui.Painter, r ui.Rect) {
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(12)).Draw(func(pt *ui.Painter, r ui.Rect) {
 					drawThemeBackdropRounded(pt, r, p, 0)
-				}).Children(func() { s.turnChangesCard(c, p, thread, view, row) })
+				}).Children(func() { s.turnChangesCard(p, thread, view, row) })
 			}, 760, 164)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
@@ -260,10 +264,10 @@ func TestTurnChangesFileRowColors(t *testing.T) {
 				}
 				return btn.Bounds
 			}
-			checkFill := func(state string, x, y float32, backdrop color.RGBA, fill ui.Color) {
+			checkFill := func(state string, x, y float32, backdrop color.RGBA, fill style.Color) {
 				t.Helper()
 				tt.Advance(250 * time.Millisecond)
-				want := fill.Over(ui.RGB(backdrop.R, backdrop.G, backdrop.B))
+				want := fill.Over(style.RGB(backdrop.R, backdrop.G, backdrop.B))
 				got := tt.Image().RGBAAt(int(x), int(y))
 				for _, pair := range [][2]uint8{{got.R, want.R}, {got.G, want.G}, {got.B, want.B}} {
 					if max(pair[0], pair[1])-min(pair[0], pair[1]) > 2 {
@@ -272,27 +276,27 @@ func TestTurnChangesFileRowColors(t *testing.T) {
 				}
 			}
 			folder := bounds("internal/ui")
-			x, y := folder.X+folder.W/2, folder.Y+folder.H/2
-			idle := tt.Image().RGBAAt(int(x), int(y))
-			tt.Move(x, y)
-			checkFill("folder hover", x, y, idle, settingsGlassHoverBg(p))
-			tt.Press(x, y)
-			checkFill("folder press", x, y, idle, settingsGlassActivePillBg(p))
-			tt.Release(x, y)
-			tt.Move(0, 0)
-			checkFill("expanded folder after pointer leaves", x, y, idle, ui.Transparent)
+			folderCenter := folder.Center()
+			idle := tt.Image().RGBAAt(int(folderCenter.X), int(folderCenter.Y))
+			tt.MoveTo(folderCenter)
+			checkFill("folder hover", folderCenter.X, folderCenter.Y, idle, settingsGlassHoverBg(p))
+			tt.Press(folderCenter, 0)
+			checkFill("folder press", folderCenter.X, folderCenter.Y, idle, settingsGlassActivePillBg(p))
+			tt.Release(folderCenter)
+			tt.MoveTo(ui.Point{})
+			checkFill("expanded folder after pointer leaves", folderCenter.X, folderCenter.Y, idle, style.Transparent)
 
 			file := bounds("internal/ui/chat.go")
 			fx, fy := file.X+file.W/2, file.Y+file.H/2
 			fileIdle := tt.Image().RGBAAt(int(fx), int(fy))
-			tt.Move(fx, fy)
+			tt.MoveTo(ui.Point{X: fx, Y: fy})
 			checkFill("file hover", fx, fy, fileIdle, settingsGlassHoverBg(p))
 			hoverBorder := tt.Image().RGBAAt(int(fx), int(file.Y))
-			tt.Move(x, y)
+			tt.MoveTo(folderCenter)
 			tt.Advance(250 * time.Millisecond)
 			saveShotIfRequested(t, "turn-changes-folder-"+mode, tt.Image())
 
-			tt.Move(0, 0)
+			tt.MoveTo(ui.Point{})
 			for i := 0; i < 6 && !tt.Focused("chat.go"); i++ {
 				tt.Key(0, ui.KeyTab)
 			}
@@ -442,9 +446,11 @@ func TestTurnChangesLiveCompletionSmoothReveal(t *testing.T) {
 			{Path: "internal/ui/turn_changes.go", Status: "M", Added: 424, Removed: 24},
 		},
 	}
-	s.snapshot.Runs[0].State = domain.Completed
-	s.snapshot.Runs[0].FinishedAt = now
-	v.history = []domain.Entry{
+	snap := s.snapshot
+	snap.Runs = slices.Clone(snap.Runs)
+	snap.Runs[0].State = domain.Completed
+	snap.Runs[0].FinishedAt = now
+	snap.Timeline = []domain.Entry{
 		{Seq: 1, ID: "lc-in", RunID: runID, Kind: "input", Title: "User", Text: "完成改动并运行测试"},
 		{Seq: 2, ID: "lc-asst", RunID: runID, Kind: "assistant", Title: "AGY", Text: "已完成全部改动并通过全量测试。", Status: "completed"},
 		{Seq: 3, ID: "lc-usg", RunID: runID, Kind: "usage", Text: domain.MarshalUsage(domain.UsageMetrics{
@@ -452,8 +458,7 @@ func TestTurnChangesLiveCompletionSmoothReveal(t *testing.T) {
 		})},
 		{Seq: 4, ID: "lc-chg", RunID: runID, Kind: "changes", Title: "Changed files", Text: domain.FormatTurnChanges(tc), Status: "completed"},
 	}
-	s.session(s.selected).timelineCache.rows = nil
-	s.session(s.selected).timelineCache.listRows = nil
+	s.useSnapshot(threadID, snap)
 
 	// Frame right after completion: changes card waits for reveal + breathing beat instead of slamming in immediately.
 	tester.Frame()
@@ -480,7 +485,7 @@ func TestTurnChangesLiveCompletionSmoothReveal(t *testing.T) {
 			lastProgress = st.progress
 			sawMidReveal = true
 		}
-		if st != nil && st.phase == changesDone && !tester.FramePending() {
+		if st != nil && st.phase == changesDone && !tester.FrameRequested() {
 			break
 		}
 	}
@@ -493,7 +498,7 @@ func TestTurnChangesLiveCompletionSmoothReveal(t *testing.T) {
 	if !tester.HasText("3 个已更改的文件") {
 		t.Fatalf("expected turn changes card visible after reveal, texts=%v", tester.Texts())
 	}
-	if tester.FramePending() {
+	if tester.FrameRequested() {
 		t.Fatal("completed turn changes reveal must settle to 0 FPS")
 	}
 }

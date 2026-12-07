@@ -207,7 +207,6 @@ func seedExtensionsDemoState(cleanOn bool) domain.ExtensionsState {
 }
 
 func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
-
 	for _, theme := range []struct {
 		name string
 		dark bool
@@ -357,7 +356,7 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 			state:          seedExtensionsDemoState(true),
 			pluginExpanded: map[string]bool{"managed-plugin:pi-toolkit": true},
 		}
-		tt := ui.NewTester(s.view, 1280, 860)
+		tt, viewContext := newUITesterWithContext(s.view, 1280, 860)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
 		for _, want := range []string{
@@ -379,8 +378,11 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 		}
 
 		// Also verify Host Import -> Plugins surfaces host-pi candidate cleanly.
-		s.ext.subTab = 4
-		s.ext.hostTab = 2
+		viewContext.Post(func() {
+			s.ext.subTab = 4
+			s.ext.hostTab = 2
+			s.bumpExt()
+		})
 		tt.Frame()
 		for _, want := range []string{"guard", "Pi CLI", "Pi: extensions · 0 技能 · 0 MCP · 0 钩子"} {
 			if !tt.HasText(want) {
@@ -423,7 +425,7 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 			state:          seedExtensionsDemoState(true),
 			pluginExpanded: map[string]bool{"managed-plugin:pi-toolkit": true},
 		}
-		tt := ui.NewTester(s.view, 1280, 860)
+		tt, viewContext := newUITesterWithContext(s.view, 1280, 860)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 		tt.Frame()
 		for _, want := range []string{
@@ -446,14 +448,7 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 		}
 
 		// Switch to Pi Plugin Marketplace inside Agent Providers -> Pi
-		s.ext.piRuntimeSubTab = 2
-		s.ext.piMarketLoaded = true
-		s.ext.piMarketCategory = "all"
-		s.ext.piMarketSort = "popular"
-		s.ext.piMarketTotal = 14474
-		s.ext.piMarketHasMore = true
-		s.ext.piMarketExpandedPkg = "pi-web-access"
-		s.ext.piMarketPackages = []domain.PiMarketplacePackage{
+		packages := []domain.PiMarketplacePackage{
 			{
 				Name:             "pi-web-access",
 				Version:          "0.48.0",
@@ -495,7 +490,7 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 				},
 			},
 		}
-		s.ext.piMarketCompatCache = map[string]domain.PiCompatCheckResult{
+		compatCache := map[string]domain.PiCompatCheckResult{
 			"pi-web-access": {
 				Source:        "npm:pi-web-access",
 				Name:          "pi-web-access",
@@ -511,6 +506,17 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 				},
 			},
 		}
+		viewContext.Post(func() {
+			s.ext.piMarketLoaded = true
+			s.ext.piMarketCategory = "all"
+			s.ext.piMarketSort = "popular"
+			s.ext.piMarketTotal = 14474
+			s.ext.piMarketHasMore = true
+			s.ext.piMarketExpandedPkg = "pi-web-access"
+			s.ext.piMarketPackages = packages
+			s.ext.piMarketCompatCache = compatCache
+			s.setPiPluginsSubTab(2)
+		})
 		tt.Frame()
 		for _, want := range []string{
 			"Agent 供应商",
@@ -545,7 +551,7 @@ func TestSettingsExtensionsPageRendersCleanly(t *testing.T) {
 	tt := ui.NewTester(s.view, 1280, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
-	tt.Wheel(800, 500, 0, 420)
+	tt.Wheel(ui.Point{X: 800, Y: 500}, 0, 420, false, 0)
 	tt.Frame()
 	if !tt.HasText("项目扩展覆盖") {
 		t.Fatalf("expected '项目扩展覆盖' card inside Projects settings tab, texts=%v", tt.Texts())

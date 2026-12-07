@@ -19,9 +19,10 @@ func TestReadSummaryShowsExpandedFilenames(t *testing.T) {
 		!slices.Equal(pt.ReadFiles, []string{"internal/terminal/frame.go", "internal/terminal/parser.go"}) {
 		t.Fatalf("read paths %v, single target %q, command %q", pt.ReadFiles, pt.FileKey, pt.RawCommand)
 	}
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := ui.NewTester(func() {
+		c := ui.Current()
 		p := resolvePalette("system", false, c.Preferences())
-		s.renderCodexStepSummary(c, p, "read", pt, 1, false, 0, true)
+		s.renderCodexStepSummary(p, "read", pt, 1, false, 0, true)
 	}, 520, 80)
 	tt.Frame()
 	if !tt.HasText("已读取 frame.go、parser.go") || tt.HasText("已读取 {frame,parser}.go") {

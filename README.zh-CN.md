@@ -168,6 +168,23 @@ kephal flow resolve <run_id> [node_id] --port <port> --note "LGTM" --wait
 
 仓库内 `.kephal/{flows,nodes}/` 目录下的项目级包在执行前需要本机交互式信任确认（运行 `kephal flow trust <flow|path>` 或在 GUI 弹窗确认）。
 
+## 隔离（沙箱）
+
+Kephal 可以把它启动的所有 Agent 放进系统级沙箱运行，包括对话会话、CLI 终端标签页、DAG
+Agent 与 Shell 节点以及子 Agent。在 **设置 → 隔离** 中选择后端；页面会检测已安装的工具，
+并显示其路径与版本。
+
+- Linux：Bubblewrap（bwrap）、Landlock、Podman、Docker、Firejail、nsjail、systemd-run。
+- macOS：sandbox-exec。
+- Windows：可检测，暂不支持。
+
+默认为 **不隔离（宿主机）**。启用后，Agent 可写项目，系统只读，并获得私有的 `/tmp` 与空的
+`$HOME`；只有它自己的 CLI、配置目录、hook shim、MCP 配置和 Kephal IPC socket 会被挂载回来。
+网络（默认开启）、SSH agent、GPU、额外路径和按项目覆盖都可配置。DAG 节点的 `sandbox_cfg`
+由所选后端执行；在“不隔离”下这些节点会在宿主机运行并显示 *降级* 警告。后端缺失时启动会
+直接失败，而不会回退到宿主机。后端矩阵、策略映射与各系统限制见
+[docs/sandboxing.md](docs/sandboxing.md)。
+
 ## 内置 MCP 服务
 
 Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册三个内置 MCP 服务：

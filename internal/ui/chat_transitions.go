@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"kephal/internal/app"
 	"kephal/internal/domain"
@@ -27,6 +28,7 @@ type runSettleState struct {
 	foldStartAt time.Time
 	progress    float32
 	liveItems   []timelineRow
+	progressSig *ui.Signal[float32]
 }
 
 type turnChangesPhase uint8
@@ -44,14 +46,88 @@ type turnChangesRevealAnim struct {
 	startedAt   time.Time
 	naturalH    float32
 	progress    float32
+	phaseSig    *ui.Signal[turnChangesPhase]
+	progressSig *ui.Signal[float32]
+	naturalHSig *ui.Signal[float32]
 }
 
 type disclosureAnim struct {
-	opening   bool
-	from      float32
-	startedAt time.Time
-	naturalH  float32
-	progress  float32
+	opening     bool
+	from        float32
+	startedAt   time.Time
+	naturalH    float32
+	progress    float32
+	progressSig *ui.Signal[float32]
+}
+
+func (st *runSettleState) setProgress(progress float32) {
+	st.progress = progress
+	if st.progressSig == nil {
+		st.progressSig = ui.NewSignal(progress)
+	} else {
+		st.progressSig.Set(progress)
+	}
+}
+
+func (st *runSettleState) foldingProgress() float32 {
+	if st.progressSig == nil {
+		return clamp01(st.progress)
+	}
+	return clamp01(st.progressSig.Get())
+}
+
+func (st *turnChangesRevealAnim) rxInit() {
+	if st.phaseSig == nil {
+		st.phaseSig = ui.NewSignal(st.phase)
+		st.progressSig = ui.NewSignal(st.progress)
+		st.naturalHSig = ui.NewSignal(st.naturalH)
+	}
+}
+
+func (st *turnChangesRevealAnim) revealPhase() turnChangesPhase {
+	st.rxInit()
+	return st.phaseSig.Get()
+}
+
+func (st *turnChangesRevealAnim) revealProgress() float32 {
+	st.rxInit()
+	return st.progressSig.Get()
+}
+
+func (st *turnChangesRevealAnim) revealNaturalH() float32 {
+	st.rxInit()
+	return st.naturalHSig.Get()
+}
+
+func (st *turnChangesRevealAnim) setNaturalH(height float32) {
+	st.naturalH = height
+	if st.naturalHSig != nil {
+		st.naturalHSig.Set(height)
+	}
+}
+
+func (st *turnChangesRevealAnim) setReveal(phase turnChangesPhase, progress float32) {
+	st.phase, st.progress = phase, progress
+	if st.phaseSig != nil {
+		st.phaseSig.Set(phase)
+		st.progressSig.Set(progress)
+	}
+}
+
+func (anim *disclosureAnim) setProgress(progress float32) {
+	anim.progress = progress
+	if anim.progressSig == nil {
+		anim.progressSig = ui.NewSignal(progress)
+	} else {
+		anim.progressSig.Set(progress)
+	}
+}
+
+func (anim *disclosureAnim) revealProgress() float32 {
+	if anim.progressSig == nil {
+		return clamp01(anim.progress)
+	}
+	return clamp01(anim.progressSig.Get())
 }
 
 func easeOutQuad(t float32) float32 {
@@ -73,12 +149,19 @@ func smoothEaseInOut(t float32) float32 {
 // syncDisclosureAnims drives smooth 60fps height/opacity/glide animations for list-level
 // disclosures (settled turn summaries, interrupted turn bars, and explore tool groups)
 // triggered by user clicks, then hands off invisibly to virtualized ui.List rows at 0 FPS.
-func (s *desktop) syncDisclosureAnims(c *ui.Context, v *sessionView, rows []timelineRow, reduceMotion bool) bool {
+func (s *desktop) syncDisclosureAnims(v *sessionView, rows []timelineRow, reduceMotion, advancingFrame bool) bool {
+	c := ui.Current()
 	if v == nil || len(v.disclosureAnims) == 0 {
 		return false
 	}
 	if reduceMotion {
+		for _, anim := range v.disclosureAnims {
+			if anim != nil {
+				anim.setProgress(boolToF32(anim.opening))
+			}
+		}
 		clear(v.disclosureAnims)
+		v.timelineCache.wake.structure = true
 		return false
 	}
 	validKeys := make(map[string]struct{}, len(v.disclosureAnims))
@@ -135,6 +218,7 @@ func (s *desktop) syncDisclosureAnims(c *ui.Context, v *sessionView, rows []time
 	for key, anim := range v.disclosureAnims {
 		if _, ok := validKeys[key]; !ok || anim == nil {
 			delete(v.disclosureAnims, key)
+			v.timelineCache.wake.structure = true
 			continue
 		}
 		target := float32(0)
@@ -150,6 +234,7 @@ func (s *desktop) syncDisclosureAnims(c *ui.Context, v *sessionView, rows []time
 		}
 		if absSpan < 0.001 {
 			delete(v.disclosureAnims, key)
+			v.timelineCache.wake.structure = true
 			continue
 		}
 		dur := time.Duration(float32(baseDur) * absSpan)
@@ -157,28 +242,28 @@ func (s *desktop) syncDisclosureAnims(c *ui.Context, v *sessionView, rows []time
 			dur = minRevDur
 		}
 		if anim.startedAt.IsZero() {
-			anim.startedAt = now
-			anim.progress = anim.from
+			// Give the list a frame to mount and measure the clipped rows
+			// before advancing an animation started by an input handler.
+			if advancingFrame {
+				anim.startedAt = now
+			}
+			anim.setProgress(anim.from)
 			anyActive = true
-			c.AnimationFrame()
+
+			v.timelineCache.wake.frame = true
 			continue
 		}
 		el := now.Sub(anim.startedAt)
 		if el >= dur {
-			anim.progress = target
+			anim.setProgress(target)
 			delete(v.disclosureAnims, key)
+			v.timelineCache.wake.structure = true
 			continue
 		}
-		frac := float32(el) / float32(dur)
-		var eased float32
-		if anim.opening {
-			eased = easeOutQuad(frac)
-		} else {
-			eased = smoothEaseInOut(frac)
-		}
-		anim.progress = clamp01(anim.from + span*eased)
+		fraction := float32(el) / float32(dur)
+		anim.setProgress(clamp01(anim.from + span*smoothEaseInOut(fraction)))
 		anyActive = true
-		c.AnimationFrame()
+		v.timelineCache.wake.frame = true
 	}
 	return anyActive
 }
@@ -204,6 +289,7 @@ func (s *desktop) syncLiveEntryArrivals(v *sessionView, reduceMotion bool) {
 		v.historySeeded = true
 		return
 	}
+	reduceMotion = reduceMotion || ui.Current().Preferences().ReduceMotion
 	for _, e := range v.history {
 		if _, seen := v.knownEntries[e.ID]; seen {
 			continue
@@ -248,7 +334,8 @@ func (s *desktop) syncLiveEntryArrivals(v *sessionView, reduceMotion bool) {
 //  2. Smoothly collapses the intermediate process from its measured natural height to 0 over
 //     340ms while fading in the settled "已工作 N 秒" receipt right above it.
 //  3. Settles strictly to 0 FPS once complete (or skips immediately for loaded history / ReduceMotion).
-func (s *desktop) syncTurnSettleStates(c *ui.Context, t domain.Thread, v *sessionView, rows []timelineRow, reduceMotion bool) bool {
+func (s *desktop) syncTurnSettleStates(t domain.Thread, v *sessionView, rows []timelineRow, reduceMotion bool) bool {
+	c := ui.Current()
 	if !reduceMotion {
 		observe := func(id string) {
 			if v.seenLiveRuns == nil {
@@ -291,8 +378,11 @@ func (s *desktop) syncTurnSettleStates(c *ui.Context, t domain.Thread, v *sessio
 		}
 		if reduceMotion || s.bgResumeSnap || s.windowHidden || !v.seenLiveRuns[row.runID] || v.expanded[row.key] {
 			if st := v.turnSettle[row.runID]; st != nil {
-				st.phase = settleDone
-				st.progress = 1
+				if st.phase != settleDone {
+					v.timelineCache.wake.structure = true
+					st.phase = settleDone
+				}
+				st.setProgress(1)
 				st.liveItems = nil
 			} else if s.bgResumeSnap || s.windowHidden {
 				if v.turnSettle == nil {
@@ -338,6 +428,7 @@ func (s *desktop) syncTurnSettleStates(c *ui.Context, t domain.Thread, v *sessio
 				st.foldStartAt = now
 			}
 			v.turnSettle[row.runID] = st
+			v.timelineCache.wake.structure = true
 		}
 		switch st.phase {
 		case settleWaitingReveal:
@@ -350,7 +441,8 @@ func (s *desktop) syncTurnSettleStates(c *ui.Context, t domain.Thread, v *sessio
 			}
 			if wait := maxWaitReveal - now.Sub(st.completedAt); stillRevealing && wait > 0 {
 				anyActive = true
-				c.After(min(wait, 50*time.Millisecond))
+
+				v.timelineCache.wake.after(min(wait, 50*time.Millisecond))
 				continue
 			}
 			if st.revealedAt.IsZero() {
@@ -358,26 +450,30 @@ func (s *desktop) syncTurnSettleStates(c *ui.Context, t domain.Thread, v *sessio
 			}
 			if wait := settleBreath - now.Sub(st.revealedAt); wait > 0 {
 				anyActive = true
-				c.After(wait)
+
+				v.timelineCache.wake.after(wait)
 				continue
 			}
 			st.phase = settleFolding
+			v.timelineCache.wake.structure = true
 			st.foldStartAt = now
-			st.progress = 0
+			st.setProgress(0)
 			anyActive = true
-			c.AnimationFrame()
+
+			v.timelineCache.wake.frame = true
 		case settleFolding:
 			el := now.Sub(st.foldStartAt)
 			if el >= foldDur {
-				st.progress = 1
+				st.setProgress(1)
 				st.phase = settleDone
+				v.timelineCache.wake.structure = true
 				st.liveItems = nil
 				v.clearLiveSegmentDisclosures(row.runID)
 				continue
 			}
-			st.progress = smoothEaseInOut(float32(el) / float32(foldDur))
+			st.setProgress(smoothEaseInOut(float32(el) / float32(foldDur)))
 			anyActive = true
-			c.AnimationFrame()
+			v.timelineCache.wake.frame = true
 		}
 	}
 	return anyActive
@@ -387,7 +483,8 @@ func (s *desktop) syncTurnSettleStates(c *ui.Context, t domain.Thread, v *sessio
 // "N changed files" card so it never slams onto screen at full height while the
 // final reply is still finishing its reveal. Loaded history, ReduceMotion, and
 // background-restored turns settle immediately at 0 FPS.
-func (s *desktop) syncTurnChangesReveal(c *ui.Context, v *sessionView, rows []timelineRow, reduceMotion bool) bool {
+func (s *desktop) syncTurnChangesReveal(v *sessionView, rows []timelineRow, reduceMotion bool) bool {
+	c := ui.Current()
 	if len(v.seenLiveRuns) == 0 {
 		return false
 	}
@@ -410,9 +507,13 @@ func (s *desktop) syncTurnChangesReveal(c *ui.Context, v *sessionView, rows []ti
 			if v.turnChangesReveal == nil {
 				v.turnChangesReveal = make(map[string]*turnChangesRevealAnim, 8)
 			}
-			v.turnChangesReveal[row.key] = &turnChangesRevealAnim{
-				phase:    changesDone,
-				progress: 1,
+			if current := v.turnChangesReveal[row.key]; current != nil {
+				if current.phase != changesDone {
+					v.timelineCache.wake.structure = true
+					current.setReveal(changesDone, 1)
+				}
+			} else {
+				v.turnChangesReveal[row.key] = &turnChangesRevealAnim{phase: changesDone, progress: 1}
 			}
 			continue
 		}
@@ -426,6 +527,7 @@ func (s *desktop) syncTurnChangesReveal(c *ui.Context, v *sessionView, rows []ti
 				completedAt: now,
 			}
 			v.turnChangesReveal[row.key] = st
+			v.timelineCache.wake.structure = true
 		}
 		switch st.phase {
 		case changesWaitingReveal:
@@ -438,7 +540,8 @@ func (s *desktop) syncTurnChangesReveal(c *ui.Context, v *sessionView, rows []ti
 			}
 			if wait := maxWaitReveal - now.Sub(st.completedAt); stillRevealing && wait > 0 {
 				anyActive = true
-				c.After(min(wait, 50*time.Millisecond))
+
+				v.timelineCache.wake.after(min(wait, 50*time.Millisecond))
 				continue
 			}
 			if st.revealedAt.IsZero() {
@@ -446,31 +549,33 @@ func (s *desktop) syncTurnChangesReveal(c *ui.Context, v *sessionView, rows []ti
 			}
 			if wait := changesBreathDelay - now.Sub(st.revealedAt); wait > 0 {
 				anyActive = true
-				c.After(wait)
+
+				v.timelineCache.wake.after(wait)
 				continue
 			}
-			st.phase = changesRevealing
 			st.startedAt = now
-			st.progress = 0
+			st.setReveal(changesRevealing, 0)
+			v.timelineCache.wake.structure = true
 			anyActive = true
-			c.AnimationFrame()
+
+			v.timelineCache.wake.frame = true
 		case changesRevealing:
 			el := now.Sub(st.startedAt)
 			if el >= changesRevealDur {
-				st.progress = 1
-				st.phase = changesDone
+				st.setReveal(changesDone, 1)
+				v.timelineCache.wake.structure = true
 				continue
 			}
 			if st.naturalH <= 0 {
 				// A card outside the viewport still settles by the same deadline.
-				st.progress = 0
+				st.setReveal(changesRevealing, 0)
 				anyActive = true
-				c.AnimationFrame()
+				v.timelineCache.wake.frame = true
 				continue
 			}
-			st.progress = easeOutCubic(float32(el) / float32(changesRevealDur))
+			st.setReveal(changesRevealing, easeOutCubic(float32(el)/float32(changesRevealDur)))
 			anyActive = true
-			c.AnimationFrame()
+			v.timelineCache.wake.frame = true
 		}
 	}
 	return anyActive
@@ -483,6 +588,8 @@ const (
 	timelineListTool
 	timelineListLiveTrace
 	timelineListDisclosureAnim
+	timelineListOlder
+	timelineListQueued
 )
 
 type timelineListRow struct {
@@ -494,6 +601,7 @@ type timelineListRow struct {
 	items         []timelineRow
 	settle        *runSettleState
 	disclosure    *disclosureAnim
+	changeReveal  *turnChangesRevealAnim
 	settleOpacity float32
 	reveal        *detailReveal
 	gap           float32
@@ -513,7 +621,7 @@ type detailReveal struct {
 func (r *detailReveal) opacity() float32 {
 	alpha := float32(1)
 	for ; r != nil; r = r.parent {
-		alpha = min(alpha, r.anim.progress)
+		alpha = min(alpha, r.anim.revealProgress())
 	}
 	return alpha
 }
@@ -604,7 +712,8 @@ const (
 //  2. Reasoning -> Tool (380ms): holds a live-seen reasoning entry gently active after its
 //     streamPacer finishes revealing so a quick Thinking -> Tool handoff never flashes a
 //     phantom bottom "思考中" row in between.
-func (s *desktop) syncLiveTraceGrace(c *ui.Context, v *sessionView, rows []timelineRow, reduceMotion bool) {
+func (s *desktop) syncLiveTraceGrace(v *sessionView, rows []timelineRow, reduceMotion bool) {
+	c := ui.Current()
 	now := c.Now()
 
 	// Track which reasoning entries have ever been observed actively streaming so pre-completed
@@ -627,8 +736,7 @@ func (s *desktop) syncLiveTraceGrace(c *ui.Context, v *sessionView, rows []timel
 
 	activeSegKeys := make(map[string]struct{}, 4)
 	activeReasonKeys := make(map[string]struct{}, 4)
-	clear(v.liveSegGraceActive)
-	clear(v.liveReasonGraceActive)
+	var activeSegments, activeReasons map[string]bool
 
 	for i := range rows {
 		row := &rows[i]
@@ -656,11 +764,12 @@ func (s *desktop) syncLiveTraceGrace(c *ui.Context, v *sessionView, rows []timel
 				v.liveSegGrace[prev.key] = endedAt
 			}
 			if rem := liveToolTailGrace - now.Sub(endedAt); rem > 0 {
-				if v.liveSegGraceActive == nil {
-					v.liveSegGraceActive = make(map[string]bool, 4)
+				if activeSegments == nil {
+					activeSegments = make(map[string]bool, 4)
 				}
-				v.liveSegGraceActive[prev.key] = true
-				c.After(rem)
+				activeSegments[prev.key] = true
+
+				v.timelineCache.wake.after(rem)
 			}
 			continue
 		}
@@ -681,6 +790,7 @@ func (s *desktop) syncLiveTraceGrace(c *ui.Context, v *sessionView, rows []timel
 			if anyEntryRevealing(v, entries) {
 				// Still revealing paced thinking text; hold off starting the post-reveal grace timer.
 				delete(v.liveReasonGrace, leadID)
+				v.timelineCache.wake.after(50 * time.Millisecond)
 				continue
 			}
 			if v.liveReasonGrace == nil {
@@ -692,14 +802,20 @@ func (s *desktop) syncLiveTraceGrace(c *ui.Context, v *sessionView, rows []timel
 				v.liveReasonGrace[leadID] = endedAt
 			}
 			if rem := liveReasonTailGrace - now.Sub(endedAt); rem > 0 {
-				if v.liveReasonGraceActive == nil {
-					v.liveReasonGraceActive = make(map[string]bool, 4)
+				if activeReasons == nil {
+					activeReasons = make(map[string]bool, 4)
 				}
-				v.liveReasonGraceActive[leadID] = true
-				c.After(rem)
+				activeReasons[leadID] = true
+
+				v.timelineCache.wake.after(rem)
 			}
 		}
 	}
+
+	if !maps.Equal(v.liveSegGraceActive, activeSegments) || !maps.Equal(v.liveReasonGraceActive, activeReasons) {
+		v.timelineCache.wake.structure = true
+	}
+	v.liveSegGraceActive, v.liveReasonGraceActive = activeSegments, activeReasons
 
 	for k := range v.liveSegGrace {
 		if _, ok := activeSegKeys[k]; !ok {
@@ -938,7 +1054,6 @@ func (s *desktop) buildTimelineListRows(v *sessionView, rows []timelineRow) []ti
 					listRows = s.appendBundledLiveItems(listRows, st.liveItems, v, 10, row.runID)
 					for j := first; j < len(listRows); j++ {
 						listRows[j].settle = st
-						listRows[j].gap *= 1 - st.progress
 					}
 					i++
 					continue
@@ -950,9 +1065,6 @@ func (s *desktop) buildTimelineListRows(v *sessionView, rows []timelineRow) []ti
 				if rev.phase == changesWaitingReveal {
 					i++
 					continue
-				}
-				if rev.phase == changesRevealing {
-					gap *= clamp01(rev.progress)
 				}
 			}
 		}
@@ -1083,184 +1195,184 @@ func (s *desktop) timelineDetailCount(row *timelineRow, expanded map[string]bool
 	return count
 }
 
-func (s *desktop) renderTimelineListRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineListRow) {
+func (s *desktop) renderTimelineListRow(p palette, t domain.Thread, v *sessionView, row timelineListRow) {
 	if row.settle != nil {
-		s.renderFoldingProcessRow(c, p, t, v, row)
+		s.renderFoldingProcessRow(p, t, v, row)
 		return
 	}
-	if alpha := row.reveal.opacity(); alpha < 1 {
+	if reveal := row.reveal; reveal != nil {
 		row.reveal = nil
-		ui.Column(c.Key(row.key+"/detail-reveal")).FillWidth().Opacity(alpha).Translate(0, -(1-alpha)*6).
-			Children(func() { s.renderTimelineListRow(c, p, t, v, row) })
+		ui.Column().Key(row.key+"/detail-reveal").Style(
+			style.Width(style.Fill), ui.LiveOpacity(reveal.opacity),
+			ui.LivePose(func() style.Transform { return style.Transform{Y: -(1 - reveal.opacity()) * 6} }),
+		).Children(func() { s.renderTimelineListRow(p, t, v, row) })
 		return
 	}
 	if row.kind == timelineListDisclosureAnim {
-		s.renderDisclosureAnimRow(c, p, t, v, row)
+		s.renderDisclosureAnimRow(p, t, v, row)
 		return
 	}
 	if row.inSegment {
-		ui.Box(c).FillWidth().Padding(0, 0, 0, 10).Children(func() {
-			ui.Column(c).FillWidth().Padding(0, 0, 0, 15).Children(func() {
+		ui.Box().Style(style.Width(style.Fill), style.Padding(0, 0, 0, 10)).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(0, 0, 0, 15)).Children(func() {
 				inner := row
 				inner.inSegment = false
-				s.renderTimelineListRow(c, p, t, v, inner)
+				s.renderTimelineListRow(p, t, v, inner)
 			})
 		})
 		return
 	}
 	if row.kind == timelineListTool {
-		s.toolGroupEntry(c, p, v, row.model, row.toolIndex)
+		s.toolGroupEntry(p, v, row.model, row.toolIndex)
 		return
 	}
 	if row.kind == timelineListLiveTrace {
-		s.renderLiveTraceGroup(c, p, t, v, row)
+		s.renderLiveTraceGroup(p, t, v, row)
 		return
 	}
 	model := row.model
+
 	switch model.kind {
 	case timelineRowLiveTurnHeader:
-		s.v1LiveTurnHeader(c, p, t, *model)
+		s.v1LiveTurnHeader(p, t, *model)
 	case timelineRowWorkHeader:
 		if model.isLive {
-			s.v1LiveWorkBar(c, p, t, v, *model)
+			s.v1LiveWorkBar(p, t, v, *model)
 		} else if row.settleOpacity > 0 && row.settleOpacity < 0.999 {
-			ui.Box(c.Key(model.key + "/settle-fade")).FillWidth().Opacity(row.settleOpacity).Children(func() {
-				s.v1TurnSummary(c, p, t, v, *model)
+			ui.Box().Key(model.key+"/settle-fade").Style(style.Width(style.Fill), style.Opacity(row.settleOpacity)).Children(func() {
+				s.v1TurnSummary(p, t, v, *model)
 			})
 		} else {
-			s.v1TurnSummary(c, p, t, v, *model)
+			s.v1TurnSummary(p, t, v, *model)
 		}
 	case timelineRowLiveStatus:
-		s.liveStatusRow(c, p, t, v, *model)
+		s.liveStatusRow(p, t, v, *model)
 	case timelineRowNowLine:
-		s.v1NowLine(c, p, t, v, *model)
+		s.v1NowLine(p, t, v, *model)
 	case timelineRowInterruptedBar:
-		s.v1InterruptedBar(c, p, t, v, *model)
+		s.v1InterruptedBar(p, t, v, *model)
 	case timelineRowToolGroup:
-		s.toolGroup(c, p, v, model)
+		s.toolGroup(p, v, model)
 	case timelineRowToolStep:
 		if row.editFile != nil {
 			e := model.tools[0]
-			s.v1FileEditStep(c, p, v, e, s.classifyToolEntry(e), *row.editFile, false)
+			s.v1FileEditStep(p, v, e, s.classifyToolEntry(e), *row.editFile, false)
 		} else {
-			s.v1StepRow(c, p, v, model)
+			s.v1StepRow(p, v, model)
 		}
 	case timelineRowSubagentGroup:
-		s.subagentGroup(c, p, t, v, model.tools)
+		s.subagentGroup(p, t, v, model.tools)
 	case timelineRowHookGroup:
-		s.hookGroupDivider(c, p, *model)
+		s.hookGroupDivider(v, *model)
 	case timelineRowChanges:
-		s.turnChangesCard(c, p, t, v, *model)
+		s.turnChangesCard(p, t, v, *model)
 	default:
 		if row.folded {
 			switch model.entry.Kind {
 			case "reasoning":
 				active := s.isRunActiveState(model.runID)
-				s.reasoningBlock(c, p, t, v, reasoningRowEntries(*model), active, active)
+				s.reasoningBlock(p, t, v, reasoningRowEntries(*model), active, active)
 				return
 			case "assistant":
-				s.foldedPreambleEntry(c, t, model.entry)
+				s.foldedPreambleEntry(t, model.entry)
 				return
 			}
 		}
-		s.entry(c, p, t, v, *model)
+		s.entry(p, t, v, *model)
 	}
 }
 
-func (s *desktop) renderLiveTraceGroup(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineListRow) {
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	collapseTr := traceCollapseTransition(p, reduceMotion)
-	ui.Column(c.Key(row.key)).FillWidth().Children(func() {
+func (s *desktop) renderLiveTraceGroup(p palette, t domain.Thread, v *sessionView, row timelineListRow) {
+	ui.Column().Key(row.key).Style(style.Width(style.Fill)).Children(func() {
 		for i := range row.items {
 			item := &row.items[i]
 			if i > 0 || row.leadingGap {
-				gap := ui.Box(c.Key(item.key + "/trace-gap")).Height(6).Transition(collapseTr)
-				switch {
-				case item.kind == timelineRowWorkHeader:
-					if _, ak := s.liveSegmentAppearProgress(c, v, *item, reduceMotion); ak < 0.999 {
-						gap.Height(6 * ak)
-					}
-				case item.kind == timelineRowEntry && item.entry.Kind == "reasoning":
-					entries := reasoningRowEntries(*item)
-					live := isReasoningEntryLive(reasoningRowTail(*item), v.history, s.isRunActiveState(item.runID))
-					if _, ak, _ := s.liveReasoningAppearProgress(c, v, entries, live, reduceMotion); ak < 0.999 {
-						gap.Height(6 * ak)
-					}
-				}
+				ui.Box().Key(item.key+"/trace-gap").Style(style.Height(6), traceCollapseTransition(p, s.reduceMotionPeek()))
 			}
-			s.renderTimelineListRow(c, p, t, v, timelineListRow{
-				kind:  timelineListContent,
-				key:   item.key,
-				model: item,
-			})
+			if item.kind == timelineRowWorkHeader && len(item.folded) > 0 {
+				ui.Dynamic(func() {
+					_ = v.isExpanded(item.key)
+					s.renderTimelineListRow(s.pal(), t, v, timelineListRow{kind: timelineListContent, key: item.key, model: item})
+				})
+			} else {
+				s.renderTimelineListRow(p, t, v, timelineListRow{kind: timelineListContent, key: item.key, model: item})
+			}
 		}
 	})
 }
 
 // Collapse each visible virtual row in place while the completed turn folds.
-func (s *desktop) renderFoldingProcessRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineListRow) {
-	k := clamp01(row.settle.progress)
+func (s *desktop) renderFoldingProcessRow(p palette, t domain.Thread, v *sessionView, row timelineListRow) {
+	progress := row.settle.foldingProgress
 	row.settle = nil
-	outer := ui.Box(c.Key("fold-proc-clip-" + row.key)).FillWidth()
-	natural := ui.Local(outer, "height", func() float32 { return 0 })
-	if *natural > 0 {
-		outer.ClipY().Height(*natural * (1 - k))
-		if k >= 0.8 {
-			return
-		}
-	} else if k >= 0.8 {
-		outer.ClipY().Height(0)
-		return
-	}
+	natural := ui.NewSignal[float32](0)
+	outer := ui.Box().Key("fold-proc-clip-"+row.key).Style(
+		style.Width(style.Fill), style.Overflow(style.ClipY),
+		style.Dynamic(func() style.Attr {
+			if height := natural.Get(); height > 0 {
+				return style.Height(height * (1 - progress()))
+			}
+			return style.Attr{}
+		}),
+	)
 	outer.Children(func() {
-		inner := ui.Column(c.Key("fold-proc-inner-"+row.key)).FillWidth().Shrink(0).
-			Opacity(clamp01(1-k*1.25)).Translate(0, -k*10)
-		inner.Children(func() {
-			s.renderTimelineListRow(c, p, t, v, row)
+		inner := ui.Column().Key("fold-proc-inner-"+row.key).Style(
+			style.Width(style.Fill), style.NoShrink(true),
+			ui.LiveOpacity(func() float32 { return clamp01(1 - progress()*1.25) }),
+			ui.LivePose(func() style.Transform { return style.Transform{Y: -progress() * 10} }),
+		)
+		inner.Children(func() { s.renderTimelineListRow(p, t, v, row) })
+		ui.Watch(inner.Size().Get, func(size, _ ui.Size) {
+			if size.Height > 0 {
+				natural.Set(size.Height)
+			}
 		})
-		if h := inner.LayoutBounds().H; h > 0 {
-			*natural = h
-		}
 	})
 }
 
-// renderDisclosureAnimRow renders a height-clipped, fading, gently sliding curtain for a
-// user-toggled list disclosure (settled turn summary, interrupted bar, or explore tool group).
-// Using ClipY() with a Shrink(0) inner column measures true intrinsic height on Frame 0 while
-// clipping at 0px on expand (zero 1-frame flash) and matching full height on collapse (zero pop),
-// handing off invisibly to virtualized ui.List rows once settled.
-func (s *desktop) renderDisclosureAnimRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, row timelineListRow) {
+// The curtain measures its content before clipping so opening and closing a
+// group keep the surrounding virtual rows anchored.
+func (s *desktop) renderDisclosureAnimRow(p palette, t domain.Thread, v *sessionView, row timelineListRow) {
 	anim := row.disclosure
 	model := row.model
 	if anim == nil || model == nil {
 		return
 	}
-	k := clamp01(anim.progress)
-	clip := ui.Column(c.Key("disc-clip-" + row.animKey)).FillWidth().Shrink(0)
-	var inner ui.Element
-	clip.Children(func() {
-		inner = ui.Column(c.Key("disc-inner-" + row.animKey)).FillWidth().Shrink(0)
-		if k < 0.999 {
-			opScale := float32(1.45)
-			if !anim.opening {
-				opScale = 1.35
+	natural := ui.NewSignal(anim.naturalH)
+	clip := ui.Column().Key("disc-clip-"+row.animKey).Style(
+		style.Width(style.Fill), style.NoShrink(true), style.Overflow(style.ClipY),
+		style.Dynamic(func() style.Attr {
+			k := anim.revealProgress()
+			if k >= 0.999 {
+				return style.Attr{}
 			}
-			inner.Opacity(clamp01(k*opScale)).Translate(0, -(1-k)*8)
-		}
+			h := natural.Get()
+			if h == 0 && !anim.opening {
+				return style.Attr{}
+			}
+			return style.Height(h * k)
+		}),
+	)
+	clip.Children(func() {
+		inner := ui.Column().Key("disc-inner-"+row.animKey).Style(
+			style.Width(style.Fill), style.NoShrink(true),
+			ui.LiveOpacity(func() float32 { return clamp01(anim.revealProgress() * 1.45) }),
+			ui.LivePose(func() style.Transform { return style.Transform{Y: -(1 - anim.revealProgress()) * 8} }),
+		)
 		inner.Children(func() {
 			renderToolGroupChildren := func(grp *timelineRow, maxItems int) {
 				tLimit := min(len(grp.tools), maxItems)
 				for idx := range tLimit {
-					s.toolGroupEntry(c, p, v, grp, idx)
+					s.toolGroupEntry(p, v, grp, idx)
 				}
 			}
 			renderSegmentChildren := func(seg *timelineRow) {
-				ui.Box(c).FillWidth().Padding(0, 0, 0, 10).Children(func() {
-					ui.Column(c).FillWidth().Padding(1, 0, 1, 15).Gap(2).Children(func() {
+				ui.Box().Style(style.Width(style.Fill), style.Padding(0, 0, 0, 10)).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Padding(1, 0, 1, 15), style.Gap(2)).Children(func() {
 						sLimit := min(len(seg.folded), 20)
 						for k := range sLimit {
 							sf := seg.folded[k]
-							s.renderTimelineListRow(c, p, t, v, timelineListRow{
+							s.renderTimelineListRow(p, t, v, timelineListRow{
 								kind:   timelineListContent,
 								key:    sf.key,
 								model:  &sf,
@@ -1273,10 +1385,11 @@ func (s *desktop) renderDisclosureAnimRow(c *ui.Context, p palette, t domain.Thr
 					})
 				})
 			}
+
 			if model.kind == timelineRowToolGroup {
 				if row.inSegment {
-					ui.Box(c).FillWidth().Padding(0, 0, 0, 11.25).Children(func() {
-						ui.Column(c).FillWidth().Padding(1, 0, 1, 15.5).Children(func() {
+					ui.Box().Style(style.Width(style.Fill), style.Padding(0, 0, 0, 11.25)).Children(func() {
+						ui.Column().Style(style.Width(style.Fill), style.Padding(1, 0, 1, 15.5)).Children(func() {
 							renderToolGroupChildren(model, 40)
 						})
 					})
@@ -1293,11 +1406,11 @@ func (s *desktop) renderDisclosureAnimRow(c *ui.Context, p palette, t domain.Thr
 			for j := range limit {
 				if j > 0 {
 					if gap := foldedRowGap(model.folded, j); gap > 0 {
-						ui.Box(c).Height(gap)
+						ui.Box().Style(style.Height(gap))
 					}
 				}
 				f := model.folded[j]
-				s.renderTimelineListRow(c, p, t, v, timelineListRow{
+				s.renderTimelineListRow(p, t, v, timelineListRow{
 					kind:   timelineListContent,
 					key:    f.key,
 					model:  &f,
@@ -1310,24 +1423,22 @@ func (s *desktop) renderDisclosureAnimRow(c *ui.Context, p palette, t domain.Thr
 				}
 			}
 		})
+		ui.Watch(inner.Size().Get, func(size, _ ui.Size) {
+			if size.Height > 0 {
+				anim.naturalH = size.Height
+				natural.Set(size.Height)
+			}
+		})
 	})
-	if h := inner.Bounds().H; h > 0 {
-		anim.naturalH = h
-	}
-	if anim.naturalH > 0 {
-		if k < 0.999 {
-			clip.ClipY().Height(anim.naturalH * k)
-		}
-	} else if anim.opening {
-		clip.ClipY().Height(0)
-	}
 }
+
+const messageArrivalDuration = 180 * time.Millisecond
 
 // messageAppear returns the arrival opacity progress (0→1, ease-out over 180ms) of an
 // incoming live message. History and already-seen messages return 1 at once; ReduceMotion
-// disables the fade. Never adds vertical translate so ui.List.FollowAnimation remains the
-// sole smooth vertical motion controller.
-func (s *desktop) messageAppear(c *ui.Context, id string, streaming, reduceMotion bool) (float32, bool) {
+// disables the fade. The list owns the vertical motion for arriving replies.
+func (s *desktop) messageAppear(id string, streaming, reduceMotion bool) (float32, bool) {
+	c := ui.Current()
 	if s.msgAppear == nil || len(s.msgAppear) > 4096 {
 		s.msgAppear = make(map[string]time.Time, 64)
 	}
@@ -1344,13 +1455,17 @@ func (s *desktop) messageAppear(c *ui.Context, id string, streaming, reduceMotio
 	if reduceMotion || s.bgResumeSnap || s.windowHidden {
 		return 1, true
 	}
-	const dur = 180 * time.Millisecond
-	el := c.Now().Sub(at)
-	if el >= dur {
-		return 1, true
+	return ui.EaseOut(clamp01(float32(c.Now().Sub(at)) / float32(messageArrivalDuration))), true
+}
+
+func (s *desktop) messageArrivalOpacity(id string, live bool) style.Attr {
+	initial, seenLive := s.messageAppear(id, live, s.reduceMotionPeek())
+	if !seenLive || initial >= 1 {
+		return style.Attr{}
 	}
-	c.AnimationFrame()
-	return ui.EaseOut(clamp01(float32(el) / float32(dur))), true
+	elapsed := max(0, ui.Current().Now().Sub(s.msgAppear[id]))
+	duration := max(time.Millisecond, messageArrivalDuration-elapsed)
+	return ui.LiveOpacity(startChatAnimation(initial, ui.Animation{Duration: duration, Ease: ui.EaseOut, NonMotion: true}))
 }
 
 func (v *sessionView) clearLiveSegmentDisclosures(runID string) {
@@ -1360,6 +1475,7 @@ func (v *sessionView) clearLiveSegmentDisclosures(runID string) {
 	prefix := workSegmentKeyPrefix(runID)
 	for k := range v.expanded {
 		if strings.HasPrefix(k, prefix) {
+			v.setExpanded(k, false)
 			delete(v.expanded, k)
 		}
 	}
@@ -1380,7 +1496,9 @@ func (v *sessionView) collapseFoldedReasonings(folded []timelineRow) {
 			if r.kind == timelineRowEntry && r.entry.Kind == "reasoning" {
 				entries := reasoningRowEntries(r)
 				if len(entries) > 0 && entries[0].ID != "" {
-					delete(v.expanded, entries[0].ID+"/reasoning")
+					key := entries[0].ID + "/reasoning"
+					v.setExpanded(key, false)
+					delete(v.expanded, key)
 				}
 			}
 			if len(r.folded) > 0 {
@@ -1392,28 +1510,20 @@ func (v *sessionView) collapseFoldedReasonings(folded []timelineRow) {
 }
 
 func (v *sessionView) toggleTimelineDetails(key string) {
-	opening := !v.expanded[key]
-	v.expanded[key] = opening
-	v.list.HoldPlace()
+	opening := !ui.Untrack(func() bool { return v.isExpanded(key) })
 	if v.disclosureAnims == nil {
 		v.disclosureAnims = make(map[string]*disclosureAnim, 4)
 	}
 	if prev := v.disclosureAnims[key]; prev != nil {
-		// Smoothly reverse mid-flight from current progress without restarting or jumping.
+		// Reverse mid-flight from the height already visible.
 		prev.opening = opening
 		prev.from = prev.progress
 		prev.startedAt = time.Time{}
-		return
+	} else {
+		start := boolToF32(!opening)
+		v.disclosureAnims[key] = &disclosureAnim{opening: opening, from: start, progress: start}
 	}
-	start := float32(1)
-	if opening {
-		start = 0
-	}
-	v.disclosureAnims[key] = &disclosureAnim{
-		opening:  opening,
-		from:     start,
-		progress: start,
-	}
+	v.setExpanded(key, opening)
 }
 
 type olderHistoryReveal struct {
@@ -1456,37 +1566,30 @@ func (v *sessionView) triggerOlderHistoryReveal(entries []domain.Entry) {
 	v.olderReveal.gen++
 }
 
-func (s *desktop) syncOlderHistoryReveal(c *ui.Context, v *sessionView, reduceMotion bool) {
-	if v == nil {
+func (s *desktop) syncOlderHistoryReveal(v *sessionView, reduceMotion bool) {
+	reveal := &v.olderReveal
+	if reduceMotion || s.themeWaveActivePeek() {
+		reveal.seenGen = reveal.gen
+		reveal.active = false
+		reveal.entryIDs, reveal.runIDs = nil, nil
 		return
 	}
-	r := &v.olderReveal
-	if reduceMotion || s.themeWave.active {
-		r.seenGen = r.gen
-		r.active = false
-		r.entryIDs = nil
-		r.runIDs = nil
+	now := ui.Current().Now()
+	if reveal.seenGen != reveal.gen {
+		reveal.seenGen = reveal.gen
+		reveal.startedAt = now
+		reveal.active = true
+	}
+	if !reveal.active {
 		return
 	}
-	now := c.Now()
-	if r.seenGen != r.gen {
-		r.seenGen = r.gen
-		r.startedAt = now
-		r.active = true
-		c.AnimationFrame()
-		return
+	duration := olderRowRevealDur + time.Duration(reveal.staggerN)*olderRowStaggerStep
+	if remaining := duration - now.Sub(reveal.startedAt); remaining > 0 {
+		v.timelineCache.wake.after(remaining)
+	} else {
+		reveal.active = false
+		reveal.entryIDs, reveal.runIDs = nil, nil
 	}
-	if !r.active {
-		return
-	}
-	totalDur := olderRowRevealDur + time.Duration(r.staggerN)*olderRowStaggerStep
-	if now.Sub(r.startedAt) >= totalDur {
-		r.active = false
-		r.entryIDs = nil
-		r.runIDs = nil
-		return
-	}
-	c.AnimationFrame()
 }
 
 func (v *sessionView) rowInOlderRevealBatch(row timelineListRow) bool {
@@ -1510,120 +1613,71 @@ func (v *sessionView) rowInOlderRevealBatch(row timelineListRow) bool {
 	return false
 }
 
-func (v *sessionView) olderRowRevealProgress(c *ui.Context, row timelineListRow, idx int, reduceMotion bool) (float32, bool) {
-	if reduceMotion || v == nil || !v.olderReveal.active || !v.rowInOlderRevealBatch(row) {
-		return 1, false
+func (v *sessionView) olderRowReveal(row timelineListRow, index int, reduceMotion bool) *ui.Animated {
+	if reduceMotion || !v.rowInOlderRevealBatch(row) {
+		return nil
 	}
-	staggerIdx := min(max(idx, 0), v.olderReveal.staggerN)
-	delay := time.Duration(staggerIdx) * olderRowStaggerStep
-	elapsed := c.Now().Sub(v.olderReveal.startedAt) - delay
-	if elapsed <= 0 {
-		return 0, true
-	}
+	stagger := time.Duration(min(max(index, 0), v.olderReveal.staggerN)) * olderRowStaggerStep
+	elapsed := ui.Current().Now().Sub(v.olderReveal.startedAt) - stagger
 	if elapsed >= olderRowRevealDur {
-		return 1, true
+		return nil
 	}
-	frac := clamp01(float32(elapsed) / float32(olderRowRevealDur))
-	inv := 1 - frac
-	return 1 - inv*inv*inv, true
+	remaining := olderRowRevealDur - max(0, elapsed)
+	init := easeOutCubic(float32(max(0, elapsed)) / float32(olderRowRevealDur))
+	return startChatAnimation(init, ui.Animation{Duration: remaining, Delay: max(0, -elapsed), Ease: easeOutCubic})
 }
 
-func (s *desktop) loadEarlierMessagesRow(c *ui.Context, p palette, t domain.Thread, v *sessionView, reduceMotion bool) {
-	fetching := v.fetching
-	if fetching {
-		if v.fetchingSince.IsZero() {
-			v.fetchingSince = c.Now()
+func (s *desktop) loadEarlierMessagesRow(t domain.Thread, v *sessionView) {
+	fetching := v.rxInit().fetching
+	label := func() string {
+		if fetching.Get() {
+			return s.trSig("Loading earlier messages…")()
 		}
-	} else {
-		v.fetchingSince = time.Time{}
+		return s.trSig("Load earlier messages")()
 	}
+	ui.Column().Key("load-older-wrap").Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10), style.Padding(0, 0, 6, 0)).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(12)).Children(func() {
+			line := style.Background(s.palColor(func(p palette) style.Color { return p.BorderSubtle.Alpha(0.75) }))
+			ui.Box().Style(style.Grow(1), style.Height(1), line)
 
-	label := s.tr("Load earlier messages")
-	if fetching {
-		label = s.tr("Loading earlier messages…")
-	}
-
-	ui.Column(c.Key("load-older-wrap")).FillWidth().AlignItems(ui.Center).Gap(10).Padding(0, 0, 6, 0).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
-			ui.Box(c).Grow(1).Height(1).Background(p.BorderSubtle.Alpha(0.75))
-
-			pill := ui.ButtonBase(c.Key("load-older")).Label(label).
-				Height(28).Padding(0, 12).Gap(6).Radius(999).
-				AlignItems(ui.Center).Shrink(0).Disabled(fetching).Transition(p.Transition)
-
-			hovered := pill.Hovered() && !fetching
-			switch {
-			case fetching:
-				pill.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.40)).Cursor(ui.CursorWait)
-			case hovered:
-				pill.Background(p.SurfaceHover).Border(1, p.Accent.Alpha(0.42)).Cursor(ui.CursorPointer)
-			default:
-				pill.Background(p.SurfaceRaised).Border(1, p.Border).Cursor(ui.CursorPointer)
-			}
-
+			pill := ui.ButtonBase().Key("load-older").Label(label).Disabled(fetching).Style(
+				style.Height(28), style.Padding(0, 12), style.Gap(6), style.Radius(999), style.Align(style.Center), style.NoShrink(true),
+				style.BorderWidth(1),
+				s.palStyle(func(p palette) style.Attr {
+					return style.Of(
+						p.TransitionAttr, style.Background(p.SurfaceRaised), style.BorderColor(p.Border),
+						style.Cursor(style.CursorPointer), style.TextColor(p.TextMuted),
+						style.Hover(style.Background(p.SurfaceHover), style.BorderColor(p.Accent.Alpha(0.42)), style.TextColor(p.Text)),
+						style.Disabled(style.Background(p.AccentSurface), style.BorderColor(p.Accent.Alpha(0.40)),
+							style.Cursor(style.CursorWait), style.TextColor(p.Accent), style.Opacity(1)),
+					)
+				}),
+			)
 			pill.Children(func() {
-				if fetching {
-					paintSpinningIcon(c, "load-older-spin-"+t.ID, kubai.LoaderCircle(), 12.5, 12.5, p.Accent, 850*time.Millisecond, reduceMotion)
-					ui.Text(c, label).FontSize(12).FontWeight(560).TextColor(p.Accent).SingleLine()
-					return
-				}
-				icCol := p.TextMuted
-				txtCol := p.TextMuted
-				if hovered {
-					icCol = p.Accent
-					txtCol = p.Text
-				}
-				ic := ui.Icon(c, kubai.History()).FontSize(12.5).TextColor(icCol).Shrink(0)
-				if hovered && !reduceMotion {
-					ic.Translate(0, -1)
-				}
-				ui.Text(c, label).FontSize(12).FontWeight(520).TextColor(txtCol).SingleLine()
+				ui.Show(fetching, func() {
+					paintSpinningIcon("load-older-spin-"+t.ID, kubai.LoaderCircle(), 12.5, 12.5,
+						s.palColor(func(p palette) style.Color { return p.Accent }), 850*time.Millisecond, s.reduceMotion)
+				}, func() {
+					ui.Icon(kubai.History()).Style(style.FontSize(12.5), style.NoShrink(true))
+				})
+				ui.Text(label).Style(style.FontSize(12), style.FontWeight(520), style.SingleLine(true))
 			}).OnClick(func() { s.history(t.ID, v) })
 
-			ui.Box(c).Grow(1).Height(1).Background(p.BorderSubtle.Alpha(0.75))
+			ui.Box().Style(style.Grow(1), style.Height(1), line)
 		})
 
-		// While fetching earlier history (past a 35ms grace delay to avoid flicker on instant local loads),
-		// show a compact breathing preview placeholder right beneath the pill.
-		if fetching {
-			const (
-				grace = 35 * time.Millisecond
-				fade  = 110 * time.Millisecond
-			)
-			elapsed := c.Now().Sub(v.fetchingSince)
-			var appear float32
-			if reduceMotion {
-				if elapsed >= grace {
-					appear = 1
-				} else {
-					c.After(grace - elapsed)
-				}
-			} else if elapsed < grace {
-				c.After(grace - elapsed)
-			} else if elapsed < grace+fade {
-				appear = clamp01(float32(elapsed-grace) / float32(fade))
-				c.AnimationFrame()
-			} else {
-				appear = 1
-			}
-			if appear > 0.01 {
-				skel := ui.Column(c.Key("load-older-skel")).FillWidth().Gap(10).Padding(4, 0, 2, 0).Opacity(appear)
-				breath := wsBreathAlpha(c, reduceMotion, 0)
-				barCol := p.Border.Alpha(0.55 * breath)
-				if p.Dark {
-					barCol = p.BorderStrong.Alpha(0.52 * breath)
-				}
-				skel.Children(func() {
-					ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
-						ui.Box(c).Width(188).Height(32).Radius(13).Background(p.SurfaceRaised.Alpha(0.85*breath)).Border(1, p.BorderSubtle.Alpha(0.55*appear))
-					})
-					ui.Column(c).FillWidth().Gap(7).Padding(0, 0, 0, 12).Children(func() {
-						ui.Box(c).Width(360).MaxWidth(480).Height(11).Radius(5.5).Background(barCol)
-						ui.Box(c).Width(240).MaxWidth(320).Height(11).Radius(5.5).Background(barCol)
-					})
+		ui.Show(fetching, func() {
+			appear := startChatAnimation(0, ui.Animation{Duration: 110 * time.Millisecond, Delay: 35 * time.Millisecond, Ease: ui.Linear, NonMotion: true})
+			ui.Column().Key("load-older-skel").Style(style.Width(style.Fill), style.Gap(10), style.Padding(4, 0, 2, 0), ui.LiveOpacity(appear)).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Justify(style.End)).Children(func() {
+					s.chatSkeletonBlock(style.Width(188), 32, 13, 0, func(p palette) style.Color { return p.SurfaceRaised })
 				})
-			}
-		}
+				ui.Column().Style(style.Width(style.Fill), style.Gap(7), style.Padding(0, 0, 0, 12)).Children(func() {
+					s.chatSkeletonBlock(style.Width(360), 11, 5.5, 0.15, func(p palette) style.Color { return p.Border })
+					s.chatSkeletonBlock(style.Width(240), 11, 5.5, 0.30, func(p palette) style.Color { return p.Border })
+				})
+			})
+		})
 	})
 }
 
@@ -1633,7 +1687,16 @@ func (s *desktop) applyLoadedHistory(v *sessionView, result app.History) {
 	v.paged, v.older = true, result.HasOlder
 	v.merge(result.Entries, result.HasOlder)
 	v.triggerOlderHistoryReveal(result.Entries)
-	v.list.ScrollTo(0, ui.Start)
+	var activeID string
+	for id, session := range s.sessions {
+		if session == v {
+			active, _ := s.active(id)
+			activeID = active.ID
+			break
+		}
+	}
+	v.syncTimelineSignals(activeID)
+	v.timelineScroll.ScrollTo(0, 0)
 }
 
 func (s *desktop) history(id string, v *sessionView) {
@@ -1641,6 +1704,7 @@ func (s *desktop) history(id string, v *sessionView) {
 		return
 	}
 	v.fetching = true
+	v.rxInit().fetching.Set(true)
 	v.fetchingSince = time.Time{}
 	before := v.history[0].Seq
 	go func() {
@@ -1649,6 +1713,7 @@ func (s *desktop) history(id string, v *sessionView) {
 		s.post(func() {
 			if err != nil {
 				v.fetching = false
+				v.rxInit().fetching.Set(false)
 				v.fetchingSince = time.Time{}
 				s.pushErrorToast(err.Error())
 				return

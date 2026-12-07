@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"kephal/internal/domain"
 )
@@ -19,10 +20,10 @@ func TestAskCardKeyboardAndCustomAnswers(t *testing.T) {
 		{ID: "note", Header: "Note", Question: "Private note", IsSecret: true},
 	}
 	var answers map[string][]string
-	tt := ui.NewTester(func(c *ui.Context) {
-		_, p := s.applyTheme(c)
-		ui.Column(c).FillWidth().Padding(8).Children(func() {
-			s.renderUserInputCard(c, p, "ask", questions, "", time.Time{}, false, nil, func(a map[string][]string) { answers = a })
+	tt := ui.NewTester(func() {
+		_, p := s.applyTheme()
+		ui.Column().Style(style.Width(style.Fill), style.Padding(8)).Children(func() {
+			s.renderUserInputCard(p, "ask", questions, "", time.Time{}, false, nil, func(a map[string][]string) { answers = a })
 		})
 	}, 340, 540)
 	tt.Frame()
@@ -33,7 +34,7 @@ func TestAskCardKeyboardAndCustomAnswers(t *testing.T) {
 		}
 		tt.Advance(300 * time.Millisecond)
 	}
-	option := func(role ui.Role, label string, checked bool) {
+	option := func(role ui.AccessRole, label string, checked bool) {
 		t.Helper()
 		info, ok := tt.AccessByRole(role, label)
 		if !ok || info.Checked != checked {
@@ -121,7 +122,7 @@ func TestAskCardInConversation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			tt.Move(8, 8)
+			tt.MoveTo(ui.Point{X: 8, Y: 8})
 			tt.Advance(400 * time.Millisecond)
 			card, ok := tt.AccessByRole(ui.RoleGroup, title)
 			if !ok || card.Bounds.W < 200 {
@@ -166,8 +167,8 @@ func TestAskCardFrostedReadabilityOverText(t *testing.T) {
 			s.prefs.Appearance = tc.appearance
 			s.prefs.setGlassTransparency(tc.glassPct)
 			var mat frostedMaterial
-			tt := ui.NewTester(func(c *ui.Context) {
-				_, p := s.applyTheme(c)
+			tt := ui.NewTester(func() {
+				_, p := s.applyTheme()
 				mat = floatingApprovalGlassMaterial(p)
 			}, 320, 200)
 			tt.Frame()
@@ -197,20 +198,20 @@ func TestAskCardFrostedReadabilityOverText(t *testing.T) {
 		s.prefs.Appearance = "light"
 		s.prefs.Language = "zh-CN"
 		s.prefs.setGlassTransparency(100) // worst-case max glass transparency
-		tt := ui.NewTester(func(c *ui.Context) {
-			_, p := s.applyTheme(c)
-			bg := ui.Box(c).Fill().Background(ui.Hex("#FAFBF9"))
+		tt := ui.NewTester(func() {
+			_, p := s.applyTheme()
+			bg := ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#FAFBF9")))
 			if drawHighContrastBehind {
 				// Dense high-contrast black bars simulating heavy timeline text directly behind card.
 				bg.Draw(func(pt *ui.Painter, r ui.Rect) {
 					for y := r.Y + 8; y < r.Y+r.H-8; y += 16 {
-						pt.Fill(ui.Rect{X: r.X + 12, Y: y, W: r.W - 24, H: 6}, ui.Hex("#111111"), 0)
+						pt.Fill(ui.Rect{X: r.X + 12, Y: y, W: r.W - 24, H: 6}, style.Hex("#111111"), 0)
 					}
 				})
 			}
 			bg.Children(func() {
-				ui.Column(c).Fill().Padding(24).Justify(ui.Center).Children(func() {
-					s.renderUserInputCard(c, p, "readability", questions, "", time.Time{}, false, nil, nil)
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(24), style.Justify(style.Center)).Children(func() {
+					s.renderUserInputCard(p, "readability", questions, "", time.Time{}, false, nil, nil)
 				})
 			})
 		}, 620, 380)

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
@@ -17,7 +18,39 @@ import (
 	"kephal/internal/ui/kubai"
 )
 
+type extSignals struct {
+	skillQuery            *ui.Signal[string]
+	agentScopeSearch      *ui.Signal[string]
+	agentScopePopOpen     *ui.Signal[bool]
+	newSkillName          *ui.Signal[string]
+	newSkillDesc          *ui.Signal[string]
+	newSkillBody          *ui.Signal[string]
+	editSkillBody         *ui.Signal[string]
+	mcpID                 *ui.Signal[string]
+	mcpName               *ui.Signal[string]
+	mcpCommand            *ui.Signal[string]
+	mcpArgs               *ui.Signal[string]
+	mcpCwd                *ui.Signal[string]
+	mcpEnvText            *ui.Signal[string]
+	mcpURL                *ui.Signal[string]
+	mcpHeadersText        *ui.Signal[string]
+	mcpBearerEnv          *ui.Signal[string]
+	mcpJSONText           *ui.Signal[string]
+	importPluginPath      *ui.Signal[string]
+	installPiPluginSource *ui.Signal[string]
+	newScriptPluginName   *ui.Signal[string]
+	newScriptPluginDesc   *ui.Signal[string]
+	hookName              *ui.Signal[string]
+	hookMatcher           *ui.Signal[string]
+	hookCommand           *ui.Signal[string]
+	hookTimeout           *ui.Signal[string]
+	hostQuery             *ui.Signal[string]
+	piMarketQuery         *ui.Signal[string]
+}
+
 type extUIState struct {
+	rx *extSignals
+
 	loaded     bool
 	loading    bool
 	saving     bool
@@ -142,7 +175,63 @@ type extUIState struct {
 	installPiCheckErr     string
 }
 
-func (s *desktop) ensureExtensionsInit() {
+func (s *desktop) extRx() *extSignals {
+	if s.ext.rx != nil {
+		return s.ext.rx
+	}
+	s.ext.rx = &extSignals{
+		skillQuery:            ui.NewSignal(s.ext.skillQuery),
+		agentScopeSearch:      ui.NewSignal(s.ext.agentScopeSearch),
+		agentScopePopOpen:     ui.NewSignal(s.ext.agentScopePopOpen),
+		newSkillName:          ui.NewSignal(s.ext.newSkillName),
+		newSkillDesc:          ui.NewSignal(s.ext.newSkillDesc),
+		newSkillBody:          ui.NewSignal(s.ext.newSkillBody),
+		editSkillBody:         ui.NewSignal(s.ext.editSkillBody),
+		mcpID:                 ui.NewSignal(s.ext.mcpID),
+		mcpName:               ui.NewSignal(s.ext.mcpName),
+		mcpCommand:            ui.NewSignal(s.ext.mcpCommand),
+		mcpArgs:               ui.NewSignal(s.ext.mcpArgs),
+		mcpCwd:                ui.NewSignal(s.ext.mcpCwd),
+		mcpEnvText:            ui.NewSignal(s.ext.mcpEnvText),
+		mcpURL:                ui.NewSignal(s.ext.mcpURL),
+		mcpHeadersText:        ui.NewSignal(s.ext.mcpHeadersText),
+		mcpBearerEnv:          ui.NewSignal(s.ext.mcpBearerEnv),
+		mcpJSONText:           ui.NewSignal(s.ext.mcpJSONText),
+		importPluginPath:      ui.NewSignal(s.ext.importPluginPath),
+		installPiPluginSource: ui.NewSignal(s.ext.installPiPluginSource),
+		newScriptPluginName:   ui.NewSignal(s.ext.newScriptPluginName),
+		newScriptPluginDesc:   ui.NewSignal(s.ext.newScriptPluginDesc),
+		hookName:              ui.NewSignal(s.ext.hookName),
+		hookMatcher:           ui.NewSignal(s.ext.hookMatcher),
+		hookCommand:           ui.NewSignal(s.ext.hookCommand),
+		hookTimeout:           ui.NewSignal(s.ext.hookTimeout),
+		hostQuery:             ui.NewSignal(s.ext.hostQuery),
+		piMarketQuery:         ui.NewSignal(s.ext.piMarketQuery),
+	}
+	return s.ext.rx
+}
+
+func syncExtString(sig *ui.Signal[string], val string) {
+	if sig != nil && sig.Peek() != val {
+		sig.Set(val)
+	}
+}
+
+func (s *desktop) setExtAgentScopePop(key string, open bool) {
+	ex := s.extRx()
+	s.ext.agentScopePopKey = key
+	s.ext.agentScopePopOpen = open
+	if open {
+		s.ext.agentScopeSearch = ""
+		syncExtString(ex.agentScopeSearch, "")
+	}
+	if ex.agentScopePopOpen.Peek() != open {
+		ex.agentScopePopOpen.Set(open)
+	}
+	s.bumpExt()
+}
+
+func (s *desktop) ensureExtensionsMaps() {
 	if s.ext.mcpProbing == nil {
 		s.ext.mcpProbing = make(map[string]bool)
 	}
@@ -194,6 +283,10 @@ func (s *desktop) ensureExtensionsInit() {
 	if s.ext.piMarketSort == "" {
 		s.ext.piMarketSort = "popular"
 	}
+}
+
+func (s *desktop) ensureExtensionsInit() {
+	s.ensureExtensionsMaps()
 	if !s.ext.loaded && !s.ext.loading {
 		s.ext.newSkillIntoShared = false
 		s.ext.hostImportIntoShared = false
@@ -262,6 +355,7 @@ func (s *desktop) loadExtensionState(query app.ExtensionsQueryParams, notify boo
 	s.ext.loadGen++
 	gen := s.ext.loadGen
 	s.ext.loading = true
+	s.bumpExt()
 	go func() {
 		defer cancel()
 		var st domain.ExtensionsState
@@ -274,11 +368,13 @@ func (s *desktop) loadExtensionState(query app.ExtensionsQueryParams, notify boo
 			s.ext.loading = false
 			if err != nil {
 				s.pushErrorToast(err.Error())
+				s.bumpExt()
 				return
 			}
 			s.ext.state = st
 			s.ext.loaded = true
 			s.ext.err = ""
+			s.bumpExt()
 			s.loadPluginBadges()
 			if notify {
 				if s.isZH() {
@@ -308,14 +404,17 @@ func (s *desktop) saveExtensionSettings(next domain.ExtensionSettings, feedbackM
 	if s.writes == nil {
 		s.ext.state.Settings = next.Clone()
 		s.pushSaveToast(toastMsg)
+		s.bumpExt()
 		return
 	}
 	s.ext.saving = true
+	s.bumpExt()
 	var st domain.ExtensionsState
 	s.callQuiet("extensions.save", next, &st, func(err error) {
 		s.ext.saving = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
+			s.bumpExt()
 			return
 		}
 		s.ext.state = st
@@ -323,6 +422,7 @@ func (s *desktop) saveExtensionSettings(next domain.ExtensionSettings, feedbackM
 		s.ext.err = ""
 		s.pushSaveToast(toastMsg)
 		s.invalidateComposerCommands()
+		s.bumpExt()
 		s.loadPluginBadges()
 	})
 }
@@ -490,6 +590,7 @@ func toggleRuntimeInMaskFor(current []string, rt string, supportedFn func(string
 }
 
 func (s *desktop) createNewSkill() {
+	ex := s.extRx()
 	name := strings.TrimSpace(s.ext.newSkillName)
 	if name == "" {
 		s.pushWarningToast(s.tr("Skill name is required"))
@@ -497,6 +598,7 @@ func (s *desktop) createNewSkill() {
 	}
 	s.ext.err = ""
 	s.ext.saving = true
+	s.bumpExt()
 	var st domain.ExtensionsState
 	s.callQuiet("extensions.skill.create", app.CreateSkillParams{
 		Name:        name,
@@ -508,6 +610,7 @@ func (s *desktop) createNewSkill() {
 		s.ext.saving = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
+			s.bumpExt()
 			return
 		}
 		s.ext.state = st
@@ -515,23 +618,32 @@ func (s *desktop) createNewSkill() {
 		s.ext.newSkillName = ""
 		s.ext.newSkillDesc = ""
 		s.ext.newSkillBody = ""
+		syncExtString(ex.newSkillName, "")
+		syncExtString(ex.newSkillDesc, "")
+		syncExtString(ex.newSkillBody, "")
 		s.pushSaveToast(s.tr("Skill created and enabled"))
 		s.invalidateComposerCommands()
+		s.bumpExt()
 	})
 }
 
 func (s *desktop) openSkillEditor(item domain.SkillItem) {
+	ex := s.extRx()
 	if s.ext.editSkillKey == item.Key {
 		s.ext.editSkillKey = ""
+		s.bumpExt()
 		return
 	}
 	s.ext.editSkillKey = item.Key
 	s.ext.editSkillName = item.Name
 	s.ext.editSkillPath = item.Path
 	s.ext.editSkillBody = ""
+	syncExtString(ex.editSkillBody, "")
 	s.ext.editSkillLoading = true
+	s.bumpExt()
 	if s.ctx == nil {
 		s.ext.editSkillLoading = false
+		s.bumpExt()
 		return
 	}
 	target := item.Path
@@ -545,9 +657,12 @@ func (s *desktop) openSkillEditor(item domain.SkillItem) {
 			s.ext.editSkillLoading = false
 			if err != nil {
 				s.pushErrorToast(err.Error())
+				s.bumpExt()
 				return
 			}
 			s.ext.editSkillBody = body
+			syncExtString(ex.editSkillBody, body)
+			s.bumpExt()
 		})
 	}()
 }
@@ -558,6 +673,7 @@ func (s *desktop) saveSkillEditor() {
 	}
 	s.ext.editSkillSaving = true
 	s.ext.err = ""
+	s.bumpExt()
 	var ok bool
 	s.callQuiet("extensions.skill.save_content", app.SkillContentParams{
 		Path:    s.ext.editSkillPath,
@@ -566,9 +682,11 @@ func (s *desktop) saveSkillEditor() {
 		s.ext.editSkillSaving = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
+			s.bumpExt()
 			return
 		}
 		s.pushSaveToast(s.tr("Saved SKILL.md"))
+		s.bumpExt()
 		s.loadExtensions(true)
 		s.invalidateComposerCommands()
 	})
@@ -579,6 +697,7 @@ func (s *desktop) deleteManagedSkill(item domain.SkillItem) {
 		return
 	}
 	s.ext.saving = true
+	s.bumpExt()
 	var st domain.ExtensionsState
 	s.callQuiet("extensions.skill.delete", app.DeleteSkillParams{
 		Key:      item.Key,
@@ -587,6 +706,7 @@ func (s *desktop) deleteManagedSkill(item domain.SkillItem) {
 		s.ext.saving = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
+			s.bumpExt()
 			return
 		}
 		s.ext.state = st
@@ -595,10 +715,12 @@ func (s *desktop) deleteManagedSkill(item domain.SkillItem) {
 		}
 		s.pushSaveToast(s.tr("Skill removed"))
 		s.invalidateComposerCommands()
+		s.bumpExt()
 	})
 }
 
 func (s *desktop) openMCPFormForNew() {
+	ex := s.extRx()
 	s.ext.mcpFormOpen = true
 	s.ext.mcpFormMode = 0
 	s.ext.mcpEditingID = ""
@@ -613,9 +735,21 @@ func (s *desktop) openMCPFormForNew() {
 	s.ext.mcpHeadersText = ""
 	s.ext.mcpBearerEnv = ""
 	s.ext.mcpJSONText = ""
+	syncExtString(ex.mcpID, "")
+	syncExtString(ex.mcpName, "")
+	syncExtString(ex.mcpCommand, "")
+	syncExtString(ex.mcpArgs, "")
+	syncExtString(ex.mcpCwd, "")
+	syncExtString(ex.mcpEnvText, "")
+	syncExtString(ex.mcpURL, "")
+	syncExtString(ex.mcpHeadersText, "")
+	syncExtString(ex.mcpBearerEnv, "")
+	syncExtString(ex.mcpJSONText, "")
+	s.bumpExt()
 }
 
 func (s *desktop) openMCPFormForEdit(cfg domain.MCPServerConfig) {
+	ex := s.extRx()
 	s.ext.mcpFormOpen = true
 	s.ext.mcpFormMode = 0
 	s.ext.mcpEditingID = cfg.ID
@@ -633,6 +767,16 @@ func (s *desktop) openMCPFormForEdit(cfg domain.MCPServerConfig) {
 	s.ext.mcpURL = cfg.URL
 	s.ext.mcpHeadersText = formatKVMapLines(cfg.Headers)
 	s.ext.mcpBearerEnv = cfg.BearerTokenEnv
+	syncExtString(ex.mcpID, s.ext.mcpID)
+	syncExtString(ex.mcpName, s.ext.mcpName)
+	syncExtString(ex.mcpCommand, s.ext.mcpCommand)
+	syncExtString(ex.mcpArgs, s.ext.mcpArgs)
+	syncExtString(ex.mcpCwd, s.ext.mcpCwd)
+	syncExtString(ex.mcpEnvText, s.ext.mcpEnvText)
+	syncExtString(ex.mcpURL, s.ext.mcpURL)
+	syncExtString(ex.mcpHeadersText, s.ext.mcpHeadersText)
+	syncExtString(ex.mcpBearerEnv, s.ext.mcpBearerEnv)
+	s.bumpExt()
 }
 
 func formatArgTokens(args []string) string {
@@ -752,6 +896,7 @@ func (s *desktop) saveMCPForm() {
 }
 
 func (s *desktop) importMCPFromJSON() {
+	ex := s.extRx()
 	raw := strings.TrimSpace(s.ext.mcpJSONText)
 	if raw == "" {
 		s.pushWarningToast(s.tr("Paste a valid MCP JSON snippet first"))
@@ -761,6 +906,7 @@ func (s *desktop) importMCPFromJSON() {
 		return
 	}
 	s.ext.saving = true
+	s.bumpExt()
 	var st domain.ExtensionsState
 	s.callQuiet("extensions.mcp.import_json", app.ImportMCPJSONParams{
 		JSON:     raw,
@@ -769,12 +915,15 @@ func (s *desktop) importMCPFromJSON() {
 		s.ext.saving = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
+			s.bumpExt()
 			return
 		}
 		s.ext.state = st
 		s.ext.mcpFormOpen = false
 		s.ext.mcpJSONText = ""
+		syncExtString(ex.mcpJSONText, "")
 		s.pushSaveToast(s.tr("Imported MCP servers from JSON"))
+		s.bumpExt()
 	})
 }
 
@@ -796,11 +945,13 @@ func (s *desktop) probeMCPItem(cfg domain.MCPServerConfig) {
 	if s.ctx == nil {
 		return
 	}
+	s.ensureExtensionsMaps()
 	key := strings.ToLower(cfg.ID)
 	if s.ext.mcpProbing[key] {
 		return
 	}
 	s.ext.mcpProbing[key] = true
+	s.bumpExt()
 	go func() {
 		var res domain.MCPProbeResult
 		err := s.client.Call(s.ctx, "extensions.probe_mcp", "", cfg, &res)
@@ -819,6 +970,7 @@ func (s *desktop) probeMCPItem(cfg domain.MCPServerConfig) {
 			} else if res.Error != "" {
 				s.pushErrorToast(fmt.Sprintf("MCP %s: %s", cfg.ID, res.Error))
 			}
+			s.bumpExt()
 		})
 	}()
 }
@@ -827,7 +979,9 @@ func (s *desktop) importHostSkillCandidate(cand domain.HostSkillCandidate) {
 	if s.writes == nil || s.ext.hostImporting[cand.Key] {
 		return
 	}
+	s.ensureExtensionsMaps()
 	s.ext.hostImporting[cand.Key] = true
+	s.bumpExt()
 	var st domain.ExtensionsState
 	s.callQuiet("extensions.skill.import", app.ImportSkillParams{
 		SourceDir:  cand.Path,
@@ -838,11 +992,13 @@ func (s *desktop) importHostSkillCandidate(cand domain.HostSkillCandidate) {
 		delete(s.ext.hostImporting, cand.Key)
 		if err != nil {
 			s.pushErrorToast(err.Error())
+			s.bumpExt()
 			return
 		}
 		s.ext.state = st
 		s.pushSaveToast(fmt.Sprintf(s.tr("Imported skill %s"), cand.Name))
 		s.invalidateComposerCommands()
+		s.bumpExt()
 	})
 }
 
@@ -937,262 +1093,410 @@ func (s *desktop) hookMatchesAgentFilter(item domain.HookItem) bool {
 		domain.RuntimeFilterAllows(item.Config.Runtimes, s.ext.agentFilterRT)
 }
 
-func (s *desktop) settingsExtensionsPage(c *ui.Context, p palette, narrow bool) {
-	s.ensureExtensionsInit()
+func (s *desktop) settingsExtensionsPage(narrow func() bool) {
+	rx := s.rxInit()
+	isNarrow := func() bool { return narrow != nil && narrow() }
+	s.ensureExtensionsMaps()
 
-	// Clear stale agent filter if that runtime is no longer registered.
-	if s.ext.agentFilterRT != "" && !domain.IsKnownRuntime(s.ext.agentFilterRT) {
-		s.ext.agentFilterRT = ""
-	}
+	// Kick off initial load & drain s.ext.err into error toasts safely outside view body.
+	ui.Watch(func() bool {
+		_ = rx.extRev.Get()
+		return !s.ext.loaded && !s.ext.loading
+	}, func(needLoad, _ bool) {
+		if needLoad {
+			s.ensureExtensionsInit()
+		}
+	})
+	ui.Watch(func() string {
+		_ = rx.extRev.Get()
+		return s.ext.err
+	}, func(errMsg, _ string) {
+		if errMsg != "" {
+			s.ext.err = ""
+			s.pushErrorToast(errMsg)
+		}
+	})
+	ui.Watch(func() string {
+		_ = rx.extRev.Get()
+		return s.ext.agentFilterRT
+	}, func(rt, _ string) {
+		if rt != "" && !domain.IsKnownRuntime(rt) {
+			s.ext.agentFilterRT = ""
+			s.bumpExt()
+		}
+	})
 
-	s.settingsPageHeader(c, p, s.tr("Extensions"),
-		s.tr("Manage cross-agent skills, MCP servers, plugins, and lifecycle hooks with clean startup isolation."), func() {
-			settingsGlassButton(c, p, "ext-refresh-btn", s.tr("Refresh"), kubai.RefreshCw(), false, s.ext.loading, false, func() {
-				s.loadExtensionsWithToast(true, true)
+	ui.Dynamic(func() {
+		p := s.pal()
+		_ = rx.language.Get()
+		_ = rx.extRev.Get()
+		s.settingsPageHeader(p, s.tr("Extensions"),
+			s.tr("Manage cross-agent skills, MCP servers, plugins, and lifecycle hooks with clean startup isolation."), func() {
+				settingsGlassButton(p, "ext-refresh-btn", s.tr("Refresh"), kubai.RefreshCw(), false, s.ext.loading, false, func() {
+					s.loadExtensionsWithToast(true, true)
+				})
 			})
-		})
-
-	if s.ext.err != "" {
-		s.pushErrorToast(s.ext.err)
-		s.ext.err = ""
-	}
+	})
 
 	// Clean Startup Isolation Card + Scalable Agent Lens Filter Bar
-	s.settingsCleanStartupCard(c, p, narrow)
+	s.settingsCleanStartupCard(isNarrow)
 
 	// Segmented Sub-Tab Switcher (Skills | MCP | Plugins | Hooks | Host Import)
-	skillTabCount, mcpTabCount, pluginTabCount, hookTabCount := 0, 0, 0, 0
-	for _, sk := range s.ext.state.Skills {
-		if s.skillMatchesAgentFilter(sk) {
-			skillTabCount++
+	subTabMemo := ui.NewMemo(func() int {
+		_ = rx.extRev.Get()
+		t := s.ext.subTab
+		if t < 0 || t >= 5 {
+			t = 0
 		}
+		return t
+	})
+
+	type tabCounts struct {
+		skills, mcps, plugins, hooks, host int
+		lang                               string
 	}
-	for _, item := range s.ext.state.MCPs {
-		if s.mcpMatchesAgentFilter(item) {
-			mcpTabCount++
+	tabCountsMemo := ui.NewMemo(func() tabCounts {
+		_ = rx.extRev.Get()
+		lang := rx.language.Get()
+		var out tabCounts
+		out.lang = lang
+		for _, sk := range s.ext.state.Skills {
+			if s.skillMatchesAgentFilter(sk) {
+				out.skills++
+			}
 		}
-	}
-	for _, pl := range s.ext.state.Plugins {
-		if s.pluginMatchesAgentFilter(pl) {
-			pluginTabCount++
+		for _, item := range s.ext.state.MCPs {
+			if s.mcpMatchesAgentFilter(item) {
+				out.mcps++
+			}
 		}
-	}
-	for _, hk := range s.ext.state.Hooks {
-		if s.hookMatchesAgentFilter(hk) {
-			hookTabCount++
+		for _, pl := range s.ext.state.Plugins {
+			if s.pluginMatchesAgentFilter(pl) {
+				out.plugins++
+			}
 		}
-	}
-	hostCount := len(s.ext.state.HostSkills) + len(s.ext.state.HostMCPs) + len(s.ext.state.HostPlugins) + len(s.ext.state.HostHooks)
-	tabLabels := []string{
-		fmt.Sprintf("%s (%d)", s.tr("Skills"), skillTabCount),
-		fmt.Sprintf("MCP (%d)", mcpTabCount),
-		fmt.Sprintf("%s (%d)", s.tr("Plugins"), pluginTabCount),
-		fmt.Sprintf("%s (%d)", s.tr("Hooks"), hookTabCount),
-		fmt.Sprintf("%s (%d)", s.tr("Host import"), hostCount),
-	}
-	if s.ext.subTab < 0 || s.ext.subTab >= len(tabLabels) {
-		s.ext.subTab = 0
-	}
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Wrap().Children(func() {
-		settingsGlassSegmented(c, p, "ext-subtab", tabLabels, s.ext.subTab, func(idx int) {
-			s.ext.subTab = idx
-			s.ext.agentScopePopOpen = false
-			if idx == 4 && hostCount == 0 {
-				s.loadExtensions(true)
+		for _, hk := range s.ext.state.Hooks {
+			if s.hookMatchesAgentFilter(hk) {
+				out.hooks++
+			}
+		}
+		out.host = len(s.ext.state.HostSkills) + len(s.ext.state.HostMCPs) + len(s.ext.state.HostPlugins) + len(s.ext.state.HostHooks)
+		return out
+	})
+
+	ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(12), style.Wrap(true)).Children(func() {
+		ui.Dynamic(func() {
+			tc := tabCountsMemo.Get()
+			tabLabels := []string{
+				fmt.Sprintf("%s (%d)", s.tr("Skills"), tc.skills),
+				fmt.Sprintf("MCP (%d)", tc.mcps),
+				fmt.Sprintf("%s (%d)", s.tr("Plugins"), tc.plugins),
+				fmt.Sprintf("%s (%d)", s.tr("Hooks"), tc.hooks),
+				fmt.Sprintf("%s (%d)", s.tr("Host import"), tc.host),
+			}
+			settingsGlassSegmented(s.pal, "ext-subtab", tabLabels, subTabMemo.Get, func(idx int) {
+				s.ext.subTab = idx
+				s.setExtAgentScopePop("", false)
+				if idx == 4 && tc.host == 0 {
+					s.loadExtensions(true)
+				}
+			})
+		})
+		ui.Spacer()
+		ui.Dynamic(func() {
+			p := s.pal()
+			_ = rx.language.Get()
+			tab := subTabMemo.Get()
+			switch tab {
+			case 0:
+				settingsGlassButton(p, "ext-new-skill-btn", s.tr("New skill"), kubai.Plus(), true, false, false, func() {
+					s.ext.createSkillOpen = !s.ext.createSkillOpen
+					s.bumpExt()
+				})
+			case 1:
+				settingsGlassButton(p, "ext-new-mcp-btn", s.tr("Add MCP server"), kubai.Plus(), true, false, false, func() {
+					if s.ext.mcpFormOpen {
+						s.ext.mcpFormOpen = false
+						s.bumpExt()
+					} else {
+						s.openMCPFormForNew()
+					}
+				})
+			case 2:
+				ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Wrap(true)).Children(func() {
+					settingsGlassButton(p, "ext-open-pi-market-btn", s.trPair("Pi Market", "Pi 插件市场"), kubai.Sparkles(), true, false, false, func() {
+						s.openPiPluginsPage(2)
+					})
+					piLbl := s.trPair("Install Pi plugin", "安装 Pi 插件")
+					settingsGlassButton(p, "ext-install-pi-plugin-btn", piLbl, kubai.Puzzle(), false, false, false, func() {
+						s.ext.installPiPluginOpen = !s.ext.installPiPluginOpen
+						if s.ext.installPiPluginOpen {
+							s.ext.createScriptPluginOpen = false
+							s.ext.importPluginOpen = false
+						}
+						s.bumpExt()
+					})
+					settingsGlassButton(p, "ext-new-script-plugin-btn", s.tr("New JS/TS plugin"), kubai.Plus(), false, false, false, func() {
+						s.ext.createScriptPluginOpen = !s.ext.createScriptPluginOpen
+						if s.ext.createScriptPluginOpen {
+							s.ext.importPluginOpen = false
+							s.ext.installPiPluginOpen = false
+						}
+						s.bumpExt()
+					})
+					settingsGlassButton(p, "ext-imp-plugin-btn", s.tr("Import plugin"), kubai.Download(), false, false, false, func() {
+						s.ext.importPluginOpen = !s.ext.importPluginOpen
+						if s.ext.importPluginOpen {
+							s.ext.createScriptPluginOpen = false
+							s.ext.installPiPluginOpen = false
+						}
+						s.bumpExt()
+					})
+				})
+			case 3:
+				settingsGlassButton(p, "ext-new-hook-btn", s.tr("Add hook"), kubai.Plus(), true, false, false, func() {
+					if s.ext.hookFormOpen {
+						s.ext.hookFormOpen = false
+						s.bumpExt()
+					} else {
+						s.openHookFormForNew()
+					}
+				})
 			}
 		})
-		ui.Spacer(c)
-		switch s.ext.subTab {
-		case 0:
-			settingsGlassButton(c, p, "ext-new-skill-btn", s.tr("New skill"), kubai.Plus(), true, false, false, func() {
-				s.ext.createSkillOpen = !s.ext.createSkillOpen
-			})
-		case 1:
-			settingsGlassButton(c, p, "ext-new-mcp-btn", s.tr("Add MCP server"), kubai.Plus(), true, false, false, func() {
-				if s.ext.mcpFormOpen {
-					s.ext.mcpFormOpen = false
-				} else {
-					s.openMCPFormForNew()
-				}
-			})
-		case 2:
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-				settingsGlassButton(c, p, "ext-open-pi-market-btn", s.trPair("Pi Market", "Pi 插件市场"), kubai.Sparkles(), true, false, false, func() {
-					s.openPiPluginsPage(2)
-				})
-				piLbl := "Install Pi plugin"
-				if s.isZH() {
-					piLbl = "安装 Pi 插件"
-				}
-				settingsGlassButton(c, p, "ext-install-pi-plugin-btn", piLbl, kubai.Puzzle(), false, false, false, func() {
-					s.ext.installPiPluginOpen = !s.ext.installPiPluginOpen
-					if s.ext.installPiPluginOpen {
-						s.ext.createScriptPluginOpen = false
-						s.ext.importPluginOpen = false
-					}
-				})
-				settingsGlassButton(c, p, "ext-new-script-plugin-btn", s.tr("New JS/TS plugin"), kubai.Plus(), false, false, false, func() {
-					s.ext.createScriptPluginOpen = !s.ext.createScriptPluginOpen
-					if s.ext.createScriptPluginOpen {
-						s.ext.importPluginOpen = false
-						s.ext.installPiPluginOpen = false
-					}
-				})
-				settingsGlassButton(c, p, "ext-imp-plugin-btn", s.tr("Import plugin"), kubai.Download(), false, false, false, func() {
-					s.ext.importPluginOpen = !s.ext.importPluginOpen
-					if s.ext.importPluginOpen {
-						s.ext.createScriptPluginOpen = false
-						s.ext.installPiPluginOpen = false
-					}
-				})
-			})
-		case 3:
-			settingsGlassButton(c, p, "ext-new-hook-btn", s.tr("Add hook"), kubai.Plus(), true, false, false, func() {
-				if s.ext.hookFormOpen {
-					s.ext.hookFormOpen = false
-				} else {
-					s.openHookFormForNew()
-				}
-			})
-		}
 	})
 
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	subProg, subDir, _ := s.settingsSubAnim.eval(c, fmt.Sprintf("ext:%d", s.ext.subTab), s.ext.subTab, settingsSubRevealDur, reduceMotion, s.themeWave.active)
-	subStage := ui.Column(c.Key(fmt.Sprintf("ext-substage-%d", s.ext.subTab))).FillWidth().Gap(14)
-	if subProg < 0.999 {
-		subStage.Translate((1-subProg)*16*subDir, 0).Opacity(0.18 + 0.82*subProg)
-	}
+	subStage := ui.Column().Key("ext-substage").Style(style.Width(style.Fill), style.Gap(14))
+	s.applyTabContentReveal(
+		subStage,
+		"ext-sub-anim",
+		func() string { return fmt.Sprintf("ext:%d", subTabMemo.Get()) },
+		subTabMemo.Get,
+		settingsSubRevealDur,
+		16,
+		true,
+		s.reduceMotion,
+	)
 	subStage.Children(func() {
-		switch s.ext.subTab {
-		case 0:
-			s.settingsSkillsSection(c, p, subStage, narrow)
-		case 1:
-			s.settingsMCPSection(c, p, subStage, narrow)
-		case 2:
-			s.settingsPluginsSection(c, p, subStage, narrow)
-		case 3:
-			s.settingsHooksSection(c, p, subStage, narrow)
-		case 4:
-			s.settingsHostImportSection(c, p, narrow)
-		}
+		ui.Dynamic(func() {
+			switch subTabMemo.Get() {
+			case 0:
+				s.settingsSkillsSection(isNarrow)
+			case 1:
+				s.settingsMCPSection(isNarrow)
+			case 2:
+				s.settingsPluginsSection(isNarrow)
+			case 3:
+				s.settingsHooksSection(isNarrow)
+			case 4:
+				s.settingsHostImportSection(isNarrow)
+			}
+		})
 	})
 }
 
-func (s *desktop) settingsCleanStartupCard(c *ui.Context, p palette, narrow bool) {
-	cleanOn := s.ext.state.Settings.IsCleanStartupEnabled()
+func (s *desktop) settingsCleanStartupCard(narrow func() bool) {
+	_ = narrow
+	rx := s.rxInit()
 	runtimes := domain.RegisteredRuntimes()
-	s.settingsFlatGroup(c, p, "", func() {
-		s.settingsFlatRow(c, p,
-			s.tr("Clean startup isolation"),
-			s.tr("Only load each agent's built-in system capabilities, enabled shared-folder items, and managed extensions. Private host CLI directories stay isolated until imported."),
-			true,
-			func() {
-				nebulaToggleSwitch(c, p, "ext-clean-startup-toggle", s.tr("Clean startup isolation"), cleanOn, s.ext.saving, func(next bool) {
-					s.toggleCleanStartup(next)
-				})
-			})
 
-		// Scalable Agent Lens Bar: compact pills for N registered agents (click to inspect per-agent effective load)
-		reduceMotion := s.reduceMotion(c)
-		lensWrap := ui.Column(c.Key("ext-lens-wrap")).FillWidth().Padding(10, 16, 12, 16).Gap(8)
-		lastLensRT := ui.Local(lensWrap, "ext-lens-last-rt", func() *string { v := ""; return &v })
-		if s.ext.agentFilterRT != "" {
-			**lastLensRT = s.ext.agentFilterRT
+	lastLensRT := ui.NewSignal(s.ext.agentFilterRT)
+	ui.Watch(func() string {
+		_ = rx.extRev.Get()
+		return s.ext.agentFilterRT
+	}, func(rt, _ string) {
+		if rt != "" {
+			lastLensRT.Set(rt)
 		}
-		lensWrap.Children(func() {
-			ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-				// "All agents" lens reset pill
-				allActive := s.ext.agentFilterRT == ""
-				allBtn := ui.ButtonBase(c.Key("ext-lens-all")).Label(s.tr("All agents")).
-					Height(28).Padding(0, 10).Gap(5).Radius(8).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Transition(p.Transition)
-				if allActive {
-					allBtn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.36))
-				} else if allBtn.Hovered() {
-					allBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-				} else {
-					allBtn.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
-				}
-				allCol := p.TextMuted
-				if allActive {
-					allCol = p.Accent
-				}
-				allBtn.Children(func() {
-					ui.Icon(c, kubai.Globe()).FontSize(12.5).TextColor(allCol).Shrink(0)
-					ui.Text(c, s.tr("All agents")).FontSize(12).FontWeight(520).TextColor(allCol).SingleLine()
-				}).OnClick(func() {
-					s.ext.agentFilterRT = ""
-					s.ext.agentScopePopOpen = false
+	})
+
+	ui.Dynamic(func() {
+		p := s.pal()
+		_ = rx.language.Get()
+		s.settingsFlatGroup(p, "", func() {
+			s.settingsFlatRow(p,
+				s.tr("Clean startup isolation"),
+				s.tr("Only load each agent's built-in system capabilities, enabled shared-folder items, and managed extensions. Private host CLI directories stay isolated until imported."),
+				true,
+				func() {
+					nebulaToggleSwitch(
+						s.pal, "ext-clean-startup-toggle", s.trSig("Clean startup isolation"),
+						func() bool { _ = rx.extRev.Get(); return s.ext.state.Settings.IsCleanStartupEnabled() },
+						func() bool { _ = rx.extRev.Get(); return s.ext.saving },
+						func(next bool) { s.toggleCleanStartup(next) },
+					)
 				})
 
-				// Compact per-agent pills (scales smoothly from 3 to 10+ registered runtimes)
-				for _, desc := range runtimes {
-					rt := desc.ID
-					sum := s.ext.state.Summaries[rt]
-					total := sum.EnabledSkillCount + sum.EnabledMCPCount + sum.EnabledPluginCount + sum.EnabledHookCount
-					active := s.ext.agentFilterRT == rt
-					pill := ui.ButtonBase(c.Key("ext-rt-sum-"+rt)).Label(desc.Name).
-						Height(28).Padding(0, 9).Gap(6).Radius(8).AlignItems(ui.Center).
-						Cursor(ui.CursorPointer).Transition(p.Transition)
-					if active {
-						pill.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.40))
-					} else if pill.Hovered() {
-						pill.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-					} else {
-						pill.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
-					}
-					nameCol := p.Text
-					cntCol := p.TextMuted
-					if active {
-						nameCol = p.Accent
-						cntCol = p.Accent
-					}
-					pill.Children(func() {
-						runtimeLogo(c, rt, 14)
-						ui.Text(c, runtimeShortName(rt)).FontSize(12).FontWeight(560).TextColor(nameCol).SingleLine()
-						ui.Text(c, fmt.Sprintf("%d", total)).Font(p.CodeFont).FontFeatures("tnum").
-							FontSize(11).FontWeight(560).TextColor(cntCol).SingleLine()
-					}).OnClick(func() {
-						if s.ext.agentFilterRT == rt {
-							s.ext.agentFilterRT = ""
-						} else {
-							s.ext.agentFilterRT = rt
+			// Scalable Agent Lens Bar: compact pills for N registered agents
+			lensWrap := ui.Column().Key("ext-lens-wrap").Style(style.Width(style.Fill), style.Padding(10, 16, 12, 16), style.Gap(8))
+			lensWrap.Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+					// "All agents" lens reset pill
+					allActive := func() bool { _ = rx.extRev.Get(); return s.ext.agentFilterRT == "" }
+					allColFn := func() style.Color {
+						pal := s.pal()
+						if allActive() {
+							return pal.Accent
 						}
-						s.ext.agentScopePopOpen = false
-					})
-				}
-			})
-
-			// Per-agent live breakdown strip when inspecting a specific agent (smooth disclosure)
-			s.animatedDisclosureOn(c, lensWrap, "ext-lens-detail-fold", s.ext.agentFilterRT != "", reduceMotion, func() {
-				rt := s.ext.agentFilterRT
-				if rt == "" {
-					rt = **lastLensRT
-				}
-				if rt == "" {
-					return
-				}
-				sum := s.ext.state.Summaries[rt]
-				ui.Row(c.Key("ext-lens-detail-"+rt)).FillWidth().Padding(7, 11).Gap(8).Radius(8).
-					AlignItems(ui.Center).Wrap().
-					Background(p.AccentSurface.Alpha(0.55)).Border(1, p.Accent.Alpha(0.24)).Children(func() {
-					runtimeLogo(c, rt, 14)
-					ui.Text(c, fmt.Sprintf(s.tr("Active for %s"), runtimeName(rt))).
-						FontSize(11.5).FontWeight(600).TextColor(p.Accent).SingleLine()
-					ui.Text(c, fmt.Sprintf(s.tr("%d skills · %d MCP · %d plugins · %d hooks"),
-						sum.EnabledSkillCount, sum.EnabledMCPCount, sum.EnabledPluginCount, sum.EnabledHookCount)).
-						Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-					ui.Spacer(c)
-					clr := ui.ButtonBase(c.Key("ext-lens-clear")).Label(s.tr("Show all agents")).
-						Height(22).Padding(0, 8).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-					if clr.Hovered() {
-						clr.Background(settingsGlassHoverBg(p))
+						return pal.TextMuted
 					}
-					clr.Children(func() {
-						ui.Text(c, s.tr("Show all agents")).FontSize(11).FontWeight(560).TextColor(p.Accent).SingleLine()
+					allBtn := ui.ButtonBase().Key("ext-lens-all").Label(s.trSig("All agents")).Style(
+						style.Height(28), style.Padding(0, 10), style.Gap(5), style.Radius(8),
+						style.Align(style.Center), style.Cursor(style.CursorPointer), style.BorderWidth(1),
+						style.Dynamic(func() style.Attr {
+							pal := s.pal()
+							if allActive() {
+								return style.Of(
+									style.Background(pal.AccentSurface),
+									style.BorderColor(pal.Accent.Alpha(0.36)),
+									pal.TransitionAttr,
+								)
+							}
+							return style.Of(
+								style.Background(settingsGlassTint(pal, 0.44, 0.34)),
+								style.BorderColor(pal.BorderSubtle),
+								style.Hover(
+									style.Background(settingsGlassHoverBg(pal)),
+									style.BorderColor(settingsGlassHoverBorder(pal)),
+								),
+								pal.TransitionAttr,
+							)
+						}),
+					)
+					allBtn.Children(func() {
+						ui.Icon(kubai.Globe()).Style(style.FontSize(12.5), style.TextColor(allColFn), style.NoShrink(true))
+						ui.Text(s.trSig("All agents")).Style(style.FontSize(12), style.FontWeight(520), style.TextColor(allColFn), style.SingleLine(true))
 					}).OnClick(func() {
 						s.ext.agentFilterRT = ""
+						s.setExtAgentScopePop("", false)
+					})
+
+					// Compact per-agent pills
+					for _, desc := range runtimes {
+						rt := desc.ID
+						descName := desc.Name
+						isAct := func() bool { _ = rx.extRev.Get(); return s.ext.agentFilterRT == rt }
+						pill := ui.ButtonBase().Key("ext-rt-sum-"+rt).Label(descName).Style(
+							style.Height(28), style.Padding(0, 9), style.Gap(6), style.Radius(8),
+							style.Align(style.Center), style.Cursor(style.CursorPointer), style.BorderWidth(1),
+							style.Dynamic(func() style.Attr {
+								pal := s.pal()
+								if isAct() {
+									return style.Of(
+										style.Background(pal.AccentSurface),
+										style.BorderColor(pal.Accent.Alpha(0.40)),
+										pal.TransitionAttr,
+									)
+								}
+								return style.Of(
+									style.Background(settingsGlassTint(pal, 0.44, 0.34)),
+									style.BorderColor(pal.BorderSubtle),
+									style.Hover(
+										style.Background(settingsGlassHoverBg(pal)),
+										style.BorderColor(settingsGlassHoverBorder(pal)),
+									),
+									pal.TransitionAttr,
+								)
+							}),
+						)
+						pill.Children(func() {
+							runtimeLogo(rt, 14)
+							ui.Text(runtimeShortName(rt)).Style(
+								style.FontSize(12), style.FontWeight(560),
+								style.TextColor(func() style.Color {
+									pal := s.pal()
+									if isAct() {
+										return pal.Accent
+									}
+									return pal.Text
+								}),
+								style.SingleLine(true),
+							)
+							ui.Text(func() string {
+								_ = rx.extRev.Get()
+								sum := s.ext.state.Summaries[rt]
+								return fmt.Sprintf("%d", sum.EnabledSkillCount+sum.EnabledMCPCount+sum.EnabledPluginCount+sum.EnabledHookCount)
+							}).Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontFeatures("tnum"), style.FontSize(11), style.FontWeight(560),
+								style.TextColor(func() style.Color {
+									pal := s.pal()
+									if isAct() {
+										return pal.Accent
+									}
+									return pal.TextMuted
+								}),
+								style.SingleLine(true),
+							)
+						}).OnClick(func() {
+							if s.ext.agentFilterRT == rt {
+								s.ext.agentFilterRT = ""
+							} else {
+								s.ext.agentFilterRT = rt
+							}
+							s.setExtAgentScopePop("", false)
+						})
+					}
+				})
+
+				// Per-agent live breakdown strip when inspecting a specific agent (smooth disclosure)
+				s.animatedDisclosure("ext-lens-detail-fold", func() bool {
+					_ = rx.extRev.Get()
+					return s.ext.agentFilterRT != ""
+				}, s.reduceMotion, func() {
+					ui.Dynamic(func() {
+						_ = rx.extRev.Get()
+						_ = rx.language.Get()
+						rt := s.ext.agentFilterRT
+						if rt == "" {
+							rt = lastLensRT.Get()
+						}
+						if rt == "" {
+							return
+						}
+						sum := s.ext.state.Summaries[rt]
+						ui.Row().Key("ext-lens-detail-"+rt).Style(
+							style.Width(style.Fill), style.Padding(7, 11), style.Gap(8), style.Radius(8),
+							style.Align(style.Center), style.Wrap(true), style.BorderWidth(1),
+							style.Background(s.palColor(func(pal palette) style.Color { return pal.AccentSurface.Alpha(0.55) })),
+							style.BorderColor(s.palColor(func(pal palette) style.Color { return pal.Accent.Alpha(0.24) })),
+						).Children(func() {
+							runtimeLogo(rt, 14)
+							ui.Text(fmt.Sprintf(s.tr("Active for %s"), runtimeName(rt))).Style(
+								style.FontSize(11.5), style.FontWeight(600),
+								style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Accent })),
+								style.SingleLine(true),
+							)
+							ui.Text(fmt.Sprintf(s.tr("%d skills · %d MCP · %d plugins · %d hooks"),
+								sum.EnabledSkillCount, sum.EnabledMCPCount, sum.EnabledPluginCount, sum.EnabledHookCount)).Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontFeatures("tnum"), style.FontSize(11.5),
+								style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+								style.SingleLine(true),
+							)
+							ui.Spacer()
+							clr := ui.ButtonBase().Key("ext-lens-clear").Label(s.trSig("Show all agents")).Style(
+								style.Height(22), style.Padding(0, 8), style.Radius(6),
+								style.Align(style.Center), style.Cursor(style.CursorPointer),
+								style.Dynamic(func() style.Attr {
+									pal := s.pal()
+									return style.Of(
+										style.Hover(style.Background(settingsGlassHoverBg(pal))),
+										pal.TransitionAttr,
+									)
+								}),
+							)
+							clr.Children(func() {
+								ui.Text(s.trSig("Show all agents")).Style(
+									style.FontSize(11), style.FontWeight(560),
+									style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Accent })),
+									style.SingleLine(true),
+								)
+							}).OnClick(func() {
+								s.ext.agentFilterRT = ""
+								s.bumpExt()
+							})
+						})
 					})
 				})
 			})
@@ -1200,224 +1504,357 @@ func (s *desktop) settingsCleanStartupCard(c *ui.Context, p palette, narrow bool
 	})
 }
 
-func (s *desktop) settingsSkillsSection(c *ui.Context, p palette, host ui.Element, narrow bool) {
-	reduceMotion := s.reduceMotion(c)
+func (s *desktop) settingsSkillsSection(narrow func() bool) {
+	rx := s.rxInit()
+	ex := s.extRx()
+
 	// Optional Create Skill inline frosted card (smooth disclosure)
-	s.animatedDisclosureOn(c, host, "ext-create-skill-fold", s.ext.createSkillOpen, reduceMotion, func() {
-		s.settingsCreateSkillCard(c, p)
+	s.animatedDisclosure("ext-create-skill-fold", func() bool {
+		_ = rx.extRev.Get()
+		return s.ext.createSkillOpen
+	}, s.reduceMotion, func() {
+		s.settingsCreateSkillCard()
 	})
 
 	// Optional SKILL.md inline viewer/editor (smooth disclosure)
-	s.animatedDisclosureOn(c, host, "ext-edit-skill-fold", s.ext.editSkillKey != "", reduceMotion, func() {
-		s.settingsSkillEditorCard(c, p)
+	s.animatedDisclosure("ext-edit-skill-fold", func() bool {
+		_ = rx.extRev.Get()
+		return s.ext.editSkillKey != ""
+	}, s.reduceMotion, func() {
+		s.settingsSkillEditorCard()
 	})
 
-	// Search + Origin Filter Bar
-	ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
-		box := ui.Row(c).Grow(1).MinWidth(200).Height(32).Padding(0, 10).Gap(7).AlignItems(ui.Center)
-		styleGlassField(box, p, false).Children(func() {
-			ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-			glassTextInput(c.Key("ext-skill-search"), p, &s.ext.skillQuery).
-				Placeholder(s.tr("Filter skills…")).PlaceholderColor(p.TextSubtle).
-				Label(s.tr("Filter skills…")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
-			if s.ext.skillQuery != "" {
-				clr := ui.ButtonBase(c.Key("ext-skill-search-clr")).Label(s.tr("Clear search")).
-					Size(18, 18).Radius(9).Center().Cursor(ui.CursorPointer)
-				clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted) }).
-					OnClick(func() { s.ext.skillQuery = "" })
-			}
+	// Search + Origin Filter Bar (kept mounted outside filtered list so typing never loses focus!)
+	ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Center), style.Wrap(true)).Children(func() {
+		box := ui.Row().Style(style.Grow(1), style.MinWidth(200), style.Height(32), style.Padding(0, 10), style.Gap(7), style.Align(style.Center))
+		styleGlassField(box, s.pal, nil).Children(func() {
+			ui.Icon(kubai.Search()).Style(
+				style.FontSize(13),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+				style.NoShrink(true),
+			)
+			glassTextInput(s.pal, ex.skillQuery).
+				Placeholder(s.trSig("Filter skills…")).
+				OnChange(func() {
+					s.ext.skillQuery = ex.skillQuery.Peek()
+				}).
+				Key("ext-skill-search").
+				Label(s.trSig("Filter skills…")).
+				FocusRing(false).
+				Style(
+					style.PlaceholderColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+					style.Grow(1), style.MinWidth(0), style.FontSize(12.5),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+				)
+			ui.Show(func() bool { return ex.skillQuery.Get() != "" }, func() {
+				clr := ui.ButtonBase().Key("ext-skill-search-clr").Label(s.trSig("Clear search")).Style(
+					style.Width(18), style.Height(18), style.Radius(9),
+					style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+				)
+				clr.Children(func() {
+					ui.Icon(kubai.X()).Style(
+						style.FontSize(11),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+					)
+				}).OnClick(func() {
+					s.ext.skillQuery = ""
+					ex.skillQuery.Set("")
+				})
+			})
 		})
-		settingsGlassSegmented(c, p, "ext-skill-filter", []string{
-			s.tr("All"), s.tr("Enabled"), s.tr("Shared folder"), s.tr("Managed"),
-		}, s.ext.skillFilter, func(idx int) {
-			s.ext.skillFilter = idx
+		ui.Dynamic(func() {
+			_ = rx.language.Get()
+			settingsGlassSegmented(s.pal, "ext-skill-filter", []string{
+				s.tr("All"), s.tr("Enabled"), s.tr("Shared folder"), s.tr("Managed"),
+			}, func() int {
+				_ = rx.extRev.Get()
+				return s.ext.skillFilter
+			}, func(idx int) {
+				s.ext.skillFilter = idx
+				s.bumpExt()
+			})
 		})
 	})
 
 	// Filtered Skills List
-	q := strings.ToLower(strings.TrimSpace(s.ext.skillQuery))
-	var filtered []domain.SkillItem
-	for _, sk := range s.ext.state.Skills {
-		if !s.skillMatchesAgentFilter(sk) {
-			continue
-		}
-		switch s.ext.skillFilter {
-		case 1:
-			if !sk.Enabled {
-				continue
-			}
-		case 2:
-			if sk.Origin != domain.OriginSharedAgents && sk.Origin != domain.OriginProjectAgents {
-				continue
-			}
-		case 3:
-			if sk.Origin == domain.OriginSharedAgents || sk.Origin == domain.OriginProjectAgents {
-				continue
-			}
-		}
-		if q != "" && !strings.Contains(strings.ToLower(sk.Name), q) &&
-			!strings.Contains(strings.ToLower(sk.Description), q) {
-			continue
-		}
-		filtered = append(filtered, sk)
-	}
+	ui.Dynamic(func() {
+		p := s.pal()
+		_ = rx.extRev.Get()
+		_ = rx.language.Get()
+		isN := narrow != nil && narrow()
+		q := strings.ToLower(strings.TrimSpace(ex.skillQuery.Get()))
 
-	s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Skills (%d)"), len(filtered)), func() {
-		if len(filtered) == 0 {
-			ui.Column(c).FillWidth().Padding(24, 18).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Icon(c, kubai.Sparkles()).FontSize(20).TextColor(p.TextSubtle)
-				if s.ext.agentFilterRT != "" && q == "" {
-					ui.Text(c, fmt.Sprintf(s.tr("No items active for %s"), s.agentFilterDisplayName())).FontSize(13).FontWeight(560).TextColor(p.TextMuted)
-					settingsGlassButton(c, p, "ext-skill-lens-reset", s.tr("Show all agents"), nil, false, false, false, func() {
-						s.ext.agentFilterRT = ""
-					})
-				} else {
-					ui.Text(c, s.tr("No matching skills")).FontSize(13).FontWeight(560).TextColor(p.TextMuted)
-					ui.Text(c, s.tr("Create a new skill or import existing skills from your host CLIs.")).FontSize(12).TextColor(p.TextSubtle)
+		var filtered []domain.SkillItem
+		for _, sk := range s.ext.state.Skills {
+			if !s.skillMatchesAgentFilter(sk) {
+				continue
+			}
+			switch s.ext.skillFilter {
+			case 1:
+				if !sk.Enabled {
+					continue
 				}
-			})
-			return
+			case 2:
+				if sk.Origin != domain.OriginSharedAgents && sk.Origin != domain.OriginProjectAgents {
+					continue
+				}
+			case 3:
+				if sk.Origin == domain.OriginSharedAgents || sk.Origin == domain.OriginProjectAgents {
+					continue
+				}
+			}
+			if q != "" && !strings.Contains(strings.ToLower(sk.Name), q) &&
+				!strings.Contains(strings.ToLower(sk.Description), q) {
+				continue
+			}
+			filtered = append(filtered, sk)
 		}
-		limit := min(len(filtered), 80)
-		for idx := 0; idx < limit; idx++ {
-			sk := filtered[idx]
-			s.settingsSkillRow(c, p, sk, idx < limit-1 || len(filtered) > limit, narrow)
-		}
-		if len(filtered) > limit {
-			ui.Row(c).FillWidth().Padding(10, 16).Justify(ui.Center).Children(func() {
-				ui.Text(c, fmt.Sprintf(s.tr("%d more items — type to filter"), len(filtered)-limit)).
-					FontSize(11.5).TextColor(p.TextSubtle)
-			})
-		}
+
+		s.settingsFlatGroup(p, fmt.Sprintf(s.tr("Skills (%d)"), len(filtered)), func() {
+			if len(filtered) == 0 {
+				ui.Column().Style(style.Width(style.Fill), style.Padding(24, 18), style.Align(style.Center), style.Gap(6)).Children(func() {
+					ui.Icon(kubai.Sparkles()).Style(
+						style.FontSize(20),
+						style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+					)
+					if s.ext.agentFilterRT != "" && q == "" {
+						ui.Text(fmt.Sprintf(s.tr("No items active for %s"), s.agentFilterDisplayName())).Style(
+							style.FontSize(13), style.FontWeight(560),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+						)
+						settingsGlassButton(p, "ext-skill-lens-reset", s.tr("Show all agents"), nil, false, false, false, func() {
+							s.ext.agentFilterRT = ""
+							s.bumpExt()
+						})
+					} else {
+						ui.Text(s.tr("No matching skills")).Style(
+							style.FontSize(13), style.FontWeight(560),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+						)
+						ui.Text(s.tr("Create a new skill or import existing skills from your host CLIs.")).Style(
+							style.FontSize(12),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+						)
+					}
+				})
+				return
+			}
+			limit := min(len(filtered), 80)
+			for idx := 0; idx < limit; idx++ {
+				sk := filtered[idx]
+				s.settingsSkillRow(p, sk, idx < limit-1 || len(filtered) > limit, isN)
+			}
+			if len(filtered) > limit {
+				ui.Row().Style(style.Width(style.Fill), style.Padding(10, 16), style.Justify(style.Center)).Children(func() {
+					ui.Text(fmt.Sprintf(s.tr("%d more items — type to filter"), len(filtered)-limit)).Style(
+						style.FontSize(11.5),
+						style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+					)
+				})
+			}
+		})
 	})
 }
 
-func (s *desktop) settingsSkillRow(c *ui.Context, p palette, sk domain.SkillItem, dividerBelow, narrow bool) {
-	ui.Column(c.Key("ext-skill-row-" + sk.Key)).FillWidth().Children(func() {
-		row := ui.Row(c).FillWidth().Padding(11, 16).Gap(12).AlignItems(ui.Center)
+func (s *desktop) settingsSkillRow(p palette, sk domain.SkillItem, dividerBelow, narrow bool) {
+	rx := s.rxInit()
+	isEditing := s.ext.editSkillKey == sk.Key
+	ui.Column().Key("ext-skill-row-" + sk.Key).Style(style.Width(style.Fill)).Children(func() {
+		rowAttrs := []style.Attr{style.Width(style.Fill), style.Padding(11, 16), style.Gap(12), style.Align(style.Center)}
 		if narrow {
-			row.Wrap()
+			rowAttrs = append(rowAttrs, style.Wrap(true))
 		}
-		row.Children(func() {
-			ui.Column(c).Grow(1).MinWidth(180).Gap(3).Children(func() {
-				ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
-					nameCol := p.Text
-					if !sk.Enabled {
-						nameCol = p.TextMuted
-					}
-					ui.Text(c, sk.Name).FontSize(13).FontWeight(580).TextColor(nameCol).SingleLine()
-					s.extensionOriginBadge(c, p, sk.Origin)
+		ui.Row().Style(rowAttrs...).Children(func() {
+			ui.Column().Style(style.Grow(1), style.MinWidth(180), style.Gap(3)).Children(func() {
+				ui.Row().Style(style.Gap(7), style.Align(style.Center), style.Wrap(true)).Children(func() {
+					ui.Text(sk.Name).Style(
+						style.FontSize(13), style.FontWeight(580),
+						style.TextColor(func() style.Color {
+							pal := s.pal()
+							if !sk.Enabled {
+								return pal.TextMuted
+							}
+							return pal.Text
+						}),
+						style.SingleLine(true),
+					)
+					s.extensionOriginBadge(p, sk.Origin)
 				})
 				if sk.Description != "" {
-					ui.Text(c, sk.Description).FontSize(11.5).LineHeight(1.4).TextColor(p.TextMuted).MaxLines(2)
+					ui.Text(sk.Description).Style(
+						style.FontSize(11.5), style.LineHeight(1.4),
+						style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+						style.MaxLines(2),
+					)
 				}
 			})
 
 			// Compact Agent Scope selector + actions + main switch
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+			ui.Row().Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true)).Children(func() {
 				if sk.Enabled {
-					s.agentScopeSelector(c, p, "sk-"+sk.Key, sk.Runtimes, nil, func(rt string) {
+					s.agentScopeSelector(p, "sk-"+sk.Key, sk.Runtimes, nil, func(rt string) {
 						s.toggleSkillRuntime(sk, rt)
 					}, func() {
 						s.resetSkillRuntimes(sk)
 					})
 				}
 
-				editBtn := ui.ButtonBase(c.Key("ext-skill-edit-"+sk.Key)).Label(s.tr("Inspect SKILL.md")).
-					Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-				if s.ext.editSkillKey == sk.Key {
-					editBtn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.35))
-				} else if editBtn.Hovered() {
-					editBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-				} else {
-					editBtn.Border(1, ui.Transparent)
-				}
+				editBtn := ui.ButtonBase().Key("ext-skill-edit-"+sk.Key).Label(s.trSig("Inspect SKILL.md")).Style(
+					style.Width(26), style.Height(26), style.Radius(7),
+					style.Align(style.Center), style.Justify(style.Center),
+					style.Cursor(style.CursorPointer), style.BorderWidth(1),
+					style.Dynamic(func() style.Attr {
+						pal := s.pal()
+						if isEditing {
+							return style.Of(
+								style.Background(pal.AccentSurface),
+								style.BorderColor(pal.Accent.Alpha(0.35)),
+								pal.TransitionAttr,
+							)
+						}
+						return style.Of(
+							style.Background(style.Transparent),
+							style.BorderColor(style.Transparent),
+							style.Hover(
+								style.Background(settingsGlassHoverBg(pal)),
+								style.BorderColor(settingsGlassHoverBorder(pal)),
+							),
+							pal.TransitionAttr,
+						)
+					}),
+				)
 				editBtn.Children(func() {
-					icCol := p.IconMuted
-					if s.ext.editSkillKey == sk.Key {
-						icCol = p.Accent
-					}
-					ui.Icon(c, kubai.FileText()).FontSize(13).TextColor(icCol)
+					ui.Icon(kubai.FileText()).Style(
+						style.FontSize(13),
+						style.TextColor(func() style.Color {
+							pal := s.pal()
+							if isEditing {
+								return pal.Accent
+							}
+							return pal.IconMuted
+						}),
+					)
 				}).OnClick(func() {
 					s.openSkillEditor(sk)
 				})
 
 				if sk.Origin != domain.OriginSharedAgents && sk.Origin != domain.OriginProjectAgents {
-					delBtn := ui.ButtonBase(c.Key("ext-skill-del-"+sk.Key)).Label(s.tr("Remove")).
-						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-					if delBtn.Hovered() {
-						delBtn.Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.3))
-					} else {
-						delBtn.Border(1, ui.Transparent)
-					}
+					delBtn := ui.ButtonBase().Key("ext-skill-del-"+sk.Key).Label(s.trSig("Remove")).Style(
+						style.Width(26), style.Height(26), style.Radius(7),
+						style.Align(style.Center), style.Justify(style.Center),
+						style.Cursor(style.CursorPointer), style.BorderWidth(1),
+						style.Dynamic(func() style.Attr {
+							pal := s.pal()
+							return style.Of(
+								style.Background(style.Transparent),
+								style.BorderColor(style.Transparent),
+								style.TextColor(pal.IconMuted),
+								style.Hover(
+									style.Background(pal.DangerSurface),
+									style.BorderColor(pal.Danger.Alpha(0.3)),
+									style.TextColor(pal.Danger),
+								),
+								pal.TransitionAttr,
+							)
+						}),
+					)
 					delBtn.Children(func() {
-						col := p.IconMuted
-						if delBtn.Hovered() {
-							col = p.Danger
-						}
-						ui.Icon(c, kubai.Trash2()).FontSize(13).TextColor(col)
+						ui.Icon(kubai.Trash2()).Style(style.FontSize(13))
 					}).OnClick(func() {
 						s.deleteManagedSkill(sk)
 					})
 				}
 
-				nebulaToggleSwitch(c, p, "ext-skill-sw-"+sk.Key, sk.Name, sk.Enabled, s.ext.saving, func(next bool) {
+				nebulaToggleSwitch(s.pal, "ext-skill-sw-"+sk.Key, sk.Name, sk.Enabled, func() bool {
+					_ = rx.extRev.Get()
+					return s.ext.saving
+				}, func(next bool) {
 					s.toggleSkillEnabled(sk, next)
 				})
 			})
 		})
 		if dividerBelow {
-			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+			ui.Box().Style(
+				style.Width(style.Fill), style.Height(1),
+				style.Background(s.palColor(func(pal palette) style.Color { return pal.BorderSubtle })),
+			)
 		}
 	})
 }
 
-func (s *desktop) settingsCreateSkillCard(c *ui.Context, p palette) {
-	s.settingsFlatGroup(c, p, s.tr("Create new skill"), func() {
-		ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Children(func() {
-			ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
-				ui.Column(c).Grow(1).MinWidth(180).Gap(4).Children(func() {
-					ui.Text(c, s.tr("Skill name")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-					glassFieldInput(c.Key("ext-new-skill-name"), p, &s.ext.newSkillName, field.InputProps{
-						Placeholder: "e.g. go-release-checklist",
+func (s *desktop) settingsCreateSkillCard() {
+	rx := s.rxInit()
+	ex := s.extRx()
+	ui.Dynamic(func() {
+		p := s.pal()
+		_ = rx.language.Get()
+		s.settingsFlatGroup(p, s.tr("Create new skill"), func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(14, 16), style.Gap(10)).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Wrap(true)).Children(func() {
+					ui.Column().Style(style.Grow(1), style.MinWidth(180), style.Gap(4)).Children(func() {
+						ui.Text(s.trSig("Skill name")).Style(
+							style.FontSize(11.5), style.FontWeight(580),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+						)
+						glassFieldInput(s.pal, ex.newSkillName, field.InputProps{
+							Placeholder: "e.g. go-release-checklist",
+							Variant:     field.InputOutlined,
+							Size:        ltheme.Small,
+						}).OnChange(func() {
+							s.ext.newSkillName = ex.newSkillName.Peek()
+						}).Key("ext-new-skill-name").Style(style.FontSize(12.5))
+					})
+					ui.Column().Style(style.Grow(2), style.MinWidth(240), style.Gap(4)).Children(func() {
+						ui.Text(s.trSig("Description")).Style(
+							style.FontSize(11.5), style.FontWeight(580),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+						)
+						glassFieldInput(s.pal, ex.newSkillDesc, field.InputProps{
+							Placeholder: s.tr("Describe when the agent should activate this skill"),
+							Variant:     field.InputOutlined,
+							Size:        ltheme.Small,
+						}).OnChange(func() {
+							s.ext.newSkillDesc = ex.newSkillDesc.Peek()
+						}).Key("ext-new-skill-desc").Style(style.FontSize(12.5))
+					})
+				})
+				ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+					ui.Text(s.trSig("Instructions (SKILL.md body)")).Style(
+						style.FontSize(11.5), style.FontWeight(580),
+						style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+					)
+					glassFieldTextArea(s.pal, ex.newSkillBody, field.TextAreaProps{
+						Placeholder: s.tr("Step-by-step workflow instructions for the agent…"),
 						Variant:     field.InputOutlined,
-						Size:        ltheme.Small,
-					}).FontSize(12.5)
+						MinRows:     4,
+						MaxRows:     8,
+					}).OnChange(func() {
+						s.ext.newSkillBody = ex.newSkillBody.Peek()
+					}).Key("ext-new-skill-body").Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(12),
+					)
 				})
-				ui.Column(c).Grow(2).MinWidth(240).Gap(4).Children(func() {
-					ui.Text(c, s.tr("Description")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-					glassFieldInput(c.Key("ext-new-skill-desc"), p, &s.ext.newSkillDesc, field.InputProps{
-						Placeholder: s.tr("Describe when the agent should activate this skill"),
-						Variant:     field.InputOutlined,
-						Size:        ltheme.Small,
-					}).FontSize(12.5)
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
+					ui.Text(s.trPairSig(
+						"Saved strictly inside Kephal's isolated directory (0-intrusion on local standalone CLIs).",
+						"仅保存在 Kephal 独立目录内，0 侵入不影响本地独立 CLI。",
+					)).Style(
+						style.FontSize(11.5),
+						style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+					)
+					ui.Spacer()
+					settingsGlassButton(p, "ext-new-skill-cancel", s.tr("Cancel"), nil, false, false, false, func() {
+						s.ext.createSkillOpen = false
+						s.bumpExt()
+					})
+					lobeBtn(s.pal, "ext-new-skill-save", s.trSig("Create"), btnOpts{
+						Variant:   action.Primary,
+						Size:      ltheme.Small,
+						Icon:      kubai.Check(),
+						LoadingFn: func() bool { _ = rx.extRev.Get(); return s.ext.saving },
+					}).OnClick(s.createNewSkill)
 				})
-			})
-			ui.Column(c).FillWidth().Gap(4).Children(func() {
-				ui.Text(c, s.tr("Instructions (SKILL.md body)")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-				glassFieldTextArea(c.Key("ext-new-skill-body"), p, &s.ext.newSkillBody, field.TextAreaProps{
-					Placeholder: s.tr("Step-by-step workflow instructions for the agent…"),
-					Variant:     field.InputOutlined,
-					MinRows:     4,
-					MaxRows:     8,
-				}).Font(p.CodeFont).FontSize(12)
-			})
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
-				isolatedHint := "Saved strictly inside Kephal's isolated directory (0-intrusion on local standalone CLIs)."
-				if s.isZH() {
-					isolatedHint = "仅保存在 Kephal 独立目录内，0 侵入不影响本地独立 CLI。"
-				}
-				ui.Text(c, isolatedHint).FontSize(11.5).TextColor(p.TextSubtle)
-				ui.Spacer(c)
-				settingsGlassButton(c, p, "ext-new-skill-cancel", s.tr("Cancel"), nil, false, false, false, func() {
-					s.ext.createSkillOpen = false
-				})
-				lobeBtn(c, p, "ext-new-skill-save", s.tr("Create"), btnOpts{
-					Variant: action.Primary,
-					Size:    ltheme.Small,
-					Icon:    kubai.Check(),
-					Loading: s.ext.saving,
-				}).OnClick(s.createNewSkill)
 			})
 		})
 	})
@@ -1434,451 +1871,751 @@ func (s *desktop) isManagedSkillEditable(path string) bool {
 	return strings.HasPrefix(strings.ToLower(normPath), strings.ToLower(normData))
 }
 
-func (s *desktop) settingsSkillEditorCard(c *ui.Context, p palette) {
-	editable := s.isManagedSkillEditable(s.ext.editSkillPath)
-	s.settingsFlatGroup(c, p, fmt.Sprintf("%s · %s", s.tr("SKILL.md"), s.ext.editSkillName), func() {
-		ui.Column(c).FillWidth().Padding(12, 16).Gap(8).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, s.ext.editSkillPath).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine().Grow(1).MinWidth(0)
-				if !editable {
-					roLbl := "Read-only (external)"
-					if s.isZH() {
-						roLbl = "只读（外部目录）"
+func (s *desktop) settingsSkillEditorCard() {
+	rx := s.rxInit()
+	ex := s.extRx()
+
+	// Rebuild wrapper only when selected skill key / loading / theme / language changes (NOT on keystrokes).
+	type editorKey struct {
+		key     string
+		loading bool
+		lang    string
+	}
+	edKeyMemo := ui.NewMemo(func() editorKey {
+		_ = rx.extRev.Get()
+		return editorKey{key: s.ext.editSkillKey, loading: s.ext.editSkillLoading, lang: rx.language.Get()}
+	})
+
+	ui.Dynamic(func() {
+		p := s.pal()
+		ek := edKeyMemo.Get()
+		editable := s.isManagedSkillEditable(s.ext.editSkillPath)
+		s.settingsFlatGroup(p, fmt.Sprintf("%s · %s", s.tr("SKILL.md"), s.ext.editSkillName), func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(12, 16), style.Gap(8)).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+					ui.Text(s.ext.editSkillPath).Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(11),
+						style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+						style.SingleLine(true), style.Grow(1), style.MinWidth(0),
+					)
+					if !editable {
+						ui.Text(s.trPairSig("Read-only (external)", "只读（外部目录）")).Style(
+							style.FontSize(11), style.FontWeight(550),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+							style.Padding(2, 7), style.Radius(999), style.BorderWidth(1),
+							style.Background(s.palColor(func(pal palette) style.Color { return settingsGlassTint(pal, 0.44, 0.34) })),
+							style.BorderColor(s.palColor(func(pal palette) style.Color { return pal.BorderSubtle })),
+							style.SingleLine(true),
+						)
 					}
-					ui.Text(c, roLbl).FontSize(11).FontWeight(550).TextColor(p.TextMuted).
-						Padding(2, 7).Radius(999).Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle).SingleLine()
-				}
-				settingsGlassButton(c, p, "ext-edit-skill-close", s.tr("Close"), kubai.X(), false, false, false, func() {
-					s.ext.editSkillKey = ""
+					settingsGlassButton(p, "ext-edit-skill-close", s.tr("Close"), kubai.X(), false, false, false, func() {
+						s.ext.editSkillKey = ""
+						s.bumpExt()
+					})
+					if editable {
+						lobeBtn(s.pal, "ext-edit-skill-save", s.trSig("Save"), btnOpts{
+							Variant:   action.Primary,
+							Size:      ltheme.Small,
+							Icon:      kubai.Check(),
+							LoadingFn: func() bool { _ = rx.extRev.Get(); return s.ext.editSkillSaving },
+						}).OnClick(s.saveSkillEditor)
+					}
 				})
-				if editable {
-					lobeBtn(c, p, "ext-edit-skill-save", s.tr("Save"), btnOpts{
-						Variant: action.Primary,
-						Size:    ltheme.Small,
-						Icon:    kubai.Check(),
-						Loading: s.ext.editSkillSaving,
-					}).OnClick(s.saveSkillEditor)
+				if ek.loading {
+					ui.Text(s.trSig("Loading…")).Style(
+						style.FontSize(12),
+						style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+						style.Padding(8, 0),
+					)
+				} else {
+					glassFieldTextArea(s.pal, ex.editSkillBody, field.TextAreaProps{
+						Variant: field.InputOutlined,
+						MinRows: 8,
+						MaxRows: 16,
+					}).OnChange(func() {
+						s.ext.editSkillBody = ex.editSkillBody.Peek()
+					}).Key("ext-edit-skill-body").Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(12),
+					)
 				}
 			})
-			if s.ext.editSkillLoading {
-				ui.Text(c, s.tr("Loading…")).FontSize(12).TextColor(p.TextMuted).Padding(8, 0)
-			} else {
-				glassFieldTextArea(c.Key("ext-edit-skill-ta-"+s.ext.editSkillKey), p, &s.ext.editSkillBody, field.TextAreaProps{
-					Variant: field.InputOutlined,
-					MinRows: 8,
-					MaxRows: 16,
-				}).Font(p.CodeFont).FontSize(12)
+		})
+	})
+}
+
+func (s *desktop) settingsMCPSection(narrow func() bool) {
+	rx := s.rxInit()
+
+	s.animatedDisclosure("ext-mcp-form-fold", func() bool {
+		_ = rx.extRev.Get()
+		return s.ext.mcpFormOpen
+	}, s.reduceMotion, func() {
+		s.settingsMCPFormCard()
+	})
+
+	ui.Dynamic(func() {
+		p := s.pal()
+		_ = rx.extRev.Get()
+		_ = rx.language.Get()
+		isN := narrow != nil && narrow()
+
+		var filtered []domain.MCPItem
+		for _, item := range s.ext.state.MCPs {
+			if !s.mcpMatchesAgentFilter(item) {
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+
+		s.settingsFlatGroup(p, fmt.Sprintf(s.tr("Configured MCP servers (%d)"), len(filtered)), func() {
+			if len(filtered) == 0 {
+				ui.Column().Style(style.Width(style.Fill), style.Padding(26, 18), style.Align(style.Center), style.Gap(6)).Children(func() {
+					ui.Icon(kubai.Plug()).Style(
+						style.FontSize(20),
+						style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+					)
+					if s.ext.agentFilterRT != "" && len(s.ext.state.MCPs) > 0 {
+						ui.Text(fmt.Sprintf(s.tr("No items active for %s"), s.agentFilterDisplayName())).Style(
+							style.FontSize(13), style.FontWeight(560),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+						)
+						settingsGlassButton(p, "ext-mcp-lens-reset", s.tr("Show all agents"), nil, false, false, false, func() {
+							s.ext.agentFilterRT = ""
+							s.bumpExt()
+						})
+					} else {
+						ui.Text(s.tr("No MCP servers configured")).Style(
+							style.FontSize(13), style.FontWeight(560),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+						)
+						ui.Text(s.tr("Add a Stdio or HTTP MCP server, paste JSON, or import existing ones from Host Import.")).Style(
+							style.FontSize(12),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+						)
+					}
+				})
+				return
+			}
+			for idx, item := range filtered {
+				s.settingsMCPRow(p, item, idx < len(filtered)-1, isN)
 			}
 		})
 	})
 }
 
-func (s *desktop) settingsMCPSection(c *ui.Context, p palette, host ui.Element, narrow bool) {
-	reduceMotion := s.reduceMotion(c)
-	s.animatedDisclosureOn(c, host, "ext-mcp-form-fold", s.ext.mcpFormOpen, reduceMotion, func() {
-		s.settingsMCPFormCard(c, p)
-	})
-
-	var filtered []domain.MCPItem
-	for _, item := range s.ext.state.MCPs {
-		if !s.mcpMatchesAgentFilter(item) {
-			continue
-		}
-		filtered = append(filtered, item)
-	}
-
-	s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Configured MCP servers (%d)"), len(filtered)), func() {
-		if len(filtered) == 0 {
-			ui.Column(c).FillWidth().Padding(26, 18).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Icon(c, kubai.Plug()).FontSize(20).TextColor(p.TextSubtle)
-				if s.ext.agentFilterRT != "" && len(s.ext.state.MCPs) > 0 {
-					ui.Text(c, fmt.Sprintf(s.tr("No items active for %s"), s.agentFilterDisplayName())).FontSize(13).FontWeight(560).TextColor(p.TextMuted)
-					settingsGlassButton(c, p, "ext-mcp-lens-reset", s.tr("Show all agents"), nil, false, false, false, func() {
-						s.ext.agentFilterRT = ""
-					})
-				} else {
-					ui.Text(c, s.tr("No MCP servers configured")).FontSize(13).FontWeight(560).TextColor(p.TextMuted)
-					ui.Text(c, s.tr("Add a Stdio or HTTP MCP server, paste JSON, or import existing ones from Host Import.")).FontSize(12).TextColor(p.TextSubtle)
-				}
-			})
-			return
-		}
-		for idx, item := range filtered {
-			s.settingsMCPRow(c, p, item, idx < len(filtered)-1, narrow)
-		}
-	})
-}
-
-func (s *desktop) settingsMCPRow(c *ui.Context, p palette, item domain.MCPItem, dividerBelow, narrow bool) {
+func (s *desktop) settingsMCPRow(p palette, item domain.MCPItem, dividerBelow, narrow bool) {
+	rx := s.rxInit()
 	srv := item.Config
 	probeKey := strings.ToLower(srv.ID)
 	probing := s.ext.mcpProbing[probeKey]
 	probeRes, hasProbe := s.ext.mcpProbes[probeKey]
 
-	ui.Column(c.Key("ext-mcp-row-" + item.Key)).FillWidth().Children(func() {
-		row := ui.Row(c).FillWidth().Padding(12, 16).Gap(12).AlignItems(ui.Center)
+	ui.Column().Key("ext-mcp-row-" + item.Key).Style(style.Width(style.Fill)).Children(func() {
+		rowAttrs := []style.Attr{style.Width(style.Fill), style.Padding(12, 16), style.Gap(12), style.Align(style.Center)}
 		if narrow {
-			row.Wrap()
+			rowAttrs = append(rowAttrs, style.Wrap(true))
 		}
-		row.Children(func() {
-			ui.Column(c).Grow(1).MinWidth(180).Gap(4).Children(func() {
-				ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
+		ui.Row().Style(rowAttrs...).Children(func() {
+			ui.Column().Style(style.Grow(1), style.MinWidth(180), style.Gap(4)).Children(func() {
+				ui.Row().Style(style.Gap(7), style.Align(style.Center), style.Wrap(true)).Children(func() {
 					ic := kubai.Terminal()
 					trLabel := "Stdio"
 					if srv.Transport == domain.MCPTransportHTTP {
 						ic = kubai.Globe()
 						trLabel = "HTTP"
 					}
-					ui.Icon(c, ic).FontSize(13.5).TextColor(p.Accent).Shrink(0)
-					nameCol := p.Text
-					if !srv.Enabled {
-						nameCol = p.TextMuted
-					}
-					ui.Text(c, srv.ID).FontSize(13).FontWeight(600).TextColor(nameCol).SingleLine()
-					ui.Row(c).Padding(1.5, 6).Radius(5).Background(settingsGlassTint(p, 0.45, 0.36)).Border(1, p.BorderSubtle).Children(func() {
-						ui.Text(c, trLabel).FontSize(10.5).FontWeight(560).TextColor(p.TextMuted).SingleLine()
+					ui.Icon(ic).Style(
+						style.FontSize(13.5),
+						style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Accent })),
+						style.NoShrink(true),
+					)
+					ui.Text(srv.ID).Style(
+						style.FontSize(13), style.FontWeight(600),
+						style.TextColor(func() style.Color {
+							pal := s.pal()
+							if !srv.Enabled {
+								return pal.TextMuted
+							}
+							return pal.Text
+						}),
+						style.SingleLine(true),
+					)
+					ui.Row().Style(
+						style.Padding(1.5, 6), style.Radius(5), style.BorderWidth(1),
+						style.Background(s.palColor(func(pal palette) style.Color { return settingsGlassTint(pal, 0.45, 0.36) })),
+						style.BorderColor(s.palColor(func(pal palette) style.Color { return pal.BorderSubtle })),
+					).Children(func() {
+						ui.Text(trLabel).Style(
+							style.FontSize(10.5), style.FontWeight(560),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+							style.SingleLine(true),
+						)
 					})
-					s.extensionOriginBadge(c, p, srv.Origin)
+					s.extensionOriginBadge(p, srv.Origin)
 				})
 				endpoint := srv.URL
 				if srv.Transport == domain.MCPTransportStdio {
 					endpoint = strings.TrimSpace(srv.Command + " " + strings.Join(srv.Args, " "))
 				}
 				if endpoint != "" {
-					ui.Text(c, endpoint).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+					ui.Text(endpoint).Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(11),
+						style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+						style.SingleLine(true),
+					)
 				}
 				if hasProbe {
 					if probeRes.OK {
-						ui.Text(c, fmt.Sprintf(s.tr("Connected · %d tools · %dms"), probeRes.ToolCount, probeRes.LatencyMs)).
-							FontSize(11).FontWeight(540).TextColor(p.Success)
+						ui.Text(fmt.Sprintf(s.tr("Connected · %d tools · %dms"), probeRes.ToolCount, probeRes.LatencyMs)).Style(
+							style.FontSize(11), style.FontWeight(540),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Success })),
+						)
 					} else {
-						ui.Text(c, probeRes.Error).FontSize(11).TextColor(p.Danger).MaxLines(2)
+						ui.Text(probeRes.Error).Style(
+							style.FontSize(11),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Danger })),
+							style.MaxLines(2),
+						)
 					}
 				}
 			})
 
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+			ui.Row().Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true)).Children(func() {
 				if srv.Enabled {
-					s.agentScopeSelector(c, p, "mcp-"+item.Key, srv.Runtimes, nil, func(rt string) {
+					s.agentScopeSelector(p, "mcp-"+item.Key, srv.Runtimes, nil, func(rt string) {
 						s.toggleMCPRuntime(item, rt)
 					}, func() {
 						s.resetMCPRuntimes(item)
 					})
 				}
 
-				settingsGlassButton(c, p, "ext-mcp-test-"+item.Key, s.tr("Test"), kubai.Zap(), false, probing, false, func() {
+				settingsGlassButton(p, "ext-mcp-test-"+item.Key, s.tr("Test"), kubai.Zap(), false, probing, false, func() {
 					s.probeMCPItem(srv)
 				})
 
 				if !domain.IsAutoDiscoveredOrigin(srv.Origin) {
-					editBtn := ui.ButtonBase(c.Key("ext-mcp-edit-"+item.Key)).Label(s.tr("Edit")).
-						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-					if editBtn.Hovered() {
-						editBtn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-					} else {
-						editBtn.Border(1, ui.Transparent)
-					}
+					editBtn := ui.ButtonBase().Key("ext-mcp-edit-"+item.Key).Label(s.trSig("Edit")).Style(
+						style.Width(26), style.Height(26), style.Radius(7),
+						style.Align(style.Center), style.Justify(style.Center),
+						style.Cursor(style.CursorPointer), style.BorderWidth(1),
+						style.Dynamic(func() style.Attr {
+							pal := s.pal()
+							return style.Of(
+								style.Background(style.Transparent),
+								style.BorderColor(style.Transparent),
+								style.Hover(
+									style.Background(settingsGlassHoverBg(pal)),
+									style.BorderColor(settingsGlassHoverBorder(pal)),
+								),
+								pal.TransitionAttr,
+							)
+						}),
+					)
 					editBtn.Children(func() {
-						ui.Icon(c, kubai.Sliders()).FontSize(13).TextColor(p.IconMuted)
+						ui.Icon(kubai.Sliders()).Style(
+							style.FontSize(13),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.IconMuted })),
+						)
 					}).OnClick(func() {
 						s.openMCPFormForEdit(srv)
 					})
 
-					delBtn := ui.ButtonBase(c.Key("ext-mcp-del-"+item.Key)).Label(s.tr("Remove")).
-						Size(26, 26).Radius(7).Center().Cursor(ui.CursorPointer).Transition(p.Transition)
-					if delBtn.Hovered() {
-						delBtn.Background(p.DangerSurface).Border(1, p.Danger.Alpha(0.3))
-					} else {
-						delBtn.Border(1, ui.Transparent)
-					}
+					delBtn := ui.ButtonBase().Key("ext-mcp-del-"+item.Key).Label(s.trSig("Remove")).Style(
+						style.Width(26), style.Height(26), style.Radius(7),
+						style.Align(style.Center), style.Justify(style.Center),
+						style.Cursor(style.CursorPointer), style.BorderWidth(1),
+						style.Dynamic(func() style.Attr {
+							pal := s.pal()
+							return style.Of(
+								style.Background(style.Transparent),
+								style.BorderColor(style.Transparent),
+								style.TextColor(pal.IconMuted),
+								style.Hover(
+									style.Background(pal.DangerSurface),
+									style.BorderColor(pal.Danger.Alpha(0.3)),
+									style.TextColor(pal.Danger),
+								),
+								pal.TransitionAttr,
+							)
+						}),
+					)
 					delBtn.Children(func() {
-						col := p.IconMuted
-						if delBtn.Hovered() {
-							col = p.Danger
-						}
-						ui.Icon(c, kubai.Trash2()).FontSize(13).TextColor(col)
+						ui.Icon(kubai.Trash2()).Style(style.FontSize(13))
 					}).OnClick(func() {
 						s.deleteManagedMCP(srv.ID)
 					})
 				}
 
-				nebulaToggleSwitch(c, p, "ext-mcp-sw-"+item.Key, srv.ID, srv.Enabled, s.ext.saving, func(next bool) {
+				nebulaToggleSwitch(s.pal, "ext-mcp-sw-"+item.Key, srv.ID, srv.Enabled, func() bool {
+					_ = rx.extRev.Get()
+					return s.ext.saving
+				}, func(next bool) {
 					s.toggleMCPEnabled(item, next)
 				})
 			})
 		})
 		if dividerBelow {
-			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+			ui.Box().Style(
+				style.Width(style.Fill), style.Height(1),
+				style.Background(s.palColor(func(pal palette) style.Color { return pal.BorderSubtle })),
+			)
 		}
 	})
 }
 
-func (s *desktop) settingsMCPFormCard(c *ui.Context, p palette) {
-	title := s.tr("Add MCP server")
-	if s.ext.mcpEditingID != "" {
-		title = fmt.Sprintf(s.tr("Edit MCP server · %s"), s.ext.mcpEditingID)
+func (s *desktop) settingsMCPFormCard() {
+	rx := s.rxInit()
+	ex := s.extRx()
+
+	type mcpFormKey struct {
+		editingID string
+		mode      int
+		transport int
+		lang      string
 	}
-	s.settingsFlatGroup(c, p, title, func() {
-		ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Children(func() {
-			if s.ext.mcpEditingID == "" {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-					settingsGlassSegmented(c, p, "ext-mcp-form-mode", []string{
-						s.tr("Form"), s.tr("Paste JSON"),
-					}, s.ext.mcpFormMode, func(idx int) {
-						s.ext.mcpFormMode = idx
-					})
-				})
-			}
+	formKeyMemo := ui.NewMemo(func() mcpFormKey {
+		_ = rx.extRev.Get()
+		return mcpFormKey{
+			editingID: s.ext.mcpEditingID,
+			mode:      s.ext.mcpFormMode,
+			transport: s.ext.mcpTransport,
+			lang:      rx.language.Get(),
+		}
+	})
 
-			if s.ext.mcpFormMode == 1 {
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					ui.Text(c, s.tr("MCP JSON snippet (supports standard mcpServers format)")).FontSize(11.5).TextColor(p.TextMuted)
-					glassFieldTextArea(c.Key("ext-mcp-json-ta"), p, &s.ext.mcpJSONText, field.TextAreaProps{
-						Placeholder: "{\n  \"mcpServers\": {\n    \"context7\": { \"url\": \"https://mcp.context7.com/mcp\" }\n  }\n}",
-						Variant:     field.InputOutlined,
-						MinRows:     6,
-						MaxRows:     12,
-					}).Font(p.CodeFont).FontSize(12)
-				})
-			} else {
-				ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
-					ui.Column(c).Grow(1).MinWidth(160).Gap(4).Children(func() {
-						ui.Text(c, s.tr("Server ID")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-						glassFieldInput(c.Key("ext-mcp-id"), p, &s.ext.mcpID, field.InputProps{
-							Placeholder: "e.g. context7",
-							Variant:     field.InputOutlined,
-							Size:        ltheme.Small,
-						}).FontSize(12.5)
-					})
-					ui.Column(c).Shrink(0).Gap(4).Children(func() {
-						ui.Text(c, s.tr("Transport")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-						settingsGlassSegmented(c, p, "ext-mcp-transport", []string{"Stdio", "HTTP"}, s.ext.mcpTransport, func(idx int) {
-							s.ext.mcpTransport = idx
+	ui.Dynamic(func() {
+		p := s.pal()
+		fk := formKeyMemo.Get()
+		title := s.tr("Add MCP server")
+		if fk.editingID != "" {
+			title = fmt.Sprintf(s.tr("Edit MCP server · %s"), fk.editingID)
+		}
+		s.settingsFlatGroup(p, title, func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(14, 16), style.Gap(10)).Children(func() {
+				if fk.editingID == "" {
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
+						settingsGlassSegmented(s.pal, "ext-mcp-form-mode", []string{
+							s.tr("Form"), s.tr("Paste JSON"),
+						}, func() int {
+							_ = rx.extRev.Get()
+							return s.ext.mcpFormMode
+						}, func(idx int) {
+							s.ext.mcpFormMode = idx
+							s.bumpExt()
 						})
 					})
-				})
+				}
 
-				if s.ext.mcpTransport == 1 {
-					ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
-						ui.Column(c).Grow(2).MinWidth(240).Gap(4).Children(func() {
-							ui.Text(c, s.tr("Server URL")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-							glassFieldInput(c.Key("ext-mcp-url"), p, &s.ext.mcpURL, field.InputProps{
-								Placeholder: "https://mcp.example.com/mcp",
-								Variant:     field.InputOutlined,
-								Size:        ltheme.Small,
-							}).FontSize(12.5)
-						})
-						ui.Column(c).Grow(1).MinWidth(160).Gap(4).Children(func() {
-							ui.Text(c, s.tr("Bearer token env var (optional)")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-							glassFieldInput(c.Key("ext-mcp-bearer"), p, &s.ext.mcpBearerEnv, field.InputProps{
-								Placeholder: "EXAMPLE_API_KEY",
-								Variant:     field.InputOutlined,
-								Size:        ltheme.Small,
-							}).FontSize(12.5)
-						})
-					})
-					ui.Column(c).FillWidth().Gap(4).Children(func() {
-						ui.Text(c, s.tr("HTTP Headers (KEY=VALUE per line, optional)")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-						glassFieldTextArea(c.Key("ext-mcp-headers"), p, &s.ext.mcpHeadersText, field.TextAreaProps{
-							Placeholder: "X-API-Key=...",
+				if fk.mode == 1 {
+					ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+						ui.Text(s.trSig("MCP JSON snippet (supports standard mcpServers format)")).Style(
+							style.FontSize(11.5),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+						)
+						glassFieldTextArea(s.pal, ex.mcpJSONText, field.TextAreaProps{
+							Placeholder: "{\n  \"mcpServers\": {\n    \"context7\": { \"url\": \"https://mcp.context7.com/mcp\" }\n  }\n}",
 							Variant:     field.InputOutlined,
-							MinRows:     2,
-							MaxRows:     4,
-						}).Font(p.CodeFont).FontSize(12)
+							MinRows:     6,
+							MaxRows:     12,
+						}).OnChange(func() {
+							s.ext.mcpJSONText = ex.mcpJSONText.Peek()
+						}).Key("ext-mcp-json-input").Style(
+							style.Font(func() string { return s.pal().CodeFont }),
+							style.FontSize(12),
+						)
 					})
 				} else {
-					ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
-						ui.Column(c).Grow(1).MinWidth(160).Gap(4).Children(func() {
-							ui.Text(c, s.tr("Command")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-							glassFieldInput(c.Key("ext-mcp-cmd"), p, &s.ext.mcpCommand, field.InputProps{
-								Placeholder: "npx",
+					ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Wrap(true)).Children(func() {
+						ui.Column().Style(style.Grow(1), style.MinWidth(160), style.Gap(4)).Children(func() {
+							ui.Text(s.trSig("Server ID")).Style(
+								style.FontSize(11.5), style.FontWeight(580),
+								style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+							)
+							glassFieldInput(s.pal, ex.mcpID, field.InputProps{
+								Placeholder: "e.g. context7",
 								Variant:     field.InputOutlined,
 								Size:        ltheme.Small,
-							}).FontSize(12.5)
+							}).OnChange(func() {
+								s.ext.mcpID = ex.mcpID.Peek()
+							}).Key("ext-mcp-id-input").Style(style.FontSize(12.5))
 						})
-						ui.Column(c).Grow(2).MinWidth(220).Gap(4).Children(func() {
-							ui.Text(c, s.tr("Arguments")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-							glassFieldInput(c.Key("ext-mcp-args"), p, &s.ext.mcpArgs, field.InputProps{
-								Placeholder: "-y @modelcontextprotocol/server-filesystem /path",
-								Variant:     field.InputOutlined,
-								Size:        ltheme.Small,
-							}).FontSize(12.5)
+						ui.Column().Style(style.NoShrink(true), style.Gap(4)).Children(func() {
+							ui.Text(s.trSig("Transport")).Style(
+								style.FontSize(11.5), style.FontWeight(580),
+								style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+							)
+							settingsGlassSegmented(s.pal, "ext-mcp-transport", []string{"Stdio", "HTTP"}, func() int {
+								_ = rx.extRev.Get()
+								return s.ext.mcpTransport
+							}, func(idx int) {
+								s.ext.mcpTransport = idx
+								s.bumpExt()
+							})
 						})
 					})
-					ui.Column(c).FillWidth().Gap(4).Children(func() {
-						ui.Text(c, s.tr("Environment variables (KEY=VALUE per line, optional)")).FontSize(11.5).FontWeight(580).TextColor(p.TextMuted)
-						glassFieldTextArea(c.Key("ext-mcp-env"), p, &s.ext.mcpEnvText, field.TextAreaProps{
-							Placeholder: "API_KEY=...",
-							Variant:     field.InputOutlined,
-							MinRows:     2,
-							MaxRows:     4,
-						}).Font(p.CodeFont).FontSize(12)
-					})
-				}
-			}
 
-			ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
-				settingsGlassButton(c, p, "ext-mcp-cancel", s.tr("Cancel"), nil, false, false, false, func() {
-					s.ext.mcpFormOpen = false
+					if fk.transport == 1 {
+						ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Wrap(true)).Children(func() {
+							ui.Column().Style(style.Grow(2), style.MinWidth(240), style.Gap(4)).Children(func() {
+								ui.Text(s.trSig("Server URL")).Style(
+									style.FontSize(11.5), style.FontWeight(580),
+									style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+								)
+								glassFieldInput(s.pal, ex.mcpURL, field.InputProps{
+									Placeholder: "https://mcp.example.com/mcp",
+									Variant:     field.InputOutlined,
+									Size:        ltheme.Small,
+								}).OnChange(func() {
+									s.ext.mcpURL = ex.mcpURL.Peek()
+								}).Key("ext-mcp-url-input").Style(style.FontSize(12.5))
+							})
+							ui.Column().Style(style.Grow(1), style.MinWidth(160), style.Gap(4)).Children(func() {
+								ui.Text(s.trSig("Bearer token env var (optional)")).Style(
+									style.FontSize(11.5), style.FontWeight(580),
+									style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+								)
+								glassFieldInput(s.pal, ex.mcpBearerEnv, field.InputProps{
+									Placeholder: "EXAMPLE_API_KEY",
+									Variant:     field.InputOutlined,
+									Size:        ltheme.Small,
+								}).OnChange(func() {
+									s.ext.mcpBearerEnv = ex.mcpBearerEnv.Peek()
+								}).Key("ext-mcp-bearer-input").Style(style.FontSize(12.5))
+							})
+						})
+						ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+							ui.Text(s.trSig("HTTP Headers (KEY=VALUE per line, optional)")).Style(
+								style.FontSize(11.5), style.FontWeight(580),
+								style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+							)
+							glassFieldTextArea(s.pal, ex.mcpHeadersText, field.TextAreaProps{
+								Placeholder: "X-API-Key=...",
+								Variant:     field.InputOutlined,
+								MinRows:     2,
+								MaxRows:     4,
+							}).OnChange(func() {
+								s.ext.mcpHeadersText = ex.mcpHeadersText.Peek()
+							}).Key("ext-mcp-headers-input").Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontSize(12),
+							)
+						})
+					} else {
+						ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Wrap(true)).Children(func() {
+							ui.Column().Style(style.Grow(1), style.MinWidth(160), style.Gap(4)).Children(func() {
+								ui.Text(s.trSig("Command")).Style(
+									style.FontSize(11.5), style.FontWeight(580),
+									style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+								)
+								glassFieldInput(s.pal, ex.mcpCommand, field.InputProps{
+									Placeholder: "npx",
+									Variant:     field.InputOutlined,
+									Size:        ltheme.Small,
+								}).OnChange(func() {
+									s.ext.mcpCommand = ex.mcpCommand.Peek()
+								}).Key("ext-mcp-cmd-input").Style(style.FontSize(12.5))
+							})
+							ui.Column().Style(style.Grow(2), style.MinWidth(220), style.Gap(4)).Children(func() {
+								ui.Text(s.trSig("Arguments")).Style(
+									style.FontSize(11.5), style.FontWeight(580),
+									style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+								)
+								glassFieldInput(s.pal, ex.mcpArgs, field.InputProps{
+									Placeholder: "-y @modelcontextprotocol/server-filesystem /path",
+									Variant:     field.InputOutlined,
+									Size:        ltheme.Small,
+								}).OnChange(func() {
+									s.ext.mcpArgs = ex.mcpArgs.Peek()
+								}).Key("ext-mcp-args-input").Style(style.FontSize(12.5))
+							})
+						})
+						ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+							ui.Text(s.trSig("Environment variables (KEY=VALUE per line, optional)")).Style(
+								style.FontSize(11.5), style.FontWeight(580),
+								style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+							)
+							glassFieldTextArea(s.pal, ex.mcpEnvText, field.TextAreaProps{
+								Placeholder: "API_KEY=...",
+								Variant:     field.InputOutlined,
+								MinRows:     2,
+								MaxRows:     4,
+							}).OnChange(func() {
+								s.ext.mcpEnvText = ex.mcpEnvText.Peek()
+							}).Key("ext-mcp-env-input").Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontSize(12),
+							)
+						})
+					}
+				}
+
+				ui.Row().Style(style.Width(style.Fill), style.Justify(style.End), style.Gap(8)).Children(func() {
+					settingsGlassButton(p, "ext-mcp-cancel", s.tr("Cancel"), nil, false, false, false, func() {
+						s.ext.mcpFormOpen = false
+						s.bumpExt()
+					})
+					lobeBtn(s.pal, "ext-mcp-save", s.trSig("Save"), btnOpts{
+						Variant:   action.Primary,
+						Size:      ltheme.Small,
+						Icon:      kubai.Check(),
+						LoadingFn: func() bool { _ = rx.extRev.Get(); return s.ext.saving },
+					}).OnClick(s.saveMCPForm)
 				})
-				lobeBtn(c, p, "ext-mcp-save", s.tr("Save"), btnOpts{
-					Variant: action.Primary,
-					Size:    ltheme.Small,
-					Icon:    kubai.Check(),
-					Loading: s.ext.saving,
-				}).OnClick(s.saveMCPForm)
 			})
 		})
 	})
 }
 
-func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow bool) {
-	// Info banner explaining why host items are shown here instead of auto-loaded
-	ui.Row(c).FillWidth().Padding(10, 14).Gap(9).Radius(11).AlignItems(ui.Center).
-		Background(settingsGlassTint(p, 0.48, 0.40)).Border(1, settingsGlassCardBorder(p)).Children(func() {
-		ui.Icon(c, kubai.ShieldCheck()).FontSize(15).TextColor(p.Accent).Shrink(0)
-		ui.Text(c, s.tr("Private CLI directories are isolated during clean startup. Import only the items you want visible across all connected agents.")).
-			FontSize(12).LineHeight(1.45).TextColor(p.TextMuted).Grow(1).MinWidth(0)
+func (s *desktop) settingsHostImportSection(narrow func() bool) {
+	rx := s.rxInit()
+	ex := s.extRx()
+
+	// Info banner
+	ui.Row().Style(
+		style.Width(style.Fill), style.Padding(10, 14), style.Gap(9), style.Radius(11),
+		style.Align(style.Center), style.BorderWidth(1),
+		style.Background(s.palColor(func(p palette) style.Color { return settingsGlassTint(p, 0.48, 0.40) })),
+		style.BorderColor(s.palColor(func(p palette) style.Color { return settingsGlassCardBorder(p) })),
+	).Children(func() {
+		ui.Icon(kubai.ShieldCheck()).Style(
+			style.FontSize(15),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+			style.NoShrink(true),
+		)
+		ui.Text(s.trSig("Private CLI directories are isolated during clean startup. Import only the items you want visible across all connected agents.")).Style(
+			style.FontSize(12), style.LineHeight(1.45),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+			style.Grow(1), style.MinWidth(0),
+		)
 	})
 
-	// Follow host config live: what each CLI loads natively from $HOME reaches the
-	// isolated profiles of chat sessions, CLI tabs and DAG nodes alike.
-	ui.Row(c.Key("ext-host-live-row")).FillWidth().Padding(10, 14).Gap(12).Radius(11).AlignItems(ui.Center).
-		Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, settingsGlassCardBorder(p)).Transition(uiMotionTransition(p, s.reduceMotion(c))).Children(func() {
-		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-			ui.Text(c, s.tr("Follow host config live")).FontSize(13).FontWeight(580).TextColor(p.Text)
-			ui.Text(c, s.tr("Load the hooks, MCP servers and enabled Claude plugins each CLI loads natively at every launch (Live), without copying them. Switch single items off below, or Import a copy to manage it in Kephal; an item never loads twice. Pi hooks and non-Claude plugins: not supported live.")).
-				FontSize(11).LineHeight(1.4).TextColor(p.TextSubtle)
+	ui.Row().Key("ext-host-live-row").Style(
+		style.Width(style.Fill), style.Padding(10, 14), style.Gap(12), style.Radius(11), style.Align(style.Center), style.Wrap(narrow),
+		style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+			return style.Of(style.Background(settingsGlassTint(p, 0.44, 0.34)), style.BorderColor(settingsGlassCardBorder(p)),
+				uiMotionTransition(p, s.reduceMotion()))
+		}),
+	).Children(func() {
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(3)).Children(func() {
+			ui.Text(s.trSig("Follow host config live")).Style(style.FontSize(13), style.FontWeight(580), style.TextColor(func() style.Color { return s.pal().Text }))
+			ui.Text(s.trSig("Load the hooks, MCP servers and enabled Claude plugins each CLI loads natively at every launch (Live), without copying them. Switch single items off below, or Import a copy to manage it in Kephal; an item never loads twice. Pi hooks and non-Claude plugins: not supported live.")).
+				Style(style.FontSize(11), style.LineHeight(1.4), style.TextColor(func() style.Color { return s.pal().TextSubtle }))
 		})
-		nebulaToggleSwitch(c, p, "ext-host-live-global", s.tr("Follow host config live"), s.ext.state.Settings.IsHostLiveEnabled(), s.ext.saving, func(next bool) {
-			s.setHostLive(next)
-		})
+		nebulaToggleSwitch(s.pal, "ext-host-live-global", s.trSig("Follow host config live"), s.hostLiveEnabled, s.extSaving, s.setHostLive)
 	})
 
-	// Build host CLI source filters dynamically from registered runtimes + any discovered host origins.
-	type hostSourceOpt struct {
-		origin string
-		label  string
-		rtID   string
-	}
-	sourceOpts := []hostSourceOpt{{origin: "", label: s.tr("All")}}
-	seenOrigin := map[string]bool{"": true}
-	for _, desc := range domain.RegisteredRuntimes() {
-		orig := string(domain.HostOriginForRuntime(desc.ID))
-		if seenOrigin[orig] {
-			continue
+	// Host kind segmented bar
+	hostTabMemo := ui.NewMemo(func() int {
+		_ = rx.extRev.Get()
+		t := s.ext.hostTab
+		if t < 0 || t >= 4 {
+			t = 0
 		}
-		seenOrigin[orig] = true
-		sourceOpts = append(sourceOpts, hostSourceOpt{
-			origin: orig,
-			label:  runtimeShortName(desc.ID),
-			rtID:   desc.ID,
-		})
-	}
-	addExtraOrigin := func(o domain.ExtensionOrigin) {
-		key := string(o)
-		if key == "" || seenOrigin[key] {
-			return
-		}
-		if rt := domain.RuntimeIDFromHostOrigin(o); rt != "" {
-			seenOrigin[key] = true
-			lbl := strings.ToUpper(rt[:1]) + rt[1:]
-			sourceOpts = append(sourceOpts, hostSourceOpt{origin: key, label: lbl, rtID: rt})
-		}
-	}
-	for _, cand := range s.ext.state.HostSkills {
-		addExtraOrigin(cand.Origin)
-	}
-	for _, cand := range s.ext.state.HostMCPs {
-		addExtraOrigin(cand.Config.Origin)
-	}
-	for _, cand := range s.ext.state.HostPlugins {
-		addExtraOrigin(cand.Origin)
-	}
-	for _, cand := range s.ext.state.HostHooks {
-		addExtraOrigin(cand.Config.Origin)
-	}
-	if s.ext.hostSourceFilter != "" && !seenOrigin[s.ext.hostSourceFilter] {
-		s.ext.hostSourceFilter = ""
-	}
+		return t
+	})
 
-	ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
-		settingsGlassSegmented(c, p, "ext-host-kind", []string{
-			fmt.Sprintf("%s (%d)", s.tr("Skills"), len(s.ext.state.HostSkills)),
-			fmt.Sprintf("MCP (%d)", len(s.ext.state.HostMCPs)),
-			fmt.Sprintf("%s (%d)", s.tr("Plugins"), len(s.ext.state.HostPlugins)),
-			fmt.Sprintf("%s (%d)", s.tr("Hooks"), len(s.ext.state.HostHooks)),
-		}, s.ext.hostTab, func(idx int) {
-			s.ext.hostTab = idx
+	type hostCounts struct {
+		sk, mcp, pl, hk int
+		lang            string
+	}
+	hostCountsMemo := ui.NewMemo(func() hostCounts {
+		_ = rx.extRev.Get()
+		return hostCounts{
+			sk:   len(s.ext.state.HostSkills),
+			mcp:  len(s.ext.state.HostMCPs),
+			pl:   len(s.ext.state.HostPlugins),
+			hk:   len(s.ext.state.HostHooks),
+			lang: rx.language.Get(),
+		}
+	})
+
+	ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Center), style.Wrap(true)).Children(func() {
+		ui.Dynamic(func() {
+			hc := hostCountsMemo.Get()
+			settingsGlassSegmented(s.pal, "ext-host-kind", []string{
+				fmt.Sprintf("%s (%d)", s.tr("Skills"), hc.sk),
+				fmt.Sprintf("MCP (%d)", hc.mcp),
+				fmt.Sprintf("%s (%d)", s.tr("Plugins"), hc.pl),
+				fmt.Sprintf("%s (%d)", s.tr("Hooks"), hc.hk),
+			}, hostTabMemo.Get, func(idx int) {
+				s.ext.hostTab = idx
+				s.bumpExt()
+			})
 		})
 	})
 
-	// Wrap-safe dynamic CLI source filter bar (scales smoothly to any number of agents)
-	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-		for _, opt := range sourceOpts {
-			cur := opt
-			active := s.ext.hostSourceFilter == cur.origin
-			btnKey := "ext-host-src-" + cur.origin
-			if cur.origin == "" {
-				btnKey = "ext-host-src-all"
+	// Dynamic CLI source filter bar
+	ui.Dynamic(func() {
+		_ = rx.extRev.Get()
+		_ = rx.language.Get()
+		type hostSourceOpt struct {
+			origin string
+			label  string
+			rtID   string
+		}
+		sourceOpts := []hostSourceOpt{{origin: "", label: s.tr("All")}}
+		seenOrigin := map[string]bool{"": true}
+		for _, desc := range domain.RegisteredRuntimes() {
+			orig := string(domain.HostOriginForRuntime(desc.ID))
+			if seenOrigin[orig] {
+				continue
 			}
-			btn := ui.ButtonBase(c.Key(btnKey)).Label(cur.label).
-				Height(26).Padding(0, 9).Gap(5).Radius(7).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Transition(p.Transition)
-			if active {
-				btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.35))
-			} else if btn.Hovered() {
-				btn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-			} else {
-				btn.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
-			}
-			fg := p.TextMuted
-			if active {
-				fg = p.Accent
-			}
-			btn.Children(func() {
-				if cur.rtID != "" {
-					runtimeLogo(c, cur.rtID, 12)
-				}
-				ui.Text(c, cur.label).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
-			}).OnClick(func() {
-				s.ext.hostSourceFilter = cur.origin
+			seenOrigin[orig] = true
+			sourceOpts = append(sourceOpts, hostSourceOpt{
+				origin: orig,
+				label:  runtimeShortName(desc.ID),
+				rtID:   desc.ID,
 			})
 		}
+		addExtraOrigin := func(o domain.ExtensionOrigin) {
+			key := string(o)
+			if key == "" || seenOrigin[key] {
+				return
+			}
+			if rt := domain.RuntimeIDFromHostOrigin(o); rt != "" {
+				seenOrigin[key] = true
+				lbl := strings.ToUpper(rt[:1]) + rt[1:]
+				sourceOpts = append(sourceOpts, hostSourceOpt{origin: key, label: lbl, rtID: rt})
+			}
+		}
+		for _, cand := range s.ext.state.HostSkills {
+			addExtraOrigin(cand.Origin)
+		}
+		for _, cand := range s.ext.state.HostMCPs {
+			addExtraOrigin(cand.Config.Origin)
+		}
+		for _, cand := range s.ext.state.HostPlugins {
+			addExtraOrigin(cand.Origin)
+		}
+		for _, cand := range s.ext.state.HostHooks {
+			addExtraOrigin(cand.Config.Origin)
+		}
+		activeFilter := s.ext.hostSourceFilter
+		if activeFilter != "" && !seenOrigin[activeFilter] {
+			activeFilter = ""
+		}
+
+		ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center), style.Wrap(true)).Children(func() {
+			for _, opt := range sourceOpts {
+				cur := opt
+				active := activeFilter == cur.origin
+				btnKey := "ext-host-src-" + cur.origin
+				if cur.origin == "" {
+					btnKey = "ext-host-src-all"
+				}
+				btn := ui.ButtonBase().Key(btnKey).Label(cur.label).Style(
+					style.Height(26), style.Padding(0, 9), style.Gap(5), style.Radius(7),
+					style.Align(style.Center), style.Cursor(style.CursorPointer), style.BorderWidth(1),
+					style.Dynamic(func() style.Attr {
+						pal := s.pal()
+						if active {
+							return style.Of(
+								style.Background(pal.AccentSurface),
+								style.BorderColor(pal.Accent.Alpha(0.35)),
+								pal.TransitionAttr,
+							)
+						}
+						return style.Of(
+							style.Background(settingsGlassTint(pal, 0.44, 0.34)),
+							style.BorderColor(pal.BorderSubtle),
+							style.Hover(
+								style.Background(settingsGlassHoverBg(pal)),
+								style.BorderColor(settingsGlassHoverBorder(pal)),
+							),
+							pal.TransitionAttr,
+						)
+					}),
+				)
+				btn.Children(func() {
+					if cur.rtID != "" {
+						runtimeLogo(cur.rtID, 12)
+					}
+					ui.Text(cur.label).Style(
+						style.FontSize(11.5), style.FontWeight(520),
+						style.TextColor(func() style.Color {
+							pal := s.pal()
+							if active {
+								return pal.Accent
+							}
+							return pal.TextMuted
+						}),
+						style.SingleLine(true),
+					)
+				}).OnClick(func() {
+					s.ext.hostSourceFilter = cur.origin
+					s.bumpExt()
+				})
+			}
+		})
 	})
 
-	box := ui.Row(c).FillWidth().Height(32).Padding(0, 10).Gap(7).AlignItems(ui.Center)
-	styleGlassField(box, p, false).Children(func() {
-		ui.Icon(c, kubai.Search()).FontSize(13).TextColor(p.IconMuted).Shrink(0)
-		glassTextInput(c.Key("ext-host-search"), p, &s.ext.hostQuery).
-			Placeholder(s.tr("Search host CLI items…")).PlaceholderColor(p.TextSubtle).
-			Label(s.tr("Search host CLI items…")).Grow(1).MinWidth(0).FontSize(12.5).TextColor(p.Text).FocusRing(false)
-		if s.ext.hostQuery != "" {
-			clr := ui.ButtonBase(c.Key("ext-host-search-clr")).Label(s.tr("Clear search")).
-				Size(18, 18).Radius(9).Center().Cursor(ui.CursorPointer)
-			clr.Children(func() { ui.Icon(c, kubai.X()).FontSize(11).TextColor(p.TextMuted) }).
-				OnClick(func() { s.ext.hostQuery = "" })
-		}
+	// Search bar (kept mounted outside the filtered results so typing never loses focus!)
+	box := ui.Row().Style(style.Width(style.Fill), style.Height(32), style.Padding(0, 10), style.Gap(7), style.Align(style.Center))
+	styleGlassField(box, s.pal, nil).Children(func() {
+		ui.Icon(kubai.Search()).Style(
+			style.FontSize(13),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+			style.NoShrink(true),
+		)
+		glassTextInput(s.pal, ex.hostQuery).
+			Placeholder(s.trSig("Search host CLI items…")).
+			OnChange(func() {
+				s.ext.hostQuery = ex.hostQuery.Peek()
+			}).
+			Key("ext-host-search").
+			Label(s.trSig("Search host CLI items…")).
+			FocusRing(false).
+			Style(
+				style.PlaceholderColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+				style.Grow(1), style.MinWidth(0), style.FontSize(12.5),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+			)
+		ui.Show(func() bool { return ex.hostQuery.Get() != "" }, func() {
+			clr := ui.ButtonBase().Key("ext-host-search-clr").Label(s.trSig("Clear search")).Style(
+				style.Width(18), style.Height(18), style.Radius(9),
+				style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+			)
+			clr.Children(func() {
+				ui.Icon(kubai.X()).Style(
+					style.FontSize(11),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+				)
+			}).OnClick(func() {
+				s.ext.hostQuery = ""
+				ex.hostQuery.Set("")
+			})
+		})
 	})
 
-	q := strings.ToLower(strings.TrimSpace(s.ext.hostQuery))
-	matchesSource := func(o domain.ExtensionOrigin) bool {
-		if s.ext.hostSourceFilter == "" {
-			return true
-		}
-		return string(o) == s.ext.hostSourceFilter
-	}
+	stage := ui.Column().Key("ext-host-stage").Style(style.Width(style.Fill))
+	s.applyTabContentReveal(
+		stage,
+		"ext-host-tab-anim",
+		func() string { return fmt.Sprintf("host:%d", hostTabMemo.Get()) },
+		hostTabMemo.Get,
+		190*time.Millisecond,
+		14,
+		true,
+		s.reduceMotion,
+	)
+	stage.Children(func() {
+		ui.Dynamic(func() {
+			p := s.pal()
+			_ = rx.extRev.Get()
+			_ = rx.language.Get()
+			tab := hostTabMemo.Get()
+			q := strings.ToLower(strings.TrimSpace(ex.hostQuery.Get()))
+			matchesSource := func(o domain.ExtensionOrigin) bool {
+				if s.ext.hostSourceFilter == "" {
+					return true
+				}
+				return string(o) == s.ext.hostSourceFilter
+			}
 
-	reduceMotion := s.reduceMotion(c)
-	hostPane := ui.Column(c.Key("ext-host-pane")).FillWidth()
-	hostProg, hostDir := s.localRevealAnim(c, hostPane, "ext-host-tab-anim", fmt.Sprintf("host:%d", s.ext.hostTab), s.ext.hostTab, 190*time.Millisecond, reduceMotion)
-	hostPane.Children(func() {
-		stage := ui.Column(c.Key(fmt.Sprintf("ext-host-stage-%d", s.ext.hostTab))).FillWidth()
-		if hostProg < 0.999 {
-			stage.Translate((1-hostProg)*14*hostDir, 0).Opacity(0.20 + 0.80*hostProg)
-		}
-		stage.Children(func() {
-			if s.ext.hostTab == 0 {
+			if tab == 0 {
 				var list []domain.HostSkillCandidate
 				for _, cand := range s.ext.state.HostSkills {
 					if !matchesSource(cand.Origin) {
@@ -1890,57 +2627,85 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 					}
 					list = append(list, cand)
 				}
-				s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Host CLI skills (%d)"), len(list)), func() {
+				s.settingsFlatGroup(p, fmt.Sprintf(s.tr("Host CLI skills (%d)"), len(list)), func() {
 					if len(list) == 0 {
-						ui.Row(c).FillWidth().Padding(20, 16).Justify(ui.Center).Children(func() {
-							ui.Text(c, s.tr("No host CLI skills found")).FontSize(12.5).TextColor(p.TextSubtle)
+						ui.Row().Style(style.Width(style.Fill), style.Padding(20, 16), style.Justify(style.Center)).Children(func() {
+							ui.Text(s.tr("No host CLI skills found")).Style(
+								style.FontSize(12.5),
+								style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+							)
 						})
 						return
 					}
 					limit := min(len(list), 60)
 					for idx := 0; idx < limit; idx++ {
 						cand := list[idx]
-						ui.Column(c.Key("ext-host-sk-" + cand.Key)).FillWidth().Children(func() {
-							ui.Row(c).FillWidth().Padding(10, 16).Gap(12).AlignItems(ui.Center).Children(func() {
-								ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-									ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
-										ui.Text(c, cand.Name).FontSize(13).FontWeight(560).TextColor(p.Text).SingleLine()
-										s.extensionOriginBadge(c, p, cand.Origin)
+						ui.Column().Key("ext-host-sk-" + cand.Key).Style(style.Width(style.Fill)).Children(func() {
+							ui.Row().Style(style.Width(style.Fill), style.Padding(10, 16), style.Gap(12), style.Align(style.Center)).Children(func() {
+								ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+									ui.Row().Style(style.Gap(7), style.Align(style.Center), style.Wrap(true)).Children(func() {
+										ui.Text(cand.Name).Style(
+											style.FontSize(13), style.FontWeight(560),
+											style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Text })),
+											style.SingleLine(true),
+										)
+										s.extensionOriginBadge(p, cand.Origin)
 									})
 									if cand.Description != "" {
-										ui.Text(c, cand.Description).FontSize(11.5).TextColor(p.TextMuted).MaxLines(2)
+										ui.Text(cand.Description).Style(
+											style.FontSize(11.5),
+											style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+											style.MaxLines(2),
+										)
 									}
 								})
 								if cand.Imported {
-									ui.Row(c).Padding(4, 10).Gap(4).Radius(999).Background(p.SuccessSurface).Border(1, p.Success.Alpha(0.25)).Children(func() {
-										ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.Success)
-										ui.Text(c, s.tr("Imported")).FontSize(11).FontWeight(560).TextColor(p.Success).SingleLine()
+									ui.Row().Style(
+										style.Padding(4, 10), style.Gap(4), style.Radius(999), style.BorderWidth(1),
+										style.Background(s.palColor(func(pal palette) style.Color { return pal.SuccessSurface })),
+										style.BorderColor(s.palColor(func(pal palette) style.Color { return pal.Success.Alpha(0.25) })),
+									).Children(func() {
+										ui.Icon(kubai.Check()).Style(
+											style.FontSize(11),
+											style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Success })),
+										)
+										ui.Text(s.tr("Imported")).Style(
+											style.FontSize(11), style.FontWeight(560),
+											style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Success })),
+											style.SingleLine(true),
+										)
 									})
 								} else {
-									settingsGlassButton(c, p, "ext-imp-sk-"+cand.Key, s.tr("Import"), kubai.Download(), true, s.ext.hostImporting[cand.Key], false, func() {
+									settingsGlassButton(p, "ext-imp-sk-"+cand.Key, s.tr("Import"), kubai.Download(), true, s.ext.hostImporting[cand.Key], false, func() {
 										s.importHostSkillCandidate(cand)
 									})
 								}
 							})
 							if idx < limit-1 || len(list) > limit {
-								ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+								ui.Box().Style(
+									style.Width(style.Fill), style.Height(1),
+									style.Background(s.palColor(func(pal palette) style.Color { return pal.BorderSubtle })),
+								)
 							}
 						})
 					}
 					if len(list) > limit {
-						ui.Row(c).FillWidth().Padding(10, 16).Justify(ui.Center).Children(func() {
-							ui.Text(c, fmt.Sprintf(s.tr("%d more items — type to filter"), len(list)-limit)).FontSize(11.5).TextColor(p.TextSubtle)
+						ui.Row().Style(style.Width(style.Fill), style.Padding(10, 16), style.Justify(style.Center)).Children(func() {
+							ui.Text(fmt.Sprintf(s.tr("%d more items — type to filter"), len(list)-limit)).Style(
+								style.FontSize(11.5),
+								style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+							)
 						})
 					}
 				})
 				return
 			}
-			if s.ext.hostTab == 2 {
-				s.settingsHostPluginsList(c, p, q, matchesSource)
+			if tab == 2 {
+				s.settingsHostPluginsList(p, q, matchesSource)
 				return
 			}
-			if s.ext.hostTab == 3 {
-				s.settingsHostHooksList(c, p, q, matchesSource)
+			if tab == 3 {
+				s.settingsHostHooksList(p, q, matchesSource)
 				return
 			}
 
@@ -1956,36 +2721,51 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 				}
 				mcps = append(mcps, cand)
 			}
-			s.settingsFlatGroup(c, p, fmt.Sprintf(s.tr("Host CLI MCP servers (%d)"), len(mcps)), func() {
+			s.settingsFlatGroup(p, fmt.Sprintf(s.tr("Host CLI MCP servers (%d)"), len(mcps)), func() {
 				if len(mcps) == 0 {
-					ui.Row(c).FillWidth().Padding(20, 16).Justify(ui.Center).Children(func() {
-						ui.Text(c, s.tr("No host CLI MCP servers found")).FontSize(12.5).TextColor(p.TextSubtle)
+					ui.Row().Style(style.Width(style.Fill), style.Padding(20, 16), style.Justify(style.Center)).Children(func() {
+						ui.Text(s.tr("No host CLI MCP servers found")).Style(
+							style.FontSize(12.5),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+						)
 					})
 					return
 				}
 				for idx, cand := range mcps {
 					item := cand
-					ui.Column(c.Key("ext-host-mcp-" + item.Key)).FillWidth().Children(func() {
-						ui.Row(c).FillWidth().Padding(10, 16).Gap(12).AlignItems(ui.Center).Children(func() {
-							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-								ui.Row(c).Gap(7).AlignItems(ui.Center).Wrap().Children(func() {
-									ui.Text(c, item.Config.ID).FontSize(13).FontWeight(580).TextColor(p.Text).SingleLine()
-									s.extensionOriginBadge(c, p, item.Config.Origin)
+					ui.Column().Key("ext-host-mcp-" + item.Key).Style(style.Width(style.Fill)).Children(func() {
+						ui.Row().Style(style.Width(style.Fill), style.Padding(10, 16), style.Gap(12), style.Align(style.Center)).Children(func() {
+							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+								ui.Row().Style(style.Gap(7), style.Align(style.Center), style.Wrap(true)).Children(func() {
+									ui.Text(item.Config.ID).Style(
+										style.FontSize(13), style.FontWeight(580),
+										style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Text })),
+										style.SingleLine(true),
+									)
+									s.extensionOriginBadge(p, item.Config.Origin)
 								})
 								ep := item.Config.URL
 								if item.Config.Transport == domain.MCPTransportStdio {
 									ep = strings.TrimSpace(item.Config.Command + " " + strings.Join(item.Config.Args, " "))
 								}
 								if ep != "" {
-									ui.Text(c, ep).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).SingleLine()
+									ui.Text(ep).Style(
+										style.Font(func() string { return s.pal().CodeFont }),
+										style.FontSize(11),
+										style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+										style.SingleLine(true),
+									)
 								}
 							})
-							s.hostItemControls(c, p, "mcp", item.Key, item.State, item.StateNote, item.Imported, s.ext.saving, true, func() {
+							s.hostItemControls("mcp", item.Key, item.State, item.StateNote, item.Imported, true, s.extSaving, func() {
 								s.importHostMCPCandidate(item)
 							})
 						})
 						if idx < len(mcps)-1 {
-							ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
+							ui.Box().Style(
+								style.Width(style.Fill), style.Height(1),
+								style.Background(s.palColor(func(pal palette) style.Color { return pal.BorderSubtle })),
+							)
 						}
 					})
 				}
@@ -1994,44 +2774,58 @@ func (s *desktop) settingsHostImportSection(c *ui.Context, p palette, narrow boo
 	})
 }
 
-func (s *desktop) extensionOriginBadge(c *ui.Context, p palette, origin domain.ExtensionOrigin) {
-	label := s.tr("Managed")
-	bg := p.AccentSurface
-	fg := p.Accent
-	switch origin {
-	case domain.OriginSharedAgents:
-		label = s.tr("Shared")
-		bg = p.SuccessSurface
-		fg = p.Success
-	case domain.OriginProjectAgents:
-		label = s.tr("Project shared")
-		bg = p.WarningSurface
-		fg = p.Warning
-	case domain.OriginProjectClaude, domain.OriginProjectCodex, domain.OriginProjectDim:
-		label = fmt.Sprintf(s.tr("Project · %s"), runtimeShortName(domain.RuntimeIDFromProjectOrigin(origin)))
-		bg = p.WarningSurface
-		fg = p.Warning
-	default:
-		if rt := domain.RuntimeIDFromHostOrigin(origin); rt != "" {
-			if _, ok := domain.RuntimeByID(rt); ok {
-				label = runtimeShortName(rt) + " CLI"
-			} else {
-				label = strings.ToUpper(rt[:1]) + rt[1:] + " CLI"
+func (s *desktop) extensionOriginBadge(p palette, origin domain.ExtensionOrigin) {
+	_ = p
+	labelFn := func() string {
+		_ = s.rxInit().language.Get()
+		switch origin {
+		case domain.OriginSharedAgents:
+			return s.tr("Shared")
+		case domain.OriginProjectAgents:
+			return s.tr("Project shared")
+		case domain.OriginProjectClaude, domain.OriginProjectCodex, domain.OriginProjectDim:
+			return fmt.Sprintf(s.tr("Project · %s"), runtimeShortName(domain.RuntimeIDFromProjectOrigin(origin)))
+		default:
+			if rt := domain.RuntimeIDFromHostOrigin(origin); rt != "" {
+				if _, ok := domain.RuntimeByID(rt); ok {
+					return runtimeShortName(rt) + " CLI"
+				}
+				return strings.ToUpper(rt[:1]) + rt[1:] + " CLI"
 			}
-			bg = settingsGlassTint(p, 0.50, 0.38)
-			fg = p.TextMuted
+			return s.tr("Managed")
 		}
 	}
-	ui.Row(c).Padding(1.5, 6.5).Radius(999).Background(bg).Border(1, fg.Alpha(0.22)).Shrink(0).Children(func() {
-		ui.Text(c, label).FontSize(10.5).FontWeight(560).TextColor(fg).SingleLine()
+	badgeColors := func(pal palette) (bg, fg style.Color) {
+		switch origin {
+		case domain.OriginSharedAgents:
+			return pal.SuccessSurface, pal.Success
+		case domain.OriginProjectAgents, domain.OriginProjectClaude, domain.OriginProjectCodex, domain.OriginProjectDim:
+			return pal.WarningSurface, pal.Warning
+		default:
+			if domain.RuntimeIDFromHostOrigin(origin) != "" {
+				return settingsGlassTint(pal, 0.50, 0.38), pal.TextMuted
+			}
+			return pal.AccentSurface, pal.Accent
+		}
+	}
+	ui.Row().Style(
+		style.Padding(1.5, 6.5), style.Radius(999), style.BorderWidth(1), style.NoShrink(true),
+		style.Dynamic(func() style.Attr {
+			bg, fg := badgeColors(s.pal())
+			return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.22)))
+		}),
+	).Children(func() {
+		ui.Text(labelFn).Style(
+			style.FontSize(10.5), style.FontWeight(560),
+			style.TextColor(func() style.Color { _, fg := badgeColors(s.pal()); return fg }),
+			style.SingleLine(true),
+		)
 	})
 }
 
 // agentScopeSelector renders a compact, fixed-footprint frosted pill button that opens a
 // scalable multi-agent checklist popover driven dynamically by domain.RegisteredRuntimes().
-// It replaces per-row inline agent chip walls so rows stay calm and never overflow as new agents are added.
 func (s *desktop) agentScopeSelector(
-	c *ui.Context,
 	p palette,
 	key string,
 	mask []string,
@@ -2039,6 +2833,10 @@ func (s *desktop) agentScopeSelector(
 	onToggle func(rt string),
 	onSelectAll func(),
 ) {
+	_ = p
+	rx := s.rxInit()
+	ex := s.extRx()
+
 	allRuntimes := domain.RegisteredRuntimes()
 	eligible := make([]domain.RuntimeDescriptor, 0, len(allRuntimes))
 	selected := make([]domain.RuntimeDescriptor, 0, len(allRuntimes))
@@ -2053,7 +2851,23 @@ func (s *desktop) agentScopeSelector(
 	}
 	allEligibleSelected := len(eligible) > 0 && len(selected) == len(eligible)
 	allRegisteredSelected := len(allRuntimes) > 0 && len(selected) == len(allRuntimes)
-	isOpen := s.ext.agentScopePopOpen && s.ext.agentScopePopKey == key
+	customSubset := !allEligibleSelected
+
+	isThisOpen := func() bool {
+		_ = rx.extRev.Get()
+		return ex.agentScopePopOpen.Get() && s.ext.agentScopePopKey == key
+	}
+	popOpenSig := ui.NewSignal(ui.Untrack(isThisOpen))
+	ui.Watch(isThisOpen, func(open, _ bool) {
+		if popOpenSig.Peek() != open {
+			popOpenSig.Set(open)
+		}
+	})
+	ui.Watch(popOpenSig.Get, func(open, prev bool) {
+		if prev && !open && s.ext.agentScopePopKey == key && s.ext.agentScopePopOpen {
+			s.setExtAgentScopePop(key, false)
+		}
+	})
 
 	var triggerLabel string
 	switch {
@@ -2065,76 +2879,121 @@ func (s *desktop) agentScopeSelector(
 		triggerLabel = fmt.Sprintf(s.tr("%d/%d agents"), len(selected), len(allRuntimes))
 	}
 
-	btn := ui.ButtonBase(c.Key("ext-scope-btn-"+key)).Label(triggerLabel).
-		Height(26).Padding(0, 8.5).Gap(5).Radius(8).AlignItems(ui.Center).Shrink(0).
-		Cursor(ui.CursorPointer).Transition(p.Transition)
-
-	customSubset := !allEligibleSelected
-	switch {
-	case isOpen:
-		btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.42))
-	case customSubset:
-		btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.30))
-	case btn.Hovered():
-		btn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-	default:
-		btn.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
+	fgFn := func() style.Color {
+		pal := s.pal()
+		if popOpenSig.Get() || customSubset {
+			return pal.Accent
+		}
+		return pal.TextMuted
 	}
 
-	fg := p.TextMuted
-	if isOpen || customSubset {
-		fg = p.Accent
-	}
+	btn := ui.ButtonBase().Key("ext-scope-btn-"+key).Label(triggerLabel).Expanded(popOpenSig).Style(
+		style.Height(26), style.Padding(0, 8.5), style.Gap(5), style.Radius(8),
+		style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+		style.BorderWidth(1),
+		style.Dynamic(func() style.Attr {
+			pal := s.pal()
+			if popOpenSig.Get() {
+				return style.Of(
+					style.Background(pal.AccentSurface),
+					style.BorderColor(pal.Accent.Alpha(0.42)),
+					pal.TransitionAttr,
+				)
+			}
+			if customSubset {
+				return style.Of(
+					style.Background(pal.AccentSurface),
+					style.BorderColor(pal.Accent.Alpha(0.30)),
+					pal.TransitionAttr,
+				)
+			}
+			return style.Of(
+				style.Background(settingsGlassTint(pal, 0.44, 0.34)),
+				style.BorderColor(pal.BorderSubtle),
+				style.Hover(
+					style.Background(settingsGlassHoverBg(pal)),
+					style.BorderColor(settingsGlassHoverBorder(pal)),
+				),
+				pal.TransitionAttr,
+			)
+		}),
+	)
 
 	btn.Children(func() {
 		if allRegisteredSelected {
-			ui.Icon(c, kubai.Globe()).FontSize(11.5).TextColor(fg).Shrink(0)
+			ui.Icon(kubai.Globe()).Style(style.FontSize(11.5), style.TextColor(fgFn), style.NoShrink(true))
 		} else {
 			maxIcons := min(len(selected), 2)
 			for i := 0; i < maxIcons; i++ {
-				runtimeLogo(c, selected[i].ID, 12)
+				runtimeLogo(selected[i].ID, 12)
 			}
 		}
-		ui.Text(c, triggerLabel).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
-		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(fg.Alpha(0.75)).Shrink(0)
+		ui.Text(triggerLabel).Style(style.FontSize(11.5), style.FontWeight(520), style.TextColor(fgFn), style.SingleLine(true))
+		ui.Icon(kubai.ChevronDown()).Style(
+			style.FontSize(11),
+			style.TextColor(func() style.Color { return fgFn().Alpha(0.75) }),
+			style.NoShrink(true),
+		)
+	}).OnClick(func() {
+		if popOpenSig.Peek() {
+			s.setExtAgentScopePop(key, false)
+		} else {
+			s.setExtAgentScopePop(key, true)
+		}
 	})
 
-	if btn.Clicked() {
-		if isOpen {
-			s.ext.agentScopePopOpen = false
-		} else {
-			s.ext.agentScopePopKey = key
-			s.ext.agentScopePopOpen = true
-			s.ext.agentScopeSearch = ""
-		}
-	}
+	popFocus := syncPopoverFocus(btn, popOpenSig.Get)
 
-	if s.ext.agentScopePopKey != key {
-		return
-	}
-
-	ui.PopoverBase(c.Key("ext-scope-pop-"+key), btn, &s.ext.agentScopePopOpen, func(panel ui.Element) {
-		panel.AttachTo(btn, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(6, 0, 0, 0).AttachedOrigin()
-		panel.Width(264).Padding(10).Radius(14).Material(liquidPopoverMaterial(p, false)).
-			Border(1, liquidGlassBorder(p)).Shadow(0, 14, 34, 0, liquidGlassShadow(p)).
-			Clip().TextColor(p.Text).Transition(motion.Popup())
+	ui.PopoverBase(btn, popOpenSig, func(panel ui.Element) {
+		panel.Key("ext-scope-pop-"+key).Style(
+			style.Width(264), style.Padding(10), style.Radius(14),
+			style.BorderWidth(1), style.Overflow(style.Clip),
+			style.Dynamic(func() style.Attr {
+				pal := s.pal()
+				rm := s.reduceMotion()
+				return style.Of(
+					style.BorderColor(liquidGlassBorder(pal)),
+					style.Shadow(style.BoxShadow{X: 0, Y: 14, Blur: 34, Spread: 0, Color: liquidGlassShadow(pal)}),
+					style.TextColor(pal.Text),
+					panelCornerOpenTransition(motion.Bottom, rm, s.themeWaveActive()),
+				)
+			}),
+		).MaterialFunc(func() ui.Material {
+			return liquidPopoverMaterial(s.pal(), false)
+		})
+		popFocus.TrackPanel(panel)
 
 		panel.Children(func() {
-			ui.Column(c).FillWidth().Gap(8).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
 				// Popover header + quick "Apply to all" reset
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(0, 2).Children(func() {
-					ui.Text(c, s.tr("Agent scope")).FontSize(12).FontWeight(620).TextColor(p.Text).SingleLine()
-					ui.Spacer(c)
-					allReset := ui.ButtonBase(c.Key("ext-scope-all-"+key)).Label(s.tr("Apply to all")).
-						Height(22).Padding(0, 8).Radius(6).AlignItems(ui.Center).
-						Disabled(allEligibleSelected).Cursor(ui.CursorPointer).Transition(p.Transition)
-					if allEligibleSelected {
-						allReset.Opacity(0.45).Cursor(ui.CursorDefault)
-					} else if allReset.Hovered() {
-						allReset.Background(p.AccentSurface)
-					}
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Padding(0, 2)).Children(func() {
+					ui.Text(s.trSig("Agent scope")).Style(
+						style.FontSize(12), style.FontWeight(620),
+						style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Text })),
+						style.SingleLine(true),
+					)
+					ui.Spacer()
+					allReset := ui.ButtonBase().Key("ext-scope-all-"+key).Label(s.trSig("Apply to all")).
+						Disabled(allEligibleSelected).Style(
+						style.Height(22), style.Padding(0, 8), style.Radius(6), style.Align(style.Center),
+						style.Dynamic(func() style.Attr {
+							pal := s.pal()
+							if allEligibleSelected {
+								return style.Of(style.Cursor(style.CursorDefault), style.Opacity(0.45), pal.TransitionAttr)
+							}
+							return style.Of(
+								style.Cursor(style.CursorPointer),
+								style.Hover(style.Background(pal.AccentSurface)),
+								pal.TransitionAttr,
+							)
+						}),
+					)
 					allReset.Children(func() {
-						ui.Text(c, s.tr("Apply to all")).FontSize(11).FontWeight(580).TextColor(p.Accent).SingleLine()
+						ui.Text(s.trSig("Apply to all")).Style(
+							style.FontSize(11), style.FontWeight(580),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Accent })),
+							style.SingleLine(true),
+						)
 					}).OnClick(func() {
 						if !allEligibleSelected && onSelectAll != nil {
 							onSelectAll()
@@ -2144,82 +3003,134 @@ func (s *desktop) agentScopeSelector(
 
 				// Search box appears automatically when > 6 agents are registered
 				if len(allRuntimes) > 6 {
-					box := ui.Row(c).FillWidth().Height(28).Padding(0, 8).Gap(6).AlignItems(ui.Center)
-					styleGlassField(box, p, false).Children(func() {
-						ui.Icon(c, kubai.Search()).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-						glassTextInput(c.Key("ext-scope-q-"+key), p, &s.ext.agentScopeSearch).
-							Placeholder(s.tr("Filter agents…")).PlaceholderColor(p.TextSubtle).
-							Label(s.tr("Filter agents…")).Grow(1).MinWidth(0).FontSize(11.5).TextColor(p.Text).FocusRing(false)
+					box := ui.Row().Style(style.Width(style.Fill), style.Height(28), style.Padding(0, 8), style.Gap(6), style.Align(style.Center))
+					styleGlassField(box, s.pal, nil).Children(func() {
+						ui.Icon(kubai.Search()).Style(
+							style.FontSize(12),
+							style.TextColor(s.palColor(func(pal palette) style.Color { return pal.IconMuted })),
+							style.NoShrink(true),
+						)
+						glassTextInput(s.pal, ex.agentScopeSearch).
+							Placeholder(s.trSig("Filter agents…")).
+							OnChange(func() {
+								s.ext.agentScopeSearch = ex.agentScopeSearch.Peek()
+							}).
+							Key("ext-scope-search-"+key).
+							Label(s.trSig("Filter agents…")).
+							FocusRing(false).
+							Style(
+								style.PlaceholderColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+								style.Grow(1), style.MinWidth(0), style.FontSize(11.5),
+								style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Text })),
+							)
 					})
 				}
 
-				// Vertical checklist of all registered agents (scrollable when many agents exist)
-				q := strings.ToLower(strings.TrimSpace(s.ext.agentScopeSearch))
+				// Vertical checklist of all registered agents
 				renderItems := func() {
-					ui.Column(c).FillWidth().Gap(2).Children(func() {
-						for _, desc := range allRuntimes {
-							rt := desc.ID
-							if q != "" && !strings.Contains(strings.ToLower(desc.Name), q) &&
-								!strings.Contains(strings.ToLower(desc.Short), q) &&
-								!strings.Contains(strings.ToLower(rt), q) {
-								continue
-							}
-							supported := supportedFn == nil || supportedFn(rt)
-							checked := supported && domain.RuntimeFilterAllows(mask, rt)
-							lastSelected := checked && len(selected) <= 1
+					ui.Dynamic(func() {
+						q := strings.ToLower(strings.TrimSpace(ex.agentScopeSearch.Get()))
+						ui.Column().Style(style.Width(style.Fill), style.Gap(2)).Children(func() {
+							for _, desc := range allRuntimes {
+								rt := desc.ID
+								if q != "" && !strings.Contains(strings.ToLower(desc.Name), q) &&
+									!strings.Contains(strings.ToLower(desc.Short), q) &&
+									!strings.Contains(strings.ToLower(rt), q) {
+									continue
+								}
+								supported := supportedFn == nil || supportedFn(rt)
+								checked := supported && domain.RuntimeFilterAllows(mask, rt)
+								lastSelected := checked && len(selected) <= 1
 
-							itemBtn := ui.ButtonBase(c.Key("ext-scope-item-"+key+"-"+rt)).Label(desc.Name).
-								FillWidth().Padding(7, 8).Gap(8).Radius(8).AlignItems(ui.Center).
-								Disabled(!supported).Transition(p.Transition)
-							switch {
-							case !supported:
-								itemBtn.Opacity(0.45).Cursor(ui.CursorNotAllowed)
-							case itemBtn.Hovered():
-								itemBtn.Cursor(ui.CursorPointer).Background(settingsGlassHoverBg(p))
-							case checked:
-								itemBtn.Cursor(ui.CursorPointer).Background(p.AccentSurface.Alpha(0.35))
-							default:
-								itemBtn.Cursor(ui.CursorPointer)
-							}
-							itemBtn.Children(func() {
-								runtimeLogo(c, rt, 15)
-								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-									ui.Text(c, desc.Name).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine()
-									if !supported {
-										ui.Text(c, s.tr("Unsupported for this event")).FontSize(10).TextColor(p.TextSubtle).SingleLine()
+								itemBtn := ui.ButtonBase().Key("ext-scope-item-"+key+"-"+rt).Label(desc.Name).
+									Disabled(!supported).Style(
+									style.Width(style.Fill), style.Padding(7, 8), style.Gap(8),
+									style.Radius(8), style.Align(style.Center),
+									style.Dynamic(func() style.Attr {
+										pal := s.pal()
+										if !supported {
+											return style.Of(style.Cursor(style.CursorNotAllowed), style.Opacity(0.45), pal.TransitionAttr)
+										}
+										bg := style.Transparent
+										if checked {
+											bg = pal.AccentSurface.Alpha(0.35)
+										}
+										return style.Of(
+											style.Cursor(style.CursorPointer),
+											style.Background(bg),
+											style.Hover(style.Background(settingsGlassHoverBg(pal))),
+											pal.TransitionAttr,
+										)
+									}),
+								)
+								itemBtn.Children(func() {
+									runtimeLogo(rt, 15)
+									ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+										ui.Text(desc.Name).Style(
+											style.FontSize(12), style.FontWeight(540),
+											style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Text })),
+											style.SingleLine(true),
+										)
+										if !supported {
+											ui.Text(s.trSig("Unsupported for this event")).Style(
+												style.FontSize(10),
+												style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+												style.SingleLine(true),
+											)
+										}
+									})
+									// Selection indicator
+									chkAttrs := []style.Attr{
+										style.Width(16), style.Height(16), style.Radius(4.5),
+										style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+									}
+									if checked {
+										chkAttrs = append(chkAttrs, style.Background(s.palColor(func(pal palette) style.Color { return pal.Accent })))
+										if lastSelected {
+											chkAttrs = append(chkAttrs, style.Opacity(0.72))
+										}
+									} else {
+										chkAttrs = append(chkAttrs,
+											style.BorderWidth(1.2),
+											style.BorderColor(s.palColor(func(pal palette) style.Color { return pal.BorderStrong })),
+										)
+									}
+									box := ui.Row().Style(chkAttrs...)
+									if checked {
+										box.Children(func() {
+											ui.Icon(kubai.Check()).Style(
+												style.FontSize(11),
+												style.TextColor(s.palColor(func(pal palette) style.Color { return pal.AccentFg })),
+											)
+										})
+									}
+								}).OnClick(func() {
+									if supported && !lastSelected && onToggle != nil {
+										onToggle(rt)
 									}
 								})
-								// Selection indicator
-								box := ui.Row(c).Size(16, 16).Radius(4.5).Center().Shrink(0)
-								if checked {
-									box.Background(p.Accent)
-									if lastSelected {
-										box.Opacity(0.72)
-									}
-									box.Children(func() {
-										ui.Icon(c, kubai.Check()).FontSize(11).TextColor(p.AccentFg)
-									})
-								} else {
-									box.Border(1.2, p.BorderStrong)
-								}
-							}).OnClick(func() {
-								if supported && !lastSelected && onToggle != nil {
-									onToggle(rt)
-								}
-							})
-						}
+							}
+						})
 					})
 				}
 				if len(allRuntimes) > 7 {
-					ui.Scroll(c.Key("ext-scope-scroll-"+key)).MaxHeight(260).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(renderItems)
+					ui.ScrollView().Key("ext-scope-scroll-"+key).Style(
+						style.MaxHeight(260), style.Width(style.Fill), style.Padding(0, scrollbarCompactGutter, 0, 0),
+					).ScrollbarInsets(style.Pad(2, 0, 2, 0)).Children(renderItems)
 				} else {
 					renderItems()
 				}
 
-				ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-				ui.Text(c, s.tr("All agents covers newly added agents automatically.")).
-					FontSize(10.5).LineHeight(1.35).TextColor(p.TextSubtle).Padding(0, 2)
+				ui.Box().Style(
+					style.Width(style.Fill), style.Height(1),
+					style.Background(s.palColor(func(pal palette) style.Color { return pal.BorderSubtle })),
+				)
+				ui.Text(s.trSig("All agents covers newly added agents automatically.")).Style(
+					style.FontSize(10.5), style.LineHeight(1.35),
+					style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+					style.Padding(0, 2),
+				)
 			})
 		})
-	})
+	}, ui.Placement{Side: ui.SideBottom, Align: style.End, Offset: 6})
 }

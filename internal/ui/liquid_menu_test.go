@@ -3,7 +3,6 @@ package ui
 import (
 	"image"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -94,8 +93,8 @@ func TestComposerEditMenuFollowsLanguageAndEditsText(t *testing.T) {
 	s := demoDesktop()
 	s.snapshot.Approvals = nil
 	v := s.session(s.selected)
-	v.draft = "Draft text"
-	tt := ui.NewTester(s.view, 1280, 860)
+	v.setDraft("Draft text")
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	openMenu := func() {
 		t.Helper()
@@ -109,13 +108,15 @@ func TestComposerEditMenuFollowsLanguageAndEditsText(t *testing.T) {
 		{"en", "Paste", "Select All"},
 		{"zh-Hans", "粘贴", "全选"},
 	} {
-		s.prefs.Language = lang.tag
+		viewContext.Post(func() { s.setLanguagePref(lang.tag) })
 		tt.SetLocale(lang.tag)
 		openMenu()
-		if !tt.HasText(lang.paste) || !slices.Contains(tt.Menu(), lang.selectAll) {
-			t.Fatalf("expected the in-window edit menu in %s, got %q", lang.tag, tt.Menu())
+		for _, label := range []string{lang.paste, lang.selectAll} {
+			if _, ok := tt.AccessByRole(ui.RoleMenuItem, label); !ok {
+				t.Fatalf("expected the in-window edit menu item %q in %s, got %q", label, lang.tag, tt.Texts())
+			}
 		}
-		tt.CloseMenu()
+		tt.Key(0, ui.KeyEscape)
 	}
 	tt.SetClipboard("新的草稿")
 	openMenu()
@@ -124,17 +125,21 @@ func TestComposerEditMenuFollowsLanguageAndEditsText(t *testing.T) {
 		want = append(want, "撤销", "删除")
 	}
 	for _, label := range want {
-		if !slices.Contains(tt.Menu(), label) {
-			t.Fatalf("missing %q in %q", label, tt.Menu())
+		if _, ok := tt.AccessByRole(ui.RoleMenuItem, label); !ok {
+			t.Fatalf("missing edit menu item %q in %q", label, tt.Texts())
 		}
 	}
-	if err := tt.ChooseMenuItem("全选"); err != nil {
-		t.Fatal(err)
+	selectAll, _ := tt.AccessByRole(ui.RoleMenuItem, "全选")
+	if selectAll.Disabled {
+		t.Fatal("expected Select All to be enabled with a nonempty draft")
 	}
+	tt.ClickAt(selectAll.Bounds.Center())
 	openMenu()
-	if err := tt.ChooseMenuItem("粘贴"); err != nil {
-		t.Fatal(err)
+	paste, ok := tt.AccessByRole(ui.RoleMenuItem, "粘贴")
+	if !ok || paste.Disabled {
+		t.Fatalf("expected Paste to be enabled with clipboard text, got %q", tt.Texts())
 	}
+	tt.ClickAt(paste.Bounds.Center())
 	if v.draft != "新的草稿" {
 		t.Fatalf("paste should replace the selected draft, got %q", v.draft)
 	}
@@ -175,7 +180,7 @@ func TestLiquidContextMenuRendersAndExecutesActions(t *testing.T) {
 			}
 			tt.Advance(220 * time.Millisecond)
 			if r, ok := tt.Find("仅看此项目"); ok {
-				tt.Move(r.X+r.W/2, r.Y+r.H/2)
+				tt.MoveTo(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2})
 				tt.Advance(80 * time.Millisecond)
 			}
 
@@ -309,15 +314,23 @@ func TestTextSelectionColorAndRightClickPreservesSelection(t *testing.T) {
 	if !ok1 || !ok2 || !okU {
 		t.Fatalf("missing test paragraphs: ok1=%v ok2=%v okU=%v texts=%v", ok1, ok2, okU, tt.Texts())
 	}
+	menuItem := func(label string) ui.AccessInfo {
+		t.Helper()
+		item, ok := tt.AccessByRole(ui.RoleMenuItem, label)
+		if !ok || item.Disabled || item.Bounds.Empty() {
+			t.Fatalf("expected enabled selection menu item %q, texts=%v", label, tt.Texts())
+		}
+		return item
+	}
 
 	imgBase := tt.Image()
 	baseB1, _ := countSelectionPixels(imgBase, r1)
 	baseB2, _ := countSelectionPixels(imgBase, r2)
 
 	// Drag-select across both paragraphs.
-	tt.Press(r1.X+40, r1.Y+r1.H/2)
-	tt.Move(r2.X+140, r2.Y+r2.H/2)
-	tt.Release(r2.X+140, r2.Y+r2.H/2)
+	tt.Press(ui.Point{X: r1.X + 40, Y: r1.Y + r1.H/2}, 0)
+	tt.MoveTo(ui.Point{X: r2.X + 140, Y: r2.Y + r2.H/2})
+	tt.Release(ui.Point{X: r2.X + 140, Y: r2.Y + r2.H/2})
 	tt.Frame()
 
 	imgDrag := tt.Image()
@@ -329,10 +342,9 @@ func TestTextSelectionColorAndRightClickPreservesSelection(t *testing.T) {
 	}
 
 	// Right-click inside selected paragraph -> opens Liquid Glass menu AND preserves blue highlight!
-	tt.RightClickAt(r1.X+60, r1.Y+r1.H/2)
-	if !tt.HasText("复制") || !tt.HasText("复制全文") {
-		t.Fatalf("expected Liquid Glass selection menu (复制 / 复制全文) on right-click, texts=%v", tt.Texts())
-	}
+	tt.RightClickAt(ui.Point{X: r1.X + 60, Y: r1.Y + r1.H/2})
+	menuItem("复制")
+	menuItem("复制全文")
 	imgMenu1 := tt.Image()
 	mb1, my1 := countSelectionPixels(imgMenu1, r1)
 	mb2, my2 := countSelectionPixels(imgMenu1, r2)
@@ -342,10 +354,8 @@ func TestTextSelectionColorAndRightClickPreservesSelection(t *testing.T) {
 	}
 
 	// Second right-click near the end of paragraph -> menu stays open & selection stays highlighted!
-	tt.RightClickAt(r1.X+r1.W-4, r1.Y+r1.H/2)
-	if !tt.HasText("复制") {
-		t.Fatalf("expected selection menu to remain open on repeated right-click, texts=%v", tt.Texts())
-	}
+	tt.RightClickAt(ui.Point{X: r1.X + r1.W - 4, Y: r1.Y + r1.H/2})
+	copySelection := menuItem("复制")
 	imgMenu2 := tt.Image()
 	rb1, _ := countSelectionPixels(imgMenu2, r1)
 	rb2, _ := countSelectionPixels(imgMenu2, r2)
@@ -354,9 +364,7 @@ func TestTextSelectionColorAndRightClickPreservesSelection(t *testing.T) {
 	}
 
 	// Click "复制" -> copies multi-paragraph selection, closes menu, and STILL preserves selection highlight!
-	if err := tt.Click("复制"); err != nil {
-		t.Fatalf("click 复制 from selection menu: %v", err)
-	}
+	tt.ClickAt(copySelection.Bounds.Center())
 	if tt.HasText("复制全文") {
 		t.Fatal("expected selection menu to close after clicking 复制")
 	}
@@ -371,11 +379,11 @@ func TestTextSelectionColorAndRightClickPreservesSelection(t *testing.T) {
 		t.Fatalf("expected selection highlight kept after KeepFocus copy (r1 %d->%d, r2 %d->%d)", baseB1, cb1, baseB2, cb2)
 	}
 
-	// 3. Standalone .Selectable() user message bubble keeps highlight on right-click and copies selection.
+	// 3. A selectable user message bubble keeps highlight on right-click and copies selection.
 	imgBeforeUser := tt.Image()
-	tt.Press(ru.X+28, ru.Y+ru.H/2)
-	tt.Move(ru.X+140, ru.Y+ru.H/2)
-	tt.Release(ru.X+140, ru.Y+ru.H/2)
+	tt.Press(ui.Point{X: ru.X + 28, Y: ru.Y + ru.H/2}, 0)
+	tt.MoveTo(ui.Point{X: ru.X + 140, Y: ru.Y + ru.H/2})
+	tt.Release(ui.Point{X: ru.X + 140, Y: ru.Y + ru.H/2})
 	tt.Frame()
 	imgUserDrag := tt.Image()
 	ubDiff := countRegionDiffPixels(imgBeforeUser, imgUserDrag, ru)
@@ -385,19 +393,16 @@ func TestTextSelectionColorAndRightClickPreservesSelection(t *testing.T) {
 	}
 
 	tt.SetClipboard("")
-	tt.RightClickAt(ru.X+70, ru.Y+ru.H/2)
-	if !tt.HasText("复制") || !tt.HasText("复制全文") {
-		t.Fatalf("expected selection menu on right-clicked user bubble, texts=%v", tt.Texts())
-	}
+	tt.RightClickAt(ui.Point{X: ru.X + 70, Y: ru.Y + ru.H/2})
+	copySelection = menuItem("复制")
+	menuItem("复制全文")
 	imgUserMenu := tt.Image()
 	ubMenuDiff := countRegionDiffPixels(imgBeforeUser, imgUserMenu, ru)
 	_, uyMenu := countSelectionPixels(imgUserMenu, ru)
 	if ubMenuDiff < ubDiff*9/10 || uyMenu > 0 {
 		t.Fatalf("user bubble lost highlight on right-click (menuDiff=%d dragDiff=%d yellow=%d)", ubMenuDiff, ubDiff, uyMenu)
 	}
-	if err := tt.Click("复制"); err != nil {
-		t.Fatalf("click 复制 on user bubble selection menu: %v", err)
-	}
+	tt.ClickAt(copySelection.Bounds.Center())
 	if got := tt.Clipboard(); got == "" || !strings.Contains(userPrompt, got) || len(got) >= len(userPrompt) {
 		t.Fatalf("expected partial selected substring from user bubble, got %q", got)
 	}
@@ -446,11 +451,11 @@ func TestSelectionAddToConversationAnnotationsFlow(t *testing.T) {
 		},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1000*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1000*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
 
 	r1, ok1 := tt.Find(para1)
@@ -460,8 +465,8 @@ func TestSelectionAddToConversationAnnotationsFlow(t *testing.T) {
 	}
 
 	// While dragging with primary button held down, floating pill must stay hidden.
-	tt.Press(r1.X+16, r1.Y+r1.H/2)
-	tt.Move(r1.X+180, r1.Y+r1.H/2)
+	tt.Press(ui.Point{X: r1.X + 16, Y: r1.Y + r1.H/2}, 0)
+	tt.MoveTo(ui.Point{X: r1.X + 180, Y: r1.Y + r1.H/2})
 	tt.Frame()
 	if !s.primaryPointerDown {
 		t.Fatal("expected primaryPointerDown true during drag")
@@ -471,7 +476,7 @@ func TestSelectionAddToConversationAnnotationsFlow(t *testing.T) {
 	}
 
 	// On release, floating pill appears with "添加到对话" and "复制".
-	tt.Release(r1.X+180, r1.Y+r1.H/2)
+	tt.Release(ui.Point{X: r1.X + 180, Y: r1.Y + r1.H/2})
 	tt.Frame()
 	if s.primaryPointerDown {
 		t.Fatal("expected primaryPointerDown false after release")
@@ -495,17 +500,16 @@ func TestSelectionAddToConversationAnnotationsFlow(t *testing.T) {
 	}
 
 	// Select text in paragraph 2 and add via right-click selection menu.
-	tt.Press(r2.X+16, r2.Y+r2.H/2)
-	tt.Move(r2.X+190, r2.Y+r2.H/2)
-	tt.Release(r2.X+190, r2.Y+r2.H/2)
+	tt.Press(ui.Point{X: r2.X + 16, Y: r2.Y + r2.H/2}, 0)
+	tt.MoveTo(ui.Point{X: r2.X + 190, Y: r2.Y + r2.H/2})
+	tt.Release(ui.Point{X: r2.X + 190, Y: r2.Y + r2.H/2})
 	tt.Frame()
-	tt.RightClickAt(r2.X+80, r2.Y+r2.H/2)
-	if !tt.HasText("添加到对话") {
+	tt.RightClickAt(ui.Point{X: r2.X + 80, Y: r2.Y + r2.H/2})
+	addFromMenu, ok := tt.AccessByRole(ui.RoleMenuItem, "添加到对话")
+	if !ok || addFromMenu.Disabled || addFromMenu.Bounds.Empty() {
 		t.Fatalf("expected '添加到对话' inside right-click selection menu, texts=%v", tt.Texts())
 	}
-	if err := tt.Click("添加到对话"); err != nil {
-		t.Fatalf("click context menu 添加到对话: %v", err)
-	}
+	tt.ClickAt(addFromMenu.Bounds.Center())
 	if !tt.HasText("2 条注释") {
 		t.Fatalf("expected composer badge '2 条注释', texts=%v", tt.Texts())
 	}
@@ -544,7 +548,7 @@ func TestSelectionAddToConversationAnnotationsFlow(t *testing.T) {
 	}
 
 	// Type follow-up text and click Send -> serializes blockquote + text into Run.Input and clears annotations.
-	v.draft = "请帮我优化这段逻辑"
+	viewContext.Post(func() { v.setDraft("请帮我优化这段逻辑") })
 	tt.Frame()
 	if err := tt.Click("发送"); err != nil {
 		t.Fatalf("click 发送: %v", err)
@@ -564,10 +568,10 @@ func TestSelectionAddToConversationAnnotationsFlow(t *testing.T) {
 	}
 
 	// Settle finite animations cleanly back to 0 FPS idle.
-	for elapsed := time.Duration(0); tt.FramePending() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
-		tt.Advance(16 * time.Millisecond)
+	for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 1200*time.Millisecond; elapsed += 16 * time.Millisecond {
+		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected 0 FPS idle after annotation send transition settles")
 	}
 }

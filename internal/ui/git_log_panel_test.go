@@ -230,7 +230,7 @@ func TestGitLogBottomDrawerIntelliJUXAndVisuals(t *testing.T) {
 			pv := s.panel(th.ID)
 			seedDemoGitLog(pv, th)
 
-			tt := ui.NewTester(s.view, 1420, 880)
+			tt, viewContext := newUITesterWithContext(s.view, 1420, 880)
 			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
@@ -263,7 +263,7 @@ func TestGitLogBottomDrawerIntelliJUXAndVisuals(t *testing.T) {
 			}
 
 			// 3. Strictly 0 FPS at rest.
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatal("expected Git Log bottom drawer settled strictly at 0 FPS")
 			}
 
@@ -297,7 +297,10 @@ func TestGitLogBottomDrawerIntelliJUXAndVisuals(t *testing.T) {
 			if !tt.HasText("Soft") || !tt.HasText("Mixed") || !tt.HasText("Hard") || !tt.HasText(s.tr("Apply reset")) {
 				t.Fatalf("expected Soft/Mixed/Hard reset selector card, visible=%v", tt.Texts())
 			}
-			pv.gitLog.closeInlineForms()
+			viewContext.Post(func() {
+				pv.gitLog.closeInlineForms()
+				pv.bumpGitLog()
+			})
 			tt.Frame()
 
 			// 5. Clicking a local branch in the Branches sidebar filters the log and shows the active branch chip.
@@ -334,13 +337,16 @@ func TestGitLogBottomDrawerIntelliJUXAndVisuals(t *testing.T) {
 			}
 
 			// 7. Commit file diff mode renders editor.DiffView cleanly and Back returns to changed files.
-			pv.gitLog.selectedHash = pv.gitLog.commits[0].Hash
 			oldBuf := editor.NewBuffer("package ui\n\nfunc oldGraph() {}\n")
 			newBuf := editor.NewBuffer("package ui\n\nfunc paintGitGraphCell() {}\n")
 			oldBuf.SetLanguage(editor.LanguageFor("internal/ui/git_log_graph.go"))
 			newBuf.SetLanguage(editor.LanguageFor("internal/ui/git_log_graph.go"))
-			pv.gitLog.diffFilePath = "internal/ui/git_log_graph.go"
-			pv.gitLog.diffState = &editor.DiffState{Old: oldBuf, New: newBuf, Font: ui.Font{Size: 12.5}, Wrap: true}
+			viewContext.Post(func() {
+				pv.gitLog.selectedHash = pv.gitLog.commits[0].Hash
+				pv.gitLog.diffFilePath = "internal/ui/git_log_graph.go"
+				pv.gitLog.diffState = &editor.DiffState{Old: oldBuf, New: newBuf, Font: editor.Font{Size: 12.5}, Wrap: true}
+				pv.bumpGitLog()
+			})
 			tt.Frame()
 			if _, ok := tt.AccessByRole(ui.RoleButton, s.tr("Back to commit files")); !ok {
 				t.Fatal("expected Back to commit files button in commit file diff mode")
@@ -353,7 +359,7 @@ func TestGitLogBottomDrawerIntelliJUXAndVisuals(t *testing.T) {
 			if pv.gitLog.diffFilePath != "" {
 				t.Fatalf("expected diffFilePath cleared after clicking Back, got %q", pv.gitLog.diffFilePath)
 			}
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatal("expected 0 FPS after interactive Git Log transitions")
 			}
 		})

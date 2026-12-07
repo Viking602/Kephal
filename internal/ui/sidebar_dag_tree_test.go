@@ -2,6 +2,7 @@ package ui
 
 import (
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -114,12 +115,53 @@ func TestTerminalSidebarGroupsOrphanDAGRuns(t *testing.T) {
 	}
 }
 
+func TestSidebarDAGSectionKeepsEntranceProgressOnRunRefresh(t *testing.T) {
+	s := dagTreeFixture()
+	d := &s.workbench.dag
+	d.runs = nil
+	tt, post := newTesterWithPost(func() {
+		s.initViewReactive(ui.Current())
+		ui.Dynamic(func() {
+			_ = s.wbRx().dagRev.Get()
+			s.renderSidebarDAGSections(s.terminalSidebarDAGTree())
+		})
+	}, 280, 420)
+	tt.Frame()
+	post(func() {
+		d.runs = []store.DAGRunRecord{{ID: "run-a", State: string(tern.RunRunning)}}
+		s.bumpDAG()
+	})
+	tt.Frame()
+	if d.dagSidebarSectionAnim.current != 0 || !tt.FrameRequested() {
+		t.Fatalf("section entrance must start at zero and schedule a frame, progress=%.3f pending=%v",
+			d.dagSidebarSectionAnim.current, tt.FrameRequested())
+	}
+	tt.Advance(64 * time.Millisecond)
+	mid := d.dagSidebarSectionAnim.current
+	if mid <= 0 || mid >= 1 {
+		t.Fatalf("expected a mid-entrance frame, progress=%.3f", mid)
+	}
+	post(func() {
+		d.runs = append(d.runs, store.DAGRunRecord{ID: "run-b", State: string(tern.RunRunning)})
+		s.bumpDAG()
+	})
+	tt.Frame()
+	if got := d.dagSidebarSectionAnim.current; got < mid || got >= 1 {
+		t.Fatalf("refresh interrupted the entrance, before=%.3f after=%.3f", mid, got)
+	}
+	tt.Advance(uiMotionDur)
+	if d.dagSidebarSectionAnim.current != 1 || tt.FrameRequested() {
+		t.Fatalf("section entrance did not settle, progress=%.3f pending=%v",
+			d.dagSidebarSectionAnim.current, tt.FrameRequested())
+	}
+}
+
 func TestTerminalSidebarFinishedDAGRunMovesToHistory(t *testing.T) {
 	s := dagTreeFixture()
 	// A finished run whose caller tab is closed still lands in the global history.
 	s.workbench.dag.runs = append(s.workbench.dag.runs,
 		store.DAGRunRecord{ID: "dag-old", WorkflowName: "旧终端流", State: string(tern.RunCompleted), CallerPaneID: "cli:vpty-closed:1"})
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, post := newTesterWithPost(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	tt.Frame()
@@ -136,12 +178,15 @@ func TestTerminalSidebarFinishedDAGRunMovesToHistory(t *testing.T) {
 	}
 
 	// The live run completes: it leaves the live list and joins its tab's history.
-	s.workbench.dag.runs[0].State = string(tern.RunCompleted)
+	post(func() {
+		s.workbench.dag.runs[0].State = string(tern.RunCompleted)
+		s.bumpDAG()
+	})
+	tt.Frame()
 	tree = s.terminalSidebarDAGTree()
 	if len(tree.byCaller) != 0 || len(tree.historyByCaller["cli:vpty-main"]) != 2 || len(tree.history) != 1 {
 		t.Fatalf("completed run must move to its tab history, byCaller=%+v tabHistory=%+v history=%+v", tree.byCaller, tree.historyByCaller, tree.history)
 	}
-	tt.Frame()
 	if !tt.HasText("DAG 编排运行 · 0") || !tt.HasText("DAG 历史 · 1") {
 		t.Fatalf("expected the tab group (0 live) and the global history, texts=%v", tt.Texts())
 	}

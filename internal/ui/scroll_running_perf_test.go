@@ -1,26 +1,28 @@
 package ui
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
 	"kephal/internal/domain"
 	"kephal/internal/ui/kubai"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 func TestActiveRunSpinnersAndIconsArePaintOnly(t *testing.T) {
 	s := demoDesktop()
 	builds := 0
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := ui.NewTester(func() {
 		builds++
-		_, p := s.applyTheme(c)
-		ui.Row(c).Gap(8).Children(func() {
-			v1SpinningLoaderIcon(c, "spin-test", 14, p.RunAccent, false)
-			v1LiveStepIcon(c, "step-test", kubai.Brain(), 14, p.RunAccent, false)
-			v1SubagentAvatar(c, p, "sub-test", "codex", subagentInfo{IsRunning: true}, 24, false)
-			paintSpinningIcon(c, "custom-spin", kubai.LoaderCircle(), 14, 14, p.TextMuted, time.Second, false)
+		_, p := s.applyTheme()
+		ui.Row().Style(style.Gap(8)).Children(func() {
+			v1SpinningLoaderIcon("spin-test", 14, p.RunAccent, false)
+			v1LiveStepIcon("step-test", kubai.Brain(), 14, p.RunAccent, false)
+			v1SubagentAvatar(p, "sub-test", "codex", subagentInfo{IsRunning: true}, 24, false)
+			paintSpinningIcon("custom-spin", kubai.LoaderCircle(), 14, 14, p.TextMuted, time.Second, false)
 		})
 	}, 400, 120)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -38,27 +40,43 @@ func TestActiveRunSpinnersAndIconsArePaintOnly(t *testing.T) {
 func TestLiveShimmerPacesRebuildsAndSleepsDuringRest(t *testing.T) {
 	s := demoDesktop()
 	builds := 0
-	tt := ui.NewTester(func(c *ui.Context) {
+	var now func() time.Time
+	tt := ui.NewTesterWith(func() {
 		builds++
-		_, p := s.applyTheme(c)
-		ui.Box(c).Children(func() {
-			liveText(c, "live-lbl", "正在测试", true, false).FontSize(12.5).TextColor(p.Text)
+		now = ui.Current().Now
+		_, p := s.applyTheme()
+		ui.Box().Children(func() {
+			liveText("live-lbl", "正在测试", true, false).Style(style.FontSize(12.5), style.TextColor(p.Text))
 		})
-	}, 320, 80)
+	}, 320, 80, ui.TesterOptions{Now: time.Unix(0, 0)})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	// Let the 280ms fade-in settle first.
 	tt.Advance(400 * time.Millisecond)
 
-	startBuilds := builds
+	startBuilds, startFrames := builds, tt.Stats().Frames
 	tt.Advance(liveShimmerPeriod) // one full 2.4s cycle (1.488s sweep + 0.912s rest)
-	cycleBuilds := builds - startBuilds
+	if cycleFrames := tt.Stats().Frames - startFrames; cycleFrames < 40 || cycleFrames > 70 {
+		t.Fatalf("liveText rendered %d frames per cycle, expected a sweep paced at ~30 FPS", cycleFrames)
+	}
+	if builds != startBuilds {
+		t.Fatalf("shimmer rebuilt the view %d times", builds-startBuilds)
+	}
 
-	// Previously c.AnimationFrame() rebuilt ~144-1200 times per 2.4s cycle depending on
-	// display Hz (240-500Hz). With 30 FPS c.After + rest sleep, a full 2.4s cycle must
-	// stay around ~45-55 builds and strictly well below 60 FPS continuous (144).
-	if cycleBuilds <= 0 || cycleBuilds > 70 {
-		t.Fatalf("liveText rebuilds over 1 full 2.4s cycle = %d, expected paced ~45..60 (<= 70)", cycleBuilds)
+	// The mask is stationary during the rest, and the sweep resumes after it.
+	toRest := 0.8 - liveShimmerPhaseAt(now())
+	if toRest < 0 {
+		toRest++
+	}
+	tt.Advance(time.Duration(float64(toRest) * float64(liveShimmerPeriod)))
+	restFrames, restImage := tt.Stats().Frames, tt.Image()
+	tt.Advance(250 * time.Millisecond)
+	if tt.Stats().Frames != restFrames || !bytes.Equal(restImage.Pix, tt.Image().Pix) {
+		t.Fatal("shimmer must sleep through the rest phase")
+	}
+	tt.Advance(900 * time.Millisecond)
+	if bytes.Equal(restImage.Pix, tt.Image().Pix) {
+		t.Fatal("expected the next sweep to change the rendered mask")
 	}
 }
 

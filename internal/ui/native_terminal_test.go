@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"kephal/internal/app"
@@ -20,6 +21,7 @@ import (
 func TestNativeTerminalSidebarDocking(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Language, s.prefs.BottomTab = "en", 1
+	s.prefs.Appearance = "light"
 	s.prefs.ShowWorkspace, s.page = true, wsPageTerminal
 	thread := domain.Thread{ID: "thr-1", ProjectID: "proj-1"}
 	pv := s.panel(thread.ID)
@@ -34,13 +36,14 @@ func TestNativeTerminalSidebarDocking(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("system", false, c.Preferences())
-		if s.prefs.ShowWorkspace && s.page == wsPageTerminal {
-			s.terminalPanel(c, p, thread, pv)
-		} else {
-			s.terminalBody(c, p, thread, pv, "terminal-view", false, terminalWorkspace)
-		}
+	tt, post := newTesterWithPost(func() {
+		rx := s.rxInit()
+		p := s.palPeek()
+		ui.Show(func() bool { return rx.showWorkspace.Get() && rx.page.Get() == wsPageTerminal }, func() {
+			s.terminalPanel(p, thread, pv)
+		}, func() {
+			s.terminalBody(p, thread, pv, "terminal-view", false, terminalWorkspace)
+		})
 	}, 620, 300)
 	tt.Frame()
 	tt.Frame()
@@ -79,20 +82,24 @@ func TestNativeTerminalSidebarDocking(t *testing.T) {
 		t.Fatal("toolbar did not open built-in terminal appearance")
 	}
 	// Switching to full workspace terminal surface restores the split panes cleanly.
-	s.settings = false
-	s.prefs.ShowWorkspace = false
+	post(func() {
+		s.setSettingsOpen(false)
+		s.setShowWorkspace(false)
+	})
 	tt.Frame()
 	if !tt.HasText("build log") || !tt.HasText("Split right") || !tt.HasText("Split below") || tt.HasText(directory) ||
 		tt.HasText("Pane 2") || tt.HasText("Stop terminal") {
 		t.Fatalf("workspace terminal surface did not restore the existing split: %v", tt.Texts())
 	}
 	// A finished active pane must never offer to restart another live pane.
-	s.settings = false
-	s.prefs.ShowWorkspace, s.page = true, wsPageTerminal
 	if err := v.apply(terminal.Frame{Sequence: 2, BaseSequence: 1, Active: 2,
 		Panes: []terminal.PaneFrame{{ID: 2, Title: directory, Ended: true, ExitCode: 7, Size: size}}}); err != nil {
 		t.Fatal(err)
 	}
+	post(func() {
+		s.setShowWorkspace(true)
+		v.bumpRev()
+	})
 	tt.Frame()
 	if !tt.HasText("Exit 7") || tt.HasText("Reopen terminal") {
 		t.Fatalf("unexpected partially exited terminal: %v", tt.Texts())
@@ -101,6 +108,7 @@ func TestNativeTerminalSidebarDocking(t *testing.T) {
 		Panes: []terminal.PaneFrame{{ID: 1, Ended: true, Size: size}}}); err != nil {
 		t.Fatal(err)
 	}
+	post(v.bumpRev)
 	tt.Frame()
 	if !tt.HasText("Reopen terminal") {
 		t.Fatal("all shells exited without a way to reopen the terminal")
@@ -116,10 +124,14 @@ func TestNativeTerminalSidebarToolbar(t *testing.T) {
 		t.Run(mode.name, func(t *testing.T) {
 			s := demoDesktop()
 			s.prefs.Language = "zh-Hans"
+			s.prefs.Appearance = mode.name
+			s.prefs.ReduceMotion = true
 			s.prefs.ShowWorkspace, s.page = true, wsPageTerminal
 			s.wsOpenTabs = []int{wsPageFiles, wsPageTerminal}
 			s.prefs.TerminalAppearance.BackgroundTransparency = terminalPercent{Set: true, Value: 81}
 			thread := domain.Thread{ID: "toolbar-thread", Branch: "feature/terminal-toolbar-long-branch"}
+			s.selected = thread.ID
+			s.snapshot.Threads = []domain.Thread{thread}
 			v := &nativeTerminalView{
 				ctx: context.Background(), panes: make(map[int]*terminalViewport), queue: make(chan terminalRequest, 32),
 			}
@@ -135,11 +147,11 @@ func TestNativeTerminalSidebarToolbar(t *testing.T) {
 			s.panel(thread.ID).terminal = v
 			p := resolvePalette("spring-missive", mode.dark, ui.Preferences{})
 			p.Wallpaper = presetWallpaperBitmap("alpine-dusk", true)
-			tt := ui.NewTester(func(c *ui.Context) {
-				c.SetTheme(themeConfigFor("spring-missive").Theme(mode.dark))
-				ui.Box(c).Fill().Draw(func(pt *ui.Painter, r ui.Rect) {
+			tt, post := newTesterWithPost(func() {
+				s.initViewReactive(ui.Current())
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Draw(func(pt *ui.Painter, r ui.Rect) {
 					drawThemeBackdropRounded(pt, r, p, 0)
-				}).Children(func() { s.workspace(c, p, thread, false) })
+				}).Children(func() { s.workspace(func() bool { return false }) })
 			}, width, height)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
@@ -149,7 +161,11 @@ func TestNativeTerminalSidebarToolbar(t *testing.T) {
 				t.Fatalf("terminal toolbar overflows or overlaps at %d DIP: status %+v, settings %+v",
 					width, status, settings.Bounds)
 			}
-			thread.Branch = "main"
+			post(func() {
+				thread.Branch = "main"
+				s.snapshot.Threads = []domain.Thread{thread}
+				s.syncThreadsSignals()
+			})
 			tt.Frame()
 			saveShotIfRequested(t, "right-terminal-toolbar-"+mode.name, tt.Image())
 
@@ -157,6 +173,7 @@ func TestNativeTerminalSidebarToolbar(t *testing.T) {
 				Panes: []terminal.PaneFrame{{ID: 1, Size: size, Ended: true}}}); err != nil {
 				t.Fatal(err)
 			}
+			post(v.bumpRev)
 			tt.Frame()
 			if !tt.HasText("已退出") || tt.HasText(s.tr("Attached")) || !tt.HasText("重新打开终端") {
 				t.Fatalf("unexpected toolbar after the shell exits: %v", tt.Texts())
@@ -243,11 +260,11 @@ func TestNativeTerminalDrawsImagesAndSplit(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := demoDesktop()
+	s.prefs.Appearance = "light"
 	tb := app.TernTab{BlockID: "vpty-test"}
 	s.cliPTYView(tb.BlockID).term = v
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("system", false, c.Preferences())
-		s.cliBuiltinTerminalViewport(c, p, tb)
+	tt, post := newTesterWithPost(func() {
+		s.cliBuiltinTerminalViewport(tb)
 	}, 640, 260)
 	tt.Frame()
 	tt.Frame()
@@ -270,8 +287,16 @@ func TestNativeTerminalDrawsImagesAndSplit(t *testing.T) {
 	}
 	right := v.panes[2]
 	if runtime.GOOS == "darwin" {
-		label, _ := tt.Find("Text pane")
-		left, top := int(label.X+2*right.cellW), 29
+		var grid ui.Rect
+		for _, node := range tt.AccessAll() {
+			if node.Name == s.tr("Terminal") && node.Bounds.X > grid.X {
+				grid = node.Bounds
+			}
+		}
+		if grid.W == 0 {
+			t.Fatal("missing the right terminal grid")
+		}
+		left, top := int(grid.X+5+2*right.cellW), int(grid.Y+3)
 		colored := false
 		for y := top; y < top+int(right.cellH); y++ {
 			for x := left; x < left+int(2*right.cellW); x++ {
@@ -282,7 +307,7 @@ func TestNativeTerminalDrawsImagesAndSplit(t *testing.T) {
 			}
 		}
 		if !colored {
-			t.Fatal("the joined emoji was not painted with its color font")
+			t.Fatalf("the joined emoji was not painted with its color font at (%d,%d)", left, top)
 		}
 	}
 	tt.Type("中文")
@@ -304,6 +329,7 @@ func TestNativeTerminalDrawsImagesAndSplit(t *testing.T) {
 		Layout: &terminal.Layout{Split: 1, Vertical: true, Ratio: 0.6, A: &terminal.Layout{Pane: 1}, B: &terminal.Layout{Pane: 2}}}); err != nil {
 		t.Fatal(err)
 	}
+	post(v.bumpRev)
 	tt.Frame()
 	a, _ := tt.Find("Image pane")
 	b, _ := tt.Find("Text pane")
@@ -317,6 +343,7 @@ func TestNativeTerminalDrawsImagesAndSplit(t *testing.T) {
 	if len(v.display.Load().panes) != 1 {
 		t.Fatal("removed split retained its viewport data")
 	}
+	post(v.bumpRev)
 	tt.Frame()
 	if tt.HasText("Text pane") {
 		t.Fatal("single CLI pane should not repeat its title below the tab header")
@@ -393,9 +420,9 @@ func TestPagedHistoryGlyphCacheAndBoxDrawing(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := demoDesktop()
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("system", false, c.Preferences())
-		s.nativeTerminal(c, p, v, terminalWorkspace).Fill()
+	s.prefs.Appearance = "light"
+	tt := ui.NewTester(func() {
+		s.nativeTerminal(v, terminalWorkspace)
 	}, 320, 180)
 	tt.Frame()
 	tt.Frame()
@@ -478,7 +505,7 @@ func TestCLITerminalHidesRedundantHeaderAndSyncsLiveTitle(t *testing.T) {
 	}
 	s.cliPTYView("vpty-live-1").term = v
 
-	tt := ui.NewTester(s.view, 1280, 760)
+	tt, post := newTesterWithPost(s.view, 1280, 760)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
@@ -496,7 +523,7 @@ func TestCLITerminalHidesRedundantHeaderAndSyncsLiveTitle(t *testing.T) {
 		t.Fatalf("expected Terminal grid, CLI header badge, and consolidated split buttons (grid=%v hdr=%v splitR=%v splitB=%v)",
 			okGrid, okHdr, okSplitR, okSplitB)
 	}
-	if _, ok := tt.Access("Close pane"); ok {
+	if _, ok := tt.AccessNamed("Close pane"); ok {
 		t.Fatal("single-pane CLI terminal must not render multi-pane Close pane control")
 	}
 	if diff := splitRightRect.Y + splitRightRect.H/2 - (hdrBadgeRect.Y + hdrBadgeRect.H/2); diff < -6 || diff > 6 {
@@ -574,6 +601,10 @@ func TestCLITerminalHidesRedundantHeaderAndSyncsLiveTitle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	post(func() {
+		v.bumpRev()
+		s.bumpCLITerm()
+	})
 	tt.Frame()
 	vimCount := 0
 	for _, txt := range tt.Texts() {
@@ -594,6 +625,10 @@ func TestCLITerminalHidesRedundantHeaderAndSyncsLiveTitle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	post(func() {
+		v.bumpRev()
+		s.bumpCLITerm()
+	})
 	tt.Frame()
 	fallbackCount := 0
 	for _, txt := range tt.Texts() {
@@ -622,6 +657,10 @@ func TestCLITerminalHidesRedundantHeaderAndSyncsLiveTitle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	post(func() {
+		v.bumpRev()
+		s.bumpCLITerm()
+	})
 	tt.Frame()
 	if !tt.HasText("2 panes") {
 		t.Fatalf("expected '2 panes' badge in CLI header when split, texts=%v", tt.Texts())
@@ -646,12 +685,13 @@ func TestCLITerminalHidesRedundantHeaderAndSyncsLiveTitle(t *testing.T) {
 func TestNativeTerminalCursorBlinksWhenFocusedAndStopsUnderReduceMotion(t *testing.T) {
 	s := demoDesktop()
 	s.prefs.Language = "en"
+	s.prefs.Theme = "nebula-glass"
 	s.prefs.ReduceMotion = false
 	s.prefs.TerminalAppearance = terminalAppearancePrefs{
-		Background:    ui.RGB(18, 22, 34),
-		Foreground:    ui.RGB(235, 240, 250),
+		Background:    style.RGB(18, 22, 34),
+		Foreground:    style.RGB(235, 240, 250),
 		CursorShape:   cursorBar,
-		CursorColor:   ui.RGB(0, 220, 90),
+		CursorColor:   style.RGB(0, 220, 90),
 		CursorOpacity: terminalPercent{Set: true, Value: 100},
 	}
 	v := &nativeTerminalView{
@@ -686,10 +726,8 @@ func TestNativeTerminalCursorBlinksWhenFocusedAndStopsUnderReduceMotion(t *testi
 		return false
 	}
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		p := resolvePalette("nebula-glass", true, c.Preferences())
-		p.ReduceMotion = s.reduceMotion(c)
-		s.nativeTerminal(c.Key("blink-term"), p, v, terminalCLI).Fill()
+	tt, post := newTesterWithPost(func() {
+		s.nativeTerminal(v, terminalCLI).Key("blink-term")
 	}, 260, 120)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
@@ -727,7 +765,7 @@ func TestNativeTerminalCursorBlinksWhenFocusedAndStopsUnderReduceMotion(t *testi
 	}
 
 	// Under ReduceMotion, cursor remains steady ON without blinking off.
-	s.prefs.ReduceMotion = true
+	post(func() { s.setReduceMotionPref(true) })
 	tt.Frame()
 	tt.Advance(550 * time.Millisecond)
 	if !hasCursorPixels(tt.Image()) {

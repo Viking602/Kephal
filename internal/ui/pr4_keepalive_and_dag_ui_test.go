@@ -197,7 +197,7 @@ func TestFreshInstallDAGIsEmptyAndDoesNotAutoAttachCompletedRuns(t *testing.T) {
 	s.workbench.ternLoaded = true
 	s.setWorkbenchMode(workbenchDAG)
 
-	tt := ui.NewTester(s.view, 1440, 880)
+	tt, view := newUITesterWithContext(s.view, 1440, 880)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
@@ -226,7 +226,7 @@ func TestFreshInstallDAGIsEmptyAndDoesNotAutoAttachCompletedRuns(t *testing.T) {
 	if tt.HasText("从预设模板开始") || tt.HasText("PR Merge 双盲验收流") || tt.HasText("Bug 复现与修复流") || tt.HasText("新功能双轨契约流") {
 		t.Fatalf("workflow dropdown must NOT show preset templates, texts=%v", tt.Texts())
 	}
-	s.workbench.dagTplMenuOpen = false
+	tt.Key(0, ui.KeyEscape)
 
 	// Completed runs must NOT be auto-attached by refreshDAGRuns and must NOT badge DAG Studio nav row.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -262,20 +262,24 @@ func TestFreshInstallDAGIsEmptyAndDoesNotAutoAttachCompletedRuns(t *testing.T) {
 	s.ctx = ctx
 	s.client = ipc.Client{DataDir: dir}
 	s.writes = make(chan func(context.Context), 8)
-	s.postOverride = func(fn func()) { fn() }
-	s.refreshDAGRuns("")
+	s.postOverride = view.Post
+	view.Post(func() { s.refreshDAGRuns("") })
+	tt.Frame()
 	select {
 	case fn := <-s.writes:
 		fn(ctx)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for dag.run.list")
 	}
+	tt.Frame()
+	if len(d.runs) != 1 || d.runs[0].ID != "run-old-1" {
+		t.Fatalf("expected to load the historical run, got %+v", d.runs)
+	}
 	if d.activeRunID != "" || d.activeRun != nil {
 		t.Fatalf("completed historical run must NOT be auto-attached: activeRunID=%q", d.activeRunID)
 	}
 
-	tt.Frame()
-	if _, found := tt.Find("wb-nav-dag-cnt"); found {
+	if tt.HasExactText("1") {
 		t.Fatal("completed DAG run must not show active count badge on DAG Studio nav row")
 	}
 }
@@ -291,7 +295,7 @@ func TestSidebarDAGRunsCloseButtonHideAndContextMenu(t *testing.T) {
 	}
 	s.workbench.dag.activeRunID = "run-active-1"
 
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, view := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
@@ -328,7 +332,7 @@ func TestSidebarDAGRunsCloseButtonHideAndContextMenu(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected remaining run row visible, texts=%v", tt.Texts())
 	}
-	tt.RightClickAt(rowRect.X+rowRect.W*0.5, rowRect.Y+rowRect.H*0.5)
+	tt.RightClickAt(ui.Point{X: rowRect.X + rowRect.W*0.5, Y: rowRect.Y + rowRect.H*0.5})
 	tt.Frame()
 	if !tt.HasText("关闭并移除此记录") || !tt.HasText("隐藏 DAG 运行栏") {
 		t.Fatalf("expected right-click context menu for sidebar DAG run, texts=%v", tt.Texts())
@@ -342,9 +346,12 @@ func TestSidebarDAGRunsCloseButtonHideAndContextMenu(t *testing.T) {
 	}
 
 	// 3. Header close button hides the DAG section even while runs exist.
-	s.workbench.dag.runs = []store.DAGRunRecord{
-		{ID: "run-keep-3", WorkflowID: "wf-c", WorkflowName: "保留运行", State: string(tern.RunRunning)},
-	}
+	view.Post(func() {
+		s.workbench.dag.runs = []store.DAGRunRecord{
+			{ID: "run-keep-3", WorkflowID: "wf-c", WorkflowName: "保留运行", State: string(tern.RunRunning)},
+		}
+		s.bumpDAG()
+	})
 	tt.Frame()
 	if err := tt.Click("关闭 DAG 运行栏"); err != nil {
 		t.Fatalf("click header hide button: %v", err)
@@ -365,9 +372,10 @@ func TestPR3UIAnimations200msNoZeroFrameJumpAndZeroFPSRest(t *testing.T) {
 	s.prefs.ShowWorkspace = false
 	s.prefs.ShowChecks = false
 	s.workbench.ternLoaded = true
+	s.workbench.dagTemplate = "motion-fixture"
 	s.setWorkbenchMode(workbenchDAG)
 
-	tt := ui.NewTester(s.view, 1440, 880)
+	tt, view := newUITesterWithContext(s.view, 1440, 880)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 
@@ -377,15 +385,20 @@ func TestPR3UIAnimations200msNoZeroFrameJumpAndZeroFPSRest(t *testing.T) {
 	tt.Frame()
 
 	d := &s.workbench.dag
+	nodeID := d.workflow.Nodes[0].ID
+	motionPending := func() bool { return tt.FrameRequested() || tt.Timers() > 0 }
 
 	// 1. Right DAG Inspector: opens from prog == 0 on frame 0 (no 0-frame jump), animates at +100ms, settles to 0 FPS by +250ms.
-	d.selectedNodeID = "n1"
+	view.Post(func() {
+		d.selectedNodeID = nodeID
+		s.bumpDAG()
+	})
 	tt.Frame()
 	if d.inspectorAnim.current != 0 {
 		t.Fatalf("inspector must start at prog=0 on frame 0 (no 0-frame jump), got %.3f", d.inspectorAnim.current)
 	}
-	if !tt.FramePending() {
-		t.Fatal("expected FramePending() == true while inspector 200ms animation starts")
+	if !motionPending() {
+		t.Fatal("expected a scheduled frame or timer as the inspector opens")
 	}
 	tt.Advance(100 * time.Millisecond)
 	if d.inspectorAnim.current <= 0.1 || d.inspectorAnim.current >= 0.99 {
@@ -396,37 +409,44 @@ func TestPR3UIAnimations200msNoZeroFrameJumpAndZeroFPSRest(t *testing.T) {
 	if d.inspectorAnim.current != 1 || d.inspectorAnim.active {
 		t.Fatalf("expected inspector settled at 1.0 after 250ms, got current=%.3f active=%v", d.inspectorAnim.current, d.inspectorAnim.active)
 	}
-	if tt.FramePending() {
-		t.Fatal("expected inspector settled strictly to 0 FPS (FramePending == false)")
+	if motionPending() {
+		t.Fatal("expected inspector settled strictly to 0 FPS (no pending frame or timer)")
 	}
 
 	// Close inspector -> animates 1 -> 0 and settles to 0 FPS.
-	d.selectedNodeID = ""
+	view.Post(func() {
+		d.selectedNodeID = ""
+		s.bumpDAG()
+	})
 	tt.Frame()
-	if !d.inspectorAnim.active || !tt.FramePending() {
+	if !d.inspectorAnim.active || !motionPending() {
 		t.Fatal("expected inspector close to animate smoothly over 200ms")
 	}
 	tt.Advance(250 * time.Millisecond)
 	tt.Frame()
-	if d.inspectorAnim.current != 0 || tt.FramePending() {
-		t.Fatalf("expected closed inspector at 0 and 0 FPS, got current=%.3f pending=%v", d.inspectorAnim.current, tt.FramePending())
+	if d.inspectorAnim.current != 0 || motionPending() {
+		t.Fatalf("expected closed inspector at 0 and 0 FPS, got current=%.3f pending=%v", d.inspectorAnim.current, motionPending())
 	}
 
 	// 2. Live Run Floating Banner + Validation Overlay + Trust Confirmation Modal all obey 200ms non-zero-frame lifecycle.
-	d.activeRunID = "run-anim-1"
-	d.activeRun = &app.DAGRunSnapshotResult{
-		Run: store.DAGRunRecord{ID: "run-anim-1", WorkflowID: "pr_merge", State: string(tern.RunRunning)},
-	}
-	d.validationErrs = []tern.ValidationError{{Code: "cycle_detected", NodeID: "n1", Message: "test cycle"}}
-	d.trustDialogPkg = &tern.UntrustedPackage{ID: "pkg-1", Kind: "flow", Dir: "/tmp/pkg-1"}
+	view.Post(func() {
+		d.activeRunID = "run-anim-1"
+		d.activeRun = &app.DAGRunSnapshotResult{
+			Run: store.DAGRunRecord{ID: "run-anim-1", WorkflowID: d.workflow.ID, State: string(tern.RunRunning)},
+		}
+		d.validationErrs = []tern.ValidationError{{Code: "cycle_detected", NodeID: nodeID, Message: "test cycle"}}
+		d.trustDialogPkg = &tern.UntrustedPackage{ID: "pkg-1", Kind: "flow", Dir: "/tmp/pkg-1"}
+		s.wbRx().dagTrustDialogOpen.Set(true)
+		s.bumpDAG()
+	})
 
 	tt.Frame()
 	if d.runBannerAnim.current != 0 || d.validationAnim.current != 0 || d.trustDialogAnim.current != 0 {
 		t.Fatalf("overlays must start at prog=0 on frame 0 (no 0-frame jump): banner=%.3f val=%.3f trust=%.3f",
 			d.runBannerAnim.current, d.validationAnim.current, d.trustDialogAnim.current)
 	}
-	if !tt.FramePending() {
-		t.Fatal("expected FramePending() == true on overlay entrance")
+	if !motionPending() {
+		t.Fatal("expected a scheduled frame or timer as the overlays open")
 	}
 	tt.Advance(100 * time.Millisecond)
 	if d.runBannerAnim.current <= 0.1 || d.validationAnim.current <= 0.1 || d.trustDialogAnim.current <= 0.1 {
@@ -439,44 +459,59 @@ func TestPR3UIAnimations200msNoZeroFrameJumpAndZeroFPSRest(t *testing.T) {
 		t.Fatalf("expected overlays settled at 1.0: banner=%.3f val=%.3f trust=%.3f",
 			d.runBannerAnim.current, d.validationAnim.current, d.trustDialogAnim.current)
 	}
-	if tt.FramePending() {
-		t.Fatal("expected overlays settled strictly to 0 FPS after 300ms")
+	if motionPending() {
+		next, _ := tt.NextTimer()
+		t.Fatalf("expected overlays settled strictly to 0 FPS after 300ms, frame=%v timers=%d next=%v banner=%t validation=%t trust=%t",
+			tt.FrameRequested(), tt.Timers(), next, d.runBannerAnim.scheduled, d.validationAnim.scheduled, d.trustDialogAnim.scheduled)
 	}
 
 	// 3. Left sidebar DAG section entrance in CLI mode also starts at 0 and settles to 0 FPS.
-	d.activeRun = nil
-	d.validationErrs = nil
-	d.trustDialogPkg = nil
-	s.setCLIMode(true)
+	view.Post(func() {
+		d.activeRun = nil
+		d.activeRunID = ""
+		d.validationErrs = nil
+		d.trustDialogPkg = nil
+		s.wbRx().dagTrustDialogOpen.Set(false)
+		s.bumpDAG()
+		s.setCLIMode(true)
+	})
 	tt.Frame()
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
 
-	d.runs = []store.DAGRunRecord{
-		{ID: "run-sb-1", WorkflowID: "wf-1", WorkflowName: "动画测试流", State: string(tern.RunRunning)},
-	}
+	view.Post(func() {
+		d.runs = []store.DAGRunRecord{
+			{ID: "run-sb-1", WorkflowID: "wf-1", WorkflowName: "动画测试流", State: string(tern.RunRunning)},
+		}
+		s.bumpDAG()
+	})
 	tt.Frame()
-	if d.dagSidebarSectionAnim.current != 0 {
-		t.Fatalf("sidebar DAG section must start at prog=0 on frame 0, got %.3f", d.dagSidebarSectionAnim.current)
+	const sectionLabel = "DAG 编排运行 · 1"
+	start, found := tt.Find(sectionLabel)
+	if !found || !tt.FrameRequested() {
+		t.Fatal("expected sidebar DAG section to mount with an entrance transition")
 	}
-	if !tt.FramePending() {
-		t.Fatal("expected FramePending() == true on sidebar DAG section entrance")
+	tt.Advance(100 * time.Millisecond)
+	mid, found := tt.Find(sectionLabel)
+	if !found || !tt.FrameRequested() {
+		t.Fatal("expected sidebar DAG section to still be animating after 100ms")
 	}
-	tt.Advance(250 * time.Millisecond)
+	tt.Advance(150 * time.Millisecond)
 	tt.Frame()
-	if d.dagSidebarSectionAnim.current != 1 || tt.FramePending() {
-		t.Fatalf("expected sidebar DAG section settled at 1.0 and 0 FPS, got current=%.3f pending=%v",
-			d.dagSidebarSectionAnim.current, tt.FramePending())
+	end, found := tt.Find(sectionLabel)
+	if !found || !(start.Y > mid.Y && mid.Y > end.Y) || absF32(start.Y-end.Y-8) > 0.75 || motionPending() {
+		t.Fatalf("expected sidebar DAG section to slide in from 8 px and settle at 0 FPS, got y=%.2f → %.2f → %.2f pending=%v",
+			start.Y, mid.Y, end.Y, motionPending())
 	}
 }
 
 func TestDAGNodeStudioEmptyAndRealDeletion(t *testing.T) {
 	s := freshDesktopForTest()
 	s.workbench.ternLoaded = true
-	s.setWorkbenchMode(workbenchDAG)
 	s.workbench.dagSubTab = 1 // Node Plugin Studio
+	s.setWorkbenchMode(workbenchDAG)
 
-	tt := ui.NewTester(s.view, 1440, 880)
+	tt, view := newUITesterWithContext(s.view, 1440, 880)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
@@ -513,14 +548,18 @@ func TestDAGNodeStudioEmptyAndRealDeletion(t *testing.T) {
 	}
 
 	// Switch to Template Canvas: create blank workflow (1 node), delete the last node -> workflow cleared with 0 nodes and 0 validation errors.
-	s.workbench.dagSubTab = 0
-	s.createBlankDAGWorkflow()
+	if err := tt.Click("模板编辑器"); err != nil {
+		t.Fatalf("switch to template editor: %v", err)
+	}
+	view.Post(s.createBlankDAGWorkflow)
 	tt.Frame()
 	if len(d.workflow.Nodes) != 1 {
 		t.Fatalf("expected 1 starter node in blank workflow, got %d", len(d.workflow.Nodes))
 	}
-	d.selectedNodeID = d.workflow.Nodes[0].ID
-	s.deleteSelectedDAGEntity()
+	view.Post(func() {
+		d.selectedNodeID = d.workflow.Nodes[0].ID
+		s.deleteSelectedDAGEntity()
+	})
 	tt.Frame()
 	if len(d.workflow.Nodes) != 0 || len(d.validationErrs) != 0 || d.workflow.ID != "" {
 		t.Fatalf("deleting last node should cleanly clear workflow with no validation error: id=%q nodes=%d verrs=%v",
@@ -534,7 +573,8 @@ func TestDAGStudioNoJudgeButtonAndSubTab200msAnimation(t *testing.T) {
 	s.workbench.ternLoaded = true
 	s.setWorkbenchMode(workbenchDAG)
 
-	tt := ui.NewTester(s.view, 1440, 880)
+	const windowWidth = 1280
+	tt := ui.NewTester(s.view, windowWidth, 880)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 
@@ -561,7 +601,6 @@ func TestDAGStudioNoJudgeButtonAndSubTab200msAnimation(t *testing.T) {
 	if err := tt.Click("节点编辑器"); err != nil {
 		t.Fatalf("click 节点编辑器: %v", err)
 	}
-	tt.Frame()
 	if s.workbench.dagSubTab != 1 {
 		t.Fatalf("expected dagSubTab=1, got %d", s.workbench.dagSubTab)
 	}
@@ -571,34 +610,33 @@ func TestDAGStudioNoJudgeButtonAndSubTab200msAnimation(t *testing.T) {
 	if d.lastSubTabThumbPos > 0.05 {
 		t.Fatalf("subtab thumb must start at ~0 on frame 0 (no 0-frame jump), got %.3f", d.lastSubTabThumbPos)
 	}
-	if !d.subTabAnim.active || !tt.FramePending() {
-		t.Fatalf("expected active 200ms subtab animation after clicking 节点编辑器, active=%v pending=%v", d.subTabAnim.active, tt.FramePending())
+	if !d.subTabAnim.active || !tt.FrameRequested() {
+		t.Fatalf("expected active 200ms subtab animation after clicking 节点编辑器, active=%v pending=%v", d.subTabAnim.active, tt.FrameRequested())
 	}
 	tt.Advance(100 * time.Millisecond)
 	if d.lastSubTabThumbPos <= 0.15 || d.lastSubTabThumbPos >= 0.98 {
 		t.Fatalf("expected subtab thumb mid-flight at +100ms, got %.3f", d.lastSubTabThumbPos)
 	}
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected FramePending() == true mid-flight at +100ms")
 	}
 	tt.Advance(180 * time.Millisecond)
 	tt.Frame()
-	if d.lastSubTabThumbPos < 0.99 || d.subTabAnim.active || tt.FramePending() {
+	if d.lastSubTabThumbPos < 0.99 || d.subTabAnim.active || tt.FrameRequested() {
 		t.Fatalf("expected subtab switch settled at 1.0 and 0 FPS, thumb=%.3f animActive=%v pending=%v",
-			d.lastSubTabThumbPos, d.subTabAnim.active, tt.FramePending())
+			d.lastSubTabThumbPos, d.subTabAnim.active, tt.FrameRequested())
 	}
 
 	// 2. Click 模板编辑器 back: thumb animates 1 -> 0 smoothly and settles to 0 FPS.
 	if err := tt.Click("模板编辑器"); err != nil {
 		t.Fatalf("click 模板编辑器: %v", err)
 	}
-	tt.Frame()
 	if s.workbench.dagSubTab != 0 {
 		t.Fatalf("expected dagSubTab=0, got %d", s.workbench.dagSubTab)
 	}
-	if d.lastSubTabThumbPos < 0.95 || !tt.FramePending() {
+	if d.lastSubTabThumbPos < 0.95 || !tt.FrameRequested() {
 		t.Fatalf("expected reverse subtab thumb starting near 1.0 with pending frame, thumb=%.3f pending=%v",
-			d.lastSubTabThumbPos, tt.FramePending())
+			d.lastSubTabThumbPos, tt.FrameRequested())
 	}
 	tt.Advance(100 * time.Millisecond)
 	if d.lastSubTabThumbPos <= 0.02 || d.lastSubTabThumbPos >= 0.85 {
@@ -606,19 +644,18 @@ func TestDAGStudioNoJudgeButtonAndSubTab200msAnimation(t *testing.T) {
 	}
 	tt.Advance(180 * time.Millisecond)
 	tt.Frame()
-	if d.lastSubTabThumbPos > 0.01 || tt.FramePending() {
+	if d.lastSubTabThumbPos > 0.01 || tt.FrameRequested() {
 		t.Fatalf("expected reverse subtab settled at 0 and 0 FPS, thumb=%.3f pending=%v",
-			d.lastSubTabThumbPos, tt.FramePending())
+			d.lastSubTabThumbPos, tt.FrameRequested())
 	}
 
 	// 3. Click DSL and back to 画布: thumb seeds from previous position across mount swap (no 0-frame jump) and settles to 0 FPS.
 	if err := tt.Click("DSL"); err != nil {
 		t.Fatalf("click DSL: %v", err)
 	}
-	tt.Frame()
-	if !d.dslMode || d.lastDSLThumbPos > 0.05 || !d.dslViewAnim.active || !tt.FramePending() {
+	if !d.dslMode || d.lastDSLThumbPos > 0.05 || !d.dslViewAnim.active || !tt.FrameRequested() {
 		t.Fatalf("expected DSL switch to start smoothly from 0 on frame 0, dsl=%v thumb=%.3f anim=%v pending=%v",
-			d.dslMode, d.lastDSLThumbPos, d.dslViewAnim.active, tt.FramePending())
+			d.dslMode, d.lastDSLThumbPos, d.dslViewAnim.active, tt.FrameRequested())
 	}
 	tt.Advance(100 * time.Millisecond)
 	if d.lastDSLThumbPos <= 0.15 || d.lastDSLThumbPos >= 0.98 {
@@ -626,22 +663,35 @@ func TestDAGStudioNoJudgeButtonAndSubTab200msAnimation(t *testing.T) {
 	}
 	tt.Advance(180 * time.Millisecond)
 	tt.Frame()
-	if d.lastDSLThumbPos < 0.99 || tt.FramePending() {
-		t.Fatalf("expected DSL switch settled at 1.0 and 0 FPS, thumb=%.3f pending=%v", d.lastDSLThumbPos, tt.FramePending())
+	if d.lastDSLThumbPos < 0.99 || tt.FrameRequested() {
+		t.Fatalf("expected DSL switch settled at 1.0 and 0 FPS, thumb=%.3f pending=%v", d.lastDSLThumbPos, tt.FrameRequested())
 	}
 
 	if err := tt.Click("画布"); err != nil {
 		t.Fatalf("click 画布: %v", err)
 	}
-	tt.Frame()
-	if d.dslMode || d.lastDSLThumbPos < 0.95 || !tt.FramePending() {
+	if d.dslMode || d.lastDSLThumbPos < 0.95 || !tt.FrameRequested() {
 		t.Fatalf("expected return to Canvas to start smoothly from 1.0, dsl=%v thumb=%.3f pending=%v",
-			d.dslMode, d.lastDSLThumbPos, tt.FramePending())
+			d.dslMode, d.lastDSLThumbPos, tt.FrameRequested())
 	}
 	tt.Advance(280 * time.Millisecond)
 	tt.Frame()
-	if d.lastDSLThumbPos > 0.01 || tt.FramePending() {
-		t.Fatalf("expected Canvas return settled at 0 and 0 FPS, thumb=%.3f pending=%v", d.lastDSLThumbPos, tt.FramePending())
+	if d.lastDSLThumbPos > 0.01 || tt.FrameRequested() {
+		t.Fatalf("expected Canvas return settled at 0 and 0 FPS, thumb=%.3f pending=%v", d.lastDSLThumbPos, tt.FrameRequested())
+	}
+
+	// The remaining launch action must fit and surface errors at the old toolbar regression width.
+	launch, found := tt.Find("启动编排")
+	if !found || launch.W <= 0 || launch.X < 0 || launch.X+launch.W > windowWidth {
+		t.Fatalf("expected launch action inside the %dpx window, got %+v", windowWidth, launch)
+	}
+	if err := tt.Click("启动编排"); err != nil {
+		t.Fatalf("click launch action: %v", err)
+	}
+	tt.Frame()
+	message, found := tt.Find("请先新建或选择一个 DAG 工作流")
+	if !found || s.topToast.phase == topToastIdle || message.Y > 90 {
+		t.Fatalf("expected empty-workflow error in the unified top toast, texts=%v", tt.Texts())
 	}
 }
 
@@ -677,7 +727,7 @@ func TestDAGStudioLowResolutionZeroHorizontalOverflow(t *testing.T) {
 			s.workbench.ternLoaded = true
 			s.setWorkbenchMode(workbenchDAG)
 
-			tt := ui.NewTester(s.view, tc.winW, tc.winH)
+			tt, view := newUITesterWithContext(s.view, float32(tc.winW), float32(tc.winH))
 			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
@@ -689,9 +739,12 @@ func TestDAGStudioLowResolutionZeroHorizontalOverflow(t *testing.T) {
 			)
 
 			// 2. Template Editor with workflow + Inspector open
-			s.createBlankDAGWorkflow()
 			d := &s.workbench.dag
-			d.selectedNodeID = d.workflow.Nodes[0].ID
+			view.Post(func() {
+				s.createBlankDAGWorkflow()
+				d.selectedNodeID = d.workflow.Nodes[0].ID
+				s.bumpDAG()
+			})
 			tt.Frame()
 			tt.Frame()
 			assertInBounds(t, tt, tc.winW, "template-inspector",
@@ -702,7 +755,11 @@ func TestDAGStudioLowResolutionZeroHorizontalOverflow(t *testing.T) {
 			}
 
 			// 3. Node Editor empty state (regression for right-edge ns-empty-host overflow)
-			s.workbench.dagSubTab = 1
+			view.Post(func() {
+				s.workbench.dagSubTab = 1
+				s.wbRx().dagSubTab.Set(1)
+				s.bumpDAG()
+			})
 			tt.Frame()
 			tt.Frame()
 			assertInBounds(t, tt, tc.winW, "nodes-empty",
@@ -710,7 +767,7 @@ func TestDAGStudioLowResolutionZeroHorizontalOverflow(t *testing.T) {
 			)
 
 			// 4. Node Editor with active plugin in compact 2-pane mode
-			s.createNewNodePlugin()
+			view.Post(s.createNewNodePlugin)
 			tt.Frame()
 			tt.Frame()
 			assertInBounds(t, tt, tc.winW, "nodes-active",
@@ -719,4 +776,3 @@ func TestDAGStudioLowResolutionZeroHorizontalOverflow(t *testing.T) {
 		})
 	}
 }
-

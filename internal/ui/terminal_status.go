@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 
@@ -43,9 +44,9 @@ func (v *nativeTerminalView) liveProgramStatus() *terminal.ProgramStatus {
 }
 
 type programStatusVisual struct {
-	fg   ui.Color
-	bg   ui.Color
-	dot  ui.Color
+	fg   style.Color
+	bg   style.Color
+	dot  style.Color
 	icon *ui.SVG
 }
 
@@ -210,44 +211,116 @@ func programStatusTooltipText(primary terminal.ProgramStatus, all []terminal.Pro
 
 // renderProgramStatusPill paints a restrained, theme-adaptive OSC 7501 status
 // capsule with optional determinate progress bar and full multi-record tooltip.
-func (s *desktop) renderProgramStatusPill(c *ui.Context, p palette, key string, primary terminal.ProgramStatus, all []terminal.ProgramStatus, maxW float32) {
-	zh := s.isZH()
-	vis := resolveProgramStatusVisual(p, primary)
-	stateLbl := programStatusStateLabel(primary, zh)
+func (s *desktop) renderProgramStatusPill(p palette, key string, primary terminal.ProgramStatus, all []terminal.ProgramStatus, maxW float32) {
+	pal := func() palette {
+		if s != nil && s.rx != nil && s.rx.viewBound {
+			return s.pal()
+		}
+		return p
+	}
+	isZH := func() bool {
+		if s != nil {
+			_ = s.rxInit().language.Get()
+			return s.isZH()
+		}
+		return false
+	}
+	visOf := func() programStatusVisual {
+		return resolveProgramStatusVisual(pal(), primary)
+	}
 	detail := programStatusDetailText(primary)
 
-	pill := ui.Row(c.Key(key)).Height(20).MinWidth(0).Padding(0, 6).Gap(4).
-		Radius(6).AlignItems(ui.Center).Shrink(1).
-		Background(vis.bg).Border(1, vis.fg.Alpha(0.24))
-	if maxW > 0 {
-		pill.MaxWidth(maxW)
+	attrs := []style.Attr{
+		style.Height(20),
+		style.MinWidth(0),
+		style.Padding(0, 6),
+		style.Gap(4),
+		style.Radius(6),
+		style.Align(style.Center),
+		style.Shrink(1),
+		style.BorderWidth(1),
+		style.Dynamic(func() style.Attr {
+			vis := visOf()
+			return style.Of(
+				style.Background(vis.bg),
+				style.BorderColor(vis.fg.Alpha(0.24)),
+			)
+		}),
 	}
+	if maxW > 0 {
+		attrs = append(attrs, style.MaxWidth(maxW))
+	}
+	pill := ui.Row().Key(key).Style(attrs...)
 	pill.Children(func() {
-		ui.Icon(c, vis.icon).FontSize(11).TextColor(vis.fg).Shrink(0)
-		ui.Text(c, stateLbl).FontSize(10.5).FontWeight(600).TextColor(vis.fg).SingleLine().Shrink(0)
+		ui.Icon(func() *ui.SVG { return visOf().icon }).Style(
+			style.FontSize(11),
+			style.TextColor(func() style.Color { return visOf().fg }),
+			style.NoShrink(true),
+		)
+		ui.Text(func() string { return programStatusStateLabel(primary, isZH()) }).Style(
+			style.FontSize(10.5),
+			style.FontWeight(600),
+			style.TextColor(func() style.Color { return visOf().fg }),
+			style.SingleLine(true),
+			style.NoShrink(true),
+		)
 		if primary.Progress != nil {
 			pct := *primary.Progress
-			ui.Text(c, fmt.Sprintf("%d%%", pct)).FontSize(10.5).FontWeight(600).FontFeatures("tnum").TextColor(vis.fg).SingleLine().Shrink(0)
-			ui.Box(c.Key("prog-track")).Size(24, 4).Radius(2).Shrink(0).
-				Background(vis.fg.Alpha(0.18)).Clip().Children(func() {
-				fillW := float32(24*pct) / 100
-				if pct > 0 && fillW < 2 {
-					fillW = 2
-				}
-				ui.Box(c).Size(fillW, 4).Radius(2).Background(vis.fg)
+			ui.Text(fmt.Sprintf("%d%%", pct)).Style(
+				style.FontSize(10.5),
+				style.FontWeight(600),
+				style.FontFeatures("tnum"),
+				style.TextColor(func() style.Color { return visOf().fg }),
+				style.SingleLine(true),
+				style.NoShrink(true),
+			)
+			fillW := float32(24*pct) / 100
+			if pct > 0 && fillW < 2 {
+				fillW = 2
+			}
+			ui.Box().Key("prog-track").Style(
+				style.Width(24),
+				style.Height(4),
+				style.Radius(2),
+				style.NoShrink(true),
+				style.Background(func() style.Color { return visOf().fg.Alpha(0.18) }),
+				style.Overflow(style.Clip),
+			).Children(func() {
+				ui.Box().Style(
+					style.Width(fillW),
+					style.Height(4),
+					style.Radius(2),
+					style.Background(func() style.Color { return visOf().fg }),
+				)
 			})
 		}
 		if detail != "" {
-			ui.Text(c, "·").FontSize(10.5).TextColor(vis.fg.Alpha(0.55)).SingleLine().Shrink(0)
-			ui.Text(c, detail).FontSize(10.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+			ui.Text("·").Style(
+				style.FontSize(10.5),
+				style.TextColor(func() style.Color { return visOf().fg.Alpha(0.55) }),
+				style.SingleLine(true),
+				style.NoShrink(true),
+			)
+			ui.Text(detail).Style(
+				style.FontSize(10.5),
+				style.FontWeight(500),
+				style.TextColor(func() style.Color { return pal().Text }),
+				style.SingleLine(true),
+				style.Ellipsis("…"),
+				style.MinWidth(0),
+				style.Shrink(1),
+			)
 		}
 		if len(all) > 1 {
-			ui.Text(c, fmt.Sprintf("+%d", len(all)-1)).FontSize(10).FontWeight(600).FontFeatures("tnum").
-				TextColor(vis.fg.Alpha(0.85)).SingleLine().Shrink(0)
+			ui.Text(fmt.Sprintf("+%d", len(all)-1)).Style(
+				style.FontSize(10),
+				style.FontWeight(600),
+				style.FontFeatures("tnum"),
+				style.TextColor(func() style.Color { return visOf().fg.Alpha(0.85) }),
+				style.SingleLine(true),
+				style.NoShrink(true),
+			)
 		}
 	})
-	tip := programStatusTooltipText(primary, all, zh)
-	if tip != "" {
-		overlay.Tooltip(c, pill, tip, overlay.TooltipProps{})
-	}
+	overlay.Tooltip(pill, func() string { return programStatusTooltipText(primary, all, isZH()) }, overlay.TooltipProps{})
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
+	cefentry "kephal-browser-engine/entry"
 	"kephal/internal/buildinfo"
 	"kephal/internal/ipc"
 	"kephal/internal/platform"
@@ -22,9 +23,9 @@ import (
 	"kephal/internal/runtime/codex"
 	"kephal/internal/runtime/dim"
 	"kephal/internal/runtime/pi"
+	"kephal/internal/sandbox"
 	"kephal/internal/tools"
 	"kephal/internal/ui"
-	cefentry "kephal-browser-engine/entry"
 )
 
 // Run parses CLI arguments and dispatches to the requested application mode
@@ -41,6 +42,9 @@ func Run(args []string) error {
 	}
 	if mode == "hook-shim" {
 		os.Exit(runHookShim(args))
+	}
+	if mode == sandbox.LandlockHelperMode {
+		os.Exit(sandbox.RunLandlockHelper(args, os.Stderr))
 	}
 	if mode == "guard-desktop-input" {
 		os.Exit(runGuardDesktopInput(args))

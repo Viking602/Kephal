@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -19,77 +20,77 @@ const (
 )
 
 type composerMarqueeColors struct {
-	baseRim ui.Color
-	beam1   [4]ui.Color // tail -> mid -> hot core -> leading tip
-	beam2   [4]ui.Color // opposing companion beam: tail -> mid -> hot core -> leading tip
+	baseRim s.Color
+	beam1   [4]s.Color // tail -> mid -> hot core -> leading tip
+	beam2   [4]s.Color // opposing companion beam: tail -> mid -> hot core -> leading tip
 }
 
 func composerMarqueePalette(p palette) composerMarqueeColors {
 	if p.Mono {
 		if p.Dark {
 			return composerMarqueeColors{
-				baseRim: ui.RGBA(255, 255, 255, 0.16),
-				beam1: [4]ui.Color{
-					ui.Hex("#52525B"),
-					ui.Hex("#8E8E96"),
-					ui.Hex("#D4D4DC"),
-					ui.Hex("#F4F4F6"),
+				baseRim: s.RGBA(255, 255, 255, 0.16),
+				beam1: [4]s.Color{
+					s.Hex("#52525B"),
+					s.Hex("#8E8E96"),
+					s.Hex("#D4D4DC"),
+					s.Hex("#F4F4F6"),
 				},
-				beam2: [4]ui.Color{
-					ui.Hex("#3F3F46"),
-					ui.Hex("#71717A"),
-					ui.Hex("#B4B4BC"),
-					ui.Hex("#E4E4E7"),
+				beam2: [4]s.Color{
+					s.Hex("#3F3F46"),
+					s.Hex("#71717A"),
+					s.Hex("#B4B4BC"),
+					s.Hex("#E4E4E7"),
 				},
 			}
 		}
 		return composerMarqueeColors{
-			baseRim: ui.RGBA(38, 38, 42, 0.24),
-			beam1: [4]ui.Color{
-				ui.Hex("#52525B"),
-				ui.Hex("#2F2F33"),
-				ui.Hex("#18181B"),
-				ui.Hex("#6B6B73"),
+			baseRim: s.RGBA(38, 38, 42, 0.24),
+			beam1: [4]s.Color{
+				s.Hex("#52525B"),
+				s.Hex("#2F2F33"),
+				s.Hex("#18181B"),
+				s.Hex("#6B6B73"),
 			},
-			beam2: [4]ui.Color{
-				ui.Hex("#71717A"),
-				ui.Hex("#3F3F46"),
-				ui.Hex("#27272A"),
-				ui.Hex("#8E8E96"),
+			beam2: [4]s.Color{
+				s.Hex("#71717A"),
+				s.Hex("#3F3F46"),
+				s.Hex("#27272A"),
+				s.Hex("#8E8E96"),
 			},
 		}
 	}
 	if p.Spring {
 		if p.Dark {
 			return composerMarqueeColors{
-				baseRim: ui.Hex("#38C6B4").Alpha(0.20),
-				beam1: [4]ui.Color{
-					ui.Hex("#248F83"),
-					ui.Hex("#34D399"),
-					ui.Hex("#E3C27A"),
-					ui.Hex("#A7F3D0"),
+				baseRim: s.Hex("#38C6B4").Alpha(0.20),
+				beam1: [4]s.Color{
+					s.Hex("#248F83"),
+					s.Hex("#34D399"),
+					s.Hex("#E3C27A"),
+					s.Hex("#A7F3D0"),
 				},
-				beam2: [4]ui.Color{
-					ui.Hex("#CBB27D"),
-					ui.Hex("#2DD4BF"),
-					ui.Hex("#5EEAD4"),
-					ui.Hex("#F3DC9F"),
+				beam2: [4]s.Color{
+					s.Hex("#CBB27D"),
+					s.Hex("#2DD4BF"),
+					s.Hex("#5EEAD4"),
+					s.Hex("#F3DC9F"),
 				},
 			}
 		}
 		return composerMarqueeColors{
-			baseRim: ui.Hex("#248F83").Alpha(0.24),
-			beam1: [4]ui.Color{
-				ui.Hex("#248F83"),
-				ui.Hex("#14B8A6"),
-				ui.Hex("#D4AE62"),
-				ui.Hex("#2BD4BD"),
+			baseRim: s.Hex("#248F83").Alpha(0.24),
+			beam1: [4]s.Color{
+				s.Hex("#248F83"),
+				s.Hex("#14B8A6"),
+				s.Hex("#D4AE62"),
+				s.Hex("#2BD4BD"),
 			},
-			beam2: [4]ui.Color{
-				ui.Hex("#CBB27D"),
-				ui.Hex("#248F83"),
-				ui.Hex("#22C5AC"),
-				ui.Hex("#DFBA6D"),
+			beam2: [4]s.Color{
+				s.Hex("#CBB27D"),
+				s.Hex("#248F83"),
+				s.Hex("#22C5AC"),
+				s.Hex("#DFBA6D"),
 			},
 		}
 	}
@@ -100,28 +101,28 @@ func composerMarqueePalette(p palette) composerMarqueeColors {
 		}
 		return composerMarqueeColors{
 			baseRim: p.PrimaryFill.Alpha(baseA),
-			beam1: [4]ui.Color{
-				ui.Hex("#8B5CF6"),
-				ui.Hex("#22D3EE"),
-				ui.Hex("#F472B6"),
-				ui.Hex("#A5F3FC"),
+			beam1: [4]s.Color{
+				s.Hex("#8B5CF6"),
+				s.Hex("#22D3EE"),
+				s.Hex("#F472B6"),
+				s.Hex("#A5F3FC"),
 			},
-			beam2: [4]ui.Color{
-				ui.Hex("#F472B6"),
-				ui.Hex("#8B5CF6"),
-				ui.Hex("#38BDF8"),
-				ui.Hex("#DDD6FE"),
+			beam2: [4]s.Color{
+				s.Hex("#F472B6"),
+				s.Hex("#8B5CF6"),
+				s.Hex("#38BDF8"),
+				s.Hex("#DDD6FE"),
 			},
 		}
 	}
-	hi := p.Accent.Mix(ui.Hex("#FFFFFF"), 0.36)
+	hi := p.Accent.Mix(s.Hex("#FFFFFF"), 0.36)
 	if p.Dark {
-		hi = p.Accent.Mix(ui.Hex("#FFFFFF"), 0.45)
+		hi = p.Accent.Mix(s.Hex("#FFFFFF"), 0.45)
 	}
 	return composerMarqueeColors{
 		baseRim: p.Accent.Alpha(0.22),
-		beam1:   [4]ui.Color{p.Accent, p.Primary, hi, p.Accent},
-		beam2:   [4]ui.Color{p.Primary, p.Accent, hi, p.Primary},
+		beam1:   [4]s.Color{p.Accent, p.Primary, hi, p.Accent},
+		beam2:   [4]s.Color{p.Primary, p.Accent, hi, p.Primary},
 	}
 }
 
@@ -306,28 +307,28 @@ func paintComposerSteadyFocusRing(pt *ui.Painter, r ui.Rect, rad float32, p pale
 			strokeA, haloA = 0.34*a, 0.09*a
 			topA1, topA2 = 0.46*a, 0.50*a
 		}
-		pt.Stroke(r, p.AccentFill.Alpha(strokeA), rad, 1.2)
-		pt.Stroke(insetRect(r, -1.5), p.AccentFill.Alpha(haloA), rad+1.5, 2.0)
+		pt.Border(r, p.AccentFill.Alpha(strokeA), 1.2, rad)
+		pt.Border(insetRect(r, -1.5), p.AccentFill.Alpha(haloA), 2.0, rad+1.5)
 		if r.W > 64 {
 			pt.FillGradient(ui.Rect{X: r.X + 24, Y: r.Y, W: r.W - 48, H: 1.6}, ui.LinearGradient{
 				Angle: 90,
 				Stops: []ui.GradientStop{
-					{Color: ui.Hex("#248F83").Alpha(0), At: 0},
-					{Color: ui.Hex("#248F83").Alpha(topA1), At: 0.32},
-					{Color: ui.Hex("#CBB27D").Alpha(topA2), At: 0.68},
-					{Color: ui.Hex("#CBB27D").Alpha(0), At: 1},
+					{Color: s.Hex("#248F83").Alpha(0), At: 0},
+					{Color: s.Hex("#248F83").Alpha(topA1), At: 0.32},
+					{Color: s.Hex("#CBB27D").Alpha(topA2), At: 0.68},
+					{Color: s.Hex("#CBB27D").Alpha(0), At: 1},
 				},
 			}, 1)
 		}
 		return
 	}
 	if p.Nebula {
-		pt.Stroke(r, p.PrimaryFill.Alpha(0.42*a), rad, 1.3)
-		pt.Stroke(insetRect(r, -1.5), p.PrimaryFill.Alpha(0.14*a), rad+1.5, 2.5)
+		pt.Border(r, p.PrimaryFill.Alpha(0.42*a), 1.3, rad)
+		pt.Border(insetRect(r, -1.5), p.PrimaryFill.Alpha(0.14*a), 2.5, rad+1.5)
 		return
 	}
-	pt.Stroke(r, p.Accent.Alpha(0.50*a), rad, 1.2)
-	pt.Stroke(insetRect(r, -1.5), p.Accent.Alpha(0.14*a), rad+1.5, 2.0)
+	pt.Border(r, p.Accent.Alpha(0.50*a), 1.2, rad)
+	pt.Border(insetRect(r, -1.5), p.Accent.Alpha(0.14*a), 2.0, rad+1.5)
 }
 
 // paintComposerFocusGlow renders the steady focused ring layered with the one-shot

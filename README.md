@@ -168,6 +168,25 @@ kephal flow resolve <run_id> [node_id] --port <port> --note "LGTM" --wait
 
 Project-level packages under `.kephal/{flows,nodes}/` require interactive local trust confirmation before execution (`kephal flow trust <flow|path>` or the GUI confirmation dialog).
 
+## Sandboxing
+
+Kephal can run every agent it launches inside an OS sandbox: chat sessions, CLI terminal
+tabs, DAG agent and shell nodes, and subagents. Pick a backend in **Settings → Sandbox**.
+The page detects what is installed and shows its path and version.
+
+- Linux: Bubblewrap (bwrap), Landlock, Podman, Docker, Firejail, nsjail, systemd-run.
+- macOS: sandbox-exec.
+- Windows: detected, not supported yet.
+
+The default is **None (host)**. A sandboxed agent can write the project, sees the system
+read-only and gets a private `/tmp` and an empty `$HOME` with only its own CLI, profile,
+hook shim, MCP config and the Kephal IPC socket bound back in. Network (on by default),
+SSH agent, GPU, extra paths and per-project overrides are configurable. DAG nodes keep
+their `sandbox_cfg`, which is enforced by the selected backend; under None they run on
+the host with a *degraded* warning. A missing backend fails the launch instead of falling
+back to the host. See [docs/sandboxing.md](docs/sandboxing.md) for the backend matrix,
+policy mapping and per-OS limitations.
+
 ## Built-in MCP Servers
 
 Kephal registers three grant-scoped MCP servers bound to the active session turn:

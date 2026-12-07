@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
 
@@ -71,68 +72,131 @@ func mpCapabilityMatchesFilter(caps domain.ModelCapabilities, filter string) boo
 	}
 }
 
-func (s *desktop) mpCapabilityFilterBar(c *ui.Context, p palette, keyPrefix string, activeFilter *string, showFast bool) {
+func (s *desktop) mpCapabilityFilterBar(_ palette, keyPrefix string, activeFilter *string, showFast bool) {
+	rx := s.rxInit()
+	s.mpCapabilityFilterBarReactive(keyPrefix, activeFilter, func() bool {
+		_ = rx.mpRev.Get()
+		return showFast
+	})
+}
+
+func (s *desktop) mpCapabilityFilterBarReactive(keyPrefix string, activeFilter *string, showFast func() bool) {
+	rx := s.rxInit()
 	type capFilterOpt struct {
-		id    string
-		label string
-		icon  *ui.SVG
+		id       string
+		labelKey string
+		icon     *ui.SVG
+		fastOnly bool
 	}
 	opts := []capFilterOpt{
-		{id: "", label: s.tr("All capabilities"), icon: nil},
-		{id: "reasoning", label: s.tr("Reasoning"), icon: kubai.Brain()},
-		{id: "vision", label: s.tr("Vision"), icon: kubai.Eye()},
-		{id: "tools", label: s.tr("Tool calling"), icon: kubai.Wrench()},
-		{id: "longctx", label: s.tr("Long context"), icon: kubai.Layers()},
+		{id: "", labelKey: "All capabilities", icon: nil},
+		{id: "reasoning", labelKey: "Reasoning", icon: kubai.Brain()},
+		{id: "vision", labelKey: "Vision", icon: kubai.Eye()},
+		{id: "tools", labelKey: "Tool calling", icon: kubai.Wrench()},
+		{id: "longctx", labelKey: "Long context", icon: kubai.Layers()},
+		{id: "fast", labelKey: "Fast speed", icon: kubai.Zap(), fastOnly: true},
 	}
-	if showFast {
-		opts = append(opts, capFilterOpt{id: "fast", label: s.tr("Fast speed"), icon: kubai.Zap()})
-	} else if *activeFilter == "fast" {
+
+	if activeFilter != nil && *activeFilter == "fast" && showFast != nil && !ui.Untrack(showFast) {
 		*activeFilter = ""
 	}
 
-	ui.Row(c.Key(keyPrefix+"-cap-filters")).Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
-		for _, opt := range opts {
-			o := opt
-			active := *activeFilter == o.id
-			btn := ui.ButtonBase(c.Key(keyPrefix+"-cap-"+o.id)).Label(o.label).
-				Height(26).Padding(0, 9).Gap(4.5).Radius(radiusControl).AlignItems(ui.Center).Shrink(0).
-				Cursor(ui.CursorPointer).Transition(p.Transition)
-			switch {
-			case active && p.Nebula:
-				btn.Border(1, ui.Transparent).Draw(func(pt *ui.Painter, r ui.Rect) {
+	ui.Row().Key(keyPrefix+"-cap-filters").Style(style.Gap(5), style.Wrap(true), style.Align(style.Center)).Children(func() {
+		renderPill := func(o capFilterOpt) {
+			isActive := func() bool {
+				_ = rx.mpRev.Get()
+				if activeFilter == nil {
+					return o.id == ""
+				}
+				cur := *activeFilter
+				if cur == "fast" && showFast != nil && !showFast() {
+					cur = ""
+				}
+				return cur == o.id
+			}
+			labelFn := s.trSig(o.labelKey)
+			btn := ui.ButtonBase().Key(keyPrefix+"-cap-"+o.id).Label(labelFn).Style(
+				style.Height(26), style.Padding(0, 9), style.Gap(4.5), style.Radius(radiusControl),
+				style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+				style.BorderWidth(1),
+				style.Dynamic(func() style.Attr {
+					p := s.pal()
+					if isActive() {
+						if p.Nebula {
+							return style.Of(
+								style.Background(style.Transparent),
+								style.BorderColor(style.Transparent),
+								style.TextColor(p.Accent),
+								p.TransitionAttr,
+							)
+						}
+						return style.Of(
+							style.Background(p.AccentSurface),
+							style.BorderColor(p.Accent.Alpha(0.42)),
+							style.TextColor(p.Accent),
+							p.TransitionAttr,
+						)
+					}
+					return style.Of(
+						style.Background(settingsGlassTint(p, 0.42, 0.32)),
+						style.BorderColor(p.BorderSubtle),
+						style.TextColor(p.TextMuted),
+						style.Hover(
+							style.Background(settingsGlassHoverBg(p)),
+							style.BorderColor(settingsGlassHoverBorder(p)),
+							style.TextColor(p.Text),
+						),
+						p.TransitionAttr,
+					)
+				}),
+			)
+			ui.Effect(func() {
+				_ = s.pal()
+				_ = isActive()
+				btn.Repaint()
+			})
+			btn.Draw(func(pt *ui.Painter, r ui.Rect) {
+				p := s.palPeek()
+				if p.Nebula && ui.Untrack(isActive) {
 					paintLiquidActivePill(pt, r, radiusControl, p, 1)
-				})
-			case active:
-				btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.42))
-			case btn.Hovered():
-				btn.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-			default:
-				btn.Background(settingsGlassTint(p, 0.42, 0.32)).Border(1, p.BorderSubtle)
-			}
-			fg := p.TextMuted
-			if active {
-				fg = p.Accent
-			} else if btn.Hovered() {
-				fg = p.Text
-			}
+				}
+			})
 			btn.Children(func() {
 				if o.icon != nil {
-					ui.Icon(c, o.icon).FontSize(11.5).TextColor(fg).Shrink(0)
+					ui.Icon(o.icon).Style(style.FontSize(11.5), style.NoShrink(true))
 				}
-				ui.Text(c, o.label).FontSize(11.5).FontWeight(540).TextColor(fg).SingleLine()
+				ui.Text(labelFn).Style(style.FontSize(11.5), style.FontWeight(540), style.SingleLine(true))
 			}).OnClick(func() {
-				if active && o.id != "" {
+				if activeFilter == nil {
+					return
+				}
+				if *activeFilter == o.id && o.id != "" {
 					*activeFilter = ""
 				} else {
 					*activeFilter = o.id
 				}
+				s.bumpMP()
 			})
+		}
+
+		for _, opt := range opts {
+			o := opt
+			if o.fastOnly {
+				if showFast == nil {
+					continue
+				}
+				ui.Show(showFast, func() {
+					renderPill(o)
+				})
+				continue
+			}
+			renderPill(o)
 		}
 	})
 }
 
-func (s *desktop) mpCapabilityPill(c *ui.Context, p palette, icon *ui.SVG, label, tip, tone string, mono bool) {
-	bg, bd, fg := settingsGlassTrackBg(p), p.BorderSubtle, p.TextMuted
+func mpCapabilityPillTone(p palette, tone string) (bg, bd, fg style.Color) {
+	bg, bd, fg = settingsGlassTrackBg(p), p.BorderSubtle, p.TextMuted
 	switch tone {
 	case "primary":
 		if p.Nebula {
@@ -147,36 +211,46 @@ func (s *desktop) mpCapabilityPill(c *ui.Context, p palette, icon *ui.SVG, label
 	case "warning":
 		bg, bd, fg = p.WarningSurface, p.Warning.Alpha(0.28), p.Warning
 	}
-	pill := ui.Row(c).Height(24).Padding(0, 7).Gap(4).Radius(radiusBadge).AlignItems(ui.Center).Shrink(0).
-		Background(bg).Border(1, bd)
+	return bg, bd, fg
+}
+
+func (s *desktop) mpCapabilityPill(_ palette, icon *ui.SVG, label, tip, tone string, mono bool) {
+	pill := ui.Row().Style(
+		style.Height(24), style.Padding(0, 7), style.Gap(4), style.Radius(radiusBadge),
+		style.Align(style.Center), style.NoShrink(true), style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			bg, bd, fg := mpCapabilityPillTone(p, tone)
+			return style.Of(style.Background(bg), style.BorderColor(bd), style.TextColor(fg))
+		}),
+	)
 	pill.Children(func() {
 		if icon != nil {
-			ui.Icon(c, icon).FontSize(11).TextColor(fg).Shrink(0)
+			ui.Icon(icon).Style(style.FontSize(11), style.NoShrink(true))
 		}
-		t := ui.Text(c, label).FontSize(11).FontWeight(550).TextColor(fg).SingleLine()
 		if mono {
-			t.Font(p.CodeFont).FontFeatures("tnum")
+			ui.Text(label).Style(
+				style.FontSize(11), style.FontWeight(550), style.SingleLine(true),
+				style.Font(func() string { return s.pal().CodeFont }),
+				style.FontFeatures("tnum"),
+			)
+		} else {
+			ui.Text(label).Style(style.FontSize(11), style.FontWeight(550), style.SingleLine(true))
 		}
 	})
 	if tip != "" {
-		overlay.Tooltip(c, pill, tip, overlay.TooltipProps{})
+		overlay.Tooltip(pill, tip, overlay.TooltipProps{})
 	}
 }
 
-// mpCapabilityIconBadge renders a compact icon-only capability tile with subtle semantic
-// frosted-glass tinting and reveals the full description in a hover tooltip.
-func (s *desktop) mpCapabilityIconBadge(c *ui.Context, p palette, key string, icon *ui.SVG, label, tip, tone string) {
-	if icon == nil {
-		return
-	}
-	bg, bd, fg := settingsGlassTint(p, 0.46, 0.34), p.BorderSubtle, p.TextMuted
+func mpCapabilityIconTone(p palette, tone string) (bg, bd, fg style.Color) {
+	bg, bd, fg = settingsGlassTint(p, 0.46, 0.34), p.BorderSubtle, p.TextMuted
 	switch tone {
 	case "primary":
 		if p.Mono {
 			if p.Dark {
-				bg, bd, fg = ui.RGBA(255, 255, 255, 0.08), ui.RGBA(255, 255, 255, 0.16), p.Text
+				bg, bd, fg = style.RGBA(255, 255, 255, 0.08), style.RGBA(255, 255, 255, 0.16), p.Text
 			} else {
-				bg, bd, fg = ui.RGBA(28, 32, 40, 0.06), ui.RGBA(28, 32, 40, 0.14), p.Text
+				bg, bd, fg = style.RGBA(28, 32, 40, 0.06), style.RGBA(28, 32, 40, 0.14), p.Text
 			}
 		} else if p.Nebula {
 			bg, bd, fg = p.Primary.Alpha(0.10), p.Primary.Alpha(0.24), p.Primary
@@ -186,9 +260,9 @@ func (s *desktop) mpCapabilityIconBadge(c *ui.Context, p palette, key string, ic
 	case "accent":
 		if p.Mono {
 			if p.Dark {
-				bg, bd, fg = ui.RGBA(255, 255, 255, 0.07), ui.RGBA(255, 255, 255, 0.14), p.TextMuted
+				bg, bd, fg = style.RGBA(255, 255, 255, 0.07), style.RGBA(255, 255, 255, 0.14), p.TextMuted
 			} else {
-				bg, bd, fg = ui.RGBA(28, 32, 40, 0.05), ui.RGBA(28, 32, 40, 0.13), p.TextMuted
+				bg, bd, fg = style.RGBA(28, 32, 40, 0.05), style.RGBA(28, 32, 40, 0.13), p.TextMuted
 			}
 		} else {
 			bg, bd, fg = p.AccentSurface, p.Accent.Alpha(0.24), p.Accent
@@ -198,39 +272,55 @@ func (s *desktop) mpCapabilityIconBadge(c *ui.Context, p palette, key string, ic
 	case "warning":
 		bg, bd, fg = p.WarningSurface, p.Warning.Alpha(0.26), p.Warning
 	}
+	return bg, bd, fg
+}
 
-	tile := ui.Box(c.Key(key)).Label(label).
-		Size(24, 24).Radius(radiusBadge).Center().Shrink(0).
-		Transition(p.Transition)
-	if tile.Hovered() {
-		hovBg := fg.Alpha(0.15)
-		if p.Dark {
-			hovBg = fg.Alpha(0.22)
-		}
-		tile.Background(hovBg).Border(1, fg.Alpha(0.45))
-		if !glassIsSolid(p.GlassLevel) {
-			tile.Shadow(0, 2, 6, 0, fg.Alpha(0.16))
-		}
-	} else {
-		tile.Background(bg).Border(1, bd)
+// mpCapabilityIconBadge renders a compact icon-only capability tile with subtle semantic
+// frosted-glass tinting and reveals the full description in a hover tooltip.
+func (s *desktop) mpCapabilityIconBadge(_ palette, key string, icon *ui.SVG, label, tip, tone string) {
+	if icon == nil {
+		return
 	}
+	tile := ui.Box().Key(key).Label(label).Style(
+		style.Width(24), style.Height(24), style.Radius(radiusBadge),
+		style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+		style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			bg, bd, fg := mpCapabilityIconTone(p, tone)
+			hovBg := fg.Alpha(0.15)
+			if p.Dark {
+				hovBg = fg.Alpha(0.22)
+			}
+			hovAttrs := style.Of(style.Background(hovBg), style.BorderColor(fg.Alpha(0.45)))
+			if !glassIsSolid(p.GlassLevel) {
+				hovAttrs = style.Of(hovAttrs, style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 6, Spread: 0, Color: fg.Alpha(0.16)}))
+			}
+			return style.Of(
+				style.Background(bg),
+				style.BorderColor(bd),
+				style.TextColor(fg),
+				style.Hover(hovAttrs),
+				p.TransitionAttr,
+			)
+		}),
+	)
 	tile.Children(func() {
-		ui.Icon(c, icon).FontSize(12.5).TextColor(fg).Shrink(0)
+		ui.Icon(icon).Style(style.FontSize(12.5), style.NoShrink(true))
 	})
 	if tip != "" {
-		overlay.Tooltip(c, tile, tip, overlay.TooltipProps{})
+		overlay.Tooltip(tile, tip, overlay.TooltipProps{})
 	}
 }
 
-func (s *desktop) mpModelFeatureBadges(c *ui.Context, p palette, caps domain.ModelCapabilities, includeTokens bool) {
+func (s *desktop) mpModelFeatureBadges(p palette, caps domain.ModelCapabilities, includeTokens bool) {
 	hasFeature := caps.IsGroup || caps.Reasoning || caps.Vision || caps.ToolCalling ||
 		caps.HasUltrafast || caps.HasFastTier || caps.NativeProtocol != ""
 
-	ui.Row(c).FillWidth().Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
+	ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Wrap(true), style.Align(style.Center)).Children(func() {
 		if caps.IsGroup {
 			lbl := s.tr("Routing group")
 			tip := fmt.Sprintf("%s · %s", lbl, s.tr("Multi-upstream routing group"))
-			s.mpCapabilityIconBadge(c, p, "cap-group", kubai.Shuffle(), lbl, tip, "accent")
+			s.mpCapabilityIconBadge(p, "cap-group", kubai.Shuffle(), lbl, tip, "accent")
 		}
 		if caps.Reasoning {
 			lbl := s.tr("Reasoning")
@@ -248,84 +338,92 @@ func (s *desktop) mpModelFeatureBadges(c *ui.Context, p palette, caps domain.Mod
 					tip = fmt.Sprintf("%s (%s)", lbl, strings.Join(names, " / "))
 				}
 			}
-			s.mpCapabilityIconBadge(c, p, "cap-reasoning", kubai.Brain(), lbl, tip, "primary")
+			s.mpCapabilityIconBadge(p, "cap-reasoning", kubai.Brain(), lbl, tip, "primary")
 		}
 		if caps.Vision {
 			lbl := s.tr("Vision")
 			tip := fmt.Sprintf("%s · %s", lbl, s.tr("Supports image & visual input"))
-			s.mpCapabilityIconBadge(c, p, "cap-vision", kubai.Eye(), lbl, tip, "accent")
+			s.mpCapabilityIconBadge(p, "cap-vision", kubai.Eye(), lbl, tip, "accent")
 		}
 		if caps.ToolCalling {
 			lbl := s.tr("Tool calling")
 			tip := fmt.Sprintf("%s · %s", lbl, s.tr("Supports function & tool calling"))
-			s.mpCapabilityIconBadge(c, p, "cap-tools", kubai.Wrench(), lbl, tip, "success")
+			s.mpCapabilityIconBadge(p, "cap-tools", kubai.Wrench(), lbl, tip, "success")
 		}
 		if caps.HasUltrafast {
 			lbl := s.tr("Ultrafast")
 			tip := fmt.Sprintf("%s · %s", lbl, s.tr("Supports Standard / Fast / Ultrafast speed tiers"))
-			s.mpCapabilityIconBadge(c, p, "cap-speed", kubai.Rocket(), lbl, tip, "warning")
+			s.mpCapabilityIconBadge(p, "cap-speed", kubai.Rocket(), lbl, tip, "warning")
 		} else if caps.HasFastTier {
 			lbl := s.tr("Fast")
 			tip := fmt.Sprintf("%s · %s", lbl, s.tr("Supports Fast priority inference tier"))
-			s.mpCapabilityIconBadge(c, p, "cap-speed", kubai.Zap(), lbl, tip, "warning")
+			s.mpCapabilityIconBadge(p, "cap-speed", kubai.Zap(), lbl, tip, "warning")
 		}
 		if includeTokens || !hasFeature {
 			if caps.ContextWindow > 0 {
 				ctxLbl := formatCompactTokenCount(caps.ContextWindow)
 				tip := fmt.Sprintf("%s: %s tokens", s.tr("Context window"), formatTokenCountFull(caps.ContextWindow))
-				s.mpCapabilityPill(c, p, kubai.Database(), ctxLbl, tip, "neutral", true)
+				s.mpCapabilityPill(p, kubai.Database(), ctxLbl, tip, "neutral", true)
 			}
 			if caps.MaxOutputTokens > 0 {
 				outLbl := formatCompactTokenCount(caps.MaxOutputTokens)
 				tip := fmt.Sprintf("%s: %s tokens", s.tr("Max output tokens"), formatTokenCountFull(caps.MaxOutputTokens))
-				s.mpCapabilityPill(c, p, kubai.ArrowUp(), outLbl, tip, "neutral", true)
+				s.mpCapabilityPill(p, kubai.ArrowUp(), outLbl, tip, "neutral", true)
 			}
 		}
 		if caps.NativeProtocol != "" {
-			s.mpCapabilityPill(c, p, nil, caps.NativeProtocol, s.tr("Native wire protocol"), "neutral", false)
+			s.mpCapabilityPill(p, nil, caps.NativeProtocol, s.tr("Native wire protocol"), "neutral", false)
 		}
 	})
 }
 
-func (s *desktop) mpModelCapabilityBadges(c *ui.Context, p palette, caps domain.ModelCapabilities) {
-	s.mpModelFeatureBadges(c, p, caps, true)
+func (s *desktop) mpModelCapabilityBadges(p palette, caps domain.ModelCapabilities) {
+	s.mpModelFeatureBadges(p, caps, true)
 }
 
 // mpModelTokenSpecs renders calm inline context-window and max-output specs in the card footer
 // so the main capability badge row stays spacious, readable, and single-line.
-func (s *desktop) mpModelTokenSpecs(c *ui.Context, p palette, caps domain.ModelCapabilities) {
+func (s *desktop) mpModelTokenSpecs(_ palette, caps domain.ModelCapabilities) {
 	if caps.ContextWindow <= 0 && caps.MaxOutputTokens <= 0 {
 		return
 	}
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+	subtleCol := s.palColor(func(p palette) style.Color { return p.TextSubtle })
+	mutedCol := s.palColor(func(p palette) style.Color { return p.TextMuted })
+	codeFont := func() string { return s.pal().CodeFont }
+
+	ui.Row().Style(style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
 		if caps.ContextWindow > 0 {
 			ctxLbl := formatCompactTokenCount(caps.ContextWindow)
 			tip := fmt.Sprintf("%s: %s tokens", s.tr("Context window"), formatTokenCountFull(caps.ContextWindow))
-			item := ui.Row(c).Gap(3.5).AlignItems(ui.Center).Shrink(0)
+			item := ui.Row().Style(style.Gap(3.5), style.Align(style.Center), style.NoShrink(true))
 			item.Children(func() {
-				ui.Icon(c, kubai.Database()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-				ui.Text(c, ctxLbl).Font(p.CodeFont).FontFeatures("tnum").
-					FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+				ui.Icon(kubai.Database()).Style(style.FontSize(11), style.TextColor(subtleCol), style.NoShrink(true))
+				ui.Text(ctxLbl).Style(
+					style.Font(codeFont), style.FontFeatures("tnum"),
+					style.FontSize(11), style.FontWeight(540), style.TextColor(mutedCol), style.SingleLine(true),
+				)
 			})
-			overlay.Tooltip(c, item, tip, overlay.TooltipProps{})
+			overlay.Tooltip(item, tip, overlay.TooltipProps{})
 		}
 		if caps.MaxOutputTokens > 0 {
 			outLbl := formatCompactTokenCount(caps.MaxOutputTokens)
 			tip := fmt.Sprintf("%s: %s tokens", s.tr("Max output tokens"), formatTokenCountFull(caps.MaxOutputTokens))
-			item := ui.Row(c).Gap(2.5).AlignItems(ui.Center).Shrink(0)
+			item := ui.Row().Style(style.Gap(2.5), style.Align(style.Center), style.NoShrink(true))
 			item.Children(func() {
-				ui.Icon(c, kubai.ArrowUp()).FontSize(11).TextColor(p.TextSubtle).Shrink(0)
-				ui.Text(c, outLbl).Font(p.CodeFont).FontFeatures("tnum").
-					FontSize(11).FontWeight(540).TextColor(p.TextMuted).SingleLine()
+				ui.Icon(kubai.ArrowUp()).Style(style.FontSize(11), style.TextColor(subtleCol), style.NoShrink(true))
+				ui.Text(outLbl).Style(
+					style.Font(codeFont), style.FontFeatures("tnum"),
+					style.FontSize(11), style.FontWeight(540), style.TextColor(mutedCol), style.SingleLine(true),
+				)
 			})
-			overlay.Tooltip(c, item, tip, overlay.TooltipProps{})
+			overlay.Tooltip(item, tip, overlay.TooltipProps{})
 		}
 	})
 }
 
 // mpBrandTileNamed renders an official brand logo if available, or a deterministic
 // colored monogram tile for any arbitrary custom provider without an icon asset.
-func (s *desktop) mpBrandTileNamed(c *ui.Context, p palette, brandID, displayName string, size float32, tone string) {
+func (s *desktop) mpBrandTileNamed(_ palette, brandID, displayName string, size float32, tone string) {
 	rad := float32(9)
 	if size >= 40 {
 		rad = 11
@@ -334,16 +432,29 @@ func (s *desktop) mpBrandTileNamed(c *ui.Context, p palette, brandID, displayNam
 	}
 	if hasBrandLogo(brandID) {
 		iconSz := size * 0.56
-		bg, bd, fg := settingsGlassTint(p, 0.62, 0.46), p.Border, p.Text
-		switch tone {
-		case "success":
-			bg, bd, fg = p.SuccessSurface, p.Success.Alpha(0.28), p.Success
-		case "accent":
-			bg, bd, fg = p.AccentSurface, p.Accent.Alpha(0.30), p.Accent
+		tileColors := func(p palette) (bg, bd, fg style.Color) {
+			bg, bd, fg = settingsGlassTint(p, 0.62, 0.46), p.Border, p.Text
+			switch tone {
+			case "success":
+				bg, bd, fg = p.SuccessSurface, p.Success.Alpha(0.28), p.Success
+			case "accent":
+				bg, bd, fg = p.AccentSurface, p.Accent.Alpha(0.30), p.Accent
+			}
+			return bg, bd, fg
 		}
-		ui.Box(c).Size(size, size).Radius(rad).Center().Shrink(0).
-			Background(bg).Border(1, bd).Children(func() {
-			runtimeLogoTinted(c, brandID, iconSz, fg)
+		ui.Box().Style(
+			style.Width(size), style.Height(size), style.Radius(rad),
+			style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+			style.BorderWidth(1),
+			s.palStyle(func(p palette) style.Attr {
+				bg, bd, _ := tileColors(p)
+				return style.Of(style.Background(bg), style.BorderColor(bd))
+			}),
+		).Children(func() {
+			runtimeLogoTinted(brandID, iconSz, func() style.Color {
+				_, _, fg := tileColors(s.pal())
+				return fg
+			})
 		})
 		return
 	}
@@ -351,19 +462,29 @@ func (s *desktop) mpBrandTileNamed(c *ui.Context, p palette, brandID, displayNam
 	if seed == "" {
 		seed = strings.TrimSpace(brandID)
 	}
-	bg, fg, bd := monogramStyle(seed, p.Dark)
-	if tone == "success" {
-		bg, bd, fg = p.SuccessSurface, p.Success.Alpha(0.30), p.Success
-	} else if tone == "accent" {
-		bg, bd, fg = p.AccentSurface, p.Accent.Alpha(0.32), p.Accent
+	monoColors := func(p palette) (bg, bd, fg style.Color) {
+		bg, fg, bd = monogramStyle(seed, p.Dark)
+		if tone == "success" {
+			bg, bd, fg = p.SuccessSurface, p.Success.Alpha(0.30), p.Success
+		} else if tone == "accent" {
+			bg, bd, fg = p.AccentSurface, p.Accent.Alpha(0.32), p.Accent
+		}
+		return bg, bd, fg
 	}
 	fs := size * 0.42
 	if fs < 9.5 {
 		fs = 9.5
 	}
-	ui.Box(c).Size(size, size).Radius(rad).Center().Shrink(0).
-		Background(bg).Border(1, bd).Children(func() {
-		ui.Text(c, monogramLetters(seed)).FontSize(fs).FontWeight(700).TextColor(fg).SingleLine()
+	ui.Box().Style(
+		style.Width(size), style.Height(size), style.Radius(rad),
+		style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+		style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			bg, bd, fg := monoColors(p)
+			return style.Of(style.Background(bg), style.BorderColor(bd), style.TextColor(fg))
+		}),
+	).Children(func() {
+		ui.Text(monogramLetters(seed)).Style(style.FontSize(fs), style.FontWeight(700), style.SingleLine(true))
 	})
 }
 
@@ -372,150 +493,274 @@ type mpModelCardOpts struct {
 	LogoRuntime string
 	LogoModelID string
 	Name        string
+	NameFn      func() string
 	ModelID     string
 	ProviderTag string
 	Caps        domain.ModelCapabilities
+	CapsFn      func() domain.ModelCapabilities
 	Disabled    bool
+	DisabledFn  func() bool
 	Selected    bool
+	SelectedFn  func() bool
 	FixedHeight float32
 	TopRight    func()
 	FooterLeft  func()
 	FooterRight func()
 }
 
+func mpCapsHasFeature(caps domain.ModelCapabilities) bool {
+	return caps.IsGroup || caps.Reasoning || caps.Vision || caps.ToolCalling ||
+		caps.HasUltrafast || caps.HasFastTier || caps.NativeProtocol != ""
+}
+
 // mpModelCard renders a compact, scannable frosted-glass model card displaying the
 // model identity, full capability badges, and footer controls without wasted whitespace.
-func (s *desktop) mpModelCard(c *ui.Context, p palette, o mpModelCardOpts) {
-	name := strings.TrimSpace(o.Name)
-	if name == "" {
-		name = o.ModelID
+func (s *desktop) mpModelCard(_ palette, o mpModelCardOpts) {
+	rx := s.rxInit()
+	isDisabled := func() bool {
+		if o.DisabledFn != nil {
+			return o.DisabledFn()
+		}
+		return o.Disabled
+	}
+	isSelected := func() bool {
+		if o.SelectedFn != nil {
+			return o.SelectedFn()
+		}
+		return o.Selected
+	}
+	resolveName := func() string {
+		n := o.Name
+		if o.NameFn != nil {
+			n = o.NameFn()
+		}
+		n = strings.TrimSpace(n)
+		if n == "" {
+			return o.ModelID
+		}
+		return n
+	}
+	resolveCaps := func() domain.ModelCapabilities {
+		if o.CapsFn != nil {
+			return o.CapsFn()
+		}
+		return o.Caps
+	}
+	dimAttr := func() style.Attr {
+		if o.DisabledFn != nil {
+			return ui.LiveOpacity(func() float32 {
+				if o.DisabledFn() {
+					return 0.55
+				}
+				return 1
+			})
+		}
+		if o.Disabled {
+			return style.Opacity(0.55)
+		}
+		return style.Attr{}
 	}
 
-	card := ui.Column(c.Key(o.Key)).Grow(1).Basis(0).MinWidth(0).
-		Padding(11, 14, 10, 14).Gap(8).Radius(radiusCard).
-		Transition(p.Transition)
+	cardAttrs := []style.Attr{
+		style.Grow(1), style.Basis(0), style.MinWidth(0),
+		style.Padding(11, 14, 10, 14), style.Gap(8), style.Radius(radiusCard),
+		style.Dynamic(func() style.Attr {
+			p := s.pal()
+			if isSelected() {
+				attrs := []style.Attr{
+					style.Background(p.AccentSurface.Alpha(0.55)),
+					style.BorderWidth(1.5),
+					style.BorderColor(p.Accent.Alpha(0.65)),
+					p.TransitionAttr,
+				}
+				if p.Nebula {
+					attrs = append(attrs, style.Shadow(style.BoxShadow{X: 0, Y: 3, Blur: 12, Spread: 0, Color: p.Accent.Alpha(0.14)}))
+				}
+				return style.Of(attrs...)
+			}
+			hovAttrs := []style.Attr{
+				style.Background(settingsGlassControlBg(p, true)),
+				style.BorderColor(p.BorderStrong),
+			}
+			baseAttrs := []style.Attr{
+				style.Background(settingsGlassTint(p, 0.56, 0.44)),
+				style.BorderWidth(1),
+				style.BorderColor(settingsGlassCardBorder(p)),
+				p.TransitionAttr,
+			}
+			if !glassIsSolid(p.GlassLevel) {
+				baseAttrs = append(baseAttrs, style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 5, Spread: 0, Color: settingsGlassCardShadow(p)}))
+				hovAttrs = append(hovAttrs, style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 10, Spread: 0, Color: settingsGlassCardShadow(p)}))
+			}
+			baseAttrs = append(baseAttrs, style.Hover(hovAttrs...))
+			return style.Of(baseAttrs...)
+		}),
+	}
 	if o.FixedHeight > 0 {
-		card.Height(o.FixedHeight)
+		cardAttrs = append(cardAttrs, style.Height(o.FixedHeight))
 	}
 
-	switch {
-	case o.Selected:
-		card.Background(p.AccentSurface.Alpha(0.55)).Border(1.5, p.Accent.Alpha(0.65))
-		if p.Nebula {
-			card.Shadow(0, 3, 12, 0, p.Accent.Alpha(0.14))
-		}
-	case card.Hovered():
-		card.Background(settingsGlassControlBg(p, true)).Border(1, p.BorderStrong)
-		if !glassIsSolid(p.GlassLevel) {
-			card.Shadow(0, 2, 10, 0, settingsGlassCardShadow(p))
-		}
-	default:
-		card.Background(settingsGlassTint(p, 0.56, 0.44)).Border(1, settingsGlassCardBorder(p))
-		if !glassIsSolid(p.GlassLevel) {
-			card.Shadow(0, 1, 5, 0, settingsGlassCardShadow(p))
-		}
-	}
-
-	hasFeature := o.Caps.IsGroup || o.Caps.Reasoning || o.Caps.Vision || o.Caps.ToolCalling ||
-		o.Caps.HasUltrafast || o.Caps.HasFastTier || o.Caps.NativeProtocol != ""
-	showFooterTokens := hasFeature && (o.Caps.ContextWindow > 0 || o.Caps.MaxOutputTokens > 0)
-
+	card := ui.Column().Key(o.Key).Style(cardAttrs...)
 	card.Children(func() {
 		// 1. Header: 28x28 icon + comfortable 13.5px Name / 11px ID + Top-right control
-		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-			iconTile := ui.Box(c).Size(28, 28).Radius(radiusControl).Center().Shrink(0).
-				Background(settingsGlassTint(p, 0.54, 0.38)).Border(1, p.BorderSubtle)
-			if o.Disabled {
-				iconTile.Opacity(0.55)
-			}
+		ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Center)).Children(func() {
+			iconTile := ui.Box().Style(
+				style.Width(28), style.Height(28), style.Radius(radiusControl),
+				style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+				style.BorderWidth(1),
+				s.palStyle(func(p palette) style.Attr {
+					return style.Of(
+						style.Background(settingsGlassTint(p, 0.54, 0.38)),
+						style.BorderColor(p.BorderSubtle),
+					)
+				}),
+				dimAttr(),
+			)
 			iconTile.Children(func() {
-				modelLogo(c, o.LogoRuntime, o.LogoModelID, 15.5)
+				modelLogo(o.LogoRuntime, o.LogoModelID, 15.5)
 			})
 
-			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					nameCol := p.Text
-					if o.Disabled {
-						nameCol = p.TextSubtle
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+					nameColor := func() style.Color {
+						p := s.pal()
+						if isDisabled() {
+							return p.TextSubtle
+						}
+						return p.Text
 					}
-					ui.Text(c, name).FontSize(13.5).FontWeight(620).TextColor(nameCol).
-						SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+					if o.NameFn != nil {
+						ui.Text(resolveName).Style(
+							style.FontSize(13.5), style.FontWeight(620),
+							style.TextColor(nameColor), style.SingleLine(true), style.Ellipsis("…"),
+							style.Grow(1), style.MinWidth(0),
+						)
+					} else {
+						ui.Text(resolveName()).Style(
+							style.FontSize(13.5), style.FontWeight(620),
+							style.TextColor(nameColor), style.SingleLine(true), style.Ellipsis("…"),
+							style.Grow(1), style.MinWidth(0),
+						)
+					}
 					if o.ProviderTag != "" {
-						s.mpQuietBadge(c, p, o.ProviderTag, false, false)
+						s.mpQuietBadge(s.palPeek(), o.ProviderTag, false, false)
 					}
 				})
-				ui.Text(c, o.ModelID).Font(p.CodeFont).FontSize(11).TextColor(p.TextSubtle).
-					SingleLine().Ellipsis("…")
+				ui.Text(o.ModelID).Style(
+					style.Font(func() string { return s.pal().CodeFont }),
+					style.FontSize(11),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+					style.SingleLine(true), style.Ellipsis("…"),
+				)
 			})
 
 			if o.TopRight != nil {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(o.TopRight)
+				ui.Row().Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true)).Children(o.TopRight)
 			}
 		})
 
 		// 2. Compact Icon-Only Capability Badges (descriptions appear on hover tooltip)
-		if hasFeature || o.Caps.ContextWindow > 0 || o.Caps.MaxOutputTokens > 0 {
-			capWrap := ui.Box(c).FillWidth()
-			if o.Disabled {
-				capWrap.Opacity(0.55)
-			}
-			capWrap.Children(func() {
-				s.mpModelFeatureBadges(c, p, o.Caps, false)
+		if o.CapsFn != nil {
+			ui.Dynamic(func() {
+				_ = rx.language.Get()
+				caps := resolveCaps()
+				if !mpCapsHasFeature(caps) && caps.ContextWindow <= 0 && caps.MaxOutputTokens <= 0 {
+					return
+				}
+				ui.Box().Style(style.Width(style.Fill), dimAttr()).Children(func() {
+					s.mpModelFeatureBadges(s.palPeek(), caps, false)
+				})
 			})
+		} else {
+			caps := o.Caps
+			if mpCapsHasFeature(caps) || caps.ContextWindow > 0 || caps.MaxOutputTokens > 0 {
+				ui.Box().Style(style.Width(style.Fill), dimAttr()).Children(func() {
+					s.mpModelFeatureBadges(s.palPeek(), caps, false)
+				})
+			}
 		}
 
 		// 3. Footer (hairline divider + source/agent scope + calm token specs + actions)
-		if o.FooterLeft != nil || o.FooterRight != nil || showFooterTokens {
-			ui.Row(c).FillWidth().Padding(8, 0, 0, 0).Gap(8).AlignItems(ui.Center).
-				BorderWidth(1, 0, 0, 0).BorderColor(p.BorderSubtle).Children(func() {
+		hasFooter := func() bool {
+			if o.FooterLeft != nil || o.FooterRight != nil {
+				return true
+			}
+			caps := resolveCaps()
+			return mpCapsHasFeature(caps) && (caps.ContextWindow > 0 || caps.MaxOutputTokens > 0)
+		}
+		renderFooter := func() {
+			ui.Row().Style(
+				style.Width(style.Fill), style.Padding(8, 0, 0, 0), style.Gap(8), style.Align(style.Center),
+				style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+				style.BorderWidth(1, 0, 0, 0),
+			).Children(func() {
 				if o.FooterLeft != nil {
-					ui.Row(c).Grow(1).MinWidth(0).Gap(5).AlignItems(ui.Center).Wrap().Children(o.FooterLeft)
+					ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Gap(5), style.Align(style.Center), style.Wrap(true)).Children(o.FooterLeft)
 				} else {
-					ui.Spacer(c)
+					ui.Spacer()
 				}
-				if showFooterTokens || o.FooterRight != nil {
-					ui.Row(c).Gap(7).AlignItems(ui.Center).Shrink(0).Children(func() {
-						if showFooterTokens {
-							specWrap := ui.Box(c).Shrink(0)
-							if o.Disabled {
-								specWrap.Opacity(0.55)
+				ui.Row().Style(style.Gap(7), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+					if o.CapsFn != nil {
+						ui.Dynamic(func() {
+							_ = rx.language.Get()
+							caps := resolveCaps()
+							if mpCapsHasFeature(caps) && (caps.ContextWindow > 0 || caps.MaxOutputTokens > 0) {
+								ui.Box().Style(style.NoShrink(true), dimAttr()).Children(func() {
+									s.mpModelTokenSpecs(s.palPeek(), caps)
+								})
 							}
-							specWrap.Children(func() {
-								s.mpModelTokenSpecs(c, p, o.Caps)
+						})
+					} else {
+						caps := o.Caps
+						if mpCapsHasFeature(caps) && (caps.ContextWindow > 0 || caps.MaxOutputTokens > 0) {
+							ui.Box().Style(style.NoShrink(true), dimAttr()).Children(func() {
+								s.mpModelTokenSpecs(s.palPeek(), caps)
 							})
 						}
-						if o.FooterRight != nil {
-							ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(o.FooterRight)
-						}
-					})
-				}
+					}
+					if o.FooterRight != nil {
+						ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(o.FooterRight)
+					}
+				})
 			})
+		}
+
+		if o.CapsFn != nil && o.FooterLeft == nil && o.FooterRight == nil {
+			ui.Show(hasFooter, renderFooter)
+		} else if hasFooter() {
+			renderFooter()
 		}
 	})
 }
 
 // mpModelCardGridPlaceholder balances incomplete last rows in a multi-column card grid.
-func mpModelCardGridPlaceholder(c *ui.Context) {
-	ui.Box(c).Grow(1).Basis(0).MinWidth(0).Padding(12, 14, 10, 14).Border(1, ui.Transparent)
+func mpModelCardGridPlaceholder() {
+	ui.Box().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Padding(12, 14, 10, 14), style.BorderWidth(1), style.BorderColor(style.Transparent))
 }
 
 // mpSourceJumpLink renders a quiet clickable source chip inside a model card footer
 // that jumps directly to the login account or custom provider where the model originates.
-func (s *desktop) mpSourceJumpLink(c *ui.Context, p palette, key, label string, onClick func()) {
-	btn := ui.ButtonBase(c.Key(key)).Label(label).
-		Height(22).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).Shrink(0).
-		Cursor(ui.CursorPointer).Transition(p.Transition)
-	if btn.Hovered() {
-		btn.Background(p.AccentSurface).Border(1, p.Accent.Alpha(0.36))
-	} else {
-		btn.Background(settingsGlassTint(p, 0.44, 0.34)).Border(1, p.BorderSubtle)
-	}
-	fg := p.TextMuted
-	if btn.Hovered() {
-		fg = p.Accent
-	}
+func (s *desktop) mpSourceJumpLink(_ palette, key, label string, onClick func()) {
+	btn := ui.ButtonBase().Key(key).Label(label).Style(
+		style.Height(22), style.Padding(0, 7), style.Gap(4), style.Radius(6),
+		style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+		style.BorderWidth(1),
+		s.palStyle(func(p palette) style.Attr {
+			return style.Of(
+				style.Background(settingsGlassTint(p, 0.44, 0.34)),
+				style.BorderColor(p.BorderSubtle),
+				style.TextColor(p.TextMuted),
+				style.Hover(
+					style.Background(p.AccentSurface),
+					style.BorderColor(p.Accent.Alpha(0.36)),
+					style.TextColor(p.Accent),
+				),
+				p.TransitionAttr,
+			)
+		}),
+	)
 	btn.Children(func() {
-		ui.Text(c, label).FontSize(11).FontWeight(540).TextColor(fg).SingleLine().Ellipsis("…")
-		ui.Icon(c, kubai.ArrowRight()).FontSize(10).TextColor(fg.Alpha(0.75)).Shrink(0)
+		ui.Text(label).Style(style.FontSize(11), style.FontWeight(540), style.SingleLine(true), style.Ellipsis("…"))
+		ui.Icon(kubai.ArrowRight()).Style(style.FontSize(10), style.Opacity(0.75), style.NoShrink(true))
 	}).OnClick(onClick)
 }

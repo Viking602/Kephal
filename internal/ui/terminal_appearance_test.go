@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"kephal/internal/terminal"
@@ -40,8 +41,7 @@ func TestNativeTerminalAppearanceSettings(t *testing.T) {
 		if !ok || slider.Bounds.H == 0 {
 			t.Fatalf("missing slider %s", label)
 		}
-		r := slider.Bounds
-		tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
+		tt.ClickAt(slider.Bounds.Center())
 		tt.Key(0, key)
 		tt.Frame()
 	}
@@ -63,15 +63,14 @@ func TestNativeTerminalAppearanceSettings(t *testing.T) {
 	if !ok {
 		t.Fatal("missing text color picker")
 	}
-	r := colorButton.Bounds
-	tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
+	tt.ClickAt(colorButton.Bounds.Center())
 	tt.Advance(300 * time.Millisecond)
 	click("Hex")
 	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("#12ab34")
 	tt.Key(0, ui.KeyEnter)
 	tt.Frame()
-	if a.Foreground != ui.Hex("#12ab34") {
+	if a.Foreground != mygostyle.Hex("#12ab34") {
 		t.Fatalf("color picker committed %+v", a.Foreground)
 	}
 	tt.Key(0, ui.KeyEscape)
@@ -108,7 +107,7 @@ func TestNativeTerminalAppearanceRendering(t *testing.T) {
 				{Col: 3, Width: 1, Style: terminal.Style{Background: terminal.IndexedColor(1)}}}}}}}}); err != nil {
 		t.Fatal(err)
 	}
-	p := palette{CodeFont: defaultCodeFont, TerminalFg: ui.Hex("#eeeeee"), TerminalBg: ui.RGBA(8, 17, 31, 0.75), TerminalCursor: ui.Hex("#227799")}
+	p := palette{CodeFont: defaultCodeFont, TerminalFg: mygostyle.Hex("#eeeeee"), TerminalBg: mygostyle.RGBA(8, 17, 31, 0.75), TerminalCursor: mygostyle.Hex("#227799")}
 	base := s.prefs.TerminalAppearance.resolve(p)
 	if base.font.Size != 13 || base.font.Family != p.CodeFont || base.backdrop != p.TerminalBg || base.foreground != p.TerminalFg {
 		t.Fatalf("legacy defaults changed: %+v", base)
@@ -116,11 +115,17 @@ func TestNativeTerminalAppearanceRendering(t *testing.T) {
 	if base.shape(1) != cursorBlock || base.shape(3) != cursorUnderline || base.shape(6) != cursorBar {
 		t.Fatal("auto cursor did not follow VT shapes")
 	}
-	bg := ui.Hex("#102030")
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Row(c).Fill().Background(bg).Children(func() {
-			s.nativeTerminal(c, p, v, terminalSidebar).Basis(0).Grow(1)
-			ui.Box(c).Width(10).FillHeight().Shrink(0).Background(v.style.backdrop)
+	bg := mygostyle.Hex("#102030")
+	a := &s.prefs.TerminalAppearance
+	tt, post := newTesterWithPost(func() {
+		rx := s.rxInit()
+		ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Background(bg)).Children(func() {
+			s.nativeTerminal(v, terminalSidebar).Style(mygostyle.Basis(0), mygostyle.Grow(1))
+			ui.Box().Style(mygostyle.Width(10), mygostyle.Height(mygostyle.Fill), mygostyle.NoShrink(true),
+				mygostyle.Background(func() mygostyle.Color {
+					_ = rx.prefsRev.Get()
+					return a.resolve(s.pal()).backdrop
+				}))
 		})
 	}, 300, 100)
 	tt.Frame()
@@ -128,10 +133,12 @@ func TestNativeTerminalAppearanceRendering(t *testing.T) {
 	vp := v.panes[1]
 	oldWidth, oldHeight, oldCols := vp.cellW, vp.cellH, vp.sentSize.Cols
 	vp.glyph("unused after resize", 0)
-	a := &s.prefs.TerminalAppearance
-	a.FontSize, a.Background, a.Foreground = 24, ui.Hex("#e02030"), ui.Hex("#aa8866")
-	a.ANSI[1], a.CursorColor, a.CursorShape = ui.Hex("#123456"), ui.Hex("#00ee33"), cursorBar
-	a.BackgroundTransparency = terminalPercent{true, 100}
+	post(func() {
+		a.FontSize, a.Background, a.Foreground = 24, mygostyle.Hex("#e02030"), mygostyle.Hex("#aa8866")
+		a.ANSI[1], a.CursorColor, a.CursorShape = mygostyle.Hex("#123456"), mygostyle.Hex("#00ee33"), cursorBar
+		a.BackgroundTransparency = terminalPercent{true, 100}
+		s.bumpPrefs()
+	})
 	tt.Frame()
 	image := tt.Image()
 	pixel := image.RGBAAt(200, 90)
@@ -142,8 +149,8 @@ func TestNativeTerminalAppearanceRendering(t *testing.T) {
 		t.Fatalf("font change did not reshape and resize the terminal: font %+v, PTY %+v", vp.font, vp.sentSize)
 	}
 	if v.style.color(terminal.IndexedColor(1), p.TerminalFg) != a.ANSI[1] ||
-		v.style.color(terminal.RGBColor(17, 51, 85), p.TerminalFg) != ui.Hex("#113355") ||
-		v.style.color(terminal.IndexedColor(196), p.TerminalFg) != ui.Hex("#ff0000") {
+		v.style.color(terminal.RGBColor(17, 51, 85), p.TerminalFg) != mygostyle.Hex("#113355") ||
+		v.style.color(terminal.IndexedColor(196), p.TerminalFg) != mygostyle.Hex("#ff0000") {
 		t.Fatal("palette override changed the wrong ANSI or truecolor entry")
 	}
 	if mark, adjacent := image.RGBAAt(5, 6), image.RGBAAt(9, 6); mark.G != 238 || adjacent.G != bg.G {
@@ -152,23 +159,33 @@ func TestNativeTerminalAppearanceRendering(t *testing.T) {
 	if px := image.RGBAAt(7+int(3*vp.cellW), 6); px.R != 0x12 || px.G != 0x34 || px.B != 0x56 {
 		t.Fatalf("transparency faded the explicit ANSI background: %v", px)
 	}
-	a.BackgroundTransparency.Value = 50
+	post(func() {
+		a.BackgroundTransparency.Value = 50
+		s.bumpPrefs()
+	})
 	tt.Frame()
 	half := tt.Image().RGBAAt(200, 90)
 	if reference := tt.Image().RGBAAt(295, 90); half != reference {
 		t.Fatalf("terminal composited its backdrop more than once: %v, expected %v", half, reference)
 	}
-	a.BackgroundTransparency.Value = 0
+	post(func() {
+		a.BackgroundTransparency.Value = 0
+		s.bumpPrefs()
+	})
 	tt.Frame()
 	opaque := tt.Image().RGBAAt(200, 90)
 	if opaque.R != a.Background.R || half.R <= bg.R || half.R >= opaque.R {
 		t.Fatalf("background transparency levels: %v, %v, %v", pixel, half, opaque)
 	}
-	a.CursorShape, a.CursorOpacity = cursorBlock, terminalPercent{true, 100}
 	if err := v.apply(terminal.Frame{Sequence: 2, BaseSequence: 1, Active: 1,
 		Panes: []terminal.PaneFrame{{ID: 1, Size: vp.data.Size, Cursor: terminal.Cursor{Visible: true, Col: 2}}}}); err != nil {
 		t.Fatal(err)
 	}
+	post(func() {
+		a.CursorShape, a.CursorOpacity = cursorBlock, terminalPercent{true, 100}
+		s.bumpPrefs()
+		v.bumpRev()
+	})
 	tt.Frame()
 	glyphVisible := false
 	for y := 4; y < int(vp.cellH)+2; y++ {
@@ -187,14 +204,15 @@ func TestBottomTerminalUsesAppearanceBackdrop(t *testing.T) {
 	const width, height = 520, 230
 	for _, mode := range []struct {
 		name  string
-		dark  bool
-		under ui.Color
+		under mygostyle.Color
 	}{
-		{"light", false, ui.Hex("#BCD0DD")},
-		{"dark", true, ui.Hex("#344260")},
+		{"light", mygostyle.Hex("#BCD0DD")},
+		{"dark", mygostyle.Hex("#344260")},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			s := demoDesktop()
+			s.prefs.Appearance = mode.name
+			s.page = wsPageTerminal
 			thread, ok := s.current()
 			if !ok {
 				t.Fatal("missing test thread")
@@ -211,24 +229,35 @@ func TestBottomTerminalUsesAppearanceBackdrop(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			p := resolvePalette("spring-missive", mode.dark, ui.Preferences{})
 			pv.terminal = v
 			a := &s.prefs.TerminalAppearance
-			tt := ui.NewTester(func(c *ui.Context) {
-				c.SetTheme(themeConfigFor("spring-missive").Theme(mode.dark))
-				ui.Row(c).Fill().Background(mode.under).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() { s.terminalPanel(c, p, thread, pv) })
-					ui.Box(c).Width(10).FillHeight().Shrink(0).Background(a.resolve(p).backdrop)
+			tt, post := newTesterWithPost(func() {
+				s.initViewReactive(ui.Current())
+				rx := s.rxInit()
+				ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Background(mode.under)).Children(func() {
+					ui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Height(mygostyle.Fill)).Children(func() {
+						s.terminalPanel(s.palPeek(), thread, pv)
+					})
+					ui.Box().Style(mygostyle.Width(10), mygostyle.Height(mygostyle.Fill), mygostyle.NoShrink(true),
+						mygostyle.Background(func() mygostyle.Color {
+							_ = rx.prefsRev.Get()
+							return a.resolve(s.pal()).backdrop
+						}))
 				})
 			}, width, height)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-			s.page = wsPageTerminal
 			for _, state := range []string{"attached", "empty"} {
 				if state == "empty" {
-					pv.terminal = nil
+					post(func() {
+						pv.terminal = nil
+						pv.bumpTerminal()
+					})
 				}
 				for _, percent := range []int{0, 81, 100} {
-					a.BackgroundTransparency = terminalPercent{Set: true, Value: percent}
+					post(func() {
+						a.BackgroundTransparency = terminalPercent{Set: true, Value: percent}
+						s.bumpPrefs()
+					})
 					tt.Frame()
 					shot := tt.Image()
 					actual, reference := shot.RGBAAt(12, height-15), shot.RGBAAt(width-5, height-15)

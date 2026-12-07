@@ -1,16 +1,43 @@
 package ui
 
-import "github.com/egoist/mygo/ui"
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
 
-func settingsSliderPreview(c *ui.Context, p palette, key string, draw func(*ui.Painter, ui.Rect), content func()) {
-	frame := ui.Box(c.Key(key)).Size(68, 30).Radius(radiusControl).Border(1, p.Border).Shrink(0)
-	roundedPreviewContent(c, frame, draw, content)
+func settingsSliderPreview[P paletteValue](pal P, key string, draw func(*ui.Painter, ui.Rect), content func()) {
+	frame := ui.Box().Key(key).Style(
+		s.Width(68), s.Height(30), s.Radius(radiusControl),
+		s.BorderWidth(1),
+		s.BorderColor(func() s.Color { return readPalette(pal).Border }),
+		s.NoShrink(true),
+	)
+	var track func()
+	if palFn, ok := any(pal).(func() palette); ok && palFn != nil {
+		track = func() { _ = palFn() }
+	}
+	roundedPreviewContentTracked(frame, track, draw, content)
 }
 
 // Composite the wallpaper, blur and tints before clipping to the frame's
 // inner curve. Blending each layer separately hardens the antialiased edge.
-func roundedPreviewContent(c *ui.Context, frame ui.Element, draw func(*ui.Painter, ui.Rect), content func()) ui.Element {
-	return frame.Clip().Children(func() {
-		ui.Box(c.Key("preview-content")).Fill().Center().Cache().Draw(draw).Children(content)
+func roundedPreviewContent(frame ui.Element, draw func(*ui.Painter, ui.Rect), content func()) ui.Element {
+	return roundedPreviewContentTracked(frame, nil, draw, content)
+}
+
+func roundedPreviewContentTracked(frame ui.Element, track func(), draw func(*ui.Painter, ui.Rect), content func()) ui.Element {
+	frame.Style(s.Overflow(s.Clip))
+	return frame.Children(func() {
+		inner := ui.Box().Key("preview-content").Style(
+			s.Width(s.Fill), s.Height(s.Fill),
+			s.Align(s.Center), s.Justify(s.Center),
+		).Cache()
+		if track != nil {
+			ui.Effect(func() {
+				track()
+				inner.Repaint()
+			})
+		}
+		inner.Draw(draw).Children(content)
 	})
 }

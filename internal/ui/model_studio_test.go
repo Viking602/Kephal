@@ -63,14 +63,18 @@ func TestNewSessionSendsDisplayedServiceTier(t *testing.T) {
 			s.snapshot.Projects[0].DefaultServiceTier = tc.project
 			s.prefs.LastRuntime, s.prefs.LastModel = "codex", tc.model
 			s.openNew()
-			tt := ui.NewTester(s.view, 1360, 860)
+			tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 			tt.Frame()
 			label := s.tr("Speed tier") + " · " + s.speedTierLabel(tc.want)
 			if _, ok := tt.AccessByRole(ui.RoleButton, label); !ok {
 				t.Fatalf("missing speed button %q", label)
 			}
-			s.newDraft = "hello"
-			s.sendNewSession()
+			viewContext.Post(func() {
+				s.newDraft = "hello"
+				s.rxInit().newDraft.Set(s.newDraft)
+				s.sendNewSession()
+			})
+			tt.Frame()
 			th, ok := s.current()
 			if !ok || th.Model != tc.model || th.ServiceTier != tc.want {
 				t.Fatalf("created model %q, tier %q; want %q, %q", th.Model, th.ServiceTier, tc.model, tc.want)
@@ -79,14 +83,18 @@ func TestNewSessionSendsDisplayedServiceTier(t *testing.T) {
 	}
 }
 
-func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
-	for _, appearance := range []string{"dark", "light"} {
-		t.Run(appearance, func(t *testing.T) {
-			s := nebulaDemoDesktop(appearance)
+func TestModelPickerGeometryAndAttachment(t *testing.T) {
+	for _, tc := range []struct{ theme, appearance string }{
+		{"nebula", "dark"}, {"nebula", "light"},
+		{"spring-missive", "dark"}, {"spring-missive", "light"},
+	} {
+		t.Run(tc.theme+"/"+tc.appearance, func(t *testing.T) {
+			s := nebulaDemoDesktop(tc.appearance)
+			s.prefs.Theme = tc.theme
 			s.modelPopOpen = true
 			s.modelProviderTab = "codex"
 
-			tt := ui.NewTester(s.view, 1360, 860)
+			tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
 
@@ -101,6 +109,21 @@ func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
 			if !okCap || !okQuick || !okSearch || !okAll || !okRec || !okFreq || !okCodex || !okPlus {
 				t.Fatalf("missing picker controls: cap=%v quick=%v search=%v all=%v rec=%v freq=%v codex=%v plus=%v",
 					okCap, okQuick, okSearch, okAll, okRec, okFreq, okCodex, okPlus)
+			}
+			model, ok := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Sol")
+			if !ok {
+				t.Fatal("missing current model button")
+			}
+			if !model.Selected || !codexBtn.Selected || allBtn.Selected {
+				t.Error("expected the current model and its provider tab to be selected")
+			}
+			// Both sides of the model button's trailing edge are inside the
+			// same glass row, before the separate configuration button.
+			img := tt.Image()
+			x, y := int(model.Bounds.X+model.Bounds.W), int(model.Bounds.Y+model.Bounds.H/2)
+			left, right := img.RGBAAt(x-2, y), img.RGBAAt(x+2, y)
+			if maxRGBDelta(left, right) > 8 {
+				t.Fatalf("selected model has a separate button fill: %v beside %v", left, right)
 			}
 
 			// Picker must attach ABOVE the collapsed capsule (R-39).
@@ -159,7 +182,7 @@ func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
 			}
 
 			// Empty search keeps identical vertical span.
-			s.modelSearch = "zz-no-match-999"
+			viewContext.Post(func() { s.setModelPickerSearch("zz-no-match-999") })
 			tt.Frame()
 			s3, ok1 := tt.AccessByRole(ui.RoleTextField, "搜索模型或供应商")
 			p3, ok2 := tt.AccessByRole(ui.RoleButton, "模型与供应商")
@@ -168,7 +191,7 @@ func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
 			}
 
 			// Clicking right-zone Quick Config pill switches directly to Quick Agent & Effort Popover above the capsule.
-			tt.ClickAt(quickBtn.Bounds.X+quickBtn.Bounds.W/2, quickBtn.Bounds.Y+quickBtn.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: quickBtn.Bounds.X + quickBtn.Bounds.W/2, Y: quickBtn.Bounds.Y + quickBtn.Bounds.H/2})
 			tt.Frame()
 			slider, okSlider := tt.AccessByRole(ui.RoleSlider, "思考等级")
 			if !okSlider || s.modelPopOpen || s.modelEffortPopKey == "" {
@@ -196,7 +219,7 @@ func TestNebulaModelPickerBrowseVsCommitAndEffortRules(t *testing.T) {
 	s.modelPopOpen = true
 	s.modelProviderTab = "codex"
 
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -230,8 +253,11 @@ func TestNebulaModelPickerBrowseVsCommitAndEffortRules(t *testing.T) {
 
 	// 3. Re-open and click Claude Haiku 5.5 (no-effort model, R-22/R-31): auto-closes, capsule shows "默认",
 	//    and Quick Config Popover omits interactive slider.
-	s.modelPopOpen = true
-	s.modelProviderTab = "claude"
+	viewContext.Post(func() {
+		s.modelProviderTab = "claude"
+		s.rxInit().modelProviderTab.Set(s.modelProviderTab)
+		s.setModelPopOpen(true)
+	})
 	tt.Frame()
 	if err := tt.Click("Claude Haiku 5.5"); err != nil {
 		t.Fatalf("select Claude Haiku 5.5: %v", err)
@@ -249,17 +275,19 @@ func TestNebulaModelPickerBrowseVsCommitAndEffortRules(t *testing.T) {
 	if _, hasSlider := tt.AccessByRole(ui.RoleSlider, "思考等级"); hasSlider {
 		t.Fatal("no-effort model must NOT render interactive slider (R-22)")
 	}
-	s.modelEffortPopKey = ""
-
 	// 4. Switching back to Codex GPT-6.2-Sol restores saved Ultra from Thread.ModelEfforts (Rule ①, R-31)!
-	s.modelPopOpen = true
-	s.modelProviderTab = "claude"
+	viewContext.Post(func() {
+		s.setModelPickerEffortPopup("")
+		s.modelProviderTab = "claude"
+		s.rxInit().modelProviderTab.Set(s.modelProviderTab)
+		s.setModelPopOpen(true)
+	})
 	tt.Frame()
 	codexBtn, okCodex := tt.AccessByRole(ui.RoleButton, "OpenAI (Codex)")
 	if !okCodex {
 		t.Fatal("missing OpenAI (Codex) rail button")
 	}
-	tt.ClickAt(codexBtn.Bounds.X+codexBtn.Bounds.W/2, codexBtn.Bounds.Y+codexBtn.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: codexBtn.Bounds.X + codexBtn.Bounds.W/2, Y: codexBtn.Bounds.Y + codexBtn.Bounds.H/2})
 	tt.Frame()
 	if err := tt.Click("GPT-6.2-Sol"); err != nil {
 		t.Fatalf("re-select GPT-6.2-Sol: %v", err)
@@ -271,8 +299,11 @@ func TestNebulaModelPickerBrowseVsCommitAndEffortRules(t *testing.T) {
 	}
 
 	// 5. Same-agent switch to GPT-6.2-Astra (not yet in ModelEfforts, supports Ultra) inherits current Ultra (Rule ②, R-32)!
-	s.modelPopOpen = true
-	s.modelProviderTab = "codex"
+	viewContext.Post(func() {
+		s.modelProviderTab = "codex"
+		s.rxInit().modelProviderTab.Set(s.modelProviderTab)
+		s.setModelPopOpen(true)
+	})
 	tt.Frame()
 	if err := tt.Click("GPT-6.2-Astra"); err != nil {
 		t.Fatalf("select same-agent GPT-6.2-Astra: %v", err)
@@ -283,7 +314,7 @@ func TestNebulaModelPickerBrowseVsCommitAndEffortRules(t *testing.T) {
 	}
 
 	// 6. Recent ("最近") tab records recent picks in MRU order and allows 1-click jump back.
-	s.modelPopOpen = true
+	viewContext.Post(func() { s.setModelPopOpen(true) })
 	tt.Frame()
 	if err := tt.Click("最近"); err != nil {
 		t.Fatalf("click Recent rail icon: %v", err)
@@ -346,7 +377,7 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			s.modelPopOpen = true
 			s.modelProviderTab = "" // Cindy-style All Models view (deduplicated by real provider)
 
-			tt := ui.NewTester(s.view, 1360, 860)
+			tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
 
@@ -374,7 +405,7 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			if !okCfg {
 				t.Fatalf("expected row-end Quick Config button for GPT-6.2-Sol; texts=%v", tt.Texts())
 			}
-			tt.ClickAt(cfgBtn.Bounds.X+cfgBtn.Bounds.W/2, cfgBtn.Bounds.Y+cfgBtn.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: cfgBtn.Bounds.X + cfgBtn.Bounds.W/2, Y: cfgBtn.Bounds.Y + cfgBtn.Bounds.H/2})
 			tt.Frame()
 
 			piSwitchBtn, okPi := tt.AccessByRole(ui.RoleButton, "执行 Agent · Pi")
@@ -387,7 +418,7 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			}
 			saveShotIfRequested(t, "picker-cindy-codex-all-agents-"+appearance, tt.Image())
 
-			tt.ClickAt(piSwitchBtn.Bounds.X+piSwitchBtn.Bounds.W/2, piSwitchBtn.Bounds.Y+piSwitchBtn.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: piSwitchBtn.Bounds.X + piSwitchBtn.Bounds.W/2, Y: piSwitchBtn.Bounds.Y + piSwitchBtn.Bounds.H/2})
 			tt.Frame()
 			cur, _ := s.current()
 			if cur.Runtime != "pi" || cur.Model != "openai-codex/gpt-6.2-sol" {
@@ -398,7 +429,7 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			if !okDimCodex {
 				t.Fatal("expected DimAgent switch pill after switching GPT-6.2-Sol to Pi")
 			}
-			tt.ClickAt(dimCodexBtn.Bounds.X+dimCodexBtn.Bounds.W/2, dimCodexBtn.Bounds.Y+dimCodexBtn.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: dimCodexBtn.Bounds.X + dimCodexBtn.Bounds.W/2, Y: dimCodexBtn.Bounds.Y + dimCodexBtn.Bounds.H/2})
 			tt.Frame()
 			cur, _ = s.current()
 			if cur.Runtime != "dim" || cur.Model != "openai-codex/gpt-6.2-sol" {
@@ -409,7 +440,7 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			if !okCodex {
 				t.Fatal("expected Codex agent switch pill after switching to DimAgent")
 			}
-			tt.ClickAt(codexSwitchBtn.Bounds.X+codexSwitchBtn.Bounds.W/2, codexSwitchBtn.Bounds.Y+codexSwitchBtn.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: codexSwitchBtn.Bounds.X + codexSwitchBtn.Bounds.W/2, Y: codexSwitchBtn.Bounds.Y + codexSwitchBtn.Bounds.H/2})
 			tt.Frame()
 			cur, _ = s.current()
 			if cur.Runtime != "codex" || cur.Model != "gpt-6.2-sol" {
@@ -441,7 +472,7 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			if !okDim {
 				t.Fatalf("expected DeepSeek V3 quick config popover to offer DimAgent switch; texts=%v", tt.Texts())
 			}
-			tt.ClickAt(dimSwitchBtn.Bounds.X+dimSwitchBtn.Bounds.W/2, dimSwitchBtn.Bounds.Y+dimSwitchBtn.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: dimSwitchBtn.Bounds.X + dimSwitchBtn.Bounds.W/2, Y: dimSwitchBtn.Bounds.Y + dimSwitchBtn.Bounds.H/2})
 			tt.Frame()
 			cur, _ = s.current()
 			if cur.Runtime != "dim" || cur.Model != "deepseek/deepseek-chat" {
@@ -480,7 +511,11 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 
 			// 6. Once Claude Code logs in, its OAuth models appear and strictly lock to Claude Code client ONLY!
 			claude.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "oauth", Plan: "Max"}
-			s.probes["claude"] = claude
+			viewContext.Post(func() {
+				s.probes["claude"] = claude
+				s.bumpProbes()
+			})
+			tt.Frame()
 			if err := tt.Click("换模型"); err != nil {
 				t.Fatalf("click 换模型 to open picker for Claude Code: %v", err)
 			}
@@ -515,7 +550,11 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			dimInfo.Models = append([]domain.ModelInfo{
 				{ID: "dim/dim-pro-1", Name: "Dim Pro 1", Efforts: []domain.EffortLevel{domain.EffortMedium, domain.EffortHigh}},
 			}, dimInfo.Models...)
-			s.probes["dim"] = dimInfo
+			viewContext.Post(func() {
+				s.probes["dim"] = dimInfo
+				s.bumpProbes()
+			})
+			tt.Frame()
 			if err := tt.Click("换模型"); err != nil {
 				t.Fatalf("click 换模型 to open picker for DimAgent: %v", err)
 			}
@@ -550,12 +589,12 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 			if err := tt.Click("换模型"); err != nil {
 				t.Fatalf("re-open model picker via 换模型: %v", err)
 			}
-			s.modelSearch = "deepseek"
+			viewContext.Post(func() { s.setModelPickerSearch("deepseek") })
 			tt.Frame()
 			if !tt.HasText("DeepSeek") || !tt.HasText("DeepSeek V3") {
 				t.Fatalf("search for 'deepseek' should show matching provider + model; texts=%v", tt.Texts())
 			}
-			s.modelSearch = ""
+			viewContext.Post(func() { s.setModelPickerSearch("") })
 			tt.Frame()
 			if err := tt.Click("模型与供应商"); err != nil {
 				t.Fatalf("click ＋ Model Providers button: %v", err)
@@ -569,7 +608,7 @@ func TestCindyModelFirstPickerAuthGateAndAgentSwitch(t *testing.T) {
 
 func TestNebulaWorkbenchLocksToolbarBannerSettledAndShortcuts(t *testing.T) {
 	s := nebulaDemoDesktop("dark")
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -598,14 +637,14 @@ func TestNebulaWorkbenchLocksToolbarBannerSettledAndShortcuts(t *testing.T) {
 	}
 
 	// 4. Speed button disabled on non-Codex runtime (Claude, R-38).
-	s.selected = "thr-2" // Claude thread
+	viewContext.Post(func() { s.setSelected("thr-2") }) // Claude thread
 	tt.Frame()
 	if spdCl, ok := tt.AccessByRole(ui.RoleButton, "响应速度 · 标准"); !ok || !spdCl.Disabled {
 		t.Fatalf("speed toolbar button must be disabled on non-Codex thread (R-38), ok=%v disabled=%v", ok, spdCl.Disabled)
 	}
 
 	// 5. Reviewer session displays static model tag, no interactive picker button (R-35).
-	s.selected = "thr-3" // Reviewer thread
+	viewContext.Post(func() { s.setSelected("thr-3") }) // Reviewer thread
 	tt.Frame()
 	if !tt.HasText("Claude Opus 5.5") || tt.HasText("思考等级") {
 		t.Fatal("reviewer thread must display static model pill without interactive picker (R-35)")
@@ -615,28 +654,38 @@ func TestNebulaWorkbenchLocksToolbarBannerSettledAndShortcuts(t *testing.T) {
 	}
 
 	// 6. Task session (non-reviewer) locks picker read-only with amber lock bar (R-34).
-	s.snapshot.Threads[0].TaskID = "task-99"
-	s.snapshot.Threads[0].Role = "implementer"
-	s.selected = "thr-1"
-	s.modelPopOpen = true
+	viewContext.Post(func() {
+		s.snapshot.Threads[0].TaskID = "task-99"
+		s.snapshot.Threads[0].Role = "implementer"
+		s.syncThreadsSignals()
+		s.setSelected("thr-1")
+		s.setModelPopOpen(true)
+	})
 	tt.Frame()
 	if !tt.HasText("任务会话固定用 Codex · 只读") || !tt.HasText("🔒 只读") {
 		t.Fatalf("task session picker must display amber lock bar and '🔒 只读' badge (R-34)")
 	}
-	s.snapshot.Threads[0].TaskID = ""
-	s.snapshot.Threads[0].Role = ""
-	s.modelPopOpen = false
-
 	// 7. Running disables model capsule (R-33).
-	s.snapshot.Runs = []domain.Run{{ID: "run-1", ThreadID: "thr-1", State: domain.Running}}
+	viewContext.Post(func() {
+		s.snapshot.Threads[0].TaskID = ""
+		s.snapshot.Threads[0].Role = ""
+		s.syncThreadsSignals()
+		s.setModelPopOpen(false)
+		s.snapshot.Runs = []domain.Run{{ID: "run-1", ThreadID: "thr-1", State: domain.Running}}
+		s.runsChanged()
+		s.syncRunsSignals()
+	})
 	tt.Frame()
 	if capRun, ok := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Sol 高"); !ok || !capRun.Disabled {
 		t.Fatalf("running thread must disable model capsule (R-33), ok=%v disabled=%v", ok, capRun.Disabled)
 	}
-	s.snapshot.Runs = nil
-
 	// 8. Disconnected shows amber banner and disables model capsule; reconnect shows transient green banner (R-33, R-41).
-	s.connected = false
+	viewContext.Post(func() {
+		s.snapshot.Runs = nil
+		s.runsChanged()
+		s.syncRunsSignals()
+		s.setConnected(false)
+	})
 	tt.Frame()
 	if !tt.HasText("后台连接已断开 · 正在重连…") || !tt.HasText("重试") {
 		t.Fatal("disconnected state must show amber connection banner with Retry button (R-41)")
@@ -644,7 +693,7 @@ func TestNebulaWorkbenchLocksToolbarBannerSettledAndShortcuts(t *testing.T) {
 	if capDisc, ok := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Sol 高"); !ok || !capDisc.Disabled {
 		t.Fatalf("disconnected state must disable model capsule (R-33), ok=%v disabled=%v", ok, capDisc.Disabled)
 	}
-	s.connected = true
+	viewContext.Post(func() { s.setConnected(true) })
 	tt.Frame()
 	if !tt.HasText("已重新连接") {
 		t.Fatal("reconnecting must briefly show green '已重新连接' banner (R-41)")
@@ -655,24 +704,30 @@ func TestNebulaWorkbenchLocksToolbarBannerSettledAndShortcuts(t *testing.T) {
 	}
 
 	// 9. New Session with 0 available agents disables model capsule (R-37).
-	s.openNew()
-	for id, info := range s.probes {
-		info.Available = false
-		s.probes[id] = info
-	}
-	s.newModelPopOpen = false
+	viewContext.Post(func() {
+		s.openNew()
+		for id, info := range s.probes {
+			info.Available = false
+			s.probes[id] = info
+		}
+		s.bumpProbes()
+		s.setNewModelPopOpen(false)
+	})
 	tt.Frame()
 	if capNew, ok := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Sol 高"); !ok || !capNew.Disabled {
 		t.Fatalf("new session with 0 available agents must disable model capsule (R-37), ok=%v disabled=%v", ok, capNew.Disabled)
 	}
 
 	// 10. Global Ctrl+M toggles model picker on active thread.
-	s.composingNew = false
-	s.selected = "thr-1"
-	codexInfo := s.probes["codex"]
-	codexInfo.Available = true
-	s.probes["codex"] = codexInfo
-	s.modelPopOpen = false
+	viewContext.Post(func() {
+		s.setComposingNew(false)
+		s.setSelected("thr-1")
+		codexInfo := s.probes["codex"]
+		codexInfo.Available = true
+		s.probes["codex"] = codexInfo
+		s.bumpProbes()
+		s.setModelPopOpen(false)
+	})
 	tt.Frame()
 	tt.Key(ui.Cmd, ui.KeyM)
 	if !s.modelPopOpen {
@@ -720,7 +775,7 @@ func TestAGYOrchestratorDualRoleDeckAndSettings(t *testing.T) {
 	s.modelPopOpen = false
 	s.modelEffortPopKey = ""
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -761,11 +816,11 @@ func TestAGYOrchestratorDualRoleDeckAndSettings(t *testing.T) {
 	startX := plannerSlider.Bounds.X + plannerSlider.Bounds.W*0.75
 	endX := plannerSlider.Bounds.X + 10
 	midY := plannerSlider.Bounds.Y + plannerSlider.Bounds.H*0.55
-	tt.Press(startX, midY)
+	tt.Press(ui.Point{X: startX, Y: midY}, 0)
 	tt.Frame()
-	tt.Move(endX, midY)
+	tt.MoveTo(ui.Point{X: endX, Y: midY})
 	tt.Frame()
-	tt.Release(endX, midY)
+	tt.Release(ui.Point{X: endX, Y: midY})
 	tt.Frame()
 	if s.snapshot.Threads[0].Orchestrator == nil || s.snapshot.Threads[0].Orchestrator.PlannerEffort != domain.EffortLow {
 		t.Fatalf("expected dragging Planner slider to set PlannerEffort=low, got %+v", s.snapshot.Threads[0].Orchestrator)
@@ -777,7 +832,7 @@ func TestAGYOrchestratorDualRoleDeckAndSettings(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing button %q, texts=%v", label, tt.Texts())
 		}
-		tt.ClickAt(b.Bounds.X+b.Bounds.W/2, b.Bounds.Y+b.Bounds.H/2)
+		tt.ClickAt(ui.Point{X: b.Bounds.X + b.Bounds.W/2, Y: b.Bounds.Y + b.Bounds.H/2})
 		tt.Frame()
 	}
 
@@ -795,13 +850,15 @@ func TestAGYOrchestratorDualRoleDeckAndSettings(t *testing.T) {
 	}
 
 	// Settings -> Agents -> AGY with default model = Orchestrator shows Planner & Executor rows + draggable sliders.
-	s.modelEffortPopKey = ""
-	s.modelPopOpen = false
 	cfg := s.settingsDraft.ConfigFor("agy")
 	cfg.Model = "gemini-pro-orchestrator-neon"
-	s.runtimeSettings.Runtimes["agy"] = cfg
-	s.settingsDraft.Runtimes["agy"] = cfg
-	s.openSettings(1, "agy")
+	viewContext.Post(func() {
+		s.setModelPickerEffortPopup("")
+		s.setModelPopOpen(false)
+		s.runtimeSettings.Runtimes["agy"] = cfg
+		s.settingsDraft.Runtimes["agy"] = cfg
+		s.openSettings(1, "agy")
+	})
 	tt.Frame()
 	for _, want := range []string{"计划模型", "执行模型"} {
 		if !tt.HasText(want) {
@@ -814,11 +871,16 @@ func TestAGYOrchestratorDualRoleDeckAndSettings(t *testing.T) {
 		}
 	}
 	cfg.Orchestrator = &domain.OrchestratorConfig{PlannerModel: "gemini-4-carbon", PlannerEffort: domain.EffortLow}
-	s.settingsDraft.Runtimes["agy"] = cfg
+	viewContext.Post(func() {
+		s.settingsDraft.Runtimes["agy"] = cfg
+		s.bumpSettings()
+	})
+	tt.Frame()
 	if !s.settingsDirty() {
 		t.Fatal("editing only an AGY role must enable settings save")
 	}
-	s.saveRuntimeSettings()
+	viewContext.Post(s.saveRuntimeSettings)
+	tt.Frame()
 	saved := s.runtimeSettings.ConfigFor("agy").Orchestrator
 	if saved == nil || *saved != *cfg.Orchestrator || s.settingsDirty() {
 		t.Fatalf("role-only edit did not persist: %+v", saved)
@@ -887,7 +949,7 @@ func TestCindyCompactStudioLayoutAndSettle(t *testing.T) {
 			s.modelPopOpen = true
 			s.modelProviderTab = ""
 
-			tt := ui.NewTester(s.view, 1360, 860)
+			tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 			tt.Frame()
 			tt.Advance(400 * time.Millisecond)
 
@@ -934,7 +996,7 @@ func TestCindyCompactStudioLayoutAndSettle(t *testing.T) {
 			if !okCfg {
 				t.Fatal("missing row-end Configure model pill for GPT-6.2-Sol")
 			}
-			tt.ClickAt(cfgBtn.Bounds.X+cfgBtn.Bounds.W/2, cfgBtn.Bounds.Y+cfgBtn.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: cfgBtn.Bounds.X + cfgBtn.Bounds.W/2, Y: cfgBtn.Bounds.Y + cfgBtn.Bounds.H/2})
 			tt.Advance(300 * time.Millisecond)
 
 			codexPill, okCC := tt.AccessByRole(ui.RoleButton, "执行 Agent · Codex")
@@ -964,7 +1026,7 @@ func TestCindyCompactStudioLayoutAndSettle(t *testing.T) {
 			}
 
 			// 4. Switching Execution Agent pill commits engine switch, strips "(openai-codex)" bloat on capsule, and settles strictly to 0 FPS.
-			tt.ClickAt(piPill.Bounds.X+piPill.Bounds.W/2, piPill.Bounds.Y+piPill.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: piPill.Bounds.X + piPill.Bounds.W/2, Y: piPill.Bounds.Y + piPill.Bounds.H/2})
 			tt.Advance(500 * time.Millisecond)
 			cur, _ := s.current()
 			if cur.Runtime != "pi" || cur.Model != "openai-codex/gpt-6.2-sol" {
@@ -974,23 +1036,26 @@ func TestCindyCompactStudioLayoutAndSettle(t *testing.T) {
 				t.Fatalf("collapsed trigger capsule must strip redundant '(openai-codex)' suffix; texts=%v", tt.Texts())
 			}
 			if appearance == "light" {
-				s.prefs.Theme = "spring"
+				viewContext.Post(func() { s.setThemePref("spring") })
 				tt.Frame()
 				saveShotIfRequested(t, "picker-cindy-v2-side-card-spring-light", tt.Image())
-				s.prefs.Theme = "nebula"
+				viewContext.Post(func() { s.setThemePref("nebula") })
 				tt.Frame()
 			} else {
 				saveShotIfRequested(t, "picker-cindy-v2-side-card-dark", tt.Image())
 			}
 
 			// 5. Four-agent custom provider model (Codex · Claude · Pi · Dim) Config Card shows all 4 agents cleanly.
-			s.modelProviderTab = "prov:magpie"
+			viewContext.Post(func() {
+				s.modelProviderTab = "prov:magpie"
+				s.rxInit().modelProviderTab.Set(s.modelProviderTab)
+			})
 			tt.Frame()
 			magpieCfgBtn, okMagCfg := tt.AccessByRole(ui.RoleButton, "配置模型: Claude Opus 5.5 · routing group")
 			if !okMagCfg {
 				t.Fatalf("missing row-end Configure model pill for 4-agent Magpie model; texts=%v", tt.Texts())
 			}
-			tt.ClickAt(magpieCfgBtn.Bounds.X+magpieCfgBtn.Bounds.W/2, magpieCfgBtn.Bounds.Y+magpieCfgBtn.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: magpieCfgBtn.Bounds.X + magpieCfgBtn.Bounds.W/2, Y: magpieCfgBtn.Bounds.Y + magpieCfgBtn.Bounds.H/2})
 			tt.Advance(300 * time.Millisecond)
 			if appearance == "light" {
 				saveShotIfRequested(t, "picker-cindy-v2-4agents-light", tt.Image())
@@ -1014,20 +1079,20 @@ func TestCindyCompactStudioLayoutAndSettle(t *testing.T) {
 			}
 			tt.Advance(300 * time.Millisecond)
 			if appearance == "light" {
-				s.prefs.Theme = "spring"
+				viewContext.Post(func() { s.setThemePref("spring") })
 				tt.Frame()
 				saveShotIfRequested(t, "picker-cindy-v2-quick-pop-spring-light", tt.Image())
-				s.prefs.Theme = "nebula"
+				viewContext.Post(func() { s.setThemePref("nebula") })
 				tt.Frame()
 			}
 			if !tt.HasText("换模型") {
 				t.Fatal("Quick Config Popover should offer '换模型' quick-switch action")
 			}
 
-			for elapsed := time.Duration(0); tt.FramePending() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
+			for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < composerMarqueeSweepDuration+500*time.Millisecond; elapsed += 16 * time.Millisecond {
 				tt.Advance(16 * time.Millisecond)
 			}
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatal("model picker should settle strictly to 0 FPS after animations complete")
 			}
 		})
@@ -1045,7 +1110,7 @@ func TestCindyCompactStudioLayoutAndSettle(t *testing.T) {
 	if !okCfgN {
 		t.Fatal("narrow viewport missing row-end Configure model pill")
 	}
-	ttNarrow.ClickAt(cfgNarrow.Bounds.X+cfgNarrow.Bounds.W/2, cfgNarrow.Bounds.Y+cfgNarrow.Bounds.H/2)
+	ttNarrow.ClickAt(ui.Point{X: cfgNarrow.Bounds.X + cfgNarrow.Bounds.W/2, Y: cfgNarrow.Bounds.Y + cfgNarrow.Bounds.H/2})
 	ttNarrow.Frame()
 	searchIn, okS := ttNarrow.AccessByRole(ui.RoleTextField, "搜索模型或供应商")
 	sliderN, okSlN := ttNarrow.AccessByRole(ui.RoleSlider, "思考等级")
@@ -1118,7 +1183,7 @@ func TestModelPickerRejectsCustomEndpointAndTokenAuthShowsOnlyOAuth(t *testing.T
 	// 1. Model Picker shows OAuth Codex & AGY, and completely excludes custom-endpoint Claude & DimAgent.
 	s.modelPopOpen = true
 	s.modelProviderTab = ""
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -1140,8 +1205,10 @@ func TestModelPickerRejectsCustomEndpointAndTokenAuthShowsOnlyOAuth(t *testing.T
 	}
 
 	// 2. Settings -> Agent Providers -> Claude Code shows Auth Token info + "OAuth 登录" (NOT Switch/Logout).
-	s.modelPopOpen = false
-	s.openSettings(1, "claude")
+	viewContext.Post(func() {
+		s.setModelPopOpen(false)
+		s.openSettings(1, "claude")
+	})
 	tt.Frame()
 	if !tt.HasText("Auth Token 认证") || !tt.HasText("http://127.0.0.1:3425") {
 		t.Fatalf("expected Claude Agent Provider card to still display local auth/endpoint info; texts=%v", tt.Texts())
@@ -1154,11 +1221,14 @@ func TestModelPickerRejectsCustomEndpointAndTokenAuthShowsOnlyOAuth(t *testing.T
 	}
 
 	// 3. Settings -> Model Providers -> Subscriptions & logins excludes custom-endpoint Claude & API-key Codex.
-	s.mp.codexHostAuth = &agent.AccountInfo{LoggedIn: true, AuthMethod: "api_key"}
-	codexAPI := s.probes["codex"]
-	codexAPI.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "api_key"}
-	s.probes["codex"] = codexAPI
-	s.openSettings(10, "")
+	viewContext.Post(func() {
+		s.mp.codexHostAuth = &agent.AccountInfo{LoggedIn: true, AuthMethod: "api_key"}
+		codexAPI := s.probes["codex"]
+		codexAPI.Account = &agent.AccountInfo{LoggedIn: true, AuthMethod: "api_key"}
+		s.probes["codex"] = codexAPI
+		s.bumpProbes()
+		s.openSettings(10, "")
+	})
 	tt.Frame()
 	if _, ok := tt.AccessByRole(ui.RoleButton, "Claude Code"); ok {
 		t.Fatal("custom-endpoint Claude Code must NOT appear in Settings -> Model Providers")

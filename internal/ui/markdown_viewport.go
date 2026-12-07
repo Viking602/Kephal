@@ -1,9 +1,12 @@
 package ui
 
 import (
+	"maps"
+	"math"
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown/parser"
 )
@@ -12,73 +15,158 @@ import (
 // While scrolling, keep the measured height of distant, settled blocks. The
 // original Markdown view still owns the document, block ordering and margins.
 type markdownBlockViewport struct {
-	width, windowWidth, windowHeight float32
-	scrollY, scrollDelta             float32
-	measuredAfter                    time.Time
+	probes map[markdownBlockRange]markdownBlockProbe
 }
 
 type markdownCodeState struct {
-	scroll    ui.ScrollState
-	collapsed bool
+	scroll    *ui.ScrollState
+	collapsed *ui.Signal[bool]
 }
 
-type markdownBlockMeasure struct {
+type markdownBlockRange struct {
 	start, end int
-	width      float32
+	kind       parser.Kind
+	source     string
 }
 
-func (v *markdownBlockViewport) canSkip(c *ui.Context, root ui.Element, session *sessionView, changed, streaming bool) bool {
-	w, h := c.Size()
-	width := root.LayoutBounds().W
-	if changed || width != v.width || w != v.windowWidth || h != v.windowHeight {
-		v.width, v.windowWidth, v.windowHeight = width, w, h
-		v.measuredAfter = c.Now()
-	}
-	if session == nil || session.timelineScroll == nil {
-		return false
-	}
-	y := session.timelineScroll.Y
-	v.scrollDelta = y - v.scrollY
-	v.scrollY = y
-	return width > 0 && c.Now().After(v.measuredAfter) &&
-		(streaming || c.Now().Before(session.scrollUntil)) && !root.FocusWithin()
+type markdownBlockProbe struct {
+	start, end ui.Element
+	open       bool
 }
 
-func (v *markdownBlockViewport) placeholder(c *ui.Context, doc *parser.Document, block *parser.Block, canSkip, hasImages, streaming bool) bool {
+type markdownBlockWindow struct {
+	theme        chatMarkdownThemeKey
+	placeholders map[markdownBlockRange]float32
+}
+
+func (v *markdownBlockViewport) watch(root ui.Element, scroll *ui.ScrollState, large, streaming func() bool, theme func() chatMarkdownThemeKey) *ui.Signal[*markdownBlockWindow] {
+	window := ui.NewSignal[*markdownBlockWindow](nil)
+	if scroll == nil {
+		return window
+	}
+	c := ui.Current()
+	moving := ui.NewSignal(false)
+	var quietAt time.Time
+	var cancel func()
+	var finish func()
+	finish = func() {
+		if remaining := quietAt.Sub(c.Now()); remaining > 0 {
+			cancel = c.After(remaining, finish)
+			return
+		}
+		cancel = nil
+		moving.Set(false)
+	}
+	ui.OnCleanup(func() {
+		if cancel != nil {
+			cancel()
+		}
+	})
+	ui.Watch(func() float32 {
+		if large() {
+			return scroll.Y()
+		}
+		return 0
+	}, func(y, prev float32) {
+		if y == prev {
+			return
+		}
+		// A continuous gesture extends one pending check. Cancelling and
+		// replacing a MyGo timer on every frame still wakes the native loop.
+		quietAt = c.Now().Add(timelineScrollQuietPeriod)
+		if cancel == nil {
+			moving.Set(true)
+			cancel = c.After(timelineScrollQuietPeriod, finish)
+		}
+	})
+
+	type viewportInput struct {
+		theme         chatMarkdownThemeKey
+		width, height float32
+		page          int
+		live, focused bool
+	}
+	size := root.Size()
+	ui.Watch(func() viewportInput {
+		if !large() {
+			return viewportInput{}
+		}
+		live := streaming()
+		if !live && !moving.Get() && !scroll.Scrolling() {
+			return viewportInput{focused: root.FocusWithin()}
+		}
+		_ = scroll.Y()
+		height := c.Size().Get().Height
+		if height <= 0 {
+			return viewportInput{}
+		}
+		page := int(math.Floor(float64(-root.LayoutBounds().Y / height)))
+		return viewportInput{theme(), size.Get().Width, height, page, live, root.FocusWithin()}
+	}, func(in, prev viewportInput) {
+		// Keep the elements that own an active selection or focused control.
+		if in.focused {
+			return
+		}
+		if in.width <= 0 || prev.width > 0 && (in.width != prev.width || in.theme != prev.theme) {
+			window.Set(nil)
+			return
+		}
+		rootY := root.LayoutBounds().Y
+		// Keep a full page of overscan on both sides. Moving within a page
+		// keeps the same blocks mounted, including after a programmatic jump.
+		top := float32(in.page-1) * in.height
+		bottom := float32(in.page+3) * in.height
+		placeholders := make(map[markdownBlockRange]float32)
+		for span, probe := range v.probes {
+			if in.live && (probe.open || span.kind != parser.CodeBlock && strings.Contains(span.source, "[")) {
+				continue
+			}
+			start := probe.start.LayoutBounds()
+			end := probe.end.LayoutBounds().Y
+			height := end - start.Y
+			if start.W > 0 && height > 0 && (end-rootY < top || start.Y-rootY > bottom) {
+				placeholders[span] = height
+			}
+		}
+		if len(placeholders) == 0 {
+			window.Set(nil)
+		} else if old := window.Peek(); old == nil || old.theme != in.theme || !maps.Equal(old.placeholders, placeholders) {
+			window.Set(&markdownBlockWindow{in.theme, placeholders})
+		}
+	})
+	return window
+}
+
+func (v *markdownBlockViewport) placeholder(doc *parser.Document, block *parser.Block, window *markdownBlockWindow) bool {
 	switch block.Kind {
 	case parser.Paragraph, parser.Heading, parser.Table, parser.CodeBlock:
 	default:
 		return false
 	}
-	// An absolutely positioned element measures its enclosing block without
-	// participating in layout, including when the placeholder is showing.
-	probe := ui.Box(c.Key("markdown-block-bounds")).Absolute().
-		Left(0).Right(0).Top(0).Bottom(0).IgnoreInput(true)
-	layout := probe.LayoutBounds()
-	current := markdownBlockMeasure{block.Start, block.End, layout.W}
-	last := ui.Local(probe, "source-range", func() markdownBlockMeasure { return markdownBlockMeasure{start: -1} })
-	measured := *last == current
-	*last = current
-	if !canSkip || !measured || (streaming && block.Open) || layout.H <= 0 {
+	span := markdownBlockRange{block.Start, block.End, block.Kind, doc.Source()[block.Start:block.End]}
+	// Images can load after the rest of the block has settled.
+	if strings.Contains(span.source, "![") {
 		return false
 	}
-	bounds := probe.Bounds()
-	// Bounds describe the last layout. On a page jump, build both the old
-	// and the incoming viewport before the scroll transform takes effect.
-	nearViewport := func(y float32) bool {
-		return y+bounds.H >= -v.windowHeight && y <= 2*v.windowHeight
+	// The first child starts below the block's top padding. Measure from
+	// there so the placeholder only replaces content, leaving the padding
+	// and any list marker to the Markdown renderer.
+	start := ui.Box().Style(s.Height(0), s.NoShrink(true)).IgnoreInput(true)
+	end := ui.Box().Style(s.Position(s.Absolute), s.Height(0), s.Bottom(0)).IgnoreInput(true)
+	if v.probes == nil {
+		v.probes = make(map[markdownBlockRange]markdownBlockProbe)
 	}
-	if bounds.H <= 0 || nearViewport(bounds.Y) || nearViewport(bounds.Y-v.scrollDelta) {
-		return false
-	}
-	if hasImages || (streaming && block.Kind != parser.CodeBlock) {
-		// Images can load asynchronously. A newly appended reference
-		// definition can also change the layout of an earlier paragraph.
-		content := doc.Source()[block.Start:block.End]
-		if (hasImages && strings.Contains(content, "![")) || (streaming && block.Kind != parser.CodeBlock && strings.Contains(content, "[")) {
-			return false
+	v.probes[span] = markdownBlockProbe{start, end, block.Open}
+	ui.OnCleanup(func() {
+		if v.probes[span].start == start {
+			delete(v.probes, span)
+		}
+	})
+	if window != nil && !block.Open {
+		if height, ok := window.placeholders[span]; ok {
+			ui.Box().Style(s.Height(height), s.NoShrink(true))
+			return true
 		}
 	}
-	ui.Box(c).Height(layout.H).Shrink(0)
-	return true
+	return false
 }

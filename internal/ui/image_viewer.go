@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
@@ -214,7 +215,7 @@ func (s *desktop) loadPreviewImageRender(filePath string) (ui.ImageSource, int64
 			}
 			delete(previewImageInFlight, p)
 			previewImageMu.Unlock()
-			s.post(func() {})
+			s.post(s.bumpImageViewer)
 		}()
 	}
 	previewImageMu.Unlock()
@@ -259,28 +260,24 @@ type imageViewerItem struct {
 }
 
 type imageLightboxState struct {
-	open      bool
-	items     []imageViewerItem
-	index     int
-	scale     float32
-	panX      float32
-	panY      float32
-	quarter   int
-	viewport  ui.Rect
-	snap      bool
-	loading   bool
-	errMsg    string
-	loadSeq   uint64
-	lastClick time.Time
-	lastPos   [2]float32
+	open     bool
+	items    []imageViewerItem
+	index    int
+	scale    float32
+	panX     float32
+	panY     float32
+	quarter  int
+	viewport ui.Rect
+	snap     bool
+	loading  bool
+	errMsg   string
+	loadSeq  uint64
 
 	// Shared-element thumbnail <-> lightbox continuity state.
 	origins           map[string]imageOriginEntry
 	morphActive       bool
 	morphClosing      bool
 	morphPendingStart bool
-	morphStartAt      time.Time
-	morphDur          time.Duration
 	morphFromK        float32
 	morphToK          float32
 	morphCurK         float32
@@ -294,14 +291,11 @@ type imageLightboxState struct {
 	closingPanY       float32
 	closingQuarter    int
 	focusClosePending bool
-	hadFocusWithin    bool
 	restoreOriginKey  string
 
 	// Directional gallery switch (<- / ->) state.
 	slideActive       bool
 	slidePendingStart bool
-	slideStartAt      time.Time
-	slideDur          time.Duration
 	slideDir          float32
 	slideByKeyboard   bool
 }
@@ -314,24 +308,22 @@ func (s *desktop) registerImageOrigin(key string, el ui.Element, radius float32)
 	if v.origins == nil {
 		v.origins = make(map[string]imageOriginEntry, 16)
 	}
-	r := el.Bounds()
-	prev := v.origins[key]
-	if r.W <= 0 || r.H <= 0 {
-		r = prev.Rect
-	}
-	v.origins[key] = imageOriginEntry{
-		Rect:   r,
-		Radius: radius,
-		El:     el,
-	}
+	v.origins[key] = imageOriginEntry{Rect: v.origins[key].Rect, Radius: radius, El: el}
+	ui.Watch(el.Size().Get, func(_, _ ui.Size) {
+		if r := el.Bounds(); r.W > 0 && r.H > 0 && v.origins[key].El == el {
+			v.origins[key] = imageOriginEntry{Rect: r, Radius: radius, El: el}
+		}
+	})
 }
 
 func (s *desktop) isImageOriginHidden(key string, reduceMotion bool) bool {
 	if key == "" || reduceMotion {
 		return false
 	}
+	rx := s.rxInit()
+	_ = rx.imageViewerRev.Get()
 	v := &s.imageViewer
-	if v.open && v.index >= 0 && v.index < len(v.items) {
+	if rx.imageViewerOpen.Get() && v.index >= 0 && v.index < len(v.items) {
 		it := v.items[v.index]
 		if it.OriginKey == key && v.quarter%4 == 0 && v.scale <= 1.05 {
 			return true
@@ -358,10 +350,16 @@ func (s *desktop) resolveItemOrigin(it imageViewerItem, vp ui.Rect) (ui.Rect, fl
 	r := it.OriginRect
 	rad := it.OriginRadius
 	if it.OriginKey != "" && v.origins != nil {
-		if reg, ok := v.origins[it.OriginKey]; ok && reg.Rect.W >= 8 && reg.Rect.H >= 8 {
-			r = reg.Rect
-			if reg.Radius > 0 {
-				rad = reg.Radius
+		if reg, ok := v.origins[it.OriginKey]; ok {
+			bounds := reg.El.Bounds()
+			if bounds.W < 8 || bounds.H < 8 {
+				bounds = reg.Rect
+			}
+			if bounds.W >= 8 && bounds.H >= 8 {
+				r = bounds
+				if reg.Radius > 0 {
+					rad = reg.Radius
+				}
 			}
 		}
 	}
@@ -415,7 +413,7 @@ func (s *desktop) openImageViewerWithOrigin(items []imageViewerItem, startIdx in
 		startK = clamp01(v.morphCurK)
 	}
 
-	v.open = true
+	v.loadSeq++
 	v.items = copied
 	v.index = startIdx
 	v.scale = 1
@@ -430,7 +428,6 @@ func (s *desktop) openImageViewerWithOrigin(items []imageViewerItem, startIdx in
 	v.morphActive = true
 	v.morphClosing = false
 	v.morphPendingStart = true
-	v.morphStartAt = time.Time{}
 	v.morphFromK = startK
 	v.morphToK = 1
 	v.morphCurK = startK
@@ -439,14 +436,15 @@ func (s *desktop) openImageViewerWithOrigin(items []imageViewerItem, startIdx in
 	v.morphHasOrigin = hasOrig
 	v.morphByKeyboard = byKeyboard
 	v.focusClosePending = byKeyboard
-	v.hadFocusWithin = false
 	v.restoreOriginKey = copied[startIdx].OriginKey
 
 	v.slideActive = false
 	v.slidePendingStart = false
 	v.slideDir = 0
 
+	s.setImageViewerOpen(true)
 	s.ensureViewerItemLoaded()
+	s.bumpImageViewer()
 }
 
 func (s *desktop) openImageFile(filePath, displayName string) {
@@ -580,18 +578,18 @@ func (s *desktop) closeImageViewerWith(byKeyboard bool) {
 		curK = clamp01(v.morphCurK)
 	}
 
-	// Restore focus back to triggering thumbnail if opened by keyboard or focus was inside viewer.
-	if (v.morphByKeyboard || v.hadFocusWithin || byKeyboard) && v.origins != nil {
+	// For a keyboard-opened gallery, return focus to the current thumbnail.
+	// The modal restores the original pointer focus with its existing modality.
+	if v.morphByKeyboard && v.origins != nil {
 		restoreKey := curItem.OriginKey
 		if restoreKey == "" {
 			restoreKey = v.restoreOriginKey
 		}
-		if reg, ok := v.origins[restoreKey]; ok && reg.Rect.W > 0 {
+		if reg, ok := v.origins[restoreKey]; ok && reg.El.Valid() {
 			reg.El.Focus()
 		}
 	}
 
-	v.open = false
 	v.loading = false
 	v.errMsg = ""
 	v.loadSeq++
@@ -609,7 +607,6 @@ func (s *desktop) closeImageViewerWith(byKeyboard bool) {
 		v.morphActive = true
 		v.morphClosing = true
 		v.morphPendingStart = true
-		v.morphStartAt = time.Time{}
 		v.morphFromK = curK
 		v.morphToK = 0
 		v.morphCurK = curK
@@ -623,6 +620,8 @@ func (s *desktop) closeImageViewerWith(byKeyboard bool) {
 		v.morphPendingStart = false
 		v.morphCurK = 0
 	}
+	s.setImageViewerOpen(false)
+	s.bumpImageViewer()
 }
 
 func (s *desktop) showViewerIndex(idx int) {
@@ -631,7 +630,7 @@ func (s *desktop) showViewerIndex(idx int) {
 
 func (s *desktop) showViewerIndexWith(idx int, byKeyboard bool) {
 	v := &s.imageViewer
-	if len(v.items) == 0 {
+	if !v.open || len(v.items) == 0 {
 		return
 	}
 	if idx < 0 {
@@ -647,6 +646,7 @@ func (s *desktop) showViewerIndexWith(idx int, byKeyboard bool) {
 	if idx < v.index {
 		dir = -1
 	}
+	v.loadSeq++
 	v.index = idx
 	v.scale = 1
 	v.panX = 0
@@ -659,10 +659,10 @@ func (s *desktop) showViewerIndexWith(idx int, byKeyboard bool) {
 	}
 	v.slideActive = true
 	v.slidePendingStart = true
-	v.slideStartAt = time.Time{}
 	v.slideDir = dir
 	v.slideByKeyboard = byKeyboard
 	s.ensureViewerItemLoaded()
+	s.bumpImageViewer()
 }
 
 func (s *desktop) ensureViewerItemLoaded() {
@@ -716,9 +716,10 @@ func (s *desktop) ensureViewerItemLoaded() {
 	go func() {
 		src, sz, err := loadPreviewImageSource(path)
 		s.post(func() {
-			if !v.open || v.loadSeq != seq || idx >= len(v.items) || v.items[idx].Path != path {
+			if !v.open || v.loadSeq != seq || v.index != idx || idx >= len(v.items) || v.items[idx].Path != path {
 				return
 			}
+			defer s.bumpImageViewer()
 			v.loading = false
 			if err != nil {
 				v.errMsg = err.Error()
@@ -734,17 +735,16 @@ func (s *desktop) ensureViewerItemLoaded() {
 	}()
 }
 
-func (v *imageLightboxState) naturalSize(src ui.ImageSource) (w, h float32) {
-	w, h = ui.ImageSize(src)
-	if v.quarter%2 != 0 {
-		w, h = h, w
-	}
-	return w, h
+func (v *imageLightboxState) fitRect(src ui.ImageSource) ui.Rect {
+	return fitViewerImage(src, v.quarter, v.viewport)
 }
 
-func (v *imageLightboxState) fitRect(src ui.ImageSource) ui.Rect {
-	nw, nh := v.naturalSize(src)
-	vw, vh := v.viewport.W, v.viewport.H
+func fitViewerImage(src ui.ImageSource, quarter int, viewport ui.Rect) ui.Rect {
+	nw, nh := ui.ImageSize(src)
+	if quarter%2 != 0 {
+		nw, nh = nh, nw
+	}
+	vw, vh := viewport.W, viewport.H
 	if nw <= 0 || nh <= 0 || vw <= 0 || vh <= 0 {
 		return ui.Rect{}
 	}
@@ -796,688 +796,650 @@ func (v *imageLightboxState) resetTransform() {
 	v.panY = 0
 }
 
-func (s *desktop) imageViewerOverlay(c *ui.Context, p palette) {
+// The closing surface stays visible without taking input, so its source can
+// reopen the viewer while the image is still returning to the thumbnail.
+func (s *desktop) imageViewerOverlay() {
+	rx := s.rxInit()
+	ui.Show(rx.imageViewerOpen.Get, func() {
+		s.renderImageViewer(false)
+	}, func() {
+		ui.Show(func() bool {
+			_ = rx.imageViewerRev.Get()
+			return s.imageViewer.morphClosing && s.imageViewer.morphActive
+		}, func() {
+			s.renderImageViewer(true)
+		})
+	})
+}
+
+type viewerImageTransform struct {
+	fit         ui.Rect
+	scale, x, y float32
+	quarter     int
+}
+
+func (s *desktop) renderImageViewer(closing bool) {
+	c := ui.Current()
 	v := &s.imageViewer
-	closing := !v.open && v.morphClosing && v.morphActive
-	if !v.open && !closing {
-		return
-	}
-	var item imageViewerItem
-	frameIdx := v.index
-	if closing {
-		item = v.closingItem
-		frameIdx = -1
-	} else {
-		if len(v.items) == 0 {
-			return
+	rx := s.rxInit()
+	revision := rx.imageViewerRev.Get
+	item := ui.NewMemo(func() imageViewerItem {
+		_ = revision()
+		if closing {
+			return v.closingItem
 		}
-		if v.index < 0 || v.index >= len(v.items) {
-			v.index = 0
+		if v.index >= 0 && v.index < len(v.items) {
+			return v.items[v.index]
 		}
-		item = v.items[v.index]
-		frameIdx = v.index
-	}
+		return imageViewerItem{}
+	})
+	transform := ui.NewMemo(func() viewerImageTransform {
+		_ = revision()
+		sz := c.Size().Get()
+		scale, x, y, quarter := v.scale, v.panX, v.panY, v.quarter
+		if closing {
+			scale, x, y, quarter = v.closingScale, v.closingPanX, v.closingPanY, v.closingQuarter
+		}
+		viewport := ui.Rect{W: sz.Width, H: sz.Height}
+		return viewerImageTransform{fitViewerImage(item.Get().Src, quarter, viewport), scale, x, y, quarter}
+	})
+	ui.Watch(c.Size().Get, func(sz, _ ui.Size) {
+		v.viewport = ui.Rect{W: sz.Width, H: sz.Height}
+		if !closing && item.Peek().Src != nil {
+			x, y := v.panX, v.panY
+			v.clampPan(v.fitRect(item.Peek().Src))
+			if v.panX != x || v.panY != y {
+				v.snap = true
+				s.bumpImageViewer()
+			}
+		}
+	})
 
-	// Determine natural pixel size (unrotated for header display) and fitted viewport rect.
-	origW, origH := ui.ImageSize(item.Src)
-	winW, winH := c.Size()
-	if winW > 0 && winH > 0 {
-		v.viewport = ui.Rect{W: winW, H: winH}
-	}
-	fit := v.fitRect(item.Src)
-	nw, _ := v.naturalSize(item.Src)
-	naturalScale := float32(1)
-	if fit.W > 0 && nw > 0 {
-		naturalScale = nw / fit.W
-	}
-	actualPct := int(math.Round(float64(v.scale / naturalScale * 100)))
-	if actualPct < 1 {
-		actualPct = 1
-	}
-
-	backdropCol := ui.RGBA(9, 11, 16, 0.88)
-	pillBg := ui.RGBA(22, 25, 34, 0.86)
-	pillBorder := ui.RGBA(255, 255, 255, 0.13)
-	if p.Nebula {
-		// Spec 5.7, 27-image-viewer: rgba(6,4,16,.86) scrim + opaque Nebula dark capsule toolbar.
-		backdropCol = ui.RGBA(6, 4, 16, 0.86)
-		pillBg = ui.RGB(20, 16, 44)
-		pillBorder = ui.RGBA(186, 178, 245, 0.24)
-	} else if !p.Dark {
-		backdropCol = ui.RGBA(14, 18, 28, 0.82)
-	}
-	pillFg := ui.RGB(244, 246, 250)
-	pillMuted := ui.RGBA(226, 232, 240, 0.72)
-	pillHover := ui.RGBA(255, 255, 255, 0.13)
-	reduceMotion := s.reduceMotion(c)
-	now := c.Now()
-
-	// Evaluate shared-element open/close morph progress along deterministic c.Now().
-	morphK := float32(1)
-	morphU := float32(1)
-	if closing {
-		morphK = 0
-	}
-	if v.morphActive {
+	morph := ui.NewAnimated(1, ui.Animation{})
+	slide := ui.NewAnimated(1, ui.Animation{})
+	ui.Watch(revision, func(_, _ uint64) {
+		rm := s.reduceMotionPeek()
+		instant := s.themeWaveActivePeek() || rx.themeSnapActive.Peek() || (!rm && s.palPeek().InstantTransition)
 		if v.morphPendingStart {
 			v.morphPendingStart = false
-			v.morphStartAt = now
-			if origR, origRad, hasOrig := s.resolveItemOrigin(item, v.viewport); hasOrig {
-				if !closing || (v.closingQuarter%4 == 0 && v.closingScale <= 1.05) {
-					v.morphOriginRect = origR
-					v.morphOriginRadius = origRad
-					v.morphHasOrigin = true
-				}
+			dur, remaining := viewerOpenMorphDur, 1-v.morphFromK
+			if v.morphByKeyboard {
+				dur = viewerKeyOpenDur
 			}
-			switch {
-			case s.themeWave.active || p.Transition.Duration < 0:
-				v.morphDur = 0
-			case reduceMotion:
-				v.morphDur = reduceMotionFadeDur
-			case closing:
-				base := viewerCloseMorphDur
-				if v.morphByKeyboard {
-					base = viewerKeyCloseDur
-				}
-				v.morphDur = time.Duration(float32(base) * max(float32(0.35), v.morphFromK))
-			default:
-				base := viewerOpenMorphDur
-				if v.morphByKeyboard {
-					base = viewerKeyOpenDur
-				}
-				v.morphDur = time.Duration(float32(base) * max(float32(0.35), 1-v.morphFromK))
-			}
-		}
-		if v.morphDur <= 0 {
-			morphU = 1
-		} else {
-			morphU = clamp01(float32(now.Sub(v.morphStartAt)) / float32(v.morphDur))
-		}
-		var eased float32
-		if reduceMotion {
-			eased = ui.EaseOut(morphU)
-		} else {
-			eased = motion.SoftEase(morphU)
-		}
-		morphK = v.morphFromK + (v.morphToK-v.morphFromK)*eased
-		v.morphCurK = morphK
-		if morphU >= 1 {
-			v.morphActive = false
-			v.morphCurK = v.morphToK
 			if closing {
-				v.morphClosing = false
+				dur, remaining = viewerCloseMorphDur, v.morphFromK
+				if v.morphByKeyboard {
+					dur = viewerKeyCloseDur
+				}
+			}
+			dur = time.Duration(float32(dur) * max(0.35, remaining))
+			if rm {
+				dur = reduceMotionFadeDur
+			}
+			startViewerAnimation(morph, dur, instant, rm)
+		}
+		if !closing && v.slidePendingStart {
+			v.slidePendingStart = false
+			dur := viewerGallerySlideDur
+			if v.slideByKeyboard {
+				dur = viewerGalleryKeyDur
+			}
+			if rm {
+				dur = reduceMotionFadeDur
+			}
+			startViewerAnimation(slide, dur, instant, rm)
+		}
+	})
+	ui.Watch(morph.Get, func(u, _ float32) {
+		if !v.morphActive {
+			return
+		}
+		v.morphCurK = viewerMorphProgress(v.morphFromK, v.morphToK, u, s.reduceMotionPeek())
+		if u >= 1 {
+			v.morphActive = false
+			v.morphClosing = false
+			if closing {
 				if testImageViewerObserver != nil {
 					testImageViewerObserver(imageViewerMorphSnapshot{
-						Open:         false,
-						Closing:      false,
-						MorphActive:  false,
-						HasOrigin:    v.morphHasOrigin,
-						K:            0,
-						ScreenRadius: v.morphOriginRadius,
-						OriginRect:   v.morphOriginRect,
-						FitRect:      fit,
+						HasOrigin: v.morphHasOrigin, ScreenRadius: v.morphOriginRadius,
+						OriginRect: v.morphOriginRect, FitRect: transform.Peek().fit,
 					})
 				}
-				return
-			}
-		} else {
-			c.AnimationFrame()
-		}
-	} else {
-		v.morphCurK = 1
-	}
-
-	// Evaluate staged backdrop, chrome, and image transform parameters (spec §3).
-	backdropAlpha := float32(1)
-	chromeAlpha := float32(1)
-	imageAlpha := float32(1)
-	morphScale := float32(1)
-	morphTX := float32(0)
-	morphTY := float32(0)
-	screenRad := viewerTargetRadius
-	canMorphGeometry := !reduceMotion && v.morphHasOrigin && item.Src != nil && fit.W > 1 && fit.H > 1
-
-	if v.morphActive {
-		switch {
-		case reduceMotion:
-			backdropAlpha = clamp01(morphK)
-			chromeAlpha = clamp01(morphK)
-			imageAlpha = clamp01(morphK)
-		case !closing:
-			backdropAlpha = clamp01(morphK)
-			// Endpoint-only chrome fades in after ~48% of displacement completes (spec §3).
-			chromeAlpha = clamp01((morphK - 0.48) / 0.52)
-			if canMorphGeometry {
-				if liveR, liveRad, ok := s.resolveItemOrigin(item, v.viewport); ok {
-					v.morphOriginRect = liveR
-					v.morphOriginRadius = liveRad
-				}
-				ox := v.morphOriginRect.X + v.morphOriginRect.W*0.5
-				oy := v.morphOriginRect.Y + v.morphOriginRect.H*0.5
-				fx := fit.X + fit.W*0.5
-				fy := fit.Y + fit.H*0.5
-				morphTX = (ox - fx) * (1 - morphK)
-				morphTY = (oy - fy) * (1 - morphK)
-				s0 := clampF32(min(v.morphOriginRect.W/fit.W, v.morphOriginRect.H/fit.H), 0.05, 1.0)
-				morphScale = s0 + (1-s0)*morphK
-				screenRad = v.morphOriginRadius + (viewerTargetRadius-v.morphOriginRadius)*morphK
-				imageAlpha = 1
-			} else {
-				morphScale = 0.94 + 0.06*morphK
-				imageAlpha = clamp01(morphU / 0.35)
-			}
-		default: // closing
-			// Origin-only lightbox chrome fades out within the first 30% of closing (spec §3).
-			chromeAlpha = clamp01(1 - morphU/0.30)
-			backdropAlpha = clamp01(1 - morphU/0.72)
-			if canMorphGeometry {
-				if liveR, liveRad, ok := s.resolveItemOrigin(item, v.viewport); ok {
-					v.morphOriginRect = liveR
-					v.morphOriginRadius = liveRad
-				}
-				ox := v.morphOriginRect.X + v.morphOriginRect.W*0.5
-				oy := v.morphOriginRect.Y + v.morphOriginRect.H*0.5
-				fx := fit.X + fit.W*0.5
-				fy := fit.Y + fit.H*0.5
-				morphTX = (ox - fx) * (1 - morphK)
-				morphTY = (oy - fy) * (1 - morphK)
-				s0 := clampF32(min(v.morphOriginRect.W/fit.W, v.morphOriginRect.H/fit.H), 0.05, 1.0)
-				morphScale = s0 + (1-s0)*morphK
-				screenRad = v.morphOriginRadius + (viewerTargetRadius-v.morphOriginRadius)*morphK
-				imageAlpha = 1
-			} else {
-				morphScale = 0.94 + 0.06*morphK
-				imageAlpha = clamp01(morphK)
+				s.bumpImageViewer()
 			}
 		}
-	}
-
-	// Evaluate directional gallery slide (<- / ->).
-	galleryOffsetX := float32(0)
-	galleryAlpha := float32(1)
-	if v.slideActive && !closing {
-		if v.slidePendingStart {
-			v.slidePendingStart = false
-			v.slideStartAt = now
-			switch {
-			case s.themeWave.active || p.Transition.Duration < 0:
-				v.slideDur = 0
-			case reduceMotion:
-				v.slideDur = reduceMotionFadeDur
-			case v.slideByKeyboard:
-				v.slideDur = viewerGalleryKeyDur
-			default:
-				v.slideDur = viewerGallerySlideDur
-			}
-		}
-		su := float32(1)
-		if v.slideDur > 0 {
-			su = clamp01(float32(now.Sub(v.slideStartAt)) / float32(v.slideDur))
-		}
-		if su >= 1 {
+	})
+	ui.Watch(slide.Get, func(u, _ float32) {
+		if u >= 1 {
 			v.slideActive = false
-		} else {
-			c.AnimationFrame()
-			if reduceMotion {
-				galleryAlpha = ui.EaseOut(su)
-			} else {
-				sk := motion.SoftEase(su)
-				galleryOffsetX = (1 - sk) * 32 * v.slideDir
-				galleryAlpha = 0.25 + 0.75*sk
+		}
+	})
+
+	visual := ui.NewMemo(func() imageViewerMorphSnapshot {
+		_ = revision()
+		rm := s.reduceMotion()
+		fit := transform.Get().fit
+		morphU, slideU := morph.Get(), slide.Get()
+		origin, originRad, hasOrigin := s.resolveItemOrigin(item.Get(), v.viewport)
+		if closing && !v.morphHasOrigin {
+			hasOrigin = false
+		}
+		canMorph := !rm && hasOrigin && item.Get().Src != nil && fit.W > 1 && fit.H > 1
+		k := viewerMorphProgress(v.morphFromK, v.morphToK, morphU, rm)
+		frame := imageViewerMorphSnapshot{
+			Open: !closing, Closing: closing, MorphActive: morphU < 1, HasOrigin: canMorph,
+			GallerySliding: !closing && slideU < 1, K: k, Scale: 1,
+			BackdropAlpha: 1, ChromeAlpha: 1, ImageAlpha: 1, ScreenRadius: viewerTargetRadius,
+			OriginRect: origin, FitRect: fit,
+		}
+		if morphU < 1 || closing {
+			switch {
+			case rm:
+				frame.BackdropAlpha, frame.ChromeAlpha, frame.ImageAlpha = k, k, k
+			case closing:
+				frame.ChromeAlpha = clamp01(1 - morphU/0.30)
+				frame.BackdropAlpha = clamp01(1 - morphU/0.72)
+			default:
+				frame.BackdropAlpha = k
+				frame.ChromeAlpha = clamp01((k - 0.48) / 0.52)
+			}
+			if canMorph {
+				frame.TranslateX = (origin.X + origin.W/2 - fit.X - fit.W/2) * (1 - k)
+				frame.TranslateY = (origin.Y + origin.H/2 - fit.Y - fit.H/2) * (1 - k)
+				startScale := clampF32(min(origin.W/fit.W, origin.H/fit.H), 0.05, 1)
+				frame.Scale = startScale + (1-startScale)*k
+				frame.ScreenRadius = originRad + (viewerTargetRadius-originRad)*k
+			} else if !rm {
+				frame.Scale = 0.94 + 0.06*k
+				frame.ImageAlpha = k
+				if !closing {
+					frame.ImageAlpha = clamp01(morphU / 0.35)
+				}
 			}
 		}
-	}
-
+		if frame.GallerySliding {
+			if rm {
+				frame.ImageAlpha *= ui.EaseOut(slideU)
+			} else {
+				k := motion.SoftEase(slideU)
+				frame.GalleryOffsetX = (1 - k) * 32 * v.slideDir
+				frame.ImageAlpha *= 0.25 + 0.75*k
+			}
+		}
+		return frame
+	})
 	if testImageViewerObserver != nil {
-		testImageViewerObserver(imageViewerMorphSnapshot{
-			Open:           v.open,
-			Closing:        closing,
-			MorphActive:    v.morphActive,
-			HasOrigin:      canMorphGeometry,
-			GallerySliding: v.slideActive,
-			K:              morphK,
-			BackdropAlpha:  backdropAlpha,
-			ChromeAlpha:    chromeAlpha,
-			ImageAlpha:     clamp01(imageAlpha * galleryAlpha),
-			Scale:          morphScale,
-			TranslateX:     morphTX,
-			TranslateY:     morphTY,
-			ScreenRadius:   screenRad,
-			GalleryOffsetX: galleryOffsetX,
-			OriginRect:     v.morphOriginRect,
-			FitRect:        fit,
+		ui.Effect(func() {
+			f := visual.Get()
+			if !closing || f.MorphActive {
+				testImageViewerObserver(f)
+			}
+		})
+	}
+	ui.Overlay(func() {
+		s.imageViewerSurface(closing, item, transform, visual)
+	})
+}
+
+func startViewerAnimation(progress *ui.Animated, duration time.Duration, instant, reduceMotion bool) {
+	if instant {
+		progress.Jump(1)
+		return
+	}
+	progress.Jump(0)
+	progress.Animate(1, ui.Animation{Duration: duration, Ease: ui.Linear, NonMotion: reduceMotion})
+}
+
+func viewerMorphProgress(from, to, progress float32, reduceMotion bool) float32 {
+	ease := motion.SoftEase
+	if reduceMotion {
+		ease = ui.EaseOut
+	}
+	return clamp01(from + (to-from)*ease(progress))
+}
+
+type imageViewerColors struct {
+	scrim, pill, border style.Color
+}
+
+func viewerColors(p palette) imageViewerColors {
+	colors := imageViewerColors{style.RGBA(9, 11, 16, 0.88), style.RGBA(22, 25, 34, 0.86), style.RGBA(255, 255, 255, 0.13)}
+	if p.Nebula {
+		return imageViewerColors{style.RGBA(6, 4, 16, 0.86), style.RGB(20, 16, 44), style.RGBA(186, 178, 245, 0.24)}
+	}
+	if !p.Dark {
+		colors.scrim = style.RGBA(14, 18, 28, 0.82)
+	}
+	return colors
+}
+
+func (s *desktop) imageViewerSurface(closing bool, item *ui.Memo[imageViewerItem], transform *ui.Memo[viewerImageTransform], visual *ui.Memo[imageViewerMorphSnapshot]) {
+	c := ui.Current()
+	rx := s.rxInit()
+	v := &s.imageViewer
+	fill := style.Of(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0))
+	colors := ui.NewMemo(func() imageViewerColors { return viewerColors(s.pal()) })
+	fg, muted := style.RGB(244, 246, 250), style.RGBA(226, 232, 240, 0.72)
+	hover := style.Hover(style.Background(style.RGBA(255, 255, 255, 0.13)))
+	pill := style.Of(style.Radius(999), style.BorderWidth(1),
+		style.Background(func() style.Color { return colors.Get().pill }),
+		style.BorderColor(func() style.Color { return colors.Get().border }))
+	chromeOpacity := ui.LiveOpacity(func() float32 { return visual.Get().ChromeAlpha })
+	imageOpacity := ui.LiveOpacity(func() float32 { return visual.Get().ImageAlpha })
+
+	type geometry struct{ w, h, x, y, turn float32 }
+	target := func(t viewerImageTransform) geometry {
+		w, h := t.fit.W*t.scale, t.fit.H*t.scale
+		if t.quarter%2 != 0 {
+			w, h = h, w
+		}
+		return geometry{w, h, t.x, t.y, float32(t.quarter * 90)}
+	}
+	initial := target(transform.Peek())
+	anim := motion.Smooth(160 * time.Millisecond)
+	w, h := ui.NewAnimated(initial.w, anim), ui.NewAnimated(initial.h, anim)
+	x, y, turn := ui.NewAnimated(initial.x, anim), ui.NewAnimated(initial.y, anim), ui.NewAnimated(initial.turn, anim)
+	ui.Watch(transform.Get, func(t, prev viewerImageTransform) {
+		g := target(t)
+		jump := closing || v.snap || s.reduceMotionPeek() || t.fit != prev.fit && t.quarter == prev.quarter
+		for _, field := range []struct {
+			value *ui.Animated
+			to    float32
+		}{{w, g.w}, {h, g.h}, {x, g.x}, {y, g.y}, {turn, g.turn}} {
+			if jump {
+				field.value.Jump(field.to)
+			} else {
+				field.value.Set(field.to)
+			}
+		}
+		v.snap = false
+	})
+
+	layer := ui.Box().Key("kephal-image-lightbox").Style(fill, style.Cursor(style.CursorDefault),
+		style.Background(func() style.Color { return scaleColorAlpha(colors.Get().scrim, visual.Get().BackdropAlpha) }))
+	if closing {
+		layer.IgnoreInput(true)
+	} else {
+		layer.Modal()
+	}
+	zoomCenter := func(multiplier float32) {
+		f := transform.Peek().fit
+		if item.Peek().Src != nil {
+			v.zoomTo(f, v.scale*multiplier, f.X+f.W/2, f.Y+f.H/2)
+			s.bumpImageViewer()
+		}
+	}
+	reset := func() {
+		v.resetTransform()
+		s.bumpImageViewer()
+	}
+	rotate := func(delta int) {
+		if item.Peek().Src != nil {
+			v.quarter += delta
+			reset()
+		}
+	}
+	naturalScale := func(t viewerImageTransform, src ui.ImageSource) float32 {
+		w, h := ui.ImageSize(src)
+		if t.quarter%2 != 0 {
+			w = h
+		}
+		if w > 0 && t.fit.W > 0 {
+			return w / t.fit.W
+		}
+		return 1
+	}
+	actualSize := func() {
+		t := transform.Peek()
+		natural := naturalScale(t, item.Peek().Src)
+		if math.Abs(float64(v.scale-natural)) <= 0.02 {
+			reset()
+		} else {
+			zoomCenter(natural / v.scale)
+		}
+	}
+	navigate := func(delta int, keyboard bool) {
+		idx := v.index + delta
+		if idx >= 0 && idx < len(v.items) {
+			s.showViewerIndexWith(idx, keyboard)
+		}
+	}
+	if !closing {
+		escape := func() { s.closeImageViewerWith(true) }
+		layer.OnKey(func(ev ui.KeyEvent) bool {
+			if ev.Key == ui.KeyEscape && ev.Mods == 0 {
+				escape()
+				return true
+			}
+			return false
+		}).OverlayShortcut(0, ui.KeyEscape, escape).
+			OverlayShortcut(0, ui.KeyLeft, func() { navigate(-1, true) }).
+			OverlayShortcut(0, ui.KeyRight, func() { navigate(1, true) }).
+			OverlayShortcut(0, ui.KeyEqual, func() { zoomCenter(viewerZoomStep) }).
+			OverlayShortcut(ui.Shift, ui.KeyEqual, func() { zoomCenter(viewerZoomStep) }).
+			OverlayShortcut(0, ui.KeyMinus, func() { zoomCenter(1 / viewerZoomStep) }).
+			OverlayShortcut(0, ui.Key0, reset).
+			OverlayShortcut(0, ui.Key1, actualSize).
+			OverlayShortcut(0, ui.KeyR, func() { rotate(1) })
+		zoomAt := func(x, y, mult float32) bool {
+			if item.Peek().Src == nil {
+				return false
+			}
+			v.zoomTo(transform.Peek().fit, v.scale*mult, x, y)
+			v.snap = true
+			s.bumpImageViewer()
+			return true
+		}
+		layer.OnScroll(func(ev ui.ScrollEvent) bool {
+			return zoomAt(ev.X, ev.Y, float32(math.Exp(float64(-ev.DY*viewerWheelSens))))
+		}).OnPinch(func(ev ui.Pinch) {
+			zoomAt(ev.X, ev.Y, ev.Scale)
 		})
 	}
 
-	ui.Overlay(c, func() {
-		layer := ui.Box(c.Key("kephal-image-lightbox")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-			Background(scaleColorAlpha(backdropCol, backdropAlpha)).Cursor(ui.CursorDefault)
-		if closing {
-			layer.IgnoreInput(true)
-		} else if layer.FocusWithin() {
-			v.hadFocusWithin = true
+	button := func(key string, icon *ui.SVG, label func() string, disabled func() bool, action func(ui.Element)) ui.Element {
+		b := ui.ButtonBase().Key("iv-btn-"+key).Label(label).Style(style.Width(32), style.Height(32),
+			style.Radius(999), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), hover,
+			style.Disabled(style.Opacity(0.35), style.Cursor(style.CursorNotAllowed)),
+			s.palStyle(func(p palette) style.Attr { return p.TransitionAttr }))
+		b.Disabled(func() bool { return closing || disabled != nil && disabled() })
+		b.Children(func() { ui.Icon(icon).Style(style.FontSize(16.5), style.TextColor(fg)) })
+		if !closing {
+			overlay.Tooltip(b, label, overlay.TooltipProps{})
+			b.OnClick(func() { action(b) })
 		}
-		if b := layer.Bounds(); b.W > 0 && b != v.viewport {
-			v.viewport = b
-			fit = v.fitRect(item.Src)
-			v.clampPan(fit)
-			c.Invalidate()
+		return b
+	}
+	shortcutLabel := func(label, key string) func() string {
+		translated := s.trSig(label)
+		return func() string { return translated() + key }
+	}
+
+	layer.Children(func() {
+		if !closing {
+			dragging := ui.NewSignal(false)
+			var start, last ui.Point
+			var moved bool
+			ui.Box().Style(fill, style.Cursor(func() style.CursorShape {
+				if item.Get().Src != nil && transform.Get().scale > 1.01 {
+					if dragging.Get() {
+						return style.CursorGrabbing
+					}
+					return style.CursorGrab
+				}
+				return style.CursorDefault
+			})).OnPointer(func(ev ui.PointerEvent) {
+				if ev.Button != 0 {
+					return
+				}
+				p := ev.Window
+				t := transform.Peek()
+				switch ev.Kind {
+				case ui.PointerPress:
+					start, last, moved = p, p, false
+					dragging.Set(true)
+				case ui.PointerMove:
+					if !dragging.Peek() {
+						return
+					}
+					dx, dy := p.X-start.X, p.Y-start.Y
+					moved = moved || dx*dx+dy*dy > 16
+					if moved && t.scale > 1.01 && item.Peek().Src != nil {
+						v.panX += p.X - last.X
+						v.panY += p.Y - last.Y
+						v.clampPan(t.fit)
+						v.snap = true
+						s.bumpImageViewer()
+					}
+					last = p
+				case ui.PointerCancel:
+					dragging.Set(false)
+				case ui.PointerRelease:
+					if !dragging.Peek() {
+						return
+					}
+					dragging.Set(false)
+					if moved {
+						return
+					}
+					frame := visual.Peek()
+					cx := t.fit.X + t.fit.W/2 + x.Peek() + frame.TranslateX + frame.GalleryOffsetX
+					cy := t.fit.Y + t.fit.H/2 + y.Peek() + frame.TranslateY
+					halfW, halfH := w.Peek()*frame.Scale/2, h.Peek()*frame.Scale/2
+					if t.quarter%2 != 0 {
+						halfW, halfH = halfH, halfW
+					}
+					if item.Peek().Src == nil || absF32(p.X-cx) > halfW || absF32(p.Y-cy) > halfH {
+						s.closeImageViewer()
+					} else if ev.Clicks == 2 {
+						if t.scale > 1.05 {
+							reset()
+						} else {
+							v.zoomTo(t.fit, max(2, naturalScale(t, item.Peek().Src)), p.X, p.Y)
+							s.bumpImageViewer()
+						}
+					}
+				}
+			})
 		}
 
-		cx, cy := fit.X+fit.W/2, fit.Y+fit.H/2
-		if cx <= 0 {
-			cx, cy = v.viewport.W/2, v.viewport.H/2
+		loading := func() bool {
+			_ = rx.imageViewerRev.Get()
+			return !closing && v.loading
 		}
+		hasImage := func() bool { return !loading() && item.Get().Src != nil }
+		ui.Show(loading, func() {
+			ui.Column().Style(fill, style.Align(style.Center), style.Justify(style.Center), style.Gap(10), imageOpacity).
+				IgnoreInput(true).Children(func() {
+				feedback.Spin(feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Middle}, nil)
+				ui.Text(s.trSig("Loading image…")).Style(style.FontSize(13), style.TextColor(muted))
+			})
+		})
+		ui.Show(hasImage, func() {
+			ui.Box().Key("iv-frame").Style(style.Position(style.Absolute), style.Width(w.Get), style.Height(h.Get),
+				style.Left(func() float32 {
+					f := transform.Get().fit
+					return f.X + f.W/2 + x.Get() - w.Get()/2
+				}),
+				style.Top(func() float32 {
+					f := transform.Get().fit
+					return f.Y + f.H/2 + y.Get() - h.Get()/2
+				}),
+				style.Radius(func() float32 {
+					f := visual.Get()
+					return f.ScreenRadius / max(f.Scale, 0.12)
+				}),
+				style.Background(func() style.Color { return style.RGBA(255, 255, 255, .04*visual.Get().K) }),
+				style.BorderWidth(1),
+				style.BorderColor(func() style.Color { return style.RGBA(255, 255, 255, .12*visual.Get().K) }),
+				style.Dynamic(func() style.Attr {
+					return style.Shadow(style.BoxShadow{Y: 14, Blur: 44, Color: style.RGBA(0, 0, 0, .48*visual.Get().K)})
+				}),
+				style.Overflow(style.Clip), imageOpacity,
+				ui.LivePose(func() style.Transform {
+					f := visual.Get()
+					return style.Transform{X: f.TranslateX + f.GalleryOffsetX, Y: f.TranslateY, Scale: f.Scale, Rotate: turn.Get()}
+				})).IgnoreInput(true).Children(func() {
+				ui.Image(func() ui.ImageSource { return item.Get().Src }).Fit(ui.Contain).
+					Style(style.Width(style.Fill), style.Height(style.Fill)).
+					Label(func() string { return item.Get().Name })
+			})
+		}, func() {
+			ui.Show(func() bool { return !loading() }, func() {
+				ui.Column().Style(fill, style.Align(style.Center), style.Justify(style.Center), imageOpacity).
+					IgnoreInput(true).Children(func() {
+					ui.Column().Style(pill, style.Padding(20, 26), style.Gap(8), style.Radius(12), style.Align(style.Center)).Children(func() {
+						ui.Icon(kubai.ImageOff()).Style(style.FontSize(26), style.TextColor(muted))
+						ui.Text(s.trSig("Unable to load image")).Style(style.FontSize(14), style.FontWeight(600), style.TextColor(fg))
+						errText := func() string {
+							_ = rx.imageViewerRev.Get()
+							return truncateInline(v.errMsg, 120)
+						}
+						ui.Show(func() bool { return errText() != "" }, func() {
+							ui.Text(errText).Style(style.FontSize(12), style.TextColor(muted))
+						})
+					})
+				})
+			})
+		})
+
+		// Chrome stays mounted during zoom and pan. Only the metadata and
+		// controls whose availability depends on the selected image update.
+		counter := ui.NewMemo(func() [2]int {
+			_ = rx.imageViewerRev.Get()
+			return [2]int{v.index, len(v.items)}
+		})
+		code := style.Font(func() string { return s.pal().CodeFont })
+		separator := func() {
+			ui.Box().Style(style.Width(1), style.Height(18), style.Margin(0, 3),
+				style.Background(func() style.Color { return colors.Get().border }))
+		}
+		ui.Row().Style(style.Position(style.Absolute), style.Top(16), style.Align(style.Center), style.Gap(12), chromeOpacity,
+			style.Left(func() float32 { return max(20, c.TitleBar().Get().Left+16) }),
+			style.Right(func() float32 { return max(20, c.TitleBar().Get().Right+16) })).Children(func() {
+			ui.Row().Style(pill, style.Height(38), style.Padding(0, 14), style.Gap(8), style.Align(style.Center),
+				style.Shrink(1), style.MinWidth(0), style.MaxWidth(560)).Children(func() {
+				type fileIcon struct {
+					name     string
+					copyOnly bool
+				}
+				ui.DynamicOn(func() fileIcon {
+					it := item.Get()
+					return fileIcon{it.Name, it.Path == "" && it.CopyText != ""}
+				}, func(icon fileIcon) {
+					if icon.name != "" {
+						if icon.copyOnly {
+							ui.Image(fileIconSVG).Fit(ui.Contain).Style(style.Width(14.5), style.Height(14.5), style.NoShrink(true))
+						} else {
+							fileIconView(icon.name, 14.5)
+						}
+					}
+				})
+				ui.Text(func() string { return item.Get().Name }).Style(style.FontSize(12.5), style.FontWeight(580),
+					style.TextColor(fg), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0), style.Shrink(1))
+				metadata := func() string {
+					it := item.Get()
+					w, h := ui.ImageSize(it.Src)
+					var parts []string
+					if w > 0 && h > 0 {
+						parts = append(parts, fmt.Sprintf("%d × %d", int(math.Round(float64(w))), int(math.Round(float64(h)))))
+					}
+					if sz := formatByteSize(it.SizeBytes); sz != "" {
+						parts = append(parts, sz)
+					}
+					if cr := counter.Get(); !closing && cr[1] > 1 {
+						parts = append(parts, fmt.Sprintf("%d / %d", cr[0]+1, cr[1]))
+					}
+					if len(parts) == 0 {
+						return ""
+					}
+					return "· " + strings.Join(parts, " · ")
+				}
+				ui.Text(metadata).Style(code, style.FontFeatures("tnum"), style.FontSize(11.5), style.TextColor(muted),
+					style.SingleLine(true), style.NoShrink(true))
+			})
+			ui.Spacer()
+			ui.Row().Style(pill, style.Height(38), style.Padding(3, 5), style.Gap(2), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+				ui.Show(func() bool { return item.Get().Path != "" }, func() {
+					button("copy", kubai.Copy(), s.trSig("Copy path"), nil, func(ui.Element) { c.Clipboard().SetText(item.Peek().Path) })
+					button("reveal", kubai.FolderOpen(), s.trSig("Reveal in folder"), nil, func(ui.Element) { s.revealFileInOS(item.Peek().Path) })
+					button("ext", kubai.ExternalLink(), s.trSig("Open with system app"), nil, func(ui.Element) { s.openFolderInOS(item.Peek().Path) })
+					separator()
+				}, func() {
+					ui.Show(func() bool { return item.Get().CopyText != "" }, func() {
+						button("copy-src", kubai.Copy(), func() string {
+							if tip := item.Get().CopyTooltip; tip != "" {
+								return tip
+							}
+							return s.trSig("Copy")()
+						}, nil, func(ui.Element) { c.Clipboard().SetText(item.Peek().CopyText) })
+						separator()
+					})
+				})
+				closeButton := button("close", kubai.X(), shortcutLabel("Close", " (Esc)"), nil,
+					func(b ui.Element) { s.closeImageViewerWith(b.FocusVisible()) })
+				if !closing {
+					ui.Watch(rx.imageViewerRev.Get, func(_, _ uint64) {
+						if v.focusClosePending {
+							v.focusClosePending = false
+							closeButton.Focus()
+						}
+					})
+				}
+			})
+		})
 
 		if !closing {
-			// Keyboard shortcuts
-			switch {
-			case layer.OverlayShortcut(0, ui.KeyEscape):
-				s.closeImageViewerWith(true)
-				c.After(0)
-			case layer.OverlayShortcut(0, ui.KeyLeft) && v.index > 0:
-				s.showViewerIndexWith(v.index-1, true)
-			case layer.OverlayShortcut(0, ui.KeyRight) && v.index < len(v.items)-1:
-				s.showViewerIndexWith(v.index+1, true)
-			case layer.OverlayShortcut(0, ui.KeyEqual) && item.Src != nil:
-				v.zoomTo(fit, v.scale*viewerZoomStep, cx, cy)
-				v.snap = false
-			case layer.OverlayShortcut(0, ui.KeyMinus) && item.Src != nil:
-				v.zoomTo(fit, v.scale/viewerZoomStep, cx, cy)
-				v.snap = false
-			case layer.OverlayShortcut(0, ui.Key0) && item.Src != nil:
-				v.resetTransform()
-				v.snap = false
-			case layer.OverlayShortcut(0, ui.Key1) && item.Src != nil:
-				if math.Abs(float64(v.scale-naturalScale)) > 0.02 {
-					v.zoomTo(fit, naturalScale, cx, cy)
-				} else {
-					v.resetTransform()
-				}
-				v.snap = false
-			case layer.OverlayShortcut(0, ui.KeyR) && item.Src != nil:
-				v.quarter++
-				v.resetTransform()
-				v.snap = false
-			}
-
-			// Wheel & pinch zoom anchored to pointer
-			layer.HandleInput(func(ev ui.InputEvent) bool {
-				if item.Src == nil {
-					return false
-				}
-				switch ev.Kind {
-				case ui.InputScroll:
-					v.zoomTo(fit, v.scale*float32(math.Exp(float64(-ev.DY*viewerWheelSens))), ev.X, ev.Y)
-					v.snap = true
-					return true
-				case ui.InputZoom:
-					v.zoomTo(fit, v.scale*ev.Scale, ev.X, ev.Y)
-					v.snap = true
-					return true
-				default:
-					return false
-				}
-			})
-
-			// Drag to pan when zoomed in
-			if dx, dy, held := layer.Dragged(); held && item.Src != nil && (dx != 0 || dy != 0) {
-				if v.scale > 1.01 {
-					v.panX += dx
-					v.panY += dy
-					v.clampPan(fit)
-					v.snap = true
-				}
-			}
-		}
-
-		// Recompute target box after any interaction this frame
-		curScale := v.scale
-		curPanX := v.panX
-		curPanY := v.panY
-		curQuarter := v.quarter
-		if closing {
-			curScale = v.closingScale
-			curPanX = v.closingPanX
-			curPanY = v.closingPanY
-			curQuarter = v.closingQuarter
-		}
-		effW, effH := fit.W*curScale, fit.H*curScale
-		unrotW, unrotH := effW, effH
-		if curQuarter%2 != 0 {
-			unrotW, unrotH = effH, effW
-		}
-		turn := float32(curQuarter * 90)
-		anim := motion.Smooth(160 * time.Millisecond)
-		var animW, animH, animX, animY, animTurn float32
-		if closing || v.snap || reduceMotion {
-			animW = layer.Jump("iv-w", unrotW)
-			animH = layer.Jump("iv-h", unrotH)
-			animX = layer.Jump("iv-x", curPanX)
-			animY = layer.Jump("iv-y", curPanY)
-			animTurn = layer.Jump("iv-rot", turn)
-			v.snap = false
-		} else {
-			animW = layer.AnimateTo("iv-w", unrotW, anim)
-			animH = layer.AnimateTo("iv-h", unrotH, anim)
-			animX = layer.AnimateTo("iv-x", curPanX, anim)
-			animY = layer.AnimateTo("iv-y", curPanY, anim)
-			animTurn = layer.AnimateTo("iv-rot", turn, anim)
-		}
-
-		imgCenterX := fit.X + fit.W/2 + animX
-		imgCenterY := fit.Y + fit.H/2 + animY
-		onScreen := ui.Rect{
-			X: imgCenterX - effW/2,
-			Y: imgCenterY - effH/2,
-			W: effW,
-			H: effH,
-		}
-
-		if !closing && item.Src != nil && v.scale > 1.01 {
-			if _, _, held := layer.Dragged(); held {
-				layer.Cursor(ui.CursorGrabbing)
-			} else {
-				layer.Cursor(ui.CursorGrab)
-			}
-		}
-
-		usedChrome := false
-		chromeBtn := func(key string, svg *ui.SVG, tip string, disabled bool) (ui.Element, bool) {
-			b := ui.ButtonBase(c.Key("iv-btn-"+key)).Label(tip).Size(32, 32).Radius(999).Center().
-				Disabled(disabled || closing).Transition(p.Transition)
-			if disabled {
-				b.Opacity(0.35).Cursor(ui.CursorNotAllowed)
-			} else {
-				b.Cursor(ui.CursorPointer)
-				if b.Hovered() {
-					b.Background(pillHover)
-				}
-			}
-			b.Children(func() {
-				ui.Icon(c, svg).FontSize(16.5).TextColor(pillFg)
-			})
-			if !closing && !b.Focused() {
-				overlay.Tooltip(c, b, tip, overlay.TooltipProps{})
-			}
-			clicked := !closing && b.Clicked()
-			usedChrome = usedChrome || clicked
-			return b, clicked
-		}
-
-		layer.Children(func() {
-			// 1. Centered Image / Loading / Error Stage (pure GPU transform morph, zero reflow)
-			switch {
-			case !closing && v.loading:
-				stBox := ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().Gap(10).IgnoreInput(true)
-				if imageAlpha < 0.999 {
-					stBox.Opacity(imageAlpha)
-				}
-				stBox.Children(func() {
-					feedback.Spin(c, feedback.SpinProps{Variant: feedback.SpinNetwork, Size: ltheme.Middle}, nil)
-					ui.Text(c, s.tr("Loading image…")).FontSize(13).TextColor(pillMuted)
-				})
-			case (!closing && v.errMsg != "") || item.Src == nil:
-				errWrap := ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Center().Gap(10).IgnoreInput(true)
-				if imageAlpha < 0.999 {
-					errWrap.Opacity(imageAlpha)
-				}
-				if absF32(morphScale-1) > 0.001 {
-					errWrap.Scale(morphScale, morphScale)
-				}
-				errWrap.Children(func() {
-					ui.Column(c).Padding(20, 26).Gap(8).Radius(12).AlignItems(ui.Center).
-						Background(pillBg).Border(1, pillBorder).Children(func() {
-						ui.Icon(c, kubai.ImageOff()).FontSize(26).TextColor(pillMuted)
-						ui.Text(c, s.tr("Unable to load image")).FontSize(14).FontWeight(600).TextColor(pillFg)
-						if v.errMsg != "" {
-							ui.Text(c, truncateInline(v.errMsg, 120)).FontSize(12).TextColor(pillMuted)
-						}
-					})
-				})
-			default:
-				elRad := screenRad / max(morphScale, 0.12)
-				borderAlpha := float32(0.12) * clamp01(morphK)
-				shadowAlpha := float32(0.48) * clamp01(morphK)
-				frame := ui.Box(c.Key(fmt.Sprintf("iv-frame-%d", frameIdx))).Absolute().
-					Left(imgCenterX-animW/2).Top(imgCenterY-animH/2).Size(animW, animH).
-					Radius(elRad).Background(ui.RGBA(255, 255, 255, 0.04*clamp01(morphK))).
-					Border(1, ui.RGBA(255, 255, 255, borderAlpha)).
-					Shadow(0, 14, 44, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
-					Clip().IgnoreInput(true)
-				// MyGo composes transforms via t.Then(next) (= next * t), so Rotate and
-				// Scale MUST precede Translate; calling Translate before Scale shrinks the
-				// translation vector by morphScale and pulls the flying image off the thumbnail.
-				if animTurn != 0 {
-					frame.Rotate(animTurn)
-				}
-				if absF32(morphScale-1) > 0.001 {
-					frame.Scale(morphScale, morphScale)
-				}
-				tx := morphTX + galleryOffsetX
-				if tx != 0 || morphTY != 0 {
-					frame.Translate(tx, morphTY)
-				}
-				finalImgAlpha := clamp01(imageAlpha * galleryAlpha)
-				if finalImgAlpha < 0.999 {
-					frame.Opacity(finalImgAlpha)
-				}
-				frame.Children(func() {
-					ui.Image(c, item.Src).Fill().Fit(ui.Contain).Label(item.Name)
-				})
-			}
-
-			if closing && chromeAlpha <= 0.01 {
-				return
-			}
-
-			// 2. Top Floating Info & Actions Header (respecting macOS traffic lights & Windows caption buttons)
-			tb := c.TitleBar()
-			hdrLeft := max(float32(20), tb.Left+16)
-			hdrRight := max(float32(20), tb.Right+16)
-			hdrRow := ui.Row(c).Absolute().Top(16).Left(hdrLeft).Right(hdrRight).AlignItems(ui.Center).Gap(12)
-			if chromeAlpha < 0.999 {
-				hdrRow.Opacity(chromeAlpha)
-			}
-			if closing {
-				hdrRow.IgnoreInput(true)
-			}
-			hdrRow.Children(func() {
-				// File info pill
-				ui.Row(c).Height(38).Padding(0, 14).Gap(8).Radius(999).AlignItems(ui.Center).
-					Shrink(1).MinWidth(0).MaxWidth(560).
-					Background(pillBg).Border(1, pillBorder).Children(func() {
-					if item.Name != "" {
-						if item.Path == "" && item.CopyText != "" {
-							ui.Image(c, fileIconSVG).Size(14.5, 14.5).Fit(ui.Contain).Shrink(0)
-						} else {
-							fileIconView(c, item.Name, 14.5)
-						}
-						ui.Text(c, item.Name).FontSize(12.5).FontWeight(580).TextColor(pillFg).
-							SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
-					}
-					if origW > 0 && origH > 0 {
-						ui.Text(c, "·").FontSize(11).TextColor(pillMuted).Shrink(0)
-						ui.Text(c, fmt.Sprintf("%d × %d", int(math.Round(float64(origW))), int(math.Round(float64(origH))))).
-							Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).TextColor(pillMuted).SingleLine().Shrink(0)
-					}
-					if sz := formatByteSize(item.SizeBytes); sz != "" {
-						ui.Text(c, "·").FontSize(11).TextColor(pillMuted).Shrink(0)
-						ui.Text(c, sz).Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).TextColor(pillMuted).SingleLine().Shrink(0)
-					}
-					if !closing && len(v.items) > 1 {
-						ui.Text(c, "·").FontSize(11).TextColor(pillMuted).Shrink(0)
-						ui.Text(c, fmt.Sprintf("%d / %d", v.index+1, len(v.items))).
-							Font(p.CodeFont).FontFeatures("tnum").FontSize(11.5).FontWeight(600).TextColor(pillFg).SingleLine().Shrink(0)
-					}
-				})
-
-				ui.Spacer(c)
-
-				// Top-right action pill
-				ui.Row(c).Height(38).Padding(3, 5).Gap(2).Radius(999).AlignItems(ui.Center).Shrink(0).
-					Background(pillBg).Border(1, pillBorder).Children(func() {
-					if item.Path != "" {
-						if _, ok := chromeBtn("copy", kubai.Copy(), s.tr("Copy path"), false); ok {
-							c.WriteClipboard(item.Path)
-						}
-						if _, ok := chromeBtn("reveal", kubai.FolderOpen(), s.tr("Reveal in folder"), false); ok {
-							s.revealFileInOS(item.Path)
-						}
-						if _, ok := chromeBtn("ext", kubai.ExternalLink(), s.tr("Open with system app"), false); ok {
-							s.openFolderInOS(item.Path)
-						}
-						ui.Box(c).Width(1).Height(18).Margin(0, 3).Background(pillBorder)
-					} else if item.CopyText != "" {
-						tip := item.CopyTooltip
-						if tip == "" {
-							tip = s.tr("Copy")
-						}
-						if _, ok := chromeBtn("copy-src", kubai.Copy(), tip, false); ok {
-							c.WriteClipboard(item.CopyText)
-						}
-						ui.Box(c).Width(1).Height(18).Margin(0, 3).Background(pillBorder)
-					}
-					closeEl, closeClicked := chromeBtn("close", kubai.X(), s.tr("Close")+" (Esc)", false)
-					if v.focusClosePending && !closing {
-						v.focusClosePending = false
-						closeEl.Focus()
-					}
-					if closeClicked {
-						s.closeImageViewerWith(closeEl.FocusVisible())
-					}
-				})
-			})
-
-			// 3. Left / Right Gallery Navigation Pills
-			if !closing && len(v.items) > 1 {
-				if v.index > 0 {
-					prevWrap := ui.Column(c).Absolute().Left(20).Top(0).Bottom(0).Justify(ui.Center)
-					if chromeAlpha < 0.999 {
-						prevWrap.Opacity(chromeAlpha)
-					}
-					prevWrap.Children(func() {
-						ui.Row(c).Padding(4).Radius(999).Background(pillBg).Border(1, pillBorder).Children(func() {
-							if el, ok := chromeBtn("prev", kubai.ChevronLeft(), s.tr("Previous image")+" (←)", false); ok {
-								s.showViewerIndexWith(v.index-1, el.FocusVisible())
-							}
+			for _, nav := range []struct {
+				delta                int
+				edge                 style.Attr
+				key, label, shortcut string
+				icon                 *ui.SVG
+			}{
+				{-1, style.Left(20), "prev", "Previous image", " (←)", kubai.ChevronLeft()},
+				{1, style.Right(20), "next", "Next image", " (→)", kubai.ChevronRight()},
+			} {
+				ui.Show(func() bool {
+					cr := counter.Get()
+					idx := cr[0] + nav.delta
+					return idx >= 0 && idx < cr[1]
+				}, func() {
+					ui.Column().Style(style.Position(style.Absolute), nav.edge, style.Top(0), style.Bottom(0),
+						style.Justify(style.Center), chromeOpacity).Children(func() {
+						ui.Row().Style(pill, style.Padding(4)).Children(func() {
+							button(nav.key, nav.icon, shortcutLabel(nav.label, nav.shortcut), nil,
+								func(b ui.Element) { navigate(nav.delta, b.FocusVisible()) })
 						})
 					})
-				}
-				if v.index < len(v.items)-1 {
-					nextWrap := ui.Column(c).Absolute().Right(20).Top(0).Bottom(0).Justify(ui.Center)
-					if chromeAlpha < 0.999 {
-						nextWrap.Opacity(chromeAlpha)
-					}
-					nextWrap.Children(func() {
-						ui.Row(c).Padding(4).Radius(999).Background(pillBg).Border(1, pillBorder).Children(func() {
-							if el, ok := chromeBtn("next", kubai.ChevronRight(), s.tr("Next image")+" (→)", false); ok {
-								s.showViewerIndexWith(v.index+1, el.FocusVisible())
-							}
-						})
-					})
-				}
+				})
 			}
+		}
 
-			// 4. Bottom Floating Zoom & Transform Toolbar
-			if item.Src != nil {
-				btmRow := ui.Row(c).Absolute().Bottom(20).Left(0).Right(0).Justify(ui.Center)
-				if chromeAlpha < 0.999 {
-					btmRow.Opacity(chromeAlpha)
-				}
-				if closing {
-					btmRow.IgnoreInput(true)
-				}
-				btmRow.Children(func() {
-					ui.Row(c).Height(42).Padding(4, 8).Gap(2).Radius(999).AlignItems(ui.Center).
-						Background(pillBg).Border(1, pillBorder).Children(func() {
-						if _, ok := chromeBtn("rot-l", kubai.RotateCcw(), s.tr("Rotate left"), false); ok {
-							v.quarter--
-							v.resetTransform()
-							v.snap = false
-						}
-						if _, ok := chromeBtn("rot-r", kubai.RotateCw(), s.tr("Rotate right")+" (R)", false); ok {
-							v.quarter++
-							v.resetTransform()
-							v.snap = false
-						}
-						ui.Box(c).Width(1).Height(18).Margin(0, 4).Background(pillBorder)
-						if _, ok := chromeBtn("zoom-out", kubai.ZoomOut(), s.tr("Zoom out")+" (-)", v.scale <= viewerMinScale+0.01); ok {
-							v.zoomTo(fit, v.scale/viewerZoomStep, cx, cy)
-							v.snap = false
-						}
-						pctBtn := ui.ButtonBase(c.Key("iv-btn-pct")).Label(s.tr("Fit to screen")).
-							Height(30).MinWidth(54).Padding(0, 8).Radius(999).Center().
-							Disabled(closing).Cursor(ui.CursorPointer).Transition(p.Transition)
-						if pctBtn.Hovered() {
-							pctBtn.Background(pillHover)
-						}
-						pctBtn.Children(func() {
-							ui.Text(c, fmt.Sprintf("%d%%", actualPct)).Font(p.CodeFont).FontFeatures("tnum").
-								FontSize(12).FontWeight(580).TextColor(pillFg).SingleLine()
-						})
-						if !closing {
-							overlay.Tooltip(c, pctBtn, s.tr("Fit to screen")+" (0)", overlay.TooltipProps{})
-						}
-						if !closing && pctBtn.Clicked() {
-							usedChrome = true
-							v.resetTransform()
-							v.snap = false
-						}
-						if _, ok := chromeBtn("zoom-in", kubai.ZoomIn(), s.tr("Zoom in")+" (+)", v.scale >= viewerMaxScale-0.01); ok {
-							v.zoomTo(fit, v.scale*viewerZoomStep, cx, cy)
-							v.snap = false
-						}
-						ui.Box(c).Width(1).Height(18).Margin(0, 4).Background(pillBorder)
-						atNatural := math.Abs(float64(v.scale-naturalScale)) <= 0.02
-						if atNatural && naturalScale > 1.02 {
-							if _, ok := chromeBtn("fit", kubai.Minimize2(), s.tr("Fit to screen")+" (0)", false); ok {
-								v.resetTransform()
-								v.snap = false
-							}
-						} else if naturalScale > 1.02 {
-							if _, ok := chromeBtn("actual", kubai.Maximize2(), s.tr("Actual size")+" (1)", false); ok {
-								v.zoomTo(fit, naturalScale, cx, cy)
-								v.snap = false
-							}
-						} else {
-							if _, ok := chromeBtn("reset", kubai.Minimize2(), s.tr("Fit to screen")+" (0)", math.Abs(float64(v.scale-1)) <= 0.01 && v.quarter%4 == 0); ok {
+		ui.Show(hasImage, func() {
+			ui.Row().Style(style.Position(style.Absolute), style.Bottom(20), style.Left(0), style.Right(0),
+				style.Justify(style.Center), chromeOpacity).Children(func() {
+				ui.Row().Style(pill, style.Height(42), style.Padding(4, 8), style.Gap(2), style.Align(style.Center)).Children(func() {
+					button("rot-l", kubai.RotateCcw(), s.trSig("Rotate left"), nil, func(ui.Element) { rotate(-1) })
+					button("rot-r", kubai.RotateCw(), shortcutLabel("Rotate right", " (R)"), nil, func(ui.Element) { rotate(1) })
+					separator()
+					button("zoom-out", kubai.ZoomOut(), shortcutLabel("Zoom out", " (-)"),
+						func() bool { return transform.Get().scale <= viewerMinScale+0.01 }, func(ui.Element) { zoomCenter(1 / viewerZoomStep) })
+					pct := ui.ButtonBase().Key("iv-btn-pct").Label(s.trSig("Fit to screen")).Disabled(closing).OnClick(reset).
+						Style(style.Height(30), style.MinWidth(54), style.Padding(0, 8), style.Radius(999),
+							style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), hover)
+					pct.Children(func() {
+						ui.Text(func() string {
+							t := transform.Get()
+							pct := int(math.Round(float64(t.scale / naturalScale(t, item.Get().Src) * 100)))
+							return fmt.Sprintf("%d%%", max(1, pct))
+						}).Style(code, style.FontFeatures("tnum"), style.FontSize(12), style.FontWeight(580),
+							style.TextColor(fg), style.SingleLine(true))
+					})
+					if !closing {
+						overlay.Tooltip(pct, shortcutLabel("Fit to screen", " (0)"), overlay.TooltipProps{})
+					}
+					button("zoom-in", kubai.ZoomIn(), shortcutLabel("Zoom in", " (+)"),
+						func() bool { return transform.Get().scale >= viewerMaxScale-0.01 }, func(ui.Element) { zoomCenter(viewerZoomStep) })
+					separator()
+					ui.Show(func() bool {
+						t := transform.Get()
+						natural := naturalScale(t, item.Get().Src)
+						return natural > 1.02 && math.Abs(float64(t.scale-natural)) > 0.02
+					}, func() {
+						button("actual", kubai.Maximize2(), shortcutLabel("Actual size", " (1)"), nil, func(ui.Element) { actualSize() })
+					}, func() {
+						button("fit", kubai.Minimize2(), shortcutLabel("Fit to screen", " (0)"), func() bool {
+							t := transform.Get()
+							return absF32(t.scale-1) <= 0.01 && t.quarter%4 == 0
+						}, func(ui.Element) {
+							if naturalScale(transform.Peek(), item.Peek().Src) <= 1.02 {
 								v.quarter = 0
-								v.resetTransform()
-								v.snap = false
 							}
-						}
+							reset()
+						})
 					})
 				})
-			}
+			})
 		})
-
-		// Click outside image closes viewer; double-click on image toggles zoom
-		if !closing && !usedChrome && layer.Clicked() {
-			px, py, _ := layer.PointerPosition()
-			onImage := item.Src != nil &&
-				px >= onScreen.X && px <= onScreen.X+onScreen.W &&
-				py >= onScreen.Y && py <= onScreen.Y+onScreen.H
-			if !onImage {
-				s.closeImageViewerWith(false)
-				return
-			}
-			nowT := time.Now()
-			dx := px - v.lastPos[0]
-			dy := py - v.lastPos[1]
-			isDbl := !v.lastClick.IsZero() && nowT.Sub(v.lastClick) <= 320*time.Millisecond && dx*dx+dy*dy <= 36
-			if isDbl {
-				v.lastClick = time.Time{}
-				if v.scale > 1.05 {
-					v.resetTransform()
-				} else {
-					v.zoomTo(fit, max(2.0, naturalScale), px, py)
-				}
-				v.snap = false
-			} else {
-				v.lastClick = nowT
-				v.lastPos = [2]float32{px, py}
-			}
-		}
 	})
 }

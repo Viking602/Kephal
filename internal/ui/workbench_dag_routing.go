@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"kephal/internal/app"
@@ -966,7 +967,7 @@ func distToPolySq(x, y float32, pts []dagPt) float32 {
 
 // paintDAGEdgeRoute draws one routed (possibly bundled) edge; live lights it up
 // while it feeds a running node.
-func (s *desktop) paintDAGEdgeRoute(pt *ui.Painter, p palette, rt dagEdgeRoute, srcColor ui.Color, selected, hovered, invalid bool, live dagEdgeLive) {
+func (s *desktop) paintDAGEdgeRoute(pt *ui.Painter, p palette, rt dagEdgeRoute, srcColor style.Color, selected, hovered, invalid bool, live dagEdgeLive) {
 	strokeCol := p.BorderStrong.Mix(srcColor, 0.55)
 	strokeW := float32(2.1)
 	switch {
@@ -1027,17 +1028,18 @@ func (s *desktop) paintDAGEdgeRoute(pt *ui.Painter, p palette, rt dagEdgeRoute, 
 	if rt.Label == "" || rt.LabelR.W <= 0 {
 		return
 	}
-	span := ui.Span{Text: rt.Label, Font: p.CodeFont, Size: 10, Weight: 580, Color: p.TextMuted}
+	labelColor := p.TextMuted
 	if selected {
-		span.Color = p.Warning
+		labelColor = p.Warning
 	} else if hovered || rt.BackEdge {
-		span.Color = strokeCol
+		labelColor = strokeCol
 	}
+	span := ui.Span{Text: rt.Label, Style: style.Of(style.Font(p.CodeFont), style.FontSize(10), style.FontWeight(580), style.TextColor(labelColor))}
 	pillR := rt.LabelR
-	tw, th := pt.MeasureText(pillR.W, span)
+	tw, th := dagMeasureSpan(pt, span, pillR.W)
 	pillBg := p.PanelOpaque
 	if !p.Dark {
-		pillBg = ui.Hex("#FFFFFF")
+		pillBg = style.Hex("#FFFFFF")
 	}
 	pillBd := p.BorderStrong
 	if selected {
@@ -1047,7 +1049,7 @@ func (s *desktop) paintDAGEdgeRoute(pt *ui.Painter, p palette, rt dagEdgeRoute, 
 	}
 	pt.Shadow(pillR, pillR.H*0.5, 0, 2, 7, 0, p.Shadow.Alpha(0.20))
 	pt.Fill(pillR, pillBg, pillR.H*0.5)
-	pt.Stroke(pillR, pillBd, pillR.H*0.5, 1)
+	pt.Border(pillR, pillBd, 1, pillR.H*0.5)
 	pt.Clip(pillR, pillR.H*0.5, func() {
 		pt.RichText(pillR.X+(pillR.W-tw)*0.5, pillR.Y+(pillR.H-th)*0.5, pillR.W, span)
 	})

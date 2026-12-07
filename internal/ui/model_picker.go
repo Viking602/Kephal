@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/field"
@@ -285,245 +286,19 @@ func displayModelName(s *desktop, runtimeID, model, fallback string) string {
 	return s.tr("CLI default")
 }
 
-// modelSelectorPill renders a clean [Brand Icon] <model name> [⌄] button with an interactive
-// icon-tagged model picker popover populated from real live CLI probes (+ custom model input).
-func (s *desktop) modelSelectorPill(
-	c *ui.Context,
-	p palette,
-	key, runtimeID, currentModel, fallbackModel string,
-	open *bool,
-	disabled bool,
-	fullWidth bool,
-	placement overlay.Placement,
-	onSelect func(string),
-) {
-	effID := s.effectiveModelID(runtimeID, currentModel, fallbackModel)
-	shown := displayModelName(s, runtimeID, currentModel, fallbackModel)
-	if strings.TrimSpace(currentModel) == "" && strings.TrimSpace(fallbackModel) == "" {
-		if def, ok := s.defaultModelFor(runtimeID); ok && def.Name != "" {
-			shown = s.tr("CLI default") + " (" + def.Name + ")"
-		} else {
-			shown = s.tr("CLI default")
-		}
-	}
-	btn := ui.ButtonBase(c.Key(key)).Label(shown).Expanded(*open && !disabled).
-		Padding(0, 9).Gap(6).AlignItems(ui.Center).Disabled(disabled)
-	styleGlassField(btn, p, false)
-	if fullWidth {
-		btn.FillWidth().Height(34).Justify(ui.Start)
-	} else {
-		btn.Height(24).Shrink(0)
-	}
-	if disabled {
-		btn.Opacity(0.55).Cursor(ui.CursorNotAllowed)
-	} else {
-		btn.Cursor(ui.CursorPointer)
-		if *open {
-			btn.Background(settingsGlassControlBg(p, true)).BorderColor(p.Accent.Alpha(0.75))
-		}
-	}
-
-	snap := p.ReduceMotion || c.Preferences().ReduceMotion || p.Transition.Duration < 0
-	progress, _ := s.localRevealAnim(c, btn, "model-label", shown, 0, 160*time.Millisecond, snap)
-	angle := float32(180) * boolToF32(*open && !disabled)
-	if snap {
-		btn.Jump("model-chevron", angle)
-	} else {
-		angle = btn.Animate("model-chevron", angle, 160*time.Millisecond)
-	}
-	btn.Children(func() {
-		logo := modelLogo(c, runtimeID, effID, 14)
-		lbl := ui.Text(c, shown).FontSize(12).FontWeight(540).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
-		if progress < 1 {
-			alpha := 0.32 + 0.68*progress
-			logo.Opacity(alpha)
-			lbl.Opacity(alpha).Translate(0, 3*(1-progress))
-		}
-		if !fullWidth {
-			lbl.FontSize(11.5).MaxWidth(164)
-		}
-		if fullWidth {
-			lbl.Grow(1)
-		}
-		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0).Rotate(angle)
-	})
-
-	if disabled {
-		*open = false
-		return
-	}
-
-	liquidPopover(c, key+"-pop", btn, open, placement, p, s.themeWave.active, func() {
-		live := s.runtimeModels(runtimeID)
-		models := append([]domain.ModelInfo(nil), live...)
-		activeModel := strings.TrimSpace(currentModel)
-		if activeModel != "" && !s.hasLiveModel(runtimeID, activeModel) {
-			models = append([]domain.ModelInfo{{ID: activeModel, Name: activeModel}}, models...)
-		}
-
-		ui.Column(c).Width(272).Gap(4).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Padding(2, 6, 4, 6).Children(func() {
-				ui.Text(c, s.tr("Select model")).FontSize(11.5).FontWeight(620).TextColor(p.TextMuted).Grow(1)
-				if currentModel != "" {
-					clr := ui.ButtonBase(c.Key(key+"-use-default")).Label(s.tr("Reset")).
-						Height(20).Padding(0, 6).Radius(5).Cursor(ui.CursorPointer)
-					if clr.Hovered() {
-						clr.Background(p.SurfaceHover)
-					}
-					clr.Children(func() {
-						ui.Text(c, s.tr("CLI default")).FontSize(10.5).TextColor(p.TextSubtle)
-					}).OnClick(func() {
-						*open = false
-						if onSelect != nil {
-							onSelect("")
-						}
-					})
-				}
-			})
-
-			ui.Scroll(c.Key(key + "-scroll")).MaxHeight(260).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-				rm := s.reduceMotion(c)
-				instant := s.themeWave.active || p.Transition.Duration < 0
-				listCol := ui.Column(c.Key(key + "-list")).FillWidth().Gap(2)
-				stagger := beginMenuStagger(c, listCol, key+"-list", len(models), rm, instant)
-				rowTr := menuRowReflowTransition(p, rm, instant)
-				var hlItems []menuHighlightItem
-				var hlOwned bool
-				hoverKey := ""
-				listCol.Children(func() {
-					for i, m := range models {
-						info := m
-						selected := (activeModel != "" && info.MatchesID(activeModel)) ||
-							(activeModel == "" && fallbackModel != "" && info.MatchesID(fallbackModel))
-						itemKey := key + "-opt-" + info.ID
-						row := ui.ButtonBase(c.Key(itemKey)).Label(info.Name).
-							FillWidth().Height(32).Padding(0, 8).Gap(8).Radius(8).
-							Justify(ui.Start).Cursor(ui.CursorPointer)
-						hovered := row.Hovered()
-						if selected {
-							styleGlassOptionRow(row, p, true, false)
-						} else {
-							row.Border(1, ui.Transparent)
-							if hovered {
-								paintElasticPillFallback(row, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-									paintGlassHoverHighlight(pt, p, pr, 8, alpha)
-								})
-							}
-						}
-						row.Transition(rowTr)
-						stagger.Apply(row, i, 1)
-						hlItems = append(hlItems, menuHighlightItem{Key: itemKey, El: row})
-						if hovered && !selected {
-							hoverKey = itemKey
-						}
-						row.Children(func() {
-							modelLogo(c, runtimeID, info.ID, 15)
-							ui.Text(c, info.Name).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-						}).OnClick(func() {
-							*open = false
-							if onSelect != nil {
-								onSelect(info.ID)
-							}
-						})
-					}
-					if len(models) == 0 {
-						if s.isProbingRuntime(runtimeID) {
-							ui.Row(c).FillWidth().Padding(10, 8).Gap(8).AlignItems(ui.Center).Children(func() {
-								paintSpinningIcon(c, "model-picker-spin-"+runtimeID, kubai.LoaderCircle(), 13, 13, p.Accent, time.Second, s.reduceMotion(c))
-								ui.Text(c, s.tr("Loading models…")).FontSize(12).TextColor(p.TextMuted)
-							})
-						} else {
-							ui.Row(c).FillWidth().Padding(8, 8).Gap(8).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, s.tr("No models available")).FontSize(12).TextColor(p.TextMuted).Grow(1)
-								ref := ui.ButtonBase(c.Key(key+"-reprobe")).Label(s.tr("Re-detect")).
-									Height(22).Padding(0, 7).Radius(5).Cursor(ui.CursorPointer).
-									Background(p.Surface).Border(1, p.BorderSubtle)
-								if ref.Hovered() {
-									ref.Background(p.SurfaceHover)
-								}
-								ref.Children(func() {
-									ui.Text(c, s.tr("Re-detect")).FontSize(11).TextColor(p.Text)
-								}).OnClick(s.probeForce)
-							})
-						}
-					}
-				})
-				hlSnap := attachSlidingMenuHighlight(listCol, key+"-list-hl", hoverKey, hlItems, menuHighlightOpts{
-					Radius:       8,
-					ReduceMotion: rm,
-					Instant:      instant,
-				}, func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
-					paintGlassHoverHighlight(pt, p, pr, 8, alpha)
-				})
-				hlOwned = hlSnap.Active
-			})
-
-			// Custom model input row
-			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle).Margin(4, 0, 4, 0)
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-					in := glassFieldInput(c.Key(key+"-custom-input"), p, &s.customModelDraft, field.InputProps{
-						Placeholder: s.tr("Custom model ID…"),
-						Variant:     field.InputOutlined,
-						Size:        ltheme.Small,
-					}).Font(p.CodeFont).FontSize(11.5).Label(s.tr("Custom model ID…"))
-					in.OnTextKey(func(tk ui.TextKey) bool {
-						if tk.Key == ui.KeyEnter {
-							v := strings.TrimSpace(tk.Text())
-							if v != "" {
-								s.customModelDraft = ""
-								*open = false
-								if onSelect != nil {
-									onSelect(v)
-								}
-							}
-							return true
-						}
-						return false
-					})
-				})
-				lobeBtn(c, p, key+"-apply-custom", s.tr("Apply"), btnOpts{
-					Variant:  action.Primary,
-					Size:     ltheme.Small,
-					Disabled: strings.TrimSpace(s.customModelDraft) == "",
-				}).OnClick(func() {
-					v := strings.TrimSpace(s.customModelDraft)
-					if v != "" {
-						s.customModelDraft = ""
-						*open = false
-						if onSelect != nil {
-							onSelect(v)
-						}
-					}
-				})
-			})
-		})
-	})
-}
-
-// effortSliderState retains continuous pointer-drag progress and smooth
-// luminous sheen phase per slider instance so dragging feels fluid, switching
-// Codex/Claude/AGY & thinking levels animates smoothly, and idle/ReduceMotion
-// periods render cleanly with zero particles.
+// effortSliderState keeps the wave phase and burst timing across picker updates.
 type effortSliderState struct {
-	rawVal         float64
-	wasDragging    bool
-	initialized    bool
-	lastLevel      domain.EffortLevel
-	lastSpeed      domain.ServiceTier
-	lastRuntime    string
-	lastCount      int
-	wavePhase      float64
-	lastAnimAt     time.Time
-	kineticUntil   time.Time
-	speedRate      float64
-	switchAt       time.Time
-	switchDir      float32
-	switchFromFrac float32
+	lastLevel    domain.EffortLevel
+	lastSpeed    domain.ServiceTier
+	lastRuntime  string
+	wavePhase    float64
+	lastAnimAt   time.Time
+	kineticUntil time.Time
+	speedRate    float64
+	switchAt     time.Time
 }
 
-// ultraHintState tracks the brief transient "Uses quota faster" notice shown in
-// the Thinking Level header right after entering Ultra.
+// ultraHintState tracks the brief quota notice after choosing Ultra.
 type ultraHintState struct {
 	initialized bool
 	wasUltra    bool
@@ -542,30 +317,41 @@ func (s *desktop) ultraHintStateFor(key string) *ultraHintState {
 	return st
 }
 
-func (s *desktop) effortSliderStateFor(key string, idx int, level domain.EffortLevel, speed domain.ServiceTier, count int) *effortSliderState {
+func (s *desktop) effortSliderStateFor(key string, level domain.EffortLevel, speed domain.ServiceTier, runtime string) *effortSliderState {
 	if s.effortSliders == nil {
 		s.effortSliders = make(map[string]*effortSliderState, 8)
 	}
 	st := s.effortSliders[key]
 	if st == nil {
-		st = &effortSliderState{
-			rawVal:       float64(idx),
-			initialized:  true,
-			lastLevel:    level,
-			lastSpeed:    speed,
-			lastCount:    count,
-			wavePhase:    0.14,
-		}
+		st = &effortSliderState{lastLevel: level, lastSpeed: speed, lastRuntime: runtime, wavePhase: 0.14}
 		s.effortSliders[key] = st
 	}
 	return st
 }
 
-func ultraAccentColor(dark bool) ui.Color {
-	if dark {
-		return ui.Hex("#F472B6")
+func (s *desktop) animateEffortValue(target func() float32, a ui.Animation) *ui.Animated {
+	x := ui.NewAnimated(ui.Untrack(target), a)
+	type motionTarget struct {
+		value float32
+		snap  bool
 	}
-	return ui.Hex("#BE185D")
+	ui.Watch(func() motionTarget {
+		return motionTarget{target(), s.reduceMotion() || s.themeWaveActive()}
+	}, func(next, _ motionTarget) {
+		if next.snap {
+			x.Jump(next.value)
+		} else {
+			x.Animate(next.value, a)
+		}
+	})
+	return x
+}
+
+func ultraAccentColor(dark bool) style.Color {
+	if dark {
+		return style.Hex("#F472B6")
+	}
+	return style.Hex("#BE185D")
 }
 
 // flowCapsuleSlider renders the full-bodied capsule thinking-level slider:
@@ -573,7 +359,7 @@ func ultraAccentColor(dark bool) ui.Color {
 //   - 20px regular / 16px compact matte-gradient capsule track with concentric inset white thumb,
 //     precision brand center pip, integrated detent pips (and subtle default-stop ring),
 //     Bouncy spring snap, and floating pill drag tooltip
-//   - Strictly 0 FPS at rest across all levels; smooth spring feedback during hover/drag
+//   - Smooth spring feedback during hover/drag and a paced glow at Ultra
 //   - Mathematically aligned clickable capsule step pills beneath every detent stop
 //   - When len(levels) == 0 (no-effort model), renders a clean minimal read-only default capsule.
 type flowCapsuleOpts struct {
@@ -583,7 +369,7 @@ type flowCapsuleOpts struct {
 }
 
 func (s *desktop) flowCapsuleSlider(
-	c *ui.Context,
+
 	p palette,
 	key string,
 	runtimeID string,
@@ -594,12 +380,11 @@ func (s *desktop) flowCapsuleSlider(
 	disabled bool,
 	onChange func(domain.EffortLevel),
 ) {
-	s.flowCapsuleSliderWithOpts(c, p, key, runtimeID, levels, current, defaultEffort, readOnly, disabled, flowCapsuleOpts{}, onChange)
+	s.flowCapsuleSliderWithOpts(p, key, runtimeID, levels, current, defaultEffort, readOnly, disabled, flowCapsuleOpts{}, onChange)
 }
 
 func (s *desktop) flowCapsuleSliderWithOpts(
-	c *ui.Context,
-	p palette,
+	_ palette,
 	key string,
 	runtimeID string,
 	levels []domain.EffortLevel,
@@ -610,7 +395,6 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 	opts flowCapsuleOpts,
 	onChange func(domain.EffortLevel),
 ) {
-	spec := agentColors(runtimeID, p.Dark)
 	locked := readOnly || disabled
 
 	// No-effort model -> clean minimal read-only default capsule (0 FPS, R-22).
@@ -621,36 +405,40 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 			noneH = 34
 			pillH = 24
 		}
-		ui.Column(c.Key(key + "-none")).FillWidth().Height(noneH).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
-			pillBg := spec.Acc2.Alpha(0.08)
-			pillBd := spec.Acc2.Alpha(0.22)
-			if p.Dark {
-				pillBg = spec.Acc2.Alpha(0.12)
-				pillBd = spec.Acc2.Alpha(0.28)
-			}
-			ui.Row(c.Key(key+"-default-pill")).FillWidth().Height(pillH).Radius(pillH*0.5).Center().Gap(6).
-				Background(pillBg).Border(1, pillBd).Children(func() {
-				ui.Box(c).Size(6, 6).Radius(3).Background(spec.Acc).Shrink(0)
-				ui.Text(c, s.tr("Effort default")).FontSize(12).FontWeight(580).TextColor(spec.Acc).SingleLine()
+		ui.Column().Key(key+"-none").Style(style.Width(style.Fill), style.Height(noneH), style.Justify(style.Center), style.Align(style.Center)).Children(func() {
+			color := s.palColor(func(p palette) style.Color { return agentColors(runtimeID, p.Dark).Acc })
+			ui.Row().Key(key+"-default-pill").Style(
+				style.Width(style.Fill), style.Height(pillH), style.Radius(pillH*0.5), style.Align(style.Center),
+				style.Justify(style.Center), style.Gap(6), style.BorderWidth(1), style.TextColor(color),
+				s.palStyle(func(p palette) style.Attr {
+					ink := agentColors(runtimeID, p.Dark).Acc2
+					if p.Dark {
+						return style.Of(style.Background(ink.Alpha(0.12)), style.BorderColor(ink.Alpha(0.28)))
+					}
+					return style.Of(style.Background(ink.Alpha(0.08)), style.BorderColor(ink.Alpha(0.22)))
+				}),
+			).Children(func() {
+				ui.Box().Style(style.Width(6), style.Height(6), style.Radius(3), style.Background(color), style.NoShrink(true))
+				ui.Text(s.trSig("Effort default")).Style(style.FontSize(12), style.FontWeight(580), style.SingleLine(true))
 			})
 		})
 		return
 	}
 
 	idx := effortIndex(levels, current)
-	activeLevel := levels[idx]
+	raw := ui.NewSignal(float64(idx))
+	selected := ui.NewSignal(levels[idx])
+	dragging := ui.NewSignal(false)
+	hovered := ui.NewSignal(false)
 	maxIdx := float64(max(1, len(levels)-1))
-	st := s.effortSliderStateFor(key, idx, activeLevel, domain.TierStandard, len(levels))
-
-	if !st.wasDragging && (st.lastLevel != activeLevel || st.lastCount != len(levels)) {
-		st.rawVal = float64(idx)
-		st.lastLevel = activeLevel
-		st.lastCount = len(levels)
-	}
-	if st.rawVal < 0 {
-		st.rawVal = 0
-	} else if st.rawVal > maxIdx {
-		st.rawVal = maxIdx
+	commit := func(index int) {
+		level := levels[index]
+		if level != selected.Peek() && !locked {
+			selected.Set(level)
+			if onChange != nil {
+				onChange(level)
+			}
+		}
 	}
 
 	var (
@@ -669,9 +457,11 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 		padX = 8
 		labelRowH = 20
 	}
-	sliderLabel := strings.TrimSpace(opts.SliderLabel)
-	if sliderLabel == "" {
-		sliderLabel = s.tr("Thinking level")
+	sliderLabel := func() string {
+		if label := strings.TrimSpace(opts.SliderLabel); label != "" {
+			return label
+		}
+		return s.trSig("Thinking level")()
 	}
 
 	defIdx := -1
@@ -684,89 +474,89 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 		}
 	}
 
-	ui.Column(c.Key(key + "-wrap")).FillWidth().Gap(2).Children(func() {
-		// Integer-step SliderBase (R-46)
-		sl := ui.SliderBase(c.Key(key), &st.rawVal, 0, maxIdx).Step(1).
-			FillWidth().Height(sliderH).PaddingX(padX).
-			Disabled(locked).Label(sliderLabel).FocusRing(false)
-		if locked {
-			sl.Cursor(ui.CursorNotAllowed)
-		} else {
-			sl.Cursor(ui.CursorGrab)
-		}
-
-		btn, isHeld := sl.PressedButton()
-		dragging := !locked && isHeld && btn == 0
-		hovered := !locked && (sl.Hovered() || dragging)
-		if dragging {
-			sl.Cursor(ui.CursorGrabbing)
-		}
-
-		if !locked && (dragging || sl.Changed() || st.wasDragging) {
-			snapped := int(math.Round(st.rawVal))
-			snapped = max(0, min(len(levels)-1, snapped))
-			if !dragging {
-				st.rawVal = float64(snapped)
-			}
-			if levels[snapped] != activeLevel {
-				activeLevel = levels[snapped]
-				idx = snapped
-				st.lastLevel = activeLevel
-				if onChange != nil {
-					onChange(activeLevel)
+	ui.Column().Key(key+"-wrap").Style(style.Width(style.Fill), style.Gap(2)).Children(func() {
+		c := ui.Current()
+		sl := ui.SliderBase(raw, 0, maxIdx, ui.SliderOptions{Step: 1}).Key(key).
+			Style(
+				style.Width(style.Fill), style.Height(sliderH), style.Padding(0, padX, 0, padX),
+				style.Cursor(style.CursorGrab), style.Pressed(style.Cursor(style.CursorGrabbing)),
+				style.Disabled(style.Cursor(style.CursorNotAllowed)),
+			).Disabled(locked || len(levels) < 2).Label(sliderLabel).FocusRing(false)
+		sl.OnPointer(func(ev ui.PointerEvent) {
+			switch ev.Kind {
+			case ui.PointerPress:
+				if ev.Button == 0 {
+					dragging.Set(true)
 				}
+			case ui.PointerCancel, ui.PointerRelease:
+				dragging.Set(false)
 			}
-		}
-		st.wasDragging = dragging
+		}).OnHover(func(in bool) {
+			hovered.Set(in && !locked)
+		}).OnChange(func() {
+			commit(min(len(levels)-1, max(0, int(math.Round(raw.Peek())))))
+		})
 
-		isUltra := activeLevel == domain.EffortUltra
-		targetFrac := float32(0)
-		if len(levels) > 1 {
-			targetFrac = clampF32(float32(idx)/float32(len(levels)-1), 0, 1)
-		} else {
-			targetFrac = 1
-		}
+		position := s.animateEffortValue(func() float32 {
+			if len(levels) == 1 {
+				return 1
+			}
+			return clampF32(float32(raw.Get()/maxIdx), 0, 1)
+		}, ui.Bouncy)
+		stretching := s.animateEffortValue(func() float32 { return boolToF32(dragging.Get()) }, ui.Bouncy)
+		hoverAmount := s.animateEffortValue(func() float32 {
+			hover := hovered.Get()
+			return boolToF32(dragging.Get() || hover)
+		}, ui.Animation{Duration: 150 * time.Millisecond})
+		ultra := s.animateEffortValue(func() float32 {
+			return boolToF32(selected.Get() == domain.EffortUltra)
+		}, ui.Animation{Duration: 240 * time.Millisecond, NonMotion: true})
+		ui.Effect(func() {
+			_ = s.pal()
+			_ = s.rxInit().language.Get()
+			_, _, _, _ = position.Get(), stretching.Get(), hoverAmount.Get(), ultra.Get()
+			_ = dragging.Get()
+			sl.Repaint()
+		})
 
-		// Bouncy spring snap on release, tight follow while dragging (Section 3.7, R-47).
-		posAnim := ui.Bouncy
-		if dragging {
-			posAnim = ui.Animation{Spring: ui.SpringOptions{Duration: 90 * time.Millisecond, Bounce: 0.04, Precision: 0.001}}
-		}
-		animFrac := clampF32(sl.AnimateTo("flow-pos", targetFrac, posAnim), 0, 1)
-
-		stretchTarget := float32(0)
-		if dragging {
-			stretchTarget = 1
-		}
-		stretch := clampF32(sl.AnimateTo("flow-stretch", stretchTarget, ui.Bouncy), 0, 1.25)
-
-		hoverTarget := float32(0)
-		if hovered {
-			hoverTarget = 1
-		}
-		hoverAmt := clampF32(sl.AnimateTo("flow-hover", hoverTarget, ui.Animation{Duration: 150 * time.Millisecond}), 0, 1)
-
-		ultraTarget := float32(0)
-		if isUltra {
-			ultraTarget = 1
-		}
-		ultraBlend := clampF32(sl.AnimateTo("flow-ultra", ultraTarget, ui.Animation{Duration: 240 * time.Millisecond, NonMotion: true}), 0, 1)
-
-		// Smoothly harmonize effort slider fill to the active theme palette.
-		_ = spec
-		tgtGF, tgtGT, tgtAcc := p.SendGrad[0], p.SendGrad[1], p.Accent
-		if p.Mono {
-			if p.Dark {
-				tgtGF, tgtGT, tgtAcc = ui.Hex("#6C7382"), ui.Hex("#CFD5E0"), ui.Hex("#D8DCE4")
+		var pulseStart, nextPulse time.Time
+		var pulse float32
+		pulseLoop := ui.OnFrame(func(f ui.Frame) bool {
+			if !f.Now.Before(nextPulse) {
+				nextPulse = f.Now.Add(time.Second / 24)
+				phase := f.Now.Sub(pulseStart).Seconds() * (2 * math.Pi / 1.6)
+				pulse = float32(0.5 - 0.5*math.Cos(phase))
+				sl.Repaint()
+			}
+			return true
+		})
+		pulseLoop.Stop()
+		ui.Watch(func() bool {
+			return selected.Get() == domain.EffortUltra && !locked && !s.reduceMotionIn(c)
+		}, func(active, _ bool) {
+			if active {
+				pulseStart = c.Now()
+				nextPulse = pulseStart
+				pulseLoop.Start()
 			} else {
-				tgtGF, tgtGT, tgtAcc = ui.Hex("#252830"), ui.Hex("#5B6372"), ui.Hex("#23262D")
+				pulseLoop.Stop()
+				pulse = 0
+				sl.Repaint()
 			}
-		}
-		gradFrom := sl.AnimateColor("flow-gf", tgtGF, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
-		gradTo := sl.AnimateColor("flow-gt", tgtGT, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
-		accAnim := sl.AnimateColor("flow-acc", tgtAcc, ui.Animation{Duration: 240 * time.Millisecond, Oklab: true, NonMotion: true})
+		})
 
 		sl.Draw(func(pt *ui.Painter, r ui.Rect) {
+			p := s.palPeek()
+			animFrac := clampF32(position.Peek(), 0, 1)
+			ultraBlend := clampF32(ultra.Peek(), 0, 1)
+			gradFrom, gradTo, accAnim := p.SendGrad[0], p.SendGrad[1], p.Accent
+			if p.Mono {
+				if p.Dark {
+					gradFrom, gradTo, accAnim = style.Hex("#6C7382"), style.Hex("#CFD5E0"), style.Hex("#D8DCE4")
+				} else {
+					gradFrom, gradTo, accAnim = style.Hex("#252830"), style.Hex("#5B6372"), style.Hex("#23262D")
+				}
+			}
 			if r.W <= trackH+4 {
 				return
 			}
@@ -778,17 +568,17 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 			cx := clampF32(minX+span*animFrac, minX, maxX)
 
 			// 1. Recessed full-bodied capsule track
-			trackBg := ui.RGBA(34, 26, 82, 0.075)
-			trackBd := ui.RGBA(34, 26, 82, 0.10)
+			trackBg := style.RGBA(34, 26, 82, 0.075)
+			trackBd := style.RGBA(34, 26, 82, 0.10)
 			if p.Dark {
-				trackBg = ui.RGBA(255, 255, 255, 0.095)
-				trackBd = ui.RGBA(255, 255, 255, 0.12)
+				trackBg = style.RGBA(255, 255, 255, 0.095)
+				trackBd = style.RGBA(255, 255, 255, 0.12)
 			} else if p.Spring {
-				trackBg = ui.RGBA(36, 42, 53, 0.085)
-				trackBd = ui.RGBA(36, 42, 53, 0.10)
+				trackBg = style.RGBA(36, 42, 53, 0.085)
+				trackBd = style.RGBA(36, 42, 53, 0.10)
 			}
 			pt.Fill(trackR, trackBg, trackRad)
-			pt.Stroke(trackR, trackBd, trackRad, 1)
+			pt.Border(trackR, trackBd, 1, trackRad)
 
 			// 2. Active filled capsule in brand / Ultra gradient
 			fillEnd := clampF32(cx+trackRad, trackR.X+trackH, trackR.X+trackR.W)
@@ -797,10 +587,10 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 			s0 := gradFrom.Mix(p.UltraGrad[0], ultraBlend)
 			s1 := gradFrom.Mix(gradTo, 0.5).Mix(p.UltraGrad[1], ultraBlend)
 			s2 := gradTo.Mix(p.UltraGrad[2], ultraBlend)
-			if !locked && (ultraBlend > 0.3 || dragging) {
+			if !locked && (ultraBlend > 0.3 || dragging.Peek()) {
 				glowCol := accAnim.Alpha(0.22)
 				if ultraBlend > 0.3 {
-					glowCol = p.UltraGrad[1].Alpha(0.30)
+					glowCol = p.UltraGrad[1].Alpha(0.30 + 0.10*pulse)
 				}
 				pt.Shadow(fillR, trackRad, 0, 0, 6, 0, glowCol)
 			}
@@ -815,13 +605,13 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 			}, trackRad)
 			pt.Clip(fillR, trackRad, func() {
 				// Subtle top inner highlight for a sculpted matte capsule rim
-				pt.Fill(ui.Rect{X: fillR.X + 1, Y: fillR.Y + 0.5, W: max(float32(0), fillR.W-2), H: 1.2}, ui.RGBA(255, 255, 255, 0.24), 0.6)
+				pt.Fill(ui.Rect{X: fillR.X + 1, Y: fillR.Y + 0.5, W: max(float32(0), fillR.W-2), H: 1.2}, style.RGBA(255, 255, 255, 0.24), 0.6)
 			})
 
 			// 3. Integrated detent stops directly inside the capsule
-			unfilledPip := ui.RGBA(15, 23, 42, 0.22)
+			unfilledPip := style.RGBA(15, 23, 42, 0.22)
 			if p.Dark {
-				unfilledPip = ui.RGBA(255, 255, 255, 0.25)
+				unfilledPip = style.RGBA(255, 255, 255, 0.25)
 			}
 			filledPipR := float32(1.6)
 			unfilledPipR := float32(1.75)
@@ -843,11 +633,11 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 				}
 				if tx < cx {
 					// Filled stop: crisp soft white dot inside active capsule
-					pt.Fill(ui.Rect{X: tx - filledPipR, Y: cy - filledPipR, W: filledPipR * 2, H: filledPipR * 2}, ui.RGBA(255, 255, 255, 0.72), filledPipR)
+					pt.Fill(ui.Rect{X: tx - filledPipR, Y: cy - filledPipR, W: filledPipR * 2, H: filledPipR * 2}, style.RGBA(255, 255, 255, 0.72), filledPipR)
 				} else if i == defIdx {
 					// Unfilled built-in default stop: subtle integrated accent ring inside capsule
 					pt.Fill(ui.Rect{X: tx - defRingR, Y: cy - defRingR, W: defRingR * 2, H: defRingR * 2}, p.PanelOpaque.Alpha(0.85), defRingR)
-					pt.Stroke(ui.Rect{X: tx - defRingR, Y: cy - defRingR, W: defRingR * 2, H: defRingR * 2}, accAnim.Alpha(0.75), defRingR, 1.35)
+					pt.Border(ui.Rect{X: tx - defRingR, Y: cy - defRingR, W: defRingR * 2, H: defRingR * 2}, accAnim.Alpha(0.75), 1.35, defRingR)
 				} else {
 					// Unfilled stop: clean minimal detent pip
 					pt.Fill(ui.Rect{X: tx - unfilledPipR, Y: cy - unfilledPipR, W: unfilledPipR * 2, H: unfilledPipR * 2}, unfilledPip, unfilledPipR)
@@ -857,6 +647,12 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 
 		// 4. Concentric inset white thumb + precision brand center grip pip
 		sl.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			p := s.palPeek()
+			animFrac := clampF32(position.Peek(), 0, 1)
+			stretch := clampF32(stretching.Peek(), 0, 1.25)
+			hoverAmt := clampF32(hoverAmount.Peek(), 0, 1)
+			ultraBlend := clampF32(ultra.Peek(), 0, 1)
+			accAnim := p.Accent
 			if r.W <= trackH+4 {
 				return
 			}
@@ -891,7 +687,7 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 			if hoverAmt > 0.01 {
 				hPad := float32(1.5) * hoverAmt
 				haloR := ui.Rect{X: thumbR.X - hPad, Y: thumbR.Y - hPad, W: thumbR.W + hPad*2, H: thumbR.H + hPad*2}
-				pt.Fill(haloR, ui.RGBA(255, 255, 255, 0.28*hoverAmt), thumbRad+hPad)
+				pt.Fill(haloR, style.RGBA(255, 255, 255, 0.28*hoverAmt), thumbRad+hPad)
 			}
 
 			// Clean physical contact shadow inside capsule
@@ -899,10 +695,10 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 			if p.Dark {
 				shAlpha = 0.38
 			}
-			pt.Shadow(thumbR, thumbRad, 0, 1, 3.5, 0, ui.RGBA(0, 0, 0, shAlpha))
+			pt.Shadow(thumbR, thumbRad, 0, 1, 3.5, 0, style.RGBA(0, 0, 0, shAlpha))
 
 			// Pure white inset cap framed by the colored capsule
-			pt.Fill(thumbR, ui.Hex("#FFFFFF"), thumbRad)
+			pt.Fill(thumbR, style.Hex("#FFFFFF"), thumbRad)
 
 			// Precision center brand grip pip (elongates into micro-bar while dragging)
 			pipW := float32(4.2) + stretch*2.8
@@ -915,22 +711,22 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 			pt.Fill(ui.Rect{X: kx - pipW*0.5, Y: cy - pipH*0.5, W: pipW, H: pipH}, ringCol, pipR)
 
 			// Minimal floating drag tooltip pill directly above capsule while dragging
-			if dragging {
-				lbl := s.effortLabel(activeLevel)
-				tw, _ := pt.MeasureText(140, ui.Span{Text: lbl, Size: 11, Weight: 620})
-				bw := max(float32(36), tw+14)
+			if dragging.Peek() {
+				level := selected.Peek()
+				layout := ui.ShapeText(s.effortLabel(level), style.Of(style.FontSize(11), style.FontWeight(620)), 140)
+				bw := max(float32(36), layout.Width+14)
 				bh := float32(19)
 				bRad := bh * 0.5
 				bx := clampF32(kx-bw*0.5, r.X, r.X+r.W-bw)
 				by := trackR.Y - bh - 4
 				bR := ui.Rect{X: bx, Y: by, W: bw, H: bh}
-				pillFill := spec.Acc2
-				if isUltra {
+				pillFill := agentColors(runtimeID, p.Dark).Acc2
+				if level == domain.EffortUltra {
 					pillFill = p.Accent2Fill
 				}
-				pt.Shadow(bR, bRad, 0, 2, 8, 0, ui.RGBA(0, 0, 0, 0.24))
+				pt.Shadow(bR, bRad, 0, 2, 8, 0, style.RGBA(0, 0, 0, 0.24))
 				pt.Fill(bR, pillFill, bRad)
-				pt.Text(bx+(bw-tw)*0.5, by+3, lbl, 11, ui.Hex("#FFFFFF"))
+				pt.Text(layout, bx+(bw-layout.Width)*0.5, by+(bh-layout.Height)*0.5, style.Hex("#FFFFFF"))
 			}
 		})
 
@@ -955,47 +751,42 @@ func (s *desktop) flowCapsuleSliderWithOpts(
 		} else if len(levels) == 5 && !opts.Compact {
 			stepPadX = 5.5
 		}
-		labelRow := ui.Row(c).FillWidth().Height(labelRowH).AlignItems(ui.Center)
-		if len(levels) <= 1 {
-			labelRow.Justify(ui.Center)
-		} else {
-			labelRow.Justify(ui.SpaceBetween)
+		justify := style.SpaceBetween
+		if len(levels) == 1 {
+			justify = style.Center
 		}
-		labelRow.Children(func() {
-			for _, lvl := range levels {
-				step := lvl
-				isCur := step == activeLevel
-				stepLbl := s.effortLabel(step)
-				accessLbl := stepLbl
-				if opts.StepPrefix != "" {
-					accessLbl = opts.StepPrefix + " " + stepLbl
+		ui.Row().Style(style.Width(style.Fill), style.Height(labelRowH), style.Align(style.Center), style.Justify(justify)).Children(func() {
+			for index, level := range levels {
+				label := func() string {
+					_ = s.rxInit().language.Get()
+					return s.effortLabel(level)
 				}
-				stepBtn := ui.ButtonBase(c.Key(key+"-step-"+string(step))).Label(accessLbl).
-					Height(stepH).Padding(0, stepPadX).Radius(stepH*0.5).Center().Shrink(0).Disabled(locked).Transition(p.Transition)
-				if !locked {
-					stepBtn.Cursor(ui.CursorPointer)
-					if !isCur && stepBtn.Hovered() {
-						stepBtn.Background(p.SurfaceHover)
+				accessLabel := func() string {
+					if opts.StepPrefix != "" {
+						return opts.StepPrefix + " " + label()
 					}
+					return label()
 				}
-				fg := p.TextMuted
-				if isCur {
-					if step == domain.EffortUltra {
-						fg = p.Accent2
-						stepBtn.Background(p.Accent2.Alpha(0.12))
-					} else {
-						fg = spec.Acc
-						stepBtn.Background(spec.Acc.Alpha(0.11))
-					}
-				} else if !locked && stepBtn.Hovered() {
-					fg = p.Text
-				}
-				stepBtn.Children(func() {
-					ui.Text(c, stepLbl).FontSize(stepFontSize).FontWeight(480).TextColor(fg).SingleLine()
+				ui.ButtonBase().Key(key+"-step-"+string(level)).Label(accessLabel).Disabled(locked).Style(
+					style.Height(stepH), style.Padding(0, stepPadX), style.Radius(stepH*0.5), style.Align(style.Center),
+					style.Justify(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+					style.Disabled(style.Cursor(style.CursorNotAllowed)),
+					s.palStyle(func(p palette) style.Attr {
+						if selected.Get() == level {
+							ink := agentColors(runtimeID, p.Dark).Acc
+							if level == domain.EffortUltra {
+								ink = p.Accent2
+							}
+							return style.Of(style.TextColor(ink), style.Background(ink.Alpha(0.11)), p.TransitionAttr)
+						}
+						return style.Of(style.TextColor(p.TextMuted),
+							style.Hover(style.Background(p.SurfaceHover), style.TextColor(p.Text)), p.TransitionAttr)
+					}),
+				).Children(func() {
+					ui.Text(label).Style(style.FontSize(stepFontSize), style.FontWeight(480), style.SingleLine(true))
 				}).OnClick(func() {
-					if !locked && onChange != nil && step != activeLevel {
-						onChange(step)
-					}
+					raw.Set(float64(index))
+					commit(index)
 				})
 			}
 		})
@@ -1040,7 +831,7 @@ func sliderVendorSVGs() (openaiSVG, claudeSVG, geminiSVG, agySVG, piSVG, dimSVG 
 }
 
 func (s *desktop) tactileEffortSlider(
-	c *ui.Context,
+
 	p palette,
 	key string,
 	levels []domain.EffortLevel,
@@ -1049,19 +840,17 @@ func (s *desktop) tactileEffortSlider(
 	disabled bool,
 	onChange func(domain.EffortLevel),
 ) {
-	s.tactileEffortSliderStyled(c, p, key, "agy", levels, current, speed, p.Accent, p.Accent.Mix(ui.Hex("#38BDF8"), 0.45), false, disabled, onChange)
+	s.tactileEffortSliderStyled(p, key, "agy", levels, ui.NewSignal(current).Get, speed, p.Accent, p.Accent.Mix(style.Hex("#38BDF8"), 0.45), false, disabled, onChange)
 }
 
 func (s *desktop) tactileEffortSliderStyled(
-	c *ui.Context,
-	p palette,
+	_ palette,
 	key string,
 	runtimeStyle string,
 	levels []domain.EffortLevel,
-	current domain.EffortLevel,
+	current func() domain.EffortLevel,
 	speed domain.ServiceTier,
-	brandAccent ui.Color,
-	brandSecondary ui.Color,
+	_, _ style.Color,
 	compact bool,
 	disabled bool,
 	onChange func(domain.EffortLevel),
@@ -1069,249 +858,163 @@ func (s *desktop) tactileEffortSliderStyled(
 	if len(levels) < 2 {
 		return
 	}
-	if brandAccent.A == 0 {
-		brandAccent = p.Accent
-	}
-	if brandSecondary.A == 0 {
-		brandSecondary = brandAccent
-	}
 	normRT := strings.ToLower(strings.TrimSpace(runtimeStyle))
-	if normRT != "codex" && normRT != "claude" && normRT != "agy" && normRT != "pi" && normRT != "dim" {
+	switch normRT {
+	case "codex", "claude", "agy", "pi", "dim":
+	default:
 		normRT = "agy"
 	}
-	idx := effortIndex(levels, current)
-	activeLevel := levels[idx]
+	initial := effortIndex(levels, ui.Untrack(current))
+	raw := ui.NewSignal(float64(initial))
+	dragging := ui.NewSignal(false)
+	hovered := ui.NewSignal(false)
+	velocity := ui.NewSignal(float32(0))
+	selection := ui.NewSignal(initial)
+	ui.Watch(current, func(level, _ domain.EffortLevel) {
+		if next := effortIndex(levels, level); next != selection.Peek() && !dragging.Peek() {
+			selection.Set(next)
+			raw.Set(float64(next))
+		}
+	})
 	maxIdx := float64(len(levels) - 1)
 	hasUltraStop := levels[len(levels)-1] == domain.EffortUltra
 	normSpeed := domain.EffectiveServiceTier(speed, domain.TierStandard)
-	nowFrame := c.Now()
-
-	st := s.effortSliderStateFor(key, idx, activeLevel, normSpeed, len(levels))
-	triggerSwitchBurst := func(prevIdx, nextIdx int) {
-		if prevIdx == nextIdx {
-			return
-		}
-		st.switchAt = nowFrame
-		if nextIdx > prevIdx {
-			st.switchDir = 1
-		} else {
-			st.switchDir = -1
-		}
-		if maxIdx > 0 {
-			st.switchFromFrac = clampF32(float32(prevIdx)/float32(maxIdx), 0, 1)
-		}
-		st.kineticUntil = nowFrame.Add(1800 * time.Millisecond)
+	c := ui.Current()
+	st := s.effortSliderStateFor(key, levels[initial], normSpeed, normRT)
+	if st.lastRuntime != normRT {
+		st.lastRuntime, st.switchAt, st.kineticUntil = normRT, c.Now(), c.Now().Add(640*time.Millisecond)
 	}
-	// Trigger a snappy 640ms kinetic showcase immediately when switching Codex <-> Claude <-> AGY tab/model!
-	if st.lastRuntime == "" {
-		st.lastRuntime = normRT
-	} else if st.lastRuntime != normRT {
-		st.lastRuntime = normRT
-		st.switchAt = nowFrame
-		st.switchDir = 1
-		st.kineticUntil = nowFrame.Add(640 * time.Millisecond)
-	}
-	// Trigger kinetic showcase on speed tier switch, then settle cleanly back to 0 FPS when untouched.
 	if st.lastSpeed != normSpeed {
 		st.lastSpeed = normSpeed
 		if normSpeed == domain.TierFast || normSpeed == domain.TierUltrafast {
-			st.kineticUntil = nowFrame.Add(1800 * time.Millisecond)
+			st.kineticUntil = c.Now().Add(1800 * time.Millisecond)
 		}
 	}
-	// Sync external state changes (step label clicks, reset button, model switch) when not mid-drag.
-	if !st.wasDragging && (st.lastLevel != activeLevel || st.lastCount != len(levels)) {
-		prevIdx := effortIndex(levels, st.lastLevel)
-		if st.lastCount == len(levels) && st.lastLevel != activeLevel {
-			triggerSwitchBurst(prevIdx, idx)
-		} else if activeLevel == domain.EffortUltra && st.lastLevel != domain.EffortUltra {
-			st.kineticUntil = nowFrame.Add(1800 * time.Millisecond)
-		}
-		st.rawVal = float64(idx)
-		st.lastLevel = activeLevel
-		st.lastCount = len(levels)
-	}
-	if st.rawVal < 0 {
-		st.rawVal = 0
-	} else if st.rawVal > maxIdx {
-		st.rawVal = maxIdx
+	if st.lastLevel != levels[initial] {
+		st.lastLevel, st.switchAt, st.kineticUntil = levels[initial], c.Now(), c.Now().Add(1800*time.Millisecond)
 	}
 
-	boxH := float32(28)
-	trackH := float32(20)
-	thumbD := float32(16)
-	padX := float32(10)
+	boxH, trackH, thumbD, padX := float32(28), float32(20), float32(16), float32(10)
 	if compact {
-		boxH = 26
-		trackH = 18
-		thumbD = 14
-		padX = 9
+		boxH, trackH, thumbD, padX = 26, 18, 14, 9
 	}
-
-	// Continuous SliderBase (no Step(1)!) so dragging follows the pointer smoothly every frame.
-	sl := ui.SliderBase(c.Key(key), &st.rawVal, 0, maxIdx).
-		FillWidth().Height(boxH).PaddingX(padX).
-		Disabled(disabled).Label(s.tr("Thinking level")).FocusRing(false)
-	if disabled {
-		sl.Opacity(0.55).Cursor(ui.CursorNotAllowed)
-	} else {
-		sl.Cursor(ui.CursorGrab)
-	}
-
-	btn, isHeld := sl.PressedButton()
-	dragging := !disabled && isHeld && btn == 0
-	if dragging {
-		sl.Cursor(ui.CursorGrabbing)
-	}
-
-	// Keyboard stepping (Left/Right/Home/End) moves cleanly by 1 discrete stop.
-	if !disabled && sl.Focused() {
-		stepTo := -1
-		switch {
-		case sl.Shortcut(0, ui.KeyLeft) || sl.Shortcut(0, ui.KeyDown):
-			stepTo = max(0, idx-1)
-		case sl.Shortcut(0, ui.KeyRight) || sl.Shortcut(0, ui.KeyUp):
-			stepTo = min(len(levels)-1, idx+1)
-		case sl.Shortcut(0, ui.KeyHome):
-			stepTo = 0
-		case sl.Shortcut(0, ui.KeyEnd):
-			stepTo = len(levels) - 1
+	index := func(value float64) int { return min(len(levels)-1, max(0, int(math.Round(value)))) }
+	commit := func(next int) {
+		if disabled || next == selection.Peek() {
+			return
 		}
-		if stepTo >= 0 && stepTo != idx {
-			triggerSwitchBurst(idx, stepTo)
-			st.rawVal = float64(stepTo)
-			st.lastLevel = levels[stepTo]
-			activeLevel = levels[stepTo]
-			idx = stepTo
-			if onChange != nil {
-				onChange(levels[stepTo])
+		selection.Set(next)
+		st.lastLevel = levels[next]
+		st.switchAt = c.Now()
+		st.kineticUntil = st.switchAt.Add(1800 * time.Millisecond)
+		if onChange != nil {
+			onChange(levels[next])
+		}
+	}
+
+	sl := ui.SliderBase(raw, 0, maxIdx).Key(key).Disabled(disabled).Label(s.trSig("Thinking level")).FocusRing(false).Style(
+		style.Width(style.Fill), style.Height(boxH), style.Padding(0, padX, 0, padX),
+		style.Cursor(style.CursorGrab), style.Pressed(style.Cursor(style.CursorGrabbing)),
+		style.Disabled(style.Cursor(style.CursorNotAllowed), style.Opacity(0.55)),
+	)
+	var startX float32
+	var lastMove time.Time
+	sl.OnPointer(func(ev ui.PointerEvent) {
+		switch ev.Kind {
+		case ui.PointerPress:
+			if ev.Button == 0 {
+				startX, lastMove = ev.Window.X, c.Now()
+				dragging.Set(true)
+			}
+		case ui.PointerMove:
+			if dragging.Peek() {
+				now := c.Now()
+				if dt := now.Sub(lastMove).Seconds(); dt > 0 {
+					speed := float32(math.Abs(float64(ev.Window.X-startX)) / dt)
+					velocity.Set(min(0.14, speed/2400))
+				}
+				startX, lastMove = ev.Window.X, now
+			}
+		case ui.PointerCancel, ui.PointerRelease:
+			if dragging.Peek() {
+				dragging.Set(false)
+				velocity.Set(0)
+				raw.Set(float64(selection.Peek()))
 			}
 		}
-	}
-
-	// Live preview & commit while dragging, then smooth magnetic spring snap on release.
-	if dragging {
-		previewIdx := int(math.Round(st.rawVal))
-		previewIdx = max(0, min(len(levels)-1, previewIdx))
-		if levels[previewIdx] != activeLevel {
-			triggerSwitchBurst(idx, previewIdx)
-			activeLevel = levels[previewIdx]
-			idx = previewIdx
-			st.lastLevel = activeLevel
-			if onChange != nil {
-				onChange(activeLevel)
-			}
+	}).OnHover(func(in bool) {
+		hovered.Set(in && !disabled)
+	}).OnChange(func() {
+		next := index(raw.Peek())
+		if !dragging.Peek() {
+			raw.Set(float64(next))
 		}
-	} else if st.wasDragging {
-		snapped := int(math.Round(st.rawVal))
-		snapped = max(0, min(len(levels)-1, snapped))
-		st.rawVal = float64(snapped)
-		if levels[snapped] != activeLevel {
-			triggerSwitchBurst(idx, snapped)
-			activeLevel = levels[snapped]
-			idx = snapped
-			st.lastLevel = activeLevel
-			if onChange != nil {
-				onChange(activeLevel)
-			}
+		commit(next)
+	}).OnKey(func(ev ui.KeyEvent) bool {
+		if ev.Mods != 0 || disabled {
+			return false
 		}
-	} else if sl.Changed() && !disabled {
-		snapped := int(math.Round(st.rawVal))
-		snapped = max(0, min(len(levels)-1, snapped))
-		st.rawVal = float64(snapped)
-		if levels[snapped] != activeLevel {
-			triggerSwitchBurst(idx, snapped)
-			activeLevel = levels[snapped]
-			idx = snapped
-			st.lastLevel = activeLevel
-			if onChange != nil {
-				onChange(activeLevel)
-			}
+		next := selection.Peek()
+		switch ev.Key {
+		case ui.KeyLeft, ui.KeyDown, ui.KeyPageDown:
+			next = max(0, next-1)
+		case ui.KeyRight, ui.KeyUp, ui.KeyPageUp:
+			next = min(len(levels)-1, next+1)
+		case ui.KeyHome:
+			next = 0
+		case ui.KeyEnd:
+			next = len(levels) - 1
+		default:
+			return false
 		}
-	}
-	st.wasDragging = dragging
+		raw.Set(float64(next))
+		commit(next)
+		return true
+	})
 
-	// Target visual position with subtle magnetic detent feel near notches while dragging.
-	var targetVal float64
-	if dragging {
-		nearest := math.Round(st.rawVal)
-		delta := st.rawVal - nearest
-		norm := math.Abs(delta) * 2.0
-		targetVal = nearest + delta*(0.62+0.38*norm*norm)
-	} else {
-		targetVal = float64(idx)
-	}
-	targetFrac := clampF32(float32(targetVal/maxIdx), 0, 1)
-
-	var posSpring ui.SpringOptions
-	if dragging {
-		posSpring = ui.SpringOptions{Stiffness: 920, Damping: 46, Precision: 0.0005}
-	} else {
-		posSpring = ui.SpringOptions{Duration: 280 * time.Millisecond, Bounce: 0.20, Precision: 0.0005}
-	}
-	animFrac := clampF32(sl.Spring("pos", targetFrac, posSpring), 0, 1)
-
-	hovered := !disabled && sl.Hovered()
-	hoverTarget := float32(0)
-	if hovered || dragging {
-		hoverTarget = 1
-	}
-	pressTarget := float32(0)
-	if dragging {
-		pressTarget = 1
-	}
-	hoverAmt := clampF32(sl.Spring("hover", hoverTarget, ui.SpringOptions{Duration: 180 * time.Millisecond, Bounce: 0}), 0, 1)
-	pressAmt := clampF32(sl.Spring("press", pressTarget, ui.SpringOptions{Duration: 190 * time.Millisecond, Bounce: 0.20}), 0, 1.2)
-
-	vx, _ := sl.DragVelocity()
-	stretchTarget := float32(0)
-	if dragging {
-		stretchTarget = clampF32(float32(math.Abs(float64(vx)))/2400.0, 0, 0.14)
-	}
-	stretchAmt := clampF32(sl.Spring("stretch", stretchTarget, ui.SpringOptions{Duration: 140 * time.Millisecond, Bounce: 0}), 0, 0.14)
-
-	// Continuous Ultra cosmic-indigo morph
-	ultraTarget := float32(0)
-	if hasUltraStop {
-		if dragging {
-			rawRamp := float32((st.rawVal - (maxIdx - 0.72)) / 0.64)
-			ultraTarget = clampF32(rawRamp, 0, 1)
-		} else if activeLevel == domain.EffortUltra {
-			ultraTarget = 1
+	position := s.animateEffortValue(func() float32 {
+		value := raw.Get()
+		if dragging.Get() {
+			nearest := math.Round(value)
+			delta := value - nearest
+			norm := math.Abs(delta) * 2
+			value = nearest + delta*(0.62+0.38*norm*norm)
 		}
-	}
-	ultraBlend := clampF32(sl.Spring("ultra", ultraTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.002}), 0, 1)
+		return clampF32(float32(value/maxIdx), 0, 1)
+	}, ui.Animation{Spring: ui.SpringOptions{Duration: 250 * time.Millisecond, Bounce: 0.20, Precision: 0.0005}})
+	hover := s.animateEffortValue(func() float32 {
+		inside := hovered.Get()
+		return boolToF32(dragging.Get() || inside)
+	}, ui.Animation{Duration: 180 * time.Millisecond})
+	press := s.animateEffortValue(func() float32 { return boolToF32(dragging.Get()) }, ui.Bouncy)
+	stretch := s.animateEffortValue(velocity.Get, ui.Animation{Duration: 140 * time.Millisecond})
+	ultra := s.animateEffortValue(func() float32 {
+		value := raw.Get()
+		if !hasUltraStop {
+			return 0
+		}
+		if dragging.Get() {
+			return clampF32(float32((value-(maxIdx-0.72))/0.64), 0, 1)
+		}
+		return boolToF32(levels[selection.Get()] == domain.EffortUltra)
+	}, ui.Animation{Duration: 250 * time.Millisecond, NonMotion: true})
+	fastBlend := boolToF32(normSpeed == domain.TierFast || normSpeed == domain.TierUltrafast)
+	hyperBlend := boolToF32(normSpeed == domain.TierUltrafast)
+	codexW := boolToF32(normRT == "codex")
+	claudeW := boolToF32(normRT == "claude")
+	agyW := boolToF32(normRT == "agy")
+	piW := boolToF32(normRT == "pi")
+	dimW := boolToF32(normRT == "dim")
 
-	// Smooth speed tier blends (Standard -> Fast -> Ultrafast)
-	fastTarget := float32(0)
-	hyperTarget := float32(0)
-	if normSpeed == domain.TierFast {
-		fastTarget = 1
-	} else if normSpeed == domain.TierUltrafast {
-		fastTarget = 1
-		hyperTarget = 1
+	repaint := func(el ui.Element) {
+		ui.Effect(func() {
+			_ = s.pal()
+			_, _, _, _, _ = position.Get(), hover.Get(), press.Get(), stretch.Get(), ultra.Get()
+			_, _, _ = selection.Get(), dragging.Get(), hovered.Get()
+			el.Repaint()
+		})
 	}
-	fastBlend := clampF32(sl.Spring("fast", fastTarget, ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0, Precision: 0.002}), 0, 1)
-	hyperBlend := clampF32(sl.Spring("hyper", hyperTarget, ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0, Precision: 0.002}), 0, 1)
-
-	// Smooth cross-fade weights between agent cosmic worlds (Codex Emerald | Claude Golden | AGY Sapphire | Pi Orchid | Dim Mint)
-	codexTarget, claudeTarget, agyTarget, piTarget, dimTarget := float32(0), float32(0), float32(0), float32(0), float32(0)
-	switch normRT {
-	case "codex":
-		codexTarget = 1
-	case "claude":
-		claudeTarget = 1
-	case "pi":
-		piTarget = 1
-	case "dim":
-		dimTarget = 1
-	default:
-		agyTarget = 1
-	}
-	codexW := clampF32(sl.Spring("rt-codex", codexTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
-	claudeW := clampF32(sl.Spring("rt-claude", claudeTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
-	agyW := clampF32(sl.Spring("rt-agy", agyTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
-	piW := clampF32(sl.Spring("rt-pi", piTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
-	dimW := clampF32(sl.Spring("rt-dim", dimTarget, ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0, Precision: 0.004}), 0, 1)
+	repaint(sl)
 
 	// Geometry: Tall pure-flat capsule (18px compact / 20px regular) with concentric inset flat thumb (14px / 16px).
 	geometry := func(r ui.Rect) (cy, trackRad, minX, maxX, span, cx float32, trackR, fillR ui.Rect, ok bool) {
@@ -1324,7 +1027,7 @@ func (s *desktop) tactileEffortSliderStyled(
 		minX = trackR.X + trackRad
 		maxX = trackR.X + trackR.W - trackRad
 		span = max(float32(1), maxX-minX)
-		cx = clampF32(minX+span*animFrac, minX, maxX)
+		cx = clampF32(minX+span*clampF32(position.Peek(), 0, 1), minX, maxX)
 		fillEnd := clampF32(cx+trackRad, trackR.X+trackH, trackR.X+trackR.W)
 		fillR = ui.Rect{X: trackR.X, Y: trackR.Y, W: max(trackH, fillEnd-trackR.X), H: trackH}
 		ok = true
@@ -1334,13 +1037,12 @@ func (s *desktop) tactileEffortSliderStyled(
 	// Theme-adaptive pure-flat capsule spectrum that follows the active Kephal theme
 	// (FireFly emerald-teal + champagne-gold, Nebula violet + cyan, Light & Dark)
 	// and deepens cleanly from Low -> High -> Ultra with zero hardcoded off-theme colors.
-	intelFrac := clampF32(animFrac, 0, 1)
-	themeCols := resolveKubaiThemeColors(p, p.Dark, phaseThinking)
-	themeRun := resolveKubaiThemeColors(p, p.Dark, phaseToolShell)
-	activeDeepColors := func() (startCol, midCol, endCol, coreCol ui.Color) {
-		anchor := ui.Hex("#18202D")
+	activeDeepColors := func(p palette, intelFrac, ultraBlend float32) (startCol, midCol, endCol, coreCol style.Color) {
+		themeCols := resolveKubaiThemeColors(p, p.Dark, phaseThinking)
+		themeRun := resolveKubaiThemeColors(p, p.Dark, phaseToolShell)
+		anchor := style.Hex("#18202D")
 		if p.Dark {
-			anchor = ui.Hex("#0E131D")
+			anchor = style.Hex("#0E131D")
 		}
 		baseS := anchor.Mix(themeCols.Primary, 0.34)
 		baseM := themeCols.Primary.Mix(anchor, 0.26)
@@ -1348,7 +1050,7 @@ func (s *desktop) tactileEffortSliderStyled(
 
 		lowSlate := p.TextSubtle.Mix(baseM, 0.46)
 		if p.Dark {
-			lowSlate = ui.Hex("#252C3D").Mix(baseM, 0.48)
+			lowSlate = style.Hex("#252C3D").Mix(baseM, 0.48)
 		}
 		charge := clampF32(0.28+intelFrac*0.72, 0, 1)
 		startCol = lowSlate.Mix(baseS, charge)
@@ -1359,7 +1061,7 @@ func (s *desktop) tactileEffortSliderStyled(
 		if fastBlend > 0.005 {
 			fS := anchor.Mix(themeRun.Primary, 0.42)
 			fM := themeRun.Primary.Mix(themeRun.Secondary, 0.25+0.25*hyperBlend)
-			fE := themeRun.Secondary.Mix(ui.RGB(255, 255, 255), 0.14*hyperBlend)
+			fE := themeRun.Secondary.Mix(style.RGB(255, 255, 255), 0.14*hyperBlend)
 			startCol = startCol.Mix(fS, fastBlend*0.78)
 			midCol = midCol.Mix(fM, fastBlend*0.78)
 			endCol = endCol.Mix(fE, fastBlend*0.78)
@@ -1380,6 +1082,9 @@ func (s *desktop) tactileEffortSliderStyled(
 
 	// LAYER 1 (Theme-adaptive pure-flat capsule, zero 3D shadow, crisp unfilled stops).
 	sl.Draw(func(pt *ui.Painter, r ui.Rect) {
+		p := s.palPeek()
+		intelFrac := clampF32(position.Peek(), 0, 1)
+		ultraBlend := clampF32(ultra.Peek(), 0, 1)
 		cy, trackRad, minX, _, span, cx, trackR, fillR, ok := geometry(r)
 		if !ok {
 			return
@@ -1391,7 +1096,7 @@ func (s *desktop) tactileEffortSliderStyled(
 		}
 		pt.Fill(trackR, trackBg, trackRad)
 
-		startCol, midCol, endCol, _ := activeDeepColors()
+		startCol, midCol, endCol, _ := activeDeepColors(p, intelFrac, ultraBlend)
 		pt.Clip(trackR, trackRad, func() {
 			targetFillR := fillR
 			if ultraBlend > 0.5 {
@@ -1438,22 +1143,23 @@ func (s *desktop) tactileEffortSliderStyled(
 	// Pairs the clean left vendor anchor mark with graduated architectural cadence lines and
 	// a subtle gliding harmonic sheen tinted by the active theme palette. Settles strictly
 	// to 0 FPS once idle bursts finish or under ReduceMotion.
-	iqDensity := clampF32(sl.Spring("iq-density", max(intelFrac, ultraBlend), ui.SpringOptions{
-		Duration:  340 * time.Millisecond,
-		Bounce:    0.06,
-		Precision: 0.004,
-	}), 0, 1)
 	openaiSVG, claudeSVG, geminiSVG, agySVG, piSVG, dimSVG := sliderVendorSVGs()
 
 	sl.Children(func() {
-		ui.Box(c.Key(key + "-intel-fx")).Absolute().Fill().PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
+		fx := ui.Box().Key(key+"-intel-fx").Style(style.Position(style.Absolute), style.Width(style.Fill), style.Height(style.Fill)).PassThrough(true)
+		repaint(fx)
+		fx.Draw(func(pt *ui.Painter, r ui.Rect) {
+			p := s.palPeek()
+			ultraBlend := clampF32(ultra.Peek(), 0, 1)
+			iqDensity := max(clampF32(position.Peek(), 0, 1), ultraBlend)
+			themeCols := resolveKubaiThemeColors(p, p.Dark, phaseThinking)
 			cy, trackRad, _, _, _, cx, trackR, fillR, ok := geometry(r)
 			if !ok {
 				return
 			}
 			nowDraw := pt.Now()
 			kineticBurst := !st.kineticUntil.IsZero() && nowDraw.Before(st.kineticUntil)
-			kineticActive := !disabled && !(p.ReduceMotion || pt.Preferences().ReduceMotion) && (hovered || dragging || kineticBurst || fastBlend > 0.15 || ultraBlend > 0.25)
+			kineticActive := !disabled && !(p.ReduceMotion || pt.Preferences().ReduceMotion) && (hovered.Peek() || dragging.Peek() || kineticBurst)
 
 			targetRate := 0.24 + 0.18*float64(iqDensity) + 0.14*float64(ultraBlend)
 			switch normSpeed {
@@ -1502,7 +1208,7 @@ func (s *desktop) tactileEffortSliderStyled(
 
 			anchorFade := clampF32((rightEdge-(trackR.X+22))/16.0, 0, 1)
 			barStartX := trackR.X + 6 + anchorFade*15
-			sheenHighlight := themeCols.Secondary.Mix(ui.RGB(255, 255, 255), 0.72)
+			sheenHighlight := themeCols.Secondary.Mix(style.RGB(255, 255, 255), 0.72)
 
 			pt.Clip(clipR, trackRad, func() {
 				// ─── LEFT VENDOR ORIGIN ANCHOR ───
@@ -1517,7 +1223,7 @@ func (s *desktop) tactileEffortSliderStyled(
 						if kineticActive {
 							curPulse = 0.65 + 0.35*float32(math.Sin(phase*6.0))
 						}
-						pt.Fill(ui.Rect{X: ax + 0.8, Y: cy + 2.0, W: 3.6, H: 1.25}, ui.RGBA(255, 255, 255, ca*curPulse), 0.5)
+						pt.Fill(ui.Rect{X: ax + 0.8, Y: cy + 2.0, W: 3.6, H: 1.25}, style.RGBA(255, 255, 255, ca*curPulse), 0.5)
 					}
 					if claudeW > 0.02 && claudeSVG != nil {
 						la := anchorFade * claudeW * (0.48 + 0.30*iqDensity)
@@ -1526,7 +1232,7 @@ func (s *desktop) tactileEffortSliderStyled(
 						if kineticActive {
 							rot = float32(phase * 32.0)
 						}
-						pt.Transform(ui.Rotation(rot), ax, cy, func() {
+						pt.Transform(ui.Rotation(rot).Around(ax, cy), func() {
 							pt.Icon(claudeSVG, ui.Rect{X: ax - sz/2, Y: cy - sz/2, W: sz, H: sz}, sheenHighlight.Alpha(la))
 						})
 					}
@@ -1601,7 +1307,7 @@ func (s *desktop) tactileEffortSliderStyled(
 							cxv := barStartX + 8 + cu*(spanW-16)
 							ef := min(clampF32((cxv-barStartX)/12.0, 0, 1), clampF32((rightEdge-cxv)/12.0, 0, 1))
 							ca := fastBlend * ef * (0.45 + 0.30*hyperBlend)
-							col := ui.RGBA(255, 255, 255, ca)
+							col := style.RGBA(255, 255, 255, ca)
 							pt.Line(cxv-2.4, cy-2.6, cxv+0.8, cy, 1.35, col)
 							pt.Line(cxv+0.8, cy, cxv-2.4, cy+2.6, 1.35, col)
 						}
@@ -1616,12 +1322,18 @@ func (s *desktop) tactileEffortSliderStyled(
 	//   - Claude: Anthropic 12-Ray Sunburst SVG smoothly blooming & rotating 0° -> 60°!
 	//   - AGY:    Gemini 4-Point Sparkle SVG smoothly scaling & intensifying with thinking depth!
 	sl.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+		p := s.palPeek()
+		intelFrac := clampF32(position.Peek(), 0, 1)
+		ultraBlend := clampF32(ultra.Peek(), 0, 1)
+		hoverAmt := clampF32(hover.Peek(), 0, 1)
+		pressAmt := clampF32(press.Peek(), 0, 1.2)
+		stretchAmt := clampF32(stretch.Peek(), 0, 0.14)
 		cy, _, _, _, _, cx, _, _, ok := geometry(r)
 		if !ok {
 			return
 		}
 
-		_, _, _, coreCol := activeDeepColors()
+		_, _, _, coreCol := activeDeepColors(p, intelFrac, ultraBlend)
 
 		switchPulse := float32(0)
 		if !st.switchAt.IsZero() && !(p.ReduceMotion || pt.Preferences().ReduceMotion) {
@@ -1637,7 +1349,7 @@ func (s *desktop) tactileEffortSliderStyled(
 		thumbRad := min(wKnob, hKnob) / 2
 
 		// Pure flat white disc tucked flush inside the 18px deep starry capsule (ZERO drop shadow!)
-		pt.Fill(thumbR, ui.Hex("#FFFFFF"), thumbRad)
+		pt.Fill(thumbR, style.Hex("#FFFFFF"), thumbRad)
 
 		// Intelligence scales emblem presence smoothly from Low (0.80) -> XHigh/Max/Ultra (1.05)
 		emblemSz := (thumbD * 0.64) * (0.82 + 0.24*intelFrac + 0.06*ultraBlend + switchPulse*0.9)
@@ -1647,13 +1359,13 @@ func (s *desktop) tactileEffortSliderStyled(
 		// Cross-fade authentic vendor emblems seamlessly during tab/agent switches
 		if codexW > 0.02 && openaiSVG != nil {
 			rot := intelFrac*180.0 + ultraBlend*60.0 + switchPulse*45.0
-			pt.Transform(ui.Rotation(rot), cx, cy, func() {
+			pt.Transform(ui.Rotation(rot).Around(cx, cy), func() {
 				pt.Icon(openaiSVG, emblemRect, coreCol.Alpha(emblemAlpha*codexW))
 			})
 		}
 		if claudeW > 0.02 && claudeSVG != nil {
 			rot := intelFrac*60.0 + switchPulse*30.0
-			pt.Transform(ui.Rotation(rot), cx, cy, func() {
+			pt.Transform(ui.Rotation(rot).Around(cx, cy), func() {
 				pt.Icon(claudeSVG, emblemRect, coreCol.Alpha(emblemAlpha*claudeW))
 			})
 		}
@@ -1666,344 +1378,6 @@ func (s *desktop) tactileEffortSliderStyled(
 		if dimW > 0.02 && dimSVG != nil {
 			pt.Icon(dimSVG, emblemRect, coreCol.Alpha(emblemAlpha*dimW))
 		}
-	})
-}
-
-func (s *desktop) prepareFullModelPicker(allowSwitchRT bool, runtimeID string) {
-	s.modelSearch = ""
-	s.modelSearchFocus = true
-	s.modelPermMenuOpen = false
-	s.modelAgentMenuRT = ""
-	s.modelManageOpen = false
-	// Default to All Models ("") for the Cindy-style model-first experience;
-	// locked/read-only sessions automatically filter the catalog to runtimeID.
-	s.modelProviderTab = ""
-	// Trigger live CLI model probe if any available runtime has not been probed for account/models yet.
-	for _, desc := range domain.RegisteredRuntimes() {
-		rt := desc.ID
-		info := s.probes[rt]
-		if info.Available && len(info.Models) == 0 && info.Account == nil && !s.isProbingRuntime(rt) {
-			s.probe()
-			break
-		}
-	}
-}
-
-// effortSliderControl renders the tactile draggable pill slider in Settings
-// with clickable step labels and a live tier badge.
-func (s *desktop) effortSliderControl(
-	c *ui.Context,
-	p palette,
-	key, runtimeID, modelID string,
-	current domain.EffortLevel,
-	disabled bool,
-	showDesc bool,
-	onChange func(domain.EffortLevel),
-) {
-	levels := s.effortsForModel(runtimeID, modelID)
-	idx := effortIndex(levels, current)
-	activeLevel := levels[idx]
-	sliderDisabled := disabled || len(levels) <= 1
-
-	ui.Column(c.Key(key)).FillWidth().Gap(8).Children(func() {
-		// Header row: Brain icon + Thinking level title + Active level badge
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			iconColor := p.IconMuted
-			if activeLevel == domain.EffortUltra {
-				iconColor = ultraAccentColor(p.Dark)
-			} else if activeLevel != domain.EffortDefault {
-				iconColor = p.Accent
-			}
-			ui.Icon(c, kubai.Brain()).FontSize(14).TextColor(iconColor).Shrink(0)
-			ui.Text(c, s.tr("Thinking level")).FontSize(12.5).FontWeight(600).TextColor(p.Text).Grow(1)
-
-			badgeBg, badgeBorder, badgeFg := p.Surface, p.BorderSubtle, p.TextMuted
-			if activeLevel == domain.EffortUltra {
-				uc := ultraAccentColor(p.Dark)
-				badgeBg, badgeBorder, badgeFg = uc.Alpha(0.14), uc.Alpha(0.40), uc
-			} else if activeLevel != domain.EffortDefault {
-				badgeBg, badgeBorder, badgeFg = p.AccentSurface, p.Accent.Alpha(0.35), p.Accent
-			}
-			ui.Text(c, s.effortLabel(activeLevel)).FontSize(11).FontWeight(620).TextColor(badgeFg).
-				Padding(2, 8).Radius(999).Background(badgeBg).Border(1, badgeBorder).SingleLine()
-		})
-
-		if len(levels) > 1 {
-			rtB1, rtB2 := providerBrandPalette(runtimeID, p)
-			s.tactileEffortSliderStyled(c, p, key+"-slider", runtimeID, levels, activeLevel, domain.TierStandard, rtB1, rtB2, false, sliderDisabled, onChange)
-
-			// Clickable step tick labels aligned along the track
-			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-				for i, lvl := range levels {
-					stepLvl := lvl
-					isCur := i == idx
-					tick := ui.ButtonBase(c.Key(key+"-tick-"+string(stepLvl))).Label(s.effortLabel(stepLvl)).
-						Padding(2, 4).Radius(5).Disabled(sliderDisabled).Transition(p.Transition)
-					if !sliderDisabled {
-						tick.Cursor(ui.CursorPointer)
-						if tick.Hovered() && !isCur {
-							tick.Background(p.SurfaceHover)
-						}
-					}
-					fg := p.TextSubtle
-					if isCur {
-						if stepLvl == domain.EffortUltra {
-							fg = ultraAccentColor(p.Dark)
-						} else {
-							fg = p.Accent
-						}
-					}
-					tick.Children(func() {
-						ui.Text(c, s.effortLabel(stepLvl)).FontSize(11).FontWeight(480).TextColor(fg).SingleLine()
-					}).OnClick(func() {
-						if stepLvl != activeLevel && onChange != nil {
-							onChange(stepLvl)
-						}
-					})
-				}
-			})
-		}
-
-		if showDesc {
-			desc := s.effortDescription(activeLevel)
-			if activeLevel == domain.EffortDefault {
-				if def := s.defaultEffortForModel(runtimeID, modelID); def != domain.EffortDefault {
-					desc += " (" + s.effortLabel(def) + ")"
-				}
-			}
-			ui.Text(c, desc).FontSize(11).LineHeight(1.4).TextColor(p.TextMuted)
-		}
-	})
-}
-
-// unifiedModelSelectorPill renders a unified multi-provider model selector
-// for creating a new session: the trigger displays only [Brand Icon] <model name> [⌄], and the
-// popover lets the user pick any model across all available runtimes (Codex/OpenAI, Claude, AGY)
-// without a separate runtime step.
-func (s *desktop) unifiedModelSelectorPill(
-	c *ui.Context,
-	p palette,
-	key string,
-	currentRT, currentModel string,
-	open *bool,
-	disabled bool,
-	placement overlay.Placement,
-	onSelect func(rt, model string),
-) {
-	fallback := s.runtimeSettings.ConfigFor(currentRT).Model
-	shown := displayModelName(s, currentRT, currentModel, fallback)
-
-	btn := ui.ButtonBase(c.Key(key)).Label(shown).
-		Height(26).Padding(0, 9).Gap(6).Radius(7).AlignItems(ui.Center).
-		Shrink(1).MinWidth(0).Disabled(disabled).
-		Background(p.Surface).Border(1, p.BorderSubtle).Transition(p.Transition)
-	if disabled {
-		btn.Opacity(0.55).Cursor(ui.CursorNotAllowed)
-	} else {
-		btn.Cursor(ui.CursorPointer)
-		if btn.Hovered() || *open {
-			btn.Background(p.SurfaceHover).BorderColor(p.BorderStrong)
-		}
-	}
-	btn.Children(func() {
-		modelLogo(c, currentRT, shown, 14)
-		ui.Text(c, shown).FontSize(12).FontWeight(550).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
-		ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Shrink(0)
-	})
-
-	if disabled {
-		*open = false
-		return
-	}
-
-	liquidPopover(c, key+"-pop", btn, open, placement, p, s.themeWave.active, func() {
-		activeModel := strings.TrimSpace(currentModel)
-		ui.Column(c).Width(272).Gap(4).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Padding(2, 6, 4, 6).Children(func() {
-				ui.Text(c, s.tr("Select model")).FontSize(11.5).FontWeight(620).TextColor(p.TextMuted).Grow(1)
-				cfgLink := ui.ButtonBase(c.Key(key+"-open-rt-settings")).Label(s.tr("Settings")).
-					Height(20).Padding(0, 6).Gap(4).Radius(5).Cursor(ui.CursorPointer)
-				if cfgLink.Hovered() {
-					cfgLink.Background(p.SurfaceHover)
-				}
-				cfgLink.Children(func() {
-					ui.Icon(c, kubai.Settings()).FontSize(11).TextColor(p.TextSubtle)
-					ui.Text(c, s.tr("Settings")).FontSize(10.5).TextColor(p.TextSubtle)
-				}).OnClick(func() {
-					*open = false
-					s.openSettings(1, currentRT)
-				})
-			})
-
-			ui.Scroll(c.Key(key + "-scroll")).MaxHeight(300).FillWidth().Padding(0, scrollbarCompactGutter, 0, 0).ScrollbarInsets(2, 0, 2, 0).Children(func() {
-				rm := s.reduceMotion(c)
-				instant := s.themeWave.active || p.Transition.Duration < 0
-				listCol := ui.Column(c.Key(key + "-list")).FillWidth().Gap(2)
-				stagger := beginMenuStagger(c, listCol, key+"-list", menuStaggerMaxItems, rm, instant)
-				rowTr := menuRowReflowTransition(p, rm, instant)
-				var hlItems []menuHighlightItem
-				var hlOwned bool
-				hoverKey := ""
-				listCol.Children(func() {
-					visIdx := 0
-					groups := s.buildPickerCatalog(composerPickerOpts{
-						AllowSwitchRT: true,
-						RuntimeID:     currentRT,
-						Model:         activeModel,
-						FallbackModel: fallback,
-					})
-					for gi, g := range groups {
-						if gi > 0 {
-							div := ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle).Margin(4, 6, 4, 6)
-							stagger.Apply(div, visIdx, 1)
-						}
-						for _, cmItem := range g.Models {
-							cm := cmItem
-							targetRT, targetModel := s.canonicalSelectTarget(cm, currentRT)
-							selected := s.isCanonicalModelSelected(cm, composerPickerOpts{
-								RuntimeID:     currentRT,
-								Model:         activeModel,
-								FallbackModel: fallback,
-							})
-							itemKey := key + "-" + cm.CanonicalKey
-							row := ui.ButtonBase(c.Key(itemKey)).Label(cm.DisplayName).
-								FillWidth().Height(32).Padding(0, 8).Gap(8).Radius(7).
-								Justify(ui.Start).Cursor(ui.CursorPointer).Transition(rowTr)
-							hovered := row.Hovered()
-							if selected {
-								row.Background(p.AccentSurface)
-							} else if hovered {
-								paintElasticPillFallback(row, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-									pt.Fill(pr, scaleColorAlpha(p.SurfaceHover, alpha), 7)
-								})
-							}
-							stagger.Apply(row, visIdx, 1)
-							visIdx++
-							hlItems = append(hlItems, menuHighlightItem{Key: itemKey, El: row})
-							if hovered && !selected {
-								hoverKey = itemKey
-							}
-							row.Children(func() {
-								modelLogo(c, cm.PrimaryRT, cm.PrimaryModel.ID, 15)
-								ui.Text(c, cm.DisplayName).FontSize(12.5).FontWeight(500).TextColor(p.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-							}).OnClick(func() {
-								*open = false
-								if onSelect != nil {
-									onSelect(targetRT, targetModel)
-								}
-							})
-						}
-					}
-				})
-				hlSnap := attachSlidingMenuHighlight(listCol, key+"-list-hl", hoverKey, hlItems, menuHighlightOpts{
-					Radius:       7,
-					ReduceMotion: rm,
-					Instant:      instant,
-				}, func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
-					if pr.W <= 0.5 || pr.H <= 0.5 || alpha <= 0.01 {
-						return
-					}
-					pt.Fill(pr, scaleColorAlpha(p.SurfaceHover, alpha), 7)
-				})
-				hlOwned = hlSnap.Active
-			})
-
-			// Custom model input for the active runtime
-			ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle).Margin(4, 0, 4, 0)
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-					in := glassFieldInput(c.Key(key+"-custom-input"), p, &s.customModelDraft, field.InputProps{
-						Placeholder: s.tr("Custom model ID…"),
-						Variant:     field.InputOutlined,
-						Size:        ltheme.Small,
-					}).Font(p.CodeFont).FontSize(11.5).Label(s.tr("Custom model ID…"))
-					in.OnTextKey(func(tk ui.TextKey) bool {
-						if tk.Key == ui.KeyEnter {
-							v := strings.TrimSpace(tk.Text())
-							if v != "" {
-								s.customModelDraft = ""
-								*open = false
-								if onSelect != nil {
-									onSelect(currentRT, v)
-								}
-							}
-							return true
-						}
-						return false
-					})
-				})
-				lobeBtn(c, p, key+"-apply-custom", s.tr("Apply"), btnOpts{
-					Variant:  action.Primary,
-					Size:     ltheme.Small,
-					Disabled: strings.TrimSpace(s.customModelDraft) == "",
-				}).OnClick(func() {
-					v := strings.TrimSpace(s.customModelDraft)
-					if v != "" {
-						s.customModelDraft = ""
-						*open = false
-						if onSelect != nil {
-							onSelect(currentRT, v)
-						}
-					}
-				})
-			})
-		})
-	})
-}
-
-// effortPopoverPill renders a compact Thinking Effort pill whose popover hosts a draggable Slider.
-func (s *desktop) effortPopoverPill(
-	c *ui.Context,
-	p palette,
-	key, runtimeID string,
-	eff domain.EffortLevel,
-	open *bool,
-	disabled bool,
-	height float32,
-	onChange func(domain.EffortLevel),
-) {
-	label := s.effortLabel(eff)
-
-	btn := ui.ButtonBase(c.Key(key)).Label(s.tr("Thinking level")+" · "+label).
-		Height(height).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-		Disabled(disabled).Transition(p.Transition)
-	bg, border, fg := p.Surface, p.BorderSubtle, p.TextMuted
-	if eff != domain.EffortDefault {
-		bg, border, fg = p.AccentSurface, p.Accent.Alpha(0.35), p.Accent
-	}
-	btn.Background(bg).Border(1, border)
-	if disabled {
-		btn.Opacity(0.55).Cursor(ui.CursorNotAllowed)
-	} else {
-		btn.Cursor(ui.CursorPointer)
-		if btn.Hovered() || *open {
-			btn.BorderColor(p.BorderStrong)
-		}
-	}
-	btn.Children(func() {
-		ui.Icon(c, kubai.Brain()).FontSize(12.5).TextColor(fg).Shrink(0)
-		ui.Text(c, label).FontSize(11.5).FontWeight(580).TextColor(fg).SingleLine()
-		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(fg.Alpha(0.75)).Shrink(0)
-	})
-
-	if disabled {
-		*open = false
-		return
-	}
-
-	liquidPopover(c, key+"-pop", btn, open, overlay.Top, p, s.themeWave.active, func() {
-		ui.Column(c).Width(288).Padding(2, 4).Children(func() {
-			s.effortSliderControl(c, p, key+"-slider-ctrl", runtimeID, "", eff, false, true, onChange)
-		})
-	})
-}
-
-// composerEffortPill renders the Thinking Effort pill inside an existing session composer.
-func (s *desktop) composerEffortPill(c *ui.Context, p palette, t domain.Thread, disabled bool) {
-	eff := s.effectiveThreadEffort(t)
-	s.effortPopoverPill(c, p, "composer-effort-"+t.ID, t.Runtime, eff, &s.effortPopOpen, disabled, 24, func(next domain.EffortLevel) {
-		lvl := next
-		s.updateThreadConfig(t.ID, nil, nil, &lvl, nil, nil)
 	})
 }
 
@@ -2059,7 +1433,7 @@ func (s *desktop) speedTierLabel(tier domain.ServiceTier) string {
 	}
 }
 
-func speedTierColors(p palette, tier domain.ServiceTier) (bg, border, fg ui.Color, icon *ui.SVG) {
+func speedTierColors(p palette, tier domain.ServiceTier) (bg, border, fg style.Color, icon *ui.SVG) {
 	switch domain.EffectiveServiceTier(tier, domain.TierStandard) {
 	case domain.TierFast:
 		return p.AccentSurface, p.Accent.Alpha(0.42), p.Accent, kubai.Zap()
@@ -2068,148 +1442,12 @@ func speedTierColors(p palette, tier domain.ServiceTier) (bg, border, fg ui.Colo
 			return p.AccentSurface, p.BorderStrong, p.Text, kubai.Rocket()
 		}
 		if p.Dark {
-			return ui.Hex("#8b5cf6").Alpha(0.11), ui.Hex("#a78bfa").Alpha(0.32), ui.Hex("#b5a7e8"), kubai.Rocket()
+			return style.Hex("#8b5cf6").Alpha(0.11), style.Hex("#a78bfa").Alpha(0.32), style.Hex("#b5a7e8"), kubai.Rocket()
 		}
-		return ui.Hex("#7c3aed").Alpha(0.11), ui.Hex("#7c3aed").Alpha(0.35), ui.Hex("#6d28d9"), kubai.Rocket()
+		return style.Hex("#7c3aed").Alpha(0.11), style.Hex("#7c3aed").Alpha(0.35), style.Hex("#6d28d9"), kubai.Rocket()
 	default:
 		return p.Surface, p.BorderSubtle, p.TextMuted, kubai.Gauge()
 	}
-}
-
-// speedTierBadge renders a compact, understated read-only tag for Fast / Ultrafast in timeline stats.
-func (s *desktop) speedTierBadge(c *ui.Context, p palette, tier domain.ServiceTier) {
-	eff := domain.EffectiveServiceTier(tier, domain.TierStandard)
-	if eff == domain.TierStandard {
-		return
-	}
-	bg, _, fg, ic := speedTierColors(p, eff)
-	wash := bg.Alpha(0.75)
-	if p.Dark {
-		wash = fg.Alpha(0.10)
-		fg = fg.Alpha(0.86)
-	}
-	ui.Row(c).Height(18).Padding(0, 6).Gap(3.5).Radius(5).AlignItems(ui.Center).Shrink(0).
-		Background(wash).Children(func() {
-		ui.Icon(c, ic).Size(10.5, 10.5).FontSize(10.5).TextColor(fg).Shrink(0)
-		ui.Text(c, s.speedTierLabel(eff)).FontSize(10.5).FontWeight(540).TextColor(fg).SingleLine()
-	})
-}
-
-// speedTierPill renders the interactive Codex speed tier switcher pill (Standard / Fast / Ultrafast).
-func (s *desktop) speedTierPill(
-	c *ui.Context,
-	p palette,
-	key string,
-	current domain.ServiceTier,
-	open *bool,
-	disabled bool,
-	height float32,
-	onChange func(domain.ServiceTier),
-) {
-	eff := domain.EffectiveServiceTier(current, domain.TierStandard)
-	label := s.speedTierLabel(eff)
-	bg, border, fg, ic := speedTierColors(p, eff)
-
-	btn := ui.ButtonBase(c.Key(key)).Label(s.tr("Speed tier")+" · "+label).
-		Height(height).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-		Disabled(disabled).Background(bg).Border(1, border).Transition(p.Transition)
-	if disabled {
-		btn.Opacity(0.55).Cursor(ui.CursorNotAllowed)
-	} else {
-		btn.Cursor(ui.CursorPointer)
-		if btn.Hovered() || *open {
-			btn.BorderColor(p.BorderStrong)
-		}
-	}
-	btn.Children(func() {
-		ui.Icon(c, ic).FontSize(12).TextColor(fg).Shrink(0)
-		ui.Text(c, label).FontSize(11.5).FontWeight(600).TextColor(fg).SingleLine()
-		ui.Icon(c, kubai.ChevronDown()).FontSize(11).TextColor(fg.Alpha(0.75)).Shrink(0)
-	})
-
-	if disabled {
-		*open = false
-		return
-	}
-
-	liquidPopover(c, key+"-pop", btn, open, overlay.Top, p, s.themeWave.active, func() {
-		rm := s.reduceMotion(c)
-		instant := s.themeWave.active || p.Transition.Duration < 0
-		ui.Column(c).Width(256).Gap(4).Children(func() {
-			ui.Text(c, s.tr("Codex speed tier")).FontSize(11.5).FontWeight(620).TextColor(p.TextMuted).Padding(2, 8, 4, 8)
-			specs := s.codexSpeedSpecs()
-			listCol := ui.Column(c.Key(key + "-speed-list")).FillWidth().Gap(4)
-			stagger := beginMenuStagger(c, listCol, key+"-speed-list", len(specs), rm, instant)
-			var hlItems []menuHighlightItem
-			var hlOwned bool
-			hoverKey := ""
-			listCol.Children(func() {
-				for i, spec := range specs {
-					opt := spec
-					selected := eff == opt.tier
-					optBg, _, optFg, optIcon := speedTierColors(p, opt.tier)
-					itemKey := key + "-opt-" + string(opt.tier)
-					row := ui.ButtonBase(c.Key(itemKey)).Label(opt.label).
-						FillWidth().Padding(8, 10).Gap(9).Radius(9).AlignItems(ui.Center).
-						Justify(ui.Start).Cursor(ui.CursorPointer)
-					hovered := row.Hovered()
-					if selected && opt.tier != domain.TierStandard {
-						_, optBd, _, _ := speedTierColors(p, opt.tier)
-						row.Background(optBg).Border(1, optBd).Transition(p.Transition)
-					} else if selected {
-						styleGlassOptionRow(row, p, true, false)
-					} else {
-						row.Border(1, ui.Transparent).Transition(p.Transition)
-						if hovered {
-							paintElasticPillFallback(row, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-								paintGlassHoverHighlight(pt, p, pr, 9, alpha)
-							})
-						}
-					}
-					stagger.Apply(row, i, 1)
-					hlItems = append(hlItems, menuHighlightItem{Key: itemKey, El: row})
-					if hovered && !selected {
-						hoverKey = itemKey
-					}
-					row.Children(func() {
-						icCol := optFg
-						if opt.tier == domain.TierStandard && selected {
-							icCol = p.Accent
-						}
-						ui.Icon(c, optIcon).FontSize(14).TextColor(icCol).Shrink(0)
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							txtCol := p.Text
-							if selected && opt.tier != domain.TierStandard {
-								txtCol = optFg
-							}
-							ui.Text(c, opt.label).FontSize(12.5).FontWeight(540).TextColor(txtCol).SingleLine()
-							ui.Text(c, opt.desc).FontSize(11).LineHeight(1.35).TextColor(p.TextMuted)
-						})
-						if selected {
-							chkCol := p.Accent
-							if opt.tier != domain.TierStandard {
-								chkCol = optFg
-							}
-							ui.Icon(c, kubai.Check()).FontSize(13).TextColor(chkCol).Shrink(0)
-						}
-					}).OnClick(func() {
-						*open = false
-						if onChange != nil {
-							onChange(opt.tier)
-						}
-					})
-				}
-			})
-			hlSnap := attachSlidingMenuHighlight(listCol, key+"-speed-hl", hoverKey, hlItems, menuHighlightOpts{
-				Radius:       9,
-				ReduceMotion: rm,
-				Instant:      instant,
-			}, func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
-				paintGlassHoverHighlight(pt, p, pr, 9, alpha)
-			})
-			hlOwned = hlSnap.Active
-		})
-	})
 }
 
 type composerPickerOpts struct {
@@ -2288,318 +1526,997 @@ func (s *desktop) permissionModeShortDesc(mode domain.PermissionMode) string {
 	}
 }
 
-// permissionModeList renders the shared permission mode option rows.
-func (s *desktop) permissionModeList(
-	c *ui.Context,
-	p palette,
-	key string,
-	effMode domain.PermissionMode,
-	onSelect func(domain.PermissionMode),
-) {
-	rm := s.reduceMotion(c)
-	instant := s.themeWave.active || p.Transition.Duration < 0
-	ui.Column(c).Width(262).Gap(1.5).Children(func() {
-		ui.Text(c, s.tr("Permissions")).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
-		modes := domain.SupportedPermissionModes()
-		listCol := ui.Column(c.Key(key + "-perm-list")).FillWidth().Gap(1.5)
-		stagger := beginMenuStagger(c, listCol, key+"-perm-list", len(modes), rm, instant)
-		var hlItems []menuHighlightItem
-		var hlOwned bool
-		hoverKey := ""
-		listCol.Children(func() {
-			for i, m := range modes {
-				opt := m
-				selected := effMode == opt
-				itemKey := key + "-opt-" + string(opt)
-				row := ui.ButtonBase(c.Key(itemKey)).Label(s.permissionModeFullLabel(opt)).
-					FillWidth().Padding(6, 9).Gap(8).Radius(9).AlignItems(ui.Start).
-					Justify(ui.Start).Cursor(ui.CursorPointer)
-				hovered := row.Hovered()
-				if selected {
-					styleGlassOptionRow(row, p, true, false)
-				} else {
-					row.Border(1, ui.Transparent).Transition(p.Transition)
-					if hovered {
-						paintElasticPillFallback(row, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-							paintGlassHoverHighlight(pt, p, pr, 9, alpha)
-						})
-					}
-				}
-				stagger.Apply(row, i, 1)
-				hlItems = append(hlItems, menuHighlightItem{Key: itemKey, El: row})
-				if hovered && !selected {
-					hoverKey = itemKey
-				}
-				row.Children(func() {
-					icCol := p.IconMuted
-					if selected {
-						icCol = p.Text
-					}
-					ui.Box(c).Padding(2, 0, 0, 0).Shrink(0).Children(func() {
-						ui.Icon(c, permissionModeIcon(opt)).FontSize(13).TextColor(icCol)
-					})
-					ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-						ui.Text(c, s.permissionModeFullLabel(opt)).FontSize(12).FontWeight(530).TextColor(p.Text).SingleLine()
-						ui.Text(c, s.permissionModeShortDesc(opt)).FontSize(11).LineHeight(1.32).TextColor(p.TextMuted)
-					})
-					if selected {
-						ui.Box(c).Padding(2, 0, 0, 0).Shrink(0).Children(func() {
-							ui.Icon(c, kubai.Check()).FontSize(13).TextColor(p.Accent)
-						})
-					}
-				}).OnClick(func() {
-					if onSelect != nil {
-						onSelect(opt)
-					}
-				})
-			}
-		})
-		hlSnap := attachSlidingMenuHighlight(listCol, key+"-perm-hl", hoverKey, hlItems, menuHighlightOpts{
-			Radius:       9,
-			ReduceMotion: rm,
-			Instant:      instant,
-		}, func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
-			paintGlassHoverHighlight(pt, p, pr, 9, alpha)
-		})
-		hlOwned = hlSnap.Active
+// bindPickerOpen bridges the composer fields to the signals used by MyGo overlays.
+func (s *desktop) bindPickerOpen(flag *bool) *ui.Signal[bool] {
+	if flag == nil {
+		return nil
+	}
+	rx := s.rxInit()
+	var open *ui.Signal[bool]
+	mirror := func(value bool) { *flag = value }
+	switch flag {
+	case &s.modelPopOpen:
+		open, mirror = rx.modelPopOpen, s.setModelPopOpen
+	case &s.newModelPopOpen:
+		open, mirror = rx.newModelPopOpen, s.setNewModelPopOpen
+	case &s.effortPopOpen:
+		open, mirror = rx.effortPopOpen, s.setEffortPopOpen
+	case &s.newEffortPopOpen:
+		open, mirror = rx.newEffortPopOpen, s.setNewEffortPopOpen
+	case &s.speedPopOpen:
+		open, mirror = rx.speedPopOpen, s.setSpeedPopOpen
+	case &s.newSpeedPopOpen:
+		open, mirror = rx.newSpeedPopOpen, s.setNewSpeedPopOpen
+	case &s.composerSpeedMenuOpen:
+		open, mirror = rx.composerSpeedMenu, s.setComposerSpeedMenuOpen
+	case &s.composerPermMenuOpen:
+		open, mirror = rx.composerPermMenuOpen, s.setComposerPermMenuOpen
+	case &s.newPermMenuOpen:
+		open, mirror = rx.newPermMenuOpen, s.setNewPermMenuOpen
+	case &s.settingsModelPopOpen:
+		open = rx.settingsModelPopOpen
+	case &s.settingsProjectModelPopOpen:
+		open = rx.settingsProjectModelPopOpen
+	case &s.settingsProjectEffortPopOpen:
+		open = rx.settingsProjectEffortPopOpen
+	case &s.settingsTitleModelPopOpen:
+		open = rx.settingsTitleModelPopOpen
+	default:
+		open = ui.NewSignal(*flag)
+	}
+	ui.Watch(open.Get, func(value, _ bool) {
+		if *flag != value {
+			mirror(value)
+			s.syncBrowserFastInput()
+		}
 	})
+	return open
 }
 
-// permissionModePopover renders a clean permission selector popover
-// with aligned mode icons, concise descriptions, and right-aligned selection checkmarks.
-func (s *desktop) permissionModePopover(
-	c *ui.Context,
-	p palette,
-	key string,
-	current domain.PermissionMode,
-	open *bool,
+func (s *desktop) setModelPickerSearch(value string) {
+	s.modelSearch = value
+	s.rxInit().modelSearch.Set(value)
+}
+
+func (s *desktop) setModelPickerIndex(index int) {
+	s.modelSelectedIdx = index
+	s.rxInit().modelSelectedIdx.Set(index)
+}
+
+func (s *desktop) modelSelectorPill(
+	key, runtimeID string,
+	current func() string,
+	fallback string,
+	open *ui.Signal[bool],
+	disabled, fullWidth bool,
 	placement overlay.Placement,
-	chevronUp bool,
-	onSelect func(domain.PermissionMode),
+	onSelect func(string),
 ) {
-	effMode := domain.NormalizePermissionMode(current)
-	btn := ui.ButtonBase(c.Key(key)).Label(s.permissionModeFullLabel(effMode)).
-		Height(26).Padding(0, 8).Gap(5).Radius(7).AlignItems(ui.Center).Shrink(0).
-		Cursor(ui.CursorPointer).Transition(p.Transition)
-	if btn.Hovered() || *open {
-		btn.Background(p.SurfaceHover)
-	}
-	fg := p.TextMuted
-	if *open || effMode != domain.DefaultPermissionMode {
-		fg = p.Text
-	}
-	btn.Children(func() {
-		ui.Icon(c, permissionModeIcon(effMode)).FontSize(13).TextColor(fg).Shrink(0)
-		ui.Text(c, s.permissionModeFullLabel(effMode)).FontSize(12).FontWeight(530).TextColor(fg).SingleLine()
-		chev := kubai.ChevronDown()
-		if chevronUp {
-			chev = kubai.ChevronUp()
+	rx := s.rxInit()
+	shown := func() string {
+		_ = rx.probesRev.Get()
+		_ = rx.language.Get()
+		if current() != "" || fallback != "" {
+			return displayModelName(s, runtimeID, current(), fallback)
 		}
-		ui.Icon(c, chev).FontSize(12).TextColor(p.IconMuted).Shrink(0)
-	})
-
-	liquidPopover(c, key+"-pop", btn, open, placement, p, s.themeWave.active, func() {
-		s.permissionModeList(c, p, key, effMode, func(opt domain.PermissionMode) {
-			*open = false
-			if onSelect != nil {
-				onSelect(opt)
+		label := s.tr("CLI default")
+		if def, ok := s.defaultModelFor(runtimeID); ok && def.Name != "" {
+			label += " (" + def.Name + ")"
+		}
+		return label
+	}
+	height := float32(24)
+	width := style.Attr{}
+	labelWidth := style.MaxWidth(164)
+	if fullWidth {
+		height, width, labelWidth = 34, style.Width(style.Fill), style.Grow(1)
+	}
+	expanded := func() bool { return open != nil && open.Get() && !disabled }
+	button := ui.ButtonBase().Key(key).Label(shown).Expanded(expanded).Disabled(disabled).Style(
+		width, style.Height(height), style.Padding(0, 9), style.Gap(6), style.Align(style.Center),
+		style.Cursor(style.CursorPointer), style.Disabled(style.Cursor(style.CursorNotAllowed), style.Opacity(0.55)),
+		glassFieldStyle(s.pal, nil),
+		s.palStyle(func(p palette) style.Attr {
+			if expanded() {
+				return style.Of(style.Background(settingsGlassControlBg(p, true)), style.BorderColor(p.Accent.Alpha(0.75)))
 			}
+			return style.Attr{}
+		}),
+	)
+	button.Children(func() {
+		ui.DynamicOn(func() string {
+			_ = rx.probesRev.Get()
+			return s.effectiveModelID(runtimeID, current(), fallback)
+		}, func(id string) {
+			modelLogo(runtimeID, id, 14)
 		})
-	})
-}
-
-// composerSpeedToolbarBtn renders the standalone composer toolbar Speed control (R-38).
-// Speed tiers are enabled for runtimes declaring Capabilities.SpeedTiers (Codex & Pi)
-// whenever the active model advertises fast/ultrafast tiers; other agents or non-tiered
-// models show the button disabled with a clear tooltip.
-func (s *desktop) composerSpeedToolbarBtn(
-	c *ui.Context,
-	p palette,
-	key, runtimeID, modelID string,
-	current domain.ServiceTier,
-	open *bool,
-	locked bool,
-	onChange func(domain.ServiceTier),
-) {
-	modelID = s.effectiveModelID(runtimeID, modelID, s.runtimeSettings.ConfigFor(runtimeID).Model)
-	supported := domain.RuntimeSupportsSpeed(runtimeID)
-	specs := s.serviceTiersForModel(runtimeID, modelID)
-	eff := domain.TierStandard
-	if supported && len(specs) > 0 {
-		eff = s.resolvedServiceTier(runtimeID, modelID, current)
-	}
-	label := s.speedTierLabel(eff)
-	disabled := locked || !supported || len(specs) <= 1
-
-	fg := p.TextSubtle
-	if !disabled {
-		if eff != domain.TierStandard {
-			_, _, fg, _ = speedTierColors(p, eff)
-		} else {
-			fg = p.TextMuted
-		}
-	}
-	ic := kubai.Zap()
-	if supported && eff == domain.TierUltrafast {
-		ic = kubai.Rocket()
-	}
-
-	btn := ui.ButtonBase(c.Key(key)).Label(s.tr("Speed tier")+" · "+label).
-		Height(26).Padding(0, 7).Gap(4.5).Radius(7).AlignItems(ui.Center).Shrink(0).
-		Disabled(disabled).Transition(p.Transition)
-	if disabled {
-		btn.Opacity(0.45).Cursor(ui.CursorNotAllowed)
-	} else {
-		btn.Cursor(ui.CursorPointer)
-		if *open || btn.Hovered() {
-			btn.Background(p.SurfaceHover)
-			if eff == domain.TierStandard {
-				fg = p.Text
-			}
-		}
-	}
-	btn.Children(func() {
-		ui.Icon(c, ic).FontSize(12).TextColor(fg).Shrink(0)
-		ui.Text(c, label).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
-		ui.Icon(c, kubai.ChevronDown()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
+		ui.Text(shown).Style(
+			labelWidth, style.FontSize(12), style.FontWeight(540), style.SingleLine(true), style.Ellipsis("…"),
+			style.MinWidth(0), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+		)
+		s.pickerChevron(expanded)
 	})
 
-	if !supported {
-		overlay.Tooltip(c, btn, s.tr("Current agent does not support speed tiers"), overlay.TooltipProps{})
-	} else if len(specs) <= 1 {
-		overlay.Tooltip(c, btn, s.tr("Current model does not support speed tiers"), overlay.TooltipProps{})
-	}
-	if disabled {
-		if open != nil {
-			*open = false
-		}
+	if open == nil {
 		return
 	}
+	ui.Watch(open.Get, func(next, _ bool) {
+		if !next {
+			return
+		}
+		if disabled {
+			open.Set(false)
+			return
+		}
+		s.setModelPickerSearch("")
+		s.setModelPickerIndex(-1)
+	})
+	if disabled {
+		return
+	}
+	liquidPopover(key+"-pop", button, open, placement, s.pal, s.stageAnimActive, func() {
+		choose := func(id string) {
+			open.Set(false)
+			if onSelect != nil {
+				onSelect(id)
+			}
+		}
+		models := ui.NewMemoFunc(func() []domain.ModelInfo {
+			_ = rx.probesRev.Get()
+			active := strings.TrimSpace(current())
+			text := strings.ToLower(strings.TrimSpace(rx.modelSearch.Get()))
+			var list []domain.ModelInfo
+			if active != "" && !s.hasLiveModel(runtimeID, active) && strings.Contains(strings.ToLower(active), text) {
+				list = append(list, domain.ModelInfo{ID: active, Name: active})
+			}
+			for _, model := range s.runtimeModels(runtimeID) {
+				if strings.Contains(strings.ToLower(model.Name), text) || strings.Contains(strings.ToLower(model.ID), text) {
+					list = append(list, model)
+				}
+			}
+			return list
+		}, func(before, after []domain.ModelInfo) bool {
+			return slices.EqualFunc(before, after, func(a, b domain.ModelInfo) bool {
+				return a.ID == b.ID && a.Name == b.Name && a.ResolvedID == b.ResolvedID && slices.Equal(a.Aliases, b.Aliases)
+			})
+		})
+		ui.Column().Style(style.Width(272), style.Gap(4)).Children(func() {
+			ui.Row().Style(style.Align(style.Center), style.Padding(2, 6, 4, 6)).Children(func() {
+				ui.Text(s.trSig("Select model")).Style(
+					style.FontSize(11.5), style.FontWeight(620), style.Grow(1),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+				)
+				ui.Show(func() bool { return current() != "" }, func() {
+					settingsGlassButton(s.pal, key+"-use-default", s.trSig("CLI default"), nil, false, false, false, func() { choose("") })
+				})
+			})
 
-	liquidPopover(c, key+"-pop", btn, open, overlay.Top, p, s.themeWave.active, func() {
-		rm := s.reduceMotion(c)
-		instant := s.themeWave.active || p.Transition.Duration < 0
-		ui.Column(c).Width(244).Gap(3).Children(func() {
-			ui.Text(c, s.tr("Speed tier")).FontSize(11).FontWeight(600).TextColor(p.TextSubtle).Padding(2, 8, 4, 8)
-			listCol := ui.Column(c.Key(key + "-tb-speed-list")).FillWidth().Gap(3)
-			stagger := beginMenuStagger(c, listCol, key+"-tb-speed-list", len(specs), rm, instant)
-			var hlItems []menuHighlightItem
-			var hlOwned bool
-			hoverKey := ""
-			listCol.Children(func() {
-				for i, spec := range specs {
-					opt := spec
-					selected := eff == opt.tier
-					optBg, _, optFg, optIcon := speedTierColors(p, opt.tier)
-					itemKey := key + "-opt-" + string(opt.tier)
-					row := ui.ButtonBase(c.Key(itemKey)).Label(opt.label).
-						FillWidth().Padding(6, 9).Gap(8).Radius(9).AlignItems(ui.Center).
-						Justify(ui.Start).Cursor(ui.CursorPointer)
-					hovered := row.Hovered()
-					if selected && opt.tier != domain.TierStandard {
-						_, optBd, _, _ := speedTierColors(p, opt.tier)
-						row.Background(optBg).Border(1, optBd).Transition(p.Transition)
-					} else if selected {
-						styleGlassOptionRow(row, p, true, false)
-					} else {
-						row.Border(1, ui.Transparent).Transition(p.Transition)
-						if hovered {
-							paintElasticPillFallback(row, &hlOwned, 0, func(pt *ui.Painter, pr ui.Rect, alpha float32) {
-								paintGlassHoverHighlight(pt, p, pr, 9, alpha)
-							})
-						}
+			rows := make(map[string]ui.Element)
+			search := s.glassSearchInput(key+"-search", rx.modelSearch, s.trSig("Search models…"), 30)
+			search.OnTextKey(func(ev ui.TextKey) bool {
+				if ev.Mods != 0 {
+					return false
+				}
+				items := models.Peek()
+				if len(items) == 0 {
+					return false
+				}
+				idx := rx.modelSelectedIdx.Peek()
+				switch ev.Key {
+				case ui.KeyDown:
+					idx = (idx + 1) % len(items)
+				case ui.KeyUp:
+					if idx <= 0 {
+						idx = len(items)
 					}
-					stagger.Apply(row, i, 1)
-					hlItems = append(hlItems, menuHighlightItem{Key: itemKey, El: row})
-					if hovered && !selected {
-						hoverKey = itemKey
+					idx--
+				case ui.KeyEnter:
+					if idx >= 0 && idx < len(items) {
+						choose(items[idx].ID)
+						return true
+					}
+					return false
+				default:
+					return false
+				}
+				s.setModelPickerIndex(idx)
+				if row, ok := rows[items[idx].ID]; ok {
+					row.ScrollIntoView(ui.ScrollIntoViewOptions{})
+				}
+				return true
+			})
+			ui.Watch(rx.modelSearch.Get, func(value, _ string) {
+				s.modelSearch = value
+				s.setModelPickerIndex(-1)
+			})
+			ui.Watch(func() int { return len(models.Get()) }, func(n, _ int) {
+				if rx.modelSelectedIdx.Peek() >= n {
+					s.setModelPickerIndex(-1)
+				}
+			})
+			scroll := ui.NewScrollState()
+			ui.ScrollView().Key(key+"-scroll").TrackScroll(scroll).Style(
+				style.MaxHeight(260), style.Width(style.Fill), style.Padding(0, scrollbarCompactGutter, 0, 0),
+			).ScrollbarInsets(style.Pad(2, 0, 2, 0)).Children(func() {
+				list := ui.Column().Key(key+"-list").Style(style.Width(style.Fill), style.Gap(2))
+				options := s.newPickerMenuHighlight(list, key+"-list-hl", 8, func() string {
+					items := models.Get()
+					if idx := rx.modelSelectedIdx.Get(); idx >= 0 && idx < len(items) {
+						return items[idx].ID
+					}
+					return ""
+				})
+				stagger := beginMenuStagger(list, key+"-list", len(models.Peek()), s.reduceMotionPeek(), s.themeWaveActivePeek())
+				list.Children(func() {
+					ui.For(models.Get, func(model domain.ModelInfo) string { return model.ID }, func(model domain.ModelInfo) {
+						selected := func() bool {
+							active := current()
+							if active == "" {
+								active = fallback
+							}
+							return model.MatchesID(active)
+						}
+						row := ui.ButtonBase().Key(key+"-opt-"+model.ID).Label(model.Name).AccessSelected(selected).
+							Style(
+								style.Width(style.Fill), style.Height(32), style.Padding(0, 8), style.Gap(8), style.Radius(8),
+								style.Justify(style.Start), style.Cursor(style.CursorPointer), style.BorderWidth(1),
+								s.palStyle(func(p palette) style.Attr {
+									return menuRowReflowTransition(p, s.reduceMotion(), s.themeWaveActive())
+								}),
+							)
+						options.bind(row, model.ID, selected)
+						rows[model.ID] = row
+						ui.OnCleanup(func() { delete(rows, model.ID) })
+						idx := slices.IndexFunc(models.Peek(), func(option domain.ModelInfo) bool { return option.ID == model.ID })
+						stagger.Apply(row, idx, 1)
+						row.Children(func() {
+							modelLogo(runtimeID, model.ID, 15)
+							ui.Text(model.Name).Style(
+								style.FontSize(12.5), style.FontWeight(500), style.SingleLine(true), style.Ellipsis("…"),
+								style.Grow(1), style.MinWidth(0), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+							)
+						}).OnClick(func() { choose(model.ID) })
+					})
+				})
+				ui.Show(func() bool { return len(models.Get()) == 0 }, func() {
+					s.modelPickerEmpty(key, runtimeID)
+				})
+			})
+			s.modelCustomInput(key, choose)
+		})
+	})
+}
+
+func (s *desktop) modelPickerEmpty(key, runtimeID string) {
+	rx := s.rxInit()
+	ui.Row().Style(style.Width(style.Fill), style.Padding(8), style.Gap(8), style.Align(style.Center)).Children(func() {
+		ui.Show(func() bool {
+			_ = rx.probesRev.Get()
+			return s.isProbingRuntime(runtimeID)
+		}, func() {
+			paintSpinningIcon("model-picker-spin-"+runtimeID, kubai.LoaderCircle(), 13, 13,
+				s.palColor(func(p palette) style.Color { return p.Accent }), time.Second, s.reduceMotion)
+			ui.Text(s.trSig("Loading models…")).Style(
+				style.FontSize(12), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+			)
+		}, func() {
+			ui.Text(func() string {
+				if strings.TrimSpace(rx.modelSearch.Get()) != "" {
+					return s.trSig("No matching models")()
+				}
+				return s.trSig("No models available")()
+			}).Style(
+				style.FontSize(12), style.Grow(1), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+			)
+			ui.Show(func() bool { return strings.TrimSpace(rx.modelSearch.Get()) == "" }, func() {
+				settingsGlassButton(s.pal, key+"-reprobe", s.trSig("Re-detect"), kubai.RefreshCw(), false, false, false, s.probeForce)
+			})
+		})
+	})
+}
+
+func (s *desktop) modelCustomInput(key string, choose func(string)) {
+	draft := s.rxInit().customModelDraft
+	apply := func() {
+		if value := strings.TrimSpace(draft.Peek()); value != "" {
+			s.customModelDraft = ""
+			draft.Set("")
+			choose(value)
+		}
+	}
+	ui.Box().Style(
+		style.Width(style.Fill), style.Height(1), style.Margin(4, 0),
+		style.Background(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+	)
+	ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+		ui.Column().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+			label := s.trSig("Custom model ID…")
+			glassFieldInput(s.pal, draft, field.InputProps{Variant: field.InputOutlined, Size: ltheme.Small}).
+				Placeholder(label).OnSubmit(apply).OnChange(func() { s.customModelDraft = draft.Peek() }).
+				Key(key+"-custom").Label(label).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontSize(11.5))
+		})
+		lobeBtn(s.pal, key+"-apply-custom", s.trSig("Apply"), btnOpts{
+			Variant: action.Primary, Size: ltheme.Small, DisabledFn: func() bool { return strings.TrimSpace(draft.Get()) == "" },
+		}).OnClick(apply)
+	})
+}
+
+func (s *desktop) pickerChevron(expanded func() bool) {
+	rotation := s.animateEffortValue(func() float32 { return 180 * boolToF32(expanded()) },
+		ui.Animation{Duration: 160 * time.Millisecond, Ease: ui.EaseOut})
+	ui.Icon(kubai.ChevronDown()).Style(
+		style.FontSize(11.5), style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+		ui.LivePose(func() style.Transform { return style.Transform{Rotate: rotation.Get()} }),
+	)
+}
+
+type pickerMenuHighlight struct {
+	pal    func() palette
+	hover  *ui.Signal[string]
+	glide  *ui.Signal[bool]
+	active func() string
+	items  map[string]menuHighlightItem
+	paint  func(*ui.Painter, ui.Rect, float32)
+}
+
+func (s *desktop) newPickerMenuHighlight(host ui.Element, key string, radius float32, keyboard func() string) *pickerMenuHighlight {
+	h := &pickerMenuHighlight{
+		pal: s.pal, hover: ui.NewSignal(""), glide: ui.NewSignal(false), items: make(map[string]menuHighlightItem),
+		paint: func(pt *ui.Painter, r ui.Rect, alpha float32) {
+			paintGlassHoverHighlight(pt, s.palPeek(), r, radius, alpha)
+		},
+	}
+	active := resolveMenuActiveHighlight(keyboard, h.hover.Get)
+	h.active = func() string { return active.Get().Key }
+	attachSlidingMenuHighlightReactive(host, key, h.active, func() []menuHighlightItem {
+		list := make([]menuHighlightItem, 0, len(h.items))
+		for _, item := range h.items {
+			list = append(list, item)
+		}
+		return list
+	}, func() menuHighlightOpts {
+		p := s.pal()
+		return menuHighlightOpts{
+			Radius: radius, ReduceMotion: s.reduceMotion(), Instant: p.InstantTransition || s.themeWaveActive(),
+			KeyboardTriggered: active.Get().FromKeyboard,
+		}
+	}, h.glide, func(pt *ui.Painter, r ui.Rect, _, _, alpha float32) { h.paint(pt, r, alpha) })
+	ui.Effect(func() { _ = s.pal(); host.Repaint() })
+	return h
+}
+
+func (h *pickerMenuHighlight) bind(row ui.Element, key string, selected func() bool) {
+	h.items[key] = menuHighlightItem{Key: key, El: row}
+	ui.OnCleanup(func() { delete(h.items, key) })
+	row.OnHover(func(over bool) {
+		if over && !ui.Untrack(selected) {
+			h.hover.Set(key)
+		} else if h.hover.Peek() == key {
+			h.hover.Set("")
+		}
+	})
+	row.Style(style.BorderWidth(1), style.Dynamic(func() style.Attr {
+		p := h.pal()
+		if selected() {
+			return style.Of(style.Background(settingsGlassActivePillBg(p)), style.BorderColor(p.Accent.Alpha(0.32)), p.TransitionAttr)
+		}
+		return style.Of(
+			style.Background(style.Transparent), style.BorderColor(style.Transparent),
+			style.FocusVisible(style.BorderColor(p.Accent.Alpha(0.50))), p.TransitionAttr,
+		)
+	}))
+	paintElasticPillFallbackReactive(row, func() bool { return h.active() == key && !selected() }, h.glide.Get, 0, h.paint)
+}
+
+func (s *desktop) prepareFullModelPicker(_ bool, _ string) {
+	rx := s.rxInit()
+	s.setModelPickerSearch("")
+	s.setModelPickerIndex(-1)
+	s.modelSearchFocus = true
+	s.clearModelPickerMenus()
+	s.modelProviderTab = ""
+	rx.modelProviderTab.Set("")
+	// Some installed CLIs report model metadata only after the account probe.
+	for _, desc := range domain.RegisteredRuntimes() {
+		rt := desc.ID
+		info := s.probes[rt]
+		if info.Available && len(info.Models) == 0 && info.Account == nil && !s.isProbingRuntime(rt) {
+			s.probe()
+			break
+		}
+	}
+}
+
+func (s *desktop) unifiedModelSelectorPill(
+	_ palette,
+	key, currentRT, currentModel string,
+	legacyOpen *bool,
+	disabled bool,
+	placement overlay.Placement,
+	onSelect func(rt, model string),
+) {
+	rx := s.rxInit()
+	open := s.bindPickerOpen(legacyOpen)
+	fallback := func() string { _ = rx.settingsRev.Get(); return s.runtimeSettings.ConfigFor(currentRT).Model }
+	label := func() string {
+		_ = rx.probesRev.Get()
+		_ = rx.language.Get()
+		return displayModelName(s, currentRT, currentModel, fallback())
+	}
+	expanded := func() bool { return open != nil && open.Get() && !disabled }
+	btn := ui.ButtonBase().Key(key).Label(label).Expanded(expanded).Disabled(disabled).Style(
+		style.Height(26), style.Padding(0, 9), style.Gap(6), style.Radius(7), style.Align(style.Center),
+		style.Shrink(1), style.MinWidth(0), glassFieldStyle(s.pal, nil),
+		style.Cursor(style.CursorPointer), style.Disabled(style.Cursor(style.CursorNotAllowed), style.Opacity(0.55)),
+	)
+	btn.Children(func() {
+		ui.DynamicOn(func() string {
+			_ = rx.probesRev.Get()
+			return s.effectiveModelID(currentRT, currentModel, fallback())
+		}, func(id string) {
+			modelLogo(currentRT, id, 14)
+		})
+		ui.Text(label).Style(
+			style.FontSize(12), style.FontWeight(550), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+		)
+		s.pickerChevron(expanded)
+	})
+	if open == nil || disabled {
+		return
+	}
+	liquidPopover(key+"-pop", btn, open, placement, s.pal, s.stageAnimActive, func() {
+		choose := func(rt, model string) {
+			open.Set(false)
+			if onSelect != nil {
+				onSelect(rt, model)
+			}
+		}
+		options := func() composerPickerOpts {
+			return composerPickerOpts{AllowSwitchRT: true, RuntimeID: currentRT, Model: currentModel, FallbackModel: fallback()}
+		}
+		catalog := func() []pickerProviderGroup {
+			_ = rx.probesRev.Get()
+			_ = rx.mpRev.Get()
+			_ = rx.language.Get()
+			return s.buildPickerCatalog(options())
+		}
+		ui.Column().Style(style.Width(272), style.Gap(4)).Children(func() {
+			ui.Row().Style(style.Align(style.Center), style.Padding(2, 6, 4, 6)).Children(func() {
+				ui.Text(s.trSig("Select model")).Style(
+					style.FontSize(11.5), style.FontWeight(620), style.Grow(1),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+				)
+				settingsGlassButton(s.pal, key+"-open-rt-settings", s.trSig("Settings"), kubai.Settings(), false, false, false, func() {
+					open.Set(false)
+					s.openSettings(1, currentRT)
+				})
+			})
+			ui.ScrollView().Key(key+"-scroll").Style(
+				style.MaxHeight(300), style.Width(style.Fill), style.Padding(0, scrollbarCompactGutter, 0, 0),
+			).ScrollbarInsets(style.Pad(2, 0, 2, 0)).Children(func() {
+				list := ui.Column().Key(key+"-list").Style(style.Width(style.Fill), style.Gap(2))
+				highlight := s.newPickerMenuHighlight(list, key+"-list-hl", 7, nil)
+				list.Children(func() {
+					ui.For(catalog, func(group pickerProviderGroup) string { return group.Key }, func(group pickerProviderGroup) {
+						ui.Column().Style(style.Width(style.Fill), style.Gap(2)).Children(func() {
+							ui.For(group.Models, func(model pickerCanonicalModel) string { return model.CanonicalKey }, func(model pickerCanonicalModel) {
+								selected := func() bool { return s.isCanonicalModelSelected(model, options()) }
+								row := ui.ButtonBase().Key(key+"-"+model.CanonicalKey).Label(model.DisplayName).AccessSelected(selected).Style(
+									style.Width(style.Fill), style.Height(32), style.Padding(0, 8), style.Gap(8), style.Radius(7),
+									style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer),
+								)
+								highlight.bind(row, model.CanonicalKey, selected)
+								row.Children(func() {
+									modelLogo(model.PrimaryRT, model.PrimaryModel.ID, 15)
+									ui.Text(model.DisplayName).Style(
+										style.FontSize(12.5), style.FontWeight(500), style.SingleLine(true), style.Ellipsis("…"),
+										style.Grow(1), style.MinWidth(0), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+									)
+								}).OnClick(func() {
+									rt, id := s.canonicalSelectTarget(model, currentRT)
+									choose(rt, id)
+								})
+							})
+						})
+					})
+				})
+			})
+			s.modelCustomInput(key, func(id string) { choose(currentRT, id) })
+		})
+	})
+}
+
+func (s *desktop) effortSliderControl(
+	key, runtimeID, modelID string,
+	current *ui.Signal[domain.EffortLevel],
+	disabled bool,
+	showDesc bool,
+	onChange func(domain.EffortLevel),
+) {
+	rx := s.rxInit()
+	levels := ui.NewMemoFunc(func() []domain.EffortLevel {
+		_ = rx.probesRev.Get()
+		return s.effortsForModel(runtimeID, modelID)
+	}, slices.Equal)
+	active := func() domain.EffortLevel {
+		items := levels.Get()
+		if len(items) == 0 {
+			return domain.EffortDefault
+		}
+		return items[effortIndex(items, current.Get())]
+	}
+	ink := s.palColor(func(p palette) style.Color {
+		switch active() {
+		case domain.EffortUltra:
+			return ultraAccentColor(p.Dark)
+		case domain.EffortDefault:
+			return p.TextMuted
+		default:
+			return p.Accent
+		}
+	})
+	label := func() string { _ = rx.language.Get(); return s.effortLabel(active()) }
+	ui.Column().Key(key).Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+			ui.Icon(kubai.Brain()).Style(style.FontSize(14), style.TextColor(ink), style.NoShrink(true))
+			ui.Text(s.trSig("Thinking level")).Style(
+				style.FontSize(12.5), style.FontWeight(600), style.Grow(1), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+			)
+			ui.Text(label).Style(
+				style.FontSize(11), style.FontWeight(620), style.TextColor(ink), style.Padding(2, 8),
+				style.Radius(999), style.BorderWidth(1), style.SingleLine(true),
+				style.Background(func() style.Color { return ink().Alpha(0.14) }),
+				style.BorderColor(func() style.Color { return ink().Alpha(0.35) }),
+			)
+		})
+
+		ui.Dynamic(func() {
+			items := levels.Get()
+			if len(items) <= 1 {
+				return
+			}
+			commit := func(level domain.EffortLevel) {
+				if level != current.Peek() {
+					current.Set(level)
+					if onChange != nil {
+						onChange(level)
+					}
+				}
+			}
+			s.tactileEffortSliderStyled(s.palPeek(), key+"-slider", runtimeID, items, active, domain.TierStandard,
+				style.Transparent, style.Transparent, false, disabled, commit)
+			ui.Row().Style(style.Width(style.Fill), style.Justify(style.SpaceBetween), style.Align(style.Center)).Children(func() {
+				for _, level := range items {
+					stepLabel := func() string { _ = rx.language.Get(); return s.effortLabel(level) }
+					ui.ButtonBase().Key(key+"-tick-"+string(level)).Label(stepLabel).Disabled(disabled).Style(
+						style.Padding(2, 4), style.Radius(5), style.Cursor(style.CursorPointer),
+						s.palStyle(func(p palette) style.Attr {
+							if active() == level {
+								return style.Of(style.TextColor(ink()), p.TransitionAttr)
+							}
+							return style.Of(style.TextColor(p.TextSubtle), style.Hover(style.Background(p.SurfaceHover)), p.TransitionAttr)
+						}),
+					).Children(func() {
+						ui.Text(stepLabel).Style(style.FontSize(11), style.FontWeight(480), style.SingleLine(true))
+					}).OnClick(func() { commit(level) })
+				}
+			})
+		})
+
+		if showDesc {
+			ui.Text(func() string {
+				_ = rx.language.Get()
+				level := active()
+				desc := s.effortDescription(level)
+				if level == domain.EffortDefault {
+					if def := s.defaultEffortForModel(runtimeID, modelID); def != domain.EffortDefault {
+						desc += " (" + s.effortLabel(def) + ")"
+					}
+				}
+				return desc
+			}).Style(style.FontSize(11), style.LineHeight(1.4), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+		}
+	})
+}
+
+func (s *desktop) effortPopoverPill(
+	_ palette,
+	key, runtimeID string,
+	eff domain.EffortLevel,
+	legacyOpen *bool,
+	disabled bool,
+	height float32,
+	onChange func(domain.EffortLevel),
+) {
+	open := s.bindPickerOpen(legacyOpen)
+	selected := ui.NewSignal(eff)
+	expanded := func() bool { return open != nil && open.Get() && !disabled }
+	label := func() string { _ = s.rxInit().language.Get(); return s.effortLabel(selected.Get()) }
+	btn := ui.ButtonBase().Key(key).Label(func() string { return s.trSig("Thinking level")() + " · " + label() }).
+		Expanded(expanded).Disabled(disabled).Style(
+		style.Height(height), style.Padding(0, 8), style.Gap(5), style.Radius(7), style.Align(style.Center),
+		style.NoShrink(true), style.Cursor(style.CursorPointer), style.BorderWidth(1),
+		style.Disabled(style.Opacity(0.55), style.Cursor(style.CursorNotAllowed)),
+		s.palStyle(func(p palette) style.Attr {
+			bg, bd, ink := p.Surface, p.BorderSubtle, p.TextMuted
+			if selected.Get() != domain.EffortDefault {
+				bg, bd, ink = p.AccentSurface, p.Accent.Alpha(0.35), p.Accent
+			}
+			if expanded() {
+				bd = p.BorderStrong
+			}
+			return style.Of(
+				style.Background(bg), style.BorderColor(bd), style.TextColor(ink),
+				style.Hover(style.BorderColor(p.BorderStrong)), p.TransitionAttr,
+			)
+		}),
+	)
+	btn.Children(func() {
+		ui.Icon(kubai.Brain()).Style(style.FontSize(12.5), style.NoShrink(true))
+		ui.Text(label).Style(style.FontSize(11.5), style.FontWeight(580), style.SingleLine(true))
+		s.pickerChevron(expanded)
+	})
+	if open == nil || disabled {
+		return
+	}
+	liquidPopover(key+"-pop", btn, open, overlay.Top, s.pal, s.stageAnimActive, func() {
+		ui.Column().Style(style.Width(288), style.Padding(2, 4)).Children(func() {
+			s.effortSliderControl(key+"-slider-ctrl", runtimeID, "", selected, false, true, onChange)
+		})
+	})
+}
+
+func (s *desktop) composerEffortPill(p palette, t domain.Thread, disabled bool) {
+	eff := s.effectiveThreadEffort(t)
+	s.effortPopoverPill(p, "composer-effort-"+t.ID, t.Runtime, eff, &s.effortPopOpen, disabled, 24, func(next domain.EffortLevel) {
+		s.updateThreadConfig(t.ID, nil, nil, &next, nil, nil)
+	})
+}
+
+func (s *desktop) speedTierBadge(_ palette, tier domain.ServiceTier) {
+	tier = domain.EffectiveServiceTier(tier, domain.TierStandard)
+	if tier == domain.TierStandard {
+		return
+	}
+	_, _, _, icon := speedTierColors(s.palPeek(), tier)
+	ui.Row().Style(
+		style.Height(18), style.Padding(0, 6), style.Gap(3.5), style.Radius(5), style.Align(style.Center), style.NoShrink(true),
+		s.palStyle(func(p palette) style.Attr {
+			bg, _, ink, _ := speedTierColors(p, tier)
+			wash := bg.Alpha(0.75)
+			if p.Dark {
+				wash, ink = ink.Alpha(0.10), ink.Alpha(0.86)
+			}
+			return style.Of(style.Background(wash), style.TextColor(ink))
+		}),
+	).Children(func() {
+		ui.Icon(icon).Style(style.Width(10.5), style.Height(10.5), style.FontSize(10.5), style.NoShrink(true))
+		ui.Text(func() string {
+			_ = s.rxInit().language.Get()
+			return s.speedTierLabel(tier)
+		}).Style(style.FontSize(10.5), style.FontWeight(540), style.SingleLine(true))
+	})
+}
+
+func (s *desktop) speedTierPill(_ palette, key string, current domain.ServiceTier, legacyOpen *bool, disabled bool, height float32, onChange func(domain.ServiceTier)) {
+	selected := ui.NewSignal(domain.EffectiveServiceTier(current, domain.TierStandard))
+	s.speedPickerPill(key, height, s.bindPickerOpen(legacyOpen), selected, func() []speedTierSpec {
+		_ = s.rxInit().language.Get()
+		return s.codexSpeedSpecs()
+	}, func() bool { return disabled }, false, onChange)
+}
+
+func (s *desktop) composerSpeedToolbarBtn(_ palette, key, runtimeID, modelID string, current domain.ServiceTier, legacyOpen *bool, locked bool, onChange func(domain.ServiceTier)) {
+	rx := s.rxInit()
+	open := s.bindPickerOpen(legacyOpen)
+	supported := domain.RuntimeSupportsSpeed(runtimeID)
+	model := ui.NewMemo(func() string {
+		_ = rx.probesRev.Get()
+		_ = rx.settingsRev.Get()
+		return s.effectiveModelID(runtimeID, modelID, s.runtimeSettings.ConfigFor(runtimeID).Model)
+	})
+	specs := ui.NewMemoFunc(func() []speedTierSpec {
+		_ = rx.probesRev.Get()
+		_ = rx.language.Get()
+		return s.serviceTiersForModel(runtimeID, model.Get())
+	}, slices.Equal)
+	committed := func() domain.ServiceTier {
+		// Keep the configured tier when the runtime can still resolve it.
+		_ = rx.probesRev.Get()
+		if supported && len(specs.Get()) > 0 {
+			return s.resolvedServiceTier(runtimeID, model.Get(), current)
+		}
+		return domain.TierStandard
+	}
+	selected := ui.NewSignal(ui.Untrack(committed))
+	ui.Watch(committed, func(next, _ domain.ServiceTier) { selected.Set(next) })
+	disabled := func() bool { return locked || !supported || len(specs.Get()) <= 1 }
+	btn := s.speedPickerPill(key, 26, open, selected, specs.Get, disabled, true, onChange)
+	if !supported {
+		overlay.Tooltip(btn, s.trSig("Current agent does not support speed tiers"), overlay.TooltipProps{})
+	} else {
+		ui.Show(func() bool { return len(specs.Get()) <= 1 }, func() {
+			overlay.Tooltip(btn, s.trSig("Current model does not support speed tiers"), overlay.TooltipProps{})
+		})
+	}
+}
+
+func (s *desktop) speedPickerPill(
+	key string,
+	height float32,
+	open *ui.Signal[bool],
+	selected *ui.Signal[domain.ServiceTier],
+	specs func() []speedTierSpec,
+	disabled func() bool,
+	toolbar bool,
+	onChange func(domain.ServiceTier),
+) ui.Element {
+	label := func() string {
+		_ = s.rxInit().language.Get()
+		return s.speedTierLabel(selected.Get())
+	}
+	expanded := func() bool { return open != nil && open.Get() && !disabled() }
+	borderWidth := float32(1)
+	if toolbar {
+		borderWidth = 0
+	}
+	btn := ui.ButtonBase().Key(key).
+		Label(func() string { return s.trSig("Speed tier")() + " · " + label() }).
+		Expanded(expanded).Disabled(disabled).Style(
+		style.Height(height), style.Padding(0, 8), style.Gap(5), style.Radius(7),
+		style.Align(style.Center), style.NoShrink(true), style.BorderWidth(borderWidth), style.Cursor(style.CursorPointer),
+		style.Disabled(style.Cursor(style.CursorNotAllowed), style.Opacity(0.55)),
+		s.palStyle(func(p palette) style.Attr {
+			tier := selected.Get()
+			bg, border, ink, _ := speedTierColors(p, tier)
+			if toolbar {
+				bg = style.Transparent
+				if expanded() {
+					bg = p.SurfaceHover
+					if tier == domain.TierStandard {
+						ink = p.Text
+					}
+				}
+				return style.Of(
+					style.Background(bg), style.TextColor(ink), style.Hover(style.Background(p.SurfaceHover)), p.TransitionAttr,
+					style.Disabled(style.TextColor(p.TextSubtle)),
+				)
+			}
+			if expanded() {
+				border = p.BorderStrong
+			}
+			return style.Of(style.Background(bg), style.BorderColor(border), style.TextColor(ink),
+				style.Hover(style.BorderColor(p.BorderStrong)), p.TransitionAttr)
+		}),
+	)
+	btn.Children(func() {
+		ui.Icon(func() *ui.SVG {
+			tier := selected.Get()
+			if toolbar && tier != domain.TierUltrafast {
+				return kubai.Zap()
+			}
+			_, _, _, icon := speedTierColors(s.pal(), tier)
+			return icon
+		}).Style(style.FontSize(12), style.NoShrink(true))
+		ui.Text(label).Style(style.FontSize(11.5), style.FontWeight(540), style.SingleLine(true))
+		s.pickerChevron(expanded)
+	})
+	if open == nil {
+		return btn
+	}
+	ui.Watch(func() bool { return open.Get() && disabled() }, func(closePicker, _ bool) {
+		if closePicker {
+			open.Set(false)
+		}
+	})
+	liquidPopover(key+"-pop", btn, open, overlay.Top, s.pal, s.stageAnimActive, func() {
+		ui.Column().Style(style.Width(252), style.Gap(4)).Children(func() {
+			ui.Text(s.trSig("Speed tier")).Style(
+				style.FontSize(11), style.FontWeight(600), style.Padding(2, 8, 4, 8),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+			)
+			listKey := key + "-speed-list"
+			if toolbar {
+				listKey = key + "-tb-speed-list"
+			}
+			list := ui.Column().Key(listKey).Style(style.Width(style.Fill), style.Gap(3))
+			hlKey := strings.TrimSuffix(listKey, "-list") + "-hl"
+			highlight := s.newPickerMenuHighlight(list, hlKey, 9, nil)
+			stagger := beginMenuStagger(list, listKey, len(ui.Untrack(specs)), s.reduceMotionPeek(), s.themeWaveActivePeek())
+			list.Children(func() {
+				ui.For(specs, func(opt speedTierSpec) domain.ServiceTier { return opt.tier }, func(opt speedTierSpec) {
+					active := func() bool { return selected.Get() == opt.tier }
+					id := key + "-opt-" + string(opt.tier)
+					row := ui.ButtonBase().Key(id).Label(opt.label).AccessSelected(active).Style(
+						style.Width(style.Fill), style.Padding(6, 9), style.Gap(8), style.Radius(9),
+						style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer),
+					)
+					highlight.bind(row, id, active)
+					if opt.tier != domain.TierStandard {
+						row.Style(s.palStyle(func(p palette) style.Attr {
+							if active() {
+								bg, bd, ink, _ := speedTierColors(p, opt.tier)
+								return style.Of(style.Background(bg), style.BorderColor(bd), style.TextColor(ink))
+							}
+							return style.Of(style.TextColor(p.Text))
+						}))
+					}
+					items := ui.Untrack(specs)
+					stagger.Apply(row, slices.IndexFunc(items, func(item speedTierSpec) bool { return item.tier == opt.tier }), 1)
+					ink := s.palColor(func(p palette) style.Color {
+						if opt.tier == domain.TierStandard && active() {
+							return p.Accent
+						}
+						_, _, color, _ := speedTierColors(p, opt.tier)
+						return color
+					})
+					ic := opt.icon
+					if ic == nil {
+						_, _, _, ic = speedTierColors(s.palPeek(), opt.tier)
 					}
 					row.Children(func() {
-						icCol := optFg
-						if opt.tier == domain.TierStandard && selected {
-							icCol = p.Accent
-						}
-						ui.Icon(c, optIcon).FontSize(13).TextColor(icCol).Shrink(0)
-						ui.Column(c).Grow(1).MinWidth(0).Gap(1.5).Children(func() {
-							txtCol := p.Text
-							if selected && opt.tier != domain.TierStandard {
-								txtCol = optFg
+						ui.Icon(ic).Style(style.FontSize(13), style.TextColor(ink), style.NoShrink(true))
+						ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1.5)).Children(func() {
+							ui.Text(opt.label).Style(style.FontSize(12), style.FontWeight(520), style.SingleLine(true))
+							description := opt.desc
+							if toolbar {
+								description = s.speedMenuSubtitle(opt)
 							}
-							ui.Text(c, opt.label).FontSize(12).FontWeight(520).TextColor(txtCol).SingleLine()
-							if sub := s.speedMenuSubtitle(opt); sub != "" {
-								ui.Text(c, sub).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+							if description != "" {
+								ui.Text(description).Style(
+									style.FontSize(10.5), style.SingleLine(true), style.Ellipsis("…"),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+								)
 							}
 						})
-						if selected {
-							ui.Icon(c, kubai.Check()).FontSize(12.5).TextColor(icCol).Shrink(0)
-						}
+						ui.Show(active, func() {
+							ui.Icon(kubai.Check()).Style(style.FontSize(12.5), style.TextColor(ink), style.NoShrink(true))
+						})
 					}).OnClick(func() {
-						*open = false
+						selected.Set(opt.tier)
+						open.Set(false)
 						if onChange != nil {
 							onChange(opt.tier)
 						}
 					})
-				}
+				})
 			})
-			hlSnap := attachSlidingMenuHighlight(listCol, key+"-tb-speed-hl", hoverKey, hlItems, menuHighlightOpts{
-				Radius:       9,
-				ReduceMotion: rm,
-				Instant:      instant,
-			}, func(pt *ui.Painter, pr ui.Rect, _, _, alpha float32) {
-				paintGlassHoverHighlight(pt, p, pr, 9, alpha)
-			})
-			hlOwned = hlSnap.Active
+		})
+	})
+	return btn
+}
+
+func (s *desktop) permissionModeList(_ palette, key string, mode domain.PermissionMode, onSelect func(domain.PermissionMode)) {
+	s.permissionPickerRows(key, func() domain.PermissionMode { return mode }, onSelect)
+}
+
+func (s *desktop) permissionPickerRows(key string, mode func() domain.PermissionMode, onSelect func(domain.PermissionMode)) {
+	rx := s.rxInit()
+	ui.Column().Style(style.Width(262), style.Gap(1.5)).Children(func() {
+		ui.Text(s.trSig("Permissions")).Style(
+			style.FontSize(11), style.FontWeight(600), style.Padding(2, 8, 4, 8),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+		)
+		modes := domain.SupportedPermissionModes()
+		listKey := key + "-perm-list"
+		list := ui.Column().Key(listKey).Style(style.Width(style.Fill), style.Gap(1.5))
+		stagger := beginMenuStagger(list, listKey, len(modes), s.reduceMotionPeek(), s.themeWaveActivePeek())
+		highlight := s.newPickerMenuHighlight(list, key+"-perm-hl", 9, nil)
+		list.Children(func() {
+			for i, option := range modes {
+				active := func() bool { return mode() == option }
+				label := func() string { _ = rx.language.Get(); return s.permissionModeFullLabel(option) }
+				subtitle := func() string { _ = rx.language.Get(); return s.permissionModeShortDesc(option) }
+				rowKey := key + "-opt-" + string(option)
+				row := ui.ButtonBase().Key(rowKey).Label(label).AccessSelected(active).Style(
+					style.Width(style.Fill), style.Padding(6, 9), style.Gap(8), style.Radius(9),
+					style.Align(style.Start), style.Justify(style.Start), style.Cursor(style.CursorPointer),
+				)
+				highlight.bind(row, rowKey, active)
+				stagger.Apply(row, i, 1)
+				row.Children(func() {
+					ui.Icon(permissionModeIcon(option)).Style(
+						style.Margin(2, 0, 0, 0), style.NoShrink(true), style.FontSize(13),
+						style.TextColor(s.palColor(func(p palette) style.Color {
+							if active() {
+								return p.Text
+							}
+							return p.IconMuted
+						})),
+					)
+					ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1.5)).Children(func() {
+						ui.Text(label).Style(
+							style.FontSize(12), style.FontWeight(530), style.SingleLine(true),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+						)
+						ui.Text(subtitle).Style(
+							style.FontSize(11), style.LineHeight(1.32),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+						)
+					})
+					ui.Show(active, func() {
+						ui.Icon(kubai.Check()).Style(
+							style.Margin(2, 0, 0, 0), style.NoShrink(true), style.FontSize(13),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+						)
+					})
+				}).OnClick(func() {
+					if onSelect != nil {
+						onSelect(option)
+					}
+				})
+			}
 		})
 	})
 }
 
-// composerPermToolbarBtn renders the standalone composer toolbar Permission control (R-38).
-func (s *desktop) composerPermToolbarBtn(
-	c *ui.Context,
-	p palette,
-	key string,
-	current domain.PermissionMode,
-	open *bool,
-	disabled bool,
-	onSelect func(domain.PermissionMode),
+func (s *desktop) permissionModePopover(_ palette, key string, current domain.PermissionMode, open *bool,
+	placement overlay.Placement, chevronUp bool, onSelect func(domain.PermissionMode),
 ) {
-	effMode := domain.NormalizePermissionMode(current)
-	fg := p.TextMuted
-	if effMode != domain.DefaultPermissionMode {
-		fg = p.Accent
-	}
-	btn := ui.ButtonBase(c.Key(key)).Label(s.permissionModeFullLabel(effMode)).
-		Height(26).Padding(0, 7).Gap(4.5).Radius(7).AlignItems(ui.Center).Shrink(0).
-		Disabled(disabled).Transition(p.Transition)
-	if disabled {
-		btn.Opacity(0.45).Cursor(ui.CursorNotAllowed)
-	} else {
-		btn.Cursor(ui.CursorPointer)
-		if *open || btn.Hovered() {
-			btn.Background(p.SurfaceHover)
-			if effMode == domain.DefaultPermissionMode {
-				fg = p.Text
-			}
-		}
-	}
-	btn.Children(func() {
-		ui.Icon(c, permissionModeIcon(effMode)).FontSize(12).TextColor(fg).Shrink(0)
-		ui.Text(c, s.permissionModeFullLabel(effMode)).FontSize(11.5).FontWeight(520).TextColor(fg).SingleLine()
-		ui.Icon(c, kubai.ChevronDown()).FontSize(10).TextColor(p.TextSubtle).Shrink(0)
-	})
+	s.permissionPickerPill(key, current, open, placement, chevronUp, false, false, onSelect)
+}
 
-	if disabled {
-		if open != nil {
-			*open = false
+func (s *desktop) composerPermToolbarBtn(_ palette, key string, current domain.PermissionMode, open *bool, disabled bool, onSelect func(domain.PermissionMode)) {
+	s.permissionPickerPill(key, current, open, overlay.Top, false, disabled, true, onSelect)
+}
+
+func (s *desktop) permissionPickerPill(key string, current domain.PermissionMode, legacyOpen *bool, placement overlay.Placement,
+	chevronUp, disabled, toolbar bool, onSelect func(domain.PermissionMode),
+) {
+	open := s.bindPickerOpen(legacyOpen)
+	mode := ui.NewSignal(domain.NormalizePermissionMode(current))
+	expanded := func() bool { return open != nil && open.Get() && !disabled }
+	label := func() string {
+		_ = s.rxInit().language.Get()
+		return s.permissionModeFullLabel(mode.Get())
+	}
+	btn := ui.ButtonBase().Key(key).Label(label).Expanded(expanded).Disabled(disabled).Style(
+		style.Height(26), style.Padding(0, 8), style.Gap(5), style.Radius(7),
+		style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+		style.Disabled(style.Opacity(0.45), style.Cursor(style.CursorNotAllowed)),
+		s.palStyle(func(p palette) style.Attr {
+			ink, bg := p.TextMuted, style.Transparent
+			if expanded() {
+				ink, bg = p.Text, p.SurfaceHover
+			}
+			if mode.Get() != domain.DefaultPermissionMode {
+				ink = p.Text
+				if toolbar {
+					ink = p.Accent
+				}
+			}
+			return style.Of(style.TextColor(ink), style.Background(bg), style.Hover(style.Background(p.SurfaceHover)), p.TransitionAttr)
+		}),
+	)
+	btn.Children(func() {
+		ui.Icon(func() *ui.SVG { return permissionModeIcon(mode.Get()) }).Style(style.FontSize(12), style.NoShrink(true))
+		ui.Text(label).Style(style.FontSize(11.5), style.FontWeight(520), style.SingleLine(true))
+		if chevronUp {
+			ui.Icon(kubai.ChevronUp()).Style(
+				style.FontSize(11), style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+			)
+		} else {
+			s.pickerChevron(expanded)
 		}
+	})
+	if open == nil {
 		return
 	}
-
-	liquidPopover(c, key+"-pop", btn, open, overlay.Top, p, s.themeWave.active, func() {
-		s.permissionModeList(c, p, key, effMode, func(opt domain.PermissionMode) {
-			*open = false
+	if disabled {
+		ui.Watch(open.Get, func(value, _ bool) {
+			if value {
+				open.Set(false)
+			}
+		})
+		return
+	}
+	liquidPopover(key+"-pop", btn, open, placement, s.pal, s.stageAnimActive, func() {
+		s.permissionPickerRows(key, mode.Get, func(next domain.PermissionMode) {
+			mode.Set(next)
+			open.Set(false)
 			if onSelect != nil {
-				onSelect(opt)
+				onSelect(next)
 			}
 		})
 	})

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"kephal/internal/app"
@@ -181,6 +182,48 @@ type nativeTerminalView struct {
 	style       terminalStyle
 	sentColors  terminal.DefaultColors
 	codexCLI    bool
+
+	rev      *ui.Signal[uint64]
+	zoomSig  *ui.Signal[int]
+	ratioRev *ui.Signal[uint64]
+}
+
+func (v *nativeTerminalView) rxInit() (*ui.Signal[uint64], *ui.Signal[int], *ui.Signal[uint64]) {
+	if v.rev == nil {
+		v.rev = ui.NewSignal[uint64](0)
+	}
+	if v.zoomSig == nil {
+		v.zoomSig = ui.NewSignal(v.zoom)
+	}
+	if v.ratioRev == nil {
+		v.ratioRev = ui.NewSignal[uint64](0)
+	}
+	return v.rev, v.zoomSig, v.ratioRev
+}
+
+func (v *nativeTerminalView) bumpRev() {
+	if v == nil {
+		return
+	}
+	rev, zoomSig, _ := v.rxInit()
+	if v.zoom != 0 {
+		d := v.display.Load()
+		if d == nil || len(d.panes) <= 1 || d.panes[v.zoom] == nil {
+			v.zoom = 0
+			zoomSig.Set(0)
+		}
+	}
+	bumpU64(rev)
+}
+
+func (v *nativeTerminalView) setZoom(z int) {
+	if v == nil {
+		return
+	}
+	v.zoom = z
+	rev, zoomSig, _ := v.rxInit()
+	zoomSig.Set(z)
+	bumpU64(rev)
 }
 
 type terminalSurface int
@@ -235,11 +278,13 @@ func (v *nativeTerminalView) paneCount() int {
 }
 
 func (v *nativeTerminalView) isZoomed() bool {
-	if v == nil || v.zoom == 0 {
+	if v == nil {
 		return false
 	}
+	_, zoomSig, _ := v.rxInit()
+	zoom := zoomSig.Get()
 	d := v.display.Load()
-	return d != nil && len(d.panes) > 1 && d.panes[v.zoom] != nil
+	return zoom != 0 && d != nil && len(d.panes) > 1 && d.panes[zoom] != nil
 }
 
 func (v *nativeTerminalView) splitActive(vertical bool) bool {
@@ -250,7 +295,7 @@ func (v *nativeTerminalView) splitActive(vertical bool) bool {
 	if d == nil || d.active == 0 {
 		return false
 	}
-	v.zoom = 0
+	v.setZoom(0)
 	return v.send("split", app.TerminalControl{Pane: d.active, Vertical: vertical})
 }
 
@@ -263,11 +308,12 @@ func (v *nativeTerminalView) toggleZoomActive() bool {
 		return false
 	}
 	if v.zoom == d.active {
-		v.zoom = 0
+		v.setZoom(0)
 	} else {
-		v.zoom = d.active
+		v.setZoom(d.active)
 	}
 	v.focus = d.active
+	v.bumpRev()
 	return true
 }
 
@@ -292,7 +338,10 @@ func (s *desktop) attachNativeTerminal(ctx context.Context, prefix string, color
 	}
 	v.notify = func() {
 		if v.pending.CompareAndSwap(false, true) {
-			if !s.post(func() { v.pending.Store(false) }) {
+			if !s.post(func() {
+				v.pending.Store(false)
+				v.bumpRev()
+			}) {
 				v.pending.Store(false)
 			}
 		}
@@ -576,6 +625,13 @@ type terminalGlyph struct {
 	attrs terminal.Attr
 }
 
+type terminalShapedGlyph struct {
+	glyphs   []ui.Glyph
+	width    float32
+	height   float32
+	baseline float32
+}
+
 type terminalViewport struct {
 	data         *terminalDisplayPane
 	offset       int
@@ -590,116 +646,383 @@ type terminalViewport struct {
 	cellW, cellH float32
 	sentSize     terminal.Size
 	font         ui.Font
-	asciiGlyphs  [4][95]*ui.TextLayout
-	glyphs       map[terminalGlyph]*ui.TextLayout
-	coldGlyphs   map[terminalGlyph]*ui.TextLayout
+	asciiGlyphs  [4][95]*terminalShapedGlyph
+	glyphs       map[terminalGlyph]*terminalShapedGlyph
+	coldGlyphs   map[terminalGlyph]*terminalShapedGlyph
 }
 
-func (s *desktop) nativeTerminal(c *ui.Context, p palette, v *nativeTerminalView, surface terminalSurface) ui.Element {
-	v.style = s.prefs.TerminalAppearance.resolve(p)
-	root := ui.Column(c).Fill().MinWidth(0).MinHeight(0).Background(v.style.backdrop)
-	data := v.display.Load()
-	if data == nil || data.layout == nil {
-		root.Children(func() {
-			ui.Text(c, s.tr("Connecting terminal…")).FontSize(12).TextColor(p.TextMuted).Padding(12)
-		})
-		return root
+func terminalLayoutKey(n *terminal.Layout) string {
+	if n == nil {
+		return ""
 	}
-	if colors := v.style.defaultColors(); colors != v.sentColors && v.send("colors", app.TerminalControl{Colors: colors}) {
-		v.sentColors = colors
+	if n.Pane != 0 {
+		return fmt.Sprintf("p%d", n.Pane)
 	}
-	for id := range v.panes {
-		if data.panes[id] == nil {
-			delete(v.panes, id)
+	dir := "h"
+	if n.Vertical {
+		dir = "v"
+	}
+	return fmt.Sprintf("s%d%s(%s,%s)", n.Split, dir, terminalLayoutKey(n.A), terminalLayoutKey(n.B))
+}
+
+func findTerminalSplitNode(n *terminal.Layout, split int) *terminal.Layout {
+	if n == nil || n.Pane != 0 {
+		return nil
+	}
+	if n.Split == split {
+		return n
+	}
+	if found := findTerminalSplitNode(n.A, split); found != nil {
+		return found
+	}
+	return findTerminalSplitNode(n.B, split)
+}
+
+func (s *desktop) nativeTerminal(v *nativeTerminalView, surface terminalSurface) ui.Element {
+	rev, zoomSig, _ := v.rxInit()
+	rx := s.rxInit()
+	termStyle := ui.NewMemoFunc(func() terminalStyle {
+		_ = rx.prefsRev.Get()
+		return s.prefs.TerminalAppearance.resolve(s.pal())
+	}, func(a, b terminalStyle) bool {
+		return a == b
+	})
+	v.style = termStyle.Peek()
+
+	ui.Watch(func() terminalStyle {
+		return termStyle.Get()
+	}, func(st, _ terminalStyle) {
+		v.style = st
+		if colors := st.defaultColors(); colors != v.sentColors && v.send("colors", app.TerminalControl{Colors: colors}) {
+			v.sentColors = colors
 		}
+	})
+	ui.Watch(func() int {
+		_ = rev.Get()
+		if d := v.display.Load(); d != nil {
+			return d.active
+		}
+		return 0
+	}, func(act, _ int) {
+		if act != 0 && (act != v.active || surface != v.surface) {
+			v.active, v.focus, v.surface = act, act, surface
+		}
+	})
+
+	root := ui.Column().Style(
+		mygostyle.Width(mygostyle.Fill),
+		mygostyle.Height(mygostyle.Fill),
+		mygostyle.MinWidth(0),
+		mygostyle.MinHeight(0),
+		mygostyle.Background(func() mygostyle.Color { return termStyle.Get().backdrop }),
+	)
+
+	topoKey := func() string {
+		_ = rev.Get()
+		zoom := zoomSig.Get()
+		data := v.display.Load()
+		if data == nil || data.layout == nil {
+			return "connecting"
+		}
+		if surface == terminalSidebar {
+			return fmt.Sprintf("sb:%d", data.active)
+		}
+		if zoom != 0 && data.panes[zoom] != nil {
+			return fmt.Sprintf("zoom:%d", zoom)
+		}
+		return "tree:" + terminalLayoutKey(data.layout)
 	}
-	if data.active != v.active || surface != v.surface {
-		v.active, v.focus, v.surface = data.active, data.active, surface
-	}
-	if surface == terminalSidebar {
-		root.Children(func() { s.nativeTerminalPane(c.Key(data.active), p, v, data, data.active, 1) })
-		return root
-	}
-	layout := data.layout
-	if v.zoom != 0 {
-		if data.panes[v.zoom] != nil {
-			layout = &terminal.Layout{Pane: v.zoom}
-			if v.focus != 0 {
-				v.focus = v.zoom
+
+	root.Children(func() {
+		ui.DynamicOn(topoKey, func(tk string) {
+			data := v.display.Load()
+			if data == nil || data.layout == nil {
+				ui.Text(s.trSig("Connecting terminal…")).Style(
+					mygostyle.FontSize(12),
+					mygostyle.TextColor(func() mygostyle.Color { return s.pal().TextMuted }),
+					mygostyle.Padding(12),
+				)
+				return
 			}
-		} else {
-			v.zoom = 0
-		}
-	}
-	root.Children(func() { s.nativeTerminalLayout(c, p, v, data, layout, 1) })
+			if v.panes == nil {
+				v.panes = make(map[int]*terminalViewport)
+			}
+			for id := range v.panes {
+				if data.panes[id] == nil {
+					delete(v.panes, id)
+				}
+			}
+			if data.active != v.active || surface != v.surface {
+				v.active, v.focus, v.surface = data.active, data.active, surface
+			}
+			if surface == terminalSidebar {
+				s.nativeTerminalPane(v, data.active, func() float32 { return 1 }, termStyle)
+				return
+			}
+			layout := data.layout
+			if v.zoom != 0 && data.panes[v.zoom] != nil {
+				layout = &terminal.Layout{Pane: v.zoom}
+				if v.focus != 0 {
+					v.focus = v.zoom
+				}
+			}
+			s.nativeTerminalLayout(v, layout, "root", func() float32 { return 1 }, termStyle)
+		})
+	})
 	return root
 }
 
-func (s *desktop) nativeTerminalLayout(c *ui.Context, p palette, v *nativeTerminalView, d *terminalDisplay, n *terminal.Layout, weight float32) {
+func (s *desktop) nativeTerminalLayout(v *nativeTerminalView, n *terminal.Layout, path string, weight func() float32, termStyle *ui.Memo[terminalStyle]) {
 	if n == nil {
 		return
 	}
 	if n.Pane != 0 {
-		s.nativeTerminalPane(c.Key(n.Pane), p, v, d, n.Pane, weight)
+		s.nativeTerminalPane(v, n.Pane, weight, termStyle)
 		return
 	}
-	k := c.Key(fmt.Sprintf("terminal-split-%d", n.Split))
-	var box ui.Element
-	if n.Vertical {
-		box = ui.Column(k)
-	} else {
-		box = ui.Row(k)
-	}
-	box.Grow(weight).Basis(0).AlignItems(ui.Stretch).MinWidth(0).MinHeight(0).Clip().Children(func() {
-		ratio := n.Ratio
-		if r, ok := v.splitRatios[n.Split]; ok {
-			ratio = r
-			if math.Abs(r-n.Ratio) < 0.001 {
-				delete(v.splitRatios, n.Split)
+	rev, _, ratioRev := v.rxInit()
+	splitID := n.Split
+	vertical := n.Vertical
+	baseRatio := n.Ratio
+
+	currentRatio := func() float64 {
+		_ = rev.Get()
+		_ = ratioRev.Get()
+		if v.splitRatios != nil {
+			if r, ok := v.splitRatios[splitID]; ok {
+				if d := v.display.Load(); d != nil {
+					if sn := findTerminalSplitNode(d.layout, splitID); sn != nil && math.Abs(r-sn.Ratio) < 0.001 {
+						delete(v.splitRatios, splitID)
+						return sn.Ratio
+					}
+				}
+				return r
 			}
 		}
-		s.nativeTerminalLayout(k.Key("a"), p, v, d, n.A, float32(ratio))
-		divider := ui.Box(k.Key("divider")).Shrink(0)
-		if n.Vertical {
-			divider.Height(5).FillWidth().Cursor(ui.CursorResizeRow)
-		} else {
-			divider.Width(5).FillHeight().Cursor(ui.CursorResizeColumn)
+		if d := v.display.Load(); d != nil {
+			if sn := findTerminalSplitNode(d.layout, splitID); sn != nil {
+				return sn.Ratio
+			}
 		}
-		dx, dy, dragging := divider.Dragged()
-		hov := divider.Hovered() || dragging
+		return baseRatio
+	}
+
+	var box ui.Element
+	if vertical {
+		box = ui.Column()
+	} else {
+		box = ui.Row()
+	}
+	box.Key(fmt.Sprintf("terminal-split-%s-%d", path, splitID)).Style(
+		mygostyle.Grow(weight),
+		mygostyle.Basis(0),
+		mygostyle.Align(mygostyle.Stretch),
+		mygostyle.MinWidth(0),
+		mygostyle.MinHeight(0),
+		mygostyle.Overflow(mygostyle.Clip),
+	).Children(func() {
+		s.nativeTerminalLayout(v, n.A, path+"-a", func() float32 { return float32(currentRatio()) }, termStyle)
+
+		hovered := ui.NewSignal(false)
+		dragging := ui.NewSignal(false)
+		var dragStartPos float32
+		var dragStartRatio float64
+
+		divAttrs := []mygostyle.Attr{mygostyle.NoShrink(true)}
+		if vertical {
+			divAttrs = append(divAttrs, mygostyle.Height(5), mygostyle.Width(mygostyle.Fill), mygostyle.Cursor(mygostyle.CursorResizeRow))
+		} else {
+			divAttrs = append(divAttrs, mygostyle.Width(5), mygostyle.Height(mygostyle.Fill), mygostyle.Cursor(mygostyle.CursorResizeColumn))
+		}
+		divider := ui.Box().Key(fmt.Sprintf("terminal-divider-%s-%d", path, splitID)).Style(divAttrs...)
+		divider.OnHover(func(in bool) { hovered.Set(in) })
+		divider.OnPointer(func(ev ui.PointerEvent) {
+			switch ev.Kind {
+			case ui.PointerPress:
+				if ev.Button != 0 {
+					return
+				}
+				dragging.Set(true)
+				if vertical {
+					dragStartPos = ev.Window.Y
+				} else {
+					dragStartPos = ev.Window.X
+				}
+				dragStartRatio = ui.Untrack(currentRatio)
+			case ui.PointerMove:
+				if !dragging.Peek() {
+					return
+				}
+				var span, delta float32
+				if vertical {
+					span = box.Bounds().H
+					delta = ev.Window.Y - dragStartPos
+				} else {
+					span = box.Bounds().W
+					delta = ev.Window.X - dragStartPos
+				}
+				if span > 5 && delta != 0 {
+					next := min(max(dragStartRatio+float64(delta/(span-5)), 0.15), 0.85)
+					if v.splitRatios == nil {
+						v.splitRatios = make(map[int]float64)
+					}
+					if v.send("ratio", app.TerminalControl{Split: splitID, Ratio: next}) {
+						v.splitRatios[splitID] = next
+						bumpU64(ratioRev)
+					}
+				}
+			case ui.PointerRelease, ui.PointerCancel:
+				dragging.Set(false)
+			}
+		})
 		divider.Draw(func(pt *ui.Painter, r ui.Rect) {
-			pt.Fill(r, v.style.backdrop, 0)
+			st := termStyle.Peek()
+			p := s.palPeek()
+			pt.Fill(r, st.backdrop, 0)
 			lineCol := p.BorderSubtle
 			thick := float32(1)
-			if hov {
+			if hovered.Peek() || dragging.Peek() {
 				lineCol = p.Accent.Alpha(0.72)
 				thick = 2
 			}
-			if n.Vertical {
+			if vertical {
 				pt.Fill(ui.Rect{X: r.X, Y: r.Y + (r.H-thick)/2, W: r.W, H: thick}, lineCol, thick/2)
 			} else {
 				pt.Fill(ui.Rect{X: r.X + (r.W-thick)/2, Y: r.Y, W: thick, H: r.H}, lineCol, thick/2)
 			}
 		})
-		if dragging {
-			span, delta := box.Bounds().W, dx
-			if n.Vertical {
-				span, delta = box.Bounds().H, dy
-			}
-			if span > 5 && delta != 0 {
-				next := min(max(ratio+float64(delta/(span-5)), 0.15), 0.85)
-				if v.send("ratio", app.TerminalControl{Split: n.Split, Ratio: next}) {
-					v.splitRatios[n.Split] = next
-				}
-			}
-		}
-		s.nativeTerminalLayout(k.Key("b"), p, v, d, n.B, float32(1-ratio))
+		ui.Effect(func() {
+			_ = hovered.Get()
+			_ = dragging.Get()
+			_ = termStyle.Get()
+			_ = s.pal()
+			divider.Repaint()
+		})
+
+		s.nativeTerminalLayout(v, n.B, path+"-b", func() float32 { return float32(1 - currentRatio()) }, termStyle)
 	})
 }
 
-func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminalView, d *terminalDisplay, id int, weight float32) {
-	data := d.panes[id]
-	if data == nil {
+type terminalTextClient struct {
+	v    *nativeTerminalView
+	pane *terminalViewport
+	box  *ui.Element
+	c    *ui.Context
+}
+
+func (tc *terminalTextClient) emit(in terminal.Input) {
+	p := tc.pane
+	if p.data == nil || p.data.Ended {
+		return
+	}
+	if in.Kind == "text" || in.Kind == "key" || in.Kind == "paste" {
+		p.blinkStart = time.Time{}
+	}
+	tc.v.send("input", app.TerminalControl{Pane: p.data.ID, Event: in})
+}
+
+func (tc *terminalTextClient) copySelection() {
+	if txt := tc.pane.copyText(); txt != "" {
+		tc.c.Clipboard().SetText(txt)
+	}
+}
+
+func (tc *terminalTextClient) paste() {
+	if txt := tc.c.Clipboard().Text(); txt != "" {
+		tc.pane.offset, tc.pane.selected = 0, false
+		tc.emit(terminal.Input{Kind: "paste", Text: txt})
+		tc.box.Repaint()
+	}
+}
+
+func (tc *terminalTextClient) InsertText(text string, _ bool, _, _ int) {
+	p := tc.pane
+	p.preedit = ""
+	if !p.suppress && text != "" {
+		p.offset, p.selected = 0, false
+		tc.emit(terminal.Input{Kind: "text", Text: text})
+	}
+	p.suppress = false
+	tc.box.Repaint()
+}
+
+func (tc *terminalTextClient) Compose(text string, _ int, _ bool, _, _ int) {
+	tc.pane.preedit, tc.pane.suppress = text, false
+	tc.box.Repaint()
+}
+
+func (tc *terminalTextClient) EndComposition() {
+	if tc.pane.preedit != "" {
+		tc.pane.preedit = ""
+		tc.box.Repaint()
+	}
+}
+
+func (tc *terminalTextClient) TextInputState() ui.TextInputState {
+	p := tc.pane
+	var cursor terminal.Cursor
+	if p.data != nil {
+		cursor = p.data.Cursor
+	}
+	r := ui.Rect{
+		X: 5 + float32(cursor.Col)*p.cellW,
+		Y: 3 + float32(cursor.Row)*p.cellH,
+		W: 1,
+		H: max(p.cellH, 14),
+	}
+	b := tc.box.Bounds()
+	r.X += b.X
+	r.Y += b.Y
+	return ui.TextInputState{Caret: r}
+}
+
+func (tc *terminalTextClient) Command(name string, run bool) bool {
+	switch name {
+	case "copy":
+		if run {
+			tc.copySelection()
+		}
+		return true
+	case "paste", "pasteAndMatchStyle":
+		if run {
+			tc.paste()
+		}
+		return true
+	case "selectAll":
+		if run && tc.pane.data != nil {
+			p := tc.pane
+			if n := p.data.historyRows() + len(p.data.Rows); n > 0 {
+				p.anchor = terminalPoint{p.data.rowAt(0).ID, 0}
+				p.end = terminalPoint{p.data.rowAt(n - 1).ID, p.data.Size.Cols - 1}
+				p.selected = true
+				tc.box.Repaint()
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (tc *terminalTextClient) KeyReleased(_ ui.KeyEvent) bool {
+	tc.pane.suppress = false
+	return false
+}
+
+func (s *desktop) nativeTerminalPane(v *nativeTerminalView, id int, weight func() float32, termStyle *ui.Memo[terminalStyle]) {
+	c := ui.Current()
+	rev, zoomSig, _ := v.rxInit()
+	rx := s.rxInit()
+
+	paneData := func() (*terminalDisplay, *terminalDisplayPane) {
+		d := v.display.Load()
+		if d == nil {
+			return nil, nil
+		}
+		return d, d.panes[id]
+	}
+	d0, data0 := paneData()
+	if d0 == nil || data0 == nil {
 		return
 	}
 	pane := v.panes[id]
@@ -707,12 +1030,18 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 		pane = &terminalViewport{}
 		v.panes[id] = pane
 	}
-	pane.update(data, v.style.font)
-	ui.Column(c.Key(fmt.Sprintf("terminal-pane-%d", id))).Basis(0).Grow(weight).MinWidth(0).MinHeight(0).Clip().Children(func() {
-		// CLI tabs already have a header. Only identify individual panes when split.
-		showPaneControls := v.surface == terminalWorkspace || (v.surface == terminalCLI && len(d.panes) > 1)
+	pane.update(data0, termStyle.Peek().font)
+
+	paneLabel := func() string {
+		_ = rev.Get()
+		_ = rx.language.Get()
+		d, data := paneData()
+		if d == nil || data == nil {
+			return ""
+		}
+		showControls := v.surface == terminalWorkspace || (v.surface == terminalCLI && len(d.panes) > 1)
 		label := ""
-		if showPaneControls {
+		if showControls {
 			label = formatTerminalPaneTitle(data.Title)
 			if label == "" && v.surface == terminalCLI && len(d.panes) > 1 {
 				if s.isZH() {
@@ -728,69 +1057,194 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 			}
 			label += fmt.Sprintf("%s %d", s.tr("Exit"), data.ExitCode)
 		}
-		paneStatus := terminal.SelectPrimaryProgramStatus(data.ProgramStatuses)
-		if label != "" || showPaneControls {
+		return label
+	}
+	showPaneControls := func() bool {
+		_ = rev.Get()
+		d, _ := paneData()
+		if d == nil {
+			return false
+		}
+		return v.surface == terminalWorkspace || (v.surface == terminalCLI && len(d.panes) > 1)
+	}
+	showHeader := func() bool {
+		return showPaneControls() || paneLabel() != ""
+	}
+	multiPane := func() bool {
+		_ = rev.Get()
+		d, _ := paneData()
+		return d != nil && len(d.panes) > 1
+	}
+
+	ui.Column().Key(fmt.Sprintf("terminal-pane-%d", id)).Style(
+		mygostyle.Basis(0),
+		mygostyle.Grow(weight),
+		mygostyle.MinWidth(0),
+		mygostyle.MinHeight(0),
+		mygostyle.Overflow(mygostyle.Clip),
+	).Children(func() {
+		ui.Show(showHeader, func() {
 			hdrH := float32(26)
 			if v.surface == terminalCLI {
 				hdrH = 24
 			}
-			ui.Row(c.Key("pane-header")).Height(hdrH).FillWidth().Shrink(0).Padding(0, 8).Gap(6).AlignItems(ui.Center).
-				Background(p.Toolbar).BorderWidth(0, 0, 1, 0).BorderColor(p.BorderSubtle).Children(func() {
-				if v.surface == terminalCLI && len(d.panes) > 1 {
-					dotCol := p.TextSubtle.Alpha(0.55)
-					if paneStatus != nil {
-						dotCol = resolveProgramStatusVisual(p, *paneStatus).dot
-					} else if id == d.active {
-						dotCol = p.Accent
+			ui.Row().Key("pane-header").Style(
+				mygostyle.Height(hdrH),
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.NoShrink(true),
+				mygostyle.Padding(0, 8),
+				mygostyle.Gap(6),
+				mygostyle.Align(mygostyle.Center),
+				mygostyle.BorderWidth(0, 0, 1, 0),
+				mygostyle.Dynamic(func() mygostyle.Attr {
+					p := s.pal()
+					return mygostyle.Of(mygostyle.Background(p.Toolbar), mygostyle.BorderColor(p.BorderSubtle))
+				}),
+			).Children(func() {
+				ui.Show(func() bool {
+					return v.surface == terminalCLI && multiPane()
+				}, func() {
+					ui.Box().Style(
+						mygostyle.Width(5.5),
+						mygostyle.Height(5.5),
+						mygostyle.Radius(3),
+						mygostyle.NoShrink(true),
+						mygostyle.Background(func() mygostyle.Color {
+							_ = rev.Get()
+							p := s.pal()
+							d, data := paneData()
+							if data != nil {
+								if ps := terminal.SelectPrimaryProgramStatus(data.ProgramStatuses); ps != nil {
+									return resolveProgramStatusVisual(p, *ps).dot
+								}
+							}
+							if d != nil && id == d.active {
+								return p.Accent
+							}
+							return p.TextSubtle.Alpha(0.55)
+						}),
+					)
+				})
+				ui.Show(func() bool { return paneLabel() != "" }, func() {
+					ui.Text(paneLabel).Style(
+						mygostyle.FontSize(11),
+						mygostyle.TextColor(func() mygostyle.Color {
+							_ = rev.Get()
+							p := s.pal()
+							if d, _ := paneData(); d != nil && id == d.active {
+								return p.Text
+							}
+							return p.TextMuted
+						}),
+						mygostyle.SingleLine(true),
+						mygostyle.Ellipsis("…"),
+						mygostyle.MinWidth(0),
+					)
+				})
+				statusKey := func() string {
+					_ = rev.Get()
+					_, data := paneData()
+					if data == nil {
+						return ""
 					}
-					ui.Box(c).Size(5.5, 5.5).Radius(3).Background(dotCol).Shrink(0)
-				}
-				if label != "" {
-					fg := p.TextMuted
-					if id == d.active {
-						fg = p.Text
+					ps := terminal.SelectPrimaryProgramStatus(data.ProgramStatuses)
+					if ps == nil {
+						return ""
 					}
-					ui.Text(c, label).FontSize(11).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0)
-				}
-				if paneStatus != nil {
-					s.renderProgramStatusPill(c, p, fmt.Sprintf("pane-osc7501-%d", id), *paneStatus, data.ProgramStatuses, 220)
-				}
-				if !showPaneControls {
-					return
-				}
-				ui.Spacer(c)
-				toolbarIconBtn(c, p, "split-right", s.tr("Split right"), "", kubai.PanelRight(), false, false).
-					OnClick(func() { v.zoom = 0; v.send("split", app.TerminalControl{Pane: id}) })
-				toolbarIconBtn(c, p, "split-below", s.tr("Split below"), "", kubai.PanelBottom(), false, false).
-					OnClick(func() { v.zoom = 0; v.send("split", app.TerminalControl{Pane: id, Vertical: true}) })
-				if len(d.panes) > 1 {
-					icon, label := kubai.Maximize2(), s.tr("Maximize pane")
-					if v.zoom == id {
-						icon, label = kubai.Minimize2(), s.tr("Restore panes")
+					pct := -1
+					if ps.Progress != nil {
+						pct = *ps.Progress
 					}
-					toolbarIconBtn(c, p, "pane-zoom", label, "", icon, v.zoom == id, false).
+					return fmt.Sprintf("%s|%s|%s|%s|%s|%d|%d", ps.ID, ps.State, ps.Kind, ps.Title, ps.Message, pct, len(data.ProgramStatuses))
+				}
+				ui.DynamicOn(statusKey, func(sk string) {
+					if sk == "" {
+						return
+					}
+					_, data := paneData()
+					if data == nil {
+						return
+					}
+					if ps := terminal.SelectPrimaryProgramStatus(data.ProgramStatuses); ps != nil {
+						s.renderProgramStatusPill(s.palPeek(), fmt.Sprintf("pane-osc7501-%d", id), *ps, data.ProgramStatuses, 220)
+					}
+				})
+				ui.Show(showPaneControls, func() {
+					ui.Spacer()
+					toolbarIconBtn(s.pal, "split-right", s.trSig("Split right"), "", kubai.PanelRight(), false, false).
 						OnClick(func() {
+							v.setZoom(0)
+							v.send("split", app.TerminalControl{Pane: id})
+						})
+					toolbarIconBtn(s.pal, "split-below", s.trSig("Split below"), "", kubai.PanelBottom(), false, false).
+						OnClick(func() {
+							v.setZoom(0)
+							v.send("split", app.TerminalControl{Pane: id, Vertical: true})
+						})
+					ui.Show(multiPane, func() {
+						toolbarIconBtn(
+							s.pal,
+							"pane-zoom",
+							func() string {
+								_ = rx.language.Get()
+								if zoomSig.Get() == id {
+									return s.tr("Restore panes")
+								}
+								return s.tr("Maximize pane")
+							},
+							"",
+							func() *ui.SVG {
+								if zoomSig.Get() == id {
+									return kubai.Minimize2()
+								}
+								return kubai.Maximize2()
+							},
+							func() bool { return zoomSig.Get() == id },
+							false,
+						).OnClick(func() {
 							if v.zoom == id {
-								v.zoom = 0
+								v.setZoom(0)
 							} else {
-								v.zoom = id
+								v.setZoom(id)
 							}
 							v.focus = id
+							v.bumpRev()
 						})
-					toolbarIconBtn(c, p, "pane-close", s.tr("Close pane"), "", kubai.X(), false, false).
-						OnClick(func() { v.send("closePane", app.TerminalControl{Pane: id}) })
-				}
+						toolbarIconBtn(s.pal, "pane-close", s.trSig("Close pane"), "", kubai.X(), false, false).
+							OnClick(func() { v.send("closePane", app.TerminalControl{Pane: id}) })
+					})
+				})
 			})
-		}
-		cursor := data.Cursor
-		box := ui.Box(c.Key("grid")).Grow(1).FillWidth().MinHeight(0).MinWidth(0).Clip().
-			Focusable().FocusRing(false).Label(s.tr("Terminal")).
-			TextCaret(ui.Rect{X: 5 + float32(cursor.Col)*pane.cellW, Y: 3 + float32(cursor.Row)*pane.cellH, W: 1, H: pane.cellH})
+		})
+
+		var box ui.Element
+		tc := &terminalTextClient{v: v, pane: pane, box: &box, c: c}
+		box = ui.Box().Key("grid").Style(
+			mygostyle.Grow(1),
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.MinHeight(0),
+			mygostyle.MinWidth(0),
+			mygostyle.Overflow(mygostyle.Clip),
+		).TextClient(tc).FocusRing(false).Label(s.trSig("Terminal"))
+
 		if v.focus == id {
-			box.Focus()
 			v.focus = 0
+			box.AutoFocus()
 		}
-		if focused := box.Focused(); pane.focused != focused {
+		ui.Watch(func() int {
+			_ = rev.Get()
+			return v.focus
+		}, func(want, _ int) {
+			if want == id {
+				v.focus = 0
+				box.Focus()
+			}
+		})
+
+		box.OnFocus(func(focused bool) {
+			if pane.focused == focused {
+				return
+			}
 			pane.focused = focused
 			status := "out"
 			if focused {
@@ -798,12 +1252,52 @@ func (s *desktop) nativeTerminalPane(c *ui.Context, p palette, v *nativeTerminal
 				pane.blinkStart = c.Now()
 				v.send("focus", app.TerminalControl{Pane: id})
 			}
-			if !data.Ended {
+			if pane.data != nil && !pane.data.Ended {
 				v.send("input", app.TerminalControl{Pane: id, Event: terminal.Input{Kind: "focus", Text: status}})
 			}
-		}
-		box.HandleInput(func(ev ui.InputEvent) bool { return pane.input(v, c.Services(), ev) })
-		box.Draw(func(draw *ui.Painter, bounds ui.Rect) { pane.paint(v, p, draw, bounds) })
+			box.Repaint()
+		})
+
+		box.OnKey(func(ev ui.KeyEvent) bool {
+			return pane.handleKeyDown(tc, ev)
+		})
+		box.OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress {
+				box.Focus()
+			}
+			if pane.handlePointer(tc, ev) {
+				box.Repaint()
+			}
+		})
+		box.OnPointerMove(func(x, y float32) {
+			pane.handlePointerMove(tc, x, y, c.Modifiers())
+		})
+		box.OnScroll(func(ev ui.ScrollEvent) bool {
+			took := pane.handleScroll(tc, ev)
+			if took {
+				box.Repaint()
+			}
+			return took
+		})
+		box.Draw(func(draw *ui.Painter, bounds ui.Rect) {
+			if _, data := paneData(); data != nil {
+				pane.update(data, termStyle.Peek().font)
+			}
+			if pane.data == nil {
+				return
+			}
+			pane.paint(v, s.palPeek(), s.reduceMotionPeek(), draw, bounds)
+		})
+		ui.Effect(func() {
+			_ = rev.Get()
+			st := termStyle.Get()
+			_ = s.pal()
+			_ = s.reduceMotion()
+			if _, data := paneData(); data != nil {
+				pane.update(data, st.font)
+			}
+			box.Repaint()
+		})
 	})
 }
 
@@ -841,10 +1335,10 @@ func (p *terminalViewport) update(data *terminalDisplayPane, font ui.Font) {
 	p.data = data
 	if p.font.Family != font.Family || p.font.Size != font.Size {
 		p.font = font
-		w, h := ui.ShapeText("00000000", p.font, 0).Size()
-		p.cellW, p.cellH = max(w/8, 1), max(h+1, font.Size+1)
-		p.asciiGlyphs = [4][95]*ui.TextLayout{}
-		p.glyphs = make(map[terminalGlyph]*ui.TextLayout, 256)
+		sample := ui.ShapeText("00000000", mygostyle.Of(mygostyle.Font(p.font.Family), mygostyle.FontSize(p.font.Size)), 0)
+		p.cellW, p.cellH = max(sample.Width/8, 1), max(sample.Height+1, font.Size+1)
+		p.asciiGlyphs = [4][95]*terminalShapedGlyph{}
+		p.glyphs = make(map[terminalGlyph]*terminalShapedGlyph, 256)
 		p.coldGlyphs = nil
 	}
 }
@@ -982,26 +1476,41 @@ func (p *terminalViewport) visibleRows() []terminal.Row {
 	return append(res, d.Rows[:len(d.Rows)-len(res)]...)
 }
 
-func (p *terminalViewport) shapeGlyph(txt string, attrs terminal.Attr) *ui.TextLayout {
+func (p *terminalViewport) shapeGlyph(txt string, attrs terminal.Attr) *terminalShapedGlyph {
 	font := p.font
 	if attrs&terminal.Bold != 0 {
 		font.Weight = 700
 	}
 	font.Italic = attrs&terminal.Italic != 0
-	return ui.ShapeText(txt, font, 0)
+	glyphs := ui.Shape(txt, font)
+	var width float32
+	for _, g := range glyphs {
+		if end := g.X + g.Advance; end > width {
+			width = end
+		}
+	}
+	m := font.Metrics()
+	lineH := m.Ascent + m.Descent + m.LineGap
+	baseline := m.Ascent + m.LineGap*0.5
+	return &terminalShapedGlyph{
+		glyphs:   glyphs,
+		width:    width,
+		height:   lineH,
+		baseline: baseline,
+	}
 }
 
 func (p *terminalViewport) rotateGlyphCache() {
 	if p.coldGlyphs == nil {
 		p.coldGlyphs = p.glyphs
-		p.glyphs = make(map[terminalGlyph]*ui.TextLayout, 256)
+		p.glyphs = make(map[terminalGlyph]*terminalShapedGlyph, 256)
 		return
 	}
 	clear(p.coldGlyphs)
 	p.coldGlyphs, p.glyphs = p.glyphs, p.coldGlyphs
 }
 
-func (p *terminalViewport) glyph(txt string, attrs terminal.Attr) *ui.TextLayout {
+func (p *terminalViewport) glyph(txt string, attrs terminal.Attr) *terminalShapedGlyph {
 	if len(txt) == 1 {
 		b := txt[0]
 		if b >= 0x20 && b <= 0x7e {
@@ -1032,7 +1541,7 @@ func (p *terminalViewport) glyph(txt string, attrs terminal.Attr) *ui.TextLayout
 		return shaped
 	}
 	if p.glyphs == nil {
-		p.glyphs = make(map[terminalGlyph]*ui.TextLayout, 256)
+		p.glyphs = make(map[terminalGlyph]*terminalShapedGlyph, 256)
 	} else if len(p.glyphs) >= 2048 {
 		p.rotateGlyphCache()
 	}
@@ -1046,9 +1555,9 @@ var ansiColors = [...]uint32{
 	0x747984, 0xff7279, 0x6ad27d, 0xffcd68, 0x7eabff, 0xdd92fb, 0x66d0e6, 0xffffff,
 }
 
-func (s *terminalStyle) color(color terminal.Color, def ui.Color) ui.Color {
+func (s *terminalStyle) color(color terminal.Color, def mygostyle.Color) mygostyle.Color {
 	if r, g, b, ok := color.RGB(); ok {
-		return ui.RGB(r, g, b)
+		return mygostyle.RGB(r, g, b)
 	}
 	if i, ok := color.Indexed(); ok {
 		switch {
@@ -1062,16 +1571,16 @@ func (s *terminalStyle) color(color terminal.Color, def ui.Color) ui.Color {
 				}
 				return uint8(55 + 40*x)
 			}
-			return ui.RGB(level(n/36), level(n/6%6), level(n%6))
+			return mygostyle.RGB(level(n/36), level(n/6%6), level(n%6))
 		default:
 			x := uint8(8 + 10*(i-232))
-			return ui.RGB(x, x, x)
+			return mygostyle.RGB(x, x, x)
 		}
 	}
 	return def
 }
 
-func (p *terminalViewport) paint(v *nativeTerminalView, theme palette, paint *ui.Painter, bounds ui.Rect) {
+func (p *terminalViewport) paint(v *nativeTerminalView, theme palette, reduceMotion bool, paint *ui.Painter, bounds ui.Rect) {
 	w, h := p.cellW, p.cellH
 	scale := paint.Scale()
 	size := terminal.Size{
@@ -1092,7 +1601,7 @@ func (p *terminalViewport) paint(v *nativeTerminalView, theme palette, paint *ui
 	}
 	style := &v.style
 	var promptRows []bool
-	var promptTint ui.Color
+	var promptTint mygostyle.Color
 	if v.codexCLI && p.data.ID == 1 {
 		// The CLI launches in pane 1. Additional panes run the user's shell.
 		promptTint = style.codexPromptTint()
@@ -1135,13 +1644,12 @@ func (p *terminalViewport) paint(v *nativeTerminalView, theme palette, paint *ui
 					fg = fg.Alpha(0.58)
 				}
 				if !paintBoxOrBlock(paint, r, run.Text, fg) {
-					layout := p.glyph(run.Text, attr)
-					advance, lineH := layout.Size()
-					y := r.Y + max((r.H-lineH)/2, 0)
-					if advance > r.W+0.5 {
-						paint.Clip(r, 0, func() { paint.TextLayout(layout, r.X, y, fg) })
+					shaped := p.glyph(run.Text, attr)
+					y := r.Y + max((r.H-shaped.height)/2, 0) + shaped.baseline
+					if shaped.width > r.W+0.5 {
+						paint.Clip(r, 0, func() { paint.Glyphs(shaped.glyphs, r.X, y, fg) })
 					} else {
-						paint.TextLayout(layout, r.X, y, fg)
+						paint.Glyphs(shaped.glyphs, r.X, y, fg)
 					}
 				}
 				if attr&terminal.Underline != 0 {
@@ -1160,15 +1668,15 @@ func (p *terminalViewport) paint(v *nativeTerminalView, theme palette, paint *ui
 				p.lastCursor = cursor
 			}
 			cursorOn := true
-			reduceMotion := theme.ReduceMotion || paint.Preferences().ReduceMotion
-			if !reduceMotion && p.preedit == "" {
+			rm := reduceMotion || theme.ReduceMotion || paint.Preferences().ReduceMotion
+			if !rm && p.preedit == "" {
 				phase := now.Sub(p.blinkStart)
 				if phase < 0 {
 					phase = 0
 					p.blinkStart = now
 				}
 				cursorOn = (phase/terminalCursorBlinkInterval)%2 == 0
-				paint.After(terminalCursorBlinkInterval - phase%terminalCursorBlinkInterval)
+				paint.RepaintAfter(terminalCursorBlinkInterval - phase%terminalCursorBlinkInterval)
 			}
 			cell := cellRect(cursor.Row, cursor.Col, 1)
 			if cursorOn {
@@ -1179,7 +1687,10 @@ func (p *terminalViewport) paint(v *nativeTerminalView, theme palette, paint *ui
 				}
 			}
 			if p.preedit != "" {
-				paint.TextLayout(p.glyph(p.preedit, terminal.Underline), cell.X, cell.Y, style.foreground)
+				shaped := p.glyph(p.preedit, terminal.Underline)
+				y := cell.Y + max((cell.H-shaped.height)/2, 0) + shaped.baseline
+				paint.Glyphs(shaped.glyphs, cell.X, y, style.foreground)
+				paint.Fill(ui.Rect{X: cell.X, Y: cell.Y + cell.H - 2, W: shaped.width, H: 1}, style.foreground, 0)
 			}
 		}
 	})
@@ -1187,21 +1698,20 @@ func (p *terminalViewport) paint(v *nativeTerminalView, theme palette, paint *ui
 
 // Redraw just the glyph under a block so that a solid cursor can be used
 // while editing text. Clipping also preserves the rest of a wide glyph or run.
-func (p *terminalViewport) paintCursorText(paint *ui.Painter, cell ui.Rect, row terminal.Row, col int, ink ui.Color) {
+func (p *terminalViewport) paintCursorText(paint *ui.Painter, cell ui.Rect, row terminal.Row, col int, ink mygostyle.Color) {
 	for _, run := range row.Runs {
 		if col < run.Col || col >= run.Col+run.Width || run.Text == "" || run.Style.Attr&terminal.Invisible != 0 {
 			continue
 		}
-		glyph := p.glyph(run.Text, run.Style.Attr)
-		_, h := glyph.Size()
+		shaped := p.glyph(run.Text, run.Style.Attr)
 		x := cell.X - float32(col-run.Col)*p.cellW
-		y := cell.Y + max((cell.H-h)/2, 0)
-		text := ui.RGB(0, 0, 0)
+		y := cell.Y + max((cell.H-shaped.height)/2, 0) + shaped.baseline
+		text := mygostyle.RGB(0, 0, 0)
 		if relativeLuminance(ink) < 0.179 {
-			text = ui.RGB(255, 255, 255)
+			text = mygostyle.RGB(255, 255, 255)
 		}
-		text.A = ink.A
-		paint.Clip(cell, 0, func() { paint.TextLayout(glyph, x, y, text) })
+		text = mygostyle.RGBA(text.R, text.G, text.B, float32(ink.A)/255)
+		paint.Clip(cell, 0, func() { paint.Glyphs(shaped.glyphs, x, y, text) })
 		return
 	}
 }
@@ -1398,165 +1908,163 @@ func nativeTerminalKey(k ui.Key, shift bool) (string, bool) {
 	return "", false
 }
 
-func (p *terminalViewport) input(v *nativeTerminalView, services ui.Services, ev ui.InputEvent) bool {
-	emit := func(in terminal.Input) {
-		if !p.data.Ended {
-			if in.Kind == "text" || in.Kind == "key" || in.Kind == "paste" {
-				p.blinkStart = time.Time{}
-			}
-			v.send("input", app.TerminalControl{Pane: p.data.ID, Event: in})
-		}
+func terminalMouseButton(btn int) int {
+	switch btn {
+	case 0:
+		return 0
+	case 1:
+		return 2
+	case 2:
+		return 1
+	default:
+		return 3
 	}
-	copySelection := func() {
-		if txt := p.copyText(); txt != "" {
-			services.WriteClipboard(txt)
-		}
-	}
-	paste := func() {
-		if txt := services.ReadClipboard(); txt != "" {
-			p.offset, p.selected = 0, false
-			emit(terminal.Input{Kind: "paste", Text: txt})
-		}
-	}
-	switch ev.Kind {
-	case ui.InputCommand:
-		switch ev.Text {
-		case "copy":
-			copySelection()
-		case "paste", "pasteAndMatchStyle":
-			paste()
-		case "selectAll":
-			if n := p.data.historyRows() + len(p.data.Rows); n > 0 {
-				p.anchor = terminalPoint{p.data.rowAt(0).ID, 0}
-				p.end = terminalPoint{p.data.rowAt(n - 1).ID, p.data.Size.Cols - 1}
-				p.selected = true
-			}
-		default:
-			return false
-		}
-		return true
-	case ui.InputText:
-		p.preedit = ""
-		if !p.suppress && ev.Text != "" {
-			p.offset, p.selected = 0, false
-			emit(terminal.Input{Kind: "text", Text: ev.Text})
-		}
-		p.suppress = false
-		return true
-	case ui.InputCompose:
-		p.preedit, p.suppress = ev.Text, false
-		return true
-	case ui.InputKeyUp:
-		p.suppress = false
+}
+
+func (p *terminalViewport) handleKeyDown(tc *terminalTextClient, ev ui.KeyEvent) bool {
+	if p.data == nil {
 		return false
-	case ui.InputKeyDown:
-		p.suppress = false
-		shortcut := ui.Ctrl | ui.Shift
-		if runtime.GOOS == "darwin" {
-			shortcut = ui.Super
-		}
-		if ev.Mods == shortcut {
-			switch ev.Key {
-			case ui.KeyC:
-				copySelection()
-				p.suppress = true
-				return true
-			case ui.KeyV:
-				paste()
-				p.suppress = true
-				return true
-			}
-		}
-		if ev.Mods&ui.Super != 0 || p.preedit != "" {
-			return false
-		}
-		if ev.Mods == ui.Shift && (ev.Key == ui.KeyPageUp || ev.Key == ui.KeyPageDown) {
-			delta := p.data.Size.Rows
-			if ev.Key == ui.KeyPageDown {
-				delta = -delta
-			}
-			p.offset = min(max(p.offset+delta, 0), p.data.historyRows())
+	}
+	p.suppress = false
+	shortcut := ui.Ctrl | ui.Shift
+	if runtime.GOOS == "darwin" {
+		shortcut = ui.Super
+	}
+	if ev.Mods == shortcut {
+		switch ev.Key {
+		case ui.KeyC:
+			tc.copySelection()
+			p.suppress = true
+			return true
+		case ui.KeyV:
+			tc.paste()
+			p.suppress = true
 			return true
 		}
-		name, printable := nativeTerminalKey(ev.Key, ev.Mods&ui.Shift != 0)
-		if name == "" {
-			return false
+	}
+	if ev.Mods&ui.Super != 0 || p.preedit != "" {
+		return false
+	}
+	if ev.Mods == ui.Shift && (ev.Key == ui.KeyPageUp || ev.Key == ui.KeyPageDown) {
+		delta := p.data.Size.Rows
+		if ev.Key == ui.KeyPageDown {
+			delta = -delta
 		}
-		meta := ev.Mods & (ui.Ctrl | ui.Alt)
-		if printable && (meta == 0 || runtime.GOOS == "darwin" && meta == ui.Alt || runtime.GOOS == "windows" && meta == ui.Ctrl|ui.Alt) {
-			return true // The committed text follows from the platform input method.
-		}
-		p.offset, p.selected, p.suppress = 0, false, true
-		emit(terminal.Input{Kind: "key", Key: name, Mods: nativeModifiers(ev.Mods)})
+		p.offset = min(max(p.offset+delta, 0), p.data.historyRows())
+		tc.box.Repaint()
 		return true
+	}
+	name, printable := nativeTerminalKey(ev.Key, ev.Mods&ui.Shift != 0)
+	if name == "" {
+		return false
+	}
+	meta := ev.Mods & (ui.Ctrl | ui.Alt)
+	if printable && (meta == 0 || runtime.GOOS == "darwin" && meta == ui.Alt || runtime.GOOS == "windows" && meta == ui.Ctrl|ui.Alt) {
+		return true // The committed text follows from the platform input method (TextClient).
+	}
+	p.offset, p.selected, p.suppress = 0, false, true
+	tc.emit(terminal.Input{Kind: "key", Key: name, Mods: nativeModifiers(ev.Mods)})
+	tc.box.Repaint()
+	return true
+}
+
+func (p *terminalViewport) cellPoint(x, y float32) (col, row int, pt terminalPoint, ok bool) {
+	if p.data == nil || p.cellW <= 0 || p.cellH <= 0 {
+		return 0, 0, terminalPoint{}, false
 	}
 	visible := p.visibleRows()
 	if len(visible) == 0 {
+		return 0, 0, terminalPoint{}, false
+	}
+	col = min(max(int((x-5)/p.cellW), 0), p.data.Size.Cols-1)
+	row = min(max(int((y-3)/p.cellH), 0), len(visible)-1)
+	return col, row, terminalPoint{visible[row].ID, col}, true
+}
+
+func (p *terminalViewport) handlePointer(tc *terminalTextClient, ev ui.PointerEvent) bool {
+	col, row, point, ok := p.cellPoint(ev.X, ev.Y)
+	if !ok {
 		return false
 	}
-	col := min(max(int((ev.X-5)/p.cellW), 0), p.data.Size.Cols-1)
-	row := min(max(int((ev.Y-3)/p.cellH), 0), len(visible)-1)
-	point := terminalPoint{visible[row].ID, col}
 	if p.offset == 0 && p.data.MouseTracking && ev.Mods&ui.Shift == 0 && !p.selecting {
 		var kind string
-		button := 3
-		switch ev.Button {
-		case 0:
-			button = 0
-		case 1:
-			button = 2
-		case 2:
-			button = 1
-		}
 		switch ev.Kind {
-		case ui.InputPointerDown:
+		case ui.PointerPress:
 			kind = "down"
-		case ui.InputPointerUp:
+		case ui.PointerRelease, ui.PointerCancel:
 			kind = "up"
-		case ui.InputPointerMove:
+		case ui.PointerMove:
 			kind = "move"
-		case ui.InputScroll:
-			kind, button = "wheel", 64
-			if ev.DY > 0 {
-				button = 65
-			}
 		}
 		if kind != "" {
-			emit(terminal.Input{Kind: "mouse", Mouse: terminal.Mouse{
-				Kind: kind, Button: button, Col: col, Row: row, Mods: nativeModifiers(ev.Mods),
+			tc.emit(terminal.Input{Kind: "mouse", Mouse: terminal.Mouse{
+				Kind: kind, Button: terminalMouseButton(ev.Button), Col: col, Row: row, Mods: nativeModifiers(ev.Mods),
 			}})
-			return ev.Kind != ui.InputPointerMove
+			return ev.Kind != ui.PointerMove
 		}
 	}
 	switch ev.Kind {
-	case ui.InputPointerDown:
+	case ui.PointerPress:
 		if ev.Button != 0 {
 			return false
 		}
 		p.anchor, p.end, p.selecting, p.selected = point, point, true, ev.Clicks > 1
 		return true
-	case ui.InputPointerMove:
+	case ui.PointerMove:
 		if p.selecting {
 			p.end, p.selected = point, point != p.anchor
 			return true
 		}
-	case ui.InputPointerUp:
+	case ui.PointerRelease:
 		if p.selecting {
 			p.selecting = false
-			if ev.Canceled {
-				p.selected = false
-			}
 			return true
 		}
-	case ui.InputScroll:
-		if !p.data.Alternate && ev.DY != 0 {
-			lines := max(int(math.Abs(float64(ev.DY))/float64(p.cellH)), 1)
-			if ev.DY > 0 {
-				lines = -lines
-			}
-			p.offset = min(max(p.offset+lines, 0), p.data.historyRows())
+	case ui.PointerCancel:
+		if p.selecting {
+			p.selecting = false
+			p.selected = false
 			return true
 		}
+	}
+	return false
+}
+
+func (p *terminalViewport) handlePointerMove(tc *terminalTextClient, x, y float32, mods ui.Modifiers) {
+	if p.data == nil || p.offset != 0 || !p.data.MouseTracking || mods&ui.Shift != 0 || p.selecting {
+		return
+	}
+	col, row, _, ok := p.cellPoint(x, y)
+	if !ok {
+		return
+	}
+	tc.emit(terminal.Input{Kind: "mouse", Mouse: terminal.Mouse{
+		Kind: "move", Button: 3, Col: col, Row: row, Mods: nativeModifiers(mods),
+	}})
+}
+
+func (p *terminalViewport) handleScroll(tc *terminalTextClient, ev ui.ScrollEvent) bool {
+	col, row, _, ok := p.cellPoint(ev.X, ev.Y)
+	if !ok {
+		return false
+	}
+	if p.offset == 0 && p.data.MouseTracking && ev.Mods&ui.Shift == 0 && !p.selecting {
+		button := 64
+		if ev.DY > 0 {
+			button = 65
+		}
+		tc.emit(terminal.Input{Kind: "mouse", Mouse: terminal.Mouse{
+			Kind: "wheel", Button: button, Col: col, Row: row, Mods: nativeModifiers(ev.Mods),
+		}})
+		return true
+	}
+	if !p.data.Alternate && ev.DY != 0 {
+		lines := max(int(math.Abs(float64(ev.DY))/float64(p.cellH)), 1)
+		if ev.DY > 0 {
+			lines = -lines
+		}
+		p.offset = min(max(p.offset+lines, 0), p.data.historyRows())
+		return true
 	}
 	return false
 }

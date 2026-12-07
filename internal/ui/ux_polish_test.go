@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"kephal/internal/domain"
 )
@@ -63,29 +64,27 @@ func TestKubaiThemeAdaptiveMotionColors(t *testing.T) {
 		kubaiMotionListChecks, kubaiMotionListTodo, kubaiMotionLoader,
 		kubaiMotionCircleCheck, kubaiMotionCircleAlert, kubaiMotionCirclePause,
 	}
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Row(c).Wrap().Gap(6).Padding(8).Children(func() {
+	tt := ui.NewTester(func() {
+		ui.Row().Style(style.Wrap(true), style.Gap(6), style.Padding(8)).Children(func() {
 			for i, kind := range kinds {
-				k := kind
-				el := ui.Box(c.Key(fmt.Sprintf("km-%d", i))).Size(22, 22)
+				el := ui.Box().Key(fmt.Sprintf("km-%d", i)).Style(style.Width(22), style.Height(22))
 				el.Draw(func(pt *ui.Painter, r ui.Rect) {
-					paintKubaiMotionIcon(pt, k, r, 1.25, fd, 1.0, true)
+					paintKubaiMotionIcon(pt, kind, r, 1.25, fd, 1.0, true)
 				})
 			}
-			orbitalStatusNode(c, "plan-active", 16, true, false, fireflyDark)
-			orbitalStatusNode(c, "plan-done", 16, false, true, nebulaDark)
-			orbitalStatusNode(c, "plan-idle", 13, false, false, nebulaLight)
+			orbitalStatusNode("plan-active", 16, true, false, fireflyDark)
+			orbitalStatusNode("plan-done", 16, false, true, nebulaDark)
+			orbitalStatusNode("plan-idle", 13, false, false, nebulaLight)
 		})
 	}, 480, 180)
 	tt.Frame()
-	if !tt.FramePending() {
-		// Active plan node requests animation frames while ReduceMotion is false.
-		t.Fatalf("expected active orbitalStatusNode to request animation frames")
+	if _, scheduled := tt.NextTimer(); !tt.FrameRequested() && !scheduled {
+		t.Fatal("expected active orbitalStatusNode to schedule another frame")
 	}
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
-	tt.Frame()
-	if tt.FramePending() {
-		t.Fatalf("expected ReduceMotion orbitalStatusNode to settle to 0 FPS")
+	tt.Advance(2 * time.Second / 30)
+	if _, scheduled := tt.NextTimer(); tt.FrameRequested() || scheduled {
+		t.Fatal("expected ReduceMotion orbitalStatusNode to settle to 0 FPS")
 	}
 }
 
@@ -127,7 +126,7 @@ func TestSendMessageTrajectoryLaunchAndSettle(t *testing.T) {
 	v := s.session(s.selected)
 	v.timelineLoaded = true
 
-	tt := ui.NewTester(s.view, 1180, 760)
+	tt, viewContext := newUITesterWithContext(s.view, 1180, 760)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	tt.Frame()
@@ -135,13 +134,15 @@ func TestSendMessageTrajectoryLaunchAndSettle(t *testing.T) {
 		t.Fatalf("expected composerInputRect to be recorded after layout, got %+v", v.composerInputRect)
 	}
 
-	v.draft = "测试从输入框飞向消息位置的轨迹动画"
-	s.send(s.selected)
+	viewContext.Post(func() {
+		v.setDraft("测试从输入框飞向消息位置的轨迹动画")
+		s.send(s.selected)
+	})
+	tt.Frame()
 	if !v.sentMessage.hasOrigin || v.sentMessage.originRect.W <= 0 {
 		t.Fatalf("expected send to capture real composer originRect, got %+v", v.sentMessage)
 	}
 
-	tt.Frame()
 	tt.Advance(80 * time.Millisecond)
 	if !v.sentMessage.hasTarget || v.sentMessage.targetRect.W <= 0 {
 		t.Fatalf("expected destination bubble targetRect to be captured during flight, got %+v", v.sentMessage)
@@ -149,7 +150,7 @@ func TestSendMessageTrajectoryLaunchAndSettle(t *testing.T) {
 	if v.sentMessage.liveProg <= 0 || v.sentMessage.liveProg >= 1 {
 		t.Fatalf("expected mid-flight progress in (0,1), got %.3f", v.sentMessage.liveProg)
 	}
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatalf("expected trajectory animation to request frames while airborne")
 	}
 
@@ -160,15 +161,21 @@ func TestSendMessageTrajectoryLaunchAndSettle(t *testing.T) {
 	}
 
 	// 3. Verify sendNewSession preserves newComposerInputRect onto the newly created thread.
-	s.composingNew = true
-	s.newRuntime = "codex"
+	viewContext.Post(func() {
+		s.newRuntime = "codex"
+		s.rxInit().newRuntime.Set(s.newRuntime)
+		s.setComposingNew(true)
+	})
 	tt.Frame()
 	tt.Frame()
 	if s.newComposerInputRect.W <= 0 || s.newComposerInputRect.H <= 0 {
 		t.Fatalf("expected newComposerInputRect to be recorded, got %+v", s.newComposerInputRect)
 	}
-	s.newDraft = "新建会话的首条轨迹消息"
-	s.sendNewSession()
+	viewContext.Post(func() {
+		s.setNewComposerDraft("新建会话的首条轨迹消息")
+		s.sendNewSession()
+	})
+	tt.Frame()
 	if s.composingNew {
 		t.Fatalf("expected sendNewSession to transition into new thread")
 	}
@@ -262,12 +269,16 @@ func TestCoalesceConsecutiveSameFileEdits(t *testing.T) {
 	v := s.session(s.selected)
 	v.timelineLoaded = true
 	v.history = history
-	v.expanded["ed-c1"] = true
+	v.setExpanded("ed-c1", true)
 
 	p := resolvePalette("spring-missive", true, ui.Preferences{})
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).FillWidth().Padding(8).Children(func() {
-			s.v1StepRow(c, p, v, &stepRows[0])
+	step := ui.NewSignalFunc(stepRows[0], nil)
+	tt, viewContext := newUITesterWithContext(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Padding(8)).Children(func() {
+			ui.Dynamic(func() {
+				row := step.Get()
+				s.v1StepRow(p, v, &row)
+			})
 		})
 	}, 760, 480)
 	tt.Frame()
@@ -275,7 +286,9 @@ func TestCoalesceConsecutiveSameFileEdits(t *testing.T) {
 	if !strings.Contains(joined, "· 6 次修改") {
 		t.Fatalf("expected expanded merged edit row to show '· 6 次修改', texts=%q", joined)
 	}
-	stepRows[0].tools = append(stepRows[0].tools, mkEdit(12, "ed-c7", "/repo/internal/agent/codex.go", "oldG", "newG1", "completed"))
+	next := step.Peek()
+	next.tools = append(next.tools, mkEdit(12, "ed-c7", "/repo/internal/agent/codex.go", "oldG", "newG1", "completed"))
+	viewContext.Post(func() { step.Set(next) })
 	tt.Frame()
 	joined2 := strings.Join(tt.Texts(), " | ")
 	if !strings.Contains(joined2, "· 7 次修改") {
@@ -327,15 +340,15 @@ func TestIndentedTraceSegmentAndToolGroupDoNotClipRightMeta(t *testing.T) {
 	th, _ := s.current()
 	const containerW float32 = 720
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Width(containerW).Clip().Children(func() {
-			s.renderTimelineListRow(c, p, th, v, timelineListRow{
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(containerW), style.Overflow(style.Clip)).Children(func() {
+			s.renderTimelineListRow(p, th, v, timelineListRow{
 				kind:      timelineListContent,
 				key:       stepModel.key,
 				model:     &stepModel,
 				inSegment: true,
 			})
-			s.renderTimelineListRow(c, p, th, v, timelineListRow{
+			s.renderTimelineListRow(p, th, v, timelineListRow{
 				kind:      timelineListTool,
 				key:       groupModel.key + "/tool/rd-seg-1",
 				model:     &groupModel,
@@ -343,7 +356,7 @@ func TestIndentedTraceSegmentAndToolGroupDoNotClipRightMeta(t *testing.T) {
 				inSegment: true,
 			})
 		})
-	}, int(containerW), 320)
+	}, containerW, 320)
 	tt.Frame()
 
 	for _, want := range []string{"1.3s", "3.4s", "289 行"} {

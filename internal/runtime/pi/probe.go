@@ -278,7 +278,7 @@ func probePiRPC(ctx context.Context, resolved platform.ResolvedExecutable, agent
 	if agentDir != "" {
 		env = agent.BuildEnv(env, nil, []domain.EnvVar{{Key: "PI_CODING_AGENT_DIR", Value: agentDir}})
 	}
-	conn, err := openRPCConn(ctx, "", "", resolved, "", args, env)
+	conn, err := openRPCConn(ctx, "", "", nil, resolved, "", args, env)
 	if err != nil {
 		return nil, nil, err
 	}

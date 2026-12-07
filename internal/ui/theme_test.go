@@ -8,6 +8,7 @@ import (
 
 	"kephal/internal/domain"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -19,17 +20,17 @@ func TestNebulaThemeTokensAndLightContrast(t *testing.T) {
 		t.Fatal("nebula preset must set Nebula=true")
 	}
 	// R-05: Floating panels must be strictly opaque (alpha == 255).
-	if dark.PanelOpaque.A != 255 || dark.PanelOpaque != ui.RGB(20, 16, 44) {
+	if dark.PanelOpaque.A != 255 || dark.PanelOpaque != style.RGB(20, 16, 44) {
 		t.Fatalf("dark PanelOpaque must be opaque rgba(20,16,44,1), got %+v", dark.PanelOpaque)
 	}
-	if light.PanelOpaque.A != 255 || light.PanelOpaque != ui.Hex("#F3F2F8") {
+	if light.PanelOpaque.A != 255 || light.PanelOpaque != style.Hex("#F3F2F8") {
 		t.Fatalf("light PanelOpaque must be opaque #F3F2F8, got %+v", light.PanelOpaque)
 	}
 
 	// R-04: Light text contrast against #F3F2F8 must be >= 4.5:1.
 	checks := []struct {
 		name string
-		col  ui.Color
+		col  style.Color
 		min  float64
 	}{
 		{"Text", light.Text, 4.5},
@@ -75,7 +76,7 @@ func TestAgentColorHSL12SlotsAndCollisionShift(t *testing.T) {
 			t.Errorf("slot %d° light acc #%02X%02X%02X contrast = %.2f:1, want >= 5.0:1",
 				h, spec.Acc.R, spec.Acc.G, spec.Acc.B, cr)
 		}
-		want := ui.Hex(refHex[i])
+		want := style.Hex(refHex[i])
 		dr := math.Abs(float64(spec.Acc.R) - float64(want.R))
 		dg := math.Abs(float64(spec.Acc.G) - float64(want.G))
 		db := math.Abs(float64(spec.Acc.B) - float64(want.B))
@@ -101,13 +102,13 @@ func TestAgentColorHSL12SlotsAndCollisionShift(t *testing.T) {
 	}
 
 	// Official 3 exact tokens (R-09).
-	if c := agentColors("codex", true); c.Acc != ui.Hex("#2DD4A4") || c.Acc2 != ui.Hex("#10A37F") || c.Tile != ui.Hex("#0E211B") {
+	if c := agentColors("codex", true); c.Acc != style.Hex("#2DD4A4") || c.Acc2 != style.Hex("#10A37F") || c.Tile != style.Hex("#0E211B") {
 		t.Fatalf("codex dark colors mismatch: %+v", c)
 	}
-	if c := agentColors("claude", false); c.Acc != ui.Hex("#A64824") || c.Tile != ui.Hex("#FBEAE2") {
+	if c := agentColors("claude", false); c.Acc != style.Hex("#A64824") || c.Tile != style.Hex("#FBEAE2") {
 		t.Fatalf("claude light colors mismatch: %+v", c)
 	}
-	if c := agentColors("agy", true); c.Acc != ui.Hex("#7C9BFF") || !c.RainbowRim {
+	if c := agentColors("agy", true); c.Acc != style.Hex("#7C9BFF") || !c.RainbowRim {
 		t.Fatalf("agy dark colors mismatch: %+v", c)
 	}
 
@@ -136,7 +137,7 @@ func TestSpringMissiveThemeTokensAndContrast(t *testing.T) {
 
 	checks := []struct {
 		name string
-		col  ui.Color
+		col  style.Color
 		min  float64
 	}{
 		{"Text", light.Text, 4.5},
@@ -174,11 +175,11 @@ func TestGraphiteMonoThemeTokensContrastAndVisuals(t *testing.T) {
 		t.Fatalf("graphite PanelOpaque must be strictly opaque: light=%+v dark=%+v", light.PanelOpaque, dark.PanelOpaque)
 	}
 
-	checkContrast := func(mode string, pal palette, bgName string, bg ui.Color) {
+	checkContrast := func(mode string, pal palette, bgName string, bg style.Color) {
 		t.Helper()
 		for _, tc := range []struct {
 			name string
-			col  ui.Color
+			col  style.Color
 			min  float64
 		}{
 			{"Text", pal.Text, 4.5},

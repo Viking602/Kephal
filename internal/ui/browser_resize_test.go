@@ -255,15 +255,19 @@ func TestBrowserWorkspaceExpandCollapseDoesNotSpawnResizeClobberingGhost(t *test
 		Residency: browser.ResidencyState{Phase: browser.PhaseActive},
 	}}
 
-	rec := ui.NewRecorder(s.view, ui.RecorderOptions{
+	var post func(func())
+	rec := ui.NewRecorder(func() {
+		post = ui.Current().Post
+		s.view()
+	}, ui.RecorderOptions{
 		Width: 1981 * 2, Height: 1225 * 2, Scale: 2, Preferences: ui.Preferences{TextScale: 1},
 	})
 	defer rec.Close()
 	var elapsed time.Duration
-	rec.Frame(elapsed)
+	rec.Frame(elapsed, nil)
 	advance := func() {
 		elapsed += 16 * time.Millisecond
-		rec.Frame(elapsed)
+		rec.Frame(elapsed, nil)
 	}
 	for range 30 {
 		advance()
@@ -274,8 +278,8 @@ func TestBrowserWorkspaceExpandCollapseDoesNotSpawnResizeClobberingGhost(t *test
 	}
 
 	// Expand workspace to full stage width.
-	s.wsExpanded = true
-	rec.Frame(elapsed)
+	post(func() { s.setWsExpanded(true) })
+	rec.Frame(elapsed, nil)
 	for range 25 {
 		advance()
 	}
@@ -285,8 +289,8 @@ func TestBrowserWorkspaceExpandCollapseDoesNotSpawnResizeClobberingGhost(t *test
 	}
 
 	// Collapse back to docked: NO exit ghost may overwrite surfaceRect back to expandedW!
-	s.wsExpanded = false
-	rec.Frame(elapsed)
+	post(func() { s.setWsExpanded(false) })
+	rec.Frame(elapsed, nil)
 	for step := range 25 {
 		advance()
 		gotW := s.browserSurface.surfaceRect.W

@@ -3,6 +3,7 @@ package ui
 import (
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -17,63 +18,88 @@ type startupTransition struct {
 	fadingAt  time.Time
 }
 
-func (s *desktop) renderStartup(c *ui.Context, p palette) {
+func (s *desktop) renderStartup() {
 	startup := s.startup
 	if startup == nil {
 		return
 	}
-	now := c.Now()
-	if startup.enteredAt.IsZero() {
-		startup.enteredAt = now
-	}
+	c := ui.Current()
+	rx := s.rxInit()
+	shown := ui.NewSignal(true)
+	ui.Show(shown.Get, func() {
+		mark := ui.NewAnimated(0, ui.Animation{})
+		fade := ui.NewAnimated(0, ui.Animation{})
+		animate := func(progress *ui.Animated, elapsed, duration time.Duration, nonMotion bool) {
+			progress.Jump(clamp01(float32(elapsed) / float32(duration)))
+			if elapsed < duration {
+				progress.Animate(1, ui.Animation{Duration: duration - elapsed, Ease: ui.Linear, NonMotion: nonMotion})
+			}
+		}
 
-	reduceMotion := s.reduceMotion(c)
-	markElapsed := now.Sub(startup.enteredAt)
-	var remaining time.Duration
-	fade := float32(0)
-	if s.starting {
-		if !reduceMotion {
-			remaining = startupMarkDuration - markElapsed
+		type startupPhase struct {
+			waiting, reduceMotion, hidden, focused bool
 		}
-	} else {
-		if startup.fadingAt.IsZero() {
-			startup.fadingAt = now
-		}
-		duration := startupFadeDuration
-		if reduceMotion {
-			duration = startupReducedFadeDuration
-		}
-		elapsed := now.Sub(startup.fadingAt)
-		remaining = duration - elapsed
-		if remaining <= 0 || s.bgResumeSnap {
-			s.startup = nil
-			return
-		}
-		fade = easeOutCubic(float32(elapsed) / float32(duration))
-	}
-	if remaining > 0 {
-		// Limit full view builds while the workbench is coming into view.
-		c.After(min(remaining, time.Second/60))
-	}
+		ui.Watch(func() startupPhase {
+			return startupPhase{rx.starting.Get(), s.reduceMotionIn(c), rx.windowHidden.Get(), rx.windowFocused.Get()}
+		}, func(phase, _ startupPhase) {
+			now := c.Now()
+			if startup.enteredAt.IsZero() {
+				startup.enteredAt = now
+			}
+			if phase.reduceMotion {
+				mark.Jump(1)
+			} else {
+				animate(mark, now.Sub(startup.enteredAt), startupMarkDuration, false)
+			}
+			if phase.waiting {
+				return
+			}
+			if startup.fadingAt.IsZero() {
+				startup.fadingAt = now
+			}
+			if s.bgResumeSnap && !phase.hidden {
+				fade.Jump(1)
+				return
+			}
+			duration := startupFadeDuration
+			if phase.reduceMotion {
+				duration = startupReducedFadeDuration
+			}
+			animate(fade, now.Sub(startup.fadingAt), duration, phase.reduceMotion)
+		})
+		ui.Watch(fade.Get, func(progress, _ float32) {
+			if progress >= 1 {
+				s.startup = nil
+				shown.Set(false)
+			}
+		})
 
-	// Fade the mark first to keep the emerging conversation readable.
-	markOpacity, markY := 1-clamp01(fade*1.6), float32(0)
-	if !reduceMotion {
-		entrance := easeOutCubic(float32(markElapsed) / float32(startupMarkDuration))
-		markOpacity *= 0.60 + 0.40*entrance
-		markY = 9*(1-entrance) - 7*fade
-	}
-
-	layer := ui.Column(c.Key("startup-transition")).Absolute().Top(0).Bottom(0).Left(0).Right(0).
-		ZIndex(1000).Center().Background(p.Canvas).Opacity(1 - fade).IgnoreInput(!s.starting)
-	if s.starting {
-		layer.DragWindow()
-	}
-	layer.Children(func() {
-		ui.Column(c.Key("startup-mark")).AlignItems(ui.Center).Gap(14).Opacity(markOpacity).Translate(0, markY).
-			Children(func() {
-				kephalBrandMark(c, p, 44)
-				ui.Text(c, s.tr("Loading…")).FontSize(13).FontWeight(500).TextColor(p.TextMuted)
+		fadeProgress := func() float32 { return easeOutCubic(fade.Get()) }
+		markProgress := func() float32 { return easeOutCubic(mark.Get()) }
+		ui.Column().Key("startup-transition").Style(
+			style.Position(style.Absolute), style.Top(0), style.Bottom(0), style.Left(0), style.Right(0),
+			style.ZIndex(1000), style.Align(style.Center), style.Justify(style.Center),
+			style.Background(func() style.Color { return s.pal().Canvas }),
+			ui.LiveOpacity(func() float32 { return 1 - fadeProgress() }),
+		).IgnoreInput(func() bool { return !rx.starting.Get() }).DragWindow().Children(func() {
+			ui.Column().Key("startup-mark").Style(
+				style.Align(style.Center), style.Gap(14),
+				ui.LiveOpacity(func() float32 {
+					return (0.60 + 0.40*markProgress()) * (1 - clamp01(fadeProgress()*1.6))
+				}),
+				ui.LivePose(func() style.Transform {
+					if s.reduceMotionIn(c) {
+						return style.Transform{}
+					}
+					return style.Transform{Y: 9*(1-markProgress()) - 7*fadeProgress()}
+				}),
+			).Children(func() {
+				kephalBrandMarkReactive(s.pal, 44)
+				ui.Text(s.trSig("Loading…")).Style(
+					style.FontSize(13), style.FontWeight(500),
+					style.TextColor(func() style.Color { return s.pal().TextMuted }),
+				)
 			})
+		})
 	})
 }

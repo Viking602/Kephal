@@ -9,6 +9,7 @@ import (
 	"kephal/internal/domain"
 	"kephal/internal/workspace"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -51,8 +52,10 @@ func TestImageViewerSharedMorphExpandChromeStagingAndShrinkBack(t *testing.T) {
 					s.snapshot.Threads[i].Worktree = dir
 				}
 			}
-			pv := s.panel(s.selected)
-			pv.files = []workspace.FileNode{{Name: "hero-shot.png", Path: "hero-shot.png"}}
+			s.panels[s.selected] = &panelView{
+				dir:   ".",
+				files: []workspace.FileNode{{Name: "hero-shot.png", Path: "hero-shot.png"}},
+			}
 			s.openFile(s.selected, "hero-shot.png")
 
 			latest := observeImageViewerMorph(t)
@@ -68,27 +71,30 @@ func TestImageViewerSharedMorphExpandChromeStagingAndShrinkBack(t *testing.T) {
 			}
 
 			// Click inline preview image to expand into full-screen lightbox.
-			tt.ClickAt(origEntry.Rect.X+origEntry.Rect.W*0.5, origEntry.Rect.Y+origEntry.Rect.H*0.5)
+			tt.ClickAt(origEntry.Rect.Center())
 			if !s.imageViewer.open {
 				t.Fatal("expected image viewer open after clicking preview")
 			}
-			// Frame 0 of open morph: starts right on thumbnail center & radius with chrome hidden.
+			// The first rendered frame is already one tick into the morph.
 			if !latest.HasOrigin || !latest.MorphActive {
 				t.Fatalf("expected active shared-element open morph, got %+v", *latest)
 			}
-			if latest.K > 0.05 || latest.ChromeAlpha != 0 {
-				t.Fatalf("expected frame-0 K near 0 and chrome hidden (0), got K=%.3f chrome=%.3f", latest.K, latest.ChromeAlpha)
+			if latest.K >= 0.48 || latest.ChromeAlpha != 0 {
+				t.Fatalf("expected early progress and hidden chrome, got K=%.3f chrome=%.3f", latest.K, latest.ChromeAlpha)
 			}
 			fitCenterX := latest.FitRect.X + latest.FitRect.W*0.5
 			fitCenterY := latest.FitRect.Y + latest.FitRect.H*0.5
 			origCenterX := origEntry.Rect.X + origEntry.Rect.W*0.5
 			origCenterY := origEntry.Rect.Y + origEntry.Rect.H*0.5
-			if absF32((fitCenterX+latest.TranslateX)-origCenterX) > 1.0 || absF32((fitCenterY+latest.TranslateY)-origCenterY) > 1.0 {
-				t.Fatalf("frame-0 morph center misaligned with thumbnail: got=(%.1f,%.1f) want=(%.1f,%.1f)",
-					fitCenterX+latest.TranslateX, fitCenterY+latest.TranslateY, origCenterX, origCenterY)
+			wantX := origCenterX + (fitCenterX-origCenterX)*latest.K
+			wantY := origCenterY + (fitCenterY-origCenterY)*latest.K
+			if absF32(fitCenterX+latest.TranslateX-wantX) > 1 || absF32(fitCenterY+latest.TranslateY-wantY) > 1 {
+				t.Fatalf("opening morph center off trajectory: got=(%.1f,%.1f) want=(%.1f,%.1f)",
+					fitCenterX+latest.TranslateX, fitCenterY+latest.TranslateY, wantX, wantY)
 			}
-			if absF32(latest.ScreenRadius-10) > 0.2 {
-				t.Fatalf("expected frame-0 screen radius 10, got %.2f", latest.ScreenRadius)
+			wantRadius := 10 + (viewerTargetRadius-10)*latest.K
+			if absF32(latest.ScreenRadius-wantRadius) > 0.2 {
+				t.Fatalf("expected opening screen radius %.2f, got %.2f", wantRadius, latest.ScreenRadius)
 			}
 			if !s.isImageOriginHidden(originKey, false) {
 				t.Fatal("source thumbnail should hide its duplicate bitmap while lightbox is active")
@@ -96,8 +102,8 @@ func TestImageViewerSharedMorphExpandChromeStagingAndShrinkBack(t *testing.T) {
 
 			// Advance mid-flight: chrome must stay 0 before K crosses 0.48, then fade in cleanly.
 			sawChromeFadeIn := false
-			for elapsed := time.Duration(0); tt.FramePending() && elapsed < 500*time.Millisecond; elapsed += 16 * time.Millisecond {
-				tt.Advance(16 * time.Millisecond)
+			for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 500*time.Millisecond; elapsed += 16 * time.Millisecond {
+				tt.Frame()
 				if latest.MorphActive {
 					if latest.K < 0.47 && latest.ChromeAlpha > 0.001 {
 						t.Fatalf("chrome appeared too early at K=%.3f (chrome=%.3f)", latest.K, latest.ChromeAlpha)
@@ -110,7 +116,7 @@ func TestImageViewerSharedMorphExpandChromeStagingAndShrinkBack(t *testing.T) {
 			if !sawChromeFadeIn {
 				t.Fatal("expected chrome to fade in progressively after displacement passed ~48%")
 			}
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatal("image viewer open morph did not settle strictly to 0 FPS")
 			}
 			if latest.K != 1 || latest.Scale != 1 || latest.TranslateX != 0 || latest.TranslateY != 0 ||
@@ -136,8 +142,8 @@ func TestImageViewerSharedMorphExpandChromeStagingAndShrinkBack(t *testing.T) {
 			}
 
 			settleTesterFrames(tt, 400*time.Millisecond)
-			if tt.FramePending() || latest.Closing || latest.MorphActive {
-				t.Fatalf("close morph did not settle cleanly to 0 FPS: pending=%v snap=%+v", tt.FramePending(), *latest)
+			if tt.FrameRequested() || latest.Closing || latest.MorphActive {
+				t.Fatalf("close morph did not settle cleanly to 0 FPS: pending=%v snap=%+v", tt.FrameRequested(), *latest)
 			}
 			if s.isImageOriginHidden(originKey, false) {
 				t.Fatal("source thumbnail must reappear cleanly after close lands")
@@ -168,12 +174,12 @@ func TestImageViewerGalleryNavigateShrinksBackToSecondThumbnail(t *testing.T) {
 	}
 
 	latest := observeImageViewerMorph(t)
-	tt := ui.NewTester(func(c *ui.Context) {
-		_, p := s.applyTheme(c)
-		ui.Box(c).Fill().Padding(40).AlignItems(ui.Start).Children(func() {
-			s.messageAttachmentGrid(c, p, "gal-test", atts)
+	tt := ui.NewTester(func() {
+		s.initViewReactive(ui.Current())
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(40), style.Align(style.Start)).Children(func() {
+			s.messageAttachmentGrid(s.palPeek(), "gal-test", atts)
 		})
-		s.imageViewerOverlay(c, p)
+		s.imageViewerOverlay()
 	}, 960, 640)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
@@ -201,8 +207,8 @@ func TestImageViewerGalleryNavigateShrinksBackToSecondThumbnail(t *testing.T) {
 		t.Fatalf("expected right-arrow gallery slide entering from +X, got %+v", *latest)
 	}
 	settleTesterFrames(tt, 300*time.Millisecond)
-	if tt.FramePending() || s.imageViewer.index != 1 {
-		t.Fatalf("expected settled gallery at index 1, pending=%v idx=%d", tt.FramePending(), s.imageViewer.index)
+	if tt.FrameRequested() || s.imageViewer.index != 1 {
+		t.Fatalf("expected settled gallery at index 1, pending=%v idx=%d", tt.FrameRequested(), s.imageViewer.index)
 	}
 
 	// Press Left arrow -> reverse directional slide from left (-X), then return to index 1.
@@ -224,8 +230,8 @@ func TestImageViewerGalleryNavigateShrinksBackToSecondThumbnail(t *testing.T) {
 		t.Fatalf("expected shrink-back target to be thumbnail #2 (%+v), got %+v", r2, latest.OriginRect)
 	}
 	settleTesterFrames(tt, 400*time.Millisecond)
-	if tt.FramePending() || latest.Closing {
-		t.Fatalf("shrink-back to thumbnail #2 did not settle to 0 FPS: pending=%v snap=%+v", tt.FramePending(), *latest)
+	if tt.FrameRequested() || latest.Closing {
+		t.Fatalf("shrink-back to thumbnail #2 did not settle to 0 FPS: pending=%v snap=%+v", tt.FrameRequested(), *latest)
 	}
 }
 
@@ -246,12 +252,12 @@ func TestImageViewerMidFlightInterruptAndZoomedFallback(t *testing.T) {
 	}
 
 	latest := observeImageViewerMorph(t)
-	tt := ui.NewTester(func(c *ui.Context) {
-		_, p := s.applyTheme(c)
-		ui.Box(c).Fill().Padding(40).AlignItems(ui.Start).Children(func() {
-			s.messageAttachmentGrid(c, p, "int-test", atts)
+	tt := ui.NewTester(func() {
+		s.initViewReactive(ui.Current())
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(40), style.Align(style.Start)).Children(func() {
+			s.messageAttachmentGrid(s.palPeek(), "int-test", atts)
 		})
-		s.imageViewerOverlay(c, p)
+		s.imageViewerOverlay()
 	}, 960, 640)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
@@ -261,14 +267,15 @@ func TestImageViewerMidFlightInterruptAndZoomedFallback(t *testing.T) {
 	if err := tt.Click("interrupt.png"); err != nil {
 		t.Fatalf("click thumb: %v", err)
 	}
-	tt.Advance(48 * time.Millisecond)
+	tt.Advance(16 * time.Millisecond)
 	midOpenK := latest.K
 	if midOpenK <= 0.1 || midOpenK >= 0.95 {
 		t.Fatalf("expected mid-flight open K in (0.1, 0.95) at 48ms, got %.3f", midOpenK)
 	}
 	tt.Key(0, ui.KeyEscape)
-	if !latest.Closing || latest.K < midOpenK-0.05 || latest.K > 0.78 {
-		t.Fatalf("mid-open Escape should take over from live K (around %.3f, << 1.0), got closing=%v K=%.3f", midOpenK, latest.Closing, latest.K)
+	if !latest.Closing || absF32(s.imageViewer.morphFromK-midOpenK) > 0.05 || latest.K <= 0 || latest.K > midOpenK {
+		t.Fatalf("mid-open Escape should start closing from live K %.3f, got closing=%v start=%.3f K=%.3f",
+			midOpenK, latest.Closing, s.imageViewer.morphFromK, latest.K)
 	}
 
 	// 2. Interrupt mid-close by clicking the thumbnail again -> takes over cleanly without locking input.
@@ -293,8 +300,8 @@ func TestImageViewerMidFlightInterruptAndZoomedFallback(t *testing.T) {
 		t.Fatalf("fallback close must not translate off-center, got (%.1f,%.1f)", latest.TranslateX, latest.TranslateY)
 	}
 	settleTesterFrames(tt, 400*time.Millisecond)
-	if tt.FramePending() || latest.Closing {
-		t.Fatalf("fallback close did not settle to 0 FPS: pending=%v snap=%+v", tt.FramePending(), *latest)
+	if tt.FrameRequested() || latest.Closing {
+		t.Fatalf("fallback close did not settle to 0 FPS: pending=%v snap=%+v", tt.FrameRequested(), *latest)
 	}
 }
 
@@ -310,28 +317,25 @@ func TestImageViewerMissingImageAndReduceMotion150msFade(t *testing.T) {
 		s.snapshot.Approvals = nil
 		s.prefs.ReduceMotion = false
 		latest := observeImageViewerMorph(t)
-		tt := ui.NewTester(func(c *ui.Context) {
-			_, p := s.applyTheme(c)
-			s.imageViewerOverlay(c, p)
-		}, 900, 600)
+		tt, c := newTesterWithContext(s.imageViewerOverlay, 900, 600)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Frame()
 
-		s.openImageFile(filepath.Join(dir, "does-not-exist.png"), "missing.png")
+		c.Post(func() { s.openImageFile(filepath.Join(dir, "does-not-exist.png"), "missing.png") })
 		tt.Frame()
 		settleTesterFrames(tt, 500*time.Millisecond)
 		if !tt.HasText(s.tr("Unable to load image")) {
 			t.Fatalf("expected missing image error notice, texts=%v", tt.Texts())
 		}
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("missing image state did not settle to 0 FPS")
 		}
-		s.closeImageViewer()
+		c.Post(s.closeImageViewer)
 		tt.Frame()
 		settleTesterFrames(tt, 300*time.Millisecond)
-		if tt.FramePending() || s.imageViewer.open || s.imageViewer.morphClosing {
+		if tt.FrameRequested() || s.imageViewer.open || s.imageViewer.morphClosing {
 			t.Fatalf("missing image close did not settle cleanly: pending=%v open=%v closing=%v",
-				tt.FramePending(), s.imageViewer.open, s.imageViewer.morphClosing)
+				tt.FrameRequested(), s.imageViewer.open, s.imageViewer.morphClosing)
 		}
 		_ = latest
 	})
@@ -351,14 +355,13 @@ func TestImageViewerMissingImageAndReduceMotion150msFade(t *testing.T) {
 				{ID: "rm2", Name: "rm2.png", Path: img2, MIMEType: "image/png"},
 			}
 			latest := observeImageViewerMorph(t)
-			tt := ui.NewTester(func(c *ui.Context) {
-				_, p := s.applyTheme(c)
-				ui.Box(c).Fill().Padding(32).AlignItems(ui.Start).Children(func() {
-					s.messageAttachmentGrid(c, p, "rm-gal", atts)
+			tt := ui.NewTesterWith(func() {
+				s.initViewReactive(ui.Current())
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(32), style.Align(style.Start)).Children(func() {
+					s.messageAttachmentGrid(s.palPeek(), "rm-gal", atts)
 				})
-				s.imageViewerOverlay(c, p)
-			}, 900, 600)
-			tt.SetPreferences(ui.Preferences{ReduceMotion: mode == "os-pref", TextScale: 1})
+				s.imageViewerOverlay()
+			}, 900, 600, ui.TesterOptions{ReduceMotion: mode == "os-pref", Preferences: ui.Preferences{TextScale: 1}})
 			tt.Frame()
 
 			if err := tt.Click("rm1.png"); err != nil {
@@ -373,8 +376,8 @@ func TestImageViewerMissingImageAndReduceMotion150msFade(t *testing.T) {
 				t.Fatalf("expected ~150ms fade under ReduceMotion at 64ms, got alpha=%.3f", latest.BackdropAlpha)
 			}
 			settleTesterFrames(tt, 250*time.Millisecond)
-			if tt.FramePending() || latest.BackdropAlpha != 1 {
-				t.Fatalf("ReduceMotion open fade did not settle: pending=%v snap=%+v", tt.FramePending(), *latest)
+			if tt.FrameRequested() || latest.BackdropAlpha != 1 {
+				t.Fatalf("ReduceMotion open fade did not settle: pending=%v snap=%+v", tt.FrameRequested(), *latest)
 			}
 
 			// Gallery Right under ReduceMotion: zero X offset, pure fade.
@@ -392,8 +395,8 @@ func TestImageViewerMissingImageAndReduceMotion150msFade(t *testing.T) {
 				t.Fatalf("ReduceMotion close must have zero displacement/scale, got %+v", *latest)
 			}
 			settleTesterFrames(tt, 250*time.Millisecond)
-			if tt.FramePending() || latest.Closing {
-				t.Fatalf("ReduceMotion close did not settle to 0 FPS: pending=%v snap=%+v", tt.FramePending(), *latest)
+			if tt.FrameRequested() || latest.Closing {
+				t.Fatalf("ReduceMotion close did not settle to 0 FPS: pending=%v snap=%+v", tt.FrameRequested(), *latest)
 			}
 		})
 	}
@@ -413,12 +416,12 @@ func TestImageViewerKeyboardFocusOpenAndRestoreOnEscape(t *testing.T) {
 		{ID: "kf1", Name: "kbd-focus.png", Path: img, MIMEType: "image/png"},
 	}
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		_, p := s.applyTheme(c)
-		ui.Box(c).Fill().Padding(32).AlignItems(ui.Start).Children(func() {
-			s.messageAttachmentGrid(c, p, "kf-gal", atts)
+	tt := ui.NewTester(func() {
+		s.initViewReactive(ui.Current())
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(32), style.Align(style.Start)).Children(func() {
+			s.messageAttachmentGrid(s.palPeek(), "kf-gal", atts)
 		})
-		s.imageViewerOverlay(c, p)
+		s.imageViewerOverlay()
 	}, 900, 600)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
@@ -466,15 +469,16 @@ func TestImageViewerRenderedFrameAlignsWithThumbnailOrigin(t *testing.T) {
 	}
 
 	latest := observeImageViewerMorph(t)
-	tt := ui.NewTester(func(c *ui.Context) {
-		_, p := s.applyTheme(c)
-		ui.Box(c).Fill().Background(p.Canvas).Children(func() {
+	tt := ui.NewTester(func() {
+		s.initViewReactive(ui.Current())
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill),
+			style.Background(s.palColor(func(p palette) style.Color { return p.Canvas }))).Children(func() {
 			// Position thumbnail far off-center (top-right, like a user chat bubble).
-			ui.Box(c).Absolute().Left(760).Top(84).Children(func() {
-				s.messageAttachmentGrid(c, p, "offc", atts)
+			ui.Box().Style(style.Position(style.Absolute), style.Left(760), style.Top(84)).Children(func() {
+				s.messageAttachmentGrid(s.palPeek(), "offc", atts)
 			})
 		})
-		s.imageViewerOverlay(c, p)
+		s.imageViewerOverlay()
 	}, 1280, 800)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
@@ -489,27 +493,31 @@ func TestImageViewerRenderedFrameAlignsWithThumbnailOrigin(t *testing.T) {
 	origCX, origCY := origR.X+origR.W*0.5, origR.Y+origR.H*0.5
 
 	// Open by clicking the off-center thumbnail.
-	tt.ClickAt(origCX, origCY)
+	tt.ClickAt(ui.Point{X: origCX, Y: origCY})
 	if !s.imageViewer.open || !latest.MorphActive || !latest.HasOrigin {
 		t.Fatalf("expected active open morph with origin, open=%v snap=%+v", s.imageViewer.open, *latest)
 	}
 	saveShotIfRequested(t, "iv-morph-frame0", tt.Image())
 
-	// 1. Verify ACTUAL transformed image bounds at frame 0 (K=0) coincide with thumbnail rect!
-	// (Before fixing Scale-before-Translate, MyGo multiplied translation by morphScale, leaving
-	// the drawn image ~180px off from the thumbnail.)
+	// 1. The click advances a frame. Check that its rendered bounds follow the
+	// trajectory from the thumbnail at the progress reported for that frame.
 	imgNode, ok := tt.AccessByRole(ui.RoleImage, "offcenter-shot.png")
 	if !ok {
 		t.Fatalf("expected lightbox RoleImage node, access=%+v", tt.AccessAll())
 	}
 	b0 := imgNode.Bounds
-	if absF32(b0.X-origR.X) > 2.5 || absF32(b0.Y-origR.Y) > 2.5 || absF32(b0.W-origR.W) > 2.5 || absF32(b0.H-origR.H) > 2.5 {
-		t.Fatalf("frame-0 rendered image bounds do not coincide with thumbnail: rendered=%+v thumbnail=%+v snap=%+v",
-			b0, origR, *latest)
+	fit := latest.FitRect
+	k := latest.K
+	wantCX := origCX + (fit.Center().X-origCX)*k
+	wantCY := origCY + (fit.Center().Y-origCY)*k
+	wantW := origR.W + (fit.W-origR.W)*k
+	wantH := origR.H + (fit.H-origR.H)*k
+	if absF32(b0.Center().X-wantCX) > 2.5 || absF32(b0.Center().Y-wantCY) > 2.5 ||
+		absF32(b0.W-wantW) > 2.5 || absF32(b0.H-wantH) > 2.5 {
+		t.Fatalf("first rendered image bounds off trajectory: rendered=%+v thumbnail=%+v snap=%+v", b0, origR, *latest)
 	}
 
-	// 2. Verify actual rasterized magenta pixels on frame 0 are centered identically on the
-	// thumbnail (writeSamplePNG draws a small dark border around the outer edge of the bitmap).
+	// 2. Verify the magenta pixels in that frame follow the same center.
 	shot := tt.Image()
 	minX, minY := shot.Bounds().Max.X, shot.Bounds().Max.Y
 	maxX, maxY := -1, -1
@@ -538,9 +546,9 @@ func TestImageViewerRenderedFrameAlignsWithThumbnailOrigin(t *testing.T) {
 	}
 	pixCX := float32(minX+maxX+1) * 0.5
 	pixCY := float32(minY+maxY+1) * 0.5
-	if absF32(pixCX-origCX) > 2.0 || absF32(pixCY-origCY) > 2.0 {
-		t.Fatalf("frame-0 rasterized image center (%.1f,%.1f) misaligned with thumbnail center (%.1f,%.1f), pixRect=[%d,%d..%d,%d] thumb=%+v",
-			pixCX, pixCY, origCX, origCY, minX, minY, maxX+1, maxY+1, origR)
+	if absF32(pixCX-wantCX) > 2.0 || absF32(pixCY-wantCY) > 2.0 {
+		t.Fatalf("first rasterized image center (%.1f,%.1f) off trajectory (%.1f,%.1f), pixRect=[%d,%d..%d,%d] thumb=%+v",
+			pixCX, pixCY, wantCX, wantCY, minX, minY, maxX+1, maxY+1, origR)
 	}
 
 	// 3. Mid-flight open: rendered center must sit on exact straight line from thumbnail to fitRect.

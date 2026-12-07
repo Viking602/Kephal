@@ -40,7 +40,7 @@ func TestSidebarFilterAndSelectionScrollWithSessions(t *testing.T) {
 			if selected.H == 0 || !s.sidebarGlideActive {
 				t.Fatal("selected session highlight missing before scrolling")
 			}
-			tt.Scroll(filter.X+filter.W/2, filter.Y+80, 0, 220)
+			tt.Scroll(ui.Point{X: filter.X + filter.W/2, Y: filter.Y + 80}, 0, 220)
 			tt.Frame()
 			offscreen := s.sidebarRowRects[s.selected]
 			if offscreen.Y+offscreen.H >= filter.Y || selected.Y-offscreen.Y < 219 {
@@ -49,7 +49,7 @@ func TestSidebarFilterAndSelectionScrollWithSessions(t *testing.T) {
 			if bounds, visible := tt.Find("仅看运行中"); visible && bounds.Y >= filter.Y {
 				t.Fatal("running filter stayed at the top while the sessions scrolled")
 			}
-			tt.Scroll(filter.X+filter.W/2, filter.Y+80, 0, -220)
+			tt.Scroll(ui.Point{X: filter.X + filter.W/2, Y: filter.Y + 80}, 0, -220)
 			if bounds, visible := tt.Find("仅看运行中"); !visible || bounds.Y != filter.Y {
 				t.Fatal("running filter did not return to its original position")
 			}
@@ -90,7 +90,7 @@ func TestNebulaSidebarRunningToIdleTransition(t *testing.T) {
 		{Seq: 2, ID: "sba-rs", RunID: "sb-anim-run", Kind: "reasoning", Title: "Thinking", Status: "inProgress", Text: "正在扫描工作区目录结构"},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	tt.Advance(400 * time.Millisecond)
@@ -100,22 +100,27 @@ func TestNebulaSidebarRunningToIdleTransition(t *testing.T) {
 	}
 
 	// Transition Running -> Completed: must animate smoothly across frames (not snap in 1 frame).
-	s.snapshot.Runs[0].State = domain.Completed
-	s.snapshot.Runs[0].FinishedAt = now
-	v.history[1].Status = "completed"
-	v.history = append(v.history, domain.Entry{
-		Seq: 3, ID: "sba-asst", RunID: "sb-anim-run", Kind: "assistant", Title: "Codex", Status: "completed", Text: "扫描完成。",
+	reasoning := v.history[1]
+	reasoning.Status = "completed"
+	viewContext.Post(func() {
+		s.snapshot.Runs[0].State = domain.Completed
+		s.snapshot.Runs[0].FinishedAt = now
+		s.runsChanged()
+		s.syncRunsSignals()
+		mergeUITestHistory(v, "", reasoning, domain.Entry{
+			Seq: 3, ID: "sba-asst", RunID: "sb-anim-run", Kind: "assistant", Title: "Codex", Status: "completed", Text: "扫描完成。",
+		})
 	})
 	tt.Frame()
 	tt.Advance(90 * time.Millisecond)
 
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected Nebula sidebar Running -> Idle transition to keep animating at 90ms")
 	}
 
 	// Settle after smooth ink reveal + fold transition completes -> strictly 0 FPS.
 	tt.Advance(1600 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected Nebula sidebar transition to settle cleanly to 0 FPS")
 	}
 	if !tt.HasText("进行中 · 0") {
@@ -128,11 +133,11 @@ func TestNebulaSidebarRunningToIdleTransition(t *testing.T) {
 	}
 	tt.Frame()
 	tt.Advance(90 * time.Millisecond)
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected toggling 仅看运行中 to animate smoothly at 90ms")
 	}
 	tt.Advance(600 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected 仅看运行中 toggle to settle cleanly to 0 FPS")
 	}
 	if err := tt.Click("仅看运行中"); err != nil {
@@ -142,17 +147,21 @@ func TestNebulaSidebarRunningToIdleTransition(t *testing.T) {
 	tt.Advance(600 * time.Millisecond)
 
 	// Transition back Idle -> Running: must also animate smoothly.
-	s.snapshot.Runs = append(s.snapshot.Runs, domain.Run{
-		ID:        "sb-anim-run-2",
-		ThreadID:  thID,
-		Kind:      "agent",
-		State:     domain.Running,
-		CreatedAt: now,
-		StartedAt: now,
+	viewContext.Post(func() {
+		s.snapshot.Runs = append(s.snapshot.Runs, domain.Run{
+			ID:        "sb-anim-run-2",
+			ThreadID:  thID,
+			Kind:      "agent",
+			State:     domain.Running,
+			CreatedAt: now,
+			StartedAt: now,
+		})
+		s.runsChanged()
+		s.syncRunsSignals()
 	})
 	tt.Frame()
 	tt.Advance(90 * time.Millisecond)
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected Nebula sidebar Idle -> Running transition to animate at 90ms")
 	}
 }
@@ -185,8 +194,11 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 		{Seq: 2, ID: "tm-rs", RunID: runID, Kind: "reasoning", Title: "Thinking", Status: "inProgress", StartedAt: now.Add(-3 * time.Second), Text: "Checking current workspace"},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
-	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	var viewContext *ui.Context
+	tt := ui.NewTesterWith(func() {
+		viewContext = ui.Current()
+		s.view()
+	}, 1280, 820, ui.TesterOptions{Now: now, Preferences: ui.Preferences{TextScale: 1}})
 	tt.Frame()
 	tt.Advance(240 * time.Millisecond)
 	if !tt.HasText("思考中") || !tt.HasText("Checking current workspace") || !tt.HasText("中断") {
@@ -199,12 +211,16 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 
 	// 1. Reasoning finishes (staying visible inline!) and rapid consecutive commands arrive (rg -> git status --short).
 	//    Tool steps fold cleanly below the reasoning block and morph after the 320ms anti-strobe dwell.
-	v.history[1].Status = "completed"
-	v.history[1].EndedAt = tt.Now()
-	v.history = append(v.history,
-		domain.Entry{Seq: 3, ID: "tm-rg", RunID: runID, Kind: "tool", Title: `Shell · rg -n "traceRow" internal/ui`, Status: "completed (0)", StartedAt: tt.Now().Add(-500 * time.Millisecond), EndedAt: tt.Now(), Text: "a.go:1:x\n"},
-		domain.Entry{Seq: 4, ID: "tm-g1", RunID: runID, Kind: "tool", Title: "Shell · git status --short", Status: "inProgress", StartedAt: tt.Now()},
-	)
+	reasoning := v.history[1]
+	reasoning.Status = "completed"
+	reasoning.EndedAt = viewContext.Now()
+	viewContext.Post(func() {
+		now := viewContext.Now()
+		mergeUITestHistory(v, runID, reasoning,
+			domain.Entry{Seq: 3, ID: "tm-rg", RunID: runID, Kind: "tool", Title: `Shell · rg -n "traceRow" internal/ui`, Status: "completed (0)", StartedAt: now.Add(-500 * time.Millisecond), EndedAt: now, Text: "a.go:1:x\n"},
+			domain.Entry{Seq: 4, ID: "tm-g1", RunID: runID, Kind: "tool", Title: "Shell · git status --short", Status: "inProgress", StartedAt: now},
+		)
+	})
 	tt.Frame()
 	tt.Advance(360 * time.Millisecond)
 	if !tt.HasText("Checking current workspace") {
@@ -222,8 +238,10 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 	}
 
 	// 2. Complete git status -> during 100ms inter-command gap, live bar holds calmly without strobing to 思考中.
-	v.history[3].Status = "completed (0)"
-	v.history[3].EndedAt = tt.Now()
+	status := v.history[3]
+	status.Status = "completed (0)"
+	status.EndedAt = viewContext.Now()
+	viewContext.Post(func() { mergeUITestHistory(v, runID, status) })
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
 	if !tt.HasText("正在查 git") || !tt.HasText("调用了 2 个工具") {
@@ -232,9 +250,11 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 
 	// 3. Start git diff 100ms later -> after 320ms dwell, bar smoothly transitions in-place to 3 tools
 	//    with ZERO vertical jump across the command switch!
-	v.history = append(v.history,
-		domain.Entry{Seq: 5, ID: "tm-g2", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat", Status: "inProgress", StartedAt: tt.Now()},
-	)
+	viewContext.Post(func() {
+		mergeUITestHistory(v, runID, domain.Entry{
+			Seq: 5, ID: "tm-g2", RunID: runID, Kind: "tool", Title: "Shell · git diff --stat", Status: "inProgress", StartedAt: viewContext.Now(),
+		})
+	})
 	tt.Frame()
 	tt.Advance(360 * time.Millisecond)
 	if !tt.HasText("正在查 git") || !tt.HasText("调用了 3 个工具") || tt.HasText("diff --stat") {
@@ -271,8 +291,10 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 
 	// 5. Complete git diff: hold the tool verb during the 420ms anti-strobe dwell,
 	// then flip to 思考中 in place without losing the tool count or stop control.
-	v.history[4].Status = "completed (0)"
-	v.history[4].EndedAt = tt.Now()
+	diff := v.history[4]
+	diff.Status = "completed (0)"
+	diff.EndedAt = viewContext.Now()
+	viewContext.Post(func() { mergeUITestHistory(v, runID, diff) })
 	tt.Frame()
 	tt.Advance(360 * time.Millisecond)
 	if !tt.HasText("正在查 git") || !tt.HasText("调用了 3 个工具") {
@@ -290,14 +312,18 @@ func TestLiveTraceCommandSwitchingSmoothMotion(t *testing.T) {
 	}
 
 	// 6. Run completes -> work bar morphs in-place to settled receipt and settles strictly to 0 FPS.
-	s.snapshot.Runs[0].State = domain.Completed
-	s.snapshot.Runs[0].FinishedAt = tt.Now()
-	v.history = append(v.history, domain.Entry{
-		Seq: 6, ID: "tm-asst", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "已核对改动。",
+	viewContext.Post(func() {
+		s.snapshot.Runs[0].State = domain.Completed
+		s.snapshot.Runs[0].FinishedAt = viewContext.Now()
+		s.runsChanged()
+		s.syncRunsSignals()
+		mergeUITestHistory(v, "", domain.Entry{
+			Seq: 6, ID: "tm-asst", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "已核对改动。",
+		})
 	})
 	tt.Frame()
 	tt.Advance(1600 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected completed trace to settle strictly to 0 FPS")
 	}
 }
@@ -368,9 +394,9 @@ func TestNebulaSidebarMacOSWordmarkFullyVisible(t *testing.T) {
 				if okDiv {
 					cx := splitDiv.Bounds.X + splitDiv.Bounds.W/2
 					cy := splitDiv.Bounds.Y + splitDiv.Bounds.H/2
-					tt.Press(cx, cy)
-					tt.Move(cx-120, cy)
-					tt.Release(cx-120, cy)
+					tt.Press(ui.Point{X: cx, Y: cy}, 0)
+					tt.MoveTo(ui.Point{X: cx - 120, Y: cy})
+					tt.Release(ui.Point{X: cx - 120, Y: cy})
 					tt.Frame()
 					if s.prefs.Sidebar < sidebarMinWidth {
 						t.Fatalf("dragging divider left must not shrink sidebar below %.0f, got %.1f", sidebarMinWidth, s.prefs.Sidebar)
@@ -486,22 +512,19 @@ func TestSettingsModalScalesWithWindowSize(t *testing.T) {
 	s.prefs.Language = "zh-CN"
 	s.openSettings(0, "")
 
-	small := ui.NewTester(s.view, 1080, 720)
-	small.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-	small.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	small.Frame()
-	smallEsc, okSmallEsc := small.Find("Esc")
-	smallBack, okSmallBack := small.AccessByRole(ui.RoleButton, "返回工作台")
+	tt := ui.NewTester(s.view, 1080, 720)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	smallEsc, okSmallEsc := tt.Find("Esc")
+	smallBack, okSmallBack := tt.AccessByRole(ui.RoleButton, "返回工作台")
 	if !okSmallEsc || !okSmallBack {
 		t.Fatalf("expected Esc and back controls in small settings modal (esc=%v back=%v)", okSmallEsc, okSmallBack)
 	}
 
-	wide := ui.NewTester(s.view, 1920, 1080)
-	wide.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
-	wide.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	wide.Frame()
-	wideEsc, okWideEsc := wide.Find("Esc")
-	wideBack, okWideBack := wide.AccessByRole(ui.RoleButton, "返回工作台")
+	tt.Resize(1920, 1080)
+	wideEsc, okWideEsc := tt.Find("Esc")
+	wideBack, okWideBack := tt.AccessByRole(ui.RoleButton, "返回工作台")
 	if !okWideEsc || !okWideBack {
 		t.Fatalf("expected Esc and back controls in wide settings modal (esc=%v back=%v)", okWideEsc, okWideBack)
 	}
@@ -559,7 +582,7 @@ func TestHookEventsGroupedQuietlyWithInspectorPopover(t *testing.T) {
 		{Seq: 19, ID: "hk-asst", RunID: runID, Kind: "assistant", Title: "Codex", Status: "completed", Text: "配置已核对完成，一切正常。"},
 	}
 
-	tt := ui.NewTester(s.view, 1240, 800)
+	tt, viewContext := newUITesterWithContext(s.view, 1240, 800)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
@@ -576,7 +599,7 @@ func TestHookEventsGroupedQuietlyWithInspectorPopover(t *testing.T) {
 	}
 
 	// Clicking the compact hook badge opens the grouped Hook Inspector popover (4 stages, not 16 lines).
-	tt.ClickAt(hookBtn.Bounds.X+hookBtn.Bounds.W/2, hookBtn.Bounds.Y+hookBtn.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: hookBtn.Bounds.X + hookBtn.Bounds.W/2, Y: hookBtn.Bounds.Y + hookBtn.Bounds.H/2})
 	tt.Frame()
 	for _, want := range []string{"钩子执行记录", "全部通过", "会话启动", "提交提示", "工具调用前", "工具调用后", "×3", "×5"} {
 		if !tt.HasText(want) {
@@ -584,9 +607,11 @@ func TestHookEventsGroupedQuietlyWithInspectorPopover(t *testing.T) {
 		}
 	}
 
-	v.history = append(v.history, domain.Entry{
-		Seq: 20, ID: "hk-unfinished", RunID: runID, Kind: "event", Title: "hook", Status: "inProgress",
-		Text: `{"eventName":"stop","status":"running"}`,
+	viewContext.Post(func() {
+		mergeUITestHistory(v, "", domain.Entry{
+			Seq: 20, ID: "hk-unfinished", RunID: runID, Kind: "event", Title: "hook", Status: "inProgress",
+			Text: `{"eventName":"stop","status":"running"}`,
+		})
 	})
 	tt.Frame()
 	if !tt.HasText("未完成") || tt.HasText("全部通过") {
@@ -594,18 +619,22 @@ func TestHookEventsGroupedQuietlyWithInspectorPopover(t *testing.T) {
 	}
 
 	// A hook process failure must remain visible without implying a tool denial.
-	v.history = append(v.history, domain.Entry{
-		Seq: 21, ID: "hk-fail", RunID: runID, Kind: "event", Title: "hook", Status: "failed",
-		Text: `{"eventName":"preToolUse","durationMs":12,"status":"failed","message":"hook exited with code 1"}`,
+	viewContext.Post(func() {
+		mergeUITestHistory(v, "", domain.Entry{
+			Seq: 21, ID: "hk-fail", RunID: runID, Kind: "event", Title: "hook", Status: "failed",
+			Text: `{"eventName":"preToolUse","durationMs":12,"status":"failed","message":"hook exited with code 1"}`,
+		})
 	})
 	tt.Frame()
 	if !tt.HasText("钩子执行失败") || !tt.HasText("hook exited with code 1") || tt.HasText("钩子拦截") {
 		t.Fatalf("expected hook failure with its exit code, texts=%v", tt.Texts())
 	}
 
-	v.history = append(v.history, domain.Entry{
-		Seq: 22, ID: "hk-blocked", RunID: runID, Kind: "event", Title: "hook", Status: "blocked",
-		Text: `{"eventName":"preToolUse","durationMs":12,"message":"blocked rm -rf by guard hook"}`,
+	viewContext.Post(func() {
+		mergeUITestHistory(v, "", domain.Entry{
+			Seq: 22, ID: "hk-blocked", RunID: runID, Kind: "event", Title: "hook", Status: "blocked",
+			Text: `{"eventName":"preToolUse","durationMs":12,"message":"blocked rm -rf by guard hook"}`,
+		})
 	})
 	tt.Frame()
 	if !tt.HasText("钩子拦截") || !tt.HasText("blocked rm -rf by guard hook") {
@@ -701,7 +730,7 @@ func TestSubagentContentFirstUnifiedNoDividerAndCleanPreview(t *testing.T) {
 	}
 
 	// 2. Content-first collapsed state: main reply (正文) is immediately visible; subagents are NOT dumped inline.
-	tt := ui.NewTester(s.view, 1280, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 860)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
@@ -717,7 +746,7 @@ func TestSubagentContentFirstUnifiedNoDividerAndCleanPreview(t *testing.T) {
 	}
 
 	// 3. Expanded state: unified trace with ZERO divider row, deduplicated names, zero /root/ noise, zero raw markdown URLs.
-	v.expanded[workSegmentKey(runID, 0)] = true
+	viewContext.Post(func() { v.setExpanded(workSegmentKey(runID, 0), true) })
 	tt.Frame()
 
 	for _, lr := range s.timelineListRows(thID, v) {
@@ -863,14 +892,16 @@ func TestSidePanelAnimationsAndThreadScopedReset(t *testing.T) {
 	}
 
 	// Render with ReduceMotion=false so panel open/close animations actively interpolate.
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 
 	// 1. Subagent side panel smoothly animates open and closed.
-	s.selectedSubagentID = "a-sub"
-	s.subagentPanelOpen = true
+	viewContext.Post(func() {
+		s.setSelectedSubagentID("a-sub")
+		s.setSubagentPanelOpen(true)
+	})
 	tt.Frame()
 	tt.Advance(80 * time.Millisecond)
 	midCloseBtn, okMid := tt.AccessByRole(ui.RoleButton, "关闭")
@@ -888,7 +919,7 @@ func TestSidePanelAnimationsAndThreadScopedReset(t *testing.T) {
 	}
 
 	// Close subagent panel: stays animating mid-flight at 70ms, then unmounts cleanly after 180ms.
-	s.subagentPanelOpen = false
+	viewContext.Post(func() { s.setSubagentPanelOpen(false) })
 	tt.Frame()
 	tt.Advance(70 * time.Millisecond)
 	if _, stillClosing := tt.AccessByRole(ui.RoleButton, "关闭"); !stillClosing {
@@ -900,11 +931,13 @@ func TestSidePanelAnimationsAndThreadScopedReset(t *testing.T) {
 	}
 
 	// 2. Open ALL session-scoped side panels on Thread 1 (Subagent + Workspace + Bottom Drawer).
-	s.selectedSubagentID = "a-sub"
-	s.subagentPanelOpen = true
-	s.prefs.ShowWorkspace = true
-	s.prefs.ShowChecks = true
-	s.imageViewer.open = true
+	viewContext.Post(func() {
+		s.setSelectedSubagentID("a-sub")
+		s.setSubagentPanelOpen(true)
+		s.setShowWorkspace(true)
+		s.setShowChecks(true)
+		s.setImageViewerOpen(true)
+	})
 	tt.Frame()
 	tt.Advance(260 * time.Millisecond)
 	if !tt.HasText("Feynman") {
@@ -913,7 +946,8 @@ func TestSidePanelAnimationsAndThreadScopedReset(t *testing.T) {
 
 	// 3. Switch to Thread 2: ALL session-scoped sidebars/drawers MUST close immediately with zero ghosting,
 	// while the global left navigation sidebar stays open.
-	s.selectThread(th2)
+	viewContext.Post(func() { s.selectThread(th2) })
+	tt.Frame()
 	if s.subagentPanelOpen || s.selectedSubagentID != "" || s.prefs.ShowWorkspace || s.prefs.ShowChecks || s.imageViewer.open {
 		t.Fatalf("switching thread must close all session-scoped panels: sub=%v sel=%q ws=%v chk=%v img=%v",
 			s.subagentPanelOpen, s.selectedSubagentID, s.prefs.ShowWorkspace, s.prefs.ShowChecks, s.imageViewer.open)
@@ -930,21 +964,26 @@ func TestSidePanelAnimationsAndThreadScopedReset(t *testing.T) {
 	}
 
 	// 4. Opening New Session also closes any open session-scoped sidebars.
-	s.prefs.ShowWorkspace = true
-	s.prefs.ShowChecks = true
-	s.subagentPanelOpen = true
+	viewContext.Post(func() {
+		s.setShowWorkspace(true)
+		s.setShowChecks(true)
+		s.setSubagentPanelOpen(true)
+	})
 	tt.Frame()
-	s.openNew()
+	viewContext.Post(func() { s.openNew() })
+	tt.Frame()
 	if s.subagentPanelOpen || s.prefs.ShowWorkspace || s.prefs.ShowChecks {
 		t.Fatalf("openNew must close all session-scoped side panels: sub=%v ws=%v chk=%v",
 			s.subagentPanelOpen, s.prefs.ShowWorkspace, s.prefs.ShowChecks)
 	}
 
 	// 5. Left navigation sidebar smoothly morphs between expanded card and 48px minimal icon rail via Cmd+B.
-	s.composingNew = false
-	s.selectThread(th2)
+	viewContext.Post(func() {
+		s.setComposingNew(false)
+		s.selectThread(th2)
+	})
 	tt.Frame()
-	s.prefs.SidebarHidden = true
+	viewContext.Post(func() { s.setSidebarHidden(true) })
 	tt.Frame()
 	tt.Advance(70 * time.Millisecond)
 	if !tt.HasText("仅看运行中") {
@@ -973,7 +1012,7 @@ func TestAtelierFusedShellAndMagneticRailSidebar(t *testing.T) {
 	s.snapshot.Runs = nil
 	s.probes = seedHUDProbes(now)
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 820)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
@@ -986,9 +1025,9 @@ func TestAtelierFusedShellAndMagneticRailSidebar(t *testing.T) {
 	}
 	cx := splitDiv.Bounds.X + splitDiv.Bounds.W/2
 	cy := splitDiv.Bounds.Y + splitDiv.Bounds.H/2
-	tt.Press(cx, cy)
-	tt.Move(cx+60, cy)
-	tt.Release(cx+60, cy)
+	tt.Press(ui.Point{X: cx, Y: cy}, 0)
+	tt.MoveTo(ui.Point{X: cx + 60, Y: cy})
+	tt.Release(ui.Point{X: cx + 60, Y: cy})
 	tt.Frame()
 	tt.Advance(300 * time.Millisecond)
 	if s.prefs.SidebarHidden || s.prefs.Sidebar < sidebarDefaultWidth+45 {
@@ -1004,9 +1043,9 @@ func TestAtelierFusedShellAndMagneticRailSidebar(t *testing.T) {
 	}
 	cx = splitDiv.Bounds.X + splitDiv.Bounds.W/2
 	cy = splitDiv.Bounds.Y + splitDiv.Bounds.H/2
-	tt.Press(cx, cy)
-	tt.Move(cx-240, cy)
-	tt.Release(cx-240, cy)
+	tt.Press(ui.Point{X: cx, Y: cy}, 0)
+	tt.MoveTo(ui.Point{X: cx - 240, Y: cy})
+	tt.Release(ui.Point{X: cx - 240, Y: cy})
 	tt.Frame()
 	tt.Advance(320 * time.Millisecond)
 	if !s.prefs.SidebarHidden {
@@ -1022,16 +1061,16 @@ func TestAtelierFusedShellAndMagneticRailSidebar(t *testing.T) {
 	if !okSnap || splitAfterSnap.Bounds.X > atelierRailWidth+24 {
 		t.Fatalf("expected 48px minimal icon rail geometry (splitter X near %.0f), got bounds=%+v", atelierRailWidth+10, splitAfterSnap.Bounds)
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected magnetic collapse animation to settle cleanly to 0 FPS")
 	}
 
 	// 3. Dragging rightward from 48px rail past 108px expands smoothly back to remembered width.
 	cx = splitAfterSnap.Bounds.X + splitAfterSnap.Bounds.W/2
 	cy = splitAfterSnap.Bounds.Y + splitAfterSnap.Bounds.H/2
-	tt.Press(cx, cy)
-	tt.Move(cx+90, cy)
-	tt.Release(cx+90, cy)
+	tt.Press(ui.Point{X: cx, Y: cy}, 0)
+	tt.MoveTo(ui.Point{X: cx + 90, Y: cy})
+	tt.Release(ui.Point{X: cx + 90, Y: cy})
 	tt.Frame()
 	tt.Advance(520 * time.Millisecond)
 	if s.prefs.SidebarHidden {
@@ -1040,7 +1079,7 @@ func TestAtelierFusedShellAndMagneticRailSidebar(t *testing.T) {
 	if !tt.HasText("全部项目") || !tt.HasText("仅看运行中") {
 		t.Fatal("expected expanded sidebar controls restored after drag-out")
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected drag-out expansion to settle cleanly to 0 FPS")
 	}
 
@@ -1065,10 +1104,12 @@ func TestAtelierFusedShellAndMagneticRailSidebar(t *testing.T) {
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	for _, preset := range themePresets {
 		for _, appearance := range []string{"light", "dark"} {
-			s.prefs.Theme = preset.ID
-			s.prefs.Appearance = appearance
-			s.prefs.Sidebar = sidebarDefaultWidth
-			s.prefs.SidebarHidden = false
+			viewContext.Post(func() {
+				s.setThemePref(preset.ID)
+				s.setAppearancePref(appearance)
+				s.setSidebarWidth(sidebarDefaultWidth)
+				s.setSidebarHidden(false)
+			})
 			tt.Frame()
 			if !tt.HasText("Akivili") || !tt.HasText("全部项目") {
 				t.Fatalf("preset %s (%s) expanded shell missing expected controls", preset.ID, appearance)
@@ -1087,7 +1128,7 @@ func TestAtelierFusedShellAndMagneticRailSidebar(t *testing.T) {
 				}
 			}
 
-			s.prefs.SidebarHidden = true
+			viewContext.Post(func() { s.setSidebarHidden(true) })
 			tt.Frame()
 			if _, okBtn := tt.AccessByRole(ui.RoleButton, "展开侧边栏"); !okBtn {
 				t.Fatalf("preset %s (%s) collapsed 48px rail missing expand button", preset.ID, appearance)
@@ -1159,7 +1200,7 @@ func TestAppearanceCircularExpandWave(t *testing.T) {
 	if s.themeWave.active {
 		t.Fatal("expected circular wave state cleared after completion")
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected appearance wave to settle strictly to 0 FPS after completion")
 	}
 	settledFarPx := tt.Image().RGBAAt(1277, 72)
@@ -1277,7 +1318,7 @@ func TestSidebarShowsProjectNamesAcrossMultiProjectSessions(t *testing.T) {
 				if !okCard {
 					t.Fatalf("%s missing hover target card %q", tc.name, tc.hoverTitle)
 				}
-				tt.Move(cardIdle.Bounds.X+cardIdle.Bounds.W*0.5, cardIdle.Bounds.Y+cardIdle.Bounds.H*0.5)
+				tt.MoveTo(ui.Point{X: cardIdle.Bounds.X + cardIdle.Bounds.W*0.5, Y: cardIdle.Bounds.Y + cardIdle.Bounds.H*0.5})
 				tt.Frame()
 				cardHover, okCardH := tt.AccessByRole(ui.RoleButton, tc.hoverTitle)
 				if !okCardH {
@@ -1334,13 +1375,13 @@ func TestSessionSwitchGlideAndStageTransition(t *testing.T) {
 		{Seq: 2, ID: "sw3-out", RunID: "r-sw-3", Kind: "assistant", Status: "completed", Text: "这是一个前端核心项目。"},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 820)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	// Prime initial layout + row mount animations so row bounds are captured and settle cleanly to 0 FPS.
 	tt.Frame()
 	tt.Advance(320 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("initial sidebar selection should settle cleanly at 0 FPS without startup fly-in")
 	}
 	if !s.sidebarGlideActive {
@@ -1352,7 +1393,7 @@ func TestSessionSwitchGlideAndStageTransition(t *testing.T) {
 	if !okRow1 {
 		t.Fatal("missing target sidebar row sw-1")
 	}
-	tt.ClickAt(row1.Bounds.X+row1.Bounds.W*0.5, row1.Bounds.Y+row1.Bounds.H*0.5)
+	tt.ClickAt(ui.Point{X: row1.Bounds.X + row1.Bounds.W*0.5, Y: row1.Bounds.Y + row1.Bounds.H*0.5})
 	tt.Frame()
 	if s.selected != "sw-1" {
 		t.Fatalf("expected selected=sw-1 after click, got %q", s.selected)
@@ -1361,13 +1402,13 @@ func TestSessionSwitchGlideAndStageTransition(t *testing.T) {
 		t.Fatalf("switching upward (sw-3 -> sw-1) should record upward direction (-1), got %.1f", s.sessionSwitchDir)
 	}
 	tt.Advance(65 * time.Millisecond)
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected sidebar highlight glide and stage cross-fade to be actively animating at 65ms")
 	}
 
 	// 2. After ~480ms, spring glide + 210ms stage transition must settle strictly to 0 FPS!
 	tt.Advance(480 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected session switch animation to settle cleanly to 0 FPS")
 	}
 	if !tt.HasText("已完成最近两个月 CPU 趋势分析。") {
@@ -1379,38 +1420,38 @@ func TestSessionSwitchGlideAndStageTransition(t *testing.T) {
 	if !okRow3 {
 		t.Fatal("missing target sidebar row sw-3")
 	}
-	tt.ClickAt(row3.Bounds.X+row3.Bounds.W*0.5, row3.Bounds.Y+row3.Bounds.H*0.5)
+	tt.ClickAt(ui.Point{X: row3.Bounds.X + row3.Bounds.W*0.5, Y: row3.Bounds.Y + row3.Bounds.H*0.5})
 	tt.Frame()
 	if s.sessionSwitchDir <= 0 {
 		t.Fatalf("switching downward (sw-1 -> sw-3) should record downward direction (+1), got %.1f", s.sessionSwitchDir)
 	}
 	tt.Advance(60 * time.Millisecond)
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected downward session switch to animate smoothly at 60ms")
 	}
 	tt.Advance(480 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected downward session switch to settle cleanly to 0 FPS")
 	}
 
 	// 4. Open New Session: sidebar selection fades out smoothly and settles to 0 FPS
 	// after the one-shot composer focus activation marquee finishes.
-	s.openNew()
+	viewContext.Post(func() { s.openNew() })
 	tt.Frame()
 	tt.Advance(50 * time.Millisecond)
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected transition to New Session to animate smoothly at 50ms")
 	}
 	tt.Advance(composerMarqueeSweepDuration + 320*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected New Session transition to settle cleanly to 0 FPS")
 	}
 
 	// 5. ReduceMotion=true: switching sessions completes instantaneously at 0 FPS.
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	s.selectThread(s.snapshot.Threads[0])
+	viewContext.Post(func() { s.selectThread(s.snapshot.Threads[0]) })
 	tt.Frame()
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected instant session switch with 0 pending frames under ReduceMotion")
 	}
 }
@@ -1453,12 +1494,12 @@ func TestSessionSwitchAsyncLoadRevealAnimation(t *testing.T) {
 		{Seq: 2, ID: "a2-out", RunID: "r-a2", Kind: "assistant", Status: "completed", Text: "已完成首屏资源拆包与预加载优化。"},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 820)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	tt.Advance(320 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("initial loaded thread should settle cleanly at 0 FPS")
 	}
 
@@ -1468,7 +1509,7 @@ func TestSessionSwitchAsyncLoadRevealAnimation(t *testing.T) {
 		t.Fatal("missing target sidebar row async-1")
 	}
 	genBeforeLoad := s.contentRevealGen
-	tt.ClickAt(row1.Bounds.X+row1.Bounds.W*0.5, row1.Bounds.Y+row1.Bounds.H*0.5)
+	tt.ClickAt(ui.Point{X: row1.Bounds.X + row1.Bounds.W*0.5, Y: row1.Bounds.Y + row1.Bounds.H*0.5})
 	tt.Frame()
 	if s.selected != "async-1" {
 		t.Fatalf("expected selected=async-1, got %q", s.selected)
@@ -1487,15 +1528,18 @@ func TestSessionSwitchAsyncLoadRevealAnimation(t *testing.T) {
 	}
 
 	// 2. Daemon delivers async snapshot for async-1 -> MUST trigger content reveal animation right now!
-	s.useSnapshot("async-1", domain.Snapshot{
-		Projects: projects,
-		Threads:  threads,
-		Runs:     runs,
-		Timeline: []domain.Entry{
-			{Seq: 1, ID: "a1-in", RunID: "r-a1", Kind: "input", Text: "排查线上定时任务堆积"},
-			{Seq: 2, ID: "a1-out", RunID: "r-a1", Kind: "assistant", Status: "completed", Text: "已定位到消费线程池阻塞导致任务堆积，并提交修复方案。"},
-		},
+	viewContext.Post(func() {
+		s.useSnapshot("async-1", domain.Snapshot{
+			Projects: projects,
+			Threads:  threads,
+			Runs:     runs,
+			Timeline: []domain.Entry{
+				{Seq: 1, ID: "a1-in", RunID: "r-a1", Kind: "input", Text: "排查线上定时任务堆积"},
+				{Seq: 2, ID: "a1-out", RunID: "r-a1", Kind: "assistant", Status: "completed", Text: "已定位到消费线程池阻塞导致任务堆积，并提交修复方案。"},
+			},
+		})
 	})
+	tt.Frame()
 	if !s.session("async-1").timelineLoaded {
 		t.Fatal("expected async-1 timelineLoaded=true after useSnapshot")
 	}
@@ -1503,15 +1547,14 @@ func TestSessionSwitchAsyncLoadRevealAnimation(t *testing.T) {
 		t.Fatalf("expected useSnapshot to trigger contentRevealGen (%d -> %d)", genBeforeLoad, s.contentRevealGen)
 	}
 
-	tt.Frame()
 	tt.Advance(70 * time.Millisecond)
-	if !s.contentRevealAnim.active || !tt.FramePending() {
+	if !s.contentRevealAnim.active || !tt.FrameRequested() {
 		t.Fatal("expected loaded conversation content to be actively animating at 70ms after async snapshot arrival")
 	}
 
 	// 3. After reveal duration (260ms), animation must settle strictly to 0 FPS!
 	tt.Advance(260 * time.Millisecond)
-	if s.contentRevealAnim.active || tt.FramePending() {
+	if s.contentRevealAnim.active || tt.FrameRequested() {
 		t.Fatal("expected async content reveal animation to settle cleanly to 0 FPS")
 	}
 	if !tt.HasText("已定位到消费线程池阻塞导致任务堆积，并提交修复方案。") {
@@ -1520,15 +1563,18 @@ func TestSessionSwitchAsyncLoadRevealAnimation(t *testing.T) {
 
 	// 4. Subsequent snapshot refresh for the already-loaded thread must NOT re-trigger reveal animation.
 	genAfterLoad := s.contentRevealGen
-	s.useSnapshot("async-1", domain.Snapshot{
-		Projects: projects,
-		Threads:  threads,
-		Runs:     runs,
-		Timeline: []domain.Entry{
-			{Seq: 1, ID: "a1-in", RunID: "r-a1", Kind: "input", Text: "排查线上定时任务堆积"},
-			{Seq: 2, ID: "a1-out", RunID: "r-a1", Kind: "assistant", Status: "completed", Text: "已定位到消费线程池阻塞导致任务堆积，并提交修复方案。"},
-		},
+	viewContext.Post(func() {
+		s.useSnapshot("async-1", domain.Snapshot{
+			Projects: projects,
+			Threads:  threads,
+			Runs:     runs,
+			Timeline: []domain.Entry{
+				{Seq: 1, ID: "a1-in", RunID: "r-a1", Kind: "input", Text: "排查线上定时任务堆积"},
+				{Seq: 2, ID: "a1-out", RunID: "r-a1", Kind: "assistant", Status: "completed", Text: "已定位到消费线程池阻塞导致任务堆积，并提交修复方案。"},
+			},
+		})
 	})
+	tt.Frame()
 	if s.contentRevealGen != genAfterLoad {
 		t.Fatal("subsequent snapshot updates on an already-loaded thread must not replay content reveal")
 	}
@@ -1538,23 +1584,23 @@ func TestSessionSwitchAsyncLoadRevealAnimation(t *testing.T) {
 	if !okRow2 {
 		t.Fatal("missing target sidebar row async-2")
 	}
-	tt.ClickAt(row2.Bounds.X+row2.Bounds.W*0.5, row2.Bounds.Y+row2.Bounds.H*0.5)
+	tt.ClickAt(ui.Point{X: row2.Bounds.X + row2.Bounds.W*0.5, Y: row2.Bounds.Y + row2.Bounds.H*0.5})
 	tt.Frame()
 	if s.contentRevealGen != genAfterLoad+1 {
 		t.Fatalf("expected switching to cached async-2 to bump contentRevealGen (%d -> %d)", genAfterLoad, s.contentRevealGen)
 	}
 	tt.Advance(60 * time.Millisecond)
-	if !s.contentRevealAnim.active || !tt.FramePending() {
+	if !s.contentRevealAnim.active || !tt.FrameRequested() {
 		t.Fatal("expected cached session switch to animate content reveal at 60ms")
 	}
 	tt.Advance(320 * time.Millisecond)
-	if s.contentRevealAnim.active || tt.FramePending() {
+	if s.contentRevealAnim.active || tt.FrameRequested() {
 		t.Fatal("expected cached session switch reveal to settle cleanly to 0 FPS")
 	}
 
 	// 6. ReduceMotion skips content reveal motion instantaneously.
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	s.selectThread(threads[0])
+	viewContext.Post(func() { s.selectThread(threads[0]) })
 	tt.Frame()
 	if s.contentRevealAnim.active {
 		t.Fatal("expected contentRevealAnim to skip immediately under ReduceMotion")
@@ -1585,12 +1631,12 @@ func TestLoadEarlierMessagesAnimation(t *testing.T) {
 		{ID: "run-cur", ThreadID: thID, Kind: "agent", State: domain.Completed, CreatedAt: now.Add(-10 * time.Minute), StartedAt: now.Add(-10 * time.Minute), FinishedAt: now.Add(-9 * time.Minute)},
 	}
 
-	tt := ui.NewTester(s.view, 1280, 820)
+	tt, viewContext := newUITesterWithContext(s.view, 1280, 820)
 	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	tt.Advance(320 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("initial load-earlier button state should settle at 0 FPS")
 	}
 	if !tt.HasText("加载更早消息") {
@@ -1598,34 +1644,39 @@ func TestLoadEarlierMessagesAnimation(t *testing.T) {
 	}
 
 	// 1. Fetching state shows spinning loader + delayed breathing skeleton preview.
-	v.fetching = true
-	v.fetchingSince = time.Time{}
+	viewContext.Post(func() {
+		v.fetching = true
+		v.fetchingSince = time.Time{}
+		v.rxInit().fetching.Set(true)
+	})
 	tt.Frame()
 	tt.Advance(140 * time.Millisecond)
 	if !tt.HasText("正在加载更早消息…") {
 		t.Fatalf("expected '正在加载更早消息…' while fetching, texts=%v", tt.Texts())
 	}
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected spinning loader and skeleton preview to animate while fetching")
 	}
 
 	// 2. Deliver earlier messages -> triggers staggered cascading reveal animation!
-	s.applyLoadedHistory(v, app.History{
-		HasOlder: true,
-		Entries: []domain.Entry{
-			{Seq: 1, ID: "old-in", RunID: "run-old", Kind: "input", Text: "帮我分析线上接口慢查询"},
-			{Seq: 2, ID: "old-out", RunID: "run-old", Kind: "assistant", Status: "completed", Text: "慢查询集中在订单明细表缺少联合索引，已生成迁移脚本。"},
-		},
+	viewContext.Post(func() {
+		s.applyLoadedHistory(v, app.History{
+			HasOlder: true,
+			Entries: []domain.Entry{
+				{Seq: 1, ID: "old-in", RunID: "run-old", Kind: "input", Text: "帮我分析线上接口慢查询"},
+				{Seq: 2, ID: "old-out", RunID: "run-old", Kind: "assistant", Status: "completed", Text: "慢查询集中在订单明细表缺少联合索引，已生成迁移脚本。"},
+			},
+		})
 	})
 	tt.Frame()
 	tt.Advance(90 * time.Millisecond)
-	if !v.olderReveal.active || !tt.FramePending() {
+	if !v.olderReveal.active || !tt.FrameRequested() {
 		t.Fatal("expected newly loaded earlier messages to cascade-animate at 90ms")
 	}
 
 	// 3. After stagger + reveal completes, settles strictly to 0 FPS!
 	tt.Advance(460 * time.Millisecond)
-	if v.olderReveal.active || tt.FramePending() {
+	if v.olderReveal.active || tt.FrameRequested() {
 		t.Fatal("expected earlier messages cascade animation to settle cleanly to 0 FPS")
 	}
 	if !tt.HasText("慢查询集中在订单明细表缺少联合索引，已生成迁移脚本。") {
@@ -1634,14 +1685,16 @@ func TestLoadEarlierMessagesAnimation(t *testing.T) {
 
 	// 4. ReduceMotion skips cascade animation instantaneously at 0 FPS.
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	s.applyLoadedHistory(v, app.History{
-		HasOlder: false,
-		Entries: []domain.Entry{
-			{Seq: 0, ID: "oldest-in", RunID: "run-old", Kind: "input", Text: "最早一条消息"},
-		},
+	viewContext.Post(func() {
+		s.applyLoadedHistory(v, app.History{
+			HasOlder: false,
+			Entries: []domain.Entry{
+				{Seq: 0, ID: "oldest-in", RunID: "run-old", Kind: "input", Text: "最早一条消息"},
+			},
+		})
 	})
 	tt.Frame()
-	if v.olderReveal.active || tt.FramePending() {
+	if v.olderReveal.active || tt.FrameRequested() {
 		t.Fatal("expected 0 pending frames under ReduceMotion when loading earlier messages")
 	}
 }
@@ -1769,7 +1822,7 @@ func TestRedesignedSidebarTwinNavAndAdaptiveDensity(t *testing.T) {
 
 			// 5. Collapsing the project header hides its sessions AND clears the selection glide pill
 			//    (zero ghost white bar left behind below the collapsed project row!).
-			tt.ClickAt(projHdr.Bounds.X+projHdr.Bounds.W/2, projHdr.Bounds.Y+projHdr.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: projHdr.Bounds.X + projHdr.Bounds.W/2, Y: projHdr.Bounds.Y + projHdr.Bounds.H/2})
 			tt.Frame()
 			if tt.HasText("构建最新 ZIP 压缩包") {
 				t.Fatal("expected collapsing project group header to hide its session rows")
@@ -1783,7 +1836,7 @@ func TestRedesignedSidebarTwinNavAndAdaptiveDensity(t *testing.T) {
 			if tc.name == "light-firefly" {
 				saveShotIfRequested(t, "sidebar-codex-collapsed-light", tt.Image())
 			}
-			tt.ClickAt(projHdr.Bounds.X+projHdr.Bounds.W/2, projHdr.Bounds.Y+projHdr.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: projHdr.Bounds.X + projHdr.Bounds.W/2, Y: projHdr.Bounds.Y + projHdr.Bounds.H/2})
 			tt.Frame()
 			if !tt.HasText("构建最新 ZIP 压缩包") {
 				t.Fatal("expected expanding project group header to restore its session rows")
@@ -1836,7 +1889,7 @@ func TestSidebarCollapseClearsSelectionGlideWithMotion(t *testing.T) {
 	}
 
 	// Collapse Akivili while its thread is selected and NebulaCore sits directly below it.
-	tt.ClickAt(projHdr.Bounds.X+projHdr.Bounds.W/2, projHdr.Bounds.Y+projHdr.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: projHdr.Bounds.X + projHdr.Bounds.W/2, Y: projHdr.Bounds.Y + projHdr.Bounds.H/2})
 	tt.Frame()
 	if s.sidebarGlideActive {
 		t.Fatal("expected selection glide pill cleared immediately on folder collapse")
@@ -1861,7 +1914,7 @@ func TestSidebarCollapseClearsSelectionGlideWithMotion(t *testing.T) {
 	if !ok {
 		t.Fatal("missing Akivili folder header after collapse")
 	}
-	tt.ClickAt(projHdr.Bounds.X+projHdr.Bounds.W/2, projHdr.Bounds.Y+projHdr.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: projHdr.Bounds.X + projHdr.Bounds.W/2, Y: projHdr.Bounds.Y + projHdr.Bounds.H/2})
 	tt.Frame()
 	tt.Advance(260 * time.Millisecond)
 	tt.Frame()
@@ -1974,7 +2027,7 @@ func TestSidebarCodexRunningSessionsVisualAndParity(t *testing.T) {
 			// 5. Collapsing Akivili while it has running sessions hides rows, clears glide pill,
 			//    and keeps a subtle inline spinner indicator on the collapsed folder header.
 			if tc.name == "light-firefly" {
-				tt.ClickAt(projHdr.Bounds.X+projHdr.Bounds.W/2, projHdr.Bounds.Y+projHdr.Bounds.H/2)
+				tt.ClickAt(ui.Point{X: projHdr.Bounds.X + projHdr.Bounds.W/2, Y: projHdr.Bounds.Y + projHdr.Bounds.H/2})
 				tt.Frame()
 				tt.Advance(260 * time.Millisecond)
 				tt.Frame()
@@ -2090,7 +2143,7 @@ func TestSidebarProjectOrderSpacingAndFiveSessionCap(t *testing.T) {
 	}
 
 	// 5. Collapse Akivili -> consecutive collapsed/adjacent project header gap must be tight & even (~4px, NOT 14px!).
-	tt.ClickAt(akHdr.Bounds.X+akHdr.Bounds.W/2, akHdr.Bounds.Y+akHdr.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: akHdr.Bounds.X + akHdr.Bounds.W/2, Y: akHdr.Bounds.Y + akHdr.Bounds.H/2})
 	tt.Frame()
 	akHdr2, _ := tt.AccessByRole(ui.RoleButton, "Akivili")
 	shHdr2, _ := tt.AccessByRole(ui.RoleButton, "shark-cmdb")
@@ -2128,7 +2181,7 @@ func TestCollapsedRailGlassThemeProjectsAndSessionSwitch(t *testing.T) {
 			s.prefs.ShowChecks = false
 			s.prefs.ReduceMotion = true
 
-			tt := ui.NewTester(s.view, 1280, 820)
+			tt, viewContext := newUITesterWithContext(s.view, 1280, 820)
 			tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 			tt.Frame()
@@ -2184,12 +2237,16 @@ func TestCollapsedRailGlassThemeProjectsAndSessionSwitch(t *testing.T) {
 			if targetLiveID == "" {
 				t.Fatalf("%s: missing demo thread '修复 IPC 分片消息超时'", tc.name)
 			}
-			s.snapshot.Runs = []domain.Run{{
-				ID:        "run-rail-live",
-				ThreadID:  targetLiveID,
-				State:     domain.Running,
-				StartedAt: time.Now().Add(-15 * time.Second),
-			}}
+			viewContext.Post(func() {
+				s.snapshot.Runs = []domain.Run{{
+					ID:        "run-rail-live",
+					ThreadID:  targetLiveID,
+					State:     domain.Running,
+					StartedAt: time.Now().Add(-15 * time.Second),
+				}}
+				s.runsChanged()
+				s.syncRunsSignals()
+			})
 			tt.Frame()
 			saveShotIfRequested(t, "rail-glass-live-"+tc.name, tt.Image())
 			if err := tt.Click("修复 IPC 分片消息超时"); err != nil {
@@ -2202,7 +2259,11 @@ func TestCollapsedRailGlassThemeProjectsAndSessionSwitch(t *testing.T) {
 				t.Fatalf("%s: expected direct switch to live session '修复 IPC 分片消息超时', got %q", tc.name, curTh.Title)
 			}
 			// Clear running state so idle behavior returns cleanly (0 FPS).
-			s.snapshot.Runs = nil
+			viewContext.Post(func() {
+				s.snapshot.Runs = nil
+				s.runsChanged()
+				s.syncRunsSignals()
+			})
 			tt.Frame()
 			if _, okIdle := tt.AccessByRole(ui.RoleButton, "修复 IPC 分片消息超时"); okIdle {
 				t.Fatalf("%s: finished session must disappear from inline rail when no longer live", tc.name)
@@ -2243,9 +2304,9 @@ func TestCollapsedRailGlassThemeProjectsAndSessionSwitch(t *testing.T) {
 			tt.Key(0, ui.KeyEscape)
 			tt.Frame()
 			settleTesterFrames(tt, 250*time.Millisecond)
-			if s.railProjectFlyoutID != "" || tt.FramePending() {
+			if s.railProjectFlyoutID != "" || tt.FrameRequested() {
 				t.Fatalf("%s: expected Escape to close flyout at 0 FPS, flyout=%q pending=%v",
-					tc.name, s.railProjectFlyoutID, tt.FramePending())
+					tc.name, s.railProjectFlyoutID, tt.FrameRequested())
 			}
 		})
 	}

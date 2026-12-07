@@ -7,10 +7,11 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"kephal/internal/ui/kubai"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
+	"kephal/internal/ui/kubai"
 
 	"kephal/internal/domain"
 )
@@ -290,7 +291,7 @@ func formatCompactContext(n int64) string {
 	}
 }
 
-func contextFillColor(p palette, pct float64) ui.Color {
+func contextFillColor(p palette, pct float64) style.Color {
 	switch {
 	case pct >= 80:
 		return p.Danger
@@ -303,307 +304,551 @@ func contextFillColor(p palette, pct float64) ui.Color {
 	}
 }
 
-func contextRingGauge(c *ui.Context, key string, size, stroke float32, pct float64, fg, track ui.Color) ui.Element {
-	return contextRingGaugeWithMotion(c, key, size, stroke, pct, fg, track, c.Preferences().ReduceMotion)
+func paintContextRingGauge(pt *ui.Painter, r ui.Rect, stroke, shown float32, fg, track style.Color) {
+	cx, cy := r.X+r.W/2, r.Y+r.H/2
+	rad := min(r.W, r.H)/2 - stroke/2 - 0.5
+	if rad <= 1 {
+		return
+	}
+	var bg ui.Path
+	pt.StrokePath(bg.Circle(cx, cy, rad), stroke, track)
+	if shown <= 0.1 {
+		return
+	}
+	frac := float64(shown) / 100.0
+	if frac > 0.998 {
+		var full ui.Path
+		pt.StrokePath(full.Circle(cx, cy, rad), stroke, fg)
+		return
+	}
+	const segs = 32
+	steps := max(3, int(math.Ceil(segs*frac)))
+	start := -math.Pi / 2
+	sweep := 2 * math.Pi * frac
+	var arc ui.Path
+	for i := 0; i <= steps; i++ {
+		a := start + sweep*float64(i)/float64(steps)
+		x := cx + rad*float32(math.Cos(a))
+		y := cy + rad*float32(math.Sin(a))
+		if i == 0 {
+			arc.MoveTo(x, y)
+		} else {
+			arc.LineTo(x, y)
+		}
+	}
+	pt.StrokePath(&arc, stroke, fg)
 }
 
-func contextRingGaugeWithMotion(c *ui.Context, key string, size, stroke float32, pct float64, fg, track ui.Color, reduceMotion bool) ui.Element {
+func contextRingGauge(key string, size, stroke float32, pct float64, fg, track style.Color) ui.Element {
+	rm := ui.Current().Preferences().ReduceMotion
+	return contextRingGaugeWithMotion(key, size, stroke, pct, fg, track, rm)
+}
+
+func contextRingGaugeWithMotion(key string, size, stroke float32, pct float64, fg, track style.Color, reduceMotion bool) ui.Element {
+	_ = reduceMotion
 	clamped := float32(math.Max(0, math.Min(100, pct)))
-	el := ui.Box(c.Key(key)).Size(size, size).Shrink(0)
-	var shown float32
-	if reduceMotion || c.Preferences().ReduceMotion {
-		shown = el.Jump("ctx-pct", clamped)
-	} else {
-		shown = el.AnimateTo("ctx-pct", clamped, hudBarAnim)
-	}
+	el := ui.Box().Key(key).Style(style.Width(size), style.Height(size), style.NoShrink(true))
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
-		cx, cy := r.X+r.W/2, r.Y+r.H/2
-		rad := min(r.W, r.H)/2 - stroke/2 - 0.5
-		if rad <= 1 {
-			return
-		}
-		var bg ui.Path
-		pt.StrokePath(bg.Circle(cx, cy, rad), stroke, track)
-		if shown <= 0.1 {
-			return
-		}
-		frac := float64(shown) / 100.0
-		if frac > 0.998 {
-			var full ui.Path
-			pt.StrokePath(full.Circle(cx, cy, rad), stroke, fg)
-			return
-		}
-		const segs = 32
-		steps := max(3, int(math.Ceil(segs*frac)))
-		start := -math.Pi / 2
-		sweep := 2 * math.Pi * frac
-		var arc ui.Path
-		for i := 0; i <= steps; i++ {
-			a := start + sweep*float64(i)/float64(steps)
-			x := cx + rad*float32(math.Cos(a))
-			y := cy + rad*float32(math.Sin(a))
-			if i == 0 {
-				arc.MoveTo(x, y)
-			} else {
-				arc.LineTo(x, y)
-			}
-		}
-		pt.StrokePath(&arc, stroke, fg)
+		paintContextRingGauge(pt, r, stroke, clamped, fg, track)
 	})
 	return el
 }
 
-func (s *desktop) composerContextPill(c *ui.Context, p palette, t domain.Thread, st liveSessionStats) {
-	if st.ContextWindow <= 0 {
-		return
+func contextRingGaugeReactive(
+	key string,
+	size, stroke float32,
+	pct func() float64,
+	fg, track func() style.Color,
+	reduceMotion func() bool,
+) ui.Element {
+	clampPct := func(v float64) float32 {
+		return float32(math.Max(0, math.Min(100, v)))
 	}
-	zh := s.isZH()
-	reduceMotion := s.reduceMotion(c)
-	instant := s.themeWave.active
-	fg := contextFillColor(p, st.ContextPercent)
-	trackCol := p.BorderStrong.Alpha(0.45)
-	if p.Dark {
-		trackCol = p.BorderStrong.Alpha(0.70)
-	}
-
-	var pctText string
-	txtCol := p.TextMuted
-	switch {
-	case st.ContextLegacy:
-		pctText = "—"
-		txtCol = p.TextSubtle
-	case st.ContextTokens <= 0:
-		pctText = "0%"
-		txtCol = p.TextSubtle
-	case st.ContextPercent < 1:
-		pctText = "<1%"
-	default:
-		pctText = fmt.Sprintf("%.0f%%", math.Round(st.ContextPercent))
-		if st.ContextPercent >= 80 {
-			txtCol = p.Danger
-		} else if st.ContextPercent >= 60 {
-			txtCol = p.Warning
-		}
-	}
-
-	btn := ui.ButtonBase(c.Key("composer-ctx-"+t.ID)).Label(s.tr("Context window")).
-		Height(28).Padding(0, 8, 0, 7).Gap(5.5).Radius(8).AlignItems(ui.Center).Shrink(0).
-		Cursor(ui.CursorPointer).Transition(p.Transition)
-	if s.contextPopOpen {
-		btn.Background(p.SurfaceHover).Border(1, p.BorderStrong)
-	} else if btn.Hovered() {
-		btn.Background(p.Surface).Border(1, p.Border)
-	} else {
-		btn.Background(ui.Transparent).Border(1, ui.Transparent)
-	}
-	var anchorRingEl ui.Element
-	btn.Children(func() {
-		anchorRingEl = contextRingGaugeWithMotion(c, "ctx-ring-"+t.ID, 14, 1.8, st.ContextPercent, fg, trackCol, reduceMotion)
-		applyNumericContentTransition(
-			ui.Text(c.Key("ctx-pill-pct-"+t.ID), pctText).Font(p.CodeFont).FontFeatures("tnum").
-				FontSize(11.5).FontWeight(550).TextColor(txtCol).SingleLine(),
-			reduceMotion, instant,
-		)
-	}).OnClick(func() {
-		s.contextPopOpen = !s.contextPopOpen
-		if s.contextPopOpen {
-			s.contextWindowOptionsOpen = false
-			s.statsPopOpen = false
-			s.modelPopOpen = false
-			s.effortPopOpen = false
+	anim := ui.NewAnimated(clampPct(ui.Untrack(pct)), hudBarAnim)
+	ui.Watch(func() float32 {
+		return clampPct(pct())
+	}, func(target, _ float32) {
+		c := ui.Current()
+		rm := (reduceMotion != nil && reduceMotion()) || c.Preferences().ReduceMotion
+		if rm {
+			anim.Jump(target)
+		} else {
+			anim.Set(target)
 		}
 	})
+	el := ui.Box().Key(key).Style(style.Width(size), style.Height(size), style.NoShrink(true))
+	ui.Effect(func() {
+		_ = anim.Get()
+		_ = fg()
+		_ = track()
+		el.Repaint()
+	})
+	el.Draw(func(pt *ui.Painter, r ui.Rect) {
+		paintContextRingGauge(pt, r, stroke, anim.Peek(), ui.Untrack(fg), ui.Untrack(track))
+	})
+	return el
+}
 
-	if !s.contextPopOpen {
-		var tip string
-		if st.ContextLegacy {
-			tip = fmt.Sprintf("%s · %s %s", s.tr("Context window"), s.tr("Model limit"), formatCompactContext(st.ContextWindow))
-		} else if st.ContextTokens > 0 {
-			rem := max(st.ContextWindow-st.ContextTokens, 0)
-			tip = fmt.Sprintf("%s %s / %s (%.1f%%) · %s %s",
-				s.tr("Context"),
-				formatCompactContext(st.ContextTokens),
-				formatCompactContext(st.ContextWindow),
-				st.ContextPercent,
-				s.tr("Remaining"),
-				formatCompactContext(rem),
-			)
-		} else {
-			tip = fmt.Sprintf("%s 0 / %s", s.tr("Context"), formatCompactContext(st.ContextWindow))
+func (s *desktop) composerContextPill(t domain.Thread) {
+	c := ui.Current()
+	prefersReducedMotion := func() bool { return s.reduceMotionIn(c) }
+	rx := s.rxInit()
+	v := s.session(t.ID)
+	vrx := v.rxInit()
+
+	threadMemo := ui.NewMemoFunc(func() domain.Thread {
+		for _, th := range rx.threads.Get() {
+			if th.ID == t.ID {
+				return th
+			}
 		}
-		overlay.Tooltip(c, btn, tip, overlay.TooltipProps{})
-	}
+		return t
+	}, nil)
+	statsMemo := ui.NewMemo(func() liveSessionStats {
+		th := threadMemo.Get()
+		_ = vrx.historyRev.Get()
+		_ = vrx.streamRev.Get()
+		_ = rx.runsRev.Get()
+		_ = rx.settingsRev.Get()
+		_ = rx.usageRev.Get()
+		activeRun, running := s.active(th.ID)
+		return s.computeSessionStats(th, v, activeRun, running, time.Now())
+	})
 
-	var popFocusWithin, popPressedOutside bool
-	ui.PopoverBase(c.Key("composer-ctx-pop-"+t.ID), btn, &s.contextPopOpen, func(panel ui.Element) {
-		popTr := panelCornerOpenTransition(motion.Top, reduceMotion, instant)
-		panel.AttachTo(btn, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 8, 0).AttachedOrigin()
-		panel.Width(316).Radius(16).Material(liquidPopoverMaterial(p, false)).Border(1, liquidGlassBorder(p)).
-			Shadow(0, 16, 38, 0, liquidGlassShadow(p)).Clip().TextColor(p.Text).
-			Transition(popTr)
-		popFocusWithin = panel.FocusWithin()
-		popPressedOutside = panel.PressedOutside()
+	ui.Watch(rx.contextPopOpen.Get, func(open, _ bool) {
+		s.contextPopOpen = open
+	})
+	ui.Watch(rx.contextWindowOptionsOpen.Get, func(open, _ bool) {
+		s.contextWindowOptionsOpen = open
+	})
 
-		stagger := beginMenuStagger(c, panel, "ctx-pop-stagger-"+t.ID, 3, reduceMotion, instant)
-		panel.Children(func() {
-			ui.Column(c).FillWidth().Padding(14, 15, 13, 15).Gap(10).Children(func() {
-				// Header
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Children(func() {
-					popRing := contextRingGaugeWithMotion(c, "ctx-pop-ring-"+t.ID, 16, 2.0, st.ContextPercent, fg, trackCol, reduceMotion)
-					applySummaryOriginGlide(c, panel, popRing, "ctx-ring-glide-"+t.ID, anchorRingEl.Bounds(), reduceMotion, instant)
-					ui.Text(c, s.tr("Context window")).FontSize(13.5).FontWeight(650).TextColor(p.Text).Grow(1)
-					badgeText := "0%"
-					badgeCol := p.TextSubtle
-					badgeBg := settingsGlassTint(p, 0.52, 0.36)
-					if st.ContextLegacy {
-						badgeText = "—"
-					} else if st.ContextTokens > 0 {
-						badgeText = fmt.Sprintf("%.1f%%", st.ContextPercent)
-						badgeCol = fg
-						badgeBg = fg.Alpha(0.12)
-					}
-					ui.Row(c).Height(20).Padding(0, 7).Radius(999).AlignItems(ui.Center).Shrink(0).
-						Background(badgeBg).Children(func() {
-						applyNumericContentTransition(
-							ui.Text(c.Key("ctx-pop-pct-"+t.ID), badgeText).Font(p.CodeFont).FontFeatures("tnum").
-								FontSize(11).FontWeight(620).TextColor(badgeCol).SingleLine(),
-							reduceMotion, instant,
+	ui.Show(func() bool {
+		return statsMemo.Get().ContextWindow > 0
+	}, func() {
+		fgCol := func() style.Color {
+			return contextFillColor(s.pal(), statsMemo.Get().ContextPercent)
+		}
+		trackCol := func() style.Color {
+			p := s.pal()
+			if p.Dark {
+				return p.BorderStrong.Alpha(0.70)
+			}
+			return p.BorderStrong.Alpha(0.45)
+		}
+		pctText := func() string {
+			st := statsMemo.Get()
+			switch {
+			case st.ContextLegacy:
+				return "—"
+			case st.ContextTokens <= 0:
+				return "0%"
+			case st.ContextPercent < 1:
+				return "<1%"
+			default:
+				return fmt.Sprintf("%.0f%%", math.Round(st.ContextPercent))
+			}
+		}
+		txtCol := func() style.Color {
+			p := s.pal()
+			st := statsMemo.Get()
+			switch {
+			case st.ContextLegacy, st.ContextTokens <= 0:
+				return p.TextSubtle
+			case st.ContextPercent >= 80:
+				return p.Danger
+			case st.ContextPercent >= 60:
+				return p.Warning
+			default:
+				return p.TextMuted
+			}
+		}
+
+		btn := ui.ButtonBase().Key("composer-ctx-"+t.ID).Label(s.trSig("Context window")).Expanded(rx.contextPopOpen).
+			Style(
+				style.Height(28), style.Padding(0, 8, 0, 7), style.Gap(5.5), style.Radius(8),
+				style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+				style.BorderWidth(1),
+				style.Dynamic(func() style.Attr {
+					p := s.pal()
+					if rx.contextPopOpen.Get() {
+						return style.Of(
+							style.Background(p.SurfaceHover),
+							style.BorderColor(p.BorderStrong),
+							p.TransitionAttr,
 						)
-					})
-				})
+					}
+					return style.Of(
+						style.Background(style.Transparent),
+						style.BorderColor(style.Transparent),
+						style.Hover(style.Background(p.Surface), style.BorderColor(p.Border)),
+						p.TransitionAttr,
+					)
+				}),
+			)
 
-				// Main gauge card
-				gaugeCard := ui.Column(c).FillWidth().Padding(11, 12).Gap(8).Radius(11).
-					Background(settingsGlassTint(p, 0.56, 0.34)).Border(1, settingsGlassCardBorder(p))
-				if !glassIsSolid(p.GlassLevel) && !p.Dark {
-					gaugeCard.Shadow(0, 1, 6, 0, p.Shadow.Alpha(0.14))
+		var anchorRingEl ui.Element
+		btn.Children(func() {
+			anchorRingEl = contextRingGaugeReactive(
+				"ctx-ring-"+t.ID, 14, 1.8,
+				func() float64 { return statsMemo.Get().ContextPercent },
+				fgCol, trackCol, prefersReducedMotion,
+			)
+			applyNumericContentTransition(
+				ui.Text(pctText).Key("ctx-pill-pct-"+t.ID).Style(
+					style.Font(func() string { return s.pal().CodeFont }),
+					style.FontFeatures("tnum"),
+					style.FontSize(11.5),
+					style.FontWeight(550),
+					style.TextColor(txtCol),
+					style.SingleLine(true),
+				),
+				ui.Untrack(prefersReducedMotion), s.themeWaveActivePeek(),
+			)
+		}).OnClick(func() {
+			next := !rx.contextPopOpen.Peek()
+			s.setContextPopOpen(next)
+			if next {
+				s.contextWindowOptionsOpen = false
+				rx.contextWindowOptionsOpen.Set(false)
+				s.setStatsPopOpen(false)
+				s.setModelPopOpen(false)
+				s.setEffortPopOpen(false)
+			}
+		})
+
+		overlay.Tooltip(btn, func() string {
+			if rx.contextPopOpen.Get() {
+				return ""
+			}
+			_ = rx.language.Get()
+			st := statsMemo.Get()
+			if st.ContextLegacy {
+				return fmt.Sprintf("%s · %s %s", s.tr("Context window"), s.tr("Model limit"), formatCompactContext(st.ContextWindow))
+			}
+			if st.ContextTokens > 0 {
+				rem := max(st.ContextWindow-st.ContextTokens, 0)
+				return fmt.Sprintf("%s %s / %s (%.1f%%) · %s %s",
+					s.tr("Context"),
+					formatCompactContext(st.ContextTokens),
+					formatCompactContext(st.ContextWindow),
+					st.ContextPercent,
+					s.tr("Remaining"),
+					formatCompactContext(rem),
+				)
+			}
+			return fmt.Sprintf("%s 0 / %s", s.tr("Context"), formatCompactContext(st.ContextWindow))
+		}, overlay.TooltipProps{})
+
+		popFocus := syncPopoverFocus(btn, rx.contextPopOpen.Get)
+
+		ui.PopoverBase(btn, rx.contextPopOpen, func(panel ui.Element) {
+			rmInit := ui.Untrack(prefersReducedMotion)
+			instInit := s.themeWaveActivePeek()
+			panel.Key("composer-ctx-pop-"+t.ID).Style(
+				style.Width(316), style.Radius(16), style.BorderWidth(1), style.Overflow(style.Clip),
+				style.Dynamic(func() style.Attr {
+					p := s.pal()
+					rm := prefersReducedMotion()
+					popTr := panelCornerOpenTransition(motion.Top, rm, s.themeWaveActive())
+					return style.Of(
+						style.BorderColor(liquidGlassBorder(p)),
+						style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 38, Spread: 0, Color: liquidGlassShadow(p)}),
+						style.TextColor(p.Text),
+						popTr,
+					)
+				}),
+			).MaterialFunc(func() ui.Material {
+				return liquidPopoverMaterial(s.pal(), false)
+			})
+			popFocus.TrackPanel(panel)
+
+			stagger := beginMenuStagger(panel, "ctx-pop-stagger-"+t.ID, 3, rmInit, instInit)
+
+			barAnim := ui.NewAnimated(float32(statsMemo.Peek().ContextPercent), hudBarAnim)
+			ui.Watch(func() float32 {
+				return float32(statsMemo.Get().ContextPercent)
+			}, func(target, _ float32) {
+				if ui.Untrack(prefersReducedMotion) || s.themeWaveActivePeek() {
+					barAnim.Jump(target)
+				} else {
+					barAnim.Set(target)
 				}
-				stagger.Apply(gaugeCard, 0, 1)
-				var animPct float32
-				var barSettled bool
-				gaugeCard.Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Baseline).Gap(6).Children(func() {
-						usedStr := "0"
-						if st.ContextLegacy {
-							usedStr = "—"
-						} else if st.ContextTokens > 0 {
-							usedStr = formatCompactContext(st.ContextTokens)
-						}
-						applyNumericContentTransition(
-							ui.Text(c.Key("ctx-pop-used-"+t.ID), usedStr).Font(p.CodeFont).FontFeatures("tnum").
-								FontSize(18).FontWeight(680).TextColor(p.Text).SingleLine(),
-							reduceMotion, instant,
+			})
+
+			panel.Children(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Padding(14, 15, 13, 15), style.Gap(10)).Children(func() {
+					// Header
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(7)).Children(func() {
+						popRing := contextRingGaugeReactive(
+							"ctx-pop-ring-"+t.ID, 16, 2.0,
+							func() float64 { return statsMemo.Get().ContextPercent },
+							fgCol, trackCol, prefersReducedMotion,
 						)
-						ui.Text(c, "/ "+formatCompactContext(st.ContextWindow)+" tokens").Font(p.CodeFont).FontFeatures("tnum").
-							FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
-						ui.Spacer(c)
-						if !st.ContextLegacy {
-							rem := max(st.ContextWindow-st.ContextTokens, 0)
-							applyNumericContentTransition(
-								ui.Text(c.Key("ctx-pop-rem-"+t.ID), s.tr("Remaining")+" "+formatCompactContext(rem)).Font(p.CodeFont).FontFeatures("tnum").
-									FontSize(11).TextColor(p.TextMuted).SingleLine(),
-								reduceMotion, instant,
-							)
-						}
-					})
-
-					// Smooth horizontal fill bar (SendGrad + 2px Warning auto-compact tick at 88%, Spec 5.4)
-					barTrack := p.BorderStrong.Alpha(0.32)
-					if p.Dark {
-						barTrack = p.BorderStrong.Alpha(0.55)
-					}
-					barBox := ui.Box(c.Key("ctx-pop-bar-" + t.ID)).FillWidth().Height(6.5)
-					if reduceMotion || instant {
-						animPct = barBox.Jump("ctx-bar", float32(st.ContextPercent))
-					} else {
-						animPct = barBox.AnimateTo("ctx-bar", float32(st.ContextPercent), hudBarAnim)
-					}
-					barSettled = barBox.Settled("ctx-bar")
-					barBox.Draw(func(pt *ui.Painter, r ui.Rect) {
-						rad := r.H / 2
-						pt.Fill(r, barTrack, rad)
-						if animPct > 0.1 {
-							w := min(r.W, max(r.H, r.W*(animPct/100)))
-							fillR := ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}
-							if p.Nebula && st.ContextPercent < 70 {
-								pt.FillGradient(fillR, ui.LinearGradient{
-									Angle: 90,
-									Stops: []ui.GradientStop{
-										{Color: p.SendGrad[0], At: 0},
-										{Color: p.SendGrad[1], At: 1},
-									},
-								}, rad)
-							} else {
-								pt.Fill(fillR, fg, rad)
+						applySummaryOriginGlide(popRing, anchorRingEl.Bounds(), rmInit, instInit)
+						ui.Text(s.trSig("Context window")).Style(
+							style.FontSize(13.5), style.FontWeight(650),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+							style.Grow(1),
+						)
+						badgeText := func() string {
+							st := statsMemo.Get()
+							if st.ContextLegacy {
+								return "—"
 							}
+							if st.ContextTokens > 0 {
+								return fmt.Sprintf("%.1f%%", st.ContextPercent)
+							}
+							return "0%"
 						}
-						// 88% auto-compact Warning threshold marker (Spec 5.4, 19-context-popover)
-						if p.Nebula && r.W > 40 {
-							tx := r.X + r.W*0.88 - 1
-							pt.Fill(ui.Rect{X: tx, Y: r.Y - 1, W: 2, H: r.H + 2}, p.WarningFill, 1)
+						badgeCol := func() style.Color {
+							p := s.pal()
+							st := statsMemo.Get()
+							if !st.ContextLegacy && st.ContextTokens > 0 {
+								return contextFillColor(p, st.ContextPercent)
+							}
+							return p.TextSubtle
 						}
+						badgeBg := func() style.Color {
+							p := s.pal()
+							st := statsMemo.Get()
+							if !st.ContextLegacy && st.ContextTokens > 0 {
+								return contextFillColor(p, st.ContextPercent).Alpha(0.12)
+							}
+							return settingsGlassTint(p, 0.52, 0.36)
+						}
+						ui.Row().Style(
+							style.Height(20), style.Padding(0, 7), style.Radius(999),
+							style.Align(style.Center), style.NoShrink(true),
+							style.Background(badgeBg),
+						).Children(func() {
+							applyNumericContentTransition(
+								ui.Text(badgeText).Key("ctx-pop-pct-"+t.ID).Style(
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontFeatures("tnum"),
+									style.FontSize(11), style.FontWeight(620),
+									style.TextColor(badgeCol),
+									style.SingleLine(true),
+								),
+								rmInit, instInit,
+							)
+						})
 					})
 
-					if p.Nebula {
-						ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, s.tr("Context")).FontSize(10.5).TextColor(p.TextSubtle).SingleLine()
-							ui.Text(c, s.tr("Auto-compact ≈ 88%")).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
+					// Main gauge card
+					gaugeCard := ui.Column().Style(
+						style.Width(style.Fill), style.Padding(11, 12), style.Gap(8), style.Radius(11),
+						style.BorderWidth(1),
+						style.Dynamic(func() style.Attr {
+							p := s.pal()
+							attrs := []style.Attr{
+								style.Background(settingsGlassTint(p, 0.56, 0.34)),
+								style.BorderColor(settingsGlassCardBorder(p)),
+							}
+							if !glassIsSolid(p.GlassLevel) && !p.Dark {
+								attrs = append(attrs, style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 6, Spread: 0, Color: p.Shadow.Alpha(0.14)}))
+							}
+							return style.Of(attrs...)
+						}),
+					)
+					stagger.Apply(gaugeCard, 0, 1)
+					gaugeCard.Children(func() {
+						ui.Row().Style(style.Width(style.Fill), style.Align(style.Baseline), style.Gap(6)).Children(func() {
+							usedStr := func() string {
+								st := statsMemo.Get()
+								if st.ContextLegacy {
+									return "—"
+								}
+								if st.ContextTokens > 0 {
+									return formatCompactContext(st.ContextTokens)
+								}
+								return "0"
+							}
+							applyNumericContentTransition(
+								ui.Text(usedStr).Key("ctx-pop-used-"+t.ID).Style(
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontFeatures("tnum"),
+									style.FontSize(18), style.FontWeight(680),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+									style.SingleLine(true),
+								),
+								rmInit, instInit,
+							)
+							ui.Text(func() string {
+								return "/ " + formatCompactContext(statsMemo.Get().ContextWindow) + " tokens"
+							}).Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontFeatures("tnum"),
+								style.FontSize(11.5),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+								style.SingleLine(true),
+							)
+							ui.Spacer()
+							ui.Show(func() bool { return !statsMemo.Get().ContextLegacy }, func() {
+								applyNumericContentTransition(
+									ui.Text(func() string {
+										_ = rx.language.Get()
+										st := statsMemo.Get()
+										rem := max(st.ContextWindow-st.ContextTokens, 0)
+										return s.tr("Remaining") + " " + formatCompactContext(rem)
+									}).Key("ctx-pop-rem-"+t.ID).Style(
+										style.Font(func() string { return s.pal().CodeFont }),
+										style.FontFeatures("tnum"),
+										style.FontSize(11),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+										style.SingleLine(true),
+									),
+									rmInit, instInit,
+								)
+							})
 						})
-					}
 
-					statusText := s.tr("No messages in context yet")
-					statusCol := p.TextSubtle
-					switch {
-					case st.ContextLegacy:
-						statusText = s.tr("Context pending next turn")
-					case st.ContextTokens > 0 && st.ContextPercent >= 80:
-						statusText = s.tr("Context nearly full")
-						statusCol = p.Danger
-					case st.ContextTokens > 0 && st.ContextPercent >= 60:
-						statusText = s.tr("Context elevated")
-						statusCol = p.Warning
-					case st.ContextTokens > 0:
-						statusText = s.tr("Context healthy")
-						statusCol = p.TextMuted
-					}
-					ui.Text(c, statusText).FontSize(11).LineHeight(1.4).TextColor(statusCol)
-				})
-
-				metaCol := ui.Column(c).FillWidth().Gap(8)
-				stagger.Apply(metaCol, 1, 1)
-				metaCol.Children(func() {
-					s.modelContextWindowRow(c, p, t, st)
-
-					kv := func(label, val string) {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-							ui.Text(c, label).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
-							ui.Spacer(c)
-							ui.Text(c, val).Font(p.CodeFont).FontFeatures("tnum").
-								FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine()
+						// Smooth horizontal fill bar (SendGrad + 2px Warning auto-compact tick at 88%, Spec 5.4)
+						barBox := ui.Box().Key("ctx-pop-bar-"+t.ID).Style(style.Width(style.Fill), style.Height(6.5))
+						ui.Effect(func() {
+							cur := barAnim.Get()
+							st := statsMemo.Get()
+							_ = s.pal()
+							rm := prefersReducedMotion()
+							popTr := panelCornerOpenTransition(motion.Top, rm, s.themeWaveActive())
+							stagInFlight := stagger.active && stagger.elapsed != nil && !stagger.elapsed.Settled()
+							if stagger.elapsed != nil {
+								_ = stagger.elapsed.Get()
+							}
+							emitHUDContinuity("composer-ctx-pop-"+t.ID, hudContinuitySnapshot{
+								Value:        cur,
+								Target:       float32(st.ContextPercent),
+								PopoverDur:   transitionDuration(popTr, rm),
+								InFlight:     !barAnim.Settled() || stagInFlight,
+								ReduceMotion: rm,
+							})
+							barBox.Repaint()
 						})
-					}
-					if st.CompactCount > 0 {
-						cmpVal := fmt.Sprintf("%d", st.CompactCount)
-						if zh {
-							cmpVal = fmt.Sprintf("%d 次", st.CompactCount)
+						barBox.Draw(func(pt *ui.Painter, r ui.Rect) {
+							p := s.palPeek()
+							st := statsMemo.Peek()
+							animPct := barAnim.Peek()
+							barTrack := p.BorderStrong.Alpha(0.32)
+							if p.Dark {
+								barTrack = p.BorderStrong.Alpha(0.55)
+							}
+							fg := contextFillColor(p, st.ContextPercent)
+							rad := r.H / 2
+							pt.Fill(r, barTrack, rad)
+							if animPct > 0.1 {
+								w := min(r.W, max(r.H, r.W*(animPct/100)))
+								fillR := ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}
+								if p.Nebula && st.ContextPercent < 70 {
+									pt.FillGradient(fillR, ui.LinearGradient{
+										Angle: 90,
+										Stops: []ui.GradientStop{
+											{Color: p.SendGrad[0], At: 0},
+											{Color: p.SendGrad[1], At: 1},
+										},
+									}, rad)
+								} else {
+									pt.Fill(fillR, fg, rad)
+								}
+							}
+							// 88% auto-compact Warning threshold marker (Spec 5.4, 19-context-popover)
+							if p.Nebula && r.W > 40 {
+								tx := r.X + r.W*0.88 - 1
+								pt.Fill(ui.Rect{X: tx, Y: r.Y - 1, W: 2, H: r.H + 2}, p.WarningFill, 1)
+							}
+						})
+
+						ui.Show(func() bool { return s.pal().Nebula }, func() {
+							ui.Row().Style(style.Width(style.Fill), style.Justify(style.SpaceBetween), style.Align(style.Center)).Children(func() {
+								ui.Text(s.trSig("Context")).Style(
+									style.FontSize(10.5),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+									style.SingleLine(true),
+								)
+								ui.Text(s.trSig("Auto-compact ≈ 88%")).Style(
+									style.FontSize(10.5), style.FontFeatures("tnum"),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+									style.SingleLine(true),
+								)
+							})
+						})
+
+						ui.Text(func() string {
+							_ = rx.language.Get()
+							st := statsMemo.Get()
+							switch {
+							case st.ContextLegacy:
+								return s.tr("Context pending next turn")
+							case st.ContextTokens > 0 && st.ContextPercent >= 80:
+								return s.tr("Context nearly full")
+							case st.ContextTokens > 0 && st.ContextPercent >= 60:
+								return s.tr("Context elevated")
+							case st.ContextTokens > 0:
+								return s.tr("Context healthy")
+							default:
+								return s.tr("No messages in context yet")
+							}
+						}).Style(
+							style.FontSize(11), style.LineHeight(1.4),
+							style.TextColor(func() style.Color {
+								p := s.pal()
+								st := statsMemo.Get()
+								switch {
+								case st.ContextLegacy:
+									return p.TextSubtle
+								case st.ContextTokens > 0 && st.ContextPercent >= 80:
+									return p.Danger
+								case st.ContextTokens > 0 && st.ContextPercent >= 60:
+									return p.Warning
+								case st.ContextTokens > 0:
+									return p.TextMuted
+								default:
+									return p.TextSubtle
+								}
+							}),
+						)
+					})
+
+					metaCol := ui.Column().Style(style.Width(style.Fill), style.Gap(8))
+					stagger.Apply(metaCol, 1, 1)
+					metaCol.Children(func() {
+						s.modelContextWindowRow(t.ID, threadMemo, statsMemo)
+
+						kv := func(label func() string, val func() string) {
+							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+								ui.Text(label).Style(
+									style.FontSize(11.5),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+									style.NoShrink(true),
+								)
+								ui.Spacer()
+								ui.Text(val).Style(
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontFeatures("tnum"),
+									style.FontSize(11.5), style.FontWeight(540),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+									style.SingleLine(true),
+								)
+							})
 						}
-						kv(s.tr("Compactions"), cmpVal)
-					}
-					if st.TotalTokens > 0 {
-						kv(s.tr("Session cumulative"), formatTokenCount(st.TotalTokens)+" tok")
-					}
-				})
-				emitHUDContinuity("composer-ctx-pop-"+t.ID, hudContinuitySnapshot{
-					Value:        animPct,
-					Target:       float32(st.ContextPercent),
-					PopoverDur:   popTr.Duration,
-					InFlight:     !barSettled || stagger.active,
-					ReduceMotion: reduceMotion,
+						ui.Show(func() bool { return statsMemo.Get().CompactCount > 0 }, func() {
+							kv(s.trSig("Compactions"), func() string {
+								_ = rx.language.Get()
+								c := statsMemo.Get().CompactCount
+								if s.isZH() {
+									return fmt.Sprintf("%d 次", c)
+								}
+								return fmt.Sprintf("%d", c)
+							})
+						})
+						ui.Show(func() bool { return statsMemo.Get().TotalTokens > 0 }, func() {
+							kv(s.trSig("Session cumulative"), func() string {
+								return formatTokenCount(statsMemo.Get().TotalTokens) + " tok"
+							})
+						})
+					})
 				})
 			})
-		})
+		}, ui.Placement{Side: ui.SideTop, Align: style.End, Offset: 8})
 	})
-	syncPopoverFocus(btn, "composer-ctx-pop-"+t.ID, s.contextPopOpen, popFocusWithin, popPressedOutside)
 }
 
 func (s *desktop) contextWindowModel(t domain.Thread) domain.ModelInfo {
@@ -619,80 +864,178 @@ func (s *desktop) contextWindowModel(t domain.Thread) domain.ModelInfo {
 	return domain.ModelInfo{}
 }
 
-func (s *desktop) modelContextWindowRow(c *ui.Context, p palette, t domain.Thread, st liveSessionStats) {
-	model := s.contextWindowModel(t)
-	var choices []int64
-	if model.ContextWindow != nil {
-		choices = model.ContextWindow.Choices()
+func (s *desktop) modelContextWindowRow(threadID string, threadMemo *ui.Memo[domain.Thread], statsMemo *ui.Memo[liveSessionStats]) {
+	c := ui.Current()
+	prefersReducedMotion := func() bool { return s.reduceMotionIn(c) }
+	rx := s.rxInit()
+	type ctxWinInfo struct {
+		thread    domain.Thread
+		model     domain.ModelInfo
+		choices   []int64
+		canChange bool
 	}
-	canChange := len(choices) > 0 && !st.Running && t.Role != "reviewer" && (s.connected || s.writes == nil)
-	reduceMotion := s.reduceMotion(c)
-	openChoices := canChange && s.contextWindowOptionsOpen
-	host := ui.Column(c.Key("context-window-host-" + t.ID)).FillWidth()
-	prog := s.animatedDisclosureProgress(host, "ctx-win-fold", openChoices, reduceMotion)
+	infoMemo := ui.NewMemoFunc(func() ctxWinInfo {
+		th := threadMemo.Get()
+		st := statsMemo.Get()
+		conn := rx.connected.Get()
+		_ = rx.settingsRev.Get()
+		model := s.contextWindowModel(th)
+		var choices []int64
+		if model.ContextWindow != nil {
+			choices = model.ContextWindow.Choices()
+		}
+		canChange := len(choices) > 0 && !st.Running && th.Role != "reviewer" && (conn || s.writes == nil)
+		return ctxWinInfo{thread: th, model: model, choices: choices, canChange: canChange}
+	}, nil)
+	openChoices := func() bool {
+		return infoMemo.Get().canChange && rx.contextWindowOptionsOpen.Get()
+	}
+	prog := s.animatedDisclosureProgress(openChoices, prefersReducedMotion)
 
+	host := ui.Column().Key("context-window-host-" + threadID).Style(style.Width(style.Fill))
 	host.Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Text(c, s.tr("Model limit")).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
-			ui.Spacer(c)
-			value := formatCompactContext(st.ContextWindow)
-			if !canChange {
-				ui.Text(c, value).Font(p.CodeFont).FontFeatures("tnum").
-					FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine()
-				return
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+			ui.Text(s.trSig("Model limit")).Style(
+				style.FontSize(11.5),
+				style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+				style.NoShrink(true),
+			)
+			ui.Spacer()
+			valueFn := func() string {
+				return formatCompactContext(statsMemo.Get().ContextWindow)
 			}
-			button := ui.ButtonBase(c.Key("context-window-choices-"+t.ID)).
-				Label(s.tr("Model limit")+" "+value).Expanded(s.contextWindowOptionsOpen).
-				Height(24).Padding(0, 6).Gap(4).Radius(6).AlignItems(ui.Center).
-				Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
-			if button.Hovered() || s.contextWindowOptionsOpen {
-				button.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-			}
-			button.Children(func() {
-				ui.Text(c, value).Font(p.CodeFont).FontFeatures("tnum").
-					FontSize(11.5).FontWeight(540).TextColor(p.Text).SingleLine()
-				ui.Icon(c, kubai.ChevronDown()).FontSize(11.5).TextColor(p.IconMuted).Rotate(180 * prog)
-			}).OnClick(func() { s.contextWindowOptionsOpen = !s.contextWindowOptionsOpen })
+			ui.Show(func() bool { return !infoMemo.Get().canChange }, func() {
+				ui.Text(valueFn).Style(
+					style.Font(func() string { return s.pal().CodeFont }),
+					style.FontFeatures("tnum"),
+					style.FontSize(11.5), style.FontWeight(540),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+					style.SingleLine(true),
+				)
+			})
+			ui.Show(func() bool { return infoMemo.Get().canChange }, func() {
+				button := ui.ButtonBase().Key("context-window-choices-"+threadID).
+					Label(func() string {
+						_ = rx.language.Get()
+						return s.tr("Model limit") + " " + valueFn()
+					}).
+					Expanded(rx.contextWindowOptionsOpen).
+					Style(
+						style.Height(24), style.Padding(0, 6), style.Gap(4), style.Radius(6),
+						style.Align(style.Center), style.BorderWidth(1), style.Cursor(style.CursorPointer),
+						style.Dynamic(func() style.Attr {
+							p := s.pal()
+							if rx.contextWindowOptionsOpen.Get() {
+								return style.Of(
+									style.Background(settingsGlassHoverBg(p)),
+									style.BorderColor(settingsGlassHoverBorder(p)),
+									p.TransitionAttr,
+								)
+							}
+							return style.Of(
+								style.Background(style.Transparent),
+								style.BorderColor(style.Transparent),
+								style.Hover(
+									style.Background(settingsGlassHoverBg(p)),
+									style.BorderColor(settingsGlassHoverBorder(p)),
+								),
+								p.TransitionAttr,
+							)
+						}),
+					)
+				button.Children(func() {
+					ui.Text(valueFn).Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontFeatures("tnum"),
+						style.FontSize(11.5), style.FontWeight(540),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+						style.SingleLine(true),
+					)
+					ui.Icon(kubai.ChevronDown()).Style(
+						style.FontSize(11.5),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })),
+						ui.LivePose(func() style.Transform {
+							return style.Transform{Rotate: 180 * prog.Get()}
+						}),
+					)
+				}).OnClick(func() {
+					next := !rx.contextWindowOptionsOpen.Peek()
+					s.contextWindowOptionsOpen = next
+					rx.contextWindowOptionsOpen.Set(next)
+				})
+			})
 		})
 
-		s.animatedDisclosureBody(c, host, "ctx-win-body-"+t.ID, openChoices, prog, func() {
-			current := model.ContextWindow.Default
-			if t.ContextWindow > 0 {
-				current = min(t.ContextWindow, model.ContextWindow.Max)
-			}
-			ui.Box(c).FillWidth().Padding(6, 0, 0, 0).Children(func() {
-				ui.Row(c).FillWidth().Gap(4).Padding(3).Radius(8).
-					Background(settingsGlassTint(p, 0.44, 0.30)).Border(1, settingsGlassCardBorder(p)).
-					Children(func() {
-						for _, size := range choices {
+		s.animatedDisclosureBody("ctx-win-body-"+threadID, openChoices, prog, func() {
+			ui.Dynamic(func() {
+				info := infoMemo.Get()
+				if info.model.ContextWindow == nil || len(info.choices) == 0 {
+					return
+				}
+				current := info.model.ContextWindow.Default
+				if info.thread.ContextWindow > 0 {
+					current = min(info.thread.ContextWindow, info.model.ContextWindow.Max)
+				}
+				ui.Box().Style(style.Width(style.Fill), style.Padding(6, 0, 0, 0)).Children(func() {
+					ui.Row().Style(
+						style.Width(style.Fill), style.Gap(4), style.Padding(3), style.Radius(8),
+						style.BorderWidth(1),
+						style.Background(s.palColor(func(p palette) style.Color { return settingsGlassTint(p, 0.44, 0.30) })),
+						style.BorderColor(s.palColor(func(p palette) style.Color { return settingsGlassCardBorder(p) })),
+					).Children(func() {
+						for _, sz := range info.choices {
+							size := sz
 							label := formatCompactContext(size)
 							selected := size == current
-							option := ui.ButtonBase(c.Key("context-window-"+label)).Label(label).Selected(selected).
-								Grow(1).Height(24).Padding(0, 6).Center().
-								Radius(6).Border(1, ui.Transparent).Cursor(ui.CursorPointer).Transition(p.Transition)
-							fg := p.TextMuted
-							if selected {
-								option.Background(settingsGlassActivePillBg(p)).Border(1, p.Accent.Alpha(0.32))
-								fg = p.Accent
-							} else if option.Hovered() {
-								option.Background(settingsGlassHoverBg(p)).Border(1, settingsGlassHoverBorder(p))
-								fg = p.Text
-							}
+							option := ui.ButtonBase().Key("context-window-"+label).Label(label).Selected(selected).
+								Style(
+									style.Grow(1), style.Height(24), style.Padding(0, 6),
+									style.Align(style.Center), style.Justify(style.Center),
+									style.Radius(6), style.BorderWidth(1), style.Cursor(style.CursorPointer),
+									style.Dynamic(func() style.Attr {
+										p := s.pal()
+										if selected {
+											return style.Of(
+												style.Background(settingsGlassActivePillBg(p)),
+												style.BorderColor(p.Accent.Alpha(0.32)),
+												style.TextColor(p.Accent),
+												p.TransitionAttr,
+											)
+										}
+										return style.Of(
+											style.Background(style.Transparent),
+											style.BorderColor(style.Transparent),
+											style.TextColor(p.TextMuted),
+											style.Hover(
+												style.Background(settingsGlassHoverBg(p)),
+												style.BorderColor(settingsGlassHoverBorder(p)),
+												style.TextColor(p.Text),
+											),
+											p.TransitionAttr,
+										)
+									}),
+								)
 							option.Children(func() {
-								ui.Text(c, label).Font(p.CodeFont).FontFeatures("tnum").
-									FontSize(11.5).FontWeight(550).TextColor(fg).SingleLine()
+								ui.Text(label).Style(
+									style.Font(func() string { return s.pal().CodeFont }),
+									style.FontFeatures("tnum"),
+									style.FontSize(11.5), style.FontWeight(550),
+									style.SingleLine(true),
+								)
 							}).OnClick(func() {
 								tokens := size
-								if size == model.ContextWindow.Default {
+								if size == info.model.ContextWindow.Default {
 									tokens = 0
 								}
 								s.contextWindowOptionsOpen = false
-								if tokens != t.ContextWindow {
-									s.setThreadContextWindow(t, domain.ContextWindowSelection{Model: model.ID, Tokens: tokens})
+								rx.contextWindowOptionsOpen.Set(false)
+								if tokens != info.thread.ContextWindow {
+									s.setThreadContextWindow(info.thread, domain.ContextWindowSelection{Model: info.model.ID, Tokens: tokens})
 								}
 							})
 						}
 					})
+				})
 			})
 		})
 	})
@@ -701,537 +1044,1157 @@ func (s *desktop) modelContextWindowRow(c *ui.Context, p palette, t domain.Threa
 // sessionTelemetryPill renders a compact, whisper-quiet session telemetry trigger pill
 // (placed inline inside the 40px island header on desktop, or subtly beneath the composer
 // on narrow viewports) that pops open the full Turn Telemetry cockpit popover on click.
-func (s *desktop) sessionTelemetryPill(c *ui.Context, p palette, t domain.Thread, st liveSessionStats, activeRun domain.Run, running, popDown bool) {
-	if !st.HasData {
-		return
-	}
-
-	zh := s.isZH()
-	sessionHitPct, hasSessionCache := domain.CacheHitRateKnown(st.InputTokens, st.CacheReadTokens, st.CacheWriteTokens, st.CacheKnown)
-	state := s.threadState(t.ID)
-	phase := s.threadOrbPhase(t, state)
-	reduceMotion := s.reduceMotion(c)
-	instant := s.themeWave.active
-
-	pill := ui.ButtonBase(c.Key("composer-stats-"+t.ID)).Label(s.tr("Turn telemetry")).
-		Height(24).Padding(0, 8).Gap(5.5).Radius(8).
-		AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer).Transition(p.Transition)
-	if s.statsPopOpen {
-		pill.Background(p.SurfaceHover.Alpha(0.85)).Border(1, p.BorderStrong)
-	} else if pill.Hovered() {
-		pill.Background(p.SurfaceHover.Alpha(0.62)).Border(1, p.Border)
-	} else {
-		pill.Background(ui.Transparent).Border(1, ui.Transparent)
-	}
-	chevProg := s.animatedDisclosureProgress(pill, "stats-pill-chev-"+t.ID, s.statsPopOpen, reduceMotion)
-
-	dotSep := func() {
-		ui.Text(c, "·").FontSize(10.5).TextColor(p.TextSubtle.Alpha(0.55)).SingleLine().Shrink(0)
-	}
-
-	var anchorGlyphEl ui.Element
-	pill.Children(func() {
-		if running || phase == phaseApproval || phase == phaseConfirm || state == domain.Failed || state == domain.Interrupted {
-			settledStatic := !running && (state == domain.Failed || state == domain.Interrupted)
-			agentOrb(c, "comp-orb-"+t.ID, t.Runtime, phase, 13.5, running, agentOrbOpts{
-				Effort:       s.effectiveThreadEffort(t),
-				Dark:         p.Dark,
-				Theme:        p,
-				ReduceMotion: reduceMotion,
-				DisableAura:  true,
-				UseFixedTime: settledStatic,
-				FixedTime:    2.0,
-			}, ui.Element{}, 0, 0)
-
-			if running {
-				durTxt := formatWorkDuration(st.TurnDuration, zh, true)
-				liveMain := fmt.Sprintf("Turn %d · %s", max(st.Turns, 1), durTxt)
-				if zh {
-					liveMain = fmt.Sprintf("第 %d 轮 · %s", max(st.Turns, 1), durTxt)
-				}
-				if phase == phaseApproval || phase == phaseConfirm {
-					liveMain = orbPhaseShortBadge(phase, zh) + " · " + liveMain
-				}
-				ui.Text(c, liveMain).FontSize(11).FontWeight(520).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
-				if st.TurnSpeed > 0 {
-					dotSep()
-					ui.Text(c.Key("live-tps-"+activeRun.ID), formatSpeedTPS(st.TurnSpeed)).
-						Font(p.CodeFont).FontFeatures("tnum").FontSize(11).FontWeight(540).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				}
-				effTier := domain.EffectiveServiceTier(domain.ServiceTier(st.TurnServiceTier), domain.TierStandard)
-				if effTier != domain.TierStandard {
-					_, _, tierFg, tierIc := speedTierColors(p, effTier)
-					ui.Row(c).Gap(2.5).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Icon(c, tierIc).Size(10.5, 10.5).FontSize(10.5).TextColor(tierFg).Shrink(0)
-						ui.Text(c, s.speedTierLabel(effTier)).FontSize(10.5).FontWeight(580).TextColor(tierFg).SingleLine()
-					})
-				}
-			} else {
-				statusLabel := orbPhaseShortBadge(phase, zh)
-				if st.TotalTokens > 0 {
-					statusLabel += " · " + formatTokenCount(st.TotalTokens)
-				}
-				ui.Text(c, statusLabel).FontSize(11).FontWeight(520).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0)
-			}
-		} else {
-			anchorGlyphEl = ui.Icon(c.Key("stats-pill-ic-"+t.ID), kubai.Activity()).FontSize(11.5).TextColor(p.IconMuted.Alpha(0.85)).Shrink(0)
-			// Compact scannable idle metrics: [9.4M · 18 tok/s · ● 命中 99.0%] or [6 轮 · 81 步]
-			shownPrimary := false
-			if st.TotalTokens > 0 {
-				applyNumericContentTransition(
-					ui.Text(c.Key("stats-pill-tok-"+t.ID), formatTokenCount(st.TotalTokens)).Font(p.CodeFont).FontSize(11).FontWeight(520).
-						FontFeatures("tnum").TextColor(p.TextMuted).SingleLine().Shrink(0),
-					reduceMotion, instant,
-				)
-				shownPrimary = true
-			}
-			if st.OverallSpeed > 0 {
-				if shownPrimary {
-					dotSep()
-				}
-				applyNumericContentTransition(
-					ui.Text(c.Key("stats-pill-spd-"+t.ID), fmt.Sprintf("%.0f tok/s", math.Round(st.OverallSpeed))).
-						Font(p.CodeFont).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0),
-					reduceMotion, instant,
-				)
-				shownPrimary = true
-			}
-			if !shownPrimary {
-				turnSummary := fmt.Sprintf("%d turns · %d steps", max(st.Turns, 1), st.Steps)
-				if zh {
-					turnSummary = fmt.Sprintf("%d 轮 · %d 步", max(st.Turns, 1), st.Steps)
-				}
-				ui.Text(c, turnSummary).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
-			}
-		}
-
-		if hasSessionCache && !running {
-			dotSep()
-			hitTxt := fmt.Sprintf("%s %.1f%%", s.tr("Hit"), sessionHitPct)
-			if !zh {
-				hitTxt = fmt.Sprintf("%.1f%% hit", sessionHitPct)
-			}
-			if sessionHitPct >= 50 {
-				ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-					ui.Box(c).Size(4.5, 4.5).Radius(2.25).Background(p.Success.Alpha(0.88)).Shrink(0)
-					applyNumericContentTransition(
-						ui.Text(c.Key("stats-pill-hit-"+t.ID), hitTxt).Font(p.CodeFont).FontSize(11).FontWeight(540).FontFeatures("tnum").
-							TextColor(p.Success.Alpha(0.92)).SingleLine(),
-						reduceMotion, instant,
-					)
-				})
-			} else {
-				applyNumericContentTransition(
-					ui.Text(c.Key("stats-pill-hit-"+t.ID), hitTxt).Font(p.CodeFont).FontSize(11).FontWeight(520).FontFeatures("tnum").
-						TextColor(p.TextSubtle).SingleLine(),
-					reduceMotion, instant,
-				)
-			}
-		}
-
-		chev := kubai.ChevronDown()
-		if !popDown {
-			chev = kubai.ChevronUp()
-		}
-		ui.Icon(c, chev).FontSize(10.5).TextColor(p.IconMuted.Alpha(0.75)).Shrink(0).Rotate(180 * chevProg)
-	}).OnClick(func() {
-		s.statsPopOpen = !s.statsPopOpen
-		if s.statsPopOpen {
-			s.contextPopOpen = false
-		}
+func (s *desktop) sessionTelemetryPill(popDown bool) {
+	viewCtx := ui.Current()
+	prefersReducedMotion := func() bool { return s.reduceMotionIn(viewCtx) }
+	rx := s.rxInit()
+	ui.Watch(rx.statsPopOpen.Get, func(open, _ bool) {
+		s.statsPopOpen = open
 	})
 
-	var popFocusWithin, popPressedOutside bool
-	ui.PopoverBase(c.Key("composer-stats-pop-"+t.ID), pill, &s.statsPopOpen, func(panel ui.Element) {
-		popSide := motion.Top
-		if popDown {
-			popSide = motion.Bottom
-			panel.AttachTo(pill, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(8, 0, 0, 0).AttachedOrigin()
-		} else {
-			panel.AttachTo(pill, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, 0, 8, 0).AttachedOrigin()
+	threadIDMemo := ui.NewMemo(func() string {
+		th, ok := s.currentReactive()
+		if !ok {
+			return ""
 		}
-		popTr := panelCornerOpenTransition(popSide, reduceMotion, instant)
-		panel.Width(360).Radius(16).Material(liquidPopoverMaterial(p, false)).Border(1, liquidGlassBorder(p)).
-			Shadow(0, 16, 38, 0, liquidGlassShadow(p)).Clip().TextColor(p.Text).Transition(popTr)
-		popFocusWithin = panel.FocusWithin()
-		popPressedOutside = panel.PressedOutside()
+		return th.ID
+	})
 
-		stagger := beginMenuStagger(c, panel, "stats-pop-stagger-"+t.ID, 4, reduceMotion, instant)
-		fallbackModel := s.runtimeSettings.ConfigFor(t.Runtime).Model
-		effModel := displayModelName(s, t.Runtime, t.Model, fallbackModel)
+	ui.Dynamic(func() {
+		tid := threadIDMemo.Get()
+		if tid == "" {
+			return
+		}
+		v := s.session(tid)
+		vrx := v.rxInit()
+		liveTick := ui.NewSignal[uint64](0)
 
-		kvRow := func(label, value string) {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, label).FontSize(12).TextColor(p.TextMuted).Shrink(0)
-				ui.Spacer(c)
-				ui.Text(c, value).FontSize(12).FontWeight(540).FontFeatures("tnum").TextColor(p.Text).SingleLine().Ellipsis("…")
+		threadMemo := ui.NewMemoFunc(func() domain.Thread {
+			if th, ok := s.currentReactive(); ok && th.ID == tid {
+				return th
+			}
+			for _, th := range rx.threads.Get() {
+				if th.ID == tid {
+					return th
+				}
+			}
+			return domain.Thread{ID: tid}
+		}, nil)
+
+		type runInfo struct {
+			activeRun domain.Run
+			running   bool
+		}
+		runInfoMemo := ui.NewMemoFunc(func() runInfo {
+			_ = rx.runsRev.Get()
+			r, ok := s.active(tid)
+			return runInfo{activeRun: r, running: ok}
+		}, nil)
+
+		ui.Effect(func() {
+			if !runInfoMemo.Get().running {
+				return
+			}
+			_ = liveTick.Get()
+			cancel := viewCtx.After(time.Second, func() {
+				liveTick.Set(liveTick.Peek() + 1)
 			})
-		}
+			ui.OnCleanup(cancel)
+		})
 
-		panel.Children(func() {
-			ui.Column(c).FillWidth().Padding(14, 15, 13, 15).Gap(10).Children(func() {
-				// Header
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-					hdrIc := ui.Icon(c.Key("stats-pop-ic-"+t.ID), kubai.Activity()).FontSize(13.5).TextColor(p.Accent).Shrink(0)
-					if anchorGlyphEl != (ui.Element{}) {
-						applySummaryOriginGlide(c, panel, hdrIc, "stats-ic-glide-"+t.ID, anchorGlyphEl.Bounds(), reduceMotion, instant)
-					}
-					ui.Text(c, s.tr("Turn telemetry")).FontSize(13.5).FontWeight(650).TextColor(p.Text).Grow(1)
-					meta := fmt.Sprintf("%d turns · %d steps", max(st.Turns, 1), st.Steps)
-					if zh {
-						meta = fmt.Sprintf("%d 轮 · %d 步 · %d 条", max(st.Turns, 1), st.Steps, st.Records)
-					}
-					ui.Text(c, meta).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
-				})
+		statsMemo := ui.NewMemo(func() liveSessionStats {
+			th := threadMemo.Get()
+			ri := runInfoMemo.Get()
+			_ = vrx.historyRev.Get()
+			_ = vrx.streamRev.Get()
+			_ = rx.settingsRev.Get()
+			_ = rx.usageRev.Get()
+			if ri.running {
+				_ = liveTick.Get()
+			}
+			return s.computeSessionStats(th, v, ri.activeRun, ri.running, time.Now())
+		})
 
-				// 3-column mini telemetry KPI tiles (frosted crystal glass insets)
-				ui.Row(c).FillWidth().Gap(7).Children(func() {
-					tile := func(idx int, key, val, lbl string, col ui.Color) {
-						card := ui.Column(c.Key("stats-tile-"+key+"-"+t.ID)).Grow(1).Basis(0).Padding(9, 8).Gap(2.5).Radius(11).
-							Background(settingsGlassTint(p, 0.56, 0.34)).Border(1, settingsGlassCardBorder(p)).
-							AlignItems(ui.Center)
-						if !glassIsSolid(p.GlassLevel) && !p.Dark {
-							card.Shadow(0, 1, 6, 0, p.Shadow.Alpha(0.14))
-						}
-						stagger.Apply(card, idx, 1)
-						card.Children(func() {
-							applyNumericContentTransition(
-								ui.Text(c.Key("stats-tile-v-"+key+"-"+t.ID), val).FontSize(14.5).FontWeight(660).FontFeatures("tnum").TextColor(col).SingleLine(),
-								reduceMotion, instant,
+		ui.Show(func() bool { return statsMemo.Get().HasData }, func() {
+			rmInit := ui.Untrack(prefersReducedMotion)
+			instInit := s.themeWaveActivePeek()
+			chevProg := s.animatedDisclosureProgress(rx.statsPopOpen.Get, prefersReducedMotion)
+
+			dotSep := func() {
+				ui.Text("·").Style(
+					style.FontSize(10.5),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle.Alpha(0.55) })),
+					style.SingleLine(true), style.NoShrink(true),
+				)
+			}
+
+			pill := ui.ButtonBase().Key("composer-stats-"+tid).Label(s.trSig("Turn telemetry")).Expanded(rx.statsPopOpen).
+				Style(
+					style.Height(24), style.Padding(0, 8), style.Gap(5.5), style.Radius(8),
+					style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
+					style.BorderWidth(1),
+					style.Dynamic(func() style.Attr {
+						p := s.pal()
+						if rx.statsPopOpen.Get() {
+							return style.Of(
+								style.Background(p.SurfaceHover.Alpha(0.85)),
+								style.BorderColor(p.BorderStrong),
+								p.TransitionAttr,
 							)
-							ui.Text(c, lbl).FontSize(10.5).FontWeight(500).TextColor(p.TextSubtle).SingleLine()
-						})
-					}
-					tokVal := "—"
-					if st.TotalTokens > 0 {
-						tokVal = formatTokenCount(st.TotalTokens)
-					}
-					spdVal := "—"
-					if st.OverallSpeed > 0 {
-						spdVal = fmt.Sprintf("%.0f/s", math.Round(st.OverallSpeed))
-					}
-					tile(0, "tok", tokVal, s.tr("Total tokens"), p.Text)
-					tile(1, "spd", spdVal, s.tr("Avg speed"), p.Accent)
-					tile(2, "tools", fmt.Sprint(st.ToolCalls), s.tr("Tool calls"), p.Info)
-				})
-
-				// Animated token & prompt-cache distribution bar (Spec 5.4: Cache=Accent, Input=Primary, Output=Accent2)
-				if hasSessionCache {
-					cacheCol := p.Success
-					inCol := p.Accent
-					outCol := p.Info
-					writeCol := p.Warning
-					if p.Nebula {
-						cacheCol = p.Accent
-						inCol = p.PrimaryFill
-						outCol = p.Accent2Fill
-					}
-					sum := float64(st.CacheReadTokens + st.CacheWriteTokens + st.InputTokens + st.OutputTokens)
-					if sum > 0 {
-						readPct := float32(float64(st.CacheReadTokens) * 100 / sum)
-						writePct := float32(float64(st.CacheWriteTokens) * 100 / sum)
-						inPct := float32(float64(st.InputTokens) * 100 / sum)
-						distWrap := ui.Column(c).FillWidth().Gap(6)
-						stagger.Apply(distWrap, 3, 1)
-						distWrap.Children(func() {
-							distBar := ui.Box(c.Key("stats-dist-" + t.ID)).FillWidth().Height(6.5)
-							var animRead, animWrite, animIn float32
-							if reduceMotion || instant {
-								animRead = distBar.Jump("cr-pct", readPct)
-								animWrite = distBar.Jump("cw-pct", writePct)
-								animIn = distBar.Jump("in-pct", inPct)
-							} else {
-								animRead = distBar.AnimateTo("cr-pct", readPct, hudBarAnim)
-								animWrite = distBar.AnimateTo("cw-pct", writePct, hudBarAnim)
-								animIn = distBar.AnimateTo("in-pct", inPct, hudBarAnim)
-							}
-							distBar.Draw(func(pt *ui.Painter, r ui.Rect) {
-								rad := r.H / 2
-								pt.Clip(r, rad, func() {
-									// Base layer = Output
-									pt.Fill(r, outCol.Alpha(0.88), 0)
-									x := r.X
-									if w := r.W * (animRead / 100); w > 0.5 {
-										pt.Fill(ui.Rect{X: x, Y: r.Y, W: w, H: r.H}, cacheCol, 0)
-										x += w
-									}
-									if w := r.W * (animWrite / 100); w > 0.5 {
-										pt.Fill(ui.Rect{X: x, Y: r.Y, W: w, H: r.H}, writeCol, 0)
-										x += w
-									}
-									if w := r.W * (animIn / 100); w > 0.5 {
-										pt.Fill(ui.Rect{X: x, Y: r.Y, W: w, H: r.H}, inCol, 0)
-									}
-								})
-							})
-							// Row 1: Cache hit rate + Read/Write breakdown
-							ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(6).Children(func() {
-								hitCol := p.TextMuted
-								if sessionHitPct >= 50 {
-									hitCol = cacheCol
-								}
-								ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-									ui.Box(c).Size(7, 7).Radius(3.5).Background(cacheCol)
-									ui.Text(c, fmt.Sprintf("%s %.1f%%", s.tr("Cache hit"), sessionHitPct)).
-										FontSize(11).FontWeight(620).FontFeatures("tnum").TextColor(hitCol).SingleLine()
-								})
-								rwTxt := fmt.Sprintf("%s %s · %s %s", s.tr("Read"), formatTokenCount(st.CacheReadTokens), s.tr("Write"), formatTokenCount(st.CacheWriteTokens))
-								ui.Text(c, rwTxt).Font(p.CodeFont).FontSize(10.5).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
-							})
-							// Row 2: Uncached Input + Output
-							ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(6).Children(func() {
-								ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-									ui.Box(c).Size(7, 7).Radius(3.5).Background(inCol)
-									ui.Text(c, fmt.Sprintf("%s %s", s.tr("Input"), formatTokenCount(st.InputTokens))).
-										FontSize(10.5).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-								})
-								ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-									ui.Box(c).Size(7, 7).Radius(3.5).Background(outCol)
-									ui.Text(c, fmt.Sprintf("%s %s", s.tr("Output"), formatTokenCount(st.OutputTokens))).
-										FontSize(10.5).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-								})
-							})
-						})
-					}
-				} else if st.InputTokens > 0 || st.OutputTokens > 0 {
-					sum := float64(st.InputTokens + st.OutputTokens)
-					inPct := float32(float64(st.InputTokens) * 100 / sum)
-					outPct := 100 - inPct
-					ui.Column(c).FillWidth().Gap(5).Children(func() {
-						distBar := ui.Box(c.Key("stats-dist-" + t.ID)).FillWidth().Height(6)
-						animIn := distBar.AnimateTo("in-pct", inPct, hudBarAnim)
-						distBar.Draw(func(pt *ui.Painter, r ui.Rect) {
-							pt.Fill(r, p.Info.Alpha(0.75), 3)
-							w := r.W * (animIn / 100)
-							if w > 1 {
-								pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}, p.Accent, 3)
-							}
-						})
-						ui.Row(c).FillWidth().Justify(ui.SpaceBetween).Children(func() {
-							ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-								ui.Box(c).Size(7, 7).Radius(3.5).Background(p.Accent)
-								ui.Text(c, fmt.Sprintf("%s %.0f%% (%s)", s.tr("Input"), math.Round(float64(inPct)), formatTokenCount(st.InputTokens))).
-									FontSize(10.5).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-							})
-							ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-								ui.Box(c).Size(7, 7).Radius(3.5).Background(p.Info)
-								ui.Text(c, fmt.Sprintf("%s %.0f%% (%s)", s.tr("Output"), math.Round(float64(outPct)), formatTokenCount(st.OutputTokens))).
-									FontSize(10.5).FontFeatures("tnum").TextColor(p.TextMuted).SingleLine()
-							})
-						})
-					})
-				}
-
-				ui.Box(c).FillWidth().Height(1).Background(p.BorderSubtle)
-
-				// Current turn breakdown
-				ui.Text(c, s.tr("Current turn")).FontSize(12).FontWeight(620).TextColor(p.Text)
-				turnStatus := s.tr("Completed")
-				if running {
-					turnStatus = s.tr("In progress")
-				}
-				kvRow(s.tr("Status"), turnStatus)
-				if st.TurnTotal > 0 && (st.TurnInput > 0 || st.TurnOutput > 0 || st.TurnCacheRead > 0 || st.TurnCacheWrite > 0) {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Text(c, s.tr("Token")).FontSize(12).TextColor(p.TextMuted).Shrink(0)
-						ui.Spacer(c)
-						ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
-							ui.Text(c, formatTokenCount(st.TurnTotal)).FontSize(12).FontWeight(620).FontFeatures("tnum").TextColor(p.Text).SingleLine()
-							detail := fmt.Sprintf("(%s %s · %s %s)", s.tr("Input"), formatTokenCount(st.TurnInput), s.tr("Output"), formatTokenCount(st.TurnOutput))
-							ui.Text(c, detail).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine()
-						})
-					})
-				} else if st.TurnOutput > 0 {
-					kvRow(s.tr("Output"), formatTokenCount(st.TurnOutput)+" tok")
-				}
-				if turnHitPct, ok := domain.CacheHitRateKnown(st.TurnInput, st.TurnCacheRead, st.TurnCacheWrite, st.TurnCacheKnown); ok {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Text(c, s.tr("Cache")).FontSize(12).TextColor(p.TextMuted).Shrink(0)
-						ui.Spacer(c)
-						hitCol := p.Text
-						if turnHitPct >= 50 {
-							hitCol = p.Success
 						}
-						ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
-							rw := fmt.Sprintf("%s %s · %s %s ·", s.tr("Read"), formatTokenCount(st.TurnCacheRead), s.tr("Write"), formatTokenCount(st.TurnCacheWrite))
-							ui.Text(c, rw).FontSize(11.5).FontWeight(520).FontFeatures("tnum").TextColor(p.Text).SingleLine()
-							ui.Text(c, fmt.Sprintf("%s %.1f%%", s.tr("Hit"), turnHitPct)).
-								FontSize(11.5).FontWeight(640).FontFeatures("tnum").TextColor(hitCol).SingleLine()
+						return style.Of(
+							style.Background(style.Transparent),
+							style.BorderColor(style.Transparent),
+							style.Hover(
+								style.Background(p.SurfaceHover.Alpha(0.62)),
+								style.BorderColor(p.Border),
+							),
+							p.TransitionAttr,
+						)
+					}),
+				)
+
+			type orbMode struct {
+				showOrb bool
+				running bool
+				state   domain.State
+				phase   orbPhase
+				runtime string
+				effort  domain.EffortLevel
+			}
+			orbModeMemo := ui.NewMemo(func() orbMode {
+				th := threadMemo.Get()
+				ri := runInfoMemo.Get()
+				_ = rx.approvals.Get()
+				_ = rx.settingsRev.Get()
+				st := s.threadStateReactive(tid)
+				ph := s.threadOrbPhase(th, st)
+				show := ri.running || ph == phaseApproval || ph == phaseConfirm || st == domain.Failed || st == domain.Interrupted
+				return orbMode{
+					showOrb: show,
+					running: ri.running,
+					state:   st,
+					phase:   ph,
+					runtime: th.Runtime,
+					effort:  s.effectiveThreadEffort(th),
+				}
+			})
+
+			var anchorGlyphEl ui.Element
+			pill.Children(func() {
+				ui.Show(func() bool { return orbModeMemo.Get().showOrb }, func() {
+					ui.Dynamic(func() {
+						om := orbModeMemo.Get()
+						p := s.pal()
+						rm := prefersReducedMotion()
+						settledStatic := !om.running && (om.state == domain.Failed || om.state == domain.Interrupted)
+						agentOrb("comp-orb-"+tid, om.runtime, om.phase, 13.5, om.running, agentOrbOpts{
+							Effort:       om.effort,
+							Dark:         p.Dark,
+							Theme:        p,
+							ReduceMotion: rm,
+							DisableAura:  true,
+							UseFixedTime: settledStatic,
+							FixedTime:    2.0,
+						}, ui.Element{}, 0, 0)
+					})
+
+					ui.Show(func() bool { return runInfoMemo.Get().running }, func() {
+						ui.Text(func() string {
+							_ = rx.language.Get()
+							zh := s.isZH()
+							st := statsMemo.Get()
+							om := orbModeMemo.Get()
+							durTxt := formatWorkDuration(st.TurnDuration, zh, true)
+							liveMain := fmt.Sprintf("Turn %d · %s", max(st.Turns, 1), durTxt)
+							if zh {
+								liveMain = fmt.Sprintf("第 %d 轮 · %s", max(st.Turns, 1), durTxt)
+							}
+							if om.phase == phaseApproval || om.phase == phaseConfirm {
+								liveMain = orbPhaseShortBadge(om.phase, zh) + " · " + liveMain
+							}
+							return liveMain
+						}).Style(
+							style.FontSize(11), style.FontWeight(520), style.FontFeatures("tnum"),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+							style.SingleLine(true), style.NoShrink(true),
+						)
+
+						ui.Show(func() bool { return statsMemo.Get().TurnSpeed > 0 }, func() {
+							dotSep()
+							ui.Text(func() string {
+								return formatSpeedTPS(statsMemo.Get().TurnSpeed)
+							}).Key("live-tps-"+tid).Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontFeatures("tnum"), style.FontSize(11), style.FontWeight(540),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+								style.SingleLine(true), style.NoShrink(true),
+							)
+						})
+
+						ui.Show(func() bool {
+							effTier := domain.EffectiveServiceTier(domain.ServiceTier(statsMemo.Get().TurnServiceTier), domain.TierStandard)
+							return effTier != domain.TierStandard
+						}, func() {
+							ui.Dynamic(func() {
+								effTier := domain.EffectiveServiceTier(domain.ServiceTier(statsMemo.Get().TurnServiceTier), domain.TierStandard)
+								if effTier == domain.TierStandard {
+									return
+								}
+								_, _, _, tierIc := speedTierColors(s.palPeek(), effTier)
+								tierFg := func() style.Color {
+									_, _, fg, _ := speedTierColors(s.pal(), effTier)
+									return fg
+								}
+								ui.Row().Style(style.Gap(2.5), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+									ui.Icon(tierIc).Style(
+										style.Width(10.5), style.Height(10.5),
+										style.FontSize(10.5), style.TextColor(tierFg), style.NoShrink(true),
+									)
+									ui.Text(func() string {
+										_ = rx.language.Get()
+										return s.speedTierLabel(effTier)
+									}).Style(style.FontSize(10.5), style.FontWeight(580), style.TextColor(tierFg), style.SingleLine(true))
+								})
+							})
 						})
 					})
-				} else if st.TurnTotal > 0 && !running {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Text(c, s.tr("Cache")).FontSize(12).TextColor(p.TextMuted).Shrink(0)
-						ui.Spacer(c)
-						ui.Text(c, s.tr("Not captured (legacy)")).FontSize(11.5).TextColor(p.TextSubtle).SingleLine()
+
+					ui.Show(func() bool { return !runInfoMemo.Get().running }, func() {
+						ui.Text(func() string {
+							_ = rx.language.Get()
+							om := orbModeMemo.Get()
+							st := statsMemo.Get()
+							statusLabel := orbPhaseShortBadge(om.phase, s.isZH())
+							if st.TotalTokens > 0 {
+								statusLabel += " · " + formatTokenCount(st.TotalTokens)
+							}
+							return statusLabel
+						}).Style(
+							style.FontSize(11), style.FontWeight(520), style.FontFeatures("tnum"),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+							style.SingleLine(true), style.NoShrink(true),
+						)
+					})
+				})
+
+				ui.Show(func() bool { return !orbModeMemo.Get().showOrb }, func() {
+					anchorGlyphEl = ui.Icon(kubai.Activity()).Key("stats-pill-ic-"+tid).Style(
+						style.FontSize(11.5),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted.Alpha(0.85) })),
+						style.NoShrink(true),
+					)
+					ui.Show(func() bool { return statsMemo.Get().TotalTokens > 0 }, func() {
+						applyNumericContentTransition(
+							ui.Text(func() string { return formatTokenCount(statsMemo.Get().TotalTokens) }).
+								Key("stats-pill-tok-"+tid).Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontSize(11), style.FontWeight(520), style.FontFeatures("tnum"),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+								style.SingleLine(true), style.NoShrink(true),
+							),
+							rmInit, instInit,
+						)
+					})
+					ui.Show(func() bool { return statsMemo.Get().OverallSpeed > 0 }, func() {
+						ui.Show(func() bool { return statsMemo.Get().TotalTokens > 0 }, dotSep)
+						applyNumericContentTransition(
+							ui.Text(func() string { return fmt.Sprintf("%.0f tok/s", math.Round(statsMemo.Get().OverallSpeed)) }).
+								Key("stats-pill-spd-"+tid).Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontSize(11), style.FontFeatures("tnum"),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+								style.SingleLine(true), style.NoShrink(true),
+							),
+							rmInit, instInit,
+						)
+					})
+					ui.Show(func() bool {
+						st := statsMemo.Get()
+						return st.TotalTokens <= 0 && st.OverallSpeed <= 0
+					}, func() {
+						ui.Text(func() string {
+							_ = rx.language.Get()
+							st := statsMemo.Get()
+							if s.isZH() {
+								return fmt.Sprintf("%d 轮 · %d 步", max(st.Turns, 1), st.Steps)
+							}
+							return fmt.Sprintf("%d turns · %d steps", max(st.Turns, 1), st.Steps)
+						}).Style(
+							style.FontSize(11), style.FontFeatures("tnum"),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+							style.SingleLine(true), style.NoShrink(true),
+						)
+					})
+				})
+
+				type cacheHitInfo struct {
+					pct float64
+					ok  bool
+				}
+				cacheMemo := ui.NewMemo(func() cacheHitInfo {
+					st := statsMemo.Get()
+					pct, ok := domain.CacheHitRateKnown(st.InputTokens, st.CacheReadTokens, st.CacheWriteTokens, st.CacheKnown)
+					return cacheHitInfo{pct: pct, ok: ok}
+				})
+
+				ui.Show(func() bool {
+					return cacheMemo.Get().ok && !runInfoMemo.Get().running
+				}, func() {
+					dotSep()
+					hitTxt := func() string {
+						_ = rx.language.Get()
+						ci := cacheMemo.Get()
+						if s.isZH() {
+							return fmt.Sprintf("%s %.1f%%", s.tr("Hit"), ci.pct)
+						}
+						return fmt.Sprintf("%.1f%% hit", ci.pct)
+					}
+					ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+						ui.Show(func() bool { return cacheMemo.Get().pct >= 50 }, func() {
+							ui.Box().Style(
+								style.Width(4.5), style.Height(4.5), style.Radius(2.25),
+								style.Background(s.palColor(func(p palette) style.Color { return p.Success.Alpha(0.88) })),
+								style.NoShrink(true),
+							)
+						})
+						applyNumericContentTransition(
+							ui.Text(hitTxt).Key("stats-pill-hit-"+tid).Style(
+								style.Font(func() string { return s.pal().CodeFont }),
+								style.FontSize(11), style.FontFeatures("tnum"), style.SingleLine(true),
+								style.Dynamic(func() style.Attr {
+									p := s.pal()
+									if cacheMemo.Get().pct >= 50 {
+										return style.Of(style.FontWeight(540), style.TextColor(p.Success.Alpha(0.92)))
+									}
+									return style.Of(style.FontWeight(520), style.TextColor(p.TextSubtle))
+								}),
+							),
+							rmInit, instInit,
+						)
+					})
+				})
+
+				chev := kubai.ChevronDown()
+				if !popDown {
+					chev = kubai.ChevronUp()
+				}
+				ui.Icon(chev).Style(
+					style.FontSize(10.5),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted.Alpha(0.75) })),
+					style.NoShrink(true),
+					ui.LivePose(func() style.Transform {
+						return style.Transform{Rotate: 180 * chevProg.Get()}
+					}),
+				)
+			}).OnClick(func() {
+				next := !rx.statsPopOpen.Peek()
+				s.setStatsPopOpen(next)
+				if next {
+					s.setContextPopOpen(false)
+				}
+			})
+
+			popFocus := syncPopoverFocus(pill, rx.statsPopOpen.Get)
+
+			placeSide := ui.SideTop
+			popSide := motion.Top
+			if popDown {
+				placeSide = ui.SideBottom
+				popSide = motion.Bottom
+			}
+
+			ui.PopoverBase(pill, rx.statsPopOpen, func(panel ui.Element) {
+				pRM := ui.Untrack(prefersReducedMotion)
+				pInst := s.themeWaveActivePeek()
+				panel.Key("composer-stats-pop-"+tid).Style(
+					style.Width(360), style.Radius(16), style.BorderWidth(1), style.Overflow(style.Clip),
+					style.Dynamic(func() style.Attr {
+						p := s.pal()
+						rm := prefersReducedMotion()
+						popTr := panelCornerOpenTransition(popSide, rm, s.themeWaveActive())
+						return style.Of(
+							style.BorderColor(liquidGlassBorder(p)),
+							style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 38, Spread: 0, Color: liquidGlassShadow(p)}),
+							style.TextColor(p.Text),
+							popTr,
+						)
+					}),
+				).MaterialFunc(func() ui.Material {
+					return liquidPopoverMaterial(s.pal(), false)
+				})
+				popFocus.TrackPanel(panel)
+
+				stagger := beginMenuStagger(panel, "stats-pop-stagger-"+tid, 4, pRM, pInst)
+
+				ui.Effect(func() {
+					curChev := chevProg.Get()
+					open := rx.statsPopOpen.Get()
+					rm := prefersReducedMotion()
+					popTr := panelCornerOpenTransition(popSide, rm, s.themeWaveActive())
+					stagInFlight := stagger.active && stagger.elapsed != nil && !stagger.elapsed.Settled()
+					if stagger.elapsed != nil {
+						_ = stagger.elapsed.Get()
+					}
+					emitHUDContinuity("composer-stats-pop-"+tid, hudContinuitySnapshot{
+						Value:        curChev,
+						Target:       boolToF32(open),
+						PopoverDur:   transitionDuration(popTr, rm),
+						InFlight:     stagInFlight || !chevProg.Settled(),
+						ReduceMotion: rm,
+					})
+				})
+
+				kvRow := func(label func() string, value func() string) {
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+						ui.Text(label).Style(
+							style.FontSize(12),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+							style.NoShrink(true),
+						)
+						ui.Spacer()
+						ui.Text(value).Style(
+							style.FontSize(12), style.FontWeight(540), style.FontFeatures("tnum"),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+							style.SingleLine(true), style.Ellipsis("…"),
+						)
 					})
 				}
-				if st.TurnDuration > 0 {
-					kvRow(s.tr("Duration"), formatWorkDuration(st.TurnDuration, zh, running))
-				}
-				if st.TotalDuration > st.TurnDuration {
-					kvRow(s.tr("Total duration"), formatWorkDuration(st.TotalDuration, zh, running))
-				}
-				if st.TurnSpeed > 0 {
-					kvRow(s.tr("Speed"), formatSpeedTPS(st.TurnSpeed))
-				}
-				if st.ContextWindow > 0 && !st.ContextLegacy && st.ContextTokens > 0 {
-					kvRow(s.tr("Context"), fmt.Sprintf("%s / %s (%.1f%%)", formatCompactContext(st.ContextTokens), formatCompactContext(st.ContextWindow), st.ContextPercent))
-				}
-				kvRow(s.tr("Model"), runtimeShortName(t.Runtime)+" / "+effModel)
 
-				ui.Text(c, s.tr("Live metrics include reasoning, tool calls, and network latency.")).
-					FontSize(10.5).LineHeight(1.4).TextColor(p.TextSubtle)
-				emitHUDContinuity("composer-stats-pop-"+t.ID, hudContinuitySnapshot{
-					Value:        chevProg,
-					Target:       boolToF32(s.statsPopOpen),
-					PopoverDur:   popTr.Duration,
-					InFlight:     stagger.active || !pill.Settled("stats-pill-chev-"+t.ID),
-					ReduceMotion: reduceMotion,
+				type sessionCacheInfo struct {
+					pct float64
+					ok  bool
+				}
+				popCacheMemo := ui.NewMemo(func() sessionCacheInfo {
+					st := statsMemo.Get()
+					pct, ok := domain.CacheHitRateKnown(st.InputTokens, st.CacheReadTokens, st.CacheWriteTokens, st.CacheKnown)
+					return sessionCacheInfo{pct: pct, ok: ok}
 				})
-			})
+
+				panel.Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Padding(14, 15, 13, 15), style.Gap(10)).Children(func() {
+						// Header
+						ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+							hdrIc := ui.Icon(kubai.Activity()).Key("stats-pop-ic-"+tid).Style(
+								style.FontSize(13.5),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Accent })),
+								style.NoShrink(true),
+							)
+							if anchorGlyphEl != (ui.Element{}) {
+								applySummaryOriginGlide(hdrIc, anchorGlyphEl.Bounds(), pRM, pInst)
+							}
+							ui.Text(s.trSig("Turn telemetry")).Style(
+								style.FontSize(13.5), style.FontWeight(650),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+								style.Grow(1),
+							)
+							ui.Text(func() string {
+								_ = rx.language.Get()
+								st := statsMemo.Get()
+								if s.isZH() {
+									return fmt.Sprintf("%d 轮 · %d 步 · %d 条", max(st.Turns, 1), st.Steps, st.Records)
+								}
+								return fmt.Sprintf("%d turns · %d steps", max(st.Turns, 1), st.Steps)
+							}).Style(
+								style.FontSize(11), style.FontFeatures("tnum"),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+								style.SingleLine(true),
+							)
+						})
+
+						// 3-column mini telemetry KPI tiles (frosted crystal glass insets)
+						ui.Row().Style(style.Width(style.Fill), style.Gap(7)).Children(func() {
+							tile := func(idx int, key string, valFn func() string, lblFn func() string, colFn func() style.Color) {
+								card := ui.Column().Key("stats-tile-"+key+"-"+tid).Style(
+									style.Grow(1), style.Basis(0), style.Padding(9, 8), style.Gap(2.5),
+									style.Radius(11), style.BorderWidth(1), style.Align(style.Center),
+									style.Dynamic(func() style.Attr {
+										p := s.pal()
+										attrs := []style.Attr{
+											style.Background(settingsGlassTint(p, 0.56, 0.34)),
+											style.BorderColor(settingsGlassCardBorder(p)),
+										}
+										if !glassIsSolid(p.GlassLevel) && !p.Dark {
+											attrs = append(attrs, style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 6, Spread: 0, Color: p.Shadow.Alpha(0.14)}))
+										}
+										return style.Of(attrs...)
+									}),
+								)
+								stagger.Apply(card, idx, 1)
+								card.Children(func() {
+									applyNumericContentTransition(
+										ui.Text(valFn).Key("stats-tile-v-"+key+"-"+tid).Style(
+											style.FontSize(14.5), style.FontWeight(660), style.FontFeatures("tnum"),
+											style.TextColor(colFn), style.SingleLine(true),
+										),
+										pRM, pInst,
+									)
+									ui.Text(lblFn).Style(
+										style.FontSize(10.5), style.FontWeight(500),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+										style.SingleLine(true),
+									)
+								})
+							}
+							tile(0, "tok", func() string {
+								st := statsMemo.Get()
+								if st.TotalTokens > 0 {
+									return formatTokenCount(st.TotalTokens)
+								}
+								return "—"
+							}, s.trSig("Total tokens"), s.palColor(func(p palette) style.Color { return p.Text }))
+							tile(1, "spd", func() string {
+								st := statsMemo.Get()
+								if st.OverallSpeed > 0 {
+									return fmt.Sprintf("%.0f/s", math.Round(st.OverallSpeed))
+								}
+								return "—"
+							}, s.trSig("Avg speed"), s.palColor(func(p palette) style.Color { return p.Accent }))
+							tile(2, "tools", func() string {
+								return fmt.Sprint(statsMemo.Get().ToolCalls)
+							}, s.trSig("Tool calls"), s.palColor(func(p palette) style.Color { return p.Info }))
+						})
+
+						// Animated token & prompt-cache distribution bar (Spec 5.4: Cache=Accent, Input=Primary, Output=Accent2)
+						hasCacheDist := func() bool {
+							if !popCacheMemo.Get().ok {
+								return false
+							}
+							st := statsMemo.Get()
+							return st.CacheReadTokens+st.CacheWriteTokens+st.InputTokens+st.OutputTokens > 0
+						}
+						ui.Show(hasCacheDist, func() {
+							cacheColFn := func() style.Color {
+								p := s.pal()
+								if p.Nebula {
+									return p.Accent
+								}
+								return p.Success
+							}
+							inColFn := func() style.Color {
+								p := s.pal()
+								if p.Nebula {
+									return p.PrimaryFill
+								}
+								return p.Accent
+							}
+							outColFn := func() style.Color {
+								p := s.pal()
+								if p.Nebula {
+									return p.Accent2Fill
+								}
+								return p.Info
+							}
+							pctTuple := func(st liveSessionStats) (readPct, writePct, inPct float32) {
+								sum := float64(st.CacheReadTokens + st.CacheWriteTokens + st.InputTokens + st.OutputTokens)
+								if sum <= 0 {
+									return 0, 0, 0
+								}
+								return float32(float64(st.CacheReadTokens) * 100 / sum),
+									float32(float64(st.CacheWriteTokens) * 100 / sum),
+									float32(float64(st.InputTokens) * 100 / sum)
+							}
+							r0, w0, i0 := pctTuple(statsMemo.Peek())
+							animRead := ui.NewAnimated(r0, hudBarAnim)
+							animWrite := ui.NewAnimated(w0, hudBarAnim)
+							animIn := ui.NewAnimated(i0, hudBarAnim)
+							type distTarget struct{ r, w, i float32 }
+							ui.Watch(func() distTarget {
+								r, w, i := pctTuple(statsMemo.Get())
+								return distTarget{r, w, i}
+							}, func(t, _ distTarget) {
+								if ui.Untrack(prefersReducedMotion) || s.themeWaveActivePeek() {
+									animRead.Jump(t.r)
+									animWrite.Jump(t.w)
+									animIn.Jump(t.i)
+								} else {
+									animRead.Set(t.r)
+									animWrite.Set(t.w)
+									animIn.Set(t.i)
+								}
+							})
+
+							distWrap := ui.Column().Style(style.Width(style.Fill), style.Gap(6))
+							stagger.Apply(distWrap, 3, 1)
+							distWrap.Children(func() {
+								distBar := ui.Box().Key("stats-dist-"+tid).Style(style.Width(style.Fill), style.Height(6.5))
+								ui.Effect(func() {
+									_ = animRead.Get()
+									_ = animWrite.Get()
+									_ = animIn.Get()
+									_ = s.pal()
+									distBar.Repaint()
+								})
+								distBar.Draw(func(pt *ui.Painter, r ui.Rect) {
+									p := s.palPeek()
+									cacheCol := p.Success
+									inCol := p.Accent
+									outCol := p.Info
+									writeCol := p.Warning
+									if p.Nebula {
+										cacheCol = p.Accent
+										inCol = p.PrimaryFill
+										outCol = p.Accent2Fill
+									}
+									rad := r.H / 2
+									pt.Clip(r, rad, func() {
+										pt.Fill(r, outCol.Alpha(0.88), 0)
+										x := r.X
+										if w := r.W * (animRead.Peek() / 100); w > 0.5 {
+											pt.Fill(ui.Rect{X: x, Y: r.Y, W: w, H: r.H}, cacheCol, 0)
+											x += w
+										}
+										if w := r.W * (animWrite.Peek() / 100); w > 0.5 {
+											pt.Fill(ui.Rect{X: x, Y: r.Y, W: w, H: r.H}, writeCol, 0)
+											x += w
+										}
+										if w := r.W * (animIn.Peek() / 100); w > 0.5 {
+											pt.Fill(ui.Rect{X: x, Y: r.Y, W: w, H: r.H}, inCol, 0)
+										}
+									})
+								})
+								// Row 1: Cache hit rate + Read/Write breakdown
+								ui.Row().Style(style.Width(style.Fill), style.Justify(style.SpaceBetween), style.Align(style.Center), style.Gap(6)).Children(func() {
+									ui.Row().Style(style.Align(style.Center), style.Gap(5)).Children(func() {
+										ui.Box().Style(style.Width(7), style.Height(7), style.Radius(3.5), style.Background(cacheColFn))
+										ui.Text(func() string {
+											_ = rx.language.Get()
+											return fmt.Sprintf("%s %.1f%%", s.tr("Cache hit"), popCacheMemo.Get().pct)
+										}).Style(
+											style.FontSize(11), style.FontWeight(620), style.FontFeatures("tnum"),
+											style.TextColor(func() style.Color {
+												if popCacheMemo.Get().pct >= 50 {
+													return cacheColFn()
+												}
+												return s.pal().TextMuted
+											}),
+											style.SingleLine(true),
+										)
+									})
+									ui.Text(func() string {
+										_ = rx.language.Get()
+										st := statsMemo.Get()
+										return fmt.Sprintf("%s %s · %s %s", s.tr("Read"), formatTokenCount(st.CacheReadTokens), s.tr("Write"), formatTokenCount(st.CacheWriteTokens))
+									}).Style(
+										style.Font(func() string { return s.pal().CodeFont }),
+										style.FontSize(10.5), style.FontFeatures("tnum"),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+										style.SingleLine(true),
+									)
+								})
+								// Row 2: Uncached Input + Output
+								ui.Row().Style(style.Width(style.Fill), style.Justify(style.SpaceBetween), style.Align(style.Center), style.Gap(6)).Children(func() {
+									ui.Row().Style(style.Align(style.Center), style.Gap(5)).Children(func() {
+										ui.Box().Style(style.Width(7), style.Height(7), style.Radius(3.5), style.Background(inColFn))
+										ui.Text(func() string {
+											_ = rx.language.Get()
+											return fmt.Sprintf("%s %s", s.tr("Input"), formatTokenCount(statsMemo.Get().InputTokens))
+										}).Style(
+											style.FontSize(10.5), style.FontFeatures("tnum"),
+											style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+											style.SingleLine(true),
+										)
+									})
+									ui.Row().Style(style.Align(style.Center), style.Gap(5)).Children(func() {
+										ui.Box().Style(style.Width(7), style.Height(7), style.Radius(3.5), style.Background(outColFn))
+										ui.Text(func() string {
+											_ = rx.language.Get()
+											return fmt.Sprintf("%s %s", s.tr("Output"), formatTokenCount(statsMemo.Get().OutputTokens))
+										}).Style(
+											style.FontSize(10.5), style.FontFeatures("tnum"),
+											style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+											style.SingleLine(true),
+										)
+									})
+								})
+							})
+						})
+
+						ui.Show(func() bool {
+							if popCacheMemo.Get().ok {
+								return false
+							}
+							st := statsMemo.Get()
+							return st.InputTokens > 0 || st.OutputTokens > 0
+						}, func() {
+							inPctFn := func(st liveSessionStats) float32 {
+								sum := float64(st.InputTokens + st.OutputTokens)
+								if sum <= 0 {
+									return 0
+								}
+								return float32(float64(st.InputTokens) * 100 / sum)
+							}
+							animIn := ui.NewAnimated(inPctFn(statsMemo.Peek()), hudBarAnim)
+							ui.Watch(func() float32 {
+								return inPctFn(statsMemo.Get())
+							}, func(target, _ float32) {
+								if ui.Untrack(prefersReducedMotion) || s.themeWaveActivePeek() {
+									animIn.Jump(target)
+								} else {
+									animIn.Set(target)
+								}
+							})
+							ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
+								distBar := ui.Box().Key("stats-dist-"+tid).Style(style.Width(style.Fill), style.Height(6))
+								ui.Effect(func() {
+									_ = animIn.Get()
+									_ = s.pal()
+									distBar.Repaint()
+								})
+								distBar.Draw(func(pt *ui.Painter, r ui.Rect) {
+									p := s.palPeek()
+									pt.Fill(r, p.Info.Alpha(0.75), 3)
+									w := r.W * (animIn.Peek() / 100)
+									if w > 1 {
+										pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}, p.Accent, 3)
+									}
+								})
+								ui.Row().Style(style.Width(style.Fill), style.Justify(style.SpaceBetween)).Children(func() {
+									ui.Row().Style(style.Align(style.Center), style.Gap(5)).Children(func() {
+										ui.Box().Style(
+											style.Width(7), style.Height(7), style.Radius(3.5),
+											style.Background(s.palColor(func(p palette) style.Color { return p.Accent })),
+										)
+										ui.Text(func() string {
+											_ = rx.language.Get()
+											st := statsMemo.Get()
+											return fmt.Sprintf("%s %.0f%% (%s)", s.tr("Input"), math.Round(float64(inPctFn(st))), formatTokenCount(st.InputTokens))
+										}).Style(
+											style.FontSize(10.5), style.FontFeatures("tnum"),
+											style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+											style.SingleLine(true),
+										)
+									})
+									ui.Row().Style(style.Align(style.Center), style.Gap(5)).Children(func() {
+										ui.Box().Style(
+											style.Width(7), style.Height(7), style.Radius(3.5),
+											style.Background(s.palColor(func(p palette) style.Color { return p.Info })),
+										)
+										ui.Text(func() string {
+											_ = rx.language.Get()
+											st := statsMemo.Get()
+											outPct := 100 - inPctFn(st)
+											return fmt.Sprintf("%s %.0f%% (%s)", s.tr("Output"), math.Round(float64(outPct)), formatTokenCount(st.OutputTokens))
+										}).Style(
+											style.FontSize(10.5), style.FontFeatures("tnum"),
+											style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+											style.SingleLine(true),
+										)
+									})
+								})
+							})
+						})
+
+						ui.Box().Style(
+							style.Width(style.Fill), style.Height(1),
+							style.Background(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+						)
+
+						// Current turn breakdown
+						ui.Text(s.trSig("Current turn")).Style(
+							style.FontSize(12), style.FontWeight(620),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+						)
+						kvRow(s.trSig("Status"), func() string {
+							_ = rx.language.Get()
+							if runInfoMemo.Get().running {
+								return s.tr("In progress")
+							}
+							return s.tr("Completed")
+						})
+
+						hasTurnDetail := func() bool {
+							st := statsMemo.Get()
+							return st.TurnTotal > 0 && (st.TurnInput > 0 || st.TurnOutput > 0 || st.TurnCacheRead > 0 || st.TurnCacheWrite > 0)
+						}
+						ui.Show(hasTurnDetail, func() {
+							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+								ui.Text(s.trSig("Token")).Style(
+									style.FontSize(12),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+									style.NoShrink(true),
+								)
+								ui.Spacer()
+								ui.Row().Style(style.Align(style.Center), style.Gap(4), style.NoShrink(true)).Children(func() {
+									ui.Text(func() string { return formatTokenCount(statsMemo.Get().TurnTotal) }).Style(
+										style.FontSize(12), style.FontWeight(620), style.FontFeatures("tnum"),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+										style.SingleLine(true),
+									)
+									ui.Text(func() string {
+										_ = rx.language.Get()
+										st := statsMemo.Get()
+										return fmt.Sprintf("(%s %s · %s %s)", s.tr("Input"), formatTokenCount(st.TurnInput), s.tr("Output"), formatTokenCount(st.TurnOutput))
+									}).Style(
+										style.FontSize(11), style.FontFeatures("tnum"),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+										style.SingleLine(true),
+									)
+								})
+							})
+						})
+						ui.Show(func() bool {
+							return !hasTurnDetail() && statsMemo.Get().TurnOutput > 0
+						}, func() {
+							kvRow(s.trSig("Output"), func() string {
+								return formatTokenCount(statsMemo.Get().TurnOutput) + " tok"
+							})
+						})
+
+						turnCacheMemo := ui.NewMemo(func() sessionCacheInfo {
+							st := statsMemo.Get()
+							pct, ok := domain.CacheHitRateKnown(st.TurnInput, st.TurnCacheRead, st.TurnCacheWrite, st.TurnCacheKnown)
+							return sessionCacheInfo{pct: pct, ok: ok}
+						})
+						ui.Show(func() bool { return turnCacheMemo.Get().ok }, func() {
+							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+								ui.Text(s.trSig("Cache")).Style(
+									style.FontSize(12),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+									style.NoShrink(true),
+								)
+								ui.Spacer()
+								ui.Row().Style(style.Align(style.Center), style.Gap(4), style.NoShrink(true)).Children(func() {
+									ui.Text(func() string {
+										_ = rx.language.Get()
+										st := statsMemo.Get()
+										return fmt.Sprintf("%s %s · %s %s ·", s.tr("Read"), formatTokenCount(st.TurnCacheRead), s.tr("Write"), formatTokenCount(st.TurnCacheWrite))
+									}).Style(
+										style.FontSize(11.5), style.FontWeight(520), style.FontFeatures("tnum"),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+										style.SingleLine(true),
+									)
+									ui.Text(func() string {
+										_ = rx.language.Get()
+										return fmt.Sprintf("%s %.1f%%", s.tr("Hit"), turnCacheMemo.Get().pct)
+									}).Style(
+										style.FontSize(11.5), style.FontWeight(640), style.FontFeatures("tnum"),
+										style.TextColor(func() style.Color {
+											p := s.pal()
+											if turnCacheMemo.Get().pct >= 50 {
+												return p.Success
+											}
+											return p.Text
+										}),
+										style.SingleLine(true),
+									)
+								})
+							})
+						})
+						ui.Show(func() bool {
+							return !turnCacheMemo.Get().ok && statsMemo.Get().TurnTotal > 0 && !runInfoMemo.Get().running
+						}, func() {
+							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6)).Children(func() {
+								ui.Text(s.trSig("Cache")).Style(
+									style.FontSize(12),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+									style.NoShrink(true),
+								)
+								ui.Spacer()
+								ui.Text(s.trSig("Not captured (legacy)")).Style(
+									style.FontSize(11.5),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+									style.SingleLine(true),
+								)
+							})
+						})
+
+						ui.Show(func() bool { return statsMemo.Get().TurnDuration > 0 }, func() {
+							kvRow(s.trSig("Duration"), func() string {
+								_ = rx.language.Get()
+								return formatWorkDuration(statsMemo.Get().TurnDuration, s.isZH(), runInfoMemo.Get().running)
+							})
+						})
+						ui.Show(func() bool {
+							st := statsMemo.Get()
+							return st.TotalDuration > st.TurnDuration
+						}, func() {
+							kvRow(s.trSig("Total duration"), func() string {
+								_ = rx.language.Get()
+								return formatWorkDuration(statsMemo.Get().TotalDuration, s.isZH(), runInfoMemo.Get().running)
+							})
+						})
+						ui.Show(func() bool { return statsMemo.Get().TurnSpeed > 0 }, func() {
+							kvRow(s.trSig("Speed"), func() string {
+								return formatSpeedTPS(statsMemo.Get().TurnSpeed)
+							})
+						})
+						ui.Show(func() bool {
+							st := statsMemo.Get()
+							return st.ContextWindow > 0 && !st.ContextLegacy && st.ContextTokens > 0
+						}, func() {
+							kvRow(s.trSig("Context"), func() string {
+								st := statsMemo.Get()
+								return fmt.Sprintf("%s / %s (%.1f%%)", formatCompactContext(st.ContextTokens), formatCompactContext(st.ContextWindow), st.ContextPercent)
+							})
+						})
+						kvRow(s.trSig("Model"), func() string {
+							_ = rx.settingsRev.Get()
+							th := threadMemo.Get()
+							fallbackModel := s.runtimeSettings.ConfigFor(th.Runtime).Model
+							effModel := displayModelName(s, th.Runtime, th.Model, fallbackModel)
+							return runtimeShortName(th.Runtime) + " / " + effModel
+						})
+
+						ui.Text(s.trSig("Live metrics include reasoning, tool calls, and network latency.")).Style(
+							style.FontSize(10.5), style.LineHeight(1.4),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+						)
+					})
+				})
+			}, ui.Placement{Side: placeSide, Align: style.End, Offset: 8})
 		})
 	})
-	syncPopoverFocus(pill, "composer-stats-pop-"+t.ID, s.statsPopOpen, popFocusWithin, popPressedOutside)
 }
 
 // ============================================================================
 // 4. Sidebar Live Execution Card (Paint-Only 24 FPS Rail, Zero Layout Churn)
 // ============================================================================
 
-func (s *desktop) sidebarRunningCard(c *ui.Context, p palette, t domain.Thread, now time.Time) {
-	selected := t.ID == s.visibleSessionSelection()
-	proj := s.projectFor(t.ProjectID)
-	relTime := s.formatRelativeTime(now, s.threadActivityTime(t.ID))
-	rawBranch := strings.TrimSpace(t.Branch)
-	if rawBranch == "" {
-		rawBranch = strings.TrimSpace(proj.Branch)
+func (s *desktop) sidebarRunningCard(p palette, t domain.Thread, now time.Time) {
+	viewCtx := ui.Current()
+	prefersReducedMotion := func() bool { return s.reduceMotionIn(viewCtx) }
+	_ = p
+	rx := s.rxInit()
+	sv := s.sessions[t.ID]
+	var vrx *sessionSignals
+	if sv != nil {
+		vrx = sv.rxInit()
 	}
-	reduceMotion := s.reduceMotion(c)
-
-	sbBrand := modelBrandSlug(t.Runtime, s.effectiveThreadModel(t))
-	sbEffort := s.effectiveThreadEffort(t)
-	sbMode := orbWorking
-	if activeRun, ok := s.active(t.ID); ok {
-		var hist []domain.Entry
-		if sv := s.sessions[t.ID]; sv != nil {
-			hist = sv.history
-		}
-		sbMode = inferActiveOrbMode(hist, activeRun.ID, activeRun.State)
-	}
-	for _, a := range s.snapshot.Approvals {
-		if a.ThreadID == t.ID {
-			sbMode = orbWaiting
-			break
-		}
+	liveTick := ui.NewSignal[uint64](0)
+	isSelected := func() bool {
+		return rx.selectedSel.Is(t.ID)
 	}
 
-	var (
+	type runningMeta struct {
 		hasPlan  bool
 		planPct  float32
 		planMeta string
+		relTime  string
+		ticking  bool
+		sbEffort domain.EffortLevel
+		sbPhase  orbPhase
+	}
+	metaMemo := ui.NewMemo(func() runningMeta {
+		_ = rx.runsRev.Get()
+		_ = rx.approvals.Get()
+		_ = rx.settingsRev.Get()
+		_ = rx.language.Get()
+		_ = liveTick.Get()
+		if vrx != nil {
+			_ = vrx.historyRev.Get()
+		}
+		curNow := now
+		if liveTick.Peek() > 0 {
+			curNow = time.Now()
+		}
+		relTime := s.formatRelativeTime(curNow, s.threadActivityTime(t.ID))
+		sbEffort := s.effectiveThreadEffort(t)
+		sbMode := orbWorking
+		activeRun, hasActive := s.active(t.ID)
+		if hasActive {
+			var hist []domain.Entry
+			if curSV := s.sessions[t.ID]; curSV != nil {
+				hist = curSV.history
+			}
+			sbMode = inferActiveOrbMode(hist, activeRun.ID, activeRun.State)
+		}
+		for _, a := range s.snapshot.Approvals {
+			if a.ThreadID == t.ID {
+				sbMode = orbWaiting
+				break
+			}
+		}
+
+		var (
+			hasPlan  bool
+			planPct  float32
+			planMeta string
+			ticking  bool
+		)
+		if curSV := s.sessions[t.ID]; curSV != nil {
+			if ps, ok := s.sessionPlan(curSV); ok {
+				hasPlan = true
+				planPct = (float32(ps.DoneCount) + 0.35) * 100 / float32(ps.TotalSteps)
+				if planPct > 100 {
+					planPct = 100
+				}
+				planMeta = fmt.Sprintf("%d/%d · %s", ps.DoneCount, ps.TotalSteps, s.tr("In progress"))
+			}
+		}
+		if !hasPlan {
+			modeVerb := s.tr("In progress")
+			switch sbMode {
+			case orbThinking:
+				modeVerb = strings.TrimSuffix(s.tr("Thinking…"), "…")
+			case orbSearching:
+				modeVerb = strings.TrimSuffix(s.tr("Searching…"), "…")
+			case orbSolving:
+				modeVerb = strings.TrimSuffix(s.tr("Solving…"), "…")
+			case orbGenerating:
+				modeVerb = strings.TrimSuffix(s.tr("Generating…"), "…")
+			case orbListening:
+				modeVerb = strings.TrimSuffix(s.tr("Listening…"), "…")
+			case orbWaiting:
+				modeVerb = strings.TrimSuffix(s.tr("Waiting…"), "…")
+			}
+			planMeta = modeVerb
+			if hasActive && !activeRun.StartedAt.IsZero() {
+				elapsed := curNow.Sub(activeRun.StartedAt)
+				if elapsed < 0 {
+					elapsed = 0
+				}
+				ticking = true
+				planMeta = fmt.Sprintf("%s · %s", modeVerb, formatWorkDuration(elapsed, s.isZH(), true))
+			}
+		}
+		return runningMeta{
+			hasPlan:  hasPlan,
+			planPct:  planPct,
+			planMeta: planMeta,
+			relTime:  relTime,
+			ticking:  ticking,
+			sbEffort: sbEffort,
+			sbPhase:  s.threadOrbPhase(t, domain.Running),
+		}
+	})
+
+	ui.Effect(func() {
+		if !metaMemo.Get().ticking {
+			return
+		}
+		_ = liveTick.Get()
+		cancel := viewCtx.After(time.Second, func() {
+			liveTick.Set(liveTick.Peek() + 1)
+		})
+		ui.OnCleanup(cancel)
+	})
+
+	rawBranch := strings.TrimSpace(t.Branch)
+	if rawBranch == "" {
+		rawBranch = strings.TrimSpace(s.projectFor(t.ProjectID).Branch)
+	}
+
+	card := ui.ButtonBase().Key(t.ID).Label(t.Title).Style(
+		style.Direction(style.Vertical), style.Align(style.Stretch), style.Justify(style.Start),
+		style.Width(style.Fill), style.Padding(8, 10, 8, 10), style.Gap(5), style.Radius(8),
+		style.Cursor(style.CursorPointer), style.BorderWidth(1), style.Overflow(style.Clip),
+		style.Dynamic(func() style.Attr {
+			pal := s.pal()
+			sel := isSelected()
+			rm := prefersReducedMotion() || s.prefs.ReduceMotion
+			cardBorder := pal.Border
+			if sel {
+				cardBorder = pal.BorderStrong
+			}
+			attrs := []style.Attr{
+				style.Background(pal.SurfaceRaised),
+				style.BorderColor(cardBorder),
+				sidebarRowTransition(pal, rm),
+			}
+			if !sel {
+				attrs = append(attrs, style.Hover(style.BorderColor(pal.BorderStrong)))
+			}
+			return style.Of(attrs...)
+		}),
 	)
-	if sv := s.sessions[t.ID]; sv != nil {
-		if ps, ok := s.sessionPlan(sv); ok {
-			hasPlan = true
-			planPct = (float32(ps.DoneCount) + 0.35) * 100 / float32(ps.TotalSteps)
-			if planPct > 100 {
-				planPct = 100
-			}
-			planMeta = fmt.Sprintf("%d/%d · %s", ps.DoneCount, ps.TotalSteps, s.tr("In progress"))
-		}
-	}
-	if !hasPlan {
-		modeVerb := s.tr("In progress")
-		switch sbMode {
-		case orbThinking:
-			modeVerb = strings.TrimSuffix(s.tr("Thinking…"), "…")
-		case orbSearching:
-			modeVerb = strings.TrimSuffix(s.tr("Searching…"), "…")
-		case orbSolving:
-			modeVerb = strings.TrimSuffix(s.tr("Solving…"), "…")
-		case orbGenerating:
-			modeVerb = strings.TrimSuffix(s.tr("Generating…"), "…")
-		case orbListening:
-			modeVerb = strings.TrimSuffix(s.tr("Listening…"), "…")
-		case orbWaiting:
-			modeVerb = strings.TrimSuffix(s.tr("Waiting…"), "…")
-		}
-		planMeta = modeVerb
-		if activeRun, ok := s.active(t.ID); ok && !activeRun.StartedAt.IsZero() {
-			elapsed := now.Sub(activeRun.StartedAt)
-			if elapsed < 0 {
-				elapsed = 0
-			}
-			c.After(time.Second)
-			planMeta = fmt.Sprintf("%s · %s", modeVerb, formatWorkDuration(elapsed, s.isZH(), true))
-		}
-	}
-
-	cardBorder := p.Border
-	if selected {
-		cardBorder = p.BorderStrong
-	}
-
-	cardTr := sidebarRowTransition(p, reduceMotion || s.prefs.ReduceMotion)
-	card := ui.ButtonBase(c.Key(t.ID)).Label(t.Title).Column().AlignItems(ui.Stretch).Justify(ui.Start).
-		FillWidth().Padding(8, 10, 8, 10).Gap(5).Radius(8).Cursor(ui.CursorPointer).
-		Background(p.SurfaceRaised).Border(1, cardBorder).Clip().
-		Transition(cardTr)
-	if card.Hovered() && !selected {
-		card.BorderColor(p.BorderStrong)
-	}
 
 	card.Children(func() {
 		// Row 1 (fixed 22px): Live Brand 3D Thinking Orb + Title + elapsed/relative time
-		sbPhase := s.threadOrbPhase(t, domain.Running)
-		ui.Row(c).FillWidth().Height(22).AlignItems(ui.Center).Gap(7).Children(func() {
-			agentOrb(c, "sb-run-orb-"+t.ID, t.Runtime, sbPhase, 18, true, agentOrbOpts{
-				Effort:       sbEffort,
-				Dark:         p.Dark,
-				Theme:        p,
-				ReduceMotion: reduceMotion || s.prefs.ReduceMotion,
-				DisableAura:  true,
-				StartMark:    true,
-			}, card, 20, 19)
-			_ = sbBrand
-			ui.Text(c, t.Title).FontSize(12.5).FontWeight(580).TextColor(p.Text).
-				SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-			if relTime != "" {
-				ui.Text(c, relTime).FontSize(11).FontFeatures("tnum").TextColor(p.TextSubtle).SingleLine().Shrink(0)
+		ui.Row().Style(style.Width(style.Fill), style.Height(22), style.Align(style.Center), style.Gap(7)).Children(func() {
+			type orbSig struct {
+				phase  orbPhase
+				effort domain.EffortLevel
+				dark   bool
+				rm     bool
 			}
+			orbSigMemo := ui.NewMemo(func() orbSig {
+				m := metaMemo.Get()
+				pal := s.pal()
+				return orbSig{
+					phase:  m.sbPhase,
+					effort: m.sbEffort,
+					dark:   pal.Dark,
+					rm:     prefersReducedMotion() || s.prefs.ReduceMotion,
+				}
+			})
+			ui.Dynamic(func() {
+				os := orbSigMemo.Get()
+				pal := s.palPeek()
+				agentOrb("sb-run-orb-"+t.ID, t.Runtime, os.phase, 18, true, agentOrbOpts{
+					Effort:       os.effort,
+					Dark:         os.dark,
+					Theme:        pal,
+					ReduceMotion: os.rm,
+					DisableAura:  true,
+					StartMark:    true,
+				}, card, 20, 19)
+			})
+			ui.Text(t.Title).Style(
+				style.FontSize(12.5), style.FontWeight(580),
+				style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Text })),
+				style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+			)
+			ui.Show(func() bool { return metaMemo.Get().relTime != "" }, func() {
+				ui.Text(func() string { return metaMemo.Get().relTime }).Style(
+					style.FontSize(11), style.FontFeatures("tnum"),
+					style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextSubtle })),
+					style.SingleLine(true), style.NoShrink(true),
+				)
+			})
 		})
 
 		// Row 2 (fixed 18px): Crisp monochrome track bar + status + vendor logo
-		ui.Row(c).FillWidth().Height(18).AlignItems(ui.Center).Gap(7).Children(func() {
-			track := ui.Box(c.Key("run-track-" + t.ID)).Width(46).Height(3.5).Shrink(0)
-			shownPct := track.AnimateTo("run-pct", planPct, hudRibbonAnim)
+		ui.Row().Style(style.Width(style.Fill), style.Height(18), style.Align(style.Center), style.Gap(7)).Children(func() {
+			track := ui.Box().Key("run-track-"+t.ID).Style(style.Width(46), style.Height(3.5), style.NoShrink(true))
+			pctAnim := ui.NewAnimated(metaMemo.Peek().planPct, hudRibbonAnim)
+			ui.Watch(func() float32 {
+				return metaMemo.Get().planPct
+			}, func(target, _ float32) {
+				if ui.Untrack(prefersReducedMotion) {
+					pctAnim.Jump(target)
+				} else {
+					pctAnim.Set(target)
+				}
+			})
+			ui.Effect(func() {
+				_ = pctAnim.Get()
+				_ = metaMemo.Get().hasPlan
+				_ = s.pal()
+				_ = prefersReducedMotion()
+				track.Repaint()
+			})
 			track.Draw(func(pt *ui.Painter, r ui.Rect) {
+				pal := s.palPeek()
+				m := metaMemo.Peek()
 				rad := r.H / 2
-				pt.Fill(r, p.SurfaceHover, rad)
-				if hasPlan {
-					w := max(r.H, r.W*(shownPct/100))
-					pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: min(r.W, w), H: r.H}, p.Primary, rad)
+				pt.Fill(r, pal.SurfaceHover, rad)
+				if m.hasPlan {
+					w := max(r.H, r.W*(pctAnim.Peek()/100))
+					pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: min(r.W, w), H: r.H}, pal.Primary, rad)
 					return
 				}
-				if reduceMotion {
-					pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W * 0.55, H: r.H}, p.Primary, rad)
+				if ui.Untrack(prefersReducedMotion) {
+					pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W * 0.55, H: r.H}, pal.Primary, rad)
 					return
 				}
 				pt.AnimationFrameRate(hudAmbientFPS)
 				phase := float32(pt.Now().UnixMilli()%1500) / 1500.0
 				pos := float32(0.5-0.5*math.Cos(float64(phase)*2*math.Pi)) * (r.W - 18)
 				pt.Clip(r, rad, func() {
-					pt.Fill(ui.Rect{X: r.X + pos, Y: r.Y, W: 18, H: r.H}, p.Primary, rad)
+					pt.Fill(ui.Rect{X: r.X + pos, Y: r.Y, W: 18, H: r.H}, pal.Primary, rad)
 				})
 			})
-			ui.Text(c, planMeta).FontSize(11).FontWeight(520).FontFeatures("tnum").
-				TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-			runtimeLogo(c, t.Runtime, 14)
+			ui.Text(func() string { return metaMemo.Get().planMeta }).Style(
+				style.FontSize(11), style.FontWeight(520), style.FontFeatures("tnum"),
+				style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
+				style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+			)
+			runtimeLogo(t.Runtime, 14)
 		})
 	}).OnClick(func() {
 		s.selectThread(t)
-		s.narrowPage = 1
+		s.setNarrowPage(1)
 	})
-	s.threadContextMenu(c, p, card, t, rawBranch, false)
+	s.threadContextMenu(card, t, rawBranch, false)
 }

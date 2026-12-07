@@ -19,6 +19,7 @@ import (
 	"kephal/internal/platform"
 	agent "kephal/internal/runtime"
 	"kephal/internal/runtime/stdio"
+	"kephal/internal/sandbox"
 )
 
 type Adapter struct {
@@ -1300,10 +1301,14 @@ func buildCodexExecEnv(cfg domain.RuntimeConfig, tool *agent.ToolAccess) []strin
 }
 
 func openWithEnv(ctx context.Context, resolved platform.ResolvedExecutable, cwd string, args []string, env []string) (*stdio.Process, error) {
+	return openSandboxed(ctx, nil, resolved, cwd, args, env)
+}
+
+func openSandboxed(ctx context.Context, sb *sandbox.Policy, resolved platform.ResolvedExecutable, cwd string, args []string, env []string) (*stdio.Process, error) {
 	fullArgs := make([]string, 0, len(resolved.PrefixArgs)+len(args))
 	fullArgs = append(fullArgs, resolved.PrefixArgs...)
 	fullArgs = append(fullArgs, args...)
-	return stdio.Open(ctx, resolved.Path, cwd, fullArgs, env)
+	return stdio.OpenSandboxed(ctx, sb, resolved.Path, cwd, fullArgs, env)
 }
 
 func open(ctx context.Context, resolved platform.ResolvedExecutable, cwd string, args []string, cfg domain.RuntimeConfig, tool *agent.ToolAccess) (*stdio.Process, error) {
@@ -1408,7 +1413,7 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 			} else {
 				life, closeLife = context.WithCancel(ctx)
 			}
-			p, err := openWithEnv(life, resolved, spec.Thread.Worktree, args, env)
+			p, err := openSandboxed(life, spec.Sandbox, resolved, spec.Thread.Worktree, args, env)
 			if err != nil {
 				closeLife()
 				return fail(err)

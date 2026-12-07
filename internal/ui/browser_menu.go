@@ -4,11 +4,11 @@ import (
 	"fmt"
 
 	"kephal/internal/app"
-	"kephal/internal/browser"
 	"kephal/internal/browser/policy"
 	"kephal/internal/domain"
 	"kephal/internal/ui/kubai"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/overlay"
@@ -22,89 +22,151 @@ func (s *desktop) browserPopoverWidth(width float32) float32 {
 	return width
 }
 
-func (s *desktop) styleBrowserPopover(c *ui.Context, p palette, panel ui.Element, width, padding float32) {
-	bypass := s.workbench.stageAnim.active
-	material := liquidPopoverMaterialAlpha(p, 0.91, 0.94, 0.44, bypass)
-	// Browser popovers sit over arbitrary webpage colors. Keep enough tint for contrast.
-	minTint := p.PanelOpaque.Alpha(0.84)
-	if material.Glass.Tint.A < minTint.A {
-		material.Glass.Tint = minTint
-	}
-	panel.Width(s.browserPopoverWidth(width)).MinWidth(0).Padding(padding).Radius(14).
-		Material(material).Border(1, liquidGlassBorder(p)).
-		Shadow(0, 16, 40, 0, liquidGlassShadow(p)).TextColor(p.Text)
-	if !s.reduceMotion(c) {
-		panel.Transition(motion.Popup())
-	}
-}
-
-func browserMenuDivider(c *ui.Context, p palette) {
-	ui.Box(c).FillWidth().Height(1).Margin(4, 6).Background(p.BorderSubtle)
-}
-
-func (s *desktop) browserMenuItem(c *ui.Context, p palette, m ui.MenuParts, label, hotkey string, icon *ui.SVG, disabled bool, onClick func()) {
-	item := m.Item()
-	renderLiquidMenuItem(c, item, overlay.MenuItem{
-		Label: s.tr(label), Hotkey: hotkey, Icon: icon, Disabled: disabled,
-	}, p)
-	if item.Clicked() && !disabled {
-		onClick()
-	}
-}
-
-func (s *desktop) browserToolbarMenu(c *ui.Context, p palette, t domain.Thread, v *browserView, tab *browser.TabRecord) {
-	m := ui.MenuBase(c.Key("bnav-menu"), &v.menuOpen)
-	label := s.tr("More options")
-	trigger := m.Trigger.Label(label).Size(28, 28).Radius(8).Center().Shrink(0)
-	fg := styleBrowserChromeButton(trigger, p, m.Open(), s.reduceMotion(c))
-	trigger.Children(func() { ui.Icon(c, kubai.Ellipsis()).FontSize(14).TextColor(fg) })
-	if m.Open() {
-		v.findOpen, v.site.open = false, false
-	}
-
-	var tabID uint64
-	var url string
-	zoom := 1.0
-	private, pinned, muted := false, false, false
-	if tab != nil {
-		tabID, url = tab.Snapshot.TabID, tab.Snapshot.URL
-		private, pinned, muted = tab.Snapshot.Context.Kind == "private", tab.Pinned, tab.Snapshot.Muted
-		if tab.Snapshot.Zoom > 0 {
-			zoom = tab.Snapshot.Zoom
+func (s *desktop) styleBrowserPopover(panel ui.Element, width, padding float32) {
+	panel.MaterialFunc(func() ui.Material {
+		p := s.pal()
+		material := liquidPopoverMaterialAlpha(p, 0.91, 0.94, 0.44, s.stageAnimActive())
+		// Browser popovers sit over arbitrary webpage colors. Keep enough tint for contrast.
+		minTint := p.PanelOpaque.Alpha(0.84)
+		if material.Glass.Tint.A < minTint.A {
+			material.Glass.Tint = minTint
 		}
+		return material
+	})
+	panel.Style(
+		style.Width(s.browserPopoverWidth(width)),
+		style.MinWidth(0),
+		style.Padding(padding),
+		style.Radius(14),
+		style.BorderWidth(1),
+		style.Dynamic(func() style.Attr {
+			p := s.pal()
+			tr := style.Attr{}
+			if !s.reduceMotion() {
+				tr = motion.Popup()
+			}
+			return style.Of(
+				style.BorderColor(liquidGlassBorder(p)),
+				style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 40, Spread: 0, Color: liquidGlassShadow(p)}),
+				style.TextColor(p.Text),
+				tr,
+			)
+		}),
+	)
+}
+
+func browserMenuDivider(pal func() palette) {
+	ui.Box().Style(
+		style.Width(style.Fill),
+		style.Height(1),
+		style.Margin(4, 6),
+		style.Background(func() style.Color { return pal().BorderSubtle }),
+	)
+}
+
+func (s *desktop) browserMenuItem(m *ui.MenuParts, label, hotkey string, icon *ui.SVG, disabled bool, onClick func()) {
+	item := m.Item()
+	renderLiquidMenuItem(item, overlay.MenuItem{
+		Label: s.tr(label), Hotkey: hotkey, Icon: icon, Disabled: disabled,
+	}, s.pal)
+	if !disabled && onClick != nil {
+		item.OnClick(onClick)
 	}
-	_, hasOrigin := policy.DestinationOrigin(url)
-	hasPage := tab != nil && !isBrowserNewTabURL(url)
+}
+
+func (s *desktop) browserToolbarMenu(t domain.Thread, v *browserView) {
+	c := ui.Current()
+	rx := v.rxInit()
+	m := ui.MenuBase(rx.menuOpen)
+	m.Trigger.Key("bnav-menu").Label(s.trSig("More options")).Style(
+		style.Width(28),
+		style.Height(28),
+		style.Radius(8),
+		style.Align(style.Center),
+		style.Justify(style.Center),
+		style.NoShrink(true),
+		browserChromeButtonStyle(s.pal, rx.menuOpen.Get, nil, s.reduceMotion),
+	).Children(func() {
+		ui.Icon(kubai.Ellipsis()).Style(style.FontSize(14))
+	})
+
+	menuOpenInit := false
+	ui.Watch(rx.menuOpen.Get, func(open, _ bool) {
+		if !menuOpenInit {
+			menuOpenInit = true
+			v.menuOpen = open
+			return
+		}
+		v.menuOpen = open
+		if open {
+			v.setFindOpen(false)
+			v.setSiteOpen(false)
+		}
+		s.bumpBrowserView(t.ID, v)
+	})
+
 	m.Popup(func(panel ui.Element) {
-		panel.AttachTo(trigger, ui.AnchorBottomEnd, ui.AnchorTopEnd).Margin(5, 0, 0, 0).AttachedOrigin().Label(label)
-		s.styleBrowserPopover(c, p, panel.Clip(), 264, 5)
+		panel.Label(s.trSig("More options")).Style(style.Overflow(style.Clip))
+		s.styleBrowserPopover(panel, 264, 5)
+
+		tab, hasTab := s.activeBrowserTab(v)
+		var tabID uint64
+		var url string
+		private, pinned, muted := false, false, false
+		if hasTab {
+			tabID, url = tab.Snapshot.TabID, tab.Snapshot.URL
+			private, pinned, muted = tab.Snapshot.Context.Kind == "private", tab.Pinned, tab.Snapshot.Muted
+		}
+		_, hasOrigin := policy.DestinationOrigin(url)
+		hasPage := hasTab && !isBrowserNewTabURL(url)
+
 		menuItem := func(label, hotkey string, icon *ui.SVG, disabled bool, run func()) {
-			s.browserMenuItem(c, p, m, label, hotkey, icon, disabled, run)
+			s.browserMenuItem(m, label, hotkey, icon, disabled, run)
 		}
 		menuItem("New Tab", "Ctrl+T", kubai.Plus(), false, func() {
-			v.library.page = ""
+			v.setLibraryPage("")
+			s.bumpBrowserView(t.ID, v)
 			s.openBrowserNewTab(t.ID, v, false)
 		})
 		menuItem("New Private Tab", "Ctrl+Shift+N", kubai.ShieldCheck(), false, func() {
-			v.library.page = ""
+			v.setLibraryPage("")
+			s.bumpBrowserView(t.ID, v)
 			s.openBrowserNewTab(t.ID, v, true)
 		})
 		menuItem("Reopen closed tab", "Ctrl+Shift+T", kubai.History(), false, func() { s.reopenBrowserTab(t.ID, v) })
 		menuItem("Search tabs", "", kubai.PanelsTopLeft(), len(v.tabs) == 0, func() {
 			s.openBrowserLibrary(t.ID, v, "tabs")
 		})
-		browserMenuDivider(c, p)
+		browserMenuDivider(s.pal)
 		menuItem("History", "Ctrl+H", kubai.History(), false, func() { s.openBrowserLibrary(t.ID, v, "history") })
 		menuItem("Downloads", "Ctrl+J", kubai.Download(), false, func() { s.openBrowserLibrary(t.ID, v, "downloads") })
 		menuItem("Bookmarks", "", kubai.Star(), false, func() { s.openBrowserLibrary(t.ID, v, "bookmarks") })
 		menuItem("Bookmark this page", "Ctrl+D", kubai.Star(), !hasOrigin, func() {
-			s.saveBrowserBookmark(t.ID, v, *tab)
+			s.saveBrowserBookmark(t.ID, v, tab)
 		})
-		browserMenuDivider(c, p)
+		browserMenuDivider(s.pal)
 		m.Group(func(group ui.Element) {
-			group.Label(s.tr("Zoom")).Shrink(0).FillWidth().Padding(0, 6, 0, 9).Gap(4).Height(33).AlignItems(ui.Center)
-			ui.Icon(c, kubai.ZoomIn()).FontSize(13.5).TextColor(p.IconMuted).Shrink(0)
-			ui.Text(c, s.tr("Zoom")).FontSize(12.5).FontWeight(500).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine()
+			group.Label(s.trSig("Zoom")).Style(
+				style.NoShrink(true),
+				style.Width(style.Fill),
+				style.Padding(0, 6, 0, 9),
+				style.Gap(4),
+				style.Height(33),
+				style.Align(style.Center),
+			)
+			ui.Icon(kubai.ZoomIn()).Style(
+				style.FontSize(13.5),
+				style.TextColor(func() style.Color { return s.pal().IconMuted }),
+				style.NoShrink(true),
+			)
+			ui.Text(s.trSig("Zoom")).Style(
+				style.FontSize(12.5),
+				style.FontWeight(500),
+				style.TextColor(func() style.Color { return s.pal().Text }),
+				style.Grow(1),
+				style.MinWidth(0),
+				style.SingleLine(true),
+			)
 			for _, step := range []struct {
 				direction int
 				label     string
@@ -114,38 +176,63 @@ func (s *desktop) browserToolbarMenu(c *ui.Context, p palette, t domain.Thread, 
 				{0, "Reset zoom", nil},
 				{1, "Zoom in", kubai.ZoomIn()},
 			} {
-				item := m.Item().KeepOpen().Label(s.tr(step.label)).Disabled(!hasPage).
-					Height(25).MinWidth(26).Padding(0, 4).Radius(7).Center().Shrink(0)
-				fg := styleBrowserChromeButton(item, p, item.Highlighted() && hasPage, s.reduceMotion(c))
-				if !hasPage {
-					fg = p.IconMuted.Alpha(0.40)
-				}
+				dir := step.direction
+				item := m.Item().KeepOpen().Label(s.trSig(step.label)).Disabled(!hasPage).Style(
+					style.Height(25),
+					style.MinWidth(26),
+					style.Padding(0, 4),
+					style.Radius(7),
+					style.Align(style.Center),
+					style.Justify(style.Center),
+					style.NoShrink(true),
+					browserChromeButtonStyle(s.pal, nil, func() bool { return !hasPage }, s.reduceMotion),
+				)
 				item.Children(func() {
 					if step.icon != nil {
-						ui.Icon(c, step.icon).FontSize(13).TextColor(fg)
+						ui.Icon(step.icon).Style(style.FontSize(13))
 					} else {
-						ui.Text(c, fmt.Sprintf("%d%%", int(zoom*100+0.5))).Font(p.CodeFont).
-							FontFeatures("tnum").FontSize(11).FontWeight(560).TextColor(fg).SingleLine()
+						ui.Text(func() string {
+							_ = s.browserStateRev(t.ID, v)
+							z := 1.0
+							if cur, ok := s.activeBrowserTab(v); ok && cur.Snapshot.Zoom > 0 {
+								z = cur.Snapshot.Zoom
+							}
+							return fmt.Sprintf("%d%%", int(z*100+0.5))
+						}).Style(
+							style.Font(func() string { return s.pal().CodeFont }),
+							style.FontFeatures("tnum"),
+							style.FontSize(11),
+							style.FontWeight(560),
+							style.SingleLine(true),
+						)
 					}
 				})
-				if item.Clicked() && hasPage {
-					s.browserTabZoom(t.ID, v, tabID, step.direction)
+				if hasPage {
+					item.OnClick(func() {
+						s.browserTabZoom(t.ID, v, tabID, dir)
+					})
 				}
 			}
 		})
 		menuItem("Find in page", "Ctrl+F", kubai.Search(), !hasPage, func() {
-			v.library.page, v.findOpen = "", true
+			v.setLibraryPage("")
+			v.setFindOpen(true)
+			s.bumpBrowserView(t.ID, v)
 		})
 		menuItem("Copy link", "", kubai.Copy(), !hasOrigin, func() {
-			c.WriteClipboard(url)
+			c.Clipboard().SetText(url)
 			s.pushInfoToast(s.tr("Link copied"))
 		})
-		extra := m.SubmenuItem()
-		renderLiquidMenuItem(c, extra, overlay.MenuItem{
+		extra := m.Submenu()
+		renderLiquidMenuItem(extra.Trigger, overlay.MenuItem{
 			Label: s.tr("Page actions"), Icon: kubai.FileText(), Extra: "›",
-		}, p)
-		m.Submenu(extra, func(sub ui.Element) {
-			s.styleBrowserPopover(c, p, sub.Clip(), 248, 5)
+		}, s.pal)
+		extra.Popup(func(sub ui.Element) {
+			sub.Style(style.Overflow(style.Clip))
+			s.styleBrowserPopover(sub, 248, 5)
+			subItem := func(label, hotkey string, icon *ui.SVG, disabled bool, run func()) {
+				s.browserMenuItem(extra, label, hotkey, icon, disabled, run)
+			}
 			pin, mute := "Pin tab", "Mute tab"
 			if pinned {
 				pin = "Unpin tab"
@@ -153,26 +240,27 @@ func (s *desktop) browserToolbarMenu(c *ui.Context, p palette, t domain.Thread, 
 			if muted {
 				mute = "Unmute tab"
 			}
-			menuItem(pin, "", kubai.Pin(), tab == nil, func() {
+			subItem(pin, "", kubai.Pin(), !hasTab, func() {
 				s.mutateBrowserLibrary(t.ID, v, "browser.pin_tab", app.BrowserPinParams{TabID: tabID, Pinned: !pinned})
 			})
-			menuItem(mute, "", kubai.Settings(), !hasPage || !v.engine.CEF, func() {
+			subItem(mute, "", kubai.Settings(), !hasPage || !v.engine.CEF, func() {
 				s.browserNativeAction(v, tabID, "set_muted", !muted)
 			})
-			menuItem("Full screen", "F11", kubai.Maximize2(), !hasPage, func() {
-				v.library.page = ""
+			subItem("Full screen", "F11", kubai.Maximize2(), !hasPage, func() {
+				v.setLibraryPage("")
+				s.bumpBrowserView(t.ID, v)
 				s.toggleBrowserFullscreen(t.ID, v, tabID)
 			})
-			browserMenuDivider(c, p)
-			menuItem("Print page", "Ctrl+P", kubai.FileText(), !hasPage || !v.engine.CEF, func() {
+			browserMenuDivider(s.pal)
+			subItem("Print page", "Ctrl+P", kubai.FileText(), !hasPage || !v.engine.CEF, func() {
 				s.browserNativeAction(v, tabID, "print", false)
 			})
-			menuItem("Save page as PDF", "", kubai.Download(), !hasPage, func() { s.saveBrowserPDF(v, *tab) })
-			menuItem("Developer tools", "F12", kubai.Code(), !hasPage || !v.engine.CEF, func() {
+			subItem("Save page as PDF", "", kubai.Download(), !hasPage, func() { s.saveBrowserPDF(v, tab) })
+			subItem("Developer tools", "F12", kubai.Code(), !hasPage || !v.engine.CEF, func() {
 				s.browserNativeAction(v, tabID, "dev_tools", false)
 			})
 		})
-		browserMenuDivider(c, p)
+		browserMenuDivider(s.pal)
 		menuItem("Open in external browser", "", kubai.ExternalLink(), !hasOrigin, func() { openExternalURL(url) })
 		menuItem("Open in Google Chrome", "", kubai.Globe(), hasPage && !hasOrigin, func() {
 			var urls []string
@@ -194,5 +282,5 @@ func (s *desktop) browserToolbarMenu(c *ui.Context, p palette, t domain.Thread, 
 				s.openChrome(v, urls, private)
 			})
 		}
-	})
+	}, ui.Placement{Side: ui.SideBottom, Align: style.End, Offset: 5})
 }

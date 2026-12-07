@@ -37,7 +37,7 @@ func TestArchiveConfirmationAndHideFromHomeSidebar(t *testing.T) {
 	s.project = "p-alpha"
 	s.prefs.Settled = map[string]bool{}
 
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -86,7 +86,7 @@ func TestArchiveConfirmationAndHideFromHomeSidebar(t *testing.T) {
 	if !ok {
 		t.Fatal("expected th-1 button in sidebar")
 	}
-	tt.Move(row.Bounds.X+row.Bounds.W*0.5, row.Bounds.Y+row.Bounds.H*0.5)
+	tt.MoveTo(ui.Point{X: row.Bounds.X + row.Bounds.W*0.5, Y: row.Bounds.Y + row.Bounds.H*0.5})
 	tt.Frame()
 	if !tt.HasText("归档会话") {
 		t.Fatalf("expected hover archive button labeled 归档会话, texts=%v", tt.Texts())
@@ -114,7 +114,7 @@ func TestArchiveConfirmationAndHideFromHomeSidebar(t *testing.T) {
 	}
 
 	// 5. Attempting Mod+E on a running session warns and does NOT open confirmation modal.
-	s.selected = "th-running"
+	viewContext.Post(func() { s.setSelected("th-running") })
 	tt.Frame()
 	tt.Key(ui.Cmd, ui.KeyE)
 	if s.needsConfirm || s.isSettled("th-running") {
@@ -175,7 +175,7 @@ func TestSettingsArchivedPageGroupingCollapsedPaginationAndActions(t *testing.T)
 
 	// Open Settings and navigate to the dedicated "已归档会话" page.
 	s.openSettings(0, "")
-	tt := ui.NewTester(s.view, 1360, 900)
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 900)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 
@@ -231,12 +231,12 @@ func TestSettingsArchivedPageGroupingCollapsedPaginationAndActions(t *testing.T)
 	}
 
 	// 5. Scroll down and click "查看更多" again -> shows all 24 tasks; "收起" resets back to 10.
-	tt.Scroll(800, 500, 0, 800)
+	tt.Scroll(ui.Point{X: 800, Y: 500}, 0, 800)
 	tt.Frame()
 	if err := tt.Click("查看更多（还有 4 条）"); err != nil {
 		t.Fatalf("click 查看更多 second page: %v", err)
 	}
-	tt.Scroll(800, 500, 0, 800)
+	tt.Scroll(ui.Point{X: 800, Y: 500}, 0, 800)
 	tt.Frame()
 	if !tt.HasText("Alpha 归档任务 24") || !tt.HasText("已显示 24 / 24") {
 		t.Fatalf("expected all 24 tasks after second 查看更多 click, texts=%v", tt.Texts())
@@ -244,7 +244,7 @@ func TestSettingsArchivedPageGroupingCollapsedPaginationAndActions(t *testing.T)
 	if err := tt.Click("收起更多"); err != nil {
 		t.Fatalf("click 收起更多 to reset page limit: %v", err)
 	}
-	tt.Scroll(800, 500, 0, -2000)
+	tt.Scroll(ui.Point{X: 800, Y: 500}, 0, -2000)
 	tt.Frame()
 	if tt.HasText("Alpha 归档任务 11") || !tt.HasText("已显示 10 / 24") {
 		t.Fatalf("expected 收起 to reset displayed items back to 10, texts=%v", tt.Texts())
@@ -285,12 +285,18 @@ func TestSettingsArchivedPageGroupingCollapsedPaginationAndActions(t *testing.T)
 	}
 
 	// 6b. Search inside Settings -> 已归档会话 auto-expands matching project groups.
-	s.archivedUI.query = "Alpha 归档任务 24"
+	viewContext.Post(func() {
+		s.archivedUI.query = "Alpha 归档任务 24"
+		s.bumpArchived()
+	})
 	tt.Frame()
 	if !tt.HasText("Alpha 归档任务 24") || tt.HasText("Beta 归档任务 02") {
 		t.Fatalf("search filter should show only matching archived task and auto-expand its project, texts=%v", tt.Texts())
 	}
-	s.archivedUI.query = ""
+	viewContext.Post(func() {
+		s.archivedUI.query = ""
+		s.bumpArchived()
+	})
 	tt.Frame()
 
 	// 7. Clicking an archived task title opens it in the main conversation with an archived banner.
@@ -308,7 +314,7 @@ func TestSettingsArchivedPageGroupingCollapsedPaginationAndActions(t *testing.T)
 	}
 
 	// 8. Reopening Settings resets collapsed state and default page size 10.
-	s.openSettings(11, "")
+	viewContext.Post(func() { s.openSettings(11, "") })
 	tt.Frame()
 	if len(s.archivedUI.expanded) != 0 || len(s.archivedUI.limits) != 0 {
 		t.Fatalf("expected archivedUI expanded/limits reset on reopen, got expanded=%v limits=%v", s.archivedUI.expanded, s.archivedUI.limits)
@@ -324,7 +330,7 @@ func TestSettingsArchivedPageGroupingCollapsedPaginationAndActions(t *testing.T)
 		t.Fatalf("expand BetaConsole with motion: %v", err)
 	}
 	settleTesterFrames(tt, 600*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("archived project disclosure did not settle to 0 FPS")
 	}
 }

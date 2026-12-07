@@ -14,6 +14,7 @@ import (
 
 	"kephal/internal/browser"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -90,9 +91,41 @@ type browserSurfaceHub struct {
 	setNativeCursor        func(uint8)
 	setNativeCursorNow     func(uint8)
 	getSurfaceRefreshRate  func() float64
-	lastBuiltCursor        ui.Cursor
+	lastBuiltCursor        style.CursorShape
 	nativeCursorOverridden bool
 	sendHook               func(browser.HostMsg)
+
+	// Main-thread reactive signals for retained MyGo 1.0 updates (never written inside Draw).
+	frameRev  *ui.Signal[uint64]
+	cursorRev *ui.Signal[uint64]
+}
+
+func (h *browserSurfaceHub) frameRevSig() *ui.Signal[uint64] {
+	if h.frameRev == nil {
+		h.frameRev = ui.NewSignal[uint64](0)
+	}
+	return h.frameRev
+}
+
+func (h *browserSurfaceHub) cursorRevSig() *ui.Signal[uint64] {
+	if h.cursorRev == nil {
+		h.cursorRev = ui.NewSignal[uint64](0)
+	}
+	return h.cursorRev
+}
+
+func (h *browserSurfaceHub) bumpFrameRev() {
+	if h == nil {
+		return
+	}
+	bumpU64(h.frameRevSig())
+}
+
+func (h *browserSurfaceHub) bumpCursorRev() {
+	if h == nil {
+		return
+	}
+	bumpU64(h.cursorRevSig())
 }
 
 type browserFastEventKind uint8
@@ -309,7 +342,7 @@ func (h *browserSurfaceHub) syncConnect(ctx context.Context, sockPath string, re
 			},
 			OnCursor: func(tabID uint64, cursor browser.CursorKind) {
 				if h.handleCursorUpdate(tabID, cursor) && postSafe != nil {
-					postSafe(func() {})
+					postSafe(func() { h.bumpCursorRev() })
 				}
 			},
 			OnDisconnect: func(error) {
@@ -584,7 +617,7 @@ func (h *browserSurfaceHub) recordSurfaceBox(tabID uint64, r ui.Rect) {
 	h.mu.Unlock()
 }
 
-func (h *browserSurfaceHub) recordBuiltCursor(cur ui.Cursor) {
+func (h *browserSurfaceHub) recordBuiltCursor(cur style.CursorShape) {
 	if h == nil {
 		return
 	}
@@ -993,6 +1026,9 @@ func (h *browserSurfaceHub) flushPendingFramesMain() {
 		h.lastPresentAt = now
 		h.mu.Unlock()
 	}
+	if len(pending) > 0 {
+		h.bumpFrameRev()
+	}
 }
 
 func (h *browserSurfaceHub) updateTextureMain(tabID uint64, fr pendingSurfaceFrame) bool {
@@ -1048,10 +1084,12 @@ func (h *browserSurfaceHub) updateTextureMain(tabID uint64, fr pendingSurfaceFra
 // persistent GPU texture in-place.
 func (h *browserSurfaceHub) updateBitmapMain(tabID uint64, img *image.RGBA) {
 	h.updateBitmapMainWithRecycle(tabID, 0, img, nil)
+	h.bumpFrameRev()
 }
 
 func (h *browserSurfaceHub) updateBitmapMainScaled(tabID uint64, frameScale float32, img *image.RGBA) {
 	h.updateBitmapMainWithRecycle(tabID, frameScale, img, nil)
+	h.bumpFrameRev()
 }
 
 func (h *browserSurfaceHub) updateBitmapMainWithRecycle(tabID uint64, frameScale float32, img *image.RGBA, recycle func()) bool {
@@ -1143,6 +1181,7 @@ func (h *browserSurfaceHub) dropTab(tabID uint64) {
 	}
 	h.mu.Unlock()
 	recycleSurfaceFrames(dropped)
+	h.bumpFrameRev()
 }
 
 func (h *browserSurfaceHub) clearLastResize(tabID uint64) {
@@ -1490,14 +1529,14 @@ type browserKeyID struct {
 	key  ui.Key
 }
 
-func browserKeyForEvent(ev ui.InputEvent) browserKeyID {
+func browserKeyForEvent(ev ui.KeyEvent) browserKeyID {
 	if ev.Code != ui.CodeUnknown {
 		return browserKeyID{code: ev.Code}
 	}
 	return browserKeyID{key: ev.Key}
 }
 
-func (h *browserSurfaceHub) sendKeyDown(tabID uint64, ev ui.InputEvent, msg browser.HostMsg) {
+func (h *browserSurfaceHub) sendKeyDown(tabID uint64, ev ui.KeyEvent, msg browser.HostMsg) {
 	h.mu.Lock()
 	keys := h.keysDown[tabID]
 	if keys == nil {
@@ -1509,7 +1548,7 @@ func (h *browserSurfaceHub) sendKeyDown(tabID uint64, ev ui.InputEvent, msg brow
 	h.send(msg)
 }
 
-func (h *browserSurfaceHub) sendKeyUp(tabID uint64, ev ui.InputEvent) bool {
+func (h *browserSurfaceHub) sendKeyUp(tabID uint64, ev ui.KeyEvent) bool {
 	h.mu.Lock()
 	keys := h.keysDown[tabID]
 	key := browserKeyForEvent(ev)
@@ -1531,36 +1570,141 @@ func (h *browserSurfaceHub) releaseKeys(keys map[browserKeyID]browser.HostMsg) {
 	}
 }
 
-func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabRecord, hooks browserSurfaceHooks) {
+type browserSurfaceTextClient struct {
+	hub   *browserSurfaceHub
+	tabID uint64
+	box   *ui.Element
+	c     *ui.Context
+}
+
+func (tc *browserSurfaceTextClient) InsertText(text string, _ bool, _, _ int) {
+	if tc.hub == nil || tc.tabID == 0 || text == "" {
+		return
+	}
+	wasComposing := tc.hub.consumeIMEComposing(tc.tabID)
+	if wasComposing || utf8.RuneCountInString(text) > 1 || text[0] >= 0x80 {
+		tc.hub.send(browser.HostMsg{
+			Type:   "ime",
+			TabID:  tc.tabID,
+			Commit: text,
+		})
+	} else {
+		tc.hub.send(browser.HostMsg{
+			Type:  "key_char",
+			TabID: tc.tabID,
+			Text:  text,
+			Mods:  mapBrowserMods(tc.c.Modifiers()),
+		})
+	}
+}
+
+func (tc *browserSurfaceTextClient) Compose(text string, caret int, _ bool, _, _ int) {
+	if tc.hub == nil || tc.tabID == 0 {
+		return
+	}
+	if text == "" {
+		if tc.hub.consumeIMEComposing(tc.tabID) {
+			tc.hub.send(browser.HostMsg{
+				Type:  "ime",
+				TabID: tc.tabID,
+			})
+		}
+		return
+	}
+	tc.hub.setIMEComposing(tc.tabID, true)
+	caretVal := caret
+	tc.hub.send(browser.HostMsg{
+		Type:    "ime",
+		TabID:   tc.tabID,
+		Preedit: text,
+		Caret:   &caretVal,
+	})
+}
+
+func (tc *browserSurfaceTextClient) EndComposition() {
+	if tc.hub == nil || tc.tabID == 0 {
+		return
+	}
+	if tc.hub.consumeIMEComposing(tc.tabID) {
+		tc.hub.send(browser.HostMsg{
+			Type:  "ime",
+			TabID: tc.tabID,
+		})
+	}
+}
+
+func (tc *browserSurfaceTextClient) TextInputState() ui.TextInputState {
+	r := tc.hub.imeCaretFor(tc.tabID)
+	if tc.box != nil {
+		b := tc.box.Bounds()
+		r.X += b.X
+		r.Y += b.Y
+	}
+	return ui.TextInputState{Caret: r}
+}
+
+func (tc *browserSurfaceTextClient) Command(name string, run bool) bool {
+	switch name {
+	case "copy", "cut", "paste", "selectAll", "undo", "redo":
+		if run && tc.hub != nil && tc.tabID != 0 {
+			tc.hub.send(browser.HostMsg{
+				Type:  "edit_cmd",
+				TabID: tc.tabID,
+				Cmd:   name,
+			})
+		}
+		return true
+	}
+	return false
+}
+
+func (tc *browserSurfaceTextClient) KeyReleased(ev ui.KeyEvent) bool {
+	if tc.hub == nil || tc.tabID == 0 {
+		return false
+	}
+	return tc.hub.sendKeyUp(tc.tabID, ev)
+}
+
+func renderBrowserSurface(p palette, s *desktop, tab browser.TabRecord, hooks browserSurfaceHooks) {
+	c := ui.Current()
 	tabID := tab.Snapshot.TabID
 	hub := s.browserSurface
-	builtCursor := mapBrowserCursor(hub.cursorFor(tabID, tab.Snapshot.Cursor))
-	hub.recordBuiltCursor(builtCursor)
-	box := ui.Box(c.Key(fmt.Sprintf("browser-surface-%d", tabID))).
-		Fill().Grow(1).MinWidth(0).MinHeight(0).
-		Focusable().FocusRing(false).TextCaret(hub.imeCaretFor(tabID)).Clip().
-		Background(p.Surface).
-		Cursor(builtCursor)
+	pal := func() palette {
+		if s != nil && s.rx != nil && s.rx.viewBound {
+			return s.pal()
+		}
+		return p
+	}
 
-	box.HandleInput(func(ev ui.InputEvent) bool {
+	var box ui.Element
+	tc := &browserSurfaceTextClient{hub: hub, tabID: tabID, box: &box, c: c}
+	box = ui.Box().Key(fmt.Sprintf("browser-surface-%d", tabID)).
+		Style(
+			style.Width(style.Fill),
+			style.Height(style.Fill),
+			style.Grow(1),
+			style.MinWidth(0),
+			style.MinHeight(0),
+			style.Overflow(style.Clip),
+			style.Dynamic(func() style.Attr {
+				curP := pal()
+				if hub != nil {
+					_ = hub.cursorRevSig().Get()
+				}
+				builtCursor := mapBrowserCursor(hub.cursorFor(tabID, tab.Snapshot.Cursor))
+				hub.recordBuiltCursor(builtCursor)
+				return style.Of(style.Background(curP.Surface), style.Cursor(builtCursor))
+			}),
+		).TextClient(tc).FocusRing(false)
+
+	box.OnPointer(func(ev ui.PointerEvent) {
 		if hub == nil || tabID == 0 {
-			return false
+			return
 		}
 		mods := mapBrowserMods(ev.Mods)
 		switch ev.Kind {
-		case ui.InputPointerMove:
-			hub.send(browser.HostMsg{
-				Type:  "mouse_move",
-				TabID: tabID,
-				X:     ev.X,
-				Y:     ev.Y,
-				Mods:  mods,
-			})
-			// Returning false avoids triggering MyGo rt.requestFrame() (s.view rebuild)
-			// on every cursor pixel; MyGo already delivers moves solely to this box.
-			return false
-
-		case ui.InputPointerDown:
+		case ui.PointerPress:
+			box.Focus()
 			hub.setIMECaret(tabID, ev.X, ev.Y)
 			if hub.consumeIMEComposing(tabID) {
 				hub.send(browser.HostMsg{
@@ -1579,9 +1723,15 @@ func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabR
 				Clicks: clicks,
 				Mods:   mods,
 			})
-			return true
-
-		case ui.InputPointerUp:
+		case ui.PointerMove:
+			hub.send(browser.HostMsg{
+				Type:  "mouse_move",
+				TabID: tabID,
+				X:     ev.X,
+				Y:     ev.Y,
+				Mods:  mods,
+			})
+		case ui.PointerRelease, ui.PointerCancel:
 			clicks := uint32(max(ev.Clicks, 1))
 			hub.send(browser.HostMsg{
 				Type:   "mouse_button",
@@ -1593,205 +1743,170 @@ func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabR
 				Clicks: clicks,
 				Mods:   mods,
 			})
-			return true
+		}
+	})
 
-		case ui.InputScroll:
-			if ev.Mods&ui.Cmd != 0 && ev.DY != 0 {
-				if hooks.onZoom != nil {
-					if ev.DY < 0 {
-						hooks.onZoom(1)
-					} else {
-						hooks.onZoom(-1)
-					}
-				}
-				return true
-			}
-			hub.send(browser.HostMsg{
-				Type:    "wheel",
-				TabID:   tabID,
-				X:       ev.X,
-				Y:       ev.Y,
-				DX:      -ev.DX,
-				DY:      -ev.DY,
-				Precise: ev.Precise,
-				Mods:    mods,
-			})
+	box.OnPointerMove(func(x, y float32) {
+		if hub == nil || tabID == 0 {
+			return
+		}
+		hub.send(browser.HostMsg{
+			Type:  "mouse_move",
+			TabID: tabID,
+			X:     x,
+			Y:     y,
+			Mods:  mapBrowserMods(c.Modifiers()),
+		})
+	})
+
+	box.OnScroll(func(ev ui.ScrollEvent) bool {
+		if hub == nil || tabID == 0 {
 			return false
-
-		case ui.InputZoom:
+		}
+		if ev.Mods&ui.Cmd != 0 && ev.DY != 0 {
 			if hooks.onZoom != nil {
-				if ev.Scale > 1.01 {
+				if ev.DY < 0 {
 					hooks.onZoom(1)
-				} else if ev.Scale < 0.99 {
+				} else {
 					hooks.onZoom(-1)
 				}
 			}
 			return true
+		}
+		hub.send(browser.HostMsg{
+			Type:    "wheel",
+			TabID:   tabID,
+			X:       ev.X,
+			Y:       ev.Y,
+			DX:      -ev.DX,
+			DY:      -ev.DY,
+			Precise: ev.Precise,
+			Mods:    mapBrowserMods(ev.Mods),
+		})
+		return true
+	})
 
-		case ui.InputKeyDown, ui.InputKeyUp:
-			if ev.Kind == ui.InputKeyUp {
-				return hub.sendKeyUp(tabID, ev)
+	box.OnPinch(func(ev ui.Pinch) {
+		if hooks.onZoom != nil {
+			if ev.Scale > 1.01 {
+				hooks.onZoom(1)
+			} else if ev.Scale < 0.99 {
+				hooks.onZoom(-1)
 			}
-			if hub.isIMEComposing(tabID) && ev.Mods&(ui.Cmd|ui.Ctrl) == 0 {
-				// While the OS IME is actively composing, keep plain keys (e.g.
-				// Enter/Backspace/Escape/Arrows) out of CEF and Kephal global
-				// shortcuts so the IME owns candidate navigation & cancellation.
-				return true
-			}
-			primary := ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.Mods&ui.Alt == 0
-			switch {
-			case ev.Key == ui.KeyF5:
-				if hooks.onReload != nil {
-					hooks.onReload(ev.Mods&(ui.Ctrl|ui.Shift) != 0)
-					return true
-				}
-			case ev.Key == ui.KeyBack || (ev.Mods&ui.Alt != 0 && ev.Key == ui.KeyLeft):
-				if hooks.onBack != nil {
-					hooks.onBack()
-					return true
-				}
-			case ev.Key == ui.KeyForward || (ev.Mods&ui.Alt != 0 && ev.Key == ui.KeyRight):
-				if hooks.onForward != nil {
-					hooks.onForward()
-					return true
-				}
-			case ev.Key == ui.KeyEscape && hooks.onEscape != nil && hooks.onEscape():
-				return true
-			case ev.Key == ui.KeyF11 && hooks.onFullscreen != nil:
-				hooks.onFullscreen()
-				return true
-			case ev.Key == ui.KeyF12 && hooks.onDevTools != nil:
-				hooks.onDevTools()
-				return true
-			case primary && ev.Key == ui.KeyP && hooks.onPrint != nil:
-				hooks.onPrint()
-				return true
-			case primary && ev.Mods&ui.Shift != 0 && ev.Key == ui.KeyT && hooks.onReopenTab != nil:
-				hooks.onReopenTab()
-				return true
-			case primary && ev.Key == ui.KeyD && hooks.onBookmark != nil:
-				hooks.onBookmark()
-				return true
-			case primary && ev.Key == ui.KeyH && hooks.onLibrary != nil:
-				hooks.onLibrary("history")
-				return true
-			case primary && ev.Key == ui.KeyJ && hooks.onLibrary != nil:
-				hooks.onLibrary("downloads")
-				return true
-			case primary && ev.Mods&ui.Shift != 0 && ev.Key == ui.KeyN:
-				if hooks.onNewPrivateTab != nil {
-					hooks.onNewPrivateTab()
-					return true
-				}
-			case primary && ev.Key == ui.KeyT:
-				if hooks.onNewTab != nil {
-					hooks.onNewTab()
-					return true
-				}
-			case primary && ev.Key == ui.KeyW:
-				if hooks.onCloseTab != nil {
-					hooks.onCloseTab()
-					return true
-				}
-			case primary && ev.Key == ui.KeyR:
-				if hooks.onReload != nil {
-					hooks.onReload(ev.Mods&ui.Shift != 0)
-					return true
-				}
-			case primary && ev.Key == ui.KeyF:
-				if hooks.onToggleFind != nil {
-					hooks.onToggleFind()
-					return true
-				}
-			case primary && ev.Key == ui.Key0:
-				if hooks.onZoom != nil {
-					hooks.onZoom(0)
-					return true
-				}
-			case primary && ev.Key == ui.KeyEqual:
-				if hooks.onZoom != nil {
-					hooks.onZoom(1)
-					return true
-				}
-			case primary && ev.Key == ui.KeyMinus:
-				if hooks.onZoom != nil {
-					hooks.onZoom(-1)
-					return true
-				}
-			}
-			msg := browser.HostMsg{Type: "key", TabID: tabID, Down: true, Repeat: ev.Repeat, Mods: mods}
-			msg.Named = mapBrowserNamedKey(ev.Key)
-			if msg.Named == "" {
-				msg.Named = mapBrowserModifierKey(ev.Code)
-			}
-			if msg.Named == "" {
-				msg.Text = keyASCIIHint(ev.Key)
-				msg.Physical = keyASCIIHint(ev.PhysicalKey)
-				if msg.Text == "" {
-					msg.Text = msg.Physical
-				}
-				if msg.Text == "" {
-					return false
-				}
-				// The OS delivers the layout's text separately in InputText.
-				msg.Raw = true
-			}
-			hub.sendKeyDown(tabID, ev, msg)
+		}
+	})
+
+	box.OnKey(func(ev ui.KeyEvent) bool {
+		if hub == nil || tabID == 0 {
+			return false
+		}
+		if hub.isIMEComposing(tabID) && ev.Mods&(ui.Cmd|ui.Ctrl) == 0 {
+			// While the OS IME is actively composing, keep plain keys (e.g.
+			// Enter/Backspace/Escape/Arrows) out of CEF and Kephal global
+			// shortcuts so the IME owns candidate navigation & cancellation.
 			return true
-
-		case ui.InputText:
-			if ev.Text == "" {
-				return false
-			}
-			wasComposing := hub.consumeIMEComposing(tabID)
-			if wasComposing || utf8.RuneCountInString(ev.Text) > 1 || ev.Text[0] >= 0x80 {
-				hub.send(browser.HostMsg{
-					Type:   "ime",
-					TabID:  tabID,
-					Commit: ev.Text,
-				})
-			} else {
-				hub.send(browser.HostMsg{
-					Type:  "key_char",
-					TabID: tabID,
-					Text:  ev.Text,
-					Mods:  mods,
-				})
-			}
-			return true
-
-		case ui.InputCompose:
-			if ev.Text == "" {
-				if hub.consumeIMEComposing(tabID) {
-					hub.send(browser.HostMsg{
-						Type:  "ime",
-						TabID: tabID,
-					})
-				}
+		}
+		mods := mapBrowserMods(ev.Mods)
+		primary := ev.Mods&(ui.Cmd|ui.Ctrl) != 0 && ev.Mods&ui.Alt == 0
+		switch {
+		case ev.Key == ui.KeyF5:
+			if hooks.onReload != nil {
+				hooks.onReload(ev.Mods&(ui.Ctrl|ui.Shift) != 0)
 				return true
 			}
-			hub.setIMEComposing(tabID, true)
-			caret := ev.Caret
-			hub.send(browser.HostMsg{
-				Type:    "ime",
-				TabID:   tabID,
-				Preedit: ev.Text,
-				Caret:   &caret,
-			})
+		case ev.Key == ui.KeyBack || (ev.Mods&ui.Alt != 0 && ev.Key == ui.KeyLeft):
+			if hooks.onBack != nil {
+				hooks.onBack()
+				return true
+			}
+		case ev.Key == ui.KeyForward || (ev.Mods&ui.Alt != 0 && ev.Key == ui.KeyRight):
+			if hooks.onForward != nil {
+				hooks.onForward()
+				return true
+			}
+		case ev.Key == ui.KeyEscape && hooks.onEscape != nil && hooks.onEscape():
 			return true
-
-		case ui.InputCommand:
-			switch ev.Text {
-			case "copy", "cut", "paste", "selectAll", "undo", "redo":
-				hub.send(browser.HostMsg{
-					Type:  "edit_cmd",
-					TabID: tabID,
-					Cmd:   ev.Text,
-				})
+		case ev.Key == ui.KeyF11 && hooks.onFullscreen != nil:
+			hooks.onFullscreen()
+			return true
+		case ev.Key == ui.KeyF12 && hooks.onDevTools != nil:
+			hooks.onDevTools()
+			return true
+		case primary && ev.Key == ui.KeyP && hooks.onPrint != nil:
+			hooks.onPrint()
+			return true
+		case primary && ev.Mods&ui.Shift != 0 && ev.Key == ui.KeyT && hooks.onReopenTab != nil:
+			hooks.onReopenTab()
+			return true
+		case primary && ev.Key == ui.KeyD && hooks.onBookmark != nil:
+			hooks.onBookmark()
+			return true
+		case primary && ev.Key == ui.KeyH && hooks.onLibrary != nil:
+			hooks.onLibrary("history")
+			return true
+		case primary && ev.Key == ui.KeyJ && hooks.onLibrary != nil:
+			hooks.onLibrary("downloads")
+			return true
+		case primary && ev.Mods&ui.Shift != 0 && ev.Key == ui.KeyN:
+			if hooks.onNewPrivateTab != nil {
+				hooks.onNewPrivateTab()
+				return true
+			}
+		case primary && ev.Key == ui.KeyT:
+			if hooks.onNewTab != nil {
+				hooks.onNewTab()
+				return true
+			}
+		case primary && ev.Key == ui.KeyW:
+			if hooks.onCloseTab != nil {
+				hooks.onCloseTab()
+				return true
+			}
+		case primary && ev.Key == ui.KeyR:
+			if hooks.onReload != nil {
+				hooks.onReload(ev.Mods&ui.Shift != 0)
+				return true
+			}
+		case primary && ev.Key == ui.KeyF:
+			if hooks.onToggleFind != nil {
+				hooks.onToggleFind()
+				return true
+			}
+		case primary && ev.Key == ui.Key0:
+			if hooks.onZoom != nil {
+				hooks.onZoom(0)
+				return true
+			}
+		case primary && ev.Key == ui.KeyEqual:
+			if hooks.onZoom != nil {
+				hooks.onZoom(1)
+				return true
+			}
+		case primary && ev.Key == ui.KeyMinus:
+			if hooks.onZoom != nil {
+				hooks.onZoom(-1)
 				return true
 			}
 		}
-		return false
+		msg := browser.HostMsg{Type: "key", TabID: tabID, Down: true, Repeat: ev.Repeat, Mods: mods}
+		msg.Named = mapBrowserNamedKey(ev.Key)
+		if msg.Named == "" {
+			msg.Named = mapBrowserModifierKey(ev.Code)
+		}
+		if msg.Named == "" {
+			msg.Text = keyASCIIHint(ev.Key)
+			msg.Physical = keyASCIIHint(ev.Physical)
+			if msg.Text == "" {
+				msg.Text = msg.Physical
+			}
+			if msg.Text == "" {
+				return false
+			}
+			// The OS delivers the layout's text separately via TextClient.InsertText.
+			msg.Raw = true
+		}
+		hub.sendKeyDown(tabID, ev, msg)
+		return true
 	})
 
 	buildGen := hub.nextBuildGen(tabID)
@@ -1824,13 +1939,13 @@ func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabR
 			scale = 1
 		}
 		if hub.sendResize(tabID, r.W, r.H, scale) {
-			painter.After(browserResizeRetry)
+			painter.RepaintAfter(browserResizeRetry)
 		}
 		if tex := hub.textures[tabID]; tex != nil {
 			w, h := ui.ImageSize(tex)
 			if _, _, matched := computeBrowserSurfacePaint(int(w), int(h), hub.frameScales[tabID], r.W, r.H, scale); !matched {
 				if nextRetry := hub.retryResizeIfStale(tabID, r.W, r.H, scale); nextRetry > 0 {
-					painter.After(nextRetry)
+					painter.RepaintAfter(nextRetry)
 				}
 			}
 			return
@@ -1846,7 +1961,7 @@ func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabR
 		src, dst, matched := computeBrowserSurfacePaint(bw, bh, frameScale, r.W, r.H, scale)
 		if !matched {
 			if nextRetry := hub.retryResizeIfStale(tabID, r.W, r.H, scale); nextRetry > 0 {
-				painter.After(nextRetry)
+				painter.RepaintAfter(nextRetry)
 			}
 		}
 		if src.W <= 0 || src.H <= 0 || dst.W <= 0 || dst.H <= 0 {
@@ -1859,12 +1974,33 @@ func renderBrowserSurface(c *ui.Context, p palette, s *desktop, tab browser.TabR
 			ui.ImageOptions{},
 		)
 	})
-	if hub != nil && hub.textures[tabID] != nil {
-		box.Children(func() {
-			ui.Image(c.Key("browser-gpu-frame"), hub.textures[tabID]).
-				Absolute().Left(0).Top(0).Right(0).Bottom(0).Fit(ui.FillBox).IgnoreInput(true)
+
+	if hub != nil {
+		ui.Effect(func() {
+			_ = hub.frameRevSig().Get()
+			box.Repaint()
 		})
 	}
+
+	box.Children(func() {
+		ui.Show(func() bool {
+			if hub == nil {
+				return false
+			}
+			_ = hub.frameRevSig().Get()
+			return hub.textures[tabID] != nil
+		}, func() {
+			ui.Image(func() ui.ImageSource {
+				if hub == nil {
+					return nil
+				}
+				_ = hub.frameRevSig().Get()
+				return hub.textures[tabID]
+			}).Fit(ui.FillBox).Key("browser-gpu-frame").
+				Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0)).
+				IgnoreInput(true)
+		})
+	})
 }
 
 func (h *browserSurfaceHub) schedulePaint(painter *ui.Painter, tabID uint64) {
@@ -1906,7 +2042,7 @@ func (h *browserSurfaceHub) schedulePaint(painter *ui.Painter, tabID uint64) {
 	// until its paceTimer fires at the next target beat. Only arm an idle
 	// deadline here. An empty D3D11 repaint can defer the next real frame by a
 	// 60 Hz interval, even on a much faster display.
-	painter.After(browserRepaintBurstWindow)
+	painter.RepaintAfter(browserRepaintBurstWindow)
 }
 
 func mapBrowserMods(m ui.Modifiers) uint8 {
@@ -1937,28 +2073,28 @@ func mapPointerButton(btn int) browser.PointerBtn {
 	}
 }
 
-func mapBrowserCursor(cur browser.CursorKind) ui.Cursor {
+func mapBrowserCursor(cur browser.CursorKind) style.CursorShape {
 	switch cur {
 	case browser.CursorPointer:
-		return ui.CursorPointer
+		return style.CursorPointer
 	case browser.CursorText:
-		return ui.CursorText
+		return style.CursorText
 	case browser.CursorCrosshair:
-		return ui.CursorCrosshair
+		return style.CursorCrosshair
 	case browser.CursorResizeColumn:
-		return ui.CursorResizeColumn
+		return style.CursorResizeColumn
 	case browser.CursorResizeRow:
-		return ui.CursorResizeRow
+		return style.CursorResizeRow
 	case browser.CursorGrab:
-		return ui.CursorGrab
+		return style.CursorGrab
 	case browser.CursorGrabbing:
-		return ui.CursorGrabbing
+		return style.CursorGrabbing
 	case browser.CursorNotAllowed:
-		return ui.CursorNotAllowed
+		return style.CursorNotAllowed
 	case browser.CursorMove:
-		return ui.CursorMove
+		return style.CursorMove
 	default:
-		return ui.CursorDefault
+		return style.CursorDefault
 	}
 }
 

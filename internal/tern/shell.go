@@ -382,6 +382,9 @@ type AgentLaunchSpec struct {
 	UnsetEnv    []string        // Parent env vars to clear before starting the agent
 	EnvFile     string          // Optional 0600 one-shot env file sourced & removed before starting the agent (keeps secrets out of argv)
 	EnvFileKeys []string        // Non-secret key names contained in EnvFile (used by PowerShell finally restore)
+	// Wrapper is an optional OS-sandbox argv prefix (e.g. `bwrap ... --`) placed in
+	// front of the agent binary so only the agent, not the user's shell, is jailed.
+	Wrapper []string
 }
 
 // BuildAgentCommand constructs a cross-platform shell command to launch an Agent CLI
@@ -531,6 +534,9 @@ func sanitizeSpecForDialect(spec *AgentLaunchSpec, dialect string) *AgentLaunchS
 		exe = ""
 	}
 	out.Executable = exe
+	if dialect != "wsl" && len(spec.Wrapper) > 0 {
+		out.Wrapper = append([]string(nil), spec.Wrapper...)
+	}
 
 	skipArgs := dialect == "wsl" && runtime.GOOS == "windows"
 	if !skipArgs {
@@ -600,7 +606,7 @@ func sanitizeSpecForDialect(spec *AgentLaunchSpec, dialect string) *AgentLaunchS
 		}
 	}
 
-	if out.Executable == "" && len(out.ExtraArgs) == 0 && len(out.Env) == 0 && len(out.UnsetEnv) == 0 && out.EnvFile == "" {
+	if out.Executable == "" && len(out.ExtraArgs) == 0 && len(out.Env) == 0 && len(out.UnsetEnv) == 0 && out.EnvFile == "" && len(out.Wrapper) == 0 {
 		return nil
 	}
 	return out
@@ -629,6 +635,10 @@ func resolveAgentInvocation(kind, effPrompt string, spec *AgentLaunchSpec) (bin,
 		} else {
 			args = append(args, effPrompt)
 		}
+	}
+	if spec != nil && len(spec.Wrapper) > 0 {
+		wrapped := append(append([]string(nil), spec.Wrapper[1:]...), bin)
+		return spec.Wrapper[0], displayName, append(wrapped, args...), true
 	}
 	return bin, displayName, args, true
 }

@@ -22,6 +22,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/glass"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	xdraw "golang.org/x/image/draw"
@@ -569,7 +570,9 @@ func (s *desktop) loadWallpaperAsync(key string, load func()) {
 		wallpaperCacheMu.Lock()
 		delete(wallpaperLoading, key)
 		wallpaperCacheMu.Unlock()
-		s.post(func() {})
+		s.post(func() {
+			s.bumpWallpaperLoaded()
+		})
 	}()
 }
 
@@ -754,7 +757,8 @@ func (s *desktop) applyCustomWallpaperPath(dest string) {
 		next = append(next, existing)
 	}
 	s.prefs.CustomWallpapers = next
-	s.prefs.Wallpaper = clean
+	s.setWallpaperPref(clean)
+	s.bumpPrefs()
 	s.pushPrefSavedToast(s.tr("Wallpaper"), s.wallpaperDisplayName(clean))
 }
 
@@ -774,8 +778,11 @@ func (s *desktop) removeCustomWallpaper(path string) {
 				return p == clean
 			})
 			if s.prefs.Wallpaper == clean {
-				s.prefs.Wallpaper = ""
+				s.setWallpaperPref("")
+			} else {
+				s.persistLayout()
 			}
+			s.bumpPrefs()
 			s.pushPrefSavedToast(s.tr("Wallpaper"), s.tr("Removed"))
 		}
 	})
@@ -843,27 +850,27 @@ func (s *desktop) openWallpaperPicker() {
 	}()
 }
 
-func (s *desktop) pasteWallpaperFromClipboard(c *ui.Context) {
-	if c == nil {
-		return
-	}
-	svc := c.Services()
-	formats := svc.ClipboardFormats()
+func (s *desktop) pasteWallpaperFromClipboard() {
+	c := ui.Current()
+	clip := c.Clipboard()
+	formats := clip.Formats()
 	if slices.Contains(formats, transfer.FileList) {
-		if paths := extractAllFiles(svc.ReadClipboardData(transfer.FileList)); len(paths) > 0 {
+		if paths := extractAllFiles(clip.Data(transfer.FileList)); len(paths) > 0 {
 			for _, p := range paths {
 				if isPreviewableImagePath(p) {
-					s.queueWallpaperImport(func(dir string) (string, error) { return importWallpaperFile(dir, p) })
+					path := p
+					s.queueWallpaperImport(func(dir string) (string, error) { return importWallpaperFile(dir, path) })
 					return
 				}
 			}
 		}
 	}
 	if imgFmt, ok := firstClipboardImageFormat(formats); ok {
-		data := svc.ReadClipboardData(imgFmt)
+		data := clip.Data(imgFmt)
 		if raw, err := data.Read(imgFmt); err == nil && len(raw) > 0 {
+			mime := string(imgFmt)
 			s.queueWallpaperImport(func(dir string) (string, error) {
-				return importWallpaperBytes(dir, raw, "clipboard"+extForImageMIME(string(imgFmt)))
+				return importWallpaperBytes(dir, raw, "clipboard"+extForImageMIME(mime))
 			})
 			return
 		}
@@ -871,30 +878,42 @@ func (s *desktop) pasteWallpaperFromClipboard(c *ui.Context) {
 	s.pushWarningToast(s.tr("No image found in clipboard"))
 }
 
-func (s *desktop) handleWallpaperDrop(target ui.Element) bool {
-	_, over := ui.DataDragOver(target, composerAttachmentDropOptions)
-	fileOver := target.FileDragOver()
-	paths := target.DroppedFiles()
-	if drop, dropped := ui.DropData(target, composerAttachmentDropOptions); dropped {
-		paths = append(paths, extractAllFiles(drop.Data)...)
-		if len(paths) == 0 {
+func (s *desktop) handleWallpaperDrop(target ui.Element) func() bool {
+	dataOver := ui.NewSignal(false)
+	fileOver := ui.NewSignal(false)
+	importPaths := func(paths []string) bool {
+		for _, p := range paths {
+			if !isPreviewableImagePath(p) {
+				continue
+			}
+			path := p
+			s.queueWallpaperImport(func(dir string) (string, error) { return importWallpaperFile(dir, path) })
+			return true
+		}
+		return false
+	}
+	target.
+		OnFileDragOver(func(over bool) { fileOver.Set(over) }).
+		OnFileDrop(func(files []string) {
+			fileOver.Set(false)
+			importPaths(files)
+		}).
+		OnDataDragOver(func(_ transfer.Offer, over bool) { dataOver.Set(over) }).
+		OnDataDrop(composerAttachmentDropOptions, func(drop transfer.Drop) {
+			dataOver.Set(false)
+			if importPaths(extractAllFiles(drop.Data)) {
+				return
+			}
 			if imgFmt, ok := firstClipboardImageFormat(drop.Data.Formats()); ok {
 				if raw, err := drop.Data.Read(imgFmt); err == nil && len(raw) > 0 {
+					mime := string(imgFmt)
 					s.queueWallpaperImport(func(dir string) (string, error) {
-						return importWallpaperBytes(dir, raw, "dropped"+extForImageMIME(string(imgFmt)))
+						return importWallpaperBytes(dir, raw, "dropped"+extForImageMIME(mime))
 					})
 				}
 			}
-		}
-	}
-	for _, p := range paths {
-		if !isPreviewableImagePath(p) {
-			continue
-		}
-		s.queueWallpaperImport(func(dir string) (string, error) { return importWallpaperFile(dir, p) })
-		break
-	}
-	return over || fileOver
+		})
+	return func() bool { return dataOver.Get() || fileOver.Get() }
 }
 
 // ─── Orthogonal Panel Transparency & Wallpaper Blur Engine ───
@@ -1068,11 +1087,11 @@ func wallpaperTextClarityActive(p palette) bool {
 	return p.hasWallpaper() && !glassIsSolid(p.GlassLevel) && p.WallpaperTextClarity > 0.005
 }
 
-func (s *desktop) activeWallpaperTextClarity(c *ui.Context) float32 {
+func (s *desktop) activeWallpaperTextClarity() float32 {
 	if !s.prefs.hasWallpaper() || glassIsSolid(float32(s.prefs.glassTransparency())/100.0) {
 		return 0
 	}
-	if c != nil && c.Preferences().ReduceTransparency {
+	if c := s.currentViewCtx(); c != nil && c.Preferences().ReduceTransparency {
 		return 0
 	}
 	return clampF32(float32(s.prefs.wallpaperTextClarity())/100.0, 0, 1)
@@ -1087,17 +1106,17 @@ func wallpaperTextContrastFactor(clarity float32) float32 {
 	return float32(math.Pow(float64(c), 0.72))
 }
 
-func wallpaperTextInkTargets(spring, dark bool) (primary, muted, subtle ui.Color) {
+func wallpaperTextInkTargets(spring, dark bool) (primary, muted, subtle style.Color) {
 	if dark {
 		if spring {
-			return ui.Hex("#F0EFE8"), ui.Hex("#CDD5E4"), ui.Hex("#BAC5DB")
+			return style.Hex("#F0EFE8"), style.Hex("#CDD5E4"), style.Hex("#BAC5DB")
 		}
-		return ui.Hex("#F1EDF9"), ui.Hex("#D9D0EE"), ui.Hex("#C8BFDF")
+		return style.Hex("#F1EDF9"), style.Hex("#D9D0EE"), style.Hex("#C8BFDF")
 	}
 	if spring {
-		return ui.Hex("#20252E"), ui.Hex("#364052"), ui.Hex("#444F62")
+		return style.Hex("#20252E"), style.Hex("#364052"), style.Hex("#444F62")
 	}
-	return ui.Hex("#211C35"), ui.Hex("#3C3453"), ui.Hex("#483F61")
+	return style.Hex("#211C35"), style.Hex("#3C3453"), style.Hex("#483F61")
 }
 
 // applyWallpaperTextContrast deepens/brightens foreground typography, icon, and semantic

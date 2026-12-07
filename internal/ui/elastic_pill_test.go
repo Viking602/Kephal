@@ -9,6 +9,7 @@ import (
 	"kephal/internal/domain"
 	"kephal/internal/workspace"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
@@ -28,10 +29,25 @@ func observeElasticPill(t *testing.T, targetKey string) (*elasticPillSnapshot, *
 	return &latest, &history
 }
 
+// Keep the window context so tests can post fixture changes to the mounted graph.
+func newTesterWithContext(view func(), width, height float32, options ...ui.TesterOptions) (*ui.Tester, *ui.Context) {
+	var c *ui.Context
+	mount := func() {
+		c = ui.Current()
+		view()
+	}
+	if len(options) != 0 {
+		tt := ui.NewTesterWith(mount, width, height, options[0])
+		return tt, c
+	}
+	tt := ui.NewTester(mount, width, height)
+	return tt, c
+}
+
 func settleTesterFrames(tt *ui.Tester, maxWait time.Duration) time.Duration {
 	elapsed := time.Duration(0)
-	for tt.FramePending() && elapsed < maxWait {
-		tt.Advance(16 * time.Millisecond)
+	for tt.FrameRequested() && elapsed < maxWait {
+		tt.Frame()
 		elapsed += 16 * time.Millisecond
 	}
 	return elapsed
@@ -49,25 +65,24 @@ func TestElasticPillHorizontalStretchSqueezeAndExactRest(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			labels := []string{"A", "Medium", "Very Long Tab Title 非常长的标签", "End"}
-			active := 0
+			active := ui.NewSignal(0)
 			latest, history := observeElasticPill(t, "test-seg")
 
 			var trackBounds ui.Rect
 			btnBounds := make([]ui.Rect, len(labels))
 
-			tt := ui.NewTester(func(c *ui.Context) {
+			tt := ui.NewTester(func() {
+				c := ui.Current()
 				p := resolvePalette(tc.preset, tc.dark, c.Preferences())
-				ui.Box(c).Fill().Padding(20).AlignItems(ui.Start).Children(func() {
-					settingsGlassSegmented(c, p, "test-seg", labels, active, func(idx int) {
-						active = idx
-					})
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(20), style.Align(style.Start)).Children(func() {
+					settingsGlassSegmented(func() palette { return p }, "test-seg", labels, active.Get, active.Set)
 				})
 			}, 720, 120)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 
 			// Frame 0: initial resting state settles immediately at 0 FPS.
 			tt.Frame()
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("expected 0 FPS on initial mount frame")
 			}
 			for i, lbl := range labels {
@@ -93,7 +108,7 @@ func TestElasticPillHorizontalStretchSqueezeAndExactRest(t *testing.T) {
 			if err := tt.Click(labels[2]); err != nil {
 				t.Fatalf("click tab 2: %v", err)
 			}
-			if !tt.FramePending() {
+			if !tt.FrameRequested() {
 				t.Fatal("expected elastic pill animation frames after switching tab 0 -> 2")
 			}
 
@@ -101,7 +116,7 @@ func TestElasticPillHorizontalStretchSqueezeAndExactRest(t *testing.T) {
 			var peakSqueeze float32
 			var minHeight float32 = 999
 			sawMidFlight := false
-			for elapsed := time.Duration(0); tt.FramePending() && elapsed < 600*time.Millisecond; elapsed += 16 * time.Millisecond {
+			for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 600*time.Millisecond; elapsed += 16 * time.Millisecond {
 				tt.Advance(16 * time.Millisecond)
 				if latest.InFlight {
 					sawMidFlight = true
@@ -140,7 +155,7 @@ func TestElasticPillHorizontalStretchSqueezeAndExactRest(t *testing.T) {
 			if minHeight >= btnBounds[2].H*0.92 {
 				t.Fatalf("expected pill height to visibly compress mid-flight, minH=%.2f restH=%.2f", minHeight, btnBounds[2].H)
 			}
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatal("pill animation did not settle strictly to 0 FPS within 600ms")
 			}
 
@@ -165,7 +180,7 @@ func TestElasticPillHorizontalStretchSqueezeAndExactRest(t *testing.T) {
 				t.Fatalf("click tab 0: %v", err)
 			}
 			var revPeakSqueeze float32
-			for elapsed := time.Duration(0); tt.FramePending() && elapsed < 600*time.Millisecond; elapsed += 16 * time.Millisecond {
+			for elapsed := time.Duration(0); tt.FrameRequested() && elapsed < 600*time.Millisecond; elapsed += 16 * time.Millisecond {
 				tt.Advance(16 * time.Millisecond)
 				if latest.SqueezeRatio > revPeakSqueeze {
 					revPeakSqueeze = latest.SqueezeRatio
@@ -174,7 +189,7 @@ func TestElasticPillHorizontalStretchSqueezeAndExactRest(t *testing.T) {
 			if revPeakSqueeze < 0.09 {
 				t.Fatalf("expected reverse flight compression >= 0.09, got %.3f", revPeakSqueeze)
 			}
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatal("reverse flight did not settle to 0 FPS")
 			}
 			wantX0 := btnBounds[0].X - trackBounds.X
@@ -187,15 +202,14 @@ func TestElasticPillHorizontalStretchSqueezeAndExactRest(t *testing.T) {
 
 func TestElasticPillRapidMidFlightInterrupt(t *testing.T) {
 	labels := []string{"First", "Second", "Third", "Fourth"}
-	active := 0
+	active := ui.NewSignal(0)
 	latest, _ := observeElasticPill(t, "rapid-seg")
 
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := ui.NewTester(func() {
+		c := ui.Current()
 		p := resolvePalette("nebula-glass", false, c.Preferences())
-		ui.Box(c).Fill().Padding(16).AlignItems(ui.Start).Children(func() {
-			settingsGlassSegmented(c, p, "rapid-seg", labels, active, func(idx int) {
-				active = idx
-			})
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(16), style.Align(style.Start)).Children(func() {
+			settingsGlassSegmented(func() palette { return p }, "rapid-seg", labels, active.Get, active.Set)
 		})
 	}, 600, 100)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
@@ -215,8 +229,8 @@ func TestElasticPillRapidMidFlightInterrupt(t *testing.T) {
 	if err := tt.Click("Second"); err != nil {
 		t.Fatalf("rapid click Second: %v", err)
 	}
-	if active != 1 {
-		t.Fatalf("input must never lock during flight; want active=1, got %d", active)
+	if active.Peek() != 1 {
+		t.Fatalf("input must never lock during flight; want active=1, got %d", active.Peek())
 	}
 	// Takeover must start from live position rather than snapping back to tab 0.
 	if absF32(latest.Rect.X-midPosBeforeInterrupt) > 40 {
@@ -227,12 +241,12 @@ func TestElasticPillRapidMidFlightInterrupt(t *testing.T) {
 	if err := tt.Click("Third"); err != nil {
 		t.Fatalf("rapid click Third: %v", err)
 	}
-	if active != 2 {
-		t.Fatalf("want active=2, got %d", active)
+	if active.Peek() != 2 {
+		t.Fatalf("want active=2, got %d", active.Peek())
 	}
 
 	settleTesterFrames(tt, 600*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("rapidly interrupted pill did not settle cleanly to 0 FPS")
 	}
 	thirdR, ok := tt.Find("Third")
@@ -251,25 +265,19 @@ func TestElasticPillReduceMotion150msFadeAndNoDisplacement(t *testing.T) {
 	for _, mode := range []string{"os-pref", "app-pref"} {
 		t.Run(mode, func(t *testing.T) {
 			labels := []string{"Alpha", "Beta", "Gamma"}
-			active := 0
+			active := ui.NewSignal(0)
 			latest, _ := observeElasticPill(t, "rm-seg")
 
-			tt := ui.NewTester(func(c *ui.Context) {
+			tt := ui.NewTesterWith(func() {
+				c := ui.Current()
 				p := resolvePalette("nebula-glass", true, c.Preferences())
 				if mode == "app-pref" {
 					p.ReduceMotion = true
 				}
-				ui.Box(c).Fill().Padding(16).AlignItems(ui.Start).Children(func() {
-					settingsGlassSegmented(c, p, "rm-seg", labels, active, func(idx int) {
-						active = idx
-					})
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(16), style.Align(style.Start)).Children(func() {
+					settingsGlassSegmented(func() palette { return p }, "rm-seg", labels, active.Get, active.Set)
 				})
-			}, 500, 100)
-			if mode == "os-pref" {
-				tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-			} else {
-				tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
-			}
+			}, 500, 100, ui.TesterOptions{ReduceMotion: mode == "os-pref", Preferences: ui.Preferences{TextScale: 1}})
 			tt.Frame()
 			tt.Frame()
 
@@ -299,7 +307,7 @@ func TestElasticPillReduceMotion150msFadeAndNoDisplacement(t *testing.T) {
 			}
 
 			elapsed := settleTesterFrames(tt, 300*time.Millisecond)
-			if tt.FramePending() {
+			if tt.FrameRequested() {
 				t.Fatalf("ReduceMotion 150ms fade did not settle within 300ms (alpha=%.3f)", latest.Alpha)
 			}
 			if elapsed > 200*time.Millisecond {
@@ -314,30 +322,32 @@ func TestElasticPillReduceMotion150msFadeAndNoDisplacement(t *testing.T) {
 
 func TestElasticPillStaticExemptionOnWindowResize(t *testing.T) {
 	labels := []string{"One", "Two", "Three"}
-	active := 1
+	active := ui.NewSignal(1)
 	latest, _ := observeElasticPill(t, "resize-seg")
 
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := ui.NewTester(func() {
+		c := ui.Current()
 		p := resolvePalette("nebula-glass", false, c.Preferences())
-		track := ui.Row(c.Key("resize-seg-track")).FillWidth().Padding(3).Gap(4).Radius(999).
-			Background(settingsGlassTrackBg(p)).Border(1, p.BorderSubtle)
+		track := ui.Row().Key("resize-seg-track").Style(style.Width(style.Fill), style.Padding(3), style.Gap(4), style.Radius(999), style.Background(settingsGlassTrackBg(p)), style.BorderWidth(1), style.BorderColor(p.BorderSubtle))
 		var items []elasticPillItem
 		track.Children(func() {
 			for i, lbl := range labels {
 				idx := i
-				btn := ui.ButtonBase(c.Key(fmt.Sprintf("rs-%d", idx))).Label(lbl).
-					Grow(1).Height(26).Radius(999).Center().Cursor(ui.CursorPointer)
+				btn := ui.ButtonBase().Key(fmt.Sprintf("rs-%d", idx)).Label(lbl).
+					Style(style.Grow(1), style.Height(26), style.Radius(999), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer))
 				items = append(items, elasticPillItem{Key: fmt.Sprintf("%d", idx), El: btn})
 				btn.Children(func() {
-					ui.Text(c, lbl).FontSize(12).TextColor(p.Text).SingleLine()
-				}).OnClick(func() { active = idx })
+					ui.Text(lbl).Style(style.FontSize(12), style.TextColor(p.Text), style.SingleLine(true))
+				}).OnClick(func() { active.Set(idx) })
 			}
 		})
-		attachElasticPill(track, "resize-seg", fmt.Sprintf("%d", active), items, elasticPillOpts{
+		opts := elasticPillOpts{
 			Axis:            elasticPillHorizontal,
 			MaxCrossSqueeze: 0.15,
 			ReduceMotion:    p.ReduceMotion,
-		}, nil)
+		}
+		attachElasticPillReactive(track, "resize-seg", func() string { return fmt.Sprint(active.Get()) },
+			items, func() elasticPillOpts { return opts }, nil, nil)
 	}, 420, 80)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
@@ -345,10 +355,10 @@ func TestElasticPillStaticExemptionOnWindowResize(t *testing.T) {
 	wBefore := latest.Rect.W
 
 	// Resize window significantly: pill MUST snap immediately with 0 animation frames (static exemption).
-	tt.SetSize(780, 80)
+	tt.Resize(780, 80)
 	tt.Frame()
-	if tt.FramePending() || latest.InFlight || latest.SqueezeRatio != 0 {
-		t.Fatalf("window resize must not animate pill (static exemption): pending=%v snap=%+v", tt.FramePending(), *latest)
+	if tt.FrameRequested() || latest.InFlight || latest.SqueezeRatio != 0 {
+		t.Fatalf("window resize must not animate pill (static exemption): pending=%v snap=%+v", tt.FrameRequested(), *latest)
 	}
 	if latest.Rect.W <= wBefore+50 {
 		t.Fatalf("expected pill width to grow on resize: before=%.1f after=%.1f", wBefore, latest.Rect.W)
@@ -358,30 +368,33 @@ func TestElasticPillStaticExemptionOnWindowResize(t *testing.T) {
 func TestElasticPillKeyboardAcceleration(t *testing.T) {
 	measureDuration := func(keyboard bool) time.Duration {
 		labels := []string{"Tab A", "Tab B", "Tab C"}
-		active := 0
+		active := ui.NewSignal(0)
 		key := fmt.Sprintf("kbd-seg-%v", keyboard)
 		latest, _ := observeElasticPill(t, key)
 
-		tt := ui.NewTester(func(c *ui.Context) {
+		tt := ui.NewTester(func() {
+			c := ui.Current()
 			p := resolvePalette("nebula-glass", false, c.Preferences())
-			track := ui.Row(c.Key(key + "-track")).Padding(3).Gap(4).Radius(999)
+			track := ui.Row().Key(key+"-track").Style(style.Padding(3), style.Gap(4), style.Radius(999))
 			var items []elasticPillItem
 			track.Children(func() {
 				for i, lbl := range labels {
 					idx := i
-					btn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-%d", key, idx))).Label(lbl).
-						Height(24).Padding(0, 12).Radius(999).Center()
+					btn := ui.ButtonBase().Key(fmt.Sprintf("%s-%d", key, idx)).Label(lbl).
+						Style(style.Height(24), style.Padding(0, 12), style.Radius(999), style.Align(style.Center), style.Justify(style.Center))
 					items = append(items, elasticPillItem{Key: fmt.Sprintf("%d", idx), El: btn})
 					btn.Children(func() {
-						ui.Text(c, lbl).FontSize(11).TextColor(p.Text).SingleLine()
-					}).OnClick(func() { active = idx })
+						ui.Text(lbl).Style(style.FontSize(11), style.TextColor(p.Text), style.SingleLine(true))
+					}).OnClick(func() { active.Set(idx) })
 				}
 			})
-			attachElasticPill(track, key, fmt.Sprintf("%d", active), items, elasticPillOpts{
+			opts := elasticPillOpts{
 				Axis:              elasticPillHorizontal,
 				MaxCrossSqueeze:   0.15,
 				KeyboardTriggered: keyboard,
-			}, nil)
+			}
+			attachElasticPillReactive(track, key, func() string { return fmt.Sprint(active.Get()) },
+				items, func() elasticPillOpts { return opts }, nil, nil)
 		}, 420, 80)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Frame()
@@ -391,7 +404,7 @@ func TestElasticPillKeyboardAcceleration(t *testing.T) {
 			t.Fatalf("click Tab C: %v", err)
 		}
 		dur := settleTesterFrames(tt, 600*time.Millisecond)
-		if tt.FramePending() || latest.InFlight {
+		if tt.FrameRequested() || latest.InFlight {
 			t.Fatalf("keyboard=%v pill did not settle within 600ms", keyboard)
 		}
 		return dur
@@ -441,7 +454,7 @@ func TestElasticPillSettingsNavRailAndNarrowTabs(t *testing.T) {
 		t.Fatalf("expected settings-nav vertical pill in flight at 48ms, got %+v", *navLatest)
 	}
 	settleTesterFrames(tt, 700*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("settings-nav pill did not settle to 0 FPS")
 	}
 	if navLatest.Rect.Y <= yBefore+100 {
@@ -450,7 +463,7 @@ func TestElasticPillSettingsNavRailAndNarrowTabs(t *testing.T) {
 
 	// Switch to narrow layout (<860px): verify narrow top tab underline glides cleanly.
 	narrowLatest, _ := observeElasticPill(t, "settings-narrow-tab")
-	tt.SetSize(700, 760)
+	tt.Resize(700, 760)
 	tt.Frame()
 	settleTesterFrames(tt, 500*time.Millisecond)
 	if !narrowLatest.Active || narrowLatest.Rect.H != 2 {
@@ -465,7 +478,7 @@ func TestElasticPillSettingsNavRailAndNarrowTabs(t *testing.T) {
 		t.Fatalf("expected settings-narrow-tab underline in flight at 48ms, got %+v", *narrowLatest)
 	}
 	settleTesterFrames(tt, 600*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("settings-narrow-tab underline did not settle to 0 FPS")
 	}
 	if absF32(narrowLatest.Rect.X-narrowXBefore) < 20 {
@@ -488,7 +501,7 @@ func TestElasticPillScrollableSubagentTabsAndEmptyState(t *testing.T) {
 
 	// 1. Empty subagent list must render cleanly without panicking or animating.
 	v.history = nil
-	tt := ui.NewTester(s.view, 1360, 840)
+	tt, c := newTesterWithContext(s.view, 1360, 840, ui.TesterOptions{Now: now})
 	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 	tt.Frame()
 	settleTesterFrames(tt, 500*time.Millisecond)
@@ -498,34 +511,40 @@ func TestElasticPillScrollableSubagentTabsAndEmptyState(t *testing.T) {
 
 	// 2. Seed 7 completed subagents across multiple executors to exercise BOTH filter strip & scrollable tab strip.
 	runID := "ep-sub-run"
-	s.snapshot.Runs = []domain.Run{{
-		ID:         runID,
-		ThreadID:   thID,
-		Kind:       "agent",
-		State:      domain.Completed,
-		CreatedAt:  now.Add(-60 * time.Second),
-		StartedAt:  now.Add(-59 * time.Second),
-		FinishedAt: now.Add(-5 * time.Second),
-	}}
-	executors := []string{"claude", "codex", "agy", "claude", "codex", "agy", "claude"}
-	v.history = []domain.Entry{
-		{Seq: 1, ID: "ep-in", RunID: runID, Kind: "input", Title: "User", Text: "Audit all modules"},
-	}
-	for i, ex := range executors {
-		v.history = append(v.history, domain.Entry{
-			Seq:       int64(i + 2),
-			ID:        fmt.Sprintf("ep-sub-%d", i),
-			RunID:     runID,
-			Kind:      "tool",
-			Title:     "Agent",
-			Status:    "completed",
-			StartedAt: now.Add(-time.Duration(55-i*5) * time.Second),
-			EndedAt:   now.Add(-time.Duration(45-i*5) * time.Second),
-			Text: fmt.Sprintf(`{"nickname":"Worker%d","agentPath":"/root/w%d","executorAgent":%q,"prompt":"Task %d"}`+"\nDone report %d",
-				i, i, ex, i, i),
-		})
-	}
-	s.selectedSubagentID = "ep-sub-0"
+	c.Post(func() {
+		s.snapshot.Runs = []domain.Run{{
+			ID:         runID,
+			ThreadID:   thID,
+			Kind:       "agent",
+			State:      domain.Completed,
+			CreatedAt:  now.Add(-60 * time.Second),
+			StartedAt:  now.Add(-59 * time.Second),
+			FinishedAt: now.Add(-5 * time.Second),
+		}}
+		s.runsChanged()
+		s.syncRunsSignals()
+		executors := []string{"claude", "codex", "agy", "claude", "codex", "agy", "claude"}
+		v.history = []domain.Entry{
+			{Seq: 1, ID: "ep-in", RunID: runID, Kind: "input", Title: "User", Text: "Audit all modules"},
+		}
+		for i, ex := range executors {
+			v.history = append(v.history, domain.Entry{
+				Seq:       int64(i + 2),
+				ID:        fmt.Sprintf("ep-sub-%d", i),
+				RunID:     runID,
+				Kind:      "tool",
+				Title:     "Agent",
+				Status:    "completed",
+				StartedAt: now.Add(-time.Duration(55-i*5) * time.Second),
+				EndedAt:   now.Add(-time.Duration(45-i*5) * time.Second),
+				Text: fmt.Sprintf(`{"nickname":"Worker%d","agentPath":"/root/w%d","executorAgent":%q,"prompt":"Task %d"}`+"\nDone report %d",
+					i, i, ex, i, i),
+			})
+		}
+		v.historyRevision++
+		v.syncTimelineSignals("")
+		s.setSelectedSubagentID("ep-sub-0")
+	})
 
 	tabKey := "sub-tabs-" + thID
 	filterKey := "sub-filter-" + thID
@@ -549,7 +568,7 @@ func TestElasticPillScrollableSubagentTabsAndEmptyState(t *testing.T) {
 
 	// Scroll horizontal tab bar and click a tab after scrolling.
 	if r, ok := tt.Find("Worker0"); ok {
-		tt.Scroll(r.X+10, r.Y+10, -80, 0)
+		tt.Scroll(ui.Point{X: r.X + 10, Y: r.Y + 10}, -80, 0)
 		tt.Frame()
 	}
 	if err := tt.Click("Worker2"); err != nil {
@@ -560,7 +579,7 @@ func TestElasticPillScrollableSubagentTabsAndEmptyState(t *testing.T) {
 		t.Fatalf("expected sub-tabs pill in flight after clicking Worker2, got %+v", tabLatest)
 	}
 	settleTesterFrames(tt, 600*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("sub-tabs pill did not settle to 0 FPS")
 	}
 
@@ -572,10 +591,10 @@ func TestElasticPillScrollableSubagentTabsAndEmptyState(t *testing.T) {
 			break
 		}
 	}
-	s.cycleSubagentPanelTab(th, 1)
+	c.Post(func() { s.cycleSubagentPanelTab(th, 1) })
 	tt.Frame()
 	kbdDur := settleTesterFrames(tt, 600*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("keyboard-cycled sub-tabs did not settle to 0 FPS")
 	}
 	if kbdDur > 260*time.Millisecond {
@@ -591,7 +610,7 @@ func TestElasticPillScrollableSubagentTabsAndEmptyState(t *testing.T) {
 		t.Fatalf("expected sub-filter pill in flight after clicking Codex, got %+v", filterLatest)
 	}
 	settleTesterFrames(tt, 600*time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("sub-filter pill did not settle to 0 FPS")
 	}
 }
@@ -612,12 +631,11 @@ func TestElasticPillWorkspaceGitHubAndSlashTabs(t *testing.T) {
 
 		thID := s.selected
 		pv := s.panel(thID)
-		pv.mdPreview = true
-		pv.file = workspace.File{Path: "README.md", Text: "# Hello\n\nBody text"}
-		pv.edit = &editor.State{Buffer: editor.NewBuffer(pv.file.Text)}
+		s.showFileInEditor(pv, workspace.File{Path: "README.md", Text: "# Hello\n\nBody text"})
+		pv.setMarkdownPreview(true, "README.md")
 
 		mdLatest, _ := observeElasticPill(t, "ws-md-mode")
-		tt := ui.NewTester(s.view, 1360, 840)
+		tt, c := newTesterWithContext(s.view, 1360, 840)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Frame()
 		settleTesterFrames(tt, 600*time.Millisecond)
@@ -632,17 +650,20 @@ func TestElasticPillWorkspaceGitHubAndSlashTabs(t *testing.T) {
 			t.Fatalf("expected ws-md-mode pill in flight, got %+v", *mdLatest)
 		}
 		settleTesterFrames(tt, 600*time.Millisecond)
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("ws-md-mode did not settle to 0 FPS")
 		}
 
 		// Diff Unified / Side by side segmented pill.
-		s.page = wsPageChanges
-		pv.diffPath = "main.go"
-		pv.diff = &editor.DiffState{
-			Old: editor.NewBuffer("package main\nfunc a() {}\n"),
-			New: editor.NewBuffer("package main\nfunc b() {}\n"),
-		}
+		c.Post(func() {
+			s.setPage(wsPageChanges)
+			pv.diffPath = "main.go"
+			pv.diff = &editor.DiffState{
+				Old: editor.NewBuffer("package main\nfunc a() {}\n"),
+				New: editor.NewBuffer("package main\nfunc b() {}\n"),
+			}
+			pv.bumpDiff()
+		})
 		diffLatest, _ := observeElasticPill(t, "diff-mode-"+thID)
 		tt.Frame()
 		settleTesterFrames(tt, 600*time.Millisecond)
@@ -657,7 +678,7 @@ func TestElasticPillWorkspaceGitHubAndSlashTabs(t *testing.T) {
 			t.Fatalf("expected diff-mode pill in flight, got %+v", *diffLatest)
 		}
 		settleTesterFrames(tt, 600*time.Millisecond)
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("diff-mode did not settle to 0 FPS")
 		}
 	})
@@ -691,7 +712,7 @@ func TestElasticPillWorkspaceGitHubAndSlashTabs(t *testing.T) {
 		pv.gh.issueList = []app.GitHubIssueSummary{{Number: 7, Title: "Test Issue", State: "OPEN"}}
 
 		prFilterLatest, _ := observeElasticPill(t, "pr-filter-"+thID)
-		tt := ui.NewTester(s.view, 1360, 840)
+		tt, c := newTesterWithContext(s.view, 1360, 840)
 		tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
 		tt.Frame()
 		settleTesterFrames(tt, 600*time.Millisecond)
@@ -708,13 +729,16 @@ func TestElasticPillWorkspaceGitHubAndSlashTabs(t *testing.T) {
 		settleTesterFrames(tt, 600*time.Millisecond)
 
 		// PR detail sub-tabs underline.
-		pv.gh.prSelected = 42
-		pv.gh.prSubTab = 0
-		pv.gh.prDetail = &app.GitHubPRDetail{
-			GitHubPRSummary: summary,
-			RepoSlug:        "org/repo",
-			CurrentBranch:   "feat/pill",
-		}
+		c.Post(func() {
+			pv.gh.prSelected = 42
+			pv.gh.prSubTab = 0
+			pv.gh.prDetail = &app.GitHubPRDetail{
+				GitHubPRSummary: summary,
+				RepoSlug:        "org/repo",
+				CurrentBranch:   "feat/pill",
+			}
+			pv.bumpGH()
+		})
 		subLatest, _ := observeElasticPill(t, "pr-subtabs")
 		tt.Frame()
 		settleTesterFrames(tt, 600*time.Millisecond)
@@ -729,12 +753,12 @@ func TestElasticPillWorkspaceGitHubAndSlashTabs(t *testing.T) {
 			t.Fatalf("expected pr-subtabs underline in flight, got %+v", *subLatest)
 		}
 		settleTesterFrames(tt, 600*time.Millisecond)
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("pr-subtabs did not settle to 0 FPS")
 		}
 
 		// Issue filter segmented pill.
-		s.page = wsPageIssues
+		c.Post(func() { s.setPage(wsPageIssues) })
 		issueFilterLatest, _ := observeElasticPill(t, "issue-filter-"+thID)
 		tt.Frame()
 		settleTesterFrames(tt, 600*time.Millisecond)
@@ -784,7 +808,7 @@ func TestElasticPillWorkspaceGitHubAndSlashTabs(t *testing.T) {
 			t.Fatalf("expected slash-tab pill in flight, got %+v", *slashLatest)
 		}
 		settleTesterFrames(tt, 600*time.Millisecond)
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Fatal("slash-tab did not settle to 0 FPS")
 		}
 	})

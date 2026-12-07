@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
@@ -222,6 +223,7 @@ func (s *desktop) loadCLITerminalConfig(force bool) {
 	s.ensureCLICapsDefaults()
 	if s.writes == nil || !s.connected {
 		s.cliTerm.loaded = true
+		s.bumpCLITerm()
 		return
 	}
 	if s.cliTerm.loading || (s.cliTerm.loaded && !force) {
@@ -229,12 +231,14 @@ func (s *desktop) loadCLITerminalConfig(force bool) {
 	}
 	s.cliTerm.loading = true
 	s.cliTerm.err = ""
+	s.bumpCLITerm()
 	var out domain.CLITerminalCapabilities
 	s.callQuiet("tern.config.get", app.TernConfigGetParams{Force: force}, &out, func(err error) {
 		s.cliTerm.loading = false
 		s.cliTerm.loaded = true
 		if err != nil {
 			s.pushErrorToast(err.Error())
+			s.bumpCLITerm()
 			return
 		}
 		out.Config = domain.NormalizeCLITerminalConfig(out.Config)
@@ -243,6 +247,8 @@ func (s *desktop) loadCLITerminalConfig(force bool) {
 		s.runtimeSettings.CLITerminal = out.Config
 		s.settingsDraft.CLITerminal = out.Config
 		s.invalidateCLIPreviewCache()
+		s.bumpCLITerm()
+		s.bumpSettings()
 		if force {
 			msg := "Rescanned terminal & shell environments"
 			if s.isZH() {
@@ -297,6 +303,7 @@ func (s *desktop) syncCLIModeToTerminalConfig(prev, next domain.CLITerminalConfi
 	if !activeMatchesHost {
 		s.workbench.composingCLI = true
 	}
+	s.bumpWorkbench()
 }
 
 func (s *desktop) saveCLITerminalConfig(next domain.CLITerminalConfig) {
@@ -326,11 +333,15 @@ func (s *desktop) saveCLITerminalConfig(next domain.CLITerminalConfig) {
 	if s.writes == nil || !s.connected {
 		s.cliTerm.saving = false
 		s.cliTerm.saved = true
+		s.bumpCLITerm()
+		s.bumpSettings()
 		s.pushSaveToast(toastMsg)
 		return
 	}
 
 	s.cliTerm.saving = true
+	s.bumpCLITerm()
+	s.bumpSettings()
 	var out domain.CLITerminalCapabilities
 	s.callQuiet("tern.config.save", clean, &out, func(err error) {
 		if seq != s.cliTerm.saveSeq {
@@ -339,6 +350,7 @@ func (s *desktop) saveCLITerminalConfig(next domain.CLITerminalConfig) {
 		s.cliTerm.saving = false
 		if err != nil {
 			s.pushErrorToast(err.Error())
+			s.bumpCLITerm()
 			return
 		}
 		out.Config = domain.NormalizeCLITerminalConfig(out.Config)
@@ -355,6 +367,9 @@ func (s *desktop) saveCLITerminalConfig(next domain.CLITerminalConfig) {
 		} else {
 			s.workbench.ternStatus.Available = true
 		}
+		s.bumpCLITerm()
+		s.bumpSettings()
+		s.bumpWorkbench()
 	})
 }
 
@@ -390,375 +405,567 @@ func (s *desktop) activeCLIHostLabel() string {
 }
 
 // Tab 9: CLI Terminal — customize managed terminal emulator program & shell for CLI Mode.
-func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool) {
+func (s *desktop) settingsCLITerminalPage(narrow func() bool, width func() float32) {
+	rx := s.rxInit()
+	isNarrow := func() bool { return narrow != nil && narrow() }
+	hostColumns := func() int {
+		w := width()
+		switch {
+		case isNarrow():
+			return 1
+		case w >= 940:
+			return 4
+		case w >= 720:
+			return 3
+		default:
+			return 2
+		}
+	}
 	s.ensureCLICapsDefaults()
-	if !s.cliTerm.loaded && !s.cliTerm.loading && s.connected {
-		s.loadCLITerminalConfig(false)
-	}
-	zh := s.isZH()
-	reduceMotion := c.Preferences().ReduceMotion || s.prefs.ReduceMotion
-	draft := domain.NormalizeCLITerminalConfig(s.cliTerm.draft)
-	s.ensureCLIPreviewCache(draft)
 
-	title := "CLI Terminal"
-	subtitle := "Choose the terminal and shell used for CLI agents and customize the built-in terminal."
-	refreshLbl := "Rescan"
-	if zh {
-		title = "CLI 终端与 Shell"
-		subtitle = "选择 CLI 使用的终端程序和默认 Shell，调整内置终端的外观。"
-		refreshLbl = "重新检测"
-	}
-	s.settingsPageHeader(c, p, title, subtitle, func() {
-		if s.cliTerm.showAppearance {
-			settingsGlassButton(c, p, "cli-term-programs", s.trPair("Terminal & shell", "终端与 Shell"), kubai.Terminal(), false, false, false, func() {
-				s.cliTerm.showAppearance = false
-			})
-		} else {
-			settingsGlassButton(c, p, "cli-term-appearance", s.trPair("Terminal appearance", "终端外观"), kubai.SlidersHorizontal(), false, false, false, func() {
-				s.cliTerm.showAppearance = true
-			})
-			settingsGlassButton(c, p, "cli-term-refresh-btn", refreshLbl, kubai.RefreshCw(), false, s.cliTerm.loading, false, func() {
-				s.loadCLITerminalConfig(true)
-			})
+	ternPathSig := ui.NewSignal(s.cliTerm.draft.TernPath)
+	customHostPathSig := ui.NewSignal(s.cliTerm.draft.CustomHostPath)
+	customHostArgsSig := ui.NewSignal(s.cliTerm.draft.CustomHostArgs)
+	customShellPathSig := ui.NewSignal(s.cliTerm.draft.CustomShellPath)
+	customShellArgsSig := ui.NewSignal(s.cliTerm.draft.CustomShellArgs)
+
+	ui.Watch(func() bool {
+		_ = rx.cliTermRev.Get()
+		return rx.connected.Get() && !s.cliTerm.loaded && !s.cliTerm.loading
+	}, func(need, _ bool) {
+		if need {
+			s.loadCLITerminalConfig(false)
 		}
 	})
 
-	if s.cliTerm.err != "" {
-		s.pushErrorToast(s.cliTerm.err)
-		s.cliTerm.err = ""
-	}
-
-	if s.cliTerm.showAppearance {
-		s.settingsTerminalAppearance(c.Key("terminal-appearance"), p)
-		return
-	}
-
-	// ── Group 1: Managed Terminal Host Program (uniform fixed-size grid, zero checkmark, instant 1-frame switch) ──
-	const hostCardH float32 = 94
-	hostGroupTitle := "Managed terminal program"
-	if zh {
-		hostGroupTitle = "托管启动终端程序"
-	}
-	s.settingsFlatGroup(c, p, hostGroupTitle, func() {
-		ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Children(func() {
-			hosts := s.cliTerm.caps.Hosts
-			cols := 2
-			if narrow {
-				cols = 1
-			}
-			for i := 0; i < len(hosts); i += cols {
-				end := min(i+cols, len(hosts))
-				rowHosts := hosts[i:end]
-				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Stretch).Children(func() {
-					for _, hOpt := range rowHosts {
-						h := hOpt
-						selected := draft.Host == h.ID
-						unavailable := !cliHostSelectable(h)
-						dimmed := unavailable && !selected
-						name := h.Name
-						desc := h.Desc
-						if zh {
-							if h.NameZH != "" {
-								name = h.NameZH
-							}
-							if h.DescZH != "" {
-								desc = h.DescZH
-							}
-						}
-
-						card := ui.ButtonBase(c.Key("cli-host-opt-"+h.ID)).Label(name).
-							Grow(1).Basis(0).MinWidth(0).Height(hostCardH).Clip().
-							Padding(11, 13).Gap(5).Radius(radiusCard).
-							Column().AlignItems(ui.Start).Justify(ui.Start).
-							Disabled(dimmed)
-						if dimmed {
-							card.Cursor(ui.CursorNotAllowed).Opacity(0.56)
-						} else {
-							card.Cursor(ui.CursorPointer)
-						}
-						switch {
-						case selected:
-							card.Background(settingsGlassActivePillBg(p)).Border(1.5, p.Accent)
-						case !dimmed && card.Hovered():
-							card.Background(settingsGlassHoverBg(p)).Border(1.5, p.BorderStrong)
-						default:
-							card.Background(settingsGlassTint(p, 0.34, 0.28)).Border(1.5, p.BorderSubtle)
-						}
-
-						titleCol := p.Text
-						descCol := p.TextMuted
-						if dimmed {
-							titleCol = p.TextMuted
-							descCol = p.TextSubtle
-						}
-
-						card.Children(func() {
-							ui.Row(c).FillWidth().Height(20).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-								hostIcon := kubai.Terminal()
-								switch h.Kind {
-								case "builtin":
-									hostIcon = kubai.Sparkles()
-								case "tern":
-									hostIcon = kubai.Layers()
-								default:
-									hostIcon = kubai.AppWindow()
-								}
-								icCol := p.IconMuted
-								if selected {
-									icCol = p.Accent
-								} else if dimmed {
-									icCol = p.TextSubtle
-								}
-								ui.Icon(c, hostIcon).FontSize(14).TextColor(icCol).Shrink(0)
-								ui.Text(c, name).FontSize(13).FontWeight(620).TextColor(titleCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-
-								badgeTxt, badgeCol, badgeBg := "Detected", p.Success, p.SuccessSurface
-								switch {
-								case h.ID == domain.CLITermHostBuiltin:
-									badgeTxt = "Built-in"
-									if zh {
-										badgeTxt = "内置"
-									}
-									badgeCol, badgeBg = p.Accent, p.AccentSurface
-								case h.ID == domain.CLITermHostCustom:
-									badgeTxt = "Custom"
-									if zh {
-										badgeTxt = "自定义"
-									}
-									badgeCol, badgeBg = p.TextMuted, p.Surface
-								case h.Available:
-									if zh {
-										badgeTxt = "已检测"
-									}
-								default:
-									badgeTxt = "Not found"
-									if zh {
-										badgeTxt = "未安装"
-									}
-									badgeCol, badgeBg = p.TextSubtle, p.Surface
-								}
-								ui.Box(c).Height(19).Padding(0, 7).Radius(999).Center().Shrink(0).
-									Background(badgeBg).Border(1, badgeCol.Alpha(0.28)).Children(func() {
-									ui.Text(c, badgeTxt).FontSize(10).FontWeight(580).TextColor(badgeCol).SingleLine()
-								})
-							})
-							if desc != "" {
-								ui.Text(c, desc).FontSize(11.5).LineHeight(1.38).TextColor(descCol).Grow(1).MinHeight(0)
-							}
-							if h.Path != "" && h.Path != "embedded" {
-								ui.Text(c, h.Path).Font(p.CodeFont).FontSize(10.5).TextColor(p.TextSubtle).SingleLine().Ellipsis("…").FillWidth().Shrink(0)
-							}
-						}).OnClick(func() {
-							if unavailable || s.cliTerm.draft.Host == h.ID {
-								return
-							}
-							next := s.cliTerm.draft
-							next.Host = h.ID
-							if h.ID == domain.CLITermHostCustom || h.ID == domain.CLITermHostTern {
-								s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
-								s.cliTerm.caps.Config = s.cliTerm.draft
-								s.cliTerm.caps.LaunchPreview = ""
-								s.invalidateCLIPreviewCache()
-								if h.ID == domain.CLITermHostTern && h.Available {
-									s.saveCLITerminalConfig(s.cliTerm.draft)
-								}
-							} else {
-								s.saveCLITerminalConfig(next)
-							}
-						})
-					}
-					for k := len(rowHosts); k < cols; k++ {
-						ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(hostCardH).
-							Padding(11, 13).Border(1.5, ui.Transparent)
-					}
-				})
-			}
-
-			// Smooth animated disclosure for Tern custom path or Custom terminal executable & args template.
-			showHostConfig := draft.Host == domain.CLITermHostCustom || draft.Host == domain.CLITermHostTern
-			s.cliAnimatedDisclosure(c, p, "cli-host-extra-fold", showHostConfig, reduceMotion, func() {
-				ui.Column(c).FillWidth().Padding(12, 14).Gap(10).Radius(radiusCard).
-					Background(settingsGlassTint(p, 0.36, 0.30)).Border(1, p.BorderSubtle).Children(func() {
-					if draft.Host == domain.CLITermHostTern {
-						lbl := "Custom tern executable path (optional)"
-						ph := "Leave empty to auto-detect from PATH or %LOCALAPPDATA%\\Programs\\Tern"
-						if zh {
-							lbl = "自定义 tern 可执行文件路径（可选）"
-							ph = "留空自动从 PATH 或本机默认安装目录检测"
-						}
-						ui.Text(c, lbl).FontSize(12).FontWeight(600).TextColor(p.Text)
-						s.cliStyledTextField(c, p, "cli-tern-path-in", &s.cliTerm.draft.TernPath, ph)
-					} else {
-						exeLbl := "Custom terminal executable path"
-						exePH := `e.g. C:\Program Files\WezTerm\wezterm.exe or /Applications/Ghostty.app/Contents/MacOS/ghostty`
-						argsLbl := "Launch arguments template (supports {cwd}, {shell}, {command}, {title})"
-						argsPH := `e.g. start --cwd {cwd} -- {command}`
-						if zh {
-							exeLbl = "自定义托管终端可执行文件路径"
-							exePH = `例如 C:\Program Files\WezTerm\wezterm.exe 或 wt.exe`
-							argsLbl = "启动参数模板（支持占位符：{cwd}、{shell}、{command}、{title}）"
-							argsPH = `例如 -w 0 new-tab --title {title} -d {cwd} -- {command}`
-						}
-						ui.Text(c, exeLbl).FontSize(12).FontWeight(600).TextColor(p.Text)
-						s.cliStyledTextField(c, p, "cli-custom-host-path", &s.cliTerm.draft.CustomHostPath, exePH)
-						ui.Text(c, argsLbl).FontSize(12).FontWeight(600).TextColor(p.Text)
-						s.cliStyledTextField(c, p, "cli-custom-host-args", &s.cliTerm.draft.CustomHostArgs, argsPH)
-					}
-					ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
-						saveLbl := "Save & Apply"
-						if zh {
-							saveLbl = "保存并应用"
-						}
-						lobeBtn(c, p, "cli-host-extra-save", saveLbl, btnOpts{
-							Variant: action.Primary,
-							Size:    ltheme.Small,
-							Icon:    kubai.Check(),
-							Loading: s.cliTerm.saving,
-						}).OnClick(func() {
-							s.saveCLITerminalConfig(s.cliTerm.draft)
-						})
-					})
-				})
-			})
-		})
+	ui.Watch(rx.cliTermRev.Get, func(_, _ uint64) {
+		if ternPathSig.Peek() != s.cliTerm.draft.TernPath {
+			ternPathSig.Set(s.cliTerm.draft.TernPath)
+		}
+		if customHostPathSig.Peek() != s.cliTerm.draft.CustomHostPath {
+			customHostPathSig.Set(s.cliTerm.draft.CustomHostPath)
+		}
+		if customHostArgsSig.Peek() != s.cliTerm.draft.CustomHostArgs {
+			customHostArgsSig.Set(s.cliTerm.draft.CustomHostArgs)
+		}
+		if customShellPathSig.Peek() != s.cliTerm.draft.CustomShellPath {
+			customShellPathSig.Set(s.cliTerm.draft.CustomShellPath)
+		}
+		if customShellArgsSig.Peek() != s.cliTerm.draft.CustomShellArgs {
+			customShellArgsSig.Set(s.cliTerm.draft.CustomShellArgs)
+		}
+		if msg := strings.TrimSpace(s.cliTerm.err); msg != "" {
+			s.cliTerm.err = ""
+			s.pushErrorToast(msg)
+		}
 	})
 
-	// ── Group 2: Terminal Shell Selector (uniform fixed-size grid, zero checkmark, instant 1-frame switch) ──
-	const shellCardH float32 = 38
-	shellGroupTitle := "Terminal launch shell"
-	if zh {
-		shellGroupTitle = "终端启动 Shell"
+	draftFn := func() domain.CLITerminalConfig {
+		_ = rx.cliTermRev.Get()
+		d := domain.NormalizeCLITerminalConfig(s.cliTerm.draft)
+		s.ensureCLIPreviewCache(d)
+		return d
 	}
-	s.settingsFlatGroup(c, p, shellGroupTitle, func() {
-		ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Children(func() {
-			hint := "Applies to newly created CLI Agent tabs, Local Shell tabs, and the bottom session terminal drawer."
-			if zh {
-				hint = "适用于终端模式下新建的 Agent 标签页、本地 Shell 标签页，以及会话底部的终端。"
-			}
-			ui.Text(c, hint).FontSize(12).LineHeight(1.45).TextColor(p.TextMuted)
 
-			shells := s.cliTerm.caps.Shells
-			shCols := 3
-			if narrow {
-				shCols = 2
+	s.settingsPageHeaderReactive(
+		s.trPairSig("CLI Terminal", "CLI 终端与 Shell"),
+		s.trPairSig(
+			"Choose the terminal and shell used for CLI agents and customize the built-in terminal.",
+			"选择 CLI 使用的终端程序和默认 Shell，调整内置终端的外观。",
+		),
+		func() {
+			ui.Show(func() bool {
+				_ = rx.cliTermRev.Get()
+				return s.cliTerm.showAppearance
+			}, func() {
+				settingsGlassButton(s.pal, "cli-term-programs", s.trPairSig("Terminal & shell", "终端与 Shell"), kubai.Terminal(), false, false, false, func() {
+					s.cliTerm.showAppearance = false
+					s.bumpCLITerm()
+				})
+			}, func() {
+				ui.Row().Style(style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+					settingsGlassButton(s.pal, "cli-term-appearance", s.trPairSig("Terminal appearance", "终端外观"), kubai.SlidersHorizontal(), false, false, false, func() {
+						s.cliTerm.showAppearance = true
+						s.bumpCLITerm()
+					})
+					settingsGlassButton(
+						s.pal,
+						"cli-term-refresh-btn",
+						s.trPairSig("Rescan", "重新检测"),
+						kubai.RefreshCw(),
+						false,
+						func() bool {
+							_ = rx.cliTermRev.Get()
+							return s.cliTerm.loading
+						},
+						false,
+						func() { s.loadCLITerminalConfig(true) },
+					)
+				})
+			})
+		},
+	)
+
+	ui.Show(func() bool {
+		_ = rx.cliTermRev.Get()
+		return s.cliTerm.showAppearance
+	}, func() {
+		// Discard the controls' retained drafts when the appearance is reset.
+		// Other preference changes keep the controls mounted and preserve focus.
+		appearanceReset := ui.NewSignal[uint64](0)
+		ui.Watch(func() bool {
+			_ = rx.prefsRev.Get()
+			return s.prefs.TerminalAppearance != (terminalAppearancePrefs{})
+		}, func(customized, wasCustomized bool) {
+			if wasCustomized && !customized {
+				bumpU64(appearanceReset)
 			}
-			ui.Column(c).FillWidth().Gap(8).Children(func() {
-				for i := 0; i < len(shells); i += shCols {
-					end := min(i+shCols, len(shells))
-					rowShells := shells[i:end]
-					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Stretch).Children(func() {
-						for _, shOpt := range rowShells {
-							sh := shOpt
-							selected := draft.Shell == sh.ID
-							unavailable := !cliShellSelectable(sh)
-							dimmed := unavailable && !selected
-							name := sh.Name
-							if zh && sh.NameZH != "" {
-								name = sh.NameZH
+		})
+		ui.DynamicOn(appearanceReset.Get, func(_ uint64) {
+			s.settingsTerminalAppearance(s.palPeek())
+		})
+	}, func() {
+		// ── Group 1: Managed Terminal Host Program ──
+		const hostCardH float32 = 94
+		s.settingsFlatGroupReactive(s.trPairSig("Managed terminal program", "托管启动终端程序"), func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(14, 16, 14, 16), style.Gap(10)).Children(func() {
+				hostsKeyMemo := ui.NewMemo(func() string {
+					_ = rx.cliTermRev.Get()
+					var b strings.Builder
+					fmt.Fprintf(&b, "%d:", hostColumns())
+					for _, h := range s.cliTerm.caps.Hosts {
+						fmt.Fprintf(&b, "%s=%v:%s|", h.ID, h.Available, h.Path)
+					}
+					return b.String()
+				})
+
+				tr := style.Dynamic(func() style.Attr { return uiMotionTransition(s.pal(), s.reduceMotion()) })
+				ui.DynamicOn(hostsKeyMemo.Get, func(_ string) {
+					hosts := s.cliTerm.caps.Hosts
+					cols := ui.Untrack(hostColumns)
+					ui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
+						settingsPickerCardGrid(len(hosts), cols, hostCardH, func(i int) {
+							h := hosts[i]
+							unavailable := !cliHostSelectable(h)
+							selected := func() bool { return draftFn().Host == h.ID }
+							icon := kubai.AppWindow()
+							switch h.Kind {
+							case "builtin":
+								icon = kubai.Sparkles()
+							case "tern":
+								icon = kubai.Layers()
 							}
-							pill := ui.ButtonBase(c.Key("cli-shell-opt-"+sh.ID)).Label(name).
-								Grow(1).Basis(0).MinWidth(0).Height(shellCardH).Clip().
-								Padding(0, 11).Gap(7).Radius(radiusControl).AlignItems(ui.Center).Justify(ui.Start).
-								Disabled(dimmed)
-							if dimmed {
-								pill.Cursor(ui.CursorNotAllowed).Opacity(0.56)
-							} else {
-								pill.Cursor(ui.CursorPointer)
+							meta := h.Path
+							if meta == "embedded" {
+								meta = ""
 							}
-							switch {
-							case selected:
-								pill.Background(settingsGlassActivePillBg(p)).Border(1.5, p.Accent)
-							case !dimmed && pill.Hovered():
-								pill.Background(settingsGlassHoverBg(p)).Border(1.5, p.BorderStrong)
-							default:
-								pill.Background(settingsGlassTint(p, 0.34, 0.28)).Border(1.5, p.BorderSubtle)
-							}
-							pill.Children(func() {
-								dotCol := p.Success
-								txtCol := p.Text
-								if dimmed {
-									dotCol = p.TextSubtle
-									txtCol = p.TextSubtle
-								} else if selected {
-									dotCol = p.Accent
-								}
-								ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-								ui.Text(c, name).FontSize(12.5).FontWeight(540).TextColor(txtCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-								if unavailable {
-									lbl := "Not found"
-									if zh {
-										lbl = "未安装"
+							settingsPickerOptionCard(s.pal, settingsPickerCard{
+								Key:  "cli-host-opt-" + h.ID,
+								Name: s.trPairSig(h.Name, firstNonEmptyStr(h.NameZH, h.Name)),
+								Desc: s.trPairSig(h.Desc, firstNonEmptyStr(h.DescZH, h.Desc)),
+								Meta: func() string { return meta },
+								Icon: icon,
+								Badge: func(p palette) settingsPickerBadge {
+									_ = rx.language.Get()
+									switch {
+									case h.ID == domain.CLITermHostBuiltin:
+										return settingsPickerBadge{s.trPair("Built-in", "内置"), p.Accent, p.AccentSurface}
+									case h.ID == domain.CLITermHostCustom:
+										return settingsPickerBadge{s.trPair("Custom", "自定义"), p.TextMuted, p.Surface}
+									case h.Available:
+										return settingsPickerBadge{s.trPair("Detected", "已检测"), p.Success, p.SuccessSurface}
+									default:
+										return settingsPickerBadge{s.trPair("Not found", "未安装"), p.TextSubtle, p.Surface}
 									}
-									ui.Text(c, lbl).FontSize(10).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-								}
-							}).OnClick(func() {
-								if unavailable || s.cliTerm.draft.Shell == sh.ID {
+								},
+								Selected: selected,
+								Dimmed:   func() bool { return unavailable && !selected() },
+							}, hostCardH, tr, func() {
+								if unavailable || s.cliTerm.draft.Host == h.ID {
 									return
 								}
 								next := s.cliTerm.draft
-								next.Shell = sh.ID
-								if sh.ID == domain.CLIShellCustom {
+								next.Host = h.ID
+								if h.ID == domain.CLITermHostCustom || h.ID == domain.CLITermHostTern {
 									s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
 									s.cliTerm.caps.Config = s.cliTerm.draft
 									s.cliTerm.caps.LaunchPreview = ""
 									s.invalidateCLIPreviewCache()
+									s.bumpCLITerm()
+									if h.ID == domain.CLITermHostTern && h.Available {
+										s.saveCLITerminalConfig(s.cliTerm.draft)
+									}
 								} else {
 									s.saveCLITerminalConfig(next)
 								}
 							})
-						}
-						for k := len(rowShells); k < shCols; k++ {
-							ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(shellCardH).
-								Padding(0, 11).Border(1.5, ui.Transparent)
+						})
+					})
+				})
+
+				// Smooth animated disclosure for Tern custom path or Custom terminal executable & args template.
+				showHostConfigFn := func() bool {
+					host := draftFn().Host
+					return host == domain.CLITermHostCustom || host == domain.CLITermHostTern
+				}
+				s.cliAnimatedDisclosure("cli-host-extra-fold", showHostConfigFn, func() {
+					ui.Column().Style(
+						style.Width(style.Fill), style.Padding(12, 14), style.Gap(10), style.Radius(radiusCard),
+						style.Background(s.palColor(func(p palette) style.Color { return settingsGlassTint(p, 0.36, 0.30) })),
+						style.BorderWidth(1),
+						style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+					).Children(func() {
+						ui.Show(func() bool { return draftFn().Host == domain.CLITermHostTern }, func() {
+							ui.Text(s.trPairSig("Custom tern executable path (optional)", "自定义 tern 可执行文件路径（可选）")).Style(
+								style.FontSize(12), style.FontWeight(600),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+							)
+							s.cliStyledTextField(
+								"cli-tern-path-in",
+								ternPathSig,
+								s.trPairSig(
+									"Leave empty to auto-detect from PATH or %LOCALAPPDATA%\\Programs\\Tern",
+									"留空自动从 PATH 或本机默认安装目录检测",
+								),
+								func(v string) {
+									s.cliTerm.draft.TernPath = v
+									s.invalidateCLIPreviewCache()
+									s.bumpCLITerm()
+								},
+							)
+						}, func() {
+							ui.Text(s.trPairSig("Custom terminal executable path", "自定义托管终端可执行文件路径")).Style(
+								style.FontSize(12), style.FontWeight(600),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+							)
+							s.cliStyledTextField(
+								"cli-custom-host-path",
+								customHostPathSig,
+								s.trPairSig(
+									`e.g. C:\Program Files\WezTerm\wezterm.exe or /Applications/Ghostty.app/Contents/MacOS/ghostty`,
+									`例如 C:\Program Files\WezTerm\wezterm.exe 或 wt.exe`,
+								),
+								func(v string) {
+									s.cliTerm.draft.CustomHostPath = v
+									s.invalidateCLIPreviewCache()
+									s.bumpCLITerm()
+								},
+							)
+							ui.Text(s.trPairSig(
+								"Launch arguments template (supports {cwd}, {shell}, {command}, {title})",
+								"启动参数模板（支持占位符：{cwd}、{shell}、{command}、{title}）",
+							)).Style(
+								style.FontSize(12), style.FontWeight(600),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+							)
+							s.cliStyledTextField(
+								"cli-custom-host-args",
+								customHostArgsSig,
+								s.trPairSig(
+									`e.g. start --cwd {cwd} -- {command}`,
+									`例如 -w 0 new-tab --title {title} -d {cwd} -- {command}`,
+								),
+								func(v string) {
+									s.cliTerm.draft.CustomHostArgs = v
+									s.invalidateCLIPreviewCache()
+									s.bumpCLITerm()
+								},
+							)
+						})
+						ui.Row().Style(style.Width(style.Fill), style.Justify(style.End), style.Gap(8)).Children(func() {
+							lobeBtn(s.pal, "cli-host-extra-save", s.trPairSig("Save & Apply", "保存并应用"), btnOpts{
+								Variant: action.Primary,
+								Size:    ltheme.Small,
+								Icon:    kubai.Check(),
+								LoadingFn: func() bool {
+									_ = rx.cliTermRev.Get()
+									return s.cliTerm.saving
+								},
+							}).OnClick(func() {
+								s.saveCLITerminalConfig(s.cliTerm.draft)
+							})
+						})
+					})
+				})
+			})
+		})
+
+		// ── Group 2: Terminal Shell Selector (uniform fixed-size grid, zero checkmark, instant 1-frame switch) ──
+		const shellCardH float32 = 38
+		s.settingsFlatGroupReactive(s.trPairSig("Terminal launch shell", "终端启动 Shell"), func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(14, 16, 14, 16), style.Gap(10)).Children(func() {
+				ui.Text(s.trPairSig(
+					"Applies to newly created CLI Agent tabs, Local Shell tabs, and the bottom session terminal drawer.",
+					"适用于终端模式下新建的 Agent 标签页、本地 Shell 标签页，以及会话底部的终端。",
+				)).Style(
+					style.FontSize(12), style.LineHeight(1.45),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+				)
+
+				shellsKeyMemo := ui.NewMemo(func() string {
+					_ = rx.cliTermRev.Get()
+					shCols := 3
+					if isNarrow() {
+						shCols = 2
+					}
+					var b strings.Builder
+					fmt.Fprintf(&b, "%d:", shCols)
+					for _, sh := range s.cliTerm.caps.Shells {
+						fmt.Fprintf(&b, "%s=%v|", sh.ID, sh.Available)
+					}
+					return b.String()
+				})
+
+				ui.Dynamic(func() {
+					_ = shellsKeyMemo.Get()
+					shells := s.cliTerm.caps.Shells
+					shCols := 3
+					if ui.Untrack(isNarrow) {
+						shCols = 2
+					}
+					ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+						for i := 0; i < len(shells); i += shCols {
+							end := min(i+shCols, len(shells))
+							rowShells := shells[i:end]
+							ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Stretch)).Children(func() {
+								for _, shOpt := range rowShells {
+									sh := shOpt
+									unavailable := !cliShellSelectable(sh)
+									selectedFn := func() bool { return draftFn().Shell == sh.ID }
+									dimmedFn := func() bool { return unavailable && !selectedFn() }
+									nameFn := func() string {
+										_ = rx.language.Get()
+										if s.isZH() && sh.NameZH != "" {
+											return sh.NameZH
+										}
+										return sh.Name
+									}
+
+									pill := ui.ButtonBase().Key("cli-shell-opt-"+sh.ID).Label(nameFn).Disabled(dimmedFn).Style(
+										style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(shellCardH),
+										style.Overflow(style.Clip), style.Padding(0, 11), style.Gap(7),
+										style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start),
+										style.BorderWidth(1.5),
+										style.Dynamic(func() style.Attr {
+											p := s.pal()
+											sel := selectedFn()
+											dim := dimmedFn()
+											if dim {
+												return style.Of(
+													style.Opacity(0.56),
+													style.Cursor(style.CursorNotAllowed),
+													style.Background(settingsGlassTint(p, 0.34, 0.28)),
+													style.BorderColor(p.BorderSubtle),
+												)
+											}
+											if sel {
+												return style.Of(
+													style.Cursor(style.CursorPointer),
+													style.Background(settingsGlassActivePillBg(p)),
+													style.BorderColor(p.Accent),
+												)
+											}
+											return style.Of(
+												style.Cursor(style.CursorPointer),
+												style.Background(settingsGlassTint(p, 0.34, 0.28)),
+												style.BorderColor(p.BorderSubtle),
+												style.Hover(
+													style.Background(settingsGlassHoverBg(p)),
+													style.BorderColor(p.BorderStrong),
+												),
+											)
+										}),
+									)
+
+									pill.Children(func() {
+										ui.Box().Style(
+											style.Width(6), style.Height(6), style.Radius(3),
+											style.Background(func() style.Color {
+												p := s.pal()
+												if dimmedFn() {
+													return p.TextSubtle
+												}
+												if selectedFn() {
+													return p.Accent
+												}
+												return p.Success
+											}),
+											style.NoShrink(true),
+										)
+										ui.Text(nameFn).Style(
+											style.FontSize(12.5), style.FontWeight(540),
+											style.TextColor(func() style.Color {
+												p := s.pal()
+												if dimmedFn() {
+													return p.TextSubtle
+												}
+												return p.Text
+											}),
+											style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+										)
+										if unavailable {
+											ui.Text(s.trPairSig("Not found", "未安装")).Style(
+												style.FontSize(10),
+												style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+												style.SingleLine(true), style.NoShrink(true),
+											)
+										}
+									}).OnClick(func() {
+										if unavailable || s.cliTerm.draft.Shell == sh.ID {
+											return
+										}
+										next := s.cliTerm.draft
+										next.Shell = sh.ID
+										if sh.ID == domain.CLIShellCustom {
+											s.cliTerm.draft = domain.NormalizeCLITerminalConfig(next)
+											s.cliTerm.caps.Config = s.cliTerm.draft
+											s.cliTerm.caps.LaunchPreview = ""
+											s.invalidateCLIPreviewCache()
+											s.bumpCLITerm()
+										} else {
+											s.saveCLITerminalConfig(next)
+										}
+									})
+								}
+								for k := len(rowShells); k < shCols; k++ {
+									ui.Box().Style(
+										style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(shellCardH),
+										style.Padding(0, 11), style.BorderWidth(1.5), style.BorderColor(style.Transparent),
+									)
+								}
+							})
 						}
 					})
-				}
-			})
+				})
 
-			// Cached active shell binary path strip (zero syscalls per frame, instant 1-frame update)
-			ui.Row(c).FillWidth().Padding(8, 12).Gap(8).Radius(8).AlignItems(ui.Center).
-				Background(settingsGlassTint(p, 0.30, 0.24)).Border(1, p.BorderSubtle).Children(func() {
-				lbl := "Resolved shell:"
-				if zh {
-					lbl = "当前解析路径："
-				}
-				ui.Text(c, lbl).FontSize(11.5).FontWeight(560).TextColor(p.TextSubtle).SingleLine().Shrink(0)
-				resolvedText := s.cliTerm.cachedShellLabel
-				if s.cliTerm.cachedShellPath != "" && s.cliTerm.cachedShellPath != s.cliTerm.cachedShellLabel {
-					resolvedText = fmt.Sprintf("%s  (%s)", s.cliTerm.cachedShellLabel, s.cliTerm.cachedShellPath)
-				}
-				ui.Text(c.Key("cli-shell-resolved-path"), resolvedText).
-					Font(p.CodeFont).FontSize(11.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-			})
-
-			// Smooth animated disclosure for Custom Shell path + args.
-			s.cliAnimatedDisclosure(c, p, "cli-shell-extra-fold", draft.Shell == domain.CLIShellCustom, reduceMotion, func() {
-				ui.Column(c).FillWidth().Padding(12, 14).Gap(10).Radius(radiusCard).
-					Background(settingsGlassTint(p, 0.36, 0.30)).Border(1, p.BorderSubtle).Children(func() {
-					pLbl := "Custom shell executable path"
-					pPH := `e.g. C:\Program Files\PowerShell\7\pwsh.exe or /opt/homebrew/bin/nu`
-					aLbl := "Extra startup arguments (optional)"
-					aPH := `e.g. -NoLogo or -l`
-					if zh {
-						pLbl = "自定义 Shell 可执行文件路径"
-						pPH = `例如 C:\Program Files\PowerShell\7\pwsh.exe 或 C:\Program Files\Git\bin\bash.exe`
-						aLbl = "额外启动参数（可选）"
-						aPH = `例如 -NoLogo 或 -l`
-					}
-					ui.Text(c, pLbl).FontSize(12).FontWeight(600).TextColor(p.Text)
-					s.cliStyledTextField(c, p, "cli-custom-shell-path", &s.cliTerm.draft.CustomShellPath, pPH)
-					ui.Text(c, aLbl).FontSize(12).FontWeight(600).TextColor(p.Text)
-					s.cliStyledTextField(c, p, "cli-custom-shell-args", &s.cliTerm.draft.CustomShellArgs, aPH)
-					ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
-						saveLbl := "Save Shell"
-						if zh {
-							saveLbl = "保存 Shell 设置"
+				// Cached active shell binary path strip (zero syscalls per frame, instant 1-frame update)
+				ui.Row().Style(
+					style.Width(style.Fill), style.Padding(8, 12), style.Gap(8), style.Radius(8),
+					style.Align(style.Center),
+					style.Background(s.palColor(func(p palette) style.Color { return settingsGlassTint(p, 0.30, 0.24) })),
+					style.BorderWidth(1),
+					style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+				).Children(func() {
+					ui.Text(s.trPairSig("Resolved shell:", "当前解析路径：")).Style(
+						style.FontSize(11.5), style.FontWeight(560),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+						style.SingleLine(true), style.NoShrink(true),
+					)
+					ui.Text(func() string {
+						_ = draftFn()
+						if s.cliTerm.cachedShellPath != "" && s.cliTerm.cachedShellPath != s.cliTerm.cachedShellLabel {
+							return fmt.Sprintf("%s  (%s)", s.cliTerm.cachedShellLabel, s.cliTerm.cachedShellPath)
 						}
-						lobeBtn(c, p, "cli-shell-extra-save", saveLbl, btnOpts{
+						return s.cliTerm.cachedShellLabel
+					}).Key("cli-shell-resolved-path").Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(11.5),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+						style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+					)
+				})
+
+				// Smooth animated disclosure for Custom Shell path + args.
+				s.cliAnimatedDisclosure("cli-shell-extra-fold", func() bool { return draftFn().Shell == domain.CLIShellCustom }, func() {
+					ui.Column().Style(
+						style.Width(style.Fill), style.Padding(12, 14), style.Gap(10), style.Radius(radiusCard),
+						style.Background(s.palColor(func(p palette) style.Color { return settingsGlassTint(p, 0.36, 0.30) })),
+						style.BorderWidth(1),
+						style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+					).Children(func() {
+						ui.Text(s.trPairSig("Custom shell executable path", "自定义 Shell 可执行文件路径")).Style(
+							style.FontSize(12), style.FontWeight(600),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+						)
+						s.cliStyledTextField(
+							"cli-custom-shell-path",
+							customShellPathSig,
+							s.trPairSig(
+								`e.g. C:\Program Files\PowerShell\7\pwsh.exe or /opt/homebrew/bin/nu`,
+								`例如 C:\Program Files\PowerShell\7\pwsh.exe 或 C:\Program Files\Git\bin\bash.exe`,
+							),
+							func(v string) {
+								s.cliTerm.draft.CustomShellPath = v
+								s.invalidateCLIPreviewCache()
+								s.bumpCLITerm()
+							},
+						)
+						ui.Text(s.trPairSig("Extra startup arguments (optional)", "额外启动参数（可选）")).Style(
+							style.FontSize(12), style.FontWeight(600),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+						)
+						s.cliStyledTextField(
+							"cli-custom-shell-args",
+							customShellArgsSig,
+							s.trPairSig(`e.g. -NoLogo or -l`, `例如 -NoLogo 或 -l`),
+							func(v string) {
+								s.cliTerm.draft.CustomShellArgs = v
+								s.invalidateCLIPreviewCache()
+								s.bumpCLITerm()
+							},
+						)
+						ui.Row().Style(style.Width(style.Fill), style.Justify(style.End)).Children(func() {
+							lobeBtn(s.pal, "cli-shell-extra-save", s.trPairSig("Save Shell", "保存 Shell 设置"), btnOpts{
+								Variant: action.Primary,
+								Size:    ltheme.Small,
+								Icon:    kubai.Check(),
+								LoadingFn: func() bool {
+									_ = rx.cliTermRev.Get()
+									return s.cliTerm.saving
+								},
+							}).OnClick(func() {
+								s.saveCLITerminalConfig(s.cliTerm.draft)
+							})
+						})
+					})
+				})
+			})
+		})
+
+		// ── Group 3: Live Launch Preview & Reset (pure-memory cached, zero syscalls) ──
+		s.settingsFlatGroupReactive(s.trPairSig("Launch command preview", "启动命令预览"), func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(14, 16), style.Gap(10)).Children(func() {
+				ui.Box().Style(
+					style.Width(style.Fill), style.Padding(10, 12), style.Radius(radiusControl),
+					style.Background(s.palColor(func(p palette) style.Color { return settingsGlassTint(p, 0.34, 0.28) })),
+					style.BorderWidth(1),
+					style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+				).Children(func() {
+					ui.Text(func() string {
+						_ = draftFn()
+						return s.cliTerm.cachedLaunchPrev
+					}).Key("cli-launch-preview").Style(
+						style.Font(func() string { return s.pal().CodeFont }),
+						style.FontSize(11.5), style.LineHeight(1.5),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+					).Selectable()
+				})
+				ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
+					settingsGlassButton(
+						s.pal,
+						"cli-term-reset-btn",
+						s.trPairSig("Reset to defaults", "恢复默认（内置终端 + 系统默认 Shell）"),
+						kubai.RotateCcw(),
+						false,
+						false,
+						false,
+						func() { s.saveCLITerminalConfig(domain.DefaultCLITerminalConfig()) },
+					)
+					ui.Spacer()
+					ui.Show(func() bool {
+						d := draftFn()
+						return strings.TrimSpace(d.CustomHostPath) != "" ||
+							strings.TrimSpace(d.CustomShellPath) != "" ||
+							strings.TrimSpace(d.TernPath) != ""
+					}, func() {
+						lobeBtn(s.pal, "cli-term-save-all", s.trPairSig("Save changes", "保存改动"), btnOpts{
 							Variant: action.Primary,
 							Size:    ltheme.Small,
 							Icon:    kubai.Check(),
-							Loading: s.cliTerm.saving,
+							LoadingFn: func() bool {
+								_ = rx.cliTermRev.Get()
+								return s.cliTerm.saving
+							},
 						}).OnClick(func() {
 							s.saveCLITerminalConfig(s.cliTerm.draft)
 						})
@@ -767,61 +974,31 @@ func (s *desktop) settingsCLITerminalPage(c *ui.Context, p palette, narrow bool)
 			})
 		})
 	})
-
-	// ── Group 3: Live Launch Preview & Reset (pure-memory cached, zero syscalls) ──
-	prevTitle := "Launch command preview"
-	if zh {
-		prevTitle = "启动命令预览"
-	}
-	s.settingsFlatGroup(c, p, prevTitle, func() {
-		ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Children(func() {
-			ui.Box(c).FillWidth().Padding(10, 12).Radius(radiusControl).
-				Background(settingsGlassTint(p, 0.34, 0.28)).Border(1, p.BorderSubtle).Children(func() {
-				ui.Text(c.Key("cli-launch-preview"), s.cliTerm.cachedLaunchPrev).
-					Font(p.CodeFont).FontSize(11.5).LineHeight(1.5).TextColor(p.Text).Selectable()
-			})
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				resetLbl := "Reset to defaults"
-				if zh {
-					resetLbl = "恢复默认（内置终端 + 系统默认 Shell）"
-				}
-				settingsGlassButton(c, p, "cli-term-reset-btn", resetLbl, kubai.RotateCcw(), false, false, false, func() {
-					s.saveCLITerminalConfig(domain.DefaultCLITerminalConfig())
-				})
-				ui.Spacer(c)
-				if strings.TrimSpace(s.cliTerm.draft.CustomHostPath) != "" ||
-					strings.TrimSpace(s.cliTerm.draft.CustomShellPath) != "" ||
-					strings.TrimSpace(s.cliTerm.draft.TernPath) != "" {
-					saveLbl := "Save changes"
-					if zh {
-						saveLbl = "保存改动"
-					}
-					lobeBtn(c, p, "cli-term-save-all", saveLbl, btnOpts{
-						Variant: action.Primary,
-						Size:    ltheme.Small,
-						Icon:    kubai.Check(),
-						Loading: s.cliTerm.saving,
-					}).OnClick(func() {
-						s.saveCLITerminalConfig(s.cliTerm.draft)
-					})
-				}
-			})
-		})
-	})
 }
 
-func (s *desktop) cliStyledTextField(c *ui.Context, p palette, key string, val *string, placeholder string) {
-	box := ui.Row(c).FillWidth().Height(32).Padding(0, 10).AlignItems(ui.Center)
-	styleGlassField(box, p, false)
+func (s *desktop) cliStyledTextField(key string, val *ui.Signal[string], placeholder func() string, onChange func(string)) {
+	box := ui.Row().Style(style.Width(style.Fill), style.Height(32), style.Padding(0, 10), style.Align(style.Center))
+	styleGlassField(box, s.pal, nil)
 	box.Children(func() {
-		glassTextInput(c.Key(key), p, val).
-			Placeholder(placeholder).PlaceholderColor(p.TextSubtle).
-			Label(placeholder).Grow(1).MinWidth(0).Font(p.CodeFont).FontSize(12).TextColor(p.Text).FocusRing(false)
+		in := glassTextInput(s.pal, val)
+		in.Placeholder(placeholder)
+		if onChange != nil {
+			in.OnChange(func() { onChange(val.Peek()) })
+		}
+		in.Key(key).Label(placeholder).FocusRing(false).Style(
+			style.PlaceholderColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+			style.Grow(1), style.MinWidth(0),
+			style.Font(func() string { return s.pal().CodeFont }),
+			style.FontSize(12),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+		)
 	})
 }
 
-func (s *desktop) cliAnimatedDisclosure(c *ui.Context, p palette, key string, open, reduceMotion bool, content func()) {
-	s.animatedDisclosure(c, key, open, reduceMotion || p.Transition.Duration < 0, func() {
-		ui.Column(c).FillWidth().Padding(4, 0, 0, 0).Children(content)
+func (s *desktop) cliAnimatedDisclosure(key string, open func() bool, content func()) {
+	s.animatedDisclosure(key, open, func() bool {
+		return s.reduceMotion() || s.pal().InstantTransition
+	}, func() {
+		ui.Column().Style(style.Width(style.Fill), style.Padding(4, 0, 0, 0)).Children(content)
 	})
 }

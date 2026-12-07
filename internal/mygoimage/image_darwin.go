@@ -170,6 +170,7 @@ type SharedIOSurface struct {
 }
 
 func NewSharedIOSurface() *SharedIOSurface {
+	imagesrc.Enable()
 	st := &ioSurfaceState{}
 	s := &SharedIOSurface{state: st}
 	runtime.AddCleanup(s, func(st *ioSurfaceState) { st.release() }, st)

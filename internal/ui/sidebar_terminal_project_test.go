@@ -28,7 +28,7 @@ func terminalSidebarFixture() *desktop {
 
 func TestTerminalSidebarReusesProjectScopeRowAndFiltersTabs(t *testing.T) {
 	s := terminalSidebarFixture()
-	tt := ui.NewTester(s.view, 1360, 860)
+	tt, post := newTesterWithPost(s.view, 1360, 860)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
 	tt.Frame()
 	tt.Frame()
@@ -42,7 +42,7 @@ func TestTerminalSidebarReusesProjectScopeRowAndFiltersTabs(t *testing.T) {
 		}
 	}
 
-	s.setSingleProjectFilter("proj-alpha")
+	post(func() { s.setSingleProjectFilter("proj-alpha") })
 	tt.Frame()
 	tt.Frame()
 	if !tt.HasText("终端会话 · 1") || !tt.HasText("alpha shell") {
@@ -53,17 +53,20 @@ func TestTerminalSidebarReusesProjectScopeRowAndFiltersTabs(t *testing.T) {
 	}
 
 	// Multi-select works the same way as for desktop threads.
-	s.toggleProjectFilterKey("proj-beta")
+	post(func() { s.toggleProjectFilterKey("proj-beta") })
 	tt.Frame()
 	if !tt.HasText("终端会话 · 2") || !tt.HasText("beta shell") || tt.HasText("alphabet shell") {
 		t.Fatalf("expected Alpha + Beta terminals, texts=%v", tt.Texts())
 	}
 
 	// A filter that hides every tab shows the shared "no matching" empty state.
-	s.filterActiveOnly = true
-	for i := range s.workbench.ternStatus.Tabs {
-		s.workbench.ternStatus.Tabs[i].Live = false
-	}
+	post(func() {
+		s.setFilterActiveOnly(true)
+		for i := range s.workbench.ternStatus.Tabs {
+			s.workbench.ternStatus.Tabs[i].Live = false
+		}
+		s.bumpCLI()
+	})
 	tt.Frame()
 	if !tt.HasText("没有匹配的会话。") && !tt.HasText(s.tr("No matching sessions.")) {
 		t.Fatalf("expected filtered empty state, texts=%v", tt.Texts())
@@ -72,14 +75,14 @@ func TestTerminalSidebarReusesProjectScopeRowAndFiltersTabs(t *testing.T) {
 
 func TestNewTerminalDefaultsToSingleSelectedProject(t *testing.T) {
 	s := terminalSidebarFixture()
-	s.project = "proj-alpha"
+	s.setProject("proj-alpha")
 	s.setSingleProjectFilter("proj-beta")
 	s.openNewCLISession()
 	if s.project != "proj-beta" {
 		t.Fatalf("new terminal should default to the single selected project, got %q", s.project)
 	}
 
-	s.project = "proj-alpha"
+	s.setProject("proj-alpha")
 	s.toggleProjectFilterKey("proj-alpha") // two projects selected: keep the current pick
 	s.openNewCLISession()
 	if s.project != "proj-alpha" {

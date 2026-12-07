@@ -5,6 +5,7 @@ import (
 	"image"
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -13,16 +14,16 @@ func TestSettingsPreviewCorners(t *testing.T) {
 	for _, scale := range []float32{1, 1.25, 1.5, 2} {
 		t.Run(fmt.Sprint(scale), func(t *testing.T) {
 			p := resolvePalette("spring-missive", false, ui.Preferences{})
-			p.Border = ui.Transparent
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Row(c).Fill().Padding(padding).Gap(gap).Background(ui.Hex("#FFFFFF")).Children(func() {
-					settingsSliderPreview(c, p, "one-layer", func(pt *ui.Painter, r ui.Rect) {
-						pt.Fill(r, ui.Hex("#000000"), 0)
+			p.Border = style.Transparent
+			tt := ui.NewTester(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(padding), style.Gap(gap), style.Background(style.Hex("#FFFFFF"))).Children(func() {
+					settingsSliderPreview(p, "one-layer", func(pt *ui.Painter, r ui.Rect) {
+						pt.Fill(r, style.Hex("#000000"), 0)
 					}, func() {})
-					settingsSliderPreview(c, p, "three-layers", func(pt *ui.Painter, r ui.Rect) {
-						pt.Fill(r, ui.Hex("#000000"), 0)
-						pt.Fill(r, ui.Hex("#000000"), 0)
-						pt.Fill(r, ui.Hex("#000000"), 0)
+					settingsSliderPreview(p, "three-layers", func(pt *ui.Painter, r ui.Rect) {
+						pt.Fill(r, style.Hex("#000000"), 0)
+						pt.Fill(r, style.Hex("#000000"), 0)
+						pt.Fill(r, style.Hex("#000000"), 0)
 					}, func() {})
 				})
 			}, 200, 64)
@@ -63,15 +64,17 @@ func TestAppearanceSliderPreviewsAlign(t *testing.T) {
 			p.WallpaperFit = ui.Cover
 			s := demoDesktop()
 			s.prefs.Language = "zh-Hans"
-			s.wallpaperTextClarityVal = defaultWallpaperTextClarity
-			tt := ui.NewTesterWith(func(c *ui.Context) {
+			s.prefs.Appearance = appearance
+			s.prefs.Wallpaper = wallpaperPresetRef("alpine-dusk")
+			tt := ui.NewTesterWith(func() {
+				c := ui.Current()
 				c.SetTheme(themeConfigFor("spring-missive").Theme(dark))
-				ui.Column(c).Fill().Padding(16).Draw(func(pt *ui.Painter, r ui.Rect) {
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(16)).Draw(func(pt *ui.Painter, r ui.Rect) {
 					drawThemeBackdropRounded(pt, r, p, 0)
 				}).Children(func() {
-					s.settingsFlatGroup(c, p, s.tr("General & Appearance"), func() {
-						s.settingsGlassTransparencyRow(c, p, false)
-						s.settingsWallpaperTextClarityRow(c, p, false, defaultWallpaperTextClarity, true)
+					s.settingsFlatGroup(p, s.tr("General & Appearance"), func() {
+						s.settingsGlassTransparencyRow(func() bool { return false })
+						s.settingsWallpaperTextClarityRow(false)
 					})
 				})
 			}, 900, 226, ui.TesterOptions{Dark: dark, Preferences: prefs})

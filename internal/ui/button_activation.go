@@ -11,7 +11,7 @@ func onSingleActivation(button ui.Element, activate func()) {
 		multiple bool
 		skip     bool
 	}
-	state := ui.Local(button, "activation-press", func() press { return press{} })
+	state := &press{}
 	button.ObserveInput(func(ev ui.InputEvent) {
 		switch ev.Kind {
 		case ui.InputPointerDown:

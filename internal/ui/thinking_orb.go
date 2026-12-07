@@ -10,6 +10,7 @@ import (
 	"kephal/internal/domain"
 	"kephal/internal/ui/kubai"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -49,47 +50,47 @@ type rgbTint struct {
 	r, g, b float64
 }
 
-func brandThinkingTint(brand string, dark, monochrome bool, fallback ui.Color) rgbTint {
+func brandThinkingTint(brand string, dark, monochrome bool, fallback style.Color) rgbTint {
 	if monochrome {
 		return rgbTint{float64(fallback.R), float64(fallback.G), float64(fallback.B)}
 	}
-	var c ui.Color
+	var c style.Color
 	switch brand {
 	case "openai":
 		if dark {
-			c = ui.Hex("#7EE0C3") // Thinking Logos mint emerald
+			c = style.Hex("#7EE0C3") // Thinking Logos mint emerald
 		} else {
-			c = ui.Hex("#0B785D") // Crisp deep architectural emerald on #FFFFFF
+			c = style.Hex("#0B785D") // Crisp deep architectural emerald on #FFFFFF
 		}
 	case "claude":
 		if dark {
-			c = ui.Hex("#E4825F") // Warm glowing Claude terracotta
+			c = style.Hex("#E4825F") // Warm glowing Claude terracotta
 		} else {
-			c = ui.Hex("#C2522D") // Rich architectural terracotta on #FFFFFF
+			c = style.Hex("#C2522D") // Rich architectural terracotta on #FFFFFF
 		}
 	case "gemini":
 		if dark {
-			c = ui.Hex("#A58BF5") // Luminous Gemini amethyst
+			c = style.Hex("#A58BF5") // Luminous Gemini amethyst
 		} else {
-			c = ui.Hex("#5B4CE6") // Crisp royal amethyst-indigo on #FFFFFF
+			c = style.Hex("#5B4CE6") // Crisp royal amethyst-indigo on #FFFFFF
 		}
 	case "antigravity":
 		if dark {
-			c = ui.Hex("#68AEFF") // Luminous cobalt-sky
+			c = style.Hex("#68AEFF") // Luminous cobalt-sky
 		} else {
-			c = ui.Hex("#2157E2") // Crisp architectural deep cobalt on #FFFFFF
+			c = style.Hex("#2157E2") // Crisp architectural deep cobalt on #FFFFFF
 		}
 	case "pi":
 		if dark {
-			c = ui.Hex("#C084FC") // Luminous Pi orchid-violet
+			c = style.Hex("#C084FC") // Luminous Pi orchid-violet
 		} else {
-			c = ui.Hex("#7E22CE") // Crisp architectural violet on #FFFFFF
+			c = style.Hex("#7E22CE") // Crisp architectural violet on #FFFFFF
 		}
 	case "dim":
 		if dark {
-			c = ui.Hex("#4ADE80") // Luminous Dim jade-mint
+			c = style.Hex("#4ADE80") // Luminous Dim jade-mint
 		} else {
-			c = ui.Hex("#15803D") // Crisp architectural jade on #FFFFFF
+			c = style.Hex("#15803D") // Crisp architectural jade on #FFFFFF
 		}
 	default:
 		c = fallback
@@ -904,7 +905,7 @@ func evalThinkingLogoFrame(
 
 // shadeThinkingDot implements Thinking Logos' light/dark brand-tinted ink shading (Pi + e6)
 // with crisp highlight accentuation when white < 0 (radar scan, knot head, crystal seam).
-func shadeThinkingDot(tint rgbTint, white, k float32, dark bool) ui.Color {
+func shadeThinkingDot(tint rgbTint, white, k float32, dark bool) style.Color {
 	w := float64(white)
 	spec := 0.0
 	if w < 0 {
@@ -946,7 +947,7 @@ func shadeThinkingDot(tint rgbTint, white, k float32, dark bool) ui.Color {
 		return uint8(math.Round(v))
 	}
 
-	return ui.RGB(channel(tint.r), channel(tint.g), channel(tint.b))
+	return style.RGB(channel(tint.r), channel(tint.g), channel(tint.b))
 }
 
 type thinkingLogoWidgetState struct {
@@ -956,6 +957,44 @@ type thinkingLogoWidgetState struct {
 	simTime     float64
 	lastTick    time.Time
 	morphStart  time.Time
+	lastUsed    time.Time
+}
+
+var (
+	thinkingLogoStateMu sync.Mutex
+	thinkingLogoStates  = map[string]*thinkingLogoWidgetState{}
+)
+
+func getThinkingLogoState(key string, initMode orbMode) *thinkingLogoWidgetState {
+	if key == "" {
+		return &thinkingLogoWidgetState{
+			initialized: true,
+			mode:        initMode,
+			prevMode:    initMode,
+		}
+	}
+	now := time.Now()
+	thinkingLogoStateMu.Lock()
+	defer thinkingLogoStateMu.Unlock()
+	if st, ok := thinkingLogoStates[key]; ok {
+		st.lastUsed = now
+		return st
+	}
+	if len(thinkingLogoStates) > 256 {
+		for k, v := range thinkingLogoStates {
+			if now.Sub(v.lastUsed) > 30*time.Second {
+				delete(thinkingLogoStates, k)
+			}
+		}
+	}
+	st := &thinkingLogoWidgetState{
+		initialized: true,
+		mode:        initMode,
+		prevMode:    initMode,
+		lastUsed:    now,
+	}
+	thinkingLogoStates[key] = st
+	return st
 }
 
 // thinkingLogoOrb renders Kephal's Theme-Adaptive Animated Kubai Line status icon
@@ -963,59 +1002,57 @@ type thinkingLogoWidgetState struct {
 // glyph tinted dynamically from the active theme palette with smooth cross-mode transitions
 // and strict 0 FPS at rest / ReduceMotion.
 func thinkingLogoOrb(
-	c *ui.Context,
 	key string,
 	mode orbMode,
 	size float32,
 	animate bool,
 	spec thinkingLogoSpec,
-	fallbackColor ui.Color,
+	fallbackColor style.Color,
 	host ui.Element,
 	centerXInHost, centerYInHost float32,
 ) ui.Element {
-	el := ui.Box(c.Key(key)).Size(size, size).Shrink(0)
+	_ = host
+	_ = centerXInHost
+	_ = centerYInHost
+	c := ui.Current()
+	el := ui.Box().Key(key).Style(style.Width(size), style.Height(size), style.NoShrink(true))
 	reduceMotion := spec.Theme.ReduceMotion || c.Preferences().ReduceMotion
 	_, speed, _, _, _ := logoParticleBudget(size, spec.Effort)
 
-	st := ui.Local(el, "tl-state", func() thinkingLogoWidgetState {
-		return thinkingLogoWidgetState{
-			initialized: true,
-			mode:        mode,
-			prevMode:    mode,
-		}
-	})
+	st := getThinkingLogoState(key, mode)
 
 	// Subtle pointer hover lift / micro-tilt (strictly 0 FPS when untouched)
-	var targetGX, targetGY, targetStr float32
+	springAnim := ui.Animation{Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.08, Precision: 0.01}}
+	gx := ui.NewAnimated(0, springAnim)
+	gy := ui.NewAnimated(0, springAnim)
+	gs := ui.NewAnimated(0, springAnim)
 	if !reduceMotion {
-		if host != (ui.Element{}) {
-			px, py, isOver := host.PointerPosition()
-			if isOver {
-				rad := max(size*0.5, 10)
-				targetGX = clampF32((px-centerXInHost)/(rad*2.2), -1, 1)
-				targetGY = clampF32((py-centerYInHost)/(rad*1.6), -1, 1)
-				targetStr = 1
+		el.OnPointerMove(func(px, py float32) {
+			rad := max(size*0.5, 8)
+			gx.Set(clampF32((px-rad)/rad, -1, 1))
+			gy.Set(clampF32((py-rad)/rad, -1, 1))
+			gs.Set(1)
+		}).OnHover(func(in bool) {
+			if !in {
+				gx.Set(0)
+				gy.Set(0)
+				gs.Set(0)
 			}
-		} else {
-			px, py, isOver := el.PointerPosition()
-			if isOver {
-				rad := max(size*0.5, 8)
-				targetGX = clampF32((px-rad)/rad, -1, 1)
-				targetGY = clampF32((py-rad)/rad, -1, 1)
-				targetStr = 1
-			}
-		}
+		})
+		ui.Effect(func() {
+			_ = gx.Get()
+			_ = gy.Get()
+			_ = gs.Get()
+			el.Repaint()
+		})
 	}
-	springOpts := ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.08, Precision: 0.01}
-	gx := el.Spring("tl-gx", targetGX, springOpts)
-	gy := el.Spring("tl-gy", targetGY, springOpts)
-	gs := clampF32(el.Spring("tl-gs", targetStr, springOpts), 0, 1)
 
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
 		const modeFadeDur = 340 * time.Millisecond
 		now := pt.Now()
+		rm := reduceMotion || pt.Preferences().ReduceMotion
 		if mode != st.mode {
-			if !reduceMotion {
+			if !rm {
 				if !st.morphStart.IsZero() && st.prevMode != st.mode {
 					if now.Sub(st.morphStart) >= modeFadeDur*40/100 {
 						st.prevMode = st.mode
@@ -1034,7 +1071,7 @@ func thinkingLogoOrb(
 
 		morphActive := false
 		rawMorphU := float32(1.0)
-		if !reduceMotion && !st.morphStart.IsZero() && st.prevMode != st.mode {
+		if !rm && !st.morphStart.IsZero() && st.prevMode != st.mode {
 			elapsed := now.Sub(st.morphStart)
 			if elapsed < modeFadeDur {
 				rawMorphU = clamp01(float32(elapsed) / float32(modeFadeDur))
@@ -1045,7 +1082,7 @@ func thinkingLogoOrb(
 			}
 		}
 
-		isLive := animate && mode != orbIdle && !reduceMotion
+		isLive := animate && mode != orbIdle && !rm
 		if isLive || morphActive {
 			if !st.lastTick.IsZero() {
 				dt := now.Sub(st.lastTick).Seconds()
@@ -1076,16 +1113,17 @@ func thinkingLogoOrb(
 
 		cx, cy := r.X+r.W*0.5, r.Y+r.H*0.5
 		side := min(r.W, r.H)
-		hoverScale := 1.0 + 0.05*gs
-		hoverRot := gx * 6.0 * gs
-		hoverDY := gy * 1.2 * gs
+		gsVal := clampF32(gs.Peek(), 0, 1)
+		hoverScale := 1.0 + 0.05*gsVal
+		hoverRot := gx.Peek() * 6.0 * gsVal
+		hoverDY := gy.Peek() * 1.2 * gsVal
 
 		drawKindStyled := func(m orbMode, alpha, scaleMul, dyPx, rotDeg float32) {
 			if alpha <= 0.01 {
 				return
 			}
 			sc := hoverScale * scaleMul
-			pt.Transform(ui.Translation(0, hoverDY+dyPx).Then(ui.Rotation(hoverRot+rotDeg)).Then(ui.Scaling(sc, sc)), cx, cy, func() {
+			pt.Transform(ui.Translation(0, hoverDY+dyPx).Then(ui.Rotation(hoverRot+rotDeg)).Then(ui.Scaling(sc, sc)).Around(cx, cy), func() {
 				paintKubaiMotionIcon(pt, kubaiKindForOrbMode(m), r, st.simTime, cols, alpha, isLive)
 			})
 		}
@@ -1109,16 +1147,15 @@ func thinkingLogoOrb(
 // thinkingOrb provides a convenient compatibility wrapper around thinkingLogoOrb
 // using neutral tint when no brand is specified.
 func thinkingOrb(
-	c *ui.Context,
 	key string,
 	mode orbMode,
 	size float32,
 	animate bool,
-	dotColor ui.Color,
+	dotColor style.Color,
 	host ui.Element,
 	orbCenterXInHost, orbCenterYInHost float32,
 ) ui.Element {
-	return thinkingLogoOrb(c, key, mode, size, animate, thinkingLogoSpec{
+	return thinkingLogoOrb(key, mode, size, animate, thinkingLogoSpec{
 		Brand:      "antigravity",
 		Dark:       dotColor.R > 140 && dotColor.G > 140 && dotColor.B > 140,
 		Monochrome: true,
@@ -1129,24 +1166,45 @@ func thinkingOrb(
 // heroOrbSquircle renders Kephal's theme-harmonious architectural squircle hosting the
 // crisp vector brand mark (or Kephal v6 mark when brand is empty) with subtle theme tint
 // and smooth hover micro-lift (zero particles, strictly 0 FPS at rest).
-func heroOrbSquircle(c *ui.Context, p palette, key string, boxSize float32, brand string) ui.Element {
-	bg := p.SurfaceRaised
-	border := p.Border
-	if p.Dark {
-		bg = p.PanelOpaque
-		border = p.BorderStrong.Alpha(0.70)
-	}
-	cols := resolveKubaiThemeColors(p, p.Dark, phaseIdle)
+func heroOrbSquircle[P paletteValue](pal P, key string, boxSize float32, brand string) ui.Element {
+	c := ui.Current()
+	palFn := func() palette { return readPalette(pal) }
+	palPeek := func() palette { return ui.Untrack(palFn) }
 	rad := boxSize * 0.27
-	box := ui.Box(c.Key(key)).Size(boxSize, boxSize).Radius(rad).Center().Shrink(0).
-		Background(bg).Border(1, border).Cursor(ui.CursorPointer).Transition(p.Transition)
-	hov := box.Hovered()
-	if hov {
-		box.BorderColor(cols.Primary.Alpha(0.55)).Shadow(0, 8, 22, 0, cols.Primary.Alpha(0.16))
-	} else {
-		box.Shadow(0, 4, 14, 0, p.Shadow.Alpha(0.55))
-	}
+
+	box := ui.Box().Key(key).Group().Style(
+		style.Width(boxSize),
+		style.Height(boxSize),
+		style.Radius(rad),
+		style.Align(style.Center),
+		style.Justify(style.Center),
+		style.NoShrink(true),
+		style.BorderWidth(1),
+		style.Cursor(style.CursorPointer),
+		style.Dynamic(func() style.Attr {
+			p := palFn()
+			bg := p.SurfaceRaised
+			border := p.Border
+			if p.Dark {
+				bg = p.PanelOpaque
+				border = p.BorderStrong.Alpha(0.70)
+			}
+			cols := resolveKubaiThemeColors(p, p.Dark, phaseIdle)
+			return style.Of(
+				style.Background(bg),
+				style.BorderColor(border),
+				style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: 0, Color: p.Shadow.Alpha(0.55)}),
+				style.Hover(
+					style.BorderColor(cols.Primary.Alpha(0.55)),
+					style.Shadow(style.BoxShadow{X: 0, Y: 8, Blur: 22, Spread: 0, Color: cols.Primary.Alpha(0.16)}),
+				),
+				p.TransitionAttr,
+			)
+		}),
+	)
 	box.Draw(func(pt *ui.Painter, r ui.Rect) {
+		p := palPeek()
+		cols := resolveKubaiThemeColors(p, p.Dark, phaseIdle)
 		pt.FillGradient(r, ui.LinearGradient{
 			Angle: 135,
 			Stops: []ui.GradientStop{
@@ -1155,22 +1213,48 @@ func heroOrbSquircle(c *ui.Context, p palette, key string, boxSize float32, bran
 			},
 		}, rad)
 	})
+	if reactivePal, ok := any(pal).(func() palette); ok && reactivePal != nil {
+		ui.Effect(func() {
+			_ = reactivePal()
+			box.Repaint()
+		})
+	}
 	markSz := boxSize * 0.50
 	box.Children(func() {
-		wrap := ui.Box(c).Center().Transition(p.Transition)
-		if hov && !(p.ReduceMotion || c.Preferences().ReduceMotion) {
-			wrap.Scale(1.06, 1.06)
-		}
+		wrap := ui.Box().Style(
+			style.Align(style.Center),
+			style.Justify(style.Center),
+			style.Dynamic(func() style.Attr {
+				p := palFn()
+				rm := p.ReduceMotion || c.Preferences().ReduceMotion
+				if rm {
+					return p.TransitionAttr
+				}
+				return style.Of(
+					p.TransitionAttr,
+					style.GroupHover(style.Scale(1.06)),
+				)
+			}),
+		)
 		wrap.Children(func() {
 			if strings.TrimSpace(brand) == "" {
-				kephalBrandMark(c, p, markSz*0.86)
+				kephalBrandMarkReactive(palFn, markSz*0.86)
 				return
+			}
+			primaryCol := func() style.Color {
+				p := palFn()
+				return resolveKubaiThemeColors(p, p.Dark, phaseIdle).Primary
 			}
 			if hasBrandLogo(brand) {
-				runtimeLogoTinted(c, brand, markSz, cols.Primary)
+				runtimeLogoTinted(brand, markSz, primaryCol)
 				return
 			}
-			ui.Icon(c, kubai.Sparkles()).Size(markSz, markSz).FontSize(markSz).TextColor(cols.Primary)
+			ui.Icon(kubai.Sparkles()).Style(
+				style.Width(markSz),
+				style.Height(markSz),
+				style.FontSize(markSz),
+				style.TextColor(primaryCol),
+			)
 		})
 	})
 	return box

@@ -61,6 +61,7 @@ func TestWindowsCaptionControlsInsideFloatingCapsule(t *testing.T) {
 			s.winMaximizeToggleFn = func() {
 				maxHits++
 				s.winMaximized = !s.winMaximized
+				s.rxInit().winMaximized.Set(s.winMaximized)
 			}
 			s.winCloseFn = func() { closeHits++ }
 
@@ -101,13 +102,13 @@ func TestWindowsCaptionControlsInsideFloatingCapsule(t *testing.T) {
 			}
 
 			// Hover Minimize and capture visual verification shot.
-			tt.Move(minBtn.Bounds.X+minBtn.Bounds.W/2, minBtn.Bounds.Y+minBtn.Bounds.H/2)
+			tt.MoveTo(ui.Point{X: minBtn.Bounds.X + minBtn.Bounds.W/2, Y: minBtn.Bounds.Y + minBtn.Bounds.H/2})
 			tt.Frame()
 			saveCroppedTopRightShot(t, "win-caption-hover-min-"+tc.name, tt.Image())
 
 			// Hover Close and verify the Fluent red hover fill is strictly inside the capsule
 			// (zero red overflow above y=10, below y=50, or past x=1350!).
-			tt.Move(closeBtn.Bounds.X+closeBtn.Bounds.W/2, closeBtn.Bounds.Y+closeBtn.Bounds.H/2)
+			tt.MoveTo(ui.Point{X: closeBtn.Bounds.X + closeBtn.Bounds.W/2, Y: closeBtn.Bounds.Y + closeBtn.Bounds.H/2})
 			tt.Frame()
 			closeImg := tt.Image()
 			saveCroppedTopRightShot(t, "win-caption-hover-close-"+tc.name, closeImg)
@@ -122,8 +123,8 @@ func TestWindowsCaptionControlsInsideFloatingCapsule(t *testing.T) {
 			}
 			// Sample outside the capsule (above y=10, below y=50, right of x=1350): must NEVER be red!
 			for _, pt := range [][2]int{
-				{int(closeBtn.Bounds.X) + 16, 4},  // above capsule
-				{int(closeBtn.Bounds.X) + 16, 54}, // below capsule
+				{int(closeBtn.Bounds.X) + 16, 4},    // above capsule
+				{int(closeBtn.Bounds.X) + 16, 54},   // below capsule
 				{1355, int(closeBtn.Bounds.Y) + 14}, // right of capsule
 			} {
 				if isFluentRed(pt[0], pt[1]) {
@@ -133,8 +134,8 @@ func TestWindowsCaptionControlsInsideFloatingCapsule(t *testing.T) {
 			}
 
 			// Click Minimize, Maximize (switches label to 向下还原), and Close.
-			tt.ClickAt(minBtn.Bounds.X+minBtn.Bounds.W/2, minBtn.Bounds.Y+minBtn.Bounds.H/2)
-			tt.ClickAt(maxBtn.Bounds.X+maxBtn.Bounds.W/2, maxBtn.Bounds.Y+maxBtn.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: minBtn.Bounds.X + minBtn.Bounds.W/2, Y: minBtn.Bounds.Y + minBtn.Bounds.H/2})
+			tt.ClickAt(ui.Point{X: maxBtn.Bounds.X + maxBtn.Bounds.W/2, Y: maxBtn.Bounds.Y + maxBtn.Bounds.H/2})
 			tt.Frame()
 			if !s.winMaximized {
 				t.Fatal("expected clicking Maximize button to toggle winMaximized=true")
@@ -142,7 +143,7 @@ func TestWindowsCaptionControlsInsideFloatingCapsule(t *testing.T) {
 			if _, okRestore := tt.AccessByRole(ui.RoleButton, "向下还原"); !okRestore {
 				t.Fatal("expected Maximize button label to switch to '向下还原' when maximized")
 			}
-			tt.ClickAt(closeBtn.Bounds.X+closeBtn.Bounds.W/2, closeBtn.Bounds.Y+closeBtn.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: closeBtn.Bounds.X + closeBtn.Bounds.W/2, Y: closeBtn.Bounds.Y + closeBtn.Bounds.H/2})
 			if minHits != 1 || maxHits != 1 || closeHits != 1 {
 				t.Fatalf("expected 1 click per caption button, got min=%d max=%d close=%d", minHits, maxHits, closeHits)
 			}
@@ -164,11 +165,10 @@ func TestWindowsCaptionControlsInsideFloatingCapsule(t *testing.T) {
 	}
 
 	// macOS (TitleBar.Left > 0) must NEVER render custom Windows caption buttons.
-	ttMac := ui.NewTester(sNarrow.view, 1360, 860)
-	ttMac.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
-	ttMac.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
-	ttMac.Frame()
-	if _, ok := ttMac.AccessByRole(ui.RoleButton, "最小化"); ok {
+	ttNarrow.Resize(1360, 860)
+	ttNarrow.SetTitleBar(ui.TitleBar{Height: 60, Left: 78})
+	ttNarrow.Frame()
+	if _, ok := ttNarrow.AccessByRole(ui.RoleButton, "最小化"); ok {
 		t.Fatal("macOS titlebar (bar.Left > 0) must NOT render custom Windows caption buttons")
 	}
 }

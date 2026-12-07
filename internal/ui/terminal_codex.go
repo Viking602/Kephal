@@ -1,19 +1,19 @@
 package ui
 
 import (
-	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/style"
 	"kephal/internal/terminal"
 )
 
 // Codex's history_prompt_style composites white at 16% on dark backgrounds
 // and black at 2% on light ones. Keep the tint separate from the terminal's
 // backdrop so the wallpaper remains visible through a submitted prompt.
-func (s terminalStyle) codexPromptTint() ui.Color {
+func (s terminalStyle) codexPromptTint() style.Color {
 	bg := s.background
 	if 299*int(bg.R)+587*int(bg.G)+114*int(bg.B) > 128000 {
-		return ui.RGBA(0, 0, 0, 0.02)
+		return style.RGBA(0, 0, 0, 0.02)
 	}
-	return ui.RGBA(255, 255, 255, 0.16)
+	return style.RGBA(255, 255, 255, 0.16)
 }
 
 func isCodexFallbackText(s terminal.Style) bool {
