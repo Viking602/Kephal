@@ -1772,24 +1772,37 @@ func (s *desktop) atelierTopCommandBar(bottomRestoreSeq *ui.Signal[uint64]) {
 		sideMargin float32 = 10
 		innerH     float32 = 40
 	)
+	type topbarFrame struct{ height, top, sides float32 }
+	layout := ui.NewMemo(func() topbarFrame {
+		bar := barReader.Get()
+		if bar.Left <= 0 || bar.Height <= 0 {
+			return topbarFrame{height: innerH, top: sideMargin, sides: sideMargin}
+		}
+		// On macOS Bottom is the bottom edge of the buttons. Other native
+		// captions reserve their full height.
+		trafficLights := bar.Bottom > 0 && bar.Bottom < bar.Height
+		if trafficLights && bar.Height < innerH {
+			// In AppKit's compact band the close button starts inside the
+			// usual side margin. Fit the capsule around it on both axes.
+			return topbarFrame{height: bar.Height}
+		}
+		top := (bar.Height - innerH) / 2
+		if !trafficLights {
+			top = max(2, top)
+		}
+		return topbarFrame{height: innerH, top: top, sides: sideMargin}
+	})
 
 	ui.Box().Key("atelier-cmd-topbar-wrap").Style(
 		style.Width(style.Fill),
 		style.Padding(func() style.Edges {
-			bar := barReader.Get()
-			padTop := float32(10)
-			if bar.Left > 0 && bar.Height > 0 {
-				// Center the 40px floating bar cleanly onto the macOS traffic-light axis (bar.Height / 2).
-				// With TrafficLightPosition{X: 24, Y: 23} (bar.Height == 60), padTop is exactly 10px —
-				// matching left/right/bottom/inter-card margins symmetrically.
-				padTop = max(float32(2), (bar.Height-innerH)/2)
-			}
-			return style.Pad(padTop, sideMargin, 0, sideMargin)
+			frame := layout.Get()
+			return style.Pad(frame.top, frame.sides, 0, frame.sides)
 		}),
 		style.NoShrink(true),
 	).DragWindow().Children(func() {
 		ui.Box().Key("atelier-cmd-topbar-host").Style(
-			style.Width(style.Fill), style.Height(innerH),
+			style.Width(style.Fill), style.Height(func() float32 { return layout.Get().height }),
 		).DragWindow().Children(func() {
 			// Cache the static topbar drop shadow + silk glass + optical sheen gradients +
 			// 1px border into one GPU texture so scrolling/hover/themeWave never re-shades them.
@@ -1822,7 +1835,7 @@ func (s *desktop) atelierTopCommandBar(bottomRestoreSeq *ui.Signal[uint64]) {
 					bar := barReader.Get()
 					innerLeftPad := float32(14)
 					if bar.Left > 0 {
-						innerLeftPad = max(innerLeftPad, bar.Left+12-sideMargin)
+						innerLeftPad = max(innerLeftPad, bar.Left+12-layout.Get().sides)
 					}
 					innerRightPad := float32(12)
 					if s.useCustomWindowsCaption() {
@@ -1830,7 +1843,7 @@ func (s *desktop) atelierTopCommandBar(bottomRestoreSeq *ui.Signal[uint64]) {
 						// inside the 40px-tall Radius(14) floating Liquid Glass topbar capsule.
 						innerRightPad = 6
 					} else if bar.Right > 0 {
-						innerRightPad = max(innerRightPad, bar.Right+8-sideMargin)
+						innerRightPad = max(innerRightPad, bar.Right+8-layout.Get().sides)
 					}
 					return style.Pad(0, innerRightPad, 0, innerLeftPad)
 				}),

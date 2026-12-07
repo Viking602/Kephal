@@ -40,6 +40,14 @@ func TestLongMarkdownScrollKeepsExtentAndRestoresContent(t *testing.T) {
 	if tt.HasText("Heading 000") || !tt.HasText("Heading 119") || math.Abs(float64(v.timelineScroll.MaxY()-maxY)) > 1 {
 		t.Fatalf("while moving, first=%v last=%v extent=%.1f want %.1f", tt.HasText("Heading 000"), tt.HasText("Heading 119"), v.timelineScroll.MaxY(), maxY)
 	}
+	// Cross several idle deadlines during a continuous gesture.
+	for i := range 30 {
+		v.timelineScroll.ScrollTo(0, maxY-16-float32(i%2)*2)
+		tt.Frame()
+		if tt.HasText("Heading 000") {
+			t.Fatal("a pending timer restored offscreen blocks before scrolling stopped")
+		}
+	}
 	tt.Advance(200 * time.Millisecond)
 	tt.Frame()
 	if !tt.HasText("Heading 000") || !tt.HasText("Heading 119") {

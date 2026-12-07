@@ -148,13 +148,15 @@ func TestMainWindowScrollGPU(t *testing.T) {
 		withWallpaper bool
 		activeRun     bool
 		scroll        bool
-		browserScroll bool
+		browser       bool
+		scale         float32
 	}{
-		{"SplitWorkspace_Wallpaper", true, true, false, true, false},
-		{"SinglePane_Wallpaper", false, true, false, true, false},
-		{"SplitWorkspace_NoWallpaper", true, false, false, true, false},
-		{"ActiveSpinnerIdle_Wallpaper", true, true, true, false, false},
-		{"BrowserScroll_Wallpaper", true, true, false, false, true},
+		{name: "SplitWorkspace_Wallpaper", showWorkspace: true, withWallpaper: true, scroll: true, scale: 1},
+		{name: "SinglePane_Wallpaper", withWallpaper: true, scroll: true, scale: 1},
+		{name: "SplitWorkspace_NoWallpaper", showWorkspace: true, scroll: true, scale: 1},
+		{name: "ActiveSpinnerIdle_Wallpaper", showWorkspace: true, withWallpaper: true, activeRun: true, scale: 1},
+		{name: "BrowserScroll_Wallpaper", showWorkspace: true, withWallpaper: true, browser: true, scale: 1},
+		{name: "ChatScrollBesideBrowser_Retina", showWorkspace: true, withWallpaper: true, browser: true, scroll: true, scale: 2},
 	}
 
 	for _, sc := range scenarios {
@@ -162,7 +164,7 @@ func TestMainWindowScrollGPU(t *testing.T) {
 			s, _ := buildScrollGPUBenchDesktop(t, sc.showWorkspace, sc.withWallpaper, sc.activeRun)
 			v := s.session(s.selected)
 			var benchBrowserFrame *image.RGBA
-			if sc.browserScroll {
+			if sc.browser {
 				s.browserSurface = newBrowserSurfaceHub()
 				s.setPage(wsPageBrowser)
 				pv := s.panel(s.selected)
@@ -198,7 +200,7 @@ func TestMainWindowScrollGPU(t *testing.T) {
 			}, kephalimage.GPUProbeOptions{
 				Width:     winW,
 				Height:    winH,
-				Scale:     1,
+				Scale:     sc.scale,
 				FrameRate: winHz,
 				Preferences: ui.Preferences{
 					ReduceMotion:       false,
@@ -252,11 +254,17 @@ func TestMainWindowScrollGPU(t *testing.T) {
 				lastRep         kephalimage.FrameGPUReport
 			)
 			positions := [measureFrames]int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 2}
+			startY := v.timelineScroll.Y()
 			for i := 0; i < measureFrames; i++ {
 				if sc.scroll {
-					post(func() { v.timelineScroll.ScrollTo(0, float32(positions[i])*scrollStep) })
+					scrollY := float32(positions[i]) * scrollStep
+					if sc.browser {
+						// Trackpad-sized moves with the neighbouring browser frame held still.
+						scrollY = startY + float32(i+1)*3.25
+					}
+					post(func() { v.timelineScroll.ScrollTo(0, scrollY) })
 					at += stepDT
-				} else if sc.browserScroll {
+				} else if sc.browser {
 					// Simulate a new browser frame arriving at 250Hz (4ms) during scrolling.
 					post(func() {
 						benchBrowserFrame.Pix[0] = uint8(i * 11)
@@ -330,6 +338,9 @@ func TestMainWindowScrollGPU(t *testing.T) {
 			}
 
 			// Regression guards: keep GPU scroll work lean across every mode.
+			if sc.browser && sc.scroll && v.timelineScroll.Y() <= startY {
+				t.Fatalf("chat did not scroll beside the browser: offset %.2f -> %.2f", startY, v.timelineScroll.Y())
+			}
 			if canvasRedraws != 0 {
 				t.Fatalf("[%s] expected 0 cached canvas redraws during steady scrolling/idle, got %d", sc.name, canvasRedraws)
 			}
@@ -344,7 +355,7 @@ func TestMainWindowScrollGPU(t *testing.T) {
 				t.Fatalf("[%s] active backdrop blur taps = %.2fM, expected <= 2.50M (avoid down=1 full-res blur cliffs)",
 					sc.name, float64(lastRep.BackdropTapsActive)/1e6)
 			}
-			if !sc.scroll && !sc.browserScroll {
+			if !sc.scroll && !sc.browser {
 				if avgFinal := finalDamageSum / measureFrames; avgFinal > 10.0 {
 					t.Fatalf("[%s] active spinner idle damage = %.1f%%, expected <= 10.0%% (must not cascade to whole frame)", sc.name, avgFinal)
 				}
@@ -352,7 +363,7 @@ func TestMainWindowScrollGPU(t *testing.T) {
 					t.Fatalf("[%s] active spinner idle should not trigger >1 backdrop pass, got %d", sc.name, lastRep.ActiveBackdropCount)
 				}
 			}
-			if sc.browserScroll {
+			if sc.browser && !sc.scroll {
 				if lastRep.ActiveBackdropCount != 0 {
 					t.Fatalf("[%s] browser frame update must trigger 0 backdrop passes, got %d", sc.name, lastRep.ActiveBackdropCount)
 				}

@@ -1628,7 +1628,7 @@ func (s *desktop) renderModelPickerRail(key string, width float32, catalog *ui.M
 }
 
 func (s *desktop) modelPickerRailButton(key string, label, tip func() string, active func() bool, dot func() style.Color, onClick, drawIcon func()) ui.Element {
-	btn := ui.ButtonBase().Key(key).Label(label).Selected(active).Style(
+	btn := ui.ButtonBase().Key(key).Label(label).AccessSelected(active).Style(
 		style.Width(32), style.Height(32), style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Center),
 		style.NoShrink(true), style.Cursor(style.CursorPointer),
 		s.palStyle(func(p palette) style.Attr {
@@ -1744,7 +1744,7 @@ func (s *desktop) renderModelPickerRow(p palette, opts composerPickerOpts, item 
 				}
 			})
 			row.Children(func() {
-				ui.ButtonBase().Key(key).Label(model.DisplayName).Selected(selected).Disabled(opts.ReadOnly || opts.Disabled).Style(
+				ui.ButtonBase().Key(key).Label(model.DisplayName).AccessSelected(selected).Disabled(opts.ReadOnly || opts.Disabled).Style(
 					style.Grow(1), style.Height(style.Fill), style.MinWidth(0), style.Gap(9), style.Align(style.Center), style.Justify(style.Start),
 					style.Cursor(style.CursorPointer), style.Disabled(style.Cursor(style.CursorNotAllowed)),
 				).Children(func() {

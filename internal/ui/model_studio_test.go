@@ -83,10 +83,14 @@ func TestNewSessionSendsDisplayedServiceTier(t *testing.T) {
 	}
 }
 
-func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
-	for _, appearance := range []string{"dark", "light"} {
-		t.Run(appearance, func(t *testing.T) {
-			s := nebulaDemoDesktop(appearance)
+func TestModelPickerGeometryAndAttachment(t *testing.T) {
+	for _, tc := range []struct{ theme, appearance string }{
+		{"nebula", "dark"}, {"nebula", "light"},
+		{"spring-missive", "dark"}, {"spring-missive", "light"},
+	} {
+		t.Run(tc.theme+"/"+tc.appearance, func(t *testing.T) {
+			s := nebulaDemoDesktop(tc.appearance)
+			s.prefs.Theme = tc.theme
 			s.modelPopOpen = true
 			s.modelProviderTab = "codex"
 
@@ -105,6 +109,21 @@ func TestNebulaModelPickerGeometryAndAttachment(t *testing.T) {
 			if !okCap || !okQuick || !okSearch || !okAll || !okRec || !okFreq || !okCodex || !okPlus {
 				t.Fatalf("missing picker controls: cap=%v quick=%v search=%v all=%v rec=%v freq=%v codex=%v plus=%v",
 					okCap, okQuick, okSearch, okAll, okRec, okFreq, okCodex, okPlus)
+			}
+			model, ok := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Sol")
+			if !ok {
+				t.Fatal("missing current model button")
+			}
+			if !model.Selected || !codexBtn.Selected || allBtn.Selected {
+				t.Error("expected the current model and its provider tab to be selected")
+			}
+			// Both sides of the model button's trailing edge are inside the
+			// same glass row, before the separate configuration button.
+			img := tt.Image()
+			x, y := int(model.Bounds.X+model.Bounds.W), int(model.Bounds.Y+model.Bounds.H/2)
+			left, right := img.RGBAAt(x-2, y), img.RGBAAt(x+2, y)
+			if maxRGBDelta(left, right) > 8 {
+				t.Fatalf("selected model has a separate button fill: %v beside %v", left, right)
 			}
 
 			// Picker must attach ABOVE the collapsed capsule (R-39).

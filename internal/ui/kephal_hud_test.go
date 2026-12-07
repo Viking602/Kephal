@@ -1618,6 +1618,51 @@ func TestQuotaCockpitMultiGroupCardClickSwitch(t *testing.T) {
 	}
 }
 
+func maxRGBDelta(a, b color.RGBA) float32 {
+	return max(
+		absF32(float32(a.R)-float32(b.R)),
+		absF32(float32(a.G)-float32(b.G)),
+		absF32(float32(a.B)-float32(b.B)),
+	)
+}
+
+func TestFloatingTopbarTracksNativeWindowButtons(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-CN"
+	tt, _ := newUITesterWithContext(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	for _, tc := range []struct {
+		bar       ui.TitleBar
+		axisY     float32
+		closeLeft int
+	}{
+		{ui.TitleBar{Height: 60, Left: 84, Bottom: 37}, 30, 24},
+		{ui.TitleBar{Height: 32, Left: 69, Bottom: 23}, 16, 9},
+		{ui.TitleBar{Height: 32, Left: 70, Bottom: 32}, 22, 0}, // Full-height native caption.
+		{ui.TitleBar{}, 30, 0},                                 // Full screen, with the native controls hidden.
+	} {
+		tt.SetTitleBar(tc.bar)
+		tt.Frame()
+		button, ok := tt.AccessByRole(ui.RoleButton, "桌面")
+		if !ok {
+			t.Fatal("missing desktop button")
+		}
+		if center := button.Bounds.Y + button.Bounds.H/2; absF32(center-tc.axisY) > 0.5 {
+			t.Errorf("title bar %+v: button center %.1f, want %.1f", tc.bar, center, tc.axisY)
+		}
+		if tc.closeLeft > 0 {
+			// Both sides of the native close button sit inside the glass.
+			img := tt.Image()
+			y := int(tc.axisY)
+			if maxRGBDelta(img.RGBAAt(tc.closeLeft, y), img.RGBAAt(tc.closeLeft+14, y)) > 5 {
+				t.Errorf("title bar %+v: capsule edge crosses the close button", tc.bar)
+			}
+		}
+	}
+}
+
 func TestFloatingCapsuleTopbarAndCompactQuotaPill(t *testing.T) {
 	now := time.Now().UTC()
 	for _, tc := range []struct {
