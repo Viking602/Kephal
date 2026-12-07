@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -587,5 +588,82 @@ func TestSidebarAppliesDAGRunUpdateDuringInFlightRefresh(t *testing.T) {
 	}
 	if len(d.runs) != 1 || d.runs[0].State != string(tern.RunCompleted) || !tt.HasText("DAG 编排运行 · 0") {
 		t.Fatalf("panel kept the state read before the update; runs=%+v texts=%v", d.runs, tt.Texts())
+	}
+}
+
+// A terminal that exits while a tern.status call is in flight must leave the
+// sidebar: that call was answered before the exit, so a forced refresh asked
+// for in the meantime has to run once it returns.
+func TestTernStatusRefreshRequestedDuringInFlightCallIsNotDropped(t *testing.T) {
+	s := dagTreeFixture()
+	tabs := s.workbench.ternStatus.Tabs
+	gone := app.TernTab{BlockID: "vpty-exited", Title: "已退出终端", AgentKind: "shell", Live: true}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	listener, err := ipc.Listen(dir)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	var mu sync.Mutex
+	calls := 0
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = ipc.Serve(ctx, listener, func(_ context.Context, req ipc.Request) (any, error) {
+			if req.Method != "tern.status" {
+				return nil, nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			calls++
+			if calls == 1 {
+				return app.TernStatus{Tabs: append(slices.Clone(tabs), gone)}, nil
+			}
+			return app.TernStatus{Tabs: tabs}, nil
+		})
+	}()
+	defer func() {
+		cancel()
+		_ = listener.Close()
+		<-served
+	}()
+
+	tt, post := newTesterWithPost(func() { s.initViewReactive(ui.Current()) }, 280, 420)
+	s.ctx = ctx
+	s.client = ipc.Client{DataDir: dir}
+	s.writes = make(chan func(context.Context), 8)
+	s.postOverride = post
+	tt.Frame()
+
+	post(func() { s.refreshTernStatusForce(true) })
+	tt.Frame()
+	var inFlight func(context.Context)
+	select {
+	case inFlight = <-s.writes:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for tern.status")
+	}
+	// The PTY exits while the call is in flight, and the exit handler asks for
+	// a refresh. The daemon had already read the tab as live.
+	post(func() { s.refreshTernStatus() })
+	tt.Frame()
+	inFlight(ctx)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		select {
+		case fn := <-s.writes:
+			fn(ctx)
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	for _, tb := range s.terminalSidebarDAGTree().topTabs {
+		if tb.BlockID == gone.BlockID {
+			t.Fatalf("exited terminal still in the sidebar; tern.status calls=%d tabs=%+v", calls, s.workbench.ternStatus.Tabs)
+		}
 	}
 }
