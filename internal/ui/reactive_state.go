@@ -1164,8 +1164,15 @@ func (s *desktop) bumpSandbox() {
 	rev.Set(rev.Peek() + 1)
 }
 
+func sameThreadExcludingDraft(a, b domain.Thread) bool {
+	a.Draft, b.Draft = "", ""
+	a.DraftDelegations, b.DraftDelegations = nil, nil
+	return reflect.DeepEqual(a, b)
+}
+
 func (s *desktop) syncSnapshotSignals(prev, next domain.Snapshot) {
 	rx := s.rxInit()
+	changed := false
 	if !slices.EqualFunc(prev.Projects, next.Projects, func(a, b domain.Project) bool {
 		return a.ID == b.ID && a.Name == b.Name && a.Path == b.Path && a.GitRoot == b.GitRoot &&
 			a.Archived == b.Archived && a.Pinned == b.Pinned && a.DefaultRuntime == b.DefaultRuntime &&
@@ -1173,21 +1180,28 @@ func (s *desktop) syncSnapshotSignals(prev, next domain.Snapshot) {
 			a.WorkspaceMode == b.WorkspaceMode
 	}) {
 		rx.projects.Set(next.Projects)
+		changed = true
 	}
-	if !reflect.DeepEqual(prev.Threads, next.Threads) {
+	if !slices.EqualFunc(prev.Threads, next.Threads, sameThreadExcludingDraft) {
 		rx.threads.Set(next.Threads)
+		changed = true
 	}
 	if !slices.EqualFunc(prev.Runs, next.Runs, sameTimelineRun) {
 		rx.runs.Set(next.Runs)
 		rx.runsRev.Set(s.runsRevision)
+		changed = true
 	}
 	if !slices.Equal(prev.Approvals, next.Approvals) {
 		rx.approvals.Set(next.Approvals)
+		changed = true
 	}
 	if !slices.Equal(prev.Tasks, next.Tasks) {
 		rx.tasks.Set(next.Tasks)
+		changed = true
 	}
-	bumpU64(rx.snapshotRev)
+	if changed || prev.BrowserRevision != next.BrowserRevision {
+		bumpU64(rx.snapshotRev)
+	}
 }
 
 // --- Per-session fine-grained signals ---

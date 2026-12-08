@@ -2084,12 +2084,25 @@ func (s *desktop) sidebar(compact bool) {
 											})
 										}
 									})
-									ui.For(func() []domain.Thread {
-										return inboxMemo.Get().running
-									}, func(th domain.Thread) string {
-										return th.ID
-									}, func(thread domain.Thread) {
-										s.sidebarRunningCard(s.palPeek(), thread, c.Now())
+									type sbRunCardKey struct {
+										id      string
+										title   string
+										runtime string
+									}
+									runningKeysMemo := ui.NewMemoFunc(func() []sbRunCardKey {
+										ths := inboxMemo.Get().running
+										out := make([]sbRunCardKey, len(ths))
+										for i, th := range ths {
+											out[i] = sbRunCardKey{id: th.ID, title: th.Title, runtime: th.Runtime}
+										}
+										return out
+									}, slices.Equal)
+									ui.For(runningKeysMemo, func(k sbRunCardKey) string {
+										return k.id
+									}, func(k sbRunCardKey) {
+										if thread, ok := s.thread(k.id); ok {
+											s.sidebarRunningCard(s.palPeek(), thread, c.Now())
+										}
 									})
 									ui.Show(func() bool { return len(inboxMemo.Get().idle) > 0 }, func() {
 										ui.Row().Key("sb-hdr-sessions").Style(
@@ -2106,12 +2119,13 @@ func (s *desktop) sidebar(compact bool) {
 										})
 									})
 								})
-								ui.For(func() []domain.Thread {
-									return inboxMemo.Get().idle
-								}, func(th domain.Thread) string {
-									return th.ID
-								}, func(thread domain.Thread) {
-									s.sessionCard(thread)
+								idleIDsMemo := ui.NewMemoFunc(func() []string {
+									return threadIDsOf(inboxMemo.Get().idle)
+								}, slices.Equal)
+								ui.For(idleIDsMemo, func(id string) string {
+									return id
+								}, func(threadID string) {
+									s.sessionCard(threadID)
 								})
 							})
 						})
@@ -3196,16 +3210,23 @@ func (s *desktop) splitInboxThreads(query string) (active, settled []domain.Thre
 
 func (s *desktop) threadContextMenu(target ui.Element, t domain.Thread, branch string, settled bool) {
 	rx := s.rxInit()
+	threadID := t.ID
+	curThread := func() domain.Thread {
+		if live, ok := s.thread(threadID); ok {
+			return live
+		}
+		return t
+	}
 	items := func() []overlay.MenuItem {
 		_ = rx.language.Get()
 		_ = rx.projects.Get()
 		_ = rx.filterProject.Get()
 		_ = rx.prefsRev.Get()
 		_ = rx.titleGenRev.Get()
-		return s.threadMenuItems(t, branch, settled)
+		return s.threadMenuItems(curThread(), branch, settled)
 	}
 	liquidContextMenu(target, items, s.pal, s.themeWaveActive, func(key string) {
-		s.handleThreadMenu(key, t, branch, settled)
+		s.handleThreadMenu(key, curThread(), branch, settled)
 	})
 }
 
@@ -3350,29 +3371,50 @@ func displayThreadBranch(t domain.Thread, proj domain.Project) string {
 	return b
 }
 
-func (s *desktop) sessionCard(t domain.Thread) {
+func (s *desktop) sessionCard(threadID string) {
 	c := ui.Current()
 	rx := s.rxInit()
+	lookupThread := func() domain.Thread {
+		t, _ := s.thread(threadID)
+		return t
+	}
+	cardMeta := ui.NewMemo(func() struct {
+		projectID string
+		title     string
+		branch    string
+		runtime   string
+		taskID    string
+	} {
+		_ = rx.threads.Get()
+		t := lookupThread()
+		return struct {
+			projectID string
+			title     string
+			branch    string
+			runtime   string
+			taskID    string
+		}{projectID: t.ProjectID, title: t.Title, branch: t.Branch, runtime: t.Runtime, taskID: t.TaskID}
+	})
 	selected := ui.NewMemo(func() bool {
-		return rx.selectedSel.Is(t.ID) && !rx.composingNew.Get() && rx.workbenchMode.Get() == workbenchSessions
+		return rx.selectedSel.Is(threadID) && !rx.composingNew.Get() && rx.workbenchMode.Get() == workbenchSessions
 	})
 	hovered := ui.NewSignal(false)
 	projMemo := ui.NewMemoFunc(func() domain.Project {
-		return s.projectForReactive(t.ProjectID)
+		return s.projectForReactive(cardMeta.Get().projectID)
 	}, func(a, b domain.Project) bool {
 		return a.ID == b.ID && a.Name == b.Name && a.Branch == b.Branch && a.Path == b.Path && a.Icon == b.Icon
 	})
 	stateMemo := ui.NewMemo(func() domain.State {
-		return s.threadStateReactive(t.ID)
+		return s.threadStateReactive(threadID)
 	})
 	relTime := ui.NewMemo(func() string {
 		_ = rx.runsRev.Get()
 		_ = rx.language.Get()
-		return s.formatRelativeTime(c.Now(), s.threadActivityTime(t.ID))
+		return s.formatRelativeTime(c.Now(), s.threadActivityTime(threadID))
 	})
 
 	actionClicked := false
-	card := ui.ButtonBase().Key(t.ID).Label(t.Title).Style(
+	card := ui.ButtonBase().Key(threadID).Label(func() string { return cardMeta.Get().title }).Style(
 		style.Direction(style.Vertical),
 		style.Align(style.Stretch),
 		style.Justify(style.Start),
@@ -3469,15 +3511,16 @@ func (s *desktop) sessionCard(t domain.Thread) {
 						ui.Dynamic(func() {
 							p := s.pal()
 							_ = rx.runsRev.Get()
+							t := lookupThread()
 							cardMode := orbWorking
-							if activeRun, ok := s.active(t.ID); ok {
+							if activeRun, ok := s.active(threadID); ok {
 								var hist []domain.Entry
-								if sv := s.sessions[t.ID]; sv != nil {
+								if sv := s.sessions[threadID]; sv != nil {
 									hist = sv.history
 								}
 								cardMode = inferActiveOrbMode(hist, activeRun.ID, activeRun.State)
 							}
-							thinkingLogoOrb("card-orb-"+t.ID, cardMode, 16, true, thinkingLogoSpec{
+							thinkingLogoOrb("card-orb-"+threadID, cardMode, 16, true, thinkingLogoSpec{
 								Brand:     modelBrandSlug(t.Runtime, s.effectiveThreadModel(t)),
 								Effort:    s.effectiveThreadEffort(t),
 								Dark:      p.Dark,
@@ -3499,7 +3542,7 @@ func (s *desktop) sessionCard(t domain.Thread) {
 						)
 					})
 				case cardStatusArchive:
-					settleBtn := ui.ButtonBase().Key("settle-"+t.ID).Label(s.trSig("Archive session")).Style(
+					settleBtn := ui.ButtonBase().Key("settle-"+threadID).Label(s.trSig("Archive session")).Style(
 						style.Height(20), style.Padding(0, 6), style.Gap(3), style.Radius(6),
 						style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
 						style.Dynamic(func() style.Attr {
@@ -3521,7 +3564,9 @@ func (s *desktop) sessionCard(t domain.Thread) {
 					overlay.Tooltip(settleBtn, s.trSig("Archive session"), overlay.TooltipProps{})
 					settleBtn.OnClick(func() {
 						actionClicked = true
-						s.confirmArchiveThread(t)
+						if curT := lookupThread(); curT.ID != "" {
+							s.confirmArchiveThread(curT)
+						}
 					})
 				default:
 					ui.Show(func() bool { return stateMemo.Get() == domain.Failed }, func() {
@@ -3545,7 +3590,7 @@ func (s *desktop) sessionCard(t domain.Thread) {
 		})
 
 		// Row 2: Crisp Thread Title
-		ui.Text(t.Title).Style(
+		ui.Text(func() string { return cardMeta.Get().title }).Style(
 			style.FontSize(13), style.FontWeight(480),
 			style.TextColor(func() style.Color {
 				p := s.pal()
@@ -3560,7 +3605,8 @@ func (s *desktop) sessionCard(t domain.Thread) {
 		// Row 3: Branch Name or Local Folder (+ optional Task pill) | Full-color AI Brand Logo
 		ui.Row().Style(style.Width(style.Fill), style.Height(18), style.Align(style.Center), style.Gap(6)).Children(func() {
 			branchMemo := ui.NewMemo(func() string {
-				return displayThreadBranch(t, projMemo.Get())
+				_ = cardMeta.Get()
+				return displayThreadBranch(lookupThread(), projMemo.Get())
 			})
 			ui.Row().Style(style.Align(style.Center), style.Gap(4), style.MinWidth(0)).Children(func() {
 				ui.Icon(func() *ui.SVG {
@@ -3585,7 +3631,7 @@ func (s *desktop) sessionCard(t domain.Thread) {
 					style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0),
 				)
 			})
-			if t.TaskID != "" {
+			ui.Show(func() bool { return cardMeta.Get().taskID != "" }, func() {
 				ui.Text(s.trSig("Task")).Style(
 					style.FontSize(10), style.FontWeight(580),
 					style.TextColor(func() style.Color { return s.pal().Accent }),
@@ -3593,14 +3639,16 @@ func (s *desktop) sessionCard(t domain.Thread) {
 					style.Background(func() style.Color { return s.pal().AccentSurface }),
 					style.SingleLine(true), style.NoShrink(true),
 				)
-			}
+			})
 			ui.Spacer()
-			ui.Show(func() bool { return s.pal().Nebula }, func() {
-				ui.DynamicOn(func() bool { return s.pal().Dark }, func(dark bool) {
-					agentTileBadge(t.Runtime, dark, 16, false)
+			ui.DynamicOn(func() string { return cardMeta.Get().runtime }, func(rt string) {
+				ui.Show(func() bool { return s.pal().Nebula }, func() {
+					ui.DynamicOn(func() bool { return s.pal().Dark }, func(dark bool) {
+						agentTileBadge(rt, dark, 16, false)
+					})
+				}, func() {
+					runtimeLogo(rt, 15)
 				})
-			}, func() {
-				runtimeLogo(t.Runtime, 15)
 			})
 		})
 	})
@@ -3610,16 +3658,19 @@ func (s *desktop) sessionCard(t domain.Thread) {
 			actionClicked = false
 			return
 		}
-		s.selectThread(t)
-		s.syncAfterSelectThread()
-		s.setNarrowPage(1)
+		if curT := lookupThread(); curT.ID != "" {
+			s.selectThread(curT)
+			s.syncAfterSelectThread()
+			s.setNarrowPage(1)
+		}
 	})
 
-	rawBranch := strings.TrimSpace(t.Branch)
+	curT := lookupThread()
+	rawBranch := strings.TrimSpace(curT.Branch)
 	if rawBranch == "" {
-		rawBranch = strings.TrimSpace(s.projectFor(t.ProjectID).Branch)
+		rawBranch = strings.TrimSpace(s.projectFor(curT.ProjectID).Branch)
 	}
-	s.threadContextMenu(card, t, rawBranch, false)
+	s.threadContextMenu(card, curT, rawBranch, false)
 }
 
 func (s *desktop) empty(title, body, actionLabel func() string, run func()) {
