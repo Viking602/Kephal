@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"kephal/internal/ipc"
 	"kephal/internal/store"
 	"kephal/internal/terminal"
+	"kephal/internal/tern"
 )
 
 func frameText(f terminal.Frame) string {
@@ -468,4 +470,77 @@ func TestCLITerminalOSC7577RestoreAndThreadResumeStatus(t *testing.T) {
 	if exists, ok := stRaw.(bool); !ok || !exists {
 		t.Fatalf("expected terminal.status == true for persisted OSC 7577 thread resume record, got %v (%T)", stRaw, stRaw)
 	}
+}
+
+func TestBuiltinPlainShellTitleAndLiveLocationSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	workDir := filepath.Join(dir, "shark-cmdb")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatalf("mkdir workDir: %v", err)
+	}
+	nextDir := filepath.Join(dir, "akivili-next")
+	if err := os.MkdirAll(nextDir, 0o755); err != nil {
+		t.Fatalf("mkdir nextDir: %v", err)
+	}
+
+	rtSettings := domain.DefaultRuntimeSettings()
+	rtSettings.CLITerminal = domain.CLITerminalConfig{
+		Host:            domain.CLITermHostBuiltin,
+		Shell:           domain.CLIShellCustom,
+		CustomShellPath: "/bin/sh",
+	}
+	if err := SaveRuntimeSettings(dir, rtSettings); err != nil {
+		t.Fatalf("SaveRuntimeSettings: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	db, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+
+	a, err := New(ctx, dir, db, nil, cancel)
+	if err != nil {
+		t.Fatalf("New app: %v", err)
+	}
+	defer func() {
+		cancel()
+		a.Wait()
+	}()
+
+	// Passing legacy "SHELL CLI" for a plain shell tab must normalize to the directory basename.
+	tab, err := a.spawnCLITab(ctx, tern.SpawnParams{
+		Name:          "SHELL CLI",
+		AgentKind:     "shell",
+		Cwd:           workDir,
+		HostOverride:  domain.CLITermHostBuiltin,
+		ShellOverride: domain.CLIShellCustom,
+	})
+	if err != nil {
+		t.Fatalf("spawnCLITab: %v", err)
+	}
+	if tab.Title != "shark-cmdb" {
+		t.Fatalf("expected plain shell title 'shark-cmdb', got %q", tab.Title)
+	}
+
+	// Emitting OSC 7 and a remote prompt updates LiveCwd and LiveLocation in cliStatus().
+	if ok, err := a.cliTerms.sendInput(tern.SendParams{
+		BlockID: tab.BlockID,
+		Kind:    "text",
+		Value:   fmt.Sprintf("printf '\\033]7;file://%s\\007[maintain@shark-26-73 ~]$ '\n", nextDir),
+	}); !ok || err != nil {
+		t.Fatalf("sendInput: ok=%v err=%v", ok, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, serr := a.cliStatus(ctx)
+		if serr == nil && len(st.Tabs) == 1 && st.Tabs[0].LiveCwd == nextDir && st.Tabs[0].LiveLocation == "maintain@shark-26-73:~" {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	st, _ := a.cliStatus(ctx)
+	t.Fatalf("expected cliStatus to reflect live Cwd=%q and LiveLocation='maintain@shark-26-73:~', got %+v", nextDir, st.Tabs)
 }

@@ -150,6 +150,27 @@ func liveText[S ui.StringValue, B1 ui.BoolValue, B2 ui.BoolValue](key string, te
 	return el
 }
 
+// applySettlingShimmerMask smoothly winds down an active shimmer highlight on a
+// settled text element in lockstep with the shared live shimmer clock as settle
+// progresses 0 → 1, clearing the mask completely at rest (0 FPS / 0 mask cost).
+func applySettlingShimmerMask(el ui.Element, settle *ui.Animated) {
+	if settle == nil {
+		return
+	}
+	c := ui.Current()
+	ui.Watch(settle.Get, func(raw, _ float32) {
+		if !el.Valid() {
+			return
+		}
+		a := 1 - ui.EaseInOut(clamp01(raw))
+		if a <= 0.002 || raw >= 0.999 {
+			el.Mask()
+			return
+		}
+		el.Mask(ui.Mask{Image: liveShimmerMask(liveShimmerPhaseAt(c.Now()), a)})
+	})
+}
+
 // liveBreathAt computes the shared breathing opacity at a specific wall-clock instant
 // without triggering a full view rebuild (suitable for paint-only Draw callbacks).
 func liveBreathAt(now time.Time) float32 {

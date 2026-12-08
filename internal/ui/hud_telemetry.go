@@ -987,7 +987,7 @@ func (s *desktop) modelContextWindowRow(threadID string, threadMemo *ui.Memo[dom
 							size := sz
 							label := formatCompactContext(size)
 							selected := size == current
-							option := ui.ButtonBase().Key("context-window-"+label).Label(label).Selected(selected).
+							option := ui.ButtonBase().Key("context-window-"+label).Label(label).AccessSelected(selected).
 								Style(
 									style.Grow(1), style.Height(24), style.Padding(0, 6),
 									style.Align(style.Center), style.Justify(style.Center),
@@ -1956,14 +1956,42 @@ func (s *desktop) sidebarRunningCard(p palette, t domain.Thread, now time.Time) 
 	prefersReducedMotion := func() bool { return s.reduceMotionIn(viewCtx) }
 	_ = p
 	rx := s.rxInit()
-	sv := s.sessions[t.ID]
+	threadID := t.ID
+	lookupThread := func() domain.Thread {
+		if live, ok := s.thread(threadID); ok {
+			return live
+		}
+		return t
+	}
+	type runThreadMeta struct {
+		title     string
+		runtime   string
+		model     string
+		effort    domain.EffortLevel
+		projectID string
+		branch    string
+	}
+	threadMeta := ui.NewMemo(func() runThreadMeta {
+		_ = rx.threads.Get()
+		_ = rx.projects.Get()
+		cur := lookupThread()
+		return runThreadMeta{
+			title:     cur.Title,
+			runtime:   cur.Runtime,
+			model:     cur.Model,
+			effort:    cur.Effort,
+			projectID: cur.ProjectID,
+			branch:    s.threadRawBranch(cur),
+		}
+	})
+	sv := s.sessions[threadID]
 	var vrx *sessionSignals
 	if sv != nil {
 		vrx = sv.rxInit()
 	}
 	liveTick := ui.NewSignal[uint64](0)
 	isSelected := func() bool {
-		return rx.selectedSel.Is(t.ID)
+		return rx.selectedSel.Is(threadID)
 	}
 
 	type runningMeta struct {
@@ -1980,27 +2008,29 @@ func (s *desktop) sidebarRunningCard(p palette, t domain.Thread, now time.Time) 
 		_ = rx.approvals.Get()
 		_ = rx.settingsRev.Get()
 		_ = rx.language.Get()
+		_ = threadMeta.Get()
 		_ = liveTick.Get()
 		if vrx != nil {
 			_ = vrx.historyRev.Get()
 		}
+		cur := lookupThread()
 		curNow := now
 		if liveTick.Peek() > 0 {
 			curNow = time.Now()
 		}
-		relTime := s.formatRelativeTime(curNow, s.threadActivityTime(t.ID))
-		sbEffort := s.effectiveThreadEffort(t)
+		relTime := s.formatRelativeTime(curNow, s.threadActivityTime(threadID))
+		sbEffort := s.effectiveThreadEffort(cur)
 		sbMode := orbWorking
-		activeRun, hasActive := s.active(t.ID)
+		activeRun, hasActive := s.active(threadID)
 		if hasActive {
 			var hist []domain.Entry
-			if curSV := s.sessions[t.ID]; curSV != nil {
+			if curSV := s.sessions[threadID]; curSV != nil {
 				hist = curSV.history
 			}
 			sbMode = inferActiveOrbMode(hist, activeRun.ID, activeRun.State)
 		}
 		for _, a := range s.snapshot.Approvals {
-			if a.ThreadID == t.ID {
+			if a.ThreadID == threadID {
 				sbMode = orbWaiting
 				break
 			}
@@ -2012,7 +2042,7 @@ func (s *desktop) sidebarRunningCard(p palette, t domain.Thread, now time.Time) 
 			planMeta string
 			ticking  bool
 		)
-		if curSV := s.sessions[t.ID]; curSV != nil {
+		if curSV := s.sessions[threadID]; curSV != nil {
 			if ps, ok := s.sessionPlan(curSV); ok {
 				hasPlan = true
 				planPct = (float32(ps.DoneCount) + 0.35) * 100 / float32(ps.TotalSteps)
@@ -2055,7 +2085,7 @@ func (s *desktop) sidebarRunningCard(p palette, t domain.Thread, now time.Time) 
 			relTime:  relTime,
 			ticking:  ticking,
 			sbEffort: sbEffort,
-			sbPhase:  s.threadOrbPhase(t, domain.Running),
+			sbPhase:  s.threadOrbPhase(cur, domain.Running),
 		}
 	})
 
@@ -2070,12 +2100,7 @@ func (s *desktop) sidebarRunningCard(p palette, t domain.Thread, now time.Time) 
 		ui.OnCleanup(cancel)
 	})
 
-	rawBranch := strings.TrimSpace(t.Branch)
-	if rawBranch == "" {
-		rawBranch = strings.TrimSpace(s.projectFor(t.ProjectID).Branch)
-	}
-
-	card := ui.ButtonBase().Key(t.ID).Label(t.Title).Style(
+	card := ui.ButtonBase().Key(threadID).Label(func() string { return threadMeta.Get().title }).Style(
 		style.Direction(style.Vertical), style.Align(style.Stretch), style.Justify(style.Start),
 		style.Width(style.Fill), style.Padding(8, 10, 8, 10), style.Gap(5), style.Radius(8),
 		style.Cursor(style.CursorPointer), style.BorderWidth(1), style.Overflow(style.Clip),
@@ -2103,25 +2128,28 @@ func (s *desktop) sidebarRunningCard(p palette, t domain.Thread, now time.Time) 
 		// Row 1 (fixed 22px): Live Brand 3D Thinking Orb + Title + elapsed/relative time
 		ui.Row().Style(style.Width(style.Fill), style.Height(22), style.Align(style.Center), style.Gap(7)).Children(func() {
 			type orbSig struct {
-				phase  orbPhase
-				effort domain.EffortLevel
-				dark   bool
-				rm     bool
+				runtime string
+				phase   orbPhase
+				effort  domain.EffortLevel
+				dark    bool
+				rm      bool
 			}
 			orbSigMemo := ui.NewMemo(func() orbSig {
 				m := metaMemo.Get()
+				tm := threadMeta.Get()
 				pal := s.pal()
 				return orbSig{
-					phase:  m.sbPhase,
-					effort: m.sbEffort,
-					dark:   pal.Dark,
-					rm:     prefersReducedMotion() || s.prefs.ReduceMotion,
+					runtime: tm.runtime,
+					phase:   m.sbPhase,
+					effort:  m.sbEffort,
+					dark:    pal.Dark,
+					rm:      prefersReducedMotion() || s.prefs.ReduceMotion,
 				}
 			})
 			ui.Dynamic(func() {
 				os := orbSigMemo.Get()
 				pal := s.palPeek()
-				agentOrb("sb-run-orb-"+t.ID, t.Runtime, os.phase, 18, true, agentOrbOpts{
+				agentOrb("sb-run-orb-"+threadID, os.runtime, os.phase, 18, true, agentOrbOpts{
 					Effort:       os.effort,
 					Dark:         os.dark,
 					Theme:        pal,
@@ -2130,7 +2158,7 @@ func (s *desktop) sidebarRunningCard(p palette, t domain.Thread, now time.Time) 
 					StartMark:    true,
 				}, card, 20, 19)
 			})
-			ui.Text(t.Title).Style(
+			ui.Text(func() string { return threadMeta.Get().title }).Style(
 				style.FontSize(12.5), style.FontWeight(580),
 				style.TextColor(s.palColor(func(pal palette) style.Color { return pal.Text })),
 				style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
@@ -2146,7 +2174,7 @@ func (s *desktop) sidebarRunningCard(p palette, t domain.Thread, now time.Time) 
 
 		// Row 2 (fixed 18px): Crisp monochrome track bar + status + vendor logo
 		ui.Row().Style(style.Width(style.Fill), style.Height(18), style.Align(style.Center), style.Gap(7)).Children(func() {
-			track := ui.Box().Key("run-track-"+t.ID).Style(style.Width(46), style.Height(3.5), style.NoShrink(true))
+			track := ui.Box().Key("run-track-"+threadID).Style(style.Width(46), style.Height(3.5), style.NoShrink(true))
 			pctAnim := ui.NewAnimated(metaMemo.Peek().planPct, hudRibbonAnim)
 			ui.Watch(func() float32 {
 				return metaMemo.Get().planPct
@@ -2190,11 +2218,16 @@ func (s *desktop) sidebarRunningCard(p palette, t domain.Thread, now time.Time) 
 				style.TextColor(s.palColor(func(pal palette) style.Color { return pal.TextMuted })),
 				style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
 			)
-			runtimeLogo(t.Runtime, 14)
+			ui.DynamicOn(func() string { return threadMeta.Get().runtime }, func(rt string) {
+				runtimeLogo(rt, 14)
+			})
 		})
 	}).OnClick(func() {
-		s.selectThread(t)
-		s.setNarrowPage(1)
+		if cur := lookupThread(); cur.ID != "" {
+			s.selectThread(cur)
+			s.setNarrowPage(1)
+		}
 	})
-	s.threadContextMenu(card, t, rawBranch, false)
+	cur := lookupThread()
+	s.threadContextMenu(card, cur, s.threadRawBranch(cur), false)
 }

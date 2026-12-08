@@ -1162,7 +1162,14 @@ func isOfficialAnthropicBaseURL(raw string) bool {
 // `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY` for official
 // Anthropic API) / `ANTHROPIC_CUSTOM_HEADERS` / tier fallback env overrides without
 // mutating global host `~/.claude` settings.
-func (Codec) ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConfig, providers []domain.CustomModelProvider) (domain.Thread, []domain.EnvVar, []string, string) {
+func (c Codec) ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConfig, providers []domain.CustomModelProvider) (domain.Thread, []domain.EnvVar, []string, string) {
+	return c.ResolveCustomModelExecutionWithProxy(t, cfg, providers, "", "")
+}
+
+// ResolveCustomModelExecutionWithProxy extends ResolveCustomModelExecution to route
+// OAuth-authenticated custom providers through Kephal's local loopback proxy so
+// short-lived OAuth tokens refresh automatically without leaking to subprocess envs.
+func (Codec) ResolveCustomModelExecutionWithProxy(t domain.Thread, cfg domain.RuntimeConfig, providers []domain.CustomModelProvider, proxyBaseURL, proxyToken string) (domain.Thread, []domain.EnvVar, []string, string) {
 	selected := strings.TrimSpace(t.Model)
 	if selected == "" {
 		selected = strings.TrimSpace(cfg.Model)
@@ -1180,6 +1187,10 @@ func (Codec) ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConf
 	if low := strings.ToLower(effURL); strings.HasSuffix(low, "/v1/messages") {
 		effURL = strings.TrimRight(effURL[:len(effURL)-len("/v1/messages")], "/")
 	}
+	useOAuthProxy := prov.UsesOAuth() && strings.TrimSpace(proxyBaseURL) != "" && strings.TrimSpace(proxyToken) != ""
+	if useOAuthProxy {
+		effURL = strings.TrimRight(strings.TrimSpace(proxyBaseURL), "/") + "/_kephal/provider/" + prov.ID + "/" + string(domain.ProviderAPIAnthropic)
+	}
 	eff := t
 	eff.Model = entry.ID
 	var extra []domain.EnvVar
@@ -1187,12 +1198,17 @@ func (Codec) ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConf
 		extra = append(extra, domain.EnvVar{Key: "ANTHROPIC_BASE_URL", Value: effURL})
 	}
 	strip := append([]string(nil), claudeConflictingCloudSwitches...)
-	apiKey := agent.ResolveAPIKeyRef(prov.APIKey, claudeEnv(cfg.Env))
-	if isMagpie {
-		apiKey = domain.ResolveMagpieAuthToken(apiKey, "claude")
+	apiKey := ""
+	if useOAuthProxy {
+		apiKey = strings.TrimSpace(proxyToken)
+	} else {
+		apiKey = agent.ResolveAPIKeyRef(prov.APIKey, claudeEnv(cfg.Env))
+		if isMagpie {
+			apiKey = domain.ResolveMagpieAuthToken(apiKey, "claude")
+		}
 	}
 	if apiKey != "" {
-		if !isMagpie && isOfficialAnthropicBaseURL(effURL) {
+		if !isMagpie && !useOAuthProxy && isOfficialAnthropicBaseURL(effURL) {
 			extra = append(extra, domain.EnvVar{Key: "ANTHROPIC_API_KEY", Value: apiKey})
 			strip = append(strip, "ANTHROPIC_AUTH_TOKEN")
 		} else {
@@ -1208,21 +1224,27 @@ func (Codec) ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConf
 			userPinned[k] = true
 		}
 	}
-	if !isOfficialAnthropicBaseURL(effURL) || isMagpie {
+	if !isOfficialAnthropicBaseURL(effURL) || isMagpie || useOAuthProxy {
 		for _, tierKey := range claudeTierFallbackEnvKeys {
 			if !userPinned[tierKey] {
 				extra = append(extra, domain.EnvVar{Key: tierKey, Value: entry.ID})
 			}
 		}
 	}
-	if len(prov.Headers) > 0 {
-		lines := make([]string, 0, len(prov.Headers))
+	if len(prov.Headers) > 0 || useOAuthProxy {
+		lines := make([]string, 0, len(prov.Headers)+1)
 		for k, v := range prov.Headers {
 			kk := strings.TrimSpace(k)
 			vv := strings.TrimSpace(v)
 			if kk != "" && vv != "" {
+				if useOAuthProxy && strings.EqualFold(kk, "X-Kephal-Proxy-Token") {
+					continue
+				}
 				lines = append(lines, kk+": "+vv)
 			}
+		}
+		if useOAuthProxy {
+			lines = append(lines, "X-Kephal-Proxy-Token: "+strings.TrimSpace(proxyToken))
 		}
 		if len(lines) > 0 {
 			// Deterministic ordering keeps launch signatures stable across turns.

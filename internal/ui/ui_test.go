@@ -29,6 +29,7 @@ import (
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
 )
 
 func demoDesktop() *desktop {
@@ -4029,5 +4030,90 @@ func TestCodexNonBlockingAskUIAndSteerSubmission(t *testing.T) {
 	tt.Frame()
 	if got := pendingAsyncUserInputEntries(v); len(got) != 0 {
 		t.Fatalf("expected older async_user_input before Kind=input retired, got %+v", got)
+	}
+}
+
+func TestSidebarRunningCardAndContextMenuStayFresh(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "en"
+	now := time.Now().UTC()
+	th := domain.Thread{
+		ID:        "th-live-meta",
+		ProjectID: "proj-1",
+		Title:     "Initial Running Title",
+		Runtime:   "codex",
+		Model:     "gpt-5.4",
+		Effort:    domain.EffortMedium,
+		Branch:    "",
+	}
+	s.snapshot.Projects = []domain.Project{{ID: "proj-1", Name: "Demo", Path: "/tmp/demo", Branch: ""}}
+	s.snapshot.Threads = []domain.Thread{th}
+	s.snapshot.Runs = []domain.Run{{
+		ID:        "run-live-meta",
+		ThreadID:  th.ID,
+		Kind:      "agent",
+		State:     domain.Running,
+		StartedAt: now.Add(-5 * time.Second),
+	}}
+	s.selected = th.ID
+
+	// Initially neither thread nor project has a branch -> copy-branch hidden.
+	if got := s.threadRawBranch(th); got != "" {
+		t.Fatalf("expected empty raw branch initially, got %q", got)
+	}
+	hasCopyBranch := func(items []overlay.MenuItem) bool {
+		for _, it := range items {
+			if it.Key == "copy-branch" {
+				return true
+			}
+		}
+		return false
+	}
+	if hasCopyBranch(s.threadMenuItems(th, s.threadRawBranch(th), false)) {
+		t.Fatal("expected copy-branch hidden when branch is empty")
+	}
+
+	// Render sidebarRunningCard and verify live updates when thread metadata changes.
+	tt, viewContext := newUITesterWithContext(func() {
+		s.sidebarRunningCard(s.palPeek(), th, now)
+	}, 360, 120)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	if !tt.HasText("Initial Running Title") {
+		t.Fatalf("expected initial running card title, got texts=%v", tt.Texts())
+	}
+
+	viewContext.Post(func() {
+		prev := s.snapshot
+		updated := th
+		updated.Title = "Updated Running Title"
+		updated.Runtime = "claude"
+		updated.Model = "claude-opus-4-6"
+		updated.Effort = domain.EffortHigh
+		updated.Branch = "feat/checkout-branch"
+		s.snapshot.Threads = []domain.Thread{updated}
+		s.syncSnapshotSignals(prev, s.snapshot)
+	})
+	tt.Frame()
+	if !tt.HasText("Updated Running Title") {
+		t.Fatalf("expected running card to display updated title without remount, got texts=%v", tt.Texts())
+	}
+
+	liveTh, ok := s.thread(th.ID)
+	if !ok {
+		t.Fatal("expected live thread in snapshot")
+	}
+	if got := s.threadRawBranch(liveTh); got != "feat/checkout-branch" {
+		t.Fatalf("expected live branch feat/checkout-branch, got %q", got)
+	}
+	if !hasCopyBranch(s.threadMenuItems(liveTh, s.threadRawBranch(liveTh), false)) {
+		t.Fatal("expected copy-branch shown after checkout")
+	}
+	// If thread branch clears and project has a branch, live resolution falls back to project branch.
+	s.snapshot.Projects[0].Branch = "main"
+	liveTh.Branch = ""
+	if got := s.threadRawBranch(liveTh); got != "main" {
+		t.Fatalf("expected fallback to project branch main, got %q", got)
 	}
 }

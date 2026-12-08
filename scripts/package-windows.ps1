@@ -1,7 +1,8 @@
 param(
     [switch]$Dev,
     [switch]$SkipBrowserBundle,
-    [switch]$KeepZip
+    [switch]$KeepZip,
+    [string]$Version = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,23 +38,38 @@ try {
     $licenses = Join-Path $stage 'licenses'
     $null = New-Item -ItemType Directory -Path $licenses -Force
 
-    # 1. Generate PE resource (.ico + VERSIONINFO FileDescription/ProductName) for the app.
+    # Resolve semantic version before generating PE resources and compiling binaries.
+    if (-not $Version) { $Version = $env:KEPHAL_VERSION }
+    if (-not $Version) {
+        try {
+            $exactTag = (git -C $source describe --tags --exact-match 2>$null | Out-String).Trim()
+            if ($exactTag) { $Version = $exactTag }
+        } catch {}
+    }
+    $Version = ($Version -replace '^[vV]', '').Trim()
+    if (-not $Version) { $Version = '0.1.0' }
+
+    # 1. Generate PE resource (.ico + VERSIONINFO FileDescription/ProductName/Version) for the app.
     $rsrcScript = Join-Path $PSScriptRoot 'gen-windows-rsrc.ps1'
     $sysoPath = Join-Path $source 'cmd\kephal\resource_windows_amd64.syso'
     if ($Dev) {
-        & $rsrcScript -Dev -OutPath $sysoPath
+        & $rsrcScript -Dev -Version $Version -OutPath $sysoPath
     } else {
-        & $rsrcScript -OutPath $sysoPath
+        & $rsrcScript -Version $Version -OutPath $sysoPath
     }
 
     # 2. Build the unified desktop binary (GUI + in-process daemon + merged pure-Go CEF 158 browser-engine).
+    $gitCommit = ''
+    try { $gitCommit = (git -C $source rev-parse --short=12 HEAD 2>$null | Out-String).Trim() } catch {}
+    $buildDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $ldFlags = "-H windowsgui -X kephal/internal/buildinfo.version=$Version -X kephal/internal/buildinfo.gitCommit=$gitCommit -X kephal/internal/buildinfo.buildDate=$buildDate"
     try {
-        go build -trimpath -tags $buildTags -ldflags="-H windowsgui" -o (Join-Path $stage $exeName) ./cmd/kephal
+        go build -trimpath -tags $buildTags -ldflags="$ldFlags" -o (Join-Path $stage $exeName) ./cmd/kephal
         if ($LASTEXITCODE -ne 0) { throw "$exeName build failed" }
     } finally {
         if ($Dev) {
             # Always restore default Release .syso in the workspace after a DEV build.
-            & $rsrcScript -OutPath $sysoPath
+            & $rsrcScript -Version $Version -OutPath $sysoPath
         }
     }
 
@@ -179,9 +195,9 @@ try {
     #    and pack ALL staged contents (kephal.exe + bundled CEF browser engine + docs) into
     #    one standalone installer executable: dist\Kephal-Setup-windows-amd64.exe.
     if ($Dev) {
-        & $rsrcScript -Dev -Setup -OutPath $installerSyso
+        & $rsrcScript -Dev -Setup -Version $Version -OutPath $installerSyso
     } else {
-        & $rsrcScript -Setup -OutPath $installerSyso
+        & $rsrcScript -Setup -Version $Version -OutPath $installerSyso
     }
     $stubGui = Join-Path $packageRoot 'kephal-installer-gui.exe'
     $packerCli = Join-Path $packageRoot 'kephal-packer.exe'

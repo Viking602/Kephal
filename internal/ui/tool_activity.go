@@ -473,7 +473,7 @@ func (s *desktop) liveReasoningAppearAnim(v *sessionView, entries []domain.Entry
 	if s.reduceMotionPeek() || s.bgResumeSnap || s.windowHidden {
 		return nil, true
 	}
-	const dur = 280 * time.Millisecond
+	const dur = 240 * time.Millisecond
 	el := c.Now().Sub(at)
 	if el >= dur {
 		return nil, true
@@ -492,67 +492,164 @@ func (s *desktop) liveReasoningAppearAnim(v *sessionView, entries []domain.Entry
 
 // reasoningBlock renders consecutive reasoning entries under one persistent
 // header while streaming and after settling.
-// Keeping a single stable widget tree across 1 -> 2 -> N segments eliminates the abrupt
-// unmount/remount snap when multi-segment thinking completes:
-//   - live: breathing Brain + shimmering "思考中" + right-side [Esc 中断] + segments unfolding
-//     smoothly beneath each other with the same ink reveal.
-//   - settled: calm Brain + "思考了 N 秒" (or "思考了 N 秒 · M 段") morphing cleanly in place
-//     with zero layout shift (click header to fold/unfold on demand).
 func (s *desktop) reasoningBlock(_ palette, t domain.Thread, v *sessionView, entries []domain.Entry, isRunActive, defaultOpen bool) {
-	c := ui.Current()
 	if len(entries) == 0 {
 		return
 	}
-	rx := s.rxInit()
-	lead := entries[0]
-	tail := entries[len(entries)-1]
-	now := c.Now()
-
-	var initialDur time.Duration
-	nonEmpty := make([]domain.Entry, 0, len(entries))
-	rawLive := false
-	anyRevealing := false
-	for _, item := range entries {
-		itemLive := isReasoningEntryLive(item, v.history, isRunActive)
-		if itemLive {
-			rawLive = true
-		}
-		initialDur += entryDuration(item, now, itemLive)
-		if strings.TrimSpace(item.Text) != "" {
-			nonEmpty = append(nonEmpty, item)
-		}
-		if v != nil && v.entryRevealing[item.ID] {
-			anyRevealing = true
-		}
+	row := timelineRow{
+		kind:   timelineRowEntry,
+		key:    entries[0].ID,
+		runID:  entries[0].RunID,
+		entry:  entries[0],
+		isLive: isRunActive,
 	}
-	isTail := isTailTimelineEntry(tail, v.history)
-	graceHold := !rawLive && isRunActive && isTail && v != nil &&
-		(anyRevealing || v.liveReasonGraceActive[lead.ID])
-	live := rawLive || graceHold
-	if len(nonEmpty) == 0 && !live && initialDur < 2500*time.Millisecond {
-		// SPEC §5.3: Hide empty settled reasoning blocks shorter than 2.5s.
+	if len(entries) > 1 {
+		row.tools = entries
+	}
+	s.reasoningBlockReactive(func() domain.Thread { return t }, v, func() timelineRow { return row }, defaultOpen)
+}
+
+// reasoningBlockReactive keeps a single stable widget tree across live streaming,
+// 1 -> 2 -> N merged segments, and live -> settled transitions without tearing down
+// Markdown views or header transitions:
+//   - live: breathing Brain + shimmering "思考中" + right-side [Esc 中断] + segments unfolding
+//     smoothly beneath each other with silky ink bloom (zero mid-stream height clipping).
+//   - settled: calm Brain + "思考了 N 秒" (or "思考了 N 秒 · M 段") morphing cleanly in place
+//     via ContentTransition with zero layout shift (click header to fold/unfold on demand).
+func (s *desktop) reasoningBlockReactive(thread func() domain.Thread, v *sessionView, rowFn func() timelineRow, defaultOpen bool) {
+	c := ui.Current()
+	rx := s.rxInit()
+	initRow := ui.Untrack(rowFn)
+	initEntries := reasoningRowEntries(initRow)
+	if len(initEntries) == 0 {
+		return
+	}
+	lead := initEntries[0]
+	key := lead.ID + "/reasoning"
+
+	entriesMemo := ui.NewMemoFunc(func() []domain.Entry {
+		return reasoningRowEntries(rowFn())
+	}, func(a, b []domain.Entry) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i].ID != b[i].ID || a[i].Status != b[i].Status || a[i].Text != b[i].Text ||
+				!a[i].StartedAt.Equal(b[i].StartedAt) || !a[i].EndedAt.Equal(b[i].EndedAt) {
+				return false
+			}
+		}
+		return true
+	})
+
+	isRunActiveMemo := ui.NewMemo(func() bool {
+		_ = rx.runsRev.Get()
+		r := rowFn()
+		if lead.RunID != "" {
+			return s.isRunActiveState(lead.RunID)
+		}
+		return r.isLive
+	})
+
+	type reasoningMeta struct {
+		rawLive  bool
+		live     bool
+		hasBody  bool
+		headline string
+		count    int
+	}
+	var history []domain.Entry
+	if v != nil {
+		history = v.history
+	}
+	computeMeta := func(entries []domain.Entry, isRunActive bool) (reasoningMeta, []domain.Entry) {
+		hist := history
+		if v != nil {
+			hist = v.history
+		}
+		nonEmpty := make([]domain.Entry, 0, len(entries))
+		rawLive := false
+		anyRevealing := false
+		for _, item := range entries {
+			if isReasoningEntryLive(item, hist, isRunActive) {
+				rawLive = true
+			}
+			if strings.TrimSpace(item.Text) != "" {
+				nonEmpty = append(nonEmpty, item)
+			}
+			if v != nil && v.entryRevealing[item.ID] {
+				anyRevealing = true
+			}
+		}
+		tail := entries[len(entries)-1]
+		isTail := isTailTimelineEntry(tail, hist)
+		graceHold := !rawLive && isRunActive && isTail && v != nil &&
+			(anyRevealing || v.liveReasonGraceActive[lead.ID])
+		live := rawLive || graceHold
+		return reasoningMeta{
+			rawLive:  rawLive,
+			live:     live,
+			hasBody:  len(nonEmpty) > 0,
+			headline: pickReasoningGroupHeadline(entries),
+			count:    len(entries),
+		}, nonEmpty
+	}
+
+	metaMemo := ui.NewMemo(func() reasoningMeta {
+		if v != nil {
+			vrx := v.rxInit()
+			_ = vrx.historyRev.Get()
+			_ = vrx.liveGraceRev.Get()
+		}
+		m, _ := computeMeta(entriesMemo.Get(), isRunActiveMemo.Get())
+		return m
+	})
+	nonEmptyIDs := ui.NewMemoFunc(func() []domain.Entry {
+		_, ne := computeMeta(entriesMemo.Get(), isRunActiveMemo.Get())
+		return ne
+	}, func(a, b []domain.Entry) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i].ID != b[i].ID {
+				return false
+			}
+		}
+		return true
+	})
+
+	initMeta := ui.Untrack(metaMemo.Get)
+	if !initMeta.hasBody && !initMeta.live {
 		return
 	}
 
-	nowSig := liveClockSignal(rawLive, 250*time.Millisecond)
+	rawLiveFn := func() bool { return metaMemo.Get().rawLive }
+	liveFn := func() bool { return metaMemo.Get().live }
+	hasBodyFn := func() bool { return metaMemo.Get().hasBody }
+
+	nowSig := liveClockSignalFunc(rawLiveFn, 250*time.Millisecond)
 	totalDurFn := func() time.Duration {
-		if !rawLive {
-			return initialDur
+		entries := entriesMemo.Get()
+		active := isRunActiveMemo.Get()
+		hist := history
+		if v != nil {
+			hist = v.history
 		}
-		cur := nowSig.Get()
+		cur := c.Now()
+		if rawLiveFn() {
+			cur = nowSig.Get()
+		}
 		var d time.Duration
 		for _, item := range entries {
-			itemLive := isReasoningEntryLive(item, v.history, isRunActive)
+			itemLive := isReasoningEntryLive(item, hist, active)
 			d += entryDuration(item, cur, itemLive)
 		}
 		return d
 	}
 
-	key := lead.ID + "/reasoning"
-	headline := pickReasoningGroupHeadline(entries)
-	hasBody := len(nonEmpty) > 0
-	appearRaw, seenLive := s.liveReasoningAppearAnim(v, entries, live)
-	appearEase := ui.CubicBezier(0.22, 1.0, 0.36, 1.0)
+	appearRaw, seenLive := s.liveReasoningAppearAnim(v, initEntries, initMeta.live)
+	appearEase := ui.CubicBezier(0.16, 1.0, 0.30, 1.0)
 
 	initOpen := defaultOpen
 	if v != nil {
@@ -569,7 +666,6 @@ func (s *desktop) reasoningBlock(_ palette, t domain.Thread, v *sessionView, ent
 		})
 	}
 	prog := s.animatedDisclosureProgress(openSig.Get, s.reduceMotion)
-	hovered := ui.NewSignal(false)
 
 	root := ui.Column().Key(key + "/root").Style(style.Width(style.Fill))
 	root.Children(func() {
@@ -588,7 +684,7 @@ func (s *desktop) reasoningBlock(_ palette, t domain.Thread, v *sessionView, ent
 					if raw >= 0.999 {
 						return 1
 					}
-					return ui.EaseOut(clamp01(raw * 1.5))
+					return ui.EaseOut(clamp01(raw * 1.35))
 				}),
 			)
 		}
@@ -600,16 +696,17 @@ func (s *desktop) reasoningBlock(_ palette, t domain.Thread, v *sessionView, ent
 					if k >= 0.999 {
 						return style.Transform{}
 					}
-					return style.Transform{Y: -24 * (1 - k)}
+					// Gentle upward settle instead of negative top-edge chopping.
+					return style.Transform{Y: 5 * (1 - k)}
 				}))
 			}
 			hdrRow.Children(func() {
-				tr := ui.ButtonBase().Key(key+"/toggle").Expanded(openSig.Get).Style(
+				tr := ui.ButtonBase().Key(key+"/toggle").Expanded(openSig.Get).Disabled(func() bool { return !hasBodyFn() }).Style(
 					style.Grow(1), style.MinWidth(0), style.Height(24),
 					style.Padding(0, 6, 0, 2), style.Gap(6), style.Radius(6),
 					style.Align(style.Center), style.Justify(style.Start),
 					s.palStyle(func(p palette) style.Attr {
-						if hasBody {
+						if hasBodyFn() {
 							return style.Of(
 								style.Cursor(style.CursorPointer),
 								style.Hover(style.Background(p.SurfaceHover.Alpha(0.55))),
@@ -618,47 +715,72 @@ func (s *desktop) reasoningBlock(_ palette, t domain.Thread, v *sessionView, ent
 						}
 						return p.TransitionAttr
 					}),
-				)
-				if hasBody {
-					tr.OnHover(func(in bool) { hovered.Set(in) }).OnClick(func() {
-						next := !openSig.Peek()
-						openSig.Set(next)
-						if v != nil {
-							v.setExpanded(key, next)
-						}
-					})
-				} else {
-					tr.Disabled(true)
-				}
+				).OnClick(func() {
+					if !ui.Untrack(hasBodyFn) {
+						return
+					}
+					next := !openSig.Peek()
+					openSig.Set(next)
+					if v != nil {
+						v.setExpanded(key, next)
+					}
+				})
 
 				tr.Children(func() {
-					ui.Box().Key(key+"/ic-slot").Style(
+					// Single-slot continuous Brain painter: breathes in RunAccent while live,
+					// smoothly cools down in color/alpha/size over 280ms when settled, and
+					// renders statically at 0 FPS once settled (or for loaded history).
+					initBrainSettle := float32(1)
+					if ui.Untrack(liveFn) {
+						initBrainSettle = 0
+					}
+					brainSettle := ui.NewAnimated(initBrainSettle, ui.Animation{})
+					brainBox := ui.Box().Key(key+"/ic-slot").Style(
 						style.Width(20), style.Height(20),
 						style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
-					).Children(func() {
-						icStyle := s.palStyle(func(p palette) style.Attr {
-							return traceIconCrossfadeTransition(p, s.reduceMotion())
-						})
-						if live {
-							ui.Box().Key(key+"/live-wrap").Style(
-								style.Width(20), style.Height(20),
-								style.Align(style.Center), style.Justify(style.Center),
-								icStyle,
-							).Children(func() {
-								v1LiveStepIcon(key+"/live-ic", kubai.Brain(), 13.5, s.palColor(func(p palette) style.Color { return p.RunAccent }), s.reduceMotion)
-							})
-						} else {
-							ui.Box().Key(key+"/ok-wrap").Style(
-								style.Width(20), style.Height(20),
-								style.Align(style.Center), style.Justify(style.Center),
-								icStyle,
-							).Children(func() {
-								ui.Icon(kubai.Brain()).Style(
-									style.Width(13), style.Height(13), style.FontSize(13),
-									style.TextColor(s.palColor(func(p palette) style.Color { return reasoningNarrationIcon(p) })),
-									style.NoShrink(true),
-								)
-							})
+					)
+					ui.Watch(func() bool { return liveFn() }, func(isLive, prevLive bool) {
+						target := float32(1)
+						if isLive {
+							target = 0
+						}
+						if isLive == prevLive || s.reduceMotionPeek() || s.themeWaveActivePeek() || s.rxInit().windowHidden.Peek() {
+							brainSettle.Jump(target)
+							return
+						}
+						brainSettle.Animate(target, ui.Animation{Duration: stepSettleDur, Ease: traceSegmentEase})
+					})
+					ui.Effect(func() {
+						_ = s.pal()
+						_ = s.reduceMotion()
+						_ = brainSettle.Get()
+						if brainBox.Valid() {
+							brainBox.Repaint()
+						}
+					})
+					brainBox.Draw(func(pt *ui.Painter, r ui.Rect) {
+						p := ui.Untrack(s.pal)
+						k := clamp01(brainSettle.Peek())
+						rm := ui.Untrack(s.reduceMotion) || pt.Preferences().ReduceMotion
+						iconSz := 13.5 - 0.5*k
+						ir := ui.Rect{
+							X: r.X + (r.W-iconSz)*0.5,
+							Y: r.Y + (r.H-iconSz)*0.5,
+							W: iconSz,
+							H: iconSz,
+						}
+						settledCol := reasoningNarrationIcon(p)
+						if k >= 0.999 {
+							pt.Icon(kubai.Brain(), ir, settledCol)
+							return
+						}
+						liveCol := p.RunAccent
+						if !rm {
+							liveCol = liveCol.Alpha(liveBreathAt(pt.Now()))
+						}
+						pt.Icon(kubai.Brain(), ir, liveCol.Mix(settledCol, k))
+						if k <= 0.001 && !rm {
+							pt.AnimationFrameRate(30)
 						}
 					})
 
@@ -666,24 +788,25 @@ func (s *desktop) reasoningBlock(_ palette, t domain.Thread, v *sessionView, ent
 						hdrLabel := func() string {
 							_ = rx.language.Get()
 							zh := s.isZH()
-							if live {
+							m := metaMemo.Get()
+							if m.live {
 								if zh {
 									return "思考中"
 								}
 								return s.tr("Thinking…")
 							}
 							d := totalDurFn()
-							if len(entries) > 1 {
+							if m.count > 1 {
 								if d >= time.Second {
 									if zh {
-										return fmt.Sprintf("思考了 %s · %d 段", formatWorkDuration(d, true, false), len(entries))
+										return fmt.Sprintf("思考了 %s · %d 段", formatWorkDuration(d, true, false), m.count)
 									}
-									return fmt.Sprintf("Thought for %s · %d notes", formatWorkDuration(d, false, false), len(entries))
+									return fmt.Sprintf("Thought for %s · %d notes", formatWorkDuration(d, false, false), m.count)
 								}
 								if zh {
-									return fmt.Sprintf("已思考 · %d 段", len(entries))
+									return fmt.Sprintf("已思考 · %d 段", m.count)
 								}
-								return fmt.Sprintf("Thought · %d notes", len(entries))
+								return fmt.Sprintf("Thought · %d notes", m.count)
 							}
 							if d >= time.Second {
 								if zh {
@@ -696,10 +819,10 @@ func (s *desktop) reasoningBlock(_ palette, t domain.Thread, v *sessionView, ent
 							}
 							return "Thought"
 						}
-						hdrEl := liveText(key+"/hdr-lbl", hdrLabel, live, s.reduceMotion).Style(
+						hdrEl := liveText(key+"/hdr-lbl", hdrLabel, liveFn, s.reduceMotion).Style(
 							style.FontSize(12), style.FontWeight(540), style.FontFeatures("tnum"),
 							style.TextColor(s.palColor(func(p palette) style.Color {
-								if live {
+								if liveFn() {
 									return p.TextMuted
 								}
 								return p.TextSubtle
@@ -709,190 +832,194 @@ func (s *desktop) reasoningBlock(_ palette, t domain.Thread, v *sessionView, ent
 						if !s.reduceMotionPeek() {
 							hdrEl.ContentTransition(traceTextMorph(false, false))
 						}
-
-						if live {
-							ui.Show(func() bool { return totalDurFn() >= 2*time.Second }, func() {
-								ui.Text(func() string {
-									_ = rx.language.Get()
-									return formatWorkDuration(totalDurFn(), s.isZH(), true)
-								}).Key(key+"/live-dur").Style(
-									style.FontSize(11.5), style.FontWeight(480), style.FontFeatures("tnum"),
-									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
-									style.SingleLine(true), style.NoShrink(true),
-									s.palStyle(func(p palette) style.Attr {
-										return traceStopBtnTransition(p, s.reduceMotion())
-									}),
-								)
-							})
-						}
-
-						if headline != "" {
-							ui.Show(func() bool { return !openSig.Get() || prog.Get() < 0.85 }, func() {
-								ui.Row().Key(key+"/prev-wrap").Style(
-									style.Gap(6), style.Align(style.Center), style.MinWidth(0), style.Shrink(1),
-									ui.LiveOpacity(func() float32 {
-										return clamp01((1 - prog.Get()) * 1.45)
-									}),
-								).Children(func() {
-									ui.Text("·").Style(
-										style.FontSize(11.5),
-										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle.Alpha(0.75) })),
-										style.SingleLine(true), style.NoShrink(true),
-									)
-									ui.Text(headline).Key(key+"/headline").Style(
-										style.FontSize(12),
-										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
-										style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0),
-									)
-								})
-							})
-						}
-					})
-
-					if hasBody {
-						ui.Show(func() bool {
-							return hovered.Get() || !openSig.Get() || prog.Get() < 0.999
-						}, func() {
-							ui.Icon(kubai.ChevronRight()).Style(
+						ui.Show(hasBodyFn, func() {
+							ui.Icon(kubai.ChevronRight()).Key(key+"/chevron").Style(
 								style.Width(11.5), style.Height(11.5), style.FontSize(11.5),
 								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
-								style.NoShrink(true),
-								ui.LivePose(func() style.Transform {
+								style.NoShrink(true), ui.LivePose(func() style.Transform {
 									return style.Transform{Rotate: 90 * prog.Get()}
 								}),
 							)
 						})
-					}
+
+						ui.Show(func() bool { return liveFn() && totalDurFn() >= 2*time.Second }, func() {
+							ui.Text(func() string {
+								_ = rx.language.Get()
+								return formatWorkDuration(totalDurFn(), s.isZH(), true)
+							}).Key(key+"/live-dur").Style(
+								style.FontSize(11.5), style.FontWeight(480), style.FontFeatures("tnum"),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+								style.SingleLine(true), style.NoShrink(true),
+								s.palStyle(func(p palette) style.Attr {
+									return traceStopBtnTransition(p, s.reduceMotion())
+								}),
+							)
+						})
+
+						ui.Show(func() bool {
+							return metaMemo.Get().headline != "" && (!openSig.Get() || prog.Get() < 0.85)
+						}, func() {
+							ui.Row().Key(key+"/prev-wrap").Style(
+								style.Gap(6), style.Align(style.Center), style.MinWidth(0), style.Shrink(1),
+								ui.LiveOpacity(func() float32 {
+									return clamp01((1 - prog.Get()) * 1.45)
+								}),
+							).Children(func() {
+								ui.Text("·").Style(
+									style.FontSize(11.5),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle.Alpha(0.75) })),
+									style.SingleLine(true), style.NoShrink(true),
+								)
+								ui.Text(func() string { return metaMemo.Get().headline }).Key(key+"/headline").Style(
+									style.FontSize(12),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+									style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0),
+								)
+							})
+						})
+					})
 				})
 
-				if live && isRunActive && lead.RunID != "" {
+				ui.Show(func() bool { return liveFn() && isRunActiveMemo.Get() && lead.RunID != "" }, func() {
 					s.v1InterruptButton(s.palPeek(), lead.RunID, s.isZH())
-				}
+				})
 			})
 		})
 
-		if hasBody {
-			renderBody := func() {
-				bodyCol := ui.Column().Key(key+"/body").Style(style.Width(style.Fill), style.Gap(6), style.Padding(2, 4, 6, 17.5))
-				bodyCol.Children(func() {
-					pNow := s.palPeek()
-					rmNow := s.reduceMotionPeek()
-					for idx, item := range nonEmpty {
-						itemRawLive := isReasoningEntryLive(item, v.history, isRunActive)
-						itemArrived := v != nil && v.liveArrived[item.ID]
-						itemLiveAnim := itemRawLive || itemArrived
-						seg := ui.Box().Key(item.ID + "/seg").Style(style.Width(style.Fill))
-						if idx > 0 && (itemLiveAnim || live || seenLive) {
-							seg.Style(s.palStyle(func(p palette) style.Attr {
-								return traceCollapseTransition(p, s.reduceMotion())
-							}))
-						}
-						seg.Children(func() {
-							mdEl := s.chatMarkdownNarration(t, item.ID+"/think-md", normalizeReasoningMarkdown(item.Text), lmarkdown.MarkdownProps{
-								Variant:     lmarkdown.Chat,
-								FontSize:    max(12, pNow.ChatFontSize-1.5),
-								LineHeight:  1.58,
-								Animated:    itemLiveAnim && !rmNow,
-								Smoothing:   lmarkdown.Silky,
-								Granularity: lmarkdown.ByWord,
-							})
-							if itemArrived {
-								delete(v.liveArrived, item.ID)
+		// Persistent single disclosure body: never swaps subtrees at 280ms and never
+		// height-clips actively streaming lines while letting new text float in softly.
+		ui.Show(hasBodyFn, func() {
+			s.animatedDisclosureBody(key+"/body", openSig.Get, prog, func() {
+				bodyOuter := ui.Column().Key(key+"/body-pad").Style(style.Width(style.Fill), style.NoShrink(true), style.Padding(0, 0, 0, 11.25))
+				if appearRaw != nil {
+					bodyOuter.Style(
+						ui.LiveOpacity(func() float32 {
+							raw := appearRaw.Get()
+							if raw >= 0.999 {
+								return 1
 							}
-							if isRunActive && openSig.Peek() && v != nil {
-								revealed := !itemRawLive && chatMarkdownRevealed(mdEl)
-								if v.entryRevealing == nil {
-									v.entryRevealing = make(map[string]bool, 16)
-								}
-								if revealed {
-									delete(v.entryRevealing, item.ID)
-								} else if itemLiveAnim || v.entryRevealing[item.ID] {
-									v.entryRevealing[item.ID] = true
-								}
-							} else if v != nil {
-								delete(v.entryRevealing, item.ID)
+							return ui.EaseOut(clamp01((raw - 0.06) / 0.94))
+						}),
+						ui.LivePose(func() style.Transform {
+							raw := appearRaw.Get()
+							if raw >= 0.999 {
+								return style.Transform{}
 							}
-						})
-					}
-				})
-			}
-
-			if appearRaw == nil {
-				s.animatedDisclosureBody(key+"/body", openSig.Get, prog, func() {
-					ui.Column().Style(style.Width(style.Fill), style.NoShrink(true), style.Padding(0, 0, 0, 11.25)).Children(renderBody)
-				})
-			} else {
-				effProg := func() float32 {
-					raw := appearRaw.Get()
-					bodyK := float32(1)
-					if raw < 0.999 {
-						bodyK = appearEase(clamp01((raw - 0.10) / 0.90))
-					}
-					return prog.Get() * bodyK
-				}
-				measuredH := ui.NewSignal[float32](0)
-				ui.Show(func() bool {
-					return openSig.Get() || prog.Get() > 0.001
-				}, func() {
-					clip := ui.Column().Key(key+"/body-clip").Style(
-						style.Width(style.Fill), style.NoShrink(true),
-						style.Dynamic(func() style.Attr {
-							ep := effProg()
-							if ep >= 0.999 {
-								return style.Attr{}
-							}
-							h := measuredH.Get()
-							if h <= 0 {
-								return style.Of(style.Overflow(style.ClipY), style.Height(0))
-							}
-							return style.Of(style.Overflow(style.ClipY), style.Height(ep*h))
+							k := appearEase(clamp01((raw - 0.06) / 0.94))
+							return style.Transform{Y: 4 * (1 - k)}
 						}),
 					)
-					clip.Children(func() {
-						inner := ui.Column().Key(key+"/body-inner").Style(
-							style.Width(style.Fill), style.NoShrink(true), style.Padding(0, 0, 0, 11.25),
-							ui.LiveOpacity(func() float32 {
-								ep := effProg()
-								if ep >= 0.999 {
-									return 1
-								}
-								opScale := float32(1.45)
-								if !openSig.Get() {
-									opScale = 1.35
-								}
-								return clamp01(ep * opScale)
-							}),
-							ui.LivePose(func() style.Transform {
-								ep := effProg()
-								if ep >= 0.999 {
-									return style.Transform{}
-								}
-								return style.Transform{Y: -(1 - ep) * 7}
-							}),
-						)
-						innerSize := inner.Size()
-						ui.Watch(innerSize.Get, func(sz, _ ui.Size) {
-							if sz.Height > 0 {
-								measuredH.Set(sz.Height)
+				}
+				bodyOuter.Children(func() {
+					bodyCol := ui.Column().Key(key+"/body").Style(style.Width(style.Fill), style.Gap(6), style.Padding(2, 4, 6, 17.5))
+					bodyCol.Children(func() {
+						ui.For(nonEmptyIDs.Get, func(item domain.Entry) string { return item.ID }, func(initItem domain.Entry) {
+							t := ui.Untrack(thread)
+							pNow := s.palPeek()
+							rmNow := s.reduceMotionPeek()
+							histNow := history
+							if v != nil {
+								histNow = v.history
 							}
+							itemRawLiveInit := isReasoningEntryLive(initItem, histNow, ui.Untrack(isRunActiveMemo.Get))
+							itemArrived := v != nil && v.liveArrived[initItem.ID]
+							mdKey := initItem.ID + "/think-md"
+							persist := s.markdownStreamState(t.ID, mdKey)
+							wasRevealing := v != nil && v.entryRevealing[initItem.ID]
+							itemLiveAnim := itemRawLiveInit || itemArrived || wasRevealing || (persist.pacer.initialized && persist.pacer.pacingPrev)
+
+							seg := ui.Box().Key(initItem.ID + "/seg").Style(style.Width(style.Fill))
+							if initItem.ID != lead.ID && (itemLiveAnim || ui.Untrack(liveFn) || seenLive) {
+								seg.Style(s.palStyle(func(p palette) style.Attr {
+									return traceCollapseTransition(p, s.reduceMotion())
+								}))
+							}
+							seg.Children(func() {
+								props := lmarkdown.MarkdownProps{
+									Variant:     lmarkdown.Chat,
+									FontSize:    max(12, pNow.ChatFontSize-1.5),
+									LineHeight:  1.58,
+									Animated:    itemLiveAnim && !rmNow,
+									Smoothing:   lmarkdown.Silky,
+									Granularity: lmarkdown.ByWord,
+								}
+								if v != nil && itemLiveAnim {
+									textSig := v.entryTextSig(initItem.ID, initItem.Text)
+									doneSig := v.entryDoneSig(initItem.ID, !itemRawLiveInit)
+									itemStreaming := func() bool {
+										if !isRunActiveMemo.Get() || doneSig.Get() {
+											return false
+										}
+										_ = v.rxInit().historyRev.Get()
+										for _, cur := range entriesMemo.Get() {
+											if cur.ID == initItem.ID {
+												return isReasoningEntryLive(cur, v.history, true)
+											}
+										}
+										return false
+									}
+									shown, sourceDone := s.paceAssistantText(t.ID, mdKey, v, func() string {
+										return normalizeReasoningMarkdown(textSig.Get())
+									}, itemStreaming, itemArrived)
+									inkDone := ui.NewSignal(true)
+									revealed := func() bool { return sourceDone.Get() && inkDone.Get() }
+									mdEl := s.chatMarkdownCore(t, mdKey, shown.Get, sourceDone.Get, true, props, true, t.Worktree)
+									ui.Watch(func() bool { return chatMarkdownRevealed(mdEl) }, func(done, _ bool) { inkDone.Set(done) })
+									if itemArrived {
+										delete(v.liveArrived, initItem.ID)
+									}
+									ui.Watch(func() bool {
+										return !isRunActiveMemo.Get() || !openSig.Get() || revealed()
+									}, func(ready, _ bool) {
+										if ready {
+											if v.entryRevealing[initItem.ID] {
+												delete(v.entryRevealing, initItem.ID)
+												bumpU64(v.rxInit().liveGraceRev)
+											}
+										} else {
+											if v.entryRevealing == nil {
+												v.entryRevealing = make(map[string]bool, 16)
+											}
+											if !v.entryRevealing[initItem.ID] {
+												v.entryRevealing[initItem.ID] = true
+												bumpU64(v.rxInit().liveGraceRev)
+											}
+										}
+									})
+									ui.OnCleanup(func() {
+										if !persist.mounted {
+											delete(v.entryRevealing, initItem.ID)
+										}
+									})
+								} else {
+									s.chatMarkdownNarration(t, mdKey, normalizeReasoningMarkdown(initItem.Text), props)
+									if itemArrived && v != nil {
+										delete(v.liveArrived, initItem.ID)
+									}
+									if v != nil {
+										delete(v.entryRevealing, initItem.ID)
+									}
+								}
+							})
 						})
-						inner.Children(renderBody)
 					})
 				})
-			}
+			})
 			if v != nil {
 				ui.Watch(openSig.Get, func(isOpen, _ bool) {
 					if !isOpen {
-						for _, item := range entries {
+						for _, item := range ui.Untrack(entriesMemo.Get) {
 							delete(v.entryRevealing, item.ID)
 						}
 					}
 				})
 			}
-		} else if v != nil {
-			for _, item := range entries {
-				delete(v.entryRevealing, item.ID)
+		}, func() {
+			if v != nil {
+				for _, item := range ui.Untrack(entriesMemo.Get) {
+					delete(v.entryRevealing, item.ID)
+				}
 			}
-		}
+		})
 	})
 }

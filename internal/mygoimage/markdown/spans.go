@@ -92,7 +92,7 @@ type spanBuilder struct {
 	block int
 	in    []parser.Inline
 	p     *para
-	fade  func(src int) float32 // the opacity of text at a source offset, while revealing
+	fade  fadeRun
 	style spanStyle
 	// html is the stack of inline HTML tags open, as <b>.
 	html []string
@@ -160,14 +160,8 @@ func (sb *spanBuilder) add(text string, src, end int, exact bool, s spanStyle) {
 		// Text revealed at different times fades in on its own: cut it
 		// where its opacity changes.
 		for len(text) > 0 {
-			a := sb.fade(src)
-			n := len(text)
-			for k := 1; k < len(text); k++ {
-				if sb.fade(src+k) != a {
-					n = k
-					break
-				}
-			}
+			a, until := sb.fade(src, src+len(text))
+			n := until - src
 			for n < len(text) && !utf8.RuneStart(text[n]) {
 				n++
 			}
@@ -176,11 +170,7 @@ func (sb *spanBuilder) add(text string, src, end int, exact bool, s spanStyle) {
 		}
 		return
 	}
-	a := float32(1)
-	if sb.fade != nil {
-		a = sb.fade(src)
-	}
-	sb.addSpan(text, src, end, exact, s, a)
+	sb.addSpan(text, src, end, exact, s, sb.fade.opacity(src))
 }
 
 // addAligned adds text that comes from the source's [src, end) written
@@ -522,7 +512,7 @@ func (sb *spanBuilder) addObject(o InlineObject, src, end int, s spanStyle, size
 	if s.inLink && !s.pendingLink {
 		link = sb.linkOf()
 	}
-	if sb.fade != nil && sb.fade(src) < 1 {
+	if sb.fade.opacity(src) < 1 {
 		// Its paragraph is made anew as it fades in, which it does not.
 		p.fading = true
 	}

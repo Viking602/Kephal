@@ -2,12 +2,15 @@ package app
 
 import (
 	"context"
+	"errors"
+	"os"
 	"os/exec"
 	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/json"
 
+	"kephal/internal/buildinfo"
 	"kephal/internal/domain"
 	"kephal/internal/ipc"
 	agent "kephal/internal/runtime"
@@ -113,6 +116,10 @@ func TestShutdownTerminatesActiveRunCleanlyAsInterrupted(t *testing.T) {
 				t.Fatal("timed out waiting for run to start")
 			}
 
+			request := PrepareRestartParams{BuildID: buildinfo.BuildFingerprint(), PID: os.Getpid()}
+			if accepted, err := a.prepareRestart(ctx, request); err != nil || accepted || a.isStopping() {
+				t.Fatalf("guarded restart interrupted a working daemon: accepted=%t, err=%v", accepted, err)
+			}
 			shutStart := time.Now()
 			a.RequestShutdown()
 			a.Wait()
@@ -204,5 +211,119 @@ func TestExecuteHasNoWallClockDeadline(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for execute to invoke runtime")
+	}
+}
+
+func TestIdleRestartGatesAdmission(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a := &App{cancel: cancel, appCtx: ctx}
+	p := PrepareRestartParams{PID: os.Getpid(), BuildID: buildinfo.BuildFingerprint()}
+	wrong := p
+	wrong.PID++
+	if ok, err := a.prepareRestart(ctx, wrong); ok || !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("stale instance accepted: %t %v", ok, err)
+	}
+	a.restartGate.RLock()
+	ok, err := a.prepareRestart(ctx, p)
+	a.restartGate.RUnlock()
+	if err != nil || ok || a.isStopping() {
+		t.Fatalf("admission raced a new job: %t %v", ok, err)
+	}
+	if ok, err := a.prepareRestart(ctx, p); !ok || err != nil {
+		t.Fatalf("idle restart refused: %t %v", ok, err)
+	}
+	if _, err := a.Handle(ctx, ipc.Request{Method: "tern.spawn"}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("another terminal was admitted after restart: %v", err)
+	}
+	<-ctx.Done()
+}
+
+func TestPingToleratesDAGCountErrorWhilePrepareRestartFails(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	db, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close DB so CountActiveDAGRuns fails.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &App{db: db, cancel: cancel, appCtx: ctx}
+
+	raw, err := a.Handle(ctx, ipc.Request{Method: "ping"})
+	if err != nil {
+		t.Fatalf("ping should remain healthy when CountActiveDAGRuns fails: %v", err)
+	}
+	info, ok := raw.(ConnectInfo)
+	if !ok || info.PID != os.Getpid() {
+		t.Fatalf("unexpected ping response: %#v", raw)
+	}
+
+	p := PrepareRestartParams{PID: os.Getpid(), BuildID: buildinfo.BuildFingerprint()}
+	accepted, err := a.prepareRestart(ctx, p)
+	if err == nil || accepted || a.isStopping() {
+		t.Fatalf("prepareRestart must fail closed when CountActiveDAGRuns errors: accepted=%v err=%v stopping=%v", accepted, err, a.isStopping())
+	}
+}
+
+func TestPrepareRestartNotBlockedByInFlightReadRPC(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	a := &App{cancel: cancel, appCtx: ctx}
+	inHandler := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	defer close(releaseHandler)
+
+	withFakeGH(t, "acme/kephal", "main", func(cmdCtx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
+		select {
+		case <-inHandler:
+		default:
+			close(inHandler)
+		}
+		select {
+		case <-releaseHandler:
+		case <-cmdCtx.Done():
+		}
+		return []byte(`[]`), "", nil
+	})
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := a.Handle(ctx, mustRPCReq(t, "github.pr.list", GitHubListParams{Repo: "acme/kephal"}))
+		readDone <- err
+	}()
+
+	select {
+	case <-inHandler:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for read RPC to enter handler")
+	}
+
+	rawParams, err := json.Marshal(PrepareRestartParams{PID: os.Getpid(), BuildID: buildinfo.BuildFingerprint()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acceptedRaw, err := a.Handle(ctx, ipc.Request{Method: "daemon.prepare_restart", Params: rawParams})
+	if err != nil {
+		t.Fatalf("prepare_restart failed while read RPC was in flight: %v", err)
+	}
+	if accepted, _ := acceptedRaw.(bool); !accepted {
+		t.Fatal("prepare_restart was blocked by an in-flight read RPC")
+	}
+	for _, method := range []string{"tern.spawn", "run.send", "runtime.auth.login", "runtime.auth.logout", "updater.download", "dag.run.start"} {
+		if _, err := a.Handle(ctx, ipc.Request{Method: method}); !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("work-admitting RPC %q should be rejected while draining, got: %v", method, err)
+		}
+	}
+	<-ctx.Done()
+	select {
+	case <-readDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight read RPC did not finish after context cancel")
 	}
 }

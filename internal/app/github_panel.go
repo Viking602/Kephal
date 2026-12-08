@@ -135,14 +135,25 @@ type GitHubCheck struct {
 	CompletedAt time.Time `json:"CompletedAt,omitempty"`
 }
 
+type GitHubLabel struct {
+	Name  string `json:"Name"`
+	Color string `json:"Color,omitempty"`
+}
+
+type GitHubReaction struct {
+	Content string `json:"Content"`
+	Count   int    `json:"Count"`
+}
+
 type GitHubComment struct {
-	ID                string    `json:"ID,omitempty"`
-	Author            string    `json:"Author"`
-	Body              string    `json:"Body"`
-	CreatedAt         time.Time `json:"CreatedAt,omitempty"`
-	UpdatedAt         time.Time `json:"UpdatedAt,omitempty"`
-	URL               string    `json:"URL,omitempty"`
-	AuthorAssociation string    `json:"AuthorAssociation,omitempty"`
+	ID                string           `json:"ID,omitempty"`
+	Author            string           `json:"Author"`
+	Body              string           `json:"Body"`
+	CreatedAt         time.Time        `json:"CreatedAt,omitempty"`
+	UpdatedAt         time.Time        `json:"UpdatedAt,omitempty"`
+	URL               string           `json:"URL,omitempty"`
+	AuthorAssociation string           `json:"AuthorAssociation,omitempty"`
+	Reactions         []GitHubReaction `json:"Reactions,omitempty"`
 }
 
 type GitHubReview struct {
@@ -221,28 +232,34 @@ type GitHubPRListResult struct {
 }
 
 type GitHubIssueSummary struct {
-	Number        int       `json:"Number"`
-	Title         string    `json:"Title"`
-	State         string    `json:"State"` // open | closed
-	Author        string    `json:"Author,omitempty"`
-	URL           string    `json:"URL,omitempty"`
-	CreatedAt     time.Time `json:"CreatedAt,omitempty"`
-	UpdatedAt     time.Time `json:"UpdatedAt,omitempty"`
-	Labels        []string  `json:"Labels,omitempty"`
-	Assignees     []string  `json:"Assignees,omitempty"`
-	CommentsCount int       `json:"CommentsCount"`
+	Number        int           `json:"Number"`
+	Title         string        `json:"Title"`
+	State         string        `json:"State"` // open | closed
+	Author        string        `json:"Author,omitempty"`
+	URL           string        `json:"URL,omitempty"`
+	CreatedAt     time.Time     `json:"CreatedAt,omitempty"`
+	UpdatedAt     time.Time     `json:"UpdatedAt,omitempty"`
+	Labels        []string      `json:"Labels,omitempty"`
+	LabelDetails  []GitHubLabel `json:"LabelDetails,omitempty"`
+	Assignees     []string      `json:"Assignees,omitempty"`
+	CommentsCount int           `json:"CommentsCount"`
 }
 
 type GitHubIssueDetail struct {
 	GitHubIssueSummary
-	RepoSlug  string          `json:"RepoSlug,omitempty"`
-	Body      string          `json:"Body,omitempty"`
-	Milestone string          `json:"Milestone,omitempty"`
-	Comments  []GitHubComment `json:"Comments,omitempty"`
+	RepoSlug    string           `json:"RepoSlug,omitempty"`
+	Body        string           `json:"Body,omitempty"`
+	Milestone   string           `json:"Milestone,omitempty"`
+	StateReason string           `json:"StateReason,omitempty"`
+	ClosedAt    time.Time        `json:"ClosedAt,omitempty"`
+	Reactions   []GitHubReaction `json:"Reactions,omitempty"`
+	ViewerLogin string           `json:"ViewerLogin,omitempty"`
+	Comments    []GitHubComment  `json:"Comments,omitempty"`
 }
 
 type GitHubIssueListResult struct {
 	RepoSlug        string               `json:"RepoSlug,omitempty"`
+	ViewerLogin     string               `json:"ViewerLogin,omitempty"`
 	GHAvailable     bool                 `json:"GHAvailable"`
 	GHAuthenticated bool                 `json:"GHAuthenticated"`
 	AuthError       string               `json:"AuthError,omitempty"`
@@ -1695,10 +1712,15 @@ func (a *App) githubIssueList(ctx context.Context, p GitHubListParams) (GitHubIs
 
 	if ghBin != "" {
 		ghCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		out, stderr, err := ghRunCmdFn(ghCtx, ghBin, rc.Dir,
+		defer cancel()
+		runCmd := ghRunCmdFn
+		viewerCh := make(chan string, 1)
+		go func() {
+			viewerCh <- a.cachedGitHubViewerLoginWithRunner(ghCtx, ghBin, rc.Dir, runCmd)
+		}()
+		out, stderr, err := runCmd(ghCtx, ghBin, rc.Dir,
 			"issue", "list", "-R", rc.RepoSlug, "--state", state, "--limit", strconv.Itoa(limit),
 			"--json", "number,title,state,author,url,updatedAt,createdAt,labels,assignees,comments")
-		cancel()
 		if err == nil {
 			var raw []struct {
 				Number    int       `json:"number"`
@@ -1711,7 +1733,8 @@ func (a *App) githubIssueList(ctx context.Context, p GitHubListParams) (GitHubIs
 					Login string `json:"login"`
 				} `json:"author"`
 				Labels []struct {
-					Name string `json:"name"`
+					Name  string `json:"name"`
+					Color string `json:"color"`
 				} `json:"labels"`
 				Assignees []struct {
 					Login string `json:"login"`
@@ -1724,9 +1747,11 @@ func (a *App) githubIssueList(ctx context.Context, p GitHubListParams) (GitHubIs
 			issues := make([]GitHubIssueSummary, 0, len(raw))
 			for _, it := range raw {
 				lbls := make([]string, 0, len(it.Labels))
+				lblDetails := make([]GitHubLabel, 0, len(it.Labels))
 				for _, l := range it.Labels {
 					if l.Name != "" {
 						lbls = append(lbls, l.Name)
+						lblDetails = append(lblDetails, GitHubLabel{Name: l.Name, Color: strings.TrimPrefix(strings.TrimSpace(l.Color), "#")})
 					}
 				}
 				asgn := make([]string, 0, len(it.Assignees))
@@ -1744,10 +1769,12 @@ func (a *App) githubIssueList(ctx context.Context, p GitHubListParams) (GitHubIs
 					CreatedAt:     it.CreatedAt,
 					UpdatedAt:     it.UpdatedAt,
 					Labels:        lbls,
+					LabelDetails:  lblDetails,
 					Assignees:     asgn,
 					CommentsCount: len(it.Comments),
 				})
 			}
+			res.ViewerLogin = <-viewerCh
 			res.Issues = issues
 			return res, nil
 		}
@@ -1793,7 +1820,8 @@ func (a *App) githubIssueList(ctx context.Context, p GitHubListParams) (GitHubIs
 			Login string `json:"login"`
 		} `json:"user"`
 		Labels []struct {
-			Name string `json:"name"`
+			Name  string `json:"name"`
+			Color string `json:"color"`
 		} `json:"labels"`
 		Assignees []struct {
 			Login string `json:"login"`
@@ -1808,9 +1836,11 @@ func (a *App) githubIssueList(ctx context.Context, p GitHubListParams) (GitHubIs
 			continue
 		}
 		lbls := make([]string, 0, len(it.Labels))
+		lblDetails := make([]GitHubLabel, 0, len(it.Labels))
 		for _, l := range it.Labels {
 			if l.Name != "" {
 				lbls = append(lbls, l.Name)
+				lblDetails = append(lblDetails, GitHubLabel{Name: l.Name, Color: strings.TrimPrefix(strings.TrimSpace(l.Color), "#")})
 			}
 		}
 		asgn := make([]string, 0, len(it.Assignees))
@@ -1828,10 +1858,12 @@ func (a *App) githubIssueList(ctx context.Context, p GitHubListParams) (GitHubIs
 			CreatedAt:     it.CreatedAt,
 			UpdatedAt:     it.UpdatedAt,
 			Labels:        lbls,
+			LabelDetails:  lblDetails,
 			Assignees:     asgn,
 			CommentsCount: it.Comments,
 		})
 	}
+	res.ViewerLogin = a.cachedGitHubViewerLogin(reqCtx, ghBin, rc.Dir)
 	res.Issues = issues
 	return res, nil
 }
@@ -1851,9 +1883,14 @@ func (a *App) githubIssueDetail(ctx context.Context, p GitHubDetailParams) (GitH
 
 	ghCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	out, stderr, err := ghRunCmdFn(ghCtx, ghBin, rc.Dir,
+	runCmd := ghRunCmdFn
+	viewerCh := make(chan string, 1)
+	go func() {
+		viewerCh <- a.cachedGitHubViewerLoginWithRunner(ghCtx, ghBin, rc.Dir, runCmd)
+	}()
+	out, stderr, err := runCmd(ghCtx, ghBin, rc.Dir,
 		"issue", "view", strconv.Itoa(p.Number), "-R", rc.RepoSlug,
-		"--json", "number,title,body,state,author,url,createdAt,updatedAt,labels,assignees,milestone,comments")
+		"--json", "number,title,body,state,stateReason,closedAt,author,url,createdAt,updatedAt,labels,assignees,milestone,comments,reactionGroups")
 	if err != nil {
 		if stderr == "" {
 			stderr = err.Error()
@@ -1861,46 +1898,69 @@ func (a *App) githubIssueDetail(ctx context.Context, p GitHubDetailParams) (GitH
 		return GitHubIssueDetail{}, fmt.Errorf("获取 Issue #%d 详情失败: %s", p.Number, stderr)
 	}
 
+	type rawReactionGroup struct {
+		Content string `json:"content"`
+		Users   struct {
+			TotalCount int `json:"totalCount"`
+		} `json:"users"`
+	}
 	var raw struct {
-		Number    int       `json:"number"`
-		Title     string    `json:"title"`
-		Body      string    `json:"body"`
-		State     string    `json:"state"`
-		URL       string    `json:"url"`
-		CreatedAt time.Time `json:"createdAt"`
-		UpdatedAt time.Time `json:"updatedAt"`
-		Author    struct {
+		Number      int       `json:"number"`
+		Title       string    `json:"title"`
+		Body        string    `json:"body"`
+		State       string    `json:"state"`
+		StateReason string    `json:"stateReason"`
+		URL         string    `json:"url"`
+		CreatedAt   time.Time `json:"createdAt"`
+		UpdatedAt   time.Time `json:"updatedAt"`
+		ClosedAt    time.Time `json:"closedAt"`
+		Author      struct {
 			Login string `json:"login"`
 		} `json:"author"`
 		Milestone *struct {
 			Title string `json:"title"`
 		} `json:"milestone"`
 		Labels []struct {
-			Name string `json:"name"`
+			Name  string `json:"name"`
+			Color string `json:"color"`
 		} `json:"labels"`
 		Assignees []struct {
 			Login string `json:"login"`
 		} `json:"assignees"`
-		Comments []struct {
+		ReactionGroups []rawReactionGroup `json:"reactionGroups"`
+		Comments       []struct {
 			ID     string `json:"id"`
 			Author struct {
 				Login string `json:"login"`
 			} `json:"author"`
-			Body              string    `json:"body"`
-			CreatedAt         time.Time `json:"createdAt"`
-			UpdatedAt         time.Time `json:"updatedAt"`
-			URL               string    `json:"url"`
-			AuthorAssociation string    `json:"authorAssociation"`
+			Body              string             `json:"body"`
+			CreatedAt         time.Time          `json:"createdAt"`
+			UpdatedAt         time.Time          `json:"updatedAt"`
+			URL               string             `json:"url"`
+			AuthorAssociation string             `json:"authorAssociation"`
+			ReactionGroups    []rawReactionGroup `json:"reactionGroups"`
 		} `json:"comments"`
 	}
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return GitHubIssueDetail{}, fmt.Errorf("解析 Issue 详情失败: %w", err)
 	}
 
+	extractReactions := func(groups []rawReactionGroup) []GitHubReaction {
+		var out []GitHubReaction
+		for _, g := range groups {
+			if g.Content != "" && g.Users.TotalCount > 0 {
+				out = append(out, GitHubReaction{Content: g.Content, Count: g.Users.TotalCount})
+			}
+		}
+		return out
+	}
+
 	lbls := make([]string, 0, len(raw.Labels))
+	lblDetails := make([]GitHubLabel, 0, len(raw.Labels))
 	for _, l := range raw.Labels {
 		if l.Name != "" {
 			lbls = append(lbls, l.Name)
+			lblDetails = append(lblDetails, GitHubLabel{Name: l.Name, Color: strings.TrimPrefix(strings.TrimSpace(l.Color), "#")})
 		}
 	}
 	asgn := make([]string, 0, len(raw.Assignees))
@@ -1919,6 +1979,7 @@ func (a *App) githubIssueDetail(ctx context.Context, p GitHubDetailParams) (GitH
 			UpdatedAt:         cm.UpdatedAt,
 			URL:               cm.URL,
 			AuthorAssociation: cm.AuthorAssociation,
+			Reactions:         extractReactions(cm.ReactionGroups),
 		})
 	}
 	ms := ""
@@ -1935,14 +1996,82 @@ func (a *App) githubIssueDetail(ctx context.Context, p GitHubDetailParams) (GitH
 			CreatedAt:     raw.CreatedAt,
 			UpdatedAt:     raw.UpdatedAt,
 			Labels:        lbls,
+			LabelDetails:  lblDetails,
 			Assignees:     asgn,
 			CommentsCount: len(comments),
 		},
-		RepoSlug:  rc.RepoSlug,
-		Body:      raw.Body,
-		Milestone: ms,
-		Comments:  comments,
+		RepoSlug:    rc.RepoSlug,
+		Body:        raw.Body,
+		Milestone:   ms,
+		StateReason: strings.ToUpper(strings.TrimSpace(raw.StateReason)),
+		ClosedAt:    raw.ClosedAt,
+		Reactions:   extractReactions(raw.ReactionGroups),
+		ViewerLogin: <-viewerCh,
+		Comments:    comments,
 	}, nil
+}
+
+func (a *App) cachedGitHubViewerLogin(ctx context.Context, ghBin, dir string) string {
+	return a.cachedGitHubViewerLoginWithRunner(ctx, ghBin, dir, ghRunCmdFn)
+}
+
+func (a *App) cachedGitHubViewerLoginWithRunner(ctx context.Context, ghBin, dir string, runCmd func(context.Context, string, string, ...string) ([]byte, string, error)) string {
+	if a == nil {
+		return ""
+	}
+	const (
+		viewerSuccessTTL = 10 * time.Minute
+		viewerFailureTTL = time.Minute
+	)
+	a.ghViewerMu.Lock()
+	login := a.ghViewerLogin
+	if ghBin == "" || runCmd == nil {
+		a.ghViewerMu.Unlock()
+		return login
+	}
+	ttl := viewerSuccessTTL
+	if login == "" {
+		ttl = viewerFailureTTL
+	}
+	if !a.ghViewerAt.IsZero() && time.Since(a.ghViewerAt) <= ttl {
+		a.ghViewerMu.Unlock()
+		return login
+	}
+	waitCh := a.ghViewerDone
+	if waitCh == nil {
+		waitCh = make(chan struct{})
+		a.ghViewerDone = waitCh
+		go func() {
+			fetchCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			out, _, err := runCmd(fetchCtx, ghBin, dir, "api", "user", "--jq", ".login")
+			fetched := strings.TrimSpace(string(out))
+			a.ghViewerMu.Lock()
+			a.ghViewerAt = time.Now()
+			if err == nil && fetched != "" && !strings.ContainsAny(fetched, " \t\r\n") {
+				a.ghViewerLogin = fetched
+			}
+			done := a.ghViewerDone
+			a.ghViewerDone = nil
+			a.ghViewerMu.Unlock()
+			if done != nil {
+				close(done)
+			}
+		}()
+	}
+	a.ghViewerMu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-waitCh:
+	case <-ctx.Done():
+	}
+	a.ghViewerMu.Lock()
+	login = a.ghViewerLogin
+	a.ghViewerMu.Unlock()
+	return login
 }
 
 func (a *App) githubIssueComment(ctx context.Context, p GitHubCommentParams) (GitHubActionResult, error) {

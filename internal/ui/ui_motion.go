@@ -31,15 +31,15 @@ const (
 
 	// Desktop popover / menu panel continuity timings (spec §2f, §3: desktop = 2/3 of
 	// mobile 350-500ms; internal items stagger 25ms after panel expands >50%; highlight glides
-	// with ease-in-out).
+	// with fast-attack ease-out so pointer sweeps stay tightly glued to the cursor).
 	menuPanelOpenDur      = 240 * time.Millisecond
 	menuPanelCloseDur     = 175 * time.Millisecond
 	menuStaggerBaseDelay  = 65 * time.Millisecond
 	menuStaggerStep       = 25 * time.Millisecond
 	menuStaggerItemDur    = 110 * time.Millisecond
 	menuStaggerMaxItems   = 8
-	menuHighlightGlideDur = 140 * time.Millisecond
-	menuHighlightKeyDur   = 110 * time.Millisecond
+	menuHighlightGlideDur = 130 * time.Millisecond
+	menuHighlightKeyDur   = 100 * time.Millisecond
 	menuHighlightFadeDur  = 120 * time.Millisecond
 	menuRowReflowDur      = 180 * time.Millisecond
 
@@ -84,7 +84,13 @@ const (
 	drawerCloseDur   = 175 * time.Millisecond
 )
 
-var disclosureOpenEase = ui.CubicBezier(0.22, 1.0, 0.36, 1.0)
+var (
+	disclosureOpenEase     = ui.CubicBezier(0.22, 1.0, 0.36, 1.0)
+	menuHighlightGlideEase = func(t float32) float32 {
+		d := 1 - clamp01(t)
+		return 1 - d*d
+	}
+)
 
 // testElasticPillObserver is nil in production and hooked only by unit tests
 // to inspect live pill geometry, stretch, compression, and settle state per frame.
@@ -1463,6 +1469,7 @@ type menuHighlightOpts struct {
 	KeyboardTriggered bool
 	ReduceMotion      bool
 	Instant           bool
+	Scroll            *ui.ScrollState
 }
 
 // menuHighlightSnapshot exposes the live geometry and opacity of a sliding menu highlight capsule.
@@ -1543,9 +1550,13 @@ type menuHighlightState struct {
 	drawInstalled bool
 	lastRect      ui.Rect
 	lastActiveKey string
+	activeEl      ui.Element
 	lastHostW     float32
 	lastHostH     float32
+	lastScrollY   float32
+	hasScrollY    bool
 	lastSnap      menuHighlightSnapshot
+	scroll        *ui.ScrollState
 
 	x, y, w, h  motionTrack
 	alpha       motionTrack
@@ -1578,7 +1589,7 @@ func getMenuHighlightState(host ui.Element, key string) *menuHighlightState {
 }
 
 // attachSlidingMenuHighlight renders a single highlight capsule that glides smoothly
-// (140ms ease-in-out for pointer, 110ms for keyboard) across hovered or keyboard-selected
+// (120ms fast-attack ease-out for pointer, 95ms for keyboard) across hovered or keyboard-selected
 // menu items inside host. Safe to call repeatedly from ui.Watch apply closures (as in
 // frosted_glass.go): all animation runs purely at paint time via pt.Now() +
 // pt.AnimationFrame(), settling strictly to 0 FPS at rest.
@@ -1592,6 +1603,7 @@ func attachSlidingMenuHighlight(
 ) menuHighlightSnapshot {
 	st := getMenuHighlightState(host, key)
 	st.paint = paint
+	st.scroll = opts.Scroll
 
 	emit := func(snap menuHighlightSnapshot) menuHighlightSnapshot {
 		st.lastSnap = snap
@@ -1601,6 +1613,52 @@ func attachSlidingMenuHighlight(
 		return snap
 	}
 
+	syncActiveEl := func(hostRect ui.Rect) {
+		if st.activeEl.Valid() && hostRect.W > 1 && hostRect.H > 1 {
+			b := st.activeEl.LayoutBounds()
+			if b.W > 0.5 && b.H > 0.5 {
+				liveX := b.X - hostRect.X
+				liveY := b.Y - hostRect.Y
+				dx := liveX - st.x.to
+				dy := liveY - st.y.to
+				if st.visible {
+					if absF32(dx) > 0.01 {
+						st.x.from += dx
+						st.x.to = liveX
+					}
+					if absF32(dy) > 0.01 {
+						st.y.from += dy
+						st.y.to = liveY
+					}
+					if absF32(b.W-st.w.to) > 0.5 && !st.w.active {
+						st.w.jump(b.W)
+					}
+					if absF32(b.H-st.h.to) > 0.5 && !st.h.active {
+						st.h.jump(b.H)
+					}
+				} else if st.hasLastRect {
+					if absF32(dx) > 0.01 {
+						st.lastRect.X += dx
+						st.x.from += dx
+						st.x.to = liveX
+					}
+					if absF32(dy) > 0.01 {
+						st.lastRect.Y += dy
+						st.y.from += dy
+						st.y.to = liveY
+					}
+				}
+				return
+			}
+		}
+		if !st.visible && st.hasLastRect && st.scroll != nil && st.hasScrollY {
+			sy := st.scroll.Y()
+			if dsy := sy - st.lastScrollY; absF32(dsy) > 0.01 {
+				st.lastRect.Y -= dsy
+			}
+		}
+	}
+
 	ensureDraw := func() {
 		if st.drawInstalled {
 			return
@@ -1608,6 +1666,12 @@ func attachSlidingMenuHighlight(
 		st.drawInstalled = true
 		host.Draw(func(pt *ui.Painter, r ui.Rect) {
 			now := pt.Now()
+			syncActiveEl(host.LayoutBounds())
+			if st.scroll != nil {
+				st.lastScrollY = st.scroll.Y()
+				st.hasScrollY = true
+			}
+
 			curX, mX := st.x.eval(now)
 			curY, mY := st.y.eval(now)
 			curW, mW := st.w.eval(now)
@@ -1620,6 +1684,7 @@ func attachSlidingMenuHighlight(
 			if !st.visible && curA <= 0.005 {
 				st.tracked = false
 				st.lastActiveKey = ""
+				st.activeEl = ui.Element{}
 				curA = 0
 				inFlight = false
 			}
@@ -1634,13 +1699,12 @@ func attachSlidingMenuHighlight(
 
 			aVal := clamp01(curA)
 			if st.hasLastRect && aVal > 0.005 && st.paint != nil {
-				st.paint(
-					pt,
-					ui.Rect{X: r.X + curR.X, Y: r.Y + curR.Y, W: curR.W, H: curR.H},
-					clamp01(curD),
-					clamp01(curS),
-					aVal,
-				)
+				pr := ui.Rect{X: r.X + curR.X, Y: r.Y + curR.Y, W: curR.W, H: curR.H}
+				if st.scroll != nil {
+					pt.Clip(r, 0, func() { st.paint(pt, pr, clamp01(curD), clamp01(curS), aVal) })
+				} else {
+					st.paint(pt, pr, clamp01(curD), clamp01(curS), aVal)
+				}
 			}
 
 			if st.hasLastRect || st.visible {
@@ -1703,12 +1767,20 @@ func attachSlidingMenuHighlight(
 
 	if !hasHost {
 		st.lastActiveKey = activeKey
+		st.activeEl = ui.Element{}
 		st.tracked = false
 		st.visible = false
 		return emit(menuHighlightSnapshot{Active: false, Visible: activeKey != "", Alpha: 1, ActiveKey: activeKey})
 	}
 
 	ensureDraw()
+	if st.tracked {
+		syncActiveEl(hostRect)
+	}
+	if opts.Scroll != nil {
+		st.lastScrollY = opts.Scroll.Y()
+		st.hasScrollY = true
+	}
 
 	// No active item: fade highlight out cleanly in place, resetting tracking once invisible.
 	if !hasActive {
@@ -1718,6 +1790,7 @@ func attachSlidingMenuHighlight(
 		if !st.hasLastRect {
 			st.alpha.jump(0)
 			st.lastActiveKey = ""
+			st.activeEl = ui.Element{}
 			st.tracked = false
 			host.Repaint()
 			return emit(menuHighlightSnapshot{Active: true, Visible: false, Alpha: 0})
@@ -1728,13 +1801,14 @@ func attachSlidingMenuHighlight(
 			st.sel.jump(0)
 		} else {
 			st.alpha.toTarget(now, 0, menuHighlightFadeDur, ui.EaseOut)
-			st.danger.toTarget(now, 0, menuHighlightGlideDur, ui.EaseInOut)
-			st.sel.toTarget(now, 0, menuHighlightGlideDur, ui.EaseInOut)
+			st.danger.toTarget(now, 0, menuHighlightGlideDur, ui.EaseOut)
+			st.sel.toTarget(now, 0, menuHighlightGlideDur, ui.EaseOut)
 		}
 		curA, mA := st.alpha.eval(now)
 		if curA <= 0.005 {
 			st.tracked = false
 			st.lastActiveKey = ""
+			st.activeEl = ui.Element{}
 			curA = 0
 			mA = false
 		}
@@ -1751,6 +1825,7 @@ func attachSlidingMenuHighlight(
 	targetR, ok := relRect(activeItem.El)
 	if !ok {
 		st.lastActiveKey = activeKey
+		st.activeEl = ui.Element{}
 		return emit(menuHighlightSnapshot{Active: false, Visible: true, Alpha: 1, ActiveKey: activeKey})
 	}
 
@@ -1760,6 +1835,7 @@ func attachSlidingMenuHighlight(
 	st.lastHostW = hostRect.W
 	st.lastHostH = hostRect.H
 	st.visible = true
+	st.activeEl = activeItem.El
 	selectionChanged := activeKey != st.lastActiveKey
 
 	if !st.tracked {
@@ -1838,12 +1914,12 @@ func attachSlidingMenuHighlight(
 		if anyFocusVisible {
 			glideDur = menuHighlightKeyDur
 		}
-		st.x.toTarget(now, targetR.X, glideDur, ui.EaseInOut)
-		st.y.toTarget(now, targetR.Y, glideDur, ui.EaseInOut)
-		st.w.toTarget(now, targetR.W, glideDur, ui.EaseInOut)
-		st.h.toTarget(now, targetR.H, glideDur, ui.EaseInOut)
-		st.danger.toTarget(now, targetDanger, menuHighlightGlideDur, ui.EaseInOut)
-		st.sel.toTarget(now, targetSel, menuHighlightGlideDur, ui.EaseInOut)
+		st.x.toTarget(now, targetR.X, glideDur, menuHighlightGlideEase)
+		st.y.toTarget(now, targetR.Y, glideDur, menuHighlightGlideEase)
+		st.w.toTarget(now, targetR.W, glideDur, menuHighlightGlideEase)
+		st.h.toTarget(now, targetR.H, glideDur, menuHighlightGlideEase)
+		st.danger.toTarget(now, targetDanger, menuHighlightGlideDur, menuHighlightGlideEase)
+		st.sel.toTarget(now, targetSel, menuHighlightGlideDur, menuHighlightGlideEase)
 		st.alpha.toTarget(now, 1, menuHighlightFadeDur, ui.EaseOut)
 		st.lastActiveKey = activeKey
 	}
@@ -1927,6 +2003,11 @@ func paintGlassHoverHighlight(pt *ui.Painter, p palette, pr ui.Rect, radius, alp
 		return
 	}
 	rad := min(radius, min(pr.W, pr.H)*0.5)
+	if pt.Preferences().ReduceTransparency {
+		pt.Fill(pr, scaleColorAlpha(p.PanelOpaque, alpha), rad)
+		pt.Border(pr, scaleColorAlpha(p.BorderStrong, alpha), 1, rad)
+		return
+	}
 	if !glassIsSolid(p.GlassLevel) {
 		sh := p.Shadow.Alpha(0.18)
 		if p.Dark {
@@ -2075,6 +2156,25 @@ type popoverFocusHandle struct {
 	hadFocusChild    bool
 	kbdOpened        bool
 	dismissedOutside bool
+	extraTriggers    []ui.Element
+	restoreTarget    ui.Element
+}
+
+// TrackTrigger registers an additional focusable trigger button sharing the same popover
+// (such as the twin quick-config half of the composer model pill).
+func (h *popoverFocusHandle) TrackTrigger(el ui.Element) {
+	if h == nil || !el.Valid() {
+		return
+	}
+	h.extraTriggers = append(h.extraTriggers, el)
+	ui.OnCleanup(func() {
+		for i, cur := range h.extraTriggers {
+			if cur == el {
+				h.extraTriggers = append(h.extraTriggers[:i], h.extraTriggers[i+1:]...)
+				break
+			}
+		}
+	})
 }
 
 // MarkPressedOutside notes that the popover was dismissed by pressing outside so focus
@@ -2101,7 +2201,8 @@ func (h *popoverFocusHandle) TrackPanel(panel ui.Element) {
 }
 
 // syncPopoverFocus watches isOpen on anchor and restores keyboard focus to anchor
-// when the popover closes without an outside press.
+// when a keyboard-opened popover closes without an outside press. Pointer-opened
+// popovers do not force a keyboard focus ring onto anchor on close.
 func syncPopoverFocus(anchor ui.Element, isOpen func() bool) *popoverFocusHandle {
 	h := &popoverFocusHandle{
 		JustOpenedByKbd: ui.NewSignal(false),
@@ -2113,7 +2214,20 @@ func syncPopoverFocus(anchor ui.Element, isOpen func() bool) *popoverFocusHandle
 	ui.Watch(isOpen, func(open, _ bool) {
 		if open {
 			if !wasOpen {
-				h.kbdOpened = anchor.FocusVisible() || anchor.Focused()
+				h.kbdOpened = false
+				h.restoreTarget = anchor
+				if anchor.FocusVisible() {
+					h.kbdOpened = true
+					h.restoreTarget = anchor
+				} else {
+					for _, tr := range h.extraTriggers {
+						if tr.Valid() && tr.FocusVisible() {
+							h.kbdOpened = true
+							h.restoreTarget = tr
+							break
+						}
+					}
+				}
 				h.hadFocusChild = false
 				h.dismissedOutside = false
 				h.JustOpenedByKbd.Set(h.kbdOpened)
@@ -2122,13 +2236,18 @@ func syncPopoverFocus(anchor ui.Element, isOpen func() bool) *popoverFocusHandle
 			return
 		}
 		if wasOpen {
-			if !h.dismissedOutside && (h.hadFocusChild || h.kbdOpened) {
-				anchor.Focus()
+			if !h.dismissedOutside && h.kbdOpened {
+				target := h.restoreTarget
+				if !target.Valid() {
+					target = anchor
+				}
+				target.Focus()
 			}
 			wasOpen = false
 			h.hadFocusChild = false
 			h.kbdOpened = false
 			h.dismissedOutside = false
+			h.restoreTarget = ui.Element{}
 			h.JustOpenedByKbd.Set(false)
 		}
 	})

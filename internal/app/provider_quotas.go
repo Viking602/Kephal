@@ -74,7 +74,7 @@ func (a *App) invalidateProviderQuotaCache() {
 func (a *App) fetchProviderQuotas(ctx context.Context, p ProviderQuotasParams) ProviderQuotasResult {
 	settings := a.runtimeSettings()
 	providers := settings.ModelProviders
-	cfgHash := providerQuotaConfigHash(providers)
+	cfgHash := a.providerQuotaConfigHash(providers)
 
 	a.provQuotaMu.Lock()
 	if !p.Force && a.provQuotaCache != nil && a.provQuotaHash == cfgHash && time.Since(a.provQuotaAt) < providerQuotaCacheTTL {
@@ -101,7 +101,15 @@ func (a *App) fetchProviderQuotas(ctx context.Context, p ProviderQuotasParams) P
 		}
 		cp := prov.Clone()
 		wg.Go(func() {
-			info, ok := FetchCustomProviderQuota(ctx, cp, env)
+			var (
+				info ProviderQuotaInfo
+				ok   bool
+			)
+			if cp.UsesOAuth() && adapter == "opencode-go" {
+				info, ok = a.fetchOpenCodeGoOAuthQuota(ctx, cp)
+			} else {
+				info, ok = FetchCustomProviderQuota(ctx, cp, env)
+			}
 			if !ok {
 				return
 			}
@@ -152,13 +160,24 @@ func cloneProviderQuotaMap(src map[string]ProviderQuotaInfo) map[string]Provider
 	return dst
 }
 
+func (a *App) providerQuotaConfigHash(providers []domain.CustomModelProvider) string {
+	return providerQuotaConfigHashWithOAuth(providers, a.openCodeOAuth)
+}
+
 func providerQuotaConfigHash(providers []domain.CustomModelProvider) string {
+	return providerQuotaConfigHashWithOAuth(providers, nil)
+}
+
+func providerQuotaConfigHashWithOAuth(providers []domain.CustomModelProvider, oauth *openCodeOAuthManager) string {
 	h := sha256.New()
 	for _, p := range providers {
 		if !p.Enabled {
 			continue
 		}
-		_, _ = io.WriteString(h, p.ID+"\x00"+p.Name+"\x00"+string(p.API)+"\x00"+p.BaseURL+"\x00"+p.APIKey+"\x00")
+		_, _ = io.WriteString(h, p.ID+"\x00"+p.Name+"\x00"+string(p.API)+"\x00"+p.BaseURL+"\x00"+string(p.AuthMode)+"\x00"+p.APIKey+"\x00")
+		if p.UsesOAuth() && oauth != nil {
+			_, _ = io.WriteString(h, "oauth:"+oauth.ConfigFingerprint(p.ID)+"\x00")
+		}
 		if len(p.Headers) > 0 {
 			keys := make([]string, 0, len(p.Headers))
 			for k := range p.Headers {
@@ -277,12 +296,57 @@ func providerDisplayName(p domain.CustomModelProvider) string {
 	return p.ID
 }
 
+func (a *App) fetchOpenCodeGoOAuthQuota(ctx context.Context, p domain.CustomModelProvider) (ProviderQuotaInfo, bool) {
+	if a.openCodeOAuth == nil {
+		return ProviderQuotaInfo{}, false
+	}
+	st := a.openCodeOAuth.Status(p.ID)
+	if !st.Connected && !st.NeedsAuth {
+		return ProviderQuotaInfo{}, false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if st.NeedsAuth {
+		return ProviderQuotaInfo{
+			ProviderID:   p.ID,
+			ProviderName: providerDisplayName(p),
+			Kind:         ProviderQuotaKindBuckets,
+			Plan:         "Go",
+			Error:        "OAuth sign-in required",
+			UpdatedAt:    time.Now().Unix(),
+		}, true
+	}
+	tok, orgID, err := a.openCodeOAuth.ResolveBearerToken(reqCtx, p.ID, p.BaseURL, "")
+	if err != nil {
+		return ProviderQuotaInfo{
+			ProviderID:   p.ID,
+			ProviderName: providerDisplayName(p),
+			Kind:         ProviderQuotaKindBuckets,
+			Plan:         "Go",
+			Error:        err.Error(),
+			UpdatedAt:    time.Now().Unix(),
+		}, true
+	}
+	info, status, ok := fetchOpenCodeGoQuotaWithAuth(reqCtx, p, tok, orgID, true)
+	if status == http.StatusUnauthorized {
+		if refreshed, nextOrg, rerr := a.openCodeOAuth.ResolveBearerToken(reqCtx, p.ID, p.BaseURL, tok); rerr == nil && refreshed != "" {
+			info, _, ok = fetchOpenCodeGoQuotaWithAuth(reqCtx, p, refreshed, nextOrg, true)
+		}
+	}
+	return info, ok
+}
+
 // fetchOpenCodeGoQuota calls OpenCode Go's official usage endpoint:
 // GET https://opencode.ai/inference/go/v1/usage
 func fetchOpenCodeGoQuota(ctx context.Context, p domain.CustomModelProvider, apiKey string) (ProviderQuotaInfo, bool) {
+	info, _, ok := fetchOpenCodeGoQuotaWithAuth(ctx, p, apiKey, "", false)
+	return info, ok
+}
+
+func fetchOpenCodeGoQuotaWithAuth(ctx context.Context, p domain.CustomModelProvider, bearer, orgID string, isOAuth bool) (ProviderQuotaInfo, int, bool) {
 	root := domain.OpenCodeGoRootURL(p.BaseURL)
 	if root == "" {
-		return ProviderQuotaInfo{}, false
+		return ProviderQuotaInfo{}, 0, false
 	}
 	endpoint := root + "/v1/usage"
 	now := time.Now().Unix()
@@ -294,22 +358,30 @@ func fetchOpenCodeGoQuota(ctx context.Context, p domain.CustomModelProvider, api
 		UpdatedAt:    now,
 	}
 
-	status, body, err := doProviderQuotaGET(ctx, endpoint, apiKey, p.Headers)
+	headers := p.Headers
+	if isOAuth {
+		headers = cloneHeadersWithOrg(p.Headers, orgID)
+	}
+	status, body, err := doProviderQuotaGET(ctx, endpoint, bearer, headers)
 	if err != nil {
 		base.Error = err.Error()
-		return base, true
+		return base, 0, true
 	}
 	if status == http.StatusUnauthorized {
-		base.Error = "Invalid API key"
-		return base, true
+		if isOAuth {
+			base.Error = "OAuth session expired"
+		} else {
+			base.Error = "Invalid API key"
+		}
+		return base, status, true
 	}
 	if status == http.StatusForbidden {
 		base.Error = "No active Go subscription"
-		return base, true
+		return base, status, true
 	}
 	if status < 200 || status >= 300 {
 		base.Error = fmt.Sprintf("HTTP %d", status)
-		return base, true
+		return base, status, true
 	}
 
 	type windowPayload struct {
@@ -330,7 +402,7 @@ func fetchOpenCodeGoQuota(ctx context.Context, p domain.CustomModelProvider, api
 	}
 	if err := json.Unmarshal(body, &wrapper); err != nil {
 		base.Error = "Invalid usage response"
-		return base, true
+		return base, status, true
 	}
 	u := wrapper.Usage
 	if u == nil {
@@ -367,13 +439,13 @@ func fetchOpenCodeGoQuota(ctx context.Context, p domain.CustomModelProvider, api
 		})
 	}
 	if len(buckets) == 0 {
-		return ProviderQuotaInfo{}, false
+		return ProviderQuotaInfo{}, status, false
 	}
 	base.Quota = &agent.QuotaInfo{
 		Buckets:   buckets,
 		UpdatedAt: now,
 	}
-	return base, true
+	return base, status, true
 }
 
 // fetchOpenRouterQuota calls OpenRouter's key metadata endpoint:

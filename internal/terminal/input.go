@@ -108,6 +108,9 @@ func (s *screen) key(in Input) string {
 		return ""
 	}
 	if s.kittyKeys != 0 && (mods != 0 || r == 0x1b) {
+		if mods == 0 {
+			return fmt.Sprintf("\x1b[%du", unicode.ToLower(r))
+		}
 		return fmt.Sprintf("\x1b[%d;%du", unicode.ToLower(r), int(mods)+1)
 	}
 	if mods&Control != 0 {
@@ -116,6 +119,8 @@ func (s *screen) key(in Input) string {
 			key = "\x00"
 		case r >= 'A' && r <= '_':
 			key = string(r & 0x1f)
+		case r == '/':
+			key = "\x1f"
 		case r == '?':
 			key = "\x7f"
 		case r == '\r' || r == '\t' || r == 0x7f || r == 0x1b:

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -315,7 +316,8 @@ func (s *desktop) syncLiveEntryArrivals(v *sessionView, reduceMotion bool) {
 			v.liveArrived = make(map[string]bool, 16)
 		}
 		v.liveArrived[e.ID] = true
-		if e.Kind == "assistant" {
+		switch e.Kind {
+		case "assistant":
 			if v.streamedRuns == nil {
 				v.streamedRuns = make(map[string]bool, 8)
 			}
@@ -324,6 +326,17 @@ func (s *desktop) syncLiveEntryArrivals(v *sessionView, reduceMotion bool) {
 				v.entryRevealing = make(map[string]bool, 16)
 			}
 			v.entryRevealing[e.ID] = true
+		case "reasoning":
+			if v.seenLiveReasoning == nil {
+				v.seenLiveReasoning = make(map[string]bool, 8)
+			}
+			v.seenLiveReasoning[e.ID] = true
+			if strings.TrimSpace(e.Text) != "" {
+				if v.entryRevealing == nil {
+					v.entryRevealing = make(map[string]bool, 16)
+				}
+				v.entryRevealing[e.ID] = true
+			}
 		}
 	}
 }
@@ -814,8 +827,11 @@ func (s *desktop) syncLiveTraceGrace(v *sessionView, rows []timelineRow, reduceM
 
 	if !maps.Equal(v.liveSegGraceActive, activeSegments) || !maps.Equal(v.liveReasonGraceActive, activeReasons) {
 		v.timelineCache.wake.structure = true
+		v.liveSegGraceActive, v.liveReasonGraceActive = activeSegments, activeReasons
+		bumpU64(v.rxInit().liveGraceRev)
+	} else {
+		v.liveSegGraceActive, v.liveReasonGraceActive = activeSegments, activeReasons
 	}
-	v.liveSegGraceActive, v.liveReasonGraceActive = activeSegments, activeReasons
 
 	for k := range v.liveSegGrace {
 		if _, ok := activeSegKeys[k]; !ok {
@@ -1282,23 +1298,111 @@ func (s *desktop) renderTimelineListRow(p palette, t domain.Thread, v *sessionVi
 	}
 }
 
-func (s *desktop) renderLiveTraceGroup(p palette, t domain.Thread, v *sessionView, row timelineListRow) {
-	ui.Column().Key(row.key).Style(style.Width(style.Fill)).Children(func() {
+type liveTraceChild struct {
+	key     string
+	data    *ui.Signal[timelineRow]
+	showGap *ui.Signal[bool]
+}
+
+// renderLiveTraceGroupReactive mounts each item inside a live-trace bundle via a
+// keyed ui.For + per-child Signal so updating a live tool bar or appending a new
+// segment NEVER tears down sibling reasoning blocks, resets spinners, or breaks
+// ContentTransition / slot-width animations.
+func (s *desktop) renderLiveTraceGroupReactive(thread func() domain.Thread, v *sessionView, rowSig *ui.Signal[timelineListRow]) {
+	initRow := ui.Untrack(rowSig.Get)
+	byKey := make(map[string]liveTraceChild, len(initRow.items)+4)
+	children := ui.NewSignalFunc([]liveTraceChild(nil), nil)
+
+	syncChildren := func(row timelineListRow) {
+		next := make([]liveTraceChild, 0, len(row.items))
+		seen := make(map[string]struct{}, len(row.items))
+		orderChanged := len(row.items) != len(children.Peek())
+		prevList := children.Peek()
 		for i := range row.items {
-			item := &row.items[i]
-			if i > 0 || row.leadingGap {
-				ui.Box().Key(item.key+"/trace-gap").Style(style.Height(6), traceCollapseTransition(p, s.reduceMotionPeek()))
-			}
-			if item.kind == timelineRowWorkHeader && len(item.folded) > 0 {
-				ui.Dynamic(func() {
-					_ = v.isExpanded(item.key)
-					s.renderTimelineListRow(s.pal(), t, v, timelineListRow{kind: timelineListContent, key: item.key, model: item})
-				})
+			it := snapshotTimelineRow(row.items[i])
+			wantGap := row.leadingGap || i > 0
+			ch, ok := byKey[it.key]
+			if !ok {
+				ch = liveTraceChild{
+					key:     it.key,
+					data:    ui.NewSignalFunc(it, nil),
+					showGap: ui.NewSignal(wantGap),
+				}
+				byKey[it.key] = ch
+				orderChanged = true
 			} else {
-				s.renderTimelineListRow(p, t, v, timelineListRow{kind: timelineListContent, key: item.key, model: item})
+				if ch.showGap.Peek() != wantGap {
+					ch.showGap.Set(wantGap)
+				}
+				if !reflect.DeepEqual(ch.data.Peek(), it) {
+					ch.data.Set(it)
+				}
+			}
+			if !orderChanged && prevList[i].key != it.key {
+				orderChanged = true
+			}
+			next = append(next, ch)
+			seen[it.key] = struct{}{}
+		}
+		for k := range byKey {
+			if _, keep := seen[k]; !keep {
+				delete(byKey, k)
+				orderChanged = true
 			}
 		}
+		if orderChanged {
+			children.Set(next)
+		}
+	}
+	syncChildren(initRow)
+	ui.WatchFunc(rowSig.Get, func(next, _ timelineListRow) {
+		if next.kind == timelineListLiveTrace {
+			syncChildren(next)
+		}
+	}, func(a, b timelineListRow) bool { return reflect.DeepEqual(a, b) })
+
+	ui.Column().Key(initRow.key).Style(style.Width(style.Fill)).Children(func() {
+		ui.For(children.Get, func(ch liveTraceChild) string { return ch.key }, func(ch liveTraceChild) {
+			initItem := ui.Untrack(ch.data.Get)
+			ui.Show(ch.showGap.Get, func() {
+				ui.Box().Key(ch.key+"/trace-gap").Style(style.Height(6), s.palStyle(func(p palette) style.Attr {
+					return traceCollapseTransition(p, s.reduceMotion())
+				}))
+			})
+			switch initItem.kind {
+			case timelineRowEntry:
+				if initItem.entry.Kind == "reasoning" {
+					s.reasoningBlockReactive(thread, v, ch.data.Get, true)
+					return
+				}
+			case timelineRowWorkHeader:
+				isLiveFn := func() bool { return ch.data.Get().isLive }
+				ui.Show(isLiveFn, func() {
+					s.v1LiveWorkBarReactive(thread, v, ch.data.Get)
+				}, func() {
+					ui.Dynamic(func() {
+						_ = s.rxInit().language.Get()
+						if v != nil {
+							_ = v.isExpanded(ch.key)
+						}
+						it := ch.data.Get()
+						s.v1TurnSummary(s.pal(), thread(), v, it)
+					})
+				})
+				return
+			}
+			ui.Dynamic(func() {
+				_ = s.rxInit().language.Get()
+				it := ch.data.Get()
+				s.renderTimelineListRow(s.pal(), thread(), v, timelineListRow{kind: timelineListContent, key: it.key, model: &it})
+			})
+		})
 	})
+}
+
+func (s *desktop) renderLiveTraceGroup(p palette, t domain.Thread, v *sessionView, row timelineListRow) {
+	sig := ui.NewSignalFunc(row, nil)
+	s.renderLiveTraceGroupReactive(func() domain.Thread { return t }, v, sig)
 }
 
 // Collapse each visible virtual row in place while the completed turn folds.

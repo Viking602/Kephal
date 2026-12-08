@@ -733,11 +733,21 @@ func (s *desktop) renderRuntimeEvent(p palette, v *sessionView, e domain.Entry, 
 		if label == "" {
 			return
 		}
+		stAnim, stSettle := s.stepSettleState(v, "ev-st/"+e.ID, running, func() liveStepSnapshot {
+			return liveStepSnapshot{icon: kubai.LoaderCircle(), verb: label, hadShimmer: true}
+		})
 		s.centeredEventDivider(p, "ev-st-"+e.ID, func() {
 			if running {
 				paintSpinningIcon("st-spin-"+e.ID, kubai.LoaderCircle(), 12, 12, s.palColor(func(p palette) style.Color { return p.TextMuted }), 1100*time.Millisecond, s.reduceMotion)
 				liveText("ev-st-lbl-"+e.ID, label, true, s.reduceMotion).
 					Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0), style.Shrink(1))
+			} else if stSettle != nil && stAnim != nil {
+				v1SettlingIconSlot(s.pal, "st-ic-"+e.ID, stAnim.snap.icon, kubai.Sparkles(), 12, 12,
+					func(p palette) style.Color { return p.TextMuted },
+					func(p palette) style.Color { return p.IconMuted },
+					stAnim.startedAt, stSettle)
+				lblEl := ui.Text(label).Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0), style.Shrink(1))
+				applySettlingShimmerMask(lblEl, stSettle)
 			} else {
 				ui.Icon(kubai.Sparkles()).Style(style.FontSize(12), style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })), style.NoShrink(true))
 				ui.Text(label).Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0), style.Shrink(1))
@@ -901,6 +911,9 @@ func effectiveRetryStatus(s *desktop, v *sessionView, e domain.Entry, isRunActiv
 func (s *desktop) expandableQuietEventRow(v *sessionView, key string, ic *ui.SVG, icCol func() style.Color, label, detail string, running bool) {
 	hasDetail := strings.TrimSpace(detail) != ""
 	open, toggle := eventDisclosure(v, key)
+	qAnim, qSettle := s.stepSettleState(v, "qev/"+key, running, func() liveStepSnapshot {
+		return liveStepSnapshot{icon: kubai.LoaderCircle(), verb: label, hadShimmer: true}
+	})
 	ui.Column().Key(key + "/acc").Style(style.Width(style.Fill)).Children(func() {
 		var prog *ui.Animated
 		btn := ui.ButtonBase().Key(key+"/toggle").Label(label).Disabled(!hasDetail).
@@ -917,6 +930,13 @@ func (s *desktop) expandableQuietEventRow(v *sessionView, key string, ic *ui.SVG
 				paintSpinningIcon(key+"/qev-spin", kubai.LoaderCircle(), 13, 12.5, icCol, 1100*time.Millisecond, s.reduceMotion)
 				liveText(key+"/live-lbl", label, true, s.reduceMotion).
 					Style(style.FontSize(12), style.FontWeight(480), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0))
+			} else if qSettle != nil && qAnim != nil {
+				v1SettlingIconSlot(s.pal, key+"/qev-ic", qAnim.snap.icon, ic, 13, 12.5,
+					func(palette) style.Color { return icCol() },
+					func(palette) style.Color { return icCol() },
+					qAnim.startedAt, qSettle)
+				lblEl := ui.Text(label).Style(style.FontSize(12), style.FontWeight(480), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0))
+				applySettlingShimmerMask(lblEl, qSettle)
 			} else {
 				ui.Icon(ic).Style(style.FontSize(12.5), style.TextColor(icCol), style.NoShrink(true))
 				ui.Text(label).Style(style.FontSize(12), style.FontWeight(480), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0))

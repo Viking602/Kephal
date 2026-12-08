@@ -20,10 +20,12 @@ import (
 
 // FetchProviderModelsParams parameterizes the `providers.fetch_models` RPC.
 type FetchProviderModelsParams struct {
-	API     domain.ProviderAPI `json:"api"`
-	BaseURL string             `json:"base_url"`
-	APIKey  string             `json:"api_key,omitempty"`
-	Headers map[string]string  `json:"headers,omitempty"`
+	ProviderID string                  `json:"provider_id,omitempty"`
+	API        domain.ProviderAPI      `json:"api"`
+	BaseURL    string                  `json:"base_url"`
+	AuthMode   domain.ProviderAuthMode `json:"auth_mode,omitempty"`
+	APIKey     string                  `json:"api_key,omitempty"`
+	Headers    map[string]string       `json:"headers,omitempty"`
 }
 
 // FetchProviderModelsResult returns models discovered from a remote provider's `/models` endpoint.
@@ -36,11 +38,13 @@ type FetchProviderModelsResult struct {
 
 // TestProviderConnectionParams parameterizes the `providers.test_connection` RPC.
 type TestProviderConnectionParams struct {
-	API       domain.ProviderAPI `json:"api"`
-	BaseURL   string             `json:"base_url"`
-	APIKey    string             `json:"api_key,omitempty"`
-	Headers   map[string]string  `json:"headers,omitempty"`
-	TestModel string             `json:"test_model,omitempty"`
+	ProviderID string                  `json:"provider_id,omitempty"`
+	API        domain.ProviderAPI      `json:"api"`
+	BaseURL    string                  `json:"base_url"`
+	AuthMode   domain.ProviderAuthMode `json:"auth_mode,omitempty"`
+	APIKey     string                  `json:"api_key,omitempty"`
+	Headers    map[string]string       `json:"headers,omitempty"`
+	TestModel  string                  `json:"test_model,omitempty"`
 }
 
 // TestProviderConnectionResult summarizes live endpoint connectivity and latency.
@@ -57,11 +61,69 @@ type TestProviderConnectionResult struct {
 var providerFetchClient = &http.Client{Timeout: 12 * time.Second}
 
 func (a *App) fetchProviderModels(ctx context.Context, p FetchProviderModelsParams) FetchProviderModelsResult {
-	return FetchProviderModels(ctx, p)
+	if domain.NormalizeProviderAuthMode(p.AuthMode) != domain.ProviderAuthOAuth {
+		return FetchProviderModels(ctx, p)
+	}
+	tok, orgID, err := a.openCodeOAuth.ResolveBearerToken(ctx, p.ProviderID, p.BaseURL, "")
+	if err != nil {
+		return FetchProviderModelsResult{Error: err.Error()}
+	}
+	res := FetchProviderModels(ctx, withOAuthFetchParams(p, tok, orgID))
+	if strings.HasPrefix(res.Error, "HTTP 401:") {
+		if refreshed, nextOrg, rerr := a.openCodeOAuth.ResolveBearerToken(ctx, p.ProviderID, p.BaseURL, tok); rerr == nil && refreshed != "" {
+			res = FetchProviderModels(ctx, withOAuthFetchParams(p, refreshed, nextOrg))
+		}
+	}
+	return res
 }
 
 func (a *App) testProviderConnection(ctx context.Context, p TestProviderConnectionParams) TestProviderConnectionResult {
-	return TestProviderConnection(ctx, p)
+	if domain.NormalizeProviderAuthMode(p.AuthMode) != domain.ProviderAuthOAuth {
+		return TestProviderConnection(ctx, p)
+	}
+	started := time.Now()
+	tok, orgID, err := a.openCodeOAuth.ResolveBearerToken(ctx, p.ProviderID, p.BaseURL, "")
+	if err != nil {
+		return TestProviderConnectionResult{
+			OK:        false,
+			LatencyMs: max(int64(1), time.Since(started).Milliseconds()),
+			Error:     err.Error(),
+		}
+	}
+	res := TestProviderConnection(ctx, withOAuthTestParams(p, tok, orgID))
+	if !res.OK && strings.HasPrefix(res.Error, "HTTP 401:") {
+		if refreshed, nextOrg, rerr := a.openCodeOAuth.ResolveBearerToken(ctx, p.ProviderID, p.BaseURL, tok); rerr == nil && refreshed != "" {
+			res = TestProviderConnection(ctx, withOAuthTestParams(p, refreshed, nextOrg))
+		}
+	}
+	return res
+}
+
+func withOAuthFetchParams(p FetchProviderModelsParams, accessToken, orgID string) FetchProviderModelsParams {
+	out := p
+	out.APIKey = accessToken
+	out.Headers = cloneHeadersWithOrg(p.Headers, orgID)
+	return out
+}
+
+func withOAuthTestParams(p TestProviderConnectionParams, accessToken, orgID string) TestProviderConnectionParams {
+	out := p
+	out.APIKey = accessToken
+	out.Headers = cloneHeadersWithOrg(p.Headers, orgID)
+	return out
+}
+
+func cloneHeadersWithOrg(src map[string]string, orgID string) map[string]string {
+	out := make(map[string]string, len(src)+1)
+	for k, v := range src {
+		if !strings.EqualFold(strings.TrimSpace(k), "authorization") && !strings.EqualFold(strings.TrimSpace(k), "x-opencode-org-id") {
+			out[k] = v
+		}
+	}
+	if strings.TrimSpace(orgID) != "" {
+		out["x-opencode-org-id"] = strings.TrimSpace(orgID)
+	}
+	return out
 }
 
 // TestProviderConnection verifies endpoint reachability and credentials
@@ -99,10 +161,12 @@ func TestProviderConnection(ctx context.Context, p TestProviderConnectionParams)
 		}
 	}
 	res := FetchProviderModels(ctx, FetchProviderModelsParams{
-		API:     p.API,
-		BaseURL: p.BaseURL,
-		APIKey:  p.APIKey,
-		Headers: p.Headers,
+		ProviderID: p.ProviderID,
+		API:        p.API,
+		BaseURL:    p.BaseURL,
+		AuthMode:   p.AuthMode,
+		APIKey:     p.APIKey,
+		Headers:    p.Headers,
 	})
 	elapsed := max(int64(1), time.Since(started).Milliseconds())
 	if res.Error != "" {
@@ -142,12 +206,16 @@ func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) Fetch
 		return FetchProviderModelsResult{Error: fmt.Sprintf("Protocol %q is not supported by any registered runtime.", p.API)}
 	}
 	api := domain.NormalizeProviderAPI(p.API)
-	apiKey := agent.ResolveAPIKeyRef(p.APIKey, os.Environ())
+	isOAuth := domain.NormalizeProviderAuthMode(p.AuthMode) == domain.ProviderAuthOAuth
+	apiKey := strings.TrimSpace(p.APIKey)
+	if !isOAuth {
+		apiKey = agent.ResolveAPIKeyRef(p.APIKey, os.Environ())
+	}
 
 	endpoint := u.JoinPath("models")
 	switch api {
 	case domain.ProviderAPIGoogle:
-		if apiKey != "" {
+		if apiKey != "" && !isOAuth {
 			query := endpoint.Query()
 			query.Set("key", apiKey)
 			endpoint.RawQuery = query.Encode()
@@ -199,11 +267,13 @@ func FetchProviderModels(ctx context.Context, p FetchProviderModelsParams) Fetch
 		}
 		switch api {
 		case domain.ProviderAPIGoogle:
-			// API key passed via query parameter above.
+			if isOAuth && apiKey != "" {
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+			}
 		case domain.ProviderAPIAnthropic:
 			req.Header.Set("anthropic-version", "2023-06-01")
 			if apiKey != "" {
-				if useAnthropicBearer {
+				if isOAuth || useAnthropicBearer {
 					req.Header.Set("Authorization", "Bearer "+apiKey)
 				} else {
 					req.Header.Set("x-api-key", apiKey)

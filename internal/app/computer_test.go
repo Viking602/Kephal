@@ -44,23 +44,33 @@ func TestComputerRPCsAndSettingsPersistence(t *testing.T) {
 		t.Fatal("expected computer use disabled by default")
 	}
 
-	// 2. computer.set_enabled persists to settings.json and survives ValidateRuntimeSettings
+	// 2. computer.set_enabled and computer.set_config persist to settings.json and survive ValidateRuntimeSettings
 	paramsBytes, _ := json.Marshal(ComputerSetEnabledParams{Enabled: true})
 	raw2, err := a.Handle(ctx, ipc.Request{Method: "computer.set_enabled", Params: paramsBytes})
 	if err != nil {
 		t.Fatalf("computer.set_enabled: %v", err)
 	}
 	st2 := raw2.(domain.ComputerState)
-	if !st2.Config.Enabled {
-		t.Fatal("expected computer use enabled after computer.set_enabled")
+	if !st2.Config.Enabled || !st2.Config.IsAutoCheckEnabled() {
+		t.Fatalf("expected computer use enabled with auto-check on by default, got %+v", st2.Config)
+	}
+	disableAuto := true
+	cfgBytes, _ := json.Marshal(ComputerSetConfigParams{DisableAutoCheck: &disableAuto})
+	rawCfg, err := a.Handle(ctx, ipc.Request{Method: "computer.set_config", Params: cfgBytes})
+	if err != nil {
+		t.Fatalf("computer.set_config: %v", err)
+	}
+	stCfg := rawCfg.(domain.ComputerState)
+	if !stCfg.Config.Enabled || stCfg.Config.IsAutoCheckEnabled() {
+		t.Fatalf("expected computer.set_config to disable auto-check while preserving Enabled=true, got %+v", stCfg.Config)
 	}
 	loaded, err := LoadRuntimeSettings(dir)
-	if err != nil || !loaded.ComputerUse.Enabled {
-		t.Fatalf("expected ComputerUse.Enabled persisted to settings.json: err=%v cfg=%+v", err, loaded.ComputerUse)
+	if err != nil || !loaded.ComputerUse.Enabled || !loaded.ComputerUse.DisableAutoCheck {
+		t.Fatalf("expected ComputerUse config persisted to settings.json: err=%v cfg=%+v", err, loaded.ComputerUse)
 	}
 	validated, err := ValidateRuntimeSettings(loaded)
-	if err != nil || !validated.ComputerUse.Enabled {
-		t.Fatalf("ValidateRuntimeSettings dropped ComputerUse.Enabled: err=%v cfg=%+v", err, validated.ComputerUse)
+	if err != nil || !validated.ComputerUse.Enabled || !validated.ComputerUse.DisableAutoCheck {
+		t.Fatalf("ValidateRuntimeSettings dropped ComputerUse fields: err=%v cfg=%+v", err, validated.ComputerUse)
 	}
 
 	// 3. computer.list_tools rejects invalid/missing token

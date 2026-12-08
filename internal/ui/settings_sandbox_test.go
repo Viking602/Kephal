@@ -1,12 +1,20 @@
 package ui
 
 import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"kephal/internal/app"
 	"kephal/internal/domain"
+	"kephal/internal/ipc"
 )
 
 func sandboxDemoCaps() domain.SandboxCapabilities {
@@ -84,5 +92,122 @@ func TestDAGIsolationChipLabels(t *testing.T) {
 	}
 	if l, _ := dagIsolationChip("standard", false); l != "" {
 		t.Fatalf("standard should hide the chip, got %q", l)
+	}
+}
+
+func TestSandboxSelectedCardSurface(t *testing.T) {
+	for _, theme := range []string{"spring-missive", "nebula", "graphite"} {
+		for _, mode := range []string{"light", "dark"} {
+			t.Run(theme+"/"+mode, func(t *testing.T) {
+				s := demoDesktop()
+				s.prefs.Theme, s.prefs.Appearance, s.prefs.Language = theme, mode, "zh-Hans"
+				s.openSettings(settingsTabSandbox, "")
+				tt := ui.NewTester(s.view, 1360, 1000)
+				prefs := ui.Preferences{ReduceMotion: true, TextScale: 1}
+				tt.SetPreferences(prefs)
+				tt.Advance(350 * time.Millisecond)
+				check := func(label string) ui.Rect {
+					t.Helper()
+					card, ok := tt.AccessByRole(ui.RoleButton, label)
+					if !ok || !card.Selected || card.Disabled || card.Bounds.Empty() {
+						t.Fatalf("selected sandbox card %q = %+v", label, card)
+					}
+					r, img := card.Bounds, tt.Image()
+					for _, x := range []float32{0.12, 0.51, 0.9} {
+						bg := img.RGBAAt(int(r.X+r.W*x), int(r.Y+r.H*0.72))
+						// Design §4.2 uses a neutral glass base with a low-chroma tint.
+						spread := int(max(bg.R, bg.G, bg.B)) - int(min(bg.R, bg.G, bg.B))
+						if spread > 58 || contrastRatio(s.palPeek().TextMuted, style.RGB(bg.R, bg.G, bg.B)) < 4.5 {
+							t.Fatalf("selected %q at x=%.2f renders %v", label, x, bg)
+						}
+					}
+					return r
+				}
+				host := "不隔离（宿主机）"
+				r := check(host)
+				saveShotIfRequested(t, "sandbox-selection-"+theme+"-"+mode, tt.Image())
+				tt.MoveTo(r.Center())
+				tt.PressButton(r.Center(), 1, 1)
+				tt.Frame()
+				check(host)
+				tt.ReleaseButton(r.Center(), 1)
+				// Exercise switching even on machines with only the host backend installed.
+				caps := s.sandboxUI.caps
+				caps.Backends = slices.Clone(caps.Backends)
+				target := &caps.Backends[1]
+				target.Available, target.Implemented = true, true
+				label := firstNonEmptyStr(target.NameZH, target.Name)
+				s.applySandboxCaps(caps)
+				s.bumpSandboxUI()
+				tt.Frame()
+				if err := tt.Click(label); err != nil {
+					t.Fatal(err)
+				}
+				tt.Advance(300 * time.Millisecond)
+				check(label)
+				prefs.ReduceTransparency = true
+				tt.SetPreferences(prefs)
+				tt.Frame()
+				check(label)
+			})
+		}
+	}
+}
+
+func TestSandboxLegacyDaemonAndRestartControls(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.ctx = t.Context()
+	s.client = ipc.Client{DataDir: t.TempDir()}
+	s.writes = make(chan func(context.Context), 8)
+	s.daemonRestartRequests = make(chan app.PrepareRestartParams, 1)
+	s.postOverride = func(f func()) { f() }
+	s.setConnected(true)
+	s.setSettingsTab(settingsTabSandbox)
+	s.setSettingsOpen(true)
+	ln, err := ipc.Listen(s.client.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var upgraded atomic.Bool
+	go ipc.Serve(ctx, ln, func(_ context.Context, req ipc.Request) (any, error) {
+		if upgraded.Load() && req.Method == "sandbox.config.get" {
+			return sandboxDemoCaps(), nil
+		}
+		return nil, fmt.Errorf("%w: unknown method %q", domain.ErrInvalid, req.Method)
+	})
+	s.loadSandboxConfig(false)
+	(<-s.writes)(ctx)
+	tt := ui.NewTester(s.view, 1280, 980)
+	tt.Advance(350 * time.Millisecond)
+	if !s.sandboxUI.unsupported || tt.HasExactText(s.tr("Not found")) || tt.HasExactText("Bubblewrap") {
+		t.Fatal("legacy daemon displayed fabricated backend availability")
+	}
+	if err := tt.Click(s.tr("Restart and update daemon")); err != nil {
+		t.Fatal(err)
+	}
+	if req := <-s.daemonRestartRequests; req.Force {
+		t.Fatal("first click forced a restart")
+	}
+	s.finishDaemonRestart(&app.DaemonBusyError{Info: app.ConnectInfo{BuildID: "previous", ActiveTerminals: 2}})
+	if !s.needsConfirm || !strings.Contains(s.confirmLabel, "2 个终端") || len(s.daemonRestartRequests) != 0 {
+		t.Fatalf("busy restart confirmation = %q", s.confirmLabel)
+	}
+	tt.Advance(350 * time.Millisecond)
+	if err := tt.Click(s.tr("Restart now")); err != nil {
+		t.Fatal(err)
+	}
+	if req := <-s.daemonRestartRequests; !req.Force || req.BuildID != "previous" {
+		t.Fatal("explicit confirmation did not request restart")
+	}
+	s.finishDaemonRestart(nil)
+	upgraded.Store(true)
+	s.resetSandboxConnection()
+	(<-s.writes)(ctx)
+	tt.Advance(350 * time.Millisecond)
+	if s.sandboxUI.unsupported || !s.sandboxUI.loaded || !tt.HasExactText("Bubblewrap") {
+		t.Fatal("the open sandbox page did not reload after reconnection")
 	}
 }

@@ -237,6 +237,33 @@ func (s *desktop) saveAttachmentBytes(raw []byte, origName string) (domain.Attac
 	return s.storeAttachment(outBytes, origName, mime, ext)
 }
 
+func isGenericImageName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return true
+	}
+	base := strings.ToLower(filepath.Base(trimmed))
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	return stem == "image" && (ext == "" || isImageFilePath(base))
+}
+
+func tempImageAttachmentName(id, ext string, now time.Time) string {
+	if ext == "" {
+		ext = ".png"
+	} else if !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	suffix := strings.ToLower(strings.TrimSpace(id))
+	if suffix == "" {
+		suffix = strings.ToLower(domain.ID())
+	}
+	if len(suffix) > 4 {
+		suffix = suffix[:4]
+	}
+	return fmt.Sprintf("image-%s-%s%s", now.Format("20060102-150405"), suffix, ext)
+}
+
 func (s *desktop) storeAttachment(raw []byte, name, mime, ext string) (domain.Attachment, error) {
 	if len(raw) > maxAttachmentBytes {
 		return domain.Attachment{}, errors.New(attachmentSizeMessage)
@@ -246,8 +273,17 @@ func (s *desktop) storeAttachment(raw []byte, name, mime, ext string) (domain.At
 		return domain.Attachment{}, err
 	}
 	id := domain.ID()
+	name = strings.TrimSpace(name)
 	if name == "" {
-		name = "image" + ext
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(mime)), "image/") {
+			name = tempImageAttachmentName(id, ext, time.Now())
+		} else {
+			shortID := strings.ToLower(id)
+			if len(shortID) > 4 {
+				shortID = shortID[:4]
+			}
+			name = fmt.Sprintf("attachment-%s-%s%s", time.Now().Format("20060102-150405"), shortID, ext)
+		}
 	}
 	dest := filepath.Join(dir, id+ext)
 	if err := os.WriteFile(dest, raw, 0o600); err != nil {
@@ -498,9 +534,11 @@ func (s *desktop) handleComposerPaste(dst *[]domain.Attachment, pastedText strin
 		if trimmed == "" || isLikelyImageNameOrURL(trimmed) {
 			data := clip.Data(imgFmt)
 			if raw, err := data.Read(imgFmt); err == nil && len(raw) > 0 {
-				name := "image" + extForImageMIME(string(imgFmt))
+				name := ""
 				if isLikelyImageNameOrURL(trimmed) && !strings.Contains(trimmed, "://") {
-					name = filepath.Base(trimmed)
+					if base := filepath.Base(trimmed); !isGenericImageName(base) {
+						name = base
+					}
 				}
 				s.stageImageAttachment(dst, raw, name)
 				return true
@@ -555,7 +593,7 @@ func (s *desktop) handleComposerDrop(card ui.Element, dst *[]domain.Attachment) 
 		}
 		if imgFmt, ok := firstClipboardImageFormat(drop.Data.Formats()); ok {
 			if raw, err := drop.Data.Read(imgFmt); err == nil && len(raw) > 0 {
-				s.stageImageAttachment(dst, raw, "image"+extForImageMIME(string(imgFmt)))
+				s.stageImageAttachment(dst, raw, "")
 			}
 		}
 	})

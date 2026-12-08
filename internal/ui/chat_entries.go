@@ -1166,6 +1166,12 @@ func (s *desktop) assistantEntry(thread func() domain.Thread, v *sessionView, ro
 		})
 	}
 	col.Children(func() {
+		key := e.ID + "/md"
+		shown, sourceDone := s.paceAssistantText(t.ID, key, v, textSig.Get, func() bool {
+			return active.Get() && row().isStreaming && !doneSig.Get()
+		}, arrived)
+		inkDone := ui.NewSignal(true)
+		revealed := func() bool { return sourceDone.Get() && inkDone.Get() }
 		ui.Show(showHeader, func() {
 			ui.Row().Style(style.Width(style.Fill), style.Height(24), style.Align(style.Center), style.Gap(8)).Children(func() {
 				avatar := ui.Box().Style(
@@ -1181,20 +1187,17 @@ func (s *desktop) assistantEntry(thread func() domain.Thread, v *sessionView, ro
 					style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })), style.SingleLine(true))
 				meta()
 				ui.Spacer()
-				ui.Show(func() bool { return doneSig.Get() && !showUsage() }, func() { copy(e.ID + "/copy-asst-hdr") })
+				ui.Show(func() bool { return revealed() && !showUsage() }, func() { copy(e.ID + "/copy-asst-hdr") })
 			})
 		})
 
-		key := e.ID + "/md"
-		shown, revealed := s.paceAssistantText(t.ID, key, v, textSig, func() bool {
-			return active.Get() && row().isStreaming && !doneSig.Get()
-		}, arrived)
-		ui.Show(func() bool { return shown.Get() != "" || revealed.Get() }, func() {
-			s.chatMarkdownCore(t, key, shown.Get, revealed.Get, live, lmarkdown.MarkdownProps{
-				Variant: lmarkdown.Chat, LineHeight: 1.64, FullFeaturedCodeBlock: true,
+		ui.Show(func() bool { return shown.Get() != "" || sourceDone.Get() }, func() {
+			md := s.chatMarkdownCore(t, key, shown.Get, sourceDone.Get, live, lmarkdown.MarkdownProps{
+				Variant: lmarkdown.Chat, LineHeight: 1.64, FullFeaturedCodeBlock: true, Smoothing: lmarkdown.Silky,
 			}, false, t.Worktree)
+			ui.Watch(func() bool { return chatMarkdownRevealed(md) }, func(done, _ bool) { inkDone.Set(done) })
 		})
-		ui.Watch(revealed.Get, func(ready, _ bool) {
+		ui.Watch(revealed, func(ready, _ bool) {
 			if ready {
 				delete(v.entryRevealing, e.ID)
 			} else {
@@ -1206,7 +1209,7 @@ func (s *desktop) assistantEntry(thread func() domain.Thread, v *sessionView, ro
 		})
 		ui.OnCleanup(func() { delete(v.entryRevealing, e.ID) })
 		ui.Show(func() bool {
-			if !revealed.Get() {
+			if !revealed() {
 				return false
 			}
 			m := row()
@@ -1233,7 +1236,7 @@ func (s *desktop) assistantEntry(thread func() domain.Thread, v *sessionView, ro
 
 // Pace the Markdown source before handing it to the retained renderer. Each
 // update ends at a complete link, table row, or other safe text boundary.
-func (s *desktop) paceAssistantText(threadID, key string, v *sessionView, source *ui.Signal[string], streaming func() bool, arrived bool) (*ui.Signal[string], *ui.Signal[bool]) {
+func (s *desktop) paceAssistantText(threadID, key string, v *sessionView, source func() string, streaming func() bool, arrived bool) (*ui.Signal[string], *ui.Signal[bool]) {
 	c := ui.Current()
 	rx := s.rxInit()
 	state := s.markdownStreamState(threadID, key)
@@ -1244,24 +1247,11 @@ func (s *desktop) paceAssistantText(threadID, key string, v *sessionView, source
 		live, reduced, hidden, focused bool
 	}
 	var input streamInput
-	var lastStep time.Time
-	var cancel func()
-	stop := func() {
-		if cancel != nil {
-			cancel()
-			cancel = nil
-		}
-	}
-	ui.OnCleanup(stop)
-	const interval = 16 * time.Millisecond
-	var step func(time.Time, bool)
-	step = func(now time.Time, snap bool) {
-		stop()
-		if input.hidden {
-			return
-		}
+	started := false
+	needsFrame := ui.NewSignal(false)
+	step := func(now time.Time, snap bool) {
 		active := input.live || (arrived && !state.pacer.initialized)
-		prefix, pacing, _ := state.pacer.stepWithOpts(now, input.text, active, input.reduced, snap)
+		prefix, pacing, snapped := state.pacer.stepWithOpts(now, input.text, active, input.reduced, snap)
 		if !input.reduced && (active || pacing) {
 			// Holding an incomplete link can leave an emphasis opener at
 			// the end of the prefix. Recheck that new edge before publishing.
@@ -1269,31 +1259,35 @@ func (s *desktop) paceAssistantText(threadID, key string, v *sessionView, source
 				prefix = prefix[:end]
 			}
 		}
-		if prefix != "" {
-			// This prefix has already reached its display position. The
-			// renderer can heal its open tail without pacing its bytes again.
-			state.seenBefore = true
-		}
-		lastStep = now
+		state.snap = snap || snapped || input.reduced
+		started = true
 		shown.Set(prefix)
 		revealed.Set(!input.live && !pacing)
-		if pacing {
-			cancel = c.After(interval, func() {
-				cancel = nil
-				step(c.Now(), false)
+		needsFrame.Set(pacing)
+	}
+	ui.Watch(needsFrame.Get, func(needed, _ bool) {
+		if needed {
+			ui.OnFrame(func(f ui.Frame) bool {
+				if f.Now.After(state.pacer.lastAt) {
+					step(f.Now, false)
+				}
+				return needsFrame.Peek()
 			})
 		}
-	}
+	})
 	ui.Watch(func() streamInput {
-		return streamInput{source.Get(), streaming(), s.reduceMotion(), rx.windowHidden.Get(), rx.windowFocused.Get()}
+		return streamInput{source(), streaming(), s.reduceMotion(), rx.windowHidden.Get(), rx.windowFocused.Get()}
 	}, func(next, _ streamInput) {
 		input = next
-		now := c.Now()
-		snap := s.snapTimelineStream(v, now) || (lastStep.IsZero() && state.pacer.initialized)
-		if cancel != nil && !snap && !next.hidden && !next.reduced && now.Sub(lastStep) < interval {
+		if next.hidden {
+			needsFrame.Set(false)
 			return
 		}
-		step(now, snap)
+		now := c.Now()
+		snap := s.snapTimelineStream(v, now) || (!started && state.pacer.initialized && !state.mounted)
+		if snap || next.reduced || !needsFrame.Peek() {
+			step(now, snap)
+		}
 	})
 	return shown, revealed
 }

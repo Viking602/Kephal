@@ -14,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	cefentry "kephal-browser-engine/entry"
+	"kephal/internal/app"
 	"kephal/internal/buildinfo"
 	"kephal/internal/ipc"
 	"kephal/internal/platform"
@@ -39,6 +40,17 @@ func Run(args []string) error {
 	}
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		mode, args = args[0], args[1:]
+	}
+	if mode == "version" || mode == "--version" || mode == "-version" {
+		fmt.Printf("%s v%s (%s", buildinfo.ProductName, buildinfo.Version(), buildinfo.Channel())
+		if c := buildinfo.Commit(); c != "" {
+			fmt.Printf(", commit %s", c)
+		}
+		if d := buildinfo.BuildDate(); d != "" {
+			fmt.Printf(", built %s", d)
+		}
+		fmt.Println(")")
+		return nil
 	}
 	if mode == "hook-shim" {
 		os.Exit(runHookShim(args))
@@ -118,7 +130,12 @@ func Run(args []string) error {
 		}
 		if !acquired {
 			_ = platform.ActivateExistingInstance(dir)
-			return nil
+			err := ensureGUIDaemon(ctx, client)
+			var busy *app.DaemonBusyError
+			if errors.As(err, &busy) {
+				return nil
+			}
+			return err
 		}
 		defer guard.Close()
 
@@ -126,7 +143,9 @@ func Run(args []string) error {
 		defer platform.EnableHighResTimer()()
 		ds := &daemonSession{client: client}
 		defer ds.Stop()
-		return ui.Run(client, ds.Ensure, ds.Stop, guard)
+		return ui.Run(client, ds.Ensure, func(ctx context.Context, req app.PrepareRestartParams) error {
+			return restartDaemon(ctx, client, req)
+		}, ds.Stop, guard)
 	case "daemon":
 		_ = platform.DisableBackgroundThrottling()
 		var parentPipe io.Reader

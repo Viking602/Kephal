@@ -202,14 +202,23 @@ func newDAGEngine(parent context.Context, a *App) *dagEngine {
 		cancel:      cancel,
 		controllers: make(map[string]*dagRunController),
 		activeRuns:  make(map[string]*dagAgentRunBinding),
-		nowFn:       time.Now,
-		notifier:    osDAGHumanNotifier{},
+		nowFn: time.Now,
+		notifier: osDAGHumanNotifier{
+			shouldNotify: func() bool {
+				return a == nil || a.runtimeSettings().Notifications.AllowsWaitingInput()
+			},
+		},
 	}
 }
 
-type osDAGHumanNotifier struct{}
+type osDAGHumanNotifier struct {
+	shouldNotify func() bool
+}
 
-func (osDAGHumanNotifier) NotifyHumanGate(ctx context.Context, info dagHumanGateNotice) error {
+func (n osDAGHumanNotifier) NotifyHumanGate(ctx context.Context, info dagHumanGateNotice) error {
+	if n.shouldNotify != nil && !n.shouldNotify() {
+		return nil
+	}
 	wfName := strings.TrimSpace(info.WorkflowName)
 	if wfName == "" {
 		wfName = info.WorkflowID

@@ -110,7 +110,7 @@ func (d *daemonSession) Ensure(ctx context.Context) error {
 	d.mu.Unlock()
 
 	if ensureFn == nil {
-		ensureFn = EnsureDaemon
+		ensureFn = ensureGUIDaemon
 	}
 	return ensureFn(ctx, d.client)
 }

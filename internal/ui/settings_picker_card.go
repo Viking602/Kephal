@@ -35,26 +35,69 @@ func settingsPickerCardGrid(n, cols int, cardH float32, card func(int)) {
 	}
 }
 
+// bindSettingsPickerSurface keeps the selection on the card itself while its
+// label, status badge and keyboard focus remain independently legible.
+func bindSettingsPickerSurface(card ui.Element, pal func() palette, selected, dimmed func() bool, radius float32) {
+	c := ui.Current()
+	card.Disabled(dimmed).AccessSelected(selected).Style(style.BorderWidth(1.5), style.Dynamic(func() style.Attr {
+		p := pal()
+		opaque := c.Preferences().ReduceTransparency || glassIsSolid(p.GlassLevel)
+		if selected() {
+			base := settingsGlassTint(p, 0.50, 0.28)
+			if opaque {
+				base = p.PanelOpaque
+			} else if p.Dark {
+				// Keep secondary ink legible beneath the bright glass rim.
+				base = p.Canvas.Alpha(scaleGlassTint(0.70, p.GlassLevel))
+			}
+			return style.Of(style.Background(base), style.Cursor(style.CursorPointer), style.BorderColor(settingsGlassCardBorder(p)),
+				style.FocusVisible(style.BorderColor(p.Focus)))
+		}
+		fill, hover := settingsGlassTint(p, 0.34, 0.28), settingsGlassHoverBg(p)
+		if opaque {
+			fill, hover = p.PanelOpaque, p.SurfaceHover.Over(p.PanelOpaque)
+		}
+		base := style.Of(style.Background(fill), style.BorderColor(p.BorderSubtle))
+		if dimmed() {
+			return style.Of(base, style.Cursor(style.CursorNotAllowed), style.Opacity(0.56))
+		}
+		return style.Of(base, style.Cursor(style.CursorPointer),
+			style.Hover(style.Background(hover), style.BorderColor(settingsGlassHoverBorder(p))))
+	}))
+	progress := ui.NewAnimated(boolToF32(ui.Untrack(selected)), ui.Animation{})
+	ui.Watch(selected, func(on, _ bool) {
+		p := pal()
+		duration := elasticPillLeadDur
+		if p.ReduceMotion {
+			duration = reduceMotionFadeDur
+		} else if card.FocusVisible() {
+			duration = elasticPillKeyLeadDur
+		}
+		if p.InstantTransition {
+			progress.Jump(boolToF32(on))
+		} else {
+			progress.Animate(boolToF32(on), ui.Animation{Duration: duration, Ease: ui.EaseOut, NonMotion: true})
+		}
+	})
+	var colors palette
+	ui.Effect(func() {
+		colors = pal()
+		_ = progress.Get()
+		card.Repaint()
+	})
+	card.Draw(func(pt *ui.Painter, r ui.Rect) {
+		paintLiquidActivePill(pt, r, radius, colors, progress.Peek())
+	})
+}
+
 func settingsPickerOptionCard(pal func() palette, o settingsPickerCard, cardH float32, tr style.Attr, onClick func()) {
 	badge := ui.NewMemo(func() settingsPickerBadge { return o.Badge(pal()) })
-	card := ui.ButtonBase().Key(o.Key).Label(o.Name).Disabled(o.Dimmed).Selected(o.Selected).Style(
+	card := ui.ButtonBase().Key(o.Key).Label(o.Name).Style(
 		style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(cardH), style.Overflow(style.Clip),
 		style.Padding(11, 13), style.Gap(5), style.Radius(radiusCard), style.Direction(style.Vertical),
-		style.Align(style.Start), style.Justify(style.Start), style.BorderWidth(1.5), tr,
-		style.Dynamic(func() style.Attr {
-			p := pal()
-			switch {
-			case o.Selected():
-				return style.Of(style.Cursor(style.CursorPointer), style.Background(settingsGlassActivePillBg(p)), style.BorderColor(p.Accent))
-			case o.Dimmed():
-				return style.Of(style.Cursor(style.CursorNotAllowed), style.Opacity(0.56),
-					style.Background(settingsGlassTint(p, 0.34, 0.28)), style.BorderColor(p.BorderSubtle))
-			default:
-				return style.Of(style.Cursor(style.CursorPointer), style.Background(settingsGlassTint(p, 0.34, 0.28)),
-					style.BorderColor(p.BorderSubtle), style.Hover(style.Background(settingsGlassHoverBg(p)), style.BorderColor(p.BorderStrong)))
-			}
-		}),
+		style.Align(style.Start), style.Justify(style.Start), tr,
 	)
+	bindSettingsPickerSurface(card, pal, o.Selected, o.Dimmed, radiusCard)
 	card.Children(func() {
 		ui.Row().Style(style.Width(style.Fill), style.Height(20), style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
 			if o.Icon != nil {
@@ -100,7 +143,13 @@ func settingsPickerOptionCard(pal func() palette, o settingsPickerCard, cardH fl
 		})
 		ui.Show(func() bool { return o.Meta() != "" }, func() {
 			ui.Text(o.Meta).Style(style.Font(func() string { return pal().CodeFont }), style.FontSize(10.5),
-				style.TextColor(func() style.Color { return pal().TextSubtle }), style.SingleLine(true),
+				style.TextColor(func() style.Color {
+					p := pal()
+					if o.Selected() {
+						return p.TextMuted
+					}
+					return p.TextSubtle
+				}), style.SingleLine(true),
 				style.Ellipsis("…"), style.Width(style.Fill), style.NoShrink(true))
 		})
 	}).OnClick(onClick)

@@ -588,8 +588,9 @@ func CodexModelsForPiBridge(codexModels []domain.ModelInfo, auth CodexHostAuth) 
 }
 
 // PiProxyOptions optionally configures Kephal's local loopback proxy for dynamic
-// Codex OAuth forwarding into Pi (matching Cindy's placeholder-JWT proxy design).
+// Codex OAuth forwarding and OAuth-authenticated custom providers in Pi.
 type PiProxyOptions struct {
+	BaseURL       string // e.g. http://127.0.0.1:54321
 	CodexProxyURL string // e.g. http://127.0.0.1:54321/_kephal/pi-codex
 	ProxyToken    string
 }
@@ -747,6 +748,11 @@ func StagePiAuthAndModelsWithProxy(stagedDir, homeDir string, env []string, brid
 	}
 
 	// 2b. Materialize all enabled user-configured custom providers targeting "pi".
+	proxyBase := strings.TrimRight(strings.TrimSpace(proxy.BaseURL), "/")
+	if proxyBase == "" && strings.TrimSpace(proxy.CodexProxyURL) != "" {
+		proxyBase = strings.TrimRight(strings.TrimSuffix(strings.TrimSpace(proxy.CodexProxyURL), "/_kephal/pi-codex"), "/")
+	}
+	proxyToken := strings.TrimSpace(proxy.ProxyToken)
 	for _, p := range customProviders {
 		if domain.IsUnsupportedProviderAPI(p.API) {
 			continue
@@ -767,9 +773,16 @@ func StagePiAuthAndModelsWithProxy(stagedDir, homeDir string, env []string, brid
 			continue
 		}
 		provEntry := cloneStringAnyMap(providersMap[norm.ID])
-		provEntry["baseUrl"] = effURL
+		useOAuthProxy := norm.UsesOAuth() && proxyBase != "" && proxyToken != ""
+		stageURL := effURL
+		if useOAuthProxy {
+			stageURL = proxyBase + "/_kephal/provider/" + norm.ID + "/" + string(effAPI)
+		}
+		provEntry["baseUrl"] = stageURL
 		provEntry["api"] = string(effAPI)
-		if domain.NormalizeProviderAPI(norm.API) == domain.ProviderAPIMagpie {
+		if useOAuthProxy {
+			provEntry["apiKey"] = proxyToken
+		} else if domain.NormalizeProviderAPI(norm.API) == domain.ProviderAPIMagpie {
 			if trimmed := strings.TrimSpace(norm.APIKey); strings.HasPrefix(trimmed, "$") {
 				if resolved := ResolveAPIKeyRef(norm.APIKey, env); resolved != "" {
 					provEntry["apiKey"] = domain.ResolveMagpieAuthToken(resolved, "pi")
@@ -782,14 +795,21 @@ func StagePiAuthAndModelsWithProxy(stagedDir, homeDir string, env []string, brid
 		} else {
 			provEntry["apiKey"] = resolvePiProviderAPIKey(norm.APIKey, env)
 		}
-		if len(norm.Headers) > 0 {
-			headers := make(map[string]string, len(norm.Headers))
+		if len(norm.Headers) > 0 || useOAuthProxy {
+			headers := make(map[string]string, len(norm.Headers)+1)
 			for hk, hv := range norm.Headers {
 				headers[hk] = hv
 			}
+			if useOAuthProxy {
+				headers["X-Kephal-Proxy-Token"] = proxyToken
+			}
 			provEntry["headers"] = headers
 		}
-		provEntry["models"] = mergePiModelSpecs(provEntry["models"], buildPiCustomModelSpecs(norm, effAPI, effURL, enabledModels))
+		oauthProxyRoot := ""
+		if useOAuthProxy {
+			oauthProxyRoot = proxyBase
+		}
+		provEntry["models"] = mergePiModelSpecs(provEntry["models"], buildPiCustomModelSpecs(norm, effAPI, stageURL, enabledModels, oauthProxyRoot))
 		providersMap[norm.ID] = provEntry
 		modelsModified = true
 	}
@@ -963,7 +983,7 @@ func buildPiCodexModelSpecs(models []domain.ModelInfo) []map[string]any {
 	return specs
 }
 
-func buildPiCustomModelSpecs(prov domain.CustomModelProvider, providerAPI domain.ProviderAPI, providerURL string, models []domain.CustomModelEntry) []map[string]any {
+func buildPiCustomModelSpecs(prov domain.CustomModelProvider, providerAPI domain.ProviderAPI, providerURL string, models []domain.CustomModelEntry, oauthProxyBase string) []map[string]any {
 	specs := make([]map[string]any, 0, len(models))
 	isMultiProto := domain.IsMultiProtocolProviderAPI(prov.API)
 	for _, m := range models {
@@ -1006,6 +1026,9 @@ func buildPiCustomModelSpecs(prov domain.CustomModelProvider, providerAPI domain
 				modelAPI = mAPI
 				if mAPI != providerAPI {
 					spec["api"] = string(mAPI)
+				}
+				if oauthProxyBase != "" {
+					mURL = oauthProxyBase + "/_kephal/provider/" + prov.ID + "/" + string(mAPI)
 				}
 				if mURL != "" && mURL != providerURL {
 					spec["baseUrl"] = mURL

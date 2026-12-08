@@ -337,6 +337,11 @@ func (s *desktop) setCLIMode(cli bool) {
 	s.rxInit().cliMode.Set(cli)
 	if cli {
 		s.setWorkbenchMode(workbenchCLI)
+		if !s.workbench.composingCLI {
+			if activeTerm := s.activeCLIBuiltinTerminal(); activeTerm != nil {
+				activeTerm.requestFocusActive()
+			}
+		}
 	} else {
 		s.workbench.composingCLI = false
 		s.wbRx().composingCLI.Set(false)

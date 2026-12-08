@@ -811,6 +811,15 @@ func (a *App) proxyForRuntime(rt string, rtSettings domain.RuntimeSettings) (str
 	if domain.RuntimeSupportsCodexSync(norm) && rtSettings.IsCodexPiBridgeEnabled() {
 		return a.ensureProviderProxy()
 	}
+	for _, p := range rtSettings.ModelProviders {
+		if domain.IsUnsupportedProviderAPI(p.API) {
+			continue
+		}
+		normProv := p.Clone()
+		if normProv.UsesOAuth() && normProv.SupportsRuntime(norm) && len(normProv.EnabledModelsForRuntime(norm)) > 0 {
+			return a.ensureProviderProxy()
+		}
+	}
 	switch norm {
 	case "codex":
 		for _, p := range rtSettings.ModelProviders {
@@ -819,8 +828,8 @@ func (a *App) proxyForRuntime(rt string, rtSettings domain.RuntimeSettings) (str
 			}
 			normProv := p.Clone()
 			if normProv.SupportsRuntime("codex") &&
-				domain.RuntimeNeedsProviderBridge("codex", normProv.API) &&
-				len(normProv.EnabledModelsForRuntime("codex")) > 0 {
+				len(normProv.EnabledModelsForRuntime("codex")) > 0 &&
+				(domain.RuntimeNeedsProviderBridge("codex", normProv.API) || domain.CodexProviderNeedsResponsesCompatProxy(normProv)) {
 				return a.ensureProviderProxy()
 			}
 		}

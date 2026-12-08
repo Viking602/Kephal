@@ -1493,3 +1493,273 @@ func TestOpenCodeGoPresetSelectionAndProtocolSwitch(t *testing.T) {
 		t.Fatalf("expected DeepSeek protocol switch to Anthropic endpoint, got api=%q url=%q", s.mp.wizDraft.API, s.mp.wizDraft.BaseURL)
 	}
 }
+
+func TestCodexToolImageCompatSettingsControl(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.writes = nil
+
+	oc := (domain.CustomModelProvider{
+		ID:      "opencode-go",
+		Name:    "OpenCode Go",
+		API:     domain.ProviderAPIMulti,
+		BaseURL: "https://opencode.ai/inference/go",
+		APIKey:  "oc_sk_test",
+		Enabled: true,
+		Agents:  []string{"codex", "pi"},
+		Models: []domain.CustomModelEntry{
+			{ID: "subq-savant-1.4-free", Name: "SubQ Savant 1.4 Free", Enabled: true, InputImages: true},
+		},
+	}).Clone()
+	s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{oc}
+	s.settingsDraft = s.runtimeSettings.Clone()
+	s.mp.selectedID = oc.ID
+	s.mp.configOpen = true
+	s.openSettings(10, "")
+
+	tt, _ := newUITesterWithContext(s.view, 1360, 880)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tt, 250*time.Millisecond)
+
+	if !tt.HasText("Codex 图片工具输出兼容") {
+		t.Fatalf("expected Codex image tool output compat control visible for OpenCode Go; texts=%v", tt.Texts())
+	}
+	mustClick(t, tt, "转为消息图片")
+	settleFrames(t, tt, 200*time.Millisecond)
+	if got := s.settingsDraft.ModelProviders[0].CodexToolImageCompat; got != domain.CodexToolImageCompatUserMessage {
+		t.Fatalf("expected CodexToolImageCompat=user_message, got %q", got)
+	}
+	mustClick(t, tt, "原生")
+	settleFrames(t, tt, 200*time.Millisecond)
+	if got := s.settingsDraft.ModelProviders[0].CodexToolImageCompat; got != domain.CodexToolImageCompatNative {
+		t.Fatalf("expected CodexToolImageCompat=native, got %q", got)
+	}
+}
+
+func TestOpenCodeGoDualAuthAPIKeyAndOAuthUI(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.writes = nil
+	s.mp.openURLFn = func(string) {}
+	s.openSettings(10, "")
+	s.openAddProviderWizard()
+
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 900)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tt, 250*time.Millisecond)
+
+	// 1. OpenCode Go preset in Wizard Step 2 defaults to API key mode and offers API key | OAuth switcher.
+	mustClick(t, tt, "OpenCode Go")
+	settleFrames(t, tt, 250*time.Millisecond)
+	if s.mp.wizDraft.UsesOAuth() {
+		t.Fatalf("expected OpenCode Go preset default auth mode to be API key, got %q", s.mp.wizDraft.AuthMode)
+	}
+	for _, want := range []string{"认证方式", "API 密钥", "OAuth"} {
+		if !tt.HasText(want) {
+			t.Fatalf("OpenCode Go wizard Step 2 missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// 2. Switch to OAuth in Wizard Step 2 -> shows OpenCode sign-in panel without API key requirement.
+	mustClick(t, tt, "OAuth")
+	settleFrames(t, tt, 250*time.Millisecond)
+	if !s.mp.wizDraft.UsesOAuth() {
+		t.Fatalf("expected clicking OAuth to switch wizard draft auth mode to oauth, got %q", s.mp.wizDraft.AuthMode)
+	}
+	for _, want := range []string{"OpenCode 账号", "未登录", "使用 OpenCode 登录"} {
+		if !tt.HasText(want) {
+			t.Fatalf("OpenCode Go OAuth panel missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// 3. Running device authorization banner renders verification code, login link button, and cancel.
+	viewContext.Post(func() {
+		s.mp.oauthStatus = map[string]app.ProviderOAuthStatus{
+			"opencode-go": {
+				ProviderID: "opencode-go",
+				State:      app.AuthRunning,
+				AuthURL:    "https://opencode.ai/console/device?user_code=WXYZ-1234&client_id=kephal",
+				UserCode:   "WXYZ-1234",
+				Message:    "Open the OpenCode Console link, confirm the code, and select a workspace with Go.",
+			},
+		}
+		s.bumpMP()
+	})
+	settleFrames(t, tt, 250*time.Millisecond)
+	for _, want := range []string{"等待浏览器授权…", "打开登录页", "WXYZ-1234", "取消"} {
+		if !tt.HasText(want) {
+			t.Fatalf("OpenCode Go running OAuth banner missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// 4. Connected OAuth state shows email, workspace, reconnect, and sign-out controls.
+	viewContext.Post(func() {
+		s.mp.oauthStatus = map[string]app.ProviderOAuthStatus{
+			"opencode-go": {
+				ProviderID: "opencode-go",
+				Connected:  true,
+				Email:      "dev@opencode.ai",
+				OrgID:      "wrk_go",
+				OrgName:    "Go Team",
+				State:      app.AuthSucceeded,
+				Message:    "Signed in to OpenCode.",
+			},
+		}
+		s.bumpMP()
+	})
+	settleFrames(t, tt, 250*time.Millisecond)
+	for _, want := range []string{"已登录", "dev@opencode.ai", "Go Team", "重新连接", "退出登录"} {
+		if !tt.HasText(want) {
+			t.Fatalf("OpenCode Go signed-in OAuth panel missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// 5. Configured OpenCode Go detail view supports switching between OAuth and API key cleanly.
+	viewContext.Post(func() {
+		s.closeAddProviderWizard()
+		oc := (domain.CustomModelProvider{
+			ID:       "opencode-go",
+			Name:     "OpenCode Go",
+			API:      domain.ProviderAPIMulti,
+			BaseURL:  "https://opencode.ai/inference/go",
+			AuthMode: domain.ProviderAuthOAuth,
+			Enabled:  true,
+			Agents:   []string{"codex", "claude", "pi", "dim"},
+			Models:   []domain.CustomModelEntry{{ID: "kimi-k3.1-pro", Name: "Kimi K3.1 Pro", Enabled: true}},
+		}).Clone()
+		s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{oc}
+		s.settingsDraft = s.runtimeSettings.Clone()
+		s.mp.selectedID = oc.ID
+		s.mp.configOpen = true
+		s.bumpMP()
+		s.bumpSettings()
+	})
+	settleFrames(t, tt, 250*time.Millisecond)
+	for _, want := range []string{"认证方式", "dev@opencode.ai", "Go Team"} {
+		if !tt.HasText(want) {
+			t.Fatalf("OpenCode Go detail view in OAuth mode missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+	mustClick(t, tt, "API 密钥")
+	settleFrames(t, tt, 250*time.Millisecond)
+	if s.settingsDraft.ModelProviders[0].UsesOAuth() {
+		t.Fatalf("expected switching back to API key in detail view to clear OAuth mode, got %q", s.settingsDraft.ModelProviders[0].AuthMode)
+	}
+}
+
+func TestModelProvidersNoNestedScrollbars(t *testing.T) {
+	makeModels := func(n int) []domain.CustomModelEntry {
+		out := make([]domain.CustomModelEntry, 0, n)
+		for i := 1; i <= n; i++ {
+			out = append(out, domain.CustomModelEntry{
+				ID:            fmt.Sprintf("model-%02d", i),
+				Name:          fmt.Sprintf("Model %02d", i),
+				Enabled:       true,
+				ContextWindow: 128_000,
+				MaxTokens:     16_384,
+			})
+		}
+		return out
+	}
+
+	// 1. Desktop Wizard Step 3 uses bounded full-height stage (no outer settings-scroll) with pinned Finish footer.
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.openSettings(10, "")
+	s.mp.wizardOpen = true
+	s.mp.wizardStep = 3
+	s.mp.wizDraft = domain.CustomModelProvider{
+		ID:       "acme",
+		Name:     "Acme Models",
+		API:      domain.ProviderAPIOpenAIResponses,
+		BaseURL:  "https://api.acme.example/v1",
+		Enabled:  true,
+		Agents:   []string{"codex", "dim"},
+		Models:   makeModels(30),
+	}
+
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tt, 300*time.Millisecond)
+
+	finishBefore, ok := tt.Find("完成并保存")
+	if !ok {
+		t.Fatalf("expected Finish & save button visible on desktop Wizard Step 3; texts=%v", tt.Texts())
+	}
+	if finishBefore.Y+finishBefore.H > 860 {
+		t.Fatalf("expected Finish & save button pinned within modal height, got rect=%+v", finishBefore)
+	}
+	if s.mp.wizModelList.boundsFn == nil || s.mp.wizModelList.boundsFn().H < 180 {
+		t.Fatalf("expected desktop Wizard Step 3 virtualized model list to fill remaining height, bounds=%+v", func() ui.Rect {
+			if s.mp.wizModelList.boundsFn == nil {
+				return ui.Rect{}
+			}
+			return s.mp.wizModelList.boundsFn()
+		}())
+	}
+	// Attempting to scroll on the outer glass margin must not shift the pinned footer (no outer settings-scroll).
+	tt.Scroll(ui.Point{X: 1320, Y: 400}, 0, 400)
+	settleFrames(t, tt, 100*time.Millisecond)
+	finishAfter, ok := tt.Find("完成并保存")
+	if !ok || finishAfter.Y != finishBefore.Y {
+		t.Fatalf("outer settings-scroll should not be active on desktop Wizard Step 3: before=%+v after=%+v", finishBefore, finishAfter)
+	}
+
+	// 2. Narrow Wizard Step 3 uses outer settings-scroll and must NOT mount a nested virtualized list.
+	sNarrow := demoDesktop()
+	sNarrow.prefs.Language = "zh-Hans"
+	sNarrow.prefs.ReduceMotion = true
+	sNarrow.openSettings(10, "")
+	sNarrow.mp.wizardOpen = true
+	sNarrow.mp.wizardStep = 3
+	sNarrow.mp.wizDraft = s.mp.wizDraft.Clone()
+
+	ttNarrow, _ := newUITesterWithContext(sNarrow.view, 700, 820)
+	ttNarrow.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, ttNarrow, 300*time.Millisecond)
+	if sNarrow.mp.wizModelList.boundsFn != nil {
+		t.Fatalf("narrow Wizard Step 3 must render inline inside settings-scroll instead of nesting a second virtualized list")
+	}
+	if !ttNarrow.HasText("Model 01") {
+		t.Fatalf("narrow Wizard Step 3 should render models inline; texts=%v", ttNarrow.Texts())
+	}
+
+	// 3. Fetched models drawer inside provider detail renders inline (no nested mp-fetched-scroll) with expand toggle.
+	viewContext.Post(func() {
+		s.closeAddProviderWizard()
+		prov := s.mp.wizDraft.Clone()
+		prov.Models = makeModels(3)
+		s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{prov}
+		s.settingsDraft = s.runtimeSettings.Clone()
+		s.mp.selectedID = prov.ID
+		s.mp.fetched = makeModels(25)
+		s.mp.fetchedShowAll = false
+		s.mp.fetchedList.boundsFn = nil
+		s.bumpMP()
+		s.bumpSettings()
+	})
+	settleFrames(t, tt, 250*time.Millisecond)
+	if s.mp.fetchedList.boundsFn != nil {
+		t.Fatalf("fetched models drawer must not mount a nested scrollable ui.List inside provider detail")
+	}
+	if !tt.HasText("显示全部 (25)") {
+		t.Fatalf("expected inline fetched drawer to show expand button for 25 models; texts=%v", tt.Texts())
+	}
+	if tt.HasText("Model 25") {
+		t.Fatalf("expected fetched drawer collapsed to first 8 models by default")
+	}
+	// Scroll the single provider-detail list to bring the inline expand button into view and click it.
+	if s.mp.providerModels.boundsFn != nil {
+		b := s.mp.providerModels.boundsFn()
+		tt.Scroll(ui.Point{X: b.X + b.W*0.5, Y: b.Y + b.H*0.5}, 0, 500)
+		settleFrames(t, tt, 150*time.Millisecond)
+	}
+	mustClick(t, tt, "显示全部 (25)")
+	settleFrames(t, tt, 200*time.Millisecond)
+	if !tt.HasText("收起更多") {
+		t.Fatalf("expected fetched drawer to switch to collapse button after expanding; texts=%v", tt.Texts())
+	}
+}

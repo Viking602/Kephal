@@ -178,6 +178,8 @@ func ValidateRuntimeSettings(settings domain.RuntimeSettings) (domain.RuntimeSet
 	clean.CLITerminal = domain.NormalizeCLITerminalConfig(settings.CLITerminal)
 	clean.Storage = domain.NormalizeStorageConfig(settings.Storage)
 	clean.Sandbox = domain.NormalizeSandboxConfig(settings.Sandbox)
+	clean.Updater = domain.NormalizeUpdaterConfig(settings.Updater)
+	clean.Notifications = domain.NormalizeNotificationConfig(settings.Notifications)
 
 	// Codex login & native models are always shared by default across OpenAI Responses runtimes.
 	bridge := true
@@ -311,6 +313,9 @@ func (a *App) saveSettings(settings domain.RuntimeSettings) (SettingsState, erro
 	}
 	if a.tern != nil {
 		a.tern.SetConfig(clean.CLITerminal)
+	}
+	if a.updater != nil {
+		a.updater.SetConfig(clean.Updater)
 	}
 	providersChanged := modelProvidersChanged(prev, clean)
 	if providersChanged {

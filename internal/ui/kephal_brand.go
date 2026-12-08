@@ -352,7 +352,52 @@ type kephalAppIconCacheKey struct {
 	macOS  bool
 }
 
-var kephalAppIconPNGCache sync.Map
+var (
+	kephalAppIconPNGCache sync.Map
+	kephalAppIconSVGCache sync.Map
+)
+
+// kephalAppIconSVGForPalette returns a cached, theme-adapted Kephal v6 Strategy C
+// glass-tile app icon vector (*ui.SVG).
+func kephalAppIconSVGForPalette(p palette, macOS bool) *ui.SVG {
+	acc := frostedOpaqueFallback(paletteBrandAccent(p))
+	bg := paletteBrandSurface(p)
+	bg2 := bg
+	if p.Bg2.A > 0 {
+		bg2 = frostedOpaqueFallback(p.Bg2)
+	}
+	key := kephalAppIconCacheKey{accent: acc, bg: bg, bg2: bg2, dark: p.Dark, macOS: macOS}
+	if cached, ok := kephalAppIconSVGCache.Load(key); ok {
+		return cached.(*ui.SVG)
+	}
+	svg := kephalAppIconSVG(p, macOS)
+	kephalAppIconSVGCache.Store(key, svg)
+	return svg
+}
+
+// kephalAppIconReactive renders the real theme-adaptive Kephal squircle app icon
+// (matching the Dock / window icon) inside a square size×size frame without overflow.
+func kephalAppIconReactive(pal func() palette, size float32) ui.Element {
+	el := ui.Box().Role(ui.RoleImage).Label("Kephal").Style(
+		style.Width(size),
+		style.Height(size),
+		style.NoShrink(true),
+	)
+	ui.Effect(func() {
+		_ = pal()
+		el.Repaint()
+	})
+	el.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if r.W <= 0 || r.H <= 0 {
+			return
+		}
+		p := ui.Untrack(pal)
+		if svg := kephalAppIconSVGForPalette(p, false); svg != nil {
+			pt.Image(svg, r, ui.Contain)
+		}
+	})
+	return el
+}
 
 // kephalAppIconSVG builds the Strategy C glass-tile SVG for any Kephal theme + appearance.
 // When macOS is true, the 100x100 squircle is placed inside a 121.4x121.4 viewBox (82.4%
@@ -513,7 +558,7 @@ func kephalAppIconPNG(p palette, macOS bool) []byte {
 	if macOS {
 		size = 512
 	}
-	img := kephalAppIconSVG(p, macOS).Image(size, size, color.Transparent)
+	img := kephalAppIconSVGForPalette(p, macOS).Image(size, size, color.Transparent)
 	if macOS {
 		img = applySoftMacDockShadow(img, p.Dark)
 	}

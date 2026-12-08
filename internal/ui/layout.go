@@ -491,13 +491,14 @@ func (s *desktop) view() {
 		pickOpen := rx.pickerOpen.Peek()
 		confOpen := rx.needsConfirm.Peek()
 		wbMode := rx.workbenchMode.Peek()
+		inChat := !rx.cliMode.Peek() && wbMode == workbenchSessions && !rx.composingNew.Peek()
 		switch {
 		case rx.railProjectFlyoutID.Peek() != "" && !imgOpen && !setOpen && !palOpen && !pickOpen:
 			s.setRailProjectFlyoutID("")
 		case rx.narrowSidebarDrawerOpen.Peek() && !imgOpen && !setOpen && !palOpen && !pickOpen:
 			s.markNarrowSidebarTriggered(true)
 			s.setNarrowSidebarDrawerOpen(false)
-		case rx.wsExpanded.Peek() && !imgOpen && !setOpen && !palOpen && !pickOpen && !confOpen:
+		case rx.wsExpanded.Peek() && !rx.cliMode.Peek() && !imgOpen && !setOpen && !palOpen && !pickOpen && !confOpen:
 			s.setWsExpanded(false)
 		case (wbMode == workbenchBoard || wbMode == workbenchDAG) && !setOpen && !palOpen && !pickOpen &&
 			!s.workbench.dagTplMenuOpen && !s.workbench.dagAgentMenuOpen && !s.workbench.topBranchMenuOpen &&
@@ -543,6 +544,11 @@ func (s *desktop) view() {
 			!s.workbench.cliProjMenuOpen && !s.workbench.cliAgentMenuOpen && !s.workbench.cliHostMenuOpen && !s.workbench.cliShellMenuOpen:
 			s.workbench.composingCLI = false
 			s.bumpWorkbench()
+		case rx.cliMode.Peek() && wbMode == workbenchCLI && !s.workbench.composingCLI && !s.isTerminalInputBlockedPeek():
+			if activeTerm := s.activeCLIBuiltinTerminal(); activeTerm != nil {
+				activeTerm.sendKeyToActive("Escape", 0)
+				activeTerm.requestFocusActive()
+			}
 		case rx.composingNew.Peek() && !imgOpen && !setOpen && !palOpen && !pickOpen && !confOpen &&
 			!rx.newModelPopOpen.Peek() && !rx.newEffortPopOpen.Peek() && !rx.newSpeedPopOpen.Peek() &&
 			!rx.newProjectMenuOpen.Peek() && !rx.newWorkspaceMenuOpen.Peek() && found:
@@ -551,15 +557,15 @@ func (s *desktop) view() {
 			if s.writes == nil || s.session(t.ID).timelineLoaded {
 				s.triggerContentReveal(-1)
 			}
-		case found && !imgOpen && !setOpen && !rx.composingNew.Peek() && !palOpen && !pickOpen &&
+		case inChat && found && !imgOpen && !setOpen && !palOpen && !pickOpen &&
 			s.sessions[t.ID] != nil && s.sessions[t.ID].rxInit().planCapsuleOpen.Peek():
 			s.sessions[t.ID].setPlanCapsuleOpen(false)
-		case found && !imgOpen && !setOpen && !rx.composingNew.Peek() && !palOpen && !pickOpen && rx.subagentPanelOpen.Peek():
+		case inChat && found && !imgOpen && !setOpen && !palOpen && !pickOpen && rx.subagentPanelOpen.Peek():
 			s.setSubagentPanelOpen(false)
-		case found && !imgOpen && !setOpen && !rx.composingNew.Peek() && !palOpen && !pickOpen &&
+		case inChat && found && !imgOpen && !setOpen && !palOpen && !pickOpen &&
 			s.sessions[t.ID] != nil && s.sessions[t.ID].rxInit().editingQueueID.Peek() != "":
 			s.cancelEditQueued(s.sessions[t.ID])
-		case found && !imgOpen && !setOpen && !rx.composingNew.Peek() && !palOpen && !pickOpen &&
+		case inChat && found && !imgOpen && !setOpen && !palOpen && !pickOpen &&
 			!confOpen && !rx.handoffOpen.Peek() && !rx.reviewOpen.Peek() &&
 			!rx.modelPopOpen.Peek() && !rx.effortPopOpen.Peek() && !rx.speedPopOpen.Peek() &&
 			!rx.composerPermMenuOpen.Peek() && !rx.composerSpeedMenu.Peek():
@@ -582,7 +588,8 @@ func (s *desktop) view() {
 	ui.Shortcut(ui.Cmd, ui.KeyBracketRight, func() { cycleSubagent(1) })
 
 	ui.Shortcut(ui.Cmd, ui.KeyM, func() {
-		if rx.browserFullTabID.Peek() != 0 || rx.settings.Peek() || rx.paletteOpen.Peek() || rx.pickerOpen.Peek() ||
+		if rx.browserFullTabID.Peek() != 0 || rx.cliMode.Peek() || rx.workbenchMode.Peek() != workbenchSessions ||
+			rx.settings.Peek() || rx.paletteOpen.Peek() || rx.pickerOpen.Peek() ||
 			rx.needsConfirm.Peek() || rx.handoffOpen.Peek() || rx.reviewOpen.Peek() {
 			return
 		}
@@ -608,7 +615,7 @@ func (s *desktop) view() {
 	})
 
 	ui.Shortcut(ui.Cmd, ui.KeyE, func() {
-		if rx.browserFullTabID.Peek() != 0 {
+		if rx.browserFullTabID.Peek() != 0 || rx.cliMode.Peek() || rx.workbenchMode.Peek() != workbenchSessions {
 			return
 		}
 		t, found := s.current()
@@ -1322,6 +1329,7 @@ func (s *desktop) header(fullWidth bool) {
 			)
 		})
 
+		s.headerUpdatePill()
 		ui.Show(func() bool { return !narrow.Get() }, func() {
 			s.headerCLIGUISwitch()
 		})
@@ -2076,12 +2084,15 @@ func (s *desktop) sidebar(compact bool) {
 											})
 										}
 									})
-									ui.For(func() []domain.Thread {
-										return inboxMemo.Get().running
-									}, func(th domain.Thread) string {
-										return th.ID
-									}, func(thread domain.Thread) {
-										s.sidebarRunningCard(s.palPeek(), thread, c.Now())
+									runningIDsMemo := ui.NewMemoFunc(func() []string {
+										return threadIDsOf(inboxMemo.Get().running)
+									}, slices.Equal)
+									ui.For(runningIDsMemo, func(id string) string {
+										return id
+									}, func(threadID string) {
+										if thread, ok := s.thread(threadID); ok {
+											s.sidebarRunningCard(s.palPeek(), thread, c.Now())
+										}
 									})
 									ui.Show(func() bool { return len(inboxMemo.Get().idle) > 0 }, func() {
 										ui.Row().Key("sb-hdr-sessions").Style(
@@ -2098,12 +2109,13 @@ func (s *desktop) sidebar(compact bool) {
 										})
 									})
 								})
-								ui.For(func() []domain.Thread {
-									return inboxMemo.Get().idle
-								}, func(th domain.Thread) string {
-									return th.ID
-								}, func(thread domain.Thread) {
-									s.sessionCard(thread)
+								idleIDsMemo := ui.NewMemoFunc(func() []string {
+									return threadIDsOf(inboxMemo.Get().idle)
+								}, slices.Equal)
+								ui.For(idleIDsMemo, func(id string) string {
+									return id
+								}, func(threadID string) {
+									s.sessionCard(threadID)
 								})
 							})
 						})
@@ -3186,18 +3198,35 @@ func (s *desktop) splitInboxThreads(query string) (active, settled []domain.Thre
 	return active, settled
 }
 
+func (s *desktop) threadRawBranch(t domain.Thread) string {
+	if b := strings.TrimSpace(t.Branch); b != "" {
+		return b
+	}
+	return strings.TrimSpace(s.projectFor(t.ProjectID).Branch)
+}
+
 func (s *desktop) threadContextMenu(target ui.Element, t domain.Thread, branch string, settled bool) {
 	rx := s.rxInit()
+	threadID := t.ID
+	curThreadAndBranch := func() (domain.Thread, string) {
+		if live, ok := s.thread(threadID); ok {
+			return live, s.threadRawBranch(live)
+		}
+		return t, branch
+	}
 	items := func() []overlay.MenuItem {
 		_ = rx.language.Get()
+		_ = rx.threads.Get()
 		_ = rx.projects.Get()
 		_ = rx.filterProject.Get()
 		_ = rx.prefsRev.Get()
 		_ = rx.titleGenRev.Get()
-		return s.threadMenuItems(t, branch, settled)
+		cur, curBranch := curThreadAndBranch()
+		return s.threadMenuItems(cur, curBranch, settled)
 	}
 	liquidContextMenu(target, items, s.pal, s.themeWaveActive, func(key string) {
-		s.handleThreadMenu(key, t, branch, settled)
+		cur, curBranch := curThreadAndBranch()
+		s.handleThreadMenu(key, cur, curBranch, settled)
 	})
 }
 
@@ -3342,29 +3371,54 @@ func displayThreadBranch(t domain.Thread, proj domain.Project) string {
 	return b
 }
 
-func (s *desktop) sessionCard(t domain.Thread) {
+func (s *desktop) sessionCard(threadID string) {
 	c := ui.Current()
 	rx := s.rxInit()
+	lookupThread := func() domain.Thread {
+		t, _ := s.thread(threadID)
+		return t
+	}
+	cardMeta := ui.NewMemo(func() struct {
+		projectID string
+		title     string
+		branch    string
+		runtime   string
+		model     string
+		effort    domain.EffortLevel
+		taskID    string
+	} {
+		_ = rx.threads.Get()
+		t := lookupThread()
+		return struct {
+			projectID string
+			title     string
+			branch    string
+			runtime   string
+			model     string
+			effort    domain.EffortLevel
+			taskID    string
+		}{projectID: t.ProjectID, title: t.Title, branch: t.Branch, runtime: t.Runtime, model: t.Model, effort: t.Effort, taskID: t.TaskID}
+	})
 	selected := ui.NewMemo(func() bool {
-		return rx.selectedSel.Is(t.ID) && !rx.composingNew.Get() && rx.workbenchMode.Get() == workbenchSessions
+		return rx.selectedSel.Is(threadID) && !rx.composingNew.Get() && rx.workbenchMode.Get() == workbenchSessions
 	})
 	hovered := ui.NewSignal(false)
 	projMemo := ui.NewMemoFunc(func() domain.Project {
-		return s.projectForReactive(t.ProjectID)
+		return s.projectForReactive(cardMeta.Get().projectID)
 	}, func(a, b domain.Project) bool {
 		return a.ID == b.ID && a.Name == b.Name && a.Branch == b.Branch && a.Path == b.Path && a.Icon == b.Icon
 	})
 	stateMemo := ui.NewMemo(func() domain.State {
-		return s.threadStateReactive(t.ID)
+		return s.threadStateReactive(threadID)
 	})
 	relTime := ui.NewMemo(func() string {
 		_ = rx.runsRev.Get()
 		_ = rx.language.Get()
-		return s.formatRelativeTime(c.Now(), s.threadActivityTime(t.ID))
+		return s.formatRelativeTime(c.Now(), s.threadActivityTime(threadID))
 	})
 
 	actionClicked := false
-	card := ui.ButtonBase().Key(t.ID).Label(t.Title).Style(
+	card := ui.ButtonBase().Key(threadID).Label(func() string { return cardMeta.Get().title }).Style(
 		style.Direction(style.Vertical),
 		style.Align(style.Stretch),
 		style.Justify(style.Start),
@@ -3461,15 +3515,18 @@ func (s *desktop) sessionCard(t domain.Thread) {
 						ui.Dynamic(func() {
 							p := s.pal()
 							_ = rx.runsRev.Get()
+							_ = rx.settingsRev.Get()
+							_ = cardMeta.Get()
+							t := lookupThread()
 							cardMode := orbWorking
-							if activeRun, ok := s.active(t.ID); ok {
+							if activeRun, ok := s.active(threadID); ok {
 								var hist []domain.Entry
-								if sv := s.sessions[t.ID]; sv != nil {
+								if sv := s.sessions[threadID]; sv != nil {
 									hist = sv.history
 								}
 								cardMode = inferActiveOrbMode(hist, activeRun.ID, activeRun.State)
 							}
-							thinkingLogoOrb("card-orb-"+t.ID, cardMode, 16, true, thinkingLogoSpec{
+							thinkingLogoOrb("card-orb-"+threadID, cardMode, 16, true, thinkingLogoSpec{
 								Brand:     modelBrandSlug(t.Runtime, s.effectiveThreadModel(t)),
 								Effort:    s.effectiveThreadEffort(t),
 								Dark:      p.Dark,
@@ -3491,7 +3548,7 @@ func (s *desktop) sessionCard(t domain.Thread) {
 						)
 					})
 				case cardStatusArchive:
-					settleBtn := ui.ButtonBase().Key("settle-"+t.ID).Label(s.trSig("Archive session")).Style(
+					settleBtn := ui.ButtonBase().Key("settle-"+threadID).Label(s.trSig("Archive session")).Style(
 						style.Height(20), style.Padding(0, 6), style.Gap(3), style.Radius(6),
 						style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer),
 						style.Dynamic(func() style.Attr {
@@ -3513,7 +3570,9 @@ func (s *desktop) sessionCard(t domain.Thread) {
 					overlay.Tooltip(settleBtn, s.trSig("Archive session"), overlay.TooltipProps{})
 					settleBtn.OnClick(func() {
 						actionClicked = true
-						s.confirmArchiveThread(t)
+						if curT := lookupThread(); curT.ID != "" {
+							s.confirmArchiveThread(curT)
+						}
 					})
 				default:
 					ui.Show(func() bool { return stateMemo.Get() == domain.Failed }, func() {
@@ -3537,7 +3596,7 @@ func (s *desktop) sessionCard(t domain.Thread) {
 		})
 
 		// Row 2: Crisp Thread Title
-		ui.Text(t.Title).Style(
+		ui.Text(func() string { return cardMeta.Get().title }).Style(
 			style.FontSize(13), style.FontWeight(480),
 			style.TextColor(func() style.Color {
 				p := s.pal()
@@ -3552,7 +3611,8 @@ func (s *desktop) sessionCard(t domain.Thread) {
 		// Row 3: Branch Name or Local Folder (+ optional Task pill) | Full-color AI Brand Logo
 		ui.Row().Style(style.Width(style.Fill), style.Height(18), style.Align(style.Center), style.Gap(6)).Children(func() {
 			branchMemo := ui.NewMemo(func() string {
-				return displayThreadBranch(t, projMemo.Get())
+				_ = cardMeta.Get()
+				return displayThreadBranch(lookupThread(), projMemo.Get())
 			})
 			ui.Row().Style(style.Align(style.Center), style.Gap(4), style.MinWidth(0)).Children(func() {
 				ui.Icon(func() *ui.SVG {
@@ -3577,7 +3637,7 @@ func (s *desktop) sessionCard(t domain.Thread) {
 					style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0),
 				)
 			})
-			if t.TaskID != "" {
+			ui.Show(func() bool { return cardMeta.Get().taskID != "" }, func() {
 				ui.Text(s.trSig("Task")).Style(
 					style.FontSize(10), style.FontWeight(580),
 					style.TextColor(func() style.Color { return s.pal().Accent }),
@@ -3585,14 +3645,16 @@ func (s *desktop) sessionCard(t domain.Thread) {
 					style.Background(func() style.Color { return s.pal().AccentSurface }),
 					style.SingleLine(true), style.NoShrink(true),
 				)
-			}
+			})
 			ui.Spacer()
-			ui.Show(func() bool { return s.pal().Nebula }, func() {
-				ui.DynamicOn(func() bool { return s.pal().Dark }, func(dark bool) {
-					agentTileBadge(t.Runtime, dark, 16, false)
+			ui.DynamicOn(func() string { return cardMeta.Get().runtime }, func(rt string) {
+				ui.Show(func() bool { return s.pal().Nebula }, func() {
+					ui.DynamicOn(func() bool { return s.pal().Dark }, func(dark bool) {
+						agentTileBadge(rt, dark, 16, false)
+					})
+				}, func() {
+					runtimeLogo(rt, 15)
 				})
-			}, func() {
-				runtimeLogo(t.Runtime, 15)
 			})
 		})
 	})
@@ -3602,16 +3664,19 @@ func (s *desktop) sessionCard(t domain.Thread) {
 			actionClicked = false
 			return
 		}
-		s.selectThread(t)
-		s.syncAfterSelectThread()
-		s.setNarrowPage(1)
+		if curT := lookupThread(); curT.ID != "" {
+			s.selectThread(curT)
+			s.syncAfterSelectThread()
+			s.setNarrowPage(1)
+		}
 	})
 
-	rawBranch := strings.TrimSpace(t.Branch)
+	curT := lookupThread()
+	rawBranch := strings.TrimSpace(curT.Branch)
 	if rawBranch == "" {
-		rawBranch = strings.TrimSpace(s.projectFor(t.ProjectID).Branch)
+		rawBranch = strings.TrimSpace(s.projectFor(curT.ProjectID).Branch)
 	}
-	s.threadContextMenu(card, t, rawBranch, false)
+	s.threadContextMenu(card, curT, rawBranch, false)
 }
 
 func (s *desktop) empty(title, body, actionLabel func() string, run func()) {
@@ -3894,6 +3959,15 @@ func (s *desktop) buildPaletteEntries(t domain.Thread, found bool) []paletteEntr
 			run: func() {
 				s.openProjectSettings(rx.project.Peek())
 				s.syncAfterOpenSettings()
+			},
+		},
+		paletteEntry{
+			id: "cmd:check-updates", title: s.tr("Check for updates"), subtitle: "GitHub Releases",
+			group: s.tr("Commands"), icon: kubai.ArrowUpCircle(),
+			run: func() {
+				s.openSettings(settingsTabUpdates, "")
+				s.syncAfterOpenSettings()
+				s.checkAppUpdates(true, false)
 			},
 		},
 		paletteEntry{

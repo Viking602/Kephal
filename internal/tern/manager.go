@@ -49,13 +49,93 @@ type AgentTab struct {
 	Command       string                  `json:"command"`
 	Cols          int                     `json:"cols"`
 	Rows          int                     `json:"rows"`
-	Live          bool                    `json:"live"`
-	Shown         bool                    `json:"shown"`
-	Focused       bool                    `json:"focused"`
-	Exited        *int                    `json:"exited,omitempty"`
-	ProgramStatus *terminal.ProgramStatus `json:"program_status,omitempty"`
-	PortalURL     string                  `json:"portal_url"`
-	WebGPUURL     string                  `json:"webgpu_url"`
+	Live             bool                    `json:"live"`
+	Shown            bool                    `json:"shown"`
+	Focused          bool                    `json:"focused"`
+	Exited           *int                    `json:"exited,omitempty"`
+	LiveTitle        string                  `json:"live_title,omitempty"`
+	LiveCwd          string                  `json:"live_cwd,omitempty"`
+	LiveLocation     string                  `json:"live_location,omitempty"`
+	LiveRemoteTarget string                  `json:"live_remote_target,omitempty"`
+	ProgramStatus    *terminal.ProgramStatus `json:"program_status,omitempty"`
+	PortalURL        string                  `json:"portal_url"`
+	WebGPUURL        string                  `json:"webgpu_url"`
+}
+
+// IsPlainShellKind reports whether kind represents an ordinary interactive shell
+// terminal rather than an AI agent CLI session.
+func IsPlainShellKind(kind string) bool {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	return k == "" || k == "shell"
+}
+
+// IsGenericPlainShellTitle reports whether title is a default/legacy placeholder
+// plain-shell name (such as "SHELL CLI" or "SHELL #1") that should yield to the
+// terminal's live accessed address or directory name.
+func IsGenericPlainShellTitle(title string) bool {
+	s := strings.TrimSpace(title)
+	if s == "" {
+		return true
+	}
+	lower := strings.ToLower(s)
+	switch lower {
+	case "shell", "shell cli", "local shell", "terminal", "终端", "本地终端", "本地 shell", "本地终端 (shell)":
+		return true
+	}
+	if rest, ok := strings.CutPrefix(lower, "shell #"); ok && rest != "" {
+		for i := 0; i < len(rest); i++ {
+			if rest[i] < '0' || rest[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// FormatTerminalPathName returns a concise human-readable location label for a
+// local directory path (e.g. "/Users/alice/work/Akivili" -> "Akivili", home -> "~").
+func FormatTerminalPathName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if s == "~" || s == "~/" || s == `~\` {
+		return "~"
+	}
+	norm := strings.ReplaceAll(s, `\`, `/`)
+	if norm == "/" {
+		return "/"
+	}
+	norm = strings.TrimRight(norm, "/")
+	if norm == "" {
+		return "/"
+	}
+	if len(norm) == 2 && ((norm[0] >= 'A' && norm[0] <= 'Z') || (norm[0] >= 'a' && norm[0] <= 'z')) && norm[1] == ':' {
+		return norm + "/"
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		homeNorm := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(home), `\`, `/`), "/")
+		if homeNorm != "" && strings.EqualFold(norm, homeNorm) {
+			return "~"
+		}
+	}
+	if idx := strings.LastIndexByte(norm, '/'); idx >= 0 && idx+1 < len(norm) {
+		return norm[idx+1:]
+	}
+	return norm
+}
+
+// DefaultCLITabTitle builds the fallback display title for a new CLI tab.
+// Plain shell tabs derive their name from their working directory instead of "SHELL #N".
+func DefaultCLITabTitle(agentKind, cwd string, seq int) string {
+	if IsPlainShellKind(agentKind) {
+		if loc := FormatTerminalPathName(cwd); loc != "" {
+			return loc
+		}
+		return "Terminal"
+	}
+	return fmt.Sprintf("%s #%d", strings.ToUpper(strings.TrimSpace(agentKind)), seq)
 }
 
 // DefaultKephalSession is Kephal's dedicated persistent Tern session name so random

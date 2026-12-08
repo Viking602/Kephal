@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -872,10 +873,11 @@ func (s *desktop) nebulaSidebar(openNewSession func()) {
 									nebulaEmptyState(s.pal, kubai.Search(), msgFn, "", "", nil)
 								})
 							}, func() {
-								ui.For(func() []domain.Thread {
-									return sidebarDataMemo.Get().liveThreads
-								}, func(th domain.Thread) string { return th.ID }, func(th domain.Thread) {
-									s.nebulaSessionRow(th, queryFn)
+								liveIDsMemo := ui.NewMemoFunc(func() []string {
+									return threadIDsOf(sidebarDataMemo.Get().liveThreads)
+								}, slices.Equal)
+								ui.For(liveIDsMemo, func(id string) string { return id }, func(id string) {
+									s.nebulaSessionRow(id, queryFn)
 								})
 
 								daySpecs := []struct {
@@ -889,14 +891,14 @@ func (s *desktop) nebulaSidebar(openNewSession func()) {
 								}
 								for _, ds := range daySpecs {
 									spec := ds
-									threadsForDay := func() []domain.Thread {
+									dayIDsMemo := ui.NewMemoFunc(func() []string {
 										groups := sidebarDataMemo.Get().dayGroups
 										if spec.idx < len(groups) {
-											return groups[spec.idx].threads
+											return threadIDsOf(groups[spec.idx].threads)
 										}
 										return nil
-									}
-									ui.Show(func() bool { return len(threadsForDay()) > 0 }, func() {
+									}, slices.Equal)
+									ui.Show(func() bool { return len(dayIDsMemo.Get()) > 0 }, func() {
 										ui.Row().Key("sb-group-"+spec.key).Style(
 											style.Width(style.Fill), style.Height(26),
 											style.Padding(8, 10, 0, 10), style.Align(style.Center), style.NoShrink(true),
@@ -908,8 +910,8 @@ func (s *desktop) nebulaSidebar(openNewSession func()) {
 												style.SingleLine(true),
 											)
 										})
-										ui.For(threadsForDay, func(th domain.Thread) string { return th.ID }, func(th domain.Thread) {
-											s.nebulaSessionRow(th, queryFn)
+										ui.For(dayIDsMemo, func(id string) string { return id }, func(id string) {
+											s.nebulaSessionRow(id, queryFn)
 										})
 									})
 								}
@@ -928,10 +930,11 @@ func (s *desktop) nebulaSidebar(openNewSession func()) {
 			ui.Row().Style(
 				style.NoShrink(true), style.Height(42),
 				style.BorderColor(s.palColor(func(p palette) style.Color { return p.SidebarBorder })),
-				style.Padding(0, 10), style.Gap(2),
-				style.Align(style.Center), style.Justify(style.End),
+				style.Padding(0, 10), style.Gap(4),
+				style.Align(style.Center),
 				style.BorderWidth(1, 0, 0, 0),
 			).Children(func() {
+				ui.Spacer()
 				themeTip := func() string {
 					_ = rx.language.Get()
 					if s.pal().Dark {
@@ -1256,7 +1259,20 @@ func (s *desktop) isSingleProjectSidebarView() bool {
 	return len(s.sortedVisibleProjects()) <= 1 || len(s.activeFilterProjectIDs()) == 1
 }
 
+func threadIDsOf(threads []domain.Thread) []string {
+	if len(threads) == 0 {
+		return nil
+	}
+	ids := make([]string, len(threads))
+	for i, th := range threads {
+		ids[i] = th.ID
+	}
+	return ids
+}
+
 type sbRowMeta struct {
+	title     string
+	runtime   string
 	state     domain.State
 	phase     orbPhase
 	activity  time.Time
@@ -1278,27 +1294,36 @@ type sbRingState struct {
 // nebulaSessionRow renders one session in the Classic Codex App sidebar:
 // strictly uniform 36px single-line rows for both running and idle sessions,
 // with a clean minimal Codex spinner replacing the leading icon while active.
-func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
+// Keyed strictly by threadID so draft/metadata updates never tear down or replay
+// the row's enter transition while typing.
+func (s *desktop) nebulaSessionRow(threadID string, query func() string) {
 	rx := s.rxInit()
 	reg := s.sidebarGlideReg()
 
+	lookupThread := func() domain.Thread {
+		t, _ := s.thread(threadID)
+		return t
+	}
+
 	selectedFn := func() bool {
-		return rx.selectedSel.Is(t.ID) && !rx.composingNew.Get() && rx.workbenchMode.Get() == workbenchSessions
+		return rx.selectedSel.Is(threadID) && !rx.composingNew.Get() && rx.workbenchMode.Get() == workbenchSessions
 	}
 	selectedPeek := func() bool {
-		return s.visibleSessionSelection() == t.ID
+		return s.visibleSessionSelection() == threadID
 	}
 
 	rowMeta := ui.NewMemo(func() sbRowMeta {
+		_ = rx.threads.Get()
 		_ = rx.runsRev.Get()
 		_ = rx.approvals.Get()
 		_ = rx.projects.Get()
 		_ = rx.titleGenRev.Get()
 
+		t := lookupThread()
 		proj := s.projectFor(t.ProjectID)
-		state := s.threadState(t.ID)
+		state := s.threadState(threadID)
 		phase := s.threadOrbPhase(t, state)
-		activity := s.threadActivityTime(t.ID)
+		activity := s.threadActivityTime(threadID)
 		rawBranch := strings.TrimSpace(t.Branch)
 		if rawBranch == "" {
 			rawBranch = strings.TrimSpace(proj.Branch)
@@ -1306,11 +1331,13 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 		running := state == domain.Running || state == domain.Dispatching
 		live := s.threadIsLive(t)
 		// Waiting on approval / confirmation reads as paused amber dot, never spinning.
-		waiting := phase == phaseApproval || phase == phaseConfirm || s.threadHasPendingApproval(t.ID)
+		waiting := phase == phaseApproval || phase == phaseConfirm || s.threadHasPendingApproval(threadID)
 		working := running && !waiting
 		canSettle := !running && state != domain.Cancelling && state != domain.NeedsReconcile && state != domain.Queued
 		hasStatus := state == domain.Failed || state == domain.Interrupted || state == domain.Queued
 		return sbRowMeta{
+			title:     t.Title,
+			runtime:   t.Runtime,
 			state:     state,
 			phase:     phase,
 			activity:  activity,
@@ -1321,7 +1348,7 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 			working:   working,
 			canSettle: canSettle,
 			hasStatus: hasStatus,
-			titleGen:  s.titleGenInFlight[t.ID],
+			titleGen:  s.titleGenInFlight[threadID],
 		}
 	})
 
@@ -1330,7 +1357,7 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 	hoveredFn := func() bool { return rowHover.Get() || moreOpen.Get() }
 
 	var lastActionAt time.Time
-	row := ui.ButtonBase().Key(t.ID).Label(t.Title).Style(
+	row := ui.ButtonBase().Key(threadID).Label(func() string { return rowMeta.Get().title }).Style(
 		style.Width(style.Fill),
 		style.Radius(radiusControl),
 		style.Height(36),
@@ -1355,19 +1382,19 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 	)
 	row.OnHover(rowHover.Set)
 
-	reg.setRowEl(t.ID, row)
+	reg.setRowEl(threadID, row)
 	ui.OnCleanup(func() {
-		reg.delRowEl(t.ID, row)
-		delete(s.sidebarRowRects, t.ID)
+		reg.delRowEl(threadID, row)
+		delete(s.sidebarRowRects, threadID)
 	})
 	ui.Watch(row.Size().Get, func(_, _ ui.Size) {
 		if bounds := row.LayoutBounds(); bounds.H > 10 {
 			if s.sidebarRowRects == nil {
 				s.sidebarRowRects = make(map[string]ui.Rect)
 			}
-			s.sidebarRowRects[t.ID] = bounds
+			s.sidebarRowRects[threadID] = bounds
 		} else {
-			delete(s.sidebarRowRects, t.ID)
+			delete(s.sidebarRowRects, threadID)
 		}
 		bumpU64(reg.layoutRev)
 	})
@@ -1414,11 +1441,11 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 			ui.Box().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
 				ui.Dynamic(func() {
 					w, col := titleStyle()
-					renderHighlightedLabel(s.pal(), t.Title, readQuery(), 13.5, w, col)
+					renderHighlightedLabel(s.pal(), rowMeta.Get().title, readQuery(), 13.5, w, col)
 				})
 			})
 		}, func() {
-			ui.Text(t.Title).Style(
+			ui.Text(func() string { return rowMeta.Get().title }).Style(
 				style.FontSize(13.5),
 				style.SingleLine(true),
 				style.Ellipsis("…"),
@@ -1436,7 +1463,7 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 		ui.Row().Style(style.Width(style.Fill), style.Gap(8.5), style.Align(style.Center)).Children(func() {
 			// Fixed 18×18 leading icon slot: crisp 14px Codex spinner while working,
 			// calm amber dot while awaiting approval, frameless 14.5px brand icon when idle.
-			tile := ui.Box().Key("sb-tile-"+t.ID).Style(
+			tile := ui.Box().Key("sb-tile-"+threadID).Style(
 				style.Width(18), style.Height(18),
 				style.Align(style.Center), style.Justify(style.Center),
 				style.NoShrink(true),
@@ -1504,7 +1531,7 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 					m := rowMeta.Get()
 					return m.live && m.waiting
 				}, func() {
-					ui.Box().Key("sb-wait-wrap-"+t.ID).Style(
+					ui.Box().Key("sb-wait-wrap-"+threadID).Style(
 						style.Position(style.Absolute),
 						style.Width(style.Fill), style.Height(style.Fill),
 						style.Align(style.Center), style.Justify(style.Center),
@@ -1524,27 +1551,29 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 				})
 
 				ui.Show(func() bool { return !rowMeta.Get().live }, func() {
-					ui.Box().Key("sb-logo-wrap-"+t.ID).Style(
+					ui.Box().Key("sb-logo-wrap-"+threadID).Style(
 						style.Position(style.Absolute),
 						style.Width(style.Fill), style.Height(style.Fill),
 						style.Align(style.Center), style.Justify(style.Center),
 						iconFadeStyle,
 					).Children(func() {
-						if hasBrandLogo(t.Runtime) {
-							runtimeLogoTinted(t.Runtime, 14.5, func() style.Color {
-								return agentColors(t.Runtime, s.pal().Dark).LogoMono
-							})
-						} else {
-							name := runtimeName(t.Runtime)
-							if name == "" {
-								name = t.Runtime
+						ui.DynamicOn(func() string { return rowMeta.Get().runtime }, func(rt string) {
+							if hasBrandLogo(rt) {
+								runtimeLogoTinted(rt, 14.5, func() style.Color {
+									return agentColors(rt, s.pal().Dark).LogoMono
+								})
+							} else {
+								name := runtimeName(rt)
+								if name == "" {
+									name = rt
+								}
+								ui.Text(monogramLetters(name)).Style(
+									style.FontSize(10), style.FontWeight(750),
+									style.TextColor(func() style.Color { return agentColors(rt, s.pal().Dark).Acc }),
+									style.SingleLine(true),
+								)
 							}
-							ui.Text(monogramLetters(name)).Style(
-								style.FontSize(10), style.FontWeight(750),
-								style.TextColor(func() style.Color { return agentColors(t.Runtime, s.pal().Dark).Acc }),
-								style.SingleLine(true),
-							)
-						}
+						})
 						ui.Show(func() bool { return rowMeta.Get().hasStatus }, func() {
 							ui.Box().Style(
 								style.Position(style.Absolute),
@@ -1570,11 +1599,11 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 			})
 
 			// Clean single-line title + right-aligned live elapsed time / status / timestamp.
-			ui.Row().Key("sb-text-"+t.ID).Style(style.Grow(1), style.MinWidth(0), style.Height(22), style.Gap(7), style.Align(style.Center)).Children(func() {
+			ui.Row().Key("sb-text-"+threadID).Style(style.Grow(1), style.MinWidth(0), style.Height(22), style.Gap(7), style.Align(style.Center)).Children(func() {
 				ui.Show(func() bool { return rowMeta.Get().titleGen }, func() {
 					ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Gap(5), style.Align(style.Center)).Children(func() {
 						paintBreathingIcon(
-							"title-gen-pulse-"+t.ID,
+							"title-gen-pulse-"+threadID,
 							kubai.Sparkles(),
 							13, 12,
 							s.palColor(func(p palette) style.Color { return p.Accent }),
@@ -1590,7 +1619,7 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 				ui.Show(hoveredFn, func() {
 					ui.Row().Style(style.Gap(1), style.Align(style.Center), style.NoShrink(true), style.Margin(0, -2, 0, 0)).Children(func() {
 						ui.Show(func() bool { return rowMeta.Get().canSettle }, func() {
-							settleBtn := ui.ButtonBase().Key("settle-"+t.ID).Label(s.trSig("Archive session")).Style(
+							settleBtn := ui.ButtonBase().Key("settle-"+threadID).Label(s.trSig("Archive session")).Style(
 								style.Width(20), style.Height(20),
 								style.Radius(6), style.Align(style.Center), style.Justify(style.Center),
 								style.NoShrink(true), style.Cursor(style.CursorPointer),
@@ -1606,14 +1635,20 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 							overlay.Tooltip(settleBtn, s.trSig("Archive session"), overlay.TooltipProps{})
 							settleBtn.OnClick(func() {
 								lastActionAt = time.Now()
-								s.confirmArchiveThread(t)
+								if curT := lookupThread(); curT.ID != "" {
+									s.confirmArchiveThread(curT)
+								}
 							})
 						})
 
 						items := func() []overlay.MenuItem {
-							return s.threadMenuItems(t, rowMeta.Peek().rawBranch, false)
+							_ = rx.language.Get()
+							_ = rx.filterProject.Get()
+							_ = rx.prefsRev.Get()
+							m := rowMeta.Get()
+							return s.threadMenuItems(lookupThread(), m.rawBranch, false)
 						}
-						liquidDropdownMenu("more-menu-"+t.ID, moreOpen, items, s.pal, s.themeWaveActive, func(tr ui.Element) {
+						liquidDropdownMenu("more-menu-"+threadID, moreOpen, items, s.pal, s.themeWaveActive, func(tr ui.Element) {
 							tr.Label(s.trSig("More actions")).Style(
 								style.Width(20), style.Height(20),
 								style.Radius(6), style.Align(style.Center), style.Justify(style.Center),
@@ -1642,7 +1677,9 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 							})
 						}, func(key string) {
 							lastActionAt = time.Now()
-							s.handleThreadMenu(key, t, rowMeta.Peek().rawBranch, false)
+							if curT := lookupThread(); curT.ID != "" {
+								s.handleThreadMenu(key, curT, s.threadRawBranch(curT), false)
+							}
 						})
 					})
 				}, func() {
@@ -1662,6 +1699,7 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 						m := rowMeta.Get()
 						p := s.pal()
 						now := s.windowNow()
+						t := lookupThread()
 						switch {
 						case m.live && m.waiting:
 							label, _ := s.nebulaSessionStatus(p, t, m.state)
@@ -1673,7 +1711,7 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 						}
 					}
 					ui.Show(func() bool { return timeTextFn() != "" }, func() {
-						ui.Text(timeTextFn).Key("sb-time-"+t.ID).Style(
+						ui.Text(timeTextFn).Key("sb-time-"+threadID).Style(
 							style.FontSize(11),
 							style.FontFeatures("tnum"),
 							style.SingleLine(true),
@@ -1711,10 +1749,12 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 		if !lastActionAt.IsZero() && time.Since(lastActionAt) < 120*time.Millisecond {
 			return
 		}
-		s.selectThread(t)
-		s.setNarrowPage(1)
+		if curT := lookupThread(); curT.ID != "" {
+			s.selectThread(curT)
+			s.setNarrowPage(1)
+		}
 	})
-	s.threadContextMenu(row, t, rowMeta.Peek().rawBranch, false)
+	s.threadContextMenu(row, lookupThread(), rowMeta.Peek().rawBranch, false)
 	ui.Dynamic(func() {
 		var tree sidebarDAGTree
 		if rx.desktopDAGTree != nil {
@@ -1722,6 +1762,6 @@ func (s *desktop) nebulaSessionRow(t domain.Thread, query func() string) {
 		} else {
 			tree = s.desktopSidebarDAGTreeReactive()
 		}
-		s.sidebarDAGCallerGroup(tree, "thread:"+t.ID, 14)
+		s.sidebarDAGCallerGroup(tree, "thread:"+threadID, 14)
 	})
 }

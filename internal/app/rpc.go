@@ -112,16 +112,43 @@ type History struct {
 type FileParams struct{ ThreadID, ProjectID, Path string }
 type SaveParams struct{ ThreadID, ProjectID, Path, Digest, Text string }
 type ArtifactParams struct{ ID string }
+
+// DaemonAPILevel advances when newer clients need capabilities missing from older daemons.
+const DaemonAPILevel = 1 // sandbox settings and guarded restart
+
 type ConnectInfo struct {
 	Version         string `json:"Version"`
 	Backend         string `json:"Backend"`
 	BuildID         string `json:"BuildID,omitempty"`
 	ExePath         string `json:"ExePath,omitempty"`
+	PID             int    `json:"PID,omitempty"`
+	APILevel        int    `json:"APILevel,omitempty"`
+	ActiveJobs      int    `json:"ActiveJobs,omitempty"`
 	ActiveRuns      int    `json:"ActiveRuns,omitempty"`
 	ActiveDAGRuns   int    `json:"ActiveDAGRuns,omitempty"`
 	ActiveTerminals int    `json:"ActiveTerminals,omitempty"`
 	Clients         int    `json:"Clients,omitempty"`
 }
+
+// HasWork excludes passive GUI and relay connections, which can reconnect.
+func (i ConnectInfo) HasWork() bool {
+	return i.ActiveRuns != 0 || i.ActiveDAGRuns != 0 || i.ActiveTerminals != 0 || i.ActiveJobs != 0
+}
+
+// DaemonBusyError means the running daemon is still serving its clients.
+type DaemonBusyError struct{ Info ConnectInfo }
+
+func (e *DaemonBusyError) Error() string {
+	i := e.Info
+	return fmt.Sprintf("daemon is busy (runs=%d, DAG runs=%d, terminals=%d, background jobs=%d)", i.ActiveRuns, i.ActiveDAGRuns, i.ActiveTerminals, i.ActiveJobs)
+}
+
+type PrepareRestartParams struct {
+	PID     int
+	BuildID string
+	Force   bool
+}
+
 type EventsParams struct {
 	After      int64
 	WaitMillis int
@@ -139,8 +166,43 @@ func params[T any](req ipc.Request) (T, error) {
 	return p, nil
 }
 
+// rpcAdmitsWork reports whether an RPC can start long-lived work tracked by
+// ConnectInfo.HasWork (agent runs, DAG runs, terminals, or background jobs).
+// Only these handlers hold restartGate.RLock so in-flight read/query RPCs never
+// starve prepareRestart's non-blocking TryLock.
+func rpcAdmitsWork(method string) bool {
+	switch method {
+	case "run.send", "run.steer", "run.check", "run.browser", "run.promote",
+		"task.delegate", "task.accept",
+		"tool.subagent_start", "tool.subagent_followup",
+		"dag.run.start", "dag.run.resume", "dag.run.resolve", "dag.node.launch", "dag.node.open_terminal",
+		"board.launch_tern", "board.launch_dag",
+		"tern.spawn", "tern.reopen", "tern.relaunch", "tern.pty.attach", "terminal.attach",
+		"runtime.install", "runtime.auth.login", "runtime.auth.logout", "providers.oauth.start",
+		"updater.download", "browser.install", "computer.install", "computer.update":
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 	a.touchActivity()
+	if req.Method == "daemon.prepare_restart" {
+		p, err := params[PrepareRestartParams](req)
+		if err != nil {
+			return false, err
+		}
+		return a.prepareRestart(ctx, p)
+	}
+	if rpcAdmitsWork(req.Method) {
+		// An idle check and the start of new work must not pass one another.
+		a.restartGate.RLock()
+		defer a.restartGate.RUnlock()
+		if a.restartDraining {
+			return nil, fmt.Errorf("%w: daemon is restarting", domain.ErrConflict)
+		}
+	}
 	if strings.HasPrefix(req.Method, "terminal.") {
 		return a.terminal(ctx, req)
 	}
@@ -174,9 +236,12 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 	if strings.HasPrefix(req.Method, "github.") {
 		return a.githubRPC(ctx, req)
 	}
+	if strings.HasPrefix(req.Method, "updater.") {
+		return a.updaterRPC(ctx, req)
+	}
 	switch req.Method {
 	case "ping":
-		return a.connectInfo(ctx), nil
+		return a.connectInfo(ctx)
 	case "snapshot":
 		p, err := params[ThreadParams](req)
 		if err != nil {
@@ -282,6 +347,30 @@ func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 			_ = json.Unmarshal(req.Params, &p)
 		}
 		return a.fetchProviderQuotas(ctx, p), nil
+	case "providers.oauth.status":
+		var p ProviderOAuthParams
+		if len(req.Params) > 0 {
+			_ = json.Unmarshal(req.Params, &p)
+		}
+		return a.providerOAuthStatus(p), nil
+	case "providers.oauth.start":
+		p, err := params[ProviderOAuthStartParams](req)
+		if err != nil {
+			return nil, err
+		}
+		return a.startProviderOAuthLogin(ctx, p)
+	case "providers.oauth.cancel":
+		var p ProviderOAuthParams
+		if len(req.Params) > 0 {
+			_ = json.Unmarshal(req.Params, &p)
+		}
+		return a.cancelProviderOAuthLogin(p), nil
+	case "providers.oauth.logout":
+		var p ProviderOAuthParams
+		if len(req.Params) > 0 {
+			_ = json.Unmarshal(req.Params, &p)
+		}
+		return a.logoutProviderOAuth(ctx, p), nil
 	case "extensions.get":
 		p, err := params[ExtensionsQueryParams](req)
 		if err != nil {

@@ -820,3 +820,71 @@ assert.equal(out, undefined);
 		t.Fatalf("Pi bridge before_provider_request harness failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestOpenCodeGoMaterializeCodexUsesResponsesCompatProxy(t *testing.T) {
+	home := t.TempDir()
+	dataDir := t.TempDir()
+	worktree := t.TempDir()
+
+	openCodeGo := (domain.CustomModelProvider{
+		ID:      "opencode-go",
+		Name:    "OpenCode Go",
+		API:     domain.ProviderAPIMulti,
+		BaseURL: "https://opencode.ai/inference/go",
+		APIKey:  "oc_sk_secret",
+		Enabled: true,
+		Agents:  []string{"codex", "pi"},
+		Models: []domain.CustomModelEntry{
+			{ID: "subq-savant-1.4-free", Name: "SubQ Savant 1.4 Free", Enabled: true, InputImages: true},
+		},
+	}).Clone()
+
+	for _, interactive := range []bool{false, true} {
+		prof, _, err := Materialize(MaterializeOptions{
+			DataDir:        dataDir,
+			HomeDir:        home,
+			Worktree:       worktree,
+			ProjectPath:    worktree,
+			Runtime:        "codex",
+			InteractiveCLI: interactive,
+			Settings:       domain.DefaultExtensionSettings(),
+			SkipTrustRPC:   true,
+			ModelProviders: []domain.CustomModelProvider{openCodeGo},
+			ProxyBaseURL:   "http://127.0.0.1:54321",
+			ProxyToken:     "tok_local_proxy",
+		})
+		if err != nil {
+			t.Fatalf("Materialize(codex, interactive=%v): %v", interactive, err)
+		}
+		tomlRaw, err := os.ReadFile(filepath.Join(prof.WorkDir, "config.toml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tomlStr := string(tomlRaw)
+		for _, want := range []string{
+			"[model_providers.kephal_opencode_go]",
+			`base_url = "http://127.0.0.1:54321/_kephal/codex-provider/opencode-go"`,
+			`env_key = "KEPHAL_PROXY_TOKEN"`,
+			`wire_api = "responses"`,
+		} {
+			if !strings.Contains(tomlStr, want) {
+				t.Fatalf("interactive=%v expected %q in codex config.toml:\n%s", interactive, want, tomlStr)
+			}
+		}
+		if strings.Contains(tomlStr, "https://opencode.ai/inference/go") {
+			t.Fatalf("interactive=%v expected OpenCode Go routed via local compat proxy, not direct:\n%s", interactive, tomlStr)
+		}
+		hasProxyToken := false
+		for _, kv := range prof.Env {
+			if kv.Key == "KEPHAL_PROXY_TOKEN" && kv.Value == "tok_local_proxy" {
+				hasProxyToken = true
+			}
+			if kv.Key == "KEPHAL_PROVIDER_OPENCODE_GO_API_KEY" {
+				t.Fatalf("interactive=%v did not expect raw upstream API key env when proxied", interactive)
+			}
+		}
+		if !hasProxyToken {
+			t.Fatalf("interactive=%v expected KEPHAL_PROXY_TOKEN in env, got %+v", interactive, prof.Env)
+		}
+	}
+}

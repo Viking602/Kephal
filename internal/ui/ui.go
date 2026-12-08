@@ -285,6 +285,8 @@ type sessionView struct {
 	liveReasonGraceActive    map[string]bool
 	liveToolBarSnap          map[string]liveToolBarSnapshot
 	toolSettleAnims          map[string]*toolBarSettleAnim
+	liveStepSnap             map[string]liveStepSnapshot
+	stepSettleAnims          map[string]*stepSettleAnim
 	liveTailSeenAt           map[string]time.Time
 	liveTailAppear           map[string]liveTailAppearance
 	liveTailVerb             map[string]string
@@ -354,6 +356,9 @@ type desktop struct {
 	ctx                          context.Context
 	client                       ipc.Client
 	ensure                       func(context.Context) error
+	restartDaemon                func(context.Context, app.PrepareRestartParams) error
+	daemonRestartRequests        chan app.PrepareRestartParams
+	daemonRestarting             *ui.Signal[bool]
 	win                          *mygo.Window
 	postOverride                 func(func()) // test hook for s.post without a live OS window
 	target                       atomic.Value
@@ -477,6 +482,8 @@ type desktop struct {
 	relay                        relayUIState
 	cliTerm                      cliSettingsUIState
 	sandboxUI                    sandboxSettingsUIState
+	updater                      appUpdaterUIState
+	desktopNotify                desktopNotifyState
 	mp                           modelProvidersUIState
 	workbench                    workbenchUIState
 	paletteOpen                  bool
@@ -649,31 +656,33 @@ type desktop struct {
 	browserVisibilityPending     bool
 }
 
-func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), singleInstance *platform.SingleInstance) error {
+func Run(client ipc.Client, ensure func(context.Context) error, restart func(context.Context, app.PrepareRestartParams) error, onExit func(), singleInstance *platform.SingleInstance) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &desktop{
-		ctx:             ctx,
-		client:          client,
-		ensure:          ensure,
-		changes:         make(chan struct{}, 1),
-		retryConnectCh:  make(chan struct{}, 1),
-		writes:          make(chan func(context.Context), 256),
-		cliWrites:       make(chan func(context.Context), 64),
-		slowRPCSlots:    make(chan struct{}, 8),
-		starting:        true,
-		startup:         &startupTransition{},
-		sessions:        make(map[string]*sessionView),
-		panels:          make(map[string]*panelView),
-		collapsed:       make(map[string]bool),
-		settingsRuntime: "codex",
-		runtimeSettings: domain.DefaultRuntimeSettings(),
-		settingsDraft:   domain.DefaultRuntimeSettings(),
-		settingsEnvText: make(map[string]string),
-		settingsDataDir: client.DataDir,
-		navPos:          -1,
-		usageHoveredDay: -1,
-		browserSurface:  newBrowserSurfaceHub(),
+		ctx:                   ctx,
+		client:                client,
+		ensure:                ensure,
+		restartDaemon:         restart,
+		daemonRestartRequests: make(chan app.PrepareRestartParams, 1),
+		changes:               make(chan struct{}, 1),
+		retryConnectCh:        make(chan struct{}, 1),
+		writes:                make(chan func(context.Context), 256),
+		cliWrites:             make(chan func(context.Context), 64),
+		slowRPCSlots:          make(chan struct{}, 8),
+		starting:              true,
+		startup:               &startupTransition{},
+		sessions:              make(map[string]*sessionView),
+		panels:                make(map[string]*panelView),
+		collapsed:             make(map[string]bool),
+		settingsRuntime:       "codex",
+		runtimeSettings:       domain.DefaultRuntimeSettings(),
+		settingsDraft:         domain.DefaultRuntimeSettings(),
+		settingsEnvText:       make(map[string]string),
+		settingsDataDir:       client.DataDir,
+		navPos:                -1,
+		usageHoveredDay:       -1,
+		browserSurface:        newBrowserSurfaceHub(),
 	}
 	s.prefs = prefs{
 		Language:         "zh-Hans",
@@ -752,6 +761,7 @@ func Run(client ipc.Client, ensure func(context.Context) error, onExit func(), s
 		})
 	}
 	mygo.App.SetLanguages("en", "zh-Hans")
+	mygo.App.OnNotificationClick(s.handleDesktopNotificationClick)
 	mygo.App.OnQuit(shutdownAll)
 	mygo.App.WhenReady(func() {
 		mygo.App.SetLocale(s.prefs.Language)
@@ -961,13 +971,27 @@ func (s *desktop) watch() {
 	var previousThread string
 	cursors := make(map[string]int64)
 	var dirty []string
+	var checkUpdateAt time.Time
 	for s.ctx.Err() == nil && !s.closing.Load() {
-		if !attached {
+		select {
+		case req := <-s.daemonRestartRequests:
+			err := s.restartDaemon(s.ctx, req)
+			s.post(func() { s.finishDaemonRestart(err) })
+			if err == nil {
+				attached = false
+			}
+		default:
+		}
+		if !attached || (!checkUpdateAt.IsZero() && !time.Now().Before(checkUpdateAt)) {
 			if s.closing.Load() {
 				return
 			}
 			err := s.ensure(s.ctx)
-			if err != nil {
+			var busy *app.DaemonBusyError
+			if errors.As(err, &busy) {
+				checkUpdateAt = time.Now().Add(5 * time.Second)
+			} else if err != nil {
+				attached = false
 				s.post(func() {
 					s.setStarting(false)
 					s.setConnected(false)
@@ -983,7 +1007,12 @@ func (s *desktop) watch() {
 					return
 				}
 				continue
+			} else {
+				checkUpdateAt = time.Time{}
+				attached = false // a deferred update may have replaced the instance
 			}
+		}
+		if !attached {
 			attached = true
 			cutoff, seen = 0, 0
 			clear(cursors)
@@ -1000,6 +1029,7 @@ func (s *desktop) watch() {
 				rx.disconnectDismissed.Set(false)
 				s.setNotice("")
 				s.loadSettings()
+				s.resetSandboxConnection()
 				s.loadInstallStatus()
 				s.loadAuthStatus()
 				s.refreshDAGRuns("")
@@ -1069,15 +1099,18 @@ func (s *desktop) watch() {
 		if seen == 0 || seen > cutoff {
 			seen = cutoff
 		}
-		attached, dirty, seen = s.follow(id, seen, cutoff)
+		attached, dirty, seen = s.follow(id, seen, cutoff, checkUpdateAt)
 	}
 }
 
 // follow polls events after seq and returns once one past cutoff needs a new
 // snapshot. Events up to cutoff are already in the snapshot and only run their
 // hooks. It also returns the last event seq it read.
-func (s *desktop) follow(id string, seq, cutoff int64) (bool, []string, int64) {
+func (s *desktop) follow(id string, seq, cutoff int64, checkUpdateAt time.Time) (bool, []string, int64) {
 	for s.target.Load().(string) == id && s.ctx.Err() == nil {
+		if len(s.daemonRestartRequests) > 0 || (!checkUpdateAt.IsZero() && !time.Now().Before(checkUpdateAt)) {
+			return true, nil, seq
+		}
 		select {
 		case <-s.changes:
 			return true, nil, seq
@@ -1290,6 +1323,7 @@ func (s *desktop) useSnapshot(id string, snap domain.Snapshot) {
 	s.snapshot.Timeline = nil
 	s.snapshot.ExtraTimelines = nil
 	s.syncSnapshotSignals(prevSnap, s.snapshot)
+	defer s.processDesktopNotifications(snap)
 	if s.filterProject != "" && s.projectFor(s.filterProject).ID == "" {
 		s.filterProject = ""
 		s.rxInit().filterProject.Set("")
@@ -1433,6 +1467,20 @@ func (s *desktop) attachWindowLifecycleTracking() {
 		s.windowStateInit = true
 		s.windowFocused = false
 		rx.windowFocused.Set(false)
+	})
+	mygo.App.OnDidBecomeActive(func() {
+		s.postSafe(func() {
+			if s.win != nil && !s.win.IsMinimized() {
+				s.onWindowFocused()
+			}
+		})
+	})
+	mygo.App.OnDidResignActive(func() {
+		s.postSafe(func() {
+			s.windowStateInit = true
+			s.windowFocused = false
+			rx.windowFocused.Set(false)
+		})
 	})
 	s.win.OnMinimize(func() {
 		s.windowStateInit = true
@@ -1595,6 +1643,8 @@ func (s *desktop) syncBackgroundSnapshot(threadID string, v *sessionView) {
 	v.arrivalsRevision = v.historyRevision
 	clear(v.liveToolBarSnap)
 	clear(v.toolSettleAnims)
+	clear(v.liveStepSnap)
+	clear(v.stepSettleAnims)
 	clear(v.liveTailSeenAt)
 	clear(v.liveTailAppear)
 	clear(v.liveTailVerb)
