@@ -315,7 +315,7 @@ func TestPrepareRestartNotBlockedByInFlightReadRPC(t *testing.T) {
 	if accepted, _ := acceptedRaw.(bool); !accepted {
 		t.Fatal("prepare_restart was blocked by an in-flight read RPC")
 	}
-	for _, method := range []string{"tern.spawn", "run.send", "updater.download", "dag.run.start"} {
+	for _, method := range []string{"tern.spawn", "run.send", "runtime.auth.login", "runtime.auth.logout", "updater.download", "dag.run.start"} {
 		if _, err := a.Handle(ctx, ipc.Request{Method: method}); !errors.Is(err, domain.ErrConflict) {
 			t.Fatalf("work-admitting RPC %q should be rejected while draining, got: %v", method, err)
 		}

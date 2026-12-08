@@ -1648,3 +1648,118 @@ func TestOpenCodeGoDualAuthAPIKeyAndOAuthUI(t *testing.T) {
 		t.Fatalf("expected switching back to API key in detail view to clear OAuth mode, got %q", s.settingsDraft.ModelProviders[0].AuthMode)
 	}
 }
+
+func TestModelProvidersNoNestedScrollbars(t *testing.T) {
+	makeModels := func(n int) []domain.CustomModelEntry {
+		out := make([]domain.CustomModelEntry, 0, n)
+		for i := 1; i <= n; i++ {
+			out = append(out, domain.CustomModelEntry{
+				ID:            fmt.Sprintf("model-%02d", i),
+				Name:          fmt.Sprintf("Model %02d", i),
+				Enabled:       true,
+				ContextWindow: 128_000,
+				MaxTokens:     16_384,
+			})
+		}
+		return out
+	}
+
+	// 1. Desktop Wizard Step 3 uses bounded full-height stage (no outer settings-scroll) with pinned Finish footer.
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.openSettings(10, "")
+	s.mp.wizardOpen = true
+	s.mp.wizardStep = 3
+	s.mp.wizDraft = domain.CustomModelProvider{
+		ID:       "acme",
+		Name:     "Acme Models",
+		API:      domain.ProviderAPIOpenAIResponses,
+		BaseURL:  "https://api.acme.example/v1",
+		Enabled:  true,
+		Agents:   []string{"codex", "dim"},
+		Models:   makeModels(30),
+	}
+
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tt, 300*time.Millisecond)
+
+	finishBefore, ok := tt.Find("完成并保存")
+	if !ok {
+		t.Fatalf("expected Finish & save button visible on desktop Wizard Step 3; texts=%v", tt.Texts())
+	}
+	if finishBefore.Y+finishBefore.H > 860 {
+		t.Fatalf("expected Finish & save button pinned within modal height, got rect=%+v", finishBefore)
+	}
+	if s.mp.wizModelList.boundsFn == nil || s.mp.wizModelList.boundsFn().H < 180 {
+		t.Fatalf("expected desktop Wizard Step 3 virtualized model list to fill remaining height, bounds=%+v", func() ui.Rect {
+			if s.mp.wizModelList.boundsFn == nil {
+				return ui.Rect{}
+			}
+			return s.mp.wizModelList.boundsFn()
+		}())
+	}
+	// Attempting to scroll on the outer glass margin must not shift the pinned footer (no outer settings-scroll).
+	tt.Scroll(ui.Point{X: 1320, Y: 400}, 0, 400)
+	settleFrames(t, tt, 100*time.Millisecond)
+	finishAfter, ok := tt.Find("完成并保存")
+	if !ok || finishAfter.Y != finishBefore.Y {
+		t.Fatalf("outer settings-scroll should not be active on desktop Wizard Step 3: before=%+v after=%+v", finishBefore, finishAfter)
+	}
+
+	// 2. Narrow Wizard Step 3 uses outer settings-scroll and must NOT mount a nested virtualized list.
+	sNarrow := demoDesktop()
+	sNarrow.prefs.Language = "zh-Hans"
+	sNarrow.prefs.ReduceMotion = true
+	sNarrow.openSettings(10, "")
+	sNarrow.mp.wizardOpen = true
+	sNarrow.mp.wizardStep = 3
+	sNarrow.mp.wizDraft = s.mp.wizDraft.Clone()
+
+	ttNarrow, _ := newUITesterWithContext(sNarrow.view, 700, 820)
+	ttNarrow.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, ttNarrow, 300*time.Millisecond)
+	if sNarrow.mp.wizModelList.boundsFn != nil {
+		t.Fatalf("narrow Wizard Step 3 must render inline inside settings-scroll instead of nesting a second virtualized list")
+	}
+	if !ttNarrow.HasText("Model 01") {
+		t.Fatalf("narrow Wizard Step 3 should render models inline; texts=%v", ttNarrow.Texts())
+	}
+
+	// 3. Fetched models drawer inside provider detail renders inline (no nested mp-fetched-scroll) with expand toggle.
+	viewContext.Post(func() {
+		s.closeAddProviderWizard()
+		prov := s.mp.wizDraft.Clone()
+		prov.Models = makeModels(3)
+		s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{prov}
+		s.settingsDraft = s.runtimeSettings.Clone()
+		s.mp.selectedID = prov.ID
+		s.mp.fetched = makeModels(25)
+		s.mp.fetchedShowAll = false
+		s.mp.fetchedList.boundsFn = nil
+		s.bumpMP()
+		s.bumpSettings()
+	})
+	settleFrames(t, tt, 250*time.Millisecond)
+	if s.mp.fetchedList.boundsFn != nil {
+		t.Fatalf("fetched models drawer must not mount a nested scrollable ui.List inside provider detail")
+	}
+	if !tt.HasText("显示全部 (25)") {
+		t.Fatalf("expected inline fetched drawer to show expand button for 25 models; texts=%v", tt.Texts())
+	}
+	if tt.HasText("Model 25") {
+		t.Fatalf("expected fetched drawer collapsed to first 8 models by default")
+	}
+	// Scroll the single provider-detail list to bring the inline expand button into view and click it.
+	if s.mp.providerModels.boundsFn != nil {
+		b := s.mp.providerModels.boundsFn()
+		tt.Scroll(ui.Point{X: b.X + b.W*0.5, Y: b.Y + b.H*0.5}, 0, 500)
+		settleFrames(t, tt, 150*time.Millisecond)
+	}
+	mustClick(t, tt, "显示全部 (25)")
+	settleFrames(t, tt, 200*time.Millisecond)
+	if !tt.HasText("收起更多") {
+		t.Fatalf("expected fetched drawer to switch to collapse button after expanding; texts=%v", tt.Texts())
+	}
+}

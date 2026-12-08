@@ -305,7 +305,7 @@ func (s *desktop) settingsAddProviderWizard(_ palette, narrow bool) {
 	})
 
 	// Top Stepper Bar Card
-	ui.Column().Key("mp-wizard-stepper-wrap").Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+	ui.Column().Key("mp-wizard-stepper-wrap").Style(style.Width(style.Fill), style.Gap(8), style.NoShrink(true)).Children(func() {
 		ui.Text(s.trSig("Add provider wizard")).Style(
 			style.FontSize(12), style.FontWeight(620),
 			style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
@@ -976,7 +976,6 @@ type mpWizScopeKey struct {
 }
 
 func (s *desktop) renderWizardStep3(_ palette, narrow bool) {
-	c := ui.Current()
 	rx := s.rxInit()
 
 	wizFilterSig := s.mpBoundStringSignal(
@@ -1019,10 +1018,11 @@ func (s *desktop) renderWizardStep3(_ palette, narrow bool) {
 		return mpWizScopeKey{groups: groupCnt, lang: rx.language.Get()}
 	})
 
-	s.settingsFlatGroup(s.palPeek(), "", func() {
+	renderStep3CardBody := func() {
 		// Header Row
 		ui.Row().Style(
 			style.Width(style.Fill), style.Padding(14, 18), style.Gap(10), style.Align(style.Center), style.Wrap(true),
+			style.NoShrink(true),
 			style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
 			style.BorderWidth(0, 0, 1, 0),
 		).Children(func() {
@@ -1071,7 +1071,7 @@ func (s *desktop) renderWizardStep3(_ palette, narrow bool) {
 			return s.mp.wizFetchErr != ""
 		}, func() {
 			ui.Box().Style(
-				style.Width(style.Fill), style.Padding(10, 18),
+				style.Width(style.Fill), style.Padding(10, 18), style.NoShrink(true),
 				style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
 				style.BorderWidth(0, 0, 1, 0),
 			).Children(func() {
@@ -1105,6 +1105,7 @@ func (s *desktop) renderWizardStep3(_ palette, narrow bool) {
 		}, func() {
 			ui.Row().Key("mp-wiz-manual-row").Style(
 				style.Width(style.Fill), style.Padding(11, 18), style.Gap(8), style.Align(style.Center), style.Wrap(true),
+				style.NoShrink(true),
 				style.BorderWidth(0, 0, 1, 0),
 				s.palStyle(func(p palette) style.Attr {
 					return style.Of(
@@ -1171,7 +1172,7 @@ func (s *desktop) renderWizardStep3(_ palette, narrow bool) {
 
 		// Search, Scope & Capability Filter Toolbar
 		ui.Column().Style(
-			style.Width(style.Fill), style.Padding(12, 18), style.Gap(8),
+			style.Width(style.Fill), style.Padding(12, 18), style.Gap(8), style.NoShrink(true),
 			style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
 			style.BorderWidth(0, 0, 1, 0),
 		).Children(func() {
@@ -1351,30 +1352,25 @@ func (s *desktop) renderWizardStep3(_ palette, narrow bool) {
 			return out
 		}
 
-		// Mode: 0 = empty, 1 = compact inline (<=16), 2 = virtualized ui.List (>16)
-		gridModeMemo := ui.NewMemo(func() int {
+		hasModelsMemo := ui.NewMemo(func() bool {
 			_, _, _, _, visible := computeWizStats()
-			if len(visible) == 0 {
-				return 0
-			}
-			if len(visible) <= 16 {
-				return 1
-			}
-			return 2
+			return len(visible) > 0
 		})
 
-		ui.Dynamic(func() {
-			switch gridModeMemo.Get() {
-			case 0:
-				nebulaEmptyState(s.pal, kubai.Layers(), func() string {
-					_ = rx.mpRev.Get()
-					_ = rx.language.Get()
-					if s.mp.wizFetching {
-						return s.tr("Loading…")
-					}
-					return s.tr("No models match your filter — you can add models manually above or after finishing.")
-				}, "", "", nil)
-			case 1:
+		renderEmpty := func() {
+			nebulaEmptyState(s.pal, kubai.Layers(), func() string {
+				_ = rx.mpRev.Get()
+				_ = rx.language.Get()
+				if s.mp.wizFetching {
+					return s.tr("Loading…")
+				}
+				return s.tr("No models match your filter — you can add models manually above or after finishing.")
+			}, "", "", nil)
+		}
+
+		if narrow {
+			// Narrow mode uses outer settings-scroll; render cards inline to avoid nested scrollbars.
+			ui.Show(hasModelsMemo.Get, func() {
 				ui.Box().Style(style.Width(style.Fill), style.Padding(12, 14)).Children(func() {
 					ui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
 						ui.For(buildWizRows, func(r mpWizCardRow) string { return r.key }, func(r mpWizCardRow) {
@@ -1390,45 +1386,54 @@ func (s *desktop) renderWizardStep3(_ palette, narrow bool) {
 						})
 					})
 				})
-			default:
-				const approxRowH float32 = 124
-				ui.Box().Style(style.Width(style.Fill), style.Padding(12, 14)).Children(func() {
-					listEl := ui.List(buildWizRows, func(r mpWizCardRow) string { return r.key }, func(r mpWizCardRow, _ ui.ListRow) {
-						ui.Box().Key(fmt.Sprintf("mp-wiz-lr-%d", r.rowIdx)).Style(style.Width(style.Fill), style.Padding(0, 0, 10, 0)).Children(func() {
-							ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Stretch)).Children(func() {
-								renderWizCard(r.mIdx0, r.mID0)
-								if r.count > 1 {
-									renderWizCard(r.mIdx1, r.mID1)
-								}
-								for pad := r.count; pad < r.cols; pad++ {
-									mpModelCardGridPlaceholder()
-								}
+			}, renderEmpty)
+		} else {
+			// Desktop bounded full-height stage (no outer settings-scroll): single virtualized list fills remaining card height.
+			const approxRowH float32 = 124
+			ui.Column().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
+				ui.Show(hasModelsMemo.Get, func() {
+					ui.Column().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0), style.Padding(0, 14, 0, 14)).Children(func() {
+						listEl := ui.List(buildWizRows, func(r mpWizCardRow) string { return r.key }, func(r mpWizCardRow, _ ui.ListRow) {
+							topPad := float32(0)
+							if r.rowIdx == 0 {
+								topPad = 12
+							}
+							ui.Box().Key(fmt.Sprintf("mp-wiz-lr-%d", r.rowIdx)).Style(style.Width(style.Fill), style.Padding(topPad, 0, 10, 0)).Children(func() {
+								ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Stretch)).Children(func() {
+									renderWizCard(r.mIdx0, r.mID0)
+									if r.count > 1 {
+										renderWizCard(r.mIdx1, r.mID1)
+									}
+									for pad := r.count; pad < r.cols; pad++ {
+										mpModelCardGridPlaceholder()
+									}
+								})
 							})
 						})
+						listEl.EstimatedRowHeight(approxRowH)
+						listEl.TrackScroll(s.mp.wizModelList.ensureScroll())
+						s.mp.wizModelList.boundsFn = listEl.Bounds
+						s.mp.wizModelList.scrollTo = listEl.ScrollTo
+						listEl.Key("mp-wiz-models-scroll").
+							Style(
+								style.Width(style.Fill),
+								style.Grow(1),
+								style.Height(style.Fill),
+								style.MinHeight(0),
+								style.Padding(0, scrollbarGutter, 2, 0),
+							).
+							ScrollbarInsets(style.Pad(2, 0, 8, 0))
 					})
-					listEl.EstimatedRowHeight(approxRowH)
-					listEl.TrackScroll(s.mp.wizModelList.ensureScroll())
-					s.mp.wizModelList.boundsFn = listEl.Bounds
-					s.mp.wizModelList.scrollTo = listEl.ScrollTo
-					listEl.Key("mp-wiz-models-scroll").
-						Style(
-							style.Width(style.Fill),
-							style.Height(func() float32 {
-								winH := c.Size().Get().Height
-								listMaxH := max(float32(360), winH-360)
-								rc := len(buildWizRows())
-								return min(listMaxH, float32(rc)*approxRowH)
-							}),
-							style.Padding(0, scrollbarGutter, 0, 0),
-						).
-						ScrollbarInsets(style.Pad(2, 0, 8, 0))
+				}, func() {
+					ui.Column().Style(style.Width(style.Fill), style.Grow(1), style.Align(style.Center), style.Justify(style.Center)).Children(renderEmpty)
 				})
-			}
-		})
+			})
+		}
 
 		// Finish Footer
 		ui.Row().Style(
 			style.Width(style.Fill), style.Padding(12, 18), style.Gap(8), style.Align(style.Center),
+			style.NoShrink(true),
 			style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
 			style.BorderWidth(1, 0, 0, 0),
 		).Children(func() {
@@ -1455,5 +1460,21 @@ func (s *desktop) renderWizardStep3(_ palette, narrow bool) {
 				},
 			}).OnClick(s.finishAddProviderWizard)
 		})
-	})
+	}
+
+	if narrow {
+		s.settingsFlatGroup(s.palPeek(), "", renderStep3CardBody)
+		return
+	}
+	ui.Column().Key("mp-wiz-step3-card").Style(
+		style.Width(style.Fill), style.Grow(1), style.Height(style.Fill), style.MinHeight(0),
+		style.Radius(radiusCard), style.Overflow(style.Clip),
+		style.BorderWidth(1),
+		style.BorderColor(s.palColor(settingsGlassCardBorder)),
+		style.Shadow(func() style.BoxShadow {
+			return style.BoxShadow{X: 0, Y: 2, Blur: 10, Spread: 0, Color: settingsGlassCardShadow(s.pal())}
+		}),
+	).MaterialFunc(func() ui.Material {
+		return settingsGlassCardMaterial(s.pal())
+	}).Children(renderStep3CardBody)
 }

@@ -1394,6 +1394,7 @@ func (s *desktop) settingsProviderModelsSection(_ palette, idx int, narrow bool,
 					})
 					settingsGlassButton(p, "mp-fetch-models-"+provID, s.tr("Fetch models"), kubai.Download(), true, s.mp.fetching, strings.TrimSpace(pr.BaseURL) == "", func() {
 						if cur, _, ok := curProv(); ok {
+							s.mp.fetchedShowAll = false
 							s.fetchRemoteProviderModels(*cur)
 							s.bumpMP()
 						}
@@ -2336,6 +2337,7 @@ func (s *desktop) renderFetchedModelsDrawer(_ palette, idx int) {
 				settingsGlassButton(p, "mp-fetch-close", s.tr("Done"), kubai.Check(), true, false, false, func() {
 					s.mp.fetched = nil
 					s.mp.fetchFilter = ""
+					s.mp.fetchedShowAll = false
 					s.mp.fetchedList.reset()
 					s.bumpMP()
 				})
@@ -2351,7 +2353,10 @@ func (s *desktop) renderFetchedModelsDrawer(_ palette, idx int) {
 				style.Padding(6, 4),
 			)
 		}, func() {
-			const rowH float32 = 56
+			const (
+				rowH              float32 = 56
+				defaultInlineRows int     = 8
+			)
 			ui.Column().Style(
 				style.Width(style.Fill), style.Radius(radiusCard), style.Overflow(style.Clip),
 				style.BorderWidth(1),
@@ -2363,18 +2368,25 @@ func (s *desktop) renderFetchedModelsDrawer(_ palette, idx int) {
 				}),
 			).Children(func() {
 				buildFetchedRows := func() []mpFetchedRow {
+					_ = rx.mpRev.Get()
 					vis := computeVisible()
-					rows := make([]mpFetchedRow, len(vis))
-					for i, fm := range vis {
+					limit := len(vis)
+					if !s.mp.fetchedShowAll && limit > defaultInlineRows {
+						limit = defaultInlineRows
+					}
+					rows := make([]mpFetchedRow, limit)
+					for i := 0; i < limit; i++ {
+						fm := vis[i]
 						rows[i] = mpFetchedRow{
 							id:     fmt.Sprintf("%d:%s", i, fm.ID),
 							idx:    i,
-							isLast: i+1 == len(vis),
+							isLast: i+1 == limit,
 						}
 					}
 					return rows
 				}
-				listEl := ui.List(buildFetchedRows, func(r mpFetchedRow) string { return r.id }, func(r mpFetchedRow, _ ui.ListRow) {
+				// Render inline inside the parent provider detail scroll view to avoid nested scrollbars.
+				ui.For(buildFetchedRows, func(r mpFetchedRow) string { return r.id }, func(r mpFetchedRow) {
 					vis := ui.Untrack(computeVisible)
 					if r.idx < 0 || r.idx >= len(vis) {
 						return
@@ -2484,19 +2496,29 @@ func (s *desktop) renderFetchedModelsDrawer(_ palette, idx int) {
 						})
 					})
 				})
-				listEl.RowHeight(rowH)
-				listEl.TrackScroll(s.mp.fetchedList.ensureScroll())
-				s.mp.fetchedList.boundsFn = listEl.Bounds
-				s.mp.fetchedList.scrollTo = listEl.ScrollTo
-				listEl.Key("mp-fetched-scroll").
-					Style(
-						style.Width(style.Fill),
-						style.Height(func() float32 {
-							return min(float32(260), float32(len(computeVisible()))*rowH)
-						}),
-						style.Padding(0, scrollbarCompactGutter, 0, 0),
-					).
-					ScrollbarInsets(style.Pad(2, 0, 2, 0))
+				ui.Show(func() bool {
+					return len(computeVisible()) > defaultInlineRows
+				}, func() {
+					ui.Row().Style(
+						style.Width(style.Fill), style.Padding(8, 12), style.Justify(style.Center),
+						style.BorderWidth(1, 0, 0, 0),
+						style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+					).Children(func() {
+						ui.Dynamic(func() {
+							_ = rx.mpRev.Get()
+							_ = rx.language.Get()
+							total := len(computeVisible())
+							lbl := fmt.Sprintf("%s (%d)", s.tr("Show all"), total)
+							if s.mp.fetchedShowAll {
+								lbl = s.tr("Show less")
+							}
+							settingsGlassButton(s.pal(), "mp-fetch-toggle-all", lbl, nil, false, false, false, func() {
+								s.mp.fetchedShowAll = !s.mp.fetchedShowAll
+								s.bumpMP()
+							})
+						})
+					})
+				})
 			})
 		})
 	})

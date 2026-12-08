@@ -149,6 +149,7 @@ type modelProvidersUIState struct {
 	fetchErr       string
 	fetched        []domain.CustomModelEntry
 	fetchFilter    string
+	fetchedShowAll bool
 	fetchedList    mpVirtualListState
 	providerModels mpVirtualListState
 	codexHostAuth  *agent.AccountInfo
@@ -2249,6 +2250,7 @@ func (s *desktop) selectModelProvider(id string) {
 	s.mp.newHeaderVal = ""
 	s.mp.testResult = nil
 	s.mp.fetched = nil
+	s.mp.fetchedShowAll = false
 	s.mp.fetchErr = ""
 	s.mp.fetchFilter = ""
 	s.mp.modelFilter = ""

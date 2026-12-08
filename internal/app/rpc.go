@@ -178,7 +178,7 @@ func rpcAdmitsWork(method string) bool {
 		"dag.run.start", "dag.run.resume", "dag.run.resolve", "dag.node.launch", "dag.node.open_terminal",
 		"board.launch_tern", "board.launch_dag",
 		"tern.spawn", "tern.reopen", "tern.relaunch", "tern.pty.attach", "terminal.attach",
-		"runtime.install", "runtime.auth.login", "providers.oauth.start",
+		"runtime.install", "runtime.auth.login", "runtime.auth.logout", "providers.oauth.start",
 		"updater.download", "browser.install", "computer.install", "computer.update":
 		return true
 	default:

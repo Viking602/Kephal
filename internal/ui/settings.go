@@ -1066,7 +1066,10 @@ func (s *desktop) settingsContent(narrow func() bool, paneW func() float32) {
 
 	isFullHeightMP := func() bool {
 		_ = rx.mpRev.Get()
-		return rx.settingsTab.Get() == 10 && !(narrow != nil && narrow()) && !s.mp.wizardOpen
+		if rx.settingsTab.Get() != 10 || (narrow != nil && narrow()) {
+			return false
+		}
+		return !s.mp.wizardOpen || s.mp.wizardStep == 3
 	}
 
 	content := ui.Column().Style(style.Grow(1), style.Height(style.Fill), style.MinHeight(0), style.MinWidth(0), style.Overflow(style.Clip))
@@ -1215,7 +1218,7 @@ func (s *desktop) settingsPageHeaderReactive(title, subtitle func() string, trai
 	if subtitle == nil {
 		align = style.Center
 	}
-	ui.Row().Style(style.Width(style.Fill), style.Align(align), style.Gap(16)).Children(func() {
+	ui.Row().Style(style.Width(style.Fill), style.Align(align), style.Gap(16), style.NoShrink(true)).Children(func() {
 		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(5)).Children(func() {
 			ui.Text(title).Style(
 				style.FontSize(20), style.FontWeight(650),
