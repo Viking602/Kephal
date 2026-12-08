@@ -255,3 +255,56 @@ func TestCodexSharingAlwaysEnabledOnLoadAndValidate(t *testing.T) {
 		t.Fatalf("expected ValidateRuntimeSettings to keep Codex sharing enabled by default")
 	}
 }
+
+func TestNotificationSettingsPersistenceAndDAGNotifierGate(t *testing.T) {
+	dir := t.TempDir()
+
+	// Default zero-value config enables all desktop notification categories and sound.
+	def := domain.DefaultRuntimeSettings()
+	if !def.Notifications.IsEnabled() ||
+		!def.Notifications.AllowsCompleted() ||
+		!def.Notifications.AllowsWaitingInput() ||
+		!def.Notifications.AllowsError() ||
+		!def.Notifications.IsSoundEnabled() {
+		t.Fatalf("expected default notification config fully enabled: %+v", def.Notifications)
+	}
+
+	// Save custom per-event notification preferences and verify round-trip load + Clone().
+	custom := def.Clone()
+	custom.Notifications = domain.NotificationConfig{
+		DisableCompleted:    true,
+		DisableWaitingInput: false,
+		DisableError:        true,
+		MuteSound:           true,
+	}
+	if err := SaveRuntimeSettings(dir, custom); err != nil {
+		t.Fatalf("SaveRuntimeSettings: %v", err)
+	}
+	loaded, err := LoadRuntimeSettings(dir)
+	if err != nil {
+		t.Fatalf("LoadRuntimeSettings: %v", err)
+	}
+	if !loaded.Notifications.IsEnabled() ||
+		loaded.Notifications.AllowsCompleted() ||
+		!loaded.Notifications.AllowsWaitingInput() ||
+		loaded.Notifications.AllowsError() ||
+		loaded.Notifications.IsSoundEnabled() {
+		t.Fatalf("unexpected loaded NotificationConfig: %+v", loaded.Notifications)
+	}
+	cloned := loaded.Clone()
+	if cloned.Notifications != loaded.Notifications {
+		t.Fatalf("Clone() dropped NotificationConfig: got %+v want %+v", cloned.Notifications, loaded.Notifications)
+	}
+
+	// Master DisableAll disables every event category regardless of individual flags.
+	disabledAll := domain.NotificationConfig{DisableAll: true}
+	if disabledAll.IsEnabled() || disabledAll.AllowsCompleted() || disabledAll.AllowsWaitingInput() || disabledAll.AllowsError() {
+		t.Fatalf("expected DisableAll to suppress all event categories: %+v", disabledAll)
+	}
+
+	// osDAGHumanNotifier respects shouldNotify gate without calling OS notification tools.
+	n := osDAGHumanNotifier{shouldNotify: func() bool { return false }}
+	if err := n.NotifyHumanGate(context.Background(), dagHumanGateNotice{WorkflowID: "wf-1", NodeID: "n1"}); err != nil {
+		t.Fatalf("expected suppressed osDAGHumanNotifier to return nil, got %v", err)
+	}
+}

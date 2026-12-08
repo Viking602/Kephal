@@ -7,10 +7,78 @@ import (
 )
 
 const (
-	ProductName    = "Kephal"
-	ChannelRelease = "release"
-	ChannelDev     = "dev"
+	ProductName       = "Kephal"
+	ChannelRelease    = "release"
+	ChannelDev        = "dev"
+	DefaultGitHubRepo = "Viking602/Kephal"
 )
+
+// Build-time metadata injected via -ldflags:
+//
+//	-X kephal/internal/buildinfo.version=0.2.0
+//	-X kephal/internal/buildinfo.gitCommit=<sha>
+//	-X kephal/internal/buildinfo.buildDate=<rfc3339>
+//	-X kephal/internal/buildinfo.githubRepo=Viking602/Kephal
+var (
+	version    = "0.1.0"
+	gitCommit  = ""
+	buildDate  = ""
+	githubRepo = DefaultGitHubRepo
+)
+
+// Version returns the semantic application version (without a leading "v").
+func Version() string {
+	v := strings.TrimSpace(version)
+	v = strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V")
+	if v == "" {
+		return "0.1.0"
+	}
+	return v
+}
+
+// Commit returns the short or full Git commit injected at build time, if any.
+func Commit() string {
+	return strings.TrimSpace(gitCommit)
+}
+
+// BuildDate returns the RFC3339 build timestamp injected at build time, if any.
+func BuildDate() string {
+	return strings.TrimSpace(buildDate)
+}
+
+// GitHubRepo returns the "owner/repo" slug used to check for GitHub Releases.
+// Defaults to DefaultGitHubRepo ("Viking602/Kephal") and can be overridden at
+// runtime via KEPHAL_UPDATE_REPO (e.g. for forks or local tests).
+func GitHubRepo() string {
+	if env := strings.TrimSpace(os.Getenv("KEPHAL_UPDATE_REPO")); env != "" {
+		if normalized := normalizeRepoSlug(env); normalized != "" {
+			return normalized
+		}
+	}
+	if normalized := normalizeRepoSlug(githubRepo); normalized != "" {
+		return normalized
+	}
+	return DefaultGitHubRepo
+}
+
+// ReleasesURL returns the public GitHub Releases page URL for this project.
+func ReleasesURL() string {
+	return "https://github.com/" + GitHubRepo() + "/releases"
+}
+
+func normalizeRepoSlug(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "https://github.com/")
+	s = strings.TrimPrefix(s, "http://github.com/")
+	s = strings.TrimPrefix(s, "github.com/")
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.Trim(s, "/")
+	parts := strings.Split(s, "/")
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+		return ""
+	}
+	return parts[0] + "/" + parts[1]
+}
 
 // Channel returns the active build/runtime channel ("release" or "dev").
 // A binary built with `-tags dev` is always "dev"; a default release binary

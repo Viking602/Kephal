@@ -566,3 +566,383 @@ func TestProviderProxyCodexResponsesForGenericClients(t *testing.T) {
 		t.Fatalf("expected 403 when sync disabled, got %d", resp3.StatusCode)
 	}
 }
+
+func TestProviderProxyCodexOpenCodeGoToolImageProactiveRewrite(t *testing.T) {
+	var mu sync.Mutex
+	var upstreamCalls int
+	var capturedBody map[string]any
+	var capturedAuth, capturedUA, capturedPath, capturedCustomHdr string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var doc map[string]any
+		_ = json.Unmarshal(raw, &doc)
+		mu.Lock()
+		upstreamCalls++
+		capturedBody = doc
+		capturedAuth = r.Header.Get("Authorization")
+		capturedUA = r.Header.Get("User-Agent")
+		capturedPath = r.URL.Path
+		capturedCustomHdr = r.Header.Get("X-Custom-Test")
+		mu.Unlock()
+
+		// Enforce OpenCode Go's strict validation: every function_call_output.output MUST be a string.
+		if inp, ok := doc["input"].([]any); ok {
+			for i, item := range inp {
+				m, _ := item.(map[string]any)
+				if m["type"] == "function_call_output" {
+					if _, isStr := m["output"].(string); !isStr {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = fmt.Fprintf(w, `{"error":{"message":"Validation failed: input/%d/output: must be string; input/%d/output: must be array; input/%d/output: must match a schema in anyOf"}}`, i, i, i)
+						return
+					}
+				}
+			}
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_oc_1\",\"status\":\"completed\"}}\n\n")
+	}))
+	defer upstream.Close()
+
+	settings := domain.DefaultRuntimeSettings()
+	settings.ModelProviders = []domain.CustomModelProvider{
+		{
+			ID:      "opencode-go",
+			Name:    "OpenCode Go",
+			API:     domain.ProviderAPIMulti,
+			BaseURL: upstream.URL + "/inference/go",
+			APIKey:  "oc_sk_live_test",
+			Headers: map[string]string{"X-Custom-Test": "ok"},
+			Enabled: true,
+			Agents:  []string{"codex"},
+			Models:  []domain.CustomModelEntry{{ID: "subq-savant-1.4-free", Enabled: true, InputImages: true}},
+		},
+	}
+
+	px, err := newProviderProxy(func() domain.RuntimeSettings { return settings.Clone() }, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer px.Close()
+
+	userImageURI := "data:image/png;base64,USER_IMAGE_BYTES"
+	toolImageURI := "data:image/png;base64,TOOL_IMAGE_BYTES"
+	reqPayload := map[string]any{
+		"model":  "subq-savant-1.4-free",
+		"stream": true,
+		"input": []any{
+			// 1. Normal user message containing an input_image (MUST remain untouched).
+			map[string]any{
+				"type": "message",
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "input_text", "text": "Compare this screenshot with view_image"},
+					map[string]any{"type": "input_image", "image_url": userImageURI},
+				},
+			},
+			// 2. Parallel tool calls: call_1 (view_image) + call_2 (shell).
+			map[string]any{"type": "function_call", "call_id": "call_1", "name": "view_image", "arguments": `{"path":"a.png"}`},
+			map[string]any{"type": "function_call", "call_id": "call_2", "name": "shell", "arguments": `{"cmd":"ls"}`},
+			// 3. Contiguous tool outputs: call_1 returns image array, call_2 returns plain string.
+			map[string]any{
+				"type":    "function_call_output",
+				"call_id": "call_1",
+				"output": []any{
+					map[string]any{"type": "input_image", "image_url": toolImageURI, "detail": "high"},
+				},
+			},
+			map[string]any{
+				"type":    "function_call_output",
+				"call_id": "call_2",
+				"output":  "a.png\n",
+			},
+		},
+	}
+	reqBytes, _ := json.Marshal(reqPayload)
+	req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_kephal/codex-provider/opencode-go/responses", bytes.NewReader(reqBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+px.Token())
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK via proactive rewrite, got %d: %s", resp.StatusCode, respBody)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if upstreamCalls != 1 {
+		t.Fatalf("expected 1 upstream call (proactive rewrite with no wasted 400), got %d", upstreamCalls)
+	}
+	if capturedPath != "/inference/go/openai/v1/responses" || capturedAuth != "Bearer oc_sk_live_test" || capturedCustomHdr != "ok" {
+		t.Fatalf("unexpected upstream request metadata: path=%q authOK=%v hdr=%q ua=%q", capturedPath, capturedAuth == "Bearer oc_sk_live_test", capturedCustomHdr, capturedUA)
+	}
+
+	inp, ok := capturedBody["input"].([]any)
+	if !ok || len(inp) != 6 {
+		t.Fatalf("expected 6 input items (original 5 + 1 trailing synthetic user message), got %#v", capturedBody["input"])
+	}
+	// Item 0: normal user message image preserved verbatim.
+	u0 := inp[0].(map[string]any)
+	u0Content := u0["content"].([]any)
+	if u0Content[1].(map[string]any)["image_url"] != userImageURI {
+		t.Fatalf("expected normal user message image preserved verbatim, got %#v", u0Content)
+	}
+	// Items 3 & 4: contiguous function_call_output items with string outputs.
+	out1 := inp[3].(map[string]any)
+	out2 := inp[4].(map[string]any)
+	if out1["type"] != "function_call_output" || out2["type"] != "function_call_output" {
+		t.Fatalf("expected tool outputs to stay contiguous before synthetic user message: %#v", inp[3:5])
+	}
+	out1Str, isStr := out1["output"].(string)
+	if !isStr || !strings.Contains(out1Str, "call_1") {
+		t.Fatalf("expected call_1 output rewritten to string placeholder, got %#v", out1["output"])
+	}
+	if out2["output"] != "a.png\n" {
+		t.Fatalf("expected call_2 string output untouched, got %#v", out2["output"])
+	}
+	// Item 5: synthetic user message carrying the lifted tool image with preserved detail.
+	syn := inp[5].(map[string]any)
+	if syn["type"] != "message" || syn["role"] != "user" {
+		t.Fatalf("expected trailing synthetic user message, got %#v", syn)
+	}
+	synContent := syn["content"].([]any)
+	if len(synContent) != 2 {
+		t.Fatalf("expected header text + 1 image part in synthetic user message, got %#v", synContent)
+	}
+	imgPart := synContent[1].(map[string]any)
+	if imgPart["type"] != "input_image" || imgPart["image_url"] != toolImageURI || imgPart["detail"] != "high" {
+		t.Fatalf("unexpected lifted input_image part: %#v", imgPart)
+	}
+}
+
+func TestProviderProxyCodexGenericResponsesAutoFallbackAndCache(t *testing.T) {
+	var mu sync.Mutex
+	var callCount int
+	var rejectAllImages bool
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var doc map[string]any
+		_ = json.Unmarshal(raw, &doc)
+		mu.Lock()
+		callCount++
+		rejectImgs := rejectAllImages
+		mu.Unlock()
+
+		if inp, ok := doc["input"].([]any); ok {
+			for i, item := range inp {
+				m, _ := item.(map[string]any)
+				if m["type"] == "function_call_output" {
+					if _, isStr := m["output"].(string); !isStr {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = fmt.Fprintf(w, `{"error":{"message":"Validation failed: input/%d/output: must be string; input/%d/output: must be array; input/%d/output: must match a schema in anyOf"}}`, i, i, i)
+						return
+					}
+				}
+				if rejectImgs && m["type"] == "message" {
+					if parts, ok := m["content"].([]any); ok {
+						for _, part := range parts {
+							if pm, ok := part.(map[string]any); ok && pm["type"] == "input_image" {
+								w.Header().Set("Content-Type", "application/json")
+								w.WriteHeader(http.StatusBadRequest)
+								_, _ = io.WriteString(w, `{"error":{"message":"input_image is not supported by text-only model"}}`)
+								return
+							}
+						}
+					}
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"resp_ok","status":"completed"}`)
+	}))
+	defer upstream.Close()
+
+	var setMu sync.Mutex
+	settings := domain.DefaultRuntimeSettings()
+	settings.ModelProviders = []domain.CustomModelProvider{
+		{
+			ID:      "strict-gw",
+			Name:    "Strict Gateway",
+			API:     domain.ProviderAPIOpenAIResponses,
+			BaseURL: upstream.URL + "/v1",
+			APIKey:  "sk-strict",
+			Enabled: true,
+			Agents:  []string{"codex"},
+			Models:  []domain.CustomModelEntry{{ID: "vision-1", Enabled: true}},
+		},
+	}
+
+	px, err := newProviderProxy(func() domain.RuntimeSettings {
+		setMu.Lock()
+		defer setMu.Unlock()
+		return settings.Clone()
+	}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer px.Close()
+
+	toolImgReq := `{"model":"vision-1","stream":false,"input":[{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":[{"type":"input_image","image_url":"data:image/png;base64,AAA"}]}]}`
+	post := func() (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, px.BaseURL()+"/_kephal/codex-provider/strict-gw/responses", strings.NewReader(toolImgReq))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+px.Token())
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode, b
+	}
+
+	// 1. First request tries native (400), auto-rewrites & retries -> 200 OK (2 upstream calls).
+	code, body := post()
+	if code != http.StatusOK {
+		t.Fatalf("expected auto fallback to succeed with 200, got %d: %s", code, body)
+	}
+	if callCount != 2 {
+		t.Fatalf("expected 2 upstream calls on first auto-fallback turn, got %d", callCount)
+	}
+
+	// 2. Second request uses cached compat state -> proactive rewrite in 1 upstream call!
+	code2, body2 := post()
+	if code2 != http.StatusOK || callCount != 3 {
+		t.Fatalf("expected cached proactive rewrite (1 extra call, total 3), got code=%d calls=%d body=%s", code2, callCount, body2)
+	}
+
+	// 3. When upstream rejects even user-message images (e.g. text-only model), surface a readable error.
+	mu.Lock()
+	rejectAllImages = true
+	mu.Unlock()
+	code3, body3 := post()
+	if code3 != http.StatusBadRequest || !strings.Contains(string(body3), "kephal_tool_image_unsupported") || !strings.Contains(string(body3), "Strict Gateway") {
+		t.Fatalf("expected readable kephal_tool_image_unsupported error, got %d: %s", code3, body3)
+	}
+
+	// 4. In explicit native mode, schema 400 surfaces a readable guidance error instead of raw anyOf noise.
+	setMu.Lock()
+	settings.ModelProviders[0].CodexToolImageCompat = domain.CodexToolImageCompatNative
+	setMu.Unlock()
+	code4, body4 := post()
+	if code4 != http.StatusBadRequest || !strings.Contains(string(body4), "kephal_tool_output_schema_incompatible") || !strings.Contains(string(body4), "Settings -> Model Providers") {
+		t.Fatalf("expected readable kephal_tool_output_schema_incompatible error in native mode, got %d: %s", code4, body4)
+	}
+}
+
+func TestProviderProxyCodexChatBridgeLiftsToolImagesToUserMessage(t *testing.T) {
+	rawReq := []byte(`{
+		"model": "gpt-4o",
+		"stream": true,
+		"input": [
+			{"type": "function_call", "call_id": "call_img", "name": "view_image", "arguments": "{\"path\":\"shot.png\"}"},
+			{"type": "function_call", "call_id": "call_txt", "name": "shell", "arguments": "{\"cmd\":\"pwd\"}"},
+			{"type": "function_call_output", "call_id": "call_img", "output": [{"type": "input_text", "text": "Loaded shot.png"}, {"type": "input_image", "image_url": "data:image/png;base64,CHAT_IMG"}]},
+			{"type": "function_call_output", "call_id": "call_txt", "output": "/tmp"}
+		]
+	}`)
+	chatBytes, _, _, err := translateResponsesToChatCompletions(rawReq)
+	if err != nil {
+		t.Fatalf("translateResponsesToChatCompletions: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(chatBytes, &doc); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ := doc["messages"].([]any)
+	// Expected: [assistant(tool_calls), tool(call_img), tool(call_txt), user(text + image_url)]
+	if len(msgs) != 4 {
+		t.Fatalf("expected 4 chat messages, got %d: %#v", len(msgs), msgs)
+	}
+	tool1 := msgs[1].(map[string]any)
+	tool2 := msgs[2].(map[string]any)
+	if tool1["role"] != "tool" || tool2["role"] != "tool" {
+		t.Fatalf("expected contiguous tool messages, got %#v", msgs[1:3])
+	}
+	if strings.Contains(tool1["content"].(string), "CHAT_IMG") {
+		t.Fatalf("expected raw base64 NOT dumped into tool message content, got %q", tool1["content"])
+	}
+	if !strings.Contains(tool1["content"].(string), "Loaded shot.png") {
+		t.Fatalf("expected text portion preserved in tool message content, got %q", tool1["content"])
+	}
+	userImg := msgs[3].(map[string]any)
+	if userImg["role"] != "user" {
+		t.Fatalf("expected lifted image user message at index 3, got %#v", userImg)
+	}
+	parts := userImg["content"].([]any)
+	if len(parts) != 2 || parts[1].(map[string]any)["type"] != "image_url" {
+		t.Fatalf("expected image_url part in user message, got %#v", parts)
+	}
+	if parts[1].(map[string]any)["image_url"].(map[string]any)["url"] != "data:image/png;base64,CHAT_IMG" {
+		t.Fatalf("unexpected image_url payload: %#v", parts[1])
+	}
+}
+
+func TestRewriteResponsesToolImagesMultiTurnHistoryPreservesOrderAndUserImages(t *testing.T) {
+	raw := []byte(`{
+		"model": "subq-savant-1.4-free",
+		"input": [
+			{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect a.png"}]},
+			{"type": "function_call", "call_id": "call_1", "name": "view_image", "arguments": "{\"path\":\"a.png\"}"},
+			{"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_image", "image_url": "data:image/png;base64,TURN1_TOOL_IMG"}]},
+			{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "I see a red button."}]},
+			{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Now compare with this one"}, {"type": "input_image", "image_url": "data:image/png;base64,TURN2_USER_IMG"}]}
+		]
+	}`)
+	rewritten, stats, err := rewriteResponsesToolImagesToUserMessages(raw)
+	if err != nil {
+		t.Fatalf("rewriteResponsesToolImagesToUserMessages: %v", err)
+	}
+	if stats.RewrittenOutputs != 1 || stats.LiftedImages != 1 {
+		t.Fatalf("unexpected rewrite stats: %+v", stats)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(rewritten, &doc); err != nil {
+		t.Fatal(err)
+	}
+	inp := doc["input"].([]any)
+	// Order must be:
+	// 0: turn-1 user
+	// 1: function_call (call_1)
+	// 2: function_call_output (call_1, string)
+	// 3: synthetic user message with TURN1_TOOL_IMG (flushed BEFORE turn-1 assistant!)
+	// 4: turn-1 assistant
+	// 5: turn-2 user with TURN2_USER_IMG untouched!
+	if len(inp) != 6 {
+		t.Fatalf("expected 6 items, got %d: %#v", len(inp), inp)
+	}
+	if inp[2].(map[string]any)["type"] != "function_call_output" {
+		t.Fatalf("expected item 2 to be function_call_output, got %#v", inp[2])
+	}
+	if _, isStr := inp[2].(map[string]any)["output"].(string); !isStr {
+		t.Fatalf("expected item 2 output to be string, got %#v", inp[2])
+	}
+	lifted := inp[3].(map[string]any)
+	if lifted["role"] != "user" || lifted["content"].([]any)[1].(map[string]any)["image_url"] != "data:image/png;base64,TURN1_TOOL_IMG" {
+		t.Fatalf("expected synthetic user image message at index 3 before assistant reply, got %#v", lifted)
+	}
+	if inp[4].(map[string]any)["role"] != "assistant" {
+		t.Fatalf("expected turn-1 assistant reply at index 4, got %#v", inp[4])
+	}
+	turn2User := inp[5].(map[string]any)
+	if turn2User["role"] != "user" || turn2User["content"].([]any)[1].(map[string]any)["image_url"] != "data:image/png;base64,TURN2_USER_IMG" {
+		t.Fatalf("expected turn-2 normal user image preserved verbatim at index 5, got %#v", turn2User)
+	}
+}

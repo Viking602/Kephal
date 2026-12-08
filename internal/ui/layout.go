@@ -491,13 +491,14 @@ func (s *desktop) view() {
 		pickOpen := rx.pickerOpen.Peek()
 		confOpen := rx.needsConfirm.Peek()
 		wbMode := rx.workbenchMode.Peek()
+		inChat := !rx.cliMode.Peek() && wbMode == workbenchSessions && !rx.composingNew.Peek()
 		switch {
 		case rx.railProjectFlyoutID.Peek() != "" && !imgOpen && !setOpen && !palOpen && !pickOpen:
 			s.setRailProjectFlyoutID("")
 		case rx.narrowSidebarDrawerOpen.Peek() && !imgOpen && !setOpen && !palOpen && !pickOpen:
 			s.markNarrowSidebarTriggered(true)
 			s.setNarrowSidebarDrawerOpen(false)
-		case rx.wsExpanded.Peek() && !imgOpen && !setOpen && !palOpen && !pickOpen && !confOpen:
+		case rx.wsExpanded.Peek() && !rx.cliMode.Peek() && !imgOpen && !setOpen && !palOpen && !pickOpen && !confOpen:
 			s.setWsExpanded(false)
 		case (wbMode == workbenchBoard || wbMode == workbenchDAG) && !setOpen && !palOpen && !pickOpen &&
 			!s.workbench.dagTplMenuOpen && !s.workbench.dagAgentMenuOpen && !s.workbench.topBranchMenuOpen &&
@@ -543,6 +544,11 @@ func (s *desktop) view() {
 			!s.workbench.cliProjMenuOpen && !s.workbench.cliAgentMenuOpen && !s.workbench.cliHostMenuOpen && !s.workbench.cliShellMenuOpen:
 			s.workbench.composingCLI = false
 			s.bumpWorkbench()
+		case rx.cliMode.Peek() && wbMode == workbenchCLI && !s.workbench.composingCLI && !s.isTerminalInputBlockedPeek():
+			if activeTerm := s.activeCLIBuiltinTerminal(); activeTerm != nil {
+				activeTerm.sendKeyToActive("Escape", 0)
+				activeTerm.requestFocusActive()
+			}
 		case rx.composingNew.Peek() && !imgOpen && !setOpen && !palOpen && !pickOpen && !confOpen &&
 			!rx.newModelPopOpen.Peek() && !rx.newEffortPopOpen.Peek() && !rx.newSpeedPopOpen.Peek() &&
 			!rx.newProjectMenuOpen.Peek() && !rx.newWorkspaceMenuOpen.Peek() && found:
@@ -551,15 +557,15 @@ func (s *desktop) view() {
 			if s.writes == nil || s.session(t.ID).timelineLoaded {
 				s.triggerContentReveal(-1)
 			}
-		case found && !imgOpen && !setOpen && !rx.composingNew.Peek() && !palOpen && !pickOpen &&
+		case inChat && found && !imgOpen && !setOpen && !palOpen && !pickOpen &&
 			s.sessions[t.ID] != nil && s.sessions[t.ID].rxInit().planCapsuleOpen.Peek():
 			s.sessions[t.ID].setPlanCapsuleOpen(false)
-		case found && !imgOpen && !setOpen && !rx.composingNew.Peek() && !palOpen && !pickOpen && rx.subagentPanelOpen.Peek():
+		case inChat && found && !imgOpen && !setOpen && !palOpen && !pickOpen && rx.subagentPanelOpen.Peek():
 			s.setSubagentPanelOpen(false)
-		case found && !imgOpen && !setOpen && !rx.composingNew.Peek() && !palOpen && !pickOpen &&
+		case inChat && found && !imgOpen && !setOpen && !palOpen && !pickOpen &&
 			s.sessions[t.ID] != nil && s.sessions[t.ID].rxInit().editingQueueID.Peek() != "":
 			s.cancelEditQueued(s.sessions[t.ID])
-		case found && !imgOpen && !setOpen && !rx.composingNew.Peek() && !palOpen && !pickOpen &&
+		case inChat && found && !imgOpen && !setOpen && !palOpen && !pickOpen &&
 			!confOpen && !rx.handoffOpen.Peek() && !rx.reviewOpen.Peek() &&
 			!rx.modelPopOpen.Peek() && !rx.effortPopOpen.Peek() && !rx.speedPopOpen.Peek() &&
 			!rx.composerPermMenuOpen.Peek() && !rx.composerSpeedMenu.Peek():
@@ -582,7 +588,8 @@ func (s *desktop) view() {
 	ui.Shortcut(ui.Cmd, ui.KeyBracketRight, func() { cycleSubagent(1) })
 
 	ui.Shortcut(ui.Cmd, ui.KeyM, func() {
-		if rx.browserFullTabID.Peek() != 0 || rx.settings.Peek() || rx.paletteOpen.Peek() || rx.pickerOpen.Peek() ||
+		if rx.browserFullTabID.Peek() != 0 || rx.cliMode.Peek() || rx.workbenchMode.Peek() != workbenchSessions ||
+			rx.settings.Peek() || rx.paletteOpen.Peek() || rx.pickerOpen.Peek() ||
 			rx.needsConfirm.Peek() || rx.handoffOpen.Peek() || rx.reviewOpen.Peek() {
 			return
 		}
@@ -608,7 +615,7 @@ func (s *desktop) view() {
 	})
 
 	ui.Shortcut(ui.Cmd, ui.KeyE, func() {
-		if rx.browserFullTabID.Peek() != 0 {
+		if rx.browserFullTabID.Peek() != 0 || rx.cliMode.Peek() || rx.workbenchMode.Peek() != workbenchSessions {
 			return
 		}
 		t, found := s.current()
@@ -1322,6 +1329,7 @@ func (s *desktop) header(fullWidth bool) {
 			)
 		})
 
+		s.headerUpdatePill()
 		ui.Show(func() bool { return !narrow.Get() }, func() {
 			s.headerCLIGUISwitch()
 		})
@@ -3894,6 +3902,15 @@ func (s *desktop) buildPaletteEntries(t domain.Thread, found bool) []paletteEntr
 			run: func() {
 				s.openProjectSettings(rx.project.Peek())
 				s.syncAfterOpenSettings()
+			},
+		},
+		paletteEntry{
+			id: "cmd:check-updates", title: s.tr("Check for updates"), subtitle: "GitHub Releases",
+			group: s.tr("Commands"), icon: kubai.ArrowUpCircle(),
+			run: func() {
+				s.openSettings(settingsTabUpdates, "")
+				s.syncAfterOpenSettings()
+				s.checkAppUpdates(true, false)
 			},
 		},
 		paletteEntry{

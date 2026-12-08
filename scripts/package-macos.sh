@@ -6,6 +6,7 @@ DEV_MODE=0
 BUILD_DMG=1
 DMG_OUT=""
 APP_DIR=""
+APP_VERSION="${KEPHAL_VERSION:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -16,6 +17,14 @@ while [[ $# -gt 0 ]]; do
     --no-dmg)
       BUILD_DMG=0
       shift
+      ;;
+    --version)
+      APP_VERSION="${2:-}"
+      if [[ -z "$APP_VERSION" ]]; then
+        echo "error: --version requires a semantic version" >&2
+        exit 1
+      fi
+      shift 2
       ;;
     --dmg)
       DMG_OUT="${2:-}"
@@ -67,9 +76,19 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 TARGET_ARCH="$(cd "$ROOT" && GOTOOLCHAIN=auto go env GOARCH)"
 TARGET_KEY="darwin-${TARGET_ARCH}"
 
+if [[ -z "$APP_VERSION" ]]; then
+  APP_VERSION="$(git -C "$ROOT" describe --tags --exact-match 2>/dev/null || true)"
+fi
+APP_VERSION="${APP_VERSION#v}"
+APP_VERSION="${APP_VERSION#V}"
+APP_VERSION="${APP_VERSION:-0.1.0}"
+GIT_COMMIT="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || true)"
+BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+VERSION_LDFLAGS="-X kephal/internal/buildinfo.version=${APP_VERSION} -X kephal/internal/buildinfo.gitCommit=${GIT_COMMIT} -X kephal/internal/buildinfo.buildDate=${BUILD_DATE}"
+
 (
   cd "$ROOT"
-  GOTOOLCHAIN=auto go build "${BUILD_ARGS[@]}" -o "$MACOS_DIR/$BIN_NAME" ./cmd/kephal
+  GOTOOLCHAIN=auto go build "${BUILD_ARGS[@]}" -ldflags "$VERSION_LDFLAGS" -o "$MACOS_DIR/$BIN_NAME" ./cmd/kephal
 )
 
 # Bundle the built-in browser runtime (Kephal Browser Engine.app + Spotify CEF 158) inside
@@ -294,7 +313,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>${APP_VERSION}</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>LSMinimumSystemVersion</key>

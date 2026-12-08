@@ -1493,3 +1493,158 @@ func TestOpenCodeGoPresetSelectionAndProtocolSwitch(t *testing.T) {
 		t.Fatalf("expected DeepSeek protocol switch to Anthropic endpoint, got api=%q url=%q", s.mp.wizDraft.API, s.mp.wizDraft.BaseURL)
 	}
 }
+
+func TestCodexToolImageCompatSettingsControl(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.writes = nil
+
+	oc := (domain.CustomModelProvider{
+		ID:      "opencode-go",
+		Name:    "OpenCode Go",
+		API:     domain.ProviderAPIMulti,
+		BaseURL: "https://opencode.ai/inference/go",
+		APIKey:  "oc_sk_test",
+		Enabled: true,
+		Agents:  []string{"codex", "pi"},
+		Models: []domain.CustomModelEntry{
+			{ID: "subq-savant-1.4-free", Name: "SubQ Savant 1.4 Free", Enabled: true, InputImages: true},
+		},
+	}).Clone()
+	s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{oc}
+	s.settingsDraft = s.runtimeSettings.Clone()
+	s.mp.selectedID = oc.ID
+	s.mp.configOpen = true
+	s.openSettings(10, "")
+
+	tt, _ := newUITesterWithContext(s.view, 1360, 880)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tt, 250*time.Millisecond)
+
+	if !tt.HasText("Codex 图片工具输出兼容") {
+		t.Fatalf("expected Codex image tool output compat control visible for OpenCode Go; texts=%v", tt.Texts())
+	}
+	mustClick(t, tt, "转为消息图片")
+	settleFrames(t, tt, 200*time.Millisecond)
+	if got := s.settingsDraft.ModelProviders[0].CodexToolImageCompat; got != domain.CodexToolImageCompatUserMessage {
+		t.Fatalf("expected CodexToolImageCompat=user_message, got %q", got)
+	}
+	mustClick(t, tt, "原生")
+	settleFrames(t, tt, 200*time.Millisecond)
+	if got := s.settingsDraft.ModelProviders[0].CodexToolImageCompat; got != domain.CodexToolImageCompatNative {
+		t.Fatalf("expected CodexToolImageCompat=native, got %q", got)
+	}
+}
+
+func TestOpenCodeGoDualAuthAPIKeyAndOAuthUI(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Language = "zh-Hans"
+	s.prefs.ReduceMotion = true
+	s.writes = nil
+	s.mp.openURLFn = func(string) {}
+	s.openSettings(10, "")
+	s.openAddProviderWizard()
+
+	tt, viewContext := newUITesterWithContext(s.view, 1360, 900)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	settleFrames(t, tt, 250*time.Millisecond)
+
+	// 1. OpenCode Go preset in Wizard Step 2 defaults to API key mode and offers API key | OAuth switcher.
+	mustClick(t, tt, "OpenCode Go")
+	settleFrames(t, tt, 250*time.Millisecond)
+	if s.mp.wizDraft.UsesOAuth() {
+		t.Fatalf("expected OpenCode Go preset default auth mode to be API key, got %q", s.mp.wizDraft.AuthMode)
+	}
+	for _, want := range []string{"认证方式", "API 密钥", "OAuth"} {
+		if !tt.HasText(want) {
+			t.Fatalf("OpenCode Go wizard Step 2 missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// 2. Switch to OAuth in Wizard Step 2 -> shows OpenCode sign-in panel without API key requirement.
+	mustClick(t, tt, "OAuth")
+	settleFrames(t, tt, 250*time.Millisecond)
+	if !s.mp.wizDraft.UsesOAuth() {
+		t.Fatalf("expected clicking OAuth to switch wizard draft auth mode to oauth, got %q", s.mp.wizDraft.AuthMode)
+	}
+	for _, want := range []string{"OpenCode 账号", "未登录", "使用 OpenCode 登录"} {
+		if !tt.HasText(want) {
+			t.Fatalf("OpenCode Go OAuth panel missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// 3. Running device authorization banner renders verification code, login link button, and cancel.
+	viewContext.Post(func() {
+		s.mp.oauthStatus = map[string]app.ProviderOAuthStatus{
+			"opencode-go": {
+				ProviderID: "opencode-go",
+				State:      app.AuthRunning,
+				AuthURL:    "https://opencode.ai/console/device?user_code=WXYZ-1234&client_id=kephal",
+				UserCode:   "WXYZ-1234",
+				Message:    "Open the OpenCode Console link, confirm the code, and select a workspace with Go.",
+			},
+		}
+		s.bumpMP()
+	})
+	settleFrames(t, tt, 250*time.Millisecond)
+	for _, want := range []string{"等待浏览器授权…", "打开登录页", "WXYZ-1234", "取消"} {
+		if !tt.HasText(want) {
+			t.Fatalf("OpenCode Go running OAuth banner missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// 4. Connected OAuth state shows email, workspace, reconnect, and sign-out controls.
+	viewContext.Post(func() {
+		s.mp.oauthStatus = map[string]app.ProviderOAuthStatus{
+			"opencode-go": {
+				ProviderID: "opencode-go",
+				Connected:  true,
+				Email:      "dev@opencode.ai",
+				OrgID:      "wrk_go",
+				OrgName:    "Go Team",
+				State:      app.AuthSucceeded,
+				Message:    "Signed in to OpenCode.",
+			},
+		}
+		s.bumpMP()
+	})
+	settleFrames(t, tt, 250*time.Millisecond)
+	for _, want := range []string{"已登录", "dev@opencode.ai", "Go Team", "重新连接", "退出登录"} {
+		if !tt.HasText(want) {
+			t.Fatalf("OpenCode Go signed-in OAuth panel missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// 5. Configured OpenCode Go detail view supports switching between OAuth and API key cleanly.
+	viewContext.Post(func() {
+		s.closeAddProviderWizard()
+		oc := (domain.CustomModelProvider{
+			ID:       "opencode-go",
+			Name:     "OpenCode Go",
+			API:      domain.ProviderAPIMulti,
+			BaseURL:  "https://opencode.ai/inference/go",
+			AuthMode: domain.ProviderAuthOAuth,
+			Enabled:  true,
+			Agents:   []string{"codex", "claude", "pi", "dim"},
+			Models:   []domain.CustomModelEntry{{ID: "kimi-k3.1-pro", Name: "Kimi K3.1 Pro", Enabled: true}},
+		}).Clone()
+		s.runtimeSettings.ModelProviders = []domain.CustomModelProvider{oc}
+		s.settingsDraft = s.runtimeSettings.Clone()
+		s.mp.selectedID = oc.ID
+		s.mp.configOpen = true
+		s.bumpMP()
+		s.bumpSettings()
+	})
+	settleFrames(t, tt, 250*time.Millisecond)
+	for _, want := range []string{"认证方式", "dev@opencode.ai", "Go Team"} {
+		if !tt.HasText(want) {
+			t.Fatalf("OpenCode Go detail view in OAuth mode missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+	mustClick(t, tt, "API 密钥")
+	settleFrames(t, tt, 250*time.Millisecond)
+	if s.settingsDraft.ModelProviders[0].UsesOAuth() {
+		t.Fatalf("expected switching back to API key in detail view to clear OAuth mode, got %q", s.settingsDraft.ModelProviders[0].AuthMode)
+	}
+}

@@ -48,3 +48,26 @@ func TestChannelAndDefaults(t *testing.T) {
 		t.Fatalf("expected .kephal shared release dir, got %q", rel)
 	}
 }
+
+func TestVersionAndGitHubRepo(t *testing.T) {
+	if Version() == "" {
+		t.Fatal("expected non-empty default version")
+	}
+	t.Setenv("KEPHAL_UPDATE_REPO", "")
+	if got := GitHubRepo(); got != DefaultGitHubRepo {
+		t.Fatalf("expected default GitHubRepo %q, got %q", DefaultGitHubRepo, got)
+	}
+	if got := ReleasesURL(); got != "https://github.com/Viking602/Kephal/releases" {
+		t.Fatalf("unexpected ReleasesURL %q", got)
+	}
+
+	t.Setenv("KEPHAL_UPDATE_REPO", "https://github.com/acme/kephal-fork.git")
+	if got := GitHubRepo(); got != "acme/kephal-fork" {
+		t.Fatalf("expected normalized override repo, got %q", got)
+	}
+
+	t.Setenv("KEPHAL_UPDATE_REPO", "not-a-valid-repo")
+	if got := GitHubRepo(); got != DefaultGitHubRepo {
+		t.Fatalf("expected invalid repo override to fall back to default, got %q", got)
+	}
+}

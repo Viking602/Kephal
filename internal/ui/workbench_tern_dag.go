@@ -366,6 +366,11 @@ func (s *desktop) selectTernTab(tb app.TernTab) {
 	s.bumpCLI()
 	if strings.HasPrefix(tb.BlockID, "vpty-") {
 		s.ensureCLIBuiltinPTYAttached(tb.BlockID)
+		if s.workbench.cliPTYs != nil {
+			if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {
+				pv.term.requestFocusActive()
+			}
+		}
 	}
 	if s.prefs.ShowWorkspace {
 		s.refreshPanel()
@@ -383,8 +388,27 @@ func (s *desktop) selectTernTab(tb app.TernTab) {
 func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 	wrx := s.wbRx()
 	prompt := strings.TrimSpace(initialPrompt)
+	// The launchpad carries an explicit project pick; quick spawns follow the sidebar scope.
+	projectID := s.activeBoardProjectID()
+	if !s.workbench.composingCLI {
+		if only := s.sidebarSingleFilterProjectID(); only != "" {
+			projectID = only
+		}
+	}
+	projectPath := s.projectFor(projectID).Path
 	if strings.TrimSpace(name) == "" {
-		if prompt != "" {
+		if tern.IsPlainShellKind(agentKind) {
+			if prompt != "" {
+				short := prompt
+				if utf8.RuneCountInString(short) > 14 {
+					r := []rune(short)
+					short = string(r[:14]) + "…"
+				}
+				name = fmt.Sprintf("%s · %s", s.trPair("Terminal", "终端"), short)
+			} else if loc := tern.FormatTerminalPathName(projectPath); loc != "" {
+				name = loc
+			}
+		} else if prompt != "" {
 			short := prompt
 			if utf8.RuneCountInString(short) > 14 {
 				r := []rune(short)
@@ -393,13 +417,6 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 			name = fmt.Sprintf("%s · %s", strings.ToUpper(agentKind), short)
 		} else {
 			name = fmt.Sprintf("%s CLI", strings.ToUpper(agentKind))
-		}
-	}
-	// The launchpad carries an explicit project pick; quick spawns follow the sidebar scope.
-	projectID := s.activeBoardProjectID()
-	if !s.workbench.composingCLI {
-		if only := s.sidebarSingleFilterProjectID(); only != "" {
-			projectID = only
 		}
 	}
 	s.workbench.composingCLI = false
@@ -412,16 +429,20 @@ func (s *desktop) spawnTernAgentTab(agentKind, name, initialPrompt string) {
 		if hostKind != domain.CLITermHostBuiltin && hostKind != domain.CLITermHostTern {
 			hostKind = "external"
 		}
+		mockTitle := name
+		if mockTitle == "" && tern.IsPlainShellKind(agentKind) {
+			mockTitle = s.trPair("Terminal", "终端")
+		}
 		tb := app.TernTab{
 			BlockID:    id,
-			Title:      name,
+			Title:      mockTitle,
 			AgentKind:  agentKind,
 			HostKind:   hostKind,
 			HostID:     cfg.Host,
 			HostLabel:  tern.HostDisplayLabel(cfg.Host, s.isZH()),
 			ShellLabel: s.activeCLIShellLabel(),
 			Live:       true,
-			Cwd:        s.projectFor(projectID).Path,
+			Cwd:        projectPath,
 		}
 		s.workbench.ternStatus.Tabs = append(s.workbench.ternStatus.Tabs, tb)
 		s.prefs.CLIMode = true
@@ -835,7 +856,7 @@ func (s *desktop) ternCLIStage(nativeReveal func() float32) {
 			}
 
 			// ── Restrained Single-Line Terminal Workbench Header ──
-			hdrRow := ui.Row().Key("tern-active-hdr").Style(
+			hdrRow := ui.Row().Key("tern-active-hdr").KeepFocus().Style(
 				mygostyle.Width(mygostyle.Fill),
 				mygostyle.Height(38),
 				mygostyle.Padding(0, 12),
@@ -914,7 +935,9 @@ func (s *desktop) ternCLIStage(nativeReveal func() float32) {
 						}
 
 						hostLbl := tb.HostLabel
-						if hostLbl == "" {
+						if tb.HostKind == domain.CLITermHostBuiltin || tb.HostID == domain.CLITermHostBuiltin {
+							hostLbl = tern.HostDisplayLabel(domain.CLITermHostBuiltin, zh)
+						} else if hostLbl == "" {
 							hostLbl = tern.HostDisplayLabel(tb.HostID, zh)
 						}
 						if hostLbl != "" || tb.ShellLabel != "" {
@@ -993,11 +1016,11 @@ func (s *desktop) ternCLIStage(nativeReveal func() float32) {
 
 				ui.Show(func() bool {
 					tb, ok := findTab()
-					return ok && compactPathTail(tb.Cwd) != ""
+					return ok && s.cliTabDisplayAddressHint(tb) != ""
 				}, func() {
 					ui.Text(func() string {
 						tb, _ := findTab()
-						return compactPathTail(tb.Cwd)
+						return s.cliTabDisplayAddressHint(tb)
 					}).Style(
 						mygostyle.FontSize(11),
 						mygostyle.SingleLine(true),
@@ -1077,11 +1100,13 @@ func (s *desktop) ternCLIStage(nativeReveal func() float32) {
 					hdrIconBtn("cli-hdr-split-right", s.trSig("Split right"), splitRightHotkey, func() *ui.SVG { return kubai.PanelRight() }, nil, false, func() {
 						if t := activeTermFn(); t != nil {
 							t.splitActive(false)
+							t.requestFocusActive()
 						}
 					})
 					hdrIconBtn("cli-hdr-split-below", s.trSig("Split below"), splitBelowHotkey, func() *ui.SVG { return kubai.PanelBottom() }, nil, false, func() {
 						if t := activeTermFn(); t != nil {
 							t.splitActive(true)
+							t.requestFocusActive()
 						}
 					})
 					ui.Show(func() bool { return activeTermFn().paneCount() > 1 }, func() {
@@ -1106,6 +1131,7 @@ func (s *desktop) ternCLIStage(nativeReveal func() float32) {
 							func() {
 								if t := activeTermFn(); t != nil {
 									t.toggleZoomActive()
+									t.requestFocusActive()
 								}
 							},
 						)
@@ -1183,14 +1209,19 @@ func (s *desktop) cliBuiltinTerminalViewport(tb app.TernTab) {
 		c.Post(func() { s.ensureCLIBuiltinPTYAttached(tb.BlockID) })
 	}
 
-	ui.Dynamic(func() {
+	termPtr := func() *nativeTerminalView {
 		_ = rx.cliTermRev.Get()
 		_ = wrx.cliRev.Get()
 		_ = rx.workbenchRev.Get()
-		pv := s.cliPTYView(tb.BlockID)
-		if pv.term != nil {
-			pv.term.codexCLI = tb.AgentKind == "codex"
-			s.nativeTerminal(pv.term, terminalCLI).Style(
+		return s.cliPTYView(tb.BlockID).term
+	}
+
+	// Key strictly on the *nativeTerminalView pointer so OSC title/cwd/SSH metadata updates
+	// or background tern.status refreshes never tear down and defocus the active terminal.
+	ui.DynamicOn(termPtr, func(term *nativeTerminalView) {
+		if term != nil {
+			term.codexCLI = tb.AgentKind == "codex"
+			s.nativeTerminal(term, terminalCLI).Key("cli-term-" + tb.BlockID).Style(
 				mygostyle.Grow(1),
 				mygostyle.Width(mygostyle.Fill),
 				mygostyle.MinHeight(0),
@@ -1198,54 +1229,65 @@ func (s *desktop) cliBuiltinTerminalViewport(tb app.TernTab) {
 			return
 		}
 
-		// Connecting / Demo headless preview fallback
-		ui.Column().Key("cli-builtin-fallback-"+tb.BlockID).Style(
-			mygostyle.Grow(1),
-			mygostyle.Width(mygostyle.Fill),
-			mygostyle.MinHeight(0),
-			mygostyle.Padding(16, 18),
-			mygostyle.Gap(10),
-			mygostyle.Background(func() mygostyle.Color {
-				return s.prefs.TerminalAppearance.resolve(s.pal()).backdrop
-			}),
-		).Children(func() {
-			if pv.busy {
-				ui.Row().Style(mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
-					paintSpinningIcon(
-						"cli-pty-spin-"+tb.BlockID,
-						kubai.LoaderCircle(),
-						14, 14,
-						s.palColor(func(p palette) mygostyle.Color { return p.Accent }),
-						850*time.Millisecond,
-						s.reduceMotion,
-					)
-					ui.Text(s.trPairSig("Starting built-in terminal…", "正在启动内置终端…")).Style(
-						mygostyle.FontSize(12.5),
-						mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
-					)
-				})
-				return
-			}
-			if pv.issue != "" {
-				issue := pv.issue
-				pv.issue = ""
-				c.Post(func() { s.pushErrorToast(issue) })
-			}
-			preview := s.workbench.activeCaptText
-			if strings.TrimSpace(preview) == "" {
-				preview = fmt.Sprintf("[%s · %s · %s] %s", strings.ToUpper(tb.AgentKind), tb.HostLabel, tb.ShellLabel, tb.Title)
-			}
-			ui.Text(preview).Style(
-				mygostyle.LineHeight(1.5),
-				mygostyle.Dynamic(func() mygostyle.Attr {
-					st := s.prefs.TerminalAppearance.resolve(s.pal())
-					return mygostyle.Of(
-						mygostyle.Font(st.font.Family),
-						mygostyle.FontSize(st.font.Size),
-						mygostyle.TextColor(st.foreground),
-					)
+		ui.Dynamic(func() {
+			_ = rx.cliTermRev.Get()
+			_ = wrx.cliRev.Get()
+			_ = rx.workbenchRev.Get()
+			pv := s.cliPTYView(tb.BlockID)
+			// Connecting / Demo headless preview fallback
+			ui.Column().Key("cli-builtin-fallback-"+tb.BlockID).Style(
+				mygostyle.Grow(1),
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.MinHeight(0),
+				mygostyle.Padding(16, 18),
+				mygostyle.Gap(10),
+				mygostyle.Background(func() mygostyle.Color {
+					return s.prefs.TerminalAppearance.resolve(s.pal()).backdrop
 				}),
-			).Selectable()
+			).Children(func() {
+				if pv.busy {
+					ui.Row().Style(mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
+						paintSpinningIcon(
+							"cli-pty-spin-"+tb.BlockID,
+							kubai.LoaderCircle(),
+							14, 14,
+							s.palColor(func(p palette) mygostyle.Color { return p.Accent }),
+							850*time.Millisecond,
+							s.reduceMotion,
+						)
+						ui.Text(s.trPairSig("Starting built-in terminal…", "正在启动内置终端…")).Style(
+							mygostyle.FontSize(12.5),
+							mygostyle.TextColor(s.palColor(func(p palette) mygostyle.Color { return p.TextMuted })),
+						)
+					})
+					return
+				}
+				if pv.issue != "" {
+					issue := pv.issue
+					pv.issue = ""
+					c.Post(func() { s.pushErrorToast(issue) })
+				}
+				preview := s.workbench.activeCaptText
+				if strings.TrimSpace(preview) == "" {
+					dispTitle := s.cliTabDisplayTitle(tb)
+					if tern.IsPlainShellKind(tb.AgentKind) {
+						preview = fmt.Sprintf("[%s · %s] %s", tb.HostLabel, tb.ShellLabel, dispTitle)
+					} else {
+						preview = fmt.Sprintf("[%s · %s · %s] %s", strings.ToUpper(tb.AgentKind), tb.HostLabel, tb.ShellLabel, dispTitle)
+					}
+				}
+				ui.Text(preview).Style(
+					mygostyle.LineHeight(1.5),
+					mygostyle.Dynamic(func() mygostyle.Attr {
+						st := s.prefs.TerminalAppearance.resolve(s.pal())
+						return mygostyle.Of(
+							mygostyle.Font(st.font.Family),
+							mygostyle.FontSize(st.font.Size),
+							mygostyle.TextColor(st.foreground),
+						)
+					}),
+				).Selectable()
+			})
 		})
 	})
 }
@@ -1620,6 +1662,7 @@ func (s *desktop) cliComposeStage() {
 						}, func() {
 							backLblFn := func() string {
 								_ = rx.workbenchRev.Get()
+								_ = rx.cliTermRev.Get()
 								_ = wrx.cliRev.Get()
 								_ = rx.language.Get()
 								tabs := s.workbench.ternStatus.Tabs

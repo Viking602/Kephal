@@ -18,8 +18,10 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"kephal/internal/app"
+	"kephal/internal/domain"
 	"kephal/internal/ipc"
 	"kephal/internal/terminal"
+	"kephal/internal/tern"
 	"kephal/internal/ui/kubai"
 )
 
@@ -166,8 +168,10 @@ type nativeTerminalView struct {
 	direct  *app.DirectTerminal
 	prefix  string
 	params  func(app.TerminalControl) any
-	notify  func()
-	report  func(error)
+	notify       func()
+	onMetaChange func()
+	metaDigest   string
+	report       func(error)
 	stopped func()
 	queue   chan terminalRequest
 	pending atomic.Bool
@@ -178,6 +182,7 @@ type nativeTerminalView struct {
 	zoom        int
 	active      int
 	focus       int
+	focusSeq    uint64
 	surface     terminalSurface
 	style       terminalStyle
 	sentColors  terminal.DefaultColors
@@ -214,6 +219,38 @@ func (v *nativeTerminalView) bumpRev() {
 		}
 	}
 	bumpU64(rev)
+	if v.onMetaChange != nil {
+		if digest := v.computeMetaDigest(); digest != v.metaDigest {
+			v.metaDigest = digest
+			v.onMetaChange()
+		}
+	}
+}
+
+func (v *nativeTerminalView) computeMetaDigest() string {
+	d := v.display.Load()
+	if d == nil {
+		return ""
+	}
+	var title, cwd, loc, target string
+	var ended bool
+	if pane := d.panes[d.active]; pane != nil {
+		title = pane.Title
+		cwd = pane.Cwd
+		loc = pane.Location
+		target = pane.RemoteTarget
+		ended = pane.Ended
+	}
+	allStatuses := v.liveProgramStatuses()
+	statusPart := ""
+	if ps := terminal.SelectPrimaryProgramStatus(allStatuses); ps != nil {
+		pct := -1
+		if ps.Progress != nil {
+			pct = *ps.Progress
+		}
+		statusPart = fmt.Sprintf("%s|%s|%s|%s|%s|%d|%d", ps.ID, ps.State, ps.Kind, ps.Title, ps.Message, pct, len(allStatuses))
+	}
+	return fmt.Sprintf("%d|%d|%t|%s|%s|%s|%s|%s", d.active, len(d.panes), ended, title, cwd, loc, target, statusPart)
 }
 
 func (v *nativeTerminalView) setZoom(z int) {
@@ -236,34 +273,84 @@ const (
 
 const terminalCursorBlinkInterval = 530 * time.Millisecond
 
+func isTerminalPathTitle(title string) bool {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return false
+	}
+	homePath := title == "~" || strings.HasPrefix(title, "~/") || strings.HasPrefix(title, `~\`)
+	return isAbsolutePath(title) || homePath
+}
+
+func isBareShellTitle(title string) bool {
+	s := strings.ToLower(strings.TrimSpace(title))
+	s = strings.TrimPrefix(s, "-")
+	switch s {
+	case "sh", "bash", "zsh", "fish", "ash", "dash", "ksh", "csh", "tcsh", "nu", "pwsh", "powershell", "cmd", "cmd.exe":
+		return true
+	default:
+		return false
+	}
+}
+
 func formatTerminalPaneTitle(raw string) string {
 	title := strings.TrimSpace(raw)
 	if title == "" {
 		return ""
 	}
-	homePath := title == "~" || strings.HasPrefix(title, "~/") || strings.HasPrefix(title, "~\\")
-	if isAbsolutePath(title) || homePath {
+	if isTerminalPathTitle(title) || isBareShellTitle(title) {
 		return ""
 	}
 	return title
 }
 
-// liveTitle returns the active pane's current OSC terminal title when it is a
-// meaningful session/host/process title (ignoring bare filesystem paths already
-// displayed in Cwd metadata), or "" when none is set.
-func (v *nativeTerminalView) liveTitle() string {
+func (v *nativeTerminalView) activePaneFrame() *terminalDisplayPane {
 	if v == nil {
-		return ""
+		return nil
 	}
 	d := v.display.Load()
 	if d == nil {
-		return ""
+		return nil
 	}
-	pane := d.panes[d.active]
-	if pane == nil {
-		return ""
+	return d.panes[d.active]
+}
+
+func (v *nativeTerminalView) liveRawTitle() string {
+	if pane := v.activePaneFrame(); pane != nil {
+		return strings.TrimSpace(pane.Title)
 	}
-	return formatTerminalPaneTitle(pane.Title)
+	return ""
+}
+
+// liveTitle returns the active pane's current OSC terminal title when it is a
+// meaningful session/host/process title (ignoring bare filesystem paths and bare
+// shell executable names), or "" when none is set.
+func (v *nativeTerminalView) liveTitle() string {
+	if pane := v.activePaneFrame(); pane != nil {
+		return formatTerminalPaneTitle(pane.Title)
+	}
+	return ""
+}
+
+func (v *nativeTerminalView) liveCwd() string {
+	if pane := v.activePaneFrame(); pane != nil {
+		return strings.TrimSpace(pane.Cwd)
+	}
+	return ""
+}
+
+func (v *nativeTerminalView) liveLocation() string {
+	if pane := v.activePaneFrame(); pane != nil {
+		return strings.TrimSpace(pane.Location)
+	}
+	return ""
+}
+
+func (v *nativeTerminalView) liveRemoteTarget() string {
+	if pane := v.activePaneFrame(); pane != nil {
+		return strings.TrimSpace(pane.RemoteTarget)
+	}
+	return ""
 }
 
 func (v *nativeTerminalView) paneCount() int {
@@ -287,6 +374,132 @@ func (v *nativeTerminalView) isZoomed() bool {
 	return zoom != 0 && d != nil && len(d.panes) > 1 && d.panes[zoom] != nil
 }
 
+func (v *nativeTerminalView) setFocusTarget(id int) {
+	if v == nil || id == 0 {
+		return
+	}
+	v.focus = id
+	v.focusSeq++
+}
+
+func (v *nativeTerminalView) hasFocusedPane() bool {
+	if v == nil {
+		return false
+	}
+	for _, pane := range v.panes {
+		if pane != nil && pane.focused {
+			return true
+		}
+	}
+	return false
+}
+
+func (v *nativeTerminalView) requestFocusActive() {
+	if v == nil {
+		return
+	}
+	d := v.display.Load()
+	if d == nil {
+		return
+	}
+	target := d.active
+	if v.zoom != 0 && d.panes[v.zoom] != nil {
+		target = v.zoom
+	}
+	if target == 0 {
+		return
+	}
+	v.setFocusTarget(target)
+	v.bumpRev()
+}
+
+func (v *nativeTerminalView) sendKeyToActive(key string, mods terminal.Modifiers) bool {
+	if v == nil || key == "" {
+		return false
+	}
+	d := v.display.Load()
+	if d == nil {
+		return false
+	}
+	target := d.active
+	if v.zoom != 0 && d.panes[v.zoom] != nil {
+		target = v.zoom
+	}
+	if target == 0 {
+		return false
+	}
+	data := d.panes[target]
+	if data == nil || data.Ended {
+		return false
+	}
+	if pane := v.panes[target]; pane != nil {
+		pane.offset, pane.selected, pane.blinkStart = 0, false, time.Time{}
+	}
+	return v.send("input", app.TerminalControl{
+		Pane:  target,
+		Event: terminal.Input{Kind: "key", Key: key, Mods: mods},
+	})
+}
+
+func (s *desktop) isTerminalInputBlocked() bool {
+	rx := s.rxInit()
+	wrx := s.wbRx()
+	_ = rx.workbenchRev.Get()
+	if rx.browserFullTabID.Get() != 0 ||
+		rx.settings.Get() || rx.paletteOpen.Get() || rx.pickerOpen.Get() ||
+		rx.needsConfirm.Get() || rx.handoffOpen.Get() || rx.reviewOpen.Get() || rx.imageViewerOpen.Get() ||
+		rx.narrowSidebarDrawerOpen.Get() || rx.railProjectFlyoutID.Get() != "" ||
+		rx.filterMenuOpen.Get() || rx.quotaPopOpen.Get() || rx.statsPopOpen.Get() ||
+		wrx.cliProjMenuOpen.Get() || wrx.cliAgentMenuOpen.Get() ||
+		wrx.cliHostMenuOpen.Get() || wrx.cliShellMenuOpen.Get() ||
+		s.workbench.cliProjMenuOpen || s.workbench.cliAgentMenuOpen ||
+		s.workbench.cliHostMenuOpen || s.workbench.cliShellMenuOpen || s.workbench.topBranchMenuOpen {
+		return true
+	}
+	if rx.cliMode.Get() {
+		return false
+	}
+	return rx.contextPopOpen.Get() || rx.contextWindowOptionsOpen.Get() ||
+		rx.modelPopOpen.Get() || rx.effortPopOpen.Get() || rx.speedPopOpen.Get() ||
+		rx.composerPermMenuOpen.Get() || rx.composerSpeedMenu.Get() || rx.quickSpeedMenuOpen.Get() ||
+		rx.modeMenuOpen.Get() || rx.modelPermMenuOpen.Get() ||
+		rx.newModelPopOpen.Get() || rx.newEffortPopOpen.Get() || rx.newSpeedPopOpen.Get() ||
+		rx.newProjectMenuOpen.Get() || rx.newWorkspaceMenuOpen.Get() || rx.newPermMenuOpen.Get()
+}
+
+func (s *desktop) isTerminalInputBlockedPeek() bool {
+	return ui.Untrack(s.isTerminalInputBlocked)
+}
+
+func (s *desktop) canEscapeCancelActiveChatRun() bool {
+	rx := s.rxInit()
+	if rx.cliMode.Peek() || rx.workbenchMode.Peek() != workbenchSessions || rx.composingNew.Peek() || rx.wsExpanded.Peek() {
+		return false
+	}
+	if s.isTerminalInputBlockedPeek() {
+		return false
+	}
+	t, found := s.current()
+	if !found {
+		return false
+	}
+	activeRun, hasActive := s.active(t.ID)
+	return hasActive && (activeRun.State == domain.Running || activeRun.State == domain.Dispatching)
+}
+
+func (s *desktop) splitActiveShouldFocus(v *nativeTerminalView, surface terminalSurface) bool {
+	if s.isTerminalInputBlockedPeek() {
+		return false
+	}
+	if surface == terminalCLI {
+		return true
+	}
+	// Do not silently steal focus into a side workspace terminal while a chat agent is
+	// actively running; once the user explicitly focuses the terminal, all keys including
+	// Escape go straight to the terminal.
+	return !s.canEscapeCancelActiveChatRun()
+}
+
 func (v *nativeTerminalView) splitActive(vertical bool) bool {
 	if v == nil {
 		return false
@@ -296,6 +509,7 @@ func (v *nativeTerminalView) splitActive(vertical bool) bool {
 		return false
 	}
 	v.setZoom(0)
+	v.setFocusTarget(d.active)
 	return v.send("split", app.TerminalControl{Pane: d.active, Vertical: vertical})
 }
 
@@ -312,7 +526,7 @@ func (v *nativeTerminalView) toggleZoomActive() bool {
 	} else {
 		v.setZoom(d.active)
 	}
-	v.focus = d.active
+	v.setFocusTarget(d.active)
 	v.bumpRev()
 	return true
 }
@@ -705,9 +919,26 @@ func (s *desktop) nativeTerminal(v *nativeTerminalView, surface terminalSurface)
 		return 0
 	}, func(act, _ int) {
 		if act != 0 && (act != v.active || surface != v.surface) {
-			v.active, v.focus, v.surface = act, act, surface
+			v.active, v.surface = act, surface
+			if s.splitActiveShouldFocus(v, surface) {
+				v.setFocusTarget(act)
+			}
 		}
 	})
+	// When an overlay/modal/settings sheet closes or the OS window regains focus while
+	// viewing a built-in CLI terminal, return keyboard focus straight back to the active pane.
+	if surface == terminalCLI {
+		ui.Watch(s.isTerminalInputBlocked, func(blocked, prevBlocked bool) {
+			if prevBlocked && !blocked {
+				v.requestFocusActive()
+			}
+		})
+		ui.Watch(rx.windowFocused.Get, func(focused, prev bool) {
+			if focused && !prev && !s.isTerminalInputBlockedPeek() && !v.hasFocusedPane() {
+				v.requestFocusActive()
+			}
+		})
+	}
 
 	root := ui.Column().Style(
 		mygostyle.Width(mygostyle.Fill),
@@ -733,6 +964,7 @@ func (s *desktop) nativeTerminal(v *nativeTerminalView, surface terminalSurface)
 		return "tree:" + terminalLayoutKey(data.layout)
 	}
 
+	mountedOnce := false
 	root.Children(func() {
 		ui.DynamicOn(topoKey, func(tk string) {
 			data := v.display.Load()
@@ -744,6 +976,7 @@ func (s *desktop) nativeTerminal(v *nativeTerminalView, surface terminalSurface)
 				)
 				return
 			}
+			wasFocused := v.hasFocusedPane()
 			if v.panes == nil {
 				v.panes = make(map[int]*terminalViewport)
 			}
@@ -752,8 +985,13 @@ func (s *desktop) nativeTerminal(v *nativeTerminalView, surface terminalSurface)
 					delete(v.panes, id)
 				}
 			}
-			if data.active != v.active || surface != v.surface {
-				v.active, v.focus, v.surface = data.active, data.active, surface
+			shouldAutoFocus := !mountedOnce && surface == terminalCLI && !s.isTerminalInputBlockedPeek()
+			mountedOnce = true
+			if data.active != v.active || surface != v.surface || wasFocused || shouldAutoFocus {
+				v.active, v.surface = data.active, surface
+				if wasFocused || s.splitActiveShouldFocus(v, surface) {
+					v.setFocusTarget(data.active)
+				}
 			}
 			if surface == terminalSidebar {
 				s.nativeTerminalPane(v, data.active, func() float32 { return 1 }, termStyle)
@@ -763,7 +1001,7 @@ func (s *desktop) nativeTerminal(v *nativeTerminalView, surface terminalSurface)
 			if v.zoom != 0 && data.panes[v.zoom] != nil {
 				layout = &terminal.Layout{Pane: v.zoom}
 				if v.focus != 0 {
-					v.focus = v.zoom
+					v.setFocusTarget(v.zoom)
 				}
 			}
 			s.nativeTerminalLayout(v, layout, "root", func() float32 { return 1 }, termStyle)
@@ -834,7 +1072,7 @@ func (s *desktop) nativeTerminalLayout(v *nativeTerminalView, n *terminal.Layout
 		} else {
 			divAttrs = append(divAttrs, mygostyle.Width(5), mygostyle.Height(mygostyle.Fill), mygostyle.Cursor(mygostyle.CursorResizeColumn))
 		}
-		divider := ui.Box().Key(fmt.Sprintf("terminal-divider-%s-%d", path, splitID)).Style(divAttrs...)
+		divider := ui.Box().Key(fmt.Sprintf("terminal-divider-%s-%d", path, splitID)).KeepFocus().Style(divAttrs...)
 		divider.OnHover(func(in bool) { hovered.Set(in) })
 		divider.OnPointer(func(ev ui.PointerEvent) {
 			switch ev.Kind {
@@ -873,6 +1111,7 @@ func (s *desktop) nativeTerminalLayout(v *nativeTerminalView, n *terminal.Layout
 				}
 			case ui.PointerRelease, ui.PointerCancel:
 				dragging.Set(false)
+				v.requestFocusActive()
 			}
 		})
 		divider.Draw(func(pt *ui.Painter, r ui.Rect) {
@@ -904,10 +1143,29 @@ func (s *desktop) nativeTerminalLayout(v *nativeTerminalView, n *terminal.Layout
 }
 
 type terminalTextClient struct {
+	s    *desktop
 	v    *nativeTerminalView
 	pane *terminalViewport
 	box  *ui.Element
 	c    *ui.Context
+}
+
+func (tc *terminalTextClient) inputAllowed() bool {
+	if tc.s == nil {
+		return true
+	}
+	if tc.s.isTerminalInputBlockedPeek() {
+		return false
+	}
+	rx := tc.s.rxInit()
+	if tc.v.surface == terminalSidebar && !rx.showWorkspace.Peek() {
+		return false
+	}
+	if rx.viewBound && tc.v.surface == terminalCLI &&
+		(!rx.cliMode.Peek() || rx.workbenchMode.Peek() != workbenchCLI || tc.s.wbRx().composingCLI.Peek()) {
+		return false
+	}
+	return true
 }
 
 func (tc *terminalTextClient) emit(in terminal.Input) {
@@ -938,6 +1196,10 @@ func (tc *terminalTextClient) paste() {
 func (tc *terminalTextClient) InsertText(text string, _ bool, _, _ int) {
 	p := tc.pane
 	p.preedit = ""
+	if !tc.inputAllowed() {
+		p.suppress = false
+		return
+	}
 	if !p.suppress && text != "" {
 		p.offset, p.selected = 0, false
 		tc.emit(terminal.Input{Kind: "text", Text: text})
@@ -947,6 +1209,10 @@ func (tc *terminalTextClient) InsertText(text string, _ bool, _, _ int) {
 }
 
 func (tc *terminalTextClient) Compose(text string, _ int, _ bool, _, _ int) {
+	if !tc.inputAllowed() {
+		tc.pane.preedit, tc.pane.suppress = "", false
+		return
+	}
 	tc.pane.preedit, tc.pane.suppress = text, false
 	tc.box.Repaint()
 }
@@ -977,6 +1243,9 @@ func (tc *terminalTextClient) TextInputState() ui.TextInputState {
 }
 
 func (tc *terminalTextClient) Command(name string, run bool) bool {
+	if !tc.inputAllowed() {
+		return false
+	}
 	switch name {
 	case "copy":
 		if run {
@@ -1043,6 +1312,15 @@ func (s *desktop) nativeTerminalPane(v *nativeTerminalView, id int, weight func(
 		label := ""
 		if showControls {
 			label = formatTerminalPaneTitle(data.Title)
+			if label == "" {
+				label = strings.TrimSpace(data.Location)
+			}
+			if label == "" && isTerminalPathTitle(data.Title) {
+				label = tern.FormatTerminalPathName(data.Title)
+			}
+			if label == "" && strings.TrimSpace(data.Cwd) != "" {
+				label = tern.FormatTerminalPathName(data.Cwd)
+			}
 			if label == "" && v.surface == terminalCLI && len(d.panes) > 1 {
 				if s.isZH() {
 					label = fmt.Sprintf("窗格 %d", id)
@@ -1088,7 +1366,7 @@ func (s *desktop) nativeTerminalPane(v *nativeTerminalView, id int, weight func(
 			if v.surface == terminalCLI {
 				hdrH = 24
 			}
-			ui.Row().Key("pane-header").Style(
+			ui.Row().Key("pane-header").KeepFocus().Style(
 				mygostyle.Height(hdrH),
 				mygostyle.Width(mygostyle.Fill),
 				mygostyle.NoShrink(true),
@@ -1174,12 +1452,16 @@ func (s *desktop) nativeTerminalPane(v *nativeTerminalView, id int, weight func(
 					toolbarIconBtn(s.pal, "split-right", s.trSig("Split right"), "", kubai.PanelRight(), false, false).
 						OnClick(func() {
 							v.setZoom(0)
+							v.setFocusTarget(id)
 							v.send("split", app.TerminalControl{Pane: id})
+							v.bumpRev()
 						})
 					toolbarIconBtn(s.pal, "split-below", s.trSig("Split below"), "", kubai.PanelBottom(), false, false).
 						OnClick(func() {
 							v.setZoom(0)
+							v.setFocusTarget(id)
 							v.send("split", app.TerminalControl{Pane: id, Vertical: true})
+							v.bumpRev()
 						})
 					ui.Show(multiPane, func() {
 						toolbarIconBtn(
@@ -1207,18 +1489,21 @@ func (s *desktop) nativeTerminalPane(v *nativeTerminalView, id int, weight func(
 							} else {
 								v.setZoom(id)
 							}
-							v.focus = id
+							v.setFocusTarget(id)
 							v.bumpRev()
 						})
 						toolbarIconBtn(s.pal, "pane-close", s.trSig("Close pane"), "", kubai.X(), false, false).
-							OnClick(func() { v.send("closePane", app.TerminalControl{Pane: id}) })
+							OnClick(func() {
+								v.send("closePane", app.TerminalControl{Pane: id})
+								v.requestFocusActive()
+							})
 					})
 				})
 			})
 		})
 
 		var box ui.Element
-		tc := &terminalTextClient{v: v, pane: pane, box: &box, c: c}
+		tc := &terminalTextClient{s: s, v: v, pane: pane, box: &box, c: c}
 		box = ui.Box().Key("grid").Style(
 			mygostyle.Grow(1),
 			mygostyle.Width(mygostyle.Fill),
@@ -1227,17 +1512,31 @@ func (s *desktop) nativeTerminalPane(v *nativeTerminalView, id int, weight func(
 			mygostyle.Overflow(mygostyle.Clip),
 		).TextClient(tc).FocusRing(false).Label(s.trSig("Terminal"))
 
+		ui.OnCleanup(func() {
+			pane.focused = false
+		})
+
 		if v.focus == id {
 			v.focus = 0
 			box.AutoFocus()
 		}
-		ui.Watch(func() int {
+		type focusReq struct {
+			target int
+			seq    uint64
+		}
+		ui.Watch(func() focusReq {
 			_ = rev.Get()
-			return v.focus
-		}, func(want, _ int) {
-			if want == id {
+			return focusReq{v.focus, v.focusSeq}
+		}, func(req, _ focusReq) {
+			if req.target == id {
 				v.focus = 0
 				box.Focus()
+			}
+		})
+		ui.Watch(rx.windowFocused.Get, func(focused, prev bool) {
+			if focused && !prev && pane.focused {
+				pane.blinkStart = c.Now()
+				box.Repaint()
 			}
 		})
 
@@ -1251,6 +1550,9 @@ func (s *desktop) nativeTerminalPane(v *nativeTerminalView, id int, weight func(
 				status = "in"
 				pane.blinkStart = c.Now()
 				v.send("focus", app.TerminalControl{Pane: id})
+			} else {
+				pane.preedit = ""
+				pane.suppress = false
 			}
 			if pane.data != nil && !pane.data.Ended {
 				v.send("input", app.TerminalControl{Pane: id, Event: terminal.Input{Kind: "focus", Text: status}})
@@ -1259,6 +1561,9 @@ func (s *desktop) nativeTerminalPane(v *nativeTerminalView, id int, weight func(
 		})
 
 		box.OnKey(func(ev ui.KeyEvent) bool {
+			if !tc.inputAllowed() {
+				return false
+			}
 			return pane.handleKeyDown(tc, ev)
 		})
 		box.OnPointer(func(ev ui.PointerEvent) {

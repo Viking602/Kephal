@@ -233,8 +233,10 @@ func preparePiProbeAgentDir(ctx context.Context, baseEnv []string, bridgeCfg age
 	}
 	var proxyOpts agent.PiProxyOptions
 	if strings.TrimSpace(bridgeCfg.ProxyBaseURL) != "" && strings.TrimSpace(bridgeCfg.ProxyToken) != "" {
+		base := strings.TrimRight(bridgeCfg.ProxyBaseURL, "/")
 		proxyOpts = agent.PiProxyOptions{
-			CodexProxyURL: strings.TrimRight(bridgeCfg.ProxyBaseURL, "/") + "/_kephal/pi-codex",
+			BaseURL:       base,
+			CodexProxyURL: base + "/_kephal/pi-codex",
 			ProxyToken:    bridgeCfg.ProxyToken,
 		}
 	}

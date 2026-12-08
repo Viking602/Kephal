@@ -422,7 +422,50 @@ func (s *desktop) chatTimelineRow(thread func() domain.Thread, v *sessionView, i
 				s.loadEarlierMessagesRow(ui.Untrack(thread), v)
 			case timelineListQueued:
 				s.queuedStack(thread, v, queued)
+			case timelineListLiveTrace:
+				ui.Show(func() bool { return item.data.Get().settle == nil }, func() {
+					s.renderLiveTraceGroupReactive(thread, v, item.data)
+				}, func() {
+					ui.Dynamic(func() {
+						_ = s.rxInit().language.Get()
+						s.renderTimelineListRow(s.pal(), thread(), v, item.data.Get())
+					})
+				})
 			default:
+				if initial.kind == timelineListContent && initial.model != nil && !initial.folded && initial.reveal == nil && !initial.inSegment {
+					if initial.model.kind == timelineRowEntry && initial.model.entry.Kind == "reasoning" {
+						ui.Show(func() bool {
+							r := item.data.Get()
+							return r.settle == nil && r.reveal == nil && !r.folded && !r.inSegment && r.model != nil
+						}, func() {
+							s.reasoningBlockReactive(thread, v, func() timelineRow { return *item.data.Get().model }, true)
+						}, func() {
+							ui.Dynamic(func() {
+								_ = s.rxInit().language.Get()
+								s.renderTimelineListRow(s.pal(), thread(), v, item.data.Get())
+							})
+						})
+						return
+					}
+					if initial.model.kind == timelineRowWorkHeader && initial.model.isLive {
+						ui.Show(func() bool {
+							r := item.data.Get()
+							return r.settle == nil && r.reveal == nil && !r.inSegment && r.model != nil && r.model.isLive
+						}, func() {
+							s.v1LiveWorkBarReactive(thread, v, func() timelineRow { return *item.data.Get().model })
+						}, func() {
+							ui.Dynamic(func() {
+								_ = s.rxInit().language.Get()
+								row := item.data.Get()
+								if row.model != nil && v != nil {
+									_ = v.isExpanded(row.model.key)
+								}
+								s.renderTimelineListRow(s.pal(), thread(), v, row)
+							})
+						})
+						return
+					}
+				}
 				rx := s.rxInit()
 				state := ui.NewMemo(func() domain.State {
 					_ = rx.runsRev.Get()
@@ -458,9 +501,15 @@ func (s *desktop) updateStreamingAssistantRows(v *sessionView, previous uint64) 
 		return false
 	}
 	for _, pos := range v.streamPositions {
-		if v.history[pos].Kind != "assistant" {
-			return false
+		e := v.history[pos]
+		if e.Kind == "assistant" {
+			continue
 		}
+		if e.Kind == "reasoning" && v.rx != nil && v.rx.entryText[e.ID] != nil &&
+			strings.TrimSpace(e.Text) != "" && isReasoningEntryLive(e, v.history, true) {
+			continue
+		}
+		return false
 	}
 	if !s.patchStreamingRows(v) {
 		return false
@@ -659,11 +708,35 @@ func patchStreamingRow(cache *timelineCache, e domain.Entry, history []domain.En
 			}
 		case "reasoning":
 			if row.entry.Kind == e.Kind && reasoningRowTail(*row).ID == e.ID && isReasoningEntryLive(e, history, true) {
+				if strings.TrimSpace(reasoningRowTail(*row).Text) == "" {
+					return false
+				}
 				if len(row.tools) > 0 {
 					row.tools[len(row.tools)-1] = e
 				} else {
 					row.entry = e
-					// Live trace bundles hold a copy of this entry.
+				}
+				// Keep live trace bundle copies synchronized in place so streaming
+				// reasoning deltas (both single-segment and merged multi-segment notes)
+				// do not tear down or remount the active Markdown view.
+				patchedList := false
+				for li := len(cache.listRows) - 1; li >= cache.firstLiveListRow && li >= 0; li-- {
+					lr := &cache.listRows[li]
+					if lr.kind == timelineListLiveTrace {
+						for ii := range lr.items {
+							if lr.items[ii].kind == timelineRowEntry && lr.items[ii].entry.Kind == "reasoning" && reasoningRowTail(lr.items[ii]).ID == e.ID {
+								if len(lr.items[ii].tools) > 0 {
+									lr.items[ii].tools[len(lr.items[ii].tools)-1] = e
+								} else {
+									lr.items[ii].entry = e
+								}
+								patchedList = true
+								break
+							}
+						}
+					}
+				}
+				if !patchedList {
 					cache.listRows = nil
 				}
 				return true
@@ -1016,14 +1089,10 @@ func (s *desktop) buildTimelineRows(threadID string, history []domain.Entry) []t
 		if e.Kind == "usage" || (e.Kind == "result" && e.Status == string(domain.Completed) && e.Text == "") {
 			continue
 		}
-		if e.Kind == "assistant" && strings.TrimSpace(e.Text) == "" {
+		// Timing-only reasoning belongs to the live status. Leaving it out of
+		// the rows also keeps the surrounding tool calls in one disclosure.
+		if (e.Kind == "assistant" || e.Kind == "reasoning") && strings.TrimSpace(e.Text) == "" {
 			continue
-		}
-		if e.Kind == "reasoning" && strings.TrimSpace(e.Text) == "" {
-			// SPEC §5.3: Skip empty reasoning shorter than 2.5s.
-			if entryDuration(e, time.Now(), false) < 2500*time.Millisecond {
-				continue
-			}
 		}
 		if e.Kind == "input" && e.RunID != "" {
 			if r, ok := s.run(e.RunID); ok && (r.State == domain.Queued || (r.State == domain.Cancelled && r.Kind == "agent" && r.TaskID == "")) {

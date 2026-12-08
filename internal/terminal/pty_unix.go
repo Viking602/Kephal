@@ -63,6 +63,28 @@ func (p *unixPTY) Read(b []byte) (int, error) {
 func (p *unixPTY) Write(b []byte) (int, error) { return p.file.Write(b) }
 func (p *unixPTY) ptyDev() uint64              { return p.dev }
 
+func (p *unixPTY) shellPID() int {
+	if p.cmd == nil || p.cmd.Process == nil {
+		return 0
+	}
+	return p.cmd.Process.Pid
+}
+
+func (p *unixPTY) foregroundPGID() (int, bool) {
+	rc, err := p.file.SyscallConn()
+	if err != nil {
+		return 0, false
+	}
+	var pgid int
+	var ioctlErr error
+	if cerr := rc.Control(func(fd uintptr) {
+		pgid, ioctlErr = unix.IoctlGetInt(int(fd), unix.TIOCGPGRP)
+	}); cerr != nil || ioctlErr != nil || pgid <= 0 {
+		return 0, false
+	}
+	return pgid, true
+}
+
 func (p *unixPTY) Resize(s Size) error {
 	rc, err := p.file.SyscallConn()
 	if err != nil {

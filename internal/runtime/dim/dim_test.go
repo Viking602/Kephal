@@ -1114,6 +1114,26 @@ func TestMagpieStartupConnectionForDim(t *testing.T) {
 	if startupOCAnth.Connection.Headers["x-opencode-session"] != "ses_thr-12345" {
 		t.Fatalf("expected x-opencode-session on Anthropic OpenCode Go route, got %+v", startupOCAnth.Connection.Headers)
 	}
+
+	// OpenCode Go in OAuth mode routes through Kephal's local proxy while preserving x-opencode-session.
+	ocOAuth := oc.Clone()
+	ocOAuth.AuthMode = domain.ProviderAuthOAuth
+	ocOAuth.APIKey = ""
+	_, startupOAuth, boundOAuth, _ := resolveDimCustomModel(agent.Spec{
+		Thread:         domain.Thread{ID: "thr-oauth-1"},
+		ModelProviders: []domain.CustomModelProvider{ocOAuth},
+		ProxyBaseURL:   "http://127.0.0.1:51234",
+		ProxyToken:     "tok-dim-oauth",
+	}, "opencode-go/kimi-k3.1-pro")
+	if boundOAuth != "opencode-go/kimi-k3.1-pro" || startupOAuth == nil || startupOAuth.Connection == nil {
+		t.Fatalf("unexpected Dim OpenCode Go OAuth resolution: bound=%q startup=%+v", boundOAuth, startupOAuth)
+	}
+	if startupOAuth.Connection.BaseURL != "http://127.0.0.1:51234/_kephal/provider/opencode-go/openai-completions" ||
+		startupOAuth.Connection.APIKey != "tok-dim-oauth" ||
+		startupOAuth.Connection.Headers["X-Kephal-Proxy-Token"] != "tok-dim-oauth" ||
+		startupOAuth.Connection.Headers["x-opencode-session"] != "ses_thr-oauth-1" {
+		t.Fatalf("unexpected Dim OpenCode Go OAuth proxy connection: %+v", startupOAuth.Connection)
+	}
 }
 
 func TestDimServiceTierParsingAndMagpieProxyRouting(t *testing.T) {

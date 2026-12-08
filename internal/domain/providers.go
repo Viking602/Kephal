@@ -316,6 +316,158 @@ func IsOpenCodeHostURL(raw string) bool {
 	return host == "opencode.ai" || strings.HasSuffix(host, ".opencode.ai")
 }
 
+// OpenCodeConsoleBaseURL returns the OpenCode Console base URL (e.g.
+// `https://opencode.ai/console`) matching providerBaseURL's origin so both
+// production opencode.ai and loopback test mirrors derive their Console auth URL cleanly.
+func OpenCodeConsoleBaseURL(providerBaseURL string) string {
+	const defaultConsole = "https://opencode.ai/console"
+	raw := strings.TrimSpace(providerBaseURL)
+	if raw == "" {
+		return defaultConsole
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return defaultConsole
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "console.opencode.ai" {
+		return defaultConsole
+	}
+	return u.Scheme + "://" + u.Host + "/console"
+}
+
+// ProviderAuthMode controls how a CustomModelProvider authenticates to its upstream API.
+type ProviderAuthMode string
+
+const (
+	// ProviderAuthAPIKey authenticates with a static API key (literal or $ENV_VAR).
+	// Empty value canonicalizes to API key mode for backward compatibility.
+	ProviderAuthAPIKey ProviderAuthMode = ""
+	// ProviderAuthOAuth authenticates via Kephal-managed OAuth 2.0 credentials
+	// (e.g. OpenCode Console device authorization) routed through Kephal's local proxy.
+	ProviderAuthOAuth ProviderAuthMode = "oauth"
+)
+
+// NormalizeProviderAuthMode canonicalizes a custom provider authentication mode.
+func NormalizeProviderAuthMode(raw ProviderAuthMode) ProviderAuthMode {
+	switch strings.ToLower(strings.TrimSpace(string(raw))) {
+	case "oauth", "oauth2", "device", "browser":
+		return ProviderAuthOAuth
+	default:
+		return ProviderAuthAPIKey
+	}
+}
+
+// ProviderSupportsOAuth reports whether provider p supports Kephal-managed OAuth login
+// alongside API key authentication (currently OpenCode Go / opencode.ai providers).
+func ProviderSupportsOAuth(p CustomModelProvider) bool {
+	id := strings.ToLower(strings.TrimSpace(p.ID))
+	if id == "opencode-go" || strings.HasPrefix(id, "opencode-go-") || id == "opencode" {
+		return true
+	}
+	if IsOpenCodeGoURL(p.BaseURL) || IsOpenCodeHostURL(p.BaseURL) {
+		return true
+	}
+	if u, err := url.Parse(strings.TrimSpace(p.BaseURL)); err == nil && isOpenCodeGoPath(u.Path) {
+		return true
+	}
+	return false
+}
+
+// IsOpenAIOfficialURL reports whether raw points at OpenAI's official API or ChatGPT hosts,
+// which natively support multimodal function_call_output image arrays on Responses API.
+func IsOpenAIOfficialURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "api.openai.com" || strings.HasSuffix(host, ".openai.com") ||
+		host == "chatgpt.com" || strings.HasSuffix(host, ".chatgpt.com")
+}
+
+// CodexToolImageCompatMode controls how Kephal handles Codex multimodal image tool
+// outputs (such as `view_image` returning `function_call_output.output` arrays with
+// `input_image` parts) when talking to OpenAI Responses API gateways.
+type CodexToolImageCompatMode string
+
+const (
+	// CodexToolImageCompatAuto proactively converts image tool outputs into a trailing
+	// user message on known-strict gateways (such as OpenCode Go) and automatically
+	// retries with conversion if another third-party Responses gateway rejects the
+	// multimodal `function_call_output` schema with HTTP 400/422.
+	CodexToolImageCompatAuto CodexToolImageCompatMode = ""
+	// CodexToolImageCompatUserMessage always lifts `function_call_output` image parts
+	// into a follow-up `user` message `input_image` while keeping `output` as a string.
+	CodexToolImageCompatUserMessage CodexToolImageCompatMode = "user_message"
+	// CodexToolImageCompatNative forwards Codex's native `function_call_output` payload
+	// unmodified (still returning a readable error if upstream rejects the schema).
+	CodexToolImageCompatNative CodexToolImageCompatMode = "native"
+)
+
+// NormalizeCodexToolImageCompat canonicalizes a Codex tool-image compatibility mode.
+func NormalizeCodexToolImageCompat(mode CodexToolImageCompatMode) CodexToolImageCompatMode {
+	switch strings.ToLower(strings.TrimSpace(string(mode))) {
+	case "user_message", "user-message", "compat", "lift":
+		return CodexToolImageCompatUserMessage
+	case "native", "off", "passthrough", "disabled":
+		return CodexToolImageCompatNative
+	default:
+		return CodexToolImageCompatAuto
+	}
+}
+
+// CodexProviderNeedsResponsesCompatProxy reports whether a Codex-enabled provider whose
+// resolved wire protocol is OpenAI Responses should route through Kephal's local
+// loopback Responses compatibility proxy (`/_kephal/codex-provider/{id}`).
+//
+// Official OpenAI endpoints (`api.openai.com` / `chatgpt.com`) and local Magpie gateways
+// stay direct by default unless the user explicitly opts into `user_message` mode;
+// third-party Responses gateways (including OpenCode Go) route through the local proxy
+// so multimodal tool outputs like `view_image` remain compatible without breaking sessions.
+func CodexProviderNeedsResponsesCompatProxy(p CustomModelProvider) bool {
+	norm := p.Clone()
+	if !norm.SupportsRuntime("codex") || norm.ID == "" || len(norm.EnabledModelsForRuntime("codex")) == 0 {
+		return false
+	}
+	effAPI, effURL, ok := ResolveProviderEndpointForRuntime(norm, "codex")
+	if !ok || effURL == "" || effAPI != ProviderAPIOpenAIResponses {
+		return false
+	}
+	mode := NormalizeCodexToolImageCompat(norm.CodexToolImageCompat)
+	if mode == CodexToolImageCompatUserMessage || norm.UsesOAuth() {
+		return true
+	}
+	if NormalizeProviderAPI(norm.API) == ProviderAPIMagpie || IsOpenAIOfficialURL(effURL) {
+		return false
+	}
+	return true
+}
+
+// CodexProviderProactiveToolImageCompat reports whether Kephal should proactively lift
+// `function_call_output` image arrays into a trailing user message before the first
+// upstream request (avoiding a wasted HTTP 400 round-trip on gateways like OpenCode Go).
+func CodexProviderProactiveToolImageCompat(p CustomModelProvider, upstreamURL string) bool {
+	mode := NormalizeCodexToolImageCompat(p.CodexToolImageCompat)
+	if mode == CodexToolImageCompatUserMessage {
+		return true
+	}
+	if mode == CodexToolImageCompatNative {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(p.ID), "opencode-go") ||
+		IsOpenCodeGoURL(upstreamURL) ||
+		IsOpenCodeHostURL(upstreamURL) ||
+		IsOpenCodeGoURL(p.BaseURL) ||
+		IsOpenCodeHostURL(p.BaseURL) {
+		return true
+	}
+	if u, err := url.Parse(strings.TrimSpace(upstreamURL)); err == nil && isOpenCodeGoPath(u.Path) {
+		return true
+	}
+	return false
+}
+
 // MagpieBaseRootURL canonicalizes a Magpie gateway URL to its root origin/path
 // (stripping trailing `/v1` or `/v1beta` suffixes) so per-runtime protocol paths
 // can be derived cleanly.
@@ -981,16 +1133,23 @@ func (m CustomModelEntry) SupportsRuntime(p CustomModelProvider, rt string) bool
 // CustomModelProvider defines a user-added model provider (Cindy-style) whose models
 // can be executed by selected agents (currently Pi and Codex).
 type CustomModelProvider struct {
-	ID           string                 `json:"id"`
-	Name         string                 `json:"name"`
-	API          ProviderAPI            `json:"api"`
-	BaseURL      string                 `json:"base_url"`
-	ProtocolURLs map[ProviderAPI]string `json:"protocol_urls,omitempty"`
-	APIKey       string                 `json:"api_key,omitempty"`
-	Headers      map[string]string      `json:"headers,omitempty"`
-	Enabled      bool                   `json:"enabled"`
-	Agents       []string               `json:"agents,omitempty"` // Target agents within eligible runtimes
-	Models       []CustomModelEntry     `json:"models,omitempty"`
+	ID                   string                   `json:"id"`
+	Name                 string                   `json:"name"`
+	API                  ProviderAPI              `json:"api"`
+	BaseURL              string                   `json:"base_url"`
+	ProtocolURLs         map[ProviderAPI]string   `json:"protocol_urls,omitempty"`
+	AuthMode             ProviderAuthMode         `json:"auth_mode,omitempty"`
+	APIKey               string                   `json:"api_key,omitempty"`
+	Headers              map[string]string        `json:"headers,omitempty"`
+	CodexToolImageCompat CodexToolImageCompatMode `json:"codex_tool_image_compat,omitempty"`
+	Enabled              bool                     `json:"enabled"`
+	Agents               []string                 `json:"agents,omitempty"` // Target agents within eligible runtimes
+	Models               []CustomModelEntry       `json:"models,omitempty"`
+}
+
+// UsesOAuth reports whether provider p is configured to authenticate via Kephal-managed OAuth.
+func (p CustomModelProvider) UsesOAuth() bool {
+	return NormalizeProviderAuthMode(p.AuthMode) == ProviderAuthOAuth
 }
 
 // Clone returns a normalized deep copy of CustomModelProvider.
@@ -1008,13 +1167,15 @@ func (p CustomModelProvider) Clone() CustomModelProvider {
 		}
 	}
 	out := CustomModelProvider{
-		ID:      SanitizeProviderSlug(p.ID),
-		Name:    strings.TrimSpace(p.Name),
-		API:     api,
-		BaseURL: baseURL,
-		APIKey:  strings.TrimSpace(p.APIKey),
-		Enabled: p.Enabled,
-		Agents:  NormalizeCustomProviderAgents(api, p.Agents),
+		ID:                   SanitizeProviderSlug(p.ID),
+		Name:                 strings.TrimSpace(p.Name),
+		API:                  api,
+		BaseURL:              baseURL,
+		AuthMode:             NormalizeProviderAuthMode(p.AuthMode),
+		APIKey:               strings.TrimSpace(p.APIKey),
+		CodexToolImageCompat: NormalizeCodexToolImageCompat(p.CodexToolImageCompat),
+		Enabled:              p.Enabled,
+		Agents:               NormalizeCustomProviderAgents(api, p.Agents),
 	}
 	if len(p.ProtocolURLs) > 0 {
 		out.ProtocolURLs = make(map[ProviderAPI]string, len(p.ProtocolURLs))

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -610,6 +611,7 @@ type streamPacer struct {
 	pacingPrev  bool
 	shown       int
 	carry       float64
+	smoothRate  float64
 	lastAt      time.Time
 	limitSource string
 	limit       int
@@ -637,6 +639,7 @@ func (sp *streamPacer) stepWithOpts(now time.Time, src string, active, reduceMot
 		sp.pacingPrev = false
 		sp.shown = len(src)
 		sp.carry = 0
+		sp.smoothRate = 0
 		sp.lastAt = now
 		return src, false, false
 	}
@@ -646,6 +649,7 @@ func (sp *streamPacer) stepWithOpts(now time.Time, src string, active, reduceMot
 			// Historical message loaded already complete: render immediately at 0 FPS.
 			sp.shown = len(src)
 			sp.pacingPrev = false
+			sp.smoothRate = 0
 			sp.lastAt = now
 			return src, false, false
 		}
@@ -657,12 +661,13 @@ func (sp *streamPacer) stepWithOpts(now time.Time, src string, active, reduceMot
 			limit := sp.safeEnd(src)
 			sp.shown = limit
 			sp.carry = 0
-			sp.pacingPrev = false
+			sp.smoothRate = 0
 			sp.lastAt = now
 			return src[:sp.shown], false, true
 		}
 		sp.shown = 0
 		sp.pacingPrev = false
+		sp.smoothRate = 0
 		sp.lastAt = now
 	}
 	if active {
@@ -671,6 +676,7 @@ func (sp *streamPacer) stepWithOpts(now time.Time, src string, active, reduceMot
 	if !sp.liveSeen {
 		sp.shown = len(src)
 		sp.pacingPrev = false
+		sp.smoothRate = 0
 		sp.lastAt = now
 		return src, false, false
 	}
@@ -687,6 +693,7 @@ func (sp *streamPacer) stepWithOpts(now time.Time, src string, active, reduceMot
 	if sp.shown >= limit {
 		sp.lastAt = now
 		sp.carry = 0
+		sp.smoothRate = 0
 		sp.pacingPrev = false
 		return src[:sp.shown], false, false
 	}
@@ -698,6 +705,7 @@ func (sp *streamPacer) stepWithOpts(now time.Time, src string, active, reduceMot
 		// of replaying accumulated backlog as a sudden fast typing burst.
 		sp.shown = limit
 		sp.carry = 0
+		sp.smoothRate = 0
 		sp.lastAt = now
 		sp.pacingPrev = false
 		return src[:sp.shown], false, true
@@ -708,25 +716,49 @@ func (sp *streamPacer) stepWithOpts(now time.Time, src string, active, reduceMot
 		// Pacer was caught up waiting for the next network token in foreground:
 		// treat the newly arrived chunk as starting at a normal 16ms frame step.
 		dt = 16 * time.Millisecond
+		sp.smoothRate = 0
 	} else if dt > 350*time.Millisecond {
 		dt = 350 * time.Millisecond
 	}
 	sp.lastAt = now
 
 	backlog := limit - sp.shown
-	// Anti-burst liquid velocity curve (bytes/sec):
-	// - Brisk base (210 B/s ≈ 70 CJK chars/s) keeps trickle responsive.
-	// - Soft ceiling (720 B/s ≈ 12 B/frame) during fast output so every 16ms frame
-	//   stamps a distinct fade mark and forms a lush 2–4 line ink wave.
-	// - Gentle escape ramp (up to 1400 B/s) for massive >1.2 KB backlogs.
-	rate := 210.0 + float64(backlog)*0.55
-	if rate > 720.0 {
-		if backlog > 1200 {
-			rate = min(720.0+float64(backlog-1200)*0.45, 1400.0)
-		} else {
-			rate = 720.0
+	// Balance English (1 byte/char) vs CJK (3 bytes/char) visual reading pace by
+	// sampling the upcoming slice so English thinking/prose glides smoothly instead
+	// of dumping whole sentences 3x faster than Chinese.
+	sampleEnd := min(sp.shown+64, limit)
+	nonASCII := 0
+	for i := sp.shown; i < sampleEnd; i++ {
+		if src[i] >= 0x80 {
+			nonASCII++
 		}
 	}
+	byteScale := 0.62
+	if sampleLen := sampleEnd - sp.shown; sampleLen > 0 {
+		byteScale = 0.62 + 0.38*(float64(nonASCII)/float64(sampleLen))
+	}
+	baseRate := 185.0 * byteScale
+	softCap := 660.0 * byteScale
+	maxCap := 1350.0 * byteScale
+
+	// Anti-burst liquid velocity curve with EMA smoothing so chunks ease smoothly
+	// up to speed and taper gently at the end instead of lurching between bursts.
+	targetRate := baseRate + float64(backlog)*0.52
+	if targetRate > softCap {
+		if backlog > 1200 {
+			targetRate = min(softCap+float64(backlog-1200)*0.45*byteScale, maxCap)
+		} else {
+			targetRate = softCap
+		}
+	}
+	if sp.smoothRate <= 0 {
+		// Gentle attack on first frame of a new burst so initial words float in softly.
+		sp.smoothRate = min(targetRate, baseRate*1.25)
+	} else {
+		alpha := 1 - math.Exp(-dt.Seconds()/0.09)
+		sp.smoothRate += (targetRate - sp.smoothRate) * alpha
+	}
+	rate := sp.smoothRate
 	sp.carry += rate * dt.Seconds()
 	adv := int(sp.carry)
 	if adv < 1 {
@@ -758,14 +790,14 @@ func snapStreamBoundary(src string, i, limit int) int {
 	r, _ := utf8.DecodeRuneInString(src[i:])
 	if isStreamASCIIWordByte(r) {
 		end := i
-		for end < limit && end-i < 16 {
+		for end < limit && end-i < 12 {
 			nr, sz := utf8.DecodeRuneInString(src[end:])
 			if !isStreamASCIIWordByte(nr) {
 				break
 			}
 			end += sz
 		}
-		if end < limit && end-i < 16 {
+		if end < limit && end-i < 12 {
 			return end
 		}
 	}
@@ -803,10 +835,12 @@ type chatMarkdownViewState struct {
 // so scrolling up and back down never replays streamPacer or ink-fade animations on text
 // the user has already seen.
 type chatMarkdownStreamState struct {
-	pacer      streamPacer
-	lastLen    int
-	fadeUntil  time.Time
-	seenBefore bool
+	pacer       streamPacer
+	shownBefore int
+	revealSnap  mmd.RevealSnapshot
+	activeView  *mmd.ViewElement
+	mounted     bool
+	snap        bool
 }
 
 func (s *desktop) markdownStreamState(threadID, key string) *chatMarkdownStreamState {
@@ -818,10 +852,9 @@ func (s *desktop) markdownStreamState(threadID, key string) *chatMarkdownStreamS
 		return st
 	}
 	if len(s.mdStreamStates) > 2048 {
-		// Evict entries that are no longer actively fading to keep memory bounded.
-		now := time.Now()
+		// Mounted renderers still own their restoration state.
 		for k, v := range s.mdStreamStates {
-			if !v.pacer.pacingPrev && !now.Before(v.fadeUntil) {
+			if !v.mounted {
 				delete(s.mdStreamStates, k)
 				if len(s.mdStreamStates) <= 1024 {
 					break
@@ -1086,17 +1119,19 @@ func (s *desktop) chatMarkdownStream(t domain.Thread, key string, textSig *ui.Si
 }
 
 type chatMarkdownThemeKey struct {
-	dark        bool
-	spring      bool
-	muted       bool
-	fontSize    float32
-	lineH       float32
-	uiFont      string
-	codeFont    string
-	textClarity float32
-	reduce      bool
-	full        bool
-	streaming   bool
+	dark         bool
+	spring       bool
+	mono         bool
+	highContrast bool
+	muted        bool
+	fontSize     float32
+	lineH        float32
+	uiFont       string
+	codeFont     string
+	textClarity  float32
+	reduce       bool
+	full         bool
+	streaming    bool
 }
 
 func (s *desktop) chatMarkdownCore(t domain.Thread, key string, srcFn func() string, doneFn func() bool, useStream bool, p lmarkdown.MarkdownProps, muted bool, linkBase string) ui.Element {
@@ -1246,10 +1281,6 @@ func (s *desktop) chatMarkdownCore(t domain.Thread, key string, srcFn func() str
 	}
 
 	persist := s.markdownStreamState(t.ID, key)
-	remounted := persist.seenBefore
-	if len(initSrc) > 0 {
-		persist.seenBefore = true
-	}
 
 	themeKeyFn := func() chatMarkdownThemeKey {
 		pal := s.pal()
@@ -1259,17 +1290,19 @@ func (s *desktop) chatMarkdownCore(t domain.Thread, key string, srcFn func() str
 			fs = s.chatFontSize()
 		}
 		return chatMarkdownThemeKey{
-			dark:        pal.Dark,
-			spring:      pal.Spring,
-			muted:       muted,
-			fontSize:    fs,
-			lineH:       lineH,
-			uiFont:      pal.UIFont,
-			codeFont:    pal.CodeFont,
-			textClarity: s.activeWallpaperTextClarity(),
-			reduce:      s.reduceMotion(),
-			full:        p.FullFeaturedCodeBlock,
-			streaming:   useStream && !s.reduceMotion(),
+			dark:         pal.Dark,
+			spring:       pal.Spring,
+			mono:         pal.Mono,
+			highContrast: c.Preferences().HighContrast,
+			muted:        muted,
+			fontSize:     fs,
+			lineH:        lineH,
+			uiFont:       pal.UIFont,
+			codeFont:     pal.CodeFont,
+			textClarity:  s.activeWallpaperTextClarity(),
+			reduce:       s.reduceMotion(),
+			full:         p.FullFeaturedCodeBlock,
+			streaming:    useStream && !s.reduceMotion(),
 		}
 	}
 	var timelineScroll *ui.ScrollState
@@ -1313,7 +1346,6 @@ func (s *desktop) chatMarkdownCore(t domain.Thread, key string, srcFn func() str
 	}
 
 	revealed := ui.NewSignal(true)
-	var mounted bool
 	type renderKey struct {
 		theme  chatMarkdownThemeKey
 		large  bool
@@ -1334,21 +1366,38 @@ func (s *desktop) chatMarkdownCore(t domain.Thread, key string, srcFn func() str
 			o := &mmd.Options{
 				Theme: chatMarkdownThemeForClarity(tk, tkKey.spring, tkKey.muted, tkKey.fontSize, tkKey.lineH, tkKey.uiFont, tkKey.codeFont, tkKey.textClarity),
 			}
-			reveal := mmd.Reveal{Unit: mmd.ByCharacter, CatchUp: 120 * time.Millisecond, Fade: 360 * time.Millisecond}
+			reveal := mmd.Reveal{Unit: mmd.ByCharacter, CatchUp: 120 * time.Millisecond, Fade: 300 * time.Millisecond}
 			switch p.Smoothing {
 			case lmarkdown.Realtime:
 				reveal.Fade = 200 * time.Millisecond
 			case lmarkdown.Silky:
-				reveal.Fade = 520 * time.Millisecond
+				reveal.Fade = 360 * time.Millisecond
 			}
-			sessionSnap := false
-			if v := s.sessions[t.ID]; v != nil {
-				sessionSnap = v.snapStreamOnEnter
+			if persist.pacer.initialized {
+				// The timeline already publishes complete, syntax-safe chunks.
+				reveal.Unit = mmd.ByChunk
 			}
-			if tkKey.reduce || s.bgResumeSnap || remounted || mounted || sessionSnap {
-				reveal = mmd.Reveal{Unit: mmd.AtOnce, Fade: -1}
+			if persist.activeView != nil {
+				snap := persist.activeView.RevealSnapshot()
+				if snap.ShownBytes() >= persist.shownBefore {
+					persist.shownBefore = snap.ShownBytes()
+					persist.revealSnap = snap
+				}
 			}
-			mounted = true
+			if persist.revealSnap.ShownBytes() > 0 {
+				snapCopy := persist.revealSnap
+				reveal.Restore = &snapCopy
+			} else {
+				reveal.SettledPrefix = persist.shownBefore
+			}
+			readSource := func() string {
+				src := normSrcFn()
+				if v := s.sessions[t.ID]; persist.snap || s.bgResumeSnap || (v != nil && v.snapStreamOnEnter) {
+					reveal.SettledPrefix = len(src)
+				}
+				reveal.SettledPrefix = min(reveal.SettledPrefix, len(src))
+				return src
+			}
 			o.Reveal = &reveal
 			o.LinkIcon = fileLinkInlineIcon
 			o.OnLink = openLink
@@ -2030,10 +2079,23 @@ func (s *desktop) chatMarkdownCore(t domain.Thread, key string, srcFn func() str
 
 			var mdView *mmd.ViewElement
 			if tkKey.streaming {
-				mdView = mmd.Stream(normSrcFn, doneFn, o)
+				mdView = mmd.Stream(readSource, doneFn, o)
 			} else {
 				mdView = mmd.View(normSrcFn, o)
 			}
+			persist.activeView = mdView
+			persist.mounted = true
+			ui.OnCleanup(func() {
+				snap := mdView.RevealSnapshot()
+				if snap.ShownBytes() >= persist.shownBefore {
+					persist.shownBefore = snap.ShownBytes()
+					persist.revealSnap = snap
+				}
+				if persist.activeView == mdView {
+					persist.activeView = nil
+					persist.mounted = false
+				}
+			})
 			ui.Watch(mdView.Revealed().Get, func(value, _ bool) { revealed.Set(value) })
 			s.attachMarkdownSelectionActions(mdView.Element, t.ID, key, normSrcFn)
 		})

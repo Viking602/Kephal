@@ -928,10 +928,11 @@ func (s *desktop) nebulaSidebar(openNewSession func()) {
 			ui.Row().Style(
 				style.NoShrink(true), style.Height(42),
 				style.BorderColor(s.palColor(func(p palette) style.Color { return p.SidebarBorder })),
-				style.Padding(0, 10), style.Gap(2),
-				style.Align(style.Center), style.Justify(style.End),
+				style.Padding(0, 10), style.Gap(4),
+				style.Align(style.Center),
 				style.BorderWidth(1, 0, 0, 0),
 			).Children(func() {
+				ui.Spacer()
 				themeTip := func() string {
 					_ = rx.language.Get()
 					if s.pal().Dark {

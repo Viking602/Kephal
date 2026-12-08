@@ -499,5 +499,6 @@ func (s *screen) handleOSC133(value string) {
 		if s.programStatus.pruneEphemeral() {
 			s.statusRev = s.rev
 		}
+		s.loc.probeRequested = true
 	}
 }

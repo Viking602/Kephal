@@ -452,12 +452,12 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 	spec.Executable = exe
 
 	var profileEnv []domain.EnvVar
+	proxyBase, proxyToken := a.proxyForRuntime(kind, rtSettings)
 	if strings.TrimSpace(a.dataDir) != "" {
 		var codexModels []domain.ModelInfo
 		if kind == "pi" {
 			codexModels = a.cachedNativeCodexModels()
 		}
-		proxyBase, proxyToken := a.proxyForRuntime(kind, rtSettings)
 		profile, _, err := extensions.Materialize(extensions.MaterializeOptions{
 			DataDir:            a.dataDir,
 			Worktree:           cwd,
@@ -502,10 +502,12 @@ func (a *App) buildCLIAgentLaunchSpec(agentKind, cwd string) (*tern.AgentLaunchS
 		if m := strings.TrimSpace(rtCfg.Model); m != "" {
 			bound := ""
 			if len(rtSettings.ModelProviders) > 0 {
-				eff, extraEnv, stripEnv, b := (claude.Codec{}).ResolveCustomModelExecution(
+				eff, extraEnv, stripEnv, b := (claude.Codec{}).ResolveCustomModelExecutionWithProxy(
 					domain.Thread{Runtime: "claude", Model: m},
 					rtCfg,
 					rtSettings.ModelProviders,
+					proxyBase,
+					proxyToken,
 				)
 				bound = b
 				if bound != "" {
@@ -712,8 +714,8 @@ func (a *App) spawnBuiltinCLITab(ctx context.Context, p tern.SpawnParams, cfg do
 	}
 
 	title := strings.TrimSpace(p.Name)
-	if title == "" {
-		title = fmt.Sprintf("%s #%d", strings.ToUpper(p.AgentKind), seq)
+	if title == "" || (tern.IsPlainShellKind(agentKind) && tern.IsGenericPlainShellTitle(title)) {
+		title = tern.DefaultCLITabTitle(agentKind, p.Cwd, seq)
 	}
 	now := time.Now()
 	if len(p.Command) == 0 {
@@ -877,14 +879,15 @@ func (a *App) restoreCLITerminals(ctx context.Context) {
 		}
 
 		title := strings.TrimSpace(saved.Title)
-		if title == "" {
-			title = fmt.Sprintf("%s #%d", strings.ToUpper(saved.AgentKind), saved.Seq)
+		if title == "" || (tern.IsPlainShellKind(saved.AgentKind) && tern.IsGenericPlainShellTitle(title)) {
+			title = tern.DefaultCLITabTitle(saved.AgentKind, launchDir, saved.Seq)
 		}
 		createdAt := saved.CreatedAt
 		if createdAt.IsZero() {
 			createdAt = time.Now()
 		}
 		persistCopy := saved
+		persistCopy.Title = title
 		persistCopy.Cwd = launchDir
 		persistCopy.CreatedAt = createdAt
 		meta := tern.AgentTab{
@@ -1047,8 +1050,8 @@ func (a *App) spawnExternalCLITab(p tern.SpawnParams, cfg domain.CLITerminalConf
 	ct.mu.Unlock()
 
 	title := strings.TrimSpace(p.Name)
-	if title == "" {
-		title = fmt.Sprintf("%s #%d", strings.ToUpper(p.AgentKind), seq)
+	if title == "" || (tern.IsPlainShellKind(p.AgentKind) && tern.IsGenericPlainShellTitle(title)) {
+		title = tern.DefaultCLITabTitle(p.AgentKind, p.Cwd, seq)
 	}
 	res, err := tern.LaunchExternalTerminalWithEnv(cfg, title, p.Cwd, cmd, extraEnv)
 	if err != nil {
@@ -1215,6 +1218,11 @@ func (ct *cliTerminals) snapshotTabs() ([]tern.AgentTab, string) {
 		m.Focused = id == ct.activeID
 		size, live, code := s.term.Status()
 		m.Cols, m.Rows, m.Live = size.Cols, size.Rows, live
+		loc := s.term.ActivePaneLocation()
+		m.LiveTitle = loc.Title
+		m.LiveCwd = loc.Cwd
+		m.LiveLocation = loc.Location
+		m.LiveRemoteTarget = loc.RemoteTarget
 		m.ProgramStatus = s.term.PrimaryProgramStatus()
 		if !live {
 			m.Exited = &code

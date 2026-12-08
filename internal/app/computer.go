@@ -32,8 +32,16 @@ type ComputerGrantPermissionsParams struct {
 
 // ComputerSetEnabledParams updates ComputerUse config via computer.set_enabled.
 type ComputerSetEnabledParams struct {
-	Enabled    bool    `json:"enabled"`
-	DriverPath *string `json:"driver_path,omitempty"`
+	Enabled          bool    `json:"enabled"`
+	DriverPath       *string `json:"driver_path,omitempty"`
+	DisableAutoCheck *bool   `json:"disable_auto_check,omitempty"`
+}
+
+// ComputerSetConfigParams partially updates ComputerUse config via computer.set_config.
+type ComputerSetConfigParams struct {
+	Enabled          *bool   `json:"enabled,omitempty"`
+	DriverPath       *string `json:"driver_path,omitempty"`
+	DisableAutoCheck *bool   `json:"disable_auto_check,omitempty"`
 }
 
 // ComputerListToolsParams is sent by `kephal computer-mcp` for list_tools.
@@ -105,26 +113,19 @@ func (a *App) computer(ctx context.Context, req ipc.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		unlock, err := a.lockEntity(ctx, "settings")
+		en := p.Enabled
+		return a.updateComputerConfig(ctx, ComputerSetConfigParams{
+			Enabled:          &en,
+			DriverPath:       p.DriverPath,
+			DisableAutoCheck: p.DisableAutoCheck,
+		})
+
+	case "computer.set_config":
+		p, err := params[ComputerSetConfigParams](req)
 		if err != nil {
 			return nil, err
 		}
-		defer unlock()
-		next := a.runtimeSettings()
-		next.ComputerUse.Enabled = p.Enabled
-		if p.DriverPath != nil {
-			next.ComputerUse.DriverPath = strings.TrimSpace(*p.DriverPath)
-		}
-		next.ComputerUse = domain.NormalizeComputerUseConfig(next.ComputerUse)
-		if err := SaveRuntimeSettings(a.dataDir, next); err != nil {
-			return nil, err
-		}
-		a.mu.Lock()
-		a.settings = next
-		a.mu.Unlock()
-		a.cua.SetConfig(next.ComputerUse)
-		unlock()
-		return a.cua.State(ctx, false), nil
+		return a.updateComputerConfig(ctx, p)
 
 	case "computer.list_tools":
 		p, err := params[ComputerListToolsParams](req)
@@ -165,4 +166,32 @@ func (a *App) computer(ctx context.Context, req ipc.Request) (any, error) {
 	default:
 		return nil, fmt.Errorf("%w: unknown computer method %q", domain.ErrInvalid, req.Method)
 	}
+}
+
+func (a *App) updateComputerConfig(ctx context.Context, p ComputerSetConfigParams) (domain.ComputerState, error) {
+	unlock, err := a.lockEntity(ctx, "settings")
+	if err != nil {
+		return domain.ComputerState{}, err
+	}
+	defer unlock()
+	next := a.runtimeSettings()
+	if p.Enabled != nil {
+		next.ComputerUse.Enabled = *p.Enabled
+	}
+	if p.DriverPath != nil {
+		next.ComputerUse.DriverPath = strings.TrimSpace(*p.DriverPath)
+	}
+	if p.DisableAutoCheck != nil {
+		next.ComputerUse.DisableAutoCheck = *p.DisableAutoCheck
+	}
+	next.ComputerUse = domain.NormalizeComputerUseConfig(next.ComputerUse)
+	if err := SaveRuntimeSettings(a.dataDir, next); err != nil {
+		return domain.ComputerState{}, err
+	}
+	a.mu.Lock()
+	a.settings = next
+	a.mu.Unlock()
+	a.cua.SetConfig(next.ComputerUse)
+	unlock()
+	return a.cua.State(ctx, false), nil
 }

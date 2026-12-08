@@ -4,8 +4,14 @@ import "strings"
 
 // ComputerUseConfig persists host-managed desktop automation (CUA) preferences.
 type ComputerUseConfig struct {
-	Enabled    bool   `json:"enabled,omitempty"`
-	DriverPath string `json:"driver_path,omitempty"` // optional explicit cua-driver binary override
+	Enabled          bool   `json:"enabled,omitempty"`
+	DriverPath       string `json:"driver_path,omitempty"`        // optional explicit cua-driver binary override
+	DisableAutoCheck bool   `json:"disable_auto_check,omitempty"` // opt-out; automatic cua-driver update checks are enabled by default
+}
+
+// IsAutoCheckEnabled reports whether Kephal should automatically check for cua-driver updates.
+func (c ComputerUseConfig) IsAutoCheckEnabled() bool {
+	return !c.DisableAutoCheck
 }
 
 // NormalizeComputerUseConfig trims fields and returns a clean copy.

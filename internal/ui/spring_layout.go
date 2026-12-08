@@ -759,6 +759,7 @@ func (s *desktop) atelierShell() {
 							return style.Of(
 								style.NoShrink(true),
 								style.Width(w*stageLayoutMemo.Get().wsProg),
+								style.Radius(radiusShell),
 								style.Overflow(style.Clip),
 							)
 						}),
@@ -794,20 +795,13 @@ func (s *desktop) atelierShell() {
 								}
 								return style.Width(wsWidthsMemo.Get().wsW)
 							}),
-							ui.LivePose(func() style.Transform {
-								if wsExpandedFullMemo.Get() || wsSettledDockedMemo.Get() {
-									return style.Transform{}
-								}
-								prog := stageLayoutMemo.Get().wsProg
-								return style.Transform{X: (1 - prog) * workspaceSlideOffset}
-							}),
+							ui.LiveOpacity(wsOpacityFn),
 						)
 						inner.Children(func() {
 							s.atelierFloatingRightIsland("atelier-ws-island", wsMovingFn, func() {
 								ui.Box().Key("workspace-reveal-content").Style(
 									style.Width(style.Fill), style.Height(style.Fill),
 									style.MinWidth(0), style.MinHeight(0),
-									ui.LiveOpacity(wsOpacityFn),
 								).Children(func() {
 									s.workspace(wsMovingFn)
 								})
@@ -1985,6 +1979,7 @@ func (s *desktop) atelierTopCommandBar(bottomRestoreSeq *ui.Signal[uint64]) {
 					}, func() {
 						s.headerPluginBadges()
 					})
+					s.headerUpdatePill()
 					s.headerCLIGUISwitch()
 					ui.Show(func() bool { return winSize.Get().Width >= 960 }, func() {
 						s.headerQuotaPill()

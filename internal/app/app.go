@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"kephal/internal/store"
 	"kephal/internal/terminal"
 	"kephal/internal/tern"
+	"kephal/internal/updater"
 )
 
 const (
@@ -50,12 +52,15 @@ type App struct {
 	terminals         terminals
 	termResume        *terminal.ResumeStore
 	stopping          bool
+	restartGate       sync.RWMutex
+	restartDraining   bool // guarded by restartGate
 	tools             toolsState
 	collab            *sessionCollabState
 	asks              *hostAskState
 	subagents         *subagentManager
 	installer         installerState
 	auth              runtimeAuthState
+	updater           *updater.Manager
 	cua               *cua.Manager
 	browserMgr        *browser.Manager
 	browserAgent      *bAgent.Facade
@@ -80,10 +85,15 @@ type App struct {
 	proxyMu           sync.Mutex
 	providerProxy     *providerProxy
 	proxyClosed       bool
+	openCodeOAuth     *openCodeOAuthManager
 	magpieSyncMu      sync.Mutex
 	autoMagpieSync    bool
 	lastMagpieSync    time.Time
 	magpieDetector    func(context.Context, string, []string) MagpieStatus
+	ghViewerMu        sync.Mutex
+	ghViewerLogin     string
+	ghViewerAt        time.Time
+	ghViewerLoading   bool
 	retryBackoffs     []time.Duration // optional override for tests; nil uses defaultAutoRetryBackoffs
 	silentRetryDelays []time.Duration // optional override for tests; nil uses defaultSilentRetryBackoffs
 
@@ -258,6 +268,7 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		subagents:     newSubagentManager(),
 		installer:     newInstallerState(),
 		auth:          newRuntimeAuthState(),
+		updater:       updater.NewManager(updater.Options{DataDir: dataDir}),
 		cua:           cua.NewManager(dataDir, settings.ComputerUse),
 		tern:          tern.NewManager(dataDir),
 		cliTerms:      newCLITerminals(filepath.Join(dataDir, "cli-tabs.json")),
@@ -270,6 +281,9 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 		quotaSync:     newQuotaSyncState(),
 		idleTimeout:   parseDaemonIdleTimeout()}
 	a.lastRPCAt.Store(time.Now().UnixNano())
+	a.openCodeOAuth = newOpenCodeOAuthManager(dataDir, func(_ string) {
+		a.invalidateProviderQuotaCache()
+	})
 	a.browserMgr = browser.NewManager(dataDir, func() {
 		if a.db != nil {
 			_ = a.db.EmitEvent(context.Background(), "browser.updated", "browser")
@@ -278,6 +292,9 @@ func New(ctx context.Context, dataDir string, db *store.Store, adapters map[stri
 	a.browserAgent = bAgent.NewFacade(a.browserMgr)
 	a.tern.SetConfig(settings.CLITerminal)
 	a.tern.SetTabSpawner(a.spawnCLITab)
+	if a.updater != nil {
+		a.updater.SetConfig(settings.Updater)
+	}
 	a.dag = newDAGEngine(ctx, a)
 	a.dag.Recover(ctx)
 	a.restoreCLITerminals(ctx)
@@ -474,10 +491,16 @@ func (a *App) schedule(ctx context.Context) {
 		if a.cua != nil {
 			a.cua.Shutdown()
 		}
+		if a.updater != nil {
+			a.updater.Close()
+		}
 		if a.browserMgr != nil {
 			a.browserMgr.Shutdown()
 		}
 		a.closeProviderProxy()
+		if a.openCodeOAuth != nil {
+			a.openCodeOAuth.Close()
+		}
 		if a.db != nil {
 			mCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_, _ = a.db.Maintain(mCtx, store.MaintainOptions{})
@@ -494,6 +517,7 @@ func (a *App) schedule(ctx context.Context) {
 	for ctx.Err() == nil {
 		changed := a.db.Signal()
 		a.retryRunAbort(ctx)
+		a.restartGate.RLock()
 		a.mu.Lock()
 		canClaim := !a.stopping && len(a.active) < concurrency
 		a.mu.Unlock()
@@ -509,6 +533,7 @@ func (a *App) schedule(ctx context.Context) {
 				}
 				a.activeCtrl[run.ID] = runState
 				a.mu.Unlock()
+				a.restartGate.RUnlock()
 				a.workers.Go(func() {
 					defer func() {
 						a.mu.Lock()
@@ -540,6 +565,7 @@ func (a *App) schedule(ctx context.Context) {
 				slog.Error("claim", "error", err)
 			}
 		}
+		a.restartGate.RUnlock()
 		select {
 		case <-changed:
 		case <-wakeup:
@@ -700,23 +726,37 @@ func (a *App) activeClientCount() int {
 	return count
 }
 
-func (a *App) connectInfo(ctx context.Context) ConnectInfo {
+func (a *App) connectInfo(ctx context.Context) (ConnectInfo, error) {
+	a.installer.mu.Lock()
+	jobs := len(a.installer.cancels)
+	a.installer.mu.Unlock()
+	a.auth.mu.Lock()
+	jobs += len(a.auth.cancels)
+	a.auth.mu.Unlock()
+	if a.updater != nil && a.updater.HasActiveJob() {
+		jobs++
+	}
 	dagRuns := 0
 	if a.db != nil {
-		if n, err := a.db.CountActiveDAGRuns(ctx); err == nil {
-			dagRuns = n
+		n, err := a.db.CountActiveDAGRuns(ctx)
+		if err != nil {
+			return ConnectInfo{}, err
 		}
+		dagRuns = n
 	}
 	return ConnectInfo{
-		Version:         "0.1.0",
+		Version:         buildinfo.Version(),
 		Backend:         "kephal",
 		BuildID:         buildinfo.BuildFingerprint(),
 		ExePath:         buildinfo.ExecutablePath(),
+		PID:             os.Getpid(),
+		APILevel:        DaemonAPILevel,
+		ActiveJobs:      jobs,
 		ActiveRuns:      a.activeRunCount(),
 		ActiveDAGRuns:   dagRuns,
 		ActiveTerminals: a.activeTerminalCount(),
 		Clients:         a.activeClientCount(),
-	}
+	}, nil
 }
 
 func (a *App) closeAdapters() {
@@ -743,6 +783,27 @@ func (a *App) evictThreadSessions(threadIDs []string) {
 			a.cua.CloseSession(tid)
 		}
 	}
+}
+
+// prepareRestart checks work on the server, while RPC admission and run claims
+// are excluded. A busy daemon stays available and the GUI can retry when idle.
+func (a *App) prepareRestart(ctx context.Context, p PrepareRestartParams) (bool, error) {
+	if p.PID != os.Getpid() || p.BuildID != buildinfo.BuildFingerprint() {
+		return false, fmt.Errorf("%w: daemon changed before restart", domain.ErrConflict)
+	}
+	if p.Force {
+		return a.beginShutdown(ctx, true)
+	}
+	if !a.restartGate.TryLock() {
+		return false, nil
+	}
+	defer a.restartGate.Unlock()
+	info, err := a.connectInfo(ctx)
+	if err != nil || info.HasWork() {
+		return false, err
+	}
+	a.restartDraining = true
+	return a.beginShutdown(ctx, true)
 }
 
 func (a *App) RequestShutdown() {

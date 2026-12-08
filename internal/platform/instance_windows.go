@@ -62,7 +62,7 @@ func dialInstanceActivate(dataDir string, timeout time.Duration) (net.Conn, erro
 	return winio.DialPipeContext(ctx, pipe)
 }
 
-func isLockHeldError(err error) bool {
+func IsLockHeldError(err error) bool {
 	return errors.Is(err, windows.ERROR_LOCK_VIOLATION) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 

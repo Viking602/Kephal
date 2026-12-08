@@ -214,8 +214,10 @@ func (piMaterializer) Materialize(opts MaterializeOptions, plan resolvedPlan) (*
 func stagePiCredentialsAndModels(homeDir, stagedAgent string, cfgEnv []domain.EnvVar, bridgeCodex bool, codexModels []domain.ModelInfo, providers []domain.CustomModelProvider, proxyBaseURL, proxyToken string) {
 	var proxyOpts agent.PiProxyOptions
 	if strings.TrimSpace(proxyBaseURL) != "" && strings.TrimSpace(proxyToken) != "" {
+		base := strings.TrimRight(strings.TrimSpace(proxyBaseURL), "/")
 		proxyOpts = agent.PiProxyOptions{
-			CodexProxyURL: strings.TrimRight(strings.TrimSpace(proxyBaseURL), "/") + "/_kephal/pi-codex",
+			BaseURL:       base,
+			CodexProxyURL: base + "/_kephal/pi-codex",
 			ProxyToken:    strings.TrimSpace(proxyToken),
 		}
 	}

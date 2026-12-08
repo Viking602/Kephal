@@ -522,16 +522,19 @@ func (s *desktop) reviewerModelPill(p palette, t domain.Thread, fallbackModel st
 	})
 }
 
-func (s *desktop) sessionModelPicker(p palette, t domain.Thread, running bool) {
+func (s *desktop) sessionModelPickerOpts(t domain.Thread, running bool) composerPickerOpts {
+	rx := s.rxInit()
+	_ = rx.settingsRev.Get()
+	_ = rx.language.Get()
 	fallbackModel := s.runtimeSettings.ConfigFor(t.Runtime).Model
-	connected := s.rxInit().connected.Get()
+	connected := rx.connected.Get()
 	reason := ""
 	if !connected {
 		reason = s.tr("Backend disconnected · Reconnect to switch agent / model")
 	} else if running {
 		reason = s.tr("Running · Finish current turn to switch agent / model / level")
 	}
-	s.composerModelPopover(p, composerPickerOpts{
+	return composerPickerOpts{
 		Key:            "composer-model-" + t.ID,
 		AllowSwitchRT:  t.TaskID == "",
 		ReadOnly:       t.TaskID != "",
@@ -589,6 +592,16 @@ func (s *desktop) sessionModelPicker(p palette, t domain.Thread, running bool) {
 		OnSelectMode: func(next domain.PermissionMode) {
 			s.setThreadMode(t.ID, next)
 		},
+	}
+}
+
+func (s *desktop) sessionModelPicker(p palette, t domain.Thread, running bool) {
+	s.composerModelPopover(p, s.sessionModelPickerOpts(t, running))
+}
+
+func (s *desktop) sessionModelPickerReactive(thread func() domain.Thread, running func() bool) {
+	s.composerModelPopoverReactive(func() composerPickerOpts {
+		return s.sessionModelPickerOpts(thread(), running())
 	})
 }
 
@@ -794,20 +807,41 @@ func (s *desktop) sessionComposer(thread func() domain.Thread, v *sessionView) {
 						})
 						ui.Spacer()
 						s.composerContextPill(t)
-						ui.Dynamic(func() {
-							t, p := thread(), s.pal()
-							_ = rx.settingsRev.Get()
-							_ = rx.language.Get()
-							if t.Role == "reviewer" {
-								s.reviewerModelPill(p, t, s.runtimeSettings.ConfigFor(t.Runtime).Model)
-							} else {
-								s.sessionModelPicker(p, t, running())
+						ui.DynamicOn(func() bool { return thread().Role == "reviewer" }, func(isReviewer bool) {
+							if isReviewer {
+								ui.Dynamic(func() {
+									t, p := thread(), s.pal()
+									_ = rx.settingsRev.Get()
+									_ = rx.language.Get()
+									s.reviewerModelPill(p, t, s.runtimeSettings.ConfigFor(t.Runtime).Model)
+								})
+								return
 							}
+							s.sessionModelPickerReactive(thread, running)
 						})
 
 						canStop := func() bool {
 							run := activeRun.Get()
 							return run.ID != "" && run.State != domain.NeedsReconcile
+						}
+						actionSwapReady := false
+						ui.Watch(func() [2]bool { return [2]bool{canStop(), hasDraft()} }, func(_, _ [2]bool) {
+							actionSwapReady = true
+						})
+						actionEnterStyle := func() style.Attr {
+							if !actionSwapReady || s.palPeek().InstantTransition {
+								return style.Attr{}
+							}
+							if s.reduceMotionPeek() {
+								return style.Of(
+									style.Enter(style.Opacity(0)),
+									ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut, NonMotion: true}, Opacity: true}),
+								)
+							}
+							return style.Of(
+								style.Enter(style.Opacity(0), style.Scale(0.86)),
+								ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 180 * time.Millisecond, Ease: traceSegmentEase}, Opacity: true, Pose: true}),
+							)
 						}
 						ui.Show(func() bool { return canSteer() && hasDraft() }, func() {
 							disabled := func() bool {
@@ -825,7 +859,7 @@ func (s *desktop) sessionComposer(thread func() domain.Thread, v *sessionView) {
 						ui.Show(canStop, func() {
 							ui.DynamicOn(func() string { return activeRun.Get().ID }, func(runID string) {
 								stopping := func() bool { return activeRun.Get().State == domain.Cancelling }
-								s.composerStopButton(runID, stopping).Style(style.Padding(0), style.Dynamic(func() style.Attr {
+								s.composerStopButton(runID, stopping).Style(style.Padding(0), actionEnterStyle(), style.Dynamic(func() style.Attr {
 									if hasDraft() {
 										return style.Margin(0, 4)
 									}
@@ -840,7 +874,9 @@ func (s *desktop) sessionComposer(thread func() domain.Thread, v *sessionView) {
 								}
 								return s.trSig("Send")()
 							}
-							s.composerSendButton("send-message", label, "enter", sendDisabled, vrx.sending.Get, send)
+							ui.Box().Key("send-action-wrap").Style(style.NoShrink(true), actionEnterStyle()).Children(func() {
+								s.composerSendButton("send-message", label, "enter", sendDisabled, vrx.sending.Get, send)
+							})
 						})
 					})
 				})

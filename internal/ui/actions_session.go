@@ -231,6 +231,7 @@ func isIndependentSlowMethod(method string) bool {
 	switch method {
 	case "project.clone", "project.import", "project.create", "project.remove",
 		"settings.save", "runtime.install", "runtime.auth.login", "runtime.auth.logout",
+		"providers.oauth.start", "providers.oauth.cancel", "providers.oauth.logout",
 		"thread.archive", "thread.unarchive", "git.action", "git.checkout", "git.sync",
 		"file.save", "task.accept", "task.delegate":
 		return true

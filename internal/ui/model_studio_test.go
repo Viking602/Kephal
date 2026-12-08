@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"image/color"
 	"math"
 	"testing"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"kephal/internal/domain"
 	agent "kephal/internal/runtime"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -87,6 +89,7 @@ func TestModelPickerGeometryAndAttachment(t *testing.T) {
 	for _, tc := range []struct{ theme, appearance string }{
 		{"nebula", "dark"}, {"nebula", "light"},
 		{"spring-missive", "dark"}, {"spring-missive", "light"},
+		{"graphite", "dark"}, {"graphite", "light"},
 	} {
 		t.Run(tc.theme+"/"+tc.appearance, func(t *testing.T) {
 			s := nebulaDemoDesktop(tc.appearance)
@@ -125,6 +128,22 @@ func TestModelPickerGeometryAndAttachment(t *testing.T) {
 			if maxRGBDelta(left, right) > 8 {
 				t.Fatalf("selected model has a separate button fill: %v beside %v", left, right)
 			}
+			other, ok := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Astra")
+			if !ok || other.Selected {
+				t.Fatal("expected a separate, unselected model row")
+			}
+			hx, hy := int(other.Bounds.X+38), int(other.Bounds.Y+7)
+			back := img.RGBAAt(hx, hy)
+			tt.MoveTo(other.Bounds.Center())
+			tt.Advance(200 * time.Millisecond)
+			hover := tt.Image()
+			got := hover.RGBAAt(hx, hy)
+			want := settingsGlassHoverBg(s.palPeek()).Over(style.RGB(back.R, back.G, back.B))
+			if maxRGBDelta(got, color.RGBA{R: want.R, G: want.G, B: want.B, A: 255}) > 8 || got == back {
+				t.Fatalf("hovered model background %v, want glass %v over %v", got, want, back)
+			}
+			saveShotIfRequested(t, "model-hover-"+tc.theme+"-"+tc.appearance, hover)
+			tt.MoveTo(searchIn.Bounds.Center())
 
 			// Picker must attach ABOVE the collapsed capsule (R-39).
 			if plusBtn.Bounds.Y+plusBtn.Bounds.H >= capBtn.Bounds.Y {
@@ -203,6 +222,42 @@ func TestModelPickerGeometryAndAttachment(t *testing.T) {
 					slider.Bounds.Y+slider.Bounds.H, capBtn.Bounds.Y)
 			}
 		})
+	}
+}
+
+func TestModelDirectoryHoverAndKeyboardGlide(t *testing.T) {
+	s := nebulaDemoDesktop("light")
+	s.modelPopOpen, s.modelProviderTab = true, "codex"
+	hl := observeMenuHighlight(t, "composer-model-"+s.selected+"-models-highlight")
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.Advance(450 * time.Millisecond)
+	for _, label := range []string{"GPT-6.2-Astra", "GPT-6.1 Terra"} {
+		if _, ok := tt.AccessByRole(ui.RoleButton, label); !ok {
+			t.Fatalf("missing %s", label)
+		}
+	}
+	if err := tt.Hover("GPT-6.2-Astra"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(menuHighlightGlideDur + menuHighlightFadeDur)
+	first := *hl
+	if err := tt.Hover("GPT-6.1 Terra"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(40 * time.Millisecond)
+	middle := *hl
+	tt.Advance(menuHighlightGlideDur)
+	if !first.Visible || !middle.InFlight || !(first.Rect.Y < middle.Rect.Y && middle.Rect.Y < hl.Rect.Y) {
+		t.Fatalf("hover did not glide between model rows: first=%+v mid=%+v last=%+v", first, middle, *hl)
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyDown)
+	tt.Advance(menuHighlightKeyDur + menuHighlightFadeDur)
+	if hl.ActiveKey != first.ActiveKey || hl.InFlight {
+		t.Fatalf("keyboard did not move the preview back to the second model: %+v", *hl)
+	}
+	if model, _ := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Sol"); !model.Selected {
+		t.Fatal("browsing changed the committed model")
 	}
 }
 
@@ -1238,5 +1293,205 @@ func TestModelPickerRejectsCustomEndpointAndTokenAuthShowsOnlyOAuth(t *testing.T
 	}
 	if _, ok := tt.AccessByRole(ui.RoleButton, "AGY"); !ok {
 		t.Fatal("Google OAuth AGY should remain visible in Settings -> Model Providers")
+	}
+}
+
+func TestModelPickerCloseNoClippedFocusBarAndPlaysExit(t *testing.T) {
+	s := nebulaDemoDesktop("light")
+	s.prefs.Theme = "spring-missive"
+	s.prefs.ShowWorkspace = false
+
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Advance(500 * time.Millisecond)
+
+	capBtn, ok := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Sol 高")
+	if !ok {
+		t.Fatal("missing model pill trigger")
+	}
+	assertNoClippedDividerBar := func(stage string, b ui.Rect) {
+		t.Helper()
+		img := tt.Image()
+		divX := int(b.X + b.W)
+		// Sample above and below the 13px centered gray divider across the divider seam
+		// where a clipped child button FocusRing previously painted a 2px dark-teal bar.
+		for _, sy := range []int{int(b.Y + 4), int(b.Y + b.H - 4)} {
+			for dx := -1; dx <= 4; dx++ {
+				px := img.RGBAAt(divX+dx, sy)
+				if px.R < 190 || px.G < 190 || px.B < 190 {
+					t.Fatalf("%s: unexpected dark clipped focus-ring pixel %v at (%d,%d) beside twin pill divider", stage, px, divX+dx, sy)
+				}
+			}
+		}
+	}
+
+	// 1. Mouse open -> mouse re-click trigger to collapse: plays 175ms exit and leaves no teal bar.
+	tt.ClickAt(capBtn.Bounds.Center())
+	tt.Advance(350 * time.Millisecond)
+	tt.ClickAt(capBtn.Bounds.Center())
+	tt.Advance(64 * time.Millisecond)
+	midTrigger := tt.Image()
+	tt.Advance(400 * time.Millisecond)
+	settledTrigger := tt.Image()
+	if diff := avgRegionRGBDiff(midTrigger, settledTrigger, 780, 440, 1140, 770, 3); diff < 2.0 {
+		t.Fatalf("model picker vanished without exit animation on trigger close (RGB diff %.2f)", diff)
+	}
+	assertNoClippedDividerBar("trigger-close", capBtn.Bounds)
+
+	// 2. Mouse open -> Escape close: plays exit and never paints a clipped vertical divider bar.
+	tt.ClickAt(capBtn.Bounds.Center())
+	tt.Advance(350 * time.Millisecond)
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(64 * time.Millisecond)
+	midEsc := tt.Image()
+	tt.Advance(400 * time.Millisecond)
+	settledEsc := tt.Image()
+	if diff := avgRegionRGBDiff(midEsc, settledEsc, 780, 440, 1140, 770, 3); diff < 2.0 {
+		t.Fatalf("model picker vanished without exit animation on Escape close (RGB diff %.2f)", diff)
+	}
+	assertNoClippedDividerBar("escape-close", capBtn.Bounds)
+
+	// 3. Mouse open -> click model row to commit & close: updates model, plays exit, no teal bar.
+	tt.ClickAt(capBtn.Bounds.Center())
+	tt.Advance(350 * time.Millisecond)
+	astra, ok := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Astra")
+	if !ok {
+		t.Fatal("missing GPT-6.2-Astra row")
+	}
+	tt.ClickAt(astra.Bounds.Center())
+	tt.Advance(64 * time.Millisecond)
+	midSelect := tt.Image()
+	tt.Advance(400 * time.Millisecond)
+	settledSelect := tt.Image()
+	if cur, ok := s.current(); !ok || cur.Model != "gpt-6.2-astra" {
+		t.Fatalf("expected committed model gpt-6.2-astra, got %+v", cur)
+	}
+	if diff := avgRegionRGBDiff(midSelect, settledSelect, 780, 440, 1140, 770, 3); diff < 2.0 {
+		t.Fatalf("model picker vanished without exit animation on model select (RGB diff %.2f)", diff)
+	}
+	newCap, ok := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Astra 高")
+	if !ok {
+		t.Fatal("missing updated GPT-6.2-Astra pill trigger")
+	}
+	assertNoClippedDividerBar("select-close", newCap.Bounds)
+}
+
+func TestModelDirectoryScrollAndGaplessHoverTracking(t *testing.T) {
+	s := nebulaDemoDesktop("light")
+	s.prefs.Theme = "spring-missive"
+	s.prefs.ShowWorkspace = false
+	hl := observeMenuHighlight(t, "composer-model-"+s.selected+"-models-highlight")
+
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Advance(500 * time.Millisecond)
+
+	capBtn, ok := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Sol 高")
+	if !ok {
+		t.Fatal("missing model pill trigger")
+	}
+	tt.ClickAt(capBtn.Bounds.Center())
+	tt.Advance(350 * time.Millisecond)
+
+	// 1. Rapid 32ms/row sweep keeps highlight tightly glued instead of lagging multiple rows behind.
+	astra, ok := tt.AccessByRole(ui.RoleButton, "GPT-6.2-Astra")
+	if !ok {
+		t.Fatal("missing GPT-6.2-Astra")
+	}
+	tt.MoveTo(astra.Bounds.Center())
+	tt.Advance(200 * time.Millisecond)
+	baseScreenY, baseRelY := astra.Bounds.Y, hl.Rect.Y
+
+	for _, lbl := range []string{"GPT-6.1 Terra", "GPT-6-Luna", "Claude Opus 5.5"} {
+		btn, ok := tt.AccessByRole(ui.RoleButton, lbl)
+		if !ok {
+			t.Fatalf("missing row %q", lbl)
+		}
+		tt.MoveTo(btn.Bounds.Center())
+		tt.Advance(32 * time.Millisecond)
+	}
+	opus, _ := tt.AccessByRole(ui.RoleButton, "Claude Opus 5.5")
+	wantOpusRelY := baseRelY + (opus.Bounds.Y - baseScreenY)
+	if lag := absF32(wantOpusRelY - hl.Rect.Y); lag > 30 {
+		t.Fatalf("highlight lagged too far behind rapid sweep: hlY=%.1f wantY=%.1f lag=%.1fpx", hl.Rect.Y, wantOpusRelY, lag)
+	}
+
+	// 2. Inter-row 2px spacing keeps hover active (no dead-zone drop-out).
+	terra, _ := tt.AccessByRole(ui.RoleButton, "GPT-6.1 Terra")
+	tt.MoveTo(astra.Bounds.Center())
+	tt.Advance(180 * time.Millisecond)
+	gapPt := ui.Point{X: astra.Bounds.Center().X, Y: (astra.Bounds.Y + astra.Bounds.H + terra.Bounds.Y) / 2}
+	tt.MoveTo(gapPt)
+	tt.Frame()
+	if !hl.Visible || hl.ActiveKey == "" {
+		t.Fatalf("inter-row 2px gap dropped hover highlight: %+v", *hl)
+	}
+
+	// 3. Scrolling down 80px keeps the highlight pixel-aligned with hovered rows (no scrollY desync).
+	tt.Scroll(astra.Bounds.Center(), 0, 80)
+	tt.Advance(180 * time.Millisecond)
+	if s.modelListScroll.Y() < 40 {
+		t.Fatalf("expected list to scroll down, got scrollY=%.1f", s.modelListScroll.Y())
+	}
+	gemini, ok := tt.AccessByRole(ui.RoleButton, "Gemini 4 Neon")
+	if !ok {
+		t.Fatal("missing Gemini 4 Neon after scroll")
+	}
+	tt.MoveTo(gemini.Bounds.Center())
+	tt.Advance(220 * time.Millisecond)
+	wantGeminiRelY := baseRelY + (gemini.Bounds.Y - baseScreenY)
+	if !hl.Visible || hl.Alpha < 0.99 || absF32(hl.Rect.Y-wantGeminiRelY) > 1.5 {
+		t.Fatalf("scrolled hover highlight misaligned: gotY=%.1f wantY=%.1f scrollY=%.1f snap=%+v",
+			hl.Rect.Y, wantGeminiRelY, s.modelListScroll.Y(), *hl)
+	}
+}
+
+func TestQuickConfigSliderDragDoesNotRemountPopover(t *testing.T) {
+	s := nebulaDemoDesktop("light")
+	s.prefs.Theme = "spring-missive"
+	s.prefs.ShowWorkspace = false
+
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	tt.Advance(500 * time.Millisecond)
+
+	quickBtn, ok := tt.AccessByRole(ui.RoleButton, "执行 Agent · 高")
+	if !ok {
+		t.Fatal("missing quick config pill trigger")
+	}
+	tt.ClickAt(quickBtn.Bounds.Center())
+	tt.Advance(300 * time.Millisecond)
+
+	slider, ok := tt.AccessByRole(ui.RoleSlider, "思考等级")
+	if !ok {
+		t.Fatal("missing thinking level slider in quick config popover")
+	}
+	// Continuous pointer drag across multiple steps must keep Quick Config Popover & slider mounted.
+	y := slider.Bounds.Center().Y
+	startX := slider.Bounds.X + slider.Bounds.W*0.55
+	endX := slider.Bounds.X + 10
+	tt.PressButton(ui.Point{X: startX, Y: y}, 0, 1)
+	for step := 1; step <= 4; step++ {
+		frac := float32(step) / 4
+		tt.MoveTo(ui.Point{X: startX + (endX-startX)*frac, Y: y})
+	}
+	tt.ReleaseButton(ui.Point{X: endX, Y: y}, 0)
+	tt.Advance(120 * time.Millisecond)
+
+	if s.modelEffortPopKey == "" {
+		t.Fatal("dragging effort slider unexpectedly closed quick config popover")
+	}
+	if cur, ok := s.current(); !ok || cur.Effort != domain.EffortLow {
+		t.Fatalf("expected continuous drag to update effort to low, got %+v", cur)
+	}
+
+	// Dismissing quick config popover plays its exit transition cleanly.
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(64 * time.Millisecond)
+	midExit := tt.Image()
+	tt.Advance(400 * time.Millisecond)
+	settled := tt.Image()
+	if diff := avgRegionRGBDiff(midExit, settled, 850, 520, 1180, 770, 3); diff < 1.5 {
+		t.Fatalf("quick config popover vanished without exit animation (RGB diff %.2f)", diff)
 	}
 }

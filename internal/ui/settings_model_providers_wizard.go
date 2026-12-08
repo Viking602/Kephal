@@ -174,6 +174,9 @@ func (s *desktop) startWizardStep2(prov domain.CustomModelProvider) {
 	s.mp.wizHeadersOpen = false
 	s.mp.wizShowKey = true
 	s.mp.modelAgentPopOpen = false
+	if domain.ProviderSupportsOAuth(prov) {
+		s.loadProviderOAuthStatus(providerOAuthKey(prov))
+	}
 	s.bumpMP()
 }
 
@@ -827,43 +830,76 @@ func (s *desktop) renderWizardStep2(_ palette, narrow bool) {
 					false, urlPlaceholder, true, 34)
 			})
 
-			ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
-				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
-					ui.Text(s.trSig("API Key")).Style(
-						style.FontSize(12), style.FontWeight(560),
-						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
-						style.SingleLine(true),
-					)
-					ui.Text(s.trSig("Supports literal key, $ENV_VAR, or leave blank for local anonymous endpoints.")).Style(
-						style.FontSize(11),
-						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
-						style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
-					)
-				})
-				s.mpBoundTextField("mp-wiz-key",
-					func() string { return s.mp.wizDraft.APIKey },
-					func(v string) { s.mp.wizDraft.APIKey = v },
-					false, func() string {
-						_ = rx.mpRev.Get()
-						_ = rx.language.Get()
-						return s.apiKeyPlaceholderFor(s.mp.wizDraft)
-					}, true, 34)
+			supportsOAuthFn := func() bool {
+				_ = rx.mpRev.Get()
+				return domain.ProviderSupportsOAuth(s.mp.wizDraft)
+			}
+			getAuthModeFn := func() domain.ProviderAuthMode {
+				_ = rx.mpRev.Get()
+				return domain.NormalizeProviderAuthMode(s.mp.wizDraft.AuthMode)
+			}
+			usesOAuthFn := func() bool {
+				return supportsOAuthFn() && getAuthModeFn() == domain.ProviderAuthOAuth
+			}
 
-				ui.Dynamic(func() {
-					_ = rx.language.Get()
-					api := getAPI()
-					if api == domain.ProviderAPIMagpie {
-						ui.Text(s.tr("Kephal automatically adapts endpoints (/v1, root, /v1beta) and sends magpie-<agent> per-agent attribution on loopback.")).Style(
-							style.FontSize(11.5),
-							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
-						)
-					} else if api == domain.ProviderAPIMulti {
-						ui.Text(s.tr("Kephal automatically routes each agent and model to its matching protocol endpoint (OpenAI / Anthropic / Gemini) using a single API key.")).Style(
-							style.FontSize(11.5),
-							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
-						)
+			ui.Show(supportsOAuthFn, func() {
+				s.renderProviderAuthMethodRow("mp-wiz", getAuthModeFn, func(next domain.ProviderAuthMode) {
+					s.mp.wizDraft.AuthMode = next
+					if next == domain.ProviderAuthOAuth {
+						s.loadProviderOAuthStatus(providerOAuthKey(s.mp.wizDraft))
 					}
+					s.bumpMP()
+				}, narrow)
+			})
+
+			ui.Show(usesOAuthFn, func() {
+				s.renderOpenCodeOAuthPanel("mp-wiz", func() (domain.CustomModelProvider, bool) {
+					return s.mp.wizDraft, true
+				}, narrow)
+			}, func() {
+				ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+						ui.Text(s.trSig("API Key")).Style(
+							style.FontSize(12), style.FontWeight(560),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+							style.SingleLine(true),
+						)
+						ui.Text(s.trSig("Supports literal key, $ENV_VAR, or leave blank for local anonymous endpoints.")).Style(
+							style.FontSize(11),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+							style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+						)
+					})
+					s.mpBoundTextField("mp-wiz-key",
+						func() string { return s.mp.wizDraft.APIKey },
+						func(v string) { s.mp.wizDraft.APIKey = v },
+						false, func() string {
+							_ = rx.mpRev.Get()
+							_ = rx.language.Get()
+							return s.apiKeyPlaceholderFor(s.mp.wizDraft)
+						}, true, 34)
 				})
+			})
+
+			ui.Dynamic(func() {
+				_ = rx.language.Get()
+				api := getAPI()
+				oauth := usesOAuthFn()
+				if api == domain.ProviderAPIMagpie {
+					ui.Text(s.tr("Kephal automatically adapts endpoints (/v1, root, /v1beta) and sends magpie-<agent> per-agent attribution on loopback.")).Style(
+						style.FontSize(11.5),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+					)
+				} else if api == domain.ProviderAPIMulti {
+					hint := s.tr("Kephal automatically routes each agent and model to its matching protocol endpoint (OpenAI / Anthropic / Gemini) using a single API key.")
+					if oauth {
+						hint = s.tr("Kephal automatically routes each agent and model to its matching protocol endpoint (OpenAI / Anthropic / Gemini) through a local OAuth proxy.")
+					}
+					ui.Text(hint).Style(
+						style.FontSize(11.5),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+					)
+				}
 			})
 		})
 

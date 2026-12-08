@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -181,11 +182,17 @@ func (s *desktop) settingsStoragePage() {
 		})
 	})
 
+	s.settingsFlatGroupReactive(s.trSig("Background daemon"), func() {
+		s.settingsFlatRowReactive(s.trSig("Daemon updates"),
+			s.trSig("Kephal checks for daemon updates at startup and applies them when idle. Closing the window keeps the daemon running."),
+			nil, func() { s.daemonRestartButton("storage-restart-daemon") })
+	})
+
 	// Quiet destructive action row (Cindy DESIGN.md §473: flat row + danger-outlined button, no red box)
 	s.settingsFlatGroupReactive(s.trSig("Danger zone"), func() {
 		s.settingsFlatRowReactive(
 			s.trSig("Background daemon"),
-			s.trSig("Closing the window stops active runs and exits the background worker together."),
+			s.trSig("Stop running tasks and close the background service."),
 			func() bool { return false },
 			func() {
 				doShutdown := func() {
@@ -217,6 +224,54 @@ func (s *desktop) settingsStoragePage() {
 				})
 			},
 		)
+	})
+}
+
+func (s *desktop) daemonRestartSignal() *ui.Signal[bool] {
+	if s.daemonRestarting == nil {
+		s.daemonRestarting = ui.NewSignal(false)
+	}
+	return s.daemonRestarting
+}
+
+func (s *desktop) daemonRestartButton(key string) {
+	settingsGlassButton(s.pal, key, s.trSig("Restart and update daemon"), kubai.RefreshCw(), false,
+		s.daemonRestartSignal().Get, s.daemonRestartRequests == nil, func() { s.requestDaemonRestart(app.PrepareRestartParams{}) })
+}
+
+func (s *desktop) requestDaemonRestart(req app.PrepareRestartParams) {
+	if s.daemonRestartSignal().Peek() || s.daemonRestartRequests == nil {
+		return
+	}
+	select {
+	case s.daemonRestartRequests <- req:
+		s.daemonRestartSignal().Set(true)
+		s.retryConnect()
+	default:
+	}
+}
+
+func (s *desktop) finishDaemonRestart(err error) {
+	s.daemonRestartSignal().Set(false)
+	if err == nil {
+		s.pushSaveToast(s.tr("Daemon restarted with the installed version"))
+		return
+	}
+	var busy *app.DaemonBusyError
+	if !errors.As(err, &busy) {
+		s.pushErrorToast(err.Error())
+		return
+	}
+	msg := s.tr("The daemon is processing work. Restarting now will interrupt active tasks and close its terminals.")
+	if busy.Info.HasWork() {
+		i := busy.Info
+		msg = fmt.Sprintf(s.tr("Active runs: %d · DAG runs: %d · Terminals: %d · Background jobs: %d. Restarting now will interrupt this work."),
+			i.ActiveRuns, i.ActiveDAGRuns, i.ActiveTerminals, i.ActiveJobs)
+	} else if busy.Info.BuildID == "" {
+		msg = s.tr("This older daemon cannot report active work. Restarting now may interrupt tasks and close terminals.")
+	}
+	s.askWith(s.tr("Restart and update daemon"), msg, s.tr("Restart now"), func() {
+		s.requestDaemonRestart(app.PrepareRestartParams{BuildID: busy.Info.BuildID, PID: busy.Info.PID, Force: true})
 	})
 }
 
@@ -666,11 +721,11 @@ func (s *desktop) settingsProjectsPage() {
 							},
 							func() {
 								// Fused single capsule showing [Logo] Model Effort ⌄, opening full 3-pane picker directly
-								ui.Dynamic(func() {
+								s.composerModelPopoverReactive(func() composerPickerOpts {
 									pr := projFn()
 									effRT := effRTFn()
 									rtCfg := s.runtimeSettings.ConfigFor(effRT)
-									s.composerModelPopover(s.palPeek(), composerPickerOpts{
+									return composerPickerOpts{
 										Key:            "proj-default-model-" + projID,
 										AllowSwitchRT:  true,
 										RuntimeID:      effRT,
@@ -692,7 +747,7 @@ func (s *desktop) settingsProjectsPage() {
 											})
 										},
 										OnSelectEffort: func(next domain.EffortLevel) {
-											r, e := effRT, next
+											r, e := ui.Untrack(effRTFn), next
 											s.updateProject(app.ProjectUpdateParams{
 												ProjectID:      projID,
 												DefaultRuntime: &r,
@@ -700,14 +755,14 @@ func (s *desktop) settingsProjectsPage() {
 											})
 										},
 										OnSelectSpeed: func(next domain.ServiceTier) {
-											r, sp := effRT, next
+											r, sp := ui.Untrack(effRTFn), next
 											s.updateProject(app.ProjectUpdateParams{
 												ProjectID:          projID,
 												DefaultRuntime:     &r,
 												DefaultServiceTier: &sp,
 											})
 										},
-									})
+									}
 								})
 							},
 						)

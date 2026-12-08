@@ -107,9 +107,12 @@ type Placement struct {
 type PaneFrame struct {
 	ID              int
 	Size            Size
-	Cursor          Cursor
-	Title           string `json:",omitempty"`
-	Rows            []Row  `json:",omitempty"`
+	Cursor               Cursor
+	Title                string `json:",omitempty"`
+	Cwd                  string `json:",omitempty"`
+	Location             string `json:",omitempty"`
+	RemoteTarget         string `json:",omitempty"`
+	Rows                 []Row  `json:",omitempty"`
 	History         []Row  `json:",omitempty"`
 	HistoryStart    int64
 	HistoryEnd      int64

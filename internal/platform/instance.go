@@ -42,7 +42,7 @@ func AcquireSingleInstance(dataDir string) (*SingleInstance, bool, error) {
 	lockPath := filepath.Join(dataDir, "gui.lock")
 	lockFile, err := Lock(lockPath)
 	if err != nil {
-		if isLockHeldError(err) {
+		if IsLockHeldError(err) {
 			return nil, false, nil
 		}
 		return nil, false, err

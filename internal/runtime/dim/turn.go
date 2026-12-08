@@ -733,15 +733,28 @@ func resolveDimCustomModelWithTier(spec agent.Spec, rawModel string, requestedTi
 		}
 	}
 	activeTier = resolveDimCustomServiceTier(prov, entry, effAPI, requestedTier)
-	if wireTier := domain.CodexWireServiceTier(activeTier); wireTier != "" &&
-		strings.TrimSpace(spec.ProxyBaseURL) != "" && strings.TrimSpace(spec.ProxyToken) != "" {
-		effURL = strings.TrimRight(strings.TrimSpace(spec.ProxyBaseURL), "/") + "/_kephal/dim-tier/" + prov.ID + "/" + wireTier
+	proxyBase := strings.TrimRight(strings.TrimSpace(spec.ProxyBaseURL), "/")
+	proxyToken := strings.TrimSpace(spec.ProxyToken)
+	useTierProxy := false
+	if wireTier := domain.CodexWireServiceTier(activeTier); wireTier != "" && proxyBase != "" && proxyToken != "" {
+		effURL = proxyBase + "/_kephal/dim-tier/" + prov.ID + "/" + wireTier
 		if headers == nil {
 			headers = make(map[string]string, 1)
 		}
-		headers["X-Kephal-Proxy-Token"] = strings.TrimSpace(spec.ProxyToken)
-	} else if activeTier != domain.TierStandard && (strings.TrimSpace(spec.ProxyBaseURL) == "" || strings.TrimSpace(spec.ProxyToken) == "") {
+		headers["X-Kephal-Proxy-Token"] = proxyToken
+		useTierProxy = true
+	} else if activeTier != domain.TierStandard && (proxyBase == "" || proxyToken == "") {
 		activeTier = domain.TierStandard
+	}
+	if prov.UsesOAuth() && proxyBase != "" && proxyToken != "" {
+		if !useTierProxy {
+			effURL = proxyBase + "/_kephal/provider/" + prov.ID + "/" + string(effAPI)
+		}
+		apiKey = proxyToken
+		if headers == nil {
+			headers = make(map[string]string, 1)
+		}
+		headers["X-Kephal-Proxy-Token"] = proxyToken
 	}
 	conn := &startupConnectionWire{
 		APIFormat: apiFormat,

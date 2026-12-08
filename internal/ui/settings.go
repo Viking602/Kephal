@@ -94,8 +94,10 @@ func settingsTabNavOrder(tab int) int {
 		return 10
 	case 4: // Usage & stats
 		return 11
-	default: // Storage (3)
+	case 3: // Storage
 		return 12
+	default: // About (settingsTabUpdates)
+		return 13
 	}
 }
 
@@ -149,6 +151,8 @@ func (s *desktop) settingsTabTitle() string {
 		return s.tr("Archived sessions")
 	case settingsTabSandbox:
 		return s.tr("Sandbox")
+	case settingsTabUpdates:
+		return s.tr("About")
 	default:
 		return s.tr("Data & Storage")
 	}
@@ -169,8 +173,12 @@ func (s *desktop) selectSettingsTab(idx int) {
 		s.loadRelayStatus()
 	case 9:
 		s.loadCLITerminalConfig(false)
+	case 10:
+		s.loadProviderOAuthStatus("")
 	case settingsTabSandbox:
 		s.loadSandboxConfig(false)
+	case settingsTabUpdates:
+		s.loadUpdaterStatus()
 	}
 }
 
@@ -387,6 +395,7 @@ func (s *desktop) settingsView(narrow func() bool) {
 							{2, s.trSig("Shortcuts")},
 							{4, s.trSig("Usage & stats")},
 							{3, s.trSig("Data & Storage")},
+							{settingsTabUpdates, s.trSig("About")},
 						}
 
 						narrowTrack := ui.ScrollView().Key("settings-narrow-tab-track").Scrollbars(false).Style(
@@ -827,6 +836,7 @@ func (s *desktop) settingsNavRail(navW func() float32) {
 				}},
 				{idx: 4, label: s.trSig("Usage & stats"), icon: kubai.BarChart()},
 				{idx: 3, label: s.trSig("Data & Storage"), icon: kubai.HardDrive()},
+				{idx: settingsTabUpdates, label: s.trSig("About"), icon: kubai.Info(), meta: s.updaterNavBadge},
 			},
 		},
 	}
@@ -1161,6 +1171,8 @@ func (s *desktop) settingsContent(narrow func() bool, paneW func() float32) {
 									s.settingsArchivedPage(narrow)
 								case settingsTabSandbox:
 									s.settingsSandboxPage(narrow)
+								case settingsTabUpdates:
+									s.settingsUpdatesPage(narrow)
 								default:
 									s.settingsStoragePage()
 								}
@@ -1199,7 +1211,11 @@ func (s *desktop) settingsPageHeader(_ palette, title, subtitle string, trailing
 }
 
 func (s *desktop) settingsPageHeaderReactive(title, subtitle func() string, trailing func()) {
-	ui.Row().Style(style.Width(style.Fill), style.Align(style.End), style.Gap(16)).Children(func() {
+	align := style.End
+	if subtitle == nil {
+		align = style.Center
+	}
+	ui.Row().Style(style.Width(style.Fill), style.Align(align), style.Gap(16)).Children(func() {
 		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(5)).Children(func() {
 			ui.Text(title).Style(
 				style.FontSize(20), style.FontWeight(650),

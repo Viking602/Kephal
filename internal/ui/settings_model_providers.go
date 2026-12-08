@@ -183,6 +183,12 @@ type modelProvidersUIState struct {
 	magpieDetecting      bool
 	magpieProbed         bool
 	magpieSyncing        bool
+
+	oauthStatus     map[string]app.ProviderOAuthStatus
+	oauthPolling    bool
+	oauthStarting   map[string]bool
+	oauthLoggingOut map[string]bool
+	openURLFn       func(string) // optional test hook; defaults to openExternalURL
 }
 
 func (s *desktop) mpBoundStringSignal(get func() string, set func(string)) *ui.Signal[string] {
@@ -723,7 +729,11 @@ func (s *desktop) settingsProviderSidebar(_ palette, _ []domain.CustomModelProvi
 									if provEnabled {
 										dot = p.Success
 									}
-									sub := fmt.Sprintf("%s · %s", providerProtocolShortLabelFor(s, prov.API), fmt.Sprintf(s.tr("%d models"), enabledCnt))
+									protoLbl := providerProtocolShortLabelFor(s, prov.API)
+									if prov.UsesOAuth() {
+										protoLbl = "OAuth"
+									}
+									sub := fmt.Sprintf("%s · %s", protoLbl, fmt.Sprintf(s.tr("%d models"), enabledCnt))
 									provID := prov.ID
 									renderRow(mpStripCardItem{
 										id:       provID,
@@ -2267,6 +2277,12 @@ func (s *desktop) selectModelProvider(id string) {
 	s.mp.newModelTools = true
 	s.mp.newModelAgents = nil
 	s.mp.modelAgentPopOpen = false
+	for _, prov := range s.settingsDraft.ModelProviders {
+		if prov.ID == id && domain.ProviderSupportsOAuth(prov) {
+			s.loadProviderOAuthStatus(prov.ID)
+			break
+		}
+	}
 	s.bumpMP()
 }
 

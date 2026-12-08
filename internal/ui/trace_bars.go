@@ -148,10 +148,7 @@ func (s *desktop) deriveNowLineInfo(t domain.Thread, run domain.Run, v *sessionV
 			}
 		case "reasoning":
 			if isReasoningEntryLive(e, history, true) {
-				body := strings.TrimSpace(e.Text)
-				if body != "" || entryDuration(e, now, true) >= 2500*time.Millisecond {
-					liveThinkHeading = cleanReasoningTitle(body)
-				}
+				liveThinkHeading = cleanReasoningTitle(e.Text)
 			}
 		case "assistant":
 			if inFlight && strings.TrimSpace(e.Text) != "" {
@@ -563,7 +560,7 @@ func (s *desktop) traceSegmentAppearance(v *sessionView, row timelineRow) *ui.An
 	return anim
 }
 
-var traceSegmentEase = ui.CubicBezier(0.22, 1.0, 0.36, 1.0)
+var traceSegmentEase = ui.CubicBezier(0.16, 1.0, 0.30, 1.0)
 
 func (s *desktop) traceSegmentWrap(row timelineRow, open func() bool, appear *ui.Animated, render func(ui.Element)) {
 	active := func() bool { return !open() && appear.Get() < 0.999 }
@@ -575,14 +572,15 @@ func (s *desktop) traceSegmentWrap(row timelineRow, open func() bool, appear *ui
 			return style.Attr{}
 		}), ui.LiveOpacity(func() float32 {
 			if active() {
-				return ui.EaseOut(clamp01(appear.Get() * 1.5))
+				return ui.EaseOut(clamp01(appear.Get() * 1.35))
 			}
 			return 1
 		})).Children(func() {
 		wrap := ui.Row().Key(row.key+"/wrap").Style(style.Width(style.Fill), style.Align(style.Center),
 			style.Gap(6), style.NoShrink(true), ui.LivePose(func() style.Transform {
 				if active() {
-					return style.Transform{Y: -26 * (1 - traceSegmentEase(appear.Get()))}
+					// Soft upward settle without slicing content off the top edge.
+					return style.Transform{Y: 5 * (1 - traceSegmentEase(appear.Get()))}
 				}
 				return style.Transform{}
 			}))
@@ -598,28 +596,37 @@ func traceRunStartedAt(run domain.Run) time.Time {
 }
 
 // v1LiveWorkBar shows the active work slot and separately updates its timer,
-// status, and disclosure. The slot clips the old verb as the next one arrives.
-func (s *desktop) v1LiveWorkBar(p palette, t domain.Thread, v *sessionView, row timelineRow) {
+// status, and disclosure.
+func (s *desktop) v1LiveWorkBar(_ palette, t domain.Thread, v *sessionView, row timelineRow) {
+	s.v1LiveWorkBarReactive(func() domain.Thread { return t }, v, func() timelineRow { return row })
+}
+
+// v1LiveWorkBarReactive keeps a single persistent live tool bar mounted across
+// consecutive tool calls (Tool 1 -> Tool 2 -> pause -> Tool 3) so the spinner phase,
+// vertical slot cross-glide, horizontal slot width easing, and tool-count cross-fades
+// run fluidly in place without tearing down the row.
+func (s *desktop) v1LiveWorkBarReactive(thread func() domain.Thread, v *sessionView, rowFn func() timelineRow) {
 	c := ui.Current()
 	rx := s.rxInit()
+	initRow := ui.Untrack(rowFn)
+	rowKey := initRow.key
+	runID := initRow.runID
+
 	ui.Show(func() bool {
 		_ = rx.runsRev.Get()
-		st := s.runStateFor(row.runID)
+		st := s.runStateFor(runID)
 		return st == domain.Running || st == domain.Dispatching || st == domain.Cancelling
 	}, func() {
-		expandable := len(row.folded) > 0
-		open := func() bool { return expandable && v.isExpanded(row.key) }
-		var fold *ui.Animated
-		if expandable {
-			fold = s.animatedDisclosureProgress(open, s.reduceMotion)
-		}
-		stats := row.traceStats
-		appear := s.traceSegmentAppearance(v, row)
+		expandableFn := func() bool { return len(rowFn().folded) > 0 }
+		open := func() bool { return expandableFn() && v != nil && v.isExpanded(rowKey) }
+		fold := s.animatedDisclosureProgress(open, s.reduceMotion)
+		statsMemo := ui.NewMemo(func() turnTraceStats { return rowFn().traceStats })
+		appear := s.traceSegmentAppearance(v, initRow)
 		clock := liveClockSignal(true, time.Second)
-		info := s.liveTraceInfo(t, v, row.runID, clock.Get)
+		info := s.liveTraceInfo(ui.Untrack(thread), v, runID, clock.Get)
 		var prior liveToolBarSnapshot
-		if v != nil && row.isSegment {
-			prior = v.liveToolBarSnap[row.key]
+		if v != nil && initRow.isSegment {
+			prior = v.liveToolBarSnap[rowKey]
 		}
 		shown, shownAt := s.liveTraceDwell(func() liveTraceStatus {
 			_ = rx.language.Get()
@@ -639,16 +646,17 @@ func (s *desktop) v1LiveWorkBar(p palette, t domain.Thread, v *sessionView, row 
 		})
 		waiting := func() bool { return shown.Get().slot.kind == nowKindWait }
 		duration := func() time.Duration {
-			if stats.Steps == 0 {
+			r := rowFn()
+			if r.traceStats.Steps == 0 {
 				return 0
 			}
 			now := clock.Get()
-			if d := segmentLiveDuration(row.folded, now); d >= 2*time.Second {
+			if d := segmentLiveDuration(r.folded, now); d >= 2*time.Second {
 				return d
 			}
-			if !row.isSegment {
+			if !r.isSegment {
 				_ = rx.runsRev.Get()
-				run, _ := s.run(row.runID)
+				run, _ := s.run(runID)
 				if start := traceRunStartedAt(run); !start.IsZero() {
 					return max(0, now.Sub(start))
 				}
@@ -657,12 +665,12 @@ func (s *desktop) v1LiveWorkBar(p palette, t domain.Thread, v *sessionView, row 
 		}
 
 		previous := ui.NewSignal(liveTraceSlot{})
-		flip := ui.NewAnimated(1, ui.Animation{Duration: 220 * time.Millisecond, Ease: ui.Linear})
+		flip := ui.NewAnimated(1, ui.Animation{Duration: 260 * time.Millisecond, Ease: ui.Linear})
 		ui.Watch(currentSlot.Get, func(cur, prev liveTraceSlot) {
 			if prev.verb == "" && v != nil {
-				if inherited := v.segInheritedTail[row.key]; inherited != "" {
+				if inherited := v.segInheritedTail[rowKey]; inherited != "" {
 					prev = liveTraceSlot{kind: nowKindThink, verb: inherited}
-					delete(v.segInheritedTail, row.key)
+					delete(v.segInheritedTail, rowKey)
 				}
 			}
 			if prev.verb != "" && prev != cur && !s.reduceMotionPeek() && !s.themeWaveActivePeek() {
@@ -674,7 +682,7 @@ func (s *desktop) v1LiveWorkBar(p palette, t domain.Thread, v *sessionView, row 
 			}
 		})
 
-		s.traceSegmentWrap(row, open, appear, func(wrap ui.Element) {
+		s.traceSegmentWrap(initRow, open, appear, func(wrap ui.Element) {
 			wrap.Style(s.palStyle(func(p palette) style.Attr {
 				if waiting() {
 					return style.Of(style.Padding(0, 0, 0, 8), style.BorderWidth(0, 0, 0, 2), style.BorderColor(p.WaitAccent))
@@ -684,129 +692,203 @@ func (s *desktop) v1LiveWorkBar(p palette, t domain.Thread, v *sessionView, row 
 			wrap.Children(func() {
 				barStyle := style.Of(style.Shrink(1), style.MinWidth(0), style.Height(26), style.Padding(0, 8, 0, 2),
 					style.Gap(6), style.Radius(7), style.Align(style.Center), style.Justify(style.Start))
-				var bar ui.Element
-				if expandable {
-					bar = ui.ButtonBase().Key(row.key+"/toggle").Expanded(open).
-						Style(barStyle, style.Cursor(style.CursorPointer), s.palStyle(func(p palette) style.Attr {
-							attrs := style.Of(p.TransitionAttr, style.Hover(style.Background(p.SurfaceHover.Alpha(0.55))))
-							if p.Spring {
-								return style.Of(attrs, style.Background(p.RunAccent.Alpha(0.04)))
-							}
-							return attrs
-						})).OnClick(func() { v.toggleTimelineDetails(row.key) })
-				} else {
-					bar = ui.Row().Key(row.key + "/bar").Style(barStyle)
-				}
-				bar.Style(ui.LivePose(func() style.Transform {
-					k := traceSegmentEase(appear.Get())
-					if open() || k >= 0.999 {
-						return style.Transform{}
+				bar := ui.ButtonBase().Key(rowKey+"/toggle").Expanded(open).Disabled(func() bool { return !expandableFn() }).
+					Style(barStyle, s.palStyle(func(p palette) style.Attr {
+						var trAttr style.Attr
+						if !p.InstantTransition && !s.reduceMotion() {
+							trAttr = ui.Animate(&ui.Transition{
+								Animation: ui.Animation{Duration: 240 * time.Millisecond, Ease: traceSegmentEase},
+								Colors:    true, Width: true,
+							})
+						} else {
+							trAttr = p.TransitionAttr
+						}
+						if !expandableFn() {
+							return trAttr
+						}
+						attrs := style.Of(style.Cursor(style.CursorPointer), trAttr, style.Hover(style.Background(p.SurfaceHover.Alpha(0.55))))
+						if p.Spring {
+							return style.Of(attrs, style.Background(p.RunAccent.Alpha(0.04)))
+						}
+						return attrs
+					})).OnClick(func() {
+					if ui.Untrack(expandableFn) && v != nil {
+						v.toggleTimelineDetails(rowKey)
 					}
-					return style.Transform{OriginX: style.Frac(0), OriginY: style.Frac(0.5), ScaleX: 0.965 + 0.035*k, ScaleY: 0.94 + 0.06*k}
-				}))
+				})
 				bar.Children(func() {
-					slotBox := ui.Box().Key(row.key+"/flip-slot").Style(style.Height(22), style.Overflow(style.Clip), style.NoShrink(true))
+					slotBox := ui.Box().Key(rowKey+"/flip-slot").Style(
+						style.Height(22), style.Overflow(style.Clip), style.NoShrink(true),
+						s.palStyle(func(p palette) style.Attr {
+							if p.InstantTransition || s.reduceMotion() {
+								return style.Attr{}
+							}
+							return ui.Animate(&ui.Transition{
+								Animation: ui.Animation{Duration: 240 * time.Millisecond, Ease: traceSegmentEase},
+								Width:     true,
+							})
+						}),
+					)
 					slotBox.Children(func() {
 						ui.Show(func() bool { return flip.Get() < 0.999 && previous.Get().verb != "" }, func() {
-							ui.Row().Key(row.key+"/flip-out").Style(style.Position(style.Absolute), style.Top(0), style.Left(0),
-								style.Height(22), style.Gap(6), style.Align(style.Center),
-								ui.LiveOpacity(func() float32 { return 1 - ui.EaseOut(clamp01(flip.Get()*1.65)) }),
+							ui.Row().Key(rowKey+"/flip-out").Style(style.Position(style.Absolute), style.Top(0), style.Left(0),
+								style.Height(22), style.Gap(6), style.Align(style.Center), style.NoShrink(true),
+								ui.LiveOpacity(func() float32 { return 1 - ui.EaseOut(clamp01(flip.Get()*1.55)) }),
 								ui.LivePose(func() style.Transform {
 									k := traceSegmentEase(flip.Get())
-									return style.Transform{Y: -13 * k, ScaleY: 1 - 0.28*k, OriginY: style.Frac(0.2)}
+									return style.Transform{Y: -8 * k, Scale: 1 - 0.04*k, OriginX: style.Frac(0), OriginY: style.Frac(0.5)}
 								})).PassThrough(true).Children(func() {
-								s.renderLiveTraceSlot(row, row.key+"/out", previous.Get, false)
+								s.renderLiveTraceSlot(rowFn, rowKey+"/out", previous.Get, false)
 							})
 						})
-						ui.Row().Key(row.key+"/flip-cur").Style(style.Height(22), style.Gap(6), style.Align(style.Center),
-							ui.LiveOpacity(func() float32 { return ui.EaseOut(clamp01(flip.Get() * 1.45)) }),
+						ui.Row().Key(rowKey+"/flip-cur").Style(
+							style.Height(22), style.Gap(6), style.Align(style.Center), style.NoShrink(true),
+							ui.LiveOpacity(func() float32 {
+								raw := flip.Get()
+								if raw >= 0.999 {
+									return 1
+								}
+								return ui.EaseOut(clamp01((raw - 0.08) / 0.92))
+							}),
 							ui.LivePose(func() style.Transform {
-								k := traceSegmentEase(flip.Get())
-								return style.Transform{Y: 13 * (1 - k), ScaleY: 0.72 + 0.28*k, OriginY: style.Frac(0.8)}
+								raw := flip.Get()
+								if raw >= 0.999 {
+									return style.Transform{}
+								}
+								k := traceSegmentEase(raw)
+								return style.Transform{Y: 8 * (1 - k), Scale: 0.96 + 0.04*k, OriginX: style.Frac(0), OriginY: style.Frac(0.5)}
 							})).Children(func() {
-							s.renderLiveTraceSlot(row, row.key+"/cur", currentSlot.Get, true)
+							s.renderLiveTraceSlot(rowFn, rowKey+"/cur", currentSlot.Get, true)
 						})
 					})
-					s.rememberLiveTraceSlot(v, row, slotBox, currentSlot.Get, shown.Get, shownAt)
+					s.rememberLiveTraceSlot(v, rowFn, slotBox, currentSlot.Get, shown.Get, shownAt)
 
-					if stats.Steps > 0 {
-						oneOrMany := fmt.Sprintf("%d tool calls", stats.Steps)
-						if stats.Steps == 1 {
-							oneOrMany = "1 tool call"
-						}
-						s.traceBarMeta(nil, s.trPairSig(oneOrMany, fmt.Sprintf("调用了 %d 个工具", stats.Steps)), s.palColor(func(p palette) style.Color { return p.TextSubtle }))
-					}
-					ui.Show(func() bool { return duration() >= 2*time.Second }, func() {
-						s.traceBarMeta(nil, func() string {
-							_ = rx.language.Get()
-							return formatWorkDuration(duration(), s.isZH(), true)
-						}, s.palColor(func(p palette) style.Color { return p.TextSubtle }))
+					ui.Row().Key(rowKey+"/meta-glide").Style(
+						style.Gap(6), style.Align(style.Center), style.Shrink(1), style.MinWidth(0),
+						s.palStyle(func(p palette) style.Attr {
+							if p.InstantTransition || s.reduceMotion() {
+								return style.Attr{}
+							}
+							return ui.Animate(&ui.Transition{
+								Animation: ui.Animation{Duration: 240 * time.Millisecond, Ease: traceSegmentEase},
+								Position:  true,
+							})
+						}),
+					).Children(func() {
+						ui.Show(func() bool { return statsMemo.Get().Steps > 0 }, func() {
+							s.traceBarMeta(nil, func() string {
+								_ = rx.language.Get()
+								n := statsMemo.Get().Steps
+								if s.isZH() {
+									return fmt.Sprintf("调用了 %d 个工具", n)
+								}
+								if n == 1 {
+									return "1 tool call"
+								}
+								return fmt.Sprintf("%d tool calls", n)
+							}, s.palColor(func(p palette) style.Color { return p.TextSubtle }))
+						})
+						ui.Show(func() bool { return duration() >= 2*time.Second }, func() {
+							s.traceBarMeta(nil, func() string {
+								_ = rx.language.Get()
+								return formatWorkDuration(duration(), s.isZH(), true)
+							}, s.palColor(func(p palette) style.Color { return p.TextSubtle }))
+						})
+						ui.Show(func() bool { return statsMemo.Get().EditCalls > 0 }, func() {
+							s.traceBarMeta(nil, func() string {
+								_ = rx.language.Get()
+								n := statsMemo.Get().EditCalls
+								if s.isZH() {
+									return fmt.Sprintf("编辑了 %d 次", n)
+								}
+								if n == 1 {
+									return "1 edit"
+								}
+								return fmt.Sprintf("%d edits", n)
+							}, s.palColor(func(p palette) style.Color { return p.TextSubtle }))
+						})
+						ui.Show(func() bool { return statsMemo.Get().RealFailures > 0 }, func() {
+							fixedFn := func() bool { return statsMemo.Get().FailuresFixed }
+							ui.Show(fixedFn, func() {
+								s.traceBarMeta(kubai.RotateCw(), func() string {
+									_ = rx.language.Get()
+									n := statsMemo.Get().RealFailures
+									if s.isZH() {
+										return fmt.Sprintf("%d 次失败 · 已修复", n)
+									}
+									return fmt.Sprintf("%d failed · fixed", n)
+								}, s.palColor(func(p palette) style.Color { return p.TextSubtle }))
+							}, func() {
+								s.traceBarMeta(kubai.X(), func() string {
+									_ = rx.language.Get()
+									n := statsMemo.Get().RealFailures
+									if s.isZH() {
+										return fmt.Sprintf("%d 次失败", n)
+									}
+									return fmt.Sprintf("%d failed", n)
+								}, s.palColor(func(p palette) style.Color { return p.FailAccent }))
+							})
+						})
+						s.liveTraceAvatars(rowKey, func() []subagentPanelItem {
+							if shown.Get().slot.kind == nowKindWaitSub {
+								return info.Get().runningSubs
+							}
+							return nil
+						})
+						hint := func() string { return shown.Get().hint }
+						ui.Show(func() bool { return !open() && hint() != "" && c.Size().Get().Width >= 480 }, func() {
+							ui.Text("·").Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle.Alpha(0.65) })), style.NoShrink(true))
+							ui.Text(hint).Key(rowKey+"/live-sub").Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+								style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0)).
+								ContentTransition(traceTextMorph(s.reduceMotionPeek(), false))
+						})
+						ui.Show(expandableFn, func() {
+							s.traceFoldChevron(fold)
+						})
 					})
-					if stats.EditCalls > 0 {
-						edits := fmt.Sprintf("%d edits", stats.EditCalls)
-						if stats.EditCalls == 1 {
-							edits = "1 edit"
-						}
-						s.traceBarMeta(nil, s.trPairSig(edits, fmt.Sprintf("编辑了 %d 次", stats.EditCalls)), s.palColor(func(p palette) style.Color { return p.TextSubtle }))
-					}
-					if stats.RealFailures > 0 {
-						if stats.FailuresFixed {
-							s.traceBarMeta(kubai.RotateCw(), s.trPairSig(fmt.Sprintf("%d failed · fixed", stats.RealFailures), fmt.Sprintf("%d 次失败 · 已修复", stats.RealFailures)),
-								s.palColor(func(p palette) style.Color { return p.TextSubtle }))
-						} else {
-							s.traceBarMeta(kubai.X(), s.trPairSig(fmt.Sprintf("%d failed", stats.RealFailures), fmt.Sprintf("%d 次失败", stats.RealFailures)),
-								s.palColor(func(p palette) style.Color { return p.FailAccent }))
-						}
-					}
-					s.liveTraceAvatars(row.key, func() []subagentPanelItem {
-						if shown.Get().slot.kind == nowKindWaitSub {
-							return info.Get().runningSubs
-						}
-						return nil
-					})
-					hint := func() string { return shown.Get().hint }
-					ui.Show(func() bool { return !open() && hint() != "" && c.Size().Get().Width >= 480 }, func() {
-						ui.Text("·").Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle.Alpha(0.65) })), style.NoShrink(true))
-						ui.Text(hint).Key(row.key+"/live-sub").Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
-							style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0)).
-							ContentTransition(traceTextMorph(s.reduceMotionPeek(), false))
-					})
-					if fold != nil {
-						s.traceFoldChevron(fold)
-					}
 				})
 				ui.Spacer()
 				ui.Dynamic(func() {
 					_ = rx.runsRev.Get()
+					r := rowFn()
 					if v != nil {
 						_ = v.rxInit().subagentsRev.Get()
 						_ = v.rxInit().historyRev.Get()
 					}
-					items, subs := s.subagentsForWorkRow(v, t.Runtime, row)
-					s.turnSubagentsChip(p, row.key, items, subs)
+					items, subs := s.subagentsForWorkRow(v, ui.Untrack(thread).Runtime, r)
+					s.turnSubagentsChip(s.palPeek(), rowKey, items, subs)
 				})
-				s.turnHooks(v, row.key, row.hooks, true)
-				s.turnWarnings(p, row.key, row.warnings)
-				s.v1InterruptButton(p, row.runID, s.isZH())
+				ui.Dynamic(func() {
+					r := rowFn()
+					s.turnHooks(v, rowKey, r.hooks, true)
+					s.turnWarnings(s.palPeek(), rowKey, r.warnings)
+				})
+				s.v1InterruptButton(s.palPeek(), runID, s.isZH())
 			})
 		})
 	})
 }
 
-func (s *desktop) renderLiveTraceSlot(row timelineRow, key string, slot func() liveTraceSlot, shimmer bool) {
+func (s *desktop) renderLiveTraceSlot(rowFn func() timelineRow, key string, slot func() liveTraceSlot, shimmer bool) {
 	type glyph struct {
-		kind nowLineKind
-		icon *ui.SVG
+		kind  nowLineKind
+		icon  *ui.SVG
+		isSpin bool
 	}
 	accent := s.palColor(func(p palette) style.Color { return p.RunAccent })
 	ui.Box().Key(key+"/ic").Style(style.Width(20), style.Height(20), style.Align(style.Center),
 		style.Justify(style.Center), style.NoShrink(true)).Children(func() {
-		ui.DynamicOn(func() glyph { st := slot(); return glyph{st.kind, st.icon} }, func(g glyph) {
+		ui.DynamicOn(func() glyph {
+			st := slot()
+			r := rowFn()
+			isSpin := st.kind == nowKindThink && (r.afterReasoning || r.afterToolSeg || len(r.folded) > 0 && r.traceStats.Steps > 0)
+			return glyph{st.kind, st.icon, isSpin}
+		}, func(g glyph) {
 			switch g.kind {
 			case nowKindWait:
 				ui.Icon(kubai.Clock()).Style(style.FontSize(13.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.WaitAccent })), style.NoShrink(true))
 			case nowKindThink:
-				if row.afterReasoning || row.afterToolSeg || len(row.folded) > 0 && row.traceStats.Steps > 0 {
+				if g.isSpin {
 					v1SpinningLoaderIcon(key+"/spin", 12.5, accent, s.reduceMotion)
 				} else {
 					v1LiveStepIcon(key+"/think", kubai.Brain(), 13.5, accent, s.reduceMotion)
@@ -831,16 +913,17 @@ func (s *desktop) renderLiveTraceSlot(row timelineRow, key string, slot func() l
 			})))
 }
 
-func (s *desktop) rememberLiveTraceSlot(v *sessionView, row timelineRow, slotBox ui.Element,
+func (s *desktop) rememberLiveTraceSlot(v *sessionView, rowFn func() timelineRow, slotBox ui.Element,
 	current func() liveTraceSlot, shown func() liveTraceStatus, shownAt func() time.Time,
 ) {
 	if v == nil {
 		return
 	}
 	c := ui.Current()
-	if row.isSegment && len(row.folded) > 0 {
-		size := slotBox.Size()
-		ui.Effect(func() {
+	size := slotBox.Size()
+	ui.Effect(func() {
+		row := rowFn()
+		if row.isSegment && len(row.folded) > 0 {
 			slot, width, spring := current(), size.Get().Width, s.pal().Spring
 			if v.liveToolBarSnap == nil {
 				v.liveToolBarSnap = make(map[string]liveToolBarSnapshot, 4)
@@ -854,21 +937,15 @@ func (s *desktop) rememberLiveTraceSlot(v *sessionView, row timelineRow, slotBox
 				hadSpringTint: spring, shown: shown(), shownAt: shownAt(),
 			}
 			delete(v.toolSettleAnims, row.key)
-		})
-	} else if len(row.folded) == 0 && strings.HasPrefix(row.key, "live-tail/") {
-		remember := func(verb string) {
+		} else if len(row.folded) == 0 && strings.HasPrefix(row.key, "live-tail/") {
+			_ = v.rxInit().historyRev.Get()
 			if v.liveTailSeenAt == nil {
 				v.liveTailSeenAt = make(map[string]time.Time, 4)
 				v.liveTailVerb = make(map[string]string, 4)
 			}
-			v.liveTailSeenAt[row.runID], v.liveTailVerb[row.runID] = c.Now(), verb
+			v.liveTailSeenAt[row.runID], v.liveTailVerb[row.runID] = c.Now(), current().verb
 		}
-		ui.Effect(func() {
-			_ = v.rxInit().historyRev.Get()
-			remember(current().verb)
-		})
-
-	}
+	})
 }
 
 func (s *desktop) traceBarMeta(icon *ui.SVG, text func() string, fg func() style.Color) {
@@ -877,8 +954,11 @@ func (s *desktop) traceBarMeta(icon *ui.SVG, text func() string, fg func() style
 		if icon != nil {
 			ui.Icon(icon).Style(style.FontSize(11.5), style.TextColor(fg), style.NoShrink(true))
 		}
-		ui.Text(text).Style(style.FontSize(11.5), style.FontWeight(480), style.FontFeatures("tnum"),
+		txt := ui.Text(text).Style(style.FontSize(11.5), style.FontWeight(480), style.FontFeatures("tnum"),
 			style.TextColor(fg), style.SingleLine(true))
+		if !s.reduceMotionPeek() {
+			txt.ContentTransition(traceTextMorph(false, false))
+		}
 	})
 }
 
@@ -1303,6 +1383,17 @@ func (s *desktop) v1LiveTurnHeader(p palette, t domain.Thread, row timelineRow) 
 		}
 		return "Worked for " + formatWorkDuration(dur, false, false)
 	}
+	v := s.sessions[t.ID]
+	hdrSettleAnim, hdrSettle := s.stepSettleState(v, "turn-hdr/"+row.runID, row.isLive, func() liveStepSnapshot {
+		return liveStepSnapshot{hadShimmer: true}
+	})
+	if row.isLive && v != nil && row.runID != "" {
+		if v.liveStepSnap == nil {
+			v.liveStepSnap = make(map[string]liveStepSnapshot, 8)
+		}
+		v.liveStepSnap["turn-hdr-meta/"+row.runID] = liveStepSnapshot{hadShimmer: true}
+		delete(v.stepSettleAnims, "turn-hdr-meta/"+row.runID)
+	}
 	hdr := ui.Column().Key(row.key+"/wrap").Style(style.Width(style.Fill), s.palStyle(func(p palette) style.Attr {
 		if !row.isLive || p.InstantTransition || s.reduceMotion() || s.themeWaveActive() {
 			return instantTransitionAttr
@@ -1315,9 +1406,18 @@ func (s *desktop) v1LiveTurnHeader(p palette, t domain.Thread, row timelineRow) 
 			style.Padding(0, 6, 0, 2), style.Gap(6), style.Align(style.Center), style.Justify(style.Start)).Children(func() {
 			ui.Box().Key(row.key+"/ic-slot").Style(style.Width(20), style.Height(20), style.Align(style.Center),
 				style.Justify(style.Center), style.NoShrink(true)).Children(func() { runtimeLogo(t.Runtime, 13.5) })
-			liveText(row.key+"/live-lbl", label, row.isLive, s.reduceMotion).
-				Style(style.FontSize(12), style.FontWeight(540), style.FontFeatures("tnum"),
-					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.NoShrink(true))
+			if row.isLive {
+				liveText(row.key+"/live-lbl", label, true, s.reduceMotion).
+					Style(style.FontSize(12), style.FontWeight(540), style.FontFeatures("tnum"),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.NoShrink(true))
+			} else {
+				lblEl := ui.Text(label).Key(row.key+"/live-lbl").
+					Style(style.FontSize(12), style.FontWeight(540), style.FontFeatures("tnum"),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.NoShrink(true))
+				if hdrSettle != nil && hdrSettleAnim != nil {
+					applySettlingShimmerMask(lblEl, hdrSettle)
+				}
+			}
 		})
 		renderTurnHeaderDivider(s.pal)
 	})
@@ -1412,6 +1512,10 @@ func (s *desktop) v1TurnSummary(p palette, t domain.Thread, v *sessionView, row 
 	reduceMotion := s.reduceMotionPeek()
 	var settleAnim *toolBarSettleAnim
 	var settle *ui.Animated
+	var hdrMetaSettle *ui.Animated
+	if showTurnDivider && v != nil && row.runID != "" {
+		_, hdrMetaSettle = s.stepSettleState(v, "turn-hdr-meta/"+row.runID, false, nil)
+	}
 	if row.isSegment && !showTurnDivider && v != nil {
 		if snap, hadLive := v.liveToolBarSnap[row.key]; hadLive {
 			delete(v.liveToolBarSnap, row.key)
@@ -1424,7 +1528,7 @@ func (s *desktop) v1TurnSummary(p palette, t domain.Thread, v *sessionView, row 
 		}
 		settleAnim = v.toolSettleAnims[row.key]
 		if settleAnim != nil {
-			const settleDur = 260 * time.Millisecond
+			const settleDur = 300 * time.Millisecond
 			elapsed := c.Now().Sub(settleAnim.startedAt)
 			if reduceMotion || s.bgResumeSnap || s.windowHidden || elapsed >= settleDur {
 				delete(v.toolSettleAnims, row.key)
@@ -1482,25 +1586,62 @@ func (s *desktop) v1TurnSummary(p palette, t domain.Thread, v *sessionView, row 
 				ui.Text(label).Key(row.key+"/live-lbl").Style(style.FontSize(12.5), style.FontWeight(450),
 					style.FontFeatures("tnum"), style.TextColor(titleCol), style.SingleLine(true), style.NoShrink(true)).
 					ContentTransition(traceTextMorph(reduceMotion, false))
-				ui.DynamicOn(func() bool {
-					_ = s.rxInit().language.Get()
-					return s.isZH()
-				}, func(zh bool) {
+				metaWrapStyle := style.Attr{}
+				if hdrMetaSettle != nil {
+					metaWrapStyle = style.Of(
+						ui.LiveOpacity(func() float32 {
+							raw := hdrMetaSettle.Get()
+							if raw >= 0.999 {
+								return 1
+							}
+							return ui.EaseOut(clamp01((raw - 0.06) / 0.94))
+						}),
+						ui.LivePose(func() style.Transform {
+							raw := hdrMetaSettle.Get()
+							if raw >= 0.999 {
+								return style.Transform{}
+							}
+							return style.Transform{X: -3 * (1 - traceSegmentEase(raw))}
+						}),
+					)
+				}
+				renderMetaGroup := func() {
+					ui.DynamicOn(func() bool {
+						_ = s.rxInit().language.Get()
+						return s.isZH()
+					}, func(zh bool) {
 
-					if showStepMeta {
-						stepTxt := fmt.Sprintf("%d 步", stats.Steps)
-						if !zh {
-							stepTxt = fmt.Sprintf("%d steps", stats.Steps)
+						if showStepMeta {
+							stepTxt := fmt.Sprintf("%d 步", stats.Steps)
+							if !zh {
+								stepTxt = fmt.Sprintf("%d steps", stats.Steps)
+							}
+							metaItem(nil, stepTxt, subtle)
 						}
-						metaItem(nil, stepTxt, subtle)
-					}
 
-					if row.isSegment && stats.Steps > 0 && row.duration >= 2*time.Second {
-						metaItem(nil, formatWorkDuration(row.duration, zh, false), subtle)
-					}
+						if row.isSegment && stats.Steps > 0 && row.duration >= 2*time.Second {
+							metaItem(nil, formatWorkDuration(row.duration, zh, false), subtle)
+						}
 
-					if row.isSegment {
-						if stats.EditCalls > 0 {
+						if row.isSegment {
+							if stats.EditCalls > 0 {
+								lbl := fmt.Sprintf("编辑了 %d 次", stats.EditCalls)
+								if !zh {
+									if stats.EditCalls == 1 {
+										lbl = "1 edit"
+									} else {
+										lbl = fmt.Sprintf("%d edits", stats.EditCalls)
+									}
+								}
+								metaItem(nil, lbl, subtle)
+							}
+						} else if stats.EditedFiles > 0 {
+							lbl := fmt.Sprintf("编辑 %d 个文件", stats.EditedFiles)
+							if !zh {
+								lbl = fmt.Sprintf("Edited %d files", stats.EditedFiles)
+							}
+							metaItem(nil, lbl, subtle)
+						} else if stats.EditCalls > 0 {
 							lbl := fmt.Sprintf("编辑了 %d 次", stats.EditCalls)
 							if !zh {
 								if stats.EditCalls == 1 {
@@ -1511,64 +1652,71 @@ func (s *desktop) v1TurnSummary(p palette, t domain.Thread, v *sessionView, row 
 							}
 							metaItem(nil, lbl, subtle)
 						}
-					} else if stats.EditedFiles > 0 {
-						lbl := fmt.Sprintf("编辑 %d 个文件", stats.EditedFiles)
-						if !zh {
-							lbl = fmt.Sprintf("Edited %d files", stats.EditedFiles)
-						}
-						metaItem(nil, lbl, subtle)
-					} else if stats.EditCalls > 0 {
-						lbl := fmt.Sprintf("编辑了 %d 次", stats.EditCalls)
-						if !zh {
-							if stats.EditCalls == 1 {
-								lbl = "1 edit"
+						if stats.RealFailures > 0 {
+							if stats.FailuresFixed {
+								lbl := fmt.Sprintf("%d 次失败 · 已修复", stats.RealFailures)
+								if !zh {
+									lbl = fmt.Sprintf("%d failed · fixed", stats.RealFailures)
+								}
+								metaItem(kubai.RotateCw(), lbl, subtle)
 							} else {
-								lbl = fmt.Sprintf("%d edits", stats.EditCalls)
+								lbl := fmt.Sprintf("%d 次失败", stats.RealFailures)
+								if !zh {
+									lbl = fmt.Sprintf("%d failed", stats.RealFailures)
+								}
+								metaItem(kubai.X(), lbl, failure)
 							}
 						}
-						metaItem(nil, lbl, subtle)
-					}
-					if stats.RealFailures > 0 {
-						if stats.FailuresFixed {
-							lbl := fmt.Sprintf("%d 次失败 · 已修复", stats.RealFailures)
-							if !zh {
-								lbl = fmt.Sprintf("%d failed · fixed", stats.RealFailures)
+						if stats.Subagents > 0 && len(subItems) == 0 {
+							lbl := fmt.Sprintf("%d 个子智能体", stats.Subagents)
+							if stats.SubagentFailed > 0 {
+								lbl = fmt.Sprintf("子智能体 %d 个 · %d 失败", stats.Subagents, stats.SubagentFailed)
+							} else if !zh {
+								lbl = fmt.Sprintf("%d subagents", stats.Subagents)
 							}
-							metaItem(kubai.RotateCw(), lbl, subtle)
-						} else {
-							lbl := fmt.Sprintf("%d 次失败", stats.RealFailures)
-							if !zh {
-								lbl = fmt.Sprintf("%d failed", stats.RealFailures)
+							fg := s.palColor(subagentPanelAccent)
+							if stats.SubagentFailed > 0 {
+								fg = failure
 							}
-							metaItem(kubai.X(), lbl, failure)
+							metaItem(nil, lbl, fg)
 						}
-					}
-					if stats.Subagents > 0 && len(subItems) == 0 {
-						lbl := fmt.Sprintf("%d 个子智能体", stats.Subagents)
-						if stats.SubagentFailed > 0 {
-							lbl = fmt.Sprintf("子智能体 %d 个 · %d 失败", stats.Subagents, stats.SubagentFailed)
-						} else if !zh {
-							lbl = fmt.Sprintf("%d subagents", stats.Subagents)
+						if !row.isSegment && stats.ThoughtCount > 0 && stats.Steps == 0 {
+							s.thoughtCountChip(p, t.Runtime, row.key+"/thoughts", stats.ThoughtCount)
 						}
-						fg := s.palColor(subagentPanelAccent)
-						if stats.SubagentFailed > 0 {
-							fg = failure
-						}
-						metaItem(nil, lbl, fg)
-					}
-					if !row.isSegment && stats.ThoughtCount > 0 && stats.Steps == 0 {
-						s.thoughtCountChip(p, t.Runtime, row.key+"/thoughts", stats.ThoughtCount)
-					}
 
-				})
+					})
+				}
+				if hdrMetaSettle != nil {
+					ui.Row().Key(row.key+"/hdr-meta-reveal").Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true), metaWrapStyle).Children(renderMetaGroup)
+				} else {
+					renderMetaGroup()
+				}
 				ui.Show(func() bool { return !open() && segHint() != "" }, func() {
-					metaSep()
-					ui.Text(segHint).Key(row.key+"/live-sub").Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.SingleLine(true),
-						style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0)).
-						ContentTransition(traceTextMorph(reduceMotion, false))
+					hintReveal := style.Attr{}
+					if settle != nil {
+						hintReveal = ui.LiveOpacity(func() float32 {
+							raw := settle.Get()
+							if raw >= 0.999 {
+								return 1
+							}
+							return ui.EaseOut(clamp01((raw - 0.16) / 0.84))
+						})
+					}
+					ui.Row().Key(row.key+"/seg-hint-wrap").Style(style.Gap(6), style.Align(style.Center), style.Shrink(1), style.MinWidth(0), hintReveal).Children(func() {
+						metaSep()
+						ui.Text(segHint).Key(row.key+"/live-sub").Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.SingleLine(true),
+							style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0)).
+							ContentTransition(traceTextMorph(reduceMotion, false))
+					})
 				})
 				if fold != nil {
-					s.traceFoldChevron(fold)
+					if hdrMetaSettle != nil {
+						ui.Box().Key(row.key+"/chev-reveal").Style(style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), metaWrapStyle).Children(func() {
+							s.traceFoldChevron(fold)
+						})
+					} else {
+						s.traceFoldChevron(fold)
+					}
 				}
 			}
 
@@ -1602,6 +1750,30 @@ func (s *desktop) v1TurnSummary(p palette, t domain.Thread, v *sessionView, row 
 			s.turnSubagentsChip(p, row.key, subItems, subs)
 			s.turnHooks(v, row.key, row.hooks, false)
 			s.turnWarnings(p, row.key, row.warnings)
+			if settle != nil {
+				ui.Show(func() bool { return settle.Get() < 0.65 }, func() {
+					stopLbl := s.trPairSig("Interrupt", "中断")
+					ui.Row().Key(row.key+"/stop-ghost").Style(
+						style.Height(22), style.Padding(0, 6), style.Gap(4), style.Radius(7),
+						style.Align(style.Center), style.NoShrink(true),
+						ui.LiveOpacity(func() float32 { return 1 - ui.EaseOut(clamp01(settle.Get()/0.55)) }),
+						ui.LivePose(func() style.Transform {
+							k := traceSegmentEase(clamp01(settle.Get() / 0.65))
+							return style.Transform{X: 4 * k, Scale: 1 - 0.04*k, OriginX: style.Frac(1), OriginY: style.Frac(0.5)}
+						}),
+					).IgnoreInput(true).Children(func() {
+						ui.Box().Style(style.Height(16), style.Padding(0, 4.5), style.Radius(4), style.Align(style.Center),
+							style.Justify(style.Center), style.BorderWidth(1), s.palStyle(func(p palette) style.Attr {
+								return style.Of(style.Background(p.Surface.Alpha(0.85)), style.BorderColor(p.Border.Alpha(0.75)))
+							})).Children(func() {
+							ui.Text("Esc").Style(style.Font(func() string { return s.pal().CodeFont }), style.FontSize(9.5), style.FontWeight(540), style.SingleLine(true),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle.Alpha(0.85) })))
+						})
+						ui.Text(stopLbl).Style(style.FontSize(11.5), style.FontWeight(500), style.SingleLine(true),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+					})
+				})
+			}
 		})
 	}
 
@@ -1628,19 +1800,19 @@ func (s *desktop) traceSettlingIcon(row timelineRow, snap liveToolBarSnapshot, s
 			ui.Show(func() bool { return settle.Get() < 0.999 }, func() {
 				ui.Box().Key(row.key+"/ic-settle-out").Style(style.Position(style.Absolute), style.Top(0), style.Left(0),
 					style.Width(20), style.Height(22), style.Align(style.Center), style.Justify(style.Center),
-					ui.LiveOpacity(func() float32 { return 1 - ui.EaseOut(clamp01(settle.Get()*1.7)) }),
+					ui.LiveOpacity(func() float32 { return 1 - ui.EaseOut(clamp01(settle.Get()*1.55)) }),
 					ui.LivePose(func() style.Transform {
 						k := eased()
-						return style.Transform{Y: -12 * k, ScaleY: 1 - 0.25*k, OriginY: style.Frac(0.2)}
+						return style.Transform{Y: -7 * k, Scale: 1 - 0.08*k, OriginX: style.Frac(0.5), OriginY: style.Frac(0.5)}
 					})).IgnoreInput(true).Children(func() {
 					ui.Icon(outIcon).Style(style.FontSize(12.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.RunAccent.Alpha(0.85) })), style.NoShrink(true))
 				})
 			})
 			ui.Box().Key(row.key+"/ic-settle-in").Style(style.Width(20), style.Height(22), style.Align(style.Center), style.Justify(style.Center),
-				ui.LiveOpacity(func() float32 { return ui.EaseOut(clamp01(settle.Get() * 1.45)) }),
+				ui.LiveOpacity(func() float32 { return ui.EaseOut(clamp01((settle.Get() - 0.08) / 0.92)) }),
 				ui.LivePose(func() style.Transform {
 					k := eased()
-					return style.Transform{Y: 12 * (1 - k), ScaleY: 0.75 + 0.25*k, OriginY: style.Frac(0.8)}
+					return style.Transform{Y: 7 * (1 - k), Scale: 0.92 + 0.08*k, OriginX: style.Frac(0.5), OriginY: style.Frac(0.5)}
 				})).Children(func() {
 				ui.Icon(s.segmentLeadIcon(row.folded)).Style(style.FontSize(12.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })), style.NoShrink(true))
 			})
@@ -1784,10 +1956,15 @@ func (s *desktop) v1InterruptedBar(p palette, t domain.Thread, v *sessionView, r
 
 // v1SubagentAvatar shows the executor mark with a running ring or a settled status badge.
 func v1SubagentAvatar[P paletteValue, B ui.BoolValue](pal P, key, executor string, info subagentInfo, size float32, reduceMotion B) {
+	v1SubagentAvatarSettling(pal, key, executor, info, size, reduceMotion, nil)
+}
+
+func v1SubagentAvatarSettling[P paletteValue, B ui.BoolValue](pal P, key, executor string, info subagentInfo, size float32, reduceMotion B, settle *ui.Animated) {
 	palFn := func() palette { return readPalette(pal) }
 	rm := func() bool { return readBool(reduceMotion) }
 	live := info.IsRunning
 	wrap := ui.Box().Key(key).Style(style.Width(size), style.Height(size)).Style(style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true))
+	const ringPeriod = int64(900 * time.Millisecond)
 	if live {
 		if _, ok := any(pal).(func() palette); ok {
 			ui.Effect(func() {
@@ -1801,7 +1978,6 @@ func v1SubagentAvatar[P paletteValue, B ui.BoolValue](pal P, key, executor strin
 				wrap.Repaint()
 			})
 		}
-		const ringPeriod = int64(900 * time.Millisecond)
 		wrap.DrawOver(func(pt *ui.Painter, r ui.Rect) {
 			p := ui.Untrack(palFn)
 			var angle float64
@@ -1823,6 +1999,37 @@ func v1SubagentAvatar[P paletteValue, B ui.BoolValue](pal P, key, executor strin
 			}
 			pt.StrokePolyline(pts[:], 1.6, p.RunAccent)
 		})
+	} else if settle != nil {
+		ui.Watch(settle.Get, func(_, _ float32) {
+			if wrap.Valid() {
+				wrap.Repaint()
+			}
+		})
+		wrap.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			raw := settle.Peek()
+			if raw >= 0.65 {
+				return
+			}
+			fade := 1 - ui.EaseOut(clamp01(raw/0.58))
+			if fade <= 0.005 {
+				return
+			}
+			p := ui.Untrack(palFn)
+			ns := ((pt.Now().UnixNano() % ringPeriod) + ringPeriod) % ringPeriod
+			angle := float64(ns) / float64(ringPeriod) * 2 * math.Pi
+			cx := r.X + r.W*0.5
+			cy := r.Y + r.H*0.5
+			rad := min(r.W, r.H)*0.5 - 1.1
+			pt.Border(ui.Rect{X: cx - rad, Y: cy - rad, W: rad * 2, H: rad * 2}, p.RunAccent.Alpha(0.20*fade), 1.4, rad)
+			const segs = 16
+			var pts [segs + 1][2]float32
+			startA := angle - math.Pi*0.5
+			for i := 0; i <= segs; i++ {
+				a := startA + (math.Pi*0.55)*float64(i)/float64(segs)
+				pts[i] = [2]float32{cx + float32(math.Cos(a))*rad, cy + float32(math.Sin(a))*rad}
+			}
+			pt.StrokePolyline(pts[:], 1.6, p.RunAccent.Alpha(fade))
+		})
 	}
 
 	wrap.Children(func() {
@@ -1833,7 +2040,34 @@ func v1SubagentAvatar[P paletteValue, B ui.BoolValue](pal P, key, executor strin
 			})
 			return
 		}
-		ui.Box().Style(style.Width(coreSz), style.Height(coreSz)).Style(style.Radius(coreSz*0.30), style.Align(style.Center), style.Justify(style.Center), style.Background(func() style.Color { return palFn().SurfaceRaised }), style.BorderWidth(1), style.BorderColor(func() style.Color { return palFn().BorderSubtle })).Children(func() {
+		coreStyle := style.Of(
+			style.Width(coreSz), style.Height(coreSz),
+			style.Align(style.Center), style.Justify(style.Center),
+			style.BorderWidth(1),
+		)
+		if settle != nil {
+			coreStyle = style.Of(
+				coreStyle,
+				style.Radius(func() float32 {
+					k := traceSegmentEase(settle.Get())
+					return coreSz*(0.5-0.20*k)
+				}),
+				style.Background(func() style.Color {
+					return palFn().SurfaceRaised.Alpha(traceSegmentEase(settle.Get()))
+				}),
+				style.BorderColor(func() style.Color {
+					return palFn().BorderSubtle.Alpha(traceSegmentEase(settle.Get()))
+				}),
+			)
+		} else {
+			coreStyle = style.Of(
+				coreStyle,
+				style.Radius(coreSz*0.30),
+				style.Background(func() style.Color { return palFn().SurfaceRaised }),
+				style.BorderColor(func() style.Color { return palFn().BorderSubtle }),
+			)
+		}
+		ui.Box().Style(coreStyle).Children(func() {
 			runtimeLogo(executor, coreSz*0.66)
 		})
 
@@ -1852,7 +2086,33 @@ func v1SubagentAvatar[P paletteValue, B ui.BoolValue](pal P, key, executor strin
 			bgCol = func() style.Color { return palFn().OkText }
 			ic = kubai.Check()
 		}
-		ui.Box().Style(style.Position(style.Absolute), style.Bottom(-1), style.Right(-1), style.Radius(badgeSz*0.5), style.Align(style.Center), style.Justify(style.Center), style.Background(bgCol), style.BorderWidth(1), style.BorderColor(func() style.Color { return palFn().PanelOpaque })).Style(style.Width(badgeSz), style.Height(badgeSz)).
+		badgeStyle := style.Of(
+			style.Position(style.Absolute), style.Bottom(-1), style.Right(-1),
+			style.Radius(badgeSz*0.5), style.Align(style.Center), style.Justify(style.Center),
+			style.Background(bgCol), style.BorderWidth(1), style.BorderColor(func() style.Color { return palFn().PanelOpaque }),
+			style.Width(badgeSz), style.Height(badgeSz),
+		)
+		if settle != nil {
+			badgeStyle = style.Of(
+				badgeStyle,
+				ui.LiveOpacity(func() float32 {
+					raw := settle.Get()
+					if raw >= 0.999 {
+						return 1
+					}
+					return ui.EaseOut(clamp01((raw - 0.14) / 0.86))
+				}),
+				ui.LivePose(func() style.Transform {
+					raw := settle.Get()
+					if raw >= 0.999 {
+						return style.Transform{}
+					}
+					k := traceSegmentEase(clamp01((raw - 0.10) / 0.90))
+					return style.Transform{Scale: 0.55 + 0.45*k, OriginX: style.Frac(0.5), OriginY: style.Frac(0.5)}
+				}),
+			)
+		}
+		ui.Box().Style(badgeStyle).
 			Children(func() {
 				ui.Icon(ic).Style(style.Width(badgeSz*0.65), style.Height(badgeSz*0.65)).Style(style.FontSize(badgeSz*0.65), style.TextColor(style.Hex("#FFFFFF")), style.NoShrink(true))
 			})

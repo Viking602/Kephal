@@ -243,6 +243,7 @@ type screen struct {
 	style                 Style
 	defaultColors         DefaultColors
 	title                 string
+	loc                   locationTracker
 	visible               bool
 	cursorShape           int
 	wrap, origin, insert  bool
@@ -421,6 +422,9 @@ func (s *screen) lineFeed(reverse bool) {
 		}
 		return
 	}
+	if !s.altActive {
+		s.observeCompletedLine(b.lines[b.row])
+	}
 	if b.row == b.bottom {
 		if b.top == 0 && b.bottom == len(b.lines)-1 {
 			s.scrollUpOne(b)
@@ -593,6 +597,9 @@ func (s *screen) writeASCII(data []byte) int {
 		}
 		// Consume \r\n directly inside the ASCII loop so multi-line output never bounces out.
 		if !newlineMode && at+1 < len(data) && data[at] == '\r' && data[at+1] == '\n' {
+			if !s.altActive {
+				s.observeCompletedLine(l)
+			}
 			b.col, b.pending, haveLast = 0, false, false
 			if b.row == b.bottom {
 				if b.top == 0 && b.bottom == len(b.lines)-1 {
@@ -662,6 +669,9 @@ func (s *screen) writeStandaloneUTF8(data []byte) int {
 				b.pending = true
 			}
 			if !newlineMode && at+1 < len(data) && data[at] == '\r' && data[at+1] == '\n' {
+				if !s.altActive {
+					s.observeCompletedLine(l)
+				}
 				b.col, b.pending, haveLast = 0, false, false
 				if b.row == b.bottom {
 					if b.top == 0 && b.bottom == len(b.lines)-1 {
@@ -741,6 +751,9 @@ func (s *screen) writeStandaloneUTF8(data []byte) int {
 		}
 		at += sz
 		if !newlineMode && at+1 < len(data) && data[at] == '\r' && data[at+1] == '\n' {
+			if !s.altActive {
+				s.observeCompletedLine(l)
+			}
 			b.col, b.pending, haveLast = 0, false, false
 			if b.row == b.bottom {
 				if b.top == 0 && b.bottom == len(b.lines)-1 {

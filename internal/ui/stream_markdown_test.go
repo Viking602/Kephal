@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"image"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +14,112 @@ import (
 	"github.com/egoist/mygo/ui"
 	"kephal/internal/domain"
 )
+
+// Measure glyph ink after layout. A typewriter that merely publishes longer
+// strings would pass the pacing tests while drawing every new glyph opaque.
+func TestAssistantStreamFadesOnlyNewInk(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Appearance = "light"
+	thread, _ := s.current()
+	e := domain.Entry{ID: "ink-test", Kind: "assistant", RunID: "ink-run", Title: "Codex"}
+	s.snapshot.Runs = []domain.Run{{ID: e.RunID, ThreadID: thread.ID, State: domain.Running}}
+	v := s.session(thread.ID)
+	mounted := ui.NewSignal(true)
+	source, done := v.entryTextSig(e.ID, ""), v.entryDoneSig(e.ID, false)
+	tt, c := newUITesterWithContext(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#FFFFFF"))).Children(func() {
+			ui.Show(mounted.Get, func() {
+				s.assistantEntry(func() domain.Thread { return thread }, v, func() timelineRow { return timelineRow{entry: e, isStreaming: true} })
+			})
+		})
+	}, 400, 150)
+	tt.Advance(500 * time.Millisecond)
+	ink := func(img *image.RGBA, label string) int {
+		t.Helper()
+		r, ok := tt.Find(label)
+		if !ok || r.Empty() {
+			t.Fatalf("missing glyph bounds for %q, text %v", label, tt.Texts())
+		}
+		total := 0
+		for y := int(r.Y); y < int(r.Y+r.H); y++ {
+			for x := int(r.X); x < int(r.X+r.W); x++ {
+				total += 255 - int(img.RGBAAt(x, y).R)
+			}
+		}
+		return total
+	}
+	verifyFade := func(label string) {
+		t.Helper()
+		first := tt.Image()
+		tt.Advance(50 * time.Millisecond)
+		middle := tt.Image()
+		tt.Advance(350 * time.Millisecond)
+		start, mid, end := ink(first, label), ink(middle, label), ink(tt.Image(), label)
+		if !(start < mid && mid < end && end > 0) {
+			t.Fatalf("%q ink must fade in after it already occupies its final position: %d, %d, %d", label, start, mid, end)
+		}
+	}
+	c.Post(func() { source.Set("春") })
+	tt.Frame()
+	verifyFade("春")
+	oldInk := ink(tt.Image(), "春")
+	c.Post(func() { mounted.Set(false) })
+	tt.Frame()
+	c.Post(func() { mounted.Set(true) })
+	tt.Frame()
+	if got := ink(tt.Image(), "春"); got != oldInk {
+		t.Fatalf("remount replayed old ink: %d, want %d", got, oldInk)
+	}
+	c.Post(func() {
+		source.Set("春\n\nInk")
+		done.Set(true)
+	})
+	tt.Advance(16 * time.Millisecond)
+	if !v.entryRevealing[e.ID] {
+		t.Fatal("last chunk reported finished before its ink settled")
+	}
+	verifyFade("Ink")
+	if ink(tt.Image(), "春") != oldInk || v.entryRevealing[e.ID] || tt.FrameRequested() {
+		t.Fatal("settled stream must retain earlier ink and stop requesting frames")
+	}
+}
+
+func TestAssistantInkFollowsDisplayRefresh(t *testing.T) {
+	for _, hz := range []int{60, 120, 240} {
+		t.Run(fmt.Sprintf("%dHz", hz), func(t *testing.T) {
+			s := demoDesktop()
+			thread, _ := s.current()
+			e := domain.Entry{ID: "ink", Kind: "assistant", RunID: "refresh", Title: "Codex"}
+			s.snapshot.Runs = []domain.Run{{ID: e.RunID, ThreadID: thread.ID, State: domain.Running}}
+			v := s.session(thread.ID)
+			source := v.entryTextSig(e.ID, "")
+			rec := ui.NewRecorder(func() {
+				s.assistantEntry(func() domain.Thread { return thread }, v, func() timelineRow { return timelineRow{entry: e, isStreaming: true} })
+			}, ui.RecorderOptions{Width: 400, Height: 150, FrameRate: float64(hz)})
+			t.Cleanup(rec.Close)
+			rec.Frame(0, nil)
+			rec.Frame(time.Second, func() { source.Set("春") })
+			var previous uint8
+			// In the first 100ms each refresh must move the glyph's actual ink.
+			for frame := 1; frame <= hz/10; frame++ {
+				elapsed := time.Duration(frame) * time.Second / time.Duration(hz)
+				scene := rec.Frame(time.Second+elapsed, nil)
+				var alpha uint8
+				for _, glyph := range scene.Glyphs {
+					alpha = max(alpha, glyph.Color.A)
+				}
+				if alpha <= previous {
+					t.Fatalf("ink at frame %d did not advance: %d -> %d", frame, previous, alpha)
+				}
+				previous = alpha
+			}
+			rec.Frame(2*time.Second, nil)
+			if rec.Animating() {
+				t.Fatal("caught-up text still requests frames while waiting for the next chunk")
+			}
+		})
+	}
+}
 
 func TestStreamingTimelineReusesRowsUntilStructureChanges(t *testing.T) {
 	s := demoDesktop()
@@ -609,8 +716,8 @@ func TestScrolledMarkdownDoesNotReplayRevealOnRemount(t *testing.T) {
 	if !tt.HasText("等待结果返回。") {
 		t.Fatalf("expected initial live assistant message fully revealed, texts=%v", tt.Texts())
 	}
-	if !s.markdownStreamState(thID, entry.ID+"/md").seenBefore {
-		t.Fatal("expected persistent stream state to record the revealed message")
+	if !s.markdownStreamState(thID, entry.ID+"/md").mounted {
+		t.Fatal("expected the live Markdown renderer to be mounted")
 	}
 
 	// 2. Scroll far up so ui.List unmounts the bottom live assistant row!

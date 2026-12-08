@@ -21,7 +21,25 @@ type Reveal struct {
 	// Fade is how long text takes to fade in: 300 ms when zero, none when
 	// negative, nor when the desktop asks for less motion.
 	Fade time.Duration
+	// SettledPrefix is the byte length already visible before a stream
+	// mounted or resumed. A source restoring a snapshot can advance it
+	// when publishing that snapshot. Later appends still fade normally.
+	SettledPrefix int
+	// Restore optionally seeds the initial shown prefix and any in-flight
+	// fade marks from a previous view instance so remounting a live row
+	// continues fading new ink seamlessly without snapping or replaying.
+	Restore *RevealSnapshot
 }
+
+// RevealSnapshot captures a view's revealed prefix and in-flight fade marks.
+type RevealSnapshot struct {
+	src   string
+	shown int
+	marks []revealMark
+}
+
+// ShownBytes returns the byte length already laid out when the snapshot was taken.
+func (s RevealSnapshot) ShownBytes() int { return s.shown }
 
 // RevealUnit is what Reveal shows at a time.
 type RevealUnit uint8
@@ -44,6 +62,9 @@ const (
 	ByParagraph
 	// AtOnce shows text as it comes, without pacing.
 	AtOnce
+	// ByChunk fades each append as a unit. The source controls the pace
+	// and can publish a complete Markdown link or table row atomically.
+	ByChunk
 )
 
 // DefaultReveal is the Reveal of Stream without Options.Reveal.
@@ -60,7 +81,6 @@ type revealState struct {
 	carry     float64
 	last      time.Time
 	marks     []revealMark
-	fade      time.Duration
 }
 
 // revealMark notes that the source from at on showed at time t.
@@ -80,8 +100,30 @@ func (rs *revealState) step(now time.Time, src string, streaming bool, r *Reveal
 	edited := rs.shown > len(src) || !strings.HasPrefix(src, rs.src[:rs.shown])
 	pending := rs.revealing && rs.shown < len(rs.src) && !edited
 	rs.src = src
-	if !streaming && !pending || r.Unit == AtOnce || edited {
+	if r.Unit == AtOnce || edited {
+		rs.marks = rs.marks[:0]
 		rs.shown, rs.last, rs.revealing = len(src), now, streaming
+		return rs.shown, false
+	}
+	if r.SettledPrefix > 0 {
+		settled := min(r.SettledPrefix, len(src))
+		for settled < len(src) && !utf8.RuneStart(src[settled]) {
+			settled++
+		}
+		rs.shown = max(rs.shown, settled)
+		for len(rs.marks) > 0 && rs.marks[0].at < settled {
+			rs.marks = rs.marks[1:]
+		}
+	}
+	if r.Unit == ByChunk {
+		if rs.shown < len(src) {
+			rs.marks = append(rs.marks, revealMark{rs.shown, now})
+		}
+		rs.shown, rs.last, rs.revealing = len(src), now, streaming
+		return rs.shown, false
+	}
+	if !streaming && !pending {
+		rs.shown, rs.last, rs.revealing = len(src), now, false
 		return rs.shown, false
 	}
 	rs.revealing = true
@@ -203,7 +245,18 @@ func unitEnd(src string, i, limit int, u RevealUnit) int {
 	return -1
 }
 
-func (rs *revealState) fadeAt(now time.Time, reduceMotion bool, r *Reveal) func(src int) float32 {
+// A fadeRun returns the opacity at src and the end of that run, up to limit.
+type fadeRun func(src, limit int) (float32, int)
+
+func (f fadeRun) opacity(src int) float32 {
+	if f == nil {
+		return 1
+	}
+	a, _ := f(src, src+1)
+	return a
+}
+
+func (rs *revealState) fadeAt(now time.Time, reduceMotion bool, r *Reveal) fadeRun {
 	if r == nil {
 		r = &DefaultReveal
 	}
@@ -221,11 +274,10 @@ func (rs *revealState) fadeAt(now time.Time, reduceMotion bool, r *Reveal) func(
 		rs.marks = rs.marks[:0]
 		return nil
 	}
-	rs.fade = fade
 	marks := rs.marks
-	return func(src int) float32 {
+	return func(src, limit int) (float32, int) {
 		if src < marks[0].at {
-			return 1
+			return 1, min(limit, marks[0].at)
 		}
 		// The last mark at or before src.
 		lo, hi := 0, len(marks)
@@ -239,15 +291,21 @@ func (rs *revealState) fadeAt(now time.Time, reduceMotion bool, r *Reveal) func(
 		}
 		age := now.Sub(marks[lo-1].t)
 		a := float32(age) / float32(fade)
-		// Quantized, so that the spans of text alike stay one.
-		return min(1, float32(int(easeOut(a)*16))/16)
+		if lo < len(marks) {
+			limit = min(limit, marks[lo].at)
+		}
+		return easeOut(a), limit
 	}
 }
 
 func easeOut(t float32) float32 {
 	t = min(max(t, 0), 1)
+	// Silk-bloom ink curve: soft S-curve entry so newly revealed tokens float in
+	// gently from whisper-low opacity instead of popping hard on the first frames.
+	smooth := t * t * (3 - 2*t)
 	u := 1 - t
-	return 1 - u*u*u
+	quadOut := 1 - u*u
+	return 0.65*smooth + 0.35*quadOut
 }
 
 // fading reports whether text still fades in.

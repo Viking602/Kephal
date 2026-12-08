@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -47,9 +48,11 @@ type providerProxy struct {
 	token              string
 	getSettings        func() domain.RuntimeSettings
 	homeDir            string
-	codexOAuthUpstream string
-	codexAPIUpstream   string
-	client             *http.Client
+	codexOAuthUpstream   string
+	codexAPIUpstream     string
+	client               *http.Client
+	oauthMgr             *openCodeOAuthManager
+	responsesCompatCache map[string]bool
 }
 
 func newProviderProxy(getSettings func() domain.RuntimeSettings, homeDir string) (*providerProxy, error) {
@@ -134,6 +137,7 @@ func (a *App) ensureProviderProxy() (baseURL, token string) {
 		slog.Warn("failed to start local provider proxy; falling back to direct endpoints", "error", err)
 		return "", ""
 	}
+	px.oauthMgr = a.openCodeOAuth
 	a.proxyMu.Lock()
 	if a.proxyClosed || a.providerProxy != nil {
 		current := a.providerProxy
@@ -165,6 +169,20 @@ func (p *providerProxy) authorize(r *http.Request) bool {
 	if hdr := strings.TrimSpace(r.Header.Get(proxyTokenHeader)); hdr != "" {
 		if subtle.ConstantTimeCompare([]byte(hdr), want) == 1 {
 			return true
+		}
+	}
+	for _, keyHdr := range []string{"x-api-key", "x-goog-api-key"} {
+		if hdr := strings.TrimSpace(r.Header.Get(keyHdr)); hdr != "" {
+			if subtle.ConstantTimeCompare([]byte(hdr), want) == 1 {
+				return true
+			}
+		}
+	}
+	if r.URL != nil {
+		if qk := strings.TrimSpace(r.URL.Query().Get("key")); qk != "" {
+			if subtle.ConstantTimeCompare([]byte(qk), want) == 1 {
+				return true
+			}
 		}
 	}
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(auth), "bearer ") {
@@ -212,8 +230,12 @@ func (p *providerProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleCodexResponsesProxy(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_kephal/codex-chat/"):
 		p.handleCodexChatBridge(w, r)
+	case strings.HasPrefix(r.URL.Path, "/_kephal/codex-provider/"):
+		p.handleCodexResponsesCompatProxy(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_kephal/dim-tier/"):
 		p.handleDimTierProxy(w, r)
+	case strings.HasPrefix(r.URL.Path, "/_kephal/provider/"):
+		p.handleCustomProviderProxy(w, r)
 	default:
 		writeProxyJSONError(w, http.StatusNotFound, "unknown proxy route")
 	}
@@ -508,7 +530,14 @@ func (p *providerProxy) handleDimTierProxy(w http.ResponseWriter, r *http.Reques
 		targetURL += "?" + r.URL.RawQuery
 	}
 
-	var bodyReader io.Reader = r.Body
+	upAuth, authErr := p.resolveProviderUpstreamAuth(r.Context(), prov, settings.ConfigFor("dim").Env, "dim", "")
+	if authErr != nil {
+		writeProxyJSONError(w, http.StatusUnauthorized, authErr.Error())
+		return
+	}
+
+	var bodyBytes []byte
+	var hasBodyBytes bool
 	if r.Method == http.MethodPost {
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 		if err != nil {
@@ -522,32 +551,240 @@ func (p *providerProxy) handleDimTierProxy(w http.ResponseWriter, r *http.Reques
 				raw = encoded
 			}
 		}
-		bodyReader = bytes.NewReader(raw)
+		bodyBytes, hasBodyBytes = raw, true
 	}
 
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bodyReader)
-	if err != nil {
-		writeProxyJSONError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	copySafeForwardHeaders(upReq.Header, r.Header)
-	apiKey := agent.ResolveAPIKeyRef(prov.APIKey, envVarsAsStrings(settings.ConfigFor("dim").Env))
-	if domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie {
-		apiKey = domain.ResolveMagpieAuthToken(apiKey, "dim")
-	}
-	if apiKey != "" {
-		upReq.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	for hk, hv := range prov.Headers {
-		if kk, vv := strings.TrimSpace(hk), strings.TrimSpace(hv); kk != "" && vv != "" && !strings.EqualFold(kk, "authorization") {
-			upReq.Header.Set(kk, vv)
+	sendDim := func(auth resolvedUpstreamAuth) (*http.Response, error) {
+		var bodyReader io.Reader = r.Body
+		if hasBodyBytes {
+			bodyReader = bytes.NewReader(bodyBytes)
 		}
+		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bodyReader)
+		if err != nil {
+			return nil, err
+		}
+		copySafeForwardHeaders(upReq.Header, r.Header)
+		applyProviderUpstreamAuth(upReq.Header, auth, prov, targetURL)
+		return p.do(upReq)
 	}
 
-	resp, err := p.do(upReq)
+	resp, err := sendDim(upAuth)
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadGateway, "upstream DimAgent request failed: "+err.Error())
 		return
+	}
+	if resp.StatusCode == http.StatusUnauthorized && upAuth.IsOAuth && (hasBodyBytes || r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		if refreshed, rerr := p.resolveProviderUpstreamAuth(r.Context(), prov, settings.ConfigFor("dim").Env, "dim", upAuth.Bearer); rerr == nil && refreshed.Bearer != "" {
+			_ = resp.Body.Close()
+			resp, err = sendDim(refreshed)
+			if err != nil {
+				writeProxyJSONError(w, http.StatusBadGateway, "upstream DimAgent request failed: "+err.Error())
+				return
+			}
+		}
+	}
+	defer resp.Body.Close()
+
+	copyResponseHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	streamCopyWithFlush(w, resp.Body)
+}
+
+type resolvedUpstreamAuth struct {
+	Bearer  string
+	OrgID   string
+	IsOAuth bool
+}
+
+func (p *providerProxy) resolveProviderUpstreamAuth(ctx context.Context, prov domain.CustomModelProvider, rtEnv []domain.EnvVar, rtName, staleBearer string) (resolvedUpstreamAuth, error) {
+	if prov.UsesOAuth() {
+		if p.oauthMgr == nil {
+			return resolvedUpstreamAuth{IsOAuth: true}, errors.New("OpenCode OAuth is not available")
+		}
+		tok, orgID, err := p.oauthMgr.ResolveBearerToken(ctx, prov.ID, prov.BaseURL, staleBearer)
+		if err != nil {
+			return resolvedUpstreamAuth{IsOAuth: true}, err
+		}
+		return resolvedUpstreamAuth{Bearer: tok, OrgID: orgID, IsOAuth: true}, nil
+	}
+	apiKey := agent.ResolveAPIKeyRef(prov.APIKey, envVarsAsStrings(rtEnv))
+	if domain.NormalizeProviderAPI(prov.API) == domain.ProviderAPIMagpie {
+		apiKey = domain.ResolveMagpieAuthToken(apiKey, rtName)
+	}
+	return resolvedUpstreamAuth{Bearer: apiKey}, nil
+}
+
+func applyProviderUpstreamAuth(hdr http.Header, auth resolvedUpstreamAuth, prov domain.CustomModelProvider, targetURL string) {
+	if auth.IsOAuth {
+		hdr.Del("x-api-key")
+		hdr.Del("x-goog-api-key")
+		if auth.Bearer != "" {
+			hdr.Set("Authorization", "Bearer "+auth.Bearer)
+		}
+		if auth.OrgID != "" {
+			hdr.Set("x-opencode-org-id", auth.OrgID)
+		}
+	} else if auth.Bearer != "" {
+		hdr.Set("Authorization", "Bearer "+auth.Bearer)
+	}
+	if domain.IsOpenCodeHostURL(targetURL) && strings.TrimSpace(hdr.Get("User-Agent")) == "" {
+		hdr.Set("User-Agent", magpieClientUserAgent)
+	}
+	for hk, hv := range prov.Headers {
+		kk, vv := strings.TrimSpace(hk), strings.TrimSpace(hv)
+		if kk == "" || vv == "" {
+			continue
+		}
+		if auth.IsOAuth && (strings.EqualFold(kk, "authorization") || strings.EqualFold(kk, "x-opencode-org-id")) {
+			continue
+		}
+		if !auth.IsOAuth && auth.Bearer != "" && strings.EqualFold(kk, "authorization") {
+			continue
+		}
+		hdr.Set(kk, vv)
+	}
+}
+
+func resolveUpstreamBaseForWireAPI(prov domain.CustomModelProvider, wireAPI domain.ProviderAPI) string {
+	normWire := domain.NormalizeProviderAPI(wireAPI)
+	switch domain.NormalizeProviderAPI(prov.API) {
+	case domain.ProviderAPIMulti:
+		eps := domain.ResolveMultiProtocolURLs(prov)
+		if u := strings.TrimRight(strings.TrimSpace(eps[normWire]), "/"); u != "" {
+			return u
+		}
+	case domain.ProviderAPIMagpie:
+		root := domain.MagpieBaseRootURL(prov.BaseURL)
+		if root != "" {
+			switch normWire {
+			case domain.ProviderAPIOpenAIResponses, domain.ProviderAPIOpenAICompletions:
+				return root + "/v1"
+			case domain.ProviderAPIAnthropic:
+				return root
+			case domain.ProviderAPIGoogle:
+				return root + "/v1beta"
+			}
+		}
+	}
+	return strings.TrimRight(strings.TrimSpace(prov.BaseURL), "/")
+}
+
+// --- Route 5: Universal Custom Provider OAuth / Auth Proxy (`/_kephal/provider/{providerID}/{wireAPI}/...`) ---
+// Routes OAuth-authenticated custom providers (such as OpenCode Go OAuth) for Claude Code,
+// Pi, DimAgent, and any other runtime through Kephal's local loopback proxy so short-lived
+// rotating OAuth tokens are refreshed transparently without ever writing tokens to subprocess configs.
+func (p *providerProxy) handleCustomProviderProxy(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/_kephal/provider/")
+	provID, afterProv, ok := strings.Cut(rest, "/")
+	if !ok {
+		writeProxyJSONError(w, http.StatusBadRequest, "missing provider id or protocol")
+		return
+	}
+	wireRaw, subPath, _ := strings.Cut(afterProv, "/")
+	provID = domain.SanitizeProviderSlug(provID)
+	if provID == "" || strings.TrimSpace(wireRaw) == "" {
+		writeProxyJSONError(w, http.StatusBadRequest, "invalid provider id or protocol")
+		return
+	}
+	wireAPI := domain.NormalizeProviderAPI(domain.ProviderAPI(wireRaw))
+	if domain.IsMultiProtocolProviderAPI(wireAPI) {
+		writeProxyJSONError(w, http.StatusBadRequest, "concrete wire protocol is required")
+		return
+	}
+
+	settings := p.getSettings()
+	var prov domain.CustomModelProvider
+	found := false
+	for _, cand := range settings.ModelProviders {
+		if domain.IsUnsupportedProviderAPI(cand.API) {
+			continue
+		}
+		norm := cand.Clone()
+		if norm.Enabled && strings.EqualFold(norm.ID, provID) {
+			prov = norm
+			found = true
+			break
+		}
+	}
+	if !found || prov.BaseURL == "" {
+		writeProxyJSONError(w, http.StatusNotFound, fmt.Sprintf("custom provider %q is not enabled or not configured", provID))
+		return
+	}
+
+	upstreamBase := resolveUpstreamBaseForWireAPI(prov, wireAPI)
+	if upstreamBase == "" {
+		writeProxyJSONError(w, http.StatusBadGateway, fmt.Sprintf("provider %q has no endpoint for protocol %q", provID, wireAPI))
+		return
+	}
+	if wireAPI == domain.ProviderAPIAnthropic {
+		upstreamBase = domain.NormalizeAnthropicSDKBaseURL(upstreamBase)
+	}
+
+	subPath = "/" + strings.TrimLeft(subPath, "/")
+	targetURL := upstreamBase + subPath
+	if r.URL.RawQuery != "" {
+		if q, err := url.ParseQuery(r.URL.RawQuery); err == nil {
+			if qk := strings.TrimSpace(q.Get("key")); qk != "" && subtle.ConstantTimeCompare([]byte(qk), []byte(p.token)) == 1 {
+				q.Del("key")
+			}
+			if encoded := q.Encode(); encoded != "" {
+				targetURL += "?" + encoded
+			}
+		} else {
+			targetURL += "?" + r.URL.RawQuery
+		}
+	}
+
+	upAuth, authErr := p.resolveProviderUpstreamAuth(r.Context(), prov, nil, "", "")
+	if authErr != nil {
+		writeProxyJSONError(w, http.StatusUnauthorized, authErr.Error())
+		return
+	}
+
+	var bufferedBody []byte
+	canRetry := r.Method == http.MethodGet || r.Method == http.MethodHead
+	if upAuth.IsOAuth && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, maxResponsesProxyBodyBytes+1))
+		if err != nil {
+			writeProxyJSONError(w, http.StatusBadRequest, "failed to read request body: "+err.Error())
+			return
+		}
+		if len(raw) > maxResponsesProxyBodyBytes {
+			writeProxyJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds 64 MiB proxy limit")
+			return
+		}
+		bufferedBody = raw
+		canRetry = true
+	}
+
+	sendReq := func(auth resolvedUpstreamAuth) (*http.Response, error) {
+		var bodyReader io.Reader = r.Body
+		if bufferedBody != nil {
+			bodyReader = bytes.NewReader(bufferedBody)
+		}
+		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bodyReader)
+		if err != nil {
+			return nil, err
+		}
+		copySafeForwardHeaders(upReq.Header, r.Header)
+		applyProviderUpstreamAuth(upReq.Header, auth, prov, targetURL)
+		return p.do(upReq)
+	}
+
+	resp, err := sendReq(upAuth)
+	if err != nil {
+		writeProxyJSONError(w, http.StatusBadGateway, "upstream provider request failed: "+err.Error())
+		return
+	}
+	if resp.StatusCode == http.StatusUnauthorized && upAuth.IsOAuth && canRetry {
+		if refreshed, rerr := p.resolveProviderUpstreamAuth(r.Context(), prov, nil, "", upAuth.Bearer); rerr == nil && refreshed.Bearer != "" {
+			_ = resp.Body.Close()
+			resp, err = sendReq(refreshed)
+			if err != nil {
+				writeProxyJSONError(w, http.StatusBadGateway, "upstream provider request failed: "+err.Error())
+				return
+			}
+		}
 	}
 	defer resp.Body.Close()
 
@@ -590,11 +827,16 @@ func (p *providerProxy) handleCodexChatBridge(w http.ResponseWriter, r *http.Req
 		upstreamBase = strings.TrimRight(effURL, "/")
 	}
 
-	apiKey := agent.ResolveAPIKeyRef(prov.APIKey, envVarsAsStrings(settings.ConfigFor("codex").Env))
+	codexEnv := settings.ConfigFor("codex").Env
+	upAuth, authErr := p.resolveProviderUpstreamAuth(r.Context(), prov, codexEnv, "codex", "")
+	if authErr != nil {
+		writeProxyJSONError(w, http.StatusUnauthorized, authErr.Error())
+		return
+	}
 	subPath = "/" + strings.TrimLeft(subPath, "/")
 
 	if r.Method == http.MethodPost && (subPath == "/responses" || subPath == "/v1/responses") {
-		p.handleResponsesOverChatCompletions(w, r, prov, upstreamBase, apiKey)
+		p.handleResponsesOverChatCompletions(w, r, prov, upstreamBase, codexEnv, upAuth)
 		return
 	}
 
@@ -603,27 +845,29 @@ func (p *providerProxy) handleCodexChatBridge(w http.ResponseWriter, r *http.Req
 	if r.URL.RawQuery != "" {
 		targetURL += "?" + r.URL.RawQuery
 	}
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
-	if err != nil {
-		writeProxyJSONError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	copySafeForwardHeaders(upReq.Header, r.Header)
-	if apiKey != "" {
-		upReq.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	if domain.IsOpenCodeHostURL(targetURL) && upReq.Header.Get("User-Agent") == "" {
-		upReq.Header.Set("User-Agent", magpieClientUserAgent)
-	}
-	for hk, hv := range prov.Headers {
-		if hk != "" && hv != "" {
-			upReq.Header.Set(hk, hv)
+	sendDirect := func(auth resolvedUpstreamAuth) (*http.Response, error) {
+		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
+		if err != nil {
+			return nil, err
 		}
+		copySafeForwardHeaders(upReq.Header, r.Header)
+		applyProviderUpstreamAuth(upReq.Header, auth, prov, targetURL)
+		return p.do(upReq)
 	}
-	resp, err := p.do(upReq)
+	resp, err := sendDirect(upAuth)
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	if resp.StatusCode == http.StatusUnauthorized && upAuth.IsOAuth && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		if refreshed, rerr := p.resolveProviderUpstreamAuth(r.Context(), prov, codexEnv, "codex", upAuth.Bearer); rerr == nil && refreshed.Bearer != "" {
+			_ = resp.Body.Close()
+			resp, err = sendDirect(refreshed)
+			if err != nil {
+				writeProxyJSONError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+		}
 	}
 	defer resp.Body.Close()
 	copyResponseHeaders(w.Header(), resp.Header)
@@ -631,7 +875,7 @@ func (p *providerProxy) handleCodexChatBridge(w http.ResponseWriter, r *http.Req
 	streamCopyWithFlush(w, resp.Body)
 }
 
-func (p *providerProxy) handleResponsesOverChatCompletions(w http.ResponseWriter, r *http.Request, prov domain.CustomModelProvider, upstreamBase, apiKey string) {
+func (p *providerProxy) handleResponsesOverChatCompletions(w http.ResponseWriter, r *http.Request, prov domain.CustomModelProvider, upstreamBase string, codexEnv []domain.EnvVar, upAuth resolvedUpstreamAuth) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadRequest, "failed to read request body: "+err.Error())
@@ -644,38 +888,40 @@ func (p *providerProxy) handleResponsesOverChatCompletions(w http.ResponseWriter
 	}
 
 	endpoint := strings.TrimRight(upstreamBase, "/") + "/chat/completions"
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint, bytes.NewReader(chatReqBytes))
-	if err != nil {
-		writeProxyJSONError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	upReq.Header.Set("Content-Type", "application/json")
-	if wantStream {
-		upReq.Header.Set("Accept", "text/event-stream")
-	} else {
-		upReq.Header.Set("Accept", "application/json")
-	}
-	if apiKey != "" {
-		upReq.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	for _, sessHdr := range []string{"session_id", "x-opencode-session", "conversation_id"} {
-		if v := strings.TrimSpace(r.Header.Get(sessHdr)); v != "" {
-			upReq.Header.Set(sessHdr, v)
+	sendChat := func(auth resolvedUpstreamAuth) (*http.Response, error) {
+		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint, bytes.NewReader(chatReqBytes))
+		if err != nil {
+			return nil, err
 		}
-	}
-	if domain.IsOpenCodeHostURL(endpoint) && upReq.Header.Get("User-Agent") == "" {
-		upReq.Header.Set("User-Agent", magpieClientUserAgent)
-	}
-	for hk, hv := range prov.Headers {
-		if hk != "" && hv != "" {
-			upReq.Header.Set(hk, hv)
+		upReq.Header.Set("Content-Type", "application/json")
+		if wantStream {
+			upReq.Header.Set("Accept", "text/event-stream")
+		} else {
+			upReq.Header.Set("Accept", "application/json")
 		}
+		for _, sessHdr := range []string{"session_id", "x-opencode-session", "conversation_id"} {
+			if v := strings.TrimSpace(r.Header.Get(sessHdr)); v != "" {
+				upReq.Header.Set(sessHdr, v)
+			}
+		}
+		applyProviderUpstreamAuth(upReq.Header, auth, prov, endpoint)
+		return p.do(upReq)
 	}
 
-	resp, err := p.do(upReq)
+	resp, err := sendChat(upAuth)
 	if err != nil {
 		writeProxyJSONError(w, http.StatusBadGateway, "upstream chat completions request failed: "+err.Error())
 		return
+	}
+	if resp.StatusCode == http.StatusUnauthorized && upAuth.IsOAuth {
+		if refreshed, rerr := p.resolveProviderUpstreamAuth(r.Context(), prov, codexEnv, "codex", upAuth.Bearer); rerr == nil && refreshed.Bearer != "" {
+			_ = resp.Body.Close()
+			resp, err = sendChat(refreshed)
+			if err != nil {
+				writeProxyJSONError(w, http.StatusBadGateway, "upstream chat completions request failed: "+err.Error())
+				return
+			}
+		}
 	}
 	defer resp.Body.Close()
 
@@ -727,8 +973,11 @@ func translateResponsesToChatCompletions(raw []byte) ([]byte, string, bool, erro
 		})
 	}
 
-	// Track consecutive assistant function_call items so they coalesce into one assistant turn.
+	// Track consecutive assistant function_call items so they coalesce into one assistant turn,
+	// and defer any image parts extracted from tool outputs until the contiguous tool-output
+	// block ends so tool_call_id ordering remains strictly valid.
 	var pendingToolCalls []map[string]any
+	var pendingToolImages []toolImageGroup
 	flushToolCalls := func() {
 		if len(pendingToolCalls) == 0 {
 			return
@@ -739,6 +988,30 @@ func translateResponsesToChatCompletions(raw []byte) ([]byte, string, bool, erro
 			"tool_calls": pendingToolCalls,
 		})
 		pendingToolCalls = nil
+	}
+	flushToolImages := func() {
+		if len(pendingToolImages) == 0 {
+			return
+		}
+		parts := make([]map[string]any, 0, len(pendingToolImages)*2)
+		for _, grp := range pendingToolImages {
+			parts = append(parts, map[string]any{
+				"type": "text",
+				"text": formatLiftedToolImageHeader(grp.callID, len(grp.images)),
+			})
+			for _, img := range grp.images {
+				if cp := img.toChatPart(); cp != nil {
+					parts = append(parts, cp)
+				}
+			}
+		}
+		if len(parts) > 0 {
+			messages = append(messages, map[string]any{
+				"role":    "user",
+				"content": parts,
+			})
+		}
+		pendingToolImages = nil
 	}
 
 	switch inp := req["input"].(type) {
@@ -755,6 +1028,7 @@ func translateResponsesToChatCompletions(raw []byte) ([]byte, string, bool, erro
 			typ, _ := item["type"].(string)
 			switch typ {
 			case "function_call":
+				flushToolImages()
 				callID := stringField(item, "call_id", "id")
 				name := stringField(item, "name")
 				args := stringField(item, "arguments")
@@ -772,20 +1046,27 @@ func translateResponsesToChatCompletions(raw []byte) ([]byte, string, bool, erro
 						"arguments": args,
 					},
 				})
-			case "function_call_output":
+			case "function_call_output", "custom_tool_call_output":
 				flushToolCalls()
 				callID := stringField(item, "call_id", "id")
-				outputStr := extractResponsesOutputString(item["output"])
+				outputStr, imgs, wasNonString := splitResponsesToolOutput(callID, item["output"])
+				if !wasNonString {
+					outputStr = extractResponsesOutputString(item["output"])
+				}
 				messages = append(messages, map[string]any{
 					"role":         "tool",
 					"tool_call_id": callID,
 					"content":      outputStr,
 				})
+				if len(imgs) > 0 {
+					pendingToolImages = append(pendingToolImages, toolImageGroup{callID: callID, images: imgs})
+				}
 			case "reasoning":
 				// Skip opaque Responses reasoning items when bridging to Chat Completions.
 				continue
 			default:
 				flushToolCalls()
+				flushToolImages()
 				role := strings.ToLower(strings.TrimSpace(stringField(item, "role")))
 				if role == "" {
 					role = "user"
@@ -805,6 +1086,7 @@ func translateResponsesToChatCompletions(raw []byte) ([]byte, string, bool, erro
 		}
 	}
 	flushToolCalls()
+	flushToolImages()
 
 	chatReq := map[string]any{
 		"model":    model,

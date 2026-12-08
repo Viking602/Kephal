@@ -321,14 +321,15 @@ func TestGitHubIssuesListDetailCommentAndState(t *testing.T) {
 		switch {
 		case len(args) >= 2 && args[0] == "issue" && args[1] == "list":
 			return []byte(`[
-				{"number": 7, "title": "Markdown preview support", "state": "OPEN", "author": {"login": "alice"}, "url": "https://github.com/acme/kephal/issues/7", "labels": [{"name": "feature"}], "assignees": [{"login": "bob"}], "comments": [{"id": "1"}]}
+				{"number": 7, "title": "Markdown preview support", "state": "OPEN", "author": {"login": "alice"}, "url": "https://github.com/acme/kephal/issues/7", "labels": [{"name": "feature", "color": "a2eeef"}], "assignees": [{"login": "bob"}], "comments": [{"id": "1"}]}
 			]`), "", nil
 		case len(args) >= 2 && args[0] == "issue" && args[1] == "view":
 			return []byte(`{
-				"number": 7, "title": "Markdown preview support", "body": "# Need preview\nRender tables and code.", "state": "OPEN",
+				"number": 7, "title": "Markdown preview support", "body": "# Need preview\nRender tables and code.", "state": "OPEN", "stateReason": "REOPENED",
 				"author": {"login": "alice"}, "url": "https://github.com/acme/kephal/issues/7",
-				"labels": [{"name": "feature"}], "assignees": [{"login": "bob"}], "milestone": {"title": "v1.2"},
-				"comments": [{"id": "IC_7", "author": {"login": "bob"}, "body": "Working on it!"}]
+				"labels": [{"name": "feature", "color": "a2eeef"}], "assignees": [{"login": "bob"}], "milestone": {"title": "v1.2"},
+				"reactionGroups": [{"content": "THUMBS_UP", "users": {"totalCount": 2}}],
+				"comments": [{"id": "IC_7", "author": {"login": "bob"}, "authorAssociation": "OWNER", "body": "Working on it!", "reactionGroups": [{"content": "HEART", "users": {"totalCount": 1}}]}]
 			}`), "", nil
 		case len(args) >= 2 && args[0] == "issue" && (args[1] == "comment" || args[1] == "close" || args[1] == "reopen"):
 			return []byte("ok"), "", nil
@@ -353,6 +354,15 @@ func TestGitHubIssuesListDetailCommentAndState(t *testing.T) {
 	det := detRaw.(GitHubIssueDetail)
 	if det.Milestone != "v1.2" || len(det.Comments) != 1 || !strings.Contains(det.Body, "# Need preview") {
 		t.Fatalf("unexpected issue detail: %+v", det)
+	}
+	if len(det.LabelDetails) != 1 || det.LabelDetails[0].Name != "feature" || det.LabelDetails[0].Color != "a2eeef" {
+		t.Fatalf("expected colored label details, got %+v", det.LabelDetails)
+	}
+	if det.StateReason != "REOPENED" || len(det.Reactions) != 1 || det.Reactions[0].Content != "THUMBS_UP" || det.Reactions[0].Count != 2 {
+		t.Fatalf("unexpected stateReason/reactions: reason=%q reactions=%+v", det.StateReason, det.Reactions)
+	}
+	if det.Comments[0].AuthorAssociation != "OWNER" || len(det.Comments[0].Reactions) != 1 || det.Comments[0].Reactions[0].Content != "HEART" {
+		t.Fatalf("unexpected comment association/reactions: %+v", det.Comments[0])
 	}
 
 	if _, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.comment", GitHubCommentParams{Repo: "acme/kephal", Number: 7, Body: "Shipped!"})); err != nil {

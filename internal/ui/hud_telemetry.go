@@ -987,7 +987,7 @@ func (s *desktop) modelContextWindowRow(threadID string, threadMemo *ui.Memo[dom
 							size := sz
 							label := formatCompactContext(size)
 							selected := size == current
-							option := ui.ButtonBase().Key("context-window-"+label).Label(label).Selected(selected).
+							option := ui.ButtonBase().Key("context-window-"+label).Label(label).AccessSelected(selected).
 								Style(
 									style.Grow(1), style.Height(24), style.Padding(0, 6),
 									style.Align(style.Center), style.Justify(style.Center),

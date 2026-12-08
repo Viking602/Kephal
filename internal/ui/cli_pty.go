@@ -9,6 +9,7 @@ import (
 	"kephal/internal/domain"
 	"kephal/internal/ipc"
 	"kephal/internal/terminal"
+	"kephal/internal/tern"
 )
 
 func isIPCNotFound(err error) bool {
@@ -56,18 +57,105 @@ func (s *desktop) cliPTYView(blockID string) *cliPTYClientView {
 	return v
 }
 
-// cliTabDisplayTitle returns the active built-in PTY pane's live OSC title when
-// present (so SSH/shell titles like "maintain@app-159-115:~" sync directly to the
-// top header bar and sidebar tab list), falling back to tb.Title.
-func (s *desktop) cliTabDisplayTitle(tb app.TernTab) string {
+func isDefaultPlainShellTabTitle(title, initialCwd string) bool {
+	if tern.IsGenericPlainShellTitle(title) {
+		return true
+	}
+	if initialLoc := tern.FormatTerminalPathName(initialCwd); initialLoc != "" && strings.EqualFold(strings.TrimSpace(title), initialLoc) {
+		return true
+	}
+	return false
+}
+
+func (s *desktop) cliTabLiveState(tb app.TernTab) (rawTitle, liveLocation, liveRemoteTarget, liveCwd string) {
 	if s.workbench.cliPTYs != nil {
-		if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil {
-			if live := pv.term.liveTitle(); live != "" {
-				return live
+		if pv := s.workbench.cliPTYs[tb.BlockID]; pv != nil && pv.term != nil && pv.term.display.Load() != nil {
+			rawTitle = pv.term.liveRawTitle()
+			liveLocation = pv.term.liveLocation()
+			liveRemoteTarget = pv.term.liveRemoteTarget()
+			liveCwd = pv.term.liveCwd()
+			if liveCwd == "" {
+				liveCwd = strings.TrimSpace(tb.LiveCwd)
 			}
+			if liveCwd == "" {
+				liveCwd = strings.TrimSpace(tb.Cwd)
+			}
+			return rawTitle, liveLocation, liveRemoteTarget, liveCwd
 		}
 	}
+	rawTitle = strings.TrimSpace(tb.LiveTitle)
+	liveLocation = strings.TrimSpace(tb.LiveLocation)
+	liveRemoteTarget = strings.TrimSpace(tb.LiveRemoteTarget)
+	liveCwd = strings.TrimSpace(tb.LiveCwd)
+	if liveCwd == "" {
+		liveCwd = strings.TrimSpace(tb.Cwd)
+	}
+	return rawTitle, liveLocation, liveRemoteTarget, liveCwd
+}
+
+// cliTabDisplayTitle resolves the live title shown in the left sidebar and top
+// CLI header bar:
+//   - Plain terminal ("shell"): prioritizes live OSC titles, active remote SSH
+//     address/host, live working directory name, or explicit custom titles —
+//     never falling back to "SHELL CLI".
+//   - Agent CLI tabs: prioritizes meaningful live OSC titles, falling back to
+//     the agent tab title.
+func (s *desktop) cliTabDisplayTitle(tb app.TernTab) string {
+	rawTitle, liveLocation, _, liveCwd := s.cliTabLiveState(tb)
+	if tern.IsPlainShellKind(tb.AgentKind) {
+		if osc := formatTerminalPaneTitle(rawTitle); osc != "" {
+			return osc
+		}
+		if liveLocation != "" {
+			return liveLocation
+		}
+		if isTerminalPathTitle(rawTitle) {
+			if loc := tern.FormatTerminalPathName(rawTitle); loc != "" {
+				return loc
+			}
+		}
+		if custom := strings.TrimSpace(tb.Title); custom != "" && !isDefaultPlainShellTabTitle(custom, tb.Cwd) {
+			return custom
+		}
+		if loc := tern.FormatTerminalPathName(liveCwd); loc != "" {
+			return loc
+		}
+		return s.trPair("Terminal", "终端")
+	}
+	if osc := formatTerminalPaneTitle(rawTitle); osc != "" {
+		return osc
+	}
 	return tb.Title
+}
+
+func (s *desktop) cliTabDisplayCwd(tb app.TernTab) string {
+	_, _, _, liveCwd := s.cliTabLiveState(tb)
+	return liveCwd
+}
+
+func (s *desktop) cliTabDisplayAddressHint(tb app.TernTab) string {
+	_, _, remoteTarget, liveCwd := s.cliTabLiveState(tb)
+	if remoteTarget != "" {
+		title := s.cliTabDisplayTitle(tb)
+		if !strings.Contains(strings.ToLower(title), strings.ToLower(remoteTarget)) {
+			return remoteTarget
+		}
+	}
+	return compactPathTail(liveCwd)
+}
+
+func cliSidebarSubtitlePath(cwd, title string) string {
+	title = strings.TrimSpace(title)
+	if loc := tern.FormatTerminalPathName(cwd); loc == "~" && title == "~" {
+		return ""
+	}
+	if short := cliShortDirName(cwd); short != "" && !strings.EqualFold(short, title) {
+		return short
+	}
+	if tail := compactPathTail(cwd); tail != "" && !strings.EqualFold(tail, title) {
+		return tail
+	}
+	return ""
 }
 
 // cliTabProgramStatus resolves the tab's live OSC 7501 program status from its
@@ -142,6 +230,7 @@ func (s *desktop) ensureCLIBuiltinPTYAttached(blockID string) {
 				pv.issue = err.Error()
 				return
 			}
+			view.onMetaChange = s.bumpCLITerm
 			pv.term = view
 			view.start()
 		}) && view != nil {

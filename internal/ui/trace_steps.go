@@ -112,10 +112,384 @@ func v1SpinningLoaderIcon[C style.ColorValue, B ui.BoolValue](key string, size f
 	paintSpinningIcon(key, kubai.Loader(), 20, size, color, 1100*time.Millisecond, reduceMotion)
 }
 
-// v1StepGlyph renders the 18×18 icon slot for any step state.
+const stepSettleDur = 280 * time.Millisecond
+
+// liveStepSnapshot captures the running visual state of an individual tool step,
+// explore group, subagent row, or live event divider right before it settles so the
+// running → non-running transition can glide smoothly instead of snapping in one frame.
+type liveStepSnapshot struct {
+	icon          *ui.SVG
+	verb          string
+	verbW         float32
+	fullText      string
+	hadDuration   bool
+	parallelLabel string
+	parallelW     float32
+	isGroupPill   bool
+	hadShimmer    bool
+	subRunningLbl string
+	subRunningW   float32
+}
+
+type stepSettleAnim struct {
+	snap      liveStepSnapshot
+	startedAt time.Time
+}
+
+func estimateStepVerbWidth(text string) float32 {
+	var w float32
+	for _, r := range text {
+		switch {
+		case r == ' ':
+			w += 3.8
+		case r >= 0x1100:
+			w += 12.6
+		default:
+			w += 7.0
+		}
+	}
+	return w
+}
+
+// stepSettleState tracks a row while it is running and yields a single one-shot
+// 280ms settle animation when it transitions from running → non-running. Already
+// settled/historical rows immediately return (nil, nil) with zero animation overhead.
+func (s *desktop) stepSettleState(v *sessionView, key string, isRunning bool, snapFn func() liveStepSnapshot) (*stepSettleAnim, *ui.Animated) {
+	if v == nil || key == "" {
+		return nil, nil
+	}
+	c := ui.Current()
+	if isRunning {
+		next := snapFn()
+		if prev, ok := v.liveStepSnap[key]; ok {
+			if next.verbW <= 0 && prev.verb == next.verb && prev.verbW > 0 {
+				next.verbW = prev.verbW
+			}
+			if next.parallelW <= 0 && prev.parallelLabel == next.parallelLabel && prev.parallelW > 0 {
+				next.parallelW = prev.parallelW
+			}
+			if next.subRunningW <= 0 && prev.subRunningLbl == next.subRunningLbl && prev.subRunningW > 0 {
+				next.subRunningW = prev.subRunningW
+			}
+			if prev.hadDuration {
+				next.hadDuration = true
+			}
+		}
+		if v.liveStepSnap == nil {
+			v.liveStepSnap = make(map[string]liveStepSnapshot, 8)
+		}
+		v.liveStepSnap[key] = next
+		delete(v.stepSettleAnims, key)
+		return nil, nil
+	}
+
+	reduceMotion := s.reduceMotionPeek()
+	if snap, hadLive := v.liveStepSnap[key]; hadLive {
+		delete(v.liveStepSnap, key)
+		if !reduceMotion && !s.bgResumeSnap && !s.windowHidden {
+			if v.stepSettleAnims == nil {
+				v.stepSettleAnims = make(map[string]*stepSettleAnim, 8)
+			}
+			v.stepSettleAnims[key] = &stepSettleAnim{snap: snap, startedAt: c.Now()}
+		}
+	}
+	anim := v.stepSettleAnims[key]
+	if anim == nil {
+		return nil, nil
+	}
+	elapsed := c.Now().Sub(anim.startedAt)
+	if reduceMotion || s.bgResumeSnap || s.windowHidden || elapsed >= stepSettleDur {
+		delete(v.stepSettleAnims, key)
+		return nil, nil
+	}
+	settle := ui.NewAnimated(clamp01(float32(elapsed)/float32(stepSettleDur)), ui.Animation{})
+	ui.Watch(func() bool { return s.reduceMotion() || s.themeWaveActive() || s.rxInit().windowHidden.Get() },
+		func(snap, _ bool) {
+			if snap {
+				settle.Jump(1)
+			} else if rem := stepSettleDur - c.Now().Sub(anim.startedAt); rem > 0 {
+				settle.Animate(1, ui.Animation{Duration: rem, Ease: ui.Linear})
+			} else {
+				settle.Jump(1)
+			}
+		})
+	ui.Watch(settle.Settled, func(rest, _ bool) {
+		if rest && settle.Peek() >= 1 && v.stepSettleAnims[key] == anim {
+			delete(v.stepSettleAnims, key)
+		}
+	})
+	return anim, settle
+}
+
+func recordLiveStepVerbWidth(v *sessionView, key, verb string, el ui.Element) {
+	if v == nil || key == "" || verb == "" {
+		return
+	}
+	ui.Watch(el.Size().Get, func(sz, _ ui.Size) {
+		if sz.Width > 0 {
+			if snap, ok := v.liveStepSnap[key]; ok && snap.verb == verb {
+				snap.verbW = sz.Width
+				v.liveStepSnap[key] = snap
+			}
+		}
+	})
+}
+
+func recordLiveStepParallelWidth(v *sessionView, key, label string, el ui.Element) {
+	if v == nil || key == "" || label == "" {
+		return
+	}
+	ui.Watch(el.Size().Get, func(sz, _ ui.Size) {
+		if sz.Width > 0 {
+			if snap, ok := v.liveStepSnap[key]; ok && snap.parallelLabel == label {
+				snap.parallelW = sz.Width
+				v.liveStepSnap[key] = snap
+			}
+		}
+	})
+}
+
+func recordLiveStepDurationSeen(v *sessionView, key string, duration func() time.Duration) {
+	if v == nil || key == "" {
+		return
+	}
+	ui.Watch(func() bool { return duration() >= time.Second }, func(shown, _ bool) {
+		if shown {
+			if snap, ok := v.liveStepSnap[key]; ok && !snap.hadDuration {
+				snap.hadDuration = true
+				v.liveStepSnap[key] = snap
+			}
+		}
+	})
+}
+
+// v1SettlingIconSlot smoothly settles an icon from a live breathing/spinning state into its
+// static settled glyph inside a fixed boxSize×boxSize slot. When the glyph is unchanged, it
+// smoothly blends color and breathing alpha in place; when the glyph changes (e.g. interrupt
+// or spinner → icon), it performs a clipped vertical cross-glide matching traceSettlingIcon.
+func v1SettlingIconSlot(
+	pal func() palette,
+	key string,
+	fromIcon, toIcon *ui.SVG,
+	boxSize, iconSize float32,
+	fromCol, toCol func(palette) style.Color,
+	startedAt time.Time,
+	settle *ui.Animated,
+) {
+	if toIcon == nil {
+		toIcon = kubai.SquareTerminal()
+	}
+	if fromIcon == nil || fromIcon == toIcon {
+		startAlpha := liveBreathAt(startedAt)
+		colorFn := func() style.Color {
+			p := pal()
+			raw := settle.Get()
+			if raw >= 0.999 {
+				return toCol(p)
+			}
+			k := traceSegmentEase(raw)
+			return fromCol(p).Alpha(startAlpha).Mix(toCol(p), k)
+		}
+		ui.Box().Key(key+"/ic-settle").Style(
+			style.Width(boxSize), style.Height(boxSize),
+			style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+		).Children(func() {
+			ui.Icon(toIcon).Style(style.FontSize(iconSize), style.TextColor(colorFn), style.NoShrink(true))
+		})
+		return
+	}
+	eased := func() float32 { return traceSegmentEase(settle.Get()) }
+	ui.Box().Key(key+"/ic-settle").Style(
+		style.Width(boxSize), style.Height(boxSize),
+		style.Overflow(style.Clip), style.NoShrink(true),
+	).Children(func() {
+		ui.Show(func() bool { return settle.Get() < 0.999 }, func() {
+			ui.Box().Key(key+"/ic-out").Style(
+				style.Position(style.Absolute), style.Top(0), style.Left(0),
+				style.Width(boxSize), style.Height(boxSize),
+				style.Align(style.Center), style.Justify(style.Center),
+				ui.LiveOpacity(func() float32 { return 1 - ui.EaseOut(clamp01(settle.Get()*1.65)) }),
+				ui.LivePose(func() style.Transform {
+					k := eased()
+					return style.Transform{Y: -5 * k, Scale: 1 - 0.10*k, OriginX: style.Frac(0.5), OriginY: style.Frac(0.5)}
+				}),
+			).IgnoreInput(true).Children(func() {
+				ui.Icon(fromIcon).Style(style.FontSize(iconSize), style.TextColor(func() style.Color { return fromCol(pal()) }), style.NoShrink(true))
+			})
+		})
+		ui.Box().Key(key+"/ic-in").Style(
+			style.Width(boxSize), style.Height(boxSize),
+			style.Align(style.Center), style.Justify(style.Center),
+			ui.LiveOpacity(func() float32 {
+				raw := settle.Get()
+				if raw >= 0.999 {
+					return 1
+				}
+				return ui.EaseOut(clamp01((raw - 0.10) / 0.90))
+			}),
+			ui.LivePose(func() style.Transform {
+				raw := settle.Get()
+				if raw >= 0.999 {
+					return style.Transform{}
+				}
+				k := eased()
+				return style.Transform{Y: 5 * (1 - k), Scale: 0.90 + 0.10*k, OriginX: style.Frac(0.5), OriginY: style.Frac(0.5)}
+			}),
+		).Children(func() {
+			ui.Icon(toIcon).Style(style.FontSize(iconSize), style.TextColor(func() style.Color { return toCol(pal()) }), style.NoShrink(true))
+		})
+	})
+}
+
+// v1SettlingVerbSlot smoothly morphs a running verb (e.g. "正在搜索网页") into its settled
+// counterpart ("搜索网页") while easing the slot width so trailing object/query text glides
+// smoothly into position instead of jumping horizontally in one frame.
+func v1SettlingVerbSlot(
+	key string,
+	doneVerb string,
+	weight style.Weight,
+	fg func() style.Color,
+	anim *stepSettleAnim,
+	settle *ui.Animated,
+) {
+	if settle == nil || anim == nil {
+		ui.Text(doneVerb).Style(style.FontSize(12.5), style.FontWeight(weight), style.TextColor(fg), style.SingleLine(true), style.NoShrink(true))
+		return
+	}
+	oldVerb := anim.snap.verb
+	if oldVerb == "" || oldVerb == doneVerb {
+		el := ui.Text(doneVerb).Key(key+"/verb-done").Style(style.FontSize(12.5), style.FontWeight(weight), style.TextColor(fg), style.SingleLine(true), style.NoShrink(true))
+		if anim.snap.hadShimmer {
+			applySettlingShimmerMask(el, settle)
+		}
+		return
+	}
+	fromW := anim.snap.verbW
+	if fromW <= 0 {
+		fromW = estimateStepVerbWidth(oldVerb)
+	}
+	toW := ui.NewSignal(estimateStepVerbWidth(doneVerb))
+	eased := func() float32 { return traceSegmentEase(settle.Get()) }
+	ui.Row().Key(key+"/verb-settle").Style(
+		style.Height(20), style.Align(style.Center), style.Justify(style.Start), style.NoShrink(true),
+		style.Dynamic(func() style.Attr {
+			raw := settle.Get()
+			if raw >= 0.999 {
+				return style.Attr{}
+			}
+			k := traceSegmentEase(raw)
+			w := fromW + (toW.Get()-fromW)*k
+			if w < 1 {
+				w = 1
+			}
+			return style.Of(style.Width(w), style.Overflow(style.Clip))
+		}),
+	).Children(func() {
+		ui.Show(func() bool { return settle.Get() < 0.999 }, func() {
+			oldWrap := ui.Row().Key(key+"/verb-out").Style(
+				style.Position(style.Absolute), style.Top(0), style.Bottom(0), style.Left(0),
+				style.Align(style.Center), style.Justify(style.Start),
+				ui.LiveOpacity(func() float32 { return 1 - ui.EaseOut(clamp01(settle.Get()*1.75)) }),
+				ui.LivePose(func() style.Transform { return style.Transform{Y: -4.5 * eased()} }),
+			).IgnoreInput(true)
+			oldWrap.Children(func() {
+				oldEl := ui.Text(oldVerb).Style(style.FontSize(12.5), style.FontWeight(450), style.TextColor(fg), style.SingleLine(true), style.NoShrink(true))
+				if anim.snap.hadShimmer {
+					applySettlingShimmerMask(oldEl, settle)
+				}
+			})
+		})
+		doneEl := ui.Text(doneVerb).Key(key+"/verb-in").Style(
+			style.FontSize(12.5), style.FontWeight(weight), style.TextColor(fg), style.SingleLine(true), style.NoShrink(true),
+			ui.LiveOpacity(func() float32 {
+				raw := settle.Get()
+				if raw >= 0.999 {
+					return 1
+				}
+				return ui.EaseOut(clamp01((raw - 0.12) / 0.88))
+			}),
+			ui.LivePose(func() style.Transform {
+				raw := settle.Get()
+				if raw >= 0.999 {
+					return style.Transform{}
+				}
+				return style.Transform{Y: 4.5 * (1 - eased())}
+			}),
+		)
+		ui.Watch(doneEl.Size().Get, func(sz, _ ui.Size) {
+			if sz.Width > 0 {
+				toW.Set(sz.Width)
+			}
+		})
+	})
+}
+
+func v1SettlingParallelExit(pal func() palette, key string, anim *stepSettleAnim, settle *ui.Animated) {
+	if settle == nil || anim == nil || anim.snap.parallelLabel == "" {
+		return
+	}
+	baseW := anim.snap.parallelW
+	if baseW <= 0 {
+		baseW = estimateStepVerbWidth(anim.snap.parallelLabel)
+		if anim.snap.isGroupPill {
+			baseW += 12
+		}
+	}
+	eased := func() float32 { return traceSegmentEase(settle.Get()) }
+	width := func() float32 { return baseW * (1 - eased()) }
+	ui.Show(func() bool { return settle.Get() < 0.999 && width() > 0.25 }, func() {
+		ui.Row().Key(key+"/par-exit").Style(
+			style.Width(width), style.Height(18), style.Overflow(style.Clip),
+			style.Align(style.Center), style.Justify(style.Start), style.NoShrink(true),
+			ui.LiveOpacity(func() float32 { return 1 - ui.EaseOut(clamp01(settle.Get()*2.2)) }),
+		).IgnoreInput(true).Children(func() {
+			if anim.snap.isGroupPill {
+				ui.Box().Style(
+					style.Height(18), style.Padding(0, 5), style.Radius(4),
+					style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+					style.Background(func() style.Color { return pal().RunAccent.Alpha(0.14) }),
+				).Children(func() {
+					ui.Text(anim.snap.parallelLabel).Style(style.FontSize(10.5), style.FontWeight(600),
+						style.TextColor(func() style.Color { return pal().RunAccent }), style.SingleLine(true), style.NoShrink(true))
+				})
+				return
+			}
+			ui.Text(anim.snap.parallelLabel).Style(style.FontSize(11), style.FontWeight(460),
+				style.TextColor(func() style.Color { return pal().RunAccent }), style.SingleLine(true), style.NoShrink(true))
+		})
+	})
+}
+
+func settleMetaRevealStyle(settle *ui.Animated) style.Attr {
+	if settle == nil {
+		return style.Attr{}
+	}
+	return style.Of(
+		ui.LiveOpacity(func() float32 {
+			raw := settle.Get()
+			if raw >= 0.999 {
+				return 1
+			}
+			return ui.EaseOut(clamp01((raw - 0.08) / 0.92))
+		}),
+		ui.LivePose(func() style.Transform {
+			raw := settle.Get()
+			if raw >= 0.999 {
+				return style.Transform{}
+			}
+			return style.Transform{X: 5 * (1 - traceSegmentEase(raw))}
+		}),
+	)
+}
+
+// v1StepGlyph renders the 20×20 icon slot for any step state.
 // Settled rows render a plain static Lucide icon (zero transition/animation overhead per row);
 // only actively running rows breathe gently in phase with the shared live clock.
 func v1StepGlyph(pal func() palette, key string, pt parsedTool, reduceMotion func() bool) {
+	v1StepGlyphSettling(pal, key, pt, reduceMotion, nil, nil)
+}
+
+func v1StepGlyphSettling(pal func() palette, key string, pt parsedTool, reduceMotion func() bool, anim *stepSettleAnim, settle *ui.Animated) {
 	if pt.IsRunning {
 		v1LiveStepIcon(key+"/live-ic", pt.Icon, 13.5, func() style.Color { return pal().RunAccent }, reduceMotion)
 		return
@@ -126,8 +500,7 @@ func v1StepGlyph(pal func() palette, key string, pt parsedTool, reduceMotion fun
 	} else if ic == nil {
 		ic = kubai.SquareTerminal()
 	}
-	color := func() style.Color {
-		p := pal()
+	color := func(p palette) style.Color {
 		switch {
 		case pt.IsRealError:
 			return p.TextMuted
@@ -139,13 +512,21 @@ func v1StepGlyph(pal func() palette, key string, pt parsedTool, reduceMotion fun
 			return p.IconMuted
 		}
 	}
-	ui.Box().Style(style.Width(18), style.Height(18), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true)).Children(func() {
-		ui.Icon(ic).Style(style.FontSize(13.5), style.TextColor(color), style.NoShrink(true))
+	if settle != nil && anim != nil {
+		v1SettlingIconSlot(pal, key, anim.snap.icon, ic, 20, 13.5, func(p palette) style.Color { return p.RunAccent }, color, anim.startedAt, settle)
+		return
+	}
+	ui.Box().Style(style.Width(20), style.Height(20), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true)).Children(func() {
+		ui.Icon(ic).Style(style.FontSize(13.5), style.TextColor(func() style.Color { return color(pal()) }), style.NoShrink(true))
 	})
 }
 
 // v1VerbText renders an unbolded calm step verb (regular weight matching Codex).
 func v1VerbText(pal func() palette, key string, pt parsedTool, reduceMotion func() bool) {
+	v1VerbTextSettling(pal, nil, "", key, pt, reduceMotion, nil, nil)
+}
+
+func v1VerbTextSettling(pal func() palette, v *sessionView, snapKey, key string, pt parsedTool, reduceMotion func() bool, anim *stepSettleAnim, settle *ui.Animated) {
 	verb := pt.VerbDone
 	if pt.IsRunning {
 		verb = pt.VerbRunning
@@ -164,8 +545,13 @@ func v1VerbText(pal func() palette, key string, pt parsedTool, reduceMotion func
 		return p.TextMuted
 	}
 	if pt.IsRunning {
-		liveText(key+"/verb", verb, true, reduceMotion).
+		el := liveText(key+"/verb", verb, true, reduceMotion).
 			Style(style.FontSize(12.5), style.FontWeight(450), style.TextColor(fg), style.SingleLine(true), style.NoShrink(true))
+		recordLiveStepVerbWidth(v, snapKey, verb, el)
+		return
+	}
+	if settle != nil && anim != nil {
+		v1SettlingVerbSlot(key, verb, 420, fg, anim, settle)
 		return
 	}
 	ui.Text(verb).Style(style.FontSize(12.5), style.FontWeight(420), style.TextColor(fg), style.SingleLine(true), style.NoShrink(true))
@@ -180,6 +566,53 @@ func collapseCommandInline(raw string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+func stepRunningVerbAndText(pt parsedTool, zh bool) (verb, fullText string) {
+	switch pt.Category {
+	case toolCatEdit:
+		if pt.FileKey == "" && len(pt.EditFiles) == 0 {
+			return "", pt.Label
+		}
+		if zh {
+			return "正在编辑 ", ""
+		}
+		return "Editing ", ""
+	case toolCatRead:
+		if zh {
+			return "正在读取 ", ""
+		}
+		return "Reading ", ""
+	case toolCatList:
+		if zh {
+			return "正在列出 ", ""
+		}
+		return "Listing files in ", ""
+	case toolCatSearch:
+		pat := strings.TrimSpace(pt.Object)
+		if zh {
+			if pat != "" {
+				return "正在对", ""
+			}
+			return "正在搜索代码", ""
+		}
+		if pat != "" {
+			return "Searching for ", ""
+		}
+		return "Searching codebase", ""
+	case toolCatCommand, toolCatGit, toolCatTest, toolCatBuild, toolCatScript:
+		cmdLine := collapseCommandInline(pt.RawCommand)
+		if cmdLine == "" {
+			cmdLine = strings.TrimSpace(pt.Label)
+		}
+		return "", cmdLine
+	default:
+		v := pt.VerbRunning
+		if v == "" {
+			v = pt.Label
+		}
+		return v, ""
+	}
+}
+
 // renderCodexStepSummary renders Codex-style unbolded single-line step summaries:
 // - Commands: direct command line (or `Command failed (...)` in primary text on error)
 // - Read: `已读取 <underlined file>`
@@ -187,13 +620,29 @@ func collapseCommandInline(raw string) string {
 // - Search: `已对“<pattern>”进行搜索`
 // - Edit: `已编辑 <underlined file> +N -M` when collapsed, or `已编辑的文件` + chevron when expanded
 func (s *desktop) renderCodexStepSummary(
-	_ palette,
+	p palette,
 	key string,
 	pt parsedTool,
 	repeatCount int,
 	expanded bool,
 	openProg float32,
 	reduceMotion bool,
+) {
+	s.renderCodexStepSummarySettling(p, nil, "", key, pt, repeatCount, expanded, openProg, reduceMotion, nil, nil)
+}
+
+func (s *desktop) renderCodexStepSummarySettling(
+	_ palette,
+	v *sessionView,
+	snapKey string,
+	key string,
+	pt parsedTool,
+	repeatCount int,
+	expanded bool,
+	openProg float32,
+	reduceMotion bool,
+	anim *stepSettleAnim,
+	settle *ui.Animated,
 ) {
 	zh := s.isZH()
 	underlineCol := s.palColor(func(p palette) style.Color {
@@ -211,7 +660,34 @@ func (s *desktop) renderCodexStepSummary(
 			liveText(key+"/txt", txt, true, s.reduceMotion).Style(attr)
 			return
 		}
-		ui.Text(txt).Style(attr)
+		el := ui.Text(txt).Style(attr)
+		if settle != nil && anim != nil && anim.snap.hadShimmer {
+			applySettlingShimmerMask(el, settle)
+		}
+	}
+	renderPrefixAndRest := func(prefix, rest string, weight int) {
+		if pt.IsRunning {
+			ui.Row().Style(style.Align(style.Center), style.Shrink(1), style.MinWidth(0)).Children(func() {
+				el := liveText(key+"/verb", prefix, true, s.reduceMotion).
+					Style(style.FontSize(12.5), style.FontWeight(style.Weight(weight)), style.TextColor(muted), style.SingleLine(true), style.NoShrink(true))
+				recordLiveStepVerbWidth(v, snapKey, prefix, el)
+				if rest != "" {
+					ui.Text(rest).Style(style.FontSize(12.5), style.FontWeight(style.Weight(weight)), style.TextColor(muted), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
+				}
+			})
+			return
+		}
+		if settle != nil && anim != nil {
+			ui.Row().Style(style.Align(style.Center), style.Shrink(1), style.MinWidth(0)).Children(func() {
+				v1SettlingVerbSlot(key, prefix, style.Weight(weight), muted, anim, settle)
+				if rest != "" {
+					ui.Text(rest).Style(style.FontSize(12.5), style.FontWeight(style.Weight(weight)), style.TextColor(muted), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
+				}
+			})
+			return
+		}
+		ui.Text(prefix+rest).Style(style.FontSize(12.5), style.FontWeight(style.Weight(weight)),
+			style.TextColor(muted), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0))
 	}
 
 	switch pt.Category {
@@ -263,10 +739,18 @@ func (s *desktop) renderCodexStepSummary(
 			renderText(pt.Label, muted, 420)
 		} else if pt.IsRunning {
 			ui.Row().Style(style.Align(style.Center), style.Shrink(1), style.MinWidth(0)).Children(func() {
-				liveText(key+"/verb", prefix, true, s.reduceMotion).
+				el := liveText(key+"/verb", prefix, true, s.reduceMotion).
 					Style(style.FontSize(12.5), style.FontWeight(420), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.NoShrink(true))
+				recordLiveStepVerbWidth(v, snapKey, prefix, el)
 				ui.RichText(func() {
 					ui.Text(name).Style(style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.FontSize(12.5), style.FontWeight(420), style.Underline(true), style.DecorationColor(underlineCol), style.UnderlineOffset(2))
+				}).Style(style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
+			})
+		} else if settle != nil && anim != nil {
+			ui.Row().Style(style.Align(style.Center), style.Shrink(1), style.MinWidth(0)).Children(func() {
+				v1SettlingVerbSlot(key, prefix, 420, muted, anim, settle)
+				ui.RichText(func() {
+					ui.Text(name).Style(style.TextColor(muted), style.FontSize(12.5), style.FontWeight(420), style.Underline(true), style.DecorationColor(underlineCol), style.UnderlineOffset(2))
 				}).Style(style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
 			})
 		} else {
@@ -286,7 +770,7 @@ func (s *desktop) renderCodexStepSummary(
 			if pt.IsRunning {
 				animatedDiffStats(s.pal, key+"/diff", pt.Added, pt.Removed, true)
 			} else {
-				ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+				ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true), settleMetaRevealStyle(settle)).Children(func() {
 					if pt.Added > 0 {
 						ui.Textf("+%d", pt.Added).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontFeatures("tnum"), style.FontSize(12), style.FontWeight(460), style.TextColor(s.palColor(func(p palette) style.Color { return p.DiffAdd })), style.SingleLine(true))
 					}
@@ -317,7 +801,32 @@ func (s *desktop) renderCodexStepSummary(
 			prefix = "Reading "
 		}
 		if pt.IsRunning {
-			renderText(prefix+name, muted, 440)
+			ui.Row().Style(style.Align(style.Center), style.Shrink(1), style.MinWidth(0)).Children(func() {
+				el := liveText(key+"/verb", prefix, true, s.reduceMotion).
+					Style(style.FontSize(12.5), style.FontWeight(420), style.TextColor(muted), style.SingleLine(true), style.NoShrink(true))
+				recordLiveStepVerbWidth(v, snapKey, prefix, el)
+				ui.Text(name).Style(style.FontSize(12.5), style.FontWeight(420), style.TextColor(muted), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
+			})
+		} else if settle != nil && anim != nil {
+			fadingUnderline := s.palColor(func(p palette) style.Color {
+				targetAlpha := float32(0.55)
+				if p.Dark {
+					targetAlpha = 0.45
+				}
+				return p.TextSubtle.Alpha(targetAlpha * traceSegmentEase(settle.Get()))
+			})
+			ui.Row().Style(style.Align(style.Center), style.Shrink(1), style.MinWidth(0)).Children(func() {
+				v1SettlingVerbSlot(key, prefix, 420, muted, anim, settle)
+				ui.RichText(func() {
+					ui.Text(name).Style(style.TextColor(muted), style.FontSize(12.5), style.FontWeight(420),
+						style.Underline(true), style.DecorationColor(fadingUnderline), style.UnderlineOffset(2))
+					if sub := strings.TrimSpace(pt.ObjectSub); sub != "" {
+						ui.Text(" "+sub).Style(style.TextColor(s.palColor(func(p palette) style.Color {
+							return p.TextSubtle.Alpha(ui.EaseOut(clamp01((settle.Get() - 0.10) / 0.90)))
+						})), style.FontSize(11.5), style.FontWeight(400))
+					}
+				}).Style(style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0))
+			})
 		} else {
 			ui.RichText(func() {
 				ui.Text(prefix).Style(style.TextColor(muted), style.FontSize(12.5), style.FontWeight(420))
@@ -335,51 +844,57 @@ func (s *desktop) renderCodexStepSummary(
 		if target == "" {
 			target = "."
 		}
-		var txt string
+		var prefix, rest string
 		if zh {
 			if pt.IsRunning {
-				txt = fmt.Sprintf("正在列出 %s 中的文件", target)
+				prefix = "正在列出 "
 			} else {
-				txt = fmt.Sprintf("已列出 %s 中的文件", target)
+				prefix = "已列出 "
 			}
-		} else if pt.IsRunning {
-			txt = fmt.Sprintf("Listing files in %s", target)
+			rest = fmt.Sprintf("%s 中的文件", target)
 		} else {
-			txt = fmt.Sprintf("Listed files in %s", target)
+			if pt.IsRunning {
+				prefix = "Listing files in "
+			} else {
+				prefix = "Listed files in "
+			}
+			rest = target
 		}
-		renderText(txt, muted, 420)
+		renderPrefixAndRest(prefix, rest, 420)
 		return
 
 	case toolCatSearch:
 		pat := strings.TrimSpace(pt.Object)
-		var txt string
+		var prefix, rest string
 		if zh {
 			if pat != "" {
 				if pt.IsRunning {
-					txt = fmt.Sprintf("正在对“%s”进行搜索", pat)
+					prefix = "正在对"
 				} else {
-					txt = fmt.Sprintf("已对“%s”进行搜索", pat)
+					prefix = "已对"
 				}
+				rest = fmt.Sprintf("“%s”进行搜索", pat)
 			} else if pt.IsRunning {
-				txt = "正在搜索代码"
+				prefix = "正在搜索代码"
 			} else {
-				txt = "已搜索代码"
+				prefix = "已搜索代码"
 			}
 		} else if pat != "" {
 			if pt.IsRunning {
-				txt = fmt.Sprintf("Searching for %q", pat)
+				prefix = "Searching for "
 			} else {
-				txt = fmt.Sprintf("Searched for %q", pat)
+				prefix = "Searched for "
 			}
+			rest = fmt.Sprintf("%q", pat)
 		} else if pt.IsRunning {
-			txt = "Searching codebase"
+			prefix = "Searching codebase"
 		} else {
-			txt = "Searched codebase"
+			prefix = "Searched codebase"
 		}
 		if sub := strings.TrimSpace(pt.ObjectSub); sub != "" {
-			txt += " · " + sub
+			rest += " · " + sub
 		}
-		renderText(txt, muted, 420)
+		renderPrefixAndRest(prefix, rest, 420)
 		return
 
 	case toolCatCommand, toolCatGit, toolCatTest, toolCatBuild, toolCatScript:
@@ -389,16 +904,27 @@ func (s *desktop) renderCodexStepSummary(
 		}
 		if pt.IsRealError {
 			txt := fmt.Sprintf("Command failed (%s)", cmdLine)
-			renderText(txt, s.palColor(func(p palette) style.Color { return p.Text }), 420)
+			errFg := s.palColor(func(p palette) style.Color {
+				if settle != nil {
+					return p.TextMuted.Mix(p.Text, traceSegmentEase(settle.Get()))
+				}
+				return p.Text
+			})
+			renderText(txt, errFg, 420)
 			return
 		}
 		fg := muted
 		if pt.IsInterrupted {
-			fg = subtle
+			fg = s.palColor(func(p palette) style.Color {
+				if settle != nil {
+					return p.TextMuted.Mix(p.TextSubtle, traceSegmentEase(settle.Get()))
+				}
+				return p.TextSubtle
+			})
 		}
 		renderText(cmdLine, fg, 420)
 		if pt.Category == toolCatScript && (pt.Added > 0 || pt.Removed > 0) {
-			ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+			ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true), settleMetaRevealStyle(settle)).Children(func() {
 				if pt.Added > 0 {
 					ui.Textf("+%d", pt.Added).Style(style.Font(func() string { return s.pal().CodeFont }), style.FontFeatures("tnum"), style.FontSize(12), style.FontWeight(450), style.TextColor(s.palColor(func(p palette) style.Color { return p.DiffAdd })), style.SingleLine(true))
 				}
@@ -411,7 +937,7 @@ func (s *desktop) renderCodexStepSummary(
 	}
 
 	// Default (MCP, kephal_computer, web, image, subagent, generic tool): calm unbolded verb + object
-	v1VerbText(s.pal, key, pt, s.reduceMotion)
+	v1VerbTextSettling(s.pal, v, snapKey, key, pt, s.reduceMotion, anim, settle)
 	v1ObjectSpan(s.pal, pt, repeatCount)
 }
 
@@ -441,6 +967,11 @@ func v1ObjectSpan(pal func() palette, pt parsedTool, repeatCount int) {
 // v1StepRightMeta renders right-aligned result summary, diff stats, verify check,
 // failure badge, and duration (shown ONLY when ≥1s per SPEC §5.2).
 func (s *desktop) v1StepRightMeta(pt parsedTool, duration func() time.Duration, narrow func() bool) {
+	s.v1StepRightMetaSettling(pt, duration, narrow, nil, nil)
+}
+
+func (s *desktop) v1StepRightMetaSettling(pt parsedTool, duration func() time.Duration, narrow func() bool, anim *stepSettleAnim, settle *ui.Animated) {
+	revealAttr := settleMetaRevealStyle(settle)
 	switch {
 	case pt.IsRunning:
 		if pt.Category == toolCatTest && pt.TestInfo.Pass > 0 {
@@ -448,21 +979,25 @@ func (s *desktop) v1StepRightMeta(pt parsedTool, duration func() time.Duration, 
 			ui.Text(lbl).Style(style.FontSize(11.5), style.FontFeatures("tnum"), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.NoShrink(true))
 		}
 	case pt.IsInterrupted:
-		ui.Text(s.trSig("Interrupted")).Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.SingleLine(true), style.NoShrink(true))
+		ui.Text(s.trSig("Interrupted")).Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.SingleLine(true), style.NoShrink(true), revealAttr)
 	case pt.IsRealError:
 	case pt.IsBenign && pt.ResultText != "":
-		ui.Text(pt.ResultText).Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.SingleLine(true), style.NoShrink(true))
+		ui.Text(pt.ResultText).Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.SingleLine(true), style.NoShrink(true), revealAttr)
 	case pt.Category == toolCatEdit || pt.Category == toolCatScript:
 		// Diff counts are already next to the filename.
 	case pt.IsVerify && pt.ResultText != "":
-		ui.Row().Style(style.Align(style.Center), style.Gap(3), style.NoShrink(true)).Children(func() {
+		ui.Row().Style(style.Align(style.Center), style.Gap(3), style.NoShrink(true), revealAttr).Children(func() {
 			ui.Icon(kubai.Check()).Style(style.FontSize(12), style.TextColor(s.palColor(func(p palette) style.Color { return p.OkText })), style.NoShrink(true))
 			ui.Text(pt.ResultText).Style(style.FontSize(11.5), style.FontWeight(450), style.FontFeatures("tnum"), style.TextColor(s.palColor(func(p palette) style.Color { return p.OkText })), style.SingleLine(true))
 		})
 	case pt.ResultText != "":
-		ui.Text(pt.ResultText).Style(style.FontSize(11.5), style.FontFeatures("tnum"), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.SingleLine(true), style.NoShrink(true))
+		ui.Text(pt.ResultText).Style(style.FontSize(11.5), style.FontFeatures("tnum"), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.SingleLine(true), style.NoShrink(true), revealAttr)
 	}
 	ui.Show(func() bool { return !narrow() && duration() >= time.Second }, func() {
+		durAttr := style.Attr{}
+		if settle != nil && anim != nil && !anim.snap.hadDuration {
+			durAttr = revealAttr
+		}
 		ui.Text(func() string {
 			_ = s.rxInit().language.Get()
 			return fmtTraceDur(duration(), s.isZH())
@@ -471,8 +1006,11 @@ func (s *desktop) v1StepRightMeta(pt parsedTool, duration func() time.Duration, 
 				if pt.IsRunning {
 					return p.RunAccent
 				}
+				if settle != nil && anim != nil && anim.snap.hadDuration {
+					return p.RunAccent.Mix(p.TextSubtle, traceSegmentEase(settle.Get()))
+				}
 				return p.TextSubtle
-			})), style.SingleLine(true), style.NoShrink(true))
+			})), style.SingleLine(true), style.NoShrink(true), durAttr)
 	})
 }
 
@@ -737,6 +1275,33 @@ func (s *desktop) v1ExploreGroup(p palette, v *sessionView, row *timelineRow) {
 	clock := liveClockSignal(live, 250*time.Millisecond)
 	duration := func() time.Duration { return stats.duration(clock.Get()) }
 	narrow := func() bool { return c.Size().Get().Width < 520 }
+	zhNow := s.isZH()
+	parLiveLabel := ""
+	if stats.RunningN > 1 {
+		if zhNow {
+			parLiveLabel = fmt.Sprintf("并行 %d", stats.RunningN)
+		} else {
+			parLiveLabel = fmt.Sprintf("parallel %d", stats.RunningN)
+		}
+	}
+	snapKey := "explore/" + key
+	settleAnim, settle := s.stepSettleState(v, snapKey, live, func() liveStepSnapshot {
+		vLive := "Exploring"
+		if zhNow {
+			vLive = "正在探索"
+		}
+		return liveStepSnapshot{
+			icon:          kubai.Layers(),
+			verb:          vLive,
+			hadDuration:   stats.duration(c.Now()) >= time.Second,
+			parallelLabel: parLiveLabel,
+			isGroupPill:   true,
+			hadShimmer:    true,
+		}
+	})
+	if live {
+		recordLiveStepDurationSeen(v, snapKey, duration)
+	}
 	wrap := ui.Column().Key(key+"/wrap").Style(style.Width(style.Fill), style.Gap(0),
 		s.palStyle(func(p palette) style.Attr {
 			_ = s.rxInit().runsRev.Get()
@@ -751,24 +1316,41 @@ func (s *desktop) v1ExploreGroup(p palette, v *sessionView, row *timelineRow) {
 			}),
 		).OnClick(func() { v.toggleTimelineDetails(key) })
 		tr.Children(func() {
-			ui.Box().Key(key+"/ic-slot").Style(style.Width(20), style.Height(20), style.Align(style.Center),
-				style.Justify(style.Center), style.NoShrink(true),
-				s.palStyle(func(p palette) style.Attr { return traceIconCrossfadeTransition(p, s.reduceMotion()) }),
-			).Children(func() {
-				if live {
-					v1LiveStepIcon(key+"/live-ic", kubai.Layers(), 13.5,
-						s.palColor(func(p palette) style.Color { return p.RunAccent }), s.reduceMotion)
-				} else {
+			if live {
+				v1LiveStepIcon(key+"/live-ic", kubai.Layers(), 13.5,
+					s.palColor(func(p palette) style.Color { return p.RunAccent }), s.reduceMotion)
+			} else if settle != nil && settleAnim != nil {
+				v1SettlingIconSlot(s.pal, key, settleAnim.snap.icon, kubai.Layers(), 20, 13.5,
+					func(p palette) style.Color { return p.RunAccent },
+					func(p palette) style.Color { return p.IconMuted },
+					settleAnim.startedAt, settle)
+			} else {
+				ui.Box().Key(key+"/ic-slot").Style(style.Width(20), style.Height(20), style.Align(style.Center),
+					style.Justify(style.Center), style.NoShrink(true)).Children(func() {
 					ui.Icon(kubai.Layers()).Style(style.FontSize(13.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.IconMuted })), style.NoShrink(true))
-				}
-			})
+				})
+			}
 			ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Gap(6), style.Align(style.Center)).Children(func() {
-				verb := s.trPairSig("Explored", "探索")
+				muted := s.palColor(func(p palette) style.Color { return p.TextMuted })
 				if live {
-					verb = s.trPairSig("Exploring", "正在探索")
+					verb := s.trPairSig("Exploring", "正在探索")
+					el := liveText(key+"/verb", verb, true, s.reduceMotion).Style(style.FontSize(12.5),
+						style.FontWeight(450), style.TextColor(muted), style.SingleLine(true), style.NoShrink(true))
+					vLive := "Exploring"
+					if zhNow {
+						vLive = "正在探索"
+					}
+					recordLiveStepVerbWidth(v, snapKey, vLive, el)
+				} else if settle != nil && settleAnim != nil {
+					doneVerb := "Explored"
+					if s.isZH() {
+						doneVerb = "探索"
+					}
+					v1SettlingVerbSlot(key, doneVerb, 450, muted, settleAnim, settle)
+				} else {
+					ui.Text(s.trPairSig("Explored", "探索")).Style(style.FontSize(12.5),
+						style.FontWeight(450), style.TextColor(muted), style.SingleLine(true), style.NoShrink(true))
 				}
-				liveText(key+"/verb", verb, live, s.reduceMotion).Style(style.FontSize(12.5),
-					style.FontWeight(450), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })), style.SingleLine(true), style.NoShrink(true))
 				ui.Text(func() string {
 					_ = s.rxInit().language.Get()
 					return formatExploreCounts(stats, s.isZH())
@@ -776,21 +1358,29 @@ func (s *desktop) v1ExploreGroup(p palette, v *sessionView, row *timelineRow) {
 					style.Ellipsis("…"), style.MinWidth(0)).ContentTransition(traceTextMorph(s.reduceMotionPeek(), false))
 				if stats.RunningN > 1 {
 					lbl := s.trPairSig(fmt.Sprintf("parallel %d", stats.RunningN), fmt.Sprintf("并行 %d", stats.RunningN))
-					ui.Box().Key(key+"/par").Style(style.Height(18), style.Padding(0, 5), style.Radius(4),
+					parBox := ui.Box().Key(key+"/par").Style(style.Height(18), style.Padding(0, 5), style.Radius(4),
 						style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Background(s.palColor(func(p palette) style.Color { return p.RunAccent.Alpha(0.14) })),
 						s.palStyle(func(p palette) style.Attr { return traceStopBtnTransition(p, s.reduceMotion()) }),
-					).Children(func() {
+					)
+					parBox.Children(func() {
 						ui.Text(lbl).Style(style.FontSize(10.5), style.FontWeight(600), style.TextColor(s.palColor(func(p palette) style.Color { return p.RunAccent })), style.SingleLine(true))
 					})
+					recordLiveStepParallelWidth(v, snapKey, parLiveLabel, parBox)
+				} else if settle != nil && settleAnim != nil {
+					v1SettlingParallelExit(s.pal, key, settleAnim, settle)
 				}
 			})
 			ui.Row().Style(style.Align(style.Center), style.Gap(7), style.NoShrink(true)).Children(func() {
 				ui.Show(func() bool { return !narrow() }, func() {
 					if stats.Benign > 0 {
 						lbl := s.trPairSig(fmt.Sprintf("%d empty", stats.Benign), fmt.Sprintf("%d 次无匹配", stats.Benign))
-						ui.Text(lbl).Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.SingleLine(true))
+						ui.Text(lbl).Style(style.FontSize(11.5), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.SingleLine(true), settleMetaRevealStyle(settle))
 					}
 					ui.Show(func() bool { return duration() >= time.Second }, func() {
+						durAttr := style.Attr{}
+						if settle != nil && settleAnim != nil && !settleAnim.snap.hadDuration {
+							durAttr = settleMetaRevealStyle(settle)
+						}
 						ui.Text(func() string {
 							_ = s.rxInit().language.Get()
 							return fmtTraceDur(duration(), s.isZH())
@@ -799,8 +1389,11 @@ func (s *desktop) v1ExploreGroup(p palette, v *sessionView, row *timelineRow) {
 								if live {
 									return p.RunAccent
 								}
+								if settle != nil && settleAnim != nil && settleAnim.snap.hadDuration {
+									return p.RunAccent.Mix(p.TextSubtle, traceSegmentEase(settle.Get()))
+								}
 								return p.TextSubtle
-							})), style.SingleLine(true))
+							})), style.SingleLine(true), durAttr)
 					})
 				})
 				ui.Icon(kubai.ChevronRight()).Style(style.FontSize(12), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.NoShrink(true),
@@ -985,6 +1578,30 @@ func (s *desktop) v1RenderStepLine(p palette, v *sessionView, tools []domain.Ent
 		}
 		return dur
 	}
+	snapKey := "step/" + stepKey
+	zhNow := s.isZH()
+	parLiveLabel := ""
+	if parallelTotal > 1 && parallelIndex == 0 && pt.IsRunning {
+		if zhNow {
+			parLiveLabel = fmt.Sprintf("· 并行 %d", parallelTotal)
+		} else {
+			parLiveLabel = fmt.Sprintf("· parallel %d", parallelTotal)
+		}
+	}
+	settleAnim, settle := s.stepSettleState(v, snapKey, pt.IsRunning, func() liveStepSnapshot {
+		verb, full := stepRunningVerbAndText(pt, zhNow)
+		return liveStepSnapshot{
+			icon:          pt.Icon,
+			verb:          verb,
+			fullText:      full,
+			hadDuration:   dur >= time.Second,
+			parallelLabel: parLiveLabel,
+			hadShimmer:    true,
+		}
+	})
+	if pt.IsRunning {
+		recordLiveStepDurationSeen(v, snapKey, duration)
+	}
 	var imageSrc *ui.Memo[ui.ImageSource]
 	if imagePath != "" {
 		imageSrc = ui.NewMemo(func() ui.ImageSource {
@@ -1015,14 +1632,14 @@ func (s *desktop) v1RenderStepLine(p palette, v *sessionView, tools []domain.Ent
 		}
 
 		tr.Children(func() {
-			v1StepGlyph(s.pal, "g-"+stepKey, pt, s.reduceMotion)
+			v1StepGlyphSettling(s.pal, "g-"+stepKey, pt, s.reduceMotion, settleAnim, settle)
 			ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Gap(6), style.Align(style.Center)).Children(func() {
 				ui.DynamicOn(func() bool {
 					_ = s.rxInit().language.Get()
 					return s.isZH()
 				}, func(zh bool) {
 					showSummary := func(open bool) {
-						s.renderCodexStepSummary(p, "sm-"+stepKey, pt, repeatCount, open, 1, s.reduceMotionPeek())
+						s.renderCodexStepSummarySettling(p, v, snapKey, "sm-"+stepKey, pt, repeatCount, open, 1, s.reduceMotionPeek(), settleAnim, settle)
 					}
 					if pt.Category == toolCatEdit && !pt.IsRunning && !fileOnly {
 						ui.Show(expanded, func() { showSummary(true) }, func() { showSummary(false) })
@@ -1034,7 +1651,10 @@ func (s *desktop) v1RenderStepLine(p palette, v *sessionView, tools []domain.Ent
 						if zh {
 							label = fmt.Sprintf("· 并行 %d", parallelTotal)
 						}
-						ui.Text(label).Style(style.FontSize(11), style.FontWeight(460), style.TextColor(s.palColor(func(p palette) style.Color { return p.RunAccent })), style.SingleLine(true), style.NoShrink(true))
+						parEl := ui.Text(label).Style(style.FontSize(11), style.FontWeight(460), style.TextColor(s.palColor(func(p palette) style.Color { return p.RunAccent })), style.SingleLine(true), style.NoShrink(true))
+						recordLiveStepParallelWidth(v, snapKey, parLiveLabel, parEl)
+					} else if settle != nil && settleAnim != nil {
+						v1SettlingParallelExit(s.pal, "sm-"+stepKey, settleAnim, settle)
 					}
 				})
 			})
@@ -1059,7 +1679,7 @@ func (s *desktop) v1RenderStepLine(p palette, v *sessionView, tools []domain.Ent
 						})
 					})
 				}
-				s.v1StepRightMeta(pt, duration, narrow)
+				s.v1StepRightMetaSettling(pt, duration, narrow, settleAnim, settle)
 				if hasDetails {
 					ui.Show(func() bool {
 						open := expanded()

@@ -55,6 +55,12 @@ type CustomModelCodec interface {
 	ResolveCustomModelExecution(t domain.Thread, cfg domain.RuntimeConfig, providers []domain.CustomModelProvider) (effectiveThread domain.Thread, extraEnv []domain.EnvVar, stripEnv []string, boundModel string)
 }
 
+// CustomModelProxyCodec is optionally implemented by stream-json codecs that can
+// route OAuth-authenticated custom model providers through Kephal's local proxy.
+type CustomModelProxyCodec interface {
+	ResolveCustomModelExecutionWithProxy(t domain.Thread, cfg domain.RuntimeConfig, providers []domain.CustomModelProvider, proxyBaseURL, proxyToken string) (effectiveThread domain.Thread, extraEnv []domain.EnvVar, stripEnv []string, boundModel string)
+}
+
 // ModelProber is optionally implemented by stream-json codecs that can query
 // the local CLI for its real live model catalog.
 type ModelProber interface {
@@ -387,7 +393,9 @@ func (a Adapter) Execute(ctx context.Context, spec agent.Spec, sink agent.Sink, 
 	var customEnv []domain.EnvVar
 	var customStrip []string
 	var customBoundModel string
-	if cmc, ok := a.Codec.(CustomModelCodec); ok {
+	if cmpc, ok := a.Codec.(CustomModelProxyCodec); ok {
+		effectiveThread, customEnv, customStrip, customBoundModel = cmpc.ResolveCustomModelExecutionWithProxy(spec.Thread, spec.Config, spec.ModelProviders, spec.ProxyBaseURL, spec.ProxyToken)
+	} else if cmc, ok := a.Codec.(CustomModelCodec); ok {
 		effectiveThread, customEnv, customStrip, customBoundModel = cmc.ResolveCustomModelExecution(spec.Thread, spec.Config, spec.ModelProviders)
 	}
 	args, err := a.buildArgs(effectiveThread, spec.Config)

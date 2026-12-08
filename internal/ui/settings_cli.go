@@ -741,41 +741,12 @@ func (s *desktop) settingsCLITerminalPage(narrow func() bool, width func() float
 										return sh.Name
 									}
 
-									pill := ui.ButtonBase().Key("cli-shell-opt-"+sh.ID).Label(nameFn).Disabled(dimmedFn).Style(
+									pill := ui.ButtonBase().Key("cli-shell-opt-"+sh.ID).Label(nameFn).Style(
 										style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(shellCardH),
 										style.Overflow(style.Clip), style.Padding(0, 11), style.Gap(7),
 										style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start),
-										style.BorderWidth(1.5),
-										style.Dynamic(func() style.Attr {
-											p := s.pal()
-											sel := selectedFn()
-											dim := dimmedFn()
-											if dim {
-												return style.Of(
-													style.Opacity(0.56),
-													style.Cursor(style.CursorNotAllowed),
-													style.Background(settingsGlassTint(p, 0.34, 0.28)),
-													style.BorderColor(p.BorderSubtle),
-												)
-											}
-											if sel {
-												return style.Of(
-													style.Cursor(style.CursorPointer),
-													style.Background(settingsGlassActivePillBg(p)),
-													style.BorderColor(p.Accent),
-												)
-											}
-											return style.Of(
-												style.Cursor(style.CursorPointer),
-												style.Background(settingsGlassTint(p, 0.34, 0.28)),
-												style.BorderColor(p.BorderSubtle),
-												style.Hover(
-													style.Background(settingsGlassHoverBg(p)),
-													style.BorderColor(p.BorderStrong),
-												),
-											)
-										}),
 									)
+									bindSettingsPickerSurface(pill, s.pal, selectedFn, dimmedFn, radiusControl)
 
 									pill.Children(func() {
 										ui.Box().Style(

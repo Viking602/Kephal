@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	ltheme "github.com/lobehub/lobe-mygo/pkg/theme"
 	"kephal/internal/app"
 	"kephal/internal/domain"
+	"kephal/internal/ipc"
 	"kephal/internal/sandbox"
 	"kephal/internal/ui/kubai"
 )
@@ -22,13 +24,15 @@ import (
 const settingsTabSandbox = 12
 
 type sandboxSettingsUIState struct {
-	rev     *ui.Signal[int]
-	caps    domain.SandboxCapabilities
-	draft   domain.SandboxConfig
-	loaded  bool
-	loading bool
-	saving  bool
-	saveSeq int
+	rev         *ui.Signal[int]
+	caps        domain.SandboxCapabilities
+	draft       domain.SandboxConfig
+	loaded      bool
+	loading     bool
+	saving      bool
+	saveSeq     int
+	unsupported bool
+	loadError   string
 
 	testing bool
 	test    *domain.SandboxTestResult
@@ -65,19 +69,13 @@ func (s *desktop) activeSandboxBadge(dir string) string {
 	return domain.SandboxBackendLabel(b)
 }
 
-func (s *desktop) ensureSandboxCapsDefaults() {
-	state := &s.sandboxUI
-	if len(state.caps.Backends) > 0 {
-		return
+func (s *desktop) resetSandboxConnection() {
+	old := s.sandboxUI
+	s.sandboxUI = sandboxSettingsUIState{rev: old.rev, saveSeq: old.saveSeq + 1}
+	s.bumpSandboxUI()
+	if s.settings && s.settingsTab == settingsTabSandbox {
+		s.loadSandboxConfig(false)
 	}
-	cfg := domain.NormalizeSandboxConfig(s.runtimeSettings.Sandbox)
-	state.draft = cfg
-	if s.connected && s.writes != nil {
-		state.caps = domain.SandboxCapabilities{Config: cfg, Backends: sandbox.StaticOptions()}
-		return
-	}
-	state.caps = domain.SandboxCapabilities{Config: cfg, Backends: sandbox.Detect(cfg)}
-	state.loaded = true
 }
 
 func (s *desktop) applySandboxCaps(out domain.SandboxCapabilities) {
@@ -90,20 +88,22 @@ func (s *desktop) applySandboxCaps(out domain.SandboxCapabilities) {
 }
 
 func (s *desktop) loadSandboxConfig(force bool) {
-	s.ensureSandboxCapsDefaults()
 	state := &s.sandboxUI
-	if s.writes == nil || !s.connected {
-		if force {
-			state.caps.Backends = sandbox.Detect(state.draft)
-		}
-		state.loaded = true
-		s.bumpSandboxUI()
-		return
-	}
 	if state.loading || state.saving || (state.loaded && !force) {
 		return
 	}
+	if s.writes == nil {
+		cfg := domain.NormalizeSandboxConfig(s.runtimeSettings.Sandbox)
+		state.caps = domain.SandboxCapabilities{Config: cfg, Backends: sandbox.Detect(cfg)}
+		state.draft, state.loaded = cfg, true
+		s.bumpSandboxUI()
+		return
+	}
+	if !s.connected {
+		return
+	}
 	state.loading = true
+	state.loadError = ""
 	seq := state.saveSeq
 	s.bumpSandboxUI()
 	var out domain.SandboxCapabilities
@@ -112,10 +112,15 @@ func (s *desktop) loadSandboxConfig(force bool) {
 			return
 		}
 		state.loading = false
-		state.loaded = true
+		state.loaded = err == nil
+		state.unsupported = false
 		defer s.bumpSandboxUI()
 		if err != nil {
-			s.pushErrorToast(err.Error())
+			var rpcErr *ipc.Error
+			state.unsupported = errors.As(err, &rpcErr) && rpcErr.Code == "invalid" && strings.HasSuffix(rpcErr.Message, `unknown method "sandbox.config.get"`)
+			if !state.unsupported {
+				state.loadError = err.Error()
+			}
 			return
 		}
 		s.applySandboxCaps(out)
@@ -127,6 +132,9 @@ func (s *desktop) loadSandboxConfig(force bool) {
 
 func (s *desktop) saveSandboxConfig(next domain.SandboxConfig) {
 	state := &s.sandboxUI
+	if s.writes != nil && (!s.connected || !state.loaded) {
+		return
+	}
 	clean := domain.NormalizeSandboxConfig(next)
 	state.saveSeq++
 	seq := state.saveSeq
@@ -134,6 +142,7 @@ func (s *desktop) saveSandboxConfig(next domain.SandboxConfig) {
 	state.draft = clean
 	state.caps.Config = clean
 	state.test = nil
+	state.testing = false
 	s.runtimeSettings.Sandbox = clean.Clone()
 	s.settingsDraft.Sandbox = clean.Clone()
 	s.bumpSettings()
@@ -168,7 +177,7 @@ func (s *desktop) saveSandboxConfig(next domain.SandboxConfig) {
 
 func (s *desktop) runSandboxTest() {
 	state := &s.sandboxUI
-	if state.testing {
+	if state.testing || (s.writes != nil && !state.loaded) {
 		return
 	}
 	draft := state.draft.Clone()
@@ -183,11 +192,11 @@ func (s *desktop) runSandboxTest() {
 	s.bumpSandboxUI()
 	var out domain.SandboxTestResult
 	s.callQuiet("sandbox.test", draft, &out, func(err error) {
-		state.testing = false
-		defer s.bumpSandboxUI()
 		if seq != state.saveSeq {
 			return
 		}
+		state.testing = false
+		defer s.bumpSandboxUI()
 		if err != nil {
 			out = domain.SandboxTestResult{Backend: draft.Backend, Error: err.Error()}
 		}
@@ -198,12 +207,46 @@ func (s *desktop) runSandboxTest() {
 func (s *desktop) settingsSandboxPage(narrow func() bool) {
 	state := &s.sandboxUI
 	rev := s.sandboxRevision()
-	rx := s.rxInit()
-	ui.Watch(rx.connected.Get, func(_, _ bool) {
-		if !state.loaded && !state.loading {
-			s.loadSandboxConfig(false)
-		}
+	s.settingsPageHeaderReactive(s.trSig("Sandbox"),
+		s.trSig("Run agents, CLI tabs and DAG nodes inside an OS-level sandbox. The project stays writable; the rest of your home is hidden."),
+		func() {
+			settingsGlassButton(s.pal, "sandbox-refresh-btn", s.trSig("Rescan"), kubai.RefreshCw(), false,
+				func() bool { _ = rev.Get(); return state.saving || state.loading }, func() bool { return s.writes != nil && !s.rxInit().connected.Get() }, func() { s.loadSandboxConfig(true) })
+		})
+
+	ui.Show(func() bool {
+		_ = rev.Get()
+		return (s.writes == nil || s.rxInit().connected.Get()) && state.loaded
+	}, func() {
+		s.sandboxControls(narrow)
+	}, func() {
+		s.settingsFlatGroupReactive(s.trSig("Isolation backend"), func() {
+			message := func() string {
+				_ = rev.Get()
+				_ = s.rxInit().language.Get()
+				switch {
+				case !s.rxInit().connected.Get():
+					return s.tr("Connect to the daemon to load sandbox settings.")
+				case state.unsupported:
+					return s.tr("This daemon does not support sandbox settings. Update it to load the available backends.")
+				case state.loadError != "":
+					return state.loadError
+				default:
+					return s.tr("Detecting sandbox backends…")
+				}
+			}
+			s.settingsFlatRowReactive(message, nil, nil, func() {
+				ui.Show(func() bool { _ = rev.Get(); return state.unsupported }, func() {
+					s.daemonRestartButton("sandbox-restart-daemon")
+				})
+			})
+		})
 	})
+}
+
+func (s *desktop) sandboxControls(narrow func() bool) {
+	state := &s.sandboxUI
+	rev := s.sandboxRevision()
 	draft := func() domain.SandboxConfig {
 		_ = rev.Get()
 		return state.draft
@@ -221,13 +264,6 @@ func (s *desktop) settingsSandboxPage(narrow func() bool) {
 		_ = rev.Get()
 		return state.saving
 	}
-
-	s.settingsPageHeaderReactive(s.trSig("Sandbox"),
-		s.trSig("Run agents, CLI tabs and DAG nodes inside an OS-level sandbox. The project stays writable; the rest of your home is hidden."),
-		func() {
-			settingsGlassButton(s.pal, "sandbox-refresh-btn", s.trSig("Rescan"), kubai.RefreshCw(), false,
-				func() bool { return isSaving() || state.loading }, false, func() { s.loadSandboxConfig(true) })
-		})
 
 	const cardH float32 = 108
 	s.settingsFlatGroupReactive(s.trSig("Isolation backend"), func() {
@@ -305,7 +341,7 @@ func (s *desktop) settingsSandboxPage(narrow func() bool) {
 				if preview := strings.TrimSpace(state.caps.PolicyPreview); preview != "" {
 					return preview
 				}
-				_ = rx.language.Get()
+				_ = s.rxInit().language.Get()
 				return s.tr("Policy preview appears after the daemon applies the settings.")
 			}
 			ui.Box().Key("sandbox-preview-box").Style(

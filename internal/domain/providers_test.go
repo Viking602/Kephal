@@ -557,3 +557,134 @@ func TestOpenCodeGoPresetsAndURLHelpers(t *testing.T) {
 		t.Fatalf("expected Gemini native protocol, got %q", got)
 	}
 }
+
+func TestCodexResponsesCompatProxySelection(t *testing.T) {
+	openCodeMulti := (CustomModelProvider{
+		ID:      "opencode-go",
+		Name:    "OpenCode Go",
+		API:     ProviderAPIMulti,
+		BaseURL: "https://opencode.ai/inference/go",
+		Enabled: true,
+		Agents:  []string{"codex"},
+		Models:  []CustomModelEntry{{ID: "subq-savant-1.4-free", Enabled: true}},
+	}).Clone()
+	if !CodexProviderNeedsResponsesCompatProxy(openCodeMulti) {
+		t.Fatal("expected OpenCode Go (multi) to route through Codex Responses compat proxy")
+	}
+	if !CodexProviderProactiveToolImageCompat(openCodeMulti, "https://opencode.ai/inference/go/openai/v1") {
+		t.Fatal("expected OpenCode Go to enable proactive tool-image compatibility")
+	}
+
+	openCodeDirectResponses := (CustomModelProvider{
+		ID:      "my-opencode",
+		Name:    "OpenCode Custom",
+		API:     ProviderAPIOpenAIResponses,
+		BaseURL: "https://opencode.ai/inference/go/openai/v1",
+		Enabled: true,
+		Agents:  []string{"codex"},
+		Models:  []CustomModelEntry{{ID: "subq-savant-1.4-free", Enabled: true}},
+	}).Clone()
+	if !CodexProviderNeedsResponsesCompatProxy(openCodeDirectResponses) ||
+		!CodexProviderProactiveToolImageCompat(openCodeDirectResponses, openCodeDirectResponses.BaseURL) {
+		t.Fatal("expected manual OpenCode Go openai-responses provider to use proactive compat proxy")
+	}
+
+	genericGateway := (CustomModelProvider{
+		ID:      "acme-gw",
+		Name:    "Acme Gateway",
+		API:     ProviderAPIOpenAIResponses,
+		BaseURL: "https://gateway.acme.example/v1",
+		Enabled: true,
+		Agents:  []string{"codex"},
+		Models:  []CustomModelEntry{{ID: "gpt-5.4", Enabled: true}},
+	}).Clone()
+	if !CodexProviderNeedsResponsesCompatProxy(genericGateway) {
+		t.Fatal("expected third-party Responses gateway to route through compat proxy for auto fallback")
+	}
+	if CodexProviderProactiveToolImageCompat(genericGateway, genericGateway.BaseURL) {
+		t.Fatal("expected unknown third-party Responses gateway to try native payload first in auto mode")
+	}
+
+	openAIDirect := (CustomModelProvider{
+		ID:      "openai-direct",
+		Name:    "OpenAI",
+		API:     ProviderAPIOpenAIResponses,
+		BaseURL: "https://api.openai.com/v1",
+		Enabled: true,
+		Agents:  []string{"codex"},
+		Models:  []CustomModelEntry{{ID: "gpt-5.4", Enabled: true}},
+	}).Clone()
+	if CodexProviderNeedsResponsesCompatProxy(openAIDirect) {
+		t.Fatal("expected official api.openai.com to stay direct in default auto mode")
+	}
+	openAIDirect.CodexToolImageCompat = CodexToolImageCompatUserMessage
+	if !CodexProviderNeedsResponsesCompatProxy(openAIDirect) || !CodexProviderProactiveToolImageCompat(openAIDirect, openAIDirect.BaseURL) {
+		t.Fatal("expected explicit user_message mode to activate compat proxy even on api.openai.com")
+	}
+
+	magpie := (CustomModelProvider{
+		ID:      "magpie",
+		Name:    "Magpie",
+		API:     ProviderAPIMagpie,
+		BaseURL: "http://127.0.0.1:3425",
+		Enabled: true,
+		Agents:  []string{"codex"},
+		Models:  []CustomModelEntry{{ID: "group/daily", Enabled: true}},
+	}).Clone()
+	if CodexProviderNeedsResponsesCompatProxy(magpie) {
+		t.Fatal("expected local Magpie gateway to stay direct in default auto mode")
+	}
+}
+
+func TestOpenCodeProviderAuthModeAndHelpers(t *testing.T) {
+	if got := NormalizeProviderAuthMode(""); got != ProviderAuthAPIKey {
+		t.Fatalf("expected blank auth mode -> api_key, got %q", got)
+	}
+	if got := NormalizeProviderAuthMode("api_key"); got != ProviderAuthAPIKey {
+		t.Fatalf("expected api_key -> blank canonical api_key, got %q", got)
+	}
+	if got := NormalizeProviderAuthMode("OAUTH"); got != ProviderAuthOAuth {
+		t.Fatalf("expected OAUTH -> oauth, got %q", got)
+	}
+	if got := NormalizeProviderAuthMode("device"); got != ProviderAuthOAuth {
+		t.Fatalf("expected device -> oauth, got %q", got)
+	}
+
+	if got := OpenCodeConsoleBaseURL("https://opencode.ai/inference/go"); got != "https://opencode.ai/console" {
+		t.Fatalf("OpenCodeConsoleBaseURL(prod) = %q", got)
+	}
+	if got := OpenCodeConsoleBaseURL("http://127.0.0.1:18080/inference/go"); got != "http://127.0.0.1:18080/console" {
+		t.Fatalf("OpenCodeConsoleBaseURL(local) = %q", got)
+	}
+	if got := OpenCodeConsoleBaseURL("https://console.opencode.ai/v1"); got != "https://opencode.ai/console" {
+		t.Fatalf("OpenCodeConsoleBaseURL(legacy console host) = %q", got)
+	}
+	if got := OpenCodeConsoleBaseURL(""); got != "https://opencode.ai/console" {
+		t.Fatalf("OpenCodeConsoleBaseURL(empty) = %q", got)
+	}
+
+	oc := (CustomModelProvider{
+		ID:       "opencode-go",
+		Name:     "OpenCode Go",
+		API:      ProviderAPIMulti,
+		BaseURL:  "https://opencode.ai/inference/go",
+		AuthMode: ProviderAuthOAuth,
+		Enabled:  true,
+		Models:   []CustomModelEntry{{ID: "kimi-k3.1-pro", Enabled: true}},
+	}).Clone()
+	if !oc.UsesOAuth() || !ProviderSupportsOAuth(oc) {
+		t.Fatalf("expected cloned OpenCode Go OAuth provider to preserve OAuth support & mode: %+v", oc)
+	}
+	if !CodexProviderNeedsResponsesCompatProxy(oc) {
+		t.Fatal("expected OAuth provider on Codex Responses to route through local proxy")
+	}
+
+	ocMirror := CustomModelProvider{ID: "custom", BaseURL: "http://127.0.0.1:9999/inference/go"}
+	if !ProviderSupportsOAuth(ocMirror) {
+		t.Fatal("expected /inference/go mirror to support OAuth")
+	}
+	ds := CustomModelProvider{ID: "deepseek", BaseURL: "https://api.deepseek.com/v1"}
+	if ProviderSupportsOAuth(ds) {
+		t.Fatal("expected DeepSeek NOT to advertise OpenCode OAuth")
+	}
+}

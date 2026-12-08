@@ -1383,6 +1383,19 @@ func (s *desktop) subagentCompactRow(p palette, t domain.Thread, item domain.Ent
 		}
 		return entryDuration(item, now, false)
 	}
+	v := s.sessions[t.ID]
+	snapKey := "sub/" + item.ID
+	runLblText := s.tr("Running")
+	settleAnim, settle := s.stepSettleState(v, snapKey, info.IsRunning, func() liveStepSnapshot {
+		return liveStepSnapshot{
+			hadDuration:   entryDuration(item, now, true) >= time.Second,
+			subRunningLbl: runLblText,
+			hadShimmer:    true,
+		}
+	})
+	if info.IsRunning {
+		recordLiveStepDurationSeen(v, snapKey, duration)
+	}
 	panelAcc := s.palColor(subagentPanelAccent)
 	displayName := subagentDisplayName(info)
 	shortRole := subagentShortPath(info)
@@ -1420,7 +1433,7 @@ func (s *desktop) subagentCompactRow(p palette, t domain.Thread, item domain.Ent
 	var avWrap, titleEl ui.Element
 	rowBtn.Children(func() {
 		avWrap = ui.Box().Style(style.NoShrink(true)).Children(func() {
-			v1SubagentAvatar(s.pal, "sub-g-av-"+item.ID, execAgent, info, 19, s.reduceMotion)
+			v1SubagentAvatarSettling(s.pal, "sub-g-av-"+item.ID, execAgent, info, 19, s.reduceMotion, settle)
 		})
 
 		titleEl = ui.Text(displayName).Style(style.FontSize(12.5), style.FontWeight(590), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })), style.SingleLine(true), style.Ellipsis("…"), style.MaxWidth(210), style.NoShrink(true))
@@ -1460,24 +1473,62 @@ func (s *desktop) subagentCompactRow(p palette, t domain.Thread, item domain.Ent
 						if info.IsRunning {
 							return p.RunAccent
 						}
+						if settle != nil {
+							return p.RunAccent.Mix(p.TextSubtle, traceSegmentEase(settle.Get()))
+						}
 						return p.TextSubtle
 					})))
 
 			}
 
+			revealAttr := settleMetaRevealStyle(settle)
 			switch {
 			case info.IsRunning:
-				liveText("sub-run-lbl-"+item.ID, s.trSig("Running"), true, s.reduceMotion).
+				runEl := liveText("sub-run-lbl-"+item.ID, s.trSig("Running"), true, s.reduceMotion).
 					Style(style.FontSize(11), style.FontWeight(580), style.TextColor(s.palColor(func(p palette) style.Color { return p.RunAccent })), style.SingleLine(true), style.NoShrink(true))
-			case info.IsError:
-				ui.Text(s.trSig("Failed")).Style(style.FontSize(11), style.FontWeight(580), style.TextColor(s.palColor(func(p palette) style.Color { return p.FailAccent })), style.SingleLine(true))
-			case info.IsInterrupted:
-				ui.Text(s.trSig("Stopped")).Style(style.FontSize(11), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.SingleLine(true))
-			case duration() < time.Second && steps == 0:
-				ui.Text(s.trSig("Done")).Style(style.FontSize(11), style.FontWeight(540), style.TextColor(s.palColor(func(p palette) style.Color { return p.OkText })), style.SingleLine(true))
+				if v != nil {
+					ui.Watch(runEl.Size().Get, func(sz, _ ui.Size) {
+						if sz.Width > 0 {
+							if snap, ok := v.liveStepSnap[snapKey]; ok && snap.subRunningLbl == runLblText {
+								snap.subRunningW = sz.Width
+								v.liveStepSnap[snapKey] = snap
+							}
+						}
+					})
+				}
+			default:
+				if settle != nil && settleAnim != nil && settleAnim.snap.subRunningLbl != "" {
+					fromW := settleAnim.snap.subRunningW
+					if fromW <= 0 {
+						fromW = estimateStepVerbWidth(settleAnim.snap.subRunningLbl)
+					}
+					width := func() float32 { return fromW * (1 - traceSegmentEase(settle.Get())) }
+					ui.Show(func() bool { return settle.Get() < 0.999 && width() > 0.25 }, func() {
+						ui.Row().Key("sub-run-exit-"+item.ID).Style(
+							style.Width(width), style.Height(16), style.Overflow(style.Clip),
+							style.Align(style.Center), style.Justify(style.Start), style.NoShrink(true),
+							ui.LiveOpacity(func() float32 { return 1 - ui.EaseOut(clamp01(settle.Get()*2.2)) }),
+						).IgnoreInput(true).Children(func() {
+							ui.Text(settleAnim.snap.subRunningLbl).Style(style.FontSize(11), style.FontWeight(580),
+								style.TextColor(s.palColor(func(p palette) style.Color { return p.RunAccent })), style.SingleLine(true), style.NoShrink(true))
+						})
+					})
+				}
+				switch {
+				case info.IsError:
+					ui.Text(s.trSig("Failed")).Style(style.FontSize(11), style.FontWeight(580), style.TextColor(s.palColor(func(p palette) style.Color { return p.FailAccent })), style.SingleLine(true), revealAttr)
+				case info.IsInterrupted:
+					ui.Text(s.trSig("Stopped")).Style(style.FontSize(11), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })), style.SingleLine(true), revealAttr)
+				case duration() < time.Second && steps == 0:
+					ui.Text(s.trSig("Done")).Style(style.FontSize(11), style.FontWeight(540), style.TextColor(s.palColor(func(p palette) style.Color { return p.OkText })), style.SingleLine(true), revealAttr)
+				}
 			}
 
 			ui.Show(func() bool { return duration() >= time.Second }, func() {
+				durAttr := style.Attr{}
+				if settle != nil && settleAnim != nil && !settleAnim.snap.hadDuration {
+					durAttr = revealAttr
+				}
 				ui.Text(func() string {
 					_ = rx.language.Get()
 					return fmtTraceDur(duration(), s.isZH())
@@ -1486,8 +1537,11 @@ func (s *desktop) subagentCompactRow(p palette, t domain.Thread, item domain.Ent
 						if info.IsRunning {
 							return p.RunAccent
 						}
+						if settle != nil && settleAnim != nil && settleAnim.snap.hadDuration {
+							return p.RunAccent.Mix(p.TextSubtle, traceSegmentEase(settle.Get()))
+						}
 						return p.TextSubtle
-					})))
+					})), durAttr)
 			})
 			ui.Show(viewing.Get, func() {
 				ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
@@ -2405,7 +2459,7 @@ func (s *desktop) subagentPanelTabs(key string, tabs []subagentTab, activeKey fu
 					if filter {
 						height, radius = 24, 999
 					}
-					b := ui.ButtonBase().Key(tabPrefix+tab.id).Label(label).Selected(active).Group().
+					b := ui.ButtonBase().Key(tabPrefix+tab.id).Label(label).AccessSelected(active).Group().
 						Style(style.Height(height), style.Padding(0, 9, 0, 7), style.Gap(5.5), style.Radius(radius), style.Align(style.Center),
 							style.NoShrink(true), style.Cursor(style.CursorPointer), style.BorderWidth(1), style.BorderColor(style.Transparent),
 							s.palStyle(func(p palette) style.Attr {

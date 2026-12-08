@@ -616,12 +616,13 @@ func TestCLITerminalHidesRedundantHeaderAndSyncsLiveTitle(t *testing.T) {
 		t.Fatalf("expected updated live title 'vim main.go' synced to both sidebar and CLI header (count=3), got %d", vimCount)
 	}
 
-	// 4. Bare filesystem path title falls back cleanly to tb.Title ("SHELL CLI").
+	// 4. Bare filesystem path title on a plain shell resolves to the accessed directory
+	// name instead of the legacy "SHELL CLI" placeholder.
 	if err := v.apply(terminal.Frame{
 		Sequence:     3,
 		BaseSequence: 2,
 		Active:       1,
-		Panes:        []terminal.PaneFrame{{ID: 1, Title: "/Users/viking/GolandProjects/Akivili", Size: size}},
+		Panes:        []terminal.PaneFrame{{ID: 1, Title: "/Users/viking/GolandProjects/shark-cmdb", Size: size}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -630,14 +631,17 @@ func TestCLITerminalHidesRedundantHeaderAndSyncsLiveTitle(t *testing.T) {
 		s.bumpCLITerm()
 	})
 	tt.Frame()
-	fallbackCount := 0
+	if tt.HasText("SHELL CLI") {
+		t.Fatalf("plain terminal must never fall back to legacy 'SHELL CLI', texts=%v", tt.Texts())
+	}
+	dirCount := 0
 	for _, txt := range tt.Texts() {
-		if txt == "SHELL CLI" {
-			fallbackCount++
+		if txt == "shark-cmdb" {
+			dirCount++
 		}
 	}
-	if fallbackCount != 3 {
-		t.Fatalf("expected fallback 'SHELL CLI' in both sidebar and CLI header when OSC title is a bare path (count=3), got %d", fallbackCount)
+	if dirCount != 3 {
+		t.Fatalf("expected accessed directory 'shark-cmdb' in both sidebar and CLI header when OSC title is a bare path (count=3), got %d (texts=%v)", dirCount, tt.Texts())
 	}
 
 	// 5. Multi-pane split surfaces pane count badge and Maximize/Restore toggle in the CLI header.
@@ -770,6 +774,173 @@ func TestNativeTerminalCursorBlinksWhenFocusedAndStopsUnderReduceMotion(t *testi
 	tt.Advance(550 * time.Millisecond)
 	if !hasCursorPixels(tt.Image()) {
 		t.Fatal("expected terminal cursor steady ON under ReduceMotion")
+	}
+}
+
+func TestPlainTerminalNamingLiveAddressSyncAndNoShellCLI(t *testing.T) {
+	s := freshDesktopForTest()
+	s.ctx = nil
+	s.connected = true
+	s.prefs.Language = "zh-CN"
+	s.prefs.ReduceMotion = true
+	s.prefs.SidebarHidden = false
+	s.prefs.ShowWorkspace = false
+	s.prefs.ShowChecks = false
+	s.snapshot.Projects = []domain.Project{
+		{ID: "proj-akivili", Name: "Akivili", Path: "/Users/viking/GolandProjects/Akivili"},
+	}
+	s.project = "proj-akivili"
+	s.workbench.ternLoaded = true
+	s.workbench.mode = workbenchCLI
+	s.workbench.cliMode = true
+	s.workbench.composingCLI = false
+
+	// 1. Spawning a new plain shell tab must use the project directory name, never "SHELL CLI".
+	s.spawnTernAgentTab("shell", "", "")
+	if len(s.workbench.ternStatus.Tabs) != 1 {
+		t.Fatalf("expected 1 spawned shell tab, got %d", len(s.workbench.ternStatus.Tabs))
+	}
+	if got := s.workbench.ternStatus.Tabs[0].Title; got != "Akivili" {
+		t.Fatalf("expected spawned plain terminal title 'Akivili', got %q", got)
+	}
+
+	// 2. Legacy persisted "SHELL CLI" tab + background tab with LiveLocation + Agent CLI tab.
+	s.workbench.activeBlockID = "vpty-shell-1"
+	s.workbench.ternStatus.Tabs = []app.TernTab{
+		{
+			BlockID:    "vpty-shell-1",
+			Title:      "SHELL CLI", // legacy persisted title must never appear in UI
+			AgentKind:  "shell",
+			HostKind:   domain.CLITermHostBuiltin,
+			HostID:     domain.CLITermHostBuiltin,
+			HostLabel:  "Built-in terminal",
+			ShellLabel: "zsh",
+			Cwd:        "/Users/viking/GolandProjects/Akivili",
+			Live:       true,
+		},
+		{
+			BlockID:      "vpty-shell-bg",
+			Title:        "SHELL CLI",
+			AgentKind:    "shell",
+			HostKind:     domain.CLITermHostBuiltin,
+			HostID:       domain.CLITermHostBuiltin,
+			HostLabel:    "Built-in terminal",
+			ShellLabel:   "zsh",
+			Cwd:          "/Users/viking/GolandProjects/shark-cmdb",
+			LiveLocation: "maintain@shark-26-73:~",
+			Live:         true,
+		},
+		{
+			BlockID:    "vpty-claude-1",
+			Title:      "CLAUDE CLI",
+			AgentKind:  "claude",
+			HostKind:   domain.CLITermHostBuiltin,
+			HostID:     domain.CLITermHostBuiltin,
+			HostLabel:  "Built-in terminal",
+			ShellLabel: "zsh",
+			Cwd:        "/Users/viking/GolandProjects/Akivili",
+			Live:       true,
+		},
+	}
+
+	size := terminal.Size{Cols: 100, Rows: 28}
+	v := &nativeTerminalView{
+		ctx:          context.Background(),
+		panes:        make(map[int]*terminalViewport),
+		splitRatios:  make(map[int]float64),
+		queue:        make(chan terminalRequest, 32),
+		onMetaChange: s.bumpCLITerm,
+	}
+	if err := v.apply(terminal.Frame{
+		Sequence: 1, Active: 1, Layout: &terminal.Layout{Pane: 1},
+		Panes: []terminal.PaneFrame{{
+			ID: 1, Size: size, Cwd: "/Users/viking/GolandProjects/Akivili",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.cliPTYView("vpty-shell-1").term = v
+
+	// Bare filesystem path OSC title on an Agent CLI tab must preserve "CLAUDE CLI".
+	agentView := &nativeTerminalView{
+		ctx:         context.Background(),
+		panes:       make(map[int]*terminalViewport),
+		splitRatios: make(map[int]float64),
+		queue:       make(chan terminalRequest, 32),
+	}
+	if err := agentView.apply(terminal.Frame{
+		Sequence: 1, Active: 1, Layout: &terminal.Layout{Pane: 1},
+		Panes: []terminal.PaneFrame{{
+			ID: 1, Size: size, Title: "/Users/viking/GolandProjects/Akivili",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.cliPTYView("vpty-claude-1").term = agentView
+
+	tt, post := newTesterWithPost(s.view, 1280, 760)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Frame()
+
+	if tt.HasText("SHELL CLI") {
+		t.Fatalf("legacy 'SHELL CLI' must never render in sidebar or header, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("Akivili") {
+		t.Fatalf("expected active plain terminal to display its directory 'Akivili', texts=%v", tt.Texts())
+	}
+	if !tt.HasText("maintain@shark-26-73:~") {
+		t.Fatalf("expected unattached background plain terminal to display its live SSH location, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("CLAUDE CLI") {
+		t.Fatalf("expected agent CLI tab to keep 'CLAUDE CLI' when OSC title is a bare path, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("内置终端") {
+		t.Fatalf("expected localized Chinese host badge '内置终端' in header, texts=%v", tt.Texts())
+	}
+
+	// 3. Automatic live sync on v.bumpRev() alone (WITHOUT manually calling s.bumpCLITerm()):
+	// SSH connect -> nested remote prompt -> exit back to a different local directory.
+	if err := v.apply(terminal.Frame{
+		Sequence: 2, BaseSequence: 1, Active: 1,
+		Panes: []terminal.PaneFrame{{
+			ID:           1,
+			Size:         size,
+			Cwd:          "/Users/viking/GolandProjects/Akivili",
+			Location:     "maintain@ywzx-harbor-25-109:~",
+			RemoteTarget: "172.28.25.249",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	post(func() { v.bumpRev() })
+	tt.Frame()
+	if _, ok := tt.AccessByRole(ui.RoleButton, "maintain@ywzx-harbor-25-109:~"); !ok {
+		t.Fatalf("expected sidebar tab auto-synced to SSH host via onMetaChange, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("172.28.25.249") {
+		t.Fatalf("expected SSH target IP '172.28.25.249' surfaced in header/subtitle, texts=%v", tt.Texts())
+	}
+
+	// Exit SSH and cd into shark-cmdb -> auto-updates both sidebar and header to "shark-cmdb".
+	if err := v.apply(terminal.Frame{
+		Sequence: 3, BaseSequence: 2, Active: 1,
+		Panes: []terminal.PaneFrame{{
+			ID:   1,
+			Size: size,
+			Cwd:  "/Users/viking/GolandProjects/shark-cmdb",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	post(func() { v.bumpRev() })
+	tt.Frame()
+	if _, ok := tt.AccessByRole(ui.RoleButton, "shark-cmdb"); !ok {
+		t.Fatalf("expected sidebar tab auto-updated to local directory 'shark-cmdb' after SSH exit, texts=%v", tt.Texts())
+	}
+	if tt.HasText("maintain@ywzx-harbor-25-109:~") {
+		t.Fatalf("stale remote SSH host must clear after exiting SSH, texts=%v", tt.Texts())
 	}
 }
 

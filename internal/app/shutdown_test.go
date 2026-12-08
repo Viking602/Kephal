@@ -2,12 +2,15 @@ package app
 
 import (
 	"context"
+	"errors"
+	"os"
 	"os/exec"
 	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/json"
 
+	"kephal/internal/buildinfo"
 	"kephal/internal/domain"
 	"kephal/internal/ipc"
 	agent "kephal/internal/runtime"
@@ -113,6 +116,10 @@ func TestShutdownTerminatesActiveRunCleanlyAsInterrupted(t *testing.T) {
 				t.Fatal("timed out waiting for run to start")
 			}
 
+			request := PrepareRestartParams{BuildID: buildinfo.BuildFingerprint(), PID: os.Getpid()}
+			if accepted, err := a.prepareRestart(ctx, request); err != nil || accepted || a.isStopping() {
+				t.Fatalf("guarded restart interrupted a working daemon: accepted=%t, err=%v", accepted, err)
+			}
 			shutStart := time.Now()
 			a.RequestShutdown()
 			a.Wait()
@@ -205,4 +212,29 @@ func TestExecuteHasNoWallClockDeadline(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for execute to invoke runtime")
 	}
+}
+
+func TestIdleRestartGatesAdmission(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a := &App{cancel: cancel, appCtx: ctx}
+	p := PrepareRestartParams{PID: os.Getpid(), BuildID: buildinfo.BuildFingerprint()}
+	wrong := p
+	wrong.PID++
+	if ok, err := a.prepareRestart(ctx, wrong); ok || !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("stale instance accepted: %t %v", ok, err)
+	}
+	a.restartGate.RLock()
+	ok, err := a.prepareRestart(ctx, p)
+	a.restartGate.RUnlock()
+	if err != nil || ok || a.isStopping() {
+		t.Fatalf("admission raced a new job: %t %v", ok, err)
+	}
+	if ok, err := a.prepareRestart(ctx, p); !ok || err != nil {
+		t.Fatalf("idle restart refused: %t %v", ok, err)
+	}
+	if _, err := a.Handle(ctx, ipc.Request{Method: "tern.spawn"}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("another terminal was admitted after restart: %v", err)
+	}
+	<-ctx.Done()
 }
