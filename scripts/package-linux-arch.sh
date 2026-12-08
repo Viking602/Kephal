@@ -394,22 +394,27 @@ if command -v makepkg >/dev/null 2>&1; then
 elif command -v docker >/dev/null 2>&1; then
   HOST_UID="$(id -u)"
   HOST_GID="$(id -g)"
+  cat > "$WORK_DIR/build-in-arch.sh" <<'ARCHBUILD'
+#!/usr/bin/env bash
+set -euo pipefail
+
+groupadd -g "${HOST_GID}" -o builder
+useradd -m -u "${HOST_UID}" -g "${HOST_GID}" -o -s /bin/bash builder
+su - builder -c "cd /work && makepkg --config /work/makepkg.conf -f --nodeps --skipchecksums"
+pacman -Qpi "/work/${PKG_FILE}"
+PKG_FILES="$(pacman -Qpl "/work/${PKG_FILE}")"
+echo "--- Package file count: $(printf '%s\n' "$PKG_FILES" | wc -l) ---"
+printf '%s\n' "$PKG_FILES" | awk 'NR<=30'
+rm -rf /work/pkg /work/src
+ARCHBUILD
+  chmod 0755 "$WORK_DIR/build-in-arch.sh"
   docker run --rm \
     -e "HOST_UID=${HOST_UID}" \
     -e "HOST_GID=${HOST_GID}" \
     -e "PKG_FILE=${PKG_FILE}" \
     -v "$WORK_DIR:/work" \
     archlinux:base-devel \
-    bash -euo pipefail -c '
-      groupadd -g "${HOST_GID}" -o builder
-      useradd -m -u "${HOST_UID}" -g "${HOST_GID}" -o -s /bin/bash builder
-      su - builder -c "cd /work && makepkg --config /work/makepkg.conf -f --nodeps --skipchecksums"
-      pacman -Qpi "/work/${PKG_FILE}"
-      PKG_FILES="$(pacman -Qpl "/work/${PKG_FILE}")"
-      echo "--- Package file count: $(printf '%s\n' "$PKG_FILES" | wc -l) ---"
-      printf '%s\n' "$PKG_FILES" | awk 'NR<=30'
-      rm -rf /work/pkg /work/src
-    '
+    bash /work/build-in-arch.sh
 else
   echo "error: makepkg or docker (with archlinux:base-devel) is required to build an Arch/Omarchy .pkg.tar.zst package" >&2
   exit 1
