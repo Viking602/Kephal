@@ -38,16 +38,7 @@ try {
     $licenses = Join-Path $stage 'licenses'
     $null = New-Item -ItemType Directory -Path $licenses -Force
 
-    # 1. Generate PE resource (.ico + VERSIONINFO FileDescription/ProductName) for the app.
-    $rsrcScript = Join-Path $PSScriptRoot 'gen-windows-rsrc.ps1'
-    $sysoPath = Join-Path $source 'cmd\kephal\resource_windows_amd64.syso'
-    if ($Dev) {
-        & $rsrcScript -Dev -OutPath $sysoPath
-    } else {
-        & $rsrcScript -OutPath $sysoPath
-    }
-
-    # 2. Build the unified desktop binary (GUI + in-process daemon + merged pure-Go CEF 158 browser-engine).
+    # Resolve semantic version before generating PE resources and compiling binaries.
     if (-not $Version) { $Version = $env:KEPHAL_VERSION }
     if (-not $Version) {
         try {
@@ -57,6 +48,17 @@ try {
     }
     $Version = ($Version -replace '^[vV]', '').Trim()
     if (-not $Version) { $Version = '0.1.0' }
+
+    # 1. Generate PE resource (.ico + VERSIONINFO FileDescription/ProductName/Version) for the app.
+    $rsrcScript = Join-Path $PSScriptRoot 'gen-windows-rsrc.ps1'
+    $sysoPath = Join-Path $source 'cmd\kephal\resource_windows_amd64.syso'
+    if ($Dev) {
+        & $rsrcScript -Dev -Version $Version -OutPath $sysoPath
+    } else {
+        & $rsrcScript -Version $Version -OutPath $sysoPath
+    }
+
+    # 2. Build the unified desktop binary (GUI + in-process daemon + merged pure-Go CEF 158 browser-engine).
     $gitCommit = ''
     try { $gitCommit = (git -C $source rev-parse --short=12 HEAD 2>$null | Out-String).Trim() } catch {}
     $buildDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -67,7 +69,7 @@ try {
     } finally {
         if ($Dev) {
             # Always restore default Release .syso in the workspace after a DEV build.
-            & $rsrcScript -OutPath $sysoPath
+            & $rsrcScript -Version $Version -OutPath $sysoPath
         }
     }
 
@@ -193,9 +195,9 @@ try {
     #    and pack ALL staged contents (kephal.exe + bundled CEF browser engine + docs) into
     #    one standalone installer executable: dist\Kephal-Setup-windows-amd64.exe.
     if ($Dev) {
-        & $rsrcScript -Dev -Setup -OutPath $installerSyso
+        & $rsrcScript -Dev -Setup -Version $Version -OutPath $installerSyso
     } else {
-        & $rsrcScript -Setup -OutPath $installerSyso
+        & $rsrcScript -Setup -Version $Version -OutPath $installerSyso
     }
     $stubGui = Join-Path $packageRoot 'kephal-installer-gui.exe'
     $packerCli = Join-Path $packageRoot 'kephal-packer.exe'

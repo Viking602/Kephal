@@ -107,7 +107,7 @@ func scoreAsset(name, goos, goarch string, isDev bool) int {
 func matchOSAndFormat(low, goos string) (bool, int) {
 	hasDarwin := containsAny(low, "darwin", "macos", "osx", "-mac-", "_mac_", ".dmg")
 	hasWindows := containsAny(low, "windows", "win64", "win32", "-win-", "_win_", ".exe", ".msi")
-	hasLinux := containsAny(low, "linux", ".appimage", ".deb", ".rpm")
+	hasLinux := containsAny(low, "linux", ".appimage", ".deb", ".rpm", ".pkg.tar.zst", ".pkg.tar.xz")
 
 	switch goos {
 	case "darwin":
@@ -160,6 +160,8 @@ func matchOSAndFormat(low, goos string) (bool, int) {
 			return true, 85
 		case strings.HasSuffix(low, ".appimage"):
 			return true, 80
+		case strings.HasSuffix(low, ".pkg.tar.zst") || strings.HasSuffix(low, ".pkg.tar.xz"):
+			return true, 75
 		case strings.HasSuffix(low, ".deb"):
 			return true, 70
 		case strings.HasSuffix(low, ".rpm"):

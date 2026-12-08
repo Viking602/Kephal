@@ -1,7 +1,8 @@
 param(
     [switch]$Dev,
     [switch]$Setup,
-    [string]$OutPath
+    [string]$OutPath,
+    [string]$Version = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +14,17 @@ $ico = Join-Path $root 'assets\brand\kephal.ico'
 if (-not (Test-Path -LiteralPath $ico)) {
     throw "Missing Windows icon: $ico"
 }
+
+$cleanVer = ($Version -replace '^[vV]', '').Trim()
+if (-not $cleanVer) { $cleanVer = '0.1.0' }
+$verMatch = [regex]::Match($cleanVer, '^(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?')
+$vMajor = if ($verMatch.Success) { [int]$verMatch.Groups[1].Value } else { 0 }
+$vMinor = if ($verMatch.Success) { [int]$verMatch.Groups[2].Value } else { 1 }
+$vPatch = if ($verMatch.Success -and $verMatch.Groups[3].Success) { [int]$verMatch.Groups[3].Value } else { 0 }
+$vBuild = if ($verMatch.Success -and $verMatch.Groups[4].Success) { [int]$verMatch.Groups[4].Value } else { 0 }
+$winVerComma = "$vMajor,$vMinor,$vPatch,$vBuild"
+$winVerDot   = "$vMajor.$vMinor.$vPatch.$vBuild"
+$rcProdVer   = ($cleanVer -replace '["\\]', '')
 
 if ($Setup) {
     if ($Dev) {
@@ -149,7 +161,7 @@ $tmpManifest = "$tmpPrefix.manifest"
 $manifestContent = @"
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="$assemblyName" version="0.1.0.0"/>
+  <assemblyIdentity type="win32" name="$assemblyName" version="$winVerDot"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -193,8 +205,8 @@ try {
 1 24 "$manifestEscaped"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     0,1,0,0
-PRODUCTVERSION  0,1,0,0
+FILEVERSION     $winVerComma
+PRODUCTVERSION  $winVerComma
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -207,11 +219,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Kephal\0"
             VALUE "FileDescription",  "$fileDesc\0"
-            VALUE "FileVersion",      "0.1.0.0\0"
+            VALUE "FileVersion",      "$winVerDot\0"
             VALUE "InternalName",     "$intName\0"
             VALUE "OriginalFilename", "$origName\0"
             VALUE "ProductName",      "$prodName\0"
-            VALUE "ProductVersion",   "0.1.0.0\0"
+            VALUE "ProductVersion",   "$rcProdVer\0"
         END
     END
     BLOCK "VarFileInfo"
@@ -222,10 +234,24 @@ END
 "@
     [System.IO.File]::WriteAllText($tmpRc, $rcContent, [System.Text.UTF8Encoding]::new($false))
     $windres = Get-Command windres -ErrorAction SilentlyContinue
-    if (-not $windres) {
+    $windresPath = if ($windres) { $windres.Source } else { $null }
+    if (-not $windresPath) {
+        foreach ($cand in @(
+            'C:\msys64\mingw64\bin\windres.exe',
+            'C:\msys64\ucrt64\bin\windres.exe',
+            'C:\ProgramData\mingw64\mingw64\bin\windres.exe',
+            'C:\Strawberry\c\bin\windres.exe'
+        )) {
+            if (Test-Path -LiteralPath $cand) {
+                $windresPath = $cand
+                break
+            }
+        }
+    }
+    if (-not $windresPath) {
         throw 'windres not found on PATH (required to compile Windows PE .syso resources)'
     }
-    & $windres.Source -F pe-x86-64 -O coff -i $tmpRc -o $OutPath
+    & $windresPath -F pe-x86-64 -O coff -i $tmpRc -o $OutPath
     if ($LASTEXITCODE -ne 0) {
         throw "windres failed with exit code $LASTEXITCODE"
     }

@@ -88,7 +88,8 @@ VERSION_LDFLAGS="-X kephal/internal/buildinfo.version=${APP_VERSION} -X kephal/i
 
 (
   cd "$ROOT"
-  GOTOOLCHAIN=auto go build "${BUILD_ARGS[@]}" -ldflags "$VERSION_LDFLAGS" -o "$MACOS_DIR/$BIN_NAME" ./cmd/kephal
+  CGO_ENABLED=0 GOTOOLCHAIN=auto GOOS=darwin GOARCH="$TARGET_ARCH" \
+    go build -trimpath "${BUILD_ARGS[@]}" -ldflags "$VERSION_LDFLAGS" -o "$MACOS_DIR/$BIN_NAME" ./cmd/kephal
 )
 
 # Bundle the built-in browser runtime (Kephal Browser Engine.app + Spotify CEF 158) inside
@@ -383,12 +384,16 @@ HENTPLIST
   fi
   if [[ ${#BUNDLED_HELPERS[@]} -gt 0 ]]; then
     CEF_FW="$CONTENTS/Helpers/Kephal Browser Engine.app/Contents/Frameworks/Chromium Embedded Framework.framework"
-    if [[ -d "$CEF_FW/Libraries" ]]; then
-      for cef_lib in "$CEF_FW/Libraries"/*.dylib; do
-        [[ -f "$cef_lib" ]] && codesign "${SIGN_FLAGS[@]}" "$cef_lib" >/dev/null
-      done
-    fi
     if [[ -d "$CEF_FW" ]]; then
+      # Sign every nested Mach-O binary/library inside Chromium Embedded Framework.framework
+      # (Libraries/*.dylib, Helpers/chrome_crashpad_handler, etc.) before signing the
+      # framework bundle itself, as required by Apple Hardened Runtime & notarization.
+      while IFS= read -r -d '' nested_bin; do
+        [[ "$nested_bin" == "$CEF_FW/Chromium Embedded Framework" ]] && continue
+        if file -b "$nested_bin" | grep -q 'Mach-O'; then
+          codesign "${SIGN_FLAGS[@]}" "$nested_bin" >/dev/null
+        fi
+      done < <(find "$CEF_FW" -type f -print0)
       codesign "${SIGN_FLAGS[@]}" "$CEF_FW" >/dev/null
     fi
     for helper_app in "${BUNDLED_HELPERS[@]}"; do
@@ -434,13 +439,24 @@ if [[ "$BUILD_DMG" -eq 1 ]]; then
 
   TMP_DMG="${DMG_OUT}.tmp.dmg"
   rm -f "$TMP_DMG" "$DMG_OUT"
-  hdiutil create \
-    -volname "$DISPLAY_NAME" \
-    -srcfolder "$DMG_STAGE" \
-    -ov \
-    -format UDZO \
-    -imagekey zlib-level=9 \
-    "$TMP_DMG" >/dev/null
+  for attempt in 1 2 3; do
+    rm -f "$TMP_DMG"
+    if hdiutil create \
+      -volname "$DISPLAY_NAME" \
+      -srcfolder "$DMG_STAGE" \
+      -ov \
+      -format UDZO \
+      -imagekey zlib-level=9 \
+      "$TMP_DMG" >/dev/null; then
+      break
+    fi
+    if [[ "$attempt" -eq 3 ]]; then
+      echo "error: hdiutil create failed after 3 attempts" >&2
+      exit 1
+    fi
+    echo "hdiutil create failed (attempt ${attempt}/3), retrying..." >&2
+    sleep 2
+  done
   mv -f "$TMP_DMG" "$DMG_OUT"
 
   if command -v codesign >/dev/null 2>&1 && [[ "${KEPHAL_SIGN_IDENTITY:-}" != "" ]] && [[ "${KEPHAL_SIGN_IDENTITY:-}" != "-" ]]; then

@@ -81,6 +81,22 @@ func TestSelectAssetMatchingAndChecksum(t *testing.T) {
 		t.Fatalf("linux/amd64 release: got %+v", got)
 	}
 
+	archAssets := []githubAsset{
+		{Name: "Kephal-darwin-arm64.dmg", BrowserDownloadURL: "https://example.test/Kephal-darwin-arm64.dmg", Size: 200},
+		{Name: "Kephal-Setup-windows-amd64.exe", BrowserDownloadURL: "https://example.test/Kephal-Setup-windows-amd64.exe", Size: 300},
+		{Name: "kephal-1.0.0-1-x86_64.pkg.tar.zst", BrowserDownloadURL: "https://example.test/kephal-1.0.0-1-x86_64.pkg.tar.zst", Size: 400},
+		{Name: "kephal-1.0.0-1-aarch64.pkg.tar.zst", BrowserDownloadURL: "https://example.test/kephal-1.0.0-1-aarch64.pkg.tar.zst", Size: 401},
+		{Name: "SHA256SUMS.txt", BrowserDownloadURL: "https://example.test/SHA256SUMS.txt", Size: 10},
+	}
+	got, csum = SelectAsset(archAssets, "linux", "amd64", false)
+	if got == nil || got.Name != "kephal-1.0.0-1-x86_64.pkg.tar.zst" || csum != "https://example.test/SHA256SUMS.txt" {
+		t.Fatalf("linux/amd64 arch pkg: got=%+v csum=%q", got, csum)
+	}
+	got, _ = SelectAsset(archAssets, "linux", "arm64", false)
+	if got == nil || got.Name != "kephal-1.0.0-1-aarch64.pkg.tar.zst" {
+		t.Fatalf("linux/arm64 arch pkg: got=%+v", got)
+	}
+
 	parsed := ParseChecksumText(
 		strings.Repeat("b", 64)+"  Kephal-Setup-windows-amd64.exe\n"+
 			strings.Repeat("c", 64)+" *Kephal-darwin-amd64.dmg\n",
