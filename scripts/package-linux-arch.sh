@@ -369,6 +369,7 @@ PKGBUILD
 cat > "$WORK_DIR/makepkg.conf" <<MKCONF
 source /etc/makepkg.conf
 CARCH='${ARCH_TARGET}'
+PACKAGER='Kephal <https://github.com/Viking602/Kephal>'
 PKGEXT='.pkg.tar.zst'
 COMPRESSZST=(zstd -c -T0 -15 -)
 MKCONF
@@ -404,8 +405,9 @@ elif command -v docker >/dev/null 2>&1; then
       useradd -m -u "${HOST_UID}" -g "${HOST_GID}" -o -s /bin/bash builder
       su - builder -c "cd /work && makepkg --config /work/makepkg.conf -f --nodeps --skipchecksums"
       pacman -Qpi "/work/${PKG_FILE}"
-      echo "--- Package file count: $(pacman -Qpl "/work/${PKG_FILE}" | wc -l) ---"
-      pacman -Qpl "/work/${PKG_FILE}" | head -n 30
+      PKG_FILES="$(pacman -Qpl "/work/${PKG_FILE}")"
+      echo "--- Package file count: $(printf '%s\n' "$PKG_FILES" | wc -l) ---"
+      printf '%s\n' "$PKG_FILES" | awk 'NR<=30'
       rm -rf /work/pkg /work/src
     '
 else
