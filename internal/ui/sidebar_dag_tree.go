@@ -593,6 +593,7 @@ func (s *desktop) sidebarCLITabRow(tb app.TernTab, indent float32) {
 		_ = rx.workbenchRev.Get()
 		_ = rx.cliTermRev.Get()
 		_ = wrx.cliRev.Get()
+		_ = rx.language.Get()
 		return s.cliTabDisplayTitle(tb)
 	}
 	selectedFn := func() bool {
@@ -709,7 +710,11 @@ func (s *desktop) sidebarCLITabRow(tb app.TernTab, indent float32) {
 					return
 				}
 				parts := make([]string, 0, 3)
-				if dir := cliShortDirName(tb.Cwd); dir != "" {
+				dispTitle := s.cliTabDisplayTitle(tb)
+				_, _, remoteTarget, liveCwd := s.cliTabLiveState(tb)
+				if remoteTarget != "" && !strings.Contains(strings.ToLower(dispTitle), strings.ToLower(remoteTarget)) {
+					parts = append(parts, remoteTarget)
+				} else if dir := cliSidebarSubtitlePath(liveCwd, dispTitle); dir != "" {
 					parts = append(parts, dir)
 				}
 				if sh := strings.TrimSpace(tb.ShellLabel); sh != "" {

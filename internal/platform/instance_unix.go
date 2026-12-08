@@ -38,7 +38,7 @@ func dialInstanceActivate(dataDir string, timeout time.Duration) (net.Conn, erro
 	return net.DialTimeout("unix", instanceActivateSocketPath(dataDir), timeout)
 }
 
-func isLockHeldError(err error) bool {
+func IsLockHeldError(err error) bool {
 	return errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN)
 }
 

@@ -407,7 +407,7 @@ func (s *desktop) settingsAppearancePage(narrow func() bool) {
 						})
 					})
 
-					ui.Dynamic(func() {
+					s.composerModelPopoverReactive(func() composerPickerOpts {
 						_ = rx.language.Get()
 						tg := curTG()
 						hasCustom := tg.Runtime != "" || tg.Model != ""
@@ -415,7 +415,7 @@ func (s *desktop) settingsAppearancePage(narrow func() bool) {
 						if !hasCustom {
 							triggerLabel = s.tr("Auto (fast model)")
 						}
-						s.composerModelPopover(s.palPeek(), composerPickerOpts{
+						return composerPickerOpts{
 							Key:                 "settings-title-model",
 							AllowSwitchRT:       true,
 							ModelOnly:           true,
@@ -431,12 +431,15 @@ func (s *desktop) settingsAppearancePage(narrow func() bool) {
 								updated.Model = model
 								s.saveTitleGeneratorSettings(updated)
 							},
-						})
+						}
 					})
 				})
 			},
 		)
 	})
+
+	// Desktop notifications section (flat hairline rows)
+	s.settingsDesktopNotificationsSection()
 
 	// Workspace defaults section (flat hairline rows)
 	s.settingsFlatGroupReactive(s.trSig("Workspace defaults"), func() {
@@ -470,6 +473,130 @@ func (s *desktop) settingsAppearancePage(narrow func() bool) {
 				})
 			},
 		)
+	})
+}
+
+func (s *desktop) settingsDesktopNotificationsSection() {
+	rx := s.rxInit()
+	curCfg := func() domain.NotificationConfig {
+		_ = rx.settingsRev.Get()
+		return s.notificationConfig()
+	}
+	enabledFn := func() bool { return curCfg().IsEnabled() }
+	osDeniedFn := func() bool {
+		_ = rx.desktopNotifyRev.Get()
+		return s.desktopNotify.osDenied
+	}
+
+	s.settingsFlatGroupReactive(s.trSig("Desktop notifications"), func() {
+		s.settingsFlatRowReactive(
+			s.trSig("Enable desktop notifications"),
+			s.trSig("Notify via system notifications when Agent tasks complete, wait for input, or hit errors while Kephal is in the background or on another session."),
+			func() bool { return enabledFn() || osDeniedFn() },
+			func() {
+				ui.Row().Style(style.Gap(10), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+					ui.Show(enabledFn, func() {
+						settingsGlassButton(
+							s.pal,
+							"notify-send-test",
+							s.trSig("Send test"),
+							kubai.BellRing(),
+							false,
+							false,
+							false,
+							func() { s.sendTestDesktopNotification() },
+						)
+					})
+					nebulaToggleSwitch(s.pal, "desktop-notify-master-switch", s.trSig("Enable desktop notifications"), enabledFn, false, func(next bool) {
+						updated := ui.Untrack(curCfg)
+						updated.DisableAll = !next
+						s.saveNotificationSettings(updated)
+					})
+				})
+			},
+		)
+
+		s.animatedDisclosure("desktop-notify-events", enabledFn, s.reduceMotion, func() {
+			s.settingsFlatRowReactive(
+				s.trSig("Task completed"),
+				s.trSig("Notify when an Agent turn or delegated task finishes."),
+				func() bool { return true },
+				func() {
+					nebulaToggleSwitch(s.pal, "desktop-notify-completed-switch", s.trSig("Task completed"), func() bool {
+						return curCfg().AllowsCompleted()
+					}, false, func(next bool) {
+						updated := ui.Untrack(curCfg)
+						updated.DisableCompleted = !next
+						s.saveNotificationSettings(updated)
+					})
+				},
+			)
+
+			s.settingsFlatRowReactive(
+				s.trSig("Waiting for input"),
+				s.trSig("Notify when an Agent pauses for approval, confirmation, or additional input."),
+				func() bool { return true },
+				func() {
+					nebulaToggleSwitch(s.pal, "desktop-notify-waiting-switch", s.trSig("Waiting for input"), func() bool {
+						return curCfg().AllowsWaitingInput()
+					}, false, func(next bool) {
+						updated := ui.Untrack(curCfg)
+						updated.DisableWaitingInput = !next
+						s.saveNotificationSettings(updated)
+					})
+				},
+			)
+
+			s.settingsFlatRowReactive(
+				s.trSig("Errors and failures"),
+				s.trSig("Notify when an Agent run fails, is blocked, or needs attention."),
+				func() bool { return true },
+				func() {
+					nebulaToggleSwitch(s.pal, "desktop-notify-error-switch", s.trSig("Errors and failures"), func() bool {
+						return curCfg().AllowsError()
+					}, false, func(next bool) {
+						updated := ui.Untrack(curCfg)
+						updated.DisableError = !next
+						s.saveNotificationSettings(updated)
+					})
+				},
+			)
+
+			s.settingsFlatRowReactive(
+				s.trSig("Notification sound"),
+				s.trSig("Play the system alert sound when a desktop notification arrives."),
+				osDeniedFn,
+				func() {
+					nebulaToggleSwitch(s.pal, "desktop-notify-sound-switch", s.trSig("Notification sound"), func() bool {
+						return curCfg().IsSoundEnabled()
+					}, false, func(next bool) {
+						updated := ui.Untrack(curCfg)
+						updated.MuteSound = !next
+						s.saveNotificationSettings(updated)
+					})
+				},
+			)
+		})
+
+		s.animatedDisclosure("desktop-notify-os-denied", osDeniedFn, s.reduceMotion, func() {
+			ui.Row().Style(
+				style.Width(style.Fill), style.Padding(10, 16, 12, 16), style.Gap(8),
+				style.Align(style.Center),
+				style.BorderWidth(1, 0, 0, 0),
+				style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+				style.Background(s.palColor(func(p palette) style.Color { return p.Warning.Alpha(0.08) })),
+			).Children(func() {
+				ui.Icon(kubai.TriangleAlert()).Style(
+					style.FontSize(14), style.NoShrink(true),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.Warning })),
+				)
+				ui.Text(s.trSig("System notifications are disabled for Kephal in OS settings. Task status still displays normally inside Kephal.")).Style(
+					style.FontSize(12), style.LineHeight(1.45),
+					style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+					style.Grow(1), style.MinWidth(0),
+				)
+			})
+		})
 	})
 }
 

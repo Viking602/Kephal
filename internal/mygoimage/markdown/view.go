@@ -206,6 +206,20 @@ type ViewElement struct {
 // line or a paragraph to end keeps it false until the stream is done.
 func (v *ViewElement) Revealed() ui.Reader[bool] { return v.revealed }
 
+// ShownBytes returns the length of the prefix already laid out by the view.
+// A virtualized row can restore that prefix when it mounts again.
+func (v *ViewElement) ShownBytes() int { return v.st.reveal.shown }
+
+// RevealSnapshot returns the current shown prefix and any in-flight fade marks
+// so a remounted streaming view can continue fading newly revealed ink seamlessly.
+func (v *ViewElement) RevealSnapshot() RevealSnapshot {
+	return RevealSnapshot{
+		src:   v.st.reveal.src,
+		shown: v.st.reveal.shown,
+		marks: slices.Clone(v.st.reveal.marks),
+	}
+}
+
 // ScrollToAnchor scrolls the scroll containers around the view to bring
 // to their top the heading of the slug name, with or without its "#", or to the block
 // Options.AnchorBlock finds for it, and reports whether the document has
@@ -227,7 +241,7 @@ func (v *ViewElement) ScrollToAnchor(name string) bool {
 //	markdown.View(app.readme, &app.md)
 func View[V ui.StringValue](src V, o *Options) *ViewElement {
 	c := ui.Current()
-	return build(c, stringReader(src), func() bool { return false }, o)
+	return build(c, stringReader(src), nil, o)
 }
 
 // Stream shows src, Markdown still being written until done is true, as
@@ -288,18 +302,14 @@ type viewState struct {
 	gen    int
 	reveal revealState
 	sb     spanBuilder
-	fade   func(src int) float32
+	fade   fadeRun
 	notes  map[string]int
 	// root holds the rows of the document's blocks, and notes those of
 	// its footnotes.
 	root, footnotes *blockRow
 	revealed        *ui.Signal[bool]
-	// tick makes the view step its reveal again, ticking a timer that is
-	// set.
-	tick    *ui.Signal[int]
-	ticking bool
-	// stopTick cancels the timer ticking, as the view goes.
-	stopTick func()
+	tick            *ui.Signal[int]
+	frames          *ui.FrameLoop
 	// pass counts the syncs, which mark the rows they keep.
 	pass int
 	// elems notes, for copying, the block each text of the view shows,
@@ -373,11 +383,23 @@ func build(c *ui.Context, src func() string, streaming func() bool, o *Options) 
 	th := &st.th
 	sv := style.Of(style.FontSize(th.FontSize), style.LineHeight(th.LineHeight), style.TextColor(th.Text), style.Font(th.Font))
 	root := ui.Column().BaseStyle(sv)
-	ui.OnCleanup(func() {
-		if st.ticking {
-			st.stopTick()
+	var reveal *Reveal
+	if streaming != nil {
+		reveal = o.Reveal
+		if reveal != nil && reveal.Restore != nil && reveal.Restore.shown > 0 {
+			st.reveal.src = reveal.Restore.src
+			st.reveal.shown = reveal.Restore.shown
+			st.reveal.marks = slices.Clone(reveal.Restore.marks)
+			st.reveal.revealing = len(st.reveal.marks) > 0
 		}
-	})
+		st.frames = ui.OnFrame(func(ui.Frame) bool {
+			st.tick.Update(func(n int) int { return n + 1 })
+			return true
+		})
+		st.frames.Stop()
+	} else {
+		streaming = func() bool { return false }
+	}
 	if o.ShareSelection {
 		if outer := building; outer != nil && outer.cur != nil {
 			n := &nestedView{st, outer.cur}
@@ -426,7 +448,7 @@ func build(c *ui.Context, src func() string, streaming func() bool, o *Options) 
 	// The text, whether it streams, and the reveal's ticks: each
 	// changes what shows, which update sets, writing the rows' signals.
 	ui.Watch(func() viewInput { return viewInput{src(), streaming(), st.tick.Get()} }, func(in, _ viewInput) {
-		st.update(in.text, in.streaming)
+		st.update(in.text, in.streaming, reveal)
 	})
 	if o.Anchor != nil {
 		ui.Watch(o.Anchor, func(name, _ string) {
@@ -450,14 +472,14 @@ type viewInput struct {
 
 // update shows text, being written while streaming: as much of it as the
 // reveal shows by now.
-func (st *viewState) update(text string, streaming bool) {
+func (st *viewState) update(text string, streaming bool, reveal *Reveal) {
 	now := st.c.Now()
 	if st.reveal.last.IsZero() {
 		// Text comes in from the next tick on, a unit per frame, not as
 		// it arrives and at the frame after.
 		st.reveal.last = now
 	}
-	shown, revealing := st.reveal.step(now, text, streaming, st.o.Reveal)
+	shown, revealing := st.reveal.step(now, text, streaming, reveal)
 	st.doc.SetStreaming(streaming || revealing)
 	if old, now := st.doc.Source(), text[:shown]; !strings.HasPrefix(now, old) {
 		// An edit, not more of the text. One as a task checked keeps the
@@ -474,7 +496,7 @@ func (st *viewState) update(text string, streaming bool) {
 		}
 	}
 	st.doc.Set(text[:shown])
-	st.fade = st.reveal.fadeAt(now, st.c.Preferences().ReduceMotion, st.o.Reveal)
+	st.fade = st.reveal.fadeAt(now, st.c.Preferences().ReduceMotion, reveal)
 	st.numberNotes()
 	st.pass++
 	st.texts = st.texts[:0]
@@ -491,12 +513,11 @@ func (st *viewState) update(text string, streaming bool) {
 		// Idle: the next text to reveal starts a step of its own, not
 		// one as long as the wait.
 		st.reveal.last = time.Time{}
-	} else if !st.ticking {
-		st.ticking = true
-		st.stopTick = st.c.After(16*time.Millisecond, func() {
-			st.ticking = false
-			st.tick.Update(func(n int) int { return n + 1 })
-		})
+		if st.frames != nil {
+			st.frames.Stop()
+		}
+	} else if st.frames != nil {
+		st.frames.Start()
 	}
 }
 
@@ -720,11 +741,7 @@ func (st *viewState) syncRow(r *blockRow, j int, tight bool, base spanStyle) {
 	switch b.Kind {
 	case parser.Paragraph, parser.Heading, parser.List, parser.Quote:
 	default:
-		a := float32(1)
-		if st.fade != nil {
-			a = st.fade(b.Start)
-		}
-		r.alpha.Set(a)
+		r.alpha.Set(st.fade.opacity(b.Start))
 	}
 	switch b.Kind {
 	case parser.Paragraph:
@@ -768,7 +785,7 @@ func (st *viewState) syncPara(r *blockRow, j int, base spanStyle) {
 	if st.synced != nil {
 		st.texts = append(st.texts, textRow{r, j})
 	}
-	fading := st.fade != nil && st.fade(max(b.End-1, b.Start)) < 1
+	fading := st.fade.opacity(max(b.End-1, b.Start)) < 1
 	if r.built && r.rev == b.Revision() && r.end == b.End && r.base == base && !r.para.fading && !fading && !b.Healed() && st.sameResolved(j, &r.para) {
 		return
 	}

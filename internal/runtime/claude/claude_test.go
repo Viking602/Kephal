@@ -696,6 +696,40 @@ func TestClaudeCustomModelExecutionEnv(t *testing.T) {
 	if offBound != "anthropic/claude-opus-4-6" || offMap["ANTHROPIC_API_KEY"] != "sk-ant-direct-key" || !slices.Contains(offStrip, "ANTHROPIC_AUTH_TOKEN") {
 		t.Fatalf("expected official Anthropic provider to use ANTHROPIC_API_KEY and strip ANTHROPIC_AUTH_TOKEN, got map=%+v strip=%v", offMap, offStrip)
 	}
+
+	// OpenCode Go in OAuth mode routes through Kephal's local provider proxy using the proxy token.
+	oauthProviders := []domain.CustomModelProvider{
+		(domain.CustomModelProvider{
+			ID:       "opencode-go",
+			Name:     "OpenCode Go",
+			API:      domain.ProviderAPIMulti,
+			BaseURL:  "https://opencode.ai/inference/go",
+			AuthMode: domain.ProviderAuthOAuth,
+			Enabled:  true,
+			Agents:   []string{"claude"},
+			Models:   []domain.CustomModelEntry{{ID: "claude-haiku-5-5", Enabled: true}},
+		}).Clone(),
+	}
+	effOAuth, oauthExtra, oauthStrip, oauthBound := codec.ResolveCustomModelExecutionWithProxy(
+		domain.Thread{Runtime: "claude", Model: "opencode-go/claude-haiku-5-5"},
+		cfg,
+		oauthProviders,
+		"http://127.0.0.1:55555",
+		"proxy-secret-token",
+	)
+	oauthMap := map[string]string{}
+	for _, ev := range oauthExtra {
+		oauthMap[ev.Key] = ev.Value
+	}
+	if oauthBound != "opencode-go/claude-haiku-5-5" || effOAuth.Model != "claude-haiku-5-5" {
+		t.Fatalf("unexpected Claude OAuth bound model: bound=%q eff=%q", oauthBound, effOAuth.Model)
+	}
+	if oauthMap["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:55555/_kephal/provider/opencode-go/anthropic-messages" ||
+		oauthMap["ANTHROPIC_AUTH_TOKEN"] != "proxy-secret-token" ||
+		!strings.Contains(oauthMap["ANTHROPIC_CUSTOM_HEADERS"], "X-Kephal-Proxy-Token: proxy-secret-token") ||
+		!slices.Contains(oauthStrip, "ANTHROPIC_API_KEY") {
+		t.Fatalf("unexpected Claude OpenCode Go OAuth proxy env: map=%+v strip=%v", oauthMap, oauthStrip)
+	}
 }
 
 func TestNestedSubagentControlRequestAndUnsupportedSubtypeAutoDecline(t *testing.T) {

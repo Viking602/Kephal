@@ -582,6 +582,46 @@ func NormalizeStorageConfig(c StorageConfig) StorageConfig {
 	return c
 }
 
+// NotificationConfig controls native desktop notifications for Agent task states.
+// Zero value enables all notification categories and sound by default.
+type NotificationConfig struct {
+	DisableAll          bool `json:"disable_all,omitempty"`
+	DisableCompleted    bool `json:"disable_completed,omitempty"`
+	DisableWaitingInput bool `json:"disable_waiting_input,omitempty"`
+	DisableError        bool `json:"disable_error,omitempty"`
+	MuteSound           bool `json:"mute_sound,omitempty"`
+}
+
+// IsEnabled reports whether desktop notifications are enabled overall.
+func (c NotificationConfig) IsEnabled() bool {
+	return !c.DisableAll
+}
+
+// AllowsCompleted reports whether completed run/task notifications are enabled.
+func (c NotificationConfig) AllowsCompleted() bool {
+	return !c.DisableAll && !c.DisableCompleted
+}
+
+// AllowsWaitingInput reports whether approval and user-input notifications are enabled.
+func (c NotificationConfig) AllowsWaitingInput() bool {
+	return !c.DisableAll && !c.DisableWaitingInput
+}
+
+// AllowsError reports whether failed/blocked error notifications are enabled.
+func (c NotificationConfig) AllowsError() bool {
+	return !c.DisableAll && !c.DisableError
+}
+
+// IsSoundEnabled reports whether desktop notifications may play the system sound.
+func (c NotificationConfig) IsSoundEnabled() bool {
+	return !c.MuteSound
+}
+
+// NormalizeNotificationConfig returns a clean copy of NotificationConfig.
+func NormalizeNotificationConfig(c NotificationConfig) NotificationConfig {
+	return c
+}
+
 // RuntimeSettings persists user-configured launch settings across runtimes.
 type RuntimeSettings struct {
 	Runtimes            map[string]RuntimeConfig `json:"runtimes"`
@@ -594,6 +634,8 @@ type RuntimeSettings struct {
 	CLITerminal         CLITerminalConfig        `json:"cli_terminal,omitempty"`
 	Storage             StorageConfig            `json:"storage,omitempty"`
 	Sandbox             SandboxConfig            `json:"sandbox,omitempty"`
+	Updater             UpdaterConfig            `json:"updater,omitempty"`
+	Notifications       NotificationConfig       `json:"notifications,omitempty"`
 }
 
 // IsCodexPiBridgeEnabled reports whether Codex credentials and models should be bridged into Pi.
@@ -646,6 +688,8 @@ func (s RuntimeSettings) Clone() RuntimeSettings {
 		CLITerminal:         NormalizeCLITerminalConfig(s.CLITerminal),
 		Storage:             NormalizeStorageConfig(s.Storage),
 		Sandbox:             NormalizeSandboxConfig(s.Sandbox),
+		Updater:             NormalizeUpdaterConfig(s.Updater),
+		Notifications:       NormalizeNotificationConfig(s.Notifications),
 	}
 	if len(s.ModelProviders) > 0 {
 		out.ModelProviders = make([]CustomModelProvider, 0, len(s.ModelProviders))

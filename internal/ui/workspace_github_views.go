@@ -234,7 +234,7 @@ func (s *desktop) githubPane(t domain.Thread, pv *panelView, key string, selecte
 	}, s.reduceMotion)
 	scroll := ui.NewScrollState()
 	host.Children(func() {
-		stage := ui.Column().Key(key+"-view-stage-"+t.ID).Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0))
+		stage := ui.Column().Key(key+"-view-stage-"+t.ID).Style(style.Grow(1), style.Width(style.Fill), style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip))
 		workspaceNavStage(stage, nav)
 		stage.Children(func() {
 			ui.DynamicOn(selected, func(number int) {
@@ -587,8 +587,11 @@ func (s *desktop) issueListView(t domain.Thread, pv *panelView, nav *paneNavCont
 			row := s.githubListRow(fmt.Sprintf("issue-card-%d", issue.Number), issue.Title, false)
 			nav.ConsumeRestoreRow(rowKey, row)
 			row.Children(func() {
-				ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Start)).Children(func() {
-					icon := kubai.CircleAlert()
+				ui.Row().Style(style.Width(style.Fill), style.MinWidth(0), style.Gap(8), style.Align(style.Start)).Children(func() {
+					icon := ghIssueOpenedIcon()
+					if icon == nil {
+						icon = kubai.CircleAlert()
+					}
 					if issue.State == "closed" {
 						icon = kubai.CircleCheck()
 					}
@@ -600,7 +603,7 @@ func (s *desktop) issueListView(t domain.Thread, pv *panelView, nav *paneNavCont
 					})))
 					ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 						s.githubNumberAndTitle("issue-row", t, nav, issue.Number, issue.Title, false, nil)
-						s.githubLabels(issue.Labels)
+						s.githubColoredLabels(issue.Labels, issue.LabelDetails)
 						s.githubListMetadata(issue.Author, "", issue.CommentsCount, issue.UpdatedAt)
 					})
 				})
@@ -635,15 +638,18 @@ func (s *desktop) workspaceCodeStyle() style.Attr {
 }
 
 func (s *desktop) workspaceHairline() {
-	ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Margin(0, 10),
-		style.Background(s.palColor(func(p palette) style.Color { return p.BorderSubtle.Alpha(0.45) })))
+	ui.Box().Style(style.Width(style.Fill), style.MinWidth(0), style.Padding(0, 10)).Children(func() {
+		ui.Box().Style(style.Width(style.Fill), style.Height(1),
+			style.Background(s.palColor(func(p palette) style.Color { return p.BorderSubtle.Alpha(0.45) })))
+	})
 }
 
 func (s *desktop) githubListMetadata(author, review string, comments int, updated time.Time) {
-	ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
+	ui.Row().Style(style.Width(style.Fill), style.MinWidth(0), style.Gap(7), style.Align(style.Center)).Children(func() {
 		color := s.palColor(func(p palette) style.Color { return p.TextSubtle })
 		if author != "" {
-			ui.Text("@"+author).Style(style.FontSize(11), style.TextColor(color), style.SingleLine(true))
+			s.githubAvatar("list-av-"+author, author, 16)
+			ui.Text(author).Style(style.FontSize(11), style.FontWeight(520), style.TextColor(color), style.SingleLine(true))
 		}
 		s.renderReviewDecisionChip(review)
 		if comments > 0 {
@@ -692,13 +698,13 @@ func (s *desktop) githubDetailHeader(key string, t domain.Thread, num int, nav *
 		numMatch, titleMatch = wsPRNumMatch{t.ID, num}, wsPRTitleMatch{t.ID, num}
 	}
 	rm, instant, kbd := s.reduceMotionPeek(), s.themeWaveActivePeek(), nav.KeyboardFlight()
-	ui.Column().Style(style.Padding(10, 16, 0, 16), style.Gap(7), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0),
+	ui.Column().Style(style.Width(style.Fill), style.MinWidth(0), style.Padding(10, 16, 0, 16), style.Gap(7), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0),
 		style.BorderColor(s.palColor(func(p palette) style.Color { return liquidGlassBorder(p).Alpha(0.5) }))).
 		MaterialFunc(func() ui.Material {
 			p := s.pal()
 			return shellGlassMaterial(p, resolveAtelierChrome(p).RightIslandBg, 0.30, 0.30, 14, s.ghGlassBypass())
 		}).Children(func() {
-		ui.Row().Style(style.Width(style.Fill), style.Height(26), style.Gap(6), style.Align(style.Center)).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.MinWidth(0), style.Height(28), style.Gap(6), style.Align(style.Center)).Children(func() {
 			btn := ui.ButtonBase().Key(key+"-detail-back").Label(s.trSig(backTip)).Style(style.Height(24), style.Padding(0, 6, 0, 2), style.Gap(3),
 				style.Radius(7), style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer), s.palStyle(func(p palette) style.Attr {
 					return style.Of(p.TransitionAttr, style.Hover(style.Background(p.SurfaceHover.Alpha(0.6))))
@@ -716,8 +722,12 @@ func (s *desktop) githubDetailHeader(key string, t domain.Thread, num int, nav *
 				style.FontWeight(620), style.SingleLine(true), style.NoShrink(true), s.workspaceCodeStyle()), numMatch, rm, instant, kbd)
 			controls()
 		})
-		applySharedNavText(ui.Text(title).Key(fmt.Sprintf("%s-det-title-%d", key, num)).Style(style.FontSize(15), style.FontWeight(650), style.LetterSpacing(-0.2),
-			style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })), style.LineHeight(1.36)).Selectable(), titleMatch, rm, instant, kbd)
+		titleSize := float32(15)
+		if !isPR {
+			titleSize = 16.5
+		}
+		applySharedNavText(ui.Text(title).Key(fmt.Sprintf("%s-det-title-%d", key, num)).Style(style.Width(style.Fill), style.MinWidth(0), style.FontSize(titleSize), style.FontWeight(660), style.LetterSpacing(-0.2),
+			style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })), style.LineHeight(1.34)).Selectable(), titleMatch, rm, instant, kbd)
 		metadata()
 	})
 }
@@ -1019,9 +1029,9 @@ func (s *desktop) prBody(t domain.Thread, pv *panelView, num int, detail *ui.Mem
 }
 
 func (s *desktop) githubDetailScroll(key string, pad style.Attr, content func()) {
-	ui.ScrollView().Key(key).Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), pad,
+	ui.ScrollView().Key(key).Style(style.Grow(1), style.Width(style.Fill), style.MinWidth(0), style.MinHeight(0),
 		style.Background(s.palColor(func(p palette) style.Color { return p.Canvas.Alpha(0.18) }))).Children(func() {
-		ui.Column().Style(style.Width(style.Fill), style.Gap(14)).Children(content)
+		ui.Column().Style(style.Width(style.Fill), style.MinWidth(0), pad, style.Gap(14)).Children(content)
 	})
 }
 
@@ -1079,22 +1089,28 @@ func (s *desktop) githubDiscussionHeader(icon *ui.SVG, label string, count func(
 }
 
 func (s *desktop) githubComment(t domain.Thread, key, author, association, review string, at time.Time, text string) {
-	ui.Column().Key(key).Style(style.Width(style.Fill), style.Padding(8, 2, 10, 2), style.Gap(5), style.BorderWidth(0, 0, 1, 0),
-		style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle.Alpha(0.45) }))).Children(func() {
-		ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
-			ui.Text("@"+author).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })), style.SingleLine(true))
-			s.renderReviewDecisionChip(review)
-			if association != "" && association != "NONE" {
-				s.workspaceStatusChip(func() string { return strings.ToLower(association) }, func(p palette) (style.Color, style.Color) {
-					return p.Surface, p.TextSubtle
-				})
-			}
-			ui.Spacer()
-			ui.Text(s.ghTime(at)).Style(style.FontSize(10.5), style.SingleLine(true), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+	ui.Row().Key(key).Style(style.Width(style.Fill), style.MinWidth(0), style.Gap(9), style.Align(style.Start), style.Padding(6, 0, 8, 0),
+		style.BorderWidth(0, 0, 1, 0), style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle.Alpha(0.45) }))).Children(func() {
+		ui.Box().Style(style.Padding(2, 0, 0, 0), style.NoShrink(true)).Children(func() {
+			s.githubAvatar(key+"-av", author, 24)
 		})
-		if strings.TrimSpace(text) != "" {
-			workspaceMarkdown(s, t, key+"-md", text, t.Worktree, 12.5, 1.58)
-		}
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.MinWidth(0), style.Gap(6), style.Align(style.Center), style.Wrap(true)).Children(func() {
+				ui.Text(author).Style(style.FontSize(12), style.FontWeight(620), style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })), style.SingleLine(true))
+				s.renderReviewDecisionChip(review)
+				if badge := githubAssociationBadgeText(association, s.isZH()); badge != "" {
+					s.githubRolePill(func() string {
+						_ = s.rxInit().language.Get()
+						return githubAssociationBadgeText(association, s.isZH())
+					}, false)
+				}
+				ui.Spacer()
+				ui.Text(s.ghTime(at)).Style(style.FontSize(10.5), style.SingleLine(true), style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+			})
+			if strings.TrimSpace(text) != "" {
+				workspaceMarkdown(s, t, key+"-md", text, t.Worktree, 12.5, 1.58)
+			}
+		})
 	})
 }
 
@@ -1678,6 +1694,353 @@ func (s *desktop) prMergeStatus(t domain.Thread, pv *panelView, num int, detail 
 	})
 }
 
+func (s *desktop) renderIssueStatePill(state, stateReason string) {
+	closed := strings.EqualFold(state, "closed")
+	notPlanned := closed && strings.EqualFold(strings.TrimSpace(stateReason), "NOT_PLANNED")
+	icon := ghIssueOpenedIcon()
+	if icon == nil {
+		icon = kubai.CircleAlert()
+	}
+	labelKey := "Open"
+	if notPlanned {
+		icon = kubai.CircleSlash()
+		labelKey = "Closed as not planned"
+	} else if closed {
+		icon = kubai.CircleCheck()
+		labelKey = "Closed"
+	}
+	ui.Row().Style(
+		style.Height(24), style.Padding(0, 10), style.Gap(5), style.Radius(radiusPill),
+		style.Align(style.Center), style.NoShrink(true),
+		s.palStyle(func(p palette) style.Attr {
+			var bg style.Color
+			switch {
+			case notPlanned:
+				bg = style.Hex("#6E7781")
+			case closed:
+				if p.Dark {
+					bg = style.Hex("#8957E5")
+				} else {
+					bg = style.Hex("#8250DF")
+				}
+			default:
+				if p.Dark {
+					bg = style.Hex("#238636")
+				} else {
+					bg = style.Hex("#1F883D")
+				}
+			}
+			return style.Of(style.Background(bg))
+		}),
+	).Children(func() {
+		white := style.Hex("#FFFFFF")
+		ui.Icon(icon).Style(style.FontSize(13), style.TextColor(white), style.NoShrink(true))
+		ui.Text(s.trSig(labelKey)).Style(style.FontSize(11.5), style.FontWeight(620), style.TextColor(white), style.SingleLine(true))
+	})
+}
+
+func (s *desktop) githubIssueTimelineCard(
+	key, author, association string,
+	isOP, isAuthor bool,
+	at time.Time,
+	reactions []app.GitHubReaction,
+	body func(),
+	hasNextRail bool,
+) {
+	highlighted := isOP || isAuthor
+	ui.Column().Key(key).Style(style.Width(style.Fill), style.MinWidth(0)).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.MinWidth(0), style.Gap(10), style.Align(style.Start)).Children(func() {
+			// Left GitHub avatar gutter (32px circular avatar aligned with comment header)
+			ui.Box().Style(style.Width(32), style.Padding(2, 0, 0, 0), style.NoShrink(true)).Children(func() {
+				s.githubAvatar(key+"-av", author, 32)
+			})
+			// Right GitHub comment box (header bar + markdown body)
+			ui.Column().Style(
+				style.Grow(1), style.MinWidth(0), style.Radius(10), style.Overflow(style.Clip), style.BorderWidth(1),
+				s.palStyle(func(p palette) style.Attr {
+					border := p.Border.Alpha(0.85)
+					if highlighted {
+						border = p.Accent.Alpha(0.32)
+					}
+					bg := p.PanelOpaque
+					if p.Dark {
+						bg = p.SurfaceRaised.Alpha(0.55)
+					}
+					return style.Of(style.Background(bg), style.BorderColor(border))
+				}),
+			).Children(func() {
+				// GitHub comment box header bar
+				ui.Row().Style(
+					style.Width(style.Fill), style.MinWidth(0), style.Padding(8, 12), style.Gap(6),
+					style.Align(style.Center), style.Wrap(true), style.BorderWidth(0, 0, 1, 0),
+					s.palStyle(func(p palette) style.Attr {
+						hdrBg := p.Surface.Alpha(0.88)
+						hdrBorder := p.BorderSubtle.Alpha(0.85)
+						if highlighted {
+							hdrBg = p.Accent.Alpha(0.085)
+							hdrBorder = p.Accent.Alpha(0.22)
+						}
+						return style.Of(style.Background(hdrBg), style.BorderColor(hdrBorder))
+					}),
+				).Children(func() {
+					ui.Text(firstNonEmptyUI(author, "ghost")).Style(
+						style.FontSize(12.5), style.FontWeight(630), style.SingleLine(true),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+					)
+					ui.Text(func() string {
+						_ = s.rxInit().language.Get()
+						rel := ghRelativeTime(at, s.isZH())
+						if rel == "" {
+							return ""
+						}
+						if s.isZH() {
+							return "评论于 " + rel
+						}
+						return "commented " + rel
+					}).Style(
+						style.FontSize(11.5), style.SingleLine(true),
+						style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+					)
+					ui.Spacer()
+					ui.Row().Style(style.Gap(5), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+						if badge := githubAssociationBadgeText(association, s.isZH()); badge != "" {
+							s.githubRolePill(func() string {
+								_ = s.rxInit().language.Get()
+								return githubAssociationBadgeText(association, s.isZH())
+							}, false)
+						}
+						if isAuthor {
+							s.githubRolePill(s.trSig("Author"), true)
+						}
+					})
+				})
+				// Comment body + optional emoji reactions
+				ui.Column().Style(style.Width(style.Fill), style.MinWidth(0), style.Padding(12, 14, 14, 14), style.Gap(8)).Children(func() {
+					body()
+					s.githubReactionsRow(reactions)
+				})
+			})
+		})
+		if hasNextRail {
+			// GitHub's iconic 2px vertical timeline connector aligned 14px inside the comment box column (32+10+14 = 56px)
+			ui.Row().Style(style.Width(style.Fill), style.Height(18), style.Padding(0, 0, 0, 56)).Children(func() {
+				ui.Box().Style(style.Width(2), style.Height(style.Fill),
+					style.Background(s.palColor(func(p palette) style.Color { return p.Border.Alpha(0.8) })))
+			})
+		}
+	})
+}
+
+func (s *desktop) issueComposerDock(t domain.Thread, pv *panelView, num int, detail *ui.Memo[*app.GitHubIssueDetail]) {
+	g := &pv.gh
+	draft, onChange := panelDraft(pv.rxInit().ghRev, &g.issueCommentDraft, pv.bumpGH)
+	preview := ghValue(pv, func(g *ghPanelState) bool { return g.issueCommentPreview })
+	loading := ghValue(pv, func(g *ghPanelState) bool { return g.issueCommentSending })
+	actionBusy := ghValue(pv, func(g *ghPanelState) bool { return g.issueActionBusy })
+	enabled := func() bool {
+		_ = pv.rxInit().ghRev.Get()
+		return strings.TrimSpace(draft.Get()) != ""
+	}
+	submit := func() { s.submitIssueComment(t.ID, pv, num) }
+	closedFn := func() bool {
+		d := detail.Get()
+		return d != nil && strings.EqualFold(d.State, "closed")
+	}
+
+	dock := ui.Column().Key(fmt.Sprintf("issue-composer-dock-%d", num)).Style(
+		style.Width(style.Fill), style.MinWidth(0), style.NoShrink(true),
+		style.Padding(10, 18, 12, 16), style.BorderWidth(1, 0, 0, 0),
+		style.BorderColor(s.palColor(func(p palette) style.Color { return liquidGlassBorder(p).Alpha(0.6) })),
+	).MaterialFunc(func() ui.Material {
+		p := s.pal()
+		return shellGlassMaterial(p, resolveAtelierChrome(p).RightIslandBg, 0.34, 0.34, 14, s.ghGlassBypass())
+	})
+	dock.Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.MinWidth(0), style.Gap(10), style.Align(style.Start)).Children(func() {
+			// Left current-user avatar aligned with OP & comment avatars above
+			ui.Box().Style(style.Width(32), style.Padding(2, 0, 0, 0), style.NoShrink(true)).Children(func() {
+				viewerFn := func() string {
+					_ = pv.rxInit().ghRev.Get()
+					if v := strings.TrimSpace(g.viewerLogin); v != "" {
+						return v
+					}
+					if d := detail.Get(); d != nil {
+						return strings.TrimSpace(d.ViewerLogin)
+					}
+					return ""
+				}
+				ui.DynamicOn(viewerFn, func(viewer string) {
+					s.githubAvatar(fmt.Sprintf("issue-%d-composer-av", num), viewer, 32)
+				})
+			})
+
+			// Right unified GitHub Write/Preview tabbed editor card (single clean border, no nested double box)
+			card := ui.Column().Key("issue-composer").Style(
+				style.Grow(1), style.MinWidth(0), style.Radius(10), style.Overflow(style.Clip), style.BorderWidth(1),
+				s.palStyle(func(p palette) style.Attr {
+					return style.Of(
+						style.Background(p.PanelOpaque),
+						style.BorderColor(p.Border.Alpha(0.9)),
+						p.TransitionAttr,
+						style.FocusWithin(
+							style.BorderColor(p.Accent.Alpha(0.72)),
+							style.Shadow(style.BoxShadow{Spread: 2, Color: p.Accent.Alpha(0.12)}),
+						),
+					)
+				}),
+			)
+			card.Children(func() {
+				// GitHub Write | Preview tab header strip
+				ui.Row().Style(
+					style.Width(style.Fill), style.MinWidth(0), style.Padding(6, 10, 0, 8), style.Gap(2),
+					style.Align(style.End), style.BorderWidth(0, 0, 1, 0),
+					s.palStyle(func(p palette) style.Attr {
+						return style.Of(
+							style.Background(p.Surface.Alpha(0.88)),
+							style.BorderColor(p.BorderSubtle.Alpha(0.85)),
+						)
+					}),
+				).Children(func() {
+					renderTab := func(tabKey string, labelFn func() string, activeFn func() bool, onClick func()) {
+						btn := ui.ButtonBase().Key(tabKey).Label(labelFn).AccessSelected(activeFn).Style(
+							style.Height(28), style.Padding(0, 12), style.Align(style.Center), style.Justify(style.Center),
+							style.NoShrink(true), style.Cursor(style.CursorPointer),
+							style.Radius(6, 6, 0, 0),
+							s.palStyle(func(p palette) style.Attr {
+								if activeFn() {
+									return style.Of(
+										style.Background(p.PanelOpaque),
+										style.BorderWidth(1, 1, 0, 1),
+										style.BorderColor(p.BorderSubtle.Alpha(0.9)),
+										style.Margin(0, 0, -1, 0),
+									)
+								}
+								return style.Of(
+									style.Background(style.Transparent),
+									style.BorderWidth(0),
+									style.Hover(style.Background(p.SurfaceHover.Alpha(0.5))),
+									p.TransitionAttr,
+								)
+							}),
+						)
+						btn.Children(func() {
+							ui.Text(labelFn).Style(
+								style.FontSize(12), style.SingleLine(true),
+								s.palStyle(func(p palette) style.Attr {
+									if activeFn() {
+										return style.Of(style.FontWeight(600), style.TextColor(p.Text))
+									}
+									return style.Of(style.FontWeight(500), style.TextColor(p.TextMuted))
+								}),
+							)
+						}).OnClick(onClick)
+					}
+
+					writeLbl := func() string {
+						_ = s.rxInit().language.Get()
+						return s.trPair("Write", "编写")
+					}
+					renderTab("issue-compose-write", writeLbl, func() bool { return !preview() }, func() {
+						if g.issueCommentPreview {
+							g.issueCommentPreview = false
+							pv.bumpGH()
+						}
+					})
+					renderTab("issue-compose-prev", s.trSig("Preview"), preview, func() {
+						if !g.issueCommentPreview {
+							g.issueCommentPreview = true
+							pv.bumpGH()
+						}
+					})
+					ui.Spacer()
+					ui.Box().Style(style.Padding(0, 2, 6, 0), style.NoShrink(true)).Children(func() {
+						ui.Text(func() string { return "Markdown · " + shortcut("↵") }).Style(style.FontSize(10.5), style.SingleLine(true), s.workspaceCodeStyle())
+					})
+				})
+
+				// Seamless Write textarea or Preview markdown body
+				ui.Column().Key("issue-comp-body-host").Style(style.Width(style.Fill), style.MinWidth(0)).Children(func() {
+					ui.Show(preview, func() {
+						ui.Box().Style(style.Width(style.Fill), style.MinWidth(0), style.MinHeight(62), style.Padding(10, 12)).Children(func() {
+							ui.Show(func() bool { return strings.TrimSpace(draft.Get()) != "" }, func() {
+								workspaceMarkdown(s, t, fmt.Sprintf("issue-draft-prev-%d", num), draft, t.Worktree, 12.5, 1.56)
+							}, func() {
+								ui.Text(s.trSig("Nothing to preview")).Style(style.FontSize(12), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
+							})
+						})
+					}, func() {
+						ui.Column().Style(style.Width(style.Fill), style.MinWidth(0), style.Padding(2, 2, 0, 2)).Children(func() {
+							glassFieldTextArea(s.pal, draft, field.TextAreaProps{
+								Placeholder: ui.Untrack(s.trSig("Add a comment…")),
+								Variant:     field.InputBorderless,
+								MinRows:     2,
+								MaxRows:     6,
+							}).OnChange(onChange).OnTextKey(githubSubmitShortcut(enabled, loading, submit)).Label(s.trSig("Comment"))
+						})
+					})
+				})
+
+				// Footer bar: Close/Reopen Issue + primary Comment CTA (matching GitHub's exact bottom bar)
+				ui.Row().Style(
+					style.Width(style.Fill), style.MinWidth(0), style.Padding(7, 10, 8, 10), style.Gap(8),
+					style.Align(style.Center), style.BorderWidth(1, 0, 0, 0),
+					style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle.Alpha(0.65) })),
+				).Children(func() {
+					ui.Spacer()
+					stateBtnLbl := func() string {
+						if closedFn() {
+							return s.trSig("Reopen Issue")()
+						}
+						return s.trSig("Close Issue")()
+					}
+					stateBtn := ui.ButtonBase().Key("issue-composer-state-btn").Label(stateBtnLbl).Disabled(actionBusy).Style(
+						style.Height(28), style.Padding(0, 10), style.Gap(5), style.Radius(radiusControl),
+						style.Align(style.Center), style.NoShrink(true), style.Cursor(style.CursorPointer), style.BorderWidth(1),
+						s.palStyle(func(p palette) style.Attr {
+							return style.Of(
+								style.Background(p.Surface.Alpha(0.75)),
+								style.BorderColor(p.Border.Alpha(0.85)),
+								style.Hover(style.Background(p.SurfaceHover), style.BorderColor(p.BorderStrong)),
+								p.TransitionAttr,
+							)
+						}),
+					)
+					stateBtn.Children(func() {
+						ui.Icon(func() *ui.SVG {
+							if closedFn() {
+								if ic := ghIssueOpenedIcon(); ic != nil {
+									return ic
+								}
+								return kubai.CircleAlert()
+							}
+							return kubai.CircleCheck()
+						}).Style(style.FontSize(12.5), style.NoShrink(true), style.TextColor(s.palColor(func(p palette) style.Color {
+							if closedFn() {
+								return p.Success
+							}
+							if p.Dark {
+								return style.Hex("#A371F7")
+							}
+							return style.Hex("#8250DF")
+						})))
+						ui.Text(stateBtnLbl).Style(style.FontSize(11.5), style.FontWeight(560), style.SingleLine(true),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })))
+					}).OnClick(func() {
+						if closedFn() {
+							s.setGitHubIssueState(t.ID, pv, num, "reopen")
+							return
+						}
+						s.ask(fmt.Sprintf("%s #%d?", s.tr("Close Issue"), num), func() {
+							s.setGitHubIssueState(t.ID, pv, num, "close")
+						})
+					})
+					s.ghComposerSubmitBtn("issue-comment-submit", s.trSig("Comment"), enabled, loading, submit)
+				})
+			})
+		})
+	})
+}
+
 func (s *desktop) issueDetailView(t domain.Thread, pv *panelView, nav *paneNavController, num int) {
 	g := &pv.gh
 	detail := ui.NewMemo(ghValue(pv, func(g *ghPanelState) *app.GitHubIssueDetail {
@@ -1704,24 +2067,17 @@ func (s *desktop) issueDetailView(t domain.Thread, pv *panelView, nav *paneNavCo
 		g.issueSelected, g.issueMoreMenuOpen = 0, false
 		pv.bumpGH()
 	}, func() {
-		ui.Show(ready, func() {
-			closed := func() bool { return detail.Get() != nil && detail.Get().State == "closed" }
-			s.workspaceStatusChip(func() string {
-				if closed() {
-					return s.trSig("Closed")()
-				}
-				return s.trSig("Open")()
-			}, func(p palette) (style.Color, style.Color) {
-				if closed() {
-					return p.AccentSurface, p.Accent
-				}
-				return p.SuccessSurface, p.Success
-			})
-		})
 		ui.Spacer()
 		utils := ui.Row().Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true))
 		workspaceNavBody(utils, nav, false)
 		utils.Children(func() {
+			ui.Show(ready, func() {
+				lobeBtn(s.pal, "issue-work-agent", s.trSig("Work on Issue"), btnOpts{Variant: action.Primary, Size: ltheme.Small, Icon: kubai.Sparkles()}).OnClick(func() {
+					if d := detail.Peek(); d != nil {
+						s.dispatchPromptToSession(t.ID, buildIssueWorkPrompt(*d), fmt.Sprintf("已将 Issue #%d 派发给当前会话 Agent 处理", num))
+					}
+				})
+			})
 			ui.Show(func() bool { return detail.Get() != nil && detail.Get().URL != "" }, func() {
 				s.ghGhostIconBtn("issue-open-url", s.trSig("Open on GitHub"), kubai.ExternalLink(), func() bool { return false }, func() bool { return false }).
 					OnClick(func() {
@@ -1755,48 +2111,168 @@ func (s *desktop) issueDetailView(t domain.Thread, pv *panelView, nav *paneNavCo
 			})
 		})
 	}, func() {
-		meta := ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center), style.Padding(0, 0, 9, 0))
+		meta := ui.Column().Style(style.Width(style.Fill), style.MinWidth(0), style.Gap(7), style.Padding(0, 0, 10, 0))
 		workspaceNavBody(meta, nav, false)
 		meta.Children(func() {
 			ui.DynamicOn(detail.Get, func(d *app.GitHubIssueDetail) {
 				if d == nil {
 					return
 				}
-				ui.Text("@"+d.Author).Style(style.FontSize(11.5), style.FontWeight(540), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
-				ui.Text(s.ghTime(d.CreatedAt)).Style(style.FontSize(11), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })))
-				if d.Milestone != "" {
-					s.workspaceStatusChip(func() string { return d.Milestone }, func(p palette) (style.Color, style.Color) { return p.AccentSurface, p.Accent })
-				}
-				s.githubLabels(d.Labels)
-				ui.Spacer()
-				lobeBtn(s.pal, "issue-work-agent", s.trSig("Work on Issue"), btnOpts{Variant: action.Primary, Size: ltheme.Small, Icon: kubai.Sparkles()}).OnClick(func() {
-					s.dispatchPromptToSession(t.ID, buildIssueWorkPrompt(*d), fmt.Sprintf("已将 Issue #%d 派发给当前会话 Agent 处理", num))
+				// Row 1: GitHub State Pill + "author opened this issue X ago · N comments"
+				ui.Row().Style(style.Width(style.Fill), style.MinWidth(0), style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+					s.renderIssueStatePill(d.State, d.StateReason)
+					ui.Row().Style(style.Gap(4), style.Wrap(true), style.Align(style.Center), style.Grow(1), style.MinWidth(0)).Children(func() {
+						ui.Text(firstNonEmptyUI(d.Author, "ghost")).Style(
+							style.FontSize(12), style.FontWeight(620), style.SingleLine(true),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+						)
+						ui.Text(func() string {
+							_ = s.rxInit().language.Get()
+							rel := ghRelativeTime(d.CreatedAt, s.isZH())
+							cnt := len(d.Comments)
+							if s.isZH() {
+								if rel != "" {
+									return fmt.Sprintf("开启于 %s · %d 条评论", rel, cnt)
+								}
+								return fmt.Sprintf("%d 条评论", cnt)
+							}
+							noun := "comments"
+							if cnt == 1 {
+								noun = "comment"
+							}
+							if rel != "" {
+								return fmt.Sprintf("opened this issue %s · %d %s", rel, cnt, noun)
+							}
+							return fmt.Sprintf("%d %s", cnt, noun)
+						}).Style(
+							style.FontSize(11.5), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0),
+							style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+						)
+					})
 				})
+
+				// Row 2: Colored Labels, Assignees with mini avatars, Milestone (only when present)
+				hasMetaChips := len(d.Labels) > 0 || len(d.LabelDetails) > 0 || len(d.Assignees) > 0 || d.Milestone != ""
+				if hasMetaChips {
+					ui.Row().Style(style.Width(style.Fill), style.MinWidth(0), style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+						s.githubColoredLabels(d.Labels, d.LabelDetails)
+						for _, assignee := range d.Assignees {
+							who := assignee
+							ui.Row().Style(
+								style.Height(22), style.Padding(0, 7, 0, 3), style.Gap(5), style.Radius(radiusPill),
+								style.Align(style.Center), style.NoShrink(true), style.BorderWidth(1),
+								s.palStyle(func(p palette) style.Attr {
+									return style.Of(style.Background(p.Surface.Alpha(0.75)), style.BorderColor(p.BorderSubtle.Alpha(0.85)))
+								}),
+							).Children(func() {
+								s.githubAvatar(fmt.Sprintf("issue-%d-asgn-%s", num, who), who, 16)
+								ui.Text(who).Style(style.FontSize(10.5), style.FontWeight(540), style.SingleLine(true),
+									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+							})
+						}
+						if d.Milestone != "" {
+							s.workspaceStatusChip(func() string { return d.Milestone }, func(p palette) (style.Color, style.Color) { return p.AccentSurface, p.Accent })
+						}
+					})
+				}
 			})
 		})
 	})
 	s.githubDetailBody("issue", num, nav, ready, loading, "Loading issue…", "Unable to load issue", kubai.CircleAlert(), refresh, func() {
-		s.githubDetailScroll(fmt.Sprintf("issue-detail-scroll-%d", num), style.Padding(16, 20, 22, 20), func() {
-			s.githubDescription(t, fmt.Sprintf("issue-body-md-%d", num), func() string {
-				if d := detail.Get(); d != nil {
-					return d.Body
-				}
-				return ""
+		ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip)).Children(func() {
+			s.githubDetailScroll(fmt.Sprintf("issue-detail-scroll-%d", num), style.Padding(16, 18, 22, 16), func() {
+				ui.Column().Style(style.Width(style.Fill), style.MinWidth(0), style.Gap(0)).Children(func() {
+					ui.DynamicOn(detail.Get, func(d *app.GitHubIssueDetail) {
+						if d == nil {
+							return
+						}
+						closed := strings.EqualFold(d.State, "closed")
+						s.githubIssueTimelineCard(
+							fmt.Sprintf("issue-%d-op", num),
+							d.Author,
+							"",
+							true,
+							true,
+							d.CreatedAt,
+							d.Reactions,
+							func() {
+								s.githubDescription(t, fmt.Sprintf("issue-body-md-%d", num), func() string { return d.Body })
+							},
+							true,
+						)
+
+						for _, cm := range d.Comments {
+							comment := cm
+							isIssueAuthor := comment.Author != "" && strings.EqualFold(comment.Author, d.Author)
+							s.githubIssueTimelineCard(
+								fmt.Sprintf("issue-%d-comment-%s", num, githubCommentKey(comment)),
+								comment.Author,
+								comment.AuthorAssociation,
+								false,
+								isIssueAuthor,
+								comment.CreatedAt,
+								comment.Reactions,
+								func() {
+									if strings.TrimSpace(comment.Body) != "" {
+										workspaceMarkdown(s, t, fmt.Sprintf("issue-%d-comment-%s-md", num, githubCommentKey(comment)), comment.Body, t.Worktree, 12.5, 1.58)
+									}
+								},
+								true,
+							)
+						}
+
+						if closed {
+							notPlanned := strings.EqualFold(strings.TrimSpace(d.StateReason), "NOT_PLANNED")
+							ui.Column().Key(fmt.Sprintf("issue-%d-closed-event", num)).Style(style.Width(style.Fill), style.MinWidth(0)).Children(func() {
+								ui.Row().Style(style.Width(style.Fill), style.MinWidth(0), style.Padding(0, 0, 0, 45), style.Gap(8), style.Align(style.Center)).Children(func() {
+									ui.Box().Style(
+										style.Width(24), style.Height(24), style.Radius(12), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+										s.palStyle(func(p palette) style.Attr {
+											if notPlanned {
+												return style.Of(style.Background(style.Hex("#6E7781")))
+											}
+											if p.Dark {
+												return style.Of(style.Background(style.Hex("#8957E5")))
+											}
+											return style.Of(style.Background(style.Hex("#8250DF")))
+										}),
+									).Children(func() {
+										ic := kubai.CircleCheck()
+										if notPlanned {
+											ic = kubai.CircleSlash()
+										}
+										ui.Icon(ic).Style(style.FontSize(13), style.TextColor(style.Hex("#FFFFFF")))
+									})
+									ui.Text(func() string {
+										_ = s.rxInit().language.Get()
+										lbl := s.tr("Closed as completed")
+										if notPlanned {
+											lbl = s.tr("Closed as not planned")
+										}
+										if !d.ClosedAt.IsZero() {
+											if rel := ghRelativeTime(d.ClosedAt, s.isZH()); rel != "" {
+												return lbl + " · " + rel
+											}
+										}
+										return lbl
+									}).Style(style.FontSize(12), style.FontWeight(540), style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })))
+								})
+								ui.Row().Style(style.Width(style.Fill), style.Height(14), style.Padding(0, 0, 0, 56)).Children(func() {
+									ui.Box().Style(style.Width(2), style.Height(style.Fill),
+										style.Background(s.palColor(func(p palette) style.Color { return p.Border.Alpha(0.8) })))
+								})
+							})
+						}
+
+						// Subtle GitHub timeline end horizontal rule connected cleanly to the vertical rail
+						ui.Box().Style(style.Width(style.Fill), style.MinWidth(0), style.Padding(0, 0, 0, 42)).Children(func() {
+							ui.Box().Style(style.Width(style.Fill), style.Height(2), style.Radius(1),
+								style.Background(s.palColor(func(p palette) style.Color { return p.Border.Alpha(0.75) })))
+						})
+					})
+				})
 			})
-			s.workspaceHairline()
-			comments := func() []app.GitHubComment {
-				if d := detail.Get(); d != nil {
-					return d.Comments
-				}
-				return nil
-			}
-			s.githubDiscussionHeader(kubai.MessageSquare(), "Discussion", func() int { return len(comments()) })
-			ui.Show(func() bool { return len(comments()) == 0 }, s.githubNoComments)
-			ui.For(comments, githubCommentKey, func(comment app.GitHubComment) {
-				s.githubComment(t, fmt.Sprintf("issue-%d-comment-%s", num, githubCommentKey(comment)), comment.Author, "", "", comment.CreatedAt, comment.Body)
-			})
-			s.githubComposer("issue", t, pv, num, &g.issueCommentDraft, &g.issueCommentPreview,
-				ghValue(pv, func(g *ghPanelState) bool { return g.issueCommentSending }), func() { s.submitIssueComment(t.ID, pv, num) })
+			s.issueComposerDock(t, pv, num, detail)
 		})
 	})
 }

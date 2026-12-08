@@ -252,6 +252,75 @@ func TestStagePiAuthAndModelsWithProxyUsesPlaceholderJWT(t *testing.T) {
 	}
 }
 
+func TestStagePiAuthAndModelsOpenCodeGoOAuthProxy(t *testing.T) {
+	home := t.TempDir()
+	staged := t.TempDir()
+	providers := []domain.CustomModelProvider{
+		(domain.CustomModelProvider{
+			ID:       "opencode-go",
+			Name:     "OpenCode Go",
+			API:      domain.ProviderAPIMulti,
+			BaseURL:  "https://opencode.ai/inference/go",
+			AuthMode: domain.ProviderAuthOAuth,
+			Enabled:  true,
+			Agents:   []string{"pi"},
+			Models: []domain.CustomModelEntry{
+				{ID: "kimi-k3.1-pro", Name: "Kimi K3.1 Pro", Enabled: true, NativeEndpoints: []string{"/v1/chat/completions"}},
+				{ID: "claude-haiku-5-5", Name: "Claude Haiku 5.5", Enabled: true, NativeEndpoints: []string{"/v1/messages"}},
+				{ID: "gpt-6-luna", Name: "GPT-6 Luna", Enabled: true, NativeEndpoints: []string{"/v1/responses"}},
+			},
+		}).Clone(),
+	}
+	err := StagePiAuthAndModelsWithProxy(
+		staged, home, nil, false, nil, providers,
+		PiProxyOptions{
+			BaseURL:       "http://127.0.0.1:54321",
+			CodexProxyURL: "http://127.0.0.1:54321/_kephal/pi-codex",
+			ProxyToken:    "tok_pi_oauth_1",
+		},
+	)
+	if err != nil {
+		t.Fatalf("StagePiAuthAndModelsWithProxy failed: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(staged, "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Providers map[string]struct {
+			BaseURL string            `json:"baseUrl"`
+			API     string            `json:"api"`
+			APIKey  string            `json:"apiKey"`
+			Headers map[string]string `json:"headers"`
+			Models  []struct {
+				ID      string `json:"id"`
+				API     string `json:"api"`
+				BaseURL string `json:"baseUrl"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	p := doc.Providers["opencode-go"]
+	if p.BaseURL != "http://127.0.0.1:54321/_kephal/provider/opencode-go/openai-responses" {
+		t.Fatalf("unexpected Pi provider baseUrl: %+v", p)
+	}
+	if p.APIKey != "tok_pi_oauth_1" || p.Headers["X-Kephal-Proxy-Token"] != "tok_pi_oauth_1" {
+		t.Fatalf("expected Pi OAuth provider to use proxy token, got %+v", p)
+	}
+	byID := map[string]struct{ api, url string }{}
+	for _, m := range p.Models {
+		byID[m.ID] = struct{ api, url string }{m.API, m.BaseURL}
+	}
+	if byID["kimi-k3.1-pro"].api != "openai-completions" || byID["kimi-k3.1-pro"].url != "http://127.0.0.1:54321/_kephal/provider/opencode-go/openai-completions" {
+		t.Fatalf("expected kimi-k3.1-pro routed via openai-completions proxy, got %+v", byID["kimi-k3.1-pro"])
+	}
+	if byID["claude-haiku-5-5"].api != "anthropic-messages" || byID["claude-haiku-5-5"].url != "http://127.0.0.1:54321/_kephal/provider/opencode-go/anthropic-messages" {
+		t.Fatalf("expected claude-haiku-5-5 routed via anthropic-messages proxy, got %+v", byID["claude-haiku-5-5"])
+	}
+}
+
 func TestStagePiAuthAndModelsMagpieProvider(t *testing.T) {
 	home := t.TempDir()
 	staged := t.TempDir()

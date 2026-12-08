@@ -116,3 +116,75 @@ func TestSettingsAutomationTechnicalDetailsDisclosureAndCopy(t *testing.T) {
 		t.Fatal("expected Technical details close animation to settle cleanly to 0 FPS")
 	}
 }
+
+func TestSettingsAutomationAutoCheckUpdatesToggleAndBadge(t *testing.T) {
+	s := demoDesktop()
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.Language = "zh-Hans"
+	s.snapshot.Runs = nil
+	s.snapshot.Approvals = nil
+	s.computer.loaded = true
+	s.computer.state = domain.ComputerState{
+		Config: domain.ComputerUseConfig{Enabled: true},
+		Status: domain.ComputerDriverStatus{
+			Installed:     true,
+			Version:       "0.73.3",
+			DaemonRunning: true,
+			PermissionState: domain.ComputerPermissionState{
+				Required: true,
+				Status:   domain.PermGranted,
+			},
+		},
+		Update: domain.ComputerUpdateInfo{
+			CurrentVersion:  "0.73.3",
+			LatestVersion:   "0.73.4",
+			UpdateAvailable: true,
+		},
+	}
+	s.runtimeSettings.ComputerUse = s.computer.state.Config
+	s.openSettings(7, "")
+
+	tt := ui.NewTester(s.view, 1280, 900)
+	tt.SetTitleBar(ui.TitleBar{Height: 44, Left: 70})
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+	tt.Frame()
+	tt.Frame()
+
+	// 1. Auto-check row renders, driver row surfaces discovered version, and nav badge shows v0.73.4.
+	if !tt.HasText("自动检查驱动更新") {
+		t.Fatalf("expected auto-check driver updates row in Automation settings, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("v0.73.3 · 运行中 · 发现新版本 v0.73.4") {
+		t.Fatalf("expected driver row description to display discovered update version, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("更新至 v0.73.4") {
+		t.Fatalf("expected update action button '更新至 v0.73.4', texts=%v", tt.Texts())
+	}
+	if got := s.computerNavBadge(); got != "v0.73.4" {
+		t.Fatalf("expected Automation nav badge 'v0.73.4' when update available, got %q", got)
+	}
+
+	// 2. Clicking the auto-check toggle persists DisableAutoCheck=true (default is enabled).
+	if !s.runtimeSettings.ComputerUse.IsAutoCheckEnabled() {
+		t.Fatal("expected driver auto-check enabled by default")
+	}
+	if err := tt.Click("自动检查驱动更新"); err != nil {
+		t.Fatalf("click auto-check driver updates switch: %v", err)
+	}
+	tt.Frame()
+	if s.runtimeSettings.ComputerUse.IsAutoCheckEnabled() || !s.computer.state.Config.DisableAutoCheck {
+		t.Fatalf("expected auto-check disabled after toggle click, runtime=%+v state=%+v",
+			s.runtimeSettings.ComputerUse, s.computer.state.Config)
+	}
+
+	// 3. Toggling back ON re-enables auto-check cleanly.
+	if err := tt.Click("自动检查驱动更新"); err != nil {
+		t.Fatalf("re-click auto-check driver updates switch: %v", err)
+	}
+	tt.Frame()
+	if !s.runtimeSettings.ComputerUse.IsAutoCheckEnabled() || s.computer.state.Config.DisableAutoCheck {
+		t.Fatalf("expected auto-check re-enabled after second click, runtime=%+v state=%+v",
+			s.runtimeSettings.ComputerUse, s.computer.state.Config)
+	}
+}

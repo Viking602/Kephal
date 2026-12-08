@@ -4,10 +4,48 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"kephal/internal/app"
 	"kephal/internal/domain"
 )
+
+func TestTerminalPickerSelectedCardContrast(t *testing.T) {
+	for _, theme := range []string{"spring-missive", "nebula", "graphite"} {
+		for _, mode := range []string{"light", "dark"} {
+			t.Run(theme+"/"+mode, func(t *testing.T) {
+				s := demoDesktop()
+				s.prefs.Theme, s.prefs.Appearance, s.prefs.Language = theme, mode, "zh-CN"
+				s.openSettings(9, "")
+				tt := ui.NewTester(s.view, 1360, 980)
+				tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+				tt.Advance(350 * time.Millisecond)
+				check := func(label string) {
+					t.Helper()
+					row, ok := tt.AccessByRole(ui.RoleButton, label)
+					if !ok || !row.Selected || row.Disabled {
+						t.Fatalf("expected selected terminal option %q, got %+v", label, row)
+					}
+					img := tt.Image()
+					bg := img.RGBAAt(int(row.Bounds.X+row.Bounds.W-12), int(row.Bounds.Y+row.Bounds.H-9))
+					if ratio := contrastRatio(s.palPeek().TextMuted, style.RGB(bg.R, bg.G, bg.B)); ratio < 4.5 {
+						t.Fatalf("description on selected card %q has contrast %.2f over %v", label, ratio, bg)
+					}
+				}
+				check("内置终端")
+				saveShotIfRequested(t, "terminal-selection-"+theme+"-"+mode, tt.Image())
+				if err := tt.Click("自定义托管终端程序"); err != nil {
+					t.Fatal(err)
+				}
+				tt.Advance(300 * time.Millisecond)
+				check("自定义托管终端程序")
+				if previous, _ := tt.AccessByRole(ui.RoleButton, "内置终端"); previous.Selected {
+					t.Fatal("previous host still selected")
+				}
+			})
+		}
+	}
+}
 
 func TestWorkbenchNavigationBoardCLIAndDAGViews(t *testing.T) {
 	s := demoDesktop()

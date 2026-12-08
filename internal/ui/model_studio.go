@@ -237,36 +237,60 @@ func (s *desktop) modelPickerSelection(opts composerPickerOpts) modelPickerSelec
 	}
 }
 
+func orchestratorCardKey(o *domain.OrchestratorConfig) string {
+	if o == nil {
+		return ""
+	}
+	return o.PlannerModel + "|" + string(o.PlannerEffort) + "|" + o.ExecutorModel + "|" + string(o.ExecutorEffort)
+}
+
 // composerModelPopover renders the composer trigger, full model directory, and quick configuration.
 func (s *desktop) composerModelPopover(p palette, opts composerPickerOpts) {
 	_ = p
-	if opts.FullOpen == nil {
+	s.composerModelPopoverReactive(func() composerPickerOpts { return opts })
+}
+
+// composerModelPopoverReactive keeps the trigger capsule, focus state, and PopoverBase
+// mounted across model/effort/speed/mode updates so selecting a model plays its smooth
+// exit transition and dragging the thinking-level slider never remounts mid-drag.
+func (s *desktop) composerModelPopoverReactive(getOpts func() composerPickerOpts) {
+	if getOpts == nil {
 		return
 	}
+	initOpts := ui.Untrack(getOpts)
+	if initOpts.FullOpen == nil {
+		return
+	}
+	key := initOpts.Key
+	modelOnly := initOpts.ModelOnly
 	window := ui.Current().Size()
 	rx := s.rxInit()
-	full := s.bindPickerOpen(opts.FullOpen)
-	legacyQuick := s.bindPickerOpen(opts.QuickOpen)
-	canOpen := !opts.Disabled || s.debugPreviewDisabledPicker
+	optsMemo := ui.NewMemoFunc(getOpts, nil)
+	full := s.bindPickerOpen(initOpts.FullOpen)
+	legacyQuick := s.bindPickerOpen(initOpts.QuickOpen)
+	canOpen := func() bool {
+		return !optsMemo.Get().Disabled || s.debugPreviewDisabledPicker
+	}
 	selection := ui.NewMemo(func() modelPickerSelection {
 		_ = rx.probesRev.Get()
 		_ = rx.settingsRev.Get()
 		_ = rx.language.Get()
-		return s.modelPickerSelection(opts)
+		return s.modelPickerSelection(optsMemo.Get())
 	})
+	twin := func() bool { return selection.Get().quick }
 	quick := func() bool {
-		return rx.modelEffortPopKey.Get() == opts.Key && !full.Get() && selection.Get().quick
+		return rx.modelEffortPopKey.Get() == key && !full.Get() && selection.Get().quick
 	}
 	visible := func() bool {
 		isFull := full.Get()
-		return canOpen && (isFull || quick())
+		return canOpen() && (isFull || quick())
 	}
 	popupOpen := ui.NewSignal(ui.Untrack(visible))
 	configRev := ui.NewSignal[uint64](0)
 	closeAll := func() {
 		s.clearModelPickerMenus()
 		s.setModelPickerConfig("")
-		if rx.modelEffortPopKey.Peek() == opts.Key {
+		if rx.modelEffortPopKey.Peek() == key {
 			s.setModelPickerEffortPopup("")
 		}
 		s.setModelPickerIndex(-1)
@@ -276,6 +300,7 @@ func (s *desktop) composerModelPopover(p palette, opts composerPickerOpts) {
 		full.Set(false)
 	}
 	openFull := func() {
+		opts := optsMemo.Peek()
 		s.setModelPickerConfig("")
 		s.setModelPickerIndex(-1)
 		s.prepareFullModelPicker(opts.AllowSwitchRT && !opts.ReadOnly, opts.RuntimeID)
@@ -286,7 +311,7 @@ func (s *desktop) composerModelPopover(p palette, opts composerPickerOpts) {
 		ui.Watch(legacyQuick.Get, func(open, _ bool) {
 			if open {
 				legacyQuick.Set(false)
-				if canOpen {
+				if ui.Untrack(canOpen) {
 					full.Set(true)
 				}
 			}
@@ -296,11 +321,11 @@ func (s *desktop) composerModelPopover(p palette, opts composerPickerOpts) {
 		if !open {
 			return
 		}
-		if !canOpen {
+		if !ui.Untrack(canOpen) {
 			closeAll()
 			return
 		}
-		if rx.modelEffortPopKey.Peek() == opts.Key {
+		if rx.modelEffortPopKey.Peek() == key {
 			s.setModelPickerEffortPopup("")
 		}
 		s.modelSearchFocus = false
@@ -312,69 +337,127 @@ func (s *desktop) composerModelPopover(p palette, opts composerPickerOpts) {
 		}
 	})
 
-	// The twin trigger has one anchor so the quick and full views share an overlay.
-	ui.DynamicOn(func() bool { return selection.Get().quick }, func(twin bool) {
-		var btn ui.Element
-		trigger := func() {
-			btn = s.renderModelPickerTrigger(opts, selection, full.Get, twin)
-			btn.OnClick(func() {
-				if full.Peek() {
-					closeAll()
+	// Keep one stable pill anchor across single/twin switches so PopoverBase never
+	// tears down mid-close or mid-drag, and paint its keyboard focus ring unclipped
+	// via DrawOver instead of letting anchor's Overflow(Clip) slice child button rings.
+	var btn, quickBtn ui.Element
+	var focus *popoverFocusHandle
+	anchor := ui.Row().Key(key+"-pill-wrap").Style(
+		style.Height(26), style.Radius(13), style.Align(style.Center),
+		style.Shrink(1), style.MinWidth(0), style.Overflow(style.Clip),
+	)
+	s.drawModelPickerTrigger(anchor, visible, func() bool { return optsMemo.Get().Disabled })
+	anchor.Children(func() {
+		btn = s.renderModelPickerTrigger(key, modelOnly, optsMemo, selection, full.Get, twin)
+		btn.OnClick(func() {
+			if !ui.Untrack(canOpen) {
+				return
+			}
+			if full.Peek() {
+				closeAll()
+			} else {
+				openFull()
+			}
+		})
+		ui.Show(twin, func() {
+			ui.Box().Style(style.Width(1), style.Height(13), style.NoShrink(true), style.Background(func() style.Color {
+				if s.pal().Dark {
+					return style.RGBA(255, 255, 255, 0.14)
+				}
+				return style.RGBA(22, 26, 34, 0.12)
+			}))
+			qb := s.renderQuickModelTrigger(key, optsMemo, selection, quick, func() {
+				if rx.modelEffortPopKey.Peek() == key {
+					s.setModelPickerEffortPopup("")
 				} else {
-					openFull()
+					s.setModelPickerConfig("")
+					s.setModelPickerEffortPopup(key)
+					full.Set(false)
 				}
 			})
-		}
-		var anchor ui.Element
-		if twin {
-			anchor = ui.Row().Key(opts.Key+"-pill-wrap").Style(style.Height(26), style.Radius(13), style.Align(style.Center), style.Shrink(1), style.MinWidth(0), style.Overflow(style.Clip))
-			s.drawModelPickerTrigger(anchor, visible, false)
-			anchor.Children(func() {
-				trigger()
-				ui.Box().Style(style.Width(1), style.Height(13), style.NoShrink(true), style.Background(func() style.Color {
-					if s.pal().Dark {
-						return style.RGBA(255, 255, 255, 0.14)
-					}
-					return style.RGBA(22, 26, 34, 0.12)
-				}))
-				s.renderQuickModelTrigger(opts, selection, quick, func() {
-					if rx.modelEffortPopKey.Peek() == opts.Key {
-						s.setModelPickerEffortPopup("")
-					} else {
-						s.setModelPickerConfig("")
-						s.setModelPickerEffortPopup(opts.Key)
-						full.Set(false)
-					}
-				})
+			quickBtn = qb
+			if focus != nil {
+				focus.TrackTrigger(qb)
+			}
+			ui.Effect(func() {
+				_ = qb.FocusVisible()
+				anchor.Repaint()
 			})
-		} else {
-			trigger()
-			s.drawModelPickerTrigger(btn, full.Get, opts.Disabled)
-			anchor = btn
+			ui.OnCleanup(func() {
+				if quickBtn == qb {
+					quickBtn = ui.Element{}
+				}
+				anchor.Repaint()
+			})
+		})
+	})
+	ui.Effect(func() {
+		_ = btn.FocusVisible()
+		anchor.Repaint()
+	})
+	anchor.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+		if btn.FocusVisible() || (quickBtn.Valid() && quickBtn.FocusVisible()) {
+			pt.FocusRing(r, 13)
 		}
-		if opts.Disabled && opts.DisabledReason != "" {
-			overlay.Tooltip(btn, opts.DisabledReason, overlay.TooltipProps{})
+	})
+	overlay.Tooltip(btn, func() string {
+		opts := optsMemo.Get()
+		if opts.Disabled {
+			return opts.DisabledReason
 		}
-		if !canOpen {
-			return
+		return ""
+	}, overlay.TooltipProps{})
+
+	focus = syncPopoverFocus(btn, popupOpen.Get)
+	if quickBtn.Valid() {
+		focus.TrackTrigger(quickBtn)
+	}
+	ui.PopoverBase(anchor, popupOpen, func(panel ui.Element) {
+		panel.Key(key + "-pop").Style(style.TextColor(func() style.Color { return s.pal().Text }))
+		focus.TrackPanel(panel)
+		// Latch the active popover view mode while closing so panel children remain
+		// mounted when popLayer/leaveLayer snapshots them for the 175ms exit transition.
+		viewMode := ui.NewSignal("full")
+		if !full.Peek() && ui.Untrack(quick) {
+			viewMode.Set("quick")
 		}
-		focus := syncPopoverFocus(btn, popupOpen.Get)
-		ui.PopoverBase(anchor, popupOpen, func(panel ui.Element) {
-			panel.Key(opts.Key+"-pop").Style(style.TextColor(func() style.Color { return s.pal().Text }), s.upwardPopupTransition())
-			focus.TrackPanel(panel)
-			panel.Children(func() {
-				ui.Show(full.Get, func() {
-					s.renderModelPickerPanel(opts, selection, configRev, closeAll)
+		ui.Watch(func() string {
+			if full.Get() {
+				return "full"
+			}
+			if quick() {
+				return "quick"
+			}
+			return ""
+		}, func(next, _ string) {
+			if next != "" {
+				viewMode.Set(next)
+			}
+		})
+		panel.Children(func() {
+			// Put upwardPopupTransition on a single content wrapper inside panel rather
+			// than on panel (l.root) alone: mygo's leaveLayer calls leaveChildren(l.root)
+			// and removes direct children without Exit, whereas startExit(popWrap) keeps
+			// popWrap and its entire card subtree intact through the 175ms exit fade/slide.
+			ui.Box().Key(key + "-pop-wrap").Style(s.upwardPopupTransition()).PassThrough(true).Children(func() {
+				ui.Show(func() bool { return viewMode.Get() == "full" }, func() {
+					s.renderModelPickerPanel(key, modelOnly, optsMemo, selection, configRev, closeAll)
 				}, func() {
-					ui.Dynamic(func() {
-						if !quick() {
-							return
-						}
+					type quickCardKey struct {
+						dark, spring, nebula, mono bool
+						lang                       string
+						mpRev                      uint64
+						rt, id, model, fallback    string
+						isOrch, readOnly, disabled bool
+						cardW                      float32
+						orchKey                    string
+					}
+					ui.DynamicOn(func() quickCardKey {
 						p := s.pal()
+						lang := rx.language.Get()
+						mpRev := rx.mpRev.Get()
+						opts := optsMemo.Get()
 						active := selection.Get()
-						_ = rx.mpRev.Get()
-						catalog := s.buildPickerCatalog(opts)
-						cm := s.findCanonicalPickerModel(catalog, opts.RuntimeID, active.id, opts.Model, opts.FallbackModel)
 						cardW := float32(276)
 						if active.isOrch {
 							cardW = 308
@@ -382,9 +465,26 @@ func (s *desktop) composerModelPopover(p palette, opts composerPickerOpts) {
 						if winW := window.Get().Width; winW > 0 && winW < cardW+24 {
 							cardW = max(float32(248), winW-24)
 						}
+						orchKey := ""
+						if active.isOrch {
+							orchKey = orchestratorCardKey(opts.Orchestrator)
+						}
+						return quickCardKey{
+							dark: p.Dark, spring: p.Spring, nebula: p.Nebula, mono: p.Mono,
+							lang: lang, mpRev: mpRev,
+							rt: opts.RuntimeID, id: active.id, model: opts.Model, fallback: opts.FallbackModel,
+							isOrch: active.isOrch, readOnly: opts.ReadOnly, disabled: opts.Disabled,
+							cardW: cardW, orchKey: orchKey,
+						}
+					}, func(k quickCardKey) {
+						p := s.palPeek()
+						opts := optsMemo.Peek()
+						active := selection.Peek()
+						catalog := s.buildPickerCatalog(opts)
+						cm := s.findCanonicalPickerModel(catalog, opts.RuntimeID, active.id, opts.Model, opts.FallbackModel)
 						colors := modelPickerColors(p)
 						s.renderCindyModelConfigCard(p, opts, cm, cindyConfigCardOpts{
-							CardKey: opts.Key + "-quick-cfg-card", Width: cardW,
+							CardKey: key + "-quick-cfg-card", Width: k.cardW,
 							PanelShadow: colors.shadow, DivColor: colors.divider,
 							ActiveModel: true, ActiveRT: opts.RuntimeID, ActiveEffort: active.effort,
 							IsOrch:            active.isOrch,
@@ -394,22 +494,23 @@ func (s *desktop) composerModelPopover(p palette, opts composerPickerOpts) {
 					})
 				})
 			})
-		}, ui.Placement{Side: ui.SideTop, Align: style.End, Offset: 6})
-	})
+		})
+	}, ui.Placement{Side: ui.SideTop, Align: style.End, Offset: 6})
 }
 
-func (s *desktop) drawModelPickerTrigger(el ui.Element, isOpen func() bool, disabled bool) {
+func (s *desktop) drawModelPickerTrigger(el ui.Element, isOpen, disabled func() bool) {
 	hovered := ui.NewSignal(false)
 	el.OnHover(func(in bool) { hovered.Set(in) })
 	ui.Effect(func() {
 		_ = s.pal()
 		_ = hovered.Get()
 		_ = isOpen()
+		_ = disabled()
 		el.Repaint()
 	})
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
 		p := s.palPeek()
-		if disabled {
+		if ui.Untrack(disabled) {
 			pt.Fill(r, p.Surface, 13)
 			pt.Border(r, p.Border, 1, 13)
 			return
@@ -462,66 +563,75 @@ func paintModelPickerTrigger(pt *ui.Painter, r ui.Rect, p palette, open, hovered
 	pt.Border(r, bd, 1, 13)
 }
 
-func (s *desktop) renderModelPickerTrigger(opts composerPickerOpts, selection *ui.Memo[modelPickerSelection], open func() bool, twin bool) ui.Element {
+func (s *desktop) renderModelPickerTrigger(key string, modelOnly bool, optsMemo *ui.Memo[composerPickerOpts], selection *ui.Memo[modelPickerSelection], open, twin func() bool) ui.Element {
 	label := func() string {
+		opts := optsMemo.Get()
 		active := selection.Get()
-		if opts.ModelOnly {
+		if modelOnly {
 			return firstNonEmptyUI(opts.TriggerLabel, active.label)
 		}
 		return active.label + " " + active.effortLabel
 	}
-	btn := ui.ButtonBase().Key(opts.Key).Label(label).Expanded(open).Disabled(opts.Disabled).Style(
-		style.Height(26), style.Padding(0, 7.5, 0, 3.5), style.Gap(4.5), style.Radius(13), style.Align(style.Center),
+	btn := ui.ButtonBase().Key(key).Label(label).Expanded(open).Disabled(func() bool { return optsMemo.Get().Disabled }).FocusRing(false).Style(
+		style.Height(26), style.Gap(4.5), style.Align(style.Center),
 		style.Shrink(1), style.MinWidth(0), style.Cursor(style.CursorPointer), style.Disabled(style.Opacity(0.55), style.Cursor(style.CursorNotAllowed)),
 		s.palStyle(func(p palette) style.Attr { return p.TransitionAttr }),
+		style.Dynamic(func() style.Attr {
+			if twin() {
+				return style.Of(style.Radius(0), style.Padding(0, 5.5, 0, 3.5), s.modelPickerZoneStyle(open, false))
+			}
+			return style.Of(style.Radius(13), style.Padding(0, 7.5, 0, 3.5), style.Background(style.Transparent))
+		}),
 	)
-	if twin {
-		btn.Style(style.Radius(0), style.Padding(0, 5.5, 0, 3.5), s.modelPickerZoneStyle(open, false))
-	}
 	chev := s.animatedDisclosureProgress(open, s.reduceMotion)
 	btn.Children(func() {
-		s.renderModelPickerLogo(opts, selection)
+		s.renderModelPickerLogo(modelOnly, optsMemo, selection)
 		ui.Text(func() string {
-			if opts.ModelOnly && opts.TriggerLabel != "" {
-				return opts.TriggerLabel
+			if modelOnly {
+				if lbl := optsMemo.Get().TriggerLabel; lbl != "" {
+					return lbl
+				}
 			}
 			return selection.Get().label
 		}).Style(style.FontSize(11.5), style.FontWeight(620), style.TextColor(func() style.Color { return s.pal().Text }),
 			style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0))
-		if !twin && !opts.ModelOnly {
-			if opts.RuntimeID != "" {
-				ui.Box().Key(opts.Key+"-cap-agent").Style(style.Width(16), style.Height(16), style.Radius(8), style.Align(style.Center), style.Justify(style.Center),
+		ui.Show(func() bool { return !twin() && !modelOnly }, func() {
+			ui.DynamicOn(func() string { return optsMemo.Get().RuntimeID }, func(rt string) {
+				if rt == "" {
+					return
+				}
+				ui.Box().Key(key+"-cap-agent").Style(style.Width(16), style.Height(16), style.Radius(8), style.Align(style.Center), style.Justify(style.Center),
 					style.Background(func() style.Color { return s.pal().Surface.Alpha(0.76) }), style.NoShrink(true), style.BorderWidth(1),
-					style.BorderColor(func() style.Color { return s.pal().BorderSubtle })).Children(func() { runtimeLogo(opts.RuntimeID, 10.5) })
-			}
-			s.renderModelPickerEffortMark(opts, selection, false)
-		}
+					style.BorderColor(func() style.Color { return s.pal().BorderSubtle })).Children(func() { runtimeLogo(rt, 10.5) })
+			})
+			s.renderModelPickerEffortMark(key, optsMemo, selection, false)
+		})
 		ui.Icon(kubai.ChevronDown()).Style(style.FontSize(10), style.TextColor(func() style.Color { return s.pal().TextSubtle }), style.NoShrink(true),
 			ui.LivePose(func() style.Transform { return style.Transform{Rotate: 180 * chev.Get()} }))
 	})
 	return btn
 }
 
-func (s *desktop) renderModelPickerLogo(opts composerPickerOpts, selection *ui.Memo[modelPickerSelection]) {
-	if opts.ModelOnly && opts.TriggerLabel != "" {
+func (s *desktop) renderModelPickerLogo(modelOnly bool, optsMemo *ui.Memo[composerPickerOpts], selection *ui.Memo[modelPickerSelection]) {
+	ui.Show(func() bool { return modelOnly && optsMemo.Get().TriggerLabel != "" }, func() {
 		ui.Box().Style(style.Width(18), style.Height(18), style.Radius(5), style.Align(style.Center), style.Justify(style.Center),
 			style.Background(func() style.Color { return s.pal().AccentSurface }), style.NoShrink(true)).Children(func() {
 			ui.Icon(kubai.Sparkles()).Style(style.FontSize(11), style.TextColor(func() style.Color { return s.pal().Accent }))
 		})
-		return
-	}
-	ui.Box().Style(style.Width(18), style.Height(18), style.Radius(9), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.BorderWidth(1),
-		s.palStyle(func(p palette) style.Attr {
-			if p.Dark {
-				return style.Of(style.Background(style.RGBA(255, 255, 255, 0.08)), style.BorderColor(style.RGBA(255, 255, 255, 0.14)))
-			}
-			if opts.ModelOnly {
-				return style.Of(style.Background(p.SurfaceRaised), style.BorderColor(p.BorderSubtle))
-			}
-			return style.Of(style.Background(style.RGBA(255, 255, 255, 0.78)), style.BorderColor(style.RGBA(22, 26, 34, 0.10)))
-		}),
-	).Children(func() {
-		ui.DynamicOn(func() string { return selection.Get().id }, func(id string) { modelLogo(opts.RuntimeID, id, 13.5) })
+	}, func() {
+		ui.Box().Style(style.Width(18), style.Height(18), style.Radius(9), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.BorderWidth(1),
+			s.palStyle(func(p palette) style.Attr {
+				if p.Dark {
+					return style.Of(style.Background(style.RGBA(255, 255, 255, 0.08)), style.BorderColor(style.RGBA(255, 255, 255, 0.14)))
+				}
+				if modelOnly {
+					return style.Of(style.Background(p.SurfaceRaised), style.BorderColor(p.BorderSubtle))
+				}
+				return style.Of(style.Background(style.RGBA(255, 255, 255, 0.78)), style.BorderColor(style.RGBA(22, 26, 34, 0.10)))
+			}),
+		).Children(func() {
+			ui.DynamicOn(func() [2]string { return [2]string{optsMemo.Get().RuntimeID, selection.Get().id} }, func(k [2]string) { modelLogo(k[0], k[1], 13.5) })
+		})
 	})
 }
 
@@ -544,32 +654,36 @@ func (s *desktop) modelPickerZoneStyle(open func() bool, quick bool) style.Attr 
 	})
 }
 
-func (s *desktop) renderQuickModelTrigger(opts composerPickerOpts, selection *ui.Memo[modelPickerSelection], open func() bool, toggle func()) {
+func (s *desktop) renderQuickModelTrigger(key string, optsMemo *ui.Memo[composerPickerOpts], selection *ui.Memo[modelPickerSelection], open func() bool, toggle func()) ui.Element {
 	label := func() string { return s.trSig("Execution agent")() + " · " + selection.Get().effortLabel }
-	btn := ui.ButtonBase().Key(opts.Key+"-quick-effort").Label(label).Expanded(open).Style(
+	btn := ui.ButtonBase().Key(key+"-quick-effort").Label(label).Expanded(open).FocusRing(false).Style(
 		style.Height(26), style.Padding(0, 7.5, 0, 5.5), style.Gap(4), style.Align(style.Center), style.NoShrink(true),
 		style.Cursor(style.CursorPointer), s.modelPickerZoneStyle(open, true), s.palStyle(func(p palette) style.Attr { return p.TransitionAttr }),
 	)
 	btn.Children(func() {
-		if opts.RuntimeID != "" {
-			runtimeLogo(opts.RuntimeID, 11.5)
-		}
-		s.renderModelPickerEffortMark(opts, selection, true)
+		ui.DynamicOn(func() string { return optsMemo.Get().RuntimeID }, func(rt string) {
+			if rt != "" {
+				runtimeLogo(rt, 11.5)
+			}
+		})
+		s.renderModelPickerEffortMark(key, optsMemo, selection, true)
 	}).OnClick(toggle)
 	overlay.Tooltip(btn, func() string {
 		if open() {
 			return ""
 		}
-		return runtimeName(opts.RuntimeID) + " · " + selection.Get().effortLabel
+		return runtimeName(optsMemo.Get().RuntimeID) + " · " + selection.Get().effortLabel
 	}, overlay.TooltipProps{})
+	return btn
 }
 
-func (s *desktop) renderModelPickerEffortMark(opts composerPickerOpts, selection *ui.Memo[modelPickerSelection], twin bool) {
+func (s *desktop) renderModelPickerEffortMark(key string, optsMemo *ui.Memo[composerPickerOpts], selection *ui.Memo[modelPickerSelection], twin bool) {
 	progress := ui.NewAnimated(selection.Peek().miniFrac, ui.Smooth)
 	ui.Watch(func() float32 { return selection.Get().miniFrac }, func(fraction, _ float32) { progress.Set(fraction) })
-	bar := ui.Box().Key(opts.Key+"-mini-cap").Style(style.Width(14), style.Height(4.5), style.Radius(2.25), style.NoShrink(true))
+	bar := ui.Box().Key(key+"-mini-cap").Style(style.Width(14), style.Height(4.5), style.Radius(2.25), style.NoShrink(true))
 	ui.Effect(func() {
 		_ = s.pal()
+		_ = optsMemo.Get().RuntimeID
 		_ = selection.Get()
 		_ = progress.Get()
 		bar.Repaint()
@@ -591,7 +705,7 @@ func (s *desktop) renderModelPickerEffortMark(opts composerPickerOpts, selection
 		}
 		from, to := p.SendGrad[0], p.SendGrad[1]
 		if !twin {
-			spec := agentColors(opts.RuntimeID, p.Dark)
+			spec := agentColors(optsMemo.Peek().RuntimeID, p.Dark)
 			from, to = spec.GradFrom, spec.GradTo
 			pt.Shadow(r, 2.25, 0, 0, 4, 0, spec.Acc.Alpha(0.38))
 		} else if p.Mono {
@@ -665,7 +779,7 @@ type pickerListRow struct {
 	count        int
 }
 
-func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.Memo[modelPickerSelection], configRev *ui.Signal[uint64], closeAll func()) {
+func (s *desktop) renderModelPickerPanel(key string, modelOnly bool, optsMemo *ui.Memo[composerPickerOpts], selection *ui.Memo[modelPickerSelection], configRev *ui.Signal[uint64], closeAll func()) {
 	rx := s.rxInit()
 	window := ui.Current().Size()
 	const (
@@ -674,14 +788,16 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 		modelTabRecent         = "recent"
 		modelTabFreq           = "frequent"
 	)
-	showRail := !opts.ReadOnly && opts.AllowSwitchRT
+	initOpts := optsMemo.Peek()
+	showRail := !initOpts.ReadOnly && initOpts.AllowSwitchRT
 	catalog := ui.NewMemoFunc(func() []pickerProviderGroup {
 		_ = rx.probesRev.Get()
 		_ = rx.settingsRev.Get()
 		_ = rx.mpRev.Get()
-		return s.buildPickerCatalog(opts)
+		return s.buildPickerCatalog(optsMemo.Get())
 	}, nil)
 	committed := ui.NewMemoFunc(func() pickerCanonicalModel {
+		opts := optsMemo.Get()
 		return s.findCanonicalPickerModel(catalog.Get(), opts.RuntimeID, selection.Get().id, opts.Model, opts.FallbackModel)
 	}, nil)
 	tab := ui.NewMemo(func() string {
@@ -757,6 +873,7 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 		exact     bool
 	}
 	directory := ui.NewMemoFunc(func() pickerDirectory {
+		opts := optsMemo.Get()
 		groups := catalog.Get()
 		groupByKey := make(map[string]pickerProviderGroup, len(groups))
 		canonicalByKey := make(map[string]pickerCanonicalModel)
@@ -1052,6 +1169,7 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 		}
 	})
 	commitAndClose := func(cm pickerCanonicalModel, overrideRT, overrideMID string, overrideEff domain.EffortLevel) {
+		opts := optsMemo.Peek()
 		if opts.OnSelectModel == nil {
 			return
 		}
@@ -1065,13 +1183,15 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 		if appliedEff == "" && s.modelPreferredEffort != nil {
 			appliedEff = s.modelPreferredEffort[cm.CanonicalKey]
 		}
-		if appliedEff != "" && !opts.ModelOnly && opts.OnSelectEffort != nil {
-			rowEffs := s.pickerEffortsForModel(rt, mid)
-			if slices.Contains(rowEffs, appliedEff) {
-				opts.OnSelectEffort(appliedEff)
+		if appliedEff != "" && !modelOnly {
+			if onEff := optsMemo.Peek().OnSelectEffort; onEff != nil {
+				rowEffs := s.pickerEffortsForModel(rt, mid)
+				if slices.Contains(rowEffs, appliedEff) {
+					onEff(appliedEff)
+				}
 			}
 		}
-		if !opts.ModelOnly {
+		if !modelOnly {
 			recEff := appliedEff
 			if recEff == "" {
 				if s.composingNew {
@@ -1100,7 +1220,7 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 	}
 	panelHeight := func() float32 {
 		height := float32(356)
-		if opts.ModelOnly {
+		if modelOnly {
 			height = 320
 		}
 		if windowHeight := window.Get().Height; windowHeight > 0 && windowHeight < height+92 {
@@ -1109,6 +1229,7 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 		return height
 	}
 	configTarget := ui.NewMemoFunc(func() pickerCanonicalModel {
+		opts := optsMemo.Get()
 		key := rx.modelConfigRowKey.Get()
 		if key == "" || opts.ReadOnly || opts.Disabled {
 			return pickerCanonicalModel{}
@@ -1128,6 +1249,7 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 	type modelTarget struct{ runtime, id string }
 	configModel := ui.NewMemo(func() modelTarget {
 		_ = configRev.Get()
+		opts := optsMemo.Get()
 		model := configTarget.Get()
 		rt, id := s.modelPickerRowTarget(opts, model, s.isCanonicalModelSelected(model, opts), "", "", false)
 		return modelTarget{runtime: rt, id: id}
@@ -1159,46 +1281,72 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 
 	ui.Row().Style(style.Gap(8), style.Align(style.Start)).PassThrough(true).Children(func() {
 		ui.Show(func() bool { return configTarget.Get().CanonicalKey != "" && canFloatConfig() }, func() {
-			ui.Dynamic(func() {
-				_ = rx.language.Get()
+			type sideCfgKey struct {
+				dark, spring, nebula, mono bool
+				lang                       string
+				canonicalKey, rt, mid      string
+				selected, isOrch           bool
+				readOnly, disabled         bool
+				width                      float32
+				orchKey                    string
+			}
+			ui.DynamicOn(func() sideCfgKey {
+				lang := rx.language.Get()
 				p := s.pal()
+				opts := optsMemo.Get()
 				model := configTarget.Get()
 				target := configModel.Get()
 				rt, mid := target.runtime, target.id
 				selected := s.isCanonicalModelSelected(model, opts)
-				effort, _ := s.resolvedCanonicalEffort(model, rt, mid, selected, selection.Get().effort)
+				isOrch := s.isAGYOrchestrator(rt, mid)
+				orchKey := ""
+				if isOrch {
+					orchKey = orchestratorCardKey(opts.Orchestrator)
+				}
+				return sideCfgKey{
+					dark: p.Dark, spring: p.Spring, nebula: p.Nebula, mono: p.Mono,
+					lang: lang, canonicalKey: model.CanonicalKey, rt: rt, mid: mid,
+					selected: selected, isOrch: isOrch, readOnly: opts.ReadOnly, disabled: opts.Disabled,
+					width: configWidth.Get(), orchKey: orchKey,
+				}
+			}, func(k sideCfgKey) {
+				p := s.palPeek()
+				opts := optsMemo.Peek()
+				model := configTarget.Peek()
+				effort, _ := s.resolvedCanonicalEffort(model, k.rt, k.mid, k.selected, selection.Peek().effort)
 				colors := modelPickerColors(p)
 				ui.Box().Style(style.Margin(40, 0, 0, 0), style.NoShrink(true)).Children(func() {
 					s.renderCindyModelConfigCard(p, opts, model, cindyConfigCardOpts{
-						CardKey: opts.Key + "-side-cfg-" + model.CanonicalKey, Width: configWidth.Peek(),
-						PanelShadow: colors.shadow, DivColor: colors.divider, ActiveModel: selected,
-						ActiveRT: rt, ActiveEffort: effort, IsOrch: s.isAGYOrchestrator(rt, mid),
+						CardKey: key + "-side-cfg-" + model.CanonicalKey, Width: k.width,
+						PanelShadow: colors.shadow, DivColor: colors.divider, ActiveModel: k.selected,
+						ActiveRT: k.rt, ActiveEffort: effort, IsOrch: k.isOrch,
 						OnApplyAndClose: func(rt, mid string, eff domain.EffortLevel) { commitAndClose(model, rt, mid, eff) },
 						OnClose:         func() { s.setModelPickerConfig("") }, OnConfigChange: func() { bumpU64(configRev) },
 					})
 				})
 			})
 		})
-		ui.Box().Key(opts.Key+"-studio-card").Style(style.Width(panelWidth), style.Height(panelHeight)).Children(func() {
+		card := ui.Box().Key(key+"-studio-card").Style(style.Width(panelWidth), style.Height(panelHeight))
+		card.Children(func() {
 			// Keep the rounded glass surface beside the scroll region to avoid a rounded clip on each row.
-			ui.Box().Key(opts.Key+"-studio-card-bg").Style(
+			ui.Box().Key(key+"-studio-card-bg").Style(
 				style.Position(style.Absolute), style.Width(style.Fill), style.Height(style.Fill), style.ZIndex(-1), style.Radius(radiusShell),
 				style.BorderWidth(1), style.BorderColor(s.palColor(liquidGlassBorder)),
 				style.Shadow(func() style.BoxShadow {
 					return style.BoxShadow{Y: 16, Blur: 42, Color: modelPickerColors(s.pal()).shadow}
 				}),
 			).IgnoreInput(true).MaterialFunc(func() ui.Material { return liquidPopoverMaterialAlpha(s.pal(), 0.30, 0.36, 0.42, false) })
-			ui.Row().Key(opts.Key+"-studio-card-body").Style(style.Position(style.Absolute), style.Top(1), style.Bottom(1), style.Left(1), style.Right(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+			ui.Row().Key(key+"-studio-card-body").Style(style.Position(style.Absolute), style.Top(1), style.Bottom(1), style.Left(1), style.Right(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
 				if showRail {
-					s.renderModelPickerRail(opts.Key, railW, catalog, tab.Get, func() string { return strings.TrimSpace(rx.modelSearch.Get()) },
-						func(key string) bool { return directory.Get().matched[key] }, switchRail, closeAll)
+					s.renderModelPickerRail(key, railW, catalog, tab.Get, func() string { return strings.TrimSpace(rx.modelSearch.Get()) },
+						func(k string) bool { return directory.Get().matched[k] }, switchRail, closeAll)
 				}
 				ui.Column().Style(style.Grow(1), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0)).Children(func() {
 					ui.Box().Style(style.Width(style.Fill), style.Height(searchH), style.Padding(6, 9), style.NoShrink(true), style.BorderWidth(0, 0, 1, 0),
 						style.BorderColor(func() style.Color { return modelPickerColors(s.pal()).searchDivider })).Children(func() {
-						searchPill := ui.Row().Key(opts.Key+"-search-pill").Style(style.Width(style.Fill), style.Height(30), style.Padding(0, 9), style.Gap(7), style.Align(style.Center))
+						searchPill := ui.Row().Key(key+"-search-pill").Style(style.Width(style.Fill), style.Height(30), style.Padding(0, 9), style.Gap(7), style.Align(style.Center))
 						styleGlassField(searchPill, s.pal, nil)
-						if opts.ReadOnly {
+						if initOpts.ReadOnly {
 							searchPill.Style(style.Opacity(0.6))
 						}
 						searchPill.Children(func() {
@@ -1206,6 +1354,7 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 							in := glassTextInput(s.pal, rx.modelSearch)
 							in.Placeholder(searchLabel).OnChange(func() { s.modelSearch = rx.modelSearch.Peek() })
 							in.OnTextKey(func(tk ui.TextKey) bool {
+								opts := optsMemo.Peek()
 								dir := directory.Peek()
 								kbItems, kbToListIdx := dir.keyboard, dir.listIndex
 								exactMatch := dir.exact
@@ -1318,15 +1467,18 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 								}
 								return false
 							})
-							in.Key(opts.Key+"-search").Label(searchLabel).FocusRing(false).Disabled(opts.ReadOnly || opts.Disabled).Style(
+							in.Key(key+"-search").Label(searchLabel).FocusRing(false).Disabled(func() bool {
+								o := optsMemo.Get()
+								return o.ReadOnly || o.Disabled
+							}).Style(
 								style.PlaceholderColor(func() style.Color { return s.pal().TextSubtle }), style.Grow(1), style.MinWidth(0),
 								style.FontSize(13), style.TextColor(func() style.Color { return s.pal().Text }),
 							)
-							if !opts.ReadOnly && !opts.Disabled {
+							if !initOpts.ReadOnly && !initOpts.Disabled {
 								in.AutoFocus()
 							}
-							ui.Show(func() bool { return rx.modelSearch.Get() != "" && !opts.ReadOnly }, func() {
-								ui.ButtonBase().Key(opts.Key+"-search-clr").Label(s.trSig("Clear search")).Disabled(opts.Disabled).Style(
+							ui.Show(func() bool { return rx.modelSearch.Get() != "" && !optsMemo.Get().ReadOnly }, func() {
+								ui.ButtonBase().Key(key+"-search-clr").Label(s.trSig("Clear search")).Disabled(func() bool { return optsMemo.Get().Disabled }).Style(
 									style.Width(17), style.Height(17), style.Radius(8.5), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
 									style.Cursor(style.CursorPointer), s.palStyle(func(p palette) style.Attr { return style.Hover(style.Background(p.SurfaceHover)) }),
 								).Children(func() {
@@ -1336,7 +1488,7 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 									in.Focus()
 								})
 							}, func() {
-								if opts.ModelOnly {
+								if modelOnly {
 									return
 								}
 								ui.Row().Style(style.Height(19), style.Padding(0, 5.5), style.Radius(5), style.Align(style.Center), style.Justify(style.Center), style.BorderWidth(1), style.NoShrink(true),
@@ -1350,10 +1502,22 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 							})
 						})
 					})
-					list := ui.List(func() []pickerListRow { return directory.Get().rows }, func(item pickerListRow) string { return item.key }, func(item pickerListRow, _ ui.ListRow) {
+					highlight := s.pickerHighlightRows(radiusControl, func() string {
+						dir, idx := directory.Get(), rx.modelSelectedIdx.Get()
+						if idx >= 0 && idx < len(dir.listIndex) && dir.listIndex[idx] >= 0 {
+							return dir.rows[dir.listIndex[idx]].key
+						}
+						return ""
+					})
+					stagger := beginMenuStagger(card, key+"-models-list", len(directory.Peek().rows), s.reduceMotionPeek(), s.themeWaveActivePeek())
+					list := ui.List(func() []pickerListRow { return directory.Get().rows }, func(item pickerListRow) string { return item.key }, func(item pickerListRow, row ui.ListRow) {
+						if idx := row.Index(); idx < menuStaggerMaxItems {
+							stagger.Apply(row.Element(), idx, 1)
+						}
 						ui.Dynamic(func() {
 							_ = rx.language.Get()
 							p := s.pal()
+							opts := optsMemo.Peek()
 							colors := modelPickerColors(p)
 							kbdBg, kbdBd := colors.keyboard, colors.keyboardBorder
 							reduceMotion := s.reduceMotion()
@@ -1367,16 +1531,14 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 								})
 							case pkSearchGroup:
 								g := item.group
-								isKb := func() bool { return item.kbIdx == rx.modelSelectedIdx.Get() }
-								ui.Box().Style(style.Width(style.Fill), style.Padding(0, 0, 3, 0)).Children(func() {
-									gRow := ui.ButtonBase().Key(opts.Key+"-s-grp-"+g.Key).Label(g.Name).
+								gSlot := ui.Box().Style(style.Width(style.Fill), style.Padding(0, 0, 3, 0))
+								gSlot.Children(func() {
+									gRow := ui.ButtonBase().Key(key+"-s-grp-"+g.Key).Label(g.Name).
 										Style(style.Width(style.Fill), style.Height(36), style.Padding(0, 9), style.Gap(9), style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer)).Style(p.TransitionAttr)
-									gRow.Style(style.Background(func() style.Color {
-										if isKb() {
-											return p.SurfaceHover
-										}
-										return p.Surface
-									}), style.Hover(style.Background(p.SurfaceHover)))
+									highlight.trackSlot(gSlot, gRow, item.key, func() bool { return false }, nil)
+									gRow.Style(style.BorderWidth(1), style.Background(style.Transparent), style.BorderColor(style.Transparent),
+										style.FocusVisible(style.BorderColor(p.Accent.Alpha(0.50))))
+									paintElasticPillFallbackReactive(gRow, func() bool { return highlight.active() == item.key }, highlight.glide.Get, 0, highlight.paint)
 									gRow.Children(func() {
 										s.renderPickerGroupBadge(p, g, 18, false)
 										ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
@@ -1393,14 +1555,14 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 							case pkCustomModel:
 								raw, targetRT := item.customRaw, item.customRT
 								ui.Box().Style(style.Width(style.Fill), style.Padding(4, 2, 4, 2)).Children(func() {
-									customRow := ui.ButtonBase().Key(opts.Key+"-use-custom").Label(raw).
+									customRow := ui.ButtonBase().Key(key+"-use-custom").Label(raw).
 										Style(style.Width(style.Fill), style.Height(34), style.Padding(0, 9), style.Gap(6), style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer), style.Background(p.PrimaryFill.Alpha(0.12)), style.BorderWidth(1), style.BorderColor(p.Accent.Alpha(0.32)))
 									customRow.Children(func() {
 										ui.Icon(kubai.Plus()).Style(style.FontSize(13), style.TextColor(p.Accent), style.NoShrink(true))
 										ui.Text(s.tr("Use custom model")+": "+raw).Style(style.FontSize(12), style.FontWeight(560), style.TextColor(p.Accent), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0))
 									}).OnClick(func() {
-										if opts.OnSelectModel != nil {
-											opts.OnSelectModel(targetRT, raw)
+										if onSel := optsMemo.Peek().OnSelectModel; onSel != nil {
+											onSel(targetRT, raw)
 										}
 										s.setModelPickerSearch("")
 										closeAll()
@@ -1448,7 +1610,7 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 									})
 								}
 							case pkModel:
-								s.renderModelPickerRow(p, opts, item, selection, configRev, canFloatConfig, commitAndClose)
+								s.renderModelPickerRow(p, key, modelOnly, optsMemo, item, highlight, selection, configRev, canFloatConfig, commitAndClose)
 							case pkEmptyCatalog:
 								ui.Column().Style(style.Width(style.Fill), style.Padding(28, 14), style.Gap(10), style.Align(style.Center)).Children(func() {
 									ui.Icon(kubai.KeyRound()).Style(style.FontSize(20), style.TextColor(p.TextSubtle))
@@ -1457,7 +1619,7 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 										Style(style.FontSize(11.5), style.TextColor(p.TextSubtle), style.TextAlign(style.Center))
 									if !opts.ReadOnly {
 										ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
-											openBtn := ui.ButtonBase().Key(opts.Key+"-empty-mp").Label(s.tr("Model Providers")).
+											openBtn := ui.ButtonBase().Key(key+"-empty-mp").Label(s.tr("Model Providers")).
 												Style(style.Height(28), style.Padding(0, 11), style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Background(p.AccentSurface), style.BorderWidth(1), style.BorderColor(p.Accent.Alpha(0.35))).Style(p.TransitionAttr)
 											openBtn.Style(style.Hover(style.Background(p.Accent.Alpha(0.20))))
 											openBtn.Children(func() {
@@ -1466,7 +1628,7 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 												closeAll()
 												s.openSettings(10, "")
 											})
-											refBtn := ui.ButtonBase().Key(opts.Key+"-empty-ref").Label(s.tr("Re-detect")).
+											refBtn := ui.ButtonBase().Key(key+"-empty-ref").Label(s.tr("Re-detect")).
 												Style(style.Height(28), style.Padding(0, 11), style.Gap(4), style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Border)).Style(p.TransitionAttr)
 											refBtn.Style(style.Hover(style.Background(p.SurfaceHover)))
 											refBtn.Children(func() {
@@ -1480,19 +1642,20 @@ func (s *desktop) renderModelPickerPanel(opts composerPickerOpts, selection *ui.
 						})
 					})
 					list.Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0), style.Margin(0, 0, 6, 0), style.Padding(4, scrollbarCompactGutter, 4, 6))
-					list.Element.Key(opts.Key + "-models-list").TrackScroll(s.modelListScroll).ScrollbarInsets(style.Pad(4, 0, 4, 0))
-					s.applyTabContentReveal(list.Element, opts.Key+"-list-switch", tab.Get, func() int { return railIndexOf(tab.Get()) }, 180*time.Millisecond, 10, true, s.reduceMotion)
+					list.Element.Key(key + "-models-list").TrackScroll(s.modelListScroll).ScrollbarInsets(style.Pad(4, 0, 4, 0))
+					s.attachPickerHighlight(highlight, list.Element, key+"-models-highlight", radiusControl, s.modelListScroll)
+					s.applyTabContentReveal(list.Element, key+"-list-switch", tab.Get, func() int { return railIndexOf(tab.Get()) }, 180*time.Millisecond, 10, true, s.reduceMotion)
 					revealRow = func(i int) { list.ScrollTo(i, 0) }
 				})
 			})
 			// ─── Disabled Scrim Overlay (used when previewing disabled states in tests) ───
-			if opts.Disabled && s.debugPreviewDisabledPicker {
+			if initOpts.Disabled && s.debugPreviewDisabledPicker {
 				p := s.palPeek()
 				scrimBg := style.RGBA(244, 241, 255, 0.62)
 				if p.Dark {
 					scrimBg = style.RGBA(10, 8, 26, 0.58)
 				}
-				reason := opts.DisabledReason
+				reason := initOpts.DisabledReason
 				if reason == "" {
 					reason = s.tr("Running · switch agent/model/level after finish")
 				}
@@ -1602,7 +1765,7 @@ func (s *desktop) renderModelPickerRail(key string, width float32, catalog *ui.M
 				style.Width(28), style.Height(28), style.Radius(8), style.Align(style.Center), style.Justify(style.Center),
 				style.NoShrink(true), style.Cursor(style.CursorPointer),
 				s.palStyle(func(p palette) style.Attr {
-					return style.Of(style.Hover(style.Background(p.SurfaceHover)), p.TransitionAttr)
+					return style.Of(style.Hover(style.Background(settingsGlassHoverBg(p))), p.TransitionAttr)
 				}),
 			)
 			ui.Effect(func() {
@@ -1628,16 +1791,15 @@ func (s *desktop) renderModelPickerRail(key string, width float32, catalog *ui.M
 }
 
 func (s *desktop) modelPickerRailButton(key string, label, tip func() string, active func() bool, dot func() style.Color, onClick, drawIcon func()) ui.Element {
+	hovered := ui.NewSignal(false)
 	btn := ui.ButtonBase().Key(key).Label(label).AccessSelected(active).Style(
 		style.Width(32), style.Height(32), style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Center),
 		style.NoShrink(true), style.Cursor(style.CursorPointer),
-		s.palStyle(func(p palette) style.Attr {
-			return style.Of(style.Hover(style.Background(p.SurfaceHover)), p.TransitionAttr)
-		}),
-	)
+	).OnHover(hovered.Set)
 	ui.Effect(func() {
 		_ = s.pal()
 		_ = active()
+		_ = hovered.Get()
 		if dot != nil {
 			_ = dot()
 		}
@@ -1646,6 +1808,8 @@ func (s *desktop) modelPickerRailButton(key string, label, tip func() string, ac
 	btn.Draw(func(pt *ui.Painter, r ui.Rect) {
 		if ui.Untrack(active) {
 			paintLiquidActivePill(pt, r, radiusControl, s.palPeek(), 1)
+		} else if hovered.Peek() {
+			paintGlassHoverHighlight(pt, s.palPeek(), r, radiusControl, 1)
 		}
 		if dot != nil {
 			if color := ui.Untrack(dot); color.A > 0 {
@@ -1671,37 +1835,52 @@ func (s *desktop) modelPickerRowTarget(opts composerPickerOpts, model pickerCano
 	return rt, mid
 }
 
-func (s *desktop) renderModelPickerRow(p palette, opts composerPickerOpts, item pickerListRow, selection *ui.Memo[modelPickerSelection], configRev *ui.Signal[uint64], canFloatConfig func() bool, commit func(pickerCanonicalModel, string, string, domain.EffortLevel)) {
+func (s *desktop) renderModelPickerRow(p palette, pickerKey string, modelOnly bool, optsMemo *ui.Memo[composerPickerOpts], item pickerListRow, highlight *pickerMenuHighlight, selection *ui.Memo[modelPickerSelection], configRev *ui.Signal[uint64], canFloatConfig func() bool, commit func(pickerCanonicalModel, string, string, domain.EffortLevel)) {
 	rx := s.rxInit()
 	model := item.model
-	selected := s.isCanonicalModelSelected(model, opts)
-	if item.fromRecent && item.overrideRT != "" {
-		selected = selected && opts.RuntimeID == item.overrideRT
-	}
+	isSelected := ui.NewMemo(func() bool {
+		opts := optsMemo.Get()
+		sel := s.isCanonicalModelSelected(model, opts)
+		if item.fromRecent && item.overrideRT != "" {
+			sel = sel && opts.RuntimeID == item.overrideRT
+		}
+		return sel
+	})
 	configOpen := func() bool {
+		opts := optsMemo.Get()
 		return !opts.ReadOnly && !opts.Disabled && !item.fromRecent && rx.modelConfigRowKey.Get() == model.CanonicalKey
 	}
 	favorite := ui.NewMemo(func() bool {
 		_ = rx.prefsRev.Get()
 		return s.isCanonicalFavorite(model)
 	})
-	type target struct{ runtime, modelID string }
+	type target struct {
+		runtime, modelID   string
+		selected           bool
+		readOnly, disabled bool
+		allowSwitchRT      bool
+	}
 	ui.DynamicOn(func() target {
 		_ = configRev.Get()
-		rt, mid := s.modelPickerRowTarget(opts, model, selected, item.overrideRT, item.overrideMID, item.fromRecent)
-		return target{rt, mid}
+		opts := optsMemo.Get()
+		sel := isSelected.Get()
+		rt, mid := s.modelPickerRowTarget(opts, model, sel, item.overrideRT, item.overrideMID, item.fromRecent)
+		return target{
+			runtime: rt, modelID: mid, selected: sel,
+			readOnly: opts.ReadOnly, disabled: opts.Disabled, allowSwitchRT: opts.AllowSwitchRT,
+		}
 	}, func(target target) {
-		rt, mid := target.runtime, target.modelID
+		rt, mid, selected := target.runtime, target.modelID, target.selected
 		_, efforts := s.resolvedCanonicalEffort(model, rt, mid, selected, selection.Peek().effort)
 		isOrch := s.isAGYOrchestrator(rt, mid)
-		canConfig := !item.fromRecent && !opts.ReadOnly && !opts.Disabled &&
-			((!opts.ModelOnly && (len(efforts) > 1 || isOrch)) || (opts.AllowSwitchRT && len(model.EligibleAgents) > 1))
+		canConfig := !item.fromRecent && !target.readOnly && !target.disabled &&
+			((!modelOnly && (len(efforts) > 1 || isOrch)) || (target.allowSwitchRT && len(model.EligibleAgents) > 1))
 		effortLabel := func() string {
 			_ = rx.language.Get()
 			if isOrch {
 				return s.trPair("Dual", "双模")
 			}
-			if opts.ModelOnly || len(efforts) <= 1 {
+			if modelOnly || len(efforts) <= 1 {
 				return ""
 			}
 			if item.fromRecent && item.overrideEff != "" {
@@ -1716,114 +1895,122 @@ func (s *desktop) renderModelPickerRow(p palette, opts composerPickerOpts, item 
 		if subtitle != "" {
 			height = 46
 		}
-		key := fmt.Sprintf("%s-%s-%s-%s", opts.Key, item.keyPrefix, model.CanonicalKey, rt)
+		key := fmt.Sprintf("%s-%s-%s-%s", pickerKey, item.keyPrefix, model.CanonicalKey, rt)
 		hovered := ui.NewSignal(false)
-		focused := func() bool { return item.kbIdx >= 0 && item.kbIdx == rx.modelSelectedIdx.Get() }
-		ui.Column().Style(style.Width(style.Fill), style.Padding(0, 0, 2, 0)).Children(func() {
-			row := ui.Row().Key(key+"-wrap").Style(style.Width(style.Fill), style.Height(height), style.Padding(0, 8, 0, 9),
-				style.Gap(5), style.Radius(radiusControl), style.Align(style.Center), p.TransitionAttr)
-			if opts.ReadOnly {
-				row.Style(style.Opacity(0.55))
-			}
-			row.OnHover(func(in bool) { hovered.Set(in) })
-			ui.Effect(func() {
-				_ = configOpen()
-				_ = hovered.Get()
-				_ = rx.modelSelectedIdx.Get()
-				row.Repaint()
-			})
-			row.Draw(func(pt *ui.Painter, r ui.Rect) {
-				switch {
-				case selected:
-					paintLiquidActivePill(pt, r, radiusControl, p, 1)
-				case ui.Untrack(configOpen):
-					pt.Fill(r, p.AccentSurface.Alpha(0.55), radiusControl)
-					pt.Border(r, p.Accent.Alpha(0.35), 1, radiusControl)
-				case ui.Untrack(focused) || (!opts.ReadOnly && hovered.Peek()):
-					pt.Fill(r, p.SurfaceHover, radiusControl)
+		ui.Column().Style(style.Width(style.Fill)).Children(func() {
+			// Track hover on the gapless outer slot (which absorbs the 2px row spacing)
+			// while measuring the highlight capsule from row so sweeping across model
+			// rows never hits an inter-row dead-zone or flickers off.
+			rowSlot := ui.Box().Style(style.Width(style.Fill), style.Padding(0, 0, 2, 0))
+			rowSlot.Children(func() {
+				row := ui.Row().Key(key+"-wrap").Style(style.Width(style.Fill), style.Height(height), style.Padding(0, 8, 0, 0),
+					style.Gap(5), style.Radius(radiusControl), style.Align(style.Center), p.TransitionAttr)
+				if target.readOnly {
+					row.Style(style.Opacity(0.55))
 				}
-			})
-			row.Children(func() {
-				ui.ButtonBase().Key(key).Label(model.DisplayName).AccessSelected(selected).Disabled(opts.ReadOnly || opts.Disabled).Style(
-					style.Grow(1), style.Height(style.Fill), style.MinWidth(0), style.Gap(9), style.Align(style.Center), style.Justify(style.Start),
-					style.Cursor(style.CursorPointer), style.Disabled(style.Cursor(style.CursorNotAllowed)),
-				).Children(func() {
-					modelLogo(model.PrimaryRT, model.PrimaryModel.ID, 18)
-					ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1.5)).Children(func() {
-						weight := 520
-						if selected {
-							weight = 620
-						}
-						ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Align(style.Center)).Children(func() {
-							renderHighlightedLabel(p, model.DisplayName, item.query, 13.5, weight, p.Text)
-							if strings.HasPrefix(strings.ToLower(strings.TrimSpace(model.PrimaryModel.ResolvedID)), "group/") ||
-								strings.Contains(strings.ToLower(strings.TrimSpace(model.PrimaryModel.ID)), "/group/") {
-								ui.Text(s.trSig("Route")).Style(style.FontSize(9.5), style.FontWeight(620), style.TextColor(p.Accent),
-									style.Padding(1, 4.5), style.Radius(4), style.Background(p.AccentSurface), style.SingleLine(true), style.NoShrink(true))
+				highlight.trackSlot(rowSlot, row, item.key, func() bool {
+					return selected || target.readOnly || target.disabled || configOpen()
+				}, hovered.Set)
+				var fallback bool
+				ui.Effect(func() {
+					_ = configOpen()
+					fallback = !highlight.glide.Get() && highlight.active() == item.key
+					row.Repaint()
+				})
+				row.Draw(func(pt *ui.Painter, r ui.Rect) {
+					switch {
+					case selected:
+						paintLiquidActivePill(pt, r, radiusControl, p, 1)
+					case ui.Untrack(configOpen):
+						pt.Fill(r, p.AccentSurface.Alpha(0.55), radiusControl)
+						pt.Border(r, p.Accent.Alpha(0.35), 1, radiusControl)
+					case fallback:
+						highlight.paint(pt, r, 1)
+					}
+				})
+				row.Children(func() {
+					ui.ButtonBase().Key(key).Label(model.DisplayName).AccessSelected(selected).Disabled(target.readOnly || target.disabled).Style(
+						style.Grow(1), style.Height(style.Fill), style.MinWidth(0), style.Padding(0, 0, 0, 9), style.Gap(9), style.Align(style.Center), style.Justify(style.Start),
+						style.Cursor(style.CursorPointer), style.Disabled(style.Cursor(style.CursorNotAllowed)),
+					).Children(func() {
+						modelLogo(model.PrimaryRT, model.PrimaryModel.ID, 18)
+						ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1.5)).Children(func() {
+							weight := 520
+							if selected {
+								weight = 620
+							}
+							ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Align(style.Center)).Children(func() {
+								renderHighlightedLabel(p, model.DisplayName, item.query, 13.5, weight, p.Text)
+								if strings.HasPrefix(strings.ToLower(strings.TrimSpace(model.PrimaryModel.ResolvedID)), "group/") ||
+									strings.Contains(strings.ToLower(strings.TrimSpace(model.PrimaryModel.ID)), "/group/") {
+									ui.Text(s.trSig("Route")).Style(style.FontSize(9.5), style.FontWeight(620), style.TextColor(p.Accent),
+										style.Padding(1, 4.5), style.Radius(4), style.Background(p.AccentSurface), style.SingleLine(true), style.NoShrink(true))
+								}
+							})
+							if subtitle != "" {
+								ui.Text(subtitle).Style(style.FontSize(11), style.TextColor(p.TextSubtle), style.SingleLine(true), style.Ellipsis("…"), style.Width(style.Fill))
 							}
 						})
-						if subtitle != "" {
-							ui.Text(subtitle).Style(style.FontSize(11), style.TextColor(p.TextSubtle), style.SingleLine(true), style.Ellipsis("…"), style.Width(style.Fill))
+					}).OnClick(func() {
+						effort := item.overrideEff
+						if effort == "" {
+							effort = s.modelPreferredEffort[model.CanonicalKey]
+						}
+						commit(model, rt, mid, effort)
+					})
+
+					ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+						if !target.readOnly && !target.disabled {
+							ui.Show(func() bool { return favorite.Get() || hovered.Get() || configOpen() }, func() {
+								tip := func() string {
+									_ = rx.language.Get()
+									if favorite.Get() {
+										return s.tr("Remove from favorites")
+									}
+									return s.tr("Add to favorites")
+								}
+								star := ui.ButtonBase().Key(fmt.Sprintf("%s-star-%s-%s-%s", pickerKey, item.keyPrefix, model.CanonicalKey, rt)).
+									Label(func() string { return tip() + ": " + model.DisplayName }).Style(
+									style.Width(22), style.Height(22), style.Radius(6), style.Align(style.Center), style.Justify(style.Center),
+									style.Cursor(style.CursorPointer), style.Hover(style.Background(settingsGlassHoverBg(p))),
+								).Children(func() {
+									ui.Icon(kubai.Star()).Style(style.FontSize(11.5), style.TextColor(func() style.Color {
+										if favorite.Get() {
+											return p.Warning
+										}
+										return p.IconMuted
+									}))
+								}).OnClick(func() { s.toggleCanonicalFavorite(model) })
+								overlay.Tooltip(star, tip, overlay.TooltipProps{})
+							})
+						}
+						if canConfig {
+							s.renderModelPickerRowConfigButton(p, pickerKey+"-cfg-"+item.keyPrefix+"-"+model.CanonicalKey+"-"+rt,
+								model, rt, configOpen, selected, hovered, effortLabel)
+						} else if !modelOnly && rt != "" {
+							ui.Row().Style(style.Gap(3.5), style.Padding(0, 3), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+								runtimeLogo(rt, 12)
+								if isOrch || len(efforts) > 1 {
+									ui.Text(effortLabel).Style(style.FontSize(11.5), style.TextColor(p.TextSubtle), style.SingleLine(true))
+								}
+							})
+						}
+						if selected {
+							color := p.Accent
+							if p.Mono {
+								color = p.Text
+							}
+							ui.Icon(kubai.Check()).Style(style.FontSize(13), style.TextColor(color), style.NoShrink(true))
 						}
 					})
-				}).OnClick(func() {
-					effort := item.overrideEff
-					if effort == "" {
-						effort = s.modelPreferredEffort[model.CanonicalKey]
-					}
-					commit(model, rt, mid, effort)
-				})
-
-				ui.Row().Style(style.Gap(4), style.Align(style.Center), style.NoShrink(true)).Children(func() {
-					if !opts.ReadOnly && !opts.Disabled {
-						ui.Show(func() bool { return favorite.Get() || hovered.Get() || configOpen() }, func() {
-							tip := func() string {
-								_ = rx.language.Get()
-								if favorite.Get() {
-									return s.tr("Remove from favorites")
-								}
-								return s.tr("Add to favorites")
-							}
-							star := ui.ButtonBase().Key(fmt.Sprintf("%s-star-%s-%s-%s", opts.Key, item.keyPrefix, model.CanonicalKey, rt)).
-								Label(func() string { return tip() + ": " + model.DisplayName }).Style(
-								style.Width(22), style.Height(22), style.Radius(6), style.Align(style.Center), style.Justify(style.Center),
-								style.Cursor(style.CursorPointer), style.Hover(style.Background(p.SurfaceHover)),
-							).Children(func() {
-								ui.Icon(kubai.Star()).Style(style.FontSize(11.5), style.TextColor(func() style.Color {
-									if favorite.Get() {
-										return p.Warning
-									}
-									return p.IconMuted
-								}))
-							}).OnClick(func() { s.toggleCanonicalFavorite(model) })
-							overlay.Tooltip(star, tip, overlay.TooltipProps{})
-						})
-					}
-					if canConfig {
-						s.renderModelPickerRowConfigButton(p, opts.Key+"-cfg-"+item.keyPrefix+"-"+model.CanonicalKey+"-"+rt,
-							model, rt, configOpen, selected, hovered, effortLabel)
-					} else if !opts.ModelOnly && rt != "" {
-						ui.Row().Style(style.Gap(3.5), style.Padding(0, 3), style.Align(style.Center), style.NoShrink(true)).Children(func() {
-							runtimeLogo(rt, 12)
-							if isOrch || len(efforts) > 1 {
-								ui.Text(effortLabel).Style(style.FontSize(11.5), style.TextColor(p.TextSubtle), style.SingleLine(true))
-							}
-						})
-					}
-					if selected {
-						color := p.Accent
-						if p.Mono {
-							color = p.Text
-						}
-						ui.Icon(kubai.Check()).Style(style.FontSize(13), style.TextColor(color), style.NoShrink(true))
-					}
 				})
 			})
 			ui.Show(func() bool { return configOpen() && !canFloatConfig() }, func() {
+				opts := optsMemo.Peek()
 				effort, _ := s.resolvedCanonicalEffort(model, rt, mid, selected, selection.Peek().effort)
 				ui.Box().Style(style.Width(style.Fill), style.Padding(4, 2, 6, 2)).Children(func() {
 					s.renderCindyModelConfigCard(p, opts, model, cindyConfigCardOpts{
-						CardKey: opts.Key + "-inline-cfg-" + model.CanonicalKey, DivColor: modelPickerColors(p).divider,
+						CardKey: pickerKey + "-inline-cfg-" + model.CanonicalKey, DivColor: modelPickerColors(p).divider,
 						ActiveModel: selected, ActiveRT: rt, ActiveEffort: effort, IsOrch: isOrch, Inline: true,
 						OnApplyAndClose: func(rt, mid string, eff domain.EffortLevel) { commit(model, rt, mid, eff) },
 						OnClose:         func() { s.setModelPickerConfig("") }, OnConfigChange: func() { bumpU64(configRev) },

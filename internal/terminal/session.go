@@ -33,6 +33,7 @@ type pane struct {
 	screen   *screen
 	pty      ptyProcess
 	writes   chan []byte
+	probeCh  chan struct{}
 	stop     chan struct{}
 	ended    bool
 	exitCode int
@@ -99,8 +100,9 @@ func preparePaneLaunch(opts Options, sessionID string, paneID int) (Options, str
 }
 
 func (s *Session) addPane(paneID int, proc ptyProcess, opts Options, size Size, oscToken string) *pane {
-	p := &pane{id: paneID, screen: newScreen(size), pty: proc, ptySize: size, writes: make(chan []byte, 16), stop: make(chan struct{})}
+	p := &pane{id: paneID, screen: newScreen(size), pty: proc, ptySize: size, writes: make(chan []byte, 16), probeCh: make(chan struct{}, 1), stop: make(chan struct{})}
 	p.screen.defaultColors = opts.Colors
+	p.screen.loc.initCwd(opts.Dir)
 	p.screen.osc7577.token = oscToken
 	p.screen.osc7577.ptyDev = proc.ptyDev()
 	if cb := opts.OnResumeChange; cb != nil {
@@ -120,6 +122,49 @@ func (s *Session) addPane(paneID int, proc ptyProcess, opts Options, size Size, 
 func (s *Session) run(p *pane) {
 	readDone := make(chan struct{})
 	writerDone := make(chan struct{})
+	probeDone := make(chan struct{})
+	go func() {
+		defer close(probeDone)
+		for {
+			select {
+			case <-p.stop:
+				return
+			case <-p.probeCh:
+				// Debounce briefly so cd/ssh/exit completes before inspecting foreground state.
+				timer := time.NewTimer(180 * time.Millisecond)
+				select {
+				case <-p.stop:
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				// Drain any signal queued during debounce.
+				select {
+				case <-p.probeCh:
+				default:
+				}
+				s.mu.Lock()
+				alive := s.panes[p.id] == p && !s.closed && !p.ended
+				needCwd := alive && !p.screen.loc.osc7Seen
+				s.mu.Unlock()
+				if !alive {
+					return
+				}
+				fgSSH, atLocalShell, probedCwd, ok := probePTYForeground(p.pty, needCwd)
+				if !ok {
+					continue
+				}
+				s.mu.Lock()
+				if s.panes[p.id] == p && !s.closed && !p.ended {
+					if p.screen.applyForegroundProbe(fgSSH, atLocalShell, probedCwd) {
+						p.screen.rev = s.seq + 1
+						s.notify()
+					}
+				}
+				s.mu.Unlock()
+			}
+		}
+	}()
 	go func() {
 		defer close(writerDone)
 		for {
@@ -148,6 +193,9 @@ func (s *Session) run(p *pane) {
 					p.screen.rev = s.seq + 1
 					reply := p.screen.parser.feed(p.screen, buf[:n])
 					_ = p.enqueue(reply)
+					if p.screen.loc.consumeProbeNeeded() {
+						p.triggerProbe()
+					}
 					s.notify()
 				}
 				s.mu.Unlock()
@@ -171,6 +219,7 @@ func (s *Session) run(p *pane) {
 		_ = p.pty.Close()
 		close(p.stop)
 		<-writerDone
+		<-probeDone
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.panes[p.id] == p && !s.closed {
@@ -245,6 +294,25 @@ func (s *Session) Focus(id int) error {
 	return nil
 }
 
+func (p *pane) triggerProbe() {
+	if p.probeCh == nil {
+		return
+	}
+	select {
+	case p.probeCh <- struct{}{}:
+	default:
+	}
+}
+
+func bytesTriggerLocationProbe(data []byte) bool {
+	for _, b := range data {
+		if b == '\r' || b == '\n' || b == 0x03 || b == 0x04 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) Send(id int, in Input, raw []byte) error {
 	if len(raw)+len(in.Text) > MaxInputBytes || len(in.Key) > 64 {
 		return errors.New("terminal input exceeds limit")
@@ -258,10 +326,17 @@ func (s *Session) Send(id int, in Input, raw []byte) error {
 	if s.closed || p.ended {
 		return os.ErrClosed
 	}
+	var payload []byte
 	if in.Kind != "" {
-		return p.enqueue(p.screen.input(in))
+		payload = p.screen.input(in)
+	} else {
+		payload = slices.Clone(raw)
 	}
-	return p.enqueue(slices.Clone(raw))
+	if bytesTriggerLocationProbe(payload) {
+		p.screen.loc.noteUserSubmit()
+		p.triggerProbe()
+	}
+	return p.enqueue(payload)
 }
 
 func (s *Session) Resize(id int, size Size) error {
@@ -445,6 +520,18 @@ func (s *Session) Status() (Size, bool, int) {
 	return size, false, code
 }
 
+// ActivePaneLocation returns the active pane's current OSC title, live local CWD,
+// and inferred remote location snapshot.
+func (s *Session) ActivePaneLocation() PaneLocationSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.writingPane(0)
+	if p == nil || p.screen == nil {
+		return PaneLocationSnapshot{}
+	}
+	return p.screen.locationSnapshot()
+}
+
 // PrimaryProgramStatus returns the highest-priority OSC 7501 status record
 // across all panes in the session (or nil when none are active).
 func (s *Session) PrimaryProgramStatus() *ProgramStatus {
@@ -588,8 +675,10 @@ func (s *Session) frame(after int64) Frame {
 		p := s.panes[id]
 		sc := p.screen
 		b := sc.active()
+		loc := sc.locationSnapshot()
 		snap := PaneFrame{
-			ID: id, Size: sc.size, Title: sc.title, Alternate: sc.altActive,
+			ID: id, Size: sc.size, Title: loc.Title, Cwd: loc.Cwd,
+			Location: loc.Location, RemoteTarget: loc.RemoteTarget, Alternate: sc.altActive,
 			Cursor:       Cursor{Row: b.row, Col: b.col, Visible: sc.visible, Shape: sc.cursorShape},
 			HistoryStart: sc.history.start, HistoryEnd: sc.history.start + int64(sc.history.count),
 			MouseTracking: sc.mouseMode != 0, Ended: p.ended, ExitCode: p.exitCode,

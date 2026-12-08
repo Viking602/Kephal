@@ -1642,6 +1642,8 @@ func buildCodexCustomProvidersTOMLWithProxy(providers []domain.CustomModelProvid
 		}
 		seen[cfgKey] = true
 		useChatBridge := proxyBase != "" && effAPI == domain.ProviderAPIOpenAICompletions
+		useResponsesCompat := proxyBase != "" && domain.CodexProviderNeedsResponsesCompatProxy(p)
+		useLocalProxy := useChatBridge || useResponsesCompat
 		wireAPI := "chat"
 		if effAPI == domain.ProviderAPIOpenAIResponses {
 			wireAPI = "responses"
@@ -1650,13 +1652,17 @@ func buildCodexCustomProvidersTOMLWithProxy(providers []domain.CustomModelProvid
 			targetURL = proxyBase + "/_kephal/codex-chat/" + p.ID
 			envVar = "KEPHAL_PROXY_TOKEN"
 			wireAPI = "responses"
+		} else if useResponsesCompat {
+			targetURL = proxyBase + "/_kephal/codex-provider/" + p.ID
+			envVar = "KEPHAL_PROXY_TOKEN"
+			wireAPI = "responses"
 		}
 		b.WriteString("\n[model_providers." + formatTOMLKey(cfgKey) + "]\n")
 		b.WriteString("name = " + strconv.Quote(firstNonEmpty(p.Name, p.ID)) + "\n")
 		b.WriteString("base_url = " + strconv.Quote(targetURL) + "\n")
 		b.WriteString("env_key = " + strconv.Quote(envVar) + "\n")
 		b.WriteString("wire_api = " + strconv.Quote(wireAPI) + "\n")
-		if !useChatBridge && len(p.Headers) > 0 {
+		if !useLocalProxy && len(p.Headers) > 0 {
 			b.WriteString("\n[model_providers." + formatTOMLKey(cfgKey) + ".http_headers]\n")
 			for _, hk := range sortedMapKeys(p.Headers) {
 				b.WriteString(formatTOMLKey(hk) + " = " + strconv.Quote(p.Headers[hk]) + "\n")
@@ -1693,7 +1699,7 @@ func codexCustomProviderEnvVarsWithProxy(providers []domain.CustomModelProvider,
 		if !ok || effURL == "" {
 			continue
 		}
-		if proxyBase != "" && effAPI == domain.ProviderAPIOpenAICompletions {
+		if proxyBase != "" && (effAPI == domain.ProviderAPIOpenAICompletions || domain.CodexProviderNeedsResponsesCompatProxy(p)) {
 			needProxyToken = true
 			continue
 		}

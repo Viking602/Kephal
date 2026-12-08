@@ -14,6 +14,7 @@ import (
 
 type ghPanelState struct {
 	repoSlug    string
+	viewerLogin string
 	repoEdit    bool
 	repoDraft   string
 	branch      string
@@ -910,6 +911,9 @@ func (s *desktop) loadGitHubIssues(id string, force bool) {
 			if res.RepoSlug != "" {
 				pv.gh.repoSlug = res.RepoSlug
 			}
+			if res.ViewerLogin != "" {
+				pv.gh.viewerLogin = res.ViewerLogin
+			}
 			pv.gh.ghAvailable = res.GHAvailable
 			pv.gh.ghAuthed = res.GHAuthenticated
 			pv.gh.ghAuthErr = res.AuthError
@@ -963,6 +967,9 @@ func (s *desktop) loadGitHubIssueDetail(id string, number int, silent bool) {
 			if res.RepoSlug != "" {
 				pv.gh.repoSlug = res.RepoSlug
 			}
+			if res.ViewerLogin != "" {
+				pv.gh.viewerLogin = res.ViewerLogin
+			}
 			pv.gh.issueDetail = &res
 			for i := range pv.gh.issueList {
 				if pv.gh.issueList[i].Number == res.Number {
@@ -981,9 +988,10 @@ func (s *desktop) submitIssueComment(id string, pv *panelView, number int) {
 	}
 	if s.ctx == nil {
 		if pv.gh.issueDetail != nil && pv.gh.issueDetail.Number == number {
+			author := firstNonEmptyUI(pv.gh.viewerLogin, pv.gh.issueDetail.ViewerLogin, "you")
 			pv.gh.issueDetail.Comments = append(pv.gh.issueDetail.Comments, app.GitHubComment{
 				ID:        "local-ic-" + domain.ID()[:8],
-				Author:    "you",
+				Author:    author,
 				Body:      body,
 				CreatedAt: time.Now(),
 			})

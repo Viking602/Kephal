@@ -146,7 +146,15 @@ func (s *desktop) settingsAutomationPage(narrow func() bool) {
 				if drv.DaemonRunning {
 					daemonLabel = s.tr("Running")
 				}
-				return fmt.Sprintf("%s · %s", verLabel, daemonLabel)
+				base := fmt.Sprintf("%s · %s", verLabel, daemonLabel)
+				if st.Update.UpdateAvailable && st.Update.LatestVersion != "" {
+					latest := strings.TrimPrefix(strings.TrimSpace(st.Update.LatestVersion), "v")
+					return fmt.Sprintf("%s · %s", base, fmt.Sprintf(s.tr("New version v%s available"), latest))
+				}
+				if s.computer.checkingUpdate {
+					return fmt.Sprintf("%s · %s", base, s.tr("Checking for updates…"))
+				}
+				return base
 			default:
 				return s.tr("Not installed yet. Install the driver to enable OS permissions and background control.")
 			}
@@ -192,7 +200,7 @@ func (s *desktop) settingsAutomationPage(narrow func() bool) {
 							return
 						}
 						if ak.hasUpdate {
-							ver := ak.latestVer
+							ver := strings.TrimPrefix(strings.TrimSpace(ak.latestVer), "v")
 							lobeBtn(s.pal, "cua-update-btn", func() string {
 								_ = rx.language.Get()
 								return fmt.Sprintf("%s v%s", s.tr("Update to"), ver)
@@ -201,7 +209,7 @@ func (s *desktop) settingsAutomationPage(narrow func() bool) {
 								Size:    ltheme.Small,
 								Icon:    kubai.ArrowUpCircle(),
 							}).OnClick(func() {
-								s.startComputerUpdate(ver)
+								s.startComputerUpdate(ak.latestVer)
 							})
 						}
 						settingsGlassButton(
@@ -215,7 +223,7 @@ func (s *desktop) settingsAutomationPage(narrow func() bool) {
 								return s.computer.checkingUpdate
 							},
 							false,
-							func() { s.checkComputerUpdate(true) },
+							func() { s.checkComputerUpdate(true, false) },
 						)
 					})
 				})
@@ -250,6 +258,27 @@ func (s *desktop) settingsAutomationPage(narrow func() bool) {
 				})
 			})
 		})
+
+		// 3.5. Automatic driver update check toggle
+		s.settingsFlatRowReactive(
+			s.trSig("Auto-check driver updates"),
+			s.trSig("Automatically check GitHub for newer cua-driver releases at startup and when opening Automation."),
+			func() bool { return true },
+			func() {
+				nebulaToggleSwitch(
+					s.pal,
+					"cua-auto-check-switch",
+					s.trSig("Auto-check driver updates"),
+					func() bool {
+						_ = rx.computerRev.Get()
+						_ = rx.settingsRev.Get()
+						return s.computerEffectiveConfig().IsAutoCheckEnabled()
+					},
+					false,
+					func(next bool) { s.setComputerAutoCheck(next) },
+				)
+			},
+		)
 
 		// 4. macOS Permissions section (Accessibility & Screen Recording)
 		ui.Show(showPermsFn, func() {

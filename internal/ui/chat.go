@@ -548,7 +548,7 @@ func (s *desktop) newSessionComposer(project func() domain.Project, hasRuntime f
 				}
 			})
 			ui.Spacer()
-			ui.Dynamic(func() { s.newSessionModelPicker(hasRuntime(), pickerEffort.Get()) })
+			s.newSessionModelPickerReactive(hasRuntime, pickerEffort.Get)
 			s.composerSendButton("send-new-session", s.trSig("Send"), "mod+enter", disabled, rx.newSending.Get, send)
 		})
 	})
@@ -564,7 +564,7 @@ func (s *desktop) setNewComposerDraft(text string) {
 	s.rxInit().newDraft.Set(text)
 }
 
-func (s *desktop) newSessionModelPicker(hasRuntime bool, effort domain.EffortLevel) {
+func (s *desktop) newSessionModelPickerOpts(hasRuntime bool, effort domain.EffortLevel) composerPickerOpts {
 	rx := s.rxInit()
 	_ = rx.settingsRev.Get()
 	_ = rx.language.Get()
@@ -577,7 +577,7 @@ func (s *desktop) newSessionModelPicker(hasRuntime bool, effort domain.EffortLev
 	} else if !hasRuntime {
 		reason = s.tr("No available agents")
 	}
-	s.composerModelPopover(s.palPeek(), composerPickerOpts{
+	return composerPickerOpts{
 		Key:            newSessionModelPickerKey,
 		AllowSwitchRT:  true,
 		Disabled:       !connected || !hasRuntime,
@@ -594,11 +594,13 @@ func (s *desktop) newSessionModelPicker(hasRuntime bool, effort domain.EffortLev
 		FullOpen:       &s.newModelPopOpen,
 		OnSelectModel:  s.selectNewModel,
 		OnSelectEffort: func(next domain.EffortLevel) {
+			curRT, curModel := rx.newRuntime.Peek(), rx.newModel.Peek()
+			curCfg := s.runtimeSettings.ConfigFor(curRT)
 			s.newEffort = next
 			if s.newModelEfforts == nil {
 				s.newModelEfforts = make(map[string]domain.EffortLevel, 4)
 			}
-			if key := domain.ModelEffortKey(rt, s.effectiveModelID(rt, model, cfg.Model)); key != "" {
+			if key := domain.ModelEffortKey(curRT, s.effectiveModelID(curRT, curModel, curCfg.Model)); key != "" {
 				s.newModelEfforts[key] = next
 			}
 			rx.newEffort.Set(next)
@@ -615,6 +617,16 @@ func (s *desktop) newSessionModelPicker(hasRuntime bool, effort domain.EffortLev
 			s.newPermMode = next
 			rx.newPermMode.Set(next)
 		},
+	}
+}
+
+func (s *desktop) newSessionModelPicker(hasRuntime bool, effort domain.EffortLevel) {
+	s.composerModelPopover(s.palPeek(), s.newSessionModelPickerOpts(hasRuntime, effort))
+}
+
+func (s *desktop) newSessionModelPickerReactive(hasRuntime func() bool, effort func() domain.EffortLevel) {
+	s.composerModelPopoverReactive(func() composerPickerOpts {
+		return s.newSessionModelPickerOpts(hasRuntime(), effort())
 	})
 }
 
@@ -916,38 +928,66 @@ func (s *desktop) sessionConversation(id string, thread func() domain.Thread, v 
 			})
 		})
 
+		dockBodyHeight := ui.NewSignal[float32](0)
+		jumpVisible := false
+		showJumpToLatest := ui.NewMemo(func() bool {
+			_ = rx.stageAnimActive.Get()
+			if s.bottomDrawerInFlight && v.listPinnedEnd {
+				jumpVisible = false
+				return false
+			}
+			scroll := v.timelineScroll
+			if scroll == nil {
+				jumpVisible = false
+				return false
+			}
+			dist := scroll.MaxY() - scroll.Y()
+			if dist <= 0.5 {
+				jumpVisible = false
+				return false
+			}
+			occluded := timelineOccludedBottomPx(dist, inset(), dockBodyHeight.Get())
+			if jumpVisible {
+				jumpVisible = occluded > jumpToLatestHideOccludePx
+			} else {
+				jumpVisible = occluded >= jumpToLatestShowOccludePx
+			}
+			return jumpVisible
+		})
+
 		ui.Column().Key(id+"/bottom-dock").Style(style.Position(style.Absolute), style.Bottom(0), style.Left(0), style.Right(0)).
 			PassThrough(true).Children(func() {
-			ui.Show(func() bool {
-				_ = rx.stageAnimActive.Get()
-				return v.canScrollToBottom() && !(s.bottomDrawerInFlight && v.listPinnedEnd)
-			}, func() { s.jumpToLatest(v, queued.Get) })
-			ui.Show(func() bool { return approvalHeight.Get() > 0 }, func() {
-				viewport := ui.ScrollView().Key("approvals").Style(style.MaxHeight(approvalHeight.Get), style.Width(style.Fill), style.NoShrink(true)).PassThrough(true)
-				ui.Watch(viewport.Size().Get, func(size, _ ui.Size) { approvalInset.Set(size.Height) })
-				viewport.Children(func() {
-					ui.Column().Style(style.Width(style.Fill), style.Padding(4, 22, 6, 22), style.Gap(8)).PassThrough(true).Children(func() {
-						chatLanePassThrough(func() {
-							ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
-								ui.For(approvals, func(a domain.Approval) string { return a.ID }, func(a domain.Approval) {
-									ui.Dynamic(func() {
-										_ = rx.language.Get()
-										s.approval(s.pal(), a)
+			ui.Show(showJumpToLatest.Get, func() { s.jumpToLatest(v, queued.Get) })
+			dockBody := ui.Column().Key(id+"/bottom-dock-body").Style(style.Width(style.Fill)).PassThrough(true)
+			ui.Watch(dockBody.Size().Get, func(size, _ ui.Size) { dockBodyHeight.Set(size.Height) })
+			dockBody.Children(func() {
+				ui.Show(func() bool { return approvalHeight.Get() > 0 }, func() {
+					viewport := ui.ScrollView().Key("approvals").Style(style.MaxHeight(approvalHeight.Get), style.Width(style.Fill), style.NoShrink(true)).PassThrough(true)
+					ui.Watch(viewport.Size().Get, func(size, _ ui.Size) { approvalInset.Set(size.Height) })
+					viewport.Children(func() {
+						ui.Column().Style(style.Width(style.Fill), style.Padding(4, 22, 6, 22), style.Gap(8)).PassThrough(true).Children(func() {
+							chatLanePassThrough(func() {
+								ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+									ui.For(approvals, func(a domain.Approval) string { return a.ID }, func(a domain.Approval) {
+										ui.Dynamic(func() {
+											_ = rx.language.Get()
+											s.approval(s.pal(), a)
+										})
 									})
-								})
-								ui.For(asyncAsks, func(e domain.Entry) string { return e.ID }, func(e domain.Entry) {
-									ui.Dynamic(func() {
-										_ = rx.language.Get()
-										run := active.Get()
-										s.asyncUserInputCard(s.pal(), thread(), v, run, run.ID != "", e)
+									ui.For(asyncAsks, func(e domain.Entry) string { return e.ID }, func(e domain.Entry) {
+										ui.Dynamic(func() {
+											_ = rx.language.Get()
+											run := active.Get()
+											s.asyncUserInputCard(s.pal(), thread(), v, run, run.ID != "", e)
+										})
 									})
 								})
 							})
 						})
 					})
 				})
+				s.composer(thread, v)
 			})
-			s.composer(thread, v)
 		})
 		ui.Show(func() bool { return thread().TaskID == "" }, func() {
 			t := ui.Untrack(thread)
@@ -1240,6 +1280,34 @@ func (s *desktop) welcomeCanvas(p palette, t domain.Thread, v *sessionView, bott
 func (v *sessionView) trackTimelineScroll(viewport ui.Element) ui.Element {
 	v.rxInit()
 	return viewport.TrackScroll(v.timelineScroll)
+}
+
+const (
+	// jumpToLatestShowOccludePx is how many pixels of actual timeline content must
+	// extend behind the overlaid bottom dock (composer/approvals) before the
+	// floating "Scroll to bottom" pill appears. Scrolling only through the empty
+	// resting clearance above the composer keeps the pill hidden.
+	jumpToLatestShowOccludePx float32 = 12
+	// jumpToLatestHideOccludePx provides subtle hysteresis so scrolling near the
+	// composer top edge does not flicker the pill in and out.
+	jumpToLatestHideOccludePx float32 = 4
+)
+
+func timelineOccludedBottomPx(dist, bottomInset, dockBodyHeight float32) float32 {
+	if dist <= 0.5 {
+		return 0
+	}
+	// Both sessionComposer and taskComposer reserve 4px transparent outer top
+	// padding above the visible card border.
+	occludeH := dockBodyHeight - 4
+	if dockBodyHeight <= 0 {
+		occludeH = max(0, bottomInset-52)
+	}
+	if occludeH < 0 {
+		occludeH = 0
+	}
+	restingGap := max(float32(0), bottomInset-occludeH)
+	return dist - restingGap
 }
 
 func (v *sessionView) canScrollToBottom() bool {

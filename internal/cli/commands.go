@@ -54,6 +54,20 @@ func runCtl(ctx context.Context, client ipc.Client, commandID string, posArgs []
 	if len(posArgs) < 1 || len(posArgs) > 2 {
 		return errors.New("usage: kephal ctl [--data-dir DIR] [--command-id ID] METHOD [JSON]")
 	}
+	if posArgs[0] == "restart" {
+		force := len(posArgs) == 2 && posArgs[1] == "--force"
+		if len(posArgs) == 2 && !force {
+			return errors.New("usage: kephal ctl [--data-dir DIR] restart [--force]")
+		}
+		if err := restartDaemon(ctx, client, app.PrepareRestartParams{Force: force}); err != nil {
+			return err
+		}
+		info, err := pingConnectInfo(ctx, client)
+		if err != nil {
+			return err
+		}
+		return printJSON(info)
+	}
 	if commandID == "" {
 		commandID = domain.ID()
 	}

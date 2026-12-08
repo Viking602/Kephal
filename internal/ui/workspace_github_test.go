@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1032,5 +1033,217 @@ func TestWorkspaceOverlayDoesNotOverflowWhenCollapsingSidebar(t *testing.T) {
 	}
 	if diff := avgRegionRGBDiff(midClose, tt.Image(), winW-9, 110, winW, 290, 1); diff > 1.5 {
 		t.Fatalf("overlay workspace painted outside the stage while closing (RGB difference %.2f)", diff)
+	}
+}
+
+func TestWorkspaceCollapseFadesCohesivelyWithoutDetachedGap(t *testing.T) {
+	s := demoDesktop()
+	for i := range s.snapshot.Runs {
+		s.snapshot.Runs[i].State = domain.Completed
+	}
+	s.snapshot.Approvals = nil
+	s.prefs.Theme = "spring-missive"
+	s.prefs.Appearance = "light"
+	s.prefs.ShowWorkspace = false
+	s.prefs.Sidebar = sidebarDefaultWidth
+
+	tt := ui.NewTester(s.view, 1360, 860)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+	settleFrames(t, tt, 600*time.Millisecond)
+
+	// Open right launcher panel and settle.
+	if err := tt.Click(s.tr("Toggle workspace panel")); err != nil {
+		t.Fatalf("open workspace panel: %v", err)
+	}
+	settleFrames(t, tt, 600*time.Millisecond)
+	openImg := tt.Image()
+	openClosedMsg, _ := tt.Find(s.tr("Message"))
+
+	// Trigger collapse and capture mid-collapse frame (~32ms).
+	if err := tt.Click(s.tr("Toggle workspace panel")); err != nil {
+		t.Fatalf("close workspace panel: %v", err)
+	}
+	tt.Frame()
+	midImg := tt.Image()
+	midMsg, _ := tt.Find(s.tr("Message"))
+
+	settleFrames(t, tt, 600*time.Millisecond)
+	settledImg := tt.Image()
+	if tt.FrameRequested() {
+		t.Fatal("expected 0 FPS after workspace collapse settles")
+	}
+
+	// Main pane should be smoothly expanding mid-collapse.
+	if midMsg.W <= openClosedMsg.W+1 {
+		t.Fatalf("expected main composer to expand mid-collapse: openW=%.1f midW=%.1f", openClosedMsg.W, midMsg.W)
+	}
+	// Right island surface itself (not only its inner text) must fade cohesively
+	// toward the background mid-collapse, rather than remaining a 100% opaque slab.
+	openVsSettled := avgRegionRGBDiff(openImg, settledImg, 1260, 740, 1340, 820, 2)
+	midVsOpen := avgRegionRGBDiff(openImg, midImg, 1260, 740, 1340, 820, 2)
+	midVsSettled := avgRegionRGBDiff(midImg, settledImg, 1260, 740, 1340, 820, 2)
+	if openVsSettled > 2 && (midVsOpen < 0.8 || midVsSettled < 0.8) {
+		t.Fatalf("expected right island background to fade smoothly mid-collapse: openVsSettled=%.2f midVsOpen=%.2f midVsSettled=%.2f",
+			openVsSettled, midVsOpen, midVsSettled)
+	}
+}
+
+func TestWorkspaceIssueGitHubStyleLayoutAndInteractions(t *testing.T) {
+	now := time.Now()
+	makeFixture := func(appearance string) (*desktop, domain.Thread, *panelView) {
+		s := demoDesktop()
+		for i := range s.snapshot.Runs {
+			s.snapshot.Runs[i].State = domain.Completed
+		}
+		s.snapshot.Approvals = nil
+		s.prefs.Theme = "spring-missive"
+		s.prefs.Appearance = appearance
+		s.prefs.Language = "zh-Hans"
+		s.prefs.ShowWorkspace = true
+		s.page = wsPageIssues
+
+		th, _ := s.current()
+		pv := s.panel(th.ID)
+		pv.gh.ensureDefaults()
+		pv.gh.repoSlug = "Viking602/Kephal"
+		pv.gh.viewerLogin = "Viking602"
+		pv.gh.ghAvailable = true
+		pv.gh.ghAuthed = true
+		pv.gh.issueLoaded = true
+		iss := app.GitHubIssueSummary{
+			Number: 7,
+			Title:  "[功能请求] 为 Agent 任务状态添加桌面通知",
+			State:  "open",
+			Author: "Murkiness4095",
+			URL:    "https://github.com/Viking602/Kephal/issues/7",
+			CreatedAt: now.Add(-13 * time.Hour),
+			UpdatedAt: now.Add(-2 * time.Hour),
+			Labels: []string{"enhancement", "desktop"},
+			LabelDetails: []app.GitHubLabel{
+				{Name: "enhancement", Color: "a2eeef"},
+				{Name: "desktop", Color: "0e8a16"},
+			},
+			Assignees:     []string{"Viking602"},
+			CommentsCount: 1,
+		}
+		pv.gh.issueList = []app.GitHubIssueSummary{iss}
+		pv.gh.issueSelected = 7
+		pv.gh.issueDetail = &app.GitHubIssueDetail{
+			GitHubIssueSummary: iss,
+			RepoSlug:           "Viking602/Kephal",
+			ViewerLogin:        "Viking602",
+			Body: "## 功能需求\n\n为 Kephal 桌面端增加系统桌面通知，让用户切换到其他窗口或暂时离开时，也能及时知道 Agent 任务状态变化。\n\n## 建议行为\n\n- Agent 回合或任务完成时发送通知。\n- Agent 因需要用户确认、补充信息或授权而暂停时发送通知。\n- 点击通知后打开 Kephal，并定位到对应会话或任务。",
+			Milestone:          "v0.9",
+			Reactions: []app.GitHubReaction{
+				{Content: "THUMBS_UP", Count: 3},
+				{Content: "ROCKET", Count: 1},
+			},
+			Comments: []app.GitHubComment{
+				{
+					ID:                "IC_1",
+					Author:            "Viking602",
+					AuthorAssociation: "OWNER",
+					Body:              "计划中，将在下个版本支持原生通知、按事件类型开关以及点击直达会话。",
+					CreatedAt:         now.Add(-2 * time.Hour),
+					Reactions:         []app.GitHubReaction{{Content: "HEART", Count: 1}},
+				},
+			},
+		}
+		return s, th, pv
+	}
+
+	assertInsideWidth := func(t *testing.T, tt *ui.Tester, maxW float32, labels ...string) {
+		t.Helper()
+		for _, lbl := range labels {
+			r, ok := tt.Find(lbl)
+			if !ok {
+				t.Fatalf("expected element %q to be visible, texts=%v", lbl, tt.Texts())
+			}
+			if r.X < -0.5 || r.X+r.W > maxW+0.5 {
+				t.Fatalf("element %q overflows horizontal bounds [0, %.1f]: rect=%+v", lbl, maxW, r)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		appearance string
+		w, h       float32
+	}{
+		{"desktop-light", "light", 720, 920},
+		{"narrow-light", "light", 460, 720},
+		{"desktop-dark", "dark", 720, 920},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, th, pv := makeFixture(tc.appearance)
+			tt, c := newTesterWithContext(func() {
+				_, p := s.applyTheme()
+				ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(p.PanelOpaque)).Children(func() {
+					s.issuePanel(p, th, pv)
+				})
+			}, tc.w, tc.h)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			settleFrames(t, tt, 300*time.Millisecond)
+
+			if shotDir := strings.TrimSpace(os.Getenv("KEPHAL_ISSUE_SHOT_DIR")); shotDir != "" {
+				_ = os.MkdirAll(shotDir, 0o755)
+				if f, err := os.Create(filepath.Join(shotDir, "issue-"+tc.name+".png")); err == nil {
+					_ = png.Encode(f, tt.Image())
+					_ = f.Close()
+				}
+			}
+
+			// Verify zero right-edge clipping on header controls, status, timeline metadata, and docked composer.
+			assertInsideWidth(t, tt, tc.w,
+				"交给 Agent 处理",
+				"在 GitHub 中打开",
+				"刷新",
+				"更多操作",
+				"开放",
+				"作者",
+				"所有者",
+				"编写",
+				"预览",
+				"关闭 Issue",
+				"评论",
+			)
+
+			// Verify bottom composer is docked cleanly at the bottom (no huge dead void underneath).
+			submitNode, ok := tt.AccessByRole(ui.RoleButton, "评论")
+			if !ok {
+				t.Fatal("missing Comment submit button")
+			}
+			submitRect := submitNode.Bounds
+			if submitRect.Y+submitRect.H < tc.h-40 {
+				t.Fatalf("expected composer docked near bottom of panel (h=%.1f), got submit bottom=%.1f", tc.h, submitRect.Y+submitRect.H)
+			}
+
+			// Verify Write <-> Preview tab switching in composer.
+			mustClick(t, tt, "预览")
+			tt.Frame()
+			if !pv.gh.issueCommentPreview || !tt.HasText("暂无可预览内容") {
+				t.Fatalf("expected empty preview placeholder after clicking Preview tab, preview=%v texts=%v", pv.gh.issueCommentPreview, tt.Texts())
+			}
+			c.Post(func() {
+				pv.gh.issueCommentDraft = "**预览测试** 已就绪"
+				pv.bumpGH()
+			})
+			tt.Frame()
+			if !tt.HasText("预览测试") {
+				t.Fatalf("expected rendered markdown preview text, texts=%v", tt.Texts())
+			}
+			mustClick(t, tt, "编写")
+			tt.Frame()
+			if pv.gh.issueCommentPreview {
+				t.Fatal("expected Write tab to exit preview mode")
+			}
+
+			// Verify bottom Close Issue button prompts confirmation.
+			mustClick(t, tt, "关闭 Issue")
+			tt.Frame()
+			if !s.needsConfirm {
+				t.Fatal("expected Close Issue button in composer footer to request confirmation")
+			}
+		})
 	}
 }

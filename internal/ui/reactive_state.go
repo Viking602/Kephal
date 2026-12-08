@@ -201,6 +201,8 @@ type desktopSignals struct {
 	probesRev                    *ui.Signal[uint64]
 	extRev                       *ui.Signal[uint64]
 	computerRev                  *ui.Signal[uint64]
+	updaterRev                   *ui.Signal[uint64]
+	desktopNotifyRev             *ui.Signal[uint64]
 	relayRev                     *ui.Signal[uint64]
 	cliTermRev                   *ui.Signal[uint64]
 	mpRev                        *ui.Signal[uint64]
@@ -246,6 +248,7 @@ type sessionSignals struct {
 	slashMenuRev          *ui.Signal[uint64]
 	mentionMenuRev        *ui.Signal[uint64]
 	subagentsRev          *ui.Signal[uint64]
+	liveGraceRev          *ui.Signal[uint64]
 
 	// Per-entry streaming signals so TextDelta updates ONLY the streaming row/paragraph.
 	entryText map[string]*ui.Signal[string]
@@ -469,6 +472,8 @@ func (s *desktop) rxInit() *desktopSignals {
 		probesRev:                    ui.NewSignal[uint64](0),
 		extRev:                       ui.NewSignal[uint64](0),
 		computerRev:                  ui.NewSignal[uint64](0),
+		updaterRev:                   ui.NewSignal[uint64](0),
+		desktopNotifyRev:             ui.NewSignal[uint64](0),
 		relayRev:                     ui.NewSignal[uint64](0),
 		cliTermRev:                   ui.NewSignal[uint64](0),
 		mpRev:                        ui.NewSignal[uint64](0),
@@ -1141,6 +1146,8 @@ func (s *desktop) bumpSettings()        { bumpU64(s.rxInit().settingsRev) }
 func (s *desktop) bumpProbes()          { bumpU64(s.rxInit().probesRev) }
 func (s *desktop) bumpExt()             { bumpU64(s.rxInit().extRev) }
 func (s *desktop) bumpComputer()        { bumpU64(s.rxInit().computerRev) }
+func (s *desktop) bumpUpdater()         { bumpU64(s.rxInit().updaterRev) }
+func (s *desktop) bumpDesktopNotify()   { bumpU64(s.rxInit().desktopNotifyRev) }
 func (s *desktop) bumpRelay()           { bumpU64(s.rxInit().relayRev) }
 func (s *desktop) bumpCLITerm()         { bumpU64(s.rxInit().cliTermRev) }
 func (s *desktop) bumpMP()              { bumpU64(s.rxInit().mpRev) }
@@ -1157,8 +1164,15 @@ func (s *desktop) bumpSandbox() {
 	rev.Set(rev.Peek() + 1)
 }
 
+func sameThreadExcludingDraft(a, b domain.Thread) bool {
+	a.Draft, b.Draft = "", ""
+	a.DraftDelegations, b.DraftDelegations = nil, nil
+	return reflect.DeepEqual(a, b)
+}
+
 func (s *desktop) syncSnapshotSignals(prev, next domain.Snapshot) {
 	rx := s.rxInit()
+	changed := false
 	if !slices.EqualFunc(prev.Projects, next.Projects, func(a, b domain.Project) bool {
 		return a.ID == b.ID && a.Name == b.Name && a.Path == b.Path && a.GitRoot == b.GitRoot &&
 			a.Archived == b.Archived && a.Pinned == b.Pinned && a.DefaultRuntime == b.DefaultRuntime &&
@@ -1166,21 +1180,28 @@ func (s *desktop) syncSnapshotSignals(prev, next domain.Snapshot) {
 			a.WorkspaceMode == b.WorkspaceMode
 	}) {
 		rx.projects.Set(next.Projects)
+		changed = true
 	}
-	if !reflect.DeepEqual(prev.Threads, next.Threads) {
+	if !slices.EqualFunc(prev.Threads, next.Threads, sameThreadExcludingDraft) {
 		rx.threads.Set(next.Threads)
+		changed = true
 	}
 	if !slices.EqualFunc(prev.Runs, next.Runs, sameTimelineRun) {
 		rx.runs.Set(next.Runs)
 		rx.runsRev.Set(s.runsRevision)
+		changed = true
 	}
 	if !slices.Equal(prev.Approvals, next.Approvals) {
 		rx.approvals.Set(next.Approvals)
+		changed = true
 	}
 	if !slices.Equal(prev.Tasks, next.Tasks) {
 		rx.tasks.Set(next.Tasks)
+		changed = true
 	}
-	bumpU64(rx.snapshotRev)
+	if changed || prev.BrowserRevision != next.BrowserRevision {
+		bumpU64(rx.snapshotRev)
+	}
 }
 
 // --- Per-session fine-grained signals ---
@@ -1221,6 +1242,7 @@ func (v *sessionView) rxInit() *sessionSignals {
 		slashMenuRev:          ui.NewSignal[uint64](0),
 		mentionMenuRev:        ui.NewSignal[uint64](0),
 		subagentsRev:          ui.NewSignal[uint64](0),
+		liveGraceRev:          ui.NewSignal[uint64](0),
 		entryText:             make(map[string]*ui.Signal[string], 16),
 		entryDone:             make(map[string]*ui.Signal[bool], 16),
 		entryData:             make(map[string]*ui.Signal[domain.Entry], 16),
@@ -1315,7 +1337,12 @@ func (v *sessionView) syncTimelineSignals(activeRunID string) {
 			sig.Set(e.Text)
 		}
 		if sig, ok := rx.entryDone[e.ID]; ok {
-			done := activeRunID == "" || e.RunID != activeRunID || strings.EqualFold(e.Status, "completed")
+			lowSt := strings.ToLower(strings.TrimSpace(e.Status))
+			done := activeRunID == "" || e.RunID != activeRunID ||
+				lowSt == "completed" || lowSt == "failed" || lowSt == "interrupted" || lowSt == "cancelled"
+			if !done && e.Kind == "reasoning" {
+				done = !isReasoningEntryLive(e, v.history, true)
+			}
 			sig.Set(done)
 		}
 		if sig, ok := rx.entryData[e.ID]; ok {

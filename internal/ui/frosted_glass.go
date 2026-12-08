@@ -219,8 +219,11 @@ func paintLiquidActivePill(pt *ui.Painter, r ui.Rect, radius float32, p palette,
 		return
 	}
 	rad := min(radius, min(r.W, r.H)*0.5)
+	if pt.Preferences().HighContrast {
+		defer pt.Border(r, scaleColorAlpha(p.Focus, op), 1, rad)
+	}
 	if glassIsSolid(p.GlassLevel) || pt.Preferences().ReduceTransparency {
-		bg := p.SidebarRowSelected
+		bg := p.SidebarRowSelected.Over(p.PanelOpaque)
 		bd := p.BorderStrong
 		if !p.Dark && p.Mono {
 			bg = mygostyle.Hex("#EAEDF1")

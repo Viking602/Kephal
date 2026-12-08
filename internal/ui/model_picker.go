@@ -1851,50 +1851,102 @@ func (s *desktop) pickerChevron(expanded func() bool) {
 }
 
 type pickerMenuHighlight struct {
-	pal    func() palette
-	hover  *ui.Signal[string]
-	glide  *ui.Signal[bool]
-	active func() string
-	items  map[string]menuHighlightItem
-	paint  func(*ui.Painter, ui.Rect, float32)
+	pal     func() palette
+	hover   *ui.Signal[string]
+	glide   *ui.Signal[bool]
+	active  func() string
+	cursor  *ui.Memo[menuActiveHighlight]
+	mounted *ui.Set[string]
+	items   map[string]pickerHighlightRow
+	paint   func(*ui.Painter, ui.Rect, float32)
+}
+
+type pickerHighlightRow struct {
+	el   ui.Element
+	skip func() bool
 }
 
 func (s *desktop) newPickerMenuHighlight(host ui.Element, key string, radius float32, keyboard func() string) *pickerMenuHighlight {
+	h := s.pickerHighlightRows(radius, keyboard)
+	s.attachPickerHighlight(h, host, key, radius, nil)
+	return h
+}
+
+func (s *desktop) pickerHighlightRows(radius float32, keyboard func() string) *pickerMenuHighlight {
 	h := &pickerMenuHighlight{
-		pal: s.pal, hover: ui.NewSignal(""), glide: ui.NewSignal(false), items: make(map[string]menuHighlightItem),
+		pal: s.pal, hover: ui.NewSignal(""), glide: ui.NewSignal(false),
+		items: make(map[string]pickerHighlightRow), mounted: ui.NewSet[string](),
 		paint: func(pt *ui.Painter, r ui.Rect, alpha float32) {
 			paintGlassHoverHighlight(pt, s.palPeek(), r, radius, alpha)
 		},
 	}
-	active := resolveMenuActiveHighlight(keyboard, h.hover.Get)
-	h.active = func() string { return active.Get().Key }
+	h.cursor = resolveMenuActiveHighlight(keyboard, h.hover.Get)
+	h.active = func() string {
+		k := h.cursor.Get().Key
+		if k != "" && h.mounted.Has(k) && !h.items[k].skip() {
+			return k
+		}
+		return ""
+	}
+	return h
+}
+
+func (s *desktop) attachPickerHighlight(h *pickerMenuHighlight, host ui.Element, key string, radius float32, scroll *ui.ScrollState) {
 	attachSlidingMenuHighlightReactive(host, key, h.active, func() []menuHighlightItem {
 		list := make([]menuHighlightItem, 0, len(h.items))
-		for _, item := range h.items {
-			list = append(list, item)
+		for k, item := range h.items {
+			list = append(list, menuHighlightItem{Key: k, El: item.el})
 		}
 		return list
 	}, func() menuHighlightOpts {
 		p := s.pal()
 		return menuHighlightOpts{
 			Radius: radius, ReduceMotion: s.reduceMotion(), Instant: p.InstantTransition || s.themeWaveActive(),
-			KeyboardTriggered: active.Get().FromKeyboard,
+			KeyboardTriggered: h.cursor.Get().FromKeyboard, Scroll: scroll,
 		}
 	}, h.glide, func(pt *ui.Painter, r ui.Rect, _, _, alpha float32) { h.paint(pt, r, alpha) })
 	ui.Effect(func() { _ = s.pal(); host.Repaint() })
-	return h
+	if scroll != nil {
+		ui.Effect(func() {
+			_ = scroll.Y()
+			host.Repaint()
+		})
+	}
 }
 
-func (h *pickerMenuHighlight) bind(row ui.Element, key string, selected func() bool) {
-	h.items[key] = menuHighlightItem{Key: key, El: row}
-	ui.OnCleanup(func() { delete(h.items, key) })
-	row.OnHover(func(over bool) {
-		if over && !ui.Untrack(selected) {
+func (h *pickerMenuHighlight) track(row ui.Element, key string, skip func() bool, onHover func(bool)) {
+	h.trackSlot(row, row, key, skip, onHover)
+}
+
+// trackSlot tracks pointer hover on hitEl (e.g. a gapless outer row wrapper) while
+// measuring highlight capsule geometry from visualEl so moving between rows never
+// hits an inter-row hover dead-zone.
+func (h *pickerMenuHighlight) trackSlot(hitEl, visualEl ui.Element, key string, skip func() bool, onHover func(bool)) {
+	h.items[key] = pickerHighlightRow{visualEl, skip}
+	h.mounted.Add(key)
+	ui.OnCleanup(func() {
+		if h.items[key].el == visualEl {
+			h.mounted.Delete(key)
+			delete(h.items, key)
+			if h.hover.Peek() == key {
+				h.hover.Set("")
+			}
+		}
+	})
+	hitEl.OnHover(func(over bool) {
+		if onHover != nil {
+			onHover(over)
+		}
+		if over {
 			h.hover.Set(key)
 		} else if h.hover.Peek() == key {
 			h.hover.Set("")
 		}
 	})
+}
+
+func (h *pickerMenuHighlight) bind(row ui.Element, key string, selected func() bool) {
+	h.track(row, key, selected, nil)
 	row.Style(style.BorderWidth(1), style.Dynamic(func() style.Attr {
 		p := h.pal()
 		if selected() {

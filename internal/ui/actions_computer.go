@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -16,6 +17,8 @@ type computerUIState struct {
 	loading                bool
 	toggling               bool
 	checkingUpdate         bool
+	autoChecked            bool
+	notifiedVersion        string
 	waitingForPermissions  bool
 	autoEnableAfterInstall bool
 	permPolling            bool
@@ -26,14 +29,18 @@ type computerUIState struct {
 	info                   string
 }
 
-func (s *desktop) computerNavBadge() string {
-	if s.computer.loaded && s.computer.state.Config.Enabled {
-		if s.isZH() {
-			return "已开启"
-		}
-		return "ON"
+func (s *desktop) computerEffectiveConfig() domain.ComputerUseConfig {
+	if s.computer.loaded {
+		return domain.NormalizeComputerUseConfig(s.computer.state.Config)
 	}
-	if s.runtimeSettings.ComputerUse.Enabled {
+	return domain.NormalizeComputerUseConfig(s.runtimeSettings.ComputerUse)
+}
+
+func (s *desktop) computerNavBadge() string {
+	if s.computer.state.Update.UpdateAvailable && s.computer.state.Update.LatestVersion != "" {
+		return "v" + strings.TrimPrefix(s.computer.state.Update.LatestVersion, "v")
+	}
+	if s.computerEffectiveConfig().Enabled {
 		if s.isZH() {
 			return "已开启"
 		}
@@ -74,6 +81,8 @@ func (s *desktop) loadComputerStatus(freshProbe bool) {
 			s.bumpSettings()
 			if st.Install.Status == "running" {
 				s.ensureComputerInstallPoll()
+			} else {
+				s.maybeAutoCheckComputerUpdate()
 			}
 			if freshProbe {
 				if st.Status.PermissionState.Required && st.Status.PermissionState.Status != domain.PermGranted {
@@ -192,7 +201,77 @@ func (s *desktop) setComputerEnabled(enabled bool) {
 	}()
 }
 
-func (s *desktop) checkComputerUpdate(force bool) {
+func (s *desktop) maybeAutoCheckComputerUpdate() {
+	if s.computer.autoChecked || !s.connected || s.ctx == nil || s.writes == nil {
+		return
+	}
+	cfg := s.computerEffectiveConfig()
+	if !cfg.IsAutoCheckEnabled() {
+		return
+	}
+	if !s.computer.loaded {
+		if cfg.Enabled {
+			s.loadComputerStatus(false)
+		}
+		return
+	}
+	if !s.computer.state.Status.Installed || s.computer.state.Install.Status == "running" {
+		return
+	}
+	s.computer.autoChecked = true
+	s.checkComputerUpdate(false, true)
+}
+
+func (s *desktop) setComputerAutoCheck(enabled bool) {
+	s.ensureSettingsInit()
+	prevRuntime := s.runtimeSettings.ComputerUse
+	prevDraft := s.settingsDraft.ComputerUse
+	prevStateCfg := s.computer.state.Config
+
+	nextCfg := s.computerEffectiveConfig()
+	nextCfg.DisableAutoCheck = !enabled
+	nextCfg = domain.NormalizeComputerUseConfig(nextCfg)
+
+	s.runtimeSettings.ComputerUse = nextCfg
+	s.settingsDraft.ComputerUse = nextCfg
+	s.computer.state.Config = nextCfg
+	s.bumpComputer()
+	s.bumpSettings()
+
+	toastMsg := s.tr("Update preferences saved")
+	if s.writes == nil {
+		s.pushSaveToast(toastMsg)
+		return
+	}
+	next := s.runtimeSettings.Clone()
+	s.settingsSaving = true
+	s.bumpSettings()
+	var state app.SettingsState
+	s.callQuiet("settings.save", next, &state, func(err error) {
+		s.settingsSaving = false
+		if err != nil {
+			s.runtimeSettings.ComputerUse = prevRuntime
+			s.settingsDraft.ComputerUse = prevDraft
+			s.computer.state.Config = prevStateCfg
+			s.bumpComputer()
+			s.bumpSettings()
+			s.pushErrorToast(err.Error())
+			return
+		}
+		s.runtimeSettings.ComputerUse = state.Settings.ComputerUse
+		s.settingsDraft.ComputerUse = state.Settings.ComputerUse
+		s.computer.state.Config = state.Settings.ComputerUse
+		s.bumpComputer()
+		s.bumpSettings()
+		s.pushSaveToast(toastMsg)
+		if enabled && s.connected {
+			s.computer.autoChecked = false
+			s.maybeAutoCheckComputerUpdate()
+		}
+	})
+}
+
+func (s *desktop) checkComputerUpdate(force, silent bool) {
 	if !s.connected || s.ctx == nil || s.computer.checkingUpdate {
 		return
 	}
@@ -208,16 +287,32 @@ func (s *desktop) checkComputerUpdate(force bool) {
 			s.computer.checkingUpdate = false
 			if err != nil {
 				s.bumpComputer()
-				s.pushErrorToast(err.Error())
+				if !silent {
+					s.pushErrorToast(err.Error())
+				}
 				return
 			}
 			s.computer.state.Update = upd
 			s.bumpComputer()
 			if upd.Error != "" {
-				s.pushErrorToast(upd.Error)
-			} else if upd.UpdateAvailable {
-				s.pushInfoToast(s.tr("A newer version of cua-driver is available."))
-			} else {
+				if !silent {
+					s.pushErrorToast(upd.Error)
+				}
+				return
+			}
+			if upd.UpdateAvailable {
+				ver := strings.TrimPrefix(strings.TrimSpace(upd.LatestVersion), "v")
+				if !silent || ver == "" || ver != s.computer.notifiedVersion {
+					if ver != "" {
+						s.computer.notifiedVersion = ver
+						s.pushInfoToast(fmt.Sprintf(s.tr("Desktop driver v%s is available."), ver))
+					} else {
+						s.pushInfoToast(s.tr("A newer version of cua-driver is available."))
+					}
+				}
+				return
+			}
+			if !silent {
 				s.pushSaveToast(s.tr("cua-driver is up to date."))
 			}
 		})
@@ -336,6 +431,8 @@ func (s *desktop) ensureComputerInstallPoll() {
 						switch job.Status {
 						case "succeeded":
 							s.computer.err = ""
+							s.computer.autoChecked = false
+							s.computer.state.Update = domain.ComputerUpdateInfo{}
 							s.pushSaveToast(s.tr("cua-driver installed successfully."))
 							if s.computer.autoEnableAfterInstall {
 								s.computer.autoEnableAfterInstall = false

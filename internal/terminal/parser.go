@@ -44,6 +44,9 @@ func (p *parser) feed(s *screen, data []byte) []byte {
 			}
 			if b == '\r' && len(data) >= 2 && data[1] == '\n' && !s.newline {
 				bf := s.active()
+				if !s.altActive {
+					s.observeCompletedLine(bf.lines[bf.row])
+				}
 				bf.col, bf.pending = 0, false
 				s.clearLast()
 				if bf.row == bf.bottom {
@@ -94,6 +97,9 @@ func (p *parser) feed(s *screen, data []byte) []byte {
 		}
 		p.byte(s, data[0])
 		data = data[1:]
+	}
+	if !s.altActive && s.main != nil && s.main.row >= 0 && s.main.row < len(s.main.lines) {
+		s.observeCursorLine(s.main.lines[s.main.row])
 	}
 	out := p.replies
 	p.replies = nil
@@ -238,7 +244,11 @@ func (p *parser) finishString(s *screen, termLen int) {
 		switch command {
 		case "0", "2":
 			if len(value) <= 1024 {
-				s.title = value
+				s.handleOSCTitle(value)
+			}
+		case "7":
+			if len(value) <= 2048 {
+				s.handleOSC7(value)
 			}
 		case "10", "11":
 			if value == "?" {

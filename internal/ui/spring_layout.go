@@ -759,6 +759,7 @@ func (s *desktop) atelierShell() {
 							return style.Of(
 								style.NoShrink(true),
 								style.Width(w*stageLayoutMemo.Get().wsProg),
+								style.Radius(radiusShell),
 								style.Overflow(style.Clip),
 							)
 						}),
@@ -794,20 +795,13 @@ func (s *desktop) atelierShell() {
 								}
 								return style.Width(wsWidthsMemo.Get().wsW)
 							}),
-							ui.LivePose(func() style.Transform {
-								if wsExpandedFullMemo.Get() || wsSettledDockedMemo.Get() {
-									return style.Transform{}
-								}
-								prog := stageLayoutMemo.Get().wsProg
-								return style.Transform{X: (1 - prog) * workspaceSlideOffset}
-							}),
+							ui.LiveOpacity(wsOpacityFn),
 						)
 						inner.Children(func() {
 							s.atelierFloatingRightIsland("atelier-ws-island", wsMovingFn, func() {
 								ui.Box().Key("workspace-reveal-content").Style(
 									style.Width(style.Fill), style.Height(style.Fill),
 									style.MinWidth(0), style.MinHeight(0),
-									ui.LiveOpacity(wsOpacityFn),
 								).Children(func() {
 									s.workspace(wsMovingFn)
 								})
@@ -1985,6 +1979,7 @@ func (s *desktop) atelierTopCommandBar(bottomRestoreSeq *ui.Signal[uint64]) {
 					}, func() {
 						s.headerPluginBadges()
 					})
+					s.headerUpdatePill()
 					s.headerCLIGUISwitch()
 					ui.Show(func() bool { return winSize.Get().Width >= 960 }, func() {
 						s.headerQuotaPill()
@@ -2790,23 +2785,27 @@ func (s *desktop) atelierRailProjectsSection() {
 		return resolveAtelierChrome(p).RibbonGrad[0]
 	}
 
-	renderSessionIcon := func(keyPrefix string, th domain.Thread, sz float32) {
+	renderSessionIcon := func(keyPrefix, threadID string, sz float32) {
 		type sessIconState struct {
+			runtime   string
 			working   bool
 			waiting   bool
 			hasStatus bool
 			state     domain.State
 		}
 		iconStateMemo := ui.NewMemo(func() sessIconState {
+			_ = rx.threads.Get()
 			_ = rx.approvals.Get()
-			state := s.threadStateReactive(th.ID)
+			th, _ := s.thread(threadID)
+			state := s.threadStateReactive(threadID)
 			phase := s.threadOrbPhase(th, state)
 			running := state == domain.Running || state == domain.Dispatching
 			live := s.threadIsLive(th)
-			waiting := phase == phaseApproval || phase == phaseConfirm || s.threadHasPendingApproval(th.ID)
+			waiting := phase == phaseApproval || phase == phaseConfirm || s.threadHasPendingApproval(threadID)
 			working := live && running && !waiting
 			hasStatus := state == domain.Failed || state == domain.Interrupted || state == domain.Queued
 			return sessIconState{
+				runtime:   th.Runtime,
 				working:   working,
 				waiting:   live && waiting,
 				hasStatus: hasStatus,
@@ -2814,7 +2813,7 @@ func (s *desktop) atelierRailProjectsSection() {
 			}
 		})
 
-		slot := ui.Box().Key(keyPrefix+"-ic-"+th.ID).Style(
+		slot := ui.Box().Key(keyPrefix+"-ic-"+threadID).Style(
 			style.Width(sz), style.Height(sz),
 			style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
 		)
@@ -2856,21 +2855,23 @@ func (s *desktop) atelierRailProjectsSection() {
 						)
 					})
 				}, func() {
-					if hasBrandLogo(th.Runtime) {
-						runtimeLogoTinted(th.Runtime, sz-2, func() style.Color {
-							return agentColors(th.Runtime, s.pal().Dark).LogoMono
-						})
-					} else {
-						name := runtimeName(th.Runtime)
-						if name == "" {
-							name = th.Runtime
+					ui.DynamicOn(func() string { return iconStateMemo.Get().runtime }, func(rt string) {
+						if hasBrandLogo(rt) {
+							runtimeLogoTinted(rt, sz-2, func() style.Color {
+								return agentColors(rt, s.pal().Dark).LogoMono
+							})
+						} else {
+							name := runtimeName(rt)
+							if name == "" {
+								name = rt
+							}
+							ui.Text(monogramLetters(name)).Style(
+								style.FontSize(9.5), style.FontWeight(720),
+								style.TextColor(func() style.Color { return agentColors(rt, s.pal().Dark).Acc }),
+								style.SingleLine(true),
+							)
 						}
-						ui.Text(monogramLetters(name)).Style(
-							style.FontSize(9.5), style.FontWeight(720),
-							style.TextColor(func() style.Color { return agentColors(th.Runtime, s.pal().Dark).Acc }),
-							style.SingleLine(true),
-						)
-					}
+					})
 					ui.Show(func() bool { return iconStateMemo.Get().hasStatus }, func() {
 						ui.Box().Style(
 							style.Position(style.Absolute), style.Right(-1), style.Bottom(-1),
@@ -3040,40 +3041,44 @@ func (s *desktop) atelierRailProjectsSection() {
 						const flyoutDefaultLimit = 5
 						hasOverflowFn := func() bool { return len(entMemo.Get().threads) > flyoutDefaultLimit }
 						expandedAllFn := func() bool { return s.isSidebarProjExpandedAll(projKey) }
-						shownMemo := ui.NewMemoFunc(func() []domain.Thread {
+						shownIDsMemo := ui.NewMemoFunc(func() []string {
 							ths := entMemo.Get().threads
 							if len(ths) > flyoutDefaultLimit && !expandedAllFn() {
-								return ths[:flyoutDefaultLimit]
+								ths = ths[:flyoutDefaultLimit]
 							}
-							return ths
-						}, nil)
+							return threadIDsOf(ths)
+						}, slices.Equal)
 
 						ui.ScrollView().Key("rail-fly-scroll-"+projKey).Style(
 							style.Width(style.Fill), style.MaxHeight(340),
 						).Children(func() {
 							ui.Column().Style(style.Width(style.Fill), style.Padding(6, 6), style.Gap(2)).Children(func() {
-								ui.For(shownMemo, func(th domain.Thread) string { return th.ID }, func(th domain.Thread) {
-									selFn := func() bool { return selectedIDMemo.Get() == th.ID }
+								ui.For(shownIDsMemo, func(id string) string { return id }, func(threadID string) {
+									selFn := func() bool { return selectedIDMemo.Get() == threadID }
 									rowStatusMemo := ui.NewMemo(func() struct {
+										title   string
 										state   domain.State
 										live    bool
 										waiting bool
 										phase   orbPhase
 									} {
+										_ = rx.threads.Get()
 										_ = rx.approvals.Get()
-										st := s.threadStateReactive(th.ID)
+										th, _ := s.thread(threadID)
+										st := s.threadStateReactive(threadID)
 										lv := s.threadIsLive(th)
 										ph := s.threadOrbPhase(th, st)
-										wt := ph == phaseApproval || ph == phaseConfirm || s.threadHasPendingApproval(th.ID)
+										wt := ph == phaseApproval || ph == phaseConfirm || s.threadHasPendingApproval(threadID)
 										return struct {
+											title   string
 											state   domain.State
 											live    bool
 											waiting bool
 											phase   orbPhase
-										}{state: st, live: lv, waiting: wt, phase: ph}
+										}{title: th.Title, state: st, live: lv, waiting: wt, phase: ph}
 									})
 
-									row := ui.ButtonBase().Key("rail-fly-sess-"+th.ID).Label(th.Title).Style(
+									row := ui.ButtonBase().Key("rail-fly-sess-"+threadID).Label(func() string { return rowStatusMemo.Get().title }).Style(
 										style.Width(style.Fill), style.Height(34), style.Padding(0, 10, 0, 9),
 										style.Gap(8), style.Radius(radiusControl),
 										style.Align(style.Center), style.Justify(style.Start),
@@ -3091,8 +3096,8 @@ func (s *desktop) atelierRailProjectsSection() {
 										}),
 									)
 									row.Children(func() {
-										renderSessionIcon("rail-fly", th, 16)
-										ui.Text(th.Title).Style(
+										renderSessionIcon("rail-fly", threadID, 16)
+										ui.Text(func() string { return rowStatusMemo.Get().title }).Style(
 											style.FontSize(12.5),
 											style.FontWeight(func() style.Weight {
 												if selFn() {
@@ -3120,6 +3125,7 @@ func (s *desktop) atelierRailProjectsSection() {
 										}, func() {
 											ui.Text(func() string {
 												_ = rx.language.Get()
+												th, _ := s.thread(threadID)
 												lbl, _ := s.nebulaSessionStatus(s.pal(), th, rowStatusMemo.Get().state)
 												return lbl
 											}).Style(
@@ -3132,7 +3138,8 @@ func (s *desktop) atelierRailProjectsSection() {
 												ui.Text(func() string {
 													_ = rx.language.Get()
 													rs := rowStatusMemo.Get()
-													return s.sidebarLiveActivityText(th, rs.phase, c.Now(), s.threadActivityTime(th.ID))
+													th, _ := s.thread(threadID)
+													return s.sidebarLiveActivityText(th, rs.phase, c.Now(), s.threadActivityTime(threadID))
 												}).Style(
 													style.FontSize(10.5), style.FontWeight(540), style.FontFeatures("tnum"),
 													style.TextColor(liveDotColor), style.SingleLine(true), style.NoShrink(true),
@@ -3141,7 +3148,7 @@ func (s *desktop) atelierRailProjectsSection() {
 												tsFn := func() string {
 													_ = rx.language.Get()
 													_ = rx.runsRev.Get()
-													return s.sidebarRowTime(c.Now(), s.threadActivityTime(th.ID))
+													return s.sidebarRowTime(c.Now(), s.threadActivityTime(threadID))
 												}
 												ui.Show(func() bool { return tsFn() != "" }, func() {
 													ui.Text(tsFn).Style(
@@ -3162,8 +3169,10 @@ func (s *desktop) atelierRailProjectsSection() {
 										})
 									}).OnClick(func() {
 										s.setRailProjectFlyoutID("")
-										s.selectThread(th)
-										s.setNarrowPage(1)
+										if th, ok := s.thread(threadID); ok {
+											s.selectThread(th)
+											s.setNarrowPage(1)
+										}
 									})
 								})
 
@@ -3258,17 +3267,17 @@ func (s *desktop) atelierRailProjectsSection() {
 
 				// Only actively working sessions (running / dispatching / awaiting approval)
 				// are surfaced inline under their project badge; idle sessions stay in the flyout.
-				liveSessionsMemo := ui.NewMemoFunc(func() []domain.Thread {
+				liveSessionIDsMemo := ui.NewMemoFunc(func() []string {
 					_ = rx.runsRev.Get()
 					_ = rx.approvals.Get()
-					var live []domain.Thread
+					var ids []string
 					for _, th := range entMemo.Get().threads {
 						if s.threadIsLive(th) {
-							live = append(live, th)
+							ids = append(ids, th.ID)
 						}
 					}
-					return live
-				}, nil)
+					return ids
+				}, slices.Equal)
 
 				toggleFlyout := func() {
 					if rx.railProjectFlyoutID.Peek() == projKey {
@@ -3278,7 +3287,7 @@ func (s *desktop) atelierRailProjectsSection() {
 					}
 				}
 
-				ui.Show(func() bool { return len(liveSessionsMemo.Get()) > 0 }, func() {
+				ui.Show(func() bool { return len(liveSessionIDsMemo.Get()) > 0 }, func() {
 					const grpRad float32 = 10.5
 					grpBox := ui.Column().Key("rail-proj-grp-"+projKey).Style(
 						style.Width(38), style.Padding(4, 0, 4, 0), style.Gap(3), style.Radius(grpRad),
@@ -3343,9 +3352,14 @@ func (s *desktop) atelierRailProjectsSection() {
 							style.Width(16), style.Height(1), style.Margin(1, 0),
 							style.Background(s.palColor(sidebarSectionDividerColor)), style.NoShrink(true),
 						)
-						ui.For(liveSessionsMemo, func(th domain.Thread) string { return th.ID }, func(th domain.Thread) {
-							selFn := func() bool { return selectedIDMemo.Get() == th.ID }
-							sBtn := ui.ButtonBase().Key("rail-sess-"+th.ID).Label(th.Title).Style(
+						ui.For(liveSessionIDsMemo, func(id string) string { return id }, func(threadID string) {
+							selFn := func() bool { return selectedIDMemo.Get() == threadID }
+							titleFn := func() string {
+								_ = rx.threads.Get()
+								th, _ := s.thread(threadID)
+								return th.Title
+							}
+							sBtn := ui.ButtonBase().Key("rail-sess-"+threadID).Label(titleFn).Style(
 								style.Width(28), style.Height(28), style.Radius(7.5),
 								style.Align(style.Center), style.Justify(style.Center),
 								style.NoShrink(true), style.Cursor(style.CursorPointer), style.BorderWidth(1),
@@ -3379,16 +3393,20 @@ func (s *desktop) atelierRailProjectsSection() {
 										style.Background(accentBarColor),
 									)
 								})
-								renderSessionIcon("rail-chip", th, 16)
+								renderSessionIcon("rail-chip", threadID, 16)
 							}).OnClick(func() {
 								s.setRailProjectFlyoutID("")
-								s.selectThread(th)
-								s.setNarrowPage(1)
+								if th, ok := s.thread(threadID); ok {
+									s.selectThread(th)
+									s.setNarrowPage(1)
+								}
 							})
 
 							overlay.Tooltip(sBtn, func() string {
 								_ = rx.language.Get()
-								st := s.threadStateReactive(th.ID)
+								_ = rx.threads.Get()
+								th, _ := s.thread(threadID)
+								st := s.threadStateReactive(threadID)
 								if lbl, _ := s.nebulaSessionStatus(s.pal(), th, st); lbl != "" {
 									return th.Title + " · " + lbl
 								}
@@ -4197,9 +4215,11 @@ func (s *desktop) atelierExpandedSidebar(canDockExpandedFn func() bool) {
 									})
 
 									ui.Show(func() bool { return !collapsedFn() }, func() {
-										shownThreadsFn := func() []domain.Thread { return grpMemo.Get().shownThreads }
-										ui.For(shownThreadsFn, func(th domain.Thread) string { return th.ID }, func(th domain.Thread) {
-											s.nebulaSessionRow(th, queryFn)
+										shownIDsMemo := ui.NewMemoFunc(func() []string {
+											return threadIDsOf(grpMemo.Get().shownThreads)
+										}, slices.Equal)
+										ui.For(shownIDsMemo, func(id string) string { return id }, func(id string) {
+											s.nebulaSessionRow(id, queryFn)
 										})
 
 										ui.Show(func() bool { return grpMemo.Get().hasOverflow }, func() {

@@ -131,6 +131,13 @@ func (s *desktop) settingsProviderDetailEditor(_ palette, idx int, narrow bool) 
 										s.mpStatusDotPill(s.palPeek(), "muted", s.tr("Disabled"))
 									}
 									s.mpQuietBadge(s.palPeek(), providerProtocolShortLabelFor(s, api), false, false)
+									if domain.ProviderSupportsOAuth(*pr) {
+										if pr.UsesOAuth() {
+											s.mpQuietBadge(s.palPeek(), "OAuth", true, false)
+										} else {
+											s.mpQuietBadge(s.palPeek(), s.tr("API key"), false, false)
+										}
+									}
 								})
 								ui.Row().Style(style.Width(style.Fill), style.Gap(5), style.Align(style.Center)).Children(func() {
 									sub := strings.TrimSpace(pr.BaseURL)
@@ -270,6 +277,19 @@ func (s *desktop) settingsProviderDetailEditor(_ palette, idx int, narrow bool) 
 						if !ok {
 							return
 						}
+						if domain.ProviderSupportsOAuth(*pr) && pr.UsesOAuth() {
+							st := s.providerOAuthStatusFor(providerOAuthKey(*pr))
+							if !st.Connected || st.NeedsAuth || st.State == app.AuthRunning || st.State == app.AuthFailed {
+								ui.Box().Style(style.Width(style.Fill), style.Padding(0, 14, 10, 14)).Children(func() {
+									s.renderOpenCodeOAuthPanel("mp-hero-oauth-"+provID, func() (domain.CustomModelProvider, bool) {
+										if cur, _, ok := curProv(); ok {
+											return *cur, true
+										}
+										return domain.CustomModelProvider{}, false
+									}, narrow)
+								})
+							}
+						}
 						api := domain.NormalizeProviderAPI(pr.API)
 						agents := domain.NormalizeCustomProviderAgents(api, pr.Agents)
 						if len(agents) == 0 {
@@ -294,6 +314,18 @@ func (s *desktop) settingsProviderDetailEditor(_ palette, idx int, narrow bool) 
 								s.mpQuietAgentChip(s.palPeek(), rt)
 							}
 							ui.Spacer()
+							if domain.ProviderSupportsOAuth(*pr) && pr.UsesOAuth() {
+								st := s.providerOAuthStatusFor(providerOAuthKey(*pr))
+								if st.Connected && !st.NeedsAuth {
+									acct := strings.TrimSpace(st.OrgName)
+									if acct == "" {
+										acct = strings.TrimSpace(st.Email)
+									}
+									if acct != "" {
+										s.mpStatusDotPill(s.palPeek(), "ok", acct)
+									}
+								}
+							}
 							if len(pr.Headers) > 0 {
 								s.mpQuietBadge(s.palPeek(), fmt.Sprintf("%s (%d)", s.tr("Headers"), len(pr.Headers)), false, true)
 							}
@@ -447,101 +479,141 @@ func (s *desktop) settingsProviderDetailEditor(_ palette, idx int, narrow bool) 
 							})
 						}
 
-						ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
-							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
-								ui.Text(s.trSig("API Key")).Style(
-									style.FontSize(11.5), style.FontWeight(560),
-									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
-									style.SingleLine(true),
-								)
-								ui.Text(s.trSig("Supports literal key, $ENV_VAR, or leave blank for local anonymous endpoints.")).Style(
-									style.FontSize(10.5),
-									style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
-									style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
-								)
-							})
-							ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
-								isMaskedKey := func() bool {
-									_ = rx.mpRev.Get()
-									_ = rx.settingsRev.Get()
-									pr, _, ok := curProv()
-									if !ok {
-										return false
-									}
-									kv := strings.TrimSpace(pr.APIKey)
-									return !s.mp.showAPIKey && kv != "" && !strings.HasPrefix(kv, "$")
-								}
-								ui.Show(isMaskedKey, func() {
-									maskBtn := ui.ButtonBase().Key("mp-key-mask-"+provID).Label(s.trSig("Click to edit API key")).Style(
-										style.Grow(1), style.MinWidth(0), style.Height(32), style.Padding(0, 10),
-										style.Radius(8), style.Align(style.Center), style.Justify(style.Start),
-										style.Cursor(style.CursorPointer), style.BorderWidth(1),
-										s.palStyle(func(p palette) style.Attr {
-											return style.Of(
-												style.Background(settingsGlassControlBg(p, false)),
-												style.BorderColor(p.Border),
-												style.Hover(
-													style.Background(settingsGlassControlBg(p, true)),
-													style.BorderColor(p.BorderStrong),
-												),
-												p.TransitionAttr,
-											)
-										}),
-									)
-									maskBtn.Children(func() {
-										ui.Text(func() string {
-											_ = rx.mpRev.Get()
-											_ = rx.settingsRev.Get()
-											if pr, _, ok := curProv(); ok {
-												return maskSecretKey(strings.TrimSpace(pr.APIKey))
-											}
-											return ""
-										}).Style(
-											style.Font(func() string { return s.pal().CodeFont }),
-											style.FontSize(11.5),
-											style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
-											style.SingleLine(true),
-										)
-									}).OnClick(func() {
-										s.mp.showAPIKey = true
-										s.bumpMP()
-									})
-								}, func() {
-									ui.Box().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
-										s.mpBoundTextField("mp-key-"+provID, func() string {
-											if pr, _, ok := curProv(); ok {
-												return pr.APIKey
-											}
-											return ""
-										}, func(v string) {
-											if pr, _, ok := curProv(); ok {
-												pr.APIKey = v
-												if strings.TrimSpace(v) != "" && !strings.HasPrefix(strings.TrimSpace(v), "$") {
-													s.mp.showAPIKey = true
-												}
-											}
-										}, true, func() string {
-											_ = rx.mpRev.Get()
-											_ = rx.settingsRev.Get()
-											_ = rx.language.Get()
-											if pr, _, ok := curProv(); ok {
-												return s.apiKeyPlaceholderFor(*pr)
-											}
-											return s.apiKeyPlaceholder(domain.ProviderAPIOpenAICompletions)
-										}, true, 32)
-									})
-								})
+						supportsOAuthFn := func() bool {
+							_ = rx.mpRev.Get()
+							_ = rx.settingsRev.Get()
+							pr, _, ok := curProv()
+							return ok && domain.ProviderSupportsOAuth(*pr)
+						}
+						getAuthModeFn := func() domain.ProviderAuthMode {
+							_ = rx.mpRev.Get()
+							_ = rx.settingsRev.Get()
+							if pr, _, ok := curProv(); ok {
+								return domain.NormalizeProviderAuthMode(pr.AuthMode)
+							}
+							return domain.ProviderAuthAPIKey
+						}
+						usesOAuthFn := func() bool {
+							return supportsOAuthFn() && getAuthModeFn() == domain.ProviderAuthOAuth
+						}
 
-								ui.Dynamic(func() {
-									_ = rx.mpRev.Get()
-									_ = rx.language.Get()
-									eyeLbl := s.tr("Show key")
-									if s.mp.showAPIKey {
-										eyeLbl = s.tr("Hide key")
+						ui.Show(supportsOAuthFn, func() {
+							s.renderProviderAuthMethodRow("mp-detail-"+provID, getAuthModeFn, func(next domain.ProviderAuthMode) {
+								if pr, _, ok := curProv(); ok {
+									pr.AuthMode = next
+									if next == domain.ProviderAuthOAuth {
+										s.loadProviderOAuthStatus(providerOAuthKey(*pr))
 									}
-									settingsGlassButton(s.pal(), "mp-key-eye-"+provID, eyeLbl, kubai.Eye(), false, false, false, func() {
-										s.mp.showAPIKey = !s.mp.showAPIKey
-										s.bumpMP()
+									s.bumpMP()
+									s.bumpSettings()
+								}
+							}, narrow)
+						})
+
+						ui.Show(usesOAuthFn, func() {
+							s.renderOpenCodeOAuthPanel("mp-detail-"+provID, func() (domain.CustomModelProvider, bool) {
+								if pr, _, ok := curProv(); ok {
+									return *pr, true
+								}
+								return domain.CustomModelProvider{}, false
+							}, narrow)
+						}, func() {
+							ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+								ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+									ui.Text(s.trSig("API Key")).Style(
+										style.FontSize(11.5), style.FontWeight(560),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+										style.SingleLine(true),
+									)
+									ui.Text(s.trSig("Supports literal key, $ENV_VAR, or leave blank for local anonymous endpoints.")).Style(
+										style.FontSize(10.5),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextSubtle })),
+										style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+									)
+								})
+								ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
+									isMaskedKey := func() bool {
+										_ = rx.mpRev.Get()
+										_ = rx.settingsRev.Get()
+										pr, _, ok := curProv()
+										if !ok {
+											return false
+										}
+										kv := strings.TrimSpace(pr.APIKey)
+										return !s.mp.showAPIKey && kv != "" && !strings.HasPrefix(kv, "$")
+									}
+									ui.Show(isMaskedKey, func() {
+										maskBtn := ui.ButtonBase().Key("mp-key-mask-"+provID).Label(s.trSig("Click to edit API key")).Style(
+											style.Grow(1), style.MinWidth(0), style.Height(32), style.Padding(0, 10),
+											style.Radius(8), style.Align(style.Center), style.Justify(style.Start),
+											style.Cursor(style.CursorPointer), style.BorderWidth(1),
+											s.palStyle(func(p palette) style.Attr {
+												return style.Of(
+													style.Background(settingsGlassControlBg(p, false)),
+													style.BorderColor(p.Border),
+													style.Hover(
+														style.Background(settingsGlassControlBg(p, true)),
+														style.BorderColor(p.BorderStrong),
+													),
+													p.TransitionAttr,
+												)
+											}),
+										)
+										maskBtn.Children(func() {
+											ui.Text(func() string {
+												_ = rx.mpRev.Get()
+												_ = rx.settingsRev.Get()
+												if pr, _, ok := curProv(); ok {
+													return maskSecretKey(strings.TrimSpace(pr.APIKey))
+												}
+												return ""
+											}).Style(
+												style.Font(func() string { return s.pal().CodeFont }),
+												style.FontSize(11.5),
+												style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+												style.SingleLine(true),
+											)
+										}).OnClick(func() {
+											s.mp.showAPIKey = true
+											s.bumpMP()
+										})
+									}, func() {
+										ui.Box().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+											s.mpBoundTextField("mp-key-"+provID, func() string {
+												if pr, _, ok := curProv(); ok {
+													return pr.APIKey
+												}
+												return ""
+											}, func(v string) {
+												if pr, _, ok := curProv(); ok {
+													pr.APIKey = v
+													if strings.TrimSpace(v) != "" && !strings.HasPrefix(strings.TrimSpace(v), "$") {
+														s.mp.showAPIKey = true
+													}
+												}
+											}, true, func() string {
+												_ = rx.mpRev.Get()
+												_ = rx.settingsRev.Get()
+												_ = rx.language.Get()
+												if pr, _, ok := curProv(); ok {
+													return s.apiKeyPlaceholderFor(*pr)
+												}
+												return s.apiKeyPlaceholder(domain.ProviderAPIOpenAICompletions)
+											}, true, 32)
+										})
+									})
+
+									ui.Dynamic(func() {
+										_ = rx.mpRev.Get()
+										_ = rx.language.Get()
+										eyeLbl := s.tr("Show key")
+										if s.mp.showAPIKey {
+											eyeLbl = s.tr("Hide key")
+										}
+										settingsGlassButton(s.pal(), "mp-key-eye-"+provID, eyeLbl, kubai.Eye(), false, false, false, func() {
+											s.mp.showAPIKey = !s.mp.showAPIKey
+											s.bumpMP()
+										})
 									})
 								})
 							})
@@ -558,6 +630,83 @@ func (s *desktop) settingsProviderDetailEditor(_ palette, idx int, narrow bool) 
 							pr.Headers = m
 						}
 					}, true, &s.mp.headersOpen, &s.mp.newHeaderKey, &s.mp.newHeaderVal)
+
+					// Codex Responses API tool-image compatibility selector (shown for Codex Responses providers).
+					showCodexToolImgCompat := func() bool {
+						_ = rx.mpRev.Get()
+						_ = rx.settingsRev.Get()
+						pr, _, ok := curProv()
+						if !ok {
+							return false
+						}
+						norm := pr.Clone()
+						if !norm.SupportsRuntime("codex") {
+							return false
+						}
+						effAPI, _, ok := domain.ResolveProviderEndpointForRuntime(norm, "codex")
+						return ok && effAPI == domain.ProviderAPIOpenAIResponses
+					}
+					ui.Show(showCodexToolImgCompat, func() {
+						ui.Column().Style(
+							style.Width(style.Fill), style.Gap(6), style.Padding(10, 0, 0, 0),
+							style.BorderWidth(1, 0, 0, 0),
+							style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+						).Children(func() {
+							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(12), style.Wrap(narrow)).Children(func() {
+								ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+									ui.Text(s.trSig("Codex image tool output")).Style(
+										style.FontSize(12), style.FontWeight(580),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.Text })),
+									)
+									ui.Text(s.trSig("Lift view_image tool outputs into a user image message for Responses gateways (like OpenCode Go) that require string function_call_output.")).Style(
+										style.FontSize(11), style.LineHeight(1.4),
+										style.TextColor(s.palColor(func(p palette) style.Color { return p.TextMuted })),
+									)
+								})
+								ui.Dynamic(func() {
+									_ = rx.language.Get()
+									settingsGlassSegmented(
+										s.pal,
+										"mp-codex-tool-img-compat-"+provID,
+										[]string{
+											s.tr("Auto"),
+											s.tr("User image"),
+											s.tr("Native"),
+										},
+										func() int {
+											_ = rx.mpRev.Get()
+											_ = rx.settingsRev.Get()
+											if pr, _, ok := curProv(); ok {
+												switch domain.NormalizeCodexToolImageCompat(pr.CodexToolImageCompat) {
+												case domain.CodexToolImageCompatUserMessage:
+													return 1
+												case domain.CodexToolImageCompatNative:
+													return 2
+												}
+											}
+											return 0
+										},
+										func(sel int) {
+											pr, _, ok := curProv()
+											if !ok {
+												return
+											}
+											switch sel {
+											case 1:
+												pr.CodexToolImageCompat = domain.CodexToolImageCompatUserMessage
+											case 2:
+												pr.CodexToolImageCompat = domain.CodexToolImageCompatNative
+											default:
+												pr.CodexToolImageCompat = domain.CodexToolImageCompatAuto
+											}
+											s.bumpMP()
+											s.bumpSettings()
+										},
+									)
+								})
+							})
+						})
+					})
 				})
 			})
 		})
@@ -1245,6 +1394,7 @@ func (s *desktop) settingsProviderModelsSection(_ palette, idx int, narrow bool,
 					})
 					settingsGlassButton(p, "mp-fetch-models-"+provID, s.tr("Fetch models"), kubai.Download(), true, s.mp.fetching, strings.TrimSpace(pr.BaseURL) == "", func() {
 						if cur, _, ok := curProv(); ok {
+							s.mp.fetchedShowAll = false
 							s.fetchRemoteProviderModels(*cur)
 							s.bumpMP()
 						}
@@ -2187,6 +2337,7 @@ func (s *desktop) renderFetchedModelsDrawer(_ palette, idx int) {
 				settingsGlassButton(p, "mp-fetch-close", s.tr("Done"), kubai.Check(), true, false, false, func() {
 					s.mp.fetched = nil
 					s.mp.fetchFilter = ""
+					s.mp.fetchedShowAll = false
 					s.mp.fetchedList.reset()
 					s.bumpMP()
 				})
@@ -2202,7 +2353,10 @@ func (s *desktop) renderFetchedModelsDrawer(_ palette, idx int) {
 				style.Padding(6, 4),
 			)
 		}, func() {
-			const rowH float32 = 56
+			const (
+				rowH              float32 = 56
+				defaultInlineRows int     = 8
+			)
 			ui.Column().Style(
 				style.Width(style.Fill), style.Radius(radiusCard), style.Overflow(style.Clip),
 				style.BorderWidth(1),
@@ -2214,18 +2368,25 @@ func (s *desktop) renderFetchedModelsDrawer(_ palette, idx int) {
 				}),
 			).Children(func() {
 				buildFetchedRows := func() []mpFetchedRow {
+					_ = rx.mpRev.Get()
 					vis := computeVisible()
-					rows := make([]mpFetchedRow, len(vis))
-					for i, fm := range vis {
+					limit := len(vis)
+					if !s.mp.fetchedShowAll && limit > defaultInlineRows {
+						limit = defaultInlineRows
+					}
+					rows := make([]mpFetchedRow, limit)
+					for i := 0; i < limit; i++ {
+						fm := vis[i]
 						rows[i] = mpFetchedRow{
 							id:     fmt.Sprintf("%d:%s", i, fm.ID),
 							idx:    i,
-							isLast: i+1 == len(vis),
+							isLast: i+1 == limit,
 						}
 					}
 					return rows
 				}
-				listEl := ui.List(buildFetchedRows, func(r mpFetchedRow) string { return r.id }, func(r mpFetchedRow, _ ui.ListRow) {
+				// Render inline inside the parent provider detail scroll view to avoid nested scrollbars.
+				ui.For(buildFetchedRows, func(r mpFetchedRow) string { return r.id }, func(r mpFetchedRow) {
 					vis := ui.Untrack(computeVisible)
 					if r.idx < 0 || r.idx >= len(vis) {
 						return
@@ -2335,19 +2496,29 @@ func (s *desktop) renderFetchedModelsDrawer(_ palette, idx int) {
 						})
 					})
 				})
-				listEl.RowHeight(rowH)
-				listEl.TrackScroll(s.mp.fetchedList.ensureScroll())
-				s.mp.fetchedList.boundsFn = listEl.Bounds
-				s.mp.fetchedList.scrollTo = listEl.ScrollTo
-				listEl.Key("mp-fetched-scroll").
-					Style(
-						style.Width(style.Fill),
-						style.Height(func() float32 {
-							return min(float32(260), float32(len(computeVisible()))*rowH)
-						}),
-						style.Padding(0, scrollbarCompactGutter, 0, 0),
-					).
-					ScrollbarInsets(style.Pad(2, 0, 2, 0))
+				ui.Show(func() bool {
+					return len(computeVisible()) > defaultInlineRows
+				}, func() {
+					ui.Row().Style(
+						style.Width(style.Fill), style.Padding(8, 12), style.Justify(style.Center),
+						style.BorderWidth(1, 0, 0, 0),
+						style.BorderColor(s.palColor(func(p palette) style.Color { return p.BorderSubtle })),
+					).Children(func() {
+						ui.Dynamic(func() {
+							_ = rx.mpRev.Get()
+							_ = rx.language.Get()
+							total := len(computeVisible())
+							lbl := fmt.Sprintf("%s (%d)", s.tr("Show all"), total)
+							if s.mp.fetchedShowAll {
+								lbl = s.tr("Show less")
+							}
+							settingsGlassButton(s.pal(), "mp-fetch-toggle-all", lbl, nil, false, false, false, func() {
+								s.mp.fetchedShowAll = !s.mp.fetchedShowAll
+								s.bumpMP()
+							})
+						})
+					})
+				})
 			})
 		})
 	})

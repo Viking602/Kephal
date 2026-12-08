@@ -196,6 +196,12 @@ func (s *desktop) openSettings(tab int, rt string) {
 	s.mp.modelAgentPopOpen = false
 	s.bumpSettings()
 	s.bumpMP()
+	if s.settingsTab == settingsTabSandbox {
+		s.loadSandboxConfig(false)
+	}
+	if s.settingsTab == settingsTabUpdates {
+		s.loadUpdaterStatus()
+	}
 	s.loadInstallStatus()
 	s.loadAuthStatus()
 	if s.connected {
@@ -213,6 +219,9 @@ func (s *desktop) openSettings(tab int, rt string) {
 		}
 		if s.settingsTab == 1 || len(s.probes) == 0 {
 			s.probe()
+		}
+		if s.settingsTab == 10 {
+			s.loadProviderOAuthStatus("")
 		}
 	}
 }
@@ -982,6 +991,8 @@ func (s *desktop) loadSettings() {
 			} else {
 				s.settingsDraft.TitleGenerator = s.runtimeSettings.TitleGenerator
 				s.settingsDraft.CLITerminal = s.runtimeSettings.CLITerminal
+				s.settingsDraft.Updater = s.runtimeSettings.Updater
+				s.settingsDraft.Notifications = s.runtimeSettings.Notifications
 				if !mpDirty {
 					cloned := s.runtimeSettings.Clone()
 					s.settingsDraft.ModelProviders = cloned.ModelProviders
@@ -999,6 +1010,8 @@ func (s *desktop) loadSettings() {
 			s.bumpSettings()
 			s.bumpMP()
 			s.bumpUsage()
+			s.maybeAutoCheckAppUpdates()
+			s.maybeAutoCheckComputerUpdate()
 		})
 	}()
 }
@@ -1267,10 +1280,12 @@ func (s *desktop) fetchRemoteProviderModels(prov domain.CustomModelProvider) {
 func fetchProviderModelsParams(prov domain.CustomModelProvider) app.FetchProviderModelsParams {
 	prov = prov.Clone()
 	return app.FetchProviderModelsParams{
-		API:     prov.API,
-		BaseURL: prov.BaseURL,
-		APIKey:  prov.APIKey,
-		Headers: prov.Headers,
+		ProviderID: prov.ID,
+		API:        prov.API,
+		BaseURL:    prov.BaseURL,
+		AuthMode:   prov.AuthMode,
+		APIKey:     prov.APIKey,
+		Headers:    prov.Headers,
 	}
 }
 
@@ -1297,10 +1312,12 @@ func (s *desktop) testProviderConnectionRPC(prov domain.CustomModelProvider, for
 	s.bumpMP()
 	endpoint := fetchProviderModelsParams(prov)
 	req := app.TestProviderConnectionParams{
-		API:     endpoint.API,
-		BaseURL: endpoint.BaseURL,
-		APIKey:  endpoint.APIKey,
-		Headers: endpoint.Headers,
+		ProviderID: endpoint.ProviderID,
+		API:        endpoint.API,
+		BaseURL:    endpoint.BaseURL,
+		AuthMode:   endpoint.AuthMode,
+		APIKey:     endpoint.APIKey,
+		Headers:    endpoint.Headers,
 	}
 	go func() {
 		var res app.TestProviderConnectionResult
@@ -1503,6 +1520,44 @@ func (s *desktop) saveTitleGeneratorSettings(cfg domain.TitleGeneratorConfig) {
 		s.runtimeSettings.TitleGenerator = state.Settings.TitleGenerator
 		s.settingsDraft.TitleGenerator = state.Settings.TitleGenerator
 		s.bumpSettings()
+		s.pushSaveToast(toastMsg)
+	})
+}
+
+func (s *desktop) saveNotificationSettings(cfg domain.NotificationConfig) {
+	if s.settingsSaving {
+		return
+	}
+	s.ensureSettingsInit()
+	cleanCfg := domain.NormalizeNotificationConfig(cfg)
+	prevRuntime, prevDraft := s.runtimeSettings.Notifications, s.settingsDraft.Notifications
+	s.runtimeSettings.Notifications = cleanCfg
+	s.settingsDraft.Notifications = cleanCfg
+	s.bumpSettings()
+	s.bumpDesktopNotify()
+	toastMsg := s.tr("Notification settings saved")
+	if s.writes == nil {
+		s.pushSaveToast(toastMsg)
+		return
+	}
+	next := s.runtimeSettings.Clone()
+	s.settingsSaving = true
+	s.bumpSettings()
+	var state app.SettingsState
+	s.callQuiet("settings.save", next, &state, func(err error) {
+		s.settingsSaving = false
+		if err != nil {
+			s.runtimeSettings.Notifications = prevRuntime
+			s.settingsDraft.Notifications = prevDraft
+			s.bumpSettings()
+			s.bumpDesktopNotify()
+			s.pushErrorToast(err.Error())
+			return
+		}
+		s.runtimeSettings.Notifications = state.Settings.Notifications
+		s.settingsDraft.Notifications = state.Settings.Notifications
+		s.bumpSettings()
+		s.bumpDesktopNotify()
 		s.pushSaveToast(toastMsg)
 	})
 }
