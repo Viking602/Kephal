@@ -301,13 +301,17 @@ func newHistoryViewer(thread domain.Thread, entries []domain.Entry, runs []domai
 	return v
 }
 
+func (v *historyViewer) railEnabled() bool {
+	return v.width >= 54
+}
+
 func (v *historyViewer) showRail() bool {
-	return v.width >= 54 && len(v.lines) > 0
+	return v.railEnabled() && len(v.lines) > 0
 }
 
 func (v *historyViewer) contentWidth() int {
 	w := v.width
-	if v.showRail() {
+	if v.railEnabled() {
 		w -= 3 // space + 1-col rail + 1 breathing col
 	}
 	if w < 16 {
@@ -959,14 +963,46 @@ func (v *historyViewer) headerText() string {
 	}
 	if v.width < 52 {
 		right := fmt.Sprintf(" %d%%%s", pct, markerPart)
-		leftW := max(6, v.width-displayWidth(right)-1)
-		return " " + truncateDisplay(title, leftW) + right
+		rightW := displayWidth(right)
+		if rightW+1 >= v.width {
+			right = fmt.Sprintf(" %d%%", pct)
+			rightW = displayWidth(right)
+		}
+		leftW := v.width - rightW - 1
+		if leftW <= 0 {
+			return truncateDisplay(strings.TrimLeft(right, " "), v.width)
+		}
+		left := " " + truncateDisplay(title, leftW)
+		gap := max(0, v.width-displayWidth(left)-rightW)
+		return left + strings.Repeat(" ", gap) + right
 	}
 	right := fmt.Sprintf(" L %d-%d/%d (%d%%)%s ", startLine, endLine, total, pct, markerPart)
-	leftBudget := max(8, v.width-displayWidth(right)-2)
-	left := " Kephal · " + truncateDisplay(title, leftBudget)
-	gap := max(1, v.width-displayWidth(left)-displayWidth(right))
-	return left + strings.Repeat(" ", gap) + right
+	rightW := displayWidth(right)
+	const prefix = " Kephal · "
+	prefixW := displayWidth(prefix)
+	if titleBudget := v.width - rightW - prefixW - 1; titleBudget >= 4 {
+		left := prefix + truncateDisplay(title, titleBudget)
+		gap := max(1, v.width-displayWidth(left)-rightW)
+		return left + strings.Repeat(" ", gap) + right
+	}
+	if titleBudget := v.width - rightW - 2; titleBudget >= 4 {
+		left := " " + truncateDisplay(title, titleBudget)
+		gap := max(1, v.width-displayWidth(left)-rightW)
+		return left + strings.Repeat(" ", gap) + right
+	}
+	if rightW <= v.width {
+		return strings.Repeat(" ", v.width-rightW) + right
+	}
+	compactRight := fmt.Sprintf(" %d%%%s ", pct, markerPart)
+	if crW := displayWidth(compactRight); crW <= v.width {
+		if titleBudget := v.width - crW - 2; titleBudget >= 2 {
+			left := " " + truncateDisplay(title, titleBudget)
+			gap := max(1, v.width-displayWidth(left)-crW)
+			return left + strings.Repeat(" ", gap) + compactRight
+		}
+		return strings.Repeat(" ", v.width-crW) + compactRight
+	}
+	return truncateDisplay(strings.TrimSpace(compactRight), v.width)
 }
 
 func (v *historyViewer) footerText() string {
@@ -1010,8 +1046,12 @@ func (v *historyViewer) renderBrowseBody(b *strings.Builder, bodyH int) {
 				// Highlight jumped-to target header unmistakably.
 				lineStr = "\x1b[1;7m" + padOrTruncateDisplay("▸ "+ln.plain, cw) + "\x1b[0m"
 			} else {
-				pad := max(0, cw-displayWidth(ln.plain))
-				lineStr = ln.ansi + strings.Repeat(" ", pad)
+				lineW := displayWidth(ln.plain)
+				if lineW > cw {
+					lineStr = padOrTruncateDisplay(ln.plain, cw)
+				} else {
+					lineStr = ln.ansi + strings.Repeat(" ", cw-lineW)
+				}
 			}
 		} else {
 			lineStr = strings.Repeat(" ", cw)

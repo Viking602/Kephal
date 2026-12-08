@@ -365,3 +365,56 @@ func TestRunHistoryIPCListMarkersJSONAndPagination(t *testing.T) {
 		t.Fatalf("unexpected --json payload: thread=%s entries=%d markers=%d", parsed.Thread.ID, len(parsed.Entries), len(parsed.Markers))
 	}
 }
+
+func TestHistoryViewerInitialRenderWidthAndLongTitleHeader(t *testing.T) {
+	th, entries, runs, approvals := makeSampleCLIConversation(10)
+	th.Title = "超长会话标题测试：这是一个用来验证终端顶栏不会截断进度百分比和关键消息计数的极长标题-extra-long-conversation-title"
+	// Add a long single-line message that would overflow terminal width if contentWidth failed to reserve the rail on initial layout.
+	entries = append(entries, domain.Entry{
+		Seq:   999,
+		ID:    "long-wrap-line",
+		RunID: "run-10",
+		Kind:  "assistant",
+		Title: "Codex",
+		Text:  strings.Repeat("abcdefghij", 18),
+	})
+
+	for _, width := range []int{28, 48, 54, 64, 80, 120} {
+		v := newHistoryViewer(th, entries, runs, approvals, false, width, 18)
+		frame := v.Render()
+		rows := strings.Split(frame, "\r\n")
+		if len(rows) != 18 {
+			t.Fatalf("width=%d: expected 18 terminal rows, got %d", width, len(rows))
+		}
+		for rIdx, row := range rows {
+			plain := stripANSI(row)
+			if dw := displayWidth(plain); dw > width {
+				t.Fatalf("width=%d row=%d overflowed terminal width (%d > %d): %q", width, rIdx, dw, width, plain)
+			}
+		}
+
+		// Header must fit within terminal width without clipping scroll progress or marker indicator.
+		hdr := v.headerText()
+		if dw := displayWidth(hdr); dw > width {
+			t.Fatalf("width=%d: headerText width %d exceeds %d: %q", width, dw, width, hdr)
+		}
+		if !strings.Contains(hdr, "%") {
+			t.Fatalf("width=%d: expected scroll percentage preserved in header, got %q", width, hdr)
+		}
+		if width >= 54 {
+			if !strings.Contains(hdr, "L ") || !strings.Contains(hdr, "/") {
+				t.Fatalf("width=%d: expected full line range preserved in wide header, got %q", width, hdr)
+			}
+			// Initial wrap before any Resize must reserve the scrollbar rail (cw = width - 3).
+			cw := v.contentWidth()
+			if cw != width-3 {
+				t.Fatalf("width=%d: expected contentWidth=%d, got %d", width, width-3, cw)
+			}
+			for i, ln := range v.lines {
+				if dw := displayWidth(ln.plain); dw > cw {
+					t.Fatalf("width=%d line=%d exceeded contentWidth %d (%d): %q", width, i, cw, dw, ln.plain)
+				}
+			}
+		}
+	}
+}
