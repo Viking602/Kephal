@@ -74,6 +74,11 @@ func (s *desktop) refreshDAGRuns(preferRunID string) {
 	}
 	d := &s.workbench.dag
 	if d.runsLoading {
+		// The in-flight list may predate the change that asked for this one.
+		d.runsRefreshPending = true
+		if p := strings.TrimSpace(preferRunID); p != "" {
+			d.runsPendingPrefer = p
+		}
 		return
 	}
 	d.runsLoading = true
@@ -89,6 +94,11 @@ func (s *desktop) refreshDAGRuns(preferRunID string) {
 	}, &listRes, func(err error) {
 		defer s.bumpDAG()
 		d.runsLoading = false
+		if d.runsRefreshPending {
+			prefer := d.runsPendingPrefer
+			d.runsRefreshPending, d.runsPendingPrefer = false, ""
+			defer s.refreshDAGRuns(prefer)
+		}
 		if err != nil {
 			return
 		}

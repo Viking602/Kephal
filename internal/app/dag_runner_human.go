@@ -10,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/MoeForge/moego/json"
-
 	"kephal/internal/store"
 	"kephal/internal/tern"
 )
@@ -206,13 +204,9 @@ func (e *dagEngine) Recover(ctx context.Context) {
 		if gerr != nil {
 			continue
 		}
-		var wf tern.ResolvedWorkflow
-		if err := json.Unmarshal([]byte(snap.Run.SnapshotJSON), &wf); err != nil {
+		wf, props, err := dagRunWorkflowAndProps(snap.Run)
+		if err != nil {
 			continue
-		}
-		props := map[string]string{}
-		if strings.TrimSpace(snap.Run.PropsJSON) != "" {
-			_ = json.Unmarshal([]byte(snap.Run.PropsJSON), &props)
 		}
 
 		switch tern.DAGRunExecState(snap.Run.State) {
@@ -255,6 +249,47 @@ func (e *dagEngine) spawnRecoveredController(runRec store.DAGRunRecord, wf tern.
 	}(runRec.ID, ctrl)
 }
 
+// interruptRunningAttempts closes every attempt of snap that is still running
+// as interrupted with errText.
+func interruptRunningAttempts(snap store.DAGRunSnapshot, errText string, now int64) []store.DAGAttemptFinish {
+	var out []store.DAGAttemptFinish
+	for _, att := range snap.Attempts {
+		if att.State != string(tern.NodeRunning) {
+			continue
+		}
+		out = append(out, store.DAGAttemptFinish{
+			DAGRunID:   snap.Run.ID,
+			NodeID:     att.NodeID,
+			Attempt:    att.Attempt,
+			State:      string(tern.NodeInterrupted),
+			Error:      errText,
+			EndedAt:    now,
+			DurationMs: max(int64(0), (now-att.StartedAt)*1000),
+		})
+	}
+	return out
+}
+
+// parkDAGRunInterrupted leaves run open as interrupted with errText, marking
+// nodes interrupted, so `kephal flow resume --retry-interrupted` re-runs them.
+func (e *dagEngine) parkDAGRunInterrupted(ctx context.Context, run store.DAGRunRecord, errText string, nodes []store.DAGNodeStateRecord, finish []store.DAGAttemptFinish, now int64) error {
+	run.State = string(tern.RunInterrupted)
+	run.Error = errText
+	run.UpdatedAt = now
+	nodes = slices.Clone(nodes)
+	for i := range nodes {
+		nodes[i].State = string(tern.NodeInterrupted)
+		nodes[i].UpdatedAt = now
+	}
+	return e.commitDAGStep(ctx, store.DAGStepMutation{
+		DAGRunID:       run.ID,
+		Run:            &run,
+		NodeStates:     nodes,
+		FinishAttempts: finish,
+		EventKind:      "DAGRunUpdated",
+	})
+}
+
 func (e *dagEngine) recoverRunningDAG(ctx context.Context, snap store.DAGRunSnapshot, wf tern.ResolvedWorkflow, props map[string]string) {
 	now := e.now().Unix()
 	var interruptedNodes []store.DAGNodeStateRecord
@@ -269,8 +304,7 @@ func (e *dagEngine) recoverRunningDAG(ctx context.Context, snap store.DAGRunSnap
 		}
 	}
 
-	// Collect open running attempts to mark as 'interrupted'.
-	var finishInterrupted []store.DAGAttemptFinish
+	finishInterrupted := interruptRunningAttempts(snap, "interrupted by daemon restart", now)
 	attemptsInIter := make(map[string]map[int]int)
 	for _, att := range snap.Attempts {
 		byIter := attemptsInIter[att.NodeID]
@@ -279,17 +313,6 @@ func (e *dagEngine) recoverRunningDAG(ctx context.Context, snap store.DAGRunSnap
 			attemptsInIter[att.NodeID] = byIter
 		}
 		byIter[att.Iteration]++
-		if att.State == "running" {
-			finishInterrupted = append(finishInterrupted, store.DAGAttemptFinish{
-				DAGRunID:   snap.Run.ID,
-				NodeID:     att.NodeID,
-				Attempt:    att.Attempt,
-				State:      "interrupted",
-				Error:      "interrupted by daemon restart",
-				EndedAt:    now,
-				DurationMs: max(int64(0), (now-att.StartedAt)*1000),
-			})
-		}
 	}
 
 	if len(interruptedNodes) == 0 {
@@ -315,23 +338,9 @@ func (e *dagEngine) recoverRunningDAG(ctx context.Context, snap store.DAGRunSnap
 
 	if hasWritableAgent {
 		// Writable agent node interrupted: preserve state as 'interrupted' for explicit resume.
-		runRec := snap.Run
-		runRec.State = string(tern.RunInterrupted)
-		runRec.Error = formatDAGError("interrupted", "writable agent node interrupted during daemon restart; run `kephal flow resume --retry-interrupted`")
-		runRec.UpdatedAt = now
-		updatedNodes := make([]store.DAGNodeStateRecord, 0, len(interruptedNodes))
-		for _, ns := range interruptedNodes {
-			ns.State = string(tern.NodeInterrupted)
-			ns.UpdatedAt = now
-			updatedNodes = append(updatedNodes, ns)
-		}
-		_ = e.app.db.CommitDAGStep(ctx, store.DAGStepMutation{
-			DAGRunID:       snap.Run.ID,
-			Run:            &runRec,
-			NodeStates:     updatedNodes,
-			FinishAttempts: finishInterrupted,
-			EventKind:      "DAGRunUpdated",
-		})
+		_ = e.parkDAGRunInterrupted(ctx, snap.Run,
+			formatDAGError("interrupted", "writable agent node interrupted during daemon restart; run `kephal flow resume --retry-interrupted`"),
+			interruptedNodes, finishInterrupted, now)
 		return
 	}
 
@@ -383,7 +392,7 @@ func (e *dagEngine) recoverRunningDAG(ctx context.Context, snap store.DAGRunSnap
 			ns.UpdatedAt = now
 			failNodes = append(failNodes, ns)
 		}
-		_ = e.app.db.CommitDAGStep(ctx, store.DAGStepMutation{
+		_ = e.commitDAGStep(ctx, store.DAGStepMutation{
 			DAGRunID:       snap.Run.ID,
 			Run:            &runRec,
 			NodeStates:     failNodes,
@@ -393,7 +402,7 @@ func (e *dagEngine) recoverRunningDAG(ctx context.Context, snap store.DAGRunSnap
 		return
 	}
 
-	if err := e.app.db.CommitDAGStep(ctx, store.DAGStepMutation{
+	if err := e.commitDAGStep(ctx, store.DAGStepMutation{
 		DAGRunID:       snap.Run.ID,
 		NodeStates:     updatedNodes,
 		NewAttempts:    newAttempts,

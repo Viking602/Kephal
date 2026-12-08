@@ -3039,7 +3039,10 @@ func TestTurnWarningsPopover(t *testing.T) {
 	tt.Scroll(ui.Point{X: x, Y: y}, 0, 1500)
 	tt.Advance(250 * time.Millisecond)
 	last, ok := tt.Find(lastWarning)
-	if !ok || last.Y < list.Y || last.Y+last.H > list.Y+list.H {
+	// The last row ends flush with the list bottom; float32 layout sums can
+	// overshoot that edge by a few hundred-thousandths of a pixel.
+	const edge = 0.01
+	if !ok || last.Y < list.Y-edge || last.Y+last.H > list.Y+list.H+edge {
 		t.Fatalf("scroll did not bring the last warning into view, list=%+v last=%+v", list, last)
 	}
 	tt.MoveTo(ui.Point{X: 10, Y: 10})

@@ -981,6 +981,14 @@ func TestBrowserPlusOnDefaultPlaceholderCreatesSecondTab(t *testing.T) {
 	s.browserSurface = newBrowserSurfaceHub()
 	s.page = wsPageBrowser
 	s.wsOpenTabs = []int{wsPageBrowser}
+	// Closing tabs persists the workspace layout from a writer goroutine that
+	// flushes layout.json into dir when ctx ends; join it before TempDir cleanup.
+	defer func() {
+		cancel()
+		if s.layoutDone != nil {
+			<-s.layoutDone
+		}
+	}()
 	posted := make(chan func(), 32)
 	th, ok := s.current()
 	if !ok {

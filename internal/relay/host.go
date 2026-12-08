@@ -218,11 +218,7 @@ type hostVirtualWS struct {
 	sess     *activePeerSession
 	upstream *wsConn
 	closed   atomic.Bool
-
-	mu            sync.Mutex
-	msgHandlers   []func([]byte, bool)
-	closeHandlers []func(int, string)
-	errHandlers   []func(error)
+	virtualWSListeners
 }
 
 func (w *hostVirtualWS) ID() string   { return w.id }
@@ -253,24 +249,6 @@ func (w *hostVirtualWS) Close(code int, reason string) error {
 		_ = w.upstream.Close(code, reason)
 	}
 	return w.sess.sendMux(MuxWSClose, map[string]any{"id": w.id, "code": SanitizeCloseCode(code), "reason": reason}, nil)
-}
-
-func (w *hostVirtualWS) OnMessage(fn func([]byte, bool)) {
-	w.mu.Lock()
-	w.msgHandlers = append(w.msgHandlers, fn)
-	w.mu.Unlock()
-}
-
-func (w *hostVirtualWS) OnClose(fn func(int, string)) {
-	w.mu.Lock()
-	w.closeHandlers = append(w.closeHandlers, fn)
-	w.mu.Unlock()
-}
-
-func (w *hostVirtualWS) OnError(fn func(error)) {
-	w.mu.Lock()
-	w.errHandlers = append(w.errHandlers, fn)
-	w.mu.Unlock()
 }
 
 type hostVirtualStream struct {
@@ -1571,12 +1549,7 @@ func (h *KephalRelayHost) dispatchMuxFrame(sess *activePeerSession, frame MuxFra
 			}
 			return
 		}
-		vws.mu.Lock()
-		handlers := append(([]func([]byte, bool))(nil), vws.msgHandlers...)
-		vws.mu.Unlock()
-		for _, fn := range handlers {
-			fn(frame.Payload, isBin)
-		}
+		vws.deliverMessage(frame.Payload, isBin)
 
 	case MuxWSClose:
 		sess.mu.Lock()

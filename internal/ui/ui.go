@@ -964,6 +964,10 @@ func (s *desktop) retryConnect() {
 func (s *desktop) watch() {
 	attached := false
 	var cutoff int64
+	// seen is the last event whose side effects (DAG list, quota, settings...)
+	// have run. It can trail cutoff: the snapshot covers the timeline up to
+	// cutoff, but events committed after the last poll still need their hooks.
+	var seen int64
 	var previousThread string
 	cursors := make(map[string]int64)
 	var dirty []string
@@ -1010,7 +1014,7 @@ func (s *desktop) watch() {
 		}
 		if !attached {
 			attached = true
-			cutoff = 0
+			cutoff, seen = 0, 0
 			clear(cursors)
 			dirty = nil
 			s.post(func() {
@@ -1092,18 +1096,24 @@ func (s *desktop) watch() {
 		for tid := range snap.ExtraTimelines {
 			cursors[tid] = cutoff
 		}
-		attached, dirty = s.follow(id, cutoff, checkUpdateAt)
+		if seen == 0 || seen > cutoff {
+			seen = cutoff
+		}
+		attached, dirty, seen = s.follow(id, seen, cutoff, checkUpdateAt)
 	}
 }
 
-func (s *desktop) follow(id string, seq int64, checkUpdateAt time.Time) (bool, []string) {
+// follow polls events after seq and returns once one past cutoff needs a new
+// snapshot. Events up to cutoff are already in the snapshot and only run their
+// hooks. It also returns the last event seq it read.
+func (s *desktop) follow(id string, seq, cutoff int64, checkUpdateAt time.Time) (bool, []string, int64) {
 	for s.target.Load().(string) == id && s.ctx.Err() == nil {
 		if len(s.daemonRestartRequests) > 0 || (!checkUpdateAt.IsZero() && !time.Now().Before(checkUpdateAt)) {
-			return true, nil
+			return true, nil, seq
 		}
 		select {
 		case <-s.changes:
-			return true, nil
+			return true, nil, seq
 		default:
 		}
 		var events []domain.Event
@@ -1123,7 +1133,7 @@ func (s *desktop) follow(id string, seq int64, checkUpdateAt time.Time) (bool, [
 		cancel()
 		if err != nil {
 			if woke.Load() && s.ctx.Err() == nil {
-				return true, nil
+				return true, nil, seq
 			}
 			s.post(func() {
 				s.setConnected(false)
@@ -1135,7 +1145,7 @@ func (s *desktop) follow(id string, seq int64, checkUpdateAt time.Time) (bool, [
 				rx.disconnectDismissed.Set(false)
 				rx.reconnectedUntil.Set(time.Time{})
 			})
-			return false, nil
+			return false, nil, seq
 		}
 		if len(events) > 0 {
 			seq = events[len(events)-1].Seq
@@ -1144,7 +1154,7 @@ func (s *desktop) follow(id string, seq int64, checkUpdateAt time.Time) (bool, [
 		}
 		var dirty []string
 		for _, e := range events {
-			if e.ThreadID != "" && e.ThreadID != id && !slices.Contains(dirty, e.ThreadID) {
+			if e.Seq > cutoff && e.ThreadID != "" && e.ThreadID != id && !slices.Contains(dirty, e.ThreadID) {
 				dirty = append(dirty, e.ThreadID)
 			}
 			if e.ThreadID == id && (e.Kind == "RunFinished" || e.Kind == "FileSaved") {
@@ -1186,10 +1196,11 @@ func (s *desktop) follow(id string, seq int64, checkUpdateAt time.Time) (bool, [
 				})
 			}
 		}
+		events = slices.DeleteFunc(events, func(e domain.Event) bool { return e.Seq <= cutoff })
+		if woke.Load() || (len(events) > 0 && s.target.Load().(string) != id) {
+			return true, dirty, seq
+		}
 		if len(events) > 0 {
-			if woke.Load() || s.target.Load().(string) != id {
-				return true, dirty
-			}
 			live := false
 			toolUpdateOnly := true
 			fgEvent := false
@@ -1226,10 +1237,10 @@ func (s *desktop) follow(id string, seq int64, checkUpdateAt time.Time) (bool, [
 			case <-timer.C:
 			}
 			timer.Stop()
-			return true, dirty
+			return true, dirty, seq
 		}
 	}
-	return true, nil
+	return true, nil, seq
 }
 
 func (s *desktop) isTimelineScrolling() bool {

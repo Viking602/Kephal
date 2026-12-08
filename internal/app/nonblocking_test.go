@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -116,21 +117,37 @@ func TestPanicInExecuteAndOrphanedCancelNeverLeakThreadLease(t *testing.T) {
 	}
 
 	// 3. Orphaned active run (e.g., Claimed in DB without an active worker) is immediately force-aborted by run.cancel.
-	var r3 domain.Run
-	_, err = db.Command(ctx, domain.ID(), "enq-orphan", func(c *store.Command) (any, error) {
-		res, cerr := c.Enqueue(th.ID, "orphan", "check", false)
-		r3 = res
-		return res, cerr
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Pause scheduler from claiming or simulate an orphaned lease by claiming when stopping is temporarily set,
-	// or claim directly after ensuring no worker owns it:
+	// Pause the scheduler before enqueuing so only the test claims the run. A
+	// scheduler pass that read stopping=false before this point can still take
+	// the first run; then wait for it to settle and enqueue again, which no
+	// scheduler pass can take any more.
 	application.mu.Lock()
 	application.stopping = true
 	application.mu.Unlock()
-	orphaned, _, err := db.Claim(ctx)
+	var r3, orphaned domain.Run
+	for attempt := 0; ; attempt++ {
+		_, err = db.Command(ctx, domain.ID(), "enq-orphan", func(c *store.Command) (any, error) {
+			res, cerr := c.Enqueue(th.ID, "orphan", "check", false)
+			r3 = res
+			return res, cerr
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		orphaned, _, err = db.Claim(ctx)
+		if err == nil || attempt > 0 || !errors.Is(err, domain.ErrNotFound) {
+			break
+		}
+		deadline = time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			cur, rerr := db.Run(r3.ID)
+			leased, _ := db.IsLeased(th.ID)
+			if rerr == nil && cur.State == domain.Completed && !leased {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

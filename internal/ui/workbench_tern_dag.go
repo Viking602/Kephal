@@ -224,7 +224,15 @@ func (s *desktop) refreshTernStatus() {
 }
 
 func (s *desktop) refreshTernStatusForce(force bool) {
-	if s.writes == nil || !s.connected || s.workbench.ternLoading {
+	if s.writes == nil || !s.connected {
+		return
+	}
+	if s.workbench.ternLoading {
+		// The in-flight answer may predate what asked for this refresh (a PTY
+		// exit, a closed tab). Mark it stale so it is refetched on return.
+		if force {
+			s.workbench.ternStatusGen++
+		}
 		return
 	}
 	// Avoid spawning redundant `tern ls --json` subprocesses on rapid GUI <-> CLI switches

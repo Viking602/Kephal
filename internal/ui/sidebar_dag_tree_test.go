@@ -1,12 +1,18 @@
 package ui
 
 import (
+	"context"
+	"encoding/json"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"kephal/internal/app"
+	"kephal/internal/domain"
+	"kephal/internal/ipc"
 	"kephal/internal/store"
 	"kephal/internal/tern"
 )
@@ -375,4 +381,289 @@ func TestDesktopSidebarThreadGroupHasHistory(t *testing.T) {
 func hasExactText(tt *ui.Tester, s string) bool {
 	_, ok := tt.Find(s)
 	return ok
+}
+
+// A run started after the panel has loaded must show up without any other UI
+// action. The daemon writes DAGRunCreated and DAGRunUpdated a few milliseconds
+// apart, so the GUI's long poll wakes on the create alone and the update is
+// already behind the cutoff of the snapshot that follows.
+func TestSidebarShowsDAGRunCreatedAfterPanelLoaded(t *testing.T) {
+	s := dagTreeFixture()
+	d := &s.workbench.dag
+	smoke := store.DAGRunRecord{ID: "dag-smoke", WorkflowName: "sleep smoke", State: string(tern.RunCancelled), CallerKind: "cli", CallerPaneID: "cli:vpty-main:1"}
+	fresh := store.DAGRunRecord{ID: "dag-fresh", WorkflowName: "黑盒测试", State: string(tern.RunRunning), CallerKind: "cli", CallerPaneID: "cli:vpty-main:1"}
+	d.runs = nil
+	tabs := s.workbench.ternStatus.Tabs
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	listener, err := ipc.Listen(dir)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	log := []domain.Event{
+		{Seq: 11, Kind: "DAGRunCreated", Source: "dag", RunID: fresh.ID},
+		{Seq: 12, Kind: "DAGRunUpdated", Source: "dag", RunID: fresh.ID},
+	}
+	var mu sync.Mutex
+	maxSeq := int64(10)
+	start := make(chan struct{})
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = ipc.Serve(ctx, listener, func(rctx context.Context, req ipc.Request) (any, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Method {
+			case "snapshot":
+				return domain.Snapshot{CutoffSeq: maxSeq}, nil
+			case "tern.status":
+				return app.TernStatus{Tabs: tabs}, nil
+			case "dag.run.list":
+				if maxSeq > 10 {
+					return app.DAGRunListResult{Runs: []store.DAGRunRecord{fresh, smoke}}, nil
+				}
+				return app.DAGRunListResult{Runs: []store.DAGRunRecord{smoke}}, nil
+			case "events":
+				var p app.EventsParams
+				if err := json.Unmarshal(req.Params, &p); err != nil {
+					return nil, err
+				}
+				var out []domain.Event
+				for _, e := range log {
+					if e.Seq > p.After && e.Seq <= maxSeq {
+						out = append(out, e)
+					}
+				}
+				if len(out) > 0 {
+					return out, nil
+				}
+				mu.Unlock()
+				started := false
+				select {
+				case <-start:
+					started = true
+				case <-rctx.Done():
+				case <-time.After(20 * time.Millisecond):
+				}
+				mu.Lock()
+				if started && maxSeq == 10 {
+					// The poll wakes on the create's commit; the update commits right after.
+					maxSeq = 12
+					return log[:1], nil
+				}
+				return []domain.Event{}, nil
+			}
+			return nil, nil
+		})
+	}()
+
+	tt, post := newTesterWithPost(func() {
+		s.initViewReactive(ui.Current())
+		ui.Dynamic(func() {
+			_ = s.wbRx().dagRev.Get()
+			s.sidebarDAGCallerGroup(s.terminalSidebarDAGTree(), "cli:vpty-main", 10)
+		})
+	}, 280, 420)
+	s.ctx = ctx
+	s.client = ipc.Client{DataDir: dir}
+	s.ensure = func(context.Context) error { return nil }
+	s.changes = make(chan struct{}, 1)
+	s.writes = make(chan func(context.Context), 64)
+	s.postOverride = post
+	watched := make(chan struct{})
+	go s.writeLoop()
+	go func() {
+		defer close(watched)
+		s.watch()
+	}()
+	defer func() {
+		cancel()
+		_ = listener.Close()
+		<-watched
+		<-served
+		if s.layoutDone != nil {
+			<-s.layoutDone
+		}
+	}()
+
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s; runs=%+v texts=%v", what, d.runs, tt.Texts())
+			}
+			tt.Frame()
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waitFor("panel never loaded the cancelled smoke run", func() bool {
+		return tt.HasText("DAG 编排运行 · 0") && len(d.runs) == 1
+	})
+	close(start)
+	waitFor("run created after the panel loaded never appeared", func() bool {
+		return tt.HasText("DAG 编排运行 · 1")
+	})
+}
+
+// An update that lands while a DAG list refresh is in flight must not be
+// dropped: the in-flight list was read before the update, so the panel only
+// reaches the final state if a follow-up refresh runs.
+func TestSidebarAppliesDAGRunUpdateDuringInFlightRefresh(t *testing.T) {
+	s := dagTreeFixture()
+	d := &s.workbench.dag
+	run := store.DAGRunRecord{ID: "dag-a", WorkflowName: "黑盒测试", State: string(tern.RunRunning), CallerKind: "cli", CallerPaneID: "cli:vpty-main:1"}
+	d.runs = nil
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	listener, err := ipc.Listen(dir)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	var mu sync.Mutex
+	lists := 0
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = ipc.Serve(ctx, listener, func(_ context.Context, req ipc.Request) (any, error) {
+			if req.Method != "dag.run.list" {
+				return nil, nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			lists++
+			r := run
+			if lists > 1 {
+				r.State = string(tern.RunCompleted)
+			}
+			return app.DAGRunListResult{Runs: []store.DAGRunRecord{r}}, nil
+		})
+	}()
+	defer func() {
+		cancel()
+		_ = listener.Close()
+		<-served
+	}()
+
+	tt, post := newTesterWithPost(func() {
+		s.initViewReactive(ui.Current())
+		ui.Dynamic(func() {
+			_ = s.wbRx().dagRev.Get()
+			s.sidebarDAGCallerGroup(s.terminalSidebarDAGTree(), "cli:vpty-main", 10)
+		})
+	}, 280, 420)
+	s.ctx = ctx
+	s.client = ipc.Client{DataDir: dir}
+	s.writes = make(chan func(context.Context), 8)
+	s.postOverride = post
+	tt.Frame()
+
+	// The first list call is queued; the daemon reads the still-running run.
+	post(func() { s.refreshDAGRuns("") })
+	tt.Frame()
+	var inFlight func(context.Context)
+	select {
+	case inFlight = <-s.writes:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for dag.run.list")
+	}
+	// The run completes and its DAGRunUpdated arrives before that call returns.
+	post(func() { s.onDAGRunUpdated(run.ID) })
+	tt.Frame()
+	inFlight(ctx)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		select {
+		case fn := <-s.writes:
+			fn(ctx)
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if len(d.runs) != 1 || d.runs[0].State != string(tern.RunCompleted) || !tt.HasText("DAG 编排运行 · 0") {
+		t.Fatalf("panel kept the state read before the update; runs=%+v texts=%v", d.runs, tt.Texts())
+	}
+}
+
+// A terminal that exits while a tern.status call is in flight must leave the
+// sidebar: that call was answered before the exit, so a forced refresh asked
+// for in the meantime has to run once it returns.
+func TestTernStatusRefreshRequestedDuringInFlightCallIsNotDropped(t *testing.T) {
+	s := dagTreeFixture()
+	tabs := s.workbench.ternStatus.Tabs
+	gone := app.TernTab{BlockID: "vpty-exited", Title: "已退出终端", AgentKind: "shell", Live: true}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	listener, err := ipc.Listen(dir)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	var mu sync.Mutex
+	calls := 0
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = ipc.Serve(ctx, listener, func(_ context.Context, req ipc.Request) (any, error) {
+			if req.Method != "tern.status" {
+				return nil, nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			calls++
+			if calls == 1 {
+				return app.TernStatus{Tabs: append(slices.Clone(tabs), gone)}, nil
+			}
+			return app.TernStatus{Tabs: tabs}, nil
+		})
+	}()
+	defer func() {
+		cancel()
+		_ = listener.Close()
+		<-served
+	}()
+
+	tt, post := newTesterWithPost(func() { s.initViewReactive(ui.Current()) }, 280, 420)
+	s.ctx = ctx
+	s.client = ipc.Client{DataDir: dir}
+	s.writes = make(chan func(context.Context), 8)
+	s.postOverride = post
+	tt.Frame()
+
+	post(func() { s.refreshTernStatusForce(true) })
+	tt.Frame()
+	var inFlight func(context.Context)
+	select {
+	case inFlight = <-s.writes:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for tern.status")
+	}
+	// The PTY exits while the call is in flight, and the exit handler asks for
+	// a refresh. The daemon had already read the tab as live.
+	post(func() { s.refreshTernStatus() })
+	tt.Frame()
+	inFlight(ctx)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		select {
+		case fn := <-s.writes:
+			fn(ctx)
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	for _, tb := range s.terminalSidebarDAGTree().topTabs {
+		if tb.BlockID == gone.BlockID {
+			t.Fatalf("exited terminal still in the sidebar; tern.status calls=%d tabs=%+v", calls, s.workbench.ternStatus.Tabs)
+		}
+	}
 }

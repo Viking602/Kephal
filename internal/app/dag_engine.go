@@ -81,6 +81,23 @@ func isRetryableNodeError(err error) bool {
 	return errors.As(err, &re)
 }
 
+// dagNodeAuthError marks an agent node that stopped because its runtime lost
+// its login (expired OAuth, signed out, account verification). Instead of
+// failing, the run is parked as interrupted, like after a daemon restart, so
+// `kephal flow resume --retry-interrupted` re-runs the node after a re-login.
+type dagNodeAuthError struct {
+	Err error
+}
+
+func (e dagNodeAuthError) Error() string { return e.Err.Error() }
+
+func (e dagNodeAuthError) Unwrap() error { return e.Err }
+
+func isAuthNodeError(err error) bool {
+	var ae dagNodeAuthError
+	return errors.As(err, &ae)
+}
+
 // nodeRunner executes a single node attempt and returns selected output ports,
 // a concise summary, optional artifact paths, or an error.
 type nodeRunner interface {
@@ -478,7 +495,7 @@ func (e *dagEngine) StartRun(ctx context.Context, spec dagRunStartSpec) (store.D
 	}
 
 	ctrl := e.newController(runRec, spec.Workflow, props, spec.Depth)
-	ctrl.writeRunJSON(runRec, nil)
+	e.writeRunJSON(runRec)
 	writeDAGCallerFile(runDir, spec.Caller)
 
 	e.mu.Lock()
@@ -608,7 +625,7 @@ func (e *dagEngine) CancelRun(ctx context.Context, dagRunID, reason string) (sto
 	snap.Run.Error = formatDAGError("cancelled", reason)
 	snap.Run.UpdatedAt = now
 	snap.Run.EndedAt = &ended
-	if err := e.app.db.UpdateDAGRun(ctx, snap.Run); err != nil {
+	if err := e.updateDAGRun(ctx, snap.Run); err != nil {
 		return store.DAGRunSnapshot{}, err
 	}
 	return e.app.db.GetDAGRun(ctx, dagRunID)
@@ -700,13 +717,9 @@ func (e *dagEngine) ResumeRun(ctx context.Context, dagRunID string, opts DAGResu
 		return snap, nil
 	}
 
-	var wf tern.ResolvedWorkflow
-	if err := json.Unmarshal([]byte(snap.Run.SnapshotJSON), &wf); err != nil {
+	wf, props, err := dagRunWorkflowAndProps(snap.Run)
+	if err != nil {
 		return store.DAGRunSnapshot{}, err
-	}
-	props := map[string]string{}
-	if strings.TrimSpace(snap.Run.PropsJSON) != "" {
-		_ = json.Unmarshal([]byte(snap.Run.PropsJSON), &props)
 	}
 
 	if st == tern.RunInterrupted && !opts.RetryInterrupted {
@@ -781,7 +794,7 @@ func (e *dagEngine) ResumeRun(ctx context.Context, dagRunID string, opts DAGResu
 		runRec.Error = ""
 		runRec.EndedAt = nil
 		runRec.UpdatedAt = now
-		if err := e.app.db.CommitDAGStep(ctx, store.DAGStepMutation{
+		if err := e.commitDAGStep(ctx, store.DAGStepMutation{
 			DAGRunID:       dagRunID,
 			Run:            &runRec,
 			NodeStates:     updatedNodes,
@@ -981,6 +994,11 @@ func (c *dagRunController) run(sendInitialStart bool) {
 					return
 				}
 
+			case "node_auth_lost":
+				// Park the whole run; returning stops every sibling attempt.
+				c.interruptForAuth(ev)
+				return
+
 			case "human_resolved":
 				snap, err := c.engine.app.db.GetDAGRun(c.engine.ctx, c.runID)
 				if err != nil {
@@ -1080,6 +1098,39 @@ func (c *dagRunController) run(sendInitialStart bool) {
 	}
 }
 
+// interruptForAuth parks the run as interrupted after ev's node lost its
+// runtime login. The node and every sibling that was running or queued become
+// interrupted with their attempts closed, which is the state a daemon restart
+// leaves, so `kephal flow resume --retry-interrupted` re-runs exactly them.
+func (c *dagRunController) interruptForAuth(ev dagControllerEvent) {
+	ctx := c.engine.ctx
+	snap, err := c.engine.app.db.GetDAGRun(ctx, c.runID)
+	if err != nil {
+		slog.Error("dag engine load snapshot failed", "run_id", c.runID, "error", err)
+		return
+	}
+	now := c.engine.now().Unix()
+	var nodes []store.DAGNodeStateRecord
+	for _, ns := range snap.Nodes {
+		if ns.NodeID == ev.nodeID || ns.State == string(tern.NodeRunning) || ns.State == string(tern.NodeReady) {
+			nodes = append(nodes, ns)
+		}
+	}
+	finish := interruptRunningAttempts(snap, fmt.Sprintf("interrupted: node %q lost its runtime login", ev.nodeID), now)
+	for i, fin := range finish {
+		if fin.NodeID == ev.nodeID && fin.Attempt == ev.attempt {
+			finish[i].Summary = truncateDAGSummary(ev.summary, dagNodeSummaryMaxRunes)
+			finish[i].OutputRel, finish[i].Error, finish[i].DurationMs = ev.outputRel, ev.reason, ev.durationMs
+		}
+	}
+	errText := formatDAGError("auth_expired", fmt.Sprintf(
+		"node %q lost its runtime login: %s. Log in again (e.g. /login), then run `kephal flow resume %s --retry-interrupted`",
+		ev.nodeID, ev.reason, c.runID))
+	if err := c.engine.parkDAGRunInterrupted(ctx, snap.Run, errText, nodes, finish, now); err != nil {
+		slog.Error("dag engine commit auth interrupt failed", "run_id", c.runID, "error", err)
+	}
+}
+
 func (c *dagRunController) applyAndDispatch(ev tern.SchedEvent, finishes []store.DAGAttemptFinish, meta map[string]dagNodePersistMeta) bool {
 	snap, err := c.engine.app.db.GetDAGRun(c.engine.ctx, c.runID)
 	if err != nil {
@@ -1095,12 +1146,7 @@ func (c *dagRunController) applyAndDispatch(ev tern.SchedEvent, finishes []store
 		runSummary = summarizeDAGCompletion(c.wf, snap, nextState, meta)
 	}
 	mut := dagStepMutationFromAdvance(snap, c.wf, nextState, effects, finishes, meta, runSummary, nowUnix)
-	if nextState.State.IsTerminal() && mut.Run != nil {
-		// Flush terminal run.json before CommitDAGStep wakes waiting callers so
-		// blackboard details are guaranteed up-to-date when dag.run.wait returns.
-		c.writeRunJSON(*mut.Run, nil)
-	}
-	if err := c.engine.app.db.CommitDAGStep(c.engine.ctx, mut); err != nil {
+	if err := c.engine.commitDAGStep(c.engine.ctx, mut); err != nil {
 		slog.Error("dag engine commit step failed", "run_id", c.runID, "error", err)
 		return true
 	}
@@ -1251,12 +1297,16 @@ func (c *dagRunController) launchNodeAttempt(eff tern.SchedEffect) {
 		}
 
 		if runErr != nil {
+			state, kind := "failed", "node_failed"
+			if isAuthNodeError(runErr) {
+				state, kind = string(tern.NodeInterrupted), "node_auth_lost"
+			}
 			_ = writeAttemptResultJSON(attemptDir, dagAttemptResultFile{
 				DAGRunID:   c.runID,
 				NodeID:     rn.ID,
 				Attempt:    eff.Attempt,
 				Iteration:  eff.Iteration,
-				State:      "failed",
+				State:      state,
 				Summary:    summary,
 				OutputRel:  outputRel,
 				Error:      runErr.Error(),
@@ -1264,7 +1314,7 @@ func (c *dagRunController) launchNodeAttempt(eff tern.SchedEffect) {
 			})
 			select {
 			case c.evCh <- dagControllerEvent{
-				kind:       "node_failed",
+				kind:       kind,
 				nodeID:     rn.ID,
 				attempt:    eff.Attempt,
 				iteration:  eff.Iteration,
@@ -1319,21 +1369,44 @@ func updateNodeSummaryRecord(snap store.DAGRunSnapshot, nodeID, summary string, 
 	return nil
 }
 
-func (c *dagRunController) writeRunJSON(run store.DAGRunRecord, warnings []string) {
+// dagRunWorkflowAndProps decodes the workflow snapshot and run props stored on
+// a run record.
+func dagRunWorkflowAndProps(run store.DAGRunRecord) (tern.ResolvedWorkflow, map[string]string, error) {
+	var wf tern.ResolvedWorkflow
+	if err := json.Unmarshal([]byte(run.SnapshotJSON), &wf); err != nil {
+		return wf, nil, err
+	}
+	props := map[string]string{}
+	if strings.TrimSpace(run.PropsJSON) != "" {
+		_ = json.Unmarshal([]byte(run.PropsJSON), &props)
+	}
+	return wf, props, nil
+}
+
+// commitDAGStep commits a run step and, when it carries the run record,
+// mirrors it to <run_dir>/run.json first, so the file always matches
+// `kephal flow status` by the time waiting callers wake up.
+func (e *dagEngine) commitDAGStep(ctx context.Context, mut store.DAGStepMutation) error {
+	if mut.Run != nil {
+		e.writeRunJSON(*mut.Run)
+	}
+	return e.app.db.CommitDAGStep(ctx, mut)
+}
+
+// updateDAGRun is commitDAGStep for a run-record-only change.
+func (e *dagEngine) updateDAGRun(ctx context.Context, run store.DAGRunRecord) error {
+	e.writeRunJSON(run)
+	return e.app.db.UpdateDAGRun(ctx, run)
+}
+
+// writeRunJSON mirrors run to <run_dir>/run.json, with the isolation state
+// and warnings computed the same way `kephal flow status` reports them.
+func (e *dagEngine) writeRunJSON(run store.DAGRunRecord) {
 	if strings.TrimSpace(run.RunDir) == "" {
 		return
 	}
-	isolation := "standard"
-	if c.engine != nil && c.engine.app != nil {
-		var isoWarn []string
-		isolation, isoWarn = c.engine.app.dagIsolation(c.wf, run.Cwd)
-		warnings = append(warnings, isoWarn...)
-	} else if c.wf.HasDegradedIsolation() {
-		isolation = "degraded"
-		if len(warnings) == 0 {
-			warnings = []string{"container/deny isolation degraded: executed on host"}
-		}
-	}
+	wf, props, _ := dagRunWorkflowAndProps(run)
+	isolation, warnings := e.app.dagIsolation(wf, run.Cwd)
 	var ports []string
 	if strings.TrimSpace(run.TerminalPortsJSON) != "" {
 		_ = json.Unmarshal([]byte(run.TerminalPortsJSON), &ports)
@@ -1348,7 +1421,7 @@ func (c *dagRunController) writeRunJSON(run store.DAGRunRecord, warnings []strin
 		WorkflowID:    run.WorkflowID,
 		WorkflowName:  run.WorkflowName,
 		Goal:          run.Goal,
-		Props:         c.props,
+		Props:         props,
 		Cwd:           run.Cwd,
 		State:         run.State,
 		TerminalPorts: ports,
@@ -1360,7 +1433,7 @@ func (c *dagRunController) writeRunJSON(run store.DAGRunRecord, warnings []strin
 		UpdatedAt:     run.UpdatedAt,
 		EndedAt:       run.EndedAt,
 		DurationMs:    durMs,
-		Snapshot:      c.wf,
+		Snapshot:      wf,
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

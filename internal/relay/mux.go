@@ -1,9 +1,11 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
+	"sync"
 
 	"github.com/MoeForge/moego/json"
 )
@@ -176,6 +178,83 @@ type VirtualWebSocket interface {
 	OnMessage(fn func(data []byte, isBinary bool))
 	OnClose(fn func(code int, reason string))
 	OnError(fn func(err error))
+}
+
+// maxPendingWSMessages bounds how many frames a virtual WebSocket keeps while
+// no OnMessage handler is registered yet.
+const maxPendingWSMessages = 256
+
+type pendingWSMessage struct {
+	data     []byte
+	isBinary bool
+}
+
+// virtualWSListeners holds the listeners shared by both ends of a virtual
+// WebSocket. The opening side learns the socket is open before the other
+// side's code has had a chance to call OnMessage, so frames that arrive with
+// no message handler are kept and replayed, in order, to the first one.
+type virtualWSListeners struct {
+	deliverMu sync.Mutex // serialises handler calls with the first-handler replay
+
+	mu            sync.Mutex
+	msgHandlers   []func([]byte, bool)
+	closeHandlers []func(int, string)
+	errHandlers   []func(error)
+	pending       []pendingWSMessage
+}
+
+func (l *virtualWSListeners) OnMessage(fn func([]byte, bool)) {
+	l.mu.Lock()
+	if len(l.msgHandlers) > 0 {
+		l.msgHandlers = append(l.msgHandlers, fn)
+		l.mu.Unlock()
+		return
+	}
+	l.mu.Unlock()
+	// No handler yet, so no delivery is running a handler that could be
+	// calling OnMessage while it holds deliverMu.
+	l.deliverMu.Lock()
+	defer l.deliverMu.Unlock()
+	l.mu.Lock()
+	l.msgHandlers = append(l.msgHandlers, fn)
+	pending := l.pending
+	l.pending = nil
+	l.mu.Unlock()
+	for _, m := range pending {
+		fn(m.data, m.isBinary)
+	}
+}
+
+func (l *virtualWSListeners) OnClose(fn func(int, string)) {
+	l.mu.Lock()
+	l.closeHandlers = append(l.closeHandlers, fn)
+	l.mu.Unlock()
+}
+
+func (l *virtualWSListeners) OnError(fn func(error)) {
+	l.mu.Lock()
+	l.errHandlers = append(l.errHandlers, fn)
+	l.mu.Unlock()
+}
+
+// deliverMessage hands one received frame to the message handlers, or keeps
+// it until the first handler is registered.
+func (l *virtualWSListeners) deliverMessage(data []byte, isBinary bool) {
+	l.deliverMu.Lock()
+	defer l.deliverMu.Unlock()
+	l.mu.Lock()
+	if len(l.msgHandlers) == 0 {
+		if len(l.pending) < maxPendingWSMessages {
+			l.pending = append(l.pending, pendingWSMessage{data: bytes.Clone(data), isBinary: isBinary})
+		}
+		l.mu.Unlock()
+		return
+	}
+	handlers := append(([]func([]byte, bool))(nil), l.msgHandlers...)
+	l.mu.Unlock()
+	for _, fn := range handlers {
+		fn(data, isBinary)
+	}
 }
 
 // VirtualStream represents a bidirectional E2EE byte stream on a named channel.

@@ -78,11 +78,7 @@ type clientVirtualWS struct {
 	client *KephalRelayClient
 	openCh chan error
 	closed atomic.Bool
-
-	mu            sync.Mutex
-	msgHandlers   []func([]byte, bool)
-	closeHandlers []func(int, string)
-	errHandlers   []func(error)
+	virtualWSListeners
 }
 
 func (w *clientVirtualWS) ID() string   { return w.id }
@@ -110,24 +106,6 @@ func (w *clientVirtualWS) Close(code int, reason string) error {
 	delete(w.client.virtualWS, w.id)
 	w.client.mu.Unlock()
 	return w.client.sendMux(MuxWSClose, map[string]any{"id": w.id, "code": SanitizeCloseCode(code), "reason": reason}, nil)
-}
-
-func (w *clientVirtualWS) OnMessage(fn func([]byte, bool)) {
-	w.mu.Lock()
-	w.msgHandlers = append(w.msgHandlers, fn)
-	w.mu.Unlock()
-}
-
-func (w *clientVirtualWS) OnClose(fn func(int, string)) {
-	w.mu.Lock()
-	w.closeHandlers = append(w.closeHandlers, fn)
-	w.mu.Unlock()
-}
-
-func (w *clientVirtualWS) OnError(fn func(error)) {
-	w.mu.Lock()
-	w.errHandlers = append(w.errHandlers, fn)
-	w.mu.Unlock()
 }
 
 type clientVirtualStream struct {
@@ -900,13 +878,7 @@ func (c *KephalRelayClient) dispatchMuxFrame(frame MuxFrame) {
 		if st == nil || st.closed.Load() {
 			return
 		}
-		isBin := headerBool(hdr, "binary")
-		st.mu.Lock()
-		handlers := append(([]func([]byte, bool))(nil), st.msgHandlers...)
-		st.mu.Unlock()
-		for _, fn := range handlers {
-			fn(frame.Payload, isBin)
-		}
+		st.deliverMessage(frame.Payload, headerBool(hdr, "binary"))
 
 	case MuxWSClose:
 		c.mu.Lock()
