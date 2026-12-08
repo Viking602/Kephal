@@ -90,10 +90,10 @@ type App struct {
 	autoMagpieSync    bool
 	lastMagpieSync    time.Time
 	magpieDetector    func(context.Context, string, []string) MagpieStatus
-	ghViewerMu        sync.Mutex
-	ghViewerLogin     string
-	ghViewerAt        time.Time
-	ghViewerLoading   bool
+	ghViewerMu    sync.Mutex
+	ghViewerLogin string
+	ghViewerAt    time.Time
+	ghViewerDone  chan struct{}
 	retryBackoffs     []time.Duration // optional override for tests; nil uses defaultAutoRetryBackoffs
 	silentRetryDelays []time.Duration // optional override for tests; nil uses defaultSilentRetryBackoffs
 
@@ -727,6 +727,14 @@ func (a *App) activeClientCount() int {
 }
 
 func (a *App) connectInfo(ctx context.Context) (ConnectInfo, error) {
+	return a.connectInfoMode(ctx, false)
+}
+
+func (a *App) connectInfoStrict(ctx context.Context) (ConnectInfo, error) {
+	return a.connectInfoMode(ctx, true)
+}
+
+func (a *App) connectInfoMode(ctx context.Context, strictDAGCount bool) (ConnectInfo, error) {
 	a.installer.mu.Lock()
 	jobs := len(a.installer.cancels)
 	a.installer.mu.Unlock()
@@ -740,9 +748,12 @@ func (a *App) connectInfo(ctx context.Context) (ConnectInfo, error) {
 	if a.db != nil {
 		n, err := a.db.CountActiveDAGRuns(ctx)
 		if err != nil {
-			return ConnectInfo{}, err
+			if strictDAGCount {
+				return ConnectInfo{}, err
+			}
+		} else {
+			dagRuns = n
 		}
-		dagRuns = n
 	}
 	return ConnectInfo{
 		Version:         buildinfo.Version(),
@@ -798,7 +809,7 @@ func (a *App) prepareRestart(ctx context.Context, p PrepareRestartParams) (bool,
 		return false, nil
 	}
 	defer a.restartGate.Unlock()
-	info, err := a.connectInfo(ctx)
+	info, err := a.connectInfoStrict(ctx)
 	if err != nil || info.HasWork() {
 		return false, err
 	}

@@ -1642,7 +1642,11 @@ func (s *desktop) nebulaSessionRow(threadID string, query func() string) {
 						})
 
 						items := func() []overlay.MenuItem {
-							return s.threadMenuItems(lookupThread(), rowMeta.Peek().rawBranch, false)
+							_ = rx.language.Get()
+							_ = rx.filterProject.Get()
+							_ = rx.prefsRev.Get()
+							m := rowMeta.Get()
+							return s.threadMenuItems(lookupThread(), m.rawBranch, false)
 						}
 						liquidDropdownMenu("more-menu-"+threadID, moreOpen, items, s.pal, s.themeWaveActive, func(tr ui.Element) {
 							tr.Label(s.trSig("More actions")).Style(
@@ -1674,7 +1678,7 @@ func (s *desktop) nebulaSessionRow(threadID string, query func() string) {
 						}, func(key string) {
 							lastActionAt = time.Now()
 							if curT := lookupThread(); curT.ID != "" {
-								s.handleThreadMenu(key, curT, rowMeta.Peek().rawBranch, false)
+								s.handleThreadMenu(key, curT, s.threadRawBranch(curT), false)
 							}
 						})
 					})

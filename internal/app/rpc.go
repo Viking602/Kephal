@@ -166,19 +166,36 @@ func params[T any](req ipc.Request) (T, error) {
 	return p, nil
 }
 
+// rpcAdmitsWork reports whether an RPC can start long-lived work tracked by
+// ConnectInfo.HasWork (agent runs, DAG runs, terminals, or background jobs).
+// Only these handlers hold restartGate.RLock so in-flight read/query RPCs never
+// starve prepareRestart's non-blocking TryLock.
+func rpcAdmitsWork(method string) bool {
+	switch method {
+	case "run.send", "run.steer", "run.check", "run.browser", "run.promote",
+		"task.delegate", "task.accept",
+		"tool.subagent_start", "tool.subagent_followup",
+		"dag.run.start", "dag.run.resume", "dag.run.resolve", "dag.node.launch", "dag.node.open_terminal",
+		"board.launch_tern", "board.launch_dag",
+		"tern.spawn", "tern.reopen", "tern.relaunch", "tern.pty.attach", "terminal.attach",
+		"runtime.install", "runtime.auth.login", "providers.oauth.start",
+		"updater.download", "browser.install", "computer.install", "computer.update":
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *App) Handle(ctx context.Context, req ipc.Request) (any, error) {
 	a.touchActivity()
-	switch req.Method {
-	case "daemon.prepare_restart":
+	if req.Method == "daemon.prepare_restart" {
 		p, err := params[PrepareRestartParams](req)
 		if err != nil {
 			return false, err
 		}
 		return a.prepareRestart(ctx, p)
-	case "events", "ping", "shutdown", "snapshot", "probe", "settings.get",
-		"tern.status", "providers.quotas", "providers.oauth.status", "runtime.install.status", "runtime.auth.status", "dag.run.list", "storage.stats", "updater.status":
-		// Passive subscriptions and status probes are free to reconnect during a swap.
-	default:
+	}
+	if rpcAdmitsWork(req.Method) {
 		// An idle check and the start of new work must not pass one another.
 		a.restartGate.RLock()
 		defer a.restartGate.RUnlock()

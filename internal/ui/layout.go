@@ -2084,23 +2084,13 @@ func (s *desktop) sidebar(compact bool) {
 											})
 										}
 									})
-									type sbRunCardKey struct {
-										id      string
-										title   string
-										runtime string
-									}
-									runningKeysMemo := ui.NewMemoFunc(func() []sbRunCardKey {
-										ths := inboxMemo.Get().running
-										out := make([]sbRunCardKey, len(ths))
-										for i, th := range ths {
-											out[i] = sbRunCardKey{id: th.ID, title: th.Title, runtime: th.Runtime}
-										}
-										return out
+									runningIDsMemo := ui.NewMemoFunc(func() []string {
+										return threadIDsOf(inboxMemo.Get().running)
 									}, slices.Equal)
-									ui.For(runningKeysMemo, func(k sbRunCardKey) string {
-										return k.id
-									}, func(k sbRunCardKey) {
-										if thread, ok := s.thread(k.id); ok {
+									ui.For(runningIDsMemo, func(id string) string {
+										return id
+									}, func(threadID string) {
+										if thread, ok := s.thread(threadID); ok {
 											s.sidebarRunningCard(s.palPeek(), thread, c.Now())
 										}
 									})
@@ -3208,25 +3198,35 @@ func (s *desktop) splitInboxThreads(query string) (active, settled []domain.Thre
 	return active, settled
 }
 
+func (s *desktop) threadRawBranch(t domain.Thread) string {
+	if b := strings.TrimSpace(t.Branch); b != "" {
+		return b
+	}
+	return strings.TrimSpace(s.projectFor(t.ProjectID).Branch)
+}
+
 func (s *desktop) threadContextMenu(target ui.Element, t domain.Thread, branch string, settled bool) {
 	rx := s.rxInit()
 	threadID := t.ID
-	curThread := func() domain.Thread {
+	curThreadAndBranch := func() (domain.Thread, string) {
 		if live, ok := s.thread(threadID); ok {
-			return live
+			return live, s.threadRawBranch(live)
 		}
-		return t
+		return t, branch
 	}
 	items := func() []overlay.MenuItem {
 		_ = rx.language.Get()
+		_ = rx.threads.Get()
 		_ = rx.projects.Get()
 		_ = rx.filterProject.Get()
 		_ = rx.prefsRev.Get()
 		_ = rx.titleGenRev.Get()
-		return s.threadMenuItems(curThread(), branch, settled)
+		cur, curBranch := curThreadAndBranch()
+		return s.threadMenuItems(cur, curBranch, settled)
 	}
 	liquidContextMenu(target, items, s.pal, s.themeWaveActive, func(key string) {
-		s.handleThreadMenu(key, curThread(), branch, settled)
+		cur, curBranch := curThreadAndBranch()
+		s.handleThreadMenu(key, cur, curBranch, settled)
 	})
 }
 
@@ -3383,6 +3383,8 @@ func (s *desktop) sessionCard(threadID string) {
 		title     string
 		branch    string
 		runtime   string
+		model     string
+		effort    domain.EffortLevel
 		taskID    string
 	} {
 		_ = rx.threads.Get()
@@ -3392,8 +3394,10 @@ func (s *desktop) sessionCard(threadID string) {
 			title     string
 			branch    string
 			runtime   string
+			model     string
+			effort    domain.EffortLevel
 			taskID    string
-		}{projectID: t.ProjectID, title: t.Title, branch: t.Branch, runtime: t.Runtime, taskID: t.TaskID}
+		}{projectID: t.ProjectID, title: t.Title, branch: t.Branch, runtime: t.Runtime, model: t.Model, effort: t.Effort, taskID: t.TaskID}
 	})
 	selected := ui.NewMemo(func() bool {
 		return rx.selectedSel.Is(threadID) && !rx.composingNew.Get() && rx.workbenchMode.Get() == workbenchSessions
@@ -3511,6 +3515,8 @@ func (s *desktop) sessionCard(threadID string) {
 						ui.Dynamic(func() {
 							p := s.pal()
 							_ = rx.runsRev.Get()
+							_ = rx.settingsRev.Get()
+							_ = cardMeta.Get()
 							t := lookupThread()
 							cardMode := orbWorking
 							if activeRun, ok := s.active(threadID); ok {

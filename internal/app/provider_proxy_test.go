@@ -946,3 +946,189 @@ func TestRewriteResponsesToolImagesMultiTurnHistoryPreservesOrderAndUserImages(t
 		t.Fatalf("expected turn-2 normal user image preserved verbatim at index 5, got %#v", turn2User)
 	}
 }
+
+func TestProviderProxyStripsProxySecretsFromHeadersAndQuery(t *testing.T) {
+	home := t.TempDir()
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"OPENAI_API_KEY":"real_codex_key"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	type seenReq struct {
+		path      string
+		rawQuery  string
+		auth      string
+		xAPIKey   string
+		xGoogKey  string
+		proxyHdr  string
+	}
+	var mu sync.Mutex
+	var got []seenReq
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, seenReq{
+			path:     r.URL.Path,
+			rawQuery: r.URL.RawQuery,
+			auth:     r.Header.Get("Authorization"),
+			xAPIKey:  r.Header.Get("x-api-key"),
+			xGoogKey: r.Header.Get("x-goog-api-key"),
+			proxyHdr: r.Header.Get(proxyTokenHeader),
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	settings := domain.DefaultRuntimeSettings()
+	settings.Runtimes["codex"] = domain.RuntimeConfig{Env: []domain.EnvVar{{Key: "CODEX_HOME", Value: codexDir}}}
+	settings.ModelProviders = []domain.CustomModelProvider{
+		{
+			ID:       "acme",
+			Name:     "Acme API Key Provider",
+			Enabled:  true,
+			API:      domain.ProviderAPIOpenAIResponses,
+			BaseURL:  upstream.URL,
+			APIKey:   "real_provider_secret",
+			Agents:   []string{"codex", "dim", "claude"},
+		},
+	}
+
+	px, err := newProviderProxy(func() domain.RuntimeSettings { return settings.Clone() }, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer px.Close()
+	px.codexAPIUpstream = upstream.URL
+
+	tok := px.Token()
+	cases := []struct {
+		name      string
+		method    string
+		path      string
+		rawQuery  string
+		authHdr   string
+		body      string
+		wantAuth  string
+		wantQuery string
+	}{
+		{
+			name:      "codex_responses_compat_api_key_mode",
+			method:    http.MethodPost,
+			path:      "/_kephal/codex-provider/acme/responses",
+			rawQuery:  "key=" + tok + "&foo=bar",
+			authHdr:   "x-api-key",
+			body:      `{"model":"gpt-5.4","input":[]}`,
+			wantAuth:  "Bearer real_provider_secret",
+			wantQuery: "foo=bar",
+		},
+		{
+			name:      "custom_provider_api_key_mode",
+			method:    http.MethodPost,
+			path:      "/_kephal/provider/acme/anthropic/v1/messages",
+			rawQuery:  "key=" + tok + "&alt=sse",
+			authHdr:   "x-api-key",
+			body:      `{"model":"claude-sonnet"}`,
+			wantAuth:  "Bearer real_provider_secret",
+			wantQuery: "alt=sse",
+		},
+		{
+			name:      "dim_tier_api_key_mode",
+			method:    http.MethodPost,
+			path:      "/_kephal/dim-tier/acme/priority/v1/responses",
+			rawQuery:  "key=" + tok + "&trace=1",
+			authHdr:   "x-goog-api-key",
+			body:      `{"model":"gpt-5.4"}`,
+			wantAuth:  "Bearer real_provider_secret",
+			wantQuery: "trace=1",
+		},
+		{
+			name:      "codex_chat_non_responses_direct_forward",
+			method:    http.MethodGet,
+			path:      "/_kephal/codex-chat/acme/models",
+			rawQuery:  "key=" + tok + "&limit=5",
+			authHdr:   "x-goog-api-key",
+			wantAuth:  "Bearer real_provider_secret",
+			wantQuery: "limit=5",
+		},
+		{
+			name:      "pi_codex_bridge",
+			method:    http.MethodGet,
+			path:      "/_kephal/pi-codex/v1/models",
+			rawQuery:  "key=" + tok + "&keep=yes",
+			authHdr:   "x-api-key",
+			wantAuth:  "Bearer real_codex_key",
+			wantQuery: "keep=yes",
+		},
+		{
+			name:      "codex_responses_bridge",
+			method:    http.MethodPost,
+			path:      "/_kephal/codex-responses/responses",
+			rawQuery:  "key=" + tok + "&keep=yes",
+			authHdr:   "x-goog-api-key",
+			body:      `{"model":"gpt-5.4"}`,
+			wantAuth:  "Bearer real_codex_key",
+			wantQuery: "keep=yes",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			before := len(got)
+			mu.Unlock()
+
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			req, err := http.NewRequest(tc.method, px.BaseURL()+tc.path+"?"+tc.rawQuery, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(tc.authHdr, tok)
+			// Also attach the other key header to verify BOTH are stripped unconditionally.
+			req.Header.Set("x-api-key", tok)
+			req.Header.Set("x-goog-api-key", tok)
+
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			respBody, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status=%d body=%s", resp.StatusCode, respBody)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(got) != before+1 {
+				t.Fatalf("expected 1 upstream request, got %d", len(got)-before)
+			}
+			sr := got[before]
+			if sr.auth != tc.wantAuth {
+				t.Fatalf("upstream Authorization = %q, want %q", sr.auth, tc.wantAuth)
+			}
+			if sr.xAPIKey != "" || sr.xGoogKey != "" || sr.proxyHdr != "" {
+				t.Fatalf("proxy auth headers leaked upstream: x-api-key=%q x-goog-api-key=%q proxy=%q", sr.xAPIKey, sr.xGoogKey, sr.proxyHdr)
+			}
+			if strings.Contains(sr.rawQuery, tok) {
+				t.Fatalf("proxy token leaked in upstream query: %q", sr.rawQuery)
+			}
+			if sr.rawQuery != tc.wantQuery {
+				t.Fatalf("upstream query = %q, want %q", sr.rawQuery, tc.wantQuery)
+			}
+		})
+	}
+
+	// Malformed query containing the proxy secret must be dropped rather than forwarded raw.
+	if sq := px.sanitizeForwardQuery("key=" + tok + "&bad=%ZZ"); sq != "" {
+		t.Fatalf("expected malformed query containing proxy token to be dropped, got %q", sq)
+	}
+}

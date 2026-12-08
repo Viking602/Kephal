@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"kephal/internal/ipc"
@@ -531,5 +532,96 @@ func TestBuildSilentGHAndGitCommandsConfigureNonInteractiveEnv(t *testing.T) {
 		if got, ok := gitEnv[k]; !ok || got != want {
 			t.Fatalf("git env %s = %q (present=%v), want %q", k, got, ok, want)
 		}
+	}
+}
+
+func TestGitHubViewerLoginPopulatedOnFirstLoadAndCached(t *testing.T) {
+	a := &App{}
+	var viewerCalls atomic.Int32
+	withFakeGH(t, "acme/kephal", "main", func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
+		switch {
+		case len(args) >= 2 && args[0] == "api" && args[1] == "user":
+			viewerCalls.Add(1)
+			return []byte("octocat\n"), "", nil
+		case len(args) >= 2 && args[0] == "issue" && args[1] == "list":
+			return []byte(`[{"number": 1, "title": "First", "state": "OPEN", "author": {"login": "octocat"}, "url": "https://github.com/acme/kephal/issues/1"}]`), "", nil
+		case len(args) >= 2 && args[0] == "issue" && args[1] == "view":
+			return []byte(`{"number": 1, "title": "First", "body": "Body", "state": "OPEN", "author": {"login": "octocat"}, "url": "https://github.com/acme/kephal/issues/1"}`), "", nil
+		default:
+			return nil, "unexpected command", errors.New("unexpected")
+		}
+	})
+
+	listRaw, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.list", GitHubListParams{Repo: "acme/kephal"}))
+	if err != nil {
+		t.Fatalf("first issue list failed: %v", err)
+	}
+	list := listRaw.(GitHubIssueListResult)
+	if list.ViewerLogin != "octocat" {
+		t.Fatalf("expected ViewerLogin=octocat on very first load, got %q", list.ViewerLogin)
+	}
+	if got := viewerCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 gh api user call, got %d", got)
+	}
+
+	// Second list + detail must hit cache without spawning gh api user again.
+	list2Raw, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.list", GitHubListParams{Repo: "acme/kephal"}))
+	if err != nil {
+		t.Fatalf("second issue list failed: %v", err)
+	}
+	if list2Raw.(GitHubIssueListResult).ViewerLogin != "octocat" {
+		t.Fatalf("expected cached ViewerLogin=octocat on second list, got %q", list2Raw.(GitHubIssueListResult).ViewerLogin)
+	}
+	detRaw, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.detail", GitHubDetailParams{Repo: "acme/kephal", Number: 1}))
+	if err != nil {
+		t.Fatalf("issue detail failed: %v", err)
+	}
+	if detRaw.(GitHubIssueDetail).ViewerLogin != "octocat" {
+		t.Fatalf("expected cached ViewerLogin=octocat on issue detail, got %q", detRaw.(GitHubIssueDetail).ViewerLogin)
+	}
+	if got := viewerCalls.Load(); got != 1 {
+		t.Fatalf("expected viewer lookup to remain cached (1 call), got %d", got)
+	}
+	// REST fallback (ghBin == "") should still return any cached viewer login.
+	if got := a.cachedGitHubViewerLogin(context.Background(), "", ""); got != "octocat" {
+		t.Fatalf("expected cached viewer login when ghBin is empty, got %q", got)
+	}
+}
+
+func TestGitHubViewerLoginNegativeCachesFailure(t *testing.T) {
+	a := &App{}
+	var viewerCalls atomic.Int32
+	withFakeGH(t, "acme/kephal", "main", func(ctx context.Context, ghBin, cwd string, args ...string) ([]byte, string, error) {
+		switch {
+		case len(args) >= 2 && args[0] == "api" && args[1] == "user":
+			viewerCalls.Add(1)
+			return nil, "not logged in", errors.New("exit status 1")
+		case len(args) >= 2 && args[0] == "issue" && args[1] == "list":
+			return []byte(`[{"number": 1, "title": "First", "state": "OPEN", "author": {"login": "alice"}, "url": "https://github.com/acme/kephal/issues/1"}]`), "", nil
+		case len(args) >= 2 && args[0] == "issue" && args[1] == "view":
+			return []byte(`{"number": 1, "title": "First", "body": "Body", "state": "OPEN", "author": {"login": "alice"}, "url": "https://github.com/acme/kephal/issues/1"}`), "", nil
+		default:
+			return nil, "unexpected command", errors.New("unexpected")
+		}
+	})
+
+	for i := 0; i < 2; i++ {
+		raw, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.list", GitHubListParams{Repo: "acme/kephal"}))
+		if err != nil {
+			t.Fatalf("issue list #%d failed: %v", i+1, err)
+		}
+		if raw.(GitHubIssueListResult).ViewerLogin != "" {
+			t.Fatalf("expected empty ViewerLogin on failed lookup, got %q", raw.(GitHubIssueListResult).ViewerLogin)
+		}
+	}
+	detRaw, err := a.Handle(context.Background(), mustRPCReq(t, "github.issue.detail", GitHubDetailParams{Repo: "acme/kephal", Number: 1}))
+	if err != nil {
+		t.Fatalf("issue detail failed: %v", err)
+	}
+	if detRaw.(GitHubIssueDetail).ViewerLogin != "" {
+		t.Fatalf("expected empty ViewerLogin on issue detail after failure, got %q", detRaw.(GitHubIssueDetail).ViewerLogin)
+	}
+	if got := viewerCalls.Load(); got != 1 {
+		t.Fatalf("expected failed viewer lookup to be negative-cached (1 call), got %d", got)
 	}
 }

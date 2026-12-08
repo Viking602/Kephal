@@ -144,8 +144,8 @@ func (p *providerProxy) handleCodexResponsesCompatProxy(w http.ResponseWriter, r
 
 	subPath = "/" + strings.TrimLeft(subPath, "/")
 	targetURL := upstreamBase + subPath
-	if r.URL.RawQuery != "" {
-		targetURL += "?" + r.URL.RawQuery
+	if sq := p.sanitizeForwardQuery(r.URL.RawQuery); sq != "" {
+		targetURL += "?" + sq
 	}
 
 	buildUpstreamReq := func(ctx context.Context, body io.Reader, stripAcceptEncoding bool, auth resolvedUpstreamAuth) (*http.Request, error) {

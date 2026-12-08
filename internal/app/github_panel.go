@@ -1712,10 +1712,15 @@ func (a *App) githubIssueList(ctx context.Context, p GitHubListParams) (GitHubIs
 
 	if ghBin != "" {
 		ghCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		out, stderr, err := ghRunCmdFn(ghCtx, ghBin, rc.Dir,
+		defer cancel()
+		runCmd := ghRunCmdFn
+		viewerCh := make(chan string, 1)
+		go func() {
+			viewerCh <- a.cachedGitHubViewerLoginWithRunner(ghCtx, ghBin, rc.Dir, runCmd)
+		}()
+		out, stderr, err := runCmd(ghCtx, ghBin, rc.Dir,
 			"issue", "list", "-R", rc.RepoSlug, "--state", state, "--limit", strconv.Itoa(limit),
 			"--json", "number,title,state,author,url,updatedAt,createdAt,labels,assignees,comments")
-		cancel()
 		if err == nil {
 			var raw []struct {
 				Number    int       `json:"number"`
@@ -1769,7 +1774,7 @@ func (a *App) githubIssueList(ctx context.Context, p GitHubListParams) (GitHubIs
 					CommentsCount: len(it.Comments),
 				})
 			}
-			res.ViewerLogin = a.cachedGitHubViewerLogin(ghBin, rc.Dir)
+			res.ViewerLogin = <-viewerCh
 			res.Issues = issues
 			return res, nil
 		}
@@ -1858,6 +1863,7 @@ func (a *App) githubIssueList(ctx context.Context, p GitHubListParams) (GitHubIs
 			CommentsCount: it.Comments,
 		})
 	}
+	res.ViewerLogin = a.cachedGitHubViewerLogin(reqCtx, ghBin, rc.Dir)
 	res.Issues = issues
 	return res, nil
 }
@@ -1877,7 +1883,12 @@ func (a *App) githubIssueDetail(ctx context.Context, p GitHubDetailParams) (GitH
 
 	ghCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	out, stderr, err := ghRunCmdFn(ghCtx, ghBin, rc.Dir,
+	runCmd := ghRunCmdFn
+	viewerCh := make(chan string, 1)
+	go func() {
+		viewerCh <- a.cachedGitHubViewerLoginWithRunner(ghCtx, ghBin, rc.Dir, runCmd)
+	}()
+	out, stderr, err := runCmd(ghCtx, ghBin, rc.Dir,
 		"issue", "view", strconv.Itoa(p.Number), "-R", rc.RepoSlug,
 		"--json", "number,title,body,state,stateReason,closedAt,author,url,createdAt,updatedAt,labels,assignees,milestone,comments,reactionGroups")
 	if err != nil {
@@ -1995,39 +2006,71 @@ func (a *App) githubIssueDetail(ctx context.Context, p GitHubDetailParams) (GitH
 		StateReason: strings.ToUpper(strings.TrimSpace(raw.StateReason)),
 		ClosedAt:    raw.ClosedAt,
 		Reactions:   extractReactions(raw.ReactionGroups),
-		ViewerLogin: a.cachedGitHubViewerLogin(ghBin, rc.Dir),
+		ViewerLogin: <-viewerCh,
 		Comments:    comments,
 	}, nil
 }
 
-func (a *App) cachedGitHubViewerLogin(ghBin, dir string) string {
-	if a == nil || ghBin == "" {
+func (a *App) cachedGitHubViewerLogin(ctx context.Context, ghBin, dir string) string {
+	return a.cachedGitHubViewerLoginWithRunner(ctx, ghBin, dir, ghRunCmdFn)
+}
+
+func (a *App) cachedGitHubViewerLoginWithRunner(ctx context.Context, ghBin, dir string, runCmd func(context.Context, string, string, ...string) ([]byte, string, error)) string {
+	if a == nil {
 		return ""
 	}
+	const (
+		viewerSuccessTTL = 10 * time.Minute
+		viewerFailureTTL = time.Minute
+	)
 	a.ghViewerMu.Lock()
 	login := a.ghViewerLogin
-	stale := login == "" || time.Since(a.ghViewerAt) > 10*time.Minute
-	shouldFetch := a.db != nil && stale && !a.ghViewerLoading
-	if shouldFetch {
-		a.ghViewerLoading = true
+	if ghBin == "" || runCmd == nil {
+		a.ghViewerMu.Unlock()
+		return login
 	}
-	a.ghViewerMu.Unlock()
-
-	if shouldFetch {
+	ttl := viewerSuccessTTL
+	if login == "" {
+		ttl = viewerFailureTTL
+	}
+	if !a.ghViewerAt.IsZero() && time.Since(a.ghViewerAt) <= ttl {
+		a.ghViewerMu.Unlock()
+		return login
+	}
+	waitCh := a.ghViewerDone
+	if waitCh == nil {
+		waitCh = make(chan struct{})
+		a.ghViewerDone = waitCh
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			fetchCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			out, _, err := ghRunCmdFn(ctx, ghBin, dir, "api", "user", "--jq", ".login")
+			out, _, err := runCmd(fetchCtx, ghBin, dir, "api", "user", "--jq", ".login")
 			fetched := strings.TrimSpace(string(out))
 			a.ghViewerMu.Lock()
-			a.ghViewerLoading = false
 			a.ghViewerAt = time.Now()
 			if err == nil && fetched != "" && !strings.ContainsAny(fetched, " \t\r\n") {
 				a.ghViewerLogin = fetched
 			}
+			done := a.ghViewerDone
+			a.ghViewerDone = nil
 			a.ghViewerMu.Unlock()
+			if done != nil {
+				close(done)
+			}
 		}()
 	}
+	a.ghViewerMu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-waitCh:
+	case <-ctx.Done():
+	}
+	a.ghViewerMu.Lock()
+	login = a.ghViewerLogin
+	a.ghViewerMu.Unlock()
 	return login
 }
 

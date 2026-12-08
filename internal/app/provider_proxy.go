@@ -331,8 +331,8 @@ func (p *providerProxy) handlePiCodexProxy(w http.ResponseWriter, r *http.Reques
 	}
 
 	targetURL := targetBase + subPath
-	if r.URL.RawQuery != "" {
-		targetURL += "?" + r.URL.RawQuery
+	if sq := p.sanitizeForwardQuery(r.URL.RawQuery); sq != "" {
+		targetURL += "?" + sq
 	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
@@ -415,8 +415,8 @@ func (p *providerProxy) handleCodexResponsesProxy(w http.ResponseWriter, r *http
 	}
 
 	targetURL := targetBase + subPath
-	if r.URL.RawQuery != "" {
-		targetURL += "?" + r.URL.RawQuery
+	if sq := p.sanitizeForwardQuery(r.URL.RawQuery); sq != "" {
+		targetURL += "?" + sq
 	}
 
 	var bodyReader io.Reader = r.Body
@@ -526,8 +526,8 @@ func (p *providerProxy) handleDimTierProxy(w http.ResponseWriter, r *http.Reques
 
 	subPath = "/" + strings.TrimLeft(subPath, "/")
 	targetURL := strings.TrimRight(effURL, "/") + subPath
-	if r.URL.RawQuery != "" {
-		targetURL += "?" + r.URL.RawQuery
+	if sq := p.sanitizeForwardQuery(r.URL.RawQuery); sq != "" {
+		targetURL += "?" + sq
 	}
 
 	upAuth, authErr := p.resolveProviderUpstreamAuth(r.Context(), prov, settings.ConfigFor("dim").Env, "dim", "")
@@ -615,9 +615,9 @@ func (p *providerProxy) resolveProviderUpstreamAuth(ctx context.Context, prov do
 }
 
 func applyProviderUpstreamAuth(hdr http.Header, auth resolvedUpstreamAuth, prov domain.CustomModelProvider, targetURL string) {
+	hdr.Del("x-api-key")
+	hdr.Del("x-goog-api-key")
 	if auth.IsOAuth {
-		hdr.Del("x-api-key")
-		hdr.Del("x-goog-api-key")
 		if auth.Bearer != "" {
 			hdr.Set("Authorization", "Bearer "+auth.Bearer)
 		}
@@ -635,7 +635,8 @@ func applyProviderUpstreamAuth(hdr http.Header, auth resolvedUpstreamAuth, prov 
 		if kk == "" || vv == "" {
 			continue
 		}
-		if auth.IsOAuth && (strings.EqualFold(kk, "authorization") || strings.EqualFold(kk, "x-opencode-org-id")) {
+		if auth.IsOAuth && (strings.EqualFold(kk, "authorization") || strings.EqualFold(kk, "x-opencode-org-id") ||
+			strings.EqualFold(kk, "x-api-key") || strings.EqualFold(kk, "x-goog-api-key")) {
 			continue
 		}
 		if !auth.IsOAuth && auth.Bearer != "" && strings.EqualFold(kk, "authorization") {
@@ -722,17 +723,8 @@ func (p *providerProxy) handleCustomProviderProxy(w http.ResponseWriter, r *http
 
 	subPath = "/" + strings.TrimLeft(subPath, "/")
 	targetURL := upstreamBase + subPath
-	if r.URL.RawQuery != "" {
-		if q, err := url.ParseQuery(r.URL.RawQuery); err == nil {
-			if qk := strings.TrimSpace(q.Get("key")); qk != "" && subtle.ConstantTimeCompare([]byte(qk), []byte(p.token)) == 1 {
-				q.Del("key")
-			}
-			if encoded := q.Encode(); encoded != "" {
-				targetURL += "?" + encoded
-			}
-		} else {
-			targetURL += "?" + r.URL.RawQuery
-		}
+	if sq := p.sanitizeForwardQuery(r.URL.RawQuery); sq != "" {
+		targetURL += "?" + sq
 	}
 
 	upAuth, authErr := p.resolveProviderUpstreamAuth(r.Context(), prov, nil, "", "")
@@ -842,8 +834,8 @@ func (p *providerProxy) handleCodexChatBridge(w http.ResponseWriter, r *http.Req
 
 	// Non-responses paths (e.g. GET /models) forward directly with provider credentials.
 	targetURL := upstreamBase + subPath
-	if r.URL.RawQuery != "" {
-		targetURL += "?" + r.URL.RawQuery
+	if sq := p.sanitizeForwardQuery(r.URL.RawQuery); sq != "" {
+		targetURL += "?" + sq
 	}
 	sendDirect := func(auth resolvedUpstreamAuth) (*http.Response, error) {
 		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
@@ -1662,13 +1654,45 @@ func translateChatJSONToResponsesJSON(raw []byte, fallbackModel string) ([]byte,
 	return json.Marshal(resp)
 }
 
+// sanitizeForwardQuery removes any `key` query parameter carrying the local
+// proxy bearer token so proxy authentication secrets are never forwarded upstream.
+func (p *providerProxy) sanitizeForwardQuery(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		if p != nil && p.token != "" && (strings.Contains(rawQuery, p.token) || strings.Contains(rawQuery, url.QueryEscape(p.token))) {
+			return ""
+		}
+		return rawQuery
+	}
+	if p != nil && p.token != "" {
+		if vals, ok := q["key"]; ok {
+			kept := vals[:0]
+			for _, v := range vals {
+				if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(v)), []byte(p.token)) == 1 {
+					continue
+				}
+				kept = append(kept, v)
+			}
+			if len(kept) == 0 {
+				q.Del("key")
+			} else {
+				q["key"] = kept
+			}
+		}
+	}
+	return q.Encode()
+}
+
 func copySafeForwardHeaders(dst, src http.Header) {
 	for k, vals := range src {
 		low := strings.ToLower(k)
 		switch low {
 		case "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
 			"te", "trailers", "transfer-encoding", "upgrade", "content-length",
-			"authorization", "x-kephal-proxy-token", "chatgpt-account-id":
+			"authorization", "x-api-key", "x-goog-api-key", "x-kephal-proxy-token", "chatgpt-account-id":
 			continue
 		}
 		for _, v := range vals {
