@@ -747,6 +747,7 @@ func oneLineSummary(s string) string {
 func runFlowLogs(ctx context.Context, client ipc.Client, ioCfg flowIO, args []string) error {
 	var (
 		follow      bool
+		browse      bool
 		attemptNum  int
 		positionals []string
 	)
@@ -758,11 +759,13 @@ func runFlowLogs(ctx context.Context, client ipc.Client, ioCfg flowIO, args []st
 		}
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(ioCfg.Stdout, "Usage: kephal flow logs <run_id> [node_id] [-f|--follow] [--attempt N]")
+			fmt.Fprintln(ioCfg.Stdout, "Usage: kephal flow logs <run_id> [node_id] [-f|--follow] [-b|--browse] [--attempt N]")
 			flushWriter(ioCfg.Stdout)
 			return nil
 		case a == "-f" || a == "--follow":
 			follow = true
+		case a == "-b" || a == "--browse":
+			browse = true
 		case a == "--attempt" || a == "-attempt":
 			if i+1 >= len(args) {
 				return &ExitError{Code: ExitCodeError, Err: fmt.Errorf("%s requires a positive integer", a)}
@@ -830,6 +833,36 @@ func runFlowLogs(ctx context.Context, client ipc.Client, ioCfg flowIO, args []st
 	flushWriter(out)
 
 	att, hasAtt := selectDAGAttemptRecord(snap.Attempts, nodeID, attemptNum)
+	if browse {
+		if !hasAtt || strings.TrimSpace(att.ThreadID) == "" {
+			return &ExitError{Code: ExitCodeError, Err: fmt.Errorf("node %q has no conversation thread history to browse", nodeID)}
+		}
+		hio := defaultHistoryIO()
+		if ioCfg.Stdin != nil {
+			hio.Stdin = ioCfg.Stdin
+			if f, ok := ioCfg.Stdin.(*os.File); ok {
+				hio.InFile = f
+			} else {
+				hio.InFile = nil
+			}
+		}
+		if ioCfg.Stdout != nil {
+			hio.Stdout = ioCfg.Stdout
+			if f, ok := ioCfg.Stdout.(*os.File); ok {
+				hio.OutFile = f
+			} else {
+				hio.OutFile = nil
+			}
+		}
+		if ioCfg.Stderr != nil {
+			hio.Stderr = ioCfg.Stderr
+		}
+		hio.EnsureFn = func(ctx context.Context, c ipc.Client) error { return ioCfg.ensure(ctx, c) }
+		if err := runHistory(ctx, client, hio, []string{att.ThreadID}); err != nil {
+			return &ExitError{Code: ExitCodeError, Err: err}
+		}
+		return nil
+	}
 	if !hasAtt {
 		if !follow || tern.DAGRunExecState(snap.Run.State).IsTerminal() {
 			fmt.Fprintln(out, "\x1b[2m(该节点尚未开始执行)\x1b[0m")

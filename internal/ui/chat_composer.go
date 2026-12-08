@@ -439,40 +439,78 @@ func (v *sessionView) animateQueuePromotion(bubble ui.Element, key string) *ui.A
 }
 
 func (s *desktop) paintBubbleLaunchSheen(bubble ui.Element, radius float32, progress *ui.Animated, fromQueue bool) {
-	if progress == nil {
+	s.paintBubbleOverlay(nil, bubble, "", radius, [4]float32{radius, radius, radius, radius}, progress, fromQueue)
+}
+
+// paintBubbleOverlay unifies the one-shot send/queue-promotion sheen and the
+// conversation-navigator arrival highlight into a single DrawOver callback on
+// message bubbles so neither overwrites the other and the highlight contours the
+// bubble itself with zero layout shift.
+func (s *desktop) paintBubbleOverlay(
+	v *sessionView,
+	bubble ui.Element,
+	entryID string,
+	sheenRadius float32,
+	highlightRadii [4]float32,
+	progress *ui.Animated,
+	fromQueue bool,
+) {
+	hasNav := v != nil && entryID != ""
+	if progress == nil && !hasNav {
 		return
 	}
+	var vrx *sessionSignals
+	if hasNav {
+		vrx = v.rxInit()
+	}
+	prevActive := false
 	ui.Effect(func() {
-		_ = progress.Get()
-		_ = s.pal()
-		bubble.Repaint()
-	})
-	bubble.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-		k := progress.Peek()
-		if k <= 0.001 || k >= 0.999 || pt.ReduceMotion() || s.rxInit().reduceMotion.Peek() {
+		active := hasNav && vrx.navHighlightSel.Is(entryID)
+		if progress != nil {
+			_ = progress.Get()
+			_ = s.pal()
+			bubble.Repaint()
+			prevActive = active
 			return
 		}
-		p := s.palPeek()
-		glow := p.Accent
-		switch {
-		case p.Mono:
-			glow = p.TextMuted
-		case p.Spring:
-			glow = style.Hex("#24B3A2")
-		case p.Nebula:
-			glow = p.Primary
+		if active {
+			_ = s.pal()
 		}
-		rim, halo := float32(0.24), float32(0.10)
-		if fromQueue {
-			rim, halo = 0.46, 0.16
-			if k < 0.55 {
-				pt.Fill(r, p.Canvas.Alpha((1-k/0.55)*0.28), radius)
+		if active || prevActive {
+			bubble.Repaint()
+			prevActive = active
+		}
+	})
+	bubble.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+		if progress != nil {
+			k := progress.Peek()
+			if k > 0.001 && k < 0.999 && !pt.ReduceMotion() && !s.rxInit().reduceMotion.Peek() {
+				p := s.palPeek()
+				glow := p.Accent
+				switch {
+				case p.Mono:
+					glow = p.TextMuted
+				case p.Spring:
+					glow = style.Hex("#24B3A2")
+				case p.Nebula:
+					glow = p.Primary
+				}
+				rim, halo := float32(0.24), float32(0.10)
+				if fromQueue {
+					rim, halo = 0.46, 0.16
+					if k < 0.55 {
+						pt.Fill(r, p.Canvas.Alpha((1-k/0.55)*0.28), sheenRadius)
+					}
+				}
+				bell := min(1, k*(1-k)*(1-k)*6.75)
+				if bell > 0.01 {
+					pt.Shadow(r, sheenRadius, 0, 2, 12, 0, glow.Alpha(halo*bell))
+					pt.Border(r, glow.Alpha(rim*bell), 1.4, sheenRadius)
+				}
 			}
 		}
-		bell := min(1, k*(1-k)*(1-k)*6.75)
-		if bell > 0.01 {
-			pt.Shadow(r, radius, 0, 2, 12, 0, glow.Alpha(halo*bell))
-			pt.Border(r, glow.Alpha(rim*bell), 1.4, radius)
+		if hasNav && vrx.navHighlightKey.Peek() == entryID {
+			paintNavBubbleHighlight(pt, r, s.palPeek(), highlightRadii)
 		}
 	})
 }

@@ -120,11 +120,20 @@ func snapshotTimelineRows(rows []timelineRow) []timelineRow {
 	return cloned
 }
 
-func (s *desktop) timeline(thread func() domain.Thread, v *sessionView, queued func() []domain.Run, bottomInset func() float32) {
+func (s *desktop) timeline(
+	thread func() domain.Thread,
+	v *sessionView,
+	queued func() []domain.Run,
+	approvals func() []domain.Approval,
+	asyncAsks func() []domain.Entry,
+	bottomInset func() float32,
+) {
 	c := ui.Current()
 	rx, vrx := s.rxInit(), v.rxInit()
 	id := ui.Untrack(thread).ID
 	items := ui.NewSignalFunc([]chatTimelineItem(nil), slices.Equal)
+	markersSig := ui.NewSignalFunc([]chatNavMarker(nil), slices.Equal)
+	var latestNavRows []timelineListRow
 	byKey := make(map[string]chatTimelineItem)
 	mounted := make(map[string]ui.Element)
 	suspended := func() bool {
@@ -265,6 +274,7 @@ func (s *desktop) timeline(thread func() domain.Thread, v *sessionView, queued f
 
 	updateItems := func(rows []timelineListRow, older, hasQueue bool) {
 		next := make([]chatTimelineItem, 0, len(rows)+2)
+		flatRows := make([]timelineListRow, 0, len(rows)+2)
 		seen := make(map[string]struct{}, len(rows)+2)
 		appendRow := func(row timelineListRow) {
 			item, exists := byKey[row.key]
@@ -285,6 +295,7 @@ func (s *desktop) timeline(thread func() domain.Thread, v *sessionView, queued f
 				}
 			}
 			next = append(next, item)
+			flatRows = append(flatRows, row)
 			seen[row.key] = struct{}{}
 		}
 		if older {
@@ -309,8 +320,38 @@ func (s *desktop) timeline(thread func() domain.Thread, v *sessionView, queued f
 			}
 		}
 		v.timelineCount = len(next)
+		latestNavRows = flatRows
 		items.Set(next)
+		var apList []domain.Approval
+		var askList []domain.Entry
+		if approvals != nil {
+			apList = ui.Untrack(approvals)
+		}
+		if asyncAsks != nil {
+			askList = ui.Untrack(asyncAsks)
+		}
+		markersSig.Set(extractChatNavMarkers(s, latestNavRows, apList, askList))
 	}
+	// Keep markers reactive to live approvals, async questions, and language changes.
+	type navMarkerDeps struct {
+		lang      string
+		approvals []domain.Approval
+		asyncAsks []domain.Entry
+	}
+	ui.WatchFunc(func() navMarkerDeps {
+		deps := navMarkerDeps{lang: rx.language.Get()}
+		if approvals != nil {
+			deps.approvals = approvals()
+		}
+		if asyncAsks != nil {
+			deps.asyncAsks = asyncAsks()
+		}
+		return deps
+	}, func(deps, _ navMarkerDeps) {
+		markersSig.Set(extractChatNavMarkers(s, latestNavRows, deps.approvals, deps.asyncAsks))
+	}, func(a, b navMarkerDeps) bool {
+		return a.lang == b.lang && slices.Equal(a.approvals, b.approvals) && slices.EqualFunc(a.asyncAsks, b.asyncAsks, sameTimelineEntry)
+	})
 	initialized := false
 
 	// Structural updates run on model changes or a pending animation deadline.
@@ -382,6 +423,8 @@ func (s *desktop) timeline(thread func() domain.Thread, v *sessionView, queued f
 			}
 		}
 	}, func(a, b timelineInput) bool { return reflect.DeepEqual(a, b) })
+
+	s.chatTimelineNavigator(id, v, list, markersSig, listSize, topPad, bottomInset)
 }
 
 func (s *desktop) snapTimelineStream(v *sessionView, now time.Time) bool {
@@ -405,6 +448,9 @@ func (s *desktop) chatTimelineRow(thread func() domain.Thread, v *sessionView, i
 	}))
 	initial := item.data.Peek()
 	wrap := ui.Column().Style(style.Width(style.Fill), style.MinWidth(0))
+	if !isNavSelfHighlightedRow(initial) {
+		s.attachNavRowHighlight(v, wrap, initial.key)
+	}
 	if anim := v.olderRowReveal(initial, ui.Untrack(index), s.reduceMotionPeek()); anim != nil {
 		wrap.Style(ui.LiveOpacity(anim), ui.LivePose(func() style.Transform {
 			return style.Transform{Y: -(1 - anim.Get()) * 16}

@@ -841,7 +841,7 @@ func (s *desktop) entry(p palette, t domain.Thread, v *sessionView, row timeline
 	switch e.Kind {
 	case "input":
 		if pm, ok := domain.ParsePeerMessage(e.Text); ok {
-			s.peerMessageBubble(p, t, e, pm, false, false)
+			s.peerMessageBubble(p, t, v, e, pm, false, false)
 			return
 		}
 		label := s.tr("You")
@@ -862,15 +862,25 @@ func (s *desktop) entry(p palette, t domain.Thread, v *sessionView, row timeline
 				}
 				sheenRad := styleUserMessageBubble(bubble, p)
 				hasAtts := len(e.Attachments) > 0
+				hlRadii := [4]float32{sheenRad, sheenRad, sheenRad, sheenRad}
 				if body == "" && hasAtts && len(e.Skills) == 0 && len(e.Delegations) == 0 && (e.Title == "" || e.Title == "User") {
 					bubble.Style(style.Padding(6), style.Radius(14))
 					sheenRad = 14
+					hlRadii = [4]float32{14, 14, 14, 14}
 				} else if hasAtts {
 					bubble.Style(style.Padding(7, 7, 10, 7), style.Radius(16, 16, 6, 16))
 					sheenRad = 14
+					if !p.Nebula {
+						hlRadii = [4]float32{16, 16, 6, 16}
+					}
+				} else if !p.Nebula {
+					hlRadii = [4]float32{18, 18, 6, 18}
 				}
-				s.paintBubbleLaunchSheen(bubble, sheenRad, sent, false)
-				s.paintBubbleLaunchSheen(bubble, sheenRad, promoted, true)
+				launchProg, fromQueue := sent, false
+				if launchProg == nil && promoted != nil {
+					launchProg, fromQueue = promoted, true
+				}
+				s.paintBubbleOverlay(v, bubble, e.ID, sheenRad, hlRadii, launchProg, fromQueue)
 				bubble.Children(func() {
 					if e.Title != "User" && e.Title != "" {
 						display.Tag(label, display.TagProps{Color: display.TagInfo, Size: ltheme.Small, Round: true})
@@ -976,7 +986,7 @@ func (s *desktop) entry(p palette, t domain.Thread, v *sessionView, row timeline
 
 	case "steer":
 		if pm, ok := domain.ParsePeerMessage(e.Text); ok {
-			s.peerMessageBubble(p, t, e, pm, true, false)
+			s.peerMessageBubble(p, t, v, e, pm, true, false)
 			return
 		}
 		if domain.IsPeerSteerEntryID(e.ID) {
@@ -984,18 +994,19 @@ func (s *desktop) entry(p palette, t domain.Thread, v *sessionView, row timeline
 				SenderTitle: strings.TrimSpace(e.Title),
 				Body:        strings.TrimSpace(e.Text),
 			}
-			s.peerMessageBubble(p, t, e, fallback, true, fallback.Body == "")
+			s.peerMessageBubble(p, t, v, e, fallback, true, fallback.Body == "")
 			return
 		}
 		steerWrap := ui.Column().Key("steer-"+e.ID).Style(style.Width(style.Fill), style.Align(style.End), style.Gap(4))
 		steerWrap.Children(func() {
 			steerBubble := ui.Column().Key("steer-bub-"+e.ID).Style(style.MaxWidth(580), style.Padding(9, 14), style.Radius(18), style.Background(p.AccentSurface), style.BorderWidth(1), style.BorderColor(p.Accent.Alpha(0.32)))
 			sent := v.animateSentSteer(steerBubble, e.RunID, e.Text)
-			if sent != nil {
-				s.paintBubbleLaunchSheen(steerBubble, 18, sent, false)
-			} else {
-				s.paintBubbleLaunchSheen(steerBubble, 18, v.animateQueuePromotion(steerBubble, e.ID), true)
+			launchProg, fromQueue := sent, false
+			if launchProg == nil {
+				launchProg = v.animateQueuePromotion(steerBubble, e.ID)
+				fromQueue = launchProg != nil
 			}
+			s.paintBubbleOverlay(v, steerBubble, e.ID, 18, [4]float32{18, 18, 18, 18}, launchProg, fromQueue)
 			steerBubble.Children(func() {
 				s.messageDelegationBadges(p, e.ID, e.Delegations)
 				if len(e.Skills) > 0 {
@@ -1604,7 +1615,7 @@ func (s *desktop) resolvePeerSender(pm domain.PeerMessageEnvelope, fallbackTitle
 // with a fixed structured header strip and distinct blue-slate card chrome so it is
 // immediately distinguishable from human-authored messages and attributes the sending session.
 func (s *desktop) peerMessageBubble(
-	p palette, t domain.Thread,
+	p palette, t domain.Thread, v *sessionView,
 	e domain.Entry, pm domain.PeerMessageEnvelope,
 	isSteer, legacyEmpty bool,
 ) {
@@ -1636,6 +1647,7 @@ func (s *desktop) peerMessageBubble(
 			if !p.Dark {
 				bubble.Style(style.Shadow(style.BoxShadow{Y: 2, Blur: 10, Color: peerAccent.Alpha(0.08)}))
 			}
+			s.paintBubbleOverlay(v, bubble, e.ID, 14, [4]float32{14, 14, 4, 14}, nil, false)
 			bubble.Children(func() {
 				// 1. Fixed structured header strip: [Peer session badge] · From · [Agent logo + Sender session title]
 
