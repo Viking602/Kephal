@@ -249,6 +249,8 @@ type sessionSignals struct {
 	mentionMenuRev        *ui.Signal[uint64]
 	subagentsRev          *ui.Signal[uint64]
 	liveGraceRev          *ui.Signal[uint64]
+	navHighlightKey       *ui.Signal[string]
+	navHighlightSel       *ui.Selector[string]
 
 	// Per-entry streaming signals so TextDelta updates ONLY the streaming row/paragraph.
 	entryText map[string]*ui.Signal[string]
@@ -1219,6 +1221,7 @@ func (v *sessionView) rxInit() *sessionSignals {
 			exp.Add(k)
 		}
 	}
+	navHighlightKey := ui.NewSignal("")
 	v.rx = &sessionSignals{
 		draft:                 ui.NewSignal(v.draft),
 		sending:               ui.NewSignal(v.sending),
@@ -1243,6 +1246,8 @@ func (v *sessionView) rxInit() *sessionSignals {
 		mentionMenuRev:        ui.NewSignal[uint64](0),
 		subagentsRev:          ui.NewSignal[uint64](0),
 		liveGraceRev:          ui.NewSignal[uint64](0),
+		navHighlightKey:       navHighlightKey,
+		navHighlightSel:       ui.NewSelector[string](navHighlightKey),
 		entryText:             make(map[string]*ui.Signal[string], 16),
 		entryDone:             make(map[string]*ui.Signal[bool], 16),
 		entryData:             make(map[string]*ui.Signal[domain.Entry], 16),

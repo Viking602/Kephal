@@ -899,7 +899,7 @@ func (s *desktop) sessionConversation(id string, thread func() domain.Thread, v 
 			}
 			stage.Children(func() {
 				ui.Show(hasTimeline, func() {
-					s.timeline(thread, v, queued.Get, inset)
+					s.timeline(thread, v, queued.Get, approvals.Get, asyncAsks.Get, inset)
 				}, func() {
 					ui.Dynamic(func() {
 						_ = rx.language.Get()
@@ -958,7 +958,7 @@ func (s *desktop) sessionConversation(id string, thread func() domain.Thread, v 
 		ui.Column().Key(id+"/bottom-dock").Style(style.Position(style.Absolute), style.Bottom(0), style.Left(0), style.Right(0)).
 			PassThrough(true).Children(func() {
 			ui.Show(showJumpToLatest.Get, func() { s.jumpToLatest(v, queued.Get) })
-			dockBody := ui.Column().Key(id+"/bottom-dock-body").Style(style.Width(style.Fill)).PassThrough(true)
+			dockBody := ui.Column().Key(id + "/bottom-dock-body").Style(style.Width(style.Fill)).PassThrough(true)
 			ui.Watch(dockBody.Size().Get, func(size, _ ui.Size) { dockBodyHeight.Set(size.Height) })
 			dockBody.Children(func() {
 				ui.Show(func() bool { return approvalHeight.Get() > 0 }, func() {

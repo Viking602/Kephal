@@ -74,6 +74,22 @@ func Run(args []string) error {
 		defer cancel()
 		return runRelay(ctx, dir, ipc.Client{DataDir: dir}, args)
 	}
+	if mode == "history" {
+		rawDir, rest, _, err := extractDataDirArg(args)
+		if err != nil {
+			return err
+		}
+		if rawDir == "" {
+			rawDir = os.Getenv("KEPHAL_DATA_DIR")
+		}
+		dir, err := resolveDataDir(rawDir)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), platform.ShutdownSignals()...)
+		defer cancel()
+		return runHistory(ctx, ipc.Client{DataDir: dir}, defaultHistoryIO(), rest)
+	}
 	if mode == "flow" || mode == "dag" || mode == "node" {
 		rawDir, rest, explicitDir, err := extractDataDirArg(args)
 		if err != nil {
@@ -174,7 +190,7 @@ func Run(args []string) error {
 	case "ctl":
 		return runCtl(ctx, client, *commandID, flags.Args())
 	default:
-		return fmt.Errorf("unknown mode %q. Use gui, daemon, flow, dag, node, mcp, computer-mcp, browser-mcp, relay, hook-shim, guard-desktop-input, doctor or ctl", mode)
+		return fmt.Errorf("unknown mode %q. Use gui, daemon, history, flow, dag, node, mcp, computer-mcp, browser-mcp, relay, hook-shim, guard-desktop-input, doctor or ctl", mode)
 	}
 }
 
