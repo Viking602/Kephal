@@ -48,3 +48,41 @@ func TestChannelAndDefaults(t *testing.T) {
 		t.Fatalf("expected .kephal shared release dir, got %q", rel)
 	}
 }
+
+func TestFingerprintComparison(t *testing.T) {
+	older := "release:1000:1700000000000000000"
+	newer := "release:1200:1700000060000000000"
+	sameTimeDiffSize := "release:1300:1700000060000000000"
+
+	if ch, sz, ns, ok := ParseFingerprint(older); !ok || ch != "release" || sz != 1000 || ns != 1700000000000000000 {
+		t.Fatalf("ParseFingerprint failed: ch=%q sz=%d ns=%d ok=%v", ch, sz, ns, ok)
+	}
+	if _, _, _, ok := ParseFingerprint("release:unknown"); ok {
+		t.Fatal("expected release:unknown to fail ParseFingerprint")
+	}
+
+	if !IsOlderFingerprint("", newer) {
+		t.Fatal("legacy daemon with empty BuildID must be detected as older")
+	}
+	if !IsOlderFingerprint(older, newer) {
+		t.Fatal("older timestamp must be detected as older")
+	}
+	if IsOlderFingerprint(newer, newer) {
+		t.Fatal("identical fingerprint must not be detected as older")
+	}
+	if IsOlderFingerprint(newer, older) {
+		t.Fatal("newer running daemon must not be detected as older than an older GUI")
+	}
+	if !IsOlderFingerprint(sameTimeDiffSize, newer) {
+		t.Fatal("same timestamp with different binary size must be detected as stale")
+	}
+	if IsOlderFingerprint(older, "release:unknown") || IsOlderFingerprint(older, "") {
+		t.Fatal("unknown local fingerprint must not flag running daemon as older")
+	}
+	if FormatBuildTime(newer) == "" {
+		t.Fatal("expected non-empty formatted build time")
+	}
+	if FormatBuildTime("") != "" {
+		t.Fatal("expected empty formatted build time for empty fingerprint")
+	}
+}

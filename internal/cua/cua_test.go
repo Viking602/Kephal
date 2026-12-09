@@ -444,7 +444,7 @@ func TestFacadeListWindowsAndAppsHostFilteringWithStrictDriverSchema(t *testing.
 					"windows": []any{
 						map[string]any{"pid": 100, "window_id": 1001, "app_name": "chrome.exe", "title": "Google Search - Google Chrome", "is_on_screen": true, "minimized": false},
 						map[string]any{"pid": 200, "window_id": 2002, "app_name": "StarRail.exe", "title": "崩坏：星穹铁道", "is_on_screen": true, "minimized": false},
-						map[string]any{"pid": 300, "window_id": 3003, "app_name": "kephal.exe", "title": "Kephal - D:\\code\\Akivili", "is_on_screen": false, "minimized": true},
+						map[string]any{"pid": 300, "window_id": 3003, "app_name": "kephal.exe", "title": "Kephal - D:\\code\\Kephal", "is_on_screen": false, "minimized": true},
 					},
 				}, nil
 			case "list_apps":

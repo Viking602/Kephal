@@ -25,7 +25,6 @@ import (
 	"kephal/internal/runtime/pi"
 	"kephal/internal/sandbox"
 	"kephal/internal/tools"
-	"kephal/internal/ui"
 )
 
 // Run parses CLI arguments and dispatches to the requested application mode
@@ -101,39 +100,25 @@ func Run(args []string) error {
 	if err != nil {
 		return err
 	}
-	adapters := newAdapters()
-
+	client := ipc.Client{DataDir: dir}
+	if mode == "gui" {
+		ctx, stop := nativeGUIContext()
+		defer stop()
+		ds := &daemonSession{client: client, noAutoRestart: true}
+		defer ds.Stop()
+		return runNativeGUI(ctx, dir, ds)
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), platform.ShutdownSignals()...)
 	defer cancel()
-	client := ipc.Client{DataDir: dir}
 
 	switch mode {
-	case "gui":
-		// Enforce strictly one GUI main process per edition (Release ~/.kephal
-		// vs DEV ~/.kephal-dev). A duplicate launch restores & focuses the
-		// running window and exits cleanly.
-		guard, acquired, err := platform.AcquireSingleInstance(dir)
-		if err != nil {
-			return err
-		}
-		if !acquired {
-			_ = platform.ActivateExistingInstance(dir)
-			return nil
-		}
-		defer guard.Close()
-
-		_ = platform.DisableBackgroundThrottling()
-		defer platform.EnableHighResTimer()()
-		ds := &daemonSession{client: client}
-		defer ds.Stop()
-		return ui.Run(client, ds.Ensure, ds.Stop, guard)
 	case "daemon":
 		_ = platform.DisableBackgroundThrottling()
 		var parentPipe io.Reader
 		if *exitWithParent {
 			parentPipe = os.Stdin
 		}
-		return runDaemon(ctx, dir, adapters, parentPipe)
+		return runDaemon(ctx, dir, newAdapters(), parentPipe)
 	case "mcp":
 		if *externalMCP {
 			if err := EnsureDaemon(ctx, client); err != nil {
@@ -151,7 +136,7 @@ func Run(args []string) error {
 	case "browser-mcp":
 		return tools.ServeBrowser(ctx, client, os.Getenv(agent.ToolTokenEnv), os.Getenv(agent.ThreadIDEnv))
 	case "doctor":
-		return runDoctor(ctx, dir, client, adapters)
+		return runDoctor(ctx, dir, client, newAdapters())
 	case "ctl":
 		return runCtl(ctx, client, *commandID, flags.Args())
 	default:

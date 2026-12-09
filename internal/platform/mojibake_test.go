@@ -35,8 +35,8 @@ func TestRepairMojibake_RecoversWindowsPowerShellCP936(t *testing.T) {
 		},
 		{
 			name: "multiline_mixed_ascii_and_mojibake",
-			in:   "# akivli\r\n\r\n## 鍚\ue21a姩\r\ngo build -o bin/akivli.exe ./cmd/akivli\r\n",
-			want: "# akivli\r\n\r\n## 启动\r\ngo build -o bin/akivli.exe ./cmd/akivli\r\n",
+			in:   "# kephal\r\n\r\n## 鍚\ue21a姩\r\ngo build -o bin/kephal.exe ./cmd/kephal\r\n",
+			want: "# kephal\r\n\r\n## 启动\r\ngo build -o bin/kephal.exe ./cmd/kephal\r\n",
 		},
 	}
 

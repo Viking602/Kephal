@@ -19,7 +19,7 @@
 }
 @end
 
-void *akivli_layer_create(void *backing) {
+void *kephal_layer_create(void *backing) {
     CALayer *parent = (__bridge CALayer *)backing;
     if (!parent) return NULL;
     CAMetalLayer *layer = getenv("KEPHAL_ZUI_TRACE_PRESENT") ? [KephalMeasuredMetalLayer layer] : [CAMetalLayer layer];
@@ -30,7 +30,7 @@ void *akivli_layer_create(void *backing) {
     return (__bridge_retained void *)layer;
 }
 
-void akivli_layer_size(void *handle, unsigned width, unsigned height) {
+void kephal_layer_size(void *handle, unsigned width, unsigned height) {
     CAMetalLayer *layer = (__bridge CAMetalLayer *)handle;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -39,7 +39,7 @@ void akivli_layer_size(void *handle, unsigned width, unsigned height) {
     [CATransaction commit];
 }
 
-void akivli_layer_close(void *handle) {
+void kephal_layer_close(void *handle) {
     CAMetalLayer *layer = (__bridge_transfer CAMetalLayer *)handle;
     [layer removeFromSuperlayer];
 }

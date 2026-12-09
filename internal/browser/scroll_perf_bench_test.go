@@ -156,19 +156,6 @@ func TestBrowserScrollSmoothnessAndGPUBench(t *testing.T) {
 	}
 
 	surf, err := DialSidecar(ctx, sockPath, "surface", SidecarCallbacks{
-		OnTexture: func(tabID uint64, scale float32, frame TextureFrame, release func()) {
-			now := time.Now()
-			frameMu.Lock()
-			if frameRec {
-				frameAt = append(frameAt, now)
-				frameKind = "d3d11-texture"
-			}
-			frameMu.Unlock()
-			// Release immediately on a simulated next-frame tick (2ms) or directly to measure engine output cadence.
-			if release != nil {
-				release()
-			}
-		},
 		OnFrameScaled: func(tabID, frameID uint64, scale float32, img *image.RGBA, release func()) {
 			now := time.Now()
 			frameMu.Lock()
@@ -272,7 +259,7 @@ func TestBrowserScrollSmoothnessAndGPUBench(t *testing.T) {
 
 		frameMu.Lock()
 		frameRec = false
-		singleTexFrames := len(frameAt)
+		singleFrames := len(frameAt)
 		singleKind := frameKind
 		frameMu.Unlock()
 
@@ -283,8 +270,8 @@ func TestBrowserScrollSmoothnessAndGPUBench(t *testing.T) {
 		if len(rec1.Frames) >= 2 {
 			singleSpanMs = rec1.Frames[len(rec1.Frames)-1].T - rec1.Frames[0].T
 		}
-		t.Logf("[FPS=%d SingleNotch] transport=%s texFrames=%d rAFScrollFrames=%d span=%.1fms endY=%.1f wheels=%d",
-			fps, singleKind, singleTexFrames, len(rec1.Frames), singleSpanMs, rec1.EndY, len(rec1.Wheels))
+		t.Logf("[FPS=%d SingleNotch] transport=%s frames=%d rAFScrollFrames=%d span=%.1fms endY=%.1f wheels=%d",
+			fps, singleKind, singleFrames, len(rec1.Frames), singleSpanMs, rec1.EndY, len(rec1.Wheels))
 		if len(rec1.Frames) > 0 {
 			limit := min(8, len(rec1.Frames))
 			var steps []string
@@ -366,7 +353,7 @@ func TestBrowserScrollSmoothnessAndGPUBench(t *testing.T) {
 			}
 		}
 		actualFPS := float64(len(times)) / burstDur.Seconds()
-		t.Logf("[FPS=%d Continuous 2.85s] transport=%s texFrames=%d (%.1f FPS) rAFScrollFrames=%d endY=%.1f | texDT p05=%.2f p25=%.2f p50=%.2f p75=%.2f p95=%.2f p99=%.2f max=%.2f hitches=%d bunched(<0.5x)=%d | %s",
+		t.Logf("[FPS=%d Continuous 2.85s] transport=%s frames=%d (%.1f FPS) rAFScrollFrames=%d endY=%.1f | frameDT p05=%.2f p25=%.2f p50=%.2f p75=%.2f p95=%.2f p99=%.2f max=%.2f hitches=%d bunched(<0.5x)=%d | %s",
 			fps, kind, len(times), actualFPS, len(rec2.Frames), rec2.EndY,
 			pctOf(dts, 0.05), pctOf(dts, 0.25), pctOf(dts, 0.50), pctOf(dts, 0.75), pctOf(dts, 0.95), pctOf(dts, 0.99), pctOf(dts, 1.0), hitches, bunched, gpuSummary)
 		t.Logf("  rAF DT: p05=%.2f p50=%.2f p95=%.2f p99=%.2f max=%.2f",
@@ -377,7 +364,7 @@ func TestBrowserScrollSmoothnessAndGPUBench(t *testing.T) {
 			for i := start; i < min(start+25, len(rawDTs)); i++ {
 				seq = append(seq, fmt.Sprintf("%.1f", rawDTs[i]))
 			}
-			t.Logf("  sample texDTs[40..65] ms: %s", strings.Join(seq, ", "))
+			t.Logf("  sample frameDTs[40..65] ms: %s", strings.Join(seq, ", "))
 		}
 		if len(rafDTs) >= 25 {
 			var seq []string
@@ -457,7 +444,6 @@ func TestInProcessCEF158DirectChildren(t *testing.T) {
 		t.Fatalf("expected in-process engine PID %d, got %d", os.Getpid(), readyMsg.PID)
 	}
 
-	var texFrames atomic.Int64
 	var cpuFrames atomic.Int64
 	surfReady := make(chan struct{}, 1)
 	surf, err := DialSidecar(ctx, sockPath, "surface", SidecarCallbacks{
@@ -465,12 +451,6 @@ func TestInProcessCEF158DirectChildren(t *testing.T) {
 			select {
 			case surfReady <- struct{}{}:
 			default:
-			}
-		},
-		OnTexture: func(_ uint64, _ float32, _ TextureFrame, release func()) {
-			texFrames.Add(1)
-			if release != nil {
-				release()
 			}
 		},
 		OnFrame: func(_ uint64, _ uint64, _ *image.RGBA, release func()) {
@@ -513,10 +493,10 @@ func TestInProcessCEF158DirectChildren(t *testing.T) {
 	_ = ctrl.Send(HostMsg{Type: "focus_tab", TabID: 1})
 
 	deadline := time.Now().Add(12 * time.Second)
-	for time.Now().Before(deadline) && texFrames.Load()+cpuFrames.Load() < 2 {
+	for time.Now().Before(deadline) && cpuFrames.Load() < 2 {
 		time.Sleep(50 * time.Millisecond)
 	}
-	if texFrames.Load()+cpuFrames.Load() == 0 {
+	if cpuFrames.Load() == 0 {
 		surf.Close(false)
 		ctrl.Close(false)
 		srv.Close()
@@ -557,8 +537,8 @@ func TestInProcessCEF158DirectChildren(t *testing.T) {
 	if chromiumChildren < 3 {
 		t.Fatalf("expected >=3 direct 1-hop Chromium children under main PID %d, got %d (raw:\n%s)", myPID, chromiumChildren, string(psOut))
 	}
-	t.Logf("In-process CEF 158 verified: hostPID=%d directChromiumChildren=%d texFrames=%d cpuFrames=%d",
-		myPID, chromiumChildren, texFrames.Load(), cpuFrames.Load())
+	t.Logf("In-process CEF 158 verified: hostPID=%d directChromiumChildren=%d cpuFrames=%d",
+		myPID, chromiumChildren, cpuFrames.Load())
 
 	surf.Close(false)
 	ctrl.Close(true)

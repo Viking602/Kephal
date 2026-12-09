@@ -146,7 +146,7 @@ func TestACPInvokeSubagentTracksBackgroundLifecycleAndChildSteps(t *testing.T) {
 	writeJSONLLine(t, child1Log, map[string]any{
 		"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
 		"tool_calls": []map[string]any{
-			{"name": "read_file", "args": map[string]any{"Path": `D:\code\Akivili\internal\store\runs.go`}},
+			{"name": "read_file", "args": map[string]any{"Path": `D:\code\Kephal\internal\store\runs.go`}},
 			{"name": "run_command", "args": map[string]any{"CommandLine": "go test ./internal/store", "toolSummary": "Run store tests"}},
 		},
 	})
@@ -154,7 +154,7 @@ func TestACPInvokeSubagentTracksBackgroundLifecycleAndChildSteps(t *testing.T) {
 	writeJSONLLine(t, child2Log, map[string]any{
 		"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
 		"tool_calls": []map[string]any{
-			{"name": "read_file", "args": map[string]any{"Path": `"D:\\code\\Akivili\\internal\\ui\\ui.go"`}},
+			{"name": "read_file", "args": map[string]any{"Path": `"D:\\code\\Kephal\\internal\\ui\\ui.go"`}},
 		},
 	})
 

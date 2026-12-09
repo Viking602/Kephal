@@ -48,7 +48,7 @@ else
   DISPLAY_NAME="Kephal"
   DMG_PREFIX="Kephal"
   BUNDLE_ID="dev.kephal.desktop"
-  BUILD_ARGS=(-tags mygo_noinspector)
+  BUILD_ARGS=()
 fi
 APP_DIR="${APP_DIR:-$ROOT/bin/$DISPLAY_NAME.app}"
 [[ "$APP_DIR" == /* ]] || APP_DIR="$PWD/$APP_DIR"
@@ -65,11 +65,16 @@ fi
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 TARGET_ARCH="$(cd "$ROOT" && GOTOOLCHAIN=auto go env GOARCH)"
-TARGET_KEY="darwin-${TARGET_ARCH}"
+case "$TARGET_ARCH" in
+  arm64) zig_arch=aarch64 ;;
+  amd64) zig_arch=x86_64 ;;
+  *) echo "Unsupported macOS architecture: $TARGET_ARCH" >&2; exit 1 ;;
+esac
+KEPHAL_ZIG_TARGET="$zig_arch-macos" /bin/sh "$ROOT/scripts/build-zui-macos.sh" --gui-only "$MACOS_DIR"
 
 (
   cd "$ROOT"
-  GOTOOLCHAIN=auto go build "${BUILD_ARGS[@]}" -o "$MACOS_DIR/$BIN_NAME" ./cmd/kephal
+  GOTOOLCHAIN=auto go build -trimpath ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} -o "$MACOS_DIR/$BIN_NAME" ./cmd/kephal
 )
 
 # Bundle the built-in browser runtime (Kephal Browser Engine.app + Spotify CEF 158) inside
@@ -189,87 +194,6 @@ ENGJSON
   xattr -dr com.apple.quarantine "$BR_APP" >/dev/null 2>&1 || true
 fi
 
-# Bundle native libraries declared by MyGo plugins
-# into Contents/Resources, where mygo.App.Path(mygo.PathResources) resolves them.
-sha256_file() {
-  shasum -a 256 "$1" | awk '{print tolower($1)}'
-}
-
-NATIVE_SPECS="$(
-  cd "$ROOT"
-  GOTOOLCHAIN=auto GOOS=darwin GOARCH="$TARGET_ARCH" go list -deps -f '{{.Dir}}' ./cmd/kephal \
-    | python3 -c '
-import json, os, re, sys
-
-target = sys.argv[1]
-seen = set()
-for raw in sys.stdin:
-    d = raw.strip()
-    if not d:
-        continue
-    manifest = os.path.join(d, "mygo-plugin.json")
-    if not os.path.isfile(manifest):
-        continue
-    with open(manifest, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    for lib in data.get("libraries", []):
-        lib_id = lib.get("name", "")
-        if not lib_id or lib_id in seen:
-            continue
-        seen.add(lib_id)
-        files = lib.get("files", {})
-        if target not in files:
-            sys.stderr.write(f"missing native library {lib_id} for {target} in {manifest}\n")
-            sys.exit(1)
-        f = files[target]
-        name = f.get("name", "")
-        sha = f.get("sha256", "").lower()
-        url = f.get("url", "")
-        if (
-            not name
-            or "/" in name
-            or "\\" in name
-            or name in (".", "..")
-            or not re.fullmatch(r"[0-9a-f]{64}", sha)
-            or not url
-        ):
-            sys.stderr.write(f"invalid native library entry {lib_id} in {manifest}\n")
-            sys.exit(1)
-        print(f"{name}\t{sha}\t{url}")
-' "$TARGET_KEY"
-)"
-
-NATIVE_CACHE_ROOT="$HOME/Library/Caches/mygo/natives"
-BUNDLED_NATIVES=()
-while IFS=$'\t' read -r lib_name lib_sha256 lib_url; do
-  [[ -n "$lib_name" ]] || continue
-  cache_dir="$NATIVE_CACHE_ROOT/$lib_sha256"
-  cache_file="$cache_dir/$lib_name"
-  if [[ ! -f "$cache_file" ]] || [[ "$(sha256_file "$cache_file")" != "$lib_sha256" ]]; then
-    mkdir -p "$cache_dir"
-    tmp_file="$(mktemp "$cache_dir/.${lib_name}.XXXXXX")"
-    echo "Downloading $lib_name ($TARGET_KEY)..."
-    if ! curl -fsSL --retry 3 --retry-delay 1 -o "$tmp_file" "$lib_url"; then
-      rm -f "$tmp_file"
-      echo "error: failed to download $lib_name from $lib_url" >&2
-      exit 1
-    fi
-    got_sha="$(sha256_file "$tmp_file")"
-    if [[ "$got_sha" != "$lib_sha256" ]]; then
-      rm -f "$tmp_file"
-      echo "error: SHA-256 mismatch for $lib_name: got $got_sha, want $lib_sha256" >&2
-      exit 1
-    fi
-    chmod 0755 "$tmp_file"
-    mv -f "$tmp_file" "$cache_file"
-  fi
-  dest_file="$RES_DIR/$lib_name"
-  cp -f "$cache_file" "$dest_file"
-  chmod 0755 "$dest_file"
-  xattr -d com.apple.quarantine "$dest_file" >/dev/null 2>&1 || true
-  BUNDLED_NATIVES+=("$dest_file")
-done <<< "$NATIVE_SPECS"
-
 cp "$ICNS_SRC" "$RES_DIR/kephal.icns"
 
 cat > "$CONTENTS/Info.plist" <<PLIST
@@ -357,11 +281,8 @@ HENTPLIST
     MAIN_ENT_FLAGS=(--entitlements "$KEPHAL_ENTITLEMENTS")
   fi
 
-  if [[ ${#BUNDLED_NATIVES[@]} -gt 0 ]]; then
-    for native_file in "${BUNDLED_NATIVES[@]}"; do
-      codesign "${SIGN_FLAGS[@]}" "$native_file" >/dev/null
-    done
-  fi
+  codesign "${SIGN_FLAGS[@]}" "$MACOS_DIR/libMoltenVK.dylib" >/dev/null
+  codesign "${SIGN_FLAGS[@]}" ${MAIN_ENT_FLAGS[@]+"${MAIN_ENT_FLAGS[@]}"} "$MACOS_DIR/kephal-gui" >/dev/null
   if [[ ${#BUNDLED_HELPERS[@]} -gt 0 ]]; then
     CEF_FW="$CONTENTS/Helpers/Kephal Browser Engine.app/Contents/Frameworks/Chromium Embedded Framework.framework"
     if [[ -d "$CEF_FW/Libraries" ]]; then

@@ -1,4 +1,4 @@
-# akivli 实施验收记录
+# kephal 实施验收记录
 
 2026-11-19 · Go 1.27.4 · MyGo v0.7.4 · Astryx v0.1.0
 
@@ -16,7 +16,7 @@
 | Claude Code | Windows 检测到 2.1.292。现有默认模型配置未完成测试请求，使用测试模型时 CLI 返回认证错误。真实两轮和真实审查仍待验证。 |
 | AGY | 已接入 stream-json 解析和明确 ID 续接。本机缺少 AGY CLI，真实协议与权限行为待验证。 |
 | 跨平台编译 | Windows amd64 构建并运行。macOS arm64、Linux amd64 交叉构建通过，实机运行待验证。 |
-| Windows 便携包 | 已生成 `dist/akivli-windows-amd64.zip`，内含应用、通过 SHA-256 校验的终端库、依赖版本和许可。 |
+| Windows 便携包 | 已生成 `dist/kephal-windows-amd64.zip`，内含应用、通过 SHA-256 校验的终端库、依赖版本和许可。 |
 
 ## 待完成的 V1 验收
 

@@ -146,7 +146,7 @@ func TestAppSharedWorkspaceFileClaimsAndBilateralMessaging(t *testing.T) {
 		return nil
 	}
 
-	sharedDir := filepath.Join(root, "akivili-shared")
+	sharedDir := filepath.Join(root, "kephal-shared")
 	if err := os.MkdirAll(sharedDir, 0755); err != nil {
 		t.Fatal(err)
 	}

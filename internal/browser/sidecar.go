@@ -42,7 +42,6 @@ type SidecarCallbacks struct {
 	OnMessage     func(msg EngineMsg)
 	OnFrame       func(tabID uint64, frameID uint64, img *image.RGBA, release func())
 	OnFrameScaled func(tabID uint64, frameID uint64, scale float32, img *image.RGBA, release func())
-	OnTexture     func(tabID uint64, scale float32, frame TextureFrame, release func())
 	OnCursor      func(tabID uint64, cursor CursorKind)
 	OnDisconnect  func(err error)
 	OnHungChanged func(hung bool)
@@ -66,7 +65,6 @@ type SidecarConn struct {
 	// Per-tab Go-heap recycled RGBA frame buffers so UI/GPU bitmaps never hold
 	// pointers into OS-mapped SHM memory (preventing UnmapViewOfFile access violations).
 	frameBufs map[uint64][]*image.RGBA
-	texture   *textureReceiver
 
 	awaitMu   sync.Mutex
 	awaiting  bool
@@ -198,13 +196,6 @@ func (sc *SidecarConn) startLoops() {
 		Prompts:      sc.role == "control",
 		TabLifecycle: sc.role == "control",
 		ShmFrames:    true,
-	}
-	if sc.role == "surface" && sc.cb.OnTexture != nil && os.Getenv("MYGO_GPU") != "0" &&
-		os.Getenv("KEPHAL_BROWSER_GPU") != "0" {
-		sc.texture = newTextureReceiver()
-		if sc.texture != nil {
-			hello.Texture, hello.TexturePort = sc.texture.hello()
-		}
 	}
 	sc.outbox <- hello
 	go sc.writeLoop()
@@ -472,9 +463,6 @@ func appendFastHostMsgLine(dst []byte, msg *HostMsg) ([]byte, bool) {
 }
 
 func (sc *SidecarConn) readLoop() {
-	if sc.texture != nil {
-		defer sc.texture.close()
-	}
 	sc.mu.Lock()
 	conn := sc.conn
 	sc.mu.Unlock()
@@ -500,9 +488,6 @@ func (sc *SidecarConn) readLoop() {
 
 		switch msg.Type {
 		case "ready":
-			if sc.texture != nil {
-				sc.texture.ready(msg.PID)
-			}
 			sc.mu.Lock()
 			sc.ready = true
 			sc.mu.Unlock()
@@ -519,7 +504,7 @@ func (sc *SidecarConn) readLoop() {
 		case "cpu_frame":
 			sc.handleCpuFrame(msg)
 		case "texture_frame":
-			sc.handleTextureFrame(msg)
+			sc.declineTextureFrame(msg)
 		case "tab_cursor":
 			if sc.cb.OnCursor != nil {
 				sc.cb.OnCursor(msg.TabID, msg.Cursor)
@@ -538,41 +523,6 @@ func (sc *SidecarConn) readLoop() {
 			}
 		}
 	}
-}
-
-// TextureFrame is a local native texture handle owned by the frame lease.
-type TextureFrame struct {
-	Handle        uintptr
-	ID            uint64
-	Width, Height int
-	Fallback      func()
-}
-
-func (sc *SidecarConn) handleTextureFrame(msg EngineMsg) {
-	if sc.texture == nil || sc.cb.OnTexture == nil {
-		return
-	}
-	format, _ := sc.texture.hello()
-	if msg.Texture != format || msg.Width == 0 || msg.Height == 0 || msg.Width > 16384 || msg.Height > 16384 {
-		return
-	}
-	fallback := sync.OnceFunc(func() {
-		_ = sc.Send(HostMsg{Type: "texture_fallback", TabID: msg.TabID})
-	})
-	ack := func() {
-		_ = sc.Send(HostMsg{Type: "texture_read", TabID: msg.TabID, Pool: msg.Pool, FrameID: msg.FrameID})
-	}
-	frame, closeHandle, err := sc.texture.receive(msg)
-	if err != nil {
-		fallback()
-		ack()
-		return
-	}
-	frame.Width, frame.Height, frame.Fallback = int(msg.Width), int(msg.Height), fallback
-	sc.cb.OnTexture(msg.TabID, msg.Scale, frame, sync.OnceFunc(func() {
-		closeHandle()
-		ack()
-	}))
 }
 
 func (sc *SidecarConn) handleShmPool(msg EngineMsg) {
@@ -640,9 +590,8 @@ func (sc *SidecarConn) handleShmFrame(msg EngineMsg) {
 		_ = sc.Send(HostMsg{Type: "frame_read", TabID: msg.TabID, Pool: msg.Pool, FrameID: msg.FrameID})
 		return
 	}
-	// Copy pixels out of OS-mapped SHM into a Go-heap-owned buffer under pool.mu.RLock
-	// and immediately ack frame_read. This eliminates any possibility of UnmapViewOfFile /
-	// munmap causing a fatal access violation while mygo's ui.Bitmap uploads textures asynchronously.
+	// Copy the slot before acknowledging it so the producer can reuse the
+	// mapped pixels while the consumer still owns this frame.
 	buf := sc.takeFrameBuf(msg.TabID, pool.Width, pool.Height)
 	img, err := pool.CopySlotTo(int(msg.Slot), buf)
 	_ = sc.Send(HostMsg{Type: "frame_read", TabID: msg.TabID, Pool: msg.Pool, FrameID: msg.FrameID})

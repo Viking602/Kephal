@@ -16,9 +16,9 @@ import (
 	agent "kephal/internal/runtime"
 )
 
-// The test binary doubles as a fake `agy acp` server when AKIVLI_FAKE_ACP is set.
+// The test binary doubles as a fake `agy acp` server when KEPHAL_FAKE_ACP is set.
 func TestMain(m *testing.M) {
-	if os.Getenv("AKIVLI_FAKE_ACP") == "1" {
+	if os.Getenv("KEPHAL_FAKE_ACP") == "1" {
 		runFakeACPServer()
 		os.Exit(0)
 	}
@@ -46,8 +46,8 @@ func TestACPFallbackUsesCurrentBuiltinMCPNames(t *testing.T) {
 }
 
 func runFakeACPServer() {
-	scenario := os.Getenv("AKIVLI_FAKE_ACP_SCENARIO")
-	logPath := os.Getenv("AKIVLI_FAKE_ACP_LOG")
+	scenario := os.Getenv("KEPHAL_FAKE_ACP_SCENARIO")
+	logPath := os.Getenv("KEPHAL_FAKE_ACP_LOG")
 	var logMu sync.Mutex
 	logf := func(format string, a ...any) {
 		if logPath == "" {
@@ -450,9 +450,9 @@ func fakeACPSpec(t *testing.T, scenario string, thread domain.Thread) (agent.Spe
 		Config: domain.RuntimeConfig{
 			Executable: exe,
 			Env: []domain.EnvVar{
-				{Key: "AKIVLI_FAKE_ACP", Value: "1"},
-				{Key: "AKIVLI_FAKE_ACP_SCENARIO", Value: scenario},
-				{Key: "AKIVLI_FAKE_ACP_LOG", Value: logPath},
+				{Key: "KEPHAL_FAKE_ACP", Value: "1"},
+				{Key: "KEPHAL_FAKE_ACP_SCENARIO", Value: scenario},
+				{Key: "KEPHAL_FAKE_ACP_LOG", Value: logPath},
 			},
 		},
 	}, logPath

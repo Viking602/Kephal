@@ -591,6 +591,10 @@ func TestMockSidecarEndToEndSHMAndAgentAXTree(t *testing.T) {
 					}
 					switch msg.Type {
 					case "hello":
+						if !msg.ShmFrames || msg.Texture != "" || msg.TexturePort != "" {
+							t.Errorf("unexpected frame negotiation for %s: shm=%t texture=%q port=%q",
+								msg.Role, msg.ShmFrames, msg.Texture, msg.TexturePort)
+						}
 						mu.Lock()
 						if msg.Role == "surface" {
 							surfaceConns = append(surfaceConns, conn)

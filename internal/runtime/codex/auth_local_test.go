@@ -79,7 +79,7 @@ func TestReadCodexLocalAccountTeamWorkspaceAndAPIKey(t *testing.T) {
 		"https://api.openai.com/auth": map[string]any{
 			"chatgpt_plan_type": "team",
 			"organizations": []map[string]any{
-				{"title": "Akivili Labs", "is_default": true},
+				{"title": "Kephal Labs", "is_default": true},
 			},
 		},
 	})
@@ -90,7 +90,7 @@ func TestReadCodexLocalAccountTeamWorkspaceAndAPIKey(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "auth.json"), authDoc, 0o600)
 
 	got := readCodexLocalAccount([]string{"CODEX_HOME=" + dir})
-	if got == nil || got.Plan != "Team" || got.Workspace != "Akivili Labs" {
+	if got == nil || got.Plan != "Team" || got.Workspace != "Kephal Labs" {
 		t.Fatalf("expected team workspace name, got %+v", got)
 	}
 

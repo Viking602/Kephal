@@ -1,24 +1,40 @@
+const builtin = @import("builtin");
 const vk = @import("vulkan");
 const std = @import("std");
 const zui = @import("zui");
 
-export fn akivli_canvas_open(display: *anyopaque, window: *anyopaque, width: u32, height: u32, scale: f32) ?*zui.Canvas {
+export fn kephal_canvas_open(display: *anyopaque, window: *anyopaque, width: u32, height: u32, scale: f32) ?*zui.Canvas {
     const canvas = zui.Canvas.open(std.heap.c_allocator, .{ .display = display, .window = window }, .{ .width = width, .height = height, .scale = scale }) catch return null;
     // Keep a drawable available while the compositor scans out the previous
     // one. The target still limits GPU submissions to two command slots.
     canvas.target.images = 3;
+    if (builtin.os.tag == .windows) {
+        // On Windows the host paces frames off the main thread to DWM
+        // composition; MAILBOX avoids FIFO queue backpressure stalls while
+        // staying tear-free (zui falls back to FIFO when unavailable).
+        canvas.target.mailbox = true;
+    }
     return canvas;
 }
 
-export fn akivli_canvas_resize(canvas: *zui.Canvas, width: u32, height: u32, scale: f32) void {
+export fn kephal_canvas_slot_ready(canvas: *zui.Canvas) bool {
+    const target = canvas.target;
+    if (target.recording) return true;
+    const next = (target.slot + 1) % target.slots.len;
+    const slot = &target.slots[next];
+    if (!slot.pending) return true;
+    return target.device.d.vkWaitForFences(target.device.handle, 1, &slot.fence, 1, 0) == vk.VK_SUCCESS;
+}
+
+export fn kephal_canvas_resize(canvas: *zui.Canvas, width: u32, height: u32, scale: f32) void {
     canvas.resize(.{ .width = width, .height = height, .scale = scale });
 }
 
-export fn akivli_canvas_begin(canvas: *zui.Canvas) void {
+export fn kephal_canvas_begin(canvas: *zui.Canvas) void {
     canvas.scene(0).begin();
 }
 
-export fn akivli_canvas_box(canvas: *zui.Canvas, tag: u32, x: f32, y: f32, w: f32, h: f32, radius: f32, color: *const [4]f32) void {
+export fn kephal_canvas_box(canvas: *zui.Canvas, tag: u32, x: f32, y: f32, w: f32, h: f32, radius: f32, color: *const [4]f32) void {
     canvas.scene(0).item(tag, .{ .box = .{
         .rect = .{ .x = x, .y = y, .w = w, .h = h },
         .radii = @splat(radius),
@@ -26,21 +42,21 @@ export fn akivli_canvas_box(canvas: *zui.Canvas, tag: u32, x: f32, y: f32, w: f3
     } });
 }
 
-export fn akivli_canvas_present(canvas: *zui.Canvas, now_ns: u64, background: *const [4]f32) bool {
+export fn kephal_canvas_present(canvas: *zui.Canvas, now_ns: u64, background: *const [4]f32) bool {
     canvas.scene(0).end();
     return canvas.frame(now_ns, background.*).more;
 }
 
-export fn akivli_canvas_close(canvas: *zui.Canvas) void {
+export fn kephal_canvas_close(canvas: *zui.Canvas) void {
     canvas.close();
 }
 
-export fn akivli_page_new(canvas: *zui.Canvas, page: *u32) bool {
+export fn kephal_page_new(canvas: *zui.Canvas, page: *u32) bool {
     page.* = canvas.atlas.glyphPage(true) orelse return false;
     return true;
 }
 
-export fn akivli_page_drop(canvas: *zui.Canvas, page: u32) void {
+export fn kephal_page_drop(canvas: *zui.Canvas, page: u32) void {
     canvas.atlas.glyphDrop(page);
 }
 
@@ -78,7 +94,7 @@ fn stageTile(canvas: *zui.Canvas, page: u32, region: *const PixelRegion) !?[*]u8
     return span.bytes;
 }
 
-export fn akivli_page_update_bgra(canvas: *zui.Canvas, page: u32, region: *const PixelRegion, source: [*]const u8, scratch: [*]u8) void {
+export fn kephal_page_update_bgra(canvas: *zui.Canvas, page: u32, region: *const PixelRegion, source: [*]const u8, scratch: [*]u8) void {
     const row: usize = @as(usize, region.w) * 4;
     const staging = stageTile(canvas, page, region) catch null;
     const pixels = staging orelse scratch;
@@ -96,7 +112,7 @@ export fn akivli_page_update_bgra(canvas: *zui.Canvas, page: u32, region: *const
     canvas.damage(.{ .x = @floatFromInt(region.dest_x), .y = @floatFromInt(region.dest_y), .w = @floatFromInt(region.w), .h = @floatFromInt(region.h) });
 }
 
-export fn akivli_page_draw(canvas: *zui.Canvas, page: u32, tag: u32, x: f32, y: f32, w: f32, h: f32) void {
+export fn kephal_page_draw(canvas: *zui.Canvas, page: u32, tag: u32, x: f32, y: f32, w: f32, h: f32) void {
     const bounds: zui.Rect = .{ .x = x, .y = y, .w = w, .h = h };
     const q = zui.Quad{ .dest = bounds, .source = .{ .x = 0, .y = 0, .w = w, .h = h } };
     canvas.scene(0).item(tag, .{ .glyphs = .{ .page = page, .quads = &.{q}, .color = @splat(1) } });
@@ -119,7 +135,7 @@ fn commandRect(v: [4]f32) zui.Rect {
     return .{ .x = v[0], .y = v[1], .w = v[2], .h = v[3] };
 }
 
-export fn akivli_commands(canvas: *zui.Canvas, commands: [*]const DrawCommand, count: usize) void {
+export fn kephal_commands(canvas: *zui.Canvas, commands: [*]const DrawCommand, count: usize) void {
     const scene = canvas.scene(0);
     for (commands[0..count]) |cmd| {
         const bounds = commandRect(cmd.bounds);
@@ -153,16 +169,16 @@ export fn akivli_commands(canvas: *zui.Canvas, commands: [*]const DrawCommand, c
     }
 }
 
-export fn akivli_glyph_page(canvas: *zui.Canvas, colored: bool, page: *u32) bool {
+export fn kephal_glyph_page(canvas: *zui.Canvas, colored: bool, page: *u32) bool {
     page.* = canvas.atlas.glyphPage(colored) orelse return false;
     return true;
 }
 
-export fn akivli_glyph_upload(canvas: *zui.Canvas, page: u32, width: u32, height: u32, row: u32, bytes: [*]const u8, length: usize) void {
+export fn kephal_glyph_upload(canvas: *zui.Canvas, page: u32, width: u32, height: u32, row: u32, bytes: [*]const u8, length: usize) void {
     canvas.atlas.glyphUpdate(page, 0, 0, width, height, bytes[0..length], row);
 }
 
-export fn akivli_canvas_continue(canvas: *zui.Canvas, now_ns: u64, background: *const [4]f32) bool {
+export fn kephal_canvas_continue(canvas: *zui.Canvas, now_ns: u64, background: *const [4]f32) bool {
     return canvas.frame(now_ns, background.*).more;
 }
 
@@ -170,7 +186,7 @@ const FrameTransfer = extern struct { buffer: usize, offset: usize, queue: usize
 
 // The buffer belongs to the current command slot until its fence signals.
 // The producer orders its Metal writes before the Vulkan copies on the shared queue.
-export fn akivli_frame_reserve(c: *zui.Canvas, bytes: usize, pages: [*]const u32, count: usize, out: *FrameTransfer) bool {
+export fn kephal_frame_reserve(c: *zui.Canvas, bytes: usize, pages: [*]const u32, count: usize, out: *FrameTransfer) bool {
     for (pages[0..count]) |page| {
         const place = c.atlas.textures.glyph(page) orelse return false;
         if (c.atlas.held[place.texture] != c.atlas.textures.slots[place.texture].class) return false;
@@ -183,7 +199,7 @@ export fn akivli_frame_reserve(c: *zui.Canvas, bytes: usize, pages: [*]const u32
     return true;
 }
 
-export fn akivli_frame_copy(c: *zui.Canvas, transfer: *const FrameTransfer, page: u32, region: *const PixelRegion) bool {
+export fn kephal_frame_copy(c: *zui.Canvas, transfer: *const FrameTransfer, page: u32, region: *const PixelRegion) bool {
     const place = c.atlas.textures.glyph(page) orelse return false;
     const img = &c.atlas.arrays[place.texture];
     const layout = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -199,4 +215,108 @@ export fn akivli_frame_copy(c: *zui.Canvas, transfer: *const FrameTransfer, page
     c.target.device.d.vkCmdCopyBufferToImage(buffer, @ptrFromInt(transfer.buffer), img.handle, layout, 1, &copy);
     c.damage(.{ .x = @floatFromInt(region.dest_x), .y = @floatFromInt(region.dest_y), .w = @floatFromInt(region.w), .h = @floatFromInt(region.h) });
     return true;
+}
+
+const native = @import("vk_renderer.zig");
+const Renderer = native.Renderer;
+
+export fn kephal_vk_open(display: *anyopaque, window: *anyopaque, width: u32, height: u32, scale: f32) ?*Renderer {
+    return Renderer.open(.{ .display = display, .window = window }, width, height, scale) catch null;
+}
+export fn kephal_vk_open_headless(width: u32, height: u32) ?*Renderer {
+    return Renderer.open(null, width, height, 1) catch null;
+}
+export fn kephal_vk_close(r: *Renderer) void {
+    r.close();
+}
+export fn kephal_vk_resize(r: *Renderer, width: u32, height: u32, scale: f32) bool {
+    r.resize(width, height, scale) catch return false;
+    return true;
+}
+export fn kephal_vk_slot_ready(r: *Renderer) bool {
+    return r.backend.ready();
+}
+export fn kephal_vk_gpu_time_ns(r: *Renderer) u64 {
+    return r.gpuTime(false);
+}
+export fn kephal_vk_wait_gpu_time_ns(r: *Renderer) u64 {
+    return r.gpuTime(true);
+}
+export fn kephal_vk_is_software(r: *Renderer) bool {
+    return r.backend.props.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_CPU;
+}
+export fn kephal_vk_stats(r: *Renderer, out: *native.FrameStats) void {
+    _ = r.gpuTime(false);
+    out.* = r.stats;
+}
+export fn kephal_vk_begin_frame(r: *Renderer) bool {
+    r.begin() catch return false;
+    return true;
+}
+export fn kephal_vk_abandon_frame(r: *Renderer) void {
+    if (r.cb != null) r.abandon();
+}
+export fn kephal_vk_upload_image(r: *Renderer, handle: u64, width: u32, height: u32, format: u32, rect: *const native.UploadRect, pixels: ?[*]const u8, length: usize, stride: usize) u64 {
+    if (r.cb == null or width > r.backend.props.limits.maxImageDimension2D or height > r.backend.props.limits.maxImageDimension2D) return 0;
+    return r.resources.uploadImage(handle, width, height, format, rect.*, native.slice(u8, pixels, length) catch return 0, stride) catch 0;
+}
+export fn kephal_vk_destroy_image(r: *Renderer, handle: u64) bool {
+    // Retirement belongs to the current (or last submitted) fenced slot.
+    r.resources.drop(handle) catch return false;
+    return true;
+}
+export fn kephal_vk_has_image(r: *Renderer, handle: u64) bool {
+    return r.resources.textures.contains(handle);
+}
+export fn kephal_vk_blur_image(r: *Renderer, image: u64, backdrop: *const native.VkBackdrop) u64 {
+    return r.blurImage(image, backdrop) catch 0;
+}
+export fn kephal_vk_register_effect(r: *Renderer, id: u64, builtin_kind: u32, spirv: ?[*]const u8, length: usize) bool {
+    r.shaders.register(id, builtin_kind, native.slice(u8, spirv, length) catch return false) catch return false;
+    return true;
+}
+export fn kephal_vk_draw_canvas(r: *Renderer, id: u64, list: *const native.VkDrawList) u64 {
+    return r.drawCanvas(id, list) catch 0;
+}
+export fn kephal_vk_submit_frame(r: *Renderer, mode: u32, prefix: ?*const native.VkDrawList, suffix: ?*const native.VkDrawList, dirty_rects: ?[*]const native.VkScissor, count: u32, present: u32) bool {
+    const areas = native.slice(native.VkScissor, dirty_rects, count) catch {
+        if (r.cb != null) r.abandon();
+        return false;
+    };
+    r.submitFrame(mode, prefix, suffix, areas, present != 0) catch return false;
+    return true;
+}
+export fn kephal_vk_readback(r: *Renderer, bgra: [*]u8, length: usize, stride: usize) bool {
+    r.readback(bgra[0..length], stride) catch return false;
+    return true;
+}
+export fn kephal_vk_present_deferred(r: *Renderer) bool {
+    return r.present_deferred;
+}
+export fn kephal_vk_sweep(r: *Renderer, max_idle_frames: u64) bool {
+    if (r.cb == null) return false;
+    r.resources.sweep(max_idle_frames) catch return false;
+    return true;
+}
+
+test "public C ABI matches Zig and renders a frame" {
+    _ = @import("vk_tests.zig");
+    const c = @import("kephal_abi");
+    try std.testing.expectEqual(224, @sizeOf(c.KephalVkInstance));
+    try std.testing.expectEqual(208, @offsetOf(c.KephalVkInstance, "transform2"));
+    inline for (.{ native.Instance, native.VkPass, native.VkBackdrop, native.VkScissor, native.UploadRect, native.VkBatch, native.VkDrawList, native.FrameStats }, .{ c.KephalVkInstance, c.KephalVkPass, c.KephalVkBackdrop, c.KephalVkScissor, c.KephalVkUploadRect, c.KephalVkBatch, c.KephalVkDrawList, c.KephalVkFrameStats }) |Z, C| {
+        try std.testing.expectEqual(@sizeOf(Z), @sizeOf(C));
+        inline for (@typeInfo(Z).@"struct".field_names) |field| try std.testing.expectEqual(@offsetOf(Z, field), @offsetOf(C, field));
+    }
+    const r = c.kephal_vk_open_headless(4, 2) orelse return error.OpenFailed;
+    defer c.kephal_vk_close(r);
+    try std.testing.expect(c.kephal_vk_begin_frame(r));
+    const list = c.KephalVkDrawList{ .width = 4, .height = 2, .clear_rgba = .{ 1, 1, 0, 1 } };
+    try std.testing.expect(c.kephal_vk_submit_frame(r, c.KEPHAL_VK_WHOLE, &list, null, null, 0, 0));
+    var pixels: [32]u8 = undefined;
+    try std.testing.expect(c.kephal_vk_readback(r, &pixels, pixels.len, 16));
+    try std.testing.expectEqual([4]u8{ 0, 255, 255, 255 }, pixels[0..4].*);
+    var stats: c.KephalVkFrameStats = undefined;
+    c.kephal_vk_stats(r, &stats);
+    try std.testing.expect(stats.gpu_ns != 0 and stats.adapter_name[0] != 0);
 }

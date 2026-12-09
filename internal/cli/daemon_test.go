@@ -3,12 +3,14 @@ package cli
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"kephal/internal/ipc"
+	"kephal/internal/platform"
 	agent "kephal/internal/runtime"
 )
 
@@ -96,5 +98,80 @@ func TestInProcessDaemonSessionEnsureAndStop(t *testing.T) {
 	ds.Stop()
 	if err := ping(context.Background(), client); err == nil {
 		t.Fatal("expected IPC endpoint closed after in-process daemon Stop")
+	}
+}
+
+func TestInProcessDaemonSessionRestart(t *testing.T) {
+	dir := t.TempDir()
+	client := ipc.Client{DataDir: dir}
+	ds := &daemonSession{
+		client:   client,
+		adapters: map[string]agent.Adapter{},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	defer ds.Stop()
+
+	if err := ds.Ensure(ctx); err != nil {
+		t.Fatalf("initial Ensure failed: %v", err)
+	}
+	if err := ds.Restart(ctx); err != nil {
+		t.Fatalf("Restart failed: %v", err)
+	}
+	info, err := pingConnectInfo(ctx, client)
+	if err != nil {
+		t.Fatalf("expected daemon to answer ping after Restart: %v", err)
+	}
+	if info.Backend != "kephal" {
+		t.Fatalf("unexpected backend after Restart: %+v", info)
+	}
+}
+
+func TestEnsureDaemonForGUIDoesNotAutoRestartOlderDaemon(t *testing.T) {
+	dir := t.TempDir()
+	client := ipc.Client{DataDir: dir}
+	ds := &daemonSession{
+		client:   client,
+		adapters: map[string]agent.Adapter{},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	defer ds.Stop()
+
+	if err := ds.Ensure(ctx); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	// Simulate a much newer GUI build connecting with NoAutoRestart=true:
+	// it must reuse the existing daemon so the GUI can prompt the user cleanly.
+	err := ensureDaemonWithConfig(ctx, client, ensureDaemonConfig{
+		ExePath:       "nonexistent-newer-binary",
+		BuildID:       "release:999999999:9999999999999999999",
+		NoAutoRestart: true,
+	})
+	if err != nil {
+		t.Fatalf("EnsureDaemonForGUI should reuse older running daemon without failing: %v", err)
+	}
+	if err := ping(ctx, client); err != nil {
+		t.Fatalf("daemon should still be running after NoAutoRestart ensure: %v", err)
+	}
+}
+
+func TestDaemonLockFreeCheck(t *testing.T) {
+	dir := t.TempDir()
+	if !isDaemonLockFree(dir) {
+		t.Fatal("expected absent daemon.lock to be reported free")
+	}
+	lockPath := filepath.Join(dir, "daemon.lock")
+	f, err := platform.Lock(lockPath)
+	if err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	if isDaemonLockFree(dir) {
+		_ = f.Close()
+		t.Fatal("expected held daemon.lock to be reported busy")
+	}
+	_ = f.Close()
+	if !isDaemonLockFree(dir) {
+		t.Fatal("expected released daemon.lock to be reported free")
 	}
 }

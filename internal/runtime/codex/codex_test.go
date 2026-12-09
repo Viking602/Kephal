@@ -965,7 +965,7 @@ func TestCodexReasoningSummaryEnabledAndContentDecoded(t *testing.T) {
 func TestParseSkillsListAndTurnInputs(t *testing.T) {
 	raw := json.RawMessage(`{
 		"data": [{
-			"cwd": "D:\\code\\Akivili",
+			"cwd": "D:\\code\\Kephal",
 			"skills": [
 				{
 					"name": "frontend-design",
@@ -986,7 +986,7 @@ func TestParseSkillsListAndTurnInputs(t *testing.T) {
 				{
 					"name": "repo-skill",
 					"description": "Project helper",
-					"path": "D:\\code\\Akivili\\.agents\\skills\\repo-skill\\SKILL.md",
+					"path": "D:\\code\\Kephal\\.agents\\skills\\repo-skill\\SKILL.md",
 					"scope": "repo",
 					"enabled": true
 				}

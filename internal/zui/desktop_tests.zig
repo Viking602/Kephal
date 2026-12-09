@@ -1,0 +1,1297 @@
+const std = @import("std");
+const root = @import("desktop.zig");
+const actions = @import("desktop_actions.zig");
+const t = std.testing;
+const D = root.Desktop;
+const Fixture = struct {
+    d: D,
+    r: *root.ui.vk_renderer.Renderer,
+    now: f64 = 1,
+    fn init() !Fixture {
+        const r = try root.ui.vk_renderer.Renderer.open(null, 1440, 900, 1);
+        errdefer r.close();
+        return .{ .d = try D.init(t.allocator, t.io, .{ .persist = false }, r), .r = r };
+    }
+    fn deinit(f: *Fixture) void {
+        f.d.deinit();
+        f.r.close();
+    }
+    fn frame(f: *Fixture) !root.ui.scene.Mode {
+        f.now += 1.0 / 60.0;
+        const mode = try f.d.frame(1440, 900, 1, f.now, false);
+        if (mode != .unchanged) try t.expect(f.r.gpuTime(true) > 0);
+        return mode;
+    }
+    fn settle(f: *Fixture) !void {
+        for (0..240) |_| {
+            if (!f.d.frameRequested()) return;
+            _ = try f.frame();
+        }
+        return error.DesktopDidNotSettle;
+    }
+    fn key(f: *Fixture, code: u32, ctrl: bool) !void {
+        try f.d.event(.{ .key_down = .{ .code = code, .scan = 0, .extended = false, .repeated = false, .shift = false, .ctrl = ctrl, .alt = false } });
+    }
+};
+test "desktop workbench backdrop is drawn once before wallpaper and the islands sample it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.d.bind(null);
+    for ([_][]const u8{ "", "preset:alpine-dusk", "" }) |wallpaper| {
+        f.d.prefs.value.Wallpaper = wallpaper;
+        _ = try f.frame();
+        const c = f.d.c;
+        try t.expectEqual(wallpaper.len > 0, c.wallpaper_visible);
+        try t.expectEqual(c.wallpaper_visible, f.d.work.wallpaper_visible);
+        var base: usize = 0;
+        var wallpaper_layer: ?usize = null;
+        var stage_blur: ?usize = null;
+        for (c.scene.items.items, 0..) |it, i| {
+            if (std.meta.eql(it.i.rect, c.pixels(c.viewport))) {
+                if (it.i.params[2] == 4 and it.stops_len == 2) base += 1;
+                if (it.i.params[2] == 8 and it.stops_len == 2 and
+                    std.meta.eql(c.scene.stops.items[it.stops_start].color, root.ui.theme.hex(0x516d80))) wallpaper_layer = i;
+            }
+            if (it.effect == 2 and std.meta.eql(it.i.rect, c.pixels(f.d.work.stage_rect))) stage_blur = i;
+        }
+        try t.expectEqual(@as(usize, 1), base);
+        if (wallpaper.len > 0) {
+            try t.expect(wallpaper_layer != null and stage_blur != null and wallpaper_layer.? < stage_blur.?);
+        } else try t.expect(stage_blur == null and wallpaper_layer == null);
+    }
+}
+
+test "Full integrated desktop render & mode switching" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.d.bind(null);
+    var signatures: [5]u64 = undefined;
+    const bytes = try t.allocator.alloc(u8, 1440 * 900 * 4);
+    defer t.allocator.free(bytes);
+    for ([_]root.wb.StudioMode{ .chat, .dag, .board, .tern, .hud }, 0..) |mode, i| {
+        try f.d.switchMode(mode);
+        _ = try f.frame();
+        try f.r.readback(bytes, 1440 * 4);
+        signatures[i] = std.hash.Wyhash.hash(0, bytes);
+        for (signatures[0..i]) |old| try t.expect(old != signatures[i]);
+    }
+    try f.key(0xdc, true);
+    _ = try f.frame();
+    try t.expect(f.d.work.workspace_rect.w > 100);
+    try t.expectEqual(@as(f32, 10), f.d.work.workspace_rect.x - f.d.work.stage_rect.right());
+    try f.r.readback(bytes, 1440 * 4);
+    try t.expect(std.hash.Wyhash.hash(0, bytes) != signatures[4]);
+}
+test "GUI and CLI, bottom terminal and changes route to distinct island surfaces" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const d = &f.d;
+    d.bind(null);
+    try d.store.select("p", "t");
+    try d.store.applySnapshot(try root.app.protocol.parse(root.app.protocol.Snapshot, t.allocator,
+        \\{"Projects":[{"ID":"p","Path":"repo","Branch":"main"}],"Threads":[{"ID":"t","ProjectID":"p","Title":"Pull latest","Worktree":"worktree"}]}
+    ), "t");
+    _ = try f.frame();
+    try actions.workAction(d, .{ .set_cli_mode = true });
+    _ = try f.frame();
+    try t.expect(d.prefs.value.CLIMode and d.stageTerminal());
+    try t.expect(!d.work.workspace_open and d.work.cli_terminal_rect.isEmpty() and d.pane.terminal.viewport.isEmpty());
+    try reply(d, 1, "tern.status", "null",
+        \\{"tabs":[{"block_id":"vpty-1","host_label":"Native","live_cwd":"cli-repo"}]}
+    );
+    _ = try f.frame();
+    const cli = d.work.cli_terminal_rect;
+    try t.expectEqual(d.work.content_rect.y + 38, cli.y);
+    try t.expectEqual(cli.inset(.all(8)), d.pane.terminal.viewport);
+    try t.expect(d.pane.terminal.hide_header);
+    try t.expectEqualStrings("Native", d.pane.terminal.host_label);
+    try t.expectEqualStrings("cli-repo", d.pane.terminal.cwd_hint);
+    try t.expectEqual(d.modal.language(), d.pane.language);
+    try t.expectEqual(d.modal.language(), d.pane.terminal.language);
+    _ = d.c.layout.setFocus(root.wb.id("cli.new"));
+    try f.key(13, false);
+    _ = try f.frame();
+    try t.expect(d.work.cli_composing and !d.terminalVisible());
+    try t.expect(d.work.cli_terminal_rect.isEmpty() and d.pane.terminal.viewport.isEmpty());
+    try t.expect(d.pane.terminal.terminal == null);
+    for (d.c.layout.regions.items) |region| try t.expect(region.id != root.workspace.terminal_view.viewport_id);
+    d.prefs.value.Language = "en";
+    try f.key('J', true);
+    _ = try f.frame();
+    try t.expect(!d.stageTerminal() and d.prefs.value.ShowChecks);
+    try t.expect(d.work.drawer_rect.h > 100);
+    try t.expect(d.pane.terminal.viewport.y >= d.work.drawer_rect.y);
+    try t.expect(!d.pane.terminal.hide_header);
+    try t.expectEqualStrings("Pull latest", d.pane.terminal.host_label);
+    try t.expectEqualStrings("worktree", d.pane.terminal.cwd_hint);
+    try t.expectEqual(root.workspace.Language.en, d.pane.language);
+    try t.expectEqual(d.modal.language(), d.pane.terminal.language);
+    try actions.workAction(d, .open_changes);
+    _ = try f.frame();
+    try t.expect(d.work.workspace_open and d.pane.tab == .changes);
+    try t.expect(d.work.drawer_open and d.work.workspace_rect.x == d.work.stage_rect.right() + 10);
+    try f.key('J', true);
+    _ = try f.frame();
+    try t.expect(d.work.drawer_rect.isEmpty() and d.work.workspace_open);
+    d.pane.tab = .terminal;
+    try data.loadPane(d);
+    d.prefs.value.Wallpaper = "preset:alpine-dusk";
+    _ = try f.frame();
+    try t.expect(!d.pane.terminal.hide_header);
+    const island = d.work.workspace_rect;
+    try t.expectEqual(island.inset(.all(1)).inset(.{ .top = 39 + 36 }).inset(.all(8)), d.pane.terminal.viewport);
+    var island_blurs: usize = 0;
+    for (d.c.scene.items.items) |item| {
+        if (item.effect != 2) continue;
+        const r = item.i.rect;
+        if (r[0] >= island.x and r[1] >= island.y and r[0] + r[2] <= island.right() and r[1] + r[3] <= island.bottom()) island_blurs += 1;
+    }
+    try t.expectEqual(@as(usize, 1), island_blurs);
+
+    try d.setCLIMode(true);
+    try actions.workAction(d, .{ .cli_select_tab = "vpty-1" });
+    _ = try f.frame();
+    try t.expect(d.terminal_is_cli and d.pane.terminal.hide_header);
+    // Right-island navigation must hand off the native input region exactly once.
+    const terminal_tab = root.ui.widgets.childId(root.workspace.tabs_id, @backingInt(root.workspace.WorkspaceTab.terminal));
+    _ = d.c.layout.setFocus(terminal_tab);
+    try f.key(13, false);
+    _ = try f.frame();
+    var regions: usize = 0;
+    for (d.c.layout.regions.items) |region| if (region.id == root.workspace.terminal_view.viewport_id) {
+        regions += 1;
+    };
+    try t.expectEqual(@as(usize, 1), regions);
+    try t.expect(!d.terminal_is_cli and !d.stageTerminal() and d.pane.tab == .terminal);
+    _ = try f.frame();
+    try t.expect(!d.pane.terminal.hide_header and d.pane.terminal.viewport.x > island.x);
+}
+
+test "Full integrated Settings modal 0-FPS occlusion + RTX 5070 backdrop hit" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.d.bind(null);
+    try f.d.store.select("p", "t");
+    const json = "{\"Projects\":[{\"ID\":\"p\"}],\"Threads\":[{\"ID\":\"t\",\"ProjectID\":\"p\",\"Runtime\":\"codex\"}],\"Runs\":[{\"ID\":\"r\",\"ThreadID\":\"t\",\"State\":\"running\"}]}";
+    try f.d.store.applySnapshot(try root.app.protocol.parse(root.app.protocol.Snapshot, t.allocator, json), "t");
+    _ = try f.frame();
+    try t.expect(f.d.c.scheduler.frameRequested());
+    try f.key(0xbc, true);
+    _ = try f.frame();
+    try f.settle();
+    const paused = f.d.c.workbench_time;
+    const id = root.ui.widgets.childId(root.settings.id("settings.tab"), @backingInt(root.settings.SettingsTab.projects));
+    for (f.d.c.layout.regions.items) |region| {
+        if (region.id == id) {
+            try f.d.c.feed(.{ .move = .{ .x = region.rect.x + 10, .y = region.rect.y + 10 } });
+            break;
+        }
+    } else return error.MissingTab;
+    try t.expectEqual(root.ui.scene.Mode.hit, try f.frame());
+    try t.expectEqual(@as(u32, 0), f.r.stats.blur_passes);
+    try f.settle();
+    try t.expectEqual(paused, f.d.c.workbench_time);
+    try t.expect(!f.d.frameRequested());
+    try f.key(27, false);
+    _ = try f.frame();
+    try t.expect(f.d.c.scheduler.frameRequested());
+    try t.expect(f.d.c.workbench_time > paused);
+}
+test "Global keyboard shortcuts & Theme Wave transition" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.d.bind(null);
+    _ = try f.frame();
+    try f.key('K', true);
+    _ = try f.frame();
+    try t.expect(f.d.modal.palette.open);
+    try f.key(27, false);
+    try f.key(0xbc, true);
+    _ = try f.frame();
+    try t.expect(f.d.modal.open);
+    try f.key(27, false);
+    try f.key('B', true);
+    _ = try f.frame();
+    try t.expect(f.d.prefs.value.SidebarHidden);
+    try actions.workAction(&f.d, .{ .toggle_theme_dark = .{ .x = 45, .y = 22 } });
+    _ = try f.frame();
+    try t.expect(f.d.wave.?.new != 0);
+    try f.settle();
+    try t.expect(f.d.wave_frames > 2);
+    try t.expect(f.d.c.palette.dark);
+    try actions.settingsAction(&f.d, .{ .set_theme_preset = .graphite });
+    _ = try f.frame();
+    try f.settle();
+    try t.expectEqual(root.ui.theme.Preset.graphite, f.d.c.palette.preset);
+    try t.expectEqual(root.ui.scene.Mode.unchanged, try f.frame());
+}
+test "Live Action -> Store -> RPC queue integration" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    var d = try D.init(t.allocator, t.io, .{ .persist = false, .dir = dir }, null);
+    defer d.deinit();
+    d.bind(null);
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .data_dir = dir, .io = t.io }, null, null);
+    try d.select("project", "thread");
+    try actions.workAction(&d, .{ .send_message = .{ .ThreadID = d.store.active_thread, .Text = "hello" } });
+    try d.settingsTab(.data_storage);
+    try actions.settingsAction(&d, .restart_backend_daemon);
+    try actions.workspaceAction(&d, .{ .open_file = "notes.md" });
+    try actions.studioAction(&d, .{ .board_move_card = .{ .id = "card", .column = .review } });
+    const expected = [_]struct { method: []const u8, field: ?[]const u8 = null, value: []const u8 = "" }{
+        .{ .method = "run.send", .field = "ThreadID", .value = "thread" }, .{ .method = "storage.stats" },                                      .{ .method = "shutdown" },
+        .{ .method = "file", .field = "ProjectID", .value = "project" },   .{ .method = "board.update", .field = "column", .value = "review" },
+    };
+    const deadline = std.Io.Clock.awake.now(t.io).toMilliseconds() + 5000;
+    for (expected) |want| {
+        const item = while (std.Io.Clock.awake.now(t.io).toMilliseconds() < deadline) {
+            if (d.worker.?.take()) |got| break got;
+            try t.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.WorkerTimeout;
+        defer item.deinit();
+        try t.expectEqualStrings(want.method, item.method);
+        if (want.field) |name| {
+            const v = try root.app.protocol.parse(std.json.Value, t.allocator, item.params_json);
+            defer v.deinit();
+            try t.expectEqualStrings(want.value, v.value.object.get(name).?.string);
+        }
+    }
+    try t.expect(d.restarting);
+    try t.expectEqual(root.settings.SettingsTab.data_storage, d.modal.tab);
+}
+
+const Condition = enum { online, project, thread, document, board, storage, cli_and_provider_saved, provider_deleted, cli_stream, cli_output, cli_closed, restarted };
+
+const protocol = root.app.protocol;
+const data = @import("desktop_data.zig");
+
+fn queuedDesktop(dir: std.Io.Dir) !D {
+    const path = try dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    errdefer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .data_dir = path, .io = t.io }, null, null);
+    return d;
+}
+
+fn takeRequest(d: *D, method: []const u8) !*root.app.worker.Completion {
+    d.worker.?.flushPending();
+    const req = d.worker.?.take() orelse return error.MissingRequest;
+    errdefer req.deinit();
+    try t.expectEqualStrings(method, req.method);
+    return req;
+}
+
+fn expectRequest(d: *D, method: []const u8, params: anytype) !u64 {
+    const req = try takeRequest(d, method);
+    defer req.deinit();
+    const expected = try std.json.Stringify.valueAlloc(t.allocator, params, .{});
+    defer t.allocator.free(expected);
+    try t.expectEqualStrings(expected, req.params_json);
+    return req.ticket;
+}
+
+fn expectStream(d: *D, method: []const u8, params: anytype) !void {
+    const worker = d.terminal_worker orelse return error.MissingStream;
+    worker.flushPending();
+    const req = worker.take() orelse return error.MissingStream;
+    defer req.deinit();
+    try t.expectEqualStrings(method, req.method);
+    try t.expect(req.streaming);
+    const expected = try std.json.Stringify.valueAlloc(t.allocator, params, .{});
+    defer t.allocator.free(expected);
+    try t.expectEqualStrings(expected, req.params_json);
+}
+
+// Feed a daemon response through the same two consumers used by the UI thread.
+fn reply(d: *D, ticket: u64, method: []const u8, params: []const u8, result: []const u8) !void {
+    const framing = root.app.ipc_client.framing;
+    const json = try std.json.Stringify.valueAlloc(t.allocator, .{ .version = 1, .request_id = "mock", .result = framing.Raw{ .bytes = result } }, .{});
+    defer t.allocator.free(json);
+    const wire = try framing.decodeResponse(t.allocator, json, "mock");
+    defer wire.deinit();
+    var item: root.app.worker.Completion = .{ .allocator = t.allocator, .ticket = ticket, .method = method, .params_json = params, .outcome = .{ .rpc = wire } };
+    try d.store.consumeCompletion(&item);
+    data.completion(d, &item);
+}
+
+test "title and notification edits survive consecutive saves, stale replies and re-projection" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    const original =
+        \\{"settings":{"future":{"keep":7},"title_generator":{"model":"old","extra":3},"notifications":{"disable_completed":true,"extra":5}}}
+    ;
+    d.store.settings = try protocol.parse(protocol.SettingsState, t.allocator, original);
+    data.project(&d);
+    try t.expect(d.modal.data.notifications.disable_completed);
+    try t.expectEqualStrings("old", d.modal.data.settings.title_generator.model);
+    try reply(&d, 0, "settings.get", "null", original);
+
+    const title: protocol.TitleGeneratorConfig = .{ .disabled = true, .runtime = "codex", .model = "new" };
+    try actions.settingsAction(&d, .{ .set_title_generator = title });
+    const first = try takeRequest(&d, "settings.save");
+    defer first.deinit();
+    data.project(&d);
+    try t.expectEqualDeep(title, d.modal.data.settings.title_generator);
+    const notifications: root.settings.NotificationConfig = .{ .disable_all = true, .disable_waiting_input = true, .disable_error = true, .mute_sound = true };
+    try actions.settingsAction(&d, .{ .set_notifications = notifications });
+    const second = try takeRequest(&d, "settings.save");
+    defer second.deinit();
+    data.project(&d);
+    try t.expectEqualDeep(notifications, d.modal.data.notifications);
+
+    const body = try protocol.parse(std.json.Value, t.allocator, second.params_json);
+    defer body.deinit();
+    const flags = body.value.object.get("notifications").?.object;
+    inline for (@typeInfo(protocol.NotificationConfig).@"struct".field_names) |name| {
+        try t.expectEqual(@field(notifications, name), flags.get(name).?.bool);
+    }
+    try t.expectEqual(5, flags.get("extra").?.integer);
+    try t.expectEqual(3, body.value.object.get("title_generator").?.object.get("extra").?.integer);
+    try t.expectEqual(7, body.value.object.get("future").?.object.get("keep").?.integer);
+    for ([_]*root.app.worker.Completion{ first, second }) |request| {
+        const response = try std.fmt.allocPrint(t.allocator, "{{\"settings\":{s}}}", .{request.params_json});
+        defer t.allocator.free(response);
+        try reply(&d, request.ticket, request.method, request.params_json, response);
+        data.project(&d);
+        try t.expectEqualDeep(title, d.modal.data.settings.title_generator);
+        try t.expectEqualDeep(notifications, d.modal.data.notifications);
+    }
+    const stored = d.store.settings.?.value.settings;
+    try t.expectEqualDeep(title, stored.title_generator);
+    inline for (@typeInfo(protocol.NotificationConfig).@"struct".field_names) |name| {
+        try t.expectEqual(@field(notifications, name), @field(stored.notifications, name));
+    }
+    try reply(&d, second.ticket + 1, "settings.get", "null", "{\"settings\":{}}");
+    data.project(&d);
+    try t.expectEqualDeep(protocol.TitleGeneratorConfig{}, d.modal.data.settings.title_generator);
+    try t.expectEqualDeep(root.settings.NotificationConfig{}, d.modal.data.notifications);
+}
+
+test "Settings diff layout, test notification, runtime refresh and HUD tab routing" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    for ([_]bool{ true, false }) |split| {
+        d.prefs_dirty = false;
+        try actions.settingsAction(&d, .{ .set_diff_split = split });
+        try t.expect(d.prefs_dirty);
+        try t.expectEqual(split, d.prefs.value.DiffSplit);
+        try t.expectEqual(split, d.pane.files.split);
+    }
+    for ([_][]const u8{ "en", "zh-Hans" }, [_][]const u8{ "Test notification sent", "已发送测试通知" }) |lang, message| {
+        d.modal.prefs.Language = lang;
+        try actions.settingsAction(&d, .test_notification);
+        try t.expect(d.toast_active and d.toast_kind == .info);
+        try t.expectEqualStrings(message, d.toast[0..d.toast_len]);
+    }
+    try actions.settingsAction(&d, .refresh_runtimes);
+    _ = try expectRequest(&d, "probe", .{ .Force = true });
+
+    const tabs = [_]root.settings.SettingsTab{ .appearance, .agents, .shortcuts, .data_storage, .usage, .projects, .extensions, .automation, .relay, .cli_terminal, .model_providers, .archived, .sandbox, .about };
+    for (tabs, 0..) |tab, i| {
+        const next = d.worker.?.next_ticket;
+        try actions.studioAction(&d, .{ .hud_open_settings_tab = @intCast(i) });
+        try t.expect(d.modal.open);
+        try t.expectEqual(tab, d.modal.tab);
+        if (tab == .about) try t.expectEqual(next, d.worker.?.next_ticket);
+    }
+    try actions.studioAction(&d, .{ .hud_open_settings_tab = 255 });
+    try t.expectEqual(root.settings.SettingsTab.about, d.modal.tab);
+}
+
+test "About checks releases on supported daemons and guides older daemons to Releases" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.modal.prefs.Language = "en";
+    try reply(&d, 0, "settings.get", "null", "{\"settings\":{}}");
+    const next = d.worker.?.next_ticket;
+    try actions.settingsAction(&d, .check_updates);
+    try t.expectEqual(next, d.worker.?.next_ticket);
+    try t.expect(d.toast_active and d.toast_kind == .info);
+    try t.expectEqualStrings("Check GitHub Releases for the latest version.", d.toast[0..d.toast_len]);
+    try reply(&d, 0, "settings.get", "null", "{\"settings\":{\"updater\":{}}}");
+    try actions.settingsAction(&d, .check_updates);
+    const ticket = try expectRequest(&d, "updater.check", .{ .Force = true });
+    try reply(&d, ticket, "updater.check", "{}", "{\"check\":{\"status\":\"available\"}}");
+    try t.expect(d.toast_kind == .info);
+    try t.expectEqualStrings("A new version is available on GitHub Releases.", d.toast[0..d.toast_len]);
+}
+
+test "default runtime and composer effort reach active threads and both new-thread paths" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try reply(&d, 0, "settings.get", "null", "{\"settings\":{}}");
+    try actions.settingsAction(&d, .{ .runtime_set_default = .{ .runtime = "Claude Code", .model = "pro", .effort = "low", .make_default = true } });
+    const save = try takeRequest(&d, "settings.save");
+    defer save.deinit();
+    const body = try protocol.parse(protocol.Settings, t.allocator, save.params_json);
+    defer body.deinit();
+    const runtime = body.value.runtimes.?.map.get("claude").?;
+    try t.expectEqualStrings("pro", runtime.model);
+    try t.expectEqualStrings("low", runtime.effort);
+    try t.expect(d.prefs_dirty);
+    try t.expectEqualStrings("claude", d.prefs.value.LastRuntime);
+    try t.expectEqualStrings("pro", d.prefs.value.LastModel);
+    try t.expectEqualStrings("low", d.prefs.value.LastEffort);
+
+    try d.store.select("p", "active");
+    d.prefs_dirty = false;
+    try actions.workAction(&d, .{ .select_effort = "medium" });
+    _ = try expectRequest(&d, "thread.config", .{ .ThreadID = "active", .Effort = "medium" });
+    try t.expect(d.prefs_dirty);
+    try t.expectEqualStrings("medium", d.prefs.value.LastEffort);
+    try d.store.select("p", "");
+    d.prefs_dirty = false;
+    const next = d.worker.?.next_ticket;
+    try actions.workAction(&d, .{ .select_effort = "high" });
+    try actions.workAction(&d, .{ .select_model = .{ .runtime = "Codex", .model = "quick" } });
+    try t.expectEqual(next, d.worker.?.next_ticket);
+    try t.expect(d.prefs_dirty);
+    try t.expectEqualStrings("high", d.prefs.value.LastEffort);
+    try actions.workAction(&d, .{ .new_thread = "p" });
+    try actions.workAction(&d, .{ .send_message = .{ .Text = "first message" } });
+    for (0..2) |_| {
+        const req = try takeRequest(&d, "thread.create");
+        defer req.deinit();
+        const create = try protocol.parse(protocol.CreateParams, t.allocator, req.params_json);
+        defer create.deinit();
+        try t.expectEqualStrings("p", create.value.ProjectID);
+        try t.expectEqualStrings("codex", create.value.Runtime);
+        try t.expectEqualStrings("quick", create.value.Model);
+        try t.expectEqualStrings("high", create.value.Effort);
+    }
+}
+
+test "workbench quota refresh tracks overlapping requests through success and failure" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try actions.workAction(&d, .refresh_quotas);
+    try d.rpc("providers.quotas", .{});
+    const forced = try takeRequest(&d, "providers.quotas");
+    defer forced.deinit();
+    try t.expectEqualStrings("{\"force\":true}", forced.params_json);
+    try reply(&d, forced.ticket, forced.method, forced.params_json,
+        \\{"providers":{"custom":{"provider_id":"custom","quota":{"buckets":[{"used_percent":81}]}}}}
+    );
+    try t.expect(d.work.quotas_loading);
+    const failed = try takeRequest(&d, "providers.quotas");
+    defer failed.deinit();
+    const failure = root.app.worker.Completion{ .allocator = t.allocator, .method = failed.method, .ticket = failed.ticket, .outcome = .{ .rpc = error.TestQuotaFailure } };
+    data.completion(&d, &failure);
+    data.project(&d);
+    try t.expect(!d.work.quotas_loading);
+    try t.expectEqual(@as(f64, 81), d.work.quotas[0].quota.?.buckets.?[0].used_percent);
+
+    // Native subscription updates fetch the daemon's cached probe once per batch.
+    d.store.refresh_catalog = false;
+    const batch = try protocol.parse(?[]const protocol.DaemonEvent, t.allocator,
+        \\[{"kind":"QuotaUpdated","source":"codex"},{"kind":"QuotaUpdated","source":"agy"}]
+    );
+    defer batch.deinit();
+    const events = root.app.worker.Completion{ .allocator = t.allocator, .outcome = .{ .events = batch } };
+    data.completion(&d, &events);
+    const cached = try takeRequest(&d, "probe");
+    defer cached.deinit();
+    const params = try protocol.parse(protocol.ProbeParams, t.allocator, cached.params_json);
+    defer params.deinit();
+    try t.expect(params.value.CachedOnly and !params.value.Force);
+}
+
+test "startup hydrates daemon-wide catalogs across initial scope selection" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    const online: root.app.worker.Completion = .{ .allocator = t.allocator, .outcome = .{ .connection = null } };
+    try d.store.consumeCompletion(&online);
+    _ = try data.drainStore(&d, d.worker.?);
+    try t.expect(d.work.quotas_loading);
+    const ping = try takeRequest(&d, "ping");
+    ping.deinit();
+    const settings = try takeRequest(&d, "settings.get");
+    defer settings.deinit();
+    const snapshot = try takeRequest(&d, "snapshot");
+    defer snapshot.deinit();
+    try reply(&d, snapshot.ticket, snapshot.method, snapshot.params_json,
+        \\{"Projects":[{"ID":"p"}],"Threads":[{"ProjectID":"p","ID":"t"}]}
+    );
+    try t.expectEqualStrings("t", d.store.active_thread);
+    const probe = try takeRequest(&d, "probe");
+    defer probe.deinit();
+    const params = try protocol.parse(protocol.ProbeParams, t.allocator, probe.params_json);
+    defer params.deinit();
+    try t.expect(params.value.CachedOnly);
+    try reply(&d, probe.ticket, probe.method, probe.params_json,
+        \\{"agy":{"Name":"AGY"},"claude":{"Name":"Claude Code"},"codex":{"Name":"Codex"},"dim":{"Name":"DimAgent","Models":[{"id":"pro","efforts":["low","high"],"default_effort":"high","context_window":{"max":12345},"tool_calling":true}],"Capabilities":{"tools":{"State":"available"}}},"pi":{"Name":"Pi"}}
+    );
+    const usage = try takeRequest(&d, "usage.stats");
+    defer usage.deinit();
+    try reply(&d, usage.ticket, usage.method, usage.params_json, "{}");
+    const quotas = try takeRequest(&d, "providers.quotas");
+    defer quotas.deinit();
+    try reply(&d, quotas.ticket, quotas.method, quotas.params_json,
+        \\{"providers":{"custom":{"provider_id":"custom"}}}
+    );
+    try reply(&d, settings.ticket, settings.method, settings.params_json,
+        \\{"settings":{"model_providers":[{"id":"custom","enabled":true}]}}
+    );
+    data.project(&d);
+    try t.expect(!d.work.quotas_loading and d.work.now_unix > 0);
+    try t.expectEqualStrings("custom", d.work.quotas[0].provider_id);
+    try t.expectEqual(5, d.modal.data.runtimes.len);
+    try t.expectEqual(5, d.work.runtimes.len);
+    for (d.work.runtimes, d.modal.data.runtimes, [_][]const u8{ "agy", "claude", "codex", "dim", "pi" }, [_][]const u8{ "AGY", "Claude Code", "Codex", "DimAgent", "Pi" }) |work, modal, id, display| {
+        try t.expectEqualStrings(id, work.ID);
+        try t.expectEqualStrings(id, modal.ID);
+        try t.expectEqualStrings(display, work.Name);
+        try t.expectEqualStrings(display, modal.Name);
+    }
+    const dim = d.work.runtimes[3];
+    const model = dim.Models.?[0];
+    try t.expectEqualStrings("high", model.default_effort);
+    try t.expectEqualStrings("low", model.efforts.?[0]);
+    try t.expectEqual(12345, model.context_window.?.max);
+    try t.expect(model.tool_calling.?);
+    try t.expectEqualStrings("available", dim.Capabilities.?.map.get("tools").?.State);
+    try t.expectEqualStrings("custom", d.modal.data.settings.model_providers.?[0].id);
+    try t.expectEqualStrings("custom", d.studio.hud.providers[0].id);
+    try t.expect(d.store.usage != null);
+}
+
+test "Model Studio targets the action runtime and thread config uses the canonical ID" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try d.store.select("p", "t");
+    d.prefs.value.LastRuntime = "agy";
+    d.catalog.settings_json = try t.allocator.dupe(u8,
+        \\{"settings":{"runtimes":{"agy":{"model":"keep"},"codex":{"other":1}}}}
+    );
+    try actions.settingsAction(&d, .{ .select_model_default = .{ .provider = "CoDeX", .model = "new", .effort = "high" } });
+    const save = try takeRequest(&d, "settings.save");
+    defer save.deinit();
+    const body = try protocol.parse(protocol.Settings, t.allocator, save.params_json);
+    defer body.deinit();
+    try t.expectEqualStrings("keep", body.value.runtimes.?.map.get("agy").?.model);
+    try t.expectEqualStrings("new", body.value.runtimes.?.map.get("codex").?.model);
+    try t.expectEqualStrings("codex", d.prefs.value.LastRuntime);
+    try actions.workAction(&d, .{ .select_model = .{ .runtime = "DimAgent", .model = "pro" } });
+    const config = try takeRequest(&d, "thread.config");
+    defer config.deinit();
+    const mutation = try protocol.parse(protocol.ThreadConfigParams, t.allocator, config.params_json);
+    defer mutation.deinit();
+    try t.expectEqualStrings("dim", mutation.value.Runtime.?);
+    try t.expectEqualStrings("t", mutation.value.ThreadID);
+    try t.expectError(error.UnknownRuntime, actions.settingsAction(&d, .{ .select_model_default = .{ .provider = "missing", .model = "oops" } }));
+}
+
+test "scrolling up at the chat boundary requests older rows and system appearance follows Windows" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.bind(null);
+    try d.store.select("p", "t");
+    try reply(&d, 0, "snapshot", "{\"ThreadID\":\"t\"}",
+        \\{"Threads":[{"ID":"t","ProjectID":"p"}],"Timeline":[{"ID":"last","Seq":80,"Kind":"user","Text":"latest"}],"HasOlder":true}
+    );
+    try actions.settingsCommand(&d, .{ .set_appearance = .system });
+    const dark = @import("desktop_native.zig").systemDark();
+    d.system_dark = !dark;
+    d.refreshSystemAppearance();
+    _ = try d.frame(960, 640, 1, 1, false);
+    const changes = try takeRequest(&d, "changes");
+    defer changes.deinit();
+    try reply(&d, changes.ticket, changes.method, changes.params_json,
+        \\[{"Path":"main.zig","Added":12,"Removed":4},{"Path":"build.zig","Added":3,"Removed":1}]
+    );
+    try t.expectEqual(@as(usize, 2), d.work.changes.files);
+    try t.expectEqual(@as(i64, 15), d.work.changes.added);
+    try t.expectEqual(@as(i64, 5), d.work.changes.removed);
+    try t.expectEqual(dark, d.c.palette.dark);
+    try t.expectEqual(@as(f32, 14), d.work.chat_font_size);
+    try t.expect(!d.store.loading_older);
+    const bounds = for (d.c.layout.regions.items) |region| {
+        if (region.id == root.wb.id("chat.list")) break region.rect;
+    } else return error.MissingTimeline;
+    try d.c.feed(.{ .scroll = .{ .at = .{ .x = bounds.x + 20, .y = bounds.y + 12 }, .dy = -120, .source = .trackpad } });
+    _ = try d.frame(960, 640, 1, 1.016, false);
+    const pill = for (d.c.layout.regions.items) |region| {
+        if (region.id == root.wb.id("header.changes")) break region.rect;
+    } else return error.MissingDiffPill;
+    try t.expect(pill.y >= d.work.stage_rect.y and pill.bottom() <= d.work.content_rect.y);
+    const request = try takeRequest(&d, "history");
+    defer request.deinit();
+    try t.expect(d.store.loading_older);
+    try d.store.select("p", "other");
+    try reply(&d, request.ticket, request.method, request.params_json, "{\"Entries\":[{\"ID\":\"wrong thread\",\"Seq\":5}]}");
+    try t.expectEqual(0, d.store.timeline.len);
+    try t.expectEqual(0, d.store.oldest_seq);
+    try t.expect(!d.store.loading_older and !d.store.has_older);
+}
+
+test "older history requests deduplicate, retry, prepend and stop at exhaustion" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try d.store.select("p", "t");
+    const snap =
+        \\{"CutoffSeq":90,"Timeline":[{"ID":"b","Seq":82,"Text":"live"}],"HasOlder":true}
+    ;
+    try reply(&d, 0, "snapshot", "{\"ThreadID\":\"t\"}", snap);
+    try d.loadOlderHistory();
+    const failed = try takeRequest(&d, "history");
+    defer failed.deinit();
+    try t.expectError(error.FileNotFound, failHistory(&d, failed.ticket));
+    try t.expect(!d.store.loading_older and d.store.has_older);
+    try d.loadOlderHistory();
+    try d.loadOlderHistory();
+    const page = try takeRequest(&d, "history");
+    defer page.deinit();
+    try t.expect(d.worker.?.take() == null);
+    const params = try protocol.parse(protocol.HistoryParams, t.allocator, page.params_json);
+    defer params.deinit();
+    try t.expectEqualStrings("t", params.value.ThreadID);
+    try t.expectEqual(82, params.value.Before);
+    try t.expectEqual(80, params.value.Limit);
+    try reply(&d, page.ticket, page.method, page.params_json,
+        \\{"Entries":[{"ID":"a","Seq":3},{"ID":"b","Seq":82,"Text":"stale"}],"HasOlder":true}
+    );
+    try t.expectEqual(3, d.store.oldest_seq);
+    try t.expectEqual(2, d.store.timeline.len);
+    try t.expectEqualStrings("live", d.store.timeline[1].Text);
+    try d.loadOlderHistory();
+    const last = try takeRequest(&d, "history");
+    defer last.deinit();
+    try reply(&d, last.ticket, last.method, last.params_json,
+        \\{"Entries":[{"ID":"first","Seq":1}],"HasOlder":false}
+    );
+    try d.store.applySnapshot(try protocol.parse(protocol.Snapshot, t.allocator, snap), "t");
+    try t.expectEqualStrings("first", d.store.timeline[0].ID);
+    try t.expectEqual(1, d.store.oldest_seq);
+    try t.expect(!d.store.has_older and !d.store.loading_older);
+    try d.loadOlderHistory();
+    try t.expect(d.worker.?.take() == null);
+}
+
+fn failHistory(d: *D, ticket: u64) !void {
+    return d.store.consumeCompletion(&.{ .allocator = t.allocator, .ticket = ticket, .method = "history", .outcome = .{ .rpc = error.FileNotFound } });
+}
+
+test "desktop terminal slider and font edits preserve the full saved transparency object" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "layout.json", .data =
+        \\{"TerminalAppearance":{"BackgroundTransparency":{"Set":true,"Value":81,"future":9},"CursorOpacity":{"Set":true,"Value":37}}}
+    });
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    var d = try D.init(t.allocator, t.io, .{ .dir = path, .persist = true }, null);
+    defer d.deinit();
+    var terminal: root.settings.Terminal = .{ .background_transparency = 0, .cli_mode = true };
+    try actions.settingsAction(&d, .{ .set_terminal = terminal });
+    try d.flush();
+    terminal.background_transparency = null;
+    terminal.size = 18;
+    try actions.settingsAction(&d, .{ .set_terminal = terminal });
+    try d.flush();
+    const saved = try root.app.prefs.load(t.allocator, t.io, path);
+    defer saved.deinit();
+    const style = saved.value.TerminalAppearance.?.object;
+    const percent = style.get("BackgroundTransparency").?.object;
+    try t.expect(percent.get("Set").?.bool);
+    try t.expectEqual(0, percent.get("Value").?.integer);
+    try t.expectEqual(9, percent.get("future").?.integer);
+    try t.expectEqual(37, style.get("CursorOpacity").?.object.get("Value").?.integer);
+    try t.expectEqual(18, saved.value.terminalStyle().size);
+    try t.expect(saved.value.CLIMode);
+}
+
+test "terminal appearance projects Go and legacy JSON into the live terminal" {
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    const cases = [_]struct {
+        json: []const u8,
+        size: f32,
+        expected: root.workspace.terminal_view.Appearance,
+    }{
+        .{
+            .json =
+            \\{"FontSize":19,"BackgroundTransparency":{"Set":true,"Value":81},"CursorShape":2,"CursorOpacity":{"Set":true,"Value":37},"Foreground":{"R":1,"G":2,"B":3,"A":128},"Background":"#102030","CursorColor":"#ef225540"}
+            ,
+            .size = 19,
+            .expected = .{ .bg_transparency_set = true, .bg_transparency = 81, .cursor_shape = .bar, .cursor_opacity = 37, .fg_color = root.ui.theme.rgba(1, 2, 3, 128.0 / 255.0), .bg_color = root.ui.theme.hex(0x102030), .cursor_color = root.ui.theme.rgba(239, 34, 85, 64.0 / 255.0) },
+        },
+        .{
+            .json =
+            \\{"FontSize":78,"BackgroundTransparency":0,"CursorOpacity":0,"CursorShape":"underline","Foreground":{"R":1,"G":2,"B":3,"A":0},"Background":"#abcdef80"}
+            ,
+            .size = 40,
+            .expected = .{ .bg_transparency_set = true, .cursor_shape = .underline, .cursor_opacity = 0, .bg_color = root.ui.theme.rgba(171, 205, 239, 128.0 / 255.0) },
+        },
+        .{
+            .json =
+            \\{"FontSize":3,"BackgroundTransparency":{"Set":false,"Value":70},"CursorStyle":1,"CursorOpacity":{"Set":false,"Value":0},"CursorColor":"#invalid"}
+            ,
+            .size = 8,
+            .expected = .{ .cursor_shape = .block },
+        },
+        .{ .json =
+        \\{"CursorStyle":"bar","BackgroundTransparency":54,"CursorOpacity":74}
+        , .size = 13, .expected = .{ .cursor_shape = .bar, .bg_transparency_set = true, .bg_transparency = 54, .cursor_opacity = 74 } },
+        .{ .json = "{}", .size = 13, .expected = .{} },
+    };
+    for (cases) |case| {
+        d.prefs.value.TerminalAppearance = try std.json.parseFromSliceLeaky(std.json.Value, d.prefs.arena.allocator(), case.json, protocol.parse_options);
+        data.project(&d);
+        try t.expectEqual(case.size, d.pane.terminal.font_size);
+        try t.expectEqualDeep(case.expected, d.pane.terminal.appearance);
+    }
+}
+
+const cli_status =
+    \\{"tabs":[{"block_id":"ext-1","host_kind":"external","title":"Window","focused":true,"shown":true},
+    \\{"block_id":"vpty-2","parent_id":"ext-1","title":"Saved title","live_title":"Active shell","agent_kind":"codex","host_kind":"builtin","host_id":"builtin","host_label":"Native","shell_label":"PowerShell","cwd":"saved","live_cwd":"live","live":true},
+    \\{"block_id":"vpty-3","host_kind":"builtin","title":"Stopped","cwd":"original","exited":0}],
+    \\"last_spawned_block_id":"vpty-2","capabilities":{"config":{"host":"builtin","shell":"pwsh"},"hosts":[{"id":"builtin","name":"Built-in host"}],"shells":[{"id":"pwsh","name":"PowerShell 7"}]}}
+;
+
+test "CLI status reconciles saved, spawned, focused and first tabs across thread scopes" {
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.scope_start = 1000;
+    d.prefs.value.ActiveCLIBlockID = "vpty-3";
+    try reply(&d, 1, "tern.status", "null", cli_status);
+    try t.expectEqualStrings("vpty-3", d.work.active_cli_block);
+    try t.expect(d.activeCliTab().?.exited);
+    try t.expectEqualStrings("original", d.activeCliTab().?.cwd);
+    try t.expectEqualStrings("ext-1", d.studio.tern.panes[1].parent_id);
+    try t.expectEqualStrings("Active shell", d.studio.tern.panes[1].title);
+    try t.expectEqual(root.studio.tern_dag.Status.exited, d.studio.tern.panes[2].status);
+    try t.expectEqual(@as(usize, 3), d.work.cli_tabs.len);
+    try t.expectEqualStrings("Built-in host", d.work.cli_host_label);
+    try t.expectEqualStrings("PowerShell 7", d.work.cli_shell_label);
+    try d.setActiveCliBlock("missing");
+    try reply(&d, 2, "tern.status", "null", cli_status);
+    const active = d.activeCliTab().?;
+    try t.expectEqualStrings("vpty-2", active.block_id);
+    try t.expectEqualStrings("codex", active.agent_kind);
+    try t.expectEqualStrings("Active shell", active.title);
+    try t.expectEqualStrings("live", active.cwd);
+    try t.expectEqualStrings("Native", active.host_label);
+    try t.expectEqualStrings("PowerShell", active.shell_label);
+    try t.expect(active.live and !active.exited);
+    try reply(&d, 3, "tern.status", "null",
+        \\{"tabs":[{"block_id":"first"},{"block_id":"focused","focused":true}],"capabilities":{"default_host":"wt","hosts":[{"id":"wt","name":"Windows Terminal"}],"shell_label":"cmd"}}
+    );
+    try t.expectEqualStrings("focused", d.work.active_cli_block);
+    try t.expectEqualStrings("Windows Terminal", d.work.cli_host_label);
+    try t.expectEqualStrings("cmd", d.work.cli_shell_label);
+    try reply(&d, 4, "tern.status", "null",
+        \\{"tabs":[{"block_id":"first"},{"block_id":"last"}]}
+    );
+    try t.expectEqualStrings("first", d.work.active_cli_block);
+    try reply(&d, 5, "tern.status", "null", "{\"tabs\":null}");
+    try t.expectEqualStrings("", d.prefs.value.ActiveCLIBlockID);
+    try t.expect(d.work.cli_composing and d.work.cli_tabs.len == 0 and d.studio.tern.focused == null);
+}
+
+test "desktop routes CLI and GUI terminal attach, stream, input, resize and restart by target" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try d.store.select("project", "gui");
+    try d.setCLIMode(true);
+    const status = try expectRequest(&d, "tern.status", null);
+    _ = try expectRequest(&d, "tern.config.get", .{ .force = false });
+    try reply(&d, status, "tern.status", "null", cli_status);
+    const owner = &d.attachment;
+    const initial = .{ .Cols = @as(u16, 80), .Rows = @as(u16, 24) };
+    const first = try expectRequest(&d, "tern.pty.attach", .{ .block_id = "vpty-2", .attachment = owner, .protocol = @as(u8, 1), .size = initial });
+    data.project(&d);
+    try t.expect(d.pane.terminal.connecting and !d.pane.terminal.exited);
+    try d.select("next-project", "gui");
+    try t.expect(d.scope_start > first);
+    try reply(&d, first, "tern.pty.attach", "{}", "{\"Protocol\":1}");
+    try t.expect(d.terminal_ready and !d.catalog.pending_terminal);
+    try expectStream(&d, "tern.pty.stream", .{ .block_id = "vpty-2", .attachment = owner, .after = @as(i64, 0) });
+    _ = try expectRequest(&d, "tern.pty.resize", .{ .block_id = "vpty-2", .attachment = owner, .pane = @as(i32, 0), .size = initial });
+    d.terminal_pane = 7;
+    try actions.workspaceAction(&d, .{ .terminal_input = "\x00\xff" });
+    _ = try expectRequest(&d, "tern.pty.input", .{ .block_id = "vpty-2", .attachment = owner, .pane = @as(i32, 7), .input = "AP8=" });
+    const measured = .{ .Cols = @as(u16, 118), .Rows = @as(u16, 32) };
+    try actions.workspaceAction(&d, .{ .terminal_resize = .{ .cols = measured.Cols, .rows = measured.Rows } });
+    _ = try expectRequest(&d, "tern.pty.resize", .{ .block_id = "vpty-2", .attachment = owner, .pane = @as(i32, 7), .size = measured });
+    try actions.workspaceAction(&d, .terminal_restart);
+    _ = try expectRequest(&d, "tern.reopen", .{ .block_id = "vpty-2" });
+    try d.pane.terminal.feed("previous session");
+    try actions.workAction(&d, .{ .cli_select_tab = "vpty-3" });
+    _ = try expectRequest(&d, "tern.focus", .{ .block_id = "vpty-3" });
+    const late = try expectRequest(&d, "tern.pty.attach", .{ .block_id = "vpty-3", .attachment = owner, .protocol = @as(u8, 1), .size = initial });
+    data.project(&d);
+    try t.expect(d.terminal_worker == null and d.pane.terminal.exited and d.pane.terminal.connecting);
+    var clean = try d.pane.terminal.terminal.?.snapshotGrid(t.allocator);
+    defer clean.deinit();
+    try t.expect(clean.at(0, 0).?.codepoint != 'p');
+    try actions.workAction(&d, .{ .cli_select_tab = "ext-1" });
+    _ = try expectRequest(&d, "tern.focus", .{ .block_id = "ext-1" });
+    try t.expect(!d.terminalVisible() and d.pane.terminal.terminal == null);
+    d.work.cli_mode = false;
+    d.work.drawer_open = true;
+    try actions.workspaceAction(&d, .terminal_restart);
+    const gui = try expectRequest(&d, "terminal.attach", .{ .ThreadID = "gui", .Attachment = owner, .protocol = @as(u8, 1), .Reopen = true, .size = initial });
+    // Neither a successful nor a failed attach from the previous block may take this stream.
+    try reply(&d, late, "tern.pty.attach", "{}", "{\"Protocol\":1}");
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = late, .method = "tern.pty.attach", .outcome = .{ .rpc = error.Canceled } });
+    try t.expect(!d.terminal_ready and d.catalog.pending_terminal and !d.terminal_is_cli);
+    try reply(&d, gui, "terminal.attach", "{}", "{\"Protocol\":1}");
+    try expectStream(&d, "terminal.stream", .{ .ThreadID = "gui", .Attachment = owner, .after = @as(i64, 0) });
+    _ = try expectRequest(&d, "terminal.resize", .{ .ThreadID = "gui", .Attachment = owner, .pane = @as(i32, 0), .size = initial });
+    try actions.workspaceAction(&d, .{ .terminal_input = "hi" });
+    _ = try expectRequest(&d, "terminal.input", .{ .ThreadID = "gui", .Attachment = owner, .pane = @as(i32, 0), .input = "aGk=" });
+    try actions.workspaceAction(&d, .terminal_restart);
+    const stop = try expectRequest(&d, "terminal.stop", .{ .ThreadID = "gui", .Attachment = owner });
+    try reply(&d, stop, "terminal.stop", "{\"ThreadID\":\"gui\"}", "true");
+    const retry = try takeRequest(&d, "terminal.attach");
+    defer retry.deinit();
+    const denied = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"mock","error":{"code":"conflict","message":"attachment rejected"}}
+    , "mock");
+    defer denied.deinit();
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = retry.ticket, .method = retry.method, .outcome = .{ .rpc = denied } });
+    try t.expect(!d.catalog.pending_terminal and !d.terminal_ready and d.pane.terminal.terminal == null);
+    try actions.workspaceAction(&d, .terminal_restart);
+    _ = try expectRequest(&d, "terminal.attach", .{ .ThreadID = "gui", .Attachment = owner, .protocol = @as(u8, 1), .Reopen = true, .size = initial });
+}
+
+test "CLI launch, mutation replies and events refresh status and terminal controls open settings or clear" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.work.cli_mode = true;
+    d.scope_start = 100;
+    try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
+    _ = try expectRequest(&d, "tern.status", null);
+    _ = try expectRequest(&d, "tern.config.get", .{ .force = false });
+    try reply(&d, 2, "tern.config.get", "{}", "{\"host_label\":\"Native\",\"shell_label\":\"sh\"}");
+    try actions.workspaceAction(&d, .terminal_clear);
+    try actions.workAction(&d, .open_terminal_settings);
+    try t.expect(d.modal.open and d.modal.tab == .cli_terminal);
+    _ = try expectRequest(&d, "tern.config.get", .{ .force = false });
+    d.modal.show(.appearance);
+    try actions.workspaceAction(&d, .terminal_open_settings);
+    try t.expect(d.modal.open and d.modal.tab == .cli_terminal);
+    _ = try expectRequest(&d, "tern.config.get", .{ .force = false });
+    d.work.cli_composing = true;
+    try actions.workAction(&d, .{ .cli_spawn = .{ .project_id = "p", .agent = "codex", .prompt = "hello" } });
+    const spawn = try expectRequest(&d, "tern.spawn", .{ .project_id = "p", .agent_kind = "codex", .initial_prompt = "hello" });
+    try reply(&d, spawn, "tern.spawn", "{}", "{\"block_id\":\"vpty-2\"}");
+    try t.expect(!d.work.cli_composing and d.prefs_dirty);
+    try t.expectEqualStrings("vpty-2", d.prefs.value.ActiveCLIBlockID);
+    const status = try expectRequest(&d, "tern.status", null);
+    try reply(&d, status, "tern.status", "null", cli_status);
+    const attach = try takeRequest(&d, "tern.pty.attach");
+    defer attach.deinit();
+    try d.pane.terminal.feed("keep?");
+    try actions.workspaceAction(&d, .terminal_clear);
+    var grid = try d.pane.terminal.terminal.?.snapshotGrid(t.allocator);
+    defer grid.deinit();
+    try t.expect(grid.at(0, 0).?.codepoint != 'k' and grid.cursor.x == 0 and grid.cursor.y == 0);
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = attach.ticket, .method = attach.method, .outcome = .{ .rpc = error.Canceled } });
+    try t.expect(!d.catalog.pending_terminal and d.pane.terminal.terminal == null);
+    try actions.workAction(&d, .{ .cli_close_tab = "vpty-2" });
+    const close = try expectRequest(&d, "tern.close", .{ .block_id = "vpty-2" });
+    try t.expectEqualStrings("ext-1", d.work.active_cli_block);
+    try reply(&d, close, "tern.close", "{\"block_id\":\"vpty-2\"}", "true");
+    _ = try expectRequest(&d, "tern.status", null);
+    try actions.workAction(&d, .{ .cli_reopen_tab = "vpty-3" });
+    const reopen = try expectRequest(&d, "tern.reopen", .{ .block_id = "vpty-3" });
+    try reply(&d, reopen, "tern.reopen", "{\"block_id\":\"vpty-3\"}", "{\"block_id\":\"vpty-3\"}");
+    _ = try expectRequest(&d, "tern.status", null);
+    try reply(&d, 9, "tern.focus", "{\"block_id\":\"ext-1\"}", "true");
+    _ = try expectRequest(&d, "tern.status", null);
+    const batch = try protocol.parse(?[]const protocol.DaemonEvent, t.allocator, "[{\"kind\":\"tern.updated\"},{\"kind\":\"tern.closed\"}]");
+    defer batch.deinit();
+    data.completion(&d, &.{ .allocator = t.allocator, .outcome = .{ .events = batch } });
+    _ = try expectRequest(&d, "tern.status", null);
+    try actions.workAction(&d, .{ .cli_spawn = .{ .project_id = "p", .agent = "shell", .prompt = "" } });
+    _ = try expectRequest(&d, "tern.spawn", .{ .project_id = "p", .agent_kind = "shell" });
+}
+
+test "CLI detection, forced refresh and saved config use the Tern RPC schema" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try d.settingsTab(.cli_terminal);
+    const get = try takeRequest(&d, "tern.config.get");
+    defer get.deinit();
+    try t.expectEqualStrings("{\"force\":false}", get.params_json);
+    try reply(&d, get.ticket, get.method, get.params_json,
+        \\{"config":{"host":"builtin","shell":"nushell","program_resume":false},"hosts":[{"id":"builtin","name":"Native","kind":"builtin","available":true}],"shells":[{"id":"nushell","name_zh":"Nu","available":true,"path":"nu.exe"}],"launch_preview":"nu.exe"}
+    );
+    const caps = d.store.cli_capabilities.?.value;
+    data.project(&d);
+    try t.expectEqualStrings("Native", d.work.cli_host_label);
+    try t.expectEqualStrings("Nu", d.work.cli_shell_label);
+    try t.expectEqualStrings("nu.exe", d.modal.data.cli_capabilities.launch_preview);
+    try t.expectEqualStrings("builtin", caps.hosts.?[0].id);
+    try t.expectEqualStrings("nu.exe", caps.shells.?[0].path);
+    try t.expectEqualStrings("nu.exe", caps.launch_preview);
+    try t.expectEqualStrings("nushell", caps.config.shell);
+    try t.expect(!caps.config.program_resume.?);
+    try actions.refreshCliTerminal(&d);
+    const refresh = try takeRequest(&d, "tern.config.get");
+    defer refresh.deinit();
+    try t.expectEqualStrings("{\"force\":true}", refresh.params_json);
+    d.catalog.settings_json = try t.allocator.dupe(u8, "{\"settings\":{\"future\":17}}");
+    var cfg = caps.config;
+    cfg.host = "custom";
+    cfg.custom_host_path = "host.exe";
+    cfg.custom_host_args = "--cwd {cwd}";
+    cfg.custom_shell_path = "nu.exe";
+    cfg.custom_shell_args = "--login";
+    cfg.tern_path = "tern.exe";
+    try actions.saveCliTerminal(&d, cfg);
+    const save = try takeRequest(&d, "tern.config.save");
+    defer save.deinit();
+    const sent = try protocol.parse(protocol.CliTerminal, t.allocator, save.params_json);
+    defer sent.deinit();
+    try t.expectEqualStrings("tern.exe", sent.value.tern_path);
+    try t.expectEqualStrings("--cwd {cwd}", sent.value.custom_host_args);
+    try t.expectEqualStrings("--login", sent.value.custom_shell_args);
+    try t.expect(!sent.value.program_resume.?);
+    try reply(&d, save.ticket, save.method, save.params_json, "{\"config\":{\"host\":\"custom\"}}");
+    try t.expectEqualStrings("custom", d.store.cli_capabilities.?.value.config.host);
+    try t.expect(d.store.refresh_settings);
+}
+
+test "provider CRUD, endpoint discovery and catalog refresh preserve settings and model extensions" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.catalog.settings_json = try t.allocator.dupe(u8,
+        \\{"settings":{"future":9,"cli_terminal":{"host":"builtin","shell":"nushell"},"model_providers":null}}
+    );
+    var cfg: protocol.ProviderConfig = .{ .id = "local", .name = "Local", .api = "openai", .base_url = "http://localhost", .enabled = true };
+    try actions.saveProvider(&d, cfg);
+    const create = try takeRequest(&d, "settings.save");
+    defer create.deinit();
+    const response =
+        \\{"settings":{"future":9,"cli_terminal":{"host":"builtin","shell":"nushell"},"model_providers":[{"id":"local","future_provider":7,"models":[{"id":"one","enabled":false,"limits":{"max":99}},{"id":"manual","enabled":true}]}]}}
+    ;
+    try reply(&d, create.ticket, create.method, create.params_json, response);
+    const probe = try takeRequest(&d, "probe");
+    probe.deinit();
+    const quotas = try takeRequest(&d, "providers.quotas");
+    quotas.deinit();
+    try actions.testProviderConnection(&d, cfg, "one");
+    const test_req = try takeRequest(&d, "providers.test_connection");
+    defer test_req.deinit();
+    const test_params = try protocol.parse(protocol.TestProviderConnectionParams, t.allocator, test_req.params_json);
+    defer test_params.deinit();
+    try t.expectEqualStrings("one", test_params.value.test_model);
+    try reply(&d, test_req.ticket, test_req.method, test_req.params_json, "{\"ok\":true,\"latency_ms\":5}");
+    try t.expect(std.mem.indexOf(u8, d.catalog.provider_status, "5 ms") != null);
+    try actions.fetchProviderModels(&d, cfg);
+    const fetch = try takeRequest(&d, "providers.fetch_models");
+    defer fetch.deinit();
+    try reply(&d, fetch.ticket, fetch.method, fetch.params_json,
+        \\{"models":[{"id":"one","enabled":true},{"id":"new","enabled":true,"future_model":11}]}
+    );
+    try t.expectEqual(3, d.catalog.fetched_models.len);
+    try t.expect(!d.catalog.fetched_models[0].enabled);
+    cfg.name = "Renamed";
+    cfg.enabled = false;
+    cfg.agents = &.{"pi"};
+    cfg.models = d.catalog.fetched_models;
+    try actions.saveProvider(&d, cfg);
+    const edit = try takeRequest(&d, "settings.save");
+    defer edit.deinit();
+    const body = try protocol.parse(std.json.Value, t.allocator, edit.params_json);
+    defer body.deinit();
+    const saved = body.value.object.get("model_providers").?.array.items[0].object;
+    try t.expectEqualStrings("Renamed", saved.get("name").?.string);
+    try t.expect(!saved.get("enabled").?.bool);
+    try t.expectEqual(7, saved.get("future_provider").?.integer);
+    try t.expectEqual(99, saved.get("models").?.array.items[0].object.get("limits").?.object.get("max").?.integer);
+    try t.expectEqual(11, saved.get("models").?.array.items[1].object.get("future_model").?.integer);
+    try actions.deleteProvider(&d, "local");
+    const del = try takeRequest(&d, "settings.save");
+    defer del.deinit();
+    const deleted = try protocol.parse(std.json.Value, t.allocator, del.params_json);
+    defer deleted.deinit();
+    try t.expectEqual(0, deleted.value.object.get("model_providers").?.array.items.len);
+    try t.expectEqual(9, deleted.value.object.get("future").?.integer);
+    try t.expectEqualStrings("nushell", deleted.value.object.get("cli_terminal").?.object.get("shell").?.string);
+}
+test "consecutive Model Studio saves preserve daemon fields outside the editor" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    var d = try D.init(t.allocator, t.io, .{ .persist = false, .dir = dir }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .data_dir = dir, .io = t.io }, null, null);
+    d.catalog.settings_json = try t.allocator.dupe(u8,
+        \\{"settings":{"future":7,"runtimes":{"pi":{"custom":12}},"model_providers":[{"id":"local","other":true}]}}
+    );
+    try actions.settingsAction(&d, .{ .runtime_set_default = .{ .runtime = "pi", .model = "demo", .effort = "low" } });
+    try actions.settingsAction(&d, .{ .provider_save = .{ .id = "local", .base_url = "http://localhost" } });
+    const result = try root.app.protocol.parse(std.json.Value, t.allocator, d.catalog.settings_json.?);
+    defer result.deinit();
+    const settings = result.value.object.get("settings").?.object;
+    const runtime = settings.get("runtimes").?.object.get("pi").?.object;
+    const provider = settings.get("model_providers").?.array.items[0].object;
+    try t.expectEqual(7, settings.get("future").?.integer);
+    try t.expectEqual(12, runtime.get("custom").?.integer);
+    try t.expectEqualStrings("demo", runtime.get("model").?.string);
+    try t.expect(provider.get("other").?.bool);
+    try t.expectEqualStrings("http://localhost", provider.get("base_url").?.string);
+}
+fn waitFor(d: *D, condition: Condition, old_pid: u32) !void {
+    const deadline = std.Io.Clock.awake.now(t.io).toMilliseconds() + 15000;
+    while (std.Io.Clock.awake.now(t.io).toMilliseconds() < deadline) {
+        try d.drain();
+        const done = switch (condition) {
+            .online => d.store.daemon_pid != null and d.store.snapshot != null and d.starter == null,
+            .project => d.store.active_project.len > 0,
+            .thread => d.store.active_thread.len > 0,
+            .document => std.mem.eql(u8, d.pane.files.editor.text(), "desktop fixture"),
+            .board => d.studio.board.cards.items.len > 0,
+            .storage => d.store.storage != null,
+            .cli_stream => d.terminal_is_cli and d.terminal_ready and d.terminal_seq > 0,
+            .cli_output => blk: {
+                const term = if (d.pane.terminal.terminal) |*vt| vt else break :blk false;
+                var grid = try term.snapshotGrid(t.allocator);
+                defer grid.deinit();
+                const marker = "WAVE2-PTY";
+                if (grid.cols < marker.len) break :blk false;
+                for (0..grid.rows) |row| {
+                    for (marker, 0..) |ch, col| {
+                        if (grid.at(col, row).?.codepoint != ch) break;
+                    } else break :blk true;
+                }
+                break :blk false;
+            },
+            .cli_closed => d.work.cli_tabs.len == 0 and d.work.cli_composing and d.terminal_worker == null,
+            .cli_and_provider_saved, .provider_deleted => blk: {
+                const state = d.store.settings orelse break :blk false;
+                const list = state.value.settings.model_providers orelse &.{};
+                const exists = for (list) |provider| {
+                    if (std.mem.eql(u8, provider.id, "desktop-fixture")) break true;
+                } else false;
+                break :blk state.value.settings.cli_terminal.program_resume == false and exists == (condition == .cli_and_provider_saved);
+            },
+            .restarted => d.store.daemon_pid != null and d.store.daemon_pid.? != old_pid and !d.restarting and d.store.connected,
+        };
+        if (done) return;
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    std.debug.print("Private daemon timeout waiting for {s}, last response {s}\n", .{ @tagName(condition), d.toast[0..d.toast_len] });
+    return error.DesktopDaemonTimeout;
+}
+fn shutdownFixture(client: root.app.Client) void {
+    const win = @import("win32");
+    const result = client.call(t.allocator, "ping", "", "null", 1000) catch return;
+    defer result.deinit();
+    const handle = if (result.peer_pid) |pid| win.OpenProcess(win.SYNCHRONIZE, 0, pid) else null;
+    defer if (handle != null) {
+        _ = win.CloseHandle(handle);
+    };
+    const stop = client.shutdown(t.allocator) catch return;
+    stop.deinit();
+    if (handle != null) _ = win.WaitForSingleObject(handle, 10000);
+}
+test "Isolated desktop daemon round trips and active backend replacement" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = t.allocator;
+    const io = t.io;
+    try tmp.dir.createDir(io, "project", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/notes.txt", .data = "desktop fixture" });
+    const path = try tmp.dir.realPathFileAlloc(io, "project", a);
+    defer a.free(path);
+    // Keep Git discovery within the fixture even though the test directory lives inside a checkout.
+    const init_repo = try std.process.run(a, io, .{ .argv = &.{ "git", "init", "--quiet", path } });
+    defer a.free(init_repo.stdout);
+    defer a.free(init_repo.stderr);
+    if (!init_repo.term.success()) return error.PrivateRepositoryInitFailed;
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const dir = try std.fs.path.join(a, &.{ base, "data" });
+    defer a.free(dir);
+    try std.Io.Dir.cwd().copyFile("../../bin/kephal.exe", tmp.dir, "fixture.exe", io, .{});
+    const exe = try tmp.dir.realPathFileAlloc(io, "fixture.exe", a);
+    defer a.free(exe);
+    const client = root.app.Client{ .data_dir = dir, .io = io };
+    defer shutdownFixture(client);
+    var d = try D.init(a, io, .{ .dir = dir, .daemon_exe = exe }, null);
+    defer d.deinit();
+    d.bind(null);
+    try d.connect();
+    try waitFor(&d, .online, 0);
+    const old = d.store.daemon_pid.?;
+    try d.rpc("project.import", .{ .Path = path });
+    try waitFor(&d, .project, 0);
+    try actions.workAction(&d, .{ .new_thread = d.store.active_project });
+    try waitFor(&d, .thread, 0);
+    try actions.workspaceAction(&d, .{ .open_file = "notes.txt" });
+    try waitFor(&d, .document, 0);
+    try d.switchMode(.board);
+    try actions.studioAction(&d, .{ .board_create_card = .{ .title = "Desktop integration", .column = "backlog" } });
+    try waitFor(&d, .board, 0);
+    try d.settingsTab(.data_storage);
+    try waitFor(&d, .storage, 0);
+    try actions.saveCliTerminal(&d, .{ .host = "builtin", .shell = "auto", .program_resume = false });
+    try actions.saveProvider(&d, .{ .id = "desktop-fixture", .name = "Fixture", .api = "openai-completions", .enabled = false });
+    try waitFor(&d, .cli_and_provider_saved, 0);
+    try actions.deleteProvider(&d, "desktop-fixture");
+    try waitFor(&d, .provider_deleted, 0);
+    try d.setCLIMode(true);
+    try actions.workAction(&d, .{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = d.store.active_project } });
+    try waitFor(&d, .cli_stream, 0);
+    try actions.workspaceAction(&d, .{ .terminal_input = "echo WAVE2-PTY\r" });
+    try waitFor(&d, .cli_output, 0);
+    try actions.workAction(&d, .{ .cli_close_tab = d.work.active_cli_block });
+    try waitFor(&d, .cli_closed, 0);
+    try actions.settingsAction(&d, .restart_backend_daemon);
+    try waitFor(&d, .restarted, old);
+    try d.flush();
+    const persisted = try root.app.prefs.load(a, io, dir);
+    defer persisted.deinit();
+    try t.expectEqualStrings(d.store.active_thread, persisted.value.Thread);
+    std.debug.print("Isolated daemon project, thread, file, board, storage and restart succeeded (PID {d} -> {d})\n", .{ old, d.store.daemon_pid.? });
+}
+
+test "Wallpaper upload, clarity veil, retained scene and atomic preferences" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.d.bind(null);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    const path = try std.fs.path.join(t.allocator, &.{ dir, "wall.bmp" });
+    defer t.allocator.free(path);
+    var bmp: [58]u8 = @splat(0);
+    @memcpy(bmp[0..2], "BM");
+    inline for (.{ 2, 10, 14, 18, 22, 34 }, .{ 58, 54, 40, 1, 1, 4 }) |offset, value| std.mem.writeInt(u32, bmp[offset..][0..4], value, .little);
+    bmp[26] = 1;
+    bmp[28] = 24;
+    bmp[54] = 0x31;
+    bmp[55] = 0x67;
+    bmp[56] = 0xed;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "wall.bmp", .data = &bmp });
+    f.d.config.dir = dir;
+    f.d.config.persist = true;
+    try actions.settingsAction(&f.d, .{ .set_wallpaper = path });
+    try actions.settingsAction(&f.d, .{ .set_wallpaper_clarity = 0 });
+    _ = try f.frame();
+    try t.expect(f.d.wallpaper != 0);
+    const bytes = try t.allocator.alloc(u8, 1440 * 900 * 4);
+    defer t.allocator.free(bytes);
+    try f.r.readback(bytes, 1440 * 4);
+    const before = std.hash.Wyhash.hash(0, bytes);
+    try actions.settingsAction(&f.d, .{ .set_wallpaper_clarity = 100 });
+    _ = try f.frame();
+    try f.r.readback(bytes, 1440 * 4);
+    try t.expect(std.hash.Wyhash.hash(0, bytes) != before);
+    try f.settle();
+    try t.expectEqual(root.ui.scene.Mode.unchanged, try f.frame());
+    const saved = try root.app.prefs.load(t.allocator, t.io, dir);
+    defer saved.deinit();
+    try t.expectEqualStrings(path, saved.value.Wallpaper);
+    try t.expectEqual(@as(i32, 100), saved.value.WallpaperTextClarity.?);
+}
+
+test "desktop keeps a hovered semantic toast alive and Escape restores Settings under a lightbox" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const d = &f.d;
+    d.bind(null);
+    _ = try f.frame();
+    d.noticeKind(.success, "Copied");
+    _ = try f.frame();
+    f.now += 0.4;
+    _ = try f.frame();
+    try d.c.feed(.{ .move = .{ .x = 720, .y = 33 } });
+    _ = try f.frame();
+    f.now += 4;
+    _ = try f.frame();
+    try t.expect(d.toast_active and d.toast_kind == .success and !d.frameRequested());
+    try d.c.feed(.leave);
+    _ = try f.frame();
+    f.now += 1.2;
+    _ = try f.frame();
+    try t.expect(!d.toast_active and !d.frameRequested());
+    d.notice("Disconnected");
+    try t.expectEqual(root.ui.widgets.Toast.Kind.err, d.toast_kind);
+    try d.settingsTab(.appearance);
+    d.work.lightbox.openImage("missing.png", "Preview");
+    _ = try f.frame();
+    try t.expect(d.overlay() and d.c.layout.focus_trap == root.wb.id("lightbox"));
+    try f.key(27, false);
+    _ = try f.frame();
+    try t.expect(!d.work.lightbox.open and d.modal.open and d.overlay());
+    try f.key(27, false);
+    _ = try f.frame();
+    try t.expect(!d.overlay());
+}
+
+test "workspace file replies replace mention paths and changing scope drops old suggestions" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const d = &f.d;
+    d.bind(null);
+    try reply(d, 1, "files", "{}", "[{\"Name\":\"src\",\"Path\":\"src\",\"Directory\":true},{\"Path\":\"README.md\"}]");
+    try t.expectEqual(@as(usize, 1), d.work.mention_files.len);
+    try t.expectEqualStrings("README.md", d.work.mention_files[0]);
+    try reply(d, 2, "files", "{}", "[{\"Path\":\"src/main.zig\"}]");
+    try t.expectEqualStrings("src/main.zig", d.work.mention_files[0]);
+    try data.scopeChanged(d);
+    try t.expectEqual(@as(usize, 0), d.work.mention_files.len);
+}
+
+test "a Markdown file citation opens its decoded workspace path and selects the cited lines" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.bind(null);
+    try d.store.select("p", "t");
+    try d.store.applySnapshot(try protocol.parse(protocol.Snapshot, t.allocator,
+        \\{"Projects":[{"ID":"p","Path":"C:/project"}],"Threads":[{"ID":"t","ProjectID":"p","Worktree":"C:/work tree"}]}
+    ), "t");
+    try actions.workAction(&d, .{ .open_link = "file:///C:/work%20tree/src/a%20b.zig#L2-L3" });
+    (try takeRequest(&d, "files")).deinit();
+    const file = try takeRequest(&d, "file");
+    defer file.deinit();
+    const args = try protocol.parse(protocol.FileParams, t.allocator, file.params_json);
+    defer args.deinit();
+    try t.expectEqualStrings("src/a b.zig", args.value.Path);
+    try reply(&d, file.ticket, "file", file.params_json,
+        \\{"Path":"src/a b.zig","Text":"before\nsecond\nthird\nafter"}
+    );
+    try t.expect(d.work.workspace_open and d.pane.tab == .files);
+    const ed = &d.pane.files.editor;
+    const selected = ed.selectionRange();
+    try t.expectEqualStrings("second\nthird", ed.text()[selected.start..selected.end]);
+}

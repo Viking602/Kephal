@@ -1,7 +1,8 @@
 param(
     [switch]$Dev,
     [switch]$SkipBrowserBundle,
-    [switch]$KeepZip
+    [switch]$KeepZip,
+    [string]$FreeTypePrefix = $env:KEPHAL_FREETYPE_PREFIX
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,12 +23,12 @@ try {
         $stageName = 'kephal-dev-windows-amd64'
         $exeName = 'kephal-dev.exe'
         $setupName = 'Kephal-Dev-Setup-windows-amd64.exe'
-        $buildTags = 'dev'
+        $tagArgs = @('-tags', 'dev')
     } else {
         $stageName = 'kephal-windows-amd64'
         $exeName = 'kephal.exe'
         $setupName = 'Kephal-Setup-windows-amd64.exe'
-        $buildTags = 'mygo_noinspector'
+        $tagArgs = @()
     }
 
     $packageRoot = Join-Path $dist ('.package-' + [guid]::NewGuid().ToString('N'))
@@ -46,9 +47,10 @@ try {
         & $rsrcScript -OutPath $sysoPath
     }
 
-    # 2. Build the unified desktop binary (GUI + in-process daemon + merged pure-Go CEF 158 browser-engine).
+    # Build the native GUI beside the edition-specific Go launcher and daemon.
     try {
-        go build -trimpath -tags $buildTags -ldflags="-H windowsgui" -o (Join-Path $stage $exeName) ./cmd/kephal
+        & (Join-Path $PSScriptRoot 'build-zui-windows.ps1') -FreeTypePrefix $FreeTypePrefix -OutputDirectory $stage -GuiOnly
+        go build -trimpath @tagArgs -ldflags="-H windowsgui" -o (Join-Path $stage $exeName) ./cmd/kephal
         if ($LASTEXITCODE -ne 0) { throw "$exeName build failed" }
     } finally {
         if ($Dev) {
@@ -155,7 +157,7 @@ try {
     }
 
     # 4. Collect Go dependency licenses and docs into the install payload.
-    $entries = go list -tags $buildTags -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}' ./cmd/kephal
+    $entries = go list @tagArgs -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}' ./cmd/kephal
     if ($LASTEXITCODE -ne 0) { throw 'Could not list linked Go modules' }
     $dependencies = foreach ($entry in ($entries | Where-Object { $_ } | Sort-Object -Unique)) {
         $module, $version, $location = $entry -split '\|', 3

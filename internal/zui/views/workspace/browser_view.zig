@@ -1,0 +1,742 @@
+//! Browser chrome borrows daemon tab/library snapshots. The UI owner consumes
+//! each sidecar publication before acknowledging its slot. Vulkan textures live
+//! until a tab is removed or the workspace is deinitialized (before its renderer).
+const std = @import("std");
+const ui = @import("ui");
+const core = @import("core");
+const rich = @import("rich");
+const ws = @import("mod.zig");
+const tr = ws.tr;
+const Sink = ws.ActionSink;
+const w = ui.widgets;
+const C = w.UiContext;
+const Rect = w.Rect;
+const rect = w.rect;
+const R = ui.vk_renderer.Renderer;
+const Editor = core.editor_core.EditorCore;
+const shm = rich.browser_shm;
+const Record = shm.BrowserTabRecord;
+const A = std.mem.Allocator;
+const num = ui.scene.number;
+const PixelFormat = enum(u32) { rgba8 = 2 };
+
+pub const Navigate = struct { tab_id: u64, url: []const u8 };
+pub const Resize = struct { tab_id: u64, width: f32, height: f32, scale: f32 };
+pub const Zoom = struct { tab_id: u64, factor: f64 };
+pub const Find = struct { tab_id: u64, query: []const u8, forward: bool = true, find_next: bool = false };
+pub const Pointer = struct {
+    tab_id: u64,
+    kind: enum { move, down, up, leave },
+    x: f32 = 0,
+    y: f32 = 0,
+    button: ui.platform.Button = .left,
+};
+pub const Wheel = struct { tab_id: u64, x: f32, y: f32, dx: f32 = 0, dy: f32, precise: bool = false };
+pub const KeyEvent = struct {
+    tab_id: u64,
+    kind: enum { down, up, text, preedit, commit, cancel_ime, blur },
+    code: u32 = 0,
+    mods: w.Mods = .{},
+    scan: u8 = 0,
+    extended: bool = false,
+    repeated: bool = false,
+    text: []const u8 = "",
+    caret: usize = 0,
+};
+pub const Drawer = enum { bookmarks, history, downloads };
+fn id(comptime name: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, "workspace.browser." ++ name);
+}
+pub const address_id = id("address");
+pub const find_id = id("find text");
+pub const find_button_id = id("find");
+pub const page_id = id("page");
+pub const new_tab_id = id("new tab");
+pub fn tabId(tab_id: u64) u64 {
+    return std.hash.Wyhash.hash(id("tab"), std.mem.asBytes(&tab_id));
+}
+pub fn closeId(tab_id: u64) u64 {
+    return std.hash.Wyhash.hash(id("close"), std.mem.asBytes(&tab_id));
+}
+
+const Texture = struct {
+    handle: u64 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+
+    fn update(self: *Texture, r: *R, width: u32, height: u32, pixels: []const u8) !void {
+        if (r.cb == null) try r.begin();
+        const reuse = self.width == width and self.height == height;
+        const fresh = try r.uploadImage(if (reuse) self.handle else 0, width, height, @backingInt(PixelFormat.rgba8), .{ .x = 0, .y = 0, .w = width, .h = height }, pixels, @as(usize, width) * 4);
+        errdefer if (!reuse) r.resources.drop(fresh) catch {};
+        if (!reuse and self.handle != 0) try r.resources.drop(self.handle);
+        self.* = .{ .handle = fresh, .width = width, .height = height };
+    }
+
+    fn drop(self: *Texture, renderer: ?*R) void {
+        if (renderer) |r| if (self.handle != 0) r.resources.drop(self.handle) catch {};
+        self.* = .{};
+    }
+};
+
+const TabCache = struct {
+    tab_id: u64,
+    texture: Texture = .{},
+    uploaded_seq: ?u64 = null,
+    pool: ?u64 = null,
+    pending: ?struct { seq: u64, width: u32, height: u32 } = null,
+    pixels: std.ArrayList(u8) = .empty,
+    favicon: Texture = .{},
+    favicon_hash: ?u64 = null,
+
+    fn deinit(self: *TabCache, a: A, renderer: ?*R) void {
+        self.pixels.deinit(a);
+        self.texture.drop(renderer);
+        self.favicon.drop(renderer);
+    }
+};
+
+pub const State = struct {
+    language: ws.Language = .en,
+    a: A,
+    tabs: []const Record = &.{},
+    bookmarks: []const shm.BrowserBookmark = &.{},
+    history: []const shm.BrowserHistoryEntry = &.{},
+    downloads: []const shm.BrowserDownload = &.{},
+    active_tab: u64 = 0,
+    /// Optional selected reader borrowed from the sidecar connection. Alternatively
+    /// pass individual notices to publish() without storing a reader here.
+    reader: ?*shm.Reader = null,
+    viewport: Rect = .{},
+    texture: u64 = 0,
+    uploaded_seq: ?u64 = null,
+    address: Editor,
+    find: Editor,
+    find_open: bool = false,
+    drawer: ?Drawer = null,
+    caches: std.ArrayList(TabCache) = .empty,
+    scratch: std.ArrayList(u8) = .empty,
+    renderer: ?*R = null,
+    synced_tab: ?u64 = null,
+    synced_url: u64 = 0,
+    presented_tab: u64 = 0,
+    last_size: ?Resize = null,
+    focus_find: bool = false,
+    pointer_inside: bool = false,
+    captured_buttons: u8 = 0,
+    composing: bool = false,
+    first_tab: usize = 0,
+    library_offset: f32 = 0,
+    zoom_open: bool = false,
+
+    pub fn init(a: A) !State {
+        var address = try Editor.init(a, .{ .multiline = false });
+        errdefer address.deinit();
+        return .{ .a = a, .address = address, .find = try Editor.init(a, .{ .multiline = false }) };
+    }
+
+    pub fn deinit(self: *State) void {
+        for (self.caches.items) |*entry| entry.deinit(self.a, self.renderer);
+        self.caches.deinit(self.a);
+        self.scratch.deinit(self.a);
+        self.address.deinit();
+        self.find.deinit();
+        self.* = undefined;
+    }
+
+    fn record(self: *const State, tab_id: u64) ?Record {
+        for (self.tabs) |tab| if (tab.snapshot.tab_id == tab_id) return tab;
+        return null;
+    }
+
+    fn cache(self: *State, tab_id: u64) !*TabCache {
+        for (self.caches.items) |*entry| if (entry.tab_id == tab_id) return entry;
+        const entry = try self.caches.addOne(self.a);
+        entry.* = .{ .tab_id = tab_id };
+        return entry;
+    }
+
+    fn prune(self: *State) void {
+        var i: usize = 0;
+        while (i < self.caches.items.len) {
+            if (self.record(self.caches.items[i].tab_id) != null) {
+                i += 1;
+            } else {
+                var removed = self.caches.swapRemove(i);
+                removed.deinit(self.a, self.renderer);
+            }
+        }
+    }
+
+    fn consume(self: *State, reader: *shm.Reader, sink: Sink) !bool {
+        const selected = reader.selected orelse return false;
+        defer {
+            reader.selected = null;
+            sink.emit(.{ .browser_frame_read = .{ .tab_id = reader.tab_id, .pool = reader.pool, .frame_id = selected.seq } });
+        }
+        if (self.record(reader.tab_id) == null) return false;
+        const entry = try self.cache(reader.tab_id);
+        const latest = if (entry.pending) |p| p.seq else entry.uploaded_seq;
+        if (entry.pool == reader.pool) {
+            if (latest) |seq| if (selected.seq <= seq) return false;
+        }
+        const frame = (try reader.tryReadFrame(self.a, &self.scratch)) orelse return false;
+        std.mem.swap(std.ArrayList(u8), &entry.pixels, &self.scratch);
+        entry.pool = reader.pool;
+        entry.pending = .{ .seq = frame.seq, .width = frame.width, .height = frame.height };
+        return true;
+    }
+
+    /// Call on the UI owner for each publication, before the producer reuses the
+    /// slot. The retained RGBA copy and GPU texture outlive the reader.
+    pub fn publish(self: *State, c: *C, reader: *shm.Reader, notice: shm.EngineMsg, sink: Sink) !void {
+        reader.selectFrame(notice) catch |err| {
+            if (std.mem.eql(u8, notice.type, "shm_frame")) sink.emit(.{ .browser_frame_read = notice.frameRead() });
+            return err;
+        };
+        if (try self.consume(reader, sink)) {
+            if (self.active_tab == reader.tab_id) c.requestFrame();
+        }
+    }
+
+    fn active(self: *State) Record {
+        if (self.record(self.active_tab)) |tab| return tab;
+        if (self.tabs.len > 0) {
+            const tab = self.tabs[0];
+            self.active_tab = tab.snapshot.tab_id;
+            return tab;
+        }
+        self.active_tab = 0;
+        return .{};
+    }
+
+    fn select(self: *State, c: *C, tab_id: u64, sink: Sink) void {
+        if (self.active_tab == tab_id) return;
+        self.active_tab = tab_id;
+        self.drawer = null;
+        self.zoom_open = false;
+        self.find_open = false;
+        self.focus_find = false;
+        self.pointer_inside = false;
+        self.captured_buttons = 0;
+        self.composing = false;
+        c.requestFrame();
+        sink.emit(.{ .browser_select_tab = tab_id });
+    }
+
+    /// Offer native input before UiContext.platformEvent(), on the visible pane
+    /// only. A true return means the event was consumed. The normal widget route
+    /// continues to own focus, chrome clicks, text, IME and ordinary page input.
+    pub fn forwardNative(self: *State, c: *C, ev: ui.platform.Event, sink: Sink) bool {
+        if (self.presented_tab == 0 or self.active_tab != self.presented_tab or c.layout.focus_trap != null) return false;
+        const tab = self.presented_tab;
+        switch (ev) {
+            .key_down, .key_up => |key| {
+                if (c.layout.focused != page_id or isShortcut(key.code, key.ctrl)) return false;
+                sink.emit(.{ .browser_key = .{ .tab_id = tab, .kind = if (ev == .key_down) .down else .up, .code = key.code, .mods = .{ .ctrl = key.ctrl, .shift = key.shift, .alt = key.alt }, .scan = key.scan, .extended = key.extended, .repeated = key.repeated } });
+            },
+            .pointer_down, .pointer_up => |p| {
+                if (p.button == .left) return false;
+                const x = num(p.at.x) / c.scale;
+                const y = num(p.at.y) / c.scale;
+                const bit = @as(u8, 1) << @intCast(@backingInt(p.button));
+                const captured = self.captured_buttons & bit != 0;
+                if (c.hitIdAt(x, y) != page_id and !(ev == .pointer_up and captured)) return false;
+                if (ev == .pointer_down) {
+                    self.captured_buttons |= bit;
+                    _ = c.layout.setFocus(page_id);
+                } else self.captured_buttons &= ~bit;
+                sink.emit(.{ .browser_pointer = .{ .tab_id = tab, .kind = if (ev == .pointer_down) .down else .up, .button = p.button, .x = x - self.viewport.x, .y = y - self.viewport.y } });
+            },
+            .scroll => |v| {
+                const x = num(v.at.x) / c.scale;
+                const y = num(v.at.y) / c.scale;
+                if (c.hitIdAt(x, y) != page_id) return false;
+                sink.emit(.{ .browser_wheel = .{ .tab_id = tab, .x = x - self.viewport.x, .y = y - self.viewport.y, .dx = v.dx * 40, .dy = v.dy * 40 } });
+            },
+            else => return false,
+        }
+        return true;
+    }
+};
+
+fn isShortcut(code: u32, ctrl: bool) bool {
+    return ctrl and switch (code) {
+        'F', 'L', 'T', 'W', '0', 187, 189, 107, 109 => true,
+        else => false,
+    };
+}
+
+fn scaleOf(tab: shm.BrowserTab) f64 {
+    return if (std.math.isFinite(tab.zoom) and tab.zoom > 0) std.math.clamp(tab.zoom, 0.25, 5.0) else 1;
+}
+fn setFind(c: *C, s: *State, open: bool, sink: Sink) !void {
+    if (s.active_tab == 0) return;
+    s.find_open = open;
+    s.focus_find = open;
+    s.zoom_open = false;
+    s.drawer = null;
+    if (!open) {
+        try s.find.setText("");
+        sink.emit(.{ .browser_find = .{ .tab_id = s.active_tab, .query = "" } });
+        _ = c.layout.setFocus(page_id);
+    }
+    c.requestFrame();
+}
+
+fn shortcut(c: *C, s: *State, tab: Record, key: w.Key, mods: w.Mods, sink: Sink) !bool {
+    const code: u32 = @backingInt(key);
+    if (!isShortcut(code, mods.ctrl)) return false;
+    const tab_id = tab.snapshot.tab_id;
+    switch (code) {
+        'F' => try setFind(c, s, true, sink),
+        'L' => {
+            _ = c.layout.setFocus(address_id);
+            s.address.selectAll();
+        },
+        'T' => sink.emit(.browser_new_tab),
+        'W' => if (tab_id != 0) sink.emit(.{ .browser_close_tab = tab_id }),
+        else => if (tab_id != 0) {
+            const current = scaleOf(tab.snapshot);
+            const factor: f64 = switch (code) {
+                '0' => 1,
+                187, 107 => current * 1.2,
+                else => current / 1.2,
+            };
+            sink.emit(.{ .browser_zoom = .{ .tab_id = tab_id, .factor = std.math.clamp(factor, 0.25, 5.0) } });
+        },
+    }
+    return true;
+}
+
+fn routeEvents(c: *C, s: *State, sink: Sink) !void {
+    const tab = s.record(s.presented_tab) orelse return;
+    const tab_id = tab.snapshot.tab_id;
+    for (c.events.items) |e| {
+        if (e.target == address_id or e.target == find_id or e.target == page_id) {
+            if (e.input == .key and try shortcut(c, s, tab, e.input.key.code, e.input.key.mods, sink)) continue;
+        }
+        if (s.pointer_inside and (e.input == .leave or (e.input == .move and e.target != page_id))) {
+            s.pointer_inside = false;
+            sink.emit(.{ .browser_pointer = .{ .tab_id = tab_id, .kind = .leave } });
+        }
+        if (e.target == find_id and e.input == .key and e.input.key.code == .escape) {
+            try setFind(c, s, false, sink);
+            continue;
+        }
+        if (e.target == address_id and e.input == .key and e.input.key.code == .escape) {
+            try s.address.setText(tab.snapshot.url);
+            _ = c.layout.setFocus(page_id);
+            continue;
+        }
+        if (e.target != page_id) continue;
+        switch (e.input) {
+            .move, .down, .up, .context => |p| {
+                const at = Pointer{
+                    .tab_id = tab_id,
+                    .kind = switch (e.input) {
+                        .down, .context => .down,
+                        .up => .up,
+                        else => .move,
+                    },
+                    .button = if (e.input == .context) .right else .left,
+                    .x = p.x - s.viewport.x,
+                    .y = p.y - s.viewport.y,
+                };
+                s.pointer_inside = s.viewport.contains(p);
+                sink.emit(.{ .browser_pointer = at });
+                if (e.input == .context) {
+                    var release = at;
+                    release.kind = .up;
+                    sink.emit(.{ .browser_pointer = release });
+                }
+            },
+            .scroll => |v| sink.emit(.{ .browser_wheel = .{ .tab_id = tab_id, .x = v.at.x - s.viewport.x, .y = v.at.y - s.viewport.y, .dy = -v.dy, .precise = v.source == .trackpad } }),
+            .key => |k| sink.emit(.{ .browser_key = .{ .tab_id = tab_id, .kind = .down, .code = @backingInt(k.code), .mods = k.mods } }),
+            .text => |value| sink.emit(.{ .browser_key = .{ .tab_id = tab_id, .kind = .text, .text = value } }),
+            .preedit => |v| {
+                s.composing = true;
+                sink.emit(.{ .browser_key = .{ .tab_id = tab_id, .kind = .preedit, .text = v.bytes, .caret = v.caret } });
+            },
+            .commit => |value| {
+                s.composing = false;
+                sink.emit(.{ .browser_key = .{ .tab_id = tab_id, .kind = .commit, .text = value } });
+            },
+            .cancel_ime => {
+                if (s.composing) {
+                    s.composing = false;
+                    sink.emit(.{ .browser_key = .{ .tab_id = tab_id, .kind = .cancel_ime } });
+                }
+                if (c.layout.focused != page_id) sink.emit(.{ .browser_key = .{ .tab_id = tab_id, .kind = .blur } });
+            },
+            .blur => {
+                s.composing = false;
+                s.captured_buttons = 0;
+                sink.emit(.{ .browser_key = .{ .tab_id = tab_id, .kind = .blur } });
+            },
+            else => {},
+        }
+    }
+}
+fn iconButton(c: *C, key: u64, r: Rect, icon: w.IconId, tooltip: []const u8, enabled: bool, active: bool) !bool {
+    if (r.isEmpty()) return false;
+    return (try w.iconButton(c, key, r, icon, .{ .active = active, .disabled = !enabled, .tooltip = tooltip })).clicked;
+}
+
+fn decodeFavicon(a: A, src: []const u8) !?rich.image_decode.DecodedImage {
+    const split = std.mem.indexOfScalar(u8, src, ',') orelse return null;
+    const header = src[0..split];
+    if (!std.mem.startsWith(u8, header, "data:image/") or !std.mem.endsWith(u8, header, ";base64")) return null;
+    const decoder = std.base64.standard.Decoder;
+    const encoded = src[split + 1 ..];
+    const len = decoder.calcSizeForSlice(encoded) catch return null;
+    if (len > 1024 * 1024) return null;
+    const bytes = try a.alloc(u8, len);
+    defer a.free(bytes);
+    decoder.decode(bytes, encoded) catch return null;
+    var image = rich.image_decode.decode(a, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    errdefer image.deinit(a);
+    try rich.image_decode.downscaleToFit(a, &image, 64, 64);
+    return image;
+}
+
+fn paintFavicon(c: *C, s: *State, tab: Record, r: Rect) !void {
+    const src = tab.snapshot.favicon;
+    const entry = try s.cache(tab.snapshot.tab_id);
+    const hash = std.hash.Wyhash.hash(0, src);
+    if (c.renderer) |gpu| {
+        if (entry.favicon_hash != hash) {
+            if (try decodeFavicon(s.a, src)) |decoded| {
+                var img = decoded;
+                defer img.deinit(s.a);
+                try entry.favicon.update(gpu, img.width, img.height, img.pixels);
+            } else entry.favicon.drop(gpu);
+            entry.favicon_hash = hash;
+        }
+        if (entry.favicon.handle != 0) {
+            try c.scene.image(c.pixels(r), 0, entry.favicon.handle, .{ 0, 0, 1, 1 }, hash);
+            return;
+        }
+    }
+    try c.icon(if (std.mem.eql(u8, tab.snapshot.context.kind, "private")) .shield else .globe, r, c.palette.icon_muted);
+}
+
+fn tabStrip(c: *C, r: Rect, s: *State, sink: Sink) !void {
+    try c.box(r, 0, c.palette.toolbar);
+    const row = r.inset(.symmetric(4, 2));
+    const add_w = @min(30, row.w);
+    const available = @max(0, row.w - add_w - 4);
+    const capacity: usize = @max(1, @as(usize, @intFromFloat(@floor(available / 100))));
+    const overflow = s.tabs.len > capacity;
+    const arrow_w: f32 = if (overflow) @min(24, available / 6) else 0;
+    const count = @min(capacity, s.tabs.len);
+    const width = if (count == 0) 0 else @min(180, @max(0, available - arrow_w * 2) / num(count));
+    s.first_tab = @min(s.first_tab, s.tabs.len - count);
+    if (overflow and s.synced_tab != s.active_tab) {
+        for (s.tabs, 0..) |tab, i| if (tab.snapshot.tab_id == s.active_tab) {
+            s.first_tab = std.math.clamp(s.first_tab, i + 1 -| count, i);
+            break;
+        };
+    }
+    if (overflow and try iconButton(c, id("earlier tabs"), rect(row.x, row.y, arrow_w, row.h), .chevron_left, tr(s.language, "Earlier tabs", "前面的标签页"), s.first_tab > 0, false)) {
+        s.first_tab -|= 1;
+        c.requestFrame();
+    }
+    const base = row.x + arrow_w;
+    for (s.tabs[s.first_tab..][0..count], 0..) |tab, i| {
+        const tab_id = tab.snapshot.tab_id;
+        const tile = rect(base + num(i) * width, row.y, width - 2, row.h);
+        if (tile.isEmpty()) continue;
+        const selected = s.active_tab == tab_id;
+        const close_w = @min(24, tile.w / 3);
+        const v = try c.control(tabId(tab_id), rect(tile.x, tile.y, tile.w - close_w, tile.h), true);
+        if (v.clicked) s.select(c, tab_id, sink);
+        try c.box(tile, 7, if (selected) c.palette.accent_surface else if (v.hovered) c.palette.surface_hover else c.palette.toolbar);
+        try c.scene.pushClip(c.pixels(tile), 0);
+        defer c.scene.popClip() catch unreachable;
+        try paintFavicon(c, s, tab, rect(tile.x + 6, tile.y + (tile.h - 14) / 2, 14, 14));
+        const label = if (tab.snapshot.title.len > 0) tab.snapshot.title else if (tab.snapshot.url.len > 0) tab.snapshot.url else tr(s.language, "New tab", "新标签页");
+        const label_end = tile.right() - close_w - if (tab.pinned) @as(f32, 14) else 0;
+        try c.label(rect(tile.x + 25, tile.y, label_end - tile.x - 25, tile.h), label, 12, if (selected) c.palette.text else c.palette.text_muted, false);
+        if (tab.pinned) try c.icon(.pin, rect(label_end, tile.y + (tile.h - 12) / 2, 12, 12), c.palette.accent);
+        if (try iconButton(c, closeId(tab_id), rect(tile.right() - close_w, tile.y, close_w, tile.h), .x, tr(s.language, "Close tab", "关闭标签页"), true, false)) sink.emit(.{ .browser_close_tab = tab_id });
+    }
+    const end = base + width * num(count);
+    if (overflow and try iconButton(c, id("later tabs"), rect(end, row.y, arrow_w, row.h), .chevron_right, tr(s.language, "Later tabs", "后面的标签页"), s.first_tab + count < s.tabs.len, false)) {
+        s.first_tab += 1;
+        c.requestFrame();
+    }
+    if (try iconButton(c, new_tab_id, rect(end + arrow_w, row.y, add_w, row.h), .plus, tr(s.language, "New tab", "新标签页"), true, false)) sink.emit(.browser_new_tab);
+}
+
+fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
+    const t = tab.snapshot;
+    const present = t.tab_id != 0;
+    const stacked = r.w < 345;
+    const bw = @min(28, @max(0, (r.w - 8) / 8));
+    const bw_zoom = @min(58, bw * 2);
+    const left = r.x + 4;
+    const y = r.y + 5;
+    const h: f32 = 30;
+    try c.box(r, 0, c.palette.toolbar);
+    try c.box(rect(r.x, r.bottom() - 1, r.w, 1), 0, c.palette.toolbar_border);
+    if (try iconButton(c, id("back"), rect(left, y, bw, h), .arrow_left, tr(s.language, "Back", "后退"), t.can_go_back, false)) sink.emit(.{ .browser_back = t.tab_id });
+    if (try iconButton(c, id("forward"), rect(left + bw, y, bw, h), .arrow_right, tr(s.language, "Forward", "前进"), t.can_go_forward, false)) sink.emit(.{ .browser_forward = t.tab_id });
+    if (try iconButton(c, id("refresh"), rect(left + 2 * bw, y, bw, h), if (t.loading) .stop else .refresh, if (t.loading) tr(s.language, "Stop", "停止") else tr(s.language, "Reload", "重新加载"), present, false)) {
+        if (t.loading) sink.emit(.{ .browser_stop = t.tab_id }) else sink.emit(.{ .browser_reload = t.tab_id });
+    }
+    const end = r.right() - 4;
+    const zoom_x = end - 3 * bw - bw_zoom;
+    const addr = if (stacked) rect(left, y + 33, r.w - 8, h) else rect(left + 3 * bw + 3, y, zoom_x - left - 3 * bw - 6, h);
+    const changed_tab = s.synced_tab != t.tab_id;
+    const url_hash = std.hash.Wyhash.hash(0, t.url);
+    if (changed_tab or (c.layout.focused != address_id and s.synced_url != url_hash)) {
+        try s.address.setText(t.url);
+        s.synced_url = url_hash;
+    }
+    if (changed_tab) {
+        try s.find.setText(tab.find_query);
+        s.synced_tab = t.tab_id;
+    }
+    const address = try w.textInput(c, address_id, addr, &s.address, .{ .placeholder = tr(s.language, "Search or enter web address", "搜索或输入网址"), .font = .{ .px = 13 } });
+    if (address.submitted) {
+        const url = std.mem.trim(u8, s.address.text(), " \t\r\n");
+        if (url.len > 0) {
+            s.drawer = null;
+            s.zoom_open = false;
+            sink.emit(.{ .browser_navigate = .{ .tab_id = t.tab_id, .url = url } });
+            c.requestFrame();
+        }
+    }
+    const pct: u32 = @intFromFloat(@round(scaleOf(t) * 100));
+    var buf: [12]u8 = undefined;
+    if ((try w.button(c, id("zoom"), rect(zoom_x, y + 3, bw_zoom, h - 6), .{ .variant = .accent_pill, .label = try std.fmt.bufPrint(&buf, "{d}%", .{pct}), .disabled = !present })).clicked) {
+        s.zoom_open = !s.zoom_open;
+        c.requestFrame();
+    }
+    var saved = false;
+    for (s.bookmarks) |bookmark| if (std.mem.eql(u8, bookmark.url, t.url)) {
+        saved = true;
+        break;
+    };
+    if (try iconButton(c, id("bookmark"), rect(end - 3 * bw, y, bw, h), .star, if (saved) tr(s.language, "Remove bookmark", "移除书签") else tr(s.language, "Bookmark page", "添加书签"), t.url.len != 0, saved)) sink.emit(.{ .browser_bookmark = t.tab_id });
+    if (try iconButton(c, find_button_id, rect(end - 2 * bw, y, bw, h), .search, tr(s.language, "Find in page", "在页面中查找"), present, s.find_open)) try setFind(c, s, !s.find_open, sink);
+    if (try iconButton(c, id("library"), rect(end - bw, y, bw, h), .book_open, tr(s.language, "Browser library", "浏览器资料库"), true, s.drawer != null)) {
+        s.drawer = if (s.drawer == null) .bookmarks else null;
+        s.library_offset = 0;
+        c.requestFrame();
+    }
+}
+
+fn zoomBar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
+    try c.box(r, 0, c.palette.toolbar);
+    const span = @min(r.w, 230) / 3;
+    const start = r.right() - 3 * span;
+    for ([_][]const u8{ "−", tr(s.language, "Reset", "重置"), "+" }, 0..) |label, i| {
+        if ((try w.button(c, w.childId(id("zoom option"), i), rect(start + span * num(i), r.y + 2, span - 2, r.h - 4), .{ .variant = .subtle, .label = label })).clicked) {
+            const current = scaleOf(tab.snapshot);
+            const zoom = switch (i) {
+                0 => current / 1.2,
+                1 => 1,
+                else => current * 1.2,
+            };
+            sink.emit(.{ .browser_zoom = .{ .tab_id = tab.snapshot.tab_id, .factor = std.math.clamp(zoom, 0.25, 5.0) } });
+            s.zoom_open = false;
+            c.requestFrame();
+        }
+    }
+}
+
+fn findBar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
+    try c.box(r, 0, c.palette.toolbar);
+    const row = r.inset(.symmetric(4, 2));
+    const bw = @min(27, row.w / 6);
+    const count_w = @min(70, row.w / 6);
+    const field = rect(row.x, row.y, row.w - 3 * bw - count_w, row.h);
+    if (s.focus_find and c.layout.focus_trap == null) {
+        // The find field first enters the hit tree at the end of this frame.
+        c.layout.focused = find_id;
+        s.focus_find = false;
+        s.find.selectAll();
+    }
+    const input = try w.textInput(c, find_id, field, &s.find, .{ .placeholder = tr(s.language, "Find in page", "在页面中查找"), .font = .{ .px = 13 } });
+    var action: Find = .{ .tab_id = tab.snapshot.tab_id, .query = s.find.text() };
+    if (input.changed or input.submitted) {
+        action.find_next = input.submitted and !input.changed;
+        for (c.events.items) |e| if (e.target == find_id and e.input == .key and e.input.key.code == .enter) {
+            action.forward = !e.input.key.mods.shift;
+        };
+        sink.emit(.{ .browser_find = action });
+    }
+    var buf: [40]u8 = undefined;
+    try c.label(rect(field.right(), row.y, count_w, row.h), try std.fmt.bufPrint(&buf, "{d} / {d}", .{ tab.find_active, tab.find_count }), 11, c.palette.text_muted, true);
+    const x = field.right() + count_w;
+    if (try iconButton(c, id("previous match"), rect(x, row.y, bw, row.h), .chevron_up, tr(s.language, "Previous match", "上一个匹配项"), action.query.len > 0, false)) {
+        action.find_next = true;
+        action.forward = false;
+        sink.emit(.{ .browser_find = action });
+    }
+    if (try iconButton(c, id("next match"), rect(x + bw, row.y, bw, row.h), .chevron_down, tr(s.language, "Next match", "下一个匹配项"), action.query.len > 0, false)) {
+        action.find_next = true;
+        action.forward = true;
+        sink.emit(.{ .browser_find = action });
+    }
+    if (try iconButton(c, id("close find"), rect(x + 2 * bw, row.y, bw, row.h), .x, tr(s.language, "Close find", "关闭查找"), true, false)) try setFind(c, s, false, sink);
+}
+
+fn downloadStatus(language: ws.Language, state: []const u8) []const u8 {
+    if (language == .en) return state;
+    const names = std.StaticStringMap([]const u8).initComptime(.{
+        .{ "pending", "待处理" },
+        .{ "waiting", "等待中" },
+        .{ "paused", "已暂停" },
+        .{ "canceled", "已取消" },
+        .{ "completed", "已完成" },
+        .{ "failed", "失败" },
+    });
+    return names.get(state) orelse state;
+}
+
+fn library(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
+    const section = s.drawer orelse return;
+    const sections = [_]w.Tab{ .{ .label = tr(s.language, "Bookmarks", "书签") }, .{ .label = tr(s.language, "History", "历史记录") }, .{ .label = tr(s.language, "Downloads", "下载") } };
+    try c.box(r, 0, c.palette.sidebar);
+    const row = rect(r.x + 4, r.y + 4, r.w - 30, 30);
+    const selection = try w.tabs(c, id("library tabs"), row, &sections, @backingInt(section), .horizontal);
+    if (selection.changed) {
+        s.drawer = @as(Drawer, @fromBackingInt(@intCast(selection.index)));
+        s.library_offset = 0;
+        c.requestFrame();
+    }
+    if (try iconButton(c, id("close library"), rect(row.right(), row.y, 26, row.h), .x, tr(s.language, "Close library", "关闭资料库"), true, false)) {
+        s.drawer = null;
+        c.requestFrame();
+        return;
+    }
+    const group = s.drawer.?;
+    const downloads = if (s.downloads.len > 0) s.downloads else tab.downloads orelse &.{};
+    const count = switch (group) {
+        .bookmarks => s.bookmarks.len,
+        .history => s.history.len,
+        .downloads => downloads.len,
+    };
+    const body = rect(r.x + 6, row.bottom() + 4, r.w - 12, r.bottom() - row.bottom() - 8);
+    if (body.isEmpty()) return;
+    if (count == 0) {
+        const message = switch (group) {
+            .bookmarks => tr(s.language, "No bookmarks yet", "暂无书签"),
+            .history => tr(s.language, "No browsing history", "暂无浏览记录"),
+            .downloads => tr(s.language, "No downloads yet", "暂无下载记录"),
+        };
+        try c.label(body, message, 13, c.palette.text_subtle, true);
+        return;
+    }
+    const owner = id("library rows");
+    const old_wheel = c.layer.wheel;
+    const old_clip = c.layer.clip;
+    c.layer.wheel = owner;
+    c.layer.clip = old_clip.intersect(body);
+    defer {
+        c.layer.clip = old_clip;
+        c.layer.wheel = old_wheel;
+    }
+    try c.region(owner, body, false, .default);
+    for (c.events.items) |e| if (e.target == owner and e.input == .scroll) {
+        s.library_offset += e.input.scroll.dy;
+    };
+    const height: f32 = 42;
+    s.library_offset = std.math.clamp(s.library_offset, 0, @max(0, num(count) * height - body.h));
+    const first: usize = @intFromFloat(@floor(s.library_offset / height));
+    const last: usize = @min(count, @as(usize, @intFromFloat(@ceil((s.library_offset + body.h) / height))));
+    try c.scene.pushClip(c.pixels(body), 0);
+    defer c.scene.popClip() catch unreachable;
+    for (first..last) |i| {
+        const tile = rect(body.x, body.y + num(i) * height - s.library_offset, body.w, height - 2);
+        const title, const meta, const url = switch (group) {
+            .bookmarks => .{ s.bookmarks[i].title, s.bookmarks[i].url, s.bookmarks[i].url },
+            .history => .{ s.history[i].title, s.history[i].url, s.history[i].url },
+            .downloads => .{ downloads[i].name, downloadStatus(s.language, downloads[i].state), "" },
+        };
+        const interaction = try c.control(w.childId(owner, i), tile, url.len > 0);
+        if (interaction.hovered) try c.box(tile, 6, c.palette.surface_hover);
+        try c.label(rect(tile.x + 6, tile.y + 1, tile.w - 12, 20), if (title.len == 0) meta else title, 13, c.palette.text, false);
+        try c.label(rect(tile.x + 6, tile.y + 21, tile.w - 12, 17), meta, 11, c.palette.text_muted, false);
+        if (interaction.clicked) {
+            sink.emit(.{ .browser_navigate = .{ .tab_id = s.active_tab, .url = url } });
+            s.drawer = null;
+            c.requestFrame();
+        }
+    }
+}
+
+fn drawPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
+    const t = tab.snapshot;
+    s.viewport = r;
+    s.presented_tab = t.tab_id;
+    s.texture = 0;
+    s.uploaded_seq = null;
+    if (r.isEmpty() or t.tab_id == 0) {
+        s.last_size = null;
+        return;
+    }
+    const size = Resize{ .tab_id = t.tab_id, .width = r.w, .height = r.h, .scale = c.scale };
+    if (s.last_size == null or !std.meta.eql(s.last_size.?, size)) {
+        s.last_size = size;
+        sink.emit(.{ .browser_resize = size });
+    }
+    const old = c.layer.wheel;
+    c.layer.wheel = page_id;
+    defer c.layer.wheel = old;
+    const cursor: core.layout.CursorKind = if (std.mem.eql(u8, t.cursor, "pointer")) .pointer else if (std.mem.eql(u8, t.cursor, "text")) .text else .default;
+    try c.region(page_id, r, true, cursor);
+    try c.box(r, 0, c.palette.canvas);
+    const entry = try s.cache(t.tab_id);
+    if (c.renderer) |renderer| {
+        if (entry.pending) |frame| {
+            try entry.texture.update(renderer, frame.width, frame.height, entry.pixels.items);
+            entry.uploaded_seq = frame.seq;
+            entry.pending = null;
+        }
+        if (entry.texture.handle != 0) {
+            s.texture = entry.texture.handle;
+            s.uploaded_seq = entry.uploaded_seq;
+            try c.scene.image(c.pixels(r), 0, s.texture, .{ 0, 0, 1, 1 }, s.uploaded_seq.?);
+            return;
+        }
+    }
+    if (t.load_error.len > 0) try c.label(r, t.load_error, 14, c.palette.danger, true);
+}
+
+pub fn paint(c: *C, r: Rect, s: *State, sink: Sink) !void {
+    if (r.isEmpty()) return;
+    try routeEvents(c, s, sink);
+    s.renderer = c.renderer;
+    s.prune();
+    _ = s.active();
+    if (s.reader) |reader| _ = try s.consume(reader, sink);
+    const previous_clip = c.layer.clip;
+    c.layer.clip = previous_clip.intersect(r);
+    defer c.layer.clip = previous_clip;
+    try c.scene.pushClip(c.pixels(r), 0);
+    defer c.scene.popClip() catch unreachable;
+    try c.box(r, 0, c.palette.canvas);
+    try tabStrip(c, rect(r.x, r.y, r.w, 34), s, sink);
+    const tab = s.active();
+    const h: f32 = if (r.w < 345) 74 else 41;
+    try toolbar(c, rect(r.x, r.y + 34, r.w, h), s, tab, sink);
+    var top = r.y + 34 + h;
+    if (s.find_open) {
+        try findBar(c, rect(r.x, top, r.w, 34), s, tab, sink);
+        top += 34;
+    }
+    if (s.zoom_open) {
+        try zoomBar(c, rect(r.x, top, r.w, 32), s, tab, sink);
+        top += 32;
+    }
+    const drawer_w: f32 = if (s.drawer != null) @min(325, if (r.w < 480) r.w else r.w * 0.55) else 0;
+    try drawPage(c, rect(r.x, top, r.w - drawer_w, r.bottom() - top), s, tab, sink);
+    if (s.drawer != null) try library(c, rect(r.right() - drawer_w, top, drawer_w, r.bottom() - top), s, tab, sink);
+}

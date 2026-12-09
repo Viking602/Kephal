@@ -1,13 +1,13 @@
 .{
-    .fingerprint = 0x4bf3ae051bf7e6b,
-    .name = .akivli_zui,
+    .fingerprint = 0xfb342086a550e307,
+    .name = .kephal_zui,
     .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zui = .{
-            .url = "https://github.com/bintis/zui/archive/1421622ebe5aa4236313b338b3e55515c7d6d10c.tar.gz",
-            .hash = "zui-0.1.0-lz4cWhZ6BQBUIqC3Um9uo1zFGirmHm7uWPM58efzBdZK",
+            .url = "https://github.com/bintis/zui/releases/download/v0.1.2/zui-0.1.2.tar.gz",
+            .hash = "zui-0.1.2-lz4cWg_xBgDAeL_AJpaTCToS5zYT9FDR2eWo7lykMZAq",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "canvas.zig", "canvas.h", "layer.m" },
+    .paths = .{ "build.zig", "build.zig.zon", "canvas.zig", "canvas.h", "layer.m", "vk_ext.zig", "vk_shaders.zig", "vk_resources.zig", "vk_renderer.zig", "vk_tests.zig", "shaders", "third_party", "ui", "core", "rich", "app", "views", "main.zig", "desktop.zig", "desktop_actions.zig", "desktop_data.zig", "desktop_native.zig", "desktop_browser.zig", "desktop_tests.zig" },
 }

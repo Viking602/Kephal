@@ -210,7 +210,7 @@ func TestClaimAllowsConcurrentSessionsInSameWorktree(t *testing.T) {
 	must(t, err)
 	defer db.Close()
 
-	sharedDir := "/tmp/shared-akivili-main"
+	sharedDir := "/tmp/shared-kephal-main"
 	t1 := domain.Thread{ID: "thr-codex", ProjectID: "proj-1", Worktree: sharedDir, Runtime: "codex"}
 	t2 := domain.Thread{ID: "thr-agy", ProjectID: "proj-1", Worktree: sharedDir, Runtime: "agy"}
 	_, err = db.Command(ctx, "setup-conc", "hash", func(c *Command) (any, error) {

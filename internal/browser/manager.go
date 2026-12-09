@@ -60,7 +60,7 @@ type HistoryEntry struct {
 	Visits    int       `json:"visits"`
 }
 
-// ConnectInfo gives the MyGo GUI everything it needs to attach directly to the
+// ConnectInfo gives the native GUI everything it needs to attach directly to the
 // Sidecar's high-frequency SHM/input data-plane socket.
 type ConnectInfo struct {
 	Status        EngineStatus `json:"status"`

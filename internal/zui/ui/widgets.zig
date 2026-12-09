@@ -1,0 +1,575 @@
+//! Immediate-mode controls. Supply stable IDs, keep business state in the view,
+//! and apply returned values when changed. All rectangles and sizes are DIPs.
+const std = @import("std");
+const core = @import("core");
+const ctx = @import("widget_context.zig");
+const theme = ctx.theme;
+const glass = @import("glass.zig");
+pub const paintThemeBackdrop = glass.paintThemeBackdrop;
+pub const paintGlassOpticalSheen = glass.paintGlassOpticalSheen;
+pub const paintLiquidGlassBevel = glass.paintLiquidGlassBevel;
+pub const paintIslandGlass = glass.paintIslandGlass;
+pub const paintFloatingGlass = glass.paintFloatingGlass;
+pub const paintLiquidActivePill = glass.paintLiquidActivePill;
+pub const liquidGlassBorder = glass.liquidGlassBorder;
+pub const liquidGlassShadow = glass.liquidGlassShadow;
+pub const IslandKind = glass.IslandKind;
+pub const OverlayKind = glass.OverlayKind;
+pub const paintOverlayGlass = glass.paintOverlayGlass;
+pub const floatingDockGlassTint = glass.floatingDockGlassTint;
+pub const floatingDockGlassBorder = glass.floatingDockGlassBorder;
+pub const floatingDockGlassShadow = glass.floatingDockGlassShadow;
+const effort_api = @import("effort_slider.zig");
+pub const tactileEffortSlider = effort_api.tactileEffortSlider;
+pub const effortSliderControl = effort_api.effortSliderControl;
+pub const effortControlHeight = effort_api.effortControlHeight;
+pub const EffortSliderState = effort_api.EffortSliderState;
+pub const EffortSliderOptions = effort_api.EffortSliderOptions;
+pub const EffortSliderResult = effort_api.EffortSliderResult;
+pub const EffortControlOptions = effort_api.EffortControlOptions;
+const draw = @import("scene.zig");
+pub const UiContext = ctx.UiContext;
+pub const View = ctx.View;
+pub const viewFn = ctx.viewFn;
+pub const Rect = ctx.Rect;
+pub const rect = ctx.rect;
+pub const childId = ctx.childId;
+pub const Key = ctx.Key;
+pub const Mods = ctx.Mods;
+pub const Color = ctx.Color;
+pub const FontWeight = ctx.FontWeight;
+pub const LabelOptions = ctx.LabelOptions;
+pub const IconId = @import("icon_renderer.zig").IconId;
+pub const IconAtlas = @import("icon_renderer.zig").IconAtlas;
+pub const TextEngine = @import("text.zig").Engine;
+pub const Interaction = ctx.Interaction;
+pub const Tone = enum { neutral, accent, success, warning, danger, info, run };
+pub const Orientation = enum { horizontal, vertical };
+pub const ButtonVariant = enum { primary, secondary, ghost, danger, subtle, accent_pill };
+pub const ItemMark = union(enum) {
+    brand: []const u8,
+    file: []const u8,
+
+    pub fn paint(mark: ItemMark, c: *UiContext, r: Rect) !void {
+        switch (mark) {
+            .brand => |slug| try c.brandSlug(slug, r, null),
+            .file => |path| try c.fileIcon(path, r),
+        }
+    }
+};
+pub const ButtonProps = struct { variant: ButtonVariant = .secondary, label: []const u8 = "", leading: ?IconId = null, mark: ?ItemMark = null, trailing: ?IconId = null, disabled: bool = false, loading: bool = false };
+pub const IconButtonOptions = struct { active: bool = false, disabled: bool = false, pill: bool = false, tooltip: []const u8 = "" };
+pub const CardOptions = struct { label: []const u8, subtitle: []const u8 = "", selected: bool = false, disabled: bool = false, icon: ?IconId = null, runtime: ?[]const u8 = null };
+pub const ToggleResult = struct { changed: bool, checked: bool };
+pub const SliderResult = struct { changed: bool, value: f32 };
+pub const IndexResult = struct { changed: bool, index: usize };
+pub const SliderOptions = struct { step: f32 = 0.01, show_value: bool = true };
+pub const Tab = struct { label: []const u8, icon: ?IconId = null, badge_count: ?usize = null };
+pub const GlassOptions = struct { radius: f32 = 14 };
+pub const SectionCardOptions = struct { radius: f32 = 13 };
+pub const ModelRowOptions = struct {
+    title: []const u8,
+    icon: IconId = .sparkles_filled,
+    brand_slug: ?[]const u8 = null,
+    icon_color: ?Color = null,
+    context_badge: []const u8 = "",
+    effort: []const u8 = "",
+    effort_icon: ?IconId = null,
+    effort_runtime: ?[]const u8 = null,
+    selected: bool = false,
+    favorited: bool = false,
+};
+pub const ModelRowResult = struct {
+    clicked: bool = false,
+    star_clicked: bool = false,
+    effort_clicked: bool = false,
+    hovered: bool = false,
+    effort_rect: Rect = .{},
+};
+const num = draw.number;
+const clear: Color = @splat(0);
+fn toneColor(c: *UiContext, tone: Tone) Color {
+    const p = &c.palette;
+    return switch (tone) {
+        .neutral => p.text_muted,
+        .accent => p.accent,
+        .success => p.success,
+        .warning => p.warning,
+        .danger => p.danger,
+        .info => p.info,
+        .run => p.run_accent,
+    };
+}
+fn surface(c: *UiContext, v: Interaction, base: Color) Color {
+    return if (v.pressed) theme.mix(base, c.palette.surface_pressed, 0.6) else if (v.hovered) theme.mix(base, c.palette.surface_hover, 0.45) else base;
+}
+fn ring(c: *UiContext, v: Interaction, r: Rect, radius: f32) !void {
+    if (v.focused) try c.border(r, radius, clear, c.palette.focus, 1.5);
+}
+fn square(r: Rect, size: f32) Rect {
+    return rect(r.x + (r.w - size) / 2, r.y + (r.h - size) / 2, size, size);
+}
+fn spinner(c: *UiContext, r: Rect, ink: Color) !void {
+    const time = if (c.layer.motion_layer == .workbench) c.workbench_time else c.now;
+    const phase: usize = if (c.scheduler.reduce_motion) 0 else @intFromFloat(@mod(time * 12, 8));
+    for (0..8) |i| {
+        const angle = num(i) * std.math.pi / 4;
+        const radius = r.w * 0.32;
+        const dot = r.w * 0.16;
+        try c.box(rect(r.x + r.w / 2 + @cos(angle) * radius - dot / 2, r.y + r.h / 2 + @sin(angle) * radius - dot / 2, dot, dot), dot, theme.withAlpha(ink, 1 - num((phase + 8 - i) % 8) * 0.1));
+    }
+    if (!c.scheduler.reduce_motion) c.animate();
+}
+pub fn button(c: *UiContext, id: u64, r: Rect, p: ButtonProps) !Interaction {
+    const v = try c.control(id, r, !p.disabled and !p.loading);
+    const pal = &c.palette;
+    const base = switch (p.variant) {
+        .primary => pal.primary_fill,
+        .secondary => pal.surface_raised,
+        .danger => pal.danger,
+        .ghost => clear,
+        .subtle => pal.surface,
+        .accent_pill => pal.accent_surface,
+    };
+    const ink = if (p.disabled) pal.text_subtle else switch (p.variant) {
+        .primary, .danger => pal.primary_fg,
+        .accent_pill => pal.accent,
+        else => pal.text,
+    };
+    const radius = if (p.variant == .accent_pill) r.h / 2 else @min(9, r.h / 3);
+    try c.border(r, radius, if (p.disabled) pal.surface else surface(c, v, base), if (p.variant == .secondary) pal.border else clear, 1);
+    try ring(c, v, r, radius);
+    const size = @min(18, @max(0, r.h - 6));
+    var label_rect = r.inset(.symmetric(8, 0));
+    if (p.leading != null or p.mark != null or p.loading) {
+        const slot = if (p.label.len == 0 and p.trailing == null) square(r, size) else rect(label_rect.x, r.y + (r.h - size) / 2, size, size);
+        if (p.loading) {
+            try spinner(c, slot, ink);
+        } else if (p.mark) |mark| try mark.paint(c, slot) else try c.icon(p.leading.?, slot, ink);
+        label_rect.x += size + 5;
+        label_rect.w -= size + 5;
+    }
+    if (p.trailing) |icon| {
+        try c.icon(icon, rect(r.right() - 8 - size, r.y + (r.h - size) / 2, size, size), ink);
+        label_rect.w -= size + 5;
+    }
+    if (v.pressed) label_rect.y += 1;
+    try c.labelWeight(label_rect, p.label, 14, .medium, ink, true);
+    return v;
+}
+pub fn iconButton(c: *UiContext, id: u64, r: Rect, icon: IconId, opts: IconButtonOptions) !Interaction {
+    const v = try c.control(id, r, !opts.disabled);
+    const radius = if (opts.pill) r.h / 2 else @min(8, r.h / 3);
+    try c.box(r, radius, surface(c, v, if (opts.active) c.palette.accent_surface else clear));
+    try ring(c, v, r, radius);
+    try c.icon(icon, square(r, @min(18, @min(r.w, r.h))), if (opts.disabled) c.palette.text_subtle else if (opts.active) c.palette.accent else c.palette.text);
+    if (v.hovered and opts.tooltip.len > 0) {
+        if (c.now - c.hover_since >= 0.5) try tooltip(c, r, opts.tooltip) else c.animate();
+    }
+    return v;
+}
+pub fn selectionBadge(c: *UiContext, r: Rect) !void {
+    try c.box(r, r.h / 2, c.palette.accent_fill);
+    try c.icon(.check, r.inset(.all(@max(1, r.h * 0.13))), c.palette.accent_fg);
+}
+pub fn selectableCard(c: *UiContext, id: u64, r: Rect, o: CardOptions) !Interaction {
+    const v = try c.control(id, r, !o.disabled);
+    if (v.clicked and !o.selected) c.requestFrame();
+    const p = &c.palette;
+    const fill = if (o.selected) p.accent_surface else p.surface;
+    try c.border(r, 12, surface(c, v, fill), if (o.selected) p.accent else if (v.hovered) p.border_strong else p.border_subtle, if (o.selected) 1.5 else 1);
+    try ring(c, v, r, 12);
+    var content = r.inset(.symmetric(13, 5));
+    if (o.selected) {
+        try selectionBadge(c, rect(content.right() - 18, content.y + (content.h - 18) / 2, 18, 18));
+        content.w -= 25;
+    }
+    if (o.runtime != null or o.icon != null) {
+        const mark = rect(content.x, content.y + (content.h - 22) / 2, 22, 22);
+        if (o.runtime) |runtime| try c.agentTile(runtime, mark, o.selected) else try c.icon(o.icon.?, mark, if (o.selected) p.accent else p.icon_muted);
+        content.x += 30;
+        content.w -= 30;
+    }
+    const h = if (o.subtitle.len > 0) content.h / 2 else content.h;
+    try c.labelWeight(rect(content.x, content.y, content.w, h), o.label, 14, .semibold, if (o.disabled) p.text_subtle else p.text, false);
+    if (o.subtitle.len > 0) try c.label(rect(content.x, content.y + h, content.w, h), o.subtitle, 12, p.text_muted, false);
+    return v;
+}
+// Reserve a trailing control without moving any of the preceding labels on hover.
+fn trailingSlot(content: *Rect, width: f32, height: f32, gap: f32) Rect {
+    const w = @min(content.w, width);
+    const h = @min(content.h, height);
+    const slot = rect(content.right() - w, content.y + (content.h - h) / 2, w, h);
+    content.w = @max(0, content.w - w - gap);
+    return slot;
+}
+
+/// Both model pickers supply a 42–44 DIP row and own selection, favorites and popovers.
+pub fn modelRow(c: *UiContext, id: u64, r: Rect, opts: ModelRowOptions) !ModelRowResult {
+    if (r.isEmpty()) return .{};
+    const p = &c.palette;
+    const row = try c.control(id, r, true);
+    var content = r.inset(.symmetric(10, 0));
+    const check = if (opts.selected) trailingSlot(&content, 16, 16, 5) else Rect{};
+    var result = ModelRowResult{ .clicked = row.clicked };
+    if (opts.effort.len > 0 and content.w >= 52) {
+        const icon_space: f32 = if (opts.effort_icon != null or opts.effort_runtime != null) 16 else 0;
+        const width = @min(content.w * 0.45, 15 + icon_space + try labelWidth(c, opts.effort, 11.5, .medium));
+        result.effort_rect = trailingSlot(&content, width, 23, 4);
+    }
+    const star_rect = if (content.w >= 52) trailingSlot(&content, 26, 28, 4) else Rect{};
+    const star: Interaction = if (star_rect.isEmpty()) .{} else try c.control(childId(id, 0), star_rect, true);
+    const pill = result.effort_rect;
+    const effort: Interaction = if (pill.isEmpty()) .{} else try c.control(childId(id, 1), pill, true);
+    result.star_clicked = star.clicked;
+    result.effort_clicked = effort.clicked;
+    result.hovered = row.hovered or star.hovered or effort.hovered;
+    if (row.clicked or star.clicked or effort.clicked) c.requestFrame();
+
+    if (opts.selected) {
+        const q = c.pixels(r);
+        const base = if (p.dark) p.panel_opaque else p.surface_raised;
+        const mint = theme.mix(base, p.accent_fill, if (p.dark) 0.22 else 0.12);
+        try elevation(c, r, 11, 2, 4, 0.65);
+        try c.scene.gradient(q, 11 * c.scale, false, .{ q[0], 0, q[0] + q[2], 0 }, &.{
+            .{ .at = 0, .color = theme.withAlpha(base, 0.94) },
+            .{ .at = 0.62, .color = theme.withAlpha(mint, 0.88) },
+            .{ .at = 1, .color = theme.withAlpha(theme.mix(base, mint, 0.32), 0.90) },
+        });
+        try c.border(r, 11, clear, p.border_subtle, 1 / c.scale);
+        try c.icon(.check, check, p.accent);
+    } else if (result.hovered or row.pressed) {
+        try c.box(r, 11, if (row.pressed) p.surface_pressed else p.surface_hover);
+    }
+    if (c.focus_visible) try ring(c, row, r, 11);
+    if (content.w > 0) {
+        const side = @min(20, @min(content.h, content.w));
+        const icon_rect = rect(content.x, content.y + (content.h - side) / 2, side, side);
+        if (opts.brand_slug) |slug| try c.brandSlug(slug, icon_rect, opts.icon_color) else try c.icons.drawBrand(c.scene, opts.icon, icon_rect, opts.icon_color, p, c.scale);
+        content = content.inset(.{ .left = side + 7 });
+    }
+    const weight: FontWeight = if (opts.selected) .semibold else .medium;
+    if (opts.context_badge.len > 0 and content.w >= 70) {
+        const width = @min(content.w * 0.40, 12 + try labelWidth(c, opts.context_badge, 10.5, .medium));
+        const title_width = @min(content.w - width - 5, try labelWidth(c, opts.title, 13.5, weight));
+        const h = @min(content.h, 18);
+        const badge_rect = rect(content.x + title_width + 5, content.y + (content.h - h) / 2, width, h);
+        try c.box(badge_rect, 5, p.surface);
+        try c.labelWeight(badge_rect.inset(.symmetric(4, 0)), opts.context_badge, 10.5, .medium, p.text_muted, true);
+        content.w = title_width;
+    }
+    try c.labelWeight(content, opts.title, 13.5, weight, p.text, false);
+    if (!star_rect.isEmpty() and (opts.favorited or result.hovered or (star.focused and c.focus_visible) or star.pressed)) {
+        if (star.hovered or star.pressed) try c.box(star_rect, 6, if (star.pressed) p.surface_pressed else p.surface_hover);
+        try c.icon(if (opts.favorited) .star_filled else .star, square(star_rect, @min(15, star_rect.h)), if (opts.favorited) p.accent2 else p.icon_muted);
+        if (c.focus_visible) try ring(c, star, star_rect, 6);
+    }
+    if (!pill.isEmpty()) {
+        try c.border(pill, 6, surface(c, effort, p.surface), p.border_subtle, 1 / c.scale);
+        var label = pill.inset(.symmetric(4, 0));
+        if (opts.effort_icon != null or opts.effort_runtime != null) {
+            const side = @min(13, @min(label.w, label.h));
+            const mark = rect(label.x, label.y + (label.h - side) / 2, side, side);
+            if (opts.effort_runtime) |runtime| try c.runtimeBrand(runtime, mark, null) else try c.icons.drawBrand(c.scene, opts.effort_icon.?, mark, null, p, c.scale);
+            label = label.inset(.{ .left = side + 2 });
+        }
+        try c.labelWeight(label, opts.effort, 11.5, .medium, p.text, true);
+        if (c.focus_visible) try ring(c, effort, pill, 6);
+    }
+    return result;
+}
+pub fn switchToggle(c: *UiContext, id: u64, r: Rect, checked: bool) !ToggleResult {
+    const v = try c.control(id, r, true);
+    const next = checked != v.clicked;
+    const t = try c.spring(id, if (next) 1 else 0);
+    const p = &c.palette;
+    try c.border(r, r.h / 2, surface(c, v, theme.mix(p.surface_raised, p.accent_fill, t)), p.border, 1);
+    const d = @max(0, r.h - 6);
+    try c.box(rect(r.x + 3 + @max(0, r.w - r.h) * t, r.y + 3, d, d), d / 2, theme.mix(p.text_subtle, p.accent_fg, t));
+    try ring(c, v, r, r.h / 2);
+    return .{ .changed = v.clicked, .checked = next };
+}
+pub fn checkbox(c: *UiContext, id: u64, r: Rect, checked: bool, label: []const u8) !ToggleResult {
+    const v = try c.control(id, r, true);
+    const next = checked != v.clicked;
+    const d = @min(19, @min(r.w, r.h));
+    const tile = rect(r.x, r.y + (r.h - d) / 2, d, d);
+    try c.border(tile, 4, surface(c, v, if (next) c.palette.accent_fill else c.palette.surface), c.palette.border_strong, 1);
+    if (next) try c.icon(.check, tile.inset(.all(2)), c.palette.accent_fg);
+    try ring(c, v, tile, 4);
+    try c.label(rect(tile.right() + 7, r.y, r.w - d - 7, r.h), label, 14, c.palette.text, false);
+    return .{ .changed = v.clicked, .checked = next };
+}
+pub fn slider(c: *UiContext, id: u64, r: Rect, value: f32, o: SliderOptions) !SliderResult {
+    const v = try c.control(id, r, true);
+    const label_w: f32 = if (o.show_value) @min(42, r.w * 0.32) else 0;
+    const width = @max(1, r.w - label_w - 18);
+    const start = r.x + 8;
+    var next = std.math.clamp(value, 0, 1);
+    for (c.events.items) |e| if (e.target == id) {
+        switch (e.input) {
+            .down, .up => |p| next = std.math.clamp((p.x - start) / width, 0, 1),
+            .move => |p| if (v.pressed) {
+                next = std.math.clamp((p.x - start) / width, 0, 1);
+            },
+            .key => |k| next = std.math.clamp(switch (k.code) {
+                .right, .up => next + o.step,
+                .left, .down => next - o.step,
+                .home => 0,
+                .end => 1,
+                else => next,
+            }, 0, 1),
+            else => {},
+        }
+    };
+    const y = r.y + r.h / 2;
+    try c.box(rect(start, y - 2, width, 4), 2, c.palette.surface_raised);
+    try c.box(rect(start, y - 2, width * next, 4), 2, c.palette.accent_fill);
+    const thumb = rect(start + next * width - 7, y - 7, 14, 14);
+    try c.border(thumb, 7, surface(c, v, c.palette.accent_fill), c.palette.accent, 1);
+    try ring(c, v, thumb, 7);
+    if (o.show_value) {
+        var buf: [12]u8 = undefined;
+        try badge(c, rect(r.right() - label_w, y - 10, label_w, 20), try std.fmt.bufPrint(&buf, "{d}%", .{@as(u32, @intFromFloat(@round(100 * next)))}), .accent);
+    }
+    return .{ .changed = next != value, .value = next };
+}
+fn segment(r: Rect, i: f32, count: usize, vertical: bool) Rect {
+    if (vertical) {
+        const h = r.h / num(count);
+        return rect(r.x, r.y + h * i, r.w, h);
+    }
+    const w = r.w / num(count);
+    return rect(r.x + w * i, r.y, w, r.h);
+}
+fn selection(c: *UiContext, id: u64, tiles: []const Rect, active: usize, vertical: bool) !IndexResult {
+    const count = tiles.len;
+    var next = @min(active, count - 1);
+    for (tiles, 0..) |tile, i| {
+        const key = childId(id, i);
+        const v = try c.control(key, tile, true);
+        if (v.clicked) next = i;
+        for (c.events.items) |e| if (e.target == key and e.input == .key) {
+            const code = e.input.key.code;
+            if (code == (if (vertical) Key.down else Key.right)) next = (i + 1) % count else if (code == (if (vertical) Key.up else Key.left)) next = (i + count - 1) % count else continue;
+            _ = c.layout.setFocus(childId(id, next));
+        };
+    }
+    return .{ .index = next, .changed = next != active };
+}
+fn labelWidth(c: *UiContext, text: []const u8, px: f32, weight: FontWeight) !f32 {
+    var line = try c.text.layoutLines(c.temp(), text, .{ .px = px * c.scale, .weight = weight }, 0, .none, true);
+    defer line.deinit();
+    return line.metrics.width / c.scale;
+}
+fn itemSurface(c: *UiContext, id: u64, r: Rect, selected: bool) !void {
+    if (c.pressed == id or (c.hovered == id and !selected)) try c.box(r, 8, if (c.pressed == id) c.palette.surface_pressed else c.palette.surface_hover);
+    if (c.layout.focused == id) try c.border(r, 8, clear, c.palette.focus, 1);
+}
+pub fn segmentedControl(c: *UiContext, id: u64, r: Rect, labels: []const []const u8, active: usize) !IndexResult {
+    if (labels.len == 0) return .{ .index = active, .changed = false };
+    const inner = r.inset(.all(3));
+    const tiles = try c.temp().alloc(Rect, labels.len);
+    var natural: f32 = 0;
+    for (labels, tiles) |label, *tile| {
+        tile.* = inner;
+        tile.w = 20 + try labelWidth(c, label, 13, .medium);
+        natural += tile.w;
+    }
+    const extra = @max(0, inner.w - natural) / num(labels.len);
+    const shrink = @min(1, inner.w / natural);
+    var x = inner.x;
+    for (tiles) |*tile| {
+        tile.x = x;
+        tile.w = tile.w * shrink + extra;
+        x = tile.right();
+    }
+    const result = try selection(c, id, tiles, active, false);
+    const t = std.math.clamp(try c.spring(id, @floatFromInt(result.index)), 0, num(labels.len - 1));
+    const first: usize = @intFromFloat(t);
+    const from = tiles[first];
+    const to = tiles[@min(first + 1, tiles.len - 1)];
+    const portion = t - num(first);
+    const pill = rect(std.math.lerp(from.x, to.x, portion), inner.y, std.math.lerp(from.w, to.w, portion), inner.h);
+    try c.border(r, r.h / 2, c.palette.surface, c.palette.border_subtle, 1 / c.scale);
+    try elevation(c, pill, inner.h / 2, 1, 2, 0.8);
+    try c.border(pill, inner.h / 2, c.palette.surface_raised, c.palette.border_subtle, 1 / c.scale);
+    for (labels, tiles, 0..) |label, tile, i| {
+        const key = childId(id, i);
+        const selected = i == result.index;
+        if (!selected and c.hovered == key) try c.box(tile, tile.h / 2, c.palette.surface_hover);
+        try ring(c, .{ .focused = c.layout.focused == key }, tile, tile.h / 2);
+        try c.labelWeight(tile.inset(.symmetric(6, 0)), label, 13, .medium, if (selected) c.palette.text else c.palette.text_muted, true);
+    }
+    return result;
+}
+pub fn tabs(c: *UiContext, id: u64, r: Rect, items: []const Tab, active: usize, orientation: Orientation) !IndexResult {
+    if (items.len == 0) return .{ .index = active, .changed = false };
+    const vertical = orientation == .vertical;
+    const tiles = try c.temp().alloc(Rect, items.len);
+    for (tiles, 0..) |*tile, i| tile.* = segment(r, num(i), items.len, vertical);
+    const result = try selection(c, id, tiles, active, vertical);
+    for (items, tiles, 0..) |item, bounds, i| {
+        const tile = bounds.inset(.all(2));
+        const selected = i == result.index;
+        if (selected) try c.box(tile, 8, c.palette.accent_surface);
+        try itemSurface(c, childId(id, i), tile, selected);
+        const ink = if (selected) c.palette.accent else c.palette.text_muted;
+        var content = tile.inset(.symmetric(8, 0));
+        if (item.icon) |icon| {
+            try c.icon(icon, rect(content.x, tile.y + (tile.h - 16) / 2, 16, 16), ink);
+            content.x += 22;
+            content.w -= 22;
+        }
+        if (item.badge_count) |count| {
+            var buf: [24]u8 = undefined;
+            const s = try std.fmt.bufPrint(&buf, "{d}", .{count});
+            const bw = num(s.len) * 7 + 12;
+            try badge(c, rect(content.right() - bw, tile.y + (tile.h - 18) / 2, bw, 18), s, .neutral);
+            content.w -= bw + 4;
+        }
+        try c.label(content, item.label, 13, ink, !vertical and item.icon == null);
+    }
+    return result;
+}
+pub fn badge(c: *UiContext, r: Rect, s: []const u8, tone: Tone) !void {
+    const ink = toneColor(c, tone);
+    try c.box(r, r.h / 2, theme.mix(c.palette.surface, ink, 0.15));
+    try c.label(r.inset(.symmetric(3, 0)), s, 11, ink, true);
+}
+pub fn divider(c: *UiContext, r: Rect, vertical: bool) !void {
+    try c.box(if (vertical) rect(r.x + r.w / 2, r.y, 1 / c.scale, r.h) else rect(r.x, r.y + r.h / 2, r.w, 1 / c.scale), 0, c.palette.border);
+}
+pub fn progressBar(c: *UiContext, r: Rect, fraction: f32, tone: Tone) !void {
+    try c.box(r, r.h / 2, c.palette.surface_raised);
+    try c.box(rect(r.x, r.y, r.w * std.math.clamp(fraction, 0, 1), r.h), r.h / 2, toneColor(c, tone));
+}
+pub fn quotaMeter(c: *UiContext, r: Rect, label: []const u8, used: u64, limit: u64, tone: Tone) !void {
+    var buf: [64]u8 = undefined;
+    const counts = try std.fmt.bufPrint(&buf, "{d} / {d}", .{ used, limit });
+    const width = @min(r.w, num(counts.len) * 8 + 8);
+    try c.label(rect(r.x, r.y, r.w - width, r.h - 8), label, 13, c.palette.text, false);
+    try c.label(rect(r.right() - width, r.y, width, r.h - 8), counts, 12, toneColor(c, tone), true);
+    try progressBar(c, rect(r.x, r.bottom() - 5, r.w, 5), if (limit > 0) num(used) / num(limit) else 0, tone);
+}
+fn elevation(c: *UiContext, r: Rect, radius: f32, offset: f32, sigma: f32, alpha: f32) !void {
+    if (r.isEmpty()) return;
+    const q = c.pixels(r);
+    var shadow = q;
+    shadow[1] += offset * c.scale;
+    const ink = theme.withAlpha(c.palette.shadow, c.palette.shadow[3] * alpha);
+    try c.scene.shadow(shadow, radius * c.scale, ink, sigma * c.scale, q, false);
+}
+pub fn glassCard(c: *UiContext, r: Rect, o: GlassOptions) !void {
+    if (r.isEmpty()) return;
+    try elevation(c, r, o.radius, 5, 10, 1);
+    try c.scene.backdropGlass(c.pixels(r), o.radius * c.scale, c.palette, c.scale);
+    const rim = theme.rgba(255, 255, 255, if (c.palette.dark) 0.18 else 0.82);
+    try c.border(r, o.radius, clear, rim, 1 / c.scale);
+}
+pub fn sectionCard(c: *UiContext, r: Rect, opts: SectionCardOptions) !void {
+    if (!c.palette.dark) try elevation(c, r, opts.radius, 2, 4, 0.55);
+    try c.border(r, opts.radius, c.palette.surface_raised, c.palette.border_subtle, 1 / c.scale);
+}
+pub fn keycap(c: *UiContext, r: Rect, text: []const u8) !void {
+    try c.border(r, 5, c.palette.surface_raised, c.palette.border, 1 / c.scale);
+    try c.labelStyled(r.inset(.symmetric(3, 0)), text, .{ .px = 11, .mono = true, .weight = .medium, .align_x = .center, .color = c.palette.text_muted });
+}
+pub const ModalOptions = @import("widget_overlays.zig").ModalOptions;
+pub const glassModal = @import("widget_overlays.zig").glassModal;
+pub const dropdown = @import("widget_overlays.zig").dropdown;
+pub const DropdownIcons = @import("widget_overlays.zig").DropdownIcons;
+pub const dropdownWithIcons = @import("widget_overlays.zig").dropdownWithIcons;
+pub const contextMenu = @import("widget_overlays.zig").contextMenu;
+pub const placePopover = @import("widget_overlays.zig").placePopover;
+pub const popover = @import("widget_overlays.zig").popover;
+pub const tooltip = @import("widget_overlays.zig").tooltip;
+pub const toastOverlay = @import("widget_overlays.zig").toastOverlay;
+pub const Toast = @import("widget_overlays.zig").Toast;
+pub const textInput = @import("widget_editor.zig").textInput;
+pub const textArea = @import("widget_editor.zig").textArea;
+pub const EditorOptions = @import("widget_editor.zig").Options;
+pub const EditorResult = @import("widget_editor.zig").Result;
+pub const RowView = *const fn (*UiContext, usize, Rect) anyerror!void;
+pub fn virtualListView(c: *UiContext, id: u64, r: Rect, list: *core.virtual_list.VirtualList, item_count: usize, render_row: RowView) !void {
+    if (list.itemCount() != item_count) try list.setItemCount(item_count);
+    list.setViewportHeight(r.h);
+    const layer = c.layer;
+    const old_owner = layer.wheel;
+    layer.wheel = id;
+    defer layer.wheel = old_owner;
+    const old_clip = layer.clip;
+    layer.clip = old_clip.intersect(r);
+    defer layer.clip = old_clip;
+    try c.region(id, r, true, .default);
+    const rail = rect(r.right() - 12, r.y, 12, r.h);
+    const thumb_id = childId(id, std.math.maxInt(usize));
+    for (c.events.items) |e| {
+        if (e.target == id) switch (e.input) {
+            .scroll => |s| list.onScroll(s.source, s.dy, c.dt),
+            .end_trackpad => |momentum| list.endTrackpad(momentum),
+            .key => |k| switch (k.code) {
+                .page_down => list.scrollTo(list.scroll_y + r.h),
+                .page_up => list.scrollTo(list.scroll_y - r.h),
+                .down => list.scrollTo(list.scroll_y + list.estimated_height),
+                .up => list.scrollTo(list.scroll_y - list.estimated_height),
+                .home => list.scrollTo(0),
+                .end => list.scrollTo(list.maxScroll()),
+                else => {},
+            },
+            else => {},
+        };
+        if (e.target == thumb_id) if (list.scrollbarGeometry(rail, 2, 22)) |bar| switch (e.input) {
+            .down => |p| if (!list.beginThumbDrag(p.y, bar)) {
+                list.jumpTrack(p.y, bar);
+                if (list.scrollbarGeometry(rail, 2, 22)) |moved| _ = list.beginThumbDrag(p.y, moved);
+            },
+            .move => |p| list.dragThumb(p.y, bar),
+            .up, .blur => list.endThumbDrag(),
+            else => {},
+        };
+    }
+    if (c.pressed != thumb_id) list.endThumbDrag();
+    if (c.scheduler.reduce_motion) {
+        // Place a wheel destination immediately and finish the scrollbar fade.
+        if (list.target_y != list.scroll_y) list.scrollTo(list.target_y);
+        list.endTrackpad(false);
+        _ = list.tick(1);
+    } else if (!c.paused()) _ = list.tick(c.dt);
+    if (list.needsFrame()) c.animate();
+    const window = list.visibleRange(r.h, 0);
+    try c.scene.pushClip(c.pixels(r), 0);
+    defer c.scene.popClip() catch unreachable;
+    var y = window.first_y - list.scroll_y;
+    for (window.first..window.last) |i| {
+        const h = list.rowHeight(i);
+        if (h > 0) try render_row(c, i, rect(r.x, r.y + @as(f32, @floatCast(y)), r.w, @floatCast(h)));
+        y += h;
+    }
+    if (c.scroll_edge_fade and list.maxScroll() > 0) {
+        const fade = @min(12, r.h / 4);
+        for ([_]bool{ false, true }) |bottom| {
+            if (if (bottom) list.scroll_y >= list.maxScroll() else list.scroll_y <= 0) continue;
+            const q = c.pixels(rect(r.x, if (bottom) r.bottom() - fade else r.y, r.w, fade));
+            const ink = theme.withAlpha(c.palette.canvas, 0.65);
+            const transparent = theme.withAlpha(ink, 0);
+            try c.scene.gradient(q, 0, false, .{ 0, q[1], 0, q[1] + q[3] }, &.{ .{ .at = 0, .color = if (bottom) transparent else ink }, .{ .at = 1, .color = if (bottom) ink else transparent } });
+        }
+    }
+    if (list.scrollbarGeometry(rail, 2, 22)) |bar| {
+        try c.region(thumb_id, rail, false, .grab);
+        const alpha = if (rail.contains(c.pointer)) @as(f32, 1) else list.scrollbar_alpha;
+        if (alpha > 0) try c.box(bar.thumb, 4, theme.withAlpha(c.palette.text_subtle, alpha * 0.72));
+    }
+}
+pub fn emptyState(c: *UiContext, r: Rect, icon: IconId, title: []const u8, subtitle: []const u8, action_label: []const u8) !Interaction {
+    const center = r.x + r.w / 2;
+    const y = r.y + @max(0, (r.h - if (action_label.len > 0) @as(f32, 132) else 90) / 2);
+    try c.icon(icon, rect(center - 16, y, 32, 32), c.palette.icon_muted);
+    try c.label(rect(r.x, y + 38, r.w, 22), title, 16, c.palette.text, true);
+    try c.label(rect(r.x, y + 62, r.w, 20), subtitle, 13, c.palette.text_muted, true);
+    if (action_label.len == 0) return .{};
+    const width = @min(r.w, 140);
+    const id = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, title), action_label);
+    return button(c, id, rect(center - width / 2, y + 94, width, 32), .{ .label = action_label, .variant = .secondary });
+}

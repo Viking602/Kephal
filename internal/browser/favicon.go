@@ -295,7 +295,7 @@ func normalizeFavicon(data []byte) string {
 	}
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		// Keep SVG vectors intact for MyGo, with a bounded document size.
+		// Preserve vector favicons for the desktop client, with a bounded document size.
 		if len(data) <= 32<<10 {
 			d := xml.NewDecoder(bytes.NewReader(data))
 			for {

@@ -120,7 +120,7 @@ func TestSharedWorkspaceTurnChangesAttribution(t *testing.T) {
 	defer cancel()
 
 	root := t.TempDir()
-	repoDir := filepath.Join(root, "akivili-repo")
+	repoDir := filepath.Join(root, "kephal-repo")
 	initSharedGitRepo(t, repoDir)
 
 	db, err := store.Open(ctx, root)
@@ -593,7 +593,7 @@ func TestObserveUpdateStreamingPreservesClassificationAndExtractsPatchPaths(t *t
 	if rel, ok := normalizeWorkspaceRelPath(wt, "/other/dir/secret.md"); ok || rel != "" {
 		t.Fatalf("expected outside path rejected, got rel=%q ok=%v", rel, ok)
 	}
-	if rel, ok := normalizeWorkspaceRelPath(`D:\code\Akivili`, `d:\code\akivili\internal\ui\chat.go`); !ok || rel != "internal/ui/chat.go" {
+	if rel, ok := normalizeWorkspaceRelPath(`D:\code\Kephal`, `d:\code\kephal\internal\ui\chat.go`); !ok || rel != "internal/ui/chat.go" {
 		t.Fatalf("expected Windows case-insensitive worktree path normalized, got rel=%q ok=%v", rel, ok)
 	}
 }

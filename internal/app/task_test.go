@@ -61,7 +61,7 @@ func createGitProject(t *testing.T, root, name string) string {
 	for _, args := range [][]string{
 		{"init", "-b", "main"},
 		{"add", "fixture.txt"},
-		{"-c", "user.name=akivli fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "baseline"},
+		{"-c", "user.name=kephal fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "baseline"},
 	} {
 		c := exec.Command("git", args...)
 		c.Dir = dir

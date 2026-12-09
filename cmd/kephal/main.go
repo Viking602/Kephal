@@ -6,15 +6,14 @@ import (
 	"os"
 	"runtime"
 
+	cefentry "kephal-browser-engine/entry"
 	"kephal/internal/buildinfo"
 	"kephal/internal/cli"
 	"kephal/internal/platform"
-	cefentry "kephal-browser-engine/entry"
 )
 
 func init() {
-	// CEF subprocesses, browser-engine message pump, and MyGo GUI all require
-	// the main goroutine pinned to OS thread 0.
+	// CEF subprocesses and the browser-engine message pump use the main OS thread.
 	runtime.LockOSThread()
 }
 

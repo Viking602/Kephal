@@ -118,7 +118,7 @@ func TestBoardCRUDAndAgentGeneration(t *testing.T) {
 
 	// 5. GitHub remote slug parser check.
 	for remote, want := range map[string]string{
-		"git@github.com:bintis/Akivili.git":    "bintis/Akivili",
+		"git@github.com:bintis/Kephal.git":    "bintis/Kephal",
 		"https://github.com/egoist/mygo.git\n": "egoist/mygo",
 		"ssh://git@github.com/qybaihe/mu":      "qybaihe/mu",
 		"owner/repo":                           "owner/repo",

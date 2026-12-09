@@ -1,67 +1,98 @@
 param(
-    [Parameter(Mandatory=$true)][string]$FreeTypePrefix,
-    [string]$VulkanInclude = "$env:VULKAN_SDK\Include"
+    [string]$FreeTypePrefix = $env:KEPHAL_FREETYPE_PREFIX,
+    [string]$HarfBuzzPrefix = $(if ($env:KEPHAL_HARFBUZZ_PREFIX) { $env:KEPHAL_HARFBUZZ_PREFIX } elseif ($env:ZUI_WINDOWS_HARFBUZZ) { $env:ZUI_WINDOWS_HARFBUZZ } else { $env:ZUI_HARFBUZZ }),
+    [string]$VulkanInclude = $(if ($env:ZUI_VULKAN_INCLUDE) { $env:ZUI_VULKAN_INCLUDE } else { $env:RYN_VULKAN_INCLUDE }),
+    [string]$OutputDirectory,
+    [switch]$GuiOnly,
+    [switch]$Dev
 )
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$prefix = (Resolve-Path $FreeTypePrefix).Path
-$env:RYN_VULKAN_INCLUDE = (Resolve-Path $VulkanInclude).Path
-$temporary = Join-Path ([IO.Path]::GetTempPath()) ("kephal-zui-" + [guid]::NewGuid())
-Push-Location $root
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path $root 'bin' }
+if (-not $FreeTypePrefix) {
+    $pkg = Get-Command pkg-config -ErrorAction SilentlyContinue
+    if ($pkg) { $FreeTypePrefix = & $pkg --variable=prefix freetype2 }
+    if (-not $FreeTypePrefix) { throw 'Supply -FreeTypePrefix or set KEPHAL_FREETYPE_PREFIX to the FreeType installation.' }
+}
+$prefix = (Resolve-Path -LiteralPath $FreeTypePrefix).Path
+$hbPrefix = if ($HarfBuzzPrefix) { (Resolve-Path -LiteralPath $HarfBuzzPrefix).Path } else { $null }
+$destination = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
+$zig = if ($env:ZIG) { $env:ZIG } else { 'zig' }
+if (-not $VulkanInclude -and $env:VULKAN_SDK) { $VulkanInclude = Join-Path $env:VULKAN_SDK 'Include' }
+$staticFreeType = if ($env:ZUI_FREETYPE) { $env:ZUI_FREETYPE } else { $env:RYN_FREETYPE }
+$guiStep = if ($Dev) { 'gui-dev' } else { 'gui' }
+$guiExe = if ($Dev) { 'kephal-gui-dev.exe' } else { 'kephal-gui.exe' }
+$launcherExe = if ($Dev) { 'kephal-dev.exe' } else { 'kephal.exe' }
+$previousInclude = $env:ZUI_VULKAN_INCLUDE
+Push-Location (Join-Path $root 'internal/zui')
 try {
-    Push-Location internal/zui
-    try {
-        $ftArgs = @()
-        if (!$env:RYN_FREETYPE) { $ftArgs += "-Dfreetype-import-lib=$prefix/lib/libfreetype.dll.a" }
-        zig build @ftArgs -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --search-prefix $prefix
-        if ($LASTEXITCODE) { throw 'zui library build failed' }
-    } finally { Pop-Location }
-    $module = go list -m -f '{{.Dir}}' github.com/egoist/mygo
-    if ($LASTEXITCODE) { throw 'MyGo module lookup failed' }
-    $null = New-Item -ItemType Directory $temporary
-    $mygo = Join-Path $temporary 'mygo'
-    Copy-Item -Recurse $module $mygo
-    $ui = Join-Path $mygo 'ui'
-    (Get-Item "$ui/gpu_windows.go").IsReadOnly = $false
-    $window = Join-Path $ui 'window.go'
-    (Get-Item $window).IsReadOnly = $false
-    $attach = 'h.gpu, h.gpuSince = r, time.Now()'
-    $windowSource = [IO.File]::ReadAllText($window).Replace($attach, "$attach`n    if z, ok := r.(*zuiRenderer); ok { z.refreshRate = h.conn.Surface.RefreshRate }")
-    [IO.File]::WriteAllText($window, $windowSource)
-    Copy-Item internal/zui/host/gpu_windows.go.in "$ui/gpu_windows.go" -Force
-    Copy-Item internal/zui/host/damage.go.in "$ui/zui_damage_windows.go"
-    Copy-Item internal/zui/host/renderer.go.in "$ui/zui_renderer_windows.go"
-    Copy-Item internal/zui/host/scene.go.in "$ui/zui_scene_windows.go"
-    $modfile = Join-Path $temporary 'gui.mod'
-    Copy-Item go.mod $modfile
-    Copy-Item go.sum "$temporary/gui.sum"
-    go mod edit -modfile $modfile -replace "github.com/egoist/mygo=$mygo"
-    if ($LASTEXITCODE) { throw 'App module setup failed' }
-    $null = New-Item -Force -ItemType Directory bin
-    go build -modfile $modfile -ldflags '-H windowsgui' -o bin/kephal-zui.exe ./cmd/kephal
-    if ($LASTEXITCODE) { throw 'Kephal build failed' }
-    Copy-Item internal/zui/zig-out/bin/akivli_zui.dll bin/ -Force
-    # Keep FreeType and its transitive DLL dependencies beside the renderer.
-    # A static RYN_FREETYPE distribution has no runtime DLLs.
-    if (!$env:RYN_FREETYPE) {
-        $queue = [Collections.Generic.Queue[string]]::new()
-        $queue.Enqueue((Resolve-Path bin/akivli_zui.dll).Path)
-        $seen = @{}
-        while ($queue.Count) {
-            $image = $queue.Dequeue()
-            foreach ($line in (objdump -p $image)) {
-                if ($line -notmatch 'DLL Name:\s*(\S+)') { continue }
-                $name = $Matches[1]
-                $source = Join-Path "$prefix/bin" $name
-                if ($seen[$name] -or !(Test-Path $source)) { continue }
-                $seen[$name] = $true
-                Copy-Item $source bin/ -Force
-                $queue.Enqueue($source)
-            }
-            if ($LASTEXITCODE) { throw "Reading DLL imports failed for $image" }
-        }
+    if ($VulkanInclude) { $env:ZUI_VULKAN_INCLUDE = (Resolve-Path -LiteralPath $VulkanInclude).Path }
+    $argsForZig = @('build', $guiStep, '-Doptimize=ReleaseSafe', '-Dtarget=x86_64-windows-gnu', '--search-prefix', $prefix)
+    if ($hbPrefix) { $argsForZig += "-Dharfbuzz-prefix=$hbPrefix" }
+    $importLib = Join-Path $prefix 'lib/libfreetype.dll.a'
+    if (-not $staticFreeType -and (Test-Path -LiteralPath $importLib -PathType Leaf)) {
+        $argsForZig += "-Dfreetype-import-lib=$importLib"
     }
+    & $zig @argsForZig
+    if ($LASTEXITCODE -ne 0) { throw 'Zig GUI build failed.' }
+    Copy-Item -LiteralPath "zig-out/bin/$guiExe" -Destination $destination -Force
 } finally {
     Pop-Location
-    if (Test-Path $temporary) { Remove-Item -Recurse -Force $temporary }
+    $env:ZUI_VULKAN_INCLUDE = $previousInclude
+}
+
+# Walk the PE import table so a prefix with shared zlib, PNG or Brotli ships
+# the matching runtime libraries alongside FreeType.
+$prefixBin = Join-Path $prefix 'bin'
+if (-not $staticFreeType -and (Test-Path -LiteralPath $importLib -PathType Leaf) -and
+    -not (Test-Path -LiteralPath $prefixBin -PathType Container)) {
+    throw "FreeType import library found, but its runtime DLL directory is missing: $prefixBin"
+}
+if (Test-Path -LiteralPath $prefixBin -PathType Container) {
+    $dump = Get-Command objdump,llvm-objdump -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $dump) { throw 'Install objdump or llvm-objdump to resolve GUI runtime DLLs.' }
+    $images = [Collections.Generic.Queue[string]]::new()
+    $images.Enqueue((Join-Path $destination $guiExe))
+    $seen = @{}
+    $freeType = Join-Path $prefixBin 'libfreetype.dll'
+    if (-not $staticFreeType -and (Test-Path -LiteralPath $freeType -PathType Leaf)) {
+        $destFreeType = Join-Path $destination 'libfreetype.dll'
+        if (-not ($Dev -and (Test-Path -LiteralPath $destFreeType -PathType Leaf))) {
+            Copy-Item -LiteralPath $freeType -Destination $destination -Force
+        }
+        $seen['libfreetype.dll'] = $true
+        $images.Enqueue($freeType)
+    }
+    while ($images.Count -gt 0) {
+        $image = $images.Dequeue()
+        $headers = & $dump -p $image
+        if ($LASTEXITCODE -ne 0) { throw "Cannot read PE imports for $image" }
+        foreach ($line in $headers) {
+            if ($line -notmatch 'DLL Name:\s*([^\\/:\s]+\.dll)\s*$') { continue }
+            $name = $Matches[1]
+            $source = Join-Path $prefixBin $name
+            if ($seen[$name]) { continue }
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+                if ($name -match 'freetype') { throw "Required GUI dependency missing: $source" }
+                continue
+            }
+            $seen[$name] = $true
+            $destDll = Join-Path $destination $name
+            if (-not ($Dev -and (Test-Path -LiteralPath $destDll -PathType Leaf))) {
+                Copy-Item -LiteralPath $source -Destination $destination -Force
+            }
+            $images.Enqueue($source)
+        }
+    }
+}
+if (-not $GuiOnly) {
+    Push-Location $root
+    try {
+        if ($Dev) {
+            go build -trimpath -tags dev -o (Join-Path $destination $launcherExe) ./cmd/kephal
+        } else {
+            go build -trimpath -o (Join-Path $destination $launcherExe) ./cmd/kephal
+        }
+        if ($LASTEXITCODE -ne 0) { throw 'Go launcher and daemon build failed.' }
+    } finally { Pop-Location }
 }

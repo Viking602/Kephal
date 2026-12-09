@@ -1,0 +1,75 @@
+const std = @import("std");
+const p = @import("protocol.zig");
+const Allocator = std.mem.Allocator;
+
+pub const max_frame = 256 << 20;
+
+pub fn payloadSize(header: *const [4]u8) !usize {
+    const size = std.mem.readInt(u32, header, .big);
+    if (size == 0 or size > max_frame) return error.InvalidFrameSize;
+    return size;
+}
+
+pub fn frame(a: Allocator, payload: []const u8) ![]u8 {
+    if (payload.len == 0 or payload.len > max_frame) return error.InvalidFrameSize;
+    const bytes = try a.alloc(u8, payload.len + 4);
+    std.mem.writeInt(u32, bytes[0..4], @intCast(payload.len), .big);
+    @memcpy(bytes[4..], payload);
+    return bytes;
+}
+
+pub const Raw = struct {
+    bytes: []const u8,
+
+    pub fn jsonParse(a: Allocator, scanner: *std.json.Scanner, _: std.json.ParseOptions) !Raw {
+        _ = try scanner.peekNextTokenType();
+        const start = scanner.cursor;
+        try scanner.skipValue();
+        return .{ .bytes = try a.dupe(u8, scanner.input[start..scanner.cursor]) };
+    }
+
+    pub fn jsonStringify(raw: Raw, output: *std.json.Stringify) !void {
+        try output.beginWriteRaw();
+        try output.writer.writeAll(raw.bytes);
+        output.endWriteRaw();
+    }
+};
+
+pub const Request = struct {
+    version: u8 = 1,
+    request_id: []const u8,
+    command_id: []const u8,
+    method: []const u8,
+    params: Raw,
+    timeout_ms: u32,
+};
+
+pub const RpcError = struct { code: []const u8, message: []const u8 };
+pub const Response = struct {
+    version: u32,
+    request_id: []const u8,
+    result: Raw = .{ .bytes = "null" },
+    @"error": ?RpcError = null,
+};
+
+pub const CallResult = struct {
+    peer_pid: ?u32 = null,
+    response: std.json.Parsed(Response),
+
+    pub fn deinit(self: CallResult) void {
+        self.response.deinit();
+    }
+
+    pub fn decode(self: CallResult, comptime T: type, a: Allocator) !std.json.Parsed(T) {
+        if (self.response.value.@"error" != null) return error.RemoteError;
+        return p.parse(T, a, self.response.value.result.bytes);
+    }
+};
+
+pub fn decodeResponse(a: Allocator, json: []const u8, id: []const u8) !CallResult {
+    const parsed = try p.parse(Response, a, json);
+    errdefer parsed.deinit();
+    if (parsed.value.version != 1) return error.ProtocolVersion;
+    if (!std.mem.eql(u8, parsed.value.request_id, id)) return error.RequestIdMismatch;
+    return .{ .response = parsed };
+}

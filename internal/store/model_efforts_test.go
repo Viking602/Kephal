@@ -27,7 +27,7 @@ func TestModelEffortsPersistenceAndRestore(t *testing.T) {
 		return out
 	}
 
-	proj := domain.Project{ID: "p1", Name: "Akivili", Path: dir}
+	proj := domain.Project{ID: "p1", Name: "Kephal", Path: dir}
 	if _, err := s.Command(ctx, "cmd-p1", "fp-p1", func(c *Command) (any, error) {
 		return c.Import(proj, "key-p1")
 	}); err != nil {

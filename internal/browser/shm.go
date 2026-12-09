@@ -79,9 +79,8 @@ func initShmPool(id uint64, name string, width, height, stride, slots, slotBytes
 }
 
 // SlotImage returns a zero-allocation *image.RGBA view for slot.
-// Callers passing pixels to async UI/GPU renderers (such as mygo's ui.Bitmap,
-// which aliases Pix without copying) MUST use CopySlotTo instead so unmapping
-// the SHM pool on resize/close cannot trigger an access violation.
+// Asynchronous consumers must use CopySlotTo so their frame survives pool
+// replacement on resize and unmapping on close.
 func (p *ShmPool) SlotImage(slot int) (*image.RGBA, error) {
 	if p == nil {
 		return nil, errors.New("shared memory pool is closed")

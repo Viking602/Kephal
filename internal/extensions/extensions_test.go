@@ -187,7 +187,7 @@ NODE_ENV = "production"
 		t.Fatalf("expected Codex .system skill-creator to be preserved in system skills: %+v", sys["codex"])
 	}
 
-	// Test importing a private Claude skill into Akivili-managed directory
+	// Test importing a private Claude skill into Kephal-managed directory
 	imported, destDir, err := ImportSkill(dataDir, home, filepath.Join(home, ".claude", "skills", "host-claude-only"), domain.OriginHostClaude, false)
 	if err != nil {
 		t.Fatalf("ImportSkill: %v", err)

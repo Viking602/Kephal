@@ -1,0 +1,265 @@
+const std = @import("std");
+const p = @import("protocol.zig");
+const Allocator = std.mem.Allocator;
+const Dir = std.Io.Dir;
+
+pub const AppearanceMode = enum { system, light, dark };
+
+pub const TerminalStyle = struct {
+    font: []const u8 = "",
+    size: u8 = 13,
+    cursor: []const u8 = "program",
+    theme: []const u8 = "system",
+};
+
+const cursor_shapes = [_][]const u8{ "program", "block", "bar", "underline" };
+
+fn terminalString(obj: std.json.ObjectMap, key: []const u8, legacy: []const u8, fallback: []const u8) []const u8 {
+    const v = obj.get(key) orelse obj.get(legacy) orelse return fallback;
+    return if (v == .string) v.string else fallback;
+}
+
+pub const Prefs = struct {
+    LayoutVersion: i32 = 4,
+    Thread: []const u8 = "",
+    Language: []const u8 = "zh-Hans",
+    Appearance: []const u8 = "light",
+    Theme: []const u8 = "spring-missive",
+    UIFont: []const u8 = "",
+    CodeFont: []const u8 = "",
+    TerminalAppearance: ?std.json.Value = null,
+    ChatFontSize: i32 = 0,
+    Sidebar: f32 = 264,
+    Main: f32 = 62,
+    TerminalSplit: f32 = 70,
+    SidebarHidden: bool = false,
+    WorkspaceBottom: bool = false,
+    SidebarRail: bool = false,
+    ShowWorkspace: bool = false,
+    ShowChecks: bool = false,
+    DiffSplit: bool = false,
+    BottomTab: i32 = 1,
+    Settled: ?p.Map(bool) = null,
+    SettledCollapsed: bool = true,
+    ProjectsCollapsed: bool = false,
+    ReduceMotion: bool = false,
+    GlassTransparency: ?i32 = null,
+    Wallpaper: []const u8 = "",
+    WallpaperBlur: ?i32 = null,
+    WallpaperTextClarity: ?i32 = null,
+    WallpaperFit: []const u8 = "",
+    CustomWallpapers: ?[]const []const u8 = null,
+    FavoriteModels: ?p.Map(bool) = null,
+    PinnedAgents: ?[]const []const u8 = null,
+    HiddenAgents: ?[]const []const u8 = null,
+    AgentOrder: ?[]const []const u8 = null,
+    LastRuntime: []const u8 = "",
+    LastModel: []const u8 = "",
+    LastEffort: []const u8 = "",
+    WindowWidth: i32 = 0,
+    WindowHeight: i32 = 0,
+    WindowX: ?i32 = null,
+    WindowY: ?i32 = null,
+    WindowMaximized: bool = false,
+    WindowCustomSize: bool = false,
+    Project: []const u8 = "",
+    AutomationEnabled: ?p.Map(bool) = null,
+    LastProvider: []const u8 = "",
+    CLIMode: bool = false,
+    ActiveCLIBlockID: []const u8 = "",
+    WorkspaceTabs: ?[]const i32 = null,
+    WorkspacePage: i32 = 0,
+
+    pub fn chatFontSize(self: Prefs) i32 {
+        return if (self.ChatFontSize > 0) std.math.clamp(self.ChatFontSize, 12, 24) else 14;
+    }
+
+    pub fn terminalStyle(self: Prefs) TerminalStyle {
+        var style: TerminalStyle = .{};
+        const raw = self.TerminalAppearance orelse return style;
+        if (raw != .object) return style;
+        const obj = raw.object;
+        style.font = terminalString(obj, "FontFamily", "font", style.font);
+        style.theme = terminalString(obj, "Theme", "theme", style.theme);
+        if (obj.get("FontSize") orelse obj.get("size")) |size| {
+            if (size == .integer) style.size = @intCast(std.math.clamp(size.integer, 8, 40));
+        }
+        for ([_][]const u8{ "CursorShape", "CursorStyle", "cursor" }) |key| {
+            const shape = obj.get(key) orelse continue;
+            if (shape == .integer and shape.integer >= 0 and shape.integer < cursor_shapes.len) {
+                style.cursor = cursor_shapes[@intCast(shape.integer)];
+                break;
+            }
+            if (shape == .string) {
+                for (cursor_shapes) |name| {
+                    if (std.mem.eql(u8, name, shape.string)) break;
+                } else continue;
+                style.cursor = shape.string;
+                break;
+            }
+        }
+        return style;
+    }
+
+    fn terminalMember(self: Prefs, key: []const u8) ?std.json.Value {
+        const raw = self.TerminalAppearance orelse return null;
+        return if (raw == .object) raw.object.get(key) else null;
+    }
+
+    pub fn terminalPercent(self: Prefs, key: []const u8) ?u8 {
+        var v = self.terminalMember(key) orelse return null;
+        if (v == .object) {
+            const flag = v.object.get("Set") orelse return null;
+            if (flag != .bool or !flag.bool) return null;
+            v = v.object.get("Value") orelse return null;
+        }
+        return if (v == .integer) @intCast(std.math.clamp(v.integer, 0, 100)) else null;
+    }
+
+    pub fn terminalColor(self: Prefs, key: []const u8) ?[4]u8 {
+        const v = self.terminalMember(key) orelse return null;
+        var rgba = [4]u8{ 0, 0, 0, 255 };
+        switch (v) {
+            .object => |obj| {
+                for ([_][]const u8{ "R", "G", "B", "A" }, &rgba) |name, *channel| {
+                    const n = obj.get(name) orelse return null;
+                    channel.* = if (n == .integer) std.math.cast(u8, n.integer) orelse return null else return null;
+                }
+                if (rgba[3] == 0) return null;
+            },
+            .string => |s| {
+                if ((s.len != 7 and s.len != 9) or s[0] != '#') return null;
+                _ = std.fmt.hexToBytes(rgba[0 .. s.len / 2], s[1..]) catch return null;
+            },
+            else => return null,
+        }
+        return rgba;
+    }
+
+    /// Edit only the controls that changed. Colors, ANSI, percentages and
+    /// unrecognized fields keep their original JSON values and member order.
+    pub fn setTerminalStyle(self: *Prefs, a: Allocator, style: TerminalStyle) !void {
+        const old = self.terminalStyle();
+        if (self.TerminalAppearance == null) self.TerminalAppearance = .{ .object = .empty };
+        const raw = &self.TerminalAppearance.?;
+        if (raw.* != .object) return error.InvalidTerminalAppearance;
+        const obj = &raw.object;
+        if (!std.mem.eql(u8, old.font, style.font) or obj.contains("font")) {
+            try obj.put(a, "FontFamily", .{ .string = try a.dupe(u8, style.font) });
+            _ = obj.orderedRemove("font");
+        }
+        if (old.size != style.size or obj.contains("size")) {
+            try obj.put(a, "FontSize", .{ .integer = style.size });
+            _ = obj.orderedRemove("size");
+        }
+        if (!std.mem.eql(u8, old.cursor, style.cursor) or obj.contains("cursor")) {
+            const index = for (cursor_shapes, 0..) |name, i| {
+                if (std.mem.eql(u8, name, style.cursor)) break i;
+            } else return error.UnknownCursorShape;
+            try obj.put(a, "CursorShape", .{ .integer = @intCast(index) });
+            if (obj.contains("CursorStyle")) try obj.put(a, "CursorStyle", .{ .string = cursor_shapes[index] });
+            _ = obj.orderedRemove("cursor");
+        }
+        if (!std.mem.eql(u8, old.theme, style.theme) or obj.contains("theme")) {
+            try obj.put(a, "Theme", .{ .string = try a.dupe(u8, style.theme) });
+            _ = obj.orderedRemove("theme");
+        }
+        _ = obj.orderedRemove("cli_mode");
+    }
+};
+
+pub const Filename = enum {
+    go_layout,
+    prefs,
+    pub fn basename(self: Filename) []const u8 {
+        return switch (self) {
+            .go_layout => "layout.json",
+            .prefs => "prefs.json",
+        };
+    }
+};
+
+fn preferred(io: std.Io, dir: Dir) !Filename {
+    dir.access(io, "layout.json", .{}) catch |err| switch (err) {
+        error.FileNotFound => {
+            dir.access(io, "prefs.json", .{}) catch |other| switch (other) {
+                error.FileNotFound => return .go_layout,
+                else => return other,
+            };
+            return .prefs;
+        },
+        else => return err,
+    };
+    return .go_layout;
+}
+
+pub fn loadFile(a: Allocator, io: std.Io, dir: Dir, filename: Filename) !std.json.Parsed(Prefs) {
+    const bytes = dir.readFileAlloc(io, filename.basename(), a, .limited(16 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return p.parse(Prefs, a, "{}"),
+        else => return err,
+    };
+    defer a.free(bytes);
+    return p.parse(Prefs, a, bytes);
+}
+
+const RawObject = p.Map(@import("framing.zig").Raw);
+
+fn encodedLayout(a: Allocator, io: std.Io, dir: Dir, filename: Filename, prefs: Prefs) ![]const u8 {
+    const encoded = try std.json.Stringify.valueAlloc(a, prefs, .{ .emit_null_optional_fields = false });
+    const original = dir.readFileAlloc(io, filename.basename(), a, .limited(16 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return encoded,
+        else => return err,
+    };
+    const old = try std.json.parseFromSliceLeaky(RawObject, a, original, p.parse_options);
+    var next = try std.json.parseFromSliceLeaky(RawObject, a, encoded, p.parse_options);
+    var fields = old.map.iterator();
+    while (fields.next()) |field| {
+        if (std.meta.stringToEnum(std.meta.FieldEnum(Prefs), field.key_ptr.*) == null)
+            try next.map.put(a, field.key_ptr.*, field.value_ptr.*);
+    }
+    if (old.map.get("TerminalAppearance")) |previous| {
+        if (next.map.getPtr("TerminalAppearance")) |current| {
+            if (previous.bytes.len > 0 and previous.bytes[0] == '{' and current.bytes[0] == '{') {
+                const before = try std.json.parseFromSliceLeaky(RawObject, a, previous.bytes, p.parse_options);
+                var after = try std.json.parseFromSliceLeaky(RawObject, a, current.bytes, p.parse_options);
+                var members = after.map.iterator();
+                while (members.next()) |member| {
+                    const raw = before.map.get(member.key_ptr.*) orelse continue;
+                    const value = try std.json.parseFromSliceLeaky(std.json.Value, a, raw.bytes, p.parse_options);
+                    const compact = try std.json.Stringify.valueAlloc(a, value, .{});
+                    if (std.mem.eql(u8, compact, member.value_ptr.bytes)) member.value_ptr.* = raw;
+                }
+                current.bytes = try std.json.Stringify.valueAlloc(a, after, .{});
+            }
+        }
+    }
+    return std.json.Stringify.valueAlloc(a, next, .{});
+}
+
+pub fn saveFile(a: Allocator, io: std.Io, dir: Dir, filename: Filename, prefs: Prefs) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const bytes = try encodedLayout(arena.allocator(), io, dir, filename, prefs);
+    var temp = try dir.createFileAtomic(io, filename.basename(), .{ .replace = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+    defer temp.deinit(io);
+    try temp.file.writeStreamingAll(io, bytes);
+    try temp.file.sync(io);
+    try temp.replace(io);
+}
+
+pub fn load(a: Allocator, io: std.Io, data_dir: []const u8) !std.json.Parsed(Prefs) {
+    var dir = Dir.cwd().openDir(io, data_dir, .{}) catch |err| switch (err) {
+        error.FileNotFound => return p.parse(Prefs, a, "{}"),
+        else => return err,
+    };
+    defer dir.close(io);
+    return loadFile(a, io, dir, try preferred(io, dir));
+}
+
+pub fn save(a: Allocator, io: std.Io, data_dir: []const u8, prefs: Prefs) !void {
+    var dir = try Dir.cwd().createDirPathOpen(io, data_dir, .{
+        .permissions = if (@import("builtin").os.tag == .windows) .default_dir else .fromMode(0o700),
+    });
+    defer dir.close(io);
+    try saveFile(a, io, dir, try preferred(io, dir), prefs);
+}

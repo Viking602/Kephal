@@ -1,0 +1,226 @@
+const std = @import("std");
+const vk = @import("vulkan");
+const ext = @import("vk_ext.zig");
+const check = ext.check;
+const alloc = ext.alloc;
+pub const stages = vk.VK_SHADER_STAGE_VERTEX_BIT | vk.VK_SHADER_STAGE_FRAGMENT_BIT;
+pub const format: vk.VkFormat = vk.VK_FORMAT_B8G8R8A8_UNORM;
+pub const BlendMode = enum { over, hole, none };
+pub const PipeKey = struct { classes: u32, continuous: bool, mode: BlendMode };
+
+fn embedded(comptime name: []const u8) []align(4) const u8 {
+    const data = struct {
+        const bytes align(4) = @embedFile("shaders/" ++ name ++ ".spv").*;
+    };
+    return &data.bytes;
+}
+
+pub fn constants(key: PipeKey) [8]u32 {
+    if (key.classes & 1 != 0 or key.classes >= 128) return @splat(1);
+    var spec: [8]u32 = @splat(0);
+    spec[1] = @intFromBool(key.continuous);
+    for (spec[2..], 1..) |*v, bit| v.* = (key.classes >> @intCast(bit)) & 1;
+    return spec;
+}
+
+pub const Shaders = struct {
+    device: *ext.Device,
+    sampler: vk.VkSampler = null,
+    set_layouts: [3]vk.VkDescriptorSetLayout = @splat(null),
+    pass_set_layout: vk.VkDescriptorSetLayout = null,
+    main_layout: vk.VkPipelineLayout = null,
+    pass_layout: vk.VkPipelineLayout = null,
+    vs: vk.VkShaderModule = null,
+    fs: vk.VkShaderModule = null,
+    down_pipe: vk.VkPipeline = null,
+    blur_pipe: vk.VkPipeline = null,
+    standard: std.AutoHashMapUnmanaged(PipeKey, vk.VkPipeline) = .empty,
+    effects: std.AutoHashMapUnmanaged(u64, vk.VkPipeline) = .empty,
+
+    pub fn init(device: *ext.Device) !Shaders {
+        var s: Shaders = .{ .device = device };
+        errdefer s.deinit();
+        try check(device.d.vkCreateSampler(device.handle, &.{
+            .sType = vk.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = vk.VK_FILTER_LINEAR,
+            .minFilter = vk.VK_FILTER_LINEAR,
+            .maxLod = 0.25,
+            .addressModeU = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        }, null, &s.sampler));
+        const img = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        const ssbo = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        s.set_layouts[0] = try s.setLayout(&.{ ssbo, img, img, img, ssbo }, true);
+        s.set_layouts[1] = try s.setLayout(&.{ vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, img, img, img, img }, false);
+        s.set_layouts[2] = try s.setLayout(&.{ img, img, img }, false);
+        s.pass_set_layout = try s.setLayout(&.{img}, false);
+        s.main_layout = try s.layout(&s.set_layouts, 16, stages);
+        s.pass_layout = try s.layout(&.{s.pass_set_layout}, 48, vk.VK_SHADER_STAGE_FRAGMENT_BIT);
+        s.vs = try s.module(embedded("vertex"));
+        s.fs = try s.module(embedded("fragment"));
+        const vs = try s.module(embedded("pass_vertex"));
+        defer device.d.vkDestroyShaderModule(device.handle, vs, null);
+        inline for (.{ "down", "blur" }, .{ &s.down_pipe, &s.blur_pipe }) |name, dest| {
+            const fs = try s.module(embedded(name));
+            defer device.d.vkDestroyShaderModule(device.handle, fs, null);
+            dest.* = try s.pipeline(vs, fs, s.pass_layout, .none, null);
+        }
+        return s;
+    }
+
+    fn setLayout(s: *Shaders, types: []const vk.VkDescriptorType, scene: bool) !vk.VkDescriptorSetLayout {
+        var bindings: [5]vk.VkDescriptorSetLayoutBinding = undefined;
+        for (types, 0..) |t, i| bindings[i] = .{
+            .binding = @intCast(i),
+            .descriptorType = t,
+            .descriptorCount = 1,
+            .stageFlags = if (scene and i == 0) stages else vk.VK_SHADER_STAGE_FRAGMENT_BIT,
+            .pImmutableSamplers = if (t == vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &s.sampler else null,
+        };
+        var result: vk.VkDescriptorSetLayout = null;
+        try check(s.device.d.vkCreateDescriptorSetLayout(s.device.handle, &.{
+            .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = @intCast(types.len),
+            .pBindings = &bindings,
+        }, null, &result));
+        return result;
+    }
+
+    fn layout(s: *Shaders, sets: []const vk.VkDescriptorSetLayout, size: u32, flags: u32) !vk.VkPipelineLayout {
+        var result: vk.VkPipelineLayout = null;
+        try check(s.device.d.vkCreatePipelineLayout(s.device.handle, &.{
+            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = @intCast(sets.len),
+            .pSetLayouts = sets.ptr,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &.{ .size = size, .stageFlags = flags },
+        }, null, &result));
+        return result;
+    }
+
+    fn module(s: *Shaders, bytes: []align(4) const u8) !vk.VkShaderModule {
+        if (bytes.len < 20 or bytes.len % 4 != 0 or std.mem.readInt(u32, bytes[0..4], .little) != 0x07230203) return error.InvalidShader;
+        var m: vk.VkShaderModule = null;
+        try check(s.device.d.vkCreateShaderModule(s.device.handle, &.{
+            .sType = vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = bytes.len,
+            .pCode = @ptrCast(bytes.ptr),
+        }, null, &m));
+        return m;
+    }
+
+    pub fn register(s: *Shaders, id: u64, kind: u32, bytes: []const u8) !void {
+        if (id == 0 or kind > 2) return error.InvalidEffect;
+        if (s.effects.contains(id)) return;
+        try s.effects.ensureUnusedCapacity(alloc, 1);
+        const custom = if (kind == 0) try alloc.alignedAlloc(u8, .@"4", bytes.len) else null;
+        defer if (custom) |copy| alloc.free(copy);
+        const code = switch (kind) {
+            0 => blk: {
+                @memcpy(custom.?, bytes);
+                break :blk custom.?;
+            },
+            1 => embedded("glass"),
+            else => embedded("blur_effect"),
+        };
+        const fs = try s.module(code);
+        defer s.device.d.vkDestroyShaderModule(s.device.handle, fs, null);
+        s.effects.putAssumeCapacity(id, try s.pipeline(s.vs, fs, s.main_layout, .over, null));
+    }
+
+    pub fn get(s: *Shaders, key: PipeKey) !vk.VkPipeline {
+        if (s.standard.get(key)) |p| return p;
+        try s.standard.ensureUnusedCapacity(alloc, 1);
+        const spec = constants(key);
+        const p = try s.pipeline(s.vs, s.fs, s.main_layout, key.mode, &spec);
+        s.standard.putAssumeCapacity(key, p);
+        return p;
+    }
+
+    fn pipeline(s: *Shaders, vs: vk.VkShaderModule, fs: vk.VkShaderModule, pipeline_layout: vk.VkPipelineLayout, mode: BlendMode, spec: ?*const [8]u32) !vk.VkPipeline {
+        var entries: [8]vk.VkSpecializationMapEntry = undefined;
+        for (&entries, 0..) |*e, i| e.* = .{ .constantID = @intCast(i), .offset = @intCast(i * 4), .size = 4 };
+        const info = vk.VkSpecializationInfo{ .mapEntryCount = 8, .pMapEntries = &entries, .dataSize = 32, .pData = spec };
+        const shader_stages = [_]vk.VkPipelineShaderStageCreateInfo{
+            .{
+                .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = vk.VK_SHADER_STAGE_VERTEX_BIT,
+                .module = vs,
+                .pName = "main",
+            },
+            .{
+                .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = vk.VK_SHADER_STAGE_FRAGMENT_BIT,
+                .module = fs,
+                .pName = "main",
+                .pSpecializationInfo = if (spec != null) &info else null,
+            },
+        };
+        const src: vk.VkBlendFactor = if (mode == .hole) vk.VK_BLEND_FACTOR_ZERO else vk.VK_BLEND_FACTOR_ONE;
+        const blend = vk.VkPipelineColorBlendAttachmentState{
+            .blendEnable = @intFromBool(mode != .none),
+            .srcColorBlendFactor = src,
+            .srcAlphaBlendFactor = src,
+            .dstColorBlendFactor = vk.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .dstAlphaBlendFactor = vk.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .colorWriteMask = 15,
+        };
+        const rendering = vk.VkPipelineRenderingCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            .colorAttachmentCount = 1,
+            .pColorAttachmentFormats = &format,
+        };
+        const dynamic = [_]vk.VkDynamicState{ vk.VK_DYNAMIC_STATE_VIEWPORT, vk.VK_DYNAMIC_STATE_SCISSOR };
+        const ci = vk.VkGraphicsPipelineCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .pNext = &rendering,
+            .layout = pipeline_layout,
+            .stageCount = 2,
+            .pStages = &shader_stages,
+            .basePipelineIndex = -1,
+            .pVertexInputState = &.{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO },
+            .pInputAssemblyState = &.{
+                .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                .topology = vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+            },
+            .pViewportState = &.{
+                .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                .viewportCount = 1,
+                .scissorCount = 1,
+            },
+            .pRasterizationState = &.{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1 },
+            .pMultisampleState = &.{
+                .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                .rasterizationSamples = vk.VK_SAMPLE_COUNT_1_BIT,
+            },
+            .pColorBlendState = &.{
+                .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                .attachmentCount = 1,
+                .pAttachments = &blend,
+            },
+            .pDynamicState = &.{
+                .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                .dynamicStateCount = 2,
+                .pDynamicStates = &dynamic,
+            },
+        };
+        var p: vk.VkPipeline = null;
+        try check(s.device.d.vkCreateGraphicsPipelines(s.device.handle, null, 1, &ci, null, &p));
+        return p;
+    }
+
+    pub fn deinit(s: *Shaders) void {
+        const d = s.device;
+        inline for (.{ &s.effects, &s.standard }) |map| {
+            var iter = map.valueIterator();
+            while (iter.next()) |p| d.d.vkDestroyPipeline(d.handle, p.*, null);
+            map.deinit(alloc);
+        }
+        for ([_]vk.VkPipeline{ s.down_pipe, s.blur_pipe }) |p| d.d.vkDestroyPipeline(d.handle, p, null);
+        for ([_]vk.VkShaderModule{ s.vs, s.fs }) |m| d.d.vkDestroyShaderModule(d.handle, m, null);
+        for ([_]vk.VkPipelineLayout{ s.main_layout, s.pass_layout }) |l| d.d.vkDestroyPipelineLayout(d.handle, l, null);
+        for (s.set_layouts ++ .{s.pass_set_layout}) |l| d.d.vkDestroyDescriptorSetLayout(d.handle, l, null);
+        d.d.vkDestroySampler(d.handle, s.sampler, null);
+    }
+};

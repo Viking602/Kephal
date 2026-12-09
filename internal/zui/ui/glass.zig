@@ -1,0 +1,275 @@
+//! Atmospheric backdrops and liquid glass, in logical DIPs.
+const std = @import("std");
+const ui = @import("widget_context.zig");
+const draw = @import("scene.zig");
+const theme = ui.theme;
+const C = ui.UiContext;
+const Rect = ui.Rect;
+const Color = ui.Color;
+const Palette = theme.Palette;
+const hex = theme.hex;
+const alpha = theme.withAlpha;
+const clear: Color = @splat(0);
+const white = hex(0xffffff);
+
+fn ink(rgb: u24, opacity: f32) Color {
+    return alpha(hex(rgb), opacity);
+}
+fn fade(color: Color, opacity: f32) Color {
+    return alpha(color, color[3] * opacity);
+}
+fn stop(at: f32, color: Color) draw.Stop {
+    return .{ .at = at, .color = color };
+}
+
+fn linear(c: *C, r: Rect, radius: f32, comptime degrees: f32, stops: []const draw.Stop) !void {
+    const dx = @sin(degrees * std.math.pi / 180);
+    const dy = -@cos(degrees * std.math.pi / 180);
+    const q = c.pixels(r);
+    const half = (@abs(q[2] * dx) + @abs(q[3] * dy)) / 2;
+    const x = q[0] + q[2] / 2;
+    const y = q[1] + q[3] / 2;
+    try c.scene.gradient(q, radius * c.scale, false, .{ x - dx * half, y - dy * half, x + dx * half, y + dy * half }, stops);
+}
+
+const Surface = struct {
+    c: *C,
+    r: Rect,
+    radius: f32,
+    fn wash(s: Surface, x: f32, y: f32, width: f32, minimum: f32, stops: []const draw.Stop) !void {
+        const scale = s.c.scale;
+        try s.c.scene.gradient(s.c.pixels(s.r), s.radius * scale, true, .{ (s.r.x + x * s.r.w) * scale, (s.r.y + y * s.r.h) * scale, @max(s.r.w * width, minimum) * scale, 0 }, stops);
+    }
+    fn glow(s: Surface, x: f32, y: f32, width: f32, minimum: f32, color: Color, end: f32) !void {
+        try s.wash(x, y, width, minimum, &.{ stop(0, color), stop(end, alpha(color, 0)) });
+    }
+    fn base(s: Surface, comptime degrees: f32, start: u24, end: u24) !void {
+        try linear(s.c, s.r, s.radius, degrees, &.{ stop(0, hex(start)), stop(1, hex(end)) });
+    }
+};
+
+pub fn paintThemeBackdrop(c: *C, r: Rect, radius: f32) !void {
+    if (r.isEmpty()) return;
+    const s = Surface{ .c = c, .r = r, .radius = radius };
+    const dark = c.palette.dark;
+    switch (c.palette.preset) {
+        .spring_missive => if (dark) {
+            try s.base(145, 0x111525, 0x171e35);
+            try s.glow(0.08, 0.02, 0.48, 420, ink(0x248f83, 0.14), 0.70);
+            try s.wash(0.58, 1.02, 0.56, 480, &.{ stop(0, ink(0x6674d4, 0.15)), stop(0.44, ink(0xd17d96, 0.08)), stop(0.76, ink(0x6674d4, 0)) });
+            try s.glow(0.92, 0.06, 0.34, 320, ink(0xcbb27d, 0.075), 0.68);
+        } else {
+            try s.base(145, 0xf5f3ec, 0xefece4);
+            try s.glow(0.10, 0.02, 0.50, 460, ink(0x52dec9, 0.15), 0.76);
+            try s.glow(0.84, 0.06, 0.40, 380, ink(0xe5c787, 0.11), 0.72);
+            try s.wash(0.90, 0.96, 0.56, 520, &.{ stop(0, ink(0x7484ec, 0.14)), stop(0.44, ink(0xe78fa8, 0.095)), stop(0.78, ink(0x7484ec, 0)) });
+            if (radius == 0) {
+                const line = ink(0xb8904c, 0.038);
+                var x: f32 = 32;
+                while (x < r.w) : (x += 32) try c.box(ui.rect(r.x + x, r.y, @min(1, r.w - x), r.h), 0, line);
+                var y: f32 = 32;
+                while (y < r.h) : (y += 32) try c.box(ui.rect(r.x, r.y + y, r.w, @min(1, r.h - y)), 0, line);
+            }
+        },
+        .nebula => {
+            try s.base(135, if (dark) 0x120e2a else 0xf7f4ff, if (dark) 0x0b1528 else 0xeef5fb);
+            try s.glow(0.08, 0, 0.48, 420, if (dark) ink(0x6d28d9, 0.33) else ink(0xc4b5fd, 0.45), 0.62);
+            try s.glow(1, 1, 0.52, 460, if (dark) ink(0x0891b2, 0.33) else ink(0xa5f3fc, 0.45), 0.62);
+            try s.glow(0.62, 0.30, 0.36, 340, if (dark) ink(0xdb2777, 0.20) else ink(0xfbcfe8, 0.35), 0.65);
+        },
+        .graphite => if (dark) {
+            try s.base(138, 0x16181d, 0x0d0f13);
+            try s.glow(0.10, 0.03, 0.52, 440, alpha(white, 0.055), 0.72);
+            try s.glow(0.90, 0.92, 0.48, 400, ink(0xb0c2d2, 0.038), 0.72);
+        } else {
+            try s.base(138, 0xe9ecf0, 0xdfe3ea);
+            try s.glow(0.10, 0.03, 0.56, 480, alpha(white, 0.52), 0.74);
+            try s.glow(0.88, 0.90, 0.50, 420, ink(0xe8eef5, 0.36), 0.72);
+        },
+    }
+}
+
+pub fn paintGlassOpticalSheen(c: *C, r: Rect, radius: f32, sheen_top: Color, spec_edge: Color) !void {
+    if (!r.isEmpty()) try c.scene.opticalSheen(c.pixels(r), radius * c.scale, sheen_top, spec_edge, c.scale);
+}
+
+pub fn paintLiquidGlassBevel(c: *C, r: Rect, radius: f32, prominent: bool) !void {
+    const level = std.math.clamp(c.palette.glass_level, 0, 1);
+    if (r.w <= 8 or r.h <= 8 or level <= 0.005) return;
+    const mult = if (level <= 0.60) level / 0.60 else 1 + 0.18 * (level - 0.60) / 0.40;
+    const sheen: f32 = if (c.palette.dark) (if (prominent) @as(f32, 0.070) else 0.046) else if (prominent) @as(f32, 0.33) else 0.23;
+    const spec: f32 = if (c.palette.dark) (if (prominent) @as(f32, 0.27) else 0.19) else if (prominent) @as(f32, 0.94) else 0.85;
+    try paintGlassOpticalSheen(c, r, radius, fade(alpha(white, sheen), mult), fade(alpha(white, spec), mult));
+}
+
+pub fn liquidGlassBorder(p: Palette) Color {
+    const level = std.math.clamp(p.glass_level, 0, 1);
+    if (level <= 0.005) return p.border;
+    const rim = alpha(white, if (p.dark) 0.18 else 0.74);
+    if (level < 0.6) return theme.mix(p.border, rim, level / 0.6);
+    const boost: f32 = if (p.dark) 0.06 else 0.08;
+    return alpha(rim, rim[3] + boost * (level - 0.6) / 0.4);
+}
+
+pub fn liquidGlassShadow(p: Palette) Color {
+    return if (p.dark) ink(0, 0.58) else ink(0x121826, 0.14);
+}
+
+fn shadow(c: *C, r: Rect, radius: f32, y: f32, blur: f32, color: Color) !void {
+    var q = c.pixels(r);
+    q[1] += y * c.scale;
+    try c.scene.shadow(q, radius * c.scale, color, blur * c.scale / 2, c.pixels(r), false);
+}
+
+pub const IslandKind = enum { toolbar, sidebar, stage, right_island };
+const IslandTint = struct { rgb: Color, opacity: f32 };
+fn islandTint(p: Palette, kind: IslandKind) IslandTint {
+    const d = p.dark;
+    const colors: [4]Color = switch (p.preset) {
+        .spring_missive => if (d) .{ p.toolbar, hex(0x141a2c), hex(0x171e32), hex(0x161c2e) } else .{ hex(0xf6f4ec), hex(0xf3f1e8), hex(0xfcfbf8), hex(0xfbf9f4) },
+        .nebula => if (d) .{ hex(0x161230), hex(0x15112e), hex(0x120f28), hex(0x181434) } else .{ hex(0xf3f0fc), hex(0xf1eefb), white, hex(0xf7f5fd) },
+        .graphite => .{ p.toolbar, p.sidebar, p.canvas, p.canvas },
+    };
+    const opacities: [4]f32 = switch (p.preset) {
+        .spring_missive => if (d) .{ 0.76, 0.76, 0.82, 0.80 } else .{ 0.74, 0.74, 0.80, 0.78 },
+        .nebula => if (d) .{ 0.72, 0.74, 0.80, 0.78 } else .{ 0.70, 0.70, 0.78, 0.74 },
+        .graphite => if (d) .{ 0.76, 0.76, 0.80, 0.80 } else .{ 0.74, 0.72, 0.76, 0.76 },
+    };
+    return .{ .rgb = colors[@backingInt(kind)], .opacity = opacities[@backingInt(kind)] };
+}
+
+pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
+    if (r.isEmpty()) return;
+    const p = c.palette;
+    const tint = islandTint(p, kind);
+    const toolbar = kind == .toolbar;
+    const stage = kind == .stage;
+    const lift = if (toolbar) (if (p.dark) ink(0, 0.30) else ink(0x121822, 0.08)) else switch (p.preset) {
+        .spring_missive => if (p.dark) ink(0, if (stage) 0.44 else 0.42) else ink(0x242a35, if (stage) 0.085 else 0.08),
+        .graphite => if (p.dark) ink(0, if (stage) 0.42 else 0.40) else ink(0x121822, if (stage) 0.09 else 0.085),
+        .nebula => if (p.dark) ink(0, if (stage) 0.46 else 0.44) else ink(0x442c98, if (stage) 0.09 else 0.085),
+    };
+    try shadow(c, r, radius, if (toolbar) 2 else 4, if (toolbar) 10 else 18, lift);
+    try shadow(c, r, radius, 1, 3, fade(lift, 0.5));
+    if (p.glass_level <= 0.005) {
+        const solid = if (stage and p.preset == .nebula and !p.dark) hex(0xf7f5fd) else alpha(tint.rgb, 1);
+        return c.border(r, radius, solid, p.border, 1);
+    }
+    if (c.wallpaper_visible) try c.scene.backdropBlur(c.pixels(r), radius * c.scale, theme.glassBlur(8, p.glass_level) * c.scale);
+    try c.box(r, radius, alpha(tint.rgb, theme.glassTint(tint.opacity, p.glass_level)));
+    const s = Surface{ .c = c, .r = r, .radius = radius };
+    switch (p.preset) {
+        .spring_missive => if (p.dark) {
+            try s.wash(0.94, 0.94, 0.44, 360, &.{ stop(0, ink(0x6f7ee8, 0.13)), stop(0.45, ink(0xe48ba4, 0.075)), stop(0.74, ink(0x6f7ee8, 0)) });
+            try s.glow(0.08, 0.04, 0.38, 300, ink(0x29b2a1, 0.11), 0.68);
+        } else {
+            try s.wash(0.94, 0.94, 0.48, 420, &.{ stop(0, ink(0x7484ec, 0.095)), stop(0.44, ink(0xe78fa8, 0.06)), stop(0.74, ink(0x7484ec, 0)) });
+            try s.glow(0.08, 0.04, 0.42, 340, ink(0x52dec9, 0.09), 0.70);
+        },
+        .nebula => if (p.dark) {
+            try s.glow(0.92, 0.92, 0.44, 360, ink(0x0891b2, 0.11), 0.72);
+            try s.glow(0.08, 0.04, 0.38, 300, ink(0x6d28d9, 0.10), 0.70);
+        } else {
+            try s.glow(0.94, 0.94, 0.44, 380, ink(0xa5f3fc, 0.14), 0.72);
+            try s.glow(0.08, 0.04, 0.38, 320, ink(0xc4b5fd, 0.13), 0.70);
+        },
+        .graphite => try s.glow(0.08, 0.04, if (p.dark) 0.48 else 0.52, if (p.dark) 360 else 400, alpha(white, if (p.dark) 0.032 else 0.22), 0.74),
+    }
+    try c.border(r, radius, clear, liquidGlassBorder(p), 1);
+    try paintLiquidGlassBevel(c, r, radius, false);
+}
+
+pub fn floatingDockGlassTint(p: Palette, elevated: bool) Color {
+    return switch (p.preset) {
+        .spring_missive => if (p.dark) (if (elevated) ink(0x1c233a, 0.30) else ink(0x181e32, 0.22)) else alpha(white, if (elevated) 0.26 else 0.16),
+        .nebula => if (p.dark) (if (elevated) ink(0x181238, 0.28) else ink(0x161132, 0.20)) else if (elevated) ink(0xf6f5fc, 0.26) else ink(0xf4f3fa, 0.16),
+        .graphite => if (p.dark) (if (elevated) ink(0x22252c, 0.48) else ink(0x1c1f25, 0.36)) else alpha(white, if (elevated) 0.58 else 0.44),
+    };
+}
+pub fn floatingDockGlassBorder(p: Palette) Color {
+    if (p.glass_level <= 0.005) return if (p.dark) fade(p.border_strong, 0.85) else p.border;
+    if (p.dark) return alpha(white, 0.16);
+    return ink(switch (p.preset) {
+        .spring_missive => 0x243034,
+        .nebula => 0x221a52,
+        .graphite => 0x181e2a,
+    }, 0.11);
+}
+pub fn floatingDockGlassShadow(p: Palette) Color {
+    if (p.dark) return ink(0, 0.46);
+    return ink(switch (p.preset) {
+        .spring_missive => 0x142c2c,
+        .nebula => 0x1e164a,
+        .graphite => 0x121822,
+    }, 0.11);
+}
+pub fn paintFloatingGlass(c: *C, r: Rect, radius: f32, elevated: bool) !void {
+    if (r.isEmpty()) return;
+    const p = c.palette;
+    const tint = floatingDockGlassTint(p, elevated);
+    try shadow(c, r, radius, 8, 28, floatingDockGlassShadow(p));
+    if (p.glass_level > 0.005) try c.scene.backdropBlur(c.pixels(r), radius * c.scale, theme.glassBlur(std.math.clamp(@min(r.w, r.h) * 0.10, 3, 20), p.glass_level) * c.scale);
+    try c.border(r, radius, alpha(tint, theme.glassTint(tint[3], p.glass_level)), floatingDockGlassBorder(p), 1);
+    try paintLiquidGlassBevel(c, r, radius, elevated);
+}
+
+pub const OverlayKind = enum { modal, popover, dropdown };
+pub fn paintOverlayGlass(c: *C, r: Rect, radius: f32, kind: OverlayKind) !void {
+    if (r.isEmpty()) return;
+    const p = c.palette;
+    try shadow(c, r, radius, 5, 20, liquidGlassShadow(p));
+    if (p.glass_level <= 0.005) return c.border(r, radius, alpha(p.panel_opaque, 1), liquidGlassBorder(p), 1 / c.scale);
+    const q = c.pixels(r);
+    const short = @min(q[2], q[3]);
+    const lens = if (kind == .modal) theme.settingsGlass(p, short, c.scale) else blk: {
+        const base: f32 = if (p.preset == .graphite) (if (p.dark) @as(f32, 0.44) else 0.40) else if (p.dark) @as(f32, 0.38) else 0.34;
+        const tint = alpha(p.panel_opaque, theme.glassTint(base, p.glass_level));
+        break :blk theme.regularGlass(p, short, c.scale, tint, if (kind == .dropdown) 0.52 else 0.44, clear);
+    };
+    try c.scene.backdropGlassLens(q, radius * c.scale, lens);
+    try c.border(r, radius, clear, liquidGlassBorder(c.palette), 1 / c.scale);
+    try paintLiquidGlassBevel(c, r, radius, true);
+}
+
+pub fn paintLiquidActivePill(c: *C, r: Rect, radius: f32, alpha_value: f32) !void {
+    const op = std.math.clamp(alpha_value, 0, 1);
+    if (r.w <= 4 or r.h <= 4 or op <= 0.01) return;
+    const rad = @min(radius, @min(r.w, r.h) / 2);
+    const p = c.palette;
+    if (p.glass_level <= 0.005) {
+        const selected = p.sidebar_row_selected;
+        const bg = if (p.dark) alpha(theme.mix(p.panel_opaque, selected, selected[3]), 1) else if (p.preset == .graphite) hex(0xeaedf1) else white;
+        const rim = if (p.dark) p.border_strong else switch (p.preset) {
+            .spring_missive => ink(0x25a999, 0.34),
+            .nebula => ink(0x7c3aed, 0.30),
+            .graphite => hex(0xb8bdc6),
+        };
+        return c.border(r, rad, fade(bg, op), fade(rim, op), 1);
+    }
+    const colors: [4]Color = switch (p.preset) {
+        .spring_missive => if (p.dark) .{ ink(0x38b2a4, 0.20 * op), ink(0x4ac2b2, 0.12 * op), ink(0xcbb27d, 0.14 * op), ink(0xdaf6f0, 0.24 * op) } else .{ alpha(white, 0.74 * op), ink(0xe0f6f0, 0.68 * op), ink(0xfefbf3, 0.84 * op), alpha(white, 0.92 * op) },
+        .nebula => if (p.dark) .{ ink(0x8b5cf6, 0.24 * op), ink(0x38bdf8, 0.13 * op), ink(0xba9cff, 0.18 * op), ink(0xe8e2ff, 0.24 * op) } else .{ alpha(white, 0.74 * op), ink(0xeee7ff, 0.66 * op), ink(0xe8f8ff, 0.80 * op), alpha(white, 0.92 * op) },
+        .graphite => if (p.dark) .{ alpha(white, 0.13 * op), ink(0xcee0e0, 0.095 * op), ink(0xf4f8fc, 0.15 * op), alpha(white, 0.22 * op) } else .{ alpha(white, 0.90 * op), ink(0xf4f8fa, 0.84 * op), alpha(white, 0.96 * op), ink(0x161a22, 0.075 * op) },
+    };
+    if (p.dark) {
+        try shadow(c, r, rad, 5, 16, ink(0, 0.42 * op));
+        try c.box(r, rad, alpha(white, 0.04 * op));
+        try linear(c, r, rad, 102, &.{ stop(0, colors[0]), stop(0.56, colors[1]), stop(1, colors[2]) });
+    } else {
+        const rgb: u24 = switch (p.preset) {
+            .spring_missive => 0x163e3a,
+            .nebula => 0x382680,
+            .graphite => 0x121822,
+        };
+        const lift: f32 = switch (p.preset) {
+            .spring_missive => 0.105,
+            .nebula => 0.11,
+            .graphite => 0.095,
+        };
+        try shadow(c, r, rad, 5, 16, ink(rgb, lift * op));
+        try shadow(c, r, rad, 1, 3, ink(rgb, 0.05 * op));
+        try linear(c, r, rad, 98, &.{ stop(0, colors[0]), stop(0.54, colors[1]), stop(1, colors[2]) });
+    }
+    try c.border(r, rad, clear, colors[3], 1);
+    try paintGlassOpticalSheen(c, r, rad, alpha(white, op * (@as(f32, if (p.dark) 0.055 else 0.30))), alpha(white, op * (@as(f32, if (p.dark) 0.34 else 0.96))));
+}

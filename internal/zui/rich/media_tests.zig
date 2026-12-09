@@ -1,0 +1,476 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const shm = @import("browser_shm.zig");
+const image = @import("image_decode.zig");
+const t = std.testing;
+const a = t.allocator;
+
+fn nameFor(buf: []u8, named: bool) ![]const u8 {
+    var random: [8]u8 = undefined;
+    t.io.random(&random);
+    if (builtin.os.tag == .windows) return std.fmt.bufPrint(buf, "Local\\cef-media-{x}", .{random});
+    return if (named) std.fmt.bufPrint(buf, "/cef-{x}", .{random}) else std.fmt.bufPrint(buf, "/tmp/cef-media-{x}", .{random});
+}
+
+fn pool(name: []const u8, fmt: []const u8) shm.EngineMsg {
+    return .{ .type = "shm_pool", .tab_id = 12, .pool = 7, .shm_name = name, .width = 2, .height = 2, .stride = 12, .slots = 3, .slot_bytes = 29, .pixel_fmt = fmt };
+}
+
+fn publication() shm.EngineMsg {
+    return .{ .type = "shm_frame", .tab_id = 12, .pool = 7, .slot = 2, .frame_id = 8, .width = 2, .height = 2 };
+}
+
+fn ringRoundTrip(fmt: []const u8, named: bool) !void {
+    var name_buf: [96]u8 = undefined;
+    const msg = pool(try nameFor(&name_buf, named), fmt);
+    var writer = if (named) try shm.Writer.createNamed(a, msg) else try shm.Writer.create(a, msg);
+    defer writer.close();
+    var reader = if (named) try shm.Reader.openNamed(a, msg) else try shm.Reader.open(a, msg);
+    defer reader.close();
+    const slot = try writer.slot(2);
+    @memset(slot, 0xee);
+    const expected = [_]u8{ 10, 20, 30, 40, 0, 0, 0, 0, 66, 77, 88, 99, 210, 220, 230, 255 };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    for (0..4) |i| {
+        const p = expected[i * 4 ..][0..4].*;
+        slot[(i / 2) * 12 + (i % 2) * 4 ..][0..4].* = if (std.mem.eql(u8, fmt, "bgra")) .{ p[2], p[1], p[0], p[3] } else p;
+        try t.expect(try reader.tryReadFrame(a, &out) == null);
+    }
+    var event = publication();
+    try reader.selectFrame(event);
+    const first = (try reader.tryReadFrame(a, &out)).?;
+    try t.expectEqual(shm.PixelFormat.rgba, first.format);
+    try t.expectEqual(@as(usize, 8), first.stride);
+    try t.expectEqual(@as(u64, 8), first.seq);
+    try t.expectEqualSlices(u8, &expected, first.pixels);
+    // Simulate a producer breaking the lease after the copy and before verification.
+    slot[0] ^= 42;
+    try t.expectError(error.FrameChanged, reader.verifyFrame(first));
+    try reader.selectFrame(event);
+    try t.expect(try reader.tryReadFrame(a, &out) == null);
+    try t.expectEqualSlices(u8, &expected, out.items);
+    const before = out.items.ptr;
+    event.frame_id += 1;
+    try reader.selectFrame(event);
+    const second = (try reader.tryReadFrame(a, &out)).?;
+    try t.expectEqual(before, second.pixels.ptr);
+    try t.expectEqual(@as(u64, 9), second.seq);
+    try t.expect(!std.mem.eql(u8, &expected, second.pixels));
+    try reader.verifyFrame(second);
+    try t.expectEqualStrings("frame_read", event.frameRead().type);
+    try t.expectEqual(event.frame_id, event.frameRead().frame_id);
+    reader.close();
+    writer.close();
+    try t.expectEqual(@as(u8, 255), second.pixels[15]);
+    try t.expectError(error.Closed, reader.tryReadFrame(a, &out));
+    try t.expectError(error.Closed, writer.slot(2));
+    if (named) try t.expectError(error.OpenMappingFailed, shm.Reader.openNamed(a, msg)) else try t.expectError(error.OpenMappingFailed, shm.Reader.open(a, msg));
+}
+
+test "published BGRA slot, padded rows and tail, duplicate sequence and broken lease" {
+    try ringRoundTrip("bgra", false);
+}
+test "RGBA slot read through a separate mapping and snapshot lifetime past close" {
+    try ringRoundTrip("rgba", false);
+}
+test "named shared memory producer and reader" {
+    try ringRoundTrip("", true);
+}
+
+test "pool geometry overflow, unsupported format, closed and stale selections" {
+    var name_buf: [96]u8 = undefined;
+    const msg = pool(try nameFor(&name_buf, false), "rgba");
+    var bad = msg;
+    bad.width = 0;
+    try t.expectError(error.InvalidGeometry, shm.Reader.open(a, bad));
+    bad = msg;
+    bad.stride = 4;
+    try t.expectError(error.InvalidGeometry, shm.Reader.open(a, bad));
+    bad = msg;
+    bad.slot_bytes = 23;
+    try t.expectError(error.InvalidGeometry, shm.Reader.open(a, bad));
+    bad = msg;
+    bad.slot_bytes = std.math.maxInt(u64);
+    try t.expectError(error.InvalidGeometry, shm.Reader.open(a, bad));
+    bad = msg;
+    bad.pixel_fmt = "argb";
+    try t.expectError(error.InvalidFormat, shm.Reader.open(a, bad));
+    var writer = try shm.Writer.create(a, msg);
+    defer writer.close();
+    var reader = try shm.Reader.open(a, msg);
+    defer reader.close();
+    var event = publication();
+    try reader.selectFrame(event);
+    event.pool += 1;
+    try t.expectError(error.WrongPool, reader.selectFrame(event));
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try t.expect(try reader.tryReadFrame(a, &out) == null);
+    event = publication();
+    event.slot = 3;
+    try t.expectError(error.InvalidSlot, reader.selectFrame(event));
+    try t.expectError(error.InvalidSlot, writer.slot(3));
+    event = publication();
+    event.width = 3;
+    try t.expectError(error.InvalidGeometry, reader.selectFrame(event));
+    bad = msg;
+    bad.slot_bytes = 65536;
+    if (shm.Reader.open(a, bad)) |r| {
+        var unexpected = r;
+        unexpected.close();
+        return error.AcceptedShortMapping;
+    } else |err| try t.expect(err == error.MappingTooSmall or err == error.MapViewFailed);
+}
+
+test "sidecar and daemon JSON retain typed fields and ignore future nested fields" {
+    var event = try shm.parseJson(shm.EngineMsg, a,
+        \\{"type":"tabs","tabs":[{"tab_id":18446744073709551615,"title":"page","context":{"kind":"private","future":1},"muted":true}],"request":{"id":5,"kinds":["camera"]},"context_menu":{"x":-2,"edit_flags":0},"dialog":{"kind":"prompt","default_text":"ok"},"file":{"id":"1","source_url":"source","state":"completed","bytes":65},"future":{"a":[1]}}
+    );
+    defer event.deinit();
+    try t.expectEqual(std.math.maxInt(u64), event.value.tabs.?[0].tab_id);
+    try t.expectEqualStrings("private", event.value.tabs.?[0].context.kind);
+    try t.expectEqualStrings("camera", event.value.request.?.kinds.?[0]);
+    try t.expectEqual(@as(?u32, 0), event.value.context_menu.?.edit_flags);
+    try t.expectEqualStrings("ok", event.value.dialog.?.default_text);
+    try t.expectEqual(@as(u64, 65), event.value.file.?.bytes);
+    var state = try shm.parseJson(shm.BrowserState, a,
+        \\{"engine":{"status":"ready","install":{"bundled":true}},"tabs":[{"snapshot":{"document":23},"pending_dialog":{"kind":"leave"},"find_count":2,"future":true}]}
+    );
+    defer state.deinit();
+    try t.expect(state.value.engine.install.bundled);
+    try t.expectEqual(@as(u64, 23), state.value.tabs.?[0].snapshot.document);
+    try t.expectEqual(@as(u32, 2), state.value.tabs.?[0].find_count);
+    var history = try shm.parseJson(shm.BrowserHistoryEntry, a, "{\"url\":\"u\",\"title\":\"t\",\"visits\":12,\"visited_at\":\"2026-01-01T12:00:00Z\",\"new\":true}");
+    defer history.deinit();
+    try t.expectEqual(@as(i64, 12), history.value.visits);
+    var bookmark = try shm.parseJson(shm.BrowserBookmark, a, "{\"url\":\"u\",\"title\":\"t\",\"new\":false}");
+    defer bookmark.deinit();
+    try t.expectEqualStrings("t", bookmark.value.title);
+    var find = try shm.parseJson(shm.BrowserFindState, a, "{\"count\":5,\"active_match\":3,\"final_update\":true,\"type\":\"find_result\"}");
+    defer find.deinit();
+    try t.expectEqual(@as(u32, 3), find.value.active_match);
+}
+
+test "image entry points reject empty or unknown data" {
+    try t.expectError(error.UnsupportedImage, image.decodePortable(a, "invalid"));
+    if (image.decode(a, "")) |value| {
+        var img = value;
+        img.deinit(a);
+        return error.AcceptedEmpty;
+    } else |_| {}
+}
+
+fn chunk(w: *std.Io.Writer, kind: *const [4]u8, payload: []const u8) !void {
+    try w.writeInt(u32, @intCast(payload.len), .big);
+    try w.writeAll(kind);
+    try w.writeAll(payload);
+    var crc = std.hash.Crc32.init();
+    crc.update(kind);
+    crc.update(payload);
+    try w.writeInt(u32, crc.final(), .big);
+}
+
+const PngSpec = struct {
+    w: u32 = 2,
+    h: u32 = 2,
+    color: u8 = 6,
+    depth: u8 = 8,
+    interlace: u8 = 0,
+    palette: []const u8 = &.{},
+    transparency: []const u8 = &.{},
+    corrupt_adler: bool = false,
+};
+fn makePng(storage: []u8, spec: PngSpec, rows: []const u8) ![]const u8 {
+    var out = std.Io.Writer.fixed(storage);
+    try out.writeAll("\x89PNG\r\n\x1a\n");
+    var hdr: [13]u8 = undefined;
+    var header = std.Io.Writer.fixed(&hdr);
+    try header.writeInt(u32, spec.w, .big);
+    try header.writeInt(u32, spec.h, .big);
+    try header.writeAll(&.{ spec.depth, spec.color, 0, 0, spec.interlace });
+    try chunk(&out, "IHDR", &hdr);
+    if (spec.palette.len != 0) try chunk(&out, "PLTE", spec.palette);
+    if (spec.transparency.len != 0) try chunk(&out, "tRNS", spec.transparency);
+    // A zlib stream containing one uncompressed DEFLATE block, split mid-header.
+    var zbuf: [512]u8 = undefined;
+    var z = std.Io.Writer.fixed(&zbuf);
+    try z.writeAll(&.{ 0x78, 0x01, 0x01 });
+    const n: u16 = @intCast(rows.len);
+    try z.writeInt(u16, n, .little);
+    try z.writeInt(u16, ~n, .little);
+    try z.writeAll(rows);
+    try z.writeInt(u32, std.hash.Adler32.hash(rows) ^ @intFromBool(spec.corrupt_adler), .big);
+    try chunk(&out, "IDAT", z.buffered()[0..4]);
+    try chunk(&out, "IDAT", z.buffered()[4..]);
+    try chunk(&out, "IEND", &.{});
+    return out.buffered();
+}
+
+// Each channel of row 2 is encoded relative to the same channel in row 1 (Up).
+const rgba_rows = [_]u8{ 0, 255, 0, 0, 128, 0, 0, 255, 255, 2, 1, 255, 0, 127, 255, 255, 0, 1 };
+const rgba_pixels = [_]u8{ 128, 0, 0, 128, 0, 0, 255, 255, 0, 255, 0, 255, 0, 0, 0, 0 };
+
+fn makeBmp(storage: []u8) ![]const u8 {
+    var w = std.Io.Writer.fixed(storage);
+    try w.writeAll("BM");
+    try w.writeInt(u32, 70, .little);
+    try w.writeInt(u32, 0, .little);
+    try w.writeInt(u32, 54, .little);
+    try w.writeInt(u32, 40, .little);
+    try w.writeInt(u32, 2, .little);
+    try w.writeInt(u32, 2, .little);
+    try w.writeInt(u16, 1, .little);
+    try w.writeInt(u16, 24, .little);
+    try w.splatByteAll(0, 24);
+    try w.writeAll(&.{ 0, 255, 0, 255, 255, 255, 33, 44, 0, 0, 255, 255, 0, 0, 55, 66 });
+    return w.buffered();
+}
+
+// One 8x8 grayscale baseline JPEG MCU. DC difference zero and AC end-of-block
+// each use a one-bit code. A zero DCT block decodes to exactly mid-gray.
+fn makeJpeg(storage: []u8) ![]const u8 {
+    var w = std.Io.Writer.fixed(storage);
+    try w.writeAll(&.{ 0xff, 0xd8, 0xff, 0xdb, 0, 67, 0 });
+    try w.splatByteAll(1, 64);
+    try w.writeAll(&.{ 0xff, 0xc0, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0 });
+    try w.writeAll(&.{ 0xff, 0xc4, 0, 38 });
+    for ([_]u8{ 0, 0x10 }) |table| {
+        try w.writeAll(&.{ table, 1 });
+        try w.splatByteAll(0, 16);
+    }
+    try w.writeAll(&.{ 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9 });
+    return w.buffered();
+}
+
+fn expectImage(img: image.DecodedImage, width: u32, height: u32, pixels: []const u8) !void {
+    try t.expectEqual(width, img.width);
+    try t.expectEqual(height, img.height);
+    try t.expectEqualSlices(u8, pixels, img.pixels);
+}
+
+test "portable PNG and native decode return exact premultiplied RGBA" {
+    var storage: [512]u8 = undefined;
+    const png = try makePng(&storage, .{}, &rgba_rows);
+    var portable = try image.decodePortable(a, png);
+    defer portable.deinit(a);
+    try expectImage(portable, 2, 2, &rgba_pixels);
+    var native = try image.decode(a, png);
+    defer native.deinit(a);
+    try expectImage(native, 2, 2, &rgba_pixels);
+    if (builtin.os.tag == .windows) {
+        var wic = try image.decodeWic(a, png);
+        defer wic.deinit(a);
+        try expectImage(wic, 2, 2, &rgba_pixels);
+    }
+}
+
+test "BMP bottom-up BGR rows with nonzero padding" {
+    var storage: [70]u8 = undefined;
+    const bmp = try makeBmp(&storage);
+    const expected = [_]u8{ 255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255, 255, 255, 255, 255 };
+    var portable = try image.decodePortable(a, bmp);
+    defer portable.deinit(a);
+    try expectImage(portable, 2, 2, &expected);
+    var native = try image.decode(a, bmp);
+    defer native.deinit(a);
+    try expectImage(native, 2, 2, &expected);
+    // A negative DIB height is top down.
+    std.mem.writeInt(i32, storage[22..26], -2, .little);
+    var top = try image.decodePortable(a, &storage);
+    defer top.deinit(a);
+    try t.expectEqualSlices(u8, expected[8..16], top.pixels[0..8]);
+}
+
+test "Windows WIC decodes a baseline JPEG to exact opaque gray" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var storage: [256]u8 = undefined;
+    const jpeg = try makeJpeg(&storage);
+    var decoded = try image.decode(a, jpeg);
+    defer decoded.deinit(a);
+    try t.expectEqual(@as(u32, 8), decoded.width);
+    try t.expectEqual(@as(u32, 8), decoded.height);
+    for (0..64) |i| try t.expectEqualSlices(u8, &.{ 128, 128, 128, 255 }, decoded.pixels[i * 4 ..][0..4]);
+    try t.expectError(error.InvalidImage, image.decode(a, jpeg[0..40]));
+    try t.expectError(error.InvalidImage, image.decode(a, jpeg[0 .. jpeg.len - 1]));
+}
+
+test "Windows GIF and WebP system codecs decode one opaque black pixel" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const gif = "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff" ++
+        "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+    // VP8L stream with single-symbol Huffman trees for G, R, B, alpha and distance.
+    const webp = "RIFF\x16\x00\x00\x00WEBPVP8L\x09\x00\x00\x00\x2f\x00\x00\x00\x00\x88\x88\xfe\x07\x00";
+    for ([_][]const u8{ gif, webp }) |data| {
+        var img = try image.decode(a, data);
+        defer img.deinit(a);
+        try expectImage(img, 1, 1, &.{ 0, 0, 0, 255 });
+    }
+}
+
+test "Windows ICO with an embedded PNG and uncompressed grayscale TIFF" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var png_buf: [256]u8 = undefined;
+    const png = try makePng(&png_buf, .{}, &rgba_rows);
+    var ico_buf: [512]u8 = undefined;
+    var ico = std.Io.Writer.fixed(&ico_buf);
+    try ico.writeAll(&.{ 0, 0, 1, 0, 1, 0, 2, 2, 0, 0, 1, 0, 32, 0 });
+    try ico.writeInt(u32, @intCast(png.len), .little);
+    try ico.writeInt(u32, 22, .little);
+    try ico.writeAll(png);
+    var icon = try image.decode(a, ico.buffered());
+    defer icon.deinit(a);
+    try expectImage(icon, 2, 2, &rgba_pixels);
+
+    var tif_buf: [144]u8 = undefined;
+    var tif = std.Io.Writer.fixed(&tif_buf);
+    try tif.writeAll("II\x2a\x00\x08\x00\x00\x00");
+    const entries = [_][3]u16{ .{ 256, 4, 1 }, .{ 257, 4, 1 }, .{ 258, 3, 8 }, .{ 259, 3, 1 }, .{ 262, 3, 1 }, .{ 273, 4, 8 + 2 + 9 * 12 + 4 }, .{ 277, 3, 1 }, .{ 278, 4, 1 }, .{ 279, 4, 1 } };
+    try tif.writeInt(u16, entries.len, .little);
+    for (entries) |e| {
+        try tif.writeInt(u16, e[0], .little);
+        try tif.writeInt(u16, e[1], .little);
+        try tif.writeInt(u32, 1, .little);
+        try tif.writeInt(u32, e[2], .little);
+    }
+    try tif.writeInt(u32, 0, .little);
+    try tif.writeByte(200);
+    var tif_img = try image.decode(a, tif.buffered());
+    defer tif_img.deinit(a);
+    try expectImage(tif_img, 1, 1, &.{ 200, 200, 200, 255 });
+}
+
+test "area downscale premultiplied alpha, no upscaling, aspect fit and fractional edges" {
+    var buf: [512]u8 = undefined;
+    var img = try image.decodePortable(a, try makePng(&buf, .{}, &rgba_rows));
+    defer img.deinit(a);
+    const original = img.pixels.ptr;
+    try image.downscaleToFit(a, &img, 3, 4);
+    try t.expectEqual(original, img.pixels.ptr);
+    try t.expectError(error.InvalidImage, image.downscaleToFit(a, &img, 0, 1));
+    try image.downscaleToFit(a, &img, 1, 3);
+    try expectImage(img, 1, 1, &.{ 32, 64, 64, 160 });
+    var strip: image.DecodedImage = .{ .width = 3, .height = 1, .pixels = try a.dupe(u8, &.{ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255 }) };
+    defer strip.deinit(a);
+    try image.downscaleToFit(a, &strip, 2, 3);
+    try expectImage(strip, 2, 1, &.{ 170, 85, 0, 255, 0, 85, 170, 255 });
+}
+
+test "portable packed indexed Adam7 and 16-bit grayscale transparency" {
+    var buf: [512]u8 = undefined;
+    // A 3x2 image has four nonempty Adam7 passes: (0,0), (2,0), (1,0), then row 1.
+    const indexed = try makePng(&buf, .{ .w = 3, .h = 2, .color = 3, .depth = 1, .interlace = 1, .palette = &.{ 255, 0, 0, 0, 0, 255 }, .transparency = &.{ 0, 128 } }, &.{ 0, 0, 0, 0, 0, 128, 0, 0xa0 });
+    var img = try image.decodePortable(a, indexed);
+    defer img.deinit(a);
+    try expectImage(img, 3, 2, &.{ 0, 0, 0, 0, 0, 0, 128, 128, 0, 0, 0, 0, 0, 0, 128, 128, 0, 0, 0, 0, 0, 0, 128, 128 });
+    const gray = try makePng(&buf, .{ .h = 1, .color = 0, .depth = 16, .transparency = &.{ 0x80, 0 } }, &.{ 0, 0x80, 0, 0xff, 0xff });
+    var mono = try image.decodePortable(a, gray);
+    defer mono.deinit(a);
+    try expectImage(mono, 2, 1, &.{ 0, 0, 0, 0, 255, 255, 255, 255 });
+}
+
+test "portable PNG Sub, Up, Average, Paeth, and None reconstruct predictors" {
+    var buf: [512]u8 = undefined;
+    const data = try makePng(&buf, .{ .w = 3, .h = 5, .color = 0 }, &.{ 0, 10, 20, 30, 1, 20, 10, 10, 2, 10, 10, 10, 3, 25, 10, 10, 4, 10, 10, 10 });
+    var img = try image.decodePortable(a, data);
+    defer img.deinit(a);
+    for (0..5) |y| for (0..3) |x| {
+        const c: u8 = @intCast(10 * (1 + x + y));
+        try t.expectEqualSlices(u8, &.{ c, c, c, 255 }, img.pixels[(y * 3 + x) * 4 ..][0..4]);
+    };
+}
+
+test "portable decoders reject CRC, Adler, row filter, oversized and truncated inputs" {
+    var buf: [512]u8 = undefined;
+    var png = try makePng(&buf, .{}, &rgba_rows);
+    buf[29] ^= 1;
+    try t.expectError(error.InvalidImage, image.decode(a, png));
+    png = try makePng(&buf, .{ .corrupt_adler = true }, &rgba_rows);
+    try t.expectError(error.InvalidImage, image.decodePortable(a, png));
+    var rows = rgba_rows;
+    rows[0] = 9;
+    png = try makePng(&buf, .{}, &rows);
+    try t.expectError(error.InvalidImage, image.decodePortable(a, png));
+    png = try makePng(&buf, .{}, rgba_rows[0..8]);
+    try t.expectError(error.InvalidImage, image.decodePortable(a, png));
+    png = try makePng(&buf, .{ .w = 1, .h = 1 }, &rgba_rows);
+    try t.expectError(error.InvalidImage, image.decodePortable(a, png));
+    png = try makePng(&buf, .{ .w = 0x7fffffff }, &rgba_rows);
+    try t.expectError(error.ImageTooLarge, image.decode(a, png));
+    png = try makePng(&buf, .{}, &rgba_rows);
+    try t.expectError(error.InvalidImage, image.decodePortable(a, png[0 .. png.len - 1]));
+    const bmp = try makeBmp(&buf);
+    try t.expectError(error.InvalidImage, image.decodePortable(a, bmp[0..69]));
+    std.mem.writeInt(u32, buf[10..14], 16, .little);
+    try t.expectError(error.InvalidImage, image.decodePortable(a, bmp));
+}
+
+fn decodeAndResize(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var img = try image.decodePortable(allocator, bytes);
+    defer img.deinit(allocator);
+    try image.downscaleToFit(allocator, &img, 1, 1);
+}
+test "portable decode and resize release every allocation after injected allocation failures" {
+    var buf: [512]u8 = undefined;
+    const png = try makePng(&buf, .{}, &rgba_rows);
+    try t.checkAllAllocationFailures(a, decodeAndResize, .{png});
+}
+
+test "wire-default slot zero, retry after allocation failure, and outgoing frame_read" {
+    var name_buf: [96]u8 = undefined;
+    var msg = pool(try nameFor(&name_buf, false), "");
+    msg.stride = 0;
+    var writer = try shm.Writer.create(a, msg);
+    defer writer.close();
+    var reader = try shm.Reader.open(a, msg);
+    defer reader.close();
+    @memset(try writer.slot(0), 77);
+    var event = try shm.parseJson(shm.EngineMsg, a, "{\"type\":\"shm_frame\",\"tab_id\":12,\"pool\":7,\"frame_id\":1,\"scale\":1,\"extra\":0}");
+    defer event.deinit();
+    try reader.selectFrame(event.value);
+    var failed = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try t.expectError(error.OutOfMemory, reader.tryReadFrame(failed.allocator(), &out));
+    const frame = (try reader.tryReadFrame(a, &out)).?;
+    const expected: [16]u8 = @splat(77);
+    try t.expectEqualSlices(u8, &expected, frame.pixels);
+    const ack = try std.json.Stringify.valueAlloc(a, event.value.frameRead(), .{});
+    defer a.free(ack);
+    try t.expectEqualStrings("{\"type\":\"frame_read\",\"tab_id\":12,\"pool\":7,\"frame_id\":1}", ack);
+    try t.expect(try reader.tryReadFrame(failed.allocator(), &out) == null);
+    const hello: shm.HostMsg = .{ .type = "hello", .role = "surface", .shm_frames = true };
+    const command = try std.json.Stringify.valueAlloc(a, hello, .{ .emit_null_optional_fields = false });
+    defer a.free(command);
+    try t.expectEqualStrings("{\"type\":\"hello\",\"role\":\"surface\",\"shm_frames\":true}", command);
+}
+
+test "portable PNG inflates long back-references across the DEFLATE history window" {
+    const width = 20000;
+    const row = try a.alloc(u8, width * 4 + 1);
+    defer a.free(row);
+    row[0] = 0;
+    for (0..width) |x| row[1 + x * 4 ..][0..4].* = .{ 127, 0, 255, 128 };
+
+    const flate = std.compress.flate;
+    const window = try a.alloc(u8, flate.max_window_len);
+    defer a.free(window);
+    var data: [1024]u8 = undefined;
+    var compressed = std.Io.Writer.fixed(&data);
+    var deflate = try flate.Compress.init(&compressed, window, .zlib, .default);
+    try deflate.writer.writeAll(row);
+    try deflate.writer.writeAll(row);
+    try deflate.finish();
+
+    var storage: [1200]u8 = undefined;
+    var png = std.Io.Writer.fixed(&storage);
+    try png.writeAll("\x89PNG\r\n\x1a\n");
+    const header = [_]u8{ 0, 0, 0x4e, 0x20, 0, 0, 0, 2, 8, 6, 0, 0, 0 };
+    try chunk(&png, "IHDR", &header);
+    try chunk(&png, "IDAT", compressed.buffered());
+    try chunk(&png, "IEND", &.{});
+    var img = try image.decodePortable(a, png.buffered());
+    defer img.deinit(a);
+    try t.expectEqual(@as(u32, width), img.width);
+    for (0..width * 2) |i| try t.expectEqualSlices(u8, &.{ 64, 0, 128, 128 }, img.pixels[i * 4 ..][0..4]);
+}

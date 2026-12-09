@@ -142,7 +142,7 @@ func TestAppRemoveProjectPreservesDiskAndCleansState(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	// Now remove projA from Akivili.
+	// Now remove projA from Kephal.
 	var removed bool
 	if err := call("project.remove", "rm-ok-001", ProjectRemoveParams{ProjectID: projA.ID}, &removed); err != nil || !removed {
 		t.Fatalf("remove projA failed: removed=%v err=%v", removed, err)
@@ -233,7 +233,7 @@ func TestAppUpdateProjectAndWorkspaceMode(t *testing.T) {
 
 	// Create a real Git repo so we can verify worktree vs local checkout mode.
 	var proj domain.Project
-	if err := call("project.create", "prj-crt-001", ProjectCreateParams{ParentDir: root, Name: "AkiviliDemo"}, &proj); err != nil {
+	if err := call("project.create", "prj-crt-001", ProjectCreateParams{ParentDir: root, Name: "KephalDemo"}, &proj); err != nil {
 		t.Fatalf("project.create: %v", err)
 	}
 	if !proj.HasGitBaseline() {

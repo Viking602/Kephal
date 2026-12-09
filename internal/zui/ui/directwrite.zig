@@ -1,0 +1,179 @@
+// Copyright (c) 2026 Bintis@Xiryn
+// SPDX-License-Identifier: MIT
+const std = @import("std");
+const com = @import("kit_com");
+const c = com.c;
+const call = com.call;
+const release = com.release;
+const ok = com.ok;
+const Allocator = std.mem.Allocator;
+
+const iid_factory = com.guid("0439fc60-ca44-4994-8dee-3a9af7b732ec");
+const iid_local = com.guid("b2d9f3ec-c9fe-4a11-a2ec-d86208f7c0a2");
+const iid_source = com.guid("688e1a58-5094-47c8-adc8-fbcea60ae92b");
+const iid_unknown = com.guid("00000000-0000-0000-c000-000000000046");
+const default_family = std.unicode.utf8ToUtf16LeStringLiteral("Segoe UI");
+
+const Source = extern struct {
+    table: *const [8]*const anyopaque = &methods,
+    text: [*]const u16,
+    len: u32,
+    locale: [*:0]const u16,
+
+    const methods = [8]*const anyopaque{
+        &query, &count, &count, &after, &before, &direction, &localeAt, &numbers,
+    };
+
+    fn query(s: *Source, iid: *const c.GUID, out: *?*anyopaque) callconv(.winapi) i32 {
+        const known = same(iid, &iid_source) or same(iid, &iid_unknown);
+        out.* = if (known) s else null;
+        return if (known) 0 else @bitCast(@as(u32, 0x80004002));
+    }
+
+    fn count(_: *Source) callconv(.winapi) u32 {
+        return 1;
+    }
+
+    fn after(s: *Source, at: u32, text: *?[*]const u16, len: *u32) callconv(.winapi) i32 {
+        text.* = if (at < s.len) s.text + at else null;
+        len.* = s.len -| at;
+        return 0;
+    }
+
+    fn before(s: *Source, at: u32, text: *?[*]const u16, len: *u32) callconv(.winapi) i32 {
+        const inside = at > 0 and at <= s.len;
+        text.* = if (inside) s.text else null;
+        len.* = if (inside) at else 0;
+        return 0;
+    }
+
+    fn direction(_: *Source) callconv(.winapi) i32 {
+        return 0;
+    }
+
+    fn localeAt(s: *Source, at: u32, len: *u32, out: *?[*:0]const u16) callconv(.winapi) i32 {
+        len.* = s.len -| at;
+        out.* = s.locale;
+        return 0;
+    }
+
+    fn numbers(s: *Source, at: u32, len: *u32, out: *?*anyopaque) callconv(.winapi) i32 {
+        len.* = s.len -| at;
+        out.* = null;
+        return 0;
+    }
+};
+
+fn same(a: *const c.GUID, b: *const c.GUID) bool {
+    return std.mem.eql(u8, std.mem.asBytes(a), std.mem.asBytes(b));
+}
+
+pub const System = struct {
+    factory: *c.IDWriteFactory2,
+    collection: *c.IDWriteFontCollection,
+    mapper: *c.IDWriteFontFallback,
+    locale: [85:0]u16 = @splat(0),
+    pub fn init() error{Unavailable}!System {
+        var factory: ?*c.IDWriteFactory2 = null;
+        const made = c.DWriteCreateFactory(0, &iid_factory, @ptrCast(&factory));
+        if (!ok(made)) return error.Unavailable;
+        errdefer release(factory);
+        var collection: ?*c.IDWriteFontCollection = null;
+        const listed = call(factory.?, "GetSystemFontCollection", .{ &collection, 0 });
+        if (!ok(listed)) return error.Unavailable;
+        errdefer release(collection);
+        var mapper: ?*c.IDWriteFontFallback = null;
+        if (!ok(call(factory.?, "GetSystemFontFallback", .{&mapper}))) return error.Unavailable;
+        var s: System = .{ .factory = factory.?, .collection = collection.?, .mapper = mapper.? };
+        _ = c.GetUserDefaultLocaleName(&s.locale, s.locale.len);
+        return s;
+    }
+
+    pub fn deinit(s: *System) void {
+        release(s.mapper);
+        release(s.collection);
+        release(s.factory);
+    }
+
+    pub fn match(s: *const System, gpa: Allocator, family_name: []const u8, weight: u16, italic: bool) ?Resolved {
+        const name = std.unicode.utf8ToUtf16LeAllocZ(gpa, family_name) catch return null;
+        defer gpa.free(name);
+        var at: u32 = 0;
+        var exists: c.BOOL = 0;
+        const looked = call(s.collection, "FindFamilyName", .{ name.ptr, &at, &exists });
+        if (!ok(looked) or exists == 0) return null;
+        var family: ?*c.IDWriteFontFamily = null;
+        if (!ok(call(s.collection, "GetFontFamily", .{ at, &family }))) return null;
+        defer release(family);
+        var font: ?*c.IDWriteFont = null;
+        const slant: u32 = if (italic) 2 else 0;
+        const matched = call(family.?, "GetFirstMatchingFont", .{
+            weight,
+            5,
+            slant,
+            &font,
+        });
+        if (!ok(matched)) return null;
+        defer release(font);
+        return resolve(gpa, font.?);
+    }
+
+    pub fn map(s: *const System, gpa: Allocator, scalar: u21, weight: u16, italic: bool, family_name: []const u8) ?Resolved {
+        var bytes: [4]u8 = undefined;
+        const size = std.unicode.utf8Encode(scalar, &bytes) catch return null;
+        var wide: [2]u16 = undefined;
+        const n: u32 = @intCast(std.unicode.utf8ToUtf16Le(&wide, bytes[0..size]) catch return null);
+        var source: Source = .{ .text = &wide, .len = n, .locale = &s.locale };
+        var mapped: u32 = 0;
+        var font: ?*c.IDWriteFont = null;
+        var scale: f32 = 1;
+        const slant: u32 = if (italic) 2 else 0;
+        const base = std.unicode.utf8ToUtf16LeAllocZ(gpa, family_name) catch return null;
+        defer gpa.free(base);
+        const result = call(s.mapper, "MapCharacters", .{
+            &source,
+            0,
+            n,
+            s.collection,
+            if (base.len > 0) base.ptr else default_family,
+            weight,
+            slant,
+            5,
+            &mapped,
+            &font,
+            &scale,
+        });
+        if (!ok(result)) return null;
+        const chosen = font orelse return null;
+        defer release(chosen);
+        return resolve(gpa, chosen);
+    }
+};
+
+pub const Resolved = struct { path: [:0]u8, index: c_int };
+fn resolve(gpa: Allocator, font: *c.IDWriteFont) ?Resolved {
+    var face: ?*c.IDWriteFontFace = null;
+    if (!ok(call(font, "CreateFontFace", .{&face}))) return null;
+    defer release(face);
+    var count: u32 = 1;
+    var file: ?*c.IDWriteFontFile = null;
+    if (!ok(call(face.?, "GetFiles", .{ &count, &file }))) return null;
+    const one = file orelse return null;
+    defer release(one);
+    var key: ?*const anyopaque = null;
+    var size: u32 = 0;
+    if (!ok(call(one, "GetReferenceKey", .{ &key, &size }))) return null;
+    var loader: ?*c.IDWriteFontFileLoader = null;
+    if (!ok(call(one, "GetLoader", .{&loader}))) return null;
+    defer release(loader);
+    const local = com.query(c.IDWriteLocalFontFileLoader, loader.?, &iid_local) orelse return null;
+    defer release(local);
+    var length: u32 = 0;
+    if (!ok(call(local, "GetFilePathLengthFromKey", .{ key, size, &length })) or length == 0 or length >= 32768) return null;
+    const wide = gpa.alloc(u16, length + 1) catch return null;
+    defer gpa.free(wide);
+    if (!ok(call(local, "GetFilePathFromKey", .{ key, size, wide.ptr, length + 1 }))) return null;
+    const index: c_int = @intCast(call(face.?, "GetIndex", .{}));
+    const path = std.unicode.utf16LeToUtf8AllocZ(gpa, wide[0..length]) catch return null;
+    return .{ .path = path, .index = index };
+}

@@ -1,0 +1,575 @@
+const std = @import("std");
+pub const Color = [4]f32;
+pub fn rgb(r: u8, g: u8, b: u8) Color {
+    return rgba(r, g, b, 1);
+}
+pub fn rgba(r: u8, g: u8, b: u8, a: f32) Color {
+    return .{ unit(r), unit(g), unit(b), quantize(a) };
+}
+fn unit(v: u8) f32 {
+    return @as(f32, @floatFromInt(v)) / 255;
+}
+fn quantize(x: f32) f32 {
+    @setEvalBranchQuota(12000);
+    return @round(std.math.clamp(x, 0, 1) * 255) / 255;
+}
+pub fn hex(v: u24) Color {
+    return rgb(@truncate(v >> 16), @truncate(v >> 8), @truncate(v));
+}
+pub fn withAlpha(c: Color, alpha: f32) Color {
+    return .{ c[0], c[1], c[2], quantize(alpha) };
+}
+pub fn mix(a: Color, b: Color, t: f32) Color {
+    var c: Color = undefined;
+    for (&c, a, b) |*v, x, y| v.* = quantize(std.math.lerp(x, y, std.math.clamp(t, 0, 1)));
+    return c;
+}
+pub fn premul(c: Color) Color {
+    return .{ c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3] };
+}
+pub const Preset = enum {
+    spring_missive,
+    nebula,
+    graphite,
+    pub fn label(self: Preset) []const u8 {
+        return switch (self) {
+            .spring_missive => "FireFly",
+            .nebula => "Nebula Glass",
+            .graphite => "Graphite",
+        };
+    }
+};
+pub const Palette = struct {
+    preset: Preset,
+    dark: bool,
+    glass_level: f32 = 0.60,
+    wallpaper_blur: f32 = 0.25,
+    wallpaper_clarity: f32 = 0.50,
+    canvas: Color,
+    bg2: Color,
+    toolbar: Color,
+    toolbar_border: Color,
+    sidebar: Color,
+    sidebar_border: Color,
+    sidebar_control: Color,
+    sidebar_row_hover: Color,
+    sidebar_row_selected: Color,
+    surface: Color,
+    surface_raised: Color,
+    panel_opaque: Color,
+    surface_hover: Color,
+    surface_pressed: Color,
+    border: Color,
+    border_subtle: Color,
+    border_strong: Color,
+    text: Color,
+    text_muted: Color,
+    text_subtle: Color,
+    multiplier_text: Color,
+    icon_muted: Color,
+    accent: Color,
+    accent_fill: Color,
+    accent_fg: Color,
+    accent2: Color,
+    accent2_fill: Color,
+    primary: Color,
+    primary_fill: Color,
+    primary_fg: Color,
+    primary_hover: Color,
+    primary_pressed: Color,
+    message_surface: Color,
+    message_border: Color,
+    code_bg: Color,
+    code_border: Color,
+    success: Color,
+    warning: Color,
+    warning_fill: Color,
+    danger: Color,
+    info: Color,
+    terminal_bg: Color,
+    terminal_fg: Color,
+    shadow: Color,
+    ultra_grad: [3]Color,
+    focus_grad: [3]Color,
+    send_grad: [2]Color,
+    run_accent: Color,
+    ok_text: Color,
+    diff_add: Color,
+    diff_del: Color,
+    fail_accent: Color,
+    wait_accent: Color,
+    highlight_bg: Color,
+    accent_surface: Color = undefined,
+    success_surface: Color = undefined,
+    warning_surface: Color = undefined,
+    danger_surface: Color = undefined,
+    info_surface: Color = undefined,
+    focus: Color = undefined,
+    terminal_cursor: Color = undefined,
+    inline_code_fg: Color = undefined,
+    inline_code_bg: Color = undefined,
+    inline_code_border: Color = undefined,
+    trace_bar_bg: Color = undefined,
+    trace_bar_border: Color = undefined,
+};
+pub fn palette(preset: Preset, dark: bool) Palette {
+    var p = (if (dark) dark_palettes else light_palettes)[@backingInt(preset)];
+    const t: f32 = if (dark) 0.14 else 0.10;
+    p.accent_surface = mix(p.canvas, p.accent_fill, t);
+    p.success_surface = mix(p.canvas, p.success, t);
+    p.warning_surface = mix(p.canvas, p.warning_fill, t);
+    p.danger_surface = mix(p.canvas, p.danger, t);
+    p.info_surface = mix(p.canvas, p.info, t);
+    p.focus = withAlpha(p.accent, 0.75);
+    p.terminal_cursor = p.accent;
+    const code_tint = if (preset == .spring_missive)
+        (if (dark) rgb(79, 226, 205) else rgb(36, 179, 162))
+    else
+        p.accent;
+    const trace_tint = if (preset == .spring_missive and !dark) code_tint else p.run_accent;
+    p.inline_code_fg = if (preset == .spring_missive and dark) hex(0x84C6BD) else p.accent;
+    p.inline_code_bg = withAlpha(code_tint, if (dark) 0.11 else 0.095);
+    p.inline_code_border = withAlpha(code_tint, 0.22);
+    p.trace_bar_bg = withAlpha(trace_tint, if (dark) 0.08 else 0.065);
+    p.trace_bar_border = withAlpha(trace_tint, 0.16);
+    return p;
+}
+const dark_palettes = [3]Palette{
+    .{
+        .preset = .spring_missive,
+        .dark = true,
+        .canvas = hex(0x121626),
+        .bg2 = hex(0x161D32),
+        .toolbar = rgba(18, 23, 39, 0.78),
+        .toolbar_border = rgba(255, 255, 255, 0.08),
+        .sidebar = rgba(17, 22, 37, 0.88),
+        .sidebar_border = rgba(255, 255, 255, 0.075),
+        .sidebar_control = rgba(255, 255, 255, 0.055),
+        .sidebar_row_hover = rgba(255, 255, 255, 0.065),
+        .sidebar_row_selected = rgba(36, 143, 131, 0.12),
+        .surface = rgba(255, 255, 255, 0.05),
+        .surface_raised = rgba(255, 255, 255, 0.08),
+        .panel_opaque = hex(0x181E32),
+        .surface_hover = rgba(255, 255, 255, 0.095),
+        .surface_pressed = rgba(255, 255, 255, 0.14),
+        .border = rgba(255, 255, 255, 0.09),
+        .border_subtle = rgba(255, 255, 255, 0.055),
+        .border_strong = rgba(203, 178, 125, 0.18),
+        .text = hex(0xE1E1DC),
+        .text_muted = hex(0xB1BACD),
+        .text_subtle = hex(0xA1ADC4),
+        .multiplier_text = hex(0xA1ADC4),
+        .icon_muted = hex(0x9EA8BE),
+        .accent = hex(0x4AC2B2),
+        .accent_fill = hex(0x248F83),
+        .accent_fg = hex(0xFFFFFF),
+        .accent2 = hex(0xCBB27D),
+        .accent2_fill = hex(0xBA9F68),
+        .primary = hex(0x4AC2B2),
+        .primary_fill = hex(0x248F83),
+        .primary_fg = hex(0xFFFFFF),
+        .primary_hover = hex(0x2DA496),
+        .primary_pressed = hex(0x1D7A70),
+        .message_surface = rgba(36, 143, 131, 0.14),
+        .message_border = rgba(74, 194, 178, 0.22),
+        .code_bg = rgba(11, 14, 24, 0.72),
+        .code_border = rgba(255, 255, 255, 0.09),
+        .success = hex(0x4CC39B),
+        .warning = hex(0xDFBA78),
+        .warning_fill = hex(0xCCA561),
+        .danger = hex(0xDF7690),
+        .info = hex(0x8391E8),
+        .terminal_bg = rgba(10, 13, 22, 0.88),
+        .terminal_fg = hex(0xDFE5F2),
+        .shadow = rgba(0, 0, 0, 0.52),
+        .ultra_grad = .{ hex(0x7583DC), hex(0xD4859D), hex(0xCBB27D) },
+        .focus_grad = .{ hex(0x248F83), hex(0xCBB27D), hex(0x7583DC) },
+        .send_grad = .{ hex(0x1E8C80), hex(0x34A99B) },
+        .run_accent = hex(0x4AC2B2),
+        .ok_text = hex(0x4CC39B),
+        .diff_add = hex(0x4CC39B),
+        .diff_del = hex(0xDF7690),
+        .fail_accent = hex(0xDF7690),
+        .wait_accent = hex(0xDFBA78),
+        .highlight_bg = rgba(74, 194, 178, 0.13),
+    },
+    .{
+        .preset = .nebula,
+        .dark = true,
+        .canvas = hex(0x110E24),
+        .bg2 = hex(0x0C1426),
+        .toolbar = rgba(17, 14, 36, 0.30),
+        .toolbar_border = rgba(255, 255, 255, 0.10),
+        .sidebar = rgba(255, 255, 255, 0.055),
+        .sidebar_border = rgba(255, 255, 255, 0.10),
+        .sidebar_control = rgba(255, 255, 255, 0.06),
+        .sidebar_row_hover = rgba(255, 255, 255, 0.10),
+        .sidebar_row_selected = rgba(255, 255, 255, 0.09),
+        .surface = rgba(255, 255, 255, 0.06),
+        .surface_raised = rgba(255, 255, 255, 0.09),
+        .panel_opaque = rgb(20, 16, 44),
+        .surface_hover = rgba(255, 255, 255, 0.10),
+        .surface_pressed = rgba(255, 255, 255, 0.14),
+        .border = rgba(255, 255, 255, 0.10),
+        .border_subtle = rgba(255, 255, 255, 0.07),
+        .border_strong = rgba(255, 255, 255, 0.18),
+        .text = hex(0xE5E1F2),
+        .text_muted = hex(0xBBB3D4),
+        .text_subtle = hex(0xA59CBF),
+        .multiplier_text = hex(0xA59CBF),
+        .icon_muted = hex(0xB2A9CB),
+        .accent = hex(0x22D3EE),
+        .accent_fill = hex(0x22D3EE),
+        .accent_fg = hex(0xFFFFFF),
+        .accent2 = hex(0xF472B6),
+        .accent2_fill = hex(0xF472B6),
+        .primary = hex(0x8B5CF6),
+        .primary_fill = hex(0x8B5CF6),
+        .primary_fg = hex(0xFFFFFF),
+        .primary_hover = hex(0x9B72F8),
+        .primary_pressed = hex(0x7C3AED),
+        .message_surface = rgba(139, 92, 246, 0.28),
+        .message_border = rgba(255, 255, 255, 0.15),
+        .code_bg = rgba(8, 6, 20, 0.55),
+        .code_border = rgba(255, 255, 255, 0.10),
+        .success = hex(0x34D399),
+        .warning = hex(0xFBBF24),
+        .warning_fill = hex(0xFBBF24),
+        .danger = hex(0xFB7185),
+        .info = hex(0x22D3EE),
+        .terminal_bg = rgba(6, 5, 16, 0.78),
+        .terminal_fg = hex(0xC9D3EE),
+        .shadow = rgba(0, 0, 0, 0.65),
+        .ultra_grad = .{ hex(0x8B5CF6), hex(0xF472B6), hex(0xFBBF24) },
+        .focus_grad = .{ hex(0x8B5CF6), hex(0x22D3EE), hex(0xF472B6) },
+        .send_grad = .{ hex(0x8B5CF6), hex(0x22D3EE) },
+        .run_accent = hex(0x60A5FA),
+        .ok_text = hex(0x34D399),
+        .diff_add = hex(0x34D399),
+        .diff_del = hex(0xFB7185),
+        .fail_accent = hex(0xF87171),
+        .wait_accent = hex(0xFBBF24),
+        .highlight_bg = rgba(96, 165, 250, 0.16),
+    },
+    .{
+        .preset = .graphite,
+        .dark = true,
+        .canvas = hex(0x1E2026),
+        .bg2 = hex(0x111317),
+        .toolbar = hex(0x1B1D23),
+        .toolbar_border = rgba(255, 255, 255, 0.12),
+        .sidebar = hex(0x17191F),
+        .sidebar_border = rgba(255, 255, 255, 0.11),
+        .sidebar_control = rgba(255, 255, 255, 0.065),
+        .sidebar_row_hover = rgba(255, 255, 255, 0.06),
+        .sidebar_row_selected = hex(0x282B33),
+        .surface = hex(0x24272F),
+        .surface_raised = hex(0x2C2F38),
+        .panel_opaque = hex(0x22252C),
+        .surface_hover = hex(0x30343E),
+        .surface_pressed = hex(0x353944),
+        .border = rgba(255, 255, 255, 0.105),
+        .border_subtle = rgba(255, 255, 255, 0.062),
+        .border_strong = rgba(255, 255, 255, 0.19),
+        .text = hex(0xEFF1F5),
+        .text_muted = hex(0xB6BCC7),
+        .text_subtle = hex(0xA2A8B5),
+        .multiplier_text = hex(0xA2A8B5),
+        .icon_muted = hex(0x9EA5B2),
+        .accent = hex(0xD8DCE4),
+        .accent_fill = hex(0xBCC2CE),
+        .accent_fg = hex(0x15171C),
+        .accent2 = hex(0xA5ACB8),
+        .accent2_fill = hex(0x8B929F),
+        .primary = hex(0xEFF1F5),
+        .primary_fill = hex(0xE6E9EF),
+        .primary_fg = hex(0x16181D),
+        .primary_hover = hex(0xF7F8FA),
+        .primary_pressed = hex(0xD4D8E0),
+        .message_surface = hex(0x2A2D36),
+        .message_border = rgba(255, 255, 255, 0.12),
+        .code_bg = hex(0x16181D),
+        .code_border = rgba(255, 255, 255, 0.09),
+        .success = hex(0x6EC6A2),
+        .warning = hex(0xD6B66F),
+        .warning_fill = hex(0xC4A255),
+        .danger = hex(0xDB8D89),
+        .info = hex(0xA6B7CC),
+        .terminal_bg = hex(0x13151A),
+        .terminal_fg = hex(0xE7EAEF),
+        .shadow = rgba(0, 0, 0, 0.50),
+        .ultra_grad = .{ hex(0x78808F), hex(0xCBB073), hex(0xE5E8EE) },
+        .focus_grad = .{ hex(0x7B8290), hex(0xD8DCE4), hex(0x585E6B) },
+        .send_grad = .{ hex(0x383C46), hex(0x4F5563) },
+        .run_accent = hex(0xA5B4C8),
+        .ok_text = hex(0x6FBF9A),
+        .diff_add = hex(0x6FBF9A),
+        .diff_del = hex(0xD88A86),
+        .fail_accent = hex(0xD88A86),
+        .wait_accent = hex(0xD4B46A),
+        .highlight_bg = rgba(255, 255, 255, 0.09),
+    },
+};
+const light_palettes = [3]Palette{
+    .{
+        .preset = .spring_missive,
+        .dark = false,
+        .canvas = hex(0xFCFBF8),
+        .bg2 = hex(0xF3F1EA),
+        .toolbar = rgba(248, 246, 240, 0.80),
+        .toolbar_border = rgba(214, 208, 194, 0.72),
+        .sidebar = hex(0xF3F1EA),
+        .sidebar_border = rgba(214, 208, 194, 0.64),
+        .sidebar_control = rgba(252, 251, 247, 0.88),
+        .sidebar_row_hover = rgba(255, 255, 255, 0.68),
+        .sidebar_row_selected = hex(0xFFFFFF),
+        .surface = hex(0xF7F5EE),
+        .surface_raised = hex(0xFFFFFF),
+        .panel_opaque = hex(0xFAF8F2),
+        .surface_hover = hex(0xEDE9DE),
+        .surface_pressed = hex(0xE4DFD2),
+        .border = hex(0xDFDAD0),
+        .border_subtle = hex(0xECE8DE),
+        .border_strong = hex(0xC9C2B3),
+        .text = hex(0x2B303A),
+        .text_muted = hex(0x4D5666),
+        .text_subtle = hex(0x586273),
+        .multiplier_text = hex(0x586273),
+        .icon_muted = hex(0x566071),
+        .accent = hex(0x117A6D),
+        .accent_fill = hex(0x25A999),
+        .accent_fg = hex(0xFFFFFF),
+        .accent2 = hex(0x8B6320),
+        .accent2_fill = hex(0xE2C385),
+        .primary = hex(0x117A6D),
+        .primary_fill = hex(0x25A999),
+        .primary_fg = hex(0xFFFFFF),
+        .primary_hover = hex(0x1D9788),
+        .primary_pressed = hex(0x168275),
+        .message_surface = hex(0xE5FAF5),
+        .message_border = rgba(37, 169, 153, 0.28),
+        .code_bg = hex(0xFFFFFF),
+        .code_border = hex(0xE2DED2),
+        .success = hex(0x0F7B5A),
+        .warning = hex(0x94560A),
+        .warning_fill = hex(0xE2C385),
+        .danger = hex(0xBC3658),
+        .info = hex(0x4A59C4),
+        .terminal_bg = hex(0xFAF8F2),
+        .terminal_fg = hex(0x242A35),
+        .shadow = rgba(36, 42, 53, 0.11),
+        .ultra_grad = .{ hex(0x6F7EE8), hex(0xE48BA4), hex(0xE2C385) },
+        .focus_grad = .{ hex(0x25A999), hex(0xE2C385), hex(0x6F7EE8) },
+        .send_grad = .{ hex(0x22A494), hex(0x3CC7B5) },
+        .run_accent = hex(0x117A6D),
+        .ok_text = hex(0x0F7B5A),
+        .diff_add = hex(0x0F7B5A),
+        .diff_del = hex(0xBC3658),
+        .fail_accent = hex(0xBC3658),
+        .wait_accent = hex(0x94560A),
+        .highlight_bg = rgba(36, 179, 162, 0.11),
+    },
+    .{
+        .preset = .nebula,
+        .dark = false,
+        .canvas = hex(0xF4F1FF),
+        .bg2 = hex(0xEEF5FB),
+        .toolbar = rgba(255, 255, 255, 0.42),
+        .toolbar_border = rgba(34, 26, 82, 0.10),
+        .sidebar = rgba(255, 255, 255, 0.66),
+        .sidebar_border = rgba(34, 26, 82, 0.10),
+        .sidebar_control = rgba(34, 26, 82, 0.04),
+        .sidebar_row_hover = rgba(34, 26, 82, 0.06),
+        .sidebar_row_selected = rgba(255, 255, 255, 0.90),
+        .surface = rgba(255, 255, 255, 0.72),
+        .surface_raised = rgba(255, 255, 255, 0.90),
+        .panel_opaque = hex(0xF3F2F8),
+        .surface_hover = rgba(34, 26, 82, 0.06),
+        .surface_pressed = rgba(34, 26, 82, 0.10),
+        .border = rgba(34, 26, 82, 0.10),
+        .border_subtle = rgba(34, 26, 82, 0.06),
+        .border_strong = rgba(34, 26, 82, 0.16),
+        .text = hex(0x2A2541),
+        .text_muted = hex(0x504864),
+        .text_subtle = hex(0x5F5675),
+        .multiplier_text = hex(0x5F5675),
+        .icon_muted = hex(0x4F4970),
+        .accent = hex(0x0E7490),
+        .accent_fill = hex(0x0891B2),
+        .accent_fg = hex(0xFFFFFF),
+        .accent2 = hex(0xBE185D),
+        .accent2_fill = hex(0xDB2777),
+        .primary = hex(0x6D28D9),
+        .primary_fill = hex(0x7C3AED),
+        .primary_fg = hex(0xFFFFFF),
+        .primary_hover = hex(0x6D28D9),
+        .primary_pressed = hex(0x5B21B6),
+        .message_surface = rgba(124, 58, 237, 0.22),
+        .message_border = rgba(34, 26, 82, 0.11),
+        .code_bg = rgba(34, 26, 82, 0.05),
+        .code_border = rgba(34, 26, 82, 0.10),
+        .success = hex(0x047857),
+        .warning = hex(0x9A4A06),
+        .warning_fill = hex(0xF59E0B),
+        .danger = hex(0xBE123C),
+        .info = hex(0x0E7490),
+        .terminal_bg = rgba(250, 249, 255, 0.92),
+        .terminal_fg = hex(0x16203B),
+        .shadow = rgba(60, 44, 130, 0.21),
+        .ultra_grad = .{ hex(0x7C3AED), hex(0xDB2777), hex(0xF59E0B) },
+        .focus_grad = .{ hex(0x7C3AED), hex(0x0891B2), hex(0xDB2777) },
+        .send_grad = .{ hex(0x7C3AED), hex(0x0891B2) },
+        .run_accent = hex(0x2563EB),
+        .ok_text = hex(0x047857),
+        .diff_add = hex(0x047857),
+        .diff_del = hex(0xBE123C),
+        .fail_accent = hex(0xBE123C),
+        .wait_accent = hex(0x9A4A06),
+        .highlight_bg = rgba(37, 99, 235, 0.10),
+    },
+    .{
+        .preset = .graphite,
+        .dark = false,
+        .canvas = hex(0xF6F7F9),
+        .bg2 = hex(0xE4E7EC),
+        .toolbar = hex(0xF3F5F8),
+        .toolbar_border = rgba(255, 255, 255, 0.82),
+        .sidebar = hex(0xF0F2F5),
+        .sidebar_border = rgba(255, 255, 255, 0.78),
+        .sidebar_control = rgba(255, 255, 255, 0.68),
+        .sidebar_row_hover = rgba(255, 255, 255, 0.64),
+        .sidebar_row_selected = hex(0xFFFFFF),
+        .surface = hex(0xEEF0F4),
+        .surface_raised = hex(0xFFFFFF),
+        .panel_opaque = hex(0xF5F6F9),
+        .surface_hover = hex(0xE6E9EF),
+        .surface_pressed = hex(0xDCE0E8),
+        .border = rgba(22, 26, 34, 0.095),
+        .border_subtle = rgba(22, 26, 34, 0.055),
+        .border_strong = rgba(22, 26, 34, 0.165),
+        .text = hex(0x181A1F),
+        .text_muted = hex(0x383D46),
+        .text_subtle = hex(0x474C56),
+        .multiplier_text = hex(0x474C56),
+        .icon_muted = hex(0x474D57),
+        .accent = hex(0x242830),
+        .accent_fill = hex(0x343944),
+        .accent_fg = hex(0xFFFFFF),
+        .accent2 = hex(0x484E58),
+        .accent2_fill = hex(0x636A76),
+        .primary = hex(0x1B1D22),
+        .primary_fill = hex(0x23262D),
+        .primary_fg = hex(0xF5F7FA),
+        .primary_hover = hex(0x30343D),
+        .primary_pressed = hex(0x14161A),
+        .message_surface = hex(0xFFFFFF),
+        .message_border = rgba(255, 255, 255, 0.88),
+        .code_bg = hex(0xF3F5F8),
+        .code_border = rgba(22, 26, 34, 0.08),
+        .success = hex(0x225F48),
+        .warning = hex(0x6D551F),
+        .warning_fill = hex(0x937532),
+        .danger = hex(0x8B3F3C),
+        .info = hex(0x344152),
+        .terminal_bg = hex(0x1D1F24),
+        .terminal_fg = hex(0xE7EAEF),
+        .shadow = rgba(18, 24, 34, 0.09),
+        .ultra_grad = .{ hex(0x4A5362), hex(0x8C743E), hex(0x3B404B) },
+        .focus_grad = .{ hex(0x333842), hex(0x78808E), hex(0x23262D) },
+        .send_grad = .{ hex(0x202227), hex(0x333740) },
+        .run_accent = hex(0x3B4554),
+        .ok_text = hex(0x306A4F),
+        .diff_add = hex(0x306A4F),
+        .diff_del = hex(0x944743),
+        .fail_accent = hex(0x944743),
+        .wait_accent = hex(0x765D24),
+        .highlight_bg = rgba(47, 47, 47, 0.09),
+    },
+};
+pub fn glassTint(base: f32, level: f32) f32 {
+    const l = std.math.clamp(level, 0, 1);
+    if (l <= 0.005) return 1;
+    if (l <= 0.6) return std.math.lerp(@as(f32, 1), base, l / 0.6);
+    return std.math.lerp(base, @min(base, @max(base * 0.25, 0.04)), (l - 0.6) / 0.4);
+}
+pub fn glassClarity(base: f32, level: f32) f32 {
+    const l = std.math.clamp(level, 0, 1);
+    if (l <= 0.005) return 0;
+    if (l <= 0.6) return std.math.lerp(@min(base, 0.08), base, l / 0.6);
+    return std.math.lerp(base, @min(0.8, @max(base + 0.26, 0.72)), (l - 0.6) / 0.4);
+}
+pub fn glassBlur(base: f32, level: f32) f32 {
+    const l = std.math.clamp(level, 0, 1);
+    if (l <= 0.005) return 0;
+    return base * (if (l <= 0.6) 0.45 + 0.55 * l / 0.6 else 1 - 0.15 * (l - 0.6) / 0.4);
+}
+pub const GlassMaterial = struct {
+    tint: Color,
+    lens: [4]f32,
+    tone: [4]f32,
+    blur: f32,
+    sheen: Color,
+};
+fn paneTone(levels: [3]f32, clarity: f32, weight: f32) f32 {
+    const value = if (clarity <= 0.5) std.math.lerp(levels[0], levels[1], clarity * 2) else std.math.lerp(levels[1], levels[2], 2 * clarity - 1);
+    return std.math.lerp(levels[0], value, weight);
+}
+/// Regular Liquid Glass settings sheet. The shader takes device pixels.
+pub fn settingsGlass(p: Palette, short_px: f32, scale: f32) GlassMaterial {
+    const l = std.math.clamp(p.glass_level, 0, 1);
+    // Lens tone mapping and the modal scrim contribute to the final veil.
+    // At 75% transparency this leaves a little backdrop color in a light sheet.
+    const base: f32 = if (p.dark) 0.84 else 0.835;
+    const veil = if (l <= 0.6) std.math.lerp(@as(f32, 1), base, l / 0.6) else base - 0.09 * (l - 0.6) / 0.4;
+    const tint = withAlpha(if (p.dark) p.panel_opaque else mix(p.panel_opaque, hex(0xffffff), 0.32), veil);
+    const sheen_alpha = quantize(quantize(if (p.dark) 0.036 else 0.22) * 0.55);
+    const sheen_scale = if (l <= 0.6) l / 0.6 else 1 + 0.18 * (l - 0.6) / 0.4;
+    return regularGlass(p, short_px, scale, tint, 0.42, rgba(255, 255, 255, sheen_alpha * sheen_scale));
+}
+
+/// Regular lens shared by the settings sheet, dropdowns and popovers.
+pub fn regularGlass(p: Palette, short_px: f32, scale: f32, tint: Color, clarity: f32, sheen: Color) GlassMaterial {
+    const m = short_px / scale;
+    const t = std.math.clamp((m - 100) / 100, 0, 1);
+    const weight = t * t * (3 - 2 * t);
+    const k = glassClarity(clarity, p.glass_level);
+    const bezel = @min(paneTone(.{ 36, 48, 48 }, k, weight), m / 2) * scale;
+    return .{
+        .tint = tint,
+        .lens = .{ bezel, 1.6 * bezel, paneTone(.{ 0.35, 0.5, 0.5 }, k, weight), 1 },
+        .tone = if (p.dark) .{ paneTone(.{ 0.15, 0.15, 0.1 }, k, weight), paneTone(.{ 0.51, 0.6, 0.85 }, k, weight), 2, 2.2 } else .{ paneTone(.{ 0.541, 0.35, 0.2 }, k, weight), 1, 1.2, 1 },
+        .blur = glassBlur(std.math.clamp(m * 0.10, 3, 20), p.glass_level) * scale,
+        .sheen = sheen,
+    };
+}
+fn bezier(t: f32, a: f32, b: f32) f32 {
+    const u = 1 - t;
+    return 3 * u * u * t * a + 3 * u * t * t * b + t * t * t;
+}
+pub fn cubicBezier(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) f32 {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    var lo: f32 = 0;
+    var hi: f32 = 1;
+    for (0..22) |_| {
+        const t = (lo + hi) * 0.5;
+        if (bezier(t, x1, x2) < x) lo = t else hi = t;
+    }
+    return bezier((lo + hi) * 0.5, y1, y2);
+}
+pub fn themeWaveEase(x: f32) f32 {
+    return cubicBezier(x, 0.22, 0.85, 0.32, 1);
+}
+test "six complete palettes, alpha, calibrated glass and wave easing" {
+    for ([_]Preset{ .spring_missive, .nebula, .graphite }) |id| for ([_]bool{ false, true }) |dark| {
+        const p = palette(id, dark);
+        inline for (@typeInfo(Palette).@"struct".field_names) |field| {
+            if (@TypeOf(@field(p, field)) == Color) try std.testing.expect(@field(p, field)[3] > 0);
+        }
+        try std.testing.expectEqual(p.accent, p.terminal_cursor);
+    };
+    try std.testing.expectEqual(hex(0x121626), palette(.spring_missive, true).canvas);
+    try std.testing.expectEqual(Color{ 0.5, 0.25, 0, 0.5 }, premul(.{ 1, 0.5, 0, 0.5 }));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.42), glassClarity(0.42, 0.6), 0.0001);
+    try std.testing.expect(themeWaveEase(0.5) > 0.85 and themeWaveEase(1) == 1);
+}

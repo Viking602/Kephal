@@ -1,0 +1,654 @@
+const std = @import("std");
+const root = @import("desktop.zig");
+const D = root.Desktop;
+const wb = root.wb;
+const st = root.settings;
+const p = root.app.protocol;
+const data = @import("desktop_data.zig");
+const native = @import("desktop_native.zig");
+const Str = root.Str;
+const same = wb.same;
+pub fn attach(d: *D, path: Str) !void {
+    if (d.work.compose.current == null) return error.NoActiveComposer;
+    const stat = try std.Io.Dir.cwd().statFile(d.io, path, .{});
+    try d.work.compose.addAttachment(.{ .path = path, .name = std.fs.path.basename(path), .sizeBytes = @intCast(stat.size) });
+    d.c.requestFrame();
+}
+fn projectSelect(d: *D, id: Str) !void {
+    if (d.store.snapshot) |snap| for (snap.value.Threads orelse &.{}) |thread| if (same(thread.ProjectID, id) and !thread.Archived) return d.select(id, thread.ID);
+    try d.select(id, "");
+}
+fn restart(d: *D) !void {
+    if (d.restarting) return;
+    try d.rpc("shutdown", null);
+    d.restarting = true;
+    d.c.requestFrame();
+}
+fn appearance(d: *D, preset: ?root.ui.theme.Preset, dark: ?bool, origin: wb.Point) void {
+    if (preset) |v| d.prefs.value.Theme = switch (v) {
+        .spring_missive => "spring-missive",
+        .nebula => "nebula-glass",
+        .graphite => "graphite",
+    };
+    if (dark) |v| d.prefs.value.Appearance = if (v) "dark" else "light";
+    d.wave_origin = origin;
+    d.changed();
+}
+pub fn setAppearance(d: *D, mode: root.app.prefs.AppearanceMode) void {
+    d.prefs.value.Appearance = @tagName(mode);
+    d.refreshSystemAppearance();
+    d.wave_origin = d.c.pointer;
+    d.changed();
+}
+
+fn runtimeId(name: Str) !Str {
+    const id = p.canonicalRuntimeId(name);
+    return if (id.len != 0) id else error.UnknownRuntime;
+}
+fn favorite(d: *D, m: wb.Model, enabled: ?bool) !void {
+    const a = d.prefs.arena.allocator();
+    if (d.prefs.value.FavoriteModels == null) d.prefs.value.FavoriteModels = .{};
+    const map = &d.prefs.value.FavoriteModels.?.map;
+    const key = try std.json.Stringify.valueAlloc(a, m, .{});
+    const set = enabled orelse !(map.get(key) orelse false);
+    if (set) {
+        try map.put(a, key, true);
+        try d.work.compose.favorites.put(d.a, wb.composer.modelKey(m), {});
+    } else {
+        _ = map.swapRemove(key);
+        _ = d.work.compose.favorites.remove(wb.composer.modelKey(m));
+    }
+    d.changed();
+}
+fn workspaceRoot(d: *D) !Str {
+    const snap = (d.store.snapshot orelse return error.NoActiveProject).value;
+    for (snap.Threads orelse &.{}) |thread| {
+        if (same(thread.ID, d.store.active_thread) and thread.Worktree.len != 0) return thread.Worktree;
+    }
+    for (snap.Projects orelse &.{}) |project| {
+        if (same(project.ID, d.store.active_project) and project.Path.len != 0) return project.Path;
+    }
+    return error.NoActiveProject;
+}
+
+fn openChatLink(d: *D, url: Str) !void {
+    const raw = wb.markdown_view.fileTarget(url) orelse return native.openLink(d.a, url);
+    const a = d.c.temp();
+    const root_path = try workspaceRoot(d);
+    var decoded: Str = std.Uri.percentDecodeInPlace(try a.dupe(u8, raw));
+    if (std.ascii.startsWithIgnoreCase(url, "file://")) {
+        if (decoded.len > 3 and decoded[0] == '/' and decoded[2] == ':') {
+            decoded = decoded[1..];
+        } else if (decoded.len > 0 and decoded[0] != '/') {
+            decoded = try std.mem.concat(a, u8, &.{ "//", decoded });
+        }
+    }
+    const path = try std.fs.path.relativeAlloc(a, root_path, null, root_path, decoded);
+    for (path) |*ch| if (ch.* == '\\') {
+        ch.* = '/';
+    };
+    if (path.len == 0 or std.fs.path.isAbsolute(path) or same(path, "..") or std.mem.startsWith(u8, path, "../")) return error.FileOutsideWorkspace;
+    var first: usize = 0;
+    var last: usize = 0;
+    if (std.mem.indexOf(u8, url, "#L")) |i| {
+        var range = std.mem.splitScalar(u8, url[i + 2 ..], '-');
+        first = std.fmt.parseInt(usize, range.first(), 10) catch 0;
+        last = if (range.next()) |end| std.fmt.parseInt(usize, std.mem.trimStart(u8, end, "L"), 10) catch first else first;
+    }
+    d.pane.tab = .files;
+    d.prefs.value.WorkspacePage = @backingInt(d.pane.tab);
+    if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
+    d.changed();
+    if (same(d.pane.files.path, path)) {
+        d.pane.files.revealLines(first, last);
+        return;
+    }
+    const ticket = try d.submit("file", p.FileParams{ .ThreadID = d.store.active_thread, .ProjectID = d.store.active_project, .Path = path });
+    d.citation = .{ .ticket = ticket, .first = first, .last = last };
+}
+
+pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
+    d.c.requestFrame();
+    const pref = &d.prefs.value;
+    switch (action) {
+        .select_project => |id| try projectSelect(d, id),
+        .select_thread => |v| {
+            try d.switchMode(.chat);
+            try d.select(v.project, v.thread);
+        },
+        .new_thread => |id| {
+            try d.switchMode(.chat);
+            if (id.len == 0) try d.modal.showProjectPicker() else try d.createThread(id);
+        },
+        .rename_thread => |v| try d.rpc("thread.rename", v),
+        .archive_thread => |v| try d.rpc("thread.archive", v),
+        .delete_thread => |v| try d.rpc("thread.delete", v),
+        .send_message => |v| try d.send(d.store.active_project, v, false),
+        .steer_run => |v| try d.send(d.store.active_project, v, true),
+        .cancel_run => |v| try d.rpc("run.cancel", v),
+        .select_model => |v| {
+            const rt = try runtimeId(v.runtime);
+            if (d.store.active_thread.len != 0) try d.rpc("thread.config", .{ .ThreadID = d.store.active_thread, .Runtime = rt, .Model = v.model });
+            pref.LastRuntime = rt;
+            pref.LastModel = try d.own(v.model);
+            pref.LastProvider = try d.own(v.provider);
+            d.changed();
+        },
+        .set_favorite_model => |v| try favorite(d, v.model, v.favorite),
+        .select_effort => |v| {
+            if (d.store.active_thread.len != 0) try d.rpc("thread.config", p.ThreadConfigParams{ .ThreadID = d.store.active_thread, .Effort = v });
+            pref.LastEffort = try d.own(v);
+            d.changed();
+        },
+        .decide_approval, .answer_ask_user => |v| try d.rpc("approval.decide", v),
+        .open_settings => try d.settingsTab(.appearance),
+        .open_command_palette => try d.modal.showPalette(),
+        .open_project_picker => try d.modal.showProjectPicker(),
+        .toggle_theme_dark => |pt| appearance(d, null, !d.c.palette.dark, pt),
+        .switch_theme_preset => |v| appearance(d, v, null, d.c.pointer),
+        .set_cli_mode => |cli| try d.setCLIMode(cli),
+        .cli_spawn => |v| {
+            try d.rpc("tern.spawn", .{ .project_id = v.project_id, .agent_kind = v.agent, .initial_prompt = if (v.prompt.len != 0) v.prompt else null });
+            d.work.cli_composing = false;
+        },
+        .cli_select_tab => |id| {
+            d.work.cli_composing = false;
+            try d.setActiveCliBlock(id);
+            d.changed();
+            if (d.worker != null) try d.rpc("tern.focus", .{ .block_id = id });
+            try data.syncTerminal(d);
+        },
+        .cli_close_tab => |id| {
+            try d.rpc("tern.close", .{ .block_id = id });
+            if (same(d.work.active_cli_block, id)) {
+                const fallback = for (d.work.cli_tabs) |tab| {
+                    if (!same(tab.block_id, id)) break tab.block_id;
+                } else "";
+                try d.setActiveCliBlock(fallback);
+                d.work.cli_composing = fallback.len == 0;
+                try data.syncTerminal(d);
+            }
+        },
+        .cli_reopen_tab => |id| try d.rpc("tern.reopen", .{ .block_id = id }),
+        .open_terminal_settings => try d.settingsTab(.cli_terminal),
+        .toggle_drawer => try d.toggleDrawer(),
+        .open_changes => {
+            d.pane.tab = .changes;
+            pref.WorkspacePage = @backingInt(d.pane.tab);
+            if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
+            d.changed();
+        },
+        .toggle_workspace_pane => try d.togglePane(),
+        .switch_studio_mode => |v| try d.switchMode(v),
+        .refresh_quotas => try d.rpc("providers.quotas", p.ProviderQuotasParams{ .force = true }),
+        .restart_daemon => try restart(d),
+        .minimize, .maximize, .close => if (d.window) |wnd| wnd.caption(switch (action) {
+            .minimize => .minimize,
+            .maximize => .maximize,
+            else => .close,
+        }),
+        .copy_text => |s| if (d.c.clipboard) |cb| {
+            try cb.write(cb.context, s);
+            d.noticeKind(.success, d.work.tr("Copied", "已复制"));
+        },
+        .open_link => |s| try openChatLink(d, s),
+        .pick_attachments => if (try native.selectPath(d.a, d.window, .file)) |path| {
+            defer d.a.free(path);
+            try attach(d, path);
+        },
+    }
+}
+fn editableSettings(d: *D) !std.json.Value {
+    const bytes = d.catalog.settings_json orelse return error.SettingsNotLoaded;
+    const response = try std.json.parseFromSliceLeaky(struct { settings: std.json.Value }, d.c.temp(), bytes, p.parse_options);
+    if (response.settings != .object) return error.InvalidSettings;
+    return response.settings;
+}
+fn saveSettings(d: *D, settings: std.json.Value) !void {
+    // Keep consecutive edits together while earlier saves are still on the worker.
+    const copy = try std.json.Stringify.valueAlloc(d.a, .{ .settings = settings }, .{});
+    errdefer d.a.free(copy);
+    if (d.catalog.cli_save_ticket != null) {
+        d.catalog.deferred_settings_save = true;
+    } else {
+        d.catalog.settings_ticket = try d.submit("settings.save", settings);
+    }
+    d.catalog.replaceSettingsJson(d.a, copy);
+}
+
+/// A full settings write must carry the daemon-validated CLI section, including
+/// when Tern rejected the immediately preceding host change.
+pub fn resumeSettingsSave(d: *D, response: Str) !void {
+    const a = d.c.temp();
+    const confirmed = try std.json.parseFromSliceLeaky(struct { settings: std.json.Value }, a, response, p.parse_options);
+    var staged = try editableSettings(d);
+    if (confirmed.settings.object.get("cli_terminal")) |config| {
+        try staged.object.put(a, "cli_terminal", config);
+    } else _ = staged.object.orderedRemove("cli_terminal");
+    const ticket = d.catalog.cli_save_ticket;
+    d.catalog.cli_save_ticket = null;
+    errdefer d.catalog.cli_save_ticket = ticket;
+    try saveSettings(d, staged);
+    d.catalog.deferred_settings_save = false;
+}
+fn runtimeForDefault(d: *D, choice: st.ModelChoice) !st.RuntimeDefault {
+    // A custom catalog can advertise a qualified model through several agents.
+    // Only an unambiguous binding is safe without an explicit runtime choice.
+    var found: ?st.RuntimeDefault = null;
+    for (d.catalog.runtimes) |rt| {
+        for (rt.Models orelse &.{}) |model| {
+            if (model.custom_provider_id.len == 0 or !std.ascii.eqlIgnoreCase(model.custom_provider_id, choice.provider)) continue;
+            if (!same(model.id, choice.model) and !same(model.resolved_id, choice.model)) continue;
+            const id = try runtimeId(wb.fallback(rt.ID, rt.Name));
+            if (found) |prev| {
+                if (!same(id, prev.runtime)) return error.SelectRuntimeForProvider;
+            }
+            found = .{ .runtime = id, .model = model.id, .effort = choice.effort };
+        }
+    }
+    if (found) |selection| return selection;
+    if (d.store.settings) |state| {
+        for (state.value.settings.model_providers orelse &.{}) |provider| {
+            if (std.ascii.eqlIgnoreCase(provider.id, choice.provider)) return error.SelectRuntimeForProvider;
+        }
+    }
+    return .{ .runtime = try runtimeId(choice.provider), .model = choice.model, .effort = choice.effort };
+}
+
+pub fn saveRuntime(d: *D, v: st.RuntimeDefault) !void {
+    const rt = try runtimeId(v.runtime);
+    var snapshot = try editableSettings(d);
+    const a = d.c.temp();
+    var runtimes = snapshot.object.get("runtimes") orelse .null;
+    if (runtimes == .null) runtimes = .{ .object = .empty };
+    if (runtimes != .object) return error.InvalidSettings;
+    var config = runtimes.object.get(rt) orelse std.json.Value{ .object = .empty };
+    if (config != .object) return error.InvalidSettings;
+    try config.object.put(a, "model", .{ .string = v.model });
+    try config.object.put(a, "effort", .{ .string = v.effort });
+    try runtimes.object.put(a, rt, config);
+    try snapshot.object.put(a, "runtimes", runtimes);
+    try saveSettings(d, snapshot);
+}
+fn jsonValue(a: std.mem.Allocator, value: anytype) !std.json.Value {
+    const bytes = try std.json.Stringify.valueAlloc(a, value, .{ .emit_null_optional_fields = false });
+    return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, p.parse_options);
+}
+
+fn entryIndex(items: []const std.json.Value, id: Str) ?usize {
+    for (items, 0..) |entry, i| {
+        if (entry != .object) continue;
+        const key = entry.object.get("id") orelse continue;
+        if (key == .string and same(key.string, id)) return i;
+    }
+    return null;
+}
+
+fn mergeFields(a: std.mem.Allocator, entry: *std.json.Value, patch: std.json.Value) !void {
+    var fields = patch.object.iterator();
+    while (fields.next()) |field| try entry.object.put(a, field.key_ptr.*, field.value_ptr.*);
+}
+
+fn saveSettingsSection(d: *D, key: Str, value: anytype) !void {
+    const a = d.c.temp();
+    var settings = try editableSettings(d);
+    var section = settings.object.get(key) orelse .null;
+    if (section == .null) section = .{ .object = .empty };
+    if (section != .object) return error.InvalidSettings;
+    try mergeFields(a, &section, try jsonValue(a, value));
+    try settings.object.put(a, key, section);
+    try saveSettings(d, settings);
+}
+
+fn providerList(a: std.mem.Allocator, settings: std.json.Value) !std.json.Value {
+    const providers = settings.object.get("model_providers") orelse .null;
+    return switch (providers) {
+        .null => .{ .array = std.json.Array.init(a) },
+        .array => providers,
+        else => error.InvalidSettings,
+    };
+}
+
+pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
+    if (v.id.len == 0) return error.ProviderIdRequired;
+    var snapshot = try editableSettings(d);
+    const a = d.c.temp();
+    var providers = try providerList(a, snapshot);
+    var patch = try jsonValue(a, v);
+    const index = entryIndex(providers.array.items, v.id);
+    var entry: std.json.Value = if (index) |i| providers.array.items[i] else .{ .object = .empty };
+    const staged = if (same(d.catalog.fetched_provider, v.id)) d.catalog.fetched_json else null;
+    if (patch.object.get("models") orelse staged) |models| {
+        if (models != .array) return error.InvalidModels;
+        var merged = std.json.Array.init(a);
+        for (models.array.items) |model| {
+            const key = model.object.get("id").?.string;
+            var row: std.json.Value = .{ .object = .empty };
+            // Preserve extensions attached to model records from both sources.
+            for ([_]?std.json.Value{ staged, entry.object.get("models") }) |source| {
+                if (source) |list| {
+                    if (list == .array) {
+                        if (entryIndex(list.array.items, key)) |i| try mergeFields(a, &row, list.array.items[i]);
+                    }
+                }
+            }
+            try mergeFields(a, &row, model);
+            try merged.append(row);
+        }
+        try patch.object.put(a, "models", .{ .array = merged });
+    }
+    try mergeFields(a, &entry, patch);
+    if (index) |i| providers.array.items[i] = entry else try providers.array.append(entry);
+    try snapshot.object.put(a, "model_providers", providers);
+    try saveSettings(d, snapshot);
+    d.catalog.clearProviderDraft(v.id);
+}
+
+pub fn deleteProvider(d: *D, id: Str) !void {
+    var snapshot = try editableSettings(d);
+    var providers = try providerList(d.c.temp(), snapshot);
+    const i = entryIndex(providers.array.items, id) orelse return error.ProviderNotFound;
+    _ = providers.array.orderedRemove(i);
+    try snapshot.object.put(d.c.temp(), "model_providers", providers);
+    try saveSettings(d, snapshot);
+    d.catalog.clearProviderDraft(id);
+}
+
+pub fn testProviderConnection(d: *D, cfg: p.ProviderConfig, test_model: Str) !void {
+    try d.rpc("providers.test_connection", p.TestProviderConnectionParams{ .api = cfg.api, .base_url = cfg.base_url, .api_key = cfg.api_key, .headers = cfg.headers, .test_model = test_model });
+}
+
+pub fn fetchProviderModels(d: *D, cfg: p.ProviderConfig) !void {
+    const copy = try d.a.dupe(u8, cfg.id);
+    errdefer d.a.free(copy);
+    d.catalog.fetch_ticket = try d.submit("providers.fetch_models", p.FetchProviderModelsParams{ .api = cfg.api, .base_url = cfg.base_url, .api_key = cfg.api_key, .headers = cfg.headers });
+    if (d.catalog.fetch_id) |old| d.a.free(old);
+    d.catalog.fetch_id = copy;
+}
+
+pub fn refreshCliTerminal(d: *D) !void {
+    try d.rpc("tern.config.get", .{ .force = true });
+}
+
+pub fn saveCliTerminal(d: *D, config: p.CliTerminal) !void {
+    d.catalog.cli_save_ticket = try d.submit("tern.config.save", config);
+}
+
+/// Views can emit any of these tags on SettingsAction. Keep RPC construction
+/// and preference writes in the desktop dispatch path.
+pub const SettingsCommand = union(enum) {
+    set_appearance: root.app.prefs.AppearanceMode,
+    refresh_cli_terminal,
+    save_cli_terminal: p.CliTerminal,
+    provider_save: p.ProviderConfig,
+    provider_delete: Str,
+    provider_test_connection: p.ProviderConfig,
+    provider_fetch_models: p.ProviderConfig,
+};
+
+pub fn settingsCommand(d: *D, action: SettingsCommand) !void {
+    switch (action) {
+        .set_appearance => |mode| setAppearance(d, mode),
+        .refresh_cli_terminal => try refreshCliTerminal(d),
+        .save_cli_terminal => |config| try saveCliTerminal(d, config),
+        .provider_save => |config| try saveProvider(d, config),
+        .provider_delete => |id| try deleteProvider(d, id),
+        .provider_test_connection => |config| try testProviderConnection(d, config, ""),
+        .provider_fetch_models => |config| try fetchProviderModels(d, config),
+    }
+}
+fn command(d: *D, name: Str) !void {
+    if (same(name, "search_threads")) {
+        d.work.side.showSearch();
+        d.c.requestFrame();
+        return;
+    }
+    if (same(name, "new_session")) try workAction(d, .{ .new_thread = d.store.active_project }) else if (same(name, "open_project")) try d.modal.showProjectPicker() else if (same(name, "open_settings")) try d.settingsTab(.appearance) else if (same(name, "toggle_sidebar")) d.work.side.mode = if (d.work.side.mode == .hidden) .expanded else .hidden else if (same(name, "workspace_dock")) {
+        d.work.workspace_bottom = !d.work.workspace_bottom;
+        d.prefs.value.WorkspaceBottom = d.work.workspace_bottom;
+        d.changed();
+        if (!d.work.workspace_open) try d.togglePane();
+    } else if (std.meta.stringToEnum(wb.StudioMode, name)) |mode| try workAction(d, .{ .switch_studio_mode = mode });
+}
+pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
+    d.c.requestFrame();
+    const pref = &d.prefs.value;
+    switch (action) {
+        .close_settings => d.modal.open = false,
+        .close_palette => d.modal.palette.open = false,
+        .close_project_picker => d.modal.picker.open = false,
+        .select_tab => |tab| try d.settingsTab(tab),
+        .set_theme_preset => |v| appearance(d, v, null, d.c.pointer),
+        .set_dark_mode => |v| appearance(d, null, v, d.c.pointer),
+        .set_glass_transparency => |v| pref.GlassTransparency = v,
+        .set_wallpaper => |s| pref.Wallpaper = try d.own(s),
+        .choose_wallpaper_file => if (try native.selectPath(d.a, d.window, .file)) |s| {
+            defer d.a.free(s);
+            pref.Wallpaper = try d.own(s);
+        },
+        .set_wallpaper_fit => |s| pref.WallpaperFit = try d.own(s),
+        .set_wallpaper_blur => |v| pref.WallpaperBlur = v,
+        .set_wallpaper_clarity => |v| pref.WallpaperTextClarity = v,
+        .set_language => |v| pref.Language = if (v == .en) "en" else "zh-Hans",
+        .set_reduce_motion => |v| pref.ReduceMotion = v,
+        .set_chat_font_size => |v| pref.ChatFontSize = v,
+        .set_ui_font => |v| pref.UIFont = try d.own(v),
+        .set_code_font => |v| pref.CodeFont = try d.own(v),
+        .set_diff_split => |v| {
+            pref.DiffSplit = v;
+            d.pane.files.split = v;
+        },
+        .set_title_generator => |v| return saveSettingsSection(d, "title_generator", v),
+        .set_notifications => |v| return saveSettingsSection(d, "notifications", v),
+        .test_notification => return d.noticeKind(.info, d.modal.local("Test notification sent", "已发送测试通知")),
+        .refresh_runtimes => return d.rpc("probe", .{ .Force = true }),
+        .open_releases => return native.openLink(d.a, "https://github.com/Viking602/Kephal/releases"),
+        .check_updates => {
+            // Daemons with updater.check include an updater object in settings.get.
+            const settings = editableSettings(d) catch return data.showUpdateHint(d);
+            if ((settings.object.get("updater") orelse .null) != .object) return data.showUpdateHint(d);
+            d.rpc("updater.check", .{ .Force = true }) catch return data.showUpdateHint(d);
+            return d.noticeKind(.info, d.modal.local("Checking GitHub Releases…", "正在检查 GitHub Releases…"));
+        },
+        .runtime_login => |s| return d.rpc("runtime.auth.login", .{ .Runtime = s }),
+        .runtime_logout => |s| return d.rpc("runtime.auth.logout", .{ .Runtime = s }),
+        .runtime_install => |s| return d.rpc("runtime.install", .{ .Runtime = s }),
+        .runtime_set_default => |v| {
+            try saveRuntime(d, v);
+            if (!v.make_default) return;
+            pref.LastRuntime = try runtimeId(v.runtime);
+            pref.LastModel = try d.own(v.model);
+            pref.LastEffort = try d.own(v.effort);
+        },
+        .storage_maintain => return d.rpc("storage.maintain", p.StorageMaintainParams{ .PruneNonTaskSnapshots = true, .CompactLegacyTimelines = true, .RunAutoArchive = true, .RunNativeCacheGC = true }),
+        .restart_backend_daemon => return restart(d),
+        .refresh_usage => {
+            try d.rpc("usage.stats", null);
+            return d.rpc("providers.quotas", .{ .force = true });
+        },
+        .reset_codex_quota => {
+            const state = d.store.settings orelse return error.SettingsNotLoaded;
+            const account = state.value.codex_auth orelse return error.CodexLoginRequired;
+            var token: [16]u8 = undefined;
+            try d.io.randomSecure(&token);
+            const key = std.fmt.bytesToHex(token, .lower);
+            return d.rpc("codex.quota.reset", .{ .email = account.email, .workspace = account.workspace, .idempotency_key = &key });
+        },
+        .project_import, .project_create, .project_clone => {
+            const path = try native.selectPath(d.a, d.window, if (action == .project_create) .new_directory else .directory) orelse return;
+            defer d.a.free(path);
+            switch (action) {
+                .project_import => try d.rpc("project.import", .{ .Path = path }),
+                .project_create => try d.rpc("project.create", .{ .ParentDir = std.fs.path.dirname(path) orelse ".", .Name = std.fs.path.basename(path) }),
+                else => {
+                    const url = (try d.modal.editor(st.id("clone.url"), "", false)).text();
+                    if (url.len == 0) return error.EnterRepositoryURL;
+                    try d.rpc("project.clone", .{ .URL = url, .ParentDir = path });
+                },
+            }
+            return;
+        },
+        .project_pin => |v| return d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = v.id, .Pinned = v.enabled }),
+        .project_archive => |v| return d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = v.id, .Archived = v.enabled }),
+        .project_remove => |id| return d.rpc("project.remove", .{ .ProjectID = id }),
+        .extension_reload => return d.rpc("extensions.get", .{ .include_host = true }),
+        .extension_search_market => |v| return d.rpc("extensions.pi_market.search", .{ .query = v }),
+        .extension_probe => |key| {
+            for (d.modal.data.extensions.mcps orelse &.{}) |item| if (same(key, item.key)) return d.rpc("extensions.probe_mcp", item.config);
+            return error.ServerNotFound;
+        },
+        .extension_test_hook => |key| {
+            for (d.modal.data.extensions.hooks orelse &.{}) |item| if (same(key, item.key)) return d.rpc("extensions.test_hook", .{ .config = item.config });
+            return error.HookNotFound;
+        },
+        .automation_set_enabled => |v| {
+            if (pref.AutomationEnabled == null) pref.AutomationEnabled = .{};
+            try pref.AutomationEnabled.?.map.put(d.prefs.arena.allocator(), try d.own(v.id), v.enabled);
+        },
+        .relay_pair_start => return d.rpc("relay.pair.start", .{}),
+        .relay_invite_create => return d.rpc("relay.invite.create", .{}),
+        .relay_peer_revoke => |v| return d.rpc("relay.peer.revoke", .{ .peer_id = v }),
+        .set_terminal => |v| {
+            try v.apply(pref, d.prefs.arena.allocator());
+            d.pane.terminal.font_size = @floatFromInt(v.size);
+            if (d.work.cli_mode != v.cli_mode) try d.setCLIMode(v.cli_mode);
+        },
+        .select_model_default => |v| {
+            const rt = try runtimeForDefault(d, v);
+            try saveRuntime(d, rt);
+            pref.LastRuntime = rt.runtime;
+            pref.LastProvider = try d.own(v.provider);
+            pref.LastModel = try d.own(rt.model);
+            pref.LastEffort = try d.own(v.effort);
+        },
+        .toggle_favorite_model => |v| try favorite(d, .{ .model = v.model, .provider = v.provider, .runtime = pref.LastRuntime }, null),
+        .thread_unarchive => |v| return d.rpc("thread.unarchive", .{ .ThreadID = v }),
+        .thread_delete => |v| return d.rpc("thread.delete", .{ .ThreadID = v }),
+        .sandbox_save => |v| return d.rpc("sandbox.config.save", v),
+        .sandbox_test => |v| return d.rpc("sandbox.test", v),
+        .pick_project => |id| {
+            d.modal.picker.open = false;
+            return projectSelect(d, id);
+        },
+        .palette_execute => |target| {
+            d.modal.palette.open = false;
+            switch (target) {
+                .command => |cmd| try command(d, cmd),
+                .theme => |v| appearance(d, v, null, d.c.pointer),
+                .tab => |tab| try d.settingsTab(tab),
+                .thread => |id| {
+                    for (d.modal.data.threads) |t| if (same(id, t.ID)) return d.select(t.ProjectID, id);
+                },
+            }
+            return;
+        },
+        inline else => |payload, tag| return settingsCommand(d, @unionInit(SettingsCommand, @tagName(tag), payload)),
+    }
+    d.changed();
+}
+pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
+    const tid = d.store.active_thread;
+    const pid = d.store.active_project;
+    switch (a) {
+        .open_file => |path| try d.rpc("file", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = path }),
+        .save_file => |v| try d.rpc("file.save", .{ .ThreadID = tid, .ProjectID = pid, .Path = v.path, .Text = v.text, .Digest = v.digest }),
+        .toggle_diff_split => |v| {
+            d.pane.files.split = v;
+            d.prefs.value.DiffSplit = v;
+            d.changed();
+        },
+        .git_checkout => |v| try d.rpc("git.checkout", .{ .ThreadID = tid, .ProjectID = pid, .Branch = v.name, .Remote = v.remote }),
+        .git_sync => |v| try d.rpc("git.sync", .{ .ThreadID = tid, .ProjectID = pid, .Action = @tagName(v) }),
+        .git_action => |v| try d.rpc("git.commit.detail", .{ .ThreadID = tid, .ProjectID = pid, .Hash = v.inspect_commit }),
+        .github_comment => |v| try d.rpc(if (v.item.kind == .issues) "github.issue.comment" else "github.pr.comment", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.item.number, .Body = v.text }),
+        .github_merge_pr => |n| try d.rpc("github.pr.merge", .{ .ProjectID = pid, .ThreadID = tid, .Number = n, .Method = "merge" }),
+        .github_approve_pr => |n| try d.rpc("github.pr.review", .{ .ProjectID = pid, .ThreadID = tid, .Number = n, .Event = "APPROVE" }),
+        .github_close => |v| try d.rpc(if (v.kind == .issues) "github.issue.state" else "github.pr.action", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .Action = "close" }),
+        .terminal_input => |v| {
+            if (!d.terminalVisible()) return;
+            const enc = std.base64.standard.Encoder;
+            const buf = try d.a.alloc(u8, enc.calcSize(v.len));
+            defer d.a.free(buf);
+            const input = enc.encode(buf, v);
+            if (d.activeCliPtyBlock()) |id| {
+                try d.rpc("tern.pty.input", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .input = input });
+            } else if (tid.len != 0) try d.rpc("terminal.input", .{ .ThreadID = tid, .Attachment = &d.attachment, .pane = d.terminal_pane, .input = input });
+        },
+        .terminal_resize => |v| {
+            if (!d.terminal_ready or !d.terminalVisible()) return;
+            const size = .{ .Cols = v.cols, .Rows = v.rows };
+            if (d.activeCliPtyBlock()) |id| {
+                try d.rpc("tern.pty.resize", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .size = size });
+            } else if (tid.len != 0) try d.rpc("terminal.resize", .{ .ThreadID = tid, .Attachment = &d.attachment, .pane = d.terminal_pane, .size = size });
+        },
+        .terminal_restart => {
+            if (d.activeCliPtyBlock()) |id| {
+                try d.rpc("tern.reopen", .{ .block_id = id });
+            } else if (d.terminalVisible() and d.terminal_ready) {
+                try d.rpc("terminal.stop", .{ .ThreadID = tid, .Attachment = &d.attachment });
+            } else try data.syncTerminal(d);
+        },
+        .terminal_open_settings => try d.settingsTab(.cli_terminal),
+        .terminal_clear => if (d.pane.terminal.terminal != null) {
+            try d.pane.terminal.feed("\x1b[2J\x1b[H");
+            d.c.requestFrame();
+        },
+        .browser_navigate => |v| try d.rpc("browser.navigate", v),
+        .browser_new_tab => try d.rpc("browser.open", .{ .thread_id = tid, .url = "about:blank", .focused = true }),
+        .browser_close_tab => |id| try d.rpc("browser.close", .{ .tab_id = id }),
+        .browser_select_tab, .browser_back, .browser_forward, .browser_stop, .browser_reload => |id| try d.rpc("browser.action", .{ .tab_id = id, .action = switch (a) {
+            .browser_select_tab => "focus",
+            .browser_back => "back",
+            .browser_forward => "forward",
+            .browser_reload => "reload",
+            else => "stop",
+        } }),
+        .browser_find => |v| try d.rpc("browser.find", v),
+        .browser_zoom => |v| {
+            for (d.pane.browser.tabs) |rec| if (rec.snapshot.tab_id == v.tab_id) {
+                try d.rpc("browser.zoom", .{ .tab_id = v.tab_id, .dir = @as(i32, if (v.factor == 1) 0 else if (v.factor > rec.snapshot.zoom) 1 else -1) });
+                break;
+            };
+        },
+        .browser_bookmark => |id| {
+            for (d.pane.browser.tabs) |rec| if (rec.snapshot.tab_id == id) {
+                const saved = for (d.pane.browser.bookmarks) |b| {
+                    if (same(b.url, rec.snapshot.url)) break true;
+                } else false;
+                try d.rpc("browser.set_bookmark", .{ .url = rec.snapshot.url, .title = rec.snapshot.title, .saved = !saved });
+                break;
+            };
+        },
+        .browser_pointer, .browser_wheel, .browser_key, .browser_frame_read, .browser_resize => try data.surfaceAction(d, a),
+    }
+}
+pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
+    const pid = d.store.active_project;
+    switch (a) {
+        .dag_start_run => |v| try d.rpc("dag.run.start", .{ .project_id = pid, .target = v.id, .kind = "flow", .caller_thread_id = d.store.active_thread }),
+        .dag_save_workflow => |v| try d.rpc("dag.workflow.save", v),
+        .dag_cancel_run => |id| try d.rpc("dag.run.cancel", .{ .run_id = id }),
+        .dag_resolve_gate => |v| try d.rpc("dag.run.resolve", .{ .run_id = v.target.run_id, .node_id = v.target.node_id, .port = v.port }),
+        .dag_launch_node => |v| try d.rpc("dag.node.launch", .{ .project_id = pid, .title = v.title, .kind = v.kind, .runner = v.runner, .sandbox = v.sandbox, .desc = v.desc }),
+        .dag_open_node_terminal => |v| try d.rpc("dag.node.open_terminal", .{ .run_id = v.run_id, .node_id = v.node_id, .mode = "attach" }),
+        .board_create_card => |v| {
+            var item = v;
+            item.project_id = pid;
+            try d.rpc("board.create", item);
+        },
+        .board_move_card => |v| try d.rpc("board.update", .{ .id = v.id, .column = @tagName(v.column) }),
+        .board_delete_card => |id| try d.rpc("board.delete", .{ .id = id }),
+        .board_sync_github => try d.rpc("board.sync_github", .{ .project_id = pid }),
+        .board_launch_dag => |id| {
+            for (d.studio.board.cards.items) |card| if (same(card.item.id, id)) return d.rpc("board.launch_dag", .{ .project_id = pid, .template = card.item.workflow, .goal = card.item.title, .runtime = card.item.assigned_agent });
+            return error.CardNotFound;
+        },
+        .board_launch_tern => |id| try d.rpc("board.launch_tern", .{ .id = id }),
+        .tern_spawn => |v| try d.rpc("tern.spawn", .{ .project_id = pid, .agent_kind = wb.fallback(d.prefs.value.LastRuntime, "codex"), .parent_id = v.parent_id }),
+        .tern_focus => |id| try d.rpc("tern.focus", .{ .block_id = id }),
+        .tern_relaunch => |id| try d.rpc("tern.relaunch", .{ .block_id = id }),
+        .tern_close => |id| try d.rpc("tern.close", .{ .block_id = id }),
+        .hud_refresh_quotas => try settingsAction(d, .refresh_usage),
+        .hud_open_settings_tab => |i| try d.settingsTab(@fromBackingInt(@min(i, @backingInt(st.SettingsTab.about)))),
+    }
+}
