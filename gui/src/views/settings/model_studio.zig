@@ -1,0 +1,2026 @@
+const std = @import("std");
+const ui = @import("ui");
+const rich = @import("rich");
+const w = ui.widgets;
+const m = @import("mod.zig");
+const l = @import("controls.zig");
+const g = @import("tabs_general.zig");
+const matches = @import("settings_modal.zig").matches;
+const pcol = m.protocol;
+const rect = w.rect;
+const id = m.id;
+const alpha = ui.theme.withAlpha;
+const mix = ui.theme.mix;
+const white = ui.theme.hex(0xffffff);
+
+pub fn providerId(provider: m.Str, builtin: bool) u64 {
+    return m.keyed(if (builtin) id("catalog.runtime") else id("catalog.provider"), provider);
+}
+pub fn modelId(provider: u64, model: m.Str) u64 {
+    return m.keyed(w.childId(provider, 0), model);
+}
+
+const PresetSpec = struct {
+    id: m.Str,
+    name: m.Str,
+    api: m.Str,
+    base_url: m.Str,
+    agents_mask: u8, // bit 0=codex, 1=agy, 2=claude, 3=dim, 4=pi
+    sample_model_id: m.Str = "",
+    sample_model_name: m.Str = "",
+};
+
+const provider_presets = [_]PresetSpec{
+    .{ .id = "openai", .name = "OpenAI", .api = "openai-responses", .base_url = "https://api.openai.com/v1", .agents_mask = 0b11001, .sample_model_id = "gpt-5.4", .sample_model_name = "GPT-5.4" },
+    .{ .id = "anthropic", .name = "Anthropic", .api = "anthropic-messages", .base_url = "https://api.anthropic.com", .agents_mask = 0b11100, .sample_model_id = "claude-sonnet-4-5", .sample_model_name = "Claude Sonnet 4.5" },
+    .{ .id = "google", .name = "Google Gemini", .api = "google-generative-ai", .base_url = "https://generativelanguage.googleapis.com/v1beta", .agents_mask = 0b11000, .sample_model_id = "gemini-2.5-pro", .sample_model_name = "Gemini 2.5 Pro" },
+    .{ .id = "deepseek", .name = "DeepSeek", .api = "multi", .base_url = "https://api.deepseek.com/v1", .agents_mask = 0b11101, .sample_model_id = "deepseek-reasoner", .sample_model_name = "DeepSeek R1" },
+    .{ .id = "openrouter", .name = "OpenRouter", .api = "multi", .base_url = "https://openrouter.ai/api/v1", .agents_mask = 0b11101, .sample_model_id = "openai/gpt-5.4", .sample_model_name = "GPT-5.4" },
+    .{ .id = "opencode-go", .name = "OpenCode Go", .api = "multi", .base_url = "https://opencode.ai/zen/go", .agents_mask = 0b11101, .sample_model_id = "gpt-6-luna", .sample_model_name = "GPT-6 Luna" },
+    .{ .id = "magpie", .name = "Local Magpie", .api = "magpie", .base_url = "http://127.0.0.1:3425", .agents_mask = 0b11101 },
+    .{ .id = "ollama", .name = "Ollama", .api = "openai-completions", .base_url = "http://127.0.0.1:11434/v1", .agents_mask = 0b11001, .sample_model_id = "qwen2.5-coder:32b", .sample_model_name = "Qwen2.5 Coder 32B" },
+    .{ .id = "vllm", .name = "vLLM", .api = "openai-completions", .base_url = "http://127.0.0.1:8000/v1", .agents_mask = 0b11001 },
+    .{ .id = "custom", .name = "Custom", .api = "openai-responses", .base_url = "", .agents_mask = 0b11001 },
+};
+
+// --- Visual Primitives (1:1 Parity with Model Studio) ---
+
+fn textWidth(c: *w.UiContext, text: m.Str, px: f32, weight: w.FontWeight) !f32 {
+    if (text.len == 0) return 0;
+    const metrics = try c.text.measure(text, .{ .px = px * c.scale, .weight = weight }, 0);
+    return @ceil(metrics.width / c.scale);
+}
+
+fn knownBrandSlug(slug: m.Str) bool {
+    const known = [_]m.Str{
+        "openai",   "claude",       "antigravity", "gemini",     "pi",       "dim",
+        "magpie",   "opencode",     "deepseek",    "zhipu",      "kimi",     "minimax",
+        "qwen",     "volcengine",   "groq",        "mistral",    "lmstudio", "vllm",
+        "newapi",   "together",     "fireworks",   "perplexity", "azure",    "bedrock",
+        "vertexai", "nvidia",       "cohere",      "cerebras",   "openrouter",
+        "siliconcloud", "ollama",   "grok",        "meta",       "doubao",
+    };
+    for (known) |item| if (m.equal(slug, item)) return true;
+    return false;
+}
+
+fn monogramChars(seed: m.Str, buf: *[2]u8) m.Str {
+    var count: usize = 0;
+    var prev_sep = true;
+    for (seed) |ch| {
+        if (std.ascii.isAlphanumeric(ch)) {
+            if (prev_sep and count < 2) {
+                buf[count] = std.ascii.toUpper(ch);
+                count += 1;
+            }
+            prev_sep = false;
+        } else {
+            prev_sep = true;
+        }
+    }
+    if (count == 0) {
+        buf[0] = 'M';
+        return buf[0..1];
+    }
+    if (count == 1) {
+        for (seed) |ch| {
+            if (std.ascii.isAlphanumeric(ch)) {
+                const up = std.ascii.toUpper(ch);
+                if (up != buf[0]) {
+                    buf[1] = up;
+                    return buf[0..2];
+                }
+            }
+        }
+    }
+    return buf[0..count];
+}
+
+const TileTone = enum { neutral, accent, success };
+
+fn brandTile(c: *w.UiContext, brand_id: m.Str, display_name: m.Str, r: w.Rect, tone: TileTone) !void {
+    if (r.isEmpty()) return;
+    const pal = c.palette;
+    const size = @min(r.w, r.h);
+    const tile = rect(r.x + (r.w - size) / 2, r.y + (r.h - size) / 2, size, size);
+    const radius: f32 = if (size >= 34) 9 else if (size <= 26) 7 else 8;
+    const fill = switch (tone) {
+        .success => pal.success_surface,
+        .accent => pal.accent_surface,
+        .neutral => if (pal.dark) alpha(white, 0.06) else alpha(white, 0.78),
+    };
+    const edge = switch (tone) {
+        .success => alpha(pal.success, 0.28),
+        .accent => alpha(pal.accent, 0.30),
+        .neutral => pal.border_subtle,
+    };
+    try c.border(tile, radius, fill, edge, 1 / c.scale);
+    const slug = rich.ai_logo.aiBrandSlug(brand_id);
+    if (knownBrandSlug(slug)) {
+        const icon_sz = size * 0.58;
+        const icon_r = rect(tile.x + (tile.w - icon_sz) / 2, tile.y + (tile.h - icon_sz) / 2, icon_sz, icon_sz);
+        const mono_tint: ?w.Color = switch (tone) {
+            .success => pal.success,
+            .accent => pal.accent,
+            .neutral => null,
+        };
+        try c.brandSlug(slug, icon_r, mono_tint);
+        return;
+    }
+    const spec = rich.ai_logo.agentSpec(m.fallback(display_name, brand_id), pal.dark);
+    const ink = switch (tone) {
+        .success => pal.success,
+        .accent => pal.accent,
+        .neutral => ui.theme.hex(spec.accent),
+    };
+    var mono_buf: [2]u8 = undefined;
+    const letters = monogramChars(m.fallback(display_name, brand_id), &mono_buf);
+    try c.labelWeight(tile, letters, @max(9.5, size * 0.40), .bold, ink, true);
+}
+
+fn glassSearchInput(c: *w.UiContext, key: u64, r: w.Rect, ed: *m.Editor, placeholder: m.Str) !bool {
+    if (r.isEmpty()) return false;
+    const pal = c.palette;
+    const focused = c.layout.focused == key;
+    const hovered = c.hovered == key;
+    const fill = if (pal.dark)
+        (if (focused or hovered) alpha(white, 0.09) else alpha(white, 0.055))
+    else
+        (if (focused) alpha(white, 0.94) else if (hovered) alpha(white, 0.88) else alpha(white, 0.74));
+    const edge = if (focused) pal.accent else if (hovered) pal.border else pal.border_subtle;
+    try c.border(r, 8, fill, edge, 1 / c.scale);
+    try c.icon(.search, rect(r.x + 9, r.y + (r.h - 13) / 2, 13, 13), if (focused) pal.accent else pal.text_subtle);
+    const has_text = ed.text().len > 0;
+    const text_r = r.inset(.{ .left = 20, .right = if (has_text) 24 else 2 });
+    const res = try w.textInput(c, key, text_r, ed, .{
+        .placeholder = placeholder,
+        .font = .{ .px = 12.5 },
+        .borderless = true,
+    });
+    var changed = res.changed;
+    if (has_text) {
+        const clear_r = rect(r.right() - 22, r.y + (r.h - 20) / 2, 20, 20);
+        const clr = try c.control(w.childId(key, 98), clear_r, true);
+        if (clr.hovered) try c.box(clear_r, 5, pal.surface_hover);
+        try c.icon(.x, rect(clear_r.x + 4, clear_r.y + 4, 12, 12), if (clr.hovered) pal.text else pal.text_subtle);
+        if (clr.clicked) {
+            try ed.setText("");
+            changed = true;
+            c.requestFrame();
+        }
+    }
+    return changed;
+}
+
+fn statusDotPill(c: *w.UiContext, x: f32, y: f32, label: m.Str, active: bool) !f32 {
+    const pal = c.palette;
+    const tw = try textWidth(c, label, 11, .medium);
+    const pw = tw + (if (active) @as(f32, 25) else 16);
+    const pill = rect(x, y, pw, 20);
+    const fill = if (active) pal.success_surface else pal.surface;
+    const edge = if (active) alpha(pal.success, 0.28) else pal.border_subtle;
+    const ink = if (active) pal.success else pal.text_subtle;
+    try c.border(pill, 10, fill, edge, 1 / c.scale);
+    if (active) {
+        try c.box(rect(pill.x + 7, pill.y + 7, 6, 6), 3, pal.success);
+        try c.labelWeight(rect(pill.x + 17, pill.y, tw + 2, pill.h), label, 11, .medium, ink, false);
+    } else {
+        try c.labelWeight(pill, label, 11, .medium, ink, true);
+    }
+    return pw;
+}
+
+fn quietBadge(c: *w.UiContext, x: f32, y: f32, label: m.Str, accent_tone: bool) !f32 {
+    const pal = c.palette;
+    const tw = try textWidth(c, label, 10.5, .semibold);
+    const pw = tw + 12;
+    const pill = rect(x, y, pw, 19);
+    const fill = if (accent_tone) pal.accent_surface else (if (pal.dark) alpha(white, 0.06) else alpha(pal.surface, 0.75));
+    const edge = if (accent_tone) alpha(pal.accent, 0.28) else pal.border_subtle;
+    const ink = if (accent_tone) pal.accent else pal.text_muted;
+    try c.border(pill, 6, fill, edge, 1 / c.scale);
+    try c.labelWeight(pill, label, 10.5, .semibold, ink, true);
+    return pw;
+}
+
+const CapTone = enum { primary, accent, success, warning, info };
+
+fn capIconTile(c: *w.UiContext, r: w.Rect, icon_id: w.IconId, tone: CapTone) !void {
+    const pal = c.palette;
+    const colors: struct { bg: w.Color, bd: w.Color, fg: w.Color } = switch (tone) {
+        .primary => .{
+            .bg = if (pal.preset == .nebula) alpha(pal.primary, if (pal.dark) 0.16 else 0.10) else pal.accent_surface,
+            .bd = alpha(if (pal.preset == .nebula) pal.primary else pal.accent, 0.26),
+            .fg = if (pal.preset == .nebula) pal.primary else pal.accent,
+        },
+        .accent => .{ .bg = pal.accent_surface, .bd = alpha(pal.accent, 0.26), .fg = pal.accent },
+        .success => .{ .bg = pal.success_surface, .bd = alpha(pal.success, 0.26), .fg = pal.success },
+        .warning => .{ .bg = pal.warning_surface, .bd = alpha(pal.warning, 0.28), .fg = pal.warning },
+        .info => .{ .bg = pal.info_surface, .bd = alpha(pal.info, 0.26), .fg = pal.info },
+    };
+    try c.border(r, 6, colors.bg, colors.bd, 1 / c.scale);
+    const isz: f32 = 12.5;
+    try c.icon(icon_id, rect(r.x + (r.w - isz) / 2, r.y + (r.h - isz) / 2, isz, isz), colors.fg);
+}
+
+fn shortAgentName(rid: m.Str) m.Str {
+    const cid = pcol.canonicalRuntimeId(rid);
+    if (m.equal(cid, "codex")) return "Codex";
+    if (m.equal(cid, "pi")) return "Pi";
+    if (m.equal(cid, "dim")) return "Dim";
+    if (m.equal(cid, "claude")) return "Claude";
+    if (m.equal(cid, "agy")) return "AGY";
+    return m.fallback(cid, rid);
+}
+
+fn agentMiniChip(c: *w.UiContext, x: f32, y: f32, max_w: f32, rid: m.Str) !f32 {
+    const lbl = shortAgentName(rid);
+    const tw = try textWidth(c, lbl, 10.5, .medium);
+    const pw = 5 + 11 + 4 + tw + 6;
+    if (pw > max_w) return 0;
+    const pal = c.palette;
+    const chip = rect(x, y, pw, 20);
+    const fill = if (pal.dark) alpha(white, 0.055) else alpha(white, 0.78);
+    try c.border(chip, 5.5, fill, pal.border_subtle, 1 / c.scale);
+    try c.runtimeBrand(rid, rect(chip.x + 5, chip.y + 4.5, 11, 11), null);
+    try c.labelWeight(rect(chip.x + 20, chip.y, tw + 2, chip.h), lbl, 10.5, .medium, pal.text_muted, false);
+    return pw;
+}
+
+fn protocolShortLabel(s: *const m.SettingsState, api: m.Str) m.Str {
+    if (m.equal(api, "magpie")) return s.local("Magpie gateway", "Magpie 网关");
+    if (m.equal(api, "openai-responses")) return "Responses";
+    if (m.equal(api, "openai-completions")) return "OpenAI";
+    if (m.equal(api, "anthropic-messages")) return "Anthropic";
+    if (m.equal(api, "google-generative-ai") or m.equal(api, "google")) return "Gemini";
+    if (m.equal(api, "multi")) return s.local("Multi-protocol", "多协议");
+    return m.fallback(api, s.local("Custom", "自定义"));
+}
+
+fn builtinDisplayName(rid: m.Str, fallback_name: m.Str) m.Str {
+    if (m.equal(rid, "codex")) return "OpenAI (Codex)";
+    if (m.equal(rid, "agy")) return "AGY";
+    if (m.equal(rid, "claude")) return "Claude Code";
+    if (m.equal(rid, "dim")) return "DimAgent";
+    if (m.equal(rid, "pi")) return "Pi";
+    return m.fallback(fallback_name, rid);
+}
+
+fn runtimeLoggedIn(rt: pcol.RuntimeInfo) bool {
+    if (rt.Account) |acc| return acc.logged_in or acc.email.len > 0;
+    return false;
+}
+
+/// The credential's bytes never enter the glyph atlas, text layout or clipboard copy path unless explicitly revealed.
+fn password(f: *m.Frame, key: u64, r: w.Rect, initial: m.Str) !m.Str {
+    const c = f.c;
+    const s = f.s;
+    const e = try s.editor(key, initial, false);
+    const eye_w: f32 = 28;
+    const input_r = rect(r.x, r.y, @max(40, r.w - eye_w - 4), r.h);
+    const eye_r = rect(r.right() - eye_w, r.y + (r.h - 28) / 2, eye_w, 28);
+    if ((try w.iconButton(c, w.childId(key, 99), eye_r, .eye, .{ .active = s.provider_show_key })).clicked) {
+        s.provider_show_key = !s.provider_show_key;
+        c.requestFrame();
+    }
+    if (s.provider_show_key) {
+        _ = try w.textInput(c, key, input_r, e, .{ .placeholder = s.local("Enter API key", "输入 API 密钥"), .font = .{ .px = 12, .mono = true } });
+        return e.text();
+    }
+    try c.region(key, input_r, true, .text);
+    for (c.events.items) |event| if (event.target == key) switch (event.input) {
+        .down => e.moveDocEnd(false),
+        .text => |bytes| try e.insertText(bytes),
+        .commit => |bytes| try e.imeCommit(bytes),
+        .key => |k| switch (k.code) {
+            .a => if (k.mods.ctrl) {
+                e.selectAll();
+            },
+            .v => if (k.mods.ctrl) {
+                const paste = if (c.clipboard) |cb| try cb.read(cb.context, c.a) else if (c.window) |window| try window.clipboardRead(c.a) else null;
+                if (paste) |text| {
+                    defer c.a.free(text);
+                    try e.paste(text);
+                }
+            },
+            .left => e.moveLeft(k.mods.shift),
+            .right => e.moveRight(k.mods.shift),
+            .home => e.moveDocStart(k.mods.shift),
+            .end => e.moveDocEnd(k.mods.shift),
+            .backspace => try e.backspace(),
+            .delete => try e.deleteForward(),
+            else => {},
+        },
+        else => {},
+    };
+    const focused = c.layout.focused == key;
+    try c.border(input_r, 8, c.palette.surface, if (focused) c.palette.focus else c.palette.border, 1);
+    const inner = input_r.inset(.symmetric(10, 6));
+    if (e.text().len == 0) {
+        try c.label(inner, s.local("Enter API key", "输入 API 密钥"), 12.5, c.palette.text_subtle, false);
+    }
+    const count = std.unicode.utf8CountCodepoints(e.text()) catch e.text().len;
+    const capacity: usize = @intFromFloat(@max(0, (inner.w - 2) / 9));
+    const before = std.unicode.utf8CountCodepoints(e.text()[0..e.caret]) catch e.caret;
+    const first = if (focused) before -| capacity else 0;
+    for (0..@min(count -| first, capacity)) |i| {
+        const x = inner.x + l.num(i) * 9;
+        try c.box(rect(x, inner.y + inner.h / 2 - 2, 4, 4), 2, c.palette.text);
+    }
+    if (focused) try c.box(rect(inner.x + l.num(before - first) * 9, inner.y, 1, inner.h), 0, c.palette.accent);
+    return e.text();
+}
+
+const Provider = struct {
+    key: u64,
+    config: pcol.ProviderConfig,
+    builtin: bool = false,
+    creating: bool = false,
+    runtime: ?pcol.RuntimeInfo = null,
+};
+
+fn startNewProvider(f: *m.Frame) !void {
+    const s = f.s;
+    const saved = s.data.settings.model_providers orelse &.{};
+    while (true) {
+        const n = s.next_provider_number;
+        s.next_provider_number += 1;
+        const candidate = try f.fmt("custom-{d}", .{n});
+        for (saved) |cfg| {
+            if (m.equal(cfg.id, candidate)) break;
+        } else {
+            s.new_provider = n;
+            s.provider = providerId(candidate, false);
+            s.menu = null;
+            s.provider_config_open = true;
+            s.provider_wizard_step = 0;
+            s.provider_add_model_open = false;
+            s.provider_fetch_drawer_open = false;
+            s.provider_editing_model = null;
+            s.model_scroll = .{};
+            break;
+        }
+    }
+    f.c.requestFrame();
+}
+
+fn railItem(p: *l.Pane, prov: Provider, current: u64) !bool {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
+    const pal = c.palette;
+    const r = p.spacedRow(46, 3);
+    if (r.intersect(p.view).isEmpty()) return false;
+    const active = prov.key == current;
+    const input = try c.control(prov.key, r, true);
+    if (active) {
+        try ui.glass.paintLiquidActivePill(c, r, 9, 1);
+    } else if (input.hovered) {
+        try l.hoverGlass(c, r, 9);
+    }
+    if (input.focused and c.focus_visible) try c.border(r, 9, @splat(0), pal.focus, 1 / c.scale);
+
+    const rt = prov.runtime orelse pcol.RuntimeInfo{};
+    const runtime_models = rt.Models orelse &.{};
+    const custom_models = prov.config.models orelse &.{};
+    const count = if (prov.builtin) runtime_models.len else custom_models.len;
+
+    const title = if (prov.builtin)
+        builtinDisplayName(prov.config.id, prov.config.name)
+    else
+        m.fallback(prov.config.name, prov.config.id);
+
+    const tile_tone: TileTone = if (active) .accent else .neutral;
+    try brandTile(c, prov.config.id, title, rect(r.x + 8, r.y + 10, 26, 26), tile_tone);
+
+    const is_connected = if (prov.builtin) (runtimeLoggedIn(rt) or rt.Available) else prov.config.enabled;
+    const dot_color = if (is_connected) pal.success else alpha(pal.text_subtle, 0.36);
+
+    // Title line + right-aligned 6x6 status dot
+    const text_x = r.x + 42;
+    const dot_r = rect(r.right() - 14, r.y + 13, 6, 6);
+    const title_w = @max(10, dot_r.x - text_x - 6);
+    const title_color = if (active or input.hovered) pal.text else pal.text_muted;
+    try c.labelWeight(rect(text_x, r.y + 6, title_w, 18), title, 12.5, if (active) .semibold else .medium, title_color, false);
+    try c.box(dot_r, 3, dot_color);
+
+    // Subtitle line (email for logged-in subscription, or protocol · N models for custom)
+    const subtitle: m.Str = blk: {
+        if (prov.builtin) {
+            if (rt.Account) |acc| {
+                if (acc.email.len > 0) break :blk acc.email;
+                if (acc.logged_in) break :blk m.fallback(acc.workspace, s.local("Connected", "已连接"));
+            }
+            if (count > 0) break :blk try f.fmt("{d} {s}", .{ count, s.local(if (count == 1) "model" else "models", "个模型") });
+            break :blk if (rt.Available) s.local("Installed", "已安装") else s.local("Not installed", "未安装");
+        } else {
+            const oauth = findProviderOAuth(&s.data, prov.config.id);
+            const uses_oauth = (oauth != null and oauth.?.connected) or
+                (prov.config.api_key.len == 0 and (matches(prov.config.id, "opencode") or matches(prov.config.name, "opencode")));
+            const proto = if (uses_oauth) "OAuth" else protocolShortLabel(s, prov.config.api);
+            break :blk try f.fmt("{s} · {d} {s}", .{ proto, count, s.local(if (count == 1) "model" else "models", "个模型") });
+        }
+    };
+    try c.labelStyled(rect(text_x, r.y + 24, @max(10, r.right() - text_x - 8), 16), subtitle, .{
+        .px = 11,
+        .color = pal.text_subtle,
+    });
+
+    if (input.clicked) {
+        s.provider = prov.key;
+        s.model_scroll = .{};
+        s.capability_filter = 0;
+        // Open config editor automatically when provider has <= 1 model or missing base URL
+        // (keeps single-model/new providers immediately editable while showing full 2-col grid for populated providers)
+        s.provider_config_open = if (prov.builtin) false else (custom_models.len <= 1 or prov.config.base_url.len == 0);
+        s.provider_wizard_step = 0;
+        s.provider_add_model_open = false;
+        s.provider_fetch_drawer_open = false;
+        s.provider_editing_model = null;
+        s.new_provider = null;
+        s.menu = null;
+        c.requestFrame();
+    }
+    return input.clicked;
+}
+
+fn custom(cfg: pcol.ProviderConfig) Provider {
+    return .{ .key = providerId(cfg.id, false), .config = cfg };
+}
+
+fn addProvider(f: *m.Frame, area: w.Rect) !void {
+    const c = f.c;
+    const s = f.s;
+    const pal = c.palette;
+    if (area.isEmpty() or area.intersect(c.layer.clip).isEmpty()) return;
+    const input = try c.control(id("provider.add"), area, true);
+    const fill = if (input.pressed)
+        pal.surface_pressed
+    else if (input.hovered)
+        pal.accent_surface
+    else if (pal.dark)
+        alpha(white, 0.06)
+    else
+        alpha(white, 0.80);
+    const edge = if (input.focused and c.focus_visible)
+        pal.focus
+    else if (input.hovered)
+        alpha(pal.accent, 0.42)
+    else
+        pal.border;
+    const ink = if (input.hovered) pal.accent else pal.text;
+    try c.border(area, 8, fill, edge, 1 / c.scale);
+    const lbl = s.local("Add provider", "添加供应商");
+    const tw = try textWidth(c, lbl, 12, .medium);
+    const total_w = 13 + 5 + tw;
+    const sx = area.x + @max(8, (area.w - total_w) / 2);
+    try c.icon(.plus, rect(sx, area.y + (area.h - 13) / 2, 13, 13), ink);
+    try c.labelWeight(rect(sx + 18, area.y, @min(tw + 2, area.right() - sx - 20), area.h), lbl, 12, .medium, ink, false);
+    if (input.clicked) try startNewProvider(f);
+}
+
+fn rail(p: *l.Pane, query: m.Str) !Provider {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
+    const pal = c.palette;
+    const saved = s.data.settings.model_providers orelse &.{};
+    var current = s.provider orelse providerId("codex", true);
+    if (s.new_provider == null) {
+        const builtin = for (g.runtime_ids) |rid| {
+            if (providerId(rid, true) == current) break true;
+        } else false;
+        const exists = for (saved) |cfg| {
+            if (providerId(cfg.id, false) == current) break true;
+        } else false;
+        if (!builtin and !exists) {
+            current = providerId("codex", true);
+            s.provider = current;
+        }
+    }
+
+    var selected: Provider = undefined;
+    var selected_set = false;
+
+    var order: [g.runtime_ids.len]usize = undefined;
+    var order_len: usize = 0;
+    var visible_builtins: usize = 0;
+    // Pass 1: logged-in or available runtimes first
+    for (g.runtime_ids, g.runtime_names, 0..) |rid, label, i| {
+        const display = builtinDisplayName(rid, label);
+        if (matches(display, query) or matches(label, query) or matches(rid, query)) visible_builtins += 1;
+        const rt = g.runtime(&s.data, rid);
+        const ready = if (rt) |info| (runtimeLoggedIn(info) or info.Available) else false;
+        if (ready) {
+            order[order_len] = i;
+            order_len += 1;
+        }
+    }
+    // Pass 2: remaining built-in runtimes
+    for (g.runtime_ids, 0..) |rid, i| {
+        const rt = g.runtime(&s.data, rid);
+        const ready = if (rt) |info| (runtimeLoggedIn(info) or info.Available) else false;
+        if (!ready) {
+            order[order_len] = i;
+            order_len += 1;
+        }
+    }
+
+    // Section 1: Subscriptions & logins (logged-in / available runtimes ordered cleanly first)
+    if (visible_builtins > 0 or query.len == 0) {
+        const sec1 = p.spacedRow(20, 4).inset(.{ .left = 6, .right = 6 });
+        if (!sec1.intersect(p.view).isEmpty()) {
+            try c.labelWeight(sec1, s.local("Subscriptions & logins", "订阅与登录"), 11, .semibold, pal.text_subtle, false);
+        }
+    }
+
+    for (order[0..order_len]) |idx| {
+        const rid = g.runtime_ids[idx];
+        const label = g.runtime_names[idx];
+        const display = builtinDisplayName(rid, label);
+        const prov = Provider{
+            .key = providerId(rid, true),
+            .config = .{ .id = rid, .name = display },
+            .builtin = true,
+            .runtime = g.runtime(&s.data, rid),
+        };
+        const hit_query = matches(display, query) or matches(label, query) or matches(rid, query);
+        if (hit_query and try railItem(p, prov, current)) current = prov.key;
+        if (!selected_set or prov.key == current) {
+            selected = prov;
+            selected_set = true;
+        }
+    }
+
+    // Section 2: Custom providers (N) with inline quick '+' icon button
+    if (visible_builtins > 0 or query.len == 0) p.y += 8;
+    const sec2 = p.spacedRow(22, 4);
+    if (!sec2.intersect(p.view).isEmpty()) {
+        const hdr = if (saved.len > 0)
+            try f.fmt("{s} ({d})", .{ s.local("Custom providers", "自定义供应商"), saved.len })
+        else
+            s.local("Custom providers", "自定义供应商");
+        try c.labelWeight(rect(sec2.x + 6, sec2.y, @max(10, sec2.w - 30), sec2.h), hdr, 11, .semibold, pal.text_subtle, false);
+        const add_btn = rect(sec2.right() - 22, sec2.y + 1, 20, 20);
+        const add_in = try c.control(id("provider.rail_quick_add"), add_btn, true);
+        if (add_in.hovered) try c.border(add_btn, 5, pal.accent_surface, alpha(pal.accent, 0.35), 1 / c.scale);
+        try c.icon(.plus, rect(add_btn.x + 4, add_btn.y + 4, 12, 12), if (add_in.hovered) pal.accent else pal.icon_muted);
+        if (add_in.clicked) try startNewProvider(f);
+    }
+
+    for (saved) |cfg| {
+        const prov = custom(cfg);
+        const hit_query = matches(cfg.name, query) or matches(cfg.id, query) or matches(cfg.base_url, query);
+        if (hit_query and try railItem(p, prov, current)) current = prov.key;
+        if (current == prov.key) {
+            selected = prov;
+            s.new_provider = null;
+        }
+    }
+    if (s.new_provider) |n| {
+        var draft = custom(.{ .id = try f.fmt("custom-{d}", .{n}), .api = "openai-responses", .enabled = true });
+        draft.creating = true;
+        return draft;
+    }
+    return selected;
+}
+
+fn syncModelsDraft(s: *m.SettingsState, key: u64, saved: []const pcol.CustomModelEntry) !void {
+    var h: u64 = key;
+    for (saved) |entry| {
+        h = m.keyed(h, entry.id);
+        h = m.keyed(h, entry.name);
+        h ^= @as(u64, @intFromBool(entry.enabled)) << 1;
+        h ^= @as(u64, @intFromBool(entry.reasoning)) << 2;
+        h ^= @as(u64, @intFromBool(entry.input_images)) << 3;
+        h ^= @as(u64, @intCast(@max(0, entry.context_window)));
+    }
+    if (s.provider_models_key == key and s.provider_models_source_hash == h) return;
+    s.provider_models_key = key;
+    s.provider_models_source_hash = h;
+    s.provider_models_draft.clearRetainingCapacity();
+    if (s.provider_models_arena) |*arena| arena.deinit();
+    s.provider_models_arena = std.heap.ArenaAllocator.init(s.allocator);
+    const aa = s.provider_models_arena.?.allocator();
+    for (saved) |entry| {
+        var copy = entry;
+        copy.id = try aa.dupe(u8, entry.id);
+        copy.name = try aa.dupe(u8, entry.name);
+        try s.provider_models_draft.append(s.allocator, copy);
+    }
+}
+
+fn ensureModelsArena(s: *m.SettingsState) std.mem.Allocator {
+    if (s.provider_models_arena == null) s.provider_models_arena = std.heap.ArenaAllocator.init(s.allocator);
+    return s.provider_models_arena.?.allocator();
+}
+
+fn maskFromAgents(agents: []const m.Str, api: m.Str) u8 {
+    var mask: u8 = 0;
+    const list = if (agents.len > 0) agents else protocolRuntimes(api);
+    for (g.runtime_ids, 0..) |rid, i| {
+        if (hasAgent(list, rid)) mask |= (@as(u8, 1) << @intCast(i));
+    }
+    return mask;
+}
+
+fn agentsFromMask(c: *w.UiContext, mask: u8) ![]const m.Str {
+    var list: std.ArrayList(m.Str) = .empty;
+    for (g.runtime_ids, 0..) |rid, i| {
+        if ((mask & (@as(u8, 1) << @intCast(i))) != 0) try list.append(c.temp(), rid);
+    }
+    return list.items;
+}
+
+fn findProviderOAuth(data: *const m.SettingsData, prov_id: m.Str) ?pcol.ProviderOAuthStatus {
+    for (data.provider_oauth) |st| {
+        if (std.ascii.eqlIgnoreCase(st.provider_id, prov_id)) return st;
+    }
+    return null;
+}
+
+fn providerOAuthSection(p: *l.Pane, prov: Provider, base_url: m.Str) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const maybe_st = findProviderOAuth(&s.data, prov.config.id);
+    const is_oauth_vendor = matches(prov.config.id, "opencode") or matches(prov.config.name, "opencode");
+    if (maybe_st == null and !is_oauth_vendor) return;
+    const st = maybe_st orelse pcol.ProviderOAuthStatus{ .provider_id = prov.config.id };
+    const running = m.equal(st.state, "running");
+
+    const title_r = p.spacedRow(18, 4);
+    if (!title_r.intersect(p.view).isEmpty()) {
+        try c.labelWeight(title_r, s.local("Provider OAuth", "供应商 OAuth 认证"), 11.5, .semibold, c.palette.text_subtle, false);
+    }
+    const desc = if (st.connected)
+        m.fallback(st.email, m.fallback(st.org_name, s.local("Connected via OAuth", "已通过 OAuth 连接")))
+    else if (running)
+        m.fallback(st.message, s.local("Complete sign-in in browser…", "请在浏览器中完成登录…"))
+    else
+        s.local("Sign in with provider OAuth instead of a static API key.", "使用供应商 OAuth 登录以替代静态 API 密钥。");
+    const row = try p.flatRow(s.local("OAuth status", "OAuth 状态"), desc, 190, 28, running or st.@"error".len > 0 or st.last_error.len > 0);
+    if (!row.intersect(p.view).isEmpty()) {
+        const tone: w.Tone = if (st.connected) .success else if (running) .accent else .neutral;
+        const badge_txt = if (st.connected) s.local("Connected", "已连接") else if (running) s.local("Signing in…", "登录中…") else s.local("Disconnected", "未连接");
+        try w.badge(c, rect(row.x, row.y + 4, 82, 20), badge_txt, tone);
+        const btn_r = rect(row.x + 88, row.y, row.w - 88, 28);
+        if (running) {
+            if (try l.dangerGlassButton(c, m.keyed(id("prov.oauth.cancel"), prov.config.id), btn_r, s.tr(.cancel), .x, true)) {
+                try f.emit(.{ .provider_oauth_cancel = prov.config.id });
+            }
+        } else if (st.connected) {
+            if (try l.glassButton(c, m.keyed(id("prov.oauth.logout"), prov.config.id), btn_r, s.local("Disconnect", "断开连接"), .x, true)) {
+                try f.emit(.{ .provider_oauth_logout = prov.config.id });
+            }
+        } else {
+            if (try l.glassButton(c, m.keyed(id("prov.oauth.start"), prov.config.id), btn_r, s.local("Connect", "连接"), .link, true)) {
+                try f.emit(.{ .provider_oauth_start = .{ .provider_id = prov.config.id, .base_url = base_url } });
+            }
+        }
+    }
+    if (st.auth_url.len > 0) {
+        const ur = try p.flatRow(s.local("Auth URL", "授权链接"), st.auth_url, 152, 28, st.user_code.len > 0);
+        if (!ur.intersect(p.view).isEmpty()) {
+            const half = (ur.w - 6) / 2;
+            if (try l.glassButton(c, m.keyed(id("prov.oauth.open"), prov.config.id), rect(ur.x, ur.y, half, 28), s.local("Open", "打开"), .external_link, true))
+                try f.emit(.{ .open_url = st.auth_url });
+            if (try l.glassButton(c, m.keyed(id("prov.oauth.copy_url"), prov.config.id), rect(ur.x + half + 6, ur.y, half, 28), s.local("Copy", "复制"), .copy, true))
+                try l.copyText(f, st.auth_url);
+        }
+    }
+    if (st.user_code.len > 0) {
+        const cr = try p.flatRow(s.local("Device code", "设备验证码"), "", 178, 28, false);
+        if (!cr.intersect(p.view).isEmpty()) {
+            const pill = rect(cr.x, cr.y, cr.w - 72, 28);
+            try c.border(pill, 7, c.palette.code_bg, c.palette.border, 1 / c.scale);
+            try c.labelStyled(pill, st.user_code, .{ .px = 12.5, .weight = .bold, .mono = true, .align_x = .center, .color = c.palette.accent });
+            if (try l.glassButton(c, m.keyed(id("prov.oauth.copy_code"), prov.config.id), rect(pill.right() + 6, cr.y, 66, 28), s.local("Copy", "复制"), .copy, true))
+                try l.copyText(f, st.user_code);
+        }
+    }
+    const err_msg = m.fallback(st.@"error", st.last_error);
+    if (err_msg.len > 0) try l.banner(p, err_msg, .danger);
+}
+
+fn presetCatalog(p: *l.Pane, key: u64) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const note_r = p.spacedRow(18, 4);
+    if (!note_r.intersect(p.view).isEmpty()) {
+        try c.label(note_r, s.local("Quick preset templates (click to pre-fill):", "快速预设模板（点击自动填充）："), 12, c.palette.text_muted, false);
+    }
+    var row = p.spacedRow(26, 5);
+    var x = row.x;
+    for (provider_presets, 0..) |pre, i| {
+        const bw = @min(row.w, (try textWidth(c, pre.name, 11.5, .medium)) + 18);
+        if (x > row.x and x + bw > row.right()) {
+            row = p.spacedRow(26, 5);
+            x = row.x;
+        }
+        const chip = rect(x, row.y, bw, 25);
+        x += bw + 5;
+        if (chip.intersect(p.view).isEmpty()) continue;
+        if (try l.glassButton(c, w.childId(id("provider.preset"), i), chip, pre.name, null, true)) {
+            const base = if (m.equal(pre.id, "magpie") and s.data.magpie_base_url.len > 0) s.data.magpie_base_url else pre.base_url;
+            try (try s.editor(w.childId(key, 6), "", false)).setText(if (m.equal(pre.id, "custom")) "" else pre.name);
+            try (try s.editor(w.childId(key, 7), "", false)).setText(pre.api);
+            try (try s.editor(w.childId(key, 1), "", false)).setText(base);
+            s.provider_draft_agents = pre.agents_mask;
+            s.provider_draft_agents_key = key;
+            if (pre.sample_model_id.len > 0) {
+                s.provider_models_draft.clearRetainingCapacity();
+                const aa = ensureModelsArena(s);
+                try s.provider_models_draft.append(s.allocator, .{
+                    .id = try aa.dupe(u8, pre.sample_model_id),
+                    .name = try aa.dupe(u8, pre.sample_model_name),
+                    .enabled = true,
+                    .reasoning = true,
+                    .tool_calling = true,
+                    .context_window = 128_000,
+                    .max_tokens = 16_384,
+                });
+            }
+            c.requestFrame();
+        }
+    }
+    p.y += 2;
+}
+
+fn headersEditor(p: *l.Pane, key: u64, saved_headers: ?pcol.Map(m.Str)) !?pcol.Map(m.Str) {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const count_saved: usize = if (saved_headers) |h| h.map.count() else 0;
+    const sync_key = m.keyed(key, try f.fmt("hdr:{d}", .{count_saved}));
+    if (s.provider_header_synced != sync_key) {
+        s.provider_header_synced = sync_key;
+        s.provider_header_rows = count_saved;
+    }
+    const hdr_r = p.spacedRow(28, 6);
+    if (!hdr_r.intersect(p.view).isEmpty()) {
+        try c.label(rect(hdr_r.x, hdr_r.y, @max(40, hdr_r.w - 160), 26), try f.fmt("{s} ({d})", .{ s.local("HTTP headers", "HTTP 请求头"), s.provider_header_rows }), 12.5, c.palette.text_muted, false);
+        const bw: f32 = 72;
+        if (try l.glassButton(c, w.childId(key, 40), rect(hdr_r.right() - bw * 2 - 6, hdr_r.y, bw, 25), if (s.provider_headers_open) s.local("Hide", "收起") else s.local("Edit", "编辑"), null, true)) {
+            s.provider_headers_open = !s.provider_headers_open;
+            c.requestFrame();
+        }
+        if (try l.glassButton(c, w.childId(key, 41), rect(hdr_r.right() - bw, hdr_r.y, bw, 25), s.local("Add", "添加"), .plus, true)) {
+            s.provider_headers_open = true;
+            s.provider_header_rows += 1;
+            c.requestFrame();
+        }
+    }
+    if (s.provider_headers_open) {
+        var remove_idx: ?usize = null;
+        for (0..s.provider_header_rows) |hi| {
+            const init_k: m.Str = if (saved_headers) |h| (if (hi < h.map.count()) h.map.keys()[hi] else "") else "";
+            const init_v: m.Str = if (saved_headers) |h| (if (hi < h.map.count()) h.map.values()[hi] else "") else "";
+            const kid = w.childId(w.childId(key, 42), hi);
+            const vid = w.childId(w.childId(key, 43), hi);
+            const ked = try s.editor(kid, init_k, false);
+            const ved = try s.editor(vid, init_v, false);
+            const r = p.spacedRow(30, 6);
+            if (r.intersect(p.view).isEmpty()) continue;
+            const fw = @max(40, (r.w - 38) / 2);
+            _ = try w.textInput(c, kid, rect(r.x, r.y, fw, 30), ked, .{ .placeholder = "Header-Name", .font = .{ .px = 12, .mono = true } });
+            _ = try w.textInput(c, vid, rect(r.x + fw + 6, r.y, fw, 30), ved, .{ .placeholder = "Value", .font = .{ .px = 12, .mono = true } });
+            if ((try w.iconButton(c, w.childId(w.childId(key, 44), hi), rect(r.right() - 28, r.y + 1, 28, 28), .trash, .{})).clicked) remove_idx = hi;
+        }
+        if (remove_idx) |rm| {
+            for (rm..s.provider_header_rows - 1) |hi| {
+                const nk = try c.temp().dupe(u8, (try s.editor(w.childId(w.childId(key, 42), hi + 1), "", false)).text());
+                const nv = try c.temp().dupe(u8, (try s.editor(w.childId(w.childId(key, 43), hi + 1), "", false)).text());
+                try (try s.editor(w.childId(w.childId(key, 42), hi), "", false)).setText(nk);
+                try (try s.editor(w.childId(w.childId(key, 43), hi), "", false)).setText(nv);
+            }
+            try (try s.editor(w.childId(w.childId(key, 42), s.provider_header_rows - 1), "", false)).setText("");
+            try (try s.editor(w.childId(w.childId(key, 43), s.provider_header_rows - 1), "", false)).setText("");
+            s.provider_header_rows -= 1;
+            c.requestFrame();
+        }
+    }
+    if (s.provider_header_rows == 0) return null;
+    var map = pcol.Map(m.Str){};
+    for (0..s.provider_header_rows) |hi| {
+        const init_k: m.Str = if (saved_headers) |h| (if (hi < h.map.count()) h.map.keys()[hi] else "") else "";
+        const init_v: m.Str = if (saved_headers) |h| (if (hi < h.map.count()) h.map.values()[hi] else "") else "";
+        const k_txt = std.mem.trim(u8, (try s.editor(w.childId(w.childId(key, 42), hi), init_k, false)).text(), " \t");
+        const v_txt = (try s.editor(w.childId(w.childId(key, 43), hi), init_v, false)).text();
+        if (k_txt.len > 0) try map.map.put(c.temp(), k_txt, v_txt);
+    }
+    return if (map.map.count() > 0) map else null;
+}
+
+fn agentBindingsRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) ![]const m.Str {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    if (s.provider_draft_agents_key != key) {
+        s.provider_draft_agents_key = key;
+        s.provider_draft_agents = maskFromAgents(cfg.agents orelse &.{}, cfg.api);
+    }
+    const head_r = p.spacedRow(28, 6);
+    if (!head_r.intersect(p.view).isEmpty()) {
+        const lbl_w: f32 = @min(96, head_r.w * 0.25);
+        try c.label(rect(head_r.x, head_r.y, lbl_w, 26), s.local("Agents", "绑定智能体"), 12.5, c.palette.text_muted, false);
+        var x = head_r.x + lbl_w + 4;
+        var y = head_r.y;
+        for (g.runtime_ids, g.runtime_names, 0..) |_, name, i| {
+            const bit: u8 = @as(u8, 1) << @intCast(i);
+            const on = (s.provider_draft_agents & bit) != 0;
+            const bw = @min(head_r.right() - head_r.x, (try textWidth(c, name, 11.5, .medium)) + 18);
+            if (x > head_r.x + lbl_w + 4 and x + bw > head_r.right()) {
+                const next_r = p.spacedRow(26, 4);
+                x = next_r.x;
+                y = next_r.y;
+            }
+            const chip = rect(x, y, bw, 24);
+            x += bw + 4;
+            const act = try c.control(w.childId(w.childId(key, 50), i), chip, true);
+            if (on) try ui.glass.paintLiquidActivePill(c, chip, 12, 1) else try l.choiceSurface(c, chip, act, false);
+            try c.labelWeight(chip, name, 11.5, .medium, if (on) c.palette.accent else c.palette.text_muted, true);
+            if (act.clicked) {
+                s.provider_draft_agents ^= bit;
+                c.requestFrame();
+            }
+        }
+    }
+    return agentsFromMask(c, s.provider_draft_agents);
+}
+
+fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const key = prov.key;
+    try syncModelsDraft(s, key, prov.config.models orelse &.{});
+
+    const bar = p.row(30);
+    if (!bar.intersect(p.view).isEmpty()) {
+        var x = bar.x;
+        const add_lbl = s.local("Add model", "添加模型");
+        const aw = @min(bar.w, try l.buttonWidth(c, add_lbl, .plus));
+        if (try l.glassButton(c, w.childId(key, 60), rect(x, bar.y, aw, 28), add_lbl, .plus, true)) {
+            s.provider_add_model_open = !s.provider_add_model_open;
+            c.requestFrame();
+        }
+        x += aw + 6;
+        const en_lbl = s.local("Enable all", "全部启用");
+        const ew = @min(bar.right() - x, try l.buttonWidth(c, en_lbl, null));
+        if (ew > 36 and try l.glassButton(c, w.childId(key, 61), rect(x, bar.y, ew, 28), en_lbl, null, s.provider_models_draft.items.len > 0)) {
+            for (s.provider_models_draft.items) |*entry| entry.enabled = true;
+            cfg.models = s.provider_models_draft.items;
+            try f.emit(.{ .provider_save = cfg.* });
+        }
+        x += ew + 6;
+        const dis_lbl = s.local("Disable all", "全部停用");
+        const dw = @min(bar.right() - x, try l.buttonWidth(c, dis_lbl, null));
+        if (dw > 36 and try l.glassButton(c, w.childId(key, 62), rect(x, bar.y, dw, 28), dis_lbl, null, s.provider_models_draft.items.len > 0)) {
+            for (s.provider_models_draft.items) |*entry| entry.enabled = false;
+            cfg.models = s.provider_models_draft.items;
+            try f.emit(.{ .provider_save = cfg.* });
+        }
+        x += dw + 6;
+        const has_fetched = s.data.fetched_models.len > 0 and (s.data.fetched_provider_id.len == 0 or std.ascii.eqlIgnoreCase(s.data.fetched_provider_id, prov.config.id));
+        if (has_fetched) {
+            const imp_lbl = try f.fmt("{s} ({d})", .{ s.local("Import fetched", "导入拉取"), s.data.fetched_models.len });
+            const iw = @min(bar.right() - x, try l.buttonWidth(c, imp_lbl, .download));
+            if (iw > 36 and try l.glassButton(c, w.childId(key, 63), rect(x, bar.y, iw, 28), imp_lbl, .download, true)) {
+                s.provider_fetch_drawer_open = !s.provider_fetch_drawer_open;
+                c.requestFrame();
+            }
+        }
+    }
+
+    // Add Custom Model Form
+    if (s.provider_add_model_open) {
+        const mid_ed = try s.editor(w.childId(key, 70), "", false);
+        const mname_ed = try s.editor(w.childId(key, 71), "", false);
+        const ctx_ed = try s.editor(w.childId(key, 72), "128000", false);
+        const max_ed = try s.editor(w.childId(key, 73), "16384", false);
+        const r1 = p.row(30);
+        if (!r1.intersect(p.view).isEmpty()) {
+            const hw = (r1.w - 6) / 2;
+            _ = try w.textInput(c, w.childId(key, 70), rect(r1.x, r1.y, hw, 30), mid_ed, .{ .placeholder = s.local("Model ID (e.g. gpt-5)", "模型 ID（如 gpt-5）"), .font = .{ .px = 12, .mono = true } });
+            _ = try w.textInput(c, w.childId(key, 71), rect(r1.x + hw + 6, r1.y, hw, 30), mname_ed, .{ .placeholder = s.local("Display name", "显示名称") });
+        }
+        const r2 = p.row(30);
+        if (!r2.intersect(p.view).isEmpty()) {
+            const cw = (r2.w - 96) / 2;
+            _ = try w.textInput(c, w.childId(key, 72), rect(r2.x, r2.y, cw, 30), ctx_ed, .{ .placeholder = "Context window", .font = .{ .px = 12, .mono = true } });
+            _ = try w.textInput(c, w.childId(key, 73), rect(r2.x + cw + 6, r2.y, cw, 30), max_ed, .{ .placeholder = "Max tokens", .font = .{ .px = 12, .mono = true } });
+            const trimmed_id = std.mem.trim(u8, mid_ed.text(), " \t");
+            if (try l.accentButton(c, w.childId(key, 74), rect(r2.right() - 84, r2.y, 84, 30), s.local("Add", "添加"), .plus, trimmed_id.len > 0)) {
+                const aa = ensureModelsArena(s);
+                const ctx_val = std.fmt.parseInt(i64, std.mem.trim(u8, ctx_ed.text(), " \t"), 10) catch 128_000;
+                const max_val = std.fmt.parseInt(i64, std.mem.trim(u8, max_ed.text(), " \t"), 10) catch 16_384;
+                const dname = std.mem.trim(u8, mname_ed.text(), " \t");
+                try s.provider_models_draft.append(s.allocator, .{
+                    .id = try aa.dupe(u8, trimmed_id),
+                    .name = try aa.dupe(u8, if (dname.len > 0) dname else trimmed_id),
+                    .enabled = true,
+                    .reasoning = false,
+                    .input_images = false,
+                    .tool_calling = true,
+                    .context_window = ctx_val,
+                    .max_tokens = max_val,
+                });
+                try mid_ed.setText("");
+                try mname_ed.setText("");
+                s.provider_add_model_open = false;
+                cfg.models = s.provider_models_draft.items;
+                try f.emit(.{ .provider_save = cfg.* });
+            }
+        }
+    }
+
+    // Fetch / Import drawer
+    if (s.provider_fetch_drawer_open and s.data.fetched_models.len > 0) {
+        try l.banner(p, s.local("Fetched models ready to import into this provider:", "已拉取到以下模型，可导入当前供应商："), .accent);
+        const imp_all = p.row(28);
+        if (!imp_all.intersect(p.view).isEmpty() and try l.glassButton(c, w.childId(key, 75), rect(imp_all.x, imp_all.y, @min(imp_all.w, 150), 28), s.local("Import all", "全部导入"), .download, true)) {
+            const aa = ensureModelsArena(s);
+            for (s.data.fetched_models) |fm| {
+                const dup = for (s.provider_models_draft.items) |ex| {
+                    if (m.equal(ex.id, fm.id)) break true;
+                } else false;
+                if (!dup) {
+                    var cp = fm;
+                    cp.id = try aa.dupe(u8, fm.id);
+                    cp.name = try aa.dupe(u8, m.fallback(fm.name, fm.id));
+                    cp.enabled = true;
+                    try s.provider_models_draft.append(s.allocator, cp);
+                }
+            }
+            s.provider_fetch_drawer_open = false;
+            cfg.models = s.provider_models_draft.items;
+            try f.emit(.{ .provider_save = cfg.* });
+        }
+        for (s.data.fetched_models[0..@min(s.data.fetched_models.len, 8)], 0..) |fm, fi| {
+            const fr = p.row(28);
+            if (fr.intersect(p.view).isEmpty()) continue;
+            try c.label(rect(fr.x, fr.y, fr.w - 86, 28), m.fallback(fm.name, fm.id), 12, c.palette.text, false);
+            if (try l.glassButton(c, w.childId(w.childId(key, 76), fi), rect(fr.right() - 78, fr.y, 78, 26), s.local("Import", "导入"), .plus, true)) {
+                const aa = ensureModelsArena(s);
+                var cp = fm;
+                cp.id = try aa.dupe(u8, fm.id);
+                cp.name = try aa.dupe(u8, m.fallback(fm.name, fm.id));
+                cp.enabled = true;
+                try s.provider_models_draft.append(s.allocator, cp);
+                cfg.models = s.provider_models_draft.items;
+                try f.emit(.{ .provider_save = cfg.* });
+            }
+        }
+    }
+
+    // Inline capability toggles + Delete for each custom model
+    var del_idx: ?usize = null;
+    for (s.provider_models_draft.items, 0..) |*entry, mi| {
+        const mr = p.row(30);
+        if (mr.intersect(p.view).isEmpty()) continue;
+        const mkey = w.childId(w.childId(key, 80), mi);
+        const del_w: f32 = 26;
+        const cap_w: f32 = 54;
+        const right_used: f32 = del_w + 3 * (cap_w + 4) + 60;
+        try c.labelWeight(rect(mr.x, mr.y, @max(40, mr.w - right_used), 28), m.fallback(entry.name, entry.id), 12, .medium, if (entry.enabled) c.palette.text else c.palette.text_subtle, false);
+        var cx = mr.right() - right_used + 4;
+        const en_in = try c.control(w.childId(mkey, 0), rect(cx, mr.y + 3, 50, 22), true);
+        try w.badge(c, rect(cx, mr.y + 3, 50, 22), if (entry.enabled) s.local("On", "开") else s.local("Off", "关"), if (entry.enabled) .success else .neutral);
+        if (en_in.clicked) {
+            entry.enabled = !entry.enabled;
+            cfg.models = s.provider_models_draft.items;
+            try f.emit(.{ .provider_save = cfg.* });
+        }
+        cx += 54;
+        const caps = [_]struct { lbl: m.Str, on: bool }{
+            .{ .lbl = s.local("Reason", "推理"), .on = entry.reasoning },
+            .{ .lbl = s.local("Vision", "视觉"), .on = entry.input_images },
+            .{ .lbl = s.local("Tools", "工具"), .on = entry.tool_calling orelse false },
+        };
+        for (caps, 0..) |cap, ci| {
+            const cap_r = rect(cx, mr.y + 3, cap_w, 22);
+            const cin = try c.control(w.childId(mkey, ci + 1), cap_r, true);
+            try w.badge(c, cap_r, cap.lbl, if (cap.on) .accent else .neutral);
+            if (cin.clicked) {
+                switch (ci) {
+                    0 => entry.reasoning = !entry.reasoning,
+                    1 => entry.input_images = !entry.input_images,
+                    else => entry.tool_calling = !(entry.tool_calling orelse false),
+                }
+                cfg.models = s.provider_models_draft.items;
+                try f.emit(.{ .provider_save = cfg.* });
+            }
+            cx += cap_w + 4;
+        }
+        if ((try w.iconButton(c, w.childId(mkey, 9), rect(mr.right() - del_w, mr.y + 1, del_w, 26), .trash, .{})).clicked) {
+            del_idx = mi;
+        }
+    }
+    if (del_idx) |di| {
+        _ = s.provider_models_draft.orderedRemove(di);
+        cfg.models = s.provider_models_draft.items;
+        try f.emit(.{ .provider_save = cfg.* });
+    }
+    cfg.models = s.provider_models_draft.items;
+}
+
+fn readDraftConfig(s: *m.SettingsState, c: *w.UiContext, prov: Provider) !pcol.ProviderConfig {
+    var cfg = prov.config;
+    const key = prov.key;
+    const protocols = [_]m.Str{ "openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai", "multi", "magpie", cfg.api };
+    const name_ed = try s.editor(w.childId(key, 6), cfg.name, false);
+    const proto_ed = try s.editor(w.childId(key, 7), m.fallback(cfg.api, protocols[0]), false);
+    const url_ed = try s.editor(w.childId(key, 1), cfg.base_url, false);
+    const key_ed = try s.editor(w.childId(key, 2), cfg.api_key, false);
+    cfg.name = name_ed.text();
+    cfg.api = proto_ed.text();
+    cfg.base_url = url_ed.text();
+    cfg.api_key = key_ed.text();
+    if (s.provider_draft_enabled_key == key) cfg.enabled = s.provider_draft_enabled orelse cfg.enabled;
+    if (s.provider_draft_agents_key == key) cfg.agents = try agentsFromMask(c, s.provider_draft_agents);
+    if (s.provider_models_key == key and s.provider_models_draft.items.len > 0) cfg.models = s.provider_models_draft.items;
+    return cfg;
+}
+
+fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    var cfg = prov.config;
+    const key = prov.key;
+
+    try p.beginSection();
+
+    // Top row of Config Card: Title + Enabled toggle (or Wizard 3-step indicator)
+    if (prov.creating) {
+        const title_r = p.spacedRow(22, 6);
+        if (!title_r.intersect(p.view).isEmpty()) {
+            try c.labelWeight(title_r, s.local("Add custom provider", "添加自定义供应商"), 13.5, .semibold, c.palette.text, false);
+        }
+        const steps = [_]m.Str{
+            s.local("1. Preset & Basics", "1. 预设与基础"),
+            s.local("2. Headers & Agents", "2. 请求头与绑定"),
+            s.local("3. Models", "3. 模型配置"),
+        };
+        if (try p.segmentAt(w.childId(key, 30), p.spacedRow(28, 6), &steps, s.provider_wizard_step)) |step| {
+            s.provider_wizard_step = @intCast(step);
+            c.requestFrame();
+        }
+        if (s.provider_wizard_step == 0) try presetCatalog(p, key);
+    }
+
+    if (s.provider_draft_enabled_key != key) {
+        s.provider_draft_enabled_key = key;
+        s.provider_draft_enabled = cfg.enabled;
+    }
+    const enabled_val = s.provider_draft_enabled orelse cfg.enabled;
+    if (!prov.creating) {
+        const head_r = p.spacedRow(26, 8);
+        if (!head_r.intersect(p.view).isEmpty()) {
+            try c.labelWeight(rect(head_r.x, head_r.y, @max(40, head_r.w - 130), head_r.h), s.local("Connection & protocol", "连接与协议配置"), 13, .semibold, c.palette.text, false);
+            const en_lbl = s.local("Enabled", "启用");
+            const ew = try textWidth(c, en_lbl, 12, .medium);
+            try c.label(rect(head_r.right() - 50 - ew, head_r.y, ew, head_r.h), en_lbl, 12, c.palette.text_muted, false);
+            if (try p.toggleAt(w.childId(key, 31), rect(head_r.right() - 44, head_r.y, 44, 24), enabled_val)) |v| {
+                s.provider_draft_enabled = v;
+                c.requestFrame();
+            }
+        }
+    }
+    cfg.enabled = s.provider_draft_enabled orelse cfg.enabled;
+
+    const protocols = [_]m.Str{ "openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai", "multi", "magpie", cfg.api };
+    const protocol_count: usize = if (cfg.api.len > 0 and l.selected(&protocols, cfg.api) == 6) 7 else 6;
+    const choices = protocols[0..protocol_count];
+    const name_ed = try s.editor(w.childId(key, 6), cfg.name, false);
+    const proto_ed = try s.editor(w.childId(key, 7), m.fallback(cfg.api, protocols[0]), false);
+    const url_ed = try s.editor(w.childId(key, 1), cfg.base_url, false);
+
+    if (!prov.creating or s.provider_wizard_step == 0) {
+        if (p.body.w >= 460) {
+            // Compact 2-column form layout (saves vertical height so Model Cards remain visible immediately)
+            const gap: f32 = 12;
+            const col_w = (p.body.w - gap) / 2;
+
+            const lbl1 = p.spacedRow(16, 4);
+            if (!lbl1.intersect(p.view).isEmpty()) {
+                try c.labelWeight(rect(lbl1.x, lbl1.y, col_w, 16), s.local("Name", "名称"), 11.5, .medium, c.palette.text_muted, false);
+                try c.labelWeight(rect(lbl1.x + col_w + gap, lbl1.y, col_w, 16), s.local("Protocol", "协议"), 11.5, .medium, c.palette.text_muted, false);
+            }
+            const row1 = p.spacedRow(32, 8);
+            if (!row1.intersect(p.view).isEmpty()) {
+                _ = try w.textInput(c, w.childId(key, 6), rect(row1.x, row1.y, col_w, 32), name_ed, .{ .placeholder = s.local("Provider name", "供应商名称"), .font = .{ .px = 13 } });
+                if (try l.choice(f, w.childId(key, 7), rect(row1.x + col_w + gap, row1.y, col_w, 32), choices, l.selected(choices, proto_ed.text()))) |i|
+                    try proto_ed.setText(choices[i]);
+            }
+
+            const lbl2 = p.spacedRow(16, 4);
+            if (!lbl2.intersect(p.view).isEmpty()) {
+                try c.labelWeight(rect(lbl2.x, lbl2.y, col_w, 16), s.tr(.base_url), 11.5, .medium, c.palette.text_muted, false);
+                try c.labelWeight(rect(lbl2.x + col_w + gap, lbl2.y, col_w, 16), s.tr(.api_key), 11.5, .medium, c.palette.text_muted, false);
+            }
+            const row2 = p.spacedRow(32, 8);
+            if (!row2.intersect(p.view).isEmpty()) {
+                _ = try w.textInput(c, w.childId(key, 1), rect(row2.x, row2.y, col_w, 32), url_ed, .{ .placeholder = "https://…", .font = .{ .px = 12.5, .mono = true } });
+                cfg.api_key = try password(f, w.childId(key, 2), rect(row2.x + col_w + gap, row2.y, col_w, 32), cfg.api_key);
+            } else {
+                cfg.api_key = (try s.editor(w.childId(key, 2), cfg.api_key, false)).text();
+            }
+        } else {
+            // Narrow single-column stacked layout
+            const nr = try p.field(s.local("Name", "名称"));
+            if (!nr.intersect(p.view).isEmpty()) _ = try w.textInput(c, w.childId(key, 6), nr, name_ed, .{ .placeholder = s.local("Provider name", "供应商名称") });
+            if (try p.menu(w.childId(key, 7), s.local("Protocol", "协议"), choices, l.selected(choices, proto_ed.text()))) |i| try proto_ed.setText(choices[i]);
+            const ur = try p.field(s.tr(.base_url));
+            if (!ur.intersect(p.view).isEmpty()) _ = try w.textInput(c, w.childId(key, 1), ur, url_ed, .{ .placeholder = "https://…" });
+            cfg.api_key = try password(f, w.childId(key, 2), try p.field(s.tr(.api_key)), cfg.api_key);
+        }
+    } else {
+        cfg.api_key = (try s.editor(w.childId(key, 2), cfg.api_key, false)).text();
+    }
+    cfg.name = name_ed.text();
+    cfg.api = proto_ed.text();
+    cfg.base_url = url_ed.text();
+
+    // Provider OAuth + Headers + Agent Bindings
+    if (!prov.creating or s.provider_wizard_step == 1) {
+        try providerOAuthSection(p, prov, cfg.base_url);
+        cfg.headers = try headersEditor(p, key, cfg.headers);
+        cfg.agents = try agentBindingsRow(p, key, cfg);
+    } else {
+        cfg.agents = try agentsFromMask(c, if (s.provider_draft_agents_key == key) s.provider_draft_agents else maskFromAgents(cfg.agents orelse &.{}, cfg.api));
+    }
+
+    // Custom Models CRUD on Wizard Step 2
+    if (prov.creating and s.provider_wizard_step == 2) {
+        try customModelCrudSection(p, prov, &cfg);
+    } else if (s.provider_models_key == key and s.provider_models_draft.items.len > 0) {
+        cfg.models = s.provider_models_draft.items;
+    }
+
+    // Wizard navigation + Save / Delete row
+    const action_r = p.spacedRow(30, 2);
+    if (!action_r.intersect(p.view).isEmpty()) {
+        if (prov.creating) {
+            if (s.provider_wizard_step > 0 and try l.glassButton(c, w.childId(key, 32), rect(action_r.x, action_r.y, 82, 28), s.local("Back", "上一步"), .arrow_left, true)) {
+                s.provider_wizard_step -= 1;
+                c.requestFrame();
+            }
+            if (s.provider_wizard_step < 2 and try l.glassButton(c, w.childId(key, 33), rect(action_r.x + (if (s.provider_wizard_step > 0) @as(f32, 88) else 0), action_r.y, 86, 28), s.local("Next", "下一步"), .arrow_right, true)) {
+                s.provider_wizard_step += 1;
+                c.requestFrame();
+            }
+            const save_lbl = s.tr(.save);
+            const save_w = @min(action_r.w, try l.buttonWidth(c, save_lbl, .save));
+            if (try l.accentButton(c, w.childId(key, 5), rect(action_r.right() - save_w, action_r.y, save_w, 28), save_lbl, .save, true)) {
+                try f.emit(.{ .provider_save = cfg });
+            }
+        } else {
+            const del_lbl = s.tr(.delete);
+            const save_lbl = s.tr(.save);
+            const del_w = @min(action_r.w * 0.45, try l.buttonWidth(c, del_lbl, .trash));
+            const save_w = @min(action_r.w * 0.45, try l.buttonWidth(c, save_lbl, .save));
+            if (try l.dangerGlassButton(c, w.childId(key, 8), rect(action_r.x, action_r.y, del_w, 28), del_lbl, .trash, true)) {
+                try f.emit(.{ .provider_delete = cfg.id });
+            }
+            if (try l.accentButton(c, w.childId(key, 5), rect(action_r.right() - save_w, action_r.y, save_w, 28), save_lbl, .save, true)) {
+                try f.emit(.{ .provider_save = cfg });
+            }
+        }
+    }
+    try p.endSection();
+    return cfg;
+}
+
+pub const effortLabel = @import("thinking_level.zig").label;
+
+fn context(f: *m.Frame, tokens: i64) !m.Str {
+    if (tokens <= 0) return "";
+    if (@rem(tokens, 1_000_000) == 0) return f.fmt("{d}M", .{@divTrunc(tokens, 1_000_000)});
+    if (tokens >= 1_000_000) return f.fmt("{d:.1}M", .{@as(f64, @floatFromInt(tokens)) / 1_000_000});
+    if (tokens >= 1000) return f.fmt("{d}K", .{@divTrunc(tokens, 1000)});
+    return f.fmt("{d}", .{tokens});
+}
+
+fn serviceTierSpeed(tiers: ?[]const pcol.ServiceTierOption) struct { fast: bool, ultrafast: bool } {
+    var fast = false;
+    var ultrafast = false;
+    for (tiers orelse &.{}) |t| {
+        if (std.ascii.eqlIgnoreCase(t.tier, "ultrafast")) {
+            ultrafast = true;
+            fast = true;
+        } else if (std.ascii.eqlIgnoreCase(t.tier, "fast") or std.ascii.eqlIgnoreCase(t.tier, "priority")) {
+            fast = true;
+        }
+    }
+    return .{ .fast = fast, .ultrafast = ultrafast };
+}
+
+const Model = struct {
+    key: m.Str,
+    name: m.Str,
+    efforts: []const m.Str,
+    effort: m.Str = "",
+    tokens: i64,
+    max_tokens: i64 = 0,
+    default: bool = false,
+    reasoning: bool,
+    vision: bool,
+    tools: bool,
+    fast: bool = false,
+    ultrafast: bool = false,
+    is_group: bool = false,
+    enabled: bool = true,
+    agents: []const m.Str = &.{},
+};
+
+fn fromRuntime(model: pcol.ModelInfo) Model {
+    const ctx = model.context_window orelse pcol.ContextWindowInfo{};
+    const spd = serviceTierSpeed(model.service_tiers);
+    return .{
+        .key = model.id,
+        .name = model.name,
+        .efforts = model.efforts orelse &.{},
+        .effort = model.default_effort,
+        .tokens = if (ctx.default > 0) ctx.default else ctx.max,
+        .max_tokens = model.max_tokens,
+        .reasoning = model.reasoning orelse (if (model.efforts) |list| list.len > 0 else false),
+        .vision = model.input_images orelse false,
+        .tools = model.tool_calling orelse false,
+        .fast = spd.fast,
+        .ultrafast = spd.ultrafast,
+        .default = model.is_default,
+    };
+}
+
+fn fromProvider(model: pcol.CustomModelEntry) Model {
+    const spd = serviceTierSpeed(model.service_tiers);
+    return .{
+        .key = model.id,
+        .name = model.name,
+        .efforts = model.efforts orelse &.{},
+        .tokens = model.context_window,
+        .max_tokens = model.max_tokens,
+        .reasoning = model.reasoning or (if (model.efforts) |list| list.len > 0 else false),
+        .vision = model.input_images,
+        .tools = model.tool_calling orelse false,
+        .fast = spd.fast,
+        .ultrafast = spd.ultrafast,
+        .is_group = model.is_group,
+        .enabled = model.enabled,
+        .agents = model.agents orelse &.{},
+    };
+}
+
+fn routedModel(data: *m.SettingsData, provider: m.Str, model: m.Str, runtime: m.Str) ?m.Str {
+    const rt = g.runtime(data, runtime) orelse return null;
+    for (rt.Models orelse &.{}) |entry| {
+        if (m.equal(entry.custom_provider_id, provider) and (m.equal(entry.resolved_id, model) or m.equal(entry.id, model))) return entry.id;
+    }
+    return null;
+}
+
+fn hasAgent(agents: []const m.Str, rid: m.Str) bool {
+    for (agents) |raw| if (m.equal(pcol.canonicalRuntimeId(raw), rid)) return true;
+    return false;
+}
+
+fn protocolRuntimes(api: m.Str) []const m.Str {
+    if (m.equal(api, "openai-responses") or m.equal(api, "openai-completions")) return &.{ "codex", "dim", "pi" };
+    if (m.equal(api, "anthropic-messages")) return &.{ "claude", "dim", "pi" };
+    if (m.equal(api, "google-generative-ai") or m.equal(api, "google")) return &.{ "dim", "pi" };
+    if (m.equal(api, "multi") or m.equal(api, "magpie")) return &.{ "codex", "claude", "dim", "pi" };
+    return &.{};
+}
+
+const RuntimeChoices = struct {
+    ids: [5]m.Str = undefined,
+    labels: [5]m.Str = undefined,
+    count: usize = 0,
+};
+
+fn collectProviderRuntimes(s: *const m.SettingsState, prov: Provider) RuntimeChoices {
+    var out = RuntimeChoices{};
+    for (g.runtime_ids, g.runtime_names) |rid, label| {
+        const advertised = if (g.runtime(&s.data, rid)) |rt| for (rt.Models orelse &.{}) |entry| {
+            if (m.equal(entry.custom_provider_id, prov.config.id)) break true;
+        } else false else false;
+        const assigned = for (prov.config.models orelse &.{}) |model| {
+            if (hasAgent(model.agents orelse &.{}, rid)) break true;
+        } else false;
+        if (!advertised and !assigned and !hasAgent(prov.config.agents orelse &.{}, rid)) continue;
+        out.ids[out.count] = rid;
+        out.labels[out.count] = label;
+        out.count += 1;
+    }
+    if (out.count == 0) {
+        const compatible = protocolRuntimes(prov.config.api);
+        for (g.runtime_ids, g.runtime_names) |rid, label| {
+            if (!hasAgent(compatible, rid)) continue;
+            out.ids[out.count] = rid;
+            out.labels[out.count] = label;
+            out.count += 1;
+        }
+    }
+    return out;
+}
+
+fn configuredProvider(data: *const m.SettingsData, key: m.Str) bool {
+    for (data.settings.model_providers orelse &.{}) |provider|
+        if (std.ascii.eqlIgnoreCase(provider.id, key)) return true;
+    return false;
+}
+
+fn saveDefault(f: *m.Frame, pick: m.ModelChoice) !void {
+    if (configuredProvider(&f.s.data, pick.provider))
+        return f.emit(.{ .runtime_set_default = .{ .runtime = pick.provider, .model = pick.model, .effort = pick.effort } });
+    return f.emit(.{ .select_model_default = pick });
+}
+
+fn resolveCardAgents(s: *const m.SettingsState, prov: Provider, model: Model, buf: *[5]m.Str) []const m.Str {
+    var n: usize = 0;
+    if (prov.builtin) {
+        buf[n] = prov.config.id;
+        n += 1;
+        if (m.equal(prov.config.id, "codex")) {
+            const rt = prov.runtime orelse pcol.RuntimeInfo{};
+            const bridge = s.data.settings.bridge_codex_to_pi orelse runtimeLoggedIn(rt);
+            if (bridge) {
+                for ([_]m.Str{ "pi", "dim" }) |extra| {
+                    buf[n] = extra;
+                    n += 1;
+                }
+            }
+        }
+        return buf[0..n];
+    }
+    const src = if (model.agents.len > 0)
+        model.agents
+    else if (prov.config.agents) |a|
+        (if (a.len > 0) a else protocolRuntimes(prov.config.api))
+    else
+        protocolRuntimes(prov.config.api);
+    for (src) |raw| {
+        const cid = pcol.canonicalRuntimeId(raw);
+        if (cid.len == 0 or n >= buf.len) continue;
+        const dup = for (buf[0..n]) |ex| {
+            if (m.equal(ex, cid)) break true;
+        } else false;
+        if (!dup) {
+            buf[n] = cid;
+            n += 1;
+        }
+    }
+    return buf[0..n];
+}
+
+const CardModelItem = struct {
+    model: Model,
+    mid: u64,
+    qualified: m.Str,
+    available: bool,
+    selected: bool,
+    effort: m.Str,
+    pick: m.ModelChoice,
+    fav: bool,
+};
+
+fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem, card_r: w.Rect) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const pal = c.palette;
+    const model = item.model;
+    const mid = item.mid;
+
+    if (card_r.intersect(p.view).isEmpty()) return;
+
+    // 1. Register main card hit target FIRST, then top-right / middle-right child controls ON TOP.
+    const card_in = try c.control(mid, card_r, item.available);
+
+    const pad_x: f32 = 12;
+    const inner_x = card_r.x + pad_x;
+    const inner_right = card_r.right() - pad_x;
+
+    // Top-right favorite star button (always registered at childId(mid, 0) for toggle_favorite_model!)
+    const star_r = rect(inner_right - 20, card_r.y + 11, 20, 20);
+    const star_in = try c.control(w.childId(mid, 0), star_r, true);
+
+    // Middle-right compact effort selector pill (childId(mid, 1)) when selected & model supports efforts
+    const show_effort_pill = item.selected and item.available and model.efforts.len > 0;
+    const effort_txt = if (show_effort_pill) effortLabel(s, item.effort) else "";
+    var effort_r = w.Rect{};
+    var effort_in = w.Interaction{};
+    if (show_effort_pill and effort_txt.len > 0) {
+        const ew = @min(110, (try textWidth(c, effort_txt, 11.5, .medium)) + 16);
+        effort_r = rect(inner_right - ew, card_r.y + 50, ew, 22);
+        effort_in = try c.control(w.childId(mid, 1), effort_r, true);
+    }
+
+    const hovered = card_in.hovered or star_in.hovered or effort_in.hovered;
+
+    // 2. Card surface (crisp floating glass card; refined teal/accent border when selected)
+    if (item.selected) {
+        var shadow = c.pixels(card_r);
+        shadow[1] += 2 * c.scale;
+        try c.scene.shadow(shadow, 12 * c.scale, alpha(pal.accent, if (pal.dark) 0.22 else 0.08), 6 * c.scale, c.pixels(card_r), false);
+        const fill = if (pal.dark)
+            mix(pal.panel_opaque, pal.accent_fill, 0.14)
+        else
+            mix(white, pal.accent_surface, 0.24);
+        try c.border(card_r, 12, fill, alpha(pal.accent, 0.44), 1.25 / c.scale);
+        try ui.glass.paintGlassOpticalSheen(c, card_r, 12, alpha(white, if (pal.dark) 0.025 else 0.14), alpha(white, if (pal.dark) 0.08 else 0.36));
+    } else if (hovered) {
+        var shadow = c.pixels(card_r);
+        shadow[1] += 2 * c.scale;
+        try c.scene.shadow(shadow, 12 * c.scale, alpha(ui.theme.hex(0x121c2a), if (pal.dark) 0.28 else 0.06), 7 * c.scale, c.pixels(card_r), false);
+        const fill = if (pal.dark) alpha(pal.surface_raised, 0.72) else alpha(white, 0.94);
+        try c.border(card_r, 12, fill, pal.border_strong, 1 / c.scale);
+    } else {
+        try l.glassCard(c, card_r);
+    }
+    if (card_in.focused and c.focus_visible) try c.border(card_r, 12, @splat(0), pal.focus, 1.5 / c.scale);
+
+    // 3. Top Header Row: 28x28 brand icon tile + 13.5px semibold Title + 11px mono ID + [Default] + Star
+    const icon_r = rect(inner_x, card_r.y + 12, 28, 28);
+    const tile_fill = if (pal.dark) alpha(white, 0.06) else alpha(pal.surface, 0.78);
+    try c.border(icon_r, 8, tile_fill, pal.border_subtle, 1 / c.scale);
+    const brand_slug = rich.ai_logo.catalogModelBrandSlug(m.fallback(target, prov.config.id), item.qualified, model.name);
+    try c.brandSlug(brand_slug, rect(icon_r.x + 6, icon_r.y + 6, 16, 16), null);
+
+    // Top-right badges (laid out right-to-left)
+    var top_right_x = star_r.x - 4;
+    if (item.fav or hovered or star_in.hovered or star_in.focused) {
+        if (star_in.hovered or star_in.pressed) try c.box(star_r, 6, pal.surface_hover);
+        try c.icon(
+            if (item.fav) .star_filled else .star,
+            rect(star_r.x + 3.5, star_r.y + 3.5, 13, 13),
+            if (item.fav) pal.accent2 else alpha(pal.icon_muted, if (star_in.hovered) 0.95 else 0.65),
+        );
+    }
+    if (item.selected) {
+        const def_lbl = s.local("Default", "默认");
+        const dw = (try textWidth(c, def_lbl, 10.5, .semibold)) + 12;
+        if (top_right_x - dw > icon_r.right() + 40) {
+            _ = try quietBadge(c, top_right_x - dw, card_r.y + 12, def_lbl, true);
+            top_right_x -= dw + 6;
+        }
+    }
+
+    const title_x = icon_r.right() + 9;
+    const title_w = @max(10, top_right_x - title_x);
+    const title_color = if (!model.enabled) pal.text_subtle else pal.text;
+    try c.labelWeight(rect(title_x, card_r.y + 10, title_w, 18), m.fallback(model.name, model.key), 13.5, .semibold, title_color, false);
+    try c.labelStyled(rect(title_x, card_r.y + 27, @max(10, inner_right - title_x - 22), 15), model.key, .{
+        .px = 11,
+        .mono = true,
+        .color = pal.text_subtle,
+    });
+
+    // 4. Middle Row (y + 49): Compact 24x24 semantic capability icon tiles + right-aligned Effort pill if active
+    var cx = inner_x;
+    const cy = card_r.y + 49;
+    if (model.is_group) {
+        try capIconTile(c, rect(cx, cy, 24, 24), .shuffle, .info);
+        cx += 29;
+    }
+    if (model.reasoning) {
+        try capIconTile(c, rect(cx, cy, 24, 24), .brain, .primary);
+        cx += 29;
+    }
+    if (model.vision) {
+        try capIconTile(c, rect(cx, cy, 24, 24), .eye, .accent);
+        cx += 29;
+    }
+    if (model.tools) {
+        try capIconTile(c, rect(cx, cy, 24, 24), .wrench, .success);
+        cx += 29;
+    }
+    if (model.ultrafast) {
+        try capIconTile(c, rect(cx, cy, 24, 24), .rocket, .warning);
+        cx += 29;
+    } else if (model.fast) {
+        try capIconTile(c, rect(cx, cy, 24, 24), .zap, .warning);
+        cx += 29;
+    }
+
+    if (!effort_r.isEmpty()) {
+        const ef_fill = if (effort_in.hovered) pal.accent_surface else pal.surface;
+        const ef_edge = if (effort_in.hovered) alpha(pal.accent, 0.36) else pal.border_subtle;
+        try c.border(effort_r, 6, ef_fill, ef_edge, 1 / c.scale);
+        try c.labelWeight(effort_r, effort_txt, 11.5, .medium, if (effort_in.hovered) pal.accent else pal.text, true);
+    }
+
+    // 5. Bottom Footer Row (separated by 1px subtle hairline at y + 78)
+    const div_y = card_r.y + 78;
+    try c.box(rect(inner_x, div_y, inner_right - inner_x, 1 / c.scale), 0, pal.border_subtle);
+
+    const foot_y = card_r.y + 83;
+
+    // Measure right-side token specs first so left-side agent chips never collide
+    const ctx_str = try context(f, model.tokens);
+    const max_str = try context(f, model.max_tokens);
+    const ctx_tw = if (ctx_str.len > 0) try textWidth(c, ctx_str, 10.5, .medium) else 0;
+    const max_tw = if (max_str.len > 0) try textWidth(c, max_str, 10.5, .medium) else 0;
+    var specs_w: f32 = 0;
+    if (ctx_str.len > 0) specs_w += 11 + 3 + ctx_tw;
+    if (max_str.len > 0) specs_w += (if (specs_w > 0) @as(f32, 7) else 0) + 11 + 2 + max_tw;
+
+    var sx = inner_right - specs_w;
+    if (ctx_str.len > 0) {
+        try c.icon(.database, rect(sx, foot_y + 4.5, 10.5, 10.5), pal.text_subtle);
+        sx += 14;
+        try c.labelWeight(rect(sx, foot_y, ctx_tw + 2, 20), ctx_str, 10.5, .medium, pal.text_muted, false);
+        sx += ctx_tw + 7;
+    }
+    if (max_str.len > 0) {
+        try c.icon(.arrow_up, rect(sx, foot_y + 4.5, 10.5, 10.5), pal.text_subtle);
+        sx += 13;
+        try c.labelWeight(rect(sx, foot_y, max_tw + 2, 20), max_str, 10.5, .medium, pal.text_muted, false);
+    }
+
+    // Left-side bound Agent mini-chips
+    var agent_buf: [5]m.Str = undefined;
+    const card_agents = resolveCardAgents(s, prov, model, &agent_buf);
+    var ax = inner_x;
+    const agent_limit = inner_right - specs_w - (if (specs_w > 0) @as(f32, 8) else 0);
+    for (card_agents) |rid| {
+        const avail = agent_limit - ax;
+        if (avail < 36) break;
+        const cw = try agentMiniChip(c, ax, foot_y, avail, rid);
+        if (cw <= 0) break;
+        ax += cw + 4;
+    }
+
+    // 6. Interactions
+    if (card_in.clicked and item.available) {
+        try saveDefault(f, item.pick);
+        c.requestFrame();
+    }
+    if (star_in.clicked) {
+        try f.emit(.{ .toggle_favorite_model = if (item.available) item.pick else .{ .provider = prov.config.id, .model = model.key } });
+        c.requestFrame();
+    }
+    const menu_key = w.childId(mid, 2);
+    if (effort_in.clicked and item.available and model.efforts.len > 0) {
+        s.menu = menu_key;
+        c.requestFrame();
+    }
+    if (s.menu == menu_key and model.efforts.len > 0) {
+        const labels = try c.temp().alloc(m.Str, model.efforts.len);
+        for (model.efforts, labels) |value, *label| label.* = effortLabel(s, value);
+        var open = true;
+        const anchor = if (!effort_r.isEmpty()) effort_r else rect(inner_right - 90, card_r.y + 50, 90, 22);
+        const res = try w.contextMenu(c, menu_key, anchor, labels, l.selected(model.efforts, item.effort), &open);
+        if (!open) s.menu = null;
+        if (res.changed) {
+            var updated = item.pick;
+            updated.effort = model.efforts[res.index];
+            try saveDefault(f, updated);
+            c.requestFrame();
+        }
+    }
+}
+
+fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_height: bool) !void {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
+    const pal = c.palette;
+
+    // Resolve target runtime for default model routing
+    const rt_choices = if (prov.builtin) RuntimeChoices{} else collectProviderRuntimes(s, prov);
+    var target: m.Str = if (prov.builtin) prov.config.id else "";
+    var rt_index: usize = 0;
+    var rt_ed: ?*m.Editor = null;
+    if (!prov.builtin and rt_choices.count > 0) {
+        const ed = try s.editor(w.childId(prov.key, 11), rt_choices.ids[l.selected(rt_choices.ids[0..rt_choices.count], s.prefs.LastRuntime)], false);
+        rt_ed = ed;
+        rt_index = l.selected(rt_choices.ids[0..rt_choices.count], ed.text());
+        target = rt_choices.ids[rt_index];
+    }
+
+    const query = try s.editor(id("model.search"), "", false);
+
+    // 1. Model List Header Row: Left = "模型列表 (N)" (+ inline runtime selector for custom), Right = Compact Search Box
+    // Process search input & capability filter chips BEFORE filtering `visible` so both the list and count update in 0 frames.
+    const hdr_row = p.spacedRow(30, 8);
+    const hdr_visible = !hdr_row.intersect(p.view).isEmpty();
+    const search_w = @min(210, @max(120, hdr_row.w * 0.42));
+    const search_r = rect(hdr_row.right() - search_w, hdr_row.y + 1, search_w, 28);
+    if (hdr_visible) {
+        _ = try glassSearchInput(c, id("model.search"), search_r, query, s.local("Search models…", "搜索模型..."));
+    }
+
+    // 2. Capability Filter Chips Row (6 icon+label compact pills matching Screenshot 3)
+    const CapFilter = struct { label: m.Str, icon: ?w.IconId };
+    const filters = [_]CapFilter{
+        .{ .label = s.local("All capabilities", "全部能力"), .icon = null },
+        .{ .label = s.local("Reasoning", "深度思考"), .icon = .brain },
+        .{ .label = s.local("Vision", "视觉"), .icon = .eye },
+        .{ .label = s.local("Tool calling", "工具调用"), .icon = .wrench },
+        .{ .label = s.local("Long context", "长上下文"), .icon = .layers },
+        .{ .label = s.local("Fast speed", "极速"), .icon = .zap },
+    };
+    var filter_row = p.spacedRow(26, 10);
+    var fx = filter_row.x;
+    for (filters, 0..) |flt, i| {
+        const tw = try textWidth(c, flt.label, 11.5, .medium);
+        const iw: f32 = if (flt.icon != null) 16 else 0;
+        const cw = @min(filter_row.w, tw + iw + 18);
+        if (fx > filter_row.x and fx + cw > filter_row.right()) {
+            filter_row = p.spacedRow(26, 8);
+            fx = filter_row.x;
+        }
+        const chip = rect(fx, filter_row.y, cw, 26);
+        fx += cw + 6;
+        if (chip.intersect(p.view).isEmpty()) continue;
+        const input = try c.control(w.childId(id("models.capability"), i), chip, true);
+        if (input.clicked) {
+            s.capability_filter = if (i != 0 and s.capability_filter == i) 0 else i;
+            c.requestFrame();
+        }
+        const active = s.capability_filter == i;
+        if (active) {
+            try ui.glass.paintLiquidActivePill(c, chip, 8, 1);
+        } else if (input.hovered) {
+            try l.hoverGlass(c, chip, 8);
+        } else {
+            const bg = if (pal.dark) alpha(white, 0.05) else alpha(white, 0.72);
+            try c.border(chip, 8, bg, pal.border_subtle, 1 / c.scale);
+        }
+        if (input.focused and c.focus_visible) try c.border(chip, 8, @splat(0), pal.focus, 1 / c.scale);
+        const ink = if (active) pal.accent else if (input.hovered) pal.text else pal.text_muted;
+        if (flt.icon) |ic| {
+            try c.icon(ic, rect(chip.x + 8, chip.y + (chip.h - 12) / 2, 12, 12), ink);
+            try c.labelWeight(rect(chip.x + 24, chip.y, @max(0, chip.w - 30), chip.h), flt.label, 11.5, .medium, ink, false);
+        } else {
+            try c.labelWeight(chip, flt.label, 11.5, .medium, ink, true);
+        }
+    }
+
+    // Gather & filter visible models using the updated search query and capability filter
+    const runtimes = if (prov.runtime) |rt| rt.Models orelse &.{} else &.{};
+    const models = prov.config.models orelse &.{};
+    const total_count = if (prov.builtin) runtimes.len else models.len;
+    const cfg = if (s.data.settings.runtimes) |map| map.map.get(target) orelse pcol.RuntimeConfig{} else pcol.RuntimeConfig{};
+    const chosen = s.data.selected_model;
+    const legacy_custom = configuredProvider(&s.data, chosen.provider);
+    const last_runtime = if (legacy_custom) s.prefs.LastRuntime else m.fallback(chosen.provider, s.prefs.LastRuntime);
+    const same_runtime = target.len > 0 and m.equal(pcol.canonicalRuntimeId(last_runtime), target);
+    const prefer_last = same_runtime and chosen.model.len > 0 and (!configuredProvider(&s.data, target) or cfg.model.len == 0);
+
+    var visible: std.ArrayList(CardModelItem) = .empty;
+    for (0..total_count) |i| {
+        const model = if (prov.builtin) fromRuntime(runtimes[i]) else fromProvider(models[i]);
+        if (!matches(model.name, query.text()) and !matches(model.key, query.text())) continue;
+        const include = switch (s.capability_filter) {
+            1 => model.reasoning,
+            2 => model.vision,
+            3 => model.tools,
+            4 => model.tokens >= 128_000,
+            5 => model.fast or model.ultrafast,
+            else => true,
+        };
+        if (!include) continue;
+        const mid = modelId(prov.key, model.key);
+        const qualified = if (prov.builtin)
+            model.key
+        else
+            routedModel(&s.data, prov.config.id, model.key, target) orelse try f.fmt("{s}/{s}", .{ prov.config.id, model.key });
+        const available = target.len > 0 and (model.agents.len == 0 or hasAgent(model.agents, target));
+        const legacy_match = !prov.builtin and m.equal(chosen.provider, prov.config.id) and m.equal(chosen.model, model.key);
+        const selected = if (prefer_last)
+            m.equal(chosen.model, qualified) or legacy_match
+        else if (cfg.model.len > 0)
+            m.equal(cfg.model, qualified)
+        else
+            model.default;
+        const saved_effort = if (selected) (if (prefer_last) chosen.effort else cfg.effort) else "";
+        const preferred = m.fallback(saved_effort, model.effort);
+        const use_default = selected and (prefer_last or cfg.model.len > 0) and saved_effort.len == 0;
+        const effort = if (!use_default and model.efforts.len > 0) model.efforts[l.selected(model.efforts, preferred)] else "";
+        var fav = false;
+        for (s.data.favorites) |v| {
+            if ((m.equal(v.provider, target) and m.equal(v.model, qualified)) or (m.equal(v.provider, prov.config.id) and m.equal(v.model, model.key))) {
+                fav = true;
+                break;
+            }
+        }
+        try visible.append(c.temp(), .{
+            .model = model,
+            .mid = mid,
+            .qualified = qualified,
+            .available = available,
+            .selected = selected,
+            .effort = effort,
+            .pick = .{ .provider = target, .model = qualified, .effort = effort },
+            .fav = fav,
+        });
+    }
+
+    // Paint exact "模型列表 (N)" header count (+ inline runtime selector for custom) into `hdr_row`
+    if (hdr_visible) {
+        const list_hdr = try f.fmt("{s} ({d})", .{ s.local("Models", "模型列表"), visible.items.len });
+        const hw = try textWidth(c, list_hdr, 13, .semibold);
+        try c.labelWeight(rect(hdr_row.x + 2, hdr_row.y, @min(hw + 6, search_r.x - hdr_row.x - 8), 30), list_hdr, 13, .semibold, pal.text, false);
+
+        if (!prov.builtin and rt_choices.count > 0) {
+            const pick_x = hdr_row.x + hw + 14;
+            const avail_w = search_r.x - pick_x - 10;
+            if (avail_w >= 88) {
+                const pick_r = rect(pick_x, hdr_row.y + 2, @min(148, avail_w), 26);
+                if (try l.choiceWithIcons(f, w.childId(prov.key, 11), pick_r, rt_choices.labels[0..rt_choices.count], rt_index, .{ .runtimes = rt_choices.ids[0..rt_choices.count] })) |i| {
+                    try rt_ed.?.setText(rt_choices.ids[i]);
+                    c.requestFrame();
+                }
+            }
+        }
+    }
+
+    // 3. 2-Column Model Cards Grid (Responsive: 2 cols >= 460px, 1 col narrower)
+    const cols: usize = if (p.body.w >= 460) 2 else 1;
+    const col_gap: f32 = 10;
+    const card_h: f32 = 108;
+    const card_w = if (cols == 2) (p.body.w - col_gap) / 2 else p.body.w;
+
+    var idx: usize = 0;
+    var effort_card: ?CardModelItem = null;
+    while (idx < visible.items.len) : (idx += cols) {
+        const row_r = p.spacedRow(card_h, 10);
+        const end = @min(idx + cols, visible.items.len);
+        for (idx..end, 0..) |mi, ci| {
+            const item = visible.items[mi];
+            const card_r = rect(row_r.x + l.num(ci) * (card_w + col_gap), row_r.y, card_w, card_h);
+            try paintModelCard(p, prov, target, item, card_r);
+            if (item.selected and item.available and item.model.efforts.len > 0) {
+                effort_card = item;
+            }
+        }
+    }
+    // Render thinking level strip cleanly BELOW the full 2-column model grid so the card grid stays uninterrupted
+    if (effort_card) |sel| {
+        try p.beginSection();
+        const track = m.keyed(m.keyed(id("catalog.effort"), target), sel.qualified);
+        if (try @import("thinking_level.zig").control(p, track, sel.model.efforts, sel.effort)) |value| {
+            try saveDefault(f, .{ .provider = target, .model = sel.qualified, .effort = value });
+        }
+        try p.endSection();
+    }
+
+    if (visible.items.len == 0) {
+        try p.beginSection();
+        try p.note(s.tr(.no_models));
+        try p.endSection();
+    } else if (target.len == 0) {
+        try p.note(s.local("No runtime advertises these models yet.", "尚无运行时提供这些模型。"));
+    }
+
+    // 4. Custom model CRUD card (for custom providers, tucked cleanly below the grid)
+    if (!prov.builtin) {
+        try p.section(s.local("Manage custom models", "自定义模型管理"));
+        try customModelCrudSection(p, prov, draft_cfg);
+        try p.endSection();
+    }
+
+    // 5. Gateway & global routing flags card (tucked cleanly below the grid)
+    p.y += 4;
+    try p.section(s.local("Gateway & routing", "本地网关与跨智能体路由"));
+    const magpie_desc = m.fallback(s.data.magpie_status, s.local("Detect a locally running Magpie gateway and import its routes.", "自动检测本地运行的 Magpie 网关并导入路由模型。"));
+    const detect_r = try p.flatRow(s.local("Local Magpie gateway", "本地 Magpie 网关"), magpie_desc, 136, 28, true);
+    if (!detect_r.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, id("provider.detect_magpie"), detect_r, s.local("Auto-detect", "自动检测"), .radar, true)) {
+        try f.emit(.provider_detect_magpie);
+    }
+    var auto_sync = s.data.settings.auto_sync_local_magpie orelse false;
+    var bridge_pi = s.data.settings.bridge_codex_to_pi orelse false;
+    const sync_r = try p.flatRow(s.local("Auto-sync Local Magpie", "自动同步本地 Magpie"), s.local("Keep local gateway models synchronized automatically.", "自动保持本地网关模型列表同步。"), 44, 24, true);
+    if (try p.toggleAt(id("provider.auto_sync_magpie"), sync_r, auto_sync)) |v| {
+        auto_sync = v;
+        s.data.settings.auto_sync_local_magpie = v;
+        try f.emit(.{ .set_provider_global_flags = .{ .auto_sync_local_magpie = auto_sync, .bridge_codex_to_pi = bridge_pi } });
+    }
+    const bridge_r = try p.flatRow(s.local("Bridge Codex to Pi", "将 Codex 模型桥接至 Pi"), s.local("Share Codex OAuth models with the Pi runtime.", "将 Codex 登录模型共享给 Pi 运行时。"), 44, 24, false);
+    if (try p.toggleAt(id("provider.bridge_codex_pi"), bridge_r, bridge_pi)) |v| {
+        bridge_pi = v;
+        s.data.settings.bridge_codex_to_pi = v;
+        try f.emit(.{ .set_provider_global_flags = .{ .auto_sync_local_magpie = auto_sync, .bridge_codex_to_pi = bridge_pi } });
+    }
+    try p.endSection();
+
+    if (fill_height) p.y = @max(p.y, p.start + p.view.h - 42);
+    const footer = p.spacedRow(24, 0);
+    if (!footer.intersect(p.view).isEmpty()) {
+        try w.divider(c, rect(footer.x, footer.y, footer.w, 1 / c.scale), false);
+        const count_label = if (visible.items.len == total_count)
+            try f.fmt("{d} {s}", .{ total_count, s.local(if (total_count == 1) "model" else "models", "个模型") })
+        else
+            try f.fmt("{d} / {d} {s}", .{ visible.items.len, total_count, s.local("models", "个模型") });
+        try c.labelStyled(footer, count_label, .{ .px = 11, .color = pal.text_muted, .align_x = .right });
+    }
+}
+
+const HeroActions = struct {
+    test_clicked: bool = false,
+    fetch_clicked: bool = false,
+};
+
+fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const pal = c.palette;
+    var out = HeroActions{};
+
+    const rt = prov.runtime orelse pcol.RuntimeInfo{};
+    const acc = rt.Account orelse pcol.AccountInfo{};
+    const is_connected = if (prov.builtin) (runtimeLoggedIn(rt) or rt.Available) else prov.config.enabled;
+
+    const show_custom_actions = !prov.builtin;
+    const stack_actions = show_custom_actions and p.body.w < 540;
+    const card_h: f32 = if (stack_actions) 98 else 64;
+    const card = p.spacedRow(card_h, 12);
+    if (card.intersect(p.view).isEmpty()) return out;
+
+    try l.glassCard(c, card);
+
+    const title = if (prov.builtin)
+        builtinDisplayName(prov.config.id, prov.config.name)
+    else if (prov.creating)
+        m.fallback(prov.config.name, s.local("New custom provider", "新自定义供应商"))
+    else
+        m.fallback(prov.config.name, prov.config.id);
+
+    // Left 36x36 brand icon tile
+    const tile_r = rect(card.x + 14, card.y + 14, 36, 36);
+    try brandTile(c, prov.config.id, title, tile_r, if (is_connected) .success else .neutral);
+
+    // Right action controls
+    var actions_left = card.right() - 14;
+    if (show_custom_actions) {
+        const test_lbl = s.local("Test", "测试");
+        const fetch_lbl = s.local("Fetch", "拉取");
+        const cfg_lbl = if (s.provider_config_open) s.local("Hide", "收起") else s.local("Configure", "配置");
+        const tw = try l.buttonWidth(c, test_lbl, .wifi);
+        const fw = try l.buttonWidth(c, fetch_lbl, .refresh);
+        const cw = try l.buttonWidth(c, cfg_lbl, .sliders);
+        const ay = if (stack_actions) card.y + 62 else card.y + 19;
+        const cfg_r = rect(card.right() - 14 - cw, ay, cw, 26);
+        const fetch_r = rect(cfg_r.x - 6 - fw, ay, fw, 26);
+        const test_r = rect(fetch_r.x - 6 - tw, ay, tw, 26);
+
+        if (try l.glassButton(c, w.childId(prov.key, 3), test_r, test_lbl, .wifi, true)) out.test_clicked = true;
+        if (try l.glassButton(c, w.childId(prov.key, 4), fetch_r, fetch_lbl, .refresh, true)) out.fetch_clicked = true;
+        if (try l.glassButton(c, w.childId(prov.key, 12), cfg_r, cfg_lbl, .sliders, !prov.creating)) {
+            s.provider_config_open = !s.provider_config_open;
+            c.requestFrame();
+        }
+        if (!stack_actions) actions_left = test_r.x - 10;
+    } else {
+        // Serene built-in hero matching Screenshot 3: quiet configure icon only reveals on hover
+        const cfg_r = rect(card.right() - 40, card.y + 19, 26, 26);
+        const cfg_in = try c.control(w.childId(prov.key, 12), cfg_r, true);
+        if (cfg_in.hovered or cfg_in.focused) {
+            try l.hoverGlass(c, cfg_r, 7);
+            try c.icon(.sliders, rect(cfg_r.x + 6, cfg_r.y + 6, 14, 14), pal.accent);
+        }
+        if (cfg_in.clicked) {
+            s.runtime_index = l.selected(&g.runtime_ids, prov.config.id);
+            s.show(.agents);
+            try f.emit(.{ .select_tab = .agents });
+        }
+        actions_left = cfg_r.x - 8;
+    }
+
+    // Line 1: Bold Provider Name + optional [Pro] plan pill + [• Connected / Enabled] dot pill
+    const text_x = tile_r.right() + 12;
+    const avail_w = @max(40, actions_left - text_x);
+    const name_w = @min(avail_w, try textWidth(c, title, 15, .bold));
+    try c.labelWeight(rect(text_x, card.y + 12, name_w + 4, 22), title, 15, .bold, pal.text, false);
+
+    var bx = text_x + name_w + 8;
+    if (prov.builtin and acc.plan.len > 0 and bx + 42 < actions_left) {
+        const pw = try quietBadge(c, bx, card.y + 13.5, acc.plan, true);
+        bx += pw + 6;
+    }
+    const status_lbl = if (prov.builtin)
+        (if (is_connected) s.local("Connected", "已连接") else s.local("Not installed", "未安装"))
+    else if (prov.creating)
+        s.local("Draft", "草稿")
+    else if (prov.config.enabled)
+        s.local("Enabled", "已启用")
+    else
+        s.local("Disabled", "已停用");
+    if (bx + 68 <= actions_left) {
+        const sw = try statusDotPill(c, bx, card.y + 13, status_lbl, is_connected);
+        bx += sw + 6;
+    }
+    if (!prov.builtin and bx + 64 <= actions_left) {
+        const proto_lbl = protocolShortLabel(s, prov.config.api);
+        if (bx + (try textWidth(c, proto_lbl, 10.5, .semibold)) + 14 <= actions_left) {
+            _ = try quietBadge(c, bx, card.y + 13.5, proto_lbl, false);
+        }
+    }
+
+    // Line 2: Subtitle (email for built-in subscription, or base_url for custom provider)
+    const sub: m.Str = blk: {
+        if (prov.builtin) {
+            if (acc.email.len > 0 and acc.workspace.len > 0 and !std.ascii.eqlIgnoreCase(acc.email, acc.workspace)) {
+                break :blk try f.fmt("{s} · {s}", .{ acc.email, acc.workspace });
+            }
+            if (acc.email.len > 0) break :blk acc.email;
+            if (rt.Version.len > 0) break :blk rt.Version;
+            break :blk s.local("Manage sign-in and CLI status in Agent Providers.", "可在「Agent 供应商」中管理登录与 CLI 状态。");
+        } else {
+            break :blk m.fallback(prov.config.base_url, protocolShortLabel(s, prov.config.api));
+        }
+    };
+    try c.labelStyled(rect(text_x, card.y + 35, avail_w, 16), sub, .{
+        .px = 11.5,
+        .mono = !prov.builtin and prov.config.base_url.len > 0,
+        .color = pal.text_muted,
+    });
+
+    return out;
+}
+
+fn stage(p: *l.Pane, prov: Provider, fill_height: bool) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+
+    // 1. Floating Provider Hero Header Card
+    const hero_act = try paintProviderHero(p, prov);
+
+    if (s.data.provider_status.len > 0 and !prov.builtin) {
+        try l.banner(p, s.data.provider_status, .info);
+    }
+
+    // 2. Custom Provider Config / 3-Step Add Wizard Card (when open or creating)
+    var cfg = prov.config;
+    if (!prov.builtin) {
+        if (s.provider_config_open or prov.creating) {
+            cfg = try editor(p, prov);
+        } else {
+            cfg = try readDraftConfig(s, c, prov);
+        }
+    }
+    if (hero_act.test_clicked) try f.emit(if (prov.builtin) .refresh_runtimes else .{ .provider_test_connection = cfg });
+    if (hero_act.fetch_clicked) try f.emit(if (prov.builtin) .refresh_runtimes else .{ .provider_fetch_models = cfg });
+
+    // 3. Model List Header, Capability Filter Chips & 2-Column Model Cards Grid
+    if (!prov.creating) {
+        try catalog(p, prov, &cfg, fill_height);
+    }
+}
+
+pub fn paint(p: *l.Pane) !void {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
+    const wide = p.body.w >= 620;
+    const old_provider = s.provider;
+    const height = if (wide) @max(80, p.view.bottom() - (p.y + p.scroll.offset) - 16) else 212;
+    const left = rect(p.body.x, p.y, if (wide) 236 else p.body.w, height);
+    try l.glassCard(c, left);
+
+    const rail_inner = left.inset(.all(8));
+    const query = try s.editor(id("provider.search"), "", false);
+    const search_changed = try glassSearchInput(c, id("provider.search"), rect(rail_inner.x, rail_inner.y, rail_inner.w, 30), query, s.local("Search providers…", "搜索供应商..."));
+    if (search_changed) s.provider_scroll.offset = 0;
+
+    // Subtle hairline separators inside the left provider card
+    try c.box(rect(left.x + 1, rail_inner.y + 34, left.w - 2, 1 / c.scale), 0, c.palette.border_subtle);
+    try c.box(rect(left.x + 1, rail_inner.bottom() - 36, left.w - 2, 1 / c.scale), 0, c.palette.border_subtle);
+
+    // Pinned bottom full-width bordered "+ Add provider" button (bottom == rail_inner.bottom() - 1 == stage.bottom() - 1)
+    try addProvider(f, rect(rail_inner.x, rail_inner.bottom() - 31, rail_inner.w, 30));
+
+    const prov = blk: {
+        const list = rail_inner.inset(.{ .top = 38, .bottom = 38 });
+        var scroll = try l.Pane.begin(f, list, list.w, id("provider.list"), &s.provider_scroll);
+        defer scroll.restore();
+        const selected = try rail(&scroll, query.text());
+        try scroll.finish();
+        break :blk selected;
+    };
+
+    if (wide) {
+        // Floating right detail stage aligned cleanly with top of left card (zero outer double-border!)
+        // inner.right() == p.body.right() - 8 and inner.bottom() == left.bottom() - 8 == page.bottom() - 24
+        const inner = rect(left.right() + 6, left.y, p.body.right() - left.right() - 14, height - 8);
+        var body = try l.Pane.begin(f, inner, inner.w, id("model.stage"), &s.model_scroll);
+        defer body.restore();
+        try stage(&body, prov, true);
+        try body.finish();
+        p.y = left.bottom();
+    } else {
+        p.y = left.bottom() + 12;
+        if (old_provider != s.provider) {
+            p.scroll.offset = p.y - p.start;
+            c.requestFrame();
+        }
+        try stage(p, prov, false);
+    }
+}

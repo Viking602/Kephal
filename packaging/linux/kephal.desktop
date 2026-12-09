@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Kephal
+GenericName=Multi-Agent Desktop Workspace
+Comment=Multi-agent desktop workspace for Codex, Claude Code, AGY, Pi, and DimAgent
+Exec=kephal %U
+Icon=kephal
+Terminal=false
+Categories=Development;IDE;Utility;
+Keywords=ai;agent;coding;workspace;terminal;codex;claude;
+StartupNotify=true
+StartupWMClass=kephal

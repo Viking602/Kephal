@@ -1,0 +1,481 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 1.0.0); leave blank for dry-run'
+        required: false
+        type: string
+      publish_release:
+        description: 'Publish GitHub Release (only used for manual workflow_dispatch)'
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: 'Mark manual GitHub Release as prerelease'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      pkgver: ${{ steps.meta.outputs.pkgver }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - name: Compute version and release flags
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            VERSION="${VERSION#V}"
+            SHOULD_PUBLISH="true"
+            if [[ "$VERSION" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          else
+            RAW="${INPUT_VERSION:-}"
+            RAW="${RAW#v}"
+            RAW="${RAW#V}"
+            if [[ -z "$RAW" ]]; then
+              SHORT_SHA="${GITHUB_SHA:0:7}"
+              VERSION="0.1.0-dev.${SHORT_SHA}"
+              TAG="v${VERSION}"
+              SHOULD_PUBLISH="false"
+              PRERELEASE="true"
+            else
+              VERSION="$RAW"
+              TAG="v${VERSION}"
+              SHOULD_PUBLISH="${INPUT_PUBLISH:-false}"
+              if [[ "${INPUT_PRERELEASE:-false}" == "true" || "$VERSION" == *-* ]]; then
+                PRERELEASE="true"
+              else
+                PRERELEASE="false"
+              fi
+            fi
+          fi
+          PKGVER="${VERSION//-/_}"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "pkgver=${PKGVER}"
+            echo "prerelease=${PRERELEASE}"
+            echo "should_publish=${SHOULD_PUBLISH}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved release metadata: tag=${TAG} version=${VERSION} pkgver=${PKGVER} prerelease=${PRERELEASE} publish=${SHOULD_PUBLISH}"
+
+  build-windows:
+    name: Build Windows Setup Installer (amd64)
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: backend/go.sum
+
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install MSYS2 FreeType, HarfBuzz & Vulkan headers
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-freetype
+            mingw-w64-x86_64-harfbuzz
+            mingw-w64-x86_64-vulkan-headers
+            mingw-w64-x86_64-binutils
+
+      - name: Cache Spotify CEF 158 (Windows)
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/kephal/cef-cache
+          key: cef-158.0.8127.89-windows64-v1
+
+      - name: Build and pack Windows Setup installer
+        shell: pwsh
+        env:
+          KEPHAL_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $mingw = 'C:\msys64\mingw64'
+          $env:PATH = "$mingw\bin;$env:PATH"
+          $env:KEPHAL_FREETYPE_PREFIX = $mingw
+          $env:KEPHAL_HARFBUZZ_PREFIX = $mingw
+          $env:ZUI_VULKAN_INCLUDE = "$mingw\include"
+          if (-not (Test-Path "$mingw\bin\libfreetype.dll") -and (Test-Path "$mingw\bin\libfreetype-6.dll")) {
+            Copy-Item "$mingw\bin\libfreetype-6.dll" "$mingw\bin\libfreetype.dll" -Force
+          }
+          & pwsh -File packaging/windows/package-windows.ps1 -FreeTypePrefix $mingw
+          if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
+
+      - name: Verify Windows installer artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'dist\Kephal-Setup-windows-amd64.exe'
+          if (-not (Test-Path -LiteralPath $out -PathType Leaf)) { throw "Missing $out" }
+          $item = Get-Item -LiteralPath $out
+          if ($item.Length -le 0) { throw "Empty $out" }
+          Get-FileHash -Algorithm SHA256 -LiteralPath $out | Format-List
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kephal-windows-amd64
+          path: dist/Kephal-Setup-windows-amd64.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux:
+    name: Build Linux Release Archive (${{ matrix.arch }})
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: backend/go.sum
+
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install Linux GUI & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libvulkan-dev \
+            vulkan-headers \
+            pkg-config \
+            bzip2 \
+            curl \
+            librsvg2-bin
+
+      - name: Cache Spotify CEF 158 (Linux ${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/kephal/cef
+          key: cef-158.0.8127.89-linux-${{ matrix.arch }}-v1
+
+      - name: Build Linux release archive (.tar.gz)
+        run: |
+          bash packaging/linux/package-linux.sh \
+            --version "${{ needs.meta.outputs.version }}" \
+            --arch "${{ matrix.arch }}"
+
+      - name: Verify Linux release archive
+        run: |
+          set -euo pipefail
+          OUT="dist/kephal-linux-${{ matrix.arch }}.tar.gz"
+          test -s "$OUT"
+          CONTENTS="$(tar -tzf "$OUT")"
+          echo "$CONTENTS" | grep -q '/usr/bin/kephal$'
+          echo "$CONTENTS" | grep -q '/usr/bin/kephal-gui$'
+          echo "$CONTENTS" | grep -q '/kephal\.desktop$'
+          echo "$CONTENTS" | grep -q '/usr/bin/Kephal Browser Engine/libcef\.so$'
+          sha256sum "$OUT"
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kephal-linux-${{ matrix.arch }}
+          path: dist/kephal-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    name: Build & Notarize macOS DMG (${{ matrix.arch }})
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: amd64
+            runner: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: backend/go.sum
+
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install macOS Vulkan & text dependencies
+        run: |
+          brew install freetype harfbuzz molten-vk vulkan-headers
+
+      - name: Cache Spotify CEF 158 (macOS ${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/kephal/cef
+          key: cef-158.0.8127.89-darwin-${{ matrix.arch }}-v1
+
+      - name: Import Apple Developer ID signing certificate
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_SIGN_IDENTITY:-}" ]]; then
+            echo "error: MACOS_CERT_P12_BASE64 and MACOS_SIGN_IDENTITY secrets are required for signed macOS DMG builds" >&2
+            exit 1
+          fi
+          KEYCHAIN_PATH="${RUNNER_TEMP}/kephal-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_P12="${RUNNER_TEMP}/dev-id.p12"
+
+          python3 -c '
+          import base64, os, sys
+          data = base64.b64decode("".join(os.environ["MACOS_CERT_P12_BASE64"].split()))
+          with open(sys.argv[1], "wb") as f:
+              f.write(data)
+          ' "$CERT_P12"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_P12" -P "${MACOS_CERT_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          security default-keychain -s "$KEYCHAIN_PATH"
+          IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
+          echo "$IDENTITIES"
+          if echo "$IDENTITIES" | grep -q '0 valid identities found'; then
+            echo "error: no valid codesigning identity found after importing MACOS_CERT_P12_BASE64" >&2
+            exit 1
+          fi
+          rm -f "$CERT_P12"
+
+      - name: Build and Developer ID sign macOS app & DMG
+        env:
+          CGO_ENABLED: '0'
+          GOARCH: ${{ matrix.arch }}
+          KEPHAL_VERSION: ${{ needs.meta.outputs.version }}
+          KEPHAL_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          KEPHAL_HARDENED_RUNTIME: '1'
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          export KEPHAL_SIGN_IDENTITY="$(printf '%s' "$KEPHAL_SIGN_IDENTITY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          APPLE_TEAM_ID="$(printf '%s' "${APPLE_TEAM_ID:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          bash packaging/macos/package-macos.sh
+
+          APP_PATH="bin/Kephal.app"
+          DMG_PATH="dist/Kephal-darwin-${{ matrix.arch }}.dmg"
+
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          if [[ -n "$APPLE_TEAM_ID" ]]; then
+            codesign -dvv "$APP_PATH" 2>&1 | grep -q "TeamIdentifier=${APPLE_TEAM_ID}"
+          fi
+          codesign --verify --verbose=2 "$DMG_PATH"
+
+      - name: Notarize and staple macOS DMG
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          ASC_KEY_ID="$(printf '%s' "${ASC_KEY_ID:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          ASC_ISSUER_ID="$(printf '%s' "${ASC_ISSUER_ID:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [[ -z "$ASC_KEY_ID" || -z "$ASC_ISSUER_ID" || -z "${ASC_KEY_P8_BASE64:-}" ]]; then
+            echo "error: ASC_KEY_ID, ASC_ISSUER_ID, and ASC_KEY_P8_BASE64 secrets are required for Apple notarization" >&2
+            exit 1
+          fi
+
+          ASC_KEY_FILE="${RUNNER_TEMP}/AuthKey_${ASC_KEY_ID}.p8"
+          python3 -c '
+          import base64, os, sys
+          data = base64.b64decode("".join(os.environ["ASC_KEY_P8_BASE64"].split()))
+          with open(sys.argv[1], "wb") as f:
+              f.write(data)
+          ' "$ASC_KEY_FILE"
+          chmod 600 "$ASC_KEY_FILE"
+
+          DMG_PATH="dist/Kephal-darwin-${{ matrix.arch }}.dmg"
+          NOTARY_JSON="${RUNNER_TEMP}/notary-${{ matrix.arch }}.json"
+
+          set +e
+          xcrun notarytool submit "$DMG_PATH" \
+            --key "$ASC_KEY_FILE" \
+            --key-id "$ASC_KEY_ID" \
+            --issuer "$ASC_ISSUER_ID" \
+            --wait \
+            --output-format json | tee "$NOTARY_JSON"
+          SUBMIT_RC="${PIPESTATUS[0]}"
+          set -e
+
+          STATUS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status",""))' "$NOTARY_JSON" 2>/dev/null || true)"
+          SUBMISSION_ID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("id",""))' "$NOTARY_JSON" 2>/dev/null || true)"
+
+          if [[ "$SUBMIT_RC" -ne 0 || "$STATUS" != "Accepted" ]]; then
+            echo "error: Apple notarization failed (exit=${SUBMIT_RC}, status=${STATUS})" >&2
+            if [[ -n "$SUBMISSION_ID" ]]; then
+              xcrun notarytool log "$SUBMISSION_ID" \
+                --key "$ASC_KEY_FILE" \
+                --key-id "$ASC_KEY_ID" \
+                --issuer "$ASC_ISSUER_ID" || true
+            fi
+            exit 1
+          fi
+
+          xcrun stapler staple "$DMG_PATH"
+          xcrun stapler validate "$DMG_PATH"
+          spctl -a -t open --context context:primary-signature -v "$DMG_PATH"
+          hdiutil verify "$DMG_PATH"
+          shasum -a 256 "$DMG_PATH"
+
+      - name: Cleanup macOS signing keychain and keys
+        if: always()
+        run: |
+          security delete-keychain "${RUNNER_TEMP}/kephal-signing.keychain-db" 2>/dev/null || true
+          rm -f "${RUNNER_TEMP}"/AuthKey_*.p8 "${RUNNER_TEMP}/dev-id.p12"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kephal-darwin-${{ matrix.arch }}
+          path: dist/Kephal-darwin-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          LC_ALL=C sha256sum Kephal-* kephal-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kephal-checksums
+          path: release-assets/SHA256SUMS.txt
+          retention-days: 7
+
+      - name: Create or update GitHub Release
+        if: needs.meta.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          ## Install
+
+          ### Windows (x64)
+          Download and run \`Kephal-Setup-windows-amd64.exe\` (single-file installer with pure-Zig Vulkan GUI and bundled CEF 158 browser engine).
+
+          ### macOS (Apple Silicon & Intel)
+          Download \`Kephal-darwin-arm64.dmg\` (Apple Silicon) or \`Kephal-darwin-amd64.dmg\` (Intel), open the signed & notarized disk image, and drag **Kephal.app** into **Applications**.
+
+          ### Linux (Wayland / XDG — x86_64 & arm64)
+          Download \`kephal-linux-amd64.tar.gz\` or \`kephal-linux-arm64.tar.gz\`:
+          \`\`\`bash
+          tar -xzf kephal-linux-amd64.tar.gz
+          cd kephal-linux-amd64
+          ./install.sh
+          \`\`\`
+          Or run directly via \`./AppRun\` / \`./kephal\`.
+
+          All releases include the pure-Zig Vulkan 1.3 GUI, Go backend daemon, bundled CEF 158 browser engine, and SHA-256 verification hashes in \`SHA256SUMS.txt\`.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            CREATE_ARGS=(
+              "$TAG"
+              release-assets/*
+              --title "Kephal ${TAG}"
+              --notes "$(cat "$NOTES_FILE")"
+              --generate-notes
+            )
+            if [[ "$PRERELEASE" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+          fi
+          rm -f "$NOTES_FILE"

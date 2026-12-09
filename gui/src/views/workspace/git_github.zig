@@ -1,0 +1,1753 @@
+//! Git multi-lane topology log, 14 git.action operations, and full GitHub PR/Issue workflow.
+//! Selection uses commit or item identity so refreshed snapshots never redirect an action.
+const std = @import("std");
+const ui = @import("ui");
+const core = @import("core");
+const protocol = @import("app").protocol;
+const diff = @import("files_diff.zig");
+const md_preview = @import("markdown_preview.zig");
+const ws = @import("mod.zig");
+const tr = ws.tr;
+const Sink = ws.ActionSink;
+const w = ui.widgets;
+const rect = w.rect;
+const Rect = w.Rect;
+const C = w.UiContext;
+const Point = core.geometry.Vec2;
+const List = core.virtual_list.VirtualList;
+const Editor = core.editor_core.EditorCore;
+const Color = ui.theme.Color;
+const num = ui.scene.number;
+const str = []const u8;
+
+pub const HubTab = enum { pull_requests, issues, checks };
+pub const HubStateFilter = enum { open, closed, merged, all };
+pub const PRDetailTab = enum { conversation, checks, files };
+pub const ItemKey = struct { kind: HubTab, number: i64 };
+
+pub const Status = enum {
+    open,
+    merged,
+    draft,
+    closed,
+    passed,
+    failed,
+    running,
+    pub fn label(s: Status, lang: ws.Language) str {
+        return switch (s) {
+            .open => tr(lang, "Open", "开放"),
+            .merged => tr(lang, "Merged", "已合并"),
+            .draft => tr(lang, "Draft", "草稿"),
+            .closed => tr(lang, "Closed", "已关闭"),
+            .passed => tr(lang, "Passed", "已通过"),
+            .failed => tr(lang, "Failed", "失败"),
+            .running => tr(lang, "Running", "运行中"),
+        };
+    }
+    pub fn tone(s: Status) w.Tone {
+        return switch (s) {
+            .open, .passed => .success,
+            .draft => .neutral,
+            .closed, .failed => .danger,
+            .merged => .accent,
+            .running => .warning,
+        };
+    }
+};
+
+pub const Comment = struct { author: str, body: str };
+pub const Item = struct {
+    number: i64,
+    title: str,
+    status: Status,
+    author: str = "",
+    updated_at: str = "",
+    body: str = "",
+    comments: []const Comment = &.{},
+};
+
+// ============================================================================
+// Multi-lane Git Commit Topology Graph (ported from MyGo git_log_graph.go)
+// ============================================================================
+
+pub const GitGraphEdge = struct {
+    from_col: u16,
+    to_col: u16,
+    color_idx: u16,
+};
+
+pub const GitGraphPass = struct {
+    col: u16,
+    color_idx: u16,
+};
+
+pub const GitGraphRow = struct {
+    lane: u16 = 0,
+    color_idx: u16 = 0,
+    max_cols: u16 = 1,
+    in_start: usize = 0,
+    in_len: usize = 0,
+    out_start: usize = 0,
+    out_len: usize = 0,
+    pass_start: usize = 0,
+    pass_len: usize = 0,
+    is_head: bool = false,
+    is_merge: bool = false,
+    has_incoming: bool = false,
+};
+
+pub const GitGraph = struct {
+    rows: std.ArrayList(GitGraphRow) = .empty,
+    in_edges: std.ArrayList(GitGraphEdge) = .empty,
+    out_edges: std.ArrayList(GitGraphEdge) = .empty,
+    passes: std.ArrayList(GitGraphPass) = .empty,
+    global_max_cols: u16 = 1,
+
+    pub fn deinit(self: *GitGraph, a: std.mem.Allocator) void {
+        self.rows.deinit(a);
+        self.in_edges.deinit(a);
+        self.out_edges.deinit(a);
+        self.passes.deinit(a);
+        self.* = .{};
+    }
+
+    pub fn clear(self: *GitGraph) void {
+        self.rows.clearRetainingCapacity();
+        self.in_edges.clearRetainingCapacity();
+        self.out_edges.clearRetainingCapacity();
+        self.passes.clearRetainingCapacity();
+        self.global_max_cols = 1;
+    }
+
+    pub fn inEdges(self: *const GitGraph, row: GitGraphRow) []const GitGraphEdge {
+        return self.in_edges.items[row.in_start..][0..row.in_len];
+    }
+    pub fn outEdges(self: *const GitGraph, row: GitGraphRow) []const GitGraphEdge {
+        return self.out_edges.items[row.out_start..][0..row.out_len];
+    }
+    pub fn passCols(self: *const GitGraph, row: GitGraphRow) []const GitGraphPass {
+        return self.passes.items[row.pass_start..][0..row.pass_len];
+    }
+};
+
+const LaneSlot = struct {
+    expect_hash: str = "",
+    color_idx: u16 = 0,
+};
+
+/// Compute deterministic multi-lane commit topology for commits ordered top-to-bottom.
+pub fn buildGitGraph(a: std.mem.Allocator, commits: []const protocol.GitCommitInfo, out: *GitGraph) !void {
+    out.clear();
+    if (commits.len == 0) return;
+    try out.rows.ensureTotalCapacity(a, commits.len);
+
+    var lanes: std.ArrayList(LaneSlot) = .empty;
+    defer lanes.deinit(a);
+    var converging: std.ArrayList(u16) = .empty;
+    defer converging.deinit(a);
+    var next_color: u16 = 0;
+
+    for (commits) |cm| {
+        const parents = cm.parents orelse &.{};
+        var row = GitGraphRow{
+            .is_head = cm.is_head,
+            .is_merge = parents.len > 1,
+            .in_start = out.in_edges.items.len,
+            .out_start = out.out_edges.items.len,
+            .pass_start = out.passes.items.len,
+        };
+
+        // 1. Find active lanes expecting this commit.
+        var commit_lane: ?u16 = null;
+        var commit_color: u16 = 0;
+        converging.clearRetainingCapacity();
+        for (lanes.items, 0..) |slot, i| {
+            if (slot.expect_hash.len > 0 and std.mem.eql(u8, slot.expect_hash, cm.hash)) {
+                if (commit_lane == null) {
+                    commit_lane = @intCast(i);
+                    commit_color = slot.color_idx;
+                } else {
+                    try converging.append(a, @intCast(i));
+                }
+            }
+        }
+
+        const lane_idx: u16 = if (commit_lane) |cl| blk: {
+            row.has_incoming = true;
+            try out.in_edges.append(a, .{ .from_col = cl, .to_col = cl, .color_idx = commit_color });
+            break :blk cl;
+        } else blk: {
+            const ci = next_color;
+            next_color +%= 1;
+            var free_slot: ?u16 = null;
+            for (lanes.items, 0..) |*slot, i| {
+                if (slot.expect_hash.len == 0) {
+                    slot.* = .{ .expect_hash = cm.hash, .color_idx = ci };
+                    free_slot = @intCast(i);
+                    break;
+                }
+            }
+            if (free_slot) |fs| {
+                commit_color = ci;
+                break :blk fs;
+            }
+            const idx: u16 = @intCast(lanes.items.len);
+            try lanes.append(a, .{ .expect_hash = cm.hash, .color_idx = ci });
+            commit_color = ci;
+            break :blk idx;
+        };
+
+        for (converging.items) |from_col| {
+            row.has_incoming = true;
+            try out.in_edges.append(a, .{ .from_col = from_col, .to_col = lane_idx, .color_idx = lanes.items[from_col].color_idx });
+            lanes.items[from_col] = .{};
+        }
+
+        // Record pass-through rails belonging to other branches.
+        for (lanes.items, 0..) |slot, i| {
+            if (i == lane_idx or slot.expect_hash.len == 0) continue;
+            try out.passes.append(a, .{ .col = @intCast(i), .color_idx = slot.color_idx });
+        }
+
+        row.lane = lane_idx;
+        row.color_idx = commit_color;
+
+        // 2. Outgoing parent edges in bottom half.
+        if (parents.len == 0) {
+            lanes.items[lane_idx] = .{};
+        } else {
+            const p0 = parents[0];
+            var existing_p0: ?u16 = null;
+            for (lanes.items, 0..) |slot, i| {
+                if (slot.expect_hash.len > 0 and std.mem.eql(u8, slot.expect_hash, p0)) {
+                    existing_p0 = @intCast(i);
+                    break;
+                }
+            }
+            if (existing_p0 != null and existing_p0.? != lane_idx) {
+                try out.out_edges.append(a, .{ .from_col = lane_idx, .to_col = existing_p0.?, .color_idx = commit_color });
+                lanes.items[lane_idx] = .{};
+            } else {
+                lanes.items[lane_idx] = .{ .expect_hash = p0, .color_idx = commit_color };
+                try out.out_edges.append(a, .{ .from_col = lane_idx, .to_col = lane_idx, .color_idx = commit_color });
+            }
+
+            for (parents[1..]) |pk| {
+                var existing_pk: ?u16 = null;
+                for (lanes.items, 0..) |slot, i| {
+                    if (slot.expect_hash.len > 0 and std.mem.eql(u8, slot.expect_hash, pk)) {
+                        existing_pk = @intCast(i);
+                        break;
+                    }
+                }
+                if (existing_pk) |ex| {
+                    try out.out_edges.append(a, .{ .from_col = lane_idx, .to_col = ex, .color_idx = lanes.items[ex].color_idx });
+                } else {
+                    const ci = next_color;
+                    next_color +%= 1;
+                    var new_col: u16 = 0;
+                    var found = false;
+                    for (lanes.items, 0..) |*slot, i| {
+                        if (slot.expect_hash.len == 0) {
+                            slot.* = .{ .expect_hash = pk, .color_idx = ci };
+                            new_col = @intCast(i);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        new_col = @intCast(lanes.items.len);
+                        try lanes.append(a, .{ .expect_hash = pk, .color_idx = ci });
+                    }
+                    try out.out_edges.append(a, .{ .from_col = lane_idx, .to_col = new_col, .color_idx = ci });
+                }
+            }
+        }
+
+        row.in_len = out.in_edges.items.len - row.in_start;
+        row.out_len = out.out_edges.items.len - row.out_start;
+        row.pass_len = out.passes.items.len - row.pass_start;
+
+        var max_col: u16 = lane_idx;
+        for (out.inEdges(row)) |e| max_col = @max(max_col, @max(e.from_col, e.to_col));
+        for (out.outEdges(row)) |e| max_col = @max(max_col, @max(e.from_col, e.to_col));
+        for (out.passCols(row)) |ps| max_col = @max(max_col, ps.col);
+        row.max_cols = max_col + 1;
+        out.global_max_cols = @max(out.global_max_cols, row.max_cols);
+        out.rows.appendAssumeCapacity(row);
+
+        while (lanes.items.len > 0 and lanes.items[lanes.items.len - 1].expect_hash.len == 0) {
+            _ = lanes.pop();
+        }
+    }
+}
+
+const graph_lane_step: f32 = 13.0;
+const graph_left_pad: f32 = 12.0;
+const graph_max_cols: u16 = 7;
+
+fn graphColumnWidth(global_max_cols: u16) f32 {
+    const cols = std.math.clamp(global_max_cols, 1, graph_max_cols);
+    return graph_left_pad + num(cols) * graph_lane_step + 8;
+}
+
+fn laneColor(p: ui.theme.Palette, color_idx: u16) Color {
+    if (p.preset == .graphite) {
+        const mono = [_]Color{ p.primary, p.info, p.success, p.warning, p.text_muted, p.danger };
+        return mono[color_idx % mono.len];
+    }
+    const palette_cols = [_]Color{
+        p.accent,
+        p.accent2,
+        p.info,
+        p.success,
+        p.danger,
+        p.warning,
+        ui.theme.mix(p.accent, p.info, 0.45),
+        ui.theme.mix(p.accent2, p.danger, 0.45),
+    };
+    return palette_cols[color_idx % palette_cols.len];
+}
+
+fn drawLine(c: *C, start: Point, end: Point, width: f32, ink: Color) !void {
+    const d = end.sub(start);
+    const len = @sqrt(d.x * d.x + d.y * d.y);
+    if (len < 0.001) return;
+    const scale = c.scale;
+    const r = width * scale / 2;
+    try c.scene.box(.{ -r, -r, len * scale + 2 * r, 2 * r }, r, ink);
+    const item = &c.scene.items.items[c.scene.items.items.len - 1];
+    item.i.transform0 = .{ d.x / len, -d.y / len, start.x * scale, 1 };
+    item.i.transform1 = .{ d.y / len, d.x / len, start.y * scale, 3 };
+    item.classes = 1;
+    item.area = .{
+        .left = @intFromFloat(@floor(@min(start.x, end.x) * scale - r - 2)),
+        .top = @intFromFloat(@floor(@min(start.y, end.y) * scale - r - 2)),
+        .right = @intFromFloat(@ceil(@max(start.x, end.x) * scale + r + 2)),
+        .bottom = @intFromFloat(@ceil(@max(start.y, end.y) * scale + r + 2)),
+    };
+}
+
+fn cubicPt(a: Point, b: Point, cp: Point, d: Point, t: f32) Point {
+    const u = 1 - t;
+    return .{
+        .x = u * u * u * a.x + 3 * u * u * t * b.x + 3 * u * t * t * cp.x + t * t * t * d.x,
+        .y = u * u * u * a.y + 3 * u * u * t * b.y + 3 * u * t * t * cp.y + t * t * t * d.y,
+    };
+}
+
+fn drawCubic(c: *C, p0: Point, p1: Point, p2: Point, p3: Point, width: f32, ink: Color) !void {
+    const spans: usize = 8;
+    var prev = p0;
+    for (1..spans + 1) |i| {
+        const next = cubicPt(p0, p1, p2, p3, num(i) / num(spans));
+        try drawLine(c, prev, next, width, ink);
+        prev = next;
+    }
+}
+
+fn laneX(bounds: Rect, col: u16) f32 {
+    const clamped = @min(col, graph_max_cols - 1);
+    return bounds.x + graph_left_pad + num(clamped) * graph_lane_step;
+}
+
+fn paintGitGraphCell(c: *C, bounds: Rect, graph: *const GitGraph, row: GitGraphRow) !void {
+    if (bounds.w <= 2 or bounds.h <= 2) return;
+    const p = c.palette;
+    const stroke: f32 = 1.8;
+    const y_top = bounds.y;
+    const y_bot = bounds.bottom();
+    const cy = bounds.y + bounds.h * 0.5;
+    const nx = laneX(bounds, row.lane);
+    const dot_r: f32 = if (row.is_head) 3.8 else 3.4;
+    const cut_r: f32 = dot_r + if (row.is_head) @as(f32, 3.0) else 2.0;
+
+    // 1. Pass-through vertical rails.
+    for (graph.passCols(row)) |ps| {
+        const x = laneX(bounds, ps.col);
+        try drawLine(c, .{ .x = x, .y = y_top }, .{ .x = x, .y = y_bot }, stroke, ui.theme.withAlpha(laneColor(p, ps.color_idx), 0.80));
+    }
+
+    // 2. Incoming top-half edges.
+    for (graph.inEdges(row)) |e| {
+        const col = ui.theme.withAlpha(laneColor(p, e.color_idx), 0.90);
+        const x0 = laneX(bounds, e.from_col);
+        const x1 = laneX(bounds, e.to_col);
+        if (e.from_col == e.to_col) {
+            const end_y = cy - cut_r;
+            if (end_y > y_top) try drawLine(c, .{ .x = x0, .y = y_top }, .{ .x = x1, .y = end_y }, stroke, col);
+        } else {
+            const dx = x0 - x1;
+            const dy = y_top - cy;
+            const dist = @sqrt(dx * dx + dy * dy);
+            const end_x = if (dist > 0.01) x1 + (dx / dist) * cut_r else x1;
+            const end_y = if (dist > 0.01) cy + (dy / dist) * cut_r else cy - cut_r;
+            const mid_y = y_top + (end_y - y_top) * 0.55;
+            try drawCubic(c, .{ .x = x0, .y = y_top }, .{ .x = x0, .y = mid_y }, .{ .x = end_x, .y = mid_y }, .{ .x = end_x, .y = end_y }, stroke, col);
+        }
+    }
+
+    // 3. Outgoing bottom-half edges.
+    for (graph.outEdges(row)) |e| {
+        const col = ui.theme.withAlpha(laneColor(p, e.color_idx), 0.90);
+        const x0 = laneX(bounds, e.from_col);
+        const x1 = laneX(bounds, e.to_col);
+        if (e.from_col == e.to_col) {
+            const start_y = cy + cut_r;
+            if (y_bot > start_y) try drawLine(c, .{ .x = x0, .y = start_y }, .{ .x = x1, .y = y_bot }, stroke, col);
+        } else {
+            const dx = x1 - x0;
+            const dy = y_bot - cy;
+            const dist = @sqrt(dx * dx + dy * dy);
+            const start_x = if (dist > 0.01) x0 + (dx / dist) * cut_r else x0;
+            const start_y = if (dist > 0.01) cy + (dy / dist) * cut_r else cy + cut_r;
+            const mid_y = start_y + (y_bot - start_y) * 0.45;
+            try drawCubic(c, .{ .x = start_x, .y = start_y }, .{ .x = start_x, .y = mid_y }, .{ .x = x1, .y = mid_y }, .{ .x = x1, .y = y_bot }, stroke, col);
+        }
+    }
+
+    // 4. Commit node dot (HEAD double-ring, merge hollow dot, regular solid dot).
+    const node_col = laneColor(p, row.color_idx);
+    if (row.is_head) {
+        const outer = dot_r + 2.3;
+        try c.border(rect(nx - outer, cy - outer, outer * 2, outer * 2), outer, .{ 0, 0, 0, 0 }, ui.theme.withAlpha(node_col, 0.58), 1.4);
+        try c.box(rect(nx - dot_r, cy - dot_r, dot_r * 2, dot_r * 2), dot_r, node_col);
+    } else if (row.is_merge) {
+        try c.border(rect(nx - dot_r, cy - dot_r, dot_r * 2, dot_r * 2), dot_r, .{ 0, 0, 0, 0 }, node_col, 1.8);
+    } else {
+        try c.box(rect(nx - dot_r, cy - dot_r, dot_r * 2, dot_r * 2), dot_r, node_col);
+    }
+}
+
+// ============================================================================
+// IDs & State
+// ============================================================================
+
+fn id(comptime name: str) u64 {
+    return std.hash.Wyhash.hash(0, "workspace.git." ++ name);
+}
+
+pub const ids = struct {
+    pub const branch = id("branches");
+    pub const push = id("sync.Push");
+    pub const pull = id("sync.Pull");
+    pub const fetch = id("sync.Fetch");
+    pub const log = id("log");
+    pub const preview = id("preview");
+    pub const hub_tabs = id("hub.tabs");
+    pub const items = id("hub.items");
+    pub const comment = id("hub.comment");
+    pub const submit = id("hub.submit");
+    pub const merge = id("hub.merge");
+    pub const approve = id("hub.approve");
+    pub const close = id("hub.close");
+    // New Git Log & Ops IDs
+    pub const log_search = id("log.search");
+    pub const branch_sidebar_toggle = id("log.sidebar.toggle");
+    pub const git_ops_menu = id("log.ops.menu");
+    pub const load_more = id("log.load_more");
+    pub const commit_ctx_menu = id("log.commit.ctx");
+    pub const op_input = id("log.op.input");
+    pub const op_confirm = id("log.op.confirm");
+    pub const op_cancel = id("log.op.cancel");
+    pub const restore_file = id("log.restore_file");
+    // New GitHub Workflow IDs
+    pub const hub_state = id("hub.state");
+    pub const hub_search = id("hub.search");
+    pub const hub_refresh = id("hub.refresh");
+    pub const new_pr = id("hub.new_pr");
+    pub const pr_title = id("hub.create.title");
+    pub const pr_base = id("hub.create.base");
+    pub const pr_head = id("hub.create.head");
+    pub const pr_body = id("hub.create.body");
+    pub const pr_draft = id("hub.create.draft");
+    pub const pr_create_submit = id("hub.create.submit");
+    pub const pr_create_cancel = id("hub.create.cancel");
+    pub const pr_detail_tabs = id("hub.detail.tabs");
+    pub const watch_pr = id("hub.watch_pr");
+    pub const merge_method = id("hub.merge_method");
+    pub const delete_branch = id("hub.delete_branch");
+    pub const request_changes = id("hub.request_changes");
+    pub const review_comment = id("hub.review_comment");
+    pub const pr_ready_draft = id("hub.pr.ready_draft");
+    pub const pr_reopen_close = id("hub.pr.reopen_close");
+    pub const agent_fix_all = id("hub.agent_fix_all");
+};
+
+pub fn commitId(hash: str) u64 {
+    return std.hash.Wyhash.hash(ids.log, hash);
+}
+pub fn itemId(key: ItemKey) u64 {
+    return std.hash.Wyhash.hash(w.childId(ids.items, @backingInt(key.kind)), std.mem.asBytes(&key.number));
+}
+
+pub const PendingGitOp = struct {
+    op: ws.GitOpKind,
+    target: []u8,
+    needs_input: bool,
+    destructive: bool,
+};
+
+fn opNeedsInput(op: ws.GitOpKind) bool {
+    return switch (op) {
+        .create_branch, .rename_branch, .amend, .create_tag, .delete_tag, .restore_file => true,
+        else => false,
+    };
+}
+
+fn opIsDestructive(op: ws.GitOpKind) bool {
+    return switch (op) {
+        .delete_branch, .reset_hard, .reset_mixed, .delete_tag, .restore_file, .rebase => true,
+        else => false,
+    };
+}
+
+fn opLabel(lang: ws.Language, op: ws.GitOpKind) str {
+    return switch (op) {
+        .create_branch => tr(lang, "Create branch", "新建分支"),
+        .rename_branch => tr(lang, "Rename branch", "重命名分支"),
+        .delete_branch => tr(lang, "Delete branch", "删除分支"),
+        .merge => tr(lang, "Merge", "合并"),
+        .rebase => tr(lang, "Rebase", "变基"),
+        .cherry_pick => tr(lang, "Cherry-pick", "拣选提交"),
+        .revert => tr(lang, "Revert", "撤销提交"),
+        .reset_soft => tr(lang, "Reset (soft)", "软重置"),
+        .reset_mixed => tr(lang, "Reset (mixed)", "混合重置"),
+        .reset_hard => tr(lang, "Reset (hard)", "硬重置"),
+        .amend => tr(lang, "Amend HEAD", "修改提交"),
+        .create_tag => tr(lang, "Create tag", "新建标签"),
+        .delete_tag => tr(lang, "Delete tag", "删除标签"),
+        .restore_file => tr(lang, "Restore file", "恢复文件"),
+    };
+}
+
+pub const State = struct {
+    language: ws.Language = .en,
+    allocator: std.mem.Allocator,
+    log: protocol.GitLogResult = .{},
+    pull_requests: []const Item = &.{},
+    issues: []const Item = &.{},
+    checks: []const Item = &.{},
+    /// Optional rich PR detail loaded from daemon for full Conversation/Checks/Files tabs.
+    pr_detail: ?protocol.GitHubPRDetail = null,
+    /// Optional CI check logs cached by host (matched by Name or RunID).
+    check_logs: []const protocol.GitHubCheckLogResult = &.{},
+    hub_tab: HubTab = .pull_requests,
+    hub_state: HubStateFilter = .all,
+    pr_detail_tab: PRDetailTab = .conversation,
+    selected_item: ?ItemKey = null,
+    selected_commit: ?u64 = null,
+    commit_index: usize = 0,
+    branch_open: bool = false,
+    branch_sidebar_open: bool = false,
+    branch_sidebar_scroll: f32 = 0,
+    first_parent: bool = false,
+    git_ops_open: bool = false,
+    ctx_commit_open: bool = false,
+    ctx_commit_hash: ?[]u8 = null,
+    ctx_commit_anchor: Rect = .{},
+    pending_op: ?PendingGitOp = null,
+    preview: diff.DiffView,
+    preview_ready: bool = false,
+    preview_file: usize = 0,
+    preview_menu: bool = false,
+    commit_list: List,
+    hub_list: List,
+    detail_offset: f32 = 0,
+    drafts: std.AutoHashMapUnmanaged(ItemKey, Editor) = .empty,
+    thread_replies: std.StringHashMapUnmanaged(Editor) = .empty,
+    watched_prs: std.AutoHashMapUnmanaged(i64, void) = .empty,
+    expanded_check: ?u64 = null,
+    // Editors
+    log_search: Editor,
+    op_input: Editor,
+    hub_search: Editor,
+    pr_title: Editor,
+    pr_base: Editor,
+    pr_head: Editor,
+    pr_body: Editor,
+    pr_draft: bool = false,
+    create_pr_open: bool = false,
+    merge_method: ws.GitHubMergeMethod = .squash,
+    delete_branch: bool = false,
+    // Cached graph topology
+    graph: GitGraph = .{},
+    graph_src_ptr: usize = 0,
+    graph_src_len: usize = 0,
+    graph_first_hash: u64 = 0,
+    // Filtered hub indices scratch
+    filtered_indices: std.ArrayList(usize) = .empty,
+
+    pub fn init(a: std.mem.Allocator) !State {
+        var log_search = try Editor.init(a, .{ .multiline = false });
+        errdefer log_search.deinit();
+        var op_input = try Editor.init(a, .{ .multiline = false });
+        errdefer op_input.deinit();
+        var hub_search = try Editor.init(a, .{ .multiline = false });
+        errdefer hub_search.deinit();
+        var pr_title = try Editor.init(a, .{ .multiline = false });
+        errdefer pr_title.deinit();
+        var pr_base = try Editor.init(a, .{ .multiline = false });
+        errdefer pr_base.deinit();
+        var pr_head = try Editor.init(a, .{ .multiline = false });
+        errdefer pr_head.deinit();
+        var pr_body = try Editor.init(a, .{});
+        errdefer pr_body.deinit();
+        try pr_base.setText("main");
+
+        var s: State = .{
+            .allocator = a,
+            .preview = diff.DiffView.init(a),
+            .commit_list = .init(a),
+            .hub_list = .init(a),
+            .log_search = log_search,
+            .op_input = op_input,
+            .hub_search = hub_search,
+            .pr_title = pr_title,
+            .pr_base = pr_base,
+            .pr_head = pr_head,
+            .pr_body = pr_body,
+        };
+        s.commit_list.setEstimatedHeight(58);
+        s.hub_list.setEstimatedHeight(62);
+        return s;
+    }
+
+    pub fn deinit(s: *State) void {
+        s.clearPendingOp();
+        if (s.ctx_commit_hash) |h| s.allocator.free(h);
+        var iter = s.drafts.valueIterator();
+        while (iter.next()) |e| e.deinit();
+        s.drafts.deinit(s.allocator);
+        var titer = s.thread_replies.iterator();
+        while (titer.next()) |entry| {
+            s.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.deinit();
+        }
+        s.thread_replies.deinit(s.allocator);
+        s.watched_prs.deinit(s.allocator);
+        s.filtered_indices.deinit(s.allocator);
+        s.graph.deinit(s.allocator);
+        s.log_search.deinit();
+        s.op_input.deinit();
+        s.hub_search.deinit();
+        s.pr_title.deinit();
+        s.pr_base.deinit();
+        s.pr_head.deinit();
+        s.pr_body.deinit();
+        s.commit_list.deinit();
+        s.hub_list.deinit();
+        s.preview.deinit();
+        s.* = undefined;
+    }
+
+    pub fn clearPendingOp(s: *State) void {
+        if (s.pending_op) |op| s.allocator.free(op.target);
+        s.pending_op = null;
+    }
+
+    pub fn beginGitOp(s: *State, op: ws.GitOpKind, target: str, default_name: str, sink: Sink) !void {
+        const needs_in = opNeedsInput(op);
+        const destructive = opIsDestructive(op);
+        if (!needs_in and !destructive) {
+            sink.emit(.{ .git_op = .{ .op = op, .target = target, .name = default_name } });
+            return;
+        }
+        const owned = try s.allocator.dupe(u8, target);
+        s.clearPendingOp();
+        s.pending_op = .{ .op = op, .target = owned, .needs_input = needs_in, .destructive = destructive };
+        try s.op_input.setText(default_name);
+    }
+
+    pub fn ensureGraph(s: *State) !void {
+        const commits = s.log.commits orelse &.{};
+        const ptr = @intFromPtr(commits.ptr);
+        const first_h = if (commits.len > 0) std.hash.Wyhash.hash(0, commits[0].hash) else 0;
+        if (s.graph_src_ptr == ptr and s.graph_src_len == commits.len and s.graph_first_hash == first_h and s.graph.rows.items.len == commits.len) return;
+        try buildGitGraph(s.allocator, commits, &s.graph);
+        s.graph_src_ptr = ptr;
+        s.graph_src_len = commits.len;
+        s.graph_first_hash = first_h;
+    }
+
+    /// Discard a late response if the selection changed during the request.
+    pub fn setCommitPatch(s: *State, hash: str, raw: str) !bool {
+        if (s.selected_commit != commitId(hash)) return false;
+        try s.preview.setPatch(raw);
+        s.preview_ready = true;
+        s.preview_file = 0;
+        return true;
+    }
+
+    fn items(s: *const State) []const Item {
+        return switch (s.hub_tab) {
+            .pull_requests => s.pull_requests,
+            .issues => s.issues,
+            .checks => s.checks,
+        };
+    }
+
+    fn matchesHubFilter(s: *const State, item: Item) bool {
+        if (s.hub_tab != .checks) {
+            const state_ok = switch (s.hub_state) {
+                .all => true,
+                .open => item.status == .open or item.status == .draft,
+                .closed => item.status == .closed,
+                .merged => item.status == .merged,
+            };
+            if (!state_ok) return false;
+        }
+        const query = std.mem.trim(u8, s.hub_search.text(), " \t\r\n");
+        if (query.len == 0) return true;
+        return std.ascii.findIgnoreCase(item.title, query) != null or
+            std.ascii.findIgnoreCase(item.author, query) != null or
+            std.ascii.findIgnoreCase(item.body, query) != null;
+    }
+
+    fn reconcileCommit(s: *State, commits: []const protocol.GitCommitInfo) void {
+        const selected = s.selected_commit orelse return;
+        if (s.commit_index < commits.len and commitId(commits[s.commit_index].hash) == selected) return;
+        for (commits, 0..) |commit, i| {
+            if (commitId(commit.hash) == selected) {
+                s.commit_index = i;
+                return;
+            }
+        }
+        s.selected_commit = null;
+        s.preview_ready = false;
+        s.preview_menu = false;
+    }
+
+    fn draft(s: *State, key: ItemKey) !*Editor {
+        const entry = try s.drafts.getOrPut(s.allocator, key);
+        if (!entry.found_existing) {
+            errdefer _ = s.drafts.remove(key);
+            entry.value_ptr.* = try Editor.init(s.allocator, .{});
+        }
+        return entry.value_ptr;
+    }
+
+    fn threadReplyEditor(s: *State, thread_id: str) !*Editor {
+        if (s.thread_replies.getPtr(thread_id)) |ptr| return ptr;
+        const owned = try s.allocator.dupe(u8, thread_id);
+        errdefer s.allocator.free(owned);
+        var ed = try Editor.init(s.allocator, .{ .multiline = false });
+        errdefer ed.deinit();
+        try s.thread_replies.put(s.allocator, owned, ed);
+        return s.thread_replies.getPtr(owned).?;
+    }
+
+    fn findCheckLog(s: *const State, check: protocol.GitHubCheck) ?protocol.GitHubCheckLogResult {
+        for (s.check_logs) |entry| {
+            if (check.RunID.len > 0 and std.mem.eql(u8, entry.RunID, check.RunID) and std.mem.eql(u8, entry.Name, check.Name)) return entry;
+            if (std.mem.eql(u8, entry.Name, check.Name)) return entry;
+        }
+        return null;
+    }
+};
+
+const Rows = struct { state: *State, sink: Sink };
+fn rows(c: *C) *Rows {
+    return @ptrCast(@alignCast(c.user_data.?));
+}
+
+fn rowSurface(c: *C, r: Rect, interaction: w.Interaction, selected: bool) !void {
+    if (selected or interaction.hovered or interaction.focused) {
+        try c.border(r.inset(.all(2)), 8, if (selected) c.palette.accent_surface else c.palette.surface_hover, if (interaction.focused) c.palette.focus else c.palette.border_subtle, 1);
+    }
+}
+
+fn dateLabel(c: *C, unix: i64) !str {
+    if (unix <= 0 or unix > 253402300799) return "";
+    const time = std.time.epoch.EpochSeconds{ .secs = @intCast(unix) };
+    const year = time.getEpochDay().calculateYearDay();
+    const month = year.calculateMonthDay();
+    return std.fmt.allocPrint(c.temp(), "{d}-{d:0>2}-{d:0>2}", .{ year.year, @backingInt(month.month), month.day_index + @as(u8, 1) });
+}
+
+fn commitRow(c: *C, index: usize, row: Rect) !void {
+    const data = rows(c);
+    const s = data.state;
+    const commits = s.log.commits orelse &.{};
+    if (index >= commits.len) return;
+    const entry = commits[index];
+    const handle = commitId(entry.hash);
+    const interaction = try c.control(handle, row, true);
+    if (interaction.clicked) {
+        s.commit_index = index;
+        s.selected_commit = if (s.selected_commit == handle) null else handle;
+        s.preview_ready = false;
+        s.preview_menu = false;
+        if (s.selected_commit != null) data.sink.emit(.{ .git_action = .{ .inspect_commit = entry.hash } });
+        c.requestFrame();
+    }
+    if (c.contextClick(handle)) |pt| {
+        if (s.ctx_commit_hash) |old| s.allocator.free(old);
+        s.ctx_commit_hash = try s.allocator.dupe(u8, entry.hash);
+        s.ctx_commit_anchor = rect(pt.x, pt.y, 1, 1);
+        s.ctx_commit_open = true;
+        c.requestFrame();
+    }
+    try rowSurface(c, row, interaction, s.selected_commit == handle);
+
+    const graph_w = graphColumnWidth(s.graph.global_max_cols);
+    if (index < s.graph.rows.items.len) {
+        try paintGitGraphCell(c, rect(row.x + 2, row.y, graph_w, row.h), &s.graph, s.graph.rows.items[index]);
+    }
+    const x = row.x + graph_w + 6;
+    try c.label(rect(x, row.y + 3, @max(0, row.right() - x - 16), 24), entry.subject, 13.5, c.palette.text, false);
+    const hash = if (entry.short_hash.len > 0) entry.short_hash else entry.hash[0..@min(8, entry.hash.len)];
+    const hash_width = @min(80, num(hash.len) * 7 + 12);
+    try w.badge(c, rect(x, row.y + 30, hash_width, 18), hash, .neutral);
+    var right = row.right() - 16;
+    const refs = entry.refs orelse &.{};
+    var i = refs.len;
+    while (i != 0) {
+        i -= 1;
+        const ref = refs[i];
+        const width = @min(112, 16 + num(ref.name.len) * 6.2);
+        if (right - width < x + hash_width + 84) break;
+        right -= width;
+        const tone: w.Tone = if (std.mem.eql(u8, ref.kind, "tag"))
+            .warning
+        else if (ref.current)
+            .accent
+        else if (std.mem.eql(u8, ref.kind, "remote"))
+            .info
+        else
+            .success;
+        try w.badge(c, rect(right, row.y + 30, width, 18), ref.name, tone);
+        right -= 5;
+    }
+    const date = try dateLabel(c, entry.author_unix);
+    const meta = if (date.len == 0) entry.author_name else try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ entry.author_name, date });
+    try c.label(rect(x + hash_width + 7, row.y + 27, @max(0, right - x - hash_width - 7), 24), meta, 11.5, c.palette.text_muted, false);
+}
+
+const repo_ops = [_]ws.GitOpKind{
+    .create_branch,
+    .rename_branch,
+    .delete_branch,
+    .merge,
+    .rebase,
+    .cherry_pick,
+    .revert,
+    .reset_soft,
+    .reset_mixed,
+    .reset_hard,
+    .amend,
+    .create_tag,
+    .delete_tag,
+    .restore_file,
+};
+
+fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
+    const branches = s.log.branches orelse &.{};
+    const labels = try c.temp().alloc(str, branches.len);
+    var current: usize = branches.len;
+    for (branches, labels, 0..) |b, *label, i| {
+        label.* = b.name;
+        if (b.current or std.mem.eql(u8, s.log.current_branch, b.name)) current = i;
+    }
+    const width = @min(66, (r.w - 16) / 6);
+    const ops_w = @min(82, (r.w - 16) / 6);
+    const sidebar_w: f32 = 28;
+    const sidebar_btn = rect(r.x + 6, r.y + 5, sidebar_w, 30);
+    if ((try w.iconButton(c, ids.branch_sidebar_toggle, sidebar_btn, .panel_left, .{ .active = s.branch_sidebar_open, .tooltip = tr(s.language, "Toggle branch sidebar", "切换分支侧边栏") })).clicked) {
+        s.branch_sidebar_open = !s.branch_sidebar_open;
+        c.requestFrame();
+    }
+    const branch_x = sidebar_btn.right() + 4;
+    const branch_rect = rect(branch_x, r.y + 5, @max(80, @min(210, r.right() - branch_x - width * 3 - ops_w - 18)), 30);
+    if (branches.len > 0) {
+        const options = if (current == branches.len) try std.mem.concat(c.temp(), str, &.{ labels, &.{if (s.log.detached) tr(s.language, "Detached HEAD", "分离的 HEAD") else tr(s.language, "Switch branch", "切换分支")} }) else labels;
+        const pick = try w.dropdown(c, ids.branch, branch_rect, options, current, &s.branch_open);
+        if (pick.changed and pick.index < branches.len) sink.emit(.{ .git_checkout = branches[pick.index] });
+    } else {
+        try c.label(branch_rect, if (s.log.current_branch.len != 0) s.log.current_branch else tr(s.language, "Branches", "分支"), 13, c.palette.text_muted, false);
+    }
+
+    // All 14 git.action operations dropdown
+    const ops_rect = rect(r.right() - 8 - width * 3 - ops_w - 4, r.y + 5, ops_w, 30);
+    var op_labels: [repo_ops.len]str = undefined;
+    for (repo_ops, &op_labels) |op, *lbl| lbl.* = opLabel(s.language, op);
+    const ops_options = try std.mem.concat(c.temp(), str, &.{ &op_labels, &.{tr(s.language, "Actions", "操作")} });
+    const picked_op = try w.dropdown(c, ids.git_ops_menu, ops_rect, ops_options, repo_ops.len, &s.git_ops_open);
+    if (picked_op.changed and picked_op.index < repo_ops.len) {
+        const commits = s.log.commits orelse &.{};
+        const target = if (s.selected_commit != null and s.commit_index < commits.len) commits[s.commit_index].hash else s.log.current_branch;
+        try s.beginGitOp(repo_ops[picked_op.index], target, "", sink);
+        c.requestFrame();
+    }
+
+    inline for (.{ tr(s.language, "Push", "推送"), tr(s.language, "Pull", "拉取"), tr(s.language, "Fetch", "获取") }, .{ .push, .pull, .fetch }, .{ ids.push, ids.pull, ids.fetch }, 0..) |label, command, control, i| {
+        const tile = rect(r.right() - 8 - width * @as(f32, 3 - i), r.y + 5, width - 2, 30);
+        if ((try w.button(c, control, tile, .{ .label = label, .variant = .ghost, .disabled = !s.log.is_git })).clicked)
+            sink.emit(.{ .git_sync = command });
+    }
+}
+
+fn paintPendingGitOpBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
+    const op = s.pending_op orelse return;
+    const p = c.palette;
+    const bg = if (op.destructive) p.danger_surface else p.accent_surface;
+    const bd = if (op.destructive) ui.theme.withAlpha(p.danger, 0.40) else ui.theme.withAlpha(p.accent, 0.35);
+    try c.border(bar.inset(.symmetric(6, 2)), 8, bg, bd, 1);
+    const inner = bar.inset(.symmetric(12, 6));
+    const title_txt = if (op.target.len > 0)
+        try std.fmt.allocPrint(c.temp(), "{s} ({s})", .{ opLabel(s.language, op.op), op.target[0..@min(12, op.target.len)] })
+    else
+        opLabel(s.language, op.op);
+    const cancel_w: f32 = 64;
+    const confirm_w: f32 = 82;
+    const cancel_r = rect(inner.right() - cancel_w, inner.y, cancel_w, inner.h);
+    const confirm_r = rect(cancel_r.x - confirm_w - 4, inner.y, confirm_w, inner.h);
+    var submitted = false;
+    if (op.needs_input) {
+        const label_w = @min(150, inner.w * 0.30);
+        try c.labelWeight(rect(inner.x, inner.y, label_w, inner.h), title_txt, 12, .semibold, p.text, false);
+        const input_r = rect(inner.x + label_w + 6, inner.y, @max(60, confirm_r.x - inner.x - label_w - 12), inner.h);
+        const res = try w.textInput(c, ids.op_input, input_r, &s.op_input, .{
+            .placeholder = switch (op.op) {
+                .create_branch, .rename_branch => tr(s.language, "Branch name…", "分支名称…"),
+                .create_tag, .delete_tag => tr(s.language, "Tag name…", "标签名称…"),
+                .amend => tr(s.language, "New commit message…", "新的提交说明…"),
+                .restore_file => tr(s.language, "File path…", "文件路径…"),
+                else => tr(s.language, "Target…", "目标…"),
+            },
+            .font = .{ .px = 12 },
+        });
+        submitted = res.submitted;
+    } else {
+        const msg = try std.fmt.allocPrint(c.temp(), "{s}: {s}?", .{ tr(s.language, "Confirm destructive action", "确认危险操作"), title_txt });
+        try c.labelWeight(rect(inner.x, inner.y, @max(0, confirm_r.x - inner.x - 8), inner.h), msg, 12, .semibold, p.danger, false);
+    }
+    const val = std.mem.trim(u8, s.op_input.text(), " \t\r\n");
+    const can_confirm = !op.needs_input or val.len > 0;
+    const confirm = try w.button(c, ids.op_confirm, confirm_r, .{
+        .variant = if (op.destructive) .danger else .primary,
+        .label = tr(s.language, "Confirm", "确认"),
+        .disabled = !can_confirm,
+    });
+    if ((confirm.clicked or submitted) and can_confirm) {
+        const target_copy = try c.temp().dupe(u8, if (op.op == .restore_file and val.len > 0) val else op.target);
+        const name_copy = try c.temp().dupe(u8, val);
+        const kind = op.op;
+        s.clearPendingOp();
+        sink.emit(.{ .git_op = .{ .op = kind, .target = target_copy, .name = name_copy } });
+        c.requestFrame();
+    } else if ((try w.button(c, ids.op_cancel, cancel_r, .{ .variant = .ghost, .label = tr(s.language, "Cancel", "取消") })).clicked) {
+        s.clearPendingOp();
+        c.requestFrame();
+    }
+}
+
+fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
+    const p = c.palette;
+    try c.box(r, 0, p.sidebar);
+    try c.box(rect(r.right() - 1, r.y, 1, r.h), 0, p.border);
+    try c.labelWeight(rect(r.x + 10, r.y + 6, r.w - 20, 24), tr(s.language, "Branches", "分支列表"), 12.5, .semibold, p.text, false);
+    const list_r = rect(r.x + 4, r.y + 34, r.w - 9, @max(0, r.h - 38));
+    const branches = s.log.branches orelse &.{};
+    const all_hit = try c.control(id("sidebar.all"), rect(list_r.x, list_r.y, list_r.w, 26), true);
+    const all_sel = s.log.branch_filter.len == 0;
+    if (all_sel or all_hit.hovered) try c.box(rect(list_r.x, list_r.y, list_r.w, 26), 6, if (all_sel) p.accent_surface else p.surface_hover);
+    try c.label(rect(list_r.x + 8, list_r.y, list_r.w - 16, 26), tr(s.language, "All branches", "全部分支"), 12, if (all_sel) p.accent else p.text, false);
+    if (all_hit.clicked) {
+        sink.emit(.{ .git_log_query = .{ .branch = "", .query = s.log_search.text(), .skip = 0, .first_parent = s.first_parent } });
+    }
+    var y = list_r.y + 30;
+    for (branches, 0..) |br, bi| {
+        if (y + 26 > list_r.bottom()) break;
+        const row = rect(list_r.x, y, list_r.w, 26);
+        const selected = std.mem.eql(u8, s.log.branch_filter, br.name);
+        const hit = try c.control(w.childId(id("sidebar.branch"), bi), rect(row.x, row.y, row.w - 24, row.h), true);
+        if (selected or hit.hovered) try c.box(row, 6, if (selected) p.accent_surface else p.surface_hover);
+        try c.icon(if (br.remote) .globe else .git_branch, rect(row.x + 6, row.y + 6, 13, 13), if (br.current) p.accent else p.icon_muted);
+        try c.label(rect(row.x + 23, row.y, @max(0, row.w - 48), row.h), br.name, 12, if (br.current or selected) p.text else p.text_muted, false);
+        if (hit.clicked) {
+            sink.emit(.{ .git_log_query = .{ .branch = br.name, .query = s.log_search.text(), .skip = 0, .first_parent = s.first_parent } });
+        }
+        if (!br.current) {
+            if ((try w.iconButton(c, w.childId(id("sidebar.del"), bi), rect(row.right() - 22, row.y + 2, 20, 22), .trash, .{ .tooltip = tr(s.language, "Delete branch", "删除分支") })).clicked) {
+                try s.beginGitOp(.delete_branch, br.name, "", sink);
+            }
+        }
+        y += 28;
+    }
+}
+
+pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
+    try syncButtons(c, r, s, sink);
+    var top = r.y + 40;
+    // Search commits + ahead/behind status bar
+    const search_bar = rect(r.x + 8, top + 2, r.w - 16, 30);
+    const search_w = @max(120, search_bar.w - (if (s.log.ahead > 0 or s.log.behind > 0) @as(f32, 92) else 0));
+    const search_res = try w.textInput(c, ids.log_search, rect(search_bar.x, search_bar.y, search_w, 28), &s.log_search, .{
+        .placeholder = tr(s.language, "Search commits, hash, author…", "搜索提交信息、哈希、作者…"),
+        .font = .{ .px = 12 },
+    });
+    if (search_res.submitted) {
+        sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"), .skip = 0, .first_parent = s.first_parent } });
+    }
+    if (s.log.ahead > 0 or s.log.behind > 0) {
+        var ab_buf: [32]u8 = undefined;
+        const ab = try std.fmt.bufPrint(&ab_buf, "↑{d} ↓{d}", .{ s.log.ahead, s.log.behind });
+        try w.badge(c, rect(search_bar.right() - 84, search_bar.y + 4, 84, 20), ab, .info);
+    }
+    top += 34;
+
+    if (s.pending_op != null) {
+        const op_bar = rect(r.x, top, r.w, 40);
+        try paintPendingGitOpBar(c, op_bar, s, sink);
+        top += 42;
+    }
+
+    const sidebar_w: f32 = if (s.branch_sidebar_open and r.w >= 460) @min(196, r.w * 0.28) else 0;
+    if (sidebar_w > 0) {
+        try paintBranchSidebar(c, rect(r.x, top, sidebar_w, @max(0, r.bottom() - top)), s, sink);
+    }
+    const body = rect(r.x + sidebar_w, top, @max(0, r.w - sidebar_w), @max(0, r.bottom() - top));
+    const commits = s.log.commits orelse &.{};
+    s.reconcileCommit(commits);
+    try s.ensureGraph();
+    if (commits.len == 0) {
+        _ = try w.emptyState(c, body, .git_commit, tr(s.language, "No commits", "暂无提交"), "", "");
+        return;
+    }
+    const previous_data = c.user_data;
+    var data = Rows{ .state = s, .sink = sink };
+    c.user_data = &data;
+    defer c.user_data = previous_data;
+
+    const load_more_h: f32 = if (s.log.has_more) 32 else 0;
+    const height = if (s.selected_commit != null) @floor(body.h * 0.50) else body.h;
+    const list_h = @max(0, height - load_more_h);
+    try w.virtualListView(c, ids.log, rect(body.x, body.y, body.w, list_h), &s.commit_list, commits.len, commitRow);
+
+    if (s.log.has_more) {
+        const more_r = rect(body.x + 10, body.y + list_h + 2, body.w - 20, 26);
+        if ((try w.button(c, ids.load_more, more_r, .{ .variant = .subtle, .label = tr(s.language, "Load more commits", "加载更多提交") })).clicked) {
+            sink.emit(.{ .git_log_query = .{
+                .branch = s.log.branch_filter,
+                .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"),
+                .skip = @intCast(commits.len),
+                .first_parent = s.first_parent,
+            } });
+        }
+    }
+
+    // Right-click commit context menu
+    if (s.ctx_commit_open) {
+        const ctx_ops = [_]ws.GitOpKind{ .cherry_pick, .revert, .reset_soft, .reset_mixed, .reset_hard, .create_branch, .create_tag, .merge, .rebase, .amend };
+        var ctx_labels: [ctx_ops.len]str = undefined;
+        for (ctx_ops, &ctx_labels) |op, *lbl| lbl.* = opLabel(s.language, op);
+        const pick = try w.contextMenu(c, ids.commit_ctx_menu, s.ctx_commit_anchor, &ctx_labels, ctx_ops.len, &s.ctx_commit_open);
+        if (pick.changed and pick.index < ctx_ops.len) {
+            const target = s.ctx_commit_hash orelse "";
+            try s.beginGitOp(ctx_ops[pick.index], target, "", sink);
+            c.requestFrame();
+        }
+    }
+
+    if (s.selected_commit == null or height >= body.h) return;
+    const panel = rect(body.x, body.y + height, body.w, body.h - height);
+    try w.divider(c, rect(panel.x, panel.y, panel.w, 1), false);
+    if (s.preview_ready) {
+        const file_names = try s.preview.fileNames(c.temp());
+        if (file_names.len == 0) {
+            try c.label(panel, tr(s.language, "No changed files", "没有已更改文件"), 13, c.palette.text_muted, true);
+            return;
+        }
+        const restore_w: f32 = if (panel.w >= 340) 96 else 0;
+        const header = rect(panel.x + 8, panel.y + 4, @max(40, @min(panel.w - restore_w - 24, 380)), 27);
+        if (file_names.len > 1) {
+            const pick = try w.dropdownWithIcons(c, id("preview.files"), header, file_names, s.preview_file, &s.preview_menu, .files);
+            if (pick.changed) s.preview.scroll = 0;
+            s.preview_file = pick.index;
+        } else {
+            try c.fileIcon(file_names[0], rect(header.x, header.y + 5.5, 16, 16));
+            try c.label(header.inset(.{ .left = 21 }), file_names[0], 13, c.palette.text, false);
+        }
+        if (restore_w > 0) {
+            const cur_file = file_names[@min(s.preview_file, file_names.len - 1)];
+            if ((try w.button(c, ids.restore_file, rect(panel.right() - restore_w - 8, panel.y + 4, restore_w, 27), .{ .variant = .ghost, .label = tr(s.language, "Restore", "恢复文件") })).clicked) {
+                try s.beginGitOp(.restore_file, cur_file, cur_file, sink);
+                c.requestFrame();
+            }
+        }
+        try diff.paintDiff(c, rect(panel.x, header.bottom() + 3, panel.w, panel.h - 34), &s.preview, s.preview_file, false, ids.preview, s.language);
+    } else try c.label(panel, tr(s.language, "Loading commit diff…", "正在加载提交差异…"), 13, c.palette.text_muted, true);
+}
+
+// ============================================================================
+// GitHub PR & Issue Full Workflow
+// ============================================================================
+
+fn authorHueColor(p: ui.theme.Palette, login: str) Color {
+    const h = std.hash.Wyhash.hash(0x41564154, login);
+    const palette_cols = [_]Color{ p.accent, p.accent2, p.info, p.success, p.warning, p.danger };
+    return palette_cols[@intCast(h % palette_cols.len)];
+}
+
+fn authorInitials(login: str, buf: *[2]u8) str {
+    const clean = std.mem.trim(u8, login, " @\t");
+    if (clean.len == 0) return "?";
+    buf[0] = std.ascii.toUpper(clean[0]);
+    if (clean.len > 1 and std.ascii.isAlphanumeric(clean[1])) {
+        buf[1] = std.ascii.toUpper(clean[1]);
+        return buf[0..2];
+    }
+    return buf[0..1];
+}
+
+fn paintAvatarPill(c: *C, x: f32, y: f32, size: f32, login: str) !void {
+    const col = authorHueColor(c.palette, login);
+    var ibuf: [2]u8 = undefined;
+    const initials = authorInitials(login, &ibuf);
+    const r = rect(x, y, size, size);
+    try c.box(r, size / 2, ui.theme.withAlpha(col, 0.22));
+    try c.border(r, size / 2, .{ 0, 0, 0, 0 }, ui.theme.withAlpha(col, 0.55), 1);
+    try c.labelWeight(r, initials, @max(9, size * 0.48), .semibold, col, true);
+}
+
+fn hubRow(c: *C, index: usize, r: Rect) !void {
+    const data = rows(c);
+    const s = data.state;
+    const real_idx = if (index < s.filtered_indices.items.len) s.filtered_indices.items[index] else return;
+    const item = s.items()[real_idx];
+    const key = ItemKey{ .kind = s.hub_tab, .number = item.number };
+    const hit = try c.control(itemId(key), r, true);
+    if (hit.clicked) {
+        s.selected_item = key;
+        s.detail_offset = 0;
+        s.pr_detail_tab = .conversation;
+        if (key.kind == .pull_requests) data.sink.emit(.{ .github_select_pr = item.number });
+        c.requestFrame();
+    }
+    const selected = if (s.selected_item) |k| std.meta.eql(k, key) else false;
+    try rowSurface(c, r, hit, selected);
+    try w.badge(c, rect(r.x + 10, r.y + 11, 55, 18), item.status.label(s.language), item.status.tone());
+    try c.label(rect(r.x + 74, r.y + 6, @max(0, r.w - 90), 24), item.title, 14, c.palette.text, false);
+    if (item.author.len > 0) try paintAvatarPill(c, r.x + 74, r.y + 32, 18, item.author);
+    const meta_x = if (item.author.len > 0) r.x + 97 else r.x + 74;
+    const meta = try std.fmt.allocPrint(c.temp(), "#{d}  {s}  {s}", .{ item.number, item.author, item.updated_at });
+    try c.label(rect(meta_x, r.y + 30, @max(0, r.right() - meta_x - 10), 21), meta, 12, c.palette.text_muted, false);
+}
+
+fn checkIsFail(ch: protocol.GitHubCheck) bool {
+    return std.ascii.eqlIgnoreCase(ch.Conclusion, "FAILURE") or
+        std.ascii.eqlIgnoreCase(ch.Conclusion, "TIMED_OUT") or
+        std.ascii.eqlIgnoreCase(ch.Conclusion, "ACTION_REQUIRED") or
+        std.ascii.eqlIgnoreCase(ch.Status, "failed");
+}
+
+fn checkIsPass(ch: protocol.GitHubCheck) bool {
+    return std.ascii.eqlIgnoreCase(ch.Conclusion, "SUCCESS") or
+        std.ascii.eqlIgnoreCase(ch.Conclusion, "NEUTRAL") or
+        std.ascii.eqlIgnoreCase(ch.Conclusion, "SKIPPED") or
+        std.ascii.eqlIgnoreCase(ch.Status, "passed");
+}
+
+fn paintCreatePRForm(c: *C, r: Rect, s: *State, sink: Sink) !void {
+    const p = c.palette;
+    const lang = s.language;
+    try c.border(r.inset(.all(6)), 10, p.panel_opaque, p.border_strong, 1);
+    const inner = r.inset(.all(14));
+    try c.labelWeight(rect(inner.x, inner.y, inner.w - 30, 24), tr(lang, "Create Pull Request", "创建拉取请求"), 14.5, .semibold, p.text, false);
+    if ((try w.iconButton(c, ids.pr_create_cancel, rect(inner.right() - 26, inner.y, 26, 26), .x, .{ .tooltip = tr(lang, "Close", "关闭") })).clicked) {
+        s.create_pr_open = false;
+        c.requestFrame();
+        return;
+    }
+    var y = inner.y + 32;
+    _ = try w.textInput(c, ids.pr_title, rect(inner.x, y, inner.w, 30), &s.pr_title, .{ .placeholder = tr(lang, "Pull request title", "PR 标题"), .font = .{ .px = 13 } });
+    y += 36;
+    const half = (inner.w - 8) / 2;
+    _ = try w.textInput(c, ids.pr_head, rect(inner.x, y, half, 28), &s.pr_head, .{ .placeholder = tr(lang, "Head branch (e.g. feat/x)", "源分支"), .font = .{ .px = 12 } });
+    _ = try w.textInput(c, ids.pr_base, rect(inner.x + half + 8, y, half, 28), &s.pr_base, .{ .placeholder = tr(lang, "Base branch (e.g. main)", "目标分支"), .font = .{ .px = 12 } });
+    y += 34;
+    const body_h = @max(54, inner.bottom() - y - 38);
+    _ = try w.textArea(c, ids.pr_body, rect(inner.x, y, inner.w, body_h), &s.pr_body, .{ .placeholder = tr(lang, "Description (Markdown supported)…", "描述（支持 Markdown）…"), .font = .{ .px = 12.5 } });
+    const foot_y = inner.bottom() - 30;
+    const draft_res = try w.checkbox(c, ids.pr_draft, rect(inner.x, foot_y, 130, 28), s.pr_draft, tr(lang, "Draft PR", "草稿 PR"));
+    if (draft_res.changed) s.pr_draft = draft_res.checked;
+    const title_txt = std.mem.trim(u8, s.pr_title.text(), " \t\r\n");
+    const submit = try w.button(c, ids.pr_create_submit, rect(inner.right() - 120, foot_y, 120, 28), .{
+        .variant = .primary,
+        .label = tr(lang, "Create PR", "创建 PR"),
+        .disabled = title_txt.len == 0,
+    });
+    if (submit.clicked and title_txt.len > 0) {
+        const t_copy = try c.temp().dupe(u8, title_txt);
+        const b_copy = try c.temp().dupe(u8, s.pr_body.text());
+        const base_copy = try c.temp().dupe(u8, std.mem.trim(u8, s.pr_base.text(), " \t\r\n"));
+        const head_copy = try c.temp().dupe(u8, std.mem.trim(u8, s.pr_head.text(), " \t\r\n"));
+        try s.pr_title.setText("");
+        try s.pr_body.setText("");
+        s.create_pr_open = false;
+        sink.emit(.{ .github_create_pr = .{
+            .title = t_copy,
+            .body = b_copy,
+            .base = base_copy,
+            .head = head_copy,
+            .draft = s.pr_draft,
+        } });
+        c.requestFrame();
+    }
+}
+
+fn paintPRConversation(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, sink: Sink) !f32 {
+    const p = c.palette;
+    const lang = s.language;
+    const start = area.y - s.detail_offset;
+    var y = start;
+
+    if (pr.Body.len > 0) {
+        y += try md_preview.paintSnippet(c, area, y, pr.Body, lang) + 6;
+    }
+
+    // Reviews summary
+    const reviews = pr.Reviews orelse &.{};
+    for (reviews) |rev| {
+        const rev_h: f32 = if (rev.Body.len > 0) 54 else 28;
+        if (y + rev_h >= area.y and y <= area.bottom()) {
+            try c.border(rect(area.x, y, area.w, rev_h), 8, p.surface, p.border_subtle, 1);
+            try paintAvatarPill(c, area.x + 8, y + 5, 18, rev.Author);
+            try c.labelWeight(rect(area.x + 32, y + 4, 120, 20), rev.Author, 12, .semibold, p.text, false);
+            const tone: w.Tone = if (std.ascii.eqlIgnoreCase(rev.State, "APPROVED")) .success else if (std.ascii.eqlIgnoreCase(rev.State, "CHANGES_REQUESTED")) .danger else .neutral;
+            try w.badge(c, rect(area.right() - 124, y + 5, 116, 18), rev.State, tone);
+            if (rev.Body.len > 0) {
+                try c.label(rect(area.x + 10, y + 28, area.w - 20, 20), rev.Body, 12, p.text_muted, false);
+            }
+        }
+        y += rev_h + 6;
+    }
+
+    // Comments
+    const comments = pr.Comments orelse &.{};
+    for (comments) |cm| {
+        if (y + 24 >= area.y and y <= area.bottom()) {
+            try paintAvatarPill(c, area.x, y + 2, 18, cm.Author);
+            try c.labelWeight(rect(area.x + 24, y, area.w - 24, 22), cm.Author, 12.5, .semibold, p.text, false);
+        }
+        y += 24;
+        y += try md_preview.paintSnippet(c, rect(area.x + 6, area.y, area.w - 6, area.h), y, cm.Body, lang) + 8;
+    }
+
+    // Inline Review Threads with Diff Hunk, Reply & Resolve/Unresolve
+    const threads = pr.ReviewThreads orelse &.{};
+    if (threads.len > 0) {
+        if (y + 24 >= area.y and y <= area.bottom()) {
+            try c.labelWeight(rect(area.x, y, area.w, 22), tr(lang, "Review Threads", "代码审查讨论"), 13, .semibold, p.text, false);
+        }
+        y += 26;
+        for (threads, 0..) |th, ti| {
+            const th_comments = th.Comments orelse &.{};
+            const hunk_h: f32 = if (th.DiffHunk.len > 0) 44 else 0;
+            const comments_h: f32 = num(th_comments.len) * 38;
+            const card_h: f32 = 72 + hunk_h + comments_h;
+            const card = rect(area.x, y, area.w, card_h);
+            if (card.bottom() >= area.y and card.y <= area.bottom()) {
+                try c.border(card, 9, p.surface, if (th.IsResolved) p.border_subtle else ui.theme.withAlpha(p.warning, 0.45), 1);
+                const loc = try std.fmt.allocPrint(c.temp(), "{s}:{d}", .{ th.Path, if (th.Line > 0) th.Line else th.OriginalLine });
+                try c.labelStyled(rect(card.x + 8, card.y + 6, @max(0, card.w - 110), 20), loc, .{ .px = 11.5, .mono = true, .color = p.accent });
+                const res_id = w.childId(id("hub.thread.resolve"), ti);
+                const res_label = if (th.IsResolved) tr(lang, "Unresolve", "重新打开") else tr(lang, "Resolve", "已解决");
+                if ((try w.button(c, res_id, rect(card.right() - 94, card.y + 4, 86, 22), .{ .variant = if (th.IsResolved) .ghost else .secondary, .label = res_label })).clicked) {
+                    sink.emit(.{ .github_resolve_thread = .{ .number = pr.Number, .thread_id = th.ID, .resolved = !th.IsResolved } });
+                }
+                var ty = card.y + 30;
+                if (th.DiffHunk.len > 0) {
+                    const hr = rect(card.x + 8, ty, card.w - 16, 38);
+                    try c.box(hr, 5, p.code_bg);
+                    try c.labelStyled(hr.inset(.symmetric(6, 4)), th.DiffHunk, .{ .px = 11, .mono = true, .color = p.text_muted });
+                    ty += 42;
+                }
+                for (th_comments) |tc| {
+                    try paintAvatarPill(c, card.x + 8, ty + 2, 16, tc.Author);
+                    try c.labelWeight(rect(card.x + 28, ty, card.w - 36, 16), tc.Author, 11.5, .semibold, p.text, false);
+                    try c.label(rect(card.x + 28, ty + 16, card.w - 36, 18), tc.Body, 12, p.text_muted, false);
+                    ty += 38;
+                }
+                const rep_ed = try s.threadReplyEditor(th.ID);
+                const rep_in = rect(card.x + 8, card.bottom() - 32, @max(40, card.w - 84), 26);
+                const rep_res = try w.textInput(c, w.childId(id("hub.thread.input"), ti), rep_in, rep_ed, .{ .placeholder = tr(lang, "Reply…", "回复…"), .font = .{ .px = 12 } });
+                const rep_txt = std.mem.trim(u8, rep_ed.text(), " \t\r\n");
+                const rep_btn = try w.button(c, w.childId(id("hub.thread.send"), ti), rect(card.right() - 68, card.bottom() - 32, 60, 26), .{ .variant = .secondary, .label = tr(lang, "Reply", "回复"), .disabled = rep_txt.len == 0 });
+                if ((rep_btn.clicked or rep_res.submitted) and rep_txt.len > 0) {
+                    sink.emit(.{ .github_reply_thread = .{ .number = pr.Number, .thread_id = th.ID, .body = rep_txt } });
+                    try rep_ed.setText("");
+                    c.requestFrame();
+                }
+            }
+            y += card_h + 8;
+        }
+    }
+
+    return y - start;
+}
+
+fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, sink: Sink) !f32 {
+    const p = c.palette;
+    const lang = s.language;
+    const checks = pr.Checks orelse &.{};
+    const start = area.y - s.detail_offset;
+    var y = start;
+    if (checks.len == 0) {
+        try c.label(rect(area.x, area.y + 12, area.w, 26), tr(lang, "No CI checks reported", "暂无 CI 检查"), 13, p.text_muted, true);
+        return 40;
+    }
+    var fail_count: usize = 0;
+    var pass_count: usize = 0;
+    for (checks) |ch| {
+        if (checkIsFail(ch)) fail_count += 1 else if (checkIsPass(ch)) pass_count += 1;
+    }
+    if (y + 30 >= area.y and y <= area.bottom()) {
+        const sum_txt = try std.fmt.allocPrint(c.temp(), "{d} {s} · {d} {s}", .{
+            pass_count, tr(lang, "passed", "通过"), fail_count, tr(lang, "failed", "失败"),
+        });
+        try c.labelWeight(rect(area.x, y + 4, @max(0, area.w - 154), 22), sum_txt, 12.5, .semibold, if (fail_count > 0) p.danger else p.success, false);
+        if (fail_count > 0) {
+            if ((try w.button(c, ids.agent_fix_all, rect(area.right() - 148, y, 148, 26), .{ .variant = .primary, .leading = .sparkles, .label = tr(lang, "Fix with Agent", "智能体一键修复") })).clicked) {
+                sink.emit(.{ .github_agent_fix = .{ .pr_number = pr.Number, .kind = .check } });
+            }
+        }
+    }
+    y += 34;
+
+    for (checks, 0..) |ch, ci| {
+        const key = std.hash.Wyhash.hash(id("pr.check"), ch.Name);
+        const expanded = s.expanded_check == key;
+        const failed = checkIsFail(ch);
+        const passed = checkIsPass(ch);
+        const log_res = s.findCheckLog(ch);
+        const log_h: f32 = if (expanded) 96 else 0;
+        const card_h: f32 = 52 + log_h;
+        const card = rect(area.x, y, area.w, card_h);
+        if (card.bottom() >= area.y and card.y <= area.bottom()) {
+            const hit = try c.control(w.childId(id("pr.check.row"), ci), rect(card.x, card.y, @max(0, card.w - (if (failed) @as(f32, 134) else 0)), 50), true);
+            if (hit.clicked) {
+                s.expanded_check = if (expanded) null else key;
+                if (!expanded and log_res == null) {
+                    sink.emit(.{ .github_check_log = .{ .pr_number = pr.Number, .name = ch.Name, .run_id = ch.RunID } });
+                }
+                c.requestFrame();
+            }
+            try c.border(card, 9, if (hit.hovered) p.surface_hover else p.surface, if (failed) ui.theme.withAlpha(p.danger, 0.45) else p.border_subtle, 1);
+            const tone: w.Tone = if (failed) .danger else if (passed) .success else .warning;
+            const icon: w.IconId = if (failed) .circle_alert else if (passed) .check_circle else .clock;
+            try c.icon(icon, rect(card.x + 10, card.y + 16, 16, 16), if (failed) p.danger else if (passed) p.success else p.warning);
+            try c.labelWeight(rect(card.x + 32, card.y + 6, @max(0, card.w - 172), 20), ch.Name, 12.5, .semibold, p.text, false);
+            const sub = if (ch.Workflow.len > 0) ch.Workflow else ch.Summary;
+            try c.label(rect(card.x + 32, card.y + 26, @max(0, card.w - 172), 18), if (sub.len > 0) sub else ch.Status, 11, p.text_muted, false);
+            if (failed) {
+                if ((try w.button(c, w.childId(id("pr.check.fix"), ci), rect(card.right() - 128, card.y + 12, 120, 26), .{ .variant = .accent_pill, .leading = .sparkles, .label = tr(lang, "Fix with Agent", "智能体修复") })).clicked) {
+                    sink.emit(.{ .github_agent_fix = .{ .pr_number = pr.Number, .check_name = ch.Name, .run_id = ch.RunID, .kind = .check } });
+                }
+            } else {
+                const badge_txt = if (ch.Conclusion.len > 0) ch.Conclusion else ch.Status;
+                try w.badge(c, rect(card.right() - 88, card.y + 15, 80, 19), if (badge_txt.len > 0) badge_txt else "pending", tone);
+            }
+            if (expanded) {
+                const log_r = rect(card.x + 8, card.y + 52, card.w - 16, 88);
+                try c.box(log_r, 6, p.code_bg);
+                const text = if (log_res) |lr|
+                    (if (lr.Error.len > 0) lr.Error else if (lr.Log.len > 0) lr.Log else tr(lang, "Empty log output.", "日志输出为空。"))
+                else
+                    tr(lang, "Loading check log…", "正在加载检查日志…");
+                try c.labelStyled(log_r.inset(.all(6)), text, .{ .px = 11, .mono = true, .color = p.text_muted });
+            }
+        }
+        y += card_h + 8;
+    }
+    return y - start;
+}
+
+fn paintPRFilesTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, sink: Sink) !f32 {
+    const p = c.palette;
+    const lang = s.language;
+    const files = pr.Files orelse &.{};
+    const start = area.y - s.detail_offset;
+    var y = start;
+    if (files.len == 0) {
+        try c.label(rect(area.x, area.y + 12, area.w, 26), tr(lang, "No files changed", "暂无文件变更"), 13, p.text_muted, true);
+        return 40;
+    }
+    for (files, 0..) |f, fi| {
+        const row = rect(area.x, y, area.w, 34);
+        if (row.bottom() >= area.y and row.y <= area.bottom()) {
+            const hit = try c.control(w.childId(id("pr.file"), fi), row, true);
+            if (hit.hovered) try c.box(row, 6, p.surface_hover);
+            if (hit.clicked) sink.emit(.{ .open_file = f.Path });
+            const st = if (f.Status.len > 0) f.Status[0..1] else "M";
+            const tone: w.Tone = switch (st[0]) {
+                'A', 'a' => .success,
+                'D', 'd' => .danger,
+                'R', 'r' => .info,
+                else => .warning,
+            };
+            try w.badge(c, rect(row.x + 4, row.y + 8, 19, 18), st, tone);
+            try c.fileIcon(f.Path, rect(row.x + 28, row.y + 9, 16, 16));
+            var add_buf: [24]u8 = undefined;
+            var del_buf: [24]u8 = undefined;
+            const add_s = try std.fmt.bufPrint(&add_buf, "+{d}", .{f.Additions});
+            const del_s = try std.fmt.bufPrint(&del_buf, "−{d}", .{f.Deletions});
+            try c.label(rect(row.x + 48, row.y, @max(0, row.w - 134), row.h), f.Path, 12.5, p.text, false);
+            try c.labelStyled(rect(row.right() - 82, row.y, 40, row.h), add_s, .{ .px = 11.5, .mono = true, .align_x = .right, .color = p.diff_add });
+            try c.labelStyled(rect(row.right() - 40, row.y, 38, row.h), del_s, .{ .px = 11.5, .mono = true, .align_x = .right, .color = p.diff_del });
+        }
+        y += 36;
+    }
+    return y - start;
+}
+
+fn legacyConversation(c: *C, region: Rect, s: *State, item: Item) !void {
+    if (region.isEmpty()) return;
+    const area = region.inset(.symmetric(10, 0));
+    const wheel_id = id("hub.conversation");
+    const prev = c.layer.wheel;
+    c.layer.wheel = wheel_id;
+    defer c.layer.wheel = prev;
+    try c.region(wheel_id, region, false, .default);
+    for (c.events.items) |ev| {
+        if (ev.target == wheel_id and ev.input == .scroll) s.detail_offset = @max(0, s.detail_offset + ev.input.scroll.dy);
+    }
+    try c.scene.pushClip(c.pixels(area), 0);
+    defer c.scene.popClip() catch unreachable;
+    const start = area.y - s.detail_offset;
+    var y = start;
+    if (item.body.len > 0) y += try md_preview.paintSnippet(c, area, y, item.body, s.language) + 6;
+    for (item.comments) |comment| {
+        if (y + 22 >= area.y and y <= area.bottom()) {
+            try paintAvatarPill(c, area.x, y + 2, 16, comment.author);
+            try c.labelWeight(rect(area.x + 22, y, area.w - 22, 20), comment.author, 12, .semibold, c.palette.text_muted, false);
+        }
+        y += 22;
+        y += try md_preview.paintSnippet(c, area, y, comment.body, s.language) + 6;
+    }
+    const clamped = @min(s.detail_offset, @max(0, y - start - area.h));
+    if (clamped != s.detail_offset) {
+        s.detail_offset = clamped;
+        c.requestFrame();
+    }
+}
+
+fn prDetailDrawer(c: *C, r: Rect, s: *State, key: ItemKey, pr: protocol.GitHubPRDetail, sink: Sink) !void {
+    const p = c.palette;
+    const lang = s.language;
+    try c.box(r, 0, p.panel_opaque);
+    try w.divider(c, rect(r.x, r.y, 1, r.h), true);
+    const inner = r.inset(.all(10));
+
+    // Title + Watch PR + Close
+    const watched = s.watched_prs.contains(pr.Number);
+    try c.labelWeight(rect(inner.x, inner.y, @max(0, inner.w - 116), 26), pr.Title, 14.5, .semibold, p.text, false);
+    if ((try w.button(c, ids.watch_pr, rect(inner.right() - 110, inner.y, 78, 26), .{
+        .variant = if (watched) .accent_pill else .subtle,
+        .leading = .eye,
+        .label = if (watched) tr(lang, "Watching", "监控中") else tr(lang, "Watch", "监控"),
+    })).clicked) {
+        if (watched) _ = s.watched_prs.remove(pr.Number) else try s.watched_prs.put(s.allocator, pr.Number, {});
+        sink.emit(.{ .github_watch_pr = .{ .number = pr.Number, .watch = !watched } });
+        c.requestFrame();
+    }
+    if ((try w.iconButton(c, id("hub.dismiss"), rect(inner.right() - 28, inner.y, 28, 26), .x, .{ .tooltip = tr(lang, "Close details", "关闭详情") })).clicked) {
+        s.selected_item = null;
+        c.requestFrame();
+        return;
+    }
+
+    // Metadata line: author avatar, #num, branch refs, mergeable/draft badges
+    const meta_y = inner.y + 30;
+    try paintAvatarPill(c, inner.x, meta_y + 1, 18, pr.Author);
+    const meta_str = try std.fmt.allocPrint(c.temp(), "#{d} {s} · {s} → {s}  +{d}/−{d}", .{ pr.Number, pr.Author, pr.HeadRef, pr.BaseRef, pr.Additions, pr.Deletions });
+    try c.label(rect(inner.x + 24, meta_y, @max(0, inner.w - 160), 20), meta_str, 11.5, p.text_muted, false);
+    if (pr.IsDraft) {
+        try w.badge(c, rect(inner.right() - 56, meta_y + 1, 56, 18), tr(lang, "Draft", "草稿"), .neutral);
+    } else if (pr.Mergeable.len > 0) {
+        const mtone: w.Tone = if (std.ascii.eqlIgnoreCase(pr.Mergeable, "MERGEABLE")) .success else if (std.ascii.eqlIgnoreCase(pr.Mergeable, "CONFLICTING")) .danger else .warning;
+        try w.badge(c, rect(inner.right() - 92, meta_y + 1, 92, 18), pr.Mergeable, mtone);
+    }
+
+    // Labels & Reviewers strip
+    var y = meta_y + 24;
+    const labels = pr.Labels orelse &.{};
+    const reviewers = pr.Reviewers orelse &.{};
+    if (labels.len > 0 or reviewers.len > 0) {
+        var lx = inner.x;
+        for (labels) |lbl| {
+            const lw = @min(96, num(lbl.len) * 6.5 + 14);
+            if (lx + lw > inner.right()) break;
+            try w.badge(c, rect(lx, y, lw, 18), lbl, .accent);
+            lx += lw + 4;
+        }
+        for (reviewers) |rev| {
+            const rw = @min(96, num(rev.len) * 6.5 + 22);
+            if (lx + rw > inner.right()) break;
+            try paintAvatarPill(c, lx, y + 1, 16, rev);
+            try c.label(rect(lx + 19, y, rw - 19, 18), rev, 11, p.text_muted, false);
+            lx += rw + 4;
+        }
+        y += 22;
+    }
+
+    // Detail Sub-tabs: Conversation / Checks / Files Changed
+    const check_cnt = if (pr.Checks) |ch| ch.len else 0;
+    const file_cnt = if (pr.Files) |fl| fl.len else 0;
+    const tab_labels = [_]str{
+        tr(lang, "Conversation", "讨论"),
+        try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ tr(lang, "Checks", "检查"), check_cnt }),
+        try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ tr(lang, "Files", "文件"), file_cnt }),
+    };
+    const sub = try w.segmentedControl(c, ids.pr_detail_tabs, rect(inner.x, y, inner.w, 28), &tab_labels, @backingInt(s.pr_detail_tab));
+    if (sub.changed) {
+        s.pr_detail_tab = @fromBackingInt(@intCast(sub.index));
+        s.detail_offset = 0;
+        c.requestFrame();
+    }
+    y += 34;
+
+    const show_composer = s.pr_detail_tab == .conversation;
+    const composer_h: f32 = if (show_composer) 152 else 0;
+    const body_r = rect(inner.x, y, inner.w, @max(0, inner.bottom() - y - composer_h));
+    if (!body_r.isEmpty()) {
+        const wheel_id = id("hub.pr_detail.scroll");
+        const prev = c.layer.wheel;
+        const prev_clip = c.layer.clip;
+        c.layer.wheel = wheel_id;
+        c.layer.clip = prev_clip.intersect(body_r);
+        defer {
+            c.layer.wheel = prev;
+            c.layer.clip = prev_clip;
+        }
+        try c.region(wheel_id, body_r, false, .default);
+        for (c.events.items) |ev| {
+            if (ev.target == wheel_id and ev.input == .scroll) s.detail_offset = @max(0, s.detail_offset + ev.input.scroll.dy);
+        }
+        try c.scene.pushClip(c.pixels(body_r), 0);
+        defer c.scene.popClip() catch unreachable;
+        const content_h = switch (s.pr_detail_tab) {
+            .conversation => try paintPRConversation(c, body_r, s, pr, sink),
+            .checks => try paintPRChecksTab(c, body_r, s, pr, sink),
+            .files => try paintPRFilesTab(c, body_r, s, pr, sink),
+        };
+        const clamped = @min(s.detail_offset, @max(0, content_h - body_r.h));
+        if (clamped != s.detail_offset) s.detail_offset = clamped;
+    }
+
+    if (!show_composer) return;
+
+    // Review & Merge Action Composer at bottom
+    const cy = inner.bottom() - composer_h + 4;
+    const edit = try s.draft(key);
+    const box = rect(inner.x, cy, inner.w, 48);
+    _ = try w.textArea(c, ids.comment, box, edit, .{ .placeholder = tr(lang, "Write a comment or review summary…", "撰写评论或审查意见…"), .font = .{ .px = 12.5 } });
+    const bytes = std.mem.trim(u8, edit.text(), " \r\n\t");
+
+    // Row 1: Comment / Approve / Request Changes
+    const r1y = box.bottom() + 5;
+    const b1w = (inner.w - 8) / 3;
+    if ((try w.button(c, ids.submit, rect(inner.x, r1y, b1w, 26), .{ .label = tr(lang, "Comment", "评论"), .variant = .secondary, .disabled = bytes.len == 0 })).clicked and bytes.len > 0) {
+        sink.emit(.{ .github_comment = .{ .item = key, .text = bytes } });
+        try edit.setText("");
+        c.requestFrame();
+    }
+    if ((try w.button(c, ids.approve, rect(inner.x + b1w + 4, r1y, b1w, 26), .{ .label = tr(lang, "Approve", "批准"), .variant = .primary })).clicked) {
+        sink.emit(.{ .github_review_pr = .{ .number = pr.Number, .event = .approve, .body = bytes } });
+        if (bytes.len > 0) try edit.setText("");
+        c.requestFrame();
+    }
+    if ((try w.button(c, ids.request_changes, rect(inner.x + 2 * (b1w + 4), r1y, b1w, 26), .{ .label = tr(lang, "Changes", "要求修改"), .variant = .danger })).clicked) {
+        sink.emit(.{ .github_review_pr = .{ .number = pr.Number, .event = .request_changes, .body = bytes } });
+        if (bytes.len > 0) try edit.setText("");
+        c.requestFrame();
+    }
+
+    // Row 2: Merge method selector + Delete branch checkbox
+    const r2y = r1y + 31;
+    const m_sel = try w.segmentedControl(c, ids.merge_method, rect(inner.x, r2y, @min(196, inner.w * 0.56), 26), &.{ "Squash", "Merge", "Rebase" }, @backingInt(s.merge_method));
+    if (m_sel.changed) s.merge_method = @fromBackingInt(@intCast(m_sel.index));
+    const del_res = try w.checkbox(c, ids.delete_branch, rect(inner.x + @min(196, inner.w * 0.56) + 8, r2y, @max(0, inner.w - @min(196, inner.w * 0.56) - 8), 26), s.delete_branch, tr(lang, "Delete branch", "删除分支"));
+    if (del_res.changed) s.delete_branch = del_res.checked;
+
+    // Row 3: Merge + Ready/Draft + Close/Reopen
+    const r3y = r2y + 31;
+    const is_open = std.ascii.eqlIgnoreCase(pr.State, "OPEN");
+    const is_merged = std.ascii.eqlIgnoreCase(pr.State, "MERGED");
+    if (is_open) {
+        if ((try w.button(c, ids.merge, rect(inner.x, r3y, b1w, 26), .{ .label = tr(lang, "Merge", "合并"), .variant = .accent_pill, .disabled = pr.IsDraft })).clicked) {
+            sink.emit(.{ .github_merge_pr_opts = .{ .number = pr.Number, .method = s.merge_method, .delete_branch = s.delete_branch } });
+        }
+        const rd_label = if (pr.IsDraft) tr(lang, "Ready", "转为就绪") else tr(lang, "To draft", "转为草稿");
+        if ((try w.button(c, ids.pr_ready_draft, rect(inner.x + b1w + 4, r3y, b1w, 26), .{ .label = rd_label, .variant = .subtle })).clicked) {
+            sink.emit(.{ .github_pr_action = .{ .number = pr.Number, .action = if (pr.IsDraft) .ready else .draft } });
+        }
+        if ((try w.button(c, ids.pr_reopen_close, rect(inner.x + 2 * (b1w + 4), r3y, b1w, 26), .{ .label = tr(lang, "Close", "关闭"), .variant = .ghost })).clicked) {
+            sink.emit(.{ .github_pr_action = .{ .number = pr.Number, .action = .close } });
+        }
+    } else if (!is_merged) {
+        if ((try w.button(c, ids.pr_reopen_close, rect(inner.x, r3y, b1w, 26), .{ .label = tr(lang, "Reopen", "重新打开"), .variant = .secondary })).clicked) {
+            sink.emit(.{ .github_pr_action = .{ .number = pr.Number, .action = .reopen } });
+        }
+    }
+}
+
+fn drawer(c: *C, r: Rect, s: *State, key: ItemKey, item: Item, sink: Sink) !void {
+    if (key.kind == .pull_requests) {
+        if (s.pr_detail) |pr| {
+            if (pr.Number == item.number) {
+                return prDetailDrawer(c, r, s, key, pr, sink);
+            }
+        }
+    }
+    try c.box(r, 0, c.palette.panel_opaque);
+    try w.divider(c, rect(r.x, r.y, 1, r.h), true);
+    const inner = r.inset(.all(9));
+    try c.label(rect(inner.x, inner.y, inner.w - 30, 29), item.title, 15, c.palette.text, false);
+    if ((try w.iconButton(c, id("hub.dismiss"), rect(inner.right() - 28, inner.y, 28, 28), .x, .{ .tooltip = tr(s.language, "Close details", "关闭详情") })).clicked) {
+        s.selected_item = null;
+        c.requestFrame();
+        return;
+    }
+    try w.badge(c, rect(inner.x, inner.y + 32, 58, 20), item.status.label(s.language), item.status.tone());
+    if (item.author.len > 0) try paintAvatarPill(c, inner.x + 65, inner.y + 33, 18, item.author);
+    const byline = try std.fmt.allocPrint(c.temp(), "#{d}  {s}", .{ item.number, item.author });
+    try c.label(rect(inner.x + 88, inner.y + 31, @max(0, inner.w - 88), 22), byline, 12, c.palette.text_muted, false);
+    const actionable = key.kind != .checks;
+    const bottom = inner.bottom();
+    const content_top = inner.y + 65;
+    try legacyConversation(c, rect(r.x, content_top, r.w, @max(0, bottom - content_top - if (actionable) @as(f32, 122) else 0)), s, item);
+    if (!actionable) return;
+    const edit = try s.draft(key);
+    const box = rect(inner.x, @max(content_top, bottom - 120), inner.w, 52);
+    var shortcut = false;
+    for (c.events.items) |*e| {
+        if (e.target == ids.comment and e.input == .key and e.input.key.code == .enter and e.input.key.mods.primary()) {
+            shortcut = true;
+            e.target = null;
+        }
+    }
+    _ = try w.textArea(c, ids.comment, box, edit, .{ .placeholder = tr(s.language, "Write a comment…", "撰写评论…") });
+    const bytes = std.mem.trim(u8, edit.text(), " \r\n\t");
+    const open = item.status == .open or item.status == .draft;
+    const comment_btn = rect(inner.right() - @min(inner.w, 92), box.bottom() + 4, @min(inner.w, 92), 27);
+    const send = try w.button(c, ids.submit, comment_btn, .{ .label = tr(s.language, "Comment", "评论"), .variant = .primary, .disabled = bytes.len == 0 });
+    if ((send.clicked or shortcut) and bytes.len != 0) {
+        sink.emit(.{ .github_comment = .{ .item = key, .text = bytes } });
+        try edit.setText("");
+        c.requestFrame();
+    }
+    if (!open) return;
+    const y = comment_btn.bottom() + 7;
+    const bw = @min(82, (inner.w - 8) / 3);
+    if (key.kind == .pull_requests) {
+        if ((try w.button(c, ids.merge, rect(inner.x, y, bw, 28), .{ .label = tr(s.language, "Merge", "合并"), .variant = .accent_pill, .disabled = item.status == .draft })).clicked)
+            sink.emit(.{ .github_merge_pr = item.number });
+        if ((try w.button(c, ids.approve, rect(inner.x + bw + 4, y, bw, 28), .{ .label = tr(s.language, "Approve", "批准") })).clicked)
+            sink.emit(.{ .github_approve_pr = item.number });
+    }
+    if ((try w.button(c, ids.close, rect(inner.right() - bw, y, bw, 28), .{ .label = tr(s.language, "Close", "关闭"), .variant = .ghost })).clicked)
+        sink.emit(.{ .github_close = key });
+}
+
+pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
+    const lang = s.language;
+    // Row 1: Hub tabs + Refresh + New PR
+    const new_pr_w: f32 = if (s.hub_tab == .pull_requests and r.w >= 420) 86 else 0;
+    const refresh_w: f32 = 30;
+    const bar_w = @min(@max(160, r.w - new_pr_w - refresh_w - 24), 380);
+    const bar = rect(r.x + 8, r.y + 5, bar_w, 32);
+    const pick = try w.segmentedControl(c, ids.hub_tabs, bar, &.{ tr(lang, "Pull requests", "拉取请求"), tr(lang, "Issues", "议题"), tr(lang, "CI checks", "CI 检查") }, @backingInt(s.hub_tab));
+    if (pick.changed) {
+        s.hub_tab = @fromBackingInt(@intCast(pick.index));
+        s.selected_item = null;
+        s.create_pr_open = false;
+        s.hub_list.scrollTo(0);
+    }
+    if ((try w.iconButton(c, ids.hub_refresh, rect(r.right() - 8 - refresh_w - (if (new_pr_w > 0) new_pr_w + 4 else 0), r.y + 6, refresh_w, 30), .refresh, .{ .tooltip = tr(lang, "Refresh", "刷新") })).clicked) {
+        sink.emit(.{ .github_refresh = s.hub_tab });
+    }
+    if (new_pr_w > 0) {
+        if ((try w.button(c, ids.new_pr, rect(r.right() - 8 - new_pr_w, r.y + 6, new_pr_w, 30), .{ .variant = if (s.create_pr_open) .secondary else .primary, .leading = .plus, .label = tr(lang, "New PR", "新建 PR") })).clicked) {
+            s.create_pr_open = !s.create_pr_open;
+            if (s.create_pr_open and s.pr_head.text().len == 0 and s.log.current_branch.len > 0) {
+                try s.pr_head.setText(s.log.current_branch);
+            }
+            c.requestFrame();
+        }
+    }
+
+    // Row 2: State filter + Live search bar
+    const f_top = r.y + 42;
+    const state_w: f32 = if (s.hub_tab != .checks) @min(220, r.w * 0.44) else 0;
+    if (state_w > 0) {
+        const st_pick = try w.segmentedControl(c, ids.hub_state, rect(r.x + 8, f_top, state_w, 28), &.{
+            tr(lang, "Open", "开放"),
+            tr(lang, "Closed", "关闭"),
+            tr(lang, "Merged", "合并"),
+            tr(lang, "All", "全部"),
+        }, @backingInt(s.hub_state));
+        if (st_pick.changed) {
+            s.hub_state = @fromBackingInt(@intCast(st_pick.index));
+            sink.emit(.{ .github_query = .{ .kind = s.hub_tab, .state = @tagName(s.hub_state), .query = std.mem.trim(u8, s.hub_search.text(), " \t\r\n") } });
+            c.requestFrame();
+        }
+    }
+    const search_x = r.x + 8 + (if (state_w > 0) state_w + 6 else 0);
+    const search_res = try w.textInput(c, ids.hub_search, rect(search_x, f_top, @max(60, r.right() - search_x - 8), 28), &s.hub_search, .{
+        .placeholder = tr(lang, "Search title, author…", "搜索标题、作者…"),
+        .font = .{ .px = 12 },
+    });
+    if (search_res.submitted) {
+        sink.emit(.{ .github_query = .{ .kind = s.hub_tab, .state = @tagName(s.hub_state), .query = std.mem.trim(u8, s.hub_search.text(), " \t\r\n") } });
+    }
+
+    const body = rect(r.x, f_top + 34, r.w, @max(0, r.bottom() - (f_top + 34)));
+    if (s.create_pr_open) {
+        try paintCreatePRForm(c, body, s, sink);
+        return;
+    }
+
+    const all_items = s.items();
+    s.filtered_indices.clearRetainingCapacity();
+    for (all_items, 0..) |item, idx| {
+        if (s.matchesHubFilter(item)) try s.filtered_indices.append(s.allocator, idx);
+    }
+
+    if (s.filtered_indices.items.len == 0) {
+        if (all_items.len == 0) s.selected_item = null;
+        _ = try w.emptyState(c, body, .inbox, switch (s.hub_tab) {
+            .pull_requests => tr(lang, "No pull requests", "暂无拉取请求"),
+            .issues => tr(lang, "No issues", "暂无议题"),
+            .checks => tr(lang, "No CI checks", "暂无 CI 检查"),
+        }, "", "");
+        return;
+    }
+
+    var detail: ?Item = null;
+    if (s.selected_item) |key| {
+        if (key.kind == s.hub_tab) for (all_items) |item| {
+            if (item.number == key.number) {
+                detail = item;
+                break;
+            }
+        };
+        if (detail == null) s.selected_item = null;
+    }
+    const side = if (detail != null) (if (r.w < 540) r.w else @min(500, @floor(r.w * 0.56))) else 0;
+    const list_area = rect(body.x, body.y, body.w - side, body.h);
+    if (!list_area.isEmpty()) {
+        const prev = c.user_data;
+        var data = Rows{ .state = s, .sink = sink };
+        c.user_data = &data;
+        defer c.user_data = prev;
+        try w.virtualListView(c, ids.items, list_area, &s.hub_list, s.filtered_indices.items.len, hubRow);
+    }
+    if (detail) |item| {
+        if (s.selected_item) |key| {
+            if (key.number == item.number)
+                try drawer(c, rect(body.right() - side, body.y, side, body.h), s, key, item, sink);
+        }
+    }
+}

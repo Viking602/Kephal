@@ -3,6 +3,10 @@
 /.file/
 /docs/design-spec/
 /$prof
+/gui/.zig-cache/
+/gui/zig-out/
+/gui/zig-pkg/
+go.work.sum
 *.syso
 *.p12
 *.cer

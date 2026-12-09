@@ -1,0 +1,7 @@
+go 1.27.4
+
+use (
+	./backend
+	./sidecar/browser-engine
+	./sidecar/browser-engine/machframe
+)

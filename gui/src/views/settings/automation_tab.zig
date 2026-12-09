@@ -1,0 +1,404 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const ui = @import("ui");
+const w = ui.widgets;
+const m = @import("mod.zig");
+const l = @import("controls.zig");
+const pcol = m.protocol;
+const Pane = l.Pane;
+const rect = w.rect;
+const id = m.id;
+const alpha = ui.theme.withAlpha;
+
+fn permTone(state: m.Str, stale: bool) w.Tone {
+    if (stale) return .warning;
+    if (m.equal(state, "granted")) return .success;
+    if (m.equal(state, "denied") or m.equal(state, "missing")) return .danger;
+    return .neutral;
+}
+
+fn permLabel(s: *const m.SettingsState, state: m.Str, stale: bool) m.Str {
+    if (stale) return s.local("Stale grant", "授权已失效");
+    if (m.equal(state, "granted")) return s.local("Granted", "已授权");
+    if (m.equal(state, "denied") or m.equal(state, "missing")) return s.local("Missing", "未授权");
+    if (m.equal(state, "not_required")) return s.local("Not required", "无需授权");
+    return s.local("Unknown", "未知");
+}
+
+fn pillWidth(c: *w.UiContext, text: m.Str, px: f32) !f32 {
+    const measured = try c.text.measure(text, .{ .px = px * c.scale, .weight = .medium }, 0);
+    return @max(42, @ceil(measured.width / c.scale) + 16);
+}
+
+fn statusPill(c: *w.UiContext, r: w.Rect, text: m.Str, tone: w.Tone, px: f32) !void {
+    const pal = c.palette;
+    const colors: struct { fg: w.Color, bg: w.Color, rim: w.Color } = switch (tone) {
+        .success => .{ .fg = pal.success, .bg = pal.success_surface, .rim = alpha(pal.success, 0.28) },
+        .warning => .{ .fg = pal.warning, .bg = pal.warning_surface, .rim = alpha(pal.warning, 0.30) },
+        .danger => .{ .fg = pal.danger, .bg = pal.danger_surface, .rim = alpha(pal.danger, 0.30) },
+        .accent => .{ .fg = pal.accent, .bg = pal.accent_surface, .rim = alpha(pal.accent, 0.28) },
+        else => .{ .fg = pal.text_muted, .bg = alpha(pal.text_subtle, if (pal.dark) 0.16 else 0.10), .rim = pal.border_subtle },
+    };
+    try c.border(r, r.h / 2, colors.bg, colors.rim, 1 / c.scale);
+    try c.labelWeight(r, text, px, .medium, colors.fg, true);
+}
+
+fn baseName(path: m.Str) m.Str {
+    const trimmed = std.mem.trimEnd(u8, path, "/\\");
+    if (trimmed.len == 0) return "";
+    if (std.mem.lastIndexOfAny(u8, trimmed, "/\\")) |idx| return trimmed[idx + 1 ..];
+    return trimmed;
+}
+
+fn platformPermsTitle(s: *const m.SettingsState, platform: m.Str) m.Str {
+    if (std.ascii.eqlIgnoreCase(platform, "windows")) return s.local("Windows permissions", "Windows 系统权限");
+    if (std.ascii.eqlIgnoreCase(platform, "linux")) return s.local("Linux permissions", "Linux 系统权限");
+    return s.local("macOS permissions", "macOS 系统权限");
+}
+
+pub fn paint(p: *Pane) !void {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
+    const comp = s.data.computer orelse pcol.ComputerState{ .config = s.data.settings.computer_use };
+    const drv = comp.status;
+    const perm = drv.permission_state;
+    const upd = comp.update;
+    const job = comp.install;
+    const installing = m.equal(job.status, "running");
+    const logs = job.logs orelse &.{};
+
+    const path_key = id("cua.driver_path");
+    const path_ed = try s.editor(path_key, comp.config.driver_path, false);
+
+    // 1. Unified Primary Card: Desktop automation
+    try p.section(s.local("Desktop automation", "桌面自动化"));
+
+    // Row 1: Master toggle + soft status pill
+    const status_lbl = if (installing)
+        s.local("Installing…", "安装中…")
+    else if (!drv.installed)
+        s.local("Not installed", "未安装")
+    else if (perm.required and !m.equal(perm.status, "granted"))
+        s.local("Permissions needed", "需要授权")
+    else if (comp.config.enabled)
+        s.local("Enabled", "已启用")
+    else
+        s.local("Disabled", "已停用");
+    const status_tone: w.Tone = if (installing) .accent else if (!drv.installed) .neutral else if (perm.required and !m.equal(perm.status, "granted")) .warning else if (comp.config.enabled) .success else .neutral;
+
+    const status_pw = try pillWidth(c, status_lbl, 11);
+    const master_r = try p.flatRow(
+        s.local("Enable Computer Use", "启用桌面自动化"),
+        s.local("Allow connected agents to view windows, click, type, and verify native desktop apps.", "允许已接入的智能体查看窗口画面、点击按钮、输入内容并验证桌面应用状态。"),
+        status_pw + 10 + 44,
+        28,
+        true,
+    );
+    if (!master_r.intersect(p.view).isEmpty()) {
+        try statusPill(c, rect(master_r.right() - 44 - 10 - status_pw, master_r.y + 3, status_pw, 22), status_lbl, status_tone, 11);
+        if (try p.toggleAt(id("cua.enabled"), master_r, comp.config.enabled)) |next| {
+            try f.emit(.{ .computer_set_enabled = next });
+        }
+    }
+
+    // Row 2: Desktop automation driver status & primary accent CTA + Check updates
+    const ver_str = if (installing)
+        s.local("Installing or updating desktop driver…", "正在安装或更新桌面控制驱动…")
+    else if (drv.installed) blk: {
+        const v = if (drv.version.len > 0) try f.fmt("v{s}", .{std.mem.trimStart(u8, drv.version, "vV")}) else s.local("Installed", "已安装");
+        const daemon_s = if (drv.daemon_running) s.local("Running", "运行中") else s.local("Not running", "未运行");
+        if (upd.update_available and upd.latest_version.len > 0) {
+            const latest = std.mem.trimStart(u8, upd.latest_version, "vV");
+            break :blk try f.fmt("{s} · {s} · {s} v{s}", .{ v, daemon_s, s.local("New version", "发现新版本"), latest });
+        }
+        break :blk try f.fmt("{s} · {s}", .{ v, daemon_s });
+    } else s.local("Not installed yet. Install the driver to enable OS permissions and background control.", "尚未安装。安装桌面控制驱动后即可启用系统权限与后台控制。");
+
+    const chk_lbl = s.local("Check updates", "检查更新");
+    const chk_w = try l.buttonWidth(c, chk_lbl, .refresh);
+    const cancel_lbl = s.local("Cancel", "取消");
+    const inst_lbl = s.local("Install driver", "安装驱动");
+    const upd_lbl = if (upd.latest_version.len > 0)
+        try f.fmt("{s} v{s}", .{ s.local("Update to", "更新至"), std.mem.trimStart(u8, upd.latest_version, "vV") })
+    else
+        s.local("Update driver", "更新驱动");
+    const prim_w: f32 = if (installing)
+        try l.buttonWidth(c, cancel_lbl, .x)
+    else if (!drv.installed)
+        try l.buttonWidth(c, inst_lbl, .download)
+    else if (upd.update_available)
+        try l.buttonWidth(c, upd_lbl, .arrow_up_circle)
+    else
+        0;
+    const drv_ctrl_w: f32 = if (installing) prim_w else if (prim_w > 0) prim_w + 8 + chk_w else chk_w;
+
+    const drv_row = try p.flatRow(s.local("Desktop automation driver", "桌面控制驱动"), ver_str, drv_ctrl_w, 28, true);
+    if (!drv_row.intersect(p.view).isEmpty()) {
+        if (installing) {
+            if (try l.dangerGlassButton(c, id("cua.install.cancel"), rect(drv_row.right() - prim_w, drv_row.y, prim_w, 28), cancel_lbl, .x, true))
+                try f.emit(.computer_install_cancel);
+        } else if (!drv.installed) {
+            const fit_both = prim_w + 8 + chk_w <= drv_row.w + 1;
+            const inst_x = if (fit_both) drv_row.right() - chk_w - 8 - prim_w else drv_row.right() - @min(drv_row.w, prim_w);
+            if (try l.accentButton(c, id("cua.install"), rect(inst_x, drv_row.y, @min(drv_row.w, prim_w), 28), inst_lbl, .download, true))
+                try f.emit(.computer_install);
+            if (fit_both and try l.glassButton(c, id("cua.check_update"), rect(drv_row.right() - chk_w, drv_row.y, chk_w, 28), chk_lbl, .refresh, true))
+                try f.emit(.computer_check_update);
+        } else if (upd.update_available) {
+            const fit_both = prim_w + 8 + chk_w <= drv_row.w + 1;
+            const upd_x = if (fit_both) drv_row.right() - chk_w - 8 - prim_w else drv_row.right() - @min(drv_row.w, prim_w);
+            if (try l.accentButton(c, id("cua.update"), rect(upd_x, drv_row.y, @min(drv_row.w, prim_w), 28), upd_lbl, .arrow_up_circle, true))
+                try f.emit(.computer_update);
+            if (fit_both and try l.glassButton(c, id("cua.check_update"), rect(drv_row.right() - chk_w, drv_row.y, chk_w, 28), chk_lbl, .refresh, true))
+                try f.emit(.computer_check_update);
+        } else {
+            if (try l.glassButton(c, id("cua.check_update"), rect(drv_row.right() - @min(drv_row.w, chk_w), drv_row.y, @min(drv_row.w, chk_w), 28), chk_lbl, .refresh, true))
+                try f.emit(.computer_check_update);
+        }
+    }
+    if (drv.@"error".len > 0) try l.banner(p, drv.@"error", .danger);
+    if (upd.@"error".len > 0) try l.banner(p, upd.@"error", .warning);
+
+    // Row 3: Auto-check driver updates toggle
+    const auto_r = try p.flatRow(
+        s.local("Auto-check driver updates", "自动检查驱动更新"),
+        s.local("Automatically check GitHub for newer cua-driver releases at startup and when opening Automation.", "启动 Kephal 或打开自动化设置时自动静默检查 GitHub 上的桌面控制驱动更新。"),
+        44,
+        24,
+        true,
+    );
+    if (try p.toggleAt(id("cua.auto_check"), auto_r, !comp.config.disable_auto_check)) |v| {
+        var next_cfg = comp.config;
+        next_cfg.driver_path = std.mem.trim(u8, path_ed.text(), " \t");
+        next_cfg.disable_auto_check = !v;
+        try f.emit(.{ .computer_set_config = next_cfg });
+    }
+
+    // Row 4: OS Permissions (inside the same card, hairline-separated)
+    const show_perms = builtin.os.tag == .macos or perm.required or std.ascii.eqlIgnoreCase(perm.platform, "darwin") or perm.accessibility.len > 0 or perm.screen_recording.len > 0;
+    if (show_perms) {
+        p.y += 12;
+        const perm_hdr = p.spacedRow(20, 10);
+        if (!perm_hdr.intersect(p.view).isEmpty()) {
+            try c.icon(.shield_check, rect(perm_hdr.x, perm_hdr.y + 3, 14, 14), c.palette.accent);
+            try c.labelWeight(perm_hdr.inset(.{ .left = 20 }), platformPermsTitle(s, perm.platform), 13, .semibold, c.palette.text, false);
+        }
+
+        const sr_state = if (perm.screen_recording_capturable.len > 0 and !m.equal(perm.screen_recording_capturable, "unknown"))
+            perm.screen_recording_capturable
+        else
+            perm.screen_recording;
+        const perm_cols: usize = if (p.body.w >= 460) 2 else 1;
+        const perm_items = [_]struct { title: m.Str, desc: m.Str, state: m.Str, stale: bool }{
+            .{
+                .title = s.local("Accessibility", "辅助功能"),
+                .desc = s.local("Read UI elements and perform clicks or typing.", "读取界面元素并执行点击与输入。"),
+                .state = perm.accessibility,
+                .stale = false,
+            },
+            .{
+                .title = s.local("Screen Recording", "录屏与系统录音"),
+                .desc = s.local("Capture window screenshots to locate controls and verify results.", "截取窗口画面用于识别界面与核验结果。"),
+                .state = sr_state,
+                .stale = perm.stale_screen_recording_grant,
+            },
+        };
+        const subcard_fill = l.glassTint(c.palette, 0.36, 0.30);
+        var prow: w.Rect = undefined;
+        for (perm_items, 0..) |item, i| {
+            if (i % perm_cols == 0) prow = p.row(76);
+            const card = l.column(prow, i % perm_cols, perm_cols, 10);
+            if (card.intersect(p.view).isEmpty()) continue;
+            try c.border(card, 10, subcard_fill, c.palette.border_subtle, 1 / c.scale);
+            const inner = card.inset(.symmetric(13, 11));
+            const plbl = permLabel(s, item.state, item.stale);
+            const pw = @min(inner.w * 0.48, try pillWidth(c, plbl, 10.5));
+            try c.labelWeight(rect(inner.x, inner.y, @max(1, inner.w - pw - 8), 20), item.title, 12.5, .semibold, c.palette.text, false);
+            try statusPill(c, rect(inner.right() - pw, inner.y, pw, 20), plbl, permTone(item.state, item.stale), 10.5);
+            var dlines = try c.text.layoutLines(c.temp(), item.desc, .{ .px = 11.5 * c.scale }, @max(1, inner.w * c.scale), .word, false);
+            defer dlines.deinit();
+            try dlines.emitGlyphs(c.scene, inner.x * c.scale, (inner.y + 26) * c.scale, c.palette.text_muted);
+        }
+
+        if (perm.stale_screen_recording_grant) {
+            try l.banner(p, s.local("Screen Recording appears toggled on but capture failed (stale grant). Toggle CuaDriver off and back on in macOS Screen Recording settings, then click Recheck.", "系统设置中录屏开关看似已开启，但实际截图失败（旧签名授权失效）。请在“录屏与系统录音”中将 CuaDriver 关闭后重新打开，再点击重新检查。"), .warning);
+        } else if (perm.guidance.len > 0 and !m.equal(perm.status, "granted")) {
+            try l.wrapNote(p, perm.guidance, c.palette.text_muted);
+        }
+
+        const pbtn_r = p.spacedRow(28, 12);
+        if (!pbtn_r.intersect(p.view).isEmpty()) {
+            const ref_lbl = s.local("Recheck permissions", "重新检查权限");
+            const rw = @min(pbtn_r.w, try l.buttonWidth(c, ref_lbl, .refresh));
+            if (try l.glassButton(c, id("cua.refresh_perms"), rect(pbtn_r.x, pbtn_r.y, rw, 28), ref_lbl, .refresh, true)) {
+                try f.emit(.computer_refresh);
+            }
+            const needs_grant = !m.equal(perm.status, "granted") or perm.can_grant or perm.stale_screen_recording_grant;
+            if (needs_grant) {
+                const grant_lbl = s.local("Grant permissions", "授予系统权限");
+                const gw = @min(pbtn_r.w - rw - 8, try l.buttonWidth(c, grant_lbl, .shield_check));
+                if (gw > 40 and try l.glassButton(c, id("cua.grant_perms"), rect(pbtn_r.x + rw + 8, pbtn_r.y, gw, 28), grant_lbl, .shield_check, true)) {
+                    try f.emit(.computer_grant_permissions);
+                }
+            }
+        }
+
+        const perm_div = p.spacedRow(1 / c.scale, 0);
+        if (!perm_div.intersect(p.view).isEmpty()) try w.divider(c, perm_div, false);
+    }
+
+    // Row 5: Collapsible Technical Details footer row (inside the same card)
+    const auto_open_details = installing or (m.equal(job.status, "failed") and logs.len > 0);
+    const details_open = s.cua_details_open != auto_open_details;
+    const det_r = p.spacedRow(36, 0);
+    if (!det_r.intersect(p.view).isEmpty()) {
+        const det_in = try c.control(id("cua.details.toggle"), det_r, true);
+        const ink = if (det_in.hovered) c.palette.text else c.palette.text_muted;
+        try c.icon(if (details_open) .chevron_down else .chevron_right, rect(det_r.x, det_r.y + (det_r.h - 12) / 2, 12, 12), c.palette.text_subtle);
+        const default_tag: m.Str = if (builtin.os.tag == .macos or std.ascii.eqlIgnoreCase(perm.platform, "darwin")) "CuaDriver.app" else "cua-driver";
+        const right_tag: m.Str = if (drv.app_bundle_path.len > 0)
+            baseName(drv.app_bundle_path)
+        else if (drv.binary_path.len > 0)
+            baseName(drv.binary_path)
+        else if (drv.installed)
+            default_tag
+        else
+            "";
+        const tag_w: f32 = if (right_tag.len > 0) @min(det_r.w * 0.45, 160) else 0;
+        try c.labelWeight(rect(det_r.x + 18, det_r.y, @max(1, det_r.w - 22 - tag_w), det_r.h), s.local("Technical details", "技术详情"), 12, .medium, ink, false);
+        if (right_tag.len > 0) {
+            try c.labelStyled(rect(det_r.right() - tag_w, det_r.y, tag_w, det_r.h), right_tag, .{ .px = 11, .mono = true, .color = c.palette.text_subtle, .align_x = .right });
+        }
+        if (det_in.clicked) {
+            s.cua_details_open = !s.cua_details_open;
+            c.requestFrame();
+        }
+    }
+
+    if (details_open) {
+        // Metadata box
+        const KvItem = struct { k: m.Str, v: m.Str };
+        var kvs: [5]KvItem = undefined;
+        var kv_len: usize = 0;
+        kvs[kv_len] = .{ .k = s.local("MCP server", "MCP 网关"), .v = "kephal_computer" };
+        kv_len += 1;
+        if (drv.binary_path.len > 0) {
+            kvs[kv_len] = .{ .k = s.local("Driver binary", "驱动路径"), .v = drv.binary_path };
+            kv_len += 1;
+        }
+        if (drv.app_bundle_path.len > 0) {
+            kvs[kv_len] = .{ .k = s.local("App bundle", "应用包路径"), .v = drv.app_bundle_path };
+            kv_len += 1;
+        }
+        if (perm.attribution.len > 0) {
+            kvs[kv_len] = .{ .k = s.local("TCC attribution", "权限归属"), .v = perm.attribution };
+            kv_len += 1;
+        }
+        if (drv.daemon_running and drv.daemon_pid > 0) {
+            kvs[kv_len] = .{ .k = s.local("Daemon PID", "守护进程 PID"), .v = try f.fmt("{d}", .{drv.daemon_pid}) };
+            kv_len += 1;
+        }
+        const kv_box = p.row(14 + l.num(kv_len) * 20);
+        if (!kv_box.intersect(p.view).isEmpty()) {
+            try c.border(kv_box, 8, c.palette.code_bg, c.palette.border_subtle, 1 / c.scale);
+            const inner = kv_box.inset(.symmetric(11, 7));
+            const key_w: f32 = @min(136, inner.w * 0.34);
+            for (kvs[0..kv_len], 0..) |kv, ki| {
+                const ky = inner.y + l.num(ki) * 20;
+                try c.labelWeight(rect(inner.x, ky, key_w, 18), kv.k, 11.5, .medium, c.palette.text_subtle, false);
+                try c.labelStyled(rect(inner.x + key_w + 8, ky, @max(1, inner.w - key_w - 8), 18), kv.v, .{ .px = 11.5, .mono = true, .color = c.palette.text_muted });
+            }
+        }
+
+        // Custom driver path + Save
+        const cfg_r = p.row(30);
+        if (!cfg_r.intersect(p.view).isEmpty()) {
+            const lbl_w: f32 = @min(144, cfg_r.w * 0.28);
+            const save_lbl = s.tr(.save);
+            const save_w = try l.buttonWidth(c, save_lbl, .save);
+            try c.labelWeight(rect(cfg_r.x, cfg_r.y, @max(1, lbl_w - 8), 30), s.local("Custom driver path", "自定义驱动路径"), 12, .medium, c.palette.text_muted, false);
+            const inp_w = @max(60, cfg_r.w - lbl_w - save_w - 8);
+            _ = try w.textInput(c, path_key, rect(cfg_r.x + lbl_w, cfg_r.y, inp_w, 30), path_ed, .{ .placeholder = "/usr/local/bin/cua-driver", .font = .{ .px = 12, .mono = true } });
+            if (try l.accentButton(c, id("cua.save_config"), rect(cfg_r.right() - save_w, cfg_r.y + 1, save_w, 28), save_lbl, .save, true)) {
+                var next_cfg = comp.config;
+                next_cfg.driver_path = std.mem.trim(u8, path_ed.text(), " \t");
+                try f.emit(.{ .computer_set_config = next_cfg });
+            }
+        }
+
+        // Inspect computer tools
+        const tools_count = if (s.data.computer_tools.len > 0) s.data.computer_tools.len else s.data.computer_tools_count;
+        const tools_desc = if (tools_count > 0)
+            try f.fmt("{d} {s}", .{ tools_count, s.local("guarded desktop tools exposed to agents", "项受控桌面工具已暴露给智能体") })
+        else
+            s.local("Inspect available guarded tools exposed by cua-driver.", "查看 cua-driver 提供的受控桌面操作工具。");
+        const tools_r = p.row(30);
+        if (!tools_r.intersect(p.view).isEmpty()) {
+            const btn_lbl = s.local("Inspect tools", "查看工具");
+            const bw = try l.buttonWidth(c, btn_lbl, .wrench);
+            try c.label(rect(tools_r.x, tools_r.y, @max(1, tools_r.w - bw - 10), 30), tools_desc, 12, c.palette.text_muted, false);
+            if (try l.glassButton(c, id("cua.list_tools"), rect(tools_r.right() - bw, tools_r.y + 1, bw, 28), btn_lbl, .wrench, true)) {
+                try f.emit(.computer_list_tools);
+            }
+        }
+        if (s.data.computer_tools.len > 0) {
+            try l.wrapNote(p, try std.mem.join(c.temp(), " · ", s.data.computer_tools), c.palette.text_muted);
+        }
+
+        // Live / failed install logs
+        if (job.@"error".len > 0) try l.banner(p, job.@"error", .danger);
+        if (logs.len > 0) {
+            const box = p.row(72);
+            if (!box.intersect(p.view).isEmpty()) {
+                try c.border(box, 8, c.palette.code_bg, c.palette.border_subtle, 1 / c.scale);
+                const inner = box.inset(.all(8));
+                var lp = try l.Pane.begin(f, inner, inner.w, id("cua.logs.pane"), &s.computer_logs_scroll);
+                defer lp.restore();
+                for (logs) |line| {
+                    const lr = lp.spacedRow(16, 2);
+                    if (!lr.intersect(lp.view).isEmpty()) try c.labelStyled(lr, line, .{ .px = 11, .mono = true, .color = c.palette.text_muted });
+                }
+                try lp.finish();
+            }
+        }
+    }
+
+    // 2. Built-in safety guardrails card (4 hairline-divided rows matching Screenshot 4 verbatim)
+    try p.section(s.local("Built-in safety guardrails", "内置安全防护"));
+    const active_lbl = s.local("Active", "活跃");
+    const active_pw = try pillWidth(c, active_lbl, 10.5);
+    const guards = [_][2]m.Str{
+        .{
+            s.local("Unified guarded gateway", "统一安全入口"),
+            s.local("All desktop actions pass through a single guarded channel, preventing duplicate tool conflicts.", "所有桌面操作均通过统一受控通道执行，自动避免重复工具冲突。"),
+        },
+        .{
+            s.local("Bypass protection", "防绕过拦截"),
+            s.local("Blocks agents from simulating mouse or keyboard input directly through shell scripts.", "自动拦截智能体通过命令行脚本私自模拟鼠标或键盘操作。"),
+        },
+        .{
+            s.local("Password & system shortcut protection", "密码与系统热键保护"),
+            s.local("Refuses typing into password or secure fields and blocks lock-screen, logout, and sleep shortcuts.", "禁止向密码框或敏感输入区写入内容，并拦截锁屏、注销和休眠等系统快捷键。"),
+        },
+        .{
+            s.local("User-first control", "人工操作优先"),
+            s.local("Automatically yields whenever you are using the mouse or keyboard, preferring non-intrusive background actions.", "检测到你正在操作键鼠时自动避让，不抢占前台焦点，优先使用无打扰后台操作。"),
+        },
+    };
+    for (guards, 0..) |g_item, gi| {
+        const gr = try p.flatRow(g_item[0], g_item[1], active_pw + 4, 22, gi + 1 < guards.len);
+        if (!gr.intersect(p.view).isEmpty()) {
+            try statusPill(c, rect(gr.right() - active_pw, gr.y + 1, active_pw, 20), active_lbl, .success, 10.5);
+        }
+    }
+
+    // Optional scheduled automation rules (preserves backward compatibility when rules are populated)
+    if (s.data.rules.len > 0) {
+        try p.section(s.tr(.automation_rules));
+        for (s.data.rules) |rule| {
+            if (try p.toggle(m.keyed(id("rule"), rule.id), rule.name, rule.enabled)) |v| try f.emit(.{ .automation_set_enabled = .{ .id = rule.id, .enabled = v } });
+            if (rule.schedule.len > 0) try p.note(rule.schedule);
+        }
+    }
+}

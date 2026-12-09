@@ -1,0 +1,312 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect Changed Modules
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      gui: ${{ steps.filter.outputs.gui }}
+      protocol: ${{ steps.filter.outputs.protocol }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute affected monorepo areas
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            {
+              echo "backend=true"
+              echo "gui=true"
+              echo "protocol=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            CHANGED="$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" || true)"
+          else
+            BEFORE="${{ github.event.before }}"
+            if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
+              {
+                echo "backend=true"
+                echo "gui=true"
+                echo "protocol=true"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            CHANGED="$(git diff --name-only "$BEFORE" "$GITHUB_SHA" || true)"
+          fi
+
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          BACKEND="false"
+          GUI="false"
+          PROTOCOL="false"
+          if echo "$CHANGED" | grep -Eq '^(backend/|sidecar/|protocol/|go\.work$|\.github/workflows/ci\.yml$)'; then
+            BACKEND="true"
+          fi
+          if echo "$CHANGED" | grep -Eq '^(gui/|protocol/|scripts/|packaging/|\.github/workflows/ci\.yml$)'; then
+            GUI="true"
+          fi
+          if echo "$CHANGED" | grep -Eq '^(protocol/|backend/internal/(app|domain|ipc)/|gui/src/app/|\.github/workflows/ci\.yml$)'; then
+            PROTOCOL="true"
+          fi
+
+          {
+            echo "backend=${BACKEND}"
+            echo "gui=${GUI}"
+            echo "protocol=${PROTOCOL}"
+          } >> "$GITHUB_OUTPUT"
+
+  backend-test:
+    name: Backend & Sidecar Go Tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: backend/go.sum
+
+      - name: Run Go backend tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd backend
+          GOTOOLCHAIN=auto go test -count=1 ./...
+
+      - name: Run CEF browser sidecar tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sidecar/browser-engine
+          GOTOOLCHAIN=auto go test -count=1 ./...
+
+  gui-check:
+    name: Zig GUI Build & Unit Checks (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.gui == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install Linux native GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libvulkan-dev \
+            vulkan-headers \
+            pkg-config \
+            desktop-file-utils
+
+      - name: Install macOS native GUI build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install freetype harfbuzz molten-vk vulkan-headers
+
+      - name: Install Windows MSYS2 FreeType, HarfBuzz & Vulkan headers
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-freetype
+            mingw-w64-x86_64-harfbuzz
+            mingw-w64-x86_64-vulkan-headers
+            mingw-w64-x86_64-binutils
+
+      - name: Syntax check Zig sources (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd gui
+          while IFS= read -r -d '' file; do
+            zig ast-check "$file"
+          done < <(find src -name '*.zig' -print0)
+
+      - name: Syntax check Zig sources (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location gui
+          try {
+            Get-ChildItem -Path src -Filter '*.zig' -Recurse | ForEach-Object {
+              zig ast-check $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "ast-check failed for $($_.FullName)" }
+            }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Build GUI and run headless unit tests (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ZUI_VULKAN_INCLUDE=/usr/include
+          (
+            cd gui
+            zig build gui -Doptimize=ReleaseSafe
+            zig build view-test -Dview-test=src/core/mod.zig
+            zig build view-test -Dview-test=src/rich/mod.zig
+            zig test src/rich/image_decode.zig -lc
+            zig build view-test -Dview-test=src/platform/mod.zig
+          )
+          bash -n packaging/linux/package-linux.sh
+          bash -n scripts/build-gui-linux.sh
+          desktop-file-validate packaging/linux/kephal.desktop
+
+      - name: Build GUI and run headless unit tests (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BREW_PREFIX="$(brew --prefix)"
+          export ZUI_VULKAN_INCLUDE="$(brew --prefix vulkan-headers)/include"
+          cd gui
+          zig build gui -Doptimize=ReleaseSafe --search-prefix "$BREW_PREFIX"
+          zig build view-test -Dview-test=src/core/mod.zig --search-prefix "$BREW_PREFIX"
+          zig build view-test -Dview-test=src/rich/mod.zig --search-prefix "$BREW_PREFIX"
+          zig test src/rich/image_decode.zig -lc -framework ImageIO -framework CoreGraphics -framework CoreFoundation
+
+      - name: Build GUI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $mingw = 'C:\msys64\mingw64'
+          $env:PATH = "$mingw\bin;$env:PATH"
+          if (-not (Test-Path "$mingw\bin\libfreetype.dll") -and (Test-Path "$mingw\bin\libfreetype-6.dll")) {
+            Copy-Item "$mingw\bin\libfreetype-6.dll" "$mingw\bin\libfreetype.dll" -Force
+          }
+          & pwsh -File scripts/build-gui-windows.ps1 `
+            -FreeTypePrefix $mingw `
+            -HarfBuzzPrefix $mingw `
+            -VulkanInclude "$mingw\include" `
+            -GuiOnly
+          if ($LASTEXITCODE -ne 0) { throw "Windows GUI build failed" }
+          Test-Path -LiteralPath "bin\kephal-gui.exe"
+
+  protocol-contract:
+    name: Protocol Golden Fixture Contract (Go <-> Zig)
+    needs: changes
+    if: needs.changes.outputs.protocol == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: backend/go.sum
+
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Validate JSON fixture syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          for fixture in protocol/rpc-fixtures/*.json; do
+            echo "Validating JSON syntax: $fixture"
+            python3 -m json.tool "$fixture" >/dev/null
+          done
+
+      - name: Verify Go backend matches protocol fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd backend
+          GOTOOLCHAIN=auto go test -v -run TestProtocolGoldenFixturesMatchDomain ./internal/app
+
+      - name: Verify Zig GUI protocol schemas match fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_TEST="$(mktemp /tmp/protocol-contract-XXXXXX.zig)"
+          trap 'rm -f "$TMP_TEST"' EXIT
+          cat > "$TMP_TEST" <<'ZIGTEST'
+          const std = @import("std");
+          const protocol = @import("protocol");
+
+          test "golden fixtures decode cleanly into Zig protocol structs" {
+              const a = std.testing.allocator;
+
+              const ci = try protocol.parse(protocol.ConnectInfo, a, @embedFile("connect_info"));
+              defer ci.deinit();
+              try std.testing.expectEqualStrings("kephal", ci.value.Backend);
+              try std.testing.expect(ci.value.Version.len > 0);
+              try std.testing.expect(ci.value.BuildID.len > 0);
+
+              const upd = try protocol.parse(protocol.AppUpdateState, a, @embedFile("updater_status"));
+              defer upd.deinit();
+              try std.testing.expect(upd.value.check.update_available);
+              try std.testing.expect(upd.value.check.latest != null);
+              try std.testing.expectEqualStrings("0.3.0", upd.value.check.latest.?.version);
+              try std.testing.expectEqualStrings("downloading", upd.value.job.status);
+
+              const comp = try protocol.parse(protocol.ComputerState, a, @embedFile("computer_status"));
+              defer comp.deinit();
+              try std.testing.expect(comp.value.config.enabled);
+              try std.testing.expect(comp.value.status.installed);
+              try std.testing.expectEqualStrings("granted", comp.value.status.permission_state.accessibility);
+          }
+          ZIGTEST
+          zig test \
+            --dep protocol --dep connect_info --dep updater_status --dep computer_status \
+            -Mroot="$TMP_TEST" \
+            -Mprotocol=gui/src/app/protocol.zig \
+            -Mconnect_info=protocol/rpc-fixtures/connect_info.json \
+            -Mupdater_status=protocol/rpc-fixtures/updater_status.json \
+            -Mcomputer_status=protocol/rpc-fixtures/computer_status.json

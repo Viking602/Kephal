@@ -1,0 +1,695 @@
+//! Paint after the workbench. Consume returned intents before the next frame.
+//! The host supplies borrowed snapshots and applies I/O actions on its worker.
+const std = @import("std");
+const ui = @import("ui");
+const app = @import("app");
+const core = @import("core");
+const icons = @import("rich").icons;
+const w = ui.widgets;
+pub const protocol = app.protocol;
+pub const Language = app.i18n.Language;
+pub const Theme = ui.theme.Preset;
+pub const Str = []const u8;
+pub const SettingsTab = enum(u8) {
+    appearance = 0,
+    agents = 1,
+    shortcuts = 2,
+    data_storage = 3,
+    usage = 4,
+    projects = 5,
+    extensions = 6,
+    automation = 7,
+    relay = 8,
+    cli_terminal = 9,
+    model_providers = 10,
+    archived = 11,
+    sandbox = 12,
+    about = 13,
+
+    pub fn label(t: SettingsTab, language: Language) Str {
+        if (t == .about) return if (language == .en) "About" else "关于";
+        const keys = [_]app.i18n.Key{ .general_appearance, .agent_providers, .shortcuts, .data_storage, .usage_stats, .projects, .extensions, .automation, .remote_access, .cli_terminal, .model_providers, .archived_sessions, .sandbox };
+        return app.i18n.tr(language, keys[@backingInt(t)]);
+    }
+    pub fn icon(t: SettingsTab) icons.IconId {
+        const values = [_]icons.IconId{ .palette, .bot, .keyboard, .hard_drive, .bar_chart, .panels_top_left, .blocks, .monitor, .wifi, .terminal, .layers, .archive, .shield_check, .info };
+        return values[@backingInt(t)];
+    }
+};
+pub const ModelChoice = struct { provider: Str, model: Str, effort: Str = "" };
+pub const RuntimeDefault = struct {
+    runtime: Str,
+    model: Str,
+    effort: Str,
+    /// The explicit “Set as default agent” button also selects this runtime for new sessions.
+    make_default: bool = false,
+};
+pub const PaletteTarget = union(enum) { command: Str, thread: Str, tab: SettingsTab, theme: Theme };
+
+fn putJsonColor(obj: *std.json.ObjectMap, a: std.mem.Allocator, key: Str, rgb: [3]u8) !void {
+    var col = std.json.ObjectMap.empty;
+    try col.put(a, "R", .{ .integer = rgb[0] });
+    try col.put(a, "G", .{ .integer = rgb[1] });
+    try col.put(a, "B", .{ .integer = rgb[2] });
+    try col.put(a, "A", .{ .integer = 255 });
+    try obj.put(a, key, .{ .object = col });
+}
+
+fn putJsonPercent(obj: *std.json.ObjectMap, a: std.mem.Allocator, key: Str, percent: u8) !void {
+    const member = try obj.getOrPut(a, key);
+    if (!member.found_existing or member.value_ptr.* != .object) member.value_ptr.* = .{ .object = .empty };
+    try member.value_ptr.object.put(a, "Set", .{ .bool = true });
+    try member.value_ptr.object.put(a, "Value", .{ .integer = percent });
+}
+
+pub const Terminal = struct {
+    font: Str = "",
+    size: u8 = 13,
+    cursor: Str = "program",
+    theme: Str = "system",
+    cli_mode: bool = false,
+    background_transparency: ?u8 = null,
+    cursor_opacity: ?u8 = null,
+    foreground: ?[3]u8 = null,
+    background: ?[3]u8 = null,
+    cursor_color: ?[3]u8 = null,
+    ansi_index: ?u8 = null,
+    ansi_color: ?[3]u8 = null,
+    reset_defaults: bool = false,
+
+    /// Apply this intent to the owning preferences arena, keeping unrelated terminal members.
+    pub fn apply(v: Terminal, prefs: *app.prefs.Prefs, a: std.mem.Allocator) !void {
+        if (v.reset_defaults) {
+            prefs.TerminalAppearance = .{ .object = .empty };
+            prefs.CLIMode = v.cli_mode;
+            return;
+        }
+        try prefs.setTerminalStyle(a, .{ .font = v.font, .size = v.size, .cursor = v.cursor, .theme = v.theme });
+        const obj = &prefs.TerminalAppearance.?.object;
+        if (v.background_transparency) |percent| try putJsonPercent(obj, a, "BackgroundTransparency", percent);
+        if (v.cursor_opacity) |percent| try putJsonPercent(obj, a, "CursorOpacity", percent);
+        if (v.foreground) |rgb| try putJsonColor(obj, a, "Foreground", rgb);
+        if (v.background) |rgb| try putJsonColor(obj, a, "Background", rgb);
+        if (v.cursor_color) |rgb| try putJsonColor(obj, a, "CursorColor", rgb);
+        if (v.ansi_index) |idx| if (idx < 16) if (v.ansi_color) |rgb| {
+            const entry = try obj.getOrPut(a, "ANSI");
+            if (!entry.found_existing or entry.value_ptr.* != .array) {
+                var arr = std.json.Array.init(a);
+                try arr.resize(16);
+                for (arr.items) |*slot| {
+                    var zero = std.json.ObjectMap.empty;
+                    try zero.put(a, "R", .{ .integer = 0 });
+                    try zero.put(a, "G", .{ .integer = 0 });
+                    try zero.put(a, "B", .{ .integer = 0 });
+                    try zero.put(a, "A", .{ .integer = 0 });
+                    slot.* = .{ .object = zero };
+                }
+                entry.value_ptr.* = .{ .array = arr };
+            } else if (entry.value_ptr.array.items.len < 16) {
+                const old_len = entry.value_ptr.array.items.len;
+                try entry.value_ptr.array.resize(16);
+                for (entry.value_ptr.array.items[old_len..]) |*slot| {
+                    var zero = std.json.ObjectMap.empty;
+                    try zero.put(a, "R", .{ .integer = 0 });
+                    try zero.put(a, "G", .{ .integer = 0 });
+                    try zero.put(a, "B", .{ .integer = 0 });
+                    try zero.put(a, "A", .{ .integer = 0 });
+                    slot.* = .{ .object = zero };
+                }
+            }
+            var col = std.json.ObjectMap.empty;
+            try col.put(a, "R", .{ .integer = rgb[0] });
+            try col.put(a, "G", .{ .integer = rgb[1] });
+            try col.put(a, "B", .{ .integer = rgb[2] });
+            try col.put(a, "A", .{ .integer = 255 });
+            entry.value_ptr.array.items[idx] = .{ .object = col };
+        };
+        prefs.CLIMode = v.cli_mode;
+    }
+};
+pub const Rule = struct { id: Str, name: Str, schedule: Str, enabled: bool };
+pub const Toggle = struct { id: Str, enabled: bool };
+pub const UsageSummary = struct { tokens: u64, cost_usd: ?f64 = null };
+pub const Command = struct { id: Str, label: Str, zh: Str = "", shortcut: Str = "" };
+
+/// Mirrors the daemon notification configuration. Its zero value enables every event.
+pub const NotificationConfig = struct {
+    disable_all: bool = false,
+    disable_completed: bool = false,
+    disable_waiting_input: bool = false,
+    disable_error: bool = false,
+    mute_sound: bool = false,
+};
+
+pub const CustomWallpaper = struct {
+    ref: Str,
+    name: Str = "",
+    thumbnail_rgba: ?[]const u8 = null,
+    thumb_w: u16 = 0,
+    thumb_h: u16 = 0,
+};
+
+pub const RuntimeSaveConfig = struct {
+    runtime: Str,
+    config: protocol.RuntimeConfig,
+};
+
+pub const RuntimeAuthInput = struct {
+    runtime: Str,
+    text: Str,
+};
+
+pub const RuntimeInstallMethod = struct {
+    runtime: Str,
+    method: Str = "",
+    upgrade: bool = false,
+};
+
+pub const ProviderOAuthStart = struct {
+    provider_id: Str,
+    base_url: Str = "",
+};
+
+pub const ProviderGlobalFlags = struct {
+    auto_sync_local_magpie: bool = false,
+    bridge_codex_to_pi: bool = false,
+};
+
+pub const SkillWriteParams = struct {
+    key: Str = "",
+    name: Str,
+    description: Str = "",
+    content: Str = "",
+};
+
+pub const PluginCreateScriptParams = struct {
+    id: Str,
+    name: Str,
+    description: Str = "",
+};
+
+pub const HostImportKind = enum { skill, mcp, plugin, hook };
+pub const HostImportCandidate = struct {
+    kind: HostImportKind,
+    key: Str,
+};
+
+pub const RelayClientPairParams = struct {
+    relay_url: Str = "",
+    qr_uri: Str = "",
+    pairing_code: Str = "",
+    label: Str = "",
+};
+
+pub const CodexQuotaResetParams = struct {
+    credit_id: Str = "",
+    idempotency_key: Str = "",
+};
+
+pub const ProjectImportPathParams = struct {
+    path: Str,
+};
+
+pub const ProjectCreateNamedParams = struct {
+    parent_dir: Str,
+    name: Str,
+};
+
+pub const ProjectCloneRepoParams = struct {
+    url: Str,
+    parent_dir: Str = "",
+};
+
+pub const UpdaterOpenParams = struct {
+    reveal: bool = false,
+};
+
+pub const SettingsAction = union(enum) {
+    close_settings,
+    select_tab: SettingsTab,
+    set_theme_preset: Theme,
+    set_dark_mode: bool,
+    set_appearance: app.prefs.AppearanceMode,
+    set_glass_transparency: u8,
+    set_reduce_transparency: bool,
+    set_wallpaper: Str,
+    choose_wallpaper_file,
+    wallpaper_paste_image,
+    wallpaper_delete: Str,
+    set_wallpaper_fit: Str,
+    set_wallpaper_blur: u8,
+    set_wallpaper_clarity: u8,
+    set_language: Language,
+    set_reduce_motion: bool,
+    set_chat_font_size: u8,
+    set_ui_font: Str,
+    set_code_font: Str,
+    set_diff_split: bool,
+    set_title_generator: protocol.TitleGeneratorConfig,
+    set_notifications: NotificationConfig,
+    test_notification,
+    refresh_runtimes,
+    open_releases,
+    open_url: Str,
+    copy_text: Str,
+    check_updates,
+    set_updater_config: protocol.UpdaterConfig,
+    updater_download: Str,
+    updater_cancel,
+    updater_open_downloaded: UpdaterOpenParams,
+    runtime_login: Str,
+    runtime_logout: Str,
+    runtime_install: Str,
+    runtime_install_method: RuntimeInstallMethod,
+    runtime_install_cancel: Str,
+    runtime_auth_input: RuntimeAuthInput,
+    runtime_auth_cancel: Str,
+    runtime_browse_executable: Str,
+    runtime_save_config: RuntimeSaveConfig,
+    runtime_set_default: RuntimeDefault,
+    storage_maintain,
+    reveal_data_dir,
+    restart_backend_daemon,
+    shutdown_daemon_and_quit,
+    refresh_usage,
+    reset_codex_quota,
+    reset_codex_quota_card: CodexQuotaResetParams,
+    project_import,
+    project_create,
+    project_clone,
+    project_import_path: ProjectImportPathParams,
+    project_create_named: ProjectCreateNamedParams,
+    project_clone_repo: ProjectCloneRepoParams,
+    project_update: protocol.ProjectUpdateParams,
+    project_pin: Toggle,
+    project_archive: Toggle,
+    project_remove: Str,
+    extension_reload,
+    extensions_save_settings: protocol.ExtensionSettings,
+    extension_create_skill: SkillWriteParams,
+    extension_read_skill: Str,
+    extension_save_skill: SkillWriteParams,
+    extension_delete_skill: Str,
+    extension_save_mcp: protocol.MCPServerConfig,
+    extension_import_mcp_json: Str,
+    extension_delete_mcp: Str,
+    extension_create_script_plugin: PluginCreateScriptParams,
+    extension_import_local_plugin,
+    extension_plugin_reload: Str,
+    extension_plugin_logs: Str,
+    extension_delete_plugin: Str,
+    extension_search_market: Str,
+    extension_pi_check_compat: Str,
+    extension_pi_install: Str,
+    extension_pi_update: Str,
+    extension_probe: Str,
+    extension_save_hook: protocol.HookConfig,
+    extension_delete_hook: Str,
+    extension_test_hook: Str,
+    extension_import_host: HostImportCandidate,
+    automation_set_enabled: Toggle,
+    computer_refresh,
+    computer_set_enabled: bool,
+    computer_set_config: protocol.ComputerUseConfig,
+    computer_check_update,
+    computer_install,
+    computer_update,
+    computer_install_cancel,
+    computer_grant_permissions,
+    computer_list_tools,
+    relay_save_config: protocol.RelayConfig,
+    relay_pair_start,
+    relay_pair_cancel,
+    relay_invite_create,
+    relay_peer_revoke: Str,
+    relay_client_connect: Str,
+    relay_client_disconnect,
+    relay_client_ping,
+    relay_client_remove: Str,
+    relay_client_pair: RelayClientPairParams,
+    refresh_cli_terminal,
+    save_cli_terminal: protocol.CliTerminal,
+    set_terminal: Terminal,
+    provider_detect_magpie,
+    set_provider_global_flags: ProviderGlobalFlags,
+    provider_oauth_start: ProviderOAuthStart,
+    provider_oauth_cancel: Str,
+    provider_oauth_logout: Str,
+    provider_test_connection: protocol.ProviderConfig,
+    provider_fetch_models: protocol.ProviderConfig,
+    provider_save: protocol.ProviderConfig,
+    provider_delete: Str,
+    select_model_default: ModelChoice,
+    toggle_favorite_model: ModelChoice,
+    thread_unarchive: Str,
+    thread_delete: Str,
+    sandbox_save: protocol.SandboxConfig,
+    sandbox_test: protocol.SandboxConfig,
+    palette_execute: PaletteTarget,
+    pick_project: Str,
+    close_palette,
+    close_project_picker,
+};
+pub const MarketItem = struct {
+    name: Str,
+    description: Str = "",
+    version: Str = "",
+    author: Str = "",
+    source: Str = "",
+    installed: bool = false,
+    update_available: bool = false,
+    compat: ?protocol.PiCompatReport = null,
+};
+pub const SettingsData = struct {
+    // Projects are in most-recent-first order. Pinned entries retain that order.
+    projects: []const protocol.Project = &.{},
+    threads: []const protocol.Thread = &.{},
+    runtimes: []const protocol.RuntimeInfo = &.{},
+    settings: protocol.Settings = .{},
+    data_dir: Str = "",
+    storage: ?protocol.StorageStats = null,
+    daemon: ?protocol.ConnectInfo = null,
+    daemon_pid: ?u32 = null,
+    snapshot_active_runs: usize = 0,
+    active_jobs: i64 = 0,
+    restarting: bool = false,
+    usage: [3]?UsageSummary = @splat(null),
+    usage_stats: ?protocol.UsageStats = null,
+    notifications: NotificationConfig = .{},
+    quotas: []const protocol.ProviderQuotaInfo = &.{},
+    codex_reset_busy: bool = false,
+    codex_reset_error: Str = "",
+    extensions: protocol.ExtensionsState = .{},
+    market: []const MarketItem = &.{},
+    skill_editor_key: Str = "",
+    skill_editor_content: Str = "",
+    mcp_probe_key: Str = "",
+    mcp_probe_status: Str = "",
+    mcp_probe_ok: ?bool = null,
+    hook_test_key: Str = "",
+    hook_test_status: Str = "",
+    hook_test_ok: ?bool = null,
+    plugin_logs_id: Str = "",
+    plugin_logs: []const protocol.PluginLogEntry = &.{},
+    pi_compat_target: Str = "",
+    pi_compat: ?protocol.PiCompatReport = null,
+    rules: []const Rule = &.{},
+    computer: ?protocol.ComputerState = null,
+    computer_tools_count: usize = 0,
+    computer_tools: []const Str = &.{},
+    updater: ?protocol.AppUpdateState = null,
+    auth_jobs: []const protocol.AuthJob = &.{},
+    install_status: ?protocol.InstallStatusResponse = null,
+    provider_oauth: []const protocol.ProviderOAuthStatus = &.{},
+    magpie_status: Str = "",
+    magpie_base_url: Str = "",
+    fetched_models: []const protocol.CustomModelEntry = &.{},
+    fetched_provider_id: Str = "",
+    relay: ?protocol.RelayStatus = null,
+    terminal: Terminal = .{},
+    cli_capabilities: protocol.CliTerminalCapabilities = .{},
+    sandbox_backends: []const protocol.SandboxBackendOption = &.{},
+    sandbox_policy_preview: Str = "",
+    selected_model: ModelChoice = .{ .provider = "", .model = "" },
+    favorites: []const ModelChoice = &.{},
+    commands: []const Command = &.{},
+    ui_fonts: []const Str = &.{ "", "Segoe UI", "Inter" },
+    code_fonts: []const Str = &.{ "", "OpenSI Mono", "Cascadia Mono", "Consolas" },
+    reduce_transparency: bool = false,
+    custom_wallpapers: []const CustomWallpaper = &.{},
+    provider_status: Str = "",
+    sandbox_status: Str = "",
+    /// Refresh borrowed store projections after a store update and before painting.
+    pub fn fromStore(store: *const app.AppStore) SettingsData {
+        const snap = if (store.snapshot) |parsed| parsed.value else protocol.Snapshot{};
+        var result = SettingsData{
+            .projects = snap.Projects orelse &.{},
+            .threads = snap.Threads orelse &.{},
+            .settings = if (store.settings) |v| v.value.settings else .{},
+            .data_dir = if (store.settings) |v| v.value.data_dir else "",
+            .usage_stats = if (store.usage) |v| v.value else null,
+            .storage = if (store.storage) |v| v.value else null,
+            .daemon = if (store.daemon) |v| v.value else null,
+            .daemon_pid = store.daemon_pid,
+            .snapshot_active_runs = store.active_runs.len,
+        };
+        result.cli_capabilities = if (store.cli_capabilities) |v| v.value else .{ .config = result.settings.cli_terminal };
+        // The store returns chronological local-day buckets ending today.
+        if (store.usage) |usage| if (usage.value.daily) |days| {
+            for ([_]usize{ 1, 7, 30 }, &result.usage) |window, *summary| {
+                if (days.len < window) continue;
+                var tokens: u64 = 0;
+                for (days[days.len - window ..]) |day| tokens +|= @intCast(@max(0, day.total_tokens));
+                summary.* = .{ .tokens = tokens };
+            }
+        };
+        return result;
+    }
+};
+pub const Scroll = struct { offset: f32 = 0, height: f32 = 0, grab: f32 = 0 };
+pub const OverlayState = struct { open: bool = false, selected: usize = 0, first: usize = 0 };
+pub const Editor = core.editor_core.EditorCore;
+const BoundEditor = struct { value: Editor, source_hash: u64 };
+pub const SettingsState = struct {
+    allocator: std.mem.Allocator,
+    open: bool = false,
+    tab: SettingsTab = .appearance,
+    prefs: app.prefs.Prefs = .{},
+    data: SettingsData = .{},
+    palette: OverlayState = .{},
+    picker: OverlayState = .{},
+    picker_tab: u8 = 0,
+    picker_dir_scroll: Scroll = .{},
+    picker_dir_cache_path: [512]u8 = @splat(0),
+    picker_dir_cache_len: usize = 0,
+    picker_dir_entries: std.ArrayListUnmanaged([]u8) = .empty,
+    rail_filter_open: bool = false,
+    rail_scroll: Scroll = .{},
+    pages: [14]Scroll = @splat(.{}),
+    provider_scroll: Scroll = .{},
+    model_scroll: Scroll = .{},
+    font_picker_open: ?u64 = null,
+    font_picker_scroll: Scroll = .{},
+    reduce_transparency_override: ?bool = null,
+    capability_filter: usize = 0,
+    provider_config_open: bool = true,
+    provider_wizard_step: u8 = 0,
+    provider_show_key: bool = false,
+    provider_headers_open: bool = false,
+    provider_header_rows: usize = 0,
+    provider_header_synced: u64 = 0,
+    provider_add_model_open: bool = false,
+    provider_fetch_drawer_open: bool = false,
+    provider_editing_model: ?u64 = null,
+    provider_draft_agents: u8 = 0,
+    provider_draft_agents_key: u64 = 0,
+    provider_draft_enabled: ?bool = null,
+    provider_draft_enabled_key: u64 = 0,
+    provider_models_key: u64 = 0,
+    provider_models_source_hash: u64 = 0,
+    provider_models_draft: std.ArrayListUnmanaged(protocol.CustomModelEntry) = .empty,
+    provider_models_arena: ?std.heap.ArenaAllocator = null,
+    provider: ?u64 = null,
+    pending_host: ?u64 = null,
+    pending_shell: ?u64 = null,
+    terminal_appearance_open: bool = false,
+    terminal_preview_transparency: ?u8 = null,
+    terminal_cursor_opacity: ?u8 = null,
+    terminal_ansi_open: bool = false,
+    terminal_ansi_edit_idx: ?usize = null,
+    new_provider: ?u32 = null,
+    next_provider_number: u32 = 1,
+    extension_tab: usize = 0,
+    ext_create_skill_open: bool = false,
+    ext_edit_skill_key: ?u64 = null,
+    ext_mcp_form_open: bool = false,
+    ext_mcp_import_open: bool = false,
+    ext_mcp_edit_key: ?u64 = null,
+    ext_mcp_transport: usize = 0,
+    ext_create_plugin_open: bool = false,
+    ext_plugin_logs_open: ?u64 = null,
+    ext_hook_form_open: bool = false,
+    ext_hook_edit_key: ?u64 = null,
+    ext_hook_event: usize = 0,
+    ext_host_open: bool = false,
+    plugin_logs_scroll: Scroll = .{},
+    computer_logs_scroll: Scroll = .{},
+    updater_notes_scroll: Scroll = .{},
+    relay_enabled_override: ?bool = null,
+    relay_client_pair_mode: usize = 0,
+    qr_cache_hash: u64 = 0,
+    qr_cache_uv: ?ui.scene.Rect = null,
+    qr_cache_engine: usize = 0,
+    wp_thumb_cache: std.AutoHashMapUnmanaged(u64, ui.scene.Rect) = .empty,
+    wp_thumb_engine: usize = 0,
+    runtime_index: usize = 0,
+    runtime_subtab: usize = 0,
+    runtime_env_expanded: [5]bool = @splat(false),
+    runtime_install_method: [5]usize = @splat(0),
+    runtime_env_rows: [5]usize = @splat(0),
+    runtime_env_synced: [5]u64 = @splat(0),
+    cua_details_open: bool = false,
+    selected_project: ?u64 = null,
+    project_icon_pop_open: bool = false,
+    project_icon_kind: u8 = 0,
+    project_confirm_delete: ?u64 = null,
+    menu: ?u64 = null,
+    confirm_restart: bool = false,
+    confirm_shutdown: bool = false,
+    confirm_reset_open: bool = false,
+    reset_selected_card: [128]u8 = @splat(0),
+    reset_selected_card_len: usize = 0,
+    reset_attempt_nonce: [48]u8 = @splat(0),
+    reset_attempt_nonce_len: usize = 0,
+    reset_attempt_seq: u64 = 0,
+    confirm_delete: ?u64 = null,
+    sandbox_mode: ?u64 = null,
+    sandbox_network: ?bool = null,
+    sandbox_ssh_agent: ?bool = null,
+    sandbox_gpu: ?bool = null,
+    sandbox_project_idx: usize = 0,
+    sandbox_project_backend: ?u64 = null,
+    sandbox_project_read: ?bool = null,
+    editors: std.AutoHashMapUnmanaged(u64, *BoundEditor) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) SettingsState {
+        return .{ .allocator = allocator };
+    }
+    pub fn deinit(s: *SettingsState) void {
+        var it = s.editors.valueIterator();
+        while (it.next()) |entry| {
+            entry.*.value.deinit();
+            s.allocator.destroy(entry.*);
+        }
+        s.editors.deinit(s.allocator);
+        s.provider_models_draft.deinit(s.allocator);
+        if (s.provider_models_arena) |*arena| arena.deinit();
+        s.wp_thumb_cache.deinit(s.allocator);
+        for (s.picker_dir_entries.items) |entry| s.allocator.free(entry);
+        s.picker_dir_entries.deinit(s.allocator);
+    }
+    pub fn editor(s: *SettingsState, key: u64, initial: Str, multi: bool) !*Editor {
+        const source_hash = id(initial);
+        if (s.editors.get(key)) |entry| {
+            // Accept an asynchronous refresh when the user has no pending edit.
+            if (entry.source_hash != source_hash) {
+                if (id(entry.value.text()) == entry.source_hash) try entry.value.setText(initial);
+                entry.source_hash = source_hash;
+            }
+            return &entry.value;
+        }
+        const slot = try s.allocator.create(BoundEditor);
+        errdefer s.allocator.destroy(slot);
+        slot.* = .{ .value = try Editor.init(s.allocator, .{ .multiline = multi }), .source_hash = source_hash };
+        errdefer slot.value.deinit();
+        try slot.value.setText(initial);
+        try s.editors.put(s.allocator, key, slot);
+        return &slot.value;
+    }
+    pub fn ensureResetNonce(s: *SettingsState) Str {
+        if (s.reset_attempt_nonce_len == 0) {
+            s.reset_attempt_seq +%= 1;
+            const now_ns: u64 = @truncate(@as(u96, @bitCast(std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toNanoseconds())));
+            const h1 = std.hash.Wyhash.hash(now_ns, std.mem.asBytes(&s.reset_attempt_seq));
+            const h2 = std.hash.Wyhash.hash(h1 ^ 0x9e3779b97f4a7c15, std.mem.asBytes(&@intFromPtr(s)));
+            const written = std.fmt.bufPrint(&s.reset_attempt_nonce, "codex-reset-{x:0>16}{x:0>16}", .{ h1, h2 }) catch "codex-reset-nonce";
+            s.reset_attempt_nonce_len = written.len;
+        }
+        return s.reset_attempt_nonce[0..s.reset_attempt_nonce_len];
+    }
+    pub fn clearResetAttempt(s: *SettingsState) void {
+        s.reset_attempt_nonce_len = 0;
+        s.reset_selected_card_len = 0;
+        s.confirm_reset_open = false;
+    }
+    pub fn selectedResetCard(s: *const SettingsState) Str {
+        return s.reset_selected_card[0..s.reset_selected_card_len];
+    }
+    pub fn setSelectedResetCard(s: *SettingsState, card_id: Str) void {
+        const n = @min(card_id.len, s.reset_selected_card.len);
+        @memcpy(s.reset_selected_card[0..n], card_id[0..n]);
+        s.reset_selected_card_len = n;
+    }
+    pub fn reduceTransparency(s: *const SettingsState) bool {
+        return s.reduce_transparency_override orelse s.data.reduce_transparency;
+    }
+    pub fn language(s: *const SettingsState) Language {
+        return .fromPreference(s.prefs.Language);
+    }
+    /// Resolve the same appearance for the base scene and modal. The host may
+    /// call this before beginFrame to apply preference changes to the workbench.
+    pub fn appearancePalette(s: *const SettingsState, system_dark: bool) ui.theme.Palette {
+        const presets = @import("tabs_general.zig");
+        const i = @import("controls.zig").selected(&presets.theme_names, s.prefs.Theme);
+        const mode = fallback(s.prefs.Appearance, "system");
+        const dark = if (equal(mode, "system")) system_dark else equal(mode, "dark");
+        var colors = ui.theme.palette(presets.presets[i], dark);
+        if (s.prefs.GlassTransparency) |v| colors.glass_level = percent(v);
+        if (s.reduceTransparency()) colors.glass_level = 0;
+        if (s.prefs.WallpaperBlur) |v| colors.wallpaper_blur = percent(v);
+        if (s.prefs.WallpaperTextClarity) |v| colors.wallpaper_clarity = percent(v);
+        return colors;
+    }
+    fn percent(v: i32) f32 {
+        return ui.scene.number(std.math.clamp(v, 0, 100)) / 100;
+    }
+    pub fn tr(s: *const SettingsState, key: app.i18n.Key) Str {
+        return app.i18n.tr(s.language(), key);
+    }
+    pub fn local(s: *const SettingsState, en: Str, zh: Str) Str {
+        return if (s.language() == .en) en else zh;
+    }
+    pub fn show(s: *SettingsState, tab: SettingsTab) void {
+        if (!s.open) s.rail_filter_open = false;
+        s.open = true;
+        s.tab = tab;
+        s.menu = null;
+        s.font_picker_open = null;
+        s.project_icon_pop_open = false;
+    }
+    pub fn showPalette(s: *SettingsState) !void {
+        try s.resetOverlay(&s.palette, "palette.search");
+    }
+    pub fn showProjectPicker(s: *SettingsState) !void {
+        s.picker_tab = 0;
+        s.picker_dir_scroll = .{};
+        try s.resetOverlay(&s.picker, "picker.search");
+    }
+    fn resetOverlay(s: *SettingsState, overlay: *OverlayState, name: Str) !void {
+        try (try s.editor(id(name), "", false)).setText("");
+        overlay.* = .{ .open = true };
+    }
+};
+pub fn id(key: Str) u64 {
+    return std.hash.Wyhash.hash(0x53657474696e6773, key);
+}
+pub fn keyed(base: u64, key: Str) u64 {
+    return std.hash.Wyhash.hash(base, key);
+}
+pub fn equal(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+pub fn fallback(value: Str, other: Str) Str {
+    return if (value.len > 0) value else other;
+}
+pub const Frame = struct {
+    s: *SettingsState,
+    c: *w.UiContext,
+    actions: std.ArrayList(SettingsAction) = .empty,
+    pub fn get(c: *w.UiContext) *Frame {
+        return @ptrCast(@alignCast(c.user_data.?));
+    }
+    pub fn emit(f: *Frame, action: SettingsAction) !void {
+        try f.actions.append(f.c.temp(), action);
+        f.c.requestFrame();
+    }
+    pub fn fmt(f: *Frame, comptime pattern: Str, args: anytype) !Str {
+        return std.fmt.allocPrint(f.c.temp(), pattern, args);
+    }
+};
+pub const paintSettingsModal = @import("settings_modal.zig").paintSettingsModal;
+pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
+pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
+test {
+    _ = @import("settings_tests.zig");
+}

@@ -1,0 +1,8 @@
+{
+  "backend": "seatbelt",
+  "ok": true,
+  "command": "sandbox-exec -p ... true",
+  "output": "seatbelt sandbox ready",
+  "checks": ["fs-write-isolated", "network-policy"],
+  "duration_ms": 14
+}
