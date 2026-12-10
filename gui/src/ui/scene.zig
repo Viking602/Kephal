@@ -66,19 +66,35 @@ const Item = struct {
     wave: usize = 0,
     textures: [2]u64 = .{ 0, 0 },
     revision: u64 = 0,
+    sample_key: u64 = 0,
+    region_slot: ?usize = null,
+    uniform_blur: bool = false,
+    sample_color: ?Vec4 = null,
+    overlay_start: ?usize = null,
 };
 const Stamp = struct { key: u64, area: Box };
 pub const Cache = struct {
     allocator: A,
     previous: std.ArrayList(Stamp) = .empty,
+    captured_prefix: std.ArrayList(Stamp) = .empty,
+    captured_content: ?u64 = null,
+    stale_prefix: std.ArrayList(Box) = .empty,
     full: ?u64 = null,
     prefix: ?u64 = null,
+    prefix_content: ?u64 = null,
+    overlay_underlay: ?u64 = null,
+    glass_count: usize = 0,
+    scratch: std.heap.ArenaAllocator.State = .{},
     base: ?u64 = null,
     submissions: u64 = 0,
     last_renderer: ?*R = null,
     last_submission: u64 = 0,
     pub fn deinit(c: *Cache) void {
+        var scratch = c.scratch.promote(c.allocator);
+        scratch.deinit();
         c.previous.deinit(c.allocator);
+        c.captured_prefix.deinit(c.allocator);
+        c.stale_prefix.deinit(c.allocator);
     }
 };
 pub const Atlases = struct {
@@ -124,6 +140,7 @@ pub const Scene = struct {
     }
     /// Append an independent overlay in paint order after the workbench.
     pub fn appendScene(s: *Scene, overlay: *const Scene) !void {
+        const item_base = s.items.items.len;
         const clip_base = s.clips.items.len;
         const stop_base = s.stops.items.len;
         const wave_base = s.waves.items.len;
@@ -140,6 +157,7 @@ pub const Scene = struct {
         }
         for (overlay.items.items) |source| {
             var it = source;
+            it.overlay_start = item_base + (source.overlay_start orelse 0);
             if (it.clip != none) it.clip += clip_base;
             it.stops_start += stop_base;
             it.wave += wave_base;
@@ -334,7 +352,7 @@ pub const Scene = struct {
     }
 
     pub fn backdropGlass(s: *Scene, q: Rect, radius: f32, p: theme.Palette, scale: f32) !void {
-        if (p.glass_level <= 0.005) return s.box(q, radius, theme.withAlpha(p.panel_opaque, 1));
+        if (p.glass_level <= 0.005) return s.box(q, radius, theme.withAlpha(theme.settingsSheetBase(p), 1));
         if (scale <= 0) return error.InvalidScale;
         const glass = theme.settingsGlass(p, @min(q[2], q[3]), scale);
         try s.backdropGlassLens(q, radius, glass);
@@ -411,44 +429,134 @@ pub const Scene = struct {
         return h;
     }
     pub fn render(s: *Scene, r: *R, c: *Cache, present: bool) !Mode {
-        var arena = std.heap.ArenaAllocator.init(s.a);
-        defer arena.deinit();
+        var arena = c.scratch.promote(c.allocator);
+        _ = arena.reset(.retain_capacity);
+        defer c.scratch = arena.state;
         const a = arena.allocator();
         const base = hash(hash(hash(0, s.clear), s.width), s.height);
         var full = base;
-        var prefix: ?u64 = null;
+        var regions: ?u64 = null;
+        var prefix_content: ?u64 = null;
+        var overlay_start: ?usize = null;
+        var layer_underlay = base;
+        var overlay_underlay: ?u64 = null;
         var split: usize = 0;
+        var effects: usize = 0;
+        var sample_inputs: std.ArrayList(Box) = .empty;
+        var samples_match = true;
         const stamps = try a.alloc(Stamp, s.items.items.len);
-        for (s.items.items, 0..) |it, j| {
-            const k = s.key(r, it);
-            full = hash(full, k);
-            stamps[j] = .{ .key = k, .area = it.area };
-            if (it.effect == 1 or it.effect == 2) {
-                split = j + 1;
-                prefix = full;
+        for (s.items.items, 0..) |*it, j| {
+            if (it.overlay_start != overlay_start) {
+                layer_underlay = full;
+                overlay_start = it.overlay_start;
             }
+            var k = s.key(r, it.*);
+            const clip = s.clipBounds(it.clip);
+            const output = it.area.intersect(clip);
+            if (output.empty()) {
+                stamps[j] = .{ .key = 0, .area = output };
+                continue;
+            }
+            if (it.effect == 1 or it.effect == 2) {
+                const bk = backdrop(it.i.rect, clip, it.blur);
+                const sample = Box{ .left = bk.down.origin[0], .top = bk.down.origin[1], .right = bk.down.limit[0] + 1, .bottom = bk.down.limit[1] + 1 };
+                var deps = hash(base, k);
+                var uniform_color = s.clear;
+                var uniform = s.clear[3] == 1;
+                for (stamps[0..j], s.items.items[0..j]) |prior, source| {
+                    if (prior.area.intersect(sample).empty()) continue;
+                    deps = hash(deps, prior.key);
+                    // A flat opaque box covering the entire footprint hides
+                    // all preceding variation, including rounded/AA edges.
+                    const inside = bounds(source.i.rect, -(@abs(source.i.radii[0]) + 1));
+                    uniform = source.classes == 2 and source.effect == 0 and source.flags == 0 and
+                        source.i.params[0] == 0 and source.i.color[3] == 1 and source.i.params[3] == 1 and
+                        source.i.transform0[3] == 0 and source.clip == none and std.meta.eql(inside.intersect(sample), sample);
+                    if (uniform) uniform_color = source.i.color;
+                }
+                it.uniform_blur = uniform and it.effect == 2;
+                it.sample_color = if (uniform) uniform_color else null;
+                it.region_slot = effects;
+                it.sample_key = deps;
+                if (!it.uniform_blur and (effects >= r.samples.items.len or r.samples.items[effects].key != deps)) {
+                    samples_match = false;
+                    // A partial frame contains last frame's foreground. Replay
+                    // the padded footprint before reading a new nonuniform sample.
+                    if (!uniform) try addArea(a, &sample_inputs, sample);
+                }
+                effects += 1;
+                k = deps; // Propagate dependencies through stacked glass.
+                regions = hash(regions orelse base, deps);
+                split = j + 1;
+                overlay_underlay = if (overlay_start != null) layer_underlay else null;
+            }
+            full = hash(full, k);
+            stamps[j] = .{ .key = k, .area = output };
+            if (split == j + 1) prefix_content = full;
         }
+        try r.reserveSamples(effects);
         const retained = c.last_renderer == r and c.last_submission == r.submission_id and !(present and r.present_whole);
-        if (retained and c.full == full and r.valid_surface and !r.present_deferred and r.cb == null) return .unchanged;
-        const mode: Mode = if (prefix != null) (if (retained and c.prefix == prefix and r.valid_backdrop and !r.present_deferred) Mode.hit else .miss) else if (retained and c.base == base and r.valid_surface and !r.present_deferred and c.prefix == null) .partial else .whole;
+        if (retained and c.full == full and r.valid_surface and r.cb == null) return .unchanged;
+        const retained_base = retained and c.base == base and r.valid_surface;
+        const new_overlay = overlay_underlay != null and (c.overlay_underlay == null or effects > c.glass_count);
+        const capture = regions != null and (!retained_base or c.prefix == null or new_overlay);
+        const frozen = regions != null and !capture and c.prefix_content == prefix_content and (r.valid_backdrop or samples_match);
+        const repair = frozen and !r.valid_backdrop;
+        // A moving overlay above an unchanged Workbench can keep its prefix
+        // snapshot current throughout entry, ready for the first hover.
+        const update_overlay = !capture and !frozen and overlay_underlay != null and c.overlay_underlay == overlay_underlay;
+        const mode: Mode = if (regions != null)
+            (if (!capture and (samples_match or frozen)) Mode.hit else .miss)
+        else if (retained_base and c.prefix == null) .partial else .whole;
         var damage: std.ArrayList(Box) = .empty;
-        const suffix = stamps[split..];
-        if (mode == .hit or mode == .partial) {
-            try changedAreas(a, &damage, c.previous.items, suffix);
+        if (!capture and mode != .whole) {
+            try changedAreas(a, &damage, c.previous.items, stamps);
+            for (sample_inputs.items) |area| try addArea(a, &damage, area);
         }
-        try c.previous.ensureTotalCapacity(c.allocator, suffix.len);
+        try c.previous.ensureTotalCapacity(c.allocator, stamps.len);
+        const changed_capture = capture or update_overlay or (repair and c.captured_content != prefix_content);
+        if (changed_capture) try c.captured_prefix.ensureTotalCapacity(c.allocator, split);
         if (r.cb == null) try r.begin();
         errdefer if (r.cb != null) r.abandon();
-        const pre = if (mode == .hit) null else try s.compile(r, a, if (split == 0) s.items.items else s.items.items[0..split]);
-        const post = if (split == 0) null else try s.compile(r, a, s.items.items[split..]);
-        try r.submitFrame(@backingInt(mode), if (pre) |*v| v else null, if (post) |*v| v else null, damage.items, present);
+        if (capture) {
+            const pre = try s.compile(r, a, s.items.items[0..split], true, null);
+            const post = try s.compile(r, a, s.items.items[split..], true, null);
+            try r.submitFrame(2, &pre, &post, &.{}, present);
+            c.stale_prefix.clearRetainingCapacity();
+        } else if (frozen or update_overlay) {
+            if (update_overlay or repair) {
+                if (changed_capture) try changedAreas(c.allocator, &c.stale_prefix, c.captured_prefix.items, stamps[0..split]);
+                const needed = if (update_overlay) blk: {
+                    for (sample_inputs.items) |area| try addArea(c.allocator, &c.stale_prefix, area);
+                    break :blk c.stale_prefix.items;
+                } else try takeStaleAreas(a, c, damage.items);
+                if (needed.len > 0) {
+                    const prefix = try s.compile(r, a, s.items.items[0..split], true, needed);
+                    try r.repairBackdrop(&prefix, needed);
+                }
+                if (update_overlay) c.stale_prefix.clearRetainingCapacity();
+            }
+            const post = try s.compile(r, a, s.items.items[split..], true, damage.items);
+            try r.submitFrozen(@backingInt(mode), &post, damage.items, c.stale_prefix.items.len == 0, present);
+        } else {
+            const list = try s.compile(r, a, s.items.items, true, if (mode == .whole) null else damage.items);
+            if (mode == .whole) try r.submitFrame(0, &list, null, &.{}, present) else try r.submitPartial(@backingInt(mode), &list, damage.items, present);
+        }
+        if (changed_capture) {
+            c.captured_content = prefix_content;
+            c.captured_prefix.clearRetainingCapacity();
+            c.captured_prefix.appendSliceAssumeCapacity(stamps[0..split]);
+        }
         c.last_renderer = r;
         c.last_submission = r.submission_id;
         c.full = full;
-        c.prefix = prefix;
+        c.prefix = regions;
+        c.prefix_content = prefix_content;
+        c.overlay_underlay = overlay_underlay;
+        c.glass_count = effects;
         c.base = base;
         c.previous.clearRetainingCapacity();
-        c.previous.appendSliceAssumeCapacity(suffix);
+        c.previous.appendSliceAssumeCapacity(stamps);
         c.submissions += 1;
         return mode;
     }
@@ -456,26 +564,50 @@ pub const Scene = struct {
     pub fn renderWhole(s: *Scene, r: *R, present: bool) !void {
         var arena = std.heap.ArenaAllocator.init(s.a);
         defer arena.deinit();
-        try r.submitFrame(0, &try s.compile(r, arena.allocator(), s.items.items), null, &.{}, present);
+        try r.submitFrame(0, &try s.compile(r, arena.allocator(), s.items.items, false, null), null, &.{}, present);
     }
     /// Record a retained canvas in the current frame. The high ID bit is reserved for clip masks.
     pub fn captureCanvas(s: *Scene, r: *R, id: u64) !u64 {
         var arena = std.heap.ArenaAllocator.init(s.a);
         defer arena.deinit();
         if (id >> 63 != 0) return error.ReservedCanvasId;
-        return r.drawCanvas(id, &try s.compile(r, arena.allocator(), s.items.items));
+        return r.drawCanvas(id, &try s.compile(r, arena.allocator(), s.items.items, false, null));
+    }
+    fn clipBounds(s: *const Scene, idx: usize) Box {
+        var area = Box.full(s.width, s.height);
+        var current = idx;
+        while (current != none) {
+            const clip = s.clips.items[current];
+            area = area.intersect(bounds(clip.rect, 0));
+            current = clip.parent;
+        }
+        return area;
     }
     fn clipped(s: *Scene, r: *R, idx: usize, i: *vk.Instance, b: *vk.VkBatch) anyerror!void {
         if (idx == none) return;
         const clip = &s.clips.items[idx];
         b.scissor = b.scissor.intersect(bounds(clip.rect, 0));
-        if (clip.parent == none) {
+        if (clip.radius == 0) return s.clipped(r, clip.parent, i, b);
+        var ancestor = clip.parent;
+        while (ancestor != none and s.clips.items[ancestor].radius == 0) {
+            b.scissor = b.scissor.intersect(bounds(s.clips.items[ancestor].rect, 0));
+            ancestor = s.clips.items[ancestor].parent;
+        }
+        if (ancestor == none) {
             if (clip.radius < 0) b.flags |= 1;
             i.transform1[3] = 0;
             i.clip = clip.rect;
             i.clip_radii = @splat(clip.radius);
             return;
         }
+        const area = s.clipBounds(idx);
+        b.scissor = b.scissor.intersect(area);
+        if (b.scissor.empty()) return;
+        const id = (@as(u64, 1) << 63) | idx;
+        const mask_key = hash(clip.key, area);
+        if (clip.mask == 0) if (r.resources.canvases.get(id)) |handle| {
+            if (r.resources.textures.get(handle).?.clip_key == mask_key) clip.mask = handle;
+        };
         if (clip.mask == 0) {
             var mask = std.mem.zeroes(vk.Instance);
             mask.rect = clip.rect;
@@ -491,19 +623,25 @@ pub const Scene = struct {
             batch.flags = @intFromBool(clip.radius < 0);
             try s.clipped(r, clip.parent, &mask, &batch);
             var list = std.mem.zeroes(vk.VkDrawList);
-            list.width = s.width;
-            list.height = s.height;
+            mask.rect[0] -= number(area.left);
+            mask.rect[1] -= number(area.top);
+            mask.clip[0] -= number(area.left);
+            mask.clip[1] -= number(area.top);
+            list.width = @intCast(area.right - area.left);
+            list.height = @intCast(area.bottom - area.top);
+            batch.scissor = Box.full(list.width, list.height);
             list.instances = @ptrCast(&mask);
             list.instance_count = 1;
             list.batches = @ptrCast(&batch);
             list.batch_count = 1;
-            clip.mask = try r.drawCanvas((@as(u64, 1) << 63) | idx, &list);
+            clip.mask = try r.drawCanvas(id, &list);
+            r.resources.textures.getPtr(clip.mask).?.clip_key = mask_key;
         }
         b.clip_mask = clip.mask;
         i.transform1[3] = 1;
-        i.clip = .{ 0, 0, number(s.width), number(s.height) };
+        i.clip = .{ number(area.left), number(area.top), number(area.right - area.left), number(area.bottom - area.top) };
     }
-    fn compile(s: *Scene, r: *R, a: A, items: []const Item) !vk.VkDrawList {
+    fn compile(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box) !vk.VkDrawList {
         // A capture between frames can reuse a scratch canvas ID. Only reuse
         // its mask inside this compilation, while the recorded contents are known.
         for (s.clips.items) |*clip| clip.mask = 0;
@@ -512,10 +650,17 @@ pub const Scene = struct {
         var stops: std.ArrayList(Stop) = .empty;
         var uniforms: std.ArrayList(WaveUniforms) = .empty;
         const instances = try a.alloc(vk.Instance, items.len);
-        for (items, instances, 0..) |it, *i, j| {
+        var used: usize = 0;
+        for (items) |it| {
+            if (damage) |areas| {
+                for (areas) |area| {
+                    if (!it.area.intersect(area).empty()) break;
+                } else continue;
+            }
+            const i = &instances[used];
             i.* = it.i;
             var b = std.mem.zeroes(vk.VkBatch);
-            b.start = @intCast(j);
+            b.start = @intCast(used);
             b.count = 1;
             b.bounds = it.area;
             b.scissor = Box.full(s.width, s.height);
@@ -524,6 +669,8 @@ pub const Scene = struct {
             b.image = it.image;
             b.effect_id = it.effect;
             try s.clipped(r, it.clip, i, &b);
+            if (b.scissor.intersect(b.bounds).empty() or (cached and it.uniform_blur)) continue;
+            used += 1;
             if (it.stops_len > 0) {
                 i.color2 = .{ number(stops.items.len), number(it.stops_len), 0, 0 };
                 try stops.appendSlice(a, s.stops.items[it.stops_start..][0..it.stops_len]);
@@ -541,7 +688,16 @@ pub const Scene = struct {
                     try uniforms.append(a, s.waves.items[it.wave]);
                     b.shader_textures = .{ it.textures[0], it.textures[1], 0, 0 };
                 } else {
-                    const bk = backdrop(i.rect, s.width, s.height, it.blur);
+                    const bk = backdrop(i.rect, b.scissor, it.blur);
+                    if (cached) if (it.region_slot) |slot| {
+                        b.flags |= vk.retained_sample;
+                        b.shader_textures[0] = slot;
+                        b.shader_textures[1] = it.sample_key;
+                        if (it.sample_color) |solid| {
+                            b.flags |= vk.uniform_sample;
+                            b.shader_textures[2..4].* = @bitCast(solid);
+                        }
+                    };
                     try backs.append(a, bk);
                     b.backdrop_index = @intCast(backs.items.len);
                     i.params[2] = number(bk.down.down);
@@ -550,7 +706,7 @@ pub const Scene = struct {
             }
             if (batches.items.len > 0 and b.effect_id == 0) {
                 const prev = &batches.items[batches.items.len - 1];
-                if (prev.effect_id == 0 and prev.classes == b.classes and prev.flags == b.flags and prev.image == b.image and prev.clip_mask == b.clip_mask and std.meta.eql(prev.scissor, b.scissor)) {
+                if (prev.start + prev.count == b.start and prev.effect_id == 0 and prev.classes == b.classes and prev.flags == b.flags and prev.image == b.image and prev.clip_mask == b.clip_mask and std.meta.eql(prev.scissor, b.scissor)) {
                     prev.count += 1;
                     prev.bounds = combine(prev.bounds, b.bounds);
                     continue;
@@ -565,7 +721,7 @@ pub const Scene = struct {
         l.mask_atlas = s.atlases.mask;
         l.color_atlas = s.atlases.color;
         l.instances = @ptrCast(instances.ptr);
-        l.instance_count = @intCast(items.len);
+        l.instance_count = @intCast(used);
         l.batches = batches.items.ptr;
         l.batch_count = @intCast(batches.items.len);
         l.backdrops = backs.items.ptr;
@@ -577,20 +733,64 @@ pub const Scene = struct {
         return l;
     }
 };
+
+// A newly frozen snapshot may still contain pixels from an older prefix.
+// Repair each pixel on its first restore. Keep the rest for future tabs.
+fn takeStaleAreas(a: A, c: *Cache, areas: []const Box) ![]const Box {
+    var needed: std.ArrayList(Box) = .empty;
+    const stale = &c.stale_prefix;
+    for (areas) |area| {
+        var i = stale.items.len;
+        while (i > 0) {
+            i -= 1;
+            const box = stale.items[i];
+            const hit = area.intersect(box);
+            if (hit.empty()) continue;
+            try addArea(a, &needed, hit);
+            _ = stale.swapRemove(i);
+            for (box.outside(hit)) |piece| {
+                if (!piece.empty()) try stale.append(c.allocator, piece);
+            }
+        }
+    }
+    return needed.items;
+}
+
 fn changedAreas(a: A, damage: *std.ArrayList(Box), old: []const Stamp, new: []const Stamp) !void {
-    // Trim a shared tail before comparing positions. An inserted glyph must
-    // damage the glyph and anything it moved, while stationary siblings survive.
+    var i: usize = 0;
+    while (i < @min(old.len, new.len) and std.meta.eql(old[i], new[i])) i += 1;
+    var j = i;
     var old_end = old.len;
     var new_end = new.len;
-    while (old_end > 0 and new_end > 0 and old[old_end - 1].key == new[new_end - 1].key) {
+    while (old_end > i and new_end > j and std.meta.eql(old[old_end - 1], new[new_end - 1])) {
         old_end -= 1;
         new_end -= 1;
     }
-    for (0..@max(old_end, new_end)) |j| {
-        if (j < old_end and j < new_end and old[j].key == new[j].key) continue;
-        if (j < old_end) try addArea(a, damage, old[j].area);
-        if (j < new_end) try addArea(a, damage, new[j].area);
+    // Only skip a subsequence in paint order. Reordered items are emitted
+    // as removals/insertions, including when identical stamps occur twice.
+    while (i < old_end and j < new_end) {
+        if (!std.meta.eql(old[i], new[j])) {
+            for (1..17) |shift| {
+                if (shift < new_end - j and std.meta.eql(old[i], new[j + shift])) {
+                    for (new[j..][0..shift]) |st| try addArea(a, damage, st.area);
+                    j += shift;
+                    break;
+                }
+                if (shift < old_end - i and std.meta.eql(old[i + shift], new[j])) {
+                    for (old[i..][0..shift]) |st| try addArea(a, damage, st.area);
+                    i += shift;
+                    break;
+                }
+            } else {
+                try addArea(a, damage, old[i].area);
+                try addArea(a, damage, new[j].area);
+            }
+        }
+        i += 1;
+        j += 1;
     }
+    for (old[i..old_end]) |st| try addArea(a, damage, st.area);
+    for (new[j..new_end]) |st| try addArea(a, damage, st.area);
 }
 fn areaSize(b: Box) i64 {
     return (@as(i64, b.right) - b.left) * (@as(i64, b.bottom) - b.top);
@@ -598,7 +798,9 @@ fn areaSize(b: Box) i64 {
 fn addArea(a: A, damage: *std.ArrayList(Box), box: Box) !void {
     if (box.empty()) return;
     var merged = box;
-    var j: usize = 0;
+    // Paint-adjacent glyphs usually coalesce. Bound the search so many
+    // widely separated edits still take linear time.
+    var j = damage.items.len -| 16;
     while (j < damage.items.len) {
         const other = damage.items[j];
         const both = combine(other, merged);
@@ -606,7 +808,7 @@ fn addArea(a: A, damage: *std.ArrayList(Box), box: Box) !void {
         if (areaSize(both) <= areaSize(other) + areaSize(merged) + 32) {
             merged = both;
             _ = damage.swapRemove(j);
-            j = 0;
+            j = damage.items.len -| 16;
         } else j += 1;
     }
     try damage.append(a, merged);
@@ -614,14 +816,16 @@ fn addArea(a: A, damage: *std.ArrayList(Box), box: Box) !void {
 fn combine(a: Box, b: Box) Box {
     return .{ .left = @min(a.left, b.left), .top = @min(a.top, b.top), .right = @max(a.right, b.right), .bottom = @max(a.bottom, b.bottom) };
 }
-fn backdrop(q: Rect, w: u32, h: u32, blur: f32) vk.VkBackdrop {
+fn backdrop(q: Rect, clip: Box, blur: f32) vk.VkBackdrop {
     var b = std.mem.zeroes(vk.VkBackdrop);
     var d: u32 = 1;
+    // Sigma is in display pixels. At 8 and 16 pixels the Gaussian runs
+    // at quarter and eighth resolution, with padding in display pixels.
     while (d < 8 and blur >= 4 * number(d)) d *= 2;
     const ds = number(d);
     const sigma = @sqrt(@max(0, blur * blur - ds * ds / 12)) / ds;
     const radius: i32 = @intFromFloat(@ceil(3 * sigma));
-    const area = bounds(q, (number(radius) + 1) * ds).intersect(Box.full(w, h));
+    const area = bounds(q, (number(radius) + 1) * ds).intersect(clip);
     b.width = (@as(u32, @intCast(@max(1, area.right - area.left))) + d - 1) / d;
     b.height = (@as(u32, @intCast(@max(1, area.bottom - area.top))) + d - 1) / d;
     b.down.down = @intCast(d);
@@ -635,4 +839,259 @@ fn backdrop(q: Rect, w: u32, h: u32, blur: f32) vk.VkBackdrop {
     b.blur_v.dir = .{ 0, 1 };
     b.has_blur = @intFromBool(radius > 0);
     return b;
+}
+
+test "disjoint animated damage retains each glass sample and matches a whole GPU render" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 320, 96, 1);
+    defer r.close();
+    var s = Scene.init(a, 320, 96, .{ 0, 0, 0, 1 });
+    defer s.deinit();
+    var cache = Cache{ .allocator = a };
+    defer cache.deinit();
+    try s.box(.{ 4, 30, 12, 12 }, 6, .{ 1, 0, 0, 1 });
+    try s.box(.{ 115, 20, 9, 55 }, 0, .{ 1, 1, 0, 1 });
+    try s.backdropBlur(.{ 100, 10, 70, 70 }, 5, 3);
+    try s.box(.{ 245, 20, 10, 55 }, 0, .{ 0, 1, 1, 1 });
+    try s.backdropGlass(.{ 230, 10, 70, 70 }, 8, theme.palette(.graphite, false), 1);
+    try std.testing.expectEqual(Mode.miss, try s.render(r, &cache, false));
+    try std.testing.expectEqual(6, r.stats.blur_passes);
+    s.items.items[0].i.color = .{ 0, 1, 0, 1 };
+    try std.testing.expectEqual(Mode.hit, try s.render(r, &cache, false));
+    try std.testing.expectEqual(0, r.stats.blur_passes);
+    var pixels: [320 * 96 * 4]u8 = undefined;
+    var reference: @TypeOf(pixels) = undefined;
+    const whole = try R.open(null, 320, 96, 1);
+    defer whole.close();
+    try whole.begin();
+    try s.renderWhole(whole, false);
+    try whole.readback(&reference, 320 * 4);
+    try r.readback(&pixels, 320 * 4);
+    try std.testing.expectEqualSlices(u8, &reference, &pixels);
+    s.items.items[1].i.color = .{ 0, 0, 1, 1 };
+    try std.testing.expectEqual(Mode.miss, try s.render(r, &cache, false));
+    try std.testing.expectEqual(3, r.stats.blur_passes);
+    try r.readback(&pixels, 320 * 4);
+    try r.begin();
+    try s.renderWhole(r, false);
+    try r.readback(&reference, 320 * 4);
+    try std.testing.expectEqualSlices(u8, &reference, &pixels);
+}
+
+test "rectangular clip chains use scissors and uniform opaque backgrounds need no Gaussian passes" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 160, 96, 1);
+    defer r.close();
+    var s = Scene.init(a, 160, 96, .{ 0, 0, 0, 1 });
+    defer s.deinit();
+    var cache = Cache{ .allocator = a };
+    defer cache.deinit();
+    try s.pushClip(.{ 20, 10, 110, 70 }, 0);
+    try s.pushClip(.{ 40, 20, 90, 40 }, 0);
+    try s.backdropBlur(.{ 35, 15, 100, 60 }, 4, 8);
+    try s.box(.{ 0, 0, 160, 96 }, 0, @splat(1));
+    _ = try s.render(r, &cache, false);
+    try std.testing.expectEqual(0, r.stats.blur_passes);
+    try std.testing.expectEqual(0, r.resources.canvases.count());
+    var pixels: [160 * 96 * 4]u8 = undefined;
+    try r.readback(&pixels, 160 * 4);
+    try std.testing.expectEqual(0, pixels[(30 * 160 + 39) * 4]);
+    try std.testing.expectEqual(255, pixels[(30 * 160 + 40) * 4]);
+    try std.testing.expectEqual(0, pixels[(60 * 160 + 40) * 4]);
+}
+
+fn expectWholePixels(s: *Scene, r: *R, reference: *R) !void {
+    const stride = @as(usize, s.width) * 4;
+    const pixels = try std.testing.allocator.alloc(u8, stride * s.height);
+    defer std.testing.allocator.free(pixels);
+    const expected = try std.testing.allocator.alloc(u8, pixels.len);
+    defer std.testing.allocator.free(expected);
+    try r.readback(pixels, stride);
+    try reference.begin();
+    try s.renderWhole(reference, false);
+    try reference.readback(expected, stride);
+    try std.testing.expectEqualSlices(u8, expected, pixels);
+}
+
+test "1080p active Workbench prefix with cached Composer glass and disjoint animation" {
+    try checkComposerFrame(1440, 900);
+    try checkComposerFrame(1920, 1080);
+}
+
+fn checkComposerFrame(w: u32, h: u32) !void {
+    const r = try R.open(null, w, h, 1);
+    defer r.close();
+    const reference = try R.open(null, w, h, 1);
+    defer reference.close();
+    var c = Cache{ .allocator = std.testing.allocator };
+    defer c.deinit();
+    var s = Scene.init(std.testing.allocator, w, h, .{ 0.13, 0.18, 0.24, 1 });
+    defer s.deinit();
+    try s.box(.{ 16, 16, 16, 16 }, 8, .{ 1, 0, 0, 1 });
+    try s.box(.{ number(w / 2) - 160, number(h) - 200, 200, 120 }, 6, .{ 0.92, 0.48, 0.17, 1 });
+    try s.backdropBlur(.{ number(w / 2) - 480, number(h) - 180, 960, 100 }, 18, 12);
+    try s.box(.{ number(w / 2) - 440, number(h) - 160, 120, 28 }, 14, .{ 1, 1, 1, 0.45 });
+    try s.box(.{ number(w) - 60, number(h) - 60, 16, 16 }, 8, .{ 0, 0, 1, 1 });
+    try std.testing.expectEqual(Mode.miss, try s.render(r, &c, false));
+    var times: [31]u64 = undefined;
+    for (0..times.len + 8) |i| {
+        const value = number((i + 1) % 2);
+        s.items.items[0].i.color[1] = value;
+        s.items.items[4].i.color[0] = value;
+        try std.testing.expectEqual(Mode.hit, try s.render(r, &c, false));
+        try std.testing.expectEqual(0, r.stats.blur_passes);
+        const elapsed = r.gpuTime(true);
+        try std.testing.expect(elapsed > 0);
+        if (i >= 8) times[i - 8] = elapsed;
+    }
+    std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+    try expectWholePixels(&s, r, reference);
+    std.debug.print("{s} | {d}x{d} cached Composer, two disjoint animations | median of {d}: {d} ns | {d}/{d} BGRA bytes\n", .{
+        std.mem.sliceTo(&r.stats.adapter_name, 0), w, h, times.len, times[times.len / 2], w * h * 4, w * h * 4,
+    });
+    try std.testing.expectEqual(0, r.copy_regions.items.len);
+    try std.testing.expectEqual(2, r.damage.items.len);
+
+    // Repaint *through* cached glass as well as changing the active prefix.
+    s.items.items[0].i.color[1] = 0;
+    s.items.items[3].i.color[1] = 0;
+    try std.testing.expectEqual(Mode.hit, try s.render(r, &c, false));
+    try std.testing.expectEqual(0, r.stats.blur_passes);
+    try std.testing.expectEqual(0, r.copy_regions.items.len);
+    try expectWholePixels(&s, r, reference);
+
+    // A scroll behind the Composer requires the entire Gaussian input,
+    // including the opaque stripe outside the lens and below its suffix.
+    s.items.items[1].i.rect[0] += 7;
+    s.items.items[1].area = bounds(s.items.items[1].i.rect, 1);
+    try std.testing.expectEqual(Mode.miss, try s.render(r, &c, false));
+    try std.testing.expectEqual(3, r.stats.blur_passes);
+    try std.testing.expectEqual(0, r.copy_regions.items.len);
+    try expectWholePixels(&s, r, reference);
+
+    // Only the suffix changes after the scroll. The old snapshot needs
+    // repair solely where the suffix reads it for the first time.
+    for (0..2) |i| {
+        s.items.items[3].i.color[1] = number(1 - i);
+        try std.testing.expectEqual(Mode.hit, try s.render(r, &c, false));
+        try std.testing.expectEqual(0, r.stats.blur_passes);
+        if (i == 1) try std.testing.expectEqual(1, r.stats.instances);
+        try expectWholePixels(&s, r, reference);
+    }
+
+    // Run an overlay entry transition above frozen content, then hover it.
+    var overlay = Scene.init(s.a, w, h, s.clear);
+    defer overlay.deinit();
+    try overlay.backdropGlassLens(.{ 120, 100, 1040, 680 }, 22, theme.settingsGlass(theme.palette(.graphite, false), 680, 1));
+    try overlay.box(.{ 160, 140, 120, 28 }, 10, .{ 1, 1, 1, 0.65 });
+    try s.appendScene(&overlay);
+    try std.testing.expectEqual(Mode.miss, try s.render(r, &c, false));
+    s.items.items[5].i.rect[0] += 8;
+    s.items.items[5].area = bounds(s.items.items[5].i.rect, 1);
+    _ = try s.render(r, &c, false);
+    try std.testing.expect(r.valid_backdrop);
+    try expectWholePixels(&s, r, reference);
+    for (0..2) |i| {
+        s.items.items[6].i.color[0] = number(i);
+        try std.testing.expectEqual(Mode.hit, try s.render(r, &c, false));
+        try std.testing.expectEqual(0, r.stats.blur_passes);
+        try std.testing.expectEqual(1, r.copy_regions.items.len);
+        try std.testing.expectEqual(1, r.stats.instances);
+        try expectWholePixels(&s, r, reference);
+    }
+}
+
+test "middle insertions and removals preserve 650 stationary siblings and overlapping paint order" {
+    const a = std.testing.allocator;
+    var damage: std.ArrayList(Box) = .empty;
+    defer damage.deinit(a);
+    var old: [704]Stamp = undefined;
+    for (&old, 0..) |*st, i| {
+        const x: i32 = @intCast(i * 10);
+        st.* = .{ .key = i, .area = .{ .left = x, .right = x + 8, .top = 0, .bottom = 8 } };
+    }
+    var new: [old.len + 1]Stamp = undefined;
+    new[0..50].* = old[0..50].*;
+    new[50] = .{ .key = 900, .area = .{ .left = 8, .right = 24, .top = 90, .bottom = 106 } };
+    new[51..].* = old[50..].*;
+    new[701].key += 99;
+    for (0..2) |reverse| {
+        damage.clearRetainingCapacity();
+        if (reverse == 0) try changedAreas(a, &damage, &old, &new) else try changedAreas(a, &damage, &new, &old);
+        try std.testing.expectEqualSlices(Box, &.{ new[50].area, old[700].area }, damage.items);
+    }
+    const red = Stamp{ .key = 1, .area = Box.full(28, 20) };
+    const blue = Stamp{ .key = 2, .area = .{ .left = 8, .right = 30, .top = 6, .bottom = 25 } };
+    damage.clearRetainingCapacity();
+    try changedAreas(a, &damage, &.{ red, blue, red }, &.{ red, red, blue });
+    try std.testing.expectEqual(1, damage.items.len);
+    const overlap = red.area.intersect(blue.area);
+    try std.testing.expectEqual(overlap, damage.items[0].intersect(overlap));
+}
+
+test "regional blur downsampling preserves padded and clipped sampling bounds" {
+    const clip = Box.full(1920, 1080);
+    for ([_]f32{ 3, 4, 8, 16, 32 }, [_]u32{ 1, 2, 4, 8, 8 }) |sigma, down| {
+        const bk = backdrop(.{ 0, 900, 720, 180 }, clip, sigma);
+        try std.testing.expectEqual(@as(i32, @intCast(down)), bk.down.down);
+        try std.testing.expectEqual(0, bk.down.origin[0]);
+        try std.testing.expectEqual(1079, bk.down.limit[1]);
+        try std.testing.expect(bk.down.origin[1] < 900 and bk.down.limit[0] > 720);
+        try std.testing.expect(bk.width * down < 1000 and bk.height * down < 320);
+    }
+}
+
+test "direct regional replay rebuilds stacked glass inputs in paint order" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 256, 160, 1);
+    defer r.close();
+    const reference = try R.open(null, 256, 160, 1);
+    defer reference.close();
+    var s = Scene.init(a, 256, 160, .{ 0.12, 0.16, 0.2, 1 });
+    defer s.deinit();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    try s.box(.{ 34, 16, 40, 112 }, 8, .{ 1, 0.1, 0.2, 1 });
+    try s.backdropBlur(.{ 60, 18, 100, 108 }, 8, 8);
+    try s.box(.{ 128, 20, 28, 112 }, 3, .{ 0, 0.8, 0.2, 0.7 });
+    try s.backdropBlur(.{ 142, 36, 74, 88 }, 12, 16);
+    try s.box(.{ 52, 90, 162, 24 }, 12, .{ 1, 1, 1, 0.5 });
+    _ = try s.render(r, &c, false);
+    s.items.items[0].i.color[2] = 1;
+    try std.testing.expectEqual(Mode.miss, try s.render(r, &c, false));
+    try std.testing.expectEqual(6, r.stats.blur_passes);
+    try std.testing.expectEqual(0, r.copy_regions.items.len);
+    try expectWholePixels(&s, r, reference);
+}
+
+test "1080p inserted and removed hover pill matches a whole render across a distant edit" {
+    const a = std.testing.allocator;
+    const w = 1920;
+    const h = 1080;
+    const r = try R.open(null, w, h, 1);
+    defer r.close();
+    const reference = try R.open(null, w, h, 1);
+    defer reference.close();
+    var s = Scene.init(a, w, h, .{ 0.1, 0.2, 0.3, 1 });
+    defer s.deinit();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    for (0..704) |i| {
+        try s.box(.{ number(i % 40) * 44, number(i / 40) * 50, 24, 17 }, 4, .{ 1, 0.3, 0.4, 0.65 });
+    }
+    _ = try s.render(r, &c, false);
+    try s.box(.{ 445, 55, 40, 24 }, 12, .{ 0, 1, 1, 0.7 });
+    const pill = s.items.pop().?;
+    try s.items.insert(a, 50, pill);
+    s.items.items[701].i.color[2] = 1;
+    const distant = s.items.items[701].area;
+    for (0..2) |i| {
+        if (i == 1) {
+            _ = s.items.orderedRemove(50);
+            s.items.items[700].i.color[2] = 0;
+        }
+        try std.testing.expectEqual(Mode.partial, try s.render(r, &c, false));
+        try std.testing.expectEqualSlices(Box, &.{ pill.area, distant }, r.damage.items);
+        try expectWholePixels(&s, r, reference);
+    }
 }

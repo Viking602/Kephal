@@ -44,6 +44,26 @@ pub const VkScissor = extern struct {
     pub fn empty(a: VkScissor) bool {
         return a.left >= a.right or a.top >= a.bottom;
     }
+    fn combine(a: VkScissor, b: VkScissor) VkScissor {
+        return .{ .left = @min(a.left, b.left), .top = @min(a.top, b.top), .right = @max(a.right, b.right), .bottom = @max(a.bottom, b.bottom) };
+    }
+    fn enclosing(boxes: []const VkScissor, limit: VkScissor) VkScissor {
+        var bounds = std.mem.zeroes(VkScissor);
+        for (boxes) |box| {
+            const clipped = box.intersect(limit);
+            if (!clipped.empty()) bounds = if (bounds.empty()) clipped else bounds.combine(clipped);
+        }
+        return bounds;
+    }
+    // hit is the nonempty intersection to remove. The strips are disjoint.
+    pub fn outside(a: VkScissor, hit: VkScissor) [4]VkScissor {
+        return .{
+            .{ .left = a.left, .right = a.right, .top = a.top, .bottom = hit.top },
+            .{ .left = a.left, .right = a.right, .top = hit.bottom, .bottom = a.bottom },
+            .{ .left = a.left, .right = hit.left, .top = hit.top, .bottom = hit.bottom },
+            .{ .left = hit.right, .right = a.right, .top = hit.top, .bottom = hit.bottom },
+        };
+    }
     fn rect(a: VkScissor) vk.VkRect2D {
         return .{
             .offset = .{ .x = a.left, .y = a.top },
@@ -101,7 +121,60 @@ pub fn slice(comptime T: type, ptr: ?[*]const T, n: usize) ![]const T {
     return (ptr orelse return error.NullData)[0..n];
 }
 
+pub const retained_sample: u32 = 16;
+pub const uniform_sample: u32 = 32;
 pub const Renderer = struct {
+    const PresentImage = struct {
+        rects: [8]VkScissor = undefined,
+        count: u8 = 0,
+        full: bool = true,
+
+        fn add(state: *PresentImage, box: VkScissor) void {
+            if (state.full or box.empty()) return;
+            var merged = box;
+            var i: usize = 0;
+            while (i < state.count) {
+                const other = state.rects[i];
+                if (merged.left > other.right +| 16 or other.left > merged.right +| 16 or
+                    merged.top > other.bottom +| 16 or other.top > merged.bottom +| 16)
+                {
+                    i += 1;
+                    continue;
+                }
+                merged = merged.combine(other);
+                state.count -= 1;
+                state.rects[i] = state.rects[state.count];
+                i = 0;
+            }
+            if (state.count == state.rects.len) {
+                for (state.rects) |other| merged = merged.combine(other);
+                state.count = 0;
+            }
+            state.rects[state.count] = merged;
+            state.count += 1;
+        }
+
+        // Clip the same list for the transfer and the presentation engine.
+        pub fn copyTo(state: *const PresentImage, r: *Renderer, im: *Image, shown: *[8]vk.VkRectLayerKHR) ![]const vk.VkRectLayerKHR {
+            std.debug.assert(!state.full);
+            const surface = r.resources.surfaceImage();
+            const visible = VkScissor.full(@min(surface.width, im.width), @min(surface.height, im.height));
+            var boxes: [8]VkScissor = undefined;
+            var n: usize = 0;
+            for (state.rects[0..state.count]) |box| {
+                const clipped = box.intersect(visible);
+                if (clipped.empty()) continue;
+                boxes[n] = clipped;
+                const rect = clipped.rect();
+                shown[n] = .{ .offset = rect.offset, .extent = rect.extent, .layer = 0 };
+                n += 1;
+            }
+            try r.copy(surface, im, boxes[0..n]);
+            return shown[0..n];
+        }
+    };
+    const Sample = struct { key: ?u64 = null, image: Image = .{} };
+    samples: std.ArrayList(Sample) = .empty,
     backend: ext.VkBackend,
     shaders: pipes.Shaders,
     resources: res.Resources,
@@ -112,11 +185,16 @@ pub const Renderer = struct {
     present_whole: bool = true,
     present_deferred: bool = false,
     submission_id: u64 = 0,
+    queue_submissions: u64 = 0,
+    deferred_gpu_ns: u64 = 0,
+    // Each image accumulates changes until it is acquired again.
+    present_images: [16]PresentImage = @splat(.{}),
     measured: ?usize = null,
     stats: FrameStats,
     current: FrameStats,
     damage: std.ArrayList(VkScissor) = .empty,
     fragments: std.ArrayList(VkScissor) = .empty,
+    copy_regions: std.ArrayList(vk.VkImageCopy) = .empty,
 
     pub fn open(surface: ?zui.Surface, w: u32, h: u32, scale: f32) !*Renderer {
         var backend = try ext.VkBackend.open(surface, w, h, scale);
@@ -144,11 +222,14 @@ pub const Renderer = struct {
     pub fn close(r: *Renderer) void {
         r.backend.target.settle();
         _ = r.backend.device.d.vkDeviceWaitIdle(r.backend.device.handle);
+        for (r.samples.items) |*sample| sample.image.destroy(r.backend.device);
+        r.samples.deinit(alloc);
         r.resources.deinit();
         r.shaders.deinit();
         r.backend.close();
         r.damage.deinit(alloc);
         r.fragments.deinit(alloc);
+        r.copy_regions.deinit(alloc);
         alloc.destroy(r);
     }
     fn validExtent(b: *const ext.VkBackend, w: u32, h: u32) bool {
@@ -160,7 +241,15 @@ pub const Renderer = struct {
         if (w != r.backend.target.width or h != r.backend.target.height) r.invalidate();
         if (r.backend.canvas) |c| c.resize(.{ .width = w, .height = h, .scale = scale }) else r.backend.target.resize(w, h);
     }
+    pub fn reserveSamples(r: *Renderer, count: usize) !void {
+        if (r.samples.items.len >= count) return;
+        const old = r.samples.items.len;
+        try r.samples.resize(alloc, count);
+        @memset(r.samples.items[old..], .{});
+    }
     fn invalidate(r: *Renderer) void {
+        for (r.samples.items) |*sample| sample.key = null;
+        r.present_images = @splat(.{});
         r.valid_surface = false;
         r.valid_backdrop = false;
         r.present_whole = true;
@@ -171,7 +260,8 @@ pub const Renderer = struct {
             const t = r.backend.target;
             const s = &t.slots[idx];
             if (s.pending and t.device.d.vkWaitForFences(t.device.handle, 1, &s.fence, 1, if (wait) std.math.maxInt(u64) else 0) != vk.VK_SUCCESS) return 0;
-            r.stats.gpu_ns = r.backend.time(idx, wait) orelse return 0;
+            r.stats.gpu_ns = (r.backend.time(idx, wait) orelse return 0) + r.deferred_gpu_ns;
+            r.deferred_gpu_ns = 0;
             r.measured = null;
         }
         return r.stats.gpu_ns;
@@ -184,6 +274,7 @@ pub const Renderer = struct {
         r.cb = try r.backend.commands();
         errdefer r.abandon();
         try r.resources.begin(&r.backend);
+        r.copy_regions.clearRetainingCapacity();
         r.current = std.mem.zeroes(FrameStats);
         r.current.adapter_name = r.stats.adapter_name;
     }
@@ -236,19 +327,30 @@ pub const Renderer = struct {
         return if (im.layout == res.read) im.view else r.resources.dummy.view;
     }
 
-    fn sceneSet(r: *Renderer, list: *const VkDrawList) !vk.VkDescriptorSet {
+    fn sceneBuffers(r: *Renderer, list: *const VkDrawList) ![2]Buf {
         const limits = r.backend.props.limits;
         const instances = try slice(u8, list.instances, @as(usize, list.instance_count) * @sizeOf(Instance));
         const stops = std.mem.sliceAsBytes(try slice(f32, list.stops, list.stop_float_count));
         if (@max(instances.len, stops.len) > limits.maxStorageBufferRange) return error.StorageRange;
         const s = r.resources.slot();
         const alignment: usize = @intCast(limits.minStorageBufferOffsetAlignment);
-        const buffers = [_]Buf{
+        return .{
             .{ .binding = 0, .info = try s.upload(r.backend.device, instances, alignment) },
             .{ .binding = 4, .info = try s.upload(r.backend.device, stops, alignment) },
         };
+    }
+    fn sceneSet(r: *Renderer, list: *const VkDrawList, buffers: *const [2]Buf, view_handle: vk.VkImageView) !vk.VkDescriptorSet {
+        const views = [_]vk.VkImageView{ try r.view(list.mask_atlas), try r.view(list.color_atlas), view_handle };
+        const key = [9]u64{
+            @intFromPtr(buffers[0].info.buffer), buffers[0].info.offset, buffers[0].info.range,
+            @intFromPtr(buffers[1].info.buffer), buffers[1].info.offset, buffers[1].info.range,
+            @intFromPtr(views[0]),               @intFromPtr(views[1]),  @intFromPtr(view_handle),
+        };
+        const sets = &r.resources.slot().scene_sets;
+        if (sets.get(key)) |desc| return desc;
         const desc = try r.set(r.shaders.set_layouts[0]);
-        r.writeSet(desc, 1, &.{ try r.view(list.mask_atlas), try r.view(list.color_atlas), r.backdropView() }, &buffers, vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        r.writeSet(desc, 1, &views, buffers, vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        try sets.put(alloc, key, desc);
         return desc;
     }
     fn batchSet(r: *Renderer, b: *const VkBatch) !vk.VkDescriptorSet {
@@ -272,7 +374,7 @@ pub const Renderer = struct {
         return desc;
     }
 
-    fn rendering(r: *Renderer, im: *Image, w: u32, h: u32, load_op: vk.VkAttachmentLoadOp, clear: [4]f32) void {
+    fn rendering(r: *Renderer, im: *Image, area: VkScissor, load_op: vk.VkAttachmentLoadOp, clear: [4]f32) void {
         const d = &r.backend.device.d;
         const att = vk.VkRenderingAttachmentInfo{
             .sType = vk.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -284,16 +386,16 @@ pub const Renderer = struct {
         };
         d.vkCmdBeginRendering(r.cb, &.{
             .sType = vk.VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .renderArea = .{ .extent = .{ .width = w, .height = h } },
+            .renderArea = area.rect(),
             .layerCount = 1,
             .colorAttachmentCount = 1,
             .pColorAttachments = &att,
         });
         d.vkCmdSetViewport(r.cb, 0, 1, &.{ .width = @floatFromInt(im.width), .height = @floatFromInt(im.height), .maxDepth = 1 });
     }
-    fn mainRendering(r: *Renderer, im: *Image, list: *const VkDrawList, desc: vk.VkDescriptorSet, mode: ClearMode) !void {
+    fn mainRendering(r: *Renderer, im: *Image, list: *const VkDrawList, desc: vk.VkDescriptorSet, area: VkScissor, clear: bool) !void {
         try res.move(r.backend.target, im, res.color);
-        r.rendering(im, list.width, list.height, if (mode == .clear_whole) vk.VK_ATTACHMENT_LOAD_OP_CLEAR else vk.VK_ATTACHMENT_LOAD_OP_LOAD, list.clear_rgba);
+        r.rendering(im, area, if (clear) vk.VK_ATTACHMENT_LOAD_OP_CLEAR else vk.VK_ATTACHMENT_LOAD_OP_LOAD, list.clear_rgba);
         const globals = [4]f32{ @floatFromInt(list.width), @floatFromInt(list.height), 0, 0 };
         r.backend.device.d.vkCmdPushConstants(r.cb, r.shaders.main_layout, pipes.stages, 0, 16, &globals);
         r.bind(r.shaders.main_layout, 0, desc);
@@ -305,7 +407,7 @@ pub const Renderer = struct {
         const desc = try r.set(r.shaders.pass_set_layout);
         r.writeSet(desc, 0, &.{from.view}, &.{}, 0);
         try res.move(r.backend.target, to, res.color);
-        r.rendering(to, w, h, vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, @splat(0));
+        r.rendering(to, VkScissor.full(w, h), vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, @splat(0));
         d.vkCmdSetScissor(r.cb, 0, 1, &VkScissor.full(w, h).rect());
         d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         r.bind(r.shaders.pass_layout, 0, desc);
@@ -317,11 +419,16 @@ pub const Renderer = struct {
     }
     fn readBackdrop(r: *Renderer, target: *Image, bk: *const VkBackdrop) !void {
         const pair = &r.resources.backdrop;
+        try r.resources.fitPair(pair, bk.width, bk.height, true);
         try r.pass(target, &pair[0], bk.width, bk.height, &bk.down, r.shaders.down_pipe);
         if (bk.has_blur != 0) {
             try r.pass(&pair[0], &pair[1], bk.width, bk.height, &bk.blur_h, r.shaders.blur_pipe);
             try r.pass(&pair[1], &pair[0], bk.width, bk.height, &bk.blur_v, r.shaders.blur_pipe);
         }
+    }
+    fn retainedSample(r: *Renderer, b: *const VkBatch) ?*Sample {
+        if (b.flags & retained_sample == 0 or b.shader_textures[0] >= r.samples.items.len) return null;
+        return &r.samples.items[b.shader_textures[0]];
     }
     pub fn uploadImage(r: *Renderer, old: u64, width: u32, height: u32, format: u32, rect: UploadRect, bytes: []const u8, stride: usize) !u64 {
         if (r.cb == null) return error.NoFrame;
@@ -349,39 +456,34 @@ pub const Renderer = struct {
 
     fn drawBuilt(r: *Renderer, im: *Image, list: *const VkDrawList, areas: []const VkScissor, mode: ClearMode, foreground: bool) !void {
         if (im.width != list.width or im.height != list.height) return error.ExtentMismatch;
-        if (areas.len == 0) return;
+        const full = VkScissor.full(list.width, list.height);
+        const render_area = if (mode == .clear_whole) full else VkScissor.enclosing(areas, full);
+        if (render_area.empty()) return;
         r.drawing = im.handle;
         defer r.drawing = null;
         const backdrops = try slice(VkBackdrop, list.backdrops, list.backdrop_count);
         const batches = try slice(VkBatch, list.batches, list.batch_count);
         const uniforms = try slice(u8, list.uniform_data, list.uniform_data_len);
-        var w: u32 = 0;
-        var h: u32 = 0;
-        for (backdrops) |bk| {
-            if (!validExtent(&r.backend, bk.width, bk.height)) return error.InvalidBackdrop;
-            w = @max(w, bk.width);
-            h = @max(h, bk.height);
-        }
-        if (w != 0) {
-            try r.resources.fitPair(&r.resources.backdrop, w, h, true);
-            try res.move(r.backend.target, &r.resources.backdrop[0], res.read);
-        }
-        const scene = try r.sceneSet(list);
+        const buffers = try r.sceneBuffers(list);
+        var scene = try r.sceneSet(list, &buffers, r.backdropView());
         const d = &r.backend.device.d;
-        try r.mainRendering(im, list, scene, mode);
+        const clear = mode == .clear_whole or (mode == .clear_areas and areas.len == 1);
+        try r.mainRendering(im, list, scene, render_area, clear);
         var rendering_active = true;
         defer if (rendering_active) d.vkCmdEndRendering(r.cb);
-        if (mode == .clear_areas) {
+        if (mode == .clear_areas and !clear) {
             const att = vk.VkClearAttachment{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .clearValue = .{ .color = .{ .float32 = list.clear_rgba } } };
-            for (areas) |a| r.backend.extra.vkCmdClearAttachments(r.cb, 1, &att, 1, &.{ .rect = a.rect(), .layerCount = 1 });
+            for (areas) |a| {
+                const clipped = a.intersect(render_area);
+                if (!clipped.empty()) r.backend.extra.vkCmdClearAttachments(r.cb, 1, &att, 1, &.{ .rect = clipped.rect(), .layerCount = 1 });
+            }
         }
-        const full = VkScissor.full(list.width, list.height);
         const partial = areas.len != 1 or !std.meta.eql(areas[0], full);
         var pipeline: vk.VkPipeline = null;
         var prev_set: vk.VkDescriptorSet = null;
         var prev_scissor = std.mem.zeroes(VkScissor);
         for (batches) |*b| {
-            var sc = b.scissor.intersect(full);
+            var sc = b.scissor.intersect(render_area);
             if (partial and !b.bounds.empty()) sc = sc.intersect(b.bounds);
             if (b.count == 0 or sc.empty()) continue;
             for (areas) |a| {
@@ -390,14 +492,39 @@ pub const Renderer = struct {
             if (b.start > list.instance_count or b.count > list.instance_count - b.start) return error.InstanceRange;
             if (b.backdrop_index != 0) {
                 if (foreground or b.backdrop_index > backdrops.len) return error.InvalidBackdrop;
-                d.vkCmdEndRendering(r.cb);
-                rendering_active = false;
-                try r.readBackdrop(im, &backdrops[b.backdrop_index - 1]);
-                try r.mainRendering(im, list, scene, .load_keep);
-                rendering_active = true;
-                pipeline = null;
-                prev_set = null;
-                prev_scissor = std.mem.zeroes(VkScissor);
+                const bk = &backdrops[b.backdrop_index - 1];
+                if (!validExtent(&r.backend, bk.width, bk.height)) return error.InvalidBackdrop;
+                const sample = r.retainedSample(b);
+                if (sample == null or sample.?.key != b.shader_textures[1]) {
+                    d.vkCmdEndRendering(r.cb);
+                    rendering_active = false;
+                    if (sample) |slot| {
+                        try r.resources.fit(&slot.image, bk.width, bk.height, res.retained);
+                        if (b.flags & uniform_sample != 0) {
+                            try res.move(r.backend.target, &slot.image, res.dst);
+                            d.vkCmdClearColorImage(r.cb, slot.image.handle, res.dst, &.{ .float32 = @bitCast(b.shader_textures[2..4].*) }, 1, &res.range);
+                            try res.move(r.backend.target, &slot.image, res.read);
+                        } else if (bk.has_blur == 0) {
+                            try r.pass(im, &slot.image, bk.width, bk.height, &bk.down, r.shaders.down_pipe);
+                        } else {
+                            const pair = &r.resources.backdrop;
+                            try r.resources.fitPair(pair, bk.width, bk.height, true);
+                            try r.pass(im, &pair[0], bk.width, bk.height, &bk.down, r.shaders.down_pipe);
+                            try r.pass(&pair[0], &pair[1], bk.width, bk.height, &bk.blur_h, r.shaders.blur_pipe);
+                            try r.pass(&pair[1], &slot.image, bk.width, bk.height, &bk.blur_v, r.shaders.blur_pipe);
+                        }
+                        slot.key = b.shader_textures[1];
+                    } else {
+                        try r.readBackdrop(im, bk);
+                        scene = try r.sceneSet(list, &buffers, r.backdropView());
+                    }
+                    try r.mainRendering(im, list, scene, render_area, false);
+                    rendering_active = true;
+                    pipeline = null;
+                    prev_set = null;
+                    prev_scissor = std.mem.zeroes(VkScissor);
+                }
+                r.bind(r.shaders.main_layout, 0, if (sample) |slot| try r.sceneSet(list, &buffers, slot.image.view) else scene);
             }
             const p = if (b.effect_id != 0) r.shaders.effects.get(b.effect_id) orelse return error.UnknownEffect else try r.shaders.get(.{
                 .classes = b.classes,
@@ -434,6 +561,7 @@ pub const Renderer = struct {
         try r.drawBuilt(im, list, &.{VkScissor.full(im.width, im.height)}, .clear_whole, false);
         try res.move(r.backend.target, im, res.read);
         r.resources.textures.getPtr(handle).?.revision +%= 1;
+        r.resources.textures.getPtr(handle).?.clip_key = null;
         return handle;
     }
 
@@ -454,13 +582,7 @@ pub const Renderer = struct {
                     const hit = a.intersect(existing);
                     if (hit.empty()) continue;
                     _ = f.swapRemove(i);
-                    const pieces = [_]VkScissor{
-                        .{ .left = a.left, .right = a.right, .top = a.top, .bottom = hit.top },
-                        .{ .left = a.left, .right = a.right, .top = hit.bottom, .bottom = a.bottom },
-                        .{ .left = a.left, .right = hit.left, .top = hit.top, .bottom = hit.bottom },
-                        .{ .left = hit.right, .right = a.right, .top = hit.top, .bottom = hit.bottom },
-                    };
-                    for (pieces) |piece| if (!piece.empty()) {
+                    for (a.outside(hit)) |piece| if (!piece.empty()) {
                         try f.append(alloc, piece);
                     };
                 }
@@ -471,11 +593,12 @@ pub const Renderer = struct {
     }
     fn copy(r: *Renderer, from: *Image, to: *Image, boxes: []const VkScissor) !void {
         if (boxes.len == 0) return;
+        try r.copy_regions.resize(alloc, boxes.len);
         try res.move(r.backend.target, from, res.src);
         try res.move(r.backend.target, to, res.dst);
-        for (boxes) |a| {
+        for (boxes, r.copy_regions.items) |a, *region| {
             const offset = vk.VkOffset3D{ .x = a.left, .y = a.top };
-            r.backend.device.d.vkCmdCopyImage(r.cb, from.handle, res.src, to.handle, res.dst, 1, &.{
+            region.* = .{
                 .srcSubresource = res.layers,
                 .dstSubresource = res.layers,
                 .srcOffset = offset,
@@ -485,11 +608,59 @@ pub const Renderer = struct {
                     .height = @intCast(a.bottom - a.top),
                     .depth = 1,
                 },
-            });
+            };
         }
+        r.backend.device.d.vkCmdCopyImage(r.cb, from.handle, res.src, to.handle, res.dst, @intCast(boxes.len), r.copy_regions.items.ptr);
+    }
+
+    fn presentCanvas(r: *Renderer, acquired: ext.VkBackend.Acquired) !void {
+        const t = r.backend.target;
+        if (acquired == .rebuilt) r.present_images = @splat(.{});
+        const index = t.current.?;
+        if (index >= r.present_images.len or t.tapping or t.exports.len != 0) {
+            r.present_images = @splat(.{});
+            t.whole = true;
+            return t.present();
+        }
+        const im = &t.frames[index];
+        const state = &r.present_images[index];
+        if (state.full or im.layout == vk.VK_IMAGE_LAYOUT_UNDEFINED) {
+            t.whole = true;
+            try t.present();
+        } else {
+            var shown: [8]vk.VkRectLayerKHR = undefined;
+            const rects = try state.copyTo(r, im, &shown);
+            try res.move(t, im, vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+            try r.backend.presentCopied(rects);
+        }
+        state.* = .{ .full = false };
     }
 
     pub fn submitFrame(r: *Renderer, mode: u32, prefix: ?*const VkDrawList, suffix: ?*const VkDrawList, boxes: []const VkScissor, present: bool) !void {
+        return r.submit(mode, mode, prefix, suffix, boxes, present);
+    }
+
+    pub fn submitPartial(r: *Renderer, reported_mode: u32, scene: *const VkDrawList, boxes: []const VkScissor, present: bool) !void {
+        return r.submit(1, reported_mode, scene, null, boxes, present);
+    }
+
+    // The scene compares the captured prefix with the newly frozen prefix.
+    // Rebuild just those pixels before the next suffix-only restore.
+    pub fn repairBackdrop(r: *Renderer, prefix: *const VkDrawList, boxes: []const VkScissor) !void {
+        if (r.cb == null) return error.NoFrame;
+        const areas = try r.dirty(boxes, VkScissor.full(prefix.width, prefix.height));
+        try r.drawBuilt(&r.resources.backdrop_image, prefix, areas, .clear_areas, false);
+    }
+
+    // The scene has established that every restored rectangle is current.
+    pub fn submitFrozen(r: *Renderer, reported_mode: u32, suffix: *const VkDrawList, areas: []const VkScissor, entirely_valid: bool, present: bool) !void {
+        if (r.cb == null) return error.NoFrame;
+        r.valid_backdrop = true;
+        try r.submit(3, reported_mode, null, suffix, areas, present);
+        r.valid_backdrop = entirely_valid;
+    }
+
+    fn submit(r: *Renderer, mode: u32, reported_mode: u32, prefix: ?*const VkDrawList, suffix: ?*const VkDrawList, boxes: []const VkScissor, present: bool) !void {
         r.present_deferred = false;
         if (r.cb == null) return error.NoFrame;
         errdefer if (r.cb != null) r.abandon();
@@ -509,7 +680,10 @@ pub const Renderer = struct {
                 if (mode == 2) {
                     try r.resources.fit(backdrop_image, t.width, t.height, res.retained);
                     try r.drawBuilt(backdrop_image, prefix orelse return error.MissingList, areas, .clear_whole, false);
-                } else if (!r.valid_backdrop) return error.MissingBackdrop;
+                } else {
+                    if (!r.valid_backdrop) return error.MissingBackdrop;
+                    if (prefix) |list| try r.drawBuilt(backdrop_image, list, areas, .clear_areas, false);
+                }
                 try r.copy(backdrop_image, surface_image, areas);
                 if (suffix) |list| if (list.batch_count > 0) try r.drawBuilt(surface_image, list, areas, .load_keep, true);
                 r.valid_backdrop = true;
@@ -517,29 +691,45 @@ pub const Renderer = struct {
             else => return error.InvalidMode,
         }
         r.valid_surface = true;
+        for (&r.present_images) |*image| {
+            if (image.full) continue;
+            if (areas.len == 1 and std.meta.eql(areas[0], full[0])) {
+                image.full = true;
+            } else for (areas) |box| image.add(box);
+        }
         const acquired = if (present) try r.backend.acquire() else ext.VkBackend.Acquired.busy;
         if (acquired != .busy) {
-            t.damaged = 0;
-            t.whole = r.present_whole or acquired == .rebuilt or mode == 0 or mode == 2;
-            const frame = t.frames[t.current.?];
-            const visible = VkScissor.full(frame.width, frame.height);
-            for (areas) |area| {
-                const a = area.intersect(visible);
-                if (!a.empty()) t.addDamage(.{ a.left, a.top, a.right, a.bottom });
-            }
-            try t.present();
+            try r.presentCanvas(acquired);
             r.present_whole = false;
         } else {
             try t.send();
             r.present_whole = true;
         }
         r.cb = null;
+        r.queue_submissions +%= 1;
         r.submission_id +%= 1;
-        r.current.mode = mode;
+        r.current.mode = reported_mode;
         r.stats = r.current;
         r.measured = t.slot;
         r.present_deferred = present and acquired == .busy;
-        if (r.present_deferred) return error.SwapchainBusy;
+    }
+
+    /// Acquiring may fail after the offscreen render was submitted. Keep a
+    /// command buffer for the eventual copy so busy polls submit no GPU work.
+    pub fn retryPresent(r: *Renderer) !bool {
+        if (!r.present_deferred) return true;
+        const offscreen_ns = r.gpuTime(true);
+        r.cb = try r.backend.commands();
+        defer r.cb = null;
+        const acquired = try r.backend.acquire();
+        if (acquired == .busy) return false;
+        try r.presentCanvas(acquired);
+        r.queue_submissions +%= 1;
+        r.deferred_gpu_ns = offscreen_ns;
+        r.measured = r.backend.target.slot;
+        r.present_deferred = false;
+        r.present_whole = false;
+        return true;
     }
 
     pub fn readback(r: *Renderer, out: []u8, stride: usize) !void {
@@ -574,4 +764,26 @@ pub const Renderer = struct {
 
 test {
     _ = @import("vk_tests.zig");
+}
+
+test "damage bounds clip empty rectangles and compact over-budget presentation histories" {
+    const limit = VkScissor.full(80, 60);
+    const clipped = VkScissor.enclosing(&.{
+        .{ .left = -4, .right = 5, .top = 18, .bottom = 30 },
+        .{ .left = 18, .right = 32, .top = 50, .bottom = 93 },
+        .{ .left = 92, .right = 96, .top = 2, .bottom = 4 },
+    }, limit);
+    try std.testing.expectEqual(VkScissor{ .left = 0, .right = 32, .top = 18, .bottom = 60 }, clipped);
+    var state = Renderer.PresentImage{ .full = false };
+    for (0..8) |i| {
+        const x: i32 = @intCast(i * 32);
+        state.add(.{ .left = x, .right = x + 8, .top = 0, .bottom = 8 });
+    }
+    try std.testing.expectEqual(8, state.count);
+    state.add(.{ .left = 24, .right = 26, .top = 0, .bottom = 8 });
+    try std.testing.expectEqual(7, state.count);
+    state.add(.{ .left = 256, .right = 264, .top = 0, .bottom = 8 });
+    state.add(.{ .left = 288, .right = 296, .top = 0, .bottom = 8 });
+    try std.testing.expectEqual(1, state.count);
+    try std.testing.expectEqual(VkScissor.full(296, 8), state.rects[0]);
 }

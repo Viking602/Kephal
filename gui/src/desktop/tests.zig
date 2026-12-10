@@ -141,7 +141,7 @@ test "GUI and CLI, bottom terminal and changes route to distinct island surfaces
     _ = try f.frame();
     try t.expect(!d.pane.terminal.hide_header);
     const island = d.work.workspace_rect;
-    try t.expectEqual(island.inset(.all(1)).inset(.{ .top = 43 + 36 }).inset(.all(8)), d.pane.terminal.viewport);
+    try t.expectEqual(island.inset(.all(1)).inset(.{ .top = 42 + 36 }).inset(.all(8)), d.pane.terminal.viewport);
     var island_blurs: usize = 0;
     for (d.c.scene.items.items) |item| {
         if (item.effect != 2) continue;
@@ -173,11 +173,12 @@ test "Full integrated Settings modal 0-FPS occlusion + RTX 5070 backdrop hit" {
     var f = try Fixture.init();
     defer f.deinit();
     f.d.bind(null);
+    f.d.store.connected = true;
     try f.d.store.select("p", "t");
     const json = "{\"Projects\":[{\"ID\":\"p\"}],\"Threads\":[{\"ID\":\"t\",\"ProjectID\":\"p\",\"Runtime\":\"codex\"}],\"Runs\":[{\"ID\":\"r\",\"ThreadID\":\"t\",\"State\":\"running\"}]}";
     try f.d.store.applySnapshot(try root.app.protocol.parse(root.app.protocol.Snapshot, t.allocator, json), "t");
     _ = try f.frame();
-    try t.expect(f.d.c.scheduler.frameRequested());
+    try t.expect(f.d.frameRequested());
     try f.key(0xbc, true);
     _ = try f.frame();
     try f.settle();
@@ -194,9 +195,10 @@ test "Full integrated Settings modal 0-FPS occlusion + RTX 5070 backdrop hit" {
     try f.settle();
     try t.expectEqual(paused, f.d.c.workbench_time);
     try t.expect(!f.d.frameRequested());
+    try t.expect(f.d.c.next_wake_at == 0);
     try f.key(27, false);
     _ = try f.frame();
-    try t.expect(f.d.c.scheduler.frameRequested());
+    try t.expect(f.d.frameRequested());
     try t.expect(f.d.c.workbench_time > paused);
 }
 test "Global keyboard shortcuts & Theme Wave transition" {
@@ -305,6 +307,30 @@ fn expectStream(d: *D, method: []const u8, params: anytype) !void {
     const expected = try std.json.Stringify.valueAlloc(t.allocator, params, .{});
     defer t.allocator.free(expected);
     try t.expectEqualStrings(expected, req.params_json);
+}
+
+test "bound Tern, GitHub issue and media permission controls enqueue the daemon wire payloads" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try d.store.select("p", "t");
+    d.bind(null);
+    d.prefs.value.LastRuntime = "claude";
+    d.studio.tern.on_launch.?(d.studio.action_context, .{ .agent_kind = "pi", .initial_prompt = "Review the change", .parent_id = "pane", .extra_args = "" });
+    _ = try expectRequest(&d, "tern.spawn", .{ .project_id = "p", .agent_kind = "pi", .initial_prompt = "Review the change" });
+    d.pane.git.hub_state = .closed;
+    d.pane.git.selected_item = .{ .kind = .issues, .number = 73 };
+    try d.pane.git.hub_search.setText("regression");
+    d.pane.git.reopen_issue.?(d.pane.sink.context, 73);
+    const reopened = try expectRequest(&d, "github.issue.state", .{ .ProjectID = "p", .ThreadID = "t", .Number = 73, .Action = "reopen" });
+    try reply(&d, reopened, "github.issue.state", "{}", "{\"OK\":true}");
+    _ = try expectRequest(&d, "github.issue.list", .{ .ProjectID = "p", .ThreadID = "t", .State = "closed", .Query = "regression" });
+    _ = try expectRequest(&d, "github.issue.detail", .{ .ProjectID = "p", .ThreadID = "t", .Number = 73 });
+    d.pane.browser.remember_media.?(d.pane.sink.context, .{ .tab_id = 7, .request_id = 203, .allow = true, .persist = true });
+    _ = try expectRequest(&d, "browser.permission", .{ .tab_id = 7, .id = 203, .allow = true, .persist = true });
+    d.pane.sink.emit(.{ .browser_permission_reply = .{ .tab_id = 7, .request_id = 204, .allow = true } });
+    _ = try expectRequest(&d, "browser.permission", .{ .tab_id = 7, .id = 204, .allow = true, .persist = false });
 }
 
 // Feed a daemon response through the same two consumers used by the UI thread.

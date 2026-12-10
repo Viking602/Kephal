@@ -5,6 +5,7 @@ const ui = @import("ui");
 const rich = @import("rich");
 const md = rich.markdown;
 const syntax = rich.syntax;
+const tr = ws.tr;
 const ws = @import("mod.zig");
 const w = ui.widgets;
 const C = w.UiContext;
@@ -79,21 +80,97 @@ fn alertLabel(lang: ws.Language, alert: md.Alert) []const u8 {
     };
 }
 
-fn flattenSpans(a: std.mem.Allocator, doc: *const md.Document, range: md.Range) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (range.slice(doc.spans)) |span| {
-        switch (span.kind) {
-            .soft_break => try out.append(a, ' '),
-            .hard_break => try out.append(a, '\n'),
-            .code => {
-                try out.append(a, '`');
-                try out.appendSlice(a, doc.text(span.text));
-                try out.append(a, '`');
-            },
-            else => try out.appendSlice(a, doc.text(span.text)),
+const body_px: f32 = 13.5;
+const leading: f32 = 1.68;
+
+fn renderParagraph(c: *C, runs: []const ui.text.InlineSpan, area: Rect, top: f32, line_h: f32, clip: ?Rect) !f32 {
+    if (runs.len == 0) return 0;
+    var paragraph = try c.text.shapeInline(runs);
+    defer paragraph.deinit();
+    const stops = paragraph.data.stops.items;
+    const cells = paragraph.data.cells.items;
+    var first: usize = 0;
+    var run_index: usize = 0;
+    var run_start: usize = 0;
+    var row_runs: std.ArrayList(ui.text.InlineSpan) = .empty;
+    var y = top;
+    while (first < stops.len) {
+        var end = first;
+        var legal = first;
+        var width: f32 = 0;
+        while (end < stops.len) {
+            const stop = stops[end];
+            const last = cells[stop.last];
+            width += (last.x + last.g.advance - cells[stop.first].x) * (stop.right - stop.left);
+            if (width > area.w * c.scale and end > first) break;
+            end += 1;
+            if (stop.legal) legal = end;
         }
+        if (end < stops.len and legal > first) end = legal;
+        if (clip) |visible| if (y + line_h > visible.y and y < visible.bottom()) {
+            const lo = stops[first].from;
+            const hi = stops[end - 1].to;
+            while (run_start + runs[run_index].text.len <= lo) {
+                run_start += runs[run_index].text.len;
+                run_index += 1;
+            }
+            row_runs.clearRetainingCapacity();
+            var start = run_start;
+            for (runs[run_index..]) |run| {
+                if (start >= hi) break;
+                var part = run;
+                part.text = run.text[lo -| start..@min(run.text.len, hi - start)];
+                try row_runs.append(c.temp(), part);
+                start += run.text.len;
+            }
+            var line = try c.text.shapeInline(row_runs.items);
+            defer line.deinit();
+            const baseline = (y + line_h * 0.5) * c.scale + (line.ascent - line.descent) * 0.5;
+            var offset: usize = 0;
+            for (row_runs.items) |run| {
+                if (run.spec.mono) {
+                    const spans = try line.selectionRects(c.temp(), offset, offset + run.text.len);
+                    for (spans) |span| {
+                        try c.box(rect(area.x + span[0] / c.scale - 1, y + 2, span[2] / c.scale + 2, line_h - 4), 4, c.palette.code_bg);
+                    }
+                }
+                offset += run.text.len;
+            }
+            try line.emit(c.scene, area.x * c.scale, baseline, c.palette.text);
+        };
+        first = end;
+        y += line_h;
     }
-    return out.items;
+    return y - top;
+}
+
+/// A null clip measures the same shaped runs used during painting.
+fn renderSpans(c: *C, doc: *const md.Document, range: md.Range, area: Rect, clip: ?Rect, px: f32, weight: ui.text.FontWeight, color: Color) !f32 {
+    if (area.w <= 0) return 0;
+    var runs: std.ArrayList(ui.text.InlineSpan) = .empty;
+    var y = area.y;
+    const line_h = px * leading;
+    for (range.slice(doc.spans)) |span| {
+        if (span.kind == .hard_break) {
+            y += @max(line_h, try renderParagraph(c, runs.items, area, y, line_h, clip));
+            runs.clearRetainingCapacity();
+            continue;
+        }
+        const bytes = if (span.kind == .soft_break) " " else doc.text(span.text);
+        if (bytes.len == 0) continue;
+        const code = span.kind == .code;
+        try runs.append(c.temp(), .{
+            .text = bytes,
+            .spec = .{
+                .px = px * c.scale,
+                .weight = if (span.style.strong or span.kind == .strong) .bold else weight,
+                .italic = span.style.emphasis or span.kind == .emphasis,
+                .mono = code,
+            },
+            .color = if (span.url != null or span.kind == .link) c.palette.accent else if (code) c.palette.inline_code_fg else color,
+        });
+    }
+    return y - area.y + try renderParagraph(c, runs.items, area, y, line_h, clip);
 }
 
 fn paintWrapped(c: *C, clip: Rect, x: f32, y: f32, max_w: f32, bytes: []const u8, spec: ui.text.FontSpec, color: Color) !f32 {
@@ -109,10 +186,28 @@ fn paintWrapped(c: *C, clip: Rect, x: f32, y: f32, max_w: f32, bytes: []const u8
     return h;
 }
 
+const Diagram = @import("mermaid_native.zig").Layout;
+pub const DiagramCard = *const fn (?*anyopaque, *C, []const u8, Rect, u64) anyerror!?f32;
+pub const DiagramPainter = struct { context: ?*anyopaque = null, paint: ?DiagramCard = null };
+const Zoom = struct {
+    diagram: *const Diagram,
+    open: bool,
+    key: u64,
+    lang: ws.Language,
+    fn paint(c: *C, r: Rect) !void {
+        const state: *Zoom = @ptrCast(@alignCast(c.user_data.?));
+        try c.labelWeight(rect(r.x + 16, r.y + 8, r.w - 70, 28), "Mermaid", 15, .semibold, c.palette.text, false);
+        if ((try w.iconButton(c, w.childId(state.key, 5), rect(r.right() - 38, r.y + 8, 28, 28), .x, .{ .tooltip = tr(state.lang, "Close", "关闭") })).clicked) state.open = false;
+        try state.diagram.zoomed(c, r.inset(.{ .left = 16, .right = 16, .top = 44, .bottom = 16 }));
+    }
+};
 /// Paint a parsed Markdown document starting at `top_y` within horizontal bounds
 /// `[area.x, area.right()]`, culling blocks outside `[area.y, area.bottom()]`.
 /// Returns total rendered height in DIPs.
 pub fn paintDocument(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language) !f32 {
+    return paintDocumentWithDiagrams(c, area, doc, top_y, lang, .{});
+}
+pub fn paintDocumentWithDiagrams(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language, diagrams: DiagramPainter) !f32 {
     if (area.w <= 4) return 0;
     const p = c.palette;
     var y = top_y;
@@ -129,39 +224,23 @@ pub fn paintDocument(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lan
                 y += h + 20;
             },
             .heading => {
-                const text = try flattenSpans(c.temp(), doc, block.spans);
-                const px: f32 = switch (block.level) {
-                    1 => 21,
-                    2 => 17.5,
-                    3 => 15.5,
-                    4 => 14,
-                    else => 13,
-                };
-                if (y > top_y) y += if (block.level <= 2) @as(f32, 8) else 4;
-                const h = try paintWrapped(c, area, area.x, y, area.w, text, .{ .px = px, .weight = if (block.level <= 2) .bold else .semibold }, p.text);
-                y += h + 4;
-                if (block.level <= 2 and y >= area.y and y <= area.bottom()) {
-                    try c.box(rect(area.x, y, area.w, 1), 0, p.border_subtle);
-                    y += 6;
-                } else y += 2;
+                const sizes = [_]f32{ 18.225, 16.47, 14.985, 14.175, 13.5, 13.5 };
+                const px = sizes[std.math.clamp(block.level, 1, 6) - 1];
+                const h = try renderSpans(c, doc, block.spans, rect(area.x, y, area.w, 0), area, px, if (block.level == 1) w.numericWeight(650) else w.numericWeight(620), p.text);
+                y += h + 8;
             },
             .paragraph => {
-                const text = try flattenSpans(c.temp(), doc, block.spans);
-                if (text.len == 0) continue;
-                const has_only_code = block.spans.len() == 1 and doc.spans[block.spans.start].kind == .code;
-                const h = try paintWrapped(c, area, area.x, y, area.w, text, .{ .px = 13, .mono = has_only_code }, if (has_only_code) p.inline_code_fg else p.text);
-                y += h + 9;
+                const h = try renderSpans(c, doc, block.spans, rect(area.x, y, area.w, 0), area, body_px, .regular, p.text);
+                y += h + 8;
             },
             .blockquote, .alert => {
                 const accent = if (block.alert) |a| alertColor(p, a) else p.border_strong;
-                const text = try flattenSpans(c.temp(), doc, block.spans);
                 const inner_x = area.x + 14;
                 const inner_w = @max(10, area.w - 20);
                 const header_h: f32 = if (block.alert != null) 20 else 0;
-                // Measure height first so background box draws behind text
-                var layout = try c.text.layoutLines(c.temp(), text, .{ .px = 13 * c.scale }, @max(1, inner_w * c.scale), .word, false);
-                defer layout.deinit();
-                const text_h = layout.metrics.height / c.scale;
+                const inner = rect(inner_x, y + 6 + header_h, inner_w, 0);
+                const ink = if (block.alert != null) p.text else p.text_muted;
+                const text_h = try renderSpans(c, doc, block.spans, inner, null, body_px, .regular, ink);
                 const box_h = header_h + text_h + 12;
                 if (y + box_h >= area.y and y <= area.bottom()) {
                     try c.box(rect(area.x, y, area.w, box_h), 7, ui.theme.withAlpha(accent, if (block.alert != null) 0.10 else 0.06));
@@ -169,17 +248,16 @@ pub fn paintDocument(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lan
                     if (block.alert) |a| {
                         try c.labelWeight(rect(inner_x, y + 4, inner_w, 18), alertLabel(lang, a), 11.5, .semibold, accent, false);
                     }
-                    try layout.emitGlyphs(c.scene, inner_x * c.scale, (y + 6 + header_h) * c.scale, if (block.alert != null) p.text else p.text_muted);
+                    _ = try renderSpans(c, doc, block.spans, inner, area, body_px, .regular, ink);
                 }
                 y += box_h + 8;
             },
             .list_item => {
                 const indent = @min(area.w * 0.4, num(block.indent_depth) * 16);
-                const text = try flattenSpans(c.temp(), doc, block.spans);
                 const bx = area.x + indent;
                 const tx = bx + 20;
                 const tw = @max(10, area.right() - tx);
-                const h = try paintWrapped(c, area, tx, y, tw, text, .{ .px = 13 }, p.text);
+                const h = try renderSpans(c, doc, block.spans, rect(tx, y, tw, 0), area, body_px, .regular, p.text);
                 if (y + h >= area.y and y <= area.bottom()) {
                     switch (block.task) {
                         .checked => {
@@ -200,18 +278,66 @@ pub fn paintDocument(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lan
                         },
                     }
                 }
-                y += @max(18, h) + 4;
+                y += @max(18, h) + 8;
             },
             .code_block => {
                 const code = doc.text(block.raw_code);
                 const lang_name = std.mem.trim(u8, doc.text(block.language), " \t\r\n");
+                if (block.is_mermaid) {
+                    const key = std.hash.Wyhash.hash(block.raw_code.range.start, code);
+                    if (diagrams.paint) |paint| {
+                        if (try paint(diagrams.context, c, code, rect(area.x, y, area.w, area.h), key)) |height| {
+                            y += height + 8;
+                            continue;
+                        }
+                    }
+                    const source = (try c.memory(key)).flag;
+                    var diagram: Diagram = undefined;
+                    const supported = try diagram.prepare(c, code);
+                    const header = rect(area.x, y, area.w, 33);
+                    const copy = rect(header.right() - 34, y + 4, 28, 25);
+                    const track = rect(copy.x - 112, y + 4, 106, 24);
+                    if (!header.intersect(area).isEmpty()) {
+                        try c.border(header, 8, p.surface, p.code_border, 1);
+                        try c.labelWeight(header.inset(.{ .left = 10, .right = 178 }), "Mermaid", 12, .medium, p.text, false);
+                        for ([_][]const u8{ tr(lang, "Diagram", "图表"), tr(lang, "Code", "源码") }, 0..) |label, i| {
+                            const segment = rect(track.x + 2 + num(i) * 51, track.y + 2, 51, 20);
+                            const hit = try c.control(w.childId(key, i), segment, true);
+                            if (source == (i == 1) or hit.hovered) try c.box(segment, 10, p.surface_raised);
+                            try c.labelWeight(segment, label, 11, .semibold, p.text, true);
+                            if (hit.clicked) {
+                                (try c.memory(key)).flag = i == 1;
+                                c.requestFrame();
+                            }
+                        }
+                        if ((try w.iconButton(c, w.childId(key, 2), copy, .copy, .{ .tooltip = tr(lang, "Copy code", "复制代码") })).clicked) {
+                            if (c.clipboard) |cb| try cb.write(cb.context, code) else if (c.window) |win| try win.clipboardWrite(code);
+                        }
+                        if (supported and !source and track.x - header.x > 68 and (try w.iconButton(c, w.childId(key, 3), rect(track.x - 28, y + 4, 24, 24), .maximize_2, .{ .tooltip = tr(lang, "Zoom diagram", "放大图表") })).clicked) (try c.memory(w.childId(key, 4))).flag = true;
+                    }
+                    y += 33;
+                    if (supported and !source) {
+                        const plot = rect(area.x + 12, y + 7, @max(1, area.w - 24), diagram.height(@max(1, area.w - 24)));
+                        try c.border(rect(area.x, y, area.w, plot.h + 15), 8, p.code_bg, p.code_border, 1);
+                        try diagram.draw(c, plot);
+                        const zoom_id = w.childId(key, 4);
+                        var zoom = Zoom{ .diagram = &diagram, .open = (try c.memory(zoom_id)).flag, .key = key, .lang = lang };
+                        const saved = c.user_data;
+                        c.user_data = &zoom;
+                        defer c.user_data = saved;
+                        _ = try w.glassModal(c, c.viewport, c.viewport.inset(.all(28)), .{ .id = zoom_id, .open = &zoom.open, .content = Zoom.paint });
+                        (try c.memory(zoom_id)).flag = zoom.open;
+                        y += plot.h + 23;
+                        continue;
+                    }
+                }
                 const syn_lang = syntax.normalizeLanguage(lang_name);
                 var line_count: usize = 1;
                 for (code) |ch| if (ch == '\n') {
                     line_count += 1;
                 };
                 const line_h: f32 = 18;
-                const header_h: f32 = if (lang_name.len > 0) 24 else 0;
+                const header_h: f32 = if (!block.is_mermaid and lang_name.len > 0) 24 else 0;
                 const box_h = header_h + num(line_count) * line_h + 12;
                 if (y + box_h >= area.y and y <= area.bottom()) {
                     try c.border(rect(area.x, y, area.w, box_h), 8, p.code_bg, p.code_border, 1);
@@ -248,25 +374,35 @@ pub fn paintDocument(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lan
                         }
                     }
                 }
-                y += box_h + 9;
+                y += box_h + 8;
             },
             .table => {
                 const cells = block.cells.slice(doc.table_cells);
                 const col_count = @max(@as(usize, 1), block.alignments.len());
                 const row_count = @max(@as(usize, 1), block.row_count);
-                const row_h: f32 = 26;
-                const table_h = num(row_count) * row_h;
+                const col_w = area.w / num(col_count);
+                const heights = try c.temp().alloc(f32, row_count);
+                @memset(heights, 26);
+                for (cells) |cell| {
+                    if (cell.row >= row_count or cell.column >= col_count) continue;
+                    const h = try renderSpans(c, doc, cell.spans, rect(0, 0, col_w - 12, 0), null, body_px, if (cell.header) .semibold else .regular, p.text);
+                    heights[cell.row] = @max(heights[cell.row], h + 6);
+                }
+                const offsets = try c.temp().alloc(f32, row_count);
+                var table_h: f32 = 0;
+                for (heights, offsets) |h, *offset| {
+                    offset.* = table_h;
+                    table_h += h;
+                }
                 if (y + table_h >= area.y and y <= area.bottom()) {
                     try c.border(rect(area.x, y, area.w, table_h), 7, p.surface, p.border_subtle, 1);
-                    const col_w = area.w / num(col_count);
-                    try c.box(rect(area.x + 1, y + 1, area.w - 2, row_h - 1), 6, p.surface_raised);
-                    for (1..row_count) |ri| try c.box(rect(area.x, y + num(ri) * row_h, area.w, 1), 0, p.border_subtle);
+                    try c.box(rect(area.x + 1, y + 1, area.w - 2, heights[0] - 1), 6, p.surface_raised);
+                    for (offsets[1..]) |offset| try c.box(rect(area.x, y + offset, area.w, 1), 0, p.border_subtle);
                     for (1..col_count) |ci| try c.box(rect(area.x + num(ci) * col_w, y, 1, table_h), 0, p.border_subtle);
                     for (cells) |cell| {
                         if (cell.row >= row_count or cell.column >= col_count) continue;
-                        const cr = rect(area.x + num(cell.column) * col_w + 6, y + num(cell.row) * row_h, col_w - 12, row_h);
-                        const txt = if (cell.spans.len() > 0) try flattenSpans(c.temp(), doc, cell.spans) else doc.text(cell.text);
-                        try c.labelWeight(cr, txt, 12, if (cell.header) .semibold else .regular, if (cell.header) p.text else p.text_muted, false);
+                        const cr = rect(area.x + num(cell.column) * col_w + 6, y + offsets[cell.row] + 3, col_w - 12, heights[cell.row] - 6);
+                        _ = try renderSpans(c, doc, cell.spans, cr, area, body_px, if (cell.header) .semibold else .regular, if (cell.header) p.text else p.text_muted);
                     }
                 }
                 y += table_h + 10;

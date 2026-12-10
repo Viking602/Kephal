@@ -156,12 +156,7 @@ test "preference controls update the resolved material and localized rail filter
     try click(a, w.childId(m.id("language"), 0));
     try t.expectEqual(m.Language.zh_CN, h.last.?.set_language);
     try t.expectError(error.ControlNotVisible, bounds(a, m.id("settings.search")));
-    const toggle = try bounds(a, m.id("settings.search.toggle"));
-    try a.click(toggle.x + toggle.w / 2, toggle.y + toggle.h / 2);
-    try a.imeCommit("隔离");
-    try a.frame();
-    try t.expectEqual(@as(?u64, m.id("settings.search")), a.ctx.layout.focused);
-    try t.expectError(error.ControlNotVisible, bounds(a, modal.tabId(.projects)));
+    try t.expectError(error.ControlNotVisible, bounds(a, m.id("settings.search.toggle")));
     try click(a, modal.tabId(.sandbox));
     try t.expectEqual(m.SettingsTab.sandbox, h.last.?.select_tab);
 }
@@ -177,13 +172,13 @@ test "localized shell keeps the two rail groups and breadcrumb around a centered
         h.s.prefs.Language = language;
         try a.frame();
         const group_names = if (h.s.language() == .en)
-            [2]m.Str{ "App", "Agent" }
+            [2]m.Str{ "App", "Agents" }
         else
             [2]m.Str{ "应用", "Agent" };
         for (group_names) |label| try expectLabel(a, label, .{ .px = 11, .weight = .semibold });
-        try expectLabel(a, h.s.tr(.settings), .{ .px = 14.5, .weight = .semibold });
+        try expectLabel(a, h.s.tr(.settings), .{ .px = 14.5, .weight = w.numericWeight(650) });
         try expectLabel(a, h.s.tr(.settings), .{ .px = 12, .weight = .medium });
-        try expectLabel(a, h.s.tr(.general_appearance), .{ .px = 12, .weight = .medium });
+        try expectLabel(a, h.s.tr(.general_appearance), .{ .px = 12, .weight = w.numericWeight(580) });
         try expectLabel(a, h.s.tr(.general_appearance), .{ .px = 20, .weight = .bold });
         try expectLabel(a, "Esc", .{ .px = 11 });
         var previous_y: f32 = 0;
@@ -205,9 +200,14 @@ test "localized shell keeps the two rail groups and breadcrumb around a centered
     try t.expectEqual(sheet.y + 20, close.y + close.h / 2);
     const first = try bounds(a, w.childId(m.id("theme"), 0));
     const last = try bounds(a, m.id("reduce.motion"));
-    try t.expectEqual(@as(f32, 760), last.right() + 16 - first.x);
+    try t.expectEqual(@as(f32, 980), last.right() + 16 - first.x);
     try t.expectEqual(page.x + page.w / 2, (last.right() + 16 + first.x) / 2);
-    for ([_]m.SettingsTab{ .usage, .model_providers, .agents, .extensions, .about }, [_]f32{ 980, 960, 760, 760, 760 }) |tab, width| {
+    for (std.enums.values(m.SettingsTab)) |tab| {
+        const width: f32 = switch (tab) {
+            .usage => 1280,
+            .agents, .extensions => 1080,
+            else => 980,
+        };
         try t.expectEqual(width, modal.columnWidth(tab, 1600));
         try t.expectEqual(@as(f32, 452), modal.columnWidth(tab, 500));
     }
@@ -242,42 +242,59 @@ test "localized shell keeps the two rail groups and breadcrumb around a centered
     try t.expectEqual(@import("app").prefs.AppearanceMode.dark, h.last.?.set_appearance);
 }
 
-test "slash focuses the inline filter and remains literal in editors and child overlays" {
-    const a = try Tester.init(t.allocator, 530, 600, false);
+fn railPill(a: *Tester, row: w.Rect) !w.Rect {
+    for (a.ctx.scene.items.items) |item| {
+        const q = item.i.rect;
+        if (item.i.params[2] == 4 and item.stops_len == 3 and q[2] > row.w / 2 and
+            @abs(q[0] + q[2] / 2 - (row.x + row.w / 2)) < 0.01) return rect(q[0], q[1], q[2], q[3]);
+    }
+    return error.MissingRailPill;
+}
+
+test "rail pill stays within 1.6 row heights when jumping from tab 12 to tab 0" {
+    const a = try Tester.init(t.allocator, 1600, 1000, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.data_storage);
+    a.setView(Harness.paint, &h);
+    try a.frame();
+    try a.advance(350);
+    const start = try bounds(a, modal.tabId(.data_storage));
+    const end = try bounds(a, modal.tabId(.appearance));
+    try t.expectEqual(start, try railPill(a, start));
+    try click(a, modal.tabId(.appearance));
+    var stretched = false;
+    for (0..40) |_| {
+        try a.advance(8);
+        const pill = try railPill(a, end);
+        try t.expect(pill.h <= end.h * 1.6);
+        if (pill.h > end.h and pill.y < start.y and pill.y > end.y) stretched = true;
+    }
+    try t.expect(stretched);
+    try t.expectEqual(end, try railPill(a, end));
+}
+
+test "compact Settings uses scrolling text tabs at window widths below 840" {
+    const a = try Tester.init(t.allocator, 839, 760, false);
     defer a.deinit();
     var h = Harness.init();
     defer h.s.deinit();
     h.s.show(.appearance);
     a.setView(Harness.paint, &h);
     try a.frame();
-    const filter = m.id("settings.search");
-    try a.textInput("/");
-    try a.textInput("terminal");
+    const sheet = try bounds(a, m.id("settings.modal"));
+    const strip = try bounds(a, m.id("settings.compact.tabs"));
+    try t.expectEqual(sheet.y + 44, strip.y);
+    try t.expectEqual(@as(f32, 34), strip.h);
+    try a.wheel(strip.x + 20, strip.y + 12, 2000);
     try a.frame();
-    try t.expectEqual(@as(?u64, filter), a.ctx.layout.focused);
-    try t.expectEqualStrings("terminal", (try h.s.editor(filter, "", false)).text());
-    try t.expectError(error.ControlNotVisible, bounds(a, modal.tabId(.projects)));
-    try click(a, modal.tabId(.cli_terminal));
-    try t.expect(!h.s.rail_filter_open);
+    try click(a, modal.tabId(.about));
+    try t.expectEqual(m.SettingsTab.about, h.s.tab);
+    a.width = 840;
     try a.frame();
-    try click(a, m.id("settings.search.toggle"));
-    try t.expectEqualStrings("", (try h.s.editor(filter, "", false)).text());
-    try click(a, m.id("settings.search.toggle"));
-    try t.expectError(error.ControlNotVisible, bounds(a, filter));
-    h.s.show(.sandbox);
-    try a.frame();
-    const roots = m.id("sandbox.roots");
-    try click(a, roots);
-    try a.textInput("/");
-    try a.frame();
-    try t.expect(!h.s.rail_filter_open);
-    try t.expect(std.mem.indexOfScalar(u8, (try h.s.editor(roots, "", true)).text(), '/') != null);
-    try h.s.showPalette();
-    try a.frame();
-    try a.textInput("/");
-    try a.frame();
-    try t.expectEqualStrings("/", (try h.s.editor(m.id("palette.search"), "", false)).text());
-    try t.expect(!h.s.rail_filter_open);
+    _ = try bounds(a, m.id("settings.rail"));
+    try t.expectError(error.ControlNotVisible, bounds(a, m.id("settings.compact.tabs")));
 }
 
 test "provider and sandbox edits survive independent snapshot refreshes" {
@@ -307,15 +324,25 @@ test "provider and sandbox edits survive independent snapshot refreshes" {
     try t.expectEqualStrings("gemini", h.last.?.provider_save.id);
     try click(a, modal.tabId(.sandbox));
     h.s.data.settings.sandbox.extra_binds = &.{ .{ .path = "/docs", .access = "ro" }, .{ .path = "/work", .access = "rw" } };
+    h.s.data.sandbox_backends = &.{ data.sandbox_backends[0], data.sandbox_backends[1], .{ .id = "docker", .name = "Docker" } };
     try a.frame();
+    const host = try bounds(a, m.keyed(m.id("sandbox.mode"), "none"));
+    const wsl_id = m.keyed(m.id("sandbox.mode"), "wsl");
+    const wsl = try bounds(a, wsl_id);
+    const docker = try bounds(a, m.keyed(m.id("sandbox.mode"), "docker"));
+    try t.expectEqual(host.y, wsl.y);
+    try t.expectEqual(host.w, wsl.w);
+    try t.expect(wsl.x > host.right() and docker.y > host.bottom());
+    try t.expectEqual(host.x, docker.x);
+    try click(a, wsl_id);
     try click(a, m.id("sandbox.roots"));
-    try a.keyDown(.end, .{ .ctrl = true });
-    try a.keyDown(.enter, .{});
     try a.textInput("/build");
+    try a.keyDown(.enter, .{});
     try a.frame();
     try click(a, m.id("sandbox.network"));
     try click(a, w.childId(m.id("sandbox.actions"), 0));
     const config = h.last.?.sandbox_test;
+    try t.expectEqualStrings("wsl", config.backend);
     try t.expectEqual(false, config.network.?);
     try t.expectEqual(@as(usize, 3), config.extra_binds.?.len);
     try t.expectEqualStrings("ro", config.extra_binds.?[0].access);
@@ -323,6 +350,35 @@ test "provider and sandbox edits survive independent snapshot refreshes" {
     try t.expectEqualStrings("/build", config.extra_binds.?[2].path);
     try click(a, w.childId(m.id("sandbox.actions"), 1));
     try t.expect(h.last.? == .sandbox_save);
+}
+
+test "archived sessions expand and collapse independently by project" {
+    const a = try Tester.init(t.allocator, 1600, 1000, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.data.threads = &.{
+        .{ .ID = "notes", .ProjectID = "docs", .Archived = true },
+        .{ .ID = "scene", .ProjectID = "renderer", .Archived = true },
+        .{ .ID = "live", .ProjectID = "docs" },
+    };
+    h.s.show(.archived);
+    a.setView(Harness.paint, &h);
+    try a.frame();
+    const docs = m.keyed(m.id("archived.project"), "docs");
+    const renderer = m.keyed(m.id("archived.project"), "renderer");
+    const notes = w.childId(m.keyed(m.id("archived"), "notes"), 0);
+    const scene = w.childId(m.keyed(m.id("archived"), "scene"), 0);
+    try t.expectError(error.ControlNotVisible, bounds(a, notes));
+    try click(a, docs);
+    _ = try bounds(a, notes);
+    try t.expectError(error.ControlNotVisible, bounds(a, scene));
+    try t.expectError(error.ControlNotVisible, bounds(a, w.childId(m.keyed(m.id("archived"), "live"), 0)));
+    try click(a, renderer);
+    try click(a, docs);
+    try t.expectError(error.ControlNotVisible, bounds(a, notes));
+    try click(a, scene);
+    try t.expectEqualStrings("scene", h.last.?.thread_unarchive);
 }
 
 test "all 14 Settings tabs settle to strict 0 FPS under both idle and active workbench" {
@@ -343,7 +399,7 @@ test "all 14 Settings tabs settle to strict 0 FPS under both idle and active wor
             try click(a, modal.tabId(tab));
             try t.expectEqual(tab, h.s.tab);
             for (0..5) |_| try a.advance(250);
-            try t.expect(!a.frameRequested());
+            try t.expect(!a.frameRequested() and a.ctx.next_wake_at == 0);
             try t.expectEqual(frozen, h.steps);
             try t.expectEqual(ui.scene.Mode.unchanged, a.mode);
             try t.expectEqual(@as(u32, 0), a.lastStats().draw_calls);
@@ -400,19 +456,13 @@ test "RTX 5070 live Vulkan backdrop hit during Settings hover and tab switching"
         try click(a, modal.tabId(tab));
         try hit(a, tab.label(.en));
     }
-    var many: [18]m.Rule = undefined;
-    for (&many, 0..) |*rule, i| {
-        const name = try std.fmt.allocPrint(a.ctx.a, "Review build {d}", .{i});
-        rule.* = .{ .id = name, .name = name, .schedule = "Monday, 09:00", .enabled = true };
-    }
-    defer for (many) |rule| a.ctx.a.free(rule.name);
-    h.s.data.rules = &many;
     try click(a, modal.tabId(.automation));
     try hit(a, "Automation tab");
-    const pane = try bounds(a, w.childId(m.id("settings.page"), 7));
+    try click(a, modal.tabId(.appearance));
+    const pane = try bounds(a, w.childId(m.id("settings.page"), 0));
     try a.wheel(pane.x + 30, pane.y + 88, 220);
     try a.advance(16);
-    try t.expect(h.s.pages[7].offset > 0);
+    try t.expect(h.s.pages[0].offset > 0);
     try hit(a, "detail scroll");
 }
 test "Model Studio unified selection and Tab 3 Backend Restart" {
@@ -477,28 +527,23 @@ test "Command Palette and Project Picker fuzzy navigation, activation, dismissal
     }
     try h.s.showProjectPicker();
     try a.frame();
+    const picker = try bounds(a, m.id("picker.modal"));
+    try t.expectEqual(@as(f32, 560), picker.w);
+    try t.expectEqual(@as(f32, 84), picker.y);
+    for (1..5) |page| try t.expectEqual(@as(f32, 52), (try bounds(a, w.childId(m.id("picker.tabs"), page))).h);
     try a.keyDown(.down, .{});
-    try a.frame();
-    try t.expectEqual(@as(usize, 1), h.s.picker.selected);
-    try a.keyDown(.up, .{});
     try a.keyDown(.enter, .{});
     try a.frame();
-    try t.expectEqualStrings("renderer", h.last.?.pick_project);
-    try h.s.showProjectPicker();
+    try t.expectEqual(@as(u8, 2), h.s.picker_tab);
     try a.frame();
-    try a.textInput("dsnnt");
+    try click(a, m.id("picker.back"));
     try a.frame();
-    try click(a, m.id("picker.open"));
-    try t.expectEqualStrings("docs", h.last.?.pick_project);
-    for ([_]std.meta.Tag(m.SettingsAction){ .project_import, .project_create, .project_clone }, 0..) |expected, i| {
-        try h.s.showProjectPicker();
-        try a.frame();
-        try click(a, w.childId(m.id("picker.actions"), i));
-        try t.expectEqual(expected, std.meta.activeTag(h.last.?));
-        try t.expect(!h.s.picker.open);
-    }
-    try h.s.showProjectPicker();
+    try click(a, m.id("picker.search"));
+    try a.textInput("GitHub");
     try a.frame();
+    try a.keyDown(.enter, .{});
+    try a.frame();
+    try t.expectEqual(@as(u8, 4), h.s.picker_tab);
     try a.keyDown(.escape, .{});
     try a.frame();
     try t.expect(h.last.? == .close_project_picker);
@@ -524,6 +569,10 @@ test "Command Palette and Project Picker fuzzy navigation, activation, dismissal
 
 // Match a shaped run in the painted scene, including its font, weight and glyph order.
 fn expectLabel(a: *Tester, text: m.Str, opts: w.LabelOptions) !void {
+    _ = try labelBounds(a, text, opts, null);
+}
+
+fn labelBounds(a: *Tester, text: m.Str, opts: w.LabelOptions, area: ?w.Rect) !w.Rect {
     const c = a.ctx;
     const page = c.scene;
     var reference = ui.scene.Scene.init(t.allocator, a.width, a.height, c.palette.canvas);
@@ -531,20 +580,20 @@ fn expectLabel(a: *Tester, text: m.Str, opts: w.LabelOptions) !void {
     c.scene = &reference;
     defer c.scene = page;
     try c.labelStyled(rect(0, 0, 2000, 42), text, opts);
-    try expectGlyphRun(page, &reference, text, null);
+    return glyphRunBounds(page, &reference, text, area);
 }
 
-fn expectNumber(a: *Tester, text: m.Str, size: f32, area: w.Rect) !void {
+fn expectNumber(a: *Tester, text: m.Str, size: f32, weight: w.FontWeight, area: w.Rect) !void {
     const c = a.ctx;
     var reference = ui.scene.Scene.init(t.allocator, a.width, a.height, c.palette.canvas);
     defer reference.deinit();
-    var line = try c.text.layoutLines(c.temp(), text, .{ .px = size * c.scale, .tnum = true, .weight = .semibold }, 0, .none, false);
+    var line = try c.text.layoutLines(c.temp(), text, .{ .px = size * c.scale, .tnum = true, .weight = weight }, 0, .none, false);
     defer line.deinit();
     try line.emitGlyphs(&reference, 0, 0, c.palette.text);
-    try expectGlyphRun(c.scene, &reference, text, area);
+    _ = try glyphRunBounds(c.scene, &reference, text, area);
 }
 
-fn expectGlyphRun(page: *ui.scene.Scene, reference: *ui.scene.Scene, text: m.Str, area: ?w.Rect) !void {
+fn glyphRunBounds(page: *ui.scene.Scene, reference: *ui.scene.Scene, text: m.Str, area: ?w.Rect) !w.Rect {
     const want = reference.items.items;
     try t.expect(want.len > 0);
     for (page.items.items, 0..) |_, start| {
@@ -556,7 +605,14 @@ fn expectGlyphRun(page: *ui.scene.Scene, reference: *ui.scene.Scene, text: m.Str
         }
         for (run, want) |actual, expected| {
             if (actual.classes != expected.classes or !std.meta.eql(actual.i.uv, expected.i.uv)) break;
-        } else return;
+        } else {
+            var ink = rect(0, 0, 0, 0);
+            for (run) |item| {
+                const q = item.i.rect;
+                ink = ink.united(rect(q[0], q[1], q[2], q[3]));
+            }
+            return ink;
+        }
     }
     std.debug.print("Missing rendered label '{s}'\n", .{text});
     return error.MissingLabel;
@@ -631,7 +687,7 @@ test "CLI capabilities, custom fields, command preview and terminal transparency
     try t.expect(h.s.terminal_appearance_open);
     const slider = m.id("terminal.transparency");
     const track = try bounds(a, slider);
-    try expectNumber(a, "81%", 12, rect(track.right(), track.y, 50, track.h));
+    try expectNumber(a, "81%", 12, .semibold, rect(track.right(), track.y, 50, track.h));
     try t.expect(a.ctx.layout.setFocus(slider));
     try a.keyDown(.right, .{});
     try a.frame();
@@ -697,7 +753,7 @@ test "Model Studio paints advertised localized efforts and context, and selects 
     try click(a, pid);
     const mid = studio.modelId(pid, "neon");
     try click(a, mid);
-    try a.frame();
+    try a.advance(300);
     try expectLabel(a, "Gemini 4 Neon", .{ .weight = .semibold, .px = 13.5 });
     try expectLabel(a, "1M", .{ .weight = .medium, .px = 10.5 });
     try expectLabel(a, "极高", .{ .weight = .medium, .px = 11.5 });
@@ -751,7 +807,8 @@ test "compact CLI cards and provider creation remain reachable" {
     try click(a, m.id("cli.refresh"));
     try t.expect(h.last.? == .refresh_cli_terminal);
     try click(a, modal.tabId(.model_providers));
-    try click(a, m.id("provider.add"));
+    try a.advance(240);
+    try click(a, m.id("provider.header.add"));
     try a.frame();
     try click(a, w.childId(studio.providerId("custom-1", false), 6));
     try a.textInput("Narrow provider");
@@ -784,8 +841,7 @@ fn expectRtx(a: *Tester) !void {
 }
 
 fn expectIdle(a: *Tester) !void {
-    try a.advance(250);
-    try a.advance(250);
+    for (0..90) |_| try a.advance(16);
     try t.expect(!a.frameRequested());
     try t.expectEqual(ui.scene.Mode.unchanged, a.mode);
     try t.expectEqual(@as(u32, 0), a.lastStats().draw_calls);
@@ -822,13 +878,13 @@ test "RTX 5070 Appearance renders split Atelier windows, liquid theme chips, wal
         try t.expect(distance(samples[0], samples[if (x < 76) @as(usize, 1) else 2]) < 5);
     }
     const light = windows[1];
-    try t.expect(distance(pixel(a, pixels, light.x + 122, light.y + 28), rgb(ui.theme.hex(0xa2e2d2))) < 5);
+    try t.expect(distance(pixel(a, pixels, light.x + 122, light.y + 13), pixel(a, pixels, light.x + 122, light.y + 25)) > 0);
     for (@import("tabs_general.zig").presets, 0..) |preset, i| {
         const chip = try bounds(a, w.childId(m.id("theme"), i));
         const pal = ui.theme.palette(preset, a.ctx.palette.dark);
         const sidebar = ui.theme.mix(pal.canvas, pal.sidebar, pal.sidebar[3]);
         try t.expect(distance(pixel(a, pixels, chip.x + 15, chip.y + 18), rgb(sidebar)) < 7);
-        try t.expect(distance(pixel(a, pixels, chip.x + 22, chip.y + 18), rgb(pal.primary)) < 7);
+        try t.expect(distance(pixel(a, pixels, chip.x + 22, chip.y + 18), rgb(ui.theme.hex(([_]u24{ 0x24b3a2, 0x8b5cf6, 0x2f2f2f })[i]))) < 7);
         const gradient = for (a.ctx.scene.items.items) |item| {
             if (item.stops_len == 3 and item.i.params[2] == 4 and std.meta.eql(item.i.rect, a.ctx.pixels(chip))) break true;
         } else false;
@@ -836,15 +892,16 @@ test "RTX 5070 Appearance renders split Atelier windows, liquid theme chips, wal
     }
     for ([_]m.Str{ "None", "Alpine Dusk", "Prism Waves", "Starlight", "Add" }, 0..) |name, i| {
         const tile = try bounds(a, w.childId(m.id("wallpaper"), i));
+        try t.expectEqual(@as(f32, 50), tile.h);
         try expectLabel(a, name, .{ .px = 10.5, .weight = .medium });
         if (i > 0 and i < 4) {
             var contrast: u8 = 0;
             const sky = pixel(a, pixels, tile.x + 8, tile.y + 5);
             for (0..10) |x| for (0..5) |y| {
-                contrast = @max(contrast, distance(sky, pixel(a, pixels, tile.x + 6 + 9 * ui.scene.number(x), tile.y + 4 + 10 * ui.scene.number(y))));
+                contrast = @max(contrast, distance(sky, pixel(a, pixels, tile.x + 6 + 7 * ui.scene.number(x), tile.y + 4 + 10 * ui.scene.number(y))));
             };
             try t.expect(contrast > 55);
-            const q = a.ctx.pixels(rect(tile.x, tile.y, tile.w, 54));
+            const q = a.ctx.pixels(rect(tile.x, tile.y, tile.w, 50));
             for (a.ctx.scene.items.items) |item| {
                 if (std.meta.eql(item.i.rect, q) and item.stops_len >= 4) break;
             } else return error.MissingScenicGradient;
@@ -852,20 +909,20 @@ test "RTX 5070 Appearance renders split Atelier windows, liquid theme chips, wal
     }
     const glass = try bounds(a, m.id("glass"));
     const badge = rect(glass.right(), glass.y, 50, glass.h);
-    try expectNumber(a, "60%", 12, badge);
+    try expectNumber(a, "60%", 12, .semibold, badge);
     try t.expect(a.ctx.layout.setFocus(m.id("glass")));
     try a.keyDown(.right, .{});
     try a.advance(16);
-    try t.expectEqual(@as(u8, 61), h.last.?.set_glass_transparency);
-    try expectNumber(a, "61%", 12, badge);
+    try t.expectEqual(@as(u8, 65), h.last.?.set_glass_transparency);
+    try expectNumber(a, "65%", 12, .semibold, badge);
     // Wallpaper blur/clarity tuning sliders only appear when a wallpaper is active.
     try t.expectError(error.ControlNotVisible, bounds(a, m.id("blur")));
     try t.expectError(error.ControlNotVisible, bounds(a, m.id("clarity")));
     // Verify glass slider live swatch before scrolling down
     {
         const slider = try bounds(a, m.id("glass"));
-        const swatch = rect(slider.x - 60, slider.y, 52, 28);
-        try t.expectEqual(@as(f32, 140), slider.w);
+        const swatch = rect(slider.x - 76, slider.y - 2, 68, 30);
+        try t.expectEqual(@as(f32, 156), slider.w);
         for (a.ctx.scene.items.items) |item| {
             if (std.meta.eql(item.i.rect, a.ctx.pixels(swatch))) break;
         } else return error.MissingLiveSwatch;
@@ -895,8 +952,8 @@ test "RTX 5070 Appearance renders split Atelier windows, liquid theme chips, wal
     try a.frame();
     for ([_]m.Str{ "blur", "clarity" }) |name| {
         const slider = try bounds(a, m.id(name));
-        const swatch = rect(slider.x - 60, slider.y, 52, 28);
-        try t.expectEqual(@as(f32, 140), slider.w);
+        const swatch = rect(slider.x - 76, slider.y - 2, 68, 30);
+        try t.expectEqual(@as(f32, 156), slider.w);
         for (a.ctx.scene.items.items) |item| {
             if (std.meta.eql(item.i.rect, a.ctx.pixels(swatch))) break;
         } else return error.MissingLiveSwatch;
@@ -947,8 +1004,8 @@ test "Model Studio keeps its full-height split, pinned rail action, and independ
     const stage = try bounds(a, m.id("model.stage"));
     const add = try bounds(a, m.id("provider.add"));
     const page = try bounds(a, w.childId(m.id("settings.page"), @backingInt(m.SettingsTab.model_providers)));
-    try t.expectEqual(@as(f32, 236), list.w + 16);
-    try t.expectApproxEqAbs(@as(f32, 960), stage.right() - list.x + 16, 0.01);
+    try t.expectEqual(@as(f32, 224), list.w + 16);
+    try t.expectApproxEqAbs(@as(f32, 980), stage.right() - list.x + 8, 0.01);
     try t.expectApproxEqAbs(page.bottom() - 24, stage.bottom(), 0.01);
     try t.expectApproxEqAbs(stage.bottom(), add.bottom() + 1, 0.01);
     try a.wheel(list.x + 12, list.y + 80, 900);
@@ -986,8 +1043,8 @@ test "About actions and daemon-backed appearance preferences emit typed intents"
     h.s.show(.about);
     a.setView(Harness.paint, &h);
     try a.frame();
-    try expectLabel(a, "Kephal Desktop", .{ .px = 19, .weight = .semibold });
-    try expectLabel(a, "test-build", .{ .px = 14 });
+    try expectLabel(a, "Kephal Desktop", .{ .px = 15, .weight = w.numericWeight(650) });
+    try expectLabel(a, h.s.data.daemon.?.Version, .{ .px = 11.5, .mono = true, .weight = w.numericWeight(560) });
     try click(a, m.id("about.releases"));
     try t.expect(h.last.? == .open_releases);
     try click(a, m.id("about.check"));
@@ -1038,7 +1095,7 @@ test "RTX 5070 Agents have a compact runtime strip and segmented thinking levels
     const first = try bounds(a, w.childId(m.id("agents"), 0));
     for (0..5) |i| {
         const card = try bounds(a, w.childId(m.id("agents"), i));
-        try t.expectEqual(@as(f32, 52), card.h);
+        try t.expectEqual(@as(f32, 56), card.h);
         try t.expectEqual(first.y, card.y);
     }
     for (a.ctx.scene.items.items) |item| {
@@ -1051,7 +1108,8 @@ test "RTX 5070 Agents have a compact runtime strip and segmented thinking levels
     // Codex has no probe in this fixture and still offers the fallback levels.
     _ = try bounds(a, w.childId(m.keyed(m.id("runtime.effort"), "codex"), 4));
     try click(a, w.childId(m.id("agents"), 1));
-    try expectLabel(a, "思考等级", .{ .px = 13.5, .weight = .medium });
+    try a.advance(250);
+    try expectLabel(a, "思考等级", .{ .px = 13.5, .weight = .semibold });
     for ([_]m.Str{ "默认", "低", "中", "高", "极高", "最大", "极致" }) |name|
         try expectLabel(a, name, .{ .px = 12, .weight = .medium });
     const key = m.keyed(m.id("runtime.effort"), "agy");
@@ -1064,7 +1122,7 @@ test "RTX 5070 Agents have a compact runtime strip and segmented thinking levels
     try expectLabel(a, "以最大推理深度自动分派任务。", .{ .px = 12 });
     const low = try bounds(a, w.childId(key, 0));
     const ultra = try bounds(a, w.childId(key, 6));
-    try t.expect(ultra.right() - low.x <= 360 and ultra.y == low.y);
+    try t.expect(ultra.right() <= a.ctx.viewport.right() and ultra.y == low.y);
     try click(a, w.childId(key, 3));
     try t.expectEqualStrings("high", h.last.?.runtime_set_default.effort);
     try a.frame();
@@ -1094,7 +1152,8 @@ test "Usage merges provider quotas into logged-in runtime cards and hides empty 
     h.s.show(.usage);
     a.setView(Harness.paint, &h);
     try a.frame();
-    for ([_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "pi" }) |name| try expectLabel(a, name, .{ .px = 15, .weight = .semibold });
+    for (0..30) |_| try a.advance(16);
+    for ([_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "pi" }) |name| try expectLabel(a, name, .{ .px = 13, .weight = .semibold });
 
     h.s.data.quotas = &.{
         .{ .provider_id = "CODEX", .plan = "Plus", .quota = .{ .reset_credits = 1, .buckets = &.{.{ .label = "Requests", .used_percent = 20 }} } },
@@ -1106,7 +1165,7 @@ test "Usage merges provider quotas into logged-in runtime cards and hides empty 
         .{ .runtime = "agy", .total_tokens = 2 },
         .{ .runtime = "claude", .total_tokens = 1 },
     } };
-    try a.frame();
+    for (0..30) |_| try a.advance(16);
 
     const scene = a.ctx.scene;
     var tracks: usize = 0;
@@ -1116,7 +1175,7 @@ test "Usage merges provider quotas into logged-in runtime cards and hides empty 
         if (item.i.params[2] != 6 or item.stops_len != 4) continue;
         const end = scene.stops.items[item.stops_start + 1].at;
         if (end == 0.75) {
-            tracks += 1; // Every card paints a 270-degree track, including empty cards.
+            tracks += 1;
         } else {
             try t.expect(fills < remaining_pct.len);
             try t.expectApproxEqAbs(remaining_pct[fills] * 0.0075, end, 0.0001);
@@ -1125,12 +1184,15 @@ test "Usage merges provider quotas into logged-in runtime cards and hides empty 
     }
     try t.expectEqual(@as(usize, 3), tracks);
     try t.expectEqual(@as(usize, 3), fills);
-    for ([_]m.Str{ "Codex", "AGY", "Claude Code" }) |name| try expectLabel(a, name, .{ .px = 15, .weight = .semibold });
-    for ([_]m.Str{ "Requests", "Daily", "Weekly" }) |label| try expectLabel(a, label, .{ .px = 12 });
-    try expectLabel(a, "Plus", .{ .px = 11 });
-    for ([_]m.Str{ "40 credits", "Prepaid", "Refresh delayed" }) |note| try expectLabel(a, note, .{ .px = 13 });
+    const heading = try labelBounds(a, "Quota cockpit", .{ .px = 12, .weight = .semibold }, null);
+    _ = try labelBounds(a, "3", .{ .px = 10.5, .weight = .medium }, rect(heading.right(), heading.y - 6, 40, 24));
+    for ([_]m.Str{ "Codex", "AGY", "Claude Code" }) |name| try expectLabel(a, name, .{ .px = 13, .weight = .semibold });
+    for ([_]m.Str{ "Requests", "24h", "7d" }) |label| try expectLabel(a, label, .{ .px = 10 });
+    try expectLabel(a, "Plus", .{ .px = 11.5 });
+    try expectLabel(a, "40 credits", .{ .px = 10.5, .weight = .medium });
+    for ([_]m.Str{ "Prepaid", "Refresh delayed" }) |note| try expectLabel(a, note, .{ .px = 11.5 });
     try expectLabel(a, "By runtime", .{ .px = 12, .weight = .semibold });
-    for ([_]m.Str{ "codex", "agy", "claude" }) |name| try expectLabel(a, name, .{ .px = 13.5, .weight = .medium });
+    for ([_]m.Str{ "codex", "agy", "claude" }) |name| try expectLabel(a, name, .{ .px = 12.5 });
     try click(a, m.id("usage.reset"));
     try t.expect(h.s.confirm_reset_open and h.last == null);
     try click(a, m.id("usage.reset.confirm"));
@@ -1138,93 +1200,125 @@ test "Usage merges provider quotas into logged-in runtime cards and hides empty 
     try t.expect(h.last.?.reset_codex_quota_card.idempotency_key.len > 0);
 }
 
-test "RTX 5070 Usage shows tightest remaining quotas, 270 degree gauges, bucket bars and reset times at idle" {
+test "RTX 5070 Usage renders quota dials, a seven-day reset schedule, telemetry cards and compact bars" {
     const a = try Tester.init(t.allocator, 1600, 1000, true);
     defer a.deinit();
     var h = Harness.init();
     defer h.s.deinit();
+    h.s.prefs.Language = "zh";
     const now = std.Io.Clock.real.now(t.io).toSeconds();
-    h.s.data.runtimes = &.{.{ .ID = "codex", .Account = .{ .plan = "Plus" }, .Quota = .{ .reset_credits = 1, .buckets = &.{ .{ .label = "Requests", .window_minutes = 300, .used_percent = 32, .resets_at = now + 480 }, .{ .label = "Weekly", .used_percent = 50 } } } }};
-    h.s.data.usage_stats = .{ .total_tokens = 12345, .input_tokens = 4000, .output_tokens = 2000, .cache_read_tokens = 6345, .threads = 12, .completed_runs = 30, .by_runtime = &.{.{ .runtime = "Codex", .total_tokens = 12345 }} };
+    h.s.data.runtimes = &.{.{ .ID = "codex", .Account = .{ .plan = "Plus" }, .Quota = .{ .reset_credits = 1, .buckets = &.{
+        .{ .window_minutes = 300, .used_percent = 32, .resets_at = now + 2 * 86400 },
+        .{ .window_minutes = 10080, .used_percent = 50, .resets_at = now + 86400 },
+        .{ .window_minutes = 43200, .used_percent = 25 },
+    } } }};
     h.s.data.quotas = &.{
-        .{ .provider_id = "agy", .provider_name = "Antigravity", .plan = "Pro", .quota = .{ .buckets = &.{.{ .label = "Daily", .used_percent = 80, .resets_at = 1735689600000 }} } },
+        .{ .provider_id = "agy", .provider_name = "Antigravity", .plan = "Pro", .quota = .{ .buckets = &.{.{ .label = "Daily", .used_percent = 80 }} } },
         .{ .provider_id = "claude", .provider_name = "Claude", .quota = .{ .buckets = &.{.{ .label = "Tokens", .used_percent = 81 }} } },
     };
+    h.s.data.usage_stats = .{ .total_tokens = 12345, .input_tokens = 4000, .output_tokens = 2000, .cache_read_tokens = 6345, .completed_runs = 30, .avg_tok_per_sec = 42.5, .projects = 3 };
     h.s.show(.usage);
     a.setView(Harness.paint, &h);
     try a.frame();
     try expectRtx(a);
+    for (0..30) |_| try a.advance(16);
     const bytes = try a.readbackBGRA(t.allocator);
     defer t.allocator.free(bytes);
     const pal = h.s.appearancePalette(false);
-    try expectLabel(a, "Requests · 5h", .{ .px = 12 });
-    try expectLabel(a, "Reset due", .{ .px = 11 });
-    try expectLabel(a, "Plus", .{ .px = 11 });
-    try expectLabel(a, "Pro", .{ .px = 11 });
+    try expectLabel(a, "配额驾驶舱", .{ .px = 12, .weight = .semibold });
+    try expectLabel(a, "恢复周期日程", .{ .px = 12, .weight = .semibold });
+    try expectLabel(a, "可用 1 次", .{ .px = 10.5, .weight = .medium });
+    const labels = [_]m.Str{ "68%", "50%", "75%", "20%", "19%" };
+    const percents = [_]f32{ 68, 50, 75, 20, 19 };
+    const inks = [_]w.Color{ pal.success, pal.success, pal.success, pal.warning, pal.danger };
     const scene = a.ctx.scene;
-    try expectLabel(a, "Resets in 8m", .{ .px = 11 });
-    try expectLabel(a, "12.3K", .{ .px = 22, .weight = .semibold });
-    try expectLabel(a, "4.0K · 2.0K", .{ .px = 22, .weight = .semibold });
-    try expectLabel(a, "6.3K", .{ .px = 22, .weight = .semibold });
-    try expectLabel(a, "12 · 30", .{ .px = 22, .weight = .semibold });
-    try expectLabel(a, "By runtime", .{ .px = 12, .weight = .semibold });
-    var positions: [3]w.Rect = undefined;
     var gauges: usize = 0;
-    var bars: usize = 0;
-    for (scene.items.items, 0..) |item, i| {
+    var tracks: usize = 0;
+    for (scene.items.items) |item| {
+        if (item.i.params[2] != 6 or item.stops_len != 4) continue;
+        const stops = scene.stops.items[item.stops_start..][0..4];
+        if (stops[1].at == 0.75) {
+            tracks += 1;
+            continue;
+        }
+        try t.expect(gauges < labels.len);
+        const small = gauges < 3;
+        const diameter: f32 = if (small) 64 else 74;
         const q = item.i.rect;
-        if (item.i.params[2] == 6 and item.stops_len == 4) {
-            const stops = scene.stops.items[item.stops_start..][0..4];
-            if (stops[1].at == 0.75) continue; // Full 270-degree track.
-            try t.expect(gauges < 3);
-            const ink = ([_]w.Color{ pal.success, pal.warning, pal.danger })[gauges];
-            const pct = ([_]f32{ 50, 20, 19 })[gauges];
-            try t.expectEqual(ink, stops[0].color);
-            try t.expectApproxEqAbs(pct * 0.0075, stops[1].at, 0.0001);
-            try t.expectEqual(@as(f32, 43), q[2]); // 46 DIP minus 1.5 DIP inset on each side.
-            const gauge = rect(q[0] - 1.5, q[1] - 1.5, 46, 46);
-            positions[gauges] = gauge;
-            try expectNumber(a, ([_]m.Str{ "50%", "20%", "19%" })[gauges], 13, gauge.inset(.all(8)));
-            try t.expect(distance(pixel(a, bytes, gauge.x + 4, gauge.y + 23), rgb(ink)) < 8);
-            try t.expect(distance(pixel(a, bytes, gauge.x + 23, gauge.y + 43), rgb(ink)) > 30);
-            gauges += 1;
-        }
-        if (q[3] == 5 and item.classes == 2 and (std.meta.eql(item.i.color, pal.success) or std.meta.eql(item.i.color, pal.warning) or std.meta.eql(item.i.color, pal.danger))) {
-            try t.expect(bars < 4);
-            const full = scene.items.items[i - 1].i.rect;
-            const pct = ([_]f32{ 68, 50, 20, 19 })[bars];
-            try t.expectApproxEqAbs(full[2] * pct / 100, q[2], 0.01);
-            const ink = ([_]w.Color{ pal.success, pal.success, pal.warning, pal.danger })[bars];
-            try t.expect(distance(pixel(a, bytes, q[0] + 8, q[1] + 2), rgb(ink)) < 8);
-            bars += 1;
-        }
+        const gauge = rect(q[0], q[1], q[2], q[3]);
+        try t.expectEqual(diameter - 3, gauge.w); // Arc has a 1.5 DIP inset on each side.
+        try t.expectEqual(gauge.w, gauge.h);
+        try t.expectEqual(inks[gauges], stops[0].color);
+        try t.expectApproxEqAbs(percents[gauges] * 0.0075, stops[1].at, 0.0001);
+        try expectNumber(a, labels[gauges], if (small) 15 else 17, .bold, gauge);
+        try t.expect(distance(pixel(a, bytes, gauge.x + 2.5, gauge.y + gauge.h / 2), rgb(inks[gauges])) < 8);
+        try t.expect(distance(pixel(a, bytes, gauge.x + gauge.w / 2, gauge.bottom() - 2.5), rgb(inks[gauges])) > 30);
+        gauges += 1;
     }
-    try t.expectEqual(@as(usize, 3), gauges);
-    try t.expectEqual(@as(usize, 4), bars);
-    try t.expectEqual(positions[0].y, positions[2].y);
-    try t.expect(positions[2].x > positions[1].right());
-    try t.expect((try bounds(a, m.id("usage.reset"))).w < 160);
+    try t.expectEqual(labels.len, gauges);
+    try t.expectEqual(gauges, tracks);
+
+    const day_id = m.id("usage.schedule.day");
+    const today = try bounds(a, w.childId(day_id, 0));
+    var last = today;
+    for (1..7) |i| {
+        const day = try bounds(a, w.childId(day_id, i));
+        try t.expectEqual(today.y, day.y);
+        try t.expectApproxEqAbs(today.w, day.w, 0.01);
+        try t.expect(day.x > last.right());
+        last = day;
+    }
+    try t.expectError(error.ControlNotVisible, bounds(a, w.childId(day_id, 7)));
+    const weekly = try labelBounds(a, "Codex · 周额度", .{ .px = 12, .weight = .medium }, null);
+    const rolling = try labelBounds(a, "Codex · 5h 窗口", .{ .px = 12, .weight = .medium }, null);
+    try t.expect(weekly.y > today.bottom() and rolling.y > weekly.bottom());
+    const titles = [_]m.Str{ "累计令牌", "已完成回合", "平均速率", "活跃项目" };
+    const values = [_]m.Str{ "12.3K", "30", "42.5 tok/s", "3" };
+    var prev_x: f32 = 0;
+    for (titles, values) |title, value| {
+        const heading = try labelBounds(a, title, .{ .px = 11.5, .weight = .medium }, null);
+        try t.expect(heading.x > prev_x);
+        _ = try labelBounds(a, value, .{ .px = 22, .weight = .bold }, rect(heading.x - 2, heading.bottom(), 160, 36));
+        prev_x = heading.x;
+    }
     try click(a, m.id("usage.reset"));
     try t.expect(h.s.confirm_reset_open and h.last == null);
     try click(a, m.id("usage.reset.confirm"));
     try t.expect(h.last.? == .reset_codex_quota_card);
     try click(a, m.id("usage.refresh"));
     try t.expect(h.last.? == .refresh_usage);
-    const narrow = try Tester.init(t.allocator, 1200, 1000, true);
+
+    const narrow = try Tester.init(t.allocator, 1080, 1000, false);
     defer narrow.deinit();
     narrow.setView(Harness.paint, &h);
     try narrow.frame();
-    var n: usize = 0;
-    for (narrow.ctx.scene.items.items) |item| {
-        if (item.i.params[2] != 6 or item.stops_len != 4 or narrow.ctx.scene.stops.items[item.stops_start + 1].at == 0.75) continue;
+    const first = try labelBounds(narrow, "Codex", .{ .px = 13, .weight = .semibold }, null);
+    const second = try labelBounds(narrow, "Antigravity", .{ .px = 13, .weight = .semibold }, null);
+    const third = try labelBounds(narrow, "Claude", .{ .px = 13, .weight = .semibold }, null);
+    try t.expectApproxEqAbs(first.y, second.y, 3);
+    try t.expect(second.x > first.right() and third.y > first.bottom());
+    try t.expectApproxEqAbs(first.x, third.x, 2);
+
+    try click(a, w.childId(m.id("usage.view"), 1));
+    try t.expect(h.s.usage_compact);
+    const compact = a.ctx.scene;
+    const compact_pixels = try a.readbackBGRA(t.allocator);
+    defer t.allocator.free(compact_pixels);
+    var bars: usize = 0;
+    for (compact.items.items, 0..) |item, i| {
+        try t.expect(item.i.params[2] != 6 or item.stops_len != 4);
         const q = item.i.rect;
-        positions[n] = rect(q[0], q[1], q[2], q[3]);
-        n += 1;
+        if (q[3] != 4 or item.classes != 2 or bars >= labels.len or !std.meta.eql(item.i.color, inks[bars])) continue;
+        const track = compact.items.items[i - 1].i.rect;
+        try t.expectApproxEqAbs(track[2] * percents[bars] / 100, q[2], 0.01);
+        try t.expect(distance(pixel(a, compact_pixels, q[0] + q[2] / 2, q[1] + 2), rgb(inks[bars])) < 8);
+        try expectNumber(a, labels[bars], 11.5, .semibold, rect(track[0] + track[2], q[1] - 10, 43, 24));
+        bars += 1;
     }
-    try t.expectEqual(@as(usize, 3), n);
-    try t.expectEqual(positions[0].y, positions[1].y);
-    try t.expect(positions[1].x > positions[0].right() and positions[2].y > positions[0].bottom());
-    try t.expectEqual(positions[0].x, positions[2].x);
+    try t.expectEqual(labels.len, bars);
+    try click(a, w.childId(m.id("usage.view"), 0));
+    try t.expect(!h.s.usage_compact);
+    try a.advance(350);
     try a.frame();
     try expectIdle(a);
 }
@@ -1259,7 +1353,8 @@ test "Computer Use (cua-driver) console manages driver, permissions, guardrails,
     h.s.show(.automation);
     a.setView(Harness.paint, &h);
     try a.frame();
-    try expectLabel(a, "Enable Computer Use", .{ .px = 13.5, .weight = .medium });
+    try expectLabel(a, "Enable desktop automation", .{ .px = 13.5, .weight = .semibold });
+    try expectLabel(a, "Checksum verified.", .{ .px = 11, .mono = true });
     try click(a, m.id("cua.enabled"));
     try t.expectEqual(true, h.last.?.computer_set_enabled);
     try click(a, m.id("cua.update"));
@@ -1272,13 +1367,22 @@ test "Computer Use (cua-driver) console manages driver, permissions, guardrails,
     try t.expectEqual(true, h.last.?.computer_set_config.disable_auto_check);
     try click(a, m.id("cua.refresh"));
     try t.expect(h.last.? == .computer_refresh);
-    const page = try bounds(a, w.childId(m.id("settings.page"), @backingInt(m.SettingsTab.automation)));
-    try a.wheel(page.x + 40, page.y + 80, 600);
-    try a.frame();
-    try click(a, m.id("cua.grant_perms"));
+    try click(a, w.childId(m.id("cua.grant_perms"), 1));
     try t.expect(h.last.? == .computer_grant_permissions);
+    const page = try bounds(a, w.childId(m.id("settings.page"), @backingInt(m.SettingsTab.automation)));
+    try a.wheel(page.x + 40, page.y + 80, 300);
+    try a.frame();
     try click(a, m.id("cua.list_tools"));
     try t.expect(h.last.? == .computer_list_tools);
+
+    h.s.prefs.Language = "zh";
+    try a.wheel(page.x + 40, page.y + 80, 4000);
+    try a.frame();
+    for ([_]m.Str{ "统一安全入口", "防绕过拦截", "密码与系统热键保护", "人工操作优先" }) |name| {
+        const title = try labelBounds(a, name, .{ .px = 13.5, .weight = .semibold }, page);
+        const actions = rect(page.x + page.w / 2, title.y - 4, page.w / 2, 35);
+        _ = try labelBounds(a, "运行中", .{ .px = 10.5, .weight = .semibold }, actions);
+    }
     // Running install switches button to Cancel
     h.s.data.computer.?.install.status = "running";
     h.s.pages[@backingInt(m.SettingsTab.automation)].offset = 0;
@@ -1408,6 +1512,7 @@ test "4-source Project Picker has visible Clone Git Repo URL input plus Import a
     // Switch to Tab 3: Clone Repo
     try click(a, w.childId(m.id("picker.tabs"), 3));
     try t.expectEqual(@as(u8, 3), h.s.picker_tab);
+    try a.frame();
     try click(a, m.id("picker.clone.url"));
     try a.textInput("https://github.com/Viking602/Kephal.git");
     try a.frame();
@@ -1424,6 +1529,7 @@ test "4-source Project Picker has visible Clone Git Repo URL input plus Import a
     try h.s.showProjectPicker();
     try a.frame();
     try click(a, w.childId(m.id("picker.tabs"), 2));
+    try a.frame();
     try click(a, m.id("picker.create.name"));
     try a.textInput("demo-app");
     try a.frame();
@@ -1443,9 +1549,9 @@ test "Searchable Font Picker popover, live samples, Reset, Wallpaper Paste/Delet
     h.s.show(.appearance);
     a.setView(Harness.paint, &h);
     try a.frame();
-    // ReduceTransparency toggle sets opaque glass
-    try click(a, m.id("reduce.transparency"));
-    try t.expectEqual(true, h.last.?.set_reduce_transparency);
+    h.s.data.reduce_transparency = true;
+    try a.frame();
+    try t.expectError(error.ControlNotVisible, bounds(a, m.id("reduce.transparency")));
     try t.expectEqual(@as(f32, 0), h.s.appearancePalette(false).glass_level);
     // Wallpaper Paste Clipboard Image
     try click(a, m.id("wallpaper.paste"));
@@ -1474,14 +1580,47 @@ test "Searchable Font Picker popover, live samples, Reset, Wallpaper Paste/Delet
     try t.expectEqualStrings("", h.last.?.set_code_font);
 }
 
-test "Agents OAuth/Install, Model Studio Magpie/OAuth, Extensions, Relay Client, Projects Icon, Storage Shutdown, Terminal Colors" {
+test "Extensions opens Skills first, filters by agent and imports a matching host skill on tab four" {
+    const a = try Tester.init(t.allocator, 1600, 1000, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.prefs.Language = "zh";
+    h.s.data.extensions = .{
+        .mcps = &.{.{ .key = "docs", .config = .{ .name = "Docs", .command = "npx docs" } }},
+        .host_skills = &.{.{ .key = "host-sk-1", .name = "Host Skill", .origin = "host-claude" }},
+    };
+    h.s.show(.extensions);
+    a.setView(Harness.paint, &h);
+    try a.frame();
+    try t.expectEqual(@as(usize, 0), h.s.extension_tab);
+    _ = try bounds(a, m.id("ext.skill.search"));
+    for ([_]m.Str{ "技能 (0)", "MCP (1)", "插件 (0)", "钩子 (0)", "本机导入 (1)" }, 0..) |label, i| {
+        _ = try labelBounds(a, label, .{ .px = 12, .weight = .medium }, try bounds(a, w.childId(m.id("ext.tabs"), i)));
+    }
+    _ = try bounds(a, m.id("ext.lens.all"));
+    for ([_]m.Str{ "codex", "claude", "agy", "pi", "dim" }) |rid| _ = try bounds(a, m.keyed(m.id("ext.lens"), rid));
+    try click(a, m.id("ext.clean_startup"));
+    try t.expectEqual(false, h.last.?.extensions_save_settings.clean_startup.?);
+    const host = w.childId(m.id("host.skill"), 0);
+    try t.expectError(error.ControlNotVisible, bounds(a, host));
+    try click(a, w.childId(m.id("ext.tabs"), 4));
+    _ = try bounds(a, host);
+    try click(a, m.keyed(m.id("ext.lens"), "codex"));
+    try t.expectError(error.ControlNotVisible, bounds(a, host));
+    try click(a, m.keyed(m.id("ext.lens"), "claude"));
+    try click(a, host);
+    try t.expectEqualStrings("host-sk-1", h.last.?.extension_import_host.key);
+}
+
+test "agent authentication, relay client, storage shutdown, project icon and terminal colors" {
     const a = try Tester.init(t.allocator, 1600, 1000, false);
     defer a.deinit();
     var h = Harness.init();
     defer h.s.deinit();
     a.setView(Harness.paint, &h);
 
-    // 1. Agents: OAuth flow + Runtime config save
+    // Agents authentication
     h.s.data.auth_jobs = &.{.{
         .runtime = "codex",
         .action = "login",
@@ -1499,7 +1638,7 @@ test "Agents OAuth/Install, Model Studio Magpie/OAuth, Extensions, Relay Client,
     try click(a, m.keyed(m.id("runtime.auth.cancel"), "codex"));
     try t.expectEqualStrings("codex", h.last.?.runtime_auth_cancel);
 
-    // 2. Relay: Host save, Cancel pairing, Client Mode Connect & Pair
+    // Relay host configuration, pairing and client connection
     h.s.data.relay = .{
         .config = .{ .enabled = true, .relay_url = "wss://relay.example.test", .host_name = "Studio" },
         .status = "Connected",
@@ -1518,40 +1657,33 @@ test "Agents OAuth/Install, Model Studio Magpie/OAuth, Extensions, Relay Client,
     try click(a, m.keyed(m.id("relay.host.connect"), "host-1"));
     try t.expectEqualStrings("host-1", h.last.?.relay_client_connect);
 
-    // 3. Extensions: Clean startup toggle & Host import
-    h.s.data.extensions = .{
-        .mcps = &.{.{ .key = "docs", .config = .{ .name = "Docs", .command = "npx docs" } }},
-        .host_skills = &.{.{ .key = "host-sk-1", .name = "Host Skill", .origin = "claude" }},
-    };
-    h.s.show(.extensions);
-    try a.frame();
-    try click(a, m.id("ext.clean_startup"));
-    try t.expectEqual(true, h.last.?.extensions_save_settings.clean_startup.?);
-    try click(a, w.childId(m.id("host.skill"), 0));
-    try t.expectEqualStrings("host-sk-1", h.last.?.extension_import_host.key);
-
-    // 4. Data & Storage: Reveal Data Dir & 2-step Stop Daemon & Quit
+    // Data directory and shutdown confirmation
     h.s.data.data_dir = "/Users/test/.kephal";
+    h.s.prefs.Language = "zh";
     h.s.show(.data_storage);
     try a.frame();
+    try a.advance(300);
+    const reveal = try bounds(a, m.id("storage.reveal_dir"));
+    const caption = try labelBounds(a, "在文件管理器中打开", .{ .px = 12, .weight = .medium }, reveal);
+    try t.expect(caption.x >= reveal.x + 19 and caption.right() <= reveal.right());
     try click(a, m.id("storage.reveal_dir"));
     try t.expect(h.last.? == .reveal_data_dir);
     const storage_page = try bounds(a, w.childId(m.id("settings.page"), @backingInt(m.SettingsTab.data_storage)));
     try a.wheel(storage_page.x + 40, storage_page.y + 80, 800);
     try a.frame();
     try click(a, m.id("daemon.shutdown"));
-    try t.expect(h.s.confirm_shutdown and h.last == null);
-    try a.wheel(storage_page.x + 40, storage_page.y + 80, 200);
+    try t.expect(h.s.confirm_shutdown and !h.s.open);
+
     try a.frame();
     try click(a, m.id("shutdown.confirm"));
     try t.expect(h.last.? == .shutdown_daemon_and_quit);
 
-    // 5. Projects: Custom Icon picker & 2-step Delete confirmation
+    // Project icon and removal confirmation
     h.s.show(.projects);
     try a.frame();
     const pkey = m.keyed(m.id("project"), "docs");
     const proj_page = try bounds(a, w.childId(m.id("settings.page"), @backingInt(m.SettingsTab.projects)));
-    try a.wheel(proj_page.x + 40, proj_page.y + 80, 350);
+    try a.advance(300);
     try a.frame();
     try click(a, w.childId(pkey, 22));
     try t.expect(h.s.project_icon_pop_open);
@@ -1566,7 +1698,7 @@ test "Agents OAuth/Install, Model Studio Magpie/OAuth, Extensions, Relay Client,
     try click(a, w.childId(pkey, 2));
     try t.expectEqualStrings("docs", h.last.?.project_remove);
 
-    // 6. Terminal Appearance: Reset defaults & apply() persistence of colors/opacity/ANSI
+    // Terminal color and opacity preferences
     var prefs = try m.protocol.parse(@import("app").prefs.Prefs, t.allocator, "{}");
     defer prefs.deinit();
     const term_intent = m.Terminal{
@@ -1582,4 +1714,125 @@ test "Agents OAuth/Install, Model Studio Magpie/OAuth, Extensions, Relay Client,
     try t.expectEqual(@as(i64, 75), obj.get("CursorOpacity").?.object.get("Value").?.integer);
     try t.expectEqual(@as(i64, 0x11), obj.get("Foreground").?.object.get("R").?.integer);
     try t.expectEqual(@as(i64, 0x22), obj.get("ANSI").?.array.items[2].object.get("R").?.integer);
+}
+
+test "both persisted Nebula spellings select the same preset and theme chip" {
+    var h = Harness.init();
+    defer h.s.deinit();
+    for ([_]m.Str{ "nebula", "nebula-glass" }) |name| {
+        h.s.prefs.Theme = name;
+        try t.expectEqual(m.Theme.nebula, h.s.appearancePalette(false).preset);
+    }
+}
+
+test "dirty agent footer stays pinned and reset restores the executable draft" {
+    const a = try Tester.init(t.allocator, 1200, 790, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.agents);
+    a.setView(Harness.paint, &h);
+    try a.frame();
+    try a.advance(320);
+    const save = m.keyed(m.id("runtime.save"), "codex");
+    try t.expectError(error.ControlNotVisible, bounds(a, save));
+    const exe = try h.s.editor(m.keyed(m.id("runtime.exe"), "codex"), "", false);
+    try exe.setText("my-codex");
+    try a.frame();
+    const at_top = try bounds(a, save);
+    try t.expectEqual(@as(f32, 28), at_top.h);
+    const r = try bounds(a, w.childId(m.id("settings.page"), @backingInt(m.SettingsTab.agents)));
+    try a.wheel(r.x + 36, r.y + 90, 550);
+    try a.frame();
+    try t.expectEqual(at_top.y, (try bounds(a, save)).y);
+    try click(a, save);
+    try t.expectEqualStrings("my-codex", h.last.?.runtime_save_config.config.executable);
+    try click(a, m.keyed(m.id("runtime.reset"), "codex"));
+    try t.expectEqualStrings("", exe.text());
+    try a.frame();
+    try t.expectError(error.ControlNotVisible, bounds(a, save));
+}
+
+test "project overrides emit per-project settings and script controls route the active worktree" {
+    const Local = struct {
+        state: m.SettingsState,
+        scroll: m.Scroll = .{},
+        invocations: usize = 0,
+        override_disabled: bool = false,
+        plugin_page: bool = false,
+        fn invoke(ctx: ?*anyopaque, call: m.PluginInvocation) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            try t.expectEqualStrings("notes", call.plugin_id);
+            try t.expectEqualStrings("/repo", call.project_path);
+            try t.expectEqualStrings("/repo/topic", call.worktree);
+            if (self.invocations == 0) try t.expectEqualStrings("summary", call.command) else try t.expectEqualStrings("lookup", call.tool);
+            self.invocations += 1;
+        }
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var frame = m.Frame{ .s = &self.state, .c = c };
+            var pane = try @import("controls.zig").Pane.begin(&frame, r, r.w, m.id("test.project.plugins"), &self.scroll);
+            defer pane.restore();
+            if (self.plugin_page) try @import("extensions_tab.zig").paint(&pane) else try @import("extensions_tab.zig").projectOverrides(&pane, self.state.data.projects[0]);
+            try pane.finish();
+            for (frame.actions.items) |action| if (action == .extensions_save_settings) {
+                const projects_map = action.extensions_save_settings.project_overrides.?;
+                const ov = projects_map.map.values()[0];
+                self.override_disabled = ov.skills.?.map.get("managed:lint") == false;
+            };
+        }
+    };
+    const a = try Tester.init(t.allocator, 1100, 880, false);
+    defer a.deinit();
+    var v = Local{ .state = m.SettingsState.init(t.allocator) };
+    defer v.state.deinit();
+    v.state.data = .{ .projects = &.{.{ .ID = "repo", .Path = "/repo" }}, .threads = &.{.{ .ID = "topic", .Worktree = "/repo/topic" }}, .active_project = "repo", .active_thread = "topic", .plugin_invoker = .{ .context = &v, .invoke = Local.invoke }, .extensions = .{ .skills = &.{.{ .key = "managed:lint", .name = "Lint" }}, .plugins = &.{.{ .key = "script:notes", .id = "notes", .name = "Notes", .enabled = true, .script = .{ .entry = "main.ts" }, .script_commands = &.{.{ .name = "summary" }}, .script_tools = &.{.{ .name = "lookup" }} }} } };
+    a.setView(Local.paint, &v);
+    try a.frame();
+    const scope = m.keyed(m.id("project.extensions"), "repo");
+    try click(a, w.childId(scope, 1));
+    try a.frame();
+    try click(a, w.childId(m.keyed(w.childId(scope, 10), "managed:lint"), 2));
+    try t.expect(v.override_disabled);
+    v.plugin_page = true;
+    v.state.extension_tab = 2;
+    try a.frame();
+    const key = m.keyed(m.id("plugin.item"), "script:notes");
+    const cmd = m.keyed(w.childId(key, 20), "summary");
+    try t.expectEqual(@as(f32, 23), (try bounds(a, cmd)).h);
+    try click(a, cmd);
+    try click(a, m.keyed(w.childId(key, 21), "lookup"));
+    try t.expectEqual(@as(usize, 2), v.invocations);
+}
+
+test "switch track and thumb keep their dimensions inside a larger hit target and segmented items are 26 high" {
+    const Fixture = struct {
+        checked: bool = false,
+        fn paint(c: *w.UiContext, _: w.Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const sw = try w.switchToggle(c, 913, rect(10, 10, 60, 40), self.checked);
+            if (sw.changed) self.checked = sw.checked;
+            _ = try w.segmentedControl(c, 914, rect(10, 60, 220, 42), &.{ "Short", "Longer option" }, 0);
+        }
+        fn painted(a: *Tester, target: w.Rect) bool {
+            for (a.ctx.scene.items.items) |item| if (std.meta.eql(item.i.rect, a.ctx.pixels(target))) return true;
+            return false;
+        }
+    };
+    const a = try Tester.init(t.allocator, 300, 160, false);
+    defer a.deinit();
+    var f = Fixture{};
+    a.setView(Fixture.paint, &f);
+    try a.frame();
+    try t.expect(Fixture.painted(a, rect(24, 21, 32, 18)));
+    try t.expect(Fixture.painted(a, rect(27, 24, 12, 12)));
+    const first = try bounds(a, w.childId(914, 0));
+    const second = try bounds(a, w.childId(914, 1));
+    try t.expectEqual(@as(f32, 26), first.h);
+    try t.expectEqual(@as(f32, 12.5), first.x);
+    try t.expect(second.w > first.w);
+    try click(a, 913);
+    try t.expect(f.checked);
+    for (0..50) |_| try a.advance(16);
+    try t.expect(Fixture.painted(a, rect(41, 24, 12, 12)));
 }

@@ -200,13 +200,17 @@ pub fn loadFile(a: Allocator, io: std.Io, dir: Dir, filename: Filename) !std.jso
         else => return err,
     };
     defer a.free(bytes);
-    return p.parse(Prefs, a, bytes);
+    var loaded = try p.parse(Prefs, a, bytes);
+    if (std.mem.eql(u8, loaded.value.Theme, "nebula")) loaded.value.Theme = "nebula-glass";
+    return loaded;
 }
 
 const RawObject = p.Map(@import("framing.zig").Raw);
 
 fn encodedLayout(a: Allocator, io: std.Io, dir: Dir, filename: Filename, prefs: Prefs) ![]const u8 {
-    const encoded = try std.json.Stringify.valueAlloc(a, prefs, .{ .emit_null_optional_fields = false });
+    var shared = prefs;
+    if (std.mem.eql(u8, shared.Theme, "nebula-glass")) shared.Theme = "nebula";
+    const encoded = try std.json.Stringify.valueAlloc(a, shared, .{ .emit_null_optional_fields = false });
     const original = dir.readFileAlloc(io, filename.basename(), a, .limited(16 << 20)) catch |err| switch (err) {
         error.FileNotFound => return encoded,
         else => return err,
@@ -263,4 +267,19 @@ pub fn save(a: Allocator, io: std.Io, data_dir: []const u8, prefs: Prefs) !void 
     });
     defer dir.close(io);
     try saveFile(a, io, dir, try preferred(io, dir), prefs);
+}
+
+test "shared MyGo nebula spelling round trips through Zig appearance preferences" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(io, .{ .sub_path = "layout.json", .data = "{\"Theme\":\"nebula\"}" });
+    const prefs = try loadFile(a, io, dir.dir, .go_layout);
+    defer prefs.deinit();
+    try std.testing.expectEqualStrings("nebula-glass", prefs.value.Theme);
+    try saveFile(a, io, dir.dir, .go_layout, prefs.value);
+    const bytes = try dir.dir.readFileAlloc(io, "layout.json", a, .limited(1 << 20));
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"Theme\":\"nebula\"") != null);
 }

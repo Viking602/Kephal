@@ -30,6 +30,10 @@ pub fn label(s: *const m.SettingsState, key: m.Str) m.Str {
 }
 
 pub fn control(p: *l.Pane, id: u64, advertised: []const m.Str, current: m.Str) !?m.Str {
+    return controlResolved(p, id, advertised, current, "");
+}
+
+pub fn controlResolved(p: *l.Pane, id: u64, advertised: []const m.Str, current: m.Str, resolved: m.Str) !?m.Str {
     const c = p.f.c;
     const s = p.f.s;
     const values = try c.temp().alloc(m.Str, advertised.len + 1);
@@ -47,47 +51,69 @@ pub fn control(p: *l.Pane, id: u64, advertised: []const m.Str, current: m.Str) !
     const labels = try c.temp().alloc(m.Str, n);
     for (values[0..n], labels) |key, *name| name.* = label(s, key);
     const widths = try c.temp().alloc(f32, n);
-    var natural: f32 = 6;
+    var natural: f32 = 5;
     for (labels, widths) |name, *width| {
-        const metrics = try c.text.measure(name, .{ .px = 12 * c.scale, .weight = .medium }, 0);
-        width.* = @ceil(metrics.width / c.scale) + 16;
+        const metrics = try c.text.measure(name, .{ .px = 12 * c.scale, .weight = ui.widgets.numericWeight(540) }, 0);
+        width.* = @ceil(metrics.width / c.scale) + 20;
         natural += width.*;
     }
-    const width = @min(360, p.body.w, natural);
+    const width = @min(@max(1, p.body.w - 4), natural);
     var used: f32 = 0;
     var lines: usize = 1;
     for (widths) |*slot| {
-        slot.* = @min(slot.*, @max(0, width - 6));
-        if (used > 0 and used + slot.* > width - 6) {
+        slot.* = @min(slot.*, @max(0, width - 5));
+        if (used > 0 and used + slot.* > width - 5) {
             lines += 1;
             used = 0;
         }
         used += slot.*;
     }
     const selected = l.selected(values[0..n], canonical(current));
-    const description = if (info(values[selected])) |level| s.local(level.description, level.description_zh) else s.local("Model-specific thinking level.", "模型提供的思考深度。");
-    const area = try p.flatRow(s.local("Thinking level", "思考等级"), description, width, l.num(lines) * 26 + 6, false);
+    const description = if (selected == 0 and resolved.len > 0) try p.f.fmt("{s} · {s}", .{ s.local(levels[0].description, levels[0].description_zh), label(s, resolved) }) else if (info(values[selected])) |level| s.local(level.description, level.description_zh) else s.local("Model-specific thinking level.", "模型提供的思考深度。");
+    p.y += 14;
+    const title = s.local("Thinking level", "思考等级");
+    const title_size = try c.text.measure(title, .{ .px = 13.5 * c.scale, .weight = ui.widgets.numericWeight(580) }, 0);
+    const inner_width = @max(0, p.body.w - 4);
+    const inline_track = c.viewport.w >= 840 and inner_width >= title_size.width / c.scale + 12 + width;
+    const row_height = l.num(lines) * 26 + 5;
+    const head = p.spacedRow(if (inline_track) row_height else 20, 8);
+    try c.labelWeight(head.inset(.{ .left = 2, .right = if (inline_track) width + 14 else 2 }), title, 13.5, ui.widgets.numericWeight(580), c.palette.text, false);
+    const area = if (inline_track) ui.widgets.rect(head.right() - width - 2, head.y, width, row_height) else blk: {
+        const r = p.spacedRow(row_height, 8);
+        break :blk ui.widgets.rect(r.x + 2, r.y, width, r.h);
+    };
+    var wrapped = try c.text.layoutLines(c.temp(), description, .{ .px = 12 * c.scale }, @max(1, p.body.w - 4) * c.scale, .word, false);
+    defer wrapped.deinit();
+    wrapped.line_height = 12 * 1.45 * c.scale;
+    const desc = p.spacedRow(l.num(wrapped.metrics.line_count) * 12 * 1.45, 14);
+    try wrapped.emitGlyphs(c.scene, (desc.x + 2) * c.scale, desc.y * c.scale, c.palette.text_muted);
     if (area.intersect(p.view).isEmpty()) return null;
     try c.border(area, 14, ui.theme.withAlpha(c.palette.text_subtle, 0.09), c.palette.border_subtle, 1 / c.scale);
-    var x = area.x + 3;
-    var y = area.y + 3;
-    var changed: ?m.Str = null;
-    for (widths, labels, values[0..n], 0..) |slot, name, key, i| {
-        if (x > area.x + 3 and x + slot > area.right() - 3 + 0.01) {
-            x = area.x + 3;
+    var x = area.x + 2.5;
+    var y = area.y + 2.5;
+    const tiles = try c.temp().alloc(ui.widgets.Rect, n);
+    for (widths, tiles) |slot, *tile| {
+        if (x > area.x + 2.5 and x + slot > area.right() - 2.5 + 0.01) {
+            x = area.x + 2.5;
             y += 26;
         }
-        const tile = ui.widgets.rect(x, y, slot, 26);
+        tile.* = ui.widgets.rect(x, y, slot, 26);
+        x += slot;
+    }
+    const pill = try c.elasticPill(ui.widgets.childId(id, 899), tiles[selected], true, 0.15, c.focus_visible);
+    try ui.glass.paintLiquidActivePill(c, pill, 13, 1);
+    const tint = try c.tween(ui.widgets.childId(id, 898), if (m.equal(values[selected], "ultra")) 1 else 0, 0.15, .easeInOut);
+    const pink = ui.theme.hex(if (c.palette.dark) 0xf472b6 else 0xbe185d);
+    if (tint > 0) try c.border(pill, 13, ui.theme.withAlpha(pink, 0.14 * tint), ui.theme.withAlpha(pink, 0.38 * tint), 1);
+    var changed: ?m.Str = null;
+    for (tiles, labels, values[0..n], 0..) |tile, name, key, i| {
         const key_id = ui.widgets.childId(id, i);
         const input = try c.control(key_id, tile, true);
         const ultra = m.equal(key, "ultra");
-        const ink = if (ultra) ui.theme.hex(if (c.palette.dark) 0xf1a7df else 0x99418a) else c.palette.accent;
-        if (i == selected) {
-            try ui.glass.paintLiquidActivePill(c, tile, 13, 1);
-            if (ultra) try c.border(tile, 13, ui.theme.withAlpha(ink, 0.13), ui.theme.withAlpha(ink, 0.5), 1 / c.scale);
-        } else if (input.hovered) try l.hoverGlass(c, tile, 13);
+        const ink = if (ultra) ui.theme.hex(if (c.palette.dark) 0xf472b6 else 0xbe185d) else c.palette.text;
+        if (i != selected and input.hovered) try l.hoverGlass(c, tile, 13);
         if (input.focused and c.focus_visible) try c.border(tile, 13, @splat(0), c.palette.focus, 1 / c.scale);
-        try c.labelWeight(tile, name, 12, .medium, if (ultra or i == selected) ink else c.palette.text_muted, true);
+        try c.labelWeight(tile, name, 12, ui.widgets.numericWeight(540), if (i == selected) ink else if (input.hovered) c.palette.text else c.palette.text_muted, true);
         if (input.clicked and i != selected) changed = key;
         for (c.events.items) |event| {
             if (event.target != key_id or event.input != .key) continue;
@@ -101,7 +127,6 @@ pub fn control(p: *l.Pane, id: u64, advertised: []const m.Str, current: m.Str) !
             _ = c.layout.setFocus(ui.widgets.childId(id, next));
             if (next != selected) changed = values[next];
         }
-        x += slot;
     }
     return changed;
 }

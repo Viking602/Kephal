@@ -188,7 +188,7 @@ const PermMode = struct {
 
 const perm_modes = [_]PermMode{
     .{
-        .id = "default",
+        .id = "approval-required",
         .en = "Supervised",
         .zh = "需审批",
         .desc_en = "Ask before edits and commands",
@@ -196,7 +196,7 @@ const perm_modes = [_]PermMode{
         .icon = .lock,
     },
     .{
-        .id = "acceptEdits",
+        .id = "auto-accept-edits",
         .en = "Auto-accept edits",
         .zh = "允许编辑",
         .desc_en = "Approve file edits automatically",
@@ -212,12 +212,12 @@ const perm_modes = [_]PermMode{
         .icon = .shield_check,
     },
     .{
-        .id = "bypassPermissions",
+        .id = "full-access",
         .en = "Full access",
         .zh = "完全访问",
         .desc_en = "Run tools and edits without prompts",
         .desc_zh = "无需逐项确认，直接执行所有操作",
-        .icon = .shield_off,
+        .icon = .unlock,
     },
 };
 
@@ -233,6 +233,7 @@ fn copyFile(a: A, file: b.p.Attachment) !b.p.Attachment {
     return owned;
 }
 fn setOwnedBytes(a: A, buf: *std.ArrayList(u8), val: []const u8) !void {
+    if (std.mem.eql(u8, buf.items, val)) return;
     try buf.ensureTotalCapacity(a, val.len);
     buf.clearRetainingCapacity();
     buf.appendSliceAssumeCapacity(val);
@@ -250,6 +251,8 @@ pub const State = struct {
     effort_rect: b.R = .{},
     perm_open: bool = false,
     perm_rect: b.R = .{},
+    ctx_pop_open: bool = false,
+    ctx_rect: b.R = .{},
     tier_open: bool = false,
     tier_rect: b.R = .{},
     orch_open: bool = false,
@@ -258,6 +261,7 @@ pub const State = struct {
     worktree_rect: b.R = .{},
     att_visual_h: f32 = 0,
     chip_config_index: ?usize = null,
+    chip_config_open: bool = false,
     chip_config_anchor: b.R = .{},
     clipboard_has_image: bool = false,
     send_on_enter: bool = true,
@@ -310,18 +314,18 @@ pub const State = struct {
             draft_state.effort_pending = false;
             draft_state.effort_bytes.clearRetainingCapacity();
         }
+        if (draft_state.perm_bytes.items.len > 0 and f.thread.PermissionMode.len > 0 and
+            b.same(draft_state.perm_bytes.items, normalizePermissionMode(f.thread.PermissionMode)))
+            draft_state.perm_bytes.clearRetainingCapacity();
         if (s.current == key) return;
         s.current = key;
         s.picker.row_effort = null;
         if (f.thread.Model.len != 0) s.picker.remember(modelKey(selection(f)));
         s.trigger_key = null;
         s.hidden_trigger = null;
-        s.picker_open = false;
-        s.effort_open = false;
-        s.perm_open = false;
-        s.tier_open = false;
-        s.orch_open = false;
-        s.worktree_open = false;
+        closeAllMenus(s);
+        s.ctx_rect = .{};
+        f.s.stats_pop_open = false;
         s.att_visual_h = 0;
         s.chip_config_index = null;
     }
@@ -361,7 +365,9 @@ pub const State = struct {
     }
 };
 
-fn closeAllMenus(s: *State) void {
+pub fn closeAllMenus(s: *State) void {
+    s.ctx_pop_open = false;
+    s.chip_config_open = false;
     s.picker_open = false;
     s.effort_open = false;
     s.perm_open = false;
@@ -376,18 +382,13 @@ pub fn isNewSessionCanvas(f: *const b.Frame) bool {
 }
 
 pub fn hasInstallCard(f: *const b.Frame) bool {
-    if (f.s.runtimes.len == 0) return false;
-    const rt_id = selection(@constCast(f)).runtime;
-    for (f.s.runtimes) |rt| {
-        if (b.same(models.runtimeID(rt), rt_id)) return !rt.Available and rt.ID.len > 0;
-    }
-    return false;
+    return b.chat.installerHeight(f) > 0;
 }
 
 /// Height reserved directly above the composer in centered New Session Canvas mode.
 pub fn newSessionHeroTopHeight(f: *const b.Frame) f32 {
     // 44 mark + 12 gap + 36 headline + 10 gap + 28 switch-project pill + 22 bottom gap = 152
-    return 152 + @as(f32, if (hasInstallCard(f)) 68 else 0);
+    return 152 + b.chat.installerHeight(f);
 }
 
 fn threadModel(f: *b.Frame) b.Model {
@@ -459,15 +460,31 @@ pub fn rowEffort(f: *b.Frame, row: models.Row) ![]const u8 {
     return row.effort(if (selected and f.thread.Model.len == 0) f.project.DefaultEffort else "");
 }
 
-fn activePermissionMode(f: *b.Frame) []const u8 {
-    const d = f.s.compose.draft();
-    if (d.perm_bytes.items.len > 0) return d.perm_bytes.items;
-    return b.fallback(f.thread.PermissionMode, "default");
+fn normalizePermissionMode(raw: []const u8) []const u8 {
+    const mode = std.mem.trim(u8, raw, " \t\r\n");
+    for ([_][]const []const u8{
+        &.{ "approval-required", "default", "ask", "supervised", "plan" },
+        &.{ "auto-accept-edits", "acceptEdits", "accept-edits", "auto_edit" },
+        &.{ "auto", "auto-review" },
+    }, 0..) |aliases, i| {
+        for (aliases) |alias| if (std.ascii.eqlIgnoreCase(mode, alias)) return perm_modes[i].id;
+    }
+    return "full-access";
 }
 
-fn findPermissionMode(mode: []const u8) PermMode {
-    for (perm_modes) |pm| if (std.ascii.eqlIgnoreCase(pm.id, mode)) return pm;
-    return perm_modes[0];
+pub fn activePermissionMode(f: *b.Frame) []const u8 {
+    const draft_mode = f.s.compose.draft().perm_bytes.items;
+    if (draft_mode.len > 0) return normalizePermissionMode(draft_mode);
+    if (std.mem.trim(u8, f.thread.PermissionMode, " \t\r\n").len > 0) return normalizePermissionMode(f.thread.PermissionMode);
+    if (f.store.settings) |settings| if (settings.value.settings.runtimes) |configs| {
+        if (configs.map.get(selection(f).runtime)) |config| return normalizePermissionMode(config.mode);
+    };
+    return "full-access";
+}
+
+pub fn findPermissionMode(mode: []const u8) PermMode {
+    for (perm_modes) |pm| if (b.same(pm.id, mode)) return pm;
+    return perm_modes[3];
 }
 
 fn activeServiceTier(f: *b.Frame, row: ?models.Row) []const u8 {
@@ -477,13 +494,28 @@ fn activeServiceTier(f: *b.Frame, row: ?models.Row) []const u8 {
     return b.fallback(f.thread.ServiceTier, b.fallback(f.project.DefaultServiceTier, def));
 }
 
-fn serviceTierLabel(f: *const b.Frame, row: ?models.Row, tier: []const u8) []const u8 {
+fn localizedSpeedTitle(s: *const b.WorkbenchState, tier: []const u8, raw_name: []const u8) []const u8 {
+    return switch (classifySpeedTier(tier, raw_name)) {
+        .standard => s.tr("Standard", "标准"),
+        .fast => s.tr("Fast", "快速"),
+        .ultra => s.tr("Ultrafast", "极速"),
+    };
+}
+
+fn localizedSpeedSubtitle(s: *const b.WorkbenchState, kind: SpeedKind, raw_desc: []const u8) []const u8 {
+    return switch (kind) {
+        .standard => s.tr("Default speed", "默认速度"),
+        .fast => if (b.contains(raw_desc, "2x")) s.tr("2x speed, increased usage", "2 倍速度，消耗更多额度") else s.tr("1.5x speed, higher usage", "1.5 倍速度，用量更多"),
+        .ultra => s.tr("Fastest responses for latency-sensitive work", "极速响应，适合对延迟敏感的工作"),
+    };
+}
+
+fn speedOption(row: ?models.Row, tier: []const u8) b.p.ServiceTierOption {
     if (row) |r| {
-        for (r.service_tiers) |opt| if (std.ascii.eqlIgnoreCase(opt.tier, tier)) return b.fallback(opt.name, opt.tier);
-        if (r.service_tiers.len > 0) return b.fallback(r.service_tiers[0].name, r.service_tiers[0].tier);
+        for (r.service_tiers) |opt| if (std.ascii.eqlIgnoreCase(opt.tier, tier)) return opt;
+        if (tier.len == 0 and r.service_tiers.len > 0) return r.service_tiers[0];
     }
-    if (tier.len > 0) return tier;
-    return f.s.tr("Standard", "标准");
+    return .{ .tier = tier };
 }
 
 const SpeedKind = enum { standard, fast, ultra };
@@ -498,7 +530,20 @@ fn supportsSpeedRuntime(rt: []const u8) bool {
 }
 
 fn supportsSteerRuntime(rt: []const u8) bool {
-    return b.same(rt, "codex") or b.same(rt, "claude") or b.same(rt, "agy") or b.same(rt, "dim") or b.same(rt, "pi");
+    return b.same(rt, "codex") or b.same(rt, "agy") or b.same(rt, "dim") or b.same(rt, "pi");
+}
+
+fn canSteer(active: ?b.p.Run, runtime: []const u8) bool {
+    const run = active orelse return false;
+    return b.same(run.State, "running") and (run.Kind.len == 0 or b.same(run.Kind, "agent")) and supportsSteerRuntime(runtime);
+}
+
+test "Steer requires a running steerable agent" {
+    const run = b.p.Run{ .Kind = "agent", .State = "running" };
+    try std.testing.expect(canSteer(run, "agy"));
+    try std.testing.expect(!canSteer(run, "claude"));
+    try std.testing.expect(!canSteer(.{ .Kind = "agent", .State = "needs_reconcile" }, "codex"));
+    try std.testing.expect(!canSteer(.{ .Kind = "shell", .State = "running" }, "codex"));
 }
 
 fn isOrchestratorAvailable(f: *b.Frame, selected: b.Model, current: ?models.Row) bool {
@@ -508,23 +553,61 @@ fn isOrchestratorAvailable(f: *b.Frame, selected: b.Model, current: ?models.Row)
     return b.contains(selected.model, "orchestrator");
 }
 
-fn activeOrchestrator(f: *b.Frame, current: ?models.Row) b.p.OrchestratorConfig {
-    const d = f.s.compose.draft();
-    const role_opts = if (current) |r| r.orchestrator else null;
-    const def_p = if (role_opts != null and role_opts.?.default_planner.len > 0) role_opts.?.default_planner else default_orch_planners[0];
-    const def_e = if (role_opts != null and role_opts.?.default_executor.len > 0) role_opts.?.default_executor else default_orch_executors[0];
-    if (d.orch_pending) return .{
-        .planner_model = b.fallback(d.orch_planner_model.items, def_p),
-        .planner_effort = b.fallback(d.orch_planner_effort.items, "high"),
-        .executor_model = b.fallback(d.orch_executor_model.items, def_e),
-        .executor_effort = b.fallback(d.orch_executor_effort.items, "medium"),
+fn preferredRoleModels(a: A, live: []const []const u8, preferred: []const []const u8) ![]const []const u8 {
+    if (live.len == 0) return preferred;
+    var matches: std.ArrayList([]const u8) = .empty;
+    for (preferred) |want| {
+        for (live) |mid| if (std.ascii.eqlIgnoreCase(mid, want)) {
+            try matches.append(a, mid);
+            break;
+        };
+    }
+    return if (matches.items.len > 0) matches.items else live;
+}
+
+fn orchestratorRoles(f: *b.Frame, current: ?models.Row) !b.p.OrchestratorRoleOptions {
+    if (current) |row| if (row.orchestrator) |opts| {
+        if (opts.planners) |planners| if (planners.len > 0) return opts;
+        if (opts.executors) |executors| if (executors.len > 0) return opts;
     };
-    const base = f.thread.Orchestrator orelse b.p.OrchestratorConfig{};
+    const a = f.c.temp();
+    var live: std.ArrayList([]const u8) = .empty;
+    for (f.s.runtimes) |rt| {
+        if (!b.same(models.runtimeID(rt), "agy")) continue;
+        for (rt.Models orelse &.{}) |model| {
+            if (model.id.len > 0 and !b.contains(model.id, "orchestrator")) try live.append(a, model.id);
+        }
+        break;
+    }
     return .{
-        .planner_model = b.fallback(base.planner_model, def_p),
-        .planner_effort = b.fallback(base.planner_effort, "high"),
-        .executor_model = b.fallback(base.executor_model, def_e),
-        .executor_effort = b.fallback(base.executor_effort, "medium"),
+        .planners = try preferredRoleModels(a, live.items, &default_orch_planners),
+        .executors = try preferredRoleModels(a, live.items, &default_orch_executors),
+    };
+}
+
+fn activeOrchestrator(f: *b.Frame, opts: b.p.OrchestratorRoleOptions) b.p.OrchestratorConfig {
+    const d = f.s.compose.draft();
+    const planners = opts.planners orelse &.{};
+    const executors = opts.executors orelse &.{};
+    const def_p = b.fallback(opts.default_planner, if (planners.len > 0) planners[0] else "");
+    const def_e = b.fallback(opts.default_executor, if (executors.len > 0) executors[0] else "");
+    const base = if (d.orch_pending) b.p.OrchestratorConfig{
+        .planner_model = d.orch_planner_model.items,
+        .planner_effort = d.orch_planner_effort.items,
+        .executor_model = d.orch_executor_model.items,
+        .executor_effort = d.orch_executor_effort.items,
+    } else f.thread.Orchestrator orelse b.p.OrchestratorConfig{};
+    const runtime: b.p.OrchestratorConfig = blk: {
+        if (f.store.settings) |sets| if (sets.value.settings.runtimes) |rts| if (rts.map.get("agy")) |rt| {
+            break :blk rt.orchestrator orelse .{};
+        };
+        break :blk .{};
+    };
+    return .{
+        .planner_model = b.fallback(base.planner_model, b.fallback(runtime.planner_model, def_p)),
+        .planner_effort = if (models.isDefault(base.planner_effort)) runtime.planner_effort else base.planner_effort,
+        .executor_model = b.fallback(base.executor_model, b.fallback(runtime.executor_model, def_e)),
+        .executor_effort = if (models.isDefault(base.executor_effort)) runtime.executor_effort else base.executor_effort,
     };
 }
 
@@ -570,7 +653,7 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
         const height = @min(@max(115, pane.h * 0.42), natural_h);
         const hero_top = newSessionHeroTopHeight(f);
         // Below card in New Session Canvas: 8px gap + 24px workspace strip + 18px gap + 84px starter cards.
-        const below_cards: f32 = 134;
+        const below_cards: f32 = if (hasInstallCard(f)) 42 else 134;
         const total_stack = hero_top + height + below_cards;
         const stack_y = pane.y + @max(12, (pane.h - total_stack) * 0.44);
         const max_y = @max(pane.y + 12, pane.bottom() - height - below_reserve);
@@ -582,14 +665,21 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
     return rect(pane.x + (pane.w - width) / 2, pane.bottom() - height - below_reserve, width, height);
 }
 
+fn hasStructuredDraft(d: *const Draft) bool {
+    return d.files.items.len > 0 or d.skills.items.len > 0 or d.delegations.items.len > 0;
+}
+
 fn submitMode(f: *b.Frame, force_steer: bool) !void {
     const d = f.s.compose.draft();
     if (d.editor.composition() != null) return;
     const raw_src = std.mem.trim(u8, d.editor.text(), " \n\r\t");
     const has_ann = f.s.timeline.annotations.items.items.len > 0;
-    if (raw_src.len == 0 and d.files.items.len == 0 and !has_ann) return;
+    if (raw_src.len == 0 and !hasStructuredDraft(d) and !has_ann) return;
+    const steer = f.run != null and force_steer;
+    if (steer and (!f.store.connected or !canSteer(f.run, f.thread_model.runtime) or (hasStructuredDraft(d) and !b.same(f.thread_model.runtime, "codex")))) return;
     const a = f.c.temp();
     const formatted = if (has_ann) try b.chat_annotations.formatForPrompt(a, f.s.timeline.annotations.items.items, raw_src) else try a.dupe(u8, raw_src);
+    if (steer and formatted.len > 32 * 1024) return;
     const files = try a.alloc(b.p.Attachment, d.files.items.len);
     for (files, d.files.items) |*dst, file| dst.* = try copyFile(a, file);
 
@@ -614,8 +704,8 @@ fn submitMode(f: *b.Frame, force_steer: bool) !void {
         .Skills = skills,
         .Delegations = delegations,
     };
-    const steer = f.run != null and force_steer;
     try f.emit(if (steer) .{ .steer_run = msg } else .{ .send_message = msg });
+    b.chat.recordLaunch(f, f.s.compose.editor_rect, formatted);
     if (d.files.items.len > 0) try d.stashExitingAttachments(d.files.items, true);
     try d.editor.setText("");
     d.dirty_draft = false;
@@ -779,7 +869,7 @@ fn intercept(f: *b.Frame, k: w.Key, mods: w.Mods) !bool {
 
 fn composerPlaceholder(f: *b.Frame) []const u8 {
     if (f.run == null) return f.s.tr("Ask anything…", "想问什么都可以…");
-    if (supportsSteerRuntime(selection(f).runtime)) {
+    if (canSteer(f.run, f.thread_model.runtime)) {
         return f.s.tr("Type a message to queue or steer…", "输入下一条排队消息，或直接引导当前回合…");
     }
     return f.s.tr("Type a message to queue…", "输入下一条排队消息，当前回合结束后自动发送…");
@@ -900,14 +990,15 @@ fn paintStructuredChips(f: *b.Frame, r: b.R) !void {
         const rm_r = rect(chip.right() - 19, chip.y + 2, 18, 18);
         const rm_hit = try c.control(b.keyId(key, "x"), rm_r, true);
         const hit = try c.control(key, rect(chip.x, chip.y, @max(0, chip.w - 19), chip.h), true);
-        const active = s.chip_config_index == i;
+        const active = s.chip_config_open and s.chip_config_index == i;
         try c.border(chip, 11, if (active or hit.hovered) c.palette.accent_surface else c.palette.surface_raised, if (active) c.palette.accent else c.palette.border_subtle, 1);
         try c.runtimeBrand(m.agent, rect(chip.x + 6, chip.y + 4, 14, 14), null);
         try c.labelWeight(rect(chip.x + 23, chip.y, @max(0, chip.w - 43), chip.h), lbl, 11.5, .semibold, c.palette.accent, false);
         try c.icon(.x, rm_r.inset(.all(3)), if (rm_hit.hovered) c.palette.danger else c.palette.text_muted);
         if (rm_hit.clicked) remove_agent = i;
         if (hit.clicked) {
-            s.chip_config_index = if (active) null else i;
+            s.chip_config_index = i;
+            s.chip_config_open = !active;
             s.chip_config_anchor = chip;
             c.requestFrame();
         }
@@ -1006,17 +1097,51 @@ fn chipConfigContent(c: *b.C, r: b.R) !void {
     }
 }
 
+fn cycleRoleModel(options: []const []const u8, current: []const u8, previous: bool) []const u8 {
+    for (options, 0..) |mid, i| {
+        if (std.ascii.eqlIgnoreCase(mid, current)) return options[if (previous) (i + options.len - 1) % options.len else (i + 1) % options.len];
+    }
+    return if (options.len > 0) options[0] else current;
+}
+
+fn roleRow(catalog: models.Catalog, selected: b.Model, mid: []const u8) models.Row {
+    var choice = selected;
+    choice.model = mid;
+    if (mid.len == 0) return .{ .choice = choice, .label = "" };
+    // MyGo uses the runtime ladder only before this role model is discovered.
+    return catalog.find(choice) orelse .{ .choice = choice, .label = mid, .levels = &.{ "low", "medium", "high", "xhigh", "max" }, .default_effort = "low" };
+}
+
+test "orchestrator cycles all role candidates and resolves effort on the next model" {
+    const t = std.testing;
+    const list = [_][]const u8{ "one", "two", "three", "four", "five", "six" };
+    try t.expectEqualStrings("six", cycleRoleModel(&list, "one", true));
+    try t.expectEqualStrings("one", cycleRoleModel(&list, "SIX", false));
+    try t.expectEqualStrings("one", cycleRoleModel(&list, "removed", true));
+
+    var catalog = models.Catalog{ .a = t.allocator };
+    defer catalog.groups.deinit(t.allocator);
+    const group = try catalog.groups.addOne(t.allocator);
+    group.* = .{ .key = 0, .name = "AGY", .provider_id = "agy", .custom = false };
+    defer group.rows.deinit(t.allocator);
+    const selected = b.Model{ .runtime = "agy", .model = "orchestrator" };
+    try group.rows.append(t.allocator, .{ .choice = .{ .runtime = "agy", .model = "one" }, .label = "One", .levels = &.{ "low", "ultra" }, .default_effort = "ultra" });
+    try group.rows.append(t.allocator, .{ .choice = .{ .runtime = "agy", .model = "two" }, .label = "Two" });
+    try t.expectEqualStrings("ultra", roleRow(catalog, selected, "one").effort("high"));
+    try t.expectEqualStrings("", roleRow(catalog, selected, "two").effort("ultra"));
+}
+
 fn orchPopoverContent(c: *b.C, r: b.R) !void {
     const f = b.Frame.get(c);
     const d = f.s.compose.draft();
     const p = c.palette;
     const selected = selection(f);
-    const catalog = try models.Catalog.init(f, selected, false);
+    const catalog = try models.Catalog.init(f, selected, true);
     const current = catalog.find(selected);
-    const role_opts = if (current) |row| row.orchestrator else null;
-    const planners: []const []const u8 = if (role_opts != null and role_opts.?.planners != null and role_opts.?.planners.?.len > 0) role_opts.?.planners.? else &default_orch_planners;
-    const executors: []const []const u8 = if (role_opts != null and role_opts.?.executors != null and role_opts.?.executors.?.len > 0) role_opts.?.executors.? else &default_orch_executors;
-    var cfg = activeOrchestrator(f, current);
+    const opts = try orchestratorRoles(f, current);
+    const planners = opts.planners orelse &.{};
+    const executors = opts.executors orelse &.{};
+    var cfg = activeOrchestrator(f, opts);
 
     var y = r.y + 10;
     try c.icon(.layers, rect(r.x + 12, y + 1, 15, 15), p.accent);
@@ -1027,45 +1152,63 @@ fn orchPopoverContent(c: *b.C, r: b.R) !void {
         .{ .title_en = "Planner", .title_zh = "规划模型 (Planner)", .list = planners, .is_planner = true },
         .{ .title_en = "Executor", .title_zh = "执行模型 (Executor)", .list = executors, .is_planner = false },
     };
-    const efforts = [_][]const u8{ "low", "medium", "high", "max" };
     var changed = false;
-
     for (roles, 0..) |role, ri| {
+        const mid = if (role.is_planner) &cfg.planner_model else &cfg.executor_model;
+        const level = if (role.is_planner) &cfg.planner_effort else &cfg.executor_effort;
+        const cur = roleRow(catalog, selected, mid.*);
         try c.labelWeight(rect(r.x + 12, y, r.w - 24, 18), f.s.tr(role.title_en, role.title_zh), 11.5, .semibold, p.text_muted, false);
         y += 20;
-        var mx = r.x + 12;
-        const cur_m = if (role.is_planner) cfg.planner_model else cfg.executor_model;
-        for (role.list, 0..) |mid, mi| {
-            const mw = @min(130, 14 + try b.textWidth(c, mid, 11, .medium));
-            if (mx + mw > r.right() - 10) break;
-            const mr = rect(mx, y, mw, 22);
-            const active = b.same(cur_m, mid);
-            const hit = try c.control(w.childId(b.id("orch.model"), ri * 16 + mi), mr, true);
-            try c.border(mr, 7, if (active) p.accent_surface else if (hit.hovered) p.surface_hover else p.surface, if (active) p.accent else p.border_subtle, 1);
-            try c.labelWeight(mr.inset(.symmetric(5, 0)), mid, 11, .medium, if (active) p.accent else p.text, true);
-            if (hit.clicked) {
-                if (role.is_planner) cfg.planner_model = mid else cfg.executor_model = mid;
-                changed = true;
-            }
-            mx += mw + 4;
+
+        const selector = rect(r.x + 12, y, r.w - 24, 24);
+        try c.border(selector, 7, p.surface, p.border_subtle, 1);
+        const can_cycle = role.list.len > 1;
+        var delta: ?bool = null;
+        for ([_]bool{ true, false }, 0..) |previous, i| {
+            const arrow = rect(if (previous) selector.x else selector.right() - 24, y, 24, 24);
+            const hit = try c.control(w.childId(b.id("orch.model"), ri * 16 + i), arrow, can_cycle);
+            if (can_cycle and hit.hovered) try c.box(arrow, 6, p.surface_hover);
+            try c.icon(if (previous) .chevron_left else .chevron_right, arrow.inset(.all(5)), if (can_cycle) p.text else p.text_subtle);
+            if (can_cycle and hit.clicked) delta = previous;
         }
-        y += 26;
-        var ex = r.x + 12;
-        const cur_e = if (role.is_planner) cfg.planner_effort else cfg.executor_effort;
-        for (efforts, 0..) |ef, ei| {
-            const lbl = models.effortLabel(f.s, ef);
-            const ew = 14 + try b.textWidth(c, lbl, 10.5, .medium);
-            if (ex + ew > r.right() - 10) break;
-            const er = rect(ex, y, ew, 20);
-            const active = b.same(cur_e, ef);
-            const hit = try c.control(w.childId(b.id("orch.effort"), ri * 16 + ei), er, true);
-            try c.border(er, 10, if (active) p.accent_surface else if (hit.hovered) p.surface_hover else p.surface, if (active) p.accent else p.border_subtle, 1);
-            try c.labelWeight(er, lbl, 10.5, .medium, if (active) p.accent else p.text_muted, true);
-            if (hit.clicked) {
-                if (role.is_planner) cfg.planner_effort = ef else cfg.executor_effort = ef;
-                changed = true;
+        const center = selector.inset(.symmetric(24, 0));
+        const center_hit = try c.control(w.childId(b.id("orch.model"), ri * 16 + 2), center, can_cycle);
+        if (can_cycle and center_hit.clicked) delta = false;
+        var label_r = center;
+        if (can_cycle) {
+            const idx = for (role.list, 0..) |candidate, i| {
+                if (std.ascii.eqlIgnoreCase(candidate, mid.*)) break i + 1;
+            } else @as(usize, 0);
+            const position = try std.fmt.allocPrint(c.temp(), "{d}/{d}", .{ idx, role.list.len });
+            const pw = try b.textWidth(c, position, 10.5, .medium);
+            label_r.w = @max(0, center.w - pw - 8);
+            try c.labelWeight(rect(center.right() - pw - 4, y, pw, center.h), position, 10.5, .medium, p.text_muted, true);
+        }
+        try c.labelWeight(label_r, cur.label, 12, .semibold, p.text, true);
+        if (delta) |previous| {
+            mid.* = cycleRoleModel(role.list, mid.*, previous);
+            changed = true;
+        }
+
+        const row = roleRow(catalog, selected, mid.*);
+        level.* = row.effort(level.*);
+        const steps = try picker.Steps.init(f, row, false);
+        y += 28;
+        if (steps.levels.len == 0) {
+            try c.label(rect(selector.x, y, selector.w, 20), models.effortLabel(f.s, ""), 10.5, p.text_muted, true);
+        } else {
+            const ew = selector.w / b.num(steps.levels.len);
+            for (steps.levels, steps.labels, 0..) |ef, label, i| {
+                const er = rect(selector.x + b.num(i) * ew, y, ew - 2, 20);
+                const active = b.same(level.*, ef);
+                const hit = try c.control(w.childId(w.childId(b.id("orch.effort"), ri), i), er, true);
+                try c.border(er, 10, if (active) p.accent_surface else if (hit.hovered) p.surface_hover else p.surface, if (active) p.accent else p.border_subtle, 1);
+                try c.labelWeight(er, label, 10.5, .medium, if (active) p.accent else p.text_muted, true);
+                if (hit.clicked) {
+                    level.* = ef;
+                    changed = true;
+                }
             }
-            ex += ew + 4;
         }
         y += 28;
     }
@@ -1213,7 +1356,7 @@ fn tooltipDelayed(c: *b.C, anchor: b.R, text: []const u8, delay: f64) !void {
     }
 }
 
-fn drawTnumLabel(c: *b.C, r: b.R, text: []const u8, px: f32, weight: b.ui.text.FontWeight, mono: bool, color: b.ui.theme.Color) !void {
+pub fn drawTnumLabel(c: *b.C, r: b.R, text: []const u8, px: f32, weight: b.ui.text.FontWeight, mono: bool, color: b.ui.theme.Color) !void {
     if (text.len == 0 or r.isEmpty()) return;
     const q = c.pixels(r);
     var lines = try c.text.layoutLines(c.temp(), text, .{ .px = px * c.scale, .weight = weight, .mono = mono, .tnum = true }, q[2], .none, true);
@@ -1473,7 +1616,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const att_h = try c.tween(b.id("composer.att.h"), target_att_h, dur_h, ease_h);
     const dur_op: f64 = if (has_files) 0.135 else if (d.att_from_send) 0.065 else 0.10;
     const ease_op: b.core.motion.Easing = if (!has_files and d.att_from_send) .exitEase else .easeOut;
-    const att_op = try c.tweenFade(b.id("composer.att.op"), if (has_files) 1 else 0, dur_op, ease_op);
+    const att_op = try c.tween(b.id("composer.att.op"), if (has_files) 1 else 0, dur_op, ease_op);
     s.att_visual_h = att_h;
     d.att_had_items = has_files;
 
@@ -1552,13 +1695,14 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     //    RIGHT: [Context window pill] [Unified Model | Effort capsule] [Steer?] [Stop?] [Send circle]
     const pill_y = toolbar_y + 2;
     const selected = selection(f);
-    const full_catalog = s.picker_open or s.effort_open;
+    const picker_id = b.id("model.pop");
+    const full_catalog = s.picker_open or w.popoverMounted(c, picker_id) or s.effort_open;
     const catalog = try models.Catalog.init(f, selected, full_catalog);
     const current = catalog.find(selected);
     const model_label = if (current) |row| row.label else models.runtimeName(selected.runtime);
     const effort_level = if (current) |row| composerEffort(f, row) else "";
     const effort_label = models.effortLabel(f.s, effort_level);
-    const ready = std.mem.trim(u8, d.editor.text(), " \t\r\n").len > 0 or d.files.items.len > 0 or f.s.timeline.annotations.items.items.len > 0;
+    const ready = std.mem.trim(u8, d.editor.text(), " \t\r\n").len > 0 or hasStructuredDraft(d) or f.s.timeline.annotations.items.items.len > 0;
 
     // 4a. Bottom-RIGHT actions: Send circle (30x30 r=15), Stop circle (30x30 r=15) left of Send, optional Steer.
     var right_x = r.right() - side_pad;
@@ -1591,7 +1735,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     }
     try c.icon(.arrow_up, rect(send_r.x + 7.5, send_r.y + 7.5, 15, 15), if (ready) p.primary_fg else p.text_subtle);
     if (send_hit.focused) try c.border(send_r, 15, @splat(0), p.focus, 1.5);
-    if (send_hit.hovered and f.run != null and ready) {
+    if (send_hit.hovered and canSteer(f.run, f.thread_model.runtime) and ready) {
         try tooltipDelayed(c, send_r, f.s.tr("Enter: Queue message · Alt+Enter: Steer", "Enter 排队发送 · Alt+Enter 立即插话"), 0.35);
     }
     if (send_hit.clicked) try submitMode(f, false);
@@ -1610,16 +1754,33 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         right_x = stop_r.x - 6;
     }
 
-    if (f.run != null and ready and r.w >= 560) {
-        const steer_lbl = f.s.tr("Steer", "插话");
-        const steer_w = 28 + try b.textWidth(c, steer_lbl, 11.5, .semibold);
-        const steer_r = rect(right_x - steer_w, pill_y, steer_w, 26);
-        const sh = try w.button(c, b.id("composer.steer"), steer_r, .{
-            .label = steer_lbl,
-            .leading = .corner_down_right,
-            .variant = .accent_pill,
-        });
-        if (sh.hovered) try tooltipDelayed(c, steer_r, f.s.tr("Alt+Enter: Steer current turn · Enter: Queue", "Alt+Enter 立即插话 · Enter 加入排队"), 0.35);
+    if (canSteer(f.run, f.thread_model.runtime) and ready) {
+        const steer_lbl = f.s.tr("Steer", "引导");
+        const steer_w = 40 + try b.textWidth(c, steer_lbl, 12, b.weight(540));
+        const steer_r = rect(right_x - steer_w, toolbar_y, steer_w, 30);
+        const disabled = !f.store.connected or (hasStructuredDraft(d) and !b.same(f.thread_model.runtime, "codex")) or d.editor.text().len > 32 * 1024;
+        const sh = try c.control(b.id("composer.steer"), steer_r, !disabled);
+        const theme = b.ui.theme;
+        const white = theme.hex(0xffffff);
+        const fill = if (disabled)
+            b.chat_annotations.settingsGlassTint(c, 0.44, 0.36)
+        else if (sh.hovered)
+            b.chat_annotations.settingsGlassTint(c, 0.84, 0.64)
+        else
+            b.chat_annotations.settingsGlassTint(c, 0.64, 0.48);
+        const border = if (disabled) p.border_subtle else if (sh.focused and c.focus_visible) p.focus else if (sh.hovered) p.border_strong else if (p.glass_level <= 0.005) p.border else theme.mix(p.border, theme.withAlpha(white, if (p.dark) 0.24 else 0.78), if (p.dark) 0.34 else 0.38);
+        const first = c.scene.items.items.len;
+        const first_clip = c.scene.clips.items.len;
+        if (!disabled and p.glass_level > 0.005) {
+            var shadow = c.pixels(steer_r);
+            shadow[1] += c.scale;
+            try c.scene.shadow(shadow, 15 * c.scale, if (p.dark) theme.rgba(0, 0, 0, 0.26) else theme.rgba(18, 28, 42, 0.045), 2 * c.scale, c.pixels(steer_r), false);
+        }
+        try c.border(steer_r, 15, fill, border, 1);
+        try c.icon(.corner_down_right, rect(steer_r.x + 11, steer_r.y + 8.75, 12.5, 12.5), if (sh.hovered and !disabled) p.accent else p.icon_muted);
+        try c.labelWeight(rect(steer_r.x + 29, steer_r.y, steer_w - 40, 30), steer_lbl, 12, b.weight(540), if (sh.hovered) p.text else theme.mix(p.text, p.text_muted, 0.20), false);
+        if (disabled) c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, 1, 1, 0, 0, 0.45);
+        if (sh.hovered) try tooltipDelayed(c, steer_r, f.s.tr("Inject as steering message into active turn · Alt+Enter", "转为引导消息立即注入当前回合 · Alt+Enter"), 0.35);
         if (sh.clicked) try submitMode(f, true);
         right_x = steer_r.x - 6;
     }
@@ -1628,11 +1789,13 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const has_orch = isOrchestratorAvailable(f, selected, current);
     const has_effort = !has_orch and current != null and current.?.levels.len >= 2;
     const orch_label: []const u8 = if (has_orch) blk: {
-        const cfg = activeOrchestrator(f, current);
+        const cfg = activeOrchestrator(f, try orchestratorRoles(f, current));
         break :blk try std.fmt.allocPrint(c.temp(), "{s}/{s}", .{ shortOrchToken(cfg.planner_model), shortOrchToken(cfg.executor_model) });
     } else "";
 
-    const min_left_reserve: f32 = 34; // at least attach button + gap
+    const tel = try b.computeSessionTelemetry(f);
+    const ctx_width = try b.telemetry.contextPillWidth(c, tel);
+    const min_left_reserve: f32 = 34 + ctx_width + 4;
     const max_capsule_w = @max(64, right_x - (r.x + side_pad + min_left_reserve));
     const right_zone_w: f32 = if (has_effort)
         @min(max_capsule_w * 0.48, 50 + try b.textWidth(c, effort_label, 11, .medium))
@@ -1661,6 +1824,14 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         orch_label,
     );
     right_x = capsule_r.x - 6;
+    s.ctx_rect = .{};
+    if (ctx_width > 0 and right_x - ctx_width >= r.x + side_pad + 30) {
+        const cr = rect(right_x - ctx_width, toolbar_y + 1, ctx_width, 28);
+        try b.telemetry.paintContextPill(f, cr, tel);
+        right_x = cr.x - 4;
+    } else {
+        s.ctx_pop_open = false;
+    }
 
     // Keyboard shortcut Cmd/Ctrl+M toggles model picker.
     var toggle_picker = cap_res.model_clicked;
@@ -1717,8 +1888,9 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const show_speed = has_tiers or supportsSpeedRuntime(selected.runtime);
     if (show_speed) {
         const cur_tier = activeServiceTier(f, current);
-        const tier_lbl = serviceTierLabel(f, current, cur_tier);
-        const kind = classifySpeedTier(cur_tier, tier_lbl);
+        const opt = speedOption(current, cur_tier);
+        const tier_lbl = localizedSpeedTitle(f.s, opt.tier, opt.name);
+        const kind = classifySpeedTier(opt.tier, opt.name);
         const t_weight: b.ui.text.FontWeight = if (kind == .ultra) .semibold else .medium;
         const tw = 45 + try b.textWidth(c, tier_lbl, 12, t_weight);
         if (left_x + tw <= right_x) {
@@ -1734,11 +1906,16 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
                 .standard => if (t_hit.hovered and has_tiers) p.text else p.text_muted,
             };
             const t_ink = if (has_tiers) base_ink else b.ui.theme.withAlpha(p.text_muted, 0.48);
-            const t_icon: w.IconId = if (kind == .ultra) .rocket else .zap;
+            const t_icon: w.IconId = switch (kind) {
+                .ultra => .rocket,
+                .fast => .zap,
+                .standard => .gauge,
+            };
             try c.icon(t_icon, rect(tr_r.x + 8, tr_r.y + 6.5, 13, 13), t_ink);
             try c.labelWeight(rect(tr_r.x + 26, tr_r.y, @max(0, tr_r.w - 42), tr_r.h), tier_lbl, 12, t_weight, t_ink, false);
             const t_chev = try c.tween(b.id("composer.tier.chev"), if (s.tier_open) 1 else 0, 0.16, .easeOut);
             try b.live_shimmer.paintDownChevron(c, rect(tr_r.right() - 16, tr_r.y + 8, 10, 10), t_chev, t_ink);
+            if (t_hit.hovered and !s.tier_open) try tooltipDelayed(c, tr_r, localizedSpeedSubtitle(f.s, kind, opt.description), 0.5);
             if (t_hit.clicked and has_tiers) {
                 const next_open = !s.tier_open;
                 closeAllMenus(s);
@@ -1765,7 +1942,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         const p_hit = try c.control(b.id("composer.perm"), pr, true);
         if (p_hit.hovered or s.perm_open) try c.box(pr, 7, p.surface_hover);
         if (p_hit.focused and c.focus_visible) try c.border(pr, 7, @splat(0), p.focus, 1);
-        const non_default = !b.same(pm.id, "default");
+        const non_default = !b.same(pm.id, "full-access");
         const p_ink = if (!non_default)
             (if (p_hit.hovered) p.text else p.text_muted)
         else if (p_hit.hovered)
@@ -1785,27 +1962,6 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     } else {
         s.perm_open = false;
         s.perm_rect = .{};
-    }
-
-    // 4d. Context Window pill (right side, immediately left of Unified Capsule, borderless until hover).
-    const tel = try b.computeSessionTelemetry(f);
-    if (tel.context_window > 0 and tel.context_tokens > 0) {
-        const pct_lbl = try std.fmt.allocPrint(c.temp(), "{d:.0}%", .{tel.context_percent});
-        const met = try c.text.measure(pct_lbl, .{ .px = 11.5 * c.scale, .mono = true, .tnum = true }, 120 * c.scale);
-        const cw = 28 + @ceil(met.width / c.scale);
-        if (right_x - cw >= left_x + 4) {
-            const cr = rect(right_x - cw, pill_y, cw, 26);
-            const hit = try c.control(b.id("composer.ctx"), cr, true);
-            if (hit.hovered) try c.box(cr, 7, p.surface_hover);
-            if (hit.focused and c.focus_visible) try c.border(cr, 7, @splat(0), p.focus, 1);
-            const ink = if (tel.context_percent >= 90) p.danger else if (tel.context_percent >= 75) p.warning else p.accent;
-            try b.ui.kubai_motion.paintArcGauge(c, rect(cr.x + 6, cr.y + 6, 14, 14), 1.8, tel.context_percent, ink, b.ui.theme.withAlpha(p.text_subtle, 0.24));
-            try drawTnumLabel(c, rect(cr.x + 24, cr.y, cw - 28, cr.h), pct_lbl, 11.5, .medium, true, if (tel.context_percent >= 75) ink else p.text_muted);
-            if (hit.hovered) {
-                const tip = try std.fmt.allocPrint(c.temp(), "{s} / {s} tokens", .{ try b.formatCompactTokens(c.temp(), tel.context_tokens), try b.formatCompactTokens(c.temp(), tel.context_window) });
-                try tooltipDelayed(c, cr, tip, 0.35);
-            }
-        }
     }
 
     // 5. Below-card Workspace Mode & Git Branch Strip (dock.bottom() + 8).
@@ -1844,13 +2000,8 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         var sel_idx: usize = 0;
         const purple = b.ui.theme.hex(if (p.dark) 0xb5a7e8 else 0x6d28d9);
         for (tiers, 0..) |opt, i| {
-            const title = b.fallback(opt.name, opt.tier);
-            const kind = classifySpeedTier(opt.tier, title);
-            const fallback_sub = switch (kind) {
-                .ultra => f.s.tr("Maximum throughput & priority latency", "极致生成速度与最高优先级通道"),
-                .fast => f.s.tr("Faster responses with priority queue", "优先队列，显著缩短等待时间"),
-                .standard => f.s.tr("Balanced default speed tier", "均衡的标准响应速度"),
-            };
+            const title = localizedSpeedTitle(f.s, opt.tier, opt.name);
+            const kind = classifySpeedTier(opt.tier, opt.name);
             items[i] = .{
                 .icon = switch (kind) {
                     .ultra => .rocket,
@@ -1858,7 +2009,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
                     .standard => .gauge,
                 },
                 .title = title,
-                .subtitle = b.fallback(opt.description, fallback_sub),
+                .subtitle = localizedSpeedSubtitle(f.s, kind, opt.description),
                 .tint = switch (kind) {
                     .ultra => purple,
                     .fast => p.accent,
@@ -1900,15 +2051,52 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         const eff_catalog = if (full_catalog) catalog else try models.Catalog.init(f, selected, true);
         try picker.quickConfigPopover(f, eff_catalog, current.?, s.effort_rect);
     }
-    if (s.orch_open) {
-        _ = try w.popover(c, b.id("composer.orch.pop"), s.orch_rect, .{ .w = 340, .h = 204 }, &s.orch_open, orchPopoverContent);
-    }
-    if (s.chip_config_index != null) {
-        var chip_open = true;
-        _ = try w.popover(c, b.id("composer.chip.pop"), s.chip_config_anchor, .{ .w = 270, .h = 188 }, &chip_open, chipConfigContent);
-        if (!chip_open) s.chip_config_index = null;
-    }
+    _ = try w.popover(c, b.id("composer.orch.pop"), s.orch_rect, .{ .w = 340, .h = 204 }, &s.orch_open, orchPopoverContent);
+    const chip_id = b.id("composer.chip.pop");
+    if (s.chip_config_index == null) s.chip_config_open = false;
+    _ = try w.popover(c, chip_id, s.chip_config_anchor, .{ .w = 270, .h = 188 }, &s.chip_config_open, chipConfigContent);
+    if (!s.chip_config_open and !w.popoverMounted(c, chip_id)) s.chip_config_index = null;
 
+    if (!s.ctx_rect.isEmpty()) try b.telemetry.contextPopover(f, tel);
     try mentionMenu(f, r);
-    if (s.picker_open) try picker.paint(f, if (full_catalog) catalog else try models.Catalog.init(f, selected, true));
+    if (s.picker_open or w.popoverMounted(c, picker_id)) try picker.paint(f, if (full_catalog) catalog else try models.Catalog.init(f, selected, true));
+}
+
+test "composer permission precedence normalizes runtime defaults, saved threads and draft selections" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "permission-test");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    var f = b.Frame{ .c = undefined, .s = &state, .store = &store, .snap = .{} };
+    try state.compose.bind(&f);
+    try std.testing.expectEqualStrings("full-access", activePermissionMode(&f));
+    try std.testing.expectEqual(w.IconId.unlock, findPermissionMode(activePermissionMode(&f)).icon);
+    store.settings = try b.p.parse(b.p.SettingsState, a,
+        \\{"settings":{"runtimes":{"codex":{"mode":"supervised"}}}}
+    );
+    try std.testing.expectEqualStrings("approval-required", activePermissionMode(&f));
+    f.thread.PermissionMode = " AcCepTEdits ";
+    try std.testing.expectEqualStrings("auto-accept-edits", activePermissionMode(&f));
+    try setOwnedBytes(a, &state.compose.draft().perm_bytes, "auto");
+    try std.testing.expectEqualStrings("auto", activePermissionMode(&f));
+    for ([_][]const u8{ "", "unrecognized", "full-access", "bypassPermissions", "bypass" }) |raw| try std.testing.expectEqualStrings("full-access", normalizePermissionMode(raw));
+    for ([_][]const u8{ "approval-required", "default", "supervised" }) |raw| try std.testing.expectEqualStrings("approval-required", normalizePermissionMode(raw));
+    for ([_][]const u8{ "auto-accept-edits", "accept-edits", "acceptEdits" }) |raw| try std.testing.expectEqualStrings("auto-accept-edits", normalizePermissionMode(raw));
+}
+
+test "speed titles and descriptions localize provider names and both fast multipliers" {
+    var state = try b.WorkbenchState.init(std.testing.allocator);
+    defer state.deinit();
+    state.language = .zh_CN;
+    try std.testing.expectEqualStrings("标准", localizedSpeedTitle(&state, "standard", "Standard"));
+    try std.testing.expectEqualStrings("快速", localizedSpeedTitle(&state, "priority", "Fast"));
+    try std.testing.expectEqualStrings("极速", localizedSpeedTitle(&state, "ultrafast", "Ultrafast"));
+    try std.testing.expectEqualStrings("默认速度", localizedSpeedSubtitle(&state, .standard, "Balanced default speed tier"));
+    try std.testing.expectEqualStrings("2 倍速度，消耗更多额度", localizedSpeedSubtitle(&state, .fast, "2x speed, increased usage"));
+    try std.testing.expectEqualStrings("1.5 倍速度，用量更多", localizedSpeedSubtitle(&state, .fast, "Priority queue"));
+    try std.testing.expectEqualStrings("极速响应，适合对延迟敏感的工作", localizedSpeedSubtitle(&state, .ultra, "Fastest responses"));
+    state.language = .en;
+    try std.testing.expectEqualStrings("2x speed, increased usage", localizedSpeedSubtitle(&state, .fast, "2x speed"));
+    try std.testing.expectEqualStrings("Ultrafast", localizedSpeedTitle(&state, "turbo", "Custom name"));
 }

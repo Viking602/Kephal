@@ -3,7 +3,15 @@ const ui = @import("ui");
 const w = ui.widgets;
 const m = @import("mod.zig");
 const l = @import("controls.zig");
-const g = @import("tabs_general.zig");
+const Kind = m.HostImportKind;
+const kinds = [_]Kind{ .skill, .mcp, .plugin, .hook };
+const agents = [_]struct { rid: m.Str, label: m.Str }{
+    .{ .rid = "codex", .label = "Codex" },
+    .{ .rid = "claude", .label = "Claude" },
+    .{ .rid = "agy", .label = "AGY" },
+    .{ .rid = "pi", .label = "Pi" },
+    .{ .rid = "dim", .label = "Dim" },
+};
 const pcol = m.protocol;
 const Pane = l.Pane;
 const rect = w.rect;
@@ -35,61 +43,172 @@ fn compatPanel(p: *Pane, target: m.Str, rep: pcol.PiCompatReport) !void {
     }
 }
 
-fn runtimeHas(list: ?[]const m.Str, rid: m.Str) bool {
-    const items = list orelse return true;
-    if (items.len == 0) return true;
-    for (items) |raw| if (m.equal(pcol.canonicalRuntimeId(raw), rid)) return true;
-    return false;
+fn itemType(comptime kind: Kind) type {
+    return switch (kind) {
+        .skill => pcol.SkillItem,
+        .mcp => pcol.MCPItem,
+        .plugin => pcol.PluginItem,
+        .hook => pcol.HookItem,
+    };
 }
 
-fn toggleRuntimeList(c: *w.UiContext, current: ?[]const m.Str, rid: m.Str) ![]const m.Str {
-    var out: std.ArrayList(m.Str) = .empty;
-    const cur = current orelse &.{};
-    if (cur.len == 0) {
-        for (g.runtime_ids) |other| if (!m.equal(other, rid)) try out.append(c.temp(), other);
-        return out.items;
+fn entries(comptime kind: Kind, data: *const pcol.ExtensionsState) []const itemType(kind) {
+    return switch (kind) {
+        .skill => data.skills,
+        .mcp => data.mcps,
+        .plugin => data.plugins,
+        .hook => data.hooks,
+    } orelse &.{};
+}
+
+fn hostEntries(comptime kind: Kind, data: *const pcol.ExtensionsState) @TypeOf(@field(data, "host_" ++ @tagName(kind) ++ "s").?) {
+    return @field(data, "host_" ++ @tagName(kind) ++ "s") orelse &.{};
+}
+
+const Item = struct {
+    key: m.Str,
+    config_id: m.Str,
+    name: m.Str,
+    desc: m.Str,
+    origin: m.Str,
+    enabled: bool,
+    read_only: bool,
+    runtimes: ?[]const m.Str,
+    hook_event: ?m.Str,
+
+    fn shared(item: Item) bool {
+        return m.equal(item.origin, "shared") or m.equal(item.origin, "shared-agents") or std.mem.startsWith(u8, item.origin, "project-");
     }
-    var removed = false;
-    for (cur) |raw| {
-        if (m.equal(pcol.canonicalRuntimeId(raw), rid)) {
-            removed = true;
-            continue;
+
+    fn builtin(item: Item) bool {
+        return m.equal(item.origin, "builtin") or m.equal(item.origin, "system");
+    }
+
+    fn eligible(item: Item, rid: m.Str) bool {
+        const event = item.hook_event orelse return true;
+        for ([_]m.Str{ "host-", "project-" }) |prefix| {
+            if (std.mem.startsWith(u8, item.origin, prefix) and !m.equal(item.origin, "project-agents") and
+                !m.equal(pcol.canonicalRuntimeId(item.origin[prefix.len..]), rid)) return false;
         }
-        try out.append(c.temp(), raw);
+        if (m.equal(event, "PreCompact") or m.equal(event, "PostCompact") or m.equal(event, "SessionEnd"))
+            return m.equal(rid, "claude") or m.equal(rid, "codex") or m.equal(rid, "pi");
+        if (m.equal(event, "PermissionRequest")) return m.equal(rid, "claude") or m.equal(rid, "codex") or m.equal(rid, "dim");
+        for ([_]m.Str{ "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop" }) |supported| {
+            if (m.equal(event, supported)) return true;
+        }
+        return false;
     }
-    if (!removed) try out.append(c.temp(), rid);
-    return out.items;
+
+    fn selected(item: Item, rid: m.Str) bool {
+        if (!item.eligible(rid)) return false;
+        const mask = item.runtimes orelse return true;
+        if (mask.len == 0) return true;
+        for (mask) |raw| if (m.equal(pcol.canonicalRuntimeId(raw), rid)) return true;
+        return false;
+    }
+
+    fn matchesLens(item: Item, lens: usize) bool {
+        return lens == 0 or (item.enabled and item.selected(agents[lens - 1].rid));
+    }
+};
+
+fn itemInfo(comptime kind: Kind, raw: itemType(kind)) Item {
+    const cfg = if (kind == .hook or kind == .mcp) raw.config else raw;
+    const config_id = if (kind == .skill and std.mem.startsWith(u8, raw.key, "managed:"))
+        raw.key["managed:".len..]
+    else if (kind == .skill) raw.key else m.fallback(cfg.id, raw.key);
+    const detail = switch (kind) {
+        .skill => cfg.path,
+        .plugin => cfg.source,
+        .mcp => m.fallback(cfg.url, cfg.command),
+        .hook => cfg.command,
+    };
+    return .{
+        .key = raw.key,
+        .config_id = config_id,
+        .name = m.fallback(cfg.name, config_id),
+        .desc = m.fallback(cfg.description, detail),
+        .origin = cfg.origin,
+        .read_only = if (kind == .plugin) false else raw.read_only,
+        .enabled = cfg.enabled,
+        .runtimes = cfg.runtimes,
+        .hook_event = if (kind == .hook) cfg.event else null,
+    };
 }
 
-fn cloneOverridesWithToggle(c: *w.UiContext, src: ?pcol.Map(pcol.ExtensionOverride), key: m.Str, disabled: ?bool, runtimes: ?[]const m.Str) !pcol.Map(pcol.ExtensionOverride) {
-    var next = pcol.Map(pcol.ExtensionOverride){};
-    if (src) |existing| {
-        var it = existing.map.iterator();
-        while (it.next()) |entry| try next.map.put(c.temp(), entry.key_ptr.*, entry.value_ptr.*);
-    }
-    var ov = next.map.get(key) orelse pcol.ExtensionOverride{};
-    if (disabled) |d| ov.disabled = d;
-    if (runtimes) |rts| ov.runtimes = rts;
-    try next.map.put(c.temp(), key, ov);
-    return next;
+fn hostOrigin(origin: m.Str) m.Str {
+    return if (std.mem.startsWith(u8, origin, "host-")) origin["host-".len..] else origin;
 }
 
-fn runtimeScopeChips(p: *Pane, base_key: u64, current: ?[]const m.Str) !?[]const m.Str {
-    const c = p.f.c;
-    const r = p.row(24);
-    if (r.intersect(p.view).isEmpty()) return null;
-    var x = r.x;
-    for (g.runtime_ids, g.runtime_names, 0..) |rid, name, i| {
-        const on = runtimeHas(current, rid);
-        const bw = @min(r.right() - x, try l.buttonWidth(c, name, null) - 10);
-        if (bw < 28) break;
-        const chip = rect(x, r.y, bw, 22);
-        x += bw + 4;
-        const act = try c.control(w.childId(base_key, 100 + i), chip, true);
-        try w.badge(c, chip, name, if (on) .accent else .neutral);
-        if (act.clicked) return try toggleRuntimeList(c, current, rid);
+fn matchesHost(origin: m.Str, lens: usize) bool {
+    return lens == 0 or m.equal(pcol.canonicalRuntimeId(hostOrigin(origin)), agents[lens - 1].rid);
+}
+
+const Counts = struct {
+    tabs: [5]usize = @splat(0),
+    enabled: [agents.len][4]i64 = @splat(@splat(0)),
+
+    fn collect(data: *const pcol.ExtensionsState, lens: usize) Counts {
+        var result = Counts{};
+        inline for (kinds, 0..) |kind, k| {
+            for (entries(kind, data)) |raw| {
+                const item = itemInfo(kind, raw);
+                if (item.matchesLens(lens)) result.tabs[k] += 1;
+                if (item.enabled) for (agents, 0..) |agent, i| {
+                    if (item.selected(agent.rid)) result.enabled[i][k] += 1;
+                };
+            }
+            for (hostEntries(kind, data)) |cand| {
+                const cfg = if (kind == .hook or kind == .mcp) cand.config else cand;
+                if (matchesHost(cfg.origin, lens)) result.tabs[4] += 1;
+            }
+        }
+        // Prefer the daemon's effective totals when it supplies a runtime summary.
+        if (data.summaries) |summaries| for (agents, 0..) |agent, i| {
+            if (summaries.map.get(agent.rid)) |sum| result.enabled[i] = .{ sum.enabled_skill_count, sum.enabled_mcp_count, sum.enabled_plugin_count, sum.enabled_hook_count };
+        };
+        return result;
     }
-    return null;
+};
+
+const Change = union(enum) { enabled: bool, runtimes: []const m.Str };
+
+fn saveItem(p: *Pane, comptime kind: Kind, item: Item, change: Change) !void {
+    var next = p.f.s.data.extensions.settings;
+    const a = p.f.c.temp();
+    const managed_field = switch (kind) {
+        .skill => "managed_skills",
+        .mcp => "mcp_servers",
+        .plugin => "managed_plugins",
+        .hook => "hooks",
+    };
+    if (!item.shared()) {
+        const list = @field(next, managed_field) orelse &.{};
+        for (list, 0..) |cfg, i| {
+            if (!std.ascii.eqlIgnoreCase(cfg.id, item.config_id)) continue;
+            const copy = try a.dupe(@TypeOf(cfg), list);
+            switch (change) {
+                .enabled => |on| copy[i].enabled = on,
+                .runtimes => |mask| copy[i].runtimes = mask,
+            }
+            @field(next, managed_field) = copy;
+            return p.f.emit(.{ .extensions_save_settings = next });
+        }
+    }
+
+    const field = "shared_" ++ @tagName(kind) ++ "_overrides";
+    var overrides = pcol.Map(pcol.ExtensionOverride){};
+    if (@field(next, field)) |existing| overrides.map = try existing.map.clone(a);
+    var ov = overrides.map.get(item.key) orelse pcol.ExtensionOverride{};
+    switch (change) {
+        .enabled => |on| ov.disabled = !on,
+        .runtimes => |mask| ov.runtimes = mask,
+    }
+    if (ov.disabled or (ov.runtimes != null and ov.runtimes.?.len > 0)) {
+        try overrides.map.put(a, item.key, ov);
+    } else _ = overrides.map.swapRemove(item.key);
+    @field(next, field) = overrides;
+    try p.f.emit(.{ .extensions_save_settings = next });
 }
 
 fn parseEnvLines(c: *w.UiContext, raw: m.Str) !?pcol.Map(m.Str) {
@@ -119,136 +238,314 @@ fn rightAccentButton(c: *w.UiContext, key: u64, area: w.Rect, label: m.Str, icon
     return l.accentButton(c, key, rect(area.right() - bw, area.y + (area.h - 28) / 2, bw, 28), label, icon, enabled);
 }
 
-fn mcpSection(p: *Pane, data: *const pcol.ExtensionsState) !usize {
-    const f = p.f;
-    const s = f.s;
-    const c = f.c;
-    const bar = p.row(30);
-    if (!bar.intersect(p.view).isEmpty()) {
-        const add_lbl = s.local("Add MCP server", "添加 MCP 服务器");
-        const aw = @min(bar.w * 0.55, try l.buttonWidth(c, add_lbl, .plus));
-        if (try l.accentButton(c, id("ext.mcp.add"), rect(bar.x, bar.y + 1, aw, 28), add_lbl, .plus, true)) {
-            s.ext_mcp_form_open = !s.ext_mcp_form_open;
-            s.ext_mcp_edit_key = null;
-            s.ext_mcp_import_open = false;
-            c.requestFrame();
-        }
-        const imp_lbl = s.local("Import JSON", "导入 JSON");
-        const iw = @min(bar.w - aw - 8, try l.buttonWidth(c, imp_lbl, .upload));
-        if (iw > 36 and try l.glassButton(c, id("ext.mcp.import.toggle"), rect(bar.x + aw + 8, bar.y + 1, iw, 28), imp_lbl, .upload, true)) {
-            s.ext_mcp_import_open = !s.ext_mcp_import_open;
-            s.ext_mcp_form_open = false;
-            c.requestFrame();
-        }
-    }
-
-    if (s.ext_mcp_import_open) {
-        const json_ed = try s.editor(id("ext.mcp.json"), "", true);
-        _ = try w.textArea(c, id("ext.mcp.json"), p.row(84), json_ed, .{ .placeholder = "{\"mcpServers\": { ... }}" });
-        const ir = p.row(30);
-        const trimmed = std.mem.trim(u8, json_ed.text(), " \t\r\n");
-        if (!ir.intersect(p.view).isEmpty() and try rightAccentButton(c, id("ext.mcp.import.run"), ir, s.local("Import MCP JSON", "导入 MCP JSON"), .upload, trimmed.len > 0)) {
-            const dup = try c.temp().dupe(u8, trimmed);
-            try json_ed.setText("");
-            s.ext_mcp_import_open = false;
-            try f.emit(.{ .extension_import_mcp_json = dup });
-        }
-    }
-
-    if (s.ext_mcp_form_open) {
-        const transports = [_]m.Str{ "stdio", "http", "sse" };
-        if (try p.segmentAt(id("ext.mcp.transport"), p.row(30), &transports, s.ext_mcp_transport)) |ti| {
-            s.ext_mcp_transport = ti;
-            c.requestFrame();
-        }
-        const name_ed = try p.edit(id("ext.mcp.name"), s.local("Server name / ID", "服务器名称 / ID"), "", "filesystem");
-        const cmd_ed = if (s.ext_mcp_transport == 0) try p.edit(id("ext.mcp.cmd"), s.local("Command", "命令"), "", "npx") else null;
-        const args_ed = if (s.ext_mcp_transport == 0) try p.edit(id("ext.mcp.args"), s.local("Arguments", "参数"), "", "-y @modelcontextprotocol/server-filesystem .") else null;
-        const url_ed = if (s.ext_mcp_transport != 0) try p.edit(id("ext.mcp.url"), s.local("Endpoint URL", "服务端 URL"), "", "http://127.0.0.1:8080/mcp") else null;
-        const env_ed = try s.editor(id("ext.mcp.env"), "", true);
-        _ = try w.textArea(c, id("ext.mcp.env"), p.row(56), env_ed, .{ .placeholder = "KEY=VALUE" });
-        const sr = p.row(30);
-        const name_trim = std.mem.trim(u8, name_ed.text(), " \t");
-        if (!sr.intersect(p.view).isEmpty() and try rightAccentButton(c, id("ext.mcp.save"), sr, s.local("Save MCP server", "保存 MCP 服务器"), .save, name_trim.len > 0)) {
-            const cfg = pcol.MCPServerConfig{
-                .id = name_trim,
-                .name = name_trim,
-                .transport = transports[s.ext_mcp_transport],
-                .command = if (cmd_ed) |e| std.mem.trim(u8, e.text(), " \t") else "",
-                .args = if (args_ed) |e| try parseArgsTokens(c, e.text()) else null,
-                .url = if (url_ed) |e| std.mem.trim(u8, e.text(), " \t") else "",
-                .env = try parseEnvLines(c, env_ed.text()),
-                .enabled = true,
-            };
-            s.ext_mcp_form_open = false;
-            try f.emit(.{ .extension_save_mcp = cfg });
-        }
-    }
-
-    const mcps = data.mcps orelse &.{};
-    const probe_lbl = s.local("Probe", "检测");
-    const probe_w = @max(56, try l.buttonWidth(c, probe_lbl, null));
-    for (mcps, 0..) |item, idx| {
-        const key_h = m.keyed(id("mcp.item"), item.key);
-        const title = m.fallback(item.config.name, item.key);
-        const desc = m.fallback(item.config.url, item.config.command);
-        const has_probe_banner = m.equal(s.data.mcp_probe_key, item.key) and s.data.mcp_probe_status.len > 0;
-        const ctrl_w: f32 = 44 + 8 + probe_w + (if (!item.read_only) @as(f32, 6 + 28 + 4 + 28) else 0);
-        const row = try p.flatRow(title, desc, ctrl_w, 28, !has_probe_banner and idx + 1 < mcps.len);
-        if (!row.intersect(p.view).isEmpty()) {
-            var x = row.x;
-            if (try p.toggleAt(w.childId(key_h, 0), rect(x, row.y, 44, 28), item.config.enabled)) |on| {
-                var next_settings = data.settings;
-                next_settings.shared_mcp_overrides = try cloneOverridesWithToggle(c, data.settings.shared_mcp_overrides, item.key, !on, null);
-                try f.emit(.{ .extensions_save_settings = next_settings });
-            }
-            x += 52;
-            if (try l.glassButton(c, m.keyed(id("mcp.probe"), item.key), rect(x, row.y, probe_w, 28), probe_lbl, null, true)) {
-                try f.emit(.{ .extension_probe = item.key });
-            }
-            x += probe_w + 6;
-            if (!item.read_only) {
-                if ((try w.iconButton(c, w.childId(key_h, 1), rect(x, row.y, 28, 28), .pencil, .{})).clicked) {
-                    s.ext_mcp_form_open = true;
-                    s.ext_mcp_edit_key = key_h;
-                    s.ext_mcp_transport = if (m.equal(item.config.transport, "http")) 1 else if (m.equal(item.config.transport, "sse")) 2 else 0;
-                    try (try s.editor(id("ext.mcp.name"), "", false)).setText(m.fallback(item.config.name, item.config.id));
-                    try (try s.editor(id("ext.mcp.cmd"), "", false)).setText(item.config.command);
-                    try (try s.editor(id("ext.mcp.url"), "", false)).setText(item.config.url);
-                    c.requestFrame();
-                }
-                x += 32;
-                if ((try w.iconButton(c, w.childId(key_h, 2), rect(x, row.y, 28, 28), .trash, .{})).clicked) {
-                    try f.emit(.{ .extension_delete_mcp = m.fallback(item.config.id, item.key) });
-                }
-            }
-        }
-        if (has_probe_banner) {
-            try l.banner(p, s.data.mcp_probe_status, if (s.data.mcp_probe_ok orelse true) .success else .danger);
-        }
-    }
-    return mcps.len;
+fn widthOf(c: *w.UiContext, text: m.Str, px: f32) !f32 {
+    const size = try c.text.measure(text, .{ .px = px * c.scale, .weight = .semibold }, 0);
+    return @ceil(size.width / c.scale);
 }
 
-fn skillsSection(p: *Pane, data: *const pcol.ExtensionsState) !usize {
+// Keep each control intact when the settings pane becomes narrow.
+const PillRow = struct {
+    p: *Pane,
+    row: w.Rect,
+    x: f32,
+
+    fn begin(p: *Pane, height: f32) PillRow {
+        const row = p.spacedRow(height, 0);
+        return .{ .p = p, .row = row, .x = row.x };
+    }
+
+    fn take(flow: *PillRow, width: f32) w.Rect {
+        if (flow.x > flow.row.x and flow.x + width > flow.row.right()) {
+            flow.p.y += 6;
+            flow.row = flow.p.spacedRow(flow.row.h, 0);
+            flow.x = flow.row.x;
+        }
+        const r = rect(flow.x, flow.row.y, @min(flow.row.w, width), flow.row.h);
+        flow.x = r.right() + 6;
+        return r;
+    }
+};
+
+fn pillSurface(c: *w.UiContext, r: w.Rect, hit: w.Interaction, active: bool) !void {
+    const pal = c.palette;
+    const fill = if (active) pal.accent_surface else if (hit.hovered) pal.surface_hover else l.glassTint(pal, 0.44, 0.34);
+    const edge = if (hit.focused and c.focus_visible) pal.focus else if (active) ui.theme.withAlpha(pal.accent, 0.38) else pal.border_subtle;
+    try c.border(r, 8, fill, edge, 1 / c.scale);
+}
+
+fn agentPill(flow: *PillRow, key: u64, rid: ?m.Str, label: m.Str, count: ?i64, active: bool, enabled: bool) !bool {
+    const p = flow.p;
+    const c = p.f.c;
+    const lw = try widthOf(c, label, 12);
+    const digits = if (count) |n| try p.f.fmt("{d}", .{n}) else "";
+    const nw = if (count != null) 6 + try widthOf(c, digits, 11) else 0;
+    const r = flow.take(18 + 14 + 5 + lw + nw);
+    if (r.intersect(p.view).isEmpty()) return false;
+    const hit = if (enabled) try c.control(key, r, true) else w.Interaction{};
+    try pillSurface(c, r, hit, active);
+    const ink = if (active) c.palette.accent else if (!enabled) c.palette.text_subtle else c.palette.text;
+    const icon = rect(r.x + 9, r.y + (r.h - 14) / 2, 14, 14);
+    if (rid) |runtime| try c.runtimeBrand(runtime, icon, null) else try c.icon(.globe, icon, ink);
+    try c.labelWeight(rect(icon.right() + 5, r.y, lw, r.h), label, 12, .medium, ink, false);
+    if (count != null) try l.numericLabel(c, rect(r.right() - nw - 9, r.y, nw, r.h), digits, 11, if (active) ink else c.palette.text_muted);
+    return hit.clicked;
+}
+
+fn greenToggle(p: *Pane, key: u64, r: w.Rect, on: bool) !?bool {
+    const c = p.f.c;
+    const fill = c.palette.accent_fill;
+    defer c.palette.accent_fill = fill;
+    c.palette.accent_fill = c.palette.success;
+    return p.toggleAt(key, r, on);
+}
+
+fn policyRow(p: *Pane, comptime field: []const u8, title: m.Str, subtitle: m.Str) !void {
+    const c = p.f.c;
+    const tw = @max(1, p.body.w - 60);
+    var lines = try c.text.layoutLines(c.temp(), subtitle, .{ .px = 12 * c.scale }, tw * c.scale, .word, false);
+    defer lines.deinit();
+    const r = p.spacedRow(10 + 19 + 3 + lines.metrics.height / c.scale + 10, 0);
+    if (r.intersect(p.view).isEmpty()) return;
+    try c.labelWeight(rect(r.x, r.y + 10, tw, 19), title, 13.5, .semibold, c.palette.text, false);
+    try lines.emitGlyphs(c.scene, r.x * c.scale, (r.y + 32) * c.scale, c.palette.text_muted);
+    var next = p.f.s.data.extensions.settings;
+    if (try greenToggle(p, id("ext." ++ field), r, @field(next, field) orelse true)) |on| {
+        @field(next, field) = on;
+        p.f.s.data.extensions.settings = next;
+        try p.f.emit(.{ .extensions_save_settings = next });
+    }
+}
+
+fn divider(p: *Pane) !void {
+    const line = p.spacedRow(1 / p.f.c.scale, 0);
+    if (!line.intersect(p.view).isEmpty()) try w.divider(p.f.c, line, false);
+}
+
+fn cleanStartupCard(p: *Pane, counts: Counts) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
-    const bar = p.row(30);
-    if (!bar.intersect(p.view).isEmpty()) {
-        const lbl = s.local("Create skill", "新建技能");
-        const bw = @min(bar.w, try l.buttonWidth(c, lbl, .plus));
-        if (try l.accentButton(c, id("ext.skill.create.toggle"), rect(bar.x, bar.y + 1, bw, 28), lbl, .plus, true)) {
-            s.ext_create_skill_open = !s.ext_create_skill_open;
+    try p.beginSection();
+    try policyRow(p, "clean_startup", s.local("Clean startup isolation", "纯净启动隔离"), s.local(
+        "On startup, only built-in agent capabilities, enabled shared-directory items, and managed extensions load; private CLI directories stay isolated until imported.",
+        "启动时仅加载各 Agent 内置系统能力、共享目录启用项与独立托管扩展；各 CLI 私有目录保持隔离，按需导入后才会加载。",
+    ));
+    try divider(p);
+    p.y += 10;
+    var flow = PillRow.begin(p, 28);
+    var lens = s.ext_agent_filter;
+    if (try agentPill(&flow, id("ext.lens.all"), null, s.local("All agents", "全部 Agent"), null, lens == 0, true)) lens = 0;
+    for (agents, counts.enabled, 1..) |agent, totals, i| {
+        const total = totals[0] + totals[1] + totals[2] + totals[3];
+        if (try agentPill(&flow, m.keyed(id("ext.lens"), agent.rid), agent.rid, agent.label, total, lens == i, true)) lens = if (lens == i) 0 else i;
+    }
+    if (lens > 0) {
+        p.y += 8;
+        const agent = agents[lens - 1];
+        const n = counts.enabled[lens - 1];
+        const heading = try f.fmt("{s}{s}{s}", .{ s.local("Active for ", "对 "), agent.label, s.local("", " 生效") });
+        const heading_w = try widthOf(c, heading, 11.5);
+        const summary = try f.fmt("· {d} {s} · {d} MCP · {d} {s} · {d} {s}", .{
+            n[0],
+            s.local("skills", "技能"),
+            n[1],
+            n[2],
+            s.local("plugins", "插件"),
+            n[3],
+            s.local("hooks", "钩子"),
+        });
+        const reset = s.local("Show all agents", "显示全部 Agent");
+        const bw = 16 + try widthOf(c, reset, 11);
+        const summary_w = try widthOf(c, summary, 11.5);
+        const stacked = p.body.w < bw + 52 + heading_w + summary_w;
+        const wrap_counts = p.body.w < 44 + heading_w + summary_w;
+        const r = p.spacedRow(if (wrap_counts) 74 else if (stacked) 55 else 32, 0);
+        if (!r.intersect(p.view).isEmpty()) {
+            try c.border(r, 8, ui.theme.withAlpha(c.palette.accent_surface, 0.55), ui.theme.withAlpha(c.palette.accent, 0.24), 1 / c.scale);
+            try c.runtimeBrand(agent.rid, rect(r.x + 10, r.y + 9, 14, 14), null);
+            try c.labelWeight(rect(r.x + 30, r.y, heading_w, 32), heading, 11.5, .semibold, c.palette.accent, false);
+            const nums_x = if (wrap_counts) r.x + 10 else r.x + 36 + heading_w;
+            const nums_y = if (wrap_counts) r.y + 27 else r.y + 4;
+            try l.numericLabel(c, rect(nums_x, nums_y, @min(summary_w, r.right() - nums_x - 8), 24), summary, 11.5, c.palette.text_muted);
+            const reset_rect = rect(r.right() - bw - 6, r.bottom() - 27, bw, 22);
+            if ((try l.shellButton(c, id("ext.lens.clear"), reset_rect)).clicked) lens = 0;
+            try c.labelWeight(reset_rect, reset, 11, .medium, c.palette.accent, true);
+        }
+    }
+    if (lens != s.ext_agent_filter) {
+        s.ext_agent_filter = lens;
+        s.ext_scope_menu = null;
+        c.requestFrame();
+    }
+    p.y += 6;
+    try p.endSection();
+}
+
+const Tool = struct { key: m.Str, en: m.Str, zh: m.Str, icon: w.IconId };
+const actions = [_][]const Tool{
+    &.{.{ .key = "ext.skill.create.toggle", .en = "New skill", .zh = "新建技能", .icon = .plus }},
+    &.{
+        .{ .key = "ext.mcp.add", .en = "Add MCP server", .zh = "添加 MCP 服务器", .icon = .plus },
+    },
+    &.{
+        .{ .key = "ext.market.toggle", .en = "Pi Market", .zh = "Pi 插件市场", .icon = .sparkles },
+        .{ .key = "ext.plugin.create.toggle", .en = "New JS/TS plugin", .zh = "新建 JS/TS 插件", .icon = .plus },
+        .{ .key = "ext.plugin.import", .en = "Import plugin", .zh = "导入插件", .icon = .download },
+    },
+    &.{.{ .key = "ext.hook.add", .en = "Add hook", .zh = "添加钩子", .icon = .plus }},
+    &.{},
+};
+
+fn toolbarAction(f: *m.Frame, i: usize) !void {
+    const s = f.s;
+    switch (s.extension_tab) {
+        0 => s.ext_create_skill_open = !s.ext_create_skill_open,
+        1 => {
+            s.ext_mcp_form_open = !s.ext_mcp_form_open;
+            s.ext_mcp_transport = 0;
+            s.ext_mcp_edit_key = null;
+            s.ext_mcp_import_open = false;
+        },
+        2 => switch (i) {
+            0 => {
+                s.ext_market_open = !s.ext_market_open;
+                if (s.ext_market_open and s.data.market.len == 0)
+                    try f.emit(.{ .extension_search_market = (try s.editor(id("market.query"), "", false)).text() });
+            },
+            1 => s.ext_create_plugin_open = !s.ext_create_plugin_open,
+            else => try f.emit(.extension_import_local_plugin),
+        },
+        3 => {
+            s.ext_hook_form_open = !s.ext_hook_form_open;
+            s.ext_hook_edit_key = null;
+            s.ext_hook_event = 0;
+        },
+        else => {},
+    }
+    f.c.requestFrame();
+}
+
+fn tabBar(p: *Pane, counts: [5]usize) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    var labels: [5]m.Str = undefined;
+    var tabs_w: f32 = 6;
+    for ([_]m.Str{ s.local("Skills", "技能"), "MCP", s.local("Plugins", "插件"), s.local("Hooks", "钩子"), s.local("Host import", "本机导入") }, counts, &labels) |name, n, *label| {
+        label.* = try f.fmt("{s} ({d})", .{ name, n });
+        tabs_w += 20 + try widthOf(c, label.*, 13);
+    }
+    const row = p.row(32);
+    const seg = rect(row.x, row.y, @min(row.w, tabs_w), row.h);
+    if (try p.segmentAt(id("ext.tabs"), seg, &labels, s.extension_tab)) |i| {
+        s.extension_tab = i;
+        s.ext_scope_menu = null;
+        if (i == 4 and counts[4] == 0) try f.emit(.extension_reload);
+        c.requestFrame();
+    }
+    const tools = actions[s.extension_tab];
+    var widths: [3]f32 = undefined;
+    var total: f32 = 0;
+    for (tools, 0..) |tool, i| {
+        widths[i] = @min(row.w, try l.buttonWidth(c, s.local(tool.en, tool.zh), tool.icon));
+        total += widths[i] + (if (i == 0) @as(f32, 0) else 6);
+    }
+    var start: usize = 0;
+    while (start < tools.len) {
+        var end = start + 1;
+        var line_w = widths[start];
+        while (end < tools.len and line_w + widths[end] + 6 <= row.w) : (end += 1) line_w += 6 + widths[end];
+        const band = if (total + seg.w + 8 <= row.w) row else p.row(28);
+        var x = band.right() - line_w;
+        for (tools[start..end], start..) |tool, i| {
+            if (try l.glassButton(c, id(tool.key), rect(x, band.y + (band.h - 28) / 2, widths[i], 28), s.local(tool.en, tool.zh), tool.icon, true))
+                try toolbarAction(f, i);
+            x += widths[i] + 6;
+        }
+        start = end;
+    }
+    p.y += 4;
+}
+
+fn searchFilters(p: *Pane, comptime kind: Kind) !m.Str {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const key = id("ext." ++ @tagName(kind) ++ ".search");
+    const ed = try s.editor(key, "", false);
+    const labels = [_]m.Str{ s.local("All", "全部"), s.local("Enabled", "已启用"), s.local("Shared folder", "共享目录"), s.local("Managed", "独立托管") };
+    var widths: [labels.len]f32 = undefined;
+    var filters_w: f32 = 6;
+    for (labels, &widths) |label, *width| {
+        width.* = 16 + try widthOf(c, label, 11.5);
+        filters_w += width.*;
+    }
+    const row = p.row(32);
+    const stacked = row.w < filters_w + 10 + 150;
+    const search = rect(row.x, row.y, if (stacked) row.w else row.w - filters_w - 10, 32);
+    if (!search.intersect(p.view).isEmpty()) {
+        try c.border(search, 8, l.glassTint(c.palette, 0.52, 0.40), if (c.layout.focused == key) c.palette.focus else c.palette.border_subtle, 1 / c.scale);
+        try c.icon(.search, rect(search.x + 10, search.y + 9, 14, 14), c.palette.icon_muted);
+        const placeholder = switch (kind) {
+            .skill => s.local("Search skills…", "搜索技能..."),
+            .mcp => s.local("Search MCP…", "搜索 MCP..."),
+            .plugin => s.local("Search plugins…", "搜索插件..."),
+            .hook => s.local("Search hooks…", "搜索钩子..."),
+        };
+        _ = try w.textInput(c, key, search.inset(.{ .left = 23, .right = if (ed.text().len > 0) 30 else 5 }), ed, .{ .font = .{ .px = 12.5 }, .borderless = true, .placeholder = placeholder });
+        if (ed.text().len > 0 and (try w.iconButton(c, w.childId(key, 0), rect(search.right() - 26, search.y + 6, 20, 20), .x, .{ .tooltip = s.local("Clear search", "清除搜索") })).clicked) {
+            try ed.setText("");
+            _ = c.layout.setFocus(key);
             c.requestFrame();
         }
     }
+    const band = if (stacked) p.row(28) else row;
+    const r = rect(band.right() - @min(filters_w, band.w), band.y + (band.h - 28) / 2, @min(filters_w, band.w), 28);
+    if (!r.intersect(p.view).isEmpty()) {
+        try c.border(r, 14, l.glassTint(c.palette, 0.34, 0.30), c.palette.border_subtle, 1 / c.scale);
+        var x = r.x + 3;
+        for (labels, widths, 0..) |label, width, i| {
+            const chip = rect(x, r.y + 3, width * (r.w - 6) / (filters_w - 6), r.h - 6);
+            const hit = try c.control(w.childId(id("ext.origin"), i), chip, true);
+            if (hit.clicked) {
+                s.ext_origin_filter = i;
+                s.ext_scope_menu = null;
+                c.requestFrame();
+            }
+            const active = s.ext_origin_filter == i;
+            if (active or hit.hovered or (hit.focused and c.focus_visible)) try c.border(chip, 11, if (active) c.palette.surface_raised else c.palette.surface_hover, if (hit.focused and c.focus_visible) c.palette.focus else c.palette.border_subtle, 1 / c.scale);
+            try c.labelWeight(chip, label, 11.5, .medium, if (active) c.palette.text else c.palette.text_muted, true);
+            x = chip.right();
+        }
+    }
+    p.y += 4;
+    return std.mem.trim(u8, ed.text(), " \t\r\n");
+}
 
+fn formField(p: *Pane, label: m.Str) !w.Rect {
+    const r = p.row(32);
+    const title_width = @min(180, r.w * 0.38);
+    try p.f.c.label(rect(r.x, r.y, title_width - 6, r.h), label, 12.5, p.f.c.palette.text_muted, false);
+    return r.inset(.{ .left = title_width });
+}
+
+fn formEdit(p: *Pane, key: u64, label: m.Str, initial: m.Str, placeholder: m.Str) !*m.Editor {
+    const ed = try p.f.s.editor(key, initial, false);
+    const r = try formField(p, label);
+    if (!r.intersect(p.view).isEmpty()) _ = try w.textInput(p.f.c, key, r, ed, .{ .font = .{ .px = 12.5 }, .placeholder = placeholder });
+    return ed;
+}
+
+fn createSkill(p: *Pane) !void {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
     if (s.ext_create_skill_open) {
-        const name_ed = try p.edit(id("ext.skill.name"), s.local("Skill name", "技能名称"), "", "code-review");
-        const desc_ed = try p.edit(id("ext.skill.desc"), s.local("Description", "描述"), "", s.local("When and how to use this skill", "描述适用场景与用法"));
+        try p.section(s.local("New skill", "新建技能"));
+        const name_ed = try formEdit(p, id("ext.skill.name"), s.local("Skill name", "技能名称"), "", "code-review");
+        const desc_ed = try formEdit(p, id("ext.skill.desc"), s.local("Description", "描述"), "", s.local("When and how to use this skill", "描述适用场景与用法"));
         const body_ed = try s.editor(id("ext.skill.body"), "", true);
-        _ = try w.textArea(c, id("ext.skill.body"), p.row(84), body_ed, .{ .placeholder = "# Skill instructions (SKILL.md)…" });
+        _ = try w.textArea(c, id("ext.skill.body"), p.row(84), body_ed, .{ .font = .{ .px = 12.5 }, .placeholder = "# Skill instructions (SKILL.md)…" });
         const sr = p.row(30);
         const trimmed = std.mem.trim(u8, name_ed.text(), " \t");
         if (!sr.intersect(p.view).isEmpty() and try rightAccentButton(c, id("ext.skill.create.save"), sr, s.local("Create skill", "创建技能"), .save, trimmed.len > 0)) {
@@ -259,72 +556,19 @@ fn skillsSection(p: *Pane, data: *const pcol.ExtensionsState) !usize {
                 .content = body_ed.text(),
             } });
         }
+        try p.endSection();
     }
-
-    const edit_lbl = s.local("Edit", "编辑");
-    const edit_w = @max(62, try l.buttonWidth(c, edit_lbl, .pencil));
-    var count: usize = 0;
-    for (data.skills orelse &.{}) |item| {
-        count += 1;
-        const sk_id = m.keyed(id("skill.item"), item.key);
-        const ctrl_w: f32 = 44 + 8 + edit_w + (if (!item.read_only) @as(f32, 6 + 28) else 0);
-        const row = try p.flatRow(m.fallback(item.name, item.key), m.fallback(item.description, item.path), ctrl_w, 28, false);
-        if (!row.intersect(p.view).isEmpty()) {
-            if (try p.toggleAt(w.childId(sk_id, 0), rect(row.x, row.y, 44, 28), item.enabled)) |on| {
-                var next_settings = data.settings;
-                next_settings.shared_skill_overrides = try cloneOverridesWithToggle(c, data.settings.shared_skill_overrides, item.key, !on, null);
-                try f.emit(.{ .extensions_save_settings = next_settings });
-            }
-            if (try l.glassButton(c, w.childId(sk_id, 1), rect(row.x + 52, row.y, edit_w, 28), edit_lbl, .pencil, true)) {
-                s.ext_edit_skill_key = if (s.ext_edit_skill_key == sk_id) null else sk_id;
-                try f.emit(.{ .extension_read_skill = item.key });
-            }
-            if (!item.read_only and (try w.iconButton(c, w.childId(sk_id, 2), rect(row.right() - 28, row.y, 28, 28), .trash, .{})).clicked) {
-                try f.emit(.{ .extension_delete_skill = item.key });
-            }
-        }
-        if (try runtimeScopeChips(p, sk_id, item.runtimes)) |next_rts| {
-            var next_settings = data.settings;
-            next_settings.shared_skill_overrides = try cloneOverridesWithToggle(c, data.settings.shared_skill_overrides, item.key, null, next_rts);
-            try f.emit(.{ .extensions_save_settings = next_settings });
-        }
-        if (s.ext_edit_skill_key == sk_id) {
-            const initial = if (m.equal(s.data.skill_editor_key, item.key)) s.data.skill_editor_content else "";
-            const ed = try s.editor(w.childId(sk_id, 3), initial, true);
-            _ = try w.textArea(c, w.childId(sk_id, 3), p.row(110), ed, .{ .placeholder = "SKILL.md content…" });
-            const sr = p.row(30);
-            if (!sr.intersect(p.view).isEmpty() and try rightAccentButton(c, w.childId(sk_id, 4), sr, s.local("Save skill", "保存技能"), .save, true)) {
-                s.ext_edit_skill_key = null;
-                try f.emit(.{ .extension_save_skill = .{ .key = item.key, .name = item.name, .description = item.description, .content = ed.text() } });
-            }
-        }
-    }
-    return count;
 }
 
-fn pluginsSection(p: *Pane, data: *const pcol.ExtensionsState) !usize {
+fn createPlugin(p: *Pane) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
-    const bar = p.row(30);
-    if (!bar.intersect(p.view).isEmpty()) {
-        const add_lbl = s.local("Create JS plugin", "新建 JS 脚本插件");
-        const aw = @min(bar.w * 0.55, try l.buttonWidth(c, add_lbl, .plus));
-        if (try l.accentButton(c, id("ext.plugin.create.toggle"), rect(bar.x, bar.y + 1, aw, 28), add_lbl, .plus, true)) {
-            s.ext_create_plugin_open = !s.ext_create_plugin_open;
-            c.requestFrame();
-        }
-        const imp_lbl = s.local("Import local plugin", "导入本地插件");
-        const iw = @min(bar.w - aw - 8, try l.buttonWidth(c, imp_lbl, .folder_open));
-        if (iw > 36 and try l.glassButton(c, id("ext.plugin.import"), rect(bar.x + aw + 8, bar.y + 1, iw, 28), imp_lbl, .folder_open, true)) {
-            try f.emit(.extension_import_local_plugin);
-        }
-    }
-
     if (s.ext_create_plugin_open) {
-        const pid_ed = try p.edit(id("ext.plugin.id"), s.local("Plugin ID", "插件 ID"), "", "my-plugin");
-        const pname_ed = try p.edit(id("ext.plugin.name"), s.local("Name", "名称"), "", "My Script Plugin");
-        const pdesc_ed = try p.edit(id("ext.plugin.desc"), s.local("Description", "描述"), "", "");
+        try p.section(s.local("New JS/TS plugin", "新建 JS/TS 插件"));
+        const pid_ed = try formEdit(p, id("ext.plugin.id"), s.local("Plugin ID", "插件 ID"), "", "my-plugin");
+        const pname_ed = try formEdit(p, id("ext.plugin.name"), s.local("Name", "名称"), "", "My Script Plugin");
+        const pdesc_ed = try formEdit(p, id("ext.plugin.desc"), s.local("Description", "描述"), "", "");
         const sr = p.row(30);
         const trimmed = std.mem.trim(u8, pid_ed.text(), " \t");
         if (!sr.intersect(p.view).isEmpty() and try rightAccentButton(c, id("ext.plugin.create.save"), sr, s.local("Create plugin", "创建插件"), .save, trimmed.len > 0)) {
@@ -335,309 +579,855 @@ fn pluginsSection(p: *Pane, data: *const pcol.ExtensionsState) !usize {
                 .description = std.mem.trim(u8, pdesc_ed.text(), " \t"),
             } });
         }
+        try p.endSection();
     }
-
-    const reload_lbl = s.local("Reload", "重载");
-    const logs_lbl = s.local("Logs", "日志");
-    const reload_w = try l.buttonWidth(c, reload_lbl, .refresh);
-    const logs_w = try l.buttonWidth(c, logs_lbl, .scroll_text);
-    var count: usize = 0;
-    for (data.plugins orelse &.{}) |item| {
-        count += 1;
-        const pk = m.keyed(id("plugin.item"), m.fallback(item.id, item.key));
-        const pid = m.fallback(item.id, item.key);
-        const title = try f.fmt("{s}{s}", .{ m.fallback(item.name, pid), if (item.version.len > 0) try f.fmt(" v{s}", .{item.version}) else "" });
-        const ctrl_w = 44 + 8 + reload_w + 6 + logs_w + 6 + 28;
-        const row = try p.flatRow(title, m.fallback(item.description, item.source), ctrl_w, 28, false);
-        if (!row.intersect(p.view).isEmpty()) {
-            var x = row.x;
-            if (try p.toggleAt(w.childId(pk, 0), rect(x, row.y, 44, 28), item.enabled)) |on| {
-                var next_settings = data.settings;
-                next_settings.shared_plugin_overrides = try cloneOverridesWithToggle(c, data.settings.shared_plugin_overrides, item.key, !on, null);
-                try f.emit(.{ .extensions_save_settings = next_settings });
-            }
-            x += 52;
-            if (try l.glassButton(c, w.childId(pk, 1), rect(x, row.y, reload_w, 28), reload_lbl, .refresh, true)) {
-                try f.emit(.{ .extension_plugin_reload = pid });
-            }
-            x += reload_w + 6;
-            if (try l.glassButton(c, w.childId(pk, 2), rect(x, row.y, logs_w, 28), logs_lbl, .scroll_text, true)) {
-                s.ext_plugin_logs_open = if (s.ext_plugin_logs_open == pk) null else pk;
-                try f.emit(.{ .extension_plugin_logs = pid });
-            }
-            if ((try w.iconButton(c, w.childId(pk, 3), rect(row.right() - 28, row.y, 28, 28), .trash, .{})).clicked) {
-                try f.emit(.{ .extension_delete_plugin = pid });
-            }
-        }
-        if (item.script_error.len > 0) try l.banner(p, item.script_error, .danger);
-        if (item.pi_compat) |rep| try compatPanel(p, pid, rep);
-        if (try runtimeScopeChips(p, pk, item.runtimes)) |next_rts| {
-            var next_settings = data.settings;
-            next_settings.shared_plugin_overrides = try cloneOverridesWithToggle(c, data.settings.shared_plugin_overrides, item.key, null, next_rts);
-            try f.emit(.{ .extensions_save_settings = next_settings });
-        }
-        if (s.ext_plugin_logs_open == pk) {
-            const box = p.row(96);
-            if (!box.intersect(p.view).isEmpty()) {
-                try c.border(box, 8, c.palette.code_bg, c.palette.border_subtle, 1 / c.scale);
-                const inner = box.inset(.all(8));
-                var lp = try l.Pane.begin(f, inner, inner.w, w.childId(pk, 4), &s.plugin_logs_scroll);
-                defer lp.restore();
-                const show_logs = m.equal(s.data.plugin_logs_id, pid) and s.data.plugin_logs.len > 0;
-                if (!show_logs) {
-                    try lp.note(s.local("No plugin logs yet.", "暂无插件日志。"));
-                } else for (s.data.plugin_logs) |entry| {
-                    const lr = lp.spacedRow(16, 2);
-                    if (!lr.intersect(lp.view).isEmpty()) {
-                        const txt = try f.fmt("[{s}] {s} {s}", .{ m.fallback(entry.level, "info"), entry.timestamp, entry.message });
-                        try c.labelStyled(lr, txt, .{ .px = 11, .mono = true, .color = if (m.equal(entry.level, "error")) c.palette.danger else c.palette.text_muted });
-                    }
-                }
-                try lp.finish();
-            }
-        }
-    }
-    return count;
 }
 
-fn hooksSection(p: *Pane, data: *const pcol.ExtensionsState) !usize {
+fn editSource(p: *Pane, comptime kind: Kind, key: ?u64) ?itemType(kind) {
+    const target = key orelse return null;
+    for (entries(kind, &p.f.s.data.extensions)) |raw| {
+        if (m.keyed(id(@tagName(kind) ++ ".item"), raw.key) == target) return raw;
+    }
+    return null;
+}
+
+fn mcpForm(p: *Pane) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
-    const bar = p.row(30);
-    if (!bar.intersect(p.view).isEmpty()) {
-        const lbl = s.local("Add hook", "添加钩子");
-        const bw = @min(bar.w, try l.buttonWidth(c, lbl, .plus));
-        if (try l.accentButton(c, id("ext.hook.add"), rect(bar.x, bar.y + 1, bw, 28), lbl, .plus, true)) {
-            s.ext_hook_form_open = !s.ext_hook_form_open;
-            s.ext_hook_edit_key = null;
-            c.requestFrame();
+    if (!s.ext_mcp_form_open) return;
+    if (try l.settingsGlassButton(c, id("ext.mcp.import.toggle"), p.row(28), s.local("Import JSON", "导入 JSON"), .upload, true)) s.ext_mcp_import_open = !s.ext_mcp_import_open;
+    if (s.ext_mcp_import_open) {
+        try p.section(s.local("Import JSON", "导入 JSON"));
+        const json_ed = try s.editor(id("ext.mcp.json"), "", true);
+        _ = try w.textArea(c, id("ext.mcp.json"), p.row(84), json_ed, .{ .font = .{ .px = 12.5 }, .placeholder = "{\"mcpServers\": { ... }}" });
+        const ir = p.row(30);
+        const trimmed = std.mem.trim(u8, json_ed.text(), " \t\r\n");
+        if (!ir.intersect(p.view).isEmpty() and try rightAccentButton(c, id("ext.mcp.import.run"), ir, s.local("Import MCP JSON", "导入 MCP JSON"), .upload, trimmed.len > 0)) {
+            const dup = try c.temp().dupe(u8, trimmed);
+            try json_ed.setText("");
+            s.ext_mcp_import_open = false;
+            try f.emit(.{ .extension_import_mcp_json = dup });
         }
+        try p.endSection();
     }
-
-    if (s.ext_hook_form_open) {
-        const events = [_]m.Str{ "PreToolUse", "PostToolUse", "Stop", "Notification", "SessionStart", "UserPromptSubmit" };
-        if (try p.menu(id("ext.hook.event"), s.local("Event", "触发事件"), &events, @min(s.ext_hook_event, events.len - 1))) |ei| {
-            s.ext_hook_event = ei;
-            c.requestFrame();
+    const current = editSource(p, .mcp, s.ext_mcp_edit_key);
+    if (s.ext_mcp_edit_key != null and current == null) return;
+    var cfg = if (current) |item| item.config else pcol.MCPServerConfig{ .enabled = true };
+    try p.section(if (current == null) s.local("Add MCP server", "添加 MCP 服务器") else s.local("Edit MCP server", "编辑 MCP 服务器"));
+    const base = s.ext_mcp_edit_key orelse id("ext.mcp.new");
+    const transports = [_]m.Str{ "stdio", "http" };
+    if (try p.segmentAt(id("ext.mcp.transport"), p.row(30), &transports, s.ext_mcp_transport)) |ti| s.ext_mcp_transport = ti;
+    const name = try formEdit(p, w.childId(base, 10), s.local("Server name / ID", "服务器名称 / ID"), m.fallback(cfg.name, cfg.id), "filesystem");
+    cfg.transport = transports[s.ext_mcp_transport];
+    if (s.ext_mcp_transport == 0) {
+        cfg.command = (try formEdit(p, w.childId(base, 11), s.local("Command", "命令"), cfg.command, "npx")).text();
+        const args = try std.mem.join(c.temp(), " ", cfg.args orelse &.{});
+        const args_ed = try formEdit(p, w.childId(base, 12), s.local("Arguments", "参数"), args, "-y @modelcontextprotocol/server-filesystem .");
+        if (!m.equal(args, args_ed.text())) cfg.args = try parseArgsTokens(c, args_ed.text());
+        cfg.url = "";
+    } else {
+        cfg.url = (try formEdit(p, w.childId(base, 13), s.local("Endpoint URL", "服务端 URL"), cfg.url, "http://127.0.0.1:8080/mcp")).text();
+        cfg.bearer_token_env = (try formEdit(p, w.childId(base, 15), s.local("Bearer token env var", "Bearer 令牌环境变量"), cfg.bearer_token_env, "TOKEN_ENV")).text();
+        var header_lines: std.ArrayList(m.Str) = .empty;
+        if (cfg.headers) |map| {
+            var it = map.map.iterator();
+            while (it.next()) |entry| try header_lines.append(c.temp(), try f.fmt("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
         }
-        const name_ed = try p.edit(id("ext.hook.name"), s.local("Hook name", "名称"), "", "lint-check");
-        const match_ed = try p.edit(id("ext.hook.matcher"), s.local("Matcher", "匹配器"), "", "Bash|Write");
-        const cmd_ed = try p.edit(id("ext.hook.cmd"), s.local("Command", "命令"), "", "npm run lint");
-        const tout_ed = try p.edit(id("ext.hook.timeout"), s.local("Timeout (sec)", "超时（秒）"), "30", "30");
-        const sr = p.row(30);
-        const cmd_trim = std.mem.trim(u8, cmd_ed.text(), " \t");
-        if (!sr.intersect(p.view).isEmpty() and try rightAccentButton(c, id("ext.hook.save"), sr, s.local("Save hook", "保存钩子"), .save, cmd_trim.len > 0)) {
-            const nm = std.mem.trim(u8, name_ed.text(), " \t");
-            const tout = std.fmt.parseInt(i64, std.mem.trim(u8, tout_ed.text(), " \t"), 10) catch 30;
-            s.ext_hook_form_open = false;
-            try f.emit(.{ .extension_save_hook = .{
-                .id = m.fallback(nm, events[s.ext_hook_event]),
-                .name = m.fallback(nm, events[s.ext_hook_event]),
-                .event = events[s.ext_hook_event],
-                .matcher = std.mem.trim(u8, match_ed.text(), " \t"),
-                .command = cmd_trim,
-                .timeout_sec = tout,
-                .enabled = true,
-            } });
-        }
+        const initial = try std.mem.join(c.temp(), "\n", header_lines.items);
+        try p.note(s.local("HTTP Headers", "HTTP 请求头"));
+        const he = try s.editor(w.childId(base, 16), initial, true);
+        _ = try w.textArea(c, w.childId(base, 16), p.row(68), he, .{ .placeholder = "Header=Value", .font = .{ .px = 12, .mono = true } });
+        if (!m.equal(he.text(), initial)) cfg.headers = try parseEnvLines(c, he.text());
+        cfg.command = "";
+        cfg.args = null;
     }
-
-    const hooks = data.hooks orelse &.{};
-    const test_lbl = s.local("Test", "测试");
-    const test_w = try l.buttonWidth(c, test_lbl, .play);
-    for (hooks, 0..) |item, idx| {
-        const hk = m.keyed(id("hook.item"), item.key);
-        const desc = try f.fmt("{s}{s}", .{ m.fallback(item.config.event, "—"), if (item.config.matcher.len > 0) try f.fmt(" · {s}", .{item.config.matcher}) else "" });
-        const has_banner = m.equal(s.data.hook_test_key, item.key) and s.data.hook_test_status.len > 0;
-        const ctrl_w: f32 = 44 + 8 + test_w + (if (!item.read_only) @as(f32, 6 + 28 + 4 + 28) else 0);
-        const row = try p.flatRow(m.fallback(item.config.name, item.key), desc, ctrl_w, 28, !has_banner and idx + 1 < hooks.len);
-        if (!row.intersect(p.view).isEmpty()) {
-            var x = row.x;
-            if (try p.toggleAt(w.childId(hk, 0), rect(x, row.y, 44, 28), item.config.enabled)) |on| {
-                var next_settings = data.settings;
-                next_settings.shared_hook_overrides = try cloneOverridesWithToggle(c, data.settings.shared_hook_overrides, item.key, !on, null);
-                try f.emit(.{ .extensions_save_settings = next_settings });
-            }
-            x += 52;
-            if (try l.glassButton(c, m.keyed(id("hook.test"), item.key), rect(x, row.y, test_w, 28), test_lbl, .play, true)) {
-                try f.emit(.{ .extension_test_hook = item.key });
-            }
-            x += test_w + 6;
-            if (!item.read_only) {
-                if ((try w.iconButton(c, w.childId(hk, 1), rect(x, row.y, 28, 28), .pencil, .{})).clicked) {
-                    s.ext_hook_form_open = true;
-                    s.ext_hook_edit_key = hk;
-                    try (try s.editor(id("ext.hook.name"), "", false)).setText(item.config.name);
-                    try (try s.editor(id("ext.hook.matcher"), "", false)).setText(item.config.matcher);
-                    try (try s.editor(id("ext.hook.cmd"), "", false)).setText(item.config.command);
-                    c.requestFrame();
-                }
-                if ((try w.iconButton(c, w.childId(hk, 2), rect(row.right() - 28, row.y, 28, 28), .trash, .{})).clicked) {
-                    try f.emit(.{ .extension_delete_hook = m.fallback(item.config.id, item.key) });
-                }
-            }
-        }
-        if (has_banner) {
-            try l.banner(p, s.data.hook_test_status, if (s.data.hook_test_ok orelse true) .success else .danger);
-        }
+    var lines: std.ArrayList(m.Str) = .empty;
+    if (cfg.env) |env| {
+        var it = env.map.iterator();
+        while (it.next()) |entry| try lines.append(c.temp(), try f.fmt("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
     }
-    return hooks.len;
+    const env_text = try std.mem.join(c.temp(), "\n", lines.items);
+    const env_ed = try s.editor(w.childId(base, 14), env_text, true);
+    _ = try w.textArea(c, w.childId(base, 14), p.row(56), env_ed, .{ .font = .{ .px = 12 }, .placeholder = "KEY=VALUE" });
+    cfg.name = std.mem.trim(u8, name.text(), " \t");
+    if (cfg.id.len == 0) cfg.id = cfg.name;
+    if (try rightAccentButton(c, id("ext.mcp.save"), p.row(30), s.local("Save MCP server", "保存 MCP 服务器"), .save, cfg.name.len > 0)) {
+        if (!m.equal(env_text, env_ed.text())) cfg.env = try parseEnvLines(c, env_ed.text());
+        try f.emit(.{ .extension_save_mcp = cfg });
+        s.ext_mcp_form_open = false;
+    }
+    try p.endSection();
 }
 
-fn marketSection(p: *Pane) !usize {
+const hook_events = [_]m.Str{ "PreToolUse", "PostToolUse", "Stop", "Notification", "SessionStart", "UserPromptSubmit", "PreCompact", "PostCompact", "PermissionRequest", "SessionEnd" };
+
+fn eventIndex(event: m.Str) usize {
+    for (hook_events, 0..) |known, i| if (m.equal(known, event)) return i;
+    return hook_events.len;
+}
+
+fn hookForm(p: *Pane) !void {
+    const f = p.f;
+    const s = f.s;
+    if (!s.ext_hook_form_open) return;
+    const current = editSource(p, .hook, s.ext_hook_edit_key);
+    if (s.ext_hook_edit_key != null and current == null) return;
+    var cfg = if (current) |item| item.config else pcol.HookConfig{ .enabled = true, .timeout_sec = 30 };
+    try p.section(if (current == null) s.local("Add hook", "添加钩子") else s.local("Edit hook", "编辑钩子"));
+    const base = s.ext_hook_edit_key orelse id("ext.hook.new");
+    const events: []const m.Str = if (cfg.event.len > 0 and eventIndex(cfg.event) == hook_events.len)
+        try std.mem.concat(f.c.temp(), m.Str, &.{ &hook_events, &.{cfg.event} })
+    else
+        &hook_events;
+    s.ext_hook_event = @min(s.ext_hook_event, events.len - 1);
+    if (try l.choice(f, id("ext.hook.event"), try formField(p, s.local("Event", "触发事件")), events, s.ext_hook_event)) |ei| s.ext_hook_event = ei;
+    cfg.event = events[s.ext_hook_event];
+    const name = try formEdit(p, w.childId(base, 10), s.local("Hook name", "名称"), cfg.name, "lint-check");
+    cfg.matcher = (try formEdit(p, w.childId(base, 11), s.local("Matcher", "匹配器"), cfg.matcher, "Bash|Write")).text();
+    cfg.command = std.mem.trim(u8, (try formEdit(p, w.childId(base, 12), s.local("Command", "命令"), cfg.command, "npm run lint")).text(), " \t");
+    const timeout = try formEdit(p, w.childId(base, 13), s.local("Timeout (sec)", "超时（秒）"), try f.fmt("{d}", .{cfg.timeout_sec}), "30");
+    if (try rightAccentButton(f.c, id("ext.hook.save"), p.row(30), s.local("Save hook", "保存钩子"), .save, cfg.command.len > 0)) {
+        cfg.name = m.fallback(std.mem.trim(u8, name.text(), " \t"), cfg.event);
+        if (cfg.id.len == 0) cfg.id = cfg.name;
+        cfg.timeout_sec = std.fmt.parseInt(i64, std.mem.trim(u8, timeout.text(), " \t"), 10) catch cfg.timeout_sec;
+        try f.emit(.{ .extension_save_hook = cfg });
+        s.ext_hook_form_open = false;
+    }
+    try p.endSection();
+}
+
+pub fn marketSection(p: *Pane) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
+    try p.section(s.local("Pi Market", "Pi 插件市场"));
     const query = try s.editor(id("market.query"), "", false);
-    const entry = try w.textInput(c, id("market.query"), p.row(36), query, .{ .placeholder = s.local("Search Pi Market or enter npm package…", "搜索 Pi 市场或输入 npm 包名…") });
-    if (entry.submitted) try f.emit(.{ .extension_search_market = query.text() });
-    const bar = p.row(30);
-    if (!bar.intersect(p.view).isEmpty()) {
-        const q = std.mem.trim(u8, query.text(), " \t");
-        const search_lbl = s.local("Search market", "搜索市场");
-        const compat_lbl = s.local("Check compat", "检测兼容性");
-        const install_lbl = s.local("Install package", "安装扩展包");
-        const sw = @min(bar.w * 0.36, try l.buttonWidth(c, search_lbl, .search));
-        const cw = @min(bar.w * 0.34, try l.buttonWidth(c, compat_lbl, .shield_check));
-        const iw = @min(bar.w - sw - cw - 16, try l.buttonWidth(c, install_lbl, .download));
-        if (try l.accentButton(c, id("market.search"), rect(bar.x, bar.y + 1, sw, 28), search_lbl, .search, true))
-            try f.emit(.{ .extension_search_market = query.text() });
-        if (cw > 36 and try l.glassButton(c, id("market.compat"), rect(bar.x + sw + 8, bar.y + 1, cw, 28), compat_lbl, .shield_check, q.len > 0))
-            try f.emit(.{ .extension_pi_check_compat = q });
-        if (iw > 36 and try l.accentButton(c, id("market.install"), rect(bar.x + sw + cw + 16, bar.y + 1, iw, 28), install_lbl, .download, q.len > 0))
-            try f.emit(.{ .extension_pi_install = q });
+    const sort_labels = [_]m.Str{ s.local("Popular", "热门"), s.local("Updated", "最新"), s.local("Relevance", "相关") };
+    const search_label = s.local("Search", "搜索");
+    const search_w = try l.buttonWidth(c, search_label, .search);
+    const sort_w: f32 = 100;
+    const stack = p.body.w - search_w - sort_w - 16 < 220;
+    const first = p.spacedRow(34, 6);
+    const input = if (stack) first else first.inset(.{ .right = search_w + sort_w + 16 });
+    const result = try w.textInput(c, id("market.query"), input, query, .{ .font = .{ .px = 12.5 }, .placeholder = s.local("Search Pi plugins…", "搜索 Pi 插件…") });
+    const bar = if (stack) p.row(28) else rect(input.right() + 8, first.y + 3, search_w + sort_w + 8, 28);
+    const search_clicked = try l.glassButtonState(c, id("market.search"), rect(bar.x, bar.y, search_w, 28), search_label, .search, !s.data.market_loading, s.data.market_loading);
+    if ((result.submitted or search_clicked) and !s.data.market_loading) try f.emit(.{ .extension_search_market = query.text() });
+    if (try l.choice(f, id("market.sort"), rect(bar.x + search_w + 8, bar.y, sort_w, 28), &sort_labels, s.market_sort)) |sort| s.market_sort = sort;
+    const spec = std.mem.trim(u8, query.text(), " \t");
+    if (spec.len > 0) {
+        var package_actions = PillRow.begin(p, 28);
+        const check = s.local("Check compatibility", "检测兼容性");
+        const install = s.local("Install package", "安装扩展包");
+        if (try l.glassButton(c, id("market.compat"), package_actions.take(try l.buttonWidth(c, check, .shield_check)), check, .shield_check, true)) try f.emit(.{ .extension_pi_check_compat = spec });
+        if (try l.accentButton(c, id("market.install"), package_actions.take(try l.buttonWidth(c, install, .download)), install, .download, true)) try f.emit(.{ .extension_pi_install = spec });
+        p.y += 6;
     }
+    const categories = [_]m.Str{ s.local("All", "全部"), s.local("Tools & Search", "工具与检索"), s.local("Skills & Guides", "技能与规范"), s.local("Workflow & Agents", "工作流与安全"), s.local("UI & Themes", "界面与主题") };
+    const category_keys = [_]m.Str{ "all", "tools", "skills", "workflow", "ui" };
+    var flow = PillRow.begin(p, 26);
+    for (categories, 0..) |cat, idx| {
+        const chip = flow.take(20 + try widthOf(c, cat, 11.5));
+        const active = s.market_category == idx;
+        const hit = try c.control(w.childId(id("market.category"), idx), chip, !s.data.market_loading);
+        try pillSurface(c, chip, hit, active);
+        try c.labelWeight(chip, cat, 11.5, w.numericWeight(520), if (active) c.palette.accent else c.palette.text_muted, true);
+        if (hit.clicked) s.market_category = idx;
+    }
+    const label = s.local("Compatible only", "仅看兼容");
+    const filter = flow.take(38 + try widthOf(c, label, 11.5));
+    try c.label(filter.inset(.{ .right = 38 }), label, 11.5, c.palette.text_muted, false);
+    if (try p.toggleAt(id("market.compat.only"), filter, s.market_compatible)) |next| s.market_compatible = next;
+    p.y += 6;
     if (s.data.pi_compat) |rep| try compatPanel(p, s.data.pi_compat_target, rep);
-
+    if (s.data.market_error.len > 0) try l.banner(p, s.data.market_error, .danger);
+    var results: std.ArrayList(m.MarketItem) = .empty;
+    for (s.data.market) |item| {
+        if (s.market_category != 0 and s.market_category < category_keys.len and !m.equal(item.category, category_keys[s.market_category])) continue;
+        if (s.market_compatible and item.compat != null and std.ascii.eqlIgnoreCase(item.compat.?.level, "incompatible")) continue;
+        try results.append(c.temp(), item);
+    }
+    if (s.market_sort < 2) std.mem.sort(m.MarketItem, results.items, s.market_sort, struct {
+        fn less(sort: usize, a: m.MarketItem, b: m.MarketItem) bool {
+            return if (sort == 0) a.monthly_downloads > b.monthly_downloads else std.mem.order(u8, a.updated_at, b.updated_at) == .gt;
+        }
+    }.less);
+    if (results.items.len == 0 and s.data.market_error.len == 0) try emptyRow(p, if (s.data.market_loading) s.local("Loading packages…", "正在加载插件…") else s.local("No matching packages", "没有匹配的包"));
     const compat_short = s.local("Compat", "兼容性");
     const compat_sw = try l.buttonWidth(c, compat_short, .shield_check);
-    var count: usize = 0;
-    for (s.data.market, 0..) |item, i| {
-        count += 1;
+    for (results.items, 0..) |item, i| {
         const pkg = m.fallback(item.source, item.name);
         const mk = w.childId(id("market.item"), i);
         const title = try f.fmt("{s}{s}", .{ item.name, if (item.version.len > 0) try f.fmt(" v{s}", .{item.version}) else "" });
-        const act_lbl = if (item.update_available) s.local("Update", "更新") else if (item.installed) s.local("Installed", "已安装") else s.local("Install", "安装");
-        const act_icon: ?w.IconId = if (item.installed and !item.update_available) .check else .download;
+        const update = item.update_available or (item.installed and item.installed_version.len > 0 and item.version.len > 0 and !m.equal(item.version, item.installed_version));
+        const act_lbl = if (update) s.local("Update", "更新") else if (item.installed) s.local("Installed", "已安装") else s.local("Install", "安装");
+        const act_icon: ?w.IconId = if (item.installed and !update) .check else .download;
         const act_w = try l.buttonWidth(c, act_lbl, act_icon);
-        const row = try p.flatRow(title, item.description, compat_sw + 8 + act_w, 28, i + 1 < s.data.market.len);
+        const row = try p.flatRow(title, item.description, compat_sw + 8 + act_w, 28, i + 1 < results.items.len);
         if (!row.intersect(p.view).isEmpty()) {
             if (try l.glassButton(c, w.childId(mk, 0), rect(row.x, row.y, compat_sw, 28), compat_short, .shield_check, true))
                 try f.emit(.{ .extension_pi_check_compat = pkg });
             const act_r = rect(row.x + compat_sw + 8, row.y, act_w, 28);
-            const actionable = !item.installed or item.update_available;
+            const actionable = !item.installed or update;
             const clicked = if (actionable)
                 try l.accentButton(c, w.childId(mk, 1), act_r, act_lbl, act_icon, true)
             else
                 try l.glassButton(c, w.childId(mk, 1), act_r, act_lbl, act_icon, false);
             if (clicked) {
-                try f.emit(if (item.update_available) .{ .extension_pi_update = pkg } else .{ .extension_pi_install = pkg });
+                try f.emit(if (update) .{ .extension_pi_update = pkg } else .{ .extension_pi_install = pkg });
             }
         }
         if (item.compat) |rep| try compatPanel(p, item.name, rep);
     }
-    return count;
+    try p.endSection();
 }
 
-fn hostImportSection(p: *Pane, data: *const pcol.ExtensionsState) !void {
+const Badge = struct { label: m.Str, tone: w.Tone };
+
+fn originBadge(s: *m.SettingsState, item: Item) Badge {
+    if (item.shared()) return .{ .label = s.local("Shared", "共享"), .tone = .success };
+    if (item.builtin() or item.read_only) return .{ .label = s.local("Built-in", "内置"), .tone = .neutral };
+    return .{ .label = s.local("Managed", "托管"), .tone = .accent };
+}
+
+fn itemRow(p: *Pane, name: m.Str, desc: m.Str, badge: Badge, active: bool, controls_w: f32) !w.Rect {
+    const c = p.f.c;
+    const stacked = controls_w + 130 > p.body.w;
+    const tw = @max(1, if (stacked) p.body.w else p.body.w - controls_w - 12);
+    var lines = try c.text.layoutLines(c.temp(), desc, .{ .px = 11.5 * c.scale }, tw * c.scale, .word, false);
+    defer lines.deinit();
+    const line_h = lines.line_height / c.scale;
+    const line_count = if (desc.len == 0) 0 else @min(2, lines.lines.items.len);
+    const th = 19 + (if (line_count == 0) @as(f32, 0) else 2 + l.num(line_count) * line_h);
+    const content_h = if (stacked) th + 6 + 26 else @max(th, 26);
+    const row = p.spacedRow(content_h + 20, 0);
+    if (!row.intersect(p.view).isEmpty()) {
+        const y = row.y + 10 + (if (stacked) 0 else (content_h - th) / 2);
+        const bw = @min(tw * 0.48, 12 + try widthOf(c, badge.label, 11));
+        const nw = @max(0, @min(tw - bw - 7, try widthOf(c, name, 13)));
+        try c.labelWeight(rect(row.x, y, nw, 19), name, 13, .semibold, if (active) c.palette.text else c.palette.text_muted, false);
+        try w.badge(c, rect(row.x + nw + 7, y, bw, 19), badge.label, badge.tone);
+        for (lines.lines.items[0..line_count], 0..) |line, i| {
+            const text = desc[line.from..line.to];
+            const more = i == 1 and lines.lines.items.len > 2;
+            try c.label(rect(row.x, y + 21 + l.num(i) * line_h, tw, line_h), if (more) try p.f.fmt("{s}…", .{std.mem.trimEnd(u8, text, " \r\n\t")}) else text, 11.5, c.palette.text_muted, false);
+        }
+    }
+    const cw = @min(p.body.w, controls_w);
+    return rect(row.right() - cw, row.y + 10 + (if (stacked) th + 6 else (content_h - 26) / 2), cw, 26);
+}
+
+const Scope = struct {
+    label: m.Str,
+    all: bool,
+    count: usize,
+
+    fn describe(f: *m.Frame, item: Item) !Scope {
+        var names: [agents.len]m.Str = undefined;
+        var count: usize = 0;
+        for (agents) |agent| {
+            if (!item.selected(agent.rid)) continue;
+            names[count] = agent.label;
+            count += 1;
+        }
+        const all = count == agents.len;
+        const label = if (all) f.s.local("All agents", "全部 Agent") else if (count == 0)
+            f.s.local("No agents", "无适用 Agent")
+        else if (count <= 2) try std.mem.join(f.c.temp(), " · ", names[0..count]) else try f.fmt("{d} {s}", .{ count, f.s.local("agents", "个 Agent") });
+        return .{ .label = label, .all = all, .count = count };
+    }
+};
+
+fn ScopePanel(comptime kind: Kind) type {
+    return struct {
+        pane: *Pane,
+        key: u64,
+        item: Item,
+        count: usize,
+        open: *bool,
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const p = self.pane;
+            const s = p.f.s;
+            const item = self.item;
+            var inner = r.inset(.all(10));
+            var query: m.Str = "";
+            if (agents.len > 6) {
+                const search = w.childId(self.key, id("scope.search"));
+                const ed = try s.editor(search, "", false);
+                _ = try w.textInput(c, search, rect(inner.x, inner.y, inner.w, 28), ed, .{ .placeholder = s.local("Search agents…", "搜索 Agent…") });
+                query = ed.text();
+                inner = inner.inset(.{ .top = 32 });
+            }
+            const all = rect(inner.x, inner.y, inner.w, 30);
+            const target = try c.control(w.childId(self.key, id("scope.all")), all, true);
+            if (target.hovered) try c.box(all, 7, c.palette.surface_hover);
+            try c.icon(.globe, l.centered(rect(all.x, all.y, 28, 30), 13, 13), c.palette.icon_muted);
+            try c.labelWeight(all.inset(.{ .left = 30 }), s.local("Apply to all agents", "应用到所有 Agent"), 12.5, w.numericWeight(540), c.palette.text, false);
+            if (target.clicked) {
+                try saveItem(p, kind, item, .{ .runtimes = &.{} });
+                s.ext_scope_menu = null;
+                self.open.* = false;
+                c.requestFrame();
+            }
+            var y = all.bottom() + 5;
+            try c.box(rect(inner.x, y - 3, inner.w, 1), 0, c.palette.border_subtle);
+            for (agents) |agent| {
+                if (query.len > 0 and std.ascii.findIgnoreCase(agent.label, query) == null) continue;
+                const on = item.selected(agent.rid);
+                const eligible = item.eligible(agent.rid);
+                const tile = rect(inner.x, y, inner.w, 28);
+                y += 28;
+                const hit = try c.control(m.keyed(self.key, agent.rid), tile, eligible and !(on and self.count == 1));
+                if (hit.hovered) try c.box(tile, 7, c.palette.surface_hover);
+                try c.runtimeBrand(agent.rid, rect(tile.x + 7, tile.y + 7, 14, 14), c.palette.text_muted);
+                try c.label(tile.inset(.{ .left = 30, .right = 28 }), agent.label, 12.5, if (eligible) c.palette.text else c.palette.text_subtle, false);
+                if (on) try c.icon(.check, rect(tile.right() - 22, tile.y + 7, 14, 14), c.palette.accent);
+                if (hit.clicked) {
+                    var next: std.ArrayList(m.Str) = .empty;
+                    var possible: usize = 0;
+                    for (agents) |other| {
+                        if (!item.eligible(other.rid)) continue;
+                        possible += 1;
+                        if (item.selected(other.rid) != m.equal(agent.rid, other.rid)) try next.append(c.temp(), other.rid);
+                    }
+                    try saveItem(p, kind, item, .{ .runtimes = if (next.items.len == possible) &.{} else next.items });
+                    s.ext_scope_menu = null;
+                    self.open.* = false;
+                    c.requestFrame();
+                }
+            }
+        }
+    };
+}
+
+fn actionIcon(c: *w.UiContext, key: u64, row: *w.Rect, icon: w.IconId, label: m.Str) !bool {
+    const r = rect(row.x, row.y, 26, 26);
+    row.x += 30;
+    return (try w.iconButton(c, key, r, icon, .{ .tooltip = label })).clicked;
+}
+
+fn itemControls(p: *Pane, comptime kind: Kind, raw: itemType(kind), item: Item) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
-    const h_skills = data.host_skills orelse &.{};
-    const h_mcps = data.host_mcps orelse &.{};
-    const h_plugins = data.host_plugins orelse &.{};
-    const h_hooks = data.host_hooks orelse &.{};
-    const total = h_skills.len + h_mcps.len + h_plugins.len + h_hooks.len;
-    if (total == 0) return;
+    const key = m.keyed(id(@tagName(kind) ++ ".item"), raw.key);
+    const scope = try Scope.describe(f, item);
+    const writable = !item.read_only and !item.builtin();
+    const icon_count: usize = switch (kind) {
+        .skill => 1 + @as(usize, @intFromBool(writable)),
+        .plugin => 2 + @as(usize, @intFromBool(writable)),
+        .mcp, .hook => if (writable) 3 else 1,
+    };
+    const fixed_w = 6 + 30 * l.num(icon_count) + 44;
+    const scope_w = @min(@max(0, p.body.w - fixed_w), 22 + 12 + (if (scope.all) @as(f32, 16) else 0) + try widthOf(c, scope.label, 11.5));
+    const name = if (kind == .plugin and raw.version.len > 0) try f.fmt("{s} v{s}", .{ item.name, raw.version }) else item.name;
+    var row = try itemRow(p, name, item.desc, originBadge(s, item), item.enabled, fixed_w + scope_w);
+    if (!row.intersect(p.view).isEmpty()) {
+        const trigger = rect(row.x, row.y, scope_w, 26);
+        const hit = try c.control(w.childId(key, 8), trigger, true);
+        if (hit.clicked) {
+            s.ext_scope_menu = if (s.ext_scope_menu == key) null else key;
+            c.requestFrame();
+        }
+        try pillSurface(c, trigger, hit, s.ext_scope_menu == key);
+        if (scope.all) try c.icon(.globe, rect(trigger.x + 8, trigger.y + 7, 12, 12), c.palette.icon_muted);
+        try c.labelWeight(trigger.inset(.{ .left = if (scope.all) 25 else 8, .right = 19 }), scope.label, 11.5, .medium, c.palette.text, false);
+        try c.icon(.chevron_down, rect(trigger.right() - 16, trigger.y + 8, 10, 10), c.palette.icon_muted);
+        const menu_id = w.childId(key, id("scope.panel"));
+        var open = s.ext_scope_menu == key;
+        if (open or w.popoverMounted(c, menu_id)) {
+            var ctx = ScopePanel(kind){ .pane = p, .key = key, .item = item, .count = scope.count, .open = &open };
+            const previous = c.user_data;
+            c.user_data = &ctx;
+            defer c.user_data = previous;
+            _ = try w.popover(c, menu_id, trigger, .{ .w = 264, .h = 55 + l.num(agents.len) * 28 + @as(f32, if (agents.len > 6) 32 else 0), .radius = 14, .shadow_y = 14, .shadow_blur = 34, .align_end = true }, &open, ScopePanel(kind).paint);
+            if (!open and s.ext_scope_menu == key) s.ext_scope_menu = null;
+        }
+        row.x += scope_w + 6;
+        switch (kind) {
+            .skill => {
+                if (try actionIcon(c, w.childId(key, 1), &row, .file_text, s.local("Inspect SKILL.md", "查看 SKILL.md"))) {
+                    s.ext_edit_skill_key = if (s.ext_edit_skill_key == key) null else key;
+                    if (s.ext_edit_skill_key != null) try f.emit(.{ .extension_read_skill = item.key });
+                    c.requestFrame();
+                }
+            },
+            .mcp => {
+                if (try actionIcon(c, m.keyed(id("mcp.probe"), item.key), &row, .activity, s.local("Probe", "检测"))) try f.emit(.{ .extension_probe = item.key });
+                if (writable and try actionIcon(c, w.childId(key, 1), &row, .pencil, s.local("Edit MCP server", "编辑 MCP 服务器"))) {
+                    s.ext_mcp_form_open = true;
+                    s.ext_mcp_import_open = false;
+                    s.ext_mcp_edit_key = key;
+                    s.ext_mcp_transport = if (m.equal(raw.config.transport, "http") or m.equal(raw.config.transport, "sse")) 1 else 0;
+                    c.requestFrame();
+                }
+            },
+            .plugin => {
+                if (try actionIcon(c, w.childId(key, 1), &row, .refresh, s.local("Reload", "重载"))) try f.emit(.{ .extension_plugin_reload = item.config_id });
+                if (try actionIcon(c, w.childId(key, 2), &row, .scroll_text, s.local("Logs", "日志"))) {
+                    s.ext_plugin_logs_open = if (s.ext_plugin_logs_open == key) null else key;
+                    if (s.ext_plugin_logs_open != null) try f.emit(.{ .extension_plugin_logs = item.config_id });
+                    c.requestFrame();
+                }
+            },
+            .hook => {
+                if (try actionIcon(c, m.keyed(id("hook.test"), item.key), &row, .play, s.local("Test hook", "测试钩子"))) try f.emit(.{ .extension_test_hook = item.key });
+                if (writable and try actionIcon(c, w.childId(key, 1), &row, .pencil, s.local("Edit hook", "编辑钩子"))) {
+                    s.ext_hook_form_open = true;
+                    s.ext_hook_edit_key = key;
+                    s.ext_hook_event = eventIndex(raw.config.event);
+                    c.requestFrame();
+                }
+            },
+        }
+        if (writable and try actionIcon(c, w.childId(key, if (kind == .plugin) 3 else 2), &row, .trash, s.local("Delete", "删除"))) {
+            try f.emit(switch (kind) {
+                .skill => .{ .extension_delete_skill = item.key },
+                .mcp => .{ .extension_delete_mcp = item.config_id },
+                .plugin => .{ .extension_delete_plugin = item.config_id },
+                .hook => .{ .extension_delete_hook = item.config_id },
+            });
+        }
+        if (try greenToggle(p, w.childId(key, 0), rect(row.x, row.y, 44, row.h), item.enabled)) |on|
+            try saveItem(p, kind, item, .{ .enabled = on });
+    }
+    switch (kind) {
+        .skill => {},
+        .mcp => if (m.equal(s.data.mcp_probe_key, item.key)) try l.banner(p, s.data.mcp_probe_status, if (s.data.mcp_probe_ok orelse true) .success else .danger),
+        .plugin => {
+            if (raw.script) |script| {
+                const line = p.spacedRow(23, 4);
+                try c.labelStyled(line, try f.fmt("{s}  {s}   {d}MB · {d}ms", .{ s.local("Entry", "入口"), script.entry, script.memory_limit_mb, script.timeout_ms }), .{ .px = 11, .mono = true, .color = c.palette.text_muted });
+                if (script.permissions) |perms| if (perms.len > 0) {
+                    var flow = PillRow.begin(p, 20);
+                    try c.labelWeight(flow.take(try widthOf(c, s.local("Permissions", "权限"), 11)), s.local("Permissions", "权限"), 11, w.numericWeight(580), c.palette.text_muted, false);
+                    for (perms) |perm| {
+                        const cell = flow.take(14 + try widthOf(c, perm, 10.5));
+                        try c.border(cell, 6, l.glassTint(c.palette, 0.44, 0.34), c.palette.border_subtle, 1 / c.scale);
+                        try c.labelStyled(cell, perm, .{ .px = 10.5, .mono = true, .align_x = .center, .color = c.palette.text_muted });
+                    }
+                    p.y += 4;
+                };
+                try scriptActions(p, key, raw);
+            }
+            try l.banner(p, raw.script_error, .danger);
+            if (raw.pi_compat) |report| try compatPanel(p, item.config_id, report);
+            if (s.ext_plugin_logs_open == key) try pluginLogs(p, key, item.config_id);
+        },
+        .hook => if (m.equal(s.data.hook_test_key, item.key)) try l.banner(p, s.data.hook_test_status, if (s.data.hook_test_ok orelse true) .success else .danger),
+    }
+}
 
-    try p.section(try f.fmt("{s} ({d})", .{ s.local("Host import candidates", "可从本机导入"), total }));
-    for (h_skills, 0..) |cand, i| {
-        const row = try p.flatRow(m.fallback(cand.name, cand.key), try f.fmt("Skill · {s}", .{m.fallback(cand.origin, cand.path)}), 112, 28, true);
-        if (!row.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, w.childId(id("host.skill"), i), row, if (cand.imported) s.local("Imported", "已导入") else s.local("Import", "导入"), .download, !cand.imported)) {
-            try f.emit(.{ .extension_import_host = .{ .kind = .skill, .key = cand.key } });
+fn scriptActions(p: *Pane, key: u64, plugin: pcol.PluginItem) !void {
+    const c = p.f.c;
+    const s = p.f.s;
+    inline for (.{ "script_commands", "script_tools" }, 0..) |field, kind| if (@field(plugin, field)) |items| {
+        if (items.len > 0) {
+            var flow = PillRow.begin(p, 23);
+            const heading = if (kind == 0) s.local("Commands", "命令") else s.local("MCP Tools", "MCP 工具");
+            try c.labelWeight(flow.take(try widthOf(c, heading, 11)), heading, 11, w.numericWeight(580), c.palette.text_muted, false);
+            for (items) |item| {
+                const label = try p.f.fmt("{s}{s}", .{ if (kind == 0) "/" else "plugin_", item.name });
+                const size = try c.text.measure(label, .{ .px = 10.5 * c.scale, .mono = true, .weight = w.numericWeight(580) }, 0);
+                const cell = flow.take(31.5 + size.width / c.scale);
+                if (cell.intersect(p.view).isEmpty()) continue;
+                const enabled = plugin.enabled and s.data.plugin_invoker != null;
+                const hit = try c.control(m.keyed(w.childId(key, kind + 20), item.name), cell, enabled);
+                const pal = c.palette;
+                const ink = if (!enabled) pal.text_subtle else if (kind == 0) pal.accent else pal.text;
+                const edge = if (kind == 0) ui.theme.withAlpha(pal.accent, if (hit.hovered) 1 else 0.28) else if (hit.hovered) pal.border_strong else pal.border_subtle;
+                try c.border(cell, 6, if (kind == 0) pal.accent_surface else l.glassTint(pal, 0.46, 0.36), edge, 1 / c.scale);
+                try c.icon(.zap, rect(cell.x + 8, cell.y + 6.25, 10.5, 10.5), ink);
+                try c.labelStyled(cell.inset(.{ .left = 23.5, .right = 8 }), label, .{ .px = 10.5, .weight = w.numericWeight(580), .mono = true, .color = ink });
+                if (hit.clicked) if (s.data.plugin_invoker) |invoker| {
+                    var request = m.PluginInvocation{ .plugin_id = plugin.id, .command = if (kind == 0) item.name else "", .tool = if (kind == 1) item.name else "" };
+                    for (s.data.projects) |project| if (m.equal(project.ID, s.data.active_project)) {
+                        request.project_path = project.Path;
+                        break;
+                    };
+                    for (s.data.threads) |thread| if (m.equal(thread.ID, s.data.active_thread)) {
+                        request.worktree = thread.Worktree;
+                        break;
+                    };
+                    try invoker.invoke(invoker.context, request);
+                };
+            }
+            p.y += 6;
         }
-    }
-    for (h_mcps, 0..) |cand, i| {
-        const row = try p.flatRow(m.fallback(cand.config.name, cand.key), try f.fmt("MCP · {s}", .{m.fallback(cand.config.url, cand.config.command)}), 112, 28, true);
-        if (!row.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, w.childId(id("host.mcp"), i), row, if (cand.imported) s.local("Imported", "已导入") else s.local("Import", "导入"), .download, !cand.imported)) {
-            try f.emit(.{ .extension_import_host = .{ .kind = .mcp, .key = cand.key } });
+    };
+}
+
+fn pluginLogs(p: *Pane, pk: u64, pid: m.Str) !void {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
+    const box = p.row(96);
+    if (!box.intersect(p.view).isEmpty()) {
+        try c.border(box, 8, c.palette.code_bg, c.palette.border_subtle, 1 / c.scale);
+        const inner = box.inset(.all(8));
+        var lp = try l.Pane.begin(f, inner, inner.w, w.childId(pk, 4), &s.plugin_logs_scroll);
+        defer lp.restore();
+        const show_logs = m.equal(s.data.plugin_logs_id, pid) and s.data.plugin_logs.len > 0;
+        if (!show_logs) {
+            try lp.note(s.local("No plugin logs yet.", "暂无插件日志。"));
+        } else for (s.data.plugin_logs) |entry| {
+            const lr = lp.spacedRow(16, 2);
+            if (!lr.intersect(lp.view).isEmpty()) {
+                const txt = try f.fmt("[{s}] {s} {s}", .{ m.fallback(entry.level, "info"), entry.timestamp, entry.message });
+                try c.labelStyled(lr, txt, .{ .px = 11, .mono = true, .color = if (m.equal(entry.level, "error")) c.palette.danger else c.palette.text_muted });
+            }
         }
+        try lp.finish();
     }
-    for (h_plugins, 0..) |cand, i| {
-        const row = try p.flatRow(m.fallback(cand.name, cand.key), try f.fmt("Plugin · {s}", .{m.fallback(cand.origin, cand.path)}), 112, 28, true);
-        if (!row.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, w.childId(id("host.plugin"), i), row, if (cand.imported) s.local("Imported", "已导入") else s.local("Import", "导入"), .download, !cand.imported)) {
-            try f.emit(.{ .extension_import_host = .{ .kind = .plugin, .key = cand.key } });
+}
+
+fn overrideCount(ov: pcol.ProjectExtensionOverride) usize {
+    var count: usize = 0;
+    inline for (.{ "skills", "mcps", "plugins", "hooks" }) |field| if (@field(ov, field)) |items| {
+        count += items.map.count();
+    };
+    return count;
+}
+pub fn projectOverrides(p: *Pane, project: pcol.Project) !void {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
+    if (project.Path.len == 0) return;
+    const path = if (@import("builtin").os.tag == .windows and std.fs.path.isAbsoluteWindows(project.Path)) blk: {
+        const clean = try std.fs.path.resolveWindows(c.temp(), &.{project.Path});
+        if (clean.len > 1 and clean[1] == ':') clean[0] = std.ascii.toUpper(clean[0]);
+        break :blk clean;
+    } else project.Path;
+    const key = m.keyed(id("project.extensions"), project.ID);
+    var config = s.data.extensions.settings;
+    const original = config.project_overrides orelse pcol.Map(pcol.ProjectExtensionOverride){};
+    var ov = original.map.get(path) orelse pcol.ProjectExtensionOverride{};
+    const count = overrideCount(ov);
+    const expanded = s.project_extensions_open == key;
+    try p.section(s.local("Project extension overrides", "项目扩展覆盖"));
+    const row = try p.flatRow(if (count == 0) s.local("Following global extension defaults", "沿用全局扩展默认设置") else try f.fmt("{d} {s}", .{ count, s.local("project-specific overrides", "项覆盖") }), s.local("Override individual skills, MCP servers, plugins or hooks for this repository and its worktrees.", "为此仓库及工作树单独配置技能、MCP、插件和钩子。"), if (count == 0) 90 else 208, 28, true);
+    var changed = false;
+    if (count > 0 and try l.glassButton(c, w.childId(key, 0), rect(row.x, row.y, row.w - 96, 28), s.local("Reset overrides", "重置覆盖"), .rotate_ccw, true)) {
+        ov = .{};
+        changed = true;
+    }
+    if (try l.settingsGlassButton(c, w.childId(key, 1), row, if (expanded) s.local("Hide", "收起") else s.local("Configure", "配置"), .sliders_horizontal, true)) {
+        s.project_extensions_open = if (expanded) null else key;
+        if (!expanded) try f.emit(.extension_reload);
+        c.requestFrame();
+    }
+    if (expanded) {
+        const names = [_]m.Str{ s.local("Skills", "技能"), "MCP", s.local("Plugins", "插件"), s.local("Hooks", "钩子") };
+        if (try p.segmentAt(w.childId(key, 2), p.row(31), &names, s.project_extension_tab)) |i| s.project_extension_tab = i;
+        inline for (kinds, .{ "skills", "mcps", "plugins", "hooks" }, 0..) |kind, field, i| if (i == s.project_extension_tab) {
+            const source = entries(kind, &s.data.extensions);
+            if (source.len == 0) try p.note(s.local("No items in this category yet.", "此分类暂无条目。"));
+            var map = @field(ov, field) orelse pcol.Map(bool){};
+            for (source) |raw| {
+                const item = itemInfo(kind, raw);
+                const mode: usize = if (map.map.get(item.key)) |enabled| if (enabled) 1 else 2 else 0;
+                const r = try p.flatRow(item.name, item.origin, @min(208, p.body.w), 28, true);
+                if (try p.segmentAt(m.keyed(w.childId(key, 10 + i), item.key), r, &.{ s.local("Inherit", "继承"), s.local("Enable", "启用"), s.local("Disable", "禁用") }, mode)) |next| {
+                    map.map = try map.map.clone(c.temp());
+                    if (next == 0) {
+                        _ = map.map.swapRemove(item.key);
+                    } else try map.map.put(c.temp(), item.key, next == 1);
+                    @field(ov, field) = if (map.map.count() > 0) map else null;
+                    changed = true;
+                }
+            }
+        };
+    }
+    if (changed) {
+        var next = pcol.Map(pcol.ProjectExtensionOverride){ .map = try original.map.clone(c.temp()) };
+        if (overrideCount(ov) == 0) {
+            _ = next.map.swapRemove(path);
+        } else try next.map.put(c.temp(), path, ov);
+        config.project_overrides = next;
+        try f.emit(.{ .extensions_save_settings = config });
+    }
+    try p.endSection();
+}
+fn listTitle(s: *m.SettingsState, kind: Kind) m.Str {
+    return switch (kind) {
+        .skill => s.local("Skill list", "技能列表"),
+        .mcp => s.local("MCP list", "MCP 列表"),
+        .plugin => s.local("Plugin list", "插件列表"),
+        .hook => s.local("Hook list", "钩子列表"),
+    };
+}
+
+fn library(p: *Pane, comptime kind: Kind) !void {
+    const f = p.f;
+    const s = f.s;
+    switch (kind) {
+        .skill => {
+            try createSkill(p);
+            if (s.ext_edit_skill_key) |key| for (entries(.skill, &s.data.extensions)) |raw| {
+                const item = itemInfo(.skill, raw);
+                if (m.keyed(id("skill.item"), raw.key) != key) continue;
+                const c = f.c;
+                const ready = m.equal(s.data.skill_editor_key, item.key);
+                const writable = !raw.read_only and !item.builtin();
+                try p.section(item.name);
+                try p.note(raw.path);
+                const ed = try s.editor(w.childId(key, 3), if (ready) s.data.skill_editor_content else "", true);
+                _ = try w.textArea(c, w.childId(key, 3), p.row(130), ed, .{ .placeholder = "SKILL.md…", .font = .{ .px = 12.5, .mono = true }, .read_only = !ready or !writable });
+                const row = p.row(28);
+                if (try l.glassButton(c, w.childId(key, 5), rect(row.x, row.y, 76, 28), s.local("Close", "关闭"), .x, true)) s.ext_edit_skill_key = null;
+                if (writable and try rightAccentButton(c, w.childId(key, 4), row, s.local("Save skill", "保存技能"), .save, ready)) {
+                    try f.emit(.{ .extension_save_skill = .{ .key = item.key, .name = item.name, .description = item.desc, .content = ed.text() } });
+                    s.ext_edit_skill_key = null;
+                }
+                try p.endSection();
+                break;
+            };
+        },
+        .mcp => try mcpForm(p),
+        .plugin => {
+            try createPlugin(p);
+            if (s.ext_market_open) try marketSection(p);
+        },
+        .hook => {
+            try hookForm(p);
+            if (s.data.extensions.summaries) |summaries| {
+                for (agents, 0..) |agent, i| {
+                    if (s.ext_agent_filter != 0 and s.ext_agent_filter != i + 1) continue;
+                    const summary = summaries.map.get(agent.rid) orelse continue;
+                    if (summary.isolated_sources) |paths| if (paths.len > 0) {
+                        try p.section(try f.fmt("{s} · {s}", .{ agent.label, s.local("Hook sources", "钩子来源") }));
+                        for (paths) |path| try p.note(path);
+                        try p.endSection();
+                    };
+                    if (summary.active_hooks) |hooks| if (hooks.len > 0) {
+                        try p.section(try f.fmt("{s} · {s}", .{ agent.label, s.local("Active hooks", "活动钩子") }));
+                        for (hooks) |hook| {
+                            const target = try p.flatRow(m.fallback(hook.name, hook.key), m.fallback(hook.source_path, hook.source), @min(158, p.body.w / 2), 22, true);
+                            try f.c.labelStyled(target, hook.event, .{ .px = 11.5, .mono = true, .align_x = .right, .color = f.c.palette.text_subtle });
+                        }
+                        try p.endSection();
+                    };
+                }
+            }
+        },
+    }
+    const query = try searchFilters(p, kind);
+    var filtered: std.ArrayList(usize) = .empty;
+    const items = entries(kind, &s.data.extensions);
+    for (items, 0..) |raw, i| {
+        const item = itemInfo(kind, raw);
+        if (!item.matchesLens(s.ext_agent_filter)) continue;
+        switch (s.ext_origin_filter) {
+            1 => if (!item.enabled) continue,
+            2 => if (!item.shared()) continue,
+            3 => if (item.shared() or item.read_only or item.builtin()) continue,
+            else => {},
         }
+        if (query.len > 0 and std.ascii.findIgnoreCase(item.name, query) == null and
+            std.ascii.findIgnoreCase(item.desc, query) == null and std.ascii.findIgnoreCase(item.key, query) == null and
+            std.ascii.findIgnoreCase(item.hook_event orelse "", query) == null) continue;
+        try filtered.append(f.c.temp(), i);
     }
-    for (h_hooks, 0..) |cand, i| {
-        const row = try p.flatRow(m.fallback(cand.config.name, cand.key), try f.fmt("Hook · {s}", .{cand.config.event}), 112, 28, i + 1 < h_hooks.len);
-        if (!row.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, w.childId(id("host.hook"), i), row, if (cand.imported) s.local("Imported", "已导入") else s.local("Import", "导入"), .download, !cand.imported)) {
-            try f.emit(.{ .extension_import_host = .{ .kind = .hook, .key = cand.key } });
+    try p.section(try f.fmt("{s} ({d})", .{ listTitle(s, kind), filtered.items.len }));
+    for (filtered.items, 0..) |idx, i| {
+        if (i > 0) try divider(p);
+        const raw = items[idx];
+        try itemControls(p, kind, raw, itemInfo(kind, raw));
+    }
+    if (filtered.items.len == 0) try emptyRow(p, s.local("No matching items", "没有匹配的条目"));
+    try p.endSection();
+}
+
+fn emptyRow(p: *Pane, label: m.Str) !void {
+    const r = p.spacedRow(42, 0);
+    try p.f.c.label(r, label, 12.5, p.f.c.palette.text_subtle, true);
+}
+
+fn hostImport(p: *Pane, total: usize) !void {
+    const f = p.f;
+    const s = f.s;
+    try p.beginSection();
+    try policyRow(p, "host_live", s.local("Follow host config live", "宿主机实时同步"), s.local(
+        "Load host CLI hooks, MCP servers and enabled Claude plugins at launch. Import a copy to manage it independently.",
+        "启动时同步加载宿主机 CLI 的钩子、MCP 服务器和已启用的 Claude 插件。也可导入副本进行独立管理。",
+    ));
+    try p.endSection();
+    const input = p.row(32);
+    const filter = try s.editor(id("host.search"), "", false);
+    try f.c.icon(.search, rect(input.x + 8, input.y + 9.5, 13, 13), f.c.palette.icon_muted);
+    _ = try w.textInput(f.c, id("host.search"), input.inset(.{ .left = 27 }), filter, .{ .placeholder = s.local("Search host extensions…", "搜索本机扩展…"), .font = .{ .px = 12.5 } });
+    const q = filter.text();
+    if (total == 0) {
+        try p.beginSection();
+        try emptyRow(p, s.local("No host candidates found", "未找到可导入的本机扩展"));
+        try p.endSection();
+        return;
+    }
+    inline for (kinds) |kind| {
+        const candidates = hostEntries(kind, &s.data.extensions);
+        var count: usize = 0;
+        for (candidates) |cand| {
+            const cfg = if (kind == .mcp or kind == .hook) cand.config else cand;
+            if (matchesHost(cfg.origin, s.ext_agent_filter) and std.ascii.findIgnoreCase(m.fallback(cfg.name, cand.key), q) != null) count += 1;
+        }
+        if (count != 0) {
+            const title = switch (kind) {
+                .skill => s.local("Host CLI skills", "本机 CLI 技能"),
+                .mcp => s.local("Host MCP servers", "本机 MCP 服务器"),
+                .plugin => s.local("Host plugins", "本机插件"),
+                .hook => s.local("Host hooks", "本机钩子"),
+            };
+            try p.section(try f.fmt("{s} ({d})", .{ title, count }));
+            var shown: usize = 0;
+            for (candidates, 0..) |cand, i| {
+                const cfg = if (kind == .mcp or kind == .hook) cand.config else cand;
+                if (!matchesHost(cfg.origin, s.ext_agent_filter) or std.ascii.findIgnoreCase(m.fallback(cfg.name, cand.key), q) == null) continue;
+                if (shown > 0) try divider(p);
+                shown += 1;
+                const fallback = switch (kind) {
+                    .skill, .plugin => cfg.path,
+                    .mcp => m.fallback(cfg.url, cfg.command),
+                    .hook => cfg.command,
+                };
+                const label = if (cand.imported) s.local("Imported", "已导入") else s.local("Import", "导入");
+                const icon: w.IconId = if (cand.imported) .check else .download;
+                const row = try itemRow(p, m.fallback(cfg.name, cand.key), m.fallback(cfg.description, fallback), .{ .label = m.fallback(hostOrigin(cfg.origin), s.local("Host", "本机")), .tone = .neutral }, true, try l.buttonWidth(f.c, label, icon));
+                if (try l.glassButton(f.c, w.childId(id("host." ++ @tagName(kind)), i), row, label, icon, !cand.imported)) {
+                    // MCP and hook imports are config copies. Their host-import
+                    // intent refreshes discovery after the managed config is saved.
+                    if (kind == .mcp or kind == .hook) {
+                        var copy = cfg;
+                        copy.enabled = true;
+                        try f.emit(if (kind == .mcp) .{ .extension_save_mcp = copy } else .{ .extension_save_hook = copy });
+                    }
+                    try f.emit(.{ .extension_import_host = .{ .kind = kind, .key = cand.key } });
+                }
+            }
+            try p.endSection();
         }
     }
 }
 
 pub fn paint(p: *Pane) !void {
-    const f = p.f;
-    const s = f.s;
-    const c = f.c;
+    const s = p.f.s;
     const data = &s.data.extensions;
-
-    // Clean startup & Host live sync toggles
-    try p.section(s.local("Extension runtime policy", "运行与同步策略"));
-    const clean_val = data.settings.clean_startup orelse false;
-    const live_val = data.settings.host_live orelse false;
-    const clean_r = try p.flatRow(s.local("Clean startup isolation", "纯净启动隔离"), s.local("Isolate agent runs from unmanaged global CLI configs.", "隔离未托管的全局 CLI 配置，保持会话一致。"), 44, 24, true);
-    if (try p.toggleAt(id("ext.clean_startup"), clean_r, clean_val)) |v| {
-        var next = data.settings;
-        next.clean_startup = v;
-        s.data.extensions.settings = next;
-        try f.emit(.{ .extensions_save_settings = next });
+    if (s.extension_tab >= actions.len) s.extension_tab = 0;
+    if (s.ext_agent_filter > agents.len) s.ext_agent_filter = 0;
+    const lens = s.ext_agent_filter;
+    var counts = Counts.collect(data, lens);
+    try cleanStartupCard(p, counts);
+    if (s.ext_agent_filter != lens) counts = Counts.collect(data, s.ext_agent_filter);
+    try tabBar(p, counts.tabs);
+    const slide = try l.PageSlide.begin(p.f.c, id("extensions.slide"), s.extension_tab, 16, 0.21);
+    defer slide.finish(p.f.c);
+    switch (s.extension_tab) {
+        0 => try library(p, .skill),
+        1 => try library(p, .mcp),
+        2 => try library(p, .plugin),
+        3 => try library(p, .hook),
+        else => try hostImport(p, counts.tabs[4]),
     }
-    const live_r = try p.flatRow(s.local("Host live sync", "宿主机实时同步"), s.local("Automatically mirror enabled host CLI extensions.", "自动同步已启用的宿主机 CLI 扩展。"), 44, 24, false);
-    if (try p.toggleAt(id("ext.host_live"), live_r, live_val)) |v| {
-        var next = data.settings;
-        next.host_live = v;
-        s.data.extensions.settings = next;
-        try f.emit(.{ .extensions_save_settings = next });
-    }
+}
 
-    try p.section(s.local("Extension library", "已安装扩展"));
-    const tabs = [_]m.Str{ s.local("MCP Servers", "MCP 服务器"), s.tr(.skills), s.tr(.plugins), s.tr(.hooks), s.local("Pi Market", "Pi 市场") };
-    const reload_lbl = s.local("Reload", "重新加载");
-    const reload_w = try l.buttonWidth(c, reload_lbl, .refresh);
-    const r = p.row(32);
-    if (r.w >= 620) {
-        const seg_r = rect(r.x, r.y, r.w - reload_w - 8, 32);
-        if (try p.segmentAt(id("ext.tabs"), seg_r, &tabs, s.extension_tab)) |i| {
-            s.extension_tab = i;
-            c.requestFrame();
-        }
-        if (!r.intersect(p.view).isEmpty() and try l.glassButton(c, id("ext.reload"), rect(r.right() - reload_w, r.y + 2, reload_w, 28), reload_lbl, .refresh, true)) {
-            try f.emit(.extension_reload);
-        }
-    } else {
-        if (r.w < 460) {
-            if (try l.choice(f, id("ext.tabs"), r, &tabs, s.extension_tab)) |i| s.extension_tab = i;
-        } else if (try p.segmentAt(id("ext.tabs"), r, &tabs, s.extension_tab)) |i| {
-            s.extension_tab = i;
-            c.requestFrame();
-        }
-        const rr = p.row(30);
-        if (!rr.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, id("ext.reload"), rr, s.local("Reload extensions", "重新加载扩展"), .refresh, true)) {
-            try f.emit(.extension_reload);
-        }
-    }
+test "extension lens, item scope, search and host import use the visible tab" {
+    const t = std.testing;
+    const Tester = ui.tester.Tester;
+    const View = struct {
+        state: m.SettingsState,
+        scroll: m.Scroll = .{},
+        last: ?m.SettingsAction = null,
 
-    const count: usize = switch (s.extension_tab) {
-        0 => try mcpSection(p, data),
-        1 => try skillsSection(p, data),
-        2 => try pluginsSection(p, data),
-        3 => try hooksSection(p, data),
-        else => try marketSection(p),
+        fn draw(c: *w.UiContext, r: w.Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var frame = m.Frame{ .s = &self.state, .c = c };
+            var p = try Pane.begin(&frame, r, r.w, id("extensions.test"), &self.scroll);
+            defer p.restore();
+            try paint(&p);
+            try p.finish();
+            self.last = frame.actions.getLastOrNull();
+        }
+
+        fn bounds(a: *Tester, key: u64) ?w.Rect {
+            for (a.ctx.layout.regions.items) |region| {
+                if (region.id == key) return region.rect.intersect(region.clip);
+            }
+            return null;
+        }
+
+        fn click(a: *Tester, key: u64) !void {
+            const r = bounds(a, key) orelse return error.ControlNotVisible;
+            const x = r.x + r.w / 2;
+            const y = r.y + r.h / 2;
+            try t.expectEqual(key, a.hitIdAt(x, y));
+            try a.click(x, y);
+            try a.advance(16);
+        }
     };
-    if (count == 0) try p.note(s.local("No entries", "暂无已配置条目"));
-
-    try hostImportSection(p, data);
+    const a = try Tester.init(t.allocator, 940, 760, false);
+    defer a.deinit();
+    var view = View{ .state = m.SettingsState.init(t.allocator) };
+    defer view.state.deinit();
+    view.state.data.extensions = .{
+        .settings = .{ .managed_skills = &.{.{ .id = "review", .enabled = true }} },
+        .skills = &.{
+            .{ .key = "managed:review", .name = "Review", .origin = "kephal", .enabled = true },
+            .{ .key = "shared:deploy", .name = "Deploy", .origin = "shared-agents" },
+        },
+        .mcps = &.{.{ .key = "managed-mcp:docs", .config = .{ .id = "docs", .name = "Documentation", .command = "docs", .args = &.{"two words"}, .cwd = "/project" } }},
+        .hooks = &.{.{ .key = "managed-hook:format", .config = .{ .id = "format", .name = "Formatter", .event = "PostToolUse", .command = "fmt", .timeout_sec = 17 } }},
+        .host_skills = &.{.{ .key = "host-notes", .origin = "host-claude" }},
+    };
+    a.setView(View.draw, &view);
+    try a.frame();
+    const skill = m.keyed(id("skill.item"), "managed:review");
+    const shared = m.keyed(id("skill.item"), "shared:deploy");
+    const host = w.childId(id("host.skill"), 0);
+    try t.expect(View.bounds(a, host) == null);
+    try View.click(a, m.keyed(id("ext.lens"), "codex"));
+    try t.expectEqual([5]usize{ 1, 0, 0, 0, 0 }, Counts.collect(&view.state.data.extensions, view.state.ext_agent_filter).tabs);
+    try t.expect(View.bounds(a, w.childId(shared, 8)) == null);
+    try View.click(a, w.childId(skill, 8));
+    try View.click(a, m.keyed(skill, "pi"));
+    const changed = view.last.?.extensions_save_settings.managed_skills.?[0];
+    try t.expectEqualStrings("review", changed.id);
+    try t.expectEqual(@as(usize, 4), changed.runtimes.?.len);
+    for (changed.runtimes.?) |rid| try t.expect(!m.equal(rid, "pi"));
+    try View.click(a, id("ext.lens.clear"));
+    try View.click(a, w.childId(id("ext.origin"), 2));
+    try t.expect(View.bounds(a, w.childId(skill, 8)) == null);
+    try View.click(a, w.childId(shared, 0));
+    try t.expect(view.last.? == .extensions_save_settings);
+    try View.click(a, id("ext.skill.search"));
+    try a.textInput("missing");
+    try a.advance(16);
+    try t.expect(View.bounds(a, w.childId(shared, 8)) == null);
+    try View.click(a, w.childId(id("ext.skill.search"), 0));
+    try t.expect(View.bounds(a, w.childId(shared, 8)) != null);
+    try View.click(a, w.childId(id("ext.origin"), 0));
+    try View.click(a, w.childId(id("ext.tabs"), 1));
+    try View.click(a, w.childId(m.keyed(id("mcp.item"), "managed-mcp:docs"), 1));
+    try a.advance(16);
+    try View.click(a, id("ext.mcp.save"));
+    const server = view.last.?.extension_save_mcp;
+    try t.expectEqualStrings("docs", server.id);
+    try t.expectEqualStrings("two words", server.args.?[0]);
+    try t.expectEqualStrings("/project", server.cwd);
+    try t.expect(!server.enabled);
+    try View.click(a, w.childId(id("ext.tabs"), 2));
+    try View.click(a, id("ext.market.toggle"));
+    try t.expect(view.state.ext_market_open);
+    try View.click(a, w.childId(id("ext.tabs"), 3));
+    try View.click(a, w.childId(m.keyed(id("hook.item"), "managed-hook:format"), 1));
+    try a.advance(16);
+    try View.click(a, id("ext.hook.save"));
+    const hook = view.last.?.extension_save_hook;
+    try t.expectEqualStrings("format", hook.id);
+    try t.expectEqualStrings("PostToolUse", hook.event);
+    try t.expectEqual(@as(i64, 17), hook.timeout_sec);
+    try View.click(a, w.childId(id("ext.tabs"), 4));
+    try t.expect(View.bounds(a, id("ext.host_live")) != null);
+    try View.click(a, host);
+    try t.expectEqualStrings("host-notes", view.last.?.extension_import_host.key);
 }

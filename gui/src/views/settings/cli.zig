@@ -3,6 +3,7 @@ const ui = @import("ui");
 const w = ui.widgets;
 const m = @import("mod.zig");
 const l = @import("controls.zig");
+const compactEdit = @import("tabs_general.zig").compactEdit;
 const terminal = @import("terminal_appearance.zig");
 const rect = w.rect;
 const Host = m.protocol.CliTerminalHostOption;
@@ -32,7 +33,7 @@ const default_shells = [_]Shell{
 pub fn actions(f: *m.Frame, r: w.Rect) !void {
     const s = f.s;
     const c = f.c;
-    const app_lbl = s.local("Appearance", "终端外观");
+    const app_lbl = if (s.terminal_appearance_open) s.local("Terminal & shell", "终端与 Shell") else s.local("Appearance", "终端外观");
     const ref_lbl = s.local("Rescan", "重新检测");
     const app_w = try l.buttonWidth(c, app_lbl, .sliders);
     const ref_w = try l.buttonWidth(c, ref_lbl, .refresh);
@@ -44,7 +45,7 @@ pub fn actions(f: *m.Frame, r: w.Rect) !void {
     const app_r = rects[0];
     const ref_r = rects[1];
     const app_clicked = if (s.terminal_appearance_open)
-        try l.accentButton(c, m.id("cli.appearance"), app_r, app_lbl, .sliders, true)
+        try l.accentButton(c, m.id("cli.appearance"), app_r, app_lbl, .arrow_left, true)
     else
         try l.glassButton(c, m.id("cli.appearance"), app_r, app_lbl, .sliders, true);
     if (app_clicked) {
@@ -86,13 +87,16 @@ fn hostTile(f: *m.Frame, r: w.Rect, opt: Host, active: bool, probed: bool) !bool
     const input = try c.control(m.keyed(m.id("cli.host"), opt.id), r, enabled);
     try l.choiceSurface(c, r, input, active);
     const status = if (builtin) s.local("Built-in", "内置") else if (custom) s.local("Custom", "自定义") else if (opt.available) s.local("Detected", "已检测") else if (probed) s.local("Missing", "未安装") else s.local("Unprobed", "未检测");
-    const box = r.inset(.symmetric(10, 6));
-    const measured_st = try c.text.measure(status, .{ .px = 11 * c.scale }, 0);
+    const box = r.inset(.symmetric(13, 11));
+    const measured_st = try c.text.measure(status, .{ .px = 10 * c.scale, .weight = w.numericWeight(580) }, 0);
     const pill_width = @min(box.w * 0.42, @max(42, @ceil(measured_st.width / c.scale) + 14));
-    try w.badge(c, rect(box.right() - pill_width, box.y + 1, pill_width, 19), status, if (builtin or opt.available) .success else .neutral);
-    try c.icon(if (active) .check else if (m.equal(opt.id, "tern")) .layers else .square_terminal, rect(box.x, box.y + 3, 16, 16), if (active) c.palette.accent else c.palette.icon_muted);
-    try c.labelWeight(rect(box.x + 21, box.y, box.w - 25 - pill_width, 22), name(s, opt), 13, .semibold, if (enabled or active) c.palette.text else c.palette.text_muted, false);
-    try c.label(rect(box.x, box.y + 25, box.w, 19), s.local(opt.desc, m.fallback(opt.desc_zh, opt.desc)), 12, c.palette.text_muted, false);
+    const badge = rect(box.right() - pill_width, box.y + 1, pill_width, 19);
+    const ink = if (builtin or opt.available) c.palette.success else c.palette.text_muted;
+    try c.border(badge, badge.h / 2, ui.theme.withAlpha(ink, 0.12), ui.theme.withAlpha(ink, 0.24), 1 / c.scale);
+    try c.labelWeight(badge, status, 10, w.numericWeight(580), ink, true);
+    try c.icon(if (active) .check else if (m.equal(opt.id, "tern")) .layers else .square_terminal, rect(box.x, box.y + 3, 14, 14), if (active) c.palette.accent else c.palette.icon_muted);
+    try c.labelWeight(rect(box.x + 21, box.y, box.w - 25 - pill_width, 22), name(s, opt), 13, w.numericWeight(620), if (enabled or active) c.palette.text else c.palette.text_muted, false);
+    try c.label(rect(box.x, box.y + 25, box.w, 19), s.local(opt.desc, m.fallback(opt.desc_zh, opt.desc)), 11.5, c.palette.text_muted, false);
     if (opt.path.len > 0) try c.labelStyled(rect(box.x, box.y + 45, box.w, 17), opt.path, .{ .px = 11, .mono = true, .color = c.palette.text_muted });
     return input.clicked;
 }
@@ -144,8 +148,8 @@ fn customFields(p: *l.Pane, cfg: *Config, host: bool) !void {
     const source = s.data.cli_capabilities.config;
     const path_key = w.childId(key, 0);
     const args_key = w.childId(key, 1);
-    _ = try p.edit(path_key, s.local("Executable", "可执行文件"), if (host) source.custom_host_path else source.custom_shell_path, s.local("Path to executable", "可执行文件路径"));
-    _ = try p.edit(args_key, s.local("Arguments", "启动参数"), if (host) source.custom_host_args else source.custom_shell_args, if (host) "{cwd} {shell} {command}" else "");
+    _ = try compactEdit(p, path_key, s.local("Executable", "可执行文件"), if (host) source.custom_host_path else source.custom_shell_path, s.local("Path to executable", "可执行文件路径"));
+    _ = try compactEdit(p, args_key, s.local("Arguments", "启动参数"), if (host) source.custom_host_args else source.custom_shell_args, if (host) "{cwd} {shell} {command}" else "");
     // Inserting another editor may reallocate the editor table.
     const path = s.editors.get(path_key).?.value.text();
     const args = s.editors.get(args_key).?.value.text();
@@ -174,14 +178,14 @@ pub fn paint(p: *l.Pane) !void {
     var cfg = try configWithDrafts(f);
     cfg.host = selection(hosts, m.fallback(cfg.host, "builtin"), &s.pending_host);
     cfg.shell = selection(shells, m.fallback(cfg.shell, "auto"), &s.pending_shell);
-    if (s.terminal_appearance_open) try terminal.paint(p);
+    if (s.terminal_appearance_open) return terminal.paint(p);
     try p.section(s.local("Managed terminal program", "托管启动终端程序"));
-    const hc = columns(p.body.w, 210);
+    const hc: usize = if (f.c.viewport.w < 840) 1 else if (p.body.w >= 940) 4 else if (p.body.w >= 720) 3 else 2;
     var row: w.Rect = undefined;
     var host_name = cfg.host;
     for (hosts, 0..) |opt, i| {
-        if (i % hc == 0) row = p.row(74);
-        const r = l.column(row, i % hc, hc, 8);
+        if (i % hc == 0) row = p.spacedRow(94, 10);
+        const r = l.column(row, i % hc, hc, 10);
         if (!r.intersect(p.view).isEmpty() and try hostTile(f, r, opt, m.equal(opt.id, cfg.host), scanned_hosts.len != 0)) {
             cfg.host = opt.id;
             s.pending_host = m.id(opt.id);
@@ -189,14 +193,21 @@ pub fn paint(p: *l.Pane) !void {
         }
         if (m.equal(opt.id, cfg.host)) host_name = name(s, opt);
     }
+    if (m.equal(cfg.host, "tern")) {
+        const path = try compactEdit(p, m.id("cli.tern.path"), s.local("Tern executable", "Tern 可执行文件"), cfg.tern_path, "tern");
+        if (!m.equal(path.text(), cfg.tern_path) and try l.settingsGlassButton(f.c, m.id("cli.tern.save"), p.row(28), s.tr(.save), .save, true)) {
+            cfg.tern_path = path.text();
+            try f.emit(.{ .save_cli_terminal = cfg });
+        }
+    }
     if (m.equal(cfg.host, "custom")) try customFields(p, &cfg, true);
     try p.section(s.local("Terminal shell", "终端启动 Shell"));
-    try p.note(s.local("Used by new agent tabs, local shell tabs, and session terminals.", "适用于新建的 Agent 标签页、本地 Shell 标签页，以及会话底部的终端。"));
-    const sc = columns(p.body.w, 185);
+    try l.wrapNote(p, s.local("Used by new agent tabs, local shell tabs, and session terminals.", "适用于新建的 Agent 标签页、本地 Shell 标签页，以及会话底部的终端。"), f.c.palette.text_muted);
+    const sc: usize = if (f.c.viewport.w < 840) 2 else 3;
     var shell_name = cfg.shell;
     var path: m.Str = "";
     for (shells, 0..) |opt, i| {
-        if (i % sc == 0) row = p.row(32);
+        if (i % sc == 0) row = p.row(38);
         const r = l.column(row, i % sc, sc, 8);
         if (!r.intersect(p.view).isEmpty() and try shellTile(f, r, opt, m.equal(opt.id, cfg.shell), scanned_shells.len != 0)) {
             cfg.shell = opt.id;

@@ -4,6 +4,7 @@ const rich = @import("rich");
 const w = ui.widgets;
 const m = @import("mod.zig");
 const l = @import("controls.zig");
+const compactEdit = @import("tabs_general.zig").compactEdit;
 const pcol = m.protocol;
 const Pane = l.Pane;
 const rect = w.rect;
@@ -75,10 +76,7 @@ pub fn paint(p: *Pane) !void {
     const connecting = std.ascii.eqlIgnoreCase(status.status, "connecting") or std.ascii.eqlIgnoreCase(status.status, "reconnecting");
     const badge_tone: w.Tone = if (connected) .success else if (connecting) .accent else .neutral;
     const status_lbl = relayStatusLabel(s, status.status);
-    const status_desc = if (status.host_fingerprint.len > 0)
-        try f.fmt("{s} · ID {s}", .{ status_lbl, status.host_fingerprint })
-    else
-        s.local("Publish this Kephal daemon over an outbound E2EE WebSocket tunnel.", "通过出站端到端加密 WebSocket 隧道对外提供访问，无需账号或公网 IP。");
+    const status_desc = s.local("Publish this Kephal daemon over an outbound E2EE WebSocket tunnel.", "通过出站端到端加密 WebSocket 隧道开放访问。");
     const en_val = s.relay_enabled_override orelse cfg.enabled;
     const status_pw = try pillWidth(c, status_lbl, 11);
     const en_r = try p.flatRow(s.local("Enable relay host", "启用中继主机"), status_desc, status_pw + 10 + 44, 28, true);
@@ -90,9 +88,14 @@ pub fn paint(p: *Pane) !void {
         }
     }
 
-    const url_ed = try p.edit(id("relay.url"), s.local("Relay server URL", "中继服务器地址"), cfg.relay_url, "wss://relay.kephal.dev");
-    const host_ed = try p.edit(id("relay.host_name"), s.local("Host display name", "主机显示名称"), m.fallback(cfg.host_name, status.host_name), s.local("My workstation", "我的工作站"));
-    const key_ed = try p.edit(id("relay.reg_key"), s.local("Registration key (optional)", "注册密钥（可选）"), cfg.registration_key, s.local("Optional server key", "可选服务器密钥"));
+    if (status.host_fingerprint.len > 0) {
+        const fingerprint = p.spacedRow(22, 6);
+        try c.icon(.shield_check, rect(fingerprint.x, fingerprint.y + 4.5, 13, 13), c.palette.text_subtle);
+        try c.labelStyled(fingerprint.inset(.{ .left = 19 }), status.host_fingerprint[0..@min(8, status.host_fingerprint.len)], .{ .px = 11, .mono = true, .color = c.palette.text_muted });
+    }
+    const url_ed = try compactEdit(p, id("relay.url"), s.local("Relay server URL", "中继服务器地址"), cfg.relay_url, "wss://relay.kephal.dev");
+    const host_ed = try compactEdit(p, id("relay.host_name"), s.local("Host display name", "主机显示名称"), m.fallback(cfg.host_name, status.host_name), s.local("My workstation", "我的工作站"));
+    const key_ed = try compactEdit(p, id("relay.reg_key"), s.local("Registration key (optional)", "注册密钥（可选）"), cfg.registration_key, s.local("Optional server key", "可选服务器密钥"));
     if (status.last_error.len > 0) try l.banner(p, status.last_error, .danger);
 
     const save_r = p.row(30);
@@ -101,6 +104,12 @@ pub fn paint(p: *Pane) !void {
         const save_lbl = if (has_url) s.local("Save & Connect", "保存并连接") else s.local("Save settings", "保存配置");
         const save_icon: w.IconId = if (has_url) .wifi else .save;
         const sw = @min(save_r.w, try l.buttonWidth(c, save_lbl, save_icon));
+        if (connected and try l.glassButton(c, id("relay.disconnect"), rect(save_r.x, save_r.y, 110, 28), s.local("Disconnect", "断开连接"), .wifi_off, true)) {
+            var disabled = cfg;
+            disabled.enabled = false;
+            s.relay_enabled_override = false;
+            try f.emit(.{ .relay_save_config = disabled });
+        }
         if (try l.accentButton(c, id("relay.save"), rect(save_r.right() - sw, save_r.y + 1, sw, 28), save_lbl, save_icon, true)) {
             const next_cfg = pcol.RelayConfig{
                 .enabled = s.relay_enabled_override orelse cfg.enabled,
@@ -113,7 +122,7 @@ pub fn paint(p: *Pane) !void {
     }
 
     // 2. Pairing & Invite Card
-    try p.section(s.local("Device pairing", "设备配对"));
+
     const pairing = status.pairing;
     const act_r = p.row(30);
     if (!act_r.intersect(p.view).isEmpty()) {
@@ -141,33 +150,24 @@ pub fn paint(p: *Pane) !void {
     }
     if (pairing.@"error".len > 0) try l.banner(p, pairing.@"error", .danger);
     if (pairing.active) {
-        const qr_box = p.row(144);
+        const compact = c.viewport.w < 840;
+        const qr = decodeQrTexture(s, c, pairing.qr_png_base64);
+        const qr_box = p.row(if (qr == null) 128 else if (compact) 318 else 176);
         if (!qr_box.intersect(p.view).isEmpty()) {
-            const qr_r = rect(qr_box.x, qr_box.y + 4, 132, 132);
-            try c.border(qr_r, 10, ui.theme.hex(0xffffff), c.palette.border, 1 / c.scale);
-            if (decodeQrTexture(s, c, pairing.qr_png_base64)) |uv| {
-                const img_r = qr_r.inset(.all(6));
-                try c.scene.glyph(c.pixels(img_r), uv, @splat(1), true);
-            } else {
-                // Crisp stylized QR placeholder when PNG bytes aren't supplied
-                const inner = qr_r.inset(.all(14));
-                const dark = ui.theme.hex(0x111827);
-                for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 } }) |corner| {
-                    const cx = inner.x + corner[0] * (inner.w - 28);
-                    const cy = inner.y + corner[1] * (inner.h - 28);
-                    try c.border(rect(cx, cy, 28, 28), 3, @splat(0), dark, 4);
-                    try c.box(rect(cx + 9, cy + 9, 10, 10), 1.5, dark);
-                }
-                try c.labelWeight(rect(inner.x + 28, inner.y + 38, inner.w - 30, 24), "QR", 16, .bold, dark, true);
+            var meta = qr_box;
+            if (qr) |uv| {
+                const frame = rect(qr_box.x, qr_box.y, 176, 176);
+                try c.border(frame, 12, ui.theme.hex(0xffffff), c.palette.border, 1 / c.scale);
+                try c.scene.glyph(c.pixels(frame.inset(.all(8))), uv, @splat(1), true);
+                meta = if (compact) rect(qr_box.x, frame.bottom() + 14, qr_box.w, 128) else rect(frame.right() + 18, qr_box.y, @max(1, qr_box.right() - frame.right() - 18), 176);
             }
-            const meta = rect(qr_r.right() + 14, qr_box.y + 6, @max(40, qr_box.right() - qr_r.right() - 14), 128);
             const copy_lbl = s.local("Copy", "复制");
             const copy_w = @max(68, try l.buttonWidth(c, copy_lbl, .copy));
             try c.labelWeight(rect(meta.x, meta.y, meta.w, 20), s.local("Active pairing session", "配对会话进行中"), 13.5, .semibold, c.palette.text, false);
             if (pairing.pairing_code.len > 0) {
                 const code_r = rect(meta.x, meta.y + 26, @min(@max(60, meta.w - copy_w - 8), 176), 28);
                 try c.border(code_r, 7, c.palette.code_bg, c.palette.border, 1 / c.scale);
-                try c.labelStyled(code_r, pairing.pairing_code, .{ .px = 13, .weight = .bold, .mono = true, .align_x = .center, .color = c.palette.accent });
+                try c.labelStyled(code_r, pairing.pairing_code, .{ .px = 22, .weight = .bold, .mono = true, .align_x = .center, .color = c.palette.accent });
                 if (try l.glassButton(c, id("relay.copy.code"), rect(code_r.right() + 6, meta.y + 26, copy_w, 28), copy_lbl, .copy, true))
                     try l.copyText(f, pairing.pairing_code);
             }
@@ -277,19 +277,19 @@ pub fn paint(p: *Pane) !void {
         s.relay_client_pair_mode = mode;
         c.requestFrame();
     }
-    const label_ed = try p.edit(id("relay.client.label"), s.local("Device label", "设备备注名"), "", s.local("Work Laptop", "办公笔记本"));
+    const label_ed = try compactEdit(p, id("relay.client.label"), s.local("Device label", "设备备注名"), "", s.local("Work Laptop", "办公笔记本"));
     const pair_cta_lbl = s.local("Pair & Connect", "配对并连接");
     const pair_cta_w = try l.buttonWidth(c, pair_cta_lbl, .link);
     if (s.relay_client_pair_mode == 0) {
-        const uri_ed = try p.edit(id("relay.client.uri"), s.local("QR / Invite URI", "配对链接"), "", "kephal-relay://…");
+        const uri_ed = try compactEdit(p, id("relay.client.uri"), s.local("QR / Invite URI", "配对链接"), "", "kephal-relay://…");
         const pr = p.row(30);
         const trimmed = std.mem.trim(u8, uri_ed.text(), " \t");
         if (!pr.intersect(p.view).isEmpty() and try l.accentButton(c, id("relay.client.pair"), rect(pr.right() - @min(pr.w, pair_cta_w), pr.y + 1, @min(pr.w, pair_cta_w), 28), pair_cta_lbl, .link, trimmed.len > 0)) {
             try f.emit(.{ .relay_client_pair = .{ .qr_uri = trimmed, .label = std.mem.trim(u8, label_ed.text(), " \t") } });
         }
     } else {
-        const curl_ed = try p.edit(id("relay.client.url"), s.local("Relay URL", "中继地址"), cfg.relay_url, "wss://relay.kephal.dev");
-        const code_ed = try p.edit(id("relay.client.code"), s.local("Pairing code", "配对短码"), "", "ABCD-1234");
+        const curl_ed = try compactEdit(p, id("relay.client.url"), s.local("Relay URL", "中继地址"), cfg.relay_url, "wss://relay.kephal.dev");
+        const code_ed = try compactEdit(p, id("relay.client.code"), s.local("Pairing code", "配对短码"), "", "ABCD-1234");
         const pr = p.row(30);
         const trimmed = std.mem.trim(u8, code_ed.text(), " \t");
         if (!pr.intersect(p.view).isEmpty() and try l.accentButton(c, id("relay.client.pair"), rect(pr.right() - @min(pr.w, pair_cta_w), pr.y + 1, @min(pr.w, pair_cta_w), 28), pair_cta_lbl, .link, trimmed.len > 0)) {

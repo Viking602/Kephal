@@ -105,7 +105,7 @@ fn orbit(f: *b.Frame, r: b.R, plan: PlanData) !void {
     const y = r.y + r.h / 2;
     const ink = if (plan.failed > 0) c.palette.fail_accent else if (plan.allDone()) c.palette.success else c.palette.accent;
     try c.border(r, r.h / 2, alpha(ink, 0.08), alpha(ink, 0.4), 1);
-    try b.live_shimmer.paintPulseDot(f, x, y, r.w * 0.25, ink, f.run != null and !plan.allDone() and plan.failed == 0);
+    try b.live_shimmer.paintPulseDot(f, x, y, r.w * 0.25, ink, plan.active != null and plan.failed == 0 and b.isAnimatingRun(f, f.run));
 }
 
 fn pill(c: *b.C, r: b.R, label: []const u8, ink: b.w.Color, size: f32) !void {
@@ -144,7 +144,7 @@ fn planExpandTogglePill(f: *b.Frame, r: b.R, open: bool, progress: f32) !f32 {
     const box = rect(r.right() - width, r.y + (r.h - 23) / 2, width, 23);
     try c.border(box, 11.5, alpha(c.palette.surface_raised, 0.5), c.palette.border_subtle, 1);
     try c.labelWeight(rect(box.x + 8, box.y, box.w - 22, 23), label, 11, .medium, c.palette.text_muted, false);
-    try b.live_shimmer.paintChevron(c, rect(box.right() - 19, box.y + 5.5, 12, 12), 1 + 2 * progress);
+    try b.live_shimmer.paintDownChevron(c, rect(box.right() - 19, box.y + 5.5, 12, 12), progress, c.palette.icon_muted);
     return box.x;
 }
 
@@ -208,13 +208,13 @@ fn renderPlanStepRail(f: *b.Frame, area: b.R, plan: PlanData, clip: b.R) !void {
         const failed = step.status == .failed;
         const ink = switch (step.status) {
             .completed => p.success,
-            .failed => p.fail_accent,
+            .failed => p.danger,
             .in_progress => p.accent,
             else => p.border_strong,
         };
         if (active or failed) {
             const fill = if (active and !p.dark) alpha(b.ui.theme.hex(0xffffff), b.ui.theme.glassTint(0.62, p.glass_level)) else alpha(ink, if (p.dark) 0.11 else 0.055);
-            try c.border(row.inset(.symmetric(0, 2)), 10, fill, alpha(ink, 0.24), 1);
+            try c.border(row.inset(.symmetric(0, 2)), 10, fill, alpha(ink, if (failed and !p.dark) 0.20 else 0.24), 1);
         }
         const x = row.x + 19;
         const y = row.y + 18;
@@ -226,8 +226,8 @@ fn renderPlanStepRail(f: *b.Frame, area: b.R, plan: PlanData, clip: b.R) !void {
                 try dot(c, x, y, 2, p.surface_raised);
             },
             .failed, .in_progress => {
-                try dot(c, x, y, 7.4, alpha(ink, 0.18));
-                try dot(c, x, y, 4.2, ink);
+                try dot(c, x, y, if (failed) 7.2 else 7.4, alpha(ink, 0.18));
+                try dot(c, x, y, if (failed) 4.3 else 4.1, ink);
             },
             .skipped => try dot(c, x, y, 4, alpha(p.text_subtle, 0.36)),
             .pending => try c.border(rect(x - 4.4, y - 4.4, 8.8, 8.8), 4.4, @splat(0), ink, 1.4),
@@ -242,7 +242,14 @@ fn renderPlanStepRail(f: *b.Frame, area: b.R, plan: PlanData, clip: b.R) !void {
         const width = 16 + try b.textWidth(c, state, 11, .medium);
         const label = rect(row.right() - width - 8, y - 10, width, 20);
         if (active or failed) try pill(c, label, state, ink, 10.5) else try c.labelStyled(label, state, .{ .px = 11, .color = if (step.status == .completed) ink else p.text_subtle, .align_x = .right });
-        try c.label(rect(x + 19, row.y, label.x - x - 23, 36), step.text, 12.5, if (failed) ink else if (active) p.text else p.text_muted, false);
+        const text_ink = switch (step.status) {
+            .failed => p.danger,
+            .skipped => p.text_subtle,
+            .completed => b.ui.theme.mix(p.text, p.text_muted, 0.22),
+            .in_progress => p.text,
+            .pending => p.text_muted,
+        };
+        try c.labelWeight(rect(x + 19, row.y, label.x - x - 23, 36), step.text, 12.5, b.weight(450), text_ink, false);
     }
 }
 
@@ -281,11 +288,16 @@ pub fn paintCard(f: *b.Frame, key: u64, r: b.R, plan: PlanData, expanded: *bool)
 
 // Clip the top corners and top border into the attachment edge. The glass
 // primitive has one radius, so its material extends behind the session header.
-fn hangingGlass(c: *b.C, r: b.R, radius: f32) !void {
+fn hangingGlass(c: *b.C, r: b.R, radius: f32, is_sheet: bool, elevated: bool) !void {
     if (r.isEmpty()) return;
     try c.scene.pushClip(c.pixels(r), 0);
     defer c.scene.popClip() catch unreachable;
-    try b.ui.glass.paintOverlayGlass(c, rect(r.x, r.y - radius, r.w, r.h + radius), radius, .popover);
+    const surface = rect(r.x, r.y - radius, r.w, r.h + radius);
+    if (is_sheet) {
+        // Veil high-contrast chat glyphs before sampling the sheet's glass.
+        try c.box(surface, radius, alpha(c.palette.panel_opaque, 0.78));
+        try b.ui.glass.paintOverlayGlass(c, surface, radius, .dropdown);
+    } else try b.ui.glass.paintFloatingGlass(c, surface, radius, elevated);
 }
 
 fn scrollBody(c: *b.C, key: u64, r: b.R, limit: f32) !f32 {
@@ -370,21 +382,23 @@ pub fn paintTopPulldown(f: *b.Frame, pane: b.R, plan: PlanData, expanded: *bool)
         defer c.layer.clip = previous;
         try c.scene.pushClip(c.pixels(c.layer.clip), 0);
         defer c.scene.popClip() catch unreachable;
-        try hangingGlass(c, sheet, 14);
+        try hangingGlass(c, sheet, 14, true, false);
         try header(f, b.keyId(key, "header"), rect(sheet.x, sheet.y, width, 38), plan, expanded, progress, true);
         const body = rect(sheet.x, sheet.y + 38, width, body_h);
         const offset = try scrollBody(c, b.keyId(key, "scroll"), body, content_h - body_h);
         try planBody(f, body, plan, offset);
     }
     const counter = try std.fmt.allocPrint(c.temp(), "{d}/{d}", .{ plan.completed, plan.steps.len });
-    const tab_w = 56 + try b.textWidth(c, counter, 11.5, .medium);
-    const tab = rect(pane.x + (pane.w - tab_w) / 2, edge, tab_w, 24);
-    try hangingGlass(c, tab, 10);
-    try c.region(key, tab, true, .pointer);
-    try orbit(f, rect(tab.x + 9, tab.y + 5.5, 13, 13), plan);
     var line = try c.text.shapeSingleLine(counter, .{ .px = 11.5 * c.scale, .weight = .medium, .tnum = true });
     defer line.deinit();
-    try line.emit(c.scene, (tab.x + 28) * c.scale, (tab.y + 12) * c.scale + (line.ascent - line.descent) / 2, c.palette.text_muted);
-    try b.live_shimmer.paintChevron(c, rect(tab.right() - 20, tab.y + 6.25, 11.5, 11.5), 1 + 2 * progress);
+    const tab_w = 9 + 13 + 5.5 + line.width / c.scale + 5.5 + 11.5 + 10;
+    const tab = rect(pane.x + (pane.w - tab_w) / 2, edge, tab_w, 24);
+    const elevated = expanded.* or drag.* != null or tab.contains(c.pointer);
+    try hangingGlass(c, tab, 10, false, elevated);
+    try c.region(key, tab, true, .pointer);
+    try orbit(f, rect(tab.x + 9, tab.y + 5.5, 13, 13), plan);
+    const ink = if (plan.allDone()) c.palette.success else if (plan.failed > 0) c.palette.fail_accent else c.palette.text;
+    try line.emit(c.scene, (tab.x + 27.5) * c.scale, (tab.y + 12) * c.scale + (line.ascent - line.descent) / 2, ink);
+    try b.live_shimmer.paintDownChevron(c, rect(tab.right() - 21.5, tab.y + 6.25, 11.5, 11.5), progress, if (elevated) c.palette.text else c.palette.icon_muted);
     return edge - pane.y + tab.h;
 }

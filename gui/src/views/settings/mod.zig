@@ -356,9 +356,24 @@ pub const MarketItem = struct {
     version: Str = "",
     author: Str = "",
     source: Str = "",
+    category: Str = "",
+    monthly_downloads: i64 = 0,
+    updated_at: Str = "",
+    installed_version: Str = "",
     installed: bool = false,
     update_available: bool = false,
     compat: ?protocol.PiCompatReport = null,
+};
+pub const PluginInvocation = struct {
+    plugin_id: Str,
+    command: Str = "",
+    tool: Str = "",
+    project_path: Str = "",
+    worktree: Str = "",
+};
+pub const PluginInvoker = struct {
+    context: ?*anyopaque,
+    invoke: *const fn (?*anyopaque, PluginInvocation) anyerror!void,
 };
 pub const SettingsData = struct {
     // Projects are in most-recent-first order. Pinned entries retain that order.
@@ -367,6 +382,10 @@ pub const SettingsData = struct {
     runtimes: []const protocol.RuntimeInfo = &.{},
     settings: protocol.Settings = .{},
     data_dir: Str = "",
+    connected: bool = false,
+    active_project: Str = "",
+    settings_syncing: bool = false,
+    notification_permission_denied: bool = false,
     storage: ?protocol.StorageStats = null,
     daemon: ?protocol.ConnectInfo = null,
     daemon_pid: ?u32 = null,
@@ -381,6 +400,10 @@ pub const SettingsData = struct {
     codex_reset_error: Str = "",
     extensions: protocol.ExtensionsState = .{},
     market: []const MarketItem = &.{},
+    market_loading: bool = false,
+    market_error: Str = "",
+    plugin_invoker: ?PluginInvoker = null,
+    active_thread: Str = "",
     skill_editor_key: Str = "",
     skill_editor_content: Str = "",
     mcp_probe_key: Str = "",
@@ -406,6 +429,7 @@ pub const SettingsData = struct {
     fetched_models: []const protocol.CustomModelEntry = &.{},
     fetched_provider_id: Str = "",
     relay: ?protocol.RelayStatus = null,
+    relay_loading: bool = false,
     terminal: Terminal = .{},
     cli_capabilities: protocol.CliTerminalCapabilities = .{},
     sandbox_backends: []const protocol.SandboxBackendOption = &.{},
@@ -416,6 +440,7 @@ pub const SettingsData = struct {
     ui_fonts: []const Str = &.{ "", "Segoe UI", "Inter" },
     code_fonts: []const Str = &.{ "", "OpenSI Mono", "Cascadia Mono", "Consolas" },
     reduce_transparency: bool = false,
+    system_reduce_transparency: bool = false,
     custom_wallpapers: []const CustomWallpaper = &.{},
     provider_status: Str = "",
     sandbox_status: Str = "",
@@ -423,6 +448,10 @@ pub const SettingsData = struct {
     pub fn fromStore(store: *const app.AppStore) SettingsData {
         const snap = if (store.snapshot) |parsed| parsed.value else protocol.Snapshot{};
         var result = SettingsData{
+            .connected = store.connected,
+            .active_project = store.active_project,
+            .active_thread = store.active_thread,
+            .settings_syncing = store.refresh_settings,
             .projects = snap.Projects orelse &.{},
             .threads = snap.Threads orelse &.{},
             .settings = if (store.settings) |v| v.value.settings else .{},
@@ -447,6 +476,7 @@ pub const SettingsData = struct {
     }
 };
 pub const Scroll = struct { offset: f32 = 0, height: f32 = 0, grab: f32 = 0 };
+pub const PaletteRow = struct { key: u64, y: f32 };
 pub const OverlayState = struct { open: bool = false, selected: usize = 0, first: usize = 0 };
 pub const Editor = core.editor_core.EditorCore;
 const BoundEditor = struct { value: Editor, source_hash: u64 };
@@ -458,6 +488,14 @@ pub const SettingsState = struct {
     data: SettingsData = .{},
     palette: OverlayState = .{},
     picker: OverlayState = .{},
+    palette_scroll: Scroll = .{},
+    palette_rows: [12]PaletteRow = undefined,
+    palette_row_count: usize = 0,
+    palette_exits: [12]PaletteRow = undefined,
+    palette_exit_count: usize = 0,
+    palette_filter: u64 = 0,
+    palette_filtered_at: f64 = -1,
+    picker_focus_page: ?u8 = null,
     picker_tab: u8 = 0,
     picker_dir_scroll: Scroll = .{},
     picker_dir_cache_path: [512]u8 = @splat(0),
@@ -470,7 +508,9 @@ pub const SettingsState = struct {
     model_scroll: Scroll = .{},
     font_picker_open: ?u64 = null,
     font_picker_scroll: Scroll = .{},
+    settings_model_scroll: Scroll = .{},
     reduce_transparency_override: ?bool = null,
+    system_reduce_transparency: bool = false,
     capability_filter: usize = 0,
     provider_config_open: bool = true,
     provider_wizard_step: u8 = 0,
@@ -490,6 +530,8 @@ pub const SettingsState = struct {
     provider_models_draft: std.ArrayListUnmanaged(protocol.CustomModelEntry) = .empty,
     provider_models_arena: ?std.heap.ArenaAllocator = null,
     provider: ?u64 = null,
+    provider_agent_filter: usize = 0,
+    saving_provider: ?u64 = null,
     pending_host: ?u64 = null,
     pending_shell: ?u64 = null,
     terminal_appearance_open: bool = false,
@@ -500,6 +542,16 @@ pub const SettingsState = struct {
     new_provider: ?u32 = null,
     next_provider_number: u32 = 1,
     extension_tab: usize = 0,
+    ext_agent_filter: usize = 0,
+    ext_origin_filter: usize = 0,
+    market_category: usize = 0,
+    market_sort: usize = 0,
+    market_compatible: bool = false,
+    ext_market_open: bool = false,
+    ext_scope_menu: ?u64 = null,
+    project_extensions_open: ?u64 = null,
+    project_extension_tab: usize = 0,
+    terminal_color_open: ?u64 = null,
     ext_create_skill_open: bool = false,
     ext_edit_skill_key: ?u64 = null,
     ext_mcp_form_open: bool = false,
@@ -512,10 +564,22 @@ pub const SettingsState = struct {
     ext_hook_edit_key: ?u64 = null,
     ext_hook_event: usize = 0,
     ext_host_open: bool = false,
+    usage_filter: usize = 0,
+    trend_range: usize = 1,
+    trend_tokens: bool = false,
+    reset_scroll: Scroll = .{},
+    usage_compact: bool = false,
+    usage_schedule_filter: usize = 0,
+    usage_selected_day: ?usize = null,
+    usage_group_page: [8]usize = @splat(0),
+    archived_expanded: std.AutoHashMapUnmanaged(u64, void) = .empty,
     plugin_logs_scroll: Scroll = .{},
     computer_logs_scroll: Scroll = .{},
     updater_notes_scroll: Scroll = .{},
+    release_document: ?@import("rich").markdown.Document = null,
     relay_enabled_override: ?bool = null,
+    relay_refresh_deadline: f64 = 0,
+    relay_refresh_snapshot: usize = 0,
     relay_client_pair_mode: usize = 0,
     qr_cache_hash: u64 = 0,
     qr_cache_uv: ?ui.scene.Rect = null,
@@ -530,6 +594,8 @@ pub const SettingsState = struct {
     runtime_env_synced: [5]u64 = @splat(0),
     cua_details_open: bool = false,
     selected_project: ?u64 = null,
+    project_scope_open: bool = false,
+    project_scope_scroll: Scroll = .{},
     project_icon_pop_open: bool = false,
     project_icon_kind: u8 = 0,
     project_confirm_delete: ?u64 = null,
@@ -556,6 +622,7 @@ pub const SettingsState = struct {
         return .{ .allocator = allocator };
     }
     pub fn deinit(s: *SettingsState) void {
+        if (s.release_document) |*doc| doc.deinit();
         var it = s.editors.valueIterator();
         while (it.next()) |entry| {
             entry.*.value.deinit();
@@ -565,6 +632,7 @@ pub const SettingsState = struct {
         s.provider_models_draft.deinit(s.allocator);
         if (s.provider_models_arena) |*arena| arena.deinit();
         s.wp_thumb_cache.deinit(s.allocator);
+        s.archived_expanded.deinit(s.allocator);
         for (s.picker_dir_entries.items) |entry| s.allocator.free(entry);
         s.picker_dir_entries.deinit(s.allocator);
     }
@@ -611,7 +679,7 @@ pub const SettingsState = struct {
         s.reset_selected_card_len = n;
     }
     pub fn reduceTransparency(s: *const SettingsState) bool {
-        return s.reduce_transparency_override orelse s.data.reduce_transparency;
+        return s.system_reduce_transparency or s.data.system_reduce_transparency or (s.reduce_transparency_override orelse s.data.reduce_transparency);
     }
     pub fn language(s: *const SettingsState) Language {
         return .fromPreference(s.prefs.Language);
@@ -640,7 +708,10 @@ pub const SettingsState = struct {
         return if (s.language() == .en) en else zh;
     }
     pub fn show(s: *SettingsState, tab: SettingsTab) void {
-        if (!s.open) s.rail_filter_open = false;
+        if (!s.open) {
+            s.rail_filter_open = false;
+            s.system_reduce_transparency = w.systemReducesTransparency();
+        }
         s.open = true;
         s.tab = tab;
         s.menu = null;
@@ -648,10 +719,16 @@ pub const SettingsState = struct {
         s.project_icon_pop_open = false;
     }
     pub fn showPalette(s: *SettingsState) !void {
+        s.palette_scroll = .{};
+        s.palette_row_count = 0;
+        s.palette_exit_count = 0;
+        s.palette_filter = 0;
+        s.palette_filtered_at = -1;
         try s.resetOverlay(&s.palette, "palette.search");
     }
     pub fn showProjectPicker(s: *SettingsState) !void {
         s.picker_tab = 0;
+        s.picker_focus_page = null;
         s.picker_dir_scroll = .{};
         try s.resetOverlay(&s.picker, "picker.search");
     }

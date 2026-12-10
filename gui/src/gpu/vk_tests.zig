@@ -15,6 +15,60 @@ const List = renderer.VkDrawList;
 const Box = renderer.VkScissor;
 const Backdrop = renderer.VkBackdrop;
 
+test "two accumulated 1080p swapchain regions share one transfer and incremental present list" {
+    const vk = @import("vulkan");
+    const w = 1920;
+    const h = 1080;
+    const r = try R.open(null, w, h, 1);
+    defer r.close();
+    var clear = list(w, h, &.{}, &.{}, &.{});
+    clear.clear_rgba = .{ 0, 0, 0, 1 };
+    try r.begin();
+    try r.submitFrame(2, &clear, null, &.{}, false);
+    const state = &r.present_images[0];
+    state.* = .{ .full = false };
+    const boxes = [_]Box{
+        .{ .left = 8, .top = 8, .right = 24, .bottom = 24 },
+        .{ .left = 1880, .top = 1040, .right = 1896, .bottom = 1056 },
+    };
+    clear.clear_rgba = .{ 1, 0, 0, 1 };
+    // The first image misses two presentations. The second misses only one.
+    for (boxes, 0..) |box, i| {
+        if (i == 1) r.present_images[1] = .{ .full = false };
+        try r.begin();
+        try r.submitFrame(1, &clear, null, &.{box}, false);
+    }
+    try std.testing.expectEqualSlices(Box, &boxes, state.rects[0..state.count]);
+    try std.testing.expectEqualSlices(Box, boxes[1..], r.present_images[1].rects[0..r.present_images[1].count]);
+    try r.begin();
+    var shown: [8]vk.VkRectLayerKHR = undefined;
+    const image = &r.resources.backdrop_image;
+    const rects = try state.copyTo(r, image, &shown);
+    try std.testing.expectEqual(boxes.len, rects.len);
+    try std.testing.expectEqual(boxes.len, r.copy_regions.items.len);
+    for (rects, boxes, r.copy_regions.items) |rect, box, region| {
+        try std.testing.expectEqual(box.left, rect.offset.x);
+        try std.testing.expectEqual(box.top, region.dstOffset.y);
+        try std.testing.expectEqual(16, rect.extent.width);
+        try std.testing.expectEqual(16, region.extent.height);
+    }
+    // Read the simulated swapchain image back without redrawing it.
+    const surface = r.resources.surfaceImage();
+    std.mem.swap(@TypeOf(image.*), surface, image);
+    try r.submitFrame(1, &clear, null, &.{}, false);
+    const pixels = try std.testing.allocator.alloc(u8, w * h * 4);
+    defer std.testing.allocator.free(pixels);
+    try r.readback(pixels, w * 4);
+    const expected = try std.testing.allocator.alloc(u8, pixels.len);
+    defer std.testing.allocator.free(expected);
+    const patches = [_]Inst{ shape(.{ 8, 8, 16, 16 }, clear.clear_rgba), shape(.{ 1880, 1040, 16, 16 }, clear.clear_rgba) };
+    var whole = list(w, h, &patches, &.{batch(w, h, 0, 2, 2)}, &.{});
+    whole.clear_rgba = .{ 0, 0, 0, 1 };
+    try draw(r, &whole);
+    try r.readback(expected, w * 4);
+    try std.testing.expectEqualSlices(u8, expected, pixels);
+}
+
 fn shape(rect: [4]f32, color: [4]f32) Inst {
     var i = std.mem.zeroes(Inst);
     i.rect = rect;
@@ -134,6 +188,27 @@ fn effectBatch(w: u32, h: u32, start: u32) Batch {
     b.backdrop_index = 1;
     return b;
 }
+
+test "repeated glass batches share the frame slot scene descriptor" {
+    const r = try R.open(null, 64, 64, 1);
+    defer r.close();
+    try r.shaders.register(1, 1, &.{});
+    try r.reserveSamples(1);
+    const bk = backdrop(64, 64, 2, 4);
+    const ops = [_]Inst{glass(.{ 0, 0, 64, 64 }, bk)};
+    var b = effectBatch(64, 64, 0);
+    b.flags |= renderer.retained_sample;
+    b.shader_textures[1] = 42;
+    // The caller explicitly reuses one sample for all three glass draws.
+    const batches = [_]Batch{ b, b, b };
+    const l = list(64, 64, &ops, &batches, &.{bk});
+    try draw(r, &l);
+    try std.testing.expectEqual(3, r.stats.blur_passes);
+    try draw(r, &l);
+    try std.testing.expectEqual(0, r.stats.blur_passes);
+    try std.testing.expectEqual(2, r.resources.slot().scene_sets.count());
+}
+
 test "glass samples a blurred backdrop, bends an edge and lights its rim" {
     const w = 128;
     const h = 96;

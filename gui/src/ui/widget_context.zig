@@ -62,7 +62,7 @@ pub const Clipboard = struct {
     read: *const fn (*anyopaque, std.mem.Allocator) anyerror![]u8,
     write: *const fn (*anyopaque, []const u8) anyerror!void,
 };
-const Region = struct { hit: core.layout.HitRegion, wheel: ?u64 };
+const Region = struct { hit: core.layout.HitRegion, wheel: ?u64, track_pointer: bool = false };
 const FocusScope = struct { id: u64, opener: ?u64 };
 pub const Layer = struct {
     scene: draw.Scene,
@@ -89,6 +89,7 @@ pub const RectAnim = struct {
     initialized: bool = false,
     from: Rect = .{},
     to: Rect = .{},
+    from_rest_length: f32 = 0,
     start: f64 = 0,
     lead_dur: f64 = 0.18,
     trail_dur: f64 = 0.274,
@@ -157,12 +158,13 @@ pub const UiContext = struct {
     requested: bool = true,
     active: [2]bool = .{ false, false },
     next_wake_at: f64 = 0,
+    pointer_tracks: std.ArrayList(bool) = .empty,
     instant_transition: bool = false,
     foremost_trap: ?*Layer = null,
     has_modal: bool = false,
     caret_screen_rect: ?draw.Rect = null,
     preedit_underlines: usize = 0,
-    scroll_edge_fade: bool = true,
+    scroll_edge_fade: bool = false,
     wallpaper_visible: bool = false,
     user_data: ?*anyopaque = null,
     clipboard: ?Clipboard = null,
@@ -191,6 +193,7 @@ pub const UiContext = struct {
         var memories = c.state.valueIterator();
         while (memories.next()) |m| if (m.effort) |s| c.a.destroy(s);
         c.state.deinit(c.a);
+        c.pointer_tracks.deinit(c.a);
         c.wheels.deinit(c.a);
         c.focus_stack.deinit(c.a);
         c.input_arena.deinit();
@@ -203,8 +206,16 @@ pub const UiContext = struct {
     pub fn requestFrame(c: *UiContext) void {
         c.requested = true;
     }
+    pub fn refreshRate(c: *const UiContext) u32 {
+        return if (c.window) |w| @max(w.refreshRate(), 1) else 120;
+    }
+    pub fn animationRate(c: *const UiContext) u32 {
+        if (!c.scheduler.window_focused) return 0;
+        if ((c.active[0] and !c.scheduler.modal_occludes_workbench) or c.active[1] or c.scheduler.frameRequested()) return c.refreshRate();
+        return 0;
+    }
     pub fn needsFrame(c: *const UiContext) bool {
-        return c.requested or c.scheduler.frameRequested() or (c.active[0] and !c.scheduler.modal_occludes_workbench) or c.active[1];
+        return c.requested or c.animationRate() != 0;
     }
     pub fn animate(c: *UiContext) void {
         c.active[@backingInt(c.layer.motion_layer)] = true;
@@ -212,8 +223,7 @@ pub const UiContext = struct {
     /// Schedule a single future wake without spinning at monitor refresh rate.
     pub fn scheduleWake(c: *UiContext, delay_sec: f64) void {
         if (c.paused() or !std.math.isFinite(delay_sec)) return;
-        const d = @max(0.004, delay_sec);
-        const at = c.now + d;
+        const at = c.now + @max(0.001, delay_sec);
         if (c.next_wake_at == 0 or at < c.next_wake_at) c.next_wake_at = at;
     }
     pub fn paused(c: *UiContext) bool {
@@ -291,12 +301,15 @@ pub const UiContext = struct {
             a.initialized = true;
             a.from = target;
             a.to = target;
+            a.from_rest_length = if (horizontal) target.w else target.h;
             a.start = c.now - 10;
             return target;
         }
         const changed = @abs(a.to.x - target.x) > 0.5 or @abs(a.to.y - target.y) > 0.5 or @abs(a.to.w - target.w) > 0.5 or @abs(a.to.h - target.h) > 0.5;
         if (changed) {
-            a.from = evalElasticRect(a, c.now, horizontal, max_squeeze);
+            const current = evalElasticRect(a, c.now, horizontal, max_squeeze);
+            a.from = current.bounds;
+            a.from_rest_length = current.rest_length;
             a.to = target;
             a.start = c.now;
             if (keyboard) {
@@ -315,12 +328,13 @@ pub const UiContext = struct {
         const total = a.trail_delay + a.trail_dur;
         if (elapsed < total and !c.paused()) {
             c.animate();
-            return evalElasticRect(a, c.now, horizontal, max_squeeze);
+            return evalElasticRect(a, c.now, horizontal, max_squeeze).bounds;
         }
         a.from = a.to;
+        a.from_rest_length = if (horizontal) a.to.w else a.to.h;
         return a.to;
     }
-    fn evalElasticRect(a: *const RectAnim, now: f64, horizontal: bool, max_squeeze: f32) Rect {
+    fn evalElasticRect(a: *const RectAnim, now: f64, horizontal: bool, max_squeeze: f32) struct { bounds: Rect, rest_length: f32 } {
         const elapsed = @max(0, now - a.start);
         const lead_t = core.motion.Easing.sample(.softEase, std.math.clamp(elapsed / a.lead_dur, 0, 1));
         const trail_t = core.motion.Easing.sample(.softEase, std.math.clamp((elapsed - a.trail_delay) / a.trail_dur, 0, 1));
@@ -329,27 +343,21 @@ pub const UiContext = struct {
         const sq = max_squeeze * mid;
         const lt: f32 = @floatCast(lead_t);
         const tt: f32 = @floatCast(trail_t);
-        if (horizontal) {
-            const forward = a.to.x >= a.from.x;
-            const t_min = if (forward) tt else lt;
-            const t_max = if (forward) lt else tt;
-            const x0 = std.math.lerp(a.from.x, a.to.x, t_min);
-            const x1 = std.math.lerp(a.from.right(), a.to.right(), t_max);
-            const y0 = std.math.lerp(a.from.y, a.to.y, lt);
-            const h0 = std.math.lerp(a.from.h, a.to.h, lt);
-            const dh = h0 * sq;
-            return rect(x0, y0 + dh * 0.5, @max(4, x1 - x0), @max(4, h0 - dh));
-        } else {
-            const forward = a.to.y >= a.from.y;
-            const t_min = if (forward) tt else lt;
-            const t_max = if (forward) lt else tt;
-            const y0 = std.math.lerp(a.from.y, a.to.y, t_min);
-            const y1 = std.math.lerp(a.from.bottom(), a.to.bottom(), t_max);
-            const x0 = std.math.lerp(a.from.x, a.to.x, lt);
-            const w0 = std.math.lerp(a.from.w, a.to.w, lt);
-            const dw = w0 * sq;
-            return rect(x0 + dw * 0.5, y0, @max(4, w0 - dw), @max(4, y1 - y0));
-        }
+        const progress = (lt + tt) / 2;
+        const from_x = a.from.x + a.from.w / 2;
+        const from_y = a.from.y + a.from.h / 2;
+        const to_x = a.to.x + a.to.w / 2;
+        const to_y = a.to.y + a.to.h / 2;
+        const cx = std.math.lerp(from_x, to_x, if (horizontal) progress else lt);
+        const cy = std.math.lerp(from_y, to_y, if (horizontal) lt else progress);
+        const travel = @abs(if (horizontal) to_x - from_x else to_y - from_y);
+        const rest = std.math.lerp(a.from_rest_length, if (horizontal) a.to.w else a.to.h, progress);
+        // Carry any visible stretch through a retarget without baking it into the resting size.
+        const carried = ((if (horizontal) a.from.w else a.from.h) - a.from_rest_length) * (1 - progress);
+        const stretch = std.math.clamp(carried + travel * (lt - tt), 0, rest * 0.35);
+        const width = if (horizontal) rest + stretch else std.math.lerp(a.from.w, a.to.w, lt) * (1 - sq);
+        const height = if (horizontal) std.math.lerp(a.from.h, a.to.h, lt) * (1 - sq) else rest + stretch;
+        return .{ .bounds = rect(cx - width / 2, cy - height / 2, width, height), .rest_length = rest };
     }
     /// Sliding hover/focus highlight inside menus (MyGo `attachSlidingMenuHighlight`: 130ms/100ms easeOutQuad + 120ms alpha).
     pub fn slidingHighlight(c: *UiContext, id: u64, target: ?Rect, keyboard: bool) !struct { r: Rect, alpha: f32 } {
@@ -429,6 +437,17 @@ pub const UiContext = struct {
         return c.feedTimed(event, @as(u64, @intFromFloat(@max(0, c.now) * 1000)) + 1);
     }
     fn feedTimed(c: *UiContext, event: Input, ms: u64) !void {
+        if (event == .move) {
+            const at = event.move;
+            if (std.meta.eql(c.pointer, at)) return;
+            const hit = c.layout.hitTest(at.x, at.y);
+            const id = if (hit) |v| v.id else null;
+            const tracks = if (hit) |v| v.document_index < c.pointer_tracks.items.len and c.pointer_tracks.items[v.document_index] else false;
+            if (c.pointer.x >= 0 and c.pointer.y >= 0 and id == c.hovered and c.pressed == null and !c.selection.state.dragging and !tracks) {
+                c.pointer = at;
+                return;
+            }
+        }
         c.requestFrame();
         const a = c.input_arena.allocator();
         var e = Routed{ .input = event, .target = c.layout.focused };
@@ -502,6 +521,13 @@ pub const UiContext = struct {
             .commit => |s| e.input.commit = try a.dupe(u8, s),
             .preedit => |p| e.input.preedit.bytes = try a.dupe(u8, p.bytes),
             .cancel_ime => {},
+        }
+        if (event == .move and !e.dragging and c.events.items.len > 0) {
+            const last = &c.events.items[c.events.items.len - 1];
+            if (last.input == .move and !last.dragging and last.target == e.target) {
+                last.* = e;
+                return;
+            }
         }
         try c.events.append(a, e);
     }
@@ -594,7 +620,7 @@ pub const UiContext = struct {
                 var h = registered.hit;
                 h.document_index = regions.items.len;
                 h.subtree_end = h.document_index + 1;
-                try regions.append(c.temp(), .{ .hit = h, .wheel = registered.wheel });
+                try regions.append(c.temp(), .{ .hit = h, .wheel = registered.wheel, .track_pointer = registered.track_pointer });
             }
         }
         for ([_]bool{ false, true }) |modal| for (l.children.items) |child| {
@@ -645,6 +671,7 @@ pub const UiContext = struct {
         std.mem.reverse(*Layer, scopes.items);
         try c.focus_stack.ensureTotalCapacity(c.a, scopes.items.len);
         try c.layout.regions.ensureTotalCapacity(c.a, regions.items.len);
+        try c.pointer_tracks.ensureTotalCapacity(c.a, regions.items.len);
         try c.wheels.ensureTotalCapacity(c.a, regions.items.len);
         const mode = if (c.renderer) |r| blk: {
             try c.text.prepare(r, c.scene);
@@ -652,10 +679,12 @@ pub const UiContext = struct {
             break :blk try c.scene.render(r, &c.cache, present);
         } else draw.Mode.unchanged;
         c.layout.regions.clearRetainingCapacity();
+        c.pointer_tracks.clearRetainingCapacity();
         c.wheels.clearRetainingCapacity();
         for (regions.items) |v| {
             c.layout.regions.appendAssumeCapacity(v.hit);
             c.wheels.appendAssumeCapacity(v.wheel);
+            c.pointer_tracks.appendAssumeCapacity(v.track_pointer);
         }
         const old_focus = c.layout.focused;
         c.restoreScopes(scopes.items);
@@ -673,11 +702,12 @@ pub const UiContext = struct {
             _ = c.state.remove(entry.key_ptr.*);
         };
         if (c.caret_screen_rect) |q| if (c.window) |w| w.setImeCaretRect(@intFromFloat(q[0]), @intFromFloat(q[1]), @intFromFloat(q[3]));
-        if (c.next_wake_at > c.now and !c.needsFrame()) {
-            if (c.window) |w| {
-                const ms: u32 = @intFromFloat(std.math.clamp(@ceil((c.next_wake_at - c.now) * 1000.0), 4, 60_000));
-                w.scheduleWakeAfterMs(ms);
-            }
+        if (c.window) |w| {
+            const seconds = c.next_wake_at - c.now;
+            const cadence = c.animationRate();
+            if (seconds > 0 and (cadence == 0 or seconds < 1.0 / @as(f64, @floatFromInt(cadence)))) {
+                w.scheduleFrameWake(seconds);
+            } else w.cancelWake();
         }
         return mode;
     }
@@ -720,10 +750,13 @@ pub const UiContext = struct {
         return false;
     }
     pub fn region(c: *UiContext, id: u64, r: Rect, focusable: bool, cursor: core.layout.CursorKind) !void {
-        try c.layer.regions.append(c.temp(), .{ .hit = .{ .id = id, .rect = r, .clip = c.layer.clip, .focusable = focusable, .cursor = cursor }, .wheel = c.layer.wheel });
+        try c.layer.regions.append(c.temp(), .{ .hit = .{ .id = id, .rect = r, .clip = c.layer.clip, .focusable = focusable, .cursor = cursor }, .wheel = c.layer.wheel, .track_pointer = cursor != .forbidden and (focusable or cursor != .default) });
     }
     pub fn control(c: *UiContext, id: u64, r: Rect, enabled: bool) !Interaction {
         try c.region(id, r, enabled, if (enabled) .pointer else .forbidden);
+        // Ordinary buttons only depend on enter/leave. Raw pointer regions can
+        // inspect positions within the region (charts, sliders and scrubbers).
+        c.layer.regions.items[c.layer.regions.items.len - 1].track_pointer = false;
         if (!enabled) return .{};
         var v = Interaction{ .hovered = c.hovered == id, .pressed = c.pressed == id, .focused = c.layout.focused == id };
         for (c.events.items) |e| if (e.target == id) {
@@ -796,3 +829,65 @@ pub const UiContext = struct {
         try c.icons.drawFileIconForPath(c.scene, path, r, c.palette.dark, c.scale);
     }
 };
+
+test "rail pill bounds stretch on long jumps, including mid-glide reversals and motion snaps" {
+    const c = try UiContext.init(std.testing.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(800, 600, 1, 0);
+    const first = rect(0, 0, 200, 34);
+    const last = rect(0, 12 * 36, 200, 34);
+    _ = try c.elasticPill(1, first, false, 0.05, false);
+    _ = try c.elasticPill(1, last, false, 0.05, false);
+    for (0..8) |i| {
+        const forward = i % 2 == 0;
+        const current = if (forward) last else first;
+        c.now += 0.075;
+        const moving = try c.elasticPill(1, current, false, 0.05, false);
+        try std.testing.expect(moving.h > first.h and moving.h <= first.h * 1.35);
+        try std.testing.expect(moving.y > first.y and moving.y < last.y);
+        const reversed = try c.elasticPill(1, if (forward) first else last, false, 0.05, true);
+        try std.testing.expectApproxEqAbs(moving.y, reversed.y, 0.001);
+        try std.testing.expectApproxEqAbs(moving.h, reversed.h, 0.001);
+    }
+    for ([_]bool{ true, false }) |instant| {
+        c.instant_transition = instant;
+        c.scheduler.reduce_motion = !instant;
+        try std.testing.expectEqual(first, try c.elasticPill(1, first, false, 0.05, false));
+        c.instant_transition = false;
+        c.scheduler.reduce_motion = false;
+        try std.testing.expectEqual(first, try c.elasticPill(1, last, false, 0.05, false));
+        c.now += 0.4;
+        try std.testing.expectEqual(last, try c.elasticPill(1, last, false, 0.05, false));
+    }
+}
+
+test "settled pointer target requests no frames and unfocused motion has no deadlines or submissions" {
+    const c = try UiContext.init(std.testing.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(128, 96, 1, 1);
+    _ = try c.control(7, c.viewport, true);
+    _ = try c.finishFrame(false);
+    try c.platformEvent(.{ .pointer_move = .{ .x = 2, .y = 3 } });
+    try std.testing.expect(c.requested);
+    c.requested = false;
+    try c.platformEvent(.{ .pointer_move = .{ .x = 12, .y = 18 } });
+    try std.testing.expect(!c.requested);
+    try std.testing.expectEqual(0, c.animationRate());
+    try c.scheduler.register(42, .workbench, true);
+    try std.testing.expectEqual(c.refreshRate(), c.animationRate());
+    c.animate();
+    try std.testing.expectEqual(c.refreshRate(), c.animationRate());
+    c.scheduleWake(0.033);
+    c.scheduleWake(0.0025);
+    c.scheduleWake(0.5);
+    try std.testing.expectEqual(@as(f64, 1.0025), c.next_wake_at);
+    c.scheduleWake(0);
+    try std.testing.expectEqual(@as(f64, 1.001), c.next_wake_at);
+    c.scheduler.window_focused = false;
+    try std.testing.expectEqual(0, c.animationRate());
+    c.next_wake_at = 0;
+    c.scheduleWake(0.033);
+    try std.testing.expectEqual(0, c.next_wake_at);
+    try std.testing.expect(!c.needsFrame());
+    try std.testing.expectEqual(0, c.cache.submissions);
+}

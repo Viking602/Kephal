@@ -16,6 +16,21 @@ pub const Pane = struct {
     runtime: []const u8 = "",
     status: Status = .idle,
     capture: []const u8 = "",
+    host_kind: []const u8 = "",
+    portal_url: []const u8 = "",
+    host_label: []const u8 = "",
+    shell_label: []const u8 = "",
+    cwd: []const u8 = "",
+    command: []const u8 = "",
+    pid: i64 = 0,
+};
+
+const runtimes = [_][]const u8{ "claude", "codex", "agy", "pi", "dim", "shell" };
+pub const LaunchRequest = struct {
+    agent_kind: []const u8,
+    initial_prompt: []const u8,
+    parent_id: ?[]const u8,
+    extra_args: []const u8,
 };
 
 pub const State = struct {
@@ -34,19 +49,32 @@ pub const State = struct {
     scroll_x: f32 = 0,
     scroll_y: f32 = 0,
     drag: ?Point = null,
+    /// Same synchronous, borrowed-slice contract and context as StudioState.on_action.
+    on_launch: ?*const fn (?*anyopaque, LaunchRequest) void = null,
+    launch_runtime: usize = 0,
+    tools_open: bool = false,
+    pane_menu: bool = false,
+    mounted: ?u64 = null,
+    paint_portal: ?*const fn (?*anyopaque, *g.C, Rect, []const u8) anyerror!bool = null,
+    runtime_menu: bool = false,
+    initial_prompt: Editor,
     launch_args: Editor,
     send_input: Editor,
 
     pub fn init(a: std.mem.Allocator) !State {
         var launch_args = try Editor.init(a, .{ .multiline = false });
         errdefer launch_args.deinit();
+        var prompt = try Editor.init(a, .{ .multiline = false });
+        errdefer prompt.deinit();
         return .{
+            .initial_prompt = prompt,
             .launch_args = launch_args,
             .send_input = try Editor.init(a, .{ .multiline = false }),
         };
     }
 
     pub fn deinit(t: *State, _: std.mem.Allocator) void {
+        t.initial_prompt.deinit();
         t.launch_args.deinit();
         t.send_input.deinit();
     }
@@ -68,7 +96,6 @@ pub fn paneId(id: []const u8) u64 {
 }
 
 const viewport_id = g.id("tern.viewport");
-const Geometry = struct { parent: ?usize, depth: usize = 0, row: usize = 0 };
 
 fn statusInk(c: *g.C, status: Status) g.Color {
     return switch (status) {
@@ -91,7 +118,7 @@ fn statusCard(c: *g.C, bar: Rect, s: *studio.StudioState) !void {
     const lang = s.language;
     const p = c.palette;
     try g.panel(c, bar);
-    const inner = bar.inset(.symmetric(10, 6));
+    const inner = rect(bar.x + 10, bar.y + 6, bar.w - 20, 30);
 
     // Left: host status dot + host name + pane count
     const running_count = blk: {
@@ -137,22 +164,38 @@ fn statusCard(c: *g.C, bar: Rect, s: *studio.StudioState) !void {
     rx = launch_r.x - 6;
 
     const args_x = inner.x + 20 + host_w;
-    const args_w = @max(80, rx - args_x);
-    if (args_w >= 80) {
-        const res = try g.w.textInput(c, g.id("tern.launch.args"), rect(args_x, inner.y, args_w, btn_h), &t.launch_args, .{
-            .placeholder = tr(lang, "Custom launch args (e.g. --model sonnet)", "自定义启动参数…"),
-            .font = .{ .px = 12 },
+    const args_w = @max(0, rx - args_x);
+    const args = try g.w.textInput(c, g.id("tern.launch.args"), rect(args_x, inner.y, args_w, btn_h), &t.launch_args, .{
+        .placeholder = tr(lang, "Custom launch args", "自定义启动参数"),
+        .font = .{ .px = 12 },
+    });
+    var submit = launch_clicked or args.submitted;
+    if (t.on_launch != null) {
+        const row_y = inner.bottom() + 6;
+        const runtime_w = @min(155, inner.w * 0.32);
+        const names = [_][]const u8{ "Claude Code", "OpenAI Codex", "Antigravity", "Pi", "DimAgent", tr(lang, "Local shell", "本地终端") };
+        const pick = try g.w.dropdown(c, g.id("tern.launch.runtime"), rect(inner.x, row_y, runtime_w, 28), &names, t.launch_runtime, &t.runtime_menu);
+        if (pick.changed) t.launch_runtime = pick.index;
+        const prompt = try g.w.textInput(c, g.id("tern.launch.prompt"), rect(inner.x + runtime_w + 6, row_y, inner.w - runtime_w - 6, 28), &t.initial_prompt, .{
+            .placeholder = tr(lang, "Initial prompt (optional)", "初始提示词（可选）"),
+            .font = .{ .px = 12.5 },
         });
-        if (launch_clicked or res.submitted) {
-            const focused = t.lookup(t.focused);
-            s.emit(.{ .tern_launch = .{
-                .parent_id = if (focused) |pane| pane.id else null,
-                .args = std.mem.trim(u8, t.launch_args.text(), " \t\r\n"),
-            } });
+        submit = submit or prompt.submitted;
+    }
+    if (submit) {
+        const parent = if (t.lookup(t.focused)) |pane| pane.id else null;
+        const extra = std.mem.trim(u8, t.launch_args.text(), " \t\r\n");
+        if (t.on_launch) |launch| {
+            launch(s.action_context, .{
+                .agent_kind = runtimes[t.launch_runtime],
+                .initial_prompt = std.mem.trim(u8, t.initial_prompt.text(), " \t\r\n"),
+                .parent_id = parent,
+                .extra_args = extra,
+            });
+            try t.initial_prompt.setText("");
+        } else {
+            s.emit(.{ .tern_launch = .{ .agent_kind = "", .initial_prompt = "", .parent_id = parent, .extra_args = extra } });
         }
-    } else if (launch_clicked) {
-        const focused = t.lookup(t.focused);
-        s.emit(.{ .tern_launch = .{ .parent_id = if (focused) |pane| pane.id else null, .args = "" } });
     }
 }
 
@@ -213,142 +256,132 @@ fn quickSendStrip(c: *g.C, bar: Rect, s: *studio.StudioState) !void {
 pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const t = &s.tern;
     const lang = s.language;
-
-    // Header bar with Lead-Agent DAG badge + Spawn button
-    const dag_id = if (t.active_dag_run_id.len > 0) t.active_dag_run_id else s.dag.run_id;
-    const has_dag = dag_id.len > 0;
-    const spawn_w: f32 = if (lang == .zh_CN) 128 else 146;
-    const dag_badge_w: f32 = if (has_dag) 168 else 0;
-    try g.title(c, rect(r.x + 15, r.y + 8, @max(80, r.w - spawn_w - dag_badge_w - 42), 34), .git_fork, tr(lang, "Tern workers", "Tern 终端工作流"));
-
-    if (has_dag) {
-        const dag_r = rect(r.right() - spawn_w - dag_badge_w - 22, r.y + 10, dag_badge_w, 30);
-        const dag_lbl = if (t.active_dag_name.len > 0)
-            try std.fmt.allocPrint(c.temp(), "DAG · {s}", .{t.active_dag_name})
-        else
-            try std.fmt.allocPrint(c.temp(), "DAG · {s}", .{dag_id[0..@min(12, dag_id.len)]});
-        if ((try g.w.button(c, g.id("tern.dag.badge"), dag_r, .{ .variant = .accent_pill, .leading = .workflow_dag, .label = dag_lbl })).clicked) {
-            s.emit(.{ .tern_open_dag = dag_id });
-            s.mode = .dag_canvas;
+    const bar = rect(r.x, r.y, r.w, @min(r.h, 38));
+    try c.box(bar, 0, c.palette.toolbar);
+    try c.box(rect(r.x, bar.bottom() - 1, r.w, 1), 0, c.palette.border_subtle);
+    const target = t.targetPane();
+    const id = if (target) |pane| pane.id else "";
+    const key = if (target != null) paneId(id) else null;
+    const names = try c.temp().alloc([]const u8, t.panes.len);
+    var current: usize = 0;
+    for (t.panes, names, 0..) |pane, *name, i| {
+        name.* = g.fallback(pane.title, pane.id);
+        if (std.mem.eql(u8, pane.id, id)) current = i;
+    }
+    const tint = if (target) |pane| statusInk(c, pane.status) else c.palette.text_subtle;
+    try g.dot(c, .{ .x = r.x + 15.25, .y = r.y + 19 }, 3.25, tint);
+    if (target) |pane| {
+        const mark = rect(r.x + 26, r.y + 12.25, 13.5, 13.5);
+        if (pane.runtime.len > 0) try c.runtimeBrand(pane.runtime, mark, null) else try c.icon(.terminal, mark, c.palette.icon_muted);
+    }
+    const picker = rect(r.x + 47, r.y + 5, @max(0, @min(216, r.w - 174)), 28);
+    if (names.len > 0) {
+        const pick = try g.w.dropdown(c, g.id("tern.panes"), picker, names, current, &t.pane_menu);
+        if (pick.changed) {
+            const pane = t.panes[pick.index];
+            t.focused = paneId(pane.id);
+            s.emit(.{ .tern_focus = pane.id });
             c.requestFrame();
         }
+    } else try c.labelWeight(picker, "Tern", 12.5, .semibold, c.palette.text, false);
+    const dag = g.fallback(t.active_dag_run_id, s.dag.run_id);
+    if (dag.len > 0 and r.w >= 440 and try g.button(c, g.id("tern.dag.badge"), rect(r.right() - 235, r.y + 5, 123, 28), g.fallback(t.active_dag_name, "DAG"), .subtle)) {
+        s.emit(.{ .tern_open_dag = dag });
+        s.mode = .dag_canvas;
+        c.requestFrame();
     }
-
-    if (try g.button(c, g.id("tern.spawn"), rect(r.right() - spawn_w - 14, r.y + 8, spawn_w, 34), tr(lang, "Spawn new pane", "新建终端窗格"), .primary)) {
-        const focused = t.lookup(t.focused);
-        s.emit(.{ .tern_spawn = .{ .parent_id = if (focused) |pane| pane.id else null } });
+    if (try g.iconButton(c, g.id("tern.spawn"), rect(r.right() - 98, r.y + 5, 26, 28), .plus, tr(lang, "New terminal", "新建终端"))) s.emit(.{ .tern_spawn = .{ .parent_id = if (target != null) id else null } });
+    if (try g.iconButton(c, g.id("tern.capture"), rect(r.right() - 68, r.y + 5, 26, 28), .camera, tr(lang, "Capture", "捕获输出")) and target != null) {
+        t.preview = key;
+        if (t.request_capture) |capture| capture(t.capture_context, id);
     }
-
-    // External Terminal / Tern status card
-    const status_r = rect(r.x + 12, r.y + 50, r.w - 24, 42);
-    try statusCard(c, status_r, s);
-
-    if (t.lookup(t.preview) == null) t.preview = null;
-    const send_h: f32 = 42;
-    const preview_h: f32 = if (t.preview != null) @min(144, r.h * 0.25) else 0;
-    const top = status_r.bottom() + 8;
-    const v = rect(r.x + 12, top, r.w - 24, @max(60, r.bottom() - top - send_h - preview_h - 14));
-
-    const n = t.panes.len;
-    const geo = try c.temp().alloc(Geometry, n);
-    var ids: std.StringHashMapUnmanaged(usize) = .empty;
-    for (t.panes, 0..) |pane, i| try ids.put(c.temp(), pane.id, i);
-    for (t.panes, geo, 0..) |pane, *cell, i| {
-        const parent = ids.get(pane.parent_id);
-        cell.* = .{ .parent = if (pane.parent_id.len == 0 or parent == i) null else parent };
+    if (try g.iconButton(c, g.id("tern.tools"), rect(r.right() - 38, r.y + 5, 26, 28), .ellipsis, tr(lang, "Terminal actions", "终端操作"))) {
+        t.tools_open = !t.tools_open;
+        c.requestFrame();
     }
-    const rows = try c.temp().alloc(usize, n + 1);
-    @memset(rows, 0);
-    var depth_count: usize = 0;
-    var row_count: usize = 0;
-    for (geo) |*cell| {
-        var parent = cell.parent;
-        while (parent) |ix| {
-            cell.depth += 1;
-            if (cell.depth >= n) {
-                cell.depth = 0;
-                cell.parent = null;
-                break;
-            }
-            parent = geo[ix].parent;
+    var viewport = r.inset(.{ .top = bar.h });
+    if (t.tools_open) {
+        const h: f32 = if (t.on_launch != null) 76 else 42;
+        try statusCard(c, rect(viewport.x, viewport.y, viewport.w, h), s);
+        try quickSendStrip(c, rect(viewport.x, viewport.y + h, viewport.w, 38), s);
+        viewport = viewport.inset(.{ .top = h + 38 });
+    }
+    if (viewport.isEmpty()) return;
+    const builtin = if (target) |pane| std.mem.eql(u8, pane.host_kind, "builtin") or std.mem.startsWith(u8, id, "vpty-") else false;
+    const external = if (target) |pane| std.mem.eql(u8, pane.host_kind, "external") or std.mem.startsWith(u8, id, "ext-") else false;
+    if (t.mounted != key) {
+        t.mounted = key;
+        t.scroll_y = 0;
+        if (builtin) s.emit(.{ .tern_attach = id }) else if (target != null and !external) {
+            if (t.request_capture) |capture| capture(t.capture_context, id);
         }
-        cell.row = rows[cell.depth];
-        rows[cell.depth] += 1;
-        row_count = @max(row_count, rows[cell.depth]);
-        depth_count = @max(depth_count, cell.depth + 1);
     }
-    const card_w: f32 = 230;
-    const card_h: f32 = 113;
-    const col_stride: f32 = card_w + 74;
-    const row_stride: f32 = card_h + 22;
-    const content_w = if (depth_count > 0) g.num(depth_count) * col_stride - 74 + 40 else 0;
-    const content_h = if (row_count > 0) g.num(row_count) * row_stride - 22 + 40 else 0;
-    for (c.events.items) |e| if (e.target == viewport_id) switch (e.input) {
-        .down => |pt| t.drag = pt,
-        .move, .up => |pt| {
-            if (t.drag) |last| {
-                t.scroll_x += last.x - pt.x;
-                t.scroll_y += last.y - pt.y;
-                t.drag = if (e.input == .up) null else pt;
-            }
-        },
-        .blur => t.drag = null,
-        else => {},
+    if (external) return externalViewport(c, viewport, s, target.?);
+    if (builtin) {
+        const pane = target.?;
+        try c.box(viewport, 0, c.palette.terminal_bg);
+        var layout = try c.text.layoutLines(c.temp(), g.fallback(pane.capture, g.fallback(pane.title, id)), .{ .mono = true, .px = 12.5 * c.scale }, @max(1, (viewport.w - 36) * c.scale), .word, false);
+        defer layout.deinit();
+        layout.line_height = 18.75 * c.scale;
+        try layout.emitGlyphs(c.scene, (viewport.x + 18) * c.scale, (viewport.y + 16) * c.scale, c.palette.terminal_fg);
+        return;
+    }
+    if (target) |pane| if (pane.portal_url.len > 0) if (t.paint_portal) |portal| {
+        if (try portal(s.action_context, c, viewport, pane.portal_url)) return;
     };
-    t.scroll_x = std.math.clamp(t.scroll_x, 0, @max(0, content_w - v.w));
-    g.wheelOffset(c, viewport_id, &t.scroll_y, content_h, v.h);
-    const x = v.x + @max(20, (v.w - content_w) / 2 + 20) - t.scroll_x;
-    const y = v.y + @max(20, (v.h - content_h) / 2 + 20) - t.scroll_y;
-    const boxes = try c.temp().alloc(Rect, n);
-    for (geo, boxes) |cell, *box| box.* = rect(x + col_stride * g.num(cell.depth), y + row_stride * g.num(cell.row), card_w, card_h);
-    {
-        const clip = try g.Clip.begin(c, v, viewport_id);
-        defer clip.end(c);
-        try c.box(v, 0, c.palette.bg2);
-        try c.region(viewport_id, v, false, .grab);
-        for (geo, boxes, t.panes) |cell, child, pane| if (cell.parent) |ix| {
-            const parent = boxes[ix];
-            try g.edge(c, .{ .x = parent.right(), .y = parent.y + 40 }, .{ .x = child.x, .y = child.y + 40 }, 1, statusInk(c, pane.status));
-        };
-        for (t.panes, boxes) |pane, q| {
-            if (q.intersect(v).isEmpty()) continue;
-            const key = paneId(pane.id);
-            const tint = statusInk(c, pane.status);
-            try c.border(q, 11, c.palette.panel_opaque, if (key == t.focused) c.palette.accent else c.palette.border_strong, if (key == t.focused) 2 else 1);
-            const mark = rect(q.x + 13, q.y + 12, 23, 23);
-            if (pane.runtime.len > 0) try c.runtimeBrand(pane.runtime, mark, null) else try c.icon(.terminal, mark, c.palette.accent);
-            try c.label(rect(q.x + 44, q.y + 6, q.w - 57, 30), g.fallback(pane.title, pane.id), 16, c.palette.text, false);
-            try g.pill(c, rect(q.x + 12, q.y + 43, 69, 20), statusLabel(lang, pane.status), tint, 11);
-            try c.label(rect(q.x + 90, q.y + 41, 126, 24), g.fallback(pane.runtime, tr(lang, "Terminal", "终端")), 12, c.palette.text_muted, false);
-            if (try g.button(c, g.w.childId(key, 0), rect(q.x + 10, q.y + 76, 61, 26), tr(lang, "Focus", "聚焦"), .secondary)) {
-                t.focused = key;
-                s.emit(.{ .tern_focus = pane.id });
-                c.requestFrame();
-            }
-            if (try g.iconButton(c, g.w.childId(key, 1), rect(q.x + 86, q.y + 75, 30, 27), .camera, tr(lang, "Capture", "捕获输出"))) {
-                t.preview = key;
-                if (t.request_capture) |request| request(t.capture_context, pane.id);
-                c.requestFrame();
-            }
-            if (try g.iconButton(c, g.w.childId(key, 2), rect(q.x + 132, q.y + 75, 30, 27), .rotate_cw, tr(lang, "Relaunch", "重新启动"))) s.emit(.{ .tern_relaunch = pane.id });
-            if (try g.iconButton(c, g.w.childId(key, 3), rect(q.x + 183, q.y + 75, 30, 27), .x, tr(lang, "Close pane", "关闭窗格"))) s.emit(.{ .tern_close = pane.id });
-        }
-        if (n == 0) try c.label(v, tr(lang, "No Tern panes", "暂无 Tern 窗格"), 16, c.palette.text_muted, true);
-    }
+    const clip = try g.Clip.begin(c, viewport, viewport_id);
+    defer clip.end(c);
+    try c.region(viewport_id, viewport, false, .default);
+    try c.box(viewport, 0, g.theme.hex(0x0F111A));
+    const inner = viewport.inset(.symmetric(16, 14));
+    const bytes = if (target) |pane| (if (pane.capture.len > 0) pane.capture else try std.fmt.allocPrint(c.temp(), "[{s}] {s} ({s})\n{s}", .{ pane.runtime, pane.title, pane.id, tr(lang, "Waiting for live Tern frame…", "正在等待 Tern 画面…") })) else tr(lang, "No Tern panes", "暂无 Tern 窗格");
+    var layout = try c.text.layoutLines(c.temp(), bytes, .{ .px = 12.5 * c.scale, .mono = true }, @max(1, inner.w * c.scale), .word, false);
+    defer layout.deinit();
+    layout.line_height = 12.5 * 1.48 * c.scale;
+    g.wheelOffset(c, viewport_id, &t.scroll_y, g.num(layout.lines.items.len) * 12.5 * 1.48, inner.h);
+    try layout.emitGlyphs(c.scene, inner.x * c.scale, (inner.y - t.scroll_y) * c.scale, g.theme.hex(0xE4E7F2));
+}
 
-    var bottom_y = v.bottom() + 6;
-    if (t.lookup(t.preview)) |pane| {
-        const q = rect(r.x + 12, bottom_y, r.w - 24, preview_h - 6);
-        try g.panel(c, q);
-        try c.label(rect(q.x + 12, q.y + 4, q.w - 65, 24), try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ tr(lang, "Capture", "捕获输出"), g.fallback(pane.title, pane.id) }), 14, c.palette.text, false);
-        if (try g.iconButton(c, g.id("tern.preview.close"), rect(q.right() - 38, q.y + 4, 27, 23), .x, tr(lang, "Close capture", "关闭捕获"))) {
-            t.preview = null;
-            c.requestFrame();
-        }
-        const text = g.fallback(pane.capture, tr(lang, "Waiting for pane output", "等待窗格输出"));
-        try g.outputTail(c, rect(q.x + 12, q.y + 30, q.w - 24, @max(0, q.h - 34)), text, c.palette.terminal_fg);
-        bottom_y = q.bottom() + 6;
+fn externalViewport(c: *g.C, view: Rect, s: *studio.StudioState, pane: Pane) !void {
+    const t = &s.tern;
+    const lang = s.language;
+    const host = g.fallback(pane.host_label, g.fallback(t.host_name, pane.title));
+    const pid = if (pane.pid > 0) try std.fmt.allocPrint(c.temp(), "{d}", .{pane.pid}) else "";
+    const labels = [_][]const u8{ tr(lang, "Host", "托管终端"), tr(lang, "Shell", "启动 Shell"), tr(lang, "CWD", "工作目录"), tr(lang, "Command", "启动命令"), "PID" };
+    const values = [_][]const u8{ host, pane.shell_label, pane.cwd, pane.command, pid };
+    var rows: usize = 0;
+    for (values) |v| if (v.len > 0) {
+        rows += 1;
+    };
+    const width = @max(0, @min(560, view.w - 48));
+    const stack = width < 390;
+    const meta_h = 22 + g.num(rows) * 22;
+    const h = 44 + 52 + meta_h + 28 + 28 + if (stack) @as(f32, 34) else 0;
+    const clip = try g.Clip.begin(c, view, viewport_id);
+    defer clip.end(c);
+    try c.region(viewport_id, view, false, .default);
+    g.wheelOffset(c, viewport_id, &t.scroll_y, h + 56, view.h);
+    const card = rect(view.x + (view.w - width) / 2, view.y + @max(28, (view.h - h) / 2) - t.scroll_y, width, h);
+    const q = c.pixels(card);
+    try c.scene.shadow(.{ q[0], q[1] + 6 * c.scale, q[2], q[3] }, 14 * c.scale, g.theme.withAlpha(c.palette.shadow, 0.24), 11 * c.scale, q, false);
+    try c.border(card, 14, c.palette.surface, c.palette.border, 1);
+    const content = card.inset(.symmetric(24, 22));
+    const tile = rect(content.x, content.y, 42, 42);
+    try c.border(tile, 11, c.palette.accent_surface, g.theme.withAlpha(c.palette.accent, 0.35), 1);
+    try c.icon(.terminal, tile.inset(.all(11)), c.palette.accent);
+    const title = if (lang == .zh_CN) try std.fmt.allocPrint(c.temp(), "已在 {s} 托管启动", .{host}) else try std.fmt.allocPrint(c.temp(), "Launched in {s}", .{host});
+    try c.labelWeight(rect(tile.right() + 12, tile.y, content.w - 54, 22), title, 15.5, .semibold, c.palette.text, false);
+    try c.label(rect(tile.right() + 12, tile.y + 25, content.w - 54, 26), tr(lang, "This Agent CLI session is running inside your chosen external terminal program.", "当前 Agent CLI 会话已由你选择的外部终端程序托管运行。"), 12, c.palette.text_muted, false);
+    const meta = rect(content.x, content.y + 66, content.w, meta_h);
+    try c.border(meta, 10, c.palette.surface_raised, c.palette.border_subtle, 1);
+    var y = meta.y + 11;
+    for (labels, values) |label, value| {
+        if (value.len == 0) continue;
+        try c.labelWeight(rect(meta.x + 13, y, 86, 16), label, 11.5, .medium, c.palette.text_subtle, false);
+        try c.labelStyled(rect(meta.x + 109, y, @max(0, meta.w - 122), 16), value, .{ .px = 11.5, .mono = true, .color = c.palette.text_muted, .ellipsis = true });
+        y += 22;
     }
-
-    try quickSendStrip(c, rect(r.x + 12, r.bottom() - send_h - 6, r.w - 24, send_h), s);
+    const bw = @min(165, content.w);
+    if ((try g.w.button(c, g.id("tern.viewport.reopen"), rect(meta.x, meta.bottom() + 14, bw, 28), .{ .variant = .primary, .label = tr(lang, "Re-open Terminal Window", "重新打开外部终端"), .disabled = !t.host_connected })).clicked) s.emit(.{ .tern_relaunch = pane.id });
+    if (try g.button(c, g.id("tern.viewport.settings"), rect(if (stack) meta.x else meta.x + bw + 8, meta.bottom() + 14 + if (stack) @as(f32, 34) else 0, @min(content.w, 168), 28), tr(lang, "Terminal & Shell Settings", "终端与 Shell 设置"), .secondary)) s.emit(.{ .hud_open_settings_tab = 9 });
 }

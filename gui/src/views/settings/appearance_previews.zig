@@ -19,41 +19,17 @@ fn miniWindow(c: *w.UiContext, r: w.Rect, dark: bool) !void {
     defer c.palette = outer;
     var pal = ui.theme.palette(outer.preset, dark);
     pal.glass_level = outer.glass_level;
+    pal.wallpaper_blur = outer.wallpaper_blur;
+    pal.wallpaper_clarity = outer.wallpaper_clarity;
     c.palette = pal;
-    const inner = r.inset(.all(5));
-    const bar = rect(inner.x, inner.y, inner.w, 10);
-    const sidebar = rect(inner.x, bar.bottom() + 3, inner.w * 0.27, inner.h - 13);
-    const stage = rect(sidebar.right() + 3, sidebar.y, inner.right() - sidebar.right() - 3, sidebar.h);
-    // The atmospheric washes have desktop-sized minimum radii. Paint their
-    // logical canvas at thumbnail scale so the color fields shrink with it.
-    {
-        const scale = c.scale;
-        defer c.scale = scale;
-        const zoom = r.w / 1200;
-        c.scale *= zoom;
-        const host_wallpaper = c.wallpaper_visible;
-        defer c.wallpaper_visible = host_wallpaper;
-        c.wallpaper_visible = false; // This canvas contains only the preset backdrop.
-        try ui.glass.paintThemeBackdrop(c, desktopRect(r, zoom), 8 / zoom);
-        try ui.glass.paintIslandGlass(c, desktopRect(bar, zoom), 4 / zoom, .toolbar);
-        try ui.glass.paintIslandGlass(c, desktopRect(sidebar, zoom), 5 / zoom, .sidebar);
-        try ui.glass.paintIslandGlass(c, desktopRect(stage, zoom), 5 / zoom, .stage);
-    }
-    const edge = alpha(pal.border_strong, if (dark) 0.35 else 0.48);
-    for ([_]w.Color{ pal.danger, pal.warning, pal.success }, 0..) |ink, i|
-        try c.box(rect(bar.x + 4 + 5 * l.num(i), bar.y + 3.5, 3, 3), 1.5, alpha(ink, 0.85));
-    try c.box(rect(bar.x + bar.w * 0.42, bar.y + 4, bar.w * 0.16, 2), 1, alpha(pal.text_subtle, 0.32));
-    const sessions = sidebar.inset(.symmetric(3, 0));
-    try c.box(rect(sessions.x, sidebar.y + 5, sessions.w, 9), 3, alpha(pal.accent_fill, 0.26));
-    for ([_]f32{ 0.66, 0.76, 0.52 }, 0..) |width, i|
-        try c.box(rect(sessions.x + 2, sidebar.y + 8 + 10 * l.num(i), sessions.w * width, 2.6), 1.3, alpha(if (i == 0) pal.accent else pal.text_muted, if (i == 0) 0.86 else 0.42));
-    const content = stage.inset(.symmetric(5, 4));
-    try c.box(rect(content.right() - content.w * 0.42, content.y + 2, content.w * 0.42, 8), 4, hex(if (dark) 0x397d71 else 0xa2e2d2));
-    for ([_]f32{ 0.76, 0.63, 0.43 }, 0..) |width, i|
-        try c.box(rect(content.x, content.y + 17 + 5 * l.num(i), width * content.w, 2.4), 1.2, alpha(pal.text_muted, if (i == 0) 0.46 else 0.30));
-    const composer = rect(content.x, content.bottom() - 10, content.w, 10);
-    try c.border(composer, 5, pal.surface_raised, edge, 0.7);
-    try c.box(rect(composer.right() - 8, composer.y + 2, 6, 6), 3, pal.accent_fill);
+    try previewBackdrop(m.Frame.get(c).s, c, r);
+    const sidebar = rect(r.x, r.y, 38, r.h);
+    try c.box(sidebar, 0, alpha(pal.sidebar, 0.78));
+    for (0..2) |i| try c.box(rect(sidebar.x + 6 + l.num(i) * 7, sidebar.y + 7, 4, 4), 2, if (i == 0) pal.accent else pal.text_subtle);
+    const body = r.inset(.{ .left = 44, .right = 6, .top = 9, .bottom = 6 });
+    try c.box(rect(body.right() - 36, body.y, 36, 8), 4, pal.accent_surface);
+    for ([_]f32{ 0.72, 0.58, 0.40 }, 0..) |width, i| try c.box(rect(body.x, body.y + 18 + 5 * l.num(i), width * body.w, 2), 1, alpha(pal.text_muted, 0.45));
+    try c.border(rect(body.x, body.bottom() - 14, body.w, 14), 7, pal.surface_raised, pal.border, 1);
 }
 
 fn paintMode(c: *w.UiContext, frame: w.Rect, mode: Mode) !void {
@@ -71,12 +47,13 @@ fn paintMode(c: *w.UiContext, frame: w.Rect, mode: Mode) !void {
 pub fn modes(p: *l.Pane) !void {
     const c = p.f.c;
     const s = p.f.s;
-    const cols: usize = @intFromFloat(std.math.clamp(@floor((p.body.w + 14) / (100 + 14)), 1, 3));
+    const frame_w: f32 = if (c.viewport.w < 840) 132 else 152;
+    const cols: usize = @intFromFloat(std.math.clamp(@floor((p.body.w + 14) / (frame_w + 14)), 1, 3));
     var row: w.Rect = undefined;
     for ([_]Mode{ .system, .light, .dark }, [_]m.Str{ s.local("System", "跟随系统"), s.tr(.light), s.tr(.dark) }, 0..) |mode, name, i| {
         if (i % cols == 0) {
             row = p.row(108);
-            row.w = @min(row.w, l.num(cols) * 152 + l.num(cols - 1) * 14);
+            row.w = @min(row.w, l.num(cols) * frame_w + l.num(cols - 1) * 14);
         }
         const tile = l.column(row, i % cols, cols, 14);
         if (tile.w < 16 or tile.intersect(p.view).isEmpty()) continue;
@@ -95,8 +72,8 @@ pub fn modes(p: *l.Pane) !void {
         }
         try paintMode(c, frame, mode);
         const edge = if (input.focused and c.focus_visible) pal.focus else if (active) pal.accent else if (input.hovered) pal.border_strong else pal.border;
-        try c.border(frame, 8, @splat(0), edge, if (!active) 1 / c.scale else if (pal.preset == .spring_missive) 2 else 1.5);
-        try c.labelWeight(rect(tile.x, frame.bottom() + 5, tile.w, 19), name, 12, .medium, if (active) pal.text else pal.text_muted, true);
+        try c.border(frame, 8, @splat(0), edge, if (!active) 1 / c.scale else 1.5);
+        try c.labelWeight(rect(tile.x, frame.bottom() + 7, tile.w, 19), name, 12, .medium, if (active) pal.text else pal.text_muted, true);
     }
 }
 
@@ -106,7 +83,7 @@ pub fn themes(p: *l.Pane) !void {
     var row = p.row(36);
     var x = row.x;
     for (g.presets, g.theme_names, 0..) |preset, key, i| {
-        const size = try c.text.measure(preset.label(), .{ .px = 13 * c.scale, .weight = .medium }, 0);
+        const size = try c.text.measure(preset.label(), .{ .px = 12.5 * c.scale, .weight = .medium }, 0);
         const width = @min(row.w, @ceil(size.width / c.scale) + 45);
         if (i != 0 and x + width > row.right()) {
             row = p.row(36);
@@ -122,7 +99,7 @@ pub fn themes(p: *l.Pane) !void {
             try p.f.emit(.{ .set_theme_preset = preset });
         }
         const active = l.selected(&g.theme_names, s.prefs.Theme) == i;
-        const ht = try c.tweenFade(w.childId(chip_id, 777), if (!active and input.hovered) 1.0 else 0.0, 0.15, .softEase);
+        const ht = try c.tween(w.childId(chip_id, 777), if (!active and input.hovered) 1.0 else 0.0, 0.15, .softEase);
         if (active) {
             try ui.glass.paintLiquidActivePill(c, chip, 8, 1);
         } else {
@@ -140,10 +117,14 @@ pub fn themes(p: *l.Pane) !void {
         {
             try c.scene.pushClip(c.pixels(dot.inset(.{ .left = 7 })), 0);
             defer c.scene.popClip() catch unreachable;
-            try c.box(dot, 7, pal.primary);
+            try c.box(dot, 7, hex(switch (preset) {
+                .spring_missive => 0x24b3a2,
+                .nebula => 0x8b5cf6,
+                .graphite => 0x2f2f2f,
+            }));
         }
-        try c.border(dot, 7, @splat(0), pal.border, 1 / c.scale);
-        try c.labelWeight(chip.inset(.{ .left = 33 }), preset.label(), 13, .medium, c.palette.text, false);
+        try c.border(dot, 7, @splat(0), pal.border_strong, 1 / c.scale);
+        try c.labelWeight(chip.inset(.{ .left = 33 }), preset.label(), 12.5, .medium, c.palette.text, false);
     }
 }
 
@@ -218,6 +199,19 @@ fn scenic(c: *w.UiContext, r: w.Rect, index: usize, softness: f32) !void {
             }
         }
     }
+}
+
+fn wallpaperCaption(c: *w.UiContext, frame: w.Rect, label: m.Str) !void {
+    const bar = rect(frame.x, frame.bottom() - 20, frame.w, 20);
+    const q = c.pixels(bar);
+    const ink = hex(0x0a0e18);
+    try c.scene.gradient(q, 0, false, .{ q[0], q[1], q[0], q[1] + q[3] }, &.{
+        .{ .at = 0, .color = alpha(ink, 0.14) },
+        .{ .at = 0.32, .color = alpha(ink, 0.64) },
+        .{ .at = 0.8, .color = ink },
+        .{ .at = 1, .color = ink },
+    });
+    try c.labelWeight(bar.inset(.symmetric(6, 0)), label, 10.5, .medium, hex(0xffffff), false);
 }
 
 fn cacheThumb(s: *m.SettingsState, c: *w.UiContext, wp: m.CustomWallpaper) !?ui.scene.Rect {
@@ -304,8 +298,8 @@ fn tactileSlider(c: *w.UiContext, key: u64, r: w.Rect, value_pct: i32, default_p
                 next = std.math.clamp((pt.x - start) / width, 0, 1);
             },
             .key => |k| next = std.math.clamp(switch (k.code) {
-                .right, .up => next + 0.01,
-                .left, .down => next - 0.01,
+                .right, .up => next + 0.05,
+                .left, .down => next - 0.05,
                 .home => 0,
                 .end => 1,
                 else => next,
@@ -313,7 +307,8 @@ fn tactileSlider(c: *w.UiContext, key: u64, r: w.Rect, value_pct: i32, default_p
             else => {},
         }
     };
-    const pct: u8 = @intFromFloat(@round(next * 100));
+    const pct: u8 = if (next == l.num(clamped) / 100) @intCast(clamped) else @intFromFloat(@round(next * 20) * 5);
+    next = l.num(pct) / 100;
     const pal = c.palette;
     const cy = r.y + r.h / 2;
     const track_h: f32 = 4.5;
@@ -341,17 +336,18 @@ fn tactileSlider(c: *w.UiContext, key: u64, r: w.Rect, value_pct: i32, default_p
 }
 
 pub fn sliderRow(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, kind: PreviewKind, value: i32, divider: bool) !?u8 {
-    const area = try p.flatRow(title, desc, 278, 28, divider);
+    const nominal: f32 = if (p.f.c.viewport.w < 840) 136 else 156;
+    const area = try p.flatRow(title, desc, nominal + 154, 30, divider);
     if (area.intersect(p.view).isEmpty()) return null;
     const c = p.f.c;
     const pal = c.palette;
     const def_val = defaultPercent(kind);
     const reset_w: f32 = 24;
-    const swatch_w: f32 = if (area.w >= 274) 52 else @min(44, area.w * 0.20);
+    const swatch_w: f32 = @min(68, area.w * 0.25);
     const pct_w: f32 = if (area.w >= 274) 42 else 36;
-    const slider_w: f32 = if (area.w >= 274) 140 else @max(48, area.w - swatch_w - pct_w - reset_w - 20);
-    const swatch = rect(area.x, area.y, swatch_w, 28);
-    const slider_r = rect(swatch.right() + 8, area.y, slider_w, 28);
+    const slider_w: f32 = @min(nominal, @max(24, area.w - swatch_w - pct_w - reset_w - 20));
+    const swatch = rect(area.x, area.y, swatch_w, 30);
+    const slider_r = rect(swatch.right() + 8, area.y + 2, slider_w, 26);
     const pct_r = rect(slider_r.right() + 6, area.y, pct_w, 28);
     const reset_r = rect(area.right() - reset_w, area.y + 2, reset_w, 24);
 
@@ -385,10 +381,8 @@ fn wallpaperBadgeName(s: *const m.SettingsState, ref: m.Str) m.Str {
     return std.fs.path.basename(ref);
 }
 
-fn paintMiniWorkbenchPreview(s: *m.SettingsState, c: *w.UiContext, r: w.Rect) !void {
+fn previewBackdrop(s: *m.SettingsState, c: *w.UiContext, r: w.Rect) !void {
     const pal = c.palette;
-    try c.scene.pushClip(c.pixels(r), 9 * c.scale);
-    defer c.scene.popClip() catch unreachable;
     const wp = s.prefs.Wallpaper;
     const blur = pal.wallpaper_blur;
     const clarity = pal.wallpaper_clarity;
@@ -400,7 +394,17 @@ fn paintMiniWorkbenchPreview(s: *m.SettingsState, c: *w.UiContext, r: w.Rect) !v
         for (s.data.custom_wallpapers) |cw| {
             if (m.equal(cw.ref, wp)) {
                 if (try cacheThumb(s, c, cw)) |uv| {
-                    try c.scene.glyph(c.pixels(r), uv, @splat(1), true);
+                    const sx = r.w / l.num(cw.thumb_w);
+                    const sy = r.h / l.num(cw.thumb_h);
+                    const factor = if (m.equal(s.prefs.WallpaperFit, "contain")) @min(sx, sy) else @max(sx, sy);
+                    const width = l.num(cw.thumb_w) * factor;
+                    const height = l.num(cw.thumb_h) * factor;
+                    try c.box(r, 0, pal.canvas);
+                    try c.scene.pushClip(c.pixels(r), 0);
+                    defer c.scene.popClip() catch unreachable;
+                    const image = rect(r.x + (r.w - width) / 2, r.y + (r.h - height) / 2, width, height);
+                    try c.scene.glyph(c.pixels(image), uv, @splat(1), true);
+                    if (blur > 0.001) try c.scene.backdropBlur(c.pixels(r), 0, blur * 4 * c.scale);
                     painted_custom = true;
                 }
                 break;
@@ -418,6 +422,13 @@ fn paintMiniWorkbenchPreview(s: *m.SettingsState, c: *w.UiContext, r: w.Rect) !v
         const veil = if (pal.dark) hex(0x0b1220) else hex(0xf8fafc);
         try c.box(r, 0, alpha(veil, clarity * 0.45));
     }
+}
+
+fn paintMiniWorkbenchPreview(s: *m.SettingsState, c: *w.UiContext, r: w.Rect) !void {
+    const pal = c.palette;
+    try c.scene.pushClip(c.pixels(r), 9 * c.scale);
+    defer c.scene.popClip() catch unreachable;
+    try previewBackdrop(s, c, r);
     const opaque_mode = s.reduceTransparency() or pal.glass_level <= 0.01;
     const panel_alpha: f32 = if (opaque_mode) 0.98 else ui.theme.glassTint(if (pal.dark) 0.70 else 0.80, pal.glass_level);
 
@@ -441,6 +452,8 @@ fn paintMiniWorkbenchPreview(s: *m.SettingsState, c: *w.UiContext, r: w.Rect) !v
     try c.box(rect(side.x + 4, side.y + 19.5, side.w - 14, 3.5), 1.75, alpha(pal.text_muted, 0.18));
 
     // Mini chat stage: user bubble, assistant prose lines, bottom composer pill
+    const wp = s.prefs.Wallpaper;
+    const clarity = pal.wallpaper_clarity;
     const ink_k: f32 = if (wp.len > 0) 0.5 + 0.5 * clarity else 0.65;
     try c.box(rect(main.right() - 36, main.y + 5, 30, 7), 3.5, pal.message_surface);
     try c.box(rect(main.x + 6, main.y + 16, main.w - 14, 3.5), 1.75, alpha(pal.text, 0.42 * ink_k + 0.16));
@@ -558,8 +571,8 @@ pub fn wallpaperSection(p: *l.Pane) !void {
     const custom_items = try collectCustomWallpapers(s, c);
     const total_tiles = 5 + custom_items.len;
     const tile_gap: f32 = 8;
-    const preferred_w: f32 = 94;
-    const tile_h: f32 = 54;
+    const preferred_w: f32 = 82;
+    const tile_h: f32 = 50;
     const max_cols: usize = @intFromFloat(std.math.clamp(@floor((p.body.w + tile_gap) / (preferred_w + tile_gap)), 1, 7));
     const cols: usize = @min(max_cols, @max(5, total_tiles));
     const tile_w: f32 = @min(preferred_w, @max(54, (p.body.w - tile_gap * l.num(cols - 1)) / l.num(cols)));
@@ -573,11 +586,12 @@ pub fn wallpaperSection(p: *l.Pane) !void {
     };
 
     var grid_row: w.Rect = undefined;
-    for (0..total_tiles) |slot| {
-        if (slot % cols == 0) {
+    for (0..total_tiles) |place| {
+        const slot = if (place == 0) 0 else if (place <= custom_items.len) place + 4 else place - custom_items.len;
+        if (place % cols == 0) {
             grid_row = p.spacedRow(tile_h, 8);
         }
-        const col_i = slot % cols;
+        const col_i = place % cols;
         const frame = rect(grid_row.x + l.num(col_i) * (tile_w + tile_gap), grid_row.y, tile_w, tile_h);
         if (frame.intersect(p.view).isEmpty()) continue;
 
@@ -591,8 +605,10 @@ pub fn wallpaperSection(p: *l.Pane) !void {
                 {
                     try c.scene.pushClip(c.pixels(frame), 8 * c.scale);
                     defer c.scene.popClip() catch unreachable;
+                    // Preserve the preset artwork's 54-DIP composition inside the taller captioned tile.
+                    const art = rect(frame.x, frame.y, frame.w, 50);
                     if (slot > 0) {
-                        try scenic(c, frame, slot - 1, 0);
+                        try scenic(c, art, slot - 1, 0);
                     } else {
                         try sky(c, frame, .{
                             pal.canvas,
@@ -601,10 +617,7 @@ pub fn wallpaperSection(p: *l.Pane) !void {
                             pal.panel_opaque,
                         });
                     }
-                    // Bottom dark translucent pill label overlaid inside the thumbnail
-                    const label_bar = rect(frame.x, frame.bottom() - 18, frame.w, 18);
-                    try c.box(label_bar, 0, alpha(hex(0x0a0e18), 0.50));
-                    try c.labelWeight(label_bar.inset(.symmetric(6, 0)), preset_labels[slot], 10.5, .medium, hex(0xffffff), false);
+                    try wallpaperCaption(c, frame, preset_labels[slot]);
                 }
                 try c.scene.border(c.pixels(frame), 8 * c.scale, @splat(0), edge, @splat(if (active) 2 * c.scale else 1), false);
                 if (active) try w.selectionBadge(c, rect(frame.right() - 18, frame.y + 4, 14, 14));
@@ -639,10 +652,7 @@ pub fn wallpaperSection(p: *l.Pane) !void {
                     try c.box(frame, 8, if (input.hovered) pal.surface_hover else pal.canvas);
                     try c.icon(.image, l.centered(rect(frame.x, frame.y, frame.w, frame.h - 16), 16, 16), pal.text_muted);
                 }
-                const label_bar = rect(frame.x, frame.bottom() - 18, frame.w, 18);
-                try c.box(label_bar, 0, alpha(hex(0x0a0e18), 0.56));
-                const name = m.fallback(item.name, std.fs.path.basename(item.ref));
-                try c.labelWeight(label_bar.inset(.symmetric(6, 0)), name, 10, .medium, hex(0xffffff), false);
+                try wallpaperCaption(c, frame, m.fallback(item.name, std.fs.path.basename(item.ref)));
             }
             const edge = if (active) pal.accent else if (input.hovered) pal.border_strong else pal.border;
             try c.border(frame, 8, @splat(0), edge, if (active) 2 else 1 / c.scale);
@@ -706,6 +716,7 @@ const FontPopoverPayload = struct {
     code: bool,
     current: m.Str,
     fonts: []const m.Str,
+    terminal: ?*m.Terminal = null,
 };
 
 fn buildFontList(c: *w.UiContext, raw: []const m.Str, current: m.Str, code: bool) ![]const m.Str {
@@ -752,7 +763,7 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
     const search_key = w.childId(payload.key, 900);
     const query = try s.editor(search_key, "", false);
     if (c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = search_key;
-    const input = try w.textInput(c, search_key, rect(inner.x, inner.y, inner.w, 30), query, .{
+    const input = try w.textInput(c, search_key, rect(inner.x, inner.y, inner.w, 36), query, .{
         .placeholder = s.local("Search fonts…", "搜索字体…"),
         .font = .{ .px = 12.5 },
     });
@@ -772,8 +783,13 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
         else
             family;
         if (q.len > 0 and !matches(display, q) and !matches(family, q)) continue;
+        if (i == 0 or (i > 0 and (shown == 0 or i == 1))) {
+            const heading = pane.spacedRow(19, 0);
+            const caption = if (i == 0) s.local("Default", "默认") else s.local("Installed fonts", "已安装字体");
+            try c.labelWeight(heading.inset(.symmetric(8, 0)), caption, 10.5, w.numericWeight(620), pal.text_subtle, false);
+        }
         shown += 1;
-        const row = pane.spacedRow(42, 2);
+        const row = pane.spacedRow(32, 0);
         if (row.intersect(pane.view).isEmpty()) continue;
         const row_id = w.childId(payload.key, i);
         const act = try c.control(row_id, row, true);
@@ -784,11 +800,14 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
             try c.box(row, 8, pal.surface_hover);
         }
         const text_r = row.inset(.{ .left = 8, .right = 24 });
-        try c.labelWeight(rect(text_r.x, text_r.y + 2, text_r.w, 18), display, 12.5, if (active) .semibold else .medium, if (active) pal.accent else pal.text, false);
-        try paintSampleInFont(c, rect(text_r.x, text_r.y + 20, text_r.w, 18), family, sample, payload.code, pal.text_muted, 11.5);
-        if (active) try c.icon(.check, rect(row.right() - 20, row.y + 13, 14, 14), pal.accent);
+        try c.labelWeight(rect(text_r.x, text_r.y, text_r.w * 0.64, 32), display, 12.5, w.numericWeight(480), if (active) pal.accent else pal.text, false);
+        try paintSampleInFont(c, rect(text_r.x + text_r.w * 0.66, text_r.y, text_r.w * 0.34, 32), family, sample, payload.code, pal.text_muted, 11);
+        if (active) try c.icon(.check, rect(row.right() - 20, row.y + 9, 14, 14), pal.accent);
         if (act.clicked) {
-            if (payload.code) {
+            if (payload.terminal) |term| {
+                term.font = family;
+                try f.emit(.{ .set_terminal = term.* });
+            } else if (payload.code) {
                 s.prefs.CodeFont = family;
                 try f.emit(.{ .set_code_font = family });
             } else {
@@ -805,7 +824,10 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
     const footer = rect(inner.x, inner.bottom() - 28, inner.w, 28);
     try c.label(rect(footer.x, footer.y, footer.w - 86, footer.h), try f.fmt("{d} {s}", .{ shown, s.local("fonts", "种字体") }), 11.5, pal.text_subtle, false);
     if (try l.glassButton(c, w.childId(payload.key, 902), rect(footer.right() - 80, footer.y, 80, 26), s.local("Reset", "重置"), .rotate_ccw, payload.current.len > 0)) {
-        if (payload.code) {
+        if (payload.terminal) |term| {
+            term.font = "";
+            try f.emit(.{ .set_terminal = term.* });
+        } else if (payload.code) {
             s.prefs.CodeFont = "";
             try f.emit(.{ .set_code_font = "" });
         } else {
@@ -819,11 +841,17 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
 
 /// Compact right-aligned font dropdown row opening the searchable OS font picker popover.
 pub fn fontPickerRow(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divider: bool) !void {
+    return fontPicker(p, key, title, desc, code, divider, null);
+}
+pub fn terminalFontPicker(p: *l.Pane, term: *m.Terminal) !void {
+    return fontPicker(p, m.id("terminal.font"), p.f.s.tr(.code_font), "", true, true, term);
+}
+fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divider: bool, terminal: ?*m.Terminal) !void {
     const f = p.f;
     const c = f.c;
     const s = f.s;
     const pal = c.palette;
-    const current = if (code) s.prefs.CodeFont else s.prefs.UIFont;
+    const current = if (terminal) |term| term.font else if (code) s.prefs.CodeFont else s.prefs.UIFont;
     const fonts = try buildFontList(c, if (code) s.data.code_fonts else s.data.ui_fonts, current, code);
     const has_reset = current.len > 0;
     const display = if (current.len == 0)
@@ -846,7 +874,10 @@ pub fn fontPickerRow(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool
         try c.border(reset_r, 8, bg, if (rst.focused and c.focus_visible) pal.focus else pal.border_subtle, 1 / c.scale);
         try c.icon(.rotate_ccw, l.centered(reset_r, 13, 13), pal.icon_muted);
         if (rst.clicked) {
-            if (code) {
+            if (terminal) |term| {
+                term.font = "";
+                try f.emit(.{ .set_terminal = term.* });
+            } else if (code) {
                 s.prefs.CodeFont = "";
                 try f.emit(.{ .set_code_font = "" });
             } else {
@@ -879,11 +910,11 @@ pub fn fontPickerRow(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool
 
     if (s.font_picker_open == key) {
         var open = true;
-        var payload = FontPopoverPayload{ .frame = f, .key = key, .code = code, .current = current, .fonts = fonts };
+        var payload = FontPopoverPayload{ .frame = f, .key = key, .code = code, .current = current, .fonts = fonts, .terminal = terminal };
         const old = c.user_data;
         c.user_data = &payload;
         defer c.user_data = old;
-        _ = try w.popover(c, w.childId(key, 950), trigger, .{ .w = 300, .h = 330 }, &open, fontPopoverBody);
+        _ = try w.popover(c, w.childId(key, 950), trigger, .{ .w = 320, .h = 330 }, &open, fontPopoverBody);
         if (!open) s.font_picker_open = null;
     }
 }
@@ -916,14 +947,14 @@ pub fn typographyPreview(p: *l.Pane) !void {
         }
     }
 
-    const line1_h: f32 = @ceil(chat_px * 1.55);
-    const line2_h: f32 = @ceil(code_px * 1.50);
-    const box_h: f32 = 24 + line1_h + 6 + line2_h;
+    const line1_h: f32 = @ceil(chat_px * 1.58);
+    const line2_h: f32 = @ceil(code_px * 1.48);
+    const box_h: f32 = 22 + line1_h + 6 + line2_h;
     const box = p.spacedRow(box_h, 8);
     if (box.intersect(p.view).isEmpty()) return;
 
-    try c.border(box, 10, if (pal.dark) pal.code_bg else pal.surface_raised, pal.border_subtle, 1 / c.scale);
-    const inner = box.inset(.symmetric(14, 12));
+    try c.border(box, 12, pal.code_bg, pal.border_subtle, 1 / c.scale);
+    const inner = box.inset(.symmetric(13, 11));
     const prose = s.local(
         "Using native system font, mixed CJK/Latin and 123456 digits render crisply.",
         "默认使用系统原生字体，中英文混排、标点与 123456 数字清晰自然。",

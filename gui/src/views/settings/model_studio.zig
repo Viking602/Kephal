@@ -20,28 +20,102 @@ pub fn modelId(provider: u64, model: m.Str) u64 {
     return m.keyed(w.childId(provider, 0), model);
 }
 
+const PresetCategory = enum { all, cloud, anthropic, local };
+
 const PresetSpec = struct {
     id: m.Str,
     name: m.Str,
+    name_zh: m.Str = "",
+    category: PresetCategory,
     api: m.Str,
     base_url: m.Str,
-    agents_mask: u8, // bit 0=codex, 1=agy, 2=claude, 3=dim, 4=pi
-    sample_model_id: m.Str = "",
-    sample_model_name: m.Str = "",
+    models: []const pcol.CustomModelEntry = &.{},
+
+    fn label(pre: PresetSpec, s: *const m.SettingsState) m.Str {
+        return s.local(pre.name, m.fallback(pre.name_zh, pre.name));
+    }
 };
 
 const provider_presets = [_]PresetSpec{
-    .{ .id = "openai", .name = "OpenAI", .api = "openai-responses", .base_url = "https://api.openai.com/v1", .agents_mask = 0b11001, .sample_model_id = "gpt-5.4", .sample_model_name = "GPT-5.4" },
-    .{ .id = "anthropic", .name = "Anthropic", .api = "anthropic-messages", .base_url = "https://api.anthropic.com", .agents_mask = 0b11100, .sample_model_id = "claude-sonnet-4-5", .sample_model_name = "Claude Sonnet 4.5" },
-    .{ .id = "google", .name = "Google Gemini", .api = "google-generative-ai", .base_url = "https://generativelanguage.googleapis.com/v1beta", .agents_mask = 0b11000, .sample_model_id = "gemini-2.5-pro", .sample_model_name = "Gemini 2.5 Pro" },
-    .{ .id = "deepseek", .name = "DeepSeek", .api = "multi", .base_url = "https://api.deepseek.com/v1", .agents_mask = 0b11101, .sample_model_id = "deepseek-reasoner", .sample_model_name = "DeepSeek R1" },
-    .{ .id = "openrouter", .name = "OpenRouter", .api = "multi", .base_url = "https://openrouter.ai/api/v1", .agents_mask = 0b11101, .sample_model_id = "openai/gpt-5.4", .sample_model_name = "GPT-5.4" },
-    .{ .id = "opencode-go", .name = "OpenCode Go", .api = "multi", .base_url = "https://opencode.ai/zen/go", .agents_mask = 0b11101, .sample_model_id = "gpt-6-luna", .sample_model_name = "GPT-6 Luna" },
-    .{ .id = "magpie", .name = "Local Magpie", .api = "magpie", .base_url = "http://127.0.0.1:3425", .agents_mask = 0b11101 },
-    .{ .id = "ollama", .name = "Ollama", .api = "openai-completions", .base_url = "http://127.0.0.1:11434/v1", .agents_mask = 0b11001, .sample_model_id = "qwen2.5-coder:32b", .sample_model_name = "Qwen2.5 Coder 32B" },
-    .{ .id = "vllm", .name = "vLLM", .api = "openai-completions", .base_url = "http://127.0.0.1:8000/v1", .agents_mask = 0b11001 },
-    .{ .id = "custom", .name = "Custom", .api = "openai-responses", .base_url = "", .agents_mask = 0b11001 },
+    .{ .id = "openai", .name = "OpenAI", .category = .cloud, .api = "openai-responses", .base_url = "https://api.openai.com/v1", .models = &.{
+        .{ .id = "gpt-5.4", .name = "GPT-5.4", .enabled = true, .reasoning = true, .efforts = &.{ "low", "medium", "high", "xhigh" }, .context_window = 400_000, .max_tokens = 32768, .input_images = true },
+        .{ .id = "gpt-5.3-codex", .name = "GPT-5.3 Codex", .enabled = true, .reasoning = true, .efforts = &.{ "low", "medium", "high", "xhigh" }, .context_window = 400_000, .max_tokens = 32768, .input_images = true },
+    } },
+    .{ .id = "opencode-go", .name = "OpenCode Go", .category = .cloud, .api = "multi", .base_url = "https://opencode.ai/inference/go", .models = &.{
+        .{ .id = "kimi-k3.1-pro", .name = "Kimi K3.1 Pro", .enabled = true, .reasoning = true, .efforts = &.{ "low", "high", "max" }, .context_window = 1_048_576, .max_tokens = 1_048_576, .input_images = true, .native_endpoints = &.{"/v1/chat/completions"} },
+        .{ .id = "glm-5.4", .name = "GLM-5.4", .enabled = true, .reasoning = true, .efforts = &.{ "low", "high", "max" }, .context_window = 1_000_000, .max_tokens = 131_072, .input_images = true, .native_endpoints = &.{"/v1/chat/completions"} },
+        .{ .id = "minimax-m4", .name = "MiniMax M4", .enabled = true, .reasoning = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" }, .context_window = 1_000_000, .max_tokens = 262_144, .input_images = true, .native_endpoints = &.{ "/v1/chat/completions", "/v1/messages" } },
+        .{ .id = "deepseek-v4.1-flash", .name = "DeepSeek V4.1 Flash", .enabled = true, .reasoning = true, .efforts = &.{ "low", "high", "max" }, .context_window = 1_000_000, .max_tokens = 384_000, .input_images = true, .native_endpoints = &.{"/v1/chat/completions"} },
+        .{ .id = "gpt-6-luna", .name = "GPT-6 Luna", .enabled = true, .reasoning = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" }, .context_window = 1_050_000, .max_tokens = 128_000, .input_images = true, .native_endpoints = &.{"/v1/responses"} },
+        .{ .id = "claude-haiku-5-5", .name = "Claude Haiku 5.5", .enabled = true, .reasoning = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" }, .context_window = 1_000_000, .max_tokens = 128_000, .input_images = true, .native_endpoints = &.{"/v1/messages"} },
+    } },
+    .{ .id = "openrouter", .name = "OpenRouter", .category = .cloud, .api = "multi", .base_url = "https://openrouter.ai/api/v1", .models = &.{
+        .{ .id = "openai/gpt-5.4", .name = "GPT-5.4", .enabled = true, .reasoning = true, .context_window = 400_000, .max_tokens = 32768, .input_images = true },
+        .{ .id = "deepseek/deepseek-r1", .name = "DeepSeek R1", .enabled = true, .reasoning = true, .context_window = 128_000, .max_tokens = 16384 },
+    } },
+    .{ .id = "deepseek", .name = "DeepSeek", .category = .cloud, .api = "multi", .base_url = "https://api.deepseek.com/v1", .models = &.{
+        .{ .id = "deepseek-chat", .name = "DeepSeek V3", .enabled = true, .reasoning = false, .context_window = 128_000, .max_tokens = 8192 },
+        .{ .id = "deepseek-reasoner", .name = "DeepSeek R1", .enabled = true, .reasoning = true, .context_window = 128_000, .max_tokens = 16384 },
+    } },
+    .{ .id = "google", .name = "Google Gemini", .category = .cloud, .api = "google-generative-ai", .base_url = "https://generativelanguage.googleapis.com/v1beta", .models = &.{
+        .{ .id = "gemini-2.5-pro", .name = "Gemini 2.5 Pro", .enabled = true, .reasoning = true, .context_window = 1_000_000, .max_tokens = 65536, .input_images = true },
+        .{ .id = "gemini-2.5-flash", .name = "Gemini 2.5 Flash", .enabled = true, .reasoning = true, .context_window = 1_000_000, .max_tokens = 65536, .input_images = true },
+    } },
+    .{ .id = "xai", .name = "xAI", .category = .cloud, .api = "openai-completions", .base_url = "https://api.x.ai/v1", .models = &.{
+        .{ .id = "grok-4", .name = "Grok 4", .enabled = true, .reasoning = true, .context_window = 256_000, .max_tokens = 16384, .input_images = true },
+    } },
+    .{ .id = "siliconflow", .name = "SiliconFlow", .category = .cloud, .api = "multi", .base_url = "https://api.siliconflow.cn/v1", .models = &.{
+        .{ .id = "deepseek-ai/DeepSeek-V3", .name = "DeepSeek V3", .enabled = true, .reasoning = false, .context_window = 128_000, .max_tokens = 8192 },
+    } },
+    .{ .id = "qwen", .name = "Qwen (DashScope)", .name_zh = "通义千问 (DashScope)", .category = .cloud, .api = "multi", .base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1", .models = &.{
+        .{ .id = "qwen3-coder-plus", .name = "Qwen3 Coder Plus", .enabled = true, .reasoning = true, .context_window = 256_000, .max_tokens = 16384 },
+        .{ .id = "qwen-vl-max", .name = "Qwen VL Max", .enabled = true, .reasoning = false, .context_window = 128_000, .max_tokens = 8192, .input_images = true },
+    } },
+    .{ .id = "volcengine", .name = "Volcengine Ark", .name_zh = "火山方舟 (豆包)", .category = .cloud, .api = "openai-completions", .base_url = "https://ark.cn-beijing.volces.com/api/v3", .models = &.{
+        .{ .id = "doubao-seed-1-6", .name = "Doubao Seed 1.6", .enabled = true, .reasoning = true, .context_window = 256_000, .max_tokens = 16384, .input_images = true },
+    } },
+    .{ .id = "groq", .name = "Groq", .category = .cloud, .api = "openai-completions", .base_url = "https://api.groq.com/openai/v1", .models = &.{
+        .{ .id = "llama-3.3-70b-versatile", .name = "Llama 3.3 70B", .enabled = true, .reasoning = false, .context_window = 128_000, .max_tokens = 8192 },
+    } },
+    .{ .id = "mistral", .name = "Mistral", .category = .cloud, .api = "openai-completions", .base_url = "https://api.mistral.ai/v1", .models = &.{
+        .{ .id = "devstral-medium-latest", .name = "Devstral Medium", .enabled = true, .reasoning = false, .context_window = 128_000, .max_tokens = 16384 },
+    } },
+    .{ .id = "anthropic-compat", .name = "Anthropic", .category = .anthropic, .api = "anthropic-messages", .base_url = "https://api.anthropic.com", .models = &.{
+        .{ .id = "claude-sonnet-4-6", .name = "Claude Sonnet 4.6", .enabled = true, .reasoning = true, .efforts = &.{ "low", "medium", "high", "max" }, .context_window = 200_000, .max_tokens = 16384, .input_images = true },
+        .{ .id = "claude-opus-4-6", .name = "Claude Opus 4.6", .enabled = true, .reasoning = true, .efforts = &.{ "low", "medium", "high", "max" }, .context_window = 200_000, .max_tokens = 16384, .input_images = true },
+    } },
+    .{ .id = "zhipu", .name = "Zhipu GLM", .name_zh = "智谱 GLM", .category = .cloud, .api = "multi", .base_url = "https://open.bigmodel.cn/api/paas/v4", .models = &.{
+        .{ .id = "glm-4.7", .name = "GLM-4.7", .enabled = true, .reasoning = true, .context_window = 200_000, .max_tokens = 16384 },
+    } },
+    .{ .id = "kimi", .name = "Kimi Coding", .name_zh = "Kimi 编程版", .category = .cloud, .api = "multi", .base_url = "https://api.kimi.com/coding/v1", .models = &.{
+        .{ .id = "kimi-for-coding", .name = "Kimi for Coding", .enabled = true, .reasoning = true, .context_window = 256_000, .max_tokens = 32768 },
+    } },
+    .{ .id = "minimax", .name = "MiniMax", .category = .cloud, .api = "multi", .base_url = "https://api.minimaxi.com/v1", .models = &.{
+        .{ .id = "MiniMax-M2.5", .name = "MiniMax M2.5", .enabled = true, .reasoning = true, .context_window = 204_800, .max_tokens = 16384 },
+    } },
+    .{ .id = "ollama", .name = "Ollama (Local)", .category = .local, .api = "openai-completions", .base_url = "http://localhost:11434/v1", .models = &.{
+        .{ .id = "qwen2.5-coder:32b", .name = "Qwen 2.5 Coder 32B", .enabled = true, .reasoning = false, .context_window = 128_000, .max_tokens = 8192 },
+    } },
+    .{ .id = "lmstudio", .name = "LM Studio (Local)", .name_zh = "LM Studio (本地)", .category = .local, .api = "openai-completions", .base_url = "http://127.0.0.1:1234/v1" },
+    .{ .id = "vllm", .name = "vLLM (Self-hosted)", .name_zh = "vLLM (自部署)", .category = .local, .api = "openai-completions", .base_url = "http://127.0.0.1:8000/v1" },
+    .{ .id = "newapi", .name = "New API / One API", .name_zh = "New API / One API 中转", .category = .local, .api = "multi", .base_url = "https://your-relay.example.com/v1" },
+    .{ .id = "magpie", .name = "Magpie (Local Gateway)", .name_zh = "Magpie (本地网关)", .category = .local, .api = "magpie", .base_url = "http://127.0.0.1:3425" },
 };
+
+// MyGo exposes one DeepSeek provider in the directory. Its Anthropic route
+// is also selectable directly from the protocol filter.
+fn filteredPreset(pre: PresetSpec, category: PresetCategory) ?PresetSpec {
+    if (category == .all or pre.category == category) return pre;
+    if (category == .anthropic and m.equal(pre.id, "deepseek")) {
+        var route = pre;
+        route.name = "DeepSeek (Anthropic API)";
+        route.name_zh = "DeepSeek (Anthropic 协议)";
+        route.api = "anthropic-messages";
+        route.base_url = "https://api.deepseek.com/anthropic";
+        return route;
+    }
+    return null;
+}
 
 // --- Visual Primitives (1:1 Parity with Model Studio) ---
 
@@ -49,19 +123,6 @@ fn textWidth(c: *w.UiContext, text: m.Str, px: f32, weight: w.FontWeight) !f32 {
     if (text.len == 0) return 0;
     const metrics = try c.text.measure(text, .{ .px = px * c.scale, .weight = weight }, 0);
     return @ceil(metrics.width / c.scale);
-}
-
-fn knownBrandSlug(slug: m.Str) bool {
-    const known = [_]m.Str{
-        "openai",   "claude",       "antigravity", "gemini",     "pi",       "dim",
-        "magpie",   "opencode",     "deepseek",    "zhipu",      "kimi",     "minimax",
-        "qwen",     "volcengine",   "groq",        "mistral",    "lmstudio", "vllm",
-        "newapi",   "together",     "fireworks",   "perplexity", "azure",    "bedrock",
-        "vertexai", "nvidia",       "cohere",      "cerebras",   "openrouter",
-        "siliconcloud", "ollama",   "grok",        "meta",       "doubao",
-    };
-    for (known) |item| if (m.equal(slug, item)) return true;
-    return false;
 }
 
 fn monogramChars(seed: m.Str, buf: *[2]u8) m.Str {
@@ -103,7 +164,7 @@ fn brandTile(c: *w.UiContext, brand_id: m.Str, display_name: m.Str, r: w.Rect, t
     const pal = c.palette;
     const size = @min(r.w, r.h);
     const tile = rect(r.x + (r.w - size) / 2, r.y + (r.h - size) / 2, size, size);
-    const radius: f32 = if (size >= 34) 9 else if (size <= 26) 7 else 8;
+    const radius: f32 = if (size >= 40) 11 else if (size <= 26) 7 else 9;
     const fill = switch (tone) {
         .success => pal.success_surface,
         .accent => pal.accent_surface,
@@ -116,15 +177,14 @@ fn brandTile(c: *w.UiContext, brand_id: m.Str, display_name: m.Str, r: w.Rect, t
     };
     try c.border(tile, radius, fill, edge, 1 / c.scale);
     const slug = rich.ai_logo.aiBrandSlug(brand_id);
-    if (knownBrandSlug(slug)) {
-        const icon_sz = size * 0.58;
+    if (rich.ai_logo.hasBrandLogo(slug)) {
+        const icon_sz = size * 0.56;
         const icon_r = rect(tile.x + (tile.w - icon_sz) / 2, tile.y + (tile.h - icon_sz) / 2, icon_sz, icon_sz);
-        const mono_tint: ?w.Color = switch (tone) {
-            .success => pal.success,
+        try c.brandSlug(slug, icon_r, switch (tone) {
+            .neutral => pal.text,
             .accent => pal.accent,
-            .neutral => null,
-        };
-        try c.brandSlug(slug, icon_r, mono_tint);
+            .success => pal.success,
+        });
         return;
     }
     const spec = rich.ai_logo.agentSpec(m.fallback(display_name, brand_id), pal.dark);
@@ -138,7 +198,31 @@ fn brandTile(c: *w.UiContext, brand_id: m.Str, display_name: m.Str, r: w.Rect, t
     try c.labelWeight(tile, letters, @max(9.5, size * 0.40), .bold, ink, true);
 }
 
-fn glassSearchInput(c: *w.UiContext, key: u64, r: w.Rect, ed: *m.Editor, placeholder: m.Str) !bool {
+test "brand tiles retain SVG pigments and tint only monochrome artwork" {
+    const t = std.testing;
+    const c = try w.UiContext.init(t.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(80, 80, 1.5, 0);
+    const tile = rect(0, 0, 40, 40);
+    for (std.enums.values(TileTone)) |tone| {
+        for ([_]m.Str{ "gemini", "claude", "deepseek", "openrouter", "qwen", "volcengine", "siliconflow", "subq" }) |brand| {
+            try brandTile(c, brand, brand, tile, tone);
+            const icon = c.scene.items.getLast().i;
+            try t.expectEqual(@as(f32, 3), icon.params[0]);
+            try t.expectEqual(@as(w.Color, @splat(1)), icon.color);
+        }
+        try brandTile(c, "opencode-go", "OpenCode Go", tile, tone);
+        const mask = c.scene.items.getLast().i;
+        try t.expectEqual(@as(f32, 2), mask.params[0]);
+        try t.expectEqual(switch (tone) {
+            .neutral => c.palette.text,
+            .accent => c.palette.accent,
+            .success => c.palette.success,
+        }, mask.color);
+    }
+}
+
+pub fn glassSearchInput(c: *w.UiContext, key: u64, r: w.Rect, ed: *m.Editor, placeholder: m.Str) !bool {
     if (r.isEmpty()) return false;
     const pal = c.palette;
     const focused = c.layout.focused == key;
@@ -284,7 +368,7 @@ fn password(f: *m.Frame, key: u64, r: w.Rect, initial: m.Str) !m.Str {
         c.requestFrame();
     }
     if (s.provider_show_key) {
-        _ = try w.textInput(c, key, input_r, e, .{ .placeholder = s.local("Enter API key", "输入 API 密钥"), .font = .{ .px = 12, .mono = true } });
+        _ = try w.textInput(c, key, input_r, e, .{ .placeholder = s.local("Enter API key", "输入 API 密钥"), .font = .{ .px = 12.5, .mono = true } });
         return e.text();
     }
     try c.region(key, input_r, true, .text);
@@ -365,11 +449,13 @@ fn startNewProvider(f: *m.Frame) !void {
 }
 
 fn railItem(p: *l.Pane, prov: Provider, current: u64) !bool {
+    return providerCard(p, prov, current, p.spacedRow(46, 3));
+}
+fn providerCard(p: *l.Pane, prov: Provider, current: u64, r: w.Rect) !bool {
     const f = p.f;
     const s = f.s;
     const c = f.c;
     const pal = c.palette;
-    const r = p.spacedRow(46, 3);
     if (r.intersect(p.view).isEmpty()) return false;
     const active = prov.key == current;
     const input = try c.control(prov.key, r, true);
@@ -577,11 +663,7 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
             s.new_provider = null;
         }
     }
-    if (s.new_provider) |n| {
-        var draft = custom(.{ .id = try f.fmt("custom-{d}", .{n}), .api = "openai-responses", .enabled = true });
-        draft.creating = true;
-        return draft;
-    }
+    if (s.new_provider) |n| return wizardProvider(f, n);
     return selected;
 }
 
@@ -703,49 +785,137 @@ fn providerOAuthSection(p: *l.Pane, prov: Provider, base_url: m.Str) !void {
     if (err_msg.len > 0) try l.banner(p, err_msg, .danger);
 }
 
+fn choosePreset(f: *m.Frame, key: u64, pre: PresetSpec) !void {
+    const s = f.s;
+    var provider_id = pre.id;
+    var suffix: usize = 2;
+    while (true) : (suffix += 1) {
+        for (s.data.settings.model_providers orelse &.{}) |saved| {
+            if (std.ascii.eqlIgnoreCase(saved.id, provider_id)) break;
+        } else break;
+        provider_id = try f.fmt("{s}-{d}", .{ pre.id, suffix });
+    }
+    const base = if (m.equal(pre.id, "magpie")) m.fallback(s.data.magpie_base_url, pre.base_url) else pre.base_url;
+    try (try s.editor(w.childId(key, id("preset.id")), "", false)).setText(provider_id);
+    try (try s.editor(w.childId(key, 6), "", false)).setText(pre.label(s));
+    try (try s.editor(w.childId(key, 7), "", false)).setText(pre.api);
+    try (try s.editor(w.childId(key, 1), "", false)).setText(base);
+    try (try s.editor(w.childId(key, 2), "", false)).setText("");
+    for (0..s.provider_header_rows) |i| {
+        for ([_]usize{ 42, 43 }) |field| {
+            if (s.editors.get(w.childId(w.childId(key, field), i))) |entry| try entry.value.setText("");
+        }
+    }
+    s.provider_header_rows = 0;
+    s.provider_headers_open = false;
+    s.provider_draft_agents = maskFromAgents(&.{}, pre.api);
+    s.provider_draft_agents_key = key;
+    s.provider_models_key = 0;
+    try syncModelsDraft(s, key, pre.models);
+    s.provider_wizard_step = 1;
+    s.model_scroll.offset = 0;
+    f.c.requestFrame();
+}
+
+test "OpenCode Go preset binds its canonical endpoint, agents and advertised models" {
+    const t = std.testing;
+    const c = try w.UiContext.init(t.allocator, null);
+    defer c.deinit();
+    var s = m.SettingsState.init(t.allocator);
+    defer s.deinit();
+    s.data.settings.model_providers = &.{.{ .id = "opencode-go" }};
+    var frame = m.Frame{ .s = &s, .c = c };
+    const key = providerId("custom-1", false);
+    const pre = for (provider_presets) |preset| {
+        if (m.equal(preset.id, "opencode-go")) break preset;
+    } else return error.MissingPreset;
+    try choosePreset(&frame, key, pre);
+    const saved_id = (try s.editor(w.childId(key, id("preset.id")), "custom-1", false)).text();
+    try t.expectEqualStrings("opencode-go-2", saved_id);
+    const cfg = try readDraftConfig(&s, c, .{ .key = key, .config = .{ .id = saved_id }, .creating = true });
+    try t.expectEqualStrings("multi", cfg.api);
+    try t.expectEqualStrings("https://opencode.ai/inference/go", cfg.base_url);
+    try t.expectEqual(@as(usize, 4), cfg.agents.?.len);
+    try t.expectEqual(@as(usize, 6), cfg.models.?.len);
+    const proto = try s.editor(w.childId(key, 7), "openai-responses", false);
+    const url = try s.editor(w.childId(key, 1), "", false);
+    try selectProtocol(proto, url, "anthropic-messages");
+    try t.expectEqualStrings("https://opencode.ai/inference/go/anthropic", url.text());
+}
+
 fn presetCatalog(p: *l.Pane, key: u64) !void {
     const f = p.f;
     const c = f.c;
     const s = f.s;
-    const note_r = p.spacedRow(18, 4);
-    if (!note_r.intersect(p.view).isEmpty()) {
-        try c.label(note_r, s.local("Quick preset templates (click to pre-fill):", "快速预设模板（点击自动填充）："), 12, c.palette.text_muted, false);
+    try p.section(s.local("Preset providers", "预设供应商"));
+    const search_key = w.childId(key, id("preset.search"));
+    const search = try s.editor(search_key, "", false);
+    const search_r = p.spacedRow(30, 8);
+    if (!search_r.intersect(p.view).isEmpty()) {
+        _ = try glassSearchInput(c, search_key, search_r, search, s.local("Search preset providers…", "搜索预设供应商…"));
     }
-    var row = p.spacedRow(26, 5);
-    var x = row.x;
-    for (provider_presets, 0..) |pre, i| {
-        const bw = @min(row.w, (try textWidth(c, pre.name, 11.5, .medium)) + 18);
-        if (x > row.x and x + bw > row.right()) {
-            row = p.spacedRow(26, 5);
-            x = row.x;
+    const filter_key = w.childId(key, id("preset.category"));
+    var category: PresetCategory = @fromBackingInt(@intCast((try c.memory(filter_key)).index));
+    const labels = [_]m.Str{ s.local("All", "全部"), s.local("Cloud", "主流云端"), s.local("Anthropic API", "Anthropic 协议"), s.local("Gateway & local", "网关与本地") };
+    var filters = p.spacedRow(24, 8);
+    var x = filters.x;
+    for (labels, std.enums.values(PresetCategory)) |label, cat| {
+        const width = @min(filters.w, 18 + try textWidth(c, label, 11, .medium));
+        if (x > filters.x and x + width > filters.right()) {
+            filters = p.spacedRow(24, 8);
+            x = filters.x;
         }
-        const chip = rect(x, row.y, bw, 25);
-        x += bw + 5;
-        if (chip.intersect(p.view).isEmpty()) continue;
-        if (try l.glassButton(c, w.childId(id("provider.preset"), i), chip, pre.name, null, true)) {
-            const base = if (m.equal(pre.id, "magpie") and s.data.magpie_base_url.len > 0) s.data.magpie_base_url else pre.base_url;
-            try (try s.editor(w.childId(key, 6), "", false)).setText(if (m.equal(pre.id, "custom")) "" else pre.name);
-            try (try s.editor(w.childId(key, 7), "", false)).setText(pre.api);
-            try (try s.editor(w.childId(key, 1), "", false)).setText(base);
-            s.provider_draft_agents = pre.agents_mask;
-            s.provider_draft_agents_key = key;
-            if (pre.sample_model_id.len > 0) {
-                s.provider_models_draft.clearRetainingCapacity();
-                const aa = ensureModelsArena(s);
-                try s.provider_models_draft.append(s.allocator, .{
-                    .id = try aa.dupe(u8, pre.sample_model_id),
-                    .name = try aa.dupe(u8, pre.sample_model_name),
-                    .enabled = true,
-                    .reasoning = true,
-                    .tool_calling = true,
-                    .context_window = 128_000,
-                    .max_tokens = 16_384,
-                });
-            }
+        const pill = rect(x, filters.y, width, filters.h);
+        x += width + 4;
+        if (pill.intersect(p.view).isEmpty()) continue;
+        const hit = try c.control(w.childId(filter_key, @backingInt(cat)), pill, true);
+        if (hit.clicked) {
+            category = cat;
+            (try c.memory(filter_key)).index = @backingInt(cat);
             c.requestFrame();
         }
+        const active = category == cat;
+        try c.border(pill, pill.h / 2, if (active) c.palette.accent_surface else if (hit.hovered) c.palette.surface_hover else c.palette.surface, if (active) c.palette.accent else c.palette.border_subtle, 1 / c.scale);
+        try c.labelWeight(pill, label, 11, .medium, if (active) c.palette.accent else c.palette.text_muted, true);
     }
-    p.y += 2;
+
+    const cols: usize = if (p.body.w >= 486) 3 else if (p.body.w >= 284) 2 else 1;
+    const gap: f32 = 8;
+    var visible: usize = 0;
+    var row: w.Rect = .{};
+    const query = std.mem.trim(u8, search.text(), " \t\r\n");
+    for (provider_presets, 0..) |base, i| {
+        const pre = filteredPreset(base, category) orelse continue;
+        const label = pre.label(s);
+        if (!matches(pre.name, query) and !matches(label, query) and !matches(pre.id, query) and !matches(pre.base_url, query)) continue;
+        const col = visible % cols;
+        if (col == 0) row = p.spacedRow(68, gap);
+        visible += 1;
+        const width = (row.w + gap) / @as(f32, @floatFromInt(cols)) - gap;
+        const card = rect(row.x + @as(f32, @floatFromInt(col)) * (width + gap), row.y, width, row.h);
+        if (card.intersect(p.view).isEmpty()) continue;
+        const hit = try c.control(w.childId(id("provider.preset"), i), card, true);
+        const pal = c.palette;
+        try c.border(card, 10, if (hit.hovered) pal.surface_hover else pal.surface, if (hit.hovered or (hit.focused and c.focus_visible)) pal.accent else pal.border_subtle, 1 / c.scale);
+        const running = m.equal(pre.id, "magpie") and s.data.magpie_base_url.len != 0;
+        try brandTile(c, pre.id, label, rect(card.x + 8, card.y + 9, 26, 26), if (running) .success else .neutral);
+        try c.labelWeight(rect(card.x + 40, card.y + 6, card.w - 48, 30), label, 12.5, .semibold, pal.text, false);
+
+        const agents = protocolRuntimes(pre.api);
+        const mark: f32 = 12;
+        const right = card.right() - 8;
+        var ax = right - @as(f32, @floatFromInt(agents.len)) * (mark + 2);
+        const badge_w = @min(ax - card.x - 10, 12 + try textWidth(c, protocolShortLabel(s, pre.api), 10, .medium));
+        const badge = rect(card.x + 8, card.y + 40, badge_w, 18);
+        try c.border(badge, 5, pal.accent_surface, pal.border_subtle, 1 / c.scale);
+        try c.labelWeight(badge, protocolShortLabel(s, pre.api), 10, .medium, pal.text_muted, true);
+        for (agents) |agent| {
+            try c.runtimeBrand(agent, rect(ax, badge.y + 3, mark, mark), pal.text);
+            ax += mark + 2;
+        }
+        if (hit.clicked) try choosePreset(f, key, pre);
+    }
+    if (visible == 0) try c.label(p.row(30), s.local("No matching providers", "没有匹配的供应商"), 12, c.palette.text_muted, true);
 }
 
 fn headersEditor(p: *l.Pane, key: u64, saved_headers: ?pcol.Map(m.Str)) !?pcol.Map(m.Str) {
@@ -784,8 +954,8 @@ fn headersEditor(p: *l.Pane, key: u64, saved_headers: ?pcol.Map(m.Str)) !?pcol.M
             const r = p.spacedRow(30, 6);
             if (r.intersect(p.view).isEmpty()) continue;
             const fw = @max(40, (r.w - 38) / 2);
-            _ = try w.textInput(c, kid, rect(r.x, r.y, fw, 30), ked, .{ .placeholder = "Header-Name", .font = .{ .px = 12, .mono = true } });
-            _ = try w.textInput(c, vid, rect(r.x + fw + 6, r.y, fw, 30), ved, .{ .placeholder = "Value", .font = .{ .px = 12, .mono = true } });
+            _ = try w.textInput(c, kid, rect(r.x, r.y, fw, 30), ked, .{ .placeholder = "Header-Name", .font = .{ .px = 12.5, .mono = true } });
+            _ = try w.textInput(c, vid, rect(r.x + fw + 6, r.y, fw, 30), ved, .{ .placeholder = "Value", .font = .{ .px = 12.5, .mono = true } });
             if ((try w.iconButton(c, w.childId(w.childId(key, 44), hi), rect(r.right() - 28, r.y + 1, 28, 28), .trash, .{})).clicked) remove_idx = hi;
         }
         if (remove_idx) |rm| {
@@ -801,6 +971,9 @@ fn headersEditor(p: *l.Pane, key: u64, saved_headers: ?pcol.Map(m.Str)) !?pcol.M
             c.requestFrame();
         }
     }
+    return draftHeaders(s, c, key, saved_headers);
+}
+fn draftHeaders(s: *m.SettingsState, c: *w.UiContext, key: u64, saved_headers: ?pcol.Map(m.Str)) !?pcol.Map(m.Str) {
     if (s.provider_header_rows == 0) return null;
     var map = pcol.Map(m.Str){};
     for (0..s.provider_header_rows) |hi| {
@@ -855,7 +1028,7 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
     const c = f.c;
     const s = f.s;
     const key = prov.key;
-    try syncModelsDraft(s, key, prov.config.models orelse &.{});
+    if (!prov.creating or s.provider_models_key != key) try syncModelsDraft(s, key, prov.config.models orelse &.{});
 
     const bar = p.row(30);
     if (!bar.intersect(p.view).isEmpty()) {
@@ -903,14 +1076,14 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
         const r1 = p.row(30);
         if (!r1.intersect(p.view).isEmpty()) {
             const hw = (r1.w - 6) / 2;
-            _ = try w.textInput(c, w.childId(key, 70), rect(r1.x, r1.y, hw, 30), mid_ed, .{ .placeholder = s.local("Model ID (e.g. gpt-5)", "模型 ID（如 gpt-5）"), .font = .{ .px = 12, .mono = true } });
-            _ = try w.textInput(c, w.childId(key, 71), rect(r1.x + hw + 6, r1.y, hw, 30), mname_ed, .{ .placeholder = s.local("Display name", "显示名称") });
+            _ = try w.textInput(c, w.childId(key, 70), rect(r1.x, r1.y, hw, 30), mid_ed, .{ .placeholder = s.local("Model ID (e.g. gpt-5)", "模型 ID（如 gpt-5）"), .font = .{ .px = 12.5, .mono = true } });
+            _ = try w.textInput(c, w.childId(key, 71), rect(r1.x + hw + 6, r1.y, hw, 30), mname_ed, .{ .placeholder = s.local("Display name", "显示名称"), .font = .{ .px = 12.5 } });
         }
         const r2 = p.row(30);
         if (!r2.intersect(p.view).isEmpty()) {
             const cw = (r2.w - 96) / 2;
-            _ = try w.textInput(c, w.childId(key, 72), rect(r2.x, r2.y, cw, 30), ctx_ed, .{ .placeholder = "Context window", .font = .{ .px = 12, .mono = true } });
-            _ = try w.textInput(c, w.childId(key, 73), rect(r2.x + cw + 6, r2.y, cw, 30), max_ed, .{ .placeholder = "Max tokens", .font = .{ .px = 12, .mono = true } });
+            _ = try w.textInput(c, w.childId(key, 72), rect(r2.x, r2.y, cw, 30), ctx_ed, .{ .placeholder = "Context window", .font = .{ .px = 12.5, .mono = true } });
+            _ = try w.textInput(c, w.childId(key, 73), rect(r2.x + cw + 6, r2.y, cw, 30), max_ed, .{ .placeholder = "Max tokens", .font = .{ .px = 12.5, .mono = true } });
             const trimmed_id = std.mem.trim(u8, mid_ed.text(), " \t");
             if (try l.accentButton(c, w.childId(key, 74), rect(r2.right() - 84, r2.y, 84, 30), s.local("Add", "添加"), .plus, trimmed_id.len > 0)) {
                 const aa = ensureModelsArena(s);
@@ -1044,6 +1217,17 @@ fn readDraftConfig(s: *m.SettingsState, c: *w.UiContext, prov: Provider) !pcol.P
     return cfg;
 }
 
+fn selectProtocol(proto: *m.Editor, url: *m.Editor, api: m.Str) !void {
+    const current = std.mem.trimEnd(u8, url.text(), "/");
+    const go = "https://opencode.ai/inference/go";
+    if (m.equal(current, go) or m.equal(current, go ++ "/openai/v1") or m.equal(current, go ++ "/anthropic") or m.equal(current, go ++ "/google/v1beta")) {
+        if (m.equal(api, "multi")) try url.setText(go) else if (m.equal(api, "anthropic-messages")) try url.setText(go ++ "/anthropic") else if (m.equal(api, "google-generative-ai")) try url.setText(go ++ "/google/v1beta") else if (m.equal(api, "openai-responses") or m.equal(api, "openai-completions")) try url.setText(go ++ "/openai/v1");
+    } else if (m.equal(current, "https://api.deepseek.com/v1") or m.equal(current, "https://api.deepseek.com/anthropic")) {
+        if (m.equal(api, "anthropic-messages")) try url.setText("https://api.deepseek.com/anthropic") else if (m.equal(api, "multi") or m.equal(api, "openai-completions")) try url.setText("https://api.deepseek.com/v1");
+    }
+    try proto.setText(api);
+}
+
 fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
     const f = p.f;
     const c = f.c;
@@ -1055,20 +1239,24 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
 
     // Top row of Config Card: Title + Enabled toggle (or Wizard 3-step indicator)
     if (prov.creating) {
-        const title_r = p.spacedRow(22, 6);
-        if (!title_r.intersect(p.view).isEmpty()) {
-            try c.labelWeight(title_r, s.local("Add custom provider", "添加自定义供应商"), 13.5, .semibold, c.palette.text, false);
+        const steps = [_]m.Str{ s.local("Choose provider", "选择供应商"), s.local("Connect & test", "连接与测试"), s.local("Choose models", "选择模型") };
+        const row = p.spacedRow(26, 12);
+        var x = row.x;
+        for (steps, 0..) |label, i| {
+            const width = @min((row.w - 32) / 3, (try textWidth(c, label, 12, .medium)) + 24);
+            const tile = rect(x, row.y, width, 26);
+            const done = i < s.provider_wizard_step;
+            const ink = if (done) c.palette.success else if (i == s.provider_wizard_step) c.palette.accent else c.palette.text_muted;
+            try c.border(tile, 13, alpha(ink, 0.10), alpha(ink, 0.27), 1);
+            if (done) try c.icon(.check, rect(tile.x + 5, tile.y + 7.5, 11, 11), ink);
+            try c.labelWeight(tile.inset(.{ .left = if (done) 10 else 0 }), label, 12, .medium, ink, true);
+            if ((try c.control(w.childId(w.childId(key, 30), i), tile, true)).clicked) s.provider_wizard_step = @intCast(i);
+            x = tile.right();
+            if (i + 1 < steps.len) {
+                try c.icon(.chevron_right, rect(x + 2, row.y + 7, 12, 12), c.palette.text_subtle);
+                x += 16;
+            }
         }
-        const steps = [_]m.Str{
-            s.local("1. Preset & Basics", "1. 预设与基础"),
-            s.local("2. Headers & Agents", "2. 请求头与绑定"),
-            s.local("3. Models", "3. 模型配置"),
-        };
-        if (try p.segmentAt(w.childId(key, 30), p.spacedRow(28, 6), &steps, s.provider_wizard_step)) |step| {
-            s.provider_wizard_step = @intCast(step);
-            c.requestFrame();
-        }
-        if (s.provider_wizard_step == 0) try presetCatalog(p, key);
     }
 
     if (s.provider_draft_enabled_key != key) {
@@ -1094,11 +1282,14 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
     const protocols = [_]m.Str{ "openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai", "multi", "magpie", cfg.api };
     const protocol_count: usize = if (cfg.api.len > 0 and l.selected(&protocols, cfg.api) == 6) 7 else 6;
     const choices = protocols[0..protocol_count];
-    const name_ed = try s.editor(w.childId(key, 6), cfg.name, false);
-    const proto_ed = try s.editor(w.childId(key, 7), m.fallback(cfg.api, protocols[0]), false);
-    const url_ed = try s.editor(w.childId(key, 1), cfg.base_url, false);
+    // A new provider's current values come from these editors. Keep their
+    // binding source stable until a saved provider arrives from the daemon.
+    const source: pcol.ProviderConfig = if (prov.creating) .{} else prov.config;
+    const name_ed = try s.editor(w.childId(key, 6), source.name, false);
+    const proto_ed = try s.editor(w.childId(key, 7), m.fallback(source.api, protocols[0]), false);
+    const url_ed = try s.editor(w.childId(key, 1), source.base_url, false);
 
-    if (!prov.creating or s.provider_wizard_step == 0) {
+    if (!prov.creating or s.provider_wizard_step <= 1) {
         if (p.body.w >= 460) {
             // Compact 2-column form layout (saves vertical height so Model Cards remain visible immediately)
             const gap: f32 = 12;
@@ -1111,9 +1302,9 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
             }
             const row1 = p.spacedRow(32, 8);
             if (!row1.intersect(p.view).isEmpty()) {
-                _ = try w.textInput(c, w.childId(key, 6), rect(row1.x, row1.y, col_w, 32), name_ed, .{ .placeholder = s.local("Provider name", "供应商名称"), .font = .{ .px = 13 } });
+                _ = try w.textInput(c, w.childId(key, 6), rect(row1.x, row1.y, col_w, 32), name_ed, .{ .placeholder = s.local("Provider name", "供应商名称"), .font = .{ .px = 12.5 } });
                 if (try l.choice(f, w.childId(key, 7), rect(row1.x + col_w + gap, row1.y, col_w, 32), choices, l.selected(choices, proto_ed.text()))) |i|
-                    try proto_ed.setText(choices[i]);
+                    try selectProtocol(proto_ed, url_ed, choices[i]);
             }
 
             const lbl2 = p.spacedRow(16, 4);
@@ -1130,12 +1321,12 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
             }
         } else {
             // Narrow single-column stacked layout
-            const nr = try p.field(s.local("Name", "名称"));
-            if (!nr.intersect(p.view).isEmpty()) _ = try w.textInput(c, w.childId(key, 6), nr, name_ed, .{ .placeholder = s.local("Provider name", "供应商名称") });
-            if (try p.menu(w.childId(key, 7), s.local("Protocol", "协议"), choices, l.selected(choices, proto_ed.text()))) |i| try proto_ed.setText(choices[i]);
-            const ur = try p.field(s.tr(.base_url));
-            if (!ur.intersect(p.view).isEmpty()) _ = try w.textInput(c, w.childId(key, 1), ur, url_ed, .{ .placeholder = "https://…" });
-            cfg.api_key = try password(f, w.childId(key, 2), try p.field(s.tr(.api_key)), cfg.api_key);
+            const nr = try p.flatRow(s.local("Name", "名称"), "", 216, 30, true);
+            if (!nr.intersect(p.view).isEmpty()) _ = try w.textInput(c, w.childId(key, 6), nr, name_ed, .{ .placeholder = s.local("Provider name", "供应商名称"), .font = .{ .px = 12.5 } });
+            if (try l.choice(f, w.childId(key, 7), try p.flatRow(s.local("Protocol", "协议"), "", 216, 30, true), choices, l.selected(choices, proto_ed.text()))) |i| try selectProtocol(proto_ed, url_ed, choices[i]);
+            const ur = try p.flatRow(s.tr(.base_url), "", 216, 30, true);
+            if (!ur.intersect(p.view).isEmpty()) _ = try w.textInput(c, w.childId(key, 1), ur, url_ed, .{ .placeholder = "https://…", .font = .{ .px = 12.5, .mono = true } });
+            cfg.api_key = try password(f, w.childId(key, 2), try p.flatRow(s.tr(.api_key), "", 216, 30, false), cfg.api_key);
         }
     } else {
         cfg.api_key = (try s.editor(w.childId(key, 2), cfg.api_key, false)).text();
@@ -1176,21 +1367,19 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
             const save_w = @min(action_r.w, try l.buttonWidth(c, save_lbl, .save));
             if (try l.accentButton(c, w.childId(key, 5), rect(action_r.right() - save_w, action_r.y, save_w, 28), save_lbl, .save, true)) {
                 try f.emit(.{ .provider_save = cfg });
+                s.provider = providerId(cfg.id, false);
             }
         } else {
             const del_lbl = s.tr(.delete);
-            const save_lbl = s.tr(.save);
-            const del_w = @min(action_r.w * 0.45, try l.buttonWidth(c, del_lbl, .trash));
-            const save_w = @min(action_r.w * 0.45, try l.buttonWidth(c, save_lbl, .save));
-            if (try l.dangerGlassButton(c, w.childId(key, 8), rect(action_r.x, action_r.y, del_w, 28), del_lbl, .trash, true)) {
-                try f.emit(.{ .provider_delete = cfg.id });
-            }
-            if (try l.accentButton(c, w.childId(key, 5), rect(action_r.right() - save_w, action_r.y, save_w, 28), save_lbl, .save, true)) {
-                try f.emit(.{ .provider_save = cfg });
-            }
+            const dw = try l.buttonWidth(c, del_lbl, .trash);
+            if (try l.dangerGlassButton(c, w.childId(key, 8), rect(action_r.x, action_r.y, @min(dw, action_r.w), 28), del_lbl, .trash, true)) try f.emit(.{ .provider_delete = cfg.id });
         }
     }
     try p.endSection();
+    if (prov.creating and s.provider_wizard_step == 0) {
+        try presetCatalog(p, key);
+        try p.endSection();
+    }
     return cfg;
 }
 
@@ -1424,14 +1613,9 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
     // 2. Card surface (crisp floating glass card; refined teal/accent border when selected)
     if (item.selected) {
         var shadow = c.pixels(card_r);
-        shadow[1] += 2 * c.scale;
-        try c.scene.shadow(shadow, 12 * c.scale, alpha(pal.accent, if (pal.dark) 0.22 else 0.08), 6 * c.scale, c.pixels(card_r), false);
-        const fill = if (pal.dark)
-            mix(pal.panel_opaque, pal.accent_fill, 0.14)
-        else
-            mix(white, pal.accent_surface, 0.24);
-        try c.border(card_r, 12, fill, alpha(pal.accent, 0.44), 1.25 / c.scale);
-        try ui.glass.paintGlassOpticalSheen(c, card_r, 12, alpha(white, if (pal.dark) 0.025 else 0.14), alpha(white, if (pal.dark) 0.08 else 0.36));
+        shadow[1] += 3 * c.scale;
+        try c.scene.shadow(shadow, 12 * c.scale, alpha(pal.accent, 0.14), 6 * c.scale, c.pixels(card_r), false);
+        try c.border(card_r, 12, alpha(pal.accent_surface, 0.55), alpha(pal.accent, 0.65), 1.5);
     } else if (hovered) {
         var shadow = c.pixels(card_r);
         shadow[1] += 2 * c.scale;
@@ -1447,8 +1631,8 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
     const icon_r = rect(inner_x, card_r.y + 12, 28, 28);
     const tile_fill = if (pal.dark) alpha(white, 0.06) else alpha(pal.surface, 0.78);
     try c.border(icon_r, 8, tile_fill, pal.border_subtle, 1 / c.scale);
-    const brand_slug = rich.ai_logo.catalogModelBrandSlug(m.fallback(target, prov.config.id), item.qualified, model.name);
-    try c.brandSlug(brand_slug, rect(icon_r.x + 6, icon_r.y + 6, 16, 16), null);
+    const brand_slug = rich.ai_logo.catalogModelBrandSlug(m.fallback(prov.config.id, target), item.qualified, model.name);
+    try c.brandSlug(brand_slug, l.centered(icon_r, 15.5, 15.5), null);
 
     // Top-right badges (laid out right-to-left)
     var top_right_x = star_r.x - 4;
@@ -1469,7 +1653,7 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
         }
     }
 
-    const title_x = icon_r.right() + 9;
+    const title_x = icon_r.right() + 10;
     const title_w = @max(10, top_right_x - title_x);
     const title_color = if (!model.enabled) pal.text_subtle else pal.text;
     try c.labelWeight(rect(title_x, card_r.y + 10, title_w, 18), m.fallback(model.name, model.key), 13.5, .semibold, title_color, false);
@@ -1896,8 +2080,8 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
     // Line 1: Bold Provider Name + optional [Pro] plan pill + [• Connected / Enabled] dot pill
     const text_x = tile_r.right() + 12;
     const avail_w = @max(40, actions_left - text_x);
-    const name_w = @min(avail_w, try textWidth(c, title, 15, .bold));
-    try c.labelWeight(rect(text_x, card.y + 12, name_w + 4, 22), title, 15, .bold, pal.text, false);
+    const name_w = @min(avail_w, try textWidth(c, title, 13.5, .semibold));
+    try c.labelWeight(rect(text_x, card.y + 12, name_w + 4, 22), title, 13.5, .semibold, pal.text, false);
 
     var bx = text_x + name_w + 8;
     if (prov.builtin and acc.plan.len > 0 and bx + 42 < actions_left) {
@@ -1945,12 +2129,56 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
     return out;
 }
 
+fn sameHeaders(a: ?pcol.Map(m.Str), b: ?pcol.Map(m.Str)) bool {
+    const left = a orelse pcol.Map(m.Str){};
+    const right = b orelse pcol.Map(m.Str){};
+    if (left.map.count() != right.map.count()) return false;
+    for (left.map.keys(), left.map.values()) |key, value| if (!m.equal(value, right.map.get(key) orelse return false)) return false;
+    return true;
+}
+fn providerFooter(p: *l.Pane, prov: Provider, cfg: pcol.ProviderConfig) !void {
+    const f = p.f;
+    const s = f.s;
+    const key = prov.key;
+    const old = prov.config;
+    const dirty = !m.equal(old.name, cfg.name) or !m.equal(m.fallback(old.api, "openai-responses"), cfg.api) or !m.equal(old.base_url, cfg.base_url) or !m.equal(old.api_key, cfg.api_key) or old.enabled != cfg.enabled or !sameHeaders(old.headers, cfg.headers) or maskFromAgents(old.agents orelse &.{}, old.api) != maskFromAgents(cfg.agents orelse &.{}, cfg.api);
+    if (!dirty) {
+        if (s.saving_provider == key) s.saving_provider = null;
+        return;
+    }
+    const saving = s.saving_provider == key and s.data.settings_syncing;
+    switch (try l.draftFooter(p, w.childId(key, 985), w.childId(key, 986), w.childId(key, 5), s.local("Revert", "撤销"), saving)) {
+        .save => {
+            s.saving_provider = key;
+            try f.emit(.{ .provider_save = cfg });
+        },
+        .reset => {
+            const values = [_]m.Str{ old.name, m.fallback(old.api, "openai-responses"), old.base_url, old.api_key };
+            for ([_]usize{ 6, 7, 1, 2 }, values) |i, v| try (try s.editor(w.childId(key, i), v, false)).setText(v);
+            const headers = old.headers orelse pcol.Map(m.Str){};
+            for (0..@max(headers.map.count(), s.provider_header_rows)) |i| {
+                const k = if (i < headers.map.count()) headers.map.keys()[i] else "";
+                const v = if (i < headers.map.count()) headers.map.values()[i] else "";
+                try (try s.editor(w.childId(w.childId(key, 42), i), k, false)).setText(k);
+                try (try s.editor(w.childId(w.childId(key, 43), i), v, false)).setText(v);
+            }
+            s.provider_header_rows = headers.map.count();
+            s.provider_draft_agents = maskFromAgents(old.agents orelse &.{}, old.api);
+            s.provider_draft_enabled = old.enabled;
+            s.saving_provider = null;
+            f.c.requestFrame();
+        },
+        .none => {},
+    }
+}
 fn stage(p: *l.Pane, prov: Provider, fill_height: bool) !void {
     const f = p.f;
     const c = f.c;
     const s = f.s;
 
     // 1. Floating Provider Hero Header Card
+    const slide = try l.PageSlide.begin(c, id("provider.detail.slide"), prov.key, 12, 0.21);
+    defer slide.finish(c);
     const hero_act = try paintProviderHero(p, prov);
 
     if (s.data.provider_status.len > 0 and !prov.builtin) {
@@ -1972,17 +2200,95 @@ fn stage(p: *l.Pane, prov: Provider, fill_height: bool) !void {
     // 3. Model List Header, Capability Filter Chips & 2-Column Model Cards Grid
     if (!prov.creating) {
         try catalog(p, prov, &cfg, fill_height);
+        if (!prov.builtin) {
+            if (!s.provider_config_open and s.provider_header_synced == m.keyed(prov.key, try f.fmt("hdr:{d}", .{if (prov.config.headers) |h| h.map.count() else 0}))) cfg.headers = try draftHeaders(s, c, prov.key, prov.config.headers);
+            try providerFooter(p, prov, cfg);
+        }
     }
+}
+
+fn wizardProvider(f: *m.Frame, n: usize) !Provider {
+    const s = f.s;
+    const temporary_id = try f.fmt("custom-{d}", .{n});
+    // Keep editor and scroll keys stable when a preset supplies the final ID.
+    const key = providerId(temporary_id, false);
+    const draft_id = try s.editor(w.childId(key, id("preset.id")), temporary_id, false);
+    return .{
+        .key = key,
+        .creating = true,
+        .config = .{
+            .id = draft_id.text(),
+            .name = (try s.editor(w.childId(key, 6), "", false)).text(),
+            .api = (try s.editor(w.childId(key, 7), "openai-responses", false)).text(),
+            .base_url = (try s.editor(w.childId(key, 1), "", false)).text(),
+            .enabled = true,
+        },
+    };
+}
+
+fn compactProviders(p: *l.Pane) !void {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
+    const query = try s.editor(id("provider.search"), "", false);
+    const providers = s.data.settings.model_providers orelse &.{};
+    const bar = p.row(28);
+    const agent_labels = [_]m.Str{ s.local("All", "全部"), "Codex", "AGY", "Claude", "Dim", "Pi" };
+    const filter = rect(bar.x, bar.y, @min(bar.w, if (providers.len >= 4) bar.w / 2 else bar.w), 28);
+    if (try l.choice(f, id("provider.strip.filter"), filter, &agent_labels, s.provider_agent_filter)) |i| s.provider_agent_filter = i;
+    if (providers.len >= 4 or query.text().len > 0) _ = try glassSearchInput(c, id("provider.search"), rect(filter.right() + 8, bar.y, bar.right() - filter.right() - 8, 28), query, s.local("Search providers…", "搜索供应商…"));
+    const filter_ids = [_]m.Str{ "", "codex", "agy", "claude", "dim", "pi" };
+    const selected_agent = filter_ids[s.provider_agent_filter];
+    var cards: std.ArrayList(Provider) = .empty;
+    for (g.runtime_ids, g.runtime_names) |rid, name| {
+        const rt = g.runtime(&s.data, rid) orelse continue;
+        if (!runtimeLoggedIn(rt)) continue;
+        if (selected_agent.len > 0 and !m.equal(rid, selected_agent)) continue;
+        if (!matches(name, query.text()) and !matches(rid, query.text())) continue;
+        try cards.append(c.temp(), .{ .key = providerId(rid, true), .config = .{ .id = rid, .name = builtinDisplayName(rid, name) }, .runtime = rt, .builtin = true });
+    }
+    for (providers) |cfg| {
+        if (selected_agent.len > 0 and !hasAgent(cfg.agents orelse protocolRuntimes(cfg.api), selected_agent)) continue;
+        if (matches(cfg.name, query.text()) or matches(cfg.id, query.text()) or matches(cfg.base_url, query.text())) try cards.append(c.temp(), custom(cfg));
+    }
+    if (cards.items.len == 0) {
+        try p.note(s.local("No matching providers", "没有匹配的供应商"));
+        return;
+    }
+    var current = for (cards.items) |prov| {
+        if (prov.key == s.provider) break prov;
+    } else cards.items[0];
+    const cols = @min(2, cards.items.len);
+    var row: w.Rect = undefined;
+    for (cards.items, 0..) |prov, i| {
+        if (i % cols == 0) row = p.spacedRow(58, 8);
+        const tile = l.column(row, i % cols, cols, 8);
+        if (!tile.intersect(p.view).isEmpty()) try l.glassCard(c, tile);
+        if (try providerCard(p, prov, current.key, tile)) current = prov;
+    }
+    p.y += 6;
+    try stage(p, current, false);
 }
 
 pub fn paint(p: *l.Pane) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
-    const wide = p.body.w >= 620;
-    const old_provider = s.provider;
-    const height = if (wide) @max(80, p.view.bottom() - (p.y + p.scroll.offset) - 16) else 212;
-    const left = rect(p.body.x, p.y, if (wide) 236 else p.body.w, height);
+    if (s.new_provider) |n| {
+        const draft = try wizardProvider(f, n);
+        for (s.data.settings.model_providers orelse &.{}) |saved| if (m.equal(saved.id, draft.config.id)) {
+            s.new_provider = null;
+            s.provider = providerId(saved.id, false);
+            break;
+        };
+    }
+    if (s.new_provider) |number| {
+        _ = try editor(p, try wizardProvider(f, number));
+        return;
+    }
+    if (c.viewport.w < 840 or p.body.w < 620) return compactProviders(p);
+    const height = @max(80, p.view.bottom() - (p.y + p.scroll.offset) - 16);
+    const left = rect(p.body.x, p.y, 224, height);
     try l.glassCard(c, left);
 
     const rail_inner = left.inset(.all(8));
@@ -2006,21 +2312,14 @@ pub fn paint(p: *l.Pane) !void {
         break :blk selected;
     };
 
-    if (wide) {
+    {
         // Floating right detail stage aligned cleanly with top of left card (zero outer double-border!)
         // inner.right() == p.body.right() - 8 and inner.bottom() == left.bottom() - 8 == page.bottom() - 24
-        const inner = rect(left.right() + 6, left.y, p.body.right() - left.right() - 14, height - 8);
+        const inner = rect(left.right() + 14, left.y, p.body.right() - left.right() - 14, height - 8);
         var body = try l.Pane.begin(f, inner, inner.w, id("model.stage"), &s.model_scroll);
         defer body.restore();
         try stage(&body, prov, true);
         try body.finish();
         p.y = left.bottom();
-    } else {
-        p.y = left.bottom() + 12;
-        if (old_provider != s.provider) {
-            p.scroll.offset = p.y - p.start;
-            c.requestFrame();
-        }
-        try stage(p, prov, false);
     }
 }

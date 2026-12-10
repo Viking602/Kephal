@@ -69,8 +69,37 @@ fn mergeRows(a: Allocator, old: []const p.Entry, fresh: []const p.Entry, floor: 
     return rows.items;
 }
 
+fn contentEqual(a: anytype, b: @TypeOf(a)) bool {
+    switch (@typeInfo(@TypeOf(a))) {
+        .pointer => |ptr| {
+            if (a.len != b.len) return false;
+            if (a.len == 0 or a.ptr == b.ptr) return true;
+            if (ptr.child == u8) return same(a, b);
+            for (a, b) |x, y| if (!contentEqual(x, y)) return false;
+        },
+        .optional => return if (a) |x| b != null and contentEqual(x, b.?) else b == null,
+        .@"struct" => |info| {
+            if (@hasField(@TypeOf(a), "map")) {
+                if (a.map.count() != b.map.count()) return false;
+                var it = a.map.iterator();
+                while (it.next()) |e| if (!contentEqual(e.value_ptr.*, b.map.get(e.key_ptr.*) orelse return false)) return false;
+            } else inline for (info.field_names) |name| {
+                if (!contentEqual(@field(a, name), @field(b, name))) return false;
+            }
+        },
+        else => return std.meta.eql(a, b),
+    }
+    return true;
+}
+
+fn equalItems(a: anytype, b: @TypeOf(a)) bool {
+    const Items = @typeInfo(@TypeOf(a)).optional.child;
+    const left: Items = a orelse &.{};
+    return contentEqual(left, b orelse &.{});
+}
+
 fn active(state: []const u8) bool {
-    inline for (.{ "dispatching", "running", "cancelling", "needs_reconcile" }) |s| if (same(state, s)) return true;
+    inline for (.{ "dispatching", "running", "cancelling" }) |s| if (same(state, s)) return true;
     return false;
 }
 
@@ -96,6 +125,7 @@ pub const AppStore = struct {
     daemon: ?Parsed(p.ConnectInfo) = null,
     daemon_pid: ?u32 = null,
     connected: bool = false,
+    explicitly_offline: bool = false,
     outdated_version: bool = false,
     last_error: ?anyerror = null,
     event_cursor: i64 = 0,
@@ -171,7 +201,13 @@ pub const AppStore = struct {
             return;
         }
         const a = next.arena.allocator();
-        if (next.value.TimelineDelta) {
+        const fresh_timeline: []const p.Entry = next.value.Timeline orelse &.{};
+        const empty_delta = next.value.TimelineDelta and fresh_timeline.len == 0;
+        if (empty_delta) {
+            // Keep the retained rows in place for a cursor-only poll.
+            next.value.Timeline = self.timeline;
+            next.value.HasOlder = self.has_older;
+        } else if (next.value.TimelineDelta) {
             const older = self.has_older;
             const floor = if (older and self.timeline.len > 0) self.timeline[0].Seq else 0;
             next.value.Timeline = try mergeRows(a, self.timeline, next.value.Timeline orelse &.{}, floor);
@@ -188,11 +224,41 @@ pub const AppStore = struct {
                 }
             }
         }
+        var dirty = Dirty{ .sidebar = true, .chat = true, .workspace = true };
+        if (self.snapshot) |old| {
+            const x = old.value;
+            const y = next.value;
+            const runs_changed = !equalItems(x.Runs, y.Runs);
+            const tasks_changed = !equalItems(x.Tasks, y.Tasks);
+            const threads_changed = !equalItems(x.Threads, y.Threads);
+            const projects_changed = !equalItems(x.Projects, y.Projects);
+            dirty.sidebar = runs_changed or tasks_changed or threads_changed or projects_changed;
+            dirty.chat = dirty.sidebar or !contentEqual(self.timeline, y.Timeline orelse &.{}) or
+                !contentEqual(@as(p.Map(p.ThreadTimeline), x.ExtraTimelines orelse .{}), y.ExtraTimelines orelse .{}) or !equalItems(x.Approvals, y.Approvals) or self.has_older != y.HasOlder;
+            dirty.workspace = runs_changed or tasks_changed or projects_changed or threads_changed or x.BrowserRevision != y.BrowserRevision;
+            const run_count = count: {
+                var n: usize = 0;
+                if (!self.explicitly_offline) for (y.Runs orelse &.{}) |run| {
+                    n += @intFromBool(active(run.State));
+                };
+                break :count n;
+            };
+            if (!dirty.chat and !dirty.workspace and run_count == self.active_runs.len) {
+                self.timeline_cutoff = y.CutoffSeq;
+                self.snapshot.?.value.CutoffSeq = y.CutoffSeq;
+                next.deinit();
+                return;
+            }
+            if (run_count != self.active_runs.len) {
+                dirty.sidebar = true;
+                dirty.chat = true;
+            }
+        }
         var runs: std.ArrayList(p.Run) = .empty;
-        for (next.value.Runs orelse &.{}) |run| if (active(run.State)) {
+        for (next.value.Runs orelse &.{}) |run| if (!self.explicitly_offline and active(run.State)) {
             try runs.append(a, run);
         };
-        const workspace_changed = self.snapshot == null or self.snapshot.?.value.BrowserRevision != next.value.BrowserRevision;
+        if (empty_delta and self.timeline.len != 0) next.value.Timeline = try copyRow(a, self.timeline);
         if (self.snapshot) |old| old.deinit();
         self.snapshot = next;
         self.history_rows.clearRetainingCapacity();
@@ -201,7 +267,7 @@ pub const AppStore = struct {
         self.has_older = next.value.HasOlder;
         self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
         self.active_runs = runs.items;
-        self.mark(.{ .sidebar = true, .chat = true, .workspace = workspace_changed });
+        self.mark(dirty);
     }
 
     pub fn applyEvent(self: *AppStore, ev: p.DaemonEvent) void {
@@ -217,7 +283,13 @@ pub const AppStore = struct {
     }
 
     fn setOnline(self: *AppStore, online: bool) void {
-        if (self.connected == online) return;
+        self.explicitly_offline = !online;
+        const cleared = !online and self.active_runs.len != 0;
+        if (!online) self.active_runs = &.{};
+        if (self.connected == online) {
+            if (cleared) self.mark(.{ .sidebar = true, .chat = true });
+            return;
+        }
         self.connected = online;
         self.timeline_cutoff = 0;
         if (online) {
@@ -230,7 +302,7 @@ pub const AppStore = struct {
             self.pending_history = null;
             self.loading_older = false;
         }
-        self.mark(.{ .sidebar = true, .settings = true });
+        self.mark(.{ .sidebar = true, .chat = true, .settings = true });
     }
 
     pub fn consumeCompletion(self: *AppStore, item: *const worker.Completion) !void {
@@ -256,7 +328,7 @@ pub const AppStore = struct {
             },
             .rpc => |outcome| {
                 const result = try outcome;
-                self.setOnline(true);
+                if (!self.explicitly_offline) self.setOnline(true);
                 if (result.response.value.@"error" != null) return error.RemoteError;
                 if (same(item.method, "snapshot") or same(item.method, "history")) {
                     const scope = try p.parse(p.HistoryParams, self.allocator, item.params_json);
@@ -293,7 +365,14 @@ pub const AppStore = struct {
                 }) |spec| {
                     if (same(item.method, spec[0])) {
                         const parsed = try result.decode(spec[2], self.allocator);
-                        if (@field(self, spec[1])) |old| old.deinit();
+                        if (@field(self, spec[1])) |old| {
+                            const same_peer = spec[2] != p.ConnectInfo or self.daemon_pid == result.peer_pid;
+                            if (same_peer and contentEqual(old.value, parsed.value)) {
+                                parsed.deinit();
+                                break;
+                            }
+                            old.deinit();
+                        }
                         @field(self, spec[1]) = parsed;
                         if (spec[2] == p.ConnectInfo) {
                             self.daemon_pid = result.peer_pid;
@@ -365,3 +444,46 @@ pub const AppStore = struct {
         return count;
     }
 };
+
+test "disconnect and reconciliation park runs and identical snapshots retain borrowed data" {
+    const a = std.testing.allocator;
+    var store = try AppStore.init(a, "");
+    defer store.deinit();
+    store.setOnline(true);
+    const waiting = "{\"CutoffSeq\":1,\"Runs\":[{\"ID\":\"r\",\"State\":\"needs_reconcile\"}]}";
+    try store.applySnapshot(try p.parse(p.Snapshot, a, waiting), "");
+    try std.testing.expectEqual(0, store.active_runs.len);
+    const rev = store.dirty_any;
+    const arena = store.snapshot.?.arena;
+    try store.applySnapshot(try p.parse(p.Snapshot, a, waiting), "");
+    try std.testing.expectEqual(rev, store.dirty_any);
+    try std.testing.expectEqual(arena, store.snapshot.?.arena);
+    const live = "{\"CutoffSeq\":2,\"Runs\":[{\"ID\":\"r\",\"State\":\"running\"}]}";
+    try store.applySnapshot(try p.parse(p.Snapshot, a, live), "");
+    try std.testing.expectEqual(1, store.active_runs.len);
+    store.setOnline(false);
+    try std.testing.expectEqual(0, store.active_runs.len);
+    try store.applySnapshot(try p.parse(p.Snapshot, a, live), "");
+    try std.testing.expectEqual(0, store.active_runs.len);
+    store.setOnline(true);
+    try store.applySnapshot(try p.parse(p.Snapshot, a, live), "");
+    try std.testing.expectEqual(1, store.active_runs.len);
+}
+
+test "empty timeline delta advances the cursor without dirtying panes or losing retained rows" {
+    const a = std.testing.allocator;
+    var store = try AppStore.init(a, "");
+    defer store.deinit();
+    try store.applySnapshot(try p.parse(p.Snapshot, a, "{\"CutoffSeq\":1,\"Timeline\":[{\"ID\":\"a\",\"Seq\":1}]}"), "");
+    const previous = store.snapshot.?.arena;
+    const rev = store.dirty_any;
+    try store.applySnapshot(try p.parse(p.Snapshot, a, "{\"CutoffSeq\":2,\"Threads\":[],\"Runs\":[],\"TimelineDelta\":true}"), "");
+    try std.testing.expectEqual(rev, store.dirty_any);
+    try std.testing.expectEqual(previous, store.snapshot.?.arena);
+    try std.testing.expectEqual(2, store.timeline_cutoff);
+    try store.applySnapshot(try p.parse(p.Snapshot, a, "{\"CutoffSeq\":3,\"BrowserRevision\":1,\"TimelineDelta\":true}"), "");
+    try std.testing.expectEqual(rev, store.dirty_chat);
+    try std.testing.expectEqual(rev, store.dirty_sidebar);
+    try std.testing.expect(store.dirty_workspace > rev);
+    try std.testing.expectEqualStrings("a", store.timeline[0].ID);
+}

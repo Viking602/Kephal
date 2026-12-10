@@ -1,7 +1,18 @@
 const std = @import("std");
 const ui = @import("mod.zig");
 
+fn io() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+pub fn now() i64 {
+    return @intCast(std.Io.Clock.awake.now(io()).nanoseconds);
+}
+
 pub const Window = struct {
+    frame_start: i64 = 0,
+    wake_deadline: ?i64 = null,
+    wake_event: std.Io.Event = .unset,
     dpi: u32 = 96,
     frequency: i64 = 1_000_000_000,
     refresh_hz: u32 = 60,
@@ -36,21 +47,66 @@ pub const Window = struct {
         return null;
     }
     pub fn setPosition(_: *Window, _: i32, _: i32) void {}
-    pub fn scheduleWakeAfterMs(_: *Window, _: u32) void {}
+    pub fn needsInitialPresent(_: *const Window) bool {
+        return false;
+    }
+    pub fn drawable(_: *const Window) bool {
+        return false;
+    }
+    pub fn focused(_: *const Window) bool {
+        return false;
+    }
+    pub fn takeAppearanceChanged(_: *Window) bool {
+        return false;
+    }
+    pub fn refreshRate(self: *const Window) u32 {
+        return self.refresh_hz;
+    }
+    pub fn beginFrame(self: *Window, ts: i64) void {
+        self.frame_start = ts;
+    }
+    fn scheduleWakeAt(self: *Window, at: i64) void {
+        self.wake_deadline = @min(self.wake_deadline orelse at, at);
+    }
+    pub fn scheduleFrameWake(self: *Window, delay_sec: f64) void {
+        const start = if (self.frame_start == 0) now() else self.frame_start;
+        self.scheduleWakeAt(start +| ui.wakeTicks(delay_sec, self.frequency));
+    }
+    pub fn cancelWake(self: *Window) void {
+        self.wake_deadline = null;
+        self.timer_fired = false;
+    }
+    pub fn scheduleWakeAfterMs(self: *Window, delay_ms: u32) void {
+        self.scheduleWakeAt(now() + @as(i64, delay_ms) * std.time.ns_per_ms);
+    }
     pub fn takeTimerFired(self: *Window) bool {
         const fired = self.timer_fired;
         self.timer_fired = false;
         return fired;
     }
-    pub fn pump(_: *Window) void {}
-    pub fn wait(_: *Window, _: bool) bool {
-        return false;
+    pub fn pump(self: *Window) void {
+        if (self.wake_deadline) |at| if (now() >= at) {
+            self.wake_deadline = null;
+            self.timer_fired = true;
+        };
+        self.wake_event.reset();
     }
-    pub fn waitRate(_: *Window, _: bool, _: u32) bool {
-        return false;
+    pub fn wait(self: *Window, animate: bool) bool {
+        return self.waitRate(animate, 0);
     }
-    pub fn monitorRefreshRate(_: *const Window) u32 {
-        return 60;
+    pub fn waitRate(self: *Window, animate: bool, max_hz: u32) bool {
+        const due = self.frame_start + ui.framePeriod(self.frequency, self.refresh_hz, max_hz);
+        var deadline = self.wake_deadline;
+        if (animate) deadline = @min(deadline orelse due, due);
+        const timeout: std.Io.Timeout = if (deadline) |at|
+            .{ .deadline = .{ .raw = .fromNanoseconds(at), .clock = .awake } }
+        else
+            .none;
+        self.wake_event.waitTimeout(io(), timeout) catch {};
+        return animate and now() >= due;
+    }
+    pub fn monitorRefreshRate(self: *const Window) u32 {
+        return self.refreshRate();
     }
     pub fn setCursor(_: *Window, _: ui.Cursor) void {}
     pub fn setImeCaretRect(_: *Window, _: i32, _: i32, _: i32) void {}
@@ -60,5 +116,7 @@ pub const Window = struct {
     pub fn clipboardWrite(_: *Window, _: []const u8) !void {
         return error.UnsupportedPlatform;
     }
-    pub fn postWake(_: *const Window) void {}
+    pub fn postWake(self: *const Window) void {
+        @constCast(&self.wake_event).set(io());
+    }
 };

@@ -26,7 +26,7 @@ pub fn centered(view: Rect, width: f32, height: f32) Rect {
 pub fn shellButton(c: *w.UiContext, key: u64, r: Rect) !w.Interaction {
     const input = try c.control(key, r, true);
     const target: f64 = if (input.pressed) 1.0 else if (input.hovered) 0.65 else 0.0;
-    const t = try c.tweenFade(w.childId(key, 777), target, 0.15, .softEase);
+    const t = try c.tween(w.childId(key, 777), target, 0.15, .softEase);
     const pal = c.palette;
     const hover_bg = if (pal.glass_level <= 0.005) pal.surface_hover else ui.theme.withAlpha(white, if (pal.dark) 0.085 else 0.60);
     const fill = if (t <= 0.005)
@@ -75,18 +75,21 @@ pub fn hoverGlass(c: *w.UiContext, r: Rect, radius: f32) !void {
     return hoverGlassAlpha(c, r, radius, 1);
 }
 pub fn glassCard(c: *w.UiContext, card: Rect) !void {
+    return glassCardRadius(c, card, 12);
+}
+pub fn glassCardRadius(c: *w.UiContext, card: Rect, radius: f32) !void {
     const pal = c.palette;
     var shadow = c.pixels(card);
     shadow[1] += 2 * c.scale;
     const sh_col = if (pal.dark) ui.theme.rgba(0, 0, 0, 0.26) else ui.theme.rgba(18, 28, 42, 0.045);
-    try c.scene.shadow(shadow, 12 * c.scale, sh_col, 5 * c.scale, c.pixels(card), false);
-    try c.border(card, 12, glassFill(pal, 0.56, 0.46), rim(pal), 1 / c.scale);
+    try c.scene.shadow(shadow, radius * c.scale, sh_col, 5 * c.scale, c.pixels(card), false);
+    try c.border(card, radius, glassFill(pal, 0.56, 0.46), rim(pal), 1 / c.scale);
     const level = std.math.clamp(pal.glass_level, 0, 1);
     if (level > 0.005) {
         const mult: f32 = if (level <= 0.60) level / 0.60 else 1.0 + 0.18 * (level - 0.60) / 0.40;
         const top_a: f32 = (if (pal.dark) @as(f32, 0.036) else 0.20) * mult;
         const spec_a: f32 = (if (pal.dark) @as(f32, 0.11) else 0.66) * mult;
-        try ui.glass.paintGlassOpticalSheen(c, card, 12, ui.theme.withAlpha(white, top_a), ui.theme.withAlpha(white, spec_a));
+        try ui.glass.paintGlassOpticalSheen(c, card, radius, ui.theme.withAlpha(white, top_a), ui.theme.withAlpha(white, spec_a));
     }
 }
 /// Solid primary accent CTA button (e.g. "+ Add provider", "Update to vX.Y.Z", "Save & Apply").
@@ -95,7 +98,7 @@ pub fn accentButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.I
     const input = if (enabled) try c.control(key, r, true) else w.Interaction{};
     const pal = c.palette;
     const target: f64 = if (!enabled) 0.0 else if (input.pressed) -1.0 else if (input.hovered) 1.0 else 0.0;
-    const t = try c.tweenFade(w.childId(key, 777), target, 0.15, .softEase);
+    const t = try c.tween(w.childId(key, 777), target, 0.15, .softEase);
     const fill = if (!enabled)
         ui.theme.withAlpha(pal.accent_fill, 0.38)
     else if (t < -0.005)
@@ -109,15 +112,15 @@ pub fn accentButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.I
     try c.border(r, 8, fill, edge, 1 / c.scale);
     var body = r.inset(.symmetric(10, 0));
     if (icon) |image| {
-        try c.icon(image, rect(body.x, r.y + (r.h - 14) / 2, 14, 14), ink);
+        try c.icon(image, rect(body.x, r.y + (r.h - 12.5) / 2, 12.5, 12.5), ink);
         body = body.inset(.{ .left = 18 });
     }
-    try c.labelWeight(body, label, 12, .semibold, ink, true);
+    try c.labelWeight(body, label, 12, w.numericWeight(540), ink, true);
     return input.clicked;
 }
 pub fn buttonWidth(c: *w.UiContext, label: m.Str, icon: ?w.IconId) !f32 {
-    const size = try c.text.measure(label, .{ .px = 12 * c.scale, .weight = .medium }, 0);
-    return @ceil(size.width / c.scale) + @as(f32, if (icon != null) 41 else 22);
+    const size = try c.text.measure(label, .{ .px = 12 * c.scale, .weight = w.numericWeight(540) }, 0);
+    return @ceil(size.width / c.scale) + 20 + @as(f32, if (icon != null) 18 else 0);
 }
 /// Right-align a label-sized button within its slot, keeping its actual hit target compact.
 pub fn settingsGlassButton(c: *w.UiContext, key: u64, area: Rect, label: m.Str, icon: ?w.IconId, enabled: bool) !bool {
@@ -126,12 +129,25 @@ pub fn settingsGlassButton(c: *w.UiContext, key: u64, area: Rect, label: m.Str, 
     return glassButton(c, key, r, label, icon, enabled);
 }
 /// Left-aligned compact glass button for action bars.
+pub fn rotatedIcon(c: *w.UiContext, icon: w.IconId, r: Rect, ink: w.Color, angle: f32) !void {
+    const first = c.scene.items.items.len;
+    try c.icon(icon, r, ink);
+    if (angle == 0 or c.scene.items.items.len == first) return;
+    const x = (r.x + r.w / 2) * c.scale;
+    const y = (r.y + r.h / 2) * c.scale;
+    const cs = @cos(angle);
+    const sn = @sin(angle);
+    c.scene.transformLast(.{ cs, -sn, x - cs * x + sn * y }, .{ sn, cs, y - sn * x - cs * y });
+}
 pub fn glassButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, enabled: bool) !bool {
+    return glassButtonState(c, key, r, label, icon, enabled, false);
+}
+pub fn glassButtonState(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, enabled: bool, loading: bool) !bool {
     if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return false;
-    const input = if (enabled) try c.control(key, r, true) else w.Interaction{};
+    const input = if (enabled and !loading) try c.control(key, r, true) else w.Interaction{};
     const pal = c.palette;
     const target: f64 = if (!enabled) 0.0 else if (input.pressed) 1.0 else if (input.hovered) 0.7 else 0.0;
-    const t = try c.tweenFade(w.childId(key, 777), target, 0.15, .softEase);
+    const t = try c.tween(w.childId(key, 777), target, 0.15, .softEase);
     const hov = @min(@as(f32, 1.0), t / 0.7);
     const prs = @max(@as(f32, 0.0), (t - 0.7) / 0.3);
     const rest_fill = glassFill(pal, 0.64, 0.48);
@@ -140,13 +156,19 @@ pub fn glassButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.Ic
     const fill = if (prs > 0.005) ui.theme.mix(base_fill, pal.surface_pressed, 0.35 * prs) else base_fill;
     const edge = if (input.focused and c.focus_visible) pal.focus else if (!enabled) pal.border_subtle else ui.theme.mix(rim(pal), pal.border_strong, hov);
     try c.border(r, 8, fill, edge, 1 / c.scale);
-    var body = r.inset(.symmetric(9, 0));
+    var body = r.inset(.symmetric(10, 0));
     if (icon) |image| {
         const icon_ink = if (!enabled) pal.text_subtle else ui.theme.mix(pal.icon_muted, pal.accent, hov);
-        try c.icon(image, rect(body.x, r.y + (r.h - 14) / 2, 14, 14), icon_ink);
-        body = body.inset(.{ .left = 19 });
+        const glyph = rect(body.x, r.y + (r.h - 12.5) / 2, 12.5, 12.5);
+        if (loading) {
+            const moving = !c.scheduler.reduce_motion and !c.paused();
+            const angle: f32 = if (moving) @floatCast(@mod(c.now, 0.85) / 0.85 * (2 * std.math.pi)) else 0;
+            try rotatedIcon(c, .loader_circle, glyph, pal.accent, angle);
+            if (moving) c.animate();
+        } else try c.icon(image, glyph, icon_ink);
+        body = body.inset(.{ .left = 18 });
     }
-    try c.labelWeight(body, label, 12, .medium, if (enabled) pal.text else pal.text_subtle, true);
+    try c.labelWeight(body, label, 12, w.numericWeight(540), if (enabled) pal.text else pal.text_subtle, true);
     return input.clicked;
 }
 pub fn dangerGlassButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, enabled: bool) !bool {
@@ -154,18 +176,40 @@ pub fn dangerGlassButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon:
     const input = if (enabled) try c.control(key, r, true) else w.Interaction{};
     const pal = c.palette;
     const target: f64 = if (!enabled) 0.0 else if (input.pressed) 1.0 else if (input.hovered) 0.7 else 0.0;
-    const t = try c.tweenFade(w.childId(key, 777), target, 0.15, .softEase);
+    const t = try c.tween(w.childId(key, 777), target, 0.15, .softEase);
     const fill = if (!enabled) glassFill(pal, 0.4, 0.3) else ui.theme.withAlpha(pal.danger, 0.08 + 0.12 * t);
     const edge = if (input.focused and c.focus_visible) pal.focus else ui.theme.withAlpha(pal.danger, if (enabled) 0.42 + 0.16 * t else 0.18);
     const ink = if (enabled) pal.danger else pal.text_subtle;
     try c.border(r, 8, fill, edge, 1 / c.scale);
-    var body = r.inset(.symmetric(9, 0));
+    var body = r.inset(.symmetric(10, 0));
     if (icon) |image| {
-        try c.icon(image, rect(body.x, r.y + (r.h - 14) / 2, 14, 14), ink);
-        body = body.inset(.{ .left = 19 });
+        try c.icon(image, rect(body.x, r.y + (r.h - 12.5) / 2, 12.5, 12.5), ink);
+        body = body.inset(.{ .left = 18 });
     }
-    try c.labelWeight(body, label, 12, .medium, ink, true);
+    try c.labelWeight(body, label, 12, w.numericWeight(540), ink, true);
     return input.clicked;
+}
+pub const DraftAction = enum { none, reset, save };
+pub fn draftFooter(p: *Pane, key: u64, reset_key: u64, save_key: u64, reset_label: m.Str, saving: bool) !DraftAction {
+    const c = p.f.c;
+    const s = p.f.s;
+    _ = p.spacedRow(53, 0);
+    const foot = rect(p.body.x, p.view.bottom() - 53, p.body.w, 53);
+    try c.region(key, foot, false, .default);
+    try c.box(foot, 0, c.palette.panel_opaque);
+    try c.box(rect(foot.x, foot.y, foot.w, 1), 0, c.palette.border_subtle);
+    const save = if (saving) s.local("Saving…", "正在保存…") else s.local("Save & apply", "保存并应用");
+    const sw = @min(foot.w * 0.44, try buttonWidth(c, save, .save));
+    const rw = @min(foot.w * 0.32, try buttonWidth(c, reset_label, .rotate_ccw));
+    const save_r = rect(foot.right() - sw, foot.y + 13, sw, 28);
+    const reset_r = rect(save_r.x - 8 - rw, save_r.y, rw, 28);
+    try c.box(rect(foot.x + 3, foot.y + 23.5, 7, 7), 3.5, c.palette.warning);
+    try c.labelWeight(rect(foot.x + 17, foot.y + 13, reset_r.x - foot.x - 23, 28), if (saving) save else s.local("Unsaved changes", "有未保存的更改"), 12, w.numericWeight(540), c.palette.text_muted, false);
+    if (try glassButton(c, reset_key, reset_r, reset_label, .rotate_ccw, !saving)) return .reset;
+    if (saving) {
+        _ = try glassButtonState(c, save_key, save_r, save, .save, false, true);
+    } else if (try accentButton(c, save_key, save_r, save, .save, true)) return .save;
+    return .none;
 }
 pub fn copyText(f: *m.Frame, text: m.Str) !void {
     if (text.len == 0) return;
@@ -219,7 +263,7 @@ pub fn banner(p: *Pane, text: m.Str, tone: w.Tone) !void {
     try lines.emitGlyphs(c.scene, (r.x + 12) * c.scale, (r.y + 8) * c.scale, ink);
 }
 pub fn selected(options: []const m.Str, current: m.Str) usize {
-    for (options, 0..) |item, i| if (m.equal(item, current)) return i;
+    for (options, 0..) |item, i| if (m.equal(item, current) or (m.equal(item, "nebula-glass") and m.equal(current, "nebula"))) return i;
     return 0;
 }
 pub fn choiceSurface(c: *w.UiContext, r: Rect, input: w.Interaction, active: bool) !void {
@@ -227,6 +271,135 @@ pub fn choiceSurface(c: *w.UiContext, r: Rect, input: w.Interaction, active: boo
     const fill = if (active) ui.theme.mix(pal.panel_opaque, pal.accent_fill, if (pal.dark) 0.20 else 0.11) else if (input.hovered) pal.surface_hover else pal.surface;
     const edge = if (input.focused and c.focus_visible) pal.focus else if (active) pal.accent else pal.border;
     try c.border(r, 9, fill, edge, if (active) 1.6 else 1 / c.scale);
+}
+const ModelMenu = struct {
+    frame: *m.Frame,
+    key: u64,
+    selected: m.ModelChoice,
+    allow_effort: bool,
+    open: bool,
+    result: ?m.ModelChoice = null,
+    fn paint(c: *w.UiContext, r: Rect) !void {
+        const menu: *ModelMenu = @ptrCast(@alignCast(c.user_data.?));
+        const f = menu.frame;
+        const s = f.s;
+        const search = w.childId(menu.key, m.id("model.search"));
+        const ed = try s.editor(search, "", false);
+        if (c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = search;
+        const inner = r.inset(.all(10));
+        const input = try w.textInput(c, search, rect(inner.x, inner.y, inner.w, 32), ed, .{ .placeholder = s.local("Search models or agents…", "搜索模型或智能体…"), .font = .{ .px = 13 } });
+        if (input.changed) s.settings_model_scroll.offset = 0;
+        var levels: []const m.Str = &.{};
+        for (s.data.runtimes) |rt| {
+            if (!m.equal(m.protocol.canonicalRuntimeId(m.fallback(rt.ID, rt.Name)), menu.selected.provider)) continue;
+            for (rt.Models orelse &.{}) |model| if (m.equal(model.id, menu.selected.model)) {
+                levels = model.efforts orelse &.{};
+                break;
+            };
+        }
+        const has_effort = menu.allow_effort and levels.len > 0;
+        const list_r = inner.inset(.{ .top = 39, .bottom = if (has_effort) 57 else 0 });
+        {
+            var list = try Pane.begin(f, list_r, list_r.w, w.childId(menu.key, m.id("model.results")), &s.settings_model_scroll);
+            defer list.restore();
+            const query = std.mem.trim(u8, ed.text(), " \t");
+            var idx: usize = 0;
+            var shown: usize = 0;
+            for (s.data.runtimes) |rt| {
+                const runtime = m.protocol.canonicalRuntimeId(m.fallback(rt.ID, rt.Name));
+                if (runtime.len == 0) continue;
+                var group = false;
+                for (rt.Models orelse &.{}) |model| {
+                    idx += 1;
+                    const name = m.fallback(model.name, model.id);
+                    if (query.len > 0 and std.ascii.findIgnoreCase(name, query) == null and std.ascii.findIgnoreCase(model.id, query) == null and std.ascii.findIgnoreCase(runtime, query) == null and std.ascii.findIgnoreCase(rt.Name, query) == null) continue;
+                    if (!group) {
+                        const head = list.spacedRow(22, 2);
+                        if (!head.intersect(list_r).isEmpty()) {
+                            try c.runtimeBrand(runtime, rect(head.x + 4, head.y + 4, 14, 14), null);
+                            try c.labelWeight(head.inset(.{ .left = 24 }), m.fallback(rt.Name, runtime), 11, w.numericWeight(620), c.palette.text_muted, false);
+                        }
+                        group = true;
+                    }
+                    shown += 1;
+                    const row = list.spacedRow(34, 0);
+                    if (row.intersect(list_r).isEmpty()) continue;
+                    const row_id = w.childId(menu.key, idx);
+                    const hit = try c.control(row_id, row.inset(.{ .right = 27 }), true);
+                    const favorite_r = rect(row.right() - 26, row.y + 5, 24, 24);
+                    const star = try c.control(w.childId(row_id, m.id("favorite")), favorite_r, true);
+                    const favorite = for (s.data.favorites) |item| {
+                        if (m.equal(item.model, model.id) and m.equal(item.provider, runtime)) break true;
+                    } else false;
+                    const active = m.equal(menu.selected.model, model.id) and m.equal(menu.selected.provider, runtime);
+                    if (active or hit.hovered) try c.box(row, 7, if (active) c.palette.accent_surface else c.palette.surface_hover);
+                    try c.modelBrand(runtime, model.id, rect(row.x + 8, row.y + 9, 16, 16), null);
+                    try c.labelWeight(row.inset(.{ .left = 31, .right = 48 }), name, 13, w.numericWeight(540), c.palette.text, false);
+                    if (active) try c.icon(.check, rect(row.right() - 46, row.y + 10, 14, 14), c.palette.accent);
+                    if (star.hovered) try c.box(favorite_r, 6, c.palette.surface_hover);
+                    if (favorite or star.hovered or hit.hovered or star.focused) try c.icon(.star, favorite_r.inset(.all(5)), if (favorite) c.palette.accent else c.palette.icon_muted);
+                    if (star.clicked) try f.emit(.{ .toggle_favorite_model = .{ .provider = runtime, .model = model.id } });
+                    if (hit.clicked or (input.submitted and shown == 1)) {
+                        menu.result = .{ .provider = runtime, .model = model.id, .effort = if (active) menu.selected.effort else model.default_effort };
+                        menu.open = false;
+                    }
+                }
+            }
+            if (shown == 0) try list.note(s.local("No matching models", "没有匹配的模型"));
+            try list.finish();
+        }
+        if (has_effort) {
+            const result = try ui.effort_slider.flowCapsuleSlider(c, w.childId(menu.key, m.id("model.effort")), rect(inner.x, list_r.bottom() + 6, inner.w, 48), .{ .levels = levels, .current_index = selected(levels, menu.selected.effort), .runtime = menu.selected.provider, .compact = true });
+            if (result.changed) {
+                menu.result = menu.selected;
+                menu.result.?.effort = levels[result.index];
+            }
+        }
+    }
+};
+pub fn modelPicker(p: *Pane, key: u64, anchor: Rect, value: m.ModelChoice, empty: m.Str, allow_effort: bool) !?m.ModelChoice {
+    const c = p.f.c;
+    const s = p.f.s;
+    if (anchor.intersect(p.view).isEmpty()) return null;
+    var display = m.fallback(value.model, empty);
+    var count: usize = 0;
+    for (s.data.runtimes) |rt| {
+        const rid = m.protocol.canonicalRuntimeId(m.fallback(rt.ID, rt.Name));
+        const models = rt.Models orelse &.{};
+        if (models.len > 0) count += 1 + models.len;
+        if (m.equal(rid, value.provider)) for (models) |model| if (m.equal(model.id, value.model)) {
+            display = m.fallback(model.name, model.id);
+            break;
+        };
+    }
+    const hit = try c.control(key, anchor, true);
+    try c.border(anchor, anchor.h / 2, if (hit.hovered) c.palette.surface_hover else glassTint(c.palette, 0.64, 0.48), rim(c.palette), 1);
+    if (value.provider.len > 0) try c.runtimeBrand(value.provider, rect(anchor.x + 9, anchor.y + (anchor.h - 14) / 2, 14, 14), null) else try c.icon(.sparkles, rect(anchor.x + 9, anchor.y + (anchor.h - 14) / 2, 14, 14), c.palette.icon_muted);
+    const caption = if (allow_effort and value.effort.len > 0) try p.f.fmt("{s} · {s}", .{ display, @import("thinking_level.zig").label(s, value.effort) }) else display;
+    try c.labelWeight(anchor.inset(.{ .left = 28, .right = 22 }), caption, 12, w.numericWeight(540), c.palette.text, false);
+    try c.icon(.chevron_down, rect(anchor.right() - 18, anchor.y + (anchor.h - 12) / 2, 12, 12), c.palette.text_subtle);
+    if (hit.clicked) {
+        s.menu = if (s.menu == key) null else key;
+        s.settings_model_scroll = .{};
+        try (try s.editor(w.childId(key, m.id("model.search")), "", false)).setText("");
+        c.requestFrame();
+    }
+    const popup = w.childId(key, m.id("model.picker"));
+    if (s.menu != key and !w.popoverMounted(c, popup)) return null;
+    var menu = ModelMenu{ .frame = p.f, .key = key, .selected = value, .allow_effort = allow_effort, .open = s.menu == key };
+    const old = c.user_data;
+    c.user_data = &menu;
+    defer c.user_data = old;
+    _ = try w.popover(c, popup, anchor, .{ .w = 340, .h = @min(420, 86 + num(count) * 32 + @as(f32, if (allow_effort) 57 else 0)), .align_end = true }, &menu.open, ModelMenu.paint);
+    if (!menu.open and s.menu == key) s.menu = null;
+    return menu.result;
+}
+pub fn pickerReset(c: *w.UiContext, key: u64, r: Rect, label: m.Str) !bool {
+    const hit = try c.control(key, r, true);
+    try c.border(r, 13, if (hit.hovered) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
+    try c.icon(.rotate_ccw, rect(r.x + 8, r.y + (r.h - 11) / 2, 11, 11), c.palette.icon_muted);
+    try c.labelWeight(r.inset(.{ .left = 20, .right = 5 }), label, 11, w.numericWeight(520), c.palette.text_muted, true);
+    return hit.clicked;
 }
 pub fn button(f: *m.Frame, key: u64, r: Rect, label: m.Str, variant: w.ButtonVariant, action: m.SettingsAction) !void {
     if (!r.intersect(f.c.layer.clip).isEmpty() and (try w.button(f.c, key, r, .{ .label = label, .variant = variant })).clicked) try f.emit(action);
@@ -267,6 +440,30 @@ fn scrollbarThumbColor(pal: ui.theme.Palette, state: f32) w.Color {
 }
 /// The pane owns wheel routing and clipping for every child, including editors.
 /// Store the measured height for the next input frame; tabs keep separate offsets.
+pub const PageSlide = struct {
+    first: usize,
+    clips: usize,
+    delta: f32,
+    pub fn begin(c: *w.UiContext, key: u64, selection: usize, distance: f32, duration: f64) !PageSlide {
+        const mem = try c.memory(key);
+        if (!mem.flag) {
+            mem.flag = true;
+            mem.index = selection;
+            mem.tween = .init(1, 1, 0, .easeOutCubic);
+        } else if (mem.index != selection) {
+            mem.scalar = if (selection > mem.index) 1 else -1;
+            mem.index = selection;
+            mem.tween = .init(0, 1, duration, .easeOutCubic);
+        }
+        const tw = &mem.tween.?;
+        if (c.scheduler.reduce_motion or c.instant_transition) tw.snap() else if (!c.paused() and tw.step(c.dt)) c.animate();
+        return .{ .first = c.scene.items.items.len, .clips = c.scene.clips.items.len, .delta = (1 - @as(f32, @floatCast(tw.value))) * mem.scalar * distance * c.scale };
+    }
+    pub fn finish(slide: PageSlide, c: *w.UiContext) void {
+        if (slide.delta != 0) c.scene.applyPoseAndOpacity(slide.first, slide.clips, slide.delta, 0, 1, 1, 0, 0, 1);
+    }
+};
+
 pub const Pane = struct {
     f: *m.Frame,
     view: Rect,
@@ -344,7 +541,7 @@ pub const Pane = struct {
         const y = p.view.y + 4 + (track - h) * p.scroll.offset / (p.scroll.height - p.view.h);
         try c.region(key, rect(p.view.right() - 10, p.view.y, 10, p.view.h), false, .grab);
         const target: f64 = if (c.pressed == key) 1.0 else if (c.hovered == key) 0.5 else 0.0;
-        const t = try c.tweenFade(w.childId(key, 777), target, 0.15, .softEase);
+        const t = try c.tween(w.childId(key, 777), target, 0.15, .softEase);
         try c.box(rect(p.view.right() - 6, y, 4, h), 2, scrollbarThumbColor(c.palette, t));
     }
     pub fn row(p: *Pane, height: f32) Rect {
@@ -371,18 +568,17 @@ pub const Pane = struct {
             try c.runtimeBrand(rid, rect(r.x, r.y + 2, 18, 18), null);
             r = r.inset(.{ .left = 24 });
         }
-        try c.labelWeight(r, text, 12, .semibold, c.palette.text_subtle, false);
+        try c.labelWeight(r, text, 12, w.numericWeight(620), c.palette.text_subtle, false);
     }
     pub fn beginSection(p: *Pane) !void {
         try p.endSection();
         p.group = .{ .outer = rect(p.body.x, p.y, p.body.w, 0), .first_item = p.f.c.scene.items.items.len };
         p.body = p.body.inset(.symmetric(16, 0));
-        p.y += 6;
     }
     pub fn endSection(p: *Pane) !void {
         const g = p.group orelse return;
         const c = p.f.c;
-        const card = rect(g.outer.x, g.outer.y, g.outer.w, p.y - g.outer.y + 4);
+        const card = rect(g.outer.x, g.outer.y, g.outer.w, p.y - g.outer.y);
         if (!card.intersect(p.view).isEmpty()) {
             // The final row determines the height. Move the card's paint commands
             // behind its children without measuring twice or replaying input.
@@ -397,7 +593,7 @@ pub const Pane = struct {
         p.group = null;
     }
     pub fn note(p: *Pane, text: m.Str) !void {
-        try p.f.c.label(p.row(26), text, 13, p.f.c.palette.text_muted, false);
+        try p.f.c.label(p.row(26), text, 12, p.f.c.palette.text_muted, false);
     }
     /// A flat group already supplies the 16-DIP horizontal inset. Stack the control
     /// below both labels when reserving its natural width leaves too little text space.
@@ -405,19 +601,21 @@ pub const Pane = struct {
         const c = p.f.c;
         const stacked = p.body.w < width + 140;
         const cw = @min(p.body.w, width);
-        const tw = if (stacked) p.body.w else p.body.w - cw - 16;
+        const tw = if (stacked) p.body.w else p.body.w - cw - 18;
         var lines = try c.text.layoutLines(c.temp(), desc, .{ .px = 12 * c.scale }, @max(1, tw * c.scale), .word, false);
         defer lines.deinit();
-        const th = 19 + (if (desc.len > 0) 3 + lines.metrics.height / c.scale else 0);
+        lines.line_height = 12 * 1.45 * c.scale;
+        const th = 19 + (if (desc.len > 0) 3 + num(lines.metrics.line_count) * 12 * 1.45 else 0);
         const h = if (stacked) th + 8 + height else @max(th, height);
-        const row_rect = p.spacedRow(h + 22, 0);
-        const y = row_rect.y + 11 + (if (stacked) 0 else (h - th) / 2);
+        const pad_y = 13;
+        const row_rect = p.spacedRow(h + 2 * pad_y, 0);
+        const y = row_rect.y + pad_y + (if (stacked) 0 else (h - th) / 2);
         if (!row_rect.intersect(p.view).isEmpty()) {
-            try c.labelWeight(rect(row_rect.x, y, tw, 19), title, 13.5, .medium, c.palette.text, false);
+            try c.labelWeight(rect(row_rect.x, y, tw, 19), title, 13.5, w.numericWeight(560), c.palette.text, false);
             if (desc.len > 0) try lines.emitGlyphs(c.scene, row_rect.x * c.scale, (y + 22) * c.scale, c.palette.text_muted);
-            if (divider) try w.divider(c, rect(row_rect.x, row_rect.bottom() - 1 / c.scale, row_rect.w, 1 / c.scale), false);
+            if (divider) try w.divider(c, rect(row_rect.x - 16, row_rect.bottom() - 1, row_rect.w + 32, 1), false);
         }
-        return rect(row_rect.right() - cw, row_rect.y + 11 + (if (stacked) th + 8 else (h - height) / 2), cw, height);
+        return rect(row_rect.right() - cw, row_rect.y + pad_y + (if (stacked) th + 8 else (h - height) / 2), cw, height);
     }
     pub fn field(p: *Pane, text: m.Str) !Rect {
         const stacked = p.body.w < 320;
@@ -428,7 +626,7 @@ pub const Pane = struct {
         }
         const label_width = @min(220, r.w * 0.42);
         const label = rect(r.x, r.y, if (stacked) r.w else label_width - 6, if (stacked) 25 else r.h);
-        try p.f.c.label(label, text, 14, p.f.c.palette.text, false);
+        try p.f.c.labelWeight(label, text, 13, .medium, p.f.c.palette.text, false);
         const width = @min(216, if (stacked) r.w else r.w - label_width);
         return rect(r.right() - width, if (stacked) r.y + 28 else r.y, width, 34);
     }
@@ -454,7 +652,7 @@ pub const Pane = struct {
     }
     pub fn toggleAt(p: *Pane, key: u64, r: Rect, value: bool) !?bool {
         if (r.intersect(p.view).isEmpty()) return null;
-        const res = try w.switchToggle(p.f.c, key, rect(r.right() - 44, r.y + (r.h - 24) / 2, 44, 24), value);
+        const res = try w.switchToggle(p.f.c, key, rect(r.right() - 32, r.y + (r.h - 18) / 2, 32, 18), value);
         return if (res.changed) res.checked else null;
     }
     pub fn percent(p: *Pane, key: u64, text: m.Str, value: i32) !?u8 {
@@ -476,12 +674,12 @@ pub const Pane = struct {
         return if (res.changed and percent_value != value) percent_value else null;
     }
     pub fn pair(p: *Pane, text: m.Str, value: m.Str) !void {
-        try p.f.c.labelStyled(try p.field(text), value, .{ .px = 14, .color = p.f.c.palette.text_muted, .align_x = .right });
+        try p.f.c.labelStyled(try p.field(text), value, .{ .px = 12.5, .color = p.f.c.palette.text_muted, .align_x = .right });
     }
     pub fn edit(p: *Pane, key: u64, label: m.Str, initial: m.Str, placeholder: m.Str) !*m.Editor {
         const e = try p.f.s.editor(key, initial, false);
         const r = try p.field(label);
-        if (!r.intersect(p.view).isEmpty()) _ = try w.textInput(p.f.c, key, r, e, .{ .placeholder = placeholder });
+        if (!r.intersect(p.view).isEmpty()) _ = try w.textInput(p.f.c, key, r, e, .{ .placeholder = placeholder, .font = .{ .px = 12.5 } });
         return e;
     }
 };

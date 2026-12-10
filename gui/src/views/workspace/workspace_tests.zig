@@ -38,6 +38,16 @@ const Fixture = struct {
     t: *Tester,
     state: ws.WorkspaceState,
     events: std.ArrayList(Event) = .empty,
+    reopened: ?i64 = null,
+    remembered: ?ws.BrowserPermissionReply = null,
+    fn reopenIssue(ptr: ?*anyopaque, number: i64) void {
+        const f: *Fixture = @ptrCast(@alignCast(ptr.?));
+        f.reopened = number;
+    }
+    fn rememberMedia(ptr: ?*anyopaque, grant: ws.BrowserPermissionReply) void {
+        const f: *Fixture = @ptrCast(@alignCast(ptr.?));
+        f.remembered = grant;
+    }
 
     fn init(initial_tab: ws.WorkspaceTab) !*Fixture {
         const f = try a.create(Fixture);
@@ -186,7 +196,30 @@ const Fixture = struct {
         try f.t.advance(16);
     }
     fn tab(f: *Fixture, next: ws.WorkspaceTab) !void {
-        try f.click(w.childId(ws.tabs_id, @backingInt(next)));
+        const key = w.childId(ws.tabs_id, @backingInt(next));
+        if (f.region(key)) |row| {
+            if (!row.isEmpty()) {
+                try f.click(key);
+                try f.t.advance(212);
+                return;
+            }
+        } else |_| {}
+        try f.click(ws.launcher_id);
+        const index: usize = switch (next) {
+            .files => 0,
+            .changes => 1,
+            .github => 2,
+            .browser => 4,
+            .runs => 5,
+            .handoffs => 6,
+            .terminal => 7,
+            .git_log => 8,
+        };
+        try f.t.wheel(100, 300, if (index >= 5) 580 else -580);
+        try f.t.frame();
+        try f.click(w.childId(ws.launcher_menu_id, index));
+        try f.t.frame();
+        try f.t.advance(212);
         try eq(next, f.state.tab);
     }
     fn checkAdapter(f: *Fixture) !void {
@@ -295,6 +328,8 @@ test "Files, syntax highlighting & Unified/Split Diff" {
     try expect(coverage(f, zig_pixels, r, p.info, 10) > 8);
     try expect(coverage(f, zig_pixels, r, p.success, 10) > 8);
     try expect(coverage(f, zig_pixels, r, p.warning, 10) > 1);
+    try f.click(files.ids.files_back);
+    try f.t.frame();
     try f.click(treeId("src"));
     try t.frame();
     try std.testing.expectError(error.MissingRegion, f.region(treeId("src/math.go")));
@@ -310,6 +345,7 @@ test "Files, syntax highlighting & Unified/Split Diff" {
     try t.frame();
     try t.wheel(r.x + 9, r.y + 18, 21 * 21);
     try t.frame();
+    try t.advance(281);
     const go_pixels = try t.readbackBGRA(a);
     defer a.free(go_pixels);
     const mid = w.rect(r.x, r.y + 20, r.w, 40);
@@ -400,11 +436,28 @@ test "Git Log & GitHub PR views" {
     try eq(@as(i64, 73), (try f.last(.github_approve_pr)).number);
     try f.click(git.ids.merge);
     try eq(@as(i64, 73), (try f.last(.github_merge_pr)).number);
-    try f.click(w.childId(git.ids.hub_tabs, 1));
+    try f.click(git.ids.detail_back);
+    try t.frame();
+    try f.click(ws.launcher_id);
+    try t.frame();
+    try f.click(w.childId(ws.launcher_menu_id, 3));
+    try t.frame();
     try f.click(git.itemId(.{ .kind = .issues, .number = 73 }));
     try t.frame();
-    try f.click(git.ids.close);
+    try f.click(git.ids.issue_more);
+    try f.click(w.childId(git.ids.issue_menu, 0));
     try eq(@as(i64, 73), (try f.last(.github_close)).number);
+    s.issues = &.{.{ .number = 73, .title = "Closed issue", .status = .closed }};
+    s.hub_state = .closed;
+    s.reopen_issue = Fixture.reopenIssue;
+    try t.frame();
+    try f.click(git.ids.issue_more);
+    try f.click(w.childId(git.ids.issue_menu, 0));
+    try eq(@as(i64, 73), f.reopened.?);
+    try f.click(git.ids.detail_back);
+    try t.frame();
+    try f.click(w.childId(ws.tabs_id, @backingInt(ws.WorkspaceTab.github)));
+    try t.frame();
     try f.click(w.childId(git.ids.hub_tabs, 2));
     try f.click(git.itemId(.{ .kind = .checks, .number = 906 }));
     try f.settle();
@@ -539,6 +592,8 @@ test "live Ghostty and RTX 5070 transparent terminal, cursor override and UTF-8 
     try s.feed("\x1b[H\x1b[3m界e\u{301}Z\x1b[0m\r\nNext\x1b[3;3H\x1b[6 q");
     try t.frame();
     const blank = term.cellRect(s, 12, 5, 1);
+    _ = t.ctx.layout.setFocus(term.viewport_id);
+    try t.frame();
     const original = try t.readbackBGRA(a);
     defer a.free(original);
     const under = sampledColor(f, original, blank.x + 3, blank.y + 3);
@@ -667,6 +722,14 @@ test "LIVE Windows SHM -> Vulkan RTX 5070 Browser" {
     try eq(first_revision + 1, resources.textures.get(handle).?.revision);
     try eq(@as(u32, 0), t.lastStats().draw_calls);
     try expectFrame(f, second);
+    try fillSlot(&writer, 1, second);
+    event.frame_id = 14;
+    try s.publish(t.ctx, &reader, event, f.state.sink);
+    try expect(!t.frameRequested());
+    try eq(@as(u64, 14), (try f.last(.browser_frame_read)).id);
+    try t.frame();
+    try eq(first_revision + 1, resources.textures.get(handle).?.revision);
+    try eq(ui.scene.Mode.unchanged, t.mode);
     const v = s.viewport;
     try t.click(v.x + 17, v.y + 26);
     try t.wheel(v.x + 17, v.y + 26, 40);
@@ -698,7 +761,11 @@ test "LIVE Windows SHM -> Vulkan RTX 5070 Browser" {
     try strings("diff", (try f.last(.browser_find)).text());
     try f.click(browser.tabId(52));
     try eq(@as(u64, 52), (try f.last(.browser_select_tab)).id);
-    try f.click(browser.new_tab_id);
+    try f.click(ws.launcher_id);
+    try t.wheel(100, 300, 500);
+    try t.frame();
+    try f.click(w.childId(ws.launcher_menu_id, 4));
+    try t.frame();
     _ = try f.last(.browser_new_tab);
     try f.click(browser.closeId(52));
     try eq(@as(u64, 52), (try f.last(.browser_close_tab)).id);
@@ -737,16 +804,20 @@ test "Files breadcrumb, Markdown preview toggle, image preview, unsaved guard & 
     try t.frame();
     try expect(s.dirty());
     f.events.clearRetainingCapacity();
+    try f.click(files.ids.files_back);
+    try f.t.frame();
     try f.click(treeId("docs/notes.txt"));
     try t.frame();
     try expect(s.pending_open_path != null);
     try strings("docs/notes.txt", s.pending_open_path.?);
-    try std.testing.expectError(error.MissingAction, f.last(.open_file));
+    for (f.events.items) |event| try expect(event.tag != .open_file);
     // Cancel unsaved prompt
     try f.click(files.ids.unsaved_cancel);
     try t.frame();
     try expect(s.pending_open_path == null);
     // Trigger again and choose Save & Switch
+    try f.click(files.ids.files_back);
+    try f.t.frame();
     try f.click(treeId("docs/notes.txt"));
     try t.frame();
     try f.click(files.ids.unsaved_save);
@@ -779,8 +850,11 @@ test "Files breadcrumb, Markdown preview toggle, image preview, unsaved guard & 
     }};
     try f.click(ws.launcher_id);
     try expect(f.state.launcher_open);
-    try f.click(w.childId(ws.launcher_menu_id, 1)); // Handoffs & Tasks
+    try t.wheel(100, 300, 580);
+    try t.frame();
+    try f.click(w.childId(ws.launcher_menu_id, 6));
     try eq(ws.WorkspaceTab.handoffs, f.state.tab);
+    try t.frame();
     try f.click(w.childId(std.hash.Wyhash.hash(0, "ws.task.accept"), 0));
     try strings("task-1", (try f.last(.task_accept)).text());
     try f.click(w.childId(std.hash.Wyhash.hash(0, "ws.finding"), 0));
@@ -911,6 +985,9 @@ test "GitHub full PR detail tabs, ReviewThreads, CI Fix with Agent, Watch & Crea
     try f.click(w.childId(git.ids.pr_detail_tabs, 2));
     try f.click(w.childId(std.hash.Wyhash.hash(0, "workspace.git.pr.file"), 0));
     try strings("src/graph.zig", (try f.last(.open_file)).text());
+    // Return from the full-width detail before opening the list action.
+    try f.click(git.ids.detail_back);
+    try f.t.frame();
     // Create PR form
     try f.click(git.ids.new_pr);
     try f.click(git.ids.pr_title);
@@ -958,14 +1035,23 @@ test "Terminal split/zoom/bracketed-paste & Browser engine banner, New Tab, dial
     bs.engine.status = "not_installed";
     bs.bookmarks = &.{.{ .title = "Docs", .url = "https://ziglang.org" }};
     bs.tabs = &.{.{
-        .snapshot = .{ .tab_id = 7, .url = "about:blank", .title = "New Tab" },
+        .snapshot = .{ .tab_id = 7, .url = "about:blank", .title = "New Tab", .agent_driven = true },
         .pending_dialog = .{ .id = 101, .kind = "prompt", .origin = "https://app.local", .message = "Token?", .default_text = "abc" },
-        .pending_permission = .{ .id = 202, .origin = "https://app.local", .kinds = &.{"camera"} },
+        .pending_permission = .{ .id = 202, .is_media = true, .origin = "https://app.local", .kinds = &.{"camera"} },
     }};
     bs.active_tab = 7;
     try bf.t.frame();
     try bf.click(browser.engine_action_id);
     try strings("install", (try bf.last(.browser_engine_action)).text());
+    try bf.click(w.childId(browser.dialog_ok_id, 0));
+    try bf.click(w.childId(browser.perm_allow_id, 0));
+    try bf.click(browser.dialog_input_id);
+    try bf.t.keyDown(.enter, .{});
+    try bf.t.frame();
+    for (bf.events.items) |ev| try expect(ev.tag != .browser_dialog_reply and ev.tag != .browser_permission_reply);
+    try bf.t.advance(435); // 499 ms since both prompts appeared
+    _ = try bf.region(w.childId(browser.dialog_ok_id, 0));
+    try bf.t.advance(1);
     try bf.click(browser.dialog_ok_id);
     const dlg = try bf.last(.browser_dialog_reply);
     try eq(@as(u64, 101), dlg.id);
@@ -975,9 +1061,251 @@ test "Terminal split/zoom/bracketed-paste & Browser engine banner, New Tab, dial
     const perm = try bf.last(.browser_permission_reply);
     try eq(@as(u64, 202), perm.id);
     try eq(@as(i64, 1), perm.number);
+    bs.remember_media = Fixture.rememberMedia;
+    var media_tab = bs.tabs[0];
+    media_tab.pending_permission.?.top_origin = "https://app.local";
+    bs.tabs = (&media_tab)[0..1];
+    try bf.t.frame();
+    try std.testing.expectError(error.MissingRegion, bf.region(browser.perm_remember_id));
+    media_tab.snapshot.agent_driven = false;
+    media_tab.snapshot.context.kind = "private";
+    try bf.t.frame();
+    try std.testing.expectError(error.MissingRegion, bf.region(browser.perm_remember_id));
+    media_tab.snapshot.context.kind = "normal";
+    media_tab.pending_permission.?.top_origin = "https://another.local";
+    try bf.t.frame();
+    try std.testing.expectError(error.MissingRegion, bf.region(browser.perm_remember_id));
+    media_tab.pending_permission.?.top_origin = "https://app.local";
+    media_tab.pending_permission.?.id = 203;
+    try bf.t.frame();
+    try bf.click(w.childId(browser.perm_remember_id, 0));
+    try expect(bf.remembered == null);
+    try bf.t.advance(500);
+    try bf.click(browser.perm_remember_id);
+    try eq(@as(u64, 203), bf.remembered.?.request_id);
+    try eq(@as(u64, 7), bf.remembered.?.tab_id);
+    try expect(bf.remembered.?.allow);
+    try expect(bf.remembered.?.persist);
     // Site info popover -> Clear Cache & Cookies
     try bf.click(browser.site_info_id);
     try bf.click(browser.clear_all_data_id);
     const clr = try bf.last(.browser_clear_data);
     try eq(@as(i64, 3), clr.number);
+}
+
+test "Files and changes navigate full-width at narrow and wide sizes" {
+    const f = try Fixture.init(.files);
+    defer f.deinit();
+    const t = f.t;
+    const Panel = struct {
+        width: f32 = 719,
+        state: *ws.WorkspaceState,
+        fn paint(c: *w.UiContext, bounds: w.Rect) !void {
+            const panel: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            try ws.paint(c, w.rect(bounds.x, bounds.y, panel.width, bounds.h), panel.state);
+        }
+    };
+    var panel = Panel{ .state = &f.state };
+    t.setView(Panel.paint, &panel);
+    const s = &f.state.files;
+    s.nodes = &.{.{ .Path = "docs/note.md" }};
+    try s.loadDocument(.{ .Path = "docs/note.md", .Text = "A **bold** *italic* [link](https://example.com) and `code`." });
+    try t.frame();
+    const preview = try f.region(files.ids.md_scroll);
+    try eq(@as(f32, 719), preview.w);
+    try std.testing.expectError(error.MissingRegion, f.region(files.ids.tree));
+    try f.click(files.ids.md_toggle);
+    try t.frame();
+    try f.click(files.ids.editor);
+    try t.textInput("edited ");
+    try t.frame();
+    try expect(s.dirty());
+    try f.click(files.ids.files_back);
+    try t.frame();
+    try eq(@as(f32, 719), (try f.region(files.ids.tree)).w);
+    try t.advance(4);
+    try expect(t.frameRequested());
+    try f.click(treeId("docs/note.md"));
+    try t.frame();
+    try expect(s.dirty());
+    try eq(@as(f32, 719), (try f.region(files.ids.editor)).w);
+    try s.diff.setPatch(patch_text);
+    f.state.tab = .changes;
+    try t.frame();
+    try eq(@as(f32, 719), (try f.region(files.ids.diff)).w);
+    try f.click(files.ids.changes_back);
+    try t.frame();
+    try eq(@as(f32, 719), (try f.region(files.ids.changes)).w);
+    try t.moveMouse(0, 0);
+    try t.advance(350);
+    s.refreshing = true;
+    try t.frame();
+    try expect(t.frameRequested() and t.ctx.next_wake_at == 0);
+    t.ctx.scheduler.window_focused = false;
+    try t.advance(4);
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
+    t.ctx.scheduler.window_focused = true;
+    t.ctx.scheduler.reduce_motion = true;
+    try t.advance(4);
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
+    t.ctx.scheduler.reduce_motion = false;
+    s.refreshing = false;
+    try t.advance(4);
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
+    try f.click(std.hash.Wyhash.hash(files.ids.changes, "src/math.go"));
+    try t.frame();
+    try f.click(w.childId(files.ids.layout, 1));
+    try expect(s.split);
+    panel.width = 720;
+    try t.frame();
+    try eq(@as(f32, 720), (try f.region(files.ids.diff)).w);
+    _ = try f.region(files.ids.changes_back);
+    try std.testing.expectError(error.MissingRegion, f.region(files.ids.changes));
+}
+
+test "Markdown preview shapes styled glyphs and wraps at body leading" {
+    const preview = @import("markdown_preview.zig");
+    const t = try Tester.init(a, 480, 120, false);
+    defer t.deinit();
+    const c = t.ctx;
+    try c.beginFrame(480, 120, 1, 0);
+    const raw = "**Bold** *italic* `x` [link](https://example.com)";
+    const area = w.rect(0, 0, 480, 120);
+    const h = try preview.paintSnippet(c, area, 0, raw, .en);
+    try std.testing.expectApproxEqAbs(@as(f32, 13.5 * 1.68 + 8), h, 0.001);
+    const actual_count = c.scene.items.items.len;
+    try eq(c.palette.code_bg, c.scene.items.items[0].i.color);
+    var expected = try c.text.shapeInline(&.{
+        .{ .text = "Bold", .spec = .{ .px = 13.5, .weight = .bold } },
+        .{ .text = " ", .spec = .{ .px = 13.5 } },
+        .{ .text = "italic", .spec = .{ .px = 13.5, .italic = true } },
+        .{ .text = " ", .spec = .{ .px = 13.5 } },
+        .{ .text = "x", .spec = .{ .px = 13.5, .mono = true }, .color = c.palette.inline_code_fg },
+        .{ .text = " ", .spec = .{ .px = 13.5 } },
+        .{ .text = "link", .spec = .{ .px = 13.5 }, .color = c.palette.accent },
+    });
+    defer expected.deinit();
+    try expected.emit(c.scene, 0, 15, c.palette.text);
+    const items = c.scene.items.items;
+    try eq(actual_count - 1, items.len - actual_count);
+    for (items[1..actual_count], items[actual_count..]) |actual, glyph| {
+        try eq(glyph.i.uv, actual.i.uv);
+        try eq(glyph.i.color, actual.i.color);
+    }
+    const narrow_h = try preview.paintSnippet(c, w.rect(0, 0, 60, 120), 0, raw, .en);
+    try expect(narrow_h > h);
+    const lines = (narrow_h - 8) / (13.5 * 1.68);
+    try std.testing.expectApproxEqAbs(@round(lines), lines, 0.001);
+}
+
+test "terminal cursor sleeps between blink phases and visually identical daemon ticks" {
+    const f = try Fixture.init(.terminal);
+    defer f.deinit();
+    const t = f.t;
+    const s = &f.state.terminal;
+    s.open(testGhosttyLib()) catch |err| if (builtin.os.tag != .windows and err == error.LibraryNotFound) return error.SkipZigTest else return err;
+    try t.frame();
+    try expect(try s.feedChanged("\x1b[Hhello"));
+    try expect(!try s.feedChanged("\x1b[Hhello"));
+    try expect(!try s.feedChanged(""));
+    try t.frame();
+    try eq(@as(f64, 0), t.ctx.next_wake_at);
+    try expect(t.ctx.layout.setFocus(term.viewport_id));
+    try t.frame();
+    try std.testing.expectApproxEqAbs(@as(f64, 0.530), t.ctx.next_wake_at - t.ctx.now, 0.00001);
+    try eq(@as(u32, 0), t.ctx.animationRate());
+    try expect(!t.ctx.requested);
+    try t.advance(530);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.530), t.ctx.next_wake_at - t.ctx.now, 0.00001);
+    try s.preedit.appendSlice(s.allocator, "測");
+    try t.frame();
+    try eq(@as(f64, 0), t.ctx.next_wake_at);
+    const caret = term.cellRect(s, 5, 0, 1);
+    const pixels = try t.readbackBGRA(a);
+    defer a.free(pixels);
+    try expect(coverage(f, pixels, w.rect(caret.x, caret.bottom() - 2, caret.w, 1), t.ctx.palette.terminal_fg, 10) > 1);
+    s.preedit.clearRetainingCapacity();
+    t.ctx.scheduler.reduce_motion = true;
+    try t.frame();
+    try eq(@as(f64, 0), t.ctx.next_wake_at);
+    t.ctx.scheduler.reduce_motion = false;
+    s.exited = true;
+    try t.frame();
+    try eq(@as(f64, 0), t.ctx.next_wake_at);
+}
+
+test "Mermaid preview switches source, copies the fenced text and opens a zoomed diagram" {
+    const f = try Fixture.init(.files);
+    defer f.deinit();
+    const t = f.t;
+    const raw = "\x60\x60\x60mermaid\nflowchart LR\nA[Files] --> B[Preview]\n\x60\x60\x60\n";
+    try f.state.files.loadDocument(.{ .Path = "diagram.md", .Text = raw });
+    try t.frame();
+    const doc = try f.state.files.md_cache.ensure(raw);
+    const block = doc.blocks[0];
+    try expect(block.is_mermaid);
+    const code = doc.text(block.raw_code);
+    const key = std.hash.Wyhash.hash(block.raw_code.range.start, code);
+    try f.click(w.childId(key, 2));
+    try strings(code, t.clipboard.items);
+    try f.click(w.childId(key, 1));
+    try t.frame();
+    try expect((try t.ctx.memory(key)).flag);
+    try std.testing.expectError(error.MissingRegion, f.region(w.childId(key, 3)));
+    try f.click(w.childId(key, 0));
+    try t.frame();
+    try f.click(w.childId(key, 3));
+    try t.frame();
+    try expect(t.ctx.layout.focus_trap != null);
+    try t.keyDown(.escape, .{});
+    try t.advance(250);
+    try t.advance(250);
+    try expect(!(try t.ctx.memory(w.childId(key, 4))).flag);
+}
+
+test "GitHub photo fills a circular cover crop and settles without a wake" {
+    const f = try Fixture.init(.github);
+    defer f.deinit();
+    const renderer = f.t.ctx.renderer.?;
+    try renderer.begin();
+    var rgba: [32 * 16][4]u8 = undefined;
+    for (&rgba, 0..) |*px, i| px.* = if (i % 32 >= 8 and i % 32 < 24) .{ 36, 215, 71, 255 } else .{ 231, 24, 16, 255 };
+    const texture = try renderer.uploadImage(0, 32, 16, 2, .{ .x = 0, .y = 0, .w = 32, .h = 16 }, std.mem.asBytes(&rgba), 32 * 4);
+    defer renderer.resources.drop(texture) catch {};
+    const git_state = &f.state.git;
+    git_state.avatars = &.{.{ .login = "Ada", .texture = texture, .width = 32, .height = 16 }};
+    git_state.pull_requests = &.{.{ .number = 81, .author = "@ada", .title = "Preview an avatar", .status = .open }};
+    try f.t.frame();
+    const row = try f.region(git.itemId(.{ .kind = .pull_requests, .number = 81 }));
+    const avatar = w.rect(row.x + 74, row.y + 32, 18, 18);
+    const pixels = try f.t.readbackBGRA(a);
+    defer a.free(pixels);
+    try expect(coverage(f, pixels, avatar, ui.theme.rgb(36, 215, 71), 2) > 140);
+    try eq(@as(usize, 0), coverage(f, pixels, avatar, ui.theme.rgb(231, 24, 16), 2));
+    try expect(!std.meta.eql(pixel(f, pixels, avatar.x, avatar.y), pixel(f, pixels, avatar.x + 9, avatar.y + 9)));
+    try f.settle();
+    try eq(@as(f64, 0), f.t.ctx.next_wake_at);
+}
+
+test "workspace dock accepts native horizontal wheel input and counts only open panels" {
+    const f = try Fixture.init(.files);
+    defer f.deinit();
+    const t = f.t;
+    t.width = 354;
+    try t.ctx.renderer.?.resize(t.width, t.height, t.scale);
+    try t.frame();
+    try eq(@as(usize, 1), f.state.panels.items.len);
+    for ([_]ws.WorkspaceTab{ .changes, .runs, .terminal }) |tab| {
+        f.state.tab = tab;
+        try t.frame();
+    }
+    try eq(@as(usize, 4), f.state.panels.items.len);
+    try eq(@as(f32, 32), f.state.dock_bounds.h);
+    const at = ui.platform.Point{ .x = @intFromFloat(f.state.dock_bounds.x + 2), .y = @intFromFloat(f.state.dock_bounds.y + 4) };
+    try expect(f.state.dock_scroll > 0);
+    try expect(f.state.forwardNative(t.ctx, .{ .scroll = .{ .at = at, .dx = -12, .dy = 0 } }));
+    try eq(@as(f32, 0), f.state.dock_scroll);
+    try t.frame();
+    try eq(@as(f32, 28), (try f.region(w.childId(ws.tabs_id, @backingInt(ws.WorkspaceTab.files)))).h);
+    try f.settle();
 }

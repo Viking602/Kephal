@@ -24,24 +24,22 @@ fn restart(d: *D) !void {
     d.restarting = true;
     d.c.requestFrame();
 }
-fn appearance(d: *D, preset: ?root.ui.theme.Preset, dark: ?bool, origin: wb.Point) void {
+fn appearance(d: *D, preset: ?root.ui.theme.Preset, dark: ?bool, origin: ?wb.Point) void {
     if (preset) |v| d.prefs.value.Theme = switch (v) {
         .spring_missive => "spring-missive",
         .nebula => "nebula-glass",
         .graphite => "graphite",
     };
     if (dark) |v| d.prefs.value.Appearance = if (v) "dark" else "light";
+    if (origin == null) d.wave = null;
     d.wave_origin = origin;
     d.changed();
 }
 pub fn setAppearance(d: *D, mode: root.app.prefs.AppearanceMode) void {
     d.prefs.value.Appearance = @tagName(mode);
     d.refreshSystemAppearance();
-    const ptr = d.c.pointer;
-    d.wave_origin = if (ptr.x >= 0 and ptr.y >= 0)
-        ptr
-    else
-        .{ .x = 28, .y = @max(28, d.c.viewport.h - 56) };
+    d.wave_origin = null;
+    d.wave = null;
     d.changed();
 }
 
@@ -53,10 +51,13 @@ fn favorite(d: *D, m: wb.Model, enabled: ?bool) !void {
     const a = d.prefs.arena.allocator();
     if (d.prefs.value.FavoriteModels == null) d.prefs.value.FavoriteModels = .{};
     const map = &d.prefs.value.FavoriteModels.?.map;
-    const key = try std.json.Stringify.valueAlloc(a, m, .{});
-    const set = enabled orelse !(map.get(key) orelse false);
+    const key = try std.json.Stringify.valueAlloc(d.c.temp(), m, .{});
+    const was_set = map.get(key) orelse false;
+    const set = enabled orelse !was_set;
+    if (was_set == set) return;
+    d.catalog.favorites_dirty = true;
     if (set) {
-        try map.put(a, key, true);
+        try map.put(a, try a.dupe(u8, key), true);
         try d.work.compose.favorites.put(d.a, wb.composer.modelKey(m), {});
     } else {
         _ = map.swapRemove(key);
@@ -112,7 +113,15 @@ fn openChatLink(d: *D, url: Str) !void {
 }
 
 pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
-    d.c.requestFrame();
+    switch (action) {
+        .nav_back, .nav_forward => return,
+        .request_mermaid_bitmap, .set_favorite_model, .restart_daemon, .pick_attachments, .copy_text => {},
+        .rename_thread, .archive_thread, .delete_thread, .unarchive_thread, .generate_thread_title, .cancel_run => {},
+        .decide_approval, .answer_ask_user, .refresh_quotas, .checkout_branch, .create_branch, .invoke_plugin_command => {},
+        .set_permission_mode, .set_service_tier, .set_orchestrator, .save_draft, .edit_queued_run, .promote_queued_run => {},
+        .cancel_dag_run, .close_dag_run, .clear_dag_history, .cli_reopen_tab => {},
+        else => d.c.requestFrame(),
+    }
     const pref = &d.prefs.value;
     switch (action) {
         .select_project => |id| try projectSelect(d, id),
@@ -149,7 +158,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .open_command_palette => try d.modal.showPalette(),
         .open_project_picker => try d.modal.showProjectPicker(),
         .toggle_theme_dark => |pt| appearance(d, null, !d.c.palette.dark, pt),
-        .switch_theme_preset => |v| appearance(d, v, null, d.c.pointer),
+        .switch_theme_preset => |v| appearance(d, v, null, null),
         .set_cli_mode => |cli| try d.setCLIMode(cli),
         .cli_spawn => |v| {
             try d.rpc("tern.spawn", .{ .project_id = v.project_id, .agent_kind = v.agent, .initial_prompt = if (v.prompt.len != 0) v.prompt else null });
@@ -301,7 +310,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             try d.rpc("browser.open", .{ .thread_id = d.store.active_thread, .url = url, .focused = true });
         },
         .invoke_host_command => |v| {
-            if (same(v.action, "settings")) try d.settingsTab(.appearance) else if (same(v.action, "clear") or same(v.action, "new")) try workAction(d, .{ .new_thread = d.store.active_project }) else if (same(v.action, "changes")) try workAction(d, .open_changes) else if (same(v.action, "dag")) try d.switchMode(.dag) else if (same(v.action, "board")) try d.switchMode(.board) else if (same(v.action, "hud")) try d.switchMode(.hud) else d.noticeKind(.info, v.action);
+            if (same(v.action, "settings")) try d.settingsTab(.appearance) else if (same(v.action, "refresh_runtimes")) try d.rpc("probe", .{}) else if (same(v.action, "clear") or same(v.action, "new")) try workAction(d, .{ .new_thread = d.store.active_project }) else if (same(v.action, "changes")) try workAction(d, .open_changes) else if (same(v.action, "dag")) try d.switchMode(.dag) else if (same(v.action, "board")) try d.switchMode(.board) else if (same(v.action, "hud")) try d.switchMode(.hud) else d.noticeKind(.info, v.action);
         },
         .request_mermaid_bitmap => |v| {
             // Hybrid sidecar cache lookup: if already cached on disk, populate work.mermaid_bitmaps immediately.
@@ -529,15 +538,21 @@ fn command(d: *D, name: Str) !void {
     } else if (std.meta.stringToEnum(wb.StudioMode, name)) |mode| try workAction(d, .{ .switch_studio_mode = mode });
 }
 pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
-    d.c.requestFrame();
+    switch (action) {
+        .close_settings => if (!d.modal.open) return,
+        .close_palette => if (!d.modal.palette.open) return,
+        .close_project_picker => if (!d.modal.picker.open) return,
+        .set_glass_transparency => |v| if (d.prefs.value.GlassTransparency == v) return,
+        else => {},
+    }
     const pref = &d.prefs.value;
     switch (action) {
         .close_settings => d.modal.open = false,
         .close_palette => d.modal.palette.open = false,
         .close_project_picker => d.modal.picker.open = false,
         .select_tab => |tab| try d.settingsTab(tab),
-        .set_theme_preset => |v| appearance(d, v, null, d.c.pointer),
-        .set_dark_mode => |v| appearance(d, null, v, d.c.pointer),
+        .set_theme_preset => |v| appearance(d, v, null, null),
+        .set_dark_mode => |v| appearance(d, null, v, null),
         .set_glass_transparency => |v| pref.GlassTransparency = v,
         .set_wallpaper => |s| pref.Wallpaper = try d.own(s),
         .choose_wallpaper_file => if (try platform.selectPath(d.a, d.window, .file)) |s| {
@@ -803,6 +818,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .automation_set_enabled => |v| {
             if (pref.AutomationEnabled == null) pref.AutomationEnabled = .{};
             try pref.AutomationEnabled.?.map.put(d.prefs.arena.allocator(), try d.own(v.id), v.enabled);
+            d.catalog.rules_dirty = true;
         },
         .relay_save_config => |cfg| return d.rpc("relay.config", cfg),
         .relay_pair_start => return d.rpc("relay.pair.start", .{}),
@@ -851,7 +867,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             d.modal.palette.open = false;
             switch (target) {
                 .command => |cmd| try command(d, cmd),
-                .theme => |v| appearance(d, v, null, d.c.pointer),
+                .theme => |v| appearance(d, v, null, null),
                 .tab => |tab| try d.settingsTab(tab),
                 .thread => |id| {
                     for (d.modal.data.threads) |t| if (same(id, t.ID)) return d.select(t.ProjectID, id);
@@ -956,6 +972,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .github_watch_pr => |v| d.noticeKind(.info, if (v.watch) d.work.tr("Watching PR updates", "已开启 PR 监听") else d.work.tr("Stopped watching PR", "已取消 PR 监听")),
         .github_close => |v| try d.rpc(if (v.kind == .issues) "github.issue.state" else "github.pr.action", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .Action = "close" }),
+        .github_reopen_issue => |number| try d.rpc("github.issue.state", .{ .ProjectID = pid, .ThreadID = tid, .Number = number, .Action = "reopen" }),
         .terminal_input => |v| {
             if (!d.terminalVisible()) return;
             const enc = std.base64.standard.Encoder;
@@ -1047,7 +1064,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             else => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = @tagName(v.command) }),
         },
         .browser_dialog_reply => |v| try d.rpc("browser.dialog", .{ .tab_id = v.tab_id, .dialog_id = v.dialog_id, .accept = v.accept, .text = v.text }),
-        .browser_permission_reply => |v| try d.rpc("browser.permission", .{ .tab_id = v.tab_id, .request_id = v.request_id, .allow = v.allow }),
+        .browser_permission_reply => |v| try d.rpc("browser.permission", .{ .tab_id = v.tab_id, .id = v.request_id, .allow = v.allow, .persist = v.persist }),
         .browser_pointer, .browser_wheel, .browser_key, .browser_frame_read, .browser_resize => try data.surfaceAction(d, a),
     }
 }
@@ -1104,7 +1121,7 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
         },
         .handoff_open_finding => |v| try workspaceAction(d, .{ .open_file_line = .{ .path = v.file, .line = v.line } }),
         .tern_spawn => |v| try d.rpc("tern.spawn", .{ .project_id = pid, .agent_kind = wb.fallback(d.prefs.value.LastRuntime, "codex"), .parent_id = v.parent_id }),
-        .tern_launch => |v| try d.rpc("tern.spawn", .{ .project_id = pid, .agent_kind = wb.fallback(d.prefs.value.LastRuntime, "codex"), .parent_id = v.parent_id, .extra_args = v.args }),
+        .tern_launch => |v| try d.rpc("tern.spawn", .{ .project_id = pid, .agent_kind = wb.fallback(v.agent_kind, wb.fallback(d.prefs.value.LastRuntime, "codex")), .initial_prompt = if (v.initial_prompt.len > 0) v.initial_prompt else null }),
         .tern_attach => |id| {
             try d.setCLIMode(true);
             try d.setActiveCliBlock(id);

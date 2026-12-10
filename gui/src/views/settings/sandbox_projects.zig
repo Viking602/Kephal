@@ -17,9 +17,19 @@ pub fn projectButtons(f: *m.Frame, r: w.Rect, group: u64) !void {
     const labels = [_]m.Str{ s.local("Import folder", "导入文件夹"), s.local("Create new", "新建项目"), s.local("Clone repo", "克隆仓库") };
     const icons = [_]w.IconId{ .folder_open, .plus, .git_branch };
     const actions = [_]m.SettingsAction{ .project_import, .project_create, .project_clone };
-    for (labels, icons, actions, 0..) |label, icon, action, i| {
-        const col = l.column(r, i, 3, 8);
-        const btn = rect(col.x, col.y + @max(0, (col.h - 30) / 2), col.w, @min(col.h, 30));
+    var widths: [3]f32 = undefined;
+    var total: f32 = 16;
+    for (labels, icons, &widths) |label, icon, *width| {
+        width.* = try l.buttonWidth(c, label, icon);
+        total += width.*;
+    }
+    var x = r.x;
+    for (labels, icons, actions, widths, 0..) |label, icon, action, width, i| {
+        const btn = if (total <= r.w)
+            rect(x, r.y + (r.h - 28) / 2, width, 28)
+        else
+            l.column(rect(r.x, r.y + (r.h - 28) / 2, r.w, 28), i, 3, 8);
+        x += width + 8;
         const clicked = if (i == 0)
             try l.accentButton(c, w.childId(group, i), btn, label, icon, true)
         else
@@ -76,7 +86,9 @@ fn paintProjectBadge(c: *w.UiContext, r: w.Rect, project: pcol.Project) !void {
         try c.icon(symbolIcon(ic.name), l.centered(r, r.w * 0.56, r.h * 0.56), fg);
     } else {
         const src = m.fallback(ic.text, m.fallback(project.Name, "P"));
-        const mono = src[0..@min(src.len, 2)];
+        const name = std.unicode.Utf8View.init(src) catch return;
+        var letters = name.iterator();
+        const mono = letters.peek(2);
         try c.labelWeight(r, mono, r.h * 0.44, .bold, fg, true);
     }
 }
@@ -153,7 +165,7 @@ fn projectIconPopoverBody(c: *w.UiContext, r: w.Rect) !void {
         y += 20;
         const txt_key = m.keyed(id("proj.icon.text"), proj.ID);
         const ed = try s.editor(txt_key, cur.text, false);
-        const inp = try w.textInput(c, txt_key, rect(inner.x, y, inner.w - 68, 30), ed, .{ .placeholder = "KP" });
+        const inp = try w.textInput(c, txt_key, rect(inner.x, y, inner.w - 68, 30), ed, .{ .placeholder = "KP", .font = .{ .px = 12.5 } });
         const apply_btn = try l.accentButton(c, id("proj.icon.apply"), rect(inner.right() - 62, y + 1, 62, 28), s.local("Apply", "应用"), null, true);
         if (inp.submitted or apply_btn) {
             var next = cur;
@@ -171,19 +183,56 @@ fn projectIconPopoverBody(c: *w.UiContext, r: w.Rect) !void {
     }
 }
 
+fn projectScopes(c: *w.UiContext, r: w.Rect) !void {
+    const f = m.Frame.get(c);
+    const s = f.s;
+    var inner = r.inset(.all(10));
+    var q: m.Str = "";
+    if (s.data.projects.len > 3) {
+        const key = id("project.scope.query");
+        const ed = try s.editor(key, "", false);
+        if (c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = key;
+        const result = try w.textInput(c, key, rect(inner.x, inner.y, inner.w, 36), ed, .{ .placeholder = s.local("Search projects…", "搜索项目…"), .font = .{ .px = 13 } });
+        if (result.changed) s.project_scope_scroll.offset = 0;
+        q = ed.text();
+        inner = inner.inset(.{ .top = 42 });
+    }
+    var list = try Pane.begin(f, inner, inner.w, id("project.scope.list"), &s.project_scope_scroll);
+    defer list.restore();
+    for (s.data.projects) |pr| {
+        if (!matches(pr.Name, q) and !matches(pr.Path, q)) continue;
+        const key = m.keyed(id("project"), pr.ID);
+        const row = list.spacedRow(36, 0);
+        if (row.intersect(inner).isEmpty()) continue;
+        const hit = try c.control(w.childId(key, 10), row, true);
+        if (hit.hovered or s.selected_project == key) try c.box(row, 8, c.palette.surface_hover);
+        try paintProjectBadge(c, rect(row.x + 4, row.y + 6, 24, 24), pr);
+        try c.labelWeight(row.inset(.{ .left = 36 }), m.fallback(pr.Name, pr.Path), 13, .medium, c.palette.text, false);
+        if (hit.clicked) {
+            s.selected_project = key;
+            s.project_scope_open = false;
+            s.project_icon_pop_open = false;
+            s.project_confirm_delete = null;
+            c.requestFrame();
+        }
+    }
+    try list.finish();
+}
+
 pub fn paintProjects(p: *Pane) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
-    try p.section(s.local("Add a project", "添加项目"));
-    _ = try p.edit(id("clone.url"), s.local("Repository URL", "Git 仓库地址"), "", "https://");
-    try projectButtons(f, p.row(36), id("project.actions"));
-
     if (s.data.projects.len == 0) {
-        try p.note(s.local("No projects yet", "暂无项目"));
+        const card = p.row(164);
+        try l.glassCard(c, card);
+        const tile = rect(card.x + (card.w - 40) / 2, card.y + 18, 40, 40);
+        try c.box(tile, 10, c.palette.accent_surface);
+        try c.icon(.folder, l.centered(tile, 20, 20), c.palette.accent);
+        try c.labelWeight(rect(card.x, tile.bottom() + 8, card.w, 22), s.local("No projects yet", "暂无项目"), 14, .semibold, c.palette.text, true);
+        if (try l.glassButton(c, id("projects.add"), l.centered(rect(card.x, tile.bottom() + 40, card.w, 32), 136, 28), s.local("Add project", "添加项目"), .plus, true)) try s.showProjectPicker();
         return;
     }
-
     // Active project selector strip (when multiple projects exist)
     var active = s.data.projects[0];
     if (s.selected_project) |sel_key| {
@@ -192,41 +241,15 @@ pub fn paintProjects(p: *Pane) !void {
             break;
         };
     }
-    try p.section(s.local("Manage projects", "管理项目"));
-    for (s.data.projects, 0..) |project, pi| {
-        const key = m.keyed(id("project"), project.ID);
-        const is_sel = m.equal(project.ID, active.ID);
-        const row = p.row(44);
-        if (!row.intersect(p.view).isEmpty()) {
-            const act = try c.control(w.childId(key, 10), row, true);
-            if (is_sel) try ui.glass.paintLiquidActivePill(c, row, 10, 1) else if (act.hovered) try l.hoverGlass(c, row, 10);
-            var badge_right = row.right() - 8;
-            if (project.Archived) {
-                const albl = s.tr(.archive);
-                const am = try c.text.measure(albl, .{ .px = 11 * c.scale }, 0);
-                const aw = @max(44, @ceil(am.width / c.scale) + 14);
-                try w.badge(c, rect(badge_right - aw, row.y + 12, aw, 20), albl, .neutral);
-                badge_right -= aw + 4;
-            }
-            if (project.Pinned) {
-                const plbl = s.tr(.pin);
-                const pm = try c.text.measure(plbl, .{ .px = 11 * c.scale }, 0);
-                const pw = @max(40, @ceil(pm.width / c.scale) + 14);
-                try w.badge(c, rect(badge_right - pw, row.y + 12, pw, 20), plbl, .accent);
-                badge_right -= pw + 4;
-            }
-            const text_w = @max(40, badge_right - (row.x + 44) - 4);
-            try paintProjectBadge(c, rect(row.x + 8, row.y + 8, 28, 28), project);
-            try c.labelWeight(rect(row.x + 44, row.y + 4, text_w, 18), m.fallback(project.Name, project.Path), 13.5, .semibold, c.palette.text, false);
-            try c.label(rect(row.x + 44, row.y + 22, text_w, 16), project.Path, 11.5, c.palette.text_muted, false);
-            if (act.clicked) {
-                s.selected_project = key;
-                s.project_icon_pop_open = false;
-                s.project_confirm_delete = null;
-                c.requestFrame();
-            }
-        }
-        _ = pi;
+    const scope = try p.flatRow(s.local("Applying settings for", "正在设置项目"), "", @min(260, p.body.w / 2), 32, false);
+    if (try l.glassButton(c, id("project.scope"), scope, m.fallback(active.Name, active.Path), .chevron_down, true)) {
+        s.project_scope_open = !s.project_scope_open;
+        s.project_scope_scroll = .{};
+        try (try s.editor(id("project.scope.query"), "", false)).setText("");
+    }
+    if (s.project_scope_open) {
+        const height = 20 + @min(280, l.num(s.data.projects.len) * 36) + @as(f32, if (s.data.projects.len > 3) 42 else 0);
+        _ = try w.popover(c, id("project.scope.popover"), scope, .{ .w = 296, .h = height, .shadow_y = 14, .shadow_blur = 34 }, &s.project_scope_open, projectScopes);
     }
 
     // Selected Project Detail: Name, Icon Picker, Default Session Config, Checkouts/Worktrees, Pin/Archive/2-step Delete
@@ -236,12 +259,17 @@ pub fn paintProjects(p: *Pane) !void {
     // Editable Project Name
     const name_key = w.childId(pkey, 20);
     const name_ed = try s.editor(name_key, active.Name, false);
-    const name_r = try p.flatRow(s.local("Project name", "项目名称"), active.Path, @min(320, p.body.w * 0.55), 30, true);
+    const name_r = try p.flatRow(s.local("Project name", "项目名称"), active.Path, @min(280, p.body.w * 0.55), 32, true);
     if (!name_r.intersect(p.view).isEmpty()) {
-        const sw = try l.buttonWidth(c, s.tr(.save), .save);
-        const inp = try w.textInput(c, name_key, rect(name_r.x, name_r.y, @max(60, name_r.w - sw - 6), 30), name_ed, .{ .placeholder = s.local("Project name", "项目名称") });
-        const clicked = try l.accentButton(c, w.childId(pkey, 21), rect(name_r.right() - sw, name_r.y + 1, sw, 28), s.tr(.save), .save, true);
-        if (inp.submitted or clicked) {
+        const inp = try w.textInput(c, name_key, rect(name_r.x, name_r.y, @min(240, name_r.w - 36), 32), name_ed, .{ .font = .{ .px = 13 } });
+        const focus = try c.memory(w.childId(name_key, 1));
+        const commit = inp.submitted or (focus.flag and !inp.focused);
+        focus.flag = inp.focused;
+        if (try l.glassButton(c, w.childId(pkey, 21), rect(name_r.right() - 30, name_r.y + 2, 30, 28), "", .rotate_ccw, true)) {
+            const folder = std.fs.path.basename(active.Path);
+            try name_ed.setText(folder);
+            try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .Name = folder } });
+        } else if (commit and !m.equal(name_ed.text(), active.Name)) {
             const trimmed = std.mem.trim(u8, name_ed.text(), " \t");
             if (trimmed.len > 0) try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .Name = trimmed } });
         }
@@ -262,34 +290,17 @@ pub fn paintProjects(p: *Pane) !void {
             const old_ud = c.user_data;
             c.user_data = &pop_ctx;
             defer c.user_data = old_ud;
-            _ = try w.popover(c, w.childId(pkey, 23), trig, .{ .w = 290, .h = 266 }, &open, projectIconPopoverBody);
+            _ = try w.popover(c, w.childId(pkey, 23), trig, .{ .w = 284, .h = 266 }, &open, projectIconPopoverBody);
             if (!open) s.project_icon_pop_open = false;
         }
     }
 
     // Default Session Config (runtime / model / effort / service_tier / workspace_mode)
-    var rt_ids: [g.runtime_ids.len + 1]m.Str = undefined;
-    var rt_labels: [g.runtime_names.len + 1]m.Str = undefined;
-    rt_ids[0] = "";
-    rt_labels[0] = s.local("Global default", "全局默认");
-    @memcpy(rt_ids[1..], &g.runtime_ids);
-    @memcpy(rt_labels[1..], &g.runtime_names);
-    if (try l.choice(f, w.childId(pkey, 24), try p.flatRow(s.tr(.default_agent), "", 210, 30, true), &rt_labels, l.selected(&rt_ids, active.DefaultRuntime))) |ri| {
-        try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .DefaultRuntime = rt_ids[ri] } });
-    }
-    const model_ed = try s.editor(w.childId(pkey, 25), active.DefaultModel, false);
-    const mod_r = try p.flatRow(s.local("Default model", "默认模型"), "", 240, 30, true);
-    if (!mod_r.intersect(p.view).isEmpty()) {
-        const sw = @max(62, try l.buttonWidth(c, s.tr(.save), null));
-        const inp = try w.textInput(c, w.childId(pkey, 25), rect(mod_r.x, mod_r.y, @max(60, mod_r.w - sw - 6), 30), model_ed, .{ .placeholder = s.local("Inherit runtime default", "继承运行时默认") });
-        if (inp.submitted or try l.accentButton(c, w.childId(pkey, 26), rect(mod_r.right() - sw, mod_r.y + 1, sw, 28), s.tr(.save), null, true)) {
-            try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .DefaultModel = std.mem.trim(u8, model_ed.text(), " \t") } });
-        }
-    }
-    const efforts = [_]m.Str{ "", "low", "medium", "high", "xhigh", "max", "ultra" };
-    const effort_labels = [_]m.Str{ s.local("Default", "默认"), s.local("Low", "低"), s.local("Medium", "中"), s.local("High", "高"), s.local("Extra high", "极高"), s.local("Max", "最大"), s.local("Ultra", "极致") };
-    if (try l.choice(f, w.childId(pkey, 27), try p.flatRow(s.tr(.reasoning_effort), "", 180, 30, true), &effort_labels, l.selected(&efforts, active.DefaultEffort))) |ei| {
-        try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .DefaultEffort = efforts[ei] } });
+    const area = try p.flatRow(s.local("Default model and thinking level", "默认模型与思考等级"), "", @min(384, p.body.w), 30, true);
+    const custom = active.DefaultRuntime.len > 0 or active.DefaultModel.len > 0 or active.DefaultEffort.len > 0;
+    if (!area.intersect(p.view).isEmpty() and custom and try l.pickerReset(c, w.childId(pkey, 26), rect(area.right() - 65, area.y + 2, 65, 26), s.local("Reset", "重置"))) try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .ResetModelDefaults = true } });
+    if (try l.modelPicker(p, w.childId(pkey, 24), area.inset(.{ .right = if (custom) 72 else 0 }), .{ .provider = active.DefaultRuntime, .model = active.DefaultModel, .effort = active.DefaultEffort }, s.local("Global default", "全局默认"), true)) |pick| {
+        try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .DefaultRuntime = pick.provider, .DefaultModel = pick.model, .DefaultEffort = pick.effort } });
     }
     const tiers = [_]m.Str{ "", "standard", "fast" };
     const tier_labels = [_]m.Str{ s.local("Default", "默认"), s.local("Standard", "标准"), s.local("Fast", "极速") };
@@ -302,17 +313,37 @@ pub fn paintProjects(p: *Pane) !void {
         try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .WorkspaceMode = ws_modes[wi] } });
     }
 
+    try @import("extensions_tab.zig").projectOverrides(p, active);
     // Checkouts / Worktrees Card
     try p.section(s.local("Checkouts & worktrees", "Git 检出与工作树"));
-    try p.pair(s.local("Git root", "Git 根目录"), m.fallback(active.GitRoot, active.Path));
-    try p.pair(s.local("Branch", "当前分支"), m.fallback(active.Branch, "—"));
-    if (active.BaseCommit.len > 0) try p.pair(s.local("Base commit", "基准提交"), active.BaseCommit[0..@min(active.BaseCommit.len, 10)]);
-    try p.pair(s.local("Working tree", "工作树状态"), if (active.HasChanges) s.local("Modified", "有未提交更改") else s.local("Clean", "干净"));
+    if (active.Path.len > 0) {
+        const copy = s.local("Copy", "复制");
+        const open = s.local("Open folder", "打开文件夹");
+        const copy_w = try l.buttonWidth(c, copy, .copy);
+        const open_w = try l.buttonWidth(c, open, .folder_open);
+        const action = try p.flatRow(s.local("Local checkout", "本地检出"), active.Path, copy_w + 6 + open_w, 28, true);
+        if (!action.intersect(p.view).isEmpty()) {
+            if (try l.glassButton(c, m.keyed(id("project.checkout.copy"), active.ID), rect(action.x, action.y, copy_w, 28), copy, .copy, true)) try l.copyText(f, active.Path);
+            if (try l.glassButton(c, m.keyed(id("project.checkout.open"), active.ID), rect(action.right() - open_w, action.y, open_w, 28), open, .folder_open, std.fs.path.isAbsolute(active.Path))) {
+                const io = std.Io.Threaded.global_single_threaded.io();
+                if (std.Io.Dir.openDirAbsolute(io, active.Path, .{})) |directory| {
+                    var dir = directory;
+                    dir.close(io);
+                    ui.platform.openPath(c.temp(), active.Path) catch |err| try l.banner(p, @errorName(err), .danger);
+                } else |err| try l.banner(p, @errorName(err), .danger);
+            }
+        }
+    }
+    if (active.GitRoot.len > 0 and !m.equal(active.GitRoot, active.Path)) try g.detailPair(p, s.local("Git root", "Git 根目录"), active.GitRoot);
+    try g.detailPair(p, s.local("Branch", "当前分支"), m.fallback(active.Branch, "—"));
+    if (active.BaseCommit.len > 0) try g.detailPair(p, s.local("Base commit", "基准提交"), active.BaseCommit[0..@min(active.BaseCommit.len, 10)]);
+    try g.detailPair(p, s.local("Working tree", "工作树状态"), if (active.HasChanges) s.local("Modified", "有未提交更改") else s.local("Clean", "干净"));
     var wt_count: usize = 0;
     for (s.data.threads) |th| {
         if (m.equal(th.ProjectID, active.ID) and th.Worktree.len > 0) {
             wt_count += 1;
-            try p.pair(m.fallback(th.Branch, m.fallback(th.Title, th.ID)), th.Worktree);
+            const path_row = try p.flatRow(m.fallback(th.Branch, m.fallback(th.Title, th.ID)), th.Worktree, 78, 28, true);
+            if (!path_row.intersect(p.view).isEmpty() and try l.glassButton(c, m.keyed(pkey, th.ID), path_row, s.local("Copy", "复制"), .copy, true)) try l.copyText(f, th.Worktree);
         }
     }
     if (wt_count == 0) try p.note(s.local("No active isolated worktrees for this project.", "该项目暂无活跃的隔离工作树。"));
@@ -351,32 +382,119 @@ pub fn paintProjects(p: *Pane) !void {
     }
 }
 
+const Backend = pcol.SandboxBackendOption;
+fn backendCard(f: *m.Frame, r: w.Rect, opt: Backend, selected: bool) !bool {
+    const c = f.c;
+    const s = f.s;
+    const enabled = m.equal(opt.id, "none") or (opt.available and opt.implemented);
+    const input = try c.control(m.keyed(id("sandbox.mode"), opt.id), r, enabled);
+    if (selected) {
+        try ui.glass.paintLiquidActivePill(c, r, 10, 1);
+        try c.border(r, 10, @splat(0), alpha(c.palette.accent, 0.72), 1.5);
+    } else {
+        try c.border(r, 10, if (input.hovered) c.palette.surface_hover else l.glassTint(c.palette, 0.46, 0.36), c.palette.border_subtle, 1 / c.scale);
+    }
+    if (input.focused and c.focus_visible) try c.border(r, 10, @splat(0), c.palette.focus, 1.5);
+    const inner = r.inset(.symmetric(13, 11));
+    const recommended = enabled and m.equal(opt.id, "bwrap");
+    const status = if (recommended) s.local("Recommended", "推荐") else if (enabled) s.local("Available", "可用") else s.local("Unavailable", "不可用");
+    const tone: w.Tone = if (recommended) .accent else if (enabled) .success else .neutral;
+    const measured = try c.text.measure(status, .{ .px = 11 * c.scale }, 0);
+    const pill_w = @ceil(measured.width / c.scale) + 14;
+    try w.badge(c, rect(inner.right() - pill_w, inner.y, pill_w, 20), status, tone);
+    const icon: w.IconId = if (m.equal(opt.id, "none")) .shield_off else if (m.equal(opt.kind, "container")) .box else if (m.equal(opt.kind, "vm")) .monitor else if (m.equal(opt.kind, "lsm")) .lock else .shield_check;
+    try c.icon(icon, rect(inner.x, inner.y + 3, 14, 14), if (selected) c.palette.accent else c.palette.icon_muted);
+    const name = m.fallback(s.local(opt.name, m.fallback(opt.name_zh, opt.name)), opt.id);
+    try c.labelWeight(rect(inner.x + 20, inner.y, inner.w - pill_w - 26, 20), name, 13, .semibold, if (enabled or selected) c.palette.text else c.palette.text_muted, false);
+    const desc = s.local(opt.desc, m.fallback(opt.desc_zh, opt.desc));
+    var lines = try c.text.layoutLines(c.temp(), desc, .{ .px = 11.5 * c.scale }, @max(1, inner.w * c.scale), .word, false);
+    defer lines.deinit();
+    const body = rect(inner.x, inner.y + 25, inner.w, @min(38, 2 * lines.line_height / c.scale));
+    {
+        try c.scene.pushClip(c.pixels(body), 0);
+        defer c.scene.popClip() catch unreachable;
+        try lines.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, c.palette.text_muted);
+    }
+    const reason = s.local(opt.reason, m.fallback(opt.reason_zh, opt.reason));
+    const meta = if (!enabled and reason.len > 0) reason else std.mem.trim(u8, try f.fmt("{s}  {s}", .{ opt.version, opt.path }), " ");
+    try c.labelStyled(rect(inner.x, inner.bottom() - 16, inner.w, 16), meta, .{ .px = 11, .mono = true, .color = c.palette.text_subtle });
+    return input.clicked;
+}
+
+fn editBinds(p: *Pane, saved: []const pcol.SandboxBind) ![]const pcol.SandboxBind {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
+    try p.section(s.local("Extra paths", "额外挂载目录"));
+    const initial = try std.json.Stringify.valueAlloc(c.temp(), saved, .{});
+    const draft = try s.editor(id("sandbox.binds.draft"), initial, true);
+    const parsed = try std.json.parseFromSliceLeaky([]const pcol.SandboxBind, c.temp(), draft.text(), .{ .allocate = .alloc_always });
+    var items = try std.ArrayList(pcol.SandboxBind).initCapacity(c.temp(), parsed.len + 1);
+    items.appendSliceAssumeCapacity(parsed);
+    var remove: ?usize = null;
+    var dirty = false;
+    const modes = [_]m.Str{ "ro", "rw", "deny" };
+    const labels = [_]m.Str{ "RO", "RW", s.local("Deny", "禁止") };
+    for (items.items, 0..) |*bind, i| {
+        const row = p.spacedRow(34, 0);
+        if (row.intersect(p.view).isEmpty()) continue;
+        const key = w.childId(id("sandbox.bind"), i);
+        const mode = rect(row.right() - 156, row.y + 4, 124, 26);
+        try c.labelStyled(row.inset(.{ .right = 164 }), bind.path, .{ .px = 12, .mono = true });
+        if (try l.choice(f, key, mode, &labels, l.selected(&modes, bind.access))) |access| {
+            bind.access = modes[access];
+            dirty = true;
+        }
+        if ((try w.iconButton(c, w.childId(key, 1), rect(row.right() - 28, row.y + 3, 28, 28), .x, .{})).clicked) remove = i;
+    }
+    if (remove) |i| {
+        _ = items.orderedRemove(i);
+        dirty = true;
+    }
+    const row = p.row(34);
+    const key = id("sandbox.roots");
+    const entry = try s.editor(key, "", false);
+    const result = try w.textInput(c, key, row.inset(.{ .right = 66 }), entry, .{ .font = .{ .px = 12, .mono = true }, .placeholder = s.local("Folder path", "文件夹路径") });
+    const path = std.mem.trim(u8, entry.text(), " \t");
+    const add = try l.glassButton(c, id("sandbox.bind.add"), rect(row.right() - 60, row.y + 3, 60, 28), s.local("Add", "添加"), .plus, path.len > 0);
+    if (path.len > 0 and (add or result.submitted)) {
+        items.appendAssumeCapacity(.{ .access = "rw", .path = try c.temp().dupe(u8, path) });
+        try entry.setText("");
+        dirty = true;
+    }
+    if (dirty) try draft.setText(try std.json.Stringify.valueAlloc(c.temp(), items.items, .{}));
+    return items.items;
+}
+
 pub fn paintSandbox(p: *Pane) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
     var cfg = s.data.settings.sandbox;
-    try p.section(s.tr(.sandbox_backend));
+    try p.section(s.local("Isolation backend", "隔离后端"));
+    if (s.data.sandbox_backends.len == 0) {
+        const status = s.data.sandbox_status;
+        const unsupported = matches(status, "unsupported") or matches(status, "method not found") or matches(status, "unknown method");
+        const label = if (status.len > 0) status else if (!s.data.connected) s.local("Backend disconnected", "后端未连接") else s.local("Loading isolation backends…", "正在加载隔离后端…");
+        try l.banner(p, label, if (status.len > 0) .warning else .info);
+        if (unsupported and try l.settingsGlassButton(c, id("sandbox.restart"), p.row(28), s.tr(.restart_backend), .refresh, true)) try f.emit(.restart_backend_daemon);
+        return;
+    }
     const options = s.data.sandbox_backends;
     if (s.sandbox_mode == id(cfg.backend)) s.sandbox_mode = null;
     if (s.sandbox_network == cfg.network) s.sandbox_network = null;
     if (s.sandbox_ssh_agent == cfg.ssh_agent) s.sandbox_ssh_agent = null;
     if (s.sandbox_gpu == cfg.gpu) s.sandbox_gpu = null;
-    if (options.len == 0) try p.pair(s.local("Current backend", "当前后端"), m.fallback(cfg.backend, "none"));
     for (options) |opt| if (s.sandbox_mode == id(opt.id)) {
         cfg.backend = opt.id;
         break;
     };
-    for (options) |opt| {
-        const key = m.keyed(id("sandbox.mode"), opt.id);
-        const r = p.row(54);
-        if (r.intersect(p.view).isEmpty()) continue;
-        if ((try w.selectableCard(c, key, r, .{
-            .label = s.local(opt.name, m.fallback(opt.name_zh, opt.name)),
-            .subtitle = s.local(opt.desc, m.fallback(opt.desc_zh, opt.desc)),
-            .disabled = !m.equal(opt.id, "none") and !(opt.available and opt.implemented),
-            .selected = m.equal(opt.id, m.fallback(cfg.backend, "none")),
-        })).clicked) {
+    const cols: usize = if (c.viewport.w < 840) 1 else 2;
+    var grid_row: w.Rect = undefined;
+    for (options, 0..) |opt, i| {
+        if (i % cols == 0) grid_row = p.spacedRow(108, 10);
+        const r = l.column(grid_row, i % cols, cols, 10);
+        if (!r.intersect(p.view).isEmpty() and try backendCard(f, r, opt, m.equal(opt.id, m.fallback(cfg.backend, "none")))) {
             s.sandbox_mode = id(opt.id);
             cfg.backend = opt.id;
             c.requestFrame();
@@ -384,33 +502,27 @@ pub fn paintSandbox(p: *Pane) !void {
     }
 
     // Prepare editors up front so Save/Test buttons always include all edited fields
-    var rw_paths: std.ArrayList(m.Str) = .empty;
-    var ro_paths: std.ArrayList(m.Str) = .empty;
-    for (cfg.extra_binds orelse &.{}) |bind| {
-        if (m.equal(bind.access, "rw")) {
-            try rw_paths.append(c.temp(), bind.path);
-        } else if (m.equal(bind.access, "ro")) {
-            try ro_paths.append(c.temp(), bind.path);
-        }
-    }
-    const roots_key = id("sandbox.roots");
-    const ro_key = id("sandbox.ro_roots");
+    const binds = try editBinds(p, cfg.extra_binds orelse &.{});
+    cfg.extra_binds = binds;
     const img_key = id("sandbox.image");
-    const roots = try s.editor(roots_key, try std.mem.join(c.temp(), "\n", rw_paths.items), true);
-    const ro_roots = try s.editor(ro_key, try std.mem.join(c.temp(), "\n", ro_paths.items), true);
-    const img_ed = try s.editor(img_key, cfg.container_image, false);
+    const is_container = for (options) |opt| {
+        if (m.equal(opt.id, cfg.backend) and m.equal(opt.kind, "container")) break true;
+    } else m.equal(cfg.backend, "docker") or m.equal(cfg.backend, "podman");
+    const image = try s.editor(img_key, cfg.container_image, false);
+    if (is_container) {
+        const area = try p.flatRow(s.local("Container image", "容器镜像"), "", @min(300, p.body.w * 0.6), 30, false);
+        if (!area.intersect(p.view).isEmpty()) _ = try w.textInput(c, img_key, area, image, .{ .placeholder = "docker.io/library/debian:stable-slim", .font = .{ .px = 12.5 } });
+    }
+    cfg.container_image = std.mem.trim(u8, image.text(), " \t");
 
-    try p.section(s.local("Writable roots", "可写目录"));
-    _ = try w.textArea(c, roots_key, p.row(80), roots, .{ .placeholder = s.local("One directory per line", "每行一个目录") });
     const network = s.sandbox_network orelse cfg.network orelse true;
-    if (try p.toggle(id("sandbox.network"), s.local("Allow network access", "允许网络访问"), network)) |v| {
+    if (try p.toggleAt(id("sandbox.network"), try p.flatRow(s.local("Allow network access", "允许网络访问"), "", 44, 24, true), network)) |v| {
         s.sandbox_network = v;
         c.requestFrame();
     }
     if (s.sandbox_network) |v| cfg.network = v;
     cfg.ssh_agent = s.sandbox_ssh_agent orelse cfg.ssh_agent;
     cfg.gpu = s.sandbox_gpu orelse cfg.gpu;
-    cfg.container_image = std.mem.trim(u8, img_ed.text(), " \t");
 
     // Visible diagnostic status card
     if (s.data.sandbox_status.len != 0) {
@@ -423,8 +535,8 @@ pub fn paintSandbox(p: *Pane) !void {
     if (!r.intersect(p.view).isEmpty()) {
         const test_lbl = s.tr(.sandbox_test);
         const save_lbl = s.tr(.save);
-        const save_w = @min(r.w * 0.48, @max(88, try l.buttonWidth(c, save_lbl, .save)));
-        const test_w = @min(r.w - save_w - 8, @max(96, try l.buttonWidth(c, test_lbl, .shield_check)));
+        const save_w = @min(r.w * 0.48, try l.buttonWidth(c, save_lbl, .save));
+        const test_w = @min(r.w - save_w - 8, try l.buttonWidth(c, test_lbl, .shield_check));
         if (try l.glassButton(c, w.childId(id("sandbox.actions"), 0), rect(r.right() - save_w - 8 - test_w, r.y + 2, test_w, 28), test_lbl, .shield_check, true)) {
             emit_kind = 0;
         }
@@ -433,72 +545,78 @@ pub fn paintSandbox(p: *Pane) !void {
         }
     }
 
-    // Container image, SSH Agent, GPU passthrough, and Read-Only Bind Mounts
-    try p.section(s.local("Container, devices & read-only mounts", "容器镜像、设备透传与只读挂载"));
-    const img_r = try p.field(s.local("Container image", "容器镜像"));
-    if (!img_r.intersect(p.view).isEmpty()) _ = try w.textInput(c, img_key, img_r, img_ed, .{ .placeholder = "ghcr.io/kephal/sandbox:latest" });
-    cfg.container_image = std.mem.trim(u8, img_ed.text(), " \t");
-
-    if (try p.toggle(id("sandbox.ssh_agent"), s.local("Forward SSH agent", "透传 SSH Agent"), cfg.ssh_agent)) |v| {
+    try p.section(s.local("Devices & read-only mounts", "设备与只读挂载"));
+    if (try p.toggleAt(id("sandbox.ssh_agent"), try p.flatRow(s.local("Forward SSH agent", "透传 SSH Agent"), "", 44, 24, true), cfg.ssh_agent)) |v| {
         s.sandbox_ssh_agent = v;
         cfg.ssh_agent = v;
         c.requestFrame();
     }
-    if (try p.toggle(id("sandbox.gpu"), s.local("GPU passthrough", "透传 GPU 设备"), cfg.gpu)) |v| {
+    if (try p.toggleAt(id("sandbox.gpu"), try p.flatRow(s.local("GPU passthrough", "透传 GPU 设备"), "", 44, 24, true), cfg.gpu)) |v| {
         s.sandbox_gpu = v;
         cfg.gpu = v;
         c.requestFrame();
     }
-    try p.note(s.local("Extra read-only mounts (one directory per line)", "额外只读挂载目录（每行一个路径）"));
-    _ = try w.textArea(c, ro_key, p.row(64), ro_roots, .{ .placeholder = "/usr/local/share" });
-
-    // Per-project override selector
-    if (s.data.projects.len > 0) {
-        try p.section(s.local("Per-project overrides", "按项目单独覆盖"));
-        const pnames = try c.temp().alloc(m.Str, s.data.projects.len);
-        for (s.data.projects, pnames) |pr, *nm| nm.* = m.fallback(pr.Name, pr.Path);
-        s.sandbox_project_idx = @min(s.sandbox_project_idx, s.data.projects.len - 1);
-        if (try p.menu(id("sandbox.proj.pick"), s.local("Project", "项目"), pnames, s.sandbox_project_idx)) |pi| {
-            s.sandbox_project_idx = pi;
-            s.sandbox_project_backend = null;
-            s.sandbox_project_read = null;
+    try p.section(s.local("Per-project overrides", "项目隔离覆盖"));
+    const original = cfg.projects orelse pcol.Map(pcol.SandboxProjectOverride){};
+    var overrides = pcol.Map(pcol.SandboxProjectOverride){ .map = try original.map.clone(c.temp()) };
+    var changed = false;
+    var ids: std.ArrayList(m.Str) = .empty;
+    var names: std.ArrayList(m.Str) = .empty;
+    try ids.appendSlice(c.temp(), &.{ "inherit", "none" });
+    try names.appendSlice(c.temp(), &.{ s.local("Inherit", "继承"), s.local("No sandbox", "不隔离") });
+    for (options) |opt| if (opt.available and opt.implemented and !m.equal(opt.id, "none")) {
+        try ids.append(c.temp(), opt.id);
+        try names.append(c.temp(), s.local(opt.name, m.fallback(opt.name_zh, opt.name)));
+    };
+    for (original.map.keys(), original.map.values()) |path, setting| {
+        const key = m.keyed(id("sandbox.override"), path);
+        const stacked = p.body.w < 475;
+        const row = p.row(if (stacked) 70 else 34);
+        if (row.intersect(p.view).isEmpty()) continue;
+        const y = if (stacked) row.y + 35 else row.y;
+        const controls = if (stacked) row else row.inset(.{ .left = row.w * 0.36 });
+        try c.labelStyled(rect(row.x + 6, row.y, if (stacked) row.w - 12 else row.w * 0.36 - 12, 32), path, .{ .px = 11.5, .mono = true });
+        const segment = rect(controls.x, y, controls.w - 80, 31);
+        var updated = setting;
+        if (try p.segmentAt(key, segment, names.items, l.selected(ids.items, setting.backend))) |idx| updated.backend = ids.items[idx];
+        if (try p.toggleAt(w.childId(key, 0), rect(row.right() - 74, y, 36, 30), setting.project_read)) |v| updated.project_read = v;
+        if ((try w.iconButton(c, w.childId(key, 1), rect(row.right() - 30, y, 28, 28), .trash, .{ .tooltip = s.tr(.delete) })).clicked) {
+            _ = overrides.map.swapRemove(path);
+            changed = true;
+        } else if (!m.equal(updated.backend, setting.backend) or updated.project_read != setting.project_read) {
+            try overrides.map.put(c.temp(), path, updated);
+            changed = true;
         }
-        const proj = s.data.projects[s.sandbox_project_idx];
-        const existing_ov = if (cfg.projects) |pmap| pmap.map.get(proj.Path) orelse pcol.SandboxProjectOverride{} else pcol.SandboxProjectOverride{};
-        const ov_backends = [_]m.Str{ "", "none", "docker", "wsl", "seatbelt", "bwrap" };
-        const ov_labels = [_]m.Str{ s.local("Inherit global", "继承全局"), s.local("No sandbox", "禁用沙箱"), "Docker", "WSL", "Seatbelt", "Bubblewrap" };
-        var cur_ov_backend = existing_ov.backend;
-        for (ov_backends) |b_id| if (s.sandbox_project_backend == id(b_id)) {
-            cur_ov_backend = b_id;
-            break;
-        };
-        if (try p.menu(id("sandbox.proj.backend"), s.local("Backend override", "后端覆盖"), &ov_labels, l.selected(&ov_backends, cur_ov_backend))) |bi| {
-            s.sandbox_project_backend = id(ov_backends[bi]);
-            cur_ov_backend = ov_backends[bi];
-        }
-        const read_val = s.sandbox_project_read orelse existing_ov.project_read;
-        if (try p.toggle(id("sandbox.proj.readonly"), s.local("Mount project read-only", "项目目录只读挂载"), read_val)) |v| {
-            s.sandbox_project_read = v;
-        }
-        if (s.sandbox_project_backend != null or s.sandbox_project_read != null) {
-            var pmap = pcol.Map(pcol.SandboxProjectOverride){};
-            if (cfg.projects) |existing| {
-                var it = existing.map.iterator();
-                while (it.next()) |e| try pmap.map.put(c.temp(), e.key_ptr.*, e.value_ptr.*);
-            }
-            try pmap.map.put(c.temp(), proj.Path, .{ .backend = cur_ov_backend, .project_read = s.sandbox_project_read orelse existing_ov.project_read });
-            cfg.projects = pmap;
-        }
+    }
+    const entry = try s.editor(id("sandbox.project.path"), "", false);
+    const current = for (s.data.projects) |project| {
+        if (m.equal(project.ID, s.data.active_project)) break project.Path;
+    } else "";
+    const offer = current.len > 0 and entry.text().len == 0;
+    const add = p.row(32);
+    const current_w = if (offer) @min(add.w * 0.32, try l.buttonWidth(c, s.local("Current project", "当前项目"), .folder)) else 0;
+    _ = try w.textInput(c, id("sandbox.project.path"), rect(add.x, add.y, add.w - 68 - current_w, 32), entry, .{ .placeholder = s.local("Project folder", "项目文件夹") });
+    if (offer and try l.glassButton(c, id("sandbox.project.current"), rect(add.right() - 65 - current_w, add.y + 2, current_w, 28), s.local("Current project", "当前项目"), .folder, true)) try entry.setText(current);
+    const path = std.mem.trim(u8, entry.text(), " \t");
+    if (try l.glassButton(c, id("sandbox.project.add"), rect(add.right() - 60, add.y + 2, 60, 28), s.local("Add", "添加"), .plus, path.len > 0 and !overrides.map.contains(path))) {
+        try overrides.map.put(c.temp(), try c.temp().dupe(u8, path), .{ .backend = "none" });
+        try entry.setText("");
+        changed = true;
+    }
+    if (changed) {
+        cfg.projects = overrides;
+        emit_kind = 1;
     }
 
     // Effective Policy Preview panel
-    if (s.data.sandbox_policy_preview.len > 0) {
+    {
         try p.section(s.local("Effective policy preview", "生效策略预览"));
-        const prev_r = p.row(76);
+        const policy = m.fallback(s.data.sandbox_policy_preview, s.local("Policy preview appears after the daemon applies the settings.", "守护进程应用设置后，将在此显示策略预览。"));
+        const prev_r = p.row(if (s.data.sandbox_policy_preview.len > 0) 76 else 46);
         if (!prev_r.intersect(p.view).isEmpty()) {
             try c.border(prev_r, 8, c.palette.code_bg, c.palette.border_subtle, 1 / c.scale);
             const inner = prev_r.inset(.all(8));
-            var lines = try c.text.layoutLines(c.temp(), s.data.sandbox_policy_preview, .{ .px = 11.5 * c.scale, .mono = true }, @max(1, inner.w * c.scale), .word, false);
+            var lines = try c.text.layoutLines(c.temp(), policy, .{ .px = 11.5 * c.scale, .mono = true }, @max(1, inner.w * c.scale), .word, false);
             defer lines.deinit();
             try c.scene.pushClip(c.pixels(inner), 0);
             try lines.emitGlyphs(c.scene, inner.x * c.scale, inner.y * c.scale, c.palette.text_muted);
@@ -507,21 +625,6 @@ pub fn paintSandbox(p: *Pane) !void {
     }
 
     if (emit_kind) |kind| {
-        var binds: std.ArrayList(pcol.SandboxBind) = .empty;
-        for (cfg.extra_binds orelse &.{}) |bind| {
-            if (!m.equal(bind.access, "rw") and !m.equal(bind.access, "ro")) try binds.append(c.temp(), bind);
-        }
-        var ro_it = std.mem.tokenizeAny(u8, ro_roots.text(), "\r\n");
-        while (ro_it.next()) |line| {
-            const path = std.mem.trim(u8, line, " \t");
-            if (path.len > 0) try binds.append(c.temp(), .{ .path = path, .access = "ro" });
-        }
-        var rw_it = std.mem.tokenizeAny(u8, roots.text(), "\r\n");
-        while (rw_it.next()) |line| {
-            const path = std.mem.trim(u8, line, " \t");
-            if (path.len > 0) try binds.append(c.temp(), .{ .path = path, .access = "rw" });
-        }
-        cfg.extra_binds = binds.items;
         try f.emit(if (kind == 1) .{ .sandbox_save = cfg } else .{ .sandbox_test = cfg });
     }
 }

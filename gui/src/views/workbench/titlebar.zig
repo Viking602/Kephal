@@ -86,15 +86,25 @@ fn monoTextWidth(c: *b.C, label: []const u8, px: f32, weight: w.FontWeight) !f32
     return @ceil(line.metrics.width / c.scale);
 }
 
-fn projectChip(f: *b.Frame, r: b.R, label: []const u8) !bool {
+fn paintBrand(c: *b.C, x: f32, bar: b.R) !f32 {
+    var line = try c.text.layoutLines(c.temp(), "Kephal", .{ .px = 14 * c.scale, .weight = b.weight(660) }, 0, .none, false);
+    defer line.deinit();
+    for (line.cells.items, 0..) |*cell, i| cell.x -= 0.2 * c.scale * b.num(i);
+    try line.emitGlyphs(c.scene, x * c.scale, (bar.y + bar.h / 2) * c.scale - line.line_height / 2, c.palette.text);
+    return line.metrics.width / c.scale - 1;
+}
+
+fn projectChip(f: *b.Frame, r: b.R, label: []const u8, named: bool) !bool {
     const c = f.c;
-    const v = try c.control(b.id("project.picker"), f.s.chrome.hit(r), true);
     const soft = topbarSoftPillColors(c.palette);
-    const fill: w.Color = if (v.hovered) soft.hov else .{ 0, 0, 0, 0 };
-    const bd: w.Color = if (v.focused and c.focus_visible) c.palette.focus else soft.proj_bd;
+    const v: w.Interaction = if (named) .{} else try c.control(b.id("project.picker"), f.s.chrome.hit(r), true);
+    const fill: w.Color = if (named) @splat(0) else if (v.hovered) soft.hov else soft.bg;
+    const bd: w.Color = if (named) soft.proj_bd else if (v.focused and c.focus_visible) c.palette.focus else if (v.hovered) c.palette.border else @splat(0);
     try c.border(r, 13, fill, bd, 1);
-    try c.icon(.folder, rect(r.x + 10, r.y + (r.h - 12) / 2, 12, 12), c.palette.text_muted);
-    try c.labelWeight(rect(r.x + 27.5, r.y, @max(0, r.w - 37.5), r.h), label, 12, .medium, c.palette.text, false);
+    const side: f32 = if (named) 12 else 12.5;
+    try c.icon(if (named) .folder else .folder_plus, rect(r.x + 10, r.y + (r.h - side) / 2, side, side), c.palette.text_muted);
+    const offset = 10 + side + 5.5;
+    try c.labelWeight(rect(r.x + offset, r.y, @max(0, r.w - offset - 10), r.h), label, 12, b.weight(560), c.palette.text, false);
     return v.clicked;
 }
 
@@ -238,7 +248,7 @@ fn branchPopoverContent(c: *b.C, r: b.R) !void {
     }
 
     if (s.branches_loading and s.branches.len == 0) {
-        try b.live_shimmer.paintSpinningLoader(f, rect(r.x + 14, y + 6, 14, 14), p.accent, true);
+        try b.live_shimmer.paintSpinningLoader(f, rect(r.x + 14, y + 6, 14, 14), p.accent, s.chrome.branch_open and f.store.connected);
         try c.label(rect(r.x + 34, y, r.w - 44, 26), s.tr("Loading branches…", "正在加载分支…"), 12, p.text_subtle, false);
         return;
     }
@@ -334,8 +344,11 @@ fn branchPopoverContent(c: *b.C, r: b.R) !void {
 
 pub fn paintOverlays(f: *b.Frame) !void {
     const s = f.s;
-    if (!s.chrome.branch_open) return;
     _ = try w.popover(f.c, b.id("branch.pop"), s.chrome.branch_rect, .{ .w = 286, .h = 310 }, &s.chrome.branch_open, branchPopoverContent);
+}
+
+fn workspaceTarget(f: *b.Frame) bool {
+    return f.s.mode == .chat and (f.thread.ID.len != 0 or (f.s.cli_mode and f.project.ID.len != 0 and f.project.Path.len != 0));
 }
 
 pub fn paint(f: *b.Frame, view: b.R) !f32 {
@@ -407,26 +420,26 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
         edge -= 8;
     }
 
-    if (bar.w >= 300) {
-        // Fixed 56px trailing slot (26 + 4 + 26) so Switcher & Quota never shift horizontally.
-        const slot_x = edge - 56;
-        const btn_y = bar.y + (bar.h - 26) / 2;
-        const drawer_r = s.chrome.hit(rect(slot_x, btn_y, 26, 26));
-        const ws_r = s.chrome.hit(rect(slot_x + 30, btn_y, 26, 26));
-        const v_drawer = try dockToggleButton(c, b.id("drawer.toggle"), drawer_r, .panel_bottom, s.drawer_open, s.tr("Terminal drawer", "终端抽屉"));
-        if (v_drawer.clicked) try f.emit(.toggle_drawer);
-        const v_ws = try dockToggleButton(c, b.id("workspace.toggle"), ws_r, .panel_right, s.workspace_open, s.tr("Workspace", "工作区"));
-        if (v_ws.clicked) try f.emit(.toggle_workspace_pane);
-        edge = slot_x - 8;
+    {
+        const slot = rect(edge - 56, bar.y + (bar.h - 28) / 2, 56, 28);
+        const show_right = workspaceTarget(f);
+        if (f.thread.ID.len != 0 and s.mode == .chat and !s.cli_mode) {
+            const drawer_r = s.chrome.hit(rect(if (show_right) slot.x else slot.right() - 26, slot.y + 1, 26, 26));
+            if ((try dockToggleButton(c, b.id("drawer.toggle"), drawer_r, .panel_bottom, s.drawer_open, s.tr("Terminal drawer", "终端抽屉"))).clicked) try f.emit(.toggle_drawer);
+        }
+        if (show_right) {
+            const ws_r = s.chrome.hit(rect(slot.right() - 26, slot.y + 1, 26, 26));
+            if ((try dockToggleButton(c, b.id("workspace.toggle"), ws_r, .panel_right, s.workspace_open, s.tr("Workspace", "工作区"))).clicked) try f.emit(.toggle_workspace_pane);
+        }
+        edge = slot.x - 8;
     }
 
-    if (bar.w > 450) {
+    if (view.w >= 960) {
         s.quota_rect = try b.quota_popover.headerPill(f, edge, bar.y + (bar.h - 28) / 2);
         _ = s.chrome.hit(s.quota_rect);
         edge = s.quota_rect.x - 8;
     } else {
         s.quota_open = false;
-        s.quota_rect = .{};
     }
 
     if (bar.w >= 280) {
@@ -448,15 +461,16 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
         const target_tile = tiles[@intFromBool(s.cli_mode)];
         const pill_r = try c.elasticPill(b.id("cli.slide"), target_tile, true, 0.08, c.focus_visible);
         const in_base = s.mode == .chat;
-        const thumb_alpha = try c.tweenFade(b.id("cli.slide.alpha"), if (in_base) 1.0 else 0.42, 0.16, .softEase);
+        const thumb_alpha = try c.tween(b.id("cli.slide.alpha"), if (in_base) 1.0 else 0.42, 0.16, .softEase);
         if (thumb_alpha > 0.01) {
             try b.ui.glass.paintLiquidActivePill(c, pill_r, pill_r.h * 0.5, thumb_alpha);
         }
 
         var cli_live = false;
+        var cli_ink = c.palette.success;
         for (s.cli_tabs) |tab| if (tab.live and !tab.exited) {
             cli_live = true;
-            break;
+            if (tab.program_status_color) |color| cli_ink = color;
         };
         const dot_p = try c.tween(b.id("cli.live_dot"), if (!s.cli_mode and cli_live) 1.0 else 0.0, 0.20, .softEase);
 
@@ -464,7 +478,7 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
         for (labels, tiles, 0..) |label, tile, i| {
             const v = try c.control(w.childId(b.id("cli.switch"), i), tile, true);
             const active = in_base and (s.cli_mode == (i == 1));
-            const weight: w.FontWeight = if (active) .semibold else .medium;
+            const weight: w.FontWeight = if (active) b.weight(640) else b.weight(520);
             const ink = if (active or v.hovered or v.focused) c.palette.text else c.palette.text_muted;
             if (i == 1 and dot_p > 0.01) {
                 const lw = try b.textWidth(c, label, 11.5, weight);
@@ -476,7 +490,7 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
                 const dot_r = rect(start_x, tile.y + (tile.h - dot_sz) / 2, dot_sz, dot_sz);
                 const dot_first = c.scene.items.items.len;
                 const dot_clip = c.scene.clips.items.len;
-                try c.box(dot_r, dot_sz / 2, c.palette.success);
+                try c.box(dot_r, dot_sz / 2, cli_ink);
                 const sc = 0.6 + 0.4 * dot_p;
                 c.scene.applyPoseAndOpacity(dot_first, dot_clip, 0, 0, sc, sc, (dot_r.x + dot_sz / 2) * c.scale, (dot_r.y + dot_sz / 2) * c.scale, dot_p);
                 try c.labelWeight(rect(start_x + lead, tile.y, @max(0, tile.right() - (start_x + lead) - 2), tile.h), label, 11.5, weight, ink, false);
@@ -495,19 +509,24 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
     }
     if (edge - x >= 34) try c.kephalMark(rect(x, bar.y + (bar.h - 17) / 2, 34, 17));
     x += 34 + 8;
-    if (edge - x >= 50) try c.labelWeight(rect(x, bar.y, 52, bar.h), "Kephal", 14, .bold, c.palette.text, false);
-    x += 52 + 8;
-    if (edge - x >= 62) {
-        try c.box(rect(x, bar.y + (bar.h - 13) / 2, 1, 13), 0, b.ui.theme.withAlpha(c.palette.border_strong, 0.42));
-        x += 10;
-        const name = b.fallback(f.project.Name, s.tr("Projects", "项目"));
-        const width = @min(180, edge - x, 38 + try b.textWidth(c, name, 12, .medium));
-        if (try projectChip(f, rect(x, bar.y + (bar.h - 26) / 2, width, 26), name)) try f.emit(.open_project_picker);
+    if (edge - x >= 50) x += try paintBrand(c, x, bar);
+    x += 8;
+    const project_name = std.mem.trim(u8, f.project.Name, " \t\r\n");
+    const branch_name = std.mem.trim(u8, if (s.mode == .chat) b.fallback(f.thread.Branch, f.project.Branch) else f.project.Branch, " \t\r\n");
+    const has_section = project_name.len != 0 or branch_name.len != 0 or s.mode != .chat;
+    if (has_section and edge - x >= 62) {
+        try c.box(rect(x + 1, bar.y + (bar.h - 13) / 2, 1, 13), 0, b.ui.theme.withAlpha(c.palette.border_strong, 0.42));
+        x += 11;
+        const named = project_name.len != 0;
+        const name = if (named) project_name else s.tr("Open project", "打开项目");
+        const label_cap: f32 = if (view.w < 920) 112 else 168;
+        const width = @min(edge - x, (if (named) @as(f32, 37.5) else 38) + @min(label_cap, try b.textWidth(c, name, 12, b.weight(560))));
+        if (try projectChip(f, rect(x, bar.y + (bar.h - 26) / 2, width, 26), name, named)) try f.emit(.open_project_picker);
         x += width + 8;
-        const branch_name = b.fallback(f.thread.Branch, f.project.Branch);
-        if ((branch_name.len > 0 or s.branches.len > 0) and edge - x >= 58) {
-            const shown = b.fallback(branch_name, s.tr("Branches", "分支"));
-            const bw = @min(172, edge - x, 50 + try monoTextWidth(c, shown, 11.5, .medium));
+        if (branch_name.len > 0 and edge - x >= 58) {
+            const shown = branch_name;
+            const branch_cap: f32 = if (view.w < 920) 92 else 148;
+            const bw = @min(edge - x, 50 + @min(branch_cap, try monoTextWidth(c, shown, 11.5, .medium)));
             const br_rect = rect(x, bar.y + (bar.h - 26) / 2, bw, 26);
             s.chrome.branch_rect = br_rect;
             if (try branchChip(f, br_rect, shown, s.chrome.branch_open)) {
@@ -521,13 +540,12 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
             x += bw + 8;
         } else {
             s.chrome.branch_open = false;
-            s.chrome.branch_rect = .{};
         }
-    }
+    } else s.chrome.branch_open = false;
 
     // Render App Updater status/progress pill and top Plugin Status Badges in remaining middle-right space.
     try paintUpdaterPill(f, &edge, x + 8, bar.y);
-    try paintPluginBadges(f, &edge, x + 8, bar.y);
+    if (view.w >= 1060) try paintPluginBadges(f, &edge, x + 8, bar.y);
 
     const daemon = if (f.store.daemon) |d| d.value else b.p.ConnectInfo{};
     if (f.store.connected and f.store.outdated_version and b.same(daemon.Backend, "kephal") and daemon.ActiveRuns == 0 and daemon.ActiveDAGRuns == 0 and f.store.active_runs.len == 0) {

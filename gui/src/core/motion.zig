@@ -214,6 +214,7 @@ pub const OccludedMotionGuard = struct {
     active_counts: [2]usize = .{ 0, 0 },
     reduce_motion: bool = false,
     modal_occludes_workbench: bool = false,
+    window_focused: bool = true,
 
     pub fn init(allocator: std.mem.Allocator) OccludedMotionGuard {
         return .{ .allocator = allocator };
@@ -248,7 +249,7 @@ pub const OccludedMotionGuard = struct {
     }
 
     pub fn isPaused(guard: *const OccludedMotionGuard, layer: Layer) bool {
-        return guard.reduce_motion or (layer == .workbench and guard.modal_occludes_workbench);
+        return !guard.window_focused or guard.reduce_motion or (layer == .workbench and guard.modal_occludes_workbench);
     }
 
     pub fn frameRequested(guard: *const OccludedMotionGuard) bool {
@@ -258,6 +259,44 @@ pub const OccludedMotionGuard = struct {
         return false;
     }
 };
+
+/// Smoke-test telemetry for the busiest rolling second of GPU work.
+pub const GpuMeter = struct {
+    const Sample = struct { at: i64, ns: u64 };
+    // The window backends report display rates up to 1000 Hz.
+    samples: [1024]Sample = undefined,
+    head: usize = 0,
+    len: usize = 0,
+    sum: u64 = 0,
+    peak_second: u64 = 0,
+
+    pub fn record(m: *GpuMeter, at: i64, frequency: i64, ns: u64) void {
+        while (m.len > 0 and (m.len == m.samples.len or at - m.samples[m.head].at >= frequency)) {
+            m.sum -= m.samples[m.head].ns;
+            m.head = (m.head + 1) % m.samples.len;
+            m.len -= 1;
+        }
+        m.samples[(m.head + m.len) % m.samples.len] = .{ .at = at, .ns = ns };
+        m.len += 1;
+        m.sum += ns;
+        m.peak_second = @max(m.peak_second, m.sum);
+    }
+};
+
+test "rolling GPU telemetry retains a full second at 360 Hz" {
+    var meter: GpuMeter = .{};
+    for (0..720) |i| meter.record(@intCast(i), 360, 2);
+    try std.testing.expectEqual(720, meter.peak_second);
+    meter.record(1080, 360, 1);
+    try std.testing.expectEqual(1, meter.sum);
+}
+
+/// Round up in host clock ticks so fractional refresh periods cannot overrun
+/// the requested ceiling. Zero Hertz has no deadline and parks the message pump.
+pub fn frameInterval(frequency: i64, hz: u32) ?i64 {
+    if (hz == 0) return null;
+    return 1 + @divTrunc(@max(1, frequency) - 1, hz);
+}
 
 pub const FrameScheduler = OccludedMotionGuard;
 
@@ -274,3 +313,13 @@ pub const TestClock = struct {
         return dt;
     }
 };
+
+test "native display intervals round up by less than one clock tick" {
+    const frequency: i64 = 10_000_003;
+    try std.testing.expect(frameInterval(frequency, 0) == null);
+    for ([_]u32{ 60, 120, 144, 165, 240, 360 }) |hz| {
+        const period = frameInterval(frequency, hz).?;
+        try std.testing.expect(period * hz >= frequency);
+        try std.testing.expect((period - 1) * hz < frequency);
+    }
+}

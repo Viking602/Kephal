@@ -52,7 +52,8 @@ pub const VkBackend = struct {
         const t = if (canvas) |c| c.target else try headlessTarget(width, height);
         errdefer if (canvas == null) closeHeadless(t);
         t.images = 3;
-        if (builtin.os.tag == .windows) t.mailbox = true;
+        // ZUI falls back to FIFO when MAILBOX is unavailable.
+        t.mailbox = true;
         const d = t.device;
         var props: vk.VkPhysicalDeviceProperties = undefined;
         d.i.vkGetPhysicalDeviceProperties(d.physical, &props);
@@ -97,7 +98,6 @@ pub const VkBackend = struct {
                     t.stale = result == vk.VK_SUBOPTIMAL_KHR;
                     t.current = index;
                     t.await_image = semaphore;
-                    t.frames[index].layout = vk.VK_IMAGE_LAYOUT_UNDEFINED;
                     return .ready;
                 },
                 vk.VK_NOT_READY, vk.VK_TIMEOUT => return .busy,
@@ -109,9 +109,35 @@ pub const VkBackend = struct {
         return if (try t.begin()) .rebuilt else .busy;
     }
 
+    /// Queue a swapchain image after the renderer has copied its accumulated
+    /// damage. Target.send supplies the acquisition wait and per-image signal.
+    pub fn presentCopied(b: *VkBackend, rects: []const vk.VkRectLayerKHR) !void {
+        const t = b.target;
+        const index = t.current.?;
+        try t.send();
+        t.current = null;
+        t.whole = false;
+        t.damaged = 0;
+        const region = vk.VkPresentRegionKHR{ .rectangleCount = @intCast(rects.len), .pRectangles = rects.ptr };
+        const regions = vk.VkPresentRegionsKHR{ .sType = vk.VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR, .swapchainCount = 1, .pRegions = &region };
+        const info = vk.VkPresentInfoKHR{
+            .sType = vk.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .pNext = if (b.device.present_regions and rects.len != 0) &regions else null,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &t.finished[index],
+            .swapchainCount = 1,
+            .pSwapchains = &t.swapchain,
+            .pImageIndices = &index,
+        };
+        const result = b.device.d.vkQueuePresentKHR(b.device.queue, &info);
+        if (result == vk.VK_ERROR_OUT_OF_DATE_KHR or result == vk.VK_SUBOPTIMAL_KHR) t.stale = true else try check(result);
+    }
+
     pub fn commands(b: *VkBackend) !vk.VkCommandBuffer {
         const t = b.target;
         const s = &t.slots[(t.slot + 1) % t.slots.len];
+        if (!t.recording and b.canvas != null and t.slots[t.slot].pending)
+            try check(b.device.d.vkWaitForFences(b.device.handle, 1, &t.slots[t.slot].fence, 1, std.math.maxInt(u64)));
         if (!t.recording and s.pending) try check(b.device.d.vkWaitForFences(b.device.handle, 1, &s.fence, 1, std.math.maxInt(u64)));
         return t.commands();
     }

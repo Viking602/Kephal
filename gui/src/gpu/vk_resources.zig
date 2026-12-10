@@ -26,6 +26,7 @@ pub const TexEntry = struct {
     id: u64,
     last_frame: u64,
     revision: u64 = 0,
+    clip_key: ?u64 = null,
 };
 
 pub fn move(t: *ext.Target, im: *Image, layout: vk.VkImageLayout) !void {
@@ -43,6 +44,7 @@ pub const FrameSlot = struct {
     pools: std.ArrayList(vk.VkDescriptorPool) = .empty,
     pool_index: usize = 0,
     batch_sets: std.AutoHashMapUnmanaged([3]u64, vk.VkDescriptorSet) = .empty,
+    scene_sets: std.AutoHashMapUnmanaged([9]u64, vk.VkDescriptorSet) = .empty,
     retired_images: std.ArrayList(Image) = .empty,
     retired_buffers: std.ArrayList(Buffer) = .empty,
 
@@ -58,6 +60,7 @@ pub const FrameSlot = struct {
         s.collect(d);
         s.pool_index = 0;
         s.batch_sets.clearRetainingCapacity();
+        s.scene_sets.clearRetainingCapacity();
         for (s.pools.items) |p| try check(backend.extra.vkResetDescriptorPool(d.handle, p, 0));
         if (s.hosts.items.len > 1) {
             var total: usize = 0;
@@ -76,6 +79,7 @@ pub const FrameSlot = struct {
         for (s.hosts.items) |*buf| buf.destroy(d);
         for (s.pools.items) |p| d.d.vkDestroyDescriptorPool(d.handle, p, null);
         s.batch_sets.deinit(alloc);
+        s.scene_sets.deinit(alloc);
         inline for (.{ &s.hosts, &s.pools, &s.retired_images, &s.retired_buffers }) |list| list.deinit(alloc);
     }
 

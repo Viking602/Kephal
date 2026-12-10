@@ -38,7 +38,7 @@ pub const IconAtlas = struct {
         file: struct { id: FileIconId, px: u16, dark: bool },
     };
     const BrandKind = enum { unknown, missing, mask, color };
-    const Brand = struct { id: u32, preferred: BrandKind = .unknown, missing_mask: bool = false };
+    const Brand = struct { id: u32, preferred: BrandKind = .unknown };
     const Image = struct {
         uv: draw.Rect,
         colored: bool,
@@ -116,9 +116,9 @@ pub const IconAtlas = struct {
         return entry.value_ptr;
     }
 
-    fn brandImage(self: *IconAtlas, slug: []const u8, px: u16, prefer_color: bool, dark: bool) !?Image {
+    fn brandImage(self: *IconAtlas, slug: []const u8, px: u16, dark: bool) !?Image {
         const brand = try self.internBrand(slug);
-        const kind = if (prefer_color) brand.preferred else if (brand.missing_mask) BrandKind.missing else BrandKind.mask;
+        const kind = brand.preferred;
         if (kind == .missing) return null;
         const color_variant: Variant = if (dark) .dark else .light;
         var key = Key{ .brand = .{ .id = brand.id, .px = px, .variant = if (kind == .color) color_variant else .mask } };
@@ -127,14 +127,13 @@ pub const IconAtlas = struct {
         }
 
         const a = self.engine.a;
-        const source = rich.ai_logo.resolveBrandSvg(a, slug, prefer_color) catch |err| {
+        const source = rich.ai_logo.resolveBrandSvg(a, slug, true) catch |err| {
             if (err != error.BrandNotFound) return err;
-            if (prefer_color) brand.preferred = .missing;
-            brand.missing_mask = true;
+            brand.preferred = .missing;
             return null;
         };
         defer source.deinit(a);
-        if (prefer_color) brand.preferred = if (source.colored) .color else .mask;
+        brand.preferred = if (source.colored) .color else .mask;
         key.brand.variant = if (source.colored) color_variant else .mask;
         const uv = self.entries.get(key) orelse blk: {
             try self.entries.ensureUnusedCapacity(a, 1);
@@ -151,7 +150,7 @@ pub const IconAtlas = struct {
     pub fn drawBrandSlug(self: *IconAtlas, scene: *draw.Scene, slug: []const u8, rect: Rect, mono_ink: ?draw.Vec4, p: *const theme.Palette, scale: f32) !void {
         if (rect.isEmpty()) return;
         const px = try pixelSize(@min(rect.w, rect.h), scale);
-        const image = try self.brandImage(slug, px, mono_ink == null, p.dark) orelse
+        const image = try self.brandImage(slug, px, p.dark) orelse
             return self.drawIcon(scene, null, .sparkles, rect, mono_ink orelse p.accent, scale);
         try image.emit(scene, squareDest(rect, px, scale), mono_ink orelse p.text);
     }
@@ -212,7 +211,7 @@ pub const IconAtlas = struct {
             try scene.border(q, rad, theme.hex(spec.tile), theme.withAlpha(accent2, 0.53), @splat(scale), false);
         }
         const slug = rich.ai_logo.aiBrandSlug(runtime_id);
-        if (try self.brandImage(slug, px, true, p.dark)) |image| {
+        if (try self.brandImage(slug, px, p.dark)) |image| {
             try image.emit(scene, squareDest(tile, px, scale), theme.hex(spec.logo_mono));
         } else {
             var buf: [8]u8 = undefined;

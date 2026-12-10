@@ -44,7 +44,7 @@ pub const StudioAction = union(enum) {
     handoff_open_worker: []const u8,
     handoff_open_finding: FindingTarget,
     tern_spawn: struct { parent_id: ?[]const u8 },
-    tern_launch: struct { parent_id: ?[]const u8, args: []const u8 },
+    tern_launch: tern_dag.LaunchRequest,
     tern_attach: []const u8,
     tern_focus: []const u8,
     tern_relaunch: []const u8,
@@ -85,13 +85,14 @@ pub const StudioState = struct {
     /// Keep the state at a stable address while mounted. Call before removing
     /// the view from the host or destroying its UI context.
     pub fn deactivate(s: *StudioState) void {
-        if (s.motion_context) |c| c.scheduler.unregister(s.motionId());
         s.motion_context = null;
         s.painted_mode = null;
+        s.hud.reveal_start = null;
         s.dag.drag = null;
         s.dag.middle = null;
         s.dag.wiring = null;
         s.tern.drag = null;
+        s.tern.mounted = null;
         s.board.drag = null;
     }
 
@@ -107,20 +108,17 @@ pub const StudioState = struct {
         if (s.on_action) |send| send(s.action_context, action);
     }
 
-    fn motionId(s: *StudioState) u64 {
-        return g.w.childId(g.id("studio.pulse"), @intFromPtr(s));
-    }
-
     pub fn pulse(s: *StudioState, c: *g.C) f32 {
+        if (!s.tern.host_connected or c.paused()) return 0.5;
         s.pulsing = true;
-        if (c.scheduler.reduce_motion) return 0.5;
+        c.animate();
         return @floatCast((1.0 + @sin(c.workbench_time * (2 * std.math.pi / 2.4))) * 0.5);
     }
 
     /// Forward native events here before UiContext.platformEvent. A true
     /// result consumes the event. Widget input handles left drag and wheel.
     pub fn handlePlatformEvent(s: *StudioState, c: *g.C, event: ui.platform.Event) bool {
-        if (s.mode != .dag_canvas or s.painted_mode != .dag_canvas or c.scheduler.modal_occludes_workbench) {
+        if (s.mode != .dag_canvas or s.dag.editor_page != 0 or s.painted_mode != .dag_canvas or c.scheduler.modal_occludes_workbench) {
             s.dag.middle = null;
             return false;
         }
@@ -142,7 +140,6 @@ pub fn paint(c: *g.C, bounds: g.Rect, s: *StudioState) !void {
         .tern_dag => try tern_dag.paint(c, bounds, s),
         .hud_dashboard => try hud_dashboard.paint(c, bounds, s),
     }
-    try c.scheduler.register(s.motionId(), .workbench, s.pulsing);
 }
 
 test {

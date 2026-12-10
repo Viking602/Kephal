@@ -8,6 +8,34 @@ const selection = b.ui.selection;
 const A = std.mem.Allocator;
 const Shaped = text.ShapedLine;
 
+// A rewrite (for example a file-citation directive) emits a single atomic
+// display span. Unchanged bytes after it retain their original source offset.
+pub const Rewrite = struct {
+    start: usize,
+    end: usize,
+    original_start: usize,
+    original_end: usize,
+
+    fn original(edits: []const Rewrite, at: usize) usize {
+        var prev: ?Rewrite = null;
+        for (edits) |edit| {
+            if (at < edit.start) break;
+            if (at < edit.end) return edit.original_start;
+            prev = edit;
+        }
+        return if (prev) |edit| edit.original_end + (at - edit.end) else at;
+    }
+};
+pub const Projection = struct {
+    pictures: std.ArrayList(Rewrite) = .empty,
+    directives: std.ArrayList(Rewrite) = .empty,
+    base: usize = 0,
+
+    fn original(p: Projection, at: usize) usize {
+        return p.base + Rewrite.original(p.pictures.items, Rewrite.original(p.directives.items, at - p.base));
+    }
+};
+
 pub const Style = struct {
     size: f32 = 15,
     weight: b.w.FontWeight = .regular,
@@ -54,6 +82,7 @@ const Run = struct {
     style: Style,
     ink: b.w.Color,
     control_start: usize,
+    source_start: usize,
     level: u8 = 0,
     mixed: bool = false,
 };
@@ -156,6 +185,9 @@ pub const Flow = struct {
     runs: std.ArrayList(Run) = .empty,
     fragments: std.ArrayList(Fragment) = .empty,
     rows: std.ArrayList(Row) = .empty,
+    reveal: ?*const @import("stream_pacer.zig").StreamReveal = null,
+    source_cursor: usize = 0,
+    projection: ?*const Projection = null,
     first_run: usize = 0,
     height: f32 = 0,
     first_baseline: f32 = 0,
@@ -169,7 +201,8 @@ pub const Flow = struct {
         const a = flow.f.c.temp();
         const start = flow.bytes.items.len;
         try flow.bytes.appendSlice(a, bytes);
-        try flow.runs.append(a, .{ .start = start, .end = flow.bytes.items.len, .style = style, .ink = ink, .control_start = start });
+        try flow.runs.append(a, .{ .start = start, .end = flow.bytes.items.len, .style = style, .ink = ink, .control_start = start, .source_start = flow.source_cursor });
+        flow.source_cursor += bytes.len;
     }
 
     // Measure whole shaped runs at their actual line edges. The committing pass
@@ -342,6 +375,18 @@ pub const Flow = struct {
         if (start < buf.len or start == 0 or !omit_terminal_line) try flow.paragraph(logical, start, buf.len);
     }
 
+    fn sourceByte(flow: *const Flow, frag: Fragment, display_byte: usize) usize {
+        const at = frag.run.source_start + (if (frag.run.style.file != null) 0 else display_byte - frag.run.control_start);
+        return if (flow.projection) |p| p.original(at) else at;
+    }
+
+    fn fadeDecoration(flow: *Flow, frag: Fragment, first: usize) void {
+        const track = flow.reveal orelse return;
+        const c = flow.f.c;
+        const sample = track.sampleAt(c.now, flow.sourceByte(frag, frag.start));
+        c.scene.applyPoseAndOpacity(first, c.scene.clips.items.len, 0, sample.dy * c.scale, 1, 1, 0, 0, sample.alpha);
+    }
+
     pub fn paint(flow: *Flow) !void {
         if (!flow.draw) return;
         const c = flow.f.c;
@@ -368,20 +413,48 @@ pub const Flow = struct {
                     }
                 }
             }
+            const first = c.scene.items.items.len;
             if (s.file != null) {
                 try c.border(box, 5, if (hit.hovered) c.palette.surface_hover else c.palette.surface, if (hit.focused and c.focus_visible) c.palette.focus else c.palette.border_subtle, 0.8);
             } else if (s.code) {
-                try c.border(box, 5, c.palette.inline_code_bg, c.palette.inline_code_border, 1 / c.scale);
+                try c.border(box, 5, c.palette.inline_code_bg, c.palette.inline_code_border, 0.5);
             }
+            if (s.capsule()) flow.fadeDecoration(frag, first);
         }
         try c.paintSelectionFor(flow.selection_id, c.palette.highlight_bg);
         for (flow.fragments.items) |frag| {
             if (frag.box.intersect(c.layer.clip).isEmpty()) continue;
             const s = frag.run.style;
-            if (s.file) |path| try c.fileIcon(path, b.rect(frag.box.x + 5, frag.box.y + (frag.box.h - 13) / 2, 13, 13));
+            if (s.file) |path| {
+                const first = c.scene.items.items.len;
+                try c.fileIcon(path, b.rect(frag.box.x + 5, frag.box.y + (frag.box.h - 13) / 2, 13, 13));
+                flow.fadeDecoration(frag, first);
+            }
+            const first_glyph = c.scene.items.items.len;
             try frag.line.emit(c.scene, frag.x * c.scale, frag.baseline * c.scale, frag.run.ink);
+            if (flow.reveal) |track| {
+                if (flow.sourceByte(frag, frag.end - 1) >= track.settledPrefix()) {
+                    for (c.scene.items.items[first_glyph..]) |*item| {
+                        const q = item.i.rect;
+                        const center = q[0] + q[2] / 2 - frag.x * c.scale;
+                        const caret = frag.line.byteOffsetAtX(center);
+                        // Hit testing returns the nearest caret, including the
+                        // far edge. Sample the glyph on this side of that edge.
+                        const edge = frag.line.xForByteOffset(caret);
+                        const trailing = if (frag.run.level % 2 == 0) edge > center else edge < center;
+                        const byte = @min(frag.end - 1, frag.start + (frag.sourceOffset(caret) -| @intFromBool(trailing)));
+                        const sample = track.sampleAt(c.now, flow.sourceByte(frag, byte));
+                        item.i.color[3] *= sample.alpha;
+                        const dy = sample.dy * c.scale;
+                        item.i.rect[1] += dy;
+                        item.area.bottom += @intFromFloat(@ceil(dy));
+                    }
+                }
+            }
+            const decoration = c.scene.items.items.len;
             if (s.underline) try c.box(b.rect(frag.x, frag.baseline + 1.5, frag.line.width / c.scale, 1 / c.scale), 0, frag.run.ink);
             if (s.strike) try c.box(b.rect(frag.x, frag.baseline - s.size * 0.30, frag.line.width / c.scale, 1 / c.scale), 0, frag.run.ink);
+            if (s.underline or s.strike) flow.fadeDecoration(frag, decoration);
         }
     }
 };

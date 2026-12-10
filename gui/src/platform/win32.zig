@@ -4,7 +4,6 @@ const ui = @import("mod.zig");
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 const a = std.heap.c_allocator;
 const class = wide("KephalNativeZigWindow");
-const wake_timer_id: usize = 0x4B50;
 
 fn lo(v: anytype) u16 {
     return @truncate(@as(u64, @bitCast(v)));
@@ -186,9 +185,9 @@ pub fn notify(alloc: std.mem.Allocator, title: []const u8, body: []const u8, _: 
 }
 pub fn enumerateFontFamilies(alloc: std.mem.Allocator) ![]const []const u8 {
     const defaults = [_][]const u8{
-        "OpenSI Mono",   "Segoe UI",        "Microsoft YaHei UI", "Cascadia Mono",
-        "Cascadia Code", "Consolas",        "JetBrains Mono",     "Fira Code",
-        "Inter",         "Arial",           "Calibri",            "Georgia",
+        "OpenSI Mono",     "Segoe UI",    "Microsoft YaHei UI", "Cascadia Mono",
+        "Cascadia Code",   "Consolas",    "JetBrains Mono",     "Fira Code",
+        "Inter",           "Arial",       "Calibri",            "Georgia",
         "Times New Roman", "Courier New",
     };
     const out = try alloc.alloc([]const u8, defaults.len);
@@ -215,6 +214,10 @@ pub const Window = struct {
     cursor: ui.Cursor = .arrow,
     pressed_buttons: u8 = 0,
     timer_fired: bool = false,
+    wake_deadline: i64 = 0,
+    frame_start: i64 = 0,
+    monitor: w.HMONITOR = null,
+    appearance_changed: bool = true,
 
     pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
         self.* = .{ .context = ctx, .handler = cb };
@@ -251,13 +254,13 @@ pub const Window = struct {
         self.frequency = freq.QuadPart;
         self.timer = w.CreateWaitableTimerExW(null, null, w.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, w.TIMER_ALL_ACCESS);
         if (self.timer == null) self.timer = w.CreateWaitableTimerExW(null, null, 0, w.TIMER_ALL_ACCESS);
+        self.monitor = w.MonitorFromWindow(self.hwnd, w.MONITOR_DEFAULTTONEAREST);
         self.refresh_hz = self.monitorRefreshRate();
         _ = w.ShowWindow(self.hwnd, if (smoke) w.SW_SHOWNOACTIVATE else w.SW_SHOW);
     }
     pub fn close(self: *Window) void {
         if (self.timer != null) _ = w.CloseHandle(self.timer);
         if (self.hwnd != null) {
-            _ = w.KillTimer(self.hwnd, wake_timer_id);
             _ = w.SetWindowLongPtrW(self.hwnd, w.GWLP_USERDATA, 0);
             _ = w.DestroyWindow(self.hwnd);
         }
@@ -287,6 +290,21 @@ pub const Window = struct {
     pub fn isMinimized(self: *const Window) bool {
         return w.IsIconic(self.hwnd) != 0;
     }
+    pub fn needsInitialPresent(_: *const Window) bool {
+        return false;
+    }
+    pub fn drawable(self: *const Window) bool {
+        if (self.isMinimized() or w.IsWindowVisible(self.hwnd) == 0) return false;
+        var cloaked: u32 = 0;
+        if (w.DwmGetWindowAttribute(self.hwnd, w.DWMWA_CLOAKED, &cloaked, @sizeOf(u32)) >= 0 and cloaked != 0) return false;
+        const dc = w.GetDC(self.hwnd) orelse return true;
+        defer _ = w.ReleaseDC(self.hwnd, dc);
+        var box: w.RECT = .{};
+        return w.GetClipBox(dc, &box) != w.NULLREGION;
+    }
+    pub fn focused(self: *const Window) bool {
+        return w.GetForegroundWindow() == self.hwnd;
+    }
     pub fn isMaximized(self: *const Window) bool {
         return w.IsZoomed(self.hwnd) != 0;
     }
@@ -299,8 +317,31 @@ pub const Window = struct {
         if (w.MonitorFromPoint(.{ .x = x, .y = y }, w.MONITOR_DEFAULTTONULL) != null)
             _ = w.SetWindowPos(self.hwnd, null, x, y, 0, 0, w.SWP_NOSIZE | w.SWP_NOZORDER | w.SWP_NOACTIVATE);
     }
+    pub fn refreshRate(self: *const Window) u32 {
+        return self.refresh_hz;
+    }
+    pub fn beginFrame(self: *Window, ts: i64) void {
+        self.frame_start = ts;
+    }
+    pub fn takeAppearanceChanged(self: *Window) bool {
+        const changed = self.appearance_changed;
+        self.appearance_changed = false;
+        return changed;
+    }
+    fn scheduleWakeAt(self: *Window, deadline: i64) void {
+        if (self.hwnd == null or self.isMinimized()) return;
+        if (self.wake_deadline == 0 or deadline < self.wake_deadline) self.wake_deadline = deadline;
+    }
+    pub fn scheduleFrameWake(self: *Window, delay_sec: f64) void {
+        const base = if (self.frame_start == 0) now() else self.frame_start;
+        self.scheduleWakeAt(base +| ui.wakeTicks(delay_sec, self.frequency));
+    }
     pub fn scheduleWakeAfterMs(self: *Window, delay_ms: u32) void {
-        if (self.hwnd != null) _ = w.SetTimer(self.hwnd, wake_timer_id, @max(1, delay_ms), null);
+        self.scheduleWakeAt(now() + @divTrunc(@as(i64, @max(1, delay_ms)) * self.frequency + 999, 1000));
+    }
+    pub fn cancelWake(self: *Window) void {
+        self.wake_deadline = 0;
+        self.timer_fired = false;
     }
     pub fn takeTimerFired(self: *Window) bool {
         const fired = self.timer_fired;
@@ -320,44 +361,90 @@ pub const Window = struct {
             _ = w.TranslateMessage(&msg);
             _ = w.DispatchMessageW(&msg);
         }
+        if (self.wake_deadline != 0 and now() >= self.wake_deadline) {
+            self.wake_deadline = 0;
+            self.timer_fired = true;
+            self.send(.wake);
+        }
     }
     pub fn wait(self: *Window, animate: bool) bool {
         return self.waitRate(animate, 0);
     }
     pub fn waitRate(self: *Window, animate: bool, max_hz: u32) bool {
+        const frame_due: ?i64 = if (animate) self.frameDeadline(max_hz) else null;
+        // A single interruptible timer serves both VBlank and widget deadlines.
+        const deadline = if (self.wake_deadline == 0) frame_due else @min(frame_due orelse self.wake_deadline, self.wake_deadline);
         var delay_ms: u32 = w.INFINITE;
         var count: u32 = 0;
-        if (animate) {
-            var timing = w.DWM_TIMING_INFO{ .cbSize = @sizeOf(w.DWM_TIMING_INFO) };
-            const ok = w.DwmGetCompositionTimingInfo(null, &timing) >= 0 and timing.qpcRefreshPeriod > 0;
-            const period: i64 = if (ok) @intCast(timing.qpcRefreshPeriod) else @divTrunc(self.frequency, @max(self.refresh_hz, 1));
-            const current = now();
-            const vblank: i64 = if (ok) @intCast(timing.qpcVBlank) else 0;
-            var ticks = ui.phaseDelay(current, vblank, period);
-            if (max_hz != 0 and period > 0) {
-                const target_period = @divTrunc(self.frequency, @as(i64, max_hz));
-                if (target_period > period) {
-                    const target = current + ui.phaseDelay(current, 0, target_period);
-                    ticks = target - current + @mod(vblank - target, period);
-                }
-            }
-            delay_ms = @intCast(@max(1, @divTrunc(ticks * 1000 + self.frequency - 1, self.frequency)));
-            var due = w.LARGE_INTEGER{ .QuadPart = -@as(i64, @intCast(@max(1, @divTrunc(ticks * 10000000, self.frequency)))) };
+        if (deadline) |at| {
+            const clock = now();
+            const ticks = at - clock;
+            if (ticks <= 0) return frame_due != null and clock >= frame_due.?;
+            delay_ms = std.math.lossyCast(u32, @divTrunc(@as(i128, ticks) * 1000 + self.frequency - 1, self.frequency));
+            delay_ms = @min(delay_ms, w.INFINITE - 1);
+            const remaining = std.math.lossyCast(i64, @divTrunc(@as(i128, ticks) * 10_000_000 + self.frequency - 1, self.frequency));
+            var due = w.LARGE_INTEGER{ .QuadPart = -remaining };
             if (self.timer != null and w.SetWaitableTimer(self.timer, &due, 0, null, null, 0) != 0) {
                 count = 1;
                 delay_ms = w.INFINITE;
             }
         }
         const result = w.MsgWaitForMultipleObjectsEx(count, if (count == 0) null else &self.timer, delay_ms, w.QS_ALLINPUT, w.MWMO_INPUTAVAILABLE);
-        return animate and (result == w.WAIT_TIMEOUT or (count == 1 and result == w.WAIT_OBJECT_0));
+        if (count != 0 and result != w.WAIT_OBJECT_0) _ = w.CancelWaitableTimer(self.timer);
+        return frame_due != null and now() >= frame_due.?;
     }
+    fn compositionTiming() ?w.DWM_TIMING_INFO {
+        var timing = w.DWM_TIMING_INFO{ .cbSize = @sizeOf(w.DWM_TIMING_INFO) };
+        if (w.DwmGetCompositionTimingInfo(null, &timing) < 0) return null;
+        return timing;
+    }
+
+    fn frameDeadline(self: *Window, max_hz: u32) i64 {
+        const period = ui.framePeriod(self.frequency, self.refresh_hz, max_hz);
+        if (max_hz == 0 or max_hz >= self.refresh_hz) {
+            if (compositionTiming()) |timing| {
+                const physical = std.math.cast(i64, timing.qpcRefreshPeriod) orelse return self.frame_start + period;
+                if (physical == 0) return self.frame_start + period;
+                // DWM can describe a different output on mixed-refresh desktops.
+                const hz = @divTrunc(self.frequency + @divTrunc(physical, 2), physical);
+                if (hz == self.refresh_hz and timing.qpcVBlank != 0) {
+                    const clock = now();
+                    const next = clock + ui.phaseDelay(clock, @intCast(timing.qpcVBlank), physical);
+                    // A VBlank may have passed while rendering or dispatching input.
+                    return if (next - physical > self.frame_start) clock else next;
+                }
+            }
+        }
+        return self.frame_start + period;
+    }
+
     pub fn monitorRefreshRate(self: *const Window) u32 {
+        var hz: u32 = 0;
+        var primary = false;
         var mon = w.MONITORINFOEXW{ .unnamed_0 = .{ .cbSize = @sizeOf(w.MONITORINFOEXW) } };
         if (w.GetMonitorInfoW(w.MonitorFromWindow(self.hwnd, w.MONITOR_DEFAULTTONEAREST), @ptrCast(&mon)) != 0) {
+            primary = (mon.unnamed_0.dwFlags & w.MONITORINFOF_PRIMARY) != 0;
             var mode = w.DEVMODEW{ .dmSize = @sizeOf(w.DEVMODEW) };
-            if (w.EnumDisplaySettingsW(&mon.szDevice, @bitCast(@as(i32, -1)), &mode) != 0 and mode.dmDisplayFrequency > 1) return mode.dmDisplayFrequency;
+            if (w.EnumDisplaySettingsW(&mon.szDevice, w.ENUM_CURRENT_SETTINGS, &mode) != 0 and mode.dmDisplayFrequency > 1 and mode.dmDisplayFrequency <= 1000)
+                hz = mode.dmDisplayFrequency;
         }
-        return 60;
+        if (compositionTiming()) |timing| {
+            var dwm_hz: u32 = 0;
+            const ratio = timing.rateRefresh;
+            if (ratio.uiDenominator != 0) {
+                const rate = (@as(u64, ratio.uiNumerator) + ratio.uiDenominator / 2) / ratio.uiDenominator;
+                if (rate >= 1 and rate <= 1000) dwm_hz = @intCast(rate);
+            }
+            if (timing.qpcRefreshPeriod != 0) {
+                const period = timing.qpcRefreshPeriod;
+                const rate = (@as(u64, @intCast(self.frequency)) + period / 2) / period;
+                if (rate >= 1 and rate <= 1000) dwm_hz = @max(dwm_hz, @as(u32, @intCast(rate)));
+            }
+            // DWM reports desktop timing. On a secondary output use it only
+            // when its cadence agrees with that output's rounded display mode.
+            if (primary or hz == 0 or @abs(@as(i64, hz) - dwm_hz) <= 1) hz = @max(hz, dwm_hz);
+        }
+        return if (hz != 0) hz else 60;
     }
     pub fn setCursor(self: *Window, shape: ui.Cursor) void {
         self.cursor = shape;
@@ -497,12 +584,22 @@ pub const Window = struct {
             },
             w.WM_DPICHANGED => {
                 self.dpi = hi(wp);
+                self.refresh_hz = self.monitorRefreshRate();
                 const rc: *const w.RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
                 _ = w.SetWindowPos(hwnd, null, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, w.SWP_NOZORDER | w.SWP_NOACTIVATE);
                 self.send(.{ .dpi_change = self.dpi });
             },
             w.WM_SIZE, w.WM_EXITSIZEMOVE => self.send(.{ .resize = self.size() }),
-            w.WM_DISPLAYCHANGE, w.WM_MOVE => self.refresh_hz = self.monitorRefreshRate(),
+            w.WM_DISPLAYCHANGE => self.refresh_hz = self.monitorRefreshRate(),
+            w.WM_WINDOWPOSCHANGED => {
+                const monitor = w.MonitorFromWindow(hwnd, w.MONITOR_DEFAULTTONEAREST);
+                if (self.monitor != monitor) {
+                    self.monitor = monitor;
+                    self.refresh_hz = self.monitorRefreshRate();
+                }
+                // DefWindowProc delivers WM_SIZE and WM_MOVE for this change.
+                return w.DefWindowProcW(hwnd, msg, wp, lp);
+            },
             w.WM_MOUSEMOVE => {
                 if (!self.tracking) {
                     var track = w.TRACKMOUSEEVENT{ .cbSize = @sizeOf(w.TRACKMOUSEEVENT), .dwFlags = w.TME_LEAVE, .hwndTrack = hwnd };
@@ -572,12 +669,9 @@ pub const Window = struct {
             },
             w.WM_DROPFILES => self.drop(@ptrFromInt(wp)) catch {},
             w.WM_CLOSE => self.send(.close_requested),
-            w.WM_TIMER => {
-                if (wp == wake_timer_id) {
-                    _ = w.KillTimer(hwnd, wake_timer_id);
-                    self.timer_fired = true;
-                    self.send(.wake);
-                }
+            w.WM_SETTINGCHANGE, w.WM_THEMECHANGED => {
+                self.appearance_changed = true;
+                self.send(.wake);
             },
             w.WM_APP + 1 => self.send(.wake),
             w.WM_ERASEBKGND => return 1,

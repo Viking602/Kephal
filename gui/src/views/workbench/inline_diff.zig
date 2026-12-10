@@ -12,6 +12,7 @@ const Row = struct { kind: d.RowKind, text: []const u8, number: usize = 0, chang
 const Lines = struct {
     iter: std.mem.SplitIterator(u8, .scalar),
     in_hunk: bool = false,
+    has_rows: bool = false,
     old: usize = 1,
     new: usize = 1,
     fn init(raw: []const u8) Lines {
@@ -30,7 +31,8 @@ const Lines = struct {
                 var fields = std.mem.tokenizeScalar(u8, s[2..], ' ');
                 self.old = hunkStart(fields.next(), '-') orelse 1;
                 self.new = hunkStart(fields.next(), '+') orelse 1;
-                return .{ .kind = .hunk, .text = s };
+                if (!self.has_rows) continue;
+                return .{ .kind = .hunk, .text = "···" };
             }
             if (!self.in_hunk and (std.mem.startsWith(u8, s, "+++ ") or std.mem.startsWith(u8, s, "--- "))) continue;
             const kind: d.RowKind = switch (s[0]) {
@@ -42,6 +44,7 @@ const Lines = struct {
             const n = if (kind == .del) self.old else self.new;
             if (kind != .add) self.old +|= 1;
             if (kind != .del) self.new +|= 1;
+            self.has_rows = true;
             return .{ .kind = kind, .text = s[1..], .number = n };
         }
         return null;
@@ -50,9 +53,17 @@ const Lines = struct {
 
 fn diffHeight(raw: []const u8, max_lines: usize) f32 {
     var lines = Lines.init(raw);
-    var n: usize = 0;
-    while (n < max_lines and lines.next() != null) n += 1;
-    return if (n == 0) 0 else 8 + b.num(n) * 19;
+    var height: f32 = 9;
+    for (0..max_lines) |_| {
+        const item = lines.next() orelse break;
+        height += rowHeight(item);
+        if (height >= 320) break;
+    }
+    return if (max_lines == 0) 0 else 32 + @min(320, height);
+}
+
+fn rowHeight(item: Row) f32 {
+    return if (item.kind == .hunk) 20 else 22;
 }
 
 fn hunkStart(field: ?[]const u8, sign: u8) ?usize {
@@ -118,28 +129,83 @@ pub fn paintInlineDiff(f: *b.Frame, key: u64, r: b.R, diff_text: []const u8, max
 }
 
 pub fn paintInlineDiffForPath(f: *b.Frame, key: u64, r: b.R, path: []const u8, raw: []const u8, max_lines: usize) !f32 {
+    const counts = delta(raw);
+    return paintFile(f, key, r, .{ .path = path, .diff = raw, .added = counts.add, .removed = counts.del }, max_lines);
+}
+
+pub fn paintFile(f: *b.Frame, key: u64, r: b.R, file: FileChange, max_lines: usize) !f32 {
     const c = f.c;
-    const rows = try diffRows(c.temp(), raw);
-    if (rows.len == 0 or max_lines == 0) return 0;
-    const h = 8 + b.num(@min(rows.len, max_lines)) * 19;
+    const path = file.path;
+    const rows = try diffRows(c.temp(), file.diff);
+    if (max_lines == 0) return 0;
+    var all_h: f32 = 0;
+    var shown_h: f32 = 0;
+    for (rows, 0..) |item, i| {
+        all_h += rowHeight(item);
+        if (i < max_lines) shown_h = all_h;
+    }
+    const h = 32 + @min(320, shown_h + 9);
     const frame = rect(r.x, r.y, r.w, h);
-    try c.border(frame, 8, c.palette.code_bg, c.palette.code_border, 1);
-    try c.scene.pushClip(c.pixels(frame.inset(.all(1))), 7 * c.scale);
+    const white = b.ui.theme.hex(0xFFFFFF);
+    const bg = if (c.palette.dark) b.ui.theme.mix(c.palette.panel_opaque, white, 0.025) else white;
+    const rim = if (c.palette.dark) b.ui.theme.withAlpha(c.palette.border, 0.75) else c.palette.border_subtle;
+    try c.border(frame, 10, bg, rim, 1);
+    try c.scene.pushClip(c.pixels(frame.inset(.all(1))), 9 * c.scale);
     defer c.scene.popClip() catch unreachable;
-    const body = rect(r.x + 1, r.y + 4, r.w - 2, h - 8);
+    try c.box(rect(frame.x + 1, frame.y + 1, frame.w - 2, 30), 0, if (c.palette.dark) b.ui.theme.mix(c.palette.panel_opaque, white, 0.05) else b.ui.theme.hex(0xF7F7F8));
+    try c.box(rect(frame.x + 1, frame.y + 31, frame.w - 2, 1), 0, rim);
+    var right = frame.right() - 10;
+    if (file.diff.len != 0) {
+        const copy = rect(right - 22, r.y + 5, 22, 22);
+        const hit = try b.w.iconButton(c, b.keyId(key, "file.copy"), copy, .copy, .{ .tooltip = f.s.tr("Copy", "复制") });
+        if (hit.clicked) try f.emit(.{ .copy_text = file.diff });
+        right = copy.x - 8;
+    }
+    var labels: [2]b.ui.text.ShapedLine = undefined;
+    var count: usize = 0;
+    var delta_w: f32 = 0;
+    var inks: [2]b.w.Color = undefined;
+    for ([_]usize{ file.added, file.removed }, [_]u8{ '+', '-' }, [_]b.w.Color{ c.palette.diff_add, c.palette.diff_del }) |v, sign, ink| {
+        if (v == 0) continue;
+        labels[count] = try c.text.shapeSingleLine(try std.fmt.allocPrint(c.temp(), "{c}{d}", .{ sign, v }), .{ .px = 11.5 * c.scale, .weight = .medium, .mono = true, .tnum = true });
+        if (count > 0) delta_w += 5;
+        delta_w += labels[count].width / c.scale;
+        inks[count] = ink;
+        count += 1;
+    }
+    defer for (labels[0..count]) |*line| line.deinit();
+    const name = b.fallback(path, f.s.tr("Diff", "差异"));
+    const left = frame.x + 12;
+    const filename_w = @max(0, @min(right - left - delta_w - 8, try b.textWidth(c, name, 12, b.weight(460))));
+    try c.labelStyled(rect(left, r.y, filename_w, 32), name, .{ .px = 12, .weight = b.weight(460), .color = c.palette.text_muted });
+    var x = left + filename_w + 8;
+    for (labels[0..count], inks[0..count]) |line, ink| {
+        try line.emit(c.scene, x * c.scale, (r.y + 16) * c.scale + (line.ascent - line.descent) / 2, ink);
+        x += line.width / c.scale + 5;
+    }
+    const body = rect(r.x + 1, r.y + 36, r.w - 2, h - 41);
     var painter = DiffPainter{ .rows = rows, .lang = b.rich.syntax.normalizeLanguage(path) };
-    if (rows.len > max_lines) {
+    if (all_h > body.h) {
         const scroll_key = b.keyId(key, "diff.scroll");
         const slot = try f.s.timeline.diff_lists.getOrPut(f.s.allocator, scroll_key);
         if (!slot.found_existing) {
             slot.value_ptr.* = .init(f.s.allocator);
-            slot.value_ptr.setEstimatedHeight(19);
+            slot.value_ptr.setEstimatedHeight(22);
         }
+        try slot.value_ptr.setItemCount(rows.len);
+        for (rows, 0..) |item, i| slot.value_ptr.updateItemHeight(i, rowHeight(item));
         const caller = c.user_data;
         c.user_data = &painter;
         defer c.user_data = caller;
         try b.w.virtualListView(c, scroll_key, body, slot.value_ptr, rows.len, DiffPainter.paintRow);
-    } else for (0..rows.len) |i| try painter.draw(c, i, rect(body.x, body.y + b.num(i) * 19, body.w, 19));
+    } else {
+        var y = body.y;
+        for (rows, 0..) |item, i| {
+            const rh = rowHeight(item);
+            try painter.draw(c, i, rect(body.x, y, body.w, rh));
+            y += rh;
+        }
+    }
     return h;
 }
 
@@ -173,38 +239,39 @@ const DiffPainter = struct {
         if (row.kind == .hunk) {
             self.new_state = .{};
             self.old_state = .{};
-            try c.box(rect(rr.x + 38, rr.y + 9, rr.w - 46, 1), 0, c.palette.code_border);
-            try c.label(rect(rr.x, rr.y, 38, 19), "···", 12, c.palette.text_subtle, true);
+            try c.labelStyled(rr.inset(.{ .left = 12, .right = 14 }), row.text, .{ .px = 11, .mono = true, .color = c.palette.text_subtle });
             return;
         }
         const tokens = try self.tokenize(c, row);
         if (rr.intersect(c.layer.clip).isEmpty()) return;
         const add = row.kind == .add;
-        const tint = b.ui.theme.hex(if (add) 0x22C55E else 0xEF4444);
-        const ink = if (add) c.palette.diff_add else c.palette.diff_del;
+        const tint = b.ui.theme.hex(if (c.palette.dark) (if (add) @as(u24, 0x4ADE80) else 0xF87171) else (if (add) @as(u24, 0x22C55E) else 0xEF4444));
+        const number_color = b.ui.theme.hex(if (c.palette.dark) (if (add) @as(u24, 0x86EFAC) else 0xFCA5A5) else (if (add) @as(u24, 0x15803D) else 0xB91C1C));
+        const ink = if (c.palette.dark) tint else b.ui.theme.hex(if (add) 0x16A34A else 0xDC2626);
         if (row.kind != .context) {
-            try c.box(rr, 0, b.ui.theme.withAlpha(tint, if (c.palette.dark) 0.14 else 0.10));
-            try c.box(rect(rr.x, rr.y, 2, 19), 0, ink);
-            try c.labelStyled(rect(rr.x + 38, rr.y, 17, 19), if (add) "+" else "−", .{ .px = 12, .mono = true, .color = ink, .align_x = .center });
+            try c.box(rr, 0, b.ui.theme.withAlpha(tint, if (c.palette.dark) 0.12 else if (add) 0.105 else 0.095));
+            try c.box(rect(rr.x, rr.y, 2.5, rr.h), 0, ink);
         }
-        var number = try c.text.shapeSingleLine(try std.fmt.allocPrint(c.temp(), "{d}", .{row.number}), spec);
+        var numeral_spec = spec;
+        numeral_spec.px = 11.5 * c.scale;
+        var number = try c.text.shapeSingleLine(try std.fmt.allocPrint(c.temp(), "{d}", .{row.number}), numeral_spec);
         defer number.deinit();
-        const baseline = (rr.y + 9.5) * c.scale + (number.ascent - number.descent) / 2;
-        try c.scene.pushClip(c.pixels(rect(rr.x + 2, rr.y, 36, 19)), 0);
-        try number.emit(c.scene, (rr.x + 36) * c.scale - number.width, baseline, c.palette.text_subtle);
+        const baseline = (rr.y + rr.h / 2) * c.scale + (number.ascent - number.descent) / 2;
+        try c.scene.pushClip(c.pixels(rect(rr.x + 2.5, rr.y, 42, rr.h)), 0);
+        try number.emit(c.scene, (rr.x + 34.5) * c.scale - number.width, baseline, if (row.kind == .context) c.palette.text_subtle else number_color);
         try c.scene.popClip();
         if (row.text.len == 0) return;
         const spans = try c.temp().alloc(b.ui.text.InlineSpan, tokens.len);
         for (tokens, spans) |token, *span| span.* = .{ .text = row.text[token.start..][0..token.len], .spec = spec, .color = b.markdown_view.tokenInk(c, token.kind) };
         var code = try c.text.shapeInline(spans);
         defer code.deinit();
-        const x = rr.x + 60;
+        const x = rr.x + 46.5;
         if (row.changed[0] < row.changed[1]) {
             for (try code.selectionRects(c.temp(), row.changed[0], row.changed[1])) |box| {
-                try c.box(rect(x + box[0] / c.scale, rr.y + 1, box[2] / c.scale, 17), 3, b.ui.theme.withAlpha(tint, 0.24));
+                try c.box(rect(x + box[0] / c.scale, rr.y + 2, box[2] / c.scale, rr.h - 4), 3, b.ui.theme.withAlpha(tint, if (add) 0.26 else if (c.palette.dark) 0.28 else 0.24));
             }
         }
-        try code.emit(c.scene, x * c.scale, (rr.y + 9.5) * c.scale + (code.ascent - code.descent) / 2, c.palette.text);
+        try code.emit(c.scene, x * c.scale, (rr.y + rr.h / 2) * c.scale + (code.ascent - code.descent) / 2, c.palette.text);
     }
 };
 
@@ -507,6 +574,11 @@ const Node = struct {
     added: usize = 0,
     removed: usize = 0,
 
+    id: u64 = 0,
+    tile: b.R = .{},
+    progress: f32 = 0,
+    children_height: f32 = 0,
+
     fn less(_: void, a: *Node, z: *Node) bool {
         if ((a.file == null) != (z.file == null)) return a.file == null;
         return switch (std.mem.order(u8, a.sort_name, z.sort_name)) {
@@ -562,28 +634,73 @@ fn buildChangeTree(a: A, files: []const FileChange, root_path: []const u8) !Node
     return root;
 }
 
-const TreeRow = struct { node: *Node, tile: b.R, id: u64, open: bool };
 const preview_limit = 24;
 const Toggles = std.AutoHashMapUnmanaged(u64, void);
 
-// Folders start open. Keep their collapsed keys separate from expanded file keys.
-fn layoutTree(f: *b.Frame, key: u64, r: b.R, depth: usize, nodes: []*Node, toggles: *Toggles, rows: *std.ArrayList(TreeRow), y: *f32) !void {
-    for (nodes) |node| {
-        const id = if (node.file) |file| b.keyId(key, file.path) else b.keyId(b.keyId(key, "folder"), node.path);
-        const x = r.x + 5 + @min(b.num(depth) * 16, r.w * 0.35);
-        const tile = rect(x, y.*, r.right() - 5 - x, 30);
-        const expandable = node.file == null or node.file.?.diff.len > 0;
-        if (expandable and (try f.c.control(id, tile, true)).clicked) {
-            if (!toggles.remove(id)) try toggles.put(f.s.allocator, id, {});
-            f.c.requestFrame();
-        }
-        const open = expandable and (toggles.contains(id) != (node.file == null));
-        try rows.append(f.c.temp(), .{ .node = node, .tile = tile, .id = id, .open = open });
-        y.* += 30;
-        if (open) {
-            if (node.file) |file| y.* += diffHeight(file.diff, preview_limit) else try layoutTree(f, key, r, depth + 1, node.children.items, toggles, rows, y);
+fn directoryKeys(a: A, key: u64, nodes: []*Node, dirs: *std.ArrayList(u64)) !void {
+    for (nodes) |n| {
+        if (n.file) |file| {
+            n.id = b.keyId(key, file.path);
+        } else {
+            n.id = b.keyId(b.keyId(key, "folder"), n.path);
+            try dirs.append(a, n.id);
+            try directoryKeys(a, key, n.children.items, dirs);
         }
     }
+}
+
+fn activated(c: *b.C, id: u64) bool {
+    for (c.events.items) |e| if (e.target == id) switch (e.input) {
+        .up => if (e.clicked) return true,
+        .key => |k| if (k.code == .enter or k.code == .space) return true,
+        else => {},
+    };
+    return false;
+}
+
+fn directoryProgress(c: *b.C, id: u64, open: bool) !f32 {
+    const m = try c.memory(b.keyId(id, "reveal"));
+    const target: f64 = if (open) 1 else 0;
+    if (m.tween == null) m.tween = .init(target, target, 0, .softEase);
+    const tween = &m.tween.?;
+    if (tween.to != target) {
+        tween.retargetProportional(target, 0.21, 0.05, .softEase);
+        m.stamp = c.now;
+    }
+    if (c.instant_transition or c.scheduler.reduce_motion) {
+        tween.snap();
+    } else if (!c.paused()) {
+        _ = tween.step(c.now - m.stamp);
+        if (tween.active) c.animate();
+    }
+    m.stamp = c.now;
+    return @floatCast(tween.value);
+}
+
+fn layoutTree(f: *b.Frame, r: b.R, depth: usize, nodes: []*Node, toggles: *Toggles) !f32 {
+    var y = r.y;
+    for (nodes) |n| {
+        if (activated(f.c, n.id)) {
+            if (n.file != null and n.file.?.diff.len == 0) {
+                try f.emit(.open_changes);
+            } else if (!toggles.remove(n.id)) try toggles.put(f.s.allocator, n.id, {});
+            f.c.requestFrame();
+        }
+        const x = r.x + @min(b.num(depth) * 16, r.w * 0.35);
+        n.tile = rect(x, y, r.right() - x, if (n.file == null) 30 else 28);
+        y = n.tile.bottom() + 1;
+        const open = toggles.contains(n.id);
+        if (n.file) |file| {
+            if (open and file.diff.len > 0) n.children_height = diffHeight(file.diff, preview_limit);
+        } else {
+            n.progress = try directoryProgress(f.c, n.id, open);
+            if (n.progress > 0) {
+                n.children_height = n.progress * try layoutTree(f, rect(r.x, y, r.w, 0), depth + 1, n.children.items, toggles);
+            }
+        }
+        y += n.children_height;
+    }
+    return y - r.y;
 }
 
 fn statusMark(status: []const u8) []const u8 {
@@ -591,53 +708,155 @@ fn statusMark(status: []const u8) []const u8 {
     return if (status.len == 1) status else "M";
 }
 
-pub fn paintTurnChangesCard(f: *b.Frame, key: u64, r: b.R, files: []const FileChange, expanded: *bool, expanded_files: *Toggles) !f32 {
+const Badges = struct {
+    lines: [2]?b.ui.text.ShapedLine = .{ null, null },
+    width: f32 = 0,
+
+    fn init(c: *b.C, added: usize, removed: usize, px: f32, weight: b.w.FontWeight) !Badges {
+        var badges = Badges{};
+        errdefer badges.deinit();
+        for ([_]usize{ added, removed }, [_]u8{ '+', '-' }, 0..) |n, sign, i| {
+            if (n == 0) continue;
+            const label = try std.fmt.allocPrint(c.temp(), "{c}{d}", .{ sign, n });
+            badges.lines[i] = try c.text.shapeSingleLine(label, .{ .px = px * c.scale, .mono = true, .tnum = true, .weight = weight });
+            if (badges.width > 0) badges.width += 4;
+            badges.width += 13 + badges.lines[i].?.width / c.scale;
+        }
+        return badges;
+    }
+
+    fn deinit(badges: *Badges) void {
+        for (&badges.lines) |*line| if (line.*) |*l| l.deinit();
+    }
+
+    fn draw(badges: *const Badges, c: *b.C, left: f32, cy: f32) !void {
+        var x = left;
+        for (badges.lines, [_]b.w.Color{ c.palette.success, c.palette.danger }) |maybe, ink| {
+            const line = maybe orelse continue;
+            const tile = rect(x, cy - 10, 13 + line.width / c.scale, 20);
+            try c.border(tile, 10, b.ui.theme.withAlpha(ink, if (c.palette.dark) 0.15 else 0.11), b.ui.theme.withAlpha(ink, if (c.palette.dark) 0.28 else 0.24), 1);
+            try line.emit(c.scene, (x + 6.5) * c.scale, cy * c.scale + (line.ascent - line.descent) / 2, ink);
+            x = tile.right() + 4;
+        }
+    }
+};
+
+fn drawTree(f: *b.Frame, nodes: []*Node) anyerror!void {
     const c = f.c;
-    const view_width: f32 = if (r.w < 300) 28 else 74;
-    const view = rect(r.right() - view_width - 28, r.y + 5, view_width, 26);
-    const header = rect(r.x, r.y, r.w, 36);
-    if ((try c.control(key, header, true)).clicked) {
-        expanded.* = !expanded.*;
+    for (nodes) |n| {
+        const tile = n.tile;
+        if (!tile.intersect(c.layer.clip).isEmpty()) {
+            const hit = try c.control(n.id, tile, true);
+            if (hit.hovered or (hit.focused and c.focus_visible)) try c.box(tile, 6, c.palette.surface_hover);
+            const cy = tile.y + tile.h / 2;
+            var x = tile.x + 6;
+            if (n.file == null) {
+                try b.live_shimmer.paintChevron(c, rect(x, cy - 6, 12, 12), n.progress);
+                x += 19;
+            }
+            const icon = rect(x, cy - 7, 14, 14);
+            var badges = try Badges.init(c, n.added, n.removed, 12, b.weight(560));
+            defer badges.deinit();
+            var right = tile.right() - badges.width - 8;
+            try badges.draw(c, right, cy);
+            if (n.file) |file| {
+                try c.fileIcon(file.path, icon);
+                right -= 22;
+                const mark = statusMark(file.status);
+                const ink = if (b.same(mark, "A") or b.same(mark, "?")) c.palette.success else if (b.same(mark, "D")) c.palette.danger else c.palette.text_muted;
+                try c.labelWeight(rect(right, tile.y, 18, tile.h), mark, 11, .medium, ink, true);
+            } else try c.icon(if (n.progress > 0.5) .folder_open else .folder, icon, c.palette.icon_muted);
+            try c.labelStyled(rect(icon.right() + 7, tile.y, right - icon.right() - 12, tile.h), n.name, .{ .px = 12.5, .mono = true, .color = c.palette.text });
+        }
+        if (n.children_height <= 0) continue;
+        if (n.file) |file| {
+            _ = try paintInlineDiffForPath(f, n.id, rect(tile.x + 12, tile.bottom(), tile.w - 18, 0), file.path, file.diff, preview_limit);
+        } else if (n.progress >= 1) {
+            try drawTree(f, n.children.items);
+        } else {
+            const original = c.layer.clip;
+            c.layer.clip = original.intersect(rect(tile.x, tile.bottom() + 1, tile.w, n.children_height));
+            defer c.layer.clip = original;
+            if (c.layer.clip.isEmpty()) continue;
+            try c.scene.pushClip(c.pixels(c.layer.clip), 0);
+            defer c.scene.popClip() catch unreachable;
+            const first = c.scene.items.items.len;
+            try drawTree(f, n.children.items);
+            c.scene.applyPoseAndOpacity(first, c.scene.clips.items.len, 0, 0, 1, 1, 0, 0, n.progress);
+        }
+    }
+}
+
+pub const Summary = struct {
+    truncated: usize = 0,
+    added: ?usize = null,
+    removed: ?usize = null,
+    pub fn parse(a: A, e: b.p.Entry) !Summary {
+        const doc = try t.payload(a, t.trim(b.fallback(e.Text, e.OutputTail)));
+        const v = doc.args;
+        return .{ .truncated = t.number(v, &.{ "truncatedCount", "TruncatedCount" }), .added = if (t.field(v, &.{ "added", "Added" }) == .null) null else t.number(v, &.{ "added", "Added" }), .removed = if (t.field(v, &.{ "removed", "Removed" }) == .null) null else t.number(v, &.{ "removed", "Removed" }) };
+    }
+};
+pub fn paintTurnChangesCard(f: *b.Frame, key: u64, r: b.R, files: []const FileChange, expanded: *bool, expanded_files: *Toggles) !f32 {
+    return paintTurnSummary(f, key, r, files, .{}, expanded, expanded_files);
+}
+pub fn paintTurnSummary(f: *b.Frame, key: u64, r: b.R, files: []const FileChange, summary: Summary, expanded: *bool, expanded_files: *Toggles) !f32 {
+    const file_count = files.len + summary.truncated;
+    if (file_count == 0) return 0;
+    const c = f.c;
+    const tree = try buildChangeTree(c.temp(), files, b.fallback(f.thread.Worktree, f.project.Path));
+    var dirs: std.ArrayList(u64) = .empty;
+    try directoryKeys(c.temp(), key, tree.children.items, &dirs);
+    const has_dirs = dirs.items.len > 0;
+    const all_open = for (dirs.items) |id| {
+        if (!expanded_files.contains(id)) break false;
+    } else has_dirs;
+    const open_label = f.s.tr("Open diff", "打开差异");
+    const view_w = 28 + try b.textWidth(c, open_label, 12, .medium);
+    const label = try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ file_count, f.s.tr(if (file_count == 1) "changed file" else "changed files", "个已更改的文件") });
+    var title = try c.text.shapeSingleLine(label, .{ .px = 12.5 * c.scale, .weight = b.weight(580), .tnum = true });
+    defer title.deinit();
+    var badges = try Badges.init(c, summary.added orelse tree.added, summary.removed orelse tree.removed, 12, b.weight(580));
+    defer badges.deinit();
+    const head = rect(r.x + 10, r.y + 7, r.w - 20, 24);
+    const left_w = title.width / c.scale + 8 + badges.width;
+    const wrap = left_w + view_w + @as(f32, if (has_dirs) 38 else 8) > head.w;
+    const view = rect(head.right() - view_w, head.y + @as(f32, if (wrap) 26 else 0), view_w, 24);
+    const toggle = rect(view.x - 30, view.y, 26, 24);
+    if (has_dirs and (try c.control(key, toggle, true)).clicked) {
+        for (dirs.items) |id| {
+            if (all_open) _ = expanded_files.remove(id) else try expanded_files.put(f.s.allocator, id, {});
+        }
         c.requestFrame();
     }
-    var rows: std.ArrayList(TreeRow) = .empty;
-    var y = header.bottom();
-    var added: usize = 0;
-    var removed: usize = 0;
-    for (files) |file| {
-        added +|= file.added;
-        removed +|= file.removed;
+    const view_id = b.keyId(key, "view");
+    if ((try c.control(view_id, view, true)).clicked) try f.emit(.open_changes);
+
+    const body = rect(head.x, view.bottom() + 6, head.w, 0);
+    const height = body.y - r.y + try layoutTree(f, body, 0, tree.children.items, expanded_files) + 6;
+    expanded.* = for (dirs.items) |id| {
+        if (!expanded_files.contains(id)) break false;
+    } else has_dirs;
+    try c.border(rect(r.x, r.y, r.w, height), 12, .{ 1, 1, 1, if (c.palette.dark) 0.048 else 0.42 }, .{ 1, 1, 1, if (c.palette.dark) 0.11 else 0.72 }, 1);
+    try title.emit(c.scene, head.x * c.scale, (head.y + 12) * c.scale + (title.ascent - title.descent) / 2, c.palette.text_muted);
+    try badges.draw(c, head.x + title.width / c.scale + 8, head.y + 12);
+    if (has_dirs) {
+        if (c.hovered == key or (c.focus_visible and c.layout.focused == key)) try c.box(toggle, 6, c.palette.surface_hover);
+        try c.icon(if (expanded.*) .chevrons_down_up else .chevrons_up_down, rect(toggle.x + 6.25, toggle.y + 5.25, 13.5, 13.5), c.palette.icon_muted);
     }
-    if (expanded.*) {
-        const tree = try buildChangeTree(c.temp(), files, b.fallback(f.thread.Worktree, f.project.Path));
-        try layoutTree(f, key, r, 0, tree.children.items, expanded_files, &rows, &y);
-        y += 5;
-    }
-    try b.w.sectionCard(c, rect(r.x, r.y, r.w, y - r.y), .{ .radius = 11 });
-    try c.icon(.file_diff, rect(r.x + 10, r.y + 10, 16, 16), c.palette.accent);
-    const edge = try deltas(c, view.x - 5, r.y + 9, added, removed);
-    const label = try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ files.len, f.s.tr(if (files.len == 1) "changed file" else "changed files", "个已更改的文件") });
-    try c.labelWeight(rect(r.x + 33, r.y, edge - r.x - 36, 36), label, 13, .semibold, c.palette.text, false);
-    if ((try b.w.button(c, b.keyId(key, "view"), view, .{ .label = if (view_width > 30) f.s.tr("View all", "查看全部") else "", .leading = if (view_width <= 30) .external_link else null, .variant = .ghost })).clicked) try f.emit(.open_changes);
-    try c.icon(if (expanded.*) .chevron_up else .chevron_down, rect(r.right() - 20, r.y + 12, 12, 12), c.palette.icon_muted);
-    for (rows.items) |row| {
-        const tile = row.tile;
-        const node = row.node;
-        if (!tile.intersect(c.layer.clip).isEmpty()) {
-            if (c.hovered == row.id) try c.box(tile, 6, c.palette.surface_hover);
-            if (node.file == null or node.file.?.diff.len > 0) try c.icon(if (row.open) .chevron_down else .chevron_right, rect(tile.x + 2, tile.y + 10, 10, 10), c.palette.icon_muted);
-            const mark = rect(tile.x + 17, tile.y + 6, 18, 18);
-            var end = try deltas(c, tile.right() - 5, tile.y + 6, node.added, node.removed);
-            if (node.file) |file| {
-                try c.fileIcon(file.path, mark);
-                end -= 20;
-                try c.labelWeight(rect(end, tile.y, 18, 30), statusMark(file.status), 11, .medium, c.palette.text_muted, true);
-            } else try c.icon(if (row.open) .folder_open else .folder, mark, c.palette.icon_muted);
-            try c.label(rect(mark.right() + 7, tile.y, end - mark.right() - 10, 30), node.name, 12.5, c.palette.text, false);
-        }
-        if (row.open) if (node.file) |file| {
-            _ = try paintInlineDiffForPath(f, row.id, rect(tile.x + 12, tile.bottom(), tile.w - 18, 0), file.path, file.diff, preview_limit);
-        };
-    }
-    return y - r.y;
+    if (c.hovered == view_id or (c.focus_visible and c.layout.focused == view_id)) try c.box(view, 6, c.palette.surface_hover);
+    try c.icon(.file_diff, rect(view.x + 5, view.y + 5.5, 13, 13), c.palette.text_muted);
+    try c.labelWeight(rect(view.x + 23, view.y, view.w - 26, 24), open_label, 12, .medium, c.palette.text_muted, false);
+    try drawTree(f, tree.children.items);
+    return height;
+}
+
+test "diff viewport caps and serialized totals include omitted files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const totals = try Summary.parse(arena.allocator(), .{ .Text = "{\"files\":[],\"added\":0,\"removed\":93,\"truncatedCount\":12}" });
+    try std.testing.expectEqual(@as(?usize, 0), totals.added);
+    try std.testing.expectEqual(@as(?usize, 93), totals.removed);
+    try std.testing.expectEqual(@as(usize, 12), totals.truncated);
+    try std.testing.expectEqual(@as(f32, 352), diffHeight(try std.mem.join(arena.allocator(), "\n", &@as([50][]const u8, @splat("+row"))), 50));
 }

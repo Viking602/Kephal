@@ -29,18 +29,10 @@ pub const live_shimmer = @import("live_shimmer.zig");
 pub const subagent_card = @import("subagent_card.zig");
 pub const ask_card = @import("ask_card.zig");
 const plan_card = @import("plan_card.zig");
-const tool_classify = @import("tool_classify.zig");
+pub const telemetry = @import("telemetry.zig");
 pub const StudioMode = enum { chat, board, dag, hud, models, tern };
 pub const Model = struct { runtime: []const u8, model: []const u8, provider: []const u8 = "" };
-pub const SessionTelemetry = struct {
-    total_tokens: i64 = 0,
-    input_tokens: i64 = 0,
-    output_tokens: i64 = 0,
-    context_tokens: i64 = 0,
-    context_window: i64 = 0,
-    context_percent: f32 = 0,
-    tok_per_sec: f32 = 0,
-};
+pub const SessionTelemetry = telemetry.SessionTelemetry;
 pub const MermaidBitmapLookup = *const fn (?*anyopaque, u64, bool) ?[]const u8;
 pub const CliTab = struct {
     block_id: []const u8 = "",
@@ -52,6 +44,7 @@ pub const CliTab = struct {
     cwd: []const u8 = "",
     live: bool = false,
     exited: bool = false,
+    program_status_color: ?w.Color = null,
     project_id: []const u8 = "",
 };
 pub const WorkbenchAction = union(enum) {
@@ -142,8 +135,20 @@ pub fn num(i: anytype) f32 {
     return @floatFromInt(i);
 }
 
-pub fn textWidth(c: *C, label: []const u8, px: f32, weight: w.FontWeight) !f32 {
-    var line = try c.text.layoutLines(c.temp(), label, .{ .px = px * c.scale, .weight = weight }, 0, .none, false);
+/// Resolve the design weight to a face supported by the active text engine.
+pub fn weight(comptime n: u16) w.FontWeight {
+    return w.numericWeight(n);
+}
+
+pub fn isAnimatingRun(f: *const Frame, maybe_run: ?p.Run) bool {
+    const run = maybe_run orelse return false;
+    if (!f.store.connected or !(same(run.State, "dispatching") or same(run.State, "running") or same(run.State, "cancelling"))) return false;
+    if (f.s.needs_reconcile and same(f.thread.ID, run.ThreadID)) return false;
+    return sidebar.waitBadge(f, run).len == 0;
+}
+
+pub fn textWidth(c: *C, label: []const u8, px: f32, face_weight: w.FontWeight) !f32 {
+    var line = try c.text.layoutLines(c.temp(), label, .{ .px = px * c.scale, .weight = face_weight }, 0, .none, false);
     defer line.deinit();
     return @ceil(line.metrics.width / c.scale);
 }
@@ -167,6 +172,8 @@ pub const WorkbenchState = struct {
     quotas: []const p.ProviderQuotaInfo = &.{},
     quotas_loading: bool = false,
     now_unix: i64 = 0,
+    stats_pop_open: bool = false,
+    stats_rect: R = .{},
     quota_open: bool = false,
     quota_rect: R = .{},
     quota_list: core.virtual_list.VirtualList,
@@ -204,6 +211,7 @@ pub const WorkbenchState = struct {
     dragging_files: bool = false,
     needs_reconcile: bool = false,
     session_telemetry: SessionTelemetry = .{},
+    telemetry_cache: telemetry.Cache = .{},
     draft_save_debounce_sec: f64 = 0.6,
     mermaid_bitmaps: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     mermaid_bitmap_lookup: ?MermaidBitmapLookup = null,
@@ -228,7 +236,7 @@ pub const WorkbenchState = struct {
     pub fn init(a: std.mem.Allocator) !WorkbenchState {
         var side = try sidebar.State.init(a);
         errdefer side.deinit(a);
-        var prompt = try core.editor_core.EditorCore.init(a, .{ .multiline = true });
+        var prompt = try core.editor_core.EditorCore.init(a, .{ .multiline = false });
         errdefer prompt.deinit();
         var chrome = try titlebar.State.init(a);
         errdefer chrome.deinit();
@@ -252,6 +260,7 @@ pub const WorkbenchState = struct {
     }
     pub fn deinit(s: *WorkbenchState) void {
         s.detach();
+        s.telemetry_cache.tier.deinit(s.allocator);
         s.cli_prompt.deinit();
         s.cli_launch_list.deinit();
         s.cli_tab_list.deinit();
@@ -281,6 +290,7 @@ pub const Frame = struct {
     c: *C,
     s: *WorkbenchState,
     store: *const Store,
+    measured_telemetry: ?SessionTelemetry = null,
     actions: std.ArrayList(WorkbenchAction) = .empty,
     snap: p.Snapshot,
     thread: p.Thread = .{},
@@ -309,68 +319,10 @@ pub fn columnWidth(pane: R) f32 {
 }
 
 pub fn computeSessionTelemetry(f: *Frame) !SessionTelemetry {
-    var tel = f.s.session_telemetry;
-    var window_max = tel.context_window;
-    if (window_max <= 0) window_max = f.thread.ContextWindow;
-    if (window_max <= 0) {
-        const sel = composer.selection(f);
-        for (f.s.runtimes) |rt| {
-            if (!same(@import("model_catalog.zig").runtimeID(rt), sel.runtime)) continue;
-            for (rt.Models orelse &.{}) |m| {
-                if (same(m.id, sel.model) or same(m.resolved_id, sel.model)) {
-                    if (m.context_window) |cw| window_max = if (cw.max > 0) cw.max else cw.default;
-                    break;
-                }
-            }
-            break;
-        }
-    }
-    if (window_max <= 0 and (tel.total_tokens > 0 or f.store.timeline.len > 0)) {
-        const rt = f.thread_model.runtime;
-        window_max = if (same(rt, "claude") or same(rt, "agy")) 200_000 else if (same(rt, "codex") or same(rt, "pi") or same(rt, "dim")) 128_000 else 0;
-    }
-
-    if (tel.total_tokens == 0 and tel.context_tokens == 0) {
-        var total_in: i64 = 0;
-        var total_out: i64 = 0;
-        var last_ctx: i64 = 0;
-        var total_ms: i64 = 0;
-        for (f.store.timeline) |e| {
-            if (!same(e.Kind, "usage")) continue;
-            const doc = try tool_classify.payload(f.c.temp(), e.Text);
-            const nested = tool_classify.field(doc.args, &.{"usage"});
-            const usage = if (nested == .object) nested else doc.args;
-            const inp: i64 = @intCast(tool_classify.number(usage, &.{ "input_tokens", "prompt_tokens" }));
-            const out: i64 = @intCast(tool_classify.number(usage, &.{ "output_tokens", "completion_tokens" }));
-            const cache_r: i64 = @intCast(tool_classify.number(usage, &.{ "cache_read_input_tokens", "cache_read_tokens" }));
-            const ms: i64 = @intCast(tool_classify.number(doc.args, &.{ "duration_ms", "durationMs" }));
-            total_in += inp;
-            total_out += out;
-            if (inp + cache_r + out > 0) last_ctx = inp + cache_r + out;
-            total_ms += ms;
-        }
-        tel.input_tokens = total_in;
-        tel.output_tokens = total_out;
-        tel.total_tokens = total_in + total_out;
-        tel.context_tokens = last_ctx;
-        if (total_ms > 0 and total_out > 0) {
-            tel.tok_per_sec = @as(f32, @floatFromInt(total_out)) / (@as(f32, @floatFromInt(total_ms)) / 1000.0);
-        }
-    }
-    if (tel.tok_per_sec <= 0 and f.run != null) {
-        // Estimate live output rate on active turn from streamed assistant bytes.
-        var live_bytes: usize = 0;
-        for (f.store.timeline) |e| {
-            if (same(e.Kind, "assistant") and (e.RunID.len == 0 or same(e.RunID, f.run.?.ID))) live_bytes += e.Text.len;
-        }
-        const elapsed_s: f64 = @max(1.0, @as(f64, @floatFromInt(f.s.timeline.displayed_seconds)));
-        if (live_bytes >= 16) tel.tok_per_sec = @as(f32, @floatFromInt(live_bytes)) / 4.0 / @as(f32, @floatCast(elapsed_s));
-    }
-    tel.context_window = window_max;
-    if (tel.context_window > 0 and tel.context_tokens > 0) {
-        tel.context_percent = std.math.clamp(@as(f32, @floatFromInt(tel.context_tokens)) * 100.0 / @as(f32, @floatFromInt(tel.context_window)), 0, 100);
-    }
-    return tel;
+    if (f.measured_telemetry) |stats| return stats;
+    const stats = try telemetry.measure(f);
+    f.measured_telemetry = stats;
+    return stats;
 }
 
 pub fn formatCompactTokens(a: std.mem.Allocator, n: i64) ![]const u8 {
@@ -438,8 +390,8 @@ fn header(f: *Frame, r: R) !void {
         const weights = [_]w.FontWeight{ .medium, .semibold, .semibold };
         var widths: [3]f32 = undefined;
         var width: f32 = 30;
-        for (labels, weights, &widths) |label, weight, *tw| {
-            tw.* = try textWidth(c, label, 11, weight);
+        for (labels, weights, &widths) |label, face_weight, *tw| {
+            tw.* = try textWidth(c, label, 11, face_weight);
             width += tw.*;
         }
         const pill = rect(edge - width, r.y + (r.h - 24) / 2, width, 24);
@@ -458,8 +410,8 @@ fn header(f: *Frame, r: R) !void {
         try c.border(pill, 8, bg, bd, 1);
         const inks = [_]ui.theme.Color{ p_pal.text_muted, p_pal.ok_text, p_pal.fail_accent };
         var x = pill.x + 9;
-        for (labels, weights, widths, inks) |label, weight, tw, text_ink| {
-            try c.labelWeight(rect(x, pill.y, tw + 1, pill.h), label, 11, weight, text_ink, false);
+        for (labels, weights, widths, inks) |label, face_weight, tw, text_ink| {
+            try c.labelWeight(rect(x, pill.y, tw + 1, pill.h), label, 11, face_weight, text_ink, false);
             x += tw + 6;
         }
         if (v.clicked) try f.emit(.open_changes);
@@ -481,37 +433,7 @@ fn header(f: *Frame, r: R) !void {
         }
         edge = sr.x - 6;
     }
-    const tel = try computeSessionTelemetry(f);
-    if ((tel.total_tokens > 0 or tel.tok_per_sec >= 1) and edge - r.x > 260) {
-        const tok_str = if (tel.total_tokens > 0) try formatCompactTokens(c.temp(), tel.total_tokens) else "";
-        const speed_str = if (tel.tok_per_sec >= 1) try std.fmt.allocPrint(c.temp(), "{d:.0} tok/s", .{tel.tok_per_sec}) else "";
-        const ctx_str = if (tel.context_window > 0 and tel.context_tokens > 0) try std.fmt.allocPrint(c.temp(), "{d:.0}%", .{tel.context_percent}) else "";
-        var parts: [3][]const u8 = undefined;
-        var pn: usize = 0;
-        if (tok_str.len > 0) {
-            parts[pn] = tok_str;
-            pn += 1;
-        }
-        if (speed_str.len > 0) {
-            parts[pn] = speed_str;
-            pn += 1;
-        }
-        if (ctx_str.len > 0) {
-            parts[pn] = ctx_str;
-            pn += 1;
-        }
-        if (pn > 0) {
-            const label = try std.mem.join(c.temp(), " · ", parts[0..pn]);
-            const tw = 16 + try textWidth(c, label, 11, .medium);
-            if (edge - tw - r.x > 160) {
-                const pill = rect(edge - tw, r.y + 10, tw, 20);
-                const ctx_tone: ui.theme.Color = if (tel.context_percent >= 90) c.palette.danger else if (tel.context_percent >= 75) c.palette.warning else c.palette.text_muted;
-                try c.border(pill, 10, if (tel.context_percent >= 75) ui.theme.withAlpha(ctx_tone, 0.12) else c.palette.surface, if (tel.context_percent >= 75) ui.theme.withAlpha(ctx_tone, 0.35) else c.palette.border_subtle, 1);
-                try c.labelStyled(pill.inset(.symmetric(6, 0)), label, .{ .px = 11, .weight = .medium, .align_x = .center, .color = ctx_tone });
-                edge = pill.x - 6;
-            }
-        }
-    }
+    edge = try telemetry.paintSessionPill(f, r, edge);
     if (needs_reconcile and edge - r.x > 190) {
         const lbl = s.tr("Needs reconcile", "待对账");
         const bw = 18 + try textWidth(c, lbl, 11, .medium);
@@ -519,18 +441,12 @@ fn header(f: *Frame, r: R) !void {
         try w.badge(c, rect(edge, r.y + 10, bw, 20), lbl, .warning);
         edge -= 6;
     }
-    if (isWorkerRole(f.thread.Role) and edge - r.x > 170) {
-        const lbl = if (std.ascii.eqlIgnoreCase(f.thread.Role, "worker")) s.tr("Worker", "工作线程") else f.thread.Role;
+    if ((isWorkerRole(f.thread.Role) or f.thread.TaskID.len > 0) and edge - r.x > 170) {
+        const lbl = if (f.thread.TaskID.len > 0 or std.ascii.eqlIgnoreCase(f.thread.Role, "worker")) s.tr("Worker", "工作线程") else f.thread.Role;
         const bw = 18 + try textWidth(c, lbl, 11, .medium);
         edge -= bw;
         try w.badge(c, rect(edge, r.y + 10, bw, 20), lbl, .info);
         edge -= 6;
-    }
-    if (edge - r.x > 135) {
-        const label = if (f.run != null) s.tr("Running", "运行中") else if (failed) s.tr("Failed", "失败") else s.tr("Ready", "就绪");
-        const width = 20 + try textWidth(c, label, 12, .medium);
-        edge -= width;
-        try w.badge(c, rect(edge, r.y + 10, width, 20), label, if (f.run != null) .run else if (failed) .danger else .neutral);
     }
     try c.labelWeight(rect(dot.right() + 8, r.y, @max(0, edge - dot.right() - 18), r.h), fallback(f.thread.Title, s.tr("New thread", "新会话")), 13, .semibold, c.palette.text, false);
 }
@@ -559,7 +475,13 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     s.last_error = null;
     if (s.scheduler != &c.scheduler) s.detach();
     s.scheduler = &c.scheduler;
-    c.scheduler.setActive(s.motionId(), false);
+    // While a modal is mounted the scheduler parks this request. Dismissing
+    // the last modal releases one frame so visible indicators can resume,
+    // even when neither focus nor hover has changed.
+    if (c.scheduler.modal_occludes_workbench and !c.scheduler.reduce_motion)
+        try c.scheduler.register(s.motionId(), .workbench, true)
+    else
+        c.scheduler.setActive(s.motionId(), false);
     var f = Frame{ .c = c, .s = s, .store = store, .snap = if (store.snapshot) |snap| snap.value else .{} };
     const caller = c.user_data;
     c.user_data = &f;
@@ -646,7 +568,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         s.prev_stage_mode = s.mode;
         s.prev_stage_cli = s.cli_mode;
         const tm = try c.memory(stage_tid);
-        if (c.scheduler.reduce_motion or c.instant_transition) {
+        if (c.paused() or c.instant_transition) {
             tm.tween = core.motion.Tween.init(1, 1, 0, .softEase);
         } else {
             tm.tween = core.motion.Tween.init(0, 1, 0.200, .softEase);
@@ -660,6 +582,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     s.stage_rect = stage;
     s.content_rect = if (stage_visible) stage else .{};
     s.drawer_rect = .{};
+    s.stats_rect = .{};
     if (stage_visible) {
         try c.scene.pushClip(c.pixels(stage.inset(.all(1))), 13 * c.scale);
         defer c.scene.popClip() catch unreachable;
@@ -696,16 +619,23 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         s.content_rect = pane;
         if (s.mode == .chat and s.cli_mode and !pane.isEmpty()) {
             try cli_stage.paint(&f, pane);
+        } else if (s.mode == .chat and !pane.isEmpty() and f.project.ID.len == 0 and composer.isNewSessionCanvas(&f)) {
+            try chat.paintOpenProject(&f, pane);
         } else if (s.mode == .chat and !pane.isEmpty()) {
-            const dock = composer.bounds(&f, pane);
-            const queued_h = chat.queuedStackHeight(&f);
-            const anchor = try chat.prepare(&f);
-            const plan = try chat.activePlan(&f);
-            try chat.paint(&f, pane, pane.bottom() - dock.y + queued_h + 10, plan != null, anchor);
-            if (queued_h > 0) try chat.paintQueuedStack(&f, rect(dock.x, dock.y - queued_h - 6, dock.w, queued_h));
-            try composer.paint(&f, dock);
-            if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
-            try subagent_card.paintDrawer(&f, pane);
+            const island = pane;
+            pane = try subagent_card.conversationRect(&f, island);
+            s.content_rect = pane;
+            if (!pane.isEmpty()) {
+                const dock = composer.bounds(&f, pane);
+                const queued_h = chat.queuedStackHeight(&f);
+                const anchor = try chat.prepare(&f);
+                const plan = try chat.activePlan(&f);
+                try chat.paint(&f, pane, pane.bottom() - dock.y + queued_h + 10, plan != null, anchor);
+                if (queued_h > 0) try chat.paintQueuedStack(&f, rect(dock.x, dock.y - queued_h - 6, dock.w, queued_h));
+                try composer.paint(&f, dock);
+                if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
+            }
+            try subagent_card.paintDrawer(&f, island);
             try chat_annotations.paintContextMenu(&f);
         }
         if (stage_p < 0.999) {
@@ -716,7 +646,8 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             c.scene.applyPoseAndOpacity(stage_first_item, stage_first_clip, tx, ty, 1, 1, 0, 0, op);
         }
     }
-    if (s.quota_open) try quota_popover.paint(&f);
+    if (s.stats_rect.isEmpty()) s.stats_pop_open = false else try telemetry.sessionPopover(&f);
+    try quota_popover.paint(&f);
     try titlebar.paintOverlays(&f);
     if (s.images) |*cache| try image_lightbox.paintLightbox(c, cache, &s.lightbox, viewport);
     return f.actions.items;

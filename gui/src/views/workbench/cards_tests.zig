@@ -214,6 +214,7 @@ const Harness = struct {
     open_files: std.AutoHashMapUnmanaged(u64, void) = .empty,
     height: f32 = 0,
     plan_text: []const u8 = plan_json,
+    run: ?b.p.Run = null,
     e: b.p.Entry = .{ .Title = "kephal:subagent", .Text = delegation, .Status = "running" },
     approval_item: b.p.Approval = approval,
     actions: []const b.WorkbenchAction = &.{},
@@ -234,7 +235,7 @@ const Harness = struct {
     }
     fn draw(c: *b.C, _: b.R) !void {
         const h: *Harness = @ptrCast(@alignCast(c.user_data.?));
-        var f = b.Frame{ .c = c, .s = &h.state, .store = &h.store, .snap = .{} };
+        var f = b.Frame{ .c = c, .s = &h.state, .store = &h.store, .snap = .{}, .run = h.run };
         const r = rect(16, 18, 600, 350);
         h.height = switch (h.mode) {
             .plan => try plans.paintCard(&f, key, r, (try plans.parsePlan(c.temp(), .{ .Text = h.plan_text })).?, &h.expanded),
@@ -281,6 +282,28 @@ const Harness = struct {
     }
 };
 
+test "pending plan steps and waiting subagents park even when their parent run is active" {
+    var h = try Harness.init(.dock);
+    defer h.deinit();
+    h.t.ctx.scheduler.reduce_motion = false;
+    h.store.connected = true;
+    h.run = .{ .ID = "run", .State = "running" };
+    h.plan_text = "- [ ] Deploy";
+    try h.start();
+    try expect(!h.t.frameRequested() and h.t.ctx.next_wake_at == 0);
+    h.plan_text = "- [~] Deploy";
+    try h.t.advance(4);
+    try expect(h.t.frameRequested() and h.t.ctx.next_wake_at == 0);
+    h.mode = .agent;
+    try h.t.advance(4);
+    try expect(h.t.frameRequested() and h.t.ctx.next_wake_at == 0);
+    for ([_][]const u8{ "queued", "ready", "human_wait", "needs_reconcile" }) |status| {
+        h.e.Status = status;
+        try h.t.advance(4);
+        try expect(!h.t.frameRequested() and h.t.ctx.next_wake_at == 0);
+    }
+}
+
 test "RTX 5070 plan, top pull-down shade, colored diff gutters and expandable file previews" {
     var h = try Harness.init(.plan);
     defer h.deinit();
@@ -314,19 +337,21 @@ test "RTX 5070 plan, top pull-down shade, colored diff gutters and expandable fi
     try h.t.frame();
     const pixels = try h.t.readbackBGRA(a);
     defer a.free(pixels);
-    const del = pixels[4 * (49 * h.t.width + 300) ..][0..3];
-    const add = pixels[4 * (69 * h.t.width + 300) ..][0..3];
+    const del = pixels[4 * (65 * h.t.width + 300) ..][0..3];
+    const add = pixels[4 * (88 * h.t.width + 300) ..][0..3];
     try expect(del[2] > add[2] and add[1] > del[1]);
-    _ = try h.area(38, 41, 16, 19);
-    _ = try h.area(38, 60, 16, 19);
+    try eq(@as(f32, 32 + 4 + 2 * 22 + 5), h.height);
+    // Both right-aligned line numbers occupy the 42px gutter after the change stripe.
+    _ = try h.area(22, 54, 36, 22);
+    _ = try h.area(22, 76, 36, 22);
     h.mode = .files;
     try h.t.frame();
-    try eq(36, h.height);
+    try eq(103, h.height);
     try h.click(key);
     try expect(h.expanded);
     const list_h = h.height;
-    const zig = try h.area(54, 90, 18, 18);
-    const md = try h.area(38, 120, 18, 18);
+    const zig = try h.area(48, 93, 14, 14);
+    const md = try h.area(32, 122, 14, 14);
     try expect(zig != md);
     const file = b.keyId(key, "ui/view.zig");
     try h.click(file);
@@ -337,7 +362,7 @@ test "RTX 5070 plan, top pull-down shade, colored diff gutters and expandable fi
     try eq(1, h.actions.len);
     try expect(h.actions[0] == .open_changes);
     try h.click(key);
-    try eq(36, h.height);
+    try eq(103, h.height);
 }
 
 test "Vulkan subagent brand tiles, terminal status, child steps and result disclosure" {
@@ -379,7 +404,7 @@ test "Vulkan multi-step ask clicks, tabs, IME text, exact answers, decline and c
     const second = b.keyId(card, "q-1");
     try h.start();
     _ = try h.area(28, 29, 190, 22);
-    try h.click(b.keyId(card, "submit"));
+    try h.click(b.keyId(card, "next"));
     try eq(0, h.actions.len);
     try h.click(b.keyId(first, "Compact"));
     try h.click(b.keyId(first, "Cards (Recommended)"));
@@ -410,7 +435,7 @@ test "Vulkan multi-step ask clicks, tabs, IME text, exact answers, decline and c
     try strings("decline", h.actions[0].decide_approval.Decision);
     h.approval_item.Digest = "replacement";
     try h.t.frame();
-    try h.click(b.keyId(b.keyId(id, "replacement"), "submit"));
+    try h.click(b.keyId(b.keyId(id, "replacement"), "next"));
     try eq(0, h.actions.len);
     h.approval_item = .{ .ID = "tool", .Digest = "d2", .Method = "shell", .Summary = "{\"command\":\"zig build test\"}" };
     try h.t.frame();
@@ -486,7 +511,7 @@ test "RTX 5070 scrolling a bounded diff reveals later hunks without growing the 
     const initial = try h.area(40, 22, 135, 56);
     const height = h.height;
     const scroll_key = b.keyId(key, "diff.scroll");
-    try h.t.wheel(150, 48, 200);
+    try h.t.wheel(150, 70, 200);
     try h.t.frame();
     const list = h.state.timeline.diff_lists.getPtr(scroll_key).?;
     try expect(list.scroll_y == list.maxScroll() and list.scroll_y > 0);

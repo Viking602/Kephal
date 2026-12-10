@@ -63,6 +63,7 @@ pub const dialog_input_id = id("dialog input");
 pub const dialog_ok_id = id("dialog ok");
 pub const dialog_cancel_id = id("dialog cancel");
 pub const perm_allow_id = id("perm allow");
+pub const perm_remember_id = id("perm remember");
 pub const perm_deny_id = id("perm deny");
 pub const ctx_menu_id = id("ctx menu");
 pub const clear_cache_id = id("clear cache");
@@ -78,6 +79,26 @@ pub fn isNewTabUrl(url: []const u8) bool {
     const trimmed = std.mem.trim(u8, url, " \t\r\n");
     return trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "about:blank") or std.ascii.eqlIgnoreCase(trimmed, "kephal://newtab");
 }
+
+const PromptGuard = struct {
+    key: ?struct { tab: u64, document: u64, request: u64 } = null,
+    deadline: f64 = 0,
+    ready: bool = false,
+    frame: u64 = 0,
+
+    fn observe(self: *PromptGuard, c: *C, tab: Record, request: u64) bool {
+        const changed = self.key == null or self.key.?.tab != tab.snapshot.tab_id or
+            self.key.?.document != tab.snapshot.document or self.key.?.request != request or c.serial > self.frame +| 1;
+        if (changed) {
+            self.key = .{ .tab = tab.snapshot.tab_id, .document = tab.snapshot.document, .request = request };
+            self.deadline = c.now + 0.5;
+        }
+        self.frame = c.serial;
+        self.ready = c.now >= self.deadline;
+        if (!self.ready) c.scheduleWake(self.deadline - c.now);
+        return changed;
+    }
+};
 
 const Texture = struct {
     handle: u64 = 0,
@@ -108,6 +129,9 @@ const TabCache = struct {
     pixels: std.ArrayList(u8) = .empty,
     favicon: Texture = .{},
     favicon_hash: ?u64 = null,
+    last_pixels_seq: ?u64 = null,
+    last_width: u32 = 0,
+    last_height: u32 = 0,
 
     fn deinit(self: *TabCache, a: A, renderer: ?*R) void {
         self.pixels.deinit(a);
@@ -129,13 +153,17 @@ pub const State = struct {
     /// pass individual notices to publish() without storing a reader here.
     reader: ?*shm.Reader = null,
     viewport: Rect = .{},
+    viewport_visible: bool = true,
     texture: u64 = 0,
     uploaded_seq: ?u64 = null,
     address: Editor,
     find: Editor,
     newtab_search: Editor,
     dialog_input: Editor,
-    synced_dialog_id: u64 = 0,
+    dialog_guard: PromptGuard = .{},
+    permission_guard: PromptGuard = .{},
+    /// Persistent media grants need a host that can forward the remember flag.
+    remember_media: ?*const fn (?*anyopaque, ws.BrowserPermissionReply) void = null,
     find_open: bool = false,
     drawer: ?Drawer = null,
     site_info_open: bool = false,
@@ -187,7 +215,7 @@ pub const State = struct {
         self.* = undefined;
     }
 
-    fn record(self: *const State, tab_id: u64) ?Record {
+    pub fn record(self: *const State, tab_id: u64) ?Record {
         for (self.tabs) |tab| if (tab.snapshot.tab_id == tab_id) return tab;
         return null;
     }
@@ -219,13 +247,19 @@ pub const State = struct {
         }
         if (self.record(reader.tab_id) == null) return false;
         const entry = try self.cache(reader.tab_id);
-        const latest = if (entry.pending) |p| p.seq else entry.uploaded_seq;
+        const latest = entry.last_pixels_seq;
         if (entry.pool == reader.pool) {
             if (latest) |seq| if (selected.seq <= seq) return false;
         }
         const frame = (try reader.tryReadFrame(self.a, &self.scratch)) orelse return false;
-        std.mem.swap(std.ArrayList(u8), &entry.pixels, &self.scratch);
+        const unchanged = entry.last_pixels_seq != null and frame.width == entry.last_width and
+            frame.height == entry.last_height and std.mem.eql(u8, entry.pixels.items, self.scratch.items);
+        entry.last_pixels_seq = frame.seq;
+        entry.last_width = frame.width;
+        entry.last_height = frame.height;
         entry.pool = reader.pool;
+        if (unchanged) return false;
+        std.mem.swap(std.ArrayList(u8), &entry.pixels, &self.scratch);
         entry.pending = .{ .seq = frame.seq, .width = frame.width, .height = frame.height };
         return true;
     }
@@ -238,11 +272,11 @@ pub const State = struct {
             return err;
         };
         if (try self.consume(reader, sink)) {
-            if (self.active_tab == reader.tab_id) c.requestFrame();
+            if (self.active_tab == reader.tab_id and self.viewport_visible and self.drawer == null and !engineNeedsBanner(self)) c.requestFrame();
         }
     }
 
-    fn active(self: *State) Record {
+    pub fn active(self: *State) Record {
         if (self.record(self.active_tab)) |tab| return tab;
         if (self.tabs.len > 0) {
             const tab = self.tabs[0];
@@ -253,7 +287,7 @@ pub const State = struct {
         return .{};
     }
 
-    fn select(self: *State, c: *C, tab_id: u64, sink: Sink) void {
+    pub fn select(self: *State, c: *C, tab_id: u64, sink: Sink) void {
         if (self.active_tab == tab_id) return;
         self.active_tab = tab_id;
         self.drawer = null;
@@ -450,7 +484,7 @@ fn decodeFavicon(a: A, src: []const u8) !?rich.image_decode.DecodedImage {
     return image;
 }
 
-fn paintFavicon(c: *C, s: *State, tab: Record, r: Rect) !void {
+pub fn paintFavicon(c: *C, s: *State, tab: Record, r: Rect) !void {
     const src = tab.snapshot.favicon;
     const entry = try s.cache(tab.snapshot.tab_id);
     const hash = std.hash.Wyhash.hash(0, src);
@@ -469,54 +503,6 @@ fn paintFavicon(c: *C, s: *State, tab: Record, r: Rect) !void {
         }
     }
     try c.icon(if (std.mem.eql(u8, tab.snapshot.context.kind, "private")) .shield else .globe, r, c.palette.icon_muted);
-}
-
-fn tabStrip(c: *C, r: Rect, s: *State, sink: Sink) !void {
-    try c.box(r, 0, c.palette.toolbar);
-    const row = r.inset(.symmetric(4, 2));
-    const add_w = @min(30, row.w);
-    const available = @max(0, row.w - add_w - 4);
-    const capacity: usize = @max(1, @as(usize, @intFromFloat(@floor(available / 100))));
-    const overflow = s.tabs.len > capacity;
-    const arrow_w: f32 = if (overflow) @min(24, available / 6) else 0;
-    const count = @min(capacity, s.tabs.len);
-    const width = if (count == 0) 0 else @min(180, @max(0, available - arrow_w * 2) / num(count));
-    s.first_tab = @min(s.first_tab, s.tabs.len - count);
-    if (overflow and s.synced_tab != s.active_tab) {
-        for (s.tabs, 0..) |tab, i| if (tab.snapshot.tab_id == s.active_tab) {
-            s.first_tab = std.math.clamp(s.first_tab, i + 1 -| count, i);
-            break;
-        };
-    }
-    if (overflow and try iconButton(c, id("earlier tabs"), rect(row.x, row.y, arrow_w, row.h), .chevron_left, tr(s.language, "Earlier tabs", "前面的标签页"), s.first_tab > 0, false)) {
-        s.first_tab -|= 1;
-        c.requestFrame();
-    }
-    const base = row.x + arrow_w;
-    for (s.tabs[s.first_tab..][0..count], 0..) |tab, i| {
-        const tab_id = tab.snapshot.tab_id;
-        const tile = rect(base + num(i) * width, row.y, width - 2, row.h);
-        if (tile.isEmpty()) continue;
-        const selected = s.active_tab == tab_id;
-        const close_w = @min(24, tile.w / 3);
-        const v = try c.control(tabId(tab_id), rect(tile.x, tile.y, tile.w - close_w, tile.h), true);
-        if (v.clicked) s.select(c, tab_id, sink);
-        try c.box(tile, 7, if (selected) c.palette.accent_surface else if (v.hovered) c.palette.surface_hover else c.palette.toolbar);
-        try c.scene.pushClip(c.pixels(tile), 0);
-        defer c.scene.popClip() catch unreachable;
-        try paintFavicon(c, s, tab, rect(tile.x + 6, tile.y + (tile.h - 14) / 2, 14, 14));
-        const label = if (tab.snapshot.title.len > 0) tab.snapshot.title else if (tab.snapshot.url.len > 0) tab.snapshot.url else tr(s.language, "New tab", "新标签页");
-        const label_end = tile.right() - close_w - if (tab.pinned) @as(f32, 14) else 0;
-        try c.label(rect(tile.x + 25, tile.y, label_end - tile.x - 25, tile.h), label, 12, if (selected) c.palette.text else c.palette.text_muted, false);
-        if (tab.pinned) try c.icon(.pin, rect(label_end, tile.y + (tile.h - 12) / 2, 12, 12), c.palette.accent);
-        if (try iconButton(c, closeId(tab_id), rect(tile.right() - close_w, tile.y, close_w, tile.h), .x, tr(s.language, "Close tab", "关闭标签页"), true, false)) sink.emit(.{ .browser_close_tab = tab_id });
-    }
-    const end = base + width * num(count);
-    if (overflow and try iconButton(c, id("later tabs"), rect(end, row.y, arrow_w, row.h), .chevron_right, tr(s.language, "Later tabs", "后面的标签页"), s.first_tab + count < s.tabs.len, false)) {
-        s.first_tab += 1;
-        c.requestFrame();
-    }
-    if (try iconButton(c, new_tab_id, rect(end + arrow_w, row.y, add_w, row.h), .plus, tr(s.language, "New tab", "新标签页"), true, false)) sink.emit(.browser_new_tab);
 }
 
 const PopoverEnv = struct { state: *State, tab: Record, sink: Sink };
@@ -670,7 +656,7 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
         if (url.len > 0) {
             s.drawer = null;
             s.zoom_open = false;
-            sink.emit(.{ .browser_navigate = .{ .tab_id = t.tab_id, .url = url } });
+            navigate(sink, t.tab_id, url);
             c.requestFrame();
         }
     }
@@ -736,10 +722,13 @@ fn zoomBar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
 }
 
 fn findBar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
-    try c.box(r, 0, c.palette.toolbar);
-    const row = r.inset(.symmetric(4, 2));
-    const bw = @min(27, row.w / 6);
-    const count_w = @min(70, row.w / 6);
+    try ui.glass.paintOverlayGlass(c, r, 10, .popover);
+    try c.region(id("find surface"), r, false, .default);
+    const row = r.inset(.all(8));
+    const bw = @min(28, row.w / 6);
+    var buf: [40]u8 = undefined;
+    const count = try std.fmt.bufPrint(&buf, "{d} / {d}", .{ tab.find_active, tab.find_count });
+    const count_w = if (s.find.text().len == 0) 0 else @min(row.w / 5, 8 + (try c.text.measure(count, .{ .px = 11 * c.scale, .mono = true }, 0)).width / c.scale);
     const field = rect(row.x, row.y, row.w - 3 * bw - count_w, row.h);
     if (s.focus_find and c.layout.focus_trap == null) {
         // The find field first enters the hit tree at the end of this frame.
@@ -756,15 +745,14 @@ fn findBar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
         };
         sink.emit(.{ .browser_find = action });
     }
-    var buf: [40]u8 = undefined;
-    try c.label(rect(field.right(), row.y, count_w, row.h), try std.fmt.bufPrint(&buf, "{d} / {d}", .{ tab.find_active, tab.find_count }), 11, c.palette.text_muted, true);
+    if (count_w > 0) try c.labelStyled(rect(field.right(), row.y, count_w, row.h), count, .{ .px = 11, .mono = true, .color = c.palette.text_muted, .align_x = .center });
     const x = field.right() + count_w;
-    if (try iconButton(c, id("previous match"), rect(x, row.y, bw, row.h), .chevron_up, tr(s.language, "Previous match", "上一个匹配项"), action.query.len > 0, false)) {
+    if (try iconButton(c, id("previous match"), rect(x, row.y, bw, row.h), .chevron_up, tr(s.language, "Previous match", "上一个匹配项"), tab.find_count > 0, false)) {
         action.find_next = true;
         action.forward = false;
         sink.emit(.{ .browser_find = action });
     }
-    if (try iconButton(c, id("next match"), rect(x + bw, row.y, bw, row.h), .chevron_down, tr(s.language, "Next match", "下一个匹配项"), action.query.len > 0, false)) {
+    if (try iconButton(c, id("next match"), rect(x + bw, row.y, bw, row.h), .chevron_down, tr(s.language, "Next match", "下一个匹配项"), tab.find_count > 0, false)) {
         action.find_next = true;
         action.forward = true;
         sink.emit(.{ .browser_find = action });
@@ -850,7 +838,7 @@ fn library(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
         try c.label(rect(tile.x + 6, tile.y + 1, tile.w - 12, 20), if (title.len == 0) meta else title, 13, c.palette.text, false);
         try c.label(rect(tile.x + 6, tile.y + 21, tile.w - 12, 17), meta, 11, c.palette.text_muted, false);
         if (interaction.clicked) {
-            sink.emit(.{ .browser_navigate = .{ .tab_id = s.active_tab, .url = url } });
+            navigate(sink, s.active_tab, url);
             s.drawer = null;
             c.requestFrame();
         }
@@ -870,14 +858,17 @@ fn engineBanner(c: *C, bar: Rect, s: *State, sink: Sink) !void {
     const st = s.engine.status;
     const is_err = s.engine.hung or s.engine.install.@"error".len > 0 or std.ascii.eqlIgnoreCase(st, "error") or std.ascii.eqlIgnoreCase(st, "unavailable");
     const is_downloading = std.ascii.eqlIgnoreCase(st, "downloading") or std.ascii.eqlIgnoreCase(st, "installing") or std.ascii.eqlIgnoreCase(st, "verifying");
-    const bg = if (is_err) p.danger_surface else p.accent_surface;
-    const bd = if (is_err) ui.theme.withAlpha(p.danger, 0.35) else ui.theme.withAlpha(p.accent, 0.30);
-    try c.border(bar.inset(.symmetric(6, 2)), 8, bg, bd, 1);
-    const inner = bar.inset(.symmetric(12, 4));
+    const width = @max(0, @min(356, bar.w - 32));
+    const card = rect(bar.x + (bar.w - width) / 2, bar.y + (bar.h - 174) / 2, width, 174);
+    var shadow = c.pixels(card);
+    shadow[1] += 10 * c.scale;
+    try c.scene.shadow(shadow, 16 * c.scale, p.shadow, 16 * c.scale, c.pixels(card), false);
+    try c.border(card, 16, p.surface_raised, p.border_subtle, 1);
+    const inner = card.inset(.{ .top = 24, .left = 20, .right = 20, .bottom = 20 });
     const icon: w.IconId = if (is_err) .alert_triangle else if (is_downloading) .download else .globe;
-    try c.icon(icon, rect(inner.x, inner.y + (inner.h - 16) / 2, 16, 16), if (is_err) p.danger else p.accent);
+    try c.icon(icon, rect(inner.x + (inner.w - 32) / 2, inner.y, 32, 32), if (is_err) p.danger else p.accent);
     const act_w: f32 = if (is_downloading) 0 else 92;
-    const text_w = @max(40, inner.w - 26 - act_w);
+    const text_w = inner.w;
     const msg = if (s.engine.install.@"error".len > 0)
         s.engine.install.@"error"
     else if (s.engine.hung)
@@ -892,10 +883,10 @@ fn engineBanner(c: *C, bar: Rect, s: *State, sink: Sink) !void {
         tr(lang, "Starting browser engine…", "正在启动浏览器引擎…")
     else
         tr(lang, "Chromium browser engine is not installed.", "尚未安装内置浏览器引擎。");
-    try c.label(rect(inner.x + 22, inner.y, text_w, if (is_downloading and s.engine.install.total_bytes > 0) inner.h - 8 else inner.h), msg, 12, p.text, false);
+    try c.label(rect(inner.x, inner.y + 46, text_w, 36), msg, 12.5, p.text, true);
     if (is_downloading and s.engine.install.total_bytes > 0) {
         const frac: f32 = @floatCast(std.math.clamp(@as(f64, @floatFromInt(s.engine.install.downloaded_bytes)) / @as(f64, @floatFromInt(s.engine.install.total_bytes)), 0, 1));
-        try w.progressBar(c, rect(inner.x + 22, inner.bottom() - 5, text_w, 4), frac, .accent);
+        try w.progressBar(c, rect(inner.x, inner.bottom() - 5, text_w, 4), frac, .accent);
     }
     if (act_w > 0) {
         const action: ws.BrowserEngineAction = if (s.engine.hung) .restart else if (is_err) .retry else .install;
@@ -904,7 +895,7 @@ fn engineBanner(c: *C, bar: Rect, s: *State, sink: Sink) !void {
             .retry => tr(lang, "Retry", "重试"),
             .restart => tr(lang, "Restart", "重启"),
         };
-        if ((try w.button(c, engine_action_id, rect(inner.right() - act_w, inner.y + 2, act_w, inner.h - 4), .{ .variant = if (is_err) .danger else .primary, .label = lbl })).clicked) {
+        if ((try w.button(c, engine_action_id, rect(inner.x + (inner.w - act_w) / 2, inner.bottom() - 30, act_w, 30), .{ .variant = if (is_err) .danger else .primary, .label = lbl })).clicked) {
             sink.emit(.{ .browser_engine_action = action });
         }
     }
@@ -915,10 +906,11 @@ fn dialogBar(c: *C, bar: Rect, s: *State, tab: Record, dialog: shm.BrowserDialog
     const lang = s.language;
     const is_prompt = std.ascii.eqlIgnoreCase(dialog.kind, "prompt");
     const is_alert = std.ascii.eqlIgnoreCase(dialog.kind, "alert");
-    if (s.synced_dialog_id != dialog.id) {
+    const was_ready = s.dialog_guard.ready;
+    if (s.dialog_guard.observe(c, tab, dialog.id)) {
         try s.dialog_input.setText(dialog.default_text);
-        s.synced_dialog_id = dialog.id;
     }
+    const guarded = !s.dialog_guard.ready;
     try c.border(bar.inset(.symmetric(6, 2)), 8, p.panel_opaque, ui.theme.withAlpha(p.accent, 0.45), 1);
     const inner = bar.inset(.symmetric(12, 6));
     const head = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ if (dialog.origin.len > 0) dialog.origin else tr(lang, "Page says", "页面提示"), dialog.message });
@@ -929,12 +921,12 @@ fn dialogBar(c: *C, bar: Rect, s: *State, tab: Record, dialog: shm.BrowserDialog
     if (is_prompt) {
         const input_w = @max(60, inner.w - ok_w - cancel_w - 12);
         const res = try w.textInput(c, dialog_input_id, rect(inner.x, row_y, input_w, 26), &s.dialog_input, .{ .placeholder = tr(lang, "Enter value…", "输入内容…"), .font = .{ .px = 12 } });
-        if (res.submitted) {
+        if (res.submitted and !guarded and was_ready) {
             sink.emit(.{ .browser_dialog_reply = .{ .tab_id = tab.snapshot.tab_id, .dialog_id = dialog.id, .accept = true, .text = s.dialog_input.text() } });
             return;
         }
     }
-    if ((try w.button(c, dialog_ok_id, rect(inner.right() - ok_w - (if (cancel_w > 0) cancel_w + 6 else 0), row_y, ok_w, 26), .{ .variant = .primary, .label = tr(lang, "OK", "确定") })).clicked) {
+    if ((try w.button(c, if (guarded) w.childId(dialog_ok_id, 0) else dialog_ok_id, rect(inner.right() - ok_w - (if (cancel_w > 0) cancel_w + 6 else 0), row_y, ok_w, 26), .{ .variant = .primary, .disabled = guarded, .label = tr(lang, "OK", "确定") })).clicked) {
         sink.emit(.{ .browser_dialog_reply = .{ .tab_id = tab.snapshot.tab_id, .dialog_id = dialog.id, .accept = true, .text = if (is_prompt) s.dialog_input.text() else "" } });
     }
     if (!is_alert) {
@@ -947,9 +939,13 @@ fn dialogBar(c: *C, bar: Rect, s: *State, tab: Record, dialog: shm.BrowserDialog
 fn permissionBar(c: *C, bar: Rect, s: *State, tab: Record, perm: shm.BrowserPermission, sink: Sink) !void {
     const p = c.palette;
     const lang = s.language;
+    _ = s.permission_guard.observe(c, tab, perm.id);
+    const guarded = !s.permission_guard.ready;
     try c.border(bar.inset(.symmetric(6, 2)), 8, p.warning_surface, ui.theme.withAlpha(p.warning, 0.42), 1);
     const inner = bar.inset(.symmetric(12, 4));
-    try c.icon(.shield_alert, rect(inner.x, inner.y + (inner.h - 16) / 2, 16, 16), p.warning);
+    const stacked = bar.h > 40;
+    const msg_h: f32 = if (stacked) 24 else inner.h;
+    try c.icon(.shield_alert, rect(inner.x, inner.y + (msg_h - 16) / 2, 16, 16), p.warning);
     const kinds = perm.kinds orelse &.{};
     var kbuf: std.ArrayList(u8) = .empty;
     for (kinds, 0..) |k, i| {
@@ -962,80 +958,91 @@ fn permissionBar(c: *C, bar: Rect, s: *State, tab: Record, perm: shm.BrowserPerm
         tr(lang, "requests permission", "请求权限"),
         kind_str,
     });
-    const deny_r = rect(inner.right() - 68, inner.y + 3, 68, inner.h - 6);
-    const allow_r = rect(deny_r.x - 74, inner.y + 3, 68, inner.h - 6);
-    try c.label(rect(inner.x + 22, inner.y, @max(0, allow_r.x - inner.x - 28), inner.h), msg, 12, p.text, false);
-    if ((try w.button(c, perm_allow_id, allow_r, .{ .variant = .primary, .label = tr(lang, "Allow", "允许") })).clicked) {
+    const deny_r = rect(inner.right() - 68, inner.bottom() - 27, 68, 24);
+    const can_remember = perm.is_media and perm.origin.len > 0 and std.mem.eql(u8, perm.origin, perm.top_origin) and
+        !tab.snapshot.agent_driven and !std.mem.eql(u8, tab.snapshot.context.kind, "private") and s.remember_media != null;
+    const persistent_w: f32 = if (can_remember) 112 else 0;
+    const allow_w: f32 = if (perm.is_media) 96 else 68;
+    const allow_r = rect(deny_r.x - persistent_w - allow_w - 6, deny_r.y, allow_w, deny_r.h);
+    const msg_right = if (stacked) inner.right() else allow_r.x;
+    try c.label(rect(inner.x + 22, inner.y, @max(0, msg_right - inner.x - 28), msg_h), msg, 12, p.text, false);
+    if ((try w.button(c, if (guarded) w.childId(perm_allow_id, 0) else perm_allow_id, allow_r, .{ .variant = .primary, .disabled = guarded, .label = if (perm.is_media) tr(lang, "Allow once", "允许一次") else tr(lang, "Allow", "允许") })).clicked) {
         sink.emit(.{ .browser_permission_reply = .{ .tab_id = tab.snapshot.tab_id, .request_id = perm.id, .allow = true } });
+    }
+    if (can_remember) {
+        const remember_r = rect(allow_r.right() + 6, allow_r.y, persistent_w - 6, allow_r.h);
+        const remember = try w.button(c, if (guarded) w.childId(perm_remember_id, 0) else perm_remember_id, remember_r, .{
+            .variant = .secondary,
+            .disabled = guarded,
+            .label = tr(lang, "Always allow", "始终允许"),
+        });
+        if (remember.clicked) s.remember_media.?(sink.context, .{ .tab_id = tab.snapshot.tab_id, .request_id = perm.id, .allow = true, .persist = true });
     }
     if ((try w.button(c, perm_deny_id, deny_r, .{ .variant = .ghost, .label = tr(lang, "Deny", "拒绝") })).clicked) {
         sink.emit(.{ .browser_permission_reply = .{ .tab_id = tab.snapshot.tab_id, .request_id = perm.id, .allow = false } });
     }
 }
 
+fn navigate(sink: Sink, tab: u64, url: []const u8) void {
+    if (tab == 0) sink.emit(.{ .browser_command = .{ .tab_id = 0, .command = .open_link_new_tab, .url = url } }) else sink.emit(.{ .browser_navigate = .{ .tab_id = tab, .url = url } });
+}
+
 fn paintNewTabPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     const p = c.palette;
     const lang = s.language;
-    const inner = r.inset(.all(20));
-    if (inner.w < 120 or inner.h < 120) return;
-    const col_w = @min(560, inner.w);
+    const inner = r.inset(.all(16));
+    const private = std.mem.eql(u8, tab.snapshot.context.kind, "private");
+    const col_w = @min(440, inner.w);
     const cx = inner.x + (inner.w - col_w) / 2;
-    var y = inner.y + @min(44, inner.h * 0.08);
-    try c.kephalMark(rect(cx + (col_w - 56) / 2, y, 56, 28));
-    y += 34;
-    try c.labelWeight(rect(cx, y, col_w, 28), tr(lang, "New Tab", "新标签页"), 18, .semibold, p.text, true);
-    y += 36;
-    const search_res = try w.textInput(c, newtab_search_id, rect(cx, y, col_w, 36), &s.newtab_search, .{
-        .placeholder = tr(lang, "Search the web or enter a localhost / HTTPS URL…", "搜索网页或输入本地开发服务 / HTTPS 网址…"),
-        .font = .{ .px = 13.5 },
+    const size: f32 = if (private) 56 else 46;
+    const title_h: f32 = if (private) 30 else 0;
+    var y = inner.y + @max(0, (inner.h - size - title_h - 16 - 40 - 16 - 65) / 2);
+    const tile = rect(cx + (col_w - size) / 2, y, size, size);
+    try c.border(tile, if (private) 28 else 14, if (private) ui.theme.withAlpha(p.accent, 0.13) else p.surface, if (private) ui.theme.withAlpha(p.accent, 0.32) else p.border_subtle, 1);
+    try c.icon(if (private) .shield_check else .globe, tile.inset(.all(if (private) 15 else 12)), p.accent);
+    y += size;
+    if (private) try c.labelWeight(rect(cx, y + 8, col_w, 22), tr(lang, "Private browsing", "隐私浏览"), 17, w.numericWeight(620), p.text, true);
+    y += title_h + 16;
+    const search_box = rect(cx, y, col_w, 40);
+    try c.border(search_box, 9, p.surface, if (c.layout.focused == newtab_search_id) p.focus else p.border, 1);
+    try c.icon(.search, rect(cx + 11, y + 12.5, 15, 15), p.text_subtle);
+    const has_query = std.mem.trim(u8, s.newtab_search.text(), " \t\r\n").len != 0;
+    const go = rect(search_box.right() - 34, y + 6, 28, 28);
+    const input = search_box.inset(.{ .left = 26, .right = if (has_query) @as(f32, 38) else 6 });
+    const search_res = try w.textInput(c, newtab_search_id, input, &s.newtab_search, .{
+        .placeholder = tr(lang, "Search or enter web address", "搜索或输入网址"),
+        .font = .{ .px = 13 },
+        .borderless = true,
     });
-    if (search_res.submitted) {
+    const clicked = has_query and try iconButton(c, id("newtab.submit"), go, .arrow_right, tr(lang, "Go", "前往"), true, false);
+    if (search_res.submitted or clicked) {
         const raw = std.mem.trim(u8, s.newtab_search.text(), " \t\r\n");
         if (raw.len > 0) {
-            sink.emit(.{ .browser_navigate = .{ .tab_id = tab.snapshot.tab_id, .url = raw } });
+            navigate(sink, tab.snapshot.tab_id, raw);
             try s.newtab_search.setText("");
             c.requestFrame();
         }
     }
-    y += 50;
-
-    // Quick bookmarks grid
-    if (s.bookmarks.len > 0 and y + 60 < inner.bottom()) {
-        try c.labelWeight(rect(cx, y, col_w, 20), tr(lang, "Bookmarks", "常用书签"), 12.5, .semibold, p.text_muted, false);
-        y += 24;
-        const cols: usize = if (col_w >= 420) 4 else 2;
-        const gap: f32 = 8;
-        const tile_w = (col_w - gap * num(cols - 1)) / num(cols);
-        const show = @min(s.bookmarks.len, cols * 2);
-        for (s.bookmarks[0..show], 0..) |bm, i| {
-            const tile = rect(cx + num(i % cols) * (tile_w + gap), y + num(i / cols) * 52, tile_w, 46);
-            if (tile.bottom() > inner.bottom()) break;
-            const hit = try c.control(w.childId(id("newtab.bm"), i), tile, true);
-            try c.border(tile, 9, if (hit.hovered) p.surface_hover else p.panel_opaque, p.border_subtle, 1);
-            try c.icon(.star, rect(tile.x + 8, tile.y + 15, 14, 14), p.accent);
-            try c.labelWeight(rect(tile.x + 28, tile.y + 6, tile.w - 34, 18), if (bm.title.len > 0) bm.title else bm.url, 12, .medium, p.text, false);
-            try c.label(rect(tile.x + 28, tile.y + 24, tile.w - 34, 16), bm.url, 10.5, p.text_muted, false);
-            if (hit.clicked) sink.emit(.{ .browser_navigate = .{ .tab_id = tab.snapshot.tab_id, .url = bm.url } });
-        }
-        y += num((show + cols - 1) / cols) * 52 + 12;
-    }
-
-    // Recent history cards
-    if (s.history.len > 0 and y + 60 < inner.bottom()) {
-        try c.labelWeight(rect(cx, y, col_w, 20), tr(lang, "Recent History", "最近访问"), 12.5, .semibold, p.text_muted, false);
-        y += 24;
-        const show = @min(s.history.len, 4);
-        for (s.history[0..show], 0..) |h, i| {
-            const row = rect(cx, y, col_w, 38);
-            if (row.bottom() > inner.bottom()) break;
-            const hit = try c.control(w.childId(id("newtab.hist"), i), row, true);
-            try c.border(row, 8, if (hit.hovered) p.surface_hover else p.surface, p.border_subtle, 1);
-            try c.icon(.history, rect(row.x + 10, row.y + 12, 14, 14), p.icon_muted);
-            try c.label(rect(row.x + 30, row.y + 3, row.w - 38, 17), if (h.title.len > 0) h.title else h.url, 12, p.text, false);
-            try c.label(rect(row.x + 30, row.y + 20, row.w - 38, 15), h.url, 10.5, p.text_muted, false);
-            if (hit.clicked) sink.emit(.{ .browser_navigate = .{ .tab_id = tab.snapshot.tab_id, .url = h.url } });
-            y += 42;
-        }
+    y += 56;
+    const shortcuts = [_]struct { label: []const u8, url: []const u8, icon: w.IconId }{
+        .{ .label = ":3000", .url = "http://127.0.0.1:3000", .icon = .terminal },
+        .{ .label = ":5173", .url = "http://127.0.0.1:5173", .icon = .code },
+        .{ .label = ":8080", .url = "http://127.0.0.1:8080", .icon = .globe },
+        .{ .label = "Google", .url = "https://www.google.com", .icon = .search },
+        .{ .label = "GitHub", .url = "https://github.com", .icon = .git_branch },
+    };
+    const width = std.math.clamp((col_w - 24) / 5, 38, 66);
+    var x = cx + (col_w - width * 5 - 24) / 2;
+    for (shortcuts, 0..) |item, i| {
+        const row = rect(x, y, width, 65);
+        const hit = try c.control(w.childId(id("newtab.shortcut"), i), row, true);
+        if (hit.hovered) try c.box(row, 9, p.surface_hover);
+        const glyph = rect(x + (width - 32) / 2, y + 6, 32, 32);
+        try c.box(glyph, 8, p.surface);
+        try c.icon(item.icon, glyph.inset(.all(8.5)), if (i < 3) p.accent else if (i == 4) p.text else p.icon_muted);
+        try c.labelWeight(rect(x, y + 43, width, 16), item.label, 11, w.numericWeight(510), p.text, true);
+        if (hit.clicked) navigate(sink, tab.snapshot.tab_id, item.url);
+        x += width + 6;
     }
 }
 
@@ -1068,6 +1075,7 @@ fn drawPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     s.texture = 0;
     s.uploaded_seq = null;
     if (r.isEmpty() or t.tab_id == 0) {
+        if (!r.isEmpty()) try paintNewTabPage(c, r, s, tab, sink);
         s.last_size = null;
         return;
     }
@@ -1156,27 +1164,19 @@ pub fn paint(c: *C, r: Rect, s: *State, sink: Sink) !void {
     try c.scene.pushClip(c.pixels(r), 0);
     defer c.scene.popClip() catch unreachable;
     try c.box(r, 0, c.palette.canvas);
-    try tabStrip(c, rect(r.x, r.y, r.w, 34), s, sink);
     const tab = s.active();
     const h: f32 = if (r.w < 380) 74 else 41;
-    try toolbar(c, rect(r.x, r.y + 34, r.w, h), s, tab, sink);
-    var top = r.y + 34 + h;
-    if (engineNeedsBanner(s)) {
-        try engineBanner(c, rect(r.x, top, r.w, 40), s, sink);
-        top += 40;
-    }
+    try toolbar(c, rect(r.x, r.y, r.w, h), s, tab, sink);
+    var top = r.y + h;
     if (tab.pending_dialog) |dlg| {
         try dialogBar(c, rect(r.x, top, r.w, 64), s, tab, dlg, sink);
         top += 64;
-    }
+    } else s.dialog_guard.key = null;
     if (tab.pending_permission) |perm| {
-        try permissionBar(c, rect(r.x, top, r.w, 38), s, tab, perm, sink);
-        top += 38;
-    }
-    if (s.find_open) {
-        try findBar(c, rect(r.x, top, r.w, 34), s, tab, sink);
-        top += 34;
-    }
+        const permission_h: f32 = if (r.w < 560) 64 else 38;
+        try permissionBar(c, rect(r.x, top, r.w, permission_h), s, tab, perm, sink);
+        top += permission_h;
+    } else s.permission_guard.key = null;
     if (s.zoom_open) {
         try zoomBar(c, rect(r.x, top, r.w, 32), s, tab, sink);
         top += 32;
@@ -1184,10 +1184,19 @@ pub fn paint(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const downloads = if (s.downloads.len > 0) s.downloads else tab.downloads orelse &.{};
     const show_dl_bar = downloads.len > 0 and !s.dismissed_downloads_strip;
     const dl_h: f32 = if (show_dl_bar) 38 else 0;
-    const drawer_w: f32 = if (s.drawer != null) @min(325, if (r.w < 480) r.w else r.w * 0.55) else 0;
-    const page_h = @max(0, r.bottom() - top - dl_h);
-    try drawPage(c, rect(r.x, top, r.w - drawer_w, page_h), s, tab, sink);
-    if (s.drawer != null) try library(c, rect(r.right() - drawer_w, top, drawer_w, page_h), s, tab, sink);
+    const page = rect(r.x, top, r.w, @max(0, r.bottom() - top - dl_h));
+    if (s.drawer != null or engineNeedsBanner(s)) {
+        s.viewport = .{};
+        s.presented_tab = 0;
+        s.pointer_inside = false;
+        if (s.drawer != null) try library(c, page, s, tab, sink) else try engineBanner(c, page, s, sink);
+    } else {
+        try drawPage(c, page, s, tab, sink);
+        if (s.find_open) {
+            const fw = @min(365, @max(0, page.w - 12));
+            try findBar(c, rect(page.right() - 8 - fw, page.y, fw, 46), s, tab, sink);
+        }
+    }
     if (show_dl_bar) try downloadsStrip(c, rect(r.x, r.bottom() - dl_h, r.w, dl_h), s, tab, downloads, sink);
     try paintContextMenu(c, s, tab, sink);
 }

@@ -93,6 +93,18 @@ pub fn isWaitingState(raw: []const u8) bool {
     return false;
 }
 
+fn pulseRun(state: []const u8, connected: bool) bool {
+    return connected and !isWaitingState(state) and isActiveState(state);
+}
+
+test "queued and human-waiting DAGs keep their markers quiet" {
+    for ([_][]const u8{ "queued", "blocked", "waiting", "human_wait", "awaiting_human", "pending", "needs_reconcile", "completed" }) |state| {
+        try std.testing.expect(!pulseRun(state, true));
+    }
+    try std.testing.expect(!pulseRun("running", false));
+    try std.testing.expect(pulseRun("running", true));
+}
+
 pub fn stateColor(state: []const u8, pal: b.ui.theme.Palette) b.w.Color {
     if (isWaitingState(state)) return pal.wait_accent;
     if (isActiveState(state)) return pal.run_accent;
@@ -334,14 +346,14 @@ pub fn paintRow(f: *b.Frame, tree: *TreeState, item: DagRow, r: b.R) !void {
             const row_r = rect(tile.x + indent_px, tile.y, @max(0, tile.w - indent_px), tile.h);
             const hit = try c.control(key, row_r, true);
             if (hit.hovered or hit.focused) try c.box(row_r, 8, p.sidebar_row_hover);
-            if (hit.clicked) try f.emit(.{ .open_dag_run = .{ .run_id = run.id } });
+            if (hit.clicked) try f.emit(.{ .open_dag_run = .{ .run_id = run.id, .open_logs = true } });
             if (c.contextClick(key)) |pt| {
                 tree.menu_open = true;
                 tree.menu_run_index = item.run_index;
                 tree.menu_anchor = rect(pt.x, pt.y, 1, 1);
             }
             const dot_ink = stateColor(run.state, p);
-            const active = isActiveState(run.state);
+            const active = pulseRun(run.state, f.store.connected);
             if (rail) {
                 try c.icon(.workflow_dag, rect(row_r.x + 10, row_r.y + 7, 16, 16), dot_ink);
                 try b.live_shimmer.paintPulseDot(f, row_r.right() - 8, row_r.bottom() - 8, 3, dot_ink, active);
@@ -350,19 +362,33 @@ pub fn paintRow(f: *b.Frame, tree: *TreeState, item: DagRow, r: b.R) !void {
             if (item.indent > 0) {
                 try c.box(rect(tile.x + indent_px - 6, tile.y + 2, 1, tile.h - 4), 0, p.border_subtle);
             }
-            try b.live_shimmer.paintPulseDot(f, row_r.x + 10, row_r.y + row_r.h / 2, 3.2, dot_ink, active);
-            try c.icon(.workflow_dag, rect(row_r.x + 18, row_r.y + (row_r.h - 13) / 2, 13, 13), p.icon_muted);
-
-            const elapsed = try formatElapsed(c.temp(), run.created_at, run.ended_at, f.s.now_unix);
-            const st = stateLabel(f.s, run.state);
-            const pill_text = if (elapsed.len > 0) try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ elapsed, st }) else st;
-            const pill_w = @min(row_r.w * 0.44, 12 + try b.textWidth(c, pill_text, 10, .medium));
-            const pill_r = rect(row_r.right() - pill_w - 4, row_r.y + (row_r.h - 18) / 2, pill_w, 18);
-            try c.box(pill_r, 9, b.ui.theme.withAlpha(dot_ink, 0.14));
-            try c.labelWeight(pill_r.inset(.symmetric(4, 0)), pill_text, 10, .medium, dot_ink, true);
-
+            const cy = row_r.y + row_r.h / 2;
+            try b.live_shimmer.paintPulseDot(f, row_r.x + 13, cy, 3, dot_ink, active);
+            try c.icon(.terminal, rect(row_r.x + 22, cy - 6, 12, 12), p.icon_muted);
+            const close = rect(row_r.right() - 24, cy - 9, 18, 18);
+            const close_hit = try c.control(b.keyId(key, "close"), close, true);
+            if (close_hit.hovered) try c.box(close, 5, p.danger_surface);
+            try c.icon(.x, close.inset(.all(3.5)), if (close_hit.hovered) p.danger else b.ui.theme.withAlpha(p.text_subtle, if (hit.hovered) 1 else 0.55));
+            if (close_hit.clicked) try f.emit(.{ .close_dag_run = run.id });
+            var end = close.x - 6;
+            if ((row_r.contains(c.pointer) and c.layout.focus_trap == null) or hit.focused or c.layout.focused == b.keyId(key, "open")) {
+                const open = rect(end - 18, cy - 9, 18, 18);
+                const quick = try c.control(b.keyId(key, "open"), open, true);
+                if (quick.hovered) try c.box(open, 5, p.accent_surface);
+                try c.icon(.git_branch, open.inset(.all(3.5)), p.accent);
+                if (quick.clicked) try f.emit(.{ .open_dag_run = .{ .run_id = run.id } });
+                if (quick.hovered) {
+                    const elapsed = c.now - c.hover_since;
+                    if (elapsed >= 0.5) try w.tooltip(c, open, f.s.tr("Open in DAG", "查看 DAG 画布")) else c.scheduleWake(0.5 - elapsed);
+                }
+                end = open.x - 6;
+            }
+            const x = row_r.x + 40;
+            const width = @max(0, end - x);
             const title = b.fallback(run.workflow_name, b.fallback(run.workflow_id, run.id));
-            try c.labelWeight(rect(row_r.x + 36, row_r.y, @max(0, pill_r.x - row_r.x - 40), row_r.h), title, 12, .medium, p.text, false);
+            try c.labelWeight(rect(x, cy - 14.5, width, 16), title, 12, b.weight(540), p.text, false);
+            const detail = try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ run.id, run.state });
+            try c.labelStyled(rect(x, cy + 2.5, width, 12), detail, .{ .px = 9.5, .mono = true, .color = p.text_subtle });
         },
     }
 }

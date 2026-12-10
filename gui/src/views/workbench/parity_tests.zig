@@ -14,7 +14,10 @@ const ParityFixture = struct {
     actions: []const b.WorkbenchAction = &.{},
 
     fn init() !ParityFixture {
-        const t = try Tester.init(a, 1440, 900, true);
+        return initSized(1440, 900);
+    }
+    fn initSized(width: u32, height: u32) !ParityFixture {
+        const t = try Tester.init(a, width, height, true);
         errdefer t.deinit();
         var store = try b.Store.init(a, "gui:parity");
         errdefer store.deinit();
@@ -280,7 +283,20 @@ test "chat_navigator markers/fisheye/scrub and chat_annotations blockquote injec
 
     const key = b.chat.entryKey("t1", timeline[1]);
     _ = try f.state.timeline.annotations.add(a, "e2", key, "Detailed response", "clarify", 12, 12);
+    const extra = try f.state.timeline.annotations.add(a, "e2", key, "Another quote", "", 40, 12);
     try f.t.frame();
+    const button = try f.region(b.id("ann.strip.count"));
+    try eq(@as(f32, 28), button.h);
+    try f.click(b.id("ann.strip.count"));
+    try f.t.advance(260);
+    const pop = try f.region(b.id("ann.quotes.pop"));
+    try eq(@as(f32, 364), pop.w);
+    const extra_key = b.keyId(b.id("ann.list.item"), std.mem.asBytes(&extra));
+    try f.click(b.keyId(extra_key, "remove"));
+    try eq(@as(usize, 1), f.state.timeline.annotations.items.items.len);
+    try f.t.keyDown(.escape, .{});
+    try f.t.frame();
+    try f.t.advance(260);
     try f.click(b.id("composer.editor"));
     try f.t.textInput("Explain more");
     try f.t.keyDown(.enter, .{});
@@ -331,10 +347,10 @@ test "composer chips, permission mode, service tier, orchestrator deck, queue vs
     try f.click(b.keyId(qk, "promote"));
     try strings("run-q1", (f.hasAction(.promote_queued_run) orelse return error.MissingPromote).promote_queued_run.RunID);
 
-    // Permission mode selector (4 MyGo modes: 0=default, 1=acceptEdits, 2=auto, 3=bypassPermissions)
+    // Permission mode selector (4 canonical MyGo modes: 0=approval-required, 1=auto-accept-edits, 2=auto, 3=full-access)
     try f.click(b.id("composer.perm"));
-    try f.click(b.w.childId(b.id("composer.perm.menu"), 1)); // acceptEdits
-    try strings("acceptEdits", (f.hasAction(.set_permission_mode) orelse return error.MissingPerm).set_permission_mode.mode);
+    try f.click(b.w.childId(b.id("composer.perm.menu"), 1)); // auto-accept-edits
+    try strings("auto-accept-edits", (f.hasAction(.set_permission_mode) orelse return error.MissingPerm).set_permission_mode.mode);
 
     // Service tier selector
     try f.click(b.id("composer.tier"));
@@ -377,7 +393,7 @@ test "composer chips, permission mode, service tier, orchestrator deck, queue vs
     try strings("high", queued_msg.Delegations.?[0].effort);
     try strings("deploy", queued_msg.Skills.?[0].name);
 
-    // Alt+Enter while running STEERS via steer_run!
+    f.store.connected = true;
     try f.t.textInput("redirect now");
     try f.t.keyDown(.enter, .{ .alt = true });
     try f.t.frame();
@@ -540,11 +556,64 @@ test "subagent drawer, failed-turn recovery bar, archived banner, and welcome ca
         .{ .ID = "codex", .Name = "Codex", .Available = false },
     };
     const empty_th = [_]b.p.Thread{.{ .ID = "t2", .ProjectID = "p1", .Title = "New", .Runtime = "codex" }};
+    try w.store.select("p1", "t2");
     try w.applyData(.{ .Projects = &projs, .Threads = &empty_th }, "t2");
     try w.start();
+    try w.store.select("p1", "");
+    try w.applyData(.{ .Projects = &projs }, "");
+    w.store.connected = true;
+    try w.t.frame();
     try w.click(b.id("composer.worktree"));
     try w.click(b.w.childId(b.id("composer.worktree.menu"), 1));
     try strings("worktree", (w.hasAction(.set_workspace_mode) orelse return error.MissingWorkspaceMode).set_workspace_mode);
-    try w.click(b.id("welcome.install"));
+    try w.click(b.keyId(b.id("welcome.install"), "codex"));
     try strings("codex", (w.hasAction(.install_runtime) orelse return error.MissingInstallRuntime).install_runtime);
+}
+
+test "empty runtime catalog exposes provider actions and accepts a custom model" {
+    var f = try ParityFixture.init();
+    defer f.deinit();
+    f.state.runtimes = &.{.{ .ID = "codex", .Available = true, .Account = .{ .logged_in = true, .auth_method = "api_key" }, .Models = &.{.{ .id = "stale" }} }};
+    const project = b.p.Project{ .ID = "p1", .Name = "Example" };
+    const thread = b.p.Thread{ .ID = "t1", .ProjectID = "p1", .Runtime = "codex" };
+    try f.applyData(.{ .Projects = &.{project}, .Threads = &.{thread} }, "t1");
+    try f.start();
+    try f.click(b.id("model.open"));
+    try f.t.advance(260);
+    const pop = try f.region(b.id("model.pop"));
+    try eq(@as(f32, 364), pop.w);
+    try eq(@as(f32, 356), pop.h);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(@import("model_catalog.zig").Catalog.groupKey("codex", false)));
+    try eq(@as(f32, 28), (try f.region(b.id("model.providers"))).h);
+    try f.click(b.id("model.detect"));
+    const detect = f.hasAction(.invoke_host_command) orelse return error.MissingDetect;
+    try strings("refresh_runtimes", detect.invoke_host_command.action);
+    try f.click(b.id("model.search"));
+    try f.t.textInput("my-deployment");
+    try f.t.frame();
+    try f.click(b.id("model.custom"));
+    const model = f.hasAction(.select_model) orelse return error.MissingCustomModel;
+    try strings("my-deployment", model.select_model.model);
+    try strings("codex", model.select_model.runtime);
+}
+
+test "narrow composer exposes a 30px Steer pill for the current draft" {
+    var f = try ParityFixture.initSized(544, 900);
+    defer f.deinit();
+    const project = b.p.Project{ .ID = "p1", .Name = "Kephal" };
+    const thread = b.p.Thread{ .ID = "t1", .ProjectID = "p1", .Runtime = "codex" };
+    const run = b.p.Run{ .ID = "r1", .ThreadID = "t1", .State = "running", .Kind = "agent" };
+    try f.applyData(.{ .Projects = &.{project}, .Threads = &.{thread}, .Runs = &.{run} }, "t1");
+    f.store.connected = true;
+    try f.start();
+    try f.click(b.id("composer.editor"));
+    try f.t.textInput("redirect");
+    try f.t.frame();
+    const pill = try f.region(b.id("composer.steer"));
+    try expect(f.state.compose.dock_rect.w < 560);
+    try eq(@as(f32, 30), pill.h);
+    try f.click(b.id("composer.steer"));
+    const msg = (f.hasAction(.steer_run) orelse return error.MissingSteer).steer_run;
+    try strings("r1", msg.RunID);
+    try strings("redirect", msg.Text);
 }

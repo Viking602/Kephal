@@ -38,6 +38,19 @@ pub const Key = ctx.Key;
 pub const Mods = ctx.Mods;
 pub const Color = ctx.Color;
 pub const FontWeight = ctx.FontWeight;
+/// Sample once when the sheet opens. The host can also project accessibility changes while it is open.
+pub fn systemReducesTransparency() bool {
+    const platform = @import("platform");
+    if (@hasDecl(platform, "systemReducesTransparency")) return platform.systemReducesTransparency();
+    return switch (@import("builtin").os.tag) {
+        .windows, .linux => @import("kit_appearance").detect().reduce_transparency,
+        else => false,
+    };
+}
+pub fn numericWeight(comptime value: u16) FontWeight {
+    if (@hasDecl(FontWeight, "fromNumeric")) return FontWeight.fromNumeric(value);
+    return if (value < 450) .regular else if (value < 550) .medium else if (value < 650) .semibold else .bold;
+}
 pub const LabelOptions = ctx.LabelOptions;
 pub const IconId = @import("icon_renderer.zig").IconId;
 pub const IconAtlas = @import("icon_renderer.zig").IconAtlas;
@@ -154,7 +167,7 @@ pub fn button(c: *UiContext, id: u64, r: Rect, p: ButtonProps) !Interaction {
         label_rect.w -= size + 5;
     }
     if (v.pressed) label_rect.y += 1;
-    try c.labelWeight(label_rect, p.label, 14, .medium, ink, true);
+    try c.labelWeight(label_rect, p.label, 12.5, .medium, ink, true);
     return v;
 }
 pub fn iconButton(c: *UiContext, id: u64, r: Rect, icon: IconId, opts: IconButtonOptions) !Interaction {
@@ -282,21 +295,21 @@ pub fn modelRow(c: *UiContext, id: u64, r: Rect, opts: ModelRowOptions) !ModelRo
 pub fn switchToggle(c: *UiContext, id: u64, r: Rect, checked: bool) !ToggleResult {
     const v = try c.control(id, r, true);
     const next = checked != v.clicked;
-    const t = try c.spring(id, if (next) 1 else 0);
-    const p = &c.palette;
-    const off_track = if (p.dark) theme.rgba(255, 255, 255, 0.16) else theme.rgba(30, 36, 48, 0.14);
-    const track_bg = surface(c, v, theme.mix(off_track, p.accent_fill, t));
-    const track_bd = theme.mix(p.border_subtle, theme.withAlpha(p.accent_fill, 0), t);
-    try c.border(r, r.h / 2, track_bg, track_bd, 1);
-    const pad: f32 = 2;
-    const d = @max(0, r.h - pad * 2);
-    const knob = rect(r.x + pad + @max(0, r.w - r.h) * t, r.y + pad, d, d);
-    if (d > 2) {
-        const kq = c.pixels(knob);
-        try c.scene.shadow(.{ kq[0], kq[1] + 1 * c.scale, kq[2], kq[3] }, (d / 2) * c.scale, theme.rgba(0, 0, 0, if (p.dark) 0.34 else 0.18), 3 * c.scale, kq, false);
-        try c.box(knob, d / 2, theme.hex(0xFFFFFF));
-    }
-    try ring(c, v, r, r.h / 2);
+    const t = try c.springWith(id, 0.20, 0.12, 0.0005, if (next) 1 else 0);
+    const p = c.palette;
+    const track = rect(r.x + (r.w - 32) / 2, r.y + (r.h - 18) / 2, 32, 18);
+    const off = if (p.dark) theme.rgba(255, 255, 255, 0.16) else theme.rgba(30, 36, 48, 0.14);
+    try c.border(track, 9, off, p.border_subtle, 1);
+    const q = c.pixels(track);
+    if (t > 0) try c.scene.gradient(q, 9 * c.scale, false, .{ q[0], q[1], q[0] + q[2], q[1] }, &.{
+        .{ .at = 0, .color = theme.withAlpha(p.send_grad[0], @min(1, t)) },
+        .{ .at = 1, .color = theme.withAlpha(p.send_grad[1], @min(1, t)) },
+    });
+    const knob = rect(track.x + 3 + 14 * t, track.y + 3, 12, 12);
+    const kq = c.pixels(knob);
+    try c.scene.shadow(.{ kq[0], kq[1] + c.scale, kq[2], kq[3] }, 6 * c.scale, theme.rgba(0, 0, 0, 0.28), 1.5 * c.scale, kq, false);
+    try c.box(knob, 6, theme.hex(0xffffff));
+    try ring(c, v, track, 9);
     return .{ .changed = v.clicked, .checked = next };
 }
 pub fn checkbox(c: *UiContext, id: u64, r: Rect, checked: bool, label: []const u8) !ToggleResult {
@@ -307,7 +320,7 @@ pub fn checkbox(c: *UiContext, id: u64, r: Rect, checked: bool, label: []const u
     try c.border(tile, 4, surface(c, v, if (next) c.palette.accent_fill else c.palette.surface), c.palette.border_strong, 1);
     if (next) try c.icon(.check, tile.inset(.all(2)), c.palette.accent_fg);
     try ring(c, v, tile, 4);
-    try c.label(rect(tile.right() + 7, r.y, r.w - d - 7, r.h), label, 14, c.palette.text, false);
+    try c.label(rect(tile.right() + 7, r.y, r.w - d - 7, r.h), label, 12.5, c.palette.text, false);
     return .{ .changed = v.clicked, .checked = next };
 }
 pub fn slider(c: *UiContext, id: u64, r: Rect, value: f32, o: SliderOptions) !SliderResult {
@@ -378,12 +391,14 @@ fn itemSurface(c: *UiContext, id: u64, r: Rect, selected: bool) !void {
 }
 pub fn segmentedControl(c: *UiContext, id: u64, r: Rect, labels: []const []const u8, active: usize) !IndexResult {
     if (labels.len == 0) return .{ .index = active, .changed = false };
-    const inner = r.inset(.all(3));
+    const track = rect(r.x, r.y + (r.h - 31) / 2, r.w, 31);
+    const inner = track.inset(.all(2.5));
+    const pad_x: f32 = 10;
     const tiles = try c.temp().alloc(Rect, labels.len);
     var natural: f32 = 0;
     for (labels, tiles) |label, *tile| {
         tile.* = inner;
-        tile.w = 20 + try labelWidth(c, label, 13, .medium);
+        tile.w = 2 * pad_x + try labelWidth(c, label, 12, numericWeight(540));
         natural += tile.w;
     }
     const extra = @max(0, inner.w - natural) / num(labels.len);
@@ -395,17 +410,15 @@ pub fn segmentedControl(c: *UiContext, id: u64, r: Rect, labels: []const []const
         x = tile.right();
     }
     const result = try selection(c, id, tiles, active, false);
-    const pill_base = try c.elasticPill(id, tiles[result.index], true, 0.08, c.focus_visible);
-    const pill = pill_base;
-    try c.border(r, r.h / 2, c.palette.surface, c.palette.border_subtle, 1 / c.scale);
-    try elevation(c, pill, inner.h / 2, 1, 2, 0.8);
-    try c.border(pill, inner.h / 2, c.palette.surface_raised, c.palette.border_subtle, 1 / c.scale);
+    const pill = try c.elasticPill(id, tiles[result.index], true, 0.15, c.focus_visible);
+    try c.border(track, track.h / 2, c.palette.surface, c.palette.border_subtle, 1 / c.scale);
+    try glass.paintLiquidActivePill(c, pill, inner.h / 2, 1);
     for (labels, tiles, 0..) |label, tile, i| {
         const key = childId(id, i);
         const selected = i == result.index;
         if (!selected and c.hovered == key) try c.box(tile, tile.h / 2, c.palette.surface_hover);
         try ring(c, .{ .focused = c.layout.focused == key }, tile, tile.h / 2);
-        try c.labelWeight(tile.inset(.symmetric(6, 0)), label, 13, .medium, if (selected) c.palette.text else c.palette.text_muted, true);
+        try c.labelWeight(tile.inset(.symmetric(pad_x * shrink, 0)), label, 12, numericWeight(540), if (selected) c.palette.text else c.palette.text_muted, true);
     }
     return result;
 }
@@ -489,6 +502,7 @@ pub const dropdownWithIcons = @import("widget_overlays.zig").dropdownWithIcons;
 pub const contextMenu = @import("widget_overlays.zig").contextMenu;
 pub const placePopover = @import("widget_overlays.zig").placePopover;
 pub const popover = @import("widget_overlays.zig").popover;
+pub const popoverMounted = @import("widget_overlays.zig").popoverMounted;
 pub const tooltip = @import("widget_overlays.zig").tooltip;
 pub const toastOverlay = @import("widget_overlays.zig").toastOverlay;
 pub const Toast = @import("widget_overlays.zig").Toast;

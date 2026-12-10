@@ -43,13 +43,15 @@ const Fixture = struct {
         const gpu = std.mem.sliceTo(&stats.adapter_name, 0);
         try expect(gpu.len > 0);
     }
-    fn draw(c: *b.C, viewport: b.R) !void {
+    fn toastView(c: *b.C, viewport: b.R) !void {
         const h: *Fixture = @ptrCast(@alignCast(c.user_data.?));
-        // Same owner/registration lifecycle as workbench.paintChecked.
-        c.scheduler.setActive(h.state.motionId(), false);
+        try b.w.toastOverlay(c, viewport, &.{h.notice});
+    }
+    fn draw(c: *b.C, _: b.R) !void {
+        const h: *Fixture = @ptrCast(@alignCast(c.user_data.?));
         if (h.paused) c.scheduler.modal_occludes_workbench = true;
         if (h.clipped) c.layer.clip = rect(0, 0, 1, 1);
-        var f = b.Frame{ .c = c, .s = &h.state, .store = &h.store, .snap = .{} };
+        var f = b.Frame{ .c = c, .s = &h.state, .store = &h.store, .snap = .{}, .run = .{ .ID = "run", .State = "running" } };
         switch (h.view) {
             .orb => try orb.paintPhase(&f, rect(30, 28, 112, 112), h.runtime, h.phase, h.active),
             .shimmer => try shimmer.paintShimmerLabel(&f, rect(20, 22, 312, 48), "思考中 Thinking…", 24, .semibold, @splat(1), b.ui.theme.hex(0xd6faff), h.active),
@@ -58,7 +60,7 @@ const Fixture = struct {
                 try shimmer.paintSpinningLoader(&f, rect(80, 50, 40, 40), c.palette.info, h.active);
             },
             .marquee => try marquee.paint(&f, border_rect, 18, &h.marquee_state, h.focused, h.active),
-            .toast => try b.w.toastOverlay(c, viewport, &.{h.notice}),
+            .toast => unreachable,
         }
         if (h.paused) {
             try c.pushOverlay(null, true);
@@ -71,6 +73,7 @@ const Fixture = struct {
         try eq(@as(u32, 0), f.t.lastStats().draw_calls);
         try eq(b.ui.scene.Mode.unchanged, f.t.mode);
         try expect(!f.t.frameRequested());
+        try eq(@as(f64, 0), f.t.ctx.next_wake_at);
     }
 };
 const border_rect = rect(22, 46, 300, 84);
@@ -129,14 +132,13 @@ test "RTX 5070 activity phases use only theme-tinted Kubai masks and animate onl
             };
             try expect(covered > 180 and covered < 112 * 112);
             f.active = true;
-            try t.advance(310);
+            try t.frame();
+            try t.advance(120);
             const moving = try t.readbackBGRA(a);
             defer a.free(moving);
-            const live = switch (phase) {
-                .idle, .done, .error_state, .interrupted => false,
-                else => true,
-            };
+            const live = phase.isLive(true);
             try eq(live, t.frameRequested());
+            try eq(@as(f64, 0), t.ctx.next_wake_at);
             try eq(live, hash != std.hash.Wyhash.hash(0, moving));
         }
     }
@@ -153,10 +155,16 @@ test "RTX 5070 live subagent freezes at the idle sparkles pose under a modal or 
     defer a.free(idle);
     f.phase = .subagent;
     try t.advance(380);
-    try expect(t.frameRequested());
+    try expect(t.frameRequested() and t.ctx.next_wake_at == 0);
     const live = try t.readbackBGRA(a);
     defer a.free(live);
     try expect(!std.mem.eql(u8, idle, live));
+    for ([_]f64{ 120, 144, 165, 240, 360 }) |hz| {
+        const previous = t.ctx.scene.items.items[0].i.transform0;
+        try t.advance(1000 / hz);
+        try expect(t.frameRequested() and t.ctx.next_wake_at == 0);
+        try expect(!std.meta.eql(previous, t.ctx.scene.items.items[0].i.transform0));
+    }
     for ([_]bool{ true, false }) |modal| {
         f.paused = modal;
         t.ctx.scheduler.reduce_motion = !modal;
@@ -186,6 +194,7 @@ fn glyphRangeEnergy(t: *Tester, pixels: []const u8, q: [4]f32) usize {
 test "RTX 5070 raised-cosine shimmer crosses CJK and Latin glyphs on the shared clock" {
     var f = try Fixture.init(.shimmer);
     defer f.deinit();
+    f.store.connected = true;
     try f.start();
     const t = f.t;
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), shimmer.shimmerPhaseAt(-1.2), 0.00001);
@@ -197,25 +206,46 @@ test "RTX 5070 raised-cosine shimmer crosses CJK and Latin glyphs on the shared 
     var energy: [2][2]usize = undefined;
     for ([_]f64{ 240, 960 }, 0..) |ms, j| {
         try t.advance(ms);
-        try expect(t.frameRequested());
+        try expect(t.frameRequested() and t.ctx.next_wake_at == 0);
         const pixels = try t.readbackBGRA(a);
         defer a.free(pixels);
         const items = t.ctx.scene.items.items;
         try expect(items.len >= 10);
         const measured = try t.ctx.text.measure("思考中 Thinking…", .{ .px = 24, .weight = .semibold }, 0);
         const center = shimmer.shimmerCenter(if (j == 0) 0.1 else 0.5);
+        // Verify the shader ink at device-pixel centers against interpolation
+        // between the two surrounding design stops.
         for (items) |draw| {
             const q = draw.i.rect;
-            const x = (q[0] + q[2] / 2 - 20) / measured.width;
-            try std.testing.expectApproxEqAbs(shimmer.shimmerAlpha(x, center, 1), draw.i.color[3], 0.0001);
+            const x = std.math.clamp((q[0] + q[2] / 2 - 20) / measured.width, 0, 1) * 16;
+            const lo = @floor(x);
+            const a0 = shimmer.shimmerAlpha(lo / 16, center, 1);
+            const a1 = shimmer.shimmerAlpha(@min(16, lo + 1) / 16, center, 1);
+            try std.testing.expectApproxEqAbs(a0 + (a1 - a0) * (x - lo), draw.i.color[3], 0.0001);
+            try eq(@as(f32, 1), draw.i.color[0]);
         }
-        energy[j] = .{ glyphRangeEnergy(t, pixels, items[0].i.rect), glyphRangeEnergy(t, pixels, items[items.len - 1].i.rect) };
+        energy[j] = .{ glyphRangeEnergy(t, pixels, .{ 20, 22, 24, 48 }), glyphRangeEnergy(t, pixels, .{ 20 + measured.width - 20, 22, 20, 48 }) };
     }
     try expect(energy[0][0] > energy[1][0] and energy[0][1] < energy[1][1]);
     std.debug.print("\n  first/last glyph RGB sums at 0.1 and 0.5: {any}", .{energy});
+    try t.advance(600);
+    try expect(t.frameRequested() and t.ctx.next_wake_at == 0);
+    try t.advance(601);
+    try expect(t.frameRequested() and t.ctx.next_wake_at == 0);
     f.active = false;
-    // Settle the 280ms easeInOut shimmer fade before verifying full solid alpha and 0 FPS idle.
-    try t.advance(300);
+    try t.advance(4);
+    try expect(t.frameRequested() and t.ctx.next_wake_at == 0);
+    try t.advance(280);
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
+    f.active = true;
+    try t.advance(280);
+    f.active = false;
+    try t.advance(4);
+    try expect(t.frameRequested());
+    // Disconnect mid-fade. The former live indicator parks on the next paint.
+    f.store.connected = false;
+    try t.advance(4);
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
     try t.frame();
     for (t.ctx.scene.items.items) |it| try eq(@as(f32, 1), it.i.color[3]);
     const solid = try t.readbackBGRA(a);
@@ -242,6 +272,7 @@ test "RTX 5070 pulse and loader breathe and rotate, then resolve to dot and Kuba
     const first = try f.t.readbackBGRA(a);
     defer a.free(first);
     try f.t.advance(380);
+    try expect(f.t.frameRequested() and f.t.ctx.next_wake_at == 0);
     const next = try f.t.readbackBGRA(a);
     defer a.free(next);
     for ([_][4]f32{ .{ 34, 54, 32, 32 }, .{ 80, 50, 40, 40 } }) |q| {
@@ -315,26 +346,27 @@ test "RTX 5070 composer focus sweep, steady rim and opposing comets at three DPI
 }
 
 fn pill(t: *Tester) !b.R {
-    for (t.ctx.scene.items.items) |draw| if (draw.effect == 1) {
-        const q = draw.i.rect;
-        return rect(q[0], q[1], q[2], q[3]);
-    };
-    return error.MissingFrostedSurface;
+    // The toast owns the outer hit region and its close/action controls.
+    for (t.ctx.layout.regions.items) |region| {
+        if (region.rect.h >= 38 and region.rect.w > 80) return region.rect;
+    }
+    return error.MissingToast;
 }
 
-test "RTX 5070 toast enters, refracts, holds on hover, retracts, dismisses and expires" {
+test "RTX 5070 toast enters, holds on hover, retracts, dismisses and expires" {
     var f = try Fixture.init(.toast);
     defer f.deinit();
-    try f.start();
+    f.t.setView(Fixture.toastView, &f);
+    try f.t.frame();
     const t = f.t;
     try t.advance(75);
     const entering = try pill(t);
-    try expect(entering.y < 14 and t.frameRequested());
+    try expect(entering.y < 12 and t.frameRequested());
     try t.advance(205);
     const r = try pill(t);
-    try std.testing.expectApproxEqAbs(@as(f32, 14), r.y, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 12), r.y, 0.01);
     try std.testing.expectApproxEqAbs(b.num(t.width) * 0.5, r.x + r.w * 0.5, 0.01);
-    try expect(t.lastStats().blur_passes > 0);
+    try eq(@as(u32, 0), t.lastStats().blur_passes);
     const pixels = try t.readbackBGRA(a);
     defer a.free(pixels);
     const bg = rgbAt(t, pixels, 0, 0);
@@ -382,7 +414,7 @@ test "RTX 5070 toast enters, refracts, holds on hover, retracts, dismisses and e
     f.notice = .{ .text = "Retry", .expires_at = t.clock.now() + 1, .tone = .warning };
     t.ctx.scheduler.reduce_motion = true;
     try t.frame();
-    try eq(@as(f32, 14), (try pill(t)).y);
+    try eq(@as(f32, 12), (try pill(t)).y);
     try t.advance(1100);
     try eq(@as(usize, 0), t.ctx.scene.items.items.len);
     try f.idle();

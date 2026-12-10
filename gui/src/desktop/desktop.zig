@@ -18,7 +18,25 @@ const num = draw.number;
 const Window = ui.platform.Window;
 pub const Str = []const u8;
 pub const Config = struct { dir: Str = "", daemon_exe: Str = "", persist: bool = true };
-const Wave = struct { old: u64, new: u64 = 0, start: f64, origin: [2]f32 };
+const Wave = struct { old: u64, new: u64 = 0, new_canvas: u64 = 2, start: f64, origin: [2]f32 };
+const Appearance = @import("kit_appearance").Appearance;
+
+fn systemAppearance() Appearance {
+    if (@import("builtin").os.tag != .macos) return @import("kit_appearance").detect();
+    // The native AppKit host links libobjc directly.
+    const ObjC = struct {
+        extern fn objc_getClass(name: [*:0]const u8) ?*anyopaque;
+        extern fn sel_registerName(name: [*:0]const u8) *anyopaque;
+    };
+    var result = Appearance{ .dark = platform.systemPrefersDark() };
+    const cls = ObjC.objc_getClass("NSWorkspace") orelse return result;
+    const send = @extern(*const fn (*anyopaque, *anyopaque) callconv(.c) ?*anyopaque, .{ .name = "objc_msgSend" });
+    const ns_workspace = send(cls, ObjC.sel_registerName("sharedWorkspace")) orelse return result;
+    const get_bool = @extern(*const fn (*anyopaque, *anyopaque) callconv(.c) u8, .{ .name = "objc_msgSend" });
+    result.reduce_motion = get_bool(ns_workspace, ObjC.sel_registerName("accessibilityDisplayShouldReduceMotion")) != 0;
+    result.high_contrast = get_bool(ns_workspace, ObjC.sel_registerName("accessibilityDisplayShouldIncreaseContrast")) != 0;
+    return result;
+}
 pub const Message = struct { project: Str, params: app.protocol.TextParams };
 pub const Desktop = struct {
     messages: std.AutoHashMapUnmanaged(u64, std.json.Parsed(Message)) = .empty,
@@ -43,11 +61,13 @@ pub const Desktop = struct {
     wave: ?Wave = null,
     wave_origin: ?wb.Point = null,
     wave_frames: usize = 0,
+    backdrop_items: usize = 0,
     wallpaper: u64 = 0,
     wallpaper_size: [2]f32 = .{ 1, 1 },
     wallpaper_key: ?u64 = null,
     wallpaper_luminance: f32 = 0.5,
     system_dark: bool,
+    system_reduce_motion: bool,
     quit: bool = false,
     awakened: bool = false,
     notifications: notifications.Engine,
@@ -112,6 +132,8 @@ pub const Desktop = struct {
         var mermaid_cache = try mermaid_sidecar.Cache.init(a, io, config.dir);
         errdefer mermaid_cache.deinit();
         const os_fonts = platform.enumerateFontFamilies(a) catch &.{};
+        const appearance = systemAppearance();
+        ui.theme.system_high_contrast = appearance.high_contrast;
         var out = Desktop{
             .a = a,
             .io = io,
@@ -123,7 +145,8 @@ pub const Desktop = struct {
             .pane = pane,
             .studio = st,
             .c = c_ctx,
-            .system_dark = platform.systemPrefersDark(),
+            .system_dark = appearance.dark,
+            .system_reduce_motion = appearance.reduce_motion,
             .attachment = std.fmt.bytesToHex(nonce, .lower),
             .notifications = notifications.Engine.init(a),
             .mermaid_cache = mermaid_cache,
@@ -188,8 +211,11 @@ pub const Desktop = struct {
         d.store.on_result = data.completion;
         d.store.result_context = d;
         d.pane.sink = .{ .context = d, .dispatch = workspaceSink };
+        d.pane.git.reopen_issue = reopenIssue;
+        d.pane.browser.remember_media = rememberMedia;
         d.studio.action_context = d;
         d.studio.on_action = studioSink;
+        d.studio.tern.on_launch = launchPane;
         d.work.mermaid_bitmap_ctx = d;
         d.work.mermaid_bitmap_lookup = lookupMermaidBitmap;
     }
@@ -200,6 +226,15 @@ pub const Desktop = struct {
     fn workspaceSink(ptr: ?*anyopaque, action: workspace.WorkspaceAction) void {
         const d: *Desktop = @ptrCast(@alignCast(ptr.?));
         actions.workspaceAction(d, action) catch |err| d.notice(@errorName(err));
+    }
+    fn reopenIssue(ptr: ?*anyopaque, number: i64) void {
+        workspaceSink(ptr, .{ .github_reopen_issue = number });
+    }
+    fn rememberMedia(ptr: ?*anyopaque, reply: workspace.BrowserPermissionReply) void {
+        workspaceSink(ptr, .{ .browser_permission_reply = reply });
+    }
+    fn launchPane(ptr: ?*anyopaque, request: studio.tern_dag.LaunchRequest) void {
+        studioSink(ptr, .{ .tern_launch = request });
     }
     fn studioSink(ptr: ?*anyopaque, action: studio.StudioAction) void {
         const d: *Desktop = @ptrCast(@alignCast(ptr.?));
@@ -253,7 +288,11 @@ pub const Desktop = struct {
             }
             d.c.requestFrame();
         }
-        if (d.worker) |q| if (try data.drainStore(d, q) > 0) d.c.requestFrame();
+        if (d.worker) |q| {
+            const before = d.store.dirty_any;
+            _ = try data.drainStore(d, q);
+            if (before != d.store.dirty_any) d.c.requestFrame();
+        }
         try data.drainTerminal(d);
     }
     pub fn rpc(d: *Desktop, method: Str, value: anytype) !void {
@@ -301,7 +340,7 @@ pub const Desktop = struct {
             .info, .success => 2.3,
             .warning, .err => 3.8,
         };
-        d.toast_until = d.c.now + hold_sec;
+        d.toast_until = d.c.now + 0.280 + hold_sec;
         d.c.requestFrame();
     }
     pub fn flush(d: *Desktop) !void {
@@ -339,10 +378,15 @@ pub const Desktop = struct {
     }
 
     pub fn refreshSystemAppearance(d: *Desktop) void {
-        if (!std.mem.eql(u8, d.prefs.value.Appearance, "system")) return;
-        const dark = platform.systemPrefersDark();
-        if (d.system_dark != dark) {
-            d.system_dark = dark;
+        const appearance = systemAppearance();
+        if (ui.theme.system_high_contrast != appearance.high_contrast) d.c.requestFrame();
+        ui.theme.system_high_contrast = appearance.high_contrast;
+        if (d.system_reduce_motion != appearance.reduce_motion) {
+            d.system_reduce_motion = appearance.reduce_motion;
+            d.c.requestFrame();
+        }
+        if (std.mem.eql(u8, d.prefs.value.Appearance, "system") and d.system_dark != appearance.dark) {
+            d.system_dark = appearance.dark;
             d.c.requestFrame();
         }
     }
@@ -469,6 +513,8 @@ pub const Desktop = struct {
             },
             .focus_change => |focused| {
                 d.notifications.window_focused = focused;
+                c.scheduler.window_focused = focused;
+                c.requestFrame();
             },
             .key_down => |k| if (try d.shortcut(k)) return,
             .file_drop => |paths| {
@@ -583,7 +629,7 @@ pub const Desktop = struct {
         const d: *Desktop = @ptrCast(@alignCast(c.user_data.?));
         const tr = &d.wave.?;
         const r = c.renderer.?;
-        if (tr.new == 0) tr.new = try c.scene.captureCanvas(r, 2);
+        if (tr.new == 0) tr.new = try c.scene.captureCanvas(r, tr.new_canvas);
         const t: f32 = @floatCast(std.math.clamp((c.now - tr.start) / 0.38, 0, 1));
         if (t >= 1) {
             d.wave = null;
@@ -613,17 +659,21 @@ pub const Desktop = struct {
             d.size = .{ .w = width, .h = height };
             d.dpi_scale = scale;
         }
-        if (d.prefs.value.ReduceMotion) {
+        const reduce_motion = d.prefs.value.ReduceMotion or d.system_reduce_motion;
+        if (reduce_motion) {
             d.wave = null;
             d.wave_origin = null;
         }
         if (d.wave_origin) |p| {
-            if (c.serial != 0 and !d.prefs.value.ReduceMotion and r != null) {
+            if (c.serial != 0 and !reduce_motion and r != null) {
                 if (r.?.cb == null) try r.?.begin();
-                const old = try c.scene.captureCanvas(r.?, 1);
+                var previous = c.root.scene;
+                previous.items.items = previous.items.items[0..d.backdrop_items];
+                const new_canvas: u64 = if (d.wave) |current| 3 - current.new_canvas else 2;
+                const old = if (d.wave) |current| current.new else try previous.captureCanvas(r.?, 1);
                 const ox = std.math.clamp(if (p.x >= 0) p.x else 28.0, 1.0, @max(1.0, num(width) / scale - 1.0));
                 const oy = std.math.clamp(if (p.y >= 0) p.y else @max(1.0, num(height) / scale - 56.0), 1.0, @max(1.0, num(height) / scale - 1.0));
-                d.wave = .{ .old = old, .start = now, .origin = .{ ox * scale, oy * scale } };
+                d.wave = .{ .old = old, .new_canvas = new_canvas, .start = now, .origin = .{ ox * scale, oy * scale } };
             }
             d.wave_origin = null;
         }
@@ -638,7 +688,7 @@ pub const Desktop = struct {
         d.work.chat_font_size = num(d.prefs.value.chatFontSize());
         c.text.preferred_sans = c.text.familyIndex(d.prefs.value.UIFont);
         c.text.preferred_mono = c.text.familyIndex(d.prefs.value.CodeFont);
-        c.scheduler.reduce_motion = d.prefs.value.ReduceMotion;
+        c.scheduler.reduce_motion = reduce_motion;
         c.scheduler.modal_occludes_workbench = d.overlay();
         try c.beginFrame(width, height, scale, now);
         c.user_data = d;
@@ -647,8 +697,16 @@ pub const Desktop = struct {
             try d.rpc("changes", app.protocol.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread });
             d.refresh_change_summary = false;
         }
-        try ui.glass.paintThemeBackdrop(c, c.viewport, 0);
-        d.wallpaperPaint() catch |err| d.notice(@errorName(err));
+        const needs_backdrop = if (d.wave) |wave| wave.new == 0 or now >= wave.start + 0.38 else true;
+        if (needs_backdrop) {
+            try ui.glass.paintThemeBackdrop(c, c.viewport, 0);
+            d.wallpaperPaint() catch |err| d.notice(@errorName(err));
+        }
+        if (d.wave != null) {
+            if (r.?.cb == null and d.wave.?.new == 0) try r.?.begin();
+            try effect(c);
+        }
+        d.backdrop_items = c.scene.items.items.len;
         d.work.wallpaper_visible = d.wallpaper != 0 or std.mem.startsWith(u8, d.prefs.value.Wallpaper, "preset:");
         c.wallpaper_visible = d.work.wallpaper_visible;
         const work_jobs = try wb.paintOnBackdrop(c, &d.work, &d.store, c.viewport);
@@ -686,8 +744,8 @@ pub const Desktop = struct {
         var toast_count: usize = 0;
         if (d.worker != null and !d.store.connected and d.was_connected and !d.restarting) {
             toast_buf[toast_count] = .{
-                .text = d.work.tr("Daemon disconnected", "后台守护进程已断开"),
-                .expires_at = c.now + 3600,
+                .text = d.work.tr("Backend disconnected · Reconnecting…", "后端已断开 · 正在重连…"),
+                .id = wb.id("toast.disconnect"),
                 .kind = .warning,
                 .persistent = true,
                 .action_label = d.work.tr("Retry", "重试"),
@@ -702,12 +760,7 @@ pub const Desktop = struct {
         if (toast_count > 0) try w.toastOverlay(c, c.viewport, toast_buf[0..toast_count]);
         // A busy swapchain can defer presentation after paint has consumed a click.
         // Deliver this frame's intents once and retry only the presentation.
-        var retry = false;
-        const mode = c.finishFrameWithEffect(present, if (d.wave != null) effect else null) catch |err| blk: {
-            if (err != error.SwapchainBusy) return err;
-            retry = true;
-            break :blk draw.Mode.unchanged;
-        };
+        const mode = try c.finishFrame(present);
         if (d.window) |wnd| {
             wnd.caption_exclusions = wb.titlebarExclusions(&d.work);
             wnd.title_height = 10 + wb.titlebar.height;
@@ -748,7 +801,6 @@ pub const Desktop = struct {
             d.changed();
         }
         try d.flush();
-        if (retry) return error.SwapchainBusy;
         d.last_mode = mode;
         return mode;
     }
@@ -757,4 +809,22 @@ pub const Desktop = struct {
 pub const loadOlderHistory = Desktop.loadOlderHistory;
 test {
     _ = @import("tests.zig");
+}
+
+test "workbench wave covers the backdrop and Settings appearance changes directly" {
+    const r = try draw.vk.Renderer.open(null, 840, 600, 1);
+    defer r.close();
+    var d = try Desktop.init(std.testing.allocator, std.testing.io, .{ .persist = false }, r);
+    defer d.deinit();
+    d.bind(null);
+    d.system_reduce_motion = false;
+    _ = try d.frame(840, 600, 1, 1, false);
+    try actions.workAction(&d, .{ .toggle_theme_dark = .{ .x = 44, .y = 38 } });
+    _ = try d.frame(840, 600, 1, 1.02, false);
+    try std.testing.expectEqual(@as(usize, 1), d.backdrop_items);
+    try std.testing.expectEqual(3, d.c.scene.items.items[0].effect);
+    try std.testing.expectEqual([2]f32{ 44, 38 }, d.wave.?.origin);
+    for (d.c.scene.items.items[1..]) |it| try std.testing.expect(it.effect != 3);
+    actions.setAppearance(&d, .system);
+    try std.testing.expect(d.wave == null and d.wave_origin == null);
 }

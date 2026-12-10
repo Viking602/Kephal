@@ -254,6 +254,8 @@ pub const State = struct {
     driver: ?InputDriver = null,
     grid: ?vt.Grid = null,
     dirty: bool = true,
+    preedit: std.ArrayList(u8) = .empty,
+    blink_origin: ?f64 = null,
     appearance: Appearance = .{},
     language: ws.Language = .en,
     hide_header: bool = false,
@@ -318,21 +320,46 @@ pub const State = struct {
         s.rows = 0;
         s.dirty = true;
         s.wheel_remainder = 0;
+        s.preedit.clearRetainingCapacity();
+        s.blink_origin = null;
         s.clearSelection();
     }
 
     pub fn deinit(s: *State) void {
         s.close();
+        s.preedit.deinit(s.allocator);
         s.find_matches.deinit(s.allocator);
         s.find_editor.deinit();
     }
 
-    /// Call from the UI thread, then request a frame from the host.
+    /// Buffer a byte stream for the next scheduled render.
     pub fn feed(s: *State, bytes: []const u8) !void {
         const term = if (s.terminal) |*t| t else return error.TerminalClosed;
         if (bytes.len == 0) return;
         term.feed(bytes);
         s.dirty = true;
+    }
+
+    /// For daemon frame ticks. Consume VT mode changes even when the painted grid is identical.
+    pub fn feedChanged(s: *State, bytes: []const u8) !bool {
+        if (bytes.len == 0) return false;
+        const term = if (s.terminal) |*t| t else return error.TerminalClosed;
+        term.feed(bytes);
+        const was_dirty = s.dirty;
+        s.dirty = true;
+        var next = try term.snapshotGrid(s.allocator);
+        if (s.grid) |*prev| {
+            if (!was_dirty and sameGrid(prev, &next)) {
+                next.deinit();
+                s.dirty = false;
+                return false;
+            }
+            if (prev.scrollback_offset != next.scrollback_offset) s.clearSelection();
+            prev.deinit();
+        }
+        s.grid = next;
+        s.dirty = false;
+        return true;
     }
 
     fn clearSelection(s: *State) void {
@@ -469,7 +496,15 @@ fn handleInput(c: *w.UiContext, s: *State, sink: Sink) !void {
                 s.sel_head = cellAt(s, point);
                 if (event.input == .up) s.sel_active = false;
             },
-            .blur => s.sel_active = false,
+            .blur, .cancel_ime => {
+                s.sel_active = false;
+                s.preedit.clearRetainingCapacity();
+                s.blink_origin = null;
+            },
+            .preedit => |composition| {
+                try s.preedit.replaceRange(s.allocator, 0, s.preedit.items.len, composition.bytes);
+                s.blink_origin = null;
+            },
             .scroll => |wheel| {
                 s.wheel_remainder += wheel.dy / s.cell_height;
                 const lines = @trunc(s.wheel_remainder);
@@ -479,6 +514,8 @@ fn handleInput(c: *w.UiContext, s: *State, sink: Sink) !void {
                 }
             },
             .text, .commit => |bytes| {
+                s.preedit.clearRetainingCapacity();
+                s.blink_origin = null;
                 s.clearSelection();
                 s.followOutput();
                 if (bytes.len > 0) sink.emit(.{ .terminal_input = bytes });
@@ -662,10 +699,21 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
         }
     }
     const cur = grid.cursor;
-    if (!cur.visible or !cur.in_view) return;
+    if (!cur.visible or !cur.in_view or s.exited or !c.scheduler.window_focused or c.layout.focused != viewport_id or grid.scrollback_offset < grid.total_rows -| grid.rows) {
+        s.blink_origin = null;
+        return;
+    }
     const col = cur.x -| @as(u16, @intFromBool(cur.wide_tail));
     const cell = grid.at(col, cur.y) orelse return;
     const r = cellRect(s, col, cur.y, if (cell.width == .WIDE) 2 else 1);
+    c.caret_screen_rect = c.pixels(r);
+    if (!c.scheduler.reduce_motion and s.preedit.items.len == 0) {
+        if (s.blink_origin == null) s.blink_origin = c.now;
+        const phase = @mod(@max(0, c.now - s.blink_origin.?), 1.060);
+        const lit = phase < 0.530;
+        c.scheduleWake(if (lit) 0.530 - phase else 1.060 - phase);
+        if (!lit) return;
+    } else s.blink_origin = null;
     var rgb: Rgb = undefined;
     const color = s.appearance.cursor_color orelse if (term.api.terminal_get(term.term, s.driver.?.cursor_key, &rgb) == 0) ui.theme.rgb(rgb.r, rgb.g, rgb.b) else c.palette.terminal_cursor;
     const stroke = @max(1, @round(1.5 * c.scale)) / c.scale;
@@ -686,7 +734,13 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
             if (opacity > 0) try foreground(c, cell, r, font, ascent, ui.theme.withAlpha(colors.background(cell.*) orelse colors.bg, opacity));
         },
     }
-    if (c.layout.focused == viewport_id) c.caret_screen_rect = c.pixels(r);
+    if (s.preedit.items.len != 0) {
+        const extent = (try c.text.measure(s.preedit.items, font, 0)).width / c.scale;
+        const pre = w.rect(r.x, r.y, @min(extent, s.viewport.right() - r.x), r.h);
+        try c.box(pre, 0, colors.bg);
+        try c.labelStyled(pre, s.preedit.items, .{ .mono = true, .px = s.font_size, .color = colors.fg });
+        try c.box(w.rect(pre.x, pre.bottom() - 2, pre.w, 1), 0, colors.fg);
+    }
 }
 
 fn countCells(extent: f32, advance: f32) u16 {
@@ -928,6 +982,17 @@ fn emptyState(c: *w.UiContext, canvas: w.Rect, s: *State, sink: Sink) !void {
     const settings = w.rect(if (stacked) open.x else open.right() + 6, if (stacked) open.bottom() + 4 else open.y, bw, 30);
     if ((try w.button(c, open_id, open, .{ .variant = .primary, .disabled = s.connecting, .label = if (s.exited) tr(s.language, "Reopen", "重新打开") else tr(s.language, "Open terminal", "打开终端") })).clicked) sink.emit(.terminal_restart);
     if ((try w.button(c, empty_settings_id, settings, .{ .variant = .ghost, .label = tr(s.language, "Terminal settings", "终端设置") })).clicked) sink.emit(.terminal_open_settings);
+}
+
+fn sameGrid(a: *const vt.Grid, b: *const vt.Grid) bool {
+    if (a.cols != b.cols or a.rows != b.rows or a.scrollback_offset != b.scrollback_offset or a.total_rows != b.total_rows or
+        !std.meta.eql(a.cursor, b.cursor) or !std.mem.eql(u8, a.title, b.title)) return false;
+    for (a.cells, b.cells) |left, right| {
+        if (left.codepoint != right.codepoint or left.width != right.width or !std.meta.eql(left.fg, right.fg) or
+            !std.meta.eql(left.bg, right.bg) or !std.meta.eql(left.attrs, right.attrs) or
+            !std.mem.eql(u32, left.cluster, right.cluster)) return false;
+    }
+    return true;
 }
 
 fn refreshGrid(s: *State) !void {

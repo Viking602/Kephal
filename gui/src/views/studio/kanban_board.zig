@@ -10,6 +10,9 @@ const Editor = core.editor_core.EditorCore;
 
 pub const Column = enum { backlog, in_progress, review, done };
 pub const BoardTab = enum { board, issues, handoffs };
+const agents = [_][]const u8{ "claude", "codex", "agy", "pi", "dim" };
+const agent_names = [_][]const u8{ "Claude", "Codex", "AGY", "Pi", "Dim" };
+const sources = [_][]const u8{ "", "github", "agent", "dag", "manual" };
 const columns = [_]Column{ .backlog, .in_progress, .review, .done };
 
 fn colName(lang: studio.Language, col: Column) []const u8 {
@@ -26,6 +29,21 @@ pub const Card = struct {
     priority: []const u8 = "",
     pr: []const u8 = "",
     local: bool = false,
+    last_draw: ?Rect = null,
+    entered_at: ?f64 = null,
+
+    fn cloneItem(a: std.mem.Allocator, item: p.BoardItem) !p.BoardItem {
+        var copy = item;
+        inline for (.{ "id", "project_id", "title", "description", "source", "issue_url", "column", "assigned_agent", "workflow", "tern_block_id", "created_at", "updated_at" }) |name| {
+            @field(copy, name) = try a.dupe(u8, @field(item, name));
+        }
+        if (item.labels) |labels| {
+            const owned = try a.alloc([]const u8, labels.len);
+            for (owned, labels) |*dst, label| dst.* = try a.dupe(u8, label);
+            copy.labels = owned;
+        }
+        return copy;
+    }
 
     fn release(card: Card, a: std.mem.Allocator) void {
         if (card.local) {
@@ -53,9 +71,19 @@ pub fn cardId(id: []const u8) u64 {
     return g.itemId(g.id("board.card"), id);
 }
 
+const Departing = struct {
+    arena: std.heap.ArenaAllocator,
+    card: Card,
+    rect: Rect,
+    start: ?f64 = null,
+};
+
 pub const State = struct {
+    snapshot_arena: ?std.heap.ArenaAllocator = null,
+    departing: std.ArrayList(Departing) = .empty,
     project_id: []const u8 = "",
     tab: BoardTab = .board,
+    page_reveal: g.PageReveal = .{},
     cards: std.ArrayList(Card) = .empty,
     board_issues: []const p.GitHubIssue = &.{},
     tasks: []const p.Task = &.{},
@@ -64,6 +92,14 @@ pub const State = struct {
     label_pool: std.ArrayList([][]const u8) = .empty,
     filter: Editor,
     draft: Editor,
+    draft_desc: Editor,
+    draft_agent: usize = 0,
+    draft_agent_menu: bool = false,
+    draft_workflow: Editor,
+    draft_column: Column = .backlog,
+    agent_filter: usize = 0,
+    source_filter: usize = 0,
+    source_menu: bool = false,
     ai_prompt: Editor,
     ed_title: Editor,
     ed_desc: Editor,
@@ -90,6 +126,11 @@ pub const State = struct {
         errdefer filter.deinit();
         var draft = try Editor.init(a, .{ .multiline = false });
         errdefer draft.deinit();
+        var draft_desc = try Editor.init(a, .{});
+        errdefer draft_desc.deinit();
+        var draft_workflow = try Editor.init(a, .{ .multiline = false });
+        errdefer draft_workflow.deinit();
+        try draft_workflow.setText("direct_cli");
         var ai_prompt = try Editor.init(a, .{ .multiline = false });
         errdefer ai_prompt.deinit();
         var ed_title = try Editor.init(a, .{ .multiline = false });
@@ -103,6 +144,8 @@ pub const State = struct {
         return .{
             .filter = filter,
             .draft = draft,
+            .draft_desc = draft_desc,
+            .draft_workflow = draft_workflow,
             .ai_prompt = ai_prompt,
             .ed_title = ed_title,
             .ed_desc = ed_desc,
@@ -115,12 +158,17 @@ pub const State = struct {
     pub fn deinit(b: *State, a: std.mem.Allocator) void {
         for (b.cards.items) |card| card.release(a);
         b.cards.deinit(a);
+        if (b.snapshot_arena) |*arena| arena.deinit();
+        for (b.departing.items) |*exit| exit.arena.deinit();
+        b.departing.deinit(a);
         for (b.string_pool.items) |s| a.free(s);
         b.string_pool.deinit(a);
         for (b.label_pool.items) |ls| a.free(ls);
         b.label_pool.deinit(a);
         b.filter.deinit();
         b.draft.deinit();
+        b.draft_desc.deinit();
+        b.draft_workflow.deinit();
         b.ai_prompt.deinit();
         b.ed_title.deinit();
         b.ed_desc.deinit();
@@ -136,20 +184,51 @@ pub const State = struct {
         return copy;
     }
 
-    /// Snapshot strings and label arrays are borrowed until replaced.
+    /// Retain card data across asynchronous snapshot replacement and bounded exit animations.
     pub fn load(b: *State, a: std.mem.Allocator, snapshot: p.BoardState) !void {
         const items = snapshot.items orelse &.{};
+        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer arena.deinit();
         var next = try std.ArrayList(Card).initCapacity(a, items.len);
-        for (items) |it| next.appendAssumeCapacity(.{ .item = it });
+        errdefer next.deinit(a);
+        var present: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        defer present.deinit(a);
+        for (items, 0..) |item, i| {
+            try present.put(a, cardId(item.id), i);
+            next.appendAssumeCapacity(.{ .item = try Card.cloneItem(arena.allocator(), item) });
+        }
+        const initial = b.departing.items.len;
+        errdefer {
+            for (b.departing.items[initial..]) |*exit| exit.arena.deinit();
+            b.departing.shrinkRetainingCapacity(initial);
+        }
+        for (b.cards.items) |card| {
+            if (present.get(cardId(card.item.id))) |i| {
+                next.items[i].entered_at = card.entered_at;
+                next.items[i].last_draw = card.last_draw;
+            } else try b.retainExit(a, card, null);
+        }
         for (b.cards.items) |card| card.release(a);
         b.cards.deinit(a);
+        if (b.snapshot_arena) |*old| old.deinit();
+        b.snapshot_arena = arena;
         b.cards = next;
         b.board_issues = snapshot.issues orelse &.{};
         b.project_id = snapshot.project_id;
         b.drag = null;
         b.just_dropped = null;
-        b.selected_card = null;
+        if (b.selected_card) |key| if (!present.contains(key)) {
+            b.selected_card = null;
+        };
         b.synced_card = null;
+    }
+
+    fn retainExit(b: *State, a: std.mem.Allocator, card: Card, start: ?f64) !void {
+        const r = card.last_draw orelse return;
+        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer arena.deinit();
+        const copy = try Card.cloneItem(arena.allocator(), card.item);
+        try b.departing.append(a, .{ .arena = arena, .rect = r, .card = .{ .item = copy }, .start = start });
     }
 
     fn find(b: *State, key: u64) ?usize {
@@ -171,8 +250,18 @@ pub const State = struct {
         errdefer a.free(id);
         const owned = try a.dupe(u8, title);
         errdefer a.free(owned);
+        const item = p.BoardItem{
+            .id = id,
+            .project_id = b.project_id,
+            .title = owned,
+            .description = try b.intern(a, std.mem.trim(u8, b.draft_desc.text(), " \t\r\n")),
+            .assigned_agent = agents[b.draft_agent],
+            .workflow = try b.intern(a, g.fallback(std.mem.trim(u8, b.draft_workflow.text(), " \t\r\n"), "direct_cli")),
+            .column = @tagName(b.draft_column),
+            .source = "manual",
+        };
         try b.draft.setText("");
-        const item = p.BoardItem{ .id = id, .project_id = b.project_id, .title = owned, .column = "backlog", .source = "manual" };
+        try b.draft_desc.setText("");
         b.cards.appendAssumeCapacity(.{ .item = item, .local = true });
         b.composing = false;
         s.emit(.{ .board_create_card = item });
@@ -223,10 +312,17 @@ pub const State = struct {
     }
 };
 
-fn matches(card: Card, search: []const u8) bool {
-    if (search.len == 0) return true;
+fn matches(card: Card, search: []const u8, b: *const State) bool {
     const item = card.item;
-    for ([_][]const u8{ item.title, item.description, item.assigned_agent, card.pr, item.id }) |value| if (std.ascii.findIgnoreCase(value, search) != null) return true;
+    if (b.agent_filter != 0 and !std.ascii.eqlIgnoreCase(g.fallback(std.mem.trim(u8, item.assigned_agent, " \t"), "claude"), agents[b.agent_filter - 1])) return false;
+    if (b.source_filter != 0 and !std.ascii.eqlIgnoreCase(g.fallback(std.mem.trim(u8, item.source, " \t"), "manual"), sources[b.source_filter])) return false;
+    if (search.len == 0) return true;
+    if (item.issue_number > 0) {
+        var buf: [24]u8 = undefined;
+        const issue = std.fmt.bufPrint(&buf, "#{d}", .{item.issue_number}) catch unreachable;
+        if (std.mem.find(u8, issue, search) != null) return true;
+    }
+    for ([_][]const u8{ item.title, item.description, item.workflow, item.assigned_agent, card.pr, item.id }) |value| if (std.ascii.findIgnoreCase(value, search) != null) return true;
     for (item.labels orelse &.{}) |tag| if (std.ascii.findIgnoreCase(tag, search) != null) return true;
     return false;
 }
@@ -294,7 +390,7 @@ fn resolveCardFlight(
         m.index = col_idx;
         if (!c.paused()) _ = tw.step(c.dt);
     }
-    if (tw.active) c.animate();
+    if (tw.active and !c.paused()) c.animate();
     const progress: f32 = @floatCast(tw.value);
     if (!tw.active or progress >= 0.999) {
         a.from = a.to;
@@ -309,13 +405,39 @@ fn resolveCardFlight(
     };
 }
 
-fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, flight: FlightOffset) !?Edit {
+fn cardText(c: *g.C, r: Rect, bytes: []const u8, title: bool, draw: bool) !f32 {
+    const px: f32 = if (title) 12.5 else 11.5;
+    var layout = try c.text.layoutLines(c.temp(), bytes, .{ .px = px * c.scale, .weight = if (title) g.w.numericWeight(620) else .regular }, @max(1, r.w * c.scale), .word, false);
+    defer layout.deinit();
+    layout.line_height = px * c.scale * @as(f32, if (title) 1.38 else 1.42);
+    if (draw) try layout.emitGlyphs(c.scene, r.x * c.scale, r.y * c.scale, if (title) c.palette.text else c.palette.text_muted);
+    return g.num(layout.lines.items.len) * layout.line_height / c.scale;
+}
+fn cardHeight(c: *g.C, card: Card, width: f32) !f32 {
+    const compact = width + 14 < 236;
+    const r = rect(0, 0, width - if (compact) @as(f32, 20) else 24, 0);
+    var height: f32 = if (compact) 19 else 22;
+    height += 27 + try cardText(c, r, card.item.title, true, false);
+    if (card.item.description.len > 0) height += 4 + try cardText(c, r, card.item.description, false, false);
+    if (card.item.labels) |labels| if (labels.len > 0) {
+        height += 24;
+    };
+    if (card.column() != .done or card.item.tern_block_id.len > 0) height += 33;
+    return height;
+}
+fn cardAction(c: *g.C, key: u64, r: Rect, label: []const u8, tint: g.Color, enabled: bool) !bool {
+    const hit = if (enabled) try c.control(key, r, true) else g.w.Interaction{};
+    try c.border(r, 6, g.theme.withAlpha(tint, if (hit.hovered) 0.20 else 0.10), g.theme.withAlpha(tint, 0.35), 1);
+    try c.labelWeight(r, label, 10.5, .semibold, tint, true);
+    return hit.clicked;
+}
+fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, flight: FlightOffset, exit_start: ?f64) !?Edit {
     const lang = s.language;
     const it = card.item;
     const key = cardId(it.id);
     const first_item = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
-    try c.region(key, r, true, .grab);
+    if (exit_start == null) try c.region(key, r, true, .grab);
     const dragging = if (s.board.drag) |d| d.moving and d.card == key else false;
     const selected = s.board.selected_card == key;
     const hov_id = c.hovered;
@@ -326,75 +448,86 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
         hov_id == g.w.childId(key, 3) or
         hov_id == g.w.childId(key, 4));
     const hover_key = g.itemId(g.id("board.card.hover"), it.id);
-    const hover_t = try c.tween(hover_key, if (card_hovered) 1.0 else 0.0, 0.15, .softEase);
+    const hover_t = if (exit_start != null) 0 else try c.tween(hover_key, if (card_hovered) 1.0 else 0.0, 0.15, .softEase);
 
-    if (!dragging) {
-        if (selected) {
-            const y_off = 4.0 + 1.0 * hover_t;
-            const sigma = (6.0 + 1.5 * hover_t) * c.scale;
-            var sh = c.pixels(r);
-            sh[1] += y_off * c.scale;
-            try c.scene.shadow(sh, 9 * c.scale, g.theme.withAlpha(c.palette.accent, 0.14 + 0.06 * hover_t), sigma, c.pixels(r), false);
-        } else if (hover_t > 0.005) {
-            const y_off = 4.0 * hover_t;
-            const sigma = (4.0 + 3.0 * hover_t) * c.scale;
-            var sh = c.pixels(r);
-            sh[1] += y_off * c.scale;
-            const base_a: f32 = if (c.palette.dark) 0.28 else 0.12;
-            try c.scene.shadow(sh, 9 * c.scale, g.theme.withAlpha(c.palette.shadow, base_a * hover_t), sigma, c.pixels(r), false);
+    if ((selected or card_hovered) and !dragging) {
+        var q = c.pixels(r);
+        q[1] += 4 * c.scale;
+        try c.scene.shadow(q, 11 * c.scale, if (selected) g.theme.withAlpha(c.palette.accent, 0.14) else g.theme.withAlpha(c.palette.shadow, 0.10), 7 * c.scale, c.pixels(r), false);
+    }
+    try c.border(r, 11, c.palette.surface_raised, if (dragging) c.palette.accent else if (selected) g.theme.withAlpha(c.palette.accent, 0.75) else if (card_hovered) c.palette.border_strong else c.palette.border_subtle, if (selected or dragging) 1.5 else 1);
+    const pad: f32 = if (r.w + 14 < 236) 10 else 12;
+    const x = r.x + pad;
+    const inner = r.w - pad * 2;
+    var y = r.y + if (r.w + 14 < 236) @as(f32, 9.5) else 11;
+    const compact = r.w + 14 < 236;
+    const github = std.mem.eql(u8, it.source, "github");
+    const source = if (github) try std.fmt.allocPrint(c.temp(), "GH #{d}", .{it.issue_number}) else if (std.mem.eql(u8, it.source, "agent")) "AI" else if (std.mem.eql(u8, it.source, "dag")) "DAG" else tr(lang, "Manual", "人工");
+    const source_w = @min(inner * 0.52, 12 + (try c.text.measure(source, .{ .px = 10 * c.scale }, 0)).width / c.scale);
+    const badge = rect(x, y + 1, source_w, 18);
+    try c.border(badge, 9, c.palette.surface, c.palette.border_subtle, 1);
+    try c.labelWeight(badge, source, 10, .semibold, if (github) c.palette.info else c.palette.text_subtle, true);
+    const agent = g.fallback(it.assigned_agent, "claude");
+    const agent_w = if (compact) @as(f32, 22) else @min(inner * 0.46, 26 + (try c.text.measure(agent, .{ .px = 10.5 * c.scale, .weight = .medium }, 0)).width / c.scale);
+    const pill = rect(x + inner - agent_w, y, agent_w, 20);
+    try c.border(pill, 6, c.palette.surface, c.palette.border_subtle, 1);
+    try c.runtimeBrand(agent, rect(pill.x + 5.5, y + 4.5, 11, 11), null);
+    if (!compact) try c.labelWeight(pill.inset(.{ .left = 20.5, .right = 4 }), agent, 10.5, .medium, c.palette.text_muted, false);
+    if (!compact and it.workflow.len > 0 and !std.mem.eql(u8, it.workflow, "direct_cli")) {
+        const chip = rect(badge.right() + 5, y + 1, @min(@max(0, pill.x - badge.right() - 10), 11 + (try c.text.measure(it.workflow, .{ .px = 9.5 * c.scale, .mono = true }, 0)).width / c.scale), 18);
+        try c.box(chip, 5, c.palette.surface);
+        try c.labelStyled(chip.inset(.symmetric(5.5, 0)), it.workflow, .{ .px = 9.5, .mono = true, .color = c.palette.text_subtle, .ellipsis = true });
+    }
+    y += 27;
+    y += try cardText(c, rect(x, y, inner, 0), it.title, true, true);
+    if (it.description.len > 0) {
+        y += 4;
+        y += try cardText(c, rect(x, y, inner, 0), it.description, false, true);
+    }
+    if (it.labels) |labels| if (labels.len > 0) {
+        y += 7;
+        var lx = x;
+        for (labels[0..@min(3, labels.len)]) |label| {
+            const lw = @min(inner, 10 + (try c.text.measure(label, .{ .px = 9.5 * c.scale }, 0)).width / c.scale);
+            if (lx + lw > x + inner) break;
+            try g.pill(c, rect(lx, y, lw, 17), label, c.palette.text_muted, 9.5);
+            lx += lw + 4;
         }
-    }
-
-    const border_col = if (dragging or selected)
-        c.palette.accent
-    else if (hover_t > 0.005)
-        g.theme.mix(c.palette.border, c.palette.border_strong, hover_t)
-    else
-        c.palette.border;
-    try c.border(r, 9, c.palette.panel_opaque, border_col, if (dragging or selected) 1.5 else 1);
-    const x = r.x + 9;
-    const w = r.w - 18;
-    const ix = @backingInt(col);
+        y += 17;
+    };
+    y += 7;
     var edit: ?Edit = null;
-    try c.label(rect(x, r.y + 7, w - 24, 24), it.title, 15, c.palette.text, false);
-    if (try g.iconButton(c, g.w.childId(key, 0), rect(r.right() - 27, r.y + 6, 22, 22), .trash, tr(lang, "Delete card", "删除卡片"))) edit = .delete;
-    const priority = card.priorityLabel();
-    const tag_w = @min(68, w * 0.43);
-    try g.pill(c, rect(x, r.y + 36, tag_w, 19), priority, if (std.ascii.eqlIgnoreCase(priority, "high") or std.ascii.eqlIgnoreCase(priority, "urgent")) c.palette.warning else c.palette.text_muted, 10);
-    try g.pill(c, rect(x + tag_w + 5, r.y + 36, @min(87, w - tag_w - 5), 19), colName(lang, col), colInk(c, col), 10);
-    const link = if (card.pr.len != 0) card.pr else if (it.issue_number > 0) try std.fmt.allocPrint(c.temp(), "#{d}", .{it.issue_number}) else "";
-    const link_w = if (link.len > 0) @min(87, w * 0.42) else 0;
-    const agent_w = @min(116, w - link_w - 4);
-    try c.box(rect(x, r.y + 60, agent_w, 20), 10, c.palette.surface);
-    const agent_mark = rect(x + 6, r.y + 63, 14, 14);
-    if (it.assigned_agent.len > 0) try c.runtimeBrand(it.assigned_agent, agent_mark, null) else try c.icon(.users, agent_mark, c.palette.icon_muted);
-    try c.label(rect(x + 24, r.y + 59, agent_w - 28, 22), g.fallback(it.assigned_agent, tr(lang, "Unassigned", "未分配")), 11, c.palette.text_muted, false);
-    if (link.len != 0) {
-        const lx = x + agent_w + 4;
-        try c.box(rect(lx, r.y + 60, link_w, 20), 10, c.palette.accent_surface);
-        try c.icon(if (card.pr.len > 0 or std.mem.find(u8, it.issue_url, "/pull/") != null) .git_pr else .link, rect(lx + 5, r.y + 63, 14, 14), c.palette.accent);
-        try c.label(rect(lx + 22, r.y + 59, link_w - 24, 22), link, 11, c.palette.accent, false);
+    const ix = @backingInt(col);
+    const has_terminal = it.tern_block_id.len != 0;
+    var ax = x;
+    if (has_terminal or col != .done) {
+        try c.box(rect(x, y, inner, 1), 0, g.theme.withAlpha(c.palette.border_subtle, 0.55));
+        y += 4;
     }
-    try c.label(rect(x, r.y + 83, w, 21), g.firstLine(it.description), 12, c.palette.text_muted, false);
-    const half = (w - 5) / 2;
-    const compact = r.w < 188;
-    const dag = try g.w.button(c, g.w.childId(key, 1), rect(x, r.y + 111, half, 27), .{ .label = if (compact) "DAG" else tr(lang, "Launch DAG", "启动 DAG"), .variant = .accent_pill });
-    if (dag.clicked) s.emit(.{ .board_launch_dag = it.id });
-    if (try g.button(c, g.w.childId(key, 2), rect(x + half + 5, r.y + 111, half, 27), if (compact) "Tern" else tr(lang, "Launch Tern", "启动 Tern"), .subtle)) s.emit(.{ .board_launch_tern = it.id });
-    if (ix > 0 and try g.iconButton(c, g.w.childId(key, 3), rect(x, r.y + 144, 28, 23), .arrow_left, tr(lang, "Previous column", "上一列"))) edit = .{ .move = columns[ix - 1] };
-    if (ix < 3 and try g.iconButton(c, g.w.childId(key, 4), rect(r.right() - 37, r.y + 144, 28, 23), .arrow_right, tr(lang, "Next column", "下一列"))) edit = .{ .move = columns[ix + 1] };
-
-    const lift_y: f32 = if (c.scheduler.reduce_motion or c.instant_transition or dragging) 0 else -1.5 * hover_t;
-    const tx = flight.dx * c.scale;
-    const ty = (flight.dy + lift_y) * c.scale;
-    const opacity: f32 = if (dragging) 0.60 else 1.0;
-    if (tx != 0 or ty != 0 or opacity < 0.999) {
-        c.scene.applyPoseAndOpacity(first_item, first_clip, tx, ty, 1, 1, 0, 0, opacity);
+    if (has_terminal or col != .done) {
+        const bw = @min(inner * 0.5, if (has_terminal) @as(f32, 64) else 42);
+        if (try cardAction(c, g.w.childId(key, 2), rect(ax, y, bw, 22), if (has_terminal) tr(lang, "Terminal", "终端") else tr(lang, "Run", "运行"), if (has_terminal) c.palette.success else c.palette.accent, exit_start == null)) {
+            if (has_terminal) s.emit(.{ .tern_attach = it.tern_block_id }) else s.emit(.{ .board_launch_tern = it.id });
+        }
+        ax += bw + 4;
+    }
+    if (ix < 3 and try cardAction(c, g.w.childId(key, 4), rect(@max(ax, x + inner - 62), y, @min(62, @max(0, x + inner - ax)), 22), tr(lang, "Advance", "推进"), c.palette.text_muted, exit_start == null)) edit = .{ .move = columns[ix + 1] };
+    const leaving = exit_start != null;
+    const start = exit_start orelse card.entered_at orelse c.now;
+    const duration: f64 = if (leaving) 0.110 else 0.240;
+    const t = if (c.paused() or c.instant_transition) 1 else std.math.clamp((c.now - start) / duration, 0, 1);
+    const k: f32 = @floatCast(core.motion.Easing.sample(if (leaving) .easeOut else .softEase, t));
+    const alpha = if (leaving) 1 - k else k;
+    const scale: f32 = if (leaving) 1 - 0.04 * k else 0.98 + 0.02 * k;
+    const dy = (if (leaving) @as(f32, 0) else -6 * (1 - k)) - 1.5 * hover_t;
+    c.scene.applyPoseAndOpacity(first_item, first_clip, flight.dx * c.scale, (flight.dy + dy) * c.scale, scale, scale, (r.x + r.w / 2) * c.scale, (r.y + r.h / 2) * c.scale, alpha * @as(f32, if (dragging) 0.55 else 1));
+    if (t < 1 and !r.intersect(c.layer.clip).isEmpty()) {
+        c.animate();
     }
     return edit;
 }
 
-fn paintCardInspector(c: *g.C, r: Rect, s: *studio.StudioState, idx: usize) !void {
+fn paintCardInspector(c: *g.C, r: Rect, s: *studio.StudioState, idx: usize) !bool {
     const b = &s.board;
     const lang = s.language;
     const card = &b.cards.items[idx];
@@ -414,13 +547,17 @@ fn paintCardInspector(c: *g.C, r: Rect, s: *studio.StudioState, idx: usize) !voi
     }
     try g.panel(c, r);
     const inner = r.inset(.all(12));
-    try c.labelWeight(rect(inner.x, inner.y, inner.w - 28, 24), tr(lang, "Card inspector", "卡片详情"), 15, .semibold, c.palette.text, false);
+    try c.labelWeight(rect(inner.x, inner.y, inner.w - 28, 24), tr(lang, "Card inspector", "卡片详情"), 13.5, .semibold, c.palette.text, false);
     if (try g.iconButton(c, g.id("board.insp.close"), rect(inner.right() - 26, inner.y, 26, 24), .x, tr(lang, "Close", "关闭"))) {
         b.selected_card = null;
         c.requestFrame();
-        return;
+        return false;
     }
-    var y = inner.y + 32;
+    try c.box(rect(r.x, r.y + 41, r.w, 1), 0, c.palette.border_subtle);
+    if (try g.iconButton(c, g.w.childId(key, 0), rect(inner.right() - 55, r.y + 8, 24, 24), .trash, tr(lang, "Delete card", "删除卡片"))) {
+        return true;
+    }
+    var y = r.y + 49;
     try c.label(rect(inner.x, y, inner.w, 16), tr(lang, "Title", "标题"), 11, c.palette.text_muted, false);
     y += 17;
     _ = try g.w.textInput(c, g.id("board.insp.title"), rect(inner.x, y, inner.w, 28), &b.ed_title, .{ .font = .{ .px = 12.5 } });
@@ -482,6 +619,7 @@ fn paintCardInspector(c: *g.C, r: Rect, s: *studio.StudioState, idx: usize) !voi
         s.emit(.{ .board_update_card = card.item });
         c.requestFrame();
     }
+    return false;
 }
 
 fn paintIssuesTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
@@ -512,7 +650,7 @@ fn paintIssuesTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
         const is_open = std.ascii.eqlIgnoreCase(iss.state, "OPEN");
         try g.w.badge(c, rect(card.x + 12, card.y + 12, 58, 20), if (is_open) tr(lang, "Open", "开放") else tr(lang, "Closed", "关闭"), if (is_open) .success else .danger);
         const head = try std.fmt.allocPrint(c.temp(), "#{d}  {s}", .{ iss.number, iss.title });
-        try c.labelWeight(rect(card.x + 78, card.y + 10, @max(0, card.w - 246), 24), head, 14, .semibold, c.palette.text, false);
+        try c.labelWeight(rect(card.x + 78, card.y + 10, @max(0, card.w - 246), 24), head, 12.5, .semibold, c.palette.text, false);
         const imp_btn = rect(card.right() - 156, card.y + 10, 144, 28);
         if ((try g.w.button(c, g.w.childId(g.id("board.issue.import"), i), imp_btn, .{ .variant = .primary, .leading = .plus, .label = tr(lang, "Import to Backlog", "导入待办") })).clicked) {
             s.emit(.{ .board_import_issue = iss });
@@ -597,7 +735,7 @@ fn paintHandoffsTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
         // Header row: bot icon, Title, Attempt badge, State pill
         try c.box(rect(card.x + 12, card.y + 12, 26, 26), 8, g.theme.withAlpha(accent, 0.14));
         try c.icon(.bot, rect(card.x + 18, card.y + 18, 14, 14), accent);
-        try c.labelWeight(rect(card.x + 46, card.y + 12, @max(0, card.w - 234), 24), g.fallback(task.Title, task.ID), 14.5, .semibold, p_pal.text, false);
+        try c.labelWeight(rect(card.x + 46, card.y + 12, @max(0, card.w - 234), 24), g.fallback(task.Title, task.ID), 12.5, .semibold, p_pal.text, false);
 
         var att_buf: [32]u8 = undefined;
         const att = try std.fmt.bufPrint(&att_buf, "{s} {d}", .{ tr(lang, "Attempt", "尝试"), @max(@as(i64, 1), task.Attempt) });
@@ -618,7 +756,7 @@ fn paintHandoffsTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
             else if (stage >= 5 or (reached and !cur))
                 p_pal.success
             else if (cur) blk: {
-                const ph = s.pulse(c);
+                const ph: f32 = if (stage >= 1 and stage <= 3) s.pulse(c) else 0;
                 break :blk g.theme.mix(p_pal.accent, p_pal.accent2, ph * 0.45);
             } else p_pal.surface_raised;
             try c.box(rect(sx, py, seg_w, 5), 2.5, bar_col);
@@ -732,20 +870,15 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     _ = try g.w.textInput(c, g.id("board.filter"), filter_r, &b.filter, .{ .placeholder = tr(lang, "Filter cards", "筛选卡片") });
     rx = filter_r.x - 10;
 
-    // Sub-tabs switcher: Board / GitHub Issues / Handoffs
-    const tab_r = rect(rx - tabs_w, r.y + 10, tabs_w, 30);
-    const tab_sel = try g.w.segmentedControl(c, g.id("board.tabs"), tab_r, &.{
-        tr(lang, "Board", "看板"),
-        tr(lang, "Issues", "议题"),
-        tr(lang, "Handoffs", "移交"),
-    }, @backingInt(b.tab));
-    if (tab_sel.changed) {
-        b.tab = @fromBackingInt(@intCast(tab_sel.index));
+    const tab_r = rect(rx - tabs_w, r.y + 10, tabs_w, 29);
+    const next = try g.pageSegments(c, g.id("board.tabs"), tab_r, .{ tr(lang, "Kanban", "看板任务"), tr(lang, "GitHub Issues", "GitHub Issues") }, .{ .layout_kanban, .git_pr }, @backingInt(b.tab));
+    if (next != @backingInt(b.tab)) {
+        b.tab = @fromBackingInt(@intCast(next));
         b.selected_card = null;
-        c.requestFrame();
     }
-
-    try g.title(c, rect(r.x + 15, r.y + 8, @max(60, tab_r.x - r.x - 24), 34), .layout_kanban, tr(lang, "Task board", "任务看板"));
+    const heading = rect(r.x + 15, r.y + 8, @max(60, tab_r.x - r.x - 24), 34);
+    try c.icon(.layout_kanban, rect(heading.x, heading.y + (heading.h - 18) / 2, 18, 18), c.palette.accent);
+    try c.labelWeight(heading.inset(.{ .left = 25 }), tr(lang, "Task board", "任务看板"), 13.5, .semibold, c.palette.text, false);
 
     var top: f32 = 54;
     if (b.composing) {
@@ -754,9 +887,21 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         const input = try g.w.textInput(c, key, rect(r.x + 12, r.y + 52, r.w - 181, 32), &b.draft, .{ .placeholder = tr(lang, "Card title", "卡片标题") });
         const add = try g.button(c, g.id("board.add"), rect(right - 153, r.y + 52, 70, 32), tr(lang, "Add", "添加"), .primary);
         if (try g.button(c, g.id("board.dismiss"), rect(right - 77, r.y + 52, 77, 32), tr(lang, "Cancel", "取消"), .subtle)) b.composing = false;
+        const form_x = r.x + 12;
+        const form_w = r.w - 24;
+        _ = try g.w.textArea(c, g.id("board.draft.desc"), rect(form_x, r.y + 90, form_w, 44), &b.draft_desc, .{ .placeholder = tr(lang, "Description", "任务描述"), .font = .{ .px = 12.5 } });
+        const agent_w = @min(130, form_w * 0.2);
+        const workflow_w = @min(220, form_w * 0.32);
+        const opt_y = r.y + 139;
+        const agent = try g.w.dropdown(c, g.id("board.draft.agent"), rect(form_x, opt_y, agent_w, 28), &agent_names, b.draft_agent, &b.draft_agent_menu);
+        if (agent.changed) b.draft_agent = agent.index;
+        _ = try g.w.textInput(c, g.id("board.draft.workflow"), rect(form_x + agent_w + 6, opt_y, workflow_w, 28), &b.draft_workflow, .{ .placeholder = tr(lang, "Workflow", "工作流"), .font = .{ .px = 12 } });
+        const col_x = form_x + agent_w + workflow_w + 12;
+        const column_pick = try g.w.segmentedControl(c, g.id("board.draft.column"), rect(col_x, opt_y, @min(360, right - col_x), 28), &.{ colName(lang, .backlog), colName(lang, .in_progress), colName(lang, .review), colName(lang, .done) }, @backingInt(b.draft_column));
+        if (column_pick.changed) b.draft_column = @fromBackingInt(@intCast(column_pick.index));
         if (input.submitted or add) try b.add(s);
         if (!b.composing) c.requestFrame();
-        top = 96;
+        top = 175;
     } else if (b.ai_open) {
         const ai_in = try g.w.textInput(c, g.id("board.ai.prompt"), rect(r.x + 12, r.y + 52, r.w - 230, 32), &b.ai_prompt, .{
             .placeholder = tr(lang, "Describe goal for AI task breakdown…", "描述目标，由 AI 自动拆解任务卡片…"),
@@ -779,7 +924,28 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         top = 96;
     }
 
-    const full_body = rect(r.x + 12, r.y + top, r.w - 24, @max(0, r.h - top - 12));
+    if (b.tab == .board) {
+        const filter_y = r.y + top;
+        const agent_w = @min(390, (r.w - 30) * 0.70);
+        const labels = [_][]const u8{tr(lang, "All agents", "全部智能体")} ++ agent_names;
+        const agent = try g.w.segmentedControl(c, g.id("board.agent.filter"), rect(r.x + 12, filter_y, agent_w, 26), &labels, b.agent_filter);
+        if (agent.changed) b.agent_filter = agent.index;
+        const src = try g.w.dropdown(c, g.id("board.source.filter"), rect(r.x + agent_w + 18, filter_y, @min(132, r.w - agent_w - 30), 26), &.{
+            tr(lang, "All sources", "全部来源"),
+            "GitHub",
+            tr(lang, "Agent", "智能体"),
+            "DAG",
+            tr(lang, "Manual", "手动"),
+        }, b.source_filter, &b.source_menu);
+        if (src.changed) b.source_filter = src.index;
+        if (agent.changed or src.changed) c.requestFrame();
+        top += 32;
+    }
+    const full_body = rect(r.x + 14, r.y + top + 12, r.w - 28, @max(0, r.h - top - 24));
+    const page_first = c.scene.items.items.len;
+    const page_clips = c.scene.clips.items.len;
+    defer b.page_reveal.apply(c, @backingInt(b.tab), page_first, page_clips, 14);
+    for (b.cards.items) |*card| card.last_draw = null;
     if (b.tab == .issues) {
         b.prev_body = .{};
         return paintIssuesTab(c, full_body, s);
@@ -789,19 +955,20 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         return paintHandoffsTab(c, full_body, s);
     }
 
+    // Apply pointer selection before computing the inspector and column widths.
+    b.dragInput(c, s);
     // Board tab with optional editable Card Inspector drawer on the right
     const insp_idx = if (b.selected_card) |k| b.find(k) else null;
     if (insp_idx == null) b.selected_card = null;
-    const insp_w: f32 = if (insp_idx != null and full_body.w >= 680) 280 else 0;
+    const insp_w: f32 = if (insp_idx != null and full_body.w >= 680) 304 else 0;
     const body = rect(full_body.x, full_body.y, full_body.w - (if (insp_w > 0) insp_w + 10 else 0), full_body.h);
 
     var nodes: [4]core.layout.Node = @splat(.{ .style = .{ .height = body.h } });
-    var grid = core.layout.Node{ .style = .{ .layout = .{ .grid = .{ .columns = .{ .fixed = 4 }, .gap = 9 } } }, .children = &nodes };
+    var grid = core.layout.Node{ .style = .{ .layout = .{ .grid = .{ .columns = .{ .fixed = 4 }, .gap = 10 } } }, .children = &nodes };
     var layout = core.layout.Engine.init(c.temp());
     defer layout.deinit();
     try layout.layout(&grid, body);
     for (&b.bounds, nodes) |*dest, node| dest.* = node.rect;
-    b.dragInput(c, s);
     const layout_resized = b.prev_body.w > 0 and (@abs(body.x - b.prev_body.x) > 1.0 or @abs(body.y - b.prev_body.y) > 1.0 or @abs(body.w - b.prev_body.w) > 1.0);
     const FlyingCard = struct { index: usize, card: Card, col: Column, r: Rect, owner: u64, flight: FlightOffset };
     var flying: std.ArrayList(FlyingCard) = .empty;
@@ -811,41 +978,51 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         const tint = colInk(c, col);
         const highlight = if (b.drag) |drag| drag.moving and q.contains(c.pointer) else false;
         try c.border(q, 12, c.palette.bg2, if (highlight) tint else c.palette.border_subtle, if (highlight) 2 else 1);
-        try g.dot(c, .{ .x = q.x + 15, .y = q.y + 22 }, 3.5, tint);
-        try c.label(rect(q.x + 25, q.y + 4, q.w - 67, 35), colName(lang, col), 15, c.palette.text, false);
+        try g.dot(c, .{ .x = q.x + 15, .y = q.y + 19 }, 4, tint);
+        try c.labelWeight(rect(q.x + 26, q.y, q.w - 67, 38), colName(lang, col), 12.5, g.w.numericWeight(630), c.palette.text, false);
         var count: usize = 0;
-        for (b.cards.items) |card| if (card.column() == col and matches(card, search)) {
+        for (b.cards.items) |card| if (card.column() == col and matches(card, search, b)) {
             count += 1;
         };
-        try g.pill(c, rect(q.right() - 37, q.y + 11, 28, 21), try std.fmt.allocPrint(c.temp(), "{d}", .{count}), tint, 12);
-        const list = rect(q.x + 2, q.y + 41, q.w - 4, @max(0, q.h - 45));
+        const caption = try std.fmt.allocPrint(c.temp(), "{d}", .{count});
+        const cw = @max(20, 10 + (try c.text.measure(caption, .{ .px = 10.5 * c.scale, .weight = g.w.numericWeight(620) }, 0)).width / c.scale);
+        const counter = rect(q.right() - 11 - cw, q.y + 10, cw, 18);
+        try c.box(counter, 9, g.theme.withAlpha(tint, 0.13));
+        try c.labelWeight(counter, caption, 10.5, g.w.numericWeight(620), tint, true);
+        const list = rect(q.x + 2, q.y + 38, q.w - 4, @max(0, q.h - 42));
         const owner = g.w.childId(g.id("board.list"), ix);
         const clip = try g.Clip.begin(c, list, owner);
         defer clip.end(c);
         try c.region(owner, list, false, .default);
-        const stride = 182;
-        g.wheelOffset(c, owner, &b.scroll[ix], g.num(count) * stride, list.h);
+        var content_h: f32 = 0;
+        for (b.cards.items) |card| if (card.column() == col and matches(card, search, b)) {
+            content_h += 7 + try cardHeight(c, card, list.w - 10);
+        };
+        g.wheelOffset(c, owner, &b.scroll[ix], content_h, list.h);
         const scroll_delta = b.scroll[ix] - b.prev_scroll[ix];
         var y = list.y + 2 - b.scroll[ix];
         for (b.cards.items, 0..) |card, index| {
-            if (card.column() != col or !matches(card, search)) continue;
-            const cr = rect(list.x + 5, y, list.w - 10, 174);
-            y += stride;
+            if (card.column() != col or !matches(card, search, b)) continue;
+            const cr = rect(list.x + 5, y, list.w - 10, try cardHeight(c, card, list.w - 10));
+            y += cr.h + 7;
             if (cr.intersect(list).isEmpty()) continue;
+            b.cards.items[index].last_draw = cr;
+            if (b.cards.items[index].entered_at == null) b.cards.items[index].entered_at = c.now;
+            const visible = b.cards.items[index];
             const flight = try resolveCardFlight(c, b, cardId(card.item.id), card.item.id, ix, cr, scroll_delta, layout_resized);
             if (flight.cross_column) {
-                try flying.append(c.temp(), .{ .index = index, .card = card, .col = col, .r = cr, .owner = owner, .flight = flight });
+                try flying.append(c.temp(), .{ .index = index, .card = visible, .col = col, .r = cr, .owner = owner, .flight = flight });
                 continue;
             }
-            if (try drawCard(c, cr, card, col, s, flight)) |edit| pending = .{ .index = index, .edit = edit };
+            if (try drawCard(c, cr, visible, col, s, flight, null)) |edit| pending = .{ .index = index, .edit = edit };
         }
-        const content_h = g.num(count) * stride;
+
         if (content_h > list.h and list.h > 0) {
             const thumb = @min(list.h, @max(20, list.h * list.h / content_h));
             const top_offset = b.scroll[ix] / (content_h - list.h) * (list.h - thumb);
             try c.box(rect(list.right() - 2, list.y + top_offset, 2, thumb), 1, c.palette.text_subtle);
         }
-        if (count == 0) try c.label(rect(list.x, list.y + 13, list.w, 24), if (search.len != 0) tr(lang, "No matches", "无匹配结果") else tr(lang, "No cards", "暂无卡片"), 12, c.palette.text_subtle, true);
+        if (count == 0) try c.label(rect(list.x, list.y + 13, list.w, 24), if (search.len != 0 or b.agent_filter != 0 or b.source_filter != 0) tr(lang, "No matches", "无匹配结果") else tr(lang, "No cards", "暂无卡片"), 12, c.palette.text_subtle, true);
     }
     if (flying.items.len > 0) {
         const fly_clip = try g.Clip.begin(c, body, null);
@@ -854,20 +1031,38 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
             const prev_wheel = c.layer.wheel;
             c.layer.wheel = fc.owner;
             defer c.layer.wheel = prev_wheel;
-            if (try drawCard(c, fc.r, fc.card, fc.col, s, fc.flight)) |edit| pending = .{ .index = fc.index, .edit = edit };
+            if (try drawCard(c, fc.r, fc.card, fc.col, s, fc.flight, null)) |edit| pending = .{ .index = fc.index, .edit = edit };
+        }
+    }
+    if (b.departing.items.len > 0) {
+        const clip = try g.Clip.begin(c, body, null);
+        defer clip.end(c);
+        var i: usize = 0;
+        while (i < b.departing.items.len) {
+            const ghost = &b.departing.items[i];
+            if (ghost.start == null) ghost.start = c.now;
+            const elapsed = c.now - ghost.start.?;
+            if (elapsed >= 0.110 or c.paused() or c.instant_transition or ghost.rect.intersect(body).isEmpty() or b.find(cardId(ghost.card.item.id)) != null) {
+                var finished = b.departing.swapRemove(i);
+                finished.arena.deinit();
+                continue;
+            }
+            _ = try drawCard(c, ghost.rect, ghost.card, ghost.card.column(), s, .{}, ghost.start);
+            i += 1;
         }
     }
     b.prev_body = body;
     b.prev_scroll = b.scroll;
     if (insp_w > 0) {
         if (insp_idx) |idx| {
-            try paintCardInspector(c, rect(full_body.right() - insp_w, full_body.y, insp_w, full_body.h), s, idx);
+            if (try paintCardInspector(c, rect(full_body.right() - insp_w, full_body.y, insp_w, full_body.h), s, idx)) pending = .{ .index = idx, .edit = .delete };
         }
     }
     if (pending) |change| {
         switch (change.edit) {
             .move => |to| b.move(s, change.index, to),
             .delete => {
+                try b.retainExit(s.allocator, b.cards.items[change.index], c.now);
                 const card = b.cards.orderedRemove(change.index);
                 if (b.selected_card == cardId(card.item.id)) b.selected_card = null;
                 s.emit(.{ .board_delete_card = card.item.id });

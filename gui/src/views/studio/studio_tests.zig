@@ -13,6 +13,19 @@ const Host = struct {
     modal: bool = false,
     last: ?studio.StudioAction = null,
     captured: ?[]const u8 = null,
+    goal_received: bool = false,
+    launch_prompt: [96]u8 = undefined,
+    launch: ?studio.tern_dag.LaunchRequest = null,
+    fn launchFlow(ptr: ?*anyopaque, wf: app.protocol.DagWorkflow, agent: []const u8, goal: []const u8) void {
+        const h: *Host = @ptrCast(@alignCast(ptr.?));
+        h.goal_received = std.mem.eql(u8, wf.id, "ship") and std.mem.eql(u8, agent, "codex") and std.mem.eql(u8, goal, "Run checks");
+    }
+    fn launchPane(ptr: ?*anyopaque, request: studio.tern_dag.LaunchRequest) void {
+        const h: *Host = @ptrCast(@alignCast(ptr.?));
+        h.launch = request;
+        @memcpy(h.launch_prompt[0..request.initial_prompt.len], request.initial_prompt);
+        h.launch.?.initial_prompt = h.launch_prompt[0..request.initial_prompt.len];
+    }
     fn capture(ptr: ?*anyopaque, pane: []const u8) void {
         const h: *Host = @ptrCast(@alignCast(ptr.?));
         h.captured = pane;
@@ -79,6 +92,7 @@ test "DAG Canvas pan, zoom, node drag, Bezier edges & human gate" {
         .{ .id = "gate", .kind = "human_gate", .title = "Release review", .x = 390, .y = 423, .outputs = &.{ "approved", "rejected" } },
     }, .edges = &.{ .{ .from = "plan", .to = "build" }, .{ .from = "build", .to = "judge" }, .{ .from = "judge", .to = "gate" } } });
     d.runs = &.{ .{ .node_id = "plan", .status = .succeeded }, .{ .node_id = "build", .status = .active }, .{ .node_id = "judge", .status = .failed }, .{ .node_id = "gate", .status = .waiting, .output = "Review artifact" } };
+    host.state.tern.host_connected = true;
     d.run_id = "run-7";
     d.run_active = true;
     try host.bind(t);
@@ -87,8 +101,8 @@ test "DAG Canvas pan, zoom, node drag, Bezier edges & human gate" {
     const node = try bounds(t, studio.dag_canvas.nodeId("plan"));
     try expect(coverage(t, px, node, t.ctx.palette.accent2) > 30);
     // Sample several interior points away from the midpoint/chord and ports.
-    const from = d.worldToScreen(.{ .x = 264, .y = 58 });
-    const to = d.worldToScreen(.{ .x = 390, .y = 230 });
+    const from = d.worldToScreen(.{ .x = 264, .y = 91 });
+    const to = d.worldToScreen(.{ .x = 390, .y = 228 });
     const dx = (to.x - from.x) * 0.48;
     var edge_pixels: usize = 0;
     for ([_]f32{ 0.18, 0.30, 0.72, 0.84 }) |v| {
@@ -97,7 +111,12 @@ test "DAG Canvas pan, zoom, node drag, Bezier edges & human gate" {
         try expect(count > 0);
         edge_pixels += count;
     }
-    try expect(t.ctx.scheduler.frameRequested());
+    try expect(t.frameRequested());
+    try eq(@as(f64, 0), t.ctx.next_wake_at);
+    host.state.tern.host_connected = false;
+    try t.frame();
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
+    host.state.tern.host_connected = true;
     const anchor = g.Point{ .x = d.viewport.x + 12, .y = d.viewport.y + 12 };
     const before = d.screenToWorld(anchor);
     const old_zoom = d.zoom;
@@ -113,9 +132,11 @@ test "DAG Canvas pan, zoom, node drag, Bezier edges & human gate" {
     try t.frame();
     try near(pan + 20, d.pan_x, 0.001);
     const pan_y = d.pan_y;
-    try expect(host.state.handlePlatformEvent(t.ctx, .{ .pointer_down = .{ .button = .middle, .at = .{ .x = 22, .y = 67 } } }));
-    try expect(host.state.handlePlatformEvent(t.ctx, .{ .pointer_move = .{ .x = 30, .y = 72 } }));
-    try expect(host.state.handlePlatformEvent(t.ctx, .{ .pointer_up = .{ .button = .middle, .at = .{ .x = 32, .y = 74 } } }));
+    const mx: i32 = @intFromFloat(anchor.x * t.scale);
+    const my: i32 = @intFromFloat(anchor.y * t.scale);
+    try expect(host.state.handlePlatformEvent(t.ctx, .{ .pointer_down = .{ .button = .middle, .at = .{ .x = mx, .y = my } } }));
+    try expect(host.state.handlePlatformEvent(t.ctx, .{ .pointer_move = .{ .x = mx + 8, .y = my + 5 } }));
+    try expect(host.state.handlePlatformEvent(t.ctx, .{ .pointer_up = .{ .button = .middle, .at = .{ .x = mx + 10, .y = my + 7 } } }));
     try near(pan_y + 7, d.pan_y, 0.001);
     try t.frame();
     const pt = center(try bounds(t, studio.dag_canvas.nodeId("build")));
@@ -128,7 +149,11 @@ test "DAG Canvas pan, zoom, node drag, Bezier edges & human gate" {
     try near(start.y - 13, d.nodes.items[1].y, 0.001);
     try click(t, g.id("dag.save"));
     try near(start.x + 24, host.last.?.dag_save_workflow.nodes.?[1].x, 0.001);
-    try click(t, studio.dag_canvas.nodeId("gate"));
+    const gate_card = try bounds(t, studio.dag_canvas.nodeId("gate"));
+    const gate_point = g.Point{ .x = gate_card.x + 20, .y = gate_card.y + 12 };
+    try eq(@as(?u64, studio.dag_canvas.nodeId("gate")), t.hitIdAt(gate_point.x, gate_point.y));
+    try t.click(gate_point.x, gate_point.y);
+    try t.frame();
     try click(t, g.id("dag.approve"));
     const gate = host.last.?.dag_resolve_gate;
     try std.testing.expectEqualStrings("run-7", gate.target.run_id);
@@ -147,18 +172,23 @@ test "DAG Canvas pan, zoom, node drag, Bezier edges & human gate" {
     try click(t, g.id("dag.launch"));
     try std.testing.expectEqualStrings("gate", host.last.?.dag_launch_node.id);
     d.zoomAt(anchor, 5);
-    try eq(@as(f32, 2), d.zoom);
+    try eq(@as(f32, 1.85), d.zoom);
     d.zoomAt(anchor, 0.01);
-    try eq(@as(f32, 0.35), d.zoom);
+    try eq(@as(f32, 0.38), d.zoom);
     try click(t, g.id("dag.fit"));
     host.modal = true;
     try t.frame();
     try t.advance(260);
     try t.advance(16);
-    try expect(!t.ctx.scheduler.frameRequested() and !t.frameRequested());
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
     try t.keyDown(.escape, .{});
     try t.frame();
-    try expect(t.ctx.scheduler.frameRequested());
+    try expect(t.frameRequested());
+    try t.moveMouse(anchor.x, anchor.y);
+    d.runs = &.{.{ .node_id = "gate", .status = .waiting }};
+    try t.advance(400);
+    try t.frame();
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
     std.debug.print("DAG curved-edge samples: {d} status-colored pixels\n", .{edge_pixels});
 }
 
@@ -181,6 +211,8 @@ test "Kanban Board quick add, column moves, filtering and launch actions" {
     try std.testing.expectEqualStrings("desktop", card.project_id);
     const key = studio.kanban_board.cardId(card.id);
     try eq(studio.kanban_board.Column.backlog, b.cards.items[1].column());
+    try click(t, g.w.childId(key, 2));
+    try std.testing.expectEqualStrings(card.id, h.last.?.board_launch_tern);
     try click(t, g.w.childId(key, 4));
     try eq(studio.kanban_board.Column.in_progress, h.last.?.board_move_card.column);
     try t.frame();
@@ -192,36 +224,39 @@ test "Kanban Board quick add, column moves, filtering and launch actions" {
     try t.frame();
     try eq(studio.kanban_board.Column.done, b.cards.items[1].column());
     try eq(studio.kanban_board.Column.done, h.last.?.board_move_card.column);
-    try click(t, g.w.childId(key, 1));
-    try std.testing.expectEqualStrings(card.id, h.last.?.board_launch_dag);
-    try click(t, g.w.childId(key, 2));
-    try std.testing.expectEqualStrings(card.id, h.last.?.board_launch_tern);
+    try std.testing.expectError(error.MissingVisibleControl, bounds(t, g.w.childId(key, 2)));
     try click(t, g.id("board.sync"));
     try expect(h.last.? == .board_sync_github);
-    const px = try t.readbackBGRA(a);
-    defer a.free(px);
-    const covered = coverage(t, px, try bounds(t, key), t.ctx.palette.panel_opaque);
+    try t.advance(300);
+    for (0..18) |_| try t.advance(16);
+    const settled_px = try t.readbackBGRA(a);
+    defer a.free(settled_px);
+    const fill = t.ctx.palette.surface_raised;
+    const covered = coverage(t, settled_px, try bounds(t, key), g.theme.mix(t.ctx.palette.bg2, fill, fill[3]));
     try expect(covered > 500);
     try click(t, g.id("board.filter"));
     try t.textInput("SHIP");
     try t.frame();
     try std.testing.expectError(error.MissingVisibleControl, bounds(t, studio.kanban_board.cardId("existing")));
     _ = try bounds(t, key);
-    try click(t, g.w.childId(key, 3));
+    try click(t, key);
+    try t.frame();
+    try click(t, g.w.childId(g.id("board.insp.col"), 2));
     try eq(studio.kanban_board.Column.review, h.last.?.board_move_card.column);
     try t.frame();
     try click(t, g.w.childId(key, 0));
     try expect(h.last.? == .board_delete_card);
+    try t.advance(151);
     try eq(@as(usize, 1), b.cards.items.len);
 
     try b.filter.setText("");
-    const ids = [_][]const u8{ "one", "two", "three", "four", "five" };
+    const ids = [_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight" };
     var items: [ids.len]app.protocol.BoardItem = undefined;
     for (ids, &items) |id, *it| it.* = .{ .id = id, .title = id, .column = "backlog" };
     try b.load(a, .{ .items = &items });
     try t.frame();
     const first = studio.kanban_board.cardId(ids[0]);
-    const last = studio.kanban_board.cardId(ids[4]);
+    const last = studio.kanban_board.cardId(ids[ids.len - 1]);
     const first_at = center(try bounds(t, first));
     try std.testing.expectError(error.MissingVisibleControl, bounds(t, last));
     try t.wheel(first_at.x, first_at.y, 640);
@@ -233,7 +268,7 @@ test "Kanban Board quick add, column moves, filtering and launch actions" {
     std.debug.print("Kanban moved card: {d} surface pixels\n", .{covered});
 }
 
-test "Tern DAG parent links, focus, capture and relaunch" {
+test "Tern portal viewport, selection, capture and terminal controls" {
     const t = try Tester.init(a, 1060, 620, true);
     defer t.deinit();
     var h = Host{ .state = try studio.StudioState.init(a) };
@@ -242,25 +277,25 @@ test "Tern DAG parent links, focus, capture and relaunch" {
     h.state.tern.panes = &.{ .{ .id = "review", .parent_id = "lead", .runtime = "claude", .status = .idle, .capture = "Checking changes\nReady" }, .{ .id = "lead", .title = "Coordinator", .status = .running }, .{ .id = "test", .parent_id = "lead", .status = .exited } };
     try h.bind(t);
     const key = studio.tern_dag.paneId("review");
-    const parent = try bounds(t, g.w.childId(studio.tern_dag.paneId("lead"), 0));
-    const child = try bounds(t, g.w.childId(key, 0));
+    const viewport = try bounds(t, g.id("tern.viewport"));
+    try eq(@as(f32, 38), viewport.y);
+    try eq(@as(f32, 1060), viewport.w);
     const px = try t.readbackBGRA(a);
     defer a.free(px);
-    const edge = coverage(t, px, g.rect(parent.x + 222, parent.y - 55, 68, 36), t.ctx.palette.success);
-    try expect(edge > 20 and child.x > parent.x);
-    try click(t, g.w.childId(key, 0));
-    try std.testing.expectEqualStrings("review", h.last.?.tern_focus);
-    try click(t, g.w.childId(key, 2));
-    try std.testing.expectEqualStrings("review", h.last.?.tern_relaunch);
-    try click(t, g.w.childId(key, 1));
+    try expect(coverage(t, px, viewport, g.theme.hex(0x0F111A)) > 100000);
+    try click(t, g.id("tern.capture"));
     try std.testing.expectEqualStrings("review", h.captured.?);
-    try t.frame();
     try expect(h.state.tern.preview == key);
+    try click(t, g.id("tern.tools"));
+    try click(t, g.id("tern.bar.focus"));
+    try std.testing.expectEqualStrings("review", h.last.?.tern_focus);
+    h.state.tern.focused = key;
+    try click(t, g.id("tern.bar.relaunch"));
+    try std.testing.expectEqualStrings("review", h.last.?.tern_relaunch);
     try click(t, g.id("tern.spawn"));
     try std.testing.expectEqualStrings("review", h.last.?.tern_spawn.parent_id.?);
-    try click(t, g.w.childId(key, 3));
+    try click(t, g.id("tern.bar.close"));
     try std.testing.expectEqualStrings("review", h.last.?.tern_close);
-    std.debug.print("Tern parent-child link: {d} status-colored pixels\n", .{edge});
 }
 test "HUD Dashboard live quotas, chart hover and strict 0 FPS modal occlusion" {
     const t = try Tester.init(a, 1100, 760, true);
@@ -284,6 +319,9 @@ test "HUD Dashboard live quotas, chart hover and strict 0 FPS modal occlusion" {
     hud.health = &.{ .{ .runtime = "Codex", .available = true, .latency_ms = 87 }, .{ .runtime = "Gemini", .available = false } };
     try h.bind(t);
     try expect(t.frameRequested());
+    try near(@as(f64, 0.045), t.ctx.next_wake_at - t.ctx.now, 0.00001);
+    try t.advance(800);
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
     const px = try t.readbackBGRA(a);
     defer a.free(px);
     const bars = coverage(t, px, hud.chart, g.theme.mix(t.ctx.palette.panel_opaque, t.ctx.palette.accent, 0.60));
@@ -314,8 +352,8 @@ test "HUD Dashboard live quotas, chart hover and strict 0 FPS modal occlusion" {
     try eq(@as(u8, 4), h.last.?.hud_open_settings_tab);
     try click(t, g.id("hud.refresh"));
     try expect(h.last.? == .hud_refresh_quotas);
-    try t.advance(90);
-    try expect(t.ctx.scheduler.frameRequested() and t.lastStats().draw_calls > 0);
+    try t.advance(600);
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
     h.modal = true;
     try t.frame();
     for (0..20) |_| {
@@ -340,9 +378,10 @@ test "HUD Dashboard live quotas, chart hover and strict 0 FPS modal occlusion" {
     try eq(phase, t.ctx.workbench_time);
     try t.keyDown(.escape, .{});
     try t.frame();
-    try expect(!h.modal and t.frameRequested());
+    try expect(!h.modal);
     try t.advance(75);
-    try expect(t.ctx.workbench_time > phase and t.lastStats().draw_calls > 0);
+    try expect(t.ctx.workbench_time >= phase);
+    try eq(@as(f64, 0), t.ctx.next_wake_at);
     std.debug.print("HUD: {d} meter / {d} bar / {d} sparkline pixels; 0.0 FPS over 120 occluded ticks; resumed {d} draws\n", .{ fill, bars, spark, t.lastStats().draw_calls });
 }
 
@@ -488,7 +527,31 @@ test "Kanban Handoff pipeline, GitHub Issues import, AI Generate & Card Inspecto
     try eq(@as(i64, 404), h.last.?.board_import_issue.number);
 
     // Switch to Handoffs & Reviews tab -> jump to finding + Accept + Request Revision
-    try click(t, g.w.childId(g.id("board.tabs"), 2));
+    try std.testing.expectError(error.MissingVisibleControl, bounds(t, g.w.childId(g.id("board.tabs"), 2)));
+    b.tab = .handoffs;
+    try t.frame();
+    try t.advance(300);
+    try eq(@as(f64, 0), t.ctx.next_wake_at);
+    const saved_tasks = b.tasks;
+    var task = saved_tasks[0];
+    b.tasks = (&task)[0..1];
+    h.state.tern.host_connected = true;
+    for ([_][]const u8{ "implementing", "verifying", "reviewing" }) |state| {
+        task.State = state;
+        try t.frame();
+        try expect(t.frameRequested() and t.ctx.next_wake_at == 0);
+    }
+    h.state.tern.host_connected = false;
+    try t.frame();
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
+    h.state.tern.host_connected = true;
+    for ([_][]const u8{ "queued", "ready", "human_wait", "needs_reconcile" }) |state| {
+        task.State = state;
+        try t.frame();
+        try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
+    }
+    b.tasks = saved_tasks;
+    try t.frame();
     try eq(studio.kanban_board.BoardTab.handoffs, b.tab);
     try click(t, g.w.childId(g.itemId(g.id("board.finding"), "t-77"), 0));
     try std.testing.expectEqualStrings("src/parser.zig", h.last.?.handoff_open_finding.file);
@@ -505,7 +568,7 @@ test "Tern quick send, custom launch args, DAG badge & HUD Remaining% + ZH i18n"
     var h = Host{ .state = try studio.StudioState.init(a) };
     defer h.state.deinit();
 
-    // 1. Tern quick actions & DAG badge
+    // 1. Tern launch composer, quick actions & DAG badge
     h.state.mode = .tern_dag;
     h.state.language = .zh_CN;
     h.state.tern.host_name = "Ghostty";
@@ -513,6 +576,29 @@ test "Tern quick send, custom launch args, DAG badge & HUD Remaining% + ZH i18n"
     h.state.tern.active_dag_run_id = "dag-run-42";
     h.state.tern.panes = &.{.{ .id = "p-main", .title = "Lead", .runtime = "claude", .status = .running }};
     try h.bind(t);
+    h.state.tern.on_launch = Host.launchPane;
+    h.state.tern.focused = studio.tern_dag.paneId("p-main");
+    try t.frame();
+    try click(t, g.id("tern.tools"));
+    try click(t, g.id("tern.launch.runtime"));
+    try click(t, g.w.childId(g.id("tern.launch.runtime"), 1));
+    try click(t, g.id("tern.launch.prompt"));
+    try t.textInput("  Build the project.  ");
+    try t.frame();
+    try click(t, g.id("tern.launch.args"));
+    try t.textInput("--model test");
+    try t.frame();
+    try click(t, g.id("tern.bar.launch"));
+    const launch = h.launch.?;
+    try std.testing.expectEqualStrings("codex", launch.agent_kind);
+    try std.testing.expectEqualStrings("Build the project.", launch.initial_prompt);
+    try std.testing.expectEqualStrings("--model test", launch.extra_args);
+    try std.testing.expectEqualStrings("p-main", launch.parent_id.?);
+    try std.testing.expectEqualStrings("", h.state.tern.initial_prompt.text());
+    h.state.tern.on_launch = null;
+    try t.frame();
+    try click(t, g.id("tern.bar.launch"));
+    try std.testing.expectEqualStrings("--model test", h.last.?.tern_launch.extra_args);
     try click(t, g.id("tern.send.approve"));
     try std.testing.expectEqualStrings("y\n", h.last.?.tern_send.data);
     try click(t, g.id("tern.send.ctrlc"));
@@ -529,6 +615,8 @@ test "Tern quick send, custom launch args, DAG badge & HUD Remaining% + ZH i18n"
     try near(@as(f64, 0.0), studio.hud_dashboard.remainingPercent(120.0), 0.001);
     const ratio = studio.hud_dashboard.cacheHitRatio(.{ .input_tokens = 250, .cache_read_tokens = 750 }).?;
     try near(@as(f64, 75.0), ratio, 0.001);
+    try near(@as(f64, 100.0 / 3.0), studio.hud_dashboard.cacheHitRatio(.{ .input_tokens = 100, .cache_read_tokens = 100, .cache_write_tokens = 100 }).?, 0.001);
+    try expect(studio.hud_dashboard.cacheHitRatio(.{ .input_tokens = 100, .cache_write_tokens = 100 }) == null);
 
     h.state.mode = .hud_dashboard;
     h.state.language = .zh_CN;
@@ -559,4 +647,164 @@ test "Tern quick send, custom launch args, DAG badge & HUD Remaining% + ZH i18n"
     };
     try t.frame();
     try expect(t.lastStats().draw_calls > 0);
+}
+
+test "Kanban manual fields, source and runtime filters, workflow and issue search" {
+    const t = try Tester.init(a, 1120, 680, true);
+    defer t.deinit();
+    var h = Host{ .state = try studio.StudioState.init(a) };
+    defer h.state.deinit();
+    h.state.mode = .kanban_board;
+    const board = &h.state.board;
+    try board.load(a, .{ .items = &.{.{ .id = "issue", .title = "Existing", .issue_number = 532, .source = "github" }} });
+    try h.bind(t);
+    try click(t, g.id("board.new"));
+    try click(t, g.id("board.draft"));
+    try t.textInput("Release");
+    try t.frame();
+    try click(t, g.id("board.draft.desc"));
+    try t.textInput("  Ship this week.  ");
+    try t.frame();
+    try click(t, g.id("board.draft.agent"));
+    try click(t, g.w.childId(g.id("board.draft.agent"), 1));
+    try click(t, g.id("board.draft.workflow"));
+    try t.keyDown(.a, .{ .ctrl = true });
+    try t.textInput("ReleaseSteps");
+    try t.frame();
+    try click(t, g.w.childId(g.id("board.draft.column"), 2));
+    try click(t, g.id("board.add"));
+    const card = h.last.?.board_create_card;
+    try std.testing.expectEqualStrings("Release", card.title);
+    try std.testing.expectEqualStrings("Ship this week.", card.description);
+    try std.testing.expectEqualStrings("codex", card.assigned_agent);
+    try std.testing.expectEqualStrings("ReleaseSteps", card.workflow);
+    try std.testing.expectEqualStrings("review", card.column);
+    const manual = studio.kanban_board.cardId(card.id);
+    const issue = studio.kanban_board.cardId("issue");
+    try t.frame();
+    try click(t, g.w.childId(g.id("board.agent.filter"), 2));
+    try t.frame();
+    _ = try bounds(t, manual);
+    try std.testing.expectError(error.MissingVisibleControl, bounds(t, issue));
+    try click(t, g.id("board.source.filter"));
+    try click(t, g.w.childId(g.id("board.source.filter"), 1));
+    try t.frame();
+    try std.testing.expectError(error.MissingVisibleControl, bounds(t, manual));
+    try click(t, g.w.childId(g.id("board.agent.filter"), 0));
+    try board.filter.setText("#532");
+    try t.frame();
+    _ = try bounds(t, issue);
+    try click(t, g.id("board.source.filter"));
+    try click(t, g.w.childId(g.id("board.source.filter"), 0));
+    try board.filter.setText("sTePs");
+    try t.frame();
+    _ = try bounds(t, manual);
+    try std.testing.expectError(error.MissingVisibleControl, bounds(t, issue));
+}
+
+test "four-provider quota cockpit uses two rows and settles after its last stagger" {
+    const t = try Tester.init(a, 1120, 720, true);
+    defer t.deinit();
+    var h = Host{ .state = try studio.StudioState.init(a) };
+    defer h.state.deinit();
+    h.state.mode = .hud_dashboard;
+    h.state.hud.providers = &.{
+        .{ .id = "a", .name = "A", .settings_tab = 1, .bucket = .{ .used_percent = 50 } },
+        .{ .id = "b", .name = "B", .settings_tab = 1, .bucket = .{ .used_percent = 50 } },
+        .{ .id = "c", .name = "C", .settings_tab = 10, .bucket = .{ .used_percent = 50 } },
+        .{ .id = "d", .name = "D", .settings_tab = 10, .bucket = .{ .used_percent = 50 } },
+    };
+    try h.bind(t);
+    const first = try bounds(t, g.itemId(g.id("hud.provider"), "a"));
+    const second = try bounds(t, g.itemId(g.id("hud.provider"), "b"));
+    const third = try bounds(t, g.itemId(g.id("hud.provider"), "c"));
+    const fourth = try bounds(t, g.itemId(g.id("hud.provider"), "d"));
+    try eq(first.y, second.y);
+    try eq(third.y, fourth.y);
+    try eq(first.x, third.x);
+    try expect(third.y > first.y);
+    try t.advance(420);
+    try expect(t.frameRequested() and t.ctx.next_wake_at == 0);
+    try t.advance(136);
+    try eq(@as(f64, 0), t.ctx.next_wake_at);
+    try expect(!t.frameRequested());
+    try click(t, g.w.childId(g.id("hud.filter"), 2));
+    try t.frame();
+    try std.testing.expectError(error.MissingVisibleControl, bounds(t, g.itemId(g.id("hud.provider"), "a")));
+    try click(t, g.w.childId(g.id("hud.layout"), 1));
+    try expect(h.state.hud.compact_quotas);
+}
+
+test "snapshot removal fades a non-interactive card and snaps under reduced motion" {
+    const t = try Tester.init(a, 1050, 620, true);
+    defer t.deinit();
+    var h = Host{ .state = try studio.StudioState.init(a) };
+    defer h.state.deinit();
+    h.state.mode = .kanban_board;
+    const b = &h.state.board;
+    for ([_]bool{ false, true }) |reduced| {
+        t.ctx.scheduler.reduce_motion = reduced;
+        try b.load(a, .{ .items = &.{.{ .id = "exit", .title = "Remove me", .column = "backlog" }} });
+        if (t.view == null) try h.bind(t) else try t.frame();
+        try t.advance(250);
+        try eq(@as(f64, 0), t.ctx.next_wake_at);
+        try b.load(a, .{});
+        try t.frame();
+        try eq(@as(usize, @intFromBool(!reduced)), b.departing.items.len);
+        try eq(!reduced, t.frameRequested());
+        try std.testing.expectError(error.MissingVisibleControl, bounds(t, studio.kanban_board.cardId("exit")));
+        try t.advance(109);
+        try eq(@as(usize, @intFromBool(!reduced)), b.departing.items.len);
+        try t.advance(2);
+        try eq(@as(usize, 0), b.departing.items.len);
+        try eq(@as(f64, 0), t.ctx.next_wake_at);
+        try expect(!t.frameRequested());
+    }
+}
+test "node editor opens the library, edits a manifest, and returns to template view" {
+    const t = try Tester.init(a, 1120, 620, true);
+    defer t.deinit();
+    var h = Host{ .state = try studio.StudioState.init(a) };
+    defer h.state.deinit();
+    const d = &h.state.dag;
+    d.node_plugins = &.{.{ .id = "shell", .name = "Shell", .category = "exec", .script_name = "run.sh", .script_body = "echo old" }};
+    try h.bind(t);
+    try click(t, g.w.childId(g.id("dag.editors"), 1));
+    _ = try bounds(t, g.id("dag.plugin.script"));
+    try std.testing.expectError(error.MissingVisibleControl, bounds(t, studio.dag_canvas.canvas_id));
+    try click(t, g.w.childId(g.id("dag.plugin.mode"), 1));
+    _ = try bounds(t, g.id("dag.plugin.manifest"));
+    try d.plugin_json.setText("{\"id\":\"shell\",\"name\":\"Updated\",\"script_body\":\"echo new\"}");
+    try click(t, g.w.childId(g.id("dag.plugin.mode"), 0));
+    try std.testing.expectEqualStrings("echo new", d.plugin_script.text());
+    try click(t, g.w.childId(g.id("dag.editors"), 0));
+    _ = try bounds(t, studio.dag_canvas.canvas_id);
+    try t.moveMouse(8, 160);
+    try t.advance(200);
+    try eq(@as(f64, 0), t.ctx.next_wake_at);
+}
+
+test "template launch controls wrap at 940 pixels and deliver the selected lead and goal" {
+    const t = try Tester.init(a, 940, 650, true);
+    defer t.deinit();
+    var h = Host{ .state = try studio.StudioState.init(a) };
+    defer h.state.deinit();
+    const d = &h.state.dag;
+    try d.load(a, .{ .id = "ship", .nodes = &.{.{ .id = "start", .kind = "shell" }} });
+    d.launch_flow = Host.launchFlow;
+    try h.bind(t);
+    const segment = try bounds(t, g.w.childId(g.id("dag.editors"), 0));
+    try eq(@as(f32, 24), segment.h);
+    try eq(@as(f32, 11), (try bounds(t, g.id("dag.run"))).y);
+    t.width = 939;
+    try t.ctx.renderer.?.resize(t.width, t.height, t.scale);
+    try t.frame();
+    try eq(@as(f32, 49), (try bounds(t, g.id("dag.run"))).y);
+    try click(t, g.id("dag.lead"));
+    try click(t, g.w.childId(g.id("dag.lead"), 1));
+    try click(t, g.id("dag.goal"));
+    try t.textInput("Run checks");
+    try t.frame();
+    try click(t, g.id("dag.run"));
+    try expect(h.goal_received);
 }

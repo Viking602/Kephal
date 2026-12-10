@@ -11,10 +11,12 @@ const Str = []const u8;
 const Item = union(enum) {
     header: struct { group: *const models.Group, count: usize },
     model: models.Row,
+    custom: b.Model,
 };
 
 pub const State = struct {
     filter: u64 = b.id("rail.all"),
+    model_only: bool = false,
     recent: [12]u64 = undefined,
     recent_len: usize = 0,
     rail: b.core.virtual_list.VirtualList,
@@ -134,7 +136,7 @@ const PopupAnchor = struct { id: u64, bounds: b.R };
 
 // A fresh press on the backdrop dismisses the popup. The input router keeps
 // moves and releases targeted at the pressed slider beyond the card's bounds.
-fn beginPopup(c: *b.C, id: u64, r: b.R, focus: u64, anchors: []const PopupAnchor) !bool {
+fn beginPopup(c: *b.C, id: u64, r: b.R, opener: b.R, focus: u64, anchors: []const PopupAnchor) !bool {
     const trap = b.keyId(id, "backdrop");
     for (c.events.items) |e| {
         if ((e.target == trap and e.input == .down) or
@@ -143,6 +145,25 @@ fn beginPopup(c: *b.C, id: u64, r: b.R, focus: u64, anchors: []const PopupAnchor
     try c.pushOverlay(trap, false);
     errdefer c.popOverlay();
     if (c.layout.focus_trap != trap) c.layer.initial_focus = focus;
+    // The overlay owns its scene. Its pose is applied to all paint and clips
+    // during composition, while controls keep their final hit rectangles.
+    const anim = try c.memory(b.keyId(id, "enter"));
+    const snap = c.paused() or c.instant_transition or c.serial <= 1;
+    if (anim.tween == null) {
+        anim.tween = .init(0, 1, 0.20, .softEase);
+    } else _ = anim.tween.?.step(c.dt);
+    if (snap) anim.tween.?.snap();
+    const progress: f32 = @floatCast(anim.tween.?.value);
+    if (anim.tween.?.active) c.animate();
+    c.layer.opacity = progress;
+    if (!c.scheduler.reduce_motion) {
+        const upward = r.y + r.h / 2 < opener.y + opener.h / 2;
+        c.layer.scale_x = 0.95 + 0.05 * progress;
+        c.layer.scale_y = c.layer.scale_x;
+        c.layer.pivot_x = if (opener.x + opener.w / 2 > r.x + r.w / 2) r.right() else r.x;
+        c.layer.pivot_y = if (upward) r.bottom() else r.y;
+        c.layer.offset_y = (1 - progress) * (if (upward) @as(f32, 6) else -6);
+    }
     try c.region(trap, c.viewport, false, .default);
     for (anchors) |anchor| try c.region(anchor.id, anchor.bounds, false, .pointer);
     try c.region(id, r, false, .default);
@@ -150,11 +171,48 @@ fn beginPopup(c: *b.C, id: u64, r: b.R, focus: u64, anchors: []const PopupAnchor
     return true;
 }
 
-const Steps = struct {
+test "picker popup starts at the opener corner on every open and respects motion preferences" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    const popup = rect(12, 12, 100, 60);
+    const anchor = rect(100, 80, 20, 12);
+    const open = [_]bool{ true, false, true, true, true, false, true };
+    for (open, 0..) |visible, i| {
+        try c.beginFrame(200, 120, 1, @as(f64, @floatFromInt(i)) * 0.04);
+        c.instant_transition = i == 4;
+        c.scheduler.reduce_motion = i == 6;
+        if (visible) {
+            try t.expect(try beginPopup(c, 10, popup, anchor, 11, &.{}));
+            switch (i) {
+                0, 4 => try t.expectEqual(@as(f32, 1), c.layer.opacity),
+                2 => {
+                    try t.expectEqual(@as(f32, 0), c.layer.opacity);
+                    try t.expectEqual(@as(f32, 0.95), c.layer.scale_x);
+                    try t.expectEqual(@as(f32, 6), c.layer.offset_y);
+                    try t.expectEqual(popup.right(), c.layer.pivot_x);
+                    try t.expectEqual(popup.bottom(), c.layer.pivot_y);
+                },
+                3 => try t.expect(c.layer.opacity > 0 and c.layer.opacity < 1),
+                6 => {
+                    try t.expect(!c.needsFrame() and c.next_wake_at == 0);
+                    try t.expectEqual(@as(f32, 1), c.layer.opacity);
+                    try t.expectEqual(@as(f32, 1), c.layer.scale_x);
+                    try t.expectEqual(@as(f32, 0), c.layer.offset_y);
+                },
+                else => unreachable,
+            }
+            c.popOverlay();
+        }
+        _ = try c.finishFrame(false);
+    }
+}
+
+pub const Steps = struct {
     levels: []const Str,
     labels: []const Str,
 
-    fn init(f: *b.Frame, row: models.Row, automatic: bool) !Steps {
+    pub fn init(f: *b.Frame, row: models.Row, automatic: bool) !Steps {
         const a = f.c.temp();
         var levels: std.ArrayList(Str) = .empty;
         try levels.ensureTotalCapacity(a, row.levels.len + @intFromBool(automatic));
@@ -189,7 +247,7 @@ pub fn effortMenu(f: *b.Frame, row: models.Row, anchor: b.R) !void {
     var desc_h: f32 = 16;
     for (descriptions) |desc| desc_h = @max(desc_h, try descriptionHeight(c, desc, inner_width));
     const popup = popupBounds(c.viewport, anchor, 296, 24 + effort.effortControlHeight(true) + desc_h - 16, .top_start);
-    if (!try beginPopup(c, b.keyId(key, "popover"), popup, key, &.{
+    if (!try beginPopup(c, b.keyId(key, "popover"), popup, anchor, key, &.{
         .{ .id = b.id("model.open"), .bounds = s.model_rect },
         .{ .id = b.id("composer.effort"), .bounds = anchor },
     })) {
@@ -368,7 +426,7 @@ fn renderQuickConfig(
     for (row.levels) |level| desc_h = @max(desc_h, try descriptionHeight(c, models.effortDescription(f.s, level), width - 22));
     const height = 20 + agents_bottom + 8 + 19 + effort.flowCapsuleHeight(false) + 8 + desc_h + 32;
     const popup = popupBounds(c.viewport, anchor, width, height, side);
-    if (!try beginPopup(c, b.keyId(key, "popover"), popup, if (row.levels.len > 1) key else b.keyId(key, "close"), anchors)) {
+    if (!try beginPopup(c, b.keyId(key, "popover"), popup, anchor, if (row.levels.len > 1) key else b.keyId(key, "close"), anchors)) {
         return false;
     }
     defer c.popOverlay();
@@ -382,6 +440,7 @@ fn renderQuickConfig(
         try w.virtualListView(c, b.keyId(key, "scroll"), popup, &s.card_scroll, 1, ConfigCard.paint);
     } else try ConfigCard.paint(c, 0, popup);
     if (!card.open) {
+        _ = c.state.remove(b.keyId(b.keyId(key, "popover"), "enter"));
         _ = c.layer.parent.?.children.pop();
         c.requestFrame();
         return false;
@@ -406,7 +465,16 @@ fn quickConfig(f: *b.Frame, opener: models.Row, picker_rect: b.R, badge: b.R) !v
 /// Quick Config Card opened directly from the right zone of the unified composer capsule.
 pub fn quickConfigPopover(f: *b.Frame, catalog: models.Catalog, opener: models.Row, anchor: b.R) !void {
     const s = &f.s.compose;
-    s.picker.catalog = catalog;
+    var visible = models.Catalog{ .a = f.c.temp() };
+    for (catalog.groups.items) |group| {
+        if (connectedGroup(f, group)) try visible.groups.append(visible.a, group);
+    }
+    if (s.picker.filter != b.id("rail.all") and s.picker.filter != b.id("rail.recent") and s.picker.filter != b.id("rail.favorites")) {
+        for (visible.groups.items) |group| {
+            if (group.key == s.picker.filter) break;
+        } else s.picker.filter = b.id("rail.all");
+    }
+    s.picker.catalog = visible;
     defer s.picker.catalog = null;
     const key = b.id("effort.menu");
     const keep_open = try renderQuickConfig(f, opener, anchor, .top_end, key, &.{
@@ -428,10 +496,29 @@ fn paintItem(c: *b.C, index: usize, r: b.R) !void {
     const s = &f.s.compose;
     switch (s.picker.items[index]) {
         .header => |group| {
-            const mark = rect(r.x + 8, r.y + 7, 16, 16);
+            const top: f32 = if (index == 0) 3 else 8;
+            const mark = rect(r.x + 6, r.y + top, 15, 15);
             try groupBadge(c, group.group, mark, false);
-            const label = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ group.group.name, group.count });
-            try c.labelWeight(rect(r.x + 30, r.y, r.w - 40, r.h), label, 12, .semibold, c.palette.text_muted, false);
+            const count = try std.fmt.allocPrint(c.temp(), "· {d}", .{group.count});
+            var digits = try c.text.layoutLines(c.temp(), count, .{ .px = 11 * c.scale, .tnum = true }, 0, .none, false);
+            defer digits.deinit();
+            const name_x = mark.right() + 6;
+            const name_w = @min(try b.textWidth(c, group.group.name, 12, b.weight(620)), @max(0, r.right() - name_x - 12 - digits.metrics.width / c.scale));
+            try c.labelWeight(rect(name_x, mark.y, name_w, 15), group.group.name, 12, b.weight(620), c.palette.text_muted, false);
+            try digits.emitGlyphs(c.scene, (name_x + name_w + 6) * c.scale, (mark.y + 7.5) * c.scale - digits.line_height / 2, c.palette.text_subtle);
+        },
+        .custom => |choice| {
+            const row = r.inset(.symmetric(2, 4));
+            const hit = try c.control(b.id("model.custom"), row, true);
+            try c.border(row, 8, b.ui.theme.withAlpha(c.palette.primary_fill, if (hit.hovered) 0.20 else 0.12), b.ui.theme.withAlpha(c.palette.accent, 0.32), 1);
+            try c.icon(.plus, rect(row.x + 9, row.y + (row.h - 13) / 2, 13, 13), c.palette.accent);
+            const label = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ f.s.tr("Use custom model", "使用自定义模型"), choice.model });
+            try c.labelWeight(rect(row.x + 28, row.y, @max(0, row.w - 37), row.h), label, 12, b.weight(560), c.palette.accent, false);
+            if (hit.clicked) {
+                try composer.selectRow(f, .{ .choice = choice, .label = choice.model }, null);
+                try s.search.setText("");
+                s.picker_open = false;
+            }
         },
         .model => |row| {
             const key = composer.modelKey(row.choice);
@@ -442,11 +529,12 @@ fn paintItem(c: *b.C, index: usize, r: b.R) !void {
                 .title = row.label,
                 .brand_slug = row.brandSlug(),
                 .context_badge = metadata,
-                .effort = models.effortLabel(f.s, try composer.rowEffort(f, row)),
+                .effort = if (s.picker.model_only or f.thread.TaskID.len > 0) "" else models.effortLabel(f.s, try composer.rowEffort(f, row)),
                 .effort_runtime = row.choice.runtime,
                 .selected = selected,
                 .favorited = s.favorites.contains(key),
             });
+            if (f.thread.TaskID.len > 0) return;
             if (painted.clicked) {
                 try composer.selectRow(f, row, null);
                 s.picker_open = false;
@@ -466,31 +554,116 @@ fn paintItem(c: *b.C, index: usize, r: b.R) !void {
     }
 }
 
+fn officialAccount(account: b.p.AccountInfo) bool {
+    if (!account.logged_in or std.mem.trim(u8, account.endpoint, " \r\n\t").len > 0) return false;
+    const method = std.mem.trim(u8, account.auth_method, " \r\n\t");
+    for ([_]Str{ "custom_providers", "custom_provider", "codex_bridge", "auth_token", "api_key", "apikey", "openai_api_key", "anthropic_api_key", "gemini-api-key", "gemini_api_key", "none", "unknown" }) |blocked| {
+        if (std.ascii.eqlIgnoreCase(method, blocked)) return false;
+    }
+    return true;
+}
+
+fn connectedGroup(f: *const b.Frame, group: models.Group) bool {
+    if (group.custom) {
+        if (f.store.settings) |settings| for (settings.value.settings.model_providers orelse &.{}) |provider| {
+            if (provider.enabled and b.same(group.provider_id, provider.id)) return true;
+        };
+    }
+    for (f.s.runtimes) |runtime| {
+        if (!group.custom and !b.same(models.runtimeID(runtime), group.provider_id)) continue;
+        // Older discovery records provide a catalog without account metadata.
+        if (!group.custom and runtime.Account != null and (!runtime.Available or !officialAccount(runtime.Account.?))) continue;
+        for (runtime.Models orelse &.{}) |model| {
+            if (model.id.len == 0) continue;
+            if (if (group.custom) b.same(group.provider_id, model.custom_provider_id) else model.custom_provider_id.len == 0) return true;
+        }
+    }
+    return false;
+}
+
+fn emptyProviderAction(f: *b.Frame, key: u64, r: b.R, text: []const u8, open: bool) !bool {
+    const c = f.c;
+    const hit = try c.control(key, r, true);
+    const p = c.palette;
+    const fill = if (open) (if (hit.hovered) b.ui.theme.withAlpha(p.accent, 0.20) else p.accent_surface) else if (hit.hovered) p.surface_hover else p.surface;
+    try c.border(r, 7, fill, if (hit.focused and c.focus_visible) p.focus else if (open) b.ui.theme.withAlpha(p.accent, 0.35) else p.border, 1);
+    const text_x = if (open) r.x + 11 else r.x + 26;
+    if (!open) try c.icon(.refresh_cw, rect(r.x + 11, r.y + 8.5, 11, 11), p.text_muted);
+    try c.labelWeight(rect(text_x, r.y, @max(0, r.right() - text_x - 11), r.h), text, 11.5, if (open) b.weight(600) else .regular, if (open) p.accent else p.text, true);
+    return hit.clicked;
+}
+
+fn disconnected(f: *b.Frame, area: b.R) !void {
+    const c = f.c;
+    const p = c.palette;
+    const inner = area.inset(.symmetric(14, 28));
+    const center = area.x + area.w / 2;
+    try c.icon(.key_round, rect(center - 10, inner.y, 20, 20), p.text_subtle);
+    try c.labelWeight(rect(inner.x, inner.y + 30, inner.w, 18), f.s.tr("No connected model providers", "暂无已连接的模型供应商"), 13, b.weight(600), p.text, true);
+    const description = f.s.tr("Sign in to an official CLI account (Codex, Claude Code, AGY) or add any custom API provider to inspect and use models here.", "请先登录官方 CLI 账号（Codex / Claude Code / AGY），或添加任意自定义 API 供应商以在此管理与使用模型。");
+    var lines = try c.text.layoutLines(c.temp(), description, .{ .px = 11.5 * c.scale }, @max(1, inner.w) * c.scale, .word, false);
+    defer lines.deinit();
+    var y = inner.y + 58;
+    for (lines.lines.items) |line| {
+        try c.label(rect(inner.x, y, inner.w, lines.line_height / c.scale), description[line.from..line.to], 11.5, p.text_subtle, true);
+        y += lines.line_height / c.scale;
+    }
+    if (f.thread.TaskID.len != 0) return;
+    const providers = f.s.tr("Model Providers", "模型与供应商");
+    const detect = f.s.tr("Re-detect", "重新检测");
+    const providers_w = 22 + try b.textWidth(c, providers, 11.5, b.weight(600));
+    const detect_w = 37 + try b.textWidth(c, detect, 11.5, .regular);
+    const left = center - (providers_w + detect_w + 6) / 2;
+    y += 10;
+    if (try emptyProviderAction(f, b.id("model.providers"), rect(left, y, providers_w, 28), providers, true)) {
+        f.s.compose.picker_open = false;
+        try f.emit(.{ .switch_studio_mode = .models });
+    }
+    if (try emptyProviderAction(f, b.id("model.detect"), rect(left + providers_w + 6, y, detect_w, 28), detect, false)) {
+        try f.emit(.{ .invoke_host_command = .{ .action = "refresh_runtimes" } });
+    }
+}
+
 fn content(c: *b.C, r: b.R) !void {
     const f = b.Frame.get(c);
     const s = &f.s.compose;
     const p = &s.picker;
     if (!s.effort_rect.isEmpty()) try c.region(b.id("composer.effort"), s.effort_rect, false, .pointer);
-    try providerRail(f, rect(r.x, r.y, 42, r.h));
-    const pane = r.inset(.{ .left = 48, .right = 8, .top = 8, .bottom = 6 });
+    const read_only = f.thread.TaskID.len > 0;
+    const show_rail = !read_only;
+    if (show_rail) try providerRail(f, rect(r.x, r.y, 42, r.h));
+    const filter = if (show_rail) p.filter else b.id("rail.all");
+    const pane = r.inset(.{ .left = if (show_rail) 51 else 9, .right = 9, .top = 6, .bottom = 6 });
     const search_id = b.id("model.search");
     if (c.layout.focus_trap == null) c.layer.initial_focus = search_id;
-    const input = try b.searchField(c, search_id, rect(pane.x, pane.y, pane.w, 33), &s.search, f.s.tr("Search models or providers", "搜索模型或供应商"), true);
+    const input = try b.searchField(c, search_id, rect(pane.x, pane.y, pane.w, 30), &s.search, f.s.tr("Search model or provider", "搜索模型或供应商"), false);
     if (input.changed) s.model_list.scrollTo(0);
     const query = std.mem.trim(u8, s.search.text(), " \t\n\r");
     var items: std.ArrayList(Item) = .empty;
+    const connected = p.catalog.?.groups.items.len > 0;
+    var exact = false;
+    var custom_runtime = composer.selection(f).runtime;
     for (p.catalog.?.groups.items) |*g| {
-        const recent = p.filter == b.id("rail.recent");
-        const fav = p.filter == b.id("rail.favorites");
-        if (!recent and !fav and p.filter != b.id("rail.all") and p.filter != g.key) continue;
+        const recent = query.len == 0 and filter == b.id("rail.recent");
+        const fav = query.len == 0 and filter == b.id("rail.favorites");
+        if (query.len == 0 and !recent and !fav and filter != b.id("rail.all") and filter != g.key) continue;
+        if (filter == g.key and !g.custom) custom_runtime = g.provider_id;
         const header = items.items.len;
         try items.append(c.temp(), .{ .header = .{ .group = g, .count = 0 } });
         const by_provider = b.contains(g.name, query);
         for (g.rows.items) |row| {
             const key = composer.modelKey(row.choice);
+            if (read_only and !b.same(row.choice.runtime, composer.selection(f).runtime)) continue;
             if (recent and !row.matches(composer.selection(f)) and std.mem.indexOfScalar(u64, p.recent[0..p.recent_len], key) == null) continue;
             if (fav and !s.favorites.contains(key)) continue;
-            if (!by_provider and !b.contains(row.label, query) and !b.contains(row.choice.model, query) and !b.contains(row.choice.runtime, query)) continue;
+            var matches_id = std.ascii.eqlIgnoreCase(row.choice.model, query) or (row.resolved.len > 0 and std.ascii.eqlIgnoreCase(row.resolved, query));
+            var matches_text = by_provider or b.contains(row.label, query) or b.contains(row.choice.model, query) or b.contains(row.resolved, query) or b.contains(row.choice.runtime, query);
+            for (row.aliases) |alias| {
+                matches_id = matches_id or std.ascii.eqlIgnoreCase(alias, query);
+                matches_text = matches_text or b.contains(alias, query);
+            }
+            if (!matches_text) continue;
+            exact = exact or matches_id;
             try items.append(c.temp(), .{ .model = row });
         }
         const count = items.items.len - header - 1;
@@ -498,11 +671,16 @@ fn content(c: *b.C, r: b.R) !void {
             _ = items.pop();
         } else items.items[header].header.count = count;
     }
+    if (!read_only and query.len > 0 and !exact) try items.append(c.temp(), .{ .custom = .{ .runtime = try c.temp().dupe(u8, custom_runtime), .model = try c.temp().dupe(u8, query) } });
     p.items = items.items;
     defer p.items = &.{};
-    const area = rect(pane.x, pane.y + 39, pane.w, @max(0, pane.h - 39));
+    const area = rect(pane.x, pane.y + 40, pane.w, @max(0, pane.h - 40));
     try s.model_list.setItemCount(items.items.len);
-    for (items.items, 0..) |item, i| s.model_list.updateItemHeight(i, if (item == .header) 30 else 44);
+    for (items.items, 0..) |item, i| s.model_list.updateItemHeight(i, switch (item) {
+        .header => if (i == 0) @as(f64, 21) else 26,
+        .model => 44,
+        .custom => 42,
+    });
     s.model_list.setViewportHeight(area.h);
     if (p.reveal_selected) {
         p.reveal_selected = false;
@@ -540,7 +718,9 @@ fn content(c: *b.C, r: b.R) !void {
     }
     p.effort_anchor = null;
     try w.virtualListView(c, b.id("model.list"), area, &s.model_list, items.items.len, paintItem);
-    if (items.items.len == 0) try c.label(area, f.s.tr("No matching models", "没有匹配的模型"), 13, c.palette.text_muted, true);
+    if (items.items.len == 0) {
+        if (!connected and query.len == 0 and filter == b.id("rail.all")) try disconnected(f, area) else try c.label(area, f.s.tr("No matching models", "没有匹配的模型"), 13, c.palette.text_muted, true);
+    }
     if (p.effort_anchor) |anchor| {
         for (items.items) |item| {
             if (item == .model and composer.modelKey(item.model.choice) == p.row_effort.?) {
@@ -551,11 +731,37 @@ fn content(c: *b.C, r: b.R) !void {
     } else p.row_effort = null;
 }
 
+fn panelSize(view: b.R, show_rail: bool, model_only: bool) b.core.geometry.Size {
+    const w0: f32 = if (show_rail) 364 else 320;
+    const h0: f32 = if (model_only) 320 else 356;
+    return .{
+        .w = if (view.w > 0) @min(w0, @max(304, view.w - 28)) else w0,
+        .h = if (view.h > 0) @min(h0, @max(280, view.h - 92)) else h0,
+    };
+}
+
+test "model panel follows rail, model-only and window budgets" {
+    const big = rect(0, 0, 1280, 900);
+    try std.testing.expectEqual(b.core.geometry.Size{ .w = 364, .h = 356 }, panelSize(big, true, false));
+    try std.testing.expectEqual(b.core.geometry.Size{ .w = 320, .h = 320 }, panelSize(big, false, true));
+    try std.testing.expectEqual(b.core.geometry.Size{ .w = 322, .h = 288 }, panelSize(rect(0, 0, 350, 380), true, false));
+    try std.testing.expectEqual(b.core.geometry.Size{ .w = 304, .h = 280 }, panelSize(rect(0, 0, 302, 280), true, false));
+}
+
 pub fn paint(f: *b.Frame, catalog: models.Catalog) !void {
     const s = &f.s.compose;
-    s.picker.catalog = catalog;
+    var visible = models.Catalog{ .a = f.c.temp() };
+    for (catalog.groups.items) |group| {
+        if (connectedGroup(f, group)) try visible.groups.append(visible.a, group);
+    }
+    if (s.picker.filter != b.id("rail.all") and s.picker.filter != b.id("rail.recent") and s.picker.filter != b.id("rail.favorites")) {
+        for (visible.groups.items) |group| {
+            if (group.key == s.picker.filter) break;
+        } else s.picker.filter = b.id("rail.all");
+    }
+    s.picker.catalog = visible;
     defer s.picker.catalog = null;
-    const room = @max(s.model_rect.y - f.c.viewport.y, f.c.viewport.bottom() - s.model_rect.bottom());
-    _ = try w.popover(f.c, b.id("model.pop"), s.model_rect, .{ .w = 364, .h = @min(356, @max(160, room - 8)) }, &s.picker_open, content);
+    const size = panelSize(f.c.viewport, f.thread.TaskID.len == 0, s.picker.model_only);
+    _ = try w.popover(f.c, b.id("model.pop"), s.model_rect, size, &s.picker_open, content);
     if (!s.picker_open) s.picker.row_effort = null;
 }

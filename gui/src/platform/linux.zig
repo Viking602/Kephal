@@ -946,7 +946,10 @@ pub const Window = struct {
     seat: ?*WlProxy = null,
     pointer: ?*WlProxy = null,
     keyboard: ?*WlProxy = null,
-    output: ?*WlProxy = null,
+    outputs: std.ArrayList(Output) = .empty,
+    seen_surface_enter: bool = false,
+    preferred_scale: ?i32 = null,
+    mapped: bool = false,
 
     xkb: ?XkbApi = null,
     xkb_ctx: ?*XkbContext = null,
@@ -972,7 +975,7 @@ pub const Window = struct {
     maximized: bool = false,
     fullscreen: bool = false,
     minimized: bool = false,
-    focused: bool = false,
+    has_focus: bool = false,
 
     context: *anyopaque = undefined,
     handler: ui.Handler = undefined,
@@ -981,7 +984,8 @@ pub const Window = struct {
     caption_exclusions: []const Rect = &.{},
     modal: bool = false,
     cursor: ui.Cursor = .arrow,
-    timer_deadline_ms: ?u64 = null,
+    timer_deadline_ns: ?i64 = null,
+    frame_start: i64 = 0,
     timer_fired: bool = false,
 
     // Pointer state
@@ -1003,6 +1007,14 @@ pub const Window = struct {
     repeat_delay: i32 = 400,
     repeat_evdev: ?u32 = null,
     repeat_deadline_ms: ?u64 = null,
+
+    const Output = struct {
+        name: u32,
+        proxy: *WlProxy,
+        entered: bool = false,
+        hz: u32 = 60,
+        scale: i32 = 1,
+    };
 
     const registry_listener = WlRegistryListener{
         .global = onRegistryGlobal,
@@ -1136,6 +1148,7 @@ pub const Window = struct {
 
     pub fn close(self: *Window) void {
         self.initialized = false;
+        self.mapped = false;
         self.repeat_evdev = null;
         self.repeat_deadline_ms = null;
 
@@ -1161,14 +1174,9 @@ pub const Window = struct {
                 }
                 self.seat = null;
             }
-            if (self.output) |output| {
-                if (api.proxy_get_version(output) >= 3) {
-                    api.marshalDestroy(output, 0); // wl_output.release
-                } else {
-                    api.proxy_destroy(output);
-                }
-                self.output = null;
-            }
+            for (self.outputs.items) |output| releaseOutput(api, output.proxy);
+            self.outputs.deinit(std.heap.c_allocator);
+            self.outputs = .empty;
             if (self.xdg_toplevel) |top| {
                 api.marshalDestroy(top, 0); // xdg_toplevel.destroy
                 self.xdg_toplevel = null;
@@ -1264,6 +1272,35 @@ pub const Window = struct {
         return .{ .left = 0, .right = 0, .native_window_controls = false };
     }
 
+    pub fn refreshRate(self: *const Window) u32 {
+        return self.refresh_hz;
+    }
+
+    pub fn needsInitialPresent(self: *const Window) bool {
+        return self.configured and !self.minimized and !self.seen_surface_enter;
+    }
+    pub fn drawable(self: *const Window) bool {
+        return self.mapped and !self.minimized;
+    }
+
+    pub fn focused(self: *const Window) bool {
+        return self.has_focus;
+    }
+
+    fn setFocused(self: *Window, value: bool) void {
+        if (self.has_focus == value) return;
+        self.has_focus = value;
+        self.send(.{ .focus_change = value });
+    }
+
+    pub fn takeAppearanceChanged(_: *Window) bool {
+        return false;
+    }
+
+    pub fn beginFrame(self: *Window, ts: i64) void {
+        self.frame_start = ts;
+    }
+
     pub fn isMinimized(self: *const Window) bool {
         return self.minimized;
     }
@@ -1278,13 +1315,22 @@ pub const Window = struct {
 
     pub fn setPosition(_: *Window, _: i32, _: i32) void {}
 
+    fn scheduleWakeAt(self: *Window, at: i64) void {
+        self.timer_deadline_ns = @min(self.timer_deadline_ns orelse at, at);
+    }
+
     pub fn scheduleWakeAfterMs(self: *Window, delay_ms: u32) void {
-        const target = tickMs() + @max(1, delay_ms);
-        if (self.timer_deadline_ms) |existing| {
-            if (target < existing) self.timer_deadline_ms = target;
-        } else {
-            self.timer_deadline_ms = target;
-        }
+        self.scheduleWakeAt(now() + @as(i64, @max(1, delay_ms)) * std.time.ns_per_ms);
+    }
+
+    pub fn scheduleFrameWake(self: *Window, delay_sec: f64) void {
+        const start = if (self.frame_start == 0) now() else self.frame_start;
+        self.scheduleWakeAt(start +| ui.wakeTicks(delay_sec, self.frequency));
+    }
+
+    pub fn cancelWake(self: *Window) void {
+        self.timer_deadline_ns = null;
+        self.timer_fired = false;
     }
 
     pub fn takeTimerFired(self: *Window) bool {
@@ -1298,21 +1344,24 @@ pub const Window = struct {
     }
 
     pub fn pump(self: *Window) void {
-        const cur_ms = tickMs();
-        if (self.timer_deadline_ms) |deadline| {
-            if (cur_ms >= deadline) {
-                self.timer_deadline_ms = null;
+        const clock = now();
+        if (self.timer_deadline_ns) |deadline| {
+            if (clock >= deadline) {
+                self.timer_deadline_ns = null;
                 self.timer_fired = true;
                 self.send(.wake);
             }
         }
-        self.pumpKeyRepeat(cur_ms);
+        self.pumpKeyRepeat(@intCast(@divTrunc(clock, std.time.ns_per_ms)));
         if (self.wake.drain()) {
             self.send(.wake);
         }
         if (self.wl) |api| if (self.display) |d| {
             while (api.display_prepare_read(d) != 0) {
-                if (api.display_dispatch_pending(d) < 0) break;
+                if (api.display_dispatch_pending(d) < 0) {
+                    self.send(.close_requested);
+                    return;
+                }
             }
             _ = api.display_flush(d);
             var wl_pfd = [_]std.c.pollfd{.{
@@ -1340,23 +1389,13 @@ pub const Window = struct {
     }
 
     pub fn waitRate(self: *Window, animate: bool, max_hz: u32) bool {
-        var timeout_ms: i32 = -1;
-        if (animate) {
-            const hz = if (max_hz != 0 and max_hz < self.refresh_hz) max_hz else @max(self.refresh_hz, 1);
-            const period: i64 = @divTrunc(self.frequency, @as(i64, hz));
-            const ticks = ui.phaseDelay(now(), 0, period);
-            timeout_ms = @intCast(@max(1, @divTrunc(ticks, 1_000_000)));
+        const frame_due = self.frame_start + ui.framePeriod(self.frequency, self.refresh_hz, max_hz);
+        var deadline = self.timer_deadline_ns;
+        if (animate) deadline = @min(deadline orelse frame_due, frame_due);
+        if (self.repeat_deadline_ms) |repeat_ms| {
+            const repeat_ns: i64 = @intCast(repeat_ms * std.time.ns_per_ms);
+            deadline = @min(deadline orelse repeat_ns, repeat_ns);
         }
-        const cur_ms = tickMs();
-        if (self.timer_deadline_ms) |deadline| {
-            const rem: i32 = if (deadline <= cur_ms) 0 else @intCast(@min(deadline - cur_ms, std.math.maxInt(i32)));
-            if (timeout_ms < 0 or rem < timeout_ms) timeout_ms = rem;
-        }
-        if (self.repeat_deadline_ms) |deadline| {
-            const rem: i32 = if (deadline <= cur_ms) 0 else @intCast(@min(deadline - cur_ms, std.math.maxInt(i32)));
-            if (timeout_ms < 0 or rem < timeout_ms) timeout_ms = rem;
-        }
-
         var fds: [2]std.c.pollfd = undefined;
         var count: usize = 0;
         if (self.wake.read_fd >= 0) {
@@ -1365,12 +1404,13 @@ pub const Window = struct {
         }
         var wl_idx: ?usize = null;
         if (self.wl) |api| if (self.display) |d| {
-            while (api.display_prepare_read(d) != 0) {
-                if (api.display_dispatch_pending(d) < 0) break;
+            if (api.display_prepare_read(d) != 0) {
+                if (api.display_dispatch_pending(d) < 0) self.send(.close_requested);
+                return animate and now() >= frame_due;
             }
             var wl_events: i16 = std.c.POLL.IN;
             if (api.display_flush(d) < 0) {
-                if (std.c._errno().* == @intFromEnum(std.c.E.AGAIN)) {
+                if (std.c._errno().* == @backingInt(std.c.E.AGAIN)) {
                     wl_events |= std.c.POLL.OUT;
                 }
             }
@@ -1379,12 +1419,12 @@ pub const Window = struct {
             count += 1;
         };
 
-        if (count == 0) {
-            if (timeout_ms > 0) sleepMs(@intCast(timeout_ms));
-            return animate;
+        var timeout: std.c.timespec = undefined;
+        if (deadline) |at| {
+            const ns = @max(0, at - now());
+            timeout = .{ .sec = @intCast(@divTrunc(ns, std.time.ns_per_s)), .nsec = @intCast(@mod(ns, std.time.ns_per_s)) };
         }
-
-        const rc = std.c.poll(&fds, @intCast(count), timeout_ms);
+        const rc = std.c.ppoll(&fds, @intCast(count), if (deadline != null) &timeout else null, null);
         if (wl_idx) |idx| {
             const api = self.wl.?;
             const d = self.display.?;
@@ -1402,7 +1442,7 @@ pub const Window = struct {
                 return false;
             }
         }
-        return animate and rc == 0;
+        return animate and now() >= frame_due;
     }
 
     pub fn monitorRefreshRate(self: *const Window) u32 {
@@ -1608,38 +1648,94 @@ pub const Window = struct {
                 self.seat = seat;
                 _ = api.proxy_add_listener(seat, &seat_listener, self);
             }
-        } else if (std.mem.eql(u8, iface_name, "wl_output") and self.output == null) {
+        } else if (std.mem.eql(u8, iface_name, "wl_output")) {
             const ver = WlApi.clampVersion(version, api.iface_output, 4);
             if (api.registryBind(registry, name, api.iface_output, ver)) |out| {
-                self.output = out;
+                self.outputs.append(std.heap.c_allocator, .{ .name = name, .proxy = out }) catch {
+                    releaseOutput(&api, out);
+                    return;
+                };
                 _ = api.proxy_add_listener(out, &output_listener, self);
             }
         }
     }
 
-    fn onRegistryGlobalRemove(_: ?*anyopaque, _: *WlProxy, _: u32) callconv(.c) void {}
+    fn releaseOutput(api: *const WlApi, proxy: *WlProxy) void {
+        if (api.proxy_get_version(proxy) >= 3) api.marshalDestroy(proxy, 0) else api.proxy_destroy(proxy);
+    }
 
-    fn onSurfaceEnter(_: ?*anyopaque, _: *WlProxy, _: *WlProxy) callconv(.c) void {}
-    fn onSurfaceLeave(_: ?*anyopaque, _: *WlProxy, _: *WlProxy) callconv(.c) void {}
+    fn onRegistryGlobalRemove(data: ?*anyopaque, _: *WlProxy, name: u32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        for (self.outputs.items, 0..) |output, i| {
+            if (output.name != name) continue;
+            releaseOutput(&self.wl.?, output.proxy);
+            _ = self.outputs.orderedRemove(i);
+            self.updateOutputs();
+            return;
+        }
+    }
+
+    fn outputFor(self: *Window, proxy: *WlProxy) ?*Output {
+        for (self.outputs.items) |*output| if (output.proxy == proxy) return output;
+        return null;
+    }
+
+    fn updateOutputs(self: *Window) void {
+        var hz: u32 = 0;
+        var scale: i32 = 1;
+        for (self.outputs.items) |output| {
+            if (!output.entered) continue;
+            hz = @max(hz, output.hz);
+            scale = @max(scale, output.scale);
+        }
+        self.mapped = self.configured and hz != 0;
+        if (hz == 0 and self.outputs.items.len != 0) {
+            hz = self.outputs.items[0].hz;
+            scale = self.outputs.items[0].scale;
+        }
+        self.refresh_hz = if (hz != 0) hz else 60;
+        const factor = self.preferred_scale orelse scale;
+        if (factor != self.scale_factor) self.applyScaleFactor(factor, true);
+    }
+
+    fn onSurfaceEnter(data: ?*anyopaque, _: *WlProxy, proxy: *WlProxy) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        const output = self.outputFor(proxy) orelse return;
+        output.entered = true;
+        self.seen_surface_enter = true;
+        self.updateOutputs();
+    }
+    fn onSurfaceLeave(data: ?*anyopaque, _: *WlProxy, proxy: *WlProxy) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        const output = self.outputFor(proxy) orelse return;
+        output.entered = false;
+        self.updateOutputs();
+    }
     fn onSurfacePreferredBufferScale(data: ?*anyopaque, _: *WlProxy, factor: i32) callconv(.c) void {
         const self = fromData(data) orelse return;
-        if (factor > 0) self.applyScaleFactor(factor, true);
+        if (factor > 0) {
+            self.preferred_scale = factor;
+            self.updateOutputs();
+        }
     }
     fn onSurfacePreferredBufferTransform(_: ?*anyopaque, _: *WlProxy, _: u32) callconv(.c) void {}
 
     fn onOutputGeometry(_: ?*anyopaque, _: *WlProxy, _: i32, _: i32, _: i32, _: i32, _: i32, _: [*:0]const u8, _: [*:0]const u8, _: i32) callconv(.c) void {}
-    fn onOutputMode(data: ?*anyopaque, _: *WlProxy, flags: u32, _: i32, _: i32, refresh: i32) callconv(.c) void {
+    fn onOutputMode(data: ?*anyopaque, proxy: *WlProxy, flags: u32, _: i32, _: i32, refresh: i32) callconv(.c) void {
         const self = fromData(data) orelse return;
         if ((flags & wl_output_mode_current) != 0 and refresh > 0) {
-            const hz = @divTrunc(refresh + 500, 1000);
-            if (hz > 1 and hz <= 1000) self.refresh_hz = @intCast(hz);
+            const output = self.outputFor(proxy) orelse return;
+            output.hz = @intCast(std.math.clamp(@divTrunc(@as(i64, refresh) + 500, 1000), 1, 1000));
+            self.updateOutputs();
         }
     }
     fn onOutputDone(_: ?*anyopaque, _: *WlProxy) callconv(.c) void {}
-    fn onOutputScale(data: ?*anyopaque, _: *WlProxy, factor: i32) callconv(.c) void {
+    fn onOutputScale(data: ?*anyopaque, proxy: *WlProxy, factor: i32) callconv(.c) void {
         const self = fromData(data) orelse return;
-        if (factor > 0 and factor != self.scale_factor) {
-            self.applyScaleFactor(factor, true);
+        if (factor > 0) {
+            const output = self.outputFor(proxy) orelse return;
+            output.scale = factor;
+            self.updateOutputs();
         }
     }
     fn onOutputName(_: ?*anyopaque, _: *WlProxy, _: [*:0]const u8) callconv(.c) void {}
@@ -1688,6 +1784,7 @@ pub const Window = struct {
         self.maximized = self.pending_maximized;
         self.fullscreen = self.pending_fullscreen;
         if (self.pending_activated) self.minimized = false;
+        if (self.keyboard == null) self.setFocused(self.pending_activated);
 
         const scale: u32 = @intCast(@max(1, self.scale_factor));
         const next_lw: u32 = if (self.pending_width > 0) @intCast(self.pending_width) else self.logical_width;
@@ -1700,6 +1797,7 @@ pub const Window = struct {
         self.width = next_w;
         self.height = next_h;
         self.configured = true;
+        self.updateOutputs();
 
         var geom = [_]WlArgument{
             .{ .i = 0 },
@@ -1741,6 +1839,9 @@ pub const Window = struct {
             }
         } else {
             self.releaseKeyboard(&api);
+            self.repeat_evdev = null;
+            self.repeat_deadline_ms = null;
+            self.setFocused(self.pending_activated);
         }
     }
 
@@ -1861,20 +1962,18 @@ pub const Window = struct {
 
     fn onKeyboardEnter(data: ?*anyopaque, _: *WlProxy, _: u32, _: ?*WlProxy, _: *WlArray) callconv(.c) void {
         const self = fromData(data) orelse return;
-        self.focused = true;
-        self.send(.{ .focus_change = true });
+        self.setFocused(true);
     }
 
     fn onKeyboardLeave(data: ?*anyopaque, _: *WlProxy, _: u32, _: ?*WlProxy) callconv(.c) void {
         const self = fromData(data) orelse return;
-        self.focused = false;
         self.repeat_evdev = null;
         self.repeat_deadline_ms = null;
         self.mod_shift = false;
         self.mod_ctrl = false;
         self.mod_alt = false;
         self.mod_super = false;
-        self.send(.{ .focus_change = false });
+        self.setFocused(false);
     }
 
     fn onKeyboardKey(data: ?*anyopaque, _: *WlProxy, _: u32, _: u32, key: u32, state: u32) callconv(.c) void {
@@ -1940,6 +2039,53 @@ pub const Window = struct {
         self.repeat_delay = delay;
     }
 };
+
+test "Wayland follows entered outputs, including mode changes and the last leave" {
+    var window: Window = .{ .configured = true };
+    defer window.outputs.deinit(std.testing.allocator);
+    const internal: *WlProxy = @ptrFromInt(1);
+    const external: *WlProxy = @ptrFromInt(2);
+    try window.outputs.appendSlice(std.testing.allocator, &.{
+        .{ .name = 1, .proxy = internal }, .{ .name = 2, .proxy = external },
+    });
+    Window.onOutputMode(&window, internal, wl_output_mode_current, 0, 0, 119880);
+    Window.onOutputMode(&window, external, wl_output_mode_current, 0, 0, 239760);
+    try std.testing.expect(!window.drawable() and window.needsInitialPresent());
+    Window.onSurfaceEnter(&window, internal, internal);
+    try std.testing.expect(window.drawable() and !window.needsInitialPresent());
+    try std.testing.expectEqual(120, window.refreshRate());
+    Window.onSurfaceEnter(&window, internal, external);
+    try std.testing.expectEqual(240, window.refreshRate());
+    Window.onOutputMode(&window, external, wl_output_mode_current, 0, 0, 165000);
+    try std.testing.expectEqual(165, window.refreshRate());
+    Window.onSurfaceLeave(&window, internal, external);
+    try std.testing.expectEqual(120, window.refreshRate());
+    Window.onSurfaceLeave(&window, internal, internal);
+    try std.testing.expect(!window.drawable() and !window.needsInitialPresent());
+}
+
+test "Wayland coalesces sub-millisecond deadlines and parks until a widget wake" {
+    const Probe = struct {
+        fn event(_: *anyopaque, _: ui.Event) void {}
+    };
+    var ctx: u8 = 0;
+    var window: Window = .{ .handler = Probe.event, .context = &ctx, .refresh_hz = 360 };
+    const start = now();
+    window.beginFrame(start);
+    window.scheduleFrameWake(0.004);
+    window.scheduleFrameWake(0.00025);
+    window.scheduleFrameWake(0.003);
+    try std.testing.expectEqual(start + 250_000, window.timer_deadline_ns.?);
+    try std.testing.expect(!window.waitRate(false, 0));
+    window.pump();
+    try std.testing.expect(window.takeTimerFired());
+    try std.testing.expect(!window.takeTimerFired());
+    window.scheduleFrameWake(0.000125);
+    window.cancelWake();
+    try std.testing.expect(window.timer_deadline_ns == null);
+    try std.testing.expect(window.waitRate(true, 0));
+    try std.testing.expect(now() >= start + ui.framePeriod(window.frequency, 360, 0));
+}
 
 test "Wayland key, button, scroll and fixed-point conversions match platform contract" {
     std.testing.refAllDecls(@This());

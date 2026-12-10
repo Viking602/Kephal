@@ -29,6 +29,9 @@ extern "c" fn kephal_macos_window_layer(?*const Handle) ?*anyopaque;
 extern "c" fn kephal_macos_window_size(?*const Handle, *u32, *u32) void;
 extern "c" fn kephal_macos_window_resize(?*Handle, u32, u32) void;
 extern "c" fn kephal_macos_window_caption(?*Handle, u8) void;
+extern "c" fn kephal_macos_window_drawable(?*const Handle) bool;
+extern "c" fn kephal_macos_window_focused(?*const Handle) bool;
+extern "c" fn kephal_macos_window_take_appearance_changed(?*Handle) bool;
 extern "c" fn kephal_macos_window_is_minimized(?*const Handle) bool;
 extern "c" fn kephal_macos_window_is_maximized(?*const Handle) bool;
 extern "c" fn kephal_macos_window_is_fullscreen(?*const Handle) bool;
@@ -40,9 +43,10 @@ extern "c" fn kephal_macos_window_set_cursor(?*Handle, u8) void;
 extern "c" fn kephal_macos_window_set_ime_caret(?*Handle, i32, i32, i32) void;
 extern "c" fn kephal_macos_window_post_wake(?*const Handle) void;
 extern "c" fn kephal_macos_window_pump(?*Handle) void;
-extern "c" fn kephal_macos_window_wait(?*Handle, bool, f64) bool;
+extern "c" fn kephal_macos_window_wait(?*Handle, i64) bool;
 extern "c" fn kephal_macos_window_take_timer_fired(?*Handle) bool;
-extern "c" fn kephal_macos_window_schedule_wake(?*Handle, u32) void;
+extern "c" fn kephal_macos_window_schedule_wake_ns(?*Handle, i64) void;
+extern "c" fn kephal_macos_window_cancel_wake(?*Handle) void;
 extern "c" fn kephal_macos_clipboard_write([*]const u8, usize) bool;
 extern "c" fn kephal_macos_clipboard_read(*usize) ?[*]u8;
 extern "c" fn kephal_macos_select_path(?*Handle, u8, *usize) ?[*]u8;
@@ -190,6 +194,7 @@ pub const Window = struct {
     handle: ?*Handle = null,
     frequency: i64 = 1_000_000_000,
     refresh_hz: u32 = 60,
+    frame_start: i64 = 0,
     dpi: u32 = 96,
     context: *anyopaque = undefined,
     handler: ui.Handler = undefined,
@@ -268,6 +273,21 @@ pub const Window = struct {
         };
     }
 
+    pub fn needsInitialPresent(_: *const Window) bool {
+        return false;
+    }
+    pub fn drawable(self: *const Window) bool {
+        return kephal_macos_window_drawable(self.handle);
+    }
+    pub fn focused(self: *const Window) bool {
+        return kephal_macos_window_focused(self.handle);
+    }
+    pub fn takeAppearanceChanged(self: *Window) bool {
+        return kephal_macos_window_take_appearance_changed(self.handle);
+    }
+    pub fn beginFrame(self: *Window, ts: i64) void {
+        self.frame_start = ts;
+    }
     pub fn isMinimized(self: *const Window) bool {
         return kephal_macos_window_is_minimized(self.handle);
     }
@@ -294,7 +314,17 @@ pub const Window = struct {
     }
 
     pub fn scheduleWakeAfterMs(self: *Window, delay_ms: u32) void {
-        kephal_macos_window_schedule_wake(self.handle, delay_ms);
+        kephal_macos_window_schedule_wake_ns(self.handle, @as(i64, delay_ms) * std.time.ns_per_ms);
+    }
+
+    pub fn scheduleFrameWake(self: *Window, delay_sec: f64) void {
+        const clock = now();
+        const start = if (self.frame_start == 0) clock else self.frame_start;
+        kephal_macos_window_schedule_wake_ns(self.handle, @max(0, (start +| ui.wakeTicks(delay_sec, self.frequency)) - clock));
+    }
+
+    pub fn cancelWake(self: *Window) void {
+        kephal_macos_window_cancel_wake(self.handle);
     }
 
     pub fn takeTimerFired(self: *Window) bool {
@@ -303,6 +333,7 @@ pub const Window = struct {
 
     pub fn pump(self: *Window) void {
         kephal_macos_window_pump(self.handle);
+        self.refresh_hz = self.refreshRate();
     }
 
     pub fn wait(self: *Window, animate: bool) bool {
@@ -310,24 +341,22 @@ pub const Window = struct {
     }
 
     pub fn waitRate(self: *Window, animate: bool, max_hz: u32) bool {
-        var delay_sec: f64 = 0;
-        if (animate) {
-            const hz = if (max_hz != 0 and max_hz < self.refresh_hz) max_hz else @max(self.refresh_hz, 1);
-            const period: i64 = @divTrunc(self.frequency, @as(i64, hz));
-            const ticks = ui.phaseDelay(now(), 0, period);
-            delay_sec = @as(f64, @floatFromInt(ticks)) / @as(f64, @floatFromInt(self.frequency));
-        }
-        return kephal_macos_window_wait(self.handle, animate, delay_sec);
+        const due = self.frame_start + ui.framePeriod(self.frequency, self.refreshRate(), max_hz);
+        return kephal_macos_window_wait(self.handle, if (animate) due else 0);
+    }
+
+    pub fn refreshRate(self: *const Window) u32 {
+        return kephal_macos_window_refresh_hz(self.handle);
     }
 
     pub fn monitorRefreshRate(self: *const Window) u32 {
-        return kephal_macos_window_refresh_hz(self.handle);
+        return self.refreshRate();
     }
 
     pub fn setCursor(self: *Window, shape: ui.Cursor) void {
         if (self.cursor == shape) return;
         self.cursor = shape;
-        kephal_macos_window_set_cursor(self.handle, @intFromEnum(shape));
+        kephal_macos_window_set_cursor(self.handle, @backingInt(shape));
     }
 
     pub fn setImeCaretRect(self: *Window, x: i32, y: i32, h: i32) void {
@@ -403,8 +432,8 @@ pub const Window = struct {
         self.dpi = dpi;
         self.send(.{ .dpi_change = dpi });
     }
-    fn onFocusChange(ptr: *anyopaque, focused: bool) callconv(.c) void {
-        fromCtx(ptr).send(.{ .focus_change = focused });
+    fn onFocusChange(ptr: *anyopaque, is_focused: bool) callconv(.c) void {
+        fromCtx(ptr).send(.{ .focus_change = is_focused });
     }
     fn onFileDrop(ptr: *anyopaque, paths: [*]const [*:0]const u8, count: usize) callconv(.c) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);

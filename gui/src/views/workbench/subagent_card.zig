@@ -6,7 +6,7 @@ const rect = b.rect;
 const A = std.mem.Allocator;
 const V = std.json.Value;
 
-pub const Status = enum { running, completed, failed, interrupted };
+pub const Status = enum { running, waiting, completed, failed, interrupted };
 pub const ChildStep = struct { tool: t.ToolInfo, status: []const u8 };
 pub const SubagentData = struct {
     runtime: []const u8,
@@ -34,7 +34,10 @@ fn statusOf(status: []const u8, live: bool) Status {
     if (b.contains(status, "fail") or b.contains(status, "error") or b.contains(status, "declin")) return .failed;
     if (t.oneOf(status, &.{ "interrupted", "cancelled", "canceled", "shutdown", "stopped" })) return .interrupted;
     if (std.ascii.startsWithIgnoreCase(status, "completed") or t.oneOf(status, &.{ "done", "success", "finished" })) return .completed;
-    if (live) return .running;
+    if (live) {
+        if (t.oneOf(status, &.{ "queued", "ready", "pending", "blocked", "waiting", "human_wait", "awaiting_human", "needs_reconcile" })) return .waiting;
+        return .running;
+    }
     if (t.oneOf(status, &.{ "running", "in_progress", "pendingInit" })) return .interrupted;
     return .completed;
 }
@@ -89,7 +92,7 @@ pub fn parseSubagent(a: A, e: b.p.Entry, live: bool) !SubagentData {
         .role = b.fallback(role, if (t.nameIs(e.Kind, "subagent") and !t.nameIs(e.Title, "subagent")) e.Title else t.preview(prompt)),
         .model = model,
         .effort = effort,
-        .status = statusOf(b.fallback(e.Status, t.string(args, &.{ "status", "state" })), live),
+        .status = statusOf(b.fallback(e.Status, t.string(args, &.{ "status", "state" })), live and e.EndedAt.len == 0),
         .step_count = @max(steps.items.len, t.number(args, &.{ "_stepCount", "step_count", "childCount" })),
         .steps = steps.items,
         .prompt = prompt,
@@ -97,11 +100,61 @@ pub fn parseSubagent(a: A, e: b.p.Entry, live: bool) !SubagentData {
     };
 }
 
+pub const BrandList = struct {
+    ids: [3][]const u8 = @splat(""),
+    len: usize = 0,
+
+    pub fn add(list: *BrandList, runtime: []const u8, unique: bool) void {
+        // canonicalRuntimeId returns stable built-in IDs; parsed event strings belong to the snapshot arena.
+        const id = b.p.canonicalRuntimeId(runtime);
+        if (unique) for (list.ids[0..list.len]) |other| {
+            if (b.same(other, id)) return;
+        };
+        if (list.len == list.ids.len) return;
+        list.ids[list.len] = id;
+        list.len += 1;
+    }
+};
+
+pub fn paintBrand(c: *b.C, runtime: []const u8, area: b.R) !void {
+    if (runtime.len == 0) return b.live_shimmer.paintGlyph(c, .bot, area, c.palette.icon_muted);
+    try c.runtimeBrand(runtime, area, null);
+    c.scene.items.items[c.scene.items.items.len - 1].i.rect = c.pixels(area);
+}
+
+pub fn paintSubagentAvatar(f: *b.Frame, slot: b.R, runtime: []const u8, moving: bool) !void {
+    const c = f.c;
+    if (slot.intersect(c.layer.clip).isEmpty()) return;
+    const center = b.live_shimmer.centered;
+    try c.box(center(slot, 14), 7, c.palette.panel_opaque);
+    try paintBrand(c, runtime, center(slot, 9.5));
+    const ink = c.palette.run_accent;
+    try c.border(center(slot, 15.8), 7.9, @splat(0), b.ui.theme.withAlpha(ink, 0.20), 1.4);
+    const turn: f32 = if (moving and !c.paused() and !c.instant_transition) blk: {
+        if (!c.paused()) c.animate();
+        break :blk @floatCast(@mod(c.workbench_time, 0.9) / 0.9);
+    } else 0;
+    const cx = slot.x + slot.w / 2;
+    const cy = slot.y + slot.h / 2;
+    const angle = turn * 2 * std.math.pi;
+    // A conic gradient confined to a 1.6 DIP border gives the short arc a
+    // continuous angular phase, including at fractional display scales.
+    const outer: f32 = 8.7;
+    try c.scene.conicBorder(c.pixels(center(slot, outer * 2)), outer * c.scale, 1.6 * c.scale, angle, &.{
+        .{ .at = 0, .color = ink },           .{ .at = 0.275, .color = ink },
+        .{ .at = 0.275, .color = @splat(0) }, .{ .at = 1, .color = @splat(0) },
+    });
+    for ([_]f32{ angle, angle + 0.55 * std.math.pi }) |a| {
+        try c.box(rect(cx + 7.9 * @sin(a) - 0.8, cy - 7.9 * @cos(a) - 0.8, 1.6, 1.6), 0.8, ink);
+    }
+}
+
 pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, expanded: *bool) !f32 {
     const c = f.c;
     const data = try parseSubagent(c.temp(), e, live);
     const runtime = b.fallback(data.runtime, f.thread.Runtime);
     const running = data.status == .running;
+    const animated = running and b.isAnimatingRun(f, f.run) and !rect(r.x, r.y, r.w, 40).intersect(c.layer.clip).isEmpty();
     const failed = data.status == .failed;
     const p = c.palette;
     if ((try c.control(key, rect(r.x, r.y, r.w, 40), true)).clicked) {
@@ -130,6 +183,7 @@ pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, expand
     try c.agentTile(runtime, rect(r.x + 9, r.y + 9, 22, 22), running);
     const status = switch (data.status) {
         .running => if (f.s.language == .en) try std.fmt.allocPrint(c.temp(), "Running · {d} {s}", .{ data.step_count, if (data.step_count == 1) "step" else "steps" }) else try std.fmt.allocPrint(c.temp(), "运行中 · {d} 步", .{data.step_count}),
+        .waiting => f.s.tr("Waiting", "等待中"),
         .failed => f.s.tr("Failed", "失败"),
         .completed => f.s.tr("Completed", "已完成"),
         .interrupted => f.s.tr("Interrupted", "已中断"),
@@ -140,10 +194,11 @@ pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, expand
     try c.box(rect(sx, r.y + 9, badge_w, 22), 11, b.ui.theme.withAlpha(ink, 0.13));
     try b.thinking_orb.paintPhase(f, rect(sx + 3, r.y + 11, 18, 18), runtime, switch (data.status) {
         .running => .subagent,
+        .waiting => .waiting,
         .failed => .error_state,
         .completed => .done,
         .interrupted => .interrupted,
-    }, running);
+    }, animated);
     try c.labelWeight(rect(sx + 21, r.y, badge_w - 24, 40), status, 11, .medium, ink, false);
     try c.icon(if (expanded.*) .chevron_up else .chevron_down, rect(r.right() - 19, r.y + 14, 12, 12), p.icon_muted);
     var title_end = sx - 6;
@@ -189,6 +244,8 @@ pub const DrawerState = struct {
     status_filter: StatusFilter = .all,
     expanded: std.AutoHashMapUnmanaged(u64, void) = .empty,
     scroll_y: f32 = 0,
+    slide_serial: ?u64 = null,
+    slide: f32 = 0,
 
     pub fn deinit(self: *DrawerState, a: A) void {
         self.expanded.deinit(a);
@@ -200,6 +257,32 @@ pub fn isSubagentEntry(e: b.p.Entry) bool {
     if (b.same(e.Kind, "subagent")) return true;
     if (!b.same(e.Kind, "tool")) return false;
     return b.contains(e.Title, "subagent") or b.contains(e.Title, "spawn_agent") or b.contains(e.Title, "delegate_task") or b.contains(e.Title, "collab:") or b.same(e.Title, "Agent");
+}
+
+pub fn isAgentWait(title: []const u8) bool {
+    return t.oneOf(title, &.{ "wait", "wait_agent", "waitAgent", "collab:wait" });
+}
+
+pub fn activeTask(task: b.p.Task) bool {
+    return t.oneOf(task.State, &.{ "implementing", "verifying", "reviewing", "running", "in_progress", "active" });
+}
+
+pub fn taskInThread(task: b.p.Task, id: []const u8) bool {
+    return id.len != 0 and (b.same(task.SourceThreadID, id) or b.same(task.TargetThreadID, id) or b.same(task.WorkerThreadID, id));
+}
+
+pub fn hasRunningChild(f: *const b.Frame, run: b.p.Run, entries: []const b.p.Entry) bool {
+    for (entries) |child| {
+        if (b.same(child.RunID, run.ID) and child.EndedAt.len == 0 and isSubagentEntry(child) and !isAgentControl(child) and statusOf(child.Status, true) == .running) return true;
+    }
+    for (f.snap.Tasks orelse &.{}) |task| {
+        if (taskInThread(task, run.ThreadID) and activeTask(task)) return true;
+    }
+    return false;
+}
+
+pub fn isAgentControl(e: b.p.Entry) bool {
+    return b.same(e.Kind, "tool") and (isAgentWait(e.Title) or t.oneOf(e.Title, &.{ "list_agents", "close_agent", "send_input", "taskoutput" }) or isPeerMessage(e));
 }
 
 pub fn isPeerMessage(e: b.p.Entry) bool {
@@ -266,10 +349,34 @@ fn jumpToEntry(f: *b.Frame, entry_index: usize) void {
     }
 }
 
-/// Floating Subagent slide-over drawer rendered inside the workbench stage.
-pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
+const DrawerLayout = struct {
+    panel: b.R,
+    conversation: b.R,
+    bottom: bool,
+};
+
+fn drawerLayout(stage: b.R, island_height: f32, progress: f32) DrawerLayout {
+    const available = stage.w - 652 - 10;
+    if (available >= 340) {
+        const width = @min(412, available);
+        return .{
+            .panel = rect(stage.right() - width * progress, stage.y, width, stage.h),
+            .conversation = rect(stage.x, stage.y, stage.w - (width + 10) * progress, stage.h),
+            .bottom = false,
+        };
+    }
+    const height = std.math.clamp(island_height * 0.42, 200, @max(200, @min(380, island_height - 280)));
+    return .{
+        .panel = rect(stage.x, stage.bottom() - height * progress, stage.w, height),
+        .conversation = rect(stage.x, stage.y, stage.w, @max(0, stage.h - height * progress)),
+        .bottom = true,
+    };
+}
+
+fn drawerProgress(f: *b.Frame) !f32 {
     const c = f.c;
     const d = &f.s.subagent_drawer;
+    if (d.slide_serial == c.serial) return d.slide;
     if (d.open and c.layout.focus_trap == null) {
         for (c.events.items) |ev| {
             if (ev.input == .key and ev.input.key.code == .escape) {
@@ -279,16 +386,24 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
             }
         }
     }
-    const dur: f64 = if (d.open) 0.220 else 0.175;
-    const slide = try c.tween(b.id("subagent.drawer.slide"), if (d.open) 1.0 else 0.0, dur, .softEase);
-    const scrim_a = try c.tweenFade(b.id("subagent.drawer.scrim"), if (d.open) 1.0 else 0.0, dur, .softEase);
-    if (!d.open and slide <= 0.005 and scrim_a <= 0.005) return;
-    if (stage.w < 220 or stage.h < 160) return;
+    d.slide = try c.tween(b.id("subagent.drawer.slide"), if (d.open) 1.0 else 0.0, if (d.open) 0.220 else 0.175, .softEase);
+    d.slide_serial = c.serial;
+    return d.slide;
+}
 
+pub fn conversationRect(f: *b.Frame, stage: b.R) !b.R {
+    return drawerLayout(stage, f.s.stage_rect.h, try drawerProgress(f)).conversation;
+}
+
+pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
+    const c = f.c;
+    const d = &f.s.subagent_drawer;
+    const slide = try drawerProgress(f);
+    if (!d.open and slide <= 0.005) return;
+    if (stage.isEmpty()) return;
+    const layout = drawerLayout(stage, f.s.stage_rect.h, slide);
+    const panel = layout.panel;
     const p = c.palette;
-    const width = @min(410, @max(220, stage.w * 0.48));
-    const drawer_x = stage.right() - width * slide;
-    const panel = rect(drawer_x, stage.y + 4, width - 4, @max(0, stage.h - 8));
 
     try c.pushOverlay(null, false);
     defer c.popOverlay();
@@ -296,21 +411,6 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
 
     try c.scene.pushClip(c.pixels(stage), 13 * c.scale);
     defer c.scene.popClip() catch unreachable;
-
-    // Smooth backdrop scrim fade (0 <-> 1) over the stage; clicking outside dismisses.
-    if (scrim_a > 0.005) {
-        const scrim_col = if (p.dark)
-            b.ui.theme.rgba(0, 0, 0, 0.36 * scrim_a)
-        else
-            b.ui.theme.rgba(12, 16, 28, 0.16 * scrim_a);
-        try c.box(stage, 13, scrim_col);
-        if (d.open) {
-            if ((try c.control(b.id("subagent.drawer.scrim"), stage, true)).clicked) {
-                d.open = false;
-                c.requestFrame();
-            }
-        }
-    }
 
     const panel_first_item = c.scene.items.items.len;
     const panel_first_clip = c.scene.clips.items.len;
@@ -322,8 +422,11 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
     }
 
     try c.region(b.id("subagent.drawer.bg"), panel, false, .default);
-    try b.ui.glass.paintOverlayGlass(c, panel, 14, .popover);
-    try c.scene.pushClip(c.pixels(panel.inset(.all(1))), 13 * c.scale);
+    if (layout.bottom) {
+        try c.box(panel, 0, p.panel_opaque);
+        try c.box(rect(panel.x, panel.y, panel.w, 1), 0, b.ui.theme.withAlpha(b.ui.glass.liquidGlassBorder(p), 0.75));
+    } else try b.ui.glass.paintIslandGlass(c, panel, 14, .right_island);
+    try c.scene.pushClip(c.pixels(panel.inset(.all(1))), if (layout.bottom) 0 else 13 * c.scale);
     defer c.scene.popClip() catch unreachable;
 
     // Header
@@ -491,4 +594,18 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
     const content_h = cy + d.scroll_y - body.y;
     const max_scroll = @max(0, content_h - body.h);
     d.scroll_y = std.math.clamp(d.scroll_y, 0, max_scroll);
+}
+
+test "subagent drawer reserves the conversation and slides by its own size" {
+    const stage = rect(20, 40, 1001, 760);
+    const slide = drawerLayout(stage, 800, 0.5);
+    try std.testing.expect(slide.bottom);
+    try std.testing.expectEqual(@as(f32, 336), slide.panel.h);
+    try std.testing.expectEqual(stage.w, slide.panel.w);
+    try std.testing.expectEqual(stage.bottom() - 168, slide.panel.y);
+    try std.testing.expectEqual(slide.panel.y, slide.conversation.bottom());
+    const dock = drawerLayout(rect(0, 0, 1002, 600), 600, 1);
+    try std.testing.expect(!dock.bottom);
+    try std.testing.expectEqual(@as(f32, 652), dock.conversation.w);
+    try std.testing.expectEqual(@as(f32, 340), dock.panel.w);
 }

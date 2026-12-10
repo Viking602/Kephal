@@ -161,3 +161,60 @@ pub fn firstLine(value: []const u8) []const u8 {
 pub fn fallback(value: []const u8, other: []const u8) []const u8 {
     return if (value.len == 0) other else value;
 }
+
+pub fn pageSegments(c: *C, key: u64, r: Rect, labels: [2][]const u8, icons: ?[2]w.IconId, selected: usize) !usize {
+    try c.border(r, r.h / 2, c.palette.surface, c.palette.border_subtle, 1);
+    const width = (r.w - 7) / 2;
+    var next = selected;
+    var tiles: [2]Rect = undefined;
+    for (&tiles, 0..) |*tile, i| {
+        tile.* = rect(r.x + 2.5 + num(i) * (width + 2), r.y + 2.5, width, r.h - 5);
+        const button_id = w.childId(key, i);
+        const hit = try c.control(button_id, tile.*, true);
+        if (hit.clicked) next = i;
+        for (c.events.items) |e| if (e.target == button_id and e.input == .key and (e.input.key.code == .left or e.input.key.code == .right)) {
+            next = 1 - i;
+            c.layout.focused = w.childId(key, next);
+        };
+    }
+    if (next < tiles.len) {
+        const pill_rect = try c.elasticPill(key, tiles[next], true, 0.14, c.focus_visible);
+        try w.paintLiquidActivePill(c, pill_rect, pill_rect.h / 2, 1);
+    }
+    for (tiles, labels, 0..) |tile, label, i| {
+        const active = next == i;
+        const hovered = c.hovered == w.childId(key, i);
+        if (!active and hovered) try c.box(tile, tile.h / 2, c.palette.surface_hover);
+        const ink = if (active or hovered) c.palette.text else c.palette.text_muted;
+        const weight = if (active) w.numericWeight(600) else w.numericWeight(520);
+        if (icons) |glyphs| {
+            const text_w = (try c.text.measure(label, .{ .px = 11.5 * c.scale, .weight = weight }, 0)).width / c.scale;
+            const x = tile.x + @max(0, (tile.w - text_w - 16) / 2);
+            try c.icon(glyphs[i], rect(x, tile.y + (tile.h - 12) / 2, 12, 12), if (active) c.palette.accent else c.palette.icon_muted);
+            try c.labelWeight(rect(x + 16, tile.y, tile.right() - x - 16, tile.h), label, 11.5, weight, ink, false);
+        } else try c.labelWeight(tile, label, 11, w.numericWeight(570), ink, true);
+    }
+    if (next != selected) c.requestFrame();
+    return next;
+}
+pub const PageReveal = struct {
+    previous: ?usize = null,
+    started: f64 = 0,
+    direction: f32 = 0,
+    pub fn apply(self: *PageReveal, c: *C, index: usize, first: usize, clips: usize, travel: f32) void {
+        if (self.previous != index) {
+            self.direction = if (self.previous) |old| (if (index > old) @as(f32, 1) else -1) else 0;
+            self.previous = index;
+            self.started = c.now;
+        }
+        if (self.direction == 0) return;
+        const t = if (c.paused() or c.instant_transition) 1 else std.math.clamp((c.now - self.started) / 0.190, 0, 1);
+        if (t >= 1) {
+            self.direction = 0;
+            return;
+        }
+        const k: f32 = @floatCast(@import("core").motion.Easing.sample(.softEase, t));
+        c.scene.applyPoseAndOpacity(first, clips, self.direction * travel * (1 - k) * c.scale, 0, 1, 1, 0, 0, k);
+        c.animate();
+    }
+};

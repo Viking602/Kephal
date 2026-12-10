@@ -7,7 +7,6 @@ const sweep_fraction: f32 = 0.62;
 const half_width: f32 = 0.42;
 const floor: f32 = 0.55;
 const settle_duration: f64 = 0.28;
-const shimmer_step_sec: f64 = 0.033;
 
 /// The clock is in seconds and shared by all visible workbench indicators.
 pub fn shimmerPhaseAt(now: f64) f32 {
@@ -27,18 +26,16 @@ pub fn shimmerAlpha(x: f32, center: f32, amount: f32) f32 {
     return resting + (1 - resting) * (0.5 + 0.5 * @cos(std.math.pi * d));
 }
 
-fn paceShimmer(f: *b.Frame, phase: f32, settling: bool) !void {
-    const c = f.c;
-    const delay: f64 = if (settling or phase < sweep_fraction)
-        shimmer_step_sec
-    else
-        @max(0.016, @as(f64, 1.0 - phase) * period_sec);
-    c.scheduleWake(delay);
-    // Keep scheduler registration only for headless test runners (window == null)
-    // where frameRequested() drives test harness stepping.
-    if (c.window == null) {
-        try c.scheduler.register(f.s.motionId(), .workbench, true);
-    }
+pub fn paintTimedIcon(c: *b.C, kind: b.ui.kubai_motion.Kind, r: b.R, time: f64, colors: b.ui.kubai_motion.Colors, opacity: f32, live: bool) !void {
+    const moving = live and !c.paused() and !c.instant_transition;
+    try b.ui.kubai_motion.paintIcon(c, kind, r, time, colors, opacity, moving);
+}
+
+fn maskSample(stops: *const [17]f32, x: f32) f32 {
+    const pos = std.math.clamp(x, 0, 1) * 16;
+    const i: usize = @intFromFloat(pos);
+    if (i == 16) return stops[16];
+    return stops[i] + (stops[i + 1] - stops[i]) * (pos - b.num(i));
 }
 
 pub fn paintShimmerLabel(f: *b.Frame, r: b.R, text: []const u8, px: f32, weight: b.w.FontWeight, base_ink: b.w.Color, highlight_ink: b.w.Color, active: bool) !void {
@@ -55,54 +52,111 @@ pub fn paintShimmerLabelKeyed(f: *b.Frame, key: u64, r: b.R, text: []const u8, p
     try c.scene.pushClip(c.pixels(clip), 0);
     defer c.scene.popClip() catch unreachable;
 
-    const paused = c.scheduler.isPaused(.workbench);
+    const paused = c.paused() or c.instant_transition;
     if (paused) {
-        return c.labelWeight(r, text, px, weight, base_ink, false);
+        return b.composer.drawTnumLabel(c, r, text, px, weight, false, base_ink);
     }
+    _ = highlight_ink;
     const target: f64 = if (active) 1.0 else 0.0;
-    const amount = try c.tween(key, target, settle_duration, .easeInOut);
+    const mem = try c.memory(key);
+    if (mem.tween == null) mem.tween = .init(target, target, 0, .easeInOut);
+    const tw = &mem.tween.?;
+    if (tw.to != target) tw.retarget(target, settle_duration, .easeInOut);
+    if (c.instant_transition or (tw.active and !active and !b.isAnimatingRun(f, f.run))) tw.snap() else _ = tw.step(c.dt);
+    const amount: f32 = @floatCast(tw.value);
 
     if (amount <= 0.002) {
-        return c.labelWeight(r, text, px, weight, base_ink, false);
+        if (tw.active and !c.paused()) c.animate();
+        return b.composer.drawTnumLabel(c, r, text, px, weight, false, base_ink);
     }
 
     const q = c.pixels(r);
-    var layout = try c.text.layoutLines(c.temp(), text, .{ .px = px * c.scale, .weight = weight }, q[2], .none, true);
+    var layout = try c.text.layoutLines(c.temp(), text, .{ .px = px * c.scale, .weight = weight, .tnum = true }, q[2], .none, true);
     defer layout.deinit();
     const first = c.scene.items.items.len;
     try layout.emitGlyphs(c.scene, q[0], q[1] + (q[3] - layout.line_height) / 2, base_ink);
-    const glyphs = c.scene.items.items[first..];
-    if (glyphs.len == 0) return;
-
+    const last = c.scene.items.items.len;
+    if (first == last) return;
     const phase = shimmerPhaseAt(c.workbench_time);
-    try paceShimmer(f, phase, amount < 0.998);
     const center = shimmerCenter(phase);
-    // Reuse the text engine's snapped glyph quads, including fallback faces and ellipsis.
-    for (glyphs) |*glyph| {
-        const bounds = glyph.i.rect;
-        const x = (bounds[0] + bounds[2] * 0.5 - q[0]) / @max(1, layout.metrics.width);
-        const alpha = shimmerAlpha(x, center, amount);
-        const crest = std.math.clamp((alpha - floor) / (1 - floor), 0, 1) * amount;
-        var ink = theme.mix(base_ink, highlight_ink, 0.36 * crest);
-        ink[3] *= alpha;
-        glyph.i.color = ink;
+    if (!c.paused()) c.animate();
+    var stops: [17]f32 = undefined;
+    for (&stops, 0..) |*stop, i| stop.* = shimmerAlpha(b.num(i) / 16, center, amount);
+    if (std.mem.allEqual(f32, &stops, stops[0])) {
+        for (c.scene.items.items[first..last]) |*item| item.i.color[3] *= stops[0];
+        return;
+    }
+    const width = @max(1, layout.metrics.width);
+    // The atlas shader accepts one ink per quad. Sample the 17-stop mask at
+    // device pixel centers, keeping flat parts of each glyph in a single quad.
+    const source = try c.temp().dupe(@TypeOf(c.scene.items.items[0]), c.scene.items.items[first..last]);
+    c.scene.items.shrinkRetainingCapacity(first);
+    for (source) |original| {
+        const bounds = original.i.rect;
+        const x0 = bounds[0];
+        const right = x0 + bounds[2];
+        var x = x0;
+        while (x < right) {
+            const alpha = maskSample(&stops, (x + 0.5 - q[0]) / width);
+            var end = @min(right, @floor(x) + 1);
+            while (end < right and maskSample(&stops, (end + 0.5 - q[0]) / width) == alpha)
+                end = @min(right, end + 1);
+            var slice = original;
+            slice.i.color[3] *= alpha;
+            slice.i.rect[0] = x;
+            slice.i.rect[2] = end - x;
+            const uv = original.i.uv;
+            slice.i.uv[0] = uv[0] + (uv[2] - uv[0]) * ((x - x0) / bounds[2]);
+            slice.i.uv[2] = uv[0] + (uv[2] - uv[0]) * ((end - x0) / bounds[2]);
+            try c.scene.items.append(c.scene.a, slice);
+            x = end;
+        }
     }
 }
 
-pub fn paintActivity(f: *b.Frame, r: b.R, phase: b.ui.kubai_motion.Phase, live: bool) !void {
+pub fn centered(slot: b.R, size: f32) b.R {
+    return b.rect(slot.x + (slot.w - size) / 2, slot.y + (slot.h - size) / 2, size, size);
+}
+
+// Atlas masks have integral pixel dimensions. Keep the destination at its
+// fractional design size; the original atlas damage bounds include 2px padding.
+pub fn paintGlyph(c: *b.C, glyph: b.w.IconId, r: b.R, ink: b.w.Color) !void {
+    if (r.isEmpty()) return;
+    try c.icon(glyph, r, ink);
+    c.scene.items.items[c.scene.items.items.len - 1].i.rect = c.pixels(r);
+}
+
+pub fn breathInk(f: *b.Frame, active: bool) b.w.Color {
     const c = f.c;
+    if (!active or c.paused() or c.instant_transition) return c.palette.run_accent;
+    if (!c.paused()) c.animate();
+    const opacity = 0.62 + 0.38 * (0.5 + 0.5 * @cos(2 * std.math.pi * shimmerPhaseAt(c.workbench_time)));
+    return theme.withAlpha(c.palette.run_accent, opacity);
+}
+
+pub fn paintActivity(f: *b.Frame, slot: b.R, size: f32, glyph: b.w.IconId, live: bool) !void {
+    const c = f.c;
+    const r = centered(slot, size);
     if (r.intersect(c.layer.clip).isEmpty()) return;
-    const motion = b.ui.kubai_motion;
-    if (live and !c.scheduler.reduce_motion) try c.scheduler.register(f.s.motionId(), .workbench, true);
-    const kind = if (phase == .streaming) .loader else motion.kindForPhase(phase);
-    try motion.paintIcon(c, kind, r, c.workbench_time, motion.resolveThemeColors(c.palette, phase), 1, live and !c.scheduler.isPaused(.workbench));
+    const moving = live and !c.paused() and !c.instant_transition;
+    const ink = if (glyph == .clock) c.palette.wait_accent else breathInk(f, moving and glyph != .loader);
+    const first = c.scene.items.items.len;
+    try paintGlyph(c, glyph, r, ink);
+    if (glyph == .loader and moving and c.scene.items.items.len > first) {
+        const angle: f32 = @floatCast(@mod(c.workbench_time, 1.1) * (2 * std.math.pi / 1.1));
+        rotateLast(c, r, angle);
+        if (!c.paused()) c.animate();
+    }
 }
 
 pub fn paintChevron(c: *b.C, r: b.R, progress: f32) !void {
     const first = c.scene.items.items.len;
-    try c.icon(.chevron_right, r, c.palette.icon_muted);
+    try paintGlyph(c, .chevron_right, r, c.palette.icon_muted);
     if (progress == 0 or c.scene.items.items.len == first) return;
-    const angle = progress * (std.math.pi / 2.0);
+    rotateLast(c, r, progress * (std.math.pi / 2.0));
+}
+
+fn rotateLast(c: *b.C, r: b.R, angle: f32) void {
     const cs = @cos(angle);
     const sn = @sin(angle);
     const x = (r.x + r.w / 2) * c.scale;
@@ -130,12 +184,8 @@ pub fn paintPulseDot(f: *b.Frame, center_x: f32, center_y: f32, radius: f32, col
     try c.scene.pushClip(c.pixels(c.layer.clip), 0);
     defer c.scene.popClip() catch unreachable;
     var core = color;
-    if (active and !c.scheduler.isPaused(.workbench)) {
-        if (c.window != null) {
-            c.scheduleWake(shimmer_step_sec);
-        } else {
-            try c.scheduler.register(f.s.motionId(), .workbench, true);
-        }
+    if (active and !c.instant_transition and !c.paused()) {
+        if (!c.paused()) c.animate();
         const phase = shimmerPhaseAt(c.workbench_time);
         const breath = 0.5 + 0.5 * @cos(2 * std.math.pi * phase);
         const outer = radius * (1 + 1.3 * phase);
@@ -155,13 +205,9 @@ pub fn paintSpinningLoader(f: *b.Frame, r: b.R, color: b.w.Color, active: bool) 
     const size = @min(r.w, r.h);
     const x = r.x + r.w / 2;
     const y = r.y + r.h / 2;
-    if (!active or c.scheduler.isPaused(.workbench))
+    if (!active or c.paused() or c.instant_transition)
         return c.icon(.loader, b.rect(x - size / 2, y - size / 2, size, size), color);
-    if (c.window != null) {
-        c.scheduleWake(shimmer_step_sec);
-    } else {
-        try c.scheduler.register(f.s.motionId(), .workbench, true);
-    }
+    if (!c.paused()) c.animate();
     const turn: f32 = @floatCast(@mod(c.workbench_time, 1.1) / 1.1);
     for (0..12) |i| {
         const tail = b.num(i) / 12;

@@ -16,10 +16,21 @@ pub const MarkdownState = struct {
     source_blocks: std.AutoHashMapUnmanaged(u64, void) = .empty,
     details_open: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     mermaid_requested: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    fragments: std.AutoHashMapUnmanaged(u64, *md.Document) = .empty,
     streaming_key: ?u64 = null,
     wake_at: ?*const fn (*b.C, f64) void = null,
 
+    pub fn clearFragments(self: *MarkdownState, allocator: std.mem.Allocator) void {
+        var it = self.fragments.valueIterator();
+        while (it.next()) |ptr| {
+            ptr.*.deinit();
+            allocator.destroy(ptr.*);
+        }
+        self.fragments.clearRetainingCapacity();
+    }
     pub fn deinit(self: *MarkdownState, allocator: std.mem.Allocator) void {
+        self.clearFragments(allocator);
+        self.fragments.deinit(allocator);
         self.source_blocks.deinit(allocator);
         self.details_open.deinit(allocator);
         self.mermaid_requested.deinit(allocator);
@@ -28,6 +39,18 @@ pub const MarkdownState = struct {
 };
 const rect = b.rect;
 const Ink = b.w.Color;
+pub const ProseOptions = struct {
+    reveal: ?*const @import("stream_pacer.zig").StreamReveal = null,
+    offset: usize = 0,
+    projection: ?*const inline_flow.Projection = null,
+    line_height: f32 = 1.64,
+
+    fn bind(opts: ProseOptions, flow: *Flow, start: usize) void {
+        flow.projection = opts.projection;
+        flow.reveal = if (flow.draw) opts.reveal else null;
+        flow.source_cursor = opts.offset + start;
+    }
+};
 
 pub fn isLocalWebPreviewPath(path: []const u8) bool {
     const ext = std.fs.path.extension(path);
@@ -93,12 +116,21 @@ fn fileLabel(c: *b.C, path: []const u8, label: []const u8) ![]const u8 {
     return if (std.mem.startsWith(u8, label, filename) and filename.len > 0) label else b.fallback(filename, label);
 }
 
-fn spans(flow: *Flow, doc: *const md.Document, range: md.Range, size: f32, weight: b.w.FontWeight, prose: Ink) !void {
+fn spans(flow: *Flow, doc: *const md.Document, range: md.Range, size: f32, weight: b.w.FontWeight, prose: Ink, opts: ProseOptions) !void {
     const c = flow.f.c;
     var prev_file: ?md.Text = null;
     for (range.slice(doc.spans), range.start..) |span, index| {
         const url = if (span.url) |ref| doc.text(ref) else null;
         const control = b.w.childId(flow.key, index);
+        if (flow.reveal != null) {
+            if (span.text.buffer == .source) {
+                flow.source_cursor = opts.offset + span.text.range.start;
+            } else {
+                // Joined quote/list lines omit their Markdown prefixes.
+                const from = @min(doc.source.len, flow.source_cursor - opts.offset);
+                if (std.mem.indexOfPos(u8, doc.source, from, doc.text(span.text))) |at| flow.source_cursor = opts.offset + at;
+            }
+        }
         if (span.url) |ref| {
             if (fileTarget(url.?)) |path| {
                 if (prev_file == null or !std.meta.eql(prev_file.?, ref)) {
@@ -170,8 +202,9 @@ fn mermaidLine(flow: *Flow, line: []const u8) !void {
         try flow.run(line[start..i], .{ .mono = true, .tnum = true, .size = 12.5 }, tokenInk(flow.f.c, kind));
     }
 }
-fn codeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []const u8, draw: bool) !f32 {
+fn codeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []const u8, draw: bool, opts: ProseOptions, start: usize) !f32 {
     var flow = Flow.init(f, key, area, 19, draw);
+    opts.bind(&flow, start);
     const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
     var lines = std.mem.splitScalar(u8, src, '\n');
     var ls: syntax.LineState = .{};
@@ -199,7 +232,7 @@ fn alertInk(c: *b.C, alert: md.Alert) Ink {
         .caution => c.palette.fail_accent,
     };
 }
-fn table(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, r: b.R, draw: bool, prose: Ink) !f32 {
+fn table(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, r: b.R, draw: bool, prose: Ink, opts: ProseOptions) !f32 {
     const c = f.c;
     const columns = @max(1, block.alignments.len());
     const width = r.w / b.num(columns);
@@ -208,7 +241,7 @@ fn table(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, r: b.R
     @memset(heights, 32);
     for (cells) |cell| {
         var flow = Flow.init(f, key, rect(0, 0, @max(0, width - 16), 0), 13 * 1.64, false);
-        try spans(&flow, doc, cell.spans, 13, if (cell.header) .semibold else .regular, prose);
+        try spans(&flow, doc, cell.spans, 13, if (cell.header) .semibold else .regular, prose, opts);
         try flow.layout(false);
         heights[cell.row] = @max(heights[cell.row], flow.height + 10);
     }
@@ -232,11 +265,12 @@ fn table(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, r: b.R
             const weight: b.w.FontWeight = if (cell.header) .semibold else .regular;
             var flow = Flow.init(f, key, inner, 13 * 1.64, true);
             flow.alignment = block.alignments.slice(doc.alignments)[cell.column];
+            opts.bind(&flow, cell.text.range.start);
             flow.selection_id = b.w.childId(b.keyId(key, "cell"), index);
             // Only a column narrower than a single glyph needs its own mask.
             if (inner.w < 20) try c.scene.pushClip(c.pixels(col), 0);
             defer if (inner.w < 20) c.scene.popClip() catch unreachable;
-            try spans(&flow, doc, cell.spans, 13, weight, prose);
+            try spans(&flow, doc, cell.spans, 13, weight, prose, opts);
             try flow.layout(false);
             try flow.paint();
         }
@@ -282,15 +316,17 @@ fn languageFile(lang: []const u8) ?[]const u8 {
 
 const CopyTimer = struct {
     fn arm(c: *b.C, state: ?*MarkdownState, until: f64) !void {
-        // Multiple copied blocks share the earliest wake. Its settle frame arms the next one.
-        const timer = try c.memory(b.id("markdown.copy.timer"));
-        const pending: f64 = @bitCast(timer.first);
-        if (pending > c.now and pending <= until) return;
-        timer.first = @bitCast(until);
-        if (state) |s| if (s.wake_at) |wake| return wake(c, until);
-        if (c.window) |w| {
-            w.scheduleWakeAfterMs(@intFromFloat(@max(1.0, @ceil((until - c.now) * 1000) + 1)));
-        }
+        // Feedback expiration is a one-shot state change even under reduced motion.
+        if (c.scheduler.reduce_motion and c.scheduler.window_focused and !(c.layer.motion_layer == .workbench and c.scheduler.modal_occludes_workbench)) {
+            if (c.next_wake_at == 0 or until < c.next_wake_at) c.next_wake_at = until;
+        } else c.scheduleWake(until - c.now);
+        if (state) |s| if (s.wake_at) |wake| {
+            const timer = try c.memory(b.id("markdown.copy.timer"));
+            const pending: f64 = @bitCast(timer.first);
+            if (pending > c.now and pending <= until) return;
+            timer.first = @bitCast(until);
+            wake(c, until);
+        };
     }
 };
 pub fn copyFeedback(c: *b.C, state: ?*MarkdownState, key: u64, clicked: bool) !bool {
@@ -301,6 +337,25 @@ pub fn copyFeedback(c: *b.C, state: ?*MarkdownState, key: u64, clicked: bool) !b
     try CopyTimer.arm(c, state, until);
     return true;
 }
+test "copy feedback coexists with animation and an earlier deadline and expires with reduced motion" {
+    const c = try b.C.init(std.testing.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(160, 80, 1, 1);
+    c.animate();
+    c.scheduleWake(0.5);
+    const earlier = c.next_wake_at;
+    try std.testing.expect(try copyFeedback(c, null, 72, true));
+    try std.testing.expect(c.needsFrame());
+    try std.testing.expectEqual(earlier, c.next_wake_at);
+    c.scheduler.reduce_motion = true;
+    try c.beginFrame(160, 80, 1, 1.1);
+    try std.testing.expect(try copyFeedback(c, null, 72, false));
+    try std.testing.expectEqual(@as(f64, 2.6), c.next_wake_at);
+    try c.beginFrame(160, 80, 1, 2.6);
+    try std.testing.expect(!try copyFeedback(c, null, 72, false));
+    try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
+}
+
 fn activated(c: *b.C, id: u64) bool {
     for (c.events.items) |event| if (event.target == id) switch (event.input) {
         .up => if (event.clicked) return true,
@@ -315,11 +370,13 @@ fn lookupMermaidBitmap(f: *b.Frame, hash: u64, dark: bool) ?[]const u8 {
     return null;
 }
 
-fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area: b.R, draw: bool, state: ?*MarkdownState) !f32 {
+fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area: b.R, draw: bool, state: ?*MarkdownState, opts: ProseOptions) !f32 {
     const c = f.c;
     const lang = doc.text(block.language);
     const src = doc.text(block.raw_code);
-    const body = area.inset(.{ .left = 12, .right = 12, .top = 40 });
+    const light_spring = !block.is_mermaid and !c.palette.dark and c.palette.preset == .spring_missive;
+    const header_h: f32 = if (light_spring) 30 else 33;
+    const body = area.inset(.{ .left = 12, .right = 12, .top = header_h + 7 });
     const diagram_id = b.w.childId(key, b.id("diagram"));
     const source_id = b.w.childId(key, b.id("source"));
     const zoom_id = b.w.childId(key, b.id("zoom"));
@@ -355,19 +412,25 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
     else if (bmp_tex != null)
         bmp_h
     else
-        hybrid_banner_h + try codeBody(f, key, rect(body.x, body.y + hybrid_banner_h, body.w, body.h), src, lang, false);
-    const h = 48 + body_h;
+        hybrid_banner_h + try codeBody(f, key, rect(body.x, body.y + hybrid_banner_h, body.w, body.h), src, lang, false, opts, block.raw_code.range.start);
+    const h = header_h + 15 + body_h;
     if (!draw) return h;
     const card = rect(area.x, area.y, area.w, h);
-    try c.border(card, 10, c.palette.code_bg, c.palette.code_border, 1);
-    try c.scene.pushClip(c.pixels(card), 10 * c.scale);
+    const radius: f32 = if (light_spring) 11 else 10;
+    const q = c.pixels(card);
+    if (light_spring) try c.scene.shadow(.{ q[0], q[1] + 3 * c.scale, q[2], q[3] }, radius * c.scale, b.ui.theme.rgba(36, 42, 53, 0.04), 5 * c.scale, q, false);
+    try c.border(card, radius, c.palette.code_bg, c.palette.code_border, 1);
+    try c.scene.pushClip(c.pixels(card), radius * c.scale);
     defer c.scene.popClip() catch unreachable;
-    const header = rect(card.x + 1, card.y + 1, card.w - 2, 33);
-    try c.box(header, 0, c.palette.surface);
-    try c.box(rect(header.x, header.bottom(), header.w, 1), 0, c.palette.code_border);
+    const header = rect(card.x + 1, card.y + 1, card.w - 2, header_h);
+    if (light_spring) {
+        const qh = c.pixels(header);
+        try c.scene.linearOklab(qh, 0, .{ qh[0], qh[1], qh[0] + qh[2], qh[1] }, &.{ .{ .at = 0, .color = b.ui.theme.hex(0xF8F6F0) }, .{ .at = 1, .color = b.ui.theme.hex(0xF1FAF8) } });
+    } else try c.box(header, 0, c.palette.surface);
+    try c.box(rect(header.x, header.bottom(), header.w, 1), 0, if (light_spring) b.ui.theme.hex(0xECE8DD) else c.palette.code_border);
     const compact = area.w < (if (block.is_mermaid) @as(f32, 310) else 160);
-    const copy_w = if (compact) @as(f32, 30) else 82;
-    const copy = rect(card.right() - copy_w - 6, card.y + 4, copy_w, 26);
+    const copy_w: f32 = if (light_spring) 25 else if (compact) 30 else 82;
+    const copy = rect(card.right() - copy_w - @as(f32, if (light_spring) 10 else 6), card.y + 4, copy_w, if (light_spring) 22 else 26);
     var controls_x = copy.x;
     if (block.is_mermaid) {
         const toggle = rect(@max(header.x, copy.x - 112), card.y + 5, @min(106, @max(0, copy.x - header.x - 6)), 24);
@@ -392,23 +455,26 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
                 } else {
                     f.s.lightbox.openMermaid(src, "Mermaid");
                 }
+                f.s.lightbox.setOpenInput(c.focus_visible);
                 c.requestFrame();
             }
         }
     }
     if (controls_x - header.x > 26) {
-        const icon = rect(card.x + 10, card.y + 9, 16, 16);
-        if (languageFile(lang)) |file| try c.fileIcon(file, icon) else try c.icon(if (block.is_mermaid) .workflow_dag else .code, icon, c.palette.icon_muted);
-        try c.labelStyled(rect(icon.right() + 7, header.y, controls_x - icon.right() - 12, header.h), if (block.is_mermaid) "Mermaid" else b.fallback(lang, f.s.tr("Code", "代码")), .{ .px = 12, .mono = true, .weight = .semibold, .color = c.palette.text_muted });
+        const side: f32 = if (light_spring) 6.5 else 16;
+        const icon = rect(card.x + @as(f32, if (light_spring) 12 else 10), header.y + (header.h - side) / 2, side, side);
+        if (light_spring) try c.box(icon, side / 2, b.ui.theme.hex(0xB8904C)) else if (languageFile(lang)) |file| try c.fileIcon(file, icon) else try c.icon(if (block.is_mermaid) .workflow_dag else .code, icon, c.palette.icon_muted);
+        try c.labelStyled(rect(icon.right() + 7, header.y, controls_x - icon.right() - 12, header.h), if (block.is_mermaid) "Mermaid" else b.fallback(lang, f.s.tr("Code", "代码")), .{ .px = if (light_spring) 11 else 12, .mono = true, .weight = if (light_spring) b.weight(560) else .semibold, .color = c.palette.text_muted });
     }
     const copy_id = b.w.childId(key, b.id("copy"));
     const v = try c.control(copy_id, copy, true);
     if (v.clicked) try f.emit(.{ .copy_text = src });
     const copied = try copyFeedback(c, state, copy_id, v.clicked);
-    if (v.hovered or (v.focused and c.focus_visible)) try c.box(copy, 7, c.palette.surface_hover);
-    const ink = if (copied) c.palette.ok_text else c.palette.text_muted;
-    try c.icon(if (copied) .check else .copy, rect(copy.x + 7, copy.y + 6, 14, 14), ink);
-    if (!compact) try c.labelWeight(rect(copy.x + 27, copy.y, copy.w - 29, copy.h), if (copied) f.s.tr("Copied", "已复制") else f.s.tr("Copy", "复制"), 12, .medium, ink, false);
+    if (v.hovered or (v.focused and c.focus_visible)) try c.box(copy, if (light_spring) 5 else 7, if (light_spring) b.ui.theme.hex(0xEEEBE0) else c.palette.surface_hover);
+    const ink = if (light_spring) b.ui.theme.hex(if (copied) 0x117A6D else 0x60697A) else if (copied) c.palette.ok_text else c.palette.text_muted;
+    const copy_side: f32 = if (light_spring) 11 else 14;
+    try c.icon(if (copied) .check else .copy, rect(copy.x + 7, copy.y + (copy.h - copy_side) / 2, copy_side, copy_side), ink);
+    if (!compact and !light_spring) try c.labelWeight(rect(copy.x + 27, copy.y, copy.w - 29, copy.h), if (copied) f.s.tr("Copied", "已复制") else f.s.tr("Copy", "复制"), 12, .medium, ink, false);
 
     if (diagram) {
         try layout.draw(c, body);
@@ -417,7 +483,10 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
         const hit = try c.control(b.w.childId(key, b.id("mermaid.img")), img_r, true);
         try c.scene.image(c.pixels(img_r), 6 * c.scale, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
         if (hit.clicked) {
-            if (bmp_path) |bp| f.s.lightbox.openImage(bp, "Mermaid");
+            if (bmp_path) |bp| {
+                f.s.lightbox.openImageFrom(bp, "Mermaid", img_r, 6, b.w.childId(key, b.id("mermaid.img")), 0);
+                f.s.lightbox.setOpenInput(c.focus_visible);
+            }
             c.requestFrame();
         }
     } else {
@@ -434,11 +503,11 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
             const msg = try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ mermaid_kind.label(), f.s.tr("Sidecar diagram renderer requested", "已请求侧车渲染器生成图表") });
             try c.label(rect(banner.x + 25, banner.y, @max(0, banner.w - 30), banner.h), msg, 11.5, c.palette.info, false);
         }
-        _ = try codeBody(f, key, rect(body.x, body.y + hybrid_banner_h, body.w, body.h), src, lang, true);
+        _ = try codeBody(f, key, rect(body.x, body.y + hybrid_banner_h, body.w, body.h), src, lang, true, opts, block.raw_code.range.start);
     }
     return h;
 }
-fn callout(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area: b.R, draw: bool, size: f32, prose: Ink) !f32 {
+fn callout(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area: b.R, draw: bool, size: f32, prose: Ink, opts: ProseOptions) !f32 {
     const c = f.c;
     const alert = block.alert.?;
     const ink = alertInk(c, alert);
@@ -450,8 +519,9 @@ fn callout(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area
         .caution => .{ f.s.tr("Caution", "注意"), .shield_alert },
     };
     const body = area.inset(.{ .left = 17, .right = 14, .top = 35 });
-    var flow = Flow.init(f, key, body, size * 1.64, draw);
-    try spans(&flow, doc, block.spans, size, .regular, prose);
+    var flow = Flow.init(f, key, body, size * opts.line_height, draw);
+    opts.bind(&flow, block.source.start);
+    try spans(&flow, doc, block.spans, size, .regular, prose, opts);
     try flow.layout(false);
     const h = if (block.spans.len() == 0) @as(f32, 37) else 35 + flow.height + 10;
     if (draw) {
@@ -622,6 +692,10 @@ fn firstSrcsetUrl(srcset: []const u8) []const u8 {
 /// Rewrites `<picture>` (selecting dark/light `<source>` for `dark`) and `<img>` tags
 /// outside fenced code blocks into standard Markdown `![alt](src)` image syntax.
 pub fn normalizePictureHtml(a: std.mem.Allocator, src: []const u8, dark: bool) ![]const u8 {
+    return normalizePictures(a, src, dark, null);
+}
+
+fn normalizePictures(a: std.mem.Allocator, src: []const u8, dark: bool, mapping: ?*inline_flow.Projection) ![]const u8 {
     if (std.ascii.findIgnoreCase(src, "<picture") == null and std.ascii.findIgnoreCase(src, "<img") == null) return src;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
@@ -678,6 +752,7 @@ pub fn normalizePictureHtml(a: std.mem.Allocator, src: []const u8, dark: bool) !
                     }
                     p = gt + 1;
                 }
+                const start = out.items.len;
                 const chosen = if (dark) b.fallback(dark_src, fallback_src) else b.fallback(light_src, fallback_src);
                 if (chosen.len > 0) {
                     try out.appendSlice(a, "![");
@@ -686,6 +761,7 @@ pub fn normalizePictureHtml(a: std.mem.Allocator, src: []const u8, dark: bool) !
                     try out.appendSlice(a, chosen);
                     try out.append(a, ')');
                 }
+                if (mapping) |m| try m.pictures.append(a, .{ .start = start, .end = out.items.len, .original_start = i, .original_end = i + rel_end + 10 });
                 i += rel_end + 10;
                 continue;
             }
@@ -696,11 +772,13 @@ pub fn normalizePictureHtml(a: std.mem.Allocator, src: []const u8, dark: bool) !
                 const img_src = extractHtmlAttr(tag, "src");
                 const alt_text = extractHtmlAttr(tag, "alt");
                 if (img_src.len > 0) {
+                    const start = out.items.len;
                     try out.appendSlice(a, "![");
                     try out.appendSlice(a, alt_text);
                     try out.appendSlice(a, "](");
                     try out.appendSlice(a, img_src);
                     try out.append(a, ')');
+                    if (mapping) |m| try m.pictures.append(a, .{ .start = start, .end = out.items.len, .original_start = i, .original_end = gt + 1 });
                     i = gt + 1;
                     continue;
                 }
@@ -794,12 +872,34 @@ pub fn splitDetailsSegments(a: std.mem.Allocator, src: []const u8) !?[]const Det
     return try segs.toOwnedSlice(a);
 }
 
-// Preserve the retained incremental document unless a visible rewrite is needed.
-// The frame arena owns any projected document and URLs emitted from it.
-fn displayDocument(f: *b.Frame, key: u64, doc: *const md.Document, state: ?*MarkdownState) !*const md.Document {
+// Projected Markdown and <details> children share the same incremental parser
+// as a normal reply. Stable pointers survive nested projections growing the map.
+fn fragmentDocument(f: *b.Frame, key: u64, source: []const u8, state: ?*MarkdownState) !*md.Document {
+    const a = if (state != null) f.s.allocator else f.c.temp();
+    if (state) |s| {
+        if (s.fragments.get(key)) |doc| {
+            if (std.mem.startsWith(u8, source, doc.source)) {
+                if (source.len > doc.source.len) try doc.feed(source[doc.source.len..]);
+            } else {
+                const next = try md.parse(a, source);
+                doc.deinit();
+                doc.* = next;
+            }
+            return doc;
+        }
+    }
+    const doc = try a.create(md.Document);
+    errdefer a.destroy(doc);
+    doc.* = try md.parse(a, source);
+    errdefer doc.deinit();
+    if (state) |s| try s.fragments.put(a, key, doc);
+    return doc;
+}
+
+fn displayDocument(f: *b.Frame, key: u64, doc: *const md.Document, state: ?*MarkdownState, mapping: ?*inline_flow.Projection) !*const md.Document {
     const a = f.c.temp();
     var src = doc.source;
-    const pic_norm = try normalizePictureHtml(a, src, f.c.palette.dark);
+    const pic_norm = try normalizePictures(a, src, f.c.palette.dark, mapping);
     const rewrote_html = !b.same(pic_norm, src);
     if (rewrote_html) src = pic_norm;
 
@@ -817,11 +917,10 @@ fn displayDocument(f: *b.Frame, key: u64, doc: *const md.Document, state: ?*Mark
     const has_directive = std.ascii.findIgnoreCase(src, ":codex-") != null or std.ascii.findIgnoreCase(src, ":file-citation") != null;
     if (!rewrote_html and !streaming and !has_directive and limit == src.len) return doc;
 
-    const working_doc: *const md.Document = if (rewrote_html) blk: {
-        const tmp = try a.create(md.Document);
-        tmp.* = try md.parse(a, src[0..limit]);
-        break :blk tmp;
-    } else doc;
+    const working_doc = if (rewrote_html)
+        try fragmentDocument(f, b.keyId(key, "picture-projection"), src[0..limit], state)
+    else
+        doc;
     if (!streaming and !has_directive and limit == src.len) return working_doc;
 
     var buf: std.ArrayList(u8) = .empty;
@@ -849,7 +948,9 @@ fn displayDocument(f: *b.Frame, key: u64, doc: *const md.Document, state: ?*Mark
             if (ch == ':' and (i == 0 or (!directiveChar(src[i - 1]) and src[i - 1] != '/' and src[i - 1] != ':'))) {
                 if (try directive(a, src[i..limit], streaming)) |d| {
                     try buf.appendSlice(a, src[copied..i]);
+                    const start = buf.items.len;
                     try buf.appendSlice(a, d.text);
+                    if (mapping) |m| try m.directives.append(a, .{ .start = start, .end = buf.items.len, .original_start = i, .original_end = i + d.len });
                     i += d.len;
                     copied = i;
                     continue;
@@ -873,9 +974,7 @@ fn displayDocument(f: *b.Frame, key: u64, doc: *const md.Document, state: ?*Mark
         try buf.appendSlice(a, src[copied..limit]);
         break :blk buf.items;
     } else src[0..limit];
-    const projected = try a.create(md.Document);
-    projected.* = try md.parse(a, shown);
-    return projected;
+    return fragmentDocument(f, b.keyId(key, "directive-projection"), shown, state);
 }
 
 pub fn paint(f: *b.Frame, key: u64, doc: *const md.Document, r: b.R, draw: bool) !f32 {
@@ -910,66 +1009,117 @@ fn resolveLocalImagePath(f: *b.Frame, url: []const u8) !?[]const u8 {
     return path;
 }
 
-fn paintInlineImageBlock(f: *b.Frame, key: u64, url: []const u8, alt: []const u8, area: b.R, draw: bool) !f32 {
+const InlineImage = struct {
+    path: []const u8,
+    alt: []const u8,
+    link: []const u8,
+    texture: ?b.image_lightbox.Texture = null,
+    box: b.R = .{},
+    radius: f32 = 10,
+    key: u64,
+};
+
+const ThumbnailSize = struct { w: f32, h: f32, radius: f32 };
+fn imageDimensions(w: f32, h: f32, area_w: f32, group: bool) ThumbnailSize {
+    const compact = w <= 260 and h <= 44;
+    const max_w: f32 = if (compact or group) 260 else 480;
+    const max_h: f32 = if (compact) 44 else if (group) 200 else 320;
+    const scale = @min(1, @min(area_w, max_w) / @max(1, w), max_h / @max(1, h));
+    return .{ .w = w * scale, .h = h * scale, .radius = if (compact) 6 else 10 };
+}
+
+fn imageParagraph(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area: b.R, draw: bool) !?f32 {
     const c = f.c;
-    if (!isSafeImageUrl(url)) return 0;
-    const local_path = try resolveLocalImagePath(f, url);
-    if (local_path) |path| {
-        if (f.s.images) |*cache| {
-            if (try cache.get(c, path, .full)) |tex| {
-                const max_w = @min(area.w, 520);
-                const aspect = b.num(tex.original_height) / @max(1, b.num(tex.original_width));
-                var iw = @min(max_w, b.num(tex.original_width));
-                var ih = iw * aspect;
-                if (ih > 320) {
-                    ih = 320;
-                    iw = ih / @max(0.01, aspect);
-                }
-                const box = rect(area.x, area.y, @max(48, iw), @max(48, ih));
-                if (draw) {
-                    const hit = try c.control(key, box, true);
-                    try c.scene.image(c.pixels(box), 8 * c.scale, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
-                    try c.border(box, 8, @splat(0), if (hit.hovered) c.palette.accent else c.palette.border_subtle, 1);
-                    if (hit.hovered) {
-                        const lens = rect(box.x + (box.w - 28) / 2, box.y + (box.h - 28) / 2, 28, 28);
-                        try c.box(lens, 14, .{ 0, 0, 0, 0.56 });
-                        try c.icon(.zoom_in, lens.inset(.all(6)), .{ 1, 1, 1, 1 });
-                    }
-                    if (hit.clicked) {
-                        f.s.lightbox.openImage(path, alt);
-                        c.requestFrame();
-                    }
-                }
-                return box.h;
-            }
+    var images: std.ArrayList(InlineImage) = .empty;
+    for (block.spans.slice(doc.spans), 0..) |span, i| {
+        var alt = doc.text(span.text);
+        var url = if (span.url) |ref| doc.text(ref) else "";
+        var link: []const u8 = "";
+        switch (span.kind) {
+            .image => {},
+            .soft_break, .hard_break => continue,
+            .text => if (std.mem.trim(u8, alt, " \r\n\t").len == 0) continue else return null,
+            .link => {
+                if (!std.mem.startsWith(u8, alt, "![") or !std.mem.endsWith(u8, alt, ")")) return null;
+                const split = std.mem.indexOf(u8, alt, "](") orelse return null;
+                link = url;
+                url = alt[split + 2 .. alt.len - 1];
+                alt = alt[2..split];
+            },
+            else => return null,
         }
+        if (!isSafeImageUrl(url)) return null;
+        const path = (try resolveLocalImagePath(f, url)) orelse url;
+        try images.append(c.temp(), .{ .path = path, .alt = b.fallback(alt, std.fs.path.basename(url)), .link = link, .key = b.w.childId(key, i) });
     }
-    // Safe fallback pill for remote HTTPS images or uncached local images
-    const label = b.fallback(alt, std.fs.path.basename(url));
-    const pill_w = @min(area.w, 34 + try b.textWidth(c, label, 12.5, .medium));
-    const pill = rect(area.x, area.y, pill_w, 28);
-    if (draw) {
-        const hit = try c.control(key, pill, true);
-        try c.border(pill, 8, if (hit.hovered) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
-        try c.icon(.image, rect(pill.x + 8, pill.y + 7, 14, 14), c.palette.accent);
-        try c.labelWeight(rect(pill.x + 26, pill.y, @max(0, pill.w - 32), pill.h), label, 12.5, .medium, c.palette.text, false);
-        if (hit.clicked) {
-            if (local_path) |path| {
-                f.s.lightbox.openImage(path, alt);
-                c.requestFrame();
-            } else {
-                try f.emit(.{ .open_link = url });
-            }
+    if (images.items.len == 0) return null;
+    var x = area.x;
+    var y = area.y + 4;
+    var line_h: f32 = 0;
+    var gallery: std.ArrayList(b.image_lightbox.GalleryItem) = .empty;
+    var clicked: ?usize = null;
+    var row_start: usize = 0;
+    for (images.items, 0..) |*img, i| {
+        if (f.s.images) |*cache| img.texture = try cache.get(c, img.path, .full);
+        const dims: ThumbnailSize = if (img.texture) |tex| imageDimensions(b.num(tex.original_width), b.num(tex.original_height), area.w, images.items.len > 1) else .{ .w = @min(area.w, 38.5 + try b.textWidth(c, img.alt, 12, b.weight(560))), .h = @as(f32, 28), .radius = @as(f32, 8) };
+        if (x > area.x and x + dims.w > area.right()) {
+            for (images.items[row_start..i]) |*prev| prev.box.y += (line_h - prev.box.h) / 2;
+            row_start = i;
+            x = area.x;
+            y += line_h + 8;
+            line_h = 0;
         }
+        img.box = rect(x, y, dims.w, dims.h);
+        img.radius = dims.radius;
+        x += dims.w + 8;
+        line_h = @max(line_h, dims.h);
     }
-    return 28;
+    for (images.items[row_start..]) |*prev| prev.box.y += (line_h - prev.box.h) / 2;
+    if (draw) for (images.items) |img| {
+        const hit = try c.control(img.key, img.box, true);
+        if (img.texture) |tex| {
+            if (f.s.lightbox.open and f.s.lightbox.origin_key == img.key) f.s.lightbox.origin_rect = img.box;
+            if (img.link.len == 0) {
+                if (hit.clicked) clicked = gallery.items.len;
+                try gallery.append(c.temp(), .{ .path = img.path, .title = img.alt, .tile = img.box, .key = img.key, .size = 0, .radius = img.radius });
+            }
+            if (!f.s.lightbox.isOriginHidden(img.key, c.scheduler.reduce_motion)) {
+                const press = try c.tween(b.keyId(img.key, "press"), if (hit.pressed and !c.scheduler.reduce_motion) 1 else 0, 0.14, .easeOut);
+                const box = img.box.inset(.symmetric(img.box.w * 0.02 * press, img.box.h * 0.02 * press));
+                try c.scene.image(c.pixels(box), img.radius * c.scale, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+                if (img.radius > 6) {
+                    try c.border(box, img.radius, @splat(0), c.palette.border_subtle, 1);
+                    if (img.link.len == 0 and hit.hovered and box.w >= 34 and box.h >= 34) {
+                        const zoom = rect(box.right() - 34, box.y + 8, 26, 26);
+                        try c.box(zoom, 7, b.ui.theme.rgba(15, 23, 42, 0.72));
+                        try c.icon(.maximize_2, zoom.inset(.all(6.5)), b.ui.theme.hex(0xffffff));
+                    }
+                }
+            }
+        } else {
+            try c.border(img.box, 8, if (hit.hovered and img.link.len > 0) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
+            try c.icon(if (img.link.len > 0) .external_link else .image, rect(img.box.x + 10, img.box.y + 7.75, 12.5, 12.5), c.palette.icon_muted);
+            try c.labelWeight(rect(img.box.x + 28.5, img.box.y, @max(0, img.box.w - 38.5), 28), img.alt, 12, b.weight(560), c.palette.text, false);
+        }
+        if (hit.clicked and img.link.len > 0) try f.emit(.{ .open_link = img.link });
+    };
+    if (clicked) |idx| try b.image_lightbox.openAttachmentGallery(f, gallery.items, idx);
+    return y - area.y + line_h + 4;
+}
+
+test "Markdown thumbnail bounds preserve aspect and badge radius" {
+    const single = imageDimensions(1000, 500, 600, false);
+    try std.testing.expectEqual(@as(f32, 480), single.w);
+    const group = imageDimensions(500, 1000, 600, true);
+    try std.testing.expectEqual(@as(f32, 200), group.h);
+    try std.testing.expectEqual(@as(f32, 6), imageDimensions(220, 40, 600, true).radius);
 }
 
 pub fn paintWithState(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: bool, state: ?*MarkdownState) !f32 {
-    return paintProse(f, key, raw, r, draw, state, f.s.chat_font_size, f.c.palette.text);
+    return paintProse(f, key, raw, r, draw, state, f.s.chat_font_size, f.c.palette.text, .{});
 }
 
-pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: bool, state: ?*MarkdownState, base: f32, prose: Ink) !f32 {
+pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: bool, state: ?*MarkdownState, base: f32, prose: Ink, opts: ProseOptions) !f32 {
     // Handle collapsible <details>/<summary> GFM blocks cleanly before normal block rendering.
     if (try splitDetailsSegments(f.c.temp(), raw.source)) |segs| {
         const c = f.c;
@@ -977,10 +1127,11 @@ pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: 
         var y: f32 = 0;
         for (segs, 0..) |seg, si| {
             const skey = b.w.childId(b.keyId(key, "details.seg"), si);
+            var sub_opts = opts;
+            if (seg.body.len != 0) sub_opts.offset += @intFromPtr(seg.body.ptr) - @intFromPtr(raw.source.ptr);
             if (!seg.is_details) {
-                const sub = try f.c.temp().create(md.Document);
-                sub.* = try md.parse(f.c.temp(), seg.body);
-                y += try paintBlocks(f, skey, sub, rect(r.x, r.y + y, r.w, 0), draw, state, base, prose);
+                const sub = try fragmentDocument(f, skey, seg.body, state);
+                y += try paintBlocks(f, skey, sub, rect(r.x, r.y + y, r.w, 0), draw, state, base, prose, sub_opts);
             } else {
                 const head_id = b.w.childId(skey, b.id("details"));
                 const mem = try c.memory(head_id);
@@ -994,9 +1145,8 @@ pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: 
                 const header_h: f32 = 34;
                 var body_h: f32 = 0;
                 const sub_doc: ?*md.Document = if (is_open and seg.body.len > 0) blk: {
-                    const sd = try c.temp().create(md.Document);
-                    sd.* = try md.parse(c.temp(), seg.body);
-                    body_h = try paintBlocks(f, b.keyId(skey, "body"), sd, rect(r.x + 14, r.y + y + header_h + 6, @max(1, r.w - 28), 0), false, state, base, prose);
+                    const sd = try fragmentDocument(f, skey, seg.body, state);
+                    body_h = try paintBlocks(f, b.keyId(skey, "body"), sd, rect(r.x + 14, r.y + y + header_h + 6, @max(1, r.w - 28), 0), false, state, base, prose, sub_opts);
                     break :blk sd;
                 } else null;
                 const total_h = header_h + (if (is_open and body_h > 0) body_h + 14 else 0);
@@ -1011,7 +1161,7 @@ pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: 
                     if (is_open) {
                         if (sub_doc) |sd| {
                             try c.box(rect(card.x + 10, card.y + header_h, card.w - 20, 1), 0, c.palette.border_subtle);
-                            _ = try paintBlocks(f, b.keyId(skey, "body"), sd, rect(r.x + 14, r.y + y + header_h + 6, @max(1, r.w - 28), 0), true, state, base, prose);
+                            _ = try paintBlocks(f, b.keyId(skey, "body"), sd, rect(r.x + 14, r.y + y + header_h + 6, @max(1, r.w - 28), 0), true, state, base, prose, sub_opts);
                         }
                     }
                 }
@@ -1020,32 +1170,37 @@ pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: 
         }
         return y;
     }
-    return paintBlocks(f, key, raw, r, draw, state, base, prose);
+    return paintBlocks(f, key, raw, r, draw, state, base, prose, opts);
 }
 
-fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: bool, state: ?*MarkdownState, base: f32, prose: Ink) !f32 {
-    const doc = try displayDocument(f, key, raw, state);
+fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: bool, state: ?*MarkdownState, base: f32, prose: Ink, options: ProseOptions) !f32 {
+    var opts = options;
+    var mapping = inline_flow.Projection{ .base = opts.offset };
+    const doc = try displayDocument(f, key, raw, state, if (draw and opts.reveal != null) &mapping else null);
+    if (mapping.pictures.items.len + mapping.directives.items.len != 0) opts.projection = &mapping;
     const c = f.c;
     const gap = base * 0.55;
     var y: f32 = 0;
     for (doc.blocks, 0..) |block, i| {
         const block_key = b.w.childId(key, i);
         switch (block.kind) {
-            .code_block => y += (try codeCard(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state)) + gap,
-            .alert => y += (try callout(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, base, prose)) + gap,
+            .code_block => y += (try codeCard(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, opts)) + gap,
+            .alert => y += (try callout(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, base, prose, opts)) + gap,
             .thematic_break => {
                 if (draw) try c.box(rect(r.x, r.y + y + 7, r.w, 1), 0, c.palette.border);
                 y += 16;
             },
             .table => {
-                y += try table(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, prose);
+                y += try table(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, prose, opts);
                 y += gap;
             },
             .frontmatter => {
                 for (block.fields.slice(doc.fields), 0..) |field, j| {
                     var flow = Flow.init(f, b.w.childId(block_key, j), rect(r.x, r.y + y, r.w, 0), 20, draw);
+                    opts.bind(&flow, field.key.range.start);
                     try flow.run(doc.text(field.key), .{ .mono = true, .tnum = true, .size = 12.5 }, c.palette.accent);
                     try flow.run("  ", .{}, c.palette.text);
+                    flow.source_cursor = opts.offset + field.value.range.start;
                     try flow.run(doc.text(field.value), .{ .size = 13 }, c.palette.text_muted);
                     try flow.layout(false);
                     try flow.paint();
@@ -1053,19 +1208,10 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                 }
             },
             else => {
-                // Check for standalone inline image paragraph (`![alt](path)` or normalized `<picture>`)
-                const block_spans = block.spans.slice(doc.spans);
-                if (block.kind == .paragraph and block_spans.len == 1 and block_spans[0].kind == .image) {
-                    if (block_spans[0].url) |uref| {
-                        const url = doc.text(uref);
-                        const alt = doc.text(block_spans[0].text);
-                        const ih = try paintInlineImageBlock(f, b.w.childId(block_key, 0), url, alt, rect(r.x, r.y + y, r.w, 0), draw);
-                        if (ih > 0) {
-                            y += ih + gap;
-                            continue;
-                        }
-                    }
-                }
+                if (block.kind == .paragraph) if (try imageParagraph(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw)) |ih| {
+                    y += ih + gap;
+                    continue;
+                };
                 const heading = block.kind == .heading;
                 const list = block.kind == .list_item;
                 const level = std.math.clamp(block.level, 1, 6) - 1;
@@ -1074,8 +1220,9 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                 const depth = if (list) @min(b.num(block.indent_depth) * 18, r.w * 0.4) else 0;
                 const gutter: f32 = if (list) (if (block.ordered and block.task == .none) @as(f32, 22) else 16) else if (block.kind == .blockquote) 15 else 0;
                 const indent = depth + gutter;
-                var flow = Flow.init(f, block_key, rect(r.x + indent, r.y + y, @max(0, r.w - indent), 0), size * 1.64, draw);
-                try spans(&flow, doc, block.spans, size, if (heading) .semibold else .regular, prose);
+                var flow = Flow.init(f, block_key, rect(r.x + indent, r.y + y, @max(0, r.w - indent), 0), size * opts.line_height, draw);
+                opts.bind(&flow, block.source.start);
+                try spans(&flow, doc, block.spans, size, if (!heading) .regular else if (level == 0) b.weight(650) else b.weight(620), prose, opts);
                 try flow.layout(false);
                 if (draw and list) try listMarker(c, block, r.x + depth, flow.first_baseline, size);
                 if (draw and block.kind == .blockquote) try c.box(rect(r.x, r.y + y, 3, flow.height), 1.5, c.palette.border_strong);

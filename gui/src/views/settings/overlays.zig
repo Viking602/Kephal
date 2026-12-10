@@ -88,27 +88,33 @@ fn projects(f: *m.Frame, rows: *std.ArrayList(Entry), query: m.Str) !void {
 
 fn scanDirectoryCache(s: *m.SettingsState, dir_path: m.Str) void {
     const trimmed = std.mem.trim(u8, dir_path, " \t");
-    if (trimmed.len == 0 or trimmed.len > s.picker_dir_cache_path.len) return;
     if (s.picker_dir_cache_len == trimmed.len and std.mem.eql(u8, s.picker_dir_cache_path[0..s.picker_dir_cache_len], trimmed)) return;
-    @memcpy(s.picker_dir_cache_path[0..trimmed.len], trimmed);
-    s.picker_dir_cache_len = trimmed.len;
     for (s.picker_dir_entries.items) |item| s.allocator.free(item);
     s.picker_dir_entries.clearRetainingCapacity();
 
+    s.picker_dir_cache_len = 0;
+    if (trimmed.len == 0 or trimmed.len > s.picker_dir_cache_path.len) return;
+    @memcpy(s.picker_dir_cache_path[0..trimmed.len], trimmed);
+    s.picker_dir_cache_len = trimmed.len;
     const io = std.Io.Threaded.global_single_threaded.io();
+    if (!std.fs.path.isAbsolute(trimmed)) return;
     var dir = std.Io.Dir.openDirAbsolute(io, trimmed, .{ .iterate = true }) catch return;
     defer dir.close(io);
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
         if (entry.kind != .directory) continue;
         if (entry.name.len > 0 and entry.name[0] == '.') continue;
-        if (s.picker_dir_entries.items.len >= 48) break;
         const copy = s.allocator.dupe(u8, entry.name) catch break;
         s.picker_dir_entries.append(s.allocator, copy) catch {
             s.allocator.free(copy);
             break;
         };
     }
+    std.mem.sort([]u8, s.picker_dir_entries.items, {}, struct {
+        fn less(_: void, a: []u8, b: []u8) bool {
+            return std.ascii.lessThanIgnoreCase(a, b);
+        }
+    }.less);
 }
 
 pub fn paintCommandPalette(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState) ![]const m.SettingsAction {
@@ -133,6 +139,7 @@ fn dialogScrimColor(pal: ui.theme.Palette) w.Color {
 }
 fn paint(comptime kind: Kind, c: *w.UiContext, view: w.Rect, s: *m.SettingsState) ![]const m.SettingsAction {
     const state = if (kind == .palette) &s.palette else &s.picker;
+    if (!state.open and c.state.get(w.childId(m.id(if (kind == .palette) "palette.modal" else "picker.modal"), std.math.maxInt(usize) - 2)) == null) return &.{};
     // A palette opened from Settings belongs to its focus scope, even when the
     // caller paints the three entry points consecutively at the workbench root.
     const parent = c.layer;
@@ -156,15 +163,31 @@ fn paint(comptime kind: Kind, c: *w.UiContext, view: w.Rect, s: *m.SettingsState
     const old = c.user_data;
     c.user_data = &f;
     defer c.user_data = old;
-    const size = view.inset(.all(12));
-    var r = l.centered(view, @min(size.w, 660), @min(size.h, if (kind == .picker) 540 else 492));
-    if (kind == .palette) r.y = view.y + @max(8, (view.h - r.h) * 0.32);
+    const top: f32 = if (kind == .palette) 110 else 84;
+    const width = @min(@max(0, view.w - 40), if (kind == .palette) @as(f32, 600) else 560);
+    const q = try s.editor(m.id(if (kind == .picker) "picker.search" else "palette.search"), "", false);
+    var content_height: f32 = 0;
+    if (kind == .palette) {
+        var rows: std.ArrayList(Entry) = .empty;
+        try commands(&f, &rows, std.mem.trim(u8, q.text(), " \t"));
+        const target = 78 + @min(360, @max(54, resultHeight(rows.items)));
+        content_height = try c.tween(m.id("palette.height"), target, 0.18, .easeOutCubic);
+    } else content_height = switch (s.picker_tab) {
+        0 => 94 + 36 + 54 * l.num(@max(1, (try sources(&f, q.text())).len)),
+        1 => 52 + 80 + @min(286, @max(68, l.num(s.picker_dir_entries.items.len) * 34)) + 52,
+        else => 286,
+    };
+    const height = @min(content_height, @max(0, view.h - top - 16));
+    const r = rect(view.x + (view.w - width) / 2, view.y + top, width, height);
     const result = try w.glassModal(c, view, r, .{
         .id = m.id(if (kind == .palette) "palette.modal" else "picker.modal"),
         .open = &state.open,
         .radius = if (kind == .palette) 16 else 14,
         .scrim_color = dialogScrimColor(c.palette),
         .motion = .dialog,
+        .dialog_material = true,
+        .shadow_y = if (kind == .palette) 30 else 16,
+        .shadow_blur = if (kind == .palette) 80 else 40,
         .content = if (kind == .palette) paletteBody else pickerBody,
     });
     if (result.dismissed and f.actions.items.len == 0) try f.emit(if (kind == .palette) .close_palette else .close_project_picker);
@@ -191,11 +214,9 @@ fn pickerImportTab(f: *m.Frame, inner: w.Rect, top: f32) !void {
     const inp_r = rect(inner.x, top + 24, @max(80, inner.w - up_w - browse_w - 12), 34);
     const inp = try w.textInput(c, path_key, inp_r, path_ed, .{ .placeholder = "/path/to/project", .font = .{ .px = 12.5, .mono = true } });
     if (try l.glassButton(c, m.id("picker.import.up"), rect(inp_r.right() + 6, top + 27, up_w, 28), "..", .arrow_up, true)) {
-        const cur = std.mem.trim(u8, path_ed.text(), " \t/");
         if (std.fs.path.dirname(path_ed.text())) |parent_dir| {
-            try path_ed.setText(parent_dir);
-        } else if (cur.len > 0) {
-            try path_ed.setText("/");
+            // setText replaces its backing buffer, so own the substring first.
+            try path_ed.setText(try c.temp().dupe(u8, parent_dir));
         }
         s.picker_dir_scroll.offset = 0;
         c.requestFrame();
@@ -212,27 +233,34 @@ fn pickerImportTab(f: *m.Frame, inner: w.Rect, top: f32) !void {
     const list_r = rect(inner.x, top + 66, inner.w, @max(60, inner.bottom() - (top + 66) - 44));
     try c.border(list_r, 10, c.palette.surface, c.palette.border_subtle, 1 / c.scale);
     const list_in = list_r.inset(.all(6));
-    var pane = try l.Pane.begin(f, list_in, list_in.w, m.id("picker.dir.list"), &s.picker_dir_scroll);
-    defer pane.restore();
-    if (s.picker_dir_entries.items.len == 0) {
-        try pane.note(s.local("No subdirectories found (or enter a full path above).", "未发现子目录（或请在上方输入完整路径）。"));
-    }
-    for (s.picker_dir_entries.items, 0..) |name, i| {
-        const rr = pane.spacedRow(30, 2);
-        if (rr.intersect(pane.view).isEmpty()) continue;
-        const act = try c.control(w.childId(m.id("picker.dir.row"), i), rr, true);
-        if (act.hovered) try c.box(rr, 6, c.palette.surface_hover);
-        try c.icon(.folder, rect(rr.x + 8, rr.y + 7, 15, 15), c.palette.accent);
-        try c.label(rect(rr.x + 30, rr.y, rr.w - 38, 30), name, 13, c.palette.text, false);
-        if (act.clicked) {
-            const sep = if (cur_path.len > 0 and cur_path[cur_path.len - 1] == '/') "" else "/";
-            const next_path = try f.fmt("{s}{s}{s}", .{ cur_path, sep, name });
-            try path_ed.setText(next_path);
-            s.picker_dir_scroll.offset = 0;
-            c.requestFrame();
+    {
+        var pane = try l.Pane.begin(f, list_in, list_in.w, m.id("picker.dir.list"), &s.picker_dir_scroll);
+        defer pane.restore();
+        if (s.picker_dir_entries.items.len == 0) {
+            try pane.note(s.local("No subdirectories found (or enter a full path above).", "未发现子目录（或请在上方输入完整路径）。"));
         }
+        const first_y = pane.y;
+        const entries = s.picker_dir_entries.items;
+        const first = @min(entries.len, @as(usize, @intFromFloat(@max(0, @floor((pane.view.y - first_y) / 34)))));
+        const last = @min(entries.len, first + @as(usize, @intFromFloat(@ceil(pane.view.h / 34))) + 1);
+        pane.y += l.num(first) * 34;
+        for (entries[first..last], first..) |name, i| {
+            const rr = pane.spacedRow(34, 0);
+            if (rr.intersect(pane.view).isEmpty()) continue;
+            const act = try c.control(w.childId(m.id("picker.dir.row"), i), rr, true);
+            if (act.hovered) try c.box(rr, 6, c.palette.surface_hover);
+            try c.icon(.folder, rect(rr.x + 8, rr.y + 7, 15, 15), c.palette.accent);
+            try c.label(rect(rr.x + 30, rr.y, rr.w - 38, 30), name, 13, c.palette.text, false);
+            if (act.clicked) {
+                const next_path = try std.fs.path.join(c.temp(), &.{ cur_path, name });
+                try path_ed.setText(next_path);
+                s.picker_dir_scroll.offset = 0;
+                c.requestFrame();
+            }
+        }
+        if (entries.len > 0) pane.y = first_y + l.num(entries.len) * 34;
+        try pane.finish();
     }
-    try pane.finish();
 
     const submit = try w.button(c, m.id("picker.import.submit"), rect(inner.x, inner.bottom() - 34, inner.w, 34), .{
         .label = s.local("Import folder", "导入此文件夹"),
@@ -290,22 +318,24 @@ fn pickerCreateTab(f: *m.Frame, inner: w.Rect, top: f32) !void {
 fn pickerCloneTab(f: *m.Frame, inner: w.Rect, top: f32) !void {
     const c = f.c;
     const s = f.s;
-    const url_key = m.id("picker.clone.url");
+    const github = s.picker_tab == 4;
+    const url_key = if (github) m.id("picker.github.repo") else m.id("picker.clone.url");
     const dir_key = m.id("picker.clone.dir");
     const default_parent = if (s.data.projects.len > 0) (std.fs.path.dirname(s.data.projects[0].Path) orelse "") else "";
     const url_ed = try s.editor(url_key, "", false);
     const dir_ed = try s.editor(dir_key, default_parent, false);
     if (c.layer.trap != null and c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = url_key;
 
-    try c.labelWeight(rect(inner.x, top, inner.w, 20), s.local("Git repository URL", "Git 仓库地址"), 12.5, .semibold, c.palette.text_muted, false);
-    const url_in = try w.textInput(c, url_key, rect(inner.x, top + 24, inner.w, 36), url_ed, .{ .placeholder = "https://github.com/org/repo.git", .font = .{ .px = 12.5, .mono = true } });
+    try c.labelWeight(rect(inner.x, top, inner.w, 20), if (github) s.local("GitHub repository", "GitHub 仓库") else s.local("Git repository URL", "Git 仓库地址"), 12.5, .semibold, c.palette.text_muted, false);
+    const url_in = try w.textInput(c, url_key, rect(inner.x, top + 24, inner.w, 36), url_ed, .{ .placeholder = if (github) "owner/repository" else "https://github.com/org/repo.git", .font = .{ .px = 12.5, .mono = true } });
 
     try c.labelWeight(rect(inner.x, top + 72, inner.w, 20), s.local("Destination directory (optional)", "目标目录（留空则弹出目录选择器）"), 12.5, .semibold, c.palette.text_muted, false);
     const dir_in = try w.textInput(c, dir_key, rect(inner.x, top + 96, inner.w, 36), dir_ed, .{ .placeholder = "/Users/you/Projects", .font = .{ .px = 12.5, .mono = true } });
 
     try c.label(rect(inner.x, top + 144, inner.w, 20), s.local("Supports HTTPS and SSH Git URLs.", "支持 HTTPS 与 SSH 协议的 Git 仓库地址。"), 12, c.palette.text_muted, false);
 
-    const url_trim = std.mem.trim(u8, url_ed.text(), " \t");
+    const raw = std.mem.trim(u8, url_ed.text(), " \t");
+    const url_trim = if (github and raw.len > 0 and std.mem.indexOf(u8, raw, ":") == null) try f.fmt("https://github.com/{s}.git", .{raw}) else raw;
     const dir_trim = std.mem.trim(u8, dir_ed.text(), " \t");
     const submit = try w.button(c, m.id("picker.clone.submit"), rect(inner.x, inner.bottom() - 34, inner.w, 34), .{
         .label = s.local("Clone repository", "克隆仓库"),
@@ -321,71 +351,108 @@ fn pickerCloneTab(f: *m.Frame, inner: w.Rect, top: f32) !void {
     }
 }
 
+fn groupName(s: *m.SettingsState, e: Entry) m.Str {
+    return switch (e.action.palette_execute) {
+        .command => s.local("Commands", "命令"),
+        .thread => s.tr(.sessions),
+        .tab => s.tr(.settings),
+        .theme => s.tr(.theme),
+    };
+}
+fn resultHeight(entries: []const Entry) f32 {
+    var height: f32 = 0;
+    for (entries, 0..) |entry, i| {
+        if (i == 0 or std.meta.activeTag(entry.action.palette_execute) != std.meta.activeTag(entries[i - 1].action.palette_execute)) height += 23;
+        height += 34;
+    }
+    return height;
+}
+
+const Source = struct { page: u8, title: m.Str, detail: m.Str, icon: w.IconId };
+fn sources(f: *m.Frame, q: m.Str) ![]const Source {
+    const s = f.s;
+    var list: std.ArrayList(Source) = .empty;
+    const all = [_]Source{
+        .{ .page = 1, .title = s.local("Local folder", "本地文件夹"), .detail = s.local("Open an existing folder as a project", "选择已有文件夹作为项目"), .icon = .folder_open },
+        .{ .page = 2, .title = s.local("Create project", "新建项目"), .detail = s.local("Create a new project folder", "创建新的项目文件夹"), .icon = .folder_plus },
+        .{ .page = 3, .title = s.local("Clone Git URL", "克隆 Git 仓库"), .detail = s.local("Clone a repository from its Git URL", "通过 Git URL 克隆仓库"), .icon = .git_branch },
+        .{ .page = 4, .title = "GitHub", .detail = s.local("Open a GitHub repository", "打开 GitHub 仓库"), .icon = .git_branch },
+    };
+    for (all) |src| if (score(src.title, q) != null or score(src.detail, q) != null) try list.append(f.c.temp(), src);
+    return list.items;
+}
+
 fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
     const c = f.c;
     const s = f.s;
     const picker = kind == .picker;
     const state = if (picker) &s.picker else &s.palette;
     const search_id = m.id(if (picker) "picker.search" else "palette.search");
-    const inner = r.inset(.all(16));
-    try c.label(rect(inner.x, inner.y, inner.w - 54, 30), if (picker) s.local("Open project", "打开项目") else s.local("Command palette", "命令面板"), 20, c.palette.text, false);
-    if ((try w.button(c, w.childId(search_id, 1), rect(inner.right() - 49, inner.y, 49, 28), .{ .variant = .ghost, .label = "Esc" })).clicked) {
+    const header = rect(r.x, r.y, r.w, if (picker) 52 else 48);
+    const footer = rect(r.x, r.bottom() - (if (picker) @as(f32, 42) else 30), r.w, if (picker) 42 else 30);
+    const area = rect(r.x + 10, header.bottom(), r.w - 20, footer.y - header.bottom());
+    const inner = rect(area.x, area.y, area.w, footer.bottom() - area.y - 6);
+    try c.box(rect(r.x, header.bottom() - 1, r.w, 1), 0, c.palette.border_subtle);
+    try c.box(rect(r.x, footer.y, r.w, 1), 0, c.palette.border_subtle);
+    const kbd = rect(header.right() - 46, header.y + (header.h - 22) / 2, 32, 22);
+    try w.keycap(c, kbd, "Esc");
+    if ((try c.control(w.childId(search_id, 1), kbd, true)).clicked) {
         state.open = false;
         return;
     }
-
-    var content_top = inner.y + 40;
-    if (picker) {
-        const tabs = [_]m.Str{
-            s.local("Recent", "最近项目"),
-            s.local("Import folder", "导入目录"),
-            s.local("Create new", "新建项目"),
-            s.local("Clone repo", "克隆仓库"),
+    if (picker and s.picker_focus_page != s.picker_tab) {
+        s.picker_focus_page = s.picker_tab;
+        c.layer.initial_focus = switch (s.picker_tab) {
+            1 => m.id("picker.import.path"),
+            2 => m.id("picker.create.name"),
+            3 => m.id("picker.clone.url"),
+            4 => m.id("picker.github.repo"),
+            else => search_id,
         };
-        const pick_tab = try w.segmentedControl(c, m.id("picker.tabs"), rect(inner.x, content_top, inner.w, 32), &tabs, s.picker_tab);
-        if (pick_tab.changed) {
-            s.picker_tab = @intCast(pick_tab.index);
-            c.requestFrame();
-        }
-        content_top += 40;
-        switch (s.picker_tab) {
-            1 => return pickerImportTab(f, inner, content_top),
-            2 => return pickerCreateTab(f, inner, content_top),
-            3 => return pickerCloneTab(f, inner, content_top),
-            else => {},
-        }
     }
-
+    if (picker and s.picker_tab != 0) {
+        const back = rect(header.x + 12, header.y + 12, 28, 28);
+        if ((try c.control(m.id("picker.back"), back, true)).clicked) {
+            s.picker_tab = 0;
+            c.requestFrame();
+            return;
+        }
+        try c.icon(.arrow_left, l.centered(back, 15, 15), c.palette.text);
+        const names = [_]m.Str{ "", s.local("Local folder", "本地文件夹"), s.local("Create project", "新建项目"), s.local("Clone Git URL", "克隆 Git 仓库"), "GitHub" };
+        try c.labelWeight(header.inset(.{ .left = 46, .right = 62 }), names[@min(4, s.picker_tab)], 14, .semibold, c.palette.text, false);
+        const slide = try l.PageSlide.begin(c, m.id("picker.slide"), s.picker_tab, 16, 0.22);
+        defer slide.finish(c);
+        switch (s.picker_tab) {
+            1 => try pickerImportTab(f, inner, area.y + 8),
+            2 => try pickerCreateTab(f, inner, area.y + 8),
+            else => try pickerCloneTab(f, inner, area.y + 8),
+        }
+        return;
+    }
+    try c.icon(.search, rect(header.x + 14, header.y + (header.h - 15) / 2, 15, 15), c.palette.icon_muted);
     const query = try s.editor(search_id, "", false);
     if (c.layer.trap != null and c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = search_id;
-    const input = try w.textInput(c, search_id, rect(inner.x, content_top, inner.w, 38), query, .{ .placeholder = if (picker) s.local("Search projects or paths…", "搜索项目或路径…") else s.local("Search commands, sessions, settings, themes…", "搜索命令、会话、设置、主题…") });
+    const input = try w.textInput(c, search_id, header.inset(.{ .left = 37, .right = 52, .top = 5, .bottom = 5 }), query, .{ .placeholder = if (picker) s.local("Find a project source…", "搜索项目来源…") else s.local("Jump to session or run a command…", "跳转会话或执行命令…"), .borderless = true, .font = .{ .px = 14 } });
     if (input.changed) {
-        state.first = 0;
+        c.requestFrame();
         state.selected = 0;
+        state.first = 0;
+        s.palette_scroll.offset = 0;
     }
-    var rows: std.ArrayList(Entry) = .empty;
     const trimmed = std.mem.trim(u8, query.text(), " \t");
-    if (picker) try projects(f, &rows, trimmed) else try commands(f, &rows, trimmed);
-    const top = content_top + 48;
-    const footer: f32 = if (picker) 84 else 0;
-    const area = rect(inner.x, top, inner.w, @max(0, inner.bottom() - footer - top));
-    const visible = @min(rows.items.len, @as(usize, @intFromFloat(@max(0, @floor(area.h / 42)))));
-    state.selected = @min(state.selected, rows.items.len -| 1);
-    state.first = @min(state.first, rows.items.len - visible);
+    var rows: std.ArrayList(Entry) = .empty;
+    const items = if (picker) try sources(f, trimmed) else &.{};
+    if (!picker) try commands(f, &rows, trimmed);
+    const count = if (picker) items.len else rows.items.len;
+    state.selected = @min(state.selected, count -| 1);
     var execute = false;
+    var keyboard = false;
     for (c.events.items) |e| {
-        if (c.layer.trap == null or c.layer.trap != c.layout.focus_trap or visible == 0) continue;
-        if (e.input == .scroll and area.contains(e.input.scroll.at)) {
-            const delta: usize = @intFromFloat(@max(1, @round(@abs(e.input.scroll.dy) / 42)));
-            state.first = if (e.input.scroll.dy < 0) state.first -| delta else @min(rows.items.len - visible, state.first +| delta);
-            state.selected = std.math.clamp(state.selected, state.first, state.first + visible - 1);
-        }
-        if (e.input != .key) continue;
+        if (c.layer.trap != c.layout.focus_trap or e.input != .key or count == 0) continue;
         switch (e.input.key.code) {
             .up, .down => {
-                state.selected = if (e.input.key.code == .up) (state.selected + rows.items.len - 1) % rows.items.len else (state.selected + 1) % rows.items.len;
-                state.first = std.math.clamp(state.first, state.selected -| (visible - 1), state.selected);
-                _ = c.layout.setFocus(search_id);
+                state.selected = if (e.input.key.code == .up) (state.selected + count - 1) % count else (state.selected + 1) % count;
+                keyboard = true;
             },
             .enter => if (e.target == search_id) {
                 execute = true;
@@ -393,32 +460,113 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
             else => {},
         }
     }
-    if (rows.items.len == 0) try c.label(area, s.local("No matches", "没有匹配结果"), 14, c.palette.text_muted, true);
-    for (rows.items[state.first..][0..visible], 0..) |item, i| {
-        const row = rect(area.x, top + l.num(i) * 42, area.w, 40);
-        const v = try c.control(item.key, row, true);
-        const active = state.first + i == state.selected;
-        try c.border(row, 8, if (active) c.palette.accent_surface else if (v.hovered) c.palette.surface_hover else @splat(0), if (v.focused) c.palette.focus else @splat(0), 1);
-        try c.icon(item.icon, rect(row.x + 10, row.y + 10, 18, 18), if (active) c.palette.accent else c.palette.icon_muted);
-        const detail_w = @min(row.w * 0.45, if (picker) @as(f32, 280) else 130);
-        try c.label(rect(row.x + 38, row.y, row.w - detail_w - 48, row.h), item.label, 14, c.palette.text, false);
-        try c.label(rect(row.right() - detail_w, row.y, detail_w - 6, row.h), item.detail, 12, c.palette.text_muted, false);
-        if (v.clicked) {
-            state.selected = state.first + i;
+    try c.labelWeight(footer.inset(.symmetric(14, 0)), s.local("↑ ↓  Navigate      Enter  Select      Esc  Close", "↑ ↓  导航      Enter  选择      Esc  关闭"), 11, .medium, c.palette.text_subtle, false);
+    if (count == 0) {
+        try c.label(area, s.local("No matches", "没有匹配结果"), 13, c.palette.text_muted, true);
+        if (picker) return;
+    }
+    if (picker) {
+        const slide = try l.PageSlide.begin(c, m.id("picker.slide"), 0, 16, 0.22);
+        defer slide.finish(c);
+        try c.labelWeight(rect(area.x + 8, area.y, area.w - 16, 30), s.local("Sources", "来源"), 12, .medium, c.palette.text_subtle, false);
+        for (items, 0..) |item, i| {
+            const row = rect(area.x, area.y + 30 + l.num(i) * 54, area.w, 52);
+            const hit = try c.control(w.childId(m.id("picker.tabs"), item.page), row, true);
+            if (hit.hovered or i == state.selected) try c.box(row, 8, c.palette.surface_hover);
+            const tile = rect(row.x + 8, row.y + 11, 30, 30);
+            try c.box(tile, 8, c.palette.accent_surface);
+            if (item.page == 4) try c.brandSlug("github", l.centered(tile, 15, 15), c.palette.text) else try c.icon(item.icon, l.centered(tile, 15, 15), c.palette.accent);
+            try c.labelWeight(rect(tile.right() + 10, row.y + 5, row.w - 80, 20), item.title, 13.5, .semibold, c.palette.text, false);
+            try c.label(rect(tile.right() + 10, row.y + 26, row.w - 80, 18), item.detail, 12, c.palette.text_muted, false);
+            try c.icon(.chevron_right, rect(row.right() - 24, row.y + 20, 12, 12), c.palette.icon_muted);
+            if (hit.clicked or (execute and i == state.selected)) {
+                s.picker_tab = item.page;
+                state.selected = 0;
+                c.requestFrame();
+                break;
+            }
+        }
+        return;
+    }
+    if (keyboard) {
+        const bottom = resultHeight(rows.items[0 .. state.selected + 1]);
+        s.palette_scroll.offset = @max(0, @min(bottom - 34, @max(s.palette_scroll.offset, bottom - area.h)));
+    }
+    var pane = try l.Pane.begin(f, area, area.w, m.id("palette.results"), &s.palette_scroll);
+    defer pane.restore();
+    const filter = m.id(trimmed);
+    const changed = s.palette_filter != 0 and s.palette_filter != filter;
+    s.palette_filter = filter;
+    if (changed) {
+        s.palette_filtered_at = c.now;
+        s.palette_exit_count = 0;
+        for (s.palette_rows[0..s.palette_row_count]) |old| {
+            for (rows.items) |entry| {
+                if (entry.key == old.key) break;
+            } else {
+                s.palette_exits[s.palette_exit_count] = old;
+                s.palette_exit_count += 1;
+            }
+        }
+    }
+    const age = c.now - s.palette_filtered_at;
+    if (s.palette_exit_count > 0 and age < 0.065 and !c.paused() and !c.instant_transition) {
+        var all: std.ArrayList(Entry) = .empty;
+        try commands(f, &all, "");
+        for (s.palette_exits[0..s.palette_exit_count]) |old| {
+            for (all.items) |entry| if (entry.key == old.key) {
+                const r0 = rect(pane.body.x, area.y + old.y, pane.body.w, 34);
+                const first = c.scene.items.items.len;
+                const clips = c.scene.clips.items.len;
+                try commandRow(c, entry, r0, false);
+                c.scene.applyPoseAndOpacity(first, clips, 0, 0, 1, 1, 0, 0, @floatCast(1 - age / 0.065));
+                break;
+            };
+        }
+        c.animate();
+    } else s.palette_exit_count = 0;
+    const previous = s.palette_rows;
+    const prior_count = s.palette_row_count;
+    s.palette_row_count = 0;
+    for (rows.items, 0..) |item, i| {
+        if (i == 0 or std.meta.activeTag(item.action.palette_execute) != std.meta.activeTag(rows.items[i - 1].action.palette_execute)) {
+            const group = pane.spacedRow(23, 0);
+            if (!group.intersect(area).isEmpty()) try c.labelWeight(group.inset(.symmetric(8, 0)), groupName(s, item), 10.5, w.numericWeight(650), c.palette.text_subtle, false);
+        }
+        var row = pane.spacedRow(34, 0);
+        if (row.intersect(area).isEmpty()) continue;
+        const mem = try c.memory(w.childId(item.key, m.id("palette.row.motion")));
+        if (changed) {
+            const prior = for (previous[0..prior_count]) |old| {
+                if (old.key == item.key) break area.y + old.y - row.y;
+            } else @as(f32, 6);
+            mem.tween = .init(prior, 0, 0.18, .easeOutCubic);
+        }
+        if (mem.tween) |*tw| {
+            if (c.scheduler.reduce_motion or c.instant_transition) tw.snap() else if (!c.paused() and tw.step(c.dt)) c.animate();
+            row.y += @floatCast(tw.value);
+        }
+        if (s.palette_row_count < s.palette_rows.len) {
+            s.palette_rows[s.palette_row_count] = .{ .key = item.key, .y = row.y - area.y };
+            s.palette_row_count += 1;
+        }
+        const hit = try c.control(item.key, row, true);
+        try commandRow(c, item, row, hit.hovered or state.selected == i);
+        if (hit.clicked) {
+            state.selected = i;
             execute = true;
         }
     }
-    if (picker) {
-        const open = try w.button(c, m.id("picker.open"), rect(inner.x, inner.bottom() - 78, inner.w, 32), .{ .label = s.local("Open", "打开"), .leading = .folder_open, .disabled = rows.items.len == 0 });
-        execute = execute or open.clicked;
-        try advanced.projectButtons(f, rect(inner.x, inner.bottom() - 36, inner.w, 36), m.id("picker.actions"));
-        if (f.actions.items.len != 0) {
-            state.open = false;
-            return;
-        }
-    }
-    if (execute and rows.items.len > 0) {
+    try pane.finish();
+    if (execute) {
         try f.emit(rows.items[state.selected].action);
         state.open = false;
     }
+}
+
+fn commandRow(c: *w.UiContext, item: Entry, row: w.Rect, active: bool) !void {
+    if (active) try c.box(row, 8, c.palette.accent_surface);
+    try c.icon(item.icon, rect(row.x + 8, row.y + 9.5, 15, 15), c.palette.icon_muted);
+    try c.labelWeight(row.inset(.{ .left = 32, .right = row.w * 0.25 }), item.label, 13, w.numericWeight(540), c.palette.text, false);
+    try c.labelStyled(row.inset(.{ .left = row.w * 0.75, .right = 8 }), item.detail, .{ .px = 11, .align_x = .right, .color = c.palette.text_muted });
 }

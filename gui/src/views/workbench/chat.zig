@@ -1,5 +1,6 @@
 const std = @import("std");
 const b = @import("mod.zig");
+const stream = @import("stream_pacer.zig");
 const md = b.rich.markdown;
 const render = @import("markdown_view.zig");
 const ask_card = @import("ask_card.zig");
@@ -11,9 +12,26 @@ const rect = b.rect;
 const w = b.w;
 const Document = struct { doc: md.Document, touched: u64 = 0, revision: ?u64 = null };
 const SizeChange = struct { index: usize, height: f32 };
-const ReplyMeasure = struct { revision: u64, key: u64, width: f32, font_size: f32, scale: f32 };
+const ReplyMeasure = struct { shown: usize, revision: u64, key: u64, width: f32, font_size: f32, scale: f32 };
 const Set = std.AutoHashMapUnmanaged(u64, void);
 const Kind = enum { entry, reasoning, tools, plan, turn };
+const AgentSummary = struct {
+    total: usize = 0,
+    running: usize = 0,
+    failed: usize = 0,
+    brands: agents.BrandList = .{},
+    avatars: agents.BrandList = .{},
+
+    fn add(summary: *AgentSummary, runtime: []const u8, status: agents.Status) void {
+        summary.total += 1;
+        summary.brands.add(runtime, true);
+        if (status == .running) {
+            summary.running += 1;
+            summary.avatars.add(runtime, false);
+        }
+        if (status == .failed) summary.failed += 1;
+    }
+};
 const Segment = struct {
     kind: Kind = .entry,
     start: usize,
@@ -21,9 +39,9 @@ const Segment = struct {
     key: u64,
     calls: usize = 0,
     edits: usize = 0,
+    subagents: AgentSummary = .{},
     notes: usize = 0,
     duration_us: i64 = 0,
-    active_tool: ?usize = null,
     live: bool = false,
     expandable: bool = false,
     omit_avatar: bool = false,
@@ -34,17 +52,29 @@ pub const State = struct {
     inspected: Set = .empty,
     reason_collapsed: Set = .empty,
     show_now: bool = false,
+    tail_key: ?u64 = null,
+    tail_at: f64 = -10,
+    last_tail_paint: f64 = -10,
+    morphs: std.AutoHashMapUnmanaged(u64, TextMorph) = .empty,
     latest: ?usize = null,
+    live_agents: AgentSummary = .{},
+    latest_subagent: ?usize = null,
+    running_task: ?usize = null,
+    latest_tool: ?usize = null,
     run_key: ?u64 = null,
     observed_start: f64 = 0,
     displayed_seconds: i64 = 0,
     usage: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     list: b.core.virtual_list.VirtualList,
+    streams: std.AutoHashMapUnmanaged(u64, stream.StreamPacer) = .empty,
+    reasoning_sources: std.AutoHashMapUnmanaged(u64, struct { revision: u64, bytes: []u8 }) = .empty,
     docs: std.AutoHashMapUnmanaged(u64, Document) = .empty,
     expanded: Set = .empty,
     ask: ask_card.AskState,
     markdown: render.MarkdownState = .{},
     shapes: @import("inline_flow.zig").FrameShapes = .{},
+    // Selection hit tests run until input routing for the next frame.
+    bubble_layouts: std.ArrayList(b.ui.text.Layout) = .empty,
     plan_expanded: Set = .empty,
     latest_plan: ?usize = null,
     dock_expanded: bool = false,
@@ -61,6 +91,7 @@ pub const State = struct {
     thread: ?u64 = null,
     first_seq: ?i64 = null,
     history_slot: bool = false,
+    top_pad: f32 = 0,
     rows_painted: usize = 0,
     measured_reply: ?ReplyMeasure = null,
     // Same-frame correction for rows after a newly wrapped or expanded entry.
@@ -68,6 +99,17 @@ pub const State = struct {
     measurements: std.ArrayList(SizeChange) = .empty,
     // Chat transition animations (thread-switch reveal, incoming arrival fade, disclosure height cache).
     reveal_start: f64 = -10,
+    launch: ?struct {
+        origin: b.R,
+        fingerprint: u64,
+        project: u64,
+        thread: ?u64,
+        last_seq: ?i64,
+        submitted: f64,
+        started: ?f64 = null,
+        entry: ?u64 = null,
+    } = null,
+    header_start: f64 = -10,
     known_seeded: bool = false,
     known_entries: Set = .empty,
     arrival_times: std.AutoHashMapUnmanaged(u64, f64) = .empty,
@@ -78,12 +120,43 @@ pub const State = struct {
         list.setStickToBottom(true);
         return .{ .list = list, .ask = .init(a) };
     }
+    fn prependRows(s: *State, count: usize) !void {
+        // Top padding and the paging control belong to slot zero, even as
+        // measured message rows move down to make room for an older page.
+        const old_first = if (s.list.itemCount() > 0) @max(0, s.list.rowHeight(0) - s.top_pad) else 0;
+        try s.list.prependItems(count);
+        if (s.list.itemCount() > count) {
+            s.list.updateItemHeight(count, if (s.history_slot) s.list.estimated_height else old_first);
+            if (s.history_slot) s.list.updateItemHeight(0, old_first);
+        }
+        s.top_pad = 0;
+    }
     fn clearDiffLists(s: *State) void {
         var it = s.diff_lists.valueIterator();
         while (it.next()) |list| list.deinit();
         s.diff_lists.clearRetainingCapacity();
     }
+    fn releaseBubbleLayouts(s: *State) void {
+        for (s.bubble_layouts.items) |*layout| layout.deinit();
+        s.bubble_layouts.clearRetainingCapacity();
+    }
+    fn clearStreams(s: *State, a: std.mem.Allocator) void {
+        var morphs = s.morphs.valueIterator();
+        while (morphs.next()) |m| {
+            a.free(m.current);
+            if (m.previous) |prev| a.free(prev);
+        }
+        s.morphs.clearRetainingCapacity();
+        s.streams.clearRetainingCapacity();
+        var it = s.reasoning_sources.valueIterator();
+        while (it.next()) |source| a.free(source.bytes);
+        s.reasoning_sources.clearRetainingCapacity();
+    }
     pub fn deinit(s: *State, a: std.mem.Allocator) void {
+        s.clearStreams(a);
+        s.morphs.deinit(a);
+        s.streams.deinit(a);
+        s.reasoning_sources.deinit(a);
         var iter = s.docs.valueIterator();
         while (iter.next()) |d| d.doc.deinit();
         s.docs.deinit(a);
@@ -95,6 +168,8 @@ pub const State = struct {
         s.ask.deinit();
         s.markdown.deinit(a);
         s.shapes.deinit(a);
+        s.releaseBubbleLayouts();
+        s.bubble_layouts.deinit(a);
         s.clearDiffLists();
         s.diff_lists.deinit(a);
         s.navigator.deinit(a);
@@ -116,7 +191,7 @@ fn document(f: *b.Frame, key: u64, text: []const u8) !*md.Document {
     if (!slot.found_existing) slot.value_ptr.* = .{ .doc = md.Document.init(f.s.allocator) };
     const cached = slot.value_ptr;
     cached.touched = f.c.serial;
-    if (cached.revision != f.store.dirty_chat) {
+    if (cached.revision != f.store.dirty_chat or cached.doc.source.len != text.len) {
         if (std.mem.startsWith(u8, text, cached.doc.source)) {
             if (text.len > cached.doc.source.len) try cached.doc.feed(text[cached.doc.source.len..]);
         } else {
@@ -148,45 +223,142 @@ const BubbleText = struct {
     }
 };
 
-fn userBubble(f: *b.Frame, key: u64, r: b.R, bytes: []const u8) !f32 {
+pub fn recordLaunch(f: *b.Frame, input: b.R, text: []const u8) void {
+    const rows = f.store.timeline;
+    f.s.timeline.launch = .{ .origin = input, .fingerprint = b.keyId(0, tools.trim(text)), .project = b.keyId(0, f.project.ID), .thread = if (f.thread.ID.len > 0) b.keyId(0, f.thread.ID) else null, .last_seq = if (rows.len > 0) rows[rows.len - 1].Seq else null, .submitted = f.c.now };
+}
+
+fn paintLaunch(f: *b.Frame, key: u64, e: b.p.Entry, bubble: b.R, first: usize, clip: usize) void {
+    const c = f.c;
+    const launch = if (f.s.timeline.launch) |*l| l else return;
+    if (c.paused() or c.instant_transition or (launch.started == null and c.now - launch.submitted > 1.5)) {
+        f.s.timeline.launch = null;
+        return;
+    }
+    if (launch.entry) |id| {
+        if (key != id) return;
+    } else {
+        if (launch.project != b.keyId(0, f.project.ID) or (launch.thread != null and launch.thread.? != b.keyId(0, f.thread.ID)) or
+            (launch.last_seq != null and e.Seq <= launch.last_seq.?) or launch.fingerprint != b.keyId(0, tools.trim(e.Text))) return;
+        launch.entry = key;
+        launch.started = c.now;
+    }
+    const age = c.now - launch.started.?;
+    const media = if (e.Attachments) |files| files.len != 0 else false;
+    const pose = bubbleLaunchPose(age, media, launch.origin, bubble.bottom()) orelse {
+        f.s.timeline.launch = null;
+        return;
+    };
+    c.scene.applyPoseAndOpacity(first, clip, 0, pose.offset * c.scale, pose.scale, pose.scale, (bubble.x + bubble.w * 0.92) * c.scale, bubble.bottom() * c.scale, pose.opacity);
+    if (!c.paused()) c.animate();
+}
+
+fn bubbleLaunchPose(age: f64, media: bool, origin: b.R, target_bottom: f32) ?struct { offset: f32, scale: f32, opacity: f32 } {
+    const duration: f64 = 0.36;
+    if (age >= duration) {
+        return null;
+    }
+    const u = std.math.clamp(age / duration, 0, 1);
+    const fade: f32 = @floatCast(b.core.motion.Easing.sample(.easeOut, @min(1, age / @as(f64, if (media) 0.14 else 0.11))));
+    const travel: f32 = @floatCast((if (media) b.core.motion.cubicBezier(0.20, 0.96, 0.28, 1) else b.core.motion.cubicBezier(0.22, 1, 0.36, 1)).sample(u));
+    const scale: f32 = @floatCast(0.94 + 0.06 * b.core.motion.cubicBezier(0.16, 1, 0.30, 1).sample(u));
+    const dy = if (origin.w > 4 and origin.h > 4) @max(54, origin.y + @min(16, origin.h * 0.28) - target_bottom) else @as(f32, if (media) 48 else 56);
+    return .{ .offset = dy * (1 - travel), .scale = scale, .opacity = 0.18 + 0.82 * fade };
+}
+
+test "send launch starts at measured composer, fades by media type and settles at 360ms" {
+    const input = rect(200, 500, 290, 32);
+    const start = bubbleLaunchPose(0, false, input, 437).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 71.96), start.offset, 0.01);
+    try std.testing.expectEqual(@as(f32, 0.94), start.scale);
+    try std.testing.expectEqual(@as(f32, 1), bubbleLaunchPose(0.11, false, input, 437).?.opacity);
+    try std.testing.expect(bubbleLaunchPose(0.11, true, input, 437).?.opacity < 1);
+    try std.testing.expect(bubbleLaunchPose(0.36, false, input, 437) == null);
+}
+
+fn bubbleMaterial(c: *b.C, bubble: b.R, radius: f32, tail: f32) !void {
+    const p = c.palette;
+    const q = c.pixels(bubble);
+    const rad = radius * c.scale;
+    const first = c.scene.items.items.len;
+    if (p.glass_level <= 0.005 or !nebulaPalette(p)) {
+        try c.border(bubble, radius, p.message_surface, p.message_border, 1);
+    } else {
+        const t = b.ui.theme;
+        const mono = p.preset == .graphite;
+        const spring = p.preset == .spring_missive;
+        const shadow = if (p.dark) t.rgba(0, 0, 0, 0.30) else if (mono) t.rgba(18, 24, 34, 0.075) else if (spring) t.rgba(22, 88, 82, 0.085) else t.rgba(46, 32, 118, 0.085);
+        try c.scene.shadow(.{ q[0], q[1] + 4 * c.scale, q[2], q[3] }, rad, shadow, 7 * c.scale, q, false);
+        const colors: [3]w.Color = switch (p.preset) {
+            .graphite => if (p.dark)
+                .{ t.rgba(255, 255, 255, 0.095), @splat(0), t.rgba(255, 255, 255, 0.055) }
+            else
+                .{ t.rgba(255, 255, 255, 0.72), @splat(0), t.rgba(236, 241, 244, 0.56) },
+            .spring_missive => if (p.dark)
+                .{ t.rgba(46, 152, 140, 0.20), @splat(0), t.rgba(203, 178, 125, 0.12) }
+            else
+                .{ t.rgba(244, 254, 250, 0.82), t.rgba(228, 247, 241, 0.68), t.rgba(252, 246, 234, 0.64) },
+            .nebula => if (p.dark)
+                .{ t.rgba(139, 92, 246, 0.22), @splat(0), t.rgba(56, 189, 248, 0.13) }
+            else
+                .{ t.rgba(248, 246, 255, 0.84), t.rgba(234, 230, 254, 0.68), t.rgba(228, 244, 254, 0.62) },
+        };
+        const angle = @as(f32, if (mono) 138 else 136) * std.math.pi / 180;
+        const ux = @sin(angle);
+        const uy = -@cos(angle);
+        const half = (@abs(ux) * q[2] + @abs(uy) * q[3]) / 2;
+        const cx = q[0] + q[2] / 2;
+        const cy = q[1] + q[3] / 2;
+        var stops = [_]b.ui.scene.Stop{ .{ .at = 0, .color = colors[0] }, .{ .at = 0.56, .color = colors[1] }, .{ .at = 1, .color = colors[2] } };
+        const n: usize = if (colors[1][3] == 0) 2 else 3;
+        if (n == 2) stops[1] = stops[2];
+        try c.scene.linearOklab(q, rad, .{ cx - ux * half, cy - uy * half, cx + ux * half, cy + uy * half }, stops[0..n]);
+        const rim = if (p.dark) (if (mono) t.rgba(255, 255, 255, 0.15) else if (spring) t.rgba(218, 248, 242, 0.19) else t.rgba(232, 226, 255, 0.19)) else t.rgba(255, 255, 255, if (mono) 0.86 else 0.88);
+        try c.border(bubble, radius, @splat(0), rim, 1);
+    }
+    const tail_px = @min(tail, bubble.h / 2, bubble.w / 2) * c.scale;
+    for (c.scene.items.items[first..]) |*item| item.i.radii[2] = tail_px;
+    if (c.scene.items.items.len > first) c.scene.items.items[c.scene.items.items.len - 1].i.inner[2] = @max(0, tail_px - c.scale);
+    if (p.glass_level > 0.005 and nebulaPalette(p)) try b.ui.glass.paintLiquidGlassBevel(c, bubble, radius, false);
+}
+
+fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry) !f32 {
     const c = f.c;
     const p = c.palette;
-    const max_width = @max(1, r.w * 0.78 - 28);
+    const bytes = tools.trim(entry.Text);
+    const files: []const b.p.Attachment = entry.Attachments orelse &.{};
+    const media = files.len > 0;
+    const only = media and bytes.len == 0;
+    const padx: f32 = if (only) 6 else if (media) 7 else 15;
+    const top: f32 = if (only) 6 else if (media) 7 else 10;
+    const bottom: f32 = if (only) 6 else 10;
+    const inner: f32 = if (media and !only) 6 else 0;
+    const available = @max(1, @min(580, r.w) - 2 * padx);
     const data = try c.temp().create(BubbleText);
-    data.* = .{ .layout = try c.text.layoutLines(c.temp(), bytes, .{ .px = f.s.chat_font_size * c.scale }, max_width * c.scale, .word, false), .scale = c.scale };
-    const met = data.layout.metrics;
-    const w_bubble = @min(r.w * 0.78, met.width / c.scale + 28);
-    const bubble = rect(r.right() - w_bubble, r.y, w_bubble, met.height / c.scale + 18);
-
-    // Liquid-glass subtle gradient + soft shadow (0, 4, 14) + bevel (MyGo v0.2.0).
-    const q = c.pixels(bubble);
-    const rad = 16 * c.scale;
-    try c.scene.shadow(
-        .{ q[0], q[1] + 4 * c.scale, q[2], q[3] },
-        rad,
-        b.ui.theme.rgba(16, 22, 34, if (p.dark) 0.24 else 0.08),
-        7 * c.scale,
-        q,
-        false,
-    );
-    const grad_a = if (p.dark) b.ui.theme.withAlpha(p.message_surface, 0.92) else b.ui.theme.rgba(255, 255, 255, 0.88);
-    const grad_b = if (p.dark) b.ui.theme.withAlpha(b.ui.theme.mix(p.message_surface, p.accent_fill, 0.14), 0.86) else switch (p.preset) {
-        .spring_missive => b.ui.theme.rgba(234, 246, 242, 0.78),
-        .nebula => b.ui.theme.rgba(238, 234, 255, 0.78),
-        .graphite => b.ui.theme.rgba(238, 243, 246, 0.78),
-    };
-    try c.scene.linearOklab(q, rad, .{ q[0], q[1], q[0] + q[2] * 0.72, q[1] + q[3] }, &.{
-        .{ .at = 0, .color = grad_a },
-        .{ .at = 1, .color = grad_b },
-    });
-    try b.ui.glass.paintLiquidGlassBevel(c, bubble, 16, false);
-    try c.border(bubble, 16, @splat(0), b.ui.glass.liquidGlassBorder(p), 1);
-
-    const body = bubble.inset(.symmetric(14, 9));
-    const id = b.keyId(key, "bubble.text");
-    try c.registerSelectable(id, body, bytes, .{ .ctx = data, .hit = BubbleText.hit, .rects = BubbleText.rects });
-    try c.paintSelectionFor(id, p.highlight_bg);
-    try data.layout.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, p.text);
+    try f.s.timeline.bubble_layouts.ensureUnusedCapacity(f.s.allocator, 1);
+    data.* = .{ .layout = try c.text.layoutLines(f.s.allocator, bytes, .{ .px = f.s.chat_font_size * c.scale }, @max(1, available - 2 * inner) * c.scale, .word, false), .scale = c.scale };
+    data.layout.line_height = f.s.chat_font_size * 1.56 * c.scale;
+    f.s.timeline.bubble_layouts.appendAssumeCapacity(data.layout);
+    const text_h = if (bytes.len == 0) 0 else b.num(data.layout.lines.items.len) * data.layout.line_height / c.scale;
+    var media_w: f32 = 0;
+    const att_key = b.keyId(key, "attachments");
+    const media_h = if (media) try attachmentGrid(f, att_key, rect(0, 0, available, 0), files, false, false, &media_w) else 0;
+    const width = @min(580, r.w, @max(media_w, if (bytes.len > 0) data.layout.metrics.width / c.scale + 2 * inner else 0) + 2 * padx);
+    const gap: f32 = if (media and !only) 8 else 0;
+    const bubble = rect(r.right() - width, r.y, width, top + media_h + gap + text_h + bottom);
+    const first = c.scene.items.items.len;
+    const clip = c.scene.clips.items.len;
+    try bubbleMaterial(c, bubble, if (only) 14 else if (media) 16 else if (nebulaPalette(p)) 14 else 18, if (only) 14 else 6);
+    if (media) _ = try attachmentGrid(f, att_key, rect(bubble.x + padx, bubble.y + top, width - 2 * padx, 0), files, false, true, null);
+    if (bytes.len > 0) {
+        const body = rect(bubble.x + padx + inner, bubble.y + top + media_h + gap, @max(1, width - 2 * (padx + inner)), text_h);
+        const id = b.keyId(key, "bubble.text");
+        try c.registerSelectable(id, body, bytes, .{ .ctx = data, .hit = BubbleText.hit, .rects = BubbleText.rects });
+        try c.paintSelectionFor(id, p.highlight_bg);
+        try data.layout.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, p.text);
+    }
+    paintLaunch(f, key, entry, bubble, first, clip);
+    if (bytes.len == 0) return bubble.h;
 
     // Hover-reveal 24x24 copy button floating cleanly underneath (zero layout shift).
     const copy_id = w.childId(key, b.id("user.copy"));
@@ -196,7 +368,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, bytes: []const u8) !f32 {
     if (copy.clicked) try f.emit(.{ .copy_text = bytes });
     const copied = try render.copyFeedback(c, &f.s.timeline.markdown, copy_id, copy.clicked);
     const show = copied or (c.layout.focus_trap == null and hover_zone.contains(c.pointer)) or (c.focus_visible and copy.focused);
-    const op = try c.tweenFade(b.keyId(copy_id, "fade"), if (show) 1 else 0, 0.14, .easeOut);
+    const op = try c.tween(b.keyId(copy_id, "fade"), if (show) 1 else 0, 0.14, .easeOut);
     if (op > 0.01) {
         if (copy.hovered or copy.focused) {
             try c.box(copy_r, 6, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
@@ -215,10 +387,12 @@ fn assistantName(id: []const u8) ?[]const u8 {
     return null;
 }
 
-fn subagent(e: b.p.Entry) bool {
-    if (b.same(e.Kind, "subagent")) return true;
-    if (!b.same(e.Kind, "tool")) return false;
-    return b.contains(e.Title, "subagent") or b.contains(e.Title, "spawn_agent") or b.contains(e.Title, "delegate_task") or b.contains(e.Title, "collab:") or b.same(e.Title, "Agent");
+fn assistantRuntime(f: *const b.Frame, title: []const u8) []const u8 {
+    for ([_][]const u8{ title, f.thread_model.runtime, f.thread.Runtime }) |name| {
+        const rt = b.p.canonicalRuntimeId(name);
+        if (rt.len > 0) return rt;
+    }
+    return "";
 }
 const Status = enum {
     complete,
@@ -374,7 +548,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
             const last = entries[tail.end - 1];
             tail.live = tail.kind == .tools or ((tail.kind == .reasoning or b.same(last.Kind, "assistant")) and Status.from(last, true) == .running and timestamp(last.EndedAt) == null);
             if (tail.live and tail.kind != .tools) s.markdown.streaming_key = tail.key;
-            s.show_now = !tail.live;
+            s.show_now = !tail.live or s.live_collapsed.contains(header.key);
         } else s.show_now = true;
         if (!s.live_collapsed.contains(header.key)) {
             try s.segments.appendSlice(a, body);
@@ -393,6 +567,9 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
         header.calls += g.calls;
         header.edits += g.edits;
         header.notes += g.notes;
+        header.subagents.total += g.subagents.total;
+        header.subagents.failed += g.subagents.failed;
+        for (g.subagents.brands.ids[0..g.subagents.brands.len]) |runtime| header.subagents.brands.add(runtime, true);
         for (entries[g.start..g.end]) |entry| {
             if (timestamp(entry.StartedAt)) |v| first_time = @min(first_time orelse v, v);
             if (timestamp(b.fallback(entry.EndedAt, entry.StartedAt))) |v| last_time = @max(last_time orelse v, v);
@@ -410,12 +587,18 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     for (body, 0..) |g, i| {
         if (!outsideReceipt(entries[g.start], i, first_reply, steered)) header.expandable = true;
     }
-    if (header.expandable or duration > 0) {
+    const has_receipt = header.expandable or duration > 0;
+    var has_avatar = has_receipt;
+    for (body) |*g| {
+        if (!b.same(entries[g.start].Kind, "assistant")) continue;
+        g.omit_avatar = has_avatar;
+        has_avatar = true;
+    }
+    if (has_receipt) {
         try s.segments.append(a, header);
         if (s.expanded.contains(header.key)) for (body, 0..) |g, i| {
             if (!outsideReceipt(entries[g.start], i, first_reply, steered)) try s.segments.append(a, g);
         };
-        if (first_reply < body.len) body[first_reply].omit_avatar = true;
     }
     for (body, 0..) |g, i| if (outsideReceipt(entries[g.start], i, first_reply, steered)) try s.segments.append(a, g);
 }
@@ -433,6 +616,29 @@ fn segments(f: *b.Frame) !usize {
     s.usage.clearRetainingCapacity();
     s.latest_plan = null;
     s.latest = null;
+    s.live_agents = .{};
+    s.latest_subagent = null;
+    s.running_task = null;
+    if (f.run != null) for (f.snap.Tasks orelse &.{}, 0..) |task, i| {
+        const tid = f.store.active_thread;
+        if (!agents.taskInThread(task, tid)) continue;
+        if (!agents.activeTask(task) and !b.same(task.WorkerRunID, f.run.?.ID)) {
+            const run_start = timestamp(b.fallback(f.run.?.StartedAt, f.run.?.CreatedAt)) orelse continue;
+            if ((timestamp(task.CreatedAt) orelse continue) < run_start) continue;
+        }
+        var runtime: []const u8 = "";
+        for (f.snap.Threads orelse &.{}) |th| {
+            if (th.ID.len > 0 and b.same(th.ID, task.WorkerThreadID)) {
+                runtime = th.Runtime;
+                break;
+            }
+        }
+        if (agents.activeTask(task)) {
+            s.live_agents.add(runtime, .running);
+            s.running_task = i;
+        } else s.live_agents.add(runtime, if (b.contains(task.State, "fail")) .failed else .completed);
+    };
+    s.latest_tool = null;
     s.markdown.streaming_key = null;
     var turn_start: ?usize = null;
     var first_active: ?usize = null;
@@ -457,6 +663,7 @@ fn segments(f: *b.Frame) !usize {
     // Older snapshots omit RunID. Limit inference to the current turn or the
     // first identifiable active item when history starts midway through a turn.
     const active_start = turn_start orelse first_active orelse last_work;
+    const oldest = s.first_seq;
     var raw: std.ArrayList(Segment) = .empty;
     var durations: std.StringHashMapUnmanaged(i64) = .empty;
     for (f.snap.Runs orelse &.{}) |run| {
@@ -488,18 +695,31 @@ fn segments(f: *b.Frame) !usize {
         const kind: Kind = if (b.same(e.Kind, "plan") or (info != null and info.?.is_plan_update)) .plan else if (info != null) .tools else if (b.same(e.Kind, "reasoning")) .reasoning else .entry;
         if (kind == .plan and try plans.parsePlan(scratch.allocator(), planEntry(e)) != null) s.latest_plan = i;
         const merge = (kind == .tools or kind == .reasoning) and raw.items.len > group_start and raw.items[raw.items.len - 1].kind == kind;
-        if (!merge) try raw.append(f.c.temp(), .{ .kind = kind, .key = entryKey(f.store.active_thread, e), .start = i, .end = i + 1 });
+        if (!merge) {
+            const continued = run_id.len == 0 and raw.items.len > group_start and b.same(entries[raw.items[raw.items.len - 1].start].Kind, "assistant");
+            try raw.append(f.c.temp(), .{ .kind = kind, .key = entryKey(f.store.active_thread, e), .start = i, .end = i + 1, .omit_avatar = b.same(e.Kind, "assistant") and (active or continued) });
+        }
         const g = &raw.items[raw.items.len - 1];
         g.end = i + 1;
         if (kind == .tools) {
             g.calls += 1;
             if (info.?.category == .edit) g.edits += 1;
             const status = Status.from(e, active);
-            if (status == .running or status == .waiting) g.active_tool = i;
+            const is_agent = info.?.category == .subagent or agents.isSubagentEntry(e);
+            if (is_agent and !agents.isAgentControl(e)) {
+                const agent = try agents.parseSubagent(scratch.allocator(), e, active);
+                g.subagents.add(agent.runtime, agent.status);
+                if (active) {
+                    s.live_agents.add(agent.runtime, agent.status);
+                    if (agent.status == .running) s.latest_subagent = i;
+                }
+            }
+            if (active and !is_agent and e.EndedAt.len == 0 and (status == .running or status == .waiting)) s.latest_tool = i;
         } else if (kind == .reasoning) {
             g.notes += 1;
             g.duration_us += elapsed(e.StartedAt, e.EndedAt);
         }
+        if (active and (kind == .reasoning or b.same(e.Kind, "assistant"))) s.latest_tool = null;
     }
     if (group_run.len > 0) {
         try appendTurn(f, raw.items[group_start..], group_run, group_live, durations.get(group_run) orelse 0);
@@ -520,22 +740,28 @@ fn segments(f: *b.Frame) !usize {
             }
         };
     }
-    if (prepended > 0) try s.list.prependItems(prepended);
+    const tail_key = if (s.show_now and s.latest != null) entryKey(f.store.active_thread, entries[s.latest.?]) else null;
+    if (tail_key != s.tail_key) {
+        s.tail_key = tail_key;
+        s.tail_at = if (s.known_seeded and motionAllowed(f)) f.c.now else -10;
+    }
+    if (prepended > 0) try s.prependRows(prepended);
     s.first_seq = if (entries.len > 0) entries[0].Seq else null;
-    // Track newly arriving rows for 180ms easeOut opacity arrival fade (skipping initial thread load & prepended history).
+    // Seed the initial page. Later inserts fade at their anchored list positions.
     if (!s.known_seeded) {
         for (s.segments.items) |seg| try s.known_entries.put(f.s.allocator, seg.key, {});
-        s.known_seeded = true;
+        s.known_seeded = entries.len != 0 or f.snap.Timeline != null or f.store.timeline_cutoff != 0;
     } else {
-        for (s.segments.items, 0..) |seg, idx| {
+        for (s.segments.items) |seg| {
             if (!s.known_entries.contains(seg.key)) {
                 try s.known_entries.put(f.s.allocator, seg.key, {});
-                if (idx >= prepended and !f.c.instant_transition and !f.c.scheduler.reduce_motion) {
+                if (motionAllowed(f) and (oldest == null or seg.start >= entries.len or entries[seg.start].Seq >= oldest.?)) {
                     try s.arrival_times.put(f.s.allocator, seg.key, f.c.now);
                 }
             }
         }
     }
+    for (raw.items) |seg| try s.known_entries.put(f.s.allocator, seg.key, {});
     return prepended;
 }
 
@@ -559,11 +785,8 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, path: []const u8) !f32 {
         try c.box(rect(r.x, r.y, r.w, height), 6, c.palette.code_bg);
         try layout.emitGlyphs(c.scene, (r.x + 8) * c.scale, (r.y + 4) * c.scale, c.palette.text);
     } else for (files, 0..) |file, i| {
-        if (files.len > 1) {
-            try c.labelStyled(rect(r.x + 4, r.y + height, r.w - 8, 20), file.path, .{ .px = 11.5, .mono = true, .color = c.palette.text_muted });
-            height += 20;
-        }
-        height += try diffs.paintInlineDiffForPath(f, w.childId(key, i), rect(r.x, r.y + height, r.w, 0), file.path, file.diff, 32);
+        if (i > 0) height += 8;
+        height += try diffs.paintFile(f, w.childId(key, i), rect(r.x, r.y + height, r.w, 0), file, 32);
     }
     if (e.ExitCode) |code| {
         const label = try std.fmt.allocPrint(c.temp(), "{s} {d}", .{ f.s.tr("Exit", "退出码"), code });
@@ -577,15 +800,15 @@ fn stop(f: *b.Frame, r: b.R) !void {
     const c = f.c;
     const hit = try c.control(b.id("trace.stop"), r, true);
     if (hit.hovered or hit.focused) try c.box(r, 7, b.ui.theme.withAlpha(c.palette.fail_accent, 0.09));
-    const cap = rect(r.x + 5, r.y + (r.h - 16) / 2, 26, 16);
+    const cap = rect(r.x + 6, r.y + (r.h - 16) / 2, try escWidth(c), 16);
     const ink = if (hit.hovered) c.palette.fail_accent else c.palette.text_subtle;
-    try c.border(cap, 4, c.palette.surface, c.palette.border_subtle, 1);
-    try c.labelStyled(cap, "Esc", .{ .px = 9.5, .mono = true, .weight = .medium, .color = ink, .align_x = .center });
-    try c.labelWeight(rect(cap.right() + 4, r.y, r.right() - cap.right() - 7, r.h), f.s.tr("Interrupt", "中断"), 11.5, .medium, ink, false);
+    try c.border(cap, 4, b.ui.theme.withAlpha(c.palette.surface, 0.85), b.ui.theme.withAlpha(c.palette.border, 0.75), 1);
+    try c.labelStyled(cap, "Esc", .{ .px = 9.5, .mono = true, .weight = b.weight(540), .color = ink, .align_x = .center });
+    try c.labelWeight(rect(cap.right() + 4, r.y, r.right() - cap.right() - 10, r.h), f.s.tr("Interrupt", "中断"), 11.5, .medium, ink, false);
     if (hit.clicked) try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } });
 }
 
-const Activity = struct { phase: b.ui.kubai_motion.Phase, verb: []const u8 };
+const Activity = struct { phase: b.ui.kubai_motion.Phase, verb: []const u8, detail: []const u8 = "" };
 
 fn toolActivity(f: *b.Frame, index: usize) !Activity {
     const e = f.store.timeline[index];
@@ -599,20 +822,49 @@ fn toolActivity(f: *b.Frame, index: usize) !Activity {
         .tool_wait => f.s.tr("Waiting for subagent", "等待子智能体"),
         else => f.s.tr("Running", "正在运行"),
     };
-    return .{ .phase = phase, .verb = verb };
+    return .{ .phase = phase, .verb = verb, .detail = info.target };
 }
 
-fn tailActivity(f: *b.Frame) Activity {
-    for (f.s.timeline.approvals.items) |i| {
+fn tailActivity(f: *b.Frame) !Activity {
+    if (f.s.needs_reconcile or (f.run != null and b.same(f.run.?.State, "needs_reconcile"))) return .{ .phase = .confirm, .verb = f.s.tr("Needs confirmation", "需要确认") };
+    const s = &f.s.timeline;
+    for (s.approvals.items) |i| {
         const approval = f.snap.Approvals.?[i];
-        if (approval.RunID.len == 0 or b.same(approval.RunID, f.run.?.ID)) return .{ .phase = .approval, .verb = f.s.tr("Waiting for your approval", "等待你批准") };
+        if (approval.Decision.len == 0 and !ask_card.isNonblockingApproval(approval) and (approval.RunID.len == 0 or b.same(approval.RunID, f.run.?.ID)))
+            return .{ .phase = .approval, .verb = f.s.tr("Waiting for your approval", "等待你批准"), .detail = tools.firstLine(approval.Summary) };
     }
-    if (f.s.timeline.latest) |i| if (b.same(f.store.timeline[i].Kind, "assistant")) return .{ .phase = .streaming, .verb = f.s.tr("Replying", "正在回复") };
+    if (s.live_agents.running > 0) {
+        var detail: []const u8 = "";
+        if (s.latest_subagent) |i| {
+            const agent = try agents.parseSubagent(f.c.temp(), f.store.timeline[i], true);
+            detail = b.fallback(agent.role, assistantName(b.p.canonicalRuntimeId(agent.runtime)) orelse f.s.tr("Subagent", "子智能体"));
+            if (agent.step_count > 0) detail = if (f.s.language == .en)
+                try std.fmt.allocPrint(f.c.temp(), "{s} · Step {d}", .{ detail, agent.step_count })
+            else
+                try std.fmt.allocPrint(f.c.temp(), "{s} 第 {d} 步", .{ detail, agent.step_count });
+        } else if (s.running_task) |i| detail = f.snap.Tasks.?[i].Title;
+        const verb = if (s.live_agents.running == 1) f.s.tr("Waiting for subagent", "等待子智能体") else if (f.s.language == .en)
+            try std.fmt.allocPrint(f.c.temp(), "Waiting for {d} subagents", .{s.live_agents.running})
+        else
+            try std.fmt.allocPrint(f.c.temp(), "等待 {d} 个子智能体", .{s.live_agents.running});
+        return .{ .phase = .tool_wait, .verb = verb, .detail = detail };
+    }
+    if (s.latest_tool) |i| return toolActivity(f, i);
+    if (s.latest) |i| {
+        const e = f.store.timeline[i];
+        if (b.same(e.Kind, "assistant")) return .{ .phase = .streaming, .verb = f.s.tr("Replying", "正在回复") };
+        if (b.same(e.Kind, "reasoning")) return .{ .phase = .thinking, .verb = f.s.tr("Thinking", "思考中"), .detail = try reasoningPreview(f, e) };
+    }
     return .{ .phase = .thinking, .verb = f.s.tr("Thinking", "思考中") };
 }
 
+fn escWidth(c: *b.C) !f32 {
+    const metrics = try c.text.measure("Esc", .{ .px = 9.5 * c.scale, .weight = b.weight(540), .mono = true }, 0);
+    return 9 + metrics.width / c.scale;
+}
+
 fn stopWidth(f: *b.Frame) !f32 {
-    return 39 + try b.textWidth(f.c, f.s.tr("Interrupt", "中断"), 11.5, .medium);
+    return 16 + try escWidth(f.c) + try b.textWidth(f.c, f.s.tr("Interrupt", "中断"), 11.5, .medium);
 }
 
 fn meta(f: *b.Frame, x: *f32, head: b.R, label: []const u8, ink: w.Color) !void {
@@ -626,15 +878,161 @@ fn meta(f: *b.Frame, x: *f32, head: b.R, label: []const u8, ink: w.Color) !void 
     x.* += width + 2;
 }
 
-fn nowLine(f: *b.Frame, r: b.R) !f32 {
+// Return the space left for the disclosure or activity beside this chip.
+fn subagentChip(f: *b.Frame, key: u64, area: b.R, summary: AgentSummary) !b.R {
+    const total = summary.total;
+    if (total == 0 or area.w < 25) return area;
     const c = f.c;
-    const head = rect(r.x, r.y, r.w, 26);
-    try c.region(b.keyId(b.id("trace.now"), f.run.?.ID), head, false, .default);
-    const item = tailActivity(f);
-    try b.live_shimmer.paintActivity(f, rect(r.x + 2, r.y + 3, 20, 20), item.phase, true);
+    const count = if (f.s.language == .en)
+        try std.fmt.allocPrint(c.temp(), "{d} subagent{s}", .{ total, if (total == 1) "" else "s" })
+    else
+        try std.fmt.allocPrint(c.temp(), "{d} 个子智能体", .{total});
+    const failure = if (summary.failed == 0) "" else try std.fmt.allocPrint(c.temp(), " · {d}", .{summary.failed});
+    const fw = if (failure.len > 0) try b.textWidth(c, failure, 11, b.weight(570)) else 0;
+    const logos = 15 + 11 * b.num(summary.brands.len -| 1);
+    const cw = try b.textWidth(c, count, 11, b.weight(570));
+    const full_w = 5 + logos + 5 + cw + fw + 7;
+    const width: f32 = if (area.w >= full_w + 44) full_w else 25;
+    const pill = rect(area.right() - width, area.y + (area.h - 22) / 2, width, 22);
+    const hit = try c.control(key, pill, true);
+    if (hit.clicked) {
+        f.s.subagent_drawer.open = !f.s.subagent_drawer.open;
+        c.requestFrame();
+    }
+    const active = f.s.subagent_drawer.open;
+    const p = c.palette;
+    const ink = if (active) p.accent else if (summary.failed > 0) p.fail_accent else if (summary.running > 0) p.run_accent else p.text_muted;
+    const opacity: f32 = if (active) 0.13 else if (summary.failed > 0) 0.10 else if (summary.running > 0) 0.09 else 0;
+    const fill = if (!active and hit.hovered) p.surface_hover else b.ui.theme.withAlpha(ink, opacity);
+    try c.border(pill, 7, fill, if (hit.focused and c.focus_visible) p.focus else b.ui.theme.withAlpha(ink, if (active) 0.32 else 0), 1);
+    const n = if (width == full_w) summary.brands.len else @min(1, summary.brands.len);
+    for (summary.brands.ids[0..n], 0..) |runtime, i| {
+        const tile = rect(pill.x + 5 + 11 * b.num(i), pill.y + 3.5, 15, 15);
+        try c.border(tile, 7.5, p.panel_opaque, p.border_subtle, 1);
+        try agents.paintBrand(c, runtime, b.live_shimmer.centered(tile, 10));
+    }
+    if (width == full_w) {
+        const x = pill.x + 5 + logos + 5;
+        try b.composer.drawTnumLabel(c, rect(x, pill.y, cw, pill.h), count, 11, b.weight(570), false, ink);
+        if (fw > 0) try b.composer.drawTnumLabel(c, rect(x + cw, pill.y, fw, pill.h), failure, 11, b.weight(570), false, p.fail_accent);
+    }
+    return rect(area.x, area.y, @max(0, pill.x - 6 - area.x), area.h);
+}
+
+fn liveActions(f: *b.Frame, head: b.R) !b.R {
     const sw = try stopWidth(f);
-    try b.live_shimmer.paintShimmerLabel(f, rect(r.x + 28, r.y, r.w - sw - 30, 26), item.verb, 12.5, .regular, c.palette.text_muted, c.palette.run_accent, true);
-    try stop(f, rect(head.right() - sw, head.y + 1, sw, 24));
+    try stop(f, rect(head.right() - sw, head.y + (head.h - 22) / 2, sw, 22));
+    const area = rect(head.x, head.y, @max(0, head.w - sw - 4), head.h);
+    const s = &f.s.timeline;
+    return subagentChip(f, b.keyId(b.id("trace.subagents"), f.run.?.ID), area, s.live_agents);
+}
+
+const TextMorph = struct { current: []u8, previous: ?[]u8 = null, changed: f64 = 0 };
+
+fn traceText(f: *b.Frame, key: u64, r: b.R, text: []const u8, size: f32, weight: w.FontWeight, ink: w.Color, moving: bool, shimmer: bool) !void {
+    const c = f.c;
+    if (r.intersect(c.layer.clip).isEmpty()) return;
+    const a = f.s.allocator;
+    const slot = try f.s.timeline.morphs.getOrPut(a, key);
+    if (!slot.found_existing) {
+        errdefer _ = f.s.timeline.morphs.remove(key);
+        slot.value_ptr.* = .{ .current = try a.dupe(u8, text) };
+    }
+    const m = slot.value_ptr;
+    if (!b.same(m.current, text)) {
+        const next = try a.dupe(u8, text);
+        if (m.previous) |old| a.free(old);
+        m.previous = m.current;
+        m.current = next;
+        m.changed = c.now;
+    }
+    var progress: f32 = 1;
+    if (m.previous) |old| {
+        if (moving and motionAllowed(f) and c.now - m.changed < 0.16) {
+            progress = @floatCast(b.core.motion.Easing.sample(.easeOut, std.math.clamp((c.now - m.changed) / 0.16, 0, 1)));
+            try c.labelWeight(r, old, size, weight, b.ui.theme.withAlpha(ink, ink[3] * (1 - progress)), false);
+            if (!c.paused()) c.animate();
+        } else {
+            a.free(old);
+            m.previous = null;
+        }
+    }
+    const area = rect(r.x, r.y + 2.5 * (1 - progress), r.w, r.h);
+    const color = b.ui.theme.withAlpha(ink, ink[3] * progress);
+    if (shimmer and moving) {
+        try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "shine"), area, text, size, weight, color, c.palette.run_accent, true);
+    } else try c.labelWeight(area, text, size, weight, color, false);
+}
+
+fn avatarStrip(f: *b.Frame, x: *f32, area: b.R, item: Activity, moving: bool) !void {
+    if (item.phase != .tool_wait) return;
+    const avatars = f.s.timeline.live_agents.avatars;
+    x.* += 3;
+    for (avatars.ids[0..avatars.len]) |runtime| {
+        if (x.* + 21 > area.right()) break;
+        x.* += 3;
+        try agents.paintSubagentAvatar(f, rect(x.*, area.y + (area.h - 18) / 2, 18, 18), runtime, moving);
+        x.* += 18;
+    }
+}
+
+fn traceDetail(f: *b.Frame, key: u64, x: f32, head: b.R, item: Activity, size: f32, moving: bool) !void {
+    if (head.right() - x <= 24) return;
+    if (item.detail.len != 0) try f.c.label(rect(x + 3, head.y, 8, head.h), "·", 11.5, b.ui.theme.withAlpha(f.c.palette.text_subtle, 0.65), true);
+    try traceText(f, b.keyId(key, "detail"), rect(x + 15, head.y, head.right() - x - 15, head.h), item.detail, size, .regular, f.c.palette.text_subtle, moving, false);
+}
+
+fn liveStatus(f: *b.Frame, key: u64, head: b.R, standalone: bool) !void {
+    const c = f.c;
+    const item = try tailActivity(f);
+    const waiting = item.phase == .approval or item.phase == .confirm or !b.isAnimatingRun(f, f.run);
+    const leading: f32 = if (waiting) 10 else 4;
+    const area = try liveActions(f, head.inset(.{ .left = leading, .right = 6 }));
+    if (waiting) try c.box(rect(head.x, head.y, 2, head.h), 0, c.palette.wait_accent);
+    const glyph: w.IconId = if (waiting) .clock else if (item.phase == .thinking) .brain else .loader;
+    try b.live_shimmer.paintActivity(f, rect(area.x, area.y + (area.h - 20) / 2, 20, 20), 14, glyph, !waiting);
+    const weight = if (standalone) b.weight(600) else b.weight(450);
+    const width = @min(@max(0, area.w - 28), 2 + try b.textWidth(c, item.verb, 12.5, weight));
+    const lead = rect(area.x + 28, area.y, width, area.h);
+    try traceText(f, key, lead, item.verb, 12.5, weight, if (waiting) c.palette.wait_accent else c.palette.text_muted, !waiting, true);
+    var x = lead.right();
+    try avatarStrip(f, &x, area, item, !waiting);
+    try traceDetail(f, key, x, area, item, 12, !waiting);
+}
+
+fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
+    const c = f.c;
+    const s = &f.s.timeline;
+    const at = if (group) |g| s.arrival_times.get(g.key) orelse -10 else s.tail_at;
+    const duration: f64 = if (group != null) 0.28 else 0.24;
+    const raw = std.math.clamp((c.now - at) / duration, 0, 1);
+    const inherited = group != null and s.last_tail_paint <= at and at - s.last_tail_paint < 0.15;
+    if (raw >= 1 or !motionAllowed(f) or inherited or (group != null and s.expanded.contains(group.?.key))) {
+        if (group) |g| _ = s.arrival_times.remove(g.key);
+        return if (group) |g| toolSegment(f, g, r) else nowLine(f, r);
+    }
+    const u: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw));
+    const height = (if (group != null) @as(f32, 26) else 32) * u;
+    const clip = c.layer.clip;
+    c.layer.clip = clip.intersect(rect(r.x, r.y, r.w, height));
+    defer c.layer.clip = clip;
+    if (!c.paused()) c.animate();
+    if (c.layer.clip.isEmpty()) return height;
+    try c.scene.pushClip(c.pixels(c.layer.clip), 0);
+    defer c.scene.popClip() catch unreachable;
+    const first = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
+    _ = if (group) |g| try toolSegment(f, g, r) else try nowLine(f, r);
+    const opacity: f32 = @floatCast(b.core.motion.Easing.sample(.easeOut, @min(1, raw * 1.35)));
+    c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, 1, 1, 0, 0, opacity);
+    return height;
+}
+
+fn nowLine(f: *b.Frame, r: b.R) !f32 {
+    const head = rect(r.x, r.y, r.w, 32);
+    try f.c.region(b.keyId(b.id("trace.now"), f.run.?.ID), head, false, .default);
+    try liveStatus(f, b.keyId(b.id("trace.now.label"), f.run.?.ID), head, true);
+    if (!head.intersect(f.c.layer.clip).isEmpty()) f.s.timeline.last_tail_paint = f.c.now;
     return head.h;
 }
 
@@ -678,8 +1076,11 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
             f.s.timeline.revision = null;
         }
     } else try c.region(g.key, head, false, .default);
-    const mark = rect(r.x + 5, r.y + 6, 14, 14);
-    if (f.thread_model.runtime.len == 0) try c.kephalMark(mark) else try c.runtimeBrand(f.thread_model.runtime, mark, null);
+    const first = c.scene.items.items.len;
+    const clip = c.scene.clips.items.len;
+    const mark = rect(r.x + 5.25, r.y + 6.25, 13.5, 13.5);
+    const rt = assistantRuntime(f, "");
+    if (rt.len == 0) try c.kephalMark(mark) else try agents.paintBrand(c, rt, mark);
     var seconds = @divTrunc(g.duration_us, 1000000);
     if (g.live) {
         const s = &f.s.timeline;
@@ -702,10 +1103,14 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
             }
         }
     }
+    if (!g.live and g.subagents.total > 0) {
+        const available = try subagentChip(f, b.keyId(g.key, "subagents"), rect(r.x, head.y, right_edge - r.x, 26), g.subagents);
+        right_edge = available.right();
+    }
     const bar = rect(r.x, r.y, @max(0, right_edge - r.x - 18), 26);
-    const width = @min(@max(0, bar.w - 28), 2 + try b.textWidth(c, label, 12, .medium));
+    const width = @min(@max(0, bar.w - 28), 2 + try b.textWidth(c, label, 12, b.weight(540)));
     const lead = rect(r.x + 28, r.y, width, 26);
-    if (g.live) try b.live_shimmer.paintShimmerLabel(f, lead, label, 12, .medium, p.text_muted, p.run_accent, true) else try traceLabel(c, lead, label, 12, p.text_muted);
+    if (g.live) try b.live_shimmer.paintShimmerLabel(f, lead, label, 12, b.weight(540), p.text_muted, p.run_accent, b.isAnimatingRun(f, f.run)) else try b.composer.drawTnumLabel(c, lead, label, 12, b.weight(540), false, p.text_muted);
     var x = lead.right();
     if (g.live) {
         if (g.expandable) {
@@ -720,14 +1125,22 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
     }
     const ink = if (!p.dark and p.preset == .spring_missive) b.ui.theme.withAlpha(b.ui.theme.hex(0xE5E0D3), 0.82) else b.ui.theme.withAlpha(p.border, 0.62);
     try c.box(rect(r.x, r.y + 31, r.w, 1), 0, ink);
+    const age = c.workbench_time - f.s.timeline.header_start;
+    if (g.live and age >= 0 and age < 0.22 and !c.instant_transition and !c.paused() and b.isAnimatingRun(f, f.run)) {
+        const u: f32 = @floatCast(b.core.motion.Easing.sample(.softEase, age / 0.22));
+        c.scene.applyPoseAndOpacity(first, clip, 0, 6 * (1 - u) * c.scale, 1, 1, 0, 0, u);
+        if (!c.paused()) c.animate();
+    }
     return head.h;
 }
 
 fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const c = f.c;
     const s = &f.s.timeline;
-    const sw = if (g.live) try stopWidth(f) else 0;
-    const head = rect(r.x, r.y, r.w - sw, 26);
+    const strip = rect(r.x, r.y, r.w, 26);
+    var head = if (g.live) try liveActions(f, strip) else strip;
+    if (g.subagents.total > 0 and (!g.live or g.subagents.total != s.live_agents.total))
+        head = try subagentChip(f, b.keyId(g.key, "subagents"), head, g.subagents);
     const hit = try c.control(g.key, head, true);
     if (hit.clicked) try toggle(&s.expanded, f, g.key);
     const open = s.expanded.contains(g.key);
@@ -739,18 +1152,28 @@ fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
     ), 0, 1);
     const icon = rect(r.x + 2, r.y + 3, 20, 20);
     const count = try countLabel(f, .tools, g.calls);
-    const item: Activity = if (!g.live) .{ .phase = .tool_shell, .verb = count } else if (g.active_tool) |i| try toolActivity(f, i) else tailActivity(f);
+    const item: Activity = if (g.live) try tailActivity(f) else .{ .phase = .tool_shell, .verb = count };
     const label = if (g.live) item.verb else count;
-    if (g.live) try b.live_shimmer.paintActivity(f, icon, item.phase, true) else try c.icon(.wrench, icon.inset(.all(3)), c.palette.icon_muted);
+    const moving = b.isAnimatingRun(f, f.run) and item.phase != .approval and item.phase != .confirm;
+    if (g.live) {
+        const post_thinking = item.phase == .thinking and g.calls > 0;
+        const glyph: w.IconId = if (!moving) .clock else if (item.phase == .thinking and !post_thinking) .brain else .loader;
+        const size: f32 = if (glyph != .loader) 13.5 else if (post_thinking) 12.5 else 13;
+        try b.live_shimmer.paintActivity(f, icon, size, glyph, moving);
+    } else try b.live_shimmer.paintGlyph(c, .wrench, icon.inset(.all(3.25)), c.palette.icon_muted);
     const bar = rect(head.x, head.y, head.w - 18, head.h);
-    const width = @min(@max(0, bar.w - 28), 2 + try b.textWidth(c, label, 12.5, .medium));
+    const width = @min(@max(0, bar.w - 28), 2 + try b.textWidth(c, label, 12.5, b.weight(450)));
     const lead = rect(r.x + 28, r.y, width, 26);
-    if (g.live) try b.live_shimmer.paintShimmerLabel(f, lead, label, 12.5, .medium, c.palette.text_muted, c.palette.run_accent, true) else try traceLabel(c, lead, label, 12.5, c.palette.text_muted);
+    if (g.live) try traceText(f, b.keyId(b.id("trace.now.label"), f.run.?.ID), lead, label, 12.5, b.weight(450), if (moving) c.palette.text_muted else c.palette.wait_accent, moving, true) else try b.composer.drawTnumLabel(c, lead, label, 12.5, b.weight(450), false, c.palette.text_muted);
     var x = lead.right();
     if (g.live) {
+        try avatarStrip(f, &x, bar, item, moving);
         try meta(f, &x, bar, count, c.palette.text_muted);
         if (g.edits > 0) try meta(f, &x, bar, try countLabel(f, .edits, g.edits), c.palette.text_muted);
-        try stop(f, rect(head.right(), r.y + 1, sw, 24));
+    }
+    if (g.live and !open and item.detail.len != 0 and bar.right() - x > 40) {
+        try traceDetail(f, g.key, x, bar, item, 11.5, moving);
+        x += @min(bar.right() - x, 15 + try b.textWidth(c, item.detail, 11.5, .regular));
     }
     try b.live_shimmer.paintChevron(c, rect(x + 2, r.y + 7, 12, 12), progress);
     if (!open and progress <= 0.001) return head.h;
@@ -820,7 +1243,7 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
             const v: w.Interaction = if (interactive) try c.control(key, tile, true) else .{};
             if (v.clicked) try toggle(&s.inspected, f, key);
             if (v.hovered or v.focused or inspected) try c.box(tile, 7, c.palette.surface_hover);
-            if (running) try b.live_shimmer.paintActivity(f, rect(tile.x + 2, y + 4, 20, 20), info.livePhase(e.Title), true) else try c.icon(info.icon, rect(tile.x + 2, y + 4, 20, 20), c.palette.icon_muted);
+            if (running) try b.live_shimmer.paintActivity(f, rect(tile.x + 2, y + 4, 20, 20), 13.5, info.icon, b.isAnimatingRun(f, f.run)) else try b.live_shimmer.paintGlyph(c, info.icon, rect(tile.x + 5.25, y + 7.25, 13.5, 13.5), c.palette.icon_muted);
             const state = status.label(f.s, e.Status);
             const sw = try b.textWidth(c, state, 12, .medium) + 4;
             var add = info.diff_add;
@@ -834,14 +1257,15 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
                     break;
                 }
             }
-            if (running and info.category == .edit) {
+            if (running and info.category == .edit and motionAllowed(f)) {
                 add = try liveDelta(c, b.keyId(key, "add"), add);
                 del = try liveDelta(c, b.keyId(key, "del"), del);
             }
             const edge = if (info.category == .edit or add > 0 or del > 0) try diffs.deltas(c, tile.right() - sw - 10, y + 6, add, del) else tile.right() - sw - 5;
             const verb = try info.stepVerb(c.temp(), f.s.language, running);
-            const name_w = @min(@max(0, edge - tile.x - 30), 2 + try b.textWidth(c, verb, 12.5, .regular));
-            try b.live_shimmer.paintShimmerLabel(f, rect(tile.x + 26, y, name_w, tile.h), verb, 12.5, .regular, c.palette.text_muted, c.palette.run_accent, running);
+            const verb_weight = if (running) b.weight(450) else b.weight(420);
+            const name_w = @min(@max(0, edge - tile.x - 30), 2 + try b.textWidth(c, verb, 12.5, verb_weight));
+            try b.live_shimmer.paintShimmerLabel(f, rect(tile.x + 26, y, name_w, tile.h), verb, 12.5, verb_weight, c.palette.text_muted, c.palette.run_accent, running and b.isAnimatingRun(f, f.run));
             if (info.category != .search or info.listing or running or info.target.len == 0) {
                 try c.label(rect(tile.x + 30 + name_w, y, @max(0, edge - tile.x - name_w - 32), tile.h), info.target, 12.5, c.palette.text_muted, false);
             }
@@ -856,7 +1280,7 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         y += tile.h;
         if (s.inspected.contains(key)) {
             const detail = rect(tile.x + 26, y, tile.w - 36, 0);
-            if (info.category == .subagent or subagent(e)) {
+            if (info.category == .subagent or agents.isSubagentEntry(e)) {
                 var open = true;
                 y += try agents.paintCard(f, b.keyId(key, "agent"), detail, e, g.live, &open);
                 if (!open) try toggle(&s.inspected, f, key);
@@ -866,6 +1290,94 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
     }
     return y - r.y;
 }
+fn startsReasoningBody(text: []const u8) bool {
+    if (text.len == 0) return false;
+    const n = std.unicode.utf8ByteSequenceLength(text[0]) catch return false;
+    if (n > text.len) return false;
+    const cp = std.unicode.utf8Decode(text[0..n]) catch return false;
+    return switch (cp) {
+        0x3041...0x3096, 0x30a1...0x30fa, 0x3400...0x4dbf, 0x4e00...0x9fff, 0xac00...0xd7a3, 0xf900...0xfaff, 0x20000...0x323af => true,
+        else => @import("unicode").lowercase(cp).buffer[0] != cp,
+    };
+}
+
+// Runtimes may stream several Markdown summaries into one entry. Only split a
+// delimiter inside an open strong span. Leave code and literal asterisks alone.
+fn normalizeReasoningMarkdown(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, raw, "**") == null) return raw;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var copied: usize = 0;
+    var fence: []const u8 = "";
+    var ticks: usize = 0;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const content = std.mem.trimStart(u8, line, " ");
+        if (content.len == 0) {
+            ticks = 0; // An inline code span cannot cross a paragraph boundary.
+            continue;
+        }
+        if (line.len - content.len >= 4 or content[0] == '\t') continue;
+        if (content[0] == '`' or content[0] == '~') {
+            const count = std.mem.findNone(u8, content, &.{content[0]}) orelse content.len;
+            if (count >= 3) {
+                if (fence.len == 0) {
+                    fence = content[0..count];
+                    ticks = 0;
+                    continue;
+                }
+                if (fence[0] == content[0] and count >= fence.len and tools.trim(content[count..]).len == 0) fence = "";
+                continue;
+            }
+        }
+        if (fence.len > 0) continue;
+        var open = false;
+        var heading = false;
+        var i: usize = 0;
+        while (i < content.len) {
+            const ch = content[i];
+            if (ch == '\\' and ticks == 0) {
+                i += @min(2, content.len - i);
+                continue;
+            }
+            if (ch != '*' and ch != '`') {
+                i += 1;
+                continue;
+            }
+            const start = i;
+            while (i < content.len and content[i] == ch) i += 1;
+            const count = i - start;
+            if (ch == '`') {
+                if (ticks == 0) ticks = count else if (ticks == count) ticks = 0;
+                continue;
+            }
+            if (ticks != 0) continue;
+            const can_open = i < content.len and !std.ascii.isWhitespace(content[i]);
+            const can_close = start > 0 and !std.ascii.isWhitespace(content[start - 1]);
+            const join = open and count == 4 and can_close and can_open;
+            const body = open and heading and count == 2 and can_close and startsReasoningBody(content[i..]);
+            if (join or body) {
+                const split = @intFromPtr(content.ptr) - @intFromPtr(raw.ptr) + start + 2;
+                try out.appendSlice(a, raw[copied..split]);
+                try out.appendSlice(a, if (join) "\n\n" else "  \n"); // Markdown paragraph or hard break.
+                copied = split;
+                open = join;
+                heading = join;
+            } else if (count == 2) {
+                if (open and can_close) {
+                    open = false;
+                } else if (!open and can_open) {
+                    open = true;
+                    heading = start == 0;
+                }
+            }
+        }
+    }
+    if (copied == 0) return raw;
+    try out.appendSlice(a, raw[copied..]);
+    return try out.toOwnedSlice(a);
+}
+
 fn cleanReasoningTitle(a: std.mem.Allocator, text: []const u8) ![]const u8 {
     var line = std.mem.trimStart(u8, tools.firstLine(text), "#>- ");
     for ([_][]const u8{ "**", "__", "`" }) |marker| if (std.mem.indexOf(u8, line, marker) != null) {
@@ -878,25 +1390,169 @@ fn cleanReasoningTitle(a: std.mem.Allocator, text: []const u8) ![]const u8 {
     return if (it.i == line.len) line else try std.mem.concat(a, u8, &.{ line[0..it.i], "…" });
 }
 
-fn reasoningDocument(f: *b.Frame, g: Segment) !*md.Document {
-    if (f.s.timeline.docs.getPtr(g.key)) |cached| {
-        if (cached.revision == f.store.dirty_chat) {
-            cached.touched = f.c.serial;
-            return &cached.doc;
+fn reasoningPreview(f: *b.Frame, entry: b.p.Entry) ![]const u8 {
+    const a = f.c.temp();
+    return cleanReasoningTitle(a, try normalizeReasoningMarkdown(a, tools.firstLine(entry.Text)));
+}
+
+test "joined reasoning summaries emit two strong paragraphs without literal delimiters" {
+    const a = std.testing.allocator;
+    const text = try normalizeReasoningMarkdown(a, "**Preparing Discover pprof baseline****Checking native GPU tests**");
+    defer a.free(text);
+    var doc = try md.parse(a, text);
+    defer doc.deinit();
+    try std.testing.expectEqual(2, doc.blocks.len);
+    for (doc.blocks, [_][]const u8{ "Preparing Discover pprof baseline", "Checking native GPU tests" }) |block, expected| {
+        try std.testing.expectEqual(.paragraph, block.kind);
+        const emitted = block.spans.slice(doc.spans);
+        try std.testing.expectEqual(1, emitted.len);
+        try std.testing.expect(emitted[0].style.strong);
+        try std.testing.expectEqualStrings(expected, doc.text(emitted[0].text));
+    }
+}
+
+test "reasoning separates heading bodies while preserving inline prose, punctuation and code" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw = "**Heading**Body\n**检查**继续\nUse **this**Inline\n**foo**，bar\n**foo** bar\n" ++
+        "`**A****B**`\n~~~md\n**A****B**\n~~~\n****\n    **A****B**";
+    try std.testing.expectEqualStrings("**Heading**  \nBody\n**检查**  \n继续" ++ raw["**Heading**Body\n**检查**继续".len..], try normalizeReasoningMarkdown(a, raw));
+}
+
+test "live and settled replies share turn branding and both subagent chips open the drawer" {
+    const View = struct {
+        fn draw(c: *b.C, area: b.R) !void {
+            const f = b.Frame.get(c);
+            try f.s.compose.bind(f);
+            const anchor = try prepare(f);
+            try paint(f, area, 8, false, anchor);
+        }
+        fn region(t: *b.ui.tester.Tester, key: u64) !b.R {
+            for (t.ctx.layout.hitRegions()) |hit| {
+                if (hit.id == key) return hit.rect.intersect(hit.clip);
+            }
+            return error.MissingRegion;
+        }
+        fn click(t: *b.ui.tester.Tester, key: u64) !void {
+            const area = try region(t, key);
+            const x = area.x + area.w / 2;
+            const y = area.y + area.h / 2;
+            try std.testing.expectEqual(key, t.hitIdAt(x, y).?);
+            try t.click(x, y);
+            try t.frame();
+        }
+    };
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.language = .en;
+    const t = try b.ui.tester.Tester.init(a, 800, 500, true);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    try store.select("project", "thread");
+    const entries = [_]b.p.Entry{
+        .{ .Seq = 1, .RunID = "run", .Kind = "assistant", .Title = "Assistant", .Text = "Checking." },
+        .{ .Seq = 2, .RunID = "run", .Kind = "tool", .Title = "delegate_task", .Text = "{\"role\":\"Verifier\",\"step_count\":3}", .Status = "running" },
+        .{ .Seq = 3, .RunID = "run", .Kind = "assistant", .Title = "Assistant", .Text = "First reply", .Status = "completed" },
+        .{ .Seq = 4, .RunID = "run", .Kind = "assistant", .Title = "Assistant", .Text = "Second reply", .Status = "completed" },
+    };
+    store.timeline = &entries;
+    var frame = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{}, .thread = .{ .Runtime = "Claude Code" }, .run = .{ .ID = "run", .State = "running" } };
+    t.setView(View.draw, &frame);
+    try t.frame();
+    try t.frame();
+    const s = &work.timeline;
+    try std.testing.expectEqual(0, (try View.region(t, b.id("chat.list"))).y);
+    try std.testing.expectEqual(16, (try View.region(t, turnKey("thread", "run"))).y);
+    try std.testing.expectEqualStrings("claude", assistantRuntime(&frame, "Assistant"));
+    try std.testing.expectEqualStrings("codex", assistantRuntime(&frame, "OpenAI"));
+    try std.testing.expect(s.show_now and s.live_agents.total == 1 and s.live_agents.running == 1);
+    try std.testing.expectEqualStrings("Verifier · Step 3", (try tailActivity(&frame)).detail);
+    for (s.segments.items) |g| if (g.kind == .entry) try std.testing.expect(g.omit_avatar);
+    try View.click(t, b.keyId(b.id("trace.subagents"), "run"));
+    try std.testing.expect(work.subagent_drawer.open);
+    try View.click(t, b.keyId(b.id("trace.subagents"), "run"));
+    try std.testing.expect(!work.subagent_drawer.open);
+    try View.click(t, b.keyId(entryKey("thread", entries[1]), "subagents"));
+    try std.testing.expect(work.subagent_drawer.open);
+
+    frame.run = null;
+    try s.expanded.put(a, turnKey("thread", "run"), {});
+    t.ctx.requestFrame();
+    try t.frame();
+    try std.testing.expectEqual(5, s.segments.items.len);
+    for (s.segments.items) |g| if (g.kind == .entry) try std.testing.expect(g.omit_avatar);
+    store.timeline = entries[2..];
+    store.dirty_chat += 1;
+    t.ctx.requestFrame();
+    try t.frame();
+    try std.testing.expectEqual(2, s.segments.items.len);
+    try std.testing.expect(!s.segments.items[0].omit_avatar and s.segments.items[1].omit_avatar);
+}
+
+fn motionAllowed(f: *b.Frame) bool {
+    if (f.c.paused() or f.c.instant_transition or !f.store.connected or f.s.needs_reconcile) return false;
+    if (f.run != null) return b.isAnimatingRun(f, f.run);
+    for (f.snap.Approvals orelse &.{}) |approval| {
+        if (b.same(approval.ThreadID, f.store.active_thread) and (approval.State.len == 0 or b.same(approval.State, "pending")) and approval.Decision.len == 0 and !ask_card.isNonblockingApproval(approval)) return false;
+    }
+    return true;
+}
+
+fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
+    const s = &f.s.timeline;
+    const slot = try s.streams.getOrPut(f.s.allocator, g.key);
+    const p = slot.value_ptr;
+    if (!slot.found_existing) p.* = .{};
+    if (s.docs.getPtr(g.key)) |cached| {
+        if (cached.revision != f.store.dirty_chat and p.shown > 0 and !std.mem.startsWith(u8, src, cached.doc.source)) {
+            const common = @min(src.len, cached.doc.source.len, p.shown);
+            var cut: usize = 0;
+            while (cut < common and src[cut] == cached.doc.source[cut]) cut += 1;
+            while (cut > 0 and cut < src.len and src[cut] & 0xc0 == 0x80) cut -= 1;
+            p.shown = cut;
+            p.reveal.len = 0;
+            p.rate = 0;
+            p.carry = 0;
         }
     }
-    const entries = f.store.timeline[g.start..g.end];
-    if (g.notes == 1) return document(f, g.key, entries[0].Text);
+    const arrived = if (s.arrival_times.get(g.key)) |at| f.c.now - at < 1.5 else false;
+    p.step(f.c.now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f));
+    return p;
+}
+
+fn revealFor(f: *b.Frame, p: *stream.StreamPacer, visible: bool) ?*const stream.StreamReveal {
+    const c = f.c;
+    if (p.active(c.now) and visible) {
+        if (!c.paused()) c.animate();
+    }
+    return if (p.reveal.len == 0) null else &p.reveal;
+}
+
+fn reasoningSource(f: *b.Frame, g: Segment) ![]const u8 {
+    const sources = &f.s.timeline.reasoning_sources;
+    if (sources.get(g.key)) |old| if (old.revision == f.store.dirty_chat) return old.bytes;
+    const a = f.c.temp();
     var parts: std.ArrayList([]const u8) = .empty;
-    for (entries) |e| if (!hiddenEntry(e)) try parts.append(f.c.temp(), e.Text);
-    return document(f, g.key, try std.mem.join(f.c.temp(), "\n\n", parts.items));
+    for (f.store.timeline[g.start..g.end]) |entry| {
+        if (!hiddenEntry(entry)) try parts.append(a, try normalizeReasoningMarkdown(a, entry.Text));
+    }
+    const bytes = try std.mem.join(f.s.allocator, "\n\n", parts.items);
+    errdefer f.s.allocator.free(bytes);
+    const slot = try sources.getOrPut(f.s.allocator, g.key);
+    if (slot.found_existing) f.s.allocator.free(slot.value_ptr.bytes);
+    slot.value_ptr.* = .{ .bytes = bytes, .revision = f.store.dirty_chat };
+    return bytes;
 }
 
 fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const c = f.c;
     const s = &f.s.timeline;
-    const sw = if (g.live) try stopWidth(f) else 0;
-    const head = rect(r.x, r.y, r.w - sw, 24);
+    const strip = rect(r.x, r.y, r.w, 24);
+    const head = if (g.live) try liveActions(f, strip) else strip;
     const hit = try c.control(g.key, head, true);
     if (hit.clicked) try toggle(&s.reason_collapsed, f, g.key);
     const open = !s.reason_collapsed.contains(g.key);
@@ -906,31 +1562,41 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
         if (open) 0.24 else 0.19,
         if (open) .disclosureOpen else .easeInOut,
     ), 0, 1);
-    const label = if (g.live) f.s.tr("Thinking", "思考中") else if (g.duration_us >= 1000000) try timeLabel(f, @divTrunc(g.duration_us, 1000000), "Thought for", "思考了") else f.s.tr("Thought", "已思考");
+    const label = if (g.live) f.s.tr("Thinking…", "思考中") else if (g.duration_us >= 1000000) try timeLabel(f, @divTrunc(g.duration_us, 1000000), "Thought for", "思考了") else f.s.tr("Thought", "已思考");
     const caption = if (g.notes > 1) try std.fmt.allocPrint(c.temp(), "{s} · {d} {s}", .{ label, g.notes, f.s.tr("notes", "段") }) else label;
     if (hit.hovered or (c.focus_visible and hit.focused)) try c.box(head, 6, b.ui.theme.withAlpha(c.palette.text, 0.035));
-    const icon = rect(r.x + 2, r.y + 2, 20, 20);
-    if (g.live) {
-        const accent = c.palette.run_accent;
-        try b.ui.kubai_motion.paintIcon(c, .brain, icon, c.workbench_time, .{ .primary = accent, .secondary = accent, .tint = b.ui.theme.withAlpha(accent, 0.15) }, 1, !c.scheduler.isPaused(.workbench));
-    } else try c.icon(.brain, icon, c.palette.icon_muted);
-    const width = @min(@max(0, head.w - 44), 2 + try b.textWidth(c, caption, 12, .medium));
-    try b.live_shimmer.paintShimmerLabel(f, rect(r.x + 28, r.y, width, 24), caption, 12, .medium, c.palette.text_muted, c.palette.run_accent, g.live);
-    const chevron = rect(r.x + width + 31, r.y + 6.25, 11.5, 11.5);
+    const settle_key = b.keyId(g.key, "reason.settle");
+    const target: f32 = if (g.live) 0 else 1;
+    const k = if (motionAllowed(f)) try c.tween(settle_key, target, 0.28, .disclosureOpen) else blk: {
+        (try c.memory(settle_key)).tween = .init(target, target, 0, .linear);
+        break :blk target;
+    };
+    const icon = b.live_shimmer.centered(rect(r.x + 2, r.y + 2, 20, 20), 13.5 - 0.5 * k);
+    const live_ink = b.live_shimmer.breathInk(f, k < 1 and motionAllowed(f) and !head.intersect(c.layer.clip).isEmpty());
+    try b.live_shimmer.paintGlyph(c, .brain, icon, b.ui.theme.mix(live_ink, c.palette.icon_muted, k));
+    const width = @min(@max(0, head.w - 46), try b.textWidth(c, caption, 12, b.weight(540)));
+    try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(g.key, "reason.label"), rect(r.x + 28, r.y, width, 24), caption, 12, b.weight(540), if (g.live) c.palette.text_muted else c.palette.text_subtle, c.palette.run_accent, g.live and motionAllowed(f));
+    const chevron = rect(r.x + width + 34, r.y + 6.25, 11.5, 11.5);
     try b.live_shimmer.paintChevron(c, chevron, progress);
-    if (!open) {
-        const title = try cleanReasoningTitle(c.temp(), f.store.timeline[g.start].Text);
-        try c.label(rect(chevron.right() + 6, r.y, head.right() - chevron.right() - 8, 24), title, 12, c.palette.text_subtle, false);
+    if (!open or progress < 0.85) {
+        const title = try reasoningPreview(f, f.store.timeline[if (g.live) g.end - 1 else g.start]);
+        const opacity = std.math.clamp((1 - progress) * 1.45, 0, 1);
+        try c.label(rect(chevron.right() + 6, r.y, head.right() - chevron.right() - 8, 24), title, 12, b.ui.theme.withAlpha(c.palette.text_subtle, c.palette.text_subtle[3] * opacity), false);
     }
-    if (g.live) try stop(f, rect(head.right(), r.y, sw, 24));
+    const body_fade = try c.tween(b.keyId(g.key, "reason.body"), if (open) 1 else 0, 0.24, .easeOut);
     if (progress < 0.001) return head.h;
-    const doc = try reasoningDocument(f, g);
-    const body = rect(r.x + 29, head.bottom() + 2, @max(1, r.w - 33), 0);
+    const src = try reasoningSource(f, g);
+    const p = try paced(f, g, src);
+    const opts = render.ProseOptions{ .reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()), .line_height = 1.58 };
+    const doc = try document(f, g.key, src[0..p.shown]);
+    const body = rect(r.x + 28.75, head.bottom() + 2, @max(1, r.w - 32.75), 0);
     const font = @max(12, f.s.chat_font_size - 1.5);
     const ink = c.palette.text_muted;
+    const first_body_item = c.scene.items.items.len;
+    const first_body_clip = c.scene.clips.items.len;
     var height: f32 = 0;
     if (progress < 0.999) {
-        height = progress * try render.paintProse(f, g.key, doc, body, false, &s.markdown, font, ink);
+        height = progress * try render.paintProse(f, g.key, doc, body, false, &s.markdown, font, ink, opts);
         const clip = c.layer.clip;
         c.layer.clip = clip.intersect(rect(body.x, body.y, body.w, height));
         defer c.layer.clip = clip;
@@ -938,17 +1604,51 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
             try c.scene.pushClip(c.pixels(c.layer.clip), 0);
             const first_item = c.scene.items.items.len;
             const first_clip = c.scene.clips.items.len;
-            _ = try render.paintProse(f, g.key, doc, body, true, &s.markdown, font, ink);
-            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, -(1 - progress) * 8 * c.scale, 1, 1, 0, 0, std.math.clamp(progress * 1.15, 0, 1));
+            _ = try render.paintProse(f, g.key, doc, body, true, &s.markdown, font, ink, opts);
+            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, (1 - body_fade) * 4 * c.scale, 1, 1, 0, 0, body_fade);
             try c.scene.popClip();
         }
-    } else height = try render.paintProse(f, g.key, doc, body, true, &s.markdown, font, ink);
+    } else {
+        height = try render.paintProse(f, g.key, doc, body, true, &s.markdown, font, ink, opts);
+        c.scene.applyPoseAndOpacity(first_body_item, first_body_clip, 0, (1 - body_fade) * 4 * c.scale, 1, 1, 0, 0, body_fade);
+    }
+    if (s.arrival_times.get(g.key)) |at| {
+        const age = c.now - at;
+        if (motionAllowed(f) and age < 0.24) {
+            const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOut, std.math.clamp(age / 0.24, 0, 1)));
+            c.scene.applyPoseAndOpacity(first_body_item, first_body_clip, 0, 4 * (1 - u) * c.scale, 1, 1, 0, 0, u);
+            if (!c.paused()) c.animate();
+        }
+    }
     return head.h + 2 + height;
 }
 
 fn tokenCount(a: std.mem.Allocator, n: usize) ![]const u8 {
+    if (n >= 1_000_000) return std.fmt.allocPrint(a, "{d:.1}M", .{@as(f64, @floatFromInt(n)) / 1_000_000});
     return if (n < 1000) std.fmt.allocPrint(a, "{d}", .{n}) else std.fmt.allocPrint(a, "{d:.1}k", .{@as(f64, @floatFromInt(n)) / 1000});
 }
+
+const UsageLine = struct {
+    area: b.R,
+    x: f32,
+    y: f32,
+
+    fn part(line: *UsageLine, c: *b.C, label: []const u8, px: f32, weight: w.FontWeight, ink: w.Color, background: ?w.Color, activity: bool) !void {
+        var shaped = try c.text.shapeSingleLine(label, .{ .px = px * c.scale, .weight = weight, .tnum = true });
+        defer shaped.deinit();
+        const padding: f32 = if (background != null) 6 else 0;
+        const icon_space: f32 = if (activity) 15.5 else 0;
+        const width = shaped.width / c.scale + padding * 2 + icon_space;
+        if (line.x > line.area.x and line.x + width > line.area.right()) {
+            line.x = line.area.x;
+            line.y += 22;
+        }
+        if (background) |bg| try c.box(rect(line.x, line.y + 2, width, 18), 5, bg);
+        if (activity) try b.live_shimmer.paintGlyph(c, .activity, rect(line.x, line.y + 5.25, 11.5, 11.5), c.palette.icon_muted);
+        try shaped.emit(c.scene, (line.x + padding + icon_space) * c.scale, (line.y + 11) * c.scale + (shaped.ascent - shaped.descent) / 2, ink);
+        line.x += width + 5;
+    }
+};
 
 fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
     const c = f.c;
@@ -957,78 +1657,116 @@ fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
     const doc = try tools.payload(a, e.Text);
     const nested = tools.field(doc.args, &.{"usage"});
     const usage = if (nested == .object) nested else doc.args;
-    const inputs = &.{ "input_tokens", "prompt_tokens" };
-    const outputs = &.{ "output_tokens", "completion_tokens" };
-    if (tools.field(usage, inputs) == .null and tools.field(usage, outputs) == .null) return 0;
-    const in_tok = tools.number(usage, inputs);
-    const out_tok = tools.number(usage, outputs);
-    const total_tok = blk: {
-        const raw = tools.number(usage, &.{ "total_tokens", "totalTokens" });
-        break :blk if (raw > 0) raw else in_tok + out_tok;
+    const in_tok = tools.number(usage, &.{ "input_tokens", "prompt_tokens" });
+    const out_tok = tools.number(usage, &.{ "output_tokens", "completion_tokens" });
+    const details = tools.field(usage, &.{ "prompt_tokens_details", "input_tokens_details" });
+    const reads = &.{ "cache_read_tokens", "cache_read_input_tokens" };
+    const inclusive_cache = tools.field(usage, &.{ "cached_input_tokens", "cached_tokens" }) != .null or tools.field(details, &.{"cached_tokens"}) != .null;
+    const inclusive = inclusive_cache and tools.field(usage, reads) == .null;
+    const cached_tok = if (inclusive) @max(tools.number(usage, &.{ "cached_input_tokens", "cached_tokens" }), tools.number(details, &.{"cached_tokens"})) else tools.number(usage, reads);
+    const write_tok = tools.number(usage, &.{ "cache_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens" });
+    const reported_total = tools.number(usage, &.{"total_tokens"});
+    // Codex includes cache reads in input, and can report writes either inside input or separately.
+    const additive_write = reported_total > 0 and in_tok +| write_tok +| out_tok == reported_total;
+    const fresh_tok = if (inclusive) in_tok -| cached_tok -| (if (additive_write) @as(usize, 0) else write_tok) else in_tok;
+    const prompt = fresh_tok +| cached_tok +| write_tok;
+    const total = if (reported_total > 0) reported_total else if (usage == .null) std.fmt.parseInt(usize, tools.trim(e.Text), 10) catch 0 else prompt +| out_tok;
+    const known = tools.field(usage, &.{"cache_known"});
+    const cache_known = (known == .bool and known.bool) or inclusive_cache or cached_tok > 0 or write_tok > 0;
+    const dur_ms = @max(tools.number(doc.args, &.{"duration_ms"}), tools.number(usage, &.{"duration_ms"}));
+    const seconds = @as(f64, @floatFromInt(dur_ms)) / 1000;
+    const speed_fields = &.{ "tok_per_sec", "tokens_per_sec" };
+    const usage_speed = tools.field(usage, speed_fields);
+    const speed = if (usage_speed == .null) tools.field(doc.args, speed_fields) else usage_speed;
+    const rate: f64 = switch (speed) {
+        .float => speed.float,
+        .integer => @floatFromInt(speed.integer),
+        else => if (seconds > 0) @as(f64, @floatFromInt(out_tok)) / seconds else 0,
     };
-    const cached_tok = tools.number(usage, &.{ "cached_input_tokens", "cache_read_input_tokens", "cached_tokens", "cacheReadInputTokens" });
-    const dur_ms_top = tools.number(doc.args, &.{ "duration_ms", "durationMs" });
-    const dur_ms = if (dur_ms_top > 0) dur_ms_top else tools.number(usage, &.{ "duration_ms", "durationMs" });
-    const dur_s: f64 = @as(f64, @floatFromInt(dur_ms)) / 1000.0;
-    const tok_s: f64 = if (out_tok > 0 and dur_s >= 0.05) @as(f64, @floatFromInt(out_tok)) / dur_s else 0;
-    const cache_pct: f64 = if (cached_tok > 0 and in_tok > 0) @min(100.0, 100.0 * @as(f64, @floatFromInt(cached_tok)) / @as(f64, @floatFromInt(in_tok))) else 0;
-
-    var x = r.x;
-    const h: f32 = 22;
-    if (tok_s >= 1.0 and r.right() - x >= 68) {
-        try c.icon(.activity, rect(x, r.y + 5, 12, 12), p.accent);
-        x += 16;
-        const tps = try std.fmt.allocPrint(a, "{d:.1} tok/s", .{tok_s});
-        const tw = @min(@max(0, r.right() - x), 2 + try b.textWidth(c, tps, 11, .medium));
-        try traceLabel(c, rect(x, r.y, tw, h), tps, 11, p.text_muted);
-        x += tw + 6;
-        if (r.right() - x >= 12) {
-            try c.label(rect(x, r.y, 8, h), "·", 11, p.text_subtle, true);
-            x += 12;
+    var line = UsageLine{ .area = r, .x = r.x, .y = r.y };
+    if (rate > 0) {
+        const tps = if (rate >= 100) try std.fmt.allocPrint(a, "{d:.0} tok/s", .{rate}) else try std.fmt.allocPrint(a, "{d:.1} tok/s", .{rate});
+        try line.part(c, tps, 11, .semibold, p.text_muted, null, true);
+    }
+    var parts: std.ArrayList([]const u8) = .empty;
+    if (out_tok > 0) try parts.append(a, try std.fmt.allocPrint(a, "{s} {s}", .{ f.s.tr("Output", "输出"), try tokenCount(a, out_tok) }));
+    if (total > 0) try parts.append(a, try std.fmt.allocPrint(a, "{s} {s} tok", .{ f.s.tr("Total", "总计"), try tokenCount(a, total) }));
+    if (seconds > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d:.1}s", .{seconds}));
+    for (parts.items) |part| {
+        const txt = if (line.x > r.x) try std.mem.concat(a, u8, &.{ "· ", part }) else part;
+        try line.part(c, txt, 11, .medium, p.text_subtle, null, false);
+    }
+    if (prompt > 0 and cache_known) {
+        const pct = 100 * @as(f64, @floatFromInt(cached_tok)) / @as(f64, @floatFromInt(prompt));
+        const lbl = if (f.s.language == .en) try std.fmt.allocPrint(a, "{d:.1}% cache", .{pct}) else try std.fmt.allocPrint(a, "命中 {d:.1}%", .{pct});
+        if (pct >= 50) {
+            const bg = if (p.dark) b.ui.theme.withAlpha(p.success, 0.10) else b.ui.theme.withAlpha(p.success_surface, 0.78);
+            try line.part(c, lbl, 10.5, .medium, if (p.dark) b.ui.theme.withAlpha(p.success, 0.86) else p.success, bg, false);
+        } else {
+            try line.part(c, if (line.x > r.x) try std.mem.concat(a, u8, &.{ "· ", lbl }) else lbl, 11, .medium, p.text_subtle, null, false);
         }
     }
-    const summary = if (f.s.language == .en)
-        try std.fmt.allocPrint(a, "{s} out · {s} total", .{ try tokenCount(a, out_tok), try tokenCount(a, total_tok) })
-    else
-        try std.fmt.allocPrint(a, "输出 {s} · 总计 {s}", .{ try tokenCount(a, out_tok), try tokenCount(a, total_tok) });
-    const sum_met = try c.text.measure(summary, .{ .px = 11 * c.scale, .weight = .medium, .tnum = true }, @max(1, r.right() - x) * c.scale);
-    const sw = @min(@max(0, r.right() - x), 2 + @ceil(sum_met.width / c.scale));
-    if (sw > 4) {
-        try traceLabel(c, rect(x, r.y, sw, h), summary, 11, p.text_subtle);
-        x += sw + 6;
-    }
-    if (dur_s >= 0.1 and r.right() - x >= 38) {
-        const d_lbl = try std.fmt.allocPrint(a, "· {d:.1}s", .{dur_s});
-        const dw = @min(@max(0, r.right() - x), 2 + try b.textWidth(c, d_lbl, 11, .medium));
-        try traceLabel(c, rect(x, r.y, dw, h), d_lbl, 11, p.text_subtle);
-        x += dw + 8;
-    }
-    if (cache_pct >= 50.0 and r.right() - x >= 56) {
-        const c_lbl = if (f.s.language == .en)
-            try std.fmt.allocPrint(a, "{d:.0}% cache", .{cache_pct})
-        else
-            try std.fmt.allocPrint(a, "{d:.0}% 缓存", .{cache_pct});
-        const cw = @min(@max(0, r.right() - x), 14 + try b.textWidth(c, c_lbl, 10.5, .medium));
-        const pill = rect(x, r.y + 2.5, cw, 17);
-        try c.box(pill, 8.5, b.ui.theme.withAlpha(p.ok_text, if (p.dark) 0.16 else 0.11));
-        try c.labelStyled(pill, c_lbl, .{ .px = 10.5, .weight = .medium, .align_x = .center, .color = p.ok_text });
-    }
-    return h;
+    return if (line.x == r.x) 0 else line.y - r.y + 22;
 }
 
-fn attachments(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment) !f32 {
-    var flow = b.image_lightbox.AttachmentLayout{ .area = r };
-    for (files, 0..) |file, i| {
-        const image = f.s.images != null and b.image_lightbox.isImage(file);
-        const tile = flow.next(image);
-        if (image) {
-            try b.image_lightbox.attachmentThumbnail(f, w.childId(key, i), tile, file);
-        } else {
-            try f.c.border(tile, 8, f.c.palette.surface, f.c.palette.border_subtle, 1);
-            try f.c.fileIcon(b.fallback(file.path, file.name), rect(tile.x + 6, tile.y + 4, 16, 16));
-            try f.c.label(rect(tile.x + 28, tile.y, tile.w - 34, tile.h), b.fallback(file.name, file.path), 12, f.c.palette.text, false);
+fn attachments(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment, right_align: bool, paint_tiles: bool) !f32 {
+    return attachmentGrid(f, key, r, files, right_align, paint_tiles, null);
+}
+fn attachmentGrid(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment, right_align: bool, paint_tiles: bool, used_width: ?*f32) !f32 {
+    const media = b.image_lightbox;
+    const c = f.c;
+    var flow = media.AttachmentLayout{ .area = r };
+    var count: usize = 0;
+    for (files) |file| {
+        if (media.isImage(file)) count += 1;
+    }
+    const tiles = try c.temp().alloc(b.R, files.len);
+    const paths = try c.temp().alloc([]const u8, files.len);
+    var row_start: usize = 0;
+    for (files, tiles, paths, 0..) |file, *tile, *path, i| {
+        path.* = try media.attachmentPath(f, file);
+        var width: f32 = 200;
+        var height: f32 = 52;
+        if (media.isImage(file)) {
+            if (count == 1) {
+                var aspect: f32 = 4.0 / 3.0;
+                if (f.s.images) |*cache| {
+                    if (try cache.get(c, path.*, .thumbnail)) |img| aspect = b.num(img.original_width) / b.num(img.original_height);
+                }
+                width = std.math.clamp(180 * aspect, 80, 240);
+                height = std.math.clamp(240 / aspect, 64, 180);
+            } else {
+                width = if (count >= 4) 104 else 120;
+                height = width;
+            }
+        }
+        tile.* = flow.place(width, height);
+        if (used_width) |used| used.* = @max(used.*, tile.right() - r.x);
+        if (right_align and i > 0 and tile.y != tiles[i - 1].y) {
+            const offset = r.right() - tiles[i - 1].right();
+            for (tiles[row_start..i]) |*prev| prev.x += offset;
+            row_start = i;
         }
     }
+    if (!paint_tiles or files.len == 0) return flow.heightUsed();
+    if (right_align) {
+        const offset = r.right() - tiles[tiles.len - 1].right();
+        for (tiles[row_start..]) |*tile| tile.x += offset;
+    }
+    var images: std.ArrayList(media.GalleryItem) = .empty;
+    var clicked: ?usize = null;
+    for (files, paths, tiles, 0..) |file, path, tile, i| {
+        const id = w.childId(key, i);
+        if (f.s.images != null and media.isImage(file)) {
+            if (try media.sourceThumbnail(f, id, tile, path, file.name, true)) clicked = images.items.len;
+            try images.append(c.temp(), .{ .path = path, .title = file.name, .tile = tile, .key = id, .size = file.sizeBytes });
+        } else {
+            try c.border(tile, 10, c.palette.surface, c.palette.border_subtle, 1);
+            try c.fileIcon(b.fallback(path, file.name), rect(tile.x + 8, tile.y + (tile.h - 16) / 2, 16, 16));
+            try c.label(rect(tile.x + 32, tile.y, tile.w - 40, tile.h), b.fallback(file.name, path), 12, c.palette.text, false);
+        }
+    }
+    if (clicked) |index| try media.openAttachmentGallery(f, images.items, index);
     return flow.heightUsed();
 }
 pub fn queuedStackHeight(f: *const b.Frame) f32 {
@@ -1098,53 +1836,83 @@ fn failedRunFor(f: *const b.Frame) ?b.p.Run {
         latest = run;
     }
     if (latest) |run| {
-        if (b.same(run.State, "failed") or b.same(run.State, "interrupted")) return run;
+        if (b.same(run.State, "failed") or b.same(run.State, "interrupted") or b.contains(run.State, "cancel")) return run;
     }
     return null;
+}
+
+fn recoveryAction(c: *b.C, key: u64, r: b.R, icon: w.IconId, label: []const u8, tinted: bool) !bool {
+    const hit = try c.control(key, r, true);
+    const p = c.palette;
+    if (tinted) {
+        try c.border(r, 5, if (hit.hovered) b.ui.theme.withAlpha(p.accent, 0.18) else p.accent_surface, b.ui.theme.withAlpha(p.accent, 0.28), 1);
+    } else if (hit.hovered or (c.focus_visible and hit.focused)) try c.box(r, 5, p.surface_hover);
+    const ink = if (tinted) p.accent else p.text_muted;
+    try c.icon(icon, rect(r.x + 9, r.y + 5, 12, 12), ink);
+    try c.labelStyled(rect(r.x + 26, r.y, r.w - 34, 22), label, .{ .px = 11.5, .weight = .semibold, .color = ink, .ellipsis = false });
+    return hit.clicked;
 }
 
 fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, status: []const u8, detail: []const u8) !f32 {
     const c = f.c;
     const p = c.palette;
-    const is_interrupted = b.contains(status, "interrupt") or b.contains(status, "cancel");
-    const accent = if (is_interrupted) p.warning else p.danger;
-    const heading = if (is_interrupted) f.s.tr("Turn interrupted", "本轮已中断") else f.s.tr("Turn failed", "本轮执行失败");
-    const msg = b.fallback(tools.trim(detail), if (is_interrupted) f.s.tr("Execution was stopped before completion.", "执行在完成前已中止。") else f.s.tr("The runtime returned an error.", "运行时返回了错误。"));
-
-    var layout = try c.text.layoutLines(c.temp(), msg, .{ .px = 12 * c.scale }, @max(1, r.w - 36) * c.scale, .word, false);
-    defer layout.deinit();
-    const text_h = @min(72, layout.metrics.height / c.scale);
-    const h = 74 + text_h;
-    const card = rect(r.x, r.y, r.w, h);
-    try c.border(card, 10, b.ui.theme.withAlpha(accent, 0.08), b.ui.theme.withAlpha(accent, 0.28), 1);
-    try c.box(rect(card.x, card.y + 1, 3.5, card.h - 2), 2, accent);
-    try c.icon(if (is_interrupted) .circle_pause else .circle_alert, rect(card.x + 12, card.y + 10, 16, 16), accent);
-    try c.labelWeight(rect(card.x + 34, card.y + 8, card.w - 46, 20), heading, 13, .semibold, accent, false);
-    try layout.emitGlyphs(c.scene, (card.x + 14) * c.scale, (card.y + 32) * c.scale, p.text_muted);
-
-    const by = card.bottom() - 36;
-    var bx = card.x + 14;
-    const cont_lbl = f.s.tr("Continue", "继续");
-    const cont_w = 24 + try b.textWidth(c, cont_lbl, 12.5, .medium);
-    if ((try w.button(c, b.keyId(key, "continue"), rect(bx, by, cont_w, 28), .{ .label = cont_lbl, .leading = .play, .variant = .primary })).clicked) {
-        try f.emit(.{ .continue_turn = .{ .thread_id = f.thread.ID, .run_id = run_id } });
+    const interrupted = b.contains(status, "interrupt") or b.contains(status, "cancel");
+    const agent = b.fallback(f.thread.Runtime, f.thread_model.runtime);
+    const heading = if (interrupted)
+        try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ assistantName(b.p.canonicalRuntimeId(agent)) orelse b.fallback(agent, "Kephal"), f.s.tr("Interrupted", "已中断") })
+    else
+        f.s.tr("Turn failed", "本轮执行失败");
+    const left = r.x + (if (interrupted) @as(f32, 4) else 16);
+    const right = r.right() - 4;
+    const ink = if (interrupted) p.text_muted else p.danger;
+    const labels = [_][]const u8{ f.s.tr("Continue", "继续"), f.s.tr("Retry", "重试"), f.s.tr("Copy diagnostics", "复制诊断") };
+    const count: usize = if (interrupted) 2 else 3;
+    var widths: [3]f32 = undefined;
+    var actions_w: f32 = 0;
+    for (labels[0..count], widths[0..count]) |label, *width| {
+        width.* = 12 + 5 + try b.textWidth(c, label, 11.5, .semibold) + 18;
+        actions_w += width.* + 4;
     }
-    bx += cont_w + 6;
-    const retry_lbl = f.s.tr("Retry", "重试");
-    const retry_w = 24 + try b.textWidth(c, retry_lbl, 12.5, .medium);
-    if ((try w.button(c, b.keyId(key, "retry"), rect(bx, by, retry_w, 28), .{ .label = retry_lbl, .leading = .refresh, .variant = .secondary })).clicked) {
-        try f.emit(.{ .retry_turn = .{ .thread_id = f.thread.ID, .run_id = run_id } });
+    actions_w -= 4;
+    const title_w = try b.textWidth(c, heading, 12.5, .semibold);
+    const wrapped = left + 22 + title_w + 8 + actions_w > right;
+    const label_edge = if (wrapped) right else right - actions_w - 8;
+    try c.icon(if (interrupted) .circle_pause else .circle_alert, rect(left, r.y + 8, 14, 14), ink);
+    try c.labelWeight(rect(left + 22, r.y, @min(title_w, label_edge - left - 22), 30), heading, 12.5, .semibold, ink, false);
+    const msg = tools.trim(detail);
+    const detail_x = left + 28 + title_w;
+    if (interrupted and msg.len != 0 and detail_x < label_edge) {
+        try c.label(rect(detail_x, r.y, label_edge - detail_x, 30), try std.mem.concat(c.temp(), u8, &.{ "· ", msg }), 11.5, p.text_subtle, false);
     }
-    bx += retry_w + 6;
-    const diag_lbl = f.s.tr("Copy diagnostics", "复制诊断信息");
-    const diag_w = @min(@max(88, card.right() - bx - 12), 24 + try b.textWidth(c, diag_lbl, 12.5, .medium));
-    if (bx + diag_w <= card.right() - 8) {
-        if ((try w.button(c, b.keyId(key, "diag"), rect(bx, by, diag_w, 28), .{ .label = diag_lbl, .leading = .copy, .variant = .ghost })).clicked) {
-            const diag = try std.fmt.allocPrint(c.temp(), "Thread: {s}\nRun: {s}\nState: {s}\nDetail: {s}", .{ f.thread.ID, run_id, status, msg });
-            try f.emit(.{ .copy_text = diag });
+    var x = if (wrapped) left else right - actions_w;
+    var y = r.y + @as(f32, if (wrapped) 30 else 4);
+    const ids = [_][]const u8{ "continue", "retry", "diag" };
+    const icons = [_]w.IconId{ .corner_down_right, .rotate_cw, .copy };
+    for (0..count) |i| {
+        if (x > left + 0.1 and x + widths[i] > right + 0.1) {
+            x = left;
+            y += 26;
         }
+        if (try recoveryAction(c, b.keyId(key, ids[i]), rect(x, y, widths[i], 22), icons[i], labels[i], i == 0)) {
+            switch (i) {
+                0 => try f.emit(.{ .continue_turn = .{ .thread_id = f.thread.ID, .run_id = run_id } }),
+                1 => try f.emit(.{ .retry_turn = .{ .thread_id = f.thread.ID, .run_id = run_id } }),
+                else => try f.emit(.{ .copy_text = try std.fmt.allocPrint(c.temp(), "Thread: {s}\nRun: {s}\nState: {s}\nDetail: {s}", .{ f.thread.ID, run_id, status, msg }) }),
+            }
+        }
+        x += widths[i] + 4;
     }
-    return h;
+    var bottom = y + 26;
+    if (!interrupted) {
+        if (msg.len != 0) {
+            var layout = try c.text.layoutLines(c.temp(), msg, .{ .px = 11.5 * c.scale, .mono = true }, @max(1, right - left) * c.scale, .word, false);
+            defer layout.deinit();
+            try layout.emitGlyphs(c.scene, left * c.scale, bottom * c.scale, p.fail_accent);
+            bottom += layout.metrics.height / c.scale + 4;
+        }
+        try c.box(rect(r.x + 2, r.y + 2, 2, bottom - r.y - 4), 0, p.fail_accent);
+    }
+    return bottom - r.y;
 }
 
 fn paintDiagnosticBanner(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
@@ -1238,12 +2006,17 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
 
 fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     const f = b.Frame.get(c);
+    const was_instant = c.instant_transition;
+    if (!motionAllowed(f)) c.instant_transition = true;
+    defer c.instant_transition = was_instant;
     const s = &f.s.timeline;
     const p = c.palette;
     s.rows_painted += 1;
     const width = b.columnWidth(row_rect);
-    const r = rect(row_rect.x + (row_rect.w - width) / 2, row_rect.y + s.paint_offset, width, row_rect.h);
+    const top_pad = if (index == 0) s.top_pad else 0;
+    const r = rect(row_rect.x + (row_rect.w - width) / 2, row_rect.y + s.paint_offset + top_pad, width, row_rect.h - top_pad);
     if (s.history_slot and index == 0) {
+        if (!f.store.has_older) return;
         const text = if (f.store.loading_older) f.s.tr("Loading…", "正在加载…") else f.s.tr("Load earlier messages", "加载更早消息");
         const width_pill = @as(f32, if (f.store.loading_older) 54 else 28) + try b.textWidth(c, text, 14, .medium);
         const pill = rect(r.x + (r.w - width_pill) / 2, r.y + 4, width_pill, 30);
@@ -1253,7 +2026,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             s.list.following_bottom = false;
             try c.events.append(c.input_arena.allocator(), .{ .target = b.id("chat.list"), .input = .{ .scroll = .{ .at = c.pointer, .dy = -1 } } });
         }
-        if (f.store.loading_older) try b.live_shimmer.paintSpinningLoader(f, rect(pill.x + 6, pill.y + 8, 14, 14), p.accent, true);
+        if (f.store.loading_older) try b.live_shimmer.paintSpinningLoader(f, rect(pill.x + 6, pill.y + 8, 14, 14), p.accent, f.store.connected);
         return;
     }
     const i = index - @intFromBool(s.history_slot);
@@ -1277,9 +2050,15 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         const key = segment.key;
         arrival_key = key;
         if (segment.kind == .turn) {
+            if (segment.live) {
+                arrival_key = null;
+                _ = s.arrival_times.remove(key);
+            }
             h = try turnHeader(f, segment, r);
-        } else if (inputEntry(e) and e.Text.len > 0) {
-            h = try userBubble(f, key, r, e.Text);
+        } else if (inputEntry(e)) {
+            arrival_key = null;
+            _ = s.arrival_times.remove(key);
+            h = try userBubble(f, key, r, e);
             try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e);
             try b.chat_annotations.paintMessagePins(f, key, rect(r.x, r.y, r.w, h));
         } else if (segment.kind == .plan) {
@@ -1294,7 +2073,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         } else if (b.same(e.Kind, "changes")) {
             const files = try diffs.parseTurnChangesWithHistory(c.temp(), e, entries, b.fallback(f.thread.Worktree, f.project.Path));
             var expanded = s.changes_expanded.contains(key);
-            h = try diffs.paintTurnChangesCard(f, key, r, files, &expanded, &s.diff_files_expanded);
+            h = try diffs.paintTurnSummary(f, key, r, files, try diffs.Summary.parse(c.temp(), e), &expanded, &s.diff_files_expanded);
             if (expanded != s.changes_expanded.contains(key)) try toggle(&s.changes_expanded, f, key);
         } else if (b.same(e.Kind, "diagnostic")) {
             h = try paintDiagnosticBanner(f, r, e);
@@ -1305,51 +2084,55 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         } else if (segment.kind == .reasoning) {
             h = try paintReasoning(f, segment, r);
         } else if (segment.kind == .tools) {
-            h = try toolSegment(f, segment, r);
+            if (segment.live) arrival_key = null;
+            h = if (segment.live) try unfoldStatus(f, r, segment) else try toolSegment(f, segment, r);
         } else if (!inputEntry(e)) {
-            const doc = try document(f, key, b.fallback(e.Text, e.Title));
+            const assistant = b.same(e.Kind, "assistant");
+            const pstream = if (assistant) try paced(f, segment, e.Text) else null;
+            const revealing = if (pstream) |pacer| pacer.active(c.now) else false;
+            const doc = try document(f, key, if (pstream) |pacer| e.Text[0..pacer.shown] else b.fallback(e.Text, e.Title));
             if (!segment.omit_avatar) {
                 const avatar = rect(r.x, r.y, 22, 22);
                 try c.border(avatar, 7, p.surface_raised, p.border, 1);
                 const mark = rect(avatar.x + 4.25, avatar.y + 4.25, 13.5, 13.5);
-                const runtime = b.fallback(b.p.canonicalRuntimeId(e.Title), f.thread_model.runtime);
-                if (runtime.len == 0) try c.kephalMark(mark) else try c.runtimeBrand(runtime, mark, null);
-                const title = b.fallback(e.Title, b.fallback(runtime, "Kephal"));
-                try c.labelWeight(rect(r.x + 29, r.y, r.w - 36, 22), assistantName(b.p.canonicalRuntimeId(title)) orelse title, 12.5, .semibold, p.text, false);
+                const runtime = assistantRuntime(f, e.Title);
+                if (runtime.len == 0) try c.kephalMark(mark) else try agents.paintBrand(c, runtime, mark);
+                try c.labelWeight(rect(r.x + 29, r.y, r.w - 36, 22), assistantName(runtime) orelse "Kephal", 12.5, .semibold, p.text, false);
                 h = 28;
             }
-            h += try render.paintWithState(f, key, doc, rect(r.x, r.y + h, r.w, 0), true, &s.markdown);
+            h += try render.paintProse(f, key, doc, rect(r.x, r.y + h, r.w, 0), true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = if (pstream) |pacer| revealFor(f, pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()) else null });
             if (segment.live) {
-                const sw = try stopWidth(f);
-                try stop(f, rect(r.right() - sw, r.y + h, sw, 24));
-                h += 24;
+                try liveStatus(f, b.keyId(key, "live.status"), rect(r.x, r.y + h, r.w, 26), false);
+                h += 26;
             }
-            const footer_y = r.y + h + 2;
-            var footer_h: f32 = 0;
-            if (s.markdown.streaming_key != key) if (s.usage.get(segment.start)) |i_usage| {
-                footer_h = try usageCaption(f, rect(r.x, footer_y, @max(0, r.w - 30), 22), entries[i_usage]);
-            };
-            const copy_id = w.childId(key, b.id("message.copy"));
-            const copy_rect = rect(r.right() - 24, footer_y - 1, 24, 24);
-            const copy = try c.control(copy_id, copy_rect, true);
-            if (copy.clicked) try f.emit(.{ .copy_text = b.fallback(e.Text, e.Title) });
-            const copied = try render.copyFeedback(c, &s.markdown, copy_id, copy.clicked);
-            if (footer_h > 0) h += @max(footer_h, 24) else if (!segment.live) h += 6;
-            const hover_bounds = rect(r.x, r.y, r.w, h + 24);
-            const show_copy = copied or (c.layout.focus_trap == null and hover_bounds.contains(c.pointer)) or (c.focus_visible and copy.focused);
-            const copy_op = try c.tweenFade(b.keyId(copy_id, "fade"), if (show_copy) 1 else 0, 0.14, .easeOut);
-            if (copy_op > 0.01) {
-                if (copy.hovered or copy.focused) {
-                    try c.box(copy_rect, 6, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * copy_op));
+            if (!segment.live and !revealing) {
+                const footer_y = r.y + h + 2;
+                var footer_h: f32 = 0;
+                if (s.markdown.streaming_key != key) if (s.usage.get(segment.start)) |i_usage| {
+                    footer_h = try usageCaption(f, rect(r.x, footer_y, @max(0, r.w - 30), 22), entries[i_usage]);
+                };
+                const copy_id = w.childId(key, b.id("message.copy"));
+                const copy_rect = rect(r.right() - 24, footer_y - 1, 24, 24);
+                const copy = try c.control(copy_id, copy_rect, true);
+                if (copy.clicked) try f.emit(.{ .copy_text = b.fallback(e.Text, e.Title) });
+                const copied = try render.copyFeedback(c, &s.markdown, copy_id, copy.clicked);
+                if (footer_h > 0) h += @max(footer_h, 24) else if (!segment.live) h += 6;
+                const hover_bounds = rect(r.x, r.y, r.w, h + 24);
+                const show_copy = copied or (c.layout.focus_trap == null and hover_bounds.contains(c.pointer)) or (c.focus_visible and copy.focused);
+                const copy_op = try c.tween(b.keyId(copy_id, "fade"), if (show_copy) 1 else 0, 0.14, .easeOut);
+                if (copy_op > 0.01) {
+                    if (copy.hovered or copy.focused) {
+                        try c.box(copy_rect, 6, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * copy_op));
+                    }
+                    const base_ink = if (copied) p.ok_text else p.icon_muted;
+                    try c.icon(if (copied) .check else .copy, rect(copy_rect.x + 5.5, copy_rect.y + 5.5, 13, 13), b.ui.theme.withAlpha(base_ink, base_ink[3] * copy_op));
                 }
-                const base_ink = if (copied) p.ok_text else p.icon_muted;
-                try c.icon(if (copied) .check else .copy, rect(copy_rect.x + 5.5, copy_rect.y + 5.5, 13, 13), b.ui.theme.withAlpha(base_ink, base_ink[3] * copy_op));
             }
             try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e);
             try b.chat_annotations.paintMessagePins(f, key, rect(r.x, r.y, r.w, h));
         }
-        if (segment.kind != .turn) if (e.Attachments) |files| {
-            h += try attachments(f, b.keyId(key, "attachments"), rect(r.x, r.y + h, r.w, 0), files);
+        if (segment.kind != .turn and !inputEntry(e)) if (e.Attachments) |files| {
+            h += try attachments(f, b.keyId(key, "attachments"), rect(r.x, r.y + h, r.w, 0), files, false, true);
         };
         try b.chat_navigator.paintArrivalHighlight(f, key, rect(r.x, r.y, r.w, h));
     } else if (i < approval_end) {
@@ -1358,37 +2141,111 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         const fr = failed_run.?;
         h = try paintRecoveryBar(f, b.keyId(b.id("chat.recovery"), fr.ID), r, fr.ID, fr.State, fr.Detail);
     } else {
-        h = try nowLine(f, r);
+        h = try unfoldStatus(f, r, null);
     }
 
-    // Incoming message arrival 180ms easeOut opacity fade.
+    // Incoming rows rise four DIP while fading in.
     if (arrival_key) |ak| {
         if (s.arrival_times.get(ak)) |started| {
             const dt_arr = c.now - started;
-            if (dt_arr < 0.18 and !c.instant_transition and !c.scheduler.reduce_motion) {
-                const op: f32 = @floatCast(b.core.motion.Easing.sample(.easeOut, std.math.clamp(dt_arr / 0.18, 0, 1)));
-                c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, 0, 1, 1, 0, 0, op);
+            if (dt_arr < 0.18 and motionAllowed(f)) {
+                const op: f32 = @floatCast(b.core.motion.Easing.sample(.softEase, std.math.clamp(dt_arr / 0.18, 0, 1)));
+                c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, (1 - op) * 4 * c.scale, 1, 1, 0, 0, op);
                 if (!c.paused()) c.animate();
-            } else {
+            } else if (i >= total or s.segments.items[i].kind != .reasoning or dt_arr >= 0.24 or !motionAllowed(f)) {
                 _ = s.arrival_times.remove(ak);
             }
         }
     }
 
-    h += semanticGap(f, s, i, total);
+    h += top_pad + semanticGap(f, s, i, total);
     if (@abs(row_rect.h - h) > 0.1) {
         s.paint_offset += h - row_rect.h;
         try s.measurements.append(f.s.allocator, .{ .index = index, .height = h });
     }
 }
 
-fn findSelectedRuntimeInfo(f: *const b.Frame) ?b.p.RuntimeInfo {
-    if (f.s.runtimes.len == 0) return null;
-    const rt_id = b.composer.selection(@constCast(f)).runtime;
-    for (f.s.runtimes) |rt| {
-        if (b.same(@import("model_catalog.zig").runtimeID(rt), rt_id)) return rt;
+pub fn installerHeight(f: *const b.Frame) f32 {
+    for (f.s.runtimes) |rt| if (rt.Available) return 0;
+    return 144;
+}
+
+fn nebulaPalette(p: b.ui.theme.Palette) bool {
+    return switch (p.preset) {
+        .spring_missive, .nebula, .graphite => true,
+    };
+}
+
+fn installAgents(f: *b.Frame, card: b.R) !void {
+    const c = f.c;
+    const p = c.palette;
+    try c.border(card, 12, p.surface_raised, p.border, 1);
+    const inner = card.inset(.symmetric(16, 14));
+    try c.icon(.download, rect(inner.x, inner.y + 4.5, 15, 15), p.accent);
+    const settings = f.s.tr("Settings", "设置");
+    const sw = 39 + try b.textWidth(c, settings, 12.5, .medium);
+    if ((try w.button(c, b.id("welcome.settings"), rect(inner.right() - sw, inner.y, sw, 24), .{ .label = settings, .variant = .ghost, .leading = .settings })).clicked) try f.emit(.open_settings);
+    try c.labelWeight(rect(inner.x + 23, inner.y, @max(0, inner.w - 31 - sw), 24), f.s.tr("Install an Agent CLI directly inside Kephal", "无需手动下载，可直接在应用内一键安装 Agent CLI"), 13, b.weight(620), p.text, false);
+    const registered = [_][]const u8{ "codex", "claude", "agy", "pi", "dim" };
+    const tile_w = @max(1, (inner.w - 8 * b.num(registered.len - 1)) / b.num(registered.len));
+    for (registered, 0..) |id, i| {
+        const tile = rect(inner.x + b.num(i) * (tile_w + 8), inner.y + 34, tile_w, inner.h - 34);
+        const hit = try c.control(b.keyId(b.id("welcome.install"), id), tile, f.store.connected);
+        try c.border(tile, 10, if (hit.hovered) p.surface_hover else p.surface, if (hit.hovered) p.accent else p.border_subtle, 1);
+        try c.agentTile(id, rect(tile.x + (tile.w - 26) / 2, tile.y + 10, 26, 26), false);
+        try c.labelWeight(rect(tile.x + 3, tile.y + 42, tile.w - 6, 15), @import("model_catalog.zig").runtimeName(id), 12.5, .semibold, p.text, true);
+        const action = f.s.tr("Install now", "立即安装");
+        const aw = @min(@max(0, tile.w - 6), 15 + try b.textWidth(c, action, 11, b.weight(580)));
+        const ax = tile.x + (tile.w - aw) / 2;
+        try c.icon(.download, rect(ax, tile.y + 61.5, 11, 11), p.accent);
+        try c.labelWeight(rect(ax + 15, tile.y + 60, @max(0, aw - 15), 14), action, 11, b.weight(580), p.accent, false);
+        if (hit.clicked) try f.emit(.{ .install_runtime = id });
     }
-    return null;
+}
+
+pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
+    const c = f.c;
+    const p = c.palette;
+    const cx = pane.x + pane.w / 2;
+    const width = @min(440, @max(1, pane.w - 56));
+    const body = f.s.tr("Choose a local folder or Git repository to start working.", "选择本地文件夹或 Git 仓库即可开始工作。");
+    var lines = try c.text.layoutLines(c.temp(), body, .{ .px = 13.5 * c.scale }, width * c.scale, .word, false);
+    defer lines.deinit();
+    const line_h: f32 = 13.5 * 1.55;
+    const body_h = b.num(lines.lines.items.len) * line_h;
+    var y = pane.y + (pane.h - (44 + 14 + 28 + 14 + body_h + 22 + 34)) / 2;
+    try c.kephalMark(rect(cx - 44, y, 88, 44));
+    y += 58;
+    try c.labelWeight(rect(cx - width / 2, y, width, 28), f.s.tr("Open a local project", "打开本地项目"), 22, b.weight(650), p.text, true);
+    y += 42;
+    for (lines.lines.items) |ln| {
+        try c.label(rect(cx - width / 2, y, width, line_h), body[ln.from..ln.to], 13.5, p.text_muted, true);
+        y += line_h;
+    }
+    const label = f.s.tr("Open project", "打开项目");
+    const button_w = @min(width, 48.5 + try b.textWidth(c, label, 13, b.weight(600)));
+    const button = rect(cx - button_w / 2, y + 22, button_w, 34);
+    const hit = try c.control(b.id("empty.primary"), button, f.store.connected);
+    const white = b.ui.theme.hex(0xffffff);
+    const tone = if (hit.pressed) b.ui.theme.hex(0) else white;
+    const active = f.store.connected;
+    const tint: f32 = if (active and (hit.hovered or hit.pressed)) 0.08 else 0;
+    const alpha: f32 = if (active) 1 else 0.42;
+    const q = c.pixels(button);
+    if (active) try c.scene.shadow(.{ q[0], q[1] + 2 * c.scale, q[2], q[3] }, 10 * c.scale, b.ui.theme.withAlpha(p.send_grad[0], 0.32), 7 * c.scale, q, false);
+    const quarter = (q[2] + q[3]) / 4;
+    const mid_x = q[0] + q[2] / 2;
+    const mid_y = q[1] + q[3] / 2;
+    try c.scene.gradient(q, 10 * c.scale, false, .{ mid_x - quarter, mid_y - quarter, mid_x + quarter, mid_y + quarter }, &.{
+        .{ .at = 0, .color = b.ui.theme.withAlpha(b.ui.theme.mix(p.send_grad[0], tone, tint), alpha) },
+        .{ .at = 1, .color = b.ui.theme.withAlpha(b.ui.theme.mix(p.send_grad[1], tone, tint), alpha) },
+    });
+    try c.box(rect(button.x + 2, button.y + 0.5, @max(0, button.w - 4), 1), 0.5, b.ui.theme.withAlpha(white, 0.24 * alpha));
+    if (hit.focused and c.focus_visible) try c.border(button, 10, @splat(0), p.focus, 1.5);
+    const ink = b.ui.theme.withAlpha(white, alpha);
+    try c.icon(.plus, rect(button.x + 14, button.y + 9.75, 14.5, 14.5), ink);
+    try c.labelWeight(rect(button.x + 34.5, button.y, @max(0, button.w - 48.5), 34), label, 13, b.weight(600), ink, false);
+    if (hit.clicked) try f.emit(.open_project_picker);
 }
 
 fn paintHeroHeader(f: *b.Frame, pane: b.R, cx: f32, col_w: f32, start_y: f32) !f32 {
@@ -1419,103 +2276,90 @@ fn paintHeroHeader(f: *b.Frame, pane: b.R, cx: f32, col_w: f32, start_y: f32) !f
     if (p_hit.clicked) try f.emit(.open_project_picker);
     y += 38;
 
-    // Install Agent guidance card when selected runtime is unavailable
-    if (findSelectedRuntimeInfo(f)) |rt| {
-        if (!rt.Available and rt.ID.len > 0) {
-            const card_w = @min(col_w, 480);
-            const card = rect(cx - card_w / 2, y, card_w, 56);
-            try c.border(card, 12, b.ui.theme.withAlpha(p.warning, 0.08), b.ui.theme.withAlpha(p.warning, 0.30), 1);
-            const rt_id = @import("model_catalog.zig").runtimeID(rt);
-            try c.agentTile(rt_id, rect(card.x + 12, card.y + 14, 28, 28), false);
-            const install_lbl = f.s.tr("Install now", "立即安装");
-            const btn_w = 24 + try b.textWidth(c, install_lbl, 12, .semibold);
-            const btn_r = rect(card.right() - btn_w - 12, card.y + 13, btn_w, 30);
-            if ((try w.button(c, b.id("welcome.install"), btn_r, .{ .label = install_lbl, .variant = .primary })).clicked) {
-                try f.emit(.{ .install_runtime = rt_id });
-            }
-            const title = try std.fmt.allocPrint(c.temp(), "{s} {s}", .{ f.s.tr("Install", "安装"), b.fallback(rt.Name, rt_id) });
-            try c.labelWeight(rect(card.x + 48, card.y + 9, @max(0, btn_r.x - card.x - 56), 20), title, 13, .semibold, p.text, false);
-            try c.label(rect(card.x + 48, card.y + 29, @max(0, btn_r.x - card.x - 56), 18), b.fallback(rt.Diagnostic, f.s.tr("CLI not detected on PATH", "未检测到该 CLI，可一键安装")), 11.5, p.text_muted, false);
-            y += 68;
-        }
+    if (installerHeight(f) > 0) {
+        try installAgents(f, rect(cx - col_w / 2, y, col_w, 144));
+        y += 144;
     }
     return y;
 }
 
-fn paintStarterCards(f: *b.Frame, cx: f32, col_w: f32, y: f32, card_h: f32) !void {
+const Starter = struct { title: []const u8, description: []const u8, prompt: []const u8, icon: w.IconId };
+
+fn starters(f: *const b.Frame, existing: bool) [3]Starter {
+    const tr = f.s;
+    if (existing) {
+        const prompts = [_][]const u8{
+            tr.tr("Inspect this repository structure, build setup, and key entry points, then summarize how it works.", "梳理当前仓库的目录结构、构建方式和核心入口，并总结整体架构。"),
+            tr.tr("Inspect the current git status and recent commits, and highlight anything that needs attention.", "检查当前 Git 状态与近期提交，指出值得关注的改动或潜在问题。"),
+            tr.tr("Run the test suite, report any failures with root causes, and propose minimal fixes.", "运行项目测试套件，定位失败原因并给出最小化修复方案。"),
+        };
+        return .{
+            .{ .title = tr.tr("Map the repository", "梳理项目结构"), .description = prompts[0], .prompt = prompts[0], .icon = .layers },
+            .{ .title = tr.tr("Review local changes", "检查代码变更"), .description = prompts[1], .prompt = prompts[1], .icon = .file_diff },
+            .{ .title = tr.tr("Run tests & fix issues", "运行测试并排查"), .description = prompts[2], .prompt = prompts[2], .icon = .terminal },
+        };
+    }
+    return .{
+        .{ .title = tr.tr("Map the repository", "梳理项目结构"), .description = tr.tr("Explore key packages, build setup, and main entry points.", "快速了解核心模块、构建配置与主入口文件。"), .prompt = tr.tr("Explore this repository and summarize its structure, build steps, and entry points.", "梳理当前仓库的目录结构、构建方式和核心入口，并总结整体架构。"), .icon = .folder_tree },
+        .{ .title = tr.tr("Inspect recent changes", "检查代码变更"), .description = tr.tr("Check git status and recent commits for risks or follow-ups.", "查看 Git 状态与近期提交，排查潜在风险或遗留问题。"), .prompt = tr.tr("Check git status and recent commits, and highlight anything that needs attention.", "检查当前 Git 状态与近期提交，指出值得关注的改动或潜在问题。"), .icon = .git_compare },
+        .{ .title = tr.tr("Run tests and diagnose", "运行测试并排查"), .description = tr.tr("Run the test suite, locate failures, and propose minimal fixes.", "执行测试套件、定位失败根因并提出最小修复方案。"), .prompt = tr.tr("Run the project test suite, explain any failures, and suggest minimal fixes.", "运行项目测试套件，定位失败原因并给出最小化修复方案。"), .icon = .flask_conical },
+    };
+}
+
+fn starterCards(f: *b.Frame, area: b.R, existing: bool, draw: bool) !f32 {
     const c = f.c;
     const p = c.palette;
-    const starters = [_]struct {
-        title_en: []const u8,
-        title_zh: []const u8,
-        sub_en: []const u8,
-        sub_zh: []const u8,
-        prompt_en: []const u8,
-        prompt_zh: []const u8,
-        icon: w.IconId,
-    }{
-        .{
-            .title_en = "Explore project structure",
-            .title_zh = "梳理项目结构",
-            .sub_en = "Map modules & entry points",
-            .sub_zh = "梳理目录架构与核心入口",
-            .prompt_en = "Explore this project's directory structure, key modules, and entry points.",
-            .prompt_zh = "帮我梳理一下这个项目的目录结构、核心模块和入口点。",
-            .icon = .folder_tree,
-        },
-        .{
-            .title_en = "Inspect code changes",
-            .title_zh = "检查代码变更",
-            .sub_en = "Review diff & spot risks",
-            .sub_zh = "审查近期改动与潜在风险",
-            .prompt_en = "Inspect the current code changes and git diff, and highlight any risks.",
-            .prompt_zh = "检查当前的代码变更与 git diff，帮我排查潜在问题。",
-            .icon = .git_compare,
-        },
-        .{
-            .title_en = "Run tests & troubleshoot",
-            .title_zh = "运行测试并排查",
-            .sub_en = "Verify suite & fix failures",
-            .sub_zh = "执行测试套件并定位异常",
-            .prompt_en = "Run the project test suite and troubleshoot any failing cases.",
-            .prompt_zh = "运行项目的测试套件，并排查修复失败的用例。",
-            .icon = .flask_conical,
-        },
-    };
-    const gap: f32 = 8;
-    const card_w = @max(80, (col_w - gap * 2) / 3);
-    const total_w = 3 * card_w + gap * 2;
-    const start_x = cx - total_w / 2;
-    for (starters, 0..) |st, i| {
-        const label = f.s.tr(st.title_en, st.title_zh);
-        const sub = f.s.tr(st.sub_en, st.sub_zh);
-        const prompt = f.s.tr(st.prompt_en, st.prompt_zh);
-        const card = rect(start_x + b.num(i) * (card_w + gap), y, card_w, card_h);
-        const hit = try c.control(w.childId(b.id("starter"), i), card, true);
-        if (hit.hovered) {
-            const q = c.pixels(card);
-            try c.scene.shadow(.{ q[0], q[1] + 4 * c.scale, q[2], q[3] }, 12 * c.scale, b.ui.theme.rgba(16, 22, 34, if (p.dark) 0.22 else 0.07), 6 * c.scale, q, false);
+    const items = starters(f, existing);
+    const cols: usize = if (existing) @min(3, @max(1, @as(usize, @intFromFloat((area.w + 10) / 198)))) else 3;
+    const width = if (existing) @min(area.w, 188) else @max(1, (area.w - 20) / 3);
+    var height: f32 = 0;
+    var i: usize = 0;
+    while (i < items.len) {
+        const row_len = @min(cols, items.len - i);
+        var layouts: [3]b.ui.text.Layout = undefined;
+        var ready: usize = 0;
+        defer for (layouts[0..ready]) |*line| line.deinit();
+        var row_h: f32 = 0;
+        for (items[i..][0..row_len], 0..) |item, j| {
+            var line = try c.text.layoutLines(c.temp(), item.description, .{ .px = 11.5 * c.scale }, @max(1, width - 26) * c.scale, .word, false);
+            line.line_height = 11.5 * 1.45 * c.scale;
+            line.lines.items.len = @min(3, line.lines.items.len);
+            row_h = @max(row_h, 24 + 23 + 7 + b.num(line.lines.items.len) * 11.5 * 1.45);
+            layouts[j] = line;
+            ready += 1;
         }
-        const bg = if (hit.hovered) p.surface_hover else b.ui.theme.withAlpha(p.surface_raised, if (p.dark) 0.72 else 0.84);
-        const rim = if (hit.focused and c.focus_visible) p.focus else if (hit.hovered) b.ui.theme.withAlpha(p.accent, 0.45) else p.border_subtle;
-        try c.border(card, 12, bg, rim, 1);
-
-        // 23x23 r=6 AccentSurface icon badge (MyGo v0.2.0)
-        const badge = rect(card.x + 12, card.y + 11, 23, 23);
-        try c.box(badge, 6, p.accent_surface);
-        try c.icon(st.icon, rect(badge.x + 4.75, badge.y + 4.75, 13.5, 13.5), p.accent);
-        try c.labelWeight(rect(badge.right() + 8, card.y + 11, @max(0, card.right() - badge.right() - 18), 23), label, 12.5, .semibold, p.text, false);
-        if (card.h >= 58) {
-            try c.label(rect(card.x + 12, card.y + 42, @max(0, card.w - 24), 22), sub, 11.5, p.text_muted, false);
-        }
-        if (hit.clicked) {
-            const e = &f.s.compose.draft().editor;
-            try e.setText(prompt);
-            e.moveDocEnd(false);
-            _ = c.layout.setFocus(b.id("composer.editor"));
-            c.requestFrame();
-        }
+        if (draw) for (items[i..][0..row_len], 0..) |item, j| {
+            const left = area.x + (area.w - (width + 10) * b.num(row_len) + 10) / 2;
+            const card = rect(left + b.num(j) * (width + 10), area.y + height, width, row_h);
+            const hit = try c.control(w.childId(b.id("starter"), i + j), card, true);
+            const white = b.ui.theme.hex(0xFFFFFF);
+            const base = if (p.dark) (if (p.surface[3] >= 0.78) p.surface else b.ui.theme.mix(p.panel_opaque, white, 0.06)) else (if (p.surface_raised[3] >= 0.78) p.surface_raised else white);
+            const glass_border = if (p.glass_level <= 0.005) p.border else b.ui.theme.mix(p.border, b.ui.theme.withAlpha(white, if (p.dark) 0.24 else 0.78), if (p.dark) 0.34 else 0.38);
+            const bg = if (hit.hovered or hit.pressed) b.ui.theme.mix(base, p.text, if (hit.pressed) 0.083 else 0.035) else base;
+            const tint = if (hit.hovered or hit.pressed) @as(f32, if (p.dark) 0.58 else 0.64) else @as(f32, if (p.dark) 0.44 else 0.50);
+            try c.border(card, 12, b.ui.theme.withAlpha(bg, b.ui.theme.glassTint(tint, p.glass_level)), if (hit.focused and c.focus_visible) p.focus else if (hit.hovered or hit.pressed) b.ui.theme.mix(glass_border, p.text, 0.14) else glass_border, 1);
+            if (p.glass_level > 0.005) {
+                const mult = if (p.glass_level <= 0.60) p.glass_level / 0.60 else 1 + 0.18 * (p.glass_level - 0.60) / 0.40;
+                try b.ui.glass.paintGlassOpticalSheen(c, card, 12, b.ui.theme.withAlpha(white, mult * @as(f32, if (p.dark) 0.036 else 0.22)), b.ui.theme.withAlpha(white, mult * @as(f32, if (p.dark) 0.11 else 0.72)));
+            }
+            const badge = rect(card.x + 13, card.y + 12, 23, 23);
+            try c.box(badge, 6, p.accent_surface);
+            try c.icon(item.icon, badge.inset(.all(5)), p.accent);
+            try c.labelWeight(rect(badge.right() + 8, badge.y, @max(0, width - 57), 23), item.title, 12.5, .semibold, p.text, false);
+            try layouts[j].emitGlyphs(c.scene, (card.x + 13) * c.scale, (badge.bottom() + 7) * c.scale, p.text_muted);
+            if (hit.clicked) {
+                const e = &f.s.compose.draft().editor;
+                try e.setText(item.prompt);
+                e.moveDocEnd(false);
+                _ = c.layout.setFocus(b.id("composer.editor"));
+                c.requestFrame();
+            }
+        };
+        height += row_h;
+        i += row_len;
+        if (i < items.len) height += 10;
     }
+    return height;
 }
 
 fn welcomeNewSession(f: *b.Frame, pane: b.R) !void {
@@ -1528,19 +2372,114 @@ fn welcomeNewSession(f: *b.Frame, pane: b.R) !void {
 
     // 3 starter cards directly below the composer card + below-card workspace/branch strip.
     const starter_y = dock.bottom() + 8 + 24 + 18;
-    const avail_h = pane.bottom() - 8 - starter_y;
-    if (avail_h >= 54) {
-        try paintStarterCards(f, cx, col_w, starter_y, @min(78, avail_h));
-    }
+    if (installerHeight(f) == 0 and nebulaPalette(f.c.palette)) _ = try starterCards(f, rect(cx - col_w / 2, starter_y, col_w, 0), false, true);
 }
 
+const WelcomeTag = struct {
+    label: []const u8,
+    icon: ?w.IconId = null,
+    kind: enum { branch, model, effort, permission, worktree },
+    ink: w.Color,
+    border: w.Color,
+    fill: w.Color,
+    px: f32 = 11.5,
+    weight: w.FontWeight,
+    height: f32 = 24,
+    radius: f32 = 7,
+    padding: f32 = 8,
+    gap: f32 = 6,
+    glyph: f32 = 13,
+};
+fn welcomeTags(f: *b.Frame, area: b.R, draw: bool) !f32 {
+    const c = f.c;
+    const p = c.palette;
+    const t = f.thread;
+    const model = b.composer.selection(f);
+    var tags: std.ArrayList(WelcomeTag) = .empty;
+    const branch = b.fallback(t.Branch, f.project.Branch);
+    try tags.append(c.temp(), .{ .label = b.fallback(branch, f.s.tr("Local folder", "本地文件夹")), .icon = if (branch.len > 0) .git_branch else .folder, .kind = .branch, .ink = p.text_muted, .fill = p.surface, .border = p.border_subtle, .weight = .regular, .px = 12, .height = 22, .radius = 3, .gap = 5, .glyph = 12 });
+    const catalog = try @import("model_catalog.zig").Catalog.init(f, model, false);
+    const catalog_row = catalog.find(model);
+    const model_label = if (catalog_row) |m| b.fallback(m.label, m.choice.model) else model.model;
+    try tags.append(c.temp(), .{ .label = b.fallback(model_label, @import("model_catalog.zig").runtimeName(model.runtime)), .kind = .model, .ink = p.text, .border = p.border_subtle, .fill = p.surface, .weight = b.weight(520) });
+    if (!b.same(t.Role, "reviewer")) {
+        const effort = if (catalog_row) |m| try b.composer.rowEffort(f, m) else b.fallback(t.Effort, f.project.DefaultEffort);
+        if (!@import("model_catalog.zig").isDefault(effort)) {
+            const ultra = b.same(effort, "ultra");
+            const accent = b.ui.theme.hex(if (p.dark) 0xF472B6 else 0xBE185D);
+            try tags.append(c.temp(), .{ .kind = .effort, .label = @import("model_catalog.zig").effortLabel(f.s, effort), .icon = .brain, .ink = if (ultra) accent else p.text, .border = if (ultra) b.ui.theme.withAlpha(accent, 0.4) else p.border, .fill = if (ultra) b.ui.theme.withAlpha(accent, 0.14) else p.surface, .px = 11, .weight = b.weight(580), .gap = 5, .glyph = 12.5 });
+        }
+        const perm = b.composer.findPermissionMode(b.composer.activePermissionMode(f));
+        const auto = b.same(perm.id, "auto") or b.same(perm.id, "auto-accept-edits");
+        try tags.append(c.temp(), .{ .kind = .permission, .label = f.s.tr(perm.en, perm.zh), .icon = if (b.same(perm.id, "full-access")) .shield_off else perm.icon, .ink = if (auto) p.accent else p.text_muted, .border = if (auto) b.ui.theme.withAlpha(p.accent, 0.32) else p.border_subtle, .fill = if (auto) p.accent_surface else p.surface, .px = 10.5, .weight = b.weight(550), .height = 20, .radius = 10, .padding = 7, .gap = 4, .glyph = 11 });
+    }
+    if (t.Worktree.len > 0) try tags.append(c.temp(), .{ .label = t.Worktree, .kind = .worktree, .ink = p.text_subtle, .border = p.border_subtle, .fill = p.surface, .weight = .regular, .px = 11, .gap = 4, .glyph = 22 });
+    var widths: [5]f32 = undefined;
+    for (tags.items, 0..) |tag, j| {
+        var text = try c.text.shapeSingleLine(tag.label, .{ .px = tag.px * c.scale, .weight = tag.weight, .mono = tag.kind == .worktree });
+        defer text.deinit();
+        const right_pad = if (tag.kind == .worktree) @as(f32, 5) else tag.padding;
+        widths[j] = @min(area.w, tag.padding + right_pad + tag.gap + tag.glyph + @min(if (tag.kind == .worktree) @as(f32, 210) else area.w, @ceil(text.width / c.scale)));
+    }
+    var i: usize = 0;
+    var y = area.y;
+    while (i < tags.items.len) {
+        var end = i + 1;
+        var total = widths[i];
+        while (end < tags.items.len and total + 7 + widths[end] <= area.w) : (end += 1) total += 7 + widths[end];
+        var x = area.x + (area.w - total) / 2;
+        if (draw) for (tags.items[i..end], i..) |tag, j| {
+            const box = rect(x, y + (24 - tag.height) / 2, widths[j], tag.height);
+            try c.border(box, tag.radius, tag.fill, tag.border, 1);
+            if (tag.kind == .worktree) {
+                const button = rect(box.right() - 5 - tag.glyph, y + 1, tag.glyph, tag.glyph);
+                try c.labelStyled(rect(x + tag.padding, box.y, @max(0, button.x - tag.gap - x - tag.padding), box.h), tag.label, .{ .mono = true, .px = tag.px, .color = tag.ink });
+                if ((try w.iconButton(c, b.id("welcome-copy-wt"), button, .copy, .{})).clicked) try f.emit(.{ .copy_text = t.Worktree });
+            } else {
+                const glyph = rect(x + tag.padding, box.y + (box.h - tag.glyph) / 2, tag.glyph, tag.glyph);
+                if (tag.kind == .model) try c.modelBrand(model.runtime, model.model, glyph, null) else try c.icon(tag.icon.?, glyph, tag.ink);
+                const tx = glyph.right() + tag.gap;
+                try c.labelWeight(rect(tx, box.y, @max(0, box.right() - tx - tag.padding), box.h), tag.label, tag.px, tag.weight, tag.ink, false);
+            }
+            x += widths[j] + 7;
+        };
+        i = end;
+        y += 24;
+        if (i < tags.items.len) y += 7;
+    }
+    return y - area.y;
+}
 fn welcome(f: *b.Frame, r: b.R) !void {
+    const c = f.c;
+    const p = c.palette;
+    const width = @min(600, @max(1, r.w - 44));
     const cx = r.x + r.w / 2;
-    const col_w = @min(660, @max(220, r.w - 32));
-    const start_y = r.y + @max(12, r.h * 0.22 - 24);
-    const y = try paintHeroHeader(f, r, cx, col_w, start_y);
-    if (y + 54 <= r.bottom() - 4) {
-        try paintStarterCards(f, cx, col_w, y + 8, @min(78, r.bottom() - 8 - (y + 8)));
+    var area = rect(cx - width / 2, 0, width, 0);
+    const tags_h = try welcomeTags(f, area, false);
+    const has_cards = f.thread.TaskID.len == 0;
+    const height = 56 + 16 + 30 + 6 + 18 + 16 + tags_h + (if (has_cards) 22 + try starterCards(f, area, true, false) else 0);
+    const y = r.y + 24 + @max(0, r.h - 44 - height) / 2;
+    const badge = rect(cx - 61, y + 9, 38, 38);
+    try b.cli_stage.projectBadge(c, badge, f.project);
+    try c.box(rect(badge.right() + 12, y + 26, 4, 4), 2, p.border_strong);
+    const orb = rect(badge.right() + 28, y, 56, 56);
+    const colors = b.ui.kubai_motion.resolveThemeColors(p, .idle);
+    const hover = orb.contains(c.pointer) and c.layout.focus_trap == null;
+    const q = c.pixels(orb);
+    const radius = orb.w * 0.27;
+    try c.scene.shadow(.{ q[0], q[1] + @as(f32, if (hover) 8 else 4) * c.scale, q[2], q[3] }, radius * c.scale, b.ui.theme.withAlpha(if (hover) colors.primary else p.shadow, if (hover) 0.16 else 0.55), @as(f32, if (hover) 11 else 7) * c.scale, q, false);
+    try c.border(orb, radius, if (p.dark) p.panel_opaque else p.surface_raised, if (hover) b.ui.theme.withAlpha(colors.primary, 0.55) else if (p.dark) b.ui.theme.withAlpha(p.border_strong, 0.70) else p.border, 1);
+    try c.scene.gradient(q, radius * c.scale, false, .{ q[0], q[1], q[0] + q[2], q[1] + q[3] }, &.{ .{ .at = 0, .color = b.ui.theme.withAlpha(colors.primary, 0.10) }, .{ .at = 1, .color = b.ui.theme.withAlpha(colors.secondary, 0.06) } });
+    const model = b.composer.selection(f);
+    const scale = 1 + 0.06 * try c.tween(b.id("welcome.hero.scale"), if (hover and !c.scheduler.reduce_motion) 1 else 0, 0.14, .easeOut);
+    try c.modelBrand(model.runtime, model.model, orb.inset(.all((56 - 28 * scale) / 2)), colors.primary);
+    try c.labelWeight(rect(area.x, y + 72, width, 30), f.s.tr("What are we working on?", "开始处理这个项目"), 24, b.weight(650), p.text, true);
+    try c.label(rect(area.x, y + 108, width, 18), f.s.tr("Describe the change and how to verify it.", "描述要做的修改，以及如何验证。"), 13.5, p.text_muted, true);
+    area.y = y + 142;
+    _ = try welcomeTags(f, area, true);
+    if (has_cards) {
+        area.y += tags_h + 22;
+        _ = try starterCards(f, area, true, true);
     }
 }
 
@@ -1549,7 +2488,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
     const s = &f.s.timeline;
     const compose = &f.s.compose;
     const composer_has_escape = compose.picker_open or compose.effort_open or compose.perm_open or compose.tier_open or compose.orch_open or compose.worktree_open or (f.c.layout.focused == b.id("composer.editor") and (compose.draft().editor.composition() != null or (compose.trigger_key != null and compose.hidden_trigger != compose.trigger_key)));
-    if (f.run != null and !s.dock_expanded and f.c.layout.focus_trap == null and !composer_has_escape and !f.s.lightbox.open and !f.s.quota_open and !f.s.side.menu and !f.s.chrome.branch_open and f.c.layout.focused != b.id("side.search")) {
+    if (f.run != null and !s.dock_expanded and !f.s.subagent_drawer.open and f.c.layout.focus_trap == null and !composer_has_escape and !f.s.lightbox.open and !f.s.quota_open and !f.s.side.menu and !f.s.chrome.branch_open and f.c.layout.focused != b.id("side.search")) {
         for (f.c.events.items) |event| {
             if (event.input == .key and event.input.key.code == .escape) {
                 try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } });
@@ -1563,7 +2502,10 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         try s.list.setItemCount(0);
         s.list.setStickToBottom(true);
         s.thread = key;
-        s.reveal_start = if (switching and !f.c.instant_transition and !f.c.scheduler.reduce_motion) f.c.now else -10;
+        s.reveal_start = if (switching and motionAllowed(f)) f.c.now else -10;
+        s.tail_at = -10;
+        s.tail_key = null;
+        s.clearStreams(f.s.allocator);
         s.known_seeded = false;
         s.known_entries.clearRetainingCapacity();
         s.arrival_times.clearRetainingCapacity();
@@ -1572,13 +2514,16 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.first_seq = null;
         s.measured_reply = null;
         s.history_slot = false;
+        s.top_pad = 0;
         s.ask.deinit();
         s.ask = .init(f.s.allocator);
         var doc_it = s.docs.valueIterator();
         while (doc_it.next()) |d| d.doc.deinit();
         s.docs.clearRetainingCapacity();
+        s.markdown.clearFragments(f.s.allocator);
         s.markdown.source_blocks.clearRetainingCapacity();
         s.annotations.clear(f.s.allocator);
+        s.navigator.scroll = null;
         s.navigator.markers.clearRetainingCapacity();
         inline for (.{ "changes_expanded", "diff_files_expanded", "plan_expanded", "live_collapsed", "hooks_expanded" }) |name| @field(s, name).clearRetainingCapacity();
         s.dock_expanded = false;
@@ -1590,12 +2535,14 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.segments.clearRetainingCapacity();
     }
     if (!s.history_slot and f.store.has_older) {
-        try s.list.prependItems(1);
+        try s.prependRows(1);
         s.history_slot = true;
     }
     var history_anchor: ?Anchor = null;
     const active_key = if (f.run) |run| turnKey(f.store.active_thread, run.ID) else null;
     if (s.run_key != active_key) {
+        s.last_tail_paint = -10;
+        s.header_start = f.c.workbench_time;
         s.observed_start = f.c.now;
         s.displayed_seconds = 0;
         if (f.run) |run| if (timestamp(b.fallback(run.StartedAt, run.CreatedAt))) |us| {
@@ -1630,17 +2577,17 @@ fn measureStreamingReply(f: *b.Frame, width: f32) !void {
     if (g.key != s.markdown.streaming_key) return;
     const entry = f.store.timeline[g.start];
     if (!b.same(entry.Kind, "assistant")) return;
-    const stamp = ReplyMeasure{ .revision = f.store.dirty_chat, .key = g.key, .width = width, .font_size = f.s.chat_font_size, .scale = f.c.scale };
+    const pacer = try paced(f, g, entry.Text);
+    const stamp = ReplyMeasure{ .shown = pacer.shown, .revision = f.store.dirty_chat, .key = g.key, .width = width, .font_size = f.s.chat_font_size, .scale = f.c.scale };
     if (s.measured_reply) |old| if (std.meta.eql(old, stamp)) return;
-    const doc = try document(f, g.key, b.fallback(entry.Text, entry.Title));
+    const doc = try document(f, g.key, entry.Text[0..pacer.shown]);
     const area = rect(0, 0, width, 0);
-    var h = 56 + try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
+    const index = s.segments.items.len - 1;
+    var h = 26 + semanticGap(f, s, index, s.segments.items.len) + try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
     if (entry.Attachments) |files| {
-        var flow = b.image_lightbox.AttachmentLayout{ .area = area };
-        for (files) |file| _ = flow.next(f.s.images != null and b.image_lightbox.isImage(file));
-        h += flow.heightUsed();
+        h += try attachments(f, g.key, area, files, false, false);
     }
-    s.list.updateItemHeight(s.segments.items.len - 1 + @as(usize, @intFromBool(s.history_slot)), h);
+    s.list.updateItemHeight(index + @as(usize, @intFromBool(s.history_slot)), h);
     s.measured_reply = stamp;
 }
 
@@ -1662,6 +2609,7 @@ fn paintArchivedBanner(f: *b.Frame, r: b.R) !void {
 pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, history_anchor: ?Anchor) !void {
     const c = f.c;
     const s = &f.s.timeline;
+    s.releaseBubbleLayouts();
     const p = c.palette;
     const failed_run = failedRunFor(f);
     const has_recovery = failed_run != null and !(s.segments.items.len > 0 and s.segments.items[s.segments.items.len - 1].start < f.store.timeline.len and b.same(f.store.timeline[s.segments.items[s.segments.items.len - 1].start].Kind, "result"));
@@ -1680,8 +2628,8 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
 
     const archived_h: f32 = if (f.thread.Archived) 42 else 0;
     if (archived_h > 0) try paintArchivedBanner(f, rect(pane.x, pane.y, pane.w, archived_h));
-    const padding: f32 = (if (plan_visible) @as(f32, 30) else 16) + archived_h;
-    const r = rect(pane.x, pane.y + padding, pane.w, @max(0, pane.h - bottom_inset - padding));
+    const top_pad: f32 = if (plan_visible) 30 else 16;
+    const r = rect(pane.x, pane.y + archived_h, pane.w, @max(0, pane.h - bottom_inset - archived_h));
     if (r.isEmpty()) return;
     s.shapes.begin(c.serial);
     s.rows_painted = 0;
@@ -1695,19 +2643,25 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         const previous = s.list.itemCount();
         try s.list.setItemCount(tail + 1);
         if (previous > 0 and tail >= previous) s.list.updateItemHeight(previous - 1, 44);
-        if (s.history_slot) s.list.updateItemHeight(0, if (f.store.has_older) 44 else 0);
+        if (s.history_slot) {
+            s.list.updateItemHeight(0, top_pad + @as(f32, if (f.store.has_older) 44 else 0));
+        } else if (previous == 0 or top_pad != s.top_pad) {
+            s.list.updateItemHeight(0, s.list.rowHeight(0) + top_pad - (if (previous == 0) 0 else s.top_pad));
+        }
+        s.top_pad = top_pad;
         s.list.updateItemHeight(tail, 8);
         if (f.run != null) {
-            if (s.show_now) s.list.updateItemHeight(tail - 1, 32);
+            if (s.show_now) s.list.updateItemHeight(tail - 1, 32 + 14);
             try measureStreamingReply(f, b.columnWidth(r));
         }
         const list_first_item = c.scene.items.items.len;
         const list_first_clip = c.scene.clips.items.len;
+        b.chat_navigator.advance(f);
         try w.virtualListView(c, b.id("chat.list"), r, &s.list, tail + 1, row);
         // Thread switch reveal: 260ms easeOutCubic, opacity 0->1 + Y:+14->0.
         if (s.reveal_start >= 0) {
             const dt_rev = c.now - s.reveal_start;
-            if (dt_rev < 0.26 and !c.instant_transition and !c.scheduler.reduce_motion) {
+            if (dt_rev < 0.26 and motionAllowed(f)) {
                 const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp(dt_rev / 0.26, 0, 1)));
                 c.scene.applyPoseAndOpacity(list_first_item, list_first_clip, 0, (1 - u) * 14 * c.scale, 1, 1, 0, 0, u);
                 if (!c.paused()) c.animate();
@@ -1724,7 +2678,8 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     if (!s.list.following_bottom and remaining > 40 and r.h >= 38) {
         // Centered "Scroll to bottom" / "回到底部" frosted glass pill (h=30, r=15).
         const lbl = f.s.tr("Scroll to bottom", "回到底部");
-        const pill_w = @min(@max(80, r.w - 32), 36 + try b.textWidth(c, lbl, 12, .medium));
+        const tw = try b.textWidth(c, lbl, 12, .medium);
+        const pill_w = @min(@max(96, r.w - 32), 44 + tw);
         const pill = rect(r.x + (r.w - pill_w) / 2, r.bottom() - 38, pill_w, 30);
         const hit = try c.control(b.id("chat.bottom"), pill, true);
         const q = c.pixels(pill);
@@ -1733,7 +2688,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         if (hit.hovered) try c.box(pill, 15, p.surface_hover);
         try c.border(pill, 15, @splat(0), if (hit.focused and c.focus_visible) p.focus else b.ui.glass.liquidGlassBorder(p), 1);
         try c.icon(.chevron_down, rect(pill.x + 11, pill.y + 8.5, 13, 13), p.accent);
-        try c.labelWeight(rect(pill.x + 28, pill.y, @max(0, pill.w - 38), pill.h), lbl, 12, .medium, p.text, false);
+        try c.labelStyled(rect(pill.x + 28, pill.y, @max(0, pill.w - 36), pill.h), lbl, .{ .px = 12, .weight = .medium, .color = p.text, .ellipsis = false });
         if (hit.clicked) {
             if (c.scheduler.reduce_motion) s.list.setStickToBottom(true) else s.list.onScroll(.wheel, s.list.maxScroll(), c.dt);
             c.requestFrame();
@@ -1755,5 +2710,83 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         const victim = oldest_key orelse break;
         var gone = s.docs.fetchRemove(victim).?;
         gone.value.doc.deinit();
+        if (s.reasoning_sources.fetchRemove(victim)) |source| f.s.allocator.free(source.value.bytes);
     }
+}
+
+test "Vulkan Silky reply ink rises across Markdown blocks, survives remount and parks at 400ms" {
+    const Probe = struct {
+        frame: b.Frame,
+        live: bool = false,
+        mounted: bool = true,
+        text: []const u8 = "Old.\n\n",
+        const key = 109;
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            if (!self.mounted) return;
+            const f = &self.frame;
+            const p = try paced(f, .{ .key = key, .start = 0, .end = 1, .live = self.live }, self.text);
+            const doc = try document(f, key, self.text[0..p.shown]);
+            _ = try render.paintProse(f, key, doc, rect(12, 12, 220, 0), true, &f.s.timeline.markdown, 18, @splat(1), .{ .reveal = revealFor(f, p, true) });
+        }
+        fn energy(t: *b.ui.tester.Tester) !usize {
+            const pixels = try t.readbackBGRA(std.testing.allocator);
+            defer std.testing.allocator.free(pixels);
+            var sum: usize = 0;
+            for (48..89) |y| for (11..60) |x| {
+                const at = (y * t.width + x) * 4;
+                for (pixels[at..][0..3], pixels[0..3]) |channel, bg| sum += @max(channel, bg) - @min(channel, bg);
+            };
+            return sum;
+        }
+    };
+    const a = std.testing.allocator;
+    const t = try b.ui.tester.Tester.init(a, 240, 100, true);
+    defer t.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "ink");
+    defer store.deinit();
+    store.connected = true;
+    var probe = Probe{ .frame = .{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} } };
+    t.setView(Probe.draw, &probe);
+    try t.frame();
+    try std.testing.expect(!t.frameRequested());
+    probe.live = true;
+    probe.text = "Old.\n\n**Hi**";
+    store.dirty_chat += 1;
+    try t.advance(16);
+    const pacer = work.timeline.streams.getPtr(Probe.key).?;
+    try std.testing.expectEqual(probe.text.len, pacer.shown);
+    try std.testing.expect(t.frameRequested());
+    probe.live = false;
+    var energy: [3]usize = undefined;
+    var y: [3]f32 = undefined;
+    var dy: [3]f32 = undefined;
+    for ([_]f64{ 80, 120, 200 }, 0..) |delta_ms, i| {
+        try t.advance(delta_ms);
+        const items = t.ctx.scene.items.items;
+        const sample = pacer.reveal.sampleAt(t.ctx.now, "Old.\n\n**".len);
+        try std.testing.expectEqual(@as(f32, 1), items[0].i.color[3]);
+        try std.testing.expectApproxEqAbs(sample.alpha, items[items.len - 1].i.color[3], 0.0001);
+        y[i] = items[items.len - 1].i.rect[1];
+        dy[i] = sample.dy;
+        energy[i] = try Probe.energy(t);
+        try std.testing.expectEqual(i < 2, t.frameRequested());
+        try std.testing.expectEqual(@as(f64, 0), t.ctx.next_wake_at);
+        if (i == 0) {
+            try std.testing.expect(sample.alpha > 0 and sample.alpha < 1);
+            probe.mounted = false;
+            try t.frame();
+            probe.mounted = true;
+        }
+    }
+    try std.testing.expect(dy[0] > dy[1] and dy[1] > 0 and dy[2] == 0);
+    try std.testing.expect(energy[0] < energy[1] and energy[1] < energy[2]);
+    for (0..2) |i| try std.testing.expectApproxEqAbs(y[2] + dy[i], y[i], 0.001);
+    probe.mounted = false;
+    try t.frame();
+    probe.mounted = true;
+    try t.advance(2000);
+    try std.testing.expect(pacer.shown == probe.text.len and !pacer.active(t.ctx.now) and !t.frameRequested());
 }

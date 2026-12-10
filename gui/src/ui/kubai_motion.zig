@@ -95,7 +95,7 @@ const list_lines = [_]Part{ .list_lines0, .list_lines1, .list_lines2, .list_line
 const spokes = [_]Part{ .loader_spokes0, .loader_spokes1, .loader_spokes2, .loader_spokes3, .loader_spokes4, .loader_spokes5, .loader_spokes6, .loader_spokes7 };
 
 pub fn paintIcon(c: *C, kind: Kind, dst: Rect, t: f64, cols: Colors, opacity: f32, animate: bool) !void {
-    if (opacity <= 0.01 or dst.w < 2 or dst.h < 2) return;
+    if (opacity <= 0.01 or dst.w < 2 or dst.h < 2 or dst.intersect(c.layer.clip).isEmpty()) return;
     const moving = animate and !c.paused();
     if (moving) c.animate();
     const time = if (moving) t else 0;

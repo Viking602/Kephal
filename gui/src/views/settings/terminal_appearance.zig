@@ -14,7 +14,7 @@ const default_ansi = [16][3]u8{
 };
 
 const ansi_names = [16]m.Str{
-    "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White",
+    "Black",    "Red",    "Green",    "Yellow",    "Blue",    "Magenta",    "Cyan",    "White",
     "Br.Black", "Br.Red", "Br.Green", "Br.Yellow", "Br.Blue", "Br.Magenta", "Br.Cyan", "Br.White",
 };
 
@@ -78,50 +78,69 @@ fn preview(c: *w.UiContext, r: w.Rect, v: m.Terminal, pal: ui.theme.Palette, per
     const previous = c.text.preferred_mono;
     if (c.text.familyIndex(v.font)) |family| c.text.preferred_mono = family;
     defer c.text.preferred_mono = previous;
-    const line = r.inset(.symmetric(14, 6));
-    const prompt = "> kephal";
+    const line = r.inset(.symmetric(12, 9));
     const px = l.num(v.size);
-    try c.labelStyled(line, prompt, .{ .px = px, .mono = true, .color = pal.terminal_fg });
-    const metrics = try c.text.measure(prompt, .{ .px = px * c.scale, .mono = true }, 0);
+    const prompt = "❯ ";
+    const prefix = (try c.text.measure(prompt, .{ .px = px * c.scale, .mono = true }, 0)).width / c.scale;
+    const command = "git status";
+    const cmd_width = (try c.text.measure(command, .{ .px = px * c.scale, .mono = true }, 0)).width / c.scale;
+    const cell = (try c.text.measure("0", .{ .px = px * c.scale, .mono = true }, 0)).width / c.scale;
+    const ansi = savedAnsi(m.Frame.get(c).s.prefs.TerminalAppearance, 2);
+    try c.labelStyled(line, prompt, .{ .px = px, .mono = true, .color = ui.theme.rgb(ansi[0], ansi[1], ansi[2]) });
+    try c.labelStyled(line.inset(.{ .left = prefix }), command, .{ .px = px, .mono = true, .color = pal.terminal_fg });
     const underline = m.equal(v.cursor, "underline");
-    const x = line.x + metrics.width / c.scale + 2;
-    if (x + 8 < line.right()) try c.box(rect(x, r.y + (r.h - px) / 2 + (if (underline) px - 2 else 0), if (m.equal(v.cursor, "bar")) 2 else 8, if (underline) 2 else px), 0, ui.theme.withAlpha(pal.terminal_cursor, l.num(cursor_opacity) / 100));
+    const x = line.x + prefix + cmd_width;
+    if (x + cell <= line.right()) try c.box(rect(x, line.y + (line.h - px) / 2 + (if (underline) px - 2 else 0), if (m.equal(v.cursor, "bar")) 2 else cell, if (underline) 2 else px), 0, ui.theme.withAlpha(pal.terminal_cursor, l.num(cursor_opacity) / 100));
 }
 
+const ColorMenu = struct {
+    frame: *m.Frame,
+    key: u64,
+    ed: *m.Editor,
+    swatches: []const [3]u8,
+    result: ?[3]u8 = null,
+    open: bool,
+    fn paint(c: *w.UiContext, r: w.Rect) !void {
+        const menu: *ColorMenu = @ptrCast(@alignCast(c.user_data.?));
+        const inner = r.inset(.all(10));
+        const input = try w.textInput(c, menu.key, rect(inner.x, inner.y, inner.w - 62, 30), menu.ed, .{ .placeholder = "#RRGGBB", .font = .{ .px = 12, .mono = true } });
+        const color = l.parseHexRgb(menu.ed.text());
+        const apply = try l.glassButton(c, w.childId(menu.key, 1), rect(inner.right() - 56, inner.y + 1, 56, 28), menu.frame.s.local("Set", "应用"), null, color != null);
+        if (input.submitted or apply) menu.result = color;
+        for (menu.swatches, 0..) |sw, i| {
+            const dot = rect(inner.x + l.num(i) * 27, inner.y + 39, 21, 21);
+            const hit = try c.control(w.childId(menu.key, 10 + i), dot, true);
+            try c.border(dot, 5, ui.theme.rgb(sw[0], sw[1], sw[2]), if (hit.hovered) c.palette.accent else c.palette.border_strong, 1);
+            if (hit.clicked) {
+                try menu.ed.setText(try formatHex(menu.frame, sw));
+                menu.result = sw;
+            }
+        }
+        if (menu.result != null) menu.open = false;
+    }
+};
 fn colorHexRow(p: *l.Pane, key: u64, title: m.Str, current: w.Color, swatches: []const [3]u8) !?[3]u8 {
     const f = p.f;
     const c = f.c;
     const s = f.s;
-    const rgb = colorToRgb(current);
-    const hex_str = try formatHex(f, rgb);
-    const ed = try s.editor(key, hex_str, false);
-    const area = try p.field(title);
-    if (area.intersect(p.view).isEmpty()) return null;
-    const sw_r = rect(area.x, area.y + 5, 24, 24);
-    try c.border(sw_r, 6, current, c.palette.border_strong, 1 / c.scale);
-    const apply_w: f32 = 58;
-    const inp_r = rect(sw_r.right() + 6, area.y + 2, @max(54, area.w - 30 - apply_w - 6), 30);
-    const inp = try w.textInput(c, key, inp_r, ed, .{ .placeholder = "#RRGGBB", .font = .{ .px = 12, .mono = true } });
-    const apply = try l.glassButton(c, w.childId(key, 1), rect(area.right() - apply_w, area.y + 3, apply_w, 28), s.local("Set", "应用"), null, l.parseHexRgb(ed.text()) != null);
-    if (inp.submitted or apply) {
-        if (l.parseHexRgb(ed.text())) |parsed| return parsed;
-    }
-    // Quick preset swatch row
-    const qrow = p.row(22);
-    if (!qrow.intersect(p.view).isEmpty()) {
-        var sx = qrow.right() - l.num(swatches.len) * 24;
-        for (swatches, 0..) |sw, i| {
-            const dot = rect(sx, qrow.y + 2, 18, 18);
-            sx += 24;
-            const act = try c.control(w.childId(key, 10 + i), dot, true);
-            try c.border(dot, 5, ui.theme.rgb(sw[0], sw[1], sw[2]), if (act.hovered) c.palette.accent else c.palette.border, 1 / c.scale);
-            if (act.clicked) {
-                try ed.setText(try formatHex(f, sw));
-                return sw;
-            }
-        }
-    }
-    return null;
+    const value = try formatHex(f, colorToRgb(current));
+    const anchor = try p.flatRow(title, "", 118, 28, true);
+    if (anchor.intersect(p.view).isEmpty()) return null;
+    const hit = try c.control(w.childId(key, 99), anchor, true);
+    try c.border(anchor, 8, if (hit.hovered) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
+    try c.border(rect(anchor.x + 8, anchor.y + 6, 16, 16), 4, current, c.palette.border_strong, 1);
+    try c.labelStyled(anchor.inset(.{ .left = 30, .right = 18 }), value, .{ .px = 11.5, .mono = true });
+    try c.icon(.chevron_down, rect(anchor.right() - 17, anchor.y + 9, 10, 10), c.palette.text_subtle);
+    if (hit.clicked) s.terminal_color_open = if (s.terminal_color_open == key) null else key;
+    const popup = w.childId(key, 100);
+    if (s.terminal_color_open != key and !w.popoverMounted(c, popup)) return null;
+    var menu = ColorMenu{ .frame = f, .key = key, .ed = try s.editor(key, value, false), .swatches = swatches, .open = s.terminal_color_open == key };
+    const old = c.user_data;
+    c.user_data = &menu;
+    defer c.user_data = old;
+    _ = try w.popover(c, popup, anchor, .{ .w = 216, .h = 80, .align_end = true }, &menu.open, ColorMenu.paint);
+    if (!menu.open and s.terminal_color_open == key) s.terminal_color_open = null;
+    return menu.result;
 }
 
 pub fn paint(p: *l.Pane) !void {
@@ -145,29 +164,16 @@ pub fn paint(p: *l.Pane) !void {
     const saved_cur_op = percentage(raw, "CursorOpacity", if (m.equal(v.cursor, "bar") or m.equal(v.cursor, "underline")) 100 else 40);
     if (s.terminal_cursor_opacity == saved_cur_op) s.terminal_cursor_opacity = null;
     const cursor_opacity = s.terminal_cursor_opacity orelse saved_cur_op;
-    try preview(c, p.row(56), v, pal, percent, cursor_opacity);
 
-    const fonts = s.data.code_fonts;
-    const options = try c.temp().alloc(m.Str, fonts.len + 1);
-    @memcpy(options[0..fonts.len], fonts);
-    const has_font = fonts.len > 0 and m.equal(fonts[l.selected(fonts, v.font)], v.font);
-    options[fonts.len] = v.font;
-    const values = options[0 .. fonts.len + @intFromBool(!has_font)];
-    const names = try c.temp().dupe(m.Str, values);
-    for (names) |*entry| if (entry.len == 0) {
-        entry.* = s.tr(.system);
-    };
     var changed = false;
-    if (try p.menu(id("terminal.font"), s.tr(.code_font), names, l.selected(values, v.font))) |i| {
-        v.font = values[i];
+    try @import("appearance_previews.zig").terminalFontPicker(p, &v);
+    const size_area = try p.flatRow(s.local("Font size", "字号"), "", 162, 26, true);
+    const size_slider = try w.slider(c, id("terminal.size"), rect(size_area.x, size_area.y, 112, 26), l.num(std.math.clamp(v.size, 9, 32) - 9) / 23, .{ .step = 1.0 / 23.0, .show_value = false });
+    if (size_slider.changed) {
+        v.size = @intFromFloat(9 + @round(size_slider.value * 23));
         changed = true;
     }
-    var sizes: [33]m.Str = undefined;
-    for (&sizes, 8..) |*label, size| label.* = try f.fmt("{d}", .{size});
-    if (try p.menu(id("terminal.size"), s.local("Font size", "字号"), &sizes, std.math.clamp(v.size, 8, 40) - 8)) |i| {
-        v.size = @intCast(8 + i);
-        changed = true;
-    }
+    try l.numericLabel(c, rect(size_area.right() - 42, size_area.y, 42, 26), try f.fmt("{d}px", .{v.size}), 12, c.palette.text);
     const cursors = [_]m.Str{ "program", "block", "bar", "underline" };
     if (try p.segment(id("terminal.cursor"), s.local("Cursor style", "光标样式"), &.{ s.local("Program", "跟随程序"), s.local("Block", "块状"), s.local("Bar", "竖线"), s.local("Underline", "下划线") }, l.selected(&cursors, v.cursor))) |i| {
         v.cursor = cursors[i];
@@ -176,11 +182,6 @@ pub fn paint(p: *l.Pane) !void {
     if (try p.percent(id("terminal.cursor_opacity"), s.local("Cursor opacity", "光标不透明度"), cursor_opacity)) |next| {
         v.cursor_opacity = next;
         s.terminal_cursor_opacity = next;
-        changed = true;
-    }
-    const themes = [_]m.Str{ "system", "light", "dark" };
-    if (try p.segment(id("terminal.theme"), s.tr(.theme), &.{ s.tr(.system), s.tr(.light), s.tr(.dark) }, l.selected(&themes, v.theme))) |i| {
-        v.theme = themes[i];
         changed = true;
     }
     if (try p.percent(id("terminal.transparency"), s.local("Background transparency", "背景透明度"), percent)) |next| {
@@ -214,11 +215,13 @@ pub fn paint(p: *l.Pane) !void {
     }
     // Always display compact 2x8 ANSI color swatch strip
     for (0..2) |row_i| {
-        const sr = p.row(24);
+        var sr = p.spacedRow(20, 4);
+        sr.x = sr.right() - @min(sr.w, 181);
+        sr.w = @min(sr.w, 181);
         if (sr.intersect(p.view).isEmpty()) continue;
         for (0..8) |col_i| {
             const idx = row_i * 8 + col_i;
-            const cell = l.column(sr, col_i, 8, 4);
+            const cell = l.column(sr, col_i, 8, 3);
             const rgb = savedAnsi(raw, idx);
             const sel = s.terminal_ansi_edit_idx == idx;
             const act = try c.control(w.childId(id("terminal.ansi"), idx), cell, true);
@@ -251,14 +254,11 @@ pub fn paint(p: *l.Pane) !void {
         }
     }
 
-    if (try p.toggle(id("cli.mode"), s.local("CLI mode", "CLI 模式"), v.cli_mode)) |next| {
-        v.cli_mode = next;
-        changed = true;
-    }
-
-    // Reset to defaults button
-    const reset_r = p.row(30);
-    if (!reset_r.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, id("terminal.reset"), reset_r, s.local("Reset terminal appearance", "恢复默认终端外观"), .rotate_ccw, true)) {
+    const customized = raw != null or v.font.len > 0 or v.size != 13 or !m.equal(v.cursor, "program");
+    const row = p.row(@max(40, l.num(v.size) + 18));
+    const reset_w: f32 = if (customized) @min(row.w * 0.45, 142) else 0;
+    try preview(c, row.inset(.{ .right = if (customized) reset_w + 8 else 0 }), v, pal, percent, cursor_opacity);
+    if (customized and try l.settingsGlassButton(c, id("terminal.reset"), rect(row.right() - reset_w, row.y, reset_w, row.h), s.local("Reset appearance", "重置外观"), .rotate_ccw, true)) {
         s.terminal_preview_transparency = null;
         s.terminal_cursor_opacity = null;
         s.terminal_ansi_edit_idx = null;

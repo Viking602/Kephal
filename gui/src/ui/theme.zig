@@ -112,6 +112,13 @@ pub const Palette = struct {
     trace_bar_bg: Color = undefined,
     trace_bar_border: Color = undefined,
 };
+// Accessed only by the UI thread. Settings and workbench resolve palettes independently.
+pub threadlocal var system_high_contrast: bool = false;
+
+pub fn settingsSheetBase(p: Palette) Color {
+    return if (p.dark) p.panel_opaque else if (p.preset == .graphite) hex(0xf8f9fb) else p.canvas;
+}
+
 pub fn palette(preset: Preset, dark: bool) Palette {
     var p = (if (dark) dark_palettes else light_palettes)[@backingInt(preset)];
     const t: f32 = if (dark) 0.14 else 0.10;
@@ -132,6 +139,14 @@ pub fn palette(preset: Preset, dark: bool) Palette {
     p.inline_code_border = withAlpha(code_tint, 0.22);
     p.trace_bar_bg = withAlpha(trace_tint, if (dark) 0.08 else 0.065);
     p.trace_bar_border = withAlpha(trace_tint, 0.16);
+    if (system_high_contrast) {
+        p.border = mix(p.border, p.text, 0.40);
+        p.border_subtle = mix(p.border_subtle, p.text, 0.30);
+        p.text_muted = mix(p.text_muted, p.text, 0.35);
+        p.text_subtle = mix(p.text_subtle, p.text, 0.24);
+        p.multiplier_text = mix(p.multiplier_text, p.text, 0.24);
+        p.focus = p.text;
+    }
     return p;
 }
 const dark_palettes = [3]Palette{
@@ -517,11 +532,8 @@ fn paneTone(levels: [3]f32, clarity: f32, weight: f32) f32 {
 /// Regular Liquid Glass settings sheet. The shader takes device pixels.
 pub fn settingsGlass(p: Palette, short_px: f32, scale: f32) GlassMaterial {
     const l = std.math.clamp(p.glass_level, 0, 1);
-    // Lens tone mapping and the modal scrim contribute to the final veil.
-    // At 75% transparency this leaves a little backdrop color in a light sheet.
-    const base: f32 = if (p.dark) 0.76 else 0.72;
-    const veil = if (l <= 0.6) std.math.lerp(@as(f32, 1), base, l / 0.6) else base - 0.14 * (l - 0.6) / 0.4;
-    const tint = withAlpha(if (p.dark) p.panel_opaque else mix(p.panel_opaque, hex(0xffffff), 0.32), veil);
+    const base: f32 = if (p.preset == .graphite) (if (p.dark) @as(f32, 0.56) else 0.66) else if (p.dark) 0.50 else 0.60;
+    const tint = withAlpha(settingsSheetBase(p), glassTint(base, l));
     const sheen_alpha = quantize(quantize(if (p.dark) 0.036 else 0.22) * 0.55);
     const sheen_scale = if (l <= 0.6) l / 0.6 else 1 + 0.18 * (l - 0.6) / 0.4;
     return regularGlass(p, short_px, scale, tint, 0.42, rgba(255, 255, 255, sheen_alpha * sheen_scale));
@@ -572,4 +584,20 @@ test "six complete palettes, alpha, calibrated glass and wave easing" {
     try std.testing.expectEqual(Color{ 0.5, 0.25, 0, 0.5 }, premul(.{ 1, 0.5, 0, 0.5 }));
     try std.testing.expectApproxEqAbs(@as(f32, 0.42), glassClarity(0.42, 0.6), 0.0001);
     try std.testing.expect(themeWaveEase(0.5) > 0.85 and themeWaveEase(1) == 1);
+}
+
+test "system high contrast and the light Graphite sheet use MyGo palette tokens" {
+    const prior = system_high_contrast;
+    defer system_high_contrast = prior;
+    system_high_contrast = false;
+    const regular = palette(.graphite, false);
+    system_high_contrast = true;
+    const high = palette(.graphite, false);
+    try std.testing.expectEqual(mix(regular.border, regular.text, 0.40), high.border);
+    try std.testing.expectEqual(mix(regular.border_subtle, regular.text, 0.30), high.border_subtle);
+    try std.testing.expectEqual(mix(regular.text_muted, regular.text, 0.35), high.text_muted);
+    try std.testing.expectEqual(mix(regular.text_subtle, regular.text, 0.24), high.text_subtle);
+    try std.testing.expectEqual(mix(regular.multiplier_text, regular.text, 0.24), high.multiplier_text);
+    try std.testing.expectEqual(high.text, high.focus);
+    try std.testing.expectEqual(withAlpha(hex(0xf8f9fb), 0.66), settingsGlass(high, 350, 1).tint);
 }

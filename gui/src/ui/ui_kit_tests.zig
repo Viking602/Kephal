@@ -57,8 +57,8 @@ fn fingerprint(t: *Tester, bytes: []const u8, r: Rect) struct { hash: u64, cover
     }
     return .{ .hash = hash.final(), .coverage = count };
 }
-const color_brands = [_][]const u8{ "antigravity", "gemini", "claude", "deepseek", "qwen", "zhipu", "aws" };
-const atlas_brands = color_brands ++ [_][]const u8{ "openai", "kimi", "pi", "dim", "opencode", "magpie", "grok", "github", "ollama", "openrouter" };
+const color_brands = [_][]const u8{ "antigravity", "gemini", "claude", "deepseek", "qwen", "zhipu", "aws", "openrouter" };
+const atlas_brands = color_brands ++ [_][]const u8{ "openai", "kimi", "pi", "dim", "opencode", "magpie", "grok", "github", "ollama" };
 const file_ids = std.enums.values(rich.file_icons.FileIconId);
 fn atlasSlot(i: usize) Rect {
     return rect(8 + draw.number(i % 10) * 48, 8 + draw.number(i / 10) * 48, 32, 32);
@@ -112,6 +112,7 @@ test "real brands, rectangular marks, agent tiles and every file icon survive Vu
             const ink: ?w.Color = if (i >= color_brands.len) t.ctx.palette.text else if (std.mem.eql(u8, slug, "claude")) theme.hex(0xD97757) else null;
             try expect(countInk(t, bytes, atlasSlot(i), ink) > 8);
             if (std.mem.eql(u8, slug, "aws")) try expect(countInk(t, bytes, atlasSlot(i), if (dark) theme.hex(0xffffff) else theme.hex(0)) > 8);
+            if (std.mem.eql(u8, slug, "openrouter")) try expect(countInk(t, bytes, atlasSlot(i), theme.hex(0xC8FF00)) > 8);
         }
         for (file_ids, atlas_brands.len..) |id, i| {
             const ink: ?w.Color = if (id == .file_go) theme.hex(if (dark) 0x82C5D5 else 0x207486) else null;
@@ -152,12 +153,19 @@ test "brand cache owns transient slugs and separates color, size, theme and acce
     try eq(ink, c.scene.items.items[1].i.color);
     try eq(c.palette.text, c.scene.items.items[2].i.color);
     try c.brandSlug("gemini", r, null);
+    const color_uv = c.scene.items.getLast().i.uv;
     try c.brandSlug("gemini", r, ink);
+    try eq(first + 1, c.text.version);
+    try eq(color_uv, c.scene.items.getLast().i.uv);
+    try eq(@as(draw.Vec4, @splat(1)), c.scene.items.getLast().i.color);
     c.palette.dark = !c.palette.dark;
     try c.brandSlug("gemini", r, null);
-    try eq(first + 3, c.text.version);
+    try eq(first + 2, c.text.version);
+    const other_uv = c.scene.items.getLast().i.uv;
+    try expect(!std.meta.eql(color_uv, other_uv));
     try c.brandSlug("gemini", r, ink);
-    try eq(first + 3, c.text.version);
+    try eq(first + 2, c.text.version);
+    try eq(other_uv, c.scene.items.getLast().i.uv);
     try c.kephalMark(r);
     const mark = c.scene.items.getLast().i;
     try eq(draw.Rect{ 6, 16.5, 30, 15 }, mark.rect);
@@ -169,14 +177,14 @@ test "brand cache owns transient slugs and separates color, size, theme and acce
     try c.kephalMark(r);
     try c.icons.drawBrand(c.scene, .kephal, r, ink, &c.palette, c.scale);
     try c.kephalMark(rect(4, 6, 28, 14));
-    try eq(first + 8, c.text.version);
+    try eq(first + 7, c.text.version);
     try c.fileIcon("tree/main.go", r);
     try c.icons.drawFileIcon(c.scene, .file_go, r, c.palette.dark, c.scale);
-    try eq(first + 9, c.text.version);
+    try eq(first + 8, c.text.version);
     try c.brandSlug("absent-logo", r, null);
     try eq(c.palette.accent, c.scene.items.getLast().i.color);
     try c.icon(.sparkles, r, ink);
-    try eq(first + 10, c.text.version);
+    try eq(first + 9, c.text.version);
     try std.testing.expectError(error.InvalidMask, c.text.cacheMaskRect(2, 1, &.{1}));
     try std.testing.expectError(error.InvalidColorIcon, c.text.cacheColorRect(2, 1, &.{ 1, 2, 3, 4 }));
 }
@@ -704,13 +712,14 @@ test "Floating toast stays above a modal and expires while workbench motion is s
     const modal_trap = t.ctx.layout.focus_trap orelse return error.MissingModalTrap;
     const active = try t.readbackBGRA(a);
     defer a.free(active);
-    try expect(t.frameRequested());
+    try expect(t.ctx.next_wake_at > t.ctx.now);
     try t.advance(1100);
     try t.frame();
     const expired = try t.readbackBGRA(a);
     defer a.free(expired);
     try expect(!std.mem.eql(u8, active, expired));
     try expect(!t.frameRequested());
+    try expect(t.ctx.next_wake_at == 0);
     try eq(@as(?u64, modal_trap), t.ctx.layout.focus_trap);
 }
 
@@ -908,7 +917,7 @@ test "all sixteen Kubai Line icons replay on Vulkan without warm allocations and
     var s = MotionIcons{};
     t.setView(MotionIcons.paint, &s);
     try t.frame();
-    try expect(!t.frameRequested());
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
     const still = try t.readbackBGRA(a);
     defer a.free(still);
     const cols = kubai.resolveThemeColors(t.ctx.palette, .thinking);
@@ -921,7 +930,7 @@ test "all sixteen Kubai Line icons replay on Vulkan without warm allocations and
     s.animate = true;
     s.warm = true;
     try t.advance(120);
-    try expect(t.frameRequested());
+    try expect(t.frameRequested() and t.ctx.next_wake_at == 0);
     const start = try t.readbackBGRA(a);
     defer a.free(start);
     const version = t.ctx.text.version;
@@ -934,6 +943,7 @@ test "all sixteen Kubai Line icons replay on Vulkan without warm allocations and
     t.ctx.scheduler.reduce_motion = true;
     try t.advance(1000);
     try expect(!t.frameRequested());
+    try expect(t.ctx.next_wake_at == 0);
     const reduced = try t.readbackBGRA(a);
     defer a.free(reduced);
     try std.testing.expectEqualSlices(u8, still, reduced);
@@ -944,7 +954,7 @@ test "all sixteen Kubai Line icons replay on Vulkan without warm allocations and
     s.animate = false;
     try t.advance(1000);
     try eq(draw.Mode.unchanged, t.mode);
-    try expect(!t.frameRequested());
+    try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
     const mapping = [_]kubai.Kind{ .brain, .terminal, .radar, .pencil_line, .flask, .globe, .hurricane, .bell_ring, .hourglass, .hourglass, .circle_check, .circle_alert, .circle_pause, .sparkles };
     for (std.enums.values(kubai.Phase), mapping) |phase, kind| try eq(kind, kubai.kindForPhase(phase));
     for (std.enums.values(palette_api.Preset)) |preset| for ([_]bool{ false, true }) |dark| {

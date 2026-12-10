@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -47,6 +48,7 @@ typedef struct KephalMacWindow {
     uint32_t refresh_hz;
     bool closed;
     bool timer_fired;
+    bool appearance_changed;
     int64_t timer_deadline_ns;
     dispatch_source_t wake_timer;
     NSInteger window_id;
@@ -54,6 +56,7 @@ typedef struct KephalMacWindow {
 } KephalMacWindow;
 
 static NSInteger g_next_window_id = 1;
+void kephal_macos_window_post_wake(KephalMacWindow *w);
 
 static uint32_t macKeyCodeToVk(unsigned short keyCode, bool *extended_out) {
     if (extended_out) *extended_out = false;
@@ -147,7 +150,16 @@ static CGFloat windowScale(KephalMacWindow *w) {
 static uint32_t screenRefreshHz(NSScreen *screen) {
     if (@available(macOS 12.0, *)) {
         NSInteger hz = screen.maximumFramesPerSecond;
-        if (hz > 1 && hz <= 1000) return (uint32_t)hz;
+        if (hz >= 1 && hz <= 1000) return (uint32_t)hz;
+    }
+    NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
+    if (display) {
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display.unsignedIntValue);
+        if (mode) {
+            double hz = CGDisplayModeGetRefreshRate(mode);
+            CGDisplayModeRelease(mode);
+            if (hz >= 1 && hz <= 1000) return (uint32_t)llround(hz);
+        }
     }
     return 60;
 }
@@ -600,6 +612,15 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     }
 }
 
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification {
+    (void)notification;
+    kephal_macos_window_post_wake(self.owner);
+}
+
+- (void)applicationDidChangeScreenParameters:(NSNotification *)notification {
+    [self windowDidChangeScreen:notification];
+}
+
 - (void)windowDidDeminiaturize:(NSNotification *)notification {
     (void)notification;
     KephalMacWindow *w = self.owner;
@@ -735,6 +756,7 @@ KephalMacWindow *kephal_macos_window_open(const KephalMacCallbacks *cb, bool smo
                         (void)note;
                         KephalWindowDelegate *del = weakDel;
                         if (del && del.owner && !del.owner->closed) {
+                            del.owner->appearance_changed = true;
                             kephal_macos_window_post_wake(del.owner);
                         }
                     }];
@@ -825,6 +847,22 @@ void kephal_macos_window_caption(KephalMacWindow *w, uint8_t action) {
     }
 }
 
+bool kephal_macos_window_drawable(const KephalMacWindow *w) {
+    return w && w->window.isVisible && !w->window.isMiniaturized &&
+           (w->window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+}
+
+bool kephal_macos_window_focused(const KephalMacWindow *w) {
+    return w && w->window.isKeyWindow;
+}
+
+bool kephal_macos_window_take_appearance_changed(KephalMacWindow *w) {
+    if (!w) return false;
+    bool changed = w->appearance_changed;
+    w->appearance_changed = false;
+    return changed;
+}
+
 bool kephal_macos_window_is_minimized(const KephalMacWindow *w) {
     if (!w || !w->window) return false;
     return w->window.isMiniaturized;
@@ -870,7 +908,7 @@ void kephal_macos_window_set_position(KephalMacWindow *w, int32_t x_px, int32_t 
 
 uint32_t kephal_macos_window_refresh_hz(const KephalMacWindow *w) {
     if (!w || !w->window) return 60;
-    return screenRefreshHz(w->window.screen ? w->window.screen : NSScreen.mainScreen);
+    return w->refresh_hz;
 }
 
 uint32_t kephal_macos_window_dpi(const KephalMacWindow *w) {
@@ -935,34 +973,13 @@ void kephal_macos_window_pump(KephalMacWindow *w) {
     }
 }
 
-bool kephal_macos_window_wait(KephalMacWindow *w, bool animate, double delay_sec) {
-    if (!w || w->closed) return false;
-    @autoreleasepool {
-        NSDate *until = animate
-            ? [NSDate dateWithTimeIntervalSinceNow:(delay_sec > 0.0005 ? delay_sec : 0.0005)]
-            : [NSDate distantFuture];
-        NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                         untilDate:until
-                                            inMode:NSDefaultRunLoopMode
-                                           dequeue:NO];
-        return animate && (ev == nil);
-    }
-}
-
 bool kephal_macos_window_take_timer_fired(KephalMacWindow *w) {
     if (!w || !w->timer_fired) return false;
     w->timer_fired = false;
     return true;
 }
 
-void kephal_macos_window_schedule_wake(KephalMacWindow *w, uint32_t delay_ms) {
-    if (!w || w->closed) return;
-    uint32_t clamped_ms = delay_ms > 0 ? delay_ms : 1;
-    int64_t now_ns = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    int64_t target_ns = now_ns + (int64_t)clamped_ms * NSEC_PER_MSEC;
-    if (w->timer_deadline_ns != 0 && w->timer_deadline_ns <= target_ns) return;
-    w->timer_deadline_ns = target_ns;
-
+static void armTimer(KephalMacWindow *w, int64_t delay_ns) {
     if (!w->wake_timer) {
         NSInteger wid = w->window_id;
         dispatch_source_t src = dispatch_source_create(
@@ -986,8 +1003,42 @@ void kephal_macos_window_schedule_wake(KephalMacWindow *w, uint32_t delay_ms) {
         dispatch_resume(src);
         w->wake_timer = src;
     }
-    dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, (int64_t)clamped_ms * NSEC_PER_MSEC);
-    dispatch_source_set_timer(w->wake_timer, when, DISPATCH_TIME_FOREVER, 1 * NSEC_PER_MSEC);
+    dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, delay_ns);
+    dispatch_source_set_timer(w->wake_timer, when, DISPATCH_TIME_FOREVER, 0);
+}
+
+void kephal_macos_window_schedule_wake_ns(KephalMacWindow *w, int64_t delay_ns) {
+    if (!w || w->closed) return;
+    int64_t clock = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    int64_t deadline = delay_ns > INT64_MAX - clock ? INT64_MAX : clock + delay_ns;
+    if (!w->timer_deadline_ns || deadline < w->timer_deadline_ns) w->timer_deadline_ns = deadline;
+}
+
+void kephal_macos_window_cancel_wake(KephalMacWindow *w) {
+    if (!w) return;
+    w->timer_deadline_ns = 0;
+    w->timer_fired = false;
+    if (w->wake_timer) dispatch_source_set_timer(w->wake_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+}
+
+bool kephal_macos_window_wait(KephalMacWindow *w, int64_t frame_due) {
+    if (!w || w->closed) return false;
+    @autoreleasepool {
+        int64_t deadline = frame_due;
+        if (w->timer_deadline_ns && (!deadline || w->timer_deadline_ns < deadline))
+            deadline = w->timer_deadline_ns;
+        int64_t clock = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (deadline && deadline <= clock) return frame_due && clock >= frame_due;
+        NSDate *until = [NSDate distantFuture];
+        if (deadline) {
+            armTimer(w, deadline - clock);
+            if (!w->wake_timer) until = [NSDate dateWithTimeIntervalSinceNow:(deadline - clock) / 1e9];
+        }
+        [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:NO];
+        if (deadline && w->wake_timer)
+            dispatch_source_set_timer(w->wake_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        return frame_due && (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= frame_due;
+    }
 }
 
 bool kephal_macos_clipboard_write(const uint8_t *bytes, size_t len) {

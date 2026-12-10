@@ -65,6 +65,14 @@ fn appearance(p: *Pane) !void {
         pref.GlassTransparency = v;
         try f.emit(.{ .set_glass_transparency = v });
     }
+    if (s.system_reduce_transparency or s.data.system_reduce_transparency) {
+        const note = s.local("System Reduce Transparency is active and currently overrides glass effects.", "系统已开启降低透明度，毛玻璃表面将显示为实心。");
+        var lines = try c.text.layoutLines(c.temp(), note, .{ .px = 11.5 * c.scale }, p.body.w * c.scale, .word, false);
+        defer lines.deinit();
+        lines.line_height = 11.5 * 1.4 * c.scale;
+        const r = p.row(l.num(lines.metrics.line_count) * 11.5 * 1.4);
+        try lines.emitGlyphs(c.scene, r.x * c.scale, r.y * c.scale, c.palette.warning);
+    }
     const motion = try p.flatRow(
         s.local("Reduce motion", "减少动效"),
         s.local("Disable shimmer, animated status icons, and spring animations (follows system Reduce Motion).", "关闭流光、动态状态图标与面板弹性动画（跟随系统「减少动态效果」）。"),
@@ -77,18 +85,6 @@ fn appearance(p: *Pane) !void {
         c.scheduler.reduce_motion = v;
         try f.emit(.{ .set_reduce_motion = v });
     }
-    const rt_row = try p.flatRow(
-        s.local("Reduce transparency", "降低透明度"),
-        s.local("Use solid surfaces instead of translucent glass layers.", "使用纯实心表面替代半透明毛玻璃材质。"),
-        44,
-        24,
-        false,
-    );
-    if (try p.toggleAt(id("reduce.transparency"), rt_row, s.reduceTransparency())) |v| {
-        s.reduce_transparency_override = v;
-        try f.emit(.{ .set_reduce_transparency = v });
-    }
-
     try p.section(s.local("Wallpaper", "壁纸"));
     try previews.wallpaperSection(p);
 
@@ -128,14 +124,14 @@ fn appearance(p: *Pane) !void {
     }
     try previews.typographyPreview(p);
 
+    try titleGeneration(p);
+    try notifications(p);
     try p.section(s.local("Workspace defaults", "工作区默认设置"));
     const diff = try p.flatRow(s.local("Diff view layout", "差异视图布局"), s.local("Choose inline or side-by-side diffs.", "选择行内显示或并排对照差异。"), 196, 30, false);
     if (try p.segmentAt(id("diff.split"), diff, &.{ s.local("Unified view", "统一视图"), s.local("Split view", "分栏视图") }, @intFromBool(pref.DiffSplit))) |i| {
         pref.DiffSplit = i == 1;
         try f.emit(.{ .set_diff_split = pref.DiffSplit });
     }
-    try titleGeneration(p);
-    try notifications(p);
 }
 
 fn titleGeneration(p: *Pane) !void {
@@ -143,34 +139,22 @@ fn titleGeneration(p: *Pane) !void {
     const s = f.s;
     const cfg = &s.data.settings.title_generator;
     try p.section(s.local("Session title generation", "会话标题生成"));
-    const enabled = try p.flatRow(s.local("Auto-generate session titles", "自动生成会话标题"), s.local("Summarize the first message into a short title.", "根据首条消息生成简洁的会话标题。"), 44, 24, true);
+    const enabled = try p.flatRow(s.local("Auto-generate session title", "自动生成任务标题"), s.local("Automatically summarize the first message into a concise session title.", "根据首条消息自动生成简洁的任务标题。"), 44, 24, true);
     if (try p.toggleAt(id("title.enabled"), enabled, !cfg.disabled)) |v| {
         cfg.disabled = !v;
         try f.emit(.{ .set_title_generator = cfg.* });
     }
-    const area = try p.flatRow(s.local("Title generation model", "标题生成模型"), "", 200, 30, false);
+    const area = try p.flatRow(s.local("Title generation model", "标题生成模型"), s.local("Choose which agent and model generate session titles. Defaults to a fast lightweight model.", "选择用于生成会话标题的 Agent 与模型，默认自动挑选轻量快速模型。"), 256, 30, false);
     if (area.intersect(p.view).isEmpty()) return;
-    var labels: std.ArrayList(m.Str) = .empty;
-    var models: std.ArrayList(m.ModelChoice) = .empty;
-    try labels.append(f.c.temp(), s.local("Auto (fast model)", "自动（快速模型）"));
-    try models.append(f.c.temp(), .{ .provider = "", .model = "" });
-    var selected: usize = 0;
-    for (s.data.runtimes) |rt| {
-        const rid = m.protocol.canonicalRuntimeId(m.fallback(rt.ID, rt.Name));
-        for (rt.Models orelse &.{}) |model| {
-            if (m.equal(cfg.runtime, rid) and m.equal(cfg.model, model.id)) selected = labels.items.len;
-            try labels.append(f.c.temp(), try f.fmt("{s} · {s}", .{ m.fallback(rt.Name, rid), m.fallback(model.name, model.id) }));
-            try models.append(f.c.temp(), .{ .provider = rid, .model = model.id });
-        }
+    const custom = cfg.runtime.len > 0 or cfg.model.len > 0;
+    if (custom and try l.pickerReset(f.c, id("title.reset"), rect(area.right() - 66, area.y + 2, 66, 26), s.local("Reset", "重置"))) {
+        cfg.runtime = "";
+        cfg.model = "";
+        try f.emit(.{ .set_title_generator = cfg.* });
     }
-    if (selected == 0 and (cfg.runtime.len > 0 or cfg.model.len > 0)) {
-        selected = labels.items.len;
-        try labels.append(f.c.temp(), m.fallback(cfg.model, cfg.runtime));
-        try models.append(f.c.temp(), .{ .provider = cfg.runtime, .model = cfg.model });
-    }
-    if (try l.choice(f, id("title.model"), area, labels.items, selected)) |i| {
-        cfg.runtime = models.items[i].provider;
-        cfg.model = models.items[i].model;
+    if (try l.modelPicker(p, id("title.model"), area.inset(.{ .right = if (custom) 72 else 0 }), .{ .provider = cfg.runtime, .model = cfg.model }, s.local("Auto (fast model)", "自动选择轻量模型"), false)) |choice| {
+        cfg.runtime = choice.provider;
+        cfg.model = choice.model;
         try f.emit(.{ .set_title_generator = cfg.* });
     }
 }
@@ -181,19 +165,36 @@ fn notifications(p: *Pane) !void {
     const cfg = &s.data.notifications;
     try p.section(s.local("Desktop notifications", "桌面通知"));
     const row = try p.flatRow(s.local("Enable desktop notifications", "启用桌面通知"), s.local("Receive task updates while working elsewhere.", "在后台或其他会话中接收任务通知。"), if (cfg.disable_all) 44 else 188, 28, !cfg.disable_all);
-    if (!cfg.disable_all and try l.settingsGlassButton(f.c, id("notify.test"), row.inset(.{ .right = 56 }), s.local("Send test", "发送测试"), null, true)) try f.emit(.test_notification);
+    if (!cfg.disable_all and try l.settingsGlassButton(f.c, id("notify.test"), row.inset(.{ .right = 56 }), s.local("Send test", "发送测试"), .bell_ring, true)) try f.emit(.test_notification);
     if (try p.toggleAt(id("notify.enabled"), row, !cfg.disable_all)) |v| {
         cfg.disable_all = !v;
         try f.emit(.{ .set_notifications = cfg.* });
     }
-    if (cfg.disable_all) return;
+    if (s.data.notification_permission_denied) try l.banner(p, s.local("Desktop notifications are disabled in system settings.", "系统设置已禁用桌面通知。"), .warning);
+    const fraction = try f.c.tween(id("notify.disclosure"), if (cfg.disable_all) 0 else 1, if (cfg.disable_all) 0.19 else 0.24, if (cfg.disable_all) .easeInOut else .disclosureOpen);
+    if (fraction <= 0) return;
+    const start = p.y;
+    const mem = try f.c.memory(id("notify.height"));
+    const old_clip = f.c.layer.clip;
+    const clip = rect(p.body.x, start, p.body.w, if (fraction >= 1) 2000 else @max(1, mem.scalar) * fraction);
+    f.c.layer.clip = old_clip.intersect(clip);
+    try f.c.scene.pushClip(f.c.pixels(clip), 0);
+    defer {
+        f.c.scene.popClip() catch unreachable;
+        f.c.layer.clip = old_clip;
+    }
+    const descriptions = [_]m.Str{ s.local("Notify when an agent completes a task.", "智能体完成任务时通知。"), s.local("Notify when an agent pauses for approval, confirmation, or additional input.", "智能体等待审批、确认或输入时通知。"), s.local("Notify when an agent run fails, is blocked, or needs attention.", "智能体出错、受阻或需要关注时通知。"), s.local("Play the system alert sound when a desktop notification arrives.", "收到桌面通知时播放系统提示音。") };
+
     const labels = [_]m.Str{ s.local("Task completed", "任务完成"), s.local("Waiting for input", "等待输入"), s.local("Errors and failures", "错误与失败"), s.local("Notification sound", "通知声音") };
     for (labels, [_]*bool{ &cfg.disable_completed, &cfg.disable_waiting_input, &cfg.disable_error, &cfg.mute_sound }, 0..) |label, disabled, i| {
-        if (try p.toggleAt(w.childId(id("notifications"), i), try p.flatRow(label, "", 44, 24, i + 1 < labels.len), !disabled.*)) |v| {
+        if (try p.toggleAt(w.childId(id("notifications"), i), try p.flatRow(label, descriptions[i], 32, 18, i + 1 < labels.len), !disabled.*)) |v| {
             disabled.* = !v;
             try f.emit(.{ .set_notifications = cfg.* });
         }
     }
+    const height = p.y - start;
+    (try f.c.memory(id("notify.height"))).scalar = height;
+    p.y = start + height * fraction;
 }
 fn shortVersion(raw: m.Str) m.Str {
     var words = std.mem.tokenizeAny(u8, raw, " ()\t\r\n");
@@ -451,6 +452,7 @@ fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob) !void {
             const btn_w: f32 = 88;
             const res = try w.textInput(c, input_key, rect(r.x, r.y, @max(60, r.w - btn_w - 8), 32), draft, .{
                 .placeholder = s.local("Paste callback URL or code…", "粘贴回调 URL 或验证码…"),
+                .font = .{ .px = 12.5 },
             });
             const trimmed = std.mem.trim(u8, draft.text(), " \t\r\n");
             const clicked = try l.glassButton(c, m.keyed(id("runtime.auth.submit"), key), rect(r.right() - btn_w, r.y + 2, btn_w, 28), s.local("Submit", "提交"), .arrow_right, trimmed.len > 0);
@@ -566,38 +568,7 @@ fn piSubtabContent(p: *Pane, subtab: usize) !void {
             }
         }
     } else {
-        try p.section(s.local("Pi Plugin Market", "Pi 插件市场"));
-        if (s.data.market.len == 0) {
-            const empty_r = try p.flatRow(
-                s.local("Discover Pi plugins", "探索 Pi 插件市场"),
-                s.local("Search, inspect compatibility, and install community Pi extensions.", "搜索、检查兼容性并安装社区 Pi 扩展插件。"),
-                140,
-                28,
-                false,
-            );
-            if (!empty_r.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, id("pi.market.open_ext"), empty_r, s.local("Open Extensions", "打开扩展能力"), .puzzle, true)) {
-                s.show(.extensions);
-                try f.emit(.{ .select_tab = .extensions });
-            }
-        } else {
-            for (s.data.market, 0..) |item, mi| {
-                const target = m.fallback(item.source, item.name);
-                const btn_lbl = if (item.installed and item.update_available)
-                    s.local("Update", "更新")
-                else if (item.installed)
-                    s.local("Installed", "已安装")
-                else
-                    s.local("Install", "安装");
-                const row = try p.flatRow(item.name, item.description, 108, 28, mi + 1 < s.data.market.len);
-                if (!row.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, w.childId(id("pi.market.item"), mi), row, btn_lbl, .download, !item.installed or item.update_available)) {
-                    if (item.installed and item.update_available) {
-                        try f.emit(.{ .extension_pi_update = target });
-                    } else if (!item.installed) {
-                        try f.emit(.{ .extension_pi_install = target });
-                    }
-                }
-            }
-        }
+        try @import("extensions_tab.zig").marketSection(p);
     }
 }
 
@@ -608,12 +579,12 @@ fn agents(p: *Pane) !void {
     const pal = c.palette;
 
     // ── 1. Top 5-Card Horizontal Runtime Selector ──
-    const cols: usize = @intFromFloat(std.math.clamp(@floor((p.body.w + 8) / 136), 1, 5));
+    const cols: usize = if (c.viewport.w < 840) @min(2, runtime_ids.len) else if (runtime_ids.len > 5) 4 else runtime_ids.len;
     var strip_row: w.Rect = undefined;
     const Card = struct { ridx: usize, tile: w.Rect, input: w.Interaction };
     var cards: [runtime_ids.len]?Card = @splat(null);
     for (agent_display_order, 0..) |ridx, slot| {
-        if (slot % cols == 0) strip_row = p.row(52);
+        if (slot % cols == 0) strip_row = p.row(56);
         const tile = l.column(strip_row, slot % cols, cols, 8);
         if (tile.intersect(p.view).isEmpty()) continue;
         const input = try c.control(w.childId(id("agents"), ridx), tile, true);
@@ -640,7 +611,7 @@ fn agents(p: *Pane) !void {
         const selected = s.runtime_index == ridx;
 
         const card_id = w.childId(id("agents"), ridx);
-        const ht = try c.tweenFade(w.childId(card_id, 777), if (!selected and input.hovered) 1.0 else 0.0, 0.15, .softEase);
+        const ht = try c.tween(w.childId(card_id, 777), if (!selected and input.hovered) 1.0 else 0.0, 0.15, .softEase);
         if (selected) {
             try ui.glass.paintLiquidActivePill(c, tile, 12, 1);
             try c.border(tile, 12, @splat(0), ui.theme.withAlpha(pal.accent, 0.28), 1 / c.scale);
@@ -657,7 +628,7 @@ fn agents(p: *Pane) !void {
         // Top-right status indicator: circled up-arrow badge when update available, else status dot
         const show_upd = rt.Available and rt.UpdateAvailable and !job_running;
         const ind_w: f32 = if (show_upd) 19 else 10;
-        try c.labelWeight(rect(detail.x, tile.y + 8, @max(20, detail.w - ind_w), 18), name, 12.5, .semibold, pal.text, false);
+        try c.labelWeight(rect(detail.x, tile.y + 8, @max(20, detail.w - ind_w), 18), name, 13, .semibold, pal.text, false);
         if (show_upd) {
             const up_r = rect(tile.right() - 22, tile.y + 9, 15, 15);
             try c.border(up_r, 7.5, pal.accent_surface, ui.theme.withAlpha(pal.accent, 0.30), 1 / c.scale);
@@ -682,8 +653,10 @@ fn agents(p: *Pane) !void {
             const ver = shortVersion(rt.Version);
             break :blk if (ver.len > 0) try f.fmt("{s} · {s}", .{ ver, meta }) else meta;
         };
-        try c.label(rect(detail.x, tile.y + 28, detail.w, 16), sub_text, 10.5, if (job_running) pal.accent else pal.text_subtle, false);
+        try c.label(rect(detail.x, tile.y + 28, detail.w, 16), sub_text, 11.5, if (job_running) pal.accent else pal.text_subtle, false);
     }
+    const slide = try l.PageSlide.begin(c, id("agents.detail.slide"), s.runtime_index, 16, 0.21);
+    defer slide.finish(c);
 
     // Preserve a clean gap below the 5 runtime cards
     p.y += 4;
@@ -710,6 +683,13 @@ fn agents(p: *Pane) !void {
         var right_edge = inner.right();
         const btn_y = inner.y + (inner.h - 28) / 2;
 
+        const default_button = rect(right_edge - 28, btn_y, 28, 28);
+        if ((try w.iconButton(c, id("runtime.default"), default_button, .star, .{ .tooltip = s.local("Set default", "设为默认") })).clicked) {
+            const current = if (s.data.settings.runtimes) |map| map.map.get(key) orelse m.protocol.RuntimeConfig{} else m.protocol.RuntimeConfig{};
+            const effort = try s.editor(m.keyed(m.keyed(id("runtime.effort"), key), current.model), current.effort, false);
+            try f.emit(.{ .runtime_set_default = .{ .runtime = key, .model = current.model, .effort = effort.text(), .make_default = true } });
+        }
+        right_edge = default_button.x - 6;
         if (rt.Path.len > 0) {
             const copy_r = rect(right_edge - 28, btn_y, 28, 28);
             const copy_in = try c.control(m.keyed(id("runtime.path.copy"), key), copy_r, true);
@@ -756,9 +736,9 @@ fn agents(p: *Pane) !void {
         const max_x = @max(tx + 40, right_edge);
         var cx = tx;
 
-        const name_m = try c.text.measure(display_name, .{ .px = 16 * c.scale, .weight = .semibold }, 0);
+        const name_m = try c.text.measure(display_name, .{ .px = 13 * c.scale, .weight = .semibold }, 0);
         const name_w = @min(max_x - cx, @ceil(name_m.width / c.scale) + 2);
-        try c.labelWeight(rect(cx, inner.y, name_w, 22), display_name, 16, .semibold, pal.text, false);
+        try c.labelWeight(rect(cx, inner.y, name_w, 22), display_name, 13, .semibold, pal.text, false);
         cx += name_w + 8;
 
         const ver = shortVersion(rt.Version);
@@ -801,6 +781,33 @@ fn agents(p: *Pane) !void {
         try c.labelStyled(rect(tx, inner.y + 25, max_x - tx, 18), path_text, .{ .px = 12, .mono = true, .color = pal.text_subtle });
     }
 
+    if (rt.Account != null or rt.Quota != null) {
+        try p.section(s.local("Account & quota", "账户与配额"));
+        if (rt.Account != null) {
+            const arow = p.spacedRow(60, 0).inset(.symmetric(2, 14));
+            const ink = if (logged) pal.success else pal.warning;
+            const tile = rect(arow.x, arow.y, 32, 32);
+            try c.border(tile, 8, if (logged) pal.success_surface else pal.warning_surface, ui.theme.withAlpha(ink, 0.24), 1 / c.scale);
+            try c.icon(if (logged) .user_check else .user_x, l.centered(tile, 15, 15), ink);
+            const title = if (logged) m.fallback(account.email, m.fallback(account.workspace, display_name)) else s.local("Signed out", "未登录");
+            const detail = if (!logged) s.local("Sign in with local CLI credentials.", "请使用本地 CLI 凭据登录。") else if (account.endpoint.len > 0 and account.auth_method.len > 0) try f.fmt("{s} · {s}", .{ account.auth_method, account.endpoint }) else m.fallback(account.endpoint, m.fallback(account.auth_method, s.local("Signed in via local CLI credentials.", "已通过本地 CLI 凭据登录。")));
+            try c.labelWeight(rect(tile.right() + 11, arow.y, arow.w - 43, 17), title, 13.5, w.numericWeight(580), pal.text, false);
+            try c.label(rect(tile.right() + 11, arow.y + 17, arow.w - 43, 15), detail, 12, pal.text_muted, false);
+        }
+        if (rt.Quota) |quota| {
+            if (quota.unlimited or quota.credits.len > 0) try detailPair(p, s.local("Quota", "配额"), if (quota.unlimited) s.local("Unlimited", "无限制") else quota.credits);
+            for (quota.buckets orelse &.{}) |bucket| {
+                const bar = try p.flatRow(m.fallback(bucket.label, bucket.id), bucket.description, @min(180, p.body.w / 2), 24, true);
+                if (bar.intersect(p.view).isEmpty()) continue;
+                const used: f32 = std.math.clamp(@as(f32, @floatCast(bucket.used_percent)), 0, 100);
+                try w.progressBar(c, rect(bar.x, bar.y + 10, @max(1, bar.w - 47), 4), used / 100, .accent);
+                try c.labelStyled(rect(bar.right() - 44, bar.y, 44, 24), try f.fmt("{d}%", .{@as(u8, @intFromFloat(@round(used)))}), .{ .px = 12, .mono = true, .align_x = .right, .color = pal.text_muted });
+            }
+            if (quota.note.len > 0) try p.note(quota.note);
+        }
+        try p.endSection();
+    }
+
     // Interactive OAuth Flow Card (when running/present)
     if (has_auth_flow) {
         try p.beginSection();
@@ -832,6 +839,7 @@ fn agents(p: *Pane) !void {
         const pill_r = rect(sub_row.x, sub_row.y, @min(sub_row.w, sub_w), 28);
         if (try p.segmentAt(id("pi.subtab"), pill_r, &sub_labels, @min(s.runtime_subtab, 2))) |next_tab| {
             s.runtime_subtab = next_tab;
+            if (next_tab == 2 and s.data.market.len == 0 and !s.data.market_loading) try f.emit(.{ .extension_search_market = (try s.editor(id("market.query"), "", false)).text() });
             c.requestFrame();
         }
         if (s.runtime_subtab != 0) {
@@ -949,7 +957,7 @@ fn agents(p: *Pane) !void {
     const advertised = if (active_model) |model| model.efforts orelse &.{} else &.{};
     const fallback_levels = [_]m.Str{ "low", "medium", "high", "xhigh", cfg.effort };
     const efforts = if (advertised.len == 0) &fallback_levels else advertised;
-    if (try @import("thinking_level.zig").control(p, track, efforts, draft.text())) |value| {
+    if (try @import("thinking_level.zig").controlResolved(p, track, efforts, draft.text(), if (active_model) |am| am.default_effort else "")) |value| {
         try draft.setText(value);
         try f.emit(.{ .runtime_set_default = .{ .runtime = key, .model = cfg.model, .effort = draft.text() } });
     }
@@ -1094,91 +1102,93 @@ fn agents(p: *Pane) !void {
         }
     }
 
-    // ── 6. Bottom Footer Action Bar ──
     try p.endSection();
-    const div_r = p.spacedRow(1 / c.scale, 12);
-    if (!div_r.intersect(p.view).isEmpty()) try w.divider(c, div_r, false);
-
-    const save_lbl = s.local("Save & apply", "保存并应用");
-    const reset_lbl = s.local("Reset defaults", "恢复默认");
-    const def_lbl = s.local("Set default", "设为默认");
-    const save_w = try l.buttonWidth(c, save_lbl, .save);
-    const reset_w = try l.buttonWidth(c, reset_lbl, .rotate_ccw);
-    const def_w = try l.buttonWidth(c, def_lbl, .star);
-    const btns_w = def_w + 8 + reset_w + 8 + save_w;
-    const footer_note = s.local("Changes apply immediately to new turns after saving.", "保存后立即对新轮次生效。");
-    const stacked_footer = p.body.w < btns_w + 180;
-    const foot = p.spacedRow(if (stacked_footer) 58 else 32, 4);
-    if (!foot.intersect(p.view).isEmpty()) {
-        const note_r = if (stacked_footer)
-            rect(foot.x, foot.y, foot.w, 20)
-        else
-            rect(foot.x, foot.y, @max(40, foot.w - btns_w - 12), foot.h);
-        try c.label(note_r, footer_note, 12, pal.text_subtle, false);
-
-        const by = if (stacked_footer) foot.y + 26 else foot.y + 1;
-        const clamped_save_w = @min(foot.w, save_w);
-        const save_r = rect(foot.right() - clamped_save_w, by, clamped_save_w, 30);
-        const reset_r = rect(@max(foot.x, save_r.x - 8 - reset_w), by, @min(reset_w, @max(0, save_r.x - 8 - foot.x)), 30);
-        const def_avail = @max(0, reset_r.x - 8 - foot.x);
-        const def_r = rect(@max(foot.x, reset_r.x - 8 - def_w), by, @min(def_w, def_avail), 30);
-
-        if (def_r.w >= 40 and try l.glassButton(c, id("runtime.default"), def_r, def_lbl, .star, true)) {
-            try f.emit(.{ .runtime_set_default = .{ .runtime = key, .model = cfg.model, .effort = draft.text(), .make_default = true } });
-        }
-        if (reset_r.w >= 40 and try l.glassButton(c, m.keyed(id("runtime.reset"), key), reset_r, reset_lbl, .rotate_ccw, true)) {
-            try exe_ed.setText("");
-            try args_ed.setText("");
-            try draft.setText("");
-            for (0..s.runtime_env_rows[ridx]) |ei| {
-                try (try s.editor(w.childId(m.keyed(id("runtime.env.k"), key), ei), "", false)).setText("");
-                try (try s.editor(w.childId(m.keyed(id("runtime.env.v"), key), ei), "", false)).setText("");
-            }
-            s.runtime_env_rows[ridx] = 0;
-            s.runtime_env_expanded[ridx] = false;
-            try f.emit(.{ .runtime_save_config = .{ .runtime = key, .config = .{} } });
-        }
-        if (try l.accentButton(c, m.keyed(id("runtime.save"), key), save_r, save_lbl, .save, true)) {
-            var env_list: std.ArrayList(m.protocol.EnvVar) = .empty;
-            if (s.runtime_env_expanded[ridx]) {
-                for (0..s.runtime_env_rows[ridx]) |ei| {
-                    const k_txt = std.mem.trim(u8, (try s.editor(w.childId(m.keyed(id("runtime.env.k"), key), ei), "", false)).text(), " \t");
-                    const v_txt = (try s.editor(w.childId(m.keyed(id("runtime.env.v"), key), ei), "", false)).text();
-                    if (k_txt.len > 0) try env_list.append(c.temp(), .{ .key = k_txt, .value = v_txt });
-                }
-            } else {
-                for (saved_env) |ev| try env_list.append(c.temp(), ev);
-            }
-            cfg.executable = std.mem.trim(u8, exe_ed.text(), " \t");
-            cfg.extra_args = std.mem.trim(u8, args_ed.text(), " \t");
-            cfg.effort = draft.text();
-            cfg.env = env_list.items;
-            try f.emit(.{ .runtime_save_config = .{ .runtime = key, .config = cfg } });
+    var env: std.ArrayList(m.protocol.EnvVar) = .empty;
+    if (s.runtime_env_expanded[ridx]) {
+        for (0..s.runtime_env_rows[ridx]) |i| {
+            const k = try s.editor(w.childId(m.keyed(id("runtime.env.k"), key), i), if (i < saved_env.len) saved_env[i].key else "", false);
+            const v = try s.editor(w.childId(m.keyed(id("runtime.env.v"), key), i), if (i < saved_env.len) saved_env[i].value else "", false);
+            const name = std.mem.trim(u8, k.text(), " \t");
+            if (name.len > 0) try env.append(c.temp(), .{ .key = name, .value = v.text() });
         }
     }
+    const same_env = env.items.len == saved_env.len and for (env.items, saved_env) |a, b| {
+        if (!m.equal(a.key, b.key) or !m.equal(a.value, b.value)) break false;
+    } else true;
+    if (m.equal(exe_ed.text(), cfg.executable) and m.equal(args_ed.text(), cfg.extra_args) and same_env) return;
+    switch (try l.draftFooter(p, m.keyed(id("runtime.footer"), key), m.keyed(id("runtime.reset"), key), m.keyed(id("runtime.save"), key), s.local("Reset", "重置"), false)) {
+        .reset => {
+            try exe_ed.setText(cfg.executable);
+            try args_ed.setText(cfg.extra_args);
+            for (0..@max(saved_env.len, s.runtime_env_rows[ridx])) |i| {
+                const k = if (i < saved_env.len) saved_env[i].key else "";
+                const v = if (i < saved_env.len) saved_env[i].value else "";
+                try (try s.editor(w.childId(m.keyed(id("runtime.env.k"), key), i), k, false)).setText(k);
+                try (try s.editor(w.childId(m.keyed(id("runtime.env.v"), key), i), v, false)).setText(v);
+            }
+            s.runtime_env_rows[ridx] = saved_env.len;
+            s.runtime_env_expanded[ridx] = saved_env.len > 0;
+            c.requestFrame();
+        },
+        .save => {
+            cfg.executable = std.mem.trim(u8, exe_ed.text(), " \t");
+            cfg.extra_args = std.mem.trim(u8, args_ed.text(), " \t");
+            cfg.env = env.items;
+            try f.emit(.{ .runtime_save_config = .{ .runtime = key, .config = cfg } });
+        },
+        .none => {},
+    }
+}
+
+pub fn compactEdit(p: *Pane, key: u64, label: m.Str, initial: m.Str, placeholder: m.Str) !*m.Editor {
+    const ed = try p.f.s.editor(key, initial, false);
+    const area = try p.flatRow(label, "", @min(280, p.body.w * 0.60), 30, true);
+    if (!area.intersect(p.view).isEmpty()) _ = try w.textInput(p.f.c, key, area, ed, .{ .placeholder = placeholder, .font = .{ .px = 12.5 } });
+    return ed;
+}
+
+fn detailLine(p: *Pane, title: m.Str, value_width: f32) !w.Rect {
+    const c = p.f.c;
+    const row = p.spacedRow(36, 0);
+    const area = row.inset(.{ .left = @max(0, row.w - value_width) });
+    if (!row.intersect(p.view).isEmpty()) {
+        if (p.group) |group| {
+            if (row.y > group.outer.y + 6) try w.divider(c, rect(row.x, row.y, row.w, 1 / c.scale), false);
+        }
+        try c.label(rect(row.x, row.y, @max(0, area.x - row.x - 8), row.h), title, 13, c.palette.text, false);
+    }
+    return area;
+}
+
+pub fn detailPair(p: *Pane, title: m.Str, value: m.Str) !void {
+    const area = try detailLine(p, title, p.body.w * 0.58);
+    if (!area.intersect(p.view).isEmpty()) try p.f.c.labelStyled(area, value, .{ .px = 12.5, .mono = true, .align_x = .right, .color = p.f.c.palette.text_muted });
 }
 
 fn shortcuts(p: *Pane) !void {
     const s = p.f.s;
     const c = p.f.c;
-    const rows = [_][4]m.Str{
-        .{ "Command palette", "命令面板", "Ctrl", "K" },
-        .{ "Settings", "设置", "Ctrl", "," },
-        .{ "Toggle sidebar", "切换侧边栏", "Ctrl", "B" },
-        .{ "Close dialog", "关闭弹窗", "", "Esc" },
-        .{ "New session", "新建会话", "Ctrl", "N" },
-        .{ "Send", "发送", "Ctrl", "Enter" },
-        .{ "Insert line break", "插入换行", "Shift", "Enter" },
-        .{ "Model picker", "选择模型", "Ctrl", "M" },
-        .{ "Toggle workspace", "切换工作区", "Ctrl", "J" },
+    const rows = [_][5]m.Str{
+        .{ "Command palette", "命令面板", "Jump to any session or run quick commands", "跳转会话或执行快捷命令", "K" },
+        .{ "New session", "新建会话", "Create a new session in the current project", "在当前项目中新建会话", "N" },
+        .{ "Toggle sidebar", "切换侧边栏", "Show or hide the left session list", "显示或隐藏左侧会话列表", "B" },
+        .{ "Settings", "设置", "Open or close this settings page", "打开或关闭设置", "," },
+        .{ "Send", "发送", "Send or queue the current message in composer", "发送当前消息或加入队列", "Enter" },
+        .{ "Model picker", "选择模型", "Open or close the agent and model picker", "打开或关闭智能体和模型选择器", "M" },
+        .{ "Toggle workspace panel", "切换工作区", "Show or hide Files, Changes, and Handoffs", "显示或隐藏文件、更改与交接", "\\" },
+        .{ "Toggle Git log", "切换 Git 日志", "Open or collapse the Git branch commit log", "打开或收起 Git 分支提交日志", "J" },
+        .{ "Archive session", "归档会话", "Archive or unarchive the active session", "归档当前会话或取消归档", "E" },
     };
     for (rows, 0..) |entry, i| {
-        if (i == 0 or i == 4) try p.section(if (i == 0) s.local("Navigation", "导航") else s.local("Conversation & workspace", "对话与工作区"));
-        const r = try p.field(s.local(entry[0], entry[1]));
-        for (entry[2..], 0..) |key, k| {
-            if (key.len == 0) continue;
-            const tile = rect(r.right() - 98 + l.num(k) * 51, r.y + 4, 47, 26);
-            try w.keycap(c, tile, key);
+        if (i == 0 or i == 4) try p.section(if (i == 0) s.local("Navigation", "导航") else s.local("Conversation & Workspace", "对话与工作区"));
+        const r = try p.flatRow(s.local(entry[0], entry[1]), s.local(entry[2], entry[3]), 102, 24, i != 3 and i != 8);
+        if (r.intersect(p.view).isEmpty()) continue;
+        var right = r.right();
+        for ([_]m.Str{ entry[4], if (@import("builtin").os.tag == .macos) "⌘" else "Ctrl" }) |key| {
+            const measured = try c.text.measure(key, .{ .px = 11 * c.scale, .weight = .medium, .mono = true }, 0);
+            const width = @max(22, @ceil(measured.width / c.scale) + 12);
+            try w.keycap(c, rect(right - width, r.y + 1, width, 22), key);
+            right -= width + 4;
         }
     }
 }
@@ -1198,43 +1208,43 @@ fn storage(p: *Pane) !void {
         };
     }
     const agent_summary = try f.fmt("{d} / {d} {s}", .{ ready_agents, runtime_ids.len, s.local("ready", "就绪") });
-    const agents_row = try p.flatRow(s.local("Detected agents", "已检测的智能体"), agent_summary, 110, 28, true);
+    const agents_row = try p.flatRow(s.local("Detected agents", "已检测的智能体"), "", 192, 28, true);
+    try c.labelStyled(agents_row.inset(.{ .right = 84 }), agent_summary, .{ .px = 12.5, .mono = true, .align_x = .right, .color = c.palette.text_subtle });
     if (!agents_row.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, id("storage.manage_agents"), agents_row, s.local("Manage", "管理"), .chevron_right, true)) {
         s.show(.agents);
         try f.emit(.{ .select_tab = .agents });
     }
     const dir_display = m.fallback(data.data_dir, m.fallback(data.extensions.data_dir, "—"));
     const dir_has_path = data.data_dir.len > 0 or data.extensions.data_dir.len > 0;
-    const dir_row = try p.flatRow(s.tr(.data_directory), dir_display, 180, 28, false);
+    const copy_lbl = s.local("Copy", "复制");
+    const reveal_lbl = s.local("Open in file manager", "在文件管理器中打开");
+    const copy_w = try l.buttonWidth(c, copy_lbl, .copy);
+    const reveal_w = try l.buttonWidth(c, reveal_lbl, .folder_open);
+    const wrap_actions = p.body.w < copy_w + 8 + reveal_w;
+    const dir_row = try p.flatRow(s.tr(.data_directory), s.local("Stores SQLite state, isolated Git worktrees, logs, and settings.", "保存 SQLite 数据、独立 Git 工作树、日志和设置。"), @min(p.body.w, 280 + copy_w + reveal_w + 16), if (wrap_actions) 62 else 28, true);
+    if (!wrap_actions) try c.labelStyled(dir_row.inset(.{ .right = copy_w + reveal_w + 16 }), dir_display, .{ .px = 12, .mono = true, .align_x = .right, .color = c.palette.text_muted });
     if (!dir_row.intersect(p.view).isEmpty()) {
-        const half = (dir_row.w - 6) / 2;
-        if (try l.glassButton(c, id("storage.copy_dir"), rect(dir_row.x, dir_row.y, half, 28), s.local("Copy", "复制"), .copy, dir_has_path)) {
+        if (try l.glassButton(c, id("storage.copy_dir"), rect(if (wrap_actions) dir_row.right() - copy_w else dir_row.right() - copy_w - reveal_w - 8, dir_row.y, copy_w, 28), copy_lbl, .copy, dir_has_path)) {
             try l.copyText(f, m.fallback(data.data_dir, data.extensions.data_dir));
         }
-        if (try l.glassButton(c, id("storage.reveal_dir"), rect(dir_row.x + half + 6, dir_row.y, half, 28), s.local("Reveal", "在文件夹中显示"), .folder_open, true)) {
+        if (try l.glassButton(c, id("storage.reveal_dir"), rect(dir_row.right() - reveal_w, if (wrap_actions) dir_row.y + 34 else dir_row.y, reveal_w, 28), reveal_lbl, .folder_open, true)) {
             try f.emit(.reveal_data_dir);
         }
     }
 
+    const settings_file = if (dir_has_path) try std.fs.path.join(c.temp(), &.{ dir_display, "settings.json" }) else "—";
+    const file_row = try p.flatRow(s.local("Runtime settings file", "运行时设置文件"), "", @min(p.body.w, 280 + 8 + copy_w), 28, false);
+    if (!file_row.intersect(p.view).isEmpty()) {
+        try c.labelStyled(file_row.inset(.{ .right = copy_w + 8 }), settings_file, .{ .px = 12, .mono = true, .align_x = .right, .color = c.palette.text_muted });
+        if (try l.glassButton(c, id("storage.copy.settings"), rect(file_row.right() - copy_w, file_row.y, copy_w, 28), copy_lbl, .copy, dir_has_path)) try l.copyText(f, settings_file);
+    }
     try p.section(s.local("Backend daemon", "后端服务"));
     const daemon = data.daemon orelse m.protocol.ConnectInfo{};
     const active_runs = @max(@as(i64, @intCast(data.snapshot_active_runs)), daemon.ActiveRuns) +| @max(0, daemon.ActiveDAGRuns);
     const active_terms = @max(0, daemon.ActiveTerminals);
     const active_jobs = @max(0, data.active_jobs);
-    const row = p.row(102);
-    try c.border(row, 12, c.palette.surface, c.palette.border_subtle, 1);
-    const box = row.inset(.all(12));
-    try c.label(rect(box.x, box.y, box.w, 24), try f.fmt("PID  {s}     ·     {s}  {s}", .{ if (data.daemon_pid) |pid| try f.fmt("{d}", .{pid}) else "—", s.local("Version", "版本"), m.fallback(daemon.Version, "—") }), 15, c.palette.text, false);
-    try c.label(rect(box.x, box.y + 26, box.w, 24), try f.fmt("Build  {s}", .{m.fallback(daemon.BuildID, "—")}), 13, c.palette.text_muted, false);
-    try c.label(rect(box.x, box.y + 52, box.w, 24), try f.fmt("{s} {s}  ·  {s} {d}  ·  {s} {d}", .{
-        s.local("Active runs", "运行中任务"),
-        if (data.daemon != null or active_runs > 0) try f.fmt("{d}", .{active_runs}) else "—",
-        s.local("Terminals", "终端"),
-        active_terms,
-        s.local("Jobs", "后台作业"),
-        active_jobs,
-    }), 13, c.palette.text_muted, false);
-    try restartControls(p, p.row(30), active_runs, active_terms, active_jobs);
+    const row = try p.flatRow(s.local("Daemon updates", "后端服务更新"), s.local("Restart the daemon to apply runtime updates.", "重启后端服务以应用运行时更新。"), @min(p.body.w, 260), 30, false);
+    try restartControls(p, row, active_runs, active_terms, active_jobs);
 
     try p.section(s.tr(.storage_used));
     const stats = data.storage orelse m.protocol.StorageStats{};
@@ -1243,8 +1253,8 @@ fn storage(p: *Pane) !void {
     if (stats.runtime_profile_bytes) |map| for (map.map.values()) |bytes| {
         cache += bytes;
     };
-    for (fields, [_]i64{ stats.store.db_bytes, stats.store.wal_bytes, stats.store.archives_bytes, stats.store.artifacts_bytes, stats.store.backups_bytes, stats.attachments_bytes, cache, stats.total_managed_bytes }) |label, bytes| try p.pair(label, if (data.storage != null) try f.fmt("{Bi}", .{@as(u64, @intCast(@max(0, bytes)))}) else "—");
-    try l.button(f, id("storage.maintain"), p.row(34), s.local("Maintain / Vacuum", "维护并压缩数据库"), .secondary, .storage_maintain);
+    for (fields, [_]i64{ stats.store.db_bytes, stats.store.wal_bytes, stats.store.archives_bytes, stats.store.artifacts_bytes, stats.store.backups_bytes, stats.attachments_bytes, cache, stats.total_managed_bytes }) |label, bytes| try detailPair(p, label, if (data.storage != null) try f.fmt("{Bi:.1}", .{@as(u64, @intCast(@max(0, bytes)))}) else "—");
+    if (try l.settingsGlassButton(c, id("storage.maintain"), p.row(32), s.local("Maintain / Vacuum", "维护并压缩数据库"), .database, true)) try f.emit(.storage_maintain);
 
     // Danger Zone: explicit Stop daemon & quit
     try p.section(s.local("Danger zone", "危险操作"));
@@ -1252,18 +1262,7 @@ fn storage(p: *Pane) !void {
     if (!stop_row.intersect(p.view).isEmpty()) {
         if (try l.dangerGlassButton(c, id("daemon.shutdown"), stop_row, s.local("Stop daemon & quit", "停止服务并退出"), .power, true)) {
             s.confirm_shutdown = true;
-            c.requestFrame();
-        }
-    }
-    if (s.confirm_shutdown) {
-        try l.banner(p, s.local("This will terminate the background daemon and close Kephal.", "此操作将终止后台守护进程并退出 Kephal。"), .danger);
-        const confirm_r = p.row(32);
-        if ((try w.button(c, id("shutdown.confirm"), l.column(confirm_r, 0, 2, 8), .{ .label = s.local("Confirm stop & quit", "确认停止并退出"), .variant = .danger })).clicked) {
-            s.confirm_shutdown = false;
-            try f.emit(.shutdown_daemon_and_quit);
-        }
-        if ((try w.button(c, id("shutdown.cancel"), l.column(confirm_r, 1, 2, 8), .{ .label = s.tr(.cancel), .variant = .secondary })).clicked) {
-            s.confirm_shutdown = false;
+            s.open = false;
             c.requestFrame();
         }
     }
@@ -1292,11 +1291,11 @@ fn restartControls(p: *Pane, area: w.Rect, active_runs: i64, active_terms: i64, 
         });
         try l.banner(p, msg, .warning);
         const action = p.row(32);
-        if ((try w.button(c, id("restart.confirm"), l.column(action, 0, 2, 8), .{ .label = s.tr(.restart_now), .variant = .danger })).clicked) {
+        if (try l.dangerGlassButton(c, id("restart.confirm"), l.column(action, 0, 2, 8), s.tr(.restart_now), null, true)) {
             try f.emit(.restart_backend_daemon);
             s.confirm_restart = false;
         }
-        if ((try w.button(c, id("restart.cancel"), l.column(action, 1, 2, 8), .{ .label = s.tr(.cancel) })).clicked) {
+        if (try l.glassButton(c, id("restart.cancel"), l.column(action, 1, 2, 8), s.tr(.cancel), null, true)) {
             s.confirm_restart = false;
             c.requestFrame();
         }
@@ -1308,55 +1307,42 @@ fn formatMB(f: *m.Frame, bytes: i64) !m.Str {
     return f.fmt("{d:.1} MB", .{mb});
 }
 
-fn paintMarkdownNotes(p: *Pane, body: m.Str) !void {
-    const f = p.f;
+fn rgbBytes(color: w.Color) [3]u8 {
+    var out: [3]u8 = undefined;
+    for (&out, color[0..3]) |*byte, ch| byte.* = @intFromFloat(@round(std.math.clamp(ch, 0, 1) * 255));
+    return out;
+}
+fn appIcon(f: *m.Frame, r: w.Rect) !void {
+    const rich = @import("rich");
+    const brand = rich.kephal_brand;
     const c = f.c;
-    const s = f.s;
     const pal = c.palette;
-    const box = p.row(176);
-    if (box.intersect(p.view).isEmpty()) return;
-    try c.border(box, 10, pal.surface, pal.border_subtle, 1 / c.scale);
-    const inner = box.inset(.all(10));
-    var pane = try l.Pane.begin(f, inner, inner.w, id("updater.notes.pane"), &s.updater_notes_scroll);
-    defer pane.restore();
-    var lines = std.mem.splitScalar(u8, body, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        const trimmed = std.mem.trim(u8, line, " \t");
-        if (trimmed.len == 0) {
-            pane.y += 6;
-            continue;
-        }
-        var px: f32 = 12;
-        var weight: w.FontWeight = .regular;
-        var color = pal.text_muted;
-        var text = trimmed;
-        var indent: f32 = 0;
-        if (std.mem.startsWith(u8, trimmed, "### ")) {
-            px = 13;
-            weight = .semibold;
-            color = pal.text;
-            text = trimmed[4..];
-        } else if (std.mem.startsWith(u8, trimmed, "## ")) {
-            px = 14;
-            weight = .semibold;
-            color = pal.text;
-            text = trimmed[3..];
-        } else if (std.mem.startsWith(u8, trimmed, "# ")) {
-            px = 15;
-            weight = .bold;
-            color = pal.text;
-            text = trimmed[2..];
-        } else if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ")) {
-            indent = 12;
-            text = try f.fmt("• {s}", .{trimmed[2..]});
-        }
-        var laid = try c.text.layoutLines(c.temp(), text, .{ .px = px * c.scale, .weight = weight }, @max(1, (pane.body.w - indent) * c.scale), .word, false);
-        defer laid.deinit();
-        const r = pane.spacedRow(@max(18, laid.metrics.height / c.scale), 3);
-        if (!r.intersect(pane.view).isEmpty()) try laid.emitGlyphs(c.scene, (r.x + indent) * c.scale, r.y * c.scale, color);
+    const acc = rgbBytes(pal.accent);
+    const bg = rgbBytes(pal.canvas);
+    const size: u16 = @intFromFloat(@ceil(r.w * c.scale));
+    const tile1 = rgbBytes(if (pal.dark) ui.theme.mix(pal.bg2, ui.theme.hex(0xffffff), 0.14) else ui.theme.hex(0xffffff));
+    const tile2 = rgbBytes(if (pal.dark) ui.theme.mix(ui.theme.mix(pal.bg2, pal.accent, 0.12), ui.theme.hex(0xffffff), 0.04) else ui.theme.mix(ui.theme.mix(pal.canvas, pal.accent, 0.08), ui.theme.hex(0), 0.02));
+    const edge = rgbBytes(if (pal.dark) ui.theme.mix(pal.bg2, ui.theme.hex(0xffffff), 0.22) else ui.theme.mix(pal.canvas, ui.theme.hex(0), 0.12));
+    const key = std.hash.Wyhash.hash(m.id("about.icon"), &(@as([2]u8, @bitCast(size)) ++ acc ++ bg ++ edge));
+    const s = f.s;
+    const engine = @intFromPtr(&c.text);
+    if (engine != s.wp_thumb_engine) {
+        s.wp_thumb_engine = engine;
+        s.wp_thumb_cache.clearRetainingCapacity();
     }
-    try pane.finish();
+    const uv = s.wp_thumb_cache.get(key) orelse blk: {
+        const token = brand.deriveMarkTokens(acc, bg, pal.dark);
+        const markup = try f.fmt("<svg viewBox='-3.2 -3.2 106.4 106.4'><defs><linearGradient id='tile' x1='0' y1='0' x2='0' y2='1'><stop stop-color='#{x}'/><stop offset='1' stop-color='#{x}'/></linearGradient>" ++
+            "<linearGradient id='ribbon' x1='0' y1='1' x2='1' y2='0'><stop stop-color='#{x}'/><stop offset='.5' stop-color='#{x}'/><stop offset='1' stop-color='#{x}'/></linearGradient>" ++
+            "<radialGradient id='glow'><stop stop-color='#{x}' stop-opacity='.45'/><stop offset='1' stop-color='#{x}' stop-opacity='0'/></radialGradient>" ++
+            "<clipPath id='clip'><path d='{s}'/></clipPath></defs><path d='{s}' fill='url(#tile)'/><g clip-path='url(#clip)'><path d='{s}' fill='none' stroke='#fff' stroke-opacity='{s}' stroke-width='3' transform='translate(0 1.2)'/></g><path d='{s}' fill='none' stroke='#{x}' stroke-width='1.35'/>" ++
+            "<g transform='translate(8 28) scale(.84)'><circle cx='52.25' cy='25.41' r='22.10' fill='url(#glow)'/><path d='{s}' fill='url(#ribbon)' fill-rule='evenodd'/><path d='{s}' fill='#{x}'/></g></svg>", .{ &tile1, &tile2, &token.a3, &token.a2, &token.a1, &token.glow, &token.glow, brand.kephalV6SquirclePath, brand.kephalV6SquirclePath, brand.kephalV6SquirclePath, if (pal.dark) ".14" else ".90", brand.kephalV6SquirclePath, &edge, brand.kephalV6LgLoopPath, brand.kephalV6LgStarPath, &token.star });
+        const pixels = try rich.svg.rasterizeRgba(c.temp(), markup, size, size, .{ 255, 255, 255, 255 }, pal.dark);
+        const cached = try c.text.cacheColorRect(size, size, pixels);
+        try s.wp_thumb_cache.put(s.allocator, key, cached);
+        break :blk cached;
+    };
+    try c.scene.glyph(c.pixels(r), uv, @splat(1), true);
 }
 
 fn about(p: *Pane) !void {
@@ -1373,13 +1359,19 @@ fn about(p: *Pane) !void {
 
     try p.section(s.local("Application", "应用程序"));
     const hero = p.row(64);
-    try c.kephalMark(rect(hero.x, hero.y + 20, 46, 23));
+    const icon = rect(hero.x, hero.y + 9, 46, 46);
+    try appIcon(f, icon);
     const body = hero.inset(.{ .left = 60 });
-    try c.labelWeight(rect(body.x, body.y + 5, body.w, 26), "Kephal Desktop", 19, .semibold, c.palette.text, false);
-    try c.label(rect(body.x, body.y + 33, body.w, 23), s.local("Native Zig desktop · ZUI Vulkan 1.3", "纯 Zig + ZUI Vulkan 1.3 原生桌面端"), 12, c.palette.text_muted, false);
-    try p.pair(s.local("Version", "版本"), m.fallback(check_info.current_version, m.fallback(d.Version, "—")));
-    if (check_info.channel.len > 0) try p.pair(s.local("Channel", "发布通道"), check_info.channel);
-    if (check_info.checked_at.len > 0) try p.pair(s.local("Last checked", "上次检查"), check_info.checked_at);
+    const app_name = "Kephal Desktop";
+    const tw = @ceil((try c.text.measure(app_name, .{ .px = 15 * c.scale, .weight = w.numericWeight(650) }, 0)).width / c.scale);
+    try c.labelWeight(rect(body.x, body.y + 8, tw, 24), app_name, 15, w.numericWeight(650), c.palette.text, false);
+    const version = m.fallback(check_info.current_version, m.fallback(d.Version, "—"));
+    const vw = @ceil((try c.text.measure(version, .{ .px = 11.5 * c.scale, .mono = true }, 0)).width / c.scale) + 12;
+    const pill = rect(body.x + tw + 8, body.y + 10, vw, 20);
+    try c.border(pill, 6, c.palette.code_bg, c.palette.border_subtle, 1);
+    try c.labelStyled(pill, version, .{ .px = 11.5, .weight = w.numericWeight(560), .mono = true, .align_x = .center });
+    try c.label(rect(body.x, body.y + 32, body.w, 20), try f.fmt("{s} · {s}", .{ m.fallback(check_info.channel, "stable"), m.fallback(check_info.platform, @tagName(@import("builtin").os.tag)) }), 11, c.palette.text_muted, false);
+    if (check_info.checked_at.len > 0) try detailPair(p, s.local("Last checked", "上次检查"), check_info.checked_at);
 
     // Live Updater status banner
     if (upd != null) {
@@ -1414,7 +1406,7 @@ fn about(p: *Pane) !void {
             if (job.sha256_verified) {
                 try w.badge(c, rect(prog_r.right() - 122, prog_r.y, 122, 20), s.local("SHA-256 verified", "SHA-256 已校验"), .success);
             }
-            try w.progressBar(c, rect(prog_r.x, prog_r.y + 26, prog_r.w, 8), frac, if (ready_restart) .success else .accent);
+            try w.progressBar(c, rect(prog_r.x, prog_r.y + 26, prog_r.w, 6), frac, if (ready_restart) .success else .accent);
         }
     }
 
@@ -1457,7 +1449,7 @@ fn about(p: *Pane) !void {
             if (ready_restart) {
                 const ri_lbl = s.local("Restart & install", "重启并安装");
                 const riw = @min(up_r.right() - x, try l.buttonWidth(c, ri_lbl, .rotate_cw));
-                if (riw > 40 and (try w.button(c, id("about.restart_install"), rect(x, up_r.y, riw, 28), .{ .label = ri_lbl, .variant = .primary })).clicked) {
+                if (riw > 40 and try l.accentButton(c, id("about.restart_install"), rect(x, up_r.y, riw, 28), ri_lbl, .rotate_cw, true)) {
                     try f.emit(.restart_backend_daemon);
                 }
             }
@@ -1468,8 +1460,8 @@ fn about(p: *Pane) !void {
     if (check_info.latest) |rel| if (rel.body.len > 0) {
         const title = try f.fmt("{s} · {s}", .{ s.local("Release notes", "更新日志"), m.fallback(rel.name, m.fallback(rel.tag_name, rel.version)) });
         try p.section(title);
-        if (rel.published_at.len > 0) try p.pair(s.local("Published", "发布时间"), rel.published_at);
-        try paintMarkdownNotes(p, rel.body);
+        if (rel.published_at.len > 0) try detailPair(p, s.local("Published", "发布时间"), rel.published_at);
+        try @import("release_notes.zig").paint(p, rel.body);
     };
 
     // Update preferences
@@ -1488,8 +1480,12 @@ fn about(p: *Pane) !void {
         try f.emit(.{ .set_updater_config = ucfg });
     }
 
-    try p.section(s.local("Runtime environment", "运行环境"));
-    try p.pair(s.local("Renderer", "渲染器"), "ZUI · Vulkan 1.3");
-    try p.pair(s.local("Platform", "平台"), m.fallback(check_info.platform, @tagName(@import("builtin").os.tag) ++ " · " ++ @tagName(@import("builtin").cpu.arch)));
-    try p.pair(s.local("Build fingerprint", "构建指纹"), m.fallback(d.BuildID, "—"));
+    if (check_info.releases_url.len > 0) {
+        try p.section(s.local("Release source", "发布来源"));
+        const r = p.row(32);
+        const source = m.fallback(check_info.repo, check_info.releases_url);
+        try c.labelStyled(r.inset(.{ .right = @min(r.w / 2, 190) }), source, .{ .px = 12, .mono = true, .color = c.palette.text_muted });
+        if (try l.glassButton(c, id("about.source.copy"), rect(r.right() - 170, r.y + 2, 60, 28), s.local("Copy", "复制"), .copy, true)) try l.copyText(f, source);
+        if (try l.glassButton(c, id("about.source.open"), rect(r.right() - 104, r.y + 2, 104, 28), s.local("Release page", "发布页面"), .external_link, true)) try f.emit(.{ .open_url = check_info.releases_url });
+    }
 }

@@ -194,9 +194,10 @@ pub const AsyncWorker = struct {
     fn publish(self: *AsyncWorker, node: *Completion) void {
         const io = self.client.io;
         self.mutex.lockUncancelable(io);
+        const needs_wake = self.ready.head == null;
         self.ready.push(node);
         self.mutex.unlock(io);
-        if (self.wake_fn) |wake| wake(self.wake_context);
+        if (needs_wake) if (self.wake_fn) |wake| wake(self.wake_context);
     }
 
     fn rpcLoop(self: *AsyncWorker, background: bool) void {
@@ -241,21 +242,25 @@ pub const AsyncWorker = struct {
         const io = self.client.io;
         var after = initial;
         var online: ?bool = null;
+        var spare: ?*Completion = null;
+        defer if (spare) |node| node.deinit();
         while (!self.stopping.load(.acquire)) {
             self.mutex.lockUncancelable(io);
             while (self.ready.len >= 32 and !self.stopping.load(.acquire)) self.cv.waitUncancelable(io, &self.mutex);
             self.mutex.unlock(io);
             if (self.stopping.load(.acquire)) return;
-            const node = self.allocator.create(Completion) catch {
+            const node = spare orelse self.allocator.create(Completion) catch {
                 io.sleep(.fromMilliseconds(100), .awake) catch return;
                 continue;
             };
+            spare = node;
             node.* = .{ .allocator = self.allocator };
             const batch = self.client.events(self.allocator, .{ .After = after, .WaitMillis = 1000, .ClientKind = "gui" }) catch |err| {
                 if (online != false and !self.stopping.load(.acquire)) {
                     node.outcome = .{ .connection = err };
+                    spare = null;
                     self.publish(node);
-                } else node.deinit();
+                }
                 online = false;
                 // A replacement daemon may have a new database and a lower sequence.
                 after = 0;
@@ -267,13 +272,15 @@ pub const AsyncWorker = struct {
             if (events.len != 0) {
                 for (events) |ev| after = @max(after, ev.seq);
                 node.outcome = .{ .events = batch };
+                spare = null;
                 self.publish(node);
             } else {
                 batch.deinit();
                 if (online != true or requested) {
                     node.outcome = .{ .connection = null };
+                    spare = null;
                     self.publish(node);
-                } else node.deinit();
+                }
             }
             online = true;
         }

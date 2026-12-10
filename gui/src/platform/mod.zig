@@ -72,7 +72,26 @@ const impl = switch (builtin.os.tag) {
     else => @import("stub.zig"),
 };
 
+/// refreshRate reports the live display cadence (at least 1 Hz). drawable and
+/// focused describe whether the host can present and advance foreground motion.
+/// needsInitialPresent permits the first buffer on platforms that require one to map.
+/// beginFrame records a monotonic timestamp in window.frequency ticks per second.
+/// scheduleFrameWake coalesces one-shot delays relative to that frame's start
+/// to the earliest deadline. cancelWake clears it. takeAppearanceChanged consumes
+/// the native appearance notification. After waitRate, pump dispatches events and
+/// takeTimerFired consumes a widget wake. waitRate returns true when a frame is
+/// due. Idle waits have no frame deadline. A zero active rate selects native Hz.
 pub const Window = impl.Window;
+
+pub fn framePeriod(frequency: i64, refresh_hz: u32, max_hz: u32) i64 {
+    const native = @max(1, refresh_hz);
+    const hz = if (max_hz == 0) native else @min(native, max_hz);
+    return @import("core").motion.frameInterval(frequency, hz).?;
+}
+
+pub fn wakeTicks(seconds: f64, frequency: i64) i64 {
+    return @max(1, std.math.lossyCast(i64, @ceil(seconds * @as(f64, @floatFromInt(frequency)))));
+}
 
 pub const ThreadInit = if (builtin.os.tag == .windows) impl.ThreadInit else struct {
     pub fn init() @This() {
@@ -90,7 +109,7 @@ pub const ProcessWaiter = if (builtin.os.tag == .windows) impl.ProcessWaiter els
         if (self.pid == 0) return;
         const deadline = tickMs() + timeout_ms;
         while (tickMs() < deadline) {
-            if (std.c.kill(@intCast(self.pid), @enumFromInt(0)) != 0) return;
+            if (std.c.kill(@intCast(self.pid), @fromBackingInt(@intCast(0))) != 0) return;
             sleepMs(25);
         }
     }
@@ -102,10 +121,7 @@ pub fn initThread() ThreadInit {
 }
 
 pub fn now() i64 {
-    return switch (builtin.os.tag) {
-        .windows, .macos, .linux => impl.now(),
-        else => 0,
-    };
+    return impl.now();
 }
 
 pub fn tickMs() u64 {

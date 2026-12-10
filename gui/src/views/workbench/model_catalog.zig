@@ -124,7 +124,7 @@ pub const Row = struct {
     }
 
     pub fn brandSlug(row: Row) Str {
-        return b.rich.ai_logo.catalogModelBrandSlug(row.choice.runtime, row.choice.model, row.label);
+        return b.rich.ai_logo.catalogModelBrandSlug(b.fallback(row.choice.provider, row.choice.runtime), row.choice.model, row.label);
     }
 };
 

@@ -2,6 +2,7 @@
 const std = @import("std");
 const motion = @import("core").motion;
 const kubai = @import("kubai_motion.zig");
+const numericWeight = @import("widgets.zig").numericWeight;
 const ui = @import("widget_context.zig");
 const draw = @import("scene.zig");
 const theme = ui.theme;
@@ -229,6 +230,25 @@ fn tickRects(c: *C, row: Rect, inset: f32, levels: []const []const u8, labels: [
     return tiles;
 }
 
+fn naturalTicks(c: *C, row: Rect, levels: []const []const u8, labels: []const []const u8) ![]Rect {
+    const tiles = try c.temp().alloc(Rect, levels.len);
+    var total: f32 = 0;
+    for (tiles, 0..) |*tile, i| {
+        const m = try c.text.measure(stepLabel(levels, labels, i), .{ .px = 11 * c.scale, .weight = numericWeight(480) }, 0);
+        tile.* = rect(0, row.y, @ceil(m.width / c.scale) + 8, row.h);
+        total += tile.w;
+    }
+    const shrink = @min(1, row.w / total);
+    const gap = @max(0, row.w - total) / num(tiles.len - 1);
+    var x = row.x;
+    for (tiles) |*tile| {
+        tile.x = x;
+        tile.w *= shrink;
+        x = tile.right() + gap;
+    }
+    return tiles;
+}
+
 const SliderInput = struct { index: usize, raw: f32, hit: ui.Interaction };
 
 fn sliderInput(c: *C, id: u64, r: Rect, o: EffortSliderOptions, ticks: []const Rect, min_x: f32, span: f32, s: *EffortSliderState) !SliderInput {
@@ -307,14 +327,14 @@ fn slider(c: *C, id: u64, r: Rect, o: EffortSliderOptions, ticks: []const Rect) 
     const delta = raw - @round(raw);
     const magnetic = @round(raw) + delta * (0.62 + 0.38 * 4 * delta * delta);
     const snapped = first or o.disabled;
-    const pos = unit(advanceSpring(c, &s.position, magnetic / num(last), snapped or interaction.pressed));
+    const pos = unit(advanceSpring(c, &s.position, magnetic / num(last), snapped));
     const ultra_stop = std.mem.eql(u8, o.levels[last], "ultra");
     const target_ultra = if (!ultra_stop) 0 else if (interaction.pressed) unit((raw - (num(last) - 0.72)) / 0.64) else flag(index == last);
     const ultra = tween(c, &s.ultra, target_ultra, 0.25, snapped);
     const hover = tween(c, &s.hover, flag(interaction.hovered or interaction.pressed), 0.18, snapped);
     const press = advanceSpring(c, &s.press, flag(interaction.pressed), snapped);
     const stretch = tween(c, &s.stretch, s.drag_stretch, 0.14, snapped);
-    const moving = !o.disabled and !c.paused() and (interaction.hovered or interaction.pressed or now < s.burst_until);
+    const moving = !o.disabled and !c.paused() and (s.position.active or s.press.active or s.hover.active or s.ultra.active or s.stretch.active);
     const depth = @max(pos, ultra);
     const rate = 0.24 + 0.18 * depth + 0.14 * ultra;
     var phase: f32 = 0.42;
@@ -323,7 +343,6 @@ fn slider(c: *C, id: u64, r: Rect, o: EffortSliderOptions, ticks: []const Rect) 
         s.wave_rate += (rate - s.wave_rate) * @min(1, dt * 7.5);
         s.wave_phase = @mod(s.wave_phase + dt * s.wave_rate, 1000);
         phase = @floatCast(s.wave_phase);
-        c.animate();
     } else s.wave_rate = rate;
     const p = c.palette;
     const cols = kubai.resolveThemeColors(p, .thinking);
@@ -374,7 +393,7 @@ fn label(o: EffortControlOptions, i: usize) []const u8 {
 pub fn effortSliderControl(c: *C, id: u64, r: Rect, o: EffortControlOptions) !EffortSliderResult {
     const track = rect(r.x, r.y + 28, r.w, if (o.compact) 26 else 28);
     const row = rect(r.x, track.bottom() + 8, r.w, 20);
-    const ticks = if (o.levels.len >= 2) try tickRects(c, row, if (o.compact) 10 else 11, o.levels, o.labels, 11, 4, 30) else &.{};
+    const ticks = if (o.levels.len >= 2) try naturalTicks(c, row, o.levels, o.labels) else &.{};
     const result = try slider(c, id, track, .{ .levels = o.levels, .labels = o.labels, .runtime = o.runtime, .current_index = o.current_index, .state = o.state, .disabled = o.disabled, .compact = o.compact }, ticks);
     const i = result.index;
     const level = if (i < o.levels.len) o.levels[i] else "";
@@ -382,27 +401,19 @@ pub fn effortSliderControl(c: *C, id: u64, r: Rect, o: EffortControlOptions) !Ef
     const ink = if (std.mem.eql(u8, level, "ultra")) theme.hex(if (p.dark) 0xf472b6 else 0xbe185d) else if (level.len == 0 or std.mem.eql(u8, level, "default")) p.text_muted else p.accent;
     try kubai.paintIcon(c, .brain, rect(r.x, r.y + 3, 14, 14), 0, .{ .primary = ink, .secondary = ink, .tint = alpha(ink, 0.13) }, 1, false);
     const badge_label = label(o, i);
-    const metrics = try c.text.measure(badge_label, .{ .px = 11 * c.scale, .weight = .semibold }, 0);
+    const metrics = try c.text.measure(badge_label, .{ .px = 11 * c.scale, .weight = numericWeight(620) }, 0);
     const bw = @min(r.w / 2, metrics.width / c.scale + 16);
     try c.labelWeight(rect(r.x + 20, r.y, r.w - 26 - bw, 20), o.title, 12.5, .semibold, p.text, false);
     if (badge_label.len > 0) {
         const badge = rect(r.right() - bw, r.y, bw, 20);
         try c.border(badge, 10, alpha(ink, 0.14), alpha(ink, 0.35), 1);
-        try c.labelWeight(badge, badge_label, 11, .semibold, ink, true);
+        try c.labelWeight(badge, badge_label, 11, numericWeight(620), ink, true);
     }
     for (ticks, 0..) |tile, j| {
         const tick = tickId(id, j);
         if (c.hovered == tick and !o.disabled) try c.box(tile, 5, p.surface_hover);
         if (c.layout.focused == tick and c.focus_visible) try c.border(tile, 5, @splat(0), p.focus, 1);
-        // A short edge label can sit exactly on its dot even when its larger
-        // pointer target has to shift inward to fit the row.
-        const name = label(o, j);
-        const m = try c.text.measure(name, .{ .px = 11 * c.scale, .weight = .medium }, 0);
-        const width = @min(tile.w, @ceil(m.width / c.scale));
-        const inset: f32 = if (o.compact) 10 else 11;
-        const tx = row.x + inset + (row.w - 2 * inset) * num(j) / num(ticks.len - 1);
-        const x = @max(tile.x, @min(tx - width / 2, tile.right() - width));
-        try c.labelWeight(rect(x, tile.y, width, tile.h), name, 11, .medium, if (j == i) ink else p.text_subtle, true);
+        try c.labelWeight(tile.inset(.symmetric(@min(4, tile.w / 2), 2)), label(o, j), 11, numericWeight(480), if (j == i) ink else p.text_subtle, true);
     }
     if (o.show_desc) {
         const top = row.bottom() + 8;
@@ -445,26 +456,6 @@ fn shadow(c: *C, bounds: Rect, dy: f32, blur: f32, ink: Color) !void {
     try c.scene.shadow(c.pixels(offset), bounds.h * c.scale / 2, ink, blur * 0.5 * c.scale, c.pixels(bounds), false);
 }
 
-// Use a window-bound one-shot wake so a stationary Ultra selection doesn't keep
-// the desktop's monitor-rate frame loop awake between 24 Hz samples.
-const PulseTimer = struct {
-    const key = std.hash.Wyhash.hash(0, "flow-capsule.pulse");
-
-    fn schedule(c: *C, delay: f64) !void {
-        if (c.window) |win| {
-            const m = try c.memory(key);
-            m.index = @intCast(@backingInt(c.layer.motion_layer));
-            const deadline = c.now + delay;
-            const prev: f64 = @bitCast(m.first);
-            if (m.first != 0 and prev > c.now and prev <= deadline) return;
-            m.first = @bitCast(deadline);
-            win.scheduleWakeAfterMs(@intFromFloat(@max(1.0, @ceil(delay * 1000))));
-            return;
-        }
-        c.animate();
-    }
-};
-
 fn flowPulse(c: *C, state: *EffortSliderState, active: bool) !f32 {
     if (!active or c.paused()) {
         state.pulse_start = null;
@@ -473,7 +464,7 @@ fn flowPulse(c: *C, state: *EffortSliderState, active: bool) !f32 {
     const start = state.pulse_start orelse c.now;
     state.pulse_start = start;
     const sample = @floor((c.now - start) * 24);
-    try PulseTimer.schedule(c, @max(0.001, start + (sample + 1) / 24 - c.now));
+    c.scheduleWake(@max(0.001, start + (sample + 1) / 24 - c.now));
     return @floatCast(0.5 - 0.5 * @cos(sample / 24 * (2 * std.math.pi / 1.6)));
 }
 
@@ -525,11 +516,11 @@ pub fn flowCapsuleSlider(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !Eff
     const snap = !s.initialized or opts.disabled;
     const dragging = input.hit.pressed;
     const target = if (count == 1) 1 else input.raw / num(count - 1);
-    const pos = unit(advanceSpring(c, &s.position, target, snap or dragging));
+    const pos = unit(advanceSpring(c, &s.position, target, snap));
     const stretch = std.math.clamp(advanceSpring(c, &s.press, flag(dragging), snap), 0, 1.25);
     const hover = tween(c, &s.hover, flag(input.hit.hovered or dragging), 0.15, snap);
     const ultra = tween(c, &s.ultra, flag(is_ultra), 0.24, snap);
-    const pulse = try flowPulse(c, s, is_ultra and !opts.disabled and !track.intersect(c.layer.clip).isEmpty());
+    const pulse = try flowPulse(c, s, is_ultra and !opts.disabled and (s.position.active or s.press.active or s.hover.active or s.ultra.active));
     s.initialized = true;
     s.index = index;
 
@@ -586,12 +577,12 @@ pub fn flowCapsuleSlider(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !Eff
         try c.scene.pushClip(c.pixels(clip), 0);
         defer c.scene.popClip() catch unreachable;
         const name = stepLabel(opts.levels, opts.labels, index);
-        const m = try c.text.measure(name, .{ .px = 11 * c.scale, .weight = .semibold }, 0);
+        const m = try c.text.measure(name, .{ .px = 11 * c.scale, .weight = numericWeight(620) }, 0);
         const width = @min(r.w, @max(36, @ceil(m.width / c.scale) + 14));
         const tip = rect(std.math.clamp(kx - width / 2, r.x, r.right() - width), track.y - 23, width, 19);
         try shadow(c, tip, 2, 8, theme.rgba(0, 0, 0, 0.24));
         try c.box(tip, 9.5, if (is_ultra) p.accent2_fill else agent_fill);
-        try c.labelWeight(tip, name, 11, .semibold, white, true);
+        try c.labelWeight(tip, name, 11, numericWeight(620), white, true);
     }
     for (ticks, 0..) |tile, i| {
         const tick = tickId(id, i);
@@ -601,7 +592,38 @@ pub fn flowCapsuleSlider(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !Eff
             try c.border(tile, chip_h / 2, alpha(ink, 0.11), alpha(ink, 0.28), 1);
         } else if (over) try c.box(tile, chip_h / 2, p.surface_hover);
         if (c.focus_visible and c.layout.focused == tick) try c.border(tile, chip_h / 2, @splat(0), p.focus, 1);
-        try c.labelWeight(tile, stepLabel(opts.levels, opts.labels, i), font, .medium, if (index == i) ink else if (over) p.text else p.text_muted, true);
+        try c.labelWeight(tile, stepLabel(opts.levels, opts.labels, i), font, numericWeight(480), if (index == i) ink else if (over) p.text else p.text_muted, true);
     }
     return .{ .index = index, .changed = index != initial };
+}
+
+test "stationary hovered and pressed effort controls settle with no pending frames or timers" {
+    const Fixture = struct {
+        state: EffortSliderState = .{},
+        capsule: bool,
+        fn view(c: *C, _: Rect) !void {
+            const f: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const levels = &.{ "low", "medium", "ultra" };
+            if (f.capsule) {
+                _ = try flowCapsuleSlider(c, 42, rect(10, 10, 260, 68), .{ .runtime = "codex", .levels = levels, .current_index = 2, .state = &f.state });
+            } else {
+                _ = try tactileEffortSlider(c, 42, rect(10, 10, 260, 34), .{ .runtime = "codex", .levels = levels, .current_index = 2, .state = &f.state });
+            }
+        }
+    };
+    for ([_]bool{ false, true }) |capsule| {
+        const t = try @import("tester.zig").Tester.init(std.testing.allocator, 320, 120, false);
+        defer t.deinit();
+        var f = Fixture{ .capsule = capsule };
+        t.setView(Fixture.view, &f);
+        try t.frame();
+        try t.moveMouse(100, 22);
+        for (0..30) |_| try t.advance(16);
+        try std.testing.expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
+        try t.mouseDown(240, 22);
+        try t.advance(16);
+        try std.testing.expect(f.state.position.active);
+        for (0..100) |_| try t.advance(16);
+        try std.testing.expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
+    }
 }

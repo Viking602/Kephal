@@ -7,7 +7,6 @@ const beam_len = 0.26;
 const lead_len = 0.055;
 const start_phase = 0.84;
 const sweep_duration = 2.6;
-const half_pi = std.math.pi / 2.0;
 const two_pi = std.math.pi * 2.0;
 
 pub const MarqueeState = struct {
@@ -25,13 +24,13 @@ fn colors(comptime values: [4]u24) [4]Color {
 pub fn composerMarqueePalette(p: theme.Palette) MarqueeColors {
     return switch (p.preset) {
         .spring_missive => if (p.dark) .{
-            .base_rim = theme.withAlpha(theme.hex(0x3BB4A5), 0.22),
-            .beam1 = colors(.{ 0x248F83, 0x3BB4A5, 0xC69D52, 0xE8D2A0 }),
-            .beam2 = colors(.{ 0xC69D52, 0x3BB4A5, 0x5EEAD4, 0xE8D2A0 }),
+            .base_rim = theme.withAlpha(theme.hex(0x38C6B4), 0.20),
+            .beam1 = colors(.{ 0x248F83, 0x34D399, 0xE3C27A, 0xA7F3D0 }),
+            .beam2 = colors(.{ 0xCBB27D, 0x2DD4BF, 0x5EEAD4, 0xF3DC9F }),
         } else .{
-            .base_rim = theme.withAlpha(theme.hex(0x3BB4A5), 0.22),
-            .beam1 = colors(.{ 0x3BB4A5, 0x5EEAD4, 0xD2AA5C, 0xEED9A8 }),
-            .beam2 = colors(.{ 0xD2AA5C, 0x3BB4A5, 0x5EEAD4, 0xEED9A8 }),
+            .base_rim = theme.withAlpha(theme.hex(0x248F83), 0.24),
+            .beam1 = colors(.{ 0x248F83, 0x14B8A6, 0xD4AE62, 0x2BD4BD }),
+            .beam2 = colors(.{ 0xCBB27D, 0x248F83, 0x22C5AC, 0xDFBA6D }),
         },
         .nebula => .{
             .base_rim = theme.withAlpha(p.primary_fill, if (p.dark) 0.25 else 0.22),
@@ -50,63 +49,42 @@ pub fn composerMarqueePalette(p: theme.Palette) MarqueeColors {
     };
 }
 
-const Perimeter = struct {
-    r: b.R,
-    radius: f32,
-    horizontal: f32,
-    vertical: f32,
-    arc: f32,
-    length: f32,
+// The gradient walks the box perimeter clockwise from twelve o'clock.
+// The rounded stroke independently clips the gradient at the corners.
+fn boxPoint(r: b.R, u: f32) b.Point {
+    const hw = r.w / 2;
+    const hh = r.h / 2;
+    var d = @mod(u, 1.0) * 2 * (r.w + r.h);
+    if (d < hw) return .{ .x = d, .y = -hh };
+    d -= hw;
+    if (d < r.h) return .{ .x = hw, .y = d - hh };
+    d -= r.h;
+    if (d < r.w) return .{ .x = hw - d, .y = hh };
+    d -= r.w;
+    if (d < r.h) return .{ .x = -hw, .y = hh - d };
+    return .{ .x = d - r.h - hw, .y = -hh };
+}
 
-    fn init(r: b.R, radius: f32) Perimeter {
-        const rad = std.math.clamp(radius, 0, @min(r.w, r.h) / 2);
-        const h = r.w - 2 * rad;
-        const v = r.h - 2 * rad;
-        const arc = rad * half_pi;
-        return .{ .r = r, .radius = rad, .horizontal = h, .vertical = v, .arc = arc, .length = 2 * (h + v) + 4 * arc };
-    }
-
-    fn corner(p: Perimeter, cx: f32, cy: f32, angle: f32) b.Point {
-        return .{ .x = cx + p.radius * @cos(angle), .y = cy + p.radius * @sin(angle) };
-    }
-
-    fn at(p: Perimeter, u: f32) b.Point {
-        const r = p.r;
-        const rad = p.radius;
-        // Start at twelve o'clock, halfway along the top straight.
-        var d = @mod(u * p.length + p.horizontal * 0.5, p.length);
-        if (d < p.horizontal) return .{ .x = r.x + rad + d, .y = r.y };
-        d -= p.horizontal;
-        if (d < p.arc) return p.corner(r.right() - rad, r.y + rad, d / rad - half_pi);
-        d -= p.arc;
-        if (d < p.vertical) return .{ .x = r.right(), .y = r.y + rad + d };
-        d -= p.vertical;
-        if (d < p.arc) return p.corner(r.right() - rad, r.bottom() - rad, d / rad);
-        d -= p.arc;
-        if (d < p.horizontal) return .{ .x = r.right() - rad - d, .y = r.bottom() };
-        d -= p.horizontal;
-        if (d < p.arc) return p.corner(r.x + rad, r.bottom() - rad, d / rad + half_pi);
-        d -= p.arc;
-        if (d < p.vertical) return .{ .x = r.x, .y = r.bottom() - rad - d };
-        d -= p.vertical;
-        if (rad == 0) return .{ .x = r.x, .y = r.y };
-        return p.corner(r.x + rad, r.y + rad, std.math.pi + d / rad);
-    }
-
-    /// Conic angle in radians [0, 2*pi) clockwise from 12 o'clock, matching GPU conicBorder.
-    fn angleAt(p: Perimeter, u: f32) f32 {
-        const pt = p.at(u);
-        const cx = p.r.x + p.r.w * 0.5;
-        const cy = p.r.y + p.r.h * 0.5;
-        var ang = std.math.atan2(pt.x - cx, -(pt.y - cy));
-        if (ang < 0) ang += two_pi;
-        return ang;
-    }
-};
+fn angleAt(r: b.R, u: f32) f32 {
+    const p = boxPoint(r, u);
+    return @mod(std.math.atan2(p.x, -p.y), two_pi);
+}
 
 pub fn perimeterPoint(r: b.R, radius: f32, u: f32) b.Point {
     if (r.isEmpty()) return .{ .x = r.x, .y = r.y };
-    return Perimeter.init(r, radius).at(u);
+    const p = boxPoint(r, u);
+    const rad = std.math.clamp(radius, 0, @min(r.w, r.h) / 2);
+    const cx = r.w / 2 - rad;
+    const cy = r.h / 2 - rad;
+    var t: f32 = 1;
+    if (@abs(p.x) > cx and @abs(p.y) > cy) {
+        // Intersect the gradient ray with the circular arc of the corner.
+        const len2 = p.x * p.x + p.y * p.y;
+        const dot = @abs(p.x) * cx + @abs(p.y) * cy;
+        const disc = dot * dot - len2 * (cx * cx + cy * cy - rad * rad);
+        t = (dot + @sqrt(@max(0, disc))) / len2;
+    }
+    return .{ .x = r.x + r.w / 2 + t * p.x, .y = r.y + r.h / 2 + t * p.y };
 }
 
 fn smooth(x: f32) f32 {
@@ -126,60 +104,31 @@ fn paintConicRing(c: *b.C, r: b.R, radius: f32, d: f32, width: f32, start_angle:
     try c.scene.conicBorder(c.pixels(outer), outer_rad * c.scale, width * c.scale, start_angle, stops);
 }
 
-/// Calm steady focus rim once the one-shot sweep settles (0.0 FPS):
-/// outer soft halo (-0.8 / 3.4 @ 0.16 Light / 0.20 Dark) + crisp core rim (+0.4 / 1.35 @ 0.58 Light / 0.62 Dark).
 fn steady(c: *b.C, r: b.R, radius: f32, alpha: f32) !void {
     const a = std.math.clamp(alpha, 0, 1);
     if (a <= 0.005 or r.w < 16 or r.h < 16) return;
     const p = c.palette;
-    const halo_a: f32 = (if (p.dark) @as(f32, 0.20) else 0.16) * a;
-    const crisp_a: f32 = (if (p.dark) @as(f32, 0.62) else 0.58) * a;
-
-    const palette_stops: [5]Color = switch (p.preset) {
-        .spring_missive => .{
-            theme.hex(0x248F83),
-            theme.hex(0x3BB4A5),
-            theme.hex(0xC69D52),
-            theme.hex(0xE8D2A0),
-            theme.hex(0x3BB4A5),
-        },
-        .nebula => .{
-            theme.hex(0x8B5CF6),
-            theme.hex(0x22D3EE),
-            theme.hex(0xF472B6),
-            theme.hex(0x38BDF8),
-            theme.hex(0x8B5CF6),
-        },
-        .graphite => if (p.dark) .{
-            theme.hex(0x8E8E96),
-            theme.hex(0xD4D4DC),
-            theme.hex(0xF4F4F6),
-            theme.hex(0xB4B4BC),
-            theme.hex(0x8E8E96),
-        } else .{
-            theme.hex(0x2F2F33),
-            theme.hex(0x52525B),
-            theme.hex(0x71717A),
-            theme.hex(0x3F3F46),
-            theme.hex(0x2F2F33),
-        },
-    };
-
-    const start_ang: f32 = 0.84 * two_pi;
-    const ats = [_]f32{ 0.0, 0.18, 0.42, 0.66, 0.84, 1.0 };
-    var halo_stops: [6]Stop = undefined;
-    var crisp_stops: [6]Stop = undefined;
-    for (0..6) |i| {
-        const col = palette_stops[i % palette_stops.len];
-        halo_stops[i] = .{ .at = ats[i], .color = theme.withAlpha(col, halo_a) };
-        crisp_stops[i] = .{ .at = ats[i], .color = theme.withAlpha(col, crisp_a) };
-    }
-    try paintConicRing(c, r, radius, -0.8, 3.4, start_ang, &halo_stops);
-    try paintConicRing(c, r, radius, 0.4, 1.35, start_ang, &crisp_stops);
+    const spring = p.preset == .spring_missive;
+    // Graphite and Nebula Glass both have the MyGo Nebula palette flag.
+    const color = if (spring) p.accent_fill else p.primary_fill;
+    const stroke_alpha: f32 = if (spring) (if (p.dark) @as(f32, 0.34) else 0.46) else 0.42;
+    const halo_alpha: f32 = if (spring and p.dark) 0.09 else 0.14;
+    try c.border(r, radius, @splat(0), theme.withAlpha(color, a * stroke_alpha), if (spring) 1.2 else 1.3);
+    try c.border(inset(r, -1.5), radius + 1.5, @splat(0), theme.withAlpha(color, a * halo_alpha), if (spring) 2 else 2.5);
+    if (!spring or r.w <= 64) return;
+    const q = c.pixels(b.rect(r.x + 24, r.y, r.w - 48, 1.6));
+    const teal = theme.hex(0x248F83);
+    const brass = theme.hex(0xCBB27D);
+    try c.scene.gradient(q, c.scale, false, .{ q[0], q[1], q[0] + q[2], q[1] }, &.{
+        .{ .at = 0, .color = theme.withAlpha(teal, 0) },
+        .{ .at = 0.32, .color = theme.withAlpha(teal, a * (if (p.dark) @as(f32, 0.46) else 0.75)) },
+        .{ .at = 0.68, .color = theme.withAlpha(brass, a * (if (p.dark) @as(f32, 0.50) else 0.85)) },
+        .{ .at = 1, .color = theme.withAlpha(brass, 0) },
+    });
 }
 
 fn buildMarqueeStops(
-    path: Perimeter,
+    path: b.R,
     phase: f32,
     intensity: f32,
     pal: MarqueeColors,
@@ -189,12 +138,12 @@ fn buildMarqueeStops(
 ) [13]Stop {
     const k = std.math.clamp(intensity, 0, 1) * alpha_scale;
     const base_col = theme.withAlpha(pal.base_rim, pal.base_rim[3] * std.math.clamp(intensity, 0, 1) * base_rim_scale);
-    const base_ang = path.angleAt(phase - beam_len);
+    const base_ang = angleAt(path, phase - beam_len);
     out_start_angle.* = base_ang;
 
     const atFor = struct {
-        fn call(p: Perimeter, base: f32, frac: f32) f32 {
-            var delta = p.angleAt(frac) - base;
+        fn call(p: b.R, base: f32, frac: f32) f32 {
+            var delta = angleAt(p, frac) - base;
             while (delta < 0) delta += two_pi;
             while (delta >= two_pi) delta -= two_pi;
             return delta / two_pi;
@@ -225,13 +174,13 @@ fn buildMarqueeStops(
 fn paintMarqueeLayers(c: *b.C, r: b.R, radius: f32, phase: f32, intensity: f32) !void {
     if (intensity <= 0.005) return;
     const pal = composerMarqueePalette(c.palette);
-    const weights = if (c.palette.dark) [4]f32{ 0.12, 0.22, 0.38, 0.96 } else [4]f32{ 0.065, 0.125, 0.24, 0.92 };
+    const weights = if (c.palette.dark) [4]f32{ 0.12, 0.22, 0.38, 0.96 } else [4]f32{ 0.09, 0.17, 0.32, 0.95 };
     const offsets = [4]f32{ -2.0, -1.0, -0.2, 0.55 };
     const widths = [4]f32{ 7.4, 4.4, 2.5, 1.55 };
-    const rim_scales = [4]f32{ 0.0, 0.0, 0.16, 0.32 };
+    const rim_scales = [4]f32{ 0.0, 0.0, 0.18, 0.35 };
 
     for (offsets, widths, weights, rim_scales) |d, width, weight, rim_scale| {
-        const path = Perimeter.init(inset(r, d), @max(0, radius - d));
+        const path = inset(r, d);
         var start_ang: f32 = 0;
         const stops = buildMarqueeStops(path, phase, intensity, pal, weight, rim_scale, &start_ang);
         try paintConicRing(c, r, radius, d, width, start_ang, &stops);
@@ -245,9 +194,8 @@ pub fn paint(f: *b.Frame, r: b.R, radius: f32, state: *MarqueeState, focused: bo
     const visible = !inset(r, -6).intersect(c.layer.clip).isEmpty() and r.w >= 16 and r.h >= 16;
     const active = focused or running;
 
-    // 200ms NonMotion fade-in/out on focus/blur (smooth even under reduce_motion).
     const focus_key = b.w.childId(b.id("composer.marquee.focus"), @intFromPtr(state));
-    const focus_t = if (visible) try c.tweenFade(focus_key, if (active) 1.0 else 0.0, 0.20, .easeOut) else if (active) @as(f32, 1.0) else 0.0;
+    const focus_t = if (visible) try c.tween(focus_key, if (active) 1.0 else 0.0, 0.20, .easeOut) else if (active) @as(f32, 1.0) else 0.0;
     state.focus_alpha = focus_t;
 
     if (!focused or running or c.scheduler.isPaused(.workbench) or !visible) {
@@ -264,7 +212,7 @@ pub fn paint(f: *b.Frame, r: b.R, radius: f32, state: *MarqueeState, focused: bo
     if (c.scheduler.isPaused(.workbench)) return steady(c, r, radius, focus_t);
 
     if (running) {
-        try c.scheduler.register(f.s.motionId(), .workbench, true);
+        c.animate();
         const phase: f32 = start_phase + @as(f32, @floatCast(@mod(now, sweep_duration) / sweep_duration));
         try paintMarqueeLayers(c, r, radius, phase, focus_t);
         return;
@@ -281,7 +229,7 @@ pub fn paint(f: *b.Frame, r: b.R, radius: f32, state: *MarqueeState, focused: bo
             state.focus_start = null;
             return steady(c, r, radius, focus_t);
         }
-        try c.scheduler.register(f.s.motionId(), .workbench, true);
+        c.animate();
         const eased_lap = 0.60 * smooth(st) + 0.40 * st;
         const phase = start_phase + eased_lap;
         const env: f32 = if (st < 0.08)
@@ -290,10 +238,35 @@ pub fn paint(f: *b.Frame, r: b.R, radius: f32, state: *MarqueeState, focused: bo
             1.0
         else
             1.0 - smooth((st - 0.76) / 0.24);
-        const steady_alpha = focus_t * (0.12 + 0.88 * smooth((st - 0.58) / 0.42));
+        const steady_alpha = focus_t * (0.25 + 0.75 * smooth(st / 0.88));
         try steady(c, r, radius, steady_alpha);
         try paintMarqueeLayers(c, r, radius, phase, focus_t * env);
     } else {
         try steady(c, r, radius, focus_t);
+    }
+}
+
+test "steady Spring focus rim retains distinct core, halo and top catchlight" {
+    const c = try b.C.init(std.testing.allocator, null);
+    defer c.deinit();
+    const card = b.rect(32, 24, 340, 110);
+    for ([_]bool{ false, true }, 0..) |dark, i| {
+        c.palette = b.ui.theme.palette(.spring_missive, dark);
+        try c.beginFrame(440, 220, 1.5, b.num(i + 1));
+        try steady(c, card, 18, 1);
+        const items = c.scene.items.items;
+        try std.testing.expectEqual(@as(usize, 3), items.len);
+        const core = items[0].i;
+        try std.testing.expectEqual(c.pixels(card), core.rect);
+        try std.testing.expectEqual(@as(f32, 1.2) * c.scale, core.uv[0]);
+        try std.testing.expectEqual(theme.withAlpha(c.palette.accent_fill, if (dark) 0.34 else 0.46)[3], core.border[3]);
+        const halo = items[1].i;
+        try std.testing.expectEqual(c.pixels(inset(card, -1.5)), halo.rect);
+        try std.testing.expectEqual(2 * c.scale, halo.uv[0]);
+        try std.testing.expectEqual(theme.withAlpha(c.palette.accent_fill, if (dark) 0.09 else 0.14)[3], halo.border[3]);
+        try std.testing.expectEqual(c.pixels(b.rect(56, 24, 292, 1.6)), items[2].i.rect);
+        try std.testing.expectEqual(@as(usize, 4), c.scene.stops.items.len);
+        try std.testing.expect(!c.needsFrame());
+        _ = try c.finishFrame(false);
     }
 }

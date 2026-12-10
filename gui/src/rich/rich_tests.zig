@@ -361,15 +361,15 @@ test "file artwork uses its exact light and dark CSS tokens" {
 test "provider alias boundaries and nested model provider precedence" {
     const pairs = .{
         .{ " PROV:OpenAI-private ", "openai" }, .{ "claude code", "claude" }, .{ "ANTHROPIC-compatible", "claude" },    .{ "custom-responses", "openai" }, .{ "OpenAIish", "openaiish" },   .{ "AGY", "antigravity" },       .{ "dimagent", "dim" },
-        .{ "google-vertex", "gemini" },         .{ "xai-prod", "grok" },      .{ "siliconflow-proxy", "siliconcloud" }, .{ "GLM4", "zhipu" },              .{ "moonshot-v1", "kimi" },      .{ "dashscope-cn", "qwen" },     .{ "ark-cn", "volcengine" },
+        .{ "google-vertex", "vertexai" },       .{ "xai-prod", "grok" },      .{ "siliconflow-proxy", "siliconcloud" }, .{ "GLM4", "zhipu" },              .{ "moonshot-v1", "kimi" },      .{ "dashscope-cn", "qwen" },     .{ "ark-cn", "volcengine" },
         .{ "one-api-2", "newapi" },             .{ "vertex-x", "vertexai" },  .{ "open code", "opencode" },             .{ "magpie-gateway", "magpie" },   .{ "claude-xyz", "claude-xyz" }, .{ "minimaxish", "minimaxish" },
     };
     inline for (pairs) |p| try t.expectEqualStrings(p[1], logos.aiBrandSlug(p[0]));
     const models = .{
-        .{ "openai/gpt-orchestrator", "antigravity" }, .{ "vendor/anthropic/Haiku", "claude" }, .{ "PROV/openai/random", "openai" },   .{ "google-vertex/foo", "gemini" },
-        .{ "vendor/o3-mini", "openai" },               .{ "opus", "claude" },                   .{ "fable", "claude" },                .{ "sonnet-unknown", "pi" },
+        .{ "openai/gpt-orchestrator", "antigravity" }, .{ "vendor/anthropic/Haiku", "claude" }, .{ "PROV/openai/random", "openai" },   .{ "google-vertex/foo", "vertexai" },
+        .{ "vendor/o3-mini", "openai" },               .{ "opus", "claude" },                   .{ "fable", "claude" },                .{ "sonnet-unknown", "claude" },
         .{ "proxy/deepseek-v3", "deepseek" },          .{ "qwen-coder", "qwen" },               .{ "xai/other", "grok" },              .{ "devstral-2", "mistral" },
-        .{ "kimi-coding/other", "kimi" },              .{ "minimax/other", "minimax" },         .{ "zai/other", "zhipu" },             .{ "volcengine/other", "doubao" },
+        .{ "kimi-coding/other", "kimi" },              .{ "minimax/other", "minimax" },         .{ "zai/other", "zhipu" },             .{ "volcengine/other", "volcengine" },
         .{ "meta-llama/other", "meta" },               .{ "command-r", "cohere" },              .{ "magpie-gateway/other", "magpie" }, .{ "opencode/other", "opencode" },
         .{ "unknown", "pi" },
     };

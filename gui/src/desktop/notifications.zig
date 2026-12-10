@@ -102,7 +102,7 @@ pub const Engine = struct {
             .err => if (cfg.disable_error) return,
         }
         const now_ms = platform.tickMs();
-        const key_hash = std.hash.Wyhash.hash(@intFromEnum(kind), dedup_key);
+        const key_hash = std.hash.Wyhash.hash(@backingInt(kind), dedup_key);
         if (self.recent_sent.get(key_hash)) |last_ms| {
             if (now_ms -| last_ms < 8_000) return;
         }

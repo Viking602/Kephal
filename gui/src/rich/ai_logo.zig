@@ -7,6 +7,11 @@ pub const opencode_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 
 pub const pi_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><path d=\"M4.25 5.5C3.56 5.5 3 6.06 3 6.75S3.56 8 4.25 8h2.5v8.25c0 1.24-.56 1.85-1.15 2.15a1.25 1.25 0 0 0 .56 2.37c1.95 0 3.09-1.56 3.09-4.52V8h5.5v8.35c0 2.42 1.32 3.9 3.35 3.9 1.15 0 2.08-.46 2.6-.96a1.25 1.25 0 1 0-1.72-1.81c-.21.2-.48.32-.88.32-.55 0-.85-.41-.85-1.45V8h2.5c.69 0 1.25-.56 1.25-1.25S20.44 5.5 19.75 5.5H4.25z\"/></svg>";
 pub const dim_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><path d=\"M12 2.5 20.5 7.25v9.5L12 21.5l-8.5-4.75v-9.5L12 2.5zm0 2.3L5.5 8.43v7.14L12 19.2l6.5-3.63V8.43L12 4.8zm0 3.2 4 2.25v3.5L12 16l-4-2.25v-3.5L12 8z\"/></svg>";
 pub const magpie_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><path d=\"M21 5.5 16.2 7c-.8-1.4-2.4-2.2-4.1-2-1.8.2-3.3 1.5-3.8 3.3l-5.3 8.9 4.9-2.1 2.5 3.4 2.2-4.4 4.1 1.3c1-.9 1.6-2.3 1.4-3.7l2.9-6.2zm-7.8 2.3a1 1 0 1 1 0 2 1 1 0 0 1 0-2z\"/></svg>";
+pub const reflection_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"currentColor\" fill-rule=\"evenodd\"><path d=\"M6.25 6.75a5.25 5.25 0 1 0 0 10.5 5.25 5.25 0 0 0 0-10.5Zm0 1.8a3.45 3.45 0 1 1 0 6.9 3.45 3.45 0 0 1 0-6.9ZM17.75 6.75a5.25 5.25 0 1 0 0 10.5 5.25 5.25 0 0 0 0-10.5Z\"/></svg>";
+pub const subq_color_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 48\"><rect width=\"16\" height=\"16\" fill=\"#FFE237\"/><rect x=\"16\" y=\"16\" width=\"16\" height=\"16\" fill=\"#999489\"/><rect x=\"32\" width=\"16\" height=\"16\" fill=\"#EB521E\"/><rect y=\"32\" width=\"16\" height=\"16\" fill=\"#3F7D31\"/><rect x=\"32\" y=\"32\" width=\"16\" height=\"16\" fill=\"#0834BC\"/></svg>";
+pub const subq_mono_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 48\" fill=\"currentColor\"><rect width=\"16\" height=\"16\"/><rect x=\"16\" y=\"16\" width=\"16\" height=\"16\"/><rect x=\"32\" width=\"16\" height=\"16\"/><rect y=\"32\" width=\"16\" height=\"16\"/><rect x=\"32\" y=\"32\" width=\"16\" height=\"16\"/></svg>";
+pub const thinkingmachines_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><path d=\"M3 3h5v2H5v3H3V3zm13 0h5v5h-2V5h-3V3zM3 16h2v3h3v2H3v-5zm16 0h2v5h-5v-2h3v-3z\"/></svg>";
+pub const writer_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-4 -1 38 38\" fill=\"currentColor\"><path d=\"M4.75 34.96 1 0h6.84l1.96 22.06L11.75 0h6.52l1.87 22.06L22.02 0h6.93l-3.83 34.96h-8.39l-1.75-16.85-1.67 16.85H4.75Z\"/></svg>";
 const Allocator = std.mem.Allocator;
 const Color = svg_engine.Color;
 const names = @import("icon_names.zig");
@@ -74,18 +79,18 @@ pub fn readEntry(a: Allocator, index: usize) ![]u8 {
     }
     return out;
 }
-pub fn read(a: Allocator, slug: []const u8, variant: Variant) ![]u8 {
+const max_entry_name = blk: {
+    @setEvalBranchQuota(500000);
+    var max: usize = 0;
+    for (0..entry_count) |i| max = @max(max, entryName(i).len);
+    break :blk max;
+};
+
+fn entryIndex(slug: []const u8, variant: Variant) ?usize {
     const id = names.trim(slug);
     const suffix = variant.suffix();
-    // The longest name in the complete archive bounds the lookup buffer.
-    const max_len = comptime blk: {
-        @setEvalBranchQuota(500000);
-        var max: usize = 0;
-        for (0..entry_count) |i| max = @max(max, entryName(i).len);
-        break :blk max;
-    };
-    if (id.len == 0 or id.len > max_len - suffix.len - 4) return error.BrandNotFound;
-    var buffer: [max_len]u8 = undefined;
+    if (id.len == 0 or id.len > max_entry_name - suffix.len - 4) return null;
+    var buffer: [max_entry_name]u8 = undefined;
     _ = std.ascii.lowerString(buffer[0..id.len], id);
     @memcpy(buffer[id.len..][0..suffix.len], suffix);
     @memcpy(buffer[id.len + suffix.len ..][0..4], ".svg");
@@ -95,35 +100,62 @@ pub fn read(a: Allocator, slug: []const u8, variant: Variant) ![]u8 {
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         switch (std.mem.order(u8, name, entryName(mid))) {
-            .eq => return readEntry(a, mid),
+            .eq => return mid,
             .lt => hi = mid,
             .gt => lo = mid + 1,
         }
     }
-    return error.BrandNotFound;
+    return null;
+}
+
+pub fn read(a: Allocator, slug: []const u8, variant: Variant) ![]u8 {
+    return readEntry(a, entryIndex(slug, variant) orelse return error.BrandNotFound);
 }
 const eq = std.ascii.eqlIgnoreCase;
 const prefix = std.ascii.startsWithIgnoreCase;
 pub const BrandLookup = struct {
-    svg: []u8,
+    svg: []const u8,
     owned: bool,
     colored: bool,
     pub fn deinit(b: BrandLookup, a: Allocator) void {
         if (b.owned) a.free(b.svg);
     }
 };
-pub fn resolveBrandSvg(a: Allocator, raw_slug: []const u8, prefer_color: bool) !BrandLookup {
-    const slug = names.trim(raw_slug);
-    const custom = .{ .{ "pi", pi_svg }, .{ "dim", dim_svg }, .{ "magpie", magpie_svg } };
-    inline for (custom) |item| if (eq(slug, item[0])) return .{ .svg = try a.dupe(u8, item[1]), .owned = true, .colored = false };
-    if (prefer_color and !eq(slug, "openai") and !eq(slug, "kimi") and !eq(slug, "opencode") and !eq(slug, "openrouter")) {
-        if (read(a, slug, .color)) |bytes| return .{ .svg = bytes, .owned = true, .colored = true } else |err| if (err != error.BrandNotFound) return err;
+
+const BrandSource = struct {
+    index: ?usize = null,
+    inline_svg: []const u8 = "",
+    colored: bool = false,
+};
+
+fn brandSource(slug: []const u8, prefer_color: bool) ?BrandSource {
+    inline for (.{ .{ "pi", pi_svg }, .{ "dim", dim_svg }, .{ "magpie", magpie_svg } }) |item| {
+        if (eq(slug, item[0])) return .{ .inline_svg = item[1] };
     }
-    const bytes = read(a, slug, .mono) catch |err| {
-        if (err == error.BrandNotFound and eq(slug, "opencode")) return .{ .svg = try a.dupe(u8, opencode_svg), .owned = true, .colored = false };
-        return err;
+    inline for (.{
+        .{ "opencode", opencode_svg },                 .{ "reflection", reflection_svg },
+        .{ "thinkingmachines", thinkingmachines_svg }, .{ "writer", writer_svg },
+    }) |item| {
+        if (eq(slug, item[0])) return .{ .index = entryIndex(slug, .mono), .inline_svg = item[1] };
+    }
+    if (eq(slug, "subq")) return .{
+        .index = entryIndex(slug, if (prefer_color) .color else .mono),
+        .inline_svg = if (prefer_color) subq_color_svg else subq_mono_svg,
+        .colored = prefer_color,
     };
-    return .{ .svg = bytes, .owned = true, .colored = false };
+    if (prefer_color and !eq(slug, "openai") and !eq(slug, "kimi") and !eq(slug, "voyage")) {
+        if (entryIndex(slug, .color)) |index| return .{ .index = index, .colored = true };
+    }
+    return .{ .index = entryIndex(slug, .mono) orelse return null };
+}
+
+pub fn resolveBrandSvg(a: Allocator, raw_slug: []const u8, prefer_color: bool) !BrandLookup {
+    const src = brandSource(names.trim(raw_slug), prefer_color) orelse return error.BrandNotFound;
+    return .{
+        .svg = if (src.index) |i| try readEntry(a, i) else src.inline_svg,
+        .owned = src.index != null,
+        .colored = src.colored,
+    };
 }
 pub const RasterBrand = struct { rgba: []u8, colored: bool };
 pub fn rasterizeBrandRect(a: Allocator, slug: []const u8, prefer_color: bool, w: u16, h: u16, mono_ink: Color, dark: bool) !RasterBrand {
@@ -162,77 +194,520 @@ pub fn releaseThreadStorage() void {
     custom_names = .empty;
 }
 
+const provider_aliases = std.StaticStringMapWithEql([]const u8, eq).initComptime(.{
+    .{ "01-ai", "yi" },
+    .{ "01ai", "yi" },
+    .{ "302ai", "ai302" },
+    .{ "agy", "antigravity" },
+    .{ "ai2", "ai2" },
+    .{ "ai21", "ai21" },
+    .{ "ai302", "ai302" },
+    .{ "aihubmix", "aihubmix" },
+    .{ "aion", "aionlabs" },
+    .{ "aion-labs", "aionlabs" },
+    .{ "aionlabs", "aionlabs" },
+    .{ "aleph-alpha", "alephalpha" },
+    .{ "alephalpha", "alephalpha" },
+    .{ "alibaba", "qwen" },
+    .{ "alibabacloud", "qwen" },
+    .{ "allenai", "ai2" },
+    .{ "amazon", "aws" },
+    .{ "amazon-bedrock", "bedrock" },
+    .{ "amazon-fmr", "aws" },
+    .{ "amd", "amd" },
+    .{ "amd-tokenlab", "amd" },
+    .{ "amp", "amp" },
+    .{ "ant-group", "antgroup" },
+    .{ "antgroup", "antgroup" },
+    .{ "anthropic", "claude" },
+    .{ "anthropic-compat", "claude" },
+    .{ "antigravity", "antigravity" },
+    .{ "anyscale", "anyscale" },
+    .{ "apple", "apple" },
+    .{ "arcee", "arcee" },
+    .{ "arcee-ai", "arcee" },
+    .{ "assemblyai", "assemblyai" },
+    .{ "atlascloud", "atlascloud" },
+    .{ "aws", "aws" },
+    .{ "aws-bedrock", "bedrock" },
+    .{ "aya", "aya" },
+    .{ "azure", "azure" },
+    .{ "baai", "baai" },
+    .{ "baichuan", "baichuan" },
+    .{ "baidu", "wenxin" },
+    .{ "baiducloud", "wenxin" },
+    .{ "bailing", "antgroup" },
+    .{ "baseten", "baseten" },
+    .{ "bedrock", "bedrock" },
+    .{ "bfl", "bfl" },
+    .{ "bigmodel", "zhipu" },
+    .{ "black-forest-labs", "bfl" },
+    .{ "bytedance", "bytedance" },
+    .{ "bytedance-seed", "doubao" },
+    .{ "byteplus", "bytedance" },
+    .{ "cerebras", "cerebras" },
+    .{ "chatglm", "zhipu" },
+    .{ "chatgpt", "openai" },
+    .{ "chrome", "chrome" },
+    .{ "claude", "claude" },
+    .{ "claude code", "claude" },
+    .{ "claudecode", "claude" },
+    .{ "cline", "cline" },
+    .{ "cline-pass", "cline" },
+    .{ "cloudflare", "cloudflare" },
+    .{ "cloudflare-ai-gateway", "cloudflare" },
+    .{ "cloudflare-workers-ai", "cloudflare" },
+    .{ "codex", "openai" },
+    .{ "cognitivecomputations", "dolphin" },
+    .{ "cohere", "cohere" },
+    .{ "coherelabs", "cohere" },
+    .{ "copilot", "githubcopilot" },
+    .{ "crusoe", "crusoe" },
+    .{ "cursor", "cursor" },
+    .{ "custom-anthropic", "claude" },
+    .{ "custom-responses", "openai" },
+    .{ "databricks", "databricks" },
+    .{ "dbrx", "dbrx" },
+    .{ "deepinfra", "deepinfra" },
+    .{ "devin", "devin" },
+    .{ "digitalocean", "digitalocean" },
+    .{ "dim", "dim" },
+    .{ "dima", "dim" },
+    .{ "dimagent", "dim" },
+    .{ "dimcode", "dim" },
+    .{ "dolphin", "dolphin" },
+    .{ "doubao", "doubao" },
+    .{ "dphn", "dolphin" },
+    .{ "elevenlabs", "elevenlabs" },
+    .{ "fal", "fal" },
+    .{ "fal-ai", "fal" },
+    .{ "featherless", "featherless" },
+    .{ "featherless-ai", "featherless" },
+    .{ "fireworks", "fireworks" },
+    .{ "fireworks-ai", "fireworks" },
+    .{ "fish-audio", "fishaudio" },
+    .{ "fishaudio", "fishaudio" },
+    .{ "flux", "flux" },
+    .{ "friendli", "friendli" },
+    .{ "gemini", "gemini" },
+    .{ "gemma", "gemma" },
+    .{ "git", "git" },
+    .{ "github", "github" },
+    .{ "github-copilot", "githubcopilot" },
+    .{ "github-models", "github" },
+    .{ "githubcopilot", "githubcopilot" },
+    .{ "gitlab", "gitlab" },
+    .{ "google", "gemini" },
+    .{ "google-vertex", "vertexai" },
+    .{ "goose", "goose" },
+    .{ "grok", "grok" },
+    .{ "groq", "groq" },
+    .{ "hailuo", "hailuo" },
+    .{ "happyhorse", "happyhorse" },
+    .{ "hetzner", "hetzner" },
+    .{ "huawei", "huawei" },
+    .{ "huaweicloud", "huawei" },
+    .{ "huggingface", "huggingface" },
+    .{ "hunyuan", "hunyuan" },
+    .{ "hyperbolic", "hyperbolic" },
+    .{ "ibm", "ibm" },
+    .{ "ibm-granite", "ibm" },
+    .{ "ideogram", "ideogram" },
+    .{ "ideogramai", "ideogram" },
+    .{ "iflytek", "spark" },
+    .{ "inception", "inception" },
+    .{ "inclusionai", "antgroup" },
+    .{ "inference", "inference" },
+    .{ "inference-net", "inference" },
+    .{ "inflection", "inflection" },
+    .{ "intel", "intel" },
+    .{ "internlm", "internlm" },
+    .{ "jimeng", "jimeng" },
+    .{ "jina", "jina" },
+    .{ "kilocode", "kilocode" },
+    .{ "kimi", "kimi" },
+    .{ "kiro", "kiro" },
+    .{ "kling", "kling" },
+    .{ "klingai", "kling" },
+    .{ "kuaishou", "kwaipilot" },
+    .{ "kunlun", "skywork" },
+    .{ "kwaikat", "kwaipilot" },
+    .{ "kwaipilot", "kwaipilot" },
+    .{ "lg", "lg" },
+    .{ "lgai", "lg" },
+    .{ "liquid", "liquid" },
+    .{ "lmstudio", "lmstudio" },
+    .{ "longcat", "longcat" },
+    .{ "luma", "luma" },
+    .{ "lumalabs", "luma" },
+    .{ "magpie", "magpie" },
+    .{ "magpie-gateway", "magpie" },
+    .{ "meituan", "meituan" },
+    .{ "meituan-longcat", "longcat" },
+    .{ "meta", "meta" },
+    .{ "meta-llama", "meta" },
+    .{ "meta-models", "meta" },
+    .{ "metaai", "meta" },
+    .{ "microsoft", "microsoft" },
+    .{ "midjourney", "midjourney" },
+    .{ "minimax", "minimax" },
+    .{ "minimaxai", "minimax" },
+    .{ "mistral", "mistral" },
+    .{ "mistralai", "mistral" },
+    .{ "modelscope", "modelscope" },
+    .{ "moonshotai", "kimi" },
+    .{ "morph", "morph" },
+    .{ "nanobanana", "nanobanana" },
+    .{ "naver", "naver" },
+    .{ "nebius", "nebius" },
+    .{ "newapi", "newapi" },
+    .{ "nous", "nousresearch" },
+    .{ "nousresearch", "nousresearch" },
+    .{ "nova", "nova" },
+    .{ "novita", "novita" },
+    .{ "novita-ai", "novita" },
+    .{ "nvidia", "nvidia" },
+    .{ "ollama", "ollama" },
+    .{ "oneapi", "newapi" },
+    .{ "open code", "opencode" },
+    .{ "openai", "openai" },
+    .{ "openai-codex", "openai" },
+    .{ "opencode", "opencode" },
+    .{ "openrouter", "openrouter" },
+    .{ "paddlepaddle", "wenxin" },
+    .{ "perplexity", "perplexity" },
+    .{ "pi", "pi" },
+    .{ "pi-coding-agent", "pi" },
+    .{ "pika", "pika" },
+    .{ "poe", "poe" },
+    .{ "poolside", "poolside" },
+    .{ "ppio", "ppio" },
+    .{ "qianfan", "wenxin" },
+    .{ "qiniu", "qiniu" },
+    .{ "qiniu-ai", "qiniu" },
+    .{ "qoder", "qoder" },
+    .{ "qwen", "qwen" },
+    .{ "recraft", "recraft" },
+    .{ "reflection", "reflection" },
+    .{ "reflection-ai", "reflection" },
+    .{ "relace", "relace" },
+    .{ "replicate", "replicate" },
+    .{ "roocode", "roocode" },
+    .{ "runway", "runway" },
+    .{ "runwayml", "runway" },
+    .{ "rwkv", "rwkv" },
+    .{ "sambanova", "sambanova" },
+    .{ "sap", "sap" },
+    .{ "sap-ai-core", "sap" },
+    .{ "scaleway", "scaleway" },
+    .{ "sensenova", "sensenova" },
+    .{ "sensetime", "sensenova" },
+    .{ "shanghai-ai-lab", "internlm" },
+    .{ "siliconcloud", "siliconcloud" },
+    .{ "siliconflow", "siliconcloud" },
+    .{ "skywork", "skywork" },
+    .{ "snowflake", "snowflake" },
+    .{ "sora", "sora" },
+    .{ "spacexai", "grok" },
+    .{ "spark", "spark" },
+    .{ "sparkdesk", "spark" },
+    .{ "stability", "stability" },
+    .{ "stepfun", "stepfun" },
+    .{ "submodel", "submodel" },
+    .{ "subq", "subq" },
+    .{ "subquadratic", "subq" },
+    .{ "suno", "suno" },
+    .{ "tencent", "tencent" },
+    .{ "tencentcloud", "tencent" },
+    .{ "thinking-machines", "thinkingmachines" },
+    .{ "thinkingmachines", "thinkingmachines" },
+    .{ "tiangong", "tiangong" },
+    .{ "tii", "tii" },
+    .{ "tiiuae", "tii" },
+    .{ "together", "together" },
+    .{ "togetherai", "together" },
+    .{ "tongyi", "qwen" },
+    .{ "topazlabs", "topazlabs" },
+    .{ "topazlabs-co", "topazlabs" },
+    .{ "trae", "trae" },
+    .{ "udio", "udio" },
+    .{ "unsloth", "unsloth" },
+    .{ "upstage", "upstage" },
+    .{ "venice", "venice" },
+    .{ "vercel", "vercel" },
+    .{ "vertex", "vertexai" },
+    .{ "vertexai", "vertexai" },
+    .{ "vidu", "vidu" },
+    .{ "vllm", "vllm" },
+    .{ "volcengine", "volcengine" },
+    .{ "voyage", "voyage" },
+    .{ "vultr", "vultr" },
+    .{ "watsonx", "ibm" },
+    .{ "wenxin", "wenxin" },
+    .{ "windsurf", "windsurf" },
+    .{ "workersai", "workersai" },
+    .{ "writer", "writer" },
+    .{ "x-ai", "grok" },
+    .{ "xai", "grok" },
+    .{ "xfyun", "spark" },
+    .{ "xiaomi", "xiaomi" },
+    .{ "xiaomimimo", "xiaomi" },
+    .{ "yi", "yi" },
+    .{ "z-ai", "zhipu" },
+    .{ "zai", "zhipu" },
+    .{ "zai-org", "zhipu" },
+    .{ "zenmux", "zenmux" },
+    .{ "zeroone", "yi" },
+    .{ "zhipu", "zhipu" },
+    .{ "zhipuai", "zhipu" },
+});
+
+const provider_prefixes = [_][2][]const u8{
+    .{ "magpie-", "magpie" },
+    .{ "opencode-", "opencode" },
+    .{ "anthropic-", "claude" },
+    .{ "deepseek", "deepseek" },
+    .{ "zhipu-", "zhipu" },
+    .{ "glm", "zhipu" },
+    .{ "kimi-", "kimi" },
+    .{ "moonshot", "kimi" },
+    .{ "minimax-", "minimax" },
+    .{ "alibaba-", "qwen" },
+    .{ "qwen-", "qwen" },
+    .{ "dashscope", "qwen" },
+    .{ "bailian", "qwen" },
+    .{ "doubao-", "doubao" },
+    .{ "volc", "volcengine" },
+    .{ "ark", "volcengine" },
+    .{ "bytedance-", "bytedance" },
+    .{ "hunyuan-", "hunyuan" },
+    .{ "tencent-", "tencent" },
+    .{ "longcat-", "longcat" },
+    .{ "meituan-", "meituan" },
+    .{ "xiaomi-", "xiaomi" },
+    .{ "stepfun-", "stepfun" },
+    .{ "reflection-", "reflection" },
+    .{ "subq-", "subq" },
+    .{ "huawei-", "huawei" },
+    .{ "meta-", "meta" },
+    .{ "baidu-", "wenxin" },
+    .{ "baichuan-", "baichuan" },
+    .{ "groq-", "groq" },
+    .{ "mistral-", "mistral" },
+    .{ "lmstudio-", "lmstudio" },
+    .{ "lm-studio", "lmstudio" },
+    .{ "vllm-", "vllm" },
+    .{ "newapi-", "newapi" },
+    .{ "oneapi-", "newapi" },
+    .{ "new-api", "newapi" },
+    .{ "one-api", "newapi" },
+    .{ "together-", "together" },
+    .{ "fireworks-", "fireworks" },
+    .{ "perplexity-", "perplexity" },
+    .{ "azure-", "azure" },
+    .{ "microsoft-", "microsoft" },
+    .{ "bedrock-", "bedrock" },
+    .{ "aws-", "aws" },
+    .{ "vertex-", "vertexai" },
+    .{ "google-vertex-", "vertexai" },
+    .{ "nvidia-", "nvidia" },
+    .{ "ibm-", "ibm" },
+    .{ "cohere-", "cohere" },
+    .{ "arcee-", "arcee" },
+    .{ "ai21-", "ai21" },
+    .{ "inception-", "inception" },
+    .{ "liquid-", "liquid" },
+    .{ "upstage-", "upstage" },
+    .{ "lg-", "lg" },
+    .{ "naver-", "naver" },
+    .{ "databricks-", "databricks" },
+    .{ "snowflake-", "snowflake" },
+    .{ "inflection-", "inflection" },
+    .{ "cerebras-", "cerebras" },
+    .{ "openai-", "openai" },
+    .{ "openrouter-", "openrouter" },
+    .{ "siliconflow-", "siliconcloud" },
+    .{ "ollama-", "ollama" },
+    .{ "gemma-", "gemma" },
+    .{ "google-", "gemini" },
+    .{ "gemini-", "gemini" },
+    .{ "xai-", "grok" },
+    .{ "grok-", "grok" },
+};
+
+fn stripPrefix(id: []const u8, lead: []const u8) []const u8 {
+    return if (prefix(id, lead)) id[lead.len..] else id;
+}
+
+fn providerId(id: []const u8) []const u8 {
+    return names.trim(stripPrefix(names.trim(id), "prov:"));
+}
+
+fn knownProviderBrandSlug(id: []const u8) ?[]const u8 {
+    return providerAlias(providerId(id));
+}
+
+fn providerAlias(trimmed: []const u8) ?[]const u8 {
+    const norm = stripPrefix(stripPrefix(trimmed, "~"), "@");
+    if (provider_aliases.get(norm)) |slug| return slug;
+    for (provider_prefixes) |pair| if (prefix(norm, pair[0])) return pair[1];
+    return null;
+}
+
 /// Known aliases are static. Unchanged custom IDs borrow the input. A custom
 /// ID that needs case conversion remains valid until releaseThreadStorage.
 pub fn aiBrandSlug(id: []const u8) []const u8 {
     const trimmed = names.trim(id);
-    var norm = names.normalized(trimmed, &fallback_buf);
-    const borrowed = trimmed.ptr == norm.ptr;
-    if (prefix(norm, "prov:")) {
-        norm = norm[5..];
-        const registered = names.trim(norm);
-        inline for (.{ .{ "codex", "openai" }, .{ "claude", "claude" }, .{ "agy", "antigravity" }, .{ "pi", "pi" }, .{ "dim", "dim" } }) |entry| if (eq(registered, entry[0])) return entry[1];
-    }
-    if (eq(norm, "magpie") or eq(norm, "magpie-gateway") or prefix(norm, "magpie-")) return "magpie";
-    if (eq(norm, "opencode") or eq(norm, "open code") or prefix(norm, "opencode-")) return "opencode";
-    if (eq(norm, "anthropic-compat") or eq(norm, "custom-anthropic") or prefix(norm, "anthropic-")) return "claude";
-    if (prefix(norm, "deepseek")) return "deepseek";
-    if (eq(norm, "zhipu") or prefix(norm, "zhipu-") or prefix(norm, "glm")) return "zhipu";
-    if (eq(norm, "kimi") or prefix(norm, "kimi-") or prefix(norm, "moonshot")) return "kimi";
-    if (eq(norm, "minimax") or prefix(norm, "minimax-")) return "minimax";
-    if (eq(norm, "qwen") or prefix(norm, "qwen-") or prefix(norm, "dashscope") or prefix(norm, "bailian")) return "qwen";
-    if (eq(norm, "volcengine") or prefix(norm, "volc") or prefix(norm, "doubao") or prefix(norm, "ark")) return "volcengine";
-    if (eq(norm, "groq") or prefix(norm, "groq-")) return "groq";
-    if (eq(norm, "mistral") or prefix(norm, "mistral-")) return "mistral";
-    if (eq(norm, "lmstudio") or prefix(norm, "lmstudio-") or prefix(norm, "lm-studio")) return "lmstudio";
-    if (eq(norm, "vllm") or prefix(norm, "vllm-")) return "vllm";
-    if (eq(norm, "newapi") or eq(norm, "oneapi") or prefix(norm, "newapi-") or prefix(norm, "oneapi-") or prefix(norm, "new-api") or prefix(norm, "one-api")) return "newapi";
-    if (eq(norm, "together") or prefix(norm, "together-")) return "together";
-    if (eq(norm, "fireworks") or prefix(norm, "fireworks-")) return "fireworks";
-    if (eq(norm, "perplexity") or prefix(norm, "perplexity-")) return "perplexity";
-    if (eq(norm, "azure") or prefix(norm, "azure-")) return "azure";
-    if (eq(norm, "bedrock") or prefix(norm, "bedrock-")) return "bedrock";
-    if (eq(norm, "vertex") or eq(norm, "vertexai") or prefix(norm, "vertex-")) return "vertexai";
-    if (eq(norm, "nvidia") or prefix(norm, "nvidia-")) return "nvidia";
-    if (eq(norm, "cohere") or prefix(norm, "cohere-")) return "cohere";
-    if (eq(norm, "cerebras") or prefix(norm, "cerebras-")) return "cerebras";
-    if (eq(norm, "custom-responses") or prefix(norm, "openai-")) return "openai";
-    if (prefix(norm, "openrouter-")) return "openrouter";
-    if (prefix(norm, "siliconflow-")) return "siliconcloud";
-    if (prefix(norm, "ollama-")) return "ollama";
-    if (prefix(norm, "google-") or prefix(norm, "gemini-")) return "gemini";
-    if (prefix(norm, "xai-") or prefix(norm, "grok-")) return "grok";
-    if (eq(norm, "codex") or eq(norm, "openai") or eq(norm, "openai-codex") or eq(norm, "chatgpt")) return "openai";
-    if (eq(norm, "claude") or eq(norm, "claude code") or eq(norm, "claudecode") or eq(norm, "anthropic")) return "claude";
-    if (eq(norm, "gemini") or eq(norm, "google")) return "gemini";
-    if (eq(norm, "xai")) return "grok";
-    if (eq(norm, "openrouter")) return "openrouter";
-    if (eq(norm, "siliconflow")) return "siliconcloud";
-    if (eq(norm, "ollama")) return "ollama";
-    if (eq(norm, "agy") or eq(norm, "antigravity")) return "antigravity";
-    if (eq(norm, "opencode") or eq(norm, "open code")) return "opencode";
-    if (eq(norm, "pi") or eq(norm, "pi-coding-agent")) return "pi";
-    if (eq(norm, "dim") or eq(norm, "dimcode") or eq(norm, "dimagent") or eq(norm, "dima")) return "dim";
-    if (eq(norm, "chrome")) return "chrome";
-    if (eq(norm, "git")) return "git";
-
-    if (borrowed) return norm;
+    const normalized = names.normalized(trimmed, &fallback_buf);
+    if (knownProviderBrandSlug(normalized)) |slug| return slug;
+    const norm = stripPrefix(normalized, "prov:");
+    if (trimmed.ptr == normalized.ptr) return norm;
     if (custom_names.getKey(norm)) |existing| return existing;
     const a = name_arena.allocator();
     const key = a.dupe(u8, norm) catch @panic("out of memory normalizing provider ID");
     custom_names.put(a, key, {}) catch @panic("out of memory indexing provider ID");
     return key;
 }
+
+/// Probe the same aliases and sources as rendering, without interning unknown
+/// identifiers or inflating the SVG. Archive names and alias keys are ASCII.
+pub fn hasBrandLogo(id: []const u8) bool {
+    const raw = providerId(id);
+    // Four UTF-8 bytes per code point suffice to distinguish every full
+    // alias and archive name, including two optional org prefix characters.
+    // Longer IDs can only match a known provider prefix.
+    const key_length: usize = @max(max_entry_name, provider_aliases.max_len);
+    const limit = 4 * (key_length + 3);
+    var storage: [3 * limit]u8 = undefined; // U+FFFD may expand one malformed byte to three.
+    var buf = std.ArrayList(u8).initBuffer(&storage);
+    const norm = names.normalized(raw[0..@min(raw.len, limit)], &buf);
+    if (providerAlias(norm)) |slug| return brandSource(slug, true) != null;
+    return raw.len <= limit and brandSource(norm, true) != null;
+}
+
+const genericNonBrandSegments = std.StaticStringMap(void).initComptime(.{
+    .{"accounts"},
+    .{"agent"},
+    .{"agents"},
+    .{"alpha"},
+    .{"api"},
+    .{"arc"},
+    .{"audio"},
+    .{"auto"},
+    .{"base"},
+    .{"beta"},
+    .{"chat"},
+    .{"cloud"},
+    .{"code"},
+    .{"contributor"},
+    .{"core"},
+    .{"custom"},
+    .{"default"},
+    .{"dev"},
+    .{"edge"},
+    .{"embed"},
+    .{"embedding"},
+    .{"fast"},
+    .{"flash"},
+    .{"free"},
+    .{"gateway"},
+    .{"go"},
+    .{"group"},
+    .{"hub"},
+    .{"image"},
+    .{"lab"},
+    .{"labs"},
+    .{"large"},
+    .{"latest"},
+    .{"lite"},
+    .{"local"},
+    .{"main"},
+    .{"max"},
+    .{"mcp"},
+    .{"medium"},
+    .{"mini"},
+    .{"model"},
+    .{"models"},
+    .{"nano"},
+    .{"neon"},
+    .{"open"},
+    .{"org"},
+    .{"plus"},
+    .{"preview"},
+    .{"pro"},
+    .{"prod"},
+    .{"pulse"},
+    .{"rerank"},
+    .{"router"},
+    .{"search"},
+    .{"small"},
+    .{"stable"},
+    .{"stage"},
+    .{"stealth"},
+    .{"super"},
+    .{"swift"},
+    .{"team"},
+    .{"test"},
+    .{"text"},
+    .{"tiny"},
+    .{"tool"},
+    .{"tools"},
+    .{"turbo"},
+    .{"ultra"},
+    .{"user"},
+    .{"video"},
+    .{"vision"},
+    .{"work"},
+});
+
+fn autoAILogoOrgSlug(segment: []const u8) ?[]const u8 {
+    const norm = stripPrefix(stripPrefix(names.trim(segment), "~"), "@");
+    if (norm.len < 4 or genericNonBrandSegments.has(norm)) return null;
+    if (entryIndex(norm, .mono)) |i| return entryName(i)[0 .. entryName(i).len - ".svg".len];
+    var compact: [max_entry_name]u8 = undefined;
+    var len: usize = 0;
+    for (norm) |ch| {
+        if (ch == '-' or ch == '_') continue;
+        if (len == compact.len) return null;
+        compact[len] = ch;
+        len += 1;
+    }
+    if (len < 4 or len == norm.len or genericNonBrandSegments.has(compact[0..len])) return null;
+    const name = entryName(entryIndex(compact[0..len], .mono) orelse return null);
+    return name[0 .. name.len - ".svg".len];
+}
+
 fn contains(input: []const u8, needle: []const u8) bool {
-    return std.ascii.findIgnoreCase(input, needle) != null;
+    return std.mem.indexOf(u8, input, needle) != null;
 }
-fn splitProvider(s: *[]const u8) []const u8 {
-    const index = std.mem.findScalar(u8, s.*, '/') orelse return "";
-    if (index == 0 or index + 1 == s.len) return "";
-    const head = s.*[0..index];
-    s.* = s.*[index + 1 ..];
-    return head;
+
+fn hasModelTokenPrefix(leaf: []const u8, token: []const u8) bool {
+    if (!std.mem.startsWith(u8, leaf, token)) return false;
+    return leaf.len == token.len or switch (leaf[token.len]) {
+        '0'...'9', '-', '_', '.', ':', ' ' => true,
+        else => false,
+    };
 }
+
+const DotVendor = struct { leaf: []const u8, vendor: []const u8 = "" };
+fn stripDotVendorPrefix(leaf: []const u8) DotVendor {
+    var out = DotVendor{ .leaf = leaf };
+    while (std.mem.indexOfScalar(u8, out.leaf, '.')) |i| {
+        if (i == 0 or i + 1 == out.leaf.len) break;
+        const head = out.leaf[0..i];
+        const regions = std.StaticStringMap(void).initComptime(.{
+            .{"global"}, .{"us"}, .{"us-gov"}, .{"eu"}, .{"ap"}, .{"apac"}, .{"ca"}, .{"jp"}, .{"au"}, .{"system"}, .{"ai"},
+        });
+        const vendors = std.StaticStringMap(void).initComptime(.{
+            .{"openai"},   .{"anthropic"}, .{"amazon"}, .{"meta"},   .{"mistral"}, .{"cohere"},    .{"writer"},
+            .{"deepseek"}, .{"google"},    .{"qwen"},   .{"nvidia"}, .{"ai21"},    .{"stability"},
+        });
+        if (vendors.has(head)) out.vendor = head else if (!regions.has(head)) break;
+        out.leaf = out.leaf[i + 1 ..];
+    }
+    return out;
+}
+
 threadlocal var model_buf: std.ArrayList(u8) = .empty;
 pub fn modelBrandSlug(runtime_id: []const u8, model: []const u8) []const u8 {
     return knownModelBrand(model) orelse aiBrandSlug(runtime_id);
@@ -241,28 +716,247 @@ pub fn modelBrandSlug(runtime_id: []const u8, model: []const u8) []const u8 {
 pub fn catalogModelBrandSlug(runtime_id: []const u8, model: []const u8, display_name: []const u8) []const u8 {
     return knownModelBrand(model) orelse modelBrandSlug(runtime_id, display_name);
 }
+
 fn knownModelBrand(model: []const u8) ?[]const u8 {
-    var m = names.normalized(names.trim(model), &model_buf);
-    const prov = splitProvider(&m);
-    var leaf = m;
-    const sub = splitProvider(&leaf);
-    if (contains(m, "orchestrator") or prefix(leaf, "antigravity")) return "antigravity";
-    if (prefix(leaf, "gpt") or prefix(leaf, "o1") or prefix(leaf, "o3") or prefix(leaf, "o4") or contains(m, "codex") or contains(m, "chatgpt") or (eq(prov, "openai") or eq(sub, "openai") or eq(prov, "openai-codex") or eq(sub, "openai-codex"))) return "openai";
-    if (prefix(leaf, "claude") or eq(leaf, "sonnet") or eq(leaf, "opus") or eq(leaf, "haiku") or eq(leaf, "fable") or (eq(prov, "anthropic") or eq(sub, "anthropic"))) return "claude";
-    if (prefix(leaf, "gemini") or (eq(prov, "gemini") or eq(sub, "gemini") or eq(prov, "google") or eq(sub, "google") or eq(prov, "google-vertex") or eq(sub, "google-vertex") or eq(prov, "google-gemini-cli") or eq(sub, "google-gemini-cli"))) return "gemini";
-    if (contains(m, "deepseek") or (eq(prov, "deepseek") or eq(sub, "deepseek"))) return "deepseek";
-    if (contains(m, "qwen") or (eq(prov, "qwen") or eq(sub, "qwen"))) return "qwen";
-    if (contains(m, "grok") or (eq(prov, "xai") or eq(sub, "xai"))) return "grok";
-    if (contains(m, "mistral") or contains(m, "devstral") or (eq(prov, "mistral") or eq(sub, "mistral"))) return "mistral";
-    if (contains(m, "kimi") or (eq(prov, "kimi-coding") or eq(sub, "kimi-coding"))) return "kimi";
-    if (contains(m, "minimax") or (eq(prov, "minimax") or eq(sub, "minimax"))) return "minimax";
-    if (contains(m, "glm") or (eq(prov, "zai") or eq(sub, "zai") or eq(prov, "zhipu") or eq(sub, "zhipu"))) return "zhipu";
-    if (contains(m, "doubao") or (eq(prov, "volcengine") or eq(sub, "volcengine") or eq(prov, "doubao") or eq(sub, "doubao"))) return "doubao";
-    if (contains(m, "llama") or (eq(prov, "meta") or eq(sub, "meta") or eq(prov, "meta-llama") or eq(sub, "meta-llama"))) return "meta";
-    if (contains(m, "command-") or (eq(prov, "cohere") or eq(sub, "cohere"))) return "cohere";
-    const slug = aiBrandSlug(prov);
-    if (eq(slug, "magpie")) return "magpie";
-    if (eq(slug, "opencode")) return "opencode";
+    const raw = names.normalized(names.trim(model), &model_buf);
+    var parts = std.mem.splitBackwardsScalar(u8, raw, '/');
+    const last = while (parts.next()) |part| {
+        const trimmed = names.trim(part);
+        if (trimmed.len != 0) break trimmed;
+    } else return null;
+    const dot = stripDotVendorPrefix(stripPrefix(last, "~"));
+    const leaf = dot.leaf;
+    if (contains(raw, "orchestrator")) return "antigravity";
+    if (contains(leaf, "nemotron")) return "nvidia";
+    if (hasModelTokenPrefix(leaf, "sora")) return "sora";
+    if (hasModelTokenPrefix(leaf, "gpt") or
+        contains(leaf, "-gpt") or
+        prefix(leaf, "openai-") or
+        hasModelTokenPrefix(leaf, "o1") or
+        hasModelTokenPrefix(leaf, "o3") or
+        hasModelTokenPrefix(leaf, "o4") or
+        contains(leaf, "codex") or
+        contains(leaf, "chatgpt") or
+        prefix(leaf, "dall-e") or
+        contains(leaf, "whisper") or
+        prefix(leaf, "text-embedding-3") or
+        prefix(leaf, "text-embedding-ada") or
+        hasModelTokenPrefix(leaf, "davinci") or
+        hasModelTokenPrefix(leaf, "babbage")) return "openai";
+    if (contains(leaf, "claude") or
+        hasModelTokenPrefix(leaf, "sonnet") or
+        contains(leaf, "-sonnet-") or
+        std.ascii.endsWithIgnoreCase(leaf, "-sonnet") or
+        hasModelTokenPrefix(leaf, "opus") or
+        contains(leaf, "-opus-") or
+        std.ascii.endsWithIgnoreCase(leaf, "-opus") or
+        hasModelTokenPrefix(leaf, "haiku") or
+        contains(leaf, "-haiku-") or
+        std.ascii.endsWithIgnoreCase(leaf, "-haiku") or
+        hasModelTokenPrefix(leaf, "fable") or
+        contains(leaf, "-fable-") or
+        std.ascii.endsWithIgnoreCase(leaf, "-fable")) return "claude";
+    if (contains(leaf, "nano-banana") or
+        contains(leaf, "nanobanana")) return "nanobanana";
+    if (contains(leaf, "gemma")) return "gemma";
+    if (contains(leaf, "gemini") or
+        hasModelTokenPrefix(leaf, "imagen") or
+        hasModelTokenPrefix(leaf, "veo") or
+        hasModelTokenPrefix(leaf, "lyria") or
+        hasModelTokenPrefix(leaf, "palm") or
+        prefix(leaf, "deep-research") or
+        prefix(leaf, "text-embedding-00") or
+        prefix(leaf, "text-multilingual-embedding") or
+        hasModelTokenPrefix(leaf, "embedding-00")) return "gemini";
+    if (contains(leaf, "deepseek") or
+        hasModelTokenPrefix(leaf, "dsv3") or
+        hasModelTokenPrefix(leaf, "dsv4") or
+        hasModelTokenPrefix(leaf, "ds-v3") or
+        hasModelTokenPrefix(leaf, "ds-v4")) return "deepseek";
+    if (contains(leaf, "happyhorse")) return "happyhorse";
+    if (contains(leaf, "qwen") or
+        hasModelTokenPrefix(leaf, "qwq") or
+        hasModelTokenPrefix(leaf, "qvq") or
+        contains(leaf, "tongyi") or
+        contains(leaf, "wanx") or
+        hasModelTokenPrefix(leaf, "wan") or
+        hasModelTokenPrefix(leaf, "gte")) return "qwen";
+    if (contains(leaf, "grok")) return "grok";
+    if (hasModelTokenPrefix(leaf, "dolphin")) return "dolphin";
+    if (contains(leaf, "mistral") or
+        contains(leaf, "mixtral") or
+        contains(leaf, "devstral") or
+        contains(leaf, "codestral") or
+        contains(leaf, "ministral") or
+        contains(leaf, "magistral") or
+        contains(leaf, "pixtral") or
+        contains(leaf, "voxtral") or
+        contains(leaf, "mathstral")) return "mistral";
+    if (contains(leaf, "kimi") or
+        contains(leaf, "moonshot")) return "kimi";
+    if (contains(leaf, "hailuo")) return "hailuo";
+    if (contains(leaf, "minimax") or
+        hasModelTokenPrefix(leaf, "abab")) return "minimax";
+    if (contains(leaf, "glm") or
+        contains(leaf, "codegeex") or
+        contains(leaf, "cogview") or
+        contains(leaf, "cogvideo")) return "zhipu";
+    if (contains(leaf, "hunyuan") or
+        hasModelTokenPrefix(leaf, "hy")) return "hunyuan";
+    if (contains(leaf, "longcat")) return "longcat";
+    if (hasModelTokenPrefix(leaf, "mimo") or
+        contains(leaf, "-mimo") or
+        contains(leaf, "_mimo")) return "xiaomi";
+    if (contains(leaf, "stepfun") or
+        contains(leaf, "stepaudio") or
+        hasModelTokenPrefix(leaf, "step")) return "stepfun";
+    if (contains(leaf, "jimeng")) return "jimeng";
+    if (contains(leaf, "seedance") or
+        contains(leaf, "seedream") or
+        contains(leaf, "ui-tars")) return "bytedance";
+    if (contains(leaf, "doubao") or
+        contains(leaf, "dola-seed") or
+        hasModelTokenPrefix(leaf, "seed")) return "doubao";
+    if (hasModelTokenPrefix(leaf, "aion") or
+        contains(leaf, "aion-labs")) return "aionlabs";
+    if (contains(leaf, "deephermes") or
+        hasModelTokenPrefix(leaf, "hermes") or
+        contains(leaf, "-hermes") or
+        hasModelTokenPrefix(leaf, "nous")) return "nousresearch";
+    if (contains(leaf, "perplexity") or
+        hasModelTokenPrefix(leaf, "sonar") or
+        contains(leaf, "-sonar") or
+        hasModelTokenPrefix(leaf, "pplx") or
+        contains(leaf, "r1-1776")) return "perplexity";
+    if (contains(leaf, "olmo") or
+        contains(leaf, "molmo") or
+        contains(leaf, "olmocr") or
+        hasModelTokenPrefix(leaf, "tulu") or
+        contains(leaf, "-tulu")) return "ai2";
+    if (contains(leaf, "muse-spark") or
+        contains(leaf, "muse-ember") or
+        contains(leaf, "muse-wonder") or
+        contains(leaf, "muse-glimmer") or
+        hasModelTokenPrefix(leaf, "muse") or
+        contains(leaf, "llama")) return "meta";
+    if (hasModelTokenPrefix(leaf, "beam") or
+        contains(leaf, "reflection")) return "reflection";
+    if (contains(leaf, "subq") or
+        hasModelTokenPrefix(leaf, "savant")) return "subq";
+    if (hasModelTokenPrefix(leaf, "inkling") or
+        contains(leaf, "thinkingmachines")) return "thinkingmachines";
+    if (hasModelTokenPrefix(leaf, "palmyra")) return "writer";
+    if (hasModelTokenPrefix(leaf, "ling") or
+        hasModelTokenPrefix(leaf, "ring") or
+        contains(leaf, "lingsante")) return "antgroup";
+    if (contains(leaf, "ernie") or
+        contains(leaf, "wenxin") or
+        contains(leaf, "qianfan") or
+        contains(leaf, "paddleocr") or
+        contains(leaf, "cobuddy")) return "wenxin";
+    if (contains(leaf, "sparkdesk") or
+        contains(leaf, "xfyun") or
+        contains(leaf, "iflytek") or
+        hasModelTokenPrefix(leaf, "spark")) return "spark";
+    if (contains(leaf, "baichuan")) return "baichuan";
+    if (hasModelTokenPrefix(leaf, "yi")) return "yi";
+    if (contains(leaf, "internlm") or
+        contains(leaf, "internvl")) return "internlm";
+    if (contains(leaf, "sensenova") or
+        contains(leaf, "sensechat")) return "sensenova";
+    if (contains(leaf, "skywork")) return "skywork";
+    if (contains(leaf, "tiangong")) return "tiangong";
+    if (contains(leaf, "kwaipilot") or
+        contains(leaf, "kwaikat") or
+        hasModelTokenPrefix(leaf, "kat")) return "kwaipilot";
+    if (contains(leaf, "kling")) return "kling";
+    if (contains(leaf, "vidu")) return "vidu";
+    if (contains(leaf, "pangu")) return "huawei";
+    if (hasModelTokenPrefix(leaf, "bge")) return "baai";
+    if (hasModelTokenPrefix(leaf, "laguna") or
+        contains(leaf, "poolside")) return "poolside";
+    if (hasModelTokenPrefix(leaf, "kolibri") or
+        hasModelTokenPrefix(leaf, "pharia") or
+        hasModelTokenPrefix(leaf, "luminous") or
+        contains(leaf, "aleph-alpha")) return "alephalpha";
+    if (hasModelTokenPrefix(leaf, "schematron")) return "inference";
+    if (hasModelTokenPrefix(leaf, "morph")) return "morph";
+    if (hasModelTokenPrefix(leaf, "relace")) return "relace";
+    if (hasModelTokenPrefix(leaf, "venice")) return "venice";
+    if (hasModelTokenPrefix(leaf, "rwkv")) return "rwkv";
+    if (hasModelTokenPrefix(leaf, "openelm")) return "apple";
+    if (contains(leaf, "hyperclova") or
+        hasModelTokenPrefix(leaf, "clova")) return "naver";
+    if (hasModelTokenPrefix(leaf, "aya") or
+        contains(leaf, "-aya")) return "aya";
+    if (contains(leaf, "command-") or
+        contains(leaf, "command_") or
+        eq(leaf, "command") or
+        hasModelTokenPrefix(leaf, "north") or
+        prefix(leaf, "cohere-")) return "cohere";
+    if (hasModelTokenPrefix(leaf, "nova") or
+        contains(leaf, "amazon.nova") or
+        contains(leaf, "amazon-nova")) return "nova";
+    if (hasModelTokenPrefix(leaf, "ergo") or
+        hasModelTokenPrefix(leaf, "titan") or
+        prefix(leaf, "amazon-") or
+        prefix(leaf, "amazon.")) return "aws";
+    if (hasModelTokenPrefix(leaf, "phi") or
+        hasModelTokenPrefix(leaf, "mai") or
+        contains(leaf, "wizardlm") or
+        hasModelTokenPrefix(leaf, "e5") or
+        contains(leaf, "-e5-") or
+        contains(leaf, "mini-lm") or
+        contains(leaf, "mini_lm") or
+        contains(leaf, "minilm")) return "microsoft";
+    if (contains(leaf, "granite") or
+        hasModelTokenPrefix(leaf, "allam")) return "ibm";
+    if (contains(leaf, "arcee") or
+        hasModelTokenPrefix(leaf, "trinity") or
+        contains(leaf, "virtuoso")) return "arcee";
+    if (contains(leaf, "jamba") or
+        contains(leaf, "jurassic")) return "ai21";
+    if (contains(leaf, "mercury")) return "inception";
+    if (hasModelTokenPrefix(leaf, "lfm") or
+        contains(leaf, "liquid")) return "liquid";
+    if (hasModelTokenPrefix(leaf, "solar")) return "upstage";
+    if (contains(leaf, "exaone")) return "lg";
+    if (contains(leaf, "falcon")) return "tii";
+    if (contains(leaf, "dbrx")) return "dbrx";
+    if (contains(leaf, "arctic")) return "snowflake";
+    if (contains(leaf, "inflection")) return "inflection";
+    if (hasModelTokenPrefix(leaf, "ultramarine")) return "fireworks";
+    if (hasModelTokenPrefix(leaf, "flux")) return "flux";
+    if (hasModelTokenPrefix(leaf, "recraft")) return "recraft";
+    if (hasModelTokenPrefix(leaf, "ideogram")) return "ideogram";
+    if (hasModelTokenPrefix(leaf, "runway")) return "runway";
+    if (hasModelTokenPrefix(leaf, "luma") or
+        hasModelTokenPrefix(leaf, "ray2") or
+        hasModelTokenPrefix(leaf, "ray-2")) return "luma";
+    if (hasModelTokenPrefix(leaf, "pika")) return "pika";
+    if (contains(leaf, "midjourney")) return "midjourney";
+    if (contains(leaf, "stable-diffusion") or
+        contains(leaf, "sdxl") or
+        hasModelTokenPrefix(leaf, "sd3") or
+        prefix(leaf, "stable-image") or
+        prefix(leaf, "stable-video")) return "stability";
+    if (hasModelTokenPrefix(leaf, "suno")) return "suno";
+    if (hasModelTokenPrefix(leaf, "udio")) return "udio";
+    if (contains(leaf, "elevenlabs")) return "elevenlabs";
+    if (contains(leaf, "fish-speech") or
+        contains(leaf, "fishaudio")) return "fishaudio";
+    if (contains(leaf, "topazlabs")) return "topazlabs";
+    if (contains(leaf, "voyage")) return "voyage";
+    if (contains(leaf, "jina")) return "jina";
+
+    // Prefer a recognized vendor, nearest the leaf first, then try archive
+    // names on the same path. All returned slugs have stable storage.
+    var explicit = parts;
+    if (knownProviderBrandSlug(dot.vendor)) |slug| if (hasBrandLogo(slug)) return slug;
+    while (explicit.next()) |part| {
+        if (knownProviderBrandSlug(part)) |slug| if (hasBrandLogo(slug)) return slug;
+    }
+    while (parts.next()) |part| if (autoAILogoOrgSlug(part)) |slug| return slug;
     return null;
 }
 pub const AgentSpec = struct { accent: u24, accent2: u24, tile: u24, grad_from: u24, grad_to: u24, logo_mono: u24, hue: u16, rainbow_rim: bool = false };
@@ -274,7 +968,7 @@ pub fn agentSpec(runtime_id: []const u8, dark: bool) AgentSpec {
     if (eq(id, "agy")) return if (dark) .{ .accent = 0x7C9BFF, .accent2 = 0x4285F4, .tile = 0x111A33, .grad_from = 0x4285F4, .grad_to = 0xA78BFA, .logo_mono = 0x7C9BFF, .hue = 228, .rainbow_rim = true } else .{ .accent = 0x3A56D4, .accent2 = 0x4285F4, .tile = 0xE6EBFD, .grad_from = 0x3B6FE0, .grad_to = 0x7C3AED, .logo_mono = 0x3A56D4, .hue = 228, .rainbow_rim = true };
     if (eq(id, "pi")) return if (dark) .{ .accent = 0xC084FC, .accent2 = 0xA855F7, .tile = 0x1F1233, .grad_from = 0x9333EA, .grad_to = 0xE879F9, .logo_mono = 0xC084FC, .hue = 288 } else .{ .accent = 0x7E22CE, .accent2 = 0x9333EA, .tile = 0xF3E8FF, .grad_from = 0x7E22CE, .grad_to = 0xC026D3, .logo_mono = 0x7E22CE, .hue = 288 };
     if (eq(id, "dim")) return if (dark) .{ .accent = 0x4ADE80, .accent2 = 0x22C55E, .tile = 0x0D2618, .grad_from = 0x16A34A, .grad_to = 0x4ADE80, .logo_mono = 0x4ADE80, .hue = 138 } else .{ .accent = 0x15803D, .accent2 = 0x16A34A, .tile = 0xDCFCE7, .grad_from = 0x15803D, .grad_to = 0x22C55E, .logo_mono = 0x15803D, .hue = 138 };
-    if (eq(id, "opencode")) return if (dark) .{ .accent = 0xECEAF8, .accent2 = 0xB4AED6, .tile = 0x1A1730, .grad_from = 0x9B95BE, .grad_to = 0xECEAF8, .logo_mono = 0xC4B9DE, .hue = 250 } else .{ .accent = 0x1C1838, .accent2 = 0x4F4970, .tile = 0xECEAF5, .grad_from = 0x4F4970, .grad_to = 0x1C1838, .logo_mono = 0x51466C, .hue = 250 };
+    if (eq(knownProviderBrandSlug(id) orelse "", "opencode")) return if (dark) .{ .accent = 0xECEAF8, .accent2 = 0xB4AED6, .tile = 0x1A1730, .grad_from = 0x9B95BE, .grad_to = 0xECEAF8, .logo_mono = 0xC4B9DE, .hue = 250 } else .{ .accent = 0x1C1838, .accent2 = 0x4F4970, .tile = 0xECEAF5, .grad_from = 0x4F4970, .grad_to = 0x1C1838, .logo_mono = 0x51466C, .hue = 250 };
     return dynamicSpec(id, dark);
 }
 fn hueDistance(a: u16, b: u16) u16 {
@@ -333,4 +1027,60 @@ fn dynamicSpec(id: []const u8, dark: bool) AgentSpec {
     };
     const accent = if (dark) hsl(hue, 0.72, 0.68) else hsl(hue, 0.70, lo);
     return .{ .accent = accent, .logo_mono = accent, .accent2 = hsl(hue, 0.60, 0.52), .tile = if (dark) hsl(hue, 0.42, 0.12) else hsl(hue, 0.60, 0.94), .grad_from = if (dark) hsl(hue, 0.60, 0.45) else hsl(hue, 0.65, 0.40), .grad_to = if (dark) hsl(hue + 18, 0.80, 0.74) else hsl(hue + 18, 0.70, 0.55), .hue = hue };
+}
+
+test "gateway model families, organization fallback and custom logo variants" {
+    const t = std.testing;
+    for ([_][2][]const u8{
+        .{ "beam-contributor", "reflection" },
+        .{ "hy4", "hunyuan" },
+        .{ "hy4-flash", "hunyuan" },
+        .{ "longcat-2.5", "longcat" },
+        .{ "mimo-v2.6-flash", "xiaomi" },
+        .{ "mimo-v2.6-pro", "xiaomi" },
+        .{ "muse-spark-1.2-contributor", "meta" },
+        .{ "step-5", "stepfun" },
+        .{ "subq-savant-1.4-free", "subq" },
+        .{ "savant-1.4", "subq" },
+        .{ "kimi-k3.1-pro", "kimi" },
+        .{ "glm-5.4", "zhipu" },
+        .{ "minimax-m4", "minimax" },
+        .{ "deepseek-v4.1-flash", "deepseek" },
+        .{ "qwen3.8-max", "qwen" },
+        .{ "qwen4-max", "qwen" },
+        .{ "grok-4.7", "grok" },
+        .{ "gemini-4-neon", "gemini" },
+        .{ "gpt-6-luna", "openai" },
+        .{ "claude-haiku-5-5", "claude" },
+        .{ "doubao", "doubao" },
+        .{ "seed-2.0", "doubao" },
+        .{ "iceman-contributor-free", "opencode" },
+        .{ "us.writer.palmyra-x5-v1:0", "writer" },
+        .{ "inkling-2-small", "thinkingmachines" },
+        .{ "global.openai.gpt-5.6", "openai" },
+        .{ "deep/custom/d-i_f-y/opaque", "dify" },
+        .{ "unknown/go/max/pro/neon/swift/opaque", "opencode" },
+        .{ "google-vertex/opaque", "vertexai" },
+        .{ "volcengine/opaque", "volcengine" },
+        .{ "sonnet-unknown", "claude" },
+    }) |pair| {
+        const slug = modelBrandSlug("opencode-go", pair[0]);
+        try t.expectEqualStrings(pair[1], slug);
+        try t.expect(hasBrandLogo(slug));
+    }
+    try t.expectEqual(agentSpec("opencode", true), agentSpec("opencode-go", true));
+    try t.expect(!hasBrandLogo("prov:missing-brand"));
+    for ([_][]const u8{ "subq", "openrouter", "gemini", "qwen", "claude", "deepseek" }) |slug| {
+        const color = try resolveBrandSvg(t.allocator, slug, true);
+        defer color.deinit(t.allocator);
+        try t.expect(color.colored);
+        const mono = try resolveBrandSvg(t.allocator, slug, false);
+        defer mono.deinit(t.allocator);
+        try t.expect(!mono.colored);
+    }
+    for ([_][]const u8{ "reflection", "thinkingmachines", "writer", "openai", "kimi", "voyage", "opencode", "pi", "dim", "magpie" }) |slug| {
+        const src = try resolveBrandSvg(t.allocator, slug, true);
+        defer src.deinit(t.allocator);
+        try t.expect(!src.colored);
+    }
 }

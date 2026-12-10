@@ -25,9 +25,9 @@ fn permLabel(s: *const m.SettingsState, state: m.Str, stale: bool) m.Str {
     return s.local("Unknown", "未知");
 }
 
-fn pillWidth(c: *w.UiContext, text: m.Str, px: f32) !f32 {
-    const measured = try c.text.measure(text, .{ .px = px * c.scale, .weight = .medium }, 0);
-    return @max(42, @ceil(measured.width / c.scale) + 16);
+fn pillWidth(c: *w.UiContext, text: m.Str, px: f32, pad_x: f32) !f32 {
+    const measured = try c.text.measure(text, .{ .px = px * c.scale, .weight = .semibold }, 0);
+    return @ceil(measured.width / c.scale) + 2 * pad_x;
 }
 
 fn statusPill(c: *w.UiContext, r: w.Rect, text: m.Str, tone: w.Tone, px: f32) !void {
@@ -40,7 +40,7 @@ fn statusPill(c: *w.UiContext, r: w.Rect, text: m.Str, tone: w.Tone, px: f32) !v
         else => .{ .fg = pal.text_muted, .bg = alpha(pal.text_subtle, if (pal.dark) 0.16 else 0.10), .rim = pal.border_subtle },
     };
     try c.border(r, r.h / 2, colors.bg, colors.rim, 1 / c.scale);
-    try c.labelWeight(r, text, px, .medium, colors.fg, true);
+    try c.labelWeight(r, text, px, .semibold, colors.fg, true);
 }
 
 fn baseName(path: m.Str) m.Str {
@@ -72,7 +72,7 @@ pub fn paint(p: *Pane) !void {
     const path_ed = try s.editor(path_key, comp.config.driver_path, false);
 
     // 1. Unified Primary Card: Desktop automation
-    try p.section(s.local("Desktop automation", "桌面自动化"));
+    try p.section(s.local("Computer automation", "桌面自动化"));
 
     // Row 1: Master toggle + soft status pill
     const status_lbl = if (installing)
@@ -87,9 +87,9 @@ pub fn paint(p: *Pane) !void {
         s.local("Disabled", "已停用");
     const status_tone: w.Tone = if (installing) .accent else if (!drv.installed) .neutral else if (perm.required and !m.equal(perm.status, "granted")) .warning else if (comp.config.enabled) .success else .neutral;
 
-    const status_pw = try pillWidth(c, status_lbl, 11);
+    const status_pw = try pillWidth(c, status_lbl, 11, 8);
     const master_r = try p.flatRow(
-        s.local("Enable Computer Use", "启用桌面自动化"),
+        s.local("Enable desktop automation", "启用桌面自动化"),
         s.local("Allow connected agents to view windows, click, type, and verify native desktop apps.", "允许已接入的智能体查看窗口画面、点击按钮、输入内容并验证桌面应用状态。"),
         status_pw + 10 + 44,
         28,
@@ -131,7 +131,7 @@ pub fn paint(p: *Pane) !void {
         try l.buttonWidth(c, upd_lbl, .arrow_up_circle)
     else
         0;
-    const drv_ctrl_w: f32 = if (installing) prim_w else if (prim_w > 0) prim_w + 8 + chk_w else chk_w;
+    const drv_ctrl_w: f32 = if (installing or !drv.installed) prim_w else if (prim_w > 0) prim_w + 8 + chk_w else chk_w;
 
     const drv_row = try p.flatRow(s.local("Desktop automation driver", "桌面控制驱动"), ver_str, drv_ctrl_w, 28, true);
     if (!drv_row.intersect(p.view).isEmpty()) {
@@ -139,12 +139,7 @@ pub fn paint(p: *Pane) !void {
             if (try l.dangerGlassButton(c, id("cua.install.cancel"), rect(drv_row.right() - prim_w, drv_row.y, prim_w, 28), cancel_lbl, .x, true))
                 try f.emit(.computer_install_cancel);
         } else if (!drv.installed) {
-            const fit_both = prim_w + 8 + chk_w <= drv_row.w + 1;
-            const inst_x = if (fit_both) drv_row.right() - chk_w - 8 - prim_w else drv_row.right() - @min(drv_row.w, prim_w);
-            if (try l.accentButton(c, id("cua.install"), rect(inst_x, drv_row.y, @min(drv_row.w, prim_w), 28), inst_lbl, .download, true))
-                try f.emit(.computer_install);
-            if (fit_both and try l.glassButton(c, id("cua.check_update"), rect(drv_row.right() - chk_w, drv_row.y, chk_w, 28), chk_lbl, .refresh, true))
-                try f.emit(.computer_check_update);
+            if (try l.accentButton(c, id("cua.install"), drv_row, inst_lbl, .download, true)) try f.emit(.computer_install);
         } else if (upd.update_available) {
             const fit_both = prim_w + 8 + chk_w <= drv_row.w + 1;
             const upd_x = if (fit_both) drv_row.right() - chk_w - 8 - prim_w else drv_row.right() - @min(drv_row.w, prim_w);
@@ -155,6 +150,15 @@ pub fn paint(p: *Pane) !void {
         } else {
             if (try l.glassButton(c, id("cua.check_update"), rect(drv_row.right() - @min(drv_row.w, chk_w), drv_row.y, @min(drv_row.w, chk_w), 28), chk_lbl, .refresh, true))
                 try f.emit(.computer_check_update);
+        }
+    }
+    if (job.@"error".len > 0) try l.banner(p, job.@"error", .danger);
+    if (logs.len > 0) {
+        const recent = logs[logs.len -| 8..];
+        const box = p.row(20 + 16.5 * l.num(recent.len));
+        if (!box.intersect(p.view).isEmpty()) {
+            try c.border(box, 8, c.palette.code_bg, c.palette.border_subtle, 1);
+            for (recent, 0..) |line, i| try c.labelStyled(rect(box.x + 12, box.y + 10 + l.num(i) * 16.5, box.w - 24, 16.5), line, .{ .px = 11, .mono = true, .color = c.palette.text_muted });
         }
     }
     if (drv.@"error".len > 0) try l.banner(p, drv.@"error", .danger);
@@ -207,18 +211,22 @@ pub fn paint(p: *Pane) !void {
         const subcard_fill = l.glassTint(c.palette, 0.36, 0.30);
         var prow: w.Rect = undefined;
         for (perm_items, 0..) |item, i| {
-            if (i % perm_cols == 0) prow = p.row(76);
+            if (i % perm_cols == 0) prow = p.row(112);
             const card = l.column(prow, i % perm_cols, perm_cols, 10);
             if (card.intersect(p.view).isEmpty()) continue;
             try c.border(card, 10, subcard_fill, c.palette.border_subtle, 1 / c.scale);
             const inner = card.inset(.symmetric(13, 11));
             const plbl = permLabel(s, item.state, item.stale);
-            const pw = @min(inner.w * 0.48, try pillWidth(c, plbl, 10.5));
+            const pw = @min(inner.w * 0.48, try pillWidth(c, plbl, 10.5, 7));
             try c.labelWeight(rect(inner.x, inner.y, @max(1, inner.w - pw - 8), 20), item.title, 12.5, .semibold, c.palette.text, false);
             try statusPill(c, rect(inner.right() - pw, inner.y, pw, 20), plbl, permTone(item.state, item.stale), 10.5);
             var dlines = try c.text.layoutLines(c.temp(), item.desc, .{ .px = 11.5 * c.scale }, @max(1, inner.w * c.scale), .word, false);
             defer dlines.deinit();
+            dlines.line_height = 11.5 * 1.45 * c.scale;
             try dlines.emitGlyphs(c.scene, inner.x * c.scale, (inner.y + 26) * c.scale, c.palette.text_muted);
+            if (item.stale or !m.equal(item.state, "granted")) {
+                if (try l.glassButton(c, w.childId(id("cua.grant_perms"), i), rect(inner.x, inner.bottom() - 26, @min(inner.w, 160), 26), s.local("Open System Settings", "打开系统设置"), .external_link, true)) try f.emit(.computer_grant_permissions);
+            }
         }
 
         if (perm.stale_screen_recording_grant) {
@@ -234,14 +242,6 @@ pub fn paint(p: *Pane) !void {
             if (try l.glassButton(c, id("cua.refresh_perms"), rect(pbtn_r.x, pbtn_r.y, rw, 28), ref_lbl, .refresh, true)) {
                 try f.emit(.computer_refresh);
             }
-            const needs_grant = !m.equal(perm.status, "granted") or perm.can_grant or perm.stale_screen_recording_grant;
-            if (needs_grant) {
-                const grant_lbl = s.local("Grant permissions", "授予系统权限");
-                const gw = @min(pbtn_r.w - rw - 8, try l.buttonWidth(c, grant_lbl, .shield_check));
-                if (gw > 40 and try l.glassButton(c, id("cua.grant_perms"), rect(pbtn_r.x + rw + 8, pbtn_r.y, gw, 28), grant_lbl, .shield_check, true)) {
-                    try f.emit(.computer_grant_permissions);
-                }
-            }
         }
 
         const perm_div = p.spacedRow(1 / c.scale, 0);
@@ -251,13 +251,16 @@ pub fn paint(p: *Pane) !void {
     // Row 5: Collapsible Technical Details footer row (inside the same card)
     const auto_open_details = installing or (m.equal(job.status, "failed") and logs.len > 0);
     const details_open = s.cua_details_open != auto_open_details;
-    const det_r = p.spacedRow(36, 0);
+    const det_r = p.spacedRow(24, 0);
     if (!det_r.intersect(p.view).isEmpty()) {
         const det_in = try c.control(id("cua.details.toggle"), det_r, true);
         const ink = if (det_in.hovered) c.palette.text else c.palette.text_muted;
-        try c.icon(if (details_open) .chevron_down else .chevron_right, rect(det_r.x, det_r.y + (det_r.h - 12) / 2, 12, 12), c.palette.text_subtle);
+        const rotation = try c.tween(id("cua.details.chevron"), if (details_open) 1 else 0, 0.15, .easeInOut);
+        try l.rotatedIcon(c, .chevron_right, rect(det_r.x, det_r.y + (det_r.h - 12.5) / 2, 12.5, 12.5), c.palette.text_subtle, rotation * std.math.pi / 2);
         const default_tag: m.Str = if (builtin.os.tag == .macos or std.ascii.eqlIgnoreCase(perm.platform, "darwin")) "CuaDriver.app" else "cua-driver";
-        const right_tag: m.Str = if (drv.app_bundle_path.len > 0)
+        const right_tag: m.Str = if (!details_open)
+            ""
+        else if (drv.app_bundle_path.len > 0)
             baseName(drv.app_bundle_path)
         else if (drv.binary_path.len > 0)
             baseName(drv.binary_path)
@@ -266,7 +269,7 @@ pub fn paint(p: *Pane) !void {
         else
             "";
         const tag_w: f32 = if (right_tag.len > 0) @min(det_r.w * 0.45, 160) else 0;
-        try c.labelWeight(rect(det_r.x + 18, det_r.y, @max(1, det_r.w - 22 - tag_w), det_r.h), s.local("Technical details", "技术详情"), 12, .medium, ink, false);
+        try c.labelWeight(rect(det_r.x + 18, det_r.y, @max(1, det_r.w - 22 - tag_w), det_r.h), s.local("Technical details", "技术详情"), 12, w.numericWeight(560), ink, false);
         if (right_tag.len > 0) {
             try c.labelStyled(rect(det_r.right() - tag_w, det_r.y, tag_w, det_r.h), right_tag, .{ .px = 11, .mono = true, .color = c.palette.text_subtle, .align_x = .right });
         }
@@ -345,29 +348,12 @@ pub fn paint(p: *Pane) !void {
         if (s.data.computer_tools.len > 0) {
             try l.wrapNote(p, try std.mem.join(c.temp(), " · ", s.data.computer_tools), c.palette.text_muted);
         }
-
-        // Live / failed install logs
-        if (job.@"error".len > 0) try l.banner(p, job.@"error", .danger);
-        if (logs.len > 0) {
-            const box = p.row(72);
-            if (!box.intersect(p.view).isEmpty()) {
-                try c.border(box, 8, c.palette.code_bg, c.palette.border_subtle, 1 / c.scale);
-                const inner = box.inset(.all(8));
-                var lp = try l.Pane.begin(f, inner, inner.w, id("cua.logs.pane"), &s.computer_logs_scroll);
-                defer lp.restore();
-                for (logs) |line| {
-                    const lr = lp.spacedRow(16, 2);
-                    if (!lr.intersect(lp.view).isEmpty()) try c.labelStyled(lr, line, .{ .px = 11, .mono = true, .color = c.palette.text_muted });
-                }
-                try lp.finish();
-            }
-        }
     }
 
     // 2. Built-in safety guardrails card (4 hairline-divided rows matching Screenshot 4 verbatim)
-    try p.section(s.local("Built-in safety guardrails", "内置安全防护"));
-    const active_lbl = s.local("Active", "活跃");
-    const active_pw = try pillWidth(c, active_lbl, 10.5);
+    try p.section(s.local("Active safety guards", "内置安全防护"));
+    const active_lbl = s.local("Active", "运行中");
+    const active_pw = try pillWidth(c, active_lbl, 10.5, 7);
     const guards = [_][2]m.Str{
         .{
             s.local("Unified guarded gateway", "统一安全入口"),
@@ -387,18 +373,9 @@ pub fn paint(p: *Pane) !void {
         },
     };
     for (guards, 0..) |g_item, gi| {
-        const gr = try p.flatRow(g_item[0], g_item[1], active_pw + 4, 22, gi + 1 < guards.len);
+        const gr = try p.flatRow(g_item[0], g_item[1], active_pw, 20, gi + 1 < guards.len);
         if (!gr.intersect(p.view).isEmpty()) {
-            try statusPill(c, rect(gr.right() - active_pw, gr.y + 1, active_pw, 20), active_lbl, .success, 10.5);
-        }
-    }
-
-    // Optional scheduled automation rules (preserves backward compatibility when rules are populated)
-    if (s.data.rules.len > 0) {
-        try p.section(s.tr(.automation_rules));
-        for (s.data.rules) |rule| {
-            if (try p.toggle(m.keyed(id("rule"), rule.id), rule.name, rule.enabled)) |v| try f.emit(.{ .automation_set_enabled = .{ .id = rule.id, .enabled = v } });
-            if (rule.schedule.len > 0) try p.note(rule.schedule);
+            try statusPill(c, gr, active_lbl, .success, 10.5);
         }
     }
 }

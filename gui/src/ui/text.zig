@@ -110,6 +110,8 @@ pub const Engine = struct {
     faces: *std.ArrayList(catalog.Face),
     coverage: std.AutoHashMapUnmanaged(Coverage, u16) = .empty,
     shapes: [256]?*ShapeData = @splat(null),
+    layouts: [64][4]?*CachedLayout = @splat(@splat(null)),
+    layout_clock: u64 = 0,
     buffer: *hb.hb_buffer_t,
     inline_bytes: std.ArrayList(u8) = .empty,
     inline_styles: std.ArrayList(Style) = .empty,
@@ -138,6 +140,10 @@ pub const Engine = struct {
         e.a.free(e.color.pixels);
     }
     pub fn trimShapeCache(e: *Engine) void {
+        for (&e.layouts) |*bucket| for (bucket) |*slot| {
+            if (slot.*) |entry| entry.evict();
+            slot.* = null;
+        };
         e.inline_bytes.clearAndFree(e.a);
         e.inline_styles.clearAndFree(e.a);
         for (&e.shapes) |*slot| {
@@ -451,6 +457,45 @@ pub const Engine = struct {
         }
     }
     pub fn layoutLines(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !Layout {
+        if (bytes.len > 4096) return e.wrapLines(a, bytes, spec, max_width, wrap, ellipsis);
+        const key = LayoutKey{ .spec = spec, .width = max_width, .wrap = wrap, .ellipsis = ellipsis, .sans = e.preferred_sans orelse e.fonts.sans, .mono = e.preferred_mono orelse e.fonts.mono };
+        var digest = std.hash.Wyhash.init(0);
+        digest.update(bytes);
+        digest.update(std.mem.asBytes(&[2]f32{ spec.px, max_width }));
+        digest.update(std.mem.asBytes(&[2]u16{ key.sans, key.mono }));
+        digest.update(&.{ @backingInt(spec.weight), @intFromBool(spec.mono), @intFromBool(spec.italic), @intFromBool(spec.tnum), @intFromBool(spec.liga), @backingInt(wrap), @intFromBool(ellipsis) });
+        const h = digest.final();
+        const bucket = &e.layouts[h % e.layouts.len];
+        e.layout_clock +%= 1;
+        var replace = &bucket[0];
+        for (bucket) |*slot| {
+            const entry = slot.* orelse {
+                replace = slot;
+                continue;
+            };
+            if (entry.hash == h and std.meta.eql(entry.key, key) and std.mem.eql(u8, entry.text, bytes)) {
+                entry.used = e.layout_clock;
+                return entry.take(a);
+            }
+            if (replace.*) |old| if (entry.used < old.used) {
+                replace = slot;
+            };
+        }
+        const entry = try e.a.create(CachedLayout);
+        errdefer e.a.destroy(entry);
+        const text_copy = try e.a.dupe(u8, bytes);
+        errdefer e.a.free(text_copy);
+        var canonical = try e.wrapLines(e.a, bytes, spec, max_width, wrap, ellipsis);
+        errdefer canonical.deinit();
+        entry.* = .{ .key = key, .hash = h, .text = text_copy, .used = e.layout_clock, .canonical = canonical, .scratch = .{ .a = e.a, .metrics = canonical.metrics, .line_height = canonical.line_height } };
+        errdefer entry.scratch.deinit();
+        const result = try entry.take(a);
+        if (replace.*) |old| old.evict();
+        replace.* = entry;
+        return result;
+    }
+
+    fn wrapLines(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !Layout {
         var out = Layout{ .a = a, .metrics = .{ .ascent = 0, .descent = 0 }, .line_height = 0 };
         errdefer out.deinit();
         const limit = if (max_width > 0) max_width else std.math.inf(f32);
@@ -730,7 +775,51 @@ pub const Line = struct {
     stop_first: usize = 0,
     stop_end: usize = 0,
 };
+const LayoutKey = struct { spec: FontSpec, width: f32, wrap: Wrap, ellipsis: bool, sans: u16, mono: u16 };
+const CachedLayout = struct {
+    key: LayoutKey,
+    hash: u64,
+    text: []const u8,
+    used: u64,
+    canonical: Layout,
+    scratch: Layout,
+    leased: bool = false,
+    retired: bool = false,
+
+    fn evict(entry: *CachedLayout) void {
+        entry.retired = true;
+        if (entry.leased) return;
+        const a = entry.canonical.a;
+        entry.canonical.deinit();
+        entry.scratch.deinit();
+        a.free(entry.text);
+        a.destroy(entry);
+    }
+    fn take(entry: *CachedLayout, a: A) !Layout {
+        // Layout callers may adjust tracking, tab stops and glyph positions.
+        // Hand out a private reusable copy, preserving outstanding leases on eviction.
+        var copy: Layout = if (entry.leased)
+            .{ .a = a, .metrics = entry.canonical.metrics, .line_height = entry.canonical.line_height }
+        else
+            entry.scratch;
+        errdefer if (entry.leased) copy.deinit() else {
+            entry.scratch = copy;
+        };
+        inline for (.{ "cells", "lines", "stops" }) |field| {
+            const list = &@field(copy, field);
+            list.clearRetainingCapacity();
+            try list.appendSlice(copy.a, @field(entry.canonical, field).items);
+        }
+        if (!entry.leased) {
+            entry.leased = true;
+            copy.owner = entry;
+        }
+        return copy;
+    }
+};
+
 pub const Layout = struct {
+    owner: ?*CachedLayout = null,
     a: A,
     cells: std.ArrayList(Cell) = .empty,
     stops: std.ArrayList(Stop) = .empty,
@@ -738,6 +827,16 @@ pub const Layout = struct {
     metrics: Metrics,
     line_height: f32,
     pub fn deinit(l: *Layout) void {
+        if (l.owner) |entry| {
+            l.metrics = entry.canonical.metrics;
+            l.line_height = entry.canonical.line_height;
+            l.owner = null;
+            entry.scratch = l.*;
+            entry.leased = false;
+            if (entry.retired) entry.evict();
+            l.* = undefined;
+            return;
+        }
         l.cells.deinit(l.a);
         l.lines.deinit(l.a);
         l.stops.deinit(l.a);
@@ -994,4 +1093,23 @@ test "warm multi-span shaping reuses its buffers without allocating" {
     var replay = try e.shapeInline(&spans);
     defer replay.deinit();
     try std.testing.expect(original.data == replay.data and !counter.has_induced_failure);
+}
+
+test "warm wrapped layouts reuse storage and retain independent editable positions" {
+    const a = std.testing.allocator;
+    var e = try Engine.init(a);
+    defer e.deinit();
+    const bytes = "unchanged paragraph with several wrapped lines";
+    var first = try e.layoutLines(a, bytes, .{}, 80, .word, false);
+    const original = first.cells.items[0].x;
+    const address = first.cells.items.ptr;
+    first.cells.items[0].x += 12;
+    first.deinit();
+    var next = try e.layoutLines(std.testing.failing_allocator, bytes, .{}, 80, .word, false);
+    defer next.deinit();
+    try std.testing.expect(address == next.cells.items.ptr);
+    try std.testing.expectEqual(original, next.cells.items[0].x);
+    try std.testing.expect(next.lines.items.len > 1);
+    e.trimShapeCache();
+    try std.testing.expectEqual(original, next.cells.items[0].x);
 }

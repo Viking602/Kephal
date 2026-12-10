@@ -156,6 +156,7 @@ pub const BrowserPermissionReply = struct {
     tab_id: u64,
     request_id: u64,
     allow: bool,
+    persist: bool = false,
 };
 
 pub const VerificationCheck = struct {
@@ -192,6 +193,7 @@ pub const WorkspaceAction = union(enum) {
     github_merge_pr: i64,
     github_approve_pr: i64,
     github_close: git_github.ItemKey,
+    github_reopen_issue: i64,
     github_query: GitHubQuery,
     github_refresh: git_github.HubTab,
     github_select_pr: i64,
@@ -259,8 +261,18 @@ pub const WorkspaceState = struct {
     runs: []const protocol.Run = &.{},
     verification_checks: []const VerificationCheck = &.{},
     tasks: []const protocol.Task = &.{},
+    run_runtime: []const u8 = "",
     reviews: []const protocol.Review = &.{},
     launcher_open: bool = false,
+    panels: std.ArrayList(DockKey) = .empty,
+    dock_scroll: f32 = 0,
+    dock_bounds: w.Rect = .{},
+    dock_max_scroll: f32 = 0,
+    launcher_scroll: f32 = 0,
+    last_active: ?DockKey = null,
+    page_motion: PageMotion = .{},
+    focus_dock: ?u64 = null,
+    delegate_task: ?*const fn (?*anyopaque) void = null,
     expanded: bool = false,
     close_requested: bool = false,
     runs_scroll: f32 = 0,
@@ -278,6 +290,7 @@ pub const WorkspaceState = struct {
 
     /// Release workspace textures while the UI renderer is still alive.
     pub fn deinit(self: *WorkspaceState) void {
+        self.panels.deinit(self.files.allocator);
         self.browser.deinit();
         self.terminal.deinit();
         self.git.deinit();
@@ -288,7 +301,18 @@ pub const WorkspaceState = struct {
     /// Call before UiContext.platformEvent for a visible workspace. The
     /// browser consumes native key releases and full-fidelity mouse events.
     pub fn forwardNative(self: *WorkspaceState, c: *w.UiContext, event: @import("ui").platform.Event) bool {
-        return self.tab == .browser and self.browser.forwardNative(c, event, self.sink);
+        if (event == .scroll and event.scroll.dx != 0 and c.layout.focus_trap == null) {
+            const scroll = event.scroll;
+            if (self.dock_bounds.contains(.{ .x = ui.scene.number(scroll.at.x) / c.scale, .y = ui.scene.number(scroll.at.y) / c.scale })) {
+                const offset = std.math.clamp(self.dock_scroll + scroll.dx * 40, 0, self.dock_max_scroll);
+                if (offset != self.dock_scroll) {
+                    self.dock_scroll = offset;
+                    c.requestFrame();
+                }
+                return true;
+            }
+        }
+        return !self.launcher_open and self.tab == .browser and self.browser.forwardNative(c, event, self.sink);
     }
 };
 
@@ -300,80 +324,321 @@ pub const close_id = std.hash.Wyhash.hash(0, "workspace.close");
 const ws_reveal_id = std.hash.Wyhash.hash(0x776f726b, "ws.reveal");
 const ws_chrome_id = std.hash.Wyhash.hash(0x776f726b, "ws.chrome");
 
-const core_tabs = [_]struct { en: []const u8, zh: []const u8, icon: w.IconId }{
-    .{ .en = "Files", .zh = "文件", .icon = .folder_tree },
-    .{ .en = "Changes", .zh = "变更", .icon = .file_diff },
-    .{ .en = "Git log", .zh = "Git 记录", .icon = .git_branch },
-    .{ .en = "GitHub", .zh = "GitHub", .icon = .git_pr },
-    .{ .en = "Terminal", .zh = "终端", .icon = .terminal },
-    .{ .en = "Browser", .zh = "浏览器", .icon = .globe },
-};
+const DockKey = struct { tab: WorkspaceTab, browser_id: u64 = 0, issues: bool = false };
+const PageMotion = struct {
+    page: ?DockKey = null,
+    rank: u8 = 0,
+    since: f64 = 0,
+    direction: f32 = 0,
+    active: bool = false,
 
-const LauncherEntry = struct {
-    tab: WorkspaceTab,
-    en: []const u8,
-    zh: []const u8,
-    desc_en: []const u8,
-    desc_zh: []const u8,
-    icon: w.IconId,
+    fn apply(m: *PageMotion, c: *w.UiContext, s: *WorkspaceState, first: usize, clips: usize) void {
+        const page = activePanel(s);
+        const rank: u8 = if (s.launcher_open) 7 else switch (page.tab) {
+            .files => 0,
+            .changes => 1,
+            .runs => 2,
+            .handoffs => 3,
+            .browser => 4,
+            .github => if (page.issues) @as(u8, 6) else 5,
+            .terminal => 8,
+            .git_log => 9,
+        };
+        const same_page = if (m.page) |old| (std.meta.eql(old, page) or (old.tab == .browser and page.tab == .browser and old.browser_id == 0)) else false;
+        if (m.rank != rank or !same_page) {
+            m.active = m.page != null;
+            m.direction = if (rank < m.rank) -1 else 1;
+            m.since = c.now;
+        }
+        m.page = page;
+        m.rank = rank;
+        if (!m.active) return;
+        const t = if (c.paused() or c.instant_transition) 1 else std.math.clamp((c.now - m.since) / 0.210, 0, 1);
+        if (t >= 1) {
+            m.active = false;
+            return;
+        }
+        const k: f32 = @floatCast(@import("core").motion.Easing.sample(.easeOutCubic, t));
+        c.scene.applyPoseAndOpacity(first, clips, m.direction * (1 - k) * 16 * c.scale, 0, 1, 1, 0, 0, 0.2 + 0.8 * k);
+        c.animate();
+    }
 };
-
-const launcher_entries = [_]LauncherEntry{
-    .{ .tab = .runs, .en = "Background Runs & Checks", .zh = "后台运行与校验", .desc_en = "Inspect agent turns and verification checks", .desc_zh = "查看智能体运行状态与验证检查", .icon = .activity },
-    .{ .tab = .handoffs, .en = "Handoffs & Tasks", .zh = "任务移交与审查", .desc_en = "Cross-session task handoffs and review findings", .desc_zh = "跨会话委派任务、流水线进度与审查发现", .icon = .git_fork },
-    .{ .tab = .files, .en = "File Explorer", .zh = "文件浏览器", .desc_en = "Browse files, edit code, and preview Markdown", .desc_zh = "浏览文件、编辑代码与预览 Markdown", .icon = .folder_tree },
-    .{ .tab = .changes, .en = "Changes & Diff", .zh = "变更与差异", .desc_en = "Inspect working tree diffs in unified or split view", .desc_zh = "在统一或分栏视图中检查工作区差异", .icon = .file_diff },
-    .{ .tab = .git_log, .en = "Git Topology & Ops", .zh = "Git 拓扑与操作", .desc_en = "Branch lanes, commit graph and 14 Git operations", .desc_zh = "多分支提交拓扑图与 14 项 Git 操作", .icon = .git_branch },
-    .{ .tab = .github, .en = "GitHub PRs & Issues", .zh = "GitHub PR 与议题", .desc_en = "Review PRs, CI logs, agent fixes and issues", .desc_zh = "审查 PR、CI 日志、一键修复与议题", .icon = .git_pr },
-    .{ .tab = .terminal, .en = "Session Terminal", .zh = "会话终端", .desc_en = "Integrated Ghostty VT terminal with split panes", .desc_zh = "内置 Ghostty VT 终端与分屏控制", .icon = .terminal },
-    .{ .tab = .browser, .en = "Built-in Browser", .zh = "内置浏览器", .desc_en = "Preview local dev servers and web pages", .desc_zh = "预览本地开发服务与网页", .icon = .globe },
+const Entry = struct { key: DockKey, short: []const u8, zh_short: []const u8, en: []const u8, zh: []const u8, desc: []const u8, zh_desc: []const u8, icon: w.IconId };
+const entries = [_]Entry{
+    .{ .key = .{ .tab = .files }, .short = "Files", .zh_short = "文件", .en = "File explorer", .zh = "文件浏览器", .desc = "Browse files, edit code, and preview Markdown", .zh_desc = "浏览文件、编辑代码和预览 Markdown", .icon = .folder },
+    .{ .key = .{ .tab = .changes }, .short = "Changes", .zh_short = "变更", .en = "Review & diff", .zh = "审查与差异", .desc = "Inspect working tree diffs and review changes", .zh_desc = "查看工作区差异并审查变更", .icon = .file_diff },
+    .{ .key = .{ .tab = .github }, .short = "PR", .zh_short = "PR", .en = "Pull Requests", .zh = "拉取请求", .desc = "Review PRs, replies, CI monitor & repair, and merge", .zh_desc = "审查、回复与合并拉取请求", .icon = .git_pr },
+    .{ .key = .{ .tab = .github, .issues = true }, .short = "Issues", .zh_short = "议题", .en = "Issues", .zh = "议题", .desc = "Browse, reply to, and dispatch GitHub Issues to Agent", .zh_desc = "查看、回复或委派 GitHub 议题", .icon = .alert_triangle },
+    .{ .key = .{ .tab = .browser }, .short = "Browser", .zh_short = "浏览器", .en = "Browser", .zh = "浏览器", .desc = "Preview local dev servers and web pages", .zh_desc = "预览本地开发服务和网页", .icon = .globe },
+    .{ .key = .{ .tab = .runs }, .short = "Runs", .zh_short = "运行", .en = "Background runs", .zh = "后台运行", .desc = "Inspect agent turns and verification checks", .zh_desc = "查看智能体回合与验证检查", .icon = .activity },
+    .{ .key = .{ .tab = .handoffs }, .short = "Handoffs", .zh_short = "移交", .en = "Handoffs", .zh = "任务移交", .desc = "Inspect delegated tasks and handoffs", .zh_desc = "查看委派的任务与移交", .icon = .git_fork },
+    .{ .key = .{ .tab = .terminal }, .short = "Terminal", .zh_short = "终端", .en = "Terminal", .zh = "终端", .desc = "Open integrated session terminal in right panel", .zh_desc = "打开内置会话终端", .icon = .terminal },
+    .{ .key = .{ .tab = .git_log }, .short = "Git log", .zh_short = "Git 记录", .en = "Git log", .zh = "Git 记录", .desc = "Inspect branches and commit history", .zh_desc = "查看分支与提交历史", .icon = .git_branch },
 };
-
-fn launcherItemCount(state: *const WorkspaceState, tab: WorkspaceTab) usize {
-    return switch (tab) {
-        .runs => state.runs.len + state.verification_checks.len,
-        .handoffs => state.tasks.len,
-        .changes => state.files.changes.len,
-        .github => state.git.pull_requests.len + state.git.issues.len,
-        .browser => state.browser.tabs.len,
-        else => 0,
+fn activePanel(s: *WorkspaceState) DockKey {
+    return .{ .tab = s.tab, .browser_id = if (s.tab == .browser) s.browser.active().snapshot.tab_id else 0, .issues = s.tab == .github and s.git.hub_tab == .issues };
+}
+fn ensurePanel(s: *WorkspaceState, key: DockKey) !void {
+    for (s.panels.items) |item| if (std.meta.eql(item, key)) return;
+    try s.panels.append(s.files.allocator, key);
+}
+fn selectPanel(c: *w.UiContext, s: *WorkspaceState, key: DockKey) void {
+    s.tab = key.tab;
+    s.launcher_open = false;
+    if (key.tab == .browser and key.browser_id != 0) s.browser.select(c, key.browser_id, s.sink);
+    if (key.tab == .github) {
+        const target: git_github.HubTab = if (key.issues) .issues else .pull_requests;
+        if (target != s.git.hub_tab) {
+            s.git.selected_item = null;
+            s.git.hub_tab = target;
+            s.git.hub_list.scrollTo(0);
+            s.sink.emit(.{ .github_refresh = target });
+        }
+    }
+    c.requestFrame();
+}
+const DockIndicator = struct {
+    text: []const u8 = "",
+    dot: ?w.Color = null,
+    width: f32 = 0,
+    fn make(c: *w.UiContext, s: *const WorkspaceState, key: DockKey, launcher: bool) !DockIndicator {
+        const n = switch (key.tab) {
+            .changes => if (s.files.changes.len > 0) s.files.changes.len else s.files.diff.counts.len,
+            .handoffs => s.tasks.len,
+            .github => if (key.issues) s.git.issues.len else if (launcher) s.git.pull_requests.len else 0,
+            else => 0,
+        };
+        if (n > 0) {
+            const text = try std.fmt.allocPrint(c.temp(), "{d}", .{n});
+            const size = try c.text.measure(text, .{ .px = 10.5 * c.scale, .mono = true, .weight = if (launcher) w.numericWeight(600) else .regular }, 0);
+            return .{ .text = text, .width = size.width / c.scale + if (launcher) @as(f32, 11) else 0 };
+        }
+        if (!launcher and key.tab == .terminal and s.terminal.terminal != null and !s.terminal.exited) return .{ .dot = c.palette.success, .width = 5 };
+        if (!launcher and key.tab == .github and !key.issues) {
+            const status = if (s.git.pr_detail) |pr| pr.CheckSummary else "";
+            const col = if (std.mem.eql(u8, status, "fail")) c.palette.danger else if (std.mem.eql(u8, status, "pending")) c.palette.warning else if (std.mem.eql(u8, status, "pass")) c.palette.success else if ((status.len > 0 and !std.mem.eql(u8, status, "none")) or s.git.watched_prs.count() != 0) c.palette.accent else return .{};
+            return .{ .dot = col, .width = 5 };
+        }
+        return .{};
+    }
+    fn paint(b: DockIndicator, c: *w.UiContext, x: f32, cy: f32, launcher: bool) !void {
+        if (b.dot) |ink| return c.box(w.rect(x, cy - 2.5, 5, 5), 2.5, ink);
+        if (b.text.len == 0) return;
+        const r = w.rect(x, cy - 7.5, b.width, 15);
+        if (launcher) try c.box(r, 7.5, ui.theme.withAlpha(c.palette.accent_surface, 0.85));
+        try c.labelStyled(r, b.text, .{ .px = 10.5, .mono = true, .weight = if (launcher) w.numericWeight(600) else .regular, .align_x = .center, .color = if (launcher) c.palette.accent else c.palette.text_subtle });
+    }
+};
+fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
+    const clip = c.layer.clip;
+    c.layer.clip = clip.intersect(r);
+    defer c.layer.clip = clip;
+    try c.scene.pushClip(c.pixels(r), 0);
+    defer c.scene.popClip() catch unreachable;
+    const width = @min(440, @max(0, r.w - 52));
+    const x = r.x + (r.w - width) / 2;
+    const wheel = c.layer.wheel;
+    c.layer.wheel = launcher_menu_id;
+    defer c.layer.wheel = wheel;
+    try c.region(launcher_menu_id, r, false, .default);
+    for (c.events.items) |e| if (e.target == launcher_menu_id and e.input == .scroll) {
+        s.launcher_scroll += e.input.scroll.dy;
     };
+    var description = try c.text.layoutLines(c.temp(), tr(s.language, "Work alongside your main thread — inspect files, review PRs, track issues, or preview pages.", "浏览文件、审查 PR、跟踪议题或预览网页。"), .{ .px = 12.5 * c.scale }, @max(1, (width - 12) * c.scale), .word, false);
+    defer description.deinit();
+    description.line_height = 18.75 * c.scale;
+    s.launcher_scroll = std.math.clamp(s.launcher_scroll, 0, @max(0, (76 - 42) + 76 + 18.75 * ui.scene.number(description.lines.items.len) + entries.len * 54 + 36 - r.h));
+    var y = r.y + (76 - 42) - s.launcher_scroll;
+    try c.labelWeight(w.rect(x + 6, y, width - 12, 16), tr(s.language, "Right panel", "右侧面板"), 11.5, w.numericWeight(540), c.palette.text_subtle, false);
+    var heading = try c.text.layoutLines(c.temp(), tr(s.language, "Add panel", "添加面板"), .{ .px = 21 * c.scale, .weight = w.numericWeight(650) }, (width - 12) * c.scale, .none, true);
+    defer heading.deinit();
+    var previous_cluster: ?usize = null;
+    var tracking: f32 = 0;
+    for (heading.cells.items) |*cell| {
+        if (previous_cluster != null and previous_cluster != cell.start) tracking -= 0.35 * c.scale;
+        cell.x += tracking;
+        previous_cluster = cell.start;
+    }
+    try heading.emitGlyphs(c.scene, (x + 6) * c.scale, (y + 21 + 14) * c.scale - heading.line_height / 2, c.palette.text);
+    try description.emitGlyphs(c.scene, (x + 6) * c.scale, (y + 54) * c.scale, c.palette.text_muted);
+    y += 54 + 18.75 * ui.scene.number(description.lines.items.len) + 22;
+    for (c.events.items) |event| if (event.input == .key and !event.input.key.mods.primary() and !event.input.key.mods.alt and c.layout.focus_trap == null) {
+        const index: usize = switch (@backingInt(event.input.key.code)) {
+            'F' => 0,
+            'D' => 1,
+            'P' => 2,
+            'I' => 3,
+            'B' => 4,
+            'R' => 5,
+            'H' => 6,
+            'T' => 7,
+            else => continue,
+        };
+        selectPanel(c, s, entries[index].key);
+        if (entries[index].key.tab == .browser) s.sink.emit(.browser_new_tab);
+        return;
+    };
+    var hover_rect: ?w.Rect = null;
+    for (0..entries.len) |index| {
+        const id = w.childId(launcher_menu_id, index);
+        const row = w.rect(x, y + ui.scene.number(index) * 54, width, 54);
+        if ((c.hovered == id or (c.focus_visible and c.layout.focused == id)) and !row.intersect(r).isEmpty()) {
+            hover_rect = row;
+            break;
+        }
+    }
+    const highlight = try c.slidingHighlight(w.childId(launcher_menu_id, 99), hover_rect, c.focus_visible);
+    if (highlight.alpha > 0) try c.box(highlight.r, 11, ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * highlight.alpha));
+    for (entries, 0..) |entry, i| {
+        const row = w.rect(x, y, width, 54);
+        y += 54;
+        if (row.intersect(r).isEmpty()) continue;
+        const hit = try c.control(w.childId(launcher_menu_id, i), row, true);
+        const open = for (s.panels.items) |panel| {
+            if (panel.tab == entry.key.tab and panel.issues == entry.key.issues) break true;
+        } else false;
+        const tail = row.right() - 12;
+        try c.icon(.chevron_right, w.rect(tail - 12.5, row.y + 20.75, 12.5, 12.5), c.palette.text_subtle);
+        if (i < 8) {
+            const hint = w.rect(tail - 47.5, row.y + 16, 22, 22);
+            try c.border(hint, 6, c.palette.surface, c.palette.border_subtle, 1);
+            try c.labelStyled(hint, "FDPIBRHT"[i..][0..1], .{ .px = 10.5, .weight = w.numericWeight(600), .mono = true, .align_x = .center, .color = c.palette.text_muted });
+        }
+        try c.icon(entry.icon, w.rect(x + 15, row.y + 19, 16, 16), if (hit.hovered) c.palette.accent else if (open) c.palette.text else c.palette.icon_muted);
+        const title = tr(s.language, entry.en, entry.zh);
+        const text_w = @max(0, width - 119);
+        try c.labelStyled(w.rect(x + 47, row.y + 9, text_w, row.h - 35), title, .{ .px = 13.5, .weight = w.numericWeight(560), .color = c.palette.text, .ellipsis = true });
+        const badge = try DockIndicator.make(c, s, entry.key, true);
+        if (open or badge.width > 0) {
+            var after = (try c.text.measure(title, .{ .px = 13.5 * c.scale, .weight = w.numericWeight(560) }, 0)).width / c.scale + 6;
+            if (open and after + 5.5 <= text_w) {
+                try c.box(w.rect(x + 47 + after, row.y + 15.75, 5.5, 5.5), 3, c.palette.accent);
+                after += 11.5;
+            }
+            if (after + badge.width <= text_w) try badge.paint(c, x + 47 + after, row.y + 18.5, true);
+        }
+        try c.labelStyled(w.rect(x + 47, row.y + 29, text_w, 16), tr(s.language, entry.desc, entry.zh_desc), .{ .px = 11.5, .color = c.palette.text_subtle, .ellipsis = true });
+        if (hit.clicked) {
+            selectPanel(c, s, entry.key);
+            if (entry.key.tab == .browser) s.sink.emit(.browser_new_tab);
+        }
+    }
 }
 
-fn paintLauncherPopover(c: *w.UiContext, r: w.Rect) !void {
-    const state: *WorkspaceState = @ptrCast(@alignCast(c.user_data.?));
-    const p = c.palette;
-    const inner = r.inset(.all(8));
-    try c.labelWeight(w.rect(inner.x + 6, inner.y, inner.w - 12, 24), tr(state.language, "Workspace Panels", "工作区面板"), 13, .semibold, p.text, false);
-    var y = inner.y + 28;
-    for (launcher_entries, 0..) |entry, i| {
-        const row = w.rect(inner.x, y, inner.w, 42);
-        const id = w.childId(launcher_menu_id, i);
-        const hit = try c.control(id, row, true);
-        const selected = state.tab == entry.tab;
-        if (selected) {
-            try c.box(row, 8, p.accent_surface);
-        } else if (hit.hovered) {
-            try c.box(row, 8, p.surface_hover);
-        }
-        try c.icon(entry.icon, w.rect(row.x + 10, row.y + 13, 16, 16), if (selected) p.accent else p.icon_muted);
-        const count = launcherItemCount(state, entry.tab);
-        var badge_w: f32 = 0;
-        if (count > 0) {
-            var buf: [16]u8 = undefined;
-            const cs = try std.fmt.bufPrint(&buf, "{d}", .{count});
-            badge_w = ui.scene.number(cs.len) * 7 + 14;
-            try w.badge(c, w.rect(row.right() - badge_w - 6, row.y + 12, badge_w, 18), cs, if (selected) .accent else .neutral);
-        }
-        try c.labelWeight(w.rect(row.x + 34, row.y + 3, row.w - 44 - badge_w, 18), tr(state.language, entry.en, entry.zh), 12.5, .medium, p.text, false);
-        try c.label(w.rect(row.x + 34, row.y + 21, row.w - 44 - badge_w, 16), tr(state.language, entry.desc_en, entry.desc_zh), 11, p.text_muted, false);
-        if (hit.clicked) {
-            state.tab = entry.tab;
-            state.launcher_open = false;
-            c.requestFrame();
-        }
-        y += 44;
+fn dockTabId(key: DockKey) u64 {
+    return if (key.browser_id != 0) browser_view.tabId(key.browser_id) else w.childId(tabs_id, if (key.issues) 8 else @as(usize, @backingInt(key.tab)));
+}
+fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
+    const selected = activePanel(s);
+    var i: usize = 0;
+    while (i < s.panels.items.len) {
+        const key = s.panels.items[i];
+        if (key.tab == .browser and key.browser_id == 0 and s.browser.tabs.len != 0) {
+            s.panels.items[i].browser_id = s.browser.tabs[0].snapshot.tab_id;
+            i += 1;
+        } else if (key.tab == .browser and key.browser_id != 0 and s.browser.record(key.browser_id) == null) {
+            _ = s.panels.orderedRemove(i);
+        } else i += 1;
     }
+    if (!s.launcher_open and s.tab != .git_log) try ensurePanel(s, selected);
+    for (s.browser.tabs) |tab| try ensurePanel(s, .{ .tab = .browser, .browser_id = tab.snapshot.tab_id });
+    // Pinning reorders browser slots while preserving neighboring tool panels.
+    if (s.browser.tabs.len > 1) {
+        var browsers: std.ArrayList(DockKey) = .empty;
+        for ([_]bool{ true, false }) |pinned| for (s.panels.items) |key| {
+            if (key.browser_id != 0) if (s.browser.record(key.browser_id)) |tab| {
+                if (tab.pinned == pinned) try browsers.append(c.temp(), key);
+            };
+        };
+        var n: usize = 0;
+        for (s.panels.items) |*key| if (key.browser_id != 0) {
+            key.* = browsers.items[n];
+            n += 1;
+        };
+    }
+    const clip = c.layer.clip;
+    const wheel = c.layer.wheel;
+    defer {
+        c.layer.clip = clip;
+        c.layer.wheel = wheel;
+    }
+    c.layer.clip = clip.intersect(track);
+    c.layer.wheel = tabs_id;
+    try c.region(tabs_id, track, false, .default);
+    try c.scene.pushClip(c.pixels(track), 0);
+    defer c.scene.popClip() catch unreachable;
+    for (c.events.items) |e| if (e.target == tabs_id and e.input == .scroll) {
+        s.dock_scroll = @max(0, s.dock_scroll + e.input.scroll.dy);
+    };
+    var pos: f32 = 0;
+    var close: ?usize = null;
+    const previous = s.last_active;
+    s.last_active = selected;
+    const TabLayout = struct { entry: Entry, label: []const u8, width: f32, label_w: f32, badge: DockIndicator };
+    const measured_tabs = try c.temp().alloc(TabLayout, s.panels.items.len);
+    for (s.panels.items, measured_tabs) |key, *tab_layout| {
+        const entry = for (entries) |entry| {
+            if (entry.key.tab == key.tab and entry.key.issues == key.issues) break entry;
+        } else unreachable;
+        const browser = if (key.tab == .browser) s.browser.record(key.browser_id) else null;
+        const label = if (browser) |tab| (if (tab.snapshot.title.len != 0) tab.snapshot.title else tr(s.language, "New tab", "新标签页")) else tr(s.language, entry.short, entry.zh_short);
+        const measured = (try c.text.measure(label, .{ .px = 12 * c.scale, .weight = .medium }, 0)).width / c.scale;
+        const pin_w: f32 = if (browser != null and browser.?.pinned) 16 else 0;
+        const label_w = if (browser != null) @min(128, measured) else measured;
+        const badge = try DockIndicator.make(c, s, key, false);
+        const width = 7 + 12.5 + 6 + pin_w + label_w + if (badge.width > 0) badge.width + 6 + 3 + 20 + 4 else 3 + 20 + 4;
+        tab_layout.* = .{ .entry = entry, .label = label, .width = width, .label_w = label_w, .badge = badge };
+        if (!s.launcher_open and std.meta.eql(key, selected) and (previous == null or !std.meta.eql(previous.?, selected))) {
+            s.dock_scroll = std.math.clamp(s.dock_scroll, @max(0, pos + width - track.w), @max(pos, pos + width - track.w));
+        }
+        pos += width + 4;
+    }
+    s.dock_bounds = track.intersect(c.layer.clip);
+    s.dock_max_scroll = @max(0, pos - 4 - track.w);
+    s.dock_scroll = std.math.clamp(s.dock_scroll, 0, s.dock_max_scroll);
+    pos = 0;
+    for (s.panels.items, measured_tabs, 0..) |key, layout, index| {
+        const active = !s.launcher_open and std.meta.eql(key, selected);
+        const tile = w.rect(track.x + pos - s.dock_scroll, track.y + 2, layout.width, 28);
+        pos += layout.width + 4;
+        const browser = if (key.tab == .browser) s.browser.record(key.browser_id) else null;
+        const id = dockTabId(key);
+        const hit = try c.control(id, tile.inset(.{ .right = 24 }), true);
+        if (s.focus_dock == id and c.layout.setFocus(id)) s.focus_dock = null;
+        if (hit.clicked) selectPanel(c, s, key);
+        for (c.events.items) |ev| if (ev.target == id and ev.input == .key) {
+            const next = switch (ev.input.key.code) {
+                .left => (index + s.panels.items.len - 1) % s.panels.items.len,
+                .right => (index + 1) % s.panels.items.len,
+                else => continue,
+            };
+            s.focus_dock = dockTabId(s.panels.items[next]);
+            selectPanel(c, s, s.panels.items[next]);
+        };
+        if (tile.intersect(track).isEmpty()) continue;
+        if (active or hit.hovered) try c.box(tile, 7, if (active) c.palette.sidebar_row_selected else c.palette.surface_hover);
+        if (active) try c.box(w.rect(tile.x, tile.bottom() - 1, tile.w, 1), 0.5, ui.theme.withAlpha(c.palette.accent, 0.65));
+        const icon = w.rect(tile.x + 7, tile.y + 7.75, 12.5, 12.5);
+        if (browser) |record| try browser_view.paintFavicon(c, &s.browser, record, icon) else try c.icon(layout.entry.icon, icon, if (active) c.palette.accent else c.palette.icon_muted);
+        const pin_w: f32 = if (browser != null and browser.?.pinned) 16 else 0;
+        if (pin_w != 0) try c.icon(.pin, w.rect(icon.right() + 6, tile.y + 9, 10, 10), c.palette.icon_muted);
+        const title_x = icon.right() + 6 + pin_w;
+        try c.labelStyled(w.rect(title_x, tile.y, layout.label_w + 0.5, 28), layout.label, .{ .px = 12, .weight = w.numericWeight(500), .color = if (active or hit.hovered) c.palette.text else c.palette.text_muted });
+        try layout.badge.paint(c, title_x + layout.label_w + 6, tile.y + 14, false);
+        const cr = w.rect(tile.right() - 24, tile.y + 4, 20, 20);
+        const ch = try c.control(if (browser != null) browser_view.closeId(key.browser_id) else w.childId(id, 99), cr, true);
+        if (active or hit.hovered or ch.hovered) try c.icon(.x, cr.inset(.all(5)), c.palette.icon_muted);
+        if (ch.clicked) close = index;
+    }
+    if (close) |idx| {
+        const key = s.panels.orderedRemove(idx);
+        if (key.browser_id != 0) s.sink.emit(.{ .browser_close_tab = key.browser_id });
+        if (std.meta.eql(key, selected)) {
+            if (s.panels.items.len != 0) selectPanel(c, s, s.panels.items[@min(idx, s.panels.items.len - 1)]) else s.launcher_open = true;
+        }
+        c.requestFrame();
+    }
+    return std.math.clamp(pos - 4, 0, track.w);
 }
 
 fn dockIconButton(c: *w.UiContext, id: u64, r: w.Rect, icon: w.IconId, active: bool, tooltip: []const u8) !w.Interaction {
@@ -416,89 +681,23 @@ fn navigation(c: *w.UiContext, r: w.Rect, state: *WorkspaceState, on_glass: bool
     const show_chrome = r.w >= 200;
     const show_launcher = r.w >= 140;
     const chrome_w: f32 = if (show_chrome) btn_sz * 2 + btn_gap + 6 else 0;
-    const launcher_w: f32 = if (show_launcher) btn_sz + 4 else 0;
+    const launcher_w: f32 = if (show_launcher) btn_sz + 6 else 0;
     const strip_x = r.x + pad_x;
     const strip_w = @max(0, r.w - pad_x * 2 - chrome_w - launcher_w);
-    const width = strip_w / core_tabs.len;
-    const tile_h = @min(@as(f32, 28), @max(0, r.h - 4));
-    const tile_y = r.y + (r.h - tile_h) / 2;
-
-    var tiles: [core_tabs.len]w.Rect = undefined;
-    var widths: [core_tabs.len]f32 = undefined;
-    var widest: f32 = 0;
-    for (core_tabs, &tiles, &widths, 0..) |tab, *tile, *text_width, i| {
-        const selected = i == @backingInt(state.tab);
-        text_width.* = (try c.text.measure(tr(state.language, tab.en, tab.zh), .{ .px = 12.5 * c.scale, .weight = if (selected) .semibold else .medium }, 0)).width / c.scale;
-        widest = @max(widest, text_width.*);
-        tile.* = w.rect(strip_x + ui.scene.number(i) * width, tile_y, width, tile_h).inset(.symmetric(1.5, 0));
-        const id = w.childId(tabs_id, i);
-        if ((try c.control(id, tile.*, true)).clicked) state.tab = @fromBackingInt(@intCast(i));
-        for (c.events.items) |event| if (event.target == id and event.input == .key) {
-            const next = switch (event.input.key.code) {
-                .left => (i + core_tabs.len - 1) % core_tabs.len,
-                .right => (i + 1) % core_tabs.len,
-                else => continue,
-            };
-            state.tab = @fromBackingInt(@intCast(next));
-            _ = c.layout.setFocus(w.childId(tabs_id, next));
-        };
-    }
-
-    // Horizontal elastic active tab pill + 1px bottom accent bar (accent@0.65).
-    const active_idx = @backingInt(state.tab);
-    if (active_idx < core_tabs.len and !tiles[active_idx].isEmpty()) {
-        const pill = try c.elasticPill(tabs_id, tiles[active_idx], true, 0.15, c.focus_visible);
-        try ui.glass.paintLiquidActivePill(c, pill, 7.5, 1);
-        const bar_inset = @min(@as(f32, 6), pill.w * 0.15);
-        const bar_w = @max(0, pill.w - bar_inset * 2);
-        if (bar_w > 4) {
-            try c.box(w.rect(pill.x + bar_inset, pill.bottom() - 1, bar_w, 1), 0.5, ui.theme.withAlpha(p.accent, 0.65));
-        }
-    }
-
-    const show_label = tiles[0].w >= widest + 4;
-    const show_icon = !show_label or tiles[0].w >= widest + 27;
-    for (core_tabs, tiles, widths, 0..) |tab, tile, text_width, i| {
-        const id = w.childId(tabs_id, i);
-        const selected = i == active_idx;
-        if (!selected and c.hovered == id) try c.box(tile, 7.5, p.surface_hover);
-        if (c.focus_visible and c.layout.focused == id) try c.border(tile, 7.5, .{ 0, 0, 0, 0 }, p.focus, 1);
-        const label = tr(state.language, tab.en, tab.zh);
-        const ink = if (selected) p.accent else p.text_muted;
-        if (show_icon) {
-            const icon_sz: f32 = 15;
-            const x = tile.x + (tile.w - icon_sz - (if (show_label) text_width + 5 else 0)) / 2;
-            try c.icon(tab.icon, w.rect(x, tile.y + (tile.h - icon_sz) / 2, icon_sz, icon_sz), ink);
-        }
-        if (show_label) {
-            const label_area = if (show_icon) tile.inset(.{ .left = 20 }) else tile;
-            try c.labelWeight(label_area, label, 12.5, if (selected) .semibold else .medium, ink, true);
-        } else if (c.hovered == id) {
-            const elapsed = c.now - c.hover_since;
-            if (elapsed >= 0.5) try w.tooltip(c, tile, label) else c.scheduleWake(0.5 - elapsed);
-        }
-    }
-
+    const occupied = try dockTrack(c, w.rect(strip_x, r.y + (r.h - 32) / 2, strip_w, 32), state);
     if (show_launcher) {
-        const anchor = w.rect(strip_x + strip_w + 4, btn_y, btn_sz, btn_sz);
-        const extra_active = state.tab == .runs or state.tab == .handoffs;
+        const anchor = w.rect(strip_x + occupied + 6, btn_y, btn_sz, btn_sz);
         const btn = try dockIconButton(
             c,
             launcher_id,
             anchor,
             .plus,
-            state.launcher_open or extra_active,
-            tr(state.language, "More workspace panels (Runs, Checks, Handoffs)", "更多工作区面板（运行、校验、任务移交）"),
+            state.launcher_open,
+            tr(state.language, "Add panel", "添加面板"),
         );
         if (btn.clicked) {
             state.launcher_open = !state.launcher_open;
             c.requestFrame();
-        }
-        if (state.launcher_open) {
-            const prev_ud = c.user_data;
-            c.user_data = state;
-            defer c.user_data = prev_ud;
-            _ = try w.popover(c, launcher_menu_id, anchor, .{ .w = 310, .h = 44 * launcher_entries.len + 44 }, &state.launcher_open, paintLauncherPopover);
         }
     }
 
@@ -553,23 +752,65 @@ fn taskStageIndex(state_name: []const u8) i32 {
     return -1;
 }
 
+// Go formats the run's RFC 3339 instant in the operating system's local zone.
+const LocalCalendar = extern struct {
+    sec: c_int,
+    min: c_int,
+    hour: c_int,
+    day: c_int,
+    month: c_int,
+    year: c_int,
+    weekday: c_int,
+    yearday: c_int,
+    dst: c_int,
+    offset: c_long,
+    zone: ?[*:0]const u8,
+    extern "c" fn _localtime64_s(out: *LocalCalendar, stamp: *const i64) c_int;
+    extern "c" fn localtime_r(stamp: *const std.c.time_t, out: *LocalCalendar) ?*LocalCalendar;
+};
+fn runClock(stamp: []const u8, buf: *[5]u8) []const u8 {
+    if (stamp.len < 19 or stamp[4] != '-' or stamp[7] != '-' or stamp[10] != 'T' or stamp[13] != ':' or stamp[16] != ':') return stamp;
+    const fallback = stamp[11..16];
+    const year = std.fmt.parseUnsigned(u16, stamp[0..4], 10) catch return fallback;
+    const month = std.fmt.parseUnsigned(u8, stamp[5..7], 10) catch return fallback;
+    const day = std.fmt.parseUnsigned(u8, stamp[8..10], 10) catch return fallback;
+    const hour = std.fmt.parseUnsigned(u8, stamp[11..13], 10) catch return fallback;
+    const minute = std.fmt.parseUnsigned(u8, stamp[14..16], 10) catch return fallback;
+    const second = std.fmt.parseUnsigned(u8, stamp[17..19], 10) catch return fallback;
+    if (month < 1 or month > 12 or day < 1 or day > 31 or hour >= 24 or minute >= 60 or second > 60) return fallback;
+    const y = @as(i64, year) - @intFromBool(month <= 2);
+    const m = @as(i64, month) + @as(i64, if (month <= 2) 9 else -3);
+    const days = 365 * y + @divFloor(y, 4) - @divFloor(y, 100) + @divFloor(y, 400) + @divFloor(153 * m + 2, 5) + day - 719469;
+    var instant = days * 86400 + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + second;
+    if (!std.mem.endsWith(u8, stamp, "Z")) {
+        const off = stamp[stamp.len - 6 ..];
+        if ((off[0] != '+' and off[0] != '-') or off[3] != ':') return fallback;
+        const hh = std.fmt.parseUnsigned(u8, off[1..3], 10) catch return fallback;
+        const mm = std.fmt.parseUnsigned(u8, off[4..], 10) catch return fallback;
+        if (hh >= 24 or mm >= 60) return fallback;
+        const delta = @as(i64, hh) * 3600 + @as(i64, mm) * 60;
+        instant += if (off[0] == '+') -delta else delta;
+    }
+    var t: LocalCalendar = undefined;
+    if (@import("builtin").os.tag == .windows) {
+        if (LocalCalendar._localtime64_s(&t, &instant) != 0) return fallback;
+    } else {
+        const raw = std.math.cast(std.c.time_t, instant) orelse return fallback;
+        _ = LocalCalendar.localtime_r(&raw, &t) orelse return fallback;
+    }
+    return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(t.hour)), @as(u8, @intCast(t.min)) }) catch fallback;
+}
+test "run clocks normalize offsets across midnight before applying the local time zone" {
+    var a: [5]u8 = undefined;
+    var b: [5]u8 = undefined;
+    try std.testing.expectEqualStrings(runClock("2026-12-09T23:45:35Z", &a), runClock("2026-12-10T05:15:35.501+05:30", &b));
+}
+
 fn paintRunsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
     const p = c.palette;
     const lang = state.language;
     try c.box(r, 0, p.canvas);
-    const hdr = w.rect(r.x, r.y, r.w, 40);
-    try c.box(hdr, 0, ui.theme.withAlpha(p.toolbar, 0.65));
-    try c.box(w.rect(hdr.x, hdr.bottom() - 1, hdr.w, 1), 0, p.border_subtle);
-    try c.icon(.activity, w.rect(hdr.x + 12, hdr.y + 11, 18, 18), p.accent);
-    const title = try std.fmt.allocPrint(c.temp(), "{s} ({d}) · {s} ({d})", .{
-        tr(lang, "Background Runs", "后台运行"),
-        state.runs.len,
-        tr(lang, "Checks", "校验"),
-        state.verification_checks.len,
-    });
-    try c.labelWeight(w.rect(hdr.x + 36, hdr.y, hdr.w - 48, hdr.h), title, 13.5, .semibold, p.text, false);
-
-    const body = w.rect(r.x, hdr.bottom(), r.w, @max(0, r.bottom() - hdr.bottom()));
+    const body = r;
     if (body.isEmpty()) return;
     if (state.runs.len == 0 and state.verification_checks.len == 0) {
         _ = try w.emptyState(c, body, .activity, tr(lang, "No background runs or checks", "暂无后台运行或校验"), tr(lang, "Active turns and verification results appear here.", "运行中的智能体回合与验证结果将显示在此处。"), "");
@@ -591,49 +832,41 @@ fn paintRunsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
     try c.scene.pushClip(c.pixels(body), 0);
     defer c.scene.popClip() catch unreachable;
 
-    const inner = body.inset(.all(12));
+    const inner = body.inset(.symmetric(12, 10));
     var y = inner.y - state.runs_scroll;
     const start_y = y;
 
-    // Background Runs section
-    try c.labelWeight(w.rect(inner.x, y, inner.w, 22), tr(lang, "Background Runs", "后台运行摘要"), 13, .semibold, p.text, false);
-    y += 26;
     if (state.runs.len == 0) {
         try c.label(w.rect(inner.x + 4, y, inner.w - 8, 22), tr(lang, "No recent runs.", "暂无运行记录。"), 12, p.text_muted, false);
         y += 28;
     } else {
         for (state.runs, 0..) |run, idx| {
-            const card = w.rect(inner.x, y, inner.w, 72);
-            if (!card.intersect(body).isEmpty()) {
-                try c.border(card, 10, p.panel_opaque, p.border_subtle, 1);
-                const tone = runTone(run.State);
-                try w.badge(c, w.rect(card.x + 10, card.y + 10, 78, 20), if (run.State.len > 0) run.State else "idle", tone);
-                const heading = if (run.Kind.len > 0) run.Kind else run.ID;
-                try c.labelWeight(w.rect(card.x + 96, card.y + 8, @max(0, card.w - 230), 22), heading, 13, .semibold, p.text, false);
-                const detail = if (run.Detail.len > 0) run.Detail else run.Input;
-                try c.label(w.rect(card.x + 10, card.y + 38, card.w - 20, 22), if (detail.len > 0) detail else run.ID, 12, p.text_muted, false);
-                const active = std.ascii.eqlIgnoreCase(run.State, "running") or std.ascii.eqlIgnoreCase(run.State, "queued") or std.ascii.eqlIgnoreCase(run.State, "dispatching");
-                if (active) {
-                    const cancel_r = w.rect(card.right() - 74, card.y + 8, 64, 24);
-                    if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.run.cancel"), idx), cancel_r, .{ .variant = .danger, .label = tr(lang, "Stop", "停止") })).clicked)
-                        state.sink.emit(.{ .cancel_run = run.ID });
-                } else {
-                    const insp_r = w.rect(card.right() - 78, card.y + 8, 68, 24);
-                    if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.run.inspect"), idx), insp_r, .{ .variant = .subtle, .label = tr(lang, "Inspect", "查看") })).clicked)
-                        state.sink.emit(.{ .inspect_run = run.ID });
-                }
-            }
-            y += 80;
+            const queued = std.ascii.eqlIgnoreCase(run.State, "queued");
+            var detail = try c.text.layoutLines(c.temp(), run.Detail, .{ .px = 12 * c.scale }, @max(1, (inner.w - 24) * c.scale), .word, false);
+            defer detail.deinit();
+            detail.line_height = 17.4 * c.scale;
+            const detail_h: f32 = if (run.Detail.len > 0) 6 + 17.4 * ui.scene.number(detail.lines.items.len) else 0;
+            const card = w.rect(inner.x, y, inner.w, 62 + detail_h + (if (queued) @as(f32, 30) else 0));
+            y += card.h + 8;
+            if (card.intersect(body).isEmpty()) continue;
+            try c.border(card, 10, p.surface_raised, p.border_subtle, 1);
+            const name = if (std.mem.eql(u8, run.Kind, "check")) tr(lang, "Verification command", "验证命令") else if (std.mem.eql(u8, run.Kind, "browser")) tr(lang, "Browser check", "浏览器检查") else if (std.mem.eql(u8, run.Kind, "review")) tr(lang, "Claude review", "Claude 审查") else tr(lang, "Agent turn", "智能体回合");
+            const icon = w.rect(card.x + 12, card.y + 12, 14, 14);
+            if (std.mem.eql(u8, run.Kind, "check")) try c.icon(.terminal, icon, p.icon_muted) else if (std.mem.eql(u8, run.Kind, "browser")) try c.runtimeBrand("chrome", icon, null) else if (std.mem.eql(u8, run.Kind, "review")) try c.runtimeBrand("claude", icon, null) else if (state.run_runtime.len > 0) try c.runtimeBrand(state.run_runtime, icon, null) else try c.icon(.bot, icon, p.icon_muted);
+            try c.labelWeight(w.rect(card.x + 33, card.y + 10, @max(0, card.w - 98), 18), name, 12.5, w.numericWeight(600), p.text, false);
+            var clock_buf: [5]u8 = undefined;
+            const time = runClock(run.CreatedAt, &clock_buf);
+            try c.labelStyled(w.rect(card.right() - 62, card.y + 10, 50, 18), time, .{ .px = 11, .mono = true, .align_x = .right, .color = p.text_subtle });
+            const state_w = 14 + (try c.text.measure(run.State, .{ .px = 10.5 * c.scale }, 0)).width / c.scale;
+            try w.badge(c, w.rect(icon.x, card.y + 34, state_w, 18), run.State, runTone(run.State));
+            if (run.ArtifactID.len > 0) try c.labelStyled(w.rect(icon.x + state_w + 6, card.y + 34, @max(0, card.w - state_w - 30), 18), run.ArtifactID[0..@min(12, run.ArtifactID.len)], .{ .px = 10.5, .mono = true, .color = p.text_subtle });
+            if (detail_h > 0) try detail.emitGlyphs(c.scene, icon.x * c.scale, (card.y + 58) * c.scale, p.text_muted);
+            if (queued and (try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.run.cancel"), idx), w.rect(icon.x, card.bottom() - 34, 80, 24), .{ .variant = .ghost, .label = tr(lang, "Withdraw", "撤回") })).clicked) state.sink.emit(.{ .cancel_run = run.ID });
         }
     }
-
-    y += 8;
-    try c.labelWeight(w.rect(inner.x, y, inner.w, 22), tr(lang, "Verification Checks", "验证检查列表"), 13, .semibold, p.text, false);
-    y += 26;
-    if (state.verification_checks.len == 0) {
-        try c.label(w.rect(inner.x + 4, y, inner.w - 8, 22), tr(lang, "No verification checks recorded.", "暂无验证检查记录。"), 12, p.text_muted, false);
-        y += 28;
-    } else {
+    if (state.verification_checks.len > 0) {
+        try c.labelWeight(w.rect(inner.x, y, inner.w, 22), tr(lang, "Verification Checks", "验证检查列表"), 13, .semibold, p.text, false);
+        y += 26;
         for (state.verification_checks) |chk| {
             const card = w.rect(inner.x, y, inner.w, 60);
             if (!card.intersect(body).isEmpty()) {
@@ -660,12 +893,16 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
     const p = c.palette;
     const lang = state.language;
     try c.box(r, 0, p.canvas);
-    const hdr = w.rect(r.x, r.y, r.w, 40);
+    const hdr = w.rect(r.x, r.y, r.w, 42);
     try c.box(hdr, 0, ui.theme.withAlpha(p.toolbar, 0.65));
     try c.box(w.rect(hdr.x, hdr.bottom() - 1, hdr.w, 1), 0, p.border_subtle);
     try c.icon(.git_fork, w.rect(hdr.x + 12, hdr.y + 11, 18, 18), p.accent);
     const title = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ tr(lang, "Handoffs & Tasks", "任务移交与审查"), state.tasks.len });
-    try c.labelWeight(w.rect(hdr.x + 36, hdr.y, hdr.w - 48, hdr.h), title, 13.5, .semibold, p.text, false);
+    try c.labelWeight(w.rect(hdr.x + 36, hdr.y, hdr.w - 158, hdr.h), title, 12, w.numericWeight(560), p.text, false);
+    if (p.preset != .graphite) {
+        const action = try w.button(c, w.childId(tabs_id, 44), w.rect(hdr.right() - 122, hdr.y + 8, 110, 26), .{ .label = tr(lang, "Delegate task", "委派任务"), .variant = .secondary, .disabled = state.delegate_task == null });
+        if (action.clicked) if (state.delegate_task) |delegate| delegate(state.sink.context);
+    }
 
     const body = w.rect(r.x, hdr.bottom(), r.w, @max(0, r.bottom() - hdr.bottom()));
     if (body.isEmpty()) return;
@@ -728,7 +965,7 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
             try w.badge(c, w.rect(card.right() - 82, card.y + 12, 72, 19), if (task.State.len > 0) task.State else "queued", tile_tone);
 
             // 5-stage pipeline strip
-            const seg_gap: f32 = 4;
+            const seg_gap: f32 = 3;
             const seg_w = (card.w - 20 - seg_gap * 4) / 5;
             const pipe_y = card.y + 42;
             for (0..5) |si| {
@@ -736,9 +973,13 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
                 const reached = st_idx >= @as(i32, @intCast(si));
                 const active = st_idx == @as(i32, @intCast(si));
                 const bar_col = if (is_blocked and si == 2) p.warning else if (st_idx >= 5 or (reached and !active)) p.success else if (active) p.accent else p.surface_raised;
-                try c.box(w.rect(sx, pipe_y, seg_w, 4), 2, bar_col);
+                const bar = w.rect(sx, pipe_y, seg_w, 3);
+                if (active) {
+                    const q = c.pixels(bar);
+                    try c.scene.gradient(q, 1.5 * c.scale, false, .{ q[0], 0, q[0] + q[2], 0 }, &.{ .{ .at = 0, .color = p.send_grad[0] }, .{ .at = 1, .color = p.send_grad[1] } });
+                } else try c.box(bar, 1.5, bar_col);
                 const lbl = if (lang == .zh_CN) stages_zh[si] else stages_en[si];
-                try c.label(w.rect(sx, pipe_y + 6, seg_w, 16), lbl, 10.5, if (active or reached) p.text else p.text_subtle, true);
+                try c.labelWeight(w.rect(sx, pipe_y + 6, seg_w, 16), lbl, 9.5, w.numericWeight(480), if (active or reached) p.text else p.text_subtle, true);
             }
 
             // Detail / Contract / Check summary
@@ -834,19 +1075,24 @@ fn paintWorkspace(c: *w.UiContext, bounds: w.Rect, state: *WorkspaceState, on_gl
         c.scene.applyPoseAndOpacity(reveal_first_item, reveal_first_clip, 0, 0, 1, 1, 0, 0, reveal_alpha);
     };
     if (!on_glass) try ui.glass.paintIslandGlass(c, bounds, 0, .right_island);
-    if (state.tab == .terminal) terminal_view.captureTabs(c);
+    if (state.tab == .terminal and !state.launcher_open) terminal_view.captureTabs(c);
     const nav = w.rect(bounds.x, bounds.y, layout_w, @min(bounds.h, 42));
     const previous_tab = state.tab;
     try navigation(c, nav, state, on_glass);
-    try w.divider(c, w.rect(nav.x, nav.bottom(), nav.w, 1), false);
+    try w.divider(c, w.rect(nav.x, nav.bottom() - 1, nav.w, 1), false);
     // Desktop switches the shared VT target when it handles this navigation.
     if (on_glass and state.tab == .terminal and previous_tab != .terminal) return;
-    const pane = w.rect(bounds.x, nav.bottom() + 1, layout_w, @max(0, bounds.h - nav.h - 1));
+    const pane = w.rect(bounds.x, nav.bottom(), layout_w, @max(0, bounds.h - nav.h));
     if (pane.isEmpty()) return;
     state.files.ui_language = state.language;
     state.git.language = state.language;
     state.browser.language = state.language;
     state.terminal.language = state.language;
+    state.browser.viewport_visible = !state.launcher_open and state.tab == .browser;
+    const content_first = c.scene.items.items.len;
+    const content_clips = c.scene.clips.items.len;
+    defer state.page_motion.apply(c, state, content_first, content_clips);
+    if (state.launcher_open) return paintLauncher(c, pane, state);
     switch (state.tab) {
         .files => try files_diff.paintFiles(c, pane, &state.files, state.sink),
         .changes => try files_diff.paintChanges(c, pane, &state.files, state.sink),

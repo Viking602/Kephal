@@ -37,6 +37,8 @@ pub const ids = struct {
     pub const unsaved_cancel = tree + 14;
     pub const image_open_ext = tree + 15;
     pub const image_reveal = tree + 16;
+    pub const files_back = tree + 17;
+    pub const changes_back = tree + 18;
 };
 
 pub fn isMarkdownPath(path: []const u8) bool {
@@ -126,6 +128,32 @@ pub const DiffView = struct {
     }
 };
 
+const Navigation = struct {
+    detail: ?bool = null,
+    start: f64 = 0,
+    duration: f64 = 0,
+
+    bounds: Rect = .{},
+    fn sample(nav: *Navigation, c: *C, r: Rect, detail: bool) f32 {
+        if (nav.bounds.w != r.w or nav.bounds.h != r.h) {
+            nav.detail = null;
+            nav.duration = 0;
+        }
+        nav.bounds = r;
+        if (nav.detail != detail) {
+            nav.duration = if (nav.detail == null) 0 else if (c.focus_visible) 0.200 else 0.280;
+            nav.detail = detail;
+            nav.start = c.now;
+        }
+        if (c.paused() or c.instant_transition) nav.duration = 0;
+        if (nav.duration == 0) return 1;
+        const t = std.math.clamp((c.now - nav.start) / nav.duration, 0, 1);
+        if (t >= 1) return 1;
+        c.animate();
+        return @floatCast(core.motion.Easing.sample(.softEase, t));
+    }
+};
+
 pub const State = struct {
     allocator: Allocator,
     /// Borrowed paths in tree order. Children refer to folders by path.
@@ -147,7 +175,14 @@ pub const State = struct {
     horizontal: f32 = 0,
     diff: DiffView,
     selected_change: usize = 0,
+    file_list_visible: bool = false,
+    change_detail: ?bool = null,
     changes_scroll: f32 = 0,
+    refreshing: bool = false,
+    refresh_changes: ?*const fn (?*anyopaque) void = null,
+    diagrams: md_preview.DiagramPainter = .{},
+    files_nav: Navigation = .{},
+    changes_nav: Navigation = .{},
     split: bool = false,
     markdown_preview: bool = false,
     md_cache: md_preview.Cache,
@@ -221,6 +256,7 @@ pub const State = struct {
         a.free(self.digest);
         a.free(self.baseline);
         self.path = name;
+        self.file_list_visible = false;
         self.digest = digest;
         self.baseline = baseline;
         self.editor = editor;
@@ -374,7 +410,10 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink) !void {
                     _ = try s.toggleFolder(node.Path);
                 }
             } else {
-                if (s.dirty() and !std.mem.eql(u8, node.Path, s.path)) {
+                if (selected) {
+                    s.file_list_visible = false;
+                } else if (s.dirty() and !selected) {
+                    s.file_list_visible = false;
                     try s.setPendingOpen(node.Path);
                 } else {
                     s.clearPendingOpen();
@@ -608,9 +647,13 @@ fn paintMarkdownPane(c: *C, r: Rect, s: *State) !void {
     for (c.events.items) |ev| if (ev.target == ids.md_scroll and ev.input == .scroll) {
         s.md_scroll = @max(0, s.md_scroll + ev.input.scroll.dy);
     };
-    const area = r.inset(.symmetric(16, 12));
+    const area = r.inset(.{ .top = 20, .right = 24, .bottom = 36, .left = 24 });
     const doc = try s.md_cache.ensure(s.editor.text());
-    const content_h = try md_preview.paintDocument(c, area, doc, area.y - s.md_scroll, s.ui_language);
+    if (doc.blocks.len == 0) {
+        try c.label(rect(area.x, area.y, area.w, 20), tr(s.ui_language, "Empty document", "空文档"), 12.5, p.text_subtle, false);
+        return;
+    }
+    const content_h = try md_preview.paintDocumentWithDiagrams(c, area, doc, area.y - s.md_scroll, s.ui_language, s.diagrams);
     const max_scroll = @max(0, content_h - area.h);
     if (s.md_scroll > max_scroll) s.md_scroll = max_scroll;
     if (content_h > area.h and area.h > 0) {
@@ -686,15 +729,29 @@ fn paintImagePreview(c: *C, r: Rect, s: *State, sink: Sink) !void {
         sink.emit(.{ .reveal_file = s.path });
 }
 
-fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink) !void {
+fn backButton(c: *C, bar: Rect, id: u64, lang: ws.Language) !bool {
+    const width: f32 = if (lang == .zh_CN) 94 else 72;
+    return (try w.button(c, id, rect(bar.x + 4, bar.y + 5, width, bar.h - 10), .{
+        .variant = .ghost,
+        .leading = .arrow_left,
+        .label = tr(lang, "Back", "返回列表"),
+    })).clicked;
+}
+
+fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink, compact: bool) !void {
     const p = c.palette;
     try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, 0.72));
     try c.box(rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, p.border_subtle);
     var right_edge = bar.right() - 6;
+    const icon_only = compact and bar.w < 480;
     if (!s.binary) {
-        const save_w: f32 = 58;
+        const save_w: f32 = if (icon_only) 28 else 58;
         const save_r = rect(right_edge - save_w, bar.y + 6, save_w, 28);
-        const save = try w.button(c, ids.save, save_r, .{ .variant = .primary, .label = tr(s.ui_language, "Save", "保存"), .disabled = !s.dirty() });
+        const save_label = tr(s.ui_language, "Save", "保存");
+        const save = if (icon_only)
+            try w.iconButton(c, ids.save, save_r, .save, .{ .disabled = !s.dirty(), .tooltip = save_label })
+        else
+            try w.button(c, ids.save, save_r, .{ .variant = .primary, .label = save_label, .disabled = !s.dirty() });
         if (save.clicked) requestSave(s, sink);
         right_edge = save_r.x - 4;
     }
@@ -709,19 +766,31 @@ fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink) !void {
     }
     right_edge = rev_r.x - 4;
     if (!s.binary and isMarkdownPath(s.path)) {
-        const toggle_w: f32 = if (s.ui_language == .zh_CN) 72 else 82;
+        const toggle_w: f32 = if (icon_only) 28 else if (s.ui_language == .zh_CN) 72 else 82;
         const toggle_r = rect(right_edge - toggle_w, bar.y + 6, toggle_w, 28);
         const toggle_label = if (s.markdown_preview) tr(s.ui_language, "Source", "源码") else tr(s.ui_language, "Preview", "预览");
         const toggle_icon: w.IconId = if (s.markdown_preview) .code else .eye;
-        if ((try w.button(c, ids.md_toggle, toggle_r, .{ .variant = .secondary, .leading = toggle_icon, .label = toggle_label })).clicked) {
+        const toggle = if (icon_only)
+            try w.iconButton(c, ids.md_toggle, toggle_r, toggle_icon, .{ .tooltip = toggle_label })
+        else
+            try w.button(c, ids.md_toggle, toggle_r, .{ .variant = .secondary, .leading = toggle_icon, .label = toggle_label });
+        if (toggle.clicked) {
             s.markdown_preview = !s.markdown_preview;
             c.requestFrame();
         }
         right_edge = toggle_r.x - 6;
     }
 
-    // Clickable path breadcrumb segments
-    const crumb_area = rect(bar.x + 8, bar.y, @max(0, right_edge - bar.x - 10), bar.h);
+    var crumb_left = bar.x + 8;
+    if (compact) {
+        if (try backButton(c, bar, ids.files_back, s.ui_language)) {
+            s.file_list_visible = true;
+            s.clearPendingOpen();
+            c.requestFrame();
+        }
+        crumb_left = bar.x + if (s.ui_language == .zh_CN) @as(f32, 104) else 82;
+    }
+    const crumb_area = rect(crumb_left, bar.y, @max(0, right_edge - crumb_left - 2), bar.h);
     if (crumb_area.isEmpty()) return;
     const scope = try Scope.begin(c, crumb_area, null);
     defer scope.end(c);
@@ -744,8 +813,8 @@ fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink) !void {
         if (at_end) {
             try c.fileIcon(s.path, rect(x, bar.y + 12, 16, 16));
             x += 20;
-            const label_w = @min(crumb_area.right() - x - (if (s.dirty()) @as(f32, 14) else 0), 10 + (try c.text.measure(seg, .{ .px = 13 * c.scale, .weight = .medium }, 0)).width / c.scale);
-            try c.labelWeight(rect(x, bar.y, @max(0, label_w), bar.h), seg, 13, .medium, p.text, false);
+            const label_w = @min(crumb_area.right() - x - (if (s.dirty()) @as(f32, 14) else 0), 10 + (try c.text.measure(seg, .{ .px = 13 * c.scale, .weight = .semibold }, 0)).width / c.scale);
+            try c.labelWeight(rect(x, bar.y, @max(0, label_w), bar.h), seg, 13, .semibold, p.text, false);
             x += label_w;
             if (s.dirty() and x + 8 <= crumb_area.right()) {
                 try c.box(rect(x + 2, bar.y + 17, 6, 6), 3, p.warning);
@@ -806,16 +875,29 @@ fn paintUnsavedBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
     }
 }
 
+fn pagePose(c: *C, first: usize, clips: usize, progress: f32, detail: bool) void {
+    if (progress >= 1 or detail) return;
+    const alpha = 0.22 + 0.78 * progress;
+    c.scene.applyPoseAndOpacity(first, clips, 0, 0, 1, 1, 0, 0, alpha);
+}
+fn detailPose(c: *C, first: usize, clips: usize, progress: f32, header: bool) void {
+    if (progress >= 1) return;
+    const dx = (1 - progress) * (if (header) @as(f32, -10) else 10) * c.scale;
+    const alpha = std.math.clamp(if (header) progress * 1.65 else (progress - 0.45) / 0.55, 0, 1);
+    c.scene.applyPoseAndOpacity(first, clips, dx, 0, 1, 1, 0, 0, alpha);
+}
 pub fn paintFiles(c: *C, r: Rect, s: *State, sink: Sink) !void {
     if (r.isEmpty()) return;
     const p = c.palette;
-    const left = rect(r.x, r.y, railWidth(r), r.h);
-    const right = rect(left.right() + 1, r.y, r.w - left.w - 1, r.h);
-    try c.box(left, 0, p.sidebar);
-    try paintTree(c, left, s, sink);
-    try c.box(rect(left.right(), r.y, 1, r.h), 0, p.border);
-    if (s.path.len == 0) {
-        try c.label(right, tr(s.ui_language, "Select a file", "选择一个文件"), 14, p.text_subtle, true);
+    const detail = s.path.len != 0 and !s.file_list_visible;
+    const progress = s.files_nav.sample(c, r, detail);
+    const first = c.scene.items.items.len;
+    const clips = c.scene.clips.items.len;
+    defer pagePose(c, first, clips, progress, detail);
+    const right = r;
+    if (!detail) {
+        try c.box(r, 0, p.sidebar);
+        try paintTree(c, r, s, sink);
         return;
     }
     const header_r = rect(right.x, right.y, right.w, 40);
@@ -828,16 +910,22 @@ pub fn paintFiles(c: *C, r: Rect, s: *State, sink: Sink) !void {
         body_top = warn_r.bottom();
     }
     const body = rect(right.x, body_top, right.w, @max(0, right.bottom() - body_top));
+    const content_first = c.scene.items.items.len;
+    const content_clips = c.scene.clips.items.len;
     if (isImagePath(s.path)) {
         try paintImagePreview(c, body, s, sink);
     } else if (s.binary) {
-        try c.label(body, tr(s.ui_language, "Binary file", "二进制文件"), 14, p.text_subtle, true);
+        try c.label(body, tr(s.ui_language, "Binary file", "二进制文件"), 13, p.text_subtle, true);
     } else if (isMarkdownPath(s.path) and s.markdown_preview) {
         try paintMarkdownPane(c, body, s);
     } else {
         try codePane(c, body, s, sink);
     }
-    try paintBreadcrumbHeader(c, header_r, s, sink);
+    detailPose(c, content_first, content_clips, progress, false);
+    const header_first = c.scene.items.items.len;
+    const header_clips = c.scene.clips.items.len;
+    try paintBreadcrumbHeader(c, header_r, s, sink, true);
+    detailPose(c, header_first, header_clips, progress, true);
 }
 
 fn filePath(file: rich.diff.File) []const u8 {
@@ -922,8 +1010,10 @@ pub fn paintDiff(c: *C, r: Rect, view: *DiffView, file_index: usize, split: bool
 fn drawCount(c: *C, x: f32, y: f32, text: []const u8, ink: Color) !f32 {
     var layout = try c.text.layoutLines(c.temp(), text, .{ .px = 11 * c.scale, .tnum = true }, 0, .none, false);
     defer layout.deinit();
-    try layout.emitGlyphs(c.scene, x * c.scale, (y + 8.5) * c.scale - layout.line_height / 2, ink);
-    return layout.metrics.width / c.scale + 4;
+    const width = layout.metrics.width / c.scale + 10;
+    try c.box(rect(x, y, width, 17), 6, ui.theme.withAlpha(ink, 0.13));
+    try layout.emitGlyphs(c.scene, (x + 5) * c.scale, (y + 8.5) * c.scale - layout.line_height / 2, ink);
+    return width + 4;
 }
 
 fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void {
@@ -937,7 +1027,8 @@ fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void 
         const path = filePath(file);
         const bounds = rect(r.x + 4, r.y + rows.offset + n(i - rows.first) * 43, r.w - 8, 42);
         const hit = try c.control(std.hash.Wyhash.hash(ids.changes, path), bounds, true);
-        if (hit.clicked and i != s.selected_change) {
+        if (hit.clicked) {
+            s.change_detail = true;
             s.selected_change = i;
             s.diff.scroll = 0;
             c.requestFrame();
@@ -959,7 +1050,7 @@ fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void 
         });
         try c.fileIcon(path, rect(bounds.x + 28, bounds.y + 12, 16, 16));
         const name = basename(path);
-        try c.label(rect(bounds.x + 50, bounds.y, bounds.w - 54, 22), name, 13, p.text, false);
+        try c.labelWeight(rect(bounds.x + 50, bounds.y, bounds.w - 54, 22), name, 12.5, .semibold, p.text, false);
         const delta = s.diff.counts[i];
         var count: [64]u8 = undefined;
         const added = try std.fmt.bufPrint(&count, "+{d}", .{delta.added});
@@ -968,7 +1059,7 @@ fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void 
             try c.label(rect(x, bounds.y + 21, bounds.w - 54, 17), tr(s.ui_language, "Binary", "二进制"), 11, p.text_subtle, false);
         } else {
             const count_w = try drawCount(c, x, bounds.y + 21, added, p.diff_add);
-            const deleted = try std.fmt.bufPrint(&count, "−{d}", .{delta.removed});
+            const deleted = try std.fmt.bufPrint(&count, "-{d}", .{delta.removed});
             const del_w = try drawCount(c, x + count_w, bounds.y + 21, deleted, p.diff_del);
             const dir_end = path.len - name.len;
             if (dir_end > 1) try c.label(rect(x + count_w + del_w + 2, bounds.y + 21, bounds.right() - x - count_w - del_w - 6, 17), path[0 .. dir_end - 1], 11, p.text_subtle, false);
@@ -987,7 +1078,8 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
         const path = ch.Path;
         const bounds = rect(r.x + 4, r.y + rows.offset + n(i - rows.first) * 43, r.w - 8, 42);
         const hit = try c.control(std.hash.Wyhash.hash(ids.changes, path), bounds, true);
-        if (hit.clicked and i != s.selected_change) {
+        if (hit.clicked) {
+            s.change_detail = true;
             s.selected_change = i;
             s.diff.scroll = 0;
             sink.emit(.{ .select_change = path });
@@ -1006,7 +1098,7 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
         try w.badge(c, badge, status_str, tone);
         try c.fileIcon(path, rect(bounds.x + 28, bounds.y + 12, 16, 16));
         const name = basename(path);
-        try c.label(rect(bounds.x + 50, bounds.y, bounds.w - 54, 22), name, 13, p.text, false);
+        try c.labelWeight(rect(bounds.x + 50, bounds.y, bounds.w - 54, 22), name, 12.5, .semibold, p.text, false);
         var count: [64]u8 = undefined;
         const x = bounds.x + 50;
         if (ch.Binary) {
@@ -1014,7 +1106,7 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
         } else {
             const added = try std.fmt.bufPrint(&count, "+{d}", .{ch.Added});
             const count_w = try drawCount(c, x, bounds.y + 21, added, p.diff_add);
-            const deleted = try std.fmt.bufPrint(&count, "−{d}", .{ch.Removed});
+            const deleted = try std.fmt.bufPrint(&count, "-{d}", .{ch.Removed});
             const del_w = try drawCount(c, x + count_w, bounds.y + 21, deleted, p.diff_del);
             const dir_end = path.len - name.len;
             if (dir_end > 1) try c.label(rect(x + count_w + del_w + 2, bounds.y + 21, bounds.right() - x - count_w - del_w - 6, 17), path[0 .. dir_end - 1], 11, p.text_subtle, false);
@@ -1024,68 +1116,78 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
 
 pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
     if (r.isEmpty()) return;
-    if (s.changes.len > 0) {
-        s.selected_change = @min(s.selected_change, s.changes.len - 1);
-        const rail = rect(r.x, r.y, railWidth(r), r.h);
-        const main = rect(rail.right() + 1, r.y, r.w - rail.w - 1, r.h);
-        try c.box(rail, 0, c.palette.sidebar);
-        try c.box(rect(rail.right(), r.y, 1, r.h), 0, c.palette.border);
-        const header = try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ tr(s.ui_language, "Changed files", "已更改文件"), s.changes.len });
-        try c.labelWeight(rect(rail.x + 12, rail.y, rail.w - 16, 40), header, 13, .semibold, c.palette.text, false);
-        try changedEntries(c, rect(rail.x, rail.y + 40, rail.w, rail.h - 40), s, sink);
-        const selector_w = @min(main.w, if (s.ui_language == .zh_CN) @as(f32, 162) else 142);
-        const path = s.changes[s.selected_change].Path;
-        const title = rect(main.x + 9, main.y, main.w - selector_w - 20, 40);
-        if (title.w >= 20) {
-            try c.fileIcon(path, rect(title.x, title.y + 12, 16, 16));
-            try c.label(title.inset(.{ .left = 22 }), path, 13, c.palette.text, false);
-        }
-        const selector = try w.segmentedControl(c, ids.layout, rect(main.right() - selector_w - 4, main.y + 6, selector_w, 28), &.{ tr(s.ui_language, "Unified", "统一视图"), tr(s.ui_language, "Split", "分栏视图") }, @intFromBool(s.split));
-        if (selector.changed) {
-            s.split = selector.index == 1;
-            s.diff.scroll = 0;
-            sink.emit(.{ .toggle_diff_split = s.split });
-        }
-        const diff_r = rect(main.x, main.y + 40, main.w, main.h - 40);
-        if (s.diff.patch) |patch| {
-            var file_idx: ?usize = null;
-            for (patch.files, 0..) |f, idx| {
-                if (std.mem.eql(u8, filePath(f), path)) {
-                    file_idx = idx;
-                    break;
-                }
-            }
-            if (file_idx == null and patch.files.len == 1) file_idx = 0;
-            if (file_idx) |idx| {
-                try paintDiff(c, diff_r, &s.diff, idx, s.split, ids.diff, s.ui_language);
-            } else {
-                try c.label(diff_r, tr(s.ui_language, "Loading diff…", "正在加载差异…"), 13, c.palette.text_subtle, true);
+    const files: []const rich.diff.File = if (s.diff.patch) |patch| patch.files else &.{};
+    const lazy = s.changes.len > 0;
+    const count = if (lazy) s.changes.len else files.len;
+    if (count == 0) {
+        s.change_detail = null;
+        const empty = try w.emptyState(c, r, .git_branch, tr(s.ui_language, "Working tree clean", "工作区干净"), tr(s.ui_language, "Modified files in this session will appear here.", "此会话中修改的文件将显示在这里。"), if (s.refresh_changes != null) tr(s.ui_language, "Refresh", "刷新") else "");
+        if (empty.clicked) if (s.refresh_changes) |refresh| refresh(sink.context);
+        return;
+    }
+    s.selected_change = @min(s.selected_change, count - 1);
+    const detail = s.change_detail orelse (files.len != 0);
+    const progress = s.changes_nav.sample(c, r, detail);
+    const first = c.scene.items.items.len;
+    const clips = c.scene.clips.items.len;
+    defer pagePose(c, first, clips, progress, detail);
+    const main = r;
+    if (!detail) {
+        try c.box(r, 0, c.palette.sidebar);
+        var added: i64 = 0;
+        var removed: i64 = 0;
+        if (lazy) {
+            for (s.changes) |ch| {
+                added += ch.Added;
+                removed += ch.Removed;
             }
         } else {
-            try c.label(diff_r, tr(s.ui_language, "Loading diff…", "正在加载差异…"), 13, c.palette.text_subtle, true);
+            for (s.diff.counts) |ch| {
+                added += @intCast(ch.added);
+                removed += @intCast(ch.removed);
+            }
         }
+        const header = try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ count, tr(s.ui_language, "changed files", "个已更改文件") });
+        const hw = (try c.text.measure(header, .{ .px = 12 * c.scale, .weight = w.numericWeight(540) }, 0)).width / c.scale;
+        try c.labelWeight(rect(r.x + 12, r.y, hw + 2, 40), header, 12, w.numericWeight(540), c.palette.text_muted, false);
+        const add = try std.fmt.allocPrint(c.temp(), "+{d}", .{added});
+        const aw = (try c.text.measure(add, .{ .px = 11.5 * c.scale, .weight = w.numericWeight(560), .mono = true }, 0)).width / c.scale;
+        try c.labelStyled(rect(r.x + 20 + hw, r.y, aw + 1, 40), add, .{ .px = 11.5, .mono = true, .weight = w.numericWeight(560), .color = c.palette.diff_add });
+        try c.labelStyled(rect(r.x + 26 + hw + aw, r.y, 70, 40), try std.fmt.allocPrint(c.temp(), "-{d}", .{removed}), .{ .px = 11.5, .mono = true, .weight = w.numericWeight(560), .color = c.palette.diff_del });
+        if ((try w.iconButton(c, ids.changes + 100, rect(r.right() - 36, r.y + 7, 26, 26), .refresh, .{ .tooltip = tr(s.ui_language, "Refresh", "刷新"), .disabled = s.refresh_changes == null or s.refreshing })).clicked) if (s.refresh_changes) |refresh| refresh(sink.context);
+        if (s.refreshing) {
+            const bar = rect(r.x, r.y + 40, r.w, 2);
+            try c.box(bar, 1, ui.theme.withAlpha(c.palette.accent, if (c.palette.dark) 0.14 else 0.08));
+            if (c.paused()) {
+                try c.box(rect(bar.x + bar.w * 0.33, bar.y, bar.w * 0.34, 2), 1, ui.theme.withAlpha(c.palette.accent, 0.45));
+            } else {
+                const t: f32 = @floatCast(@mod(c.now, 1.4) / 1.4);
+                const phase = t * t * (3 - 2 * t);
+                const bw = @max(48, bar.w * 0.3);
+                const x = bar.x - bw * 0.6 + phase * (bar.w + bw * 1.2);
+                const segment = rect(x, bar.y, bw, 2).intersect(bar);
+                if (segment.w > 0.5) {
+                    const q = c.pixels(segment);
+                    try c.scene.gradient(q, c.scale, false, .{ q[0], 0, q[0] + q[2], 0 }, &.{ .{ .at = 0, .color = ui.theme.withAlpha(c.palette.accent, 0) }, .{ .at = 0.5, .color = ui.theme.withAlpha(c.palette.accent, 0.55) }, .{ .at = 1, .color = ui.theme.withAlpha(c.palette.accent, 0) } });
+                }
+                if (!bar.intersect(c.layer.clip).isEmpty()) c.animate();
+            }
+        }
+        const list = r.inset(.{ .top = if (s.refreshing) @as(f32, 42) else 40 });
+        if (lazy) try changedEntries(c, list, s, sink) else try changedFiles(c, list, s, files);
         return;
     }
-    const patch = s.diff.patch;
-    if (patch == null or patch.?.files.len == 0) {
-        try c.label(r, tr(s.ui_language, "Working tree clean", "工作区干净"), 14, c.palette.text_subtle, true);
-        return;
+    const selector_w = @min(main.w * 0.43, if (s.ui_language == .zh_CN) @as(f32, 162) else 142);
+    const path = if (lazy) s.changes[s.selected_change].Path else filePath(files[s.selected_change]);
+    if (try backButton(c, rect(main.x, main.y, main.w, 40), ids.changes_back, s.ui_language)) {
+        s.change_detail = false;
+        c.requestFrame();
     }
-    const files = patch.?.files;
-    s.selected_change = @min(s.selected_change, files.len - 1);
-    const rail = rect(r.x, r.y, railWidth(r), r.h);
-    const main = rect(rail.right() + 1, r.y, r.w - rail.w - 1, r.h);
-    try c.box(rail, 0, c.palette.sidebar);
-    try c.box(rect(rail.right(), r.y, 1, r.h), 0, c.palette.border);
-    const header = try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ tr(s.ui_language, "Changed files", "已更改文件"), files.len });
-    try c.labelWeight(rect(rail.x + 12, rail.y, rail.w - 16, 40), header, 13, .semibold, c.palette.text, false);
-    try changedFiles(c, rect(rail.x, rail.y + 40, rail.w, rail.h - 40), s, files);
-    const selector_w = @min(main.w, if (s.ui_language == .zh_CN) @as(f32, 162) else 142);
-    const path = filePath(files[s.selected_change]);
-    const title = rect(main.x + 9, main.y, main.w - selector_w - 20, 40);
-    if (title.w >= 20) {
+    const title_x = main.x + if (s.ui_language == .zh_CN) @as(f32, 104) else 82;
+    const title = rect(title_x, main.y, main.right() - selector_w - title_x - 10, 40);
+    if (title.w >= 18) {
         try c.fileIcon(path, rect(title.x, title.y + 12, 16, 16));
-        try c.label(title.inset(.{ .left = 22 }), path, 13, c.palette.text, false);
+        try c.labelWeight(title.inset(.{ .left = 22 }), basename(path), 12.5, .semibold, c.palette.text, false);
     }
     const selector = try w.segmentedControl(c, ids.layout, rect(main.right() - selector_w - 4, main.y + 6, selector_w, 28), &.{ tr(s.ui_language, "Unified", "统一视图"), tr(s.ui_language, "Split", "分栏视图") }, @intFromBool(s.split));
     if (selector.changed) {
@@ -1093,5 +1195,18 @@ pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
         s.diff.scroll = 0;
         sink.emit(.{ .toggle_diff_split = s.split });
     }
-    try paintDiff(c, rect(main.x, main.y + 40, main.w, main.h - 40), &s.diff, s.selected_change, s.split, ids.diff, s.ui_language);
+    const body = rect(main.x, main.y + 40, main.w, @max(0, main.h - 40));
+    const current_files = if (s.diff.patch) |patch| patch.files else &.{};
+    const index = if (lazy) for (current_files, 0..) |f, i| {
+        if (std.mem.eql(u8, filePath(f), path)) break i;
+    } else null else s.selected_change;
+    const body_first = c.scene.items.items.len;
+    const body_clips = c.scene.clips.items.len;
+    detailPose(c, first, clips, progress, true);
+    defer detailPose(c, body_first, body_clips, progress, false);
+    if (index) |i| {
+        try paintDiff(c, body, &s.diff, i, s.split, ids.diff, s.ui_language);
+    } else {
+        try c.label(body, tr(s.ui_language, "Loading diff…", "正在加载差异…"), 13, c.palette.text_subtle, true);
+    }
 }

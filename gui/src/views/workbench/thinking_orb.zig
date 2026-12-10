@@ -46,7 +46,7 @@ pub const OrbPhase = enum {
 
     pub fn isLive(phase: OrbPhase, running: bool) bool {
         return running and switch (phase) {
-            .idle, .done, .error_state, .interrupted => false,
+            .idle, .done, .error_state, .interrupted, .approval, .confirm, .waiting, .tool_wait => false,
             else => true,
         };
     }
@@ -192,55 +192,19 @@ fn applyAffineToRange(scene: *b.ui.scene.Scene, first_item: usize, cx_px: f32, c
     }
 }
 
-fn paintOrbitalGlow(c: *b.C, r: b.R, harmonics: RuntimeHarmonics, t: f64, alpha_mul: f32) !void {
-    const side = @min(r.w, r.h);
-    if (side < 12 or alpha_mul <= 0.01) return;
-    const cx = r.x + r.w / 2;
-    const cy = r.y + r.h / 2;
-    const pulse: f32 = 0.5 + 0.5 * @as(f32, @floatCast(@sin(t * 2.4 * harmonics.speed)));
-
-    // Soft ambient radial halo behind the Kubai icon.
-    const halo_r = side * (0.42 + 0.04 * pulse);
-    try c.box(rect(cx - halo_r, cy - halo_r, halo_r * 2, halo_r * 2), halo_r, theme.withAlpha(harmonics.primary, (if (c.palette.dark) @as(f32, 0.12) else 0.09) * alpha_mul));
-
-    // Multi-ring concentric orbital halos + traveling comet nodes.
-    const ring_count: usize = @min(3, harmonics.rings);
-    const cols = [_]Color{ harmonics.primary, harmonics.secondary, harmonics.tertiary };
-    for (0..ring_count) |i| {
-        const fi: f32 = @floatFromInt(i);
-        const rad = side * (0.46 - fi * 0.065);
-        if (rad < 4) continue;
-        const stroke = @max(0.8, side * 0.045);
-        const col = cols[i % cols.len];
-        try c.border(rect(cx - rad, cy - rad, rad * 2, rad * 2), rad, @splat(0), theme.withAlpha(col, (if (c.palette.dark) @as(f32, 0.28) else 0.22) * alpha_mul), stroke);
-
-        // Orbiting bright comet bead along the ring.
-        const dir: f64 = if (i % 2 == 0) 1.0 else -1.0;
-        const ang = t * (2.2 + @as(f64, @floatFromInt(i)) * 0.7) * harmonics.speed * dir + @as(f64, @floatFromInt(i)) * 2.1;
-        const bx = cx + rad * @as(f32, @floatCast(@cos(ang)));
-        const by = cy + rad * @as(f32, @floatCast(@sin(ang)));
-        const bead = @max(1.4, side * 0.085);
-        try c.box(rect(bx - bead, by - bead, bead * 2, bead * 2), bead, theme.withAlpha(col, 0.90 * alpha_mul));
-    }
-}
-
-fn phaseColors(c: *b.C, runtime: []const u8, phase: OrbPhase, tint_with_runtime: bool) motion.Colors {
-    const semantic = phase.semantic();
-    var colors = motion.resolveThemeColors(c.palette, semantic);
-    if (tint_with_runtime and runtime.len > 0 and semantic != .approval and semantic != .confirm and semantic != .error_state and semantic != .done) {
-        const h = runtimeHarmonics(runtime, c.palette);
-        colors.primary = theme.mix(colors.primary, h.primary, 0.45);
-        colors.secondary = theme.mix(colors.secondary, h.secondary, 0.55);
-    }
-    return colors;
+pub fn effortSpeed(effort: []const u8) f64 {
+    if (b.same(effort, "low")) return 1.18;
+    if (b.same(effort, "high")) return 0.96;
+    if (b.same(effort, "xhigh") or b.same(effort, "extra-high")) return 0.90;
+    if (b.same(effort, "max") or b.same(effort, "ultra")) return 0.84;
+    return 1.04;
 }
 
 fn paintStyledPhase(
     c: *b.C,
     r: b.R,
-    runtime: []const u8,
+    time: f64,
     phase: OrbPhase,
-    tint_runtime: bool,
     live: bool,
     alpha: f32,
     scale_mul: f32,
@@ -249,8 +213,8 @@ fn paintStyledPhase(
 ) !void {
     if (alpha <= 0.01) return;
     const first_item = c.scene.items.items.len;
-    const colors = phaseColors(c, runtime, phase, tint_runtime);
-    try motion.paintIcon(c, motion.kindForPhase(phase.semantic()), r, c.workbench_time, colors, alpha, live);
+    const colors = motion.resolveThemeColors(c.palette, phase.semantic());
+    try b.live_shimmer.paintTimedIcon(c, motion.kindForPhase(phase.semantic()), r, time, colors, alpha, live);
     if (dy_px != 0 or rot_deg != 0 or scale_mul != 1) {
         const cx_px = (r.x + r.w * 0.5) * c.scale;
         const cy_px = (r.y + r.h * 0.5) * c.scale;
@@ -279,17 +243,17 @@ pub fn paintPhase(f: *b.Frame, r: b.R, runtime: []const u8, phase: OrbPhase, run
     const orb_key = b.keyId(b.w.childId(b.id("orb.state"), (rx *% 65537 +% ry) *% 31 +% rw), runtime);
     const mem = try c.memory(orb_key);
 
-    const cur_tag: usize = @intFromEnum(phase);
+    const cur_tag: usize = @backingInt(phase);
     const initialized = mem.flag;
     var prev_phase: OrbPhase = phase;
     var prev_was_live = false;
     if (initialized) {
-        prev_phase = @enumFromInt(mem.index & 0xff);
+        prev_phase = @fromBackingInt(@intCast(mem.index & 0xff));
         prev_was_live = (mem.index & 0x100) != 0;
     }
 
     // Track 340ms two-stage vector phase morph when active mode changes.
-    var morph_from: OrbPhase = if (initialized) @enumFromInt(mem.first & 0xff) else phase;
+    var morph_from: OrbPhase = if (initialized) @fromBackingInt(@intCast(mem.first & 0xff)) else phase;
     var morph_start: f64 = mem.stamp;
     if (!initialized) {
         mem.flag = true;
@@ -310,7 +274,7 @@ pub fn paintPhase(f: *b.Frame, r: b.R, runtime: []const u8, phase: OrbPhase, run
             morph_start = -10;
         }
         mem.index = cur_tag | (if (live) @as(usize, 0x100) else 0);
-        mem.first = @intFromEnum(morph_from);
+        mem.first = @backingInt(morph_from);
         mem.stamp = morph_start;
     } else {
         mem.index = cur_tag | (if (live) @as(usize, 0x100) else 0);
@@ -328,6 +292,11 @@ pub fn paintPhase(f: *b.Frame, r: b.R, runtime: []const u8, phase: OrbPhase, run
             mem.stamp = -10;
         }
     }
+
+    if (animate_now and prev_was_live and c.dt > 0 and c.dt < 0.25) {
+        mem.scalar += @floatCast(c.dt * effortSpeed(f.thread.Effort));
+    }
+    const icon_time: f64 = mem.scalar;
 
     // Spring(0.36s, 0.06) settled contraction when a live orb transitions into done/error/interrupted.
     const settle_key = b.w.childId(orb_key, 1);
@@ -368,39 +337,28 @@ pub fn paintPhase(f: *b.Frame, r: b.R, runtime: []const u8, phase: OrbPhase, run
         hover_dy = gy * 1.2 * gs;
     }
 
-    // Park live work under a modal so dismissing it wakes the window immediately.
-    if ((live or morph_active or settling) and !c.scheduler.reduce_motion) {
-        try c.scheduler.register(f.s.motionId(), .workbench, true);
-    }
-
     try c.scene.pushClip(c.pixels(clip), 0);
     defer c.scene.popClip() catch unreachable;
 
-    if (animate_now and runtime.len > 0) {
-        try paintOrbitalGlow(c, r, runtimeHarmonics(runtime, c.palette), c.workbench_time, 1.0);
-    } else if (settling and runtime.len > 0) {
-        try paintOrbitalGlow(c, r, runtimeHarmonics(runtime, c.palette), c.workbench_time, 1.0 - settle_k);
-    }
-
     if (morph_active) {
         const mc = morphStageCurves(morph_u);
-        const colors = phaseColors(c, runtime, phase, animate_now);
+        const colors = motion.resolveThemeColors(c.palette, phase.semantic());
         if (mc.pulse > 0.02) {
             const halo_r = side * (0.42 + 0.12 * mc.pulse);
             try c.box(rect(cx - halo_r, cy - halo_r, halo_r * 2, halo_r * 2), halo_r, theme.withAlpha(colors.primary, 0.11 * mc.pulse));
         }
-        try paintStyledPhase(c, r, runtime, morph_from, animate_now, true, mc.out_op, hover_scale * mc.out_scale, hover_dy + mc.out_dy_frac * side, hover_rot_deg + mc.out_rot_deg);
-        try paintStyledPhase(c, r, runtime, phase, animate_now, true, mc.in_op, hover_scale * mc.in_scale, hover_dy + mc.in_dy_frac * side, hover_rot_deg + mc.in_rot_deg);
+        try paintStyledPhase(c, r, icon_time, morph_from, true, mc.out_op, hover_scale * mc.out_scale, hover_dy + mc.out_dy_frac * side, hover_rot_deg + mc.out_rot_deg);
+        try paintStyledPhase(c, r, icon_time, phase, true, mc.in_op, hover_scale * mc.in_scale, hover_dy + mc.in_dy_frac * side, hover_rot_deg + mc.in_rot_deg);
     } else if (settling) {
         // Contract outgoing live icon into settled status glyph.
         const out_op = 1.0 - settle_k;
         const out_sc = 1.0 - 0.28 * settle_k;
         if (prev_phase != phase) {
-            try paintStyledPhase(c, r, runtime, prev_phase, true, false, out_op, out_sc, 0, 0);
+            try paintStyledPhase(c, r, icon_time, prev_phase, false, out_op, out_sc, 0, 0);
         }
         const in_sc = 1.08 - 0.08 * settle_k;
-        try paintStyledPhase(c, r, runtime, phase, false, false, settle_k, in_sc, 0, 0);
+        try paintStyledPhase(c, r, icon_time, phase, false, settle_k, in_sc, 0, 0);
     } else {
-        try paintStyledPhase(c, r, runtime, phase, animate_now, live, 1.0, hover_scale, hover_dy, hover_rot_deg);
+        try paintStyledPhase(c, r, icon_time, phase, animate_now, 1.0, hover_scale, hover_dy, hover_rot_deg);
     }
 }

@@ -81,6 +81,9 @@ pub const State = struct {
     collapsed: std.AutoHashMapUnmanaged(u64, void) = .empty,
     seen: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     revision: ?u64 = null,
+    active_run_count: usize = 0,
+    activity_revision: ?u64 = null,
+    wait_phases: std.AutoHashMapUnmanaged(u64, WaitPhase) = .empty,
     filter_hash: ?u64 = null,
     menu: bool = false,
     renaming: bool = false,
@@ -164,7 +167,7 @@ pub const State = struct {
         s.dag_tree.deinit(a);
         for (s.nav_history.items) |*item| item.deinit(a);
         s.nav_history.deinit(a);
-        inline for (.{ "rows", "cli_rows", "projects", "threads", "runs", "seen", "collapsed", "project_filter_ids", "expanded_projects" }) |name|
+        inline for (.{ "rows", "cli_rows", "projects", "threads", "runs", "wait_phases", "seen", "collapsed", "project_filter_ids", "expanded_projects" }) |name|
             @field(s, name).deinit(a);
     }
 };
@@ -240,11 +243,65 @@ fn formatRelativeTime(f: *const b.Frame, last_active_at: []const u8) ![]const u8
         std.fmt.allocPrint(f.c.temp(), "{d}月", .{months});
 }
 
-fn hasPendingApproval(f: *const b.Frame, thread_id: []const u8) bool {
-    for (f.snap.Approvals orelse &.{}) |ap| {
-        if (b.same(ap.ThreadID, thread_id) and b.same(ap.State, "pending")) return true;
+const WaitPhase = enum {
+    none,
+    approval,
+    confirmation,
+    tool,
+
+    fn badge(phase: WaitPhase, s: *const b.WorkbenchState) []const u8 {
+        return switch (phase) {
+            .none => "",
+            .approval => s.tr("Awaiting approval", "等待审批"),
+            .confirmation => s.tr("Needs confirmation", "需要确认"),
+            .tool => s.tr("Waiting", "等待中"),
+        };
     }
-    return false;
+};
+
+fn waitPhase(f: *const b.Frame, run: b.p.Run) WaitPhase {
+    if (b.same(run.State, "needs_reconcile")) return .confirmation;
+    for (f.snap.Approvals orelse &.{}) |ap| {
+        if (b.same(ap.ThreadID, run.ThreadID) and (ap.RunID.len == 0 or b.same(ap.RunID, run.ID)) and
+            (ap.State.len == 0 or b.same(ap.State, "pending")) and ap.Decision.len == 0 and !b.ask_card.isNonblockingApproval(ap)) return .approval;
+    }
+    const entries: []const b.p.Entry = if (b.same(run.ThreadID, f.store.active_thread)) f.store.timeline else if (f.snap.ExtraTimelines) |others| blk: {
+        if (others.map.get(run.ThreadID)) |history| break :blk history.Entries orelse &.{};
+        break :blk &.{};
+    } else &.{};
+    var it = std.mem.reverseIterator(entries);
+    while (it.next()) |entry| {
+        if (!b.same(entry.RunID, run.ID)) continue;
+        if (entry.EndedAt.len != 0 or !(b.same(entry.Kind, "tool") or b.same(entry.Kind, "subagent"))) continue;
+        if (b.same(entry.Status, "human_wait") or b.same(entry.Status, "blocked")) return .tool;
+        const agent_wait = b.subagent_card.isAgentWait(entry.Title);
+        if (b.same(entry.Status, "waiting") or entry.Status.len == 0 or b.same(entry.Status, "inProgress") or b.same(entry.Status, "running")) {
+            if (agent_wait and b.subagent_card.hasRunningChild(f, run, entries)) return .none;
+            return if (agent_wait or b.same(entry.Status, "waiting")) .tool else .none;
+        }
+    }
+    return .none;
+}
+
+pub fn waitBadge(f: *const b.Frame, run: b.p.Run) []const u8 {
+    const phase = f.s.side.wait_phases.get(hash(run.ThreadID)) orelse waitPhase(f, run);
+    return phase.badge(f.s);
+}
+
+fn elapsedLabel(f: *const b.Frame, run: b.p.Run) ![]const u8 {
+    const start = parseIsoUnix(b.fallback(run.StartedAt, run.CreatedAt)) orelse return "";
+    if (f.s.now_unix <= 0) return "";
+    const secs: u64 = @intCast(@max(0, f.s.now_unix - start));
+    const en = f.s.language == .en;
+    if (secs < 60) return if (en) std.fmt.allocPrint(f.c.temp(), "{d}s", .{secs}) else std.fmt.allocPrint(f.c.temp(), "{d} 秒", .{secs});
+    const hours = secs / 3600;
+    const mins = secs / 60 % 60;
+    if (hours > 0) {
+        if (mins == 0) return if (en) std.fmt.allocPrint(f.c.temp(), "{d}h", .{hours}) else std.fmt.allocPrint(f.c.temp(), "{d} 小时", .{hours});
+        return if (en) std.fmt.allocPrint(f.c.temp(), "{d}h {d}m", .{ hours, mins }) else std.fmt.allocPrint(f.c.temp(), "{d} 小时 {d} 分", .{ hours, mins });
+    }
+    if (secs % 60 == 0) return if (en) std.fmt.allocPrint(f.c.temp(), "{d}m", .{mins}) else std.fmt.allocPrint(f.c.temp(), "{d} 分", .{mins});
+    return if (en) std.fmt.allocPrint(f.c.temp(), "{d}m {d}s", .{ mins, secs % 60 }) else std.fmt.allocPrint(f.c.temp(), "{d} 分 {d} 秒", .{ mins, secs % 60 });
 }
 
 fn sidebarSectionDividerColor(p: b.ui.theme.Palette) w.Color {
@@ -264,20 +321,10 @@ fn paintEtchedDivider(c: *b.C, x: f32, y: f32, width: f32) !void {
     try c.box(rect(x, y + 1, width, 1), 0, bevel_col);
 }
 
-fn paintScrollUnderLip(c: *b.C, r: b.R) !void {
-    if (r.isEmpty()) return;
-    const lip = rect(r.x, r.y, r.w, @min(6, r.h));
-    const q = c.pixels(lip);
-    const top_sh = if (c.palette.dark) b.ui.theme.rgba(0, 0, 0, 0.22) else b.ui.theme.rgba(24, 30, 42, 0.055);
-    try c.scene.gradient(q, 0, false, .{ q[0], q[1], q[0], q[1] + q[3] }, &.{
-        .{ .at = 0, .color = top_sh },
-        .{ .at = 1, .color = .{ 0, 0, 0, 0 } },
-    });
-}
-
 /// Crisp Codex-style 12px mini arc ring spinner for running sidebar sessions.
 fn paintMiniArcSpinner(f: *b.Frame, cx: f32, cy: f32, radius: f32) !void {
     const c = f.c;
+    if (rect(cx - radius, cy - radius, radius * 2, radius * 2).intersect(c.layer.clip).isEmpty()) return;
     const p = c.palette;
     const arc_col: w.Color = switch (p.preset) {
         .graphite => b.ui.theme.withAlpha(p.text, 0.78),
@@ -289,7 +336,7 @@ fn paintMiniArcSpinner(f: *b.Frame, cx: f32, cy: f32, radius: f32) !void {
     const d = radius * 2;
     try c.border(rect(cx - radius, cy - radius, d, d), radius, .{ 0, 0, 0, 0 }, b.ui.theme.withAlpha(arc_col, track_alpha), stroke * 0.92);
     const paused = c.scheduler.isPaused(.workbench);
-    if (!paused) try c.scheduler.register(f.s.motionId(), .workbench, true);
+    if (!paused) c.animate();
     const base_angle: f32 = if (paused) 0 else @floatCast(@mod(c.workbench_time, 1.05) / 1.05 * (2.0 * std.math.pi));
     const sweep: f32 = 0.75 * std.math.pi;
     const steps: usize = 12;
@@ -346,7 +393,7 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
     }
 
     const has_target = s.sel_row_index != null;
-    const alpha_val = try c.tweenFade(b.id("sidebar.sel.alpha"), if (has_target) 1.0 else 0.0, 0.15, .softEase);
+    const alpha_val = try c.tween(b.id("sidebar.sel.alpha"), if (has_target) 1.0 else 0.0, 0.15, .softEase);
     var pill_y = s.sel_last_y;
     var pill_h = s.sel_last_h;
     if (s.sel_row_index) |idx| {
@@ -367,7 +414,8 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
         const rail = list_r.w < 60;
         const inset_x: f32 = if (rail) 1 else 6;
         const pill_r = rect(list_r.x + inset_x, pill_y, @max(0, list_r.w - 2 * inset_x), pill_h);
-        if (pill_r.bottom() >= list_r.y and pill_r.y <= list_r.bottom()) {
+        // The list scissor crops the full pill and its shadow as a row scrolls out.
+        if (!pill_r.intersect(list_r).isEmpty()) {
             try b.ui.glass.paintLiquidActivePill(c, pill_r, 8.5, alpha_val);
         }
     }
@@ -405,7 +453,8 @@ pub fn prepare(f: *b.Frame) !void {
     const a = f.s.allocator;
     const projects = f.snap.Projects orelse &.{};
     const threads = f.snap.Threads orelse &.{};
-    if (s.revision != f.store.dirty_sidebar) {
+    const runs_changed = s.active_run_count != f.store.active_runs.len;
+    if (runs_changed or s.revision != f.store.dirty_sidebar) {
         s.projects.clearRetainingCapacity();
         s.threads.clearRetainingCapacity();
         s.runs.clearRetainingCapacity();
@@ -417,8 +466,23 @@ pub fn prepare(f: *b.Frame) !void {
             if (!seen.found_existing) seen.value_ptr.* = hash(t.LastActiveAt);
         }
         for (f.store.active_runs, 0..) |run, i| try s.runs.put(a, hash(run.ThreadID), i);
+        s.active_run_count = f.store.active_runs.len;
         s.revision = f.store.dirty_sidebar;
         s.filter_hash = null;
+    }
+    if (runs_changed or s.activity_revision != f.store.dirty_chat) {
+        s.wait_phases.clearRetainingCapacity();
+        // Reconciliation is stationary and therefore absent from the active-run index.
+        for (f.snap.Runs orelse &.{}) |run| {
+            const key = hash(run.ThreadID);
+            if (b.same(run.State, "needs_reconcile")) {
+                try s.wait_phases.put(a, key, .confirmation);
+            } else {
+                _ = s.wait_phases.remove(key);
+            }
+        }
+        for (f.store.active_runs) |run| try s.wait_phases.put(a, hash(run.ThreadID), waitPhase(f, run));
+        s.activity_revision = f.store.dirty_chat;
     }
     if (s.threads.get(hash(f.store.active_thread))) |i| {
         f.thread = threads[i];
@@ -660,6 +724,7 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             var has_live_collapsed = false;
             if (folded) {
                 for (f.store.active_runs) |run| {
+                    if (!b.isAnimatingRun(f, run)) continue;
                     if (s.threads.get(hash(run.ThreadID))) |ti| {
                         if (b.same(f.snap.Threads.?[ti].ProjectID, project.ID)) {
                             has_live_collapsed = true;
@@ -732,11 +797,13 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             } else if (v.hovered) {
                 try c.box(tile, 8.5, c.palette.sidebar_row_hover);
             }
-            const running = s.runs.contains(key);
-            const waiting = running and hasPendingApproval(f, t.ID);
+            const run: ?b.p.Run = if (s.runs.get(key)) |run_index| f.store.active_runs[run_index] else null;
+            const badge = (s.wait_phases.get(key) orelse WaitPhase.none).badge(f.s);
+            const waiting = badge.len != 0;
+            const running = !waiting and b.isAnimatingRun(f, run);
             if (rail) {
                 const mark = rect(tile.x + (tile.w - 24) / 2, tile.y + (tile.h - 24) / 2, 24, 24);
-                if (running) try paintMiniArcSpinner(f, mark.x + 12, mark.y + 12, 6.0) else if (runtime.len > 0) try c.agentTile(runtime, mark, false) else try c.icon(.message_square, mark.inset(.all(3)), c.palette.icon_muted);
+                if (waiting) try c.box(mark.inset(.all(8.75)), 3.25, c.palette.wait_accent) else if (running) try paintMiniArcSpinner(f, mark.x + 12, mark.y + 12, 6.0) else if (runtime.len > 0) try c.agentTile(runtime, mark, false) else try c.icon(.message_square, mark.inset(.all(3)), c.palette.icon_muted);
                 return;
             }
 
@@ -755,22 +822,13 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             }
 
             const row_hover = tile.contains(c.pointer) and c.layout.focus_trap == null;
-            const rel_time = if (!running) try formatRelativeTime(f, t.LastActiveAt) else "";
-            const live_lbl = if (waiting)
-                f.s.tr("Waiting", "待确认")
-            else if (running)
-                f.s.tr("Running", "运行中")
-            else
-                "";
-            const trail_text = if (running) live_lbl else rel_time;
-            var trail_w: f32 = 0;
-            if (row_hover and !t.Archived) {
-                trail_w = 48;
-            } else if (trail_text.len > 0) {
-                trail_w = @min(64, (try b.textWidth(c, trail_text, 11, .medium)) + 12);
-            } else if (s.seen.get(key) != hash(t.LastActiveAt)) {
-                trail_w = 20;
-            }
+            const duration = if (running) try elapsedLabel(f, run.?) else "";
+            const rel_time = if (duration.len == 0 and !waiting) try formatRelativeTime(f, t.LastActiveAt) else "";
+            const trail_text = b.fallback(badge, b.fallback(duration, rel_time));
+            const trail_weight = if (waiting) b.weight(600) else if (running) b.weight(520) else b.weight(450);
+            var trail_layout = try c.text.layoutLines(c.temp(), trail_text, .{ .px = 11 * c.scale, .weight = trail_weight, .tnum = true }, 0, .none, false);
+            defer trail_layout.deinit();
+            const trail_w: f32 = if (row_hover and !t.Archived) 48 else if (trail_text.len > 0) @ceil(trail_layout.metrics.width / c.scale) + 12 else if (s.seen.get(key) != hash(t.LastActiveAt)) 20 else 0;
 
             try paintHighlightedLabel(
                 c,
@@ -778,8 +836,8 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
                 b.fallback(t.Title, f.s.tr("New thread", "新会话")),
                 query,
                 13.5,
-                if (selected) .semibold else .regular,
-                c.palette.text,
+                if (selected) b.weight(600) else if (waiting or running) b.weight(560) else if (row_hover) b.weight(540) else b.weight(510),
+                if (selected or waiting or running or row_hover) c.palette.text else b.ui.theme.withAlpha(c.palette.text, 0.92),
             );
 
             if (row_hover and !t.Archived) {
@@ -801,29 +859,15 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
                     s.anchor = more_btn;
                     s.menu = true;
                 }
-            } else if (waiting) {
-                try c.labelStyled(rect(tile.right() - trail_w, tile.y, trail_w - 6, tile.h), live_lbl, .{
-                    .px = 11,
-                    .weight = .semibold,
-                    .align_x = .right,
-                    .color = c.palette.wait_accent,
-                });
-            } else if (running) {
-                const live_col: w.Color = switch (c.palette.preset) {
+            } else if (trail_text.len > 0) {
+                const trail_color: w.Color = if (waiting) c.palette.wait_accent else if (!running)
+                    b.ui.theme.withAlpha(c.palette.text_subtle, 0.72)
+                else switch (c.palette.preset) {
                     .graphite => c.palette.text_muted,
                     .nebula => if (c.palette.dark) b.ui.theme.hex(0xC4B5FD) else b.ui.theme.withAlpha(c.palette.primary, 0.90),
                     .spring_missive => b.ui.theme.withAlpha(c.palette.run_accent, 0.88),
                 };
-                try c.labelStyled(rect(tile.right() - trail_w, tile.y, trail_w - 6, tile.h), live_lbl, .{
-                    .px = 11,
-                    .weight = .medium,
-                    .align_x = .right,
-                    .color = live_col,
-                });
-            } else if (rel_time.len > 0) {
-                var tline = try c.text.layoutLines(c.temp(), rel_time, .{ .px = 11 * c.scale, .weight = .regular, .tnum = true }, (trail_w - 6) * c.scale, .none, true);
-                defer tline.deinit();
-                try tline.emitGlyphs(c.scene, (tile.right() - 6) * c.scale - tline.metrics.width, (tile.y + tile.h / 2) * c.scale - tline.line_height / 2, b.ui.theme.withAlpha(c.palette.text_subtle, 0.72));
+                try trail_layout.emitGlyphs(c.scene, (tile.right() - 6) * c.scale - trail_layout.metrics.width, (tile.y + tile.h / 2) * c.scale - trail_layout.line_height / 2, trail_color);
             } else if (s.seen.get(key) != hash(t.LastActiveAt)) {
                 try c.box(rect(tile.right() - 14, tile.y + (tile.h - 6) / 2, 6, 6), 3, c.palette.accent);
             }
@@ -1345,7 +1389,7 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
     const compact = r.w < 590 or (f.s.workspace_open and !f.s.workspace_bottom and r.w - s.width < 490);
     if (!compact) s.expand_in_compact = false;
     const rail = s.mode == .rail or (compact and !s.expand_in_compact and !s.search_open and s.search.text().len == 0);
-    const rail_w: f32 = 54;
+    const rail_w: f32 = 48;
     const expanded_w = @min(@max(216, s.width), @max(216, r.w - 220));
     const expanded = !rail and s.mode != .hidden;
     const target_w: f32 = if (s.mode == .hidden) 0 else if (rail) rail_w else expanded_w;
@@ -1521,7 +1565,6 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         y += 36;
     }
     y = try modeNav(f, area, y);
-    const lip_top = y;
     y = try paintScopeAndFilterBar(f, area, y);
     if (f.s.cli_mode) {
         try c.labelWeight(rect(area.x + 15, y, area.w - 30, 26), f.s.tr("Terminals", "终端会话"), 12, .semibold, c.palette.text_muted, false);
@@ -1529,8 +1572,6 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     }
     const dock_y = area.bottom() - 44;
     try threadList(f, rect(area.x + 3, y, width - 6, @max(0, dock_y - y)));
-    // Subtle 6px scroll-under gradient lip below Mode Nav etched seam
-    try paintScrollUnderLip(c, rect(area.x, lip_top, area.w, @max(0, dock_y - lip_top)));
 
     // Bottom utility footer: natural-width Settings button + four 32×32 r=8.5 icon buttons
     try c.box(rect(area.x, dock_y, width, 1), 0, sidebarSectionDividerColor(c.palette));
@@ -1568,4 +1609,42 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         };
     }
     try themeButton(f, rect(util_start_x + 34 * 3, dock_y + 6, 32, 32));
+}
+
+test "sidebar activity phases gate wakes and report live duration" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    var store = try b.Store.init(a, "sidebar-test");
+    defer store.deinit();
+    try store.select("p", "t");
+    store.connected = true;
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    try c.beginFrame(240, 200, 1, 10);
+    var run = b.p.Run{ .ID = "r", .ThreadID = "t", .State = "needs_reconcile", .StartedAt = "1970-01-01T00:01:00Z" };
+    try std.testing.expectEqualStrings("Needs confirmation", waitBadge(&f, run));
+    try std.testing.expect(!b.isAnimatingRun(&f, run));
+    run.State = "running";
+    f.snap.Approvals = &.{.{ .RunID = "r", .ThreadID = "t", .State = "pending" }};
+    try std.testing.expectEqualStrings("Awaiting approval", waitBadge(&f, run));
+    try std.testing.expect(!b.isAnimatingRun(&f, run));
+    f.snap.Approvals = null;
+    store.timeline = &.{.{ .RunID = "r", .Kind = "tool", .Title = "wait_agent", .Status = "inProgress" }};
+    try std.testing.expectEqualStrings("Waiting", waitBadge(&f, run));
+    try std.testing.expect(!b.isAnimatingRun(&f, run));
+    store.timeline = &.{};
+    try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
+    try std.testing.expect(b.isAnimatingRun(&f, run));
+    state.now_unix = 185;
+    try std.testing.expectEqualStrings("2m 5s", try elapsedLabel(&f, run));
+    try paintMiniArcSpinner(&f, 50, 50, 6);
+    try std.testing.expect(c.needsFrame());
+    try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
+    c.scheduler.window_focused = false;
+    try c.beginFrame(240, 200, 1, 10.1);
+    try paintMiniArcSpinner(&f, 50, 50, 6);
+    try std.testing.expect(!c.needsFrame());
+    try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
 }

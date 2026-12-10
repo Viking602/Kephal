@@ -31,30 +31,159 @@ pub fn paint(p: *Pane) !void {
     }
 }
 
+const rect = w.rect;
+const Thread = m.protocol.Thread;
+const ThreadList = std.ArrayList(*const Thread);
+
 fn archived(p: *Pane) !void {
-    const f = p.f;
-    const s = f.s;
-    try p.section(s.local("Session archive", "会话归档"));
-    const query = try s.editor(id("archived.search"), "", false);
-    _ = try w.textInput(f.c, id("archived.search"), p.row(34), query, .{ .placeholder = s.tr(.search_sessions) });
-    var count: usize = 0;
+    const c = p.f.c;
+    const s = p.f.s;
     for (s.data.threads) |thread| {
-        if (!thread.Archived or (!matches(thread.Title, query.text()) and !matches(thread.ID, query.text()))) continue;
-        count += 1;
-        const key = m.keyed(id("archived"), thread.ID);
-        try p.section(m.fallback(thread.Title, thread.ID));
-        const r = p.row(32);
-        try l.button(f, w.childId(key, 0), l.column(r, 0, 2, 8), s.tr(.restore_session), .secondary, .{ .thread_unarchive = thread.ID });
-        const confirming = s.confirm_delete == key;
-        if ((try w.button(f.c, w.childId(key, 1), l.column(r, 1, 2, 8), .{ .label = if (confirming) s.tr(.delete_session_title) else s.tr(.delete), .variant = if (confirming) .danger else .secondary })).clicked) {
-            if (confirming) {
-                try f.emit(.{ .thread_delete = thread.ID });
-                s.confirm_delete = null;
-            } else {
-                s.confirm_delete = key;
-                f.c.requestFrame();
-            }
+        if (thread.Archived) break;
+    } else {
+        const desc = s.local("Archived sessions are moved here to keep your home sidebar focused.", "已归档的会话会收纳到这里，让左侧栏保持专注。");
+        var lines = try c.text.layoutLines(c.temp(), desc, .{ .px = 12.5 * c.scale }, @max(1, p.body.w - 48) * c.scale, .word, false);
+        defer lines.deinit();
+        const card = p.row(148 + lines.metrics.height / c.scale);
+        if (card.intersect(p.view).isEmpty()) return;
+        try l.glassCard(c, card);
+        const tile = rect(card.x + (card.w - 40) / 2, card.y + 34, 40, 40);
+        try c.border(tile, 10, c.palette.accent_surface, ui.theme.withAlpha(c.palette.accent, 0.24), 1 / c.scale);
+        try c.icon(.archive, l.centered(tile, 20, 20), c.palette.accent);
+        try c.labelWeight(rect(card.x, tile.bottom() + 10, card.w, 20), s.local("No archived sessions yet.", "暂无已归档会话"), 14, .semibold, c.palette.text, true);
+        try lines.emitGlyphs(c.scene, card.x * c.scale + (card.w * c.scale - lines.metrics.width) / 2, (tile.bottom() + 40) * c.scale, c.palette.text_muted);
+        return;
+    }
+
+    const search_key = id("archived.search");
+    const editor = try s.editor(search_key, "", false);
+    const search = p.spacedRow(36, 10);
+    if (!search.intersect(p.view).isEmpty()) {
+        if (try studio.glassSearchInput(c, search_key, search, editor, s.local("Search archived titles or projects…", "搜索已归档会话标题或项目…"))) s.confirm_delete = null;
+    }
+    const query = std.mem.trim(u8, editor.text(), " \t\r\n");
+    const projects = s.data.projects;
+    // The final bucket retains sessions from missing or deleted projects.
+    const groups = try c.temp().alloc(ThreadList, projects.len + 1);
+    @memset(groups, .empty);
+    var project_index = std.StringHashMapUnmanaged(usize).empty;
+    for (projects, 0..) |project, i| {
+        if (project.ID.len > 0) try project_index.put(c.temp(), project.ID, i);
+    }
+    for (s.data.threads) |*thread| {
+        if (!thread.Archived) continue;
+        const i = project_index.get(thread.ProjectID) orelse projects.len;
+        if (query.len > 0 and !matches(thread.Title, query) and !matches(thread.ID, query) and !matches(thread.Branch, query)) {
+            if (i == projects.len or !(matches(projects[i].Name, query) or matches(projects[i].Path, query))) continue;
+        }
+        try groups[i].append(c.temp(), thread);
+    }
+    var any = false;
+    for (groups, 0..) |group, i| {
+        if (group.items.len == 0) continue;
+        any = true;
+        try archiveGroup(p, if (i < projects.len) projects[i] else null, group.items, query.len > 0);
+    }
+    if (!any) {
+        const card = p.row(144);
+        if (card.intersect(p.view).isEmpty()) return;
+        try l.glassCard(c, card);
+        try c.icon(.search, rect(card.x + (card.w - 20) / 2, card.y + 28, 20, 20), c.palette.icon_muted);
+        try c.labelWeight(rect(card.x, card.y + 58, card.w, 24), s.local("No matching archived sessions.", "没有匹配的归档会话"), 13.5, .semibold, c.palette.text, true);
+        const label = s.local("Clear filters", "清除筛选");
+        if (try l.glassButton(c, id("archived.clear"), l.centered(rect(card.x, card.y + 90, card.w, 26), try l.buttonWidth(c, label, null), 26), label, null, true)) {
+            try editor.setText("");
+            c.requestFrame();
         }
     }
-    if (count == 0) try p.note(s.local("No matching archived sessions", "没有匹配的归档会话"));
+}
+
+fn archiveTime(thread: *const Thread) m.Str {
+    const ts = if (thread.ArchivedAt.len == 0 or m.equal(thread.ArchivedAt, "0001-01-01T00:00:00Z")) thread.LastActiveAt else thread.ArchivedAt;
+    // The store writes UTC RFC3339Nano. Strip Z so optional fractional digits sort chronologically.
+    return std.mem.trimEnd(u8, ts, "Z");
+}
+
+fn archiveNewestFirst(_: void, a: *const Thread, b: *const Thread) bool {
+    const order = std.mem.order(u8, archiveTime(a), archiveTime(b));
+    return if (order == .eq) std.mem.order(u8, a.ID, b.ID) == .gt else order == .gt;
+}
+
+fn archiveGroup(p: *Pane, project: ?m.protocol.Project, threads: []*const Thread, filtering: bool) !void {
+    const c = p.f.c;
+    const s = p.f.s;
+    const key = if (project) |pr| m.keyed(id("archived.project"), pr.ID) else id("archived.unassigned");
+    const header = rect(p.body.x, p.y, p.body.w, 46);
+    var expanded = filtering or s.archived_expanded.contains(key);
+    const input = if (!header.intersect(p.view).isEmpty() and !filtering) try c.control(key, header, true) else w.Interaction{};
+    if (input.clicked) {
+        expanded = !expanded;
+        if (expanded) try s.archived_expanded.put(s.allocator, key, {}) else _ = s.archived_expanded.remove(key);
+        s.confirm_delete = null;
+        c.requestFrame();
+    }
+    const page_key = w.childId(key, 1);
+    const page_size = 10;
+    const limit = if (expanded and threads.len > page_size) @max(page_size, (try c.memory(page_key)).index) else page_size;
+    const shown = if (expanded) @min(threads.len, limit) else 0;
+    const paginated = expanded and threads.len > page_size;
+    const card = p.spacedRow(header.h + l.num(shown) * 42 + @as(f32, if (paginated) 40 else 0), 10);
+    if (card.intersect(p.view).isEmpty()) return;
+    try l.glassCard(c, card);
+    if (!header.intersect(p.view).isEmpty()) {
+        if (input.hovered) try l.hoverGlass(c, header.inset(.all(1)), 11);
+        if (input.focused and c.focus_visible) try c.border(header, 11, @splat(0), c.palette.focus, 1 / c.scale);
+        try c.icon(if (expanded) .chevron_down else .chevron_right, rect(header.x + 12, header.y + 16, 14, 14), c.palette.icon_muted);
+        try c.box(rect(header.x + 32, header.y + 13, 20, 20), 6, c.palette.surface_raised);
+        try c.icon(.folder, rect(header.x + 36, header.y + 17, 12, 12), c.palette.icon_muted);
+        const count = try p.f.fmt("{d} {s}", .{ threads.len, s.local("tasks", "个任务") });
+        const width = try l.buttonWidth(c, count, null);
+        try w.badge(c, rect(header.right() - 12 - width, header.y + 12, width, 22), count, .neutral);
+        const body = header.inset(.{ .left = 60, .right = width + 22 });
+        if (project) |pr| if (pr.Archived) {
+            const badge = rect(body.right() - 82, header.y + 13, 80, 19);
+            try w.badge(c, badge, s.tr(.archive), .neutral);
+        };
+        const path = if (project) |pr| pr.Path else "";
+        const title = if (project) |pr| m.fallback(pr.Name, s.local("Local folder", "本地文件夹")) else s.local("Other sessions", "其他会话");
+        try c.labelWeight(if (path.len > 0) rect(body.x, body.y + 4, body.w, 20) else body, title, 13.5, .semibold, c.palette.text, false);
+        if (path.len > 0) try c.label(rect(body.x, body.y + 24, body.w, 16), path, 11.5, c.palette.text_muted, false);
+    }
+    if (!expanded) return;
+    std.mem.sort(*const Thread, threads, {}, archiveNewestFirst);
+    for (threads[0..shown], 0..) |thread, i| {
+        const row = rect(card.x + 14, header.bottom() + l.num(i) * 42, card.w - 28, 42);
+        if (!row.intersect(p.view).isEmpty()) try archiveRow(p.f, row, thread);
+    }
+    if (paginated) {
+        const more = shown < threads.len;
+        const label = if (more) try p.f.fmt("{s} ({d})", .{ s.local("View more", "查看更多"), threads.len - shown }) else s.local("Show less", "收起部分会话");
+        if (try l.settingsGlassButton(c, w.childId(key, 2), rect(card.x + 14, card.bottom() - 39, card.w - 28, 36), label, null, true)) {
+            (try c.memory(page_key)).index = if (more) shown + page_size else page_size;
+            c.requestFrame();
+        }
+    }
+}
+
+fn archiveRow(f: *m.Frame, row: w.Rect, thread: *const Thread) !void {
+    const c = f.c;
+    const s = f.s;
+    const key = m.keyed(id("archived"), thread.ID);
+    const restore = s.local("Unarchive", "取消归档");
+    const width_button = try l.buttonWidth(c, restore, .rotate_ccw);
+    const restore_r = rect(row.right() - width_button, row.y + 8, width_button, 26);
+    try w.divider(c, rect(row.x, row.y, row.w, 1 / c.scale), false);
+    const brand = rect(row.x, row.y + 15, 16, 16);
+    if (thread.Runtime.len > 0) try c.runtimeBrand(thread.Runtime, brand, null) else try c.icon(.terminal, brand, c.palette.icon_muted);
+    const x = brand.right() + 8;
+    const width = @max(0, restore_r.x - 10 - x);
+    const timestamp_w: f32 = if (c.viewport.w >= 840) @min(150, width * 0.38) else 0;
+    const title = rect(x, row.y, width - timestamp_w, row.h);
+    try c.labelWeight(title, m.fallback(thread.Title, thread.ID), 13, .medium, c.palette.text, false);
+    if ((try c.control(w.childId(key, 9), title, true)).clicked) try f.emit(.{ .palette_execute = .{ .thread = thread.ID } });
+    if (timestamp_w > 0) try c.labelStyled(rect(title.right(), row.y, timestamp_w, row.h), archiveTime(thread), .{ .px = 11.5, .align_x = .right, .color = c.palette.text_subtle });
+    if (try l.glassButton(c, w.childId(key, 0), restore_r, restore, .rotate_ccw, true)) {
+        s.confirm_delete = null;
+        try f.emit(.{ .thread_unarchive = thread.ID });
+    }
 }

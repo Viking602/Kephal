@@ -89,7 +89,7 @@ pub fn paintTabGlideIfNeeded(f: *b.Frame) !void {
     }
 
     const has_target = s.cli_glide_row_index != null;
-    const alpha_val = try c.tweenFade(b.id("cli.tab.sel.alpha"), if (has_target) 1.0 else 0.0, 0.15, .softEase);
+    const alpha_val = try c.tween(b.id("cli.tab.sel.alpha"), if (has_target) 1.0 else 0.0, 0.15, .softEase);
     var pill_y = s.cli_glide_last_y;
     var pill_h = s.cli_glide_last_h;
     if (s.cli_glide_row_index) |idx| {
@@ -144,108 +144,220 @@ pub fn tabRow(c: *b.C, i: usize, r: b.R) !void {
     } else try c.box(rect(close.x + 9, close.y + 9, 6, 6), 3, dot);
 }
 
+const launch_order = [_][]const u8{ "claude", "codex", "agy", "pi", "dim", "shell" };
+
+fn shortName(s: *const b.WorkbenchState, kind: []const u8) []const u8 {
+    if (b.same(kind, "codex")) return "Codex";
+    if (b.same(kind, "agy")) return "Antigravity";
+    if (b.same(kind, "shell")) return s.tr("Shell", "本地 Shell");
+    return displayName(s, kind);
+}
+
+fn projectLetters(c: *b.C, name: []const u8) ![]const u8 {
+    var words = std.mem.tokenizeAny(u8, name, "-_ ./");
+    const first = words.next() orelse return "P";
+    const first_len = std.unicode.utf8ByteSequenceLength(first[0]) catch return "P";
+    if (first_len > first.len) return "P";
+    if (words.next()) |second| {
+        const second_len = std.unicode.utf8ByteSequenceLength(second[0]) catch return "P";
+        if (second_len > second.len) return "P";
+        return std.ascii.allocUpperString(c.temp(), try std.mem.concat(c.temp(), u8, &.{ first[0..first_len], second[0..second_len] }));
+    }
+    const len = if (first.len >= 2 and first[0] < 128 and first[1] < 128) 2 else first_len;
+    return std.ascii.allocUpperString(c.temp(), first[0..len]);
+}
+
+pub fn projectBadge(c: *b.C, r: b.R, project: b.p.Project) !void {
+    const ic = project.Icon orelse b.p.ProjectIcon{};
+    const swatches = [_][4]u24{
+        .{ 0xe3ebf9, 0x375d97, 0x28364c, 0xa6bce4 }, .{ 0xdff0e5, 0x326c4d, 0x273a32, 0x98cbae },
+        .{ 0xede6f6, 0x6e4d96, 0x362d47, 0xc3b0df }, .{ 0xf6e7da, 0x984a2d, 0x3e3028, 0xe0ad8f },
+        .{ 0xdfedf4, 0x35647c, 0x283a47, 0x98c8db }, .{ 0xf4e3ed, 0x8e416b, 0x402c3a, 0xdba9c4 },
+        .{ 0xf6edd0, 0x795417, 0x3a3325, 0xdcc486 }, .{ 0xddefea, 0x2b685d, 0x293c3a, 0x97c9bd },
+        .{ 0xf4dde1, 0x9b354b, 0x3e2a34, 0xe2a7b4 },
+    };
+    const keys = [_][]const u8{ "blue", "emerald", "violet", "orange", "cyan", "", "amber", "teal", "rose" };
+    const label = std.mem.trim(u8, project.Name, " \t\r\n");
+    var idx: usize = std.hash.Fnv1a_32.hash(try std.ascii.allocLowerString(c.temp(), label)) % 8;
+    var rim: f32 = 0.14;
+    for (keys, 0..) |color, i| if (color.len != 0 and std.ascii.eqlIgnoreCase(ic.color, color)) {
+        idx = i;
+        rim = 0.16;
+        break;
+    };
+    const sw = swatches[idx];
+    const bg = b.ui.theme.hex(if (c.palette.dark) sw[2] else sw[0]);
+    const fg = b.ui.theme.hex(if (c.palette.dark) sw[3] else sw[1]);
+    try c.border(r, r.h * 0.28, bg, b.ui.theme.withAlpha(fg, rim), 1);
+    if (b.same(ic.kind, "lucide") and ic.name.len > 0) {
+        const icon = std.meta.stringToEnum(w.IconId, ic.name) orelse .folder;
+        try c.icon(icon, r.inset(.all(r.h * 0.21)), fg);
+    } else {
+        const letters = if (ic.text.len != 0) try std.ascii.allocUpperString(c.temp(), ic.text) else try projectLetters(c, label);
+        try c.labelWeight(r, letters, r.h * 0.48, .bold, fg, true);
+    }
+}
+
 const LaunchLayout = struct {
     width: f32,
     columns: usize,
     height: f32,
 
-    fn init(s: *const b.WorkbenchState, w_pane: f32) LaunchLayout {
-        const width = @min(740, @max(1, w_pane - (if (w_pane < 400) @as(f32, 24) else 48)));
-        const cols: usize = if (width >= 590) 3 else if (width >= 360) 2 else 1;
-        const context_h: f32 = if (width < 420) 62 else 30;
-        return .{ .width = width, .columns = cols, .height = 100 + b.num(6 / cols) * 72 + context_h + 126 + (if (s.cli_tabs.len > 0) @as(f32, 36) else 0) };
+    fn init(s: *const b.WorkbenchState, stage_width: f32) LaunchLayout {
+        const width = @min(760, @max(1, stage_width - 56));
+        const cols: usize = if (width >= 660) 3 else 2;
+        const header_h: f32 = if (width < 450) 84 else 44;
+        const grid_h = b.num(6 / cols) * 88 - 10;
+        return .{ .width = width, .columns = cols, .height = header_h + 18 + 48 + 18 + 26 + grid_h + (if (s.cli_tabs.len > 0) @as(f32, 36) else 0) };
     }
 };
 
-fn pill(c: *b.C, bounds: b.R, label: []const u8) !void {
-    try c.box(bounds, bounds.h / 2, c.palette.surface_raised);
-    try c.labelWeight(bounds.inset(.symmetric(6, 0)), label, 11.5, .medium, c.palette.text_muted, true);
+fn spawn(f: *b.Frame, kind: []const u8) !void {
+    if (!f.store.connected) return;
+    f.s.cli_agent = kind;
+    try f.emit(.{ .cli_spawn = .{ .agent = kind, .prompt = try f.c.temp().dupe(u8, f.s.cli_prompt.text()), .project_id = f.store.active_project } });
+    try f.s.cli_prompt.setText("");
+    f.s.cli_composing = false;
+    f.c.requestFrame();
 }
+
+const LaunchBand = struct {
+    first: usize,
+    clip: usize,
+
+    fn start(c: *b.C) LaunchBand {
+        return .{ .first = c.scene.items.items.len, .clip = c.scene.clips.items.len };
+    }
+
+    fn translate(band: LaunchBand, c: *b.C, clock: f32, start_at: f32, end_at: f32, offset: f32) void {
+        if (clock >= end_at) return;
+        const remaining = 1 - std.math.clamp((clock - start_at) / (end_at - start_at), 0, 1);
+        c.scene.applyPoseAndOpacity(band.first, band.clip, 0, offset * remaining * remaining * remaining * c.scale, 1, 1, 0, 0, 1);
+    }
+};
 
 fn launchpad(c: *b.C, _: usize, r: b.R) !void {
     const f = b.Frame.get(c);
     const s = f.s;
+    const entrance = try c.memory(b.id("cli.launch.enter"));
+    if (!entrance.flag or entrance.first + 1 < c.serial) {
+        entrance.stamp = c.workbench_time;
+        entrance.flag = true;
+    }
+    entrance.first = @intCast(c.serial);
+    const clock: f32 = if (c.paused() or c.instant_transition) 1 else @floatCast(std.math.clamp((c.workbench_time - entrance.stamp) / 0.240, 0, 1));
+    if (clock < 1) c.animate();
+    const heading_band = LaunchBand.start(c);
     const layout = LaunchLayout.init(s, r.w);
     const width = layout.width;
     const x = r.x + (r.w - width) / 2;
-    var y = r.y + @max(12, (r.h - layout.height) / 2);
+    var y = r.y + 24 + @max(0, (r.h - 24 - 68 - layout.height) / 2);
     if (s.cli_tabs.len > 0) {
         const tab = activeTab(s) orelse s.cli_tabs[0];
         const label = try std.fmt.allocPrint(c.temp(), "{s} {s}", .{ s.tr("Back to", "返回"), b.fallback(tab.title, displayName(s, tab.agent_kind)) });
-        if ((try w.button(c, b.id("cli.back"), rect(x, y, @min(width, 38 + try b.textWidth(c, label, 14, .medium)), 28), .{ .label = label, .leading = .arrow_left, .variant = .ghost })).clicked) try select(f, tab);
+        if ((try w.button(c, b.id("cli.back"), rect(x, y, @min(width, 38 + try b.textWidth(c, label, 14, .medium)), 26), .{ .label = label, .leading = .arrow_left, .variant = .ghost })).clicked) try select(f, tab);
         y += 36;
     }
-    const project = b.fallback(f.project.Name, s.tr("Project", "项目"));
-    try w.badge(c, rect(x, y, @min(width, 20 + try b.textWidth(c, project, 11, .medium)), 20), project, .neutral);
-    try c.labelWeight(rect(x, y + 23, width, 39), s.tr("New CLI Session", "新建 CLI 终端会话"), 27, .semibold, c.palette.text, false);
-    try c.label(rect(x, y + 63, width, 20), f.project.Path, 12.5, c.palette.text_muted, false);
-    y += 100;
-    const enter_mem = try c.memory(b.id("cli.launchpad.enter"));
-    if (!enter_mem.flag) {
-        enter_mem.flag = true;
-        enter_mem.stamp = if (c.scheduler.reduce_motion or c.instant_transition or c.serial <= 1) c.now - 10.0 else c.now;
-    }
-    const raw_frac: f32 = if (c.scheduler.reduce_motion or c.instant_transition)
-        1.0
+    const brand = rect(x, y + 6, 32, 32);
+    if (f.project.Name.len == 0) try c.kephalMark(brand) else try projectBadge(c, brand, f.project);
+    const title = if (f.project.Name.len == 0) s.tr("New Terminal", "新建终端") else if (s.language == .en)
+        try std.fmt.allocPrint(c.temp(), "New Terminal in {s}", .{f.project.Name})
     else
-        @floatCast(std.math.clamp((c.now - enter_mem.stamp) / 0.260, 0.0, 1.0));
-    if (raw_frac < 1.0 and !c.paused()) c.animate();
+        try std.fmt.allocPrint(c.temp(), "在 {s} 启动终端", .{f.project.Name});
+    const compact = width < 450;
+    const metadata_width = @min(width, 228);
+    const title_w = @max(0, width - 43 - (if (compact) @as(f32, 0) else metadata_width + 12));
+    try c.labelWeight(rect(x + 43, y, title_w, 24), title, 18.5, b.weight(650), c.palette.text, false);
+    const path = rect(x + 43, y + 24, title_w, 20);
+    if ((try c.control(b.id("cli.project"), path, true)).clicked) try f.emit(.open_project_picker);
+    try c.labelStyled(path, b.fallback(f.project.Path, s.tr("Switch project", "切换项目")), .{ .px = 11, .mono = true, .color = c.palette.text_subtle });
+    const metadata = rect(if (compact) x else x + width - metadata_width, if (compact) y + 52 else y + 8, metadata_width, 28);
+    const host = b.fallback(s.cli_host_label, s.tr("Built-in", "内置终端"));
+    const shell = b.fallback(s.cli_shell_label, s.tr("Default shell", "默认 Shell"));
+    const hw = @min(metadata.w * 0.42, 18 + try b.textWidth(c, host, 11.5, .medium));
+    const sw = @min(@max(0, metadata.w - hw - 38), 18 + try b.textWidth(c, shell, 11.5, .medium));
+    var mx = metadata.right() - hw - sw - 38;
+    for ([_][]const u8{ host, shell }, [_]f32{ hw, sw }, 0..) |name, item_w, i| {
+        const item = rect(mx, metadata.y, item_w, 28);
+        const hit = try c.control(w.childId(b.id("cli.metadata"), i), item, true);
+        if (hit.clicked) try f.emit(.open_terminal_settings);
+        try c.border(item, 8, if (hit.hovered) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
+        try c.labelWeight(item.inset(.symmetric(6, 0)), name, 11.5, .medium, c.palette.text_muted, true);
+        mx += item_w + 5;
+    }
+    if ((try w.iconButton(c, b.id("cli.settings"), rect(mx, metadata.y, 28, 28), .settings, .{ .tooltip = s.tr("Terminal settings", "终端设置") })).clicked) try f.emit(.open_terminal_settings);
+    y += (if (compact) @as(f32, 84) else 44) + 18;
+    heading_band.translate(c, clock, 0, 0.54, 8);
+    const prompt_band = LaunchBand.start(c);
+    const bar = rect(x, y, width, 48);
+    try b.ui.glass.paintFloatingGlass(c, bar, 12, c.layout.focused == b.id("cli.prompt"));
+    const target = shortName(s, s.cli_agent);
+    const tw = @min(width * 0.42, 56 + try b.textWidth(c, target, 12, .semibold));
+    const selector = rect(x + 8, y + 8, tw, 32);
+    const target_key = b.id("cli.target");
+    var open = (try c.memory(target_key)).flag;
+    const sel_hit = try c.control(target_key, selector, true);
+    if (sel_hit.clicked) open = !open;
+    try c.border(selector, 8, if (sel_hit.hovered or open) c.palette.surface_hover else c.palette.surface_raised, if (sel_hit.hovered or open) c.palette.border_strong else c.palette.border_subtle, 1);
+    try mark(c, s.cli_agent, rect(selector.x + 9, selector.y + 8.75, 14.5, 14.5), false);
+    try c.labelWeight(rect(selector.x + 29.5, selector.y, @max(0, selector.w - 56), 32), target, 12, .semibold, c.palette.text, false);
+    try c.icon(.chevron_down, rect(selector.right() - 20.5, selector.y + 10.25, 11.5, 11.5), c.palette.text_subtle);
+    const has_draft = std.mem.trim(u8, s.cli_prompt.text(), " \t\r\n").len != 0;
+    const launch_label = if (has_draft) s.tr("Send ↵", "发送启动 ↵") else s.tr("Open ↵", "打开终端 ↵");
+    const launch = rect(bar.right() - 7 - @min(95, width * 0.28), y + 9, @min(95, width * 0.28), 30);
+    const launch_hit = try w.button(c, b.id("cli.launch"), launch, .{ .label = launch_label, .leading = .play, .variant = .primary, .disabled = !f.store.connected });
+    const end = if (has_draft) launch.x - 38 else launch.x - 8;
+    if (has_draft) {
+        if ((try w.iconButton(c, b.id("cli.clear"), rect(launch.x - 30, y + 13, 22, 22), .x, .{ .tooltip = s.tr("Clear", "清空") })).clicked) try s.cli_prompt.setText("");
+    }
+    const placeholder = if (s.language == .en) try std.fmt.allocPrint(c.temp(), "Initial prompt for {s} (Enter to launch, or leave empty)…", .{target}) else try std.fmt.allocPrint(c.temp(), "输入给 {s} 的首条指令回车启动，或留空直接按 Enter 打开终端…", .{target});
+    const input = try w.textInput(c, b.id("cli.prompt"), rect(selector.right() + 8, y + 7, @max(1, end - selector.right() - 8), 34), &s.cli_prompt, .{ .font = .{ .px = 13 }, .borderless = true, .placeholder = placeholder });
+    if (input.submitted or launch_hit.clicked) try spawn(f, s.cli_agent);
+    y += 48 + 18;
+    prompt_band.translate(c, clock, 0.16, 0.78, 10);
+    const grid_band = LaunchBand.start(c);
+    const shortcuts = if (@import("builtin").os.tag == .macos) s.tr("⌘N New · ⌘D Split", "⌘N 新建 · ⌘D 分屏") else s.tr("Ctrl+N New · Ctrl+Shift+D Split", "Ctrl+N 新建 · Ctrl+Shift+D 分屏");
+    const shortcuts_w: f32 = if (width > 460) 210 else 0;
+    try c.labelWeight(rect(x + 2, y, @max(0, width - shortcuts_w - 4), 16), s.tr("Quick Launch · Click any card to open terminal", "快速启动 · 点击即开终端"), 11.5, .semibold, c.palette.text_subtle, false);
+    if (shortcuts_w > 0) try c.labelStyled(rect(x + width - shortcuts_w - 2, y, shortcuts_w, 16), shortcuts, .{ .px = 10.5, .mono = true, .align_x = .right, .color = c.palette.text_subtle });
+    y += 26;
+    const cw = (width - 10 * b.num(layout.columns - 1)) / b.num(layout.columns);
+    const desc = [_][]const u8{ s.tr("Architecture & deep implementation", "主力架构设计与深度代码实现"), s.tr("Sandboxed execution & testing", "沙盒执行验证与自动化测试"), s.tr("Multimodal & global task planning", "多模态协作与全局任务规划"), s.tr("Minimal extensible multi-model agent", "多模型可扩展极简编码代理"), s.tr("Resident multiplexed Rust agent", "Rust 常驻多路复用代理"), s.tr("Native interactive login shell", "原生交互式命令行环境") };
+    for (launch_order, desc, 0..) |kind, explanation, i| {
+        const card = rect(x + b.num(i % layout.columns) * (cw + 10), y + b.num(i / layout.columns) * 88, cw, 78);
+        const hit = try c.control(b.keyId(b.id("cli.agent"), kind), card, f.store.connected);
+        if (hit.clicked) try spawn(f, kind);
+        const selected = b.same(kind, s.cli_agent);
+        const rim = if (hit.hovered or selected) b.ui.theme.withAlpha(c.palette.accent, if (hit.hovered) 0.55 else 0.32) else c.palette.border_subtle;
+        try c.border(card, 11, if (selected or hit.hovered) c.palette.surface_raised else c.palette.surface, rim, 1);
+        try mark(c, kind, rect(card.x + 14, card.y + 13, 28, 28), true);
+        const hint = if (selected) s.tr("Target", "当前目标") else commandHint(s, kind);
+        const hw_hint = @min(cw * 0.30, 12 + try b.textWidth(c, hint, 10, .medium));
+        try c.labelWeight(rect(card.x + 51, card.y + 13, @max(0, cw - hw_hint - 74), 28), displayName(s, kind), 13, b.weight(620), c.palette.text, false);
+        try c.labelStyled(rect(card.right() - hw_hint - 14, card.y + 17, hw_hint, 19), hint, .{ .px = 10, .mono = !selected, .color = if (selected) c.palette.accent else c.palette.text_subtle, .align_x = .right });
+        try c.label(rect(card.x + 14, card.y + 49, @max(0, cw - 28), 16), explanation, 11.5, c.palette.text_muted, false);
+    }
+    grid_band.translate(c, clock, 0.30, 1, 12);
+    (try c.memory(target_key)).flag = open;
+    _ = try w.popover(c, b.id("cli.target.menu"), selector, .{ .w = 268, .h = 226 }, &open, targetMenu);
+    if (!open) (try c.memory(target_key)).flag = false;
+}
 
-    const cw = (width - 8 * b.num(layout.columns - 1)) / b.num(layout.columns);
-    for (kinds, 0..) |kind, i| {
-        const card = rect(x + b.num(i % layout.columns) * (cw + 8), y + b.num(i / layout.columns) * 72, cw, 64);
-        const v = try c.control(b.keyId(b.id("cli.agent"), kind), card, true);
-        if (v.clicked) {
-            s.cli_agent = kind;
+fn targetMenu(c: *b.C, r: b.R) !void {
+    const f = b.Frame.get(c);
+    try c.labelWeight(rect(r.x + 10, r.y + 5, r.w - 20, 22), f.s.tr("Target CLI Agent", "选择命令行目标"), 11, .semibold, c.palette.text_subtle, false);
+    for (launch_order, 0..) |kind, i| {
+        const row = rect(r.x + 6, r.y + 30 + b.num(i) * 32, r.w - 12, 31);
+        const hit = try c.control(b.keyId(b.id("cli.target.option"), kind), row, true);
+        if (hit.hovered) try c.box(row, 8, c.palette.surface_hover);
+        try mark(c, kind, rect(row.x + 8, row.y + 7, 17, 17), false);
+        try c.labelWeight(rect(row.x + 34, row.y, row.w - 65, row.h), displayName(f.s, kind), 12.5, .medium, c.palette.text, false);
+        if (b.same(f.s.cli_agent, kind)) try c.icon(.check, rect(row.right() - 22, row.y + 9, 13, 13), c.palette.accent);
+        if (hit.clicked) {
+            f.s.cli_agent = kind;
+            (try c.memory(b.id("cli.target"))).flag = false;
             c.requestFrame();
         }
-        const card_first_item = c.scene.items.items.len;
-        const card_first_clip = c.scene.clips.items.len;
-        const selected = b.same(kind, s.cli_agent);
-        if (selected) {
-            try b.ui.glass.paintLiquidActivePill(c, card, 10, 1);
-            try c.border(card, 10, .{ 0, 0, 0, 0 }, b.ui.theme.withAlpha(c.palette.accent, 0.65), 1);
-        } else try c.border(card, 10, if (v.hovered or v.focused) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
-        try mark(c, kind, rect(card.x + 12, card.y + 18, 28, 28), true);
-        try c.labelWeight(rect(card.x + 49, card.y + 9, cw - 63, 22), displayName(s, kind), 13, .semibold, c.palette.text, false);
-        try c.labelStyled(rect(card.x + 49, card.y + 32, cw - 58, 18), commandHint(s, kind), .{ .px = 11.5, .mono = true, .color = c.palette.text_muted });
-        if (selected) {
-            const check = rect(card.right() - 16, card.y + 6, 11, 11);
-            try c.box(check, 6, c.palette.accent);
-            try c.icon(.check, check.inset(.all(1)), c.palette.primary_fg);
-        }
-        if (raw_frac < 1.0) {
-            const start_f = 0.06 * b.num(i);
-            const end_f = @min(1.0, start_f + 0.65);
-            const u = std.math.clamp((raw_frac - start_f) / (end_f - start_f), 0.0, 1.0);
-            const card_p: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, u));
-            if (card_p < 0.999) {
-                const ty = (1.0 - card_p) * 10.0 * c.scale;
-                const sc = 0.96 + 0.04 * card_p;
-                c.scene.applyPoseAndOpacity(card_first_item, card_first_clip, 0, ty, sc, sc, (card.x + card.w * 0.5) * c.scale, (card.y + card.h * 0.5) * c.scale, card_p);
-            }
-        }
-    }
-    y += b.num(6 / layout.columns) * 72;
-    const host = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ s.tr("Host", "托管宿主"), b.fallback(s.cli_host_label, s.tr("Built-in terminal", "内置终端")) });
-    const shell = try std.fmt.allocPrint(c.temp(), "Shell: {s}", .{b.fallback(s.cli_shell_label, s.tr("Default shell", "默认 Shell"))});
-    const compact = width < 420;
-    const avail = if (compact) width else width - 120;
-    const hw = @min(avail * 0.54, 14 + try b.textWidth(c, host, 11.5, .medium));
-    const sw = @min(avail - hw - 5, 14 + try b.textWidth(c, shell, 11.5, .medium));
-    try pill(c, rect(x, y, hw, 24), host);
-    try pill(c, rect(x + hw + 5, y, sw, 24), shell);
-    if (compact) y += 32;
-    if ((try w.button(c, b.id("cli.settings"), rect(if (compact) x else x + width - 112, y - 2, 112, 28), .{ .label = s.tr("Settings", "终端配置"), .leading = .settings, .variant = .ghost })).clicked) try f.emit(.open_terminal_settings);
-    y += 36;
-    const capsule = rect(x, y, width, 106);
-    try b.ui.glass.paintFloatingGlass(c, capsule, 14, true);
-    _ = try w.textArea(c, b.id("cli.prompt"), rect(x + 7, y + 6, width - 14, 53), &s.cli_prompt, .{ .borderless = true, .placeholder = s.tr("Enter an initial prompt, or launch an empty terminal…", "输入初始任务提示词（可选），或直接启动空白终端…") });
-    if ((try w.button(c, b.id("cli.launch"), rect(capsule.right() - 110, capsule.bottom() - 39, 100, 30), .{ .label = s.tr("Launch", "启动终端"), .leading = .terminal, .variant = .primary })).clicked) {
-        try f.emit(.{ .cli_spawn = .{ .agent = s.cli_agent, .prompt = try c.temp().dupe(u8, s.cli_prompt.text()), .project_id = f.store.active_project } });
-        try s.cli_prompt.setText("");
-        s.cli_composing = false;
-        c.requestFrame();
     }
 }
 
@@ -271,26 +383,39 @@ fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
             else => try newSession(f),
         };
     }
-    try mark(c, tab.agent_kind, rect(head.x + 10, head.y + 10, 18, 18), false);
-    var x = head.x + 35;
-    const available = @max(0, edge - x - 8);
+    const cy = head.y + head.h / 2;
+    const dot = tab.program_status_color orelse if (tab.live and !tab.exited) c.palette.success else b.ui.theme.withAlpha(c.palette.text_subtle, 0.55);
+    try c.box(rect(head.x + 10, cy - 3.25, 6.5, 6.5), 3.25, dot);
+    try mark(c, tab.agent_kind, rect(head.x + 23.5, cy - 6.75, 13.5, 13.5), false);
+    var x = head.x + 44;
+    const host = b.fallback(tab.host_label, if (b.same(tab.host_kind, "builtin")) s.tr("Built-in", "内置终端") else tab.host_kind);
+    const shell = tab.shell_label;
+    const hw = try b.textWidth(c, host, 11, .medium);
+    var shell_line = try c.text.layoutLines(c.temp(), shell, .{ .px = 11 * c.scale, .mono = true, .weight = b.weight(520) }, 0, .none, false);
+    defer shell_line.deinit();
+    const sw = @ceil(shell_line.metrics.width / c.scale);
+    const middle = host.len > 0 and shell.len > 0;
+    const dw: f32 = if (middle) try b.textWidth(c, "·", 11, .regular) else 0;
+    const meta_width = hw + sw + (if (middle) dw + 10 else 0);
+    const available = @max(0, edge - x - 6);
+    const show_meta = meta_width > 0 and available > 60 + meta_width;
     const title = b.fallback(tab.title, displayName(s, tab.agent_kind));
-    const tw = @min(if (available > 150) available * 0.50 else available - 12, 2 + try b.textWidth(c, title, 13, .semibold));
-    try c.labelWeight(rect(x, head.y, @max(0, tw), 38), title, 13, .semibold, c.palette.text, false);
-    x += @max(0, tw) + 6;
-    const host = b.fallback(tab.host_label, if (b.same(tab.host_kind, "tern")) "Tern" else if (b.same(tab.host_kind, "builtin") or tab.host_kind.len == 0) s.tr("Built-in", "内置终端") else s.tr("External terminal", "外部终端"));
-    const hw = 14 + try b.textWidth(c, host, 11.5, .medium);
-    const status_width: f32 = if (tab.exited) 52 else 10;
-    const cw = @min(edge - x - hw - status_width - 16, 14 + try b.textWidth(c, tab.cwd, 11.5, .medium));
-    if (tab.cwd.len > 0 and cw > 36) {
-        try pill(c, rect(x, head.y + 8, cw, 21), tab.cwd);
-        x += cw + 5;
+    const tw = @min(@max(0, available - (if (show_meta) 15 + meta_width else 0)), try b.textWidth(c, title, 12.5, .semibold));
+    try c.labelWeight(rect(x, head.y, tw, head.h), title, 12.5, .semibold, c.palette.text, false);
+    x += tw + 7;
+    if (show_meta) {
+        try c.box(rect(x, cy - 5.5, 1, 11), 0, c.palette.border_subtle);
+        x += 8;
+        if (host.len != 0) {
+            try c.labelWeight(rect(x, head.y, hw, head.h), host, 11, .medium, c.palette.text_subtle, false);
+            x += hw;
+        }
+        if (middle) {
+            try c.label(rect(x + 5, head.y, dw, head.h), "·", 11, b.ui.theme.withAlpha(c.palette.text_subtle, 0.65), false);
+            x += 10 + dw;
+        }
+        if (shell.len != 0) try c.labelStyled(rect(x, head.y, sw, head.h), shell, .{ .px = 11, .mono = true, .weight = b.weight(520), .color = c.palette.text_subtle });
     }
-    if (edge - x > hw + status_width + 5) {
-        try pill(c, rect(x, head.y + 8, hw, 21), host);
-        x += hw + 5;
-    }
-    if (tab.exited and edge - x >= 48) try w.badge(c, rect(x, head.y + 9, 48, 20), s.tr("Exited", "已退出"), .neutral) else try c.box(rect(x, head.y + 16, 6, 6), 3, if (tab.live and !tab.exited) c.palette.success else c.palette.text_subtle);
     if (s.cli_composing) return;
     s.cli_terminal_rect = rect(pane.x, head.bottom(), pane.w, @max(0, pane.bottom() - head.bottom()));
     try c.border(s.cli_terminal_rect, 0, b.ui.theme.withAlpha(c.palette.code_bg, 0.22), c.palette.border_subtle, 1 / c.scale);
@@ -298,8 +423,24 @@ fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
 
 pub fn paint(f: *b.Frame, pane: b.R) !void {
     if (!f.s.cli_composing) if (activeTab(f.s)) |tab| return terminal(f, pane, tab);
+    if (f.snap.Projects == null or f.snap.Projects.?.len == 0) {
+        const center = pane.y + pane.h / 2;
+        try f.c.labelWeight(rect(pane.x, center - 52, pane.w, 26), f.s.tr("Open a local project", "打开本地项目"), 18.5, b.weight(650), f.c.palette.text, true);
+        try f.c.label(rect(pane.x, center - 18, pane.w, 20), f.s.tr("Choose a local folder or Git repository to start working.", "选择本地文件夹或 Git 仓库开始工作。"), 13, f.c.palette.text_muted, true);
+        if ((try w.button(f.c, b.id("cli.project"), rect(pane.x + (pane.w - 120) / 2, center + 12, 120, 30), .{ .label = f.s.tr("Open project", "打开项目"), .leading = .folder_plus })).clicked) try f.emit(.open_project_picker);
+        return;
+    }
     const list = &f.s.cli_launch_list;
     if (list.itemCount() == 0) try list.setItemCount(1);
-    list.updateItemHeight(0, @max(pane.h, LaunchLayout.init(f.s, pane.w).height + 24));
+    list.updateItemHeight(0, @max(pane.h, @max(460, LaunchLayout.init(f.s, pane.w).height + 24 + 68)));
     try w.virtualListView(f.c, b.id("cli.launchpad"), pane, list, 1, launchpad);
+}
+
+test "launchpad column width and quick-launch wrap respect reference breakpoints" {
+    var state = try b.WorkbenchState.init(std.testing.allocator);
+    defer state.deinit();
+    try std.testing.expectEqual(@as(f32, 760), LaunchLayout.init(&state, 1200).width);
+    try std.testing.expectEqual(@as(usize, 3), LaunchLayout.init(&state, 716).columns);
+    try std.testing.expectEqual(@as(usize, 2), LaunchLayout.init(&state, 715).columns);
+    try std.testing.expectEqual(@as(f32, 344), LaunchLayout.init(&state, 400).width);
 }

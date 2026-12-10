@@ -283,7 +283,7 @@ test "local PNG uploads both resolutions, modal zoom, pan and dismissal release 
     const modal_pixels = try t.readbackBGRA(a);
     defer a.free(modal_pixels);
     try T.expect(inkCount(t, modal_pixels, rect(150, 190, 120, 30), red, 4) > 2800);
-    try T.expect(t.lastStats().blur_passes > 0);
+    try T.expectEqual(@as(u32, 0), t.lastStats().blur_passes);
     try click(t, b.id("lightbox.plus"));
     try T.expectApproxEqAbs(@as(f32, 1.35), f.lb.zoom, 0.001);
     try click(t, b.id("lightbox.minus"));
@@ -309,6 +309,37 @@ test "local PNG uploads both resolutions, modal zoom, pan and dismissal release 
     try click(t, b.id("photo"));
     try click(t, b.id("lightbox.close"));
     try T.expect(!f.lb.open and t.ctx.layout.focus_trap == null);
+    // The first frame after a long idle starts at the source, then grows to the fitted image.
+    const origin = rect(16, 24, 130, 92);
+    f.lb.openImageFrom(path, "Photo", origin, 10, b.id("photo"), 0);
+    try t.advance(1000);
+    const image_id = b.id("lightbox.image");
+    const start_frame = try region(t, image_id);
+    try T.expectApproxEqAbs(origin.w, start_frame.w, 0.01);
+    try T.expectApproxEqAbs(origin.y + origin.h / 2, start_frame.y + start_frame.h / 2, 0.01);
+    try t.advance(160);
+    const halfway = try region(t, image_id);
+    try T.expect(halfway.x + halfway.w / 2 > 81 and halfway.x + halfway.w / 2 < 320);
+    try t.advance(160);
+    try T.expectApproxEqAbs(@as(f32, 576), (try region(t, image_id)).w, 0.01);
+    f.lb.close();
+    try t.frame();
+    try t.advance(130);
+    for (t.ctx.scene.items.items) |item| {
+        if (item.image == full.handle) {
+            try T.expect(item.i.rect[2] > origin.w and item.i.rect[2] < 576);
+            break;
+        }
+    } else return error.MissingClosingImage;
+    try t.advance(130);
+
+    // Reduced motion keeps the fitted geometry throughout its 150 ms opacity fade.
+    t.ctx.scheduler.reduce_motion = true;
+    f.lb.openImageFrom(path, "Photo", origin, 10, b.id("photo"), 0);
+    try t.frame();
+    try T.expectApproxEqAbs(@as(f32, 576), (try region(t, image_id)).w, 0.01);
+    try t.advance(75);
+    try T.expectApproxEqAbs(@as(f32, 32), (try region(t, image_id)).x, 0.01);
     try f.cache.deinit(renderer);
     try T.expect(!renderer.resources.textures.contains(thumb.handle) and !renderer.resources.textures.contains(full.handle));
 }

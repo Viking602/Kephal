@@ -13,10 +13,12 @@ pub const Annotation = struct {
     entry_key: u64,
     quote_text: []u8,
     note: []u8,
+    list_editor: ?Editor = null,
     anchor_x: f32 = 8,
     anchor_y: f32 = 6,
 
     pub fn deinit(self: *Annotation, a: A) void {
+        if (self.list_editor) |*editor| editor.deinit();
         a.free(self.entry_id);
         a.free(self.quote_text);
         a.free(self.note);
@@ -28,6 +30,9 @@ pub const AnnotationState = struct {
     next_id: u64 = 1,
     active_pin_id: ?u64 = null,
     note_editor: ?Editor = null,
+    quotes_open: bool = false,
+    quote_list: ?b.core.virtual_list.VirtualList = null,
+    remove_quote: ?u64 = null,
     context_open: bool = false,
     context_anchor: b.R = .{},
     context_entry_id: std.ArrayList(u8) = .empty,
@@ -39,6 +44,7 @@ pub const AnnotationState = struct {
     pub fn deinit(self: *AnnotationState, a: A) void {
         self.clear(a);
         self.items.deinit(a);
+        if (self.quote_list) |*list| list.deinit();
         if (self.note_editor) |*ed| ed.deinit();
         self.context_entry_id.deinit(a);
         self.context_quote.deinit(a);
@@ -49,6 +55,9 @@ pub const AnnotationState = struct {
         for (self.items.items) |*item| item.deinit(a);
         self.items.clearRetainingCapacity();
         self.active_pin_id = null;
+        self.quotes_open = false;
+        self.remove_quote = null;
+        if (self.quote_list) |*list| list.scrollTo(0);
     }
 
     pub fn add(self: *AnnotationState, a: A, entry_id: []const u8, entry_key: u64, quote: []const u8, note: []const u8, anchor_x: f32, anchor_y: f32) !u64 {
@@ -87,6 +96,7 @@ pub const AnnotationState = struct {
                 item.deinit(a);
                 _ = self.items.orderedRemove(i);
                 if (self.active_pin_id == id) self.active_pin_id = null;
+                if (self.items.items.len == 0) self.quotes_open = false;
                 return true;
             }
         }
@@ -180,15 +190,21 @@ pub fn paintMessagePins(f: *b.Frame, entry_key: u64, row_rect: b.R) !void {
     var remove_id: ?u64 = null;
     for (st.items.items, 0..) |ann, idx| {
         if (ann.entry_key != entry_key) continue;
-        const px = row_rect.x + std.math.clamp(ann.anchor_x, 4, @max(4, row_rect.w - 26));
-        const py = row_rect.y + std.math.clamp(ann.anchor_y, 2, @max(2, row_rect.h - 24));
-        const pin_r = rect(px, py, 20, 20);
+        const px = row_rect.x + (if (row_rect.w > 32) std.math.clamp(ann.anchor_x, 6, row_rect.w - 26) else ann.anchor_x);
+        const py = row_rect.y + (if (row_rect.h > 28) std.math.clamp(ann.anchor_y, 0, row_rect.h - 24) else ann.anchor_y);
+        const pin_r = rect(px, py, 22, 22);
         const pin_key = b.keyId(b.id("ann.pin"), std.mem.asBytes(&ann.id));
         const hit = try c.control(pin_key, pin_r, true);
         const is_open = st.active_pin_id == ann.id;
-        try c.box(pin_r, 10, if (hit.hovered or is_open) pin_blue_hover else pin_blue);
+        const raised = hit.hovered or is_open;
+        const q = c.pixels(pin_r);
+        var shadow = q;
+        shadow[1] += c.scale * (if (raised) @as(f32, 4) else 2);
+        try c.scene.shadow(shadow, 11 * c.scale, b.ui.theme.withAlpha(pin_blue, if (raised) 0.48 else 0.35), c.scale * (if (raised) @as(f32, 6) else 4), q, false);
+        c.scene.items.items[c.scene.items.items.len - 1].i.radii[3] = 3 * c.scale;
+        c.scene.items.items[c.scene.items.items.len - 1].i.inner[3] = 3 * c.scale;
+        try numberedPin(c, pin_r, 3, if (raised) pin_blue_hover else pin_blue, idx + 1, 11);
         const num_lbl = try std.fmt.allocPrint(c.temp(), "{d}", .{idx + 1});
-        try c.labelWeight(pin_r, num_lbl, 10.5, .bold, .{ 1, 1, 1, 1 }, true);
         if (hit.clicked) {
             if (is_open) {
                 st.active_pin_id = null;
@@ -200,7 +216,7 @@ pub fn paintMessagePins(f: *b.Frame, entry_key: u64, row_rect: b.R) !void {
             c.requestFrame();
         }
         if (is_open) {
-            const pop = w.placePopover(c.viewport, pin_r, 290, 128);
+            const pop = w.placePopover(c.viewport, pin_r, 300, 128);
             try c.pushOverlay(null, false);
             defer c.popOverlay();
             try b.ui.glass.paintOverlayGlass(c, pop, 12, .popover);
@@ -226,57 +242,131 @@ pub fn paintMessagePins(f: *b.Frame, entry_key: u64, row_rect: b.R) !void {
     }
 }
 
-/// Height needed for the composer annotation strip (0 when empty).
+fn numberedPin(c: *b.C, r: b.R, tail: f32, color: w.Color, number: usize, px: f32) !void {
+    try c.scene.box(c.pixels(r), r.h / 2 * c.scale, color);
+    c.scene.items.items[c.scene.items.items.len - 1].i.radii[3] = tail * c.scale;
+    const label = try std.fmt.allocPrint(c.temp(), "{d}", .{number});
+    var digits = try c.text.layoutLines(c.temp(), label, .{ .px = px * c.scale, .weight = .bold, .tnum = true }, 0, .none, false);
+    defer digits.deinit();
+    try digits.emitGlyphs(c.scene, (r.x + r.w / 2) * c.scale - digits.metrics.width / 2, (r.y + r.h / 2) * c.scale - digits.line_height / 2, .{ 1, 1, 1, 1 });
+}
+
+pub fn settingsGlassTint(c: *b.C, light: f32, dark: f32) w.Color {
+    const p = c.palette;
+    const white = b.ui.theme.hex(0xFFFFFF);
+    const base = if (p.dark) (if (p.surface[3] >= 200.0 / 255.0) p.surface else b.ui.theme.mix(p.panel_opaque, white, 0.06)) else if (p.surface_raised[3] >= 200.0 / 255.0) p.surface_raised else white;
+    return b.ui.theme.withAlpha(base, b.ui.theme.glassTint(if (p.dark) dark else light, p.glass_level));
+}
+
 pub fn stripHeight(st: *const AnnotationState) f32 {
     return if (st.items.items.len > 0) 32 else 0;
 }
 
-/// Paints the removable annotation chips strip inside the composer above the editor.
-pub fn paintComposerStrip(f: *b.Frame, r: b.R) !void {
-    const c = f.c;
+fn quoteListRow(c: *b.C, index: usize, r: b.R) !void {
+    const f = b.Frame.get(c);
     const st = &f.s.timeline.annotations;
-    if (st.items.items.len == 0 or r.isEmpty()) return;
+    const ann = &st.items.items[index];
+    const key = b.keyId(b.id("ann.list.item"), std.mem.asBytes(&ann.id));
+    const blue = b.ui.theme.hex(0x0A84FF);
+    const card = r.inset(.{ .right = 6, .bottom = if (index + 1 == st.items.items.len) 0 else 8 });
+    try c.border(card, 10, settingsGlassTint(c, 0.56, 0.34), c.palette.border_subtle, 1);
+    const inner = card.inset(.symmetric(10, 8));
+    try numberedPin(c, rect(inner.x, inner.y, 18, 18), 2, blue, index + 1, 10);
+    const preview = rect(inner.x + 25, inner.y, @max(1, inner.w - 52), 34);
+    try c.box(rect(preview.x, preview.y, 2, preview.h), 0, b.ui.theme.withAlpha(blue, 0.75));
+    const text_x = preview.x + 10;
+    const text_w = @max(1, preview.w - 10);
+    var lines = try c.text.layoutLines(c.temp(), ann.quote_text, .{ .px = 11.5 * c.scale }, text_w * c.scale, .word, false);
+    defer lines.deinit();
+    if (lines.lines.items.len > 0) {
+        const first = lines.lines.items[0];
+        try c.label(rect(text_x, preview.y, text_w, 16.33), ann.quote_text[first.from..first.to], 11.5, c.palette.text_muted, false);
+        if (lines.lines.items.len > 1) {
+            const second = lines.lines.items[1];
+            const rest = if (lines.lines.items.len > 2) try std.mem.concat(c.temp(), u8, &.{ ann.quote_text[second.from..second.to], "…" }) else ann.quote_text[second.from..second.to];
+            try c.label(rect(text_x, preview.y + 16.33, text_w, 16.33), rest, 11.5, c.palette.text_muted, false);
+        }
+    }
+    const rm = rect(inner.right() - 20, inner.y, 20, 20);
+    const remove = try c.control(b.keyId(key, "remove"), rm, true);
+    if (remove.hovered) try c.box(rm, 6, c.palette.danger_surface);
+    try c.icon(.x, rm.inset(.all(4.25)), if (remove.hovered) c.palette.danger else c.palette.text_subtle);
+    if (remove.clicked) st.remove_quote = ann.id;
+    if (ann.list_editor == null) ann.list_editor = try Editor.init(f.s.allocator, .{ .multiline = false });
+    const ed = &ann.list_editor.?;
+    if (!b.same(ed.text(), ann.note)) try ed.setText(ann.note);
+    const input = try w.textInput(c, b.keyId(key, "note"), rect(inner.x, preview.bottom() + 6, inner.w, 26), ed, .{ .placeholder = f.s.tr("Add a note (optional)…", "添加批注说明（可选）…") });
+    if (input.changed) {
+        try st.updateNote(f.s.allocator, ann.id, ed.text());
+        if (st.active_pin_id == ann.id and st.note_editor != null) try st.note_editor.?.setText(ed.text());
+    }
+}
 
-    const pin_blue = b.ui.theme.hex(0x0A84FF);
-    const clear_lbl = f.s.tr("Clear", "清空");
-    const clear_w = 14 + try b.textWidth(c, clear_lbl, 11, .medium);
-    const clear_r = rect(r.right() - clear_w, r.y + 3, clear_w, 24);
-    const clear_hit = try c.control(b.id("ann.strip.clear"), clear_r, true);
-    if (clear_hit.hovered or clear_hit.focused) try c.box(clear_r, 6, c.palette.danger_surface);
-    try c.labelWeight(clear_r, clear_lbl, 11, .medium, if (clear_hit.hovered) c.palette.danger else c.palette.text_subtle, true);
-    if (clear_hit.clicked) {
+const quote_row_height = 90;
+fn quotePanelHeight(count: usize) f32 {
+    return 50 + @min(260, b.num(count) * quote_row_height - 8);
+}
+
+fn paintQuotes(c: *b.C, r: b.R) !void {
+    const f = b.Frame.get(c);
+    const st = &f.s.timeline.annotations;
+    const clear_text = f.s.tr("Clear all", "清空");
+    const clear_w = 16 + try b.textWidth(c, clear_text, 11, b.weight(540));
+    const clear_r = rect(r.right() - 12 - clear_w, r.y + 10, clear_w, 22);
+    try c.icon(.message_square, rect(r.x + 12, r.y + 14.5, 13, 13), b.ui.theme.hex(0x0A84FF));
+    const title = try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ f.s.tr("Quoted comments", "已添加的注释"), st.items.items.len });
+    try c.labelWeight(rect(r.x + 31, r.y + 10, @max(0, clear_r.x - r.x - 37), 22), title, 12.5, b.weight(620), c.palette.text, false);
+    const clear = try c.control(b.id("ann.strip.clear"), clear_r, true);
+    if (clear.hovered) try c.box(clear_r, 6, c.palette.surface_hover);
+    try c.labelWeight(clear_r, clear_text, 11, b.weight(540), c.palette.text_muted, true);
+    if (clear.clicked) {
         st.clear(f.s.allocator);
         c.requestFrame();
         return;
     }
-
-    var x = r.x;
-    const max_x = clear_r.x - 6;
-    var remove_id: ?u64 = null;
-    for (st.items.items, 0..) |ann, i| {
-        if (x + 48 > max_x) break;
-        const snippet = if (ann.quote_text.len > 28) ann.quote_text[0..28] else ann.quote_text;
-        const lbl = try std.fmt.allocPrint(c.temp(), "{d} · {s}", .{ i + 1, snippet });
-        const chip_w = @min(max_x - x, @min(190, 34 + try b.textWidth(c, lbl, 11.5, .medium)));
-        const chip = rect(x, r.y + 3, chip_w, 24);
-        const key = b.keyId(b.id("ann.chip"), std.mem.asBytes(&ann.id));
-        const rm_r = rect(chip.right() - 20, chip.y + 3, 18, 18);
-        const rm_hit = try c.control(b.keyId(key, "x"), rm_r, true);
-        const chip_hit = try c.control(key, rect(chip.x, chip.y, @max(0, chip.w - 20), chip.h), true);
-        try c.border(chip, 12, if (chip_hit.hovered) c.palette.surface_hover else b.ui.theme.withAlpha(pin_blue, 0.12), b.ui.theme.withAlpha(pin_blue, 0.35), 1);
-        try c.labelWeight(rect(chip.x + 8, chip.y, @max(0, chip.w - 28), chip.h), lbl, 11.5, .medium, c.palette.text, false);
-        try c.icon(.x, rm_r.inset(.all(3)), if (rm_hit.hovered) c.palette.danger else c.palette.text_muted);
-        if (rm_hit.clicked) remove_id = ann.id;
-        if (chip_hit.clicked) {
-            st.active_pin_id = if (st.active_pin_id == ann.id) null else ann.id;
-            c.requestFrame();
-        }
-        x += chip_w + 6;
+    if (st.quote_list == null) {
+        st.quote_list = .init(f.s.allocator);
+        st.quote_list.?.setEstimatedHeight(quote_row_height);
     }
-    if (remove_id) |rid| {
-        _ = st.remove(f.s.allocator, rid);
+    const list = &st.quote_list.?;
+    try list.setItemCount(st.items.items.len);
+    for (0..st.items.items.len) |i| list.updateItemHeight(i, if (i + 1 == st.items.items.len) quote_row_height - 8 else quote_row_height);
+    try w.virtualListView(c, b.id("ann.list"), r.inset(.{ .top = 40, .left = 12, .right = 12, .bottom = 10 }), list, st.items.items.len, quoteListRow);
+    if (st.remove_quote) |id| {
+        _ = st.remove(f.s.allocator, id);
+        st.remove_quote = null;
         c.requestFrame();
     }
+}
+
+pub fn paintComposerStrip(f: *b.Frame, r: b.R) !void {
+    const c = f.c;
+    const st = &f.s.timeline.annotations;
+    if (st.items.items.len == 0 or r.isEmpty()) return;
+    const n = st.items.items.len;
+    const label = if (n == 1) f.s.tr("1 comment", "1 条注释") else if (f.s.language == .en) try std.fmt.allocPrint(c.temp(), "{d} comments", .{n}) else try std.fmt.allocPrint(c.temp(), "{d} 条注释", .{n});
+    const width = 20 + 13 + 6 + try b.textWidth(c, label, 12, b.weight(560));
+    const button = rect(r.x, r.y + (r.h - 28) / 2, @min(width, r.w), 28);
+    const hit = try c.control(b.id("ann.strip.count"), button, true);
+    if (hit.clicked) {
+        st.quotes_open = !st.quotes_open;
+        c.requestFrame();
+    }
+    const active = hit.hovered or st.quotes_open;
+    if (!active) {
+        var q = c.pixels(button);
+        q[1] += c.scale;
+        try c.scene.shadow(q, 10 * c.scale, b.ui.theme.withAlpha(c.palette.shadow, 0.35), 1.5 * c.scale, c.pixels(button), false);
+    }
+    try c.border(button, 10, if (active) c.palette.surface_hover else settingsGlassTint(c, 0.72, 0.42), if (active) b.ui.theme.withAlpha(c.palette.accent, 0.45) else c.palette.border, 1);
+    try c.icon(.message_square, rect(button.x + 10, button.y + 7.5, 13, 13), if (active) c.palette.accent else c.palette.text_muted);
+    try c.labelWeight(rect(button.x + 29, button.y, @max(0, button.w - 39), 28), label, 12, b.weight(560), c.palette.text, false);
+    _ = try w.popover(c, b.id("ann.quotes.pop"), button, .{ .w = 364, .h = quotePanelHeight(n), .radius = 14 }, &st.quotes_open, paintQuotes);
+}
+
+test "quoted comment popup reserves the header and caps the scroll region at 260" {
+    try std.testing.expectEqual(@as(f32, 132), quotePanelHeight(1));
+    try std.testing.expectEqual(@as(f32, 310), quotePanelHeight(8));
 }
 
 /// Paints the message right-click context menu ("Quote & Annotate", "Copy").

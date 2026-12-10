@@ -246,8 +246,9 @@ pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
         }
         return;
     }
-    if (c.wallpaper_visible) try c.scene.backdropBlur(c.pixels(r), radius * c.scale, theme.glassBlur(8, p.glass_level) * c.scale);
-    try c.box(r, radius, alpha(tint.rgb, theme.glassTint(tint.opacity, p.glass_level)));
+    const fill = alpha(tint.rgb, theme.glassTint(tint.opacity, p.glass_level));
+    if (c.wallpaper_visible and fill[3] < 1) try c.scene.backdropBlur(c.pixels(r), radius * c.scale, theme.glassBlur(8, p.glass_level) * c.scale);
+    try c.box(r, radius, fill);
     if (stage) {
         switch (p.preset) {
             .spring_missive => if (p.dark) {
@@ -330,8 +331,9 @@ pub fn paintFloatingGlass(c: *C, r: Rect, radius: f32, elevated: bool) !void {
     const p = c.palette;
     const tint = floatingDockGlassTint(p, elevated);
     try shadow(c, r, radius, 8, 28, floatingDockGlassShadow(p));
-    if (p.glass_level > 0.005) try c.scene.backdropBlur(c.pixels(r), radius * c.scale, theme.glassBlur(std.math.clamp(@min(r.w, r.h) * 0.10, 3, 20), p.glass_level) * c.scale);
-    try c.border(r, radius, alpha(tint, theme.glassTint(tint[3], p.glass_level)), floatingDockGlassBorder(p), 1);
+    const fill = alpha(tint, theme.glassTint(tint[3], p.glass_level));
+    if (fill[3] < 1) try c.scene.backdropBlur(c.pixels(r), radius * c.scale, theme.glassBlur(std.math.clamp(@min(r.w, r.h) * 0.10, 3, 20), p.glass_level) * c.scale);
+    try c.border(r, radius, fill, floatingDockGlassBorder(p), 1);
     try paintLiquidGlassBevel(c, r, radius, elevated);
 }
 
@@ -339,16 +341,20 @@ pub const OverlayKind = enum { modal, popover, dropdown };
 pub fn paintOverlayGlass(c: *C, r: Rect, radius: f32, kind: OverlayKind) !void {
     if (r.isEmpty()) return;
     const p = c.palette;
-    const sh_y: f32 = if (kind == .modal) 24 else 8;
-    const sh_blur: f32 = if (kind == .modal) 68 else 24;
+    const sh_y: f32 = if (kind == .modal) 28 else 8;
+    const sh_blur: f32 = if (kind == .modal) 84 else 24;
     try shadow(c, r, radius, sh_y, sh_blur, liquidGlassShadow(p));
-    if (p.glass_level <= 0.005) return c.border(r, radius, alpha(p.panel_opaque, 1), liquidGlassBorder(p), 1 / c.scale);
+    const surface = if (kind == .modal) theme.settingsSheetBase(p) else if (p.dark) p.panel_opaque else theme.mix(p.panel_opaque, white, 0.35);
+    if (p.glass_level <= 0.005) return c.border(r, radius, alpha(surface, 1), liquidGlassBorder(p), 1 / c.scale);
     const q = c.pixels(r);
     const short = @min(q[2], q[3]);
     const lens = if (kind == .modal) theme.settingsGlass(p, short, c.scale) else blk: {
-        const base: f32 = if (p.preset == .graphite) (if (p.dark) @as(f32, 0.44) else 0.40) else if (p.dark) @as(f32, 0.38) else 0.34;
-        const tint = alpha(p.panel_opaque, theme.glassTint(base, p.glass_level));
-        break :blk theme.regularGlass(p, short, c.scale, tint, if (kind == .dropdown) 0.52 else 0.44, clear);
+        const base: f32 = if (p.preset == .graphite) (if (p.dark) @as(f32, 0.84) else 0.82) else 0.80;
+        const l = std.math.clamp(p.glass_level, 0, 1);
+        const veil = if (l <= 0.6) std.math.lerp(@as(f32, 1), base, l / 0.6) else base - 0.12 * (l - 0.6) / 0.4;
+        var menu = theme.regularGlass(p, short, c.scale, alpha(surface, veil), if (kind == .dropdown) 0.52 else 0.44, clear);
+        menu.blur = @max(menu.blur, theme.glassBlur(14, l) * c.scale);
+        break :blk menu;
     };
     try c.scene.backdropGlassLens(q, radius * c.scale, lens);
     try c.border(r, radius, clear, liquidGlassBorder(c.palette), 1 / c.scale);

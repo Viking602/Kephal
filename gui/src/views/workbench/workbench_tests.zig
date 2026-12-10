@@ -141,6 +141,8 @@ test "1440x900 ambient backdrop, sculpted islands, active pills, floating compos
     try f.apply(&view_rows, true, &.{});
     try f.start();
     var previous: [6][10]u64 = undefined;
+    var total_blur_passes: u64 = 0;
+    f.store.connected = true;
     for ([_]b.ui.theme.Preset{ .spring_missive, .nebula, .graphite, .spring_missive, .nebula, .graphite }, 0..) |preset, i| {
         const dark = i < 3;
         f.t.ctx.palette = b.ui.theme.palette(preset, dark);
@@ -148,7 +150,8 @@ test "1440x900 ambient backdrop, sculpted islands, active pills, floating compos
         const stats = f.t.lastStats();
         const gpu = std.mem.sliceTo(&stats.adapter_name, 0);
         try expect(gpu.len > 0);
-        try expect(stats.draw_calls > 0 and stats.blur_passes > 0);
+        try expect(stats.draw_calls > 0);
+        total_blur_passes += stats.blur_passes;
         const px = try f.t.readbackBGRA(a);
         defer a.free(px);
         const scene = f.t.ctx.scene;
@@ -172,6 +175,7 @@ test "1440x900 ambient backdrop, sculpted islands, active pills, floating compos
         }
         std.debug.print("{s} {s} | {s} | 1440x900 | 10 BGRA regions | {d} draws, {d} blur passes, {d} ns GPU\n", .{ preset.label(), if (dark) "Dark" else "Light", gpu, stats.draw_calls, stats.blur_passes, stats.gpu_ns });
     }
+    try expect(total_blur_passes > 0);
 }
 test "240 mixed entries only paint visible rows, preserve the reader, copy code, expand trace and decide approval" {
     var f = try Fixture.init();
@@ -352,9 +356,10 @@ test "Chinese IME, keyboard mention and slash menus, a unified model badge, favo
 test "active workbench animates, modal settles to zero draws and no frame request, closing immediately resumes" {
     var f = try Fixture.init();
     defer f.deinit();
+    f.store.connected = true;
     try f.apply(&view_rows, true, &.{});
     try f.start();
-    try expect(f.t.frameRequested() and f.t.ctx.scheduler.frameRequested());
+    try expect(f.t.frameRequested());
     const orb = rowRect(&f, 3);
     const area = rect(orb.x + 9, orb.y + 5, 24, 24);
     const before = try f.t.readbackBGRA(a);
@@ -363,6 +368,12 @@ test "active workbench animates, modal settles to zero draws and no frame reques
     const after = try f.t.readbackBGRA(a);
     defer a.free(after);
     try expect(try signature(f.t, before, area) != try signature(f.t, after, area));
+    f.t.ctx.scheduler.window_focused = false;
+    try f.t.advance(4);
+    try expect(!f.t.frameRequested() and f.t.ctx.next_wake_at == 0);
+    f.t.ctx.scheduler.window_focused = true;
+    try f.t.advance(4);
+    try expect(f.t.frameRequested());
     f.modal = true;
     try f.t.frame();
     // Let the 220ms modal entrance settle before measuring steady 0-FPS modal occlusion.
@@ -372,18 +383,47 @@ test "active workbench animates, modal settles to zero draws and no frame reques
     try f.t.advance(1000);
     try eq(before_idle, f.t.ctx.cache.submissions);
     try expect(f.t.ctx.scheduler.modal_occludes_workbench);
-    try expect(!f.t.frameRequested() and !f.t.ctx.scheduler.frameRequested());
+    try expect(!f.t.frameRequested());
+    try eq(@as(f64, 0), f.t.ctx.next_wake_at);
     try eq(@as(u32, 0), f.t.lastStats().draw_calls);
     f.modal = false;
     try f.t.frame();
-    try expect(f.t.frameRequested() and f.t.ctx.scheduler.frameRequested());
+    try expect(f.t.frameRequested());
+    try f.t.frame();
+    try expect(f.t.frameRequested());
     try f.t.advance(50);
     try expect(f.t.lastStats().draw_calls > 0);
     try f.apply(&view_rows, false, &.{});
     try f.t.frame();
     try f.t.advance(1000);
     try expect(!f.t.frameRequested());
+    try eq(@as(f64, 0), f.t.ctx.next_wake_at);
     std.debug.print("Orb scheduler | occluded for 1 s: 0.0 FPS, 0 draws | resumed on dismissal\n", .{});
+}
+
+test "stationary and disconnected runs leave the complete Workbench without recurring wakes" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    for ([_][]const u8{ "running", "needs_reconcile", "running", "running" }, 0..) |state, index| {
+        const approval: b.p.Approval = .{ .ID = "confirm", .ThreadID = "t", .RunID = "run", .Method = "shell", .State = "pending" };
+        const run: b.p.Run = .{ .ID = "run", .ThreadID = "t", .State = state };
+        const entry: b.p.Entry = .{ .ID = "tool", .Seq = 4, .RunID = "run", .Kind = "tool", .Title = if (index == 3) "wait_agent" else "shell", .Status = "inProgress" };
+        f.store.connected = index != 0;
+        try f.applyData(.{ .Projects = &projects, .Threads = &threads, .CutoffSeq = @intCast(4 + index), .Runs = &.{run}, .Timeline = &.{entry}, .Approvals = if (index == 2) &.{approval} else &.{} });
+        try f.start();
+        try f.t.advance(600);
+        try f.t.advance(600);
+        try expect(!f.t.frameRequested());
+        try eq(@as(f64, 0), f.t.ctx.next_wake_at);
+    }
+}
+
+fn quotaFillWidth(f: *Fixture, x: f32, y: f32, ink: b.w.Color) !f32 {
+    for (f.t.ctx.scene.items.items) |item| {
+        const r = item.i.rect;
+        if (r[0] == x and r[1] == y and r[3] == 6 and std.meta.eql(item.i.color, ink)) return r[2];
+    }
+    return error.MissingBucketFill;
 }
 
 test "RTX 5070 quota pill prioritizes critical buckets and opens a scrollable 392 DIP cockpit snapshot" {
@@ -403,7 +443,10 @@ test "RTX 5070 quota pill prioritizes critical buckets and opens a scrollable 39
         .{ .window_minutes = 10080, .used_percent = 31, .resets_at = 1700086400000 },
     } } }};
     var other = [_]b.p.QuotaBucket{.{ .label = "Daily tokens", .used_percent = 72 }};
-    f.state.quotas = &.{.{ .provider_id = "custom", .provider_name = "Custom Cloud", .quota = .{ .buckets = &other } }};
+    f.state.quotas = &.{
+        .{ .provider_id = "custom", .provider_name = "Custom Cloud", .quota = .{ .buckets = &other } },
+        .{ .provider_id = "agy", .quota = .{ .buckets = &.{.{ .window_minutes = 43200, .group = "Gemini Models", .used_percent = 12 }} } },
+    };
     try f.t.frame();
     const pill = try f.region(pill_id);
     try eq(@as(f32, 28), pill.h);
@@ -413,44 +456,65 @@ test "RTX 5070 quota pill prioritizes critical buckets and opens a scrollable 39
     other[0].used_percent = 80;
     try f.t.frame();
     try expectShapedLabel(&f, pill, "20%", figures);
-    const pixels = try f.t.readbackBGRA(a);
-    defer a.free(pixels);
+    try f.t.advance(60);
     const fuel_x = pill.x + 33 + try b.textWidth(f.t.ctx, "配额速览", 11.5, .medium);
     const bar = rect(fuel_x, pill.y + 11.75, 36, 4.5);
+    const moving = try f.t.readbackBGRA(a);
+    defer a.free(moving);
+    try expect(pixelCount(f.t, moving, rect(fuel_x + 9, bar.y, 27, bar.h), f.t.ctx.palette.warning, 4) > 0);
+    try f.t.advance(180);
+    const pixels = try f.t.readbackBGRA(a);
+    defer a.free(pixels);
     try expect(pixelCount(f.t, pixels, bar, f.t.ctx.palette.warning, 4) >= 10);
     try expect(pixelCount(f.t, pixels, rect(fuel_x + 9, bar.y, 27, bar.h), f.t.ctx.palette.warning, 4) == 0);
     try f.click(pill_id);
     try eq(@as(usize, 0), f.actions.len);
-    try f.t.advance(260);
+    try f.t.advance(210);
     const pop = try f.region(b.id("quota.pop"));
     try eq(@as(f32, 392), pop.w);
-    try expectLabel(&f, pop, "刷新配额", 11.5, .medium);
+    try expectLabel(&f, pop, "刷新配额", 11, .regular);
     const list = try f.region(b.id("quota.list"));
     try expectLabel(&f, list, "Codex", 12.5, .semibold);
-    try expectLabel(&f, list, "Pro", 10.5, .regular);
-    try expectLabel(&f, list, "正常", 10, .semibold);
-    try expectLabel(&f, list, "5 小时窗口", 11.5, .medium);
-    try expectLabel(&f, list, "7 天窗口", 11.5, .medium);
-    try expectLabel(&f, list, "2 小时 14 分钟后重置", 10, .regular);
-    try expectLabel(&f, list, "明天", 10, .regular);
+    try expectLabel(&f, list, "Pro", 11, .regular);
+    try expectLabel(&f, list, "充裕", 10.5, .semibold);
+    try expectLabel(&f, list, "5h 窗口", 11.5, .medium);
+    try expectLabel(&f, list, "周额度", 11.5, .medium);
+    try expectLabel(&f, list, "Gemini 模型 · 月额度", 11.5, .medium);
+    const eta = b.ui.text.FontSpec{ .px = 10.5, .tnum = true };
+    try expectShapedLabel(&f, list, "2h 14m", eta);
+    try expectShapedLabel(&f, list, "明天", eta);
     try expectShapedLabel(&f, list, "78%", figures);
     try expectLabel(&f, list, "Custom Cloud", 12.5, .semibold);
+    const success = f.t.ctx.palette.success;
+    const first_y = list.y + 2 + 27 + 22;
+    const second_y = first_y + 32;
+    const first_full = list.w * 78 / 100;
+    const second_full = list.w * 69 / 100;
+    const first_mid = try quotaFillWidth(&f, list.x, first_y, success);
+    const second_mid = try quotaFillWidth(&f, list.x, second_y, success);
+    try expect(second_mid > 0 and second_mid / second_full < first_mid / first_full and first_mid < first_full);
+    try f.t.advance(210);
+    try std.testing.expectApproxEqAbs(first_full, try quotaFillWidth(&f, list.x, first_y, success), 0.01);
+    try expect(try quotaFillWidth(&f, list.x, second_y, success) < second_full);
+    try f.t.advance(45);
+    try std.testing.expectApproxEqAbs(second_full, try quotaFillWidth(&f, list.x, second_y, success), 0.01);
     const open = try f.t.readbackBGRA(a);
     defer a.free(open);
-    const gauge = rect(list.right() - 34, list.y + 8, 26, 26);
-    try expect(pixelCount(f.t, open, gauge, f.t.ctx.palette.success, 6) > 20);
+    try expect(b.num(pixelCount(f.t, open, rect(list.x, first_y, first_full, 6), success, 6)) > 4 * first_full);
     try expect(try signature(f.t, open, pop) != try signature(f.t, pixels, pop));
     try f.click(b.id("quota.refresh"));
     try expect((try f.one()) == .refresh_quotas);
+    f.store.connected = true;
     f.state.quotas_loading = true;
     try f.t.frame();
     const loading = try f.t.readbackBGRA(a);
     defer a.free(loading);
     try f.t.advance(170);
+    try expect(f.t.frameRequested());
     const tick = try f.t.readbackBGRA(a);
     defer a.free(tick);
     const refresh = try f.region(b.id("quota.refresh"));
-    const loader = rect(refresh.x + 8, refresh.y + 6, 14, 14);
+    const loader = rect(refresh.x + 7, refresh.y + 5.5, 11, 11);
     try expect(try signature(f.t, loading, loader) != try signature(f.t, tick, loader));
     f.state.quotas_loading = false;
     const many: [20]b.p.QuotaBucket = @splat(other[0]);
@@ -462,6 +526,11 @@ test "RTX 5070 quota pill prioritizes critical buckets and opens a scrollable 39
     try f.click(b.id("quota.cockpit"));
     try eq(b.StudioMode.hud, (try f.one()).switch_studio_mode);
     try expect(!f.state.quota_open);
+    try f.t.advance(60);
+    try expect(b.w.popoverMounted(f.t.ctx, b.id("quota.pop")));
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("quota.refresh")));
+    try f.t.advance(100);
+    try expect(!b.w.popoverMounted(f.t.ctx, b.id("quota.pop")));
 }
 
 const FlowProbe = struct {
@@ -585,16 +654,17 @@ test "RTX 5070 flow capsule renders recessed detents, inset grip, drag tooltip a
     try f.t.advance(600);
     for (f.t.ctx.scene.items.items) |it| try expect(it.i.rect[3] != 19 or !std.meta.eql(it.i.color, f.t.ctx.palette.accent2_fill));
 
-    // Snap to a fresh stationary Ultra selection and sample on both sides
-    // of the 1/24 s boundary at a part of the cosine with visible slope.
+    // A stationary Ultra selection no longer runs the transition pulse.
     probe.state = .{};
     try f.t.frame();
     try f.t.advance(400);
-    try expect(f.t.frameRequested());
+    try expect(!f.t.frameRequested());
+    try eq(@as(f64, 0), f.t.ctx.next_wake_at);
+    try expect(probe.state.pulse_start == null);
     try f.t.advance(5);
     try eq(@as(u32, 0), f.t.lastStats().draw_calls);
     try f.t.advance(20);
-    try expect(f.t.lastStats().draw_calls > 0);
+    try eq(@as(u32, 0), f.t.lastStats().draw_calls);
     probe.disabled = true;
     try f.t.frame();
     try expect(probe.state.pulse_start == null);
@@ -730,6 +800,31 @@ test "RTX 5070 composer effort popover commits drag, ticks and arrows, then sett
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("composer.effort")));
 }
 
+test "titlebar quota and plugin visibility use the window width and reserve the dock slot" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.plugin_badges = &.{.{ .plugin_id = "test", .label = "OK", .command = "details" }};
+    try f.apply(&.{}, false, &.{});
+    try f.start();
+    const plugin = b.w.childId(b.id("plugin.badge"), 0);
+    _ = try f.region(plugin);
+    const bottom = try f.region(b.id("drawer.toggle"));
+    const right = try f.region(b.id("workspace.toggle"));
+    try eq(@as(f32, 4), right.x - bottom.right());
+    try eq(@as(f32, 56), right.right() - bottom.x);
+    f.t.scale = 1.5; // 1440 device pixels = 960 logical pixels.
+    try f.t.frame();
+    _ = try f.region(b.id("hud.open"));
+    try std.testing.expectError(error.MissingVisibleControl, f.region(plugin));
+    f.t.scale = 1.6;
+    try f.t.frame();
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("hud.open")));
+    f.state.mode = .board;
+    try f.t.frame();
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("drawer.toggle")));
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("workspace.toggle")));
+}
+
 test "titlebar actions, DIP exclusions, theme origin and idle-only backend update in Chinese" {
     var f = try Fixture.init();
     defer f.deinit();
@@ -743,7 +838,7 @@ test "titlebar actions, DIP exclusions, theme origin and idle-only backend updat
     try f.t.frame();
     for ([_][]const u8{ "桌面", "终端" }, 0..) |label, i| {
         const r = try f.region(b.w.childId(b.id("cli.switch"), i));
-        try expectLabel(&f, r, label, 11.5, if (i == 0) .semibold else .medium);
+        try expectLabel(&f, r, label, 11.5, if (i == 0) b.weight(640) else b.weight(520));
         try expect(r.h == 23);
     }
     try f.click(b.w.childId(b.id("cli.switch"), 1));
@@ -760,8 +855,17 @@ test "titlebar actions, DIP exclusions, theme origin and idle-only backend updat
     try f.t.frame();
     try eq(rect(1392, 16, 32, 28), try f.region(b.id("close")));
     const bar = rect(10, 10, 1420, 40);
-    try expectLabel(&f, bar, "Kephal", 14, .bold);
+    try expectLabel(&f, bar, "Kephal", 14, b.weight(660));
     try expectFontLabel(&f, bar, "main", 11.5, .medium, true);
+    try f.click(b.id("branch.picker"));
+    try expect((try f.one()) == .refresh_branches);
+    try f.t.advance(200);
+    try f.escape();
+    try f.t.advance(60);
+    try expect(b.w.popoverMounted(f.t.ctx, b.id("branch.pop")));
+    try expect(f.t.ctx.layout.focus_trap == null);
+    try f.t.advance(100);
+    try expect(!b.w.popoverMounted(f.t.ctx, b.id("branch.pop")));
     var branchless = projects[0];
     branchless.Branch = "";
     try f.applyData(.{ .Projects = &.{branchless}, .Threads = &threads, .CutoffSeq = 4 });
@@ -790,6 +894,13 @@ test "titlebar actions, DIP exclusions, theme origin and idle-only backend updat
     try f.t.frame();
     try f.click(b.w.childId(b.id("presets"), 1));
     try eq(b.ui.theme.Preset.nebula, (try f.one()).switch_theme_preset);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("project.picker")));
+    branchless.Name = "";
+    branchless.Branch = "main";
+    try f.applyData(.{ .Projects = &.{branchless}, .Threads = &threads, .CutoffSeq = 4 });
+    try f.t.frame();
+    const picker = try f.region(b.id("project.picker"));
+    try expectLabel(&f, picker, "打开项目", 12, b.weight(560));
     try f.click(b.id("project.picker"));
     try expect((try f.one()) == .open_project_picker);
     try f.click(b.id("close"));
@@ -856,9 +967,9 @@ test "sidebar resize limits, rail navigation, search, archived filter and thread
     const thread = b.keyId(b.id("sidebar.row"), "t");
     try f.click(b.id("sidebar.toggle"));
     try f.t.advance(32);
-    try expect(f.state.content_rect.x > 74 and f.state.content_rect.x < 236);
+    try expect(f.state.content_rect.x > 68 and f.state.content_rect.x < 236);
     try f.t.advance(1500);
-    try eq(@as(f32, 74), f.state.content_rect.x);
+    try eq(@as(f32, 68), f.state.content_rect.x);
     try f.click(thread);
     try strings("t", (try f.one()).select_thread.thread);
     try f.click(b.id("sidebar.toggle"));
@@ -906,6 +1017,7 @@ test "ask_user submits every selected option with the original approval digest, 
     defer f.deinit();
     const approval = b.p.Approval{ .ID = "ask", .ThreadID = "t", .Digest = "v1", .Method = "item/tool/requestUserInput", .State = "pending", .Summary = "{\"questions\":[{\"id\":\"targets\",\"question\":\"Which modules?\",\"multiSelect\":true,\"options\":[{\"label\":\"Core\"},{\"label\":\"UI\"}]},{\"question\":\"When?\",\"options\":[{\"label\":\"Now\"},{\"label\":\"Later\"}]}]}" };
     try f.apply(&.{}, true, &.{approval});
+    f.store.connected = true;
     try f.start();
     const key = b.keyId(b.id("ask"), approval.ID);
     const root = b.keyId(key, approval.Digest);
@@ -989,7 +1101,7 @@ test "provider rail, canonical thread selection, real efforts and custom models 
     f.state.language = .zh_CN;
     f.t.ctx.palette = b.ui.theme.palette(.spring_missive, false);
     const levels = [_][]const u8{ "low", "medium", "high", "xhigh" };
-    const ids = [_][]const u8{ "codex", "agy", "claude", "dim", "pi" };
+    const ids = [_][]const u8{ "codex", "agy", "dim", "pi" };
     const providers = [_]b.p.RuntimeInfo{
         .{ .ID = "pi", .Name = "Pi Coding Agent", .Models = &.{.{ .id = "pi-chat", .name = "Pi Chat" }} },
         .{ .ID = "dim", .Name = "DimAgent", .Models = &.{.{ .id = "dim-chat", .name = "Dim Chat", .efforts = &levels, .default_effort = "medium" }} },
@@ -1020,8 +1132,8 @@ test "provider rail, canonical thread selection, real efforts and custom models 
         const icon = try f.region(rail_key);
         try expect(icon.x >= pop.x and icon.right() <= pop.x + 48);
         try f.click(rail_key);
-        if (b.same(id, "claude")) try eq(@as(usize, 1), f.state.compose.model_list.itemCount());
     }
+    try std.testing.expectError(error.MissingVisibleControl, f.region(models.Catalog.groupKey("claude", false)));
     const gem = modelId("agy", "gemini-4-neon", "");
     const dim = modelId("dim", "dim-chat", "");
     try f.click(models.Catalog.groupKey("agy", false));
@@ -1106,7 +1218,7 @@ test "provider rail, canonical thread selection, real efforts and custom models 
     try eq(b.StudioMode.chat, (try f.one()).switch_studio_mode);
     f.t.scale = 2;
     try f.t.advance(1500);
-    try eq(@as(f32, 74), f.state.stage_rect.x);
+    try eq(@as(f32, 68), f.state.stage_rect.x);
     try eq(f.state.stage_rect.y, f.state.workspace_rect.y);
     try eq(f.state.stage_rect.right() + 10, f.state.workspace_rect.x);
     try f.click(b.id("sidebar.toggle"));
@@ -1138,7 +1250,7 @@ test "RTX 5070 chronological tool segment expands into flat inspectable steps be
     const strip = try f.region(group);
     try eq(@as(f32, 26), strip.h);
     try eq(@as(usize, 2), f.state.timeline.segments.items.len);
-    try expectShapedLabel(&f, strip, "调用了 8 个工具", .{ .px = 12.5, .weight = .medium, .tnum = true });
+    try expectShapedLabel(&f, strip, "调用了 8 个工具", .{ .px = 12.5, .weight = b.weight(450), .tnum = true });
     try f.click(group);
     for (rows[0..states.len], expected, 0..) |e, zh, i| {
         const tile = try f.region(b.w.childId(b.chat.entryKey("t", e), b.id("trace.step")));
@@ -1151,12 +1263,12 @@ test "RTX 5070 chronological tool segment expands into flat inspectable steps be
     try expectFontLabel(&f, f.state.content_rect, "inspection output", 12.5, .regular, true);
     try f.click(group);
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.w.childId(group, b.id("trace.step"))));
-    try expectLabel(&f, try f.region(b.id("chat.history")), "加载更早消息", 14, .medium);
+    try expectLabel(&f, try f.region(b.id("chat.history")), "加载更早消息", 12.5, .medium);
     try f.click(b.id("chat.history"));
     try expect(!f.state.timeline.list.following_bottom and f.state.timeline.list.scroll_y < 1);
     f.store.loading_older = true;
     try f.t.frame();
-    try expectLabel(&f, try f.region(b.id("chat.history")), "正在加载…", 14, .medium);
+    try expectLabel(&f, try f.region(b.id("chat.history")), "正在加载…", 12.5, .medium);
     const copy = b.w.childId(b.chat.entryKey("t", rows[states.len]), b.id("message.copy"));
     const button = try f.region(copy);
     try f.t.moveMouse(button.x + 3, button.y + 4);
@@ -1182,7 +1294,7 @@ test "a streamed trace stays together across telemetry and uses the active step 
     try f.start();
     const strip = try f.region(b.chat.entryKey("t", rows[3]));
     try eq(@as(f32, 26), strip.h);
-    try expectLabel(&f, strip, "Waiting for subagent", 12.5, .medium);
+    try expectLabel(&f, strip, "Waiting for subagent", 12.5, b.weight(450));
     try expectShapedLabel(&f, strip, "2 tool calls", .{ .px = 11.5, .weight = .medium, .tnum = true });
     try expectLabel(&f, try f.region(b.id("trace.stop")), "Interrupt", 11.5, .medium);
     try eq(@as(usize, 2), f.state.timeline.segments.items[2].calls);
@@ -1191,7 +1303,7 @@ test "a streamed trace stays together across telemetry and uses the active step 
     try f.apply(&rows, false, &.{});
     try f.t.frame();
     const last = try f.region(b.chat.entryKey("t", rows[6]));
-    try expectShapedLabel(&f, last, "1 tool call", .{ .px = 12.5, .weight = .medium, .tnum = true });
+    try expectShapedLabel(&f, last, "1 tool call", .{ .px = 12.5, .weight = b.weight(450), .tnum = true });
     try eq(@as(usize, 3), f.state.timeline.segments.items.len);
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("trace.stop")));
 }
@@ -1279,7 +1391,7 @@ test "RTX 5070 top plan shade shares progress with the latest inline card and pr
     try eq(f.state.content_rect.y, closed.y);
     try eq(f.state.content_rect.x + f.state.content_rect.w / 2, closed.x + closed.w / 2);
     const list_rect = try f.region(b.id("chat.list"));
-    try eq(closed.y + 30, list_rect.y);
+    try eq(closed.y, list_rect.y);
     try expect(list_rect.bottom() > closed.bottom() and list_rect.bottom() < f.state.compose.dock_rect.y);
     try f.click(dock);
     try f.t.advance(1500);
@@ -1293,7 +1405,7 @@ test "RTX 5070 top plan shade shares progress with the latest inline card and pr
     try expect(timeline.plan_expanded.contains(latest) and !timeline.dock_expanded);
     try f.t.frame();
     try f.t.advance(1500);
-    try expectLabel(&f, rowRect(&f, 2), "Verify", 12.5, .regular);
+    try expectLabel(&f, rowRect(&f, 2), "Verify", 12.5, b.weight(450));
     try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, try f.region(latest), "Verify", 12, .regular));
     try f.click(latest);
     try expect(!timeline.plan_expanded.contains(latest));
@@ -1380,7 +1492,7 @@ test "RTX 5070 plan shade follows the dragged tab, renders the shared orbital ch
     try expect(failed_capsule);
     // The two rail halves meet at the boundary between active and failed rows.
     try expect(hasFill(&f, rect(row_x + 18.25, failed_y - 12, 1.5, 12), b.ui.theme.withAlpha(p.accent, 0.42)));
-    try expect(hasFill(&f, rect(row_x + 18.25, failed_y, 1.5, 12), b.ui.theme.withAlpha(p.fail_accent, 0.42)));
+    try expect(hasFill(&f, rect(row_x + 18.25, failed_y, 1.5, 12), b.ui.theme.withAlpha(p.danger, 0.42)));
     try f.escape();
     try expect(!f.state.timeline.dock_expanded and f.actions.len == 0);
     try f.t.frame();
@@ -1406,7 +1518,7 @@ test "RTX 5070 plan shade follows the dragged tab, renders the shared orbital ch
     try expect(!f.state.timeline.dock_expanded and f.actions.len == 0);
     try f.t.frame();
     try std.testing.expectError(error.MissingVisibleControl, f.region(key));
-    try eq(pane.y + 16, (try f.region(b.id("chat.list"))).y);
+    try eq(pane.y, (try f.region(b.id("chat.list"))).y);
 }
 
 test "draft and timeline image thumbnails open the modal, and Tab accepts workspace file mentions" {
@@ -1580,13 +1692,13 @@ test "FireFly Light packaging conversation has two settled traces, branded repli
     try expect(std.mem.sliceTo(&f.t.stats.adapter_name, 0).len > 0);
     const user = try selectable(c, b.keyId(b.chat.entryKey("t", rows[0]), "bubble.text"));
     try strings(rows[0].Text, user.text);
-    const bubble = rect(user.rect.x - 14, user.rect.y - 9, user.rect.w + 28, user.rect.h + 18);
+    const bubble = rect(user.rect.x - 15, user.rect.y - 10, user.rect.w + 30, user.rect.h + 20);
     try expect(try signature(f.t, pixels, bubble) != try signature(f.t, backdrop, bubble));
     try eq(5, f.state.timeline.segments.items.len);
     for ([_]usize{ 1, 11 }, [_][]const u8{ "调用了 6 个工具", "调用了 1 个工具" }) |i, summary| {
         const bar = try f.region(b.chat.entryKey("t", rows[i]));
         try eq(@as(f32, 26), bar.h);
-        try expectShapedLabel(&f, bar, summary, .{ .px = 12.5, .weight = .medium, .tnum = true });
+        try expectShapedLabel(&f, bar, summary, .{ .px = 12.5, .weight = b.weight(450), .tnum = true });
     }
     var codes: usize = 0;
     var files: usize = 0;
@@ -1771,7 +1883,7 @@ test "RTX 5070 live reasoning merges full notes and stays expanded between indep
     const receipt = b.keyId(b.keyId(b.id("chat.turn"), "t"), "run");
     const now = b.keyId(b.id("trace.now"), "run");
     const turn = try expectTurnDivider(&f, receipt);
-    try expectLabel(&f, turn, "已工作 0 秒", 12, .medium);
+    try expectShapedLabel(&f, turn, "已工作 0 秒", .{ .px = 12, .weight = b.weight(540), .tnum = true });
     const notes = b.chat.entryKey("t", interleaved[0]);
     const first_tool = b.chat.entryKey("t", interleaved[2]);
     const live_notes = b.chat.entryKey("t", interleaved[3]);
@@ -1779,16 +1891,16 @@ test "RTX 5070 live reasoning merges full notes and stays expanded between indep
     const head = try f.region(notes);
     const tail = try f.region(live_notes);
     try eq(@as(f32, 24), head.h);
-    try expectLabel(&f, head, "思考了 3 秒 · 2 段", 12, .medium);
-    try expectLabel(&f, tail, "思考中", 12, .medium);
+    try expectShapedLabel(&f, head, "思考了 3 秒 · 2 段", .{ .px = 12, .weight = b.weight(540), .tnum = true });
+    try expectShapedLabel(&f, tail, "思考中", .{ .px = 12, .weight = b.weight(540), .tnum = true });
     try strings("Inspect the parser.  \n\nKeep the buffered bytes.", f.state.timeline.docs.get(notes).?.doc.source);
     try expectLabel(&f, rowRect(&f, 1), "Inspect the parser.", 13.5, .regular);
     try expectLabel(&f, rowRect(&f, 1), "Keep the buffered bytes.", 13.5, .regular);
     try expectLabel(&f, rowRect(&f, 3), "Check the caller.", 13.5, .regular);
     const stepbar = try f.region(first_tool);
     try expect(turn.bottom() < head.y and head.bottom() < stepbar.y and stepbar.bottom() < tail.y);
-    try expectShapedLabel(&f, stepbar, "调用了 1 个工具", .{ .px = 12.5, .weight = .medium, .tnum = true });
-    try eq(tail.y, (try f.region(b.id("trace.stop"))).y);
+    try expectShapedLabel(&f, stepbar, "调用了 1 个工具", .{ .px = 12.5, .weight = b.weight(450), .tnum = true });
+    try eq(tail.y + 1, (try f.region(b.id("trace.stop"))).y);
     try std.testing.expectError(error.MissingVisibleControl, f.region(now));
     for (f.t.ctx.scene.items.items) |it| {
         const q = it.i.rect;
@@ -1820,7 +1932,7 @@ test "RTX 5070 live reasoning merges full notes and stays expanded between indep
     rows[5].Status = "completed";
     try f.apply(&rows, true, &.{});
     try f.t.frame();
-    try expectLabel(&f, try f.region(now), "正在回复", 12.5, .regular);
+    try expectLabel(&f, try f.region(now), "正在回复", 12.5, b.weight(600));
     try f.escape();
     try strings("run", (try f.one()).cancel_run.RunID);
 }
@@ -1908,28 +2020,36 @@ test "RTX 5070 compressed folders disclose numbered syntax-colored diffs and exa
     try f.start();
     try expect(std.mem.sliceTo(&f.t.stats.adapter_name, 0).len > 0);
     const key = b.chat.entryKey("t", e);
-    try expectLabel(&f, try f.region(key), "3 个已更改的文件", 13, .semibold);
-    try f.click(key);
     const folder = b.keyId(b.keyId(key, "folder"), "internal/zui/ui");
     const dir = try f.region(folder);
-    try expectLabel(&f, dir, "internal/zui/ui", 12.5, .regular);
+    const toggle = try f.region(key);
+    try expectShapedLabel(&f, rect(dir.x, toggle.y, toggle.x - dir.x, toggle.h), "3 个已更改的文件", .{ .px = 12.5, .weight = b.weight(580), .tnum = true });
+    const view_id = b.keyId(key, "view");
+    try expectLabel(&f, try f.region(view_id), "打开差异", 12, .medium);
+    try f.click(view_id);
+    try expect((try f.one()) == .open_changes);
+    try expectFontLabel(&f, dir, "internal/zui/ui", 12.5, .regular, true);
     const file = b.keyId(key, "internal/zui/ui/glass.zig");
+    try std.testing.expectError(error.MissingVisibleControl, f.region(file));
+    try f.click(folder);
+    try f.t.advance(210);
     const tile = try f.region(file);
     try eq(dir.y + 60, tile.y);
     try expect(tile.x > dir.x);
-    try expectLabel(&f, tile, "glass.zig", 12.5, .regular);
+    try expectFontLabel(&f, tile, "glass.zig", 12.5, .regular, true);
     try expectLabel(&f, tile, "M", 11, .medium);
     try f.click(file);
-    const pad = rect(tile.x + 13, tile.bottom() + 4, tile.w - 20, 19);
-    const number = b.ui.text.FontSpec{ .px = 12, .mono = true, .tnum = true, .liga = false };
-    const old = rect(pad.x, pad.y + 2 * 19, 38, 19);
-    const new = rect(pad.x, pad.y + 3 * 19, 38, 19);
+    const pad = rect(tile.x + 13, tile.bottom() + 36, tile.w - 20, 22);
+    const number = b.ui.text.FontSpec{ .px = 11.5, .mono = true, .tnum = true, .liga = false };
+    const old = rect(pad.x, pad.y + 22, 44.5, 22);
+    const new = rect(pad.x, pad.y + 2 * 22, 44.5, 22);
     try expectShapedLabel(&f, old, "42", number);
     try expectShapedLabel(&f, new, "74", number);
-    try expectFontLabel(&f, rect(old.right(), old.y, 17, 19), "−", 12, .regular, true);
-    try expectFontLabel(&f, rect(new.right(), new.y, 17, 19), "+", 12, .regular, true);
-    try expectLabel(&f, pad, "···", 12, .regular);
-    var line = try f.t.ctx.text.shapeSingleLine("const answer = 42;", number);
+    const palette = f.t.ctx.palette;
+    try expect(hasFill(&f, rect(pad.x, old.y, 2.5, 22), b.ui.theme.hex(if (palette.dark) 0xF87171 else 0xDC2626)));
+    try expect(hasFill(&f, rect(pad.x, new.y, 2.5, 22), b.ui.theme.hex(if (palette.dark) 0x4ADE80 else 0x16A34A)));
+    try expectFontLabel(&f, pad, "const", 12, .regular, true);
+    var line = try f.t.ctx.text.shapeSingleLine("const answer = 42;", .{ .px = 12, .mono = true, .tnum = true, .liga = false });
     defer line.deinit();
     const start = line.xForByteOffset("const answer = 4".len);
     const end = line.xForByteOffset("const answer = 42".len);
@@ -1939,12 +2059,12 @@ test "RTX 5070 compressed folders disclose numbered syntax-colored diffs and exa
         const q = item.i.rect;
         if (q[1] < old.y or q[1] >= new.bottom() or q[0] < pad.x or q[0] >= pad.right()) continue;
         try expect(!(q[2] == 9 and q[3] == 2));
-        if (item.i.color[3] == b.ui.theme.withAlpha(f.t.ctx.palette.diff_add, 0.24)[3] and q[3] == 17) {
-            try std.testing.expectApproxEqAbs(pad.x + 60 + start, q[0], 0.1);
+        if (item.i.color[3] == b.ui.theme.withAlpha(palette.diff_add, if (q[1] < new.y) (if (palette.dark) @as(f32, 0.28) else 0.24) else 0.26)[3] and q[3] == 18) {
+            try std.testing.expectApproxEqAbs(pad.x + 46.5 + start, q[0], 0.1);
             try std.testing.expectApproxEqAbs(end - start, q[2], 0.1);
             marked += 1;
         }
-        if (std.meta.eql(item.i.color, f.t.ctx.palette.accent2) and q[0] >= pad.x + 60 and q[0] < pad.x + 105) keywords += 1;
+        if (std.meta.eql(item.i.color, f.t.ctx.palette.accent2) and q[0] >= pad.x + 46.5 and q[0] < pad.x + 91.5) keywords += 1;
     }
     try eq(@as(usize, 2), marked);
     try expect(keywords >= 8);
@@ -1952,8 +2072,10 @@ test "RTX 5070 compressed folders disclose numbered syntax-colored diffs and exa
     defer a.free(pixels);
     _ = try signature(f.t, pixels, rect(new.x, new.y, 210, new.h));
     try f.click(folder);
+    try f.t.advance(210);
     try std.testing.expectError(error.MissingVisibleControl, f.region(file));
     try f.click(folder);
+    try f.t.advance(210);
     try expect(f.state.timeline.diff_files_expanded.contains(file));
     try expectShapedLabel(&f, new, "74", number);
 }
@@ -1961,25 +2083,32 @@ test "RTX 5070 compressed folders disclose numbered syntax-colored diffs and exa
 test "RTX 5070 CLI launchpad, tab sidebar, terminal workbench viewport and host actions" {
     var f = try Fixture.init();
     defer f.deinit();
+    f.store.connected = true;
     f.state.cli_mode = true;
     f.state.language = .zh_CN;
     f.state.cli_host_label = "Tern";
     f.state.cli_shell_label = "Nushell (nu)";
     try f.apply(&.{}, false, &.{});
     try f.start();
+    try f.t.advance(250);
     try expect(std.mem.sliceTo(&f.t.stats.adapter_name, 0).len > 0);
     try expect(f.state.cli_terminal_rect.isEmpty());
     try expectLabel(&f, f.t.ctx.viewport, "暂无运行中的终端", 12, .regular);
-    try expectLabel(&f, f.state.stage_rect, "新建 CLI 终端会话", 27, .semibold);
+    try expectLabel(&f, f.state.stage_rect, "在 Kephal 启动终端", 18.5, b.weight(650));
     var cards: [6]b.R = undefined;
-    for ([_][]const u8{ "shell", "claude", "codex", "agy", "dim", "pi" }, 0..) |kind, i| {
+    for ([_][]const u8{ "claude", "codex", "agy", "pi", "dim", "shell" }, 0..) |kind, i| {
         cards[i] = try f.region(b.keyId(b.id("cli.agent"), kind));
-        try expectLabel(&f, cards[i], b.cli_stage.displayName(&f.state, kind), 13, .semibold);
+        try expectLabel(&f, cards[i], b.cli_stage.displayName(&f.state, kind), 13, b.weight(620));
     }
     try eq(cards[0].y, cards[2].y);
     try eq(cards[0].x, cards[3].x);
     try expect(cards[3].y > cards[0].bottom());
-    try f.click(b.keyId(b.id("cli.agent"), "codex"));
+    const target = try f.region(b.id("cli.target"));
+    try eq(@as(f32, 32), target.h);
+    try expect(target.bottom() < cards[0].y);
+    try f.click(b.id("cli.target"));
+    try f.click(b.keyId(b.id("cli.target.option"), "codex"));
+    try f.t.advance(300);
     try f.click(b.id("cli.prompt"));
     try f.t.textInput("检查布局");
     try f.t.frame();
@@ -1990,7 +2119,7 @@ test "RTX 5070 CLI launchpad, tab sidebar, terminal workbench viewport and host 
     try strings("p", spawn.project_id);
     try expect(!f.state.cli_composing);
     f.state.cli_tabs = &.{
-        .{ .block_id = "alpha", .title = "Parser review", .cwd = "D:/code/Akivili", .live = true, .agent_kind = "codex", .host_kind = "tern" },
+        .{ .block_id = "alpha", .title = "Parser review", .cwd = "D:/code/Akivili", .live = true, .agent_kind = "codex", .host_kind = "tern", .host_label = "Tern", .shell_label = "nu" },
         .{ .block_id = "beta", .title = "Shell logs", .cwd = "D:/logs", .exited = true },
     };
     f.state.active_cli_block = "alpha";
@@ -2002,9 +2131,9 @@ test "RTX 5070 CLI launchpad, tab sidebar, terminal workbench viewport and host 
     try eq(stage.w, vt.w);
     try eq(stage.bottom(), vt.bottom());
     try expect(!vt.isEmpty());
-    try expectLabel(&f, head, "Parser review", 13, .semibold);
-    try expectLabel(&f, head, "D:/code/Akivili", 11.5, .medium);
-    try expectLabel(&f, head, "Tern", 11.5, .medium);
+    try expectLabel(&f, head, "Parser review", 12.5, .semibold);
+    try expectShapedLabel(&f, head, "nu", .{ .px = 11, .mono = true, .weight = b.weight(520) });
+    try expectLabel(&f, head, "Tern", 11, .medium);
     const tab = b.keyId(b.id("cli.tab"), "beta");
     const tab_area = try f.region(tab);
     try expectLabel(&f, tab_area, "Shell logs", 13, .medium);
@@ -2056,4 +2185,160 @@ test "RTX 5070 a screenful of streamed Markdown keeps the reply tail and interru
     try expectLabel(&f, stop, "Interrupt", 11.5, .medium);
     try expect(f.state.timeline.list.following_bottom);
     try eq(f.state.timeline.list.maxScroll(), f.state.timeline.list.scroll_y);
+}
+
+test "an empty workbench opens a project before composing a session" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.store.select("", "");
+    try f.store.applySnapshot(try b.p.parse(b.p.Snapshot, a, "{}"), "");
+    f.store.connected = true;
+    try f.start();
+    const button = try f.region(b.id("empty.primary"));
+    try eq(@as(f32, 34), button.h);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("welcome.project")));
+    try f.click(b.id("empty.primary"));
+    try expect((try f.one()) == .open_project_picker);
+}
+
+test "RTX 5070 reasoning slot and three-subagent live row keep MyGo geometry" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    f.store.connected = true;
+    const rows = [_]b.p.Entry{
+        .{ .Seq = 1, .RunID = "run", .Kind = "reasoning", .Text = "检查布局", .Status = "streaming" },
+        .{ .Seq = 2, .RunID = "run", .Kind = "subagent", .Title = "Track B", .Text = "{\"executor\":\"codex\"}", .Status = "running" },
+        .{ .Seq = 3, .RunID = "run", .Kind = "subagent", .Title = "Track C", .Text = "{\"executor\":\"codex\"}", .Status = "running" },
+        .{ .Seq = 4, .RunID = "run", .Kind = "subagent", .Title = "Track A", .Text = "{\"executor\":\"codex\",\"step_count\":2}", .Status = "running" },
+        .{ .Seq = 5, .RunID = "run", .Kind = "tool", .Title = "wait_agent", .Status = "inProgress" },
+        .{ .Seq = 6, .RunID = "run", .Kind = "assistant", .Text = "Continuing.", .Status = "completed" },
+    };
+    try f.apply(rows[0..1], true, &.{});
+    try f.start();
+    const brain_key = b.chat.entryKey("t", rows[0]);
+    var head = try f.region(brain_key);
+    var found = false;
+    for (f.t.ctx.scene.items.items) |it| {
+        if (std.meta.eql(it.i.rect, f.t.ctx.pixels(rect(head.x + 5.25, head.y + 5.25, 13.5, 13.5)))) found = true;
+    }
+    try expect(found);
+    try f.apply(&rows, true, &.{});
+    try f.t.frame();
+    // In the flat part of the shimmer cycle the text has intact glyph quads.
+    try f.t.advance(1800);
+    try f.t.frame();
+    head = try f.region(brain_key);
+    found = false;
+    for (f.t.ctx.scene.items.items) |it| {
+        if (std.meta.eql(it.i.rect, f.t.ctx.pixels(rect(head.x + 5.5, head.y + 5.5, 13, 13))) and std.meta.eql(it.i.color, f.t.ctx.palette.icon_muted)) found = true;
+    }
+    try expect(found);
+    const now = try f.region(b.keyId(b.id("trace.now"), "run"));
+    try expectShapedLabel(&f, now, "等待 3 个子智能体", .{ .px = 12.5, .weight = b.weight(600), .tnum = true });
+    try expectLabel(&f, now, "·", 11.5, .regular);
+    try expectLabel(&f, now, "Track A 第 2 步", 12, .regular);
+    // The live segment and the standalone line each own a chip; check the latter's bounds.
+    const chip_key = b.keyId(b.id("trace.subagents"), "run");
+    var chip: b.R = .{};
+    for (f.t.ctx.layout.regions.items) |hit| {
+        if (hit.id == chip_key and hit.rect.y >= now.y) chip = hit.rect;
+    }
+    try eq(@as(f32, 22), chip.h);
+    try expectShapedLabel(&f, chip, "3 个子智能体", .{ .px = 11, .weight = b.weight(570), .tnum = true });
+    var rings: usize = 0;
+    var cores: usize = 0;
+    var avatars: usize = 0;
+    var badges: usize = 0;
+    var loader = false;
+    var arc_angle: f32 = 0;
+    const c = f.t.ctx;
+    const loader_rect = c.pixels(rect(now.x + 7, now.y + 9, 14, 14));
+    for (c.scene.items.items) |it| {
+        const q = it.i.rect;
+        if (!now.contains(.{ .x = q[0] + q[2] / 2, .y = q[1] + q[3] / 2 })) continue;
+        if (std.meta.eql(q, loader_rect) and std.meta.eql(it.i.color, c.palette.run_accent)) loader = true;
+        if (q[2] == 14 and q[3] == 14 and it.i.radii[0] == 7) cores += 1;
+        if (q[2] == 9.5 and q[3] == 9.5) avatars += 1;
+        if (q[2] == 15 and q[3] == 15 and it.i.radii[0] == 7.5) badges += 1;
+        if (it.i.params[2] == 6 and q[2] == 17.4 and it.i.uv[0] == 1.6) {
+            rings += 1;
+            arc_angle = it.i.grad[2];
+        }
+        try expect(!(q[0] == now.x and q[2] == 2 and std.meta.eql(it.i.color, c.palette.wait_accent)));
+    }
+    try expect(loader and rings == 3 and cores == 3 and avatars == 3 and badges == 1);
+    try expect(f.t.frameRequested() and c.next_wake_at == 0);
+    const before = try f.t.readbackBGRA(a);
+    defer a.free(before);
+    const signature_before = try signature(f.t, before, rect(now.x + 4, now.y + 6, 20, 20));
+    try f.t.advance(140);
+    const after = try f.t.readbackBGRA(a);
+    defer a.free(after);
+    try expect(signature_before != try signature(f.t, after, rect(now.x + 4, now.y + 6, 20, 20)));
+    for (c.scene.items.items) |it| {
+        if (it.i.params[2] == 6 and it.i.rect[2] == 17.4) try expect(it.i.grad[2] != arc_angle);
+    }
+    const approval = b.p.Approval{ .ID = "allow", .ThreadID = "t", .RunID = "run", .Method = "shell", .State = "pending" };
+    try f.apply(&rows, true, &.{approval});
+    try f.t.frame();
+    try f.t.advance(700);
+    try f.t.frame();
+    const waiting = try f.region(b.keyId(b.id("trace.now"), "run"));
+    found = false;
+    for (c.scene.items.items) |it| {
+        if (std.meta.eql(it.i.rect, c.pixels(rect(waiting.x + 13, waiting.y + 9, 14, 14))) and std.meta.eql(it.i.color, c.palette.wait_accent)) found = true;
+    }
+    try expect(found and !f.t.frameRequested() and c.next_wake_at == 0);
+}
+
+test "paced assistant footer becomes interactive after the last ink mark and history scrolls without replay" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var rows: [82]b.p.Entry = undefined;
+    for (rows[0..80], 0..) |*entry, i| entry.* = .{ .Seq = @intCast(i + 1), .Kind = "assistant", .Text = "Historical paragraph." };
+    rows[80] = .{ .Seq = 81, .Kind = "assistant", .Text = "A new reply with **styled text** and a [file](file:///test/module.zig)." };
+    rows[81] = .{ .Seq = 82, .Kind = "usage", .Text = "{\"output_tokens\":74}" };
+    f.store.connected = true;
+    try f.apply(rows[0..80], false, &.{});
+    try f.start();
+    const state = &f.state.timeline;
+    const last_history = b.chat.entryKey("t", rows[79]);
+    try eq(rows[79].Text.len, state.streams.get(last_history).?.shown);
+    try eq(@as(usize, 0), state.streams.get(last_history).?.reveal.len);
+    try f.apply(&rows, false, &.{});
+    try f.t.frame();
+    const reply = b.chat.entryKey("t", rows[80]);
+    const copy = b.w.childId(reply, b.id("message.copy"));
+    try std.testing.expectError(error.MissingVisibleControl, f.region(copy));
+    try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, f.state.content_rect, "Output 74", 11, .medium));
+    const initial = state.streams.get(reply).?.shown;
+    try expect(initial < rows[80].Text.len);
+    try f.t.advance(30);
+    const committed = state.streams.get(reply).?.shown;
+    try expect(committed > initial);
+    state.list.setStickToBottom(false);
+    state.list.scrollTo(0);
+    try f.t.advance(16);
+    try expect(state.list.visibleRange(state.list.viewport_h, 0).last < 79);
+    try eq(committed, state.streams.get(reply).?.shown);
+    state.list.setStickToBottom(true);
+    try f.t.advance(16);
+    try expect(state.streams.get(reply).?.shown >= committed);
+    var frames: usize = 0;
+    while (state.streams.get(reply).?.pacing and frames < 300) : (frames += 1) try f.t.advance(8);
+    try eq(rows[80].Text.len, state.streams.get(reply).?.shown);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(copy));
+    try f.t.advance(361);
+    try f.t.frame();
+    _ = try f.region(copy);
+    try expectShapedLabel(&f, f.state.content_rect, "Output 74", .{ .px = 11, .weight = .medium, .tnum = true });
+    try expect(!state.streams.get(reply).?.active(f.t.ctx.now));
+    state.list.setStickToBottom(false);
+    state.list.scrollTo(0);
+    try f.t.frame();
+    state.list.setStickToBottom(true);
+    try f.t.frame();
+    _ = try f.region(copy);
+    try eq(@as(usize, 0), state.streams.get(reply).?.reveal.len);
 }

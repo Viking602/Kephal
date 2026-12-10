@@ -54,6 +54,10 @@ pub const ValidationReport = struct {
     }
 };
 
+const PluginField = enum { name, category, version, description, inputs, outputs, filename };
+const plugin_fields = [_]PluginField{ .name, .category, .version, .description, .inputs, .outputs, .filename };
+pub const PluginCommand = enum { create, test_run, delete };
+
 pub const State = struct {
     workflow: p.DagWorkflow = .{},
     workflows: []const p.WorkflowMeta = &.{},
@@ -86,6 +90,24 @@ pub const State = struct {
     run_menu_open: bool = false,
     add_palette_open: bool = false,
     dsl_mode: bool = false,
+    editor_page: usize = 0,
+    lead_agent: usize = 0,
+    lead_menu: bool = false,
+    goal: Editor,
+    launch_flow: ?*const fn (?*anyopaque, p.DagWorkflow, []const u8, []const u8) void = null,
+    page_reveal: g.PageReveal = .{},
+    plugin_selection: ?u64 = null,
+    plugin_scroll: f32 = 0,
+    plugin_script: Editor,
+    plugin_search: Editor,
+    plugin_form: [plugin_fields.len]Editor,
+    plugin_json: Editor,
+    plugin_section: usize = 0,
+    plugin_code_mode: usize = 0,
+    plugin_form_scroll: f32 = 0,
+    plugin_json_error: bool = false,
+    plugin_command: ?*const fn (?*anyopaque, PluginCommand, p.NodePlugin) void = null,
+    save_plugin: ?*const fn (?*anyopaque, p.NodePlugin) void = null,
     dsl_error: []const u8 = "",
     validation_open: bool = false,
     validation: ValidationReport = .{},
@@ -107,6 +129,21 @@ pub const State = struct {
     ed_edge_port: Editor,
 
     pub fn init(a: std.mem.Allocator) !State {
+        var form: [plugin_fields.len]Editor = undefined;
+        var initialized: usize = 0;
+        errdefer for (form[0..initialized]) |*editor| editor.deinit();
+        for (&form) |*editor| {
+            editor.* = try Editor.init(a, .{ .multiline = false });
+            initialized += 1;
+        }
+        var manifest = try Editor.init(a, .{});
+        errdefer manifest.deinit();
+        var goal = try Editor.init(a, .{ .multiline = false });
+        errdefer goal.deinit();
+        var plugin_script = try Editor.init(a, .{});
+        errdefer plugin_script.deinit();
+        var plugin_search = try Editor.init(a, .{ .multiline = false });
+        errdefer plugin_search.deinit();
         var dsl_editor = try Editor.init(a, .{});
         errdefer dsl_editor.deinit();
         var ed_title = try Editor.init(a, .{ .multiline = false });
@@ -131,6 +168,11 @@ pub const State = struct {
         errdefer ed_edge_label.deinit();
         return .{
             .dsl_editor = dsl_editor,
+            .goal = goal,
+            .plugin_form = form,
+            .plugin_json = manifest,
+            .plugin_script = plugin_script,
+            .plugin_search = plugin_search,
             .ed_title = ed_title,
             .ed_runner = ed_runner,
             .ed_model = ed_model,
@@ -153,6 +195,11 @@ pub const State = struct {
         d.snapshot_runs.deinit(a);
         d.validation.deinit(a);
         d.dsl_editor.deinit();
+        for (&d.plugin_form) |*editor| editor.deinit();
+        d.plugin_json.deinit();
+        d.goal.deinit();
+        d.plugin_script.deinit();
+        d.plugin_search.deinit();
         d.ed_title.deinit();
         d.ed_runner.deinit();
         d.ed_model.deinit();
@@ -244,7 +291,7 @@ pub const State = struct {
     pub fn zoomAt(d: *State, pt: Point, zoom: f32) void {
         d.cam_anim = .{};
         const world = d.screenToWorld(pt);
-        d.zoom = std.math.clamp(zoom, 0.35, 2.0);
+        d.zoom = std.math.clamp(zoom, 0.38, 1.85);
         const shift = pt.sub(d.worldToScreen(world));
         d.pan_x += shift.x;
         d.pan_y += shift.y;
@@ -253,7 +300,8 @@ pub const State = struct {
         if (d.nodes.items.len == 0 or d.viewport.w <= 72 or d.viewport.h <= 72) return null;
         var bounds: Rect = .{};
         for (d.nodes.items) |n| bounds = bounds.united(rect(@floatCast(n.x), @floatCast(n.y), width, nodeHeight(n)));
-        const zoom = std.math.clamp(@min((d.viewport.w - 72) / @max(1, bounds.w), (d.viewport.h - 72) / @max(1, bounds.h)), 0.35, 2);
+        if (masterBounds(d)) |master| bounds = bounds.united(master);
+        const zoom = std.math.clamp(@min((d.viewport.w - 72) / @max(1, bounds.w), (d.viewport.h - 72) / @max(1, bounds.h)), 0.38, 1.85);
         const pan_x = (d.viewport.w - bounds.w * zoom) / 2 - bounds.x * zoom;
         const pan_y = (d.viewport.h - bounds.h * zoom) / 2 - bounds.y * zoom;
         return .{ .pan_x = pan_x, .pan_y = pan_y, .zoom = zoom };
@@ -266,9 +314,9 @@ pub const State = struct {
         d.pan_y = target.pan_y;
     }
     pub fn animateCameraTo(d: *State, c: *g.C, target_pan_x: f32, target_pan_y: f32, target_zoom: f32) void {
-        const clamped_zoom = std.math.clamp(target_zoom, 0.35, 2.0);
+        const clamped_zoom = std.math.clamp(target_zoom, 0.38, 1.85);
         const same = @abs(clamped_zoom - d.zoom) < 0.001 and @abs(target_pan_x - d.pan_x) < 0.5 and @abs(target_pan_y - d.pan_y) < 0.5;
-        if (same or c.scheduler.reduce_motion or c.instant_transition) {
+        if (same or c.paused() or c.instant_transition) {
             d.cam_anim = .{};
             d.zoom = clamped_zoom;
             d.pan_x = target_pan_x;
@@ -307,7 +355,7 @@ pub const State = struct {
         const base_zoom = if (d.cam_anim.active) d.cam_anim.to_zoom else d.zoom;
         const base_pan_x = if (d.cam_anim.active) d.cam_anim.to_pan_x else d.pan_x;
         const base_pan_y = if (d.cam_anim.active) d.cam_anim.to_pan_y else d.pan_y;
-        const next_zoom = std.math.clamp(base_zoom * factor, 0.35, 2.0);
+        const next_zoom = std.math.clamp(base_zoom * factor, 0.38, 1.85);
         if (@abs(next_zoom - base_zoom) < 0.0005) return;
         const wx = (pt.x - d.viewport.x - base_pan_x) / base_zoom;
         const wy = (pt.y - d.viewport.y - base_pan_y) / base_zoom;
@@ -342,8 +390,8 @@ pub const State = struct {
             d.pan_x = std.math.lerp(d.cam_anim.from_pan_x, d.cam_anim.to_pan_x, t);
             d.pan_y = std.math.lerp(d.cam_anim.from_pan_y, d.cam_anim.to_pan_y, t);
             d.zoom = std.math.lerp(d.cam_anim.from_zoom, d.cam_anim.to_zoom, t);
+            c.animate();
         }
-        if (d.cam_anim.active) c.animate();
     }
     pub fn find(d: *State, id: ?u64) ?*p.DAGNode {
         for (d.nodes.items) |*node| if (nodeId(node.id) == id) return node;
@@ -657,7 +705,7 @@ pub const State = struct {
                 }
             } else {
                 const sa = d.worldToScreen(.{ .x = @as(f32, @floatCast(from.x)) + width, .y = @as(f32, @floatCast(from.y)) + portY(from, e.fromPort) });
-                const sb = d.worldToScreen(.{ .x = @floatCast(to.x), .y = @as(f32, @floatCast(to.y)) + 58 });
+                const sb = d.worldToScreen(.{ .x = @floatCast(to.x), .y = @as(f32, @floatCast(to.y)) + 56 });
                 const handle = std.math.clamp(@abs(sb.x - sa.x) * 0.48, 42 * d.zoom, 210 * d.zoom);
                 const c1 = Point{ .x = sa.x + handle, .y = sa.y };
                 const c2 = Point{ .x = sb.x - handle, .y = sb.y };
@@ -726,11 +774,11 @@ pub const State = struct {
                     const wpt = d.screenToWorld(pt);
                     for (d.nodes.items) |node| {
                         if (eq(u8, node.id, wire.from_node)) continue;
-                        const in_pt = Point{ .x = @floatCast(node.x), .y = @as(f32, @floatCast(node.y)) + 58 };
+                        const in_pt = Point{ .x = @floatCast(node.x), .y = @as(f32, @floatCast(node.y)) + 56 };
                         const dx = wpt.x - in_pt.x;
                         const dy = wpt.y - in_pt.y;
                         const nr = rect(@floatCast(node.x), @floatCast(node.y), width, nodeHeight(node));
-                        if (dx * dx + dy * dy <= 28 * 28 or nr.contains(wpt)) {
+                        if (dx * dx + dy * dy <= 15 * 15 or nr.contains(wpt)) {
                             _ = try d.addEdge(s.allocator, wire.from_node, wire.from_port, node.id);
                             break;
                         }
@@ -819,12 +867,35 @@ fn outputs(n: p.DAGNode) []const []const u8 {
     if (n.outputs) |out| if (out.len != 0) return out;
     return &.{"next"};
 }
+fn isRoot(d: *const State, n: p.DAGNode) bool {
+    for (d.edges.items) |edge| if (!edge.backEdge and !eq(u8, edge.from, edge.to) and eq(u8, n.id, edge.to)) return false;
+    return true;
+}
+fn masterBounds(d: *const State) ?Rect {
+    if (d.run_id.len == 0 or d.nodes.items.len == 0) return null;
+    var left = d.nodes.items[0].x;
+    var sum: f32 = 0;
+    var roots: usize = 0;
+    for (d.nodes.items) |n| {
+        left = @min(left, n.x);
+        if (isRoot(d, n)) {
+            sum += @as(f32, @floatCast(n.y)) + nodeHeight(n) / 2;
+            roots += 1;
+        }
+    }
+    const first = d.nodes.items[0];
+    const center = if (roots != 0) sum / g.num(roots) else @as(f32, @floatCast(first.y)) + nodeHeight(first) / 2;
+    return rect(@as(f32, @floatCast(left)) - width - 108, @round(center - 74), width, 148);
+}
 pub fn nodeHeight(n: p.DAGNode) f32 {
-    return @max(136, 104 + g.num(outputs(n).len) * 22);
+    return @max(148, 94 + 24 * g.num(outputs(n).len));
 }
 fn portY(n: p.DAGNode, port: []const u8) f32 {
-    for (outputs(n), 0..) |name, i| if (eq(u8, name, port)) return 58 + 22 * g.num(i);
-    return 58;
+    const ports = outputs(n);
+    const index = for (ports, 0..) |name, i| {
+        if (eq(u8, name, port)) break i;
+    } else 0;
+    return 66 + (g.num(index) + 0.5) / g.num(ports.len) * @max(20, nodeHeight(n) - 98);
 }
 
 // ============================================================================
@@ -853,7 +924,7 @@ fn edgeObstructed(nodes: []const p.DAGNode, from_i: usize, to_i: usize, from: p.
     const sx: f32 = @as(f32, @floatCast(from.x)) + width;
     const sy: f32 = @as(f32, @floatCast(from.y)) + portY(from, from_port);
     const tx: f32 = @floatCast(to.x);
-    const ty: f32 = @as(f32, @floatCast(to.y)) + 58;
+    const ty: f32 = @as(f32, @floatCast(to.y)) + 56;
     const corridor = rect(@min(sx, tx), @min(sy, ty) - 10, @abs(tx - sx), @abs(ty - sy) + 20);
     for (nodes, 0..) |n, idx| {
         if (idx == from_i or idx == to_i) continue;
@@ -869,7 +940,7 @@ pub fn routeEdgeManhattan(a: std.mem.Allocator, nodes: []const p.DAGNode, from_i
     const from = nodes[from_i];
     const to = nodes[to_i];
     const p_start = Point{ .x = @as(f32, @floatCast(from.x)) + width, .y = @as(f32, @floatCast(from.y)) + portY(from, from_port) };
-    const p_end = Point{ .x = @floatCast(to.x), .y = @as(f32, @floatCast(to.y)) + 58 };
+    const p_end = Point{ .x = @floatCast(to.x), .y = @as(f32, @floatCast(to.y)) + 56 };
     const stub: f32 = 26;
     const margin: f32 = 16;
     const sx = p_start.x + stub;
@@ -997,9 +1068,8 @@ fn drawNode(c: *g.C, s: *studio.StudioState, n: p.DAGNode) !void {
     const at = d.worldToScreen(.{ .x = @floatCast(n.x), .y = @floatCast(n.y) });
     const r = rect(at.x, at.y, width * z, nodeHeight(n) * z);
     const run = d.execution(n);
-    const is_running = run.status == .active;
-    const glow_key = g.itemId(g.id("dag.node.glow"), n.id);
-    const glow = try c.tweenFade(glow_key, if (is_running) 1.0 else 0.0, 0.20, .easeOutCubic);
+    const is_running = s.tern.host_connected and run.status == .active and (d.run_id.len == 0 or d.run_active);
+    const glow: f32 = if (is_running) 1 else 0;
     if (r.outset(.all(36 * z)).intersect(d.viewport).isEmpty()) return;
     const key = nodeId(n.id);
     const k = kind(n);
@@ -1020,51 +1090,56 @@ fn drawNode(c: *g.C, s: *studio.StudioState, n: p.DAGNode) !void {
         const blur_px = (20.0 + 12.0 * breath_pulse) * z * c.scale;
         try c.scene.shadow(c.pixels(halo_r), (card_rad + spread) * c.scale, g.theme.withAlpha(glow_col, halo_a), blur_px * 0.5, c.pixels(r), false);
         try c.border(r.outset(.all(3.0 * z)), card_rad + 3.0 * z, .{ 0, 0, 0, 0 }, g.theme.withAlpha(glow_col, ring_a), 2.0 * z);
-        if (is_running and !c.scheduler.reduce_motion and !c.paused()) {
-            c.scheduleWake(0.033);
-        }
+        if (!c.paused()) c.animate();
     }
-    try c.border(r, card_rad, c.palette.panel_opaque, if (key == d.selected) accent else c.palette.border_strong, if (key == d.selected) 2 else 1);
-    try c.box(rect(r.x + 12 * z, r.y, r.w - 24 * z, 3 * z), 1.5 * z, accent);
+    const fill = if (!c.palette.dark) g.theme.hex(0xFFFFFF) else if (c.palette.preset == .graphite) g.theme.mix(c.palette.panel_opaque, g.theme.hex(0x2A2A30), 0.35) else g.theme.mix(c.palette.panel_opaque, g.theme.hex(0x26224A), 0.22);
+    try c.border(r, card_rad, fill, if (key == d.selected) accent else c.palette.border_strong, if (key == d.selected) 2 else 1);
+    {
+        try c.scene.pushClip(c.pixels(r), card_rad * c.scale);
+        defer c.scene.popClip() catch unreachable;
+        const head = c.pixels(rect(r.x, r.y, r.w, 38 * z));
+        try c.scene.gradient(head, 0, false, .{ head[0], 0, head[0] + head[2], 0 }, &.{ .{ .at = 0, .color = g.theme.withAlpha(accent, if (c.palette.dark) 0.10 else 0.08) }, .{ .at = 1, .color = g.theme.withAlpha(accent, 0.02) } });
+        try c.box(rect(r.x, r.y, r.w, 2.5 * z), 0, g.theme.withAlpha(accent, 0.92));
+    }
     try c.icon(switch (k) {
         .agent => .bot,
         .shell => .terminal,
         .judge => .sparkles,
         .human_gate => .shield_check,
-    }, rect(r.x + 13 * z, r.y + 13 * z, 22 * z, 22 * z), accent);
-    try c.label(rect(r.x + 44 * z, r.y + 5 * z, r.w - 78 * z, 38 * z), g.fallback(n.title, n.id), 17 * z, c.palette.text, false);
-    const ring = Point{ .x = r.right() - 19 * z, .y = r.y + 24 * z };
+    }, rect(r.x + 13 * z, r.y + 9 * z, 20 * z, 20 * z), accent);
+    try c.labelWeight(rect(r.x + 44 * z, r.y, r.w - 78 * z, 38 * z), g.fallback(n.title, n.id), 12.5 * z, g.w.numericWeight(640), c.palette.text, false);
+    const ring = Point{ .x = r.right() - 19 * z, .y = r.y + 19 * z };
     const ring_pulse: f32 = if (is_running)
-        (if (c.window == null) s.pulse(c) else breath_pulse)
+        breath_pulse
     else
         0;
     const radius = (if (is_running) 6 + 2 * ring_pulse else @as(f32, 6)) * z;
     try c.border(rect(ring.x - radius, ring.y - radius, radius * 2, radius * 2), radius, c.palette.panel_opaque, tint, 1.7 * z);
     try g.dot(c, ring, 2.3 * z, tint);
-    try c.box(rect(r.x + z, r.y + 43 * z, r.w - 2 * z, z), 0, c.palette.border_subtle);
+    try c.box(rect(r.x + z, r.y + 38 * z, r.w - 2 * z, z), 0, c.palette.border_subtle);
 
     // Input port dot + hit region
-    const in_pt = Point{ .x = r.x, .y = r.y + 58 * z };
-    const port_hit = @max(10, 12 * z);
+    const in_pt = Point{ .x = r.x, .y = r.y + 56 * z };
+    const port_hit = 30 * z;
     try c.region(inPortId(n.id), rect(in_pt.x - port_hit * 0.5, in_pt.y - port_hit * 0.5, port_hit, port_hit), false, .crosshair);
-    try g.dot(c, in_pt, 5 * z, accent);
-    try c.label(rect(r.x + 13 * z, r.y + 47 * z, 60 * z, 22 * z), tr(s.language, "Input", "输入"), 11 * z, c.palette.text_muted, false);
+    try g.dot(c, in_pt, 5.5 * z, accent);
+    try c.label(rect(r.x + 13 * z, r.y + 47 * z, 60 * z, 22 * z), tr(s.language, "Input", "输入"), 11.5 * z, c.palette.text_muted, false);
 
     // Output port dots + draggable wiring hit regions
     for (outputs(n), 0..) |out, i| {
-        const y = r.y + (58 + 22 * g.num(i)) * z;
+        const y = r.y + portY(n, out) * z;
         const pid = outPortId(n.id, i);
         const out_r = rect(r.right() - port_hit * 0.5, y - port_hit * 0.5, port_hit, port_hit);
         try c.region(pid, out_r, false, .crosshair);
         const hovered = c.hovered == pid;
-        try g.dot(c, .{ .x = r.right(), .y = y }, (if (hovered) @as(f32, 6.5) else 5) * z, if (hovered) c.palette.accent else accent);
-        try c.label(rect(r.right() - 107 * z, y - 10 * z, 103 * z, 20 * z), out, 11 * z, c.palette.text_muted, true);
+        try g.dot(c, .{ .x = r.right(), .y = y }, (if (hovered) @as(f32, 6.5) else 5.5) * z, if (hovered) c.palette.accent else accent);
+        try c.label(rect(r.right() - 107 * z, y - 10 * z, 103 * z, 20 * z), out, 11.5 * z, c.palette.text_muted, true);
     }
 
     const runtime = g.fallback(n.runner, if (k == .human_gate) tr(s.language, "Human", "人工") else kindLabel(s.language, k));
     const badge = if (n.model.len == 0) runtime else try std.fmt.allocPrint(c.temp(), "{s} / {s}", .{ runtime, n.model });
-    try g.pill(c, rect(r.x + 12 * z, r.bottom() - 32 * z, r.w - 100 * z, 22 * z), badge, accent, 11 * z);
-    try c.label(rect(r.right() - 80 * z, r.bottom() - 32 * z, 73 * z, 22 * z), statusLabel(s.language, run.status), 11 * z, tint, true);
+    try g.pill(c, rect(r.x + 12 * z, r.bottom() - 32 * z, r.w - 100 * z, 22 * z), badge, accent, 11.5 * z);
+    try c.label(rect(r.right() - 80 * z, r.bottom() - 32 * z, 73 * z, 22 * z), statusLabel(s.language, run.status), 11.5 * z, tint, true);
 }
 
 fn syncNodeEditors(d: *State, n: p.DAGNode) !void {
@@ -1102,10 +1177,10 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
                 d.synced_edge = ei;
             }
             var y = r.y + 12;
-            try c.labelWeight(rect(x, y, w, 24), tr(lang, "Edge inspector", "连线属性"), 15.5, .semibold, c.palette.text, false);
+            try c.labelWeight(rect(x, y, w, 24), tr(lang, "Edge inspector", "连线属性"), 13.5, .semibold, c.palette.text, false);
             y += 30;
             const route_txt = try std.fmt.allocPrint(c.temp(), "{s} → {s}", .{ e.from, e.to });
-            try g.pill(c, rect(x, y, w, 24), route_txt, c.palette.accent, 12);
+            try g.pill(c, rect(x, y, w, 24), route_txt, c.palette.accent, 11.5);
             y += 34;
             try c.label(rect(x, y, w, 18), tr(lang, "Label", "标签"), 11.5, c.palette.text_muted, false);
             y += 20;
@@ -1136,7 +1211,7 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const content_h: f32 = if (d.inspector_tab == .edit) 580 else if (gate) 510 else 420;
     g.wheelOffset(c, owner, &d.inspector_scroll, content_h, r.h);
     var y = r.y + 10 - d.inspector_scroll;
-    try c.labelWeight(rect(x, y, w, 24), tr(lang, "Node inspector", "节点检查器"), 15.5, .semibold, c.palette.text, false);
+    try c.labelWeight(rect(x, y, w, 24), tr(lang, "Node inspector", "节点检查器"), 13.5, .semibold, c.palette.text, false);
     y += 28;
     const n_ptr = node orelse {
         try c.label(rect(x, y + 8, w, 24), tr(lang, "Select a workflow node or edge", "选择一个工作流节点或连线"), 12.5, c.palette.text_muted, false);
@@ -1246,7 +1321,7 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const target = studio.NodeTarget{ .node_id = n.id, .run_id = d.run_id };
     try g.pill(c, rect(x, y, @min(108, w), 22), kindLabel(lang, kind(n)), kindColor(c, kind(n)), 11.5);
     y += 28;
-    try c.labelWeight(rect(x, y, w, 26), g.fallback(n.title, n.id), 15.5, .semibold, c.palette.text, false);
+    try c.labelWeight(rect(x, y, w, 26), g.fallback(n.title, n.id), 13.5, .semibold, c.palette.text, false);
     y += 28;
     try c.label(rect(x, y, w, 19), g.fallback(n.runner, tr(lang, "Default runtime", "默认运行时")), 12.5, c.palette.text_muted, false);
     y += 20;
@@ -1260,7 +1335,7 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     y += 36;
     try c.box(rect(x, y, w, 1), 0, c.palette.border);
     y += 8;
-    try c.labelWeight(rect(x, y, w, 22), tr(lang, "Run output", "运行输出"), 14, .semibold, c.palette.text, false);
+    try c.labelWeight(rect(x, y, w, 22), tr(lang, "Run output", "运行输出"), 12.5, .semibold, c.palette.text, false);
     y += 24;
     try c.label(rect(x, y, w, 18), statusLabel(lang, run.status), 12, statusColor(c, run.status), false);
     y += 22;
@@ -1296,7 +1371,7 @@ fn paintAddNodePalette(c: *g.C, r: Rect) !void {
             const row = rect(inner.x, y, inner.w, 34);
             const hit = try c.control(g.w.childId(g.id("dag.plugin"), i), row, true);
             if (hit.hovered) try c.box(row, 6, c.palette.surface_hover);
-            try c.labelWeight(rect(row.x + 8, row.y + 2, row.w - 16, 17), g.fallback(plug.name, plug.id), 12.5, .medium, c.palette.text, false);
+            try c.labelWeight(rect(row.x + 8, row.y + 2, row.w - 16, 17), g.fallback(plug.name, plug.id), 12.5, .semibold, c.palette.text, false);
             try c.label(rect(row.x + 8, row.y + 18, row.w - 16, 14), g.fallback(plug.category, plug.runner.kind), 10.5, c.palette.text_muted, false);
             if (hit.clicked) {
                 const k_str = if (plug.runner.kind.len > 0) plug.runner.kind else "agent";
@@ -1331,12 +1406,13 @@ fn paintAddNodePalette(c: *g.C, r: Rect) !void {
 
 fn paintMinimap(c: *g.C, v: Rect, d: *State) !void {
     if (d.nodes.items.len == 0 or v.w < 420 or v.h < 260) return;
-    const mm = rect(v.right() - 126, v.bottom() - 78, 120, 72);
+    const mm = rect(v.right() - 182, v.bottom() - 118, 168, 104);
     try c.region(minimap_id, mm, false, .pointer);
     try c.border(mm, 8, g.theme.withAlpha(c.palette.panel_opaque, 0.88), c.palette.border_strong, 1);
 
     var bounds = rect(@floatCast(d.nodes.items[0].x), @floatCast(d.nodes.items[0].y), width, nodeHeight(d.nodes.items[0]));
     for (d.nodes.items[1..]) |n| bounds = bounds.united(rect(@floatCast(n.x), @floatCast(n.y), width, nodeHeight(n)));
+    if (masterBounds(d)) |master| bounds = bounds.united(master);
     const pad: f32 = 80;
     const wb = bounds.outset(.all(pad));
     const inner = mm.inset(.all(6));
@@ -1359,6 +1435,9 @@ fn paintMinimap(c: *g.C, v: Rect, d: *State) !void {
         else => {},
     };
 
+    if (masterBounds(d)) |master| {
+        try c.box(rect(ox + master.x * scale, oy + master.y * scale, master.w * scale, master.h * scale), 2, c.palette.accent);
+    }
     for (d.nodes.items) |n| {
         const nr = rect(ox + @as(f32, @floatCast(n.x)) * scale, oy + @as(f32, @floatCast(n.y)) * scale, @max(4, width * scale), @max(3, nodeHeight(n) * scale));
         try c.box(nr, 2, kindColor(c, kind(n)));
@@ -1442,11 +1521,170 @@ fn paintDSLPane(c: *g.C, v: Rect, s: *studio.StudioState) !void {
     _ = try g.w.textArea(c, g.id("dag.dsl.editor"), rect(v.x + 10, ed_top, v.w - 20, @max(40, v.bottom() - ed_top - 10)), &d.dsl_editor, .{ .font = .{ .px = 12, .mono = true } });
 }
 
-pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
+fn pluginField(d: *State, field: PluginField) *Editor {
+    return &d.plugin_form[@backingInt(field)];
+}
+fn loadPluginForm(d: *State, c: *g.C, plug: p.NodePlugin) !void {
+    try pluginField(d, .name).setText(plug.name);
+    try pluginField(d, .category).setText(plug.category);
+    try pluginField(d, .description).setText(plug.description);
+    try pluginField(d, .version).setText(plug.version);
+    try pluginField(d, .filename).setText(plug.script_name);
+    try pluginField(d, .inputs).setText(try std.mem.join(c.temp(), ", ", plug.inputs orelse &.{}));
+    try pluginField(d, .outputs).setText(try std.mem.join(c.temp(), ", ", plug.outputs orelse &.{}));
+    try d.plugin_script.setText(plug.script_body);
+}
+fn pluginPorts(a: std.mem.Allocator, text: []const u8) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    var parts = std.mem.splitScalar(u8, text, ',');
+    while (parts.next()) |raw| {
+        const port = std.mem.trim(u8, raw, " \t");
+        if (port.len > 0) try list.append(a, port);
+    }
+    return list.items;
+}
+fn pluginDraft(d: *State, c: *g.C) !?p.NodePlugin {
+    const parsed = std.json.parseFromSlice(p.NodePlugin, c.temp(), d.plugin_json.text(), .{ .ignore_unknown_fields = true }) catch {
+        d.plugin_json_error = true;
+        return null;
+    };
+    d.plugin_json_error = false;
+    var plug = parsed.value;
+    if (d.plugin_code_mode == 0) {
+        plug.name = pluginField(d, .name).text();
+        plug.category = pluginField(d, .category).text();
+        plug.description = pluginField(d, .description).text();
+        plug.version = pluginField(d, .version).text();
+        plug.inputs = try pluginPorts(c.temp(), pluginField(d, .inputs).text());
+        plug.outputs = try pluginPorts(c.temp(), pluginField(d, .outputs).text());
+        plug.script_name = pluginField(d, .filename).text();
+        plug.script_body = d.plugin_script.text();
+    }
+    return plug;
+}
+fn pluginSchema(c: *g.C, r: Rect, s: *studio.StudioState, readonly: bool) !void {
+    const d = &s.dag;
+    try c.labelWeight(rect(r.x + 14, r.y, r.w - 28, 42), tr(s.language, "Declarative Schema & Sandbox", "节点声明、沙盒与参数"), 12.5, .semibold, c.palette.text, false);
+    try c.box(rect(r.x, r.y + 41, r.w, 1), 0, c.palette.border_subtle);
+    const body = r.inset(.{ .top = 42 });
+    const owner = g.id("dag.plugin.form");
+    const clip = try g.Clip.begin(c, body, owner);
+    defer clip.end(c);
+    try c.region(owner, body, false, .default);
+    g.wheelOffset(c, owner, &d.plugin_form_scroll, 6 * 58 + 36, body.h);
+    var y = body.y + 12 - d.plugin_form_scroll;
+    const captions = [_][]const u8{ tr(s.language, "Name", "名称"), tr(s.language, "Category", "类别"), tr(s.language, "Version", "版本"), tr(s.language, "Description", "描述"), tr(s.language, "Inputs", "输入端口"), tr(s.language, "Outputs", "输出端口") };
+    for (plugin_fields[0..6], captions) |field, caption| {
+        try c.labelWeight(rect(r.x + 14, y, r.w - 28, 18), caption, 11.5, .medium, c.palette.text_muted, false);
+        _ = try g.w.textInput(c, g.w.childId(owner, @backingInt(field)), rect(r.x + 14, y + 21, r.w - 28, 28), pluginField(d, field), .{ .font = .{ .px = 12 }, .read_only = readonly });
+        y += 58;
+    }
+}
+fn pluginActions(c: *g.C, header: Rect, s: *studio.StudioState, plug: p.NodePlugin) !void {
+    const d = &s.dag;
+    const test_button = try g.w.iconButton(c, g.id("dag.plugin.test"), rect(header.right() - 121, header.y + 7, 26, 27), .play, .{ .tooltip = tr(s.language, "Test", "试跑"), .disabled = d.plugin_command == null });
+    const save = try g.w.button(c, g.id("dag.plugin.save"), rect(header.right() - 91, header.y + 7, 56, 27), .{ .label = tr(s.language, "Save", "保存"), .variant = .primary, .disabled = plug.builtin or d.save_plugin == null });
+    const del = try g.w.iconButton(c, g.id("dag.plugin.delete"), rect(header.right() - 32, header.y + 7, 26, 27), .trash, .{ .tooltip = tr(s.language, "Delete", "删除"), .disabled = plug.builtin or d.plugin_command == null });
+    if (save.clicked or test_button.clicked) if (try pluginDraft(d, c)) |draft| {
+        if (save.clicked) d.save_plugin.?(s.action_context, draft) else d.plugin_command.?(s.action_context, .test_run, draft);
+    };
+    if (del.clicked) d.plugin_command.?(s.action_context, .delete, plug);
+}
+fn nodeEditor(c: *g.C, r: Rect, s: *studio.StudioState) !void {
+    const d = &s.dag;
+    const lw = @min(r.w * 0.45, if (r.w < 760) @as(f32, 176) else if (r.w < 1040) @as(f32, 208) else 248);
+    const rail = rect(r.x, r.y, lw, r.h);
+    try c.box(rail, 0, g.theme.withAlpha(c.palette.surface, 0.55));
+    try c.box(rect(rail.right() - 1, rail.y, 1, rail.h), 0, c.palette.border_subtle);
+    try c.box(rect(rail.x, rail.y + 41, rail.w, 1), 0, c.palette.border_subtle);
+    if ((try g.w.button(c, g.id("dag.plugin.new"), rect(rail.right() - 65, rail.y + 7, 57, 27), .{ .leading = .plus, .label = tr(s.language, "New", "新建"), .variant = .primary, .disabled = d.plugin_command == null })).clicked) d.plugin_command.?(s.action_context, .create, .{});
+    try c.labelWeight(rect(rail.x + 12, rail.y, lw - 24, 42), tr(s.language, "Node Plugins", "节点插件库"), 12.5, .semibold, c.palette.text, false);
+    _ = try g.w.textInput(c, g.id("dag.plugin.search"), rect(rail.x + 10, rail.y + 50, lw - 20, 27), &d.plugin_search, .{ .placeholder = tr(s.language, "Filter plugins…", "筛选节点插件…") });
+    const list = rail.inset(.{ .top = 84, .left = 8, .right = 8 });
+    var selected: ?p.NodePlugin = null;
+    var clicked: ?p.NodePlugin = null;
+    {
+        const owner = g.id("dag.plugins");
+        const clip = try g.Clip.begin(c, list, owner);
+        defer clip.end(c);
+        try c.region(owner, list, false, .default);
+        g.wheelOffset(c, owner, &d.plugin_scroll, g.num(d.node_plugins.len) * 38, list.h);
+        var y = list.y - d.plugin_scroll;
+        for (d.node_plugins) |plug| {
+            const key = g.itemId(owner, plug.id);
+            if (selected == null or d.plugin_selection == key) selected = plug;
+            if (std.ascii.findIgnoreCase(plug.name, d.plugin_search.text()) == null and std.ascii.findIgnoreCase(plug.id, d.plugin_search.text()) == null and std.ascii.findIgnoreCase(plug.category, d.plugin_search.text()) == null) continue;
+            const row = rect(list.x, y, list.w, 35);
+            const hit = try c.control(key, row, true);
+            if (hit.clicked) clicked = plug;
+            if (d.plugin_selection == key or hit.hovered) try c.box(row, 7, c.palette.sidebar_row_selected);
+            try c.labelWeight(row.inset(.symmetric(8, 0)), g.fallback(plug.name, plug.id), 12, .medium, c.palette.text, false);
+            y += 38;
+        }
+    }
+    const main = r.inset(.{ .left = lw });
+    const plug = (clicked orelse selected) orelse {
+        const action = try g.w.emptyState(c, main, .workflow_dag, tr(s.language, "No Node Plugins Yet", "暂无节点插件"), tr(s.language, "Create reusable Agent, Shell, or Human Gate node plugins.", "创建可复用的智能体、Shell 或人工审批节点。"), if (d.plugin_command != null) tr(s.language, "Create Node Plugin", "新建节点插件") else "");
+        if (action.clicked) d.plugin_command.?(s.action_context, .create, .{});
+        d.plugin_selection = null;
+        return;
+    };
+    const key = g.itemId(g.id("dag.plugins"), plug.id);
+    if (key != d.plugin_selection) {
+        try loadPluginForm(d, c, plug);
+        try d.plugin_json.setText(try std.json.Stringify.valueAlloc(c.temp(), plug, .{ .whitespace = .indent_2 }));
+        d.plugin_code_mode = 0;
+        d.plugin_json_error = false;
+        d.plugin_selection = key;
+        c.requestFrame();
+    }
+    const wide = r.w >= 920;
+    const form_w = main.w / 2;
+    if (!wide) {
+        d.plugin_section = try g.pageSegments(c, g.id("dag.plugin.sections"), rect(main.x + 8, main.y + 6, @min(147, @max(0, main.w - 135)), 29), .{ tr(s.language, "Schema", "参数配置"), tr(s.language, "Code", "脚本源码") }, null, d.plugin_section);
+        try pluginActions(c, main, s, plug);
+    }
+    const body = main.inset(.{ .top = if (wide) @as(f32, 0) else 42 });
+    if (wide or d.plugin_section == 0) try pluginSchema(c, rect(body.x, body.y, if (wide) form_w else body.w, body.h), s, plug.builtin or d.plugin_code_mode == 1);
+    if (!wide and d.plugin_section == 0) return;
+    const code = body.inset(.{ .left = if (wide) form_w else 0 });
+    try c.box(rect(code.x, code.y, 1, code.h), 0, c.palette.border_subtle);
+    const mode = try g.pageSegments(c, g.id("dag.plugin.mode"), rect(code.x + 10, code.y + 6, if (wide) @min(171, @max(0, code.w - 143)) else @min(171, code.w - 20), 29), .{ tr(s.language, "Script", "脚本"), "node.json" }, null, d.plugin_code_mode);
+    if (mode != d.plugin_code_mode) if (try pluginDraft(d, c)) |draft| {
+        if (mode == 1) try d.plugin_json.setText(try std.json.Stringify.valueAlloc(c.temp(), draft, .{ .whitespace = .indent_2 })) else try loadPluginForm(d, c, draft);
+        d.plugin_code_mode = mode;
+    };
+    if (wide) try pluginActions(c, code, s, plug);
+    const filename = d.plugin_code_mode == 0;
+    try c.box(rect(code.x, code.y + 41, code.w, 1), 0, c.palette.border_subtle);
+    const label = try std.fmt.allocPrint(c.temp(), "nodes/{s}/{s}", .{ plug.id, if (filename) "" else "node.json" });
+    const path_w = @min(code.w * 0.5, 12 + (try c.text.measure(label, .{ .mono = true, .px = 11 * c.scale }, 0)).width / c.scale);
+    try c.labelStyled(rect(code.x + 10, code.y + 42, path_w, 30), label, .{ .px = 11, .mono = true, .color = c.palette.text_subtle });
+    if (filename) _ = try g.w.textInput(c, g.id("dag.plugin.filename"), rect(code.x + 12 + path_w, code.y + 46, @min(132, @max(0, code.w - path_w - 24)), 22), pluginField(d, .filename), .{ .font = .{ .mono = true, .px = 11 }, .read_only = plug.builtin });
+    if (d.plugin_json_error) try c.label(rect(code.x + 8, code.y + 73, code.w - 16, 20), tr(s.language, "Invalid node.json", "node.json 格式有误"), 11, c.palette.danger, false);
+    _ = try g.w.textArea(c, if (filename) g.id("dag.plugin.script") else g.id("dag.plugin.manifest"), code.inset(.{ .top = if (d.plugin_json_error) @as(f32, 96) else 74, .left = 8, .right = 8, .bottom = 8 }), if (filename) &d.plugin_script else &d.plugin_json, .{ .read_only = plug.builtin, .font = .{ .px = 12.5, .mono = true } });
+}
+
+pub fn paint(c: *g.C, stage: Rect, s: *studio.StudioState) !void {
     const d = &s.dag;
     const lang = s.language;
-    const side = @min(258, @max(176, r.w * 0.25));
-    d.viewport = rect(r.x + 10, r.y + 55, @max(0, r.w - side - 30), @max(0, r.h - 66));
+    const segment_width: f32 = if (stage.w < 620) (if (lang == .zh_CN) @as(f32, 88) else 104) else (if (lang == .zh_CN) @as(f32, 98) else 118);
+    const tw = @min(2 * segment_width + 7, @max(0, stage.w - 24));
+    d.editor_page = try g.pageSegments(c, g.id("dag.editors"), rect(stage.x + 12, stage.y + 8.5, tw, 29), .{ tr(lang, "Template Editor", "模板编辑器"), tr(lang, "Node Editor", "节点编辑器") }, .{ .git_fork, .layers }, d.editor_page);
+    const first = c.scene.items.items.len;
+    const clips = c.scene.clips.items.len;
+    defer d.page_reveal.apply(c, d.editor_page, first, clips, 20);
+    if (d.editor_page == 1) return nodeEditor(c, stage.inset(.{ .top = 46 }), s);
+    const narrow = stage.w < 940;
+    const toolbar = stage.inset(.{ .left = tw + 20 });
+    return paintTemplate(c, stage, toolbar, narrow, s);
+}
+fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioState) !void {
+    const d = &s.dag;
+    const lang = s.language;
+    const side = @min(258, @max(176, stage.w * 0.25));
+    const header_h: f32 = if (narrow) 84 else 46;
+    d.viewport = rect(stage.x + 10, r.y + header_h, @max(0, stage.w - side - 30), @max(0, r.h - header_h - 12));
     if (d.fit_pending and !d.viewport.isEmpty()) {
         d.fit();
         d.fit_pending = false;
@@ -1456,89 +1694,13 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
 
     // Top Header Toolbar
     const right = r.right() - 12;
-    const run_btn_w: f32 = 88;
-    const save_btn_w: f32 = 68;
-    const dsl_btn_w: f32 = 46;
-    const add_btn_w: f32 = if (lang == .zh_CN) 72 else 78;
+    const cap_w = if (narrow) stage.w - 24 else @min(420, @max(220, r.w * 0.51));
+    const cap = rect(if (narrow) stage.x + 12 else right - cap_w, if (narrow) stage.y + 46 else stage.y + 8, cap_w, 30);
+    const rx = if (narrow) right else cap.x - 8;
     const icon_s: f32 = 28;
-    var rx = right;
-
-    const run_r = rect(rx - run_btn_w, r.y + 10, run_btn_w, 30);
-    const run_btn = try g.w.button(c, g.id("dag.run"), run_r, .{
-        .label = if (d.run_active) tr(lang, "Cancel", "取消") else tr(lang, "Run", "运行"),
-        .variant = if (d.run_active) .secondary else .primary,
-        .leading = if (d.run_active) .stop else .play,
-        .disabled = d.nodes.items.len == 0,
-    });
-    if (run_btn.clicked) s.emit(if (d.run_active) .{ .dag_cancel_run = d.run_id } else .{ .dag_start_run = d.workflow });
-    rx = run_r.x - 6;
-
-    const save_r = rect(rx - save_btn_w, r.y + 10, save_btn_w, 30);
-    if (try g.button(c, g.id("dag.save"), save_r, tr(lang, "Save", "保存"), .secondary)) s.emit(.{ .dag_save_workflow = d.workflow });
-    rx = save_r.x - 6;
-
-    const dsl_r = rect(rx - dsl_btn_w, r.y + 10, dsl_btn_w, 30);
-    if ((try g.w.button(c, g.id("dag.dsl"), dsl_r, .{ .label = "DSL", .variant = if (d.dsl_mode) .accent_pill else .subtle })).clicked) {
-        if (d.dsl_mode) d.dsl_mode = false else try openDSL(d, s.allocator);
-        c.requestFrame();
-    }
-    rx = dsl_r.x - 6;
-
-    const center = Point{ .x = d.viewport.x + d.viewport.w / 2, .y = d.viewport.y + d.viewport.h / 2 };
-    const fit_r = rect(rx - icon_s, r.y + 11, icon_s, icon_s);
-    if (try g.iconButton(c, g.id("dag.fit"), fit_r, .maximize, tr(lang, "Fit to view", "适应画布"))) d.animateFit(c);
-    rx = fit_r.x - 3;
-
-    const zin_r = rect(rx - icon_s, r.y + 11, icon_s, icon_s);
-    if (try g.iconButton(c, g.id("dag.zoom.in"), zin_r, .zoom_in, tr(lang, "Zoom in", "放大"))) d.animateZoomAt(c, center, 1.2);
-    rx = zin_r.x - 3;
-
-    const zout_r = rect(rx - icon_s, r.y + 11, icon_s, icon_s);
-    if (try g.iconButton(c, g.id("dag.zoom.out"), zout_r, .zoom_out, tr(lang, "Zoom out", "缩小"))) d.animateZoomAt(c, center, 1.0 / 1.2);
-    rx = zout_r.x - 5;
-
-    const layout_r = rect(rx - icon_s, r.y + 11, icon_s, icon_s);
-    if (try g.iconButton(c, g.id("dag.layout"), layout_r, .layers, tr(lang, "Auto-layout", "自动布局"))) {
-        const prev_pan_x = d.pan_x;
-        const prev_pan_y = d.pan_y;
-        const prev_zoom = d.zoom;
-        try d.autoLayout(s.allocator);
-        const target_pan_x = d.pan_x;
-        const target_pan_y = d.pan_y;
-        const target_zoom = d.zoom;
-        d.pan_x = prev_pan_x;
-        d.pan_y = prev_pan_y;
-        d.zoom = prev_zoom;
-        d.animateCameraTo(c, target_pan_x, target_pan_y, target_zoom);
-        c.requestFrame();
-    }
-    rx = layout_r.x - 3;
-
-    const val_r = rect(rx - icon_s, r.y + 11, icon_s, icon_s);
-    if (try g.iconButton(c, g.id("dag.validate"), val_r, .shield_check, tr(lang, "Validate workflow", "校验工作流"))) {
-        d.validation.deinit(s.allocator);
-        d.validation = try d.validate(s.allocator);
-        d.validation_open = true;
-        c.requestFrame();
-    }
-    rx = val_r.x - 3;
-
-    const ortho_r = rect(rx - icon_s, r.y + 11, icon_s, icon_s);
-    if ((try g.w.iconButton(c, g.id("dag.ortho"), ortho_r, .git_fork, .{ .active = d.orthogonal_edges, .tooltip = tr(lang, "Orthogonal routing", "正交连线") })).clicked) {
-        d.orthogonal_edges = !d.orthogonal_edges;
-        c.requestFrame();
-    }
-    rx = ortho_r.x - 5;
-
-    const add_r = rect(rx - add_btn_w, r.y + 10, add_btn_w, 30);
-    if ((try g.w.button(c, g.id("dag.add_node"), add_r, .{ .variant = if (d.add_palette_open) .accent_pill else .subtle, .leading = .plus, .label = tr(lang, "Node", "节点") })).clicked) {
-        d.add_palette_open = !d.add_palette_open;
-        c.requestFrame();
-    }
-    rx = add_r.x - 6;
-
+    try launchCapsule(c, cap, s);
     // Left: Workflow title / switcher + New / Delete workflow + Run History switcher
-    var lx = r.x + 12;
+    var lx = r.x;
     if (d.workflows.len > 0) {
         const wf_w = @min(190, @max(110, (rx - lx) * 0.45));
         const wf_labels = try c.temp().alloc([]const u8, d.workflows.len);
@@ -1563,7 +1725,9 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         }
     } else {
         const title_w = @max(80, rx - lx - (if (d.run_history.len > 0) @as(f32, 136) else 0));
-        try g.title(c, rect(lx, r.y + 8, title_w, 34), .workflow_dag, g.fallback(d.workflow.name, tr(lang, "Workflow studio", "工作流编辑器")));
+        const heading = rect(lx, r.y + 8, title_w, 34);
+        try c.icon(.workflow_dag, rect(heading.x, heading.y + (heading.h - 18) / 2, 18, 18), c.palette.accent);
+        try c.labelWeight(heading.inset(.{ .left = 25 }), g.fallback(d.workflow.name, tr(lang, "Workflow studio", "工作流编辑器")), 13.5, .semibold, c.palette.text, false);
         lx += title_w + 6;
     }
 
@@ -1579,15 +1743,6 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         if (rpick.changed and rpick.index < d.run_history.len) s.emit(.{ .dag_select_run = d.run_history[rpick.index].id });
     }
 
-    if (d.add_palette_open) {
-        var env = AddPaletteEnv{ .studio = s };
-        const prev_ud = c.user_data;
-        c.user_data = &env;
-        defer c.user_data = prev_ud;
-        const count = if (d.node_plugins.len > 0) d.node_plugins.len else 4;
-        _ = try g.w.popover(c, g.id("dag.add_palette"), add_r, .{ .w = 220, .h = 40 + g.num(count) * 36 }, &d.add_palette_open, paintAddNodePalette);
-    }
-
     // Canvas or DSL pane
     if (d.dsl_mode) {
         try paintDSLPane(c, d.viewport, s);
@@ -1597,13 +1752,42 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         defer clip.end(c);
         try c.region(canvas_id, v, true, .grab);
         try c.box(v, 0, c.palette.bg2);
-        var step = 28 * d.zoom;
-        while (step < 18) step *= 2;
-        const grid_ink = g.theme.mix(c.palette.bg2, c.palette.text_muted, 0.14);
+        var step = 24 * d.zoom;
+        while (step < 16) step *= 2;
+        while (step > 48) step *= 0.5;
+        const dot = std.math.clamp(1.4 * d.zoom, 1.1, 2.2);
+        const tint = if (c.palette.dark) g.theme.hex(0xFFFFFF) else g.theme.hex(0x2E2A5C);
+        const minor = g.theme.withAlpha(tint, if (c.palette.dark) 0.085 else 0.14);
+        const major = g.theme.withAlpha(tint, if (c.palette.dark) 0.165 else 0.25);
         var y = v.y + @mod(d.pan_y, step);
-        while (y < v.bottom()) : (y += step) try c.box(rect(v.x, y, v.w, 1), 0, grid_ink);
-        var x = v.x + @mod(d.pan_x, step);
-        while (x < v.right()) : (x += step) try c.box(rect(x, v.y, 1, v.h), 0, grid_ink);
+        var iy: i64 = @intFromFloat(-@floor(d.pan_y / step));
+        while (y < v.bottom()) : (y += step) {
+            var x = v.x + @mod(d.pan_x, step);
+            var ix: i64 = @intFromFloat(-@floor(d.pan_x / step));
+            while (x < v.right()) : (x += step) {
+                const strong = @mod(iy, 4) == 0 and @mod(ix, 4) == 0;
+                try g.dot(c, .{ .x = x, .y = y }, if (strong) dot * 0.65 else dot / 2, if (strong) major else minor);
+                ix += 1;
+            }
+            iy += 1;
+        }
+        if (masterBounds(d)) |world| {
+            const pos = d.worldToScreen(.{ .x = world.x, .y = world.y });
+            const card = rect(pos.x, pos.y, world.w * d.zoom, world.h * d.zoom);
+            var connected_root = false;
+            for (d.nodes.items) |node| if (isRoot(d, node)) {
+                connected_root = true;
+                try g.edge(c, .{ .x = card.right(), .y = card.y + card.h / 2 }, d.worldToScreen(.{ .x = @floatCast(node.x), .y = @as(f32, @floatCast(node.y)) + 56 }), d.zoom, c.palette.accent);
+            };
+            if (!connected_root) {
+                const node = d.nodes.items[0];
+                try g.edge(c, .{ .x = card.right(), .y = card.y + card.h / 2 }, d.worldToScreen(.{ .x = @floatCast(node.x), .y = @as(f32, @floatCast(node.y)) + 56 }), d.zoom, c.palette.accent);
+            }
+            try c.border(card, 12 * d.zoom, c.palette.panel_opaque, c.palette.accent, 1);
+            try c.icon(.workflow_dag, rect(card.x + 12 * d.zoom, card.y + 10 * d.zoom, 18 * d.zoom, 18 * d.zoom), c.palette.accent);
+            try c.labelWeight(rect(card.x + 38 * d.zoom, card.y, card.w - 48 * d.zoom, 38 * d.zoom), tr(lang, "Master Controller", "主控制器"), 12.5 * d.zoom, .semibold, c.palette.text, false);
+            try c.labelStyled(card.inset(.{ .left = 12 * d.zoom, .top = 44 * d.zoom, .right = 12 * d.zoom }), g.fallback(d.run_summary, d.run_id), .{ .px = 11.5 * d.zoom, .mono = true, .color = c.palette.text_muted });
+        }
 
         for (d.edges.items, 0..) |e, ei| {
             const from_i = d.findIndexById(e.from) orelse continue;
@@ -1622,17 +1806,17 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
                 if (lbl.len > 0 and screen_pts.len >= 2) {
                     const mid = screen_pts[screen_pts.len / 2];
                     const lw = @min(110, 14 + g.num(lbl.len) * 6.2) * d.zoom;
-                    try g.pill(c, rect(mid.x - lw * 0.5, mid.y - 10 * d.zoom, lw, 18 * d.zoom), lbl, ink, 10 * d.zoom);
+                    try g.pill(c, rect(mid.x - lw * 0.5, mid.y - 10 * d.zoom, lw, 18 * d.zoom), lbl, ink, 11.5 * d.zoom);
                 }
             } else {
                 const a = d.worldToScreen(.{ .x = @as(f32, @floatCast(from.x)) + width, .y = @as(f32, @floatCast(from.y)) + portY(from, e.fromPort) });
-                const b = d.worldToScreen(.{ .x = @floatCast(to.x), .y = @as(f32, @floatCast(to.y)) + 58 });
+                const b = d.worldToScreen(.{ .x = @floatCast(to.x), .y = @as(f32, @floatCast(to.y)) + 56 });
                 try g.edge(c, a, b, d.zoom, ink);
                 const lbl = if (e.label.len > 0) e.label else if (!eq(u8, e.fromPort, "next")) e.fromPort else "";
                 if (lbl.len > 0) {
                     const mid = Point{ .x = (a.x + b.x) * 0.5, .y = (a.y + b.y) * 0.5 };
                     const lw = @min(110, 14 + g.num(lbl.len) * 6.2) * d.zoom;
-                    try g.pill(c, rect(mid.x - lw * 0.5, mid.y - 9 * d.zoom, lw, 18 * d.zoom), lbl, ink, 10 * d.zoom);
+                    try g.pill(c, rect(mid.x - lw * 0.5, mid.y - 9 * d.zoom, lw, 18 * d.zoom), lbl, ink, 11.5 * d.zoom);
                 }
             }
         }
@@ -1671,5 +1855,115 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         try paintMinimap(c, v, d);
     }
 
-    try inspector(c, rect(right - side, r.y + 55, side, @max(0, r.h - 66)), s);
+    if (!d.dsl_mode) try canvasTools(c, s);
+    try inspector(c, rect(right - side, d.viewport.y, side, d.viewport.h), s);
+}
+
+fn launchCapsule(c: *g.C, cap: Rect, s: *studio.StudioState) !void {
+    const d = &s.dag;
+    const lang = s.language;
+    const agents = [_][]const u8{ "claude", "codex", "agy", "pi", "dim" };
+    const names = [_][]const u8{ "Claude", "Codex", "AGY", "Pi", "DimAgent" };
+    try c.border(cap, 9, c.palette.surface, c.palette.border, 1);
+    const runner = rect(cap.x + 6, cap.y + 3, @min(89, cap.w * 0.27), 24);
+    if (d.launch_flow != null) {
+        const selected = try g.w.dropdown(c, g.id("dag.lead"), runner, &names, d.lead_agent, &d.lead_menu);
+        if (selected.changed) d.lead_agent = selected.index;
+    } else {
+        try c.runtimeBrand(agents[d.lead_agent], rect(runner.x + 3, runner.y + 5, 14, 14), null);
+        try c.labelWeight(rect(runner.x + 22, runner.y, runner.w - 22, runner.h), names[d.lead_agent], 12, g.w.numericWeight(560), c.palette.text, false);
+    }
+    try c.box(rect(runner.right() + 6, cap.y + 8, 1, 14), 0, c.palette.border_subtle);
+    const run = rect(cap.right() - 85, cap.y + 3, 82, 24);
+    const field = rect(runner.right() + 12, cap.y + 3, @max(0, run.x - runner.right() - 17), 24);
+    const typed = try g.w.textInput(c, g.id("dag.goal"), field, &d.goal, .{ .placeholder = tr(lang, "Optional goal…", "输入任务目标（可选）…"), .font = .{ .px = 12 }, .borderless = true, .read_only = d.launch_flow == null });
+    const clicked = (try g.w.button(c, g.id("dag.run"), run, .{ .leading = if (d.run_active) .stop else .play, .label = if (d.run_active) tr(lang, "Cancel", "取消") else tr(lang, "Run Flow", "启动编排"), .variant = if (d.run_active) .secondary else .primary, .disabled = d.nodes.items.len == 0 })).clicked;
+    if (clicked or (typed.submitted and d.nodes.items.len != 0)) {
+        if (d.run_active) s.emit(.{ .dag_cancel_run = d.run_id }) else if (d.launch_flow) |launch| launch(s.action_context, d.workflow, agents[d.lead_agent], d.goal.text()) else s.emit(.{ .dag_start_run = d.workflow });
+    }
+}
+fn canvasTools(c: *g.C, s: *studio.StudioState) !void {
+    const d = &s.dag;
+    const lang = s.language;
+    const bar = rect(d.viewport.x + 14, d.viewport.y + 12, @min(394, @max(0, d.viewport.w - 28)), 36);
+    try c.border(bar, 10, c.palette.panel_opaque, c.palette.border, 1);
+    const right = bar.right() - 6;
+    const save_btn_w: f32 = 68;
+    const dsl_btn_w: f32 = 46;
+    const add_btn_w: f32 = if (lang == .zh_CN) 72 else 78;
+    const icon_s: f32 = 28;
+    var rx = right;
+    const command_y = bar.y - 7;
+
+    const save_r = rect(rx - save_btn_w, command_y + 10, save_btn_w, 30);
+    if (try g.button(c, g.id("dag.save"), save_r, tr(lang, "Save", "保存"), .secondary)) s.emit(.{ .dag_save_workflow = d.workflow });
+    rx = save_r.x - 6;
+
+    const dsl_r = rect(rx - dsl_btn_w, command_y + 10, dsl_btn_w, 30);
+    if ((try g.w.button(c, g.id("dag.dsl"), dsl_r, .{ .label = "DSL", .variant = if (d.dsl_mode) .accent_pill else .subtle })).clicked) {
+        if (d.dsl_mode) d.dsl_mode = false else try openDSL(d, s.allocator);
+        c.requestFrame();
+    }
+    rx = dsl_r.x - 6;
+
+    const center = Point{ .x = d.viewport.x + d.viewport.w / 2, .y = d.viewport.y + d.viewport.h / 2 };
+    const fit_r = rect(rx - icon_s, command_y + 11, icon_s, icon_s);
+    if (try g.iconButton(c, g.id("dag.fit"), fit_r, .maximize, tr(lang, "Fit to view", "适应画布"))) d.animateFit(c);
+    rx = fit_r.x - 3;
+
+    const zin_r = rect(rx - icon_s, command_y + 11, icon_s, icon_s);
+    if (try g.iconButton(c, g.id("dag.zoom.in"), zin_r, .zoom_in, tr(lang, "Zoom in", "放大"))) d.animateZoomAt(c, center, 1.2);
+    rx = zin_r.x - 3;
+
+    const zout_r = rect(rx - icon_s, command_y + 11, icon_s, icon_s);
+    if (try g.iconButton(c, g.id("dag.zoom.out"), zout_r, .zoom_out, tr(lang, "Zoom out", "缩小"))) d.animateZoomAt(c, center, 1.0 / 1.2);
+    rx = zout_r.x - 5;
+
+    const layout_r = rect(rx - icon_s, command_y + 11, icon_s, icon_s);
+    if (try g.iconButton(c, g.id("dag.layout"), layout_r, .layers, tr(lang, "Auto-layout", "自动布局"))) {
+        const prev_pan_x = d.pan_x;
+        const prev_pan_y = d.pan_y;
+        const prev_zoom = d.zoom;
+        try d.autoLayout(s.allocator);
+        const target_pan_x = d.pan_x;
+        const target_pan_y = d.pan_y;
+        const target_zoom = d.zoom;
+        d.pan_x = prev_pan_x;
+        d.pan_y = prev_pan_y;
+        d.zoom = prev_zoom;
+        d.animateCameraTo(c, target_pan_x, target_pan_y, target_zoom);
+        c.requestFrame();
+    }
+    rx = layout_r.x - 3;
+
+    const val_r = rect(rx - icon_s, command_y + 11, icon_s, icon_s);
+    if (try g.iconButton(c, g.id("dag.validate"), val_r, .shield_check, tr(lang, "Validate workflow", "校验工作流"))) {
+        d.validation.deinit(s.allocator);
+        d.validation = try d.validate(s.allocator);
+        d.validation_open = true;
+        c.requestFrame();
+    }
+    rx = val_r.x - 3;
+
+    const ortho_r = rect(rx - icon_s, command_y + 11, icon_s, icon_s);
+    if ((try g.w.iconButton(c, g.id("dag.ortho"), ortho_r, .git_fork, .{ .active = d.orthogonal_edges, .tooltip = tr(lang, "Orthogonal routing", "正交连线") })).clicked) {
+        d.orthogonal_edges = !d.orthogonal_edges;
+        c.requestFrame();
+    }
+    rx = ortho_r.x - 5;
+
+    const add_r = rect(rx - add_btn_w, command_y + 10, add_btn_w, 30);
+    if ((try g.w.button(c, g.id("dag.add_node"), add_r, .{ .variant = if (d.add_palette_open) .accent_pill else .subtle, .leading = .plus, .label = tr(lang, "Node", "节点") })).clicked) {
+        d.add_palette_open = !d.add_palette_open;
+        c.requestFrame();
+    }
+
+    if (d.add_palette_open) {
+        var env = AddPaletteEnv{ .studio = s };
+        const prev_ud = c.user_data;
+        c.user_data = &env;
+        defer c.user_data = prev_ud;
+        const count = if (d.node_plugins.len > 0) d.node_plugins.len else 4;
+        _ = try g.w.popover(c, g.id("dag.add_palette"), add_r, .{ .w = 220, .h = 40 + g.num(count) * 36 }, &d.add_palette_open, paintAddNodePalette);
+    }
 }

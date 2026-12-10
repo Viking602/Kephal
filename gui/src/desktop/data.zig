@@ -65,6 +65,7 @@ const Slot = enum {
 };
 pub const Models = struct {
     arenas: [@typeInfo(Slot).@"enum".field_names.len]?std.heap.ArenaAllocator = @splat(null),
+    status_bytes: [@typeInfo(Slot).@"enum".field_names.len]?Str = @splat(null),
     runtimes: []const p.RuntimeInfo = &.{},
     extensions: p.ExtensionsState = .{},
     market: []const root.settings.MarketItem = &.{},
@@ -78,6 +79,17 @@ pub const Models = struct {
     settings_json: ?[]u8 = null,
     settings_projection: ?std.json.Parsed(SettingsProjection) = null,
     settings_projection_dirty: bool = true,
+    store_projection_revision: ?u64 = null,
+    terminal_info_revision: ?u64 = null,
+    terminal_cwd: Str = "",
+    terminal_label: Str = "",
+    store_projection: root.settings.SettingsData = .{},
+    projected_providers: std.ArrayList(p.ProviderConfig) = .empty,
+    rules: std.ArrayList(root.settings.Rule) = .empty,
+    rules_dirty: bool = true,
+    favorites_arena: ?std.heap.ArenaAllocator = null,
+    favorites: []const root.settings.ModelChoice = &.{},
+    favorites_dirty: bool = true,
     settings_ticket: u64 = 0,
     cli_save_ticket: ?u64 = null,
     deferred_settings_save: bool = false,
@@ -127,6 +139,9 @@ pub const Models = struct {
     commit_diffs: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     pub fn deinit(m: *Models, a: std.mem.Allocator) void {
         if (m.surface) |s| s.close();
+        m.projected_providers.deinit(a);
+        m.rules.deinit(a);
+        if (m.favorites_arena) |*arena| arena.deinit();
         if (m.settings_json) |bytes| a.free(bytes);
         if (m.settings_projection) |v| v.deinit();
         if (m.fetch_id) |id| a.free(id);
@@ -172,6 +187,7 @@ pub const Models = struct {
             if (same(pending, id)) m.fetch_ticket = null;
         }
         if (same(m.fetched_provider, id)) {
+            m.store_projection_revision = null;
             m.fetched_provider = "";
             m.fetched_json = null;
             m.fetched_models = &.{};
@@ -196,7 +212,24 @@ const commands = [_]root.settings.Command{
 };
 pub fn project(d: *D) void {
     const m = &d.catalog;
-    var view = root.settings.SettingsData.fromStore(&d.store);
+    const store_changed = m.store_projection_revision != d.store.dirty_any;
+    if (store_changed) {
+        m.store_projection = root.settings.SettingsData.fromStore(&d.store);
+        if (m.fetched_json != null) {
+            if (m.store_projection.settings.model_providers) |list| {
+                for (list, 0..) |provider, i| {
+                    if (!same(provider.id, m.fetched_provider)) continue;
+                    m.projected_providers.clearRetainingCapacity();
+                    m.projected_providers.appendSlice(d.a, list) catch break;
+                    m.projected_providers.items[i].models = m.fetched_models;
+                    m.store_projection.settings.model_providers = m.projected_providers.items;
+                    break;
+                }
+            }
+        }
+        m.store_projection_revision = d.store.dirty_any;
+    }
+    var view = m.store_projection;
     m.projectSettings(d.a, &view);
     view.runtimes = m.runtimes;
     view.extensions = m.extensions;
@@ -235,18 +268,6 @@ pub fn project(d: *D) void {
     view.reduce_transparency = d.prefs.value.ReduceTransparency;
     view.custom_wallpapers = d.custom_wallpapers;
     if (d.store.daemon) |info| view.active_jobs = info.value.ActiveDAGRuns + info.value.ActiveRuns;
-    if (m.fetched_json != null) {
-        if (view.settings.model_providers) |list| {
-            for (list, 0..) |provider, i| {
-                if (!same(provider.id, m.fetched_provider)) continue;
-                if (d.c.temp().dupe(p.ProviderConfig, list)) |copy| {
-                    copy[i].models = m.fetched_models;
-                    view.settings.model_providers = copy;
-                } else |_| {}
-                break;
-            }
-        }
-    }
     view.commands = &commands;
     view.restarting = d.restarting;
     view.selected_model = .{ .provider = d.prefs.value.LastProvider, .model = d.prefs.value.LastModel, .effort = d.prefs.value.LastEffort };
@@ -274,25 +295,41 @@ pub fn project(d: *D) void {
         if (d.c.text.familyIndex("Cascadia Mono") == null) view.code_fonts = &.{ "", "OpenSI Mono", "Consolas" };
     }
     if (d.prefs.value.AutomationEnabled) |saved| {
-        const rules: []root.settings.Rule = d.c.temp().alloc(root.settings.Rule, saved.map.count()) catch &.{};
-        var it = saved.map.iterator();
-        for (rules) |*row| {
-            const entry = it.next().?;
-            row.* = .{ .id = entry.key_ptr.*, .name = entry.key_ptr.*, .schedule = "", .enabled = entry.value_ptr.* };
+        if (m.rules_dirty) {
+            m.rules.clearRetainingCapacity();
+            if (m.rules.ensureTotalCapacity(d.a, saved.map.count())) {
+                var it = saved.map.iterator();
+                while (it.next()) |entry| m.rules.appendAssumeCapacity(.{
+                    .id = entry.key_ptr.*,
+                    .name = entry.key_ptr.*,
+                    .schedule = "",
+                    .enabled = entry.value_ptr.*,
+                });
+                m.rules_dirty = false;
+            } else |_| {}
         }
-        view.rules = rules;
+        view.rules = m.rules.items;
     }
-    if (d.prefs.value.FavoriteModels) |map| {
+    if (m.favorites_dirty) {
+        // Model strings in the JSON object keys need their own lifetime.
+        var arena = std.heap.ArenaAllocator.init(d.a);
+        const a = arena.allocator();
         var list: std.ArrayList(root.settings.ModelChoice) = .empty;
-        var it = map.map.iterator();
-        while (it.next()) |entry| {
-            if (!entry.value_ptr.*) continue;
-            const model = std.json.parseFromSliceLeaky(root.wb.Model, d.c.temp(), entry.key_ptr.*, p.parse_options) catch continue;
-            list.append(d.c.temp(), .{ .provider = model.provider, .model = model.model }) catch break;
-            d.work.compose.favorites.put(d.a, root.wb.composer.modelKey(model), {}) catch break;
+        if (d.prefs.value.FavoriteModels) |map| {
+            var it = map.map.iterator();
+            while (it.next()) |entry| {
+                if (!entry.value_ptr.*) continue;
+                const model = std.json.parseFromSliceLeaky(root.wb.Model, a, entry.key_ptr.*, p.parse_options) catch continue;
+                list.append(a, .{ .provider = model.provider, .model = model.model }) catch break;
+                d.work.compose.favorites.put(d.a, root.wb.composer.modelKey(model), {}) catch break;
+            }
         }
-        view.favorites = list.items;
+        if (m.favorites_arena) |*old| old.deinit();
+        m.favorites_arena = arena;
+        m.favorites = list.items;
+        m.favorites_dirty = false;
     }
+    view.favorites = m.favorites;
     d.modal.data = view;
     d.work.runtimes = m.runtimes;
     d.work.quotas = m.quotas;
@@ -303,7 +340,7 @@ pub fn project(d: *D) void {
     d.work.branches = m.branches;
     d.work.branches_loading = m.branches_loading;
     d.work.now_unix = @intCast(std.Io.Clock.real.now(d.io).toSeconds());
-    if (d.store.snapshot) |snap| {
+    if (store_changed) if (d.store.snapshot) |snap| {
         d.pane.runs = snap.value.Runs orelse &.{};
         d.pane.tasks = snap.value.Tasks orelse &.{};
         d.studio.board.tasks = snap.value.Tasks orelse &.{};
@@ -315,7 +352,7 @@ pub fn project(d: *D) void {
             }
         }
         d.work.needs_reconcile = needs_reconcile;
-    }
+    };
     d.pane.reviews = m.reviews;
     d.studio.board.reviews = m.reviews;
     d.pane.git.pr_detail = m.pr_detail;
@@ -325,7 +362,7 @@ pub fn project(d: *D) void {
     d.studio.tern.host_connected = d.store.connected;
     d.studio.tern.active_dag_run_id = d.studio.dag.run_id;
     d.studio.tern.active_dag_name = d.studio.dag.workflow.name;
-    d.studio.hud.readStore(&d.store);
+    if (store_changed) d.studio.hud.readStore(&d.store);
     d.studio.hud.setClock(d.work.now_unix, d.c.now);
     d.work.board_count = 0;
     for (d.studio.board.cards.items) |card| if (card.column() != .done) {
@@ -357,6 +394,12 @@ fn projectTerminalInfo(d: *D) void {
     }
     if (!d.terminalVisible()) return;
     const snapshot = d.store.snapshot orelse return;
+    const m = &d.catalog;
+    if (m.terminal_info_revision == d.store.dirty_any) {
+        term.cwd_hint = m.terminal_cwd;
+        term.host_label = m.terminal_label;
+        return;
+    }
     var project_id = d.store.active_project;
     for (snapshot.value.Threads orelse &.{}) |thread| if (same(thread.ID, d.store.active_thread)) {
         term.cwd_hint = thread.Worktree;
@@ -369,6 +412,9 @@ fn projectTerminalInfo(d: *D) void {
         term.host_label = fallback(term.host_label, proj.Name);
         break;
     };
+    m.terminal_info_revision = d.store.dirty_any;
+    m.terminal_cwd = term.cwd_hint;
+    m.terminal_label = term.host_label;
 }
 fn capture(ptr: ?*anyopaque, id: Str) void {
     const d: *D = @ptrCast(@alignCast(ptr.?));
@@ -566,10 +612,11 @@ pub fn drainTerminal(d: *D) !void {
         const update = try result.decode(struct { frame: ?TerminalFrame = null }, d.a);
         defer update.deinit();
         if (update.value.frame) |f| {
+            if (f.Sequence > 0 and f.Sequence <= d.terminal_seq) continue;
+            const pane_changed = d.terminal_pane != f.Active;
             d.terminal_seq = f.Sequence;
             d.terminal_pane = f.Active;
-            try paintTerminal(d, f);
-            d.c.requestFrame();
+            if (try paintTerminal(d, f) or pane_changed) d.c.requestFrame();
         }
     }
 }
@@ -617,23 +664,29 @@ fn emitRuns(out: *std.Io.Writer, row_1based: ?usize, runs: []const TermRun) !voi
         try out.writeAll(run.t);
     }
 }
-fn paintTerminal(d: *D, frame: TerminalFrame) !void {
+fn paintTerminal(d: *D, frame: TerminalFrame) !bool {
     var bytes: std.Io.Writer.Allocating = .init(d.a);
     defer bytes.deinit();
     const out = &bytes.writer;
+    var meta_changed = false;
     for (frame.Panes orelse &.{}) |pane| {
         if (pane.ID != frame.Active) continue;
+        if (d.terminal_ended != pane.Ended or d.pane.terminal.exited != pane.Ended) meta_changed = true;
         d.terminal_ended = pane.Ended;
         d.pane.terminal.exited = pane.Ended;
         if (pane.Title.len > 0) try out.print("\x1b]0;{s}\x07", .{pane.Title});
         const loc = if (pane.Location.len > 0) pane.Location else pane.Cwd;
         if (loc.len > 0) {
-            if (d.pane.terminal.cwd_hint.len == 0 or !same(d.pane.terminal.cwd_hint, loc))
+            if (d.pane.terminal.cwd_hint.len == 0 or !same(d.pane.terminal.cwd_hint, loc)) {
                 d.pane.terminal.cwd_hint = try d.own(loc);
+                meta_changed = true;
+            }
         }
         if (pane.RemoteTarget.len > 0) {
-            if (d.pane.terminal.host_label.len == 0 or !same(d.pane.terminal.host_label, pane.RemoteTarget))
+            if (d.pane.terminal.host_label.len == 0 or !same(d.pane.terminal.host_label, pane.RemoteTarget)) {
                 d.pane.terminal.host_label = try d.own(pane.RemoteTarget);
+                meta_changed = true;
+            }
         }
         if (frame.BaseSequence == 0) {
             try out.writeAll("\x1b[2J\x1b[H");
@@ -652,12 +705,14 @@ fn paintTerminal(d: *D, frame: TerminalFrame) !void {
         if (pane.Cursor.Shape > 0 and pane.Cursor.Shape <= 6) try out.print("\x1b[{d} q", .{pane.Cursor.Shape});
         try out.print("\x1b[0m\x1b[{d};{d}H{s}", .{ pane.Cursor.Row + 1, pane.Cursor.Col + 1, if (pane.Cursor.Visible) "\x1b[?25h" else "\x1b[?25l" });
     }
-    try d.pane.terminal.feed(bytes.written());
+    const grid_changed = try d.pane.terminal.feedChanged(bytes.written());
+    return meta_changed or grid_changed;
 }
 /// The store submits a cached quota request after draining a reconnect batch.
 pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     const prev_connected = d.store.connected;
     d.catalog.catalog_refresh = d.store.refresh_catalog;
+    const revision = d.store.dirty_any;
     const count = try d.store.drainAsyncResults(queue);
     if (d.catalog.catalog_refresh and d.store.connected and !d.store.refresh_catalog) quotaSubmitted(d);
     if (d.store.connected) {
@@ -671,9 +726,9 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             d.rpc("dag.run.list", .{ .limit = 20 }) catch {};
         }
     }
-    if (d.store.snapshot) |snap| {
+    if (revision != d.store.dirty_any) if (d.store.snapshot) |snap| {
         d.notifications.observeSnapshot(snap.value, d.store.active_thread, d.modal.data.settings.notifications);
-    }
+    };
     return count;
 }
 
@@ -763,7 +818,29 @@ const CliRow = struct {
     shown: bool = false,
     focused: bool = false,
     exited: ?i32 = null,
+    program_status_color: Str = "",
+    status_color: Str = "",
 };
+
+fn parseOptionalHexColor(raw: Str) ?root.ui.theme.Color {
+    const s = std.mem.trim(u8, raw, " \t\r\n#");
+    if (s.len != 6 and s.len != 8) return null;
+    const v = std.fmt.parseUnsigned(u32, s, 16) catch return null;
+    if (s.len == 6) {
+        return .{
+            @as(f32, @floatFromInt((v >> 16) & 0xFF)) / 255.0,
+            @as(f32, @floatFromInt((v >> 8) & 0xFF)) / 255.0,
+            @as(f32, @floatFromInt(v & 0xFF)) / 255.0,
+            1.0,
+        };
+    }
+    return .{
+        @as(f32, @floatFromInt((v >> 24) & 0xFF)) / 255.0,
+        @as(f32, @floatFromInt((v >> 16) & 0xFF)) / 255.0,
+        @as(f32, @floatFromInt((v >> 8) & 0xFF)) / 255.0,
+        @as(f32, @floatFromInt(v & 0xFF)) / 255.0,
+    };
+}
 
 fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
     const status = try parse(struct { tabs: ?[]const CliRow = null, last_spawned_block_id: Str = "", capabilities: ?CliCapabilities = null }, a, bytes);
@@ -785,6 +862,7 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
             .project_id = row.project_id,
             .live = row.live,
             .exited = row.exited != null,
+            .program_status_color = parseOptionalHexColor(fallback(row.program_status_color, row.status_color)),
         };
         if (row.focused) focused = row.block_id;
     }
@@ -932,7 +1010,10 @@ fn consume(d: *D, node: *const Item) !void {
                 m.cli_save_ticket = null;
             } else if (m.deferred_settings_save) return;
         }
-        m.replaceSettingsJson(d.a, try d.a.dupe(u8, bytes));
+        if (m.settings_json == null or !same(m.settings_json.?, bytes)) {
+            m.replaceSettingsJson(d.a, try d.a.dupe(u8, bytes));
+            d.c.requestFrame();
+        }
         m.settings_ticket = node.ticket;
         if (same(method, "settings.save")) {
             // Settings saves may invalidate the daemon's cached runtime catalogs.
@@ -971,6 +1052,19 @@ fn consume(d: *D, node: *const Item) !void {
     // These results belong to the daemon, even when startup selects a different thread.
     const global = same(method, "probe") or std.mem.startsWith(u8, method, "providers.") or std.mem.startsWith(u8, method, "tern.") or std.mem.startsWith(u8, method, "updater.") or std.mem.startsWith(u8, method, "computer.") or std.mem.startsWith(u8, method, "runtime.") or std.mem.startsWith(u8, method, "extensions.") or std.mem.startsWith(u8, method, "dag.") or attach or same(method, "terminal.stop");
     if (!global and node.ticket < d.scope_start) return;
+    // These polls only project the response body. A mutation that shares a
+    // slot invalidates its comparison bytes when it replaces that slot below.
+    const passive: ?Slot = inline for (.{
+        .{ "updater.status", Slot.updater },                .{ "computer.status", Slot.computer },
+        .{ "computer.list_tools", Slot.computer_tools },    .{ "runtime.auth.status", Slot.auth_jobs },
+        .{ "runtime.install.status", Slot.install_status }, .{ "extensions.plugin.badges", Slot.plugin_badges },
+    }) |entry| {
+        if (same(method, entry[0])) break entry[1];
+    } else null;
+    const status_bytes = if (passive) |which| bytes_copy: {
+        if (m.status_bytes[@backingInt(which)]) |old| if (same(old, bytes)) return;
+        break :bytes_copy try a.dupe(u8, bytes);
+    } else null;
     const slot: Slot = out: {
         if (same(method, "updater.status") or same(method, "updater.check") or same(method, "updater.download") or same(method, "updater.cancel")) {
             const st = try parse(p.AppUpdateState, a, bytes);
@@ -1232,11 +1326,12 @@ fn consume(d: *D, node: *const Item) !void {
             try d.pane.files.loadDocument(try parse(p.File, a, bytes));
             if (d.citation) |citation| if (node.ticket == citation.ticket) d.pane.files.revealLines(citation.first, citation.last);
             d.citation = null;
+            d.c.requestFrame();
             return;
         }
         if (same(method, "file.save")) {
             const request = try parse(struct { Digest: Str = "" }, a, node.params_json);
-            _ = try d.pane.files.acceptSave(request.Digest, try parse(p.File, a, bytes));
+            if (try d.pane.files.acceptSave(request.Digest, try parse(p.File, a, bytes))) d.c.requestFrame();
             return;
         }
         if (same(method, "changes")) {
@@ -1277,9 +1372,11 @@ fn consume(d: *D, node: *const Item) !void {
                 const idx = @min(d.pane.files.selected_change, d.pane.files.changes.len - 1);
                 if (same(d.pane.files.changes[idx].Path, diff.Path)) {
                     try d.pane.files.diff.setPatch(raw);
+                    d.c.requestFrame();
                 }
             } else {
                 try d.pane.files.diff.setPatch(try std.mem.join(a, "", m.diffs.values()));
+                d.c.requestFrame();
             }
             return;
         }
@@ -1314,11 +1411,19 @@ fn consume(d: *D, node: *const Item) !void {
                         d.a.free(entry.value_ptr.*);
                     }
                     entry.value_ptr.* = val;
-                    _ = try d.pane.git.setCommitPatch(req.Hash, try std.mem.join(a, "", m.commit_diffs.values()));
+                    if (try d.pane.git.setCommitPatch(req.Hash, try std.mem.join(a, "", m.commit_diffs.values()))) d.c.requestFrame();
                     return;
                 }
             }
-            _ = try d.pane.git.setCommitPatch(req.Hash, raw);
+            if (try d.pane.git.setCommitPatch(req.Hash, raw)) d.c.requestFrame();
+            return;
+        }
+        if (same(method, "github.issue.state")) {
+            const git = &d.pane.git;
+            try d.rpc("github.issue.list", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .State = @tagName(git.hub_state), .Query = std.mem.trim(u8, git.hub_search.text(), " \t\r\n") });
+            if (git.selected_item) |item| {
+                if (item.kind == .issues) try gitHubDetail(d, item);
+            }
             return;
         }
         if (same(method, "github.pr.list") or same(method, "github.issue.list")) {
@@ -1484,6 +1589,7 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (attach) {
             m.pending_terminal = false;
+            d.c.requestFrame();
             d.terminal_attach_ticket = null;
             if (d.terminalVisible()) {
                 errdefer stopTerminal(d);
@@ -1516,6 +1622,7 @@ fn consume(d: *D, node: *const Item) !void {
                     const raw = try discoveredModels(a, m.settings_json, id, try parse(std.json.Value, a, bytes));
                     const models = try std.json.parseFromValueLeaky([]const p.CustomModelEntry, a, raw, p.parse_options);
                     const status = try std.fmt.allocPrint(a, "{d} models available", .{models.len});
+                    m.store_projection_revision = null;
                     m.fetched_provider = id;
                     m.fetched_json = raw;
                     m.fetched_models = models;
@@ -1531,7 +1638,9 @@ fn consume(d: *D, node: *const Item) !void {
         if (std.mem.startsWith(u8, method, "browser.") and !same(method, "browser.ensure")) return browserStatus(d);
         return;
     };
+    d.c.requestFrame();
     const dest = &m.arenas[@backingInt(slot)];
+    m.status_bytes[@backingInt(slot)] = if (passive == slot) status_bytes else null;
     if (dest.*) |*old| old.deinit();
     dest.* = arena;
     arena = .init(d.a);
