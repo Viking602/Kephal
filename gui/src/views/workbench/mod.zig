@@ -94,6 +94,7 @@ pub const WorkbenchAction = union(enum) {
     refresh_branches: struct { thread_id: []const u8 = "", project_id: []const u8 = "" },
     invoke_plugin_command: struct { plugin_id: []const u8, command: []const u8 },
     open_updater,
+    open_usage_settings,
     open_dag_run: struct { run_id: []const u8, open_logs: bool = false },
     cancel_dag_run: []const u8,
     close_dag_run: []const u8,
@@ -155,7 +156,10 @@ pub fn textWidth(c: *C, label: []const u8, px: f32, face_weight: w.FontWeight) !
 
 pub fn searchField(c: *C, key: u64, r: R, editor: *core.editor_core.EditorCore, placeholder: []const u8, shortcut: bool) !w.EditorResult {
     const focused = c.layout.focused == key;
-    try c.border(r, 9, c.palette.surface, if (focused) c.palette.focus else c.palette.border_subtle, 1 / c.scale);
+    if (focused) {
+        try c.border(r.inset(.all(-2)), 11, @splat(0), ui.theme.withAlpha(c.palette.focus, if (c.palette.dark) 0.24 else 0.16), 2);
+    }
+    try c.border(r, 9, c.palette.surface, if (focused) c.palette.focus else c.palette.border_subtle, if (focused) 1.25 else 1 / c.scale);
     try c.icon(.search, rect(r.x + 10, r.y + (r.h - 15) / 2, 15, 15), c.palette.icon_muted);
     const badge_width: f32 = if (shortcut) 57 else 4;
     const input = rect(r.x + 25, r.y, @max(0, r.w - 25 - badge_width), r.h);

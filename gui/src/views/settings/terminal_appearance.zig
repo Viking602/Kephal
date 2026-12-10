@@ -6,13 +6,6 @@ const l = @import("controls.zig");
 const rect = w.rect;
 const id = m.id;
 
-const default_ansi = [16][3]u8{
-    .{ 0x1e, 0x29, 0x3b }, .{ 0xef, 0x44, 0x44 }, .{ 0x22, 0xc5, 0x5e }, .{ 0xea, 0xb3, 0x08 },
-    .{ 0x3b, 0x82, 0xf6 }, .{ 0xa8, 0x55, 0xf7 }, .{ 0x06, 0xb6, 0xd4 }, .{ 0xe2, 0xe8, 0xf0 },
-    .{ 0x64, 0x74, 0x8b }, .{ 0xf8, 0x71, 0x71 }, .{ 0x4a, 0xde, 0x80 }, .{ 0xfd, 0xe0, 0x47 },
-    .{ 0x60, 0xa5, 0xfa }, .{ 0xc0, 0x84, 0xfc }, .{ 0x22, 0xd3, 0xee }, .{ 0xf8, 0xfa, 0xfc },
-};
-
 const ansi_names = [16]m.Str{
     "Black",    "Red",    "Green",    "Yellow",    "Blue",    "Magenta",    "Cyan",    "White",
     "Br.Black", "Br.Red", "Br.Green", "Br.Yellow", "Br.Blue", "Br.Magenta", "Br.Cyan", "Br.White",
@@ -34,33 +27,6 @@ fn percentage(raw: ?std.json.Value, key: m.Str, fallback: u8) u8 {
     return if (value == .integer) @intCast(std.math.clamp(value.integer, 0, 100)) else fallback;
 }
 
-fn colorFromJsonVal(value: std.json.Value) ?[3]u8 {
-    if (value != .object) return null;
-    var rgba: [4]u8 = undefined;
-    for ([_]m.Str{ "R", "G", "B", "A" }, &rgba) |channel, *out| {
-        const n = value.object.get(channel) orelse return null;
-        if (n != .integer) return null;
-        out.* = @intCast(std.math.clamp(n.integer, 0, 255));
-    }
-    return if (rgba[3] == 0) null else .{ rgba[0], rgba[1], rgba[2] };
-}
-
-fn savedColor(raw: ?std.json.Value, key: m.Str, fallback: w.Color) w.Color {
-    const obj = raw orelse return fallback;
-    if (obj != .object) return fallback;
-    const value = obj.object.get(key) orelse return fallback;
-    const rgb = colorFromJsonVal(value) orelse return fallback;
-    return ui.theme.rgb(rgb[0], rgb[1], rgb[2]);
-}
-
-fn savedAnsi(raw: ?std.json.Value, idx: usize) [3]u8 {
-    const obj = raw orelse return default_ansi[idx];
-    if (obj != .object) return default_ansi[idx];
-    const arr = obj.object.get("ANSI") orelse return default_ansi[idx];
-    if (arr != .array or idx >= arr.array.items.len) return default_ansi[idx];
-    return colorFromJsonVal(arr.array.items[idx]) orelse default_ansi[idx];
-}
-
 fn colorToRgb(col: w.Color) [3]u8 {
     return .{
         @intFromFloat(@round(std.math.clamp(col[0], 0, 1) * 255)),
@@ -73,7 +39,7 @@ fn formatHex(f: *m.Frame, rgb: [3]u8) !m.Str {
     return f.fmt("#{X:0>2}{X:0>2}{X:0>2}", .{ rgb[0], rgb[1], rgb[2] });
 }
 
-fn preview(c: *w.UiContext, r: w.Rect, v: m.Terminal, pal: ui.theme.Palette, percent: u8, cursor_opacity: u8) !void {
+fn preview(c: *w.UiContext, r: w.Rect, v: m.Terminal, pal: ui.theme.Palette, ansi2: [3]u8, percent: u8, cursor_opacity: u8) !void {
     try c.border(r, 8, ui.theme.withAlpha(pal.terminal_bg, 1 - l.num(percent) / 100), pal.border, 1);
     const previous = c.text.preferred_mono;
     if (c.text.familyIndex(v.font)) |family| c.text.preferred_mono = family;
@@ -85,8 +51,7 @@ fn preview(c: *w.UiContext, r: w.Rect, v: m.Terminal, pal: ui.theme.Palette, per
     const command = "git status";
     const cmd_width = (try c.text.measure(command, .{ .px = px * c.scale, .mono = true }, 0)).width / c.scale;
     const cell = (try c.text.measure("0", .{ .px = px * c.scale, .mono = true }, 0)).width / c.scale;
-    const ansi = savedAnsi(m.Frame.get(c).s.prefs.TerminalAppearance, 2);
-    try c.labelStyled(line, prompt, .{ .px = px, .mono = true, .color = ui.theme.rgb(ansi[0], ansi[1], ansi[2]) });
+    try c.labelStyled(line, prompt, .{ .px = px, .mono = true, .color = ui.theme.rgb(ansi2[0], ansi2[1], ansi2[2]) });
     try c.labelStyled(line.inset(.{ .left = prefix }), command, .{ .px = px, .mono = true, .color = pal.terminal_fg });
     const underline = m.equal(v.cursor, "underline");
     const x = line.x + prefix + cmd_width;
@@ -105,7 +70,7 @@ const ColorMenu = struct {
         const inner = r.inset(.all(10));
         const input = try w.textInput(c, menu.key, rect(inner.x, inner.y, inner.w - 62, 30), menu.ed, .{ .placeholder = "#RRGGBB", .font = .{ .px = 12, .mono = true } });
         const color = l.parseHexRgb(menu.ed.text());
-        const apply = try l.glassButton(c, w.childId(menu.key, 1), rect(inner.right() - 56, inner.y + 1, 56, 28), menu.frame.s.local("Set", "应用"), null, color != null);
+        const apply = try l.glassButton(c, w.childId(menu.key, 1), rect(inner.right() - 56, inner.y, 56, 30), menu.frame.s.local("Set", "应用"), null, color != null);
         if (input.submitted or apply) menu.result = color;
         for (menu.swatches, 0..) |sw, i| {
             const dot = rect(inner.x + l.num(i) * 27, inner.y + 39, 21, 21);
@@ -131,7 +96,10 @@ fn colorHexRow(p: *l.Pane, key: u64, title: m.Str, current: w.Color, swatches: [
     try c.border(rect(anchor.x + 8, anchor.y + 6, 16, 16), 4, current, c.palette.border_strong, 1);
     try c.labelStyled(anchor.inset(.{ .left = 30, .right = 18 }), value, .{ .px = 11.5, .mono = true });
     try c.icon(.chevron_down, rect(anchor.right() - 17, anchor.y + 9, 10, 10), c.palette.text_subtle);
-    if (hit.clicked) s.terminal_color_open = if (s.terminal_color_open == key) null else key;
+    if (hit.clicked) {
+        s.terminal_color_open = if (s.terminal_color_open == key) null else key;
+        if (s.terminal_color_open == key) try (try s.editor(key, value, false)).setText(value);
+    }
     const popup = w.childId(key, 100);
     if (s.terminal_color_open != key and !w.popoverMounted(c, popup)) return null;
     var menu = ColorMenu{ .frame = f, .key = key, .ed = try s.editor(key, value, false), .swatches = swatches, .open = s.terminal_color_open == key };
@@ -153,14 +121,43 @@ pub fn paint(p: *l.Pane) !void {
         const style = s.prefs.terminalStyle();
         v = .{ .font = style.font, .size = style.size, .cursor = style.cursor, .theme = style.theme, .cli_mode = s.prefs.CLIMode };
     }
-    var pal = ui.theme.palette(c.palette.preset, m.equal(v.theme, "dark") or (m.equal(v.theme, "system") and c.palette.dark));
+    const effective_dark = m.equal(v.theme, "dark") or (m.equal(v.theme, "system") and c.palette.dark);
+    var pal = ui.theme.palette(c.palette.preset, effective_dark);
     const raw = s.prefs.TerminalAppearance;
     const saved = percentage(raw, "BackgroundTransparency", @intFromFloat(@round((1 - pal.terminal_bg[3]) * 100)));
     if (s.terminal_preview_transparency == saved) s.terminal_preview_transparency = null;
     const percent = s.terminal_preview_transparency orelse saved;
-    pal.terminal_bg = savedColor(raw, "Background", pal.terminal_bg);
-    pal.terminal_fg = savedColor(raw, "Foreground", pal.terminal_fg);
-    pal.terminal_cursor = savedColor(raw, "CursorColor", pal.terminal_cursor);
+
+    const theme_bg = ui.theme.withAlpha(pal.terminal_bg, 1);
+    const theme_fg = ui.theme.withAlpha(pal.terminal_fg, 1);
+    const raw_bg = s.prefs.terminalModeColor("Background", effective_dark);
+    const raw_fg = s.prefs.terminalModeColor("Foreground", effective_dark);
+    const raw_cur = s.prefs.terminalModeColor("CursorColor", effective_dark);
+    var bg_opt = if (raw_bg) |mc| ui.theme.rgb(mc.rgba[0], mc.rgba[1], mc.rgba[2]) else null;
+    var fg_opt = if (raw_fg) |mc| ui.theme.rgb(mc.rgba[0], mc.rgba[1], mc.rgba[2]) else null;
+    var cur_opt = if (raw_cur) |mc| ui.theme.rgb(mc.rgba[0], mc.rgba[1], mc.rgba[2]) else null;
+    if (!effective_dark) {
+        if (bg_opt) |bg| {
+            if (!raw_bg.?.explicit_mode and fg_opt == null and ui.theme.contrastRatio(theme_fg, bg) < 2.5) bg_opt = null;
+        }
+        const eff_bg = bg_opt orelse theme_bg;
+        if (fg_opt) |fg| {
+            if (!raw_fg.?.explicit_mode and bg_opt == null and ui.theme.contrastRatio(fg, eff_bg) < 2.5) fg_opt = null;
+        }
+        if (cur_opt) |cur| {
+            if (!raw_cur.?.explicit_mode and ui.theme.contrastRatio(cur, eff_bg) < 2.2) cur_opt = null;
+        }
+    }
+    pal.terminal_bg = bg_opt orelse pal.terminal_bg;
+    pal.terminal_fg = fg_opt orelse pal.terminal_fg;
+    pal.terminal_cursor = cur_opt orelse ui.theme.ensureCursorContrast(pal.terminal_cursor, ui.theme.withAlpha(pal.terminal_bg, 1), pal.terminal_fg);
+
+    const is_light_bg = ui.theme.relativeLuminance(pal.terminal_bg) > 0.35;
+    const default_ansi = ui.theme.terminalAnsiDefaults(is_light_bg);
+    const mode_ansi = s.prefs.terminalModeAnsi(effective_dark);
+    var resolved_ansi: [16][3]u8 = undefined;
+    for (0..16) |i| resolved_ansi[i] = mode_ansi[i] orelse default_ansi[i];
+
     const saved_cur_op = percentage(raw, "CursorOpacity", if (m.equal(v.cursor, "bar") or m.equal(v.cursor, "underline")) 100 else 40);
     if (s.terminal_cursor_opacity == saved_cur_op) s.terminal_cursor_opacity = null;
     const cursor_opacity = s.terminal_cursor_opacity orelse saved_cur_op;
@@ -190,20 +187,38 @@ pub fn paint(p: *l.Pane) !void {
         changed = true;
     }
 
-    // Foreground / Background / Cursor color swatches & hex editors
-    const fg_swatches = [_][3]u8{ .{ 0xe2, 0xe8, 0xf0 }, .{ 0xf8, 0xfa, 0xfc }, .{ 0x1e, 0x29, 0x3b }, .{ 0xa7, 0xf3, 0xd0 }, .{ 0xfd, 0xe6, 0x8a } };
+    // Mode-synced Foreground / Background / Cursor color swatches & hex editors (Light & Dark saved independently)
+    const mode_hint = if (effective_dark)
+        s.local("Editing Dark theme colors (saved separately from Light)", "当前编辑暗色主题配色（与亮色模式独立保存）")
+    else
+        s.local("Editing Light theme colors (saved separately from Dark)", "当前编辑亮色主题配色（与暗色模式独立保存）");
+    try c.label(p.spacedRow(18, 2), mode_hint, 11.5, c.palette.text_subtle, false);
+
+    const fg_swatches: [5][3]u8 = if (effective_dark)
+        .{ .{ 0xe2, 0xe8, 0xf0 }, .{ 0xf8, 0xfa, 0xfc }, .{ 0xa7, 0xf3, 0xd0 }, .{ 0xfd, 0xe6, 0x8a }, .{ 0xc9, 0xd3, 0xee } }
+    else
+        .{ .{ 0x24, 0x2a, 0x35 }, .{ 0x0f, 0x17, 0x2a }, .{ 0x16, 0x20, 0x3b }, .{ 0x14, 0x53, 0x2d }, .{ 0x45, 0x1a, 0x03 } };
     if (try colorHexRow(p, id("terminal.fg.hex"), s.local("Foreground color", "前景色"), pal.terminal_fg, &fg_swatches)) |rgb| {
         v.foreground = rgb;
+        v.color_mode_dark = effective_dark;
         changed = true;
     }
-    const bg_swatches = [_][3]u8{ .{ 0x0f, 0x17, 0x2a }, .{ 0x11, 0x18, 0x27 }, .{ 0x00, 0x00, 0x00 }, .{ 0xf8, 0xfa, 0xfc }, .{ 0x1c, 0x19, 0x17 } };
+    const bg_swatches: [5][3]u8 = if (effective_dark)
+        .{ .{ 0x0f, 0x17, 0x2a }, .{ 0x11, 0x18, 0x27 }, .{ 0x0a, 0x0d, 0x16 }, .{ 0x13, 0x15, 0x1a }, .{ 0x1c, 0x19, 0x17 } }
+    else
+        .{ .{ 0xfa, 0xf8, 0xf2 }, .{ 0xff, 0xff, 0xff }, .{ 0xfa, 0xf9, 0xff }, .{ 0xf6, 0xf7, 0xf9 }, .{ 0x1d, 0x1f, 0x24 } };
     if (try colorHexRow(p, id("terminal.bg.hex"), s.local("Background color", "背景色"), pal.terminal_bg, &bg_swatches)) |rgb| {
         v.background = rgb;
+        v.color_mode_dark = effective_dark;
         changed = true;
     }
-    const cur_swatches = [_][3]u8{ .{ 0x38, 0xbd, 0xf8 }, .{ 0x34, 0xd3, 0x99 }, .{ 0xf5, 0x9e, 0x0b }, .{ 0xf4, 0x3f, 0x5e }, .{ 0xf8, 0xfa, 0xfc } };
+    const cur_swatches: [5][3]u8 = if (effective_dark)
+        .{ .{ 0x38, 0xbd, 0xf8 }, .{ 0x34, 0xd3, 0x99 }, .{ 0xf5, 0x9e, 0x0b }, .{ 0xf4, 0x3f, 0x5e }, .{ 0xf8, 0xfa, 0xfc } }
+    else
+        .{ .{ 0x11, 0x7a, 0x6d }, .{ 0x4f, 0x46, 0xe5 }, .{ 0x1e, 0x29, 0x3b }, .{ 0xb4, 0x53, 0x09 }, .{ 0xbe, 0x12, 0x3c } };
     if (try colorHexRow(p, id("terminal.cursor.hex"), s.local("Cursor color", "光标颜色"), pal.terminal_cursor, &cur_swatches)) |rgb| {
         v.cursor_color = rgb;
+        v.color_mode_dark = effective_dark;
         changed = true;
     }
 
@@ -222,7 +237,7 @@ pub fn paint(p: *l.Pane) !void {
         for (0..8) |col_i| {
             const idx = row_i * 8 + col_i;
             const cell = l.column(sr, col_i, 8, 3);
-            const rgb = savedAnsi(raw, idx);
+            const rgb = resolved_ansi[idx];
             const sel = s.terminal_ansi_edit_idx == idx;
             const act = try c.control(w.childId(id("terminal.ansi"), idx), cell, true);
             try c.border(cell, 5, ui.theme.rgb(rgb[0], rgb[1], rgb[2]), if (sel) c.palette.accent else c.palette.border, if (sel) 2 else 1 / c.scale);
@@ -236,18 +251,19 @@ pub fn paint(p: *l.Pane) !void {
     }
     if (s.terminal_ansi_open) {
         const idx = s.terminal_ansi_edit_idx orelse 0;
-        const cur_rgb = savedAnsi(raw, idx);
+        const cur_rgb = resolved_ansi[idx];
         const aed = try s.editor(id("terminal.ansi.hex"), try formatHex(f, cur_rgb), false);
         const er = p.row(30);
         if (!er.intersect(p.view).isEmpty()) {
             const lbl_w: f32 = 96;
             try c.label(rect(er.x, er.y, lbl_w, 30), try f.fmt("{d}: {s}", .{ idx, ansi_names[idx] }), 12, c.palette.text_muted, false);
             const inp = try w.textInput(c, id("terminal.ansi.hex"), rect(er.x + lbl_w + 4, er.y, @max(60, er.w - lbl_w - 78), 30), aed, .{ .placeholder = "#RRGGBB", .font = .{ .px = 12, .mono = true } });
-            const apply = try l.glassButton(c, id("terminal.ansi.apply"), rect(er.right() - 68, er.y + 1, 68, 28), s.local("Apply", "应用"), null, l.parseHexRgb(aed.text()) != null);
+            const apply = try l.glassButton(c, id("terminal.ansi.apply"), rect(er.right() - 68, er.y, 68, 30), s.local("Apply", "应用"), null, l.parseHexRgb(aed.text()) != null);
             if (inp.submitted or apply) {
                 if (l.parseHexRgb(aed.text())) |parsed| {
                     v.ansi_index = @intCast(idx);
                     v.ansi_color = parsed;
+                    v.color_mode_dark = effective_dark;
                     changed = true;
                 }
             }
@@ -257,7 +273,7 @@ pub fn paint(p: *l.Pane) !void {
     const customized = raw != null or v.font.len > 0 or v.size != 13 or !m.equal(v.cursor, "program");
     const row = p.row(@max(40, l.num(v.size) + 18));
     const reset_w: f32 = if (customized) @min(row.w * 0.45, 142) else 0;
-    try preview(c, row.inset(.{ .right = if (customized) reset_w + 8 else 0 }), v, pal, percent, cursor_opacity);
+    try preview(c, row.inset(.{ .right = if (customized) reset_w + 8 else 0 }), v, pal, resolved_ansi[2], percent, cursor_opacity);
     if (customized and try l.settingsGlassButton(c, id("terminal.reset"), rect(row.right() - reset_w, row.y, reset_w, row.h), s.local("Reset appearance", "重置外观"), .rotate_ccw, true)) {
         s.terminal_preview_transparency = null;
         s.terminal_cursor_opacity = null;

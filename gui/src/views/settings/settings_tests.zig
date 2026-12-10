@@ -1184,15 +1184,15 @@ test "Usage merges provider quotas into logged-in runtime cards and hides empty 
     }
     try t.expectEqual(@as(usize, 3), tracks);
     try t.expectEqual(@as(usize, 3), fills);
-    const heading = try labelBounds(a, "Quota cockpit", .{ .px = 12, .weight = .semibold }, null);
+    const heading = try labelBounds(a, "Quota cockpit", .{ .px = 14, .weight = .semibold }, null);
     _ = try labelBounds(a, "3", .{ .px = 10.5, .weight = .medium }, rect(heading.right(), heading.y - 6, 40, 24));
     for ([_]m.Str{ "Codex", "AGY", "Claude Code" }) |name| try expectLabel(a, name, .{ .px = 13, .weight = .semibold });
     for ([_]m.Str{ "Requests", "24h", "7d" }) |label| try expectLabel(a, label, .{ .px = 10 });
     try expectLabel(a, "Plus", .{ .px = 11.5 });
     try expectLabel(a, "40 credits", .{ .px = 10.5, .weight = .medium });
     for ([_]m.Str{ "Prepaid", "Refresh delayed" }) |note| try expectLabel(a, note, .{ .px = 11.5 });
-    try expectLabel(a, "By runtime", .{ .px = 12, .weight = .semibold });
-    for ([_]m.Str{ "codex", "agy", "claude" }) |name| try expectLabel(a, name, .{ .px = 12.5 });
+    try expectLabel(a, "Agent composition", .{ .px = 13.5, .weight = w.numericWeight(650) });
+    for ([_]m.Str{ "Codex", "AGY", "Claude Code" }) |name| try expectLabel(a, name, .{ .px = 12.5, .weight = w.numericWeight(580) });
     try click(a, m.id("usage.reset"));
     try t.expect(h.s.confirm_reset_open and h.last == null);
     try click(a, m.id("usage.reset.confirm"));
@@ -1225,8 +1225,8 @@ test "RTX 5070 Usage renders quota dials, a seven-day reset schedule, telemetry 
     const bytes = try a.readbackBGRA(t.allocator);
     defer t.allocator.free(bytes);
     const pal = h.s.appearancePalette(false);
-    try expectLabel(a, "配额驾驶舱", .{ .px = 12, .weight = .semibold });
-    try expectLabel(a, "恢复周期日程", .{ .px = 12, .weight = .semibold });
+    try expectLabel(a, "配额驾驶舱", .{ .px = 14, .weight = .semibold });
+    try expectLabel(a, "恢复周期日程", .{ .px = 14, .weight = .semibold });
     try expectLabel(a, "可用 1 次", .{ .px = 10.5, .weight = .medium });
     const labels = [_]m.Str{ "68%", "50%", "75%", "20%", "19%" };
     const percents = [_]f32{ 68, 50, 75, 20, 19 };
@@ -1278,7 +1278,7 @@ test "RTX 5070 Usage renders quota dials, a seven-day reset schedule, telemetry 
     for (titles, values) |title, value| {
         const heading = try labelBounds(a, title, .{ .px = 11.5, .weight = .medium }, null);
         try t.expect(heading.x > prev_x);
-        _ = try labelBounds(a, value, .{ .px = 22, .weight = .bold }, rect(heading.x - 2, heading.bottom(), 160, 36));
+        try expectNumber(a, value, 22, w.numericWeight(680), rect(heading.x - 2, heading.bottom(), 160, 36));
         prev_x = heading.x;
     }
     try click(a, m.id("usage.reset"));

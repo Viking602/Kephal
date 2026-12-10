@@ -32,9 +32,12 @@ fn coreTable(comptime T: type, get: anytype, owner: anytype) !T {
     return table;
 }
 
-const Extra = struct {
+pub const Extra = struct {
     vkResetDescriptorPool: Pfn("vkResetDescriptorPool"),
     vkCmdClearAttachments: Pfn("vkCmdClearAttachments"),
+    vkCreatePipelineCache: Pfn("vkCreatePipelineCache"),
+    vkDestroyPipelineCache: Pfn("vkDestroyPipelineCache"),
+    vkGetPipelineCacheData: Pfn("vkGetPipelineCacheData"),
 };
 
 pub const VkBackend = struct {
@@ -98,6 +101,7 @@ pub const VkBackend = struct {
                     t.stale = result == vk.VK_SUBOPTIMAL_KHR;
                     t.current = index;
                     t.await_image = semaphore;
+                    if (builtin.os.tag == .macos) t.frames[index].layout = vk.VK_IMAGE_LAYOUT_UNDEFINED;
                     return .ready;
                 },
                 vk.VK_NOT_READY, vk.VK_TIMEOUT => return .busy,

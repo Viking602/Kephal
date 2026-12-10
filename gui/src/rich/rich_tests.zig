@@ -259,6 +259,32 @@ test "all original Kubai line icons render at their native 24 px" {
     try t.expectEqual(kubai.KubaiId.app_window, kubai.byName("AppWindow").?);
     try t.expectEqual(kubai.KubaiId.arrow_up_circle, kubai.byName("circle-arrow-up").?);
 }
+
+test "theme-adaptive Strategy C app icons produce distinct macOS Dock and taskbar rasters" {
+    const cases = [_]struct { accent: mark.Rgb, bg: mark.Rgb, bg2: mark.Rgb, dark: bool }{
+        .{ .accent = .{ 0x4A, 0xC2, 0xB2 }, .bg = .{ 0x12, 0x16, 0x26 }, .bg2 = .{ 0x16, 0x1D, 0x32 }, .dark = true },
+        .{ .accent = .{ 0x24, 0x8F, 0x83 }, .bg = .{ 0xF5, 0xF1, 0xE8 }, .bg2 = .{ 0xEC, 0xE6, 0xD9 }, .dark = false },
+        .{ .accent = .{ 0x8B, 0x5C, 0xF6 }, .bg = .{ 0x11, 0x0E, 0x24 }, .bg2 = .{ 0x0C, 0x14, 0x26 }, .dark = true },
+        .{ .accent = .{ 0x6D, 0x28, 0xD9 }, .bg = .{ 0xF5, 0xF3, 0xFF }, .bg2 = .{ 0xED, 0xE9, 0xFE }, .dark = false },
+    };
+    var hashes: [cases.len]u64 = undefined;
+    for (cases, 0..) |c, i| {
+        const dock = try mark.rasterizeAppIcon(t.allocator, 64, c.accent, c.bg, c.bg2, c.dark, true);
+        defer t.allocator.free(dock);
+        try t.expectEqual(@as(usize, 64 * 64 * 4), dock.len);
+        // Center of squircle must be opaque; outermost top corner outside HIG safe-zone must stay transparent.
+        try t.expect(dock[(32 * 64 + 32) * 4 + 3] == 255);
+        try t.expect(dock[3] == 0);
+        hashes[i] = std.hash.Wyhash.hash(0, dock);
+        for (hashes[0..i]) |prev| try t.expect(hashes[i] != prev);
+
+        const win_icon = try mark.rasterizeAppIcon(t.allocator, 64, c.accent, c.bg, c.bg2, c.dark, false);
+        defer t.allocator.free(win_icon);
+        try t.expectEqual(@as(usize, 64 * 64 * 4), win_icon.len);
+        try t.expect(win_icon[(32 * 64 + 32) * 4 + 3] == 255);
+        try t.expect(std.hash.Wyhash.hash(0, win_icon) != hashes[i]);
+    }
+}
 test "seven archive variants, custom runtime fallbacks and brand color policy" {
     try t.expectEqual(@as(usize, 2711), logos.entry_count);
     const ids = [_][]const u8{ "openai", "gemini", "ace", "anspire", "alibaba", "ai21", "ai21" };

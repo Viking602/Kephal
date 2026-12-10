@@ -115,6 +115,9 @@ pub const Memory = struct {
     ctx_menu_open: bool = false,
     ctx_menu_x: f32 = 0,
     ctx_menu_y: f32 = 0,
+    caret_blink_origin: ?f64 = null,
+    caret_focused: bool = false,
+    caret_last: usize = 0,
 };
 pub fn childId(parent: u64, index: usize) u64 {
     return std.hash.Wyhash.hash(parent, std.mem.asBytes(&index));
@@ -230,10 +233,44 @@ pub const UiContext = struct {
         return c.scheduler.isPaused(c.layer.motion_layer);
     }
     pub fn memory(c: *UiContext, id: u64) !*Memory {
+        if (c.state.getPtr(id)) |ptr| {
+            ptr.seen = c.serial;
+            return ptr;
+        }
         const slot = try c.state.getOrPut(c.a, id);
-        if (!slot.found_existing) slot.value_ptr.* = .{ .seen = c.serial };
-        slot.value_ptr.seen = c.serial;
+        slot.value_ptr.* = .{ .seen = c.serial };
         return slot.value_ptr;
+    }
+    /// Native text-caret blink cadence (530 ms visible / 530 ms hidden), matching terminal_view.
+    /// Resets immediately to visible on focus gain, caret movement, or active input, and sleeps
+    /// at 0 FPS between phase flips via `scheduleWake`.
+    pub fn caretBlink(c: *UiContext, id: u64, focused: bool, caret: usize, active: bool, solid: bool) !bool {
+        const m = try c.memory(id);
+        if (!focused or !c.scheduler.window_focused) {
+            m.caret_focused = false;
+            m.caret_blink_origin = null;
+            return false;
+        }
+        const reset = !m.caret_focused or active or m.caret_last != caret;
+        m.caret_focused = true;
+        m.caret_last = caret;
+        if (solid or c.scheduler.reduce_motion) {
+            m.caret_blink_origin = null;
+            return true;
+        }
+        if (c.paused()) {
+            m.caret_blink_origin = null;
+            return false;
+        }
+        if (reset or m.caret_blink_origin == null or c.now < m.caret_blink_origin.?) {
+            m.caret_blink_origin = c.now;
+        }
+        const period: f64 = 1.060;
+        const half: f64 = 0.530;
+        const phase = @mod(@max(0, c.now - m.caret_blink_origin.?), period);
+        const lit = phase < half;
+        c.scheduleWake(if (lit) half - phase else period - phase);
+        return lit;
     }
     pub fn spring(c: *UiContext, id: u64, target: f64) !f32 {
         const m = try c.memory(id);
@@ -334,6 +371,57 @@ pub const UiContext = struct {
         a.from_rest_length = if (horizontal) a.to.w else a.to.h;
         return a.to;
     }
+    /// Keyed variant of `elasticPill`: layout-only geometry shifts (scroll, resize,
+    /// async reflow) while `key` stays unchanged update bounds directly with zero drift.
+    pub fn elasticPillFor(c: *UiContext, id: u64, key: u64, target: Rect, horizontal: bool, max_squeeze: f32, keyboard: bool) !Rect {
+        const m = try c.memory(id);
+        if (m.rect_anim == null) m.rect_anim = .{};
+        const a = &m.rect_anim.?;
+        if (!a.initialized or c.scheduler.reduce_motion or c.instant_transition) {
+            a.initialized = true;
+            a.last_key = key;
+            a.from = target;
+            a.to = target;
+            a.from_rest_length = if (horizontal) target.w else target.h;
+            a.start = c.now - 10;
+            return target;
+        }
+        const elapsed = c.now - a.start;
+        const total = a.trail_delay + a.trail_dur;
+        if (a.last_key != key) {
+            const current = evalElasticRect(a, c.now, horizontal, max_squeeze);
+            a.from = current.bounds;
+            a.from_rest_length = current.rest_length;
+            a.to = target;
+            a.last_key = key;
+            a.start = c.now;
+            if (keyboard) {
+                a.lead_dur = 0.125;
+                a.trail_dur = 0.188;
+                a.trail_delay = 0.012;
+                a.cross_dur = 0.160;
+            } else {
+                a.lead_dur = 0.180;
+                a.trail_dur = 0.274;
+                a.trail_delay = 0.016;
+                a.cross_dur = 0.230;
+            }
+        } else if (elapsed < total) {
+            a.to = target;
+        } else {
+            a.from = target;
+            a.to = target;
+            a.from_rest_length = if (horizontal) target.w else target.h;
+            return target;
+        }
+        if (c.now - a.start < a.trail_delay + a.trail_dur and !c.paused()) {
+            c.animate();
+            return evalElasticRect(a, c.now, horizontal, max_squeeze).bounds;
+        }
+        a.from = a.to;
+        a.from_rest_length = if (horizontal) a.to.w else a.to.h;
+        return a.to;
+    }
     fn evalElasticRect(a: *const RectAnim, now: f64, horizontal: bool, max_squeeze: f32) struct { bounds: Rect, rest_length: f32 } {
         const elapsed = @max(0, now - a.start);
         const lead_t = core.motion.Easing.sample(.softEase, std.math.clamp(elapsed / a.lead_dur, 0, 1));
@@ -359,7 +447,7 @@ pub const UiContext = struct {
         const height = if (horizontal) std.math.lerp(a.from.h, a.to.h, lt) * (1 - sq) else rest + stretch;
         return .{ .bounds = rect(cx - width / 2, cy - height / 2, width, height), .rest_length = rest };
     }
-    /// Sliding hover/focus highlight inside menus (MyGo `attachSlidingMenuHighlight`: 130ms/100ms easeOutQuad + 120ms alpha).
+    /// Snappy sliding hover/focus highlight inside menus & pickers (70ms/55ms easeOutCubic + crisp alpha).
     pub fn slidingHighlight(c: *UiContext, id: u64, target: ?Rect, keyboard: bool) !struct { r: Rect, alpha: f32 } {
         const m = try c.memory(id);
         if (m.rect_anim == null) m.rect_anim = .{};
@@ -372,10 +460,15 @@ pub const UiContext = struct {
                 a.from = tr;
                 a.to = tr;
                 a.start = c.now - 10;
-                if (first_init) a.alpha = core.motion.Tween.init(1, 1, 0, .easeOut);
+                if (first_init) {
+                    a.alpha = core.motion.Tween.init(1, 1, 0, .easeOut);
+                } else if (!a.was_active and a.alpha.value < 0.45 and !c.instant_transition) {
+                    // Jump immediately to 45% opacity on fresh hover entry so feedback feels instantaneous.
+                    a.alpha = core.motion.Tween.init(0.45, 1, 0.055, .easeOutCubic);
+                }
             } else if (@abs(a.to.x - tr.x) > 0.5 or @abs(a.to.y - tr.y) > 0.5 or @abs(a.to.w - tr.w) > 0.5 or @abs(a.to.h - tr.h) > 0.5) {
-                const dur = if (keyboard) @as(f64, 0.100) else 0.130;
-                const prev_u = core.motion.Easing.sample(.easeOutQuad, std.math.clamp((c.now - a.start) / @max(0.01, a.lead_dur), 0, 1));
+                const dur = if (keyboard) @as(f64, 0.055) else 0.070;
+                const prev_u = core.motion.Easing.sample(.easeOutCubic, std.math.clamp((c.now - a.start) / @max(0.01, a.lead_dur), 0, 1));
                 const f_u: f32 = @floatCast(prev_u);
                 a.from = rect(
                     std.math.lerp(a.from.x, a.to.x, f_u),
@@ -384,8 +477,8 @@ pub const UiContext = struct {
                     std.math.lerp(a.from.h, a.to.h, f_u),
                 );
                 a.to = tr;
-                // Begin gliding on the triggering pointer frame (0ms latency) even when dt == 0.
-                a.start = c.now - @min(dur * 0.25, 0.016);
+                // Begin gliding aggressively on the triggering pointer frame (0ms latency) even when dt == 0.
+                a.start = c.now - @min(dur * 0.28, 0.018);
                 a.lead_dur = dur;
             }
         }
@@ -394,8 +487,8 @@ pub const UiContext = struct {
             if (c.instant_transition) {
                 a.alpha = core.motion.Tween.init(want_alpha, want_alpha, 0, .easeOut);
             } else {
-                const dur: f64 = if (c.scheduler.reduce_motion) 0.15 else 0.12;
-                a.alpha.retargetProportional(want_alpha, dur, 0.04, .easeOut);
+                const dur: f64 = if (c.scheduler.reduce_motion) 0.10 else if (want_active) 0.055 else 0.065;
+                a.alpha.retargetProportional(want_alpha, dur, 0.025, .easeOutCubic);
             }
         }
         if (!c.instant_transition and !(c.layer.motion_layer == .workbench and c.scheduler.modal_occludes_workbench)) {
@@ -405,7 +498,7 @@ pub const UiContext = struct {
         }
         a.was_active = want_active;
         const move_p = std.math.clamp((c.now - a.start) / @max(0.01, a.lead_dur), 0, 1);
-        const move_u: f32 = @floatCast(core.motion.Easing.sample(.easeOutQuad, move_p));
+        const move_u: f32 = @floatCast(core.motion.Easing.sample(.easeOutCubic, move_p));
         const cur_r = if (move_p >= 1 or c.scheduler.reduce_motion or c.instant_transition) a.to else rect(
             std.math.lerp(a.from.x, a.to.x, move_u),
             std.math.lerp(a.from.y, a.to.y, move_u),
@@ -889,5 +982,28 @@ test "settled pointer target requests no frames and unfocused motion has no dead
     c.scheduleWake(0.033);
     try std.testing.expectEqual(0, c.next_wake_at);
     try std.testing.expect(!c.needsFrame());
-    try std.testing.expectEqual(0, c.cache.submissions);
+    try std.testing.expectEqual(@as(u64, 0), c.cache.submissions);
+}
+
+test "keyed elasticPill stays locked during scroll and resize while gliding on selection change" {
+    const c = try UiContext.init(std.testing.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(800, 600, 1, 1);
+    const a0 = rect(0, 0, 72, 26);
+    try std.testing.expectEqual(a0, try c.elasticPillFor(9, 1, a0, true, 0.15, false));
+    // Scroll / resize shifts geometry without changing the selected key: must snap with zero animation.
+    c.now += 0.016;
+    c.active = .{ false, false };
+    const resized = rect(14, 40, 86, 26);
+    try std.testing.expectEqual(resized, try c.elasticPillFor(9, 1, resized, true, 0.15, false));
+    try std.testing.expectEqual(@as(u32, 0), c.animationRate());
+    // Changing the logical key triggers the elastic glide.
+    const next_seg = rect(100, 40, 86, 26);
+    _ = try c.elasticPillFor(9, 2, next_seg, true, 0.15, false);
+    try std.testing.expect(c.animationRate() != 0);
+    c.now += 0.06;
+    const mid = try c.elasticPillFor(9, 2, next_seg, true, 0.15, false);
+    try std.testing.expect(mid.x > resized.x and mid.x < next_seg.x);
+    c.now += 0.4;
+    try std.testing.expectEqual(next_seg, try c.elasticPillFor(9, 2, next_seg, true, 0.15, false));
 }

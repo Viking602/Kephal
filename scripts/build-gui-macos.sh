@@ -21,15 +21,17 @@ if [ ! -f "$molten" ]; then
     echo "MoltenVK library missing at $molten" >&2
     exit 1
 fi
+
+host_arch=$(uname -m)
+case "$host_arch" in
+    arm64) host_zig_target="aarch64-macos" ;;
+    x86_64) host_zig_target="x86_64-macos" ;;
+    *) host_zig_target="" ;;
+esac
+
 (
     cd "$root/gui"
-    set -- build gui -Doptimize=ReleaseSafe --search-prefix "$prefix"
-    host_arch=$(uname -m)
-    case "$host_arch" in
-        arm64) host_zig_target="aarch64-macos" ;;
-        x86_64) host_zig_target="x86_64-macos" ;;
-        *) host_zig_target="" ;;
-    esac
+    set -- build gui -Doptimize=ReleaseFast --search-prefix "$prefix"
     if [ -n "${KEPHAL_ZIG_TARGET:-}" ] && [ "$KEPHAL_ZIG_TARGET" != "$host_zig_target" ]; then
         set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET"
     fi
@@ -82,6 +84,9 @@ ghostty_lib="${KEPHAL_GHOSTTY_VT_LIB:-}"
 if [ -z "$ghostty_lib" ] && [ -f "$root/bin/libghostty-vt.dylib" ]; then
     ghostty_lib="$root/bin/libghostty-vt.dylib"
 fi
+if [ -z "$ghostty_lib" ] && [ -f "$root/bin/Kephal Zig Dev.app/Contents/MacOS/libghostty-vt.dylib" ]; then
+    ghostty_lib="$root/bin/Kephal Zig Dev.app/Contents/MacOS/libghostty-vt.dylib"
+fi
 if [ -z "$ghostty_lib" ] && [ -d "$HOME/Library/Caches/mygo/natives" ]; then
     ghostty_lib=$(find "$HOME/Library/Caches/mygo/natives" -name 'libghostty-vt.dylib' 2>/dev/null | head -n 1 || true)
 fi
@@ -95,6 +100,13 @@ if [ -n "$ghostty_lib" ] && [ -f "$ghostty_lib" ]; then
 fi
 codesign --force --sign - "$destination/kephal-gui"
 if [ "$gui_only" = false ]; then
-    cd "$root/backend"
-    GOTOOLCHAIN=auto go build -trimpath -o "$destination/kephal" ./cmd/kephal
+    (
+        cd "$root/daemon"
+        set -- build -Doptimize=ReleaseFast
+        if [ -n "${KEPHAL_ZIG_TARGET:-}" ] && [ "$KEPHAL_ZIG_TARGET" != "$host_zig_target" ]; then
+            set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET"
+        fi
+        "${ZIG:-zig}" "$@"
+        cp -f zig-out/bin/kephal "$destination/kephal"
+    )
 fi

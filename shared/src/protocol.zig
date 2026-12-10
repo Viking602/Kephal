@@ -1,0 +1,409 @@
+//! Canonical Kephal wire protocol & domain schema (Single Source of Truth).
+//! Shared directly between `daemon/`, `sidecar/browser-engine/`, and `gui/`.
+//! JSON field names match existing Kephal wire contract and `protocol/rpc-fixtures/`.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const String = []const u8;
+pub const Map = std.json.ArrayHashMap;
+pub const Value = std.json.Value;
+
+pub const parse_options: std.json.ParseOptions = .{
+    .ignore_unknown_fields = true,
+    .allocate = .alloc_always,
+    .duplicate_field_behavior = .use_last,
+};
+
+pub fn parse(comptime T: type, allocator: Allocator, json_bytes: String) !std.json.Parsed(T) {
+    return std.json.parseFromSlice(T, allocator, json_bytes, parse_options);
+}
+
+// ── v1 Envelope (legacy compatibility with existing CLI / pre-v2 GUI) ────────
+
+pub const V1Raw = struct {
+    bytes: String,
+
+    pub fn jsonParse(a: Allocator, scanner: *std.json.Scanner, _: std.json.ParseOptions) !V1Raw {
+        _ = try scanner.peekNextTokenType();
+        const start = scanner.cursor;
+        try scanner.skipValue();
+        return .{ .bytes = try a.dupe(u8, scanner.input[start..scanner.cursor]) };
+    }
+
+    pub fn jsonStringify(raw: V1Raw, output: *std.json.Stringify) !void {
+        try output.beginWriteRaw();
+        try output.writer.writeAll(if (raw.bytes.len == 0) "null" else raw.bytes);
+        output.endWriteRaw();
+    }
+};
+
+pub const V1Request = struct {
+    version: u32 = 1,
+    request_id: String = "",
+    command_id: String = "",
+    method: String = "",
+    params: V1Raw = .{ .bytes = "null" },
+    timeout_ms: u32 = 45_000,
+};
+
+pub const RpcError = struct {
+    code: String = "",
+    message: String = "",
+};
+
+pub const V1Response = struct {
+    version: u32 = 1,
+    request_id: String = "",
+    result: V1Raw = .{ .bytes = "null" },
+    @"error": ?RpcError = null,
+};
+
+// ── Daemon / Connect / Events ────────────────────────────────────────────────
+
+pub const daemon_api_level: i64 = 1;
+
+pub const ConnectInfo = struct {
+    Version: String = "",
+    Backend: String = "kephal",
+    BuildID: String = "",
+    ExePath: String = "",
+    DataDir: String = "",
+    PID: i64 = 0,
+    APILevel: i64 = daemon_api_level,
+    ActiveJobs: i64 = 0,
+    ActiveRuns: i64 = 0,
+    ActiveDAGRuns: i64 = 0,
+    ActiveTerminals: i64 = 0,
+    Clients: i64 = 0,
+};
+
+pub const DaemonEvent = struct {
+    seq: i64 = 0,
+    event_id: String = "",
+    kind: String = "",
+    source: String = "",
+    thread_id: String = "",
+    run_id: String = "",
+    epoch: i64 = 0,
+    at: String = "",
+    schema_version: i64 = 1,
+};
+
+pub const EventsParams = struct {
+    After: i64 = 0,
+    WaitMillis: i64 = 1000,
+    ClientKind: String = "",
+};
+
+pub const PrepareRestartParams = struct {
+    PID: i64 = 0,
+    BuildID: String = "",
+    Force: bool = false,
+};
+
+// ── Core Domain Models (Projects, Threads, Runs, Entries, Approvals, Tasks) ──
+
+pub const ProjectIcon = struct {
+    kind: String = "",
+    text: String = "",
+    name: String = "",
+    color: String = "",
+};
+
+pub const Project = struct {
+    ID: String = "",
+    Name: String = "",
+    Path: String = "",
+    GitRoot: String = "",
+    Branch: String = "",
+    BaseCommit: String = "",
+    HasChanges: bool = false,
+    Icon: ?ProjectIcon = null,
+    Pinned: bool = false,
+    Archived: bool = false,
+    DefaultRuntime: String = "",
+    DefaultModel: String = "",
+    DefaultEffort: String = "",
+    DefaultServiceTier: String = "",
+    WorkspaceMode: String = "",
+};
+
+pub const AgentMention = struct {
+    id: String = "",
+    raw: String = "",
+    agent: String = "",
+    model: String = "",
+    effort: String = "",
+    read_only: ?bool = null,
+    start: i64 = 0,
+    end: i64 = 0,
+};
+
+pub const OrchestratorConfig = struct {
+    planner_model: String = "",
+    planner_effort: String = "",
+    executor_model: String = "",
+    executor_effort: String = "",
+};
+
+pub const Thread = struct {
+    ID: String = "",
+    ProjectID: String = "",
+    Title: String = "",
+    Runtime: String = "",
+    Model: String = "",
+    ProviderID: String = "",
+    Worktree: String = "",
+    Branch: String = "",
+    BaseCommit: String = "",
+    Draft: String = "",
+    InstanceID: String = "",
+    DraftDelegations: ?[]const AgentMention = null,
+    Epoch: i64 = 0,
+    TaskID: String = "",
+    Role: String = "",
+    PermissionMode: String = "",
+    Effort: String = "",
+    ModelEfforts: ?Map(String) = null,
+    ServiceTier: String = "",
+    Orchestrator: ?OrchestratorConfig = null,
+    RuntimeSessions: ?Map(String) = null,
+    RuntimeSessionSeqs: ?Map(i64) = null,
+    PendingHandoffFrom: String = "",
+    ContextWindow: i64 = 0,
+    ContextWindowSeq: i64 = 0,
+    WorkspaceMode: String = "",
+    Archived: bool = false,
+    StorageTier: String = "hot",
+    LastActiveAt: String = "",
+    ArchivedAt: String = "",
+    ArchiveMode: String = "",
+    ArchiveBytes: i64 = 0,
+    HandoffSummary: String = "",
+    NativeEvicted: bool = false,
+};
+
+pub const Run = struct {
+    ID: String = "",
+    ThreadID: String = "",
+    State: String = "",
+    Runtime: String = "",
+    Model: String = "",
+    ProviderID: String = "",
+    Input: String = "",
+    Error: String = "",
+    Ordinal: i64 = 0,
+    Epoch: i64 = 0,
+    CreatedAt: String = "",
+    StartedAt: String = "",
+    FinishedAt: String = "",
+};
+
+pub const Entry = struct {
+    ID: String = "",
+    ThreadID: String = "",
+    RunID: String = "",
+    Seq: i64 = 0,
+    Kind: String = "",
+    Title: String = "",
+    Status: String = "",
+    Text: String = "",
+    OutputHead: String = "",
+    OutputTail: String = "",
+    At: String = "",
+};
+
+pub const ThreadTimeline = struct {
+    Entries: ?[]const Entry = null,
+    HasOlder: bool = false,
+    Delta: bool = false,
+};
+
+pub const Approval = struct {
+    ID: String = "",
+    RunID: String = "",
+    ThreadID: String = "",
+    State: String = "",
+    Kind: String = "",
+    Title: String = "",
+    Detail: String = "",
+    Digest: String = "",
+    Decision: String = "",
+    At: String = "",
+};
+
+pub const Task = struct {
+    ID: String = "",
+    SourceThreadID: String = "",
+    TargetThreadID: String = "",
+    WorkerThreadID: String = "",
+    Title: String = "",
+    State: String = "",
+    Ordinal: i64 = 0,
+    Summary: String = "",
+};
+
+pub const Snapshot = struct {
+    CutoffSeq: i64 = 0,
+    BrowserRevision: u64 = 0,
+    Projects: ?[]const Project = null,
+    Threads: ?[]const Thread = null,
+    Runs: ?[]const Run = null,
+    Timeline: ?[]const Entry = null,
+    TimelineDelta: bool = false,
+    ExtraTimelines: ?Map(ThreadTimeline) = null,
+    Approvals: ?[]const Approval = null,
+    HasOlder: bool = false,
+    Tasks: ?[]const Task = null,
+};
+
+pub const ThreadParams = struct {
+    ThreadID: String = "",
+    ExtraThreads: ?[]const String = null,
+    Limit: i64 = 0,
+    MaxTurns: i64 = 0,
+    AfterSeq: i64 = 0,
+    Compact: bool = false,
+    SkipExtras: bool = false,
+    TimelineEventsAfter: i64 = 0,
+    TimelineCursors: ?Map(i64) = null,
+    /// v2 domain revision vector for 6-domain SegmentCache skip optimization:
+    /// [projects, threads, runs, approvals, tasks, browser]
+    KnownRevs: ?[6]u64 = null,
+};
+
+pub const HistoryParams = struct {
+    ThreadID: String = "",
+    Before: i64 = 0,
+    Limit: i64 = 0,
+    MaxTurns: i64 = 0,
+    Compact: bool = false,
+};
+
+pub const History = struct {
+    Entries: ?[]const Entry = null,
+    HasOlder: bool = false,
+};
+
+// ── Golden Fixture Types (Sandbox, Computer, Updater) ────────────────────────
+
+pub const SandboxTestResult = struct {
+    backend: String = "",
+    ok: bool = false,
+    command: String = "",
+    output: String = "",
+    checks: ?[]const String = null,
+    duration_ms: i64 = 0,
+};
+
+pub const ComputerPermissionState = struct {
+    platform: String = "",
+    required: bool = false,
+    status: String = "",
+    accessibility: String = "",
+    screen_recording: String = "",
+    screen_recording_capturable: String = "",
+    can_grant: bool = false,
+};
+
+pub const ComputerConfig = struct {
+    enabled: bool = false,
+    driver_path: String = "",
+    disable_auto_check: bool = false,
+};
+
+pub const ComputerDriverStatus = struct {
+    installed: bool = false,
+    binary_path: String = "",
+    version: String = "",
+    daemon_running: bool = false,
+    daemon_pid: i64 = 0,
+    permission_state: ComputerPermissionState = .{},
+};
+
+pub const ComputerUpdateInfo = struct {
+    current_version: String = "",
+    latest_version: String = "",
+    update_available: bool = false,
+};
+
+pub const ComputerInstallJob = struct {
+    status: String = "idle",
+};
+
+pub const ComputerStatusState = struct {
+    config: ComputerConfig = .{},
+    status: ComputerDriverStatus = .{},
+    update: ComputerUpdateInfo = .{},
+    install: ComputerInstallJob = .{},
+};
+
+pub const UpdaterAsset = struct {
+    name: String = "",
+    download_url: String = "",
+    size: i64 = 0,
+    sha256: String = "",
+};
+
+pub const UpdaterRelease = struct {
+    tag_name: String = "",
+    version: String = "",
+    name: String = "",
+    body: String = "",
+    html_url: String = "",
+    published_at: String = "",
+    prerelease: bool = false,
+    asset: ?UpdaterAsset = null,
+};
+
+pub const UpdaterCheck = struct {
+    status: String = "",
+    current_version: String = "",
+    channel: String = "",
+    platform: String = "",
+    repo: String = "",
+    releases_url: String = "",
+    update_available: bool = false,
+    latest: ?UpdaterRelease = null,
+};
+
+pub const UpdaterJob = struct {
+    id: String = "",
+    status: String = "",
+    target_version: String = "",
+    asset_name: String = "",
+    downloaded_bytes: i64 = 0,
+    total_bytes: i64 = 0,
+    progress: f64 = 0,
+    sha256_verified: bool = false,
+    can_restart: bool = false,
+};
+
+pub const UpdaterStatusState = struct {
+    check: UpdaterCheck = .{},
+    job: ?UpdaterJob = null,
+};
+
+test "golden RPC fixtures parse cleanly into shared protocol structs" {
+    const a = std.testing.allocator;
+    const ci = try parse(ConnectInfo, a,
+        \\{"Backend":"kephal","Version":"0.2.0-dev","BuildID":"dev:123456:1700000000","ExePath":"/app/kephal","DataDir":"/tmp/d","ActiveRuns":0,"ActiveDAGRuns":0}
+    );
+    defer ci.deinit();
+    try std.testing.expectEqualStrings("kephal", ci.value.Backend);
+    try std.testing.expectEqualStrings("0.2.0-dev", ci.value.Version);
+
+    const sb = try parse(SandboxTestResult, a,
+        \\{"backend":"seatbelt","ok":true,"command":"sandbox-exec","output":"ok","checks":["fs","net"],"duration_ms":14}
+    );
+    defer sb.deinit();
+    try std.testing.expect(sb.value.ok);
+    try std.testing.expectEqual(@as(i64, 14), sb.value.duration_ms);
+
+    const req = try parse(V1Request, a,
+        \\{"version":1,"request_id":"abc","method":"ping","params":{"a":1},"timeout_ms":5000}
+    );
+    defer req.deinit();
+    try std.testing.expectEqualStrings("ping", req.value.method);
+    try std.testing.expectEqualStrings("{\"a\":1}", req.value.params.bytes);
+}

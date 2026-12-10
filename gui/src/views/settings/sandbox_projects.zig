@@ -166,7 +166,7 @@ fn projectIconPopoverBody(c: *w.UiContext, r: w.Rect) !void {
         const txt_key = m.keyed(id("proj.icon.text"), proj.ID);
         const ed = try s.editor(txt_key, cur.text, false);
         const inp = try w.textInput(c, txt_key, rect(inner.x, y, inner.w - 68, 30), ed, .{ .placeholder = "KP", .font = .{ .px = 12.5 } });
-        const apply_btn = try l.accentButton(c, id("proj.icon.apply"), rect(inner.right() - 62, y + 1, 62, 28), s.local("Apply", "应用"), null, true);
+        const apply_btn = try l.accentButton(c, id("proj.icon.apply"), rect(inner.right() - 62, y, 62, 30), s.local("Apply", "应用"), null, true);
         if (inp.submitted or apply_btn) {
             var next = cur;
             next.kind = "monogram";
@@ -247,7 +247,7 @@ pub fn paintProjects(p: *Pane) !void {
         s.project_scope_scroll = .{};
         try (try s.editor(id("project.scope.query"), "", false)).setText("");
     }
-    if (s.project_scope_open) {
+    if (s.project_scope_open or w.popoverMounted(c, id("project.scope.popover"))) {
         const height = 20 + @min(280, l.num(s.data.projects.len) * 36) + @as(f32, if (s.data.projects.len > 3) 42 else 0);
         _ = try w.popover(c, id("project.scope.popover"), scope, .{ .w = 296, .h = height, .shadow_y = 14, .shadow_blur = 34 }, &s.project_scope_open, projectScopes);
     }
@@ -265,7 +265,7 @@ pub fn paintProjects(p: *Pane) !void {
         const focus = try c.memory(w.childId(name_key, 1));
         const commit = inp.submitted or (focus.flag and !inp.focused);
         focus.flag = inp.focused;
-        if (try l.glassButton(c, w.childId(pkey, 21), rect(name_r.right() - 30, name_r.y + 2, 30, 28), "", .rotate_ccw, true)) {
+        if (try l.glassButton(c, w.childId(pkey, 21), rect(name_r.right() - 32, name_r.y, 32, 32), "", .rotate_ccw, true)) {
             const folder = std.fs.path.basename(active.Path);
             try name_ed.setText(folder);
             try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .Name = folder } });
@@ -284,14 +284,15 @@ pub fn paintProjects(p: *Pane) !void {
             s.project_icon_pop_open = !s.project_icon_pop_open;
             c.requestFrame();
         }
-        if (s.project_icon_pop_open) {
-            var open = true;
+        const icon_pop_id = w.childId(pkey, 23);
+        var icon_open = s.project_icon_pop_open;
+        if (icon_open or w.popoverMounted(c, icon_pop_id)) {
             var pop_ctx = IconPopCtx{ .frame = f, .project = active };
             const old_ud = c.user_data;
             c.user_data = &pop_ctx;
             defer c.user_data = old_ud;
-            _ = try w.popover(c, w.childId(pkey, 23), trig, .{ .w = 284, .h = 266 }, &open, projectIconPopoverBody);
-            if (!open) s.project_icon_pop_open = false;
+            _ = try w.popover(c, icon_pop_id, trig, .{ .w = 284, .h = 266 }, &icon_open, projectIconPopoverBody);
+            if (!icon_open and s.project_icon_pop_open) s.project_icon_pop_open = false;
         }
     }
 
@@ -388,10 +389,7 @@ fn backendCard(f: *m.Frame, r: w.Rect, opt: Backend, selected: bool) !bool {
     const s = f.s;
     const enabled = m.equal(opt.id, "none") or (opt.available and opt.implemented);
     const input = try c.control(m.keyed(id("sandbox.mode"), opt.id), r, enabled);
-    if (selected) {
-        try ui.glass.paintLiquidActivePill(c, r, 10, 1);
-        try c.border(r, 10, @splat(0), alpha(c.palette.accent, 0.72), 1.5);
-    } else {
+    if (!selected) {
         try c.border(r, 10, if (input.hovered) c.palette.surface_hover else l.glassTint(c.palette, 0.46, 0.36), c.palette.border_subtle, 1 / c.scale);
     }
     if (input.focused and c.focus_visible) try c.border(r, 10, @splat(0), c.palette.focus, 1.5);
@@ -451,12 +449,14 @@ fn editBinds(p: *Pane, saved: []const pcol.SandboxBind) ![]const pcol.SandboxBin
         _ = items.orderedRemove(i);
         dirty = true;
     }
-    const row = p.row(34);
+    const row = p.row(32);
     const key = id("sandbox.roots");
     const entry = try s.editor(key, "", false);
-    const result = try w.textInput(c, key, row.inset(.{ .right = 66 }), entry, .{ .font = .{ .px = 12, .mono = true }, .placeholder = s.local("Folder path", "文件夹路径") });
+    const add_lbl = s.local("Add", "添加");
+    const add_w = try l.buttonWidth(c, add_lbl, .plus);
+    const result = try w.textInput(c, key, row.inset(.{ .right = add_w + 6 }), entry, .{ .font = .{ .px = 12, .mono = true }, .placeholder = s.local("Folder path", "文件夹路径") });
     const path = std.mem.trim(u8, entry.text(), " \t");
-    const add = try l.glassButton(c, id("sandbox.bind.add"), rect(row.right() - 60, row.y + 3, 60, 28), s.local("Add", "添加"), .plus, path.len > 0);
+    const add = try l.glassButton(c, id("sandbox.bind.add"), rect(row.right() - add_w, row.y, add_w, 32), add_lbl, .plus, path.len > 0);
     if (path.len > 0 and (add or result.submitted)) {
         items.appendAssumeCapacity(.{ .access = "rw", .path = try c.temp().dupe(u8, path) });
         try entry.setText("");
@@ -491,13 +491,34 @@ pub fn paintSandbox(p: *Pane) !void {
     };
     const cols: usize = if (c.viewport.w < 840) 1 else 2;
     var grid_row: w.Rect = undefined;
+    const cards_first = c.scene.items.items.len;
+    var active_rel: ?w.Rect = null;
+    var active_key: u64 = id(m.fallback(cfg.backend, "none"));
     for (options, 0..) |opt, i| {
         if (i % cols == 0) grid_row = p.spacedRow(108, 10);
         const r = l.column(grid_row, i % cols, cols, 10);
-        if (!r.intersect(p.view).isEmpty() and try backendCard(f, r, opt, m.equal(opt.id, m.fallback(cfg.backend, "none")))) {
+        var is_sel = m.equal(opt.id, m.fallback(cfg.backend, "none"));
+        if (!r.intersect(p.view).isEmpty() and try backendCard(f, r, opt, is_sel)) {
             s.sandbox_mode = id(opt.id);
             cfg.backend = opt.id;
+            is_sel = true;
             c.requestFrame();
+        }
+        if (is_sel) {
+            active_rel = rect(r.x - p.body.x, r.y - p.start, r.w, r.h);
+            active_key = id(opt.id);
+        }
+    }
+    if (active_rel) |rel| {
+        var pill = try c.elasticPillFor(id("sandbox.mode.pill"), active_key, rel, true, 0.05, c.focus_visible);
+        pill.x += p.body.x;
+        pill.y += p.start;
+        if (!pill.intersect(p.view).isEmpty()) {
+            const before_pill = c.scene.items.items.len;
+            try ui.glass.paintLiquidActivePill(c, pill, 10, 1);
+            try c.border(pill, 10, @splat(0), alpha(c.palette.accent, 0.72), 1.5);
+            const slice = c.scene.items.items[cards_first..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - cards_first);
         }
     }
 
@@ -594,11 +615,14 @@ pub fn paintSandbox(p: *Pane) !void {
     } else "";
     const offer = current.len > 0 and entry.text().len == 0;
     const add = p.row(32);
+    const add_lbl = s.local("Add", "添加");
+    const add_w = try l.buttonWidth(c, add_lbl, .plus);
     const current_w = if (offer) @min(add.w * 0.32, try l.buttonWidth(c, s.local("Current project", "当前项目"), .folder)) else 0;
-    _ = try w.textInput(c, id("sandbox.project.path"), rect(add.x, add.y, add.w - 68 - current_w, 32), entry, .{ .placeholder = s.local("Project folder", "项目文件夹") });
-    if (offer and try l.glassButton(c, id("sandbox.project.current"), rect(add.right() - 65 - current_w, add.y + 2, current_w, 28), s.local("Current project", "当前项目"), .folder, true)) try entry.setText(current);
+    const gap_extra: f32 = if (offer) 6 else 0;
+    _ = try w.textInput(c, id("sandbox.project.path"), rect(add.x, add.y, @max(60, add.w - add_w - 6 - current_w - gap_extra), 32), entry, .{ .placeholder = s.local("Project folder", "项目文件夹") });
+    if (offer and try l.glassButton(c, id("sandbox.project.current"), rect(add.right() - add_w - 6 - current_w, add.y, current_w, 32), s.local("Current project", "当前项目"), .folder, true)) try entry.setText(current);
     const path = std.mem.trim(u8, entry.text(), " \t");
-    if (try l.glassButton(c, id("sandbox.project.add"), rect(add.right() - 60, add.y + 2, 60, 28), s.local("Add", "添加"), .plus, path.len > 0 and !overrides.map.contains(path))) {
+    if (try l.glassButton(c, id("sandbox.project.add"), rect(add.right() - add_w, add.y, add_w, 32), add_lbl, .plus, path.len > 0 and !overrides.map.contains(path))) {
         try overrides.map.put(c.temp(), try c.temp().dupe(u8, path), .{ .backend = "none" });
         try entry.setText("");
         changed = true;

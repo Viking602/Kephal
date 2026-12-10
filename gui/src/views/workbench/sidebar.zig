@@ -51,6 +51,11 @@ const Index = std.AutoHashMapUnmanaged(u64, usize);
 pub const State = struct {
     mode: enum { expanded, rail, hidden } = .expanded,
     width: f32 = 264,
+    drag_active: bool = false,
+    drag_start_collapsed: bool = false,
+    drag_start_x: f32 = 0,
+    drag_raw_w: f32 = 264,
+    last_grip_click: f64 = -10,
     expand_in_compact: bool = false,
     archived: bool = false,
     search_open: bool = false,
@@ -991,12 +996,14 @@ fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
     for (c.events.items) |ev| {
         if (ev.input == .key and ev.input.key.code == .escape) {
             s.rail_flyout_project = null;
+            _ = c.state.remove(b.id("side.rail.flyout.enter"));
             return;
         }
         if (ev.input == .down) {
             const pt = ev.input.down;
             if (!pop.contains(pt) and !rail_area.contains(pt)) {
                 s.rail_flyout_project = null;
+                _ = c.state.remove(b.id("side.rail.flyout.enter"));
                 return;
             }
         }
@@ -1005,11 +1012,29 @@ fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
     const bridge = rect(rail_area.x, @min(rail_area.y, pop.y), pop.right() - rail_area.x, @max(rail_area.bottom(), pop.bottom()) - @min(rail_area.y, pop.y));
     if (c.pointer.x >= 0 and !bridge.contains(c.pointer)) {
         s.rail_flyout_project = null;
+        _ = c.state.remove(b.id("side.rail.flyout.enter"));
         return;
     }
 
     try c.pushOverlay(null, false);
     defer c.popOverlay();
+    const fly_first = c.scene.items.items.len;
+    const fly_clips = c.scene.clips.items.len;
+    const fly_anim = try c.memory(b.id("side.rail.flyout.enter"));
+    const fly_snap = c.paused() or c.instant_transition or c.serial <= 1;
+    const pkey_idx: usize = @truncate(pkey);
+    if (fly_anim.tween == null or fly_anim.index != pkey_idx) {
+        fly_anim.index = pkey_idx;
+        fly_anim.tween = .init(0, 1, 0.16, .softEase);
+    } else _ = fly_anim.tween.?.step(c.dt);
+    if (fly_snap) fly_anim.tween.?.snap();
+    const fly_p: f32 = @floatCast(fly_anim.tween.?.value);
+    if (fly_anim.tween.?.active) c.animate();
+    defer if (fly_p < 0.999) {
+        const dx = if (c.scheduler.reduce_motion) @as(f32, 0) else -(1 - fly_p) * 6 * c.scale;
+        c.scene.applyPoseAndOpacity(fly_first, fly_clips, dx, 0, 1, 1, 0, 0, fly_p);
+    };
+
     try c.region(b.id("side.rail.flyout"), pop, false, .default);
     try b.ui.glass.paintOverlayGlass(c, pop, 12, .popover);
     try c.icon(.folder_git, rect(pop.x + 11, pop.y + 12, 15, 15), c.palette.accent);
@@ -1024,12 +1049,25 @@ fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
     if (matched.items.len == 0) {
         try c.label(rect(pop.x + 12, y, pop.w - 24, 26), f.s.tr("No active threads", "暂无活跃会话"), 12, c.palette.text_subtle, false);
     } else {
+        var hover_rel: ?b.R = null;
+        for (matched.items[0..max_rows], 0..) |ti, idx| {
+            const t = threads[ti];
+            if (!b.same(t.ID, f.store.active_thread) and c.hovered == w.childId(b.id("side.rail.flyout.row"), idx)) {
+                hover_rel = rect(6, 42 + b.num(idx) * 32, pop.w - 12, 30);
+                break;
+            }
+        }
+        const fly_hl = try c.slidingHighlight(b.id("side.rail.flyout.hl"), hover_rel, c.focus_visible);
+        if (fly_hl.alpha > 0.01 and !fly_hl.r.isEmpty()) {
+            const hl_r = rect(pop.x + fly_hl.r.x, pop.y + fly_hl.r.y, fly_hl.r.w, fly_hl.r.h);
+            try c.box(hl_r, 8, b.ui.theme.withAlpha(c.palette.sidebar_row_hover, c.palette.sidebar_row_hover[3] * fly_hl.alpha));
+        }
         for (matched.items[0..max_rows], 0..) |ti, idx| {
             const t = threads[ti];
             const tr_r = rect(pop.x + 6, y, pop.w - 12, 30);
             const hit = try c.control(w.childId(b.id("side.rail.flyout.row"), idx), tr_r, true);
             const selected = b.same(t.ID, f.store.active_thread);
-            if (selected) try b.ui.glass.paintLiquidActivePill(c, tr_r, 8, 1) else if (hit.hovered) try c.box(tr_r, 8, c.palette.sidebar_row_hover);
+            if (selected) try b.ui.glass.paintLiquidActivePill(c, tr_r, 8, 1);
             const rt = @import("model_catalog.zig").canonical(t.Runtime);
             if (rt.len > 0) try c.runtimeBrand(rt, rect(tr_r.x + 8, tr_r.y + 7, 15, 15), null) else try c.icon(.message_square, rect(tr_r.x + 8, tr_r.y + 7, 15, 15), c.palette.icon_muted);
             try c.labelWeight(rect(tr_r.x + 28, tr_r.y, tr_r.w - 36, tr_r.h), b.fallback(t.Title, f.s.tr("New thread", "新会话")), 12.5, if (selected) .semibold else .regular, c.palette.text, false);
@@ -1046,7 +1084,13 @@ fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
 fn flatRow(f: *b.Frame, id: u64, r: b.R, icon: w.IconId, label: []const u8, active: bool, reserve: f32) !bool {
     const c = f.c;
     const v = try c.control(id, r, true);
-    if (active or v.hovered or v.focused) try c.box(r, 8.5, if (active) c.palette.sidebar_row_selected else c.palette.sidebar_row_hover);
+    const active_t = try c.tween(w.childId(id, 776), if (active) 1.0 else 0.0, 0.16, .softEase);
+    const hover_t = try c.tween(w.childId(id, 777), if (!active and (v.hovered or v.focused)) 1.0 else 0.0, 0.14, .softEase);
+    if (active_t > 0.005) {
+        try c.box(r, 8.5, b.ui.theme.withAlpha(c.palette.sidebar_row_selected, c.palette.sidebar_row_selected[3] * active_t));
+    } else if (hover_t > 0.005) {
+        try c.box(r, 8.5, b.ui.theme.withAlpha(c.palette.sidebar_row_hover, c.palette.sidebar_row_hover[3] * hover_t));
+    }
     const compact = r.w < 90;
     const ix = if (label.len == 0) r.x + (r.w - 15.5) / 2 else r.x + (if (compact) @as(f32, 4) else 10);
     const text_x = ix + (if (compact) @as(f32, 21) else 25.5);
@@ -1372,34 +1416,173 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
         c.layout.focused = b.id("side.search");
         s.search.selectAll();
     }
-    var dragging = false;
-    const grip = b.id("side.resize");
-    for (c.events.items) |e| if (e.target == grip and e.input == .move and e.dragging) {
-        dragging = true;
-        const raw_w = e.input.move.x - r.x;
-        // Magnetic snap-to-rail when dragged below 148px.
-        if (raw_w < 148) {
-            s.mode = .rail;
-            s.rail_flyout_project = null;
-            c.requestFrame();
-        } else {
-            s.width = std.math.clamp(raw_w, 216, 380);
-        }
-    };
+    const rail_w: f32 = 48;
+    const min_side_w: f32 = 216;
+    const default_side_w: f32 = 264;
+    const max_side_w: f32 = @max(min_side_w, @min(@as(f32, 380), r.w - 220));
+    const snap_threshold: f32 = 148;
+    const expand_drag_min: f32 = 108;
+
     const compact = r.w < 590 or (f.s.workspace_open and !f.s.workspace_bottom and r.w - s.width < 490);
     if (!compact) s.expand_in_compact = false;
+    const was_rail = s.mode == .rail or (compact and !s.expand_in_compact and !s.search_open and s.search.text().len == 0);
+
+    const grip = b.id("side.resize");
+    var grip_released = false;
+    var grip_clicked = false;
+    var double_clicked = false;
+    var direct_resize = false;
+    for (c.events.items) |e| if (e.target == grip) {
+        switch (e.input) {
+            .down => |pt| {
+                if (c.now - s.last_grip_click <= 0.35) {
+                    double_clicked = true;
+                    s.last_grip_click = -10;
+                    s.drag_active = false;
+                    s.mode = .expanded;
+                    s.expand_in_compact = true;
+                    s.width = default_side_w;
+                    s.rail_flyout_project = null;
+                    c.requestFrame();
+                } else {
+                    s.last_grip_click = c.now;
+                    s.drag_active = false;
+                    s.drag_start_collapsed = was_rail;
+                    s.drag_start_x = pt.x;
+                    s.drag_raw_w = if (was_rail) rail_w else std.math.clamp(s.width, min_side_w, max_side_w);
+                }
+            },
+            .move => |pt| if (e.dragging and !double_clicked) {
+                if (!s.drag_active and @abs(pt.x - s.drag_start_x) < 3.0) continue;
+                s.drag_active = true;
+                direct_resize = true;
+                s.last_grip_click = -10;
+                s.drag_raw_w = pt.x - r.x;
+                const live_w = std.math.clamp(s.drag_raw_w, rail_w, max_side_w);
+                if (live_w >= min_side_w) s.width = live_w;
+                c.requestFrame();
+            },
+            .up => {
+                grip_released = true;
+                grip_clicked = e.clicked;
+            },
+            .key => |k| switch (k.code) {
+                .left => {
+                    if (!was_rail) {
+                        const next = s.width - 16;
+                        if (next < min_side_w) {
+                            s.mode = .rail;
+                            s.rail_flyout_project = null;
+                        } else {
+                            s.width = next;
+                        }
+                        c.requestFrame();
+                    }
+                },
+                .right => {
+                    if (was_rail) {
+                        s.mode = .expanded;
+                        s.expand_in_compact = true;
+                        s.rail_flyout_project = null;
+                    } else {
+                        s.width = @min(s.width + 16, max_side_w);
+                    }
+                    c.requestFrame();
+                },
+                .enter, .space => {
+                    if (was_rail) {
+                        s.mode = .expanded;
+                        s.expand_in_compact = true;
+                        s.rail_flyout_project = null;
+                        c.requestFrame();
+                    }
+                },
+                else => {},
+            },
+            else => {},
+        }
+    };
+    if (s.drag_active and (grip_released or c.pressed != grip)) {
+        const live_w = std.math.clamp(s.drag_raw_w, rail_w, max_side_w);
+        if (!s.drag_start_collapsed) {
+            if (live_w < snap_threshold) {
+                s.mode = .rail;
+                s.rail_flyout_project = null;
+                direct_resize = false;
+            } else {
+                s.mode = .expanded;
+                s.width = @max(live_w, min_side_w);
+                direct_resize = true;
+            }
+        } else {
+            if (live_w >= expand_drag_min) {
+                s.mode = .expanded;
+                s.expand_in_compact = true;
+                s.rail_flyout_project = null;
+                if (live_w >= min_side_w) {
+                    s.width = live_w;
+                    direct_resize = true;
+                } else {
+                    direct_resize = false;
+                }
+            } else {
+                s.mode = .rail;
+                direct_resize = false;
+            }
+        }
+        s.drag_active = false;
+        c.requestFrame();
+    } else if (grip_clicked and !double_clicked and was_rail) {
+        // Single-clicking the splitter grabber pill while collapsed in rail mode
+        // immediately restores the expanded sidebar.
+        s.last_grip_click = -10;
+        s.mode = .expanded;
+        s.expand_in_compact = true;
+        s.rail_flyout_project = null;
+        c.requestFrame();
+    }
+
     const rail = s.mode == .rail or (compact and !s.expand_in_compact and !s.search_open and s.search.text().len == 0);
-    const rail_w: f32 = 48;
-    const expanded_w = @min(@max(216, s.width), @max(216, r.w - 220));
+    const expanded_w = @min(@max(min_side_w, s.width), max_side_w);
     const expanded = !rail and s.mode != .hidden;
-    const target_w: f32 = if (s.mode == .hidden) 0 else if (rail) rail_w else expanded_w;
+    const live_drag_w: f32 = if (!s.drag_start_collapsed)
+        (if (s.drag_raw_w < snap_threshold) std.math.clamp(s.drag_raw_w, rail_w, snap_threshold) else std.math.clamp(s.drag_raw_w, min_side_w, max_side_w))
+    else
+        std.math.clamp(s.drag_raw_w, rail_w, max_side_w);
+    const target_w: f32 = if (s.mode == .hidden) 0 else if (s.drag_active) live_drag_w else if (rail) rail_w else expanded_w;
     const width_id = b.id("sidebar.w");
-    if ((dragging or c.pressed == grip) and expanded) (try c.memory(width_id)).tween = b.core.motion.Tween.init(target_w, target_w, 0, .softEase);
+    if (s.drag_active or direct_resize or (c.pressed == grip and expanded)) (try c.memory(width_id)).tween = b.core.motion.Tween.init(target_w, target_w, 0, .softEase);
     const width = @max(0, try c.tween(width_id, target_w, if (expanded) 0.220 else 0.175, .softEase));
     if (width < 1) return 0;
     const area = rect(r.x, r.y, width, r.h);
     try b.ui.glass.paintIslandGlass(c, area, 14, .sidebar);
-    if (expanded) try c.region(grip, rect(area.right(), r.y, 10, r.h), false, .resize_horizontal);
+
+    // Keep the 10px resize splitter interactive in BOTH expanded and collapsed rail modes
+    // so dragging right (>= 108px) or clicking/double-clicking always restores the sidebar,
+    // and render the centered vertical floating grabber pill matching MyGo 1:1.
+    if (s.mode != .hidden) {
+        const gutter = rect(area.right(), r.y, 10, r.h);
+        try c.region(grip, gutter, true, .resize_horizontal);
+        const grip_hov = c.hovered == grip;
+        const grip_foc = c.layout.focused == grip and c.focus_visible;
+        const in_snap = s.drag_active and ((!s.drag_start_collapsed and width < snap_threshold) or (s.drag_start_collapsed and width >= expand_drag_min));
+        const pill_w: f32 = if (in_snap) 3.5 else 3.0;
+        const raw_pill_h: f32 = if (in_snap) 68.0 else if (s.drag_active) 58.0 else 44.0;
+        const pill_h = @min(raw_pill_h, @max(@as(f32, 0), gutter.h - 24));
+        const pill_col = if (in_snap)
+            c.palette.accent
+        else if (s.drag_active)
+            c.palette.accent_fill
+        else if (grip_foc)
+            b.ui.theme.withAlpha(c.palette.accent_fill, 0.85)
+        else if (grip_hov)
+            b.ui.theme.withAlpha(c.palette.border_strong, 0.85)
+        else
+            b.ui.theme.withAlpha(c.palette.border_strong, if (rail) 0.65 else 0.48);
+        if (pill_h > 0) {
+            try c.box(rect(gutter.x + (gutter.w - pill_w) / 2, gutter.y + (gutter.h - pill_h) / 2, pill_w, pill_h), pill_w / 2, pill_col);
+        }
+    }
     const clip = c.layer.clip;
     c.layer.clip = clip.intersect(area);
     defer c.layer.clip = clip;
@@ -1553,10 +1736,12 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     });
     y += 36;
     if (!f.s.cli_mode and (s.search_open or s.search.text().len != 0)) {
+        const search_id = b.id("side.search");
+        const focused = c.layout.focused == search_id;
         const field = rect(area.x + 10, y, width - 20, 32);
-        try c.border(field, 9, c.palette.surface, c.palette.border_subtle, 1);
-        try c.icon(.search, rect(field.x + 9, y + 8, 15, 15), c.palette.icon_muted);
-        _ = try w.textInput(c, b.id("side.search"), rect(field.x + 26, y, field.w - 58, 32), &s.search, .{ .borderless = true, .placeholder = f.s.tr("Search threads", "搜索会话") });
+        try c.border(field, 9, c.palette.surface, if (focused) c.palette.focus else c.palette.border_subtle, if (focused) 1.25 else 1 / c.scale);
+        try c.icon(.search, rect(field.x + 9, y + (field.h - 15) / 2, 15, 15), c.palette.icon_muted);
+        _ = try w.textInput(c, search_id, rect(field.x + 24, y, @max(0, field.w - 54), 32), &s.search, .{ .borderless = true, .placeholder = f.s.tr("Search threads", "搜索会话") });
         if ((try w.iconButton(c, b.id("side.search.clear"), rect(field.right() - 28, y + 3, 26, 26), .x, .{})).clicked) {
             try s.search.setText("");
             s.search_open = false;

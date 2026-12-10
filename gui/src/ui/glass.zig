@@ -337,28 +337,52 @@ pub fn paintFloatingGlass(c: *C, r: Rect, radius: f32, elevated: bool) !void {
     try paintLiquidGlassBevel(c, r, radius, elevated);
 }
 
+fn overlayPaneBlur(m: f32, clarity: f32, level: f32) f32 {
+    const t = std.math.clamp((m - 100) / 100, 0, 1);
+    const weight = t * t * (3 - 2 * t);
+    const k = theme.glassClarity(clarity, level);
+    const at = if (k <= 0.5) std.math.lerp(@as(f32, 10), 5, k * 2) else std.math.lerp(@as(f32, 5), 2, 2 * k - 1);
+    const cap = std.math.lerp(@as(f32, 10), at, weight);
+    return @min(@max(m * 0.035, 1), cap);
+}
+
 pub const OverlayKind = enum { modal, popover, dropdown };
 pub fn paintOverlayGlass(c: *C, r: Rect, radius: f32, kind: OverlayKind) !void {
     if (r.isEmpty()) return;
     const p = c.palette;
-    const sh_y: f32 = if (kind == .modal) 28 else 8;
-    const sh_blur: f32 = if (kind == .modal) 84 else 24;
+    const sh_y: f32 = if (kind == .modal) 28 else 16;
+    const sh_blur: f32 = if (kind == .modal) 84 else 40;
     try shadow(c, r, radius, sh_y, sh_blur, liquidGlassShadow(p));
-    const surface = if (kind == .modal) theme.settingsSheetBase(p) else if (p.dark) p.panel_opaque else theme.mix(p.panel_opaque, white, 0.35);
+    const surface = if (kind == .modal) theme.settingsSheetBase(p) else p.panel_opaque;
     if (p.glass_level <= 0.005) return c.border(r, radius, alpha(surface, 1), liquidGlassBorder(p), 1 / c.scale);
     const q = c.pixels(r);
     const short = @min(q[2], q[3]);
-    const lens = if (kind == .modal) theme.settingsGlass(p, short, c.scale) else blk: {
-        const base: f32 = if (p.preset == .graphite) (if (p.dark) @as(f32, 0.84) else 0.82) else 0.80;
-        const l = std.math.clamp(p.glass_level, 0, 1);
-        const veil = if (l <= 0.6) std.math.lerp(@as(f32, 1), base, l / 0.6) else base - 0.12 * (l - 0.6) / 0.4;
-        var menu = theme.regularGlass(p, short, c.scale, alpha(surface, veil), if (kind == .dropdown) 0.52 else 0.44, clear);
-        menu.blur = @max(menu.blur, theme.glassBlur(14, l) * c.scale);
-        break :blk menu;
-    };
+    if (kind == .modal) {
+        try c.scene.backdropGlassLens(q, radius * c.scale, theme.settingsGlass(p, short, c.scale));
+        try c.border(r, radius, clear, liquidGlassBorder(p), 1 / c.scale);
+        try paintLiquidGlassBevel(c, r, radius, true);
+        return;
+    }
+    // 1:1 with MyGo `liquidDropdownMaterial` / `liquidPopoverMaterial` + `plugins/glass/glass.go`:
+    // translucent tint (0.34 light / 0.38 dark, Graphite 0.40/0.44 * 0.88 shader factor) + crisp
+    // clarity-scaled liquid lens refraction so underlying content visibly shines through menus.
+    const base: f32 = if (p.preset == .graphite)
+        (if (p.dark) @as(f32, 0.44) else 0.40)
+    else if (p.dark)
+        0.38
+    else
+        0.34;
+    const clarity: f32 = if (kind == .dropdown) 0.52 else 0.44;
+    const tint_a = @min(theme.glassTint(base, p.glass_level) * 0.88, 1);
+    var lens = theme.regularGlass(p, short, c.scale, alpha(surface, tint_a), clarity, clear);
+    lens.blur = overlayPaneBlur(short / c.scale, clarity, p.glass_level) * c.scale;
     try c.scene.backdropGlassLens(q, radius * c.scale, lens);
-    try c.border(r, radius, clear, liquidGlassBorder(c.palette), 1 / c.scale);
-    try paintLiquidGlassBevel(c, r, radius, true);
+    try c.border(r, radius, clear, liquidGlassBorder(p), 1 / c.scale);
+    const l = std.math.clamp(p.glass_level, 0, 1);
+    const mult = if (l <= 0.60) l / 0.60 else 1 + 0.18 * (l - 0.60) / 0.40;
+    const sheen_top: f32 = (if (p.dark) @as(f32, 0.055) else 0.28) * 0.65 * mult;
+    const spec_edge: f32 = @min(sheen_top * 2.2, 0.82);
+    try paintGlassOpticalSheen(c, r, radius, alpha(white, sheen_top), alpha(white, spec_edge));
 }
 
 pub fn paintLiquidActivePill(c: *C, r: Rect, radius: f32, alpha_value: f32) !void {

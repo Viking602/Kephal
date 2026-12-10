@@ -870,7 +870,7 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     _ = try g.w.textInput(c, g.id("board.filter"), filter_r, &b.filter, .{ .placeholder = tr(lang, "Filter cards", "筛选卡片") });
     rx = filter_r.x - 10;
 
-    const tab_r = rect(rx - tabs_w, r.y + 10, tabs_w, 29);
+    const tab_r = rect(rx - tabs_w, r.y + 10.5, tabs_w, 29);
     const next = try g.pageSegments(c, g.id("board.tabs"), tab_r, .{ tr(lang, "Kanban", "看板任务"), tr(lang, "GitHub Issues", "GitHub Issues") }, .{ .layout_kanban, .git_pr }, @backingInt(b.tab));
     if (next != @backingInt(b.tab)) {
         b.tab = @fromBackingInt(@intCast(next));
@@ -884,7 +884,7 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     if (b.composing) {
         const key = g.id("board.draft");
         if (b.focus_draft and c.layout.setFocus(key)) b.focus_draft = false;
-        const input = try g.w.textInput(c, key, rect(r.x + 12, r.y + 52, r.w - 181, 32), &b.draft, .{ .placeholder = tr(lang, "Card title", "卡片标题") });
+        const input = try g.w.textInput(c, key, rect(r.x + 12, r.y + 52, @max(60, right - 153 - 6 - (r.x + 12)), 32), &b.draft, .{ .placeholder = tr(lang, "Card title", "卡片标题") });
         const add = try g.button(c, g.id("board.add"), rect(right - 153, r.y + 52, 70, 32), tr(lang, "Add", "添加"), .primary);
         if (try g.button(c, g.id("board.dismiss"), rect(right - 77, r.y + 52, 77, 32), tr(lang, "Cancel", "取消"), .subtle)) b.composing = false;
         const form_x = r.x + 12;
@@ -903,7 +903,7 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         if (!b.composing) c.requestFrame();
         top = 175;
     } else if (b.ai_open) {
-        const ai_in = try g.w.textInput(c, g.id("board.ai.prompt"), rect(r.x + 12, r.y + 52, r.w - 230, 32), &b.ai_prompt, .{
+        const ai_in = try g.w.textInput(c, g.id("board.ai.prompt"), rect(r.x + 12, r.y + 52, @max(60, right - 204 - 6 - (r.x + 12)), 32), &b.ai_prompt, .{
             .placeholder = tr(lang, "Describe goal for AI task breakdown…", "描述目标，由 AI 自动拆解任务卡片…"),
         });
         const prompt_txt = std.mem.trim(u8, b.ai_prompt.text(), " \t\r\n");

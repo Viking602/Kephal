@@ -1,6 +1,7 @@
 const std = @import("std");
 const w = @import("widgets.zig");
 const theme = @import("theme.zig");
+const glass = @import("glass.zig");
 const Rect = w.Rect;
 const rect = w.rect;
 
@@ -20,6 +21,8 @@ pub const ToastItem = struct {
     active: ?*bool = null,
     /// Persistent toasts remain visible until dismissed or cleared (e.g. disconnect banner).
     persistent: bool = false,
+    /// Optional semantic icon override (e.g. `.wifi` for reconnect toast).
+    icon: ?w.IconId = null,
     /// Optional inline action button label (e.g. "Retry" / "重试").
     action_label: []const u8 = "",
     /// Set to true when the user clicks the inline action button.
@@ -132,7 +135,7 @@ fn drawPill(c: *w.UiContext, r: Rect, item: ToastItem, accent: w.Color, icon: w.
     const q = c.pixels(r);
     var shadow = q;
     shadow[1] += 10 * c.scale;
-    try c.scene.shadow(shadow, rad * c.scale, c.palette.shadow, 14 * c.scale, q, false);
+    try c.scene.shadow(shadow, rad * c.scale, glass.liquidGlassShadow(c.palette), 14 * c.scale, q, false);
     const fill = theme.withAlpha(theme.mix(c.palette.panel_opaque, accent, if (c.palette.dark) 0.14 else 0.08), 0.96);
     try c.border(r, rad, fill, theme.withAlpha(accent, if (c.palette.dark) 0.42 else 0.34), 1);
     const badge = rect(r.x + 12, r.y + (r.h - 22) / 2, 22, 22);
@@ -149,7 +152,7 @@ fn drawPill(c: *w.UiContext, r: Rect, item: ToastItem, accent: w.Color, icon: w.
         if (icon == .wifi_off) try c.icon(.refresh, rect(action_r.x + 8, action_r.y + 6.5, 11, 11), accent);
         try c.labelWeight(action_r.inset(.{ .left = if (icon == .wifi_off) 17 else 0 }), item.action_label, 11.5, .semibold, accent, true);
     }
-    if (hot) try c.box(close, 11, c.palette.surface_hover);
+    if (hot) try c.box(close, 11, if (c.palette.dark) theme.rgba(255, 255, 255, 0.12) else theme.rgba(18, 24, 34, 0.06));
     try c.icon(.x, close.inset(.all(5.25)), c.palette.text_muted);
     // Apply enter/exit scale & opacity uniformly across glass, glyphs and shadows.
     c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, scale_val, scale_val, (r.x + r.w * 0.5) * c.scale, (r.y + r.h * 0.5) * c.scale, std.math.clamp(opacity, 0, 1));
@@ -203,7 +206,7 @@ pub fn paint(c: *w.UiContext, viewport: Rect, toasts: []const ToastItem) !void {
             const am = try c.text.measure(item.action_label, .{ .px = 11.5 * c.scale, .weight = .semibold }, 0);
             break :blk @max(52, am.width / c.scale + @as(f32, if (disconnect) 34 else 18));
         } else 0;
-        const width = @min(std.math.clamp(viewport.w - 40, 220, 620), 83 + measured.width / c.scale + (if (action_w > 0) action_w + 10 else 0));
+        const width = @min(std.math.clamp(viewport.w - 40, 220, 620), 87 + measured.width / c.scale + (if (action_w > 0) action_w + 10 else 0));
         const text_width = @max(1, width - 83 - (if (action_w > 0) action_w + 10 else 0));
         const wrapped = try c.text.measure(item.text, .{ .px = 12.5 * c.scale, .weight = w.numericWeight(580) }, text_width * c.scale);
         const height = @max(38, @as(f32, @floatFromInt(wrapped.line_count)) * 12.5 * 1.38 + 16);
@@ -235,12 +238,13 @@ pub fn paint(c: *w.UiContext, viewport: Rect, toasts: []const ToastItem) !void {
                 t.mark = now + leave_ms;
                 t.leave_from = @min(1, pos);
             }
-            const accent, const icon: w.IconId = switch (item.semantic()) {
+            const accent, const default_icon: w.IconId = switch (item.semantic()) {
                 .info => .{ c.palette.accent, .info },
                 .success => .{ c.palette.success, .check_circle },
                 .warning => .{ c.palette.warning, if (disconnect) .wifi_off else .alert_triangle },
                 .err => .{ c.palette.danger, .alert_triangle },
             };
+            const icon = item.icon orelse default_icon;
             const scale_min: f32 = if (t.phase == .leave) 0.955 else 0.95;
             const scale_val: f32 = if (c.scheduler.reduce_motion) 1.0 else scale_min + (1.0 - scale_min) * pos;
             try drawPill(c, r, item, accent, icon, action_r, action_press.hovered, close, press.hovered, pos, scale_val);

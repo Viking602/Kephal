@@ -276,21 +276,47 @@ pub fn project(d: *D) void {
     const prefs = d.prefs.value;
     const transparency = prefs.terminalPercent("BackgroundTransparency");
     d.pane.terminal.font_size = @floatFromInt(style.size);
+    const term_dark = d.c.palette.dark;
+    const raw_bg = prefs.terminalModeColor("Background", term_dark);
+    const raw_fg = prefs.terminalModeColor("Foreground", term_dark);
+    const raw_cur = prefs.terminalModeColor("CursorColor", term_dark);
+    var bg_opt = if (raw_bg) |mc| terminalColor(mc.rgba) else null;
+    var fg_opt = if (raw_fg) |mc| terminalColor(mc.rgba) else null;
+    var cur_opt = if (raw_cur) |mc| terminalColor(mc.rgba) else null;
+    if (!term_dark) {
+        const theme_bg = root.ui.theme.withAlpha(d.c.palette.terminal_bg, 1);
+        const theme_fg = root.ui.theme.withAlpha(d.c.palette.terminal_fg, 1);
+        if (bg_opt) |bg| {
+            if (!raw_bg.?.explicit_mode and fg_opt == null and root.ui.theme.contrastRatio(theme_fg, bg) < 2.5) bg_opt = null;
+        }
+        const eff_bg = root.ui.theme.withAlpha(bg_opt orelse theme_bg, 1);
+        if (fg_opt) |fg| {
+            if (!raw_fg.?.explicit_mode and bg_opt == null and root.ui.theme.contrastRatio(fg, eff_bg) < 2.5) fg_opt = null;
+        }
+        if (cur_opt) |cur| {
+            if (!raw_cur.?.explicit_mode and root.ui.theme.contrastRatio(cur, eff_bg) < 2.2) cur_opt = null;
+        }
+    }
+    var ansi_colors: [16]?root.ui.theme.Color = @splat(null);
+    for (prefs.terminalModeAnsi(term_dark), 0..) |rgb_opt, i| {
+        if (rgb_opt) |rgb| ansi_colors[i] = root.ui.theme.rgb(rgb[0], rgb[1], rgb[2]);
+    }
     d.pane.terminal.appearance = .{
         .bg_transparency = transparency orelse 0,
         .bg_transparency_set = transparency != null,
         .cursor_opacity = prefs.terminalPercent("CursorOpacity") orelse 100,
         .cursor_shape = std.meta.stringToEnum(root.workspace.terminal_view.CursorShapePref, style.cursor) orelse .program,
-        .fg_color = terminalColor(prefs.terminalColor("Foreground")),
-        .bg_color = terminalColor(prefs.terminalColor("Background")),
-        .cursor_color = terminalColor(prefs.terminalColor("CursorColor")),
+        .fg_color = fg_opt,
+        .bg_color = bg_opt,
+        .cursor_color = cur_opt,
+        .ansi = ansi_colors,
     };
     projectCliLabels(d);
     projectTerminalInfo(d);
     if (d.os_fonts.len > 0) {
         view.ui_fonts = d.os_fonts;
         view.code_fonts = d.os_fonts;
-    } else {
+    } else if (d.modal.open) {
         if (d.c.text.familyIndex("Inter") == null) view.ui_fonts = &.{ "", "Segoe UI" };
         if (d.c.text.familyIndex("Cascadia Mono") == null) view.code_fonts = &.{ "", "OpenSI Mono", "Consolas" };
     }
@@ -600,7 +626,10 @@ pub fn drainTerminal(d: *D) !void {
     while (q.take()) |node| {
         defer node.deinit();
         const result = node.outcome.rpc catch |err| {
-            d.notice(@errorName(err));
+            const silent_eof = err == error.Canceled or (d.terminal_ended and err == error.EndOfStream);
+            if (!silent_eof and (!isTransientDaemonError(err) or (d.starter == null and !d.restarting and d.store.connected))) {
+                d.notice(@errorName(err));
+            }
             stopTerminal(d);
             return;
         };
@@ -609,7 +638,18 @@ pub fn drainTerminal(d: *D) !void {
             stopTerminal(d);
             return;
         }
-        const update = try result.decode(struct { frame: ?TerminalFrame = null }, d.a);
+        const update = try result.decode(struct {
+            frame: ?TerminalFrame = null,
+            raw: ?Str = null,
+            seq: i64 = 0,
+            reset: bool = false,
+            ended: bool = false,
+            active: i32 = 0,
+            cwd: Str = "",
+            title: Str = "",
+            location: Str = "",
+            remote_target: Str = "",
+        }, d.a);
         defer update.deinit();
         if (update.value.frame) |f| {
             if (f.Sequence > 0 and f.Sequence <= d.terminal_seq) continue;
@@ -617,6 +657,70 @@ pub fn drainTerminal(d: *D) !void {
             d.terminal_seq = f.Sequence;
             d.terminal_pane = f.Active;
             if (try paintTerminal(d, f) or pane_changed) d.c.requestFrame();
+        } else if (update.value.raw != null or update.value.seq > 0 or update.value.ended) {
+            if (update.value.seq > 0 and update.value.seq <= d.terminal_seq) continue;
+            const pane_changed = d.terminal_pane != update.value.active;
+            if (update.value.seq > 0) d.terminal_seq = update.value.seq;
+            d.terminal_pane = update.value.active;
+            var meta_changed = d.terminal_ended != update.value.ended or d.pane.terminal.exited != update.value.ended;
+            d.terminal_ended = update.value.ended;
+            d.pane.terminal.exited = update.value.ended;
+            var grid_changed = false;
+            if (update.value.reset) {
+                if (try d.pane.terminal.feedChanged("\x1b[2J\x1b[H")) grid_changed = true;
+            }
+            if (update.value.raw) |b64| if (b64.len > 0) {
+                const dec = std.base64.standard.Decoder;
+                if (dec.calcSizeForSlice(b64)) |sz| {
+                    const decoded = try d.a.alloc(u8, sz);
+                    defer d.a.free(decoded);
+                    if (dec.decode(decoded, b64)) |_| {
+                        if (try d.pane.terminal.feedChanged(decoded)) grid_changed = true;
+                    } else |_| {}
+                } else |_| {}
+            };
+            const vt_title = if (d.pane.terminal.grid) |g| meaningfulTerminalTitle(g.title) else "";
+            const live_title = fallback(update.value.title, fallback(vt_title, update.value.location));
+            const live_sub = if (update.value.remote_target.len > 0 and !same(update.value.remote_target, live_title))
+                update.value.remote_target
+            else
+                fallback(update.value.location, update.value.cwd);
+            if (live_sub.len > 0 and (d.pane.terminal.cwd_hint.len == 0 or !same(d.pane.terminal.cwd_hint, live_sub))) {
+                d.pane.terminal.cwd_hint = try d.own(live_sub);
+                meta_changed = true;
+            }
+            if (update.value.remote_target.len > 0 and (d.pane.terminal.host_label.len == 0 or !same(d.pane.terminal.host_label, update.value.remote_target))) {
+                d.pane.terminal.host_label = try d.own(update.value.remote_target);
+                meta_changed = true;
+            }
+            // Immediately reflect live title / SSH host / CWD changes in the active CLI sidebar tab & top header.
+            if (d.terminal_is_cli and d.terminal_target.len > 0) {
+                const live_cwd = if (update.value.remote_target.len > 0 and !same(update.value.remote_target, live_title))
+                    update.value.remote_target
+                else
+                    update.value.cwd;
+                for (@constCast(d.work.cli_tabs)) |*tab| {
+                    if (!same(tab.block_id, d.terminal_target)) continue;
+                    if (live_title.len > 0 and !same(tab.title, live_title)) {
+                        tab.title = try d.own(live_title);
+                        meta_changed = true;
+                    }
+                    if (live_cwd.len > 0 and !same(tab.cwd, live_cwd)) {
+                        tab.cwd = try d.own(live_cwd);
+                        meta_changed = true;
+                    }
+                    break;
+                }
+                for (@constCast(d.studio.tern.panes)) |*pane| {
+                    if (!same(pane.id, d.terminal_target)) continue;
+                    if (live_title.len > 0 and !same(pane.title, live_title)) {
+                        pane.title = try d.own(live_title);
+                        meta_changed = true;
+                    }
+                    break;
+                }
+            }
+            if (meta_changed or grid_changed or pane_changed) d.c.requestFrame();
         }
     }
 }
@@ -717,7 +821,7 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     if (d.catalog.catalog_refresh and d.store.connected and !d.store.refresh_catalog) quotaSubmitted(d);
     if (d.store.connected) {
         if (!prev_connected and d.was_connected) {
-            d.noticeKind(.success, d.work.tr("Reconnected to daemon", "已重新连接后台守护进程"));
+            d.noticeKindIcon(.success, d.work.tr("Reconnected", "已重新连接"), .wifi);
         }
         if (!prev_connected) {
             d.was_connected = true;
@@ -727,14 +831,51 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
         }
     }
     if (revision != d.store.dirty_any) if (d.store.snapshot) |snap| {
-        d.notifications.observeSnapshot(snap.value, d.store.active_thread, d.modal.data.settings.notifications);
+        d.consumePendingNotifiedThread();
+        d.notifications.observeSnapshot(snap.value, .{
+            .active_thread = d.store.active_thread,
+            .zh = d.modal.language() != .en,
+            .window_focused = d.notifications.window_focused,
+            .window_minimized = if (d.window) |wnd| wnd.isMinimized() else false,
+            .settings_open = d.modal.open,
+            .in_chat_mode = d.work.mode == .chat,
+            .cli_mode = d.work.cli_mode,
+            .live_window = d.window != null,
+        }, d.modal.data.settings.notifications);
     };
+    d.modal.data.notification_permission_denied = d.notifications.os_denied;
     return count;
 }
 
 pub fn quotaSubmitted(d: *D) void {
     d.catalog.quota_requests += 1;
     d.work.quotas_loading = true;
+}
+
+pub fn applyCachedProbe(d: *D, bytes: Str) void {
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    var map = parse(p.Map(p.RuntimeInfo), a, bytes) catch {
+        arena.deinit();
+        return;
+    };
+    const runtimes = map.map.values();
+    const health = a.alloc(root.studio.hud_dashboard.Health, runtimes.len) catch {
+        arena.deinit();
+        return;
+    };
+    for (map.map.keys(), runtimes, health) |key, *rt, *dst| {
+        rt.ID = key;
+        dst.* = .{ .runtime = key, .available = rt.Available };
+    }
+    const idx = @backingInt(Slot.probe);
+    if (d.catalog.arenas[idx]) |*old| old.deinit();
+    d.catalog.arenas[idx] = arena;
+    d.studio.hud.health = health;
+    d.catalog.runtimes = runtimes;
+    d.work.runtimes = runtimes;
+    d.modal.data.runtimes = runtimes;
 }
 
 pub fn completion(ctx: ?*anyopaque, node: *const Item) void {
@@ -752,15 +893,55 @@ pub fn completion(ctx: ?*anyopaque, node: *const Item) void {
                 return;
             };
             defer thread.deinit();
+            d.new_perm_mode = "";
+            d.new_service_tier = "";
+            d.new_orchestrator = null;
             var body = msg.params;
             body.ThreadID = thread.value.ID;
             d.send(msg.project, body, false) catch |err| d.notice(@errorName(err));
+            // Matches Go MyGo UI (`5a69be4:internal/ui/actions_session.go:1318-1320`):
+            // trigger non-blocking AI title generation on the first message when enabled!
+            const trimmed_text = std.mem.trim(u8, body.Text, " \t\r\n");
+            if (!d.modal.data.settings.title_generator.disabled and trimmed_text.len > 0) {
+                d.rpc("thread.generate_title", .{
+                    .ThreadID = thread.value.ID,
+                    .Prompt = body.Text,
+                    .ExpectedTitle = thread.value.Title,
+                    .Force = false,
+                }) catch {};
+            }
         }
     }
     consume(d, node) catch |err| d.notice(@errorName(err));
 }
+fn isTransientDaemonError(err: anyerror) bool {
+    return switch (err) {
+        error.FileNotFound,
+        error.ConnectionRefused,
+        error.DaemonUnavailable,
+        error.BrokenPipe,
+        error.ConnectionResetByPeer,
+        error.EndOfStream,
+        error.Canceled,
+        => true,
+        else => false,
+    };
+}
+
+fn isBootstrapRead(method: Str) bool {
+    return same(method, "snapshot") or same(method, "ping") or same(method, "settings.get") or same(method, "probe") or same(method, "providers.quotas");
+}
+
 fn parse(comptime T: type, a: std.mem.Allocator, bytes: Str) !T {
     return std.json.parseFromSliceLeaky(T, a, bytes, p.parse_options);
+}
+
+fn parseListOrWrapped(comptime T: type, comptime Wrapper: type, comptime field: []const u8, a: std.mem.Allocator, bytes: Str) ![]const T {
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] == 'n') return &.{};
+    if (trimmed[0] == '[') return (try parse(?[]const T, a, trimmed)) orelse &.{};
+    const wrapped = try parse(Wrapper, a, trimmed);
+    return @field(wrapped, field) orelse &.{};
 }
 
 pub fn refreshCli(d: *D) !void {
@@ -801,11 +982,22 @@ fn projectCliLabels(d: *D) void {
     d.work.cli_shell_label = fallback(first.shell(d), second.shell(d));
 }
 
+fn meaningfulTerminalTitle(raw: Str) Str {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (t.len == 0) return "";
+    if (same(t, "~") or std.mem.startsWith(u8, t, "~/") or std.mem.startsWith(u8, t, "~\\")) return "";
+    if (t[0] == '/') return "";
+    if (t.len >= 3 and std.ascii.isAlphabetic(t[0]) and t[1] == ':' and (t[2] == '\\' or t[2] == '/')) return "";
+    return t;
+}
+
 const CliRow = struct {
     block_id: Str,
     parent_id: Str = "",
     title: Str = "",
     live_title: Str = "",
+    live_location: Str = "",
+    live_remote_target: Str = "",
     agent_kind: Str = "",
     host_kind: Str = "",
     host_id: Str = "",
@@ -849,7 +1041,11 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
     const tabs = try a.alloc(root.wb.CliTab, rows.len);
     var focused: Str = "";
     for (rows, panes, tabs) |row, *pane, *tab| {
-        const title = fallback(row.live_title, row.title);
+        const title = fallback(row.live_title, fallback(row.live_location, row.title));
+        const cwd = if (row.live_remote_target.len > 0 and !same(row.live_remote_target, title))
+            row.live_remote_target
+        else
+            fallback(row.live_cwd, row.cwd);
         pane.* = .{ .id = row.block_id, .title = title, .parent_id = row.parent_id, .runtime = row.agent_kind, .status = if (row.exited != null) .exited else if (row.live) .running else .idle };
         tab.* = .{
             .block_id = row.block_id,
@@ -858,7 +1054,7 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
             .host_kind = fallback(row.host_kind, row.host_id),
             .host_label = row.host_label,
             .shell_label = row.shell_label,
-            .cwd = fallback(row.live_cwd, row.cwd),
+            .cwd = cwd,
             .project_id = row.project_id,
             .live = row.live,
             .exited = row.exited != null,
@@ -967,6 +1163,10 @@ fn consume(d: *D, node: *const Item) !void {
             showUpdateHint(d);
             return;
         }
+        if (same(method, "computer.list_tools")) return;
+        if (same(method, "thread.generate_title")) {
+            if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
+        }
         if (same(method, "codex.quota.reset")) {
             m.codex_reset_busy = false;
             m.codex_reset_error = @errorName(err);
@@ -975,12 +1175,20 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "shutdown")) d.restarting = false;
         if (attach) stopTerminal(d);
         if (cli_mutation) try refreshCli(d);
+        if (isTransientDaemonError(err)) {
+            if (same(method, "probe")) m.catalog_refresh = true;
+            if (isBootstrapRead(method) or d.starter != null or d.restarting or !d.store.connected) return;
+        }
         return err;
     };
     if (result.response.value.@"error") |err| {
         if (same(method, "updater.check")) {
             showUpdateHint(d);
             return;
+        }
+        if (same(method, "computer.list_tools")) return;
+        if (same(method, "thread.generate_title")) {
+            if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
         }
         if (same(method, "codex.quota.reset")) {
             m.codex_reset_busy = false;
@@ -1014,6 +1222,7 @@ fn consume(d: *D, node: *const Item) !void {
             m.replaceSettingsJson(d.a, try d.a.dupe(u8, bytes));
             d.c.requestFrame();
         }
+        if (d.config.persist) d.bootstrap.updateSettings(d.a, bytes);
         m.settings_ticket = node.ticket;
         if (same(method, "settings.save")) {
             // Settings saves may invalidate the daemon's cached runtime catalogs.
@@ -1023,6 +1232,9 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     if (same(method, "snapshot")) {
+        if (d.config.persist) if (d.store.snapshot) |snap| {
+            if (!snap.value.TimelineDelta) d.bootstrap.updateSnapshot(d.a, d.store.active_thread, bytes);
+        };
         if (m.first_snapshot and d.store.snapshot != null) {
             m.first_snapshot = false;
             if (d.work.cli_mode) try refreshCli(d);
@@ -1044,6 +1256,7 @@ fn consume(d: *D, node: *const Item) !void {
         const t = try parse(p.Thread, a, bytes);
         return d.select(t.ProjectID, t.ID);
     }
+    if (same(method, "thread.generate_title")) return;
     if (same(method, "project.import") or same(method, "project.create") or same(method, "project.clone")) {
         const proj = try parse(p.Project, a, bytes);
         if (proj.ID.len != 0) try d.select(proj.ID, "");
@@ -1120,16 +1333,14 @@ fn consume(d: *D, node: *const Item) !void {
             break :out .magpie;
         }
         if (same(method, "extensions.plugin.badges")) {
-            const v = try parse(struct { badges: ?[]const p.PluginBadge = null }, a, bytes);
-            m.plugin_badges = v.badges orelse &.{};
+            m.plugin_badges = try parseListOrWrapped(p.PluginBadge, struct { badges: ?[]const p.PluginBadge = null }, "badges", a, bytes);
             break :out .plugin_badges;
         }
         if (same(method, "extensions.plugin.logs")) {
             const Req = struct { plugin_id: Str = "" };
             const req: Req = parse(Req, a, node.params_json) catch .{};
-            const v = try parse(struct { logs: ?[]const p.PluginLogEntry = null }, a, bytes);
             m.plugin_logs_id = req.plugin_id;
-            m.plugin_logs = v.logs orelse &.{};
+            m.plugin_logs = try parseListOrWrapped(p.PluginLogEntry, struct { logs: ?[]const p.PluginLogEntry = null }, "logs", a, bytes);
             break :out .plugin_logs;
         }
         if (same(method, "extensions.skill.read")) {
@@ -1193,6 +1404,7 @@ fn consume(d: *D, node: *const Item) !void {
             m.runtimes = runtimes;
             d.work.runtimes = runtimes;
             d.modal.data.runtimes = runtimes;
+            if (d.config.persist and runtimes.len > 0) d.bootstrap.updateProbe(d.a, bytes);
             break :out .probe;
         }
         if (same(method, "tern.config.get") or same(method, "tern.config.save")) {

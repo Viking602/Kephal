@@ -104,7 +104,9 @@ pub fn paint(p: *Pane) !void {
         const save_lbl = if (has_url) s.local("Save & Connect", "保存并连接") else s.local("Save settings", "保存配置");
         const save_icon: w.IconId = if (has_url) .wifi else .save;
         const sw = @min(save_r.w, try l.buttonWidth(c, save_lbl, save_icon));
-        if (connected and try l.glassButton(c, id("relay.disconnect"), rect(save_r.x, save_r.y, 110, 28), s.local("Disconnect", "断开连接"), .wifi_off, true)) {
+        const disc_lbl = s.local("Disconnect", "断开连接");
+        const disc_w = @min(save_r.w * 0.45, try l.buttonWidth(c, disc_lbl, .wifi_off));
+        if (connected and try l.glassButton(c, id("relay.disconnect"), rect(save_r.x, save_r.y + 1, disc_w, 28), disc_lbl, .wifi_off, true)) {
             var disabled = cfg;
             disabled.enabled = false;
             s.relay_enabled_override = false;

@@ -11,6 +11,14 @@ pub const Pointer = struct { at: Point, button: Button };
 pub const Cursor = enum { arrow, hand, ibeam, resize_ns, resize_ew, resize_nwse, resize_nesw };
 pub const CaptionAction = enum { minimize, maximize, close };
 pub const Bounds = struct { x: i32, y: i32, w: i32, h: i32 };
+pub const InitialWindow = struct {
+    width: ?u32 = null,
+    height: ?u32 = null,
+    x: ?i32 = null,
+    y: ?i32 = null,
+    maximized: bool = false,
+    dark: ?bool = null,
+};
 pub const PathKind = enum { file, directory, new_directory };
 pub const TitlebarInsets = struct {
     left: f32 = 0,
@@ -205,11 +213,46 @@ pub fn clipboardReadImagePng(a: std.mem.Allocator, window: ?*Window) !?[]u8 {
     };
 }
 
-pub fn notify(a: std.mem.Allocator, title: []const u8, body: []const u8, mute_sound: bool) !void {
-    return switch (builtin.os.tag) {
-        .windows, .macos, .linux => impl.notify(a, title, body, mute_sound),
+pub const NotifyUrgency = enum(u8) {
+    normal = 0,
+    critical = 1,
+};
+
+pub const NotifyOutcome = enum(u8) {
+    ok = 0,
+    denied = 1,
+    unavailable = 2,
+};
+
+pub const NotifySpec = struct {
+    id: []const u8 = "",
+    title: []const u8,
+    subtitle: []const u8 = "",
+    body: []const u8,
+    group: []const u8 = "",
+    urgency: NotifyUrgency = .normal,
+    silent: bool = false,
+};
+
+pub const NotifyOutcomeFn = *const fn (?*anyopaque, u64, NotifyOutcome) void;
+pub const NotifyClickFn = *const fn (?*anyopaque, []const u8) void;
+
+pub fn setNotificationHandlers(window: ?*Window, ctx: ?*anyopaque, on_outcome: ?NotifyOutcomeFn, on_click: ?NotifyClickFn) void {
+    switch (builtin.os.tag) {
+        .windows, .macos, .linux => impl.setNotificationHandlers(window, ctx, on_outcome, on_click),
         else => {},
-    };
+    }
+}
+
+pub fn notifyAsync(a: std.mem.Allocator, spec: NotifySpec, tag: u64) void {
+    switch (builtin.os.tag) {
+        .windows, .macos, .linux => impl.notifyAsync(a, spec, tag),
+        else => {},
+    }
+}
+
+pub fn notify(a: std.mem.Allocator, title: []const u8, body: []const u8, mute_sound: bool) !void {
+    notifyAsync(a, .{ .title = title, .body = body, .silent = mute_sound }, 0);
 }
 
 pub fn windowsDirectory(a: std.mem.Allocator) ?[]u8 {

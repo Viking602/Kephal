@@ -85,7 +85,11 @@ fn hostTile(f: *m.Frame, r: w.Rect, opt: Host, active: bool, probed: bool) !bool
     const custom = m.equal(opt.id, "custom");
     const enabled = builtin or custom or opt.available;
     const input = try c.control(m.keyed(m.id("cli.host"), opt.id), r, enabled);
-    try l.choiceSurface(c, r, input, active);
+    if (!active) {
+        try l.choiceSurface(c, r, input, false);
+    } else if (input.focused and c.focus_visible) {
+        try c.border(r, 10, @splat(0), c.palette.focus, 1 / c.scale);
+    }
     const status = if (builtin) s.local("Built-in", "内置") else if (custom) s.local("Custom", "自定义") else if (opt.available) s.local("Detected", "已检测") else if (probed) s.local("Missing", "未安装") else s.local("Unprobed", "未检测");
     const box = r.inset(.symmetric(13, 11));
     const measured_st = try c.text.measure(status, .{ .px = 10 * c.scale, .weight = w.numericWeight(580) }, 0);
@@ -107,7 +111,11 @@ fn shellTile(f: *m.Frame, r: w.Rect, opt: Shell, active: bool, probed: bool) !bo
     const custom = m.equal(opt.id, "custom");
     const enabled = opt.available or m.equal(opt.id, "auto") or custom;
     const input = try c.control(m.keyed(m.id("cli.shell"), opt.id), r, enabled);
-    try l.choiceSurface(c, r, input, active);
+    if (!active) {
+        try l.choiceSurface(c, r, input, false);
+    } else if (input.focused and c.focus_visible) {
+        try c.border(r, 10, @splat(0), c.palette.focus, 1 / c.scale);
+    }
     try c.box(rect(r.x + 10, r.y + r.h / 2 - 3, 6, 6), 3, if (enabled) c.palette.success else c.palette.text_subtle);
     const missing_width: f32 = if (enabled) 0 else if (s.language() == .en) 65 else 45;
     try c.labelWeight(rect(r.x + 23, r.y, r.w - 31 - missing_width, r.h), name(s, opt), 13, .medium, if (enabled or active) c.palette.text else c.palette.text_muted, false);
@@ -178,20 +186,56 @@ pub fn paint(p: *l.Pane) !void {
     var cfg = try configWithDrafts(f);
     cfg.host = selection(hosts, m.fallback(cfg.host, "builtin"), &s.pending_host);
     cfg.shell = selection(shells, m.fallback(cfg.shell, "auto"), &s.pending_shell);
+    const sub_mem = try f.c.memory(m.id("cli.subpage.fade"));
+    const sub_sel: usize = @intFromBool(s.terminal_appearance_open);
+    if (!sub_mem.flag) {
+        sub_mem.flag = true;
+        sub_mem.index = sub_sel;
+        sub_mem.tween = .init(1, 1, 0, .softEase);
+    } else if (sub_mem.index != sub_sel) {
+        sub_mem.index = sub_sel;
+        sub_mem.tween = .init(0, 1, 0.20, .softEase);
+    }
+    const sub_tw = &sub_mem.tween.?;
+    if (f.c.scheduler.reduce_motion or f.c.instant_transition) sub_tw.snap() else if (!f.c.paused() and sub_tw.step(f.c.dt)) f.c.animate();
+    const sub_op: f32 = @floatCast(sub_tw.value);
+    const sub_first = f.c.scene.items.items.len;
+    const sub_clips = f.c.scene.clips.items.len;
+    defer if (sub_op < 0.999) f.c.scene.applyPoseAndOpacity(sub_first, sub_clips, 0, 0, 1, 1, 0, 0, sub_op);
     if (s.terminal_appearance_open) return terminal.paint(p);
     try p.section(s.local("Managed terminal program", "托管启动终端程序"));
     const hc: usize = if (f.c.viewport.w < 840) 1 else if (p.body.w >= 940) 4 else if (p.body.w >= 720) 3 else 2;
     var row: w.Rect = undefined;
     var host_name = cfg.host;
+    const hosts_first = f.c.scene.items.items.len;
+    var active_host_rel: ?w.Rect = null;
+    var active_host_key: u64 = m.id(cfg.host);
     for (hosts, 0..) |opt, i| {
         if (i % hc == 0) row = p.spacedRow(94, 10);
         const r = l.column(row, i % hc, hc, 10);
-        if (!r.intersect(p.view).isEmpty() and try hostTile(f, r, opt, m.equal(opt.id, cfg.host), scanned_hosts.len != 0)) {
+        var is_sel = m.equal(opt.id, cfg.host);
+        if (!r.intersect(p.view).isEmpty() and try hostTile(f, r, opt, is_sel, scanned_hosts.len != 0)) {
             cfg.host = opt.id;
             s.pending_host = m.id(opt.id);
+            is_sel = true;
             try f.emit(.{ .save_cli_terminal = cfg });
         }
-        if (m.equal(opt.id, cfg.host)) host_name = name(s, opt);
+        if (is_sel) {
+            host_name = name(s, opt);
+            active_host_rel = rect(r.x - p.body.x, r.y - p.start, r.w, r.h);
+            active_host_key = m.id(opt.id);
+        }
+    }
+    if (active_host_rel) |rel| {
+        var pill = try f.c.elasticPillFor(m.id("cli.host.pill"), active_host_key, rel, true, 0.05, f.c.focus_visible);
+        pill.x += p.body.x;
+        pill.y += p.start;
+        if (!pill.intersect(p.view).isEmpty()) {
+            const before_pill = f.c.scene.items.items.len;
+            try l.choiceSurface(f.c, pill, .{}, true);
+            const slice = f.c.scene.items.items[hosts_first..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - hosts_first);
+        }
     }
     if (m.equal(cfg.host, "tern")) {
         const path = try compactEdit(p, m.id("cli.tern.path"), s.local("Tern executable", "Tern 可执行文件"), cfg.tern_path, "tern");
@@ -206,17 +250,35 @@ pub fn paint(p: *l.Pane) !void {
     const sc: usize = if (f.c.viewport.w < 840) 2 else 3;
     var shell_name = cfg.shell;
     var path: m.Str = "";
+    const shells_first = f.c.scene.items.items.len;
+    var active_shell_rel: ?w.Rect = null;
+    var active_shell_key: u64 = m.id(cfg.shell);
     for (shells, 0..) |opt, i| {
         if (i % sc == 0) row = p.row(38);
         const r = l.column(row, i % sc, sc, 8);
-        if (!r.intersect(p.view).isEmpty() and try shellTile(f, r, opt, m.equal(opt.id, cfg.shell), scanned_shells.len != 0)) {
+        var is_sel = m.equal(opt.id, cfg.shell);
+        if (!r.intersect(p.view).isEmpty() and try shellTile(f, r, opt, is_sel, scanned_shells.len != 0)) {
             cfg.shell = opt.id;
             s.pending_shell = m.id(opt.id);
+            is_sel = true;
             try f.emit(.{ .save_cli_terminal = cfg });
         }
-        if (m.equal(opt.id, cfg.shell)) {
+        if (is_sel) {
             shell_name = name(s, opt);
             path = opt.path;
+            active_shell_rel = rect(r.x - p.body.x, r.y - p.start, r.w, r.h);
+            active_shell_key = m.id(opt.id);
+        }
+    }
+    if (active_shell_rel) |rel| {
+        var pill = try f.c.elasticPillFor(m.id("cli.shell.pill"), active_shell_key, rel, true, 0.06, f.c.focus_visible);
+        pill.x += p.body.x;
+        pill.y += p.start;
+        if (!pill.intersect(p.view).isEmpty()) {
+            const before_pill = f.c.scene.items.items.len;
+            try l.choiceSurface(f.c, pill, .{}, true);
+            const slice = f.c.scene.items.items[shells_first..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - shells_first);
         }
     }
     if (m.equal(cfg.shell, "custom")) {

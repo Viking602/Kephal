@@ -6,6 +6,7 @@ DEV_MODE=0
 BUILD_DMG=1
 DMG_OUT=""
 APP_DIR=""
+TARGET_ARCH="${KEPHAL_ARCH:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -16,6 +17,10 @@ while [[ $# -gt 0 ]]; do
     --no-dmg)
       BUILD_DMG=0
       shift
+      ;;
+    --arch)
+      TARGET_ARCH="${2:-}"
+      shift 2
       ;;
     --dmg)
       DMG_OUT="${2:-}"
@@ -37,19 +42,59 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -z "$TARGET_ARCH" ]]; then
+  case "$(uname -m)" in
+    arm64|aarch64) TARGET_ARCH="arm64" ;;
+    x86_64|amd64) TARGET_ARCH="amd64" ;;
+    *) echo "Unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
+  esac
+fi
+
+case "$TARGET_ARCH" in
+  arm64|aarch64)
+    TARGET_ARCH="arm64"
+    ZIG_ARCH="aarch64"
+    CEF_PLATFORM="macosarm64"
+    CEF_SHA1="63faae7ccd6a497430c06d26b17c4cac20dca387"
+    ;;
+  amd64|x86_64)
+    TARGET_ARCH="amd64"
+    ZIG_ARCH="x86_64"
+    CEF_PLATFORM="macosx64"
+    CEF_SHA1="49f270a76788af4ff8d5d6de05b1adf22377108c"
+    ;;
+  *)
+    echo "Unsupported macOS architecture: $TARGET_ARCH" >&2
+    exit 1
+    ;;
+esac
+
+HOST_ARCH="$(uname -m)"
+HOST_ZIG_TARGET=""
+case "$HOST_ARCH" in
+  arm64|aarch64) HOST_ZIG_TARGET="aarch64-macos" ;;
+  x86_64|amd64) HOST_ZIG_TARGET="x86_64-macos" ;;
+esac
+ZIG_TARGET="${ZIG_ARCH}-macos"
+ZIG_TARGET_FLAGS=()
+if [[ "$ZIG_TARGET" != "$HOST_ZIG_TARGET" ]]; then
+  ZIG_TARGET_FLAGS=("-Dtarget=${ZIG_TARGET}")
+fi
+
 if [[ "$DEV_MODE" -eq 1 ]]; then
   BIN_NAME="kephal-dev"
-  DISPLAY_NAME="Kephal Dev"
+  DISPLAY_NAME="Kephal Zig Dev"
   DMG_PREFIX="Kephal-Dev"
   BUNDLE_ID="dev.kephal.desktop.dev"
-  BUILD_ARGS=(-tags dev)
+  DAEMON_FLAGS=(-Ddev=true)
 else
   BIN_NAME="kephal"
   DISPLAY_NAME="Kephal"
   DMG_PREFIX="Kephal"
   BUNDLE_ID="dev.kephal.desktop"
-  BUILD_ARGS=()
+  DAEMON_FLAGS=()
 fi
+
 APP_DIR="${APP_DIR:-$ROOT/bin/$DISPLAY_NAME.app}"
 [[ "$APP_DIR" == /* ]] || APP_DIR="$PWD/$APP_DIR"
 CONTENTS="$APP_DIR/Contents"
@@ -64,42 +109,25 @@ fi
 
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
-TARGET_ARCH="$(cd "$ROOT/backend" && GOTOOLCHAIN=auto go env GOARCH)"
-case "$TARGET_ARCH" in
-  arm64) zig_arch=aarch64 ;;
-  amd64) zig_arch=x86_64 ;;
-  *) echo "Unsupported macOS architecture: $TARGET_ARCH" >&2; exit 1 ;;
-esac
-KEPHAL_ZIG_TARGET="$zig_arch-macos" /bin/sh "$ROOT/scripts/build-gui-macos.sh" --gui-only "$MACOS_DIR"
+# 1. Build pure-Zig Vulkan/Metal GUI
+KEPHAL_ZIG_TARGET="$ZIG_TARGET" /bin/sh "$ROOT/scripts/build-gui-macos.sh" --gui-only "$MACOS_DIR"
 
+# 2. Build pure-Zig Daemon + CLI + MCP unified binary
+rm -f "$MACOS_DIR/kephal-browser-engine"
 (
-  cd "$ROOT/backend"
-  GOTOOLCHAIN=auto go build -trimpath ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} -o "$MACOS_DIR/$BIN_NAME" ./cmd/kephal
+  cd "$ROOT/daemon"
+  "${ZIG:-zig}" build -Doptimize=ReleaseFast ${DAEMON_FLAGS[@]+"${DAEMON_FLAGS[@]}"} ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
+  cp -f "zig-out/bin/$BIN_NAME" "$MACOS_DIR/$BIN_NAME"
 )
+chmod 0755 "$MACOS_DIR/$BIN_NAME"
 
-# Bundle the built-in browser runtime (Kephal Browser Engine.app + Spotify CEF 158) inside
-# Contents/Helpers so the built-in browser works out of the box immediately after install
-# without asking the user to download a browser runtime.
+# 3. Bundle the pure-Zig CEF 158 browser engine + Spotify CEF framework inside Contents/Helpers
 BUNDLED_HELPERS=()
 if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
   CEF_FULL_VERSION="158.0.6+g23f1736+chromium-158.0.8127.89"
   CHROMIUM_BUILD="158.0.8127.89"
-  ENGINE_REV="$(sed -n 's/^const EngineRevision = \([0-9]*\)/\1/p' "$ROOT/backend/internal/browser/protocol.go")"
+  ENGINE_REV="$(sed -n 's/^pub const engine_revision: u32 = \([0-9]*\);/\1/p' "$ROOT/browser-engine/src/wire.zig")"
   ENGINE_VER="${CHROMIUM_BUILD}.${ENGINE_REV:-1}"
-  case "$TARGET_ARCH" in
-    arm64)
-      CEF_PLATFORM="macosarm64"
-      CEF_SHA1="63faae7ccd6a497430c06d26b17c4cac20dca387"
-      ;;
-    amd64)
-      CEF_PLATFORM="macosx64"
-      CEF_SHA1="49f270a76788af4ff8d5d6de05b1adf22377108c"
-      ;;
-    *)
-      echo "error: unsupported macOS arch for CEF: $TARGET_ARCH" >&2
-      exit 1
-      ;;
-  esac
 
   CEF_CACHE_DIR="$HOME/Library/Caches/kephal/cef/${CEF_FULL_VERSION}/${CEF_PLATFORM}"
   CEF_FW_CACHE="$CEF_CACHE_DIR/Chromium Embedded Framework.framework"
@@ -139,14 +167,13 @@ if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
   BR_APP="$HELPERS_DIR/Kephal Browser Engine.app"
   mkdir -p "$BR_APP/Contents/MacOS" "$BR_APP/Contents/Frameworks" "$BR_APP/Contents/Resources"
 
-  TMP_HELPER_BIN="$(mktemp "${TMPDIR:-/tmp}/kephal-browser-helper.XXXXXX")"
   (
-    cd "$ROOT/sidecar/browser-engine"
-    CGO_ENABLED=0 GOTOOLCHAIN=auto GOOS=darwin GOARCH="$TARGET_ARCH" \
-      go build -trimpath -ldflags '-s -w' -o "$BR_APP/Contents/MacOS/kephal-browser-engine" ./cmd/kephal-browser-engine
-    CGO_ENABLED=0 GOTOOLCHAIN=auto GOOS=darwin GOARCH="$TARGET_ARCH" \
-      go build -trimpath -ldflags '-s -w' -o "$TMP_HELPER_BIN" ./cmd/kephal-browser-engine-helper
+    cd "$ROOT/browser-engine"
+    "${ZIG:-zig}" build -Doptimize=ReleaseFast ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
   )
+  cp -f "$ROOT/browser-engine/zig-out/bin/kephal-browser-engine" "$BR_APP/Contents/MacOS/kephal-browser-engine"
+  chmod 0755 "$BR_APP/Contents/MacOS/kephal-browser-engine"
+  HELPER_BIN="$ROOT/browser-engine/zig-out/bin/kephal-browser-engine-helper"
 
   cat > "$BR_APP/Contents/Info.plist" <<BRPLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -161,6 +188,7 @@ if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
 </dict></plist>
 BRPLIST
 
+  rm -rf "$BR_APP/Contents/Frameworks/Chromium Embedded Framework.framework"
   cp -cR "$CEF_FW_CACHE" "$BR_APP/Contents/Frameworks/" 2>/dev/null || cp -R "$CEF_FW_CACHE" "$BR_APP/Contents/Frameworks/"
   for PAIR in ":helper" " (GPU):helper.gpu" " (Renderer):helper.renderer" " (Plugin):helper.plugin" " (Alerts):helper.alerts"; do
     SUFFIX="${PAIR%%:*}"
@@ -168,7 +196,7 @@ BRPLIST
     HNAME="Kephal Browser Engine Helper${SUFFIX}"
     HAPP="$BR_APP/Contents/Frameworks/${HNAME}.app"
     mkdir -p "$HAPP/Contents/MacOS"
-    cp -f "$TMP_HELPER_BIN" "$HAPP/Contents/MacOS/$HNAME"
+    cp -f "$HELPER_BIN" "$HAPP/Contents/MacOS/$HNAME"
     chmod 0755 "$HAPP/Contents/MacOS/$HNAME"
     cat > "$HAPP/Contents/Info.plist" <<HPLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -183,7 +211,7 @@ BRPLIST
 HPLIST
     BUNDLED_HELPERS+=("$HAPP")
   done
-  rm -f "$TMP_HELPER_BIN" "$BR_APP/engine.json"
+  rm -f "$BR_APP/engine.json"
   cat > "$BR_APP/Contents/Resources/engine.json" <<ENGJSON
 {
   "version": "${ENGINE_VER}",
@@ -194,7 +222,7 @@ ENGJSON
   xattr -dr com.apple.quarantine "$BR_APP" >/dev/null 2>&1 || true
 fi
 
-cp "$ICNS_SRC" "$RES_DIR/kephal.icns"
+cp -f "$ICNS_SRC" "$RES_DIR/kephal.icns"
 
 cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -218,7 +246,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.2.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>LSMinimumSystemVersion</key>
@@ -234,7 +262,6 @@ if command -v codesign >/dev/null 2>&1; then
   SIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")
   USE_HARDENED_RUNTIME=0
   if [[ "$SIGN_IDENTITY" != "-" ]]; then
-    # Developer ID distribution & notarization require Hardened Runtime + secure timestamp.
     if [[ "${KEPHAL_HARDENED_RUNTIME:-}" == "1" ]] || [[ "$SIGN_IDENTITY" == *"Developer ID Application"* ]]; then
       USE_HARDENED_RUNTIME=1
       SIGN_FLAGS+=(--options runtime --timestamp)
@@ -303,14 +330,11 @@ HENTPLIST
   codesign "${SIGN_FLAGS[@]}" ${MAIN_ENT_FLAGS[@]+"${MAIN_ENT_FLAGS[@]}"} "$APP_DIR" >/dev/null
 fi
 
-# Refresh macOS LaunchServices / Finder icon cache for this bundle.
 touch "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "Built $APP_DIR"
 
-# Package a self-contained macOS .dmg installer containing Kephal.app (with the
-# bundled CEF browser engine inside Contents/Helpers) and an /Applications symlink.
 if [[ "$BUILD_DMG" -eq 1 ]]; then
   if ! command -v hdiutil >/dev/null 2>&1; then
     echo "error: hdiutil is required to build a macOS .dmg image" >&2

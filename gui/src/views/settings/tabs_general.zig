@@ -164,13 +164,19 @@ fn notifications(p: *Pane) !void {
     const s = f.s;
     const cfg = &s.data.notifications;
     try p.section(s.local("Desktop notifications", "桌面通知"));
-    const row = try p.flatRow(s.local("Enable desktop notifications", "启用桌面通知"), s.local("Receive task updates while working elsewhere.", "在后台或其他会话中接收任务通知。"), if (cfg.disable_all) 44 else 188, 28, !cfg.disable_all);
+    const row = try p.flatRow(
+        s.local("Enable desktop notifications", "启用桌面通知"),
+        s.local("Notify via system notifications when Agent tasks complete, wait for input, or hit errors while Kephal is in the background or on another session.", "当 Kephal 处于后台或正在查看其他会话时，通过系统通知提醒 Agent 任务完成、等待输入或执行出错。"),
+        if (cfg.disable_all) 44 else 188,
+        28,
+        !cfg.disable_all or s.data.notification_permission_denied,
+    );
     if (!cfg.disable_all and try l.settingsGlassButton(f.c, id("notify.test"), row.inset(.{ .right = 56 }), s.local("Send test", "发送测试"), .bell_ring, true)) try f.emit(.test_notification);
     if (try p.toggleAt(id("notify.enabled"), row, !cfg.disable_all)) |v| {
         cfg.disable_all = !v;
         try f.emit(.{ .set_notifications = cfg.* });
     }
-    if (s.data.notification_permission_denied) try l.banner(p, s.local("Desktop notifications are disabled in system settings.", "系统设置已禁用桌面通知。"), .warning);
+    if (s.data.notification_permission_denied) try l.banner(p, s.local("System notifications are disabled for Kephal in OS settings. Task status still displays normally inside Kephal.", "操作系统已禁用 Kephal 的系统通知权限，任务状态仍会在 Kephal 界面中正常显示。"), .warning);
     const fraction = try f.c.tween(id("notify.disclosure"), if (cfg.disable_all) 0 else 1, if (cfg.disable_all) 0.19 else 0.24, if (cfg.disable_all) .easeInOut else .disclosureOpen);
     if (fraction <= 0) return;
     const start = p.y;
@@ -455,7 +461,7 @@ fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob) !void {
                 .font = .{ .px = 12.5 },
             });
             const trimmed = std.mem.trim(u8, draft.text(), " \t\r\n");
-            const clicked = try l.glassButton(c, m.keyed(id("runtime.auth.submit"), key), rect(r.right() - btn_w, r.y + 2, btn_w, 28), s.local("Submit", "提交"), .arrow_right, trimmed.len > 0);
+            const clicked = try l.glassButton(c, m.keyed(id("runtime.auth.submit"), key), rect(r.right() - btn_w, r.y, btn_w, 32), s.local("Submit", "提交"), .arrow_right, trimmed.len > 0);
             if ((res.submitted or clicked) and trimmed.len > 0) {
                 const payload = try c.temp().dupe(u8, trimmed);
                 try draft.setText("");
@@ -598,6 +604,29 @@ fn agents(p: *Pane) !void {
             c.requestFrame();
         }
     }
+    var active_card_tile: ?w.Rect = null;
+    for (cards) |maybe_card| {
+        const card = maybe_card orelse continue;
+        const selected = s.runtime_index == card.ridx;
+        if (selected) {
+            active_card_tile = card.tile;
+        } else {
+            const card_id = w.childId(id("agents"), card.ridx);
+            const ht = try c.tween(w.childId(card_id, 777), if (card.input.hovered) 1.0 else 0.0, 0.15, .softEase);
+            try l.glassCard(c, card.tile);
+            if (ht > 0.005) try l.hoverGlassAlpha(c, card.tile, 12, ht);
+        }
+    }
+    if (active_card_tile) |sel_tile| {
+        const rel = rect(sel_tile.x - p.body.x, sel_tile.y - p.start, sel_tile.w, sel_tile.h);
+        var pill_r = try c.elasticPillFor(id("agents.strip.pill"), s.runtime_index, rel, true, 0.06, c.focus_visible);
+        pill_r.x += p.body.x;
+        pill_r.y += p.start;
+        if (!pill_r.intersect(p.view).isEmpty()) {
+            try ui.glass.paintLiquidActivePill(c, pill_r, 12, 1);
+            try c.border(pill_r, 12, @splat(0), ui.theme.withAlpha(pal.accent, 0.28), 1 / c.scale);
+        }
+    }
     for (cards) |maybe_card| {
         const card = maybe_card orelse continue;
         const ridx = card.ridx;
@@ -609,16 +638,6 @@ fn agents(p: *Pane) !void {
         const job = findInstallJob(&s.data, key);
         const job_running = if (job) |j| m.equal(j.state, "running") else false;
         const selected = s.runtime_index == ridx;
-
-        const card_id = w.childId(id("agents"), ridx);
-        const ht = try c.tween(w.childId(card_id, 777), if (!selected and input.hovered) 1.0 else 0.0, 0.15, .softEase);
-        if (selected) {
-            try ui.glass.paintLiquidActivePill(c, tile, 12, 1);
-            try c.border(tile, 12, @splat(0), ui.theme.withAlpha(pal.accent, 0.28), 1 / c.scale);
-        } else {
-            try l.glassCard(c, tile);
-            if (ht > 0.005) try l.hoverGlassAlpha(c, tile, 12, ht);
-        }
         if (input.focused and c.focus_visible) try c.border(tile, 12, @splat(0), pal.focus, 1 / c.scale);
 
         // Brand rounded square tile (26x26)
@@ -1012,11 +1031,11 @@ fn agents(p: *Pane) !void {
             .font = .{ .px = 12, .mono = true },
         });
         const browse_x = exe_area.x + input_w + 8;
-        if (try l.glassButton(c, m.keyed(id("runtime.browse"), key), rect(browse_x, exe_area.y + 1, bw_browse, 28), browse_lbl, .folder_open, true)) {
+        if (try l.glassButton(c, m.keyed(id("runtime.browse"), key), rect(browse_x, exe_area.y, bw_browse, 30), browse_lbl, .folder_open, true)) {
             try f.emit(.{ .runtime_browse_executable = key });
         }
         if (has_exe) {
-            const clr_r = rect(exe_area.right() - 28, exe_area.y + 1, 28, 28);
+            const clr_r = rect(exe_area.right() - 30, exe_area.y, 30, 30);
             if ((try w.iconButton(c, m.keyed(id("runtime.exe.clear"), key), clr_r, .rotate_ccw, .{})).clicked) {
                 try exe_ed.setText("");
                 c.requestFrame();
@@ -1075,7 +1094,7 @@ fn agents(p: *Pane) !void {
             const field_w = @max(40, (er.w - del_w - 12) / 2);
             _ = try w.textInput(c, k_id, rect(er.x, er.y, field_w, 30), k_ed, .{ .placeholder = "KEY", .font = .{ .px = 12, .mono = true } });
             _ = try w.textInput(c, v_id, rect(er.x + field_w + 6, er.y, field_w, 30), v_ed, .{ .placeholder = "VALUE", .font = .{ .px = 12, .mono = true } });
-            if ((try w.iconButton(c, w.childId(m.keyed(id("runtime.env.rm"), key), ei), rect(er.right() - del_w, er.y + 1, del_w, 28), .trash, .{})).clicked) {
+            if ((try w.iconButton(c, w.childId(m.keyed(id("runtime.env.rm"), key), ei), rect(er.right() - del_w, er.y, del_w, 30), .trash, .{})).clicked) {
                 remove_idx = ei;
             }
         }
@@ -1317,13 +1336,19 @@ fn appIcon(f: *m.Frame, r: w.Rect) !void {
     const brand = rich.kephal_brand;
     const c = f.c;
     const pal = c.palette;
-    const acc = rgbBytes(pal.accent);
+    const brand_col = if (pal.preset == .spring_missive)
+        (if (pal.dark) pal.primary else pal.primary_fill)
+    else if (pal.primary_fill[3] > 0)
+        pal.primary_fill
+    else if (pal.primary[3] > 0)
+        pal.primary
+    else
+        pal.accent;
+    const acc = rgbBytes(brand_col);
     const bg = rgbBytes(pal.canvas);
+    const bg2 = rgbBytes(pal.bg2);
     const size: u16 = @intFromFloat(@ceil(r.w * c.scale));
-    const tile1 = rgbBytes(if (pal.dark) ui.theme.mix(pal.bg2, ui.theme.hex(0xffffff), 0.14) else ui.theme.hex(0xffffff));
-    const tile2 = rgbBytes(if (pal.dark) ui.theme.mix(ui.theme.mix(pal.bg2, pal.accent, 0.12), ui.theme.hex(0xffffff), 0.04) else ui.theme.mix(ui.theme.mix(pal.canvas, pal.accent, 0.08), ui.theme.hex(0), 0.02));
-    const edge = rgbBytes(if (pal.dark) ui.theme.mix(pal.bg2, ui.theme.hex(0xffffff), 0.22) else ui.theme.mix(pal.canvas, ui.theme.hex(0), 0.12));
-    const key = std.hash.Wyhash.hash(m.id("about.icon"), &(@as([2]u8, @bitCast(size)) ++ acc ++ bg ++ edge));
+    const key = std.hash.Wyhash.hash(m.id("about.icon"), &(@as([2]u8, @bitCast(size)) ++ acc ++ bg ++ bg2 ++ [1]u8{@intFromBool(pal.dark)}));
     const s = f.s;
     const engine = @intFromPtr(&c.text);
     if (engine != s.wp_thumb_engine) {
@@ -1331,13 +1356,7 @@ fn appIcon(f: *m.Frame, r: w.Rect) !void {
         s.wp_thumb_cache.clearRetainingCapacity();
     }
     const uv = s.wp_thumb_cache.get(key) orelse blk: {
-        const token = brand.deriveMarkTokens(acc, bg, pal.dark);
-        const markup = try f.fmt("<svg viewBox='-3.2 -3.2 106.4 106.4'><defs><linearGradient id='tile' x1='0' y1='0' x2='0' y2='1'><stop stop-color='#{x}'/><stop offset='1' stop-color='#{x}'/></linearGradient>" ++
-            "<linearGradient id='ribbon' x1='0' y1='1' x2='1' y2='0'><stop stop-color='#{x}'/><stop offset='.5' stop-color='#{x}'/><stop offset='1' stop-color='#{x}'/></linearGradient>" ++
-            "<radialGradient id='glow'><stop stop-color='#{x}' stop-opacity='.45'/><stop offset='1' stop-color='#{x}' stop-opacity='0'/></radialGradient>" ++
-            "<clipPath id='clip'><path d='{s}'/></clipPath></defs><path d='{s}' fill='url(#tile)'/><g clip-path='url(#clip)'><path d='{s}' fill='none' stroke='#fff' stroke-opacity='{s}' stroke-width='3' transform='translate(0 1.2)'/></g><path d='{s}' fill='none' stroke='#{x}' stroke-width='1.35'/>" ++
-            "<g transform='translate(8 28) scale(.84)'><circle cx='52.25' cy='25.41' r='22.10' fill='url(#glow)'/><path d='{s}' fill='url(#ribbon)' fill-rule='evenodd'/><path d='{s}' fill='#{x}'/></g></svg>", .{ &tile1, &tile2, &token.a3, &token.a2, &token.a1, &token.glow, &token.glow, brand.kephalV6SquirclePath, brand.kephalV6SquirclePath, brand.kephalV6SquirclePath, if (pal.dark) ".14" else ".90", brand.kephalV6SquirclePath, &edge, brand.kephalV6LgLoopPath, brand.kephalV6LgStarPath, &token.star });
-        const pixels = try rich.svg.rasterizeRgba(c.temp(), markup, size, size, .{ 255, 255, 255, 255 }, pal.dark);
+        const pixels = try brand.rasterizeAppIcon(c.temp(), size, acc, bg, bg2, pal.dark, false);
         const cached = try c.text.cacheColorRect(size, size, pixels);
         try s.wp_thumb_cache.put(s.allocator, key, cached);
         break :blk cached;
@@ -1358,19 +1377,72 @@ fn about(p: *Pane) !void {
     const downloaded = m.equal(job.status, "downloaded") or job.downloaded_path.len > 0;
 
     try p.section(s.local("Application", "应用程序"));
-    const hero = p.row(64);
-    const icon = rect(hero.x, hero.y + 9, 46, 46);
-    try appIcon(f, icon);
-    const body = hero.inset(.{ .left = 60 });
+    _ = p.spacedRow(12, 0);
     const app_name = "Kephal Desktop";
     const tw = @ceil((try c.text.measure(app_name, .{ .px = 15 * c.scale, .weight = w.numericWeight(650) }, 0)).width / c.scale);
-    try c.labelWeight(rect(body.x, body.y + 8, tw, 24), app_name, 15, w.numericWeight(650), c.palette.text, false);
     const version = m.fallback(check_info.current_version, m.fallback(d.Version, "—"));
     const vw = @ceil((try c.text.measure(version, .{ .px = 11.5 * c.scale, .mono = true }, 0)).width / c.scale) + 12;
-    const pill = rect(body.x + tw + 8, body.y + 10, vw, 20);
-    try c.border(pill, 6, c.palette.code_bg, c.palette.border_subtle, 1);
-    try c.labelStyled(pill, version, .{ .px = 11.5, .weight = w.numericWeight(560), .mono = true, .align_x = .center });
-    try c.label(rect(body.x, body.y + 32, body.w, 20), try f.fmt("{s} · {s}", .{ m.fallback(check_info.channel, "stable"), m.fallback(check_info.platform, @tagName(@import("builtin").os.tag)) }), 11, c.palette.text_muted, false);
+    const check_lbl = s.local("Check for updates", "检查更新");
+    const restart_lbl = if (s.data.restarting) s.tr(.restarting) else s.tr(.restart_backend);
+    const check_width = try l.buttonWidth(c, check_lbl, .refresh);
+    const restart_width = try l.buttonWidth(c, restart_lbl, .refresh);
+    const inline_actions_w = check_width + 8 + restart_width;
+    const inline_actions = p.body.w >= 60 + tw + 8 + vw + 16 + inline_actions_w;
+
+    const hero = p.spacedRow(48, 0);
+    const icon = rect(hero.x, hero.y + (hero.h - 46) / 2, 46, 46);
+    try appIcon(f, icon);
+    const body = rect(hero.x + 60, hero.y, @max(40, hero.w - 60 - (if (inline_actions) inline_actions_w + 12 else 0)), hero.h);
+    try c.labelWeight(rect(body.x, body.y + 4, @min(tw, body.w), 22), app_name, 15, w.numericWeight(650), c.palette.text, false);
+    if (tw + 8 + vw <= body.w) {
+        const pill = rect(body.x + tw + 8, body.y + 5, vw, 20);
+        try c.border(pill, 6, c.palette.code_bg, c.palette.border_subtle, 1);
+        try c.labelStyled(pill, version, .{ .px = 11.5, .weight = w.numericWeight(560), .mono = true, .align_x = .center });
+    }
+    try c.label(rect(body.x, body.y + 26, body.w, 18), try f.fmt("{s} · {s}", .{ m.fallback(check_info.channel, "stable"), m.fallback(check_info.platform, @tagName(@import("builtin").os.tag)) }), 11.5, c.palette.text_muted, false);
+
+    const active_runs = @max(@as(i64, @intCast(s.data.snapshot_active_runs)), d.ActiveRuns) +| @max(0, d.ActiveDAGRuns);
+    const active_terms = @max(0, d.ActiveTerminals);
+    const active_jobs = @max(0, s.data.active_jobs);
+    if (inline_actions) {
+        if (try l.settingsGlassButton(c, id("about.check"), rect(hero.right() - inline_actions_w, hero.y, check_width, hero.h), check_lbl, .refresh, !downloading)) try f.emit(.check_updates);
+        const busy = active_runs > 0 or active_terms > 0 or active_jobs > 0;
+        if (try l.settingsGlassButton(c, id("daemon.restart"), rect(hero.right() - restart_width, hero.y, restart_width, hero.h), restart_lbl, .refresh, !s.data.restarting)) {
+            if (busy) {
+                s.confirm_restart = true;
+                c.requestFrame();
+            } else try f.emit(.restart_backend_daemon);
+        }
+        if (s.confirm_restart) {
+            _ = p.spacedRow(10, 0);
+            const msg = try f.fmt("{s} ({s}: {d}, {s}: {d}, {s}: {d})", .{
+                s.local("Restarting interrupts active work.", "重启会中断运行中的任务和终端。"),
+                s.local("Runs", "任务"),
+                active_runs,
+                s.local("Terminals", "终端"),
+                active_terms,
+                s.local("Jobs", "作业"),
+                active_jobs,
+            });
+            try l.banner(p, msg, .warning);
+            const confirm_row = p.spacedRow(30, 0);
+            if (try l.dangerGlassButton(c, id("restart.confirm"), l.column(confirm_row, 0, 2, 8), s.tr(.restart_now), null, true)) {
+                try f.emit(.restart_backend_daemon);
+                s.confirm_restart = false;
+            }
+            if (try l.glassButton(c, id("restart.cancel"), l.column(confirm_row, 1, 2, 8), s.tr(.cancel), null, true)) {
+                s.confirm_restart = false;
+                c.requestFrame();
+            }
+        }
+    }
+
+    const has_updater_status = upd != null and (check_info.@"error".len > 0 or job.@"error".len > 0 or ready_restart or check_info.update_available or m.equal(check_info.status, "up_to_date"));
+    const has_progress = downloading or downloaded or ready_restart or job.total_bytes > 0;
+    const has_update_actions = check_info.update_available or downloading or downloaded or ready_restart;
+    if (check_info.checked_at.len > 0 or has_updater_status or has_progress or !inline_actions or has_update_actions) {
+        _ = p.spacedRow(10, 0);
+    }
     if (check_info.checked_at.len > 0) try detailPair(p, s.local("Last checked", "上次检查"), check_info.checked_at);
 
     // Live Updater status banner
@@ -1390,7 +1462,7 @@ fn about(p: *Pane) !void {
     }
 
     // Download progress bar + MB + SHA-256 verified badge
-    if (downloading or downloaded or ready_restart or job.total_bytes > 0) {
+    if (has_progress) {
         const prog_r = p.row(44);
         if (!prog_r.intersect(p.view).isEmpty()) {
             const frac: f32 = if (job.total_bytes > 0)
@@ -1410,18 +1482,17 @@ fn about(p: *Pane) !void {
         }
     }
 
-    // Updater + Daemon action buttons
-    const check_lbl = s.local("Check for updates", "检查更新");
-    const restart_lbl = if (s.data.restarting) s.tr(.restarting) else s.tr(.restart_backend);
-    const restart_width = try l.buttonWidth(c, restart_lbl, .refresh);
-    const stacked = p.body.w < restart_width + 8 + try l.buttonWidth(c, check_lbl, .refresh);
-    const actions = p.row(30);
-    if (try l.settingsGlassButton(c, id("about.check"), if (stacked) actions else actions.inset(.{ .right = restart_width + 8 }), check_lbl, .refresh, !downloading)) try f.emit(.check_updates);
-    try restartControls(p, if (stacked) p.row(30) else actions, @max(@as(i64, @intCast(s.data.snapshot_active_runs)), d.ActiveRuns) +| @max(0, d.ActiveDAGRuns), @max(0, d.ActiveTerminals), @max(0, s.data.active_jobs));
+    // Narrow fallback: stack Updater + Daemon action buttons cleanly below hero
+    if (!inline_actions) {
+        const stacked = p.body.w < restart_width + 8 + check_width;
+        const actions = p.spacedRow(30, if (stacked or has_update_actions) @as(f32, 8) else 0);
+        if (try l.settingsGlassButton(c, id("about.check"), if (stacked) actions else actions.inset(.{ .right = restart_width + 8 }), check_lbl, .refresh, !downloading)) try f.emit(.check_updates);
+        try restartControls(p, if (stacked) p.spacedRow(30, if (has_update_actions) @as(f32, 8) else 0) else actions, active_runs, active_terms, active_jobs);
+    }
 
     // Download / Cancel / Open / Reveal / Restart & Install row
-    if (check_info.update_available or downloading or downloaded or ready_restart) {
-        const up_r = p.row(30);
+    if (has_update_actions) {
+        const up_r = p.spacedRow(30, 0);
         if (!up_r.intersect(p.view).isEmpty()) {
             var x = up_r.x;
             if (downloading) {
@@ -1455,13 +1526,19 @@ fn about(p: *Pane) !void {
             }
         }
     }
+    _ = p.spacedRow(12, 0);
 
     // Release notes Markdown viewer
     if (check_info.latest) |rel| if (rel.body.len > 0) {
         const title = try f.fmt("{s} · {s}", .{ s.local("Release notes", "更新日志"), m.fallback(rel.name, m.fallback(rel.tag_name, rel.version)) });
         try p.section(title);
-        if (rel.published_at.len > 0) try detailPair(p, s.local("Published", "发布时间"), rel.published_at);
+        if (rel.published_at.len > 0) {
+            try detailPair(p, s.local("Published", "发布时间"), rel.published_at);
+        } else {
+            _ = p.spacedRow(12, 0);
+        }
         try @import("release_notes.zig").paint(p, rel.body);
+        _ = p.spacedRow(4, 0);
     };
 
     // Update preferences
@@ -1482,10 +1559,16 @@ fn about(p: *Pane) !void {
 
     if (check_info.releases_url.len > 0) {
         try p.section(s.local("Release source", "发布来源"));
-        const r = p.row(32);
+        const card_r = p.spacedRow(32 + 24, 0);
+        const r = rect(card_r.x, card_r.y + 12, card_r.w, 32);
         const source = m.fallback(check_info.repo, check_info.releases_url);
-        try c.labelStyled(r.inset(.{ .right = @min(r.w / 2, 190) }), source, .{ .px = 12, .mono = true, .color = c.palette.text_muted });
-        if (try l.glassButton(c, id("about.source.copy"), rect(r.right() - 170, r.y + 2, 60, 28), s.local("Copy", "复制"), .copy, true)) try l.copyText(f, source);
-        if (try l.glassButton(c, id("about.source.open"), rect(r.right() - 104, r.y + 2, 104, 28), s.local("Release page", "发布页面"), .external_link, true)) try f.emit(.{ .open_url = check_info.releases_url });
+        const copy_lbl = s.local("Copy", "复制");
+        const open_lbl = s.local("Release page", "发布页面");
+        const open_w = try l.buttonWidth(c, open_lbl, .external_link);
+        const copy_w = try l.buttonWidth(c, copy_lbl, .copy);
+        const buttons_w = copy_w + 8 + open_w;
+        try c.labelStyled(r.inset(.{ .right = @min(r.w * 0.55, buttons_w + 12) }), source, .{ .px = 12, .mono = true, .color = c.palette.text_muted });
+        if (try l.glassButton(c, id("about.source.copy"), rect(r.right() - buttons_w, r.y + 2, copy_w, 28), copy_lbl, .copy, true)) try l.copyText(f, source);
+        if (try l.glassButton(c, id("about.source.open"), rect(r.right() - open_w, r.y + 2, open_w, 28), open_lbl, .external_link, true)) try f.emit(.{ .open_url = check_info.releases_url });
     }
 }

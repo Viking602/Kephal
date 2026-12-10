@@ -112,15 +112,16 @@ pub fn accentButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.I
     try c.border(r, 8, fill, edge, 1 / c.scale);
     var body = r.inset(.symmetric(10, 0));
     if (icon) |image| {
-        try c.icon(image, rect(body.x, r.y + (r.h - 12.5) / 2, 12.5, 12.5), ink);
+        const icon_x = if (label.len == 0) r.x + (r.w - 12.5) / 2 else body.x;
+        try c.icon(image, rect(icon_x, r.y + (r.h - 12.5) / 2, 12.5, 12.5), ink);
         body = body.inset(.{ .left = 18 });
     }
-    try c.labelWeight(body, label, 12, w.numericWeight(540), ink, true);
+    if (label.len > 0) try c.labelWeight(body, label, 12, w.numericWeight(540), ink, true);
     return input.clicked;
 }
 pub fn buttonWidth(c: *w.UiContext, label: m.Str, icon: ?w.IconId) !f32 {
     const size = try c.text.measure(label, .{ .px = 12 * c.scale, .weight = w.numericWeight(540) }, 0);
-    return @ceil(size.width / c.scale) + 20 + @as(f32, if (icon != null) 18 else 0);
+    return @ceil(size.width / c.scale) + 24 + @as(f32, if (icon != null) 18 else 0);
 }
 /// Right-align a label-sized button within its slot, keeping its actual hit target compact.
 pub fn settingsGlassButton(c: *w.UiContext, key: u64, area: Rect, label: m.Str, icon: ?w.IconId, enabled: bool) !bool {
@@ -159,7 +160,8 @@ pub fn glassButtonState(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: 
     var body = r.inset(.symmetric(10, 0));
     if (icon) |image| {
         const icon_ink = if (!enabled) pal.text_subtle else ui.theme.mix(pal.icon_muted, pal.accent, hov);
-        const glyph = rect(body.x, r.y + (r.h - 12.5) / 2, 12.5, 12.5);
+        const icon_x = if (label.len == 0) r.x + (r.w - 12.5) / 2 else body.x;
+        const glyph = rect(icon_x, r.y + (r.h - 12.5) / 2, 12.5, 12.5);
         if (loading) {
             const moving = !c.scheduler.reduce_motion and !c.paused();
             const angle: f32 = if (moving) @floatCast(@mod(c.now, 0.85) / 0.85 * (2 * std.math.pi)) else 0;
@@ -168,7 +170,7 @@ pub fn glassButtonState(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: 
         } else try c.icon(image, glyph, icon_ink);
         body = body.inset(.{ .left = 18 });
     }
-    try c.labelWeight(body, label, 12, w.numericWeight(540), if (enabled) pal.text else pal.text_subtle, true);
+    if (label.len > 0) try c.labelWeight(body, label, 12, w.numericWeight(540), if (enabled) pal.text else pal.text_subtle, true);
     return input.clicked;
 }
 pub fn dangerGlassButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, enabled: bool) !bool {
@@ -183,10 +185,11 @@ pub fn dangerGlassButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon:
     try c.border(r, 8, fill, edge, 1 / c.scale);
     var body = r.inset(.symmetric(10, 0));
     if (icon) |image| {
-        try c.icon(image, rect(body.x, r.y + (r.h - 12.5) / 2, 12.5, 12.5), ink);
+        const icon_x = if (label.len == 0) r.x + (r.w - 12.5) / 2 else body.x;
+        try c.icon(image, rect(icon_x, r.y + (r.h - 12.5) / 2, 12.5, 12.5), ink);
         body = body.inset(.{ .left = 18 });
     }
-    try c.labelWeight(body, label, 12, w.numericWeight(540), ink, true);
+    if (label.len > 0) try c.labelWeight(body, label, 12, w.numericWeight(540), ink, true);
     return input.clicked;
 }
 pub const DraftAction = enum { none, reset, save };

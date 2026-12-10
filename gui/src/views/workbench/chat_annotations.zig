@@ -295,7 +295,7 @@ fn quoteListRow(c: *b.C, index: usize, r: b.R) !void {
     if (ann.list_editor == null) ann.list_editor = try Editor.init(f.s.allocator, .{ .multiline = false });
     const ed = &ann.list_editor.?;
     if (!b.same(ed.text(), ann.note)) try ed.setText(ann.note);
-    const input = try w.textInput(c, b.keyId(key, "note"), rect(inner.x, preview.bottom() + 6, inner.w, 26), ed, .{ .placeholder = f.s.tr("Add a note (optional)…", "添加批注说明（可选）…") });
+    const input = try w.textInput(c, b.keyId(key, "note"), rect(inner.x, preview.bottom() + 6, inner.w, 26), ed, .{ .placeholder = f.s.tr("Add a note (optional)…", "添加批注说明（可选）…"), .font = .{ .px = 12 } });
     if (input.changed) {
         try st.updateNote(f.s.allocator, ann.id, ed.text());
         if (st.active_pin_id == ann.id and st.note_editor != null) try st.note_editor.?.setText(ed.text());
@@ -372,10 +372,11 @@ test "quoted comment popup reserves the header and caps the scroll region at 260
 /// Paints the message right-click context menu ("Quote & Annotate", "Copy").
 pub fn paintContextMenu(f: *b.Frame) !void {
     const st = &f.s.timeline.annotations;
-    if (!st.context_open) return;
+    const menu_id = b.id("chat.ann.menu");
+    if (!st.context_open and !w.popoverMounted(f.c, menu_id)) return;
     const choice = try w.contextMenu(
         f.c,
-        b.id("chat.ann.menu"),
+        menu_id,
         st.context_anchor,
         &.{ f.s.tr("Quote & Annotate", "引用并批注"), f.s.tr("Copy", "复制") },
         std.math.maxInt(usize),

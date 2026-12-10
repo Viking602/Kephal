@@ -86,3 +86,164 @@ pub fn rasterizeMarkColor(a: std.mem.Allocator, w: u16, h: u16, accent_rgb: Rgb,
     defer a.free(raw);
     return svg.rasterizeRgba(a, raw, w, h, .{ 255, 255, 255, 255 }, dark);
 }
+
+fn mixRgb(a_rgb: Rgb, b_rgb: Rgb, t: f64) Rgb {
+    var out: Rgb = undefined;
+    for (&out, a_rgb, b_rgb) |*dst, ca, cb| {
+        const v = @as(f64, @floatFromInt(ca)) * (1.0 - t) + @as(f64, @floatFromInt(cb)) * t;
+        dst.* = @intFromFloat(@round(std.math.clamp(v, 0.0, 255.0)));
+    }
+    return out;
+}
+
+pub const TileTokens = struct {
+    tile1: Rgb,
+    tile2: Rgb,
+    stroke: Rgb,
+    hi_opacity: []const u8,
+};
+
+/// Strategy C neutral glass tile derivation matching Kephal Logo v6 across Light & Dark themes.
+pub fn deriveTileTokens(accent: Rgb, bg: Rgb, bg2: Rgb, dark: bool) TileTokens {
+    const white = Rgb{ 255, 255, 255 };
+    const black = Rgb{ 0, 0, 0 };
+    if (dark) {
+        return .{
+            .tile1 = mixRgb(bg2, white, 0.14),
+            .tile2 = mixRgb(mixRgb(bg2, accent, 0.12), white, 0.04),
+            .stroke = mixRgb(bg2, white, 0.22),
+            .hi_opacity = ".14",
+        };
+    }
+    return .{
+        .tile1 = white,
+        .tile2 = mixRgb(mixRgb(bg, accent, 0.08), black, 0.02),
+        .stroke = mixRgb(bg, black, 0.12),
+        .hi_opacity = ".90",
+    };
+}
+
+fn applySoftMacDockShadow(a: std.mem.Allocator, pixels: []u8, size: u16, dark: bool) !void {
+    const dim: usize = size;
+    const total = dim * dim;
+    const dy: usize = @max(1, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(dim)) * 0.014))));
+    const rad: usize = @max(2, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(dim)) * 0.022))));
+
+    const a_buf = try a.alloc(f32, total);
+    defer a.free(a_buf);
+    @memset(a_buf, 0);
+    for (0..dim) |y| {
+        const ty = y + dy;
+        if (ty >= dim) continue;
+        for (0..dim) |x| {
+            a_buf[ty * dim + x] = @as(f32, @floatFromInt(pixels[(y * dim + x) * 4 + 3])) / 255.0;
+        }
+    }
+
+    const tmp = try a.alloc(f32, total);
+    defer a.free(tmp);
+    const win: f32 = @floatFromInt(2 * rad + 1);
+
+    // Three separable box passes closely approximate a smooth continuous Gaussian drop shadow.
+    for (0..3) |_| {
+        for (0..dim) |y| {
+            const row = y * dim;
+            var sum: f32 = 0;
+            const first = a_buf[row];
+            sum += first * @as(f32, @floatFromInt(rad));
+            for (0..@min(dim, rad + 1)) |i| sum += a_buf[row + i];
+            if (rad + 1 > dim) sum += a_buf[row + dim - 1] * @as(f32, @floatFromInt(rad + 1 - dim));
+            for (0..dim) |x| {
+                tmp[row + x] = sum / win;
+                const sub_x = if (x > rad) x - rad else 0;
+                const add_x = @min(dim - 1, x + rad + 1);
+                sum += a_buf[row + add_x] - a_buf[row + sub_x];
+            }
+        }
+        for (0..dim) |x| {
+            var sum: f32 = 0;
+            const first = tmp[x];
+            sum += first * @as(f32, @floatFromInt(rad));
+            for (0..@min(dim, rad + 1)) |j| sum += tmp[j * dim + x];
+            if (rad + 1 > dim) sum += tmp[(dim - 1) * dim + x] * @as(f32, @floatFromInt(rad + 1 - dim));
+            for (0..dim) |y| {
+                a_buf[y * dim + x] = sum / win;
+                const sub_y = if (y > rad) y - rad else 0;
+                const add_y = @min(dim - 1, y + rad + 1);
+                sum += tmp[add_y * dim + x] - tmp[sub_y * dim + x];
+            }
+        }
+    }
+
+    const sh_alpha: f32 = if (dark) 0.34 else 0.22;
+    const sh_r: f32 = if (dark) 0.0 else 10.0;
+    const sh_g: f32 = if (dark) 0.0 else 20.0;
+    const sh_b: f32 = if (dark) 0.0 else 18.0;
+
+    for (0..total) |idx| {
+        const off = idx * 4;
+        const fr: f32 = @floatFromInt(pixels[off + 0]);
+        const fg: f32 = @floatFromInt(pixels[off + 1]);
+        const fb: f32 = @floatFromInt(pixels[off + 2]);
+        const fa: f32 = @as(f32, @floatFromInt(pixels[off + 3])) / 255.0;
+        const ba = std.math.clamp(a_buf[idx] * sh_alpha, 0.0, 1.0);
+        const inv_fa = 1.0 - fa;
+        pixels[off + 0] = @intFromFloat(std.math.clamp(fr + sh_r * ba * inv_fa + 0.5, 0.0, 255.0));
+        pixels[off + 1] = @intFromFloat(std.math.clamp(fg + sh_g * ba * inv_fa + 0.5, 0.0, 255.0));
+        pixels[off + 2] = @intFromFloat(std.math.clamp(fb + sh_b * ba * inv_fa + 0.5, 0.0, 255.0));
+        pixels[off + 3] = @intFromFloat(std.math.clamp((fa + ba * inv_fa) * 255.0 + 0.5, 0.0, 255.0));
+    }
+}
+
+/// Rasterizes the theme-adaptive Strategy C glass-tile application icon as tightly packed
+/// premultiplied RGBA (`size * size * 4`). When `macos_dock` is true, places the squircle inside
+/// Apple's 82.4% HIG Dock safe-zone (`-10.7 -10.7 121.4 121.4`) and composites a soft drop shadow.
+pub fn rasterizeAppIcon(
+    a: std.mem.Allocator,
+    size: u16,
+    accent_rgb: Rgb,
+    bg_rgb: Rgb,
+    bg2_rgb: Rgb,
+    dark: bool,
+    macos_dock: bool,
+) ![]u8 {
+    const tk = deriveMarkTokens(accent_rgb, bg_rgb, dark);
+    const tile = deriveTileTokens(accent_rgb, bg_rgb, bg2_rgb, dark);
+    const view_box = if (macos_dock) "-10.7 -10.7 121.4 121.4" else "-3.2 -3.2 106.4 106.4";
+    const markup = try std.fmt.allocPrint(
+        a,
+        "<svg viewBox='{s}'><defs>" ++
+            "<linearGradient id='tile' x1='0' y1='0' x2='0' y2='1'><stop stop-color='#{x}'/><stop offset='1' stop-color='#{x}'/></linearGradient>" ++
+            "<linearGradient id='ribbon' x1='0' y1='1' x2='1' y2='0'><stop stop-color='#{x}'/><stop offset='.5' stop-color='#{x}'/><stop offset='1' stop-color='#{x}'/></linearGradient>" ++
+            "<radialGradient id='glow'><stop stop-color='#{x}' stop-opacity='.45'/><stop offset='1' stop-color='#{x}' stop-opacity='0'/></radialGradient>" ++
+            "<clipPath id='clip'><path d='{s}'/></clipPath></defs>" ++
+            "<path d='{s}' fill='url(#tile)'/>" ++
+            "<g clip-path='url(#clip)'><path d='{s}' fill='none' stroke='#fff' stroke-opacity='{s}' stroke-width='3' transform='translate(0 1.2)'/></g>" ++
+            "<path d='{s}' fill='none' stroke='#{x}' stroke-width='1.35'/>" ++
+            "<g transform='translate(8 28) scale(.84)'><circle cx='52.25' cy='25.41' r='22.10' fill='url(#glow)'/><path d='{s}' fill='url(#ribbon)' fill-rule='evenodd'/><path d='{s}' fill='#{x}'/></g></svg>",
+        .{
+            view_box,
+            &tile.tile1,
+            &tile.tile2,
+            &tk.a3,
+            &tk.a2,
+            &tk.a1,
+            &tk.glow,
+            &tk.glow,
+            kephalV6SquirclePath,
+            kephalV6SquirclePath,
+            kephalV6SquirclePath,
+            tile.hi_opacity,
+            kephalV6SquirclePath,
+            &tile.stroke,
+            kephalV6LgLoopPath,
+            kephalV6LgStarPath,
+            &tk.star,
+        },
+    );
+    defer a.free(markup);
+    const pixels = try svg.rasterizeRgba(a, markup, size, size, .{ 255, 255, 255, 255 }, dark);
+    errdefer a.free(pixels);
+    if (macos_dock) try applySoftMacDockShadow(a, pixels, size, dark);
+    return pixels;
+}

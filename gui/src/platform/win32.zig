@@ -161,27 +161,140 @@ pub fn revealPath(alloc: std.mem.Allocator, path: []const u8) !void {
 pub fn clipboardReadImagePng(_: std.mem.Allocator, _: ?*Window) !?[]u8 {
     return null;
 }
-pub fn notify(alloc: std.mem.Allocator, title: []const u8, body: []const u8, _: bool) !void {
-    // Non-blocking fallback via PowerShell BurntToast / WinRT notification XML.
-    const clean_title = try alloc.dupe(u8, title);
-    defer alloc.free(clean_title);
-    for (clean_title) |*ch| if (ch.* == '\'' or ch.* == '\n' or ch.* == '\r') {
-        ch.* = ' ';
+const WinSpinLock = struct {
+    locked: std.atomic.Value(bool) = .init(false),
+    fn lock(self: *WinSpinLock) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+    fn unlock(self: *WinSpinLock) void {
+        self.locked.store(false, .release);
+    }
+};
+
+var win_notify_mu: WinSpinLock = .{};
+var win_notify_window: ?*Window = null;
+var win_notify_ctx: ?*anyopaque = null;
+var win_notify_outcome: ?ui.NotifyOutcomeFn = null;
+
+pub fn setNotificationHandlers(window: ?*Window, ctx: ?*anyopaque, on_outcome: ?ui.NotifyOutcomeFn, _: ?ui.NotifyClickFn) void {
+    win_notify_mu.lock();
+    defer win_notify_mu.unlock();
+    win_notify_window = window;
+    win_notify_ctx = ctx;
+    win_notify_outcome = on_outcome;
+}
+
+fn reportWinNotify(tag: u64, outcome: ui.NotifyOutcome) void {
+    win_notify_mu.lock();
+    const cb = win_notify_outcome;
+    const ctx = win_notify_ctx;
+    const wnd = win_notify_window;
+    win_notify_mu.unlock();
+    if (cb) |f| f(ctx, tag, outcome);
+    if (wnd) |win| win.postWake();
+}
+
+const WinNotifyJob = struct {
+    title: []u8,
+    body: []u8,
+    silent: bool,
+    tag: u64,
+};
+
+fn escapePsSingle(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (s) |ch| {
+        if (ch == '\'') {
+            try out.appendSlice(alloc, "''");
+        } else if (ch == '\r' or ch == '\n') {
+            try out.append(alloc, ' ');
+        } else {
+            try out.append(alloc, ch);
+        }
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+fn runWinNotify(job: *WinNotifyJob) void {
+    const alloc = std.heap.c_allocator;
+    defer {
+        alloc.free(job.title);
+        alloc.free(job.body);
+        alloc.destroy(job);
+    }
+    const ok = blk: {
+        const t_esc = escapePsSingle(alloc, job.title) catch break :blk false;
+        defer alloc.free(t_esc);
+        const b_esc = escapePsSingle(alloc, job.body) catch break :blk false;
+        defer alloc.free(b_esc);
+        const audio_xml = if (job.silent) "<audio silent=\"true\"/>" else "";
+        const script = std.fmt.allocPrint(
+            alloc,
+            "$ErrorActionPreference='Stop';" ++
+                "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]|Out-Null;" ++
+                "[Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime]|Out-Null;" ++
+                "$xml=New-Object Windows.Data.Xml.Dom.XmlDocument;" ++
+                "$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\"></text><text id=\"2\"></text></binding></visual>{s}</toast>');" ++
+                "$nodes=$xml.GetElementsByTagName('text');" ++
+                "$nodes.Item(0).AppendChild($xml.CreateTextNode('{s}'))|Out-Null;" ++
+                "$nodes.Item(1).AppendChild($xml.CreateTextNode('{s}'))|Out-Null;" ++
+                "$toast=[Windows.UI.Notifications.ToastNotification]::new($xml);" ++
+                "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Kephal').Show($toast)",
+            .{ audio_xml, t_esc, b_esc },
+        ) catch break :blk false;
+        defer alloc.free(script);
+        const utf16 = std.unicode.utf8ToUtf16LeAlloc(alloc, script) catch break :blk false;
+        defer alloc.free(utf16);
+        const raw_bytes = std.mem.sliceAsBytes(utf16);
+        const enc_len = std.base64.standard.Encoder.calcSize(raw_bytes.len);
+        const encoded = alloc.alloc(u8, enc_len) catch break :blk false;
+        defer alloc.free(encoded);
+        _ = std.base64.standard.Encoder.encode(encoded, raw_bytes);
+        var threaded = std.Io.Threaded.init(alloc, .{});
+        defer threaded.deinit();
+        const res = std.process.run(alloc, threaded.io(), .{
+            .argv = &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded },
+        }) catch break :blk false;
+        defer alloc.free(res.stdout);
+        defer alloc.free(res.stderr);
+        break :blk res.term.success();
     };
-    const clean_body = try alloc.dupe(u8, body);
-    defer alloc.free(clean_body);
-    for (clean_body) |*ch| if (ch.* == '\'' or ch.* == '\n' or ch.* == '\r') {
-        ch.* = ' ';
+    reportWinNotify(job.tag, if (ok) .ok else .unavailable);
+}
+
+pub fn notifyAsync(_: std.mem.Allocator, spec: ui.NotifySpec, tag: u64) void {
+    const alloc = std.heap.c_allocator;
+    const job = alloc.create(WinNotifyJob) catch {
+        reportWinNotify(tag, .unavailable);
+        return;
     };
-    const args = try std.fmt.allocPrint(
-        alloc,
-        "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"Add-Type -AssemblyName System.Windows.Forms; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::Information; $n.Visible=$true; $n.ShowBalloonTip(4000,'{s}','{s}','Info'); Start-Sleep -Milliseconds 4200; $n.Dispose()\"",
-        .{ clean_title, clean_body },
-    );
-    defer alloc.free(args);
-    const wargs = try std.unicode.utf8ToUtf16LeAllocZ(alloc, args);
-    defer alloc.free(wargs);
-    _ = w.ShellExecuteW(null, wide("open"), wide("powershell.exe"), wargs, null, w.SW_HIDE);
+    const title_src = if (spec.title.len > 0) spec.title else "Kephal";
+    const body_owned = if (spec.subtitle.len > 0 and spec.body.len > 0)
+        std.fmt.allocPrint(alloc, "{s} — {s}", .{ spec.subtitle, spec.body }) catch null
+    else if (spec.subtitle.len > 0)
+        alloc.dupe(u8, spec.subtitle) catch null
+    else
+        alloc.dupe(u8, spec.body) catch null;
+    const title_owned = alloc.dupe(u8, title_src) catch null;
+    if (title_owned == null or body_owned == null) {
+        if (title_owned) |t| alloc.free(t);
+        if (body_owned) |b| alloc.free(b);
+        alloc.destroy(job);
+        reportWinNotify(tag, .unavailable);
+        return;
+    }
+    job.* = .{ .title = title_owned.?, .body = body_owned.?, .silent = spec.silent, .tag = tag };
+    const thread = std.Thread.spawn(.{}, runWinNotify, .{job}) catch {
+        alloc.free(job.title);
+        alloc.free(job.body);
+        alloc.destroy(job);
+        reportWinNotify(tag, .unavailable);
+        return;
+    };
+    thread.detach();
 }
 pub fn enumerateFontFamilies(alloc: std.mem.Allocator) ![]const []const u8 {
     const defaults = [_][]const u8{
@@ -218,6 +331,15 @@ pub const Window = struct {
     frame_start: i64 = 0,
     monitor: w.HMONITOR = null,
     appearance_changed: bool = true,
+    in_live_resize: bool = false,
+    app_icon: w.HICON = null,
+
+    pub fn openConfigured(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool, initial: ui.InitialWindow) !void {
+        try self.open(ctx, cb, smoke);
+        if (initial.width) |width| if (initial.height) |height| self.resize(width, height);
+        if (initial.x) |x| if (initial.y) |y| self.setPosition(x, y);
+        if (initial.maximized) self.caption(.maximize);
+    }
 
     pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
         self.* = .{ .context = ctx, .handler = cb };
@@ -259,6 +381,10 @@ pub const Window = struct {
         _ = w.ShowWindow(self.hwnd, if (smoke) w.SW_SHOWNOACTIVATE else w.SW_SHOW);
     }
     pub fn close(self: *Window) void {
+        if (self.app_icon != null) {
+            _ = w.DestroyIcon(self.app_icon);
+            self.app_icon = null;
+        }
         if (self.timer != null) _ = w.CloseHandle(self.timer);
         if (self.hwnd != null) {
             _ = w.SetWindowLongPtrW(self.hwnd, w.GWLP_USERDATA, 0);
@@ -283,6 +409,11 @@ pub const Window = struct {
             .minimize => _ = w.ShowWindow(self.hwnd, w.SW_MINIMIZE),
             .maximize => _ = w.ShowWindow(self.hwnd, if (w.IsZoomed(self.hwnd) != 0) w.SW_RESTORE else w.SW_MAXIMIZE),
         }
+    }
+    pub fn bringToFront(self: *Window) void {
+        if (w.IsIconic(self.hwnd) != 0) _ = w.ShowWindow(self.hwnd, w.SW_RESTORE);
+        _ = w.ShowWindow(self.hwnd, w.SW_SHOW);
+        _ = w.SetForegroundWindow(self.hwnd);
     }
     pub fn titlebarInsets(_: *const Window) ui.TitlebarInsets {
         return .{ .left = 0, .right = 0, .native_window_controls = false };
@@ -316,6 +447,50 @@ pub const Window = struct {
     pub fn setPosition(self: *Window, x: i32, y: i32) void {
         if (w.MonitorFromPoint(.{ .x = x, .y = y }, w.MONITOR_DEFAULTTONULL) != null)
             _ = w.SetWindowPos(self.hwnd, null, x, y, 0, 0, w.SWP_NOSIZE | w.SWP_NOZORDER | w.SWP_NOACTIVATE);
+    }
+    pub fn inLiveResize(self: *const Window) bool {
+        return self.in_live_resize;
+    }
+    pub fn setBackgroundDark(_: *Window, _: bool) void {}
+    pub fn setAppIcon(self: *Window, rgba: []const u8, width: u32, height: u32) void {
+        if (self.hwnd == null or width == 0 or height == 0) return;
+        const count = @as(usize, width) * @as(usize, height);
+        if (rgba.len < count * 4) return;
+        var bi = std.mem.zeroes(w.BITMAPV5HEADER);
+        bi.bV5Size = @sizeOf(w.BITMAPV5HEADER);
+        bi.bV5Width = @intCast(width);
+        bi.bV5Height = -@as(i32, @intCast(height));
+        bi.bV5Planes = 1;
+        bi.bV5BitCount = 32;
+        bi.bV5Compression = w.BI_BITFIELDS;
+        bi.bV5RedMask = 0x00FF0000;
+        bi.bV5GreenMask = 0x0000FF00;
+        bi.bV5BlueMask = 0x000000FF;
+        bi.bV5AlphaMask = 0xFF000000;
+        var bits: ?*anyopaque = null;
+        const hdc = w.GetDC(null);
+        defer _ = w.ReleaseDC(null, hdc);
+        const color_bmp = w.CreateDIBSection(hdc, @ptrCast(&bi), w.DIB_RGB_COLORS, &bits, null, 0);
+        if (color_bmp == null or bits == null) return;
+        defer _ = w.DeleteObject(color_bmp);
+        const dst: [*]u8 = @ptrCast(bits.?);
+        for (0..count) |i| {
+            const o = i * 4;
+            dst[o + 0] = rgba[o + 2];
+            dst[o + 1] = rgba[o + 1];
+            dst[o + 2] = rgba[o + 0];
+            dst[o + 3] = rgba[o + 3];
+        }
+        const mask_bmp = w.CreateBitmap(@intCast(width), @intCast(height), 1, 1, null);
+        if (mask_bmp == null) return;
+        defer _ = w.DeleteObject(mask_bmp);
+        var info = w.ICONINFO{ .fIcon = 1, .xHotspot = 0, .yHotspot = 0, .hbmMask = mask_bmp, .hbmColor = color_bmp };
+        const icon = w.CreateIconIndirect(&info);
+        if (icon == null) return;
+        _ = w.SendMessageW(self.hwnd, w.WM_SETICON, w.ICON_BIG, @intCast(@intFromPtr(icon)));
+        _ = w.SendMessageW(self.hwnd, w.WM_SETICON, w.ICON_SMALL, @intCast(@intFromPtr(icon)));
+        if (self.app_icon != null) _ = w.DestroyIcon(self.app_icon);
+        self.app_icon = icon;
     }
     pub fn refreshRate(self: *const Window) u32 {
         return self.refresh_hz;
@@ -589,7 +764,12 @@ pub const Window = struct {
                 _ = w.SetWindowPos(hwnd, null, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, w.SWP_NOZORDER | w.SWP_NOACTIVATE);
                 self.send(.{ .dpi_change = self.dpi });
             },
-            w.WM_SIZE, w.WM_EXITSIZEMOVE => self.send(.{ .resize = self.size() }),
+            w.WM_ENTERSIZEMOVE => self.in_live_resize = true,
+            w.WM_EXITSIZEMOVE => {
+                self.in_live_resize = false;
+                self.send(.{ .resize = self.size() });
+            },
+            w.WM_SIZE => self.send(.{ .resize = self.size() }),
             w.WM_DISPLAYCHANGE => self.refresh_hz = self.monitorRefreshRate(),
             w.WM_WINDOWPOSCHANGED => {
                 const monitor = w.MonitorFromWindow(hwnd, w.MONITOR_DEFAULTTONEAREST);

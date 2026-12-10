@@ -121,9 +121,112 @@ pub fn clipboardReadImagePng(a: std.mem.Allocator, _: ?*Window) !?[]u8 {
     return null;
 }
 
-pub fn notify(a: std.mem.Allocator, title: []const u8, body: []const u8, _: bool) !void {
-    const out = spawnAndCapture(a, &.{ "notify-send", "-a", "Kephal", title, body }) catch return error.NotifyFailed;
-    a.free(out);
+const LinuxSpinLock = struct {
+    locked: std.atomic.Value(bool) = .init(false),
+    fn lock(self: *LinuxSpinLock) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+    fn unlock(self: *LinuxSpinLock) void {
+        self.locked.store(false, .release);
+    }
+};
+
+var linux_notify_mu: LinuxSpinLock = .{};
+var linux_notify_window: ?*Window = null;
+var linux_notify_ctx: ?*anyopaque = null;
+var linux_notify_outcome: ?ui.NotifyOutcomeFn = null;
+
+pub fn setNotificationHandlers(window: ?*Window, ctx: ?*anyopaque, on_outcome: ?ui.NotifyOutcomeFn, _: ?ui.NotifyClickFn) void {
+    linux_notify_mu.lock();
+    defer linux_notify_mu.unlock();
+    linux_notify_window = window;
+    linux_notify_ctx = ctx;
+    linux_notify_outcome = on_outcome;
+}
+
+fn reportLinuxNotify(tag: u64, outcome: ui.NotifyOutcome) void {
+    linux_notify_mu.lock();
+    const cb = linux_notify_outcome;
+    const ctx = linux_notify_ctx;
+    const wnd = linux_notify_window;
+    linux_notify_mu.unlock();
+    if (cb) |f| f(ctx, tag, outcome);
+    if (wnd) |win| win.postWake();
+}
+
+const LinuxNotifyJob = struct {
+    title: []u8,
+    body: []u8,
+    urgency: ui.NotifyUrgency,
+    tag: u64,
+};
+
+fn runLinuxNotify(job: *LinuxNotifyJob) void {
+    const a = std.heap.c_allocator;
+    defer {
+        a.free(job.title);
+        a.free(job.body);
+        a.destroy(job);
+    }
+    const dbus = std.c.getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (dbus == null or std.mem.span(dbus.?).len == 0) {
+        reportLinuxNotify(job.tag, .unavailable);
+        return;
+    }
+    const hints = if (job.urgency == .critical) "{'urgency': <byte 2>}" else "{'urgency': <byte 1>}";
+    if (spawnAndCapture(a, &.{
+        "gdbus",                          "call",                          "--session",
+        "--dest",                         "org.freedesktop.Notifications", "--object-path",
+        "/org/freedesktop/Notifications", "--method",                      "org.freedesktop.Notifications.Notify",
+        "Kephal",                         "0",                             "",
+        job.title,                        job.body,                        "[]",
+        hints,                            "0",
+    })) |out| {
+        a.free(out);
+        reportLinuxNotify(job.tag, .ok);
+        return;
+    } else |_| {}
+    const urg_str = if (job.urgency == .critical) "critical" else "normal";
+    if (spawnAndCapture(a, &.{ "notify-send", "-a", "Kephal", "-u", urg_str, job.title, job.body })) |out| {
+        a.free(out);
+        reportLinuxNotify(job.tag, .ok);
+        return;
+    } else |_| {}
+    reportLinuxNotify(job.tag, .unavailable);
+}
+
+pub fn notifyAsync(_: std.mem.Allocator, spec: ui.NotifySpec, tag: u64) void {
+    const a = std.heap.c_allocator;
+    const job = a.create(LinuxNotifyJob) catch {
+        reportLinuxNotify(tag, .unavailable);
+        return;
+    };
+    const title_src = if (spec.title.len > 0) spec.title else "Kephal";
+    const body_owned = if (spec.subtitle.len > 0 and spec.body.len > 0)
+        std.fmt.allocPrint(a, "{s} — {s}", .{ spec.subtitle, spec.body }) catch null
+    else if (spec.subtitle.len > 0)
+        a.dupe(u8, spec.subtitle) catch null
+    else
+        a.dupe(u8, spec.body) catch null;
+    const title_owned = a.dupe(u8, title_src) catch null;
+    if (title_owned == null or body_owned == null) {
+        if (title_owned) |t| a.free(t);
+        if (body_owned) |b| a.free(b);
+        a.destroy(job);
+        reportLinuxNotify(tag, .unavailable);
+        return;
+    }
+    job.* = .{ .title = title_owned.?, .body = body_owned.?, .urgency = spec.urgency, .tag = tag };
+    const thread = std.Thread.spawn(.{}, runLinuxNotify, .{job}) catch {
+        a.free(job.title);
+        a.free(job.body);
+        a.destroy(job);
+        reportLinuxNotify(tag, .unavailable);
+        return;
+    };
+    thread.detach();
 }
 
 pub fn selectPath(a: std.mem.Allocator, _: ?*Window, kind: ui.PathKind) !?[]u8 {
@@ -1068,6 +1171,13 @@ pub const Window = struct {
         .close = onXdgToplevelClose,
     };
 
+    pub fn openConfigured(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool, initial: ui.InitialWindow) !void {
+        try self.open(ctx, cb, smoke);
+        if (initial.width) |width| if (initial.height) |height| self.resize(width, height);
+        if (initial.x) |x| if (initial.y) |y| self.setPosition(x, y);
+        if (initial.maximized) self.caption(.maximize);
+    }
+
     pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
         const init_w: u32 = if (smoke) 800 else 1600;
         const init_h: u32 = if (smoke) 570 else 1020;
@@ -1268,6 +1378,8 @@ pub const Window = struct {
         }
     }
 
+    pub fn bringToFront(_: *Window) void {}
+
     pub fn titlebarInsets(_: *const Window) ui.TitlebarInsets {
         return .{ .left = 0, .right = 0, .native_window_controls = false };
     }
@@ -1314,6 +1426,11 @@ pub const Window = struct {
     }
 
     pub fn setPosition(_: *Window, _: i32, _: i32) void {}
+    pub fn inLiveResize(_: *const Window) bool {
+        return false;
+    }
+    pub fn setBackgroundDark(_: *Window, _: bool) void {}
+    pub fn setAppIcon(_: *Window, _: []const u8, _: u32, _: u32) void {}
 
     fn scheduleWakeAt(self: *Window, at: i64) void {
         self.timer_deadline_ns = @min(self.timer_deadline_ns orelse at, at);

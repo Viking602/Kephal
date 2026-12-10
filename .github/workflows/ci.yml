@@ -18,7 +18,7 @@ jobs:
     name: Detect Changed Modules
     runs-on: ubuntu-latest
     outputs:
-      backend: ${{ steps.filter.outputs.backend }}
+      core: ${{ steps.filter.outputs.core }}
       gui: ${{ steps.filter.outputs.gui }}
       protocol: ${{ steps.filter.outputs.protocol }}
     steps:
@@ -34,7 +34,7 @@ jobs:
           set -euo pipefail
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             {
-              echo "backend=true"
+              echo "core=true"
               echo "gui=true"
               echo "protocol=true"
             } >> "$GITHUB_OUTPUT"
@@ -47,7 +47,7 @@ jobs:
             BEFORE="${{ github.event.before }}"
             if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
               {
-                echo "backend=true"
+                echo "core=true"
                 echo "gui=true"
                 echo "protocol=true"
               } >> "$GITHUB_OUTPUT"
@@ -59,29 +59,29 @@ jobs:
           echo "Changed files:"
           echo "$CHANGED"
 
-          BACKEND="false"
+          CORE="false"
           GUI="false"
           PROTOCOL="false"
-          if echo "$CHANGED" | grep -Eq '^(backend/|sidecar/|protocol/|go\.work$|\.github/workflows/ci\.yml$)'; then
-            BACKEND="true"
+          if echo "$CHANGED" | grep -Eq '^(daemon/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/workflows/ci\.yml$)'; then
+            CORE="true"
           fi
-          if echo "$CHANGED" | grep -Eq '^(gui/|protocol/|scripts/|packaging/|\.github/workflows/ci\.yml$)'; then
+          if echo "$CHANGED" | grep -Eq '^(gui/|shared/|protocol/|scripts/|packaging/|\.github/workflows/ci\.yml$)'; then
             GUI="true"
           fi
-          if echo "$CHANGED" | grep -Eq '^(protocol/|backend/internal/(app|domain|ipc)/|gui/src/app/|\.github/workflows/ci\.yml$)'; then
+          if echo "$CHANGED" | grep -Eq '^(protocol/|shared/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)'; then
             PROTOCOL="true"
           fi
 
           {
-            echo "backend=${BACKEND}"
+            echo "core=${CORE}"
             echo "gui=${GUI}"
             echo "protocol=${PROTOCOL}"
           } >> "$GITHUB_OUTPUT"
 
-  backend-test:
-    name: Backend & Sidecar Go Tests (${{ matrix.os }})
+  core-zig-test:
+    name: Pure-Zig Daemon, Browser Engine & Shared Tests (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: needs.changes.outputs.core == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -91,26 +91,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
         with:
-          go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: backend/go.sum
+          version: 0.17.1
 
-      - name: Run Go backend tests
+      - name: Test shared, daemon, browser-engine, and installer
         shell: bash
         run: |
           set -euo pipefail
-          cd backend
-          GOTOOLCHAIN=auto go test -count=1 ./...
-
-      - name: Run CEF browser sidecar tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd sidecar/browser-engine
-          GOTOOLCHAIN=auto go test -count=1 ./...
+          (cd shared && zig build test)
+          (cd installer && zig build test)
+          (cd browser-engine && zig build test && zig build -Doptimize=ReleaseFast)
+          (cd daemon && zig build test && zig build -Doptimize=ReleaseFast)
 
   gui-check:
     name: Zig GUI Build & Unit Checks (${{ matrix.os }})
@@ -164,25 +157,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd gui
-          while IFS= read -r -d '' file; do
-            zig ast-check "$file"
-          done < <(find src -name '*.zig' -print0)
-
-      - name: Syntax check Zig sources (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Push-Location gui
-          try {
-            Get-ChildItem -Path src -Filter '*.zig' -Recurse | ForEach-Object {
-              zig ast-check $_.FullName
-              if ($LASTEXITCODE -ne 0) { throw "ast-check failed for $($_.FullName)" }
-            }
-          } finally {
-            Pop-Location
-          }
+          for dir in gui daemon browser-engine shared installer; do
+            while IFS= read -r -d '' file; do
+              zig ast-check "$file"
+            done < <(find "$dir/src" -name '*.zig' -print0)
+          done
 
       - name: Build GUI and run headless unit tests (Linux)
         if: runner.os == 'Linux'
@@ -234,20 +213,13 @@ jobs:
           Test-Path -LiteralPath "bin\kephal-gui.exe"
 
   protocol-contract:
-    name: Protocol Golden Fixture Contract (Go <-> Zig)
+    name: Protocol Golden Fixture Contract (Pure Zig)
     needs: changes
     if: needs.changes.outputs.protocol == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: backend/go.sum
 
       - name: Set up Zig 0.17.1
         uses: mlugg/setup-zig@v2
@@ -262,13 +234,6 @@ jobs:
             echo "Validating JSON syntax: $fixture"
             python3 -m json.tool "$fixture" >/dev/null
           done
-
-      - name: Verify Go backend matches protocol fixtures
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd backend
-          GOTOOLCHAIN=auto go test -v -run TestProtocolGoldenFixturesMatchDomain ./internal/app
 
       - name: Verify Zig GUI protocol schemas match fixtures
         shell: bash

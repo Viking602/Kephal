@@ -25,6 +25,9 @@ pub fn constants(key: PipeKey) [8]u32 {
 
 pub const Shaders = struct {
     device: *ext.Device,
+    extra: ext.Extra,
+    cache: vk.VkPipelineCache = null,
+    cache_dirty: bool = false,
     sampler: vk.VkSampler = null,
     set_layouts: [3]vk.VkDescriptorSetLayout = @splat(null),
     pass_set_layout: vk.VkDescriptorSetLayout = null,
@@ -37,9 +40,24 @@ pub const Shaders = struct {
     standard: std.AutoHashMapUnmanaged(PipeKey, vk.VkPipeline) = .empty,
     effects: std.AutoHashMapUnmanaged(u64, vk.VkPipeline) = .empty,
 
-    pub fn init(device: *ext.Device) !Shaders {
-        var s: Shaders = .{ .device = device };
+    pub fn init(device: *ext.Device, extra: ext.Extra, initial_cache: ?[]const u8) !Shaders {
+        var s: Shaders = .{ .device = device, .extra = extra };
         errdefer s.deinit();
+        if (initial_cache) |bytes| {
+            if (bytes.len > 0) {
+                const res = extra.vkCreatePipelineCache(device.handle, &.{
+                    .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                    .initialDataSize = bytes.len,
+                    .pInitialData = bytes.ptr,
+                }, null, &s.cache);
+                if (res != vk.VK_SUCCESS) s.cache = null;
+            }
+        }
+        if (s.cache == null) {
+            _ = extra.vkCreatePipelineCache(device.handle, &.{
+                .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+            }, null, &s.cache);
+        }
         try check(device.d.vkCreateSampler(device.handle, &.{
             .sType = vk.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter = vk.VK_FILTER_LINEAR,
@@ -67,6 +85,28 @@ pub const Shaders = struct {
             dest.* = try s.pipeline(vs, fs, s.pass_layout, .none, null);
         }
         return s;
+    }
+
+    /// Pre-warm built-in Liquid Glass lens, backdrop blur, and the multi-class
+    /// modal/overlay standard pipeline after Frame 1 so Frame 1 never blocks on
+    /// unused shaders while opening Settings for the first time has 0ms shader stall.
+    pub fn warmupEffects(s: *Shaders) !void {
+        try s.register(1, 1, &.{});
+        try s.register(2, 2, &.{});
+        _ = try s.get(.{ .classes = 1, .continuous = false, .mode = .over });
+    }
+
+    pub fn exportCache(s: *const Shaders, a: std.mem.Allocator) ![]u8 {
+        if (s.cache == null) return &.{};
+        var size: usize = 0;
+        try check(s.extra.vkGetPipelineCacheData(s.device.handle, s.cache, &size, null));
+        if (size == 0) return &.{};
+        const buf = try a.alloc(u8, size);
+        errdefer a.free(buf);
+        var written = size;
+        try check(s.extra.vkGetPipelineCacheData(s.device.handle, s.cache, &written, buf.ptr));
+        if (written == size) return buf;
+        return a.realloc(buf, written);
     }
 
     fn setLayout(s: *Shaders, types: []const vk.VkDescriptorType, scene: bool) !vk.VkDescriptorSetLayout {
@@ -206,7 +246,8 @@ pub const Shaders = struct {
             },
         };
         var p: vk.VkPipeline = null;
-        try check(s.device.d.vkCreateGraphicsPipelines(s.device.handle, null, 1, &ci, null, &p));
+        try check(s.device.d.vkCreateGraphicsPipelines(s.device.handle, s.cache, 1, &ci, null, &p));
+        s.cache_dirty = true;
         return p;
     }
 
@@ -222,5 +263,6 @@ pub const Shaders = struct {
         for ([_]vk.VkPipelineLayout{ s.main_layout, s.pass_layout }) |l| d.d.vkDestroyPipelineLayout(d.handle, l, null);
         for (s.set_layouts ++ .{s.pass_set_layout}) |l| d.d.vkDestroyDescriptorSetLayout(d.handle, l, null);
         d.d.vkDestroySampler(d.handle, s.sampler, null);
+        if (s.cache != null) s.extra.vkDestroyPipelineCache(d.handle, s.cache, null);
     }
 };

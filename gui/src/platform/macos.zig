@@ -24,17 +24,22 @@ const Callbacks = extern struct {
 };
 
 extern "c" fn kephal_macos_window_open(*const Callbacks, bool, *u32, *u32) ?*Handle;
+extern "c" fn kephal_macos_window_open_ex(*const Callbacks, bool, u32, u32, bool, i32, i32, bool, i8, *u32, *u32) ?*Handle;
 extern "c" fn kephal_macos_window_close(?*Handle) void;
 extern "c" fn kephal_macos_window_layer(?*const Handle) ?*anyopaque;
 extern "c" fn kephal_macos_window_size(?*const Handle, *u32, *u32) void;
 extern "c" fn kephal_macos_window_resize(?*Handle, u32, u32) void;
 extern "c" fn kephal_macos_window_caption(?*Handle, u8) void;
+extern "c" fn kephal_macos_window_bring_to_front(?*Handle) void;
 extern "c" fn kephal_macos_window_drawable(?*const Handle) bool;
 extern "c" fn kephal_macos_window_focused(?*const Handle) bool;
 extern "c" fn kephal_macos_window_take_appearance_changed(?*Handle) bool;
 extern "c" fn kephal_macos_window_is_minimized(?*const Handle) bool;
 extern "c" fn kephal_macos_window_is_maximized(?*const Handle) bool;
 extern "c" fn kephal_macos_window_is_fullscreen(?*const Handle) bool;
+extern "c" fn kephal_macos_window_in_live_resize(?*const Handle) bool;
+extern "c" fn kephal_macos_window_set_background_dark(?*Handle, bool) void;
+extern "c" fn kephal_macos_window_set_app_icon(?*Handle, [*]const u8, u32, u32) void;
 extern "c" fn kephal_macos_window_bounds(?*const Handle, *i32, *i32, *i32, *i32) bool;
 extern "c" fn kephal_macos_window_set_position(?*Handle, i32, i32) void;
 extern "c" fn kephal_macos_window_refresh_hz(?*const Handle) u32;
@@ -55,7 +60,10 @@ extern "c" fn kephal_macos_open_url([*]const u8, usize) bool;
 extern "c" fn kephal_macos_reveal_path([*]const u8, usize) bool;
 extern "c" fn kephal_macos_open_path([*]const u8, usize) bool;
 extern "c" fn kephal_macos_clipboard_read_image_png(*usize) ?[*]u8;
-extern "c" fn kephal_macos_notify([*]const u8, usize, [*]const u8, usize, bool) bool;
+const MacNotifyOutcomeCb = *const fn (?*anyopaque, u64, u8) callconv(.c) void;
+const MacNotifyClickCb = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
+extern "c" fn kephal_macos_set_notification_handlers(?*Handle, ?*anyopaque, ?MacNotifyOutcomeCb, ?MacNotifyClickCb) void;
+extern "c" fn kephal_macos_notify_ex(?[*]const u8, usize, ?[*]const u8, usize, ?[*]const u8, usize, ?[*]const u8, usize, ?[*]const u8, usize, bool, u64) void;
 extern "c" fn kephal_macos_system_dark() bool;
 extern "c" fn kephal_macos_free(?*anyopaque) void;
 extern "c" fn kephal_macos_now_ns() i64;
@@ -184,10 +192,51 @@ pub fn clipboardReadImagePng(a: std.mem.Allocator, _: ?*Window) !?[]u8 {
     return try a.dupe(u8, raw[0..len]);
 }
 
-pub fn notify(_: std.mem.Allocator, title: []const u8, body: []const u8, mute_sound: bool) !void {
-    const t_ptr = if (title.len > 0) title.ptr else "".ptr;
-    const b_ptr = if (body.len > 0) body.ptr else "".ptr;
-    if (!kephal_macos_notify(t_ptr, title.len, b_ptr, body.len, mute_sound)) return error.NotifyFailed;
+var notify_outcome_cb: ?ui.NotifyOutcomeFn = null;
+var notify_click_cb: ?ui.NotifyClickFn = null;
+
+fn cOnNotifyOutcome(ctx: ?*anyopaque, tag: u64, raw_outcome: u8) callconv(.c) void {
+    const cb = notify_outcome_cb orelse return;
+    const outcome: ui.NotifyOutcome = switch (raw_outcome) {
+        0 => .ok,
+        1 => .denied,
+        else => .unavailable,
+    };
+    cb(ctx, tag, outcome);
+}
+
+fn cOnNotifyClick(ctx: ?*anyopaque, id_ptr: [*]const u8, id_len: usize) callconv(.c) void {
+    const cb = notify_click_cb orelse return;
+    cb(ctx, id_ptr[0..id_len]);
+}
+
+pub fn setNotificationHandlers(window: ?*Window, ctx: ?*anyopaque, on_outcome: ?ui.NotifyOutcomeFn, on_click: ?ui.NotifyClickFn) void {
+    notify_outcome_cb = on_outcome;
+    notify_click_cb = on_click;
+    const handle = if (window) |w| w.handle else null;
+    kephal_macos_set_notification_handlers(
+        handle,
+        ctx,
+        if (on_outcome != null) cOnNotifyOutcome else null,
+        if (on_click != null) cOnNotifyClick else null,
+    );
+}
+
+pub fn notifyAsync(_: std.mem.Allocator, spec: ui.NotifySpec, tag: u64) void {
+    kephal_macos_notify_ex(
+        if (spec.id.len > 0) spec.id.ptr else null,
+        spec.id.len,
+        if (spec.title.len > 0) spec.title.ptr else null,
+        spec.title.len,
+        if (spec.subtitle.len > 0) spec.subtitle.ptr else null,
+        spec.subtitle.len,
+        if (spec.body.len > 0) spec.body.ptr else null,
+        spec.body.len,
+        if (spec.group.len > 0) spec.group.ptr else null,
+        spec.group.len,
+        spec.silent,
+        tag,
+    );
 }
 
 pub const Window = struct {
@@ -206,6 +255,10 @@ pub const Window = struct {
     cursor: ui.Cursor = .arrow,
 
     pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
+        return self.openConfigured(ctx, cb, smoke, .{});
+    }
+
+    pub fn openConfigured(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool, initial: ui.InitialWindow) !void {
         self.* = .{ .context = ctx, .handler = cb };
         const callbacks = Callbacks{
             .ctx = self,
@@ -228,7 +281,13 @@ pub const Window = struct {
         };
         var dpi: u32 = 96;
         var hz: u32 = 60;
-        self.handle = kephal_macos_window_open(&callbacks, smoke, &dpi, &hz) orelse return error.CreateWindow;
+        const init_w: u32 = initial.width orelse 0;
+        const init_h: u32 = initial.height orelse 0;
+        const has_pos = initial.x != null and initial.y != null;
+        const init_x: i32 = initial.x orelse 0;
+        const init_y: i32 = initial.y orelse 0;
+        const bg_dark: i8 = if (initial.dark) |d| (if (d) 1 else 0) else -1;
+        self.handle = kephal_macos_window_open_ex(&callbacks, smoke, init_w, init_h, has_pos, init_x, init_y, initial.maximized, bg_dark, &dpi, &hz) orelse return error.CreateWindow;
         self.dpi = dpi;
         self.refresh_hz = hz;
     }
@@ -262,6 +321,10 @@ pub const Window = struct {
             .close => 2,
         };
         kephal_macos_window_caption(self.handle, code);
+    }
+
+    pub fn bringToFront(self: *Window) void {
+        kephal_macos_window_bring_to_front(self.handle);
     }
 
     pub fn titlebarInsets(self: *const Window) ui.TitlebarInsets {
@@ -307,6 +370,19 @@ pub const Window = struct {
 
     pub fn setPosition(self: *Window, x: i32, y: i32) void {
         kephal_macos_window_set_position(self.handle, x, y);
+    }
+
+    pub fn inLiveResize(self: *const Window) bool {
+        return kephal_macos_window_in_live_resize(self.handle);
+    }
+
+    pub fn setBackgroundDark(self: *Window, dark: bool) void {
+        kephal_macos_window_set_background_dark(self.handle, dark);
+    }
+
+    pub fn setAppIcon(self: *Window, rgba: []const u8, width: u32, height: u32) void {
+        if (rgba.len < @as(usize, width) * @as(usize, height) * 4 or width == 0 or height == 0) return;
+        kephal_macos_window_set_app_icon(self.handle, rgba.ptr, width, height);
     }
 
     pub fn postWake(self: *const Window) void {
@@ -423,8 +499,10 @@ pub const Window = struct {
     }
     fn onResize(ptr: *anyopaque, w: u32, h: u32) callconv(.c) void {
         const self = fromCtx(ptr);
-        self.dpi = kephal_macos_window_dpi(self.handle);
-        self.refresh_hz = self.monitorRefreshRate();
+        if (self.handle != null) {
+            self.dpi = kephal_macos_window_dpi(self.handle);
+            self.refresh_hz = self.monitorRefreshRate();
+        }
         self.send(.{ .resize = .{ .w = w, .h = h } });
     }
     fn onDpiChange(ptr: *anyopaque, dpi: u32) callconv(.c) void {

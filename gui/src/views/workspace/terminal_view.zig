@@ -49,6 +49,7 @@ pub const Appearance = struct {
     bg_color: ?w.Color = null,
     fg_color: ?w.Color = null,
     cursor_color: ?w.Color = null,
+    ansi: [16]?w.Color = @splat(null),
     bg_transparency: u8 = 0,
     bg_transparency_set: bool = false,
     cursor_shape: CursorShapePref = .program,
@@ -69,6 +70,8 @@ const Rgb = extern struct { r: u8, g: u8, b: u8 };
 
 const Native = struct {
     row_get: *const fn (u64, c_int, *anyopaque) callconv(.c) c_int,
+    terminal_set: *const fn (Handle, c_int, ?*const anyopaque) callconv(.c) c_int,
+    color_palette_default: *const fn (*[256]Rgb) callconv(.c) void,
     terminal_scroll_viewport: *const fn (Handle, Scroll) callconv(.c) void,
     key_encoder_new: New,
     key_encoder_free: Free,
@@ -118,6 +121,13 @@ const InputDriver = struct {
     raw_row_key: c_int,
     wrap_key: c_int,
     cursor_key: c_int,
+    opt_color_scheme: c_int,
+    opt_color_fg: c_int,
+    opt_color_bg: c_int,
+    opt_color_cursor: c_int,
+    opt_color_palette: c_int,
+    scheme_light: c_int,
+    scheme_dark: c_int,
 
     fn init(a: Allocator, term: *vt.TerminalVT) !InputDriver {
         const n = try Native.load(term);
@@ -135,6 +145,8 @@ const InputDriver = struct {
             try integer(try field(try field(mode_ty, "fields"), "value"), "offset") != @offsetOf(Mode, "value")) return error.InvalidTerminalAbi;
         const scroll_tags = try field(try field(types, "GhosttyTerminalScrollViewportTag"), "values");
         const data = try field(try field(types, "GhosttyTerminalData"), "values");
+        const term_opts = try field(try field(types, "GhosttyTerminalOption"), "values");
+        const schemes = try field(try field(types, "GhosttyColorScheme"), "values");
         const render = try field(try field(types, "GhosttyRenderStateData"), "values");
         const row_data = try field(try field(types, "GhosttyRenderStateRowData"), "values");
         const row = try field(try field(types, "GhosttyRowData"), "values");
@@ -158,6 +170,13 @@ const InputDriver = struct {
             .render_foreground_key = try integer(render, "COLOR_FOREGROUND"),
             .render_background_key = try integer(render, "COLOR_BACKGROUND"),
             .cursor_key = try integer(data, "COLOR_CURSOR"),
+            .opt_color_scheme = try integer(term_opts, "COLOR_SCHEME"),
+            .opt_color_fg = try integer(term_opts, "COLOR_FOREGROUND"),
+            .opt_color_bg = try integer(term_opts, "COLOR_BACKGROUND"),
+            .opt_color_cursor = try integer(term_opts, "COLOR_CURSOR"),
+            .opt_color_palette = try integer(term_opts, "COLOR_PALETTE"),
+            .scheme_light = try integer(schemes, "LIGHT"),
+            .scheme_dark = try integer(schemes, "DARK"),
             .rows_key = try integer(render, "ROW_ITERATOR"),
             .raw_row_key = try integer(row_data, "RAW"),
             .wrap_key = try integer(row, "WRAP"),
@@ -254,6 +273,7 @@ pub const State = struct {
     driver: ?InputDriver = null,
     grid: ?vt.Grid = null,
     dirty: bool = true,
+    synced_theme_hash: u64 = 0,
     preedit: std.ArrayList(u8) = .empty,
     blink_origin: ?f64 = null,
     appearance: Appearance = .{},
@@ -319,6 +339,7 @@ pub const State = struct {
         s.cols = 0;
         s.rows = 0;
         s.dirty = true;
+        s.synced_theme_hash = 0;
         s.wheel_remainder = 0;
         s.preedit.clearRetainingCapacity();
         s.blink_origin = null;
@@ -715,8 +736,13 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
         if (!lit) return;
     } else s.blink_origin = null;
     var rgb: Rgb = undefined;
-    const color = s.appearance.cursor_color orelse if (term.api.terminal_get(term.term, s.driver.?.cursor_key, &rgb) == 0) ui.theme.rgb(rgb.r, rgb.g, rgb.b) else c.palette.terminal_cursor;
-    const stroke = @max(1, @round(1.5 * c.scale)) / c.scale;
+    const color = s.appearance.cursor_color orelse blk: {
+        if (term.api.terminal_get(term.term, s.driver.?.cursor_key, &rgb) == 0) {
+            break :blk ui.theme.ensureCursorContrast(ui.theme.rgb(rgb.r, rgb.g, rgb.b), colors.bg, colors.fg);
+        }
+        break :blk ui.theme.ensureCursorContrast(c.palette.terminal_cursor, colors.bg, colors.fg);
+    };
+    const stroke = @max(2, @round(2.0 * c.scale)) / c.scale;
     const opacity = number(@min(s.appearance.cursor_opacity, 100)) / 100;
     const ink = ui.theme.withAlpha(color, opacity);
     const cursor_shape: vt.CursorShape = switch (s.appearance.cursor_shape) {
@@ -726,12 +752,15 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
         .block => .BLOCK,
     };
     switch (cursor_shape) {
-        .BAR => try c.box(w.rect(r.x, r.y, stroke, r.h), 0, ink),
-        .UNDERLINE => try c.box(w.rect(r.x, r.bottom() - stroke, r.w, stroke), 0, ink),
+        .BAR => try c.box(w.rect(r.x, r.y, @min(stroke, r.w), r.h), 0, ink),
+        .UNDERLINE => try c.box(w.rect(r.x, r.bottom() - @min(stroke, r.h), r.w, @min(stroke, r.h)), 0, ink),
         .BLOCK_HOLLOW => try c.border(r, 0, .{ 0, 0, 0, 0 }, ink, stroke),
         .BLOCK => {
             try c.box(r, 0, ink);
-            if (opacity > 0) try foreground(c, cell, r, font, ascent, ui.theme.withAlpha(colors.background(cell.*) orelse colors.bg, opacity));
+            if (opacity > 0) {
+                const glyph_ink = if (ui.theme.relativeLuminance(color) < 0.179) ui.theme.rgb(255, 255, 255) else ui.theme.rgb(0, 0, 0);
+                try foreground(c, cell, r, font, ascent, ui.theme.withAlpha(glyph_ink, opacity));
+            }
         },
     }
     if (s.preedit.items.len != 0) {
@@ -995,6 +1024,51 @@ fn sameGrid(a: *const vt.Grid, b: *const vt.Grid) bool {
     return true;
 }
 
+fn colorToRgb(col: w.Color) Rgb {
+    return .{
+        .r = @intFromFloat(@round(std.math.clamp(col[0], 0, 1) * 255)),
+        .g = @intFromFloat(@round(std.math.clamp(col[1], 0, 1) * 255)),
+        .b = @intFromFloat(@round(std.math.clamp(col[2], 0, 1) * 255)),
+    };
+}
+
+/// Sync effective Light/Dark color scheme, default fg/bg/cursor, and 16-color ANSI palette into
+/// libghostty-vt whenever theme or terminal appearance changes (zero work on steady frames).
+fn syncThemeColors(c: *w.UiContext, s: *State) void {
+    const term = &(s.terminal orelse return);
+    const driver = &(s.driver orelse return);
+    const bg = ui.theme.withAlpha(s.appearance.bg_color orelse c.palette.terminal_bg, 1);
+    const fg = ui.theme.withAlpha(s.appearance.fg_color orelse c.palette.terminal_fg, 1);
+    const is_light_bg = ui.theme.relativeLuminance(bg) > 0.35;
+    const cur = s.appearance.cursor_color orelse ui.theme.ensureCursorContrast(c.palette.terminal_cursor, bg, fg);
+    const bg_rgb = colorToRgb(bg);
+    const fg_rgb = colorToRgb(fg);
+    const cur_rgb = colorToRgb(cur);
+    const defaults = ui.theme.terminalAnsiDefaults(is_light_bg);
+
+    var h = std.hash.Wyhash.init(0x5445524d);
+    h.update(&.{ @intFromBool(is_light_bg), bg_rgb.r, bg_rgb.g, bg_rgb.b, fg_rgb.r, fg_rgb.g, fg_rgb.b, cur_rgb.r, cur_rgb.g, cur_rgb.b });
+    var ansi16: [16]Rgb = undefined;
+    for (0..16) |i| {
+        ansi16[i] = if (s.appearance.ansi[i]) |custom| colorToRgb(custom) else .{ .r = defaults[i][0], .g = defaults[i][1], .b = defaults[i][2] };
+        h.update(&.{ ansi16[i].r, ansi16[i].g, ansi16[i].b });
+    }
+    const sig = h.final();
+    if (sig == s.synced_theme_hash) return;
+    s.synced_theme_hash = sig;
+
+    const scheme: c_int = if (is_light_bg) driver.scheme_light else driver.scheme_dark;
+    _ = driver.api.terminal_set(term.term, driver.opt_color_scheme, &scheme);
+    _ = driver.api.terminal_set(term.term, driver.opt_color_bg, &bg_rgb);
+    _ = driver.api.terminal_set(term.term, driver.opt_color_fg, &fg_rgb);
+    _ = driver.api.terminal_set(term.term, driver.opt_color_cursor, &cur_rgb);
+    var pal256: [256]Rgb = undefined;
+    driver.api.color_palette_default(&pal256);
+    for (0..16) |i| pal256[i] = ansi16[i];
+    _ = driver.api.terminal_set(term.term, driver.opt_color_palette, &pal256);
+    s.dirty = true;
+}
+
 fn refreshGrid(s: *State) !void {
     if (!s.dirty) return;
     const term = &s.terminal.?;
@@ -1065,6 +1139,7 @@ fn paintTerminal(c: *w.UiContext, r: w.Rect, s: *State, sink: Sink, on_glass: bo
                 s.dirty = true;
                 sink.emit(.{ .terminal_resize = .{ .cols = cols, .rows = rows } });
             }
+            syncThemeColors(c, s);
             try refreshGrid(s);
             try handleInput(c, s, sink);
             try refreshGrid(s);

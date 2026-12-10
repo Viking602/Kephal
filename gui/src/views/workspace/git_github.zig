@@ -1585,18 +1585,27 @@ fn prDetailDrawer(c: *C, r: Rect, s: *State, key: ItemKey, pr: protocol.GitHubPR
         try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ tr(lang, "Files", "文件"), file_cnt }),
     };
     var tx = inner.x;
+    var tab_spans: [tab_labels.len]struct { x: f32, w: f32 } = undefined;
     for (tab_labels, 0..) |caption, i| {
         const tw = (try c.text.measure(caption, .{ .px = 12 * c.scale, .weight = w.numericWeight(490) }, 0)).width / c.scale + 2;
         const tab = rect(tx, y, tw, 30);
+        tab_spans[i] = .{ .x = tx, .w = tw };
         if ((try c.control(w.childId(ids.pr_detail_tabs, i), tab, true)).clicked) {
             s.pr_detail_tab = @fromBackingInt(@intCast(i));
             s.detail_offset = 0;
             c.requestFrame();
         }
-        const active = @backingInt(s.pr_detail_tab) == i;
-        try c.labelWeight(tab, caption, 12, w.numericWeight(490), if (active) p.text else p.text_muted, true);
-        if (active) try c.box(rect(tx, y + 28, tw, 2), 1, p.accent);
         tx += tw + 14;
+    }
+    const active_idx: usize = @min(tab_labels.len - 1, @as(usize, @backingInt(s.pr_detail_tab)));
+    const active_span = tab_spans[active_idx];
+    var underline = try c.elasticPillFor(w.childId(ids.pr_detail_tabs, 99), active_idx, rect(active_span.x - inner.x, 0, active_span.w, 2), true, 0.0, c.focus_visible);
+    underline.x += inner.x;
+    underline.y = y + 28;
+    try c.box(underline, 1, p.accent);
+    for (tab_labels, tab_spans, 0..) |caption, span, i| {
+        const active = active_idx == i;
+        try c.labelWeight(rect(span.x, y, span.w, 30), caption, 12, w.numericWeight(490), if (active) p.text else p.text_muted, true);
     }
     y += 37;
 

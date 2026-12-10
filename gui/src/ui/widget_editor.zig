@@ -4,6 +4,7 @@ const ctx = @import("widget_context.zig");
 const fonts = @import("text.zig");
 const draw = @import("scene.zig");
 const overlays = @import("widget_overlays.zig");
+const theme = ctx.theme;
 const Editor = core.editor_core.EditorCore;
 const C = ctx.UiContext;
 pub const Options = struct { placeholder: []const u8 = "", font: fonts.FontSpec = .{ .px = 14 }, read_only: bool = false, borderless: bool = false };
@@ -110,7 +111,8 @@ fn marks(c: *C, l: fonts.Layout, start: usize, end: usize, x: f32, y: f32, under
     }
 }
 fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Result {
-    const clip = r.inset(.symmetric(8, 4));
+    const pad_y: f32 = if (multi) 4 else if (o.borderless) 0 else 1;
+    const clip = r.inset(.symmetric(8, pad_y));
     const q = c.pixels(clip);
     try c.region(id, r, true, .text);
     var result = Result{ .focused = c.layout.focused == id };
@@ -118,10 +120,12 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
     e.options.multiline = multi;
     e.setTime(@intFromFloat(@max(0, c.now) * 1000));
     var before: ?u64 = null;
+    var had_interaction = false;
     for (c.events.items) |event| if (event.target == id) {
         if (before == null) before = std.hash.Wyhash.hash(0, e.text());
         switch (event.input) {
             .down => |p| {
+                had_interaction = true;
                 state.ctx_menu_open = false;
                 try pointerEdit(c, e, p, q, o, multi, state.scroll_x, false);
             },
@@ -131,19 +135,35 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
                 state.ctx_menu_y = p.y;
                 c.requestFrame();
             },
-            .move => |p| if (event.dragging) try pointerEdit(c, e, p, q, o, multi, state.scroll_x, true),
+            .move => |p| if (event.dragging) {
+                had_interaction = true;
+                try pointerEdit(c, e, p, q, o, multi, state.scroll_x, true);
+            },
             .key => |k| {
+                had_interaction = true;
                 if (k.code == .escape) state.ctx_menu_open = false;
                 try keyEdit(c, e, k.code, k.mods, o, multi, q[2], &result);
             },
-            .text => |s| if (!o.read_only and e.composition() == null) try e.insertText(s),
-            .preedit => |p| if (!o.read_only) try e.imeUpdate(p.bytes, p.caret),
-            .commit => |s| if (!o.read_only) try e.imeCommit(s),
+            .text => |s| if (!o.read_only and e.composition() == null) {
+                had_interaction = true;
+                try e.insertText(s);
+            },
+            .preedit => |p| if (!o.read_only) {
+                had_interaction = true;
+                try e.imeUpdate(p.bytes, p.caret);
+            },
+            .commit => |s| if (!o.read_only) {
+                had_interaction = true;
+                try e.imeCommit(s);
+            },
             .cancel_ime, .blur => e.imeCancel(),
             else => {},
         }
     };
-    if (!result.focused) e.imeCancel();
+    if (!result.focused) {
+        e.imeCancel();
+        _ = try c.caretBlink(id, false, 0, false, false);
+    }
     if (before) |hash| result.changed = hash != std.hash.Wyhash.hash(0, e.text());
     if (!o.borderless) try c.border(r, 8, if (c.hovered == id) c.palette.surface_hover else c.palette.surface, if (result.focused) c.palette.accent else c.palette.border, 1);
     if (clip.isEmpty()) return result;
@@ -158,34 +178,48 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
     const row = rowFor(l, caret);
     const cx = l.xForCaretIndex(row, caret);
     const cy = draw.number(row) * l.line_height;
+    const caret_w = @max(1, @round(1.5 * c.scale));
     if (multi) {
         e.scroll_y = std.math.clamp(e.scroll_y, @max(0, (cy - @max(0, q[3] - l.line_height)) / c.scale), cy / c.scale);
-        state.scroll_x = 0;
+        (try c.memory(id)).scroll_x = 0;
     } else {
-        state.scroll_x = std.math.clamp(state.scroll_x, @max(0, (cx - @max(0, q[2] - c.scale)) / c.scale), cx / c.scale);
+        const mem = try c.memory(id);
+        mem.scroll_x = std.math.clamp(mem.scroll_x, @max(0, (cx - @max(0, q[2] - caret_w)) / c.scale), cx / c.scale);
         e.scroll_y = 0;
     }
-    const x = q[0] - state.scroll_x * c.scale;
+    const x = q[0] - (try c.memory(id)).scroll_x * c.scale;
     const y = originY(q, l, multi, e.scroll_y * c.scale);
     if (composition == null and e.hasSelection()) {
         const range = e.selectionRange();
         try marks(c, l, range.start, range.end, x, y, false);
     }
+    var caret_y = y + cy;
+    var caret_h = l.line_height;
     if (display.len == 0 and o.placeholder.len > 0) {
         var placeholder = try textLayout(c, o.placeholder, o, q[2], multi);
         defer placeholder.deinit();
-        try placeholder.emitGlyphs(c.scene, x, y, c.palette.text_subtle);
+        const py = originY(q, placeholder, multi, 0);
+        try placeholder.emitGlyphs(c.scene, x, py, c.palette.text_subtle);
+        caret_y = py;
+        caret_h = @max(l.line_height, placeholder.line_height);
     } else try l.emitGlyphs(c.scene, x, y, c.palette.text);
     if (composition) |p| try marks(c, l, p.range.start, p.range.start + p.preedit.len, x, y, true);
     if (result.focused) {
-        const caret_rect = draw.Rect{ x + cx, y + cy, @max(1, c.scale), l.line_height };
-        try c.scene.box(caret_rect, 0, c.palette.accent);
+        const caret_rect = draw.Rect{ x + cx, caret_y, caret_w, caret_h };
         c.caret_screen_rect = caret_rect;
         result.caret_screen_rect = caret_rect;
+        const show_caret = try c.caretBlink(id, true, caret, had_interaction or result.changed, composition != null);
+        if (show_caret and (composition != null or !e.hasSelection())) {
+            try c.scene.box(caret_rect, 0, c.palette.accent);
+        }
     }
-    if (state.ctx_menu_open) {
-        const menu_id = ctx.childId(id, 0xCE71);
-        const anchor = ctx.rect(state.ctx_menu_x, state.ctx_menu_y, 1, 1);
+    const menu_id = ctx.childId(id, 0xCE71);
+    const menu_mem = try c.memory(id);
+    var ctx_menu_open = menu_mem.ctx_menu_open;
+    const ctx_menu_x = menu_mem.ctx_menu_x;
+    const ctx_menu_y = menu_mem.ctx_menu_y;
+    if (ctx_menu_open or overlays.popoverMounted(c, menu_id)) {
+        const anchor = ctx.rect(ctx_menu_x, ctx_menu_y, 1, 1);
         const MenuAction = enum { cut, copy, paste, select_all, undo, redo };
         const Item = struct { label: []const u8, shortcut: []const u8, action: MenuAction, enabled: bool };
         const is_mac = @import("builtin").os.tag == .macos;
@@ -205,11 +239,28 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
             var base_id: u64 = 0;
             var item_list: [6]Item = undefined;
             fn paint(ui_c: *C, pr: ctx.Rect) anyerror!void {
-                var py = pr.y + 6;
+                var active_row: ?ctx.Rect = null;
+                var hits: [6]ctx.Interaction = undefined;
+                var py = pr.y + 5;
                 for (item_list, 0..) |it, idx| {
-                    const menu_row = ctx.rect(pr.x + 6, py, pr.w - 12, 26);
-                    const hit = try ui_c.control(ctx.childId(base_id, idx + 1), menu_row, it.enabled);
-                    if (hit.hovered and it.enabled) try ui_c.box(menu_row, 6, ui_c.palette.surface_hover);
+                    const menu_row = ctx.rect(pr.x + 5, py, pr.w - 10, 28);
+                    hits[idx] = try ui_c.control(ctx.childId(base_id, idx + 1), menu_row, it.enabled);
+                    if (it.enabled and (hits[idx].hovered or (hits[idx].focused and ui_c.focus_visible))) {
+                        active_row = ctx.rect(5, py - pr.y, pr.w - 10, 28);
+                    }
+                    py += 28;
+                }
+                const hl = try ui_c.slidingHighlight(ctx.childId(base_id, std.math.maxInt(usize) - 4), active_row, ui_c.focus_visible);
+                if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
+                    const hl_r = ctx.rect(pr.x + hl.r.x, pr.y + hl.r.y, hl.r.w, hl.r.h);
+                    const hl_fill = theme.withAlpha(ui_c.palette.accent_surface, ui_c.palette.accent_surface[3] * hl.alpha);
+                    const hl_rim = theme.withAlpha(ui_c.palette.accent, (if (ui_c.palette.dark) @as(f32, 0.26) else 0.22) * hl.alpha);
+                    try ui_c.border(hl_r, 9, hl_fill, hl_rim, 1 / ui_c.scale);
+                }
+                py = pr.y + 5;
+                for (item_list, 0..) |it, idx| {
+                    const menu_row = ctx.rect(pr.x + 5, py, pr.w - 10, 28);
+                    const hit = hits[idx];
                     const ink = if (it.enabled) ui_c.palette.text else ui_c.palette.text_subtle;
                     try ui_c.label(ctx.rect(menu_row.x + 8, menu_row.y, menu_row.w - 64, menu_row.h), it.label, 12.5, ink, false);
                     try ui_c.labelStyled(ctx.rect(menu_row.right() - 56, menu_row.y, 48, menu_row.h), it.shortcut, .{ .px = 11, .color = ui_c.palette.text_subtle, .align_x = .right });
@@ -237,11 +288,12 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
             }
         };
         StateBox.editor_ptr = e;
-        StateBox.open_ptr = &state.ctx_menu_open;
+        StateBox.open_ptr = &ctx_menu_open;
         StateBox.changed_ptr = &result.changed;
         StateBox.base_id = menu_id;
         StateBox.item_list = items;
-        _ = try overlays.popover(c, menu_id, anchor, .{ .w = 180, .h = @as(f32, @floatFromInt(items.len)) * 28 + 12 }, &state.ctx_menu_open, StateBox.paint);
+        _ = try overlays.popover(c, menu_id, anchor, .{ .w = 188, .h = @as(f32, @floatFromInt(items.len)) * 28 + 10, .radius = 14, .kind = @import("glass.zig").OverlayKind.dropdown }, &ctx_menu_open, StateBox.paint);
+        (try c.memory(id)).ctx_menu_open = ctx_menu_open;
     }
     return result;
 }

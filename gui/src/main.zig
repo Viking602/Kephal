@@ -32,23 +32,71 @@ const Host = struct {
     sample_seconds: u32 = 1,
     idle_ms: u32 = 250,
     idle_probe: std.atomic.Value(bool) = .init(false),
+    wake_ready: std.atomic.Value(bool) = .init(false),
+    warmed_up: bool = false,
+    immediate_followup: bool = false,
+    smoke_mode: bool = false,
+    in_live_paint: bool = false,
+    bounds_dirty: bool = false,
+    bounds_dirty_at: i64 = 0,
+    needs_unfocused_paint: bool = false,
+    last_insets_left: f32 = -1,
+    profile_frames: u32 = 0,
+    fn earlyWake(ptr: ?*anyopaque) void {
+        const host: *Host = @ptrCast(@alignCast(ptr orelse return));
+        if (host.wake_ready.load(.acquire)) host.window.postWake();
+    }
+    fn captureWindowBounds(host: *Host, d: *root.Desktop) void {
+        const p = &d.prefs.value;
+        p.WindowMaximized = host.window.isMaximized();
+        if (!p.WindowMaximized) if (host.window.bounds()) |bounds| {
+            p.WindowX = bounds.x;
+            p.WindowY = bounds.y;
+            p.WindowWidth = bounds.w;
+            p.WindowHeight = bounds.h;
+            p.WindowCustomSize = true;
+        };
+    }
+    fn paintLiveResize(h: *Host) void {
+        if (h.smoke_mode or h.in_live_paint or h.frame_start == 0) return;
+        const d = h.desktop orelse return;
+        if (d.quit or h.window.isMinimized()) return;
+        const size = h.window.size();
+        if (size.w == 0 or size.h == 0) return;
+        const scale = kit.scene.number(h.window.dpi) / 96;
+        const insets_left = h.window.titlebarInsets().left;
+        if (size.w == d.size.w and size.h == d.size.h and scale == d.dpi_scale and insets_left == h.last_insets_left and !d.c.renderer.?.present_deferred) return;
+        h.in_live_paint = true;
+        defer h.in_live_paint = false;
+        h.last_insets_left = insets_left;
+        h.needs_unfocused_paint = false;
+        const before_serial = d.c.serial;
+        // Re-anchor clock when waking from idle so live-resize frames have crisp dt.
+        d.c.now = @as(f64, @floatFromInt(kit.platform.now())) / @as(f64, @floatFromInt(h.window.frequency));
+        _ = h.frame() catch |err| {
+            d.notice(@errorName(err));
+            return;
+        };
+        if (d.c.serial != before_serial) d.c.requested = false;
+    }
     fn event(ptr: *anyopaque, ev: kit.platform.Event) void {
         const host: *Host = @ptrCast(@alignCast(ptr));
         const d = host.desktop orelse return;
         if (ev != .wake) host.input_serial +%= 1;
-        if ((ev == .resize or ev == .close_requested) and d.config.persist and !host.window.isMinimized()) {
-            const p = &d.prefs.value;
-            p.WindowMaximized = host.window.isMaximized();
-            if (!p.WindowMaximized) if (host.window.bounds()) |bounds| {
-                p.WindowX = bounds.x;
-                p.WindowY = bounds.y;
-                p.WindowWidth = bounds.w;
-                p.WindowHeight = bounds.h;
-                p.WindowCustomSize = true;
-            };
+        if (ev == .resize and d.config.persist and !host.window.isMinimized()) {
+            // Defer atomic layout.json fsync until live resize settles so dragging
+            // or zooming never stalls the GPU thread on disk I/O.
+            host.captureWindowBounds(d);
+            host.bounds_dirty = true;
+            host.bounds_dirty_at = kit.platform.now();
+        } else if (ev == .close_requested and d.config.persist and !host.window.isMinimized()) {
+            host.captureWindowBounds(d);
+            host.bounds_dirty = false;
             d.changed();
         }
+        if (ev == .resize or ev == .dpi_change) host.needs_unfocused_paint = true;
         d.event(ev) catch |err| d.notice(@errorName(err));
+        if (ev == .resize or ev == .dpi_change) host.paintLiveResize();
     }
     fn frame(h: *Host) !kit.scene.Mode {
         const d = h.desktop.?;
@@ -60,7 +108,23 @@ const Host = struct {
         if (renderer.present_deferred) {
             if (!try renderer.retryPresent() or !d.frameRequested()) return .unchanged;
         }
-        return d.frame(size.w, size.h, kit.scene.number(h.window.dpi) / 96, now, true);
+        const mode = try d.frame(size.w, size.h, kit.scene.number(h.window.dpi) / 96, now, true);
+        if (profile_enabled and h.profile_frames < 5) {
+            h.profile_frames += 1;
+            const elapsed_ms = @as(f64, @floatFromInt(kit.platform.now() - profile_t0)) * 1000.0 / @as(f64, @floatFromInt(h.window.frequency));
+            const frame_ms = @as(f64, @floatFromInt(kit.platform.now() - h.frame_start)) * 1000.0 / @as(f64, @floatFromInt(h.window.frequency));
+            const project_count: usize = if (d.store.snapshot) |s| (if (s.value.Projects) |ps| ps.len else 0) else 0;
+            std.debug.print("[startup +{d:6.1}ms] frame#{d} took {d:5.1}ms mode={s} snap={any} projects={d} timeline={d}\n", .{
+                elapsed_ms,
+                h.profile_frames,
+                frame_ms,
+                @tagName(mode),
+                d.store.snapshot != null,
+                project_count,
+                d.store.timeline.len,
+            });
+        }
+        return mode;
     }
 
     fn frameRate(h: *const Host, d: *const root.Desktop) u32 {
@@ -72,32 +136,50 @@ const Host = struct {
     const Loop = struct {
         allow_followup: bool = true,
         was_visible: bool = false,
+        was_idle: bool = true,
         input: u64 = 0,
     };
 
     fn dispatch(h: *Host, loop: *Loop, frame_due: bool) !u32 {
         const d = h.desktop.?;
-        h.window.pump();
+        // On Frame 1 bootstrap, render and submit before the first OS event pump
+        // (macOS AppKit's initial pump/updateWindows flushes WindowServer for ~60ms).
+        if (h.frame_start != 0) h.window.pump();
         if (d.quit) return 0;
-        if (h.window.takeAppearanceChanged()) d.refreshSystemAppearance();
+        if (h.window.takeAppearanceChanged()) {
+            d.refreshSystemAppearance();
+            h.needs_unfocused_paint = true;
+        }
+        if (h.bounds_dirty and !h.window.inLiveResize()) {
+            const now_ticks = kit.platform.now();
+            const quiet_ticks = @divTrunc(h.window.frequency * 3, 10);
+            if (now_ticks - h.bounds_dirty_at >= quiet_ticks) {
+                h.bounds_dirty = false;
+                d.prefs_dirty = true;
+                try d.flush();
+            } else {
+                const remain_ms: u32 = @intCast(@max(@as(i64, 15), @divTrunc((quiet_ticks - (now_ticks - h.bounds_dirty_at)) * 1000, h.window.frequency)));
+                h.window.scheduleWakeAfterMs(remain_ms);
+            }
+        }
         if (d.awakened or d.store.refresh_snapshot) {
             const before = d.store.dirty_any;
             const requested = d.c.requested;
             try d.drain();
             if (d.store.dirty_any != before or (d.c.requested and !requested)) loop.allow_followup = true;
         }
-        // Wayland maps the toplevel (and can give it focus) after its first buffer.
-        const bootstrap = h.window.needsInitialPresent() and (h.frame_start == 0 or d.c.renderer.?.present_deferred);
+        // Present Frame 1 immediately on all platforms (without waiting for async
+        // window-activation focus events) so cold-start shows the painted UI at T+0.
+        const bootstrap = h.frame_start == 0 or (h.window.needsInitialPresent() and d.c.renderer.?.present_deferred);
         const size = h.window.size();
-        const visible = (bootstrap or (d.c.scheduler.window_focused and h.window.drawable())) and size.w > 0 and size.h > 0;
+        const resized = d.size.w != 0 and (size.w != d.size.w or size.h != d.size.h);
+        const visible = (bootstrap or (h.window.drawable() and (d.c.scheduler.window_focused or resized or h.needs_unfocused_paint))) and size.w > 0 and size.h > 0;
         const timer_fired = h.window.takeTimerFired();
         if (!visible) {
             loop.was_visible = false;
+            loop.was_idle = true;
             h.window.cancelWake();
             return 0;
-        }
-        if (!loop.was_visible) {
-            d.c.now = @as(f64, @floatFromInt(kit.platform.now())) / @as(f64, @floatFromInt(h.window.frequency));
         }
         if (!loop.was_visible or timer_fired) {
             d.c.requestFrame();
@@ -107,25 +189,63 @@ const Host = struct {
         loop.input = h.input_serial;
         loop.was_visible = true;
         if (frame_due and h.frameRate(d) != 0) {
+            if (loop.was_idle) {
+                // Re-anchor the frame clock when waking from 0-FPS idle so newly
+                // triggered modal/tab/hover animations never jump across idle time.
+                d.c.now = @as(f64, @floatFromInt(kit.platform.now())) / @as(f64, @floatFromInt(h.window.frequency));
+            }
             const serial = d.c.serial;
+            const had_overlay = d.overlay();
+            h.needs_unfocused_paint = false;
+            h.last_insets_left = h.window.titlebarInsets().left;
             _ = try h.frame();
+            if (d.c.serial != serial) loop.was_idle = false;
+            if (!had_overlay and d.overlay() and d.c.requested) {
+                // An action emitted during this frame (e.g. clicking the Settings button)
+                // just opened a modal/overlay. Present its first frame immediately instead
+                // of sleeping a full vsync period before starting the modal transition.
+                h.immediate_followup = true;
+            }
+            // After Frame 1 is on screen, warm up modal/glass pipelines, Settings icons/glyphs,
+            // and async OS font enumeration, then persist caches so future cold starts AND
+            // first-time Settings opens have near-zero latency.
+            if (!h.warmed_up and h.frame_start != 0 and d.config.persist) {
+                h.warmed_up = true;
+                d.warmupSettingsUi();
+                if (d.c.renderer) |r| {
+                    r.warmupEffects() catch {};
+                    r.savePipelineCache(std.heap.c_allocator, d.io, d.config.dir);
+                }
+                d.c.text.fonts.saveFallbackCache(d.io, d.config.dir);
+            }
             // A deferred present can retry without consuming pending layout or input.
             if (d.c.serial != serial and d.c.requested) {
                 if (!loop.allow_followup) d.c.requested = false;
                 loop.allow_followup = false;
             }
-            if (!d.c.scheduler.window_focused and !d.c.renderer.?.present_deferred) return 0;
+            if (!d.c.scheduler.window_focused and !d.c.renderer.?.present_deferred) {
+                loop.was_idle = true;
+                return 0;
+            }
         }
-        return h.frameRate(d);
+        const rate = h.frameRate(d);
+        if (rate == 0) loop.was_idle = true;
+        return rate;
     }
 
     fn run(h: *Host) !void {
         const d = h.desktop.?;
         var loop: Loop = .{};
-        var due = false;
+        // Present Frame 1 immediately on loop entry instead of waiting one refresh period.
+        var due = true;
         while (!d.quit) {
             const hz = try h.dispatch(&loop, due);
             if (d.quit) break;
+            if (h.immediate_followup) {
+                h.immediate_followup = false;
+                due = true;
+                continue;
+            }
             due = h.window.waitRate(hz != 0, hz);
         }
         if (d.worker) |q| {
@@ -143,7 +263,14 @@ const Host = struct {
                 if (q.next_ticket == next_ticket) return error.SettingsSaveIncomplete;
             }
         }
+        if (h.bounds_dirty) {
+            h.bounds_dirty = false;
+            d.prefs_dirty = true;
+        }
         try d.flush();
+        d.flushBootstrapCache();
+        if (d.config.persist) if (d.c.renderer) |r| r.savePipelineCache(std.heap.c_allocator, d.io, d.config.dir);
+        if (!h.smoke_mode and d.worker != null) d.shutdownDaemonIfIdle();
     }
     fn sampleFrame(h: *Host) !kit.scene.Mode {
         const mode = try h.frame();
@@ -368,14 +495,33 @@ const Host = struct {
         try h.checkParked("idle", false);
     }
 };
+var profile_enabled: bool = false;
+var profile_t0: i64 = 0;
+
+fn profMark(freq: i64, label: []const u8) void {
+    if (!profile_enabled) return;
+    const ms = @as(f64, @floatFromInt(kit.platform.now() - profile_t0)) * 1000.0 / @as(f64, @floatFromInt(freq));
+    std.debug.print("[startup +{d:6.1}ms] {s}\n", .{ ms, label });
+}
+
 pub fn main(init: std.process.Init) !void {
+    profile_enabled = init.environ_map.get("KEPHAL_PROFILE_STARTUP") != null;
+    profile_t0 = kit.platform.now();
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const opts = try Opts.parse(args[1..]);
     const dir = if (opts.dir) |override| try std.fs.path.resolveAlloc(a, &.{ try std.process.currentPathAlloc(init.io, a), override }) else try app.daemon.resolveDataDir(a, init.io, init.environ_map.*);
     const default_daemon = comptime "kephal" ++ builtin.target.exeFileExt();
-    const exe = opts.exe orelse try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(init.io, a), default_daemon });
-    var host: Host = .{};
+    const dev_daemon = comptime "kephal-dev" ++ builtin.target.exeFileExt();
+    const exe = opts.exe orelse blk: {
+        const exe_dir = try std.process.executableDirPathAlloc(init.io, a);
+        const prod = try std.fs.path.join(a, &.{ exe_dir, default_daemon });
+        if (std.Io.Dir.cwd().statFile(init.io, prod, .{})) |_| break :blk prod else |_| {}
+        const dev = try std.fs.path.join(a, &.{ exe_dir, dev_daemon });
+        if (std.Io.Dir.cwd().statFile(init.io, dev, .{})) |_| break :blk dev else |_| {}
+        break :blk prod;
+    };
+    var host: Host = .{ .smoke_mode = opts.smoke };
     if (opts.smoke) if (init.environ_map.get("KEPHAL_SMOKE_SECONDS")) |raw| {
         const seconds = std.math.clamp(try std.fmt.parseInt(u32, raw, 10), 1, 120);
         host.sample_seconds = seconds;
@@ -383,26 +529,83 @@ pub fn main(init: std.process.Init) !void {
     };
     var thread_init = kit.platform.initThread();
     defer thread_init.deinit();
-    try host.window.open(&host, Host.event, opts.smoke);
-    defer host.window.close();
-    if (opts.smoke) host.window.resize(1440, 900);
+
+    // Load saved layout prefs BEFORE window.open so:
+    // 1) We open the OS window directly at its final bounds & theme background color
+    //    (saving ~64ms post-open resize/move + zero blank-window flash).
+    // 2) We immediately overlap daemon IPC (snapshot/settings/probe) with AppKit/OS
+    //    window creation (~150ms) so live data is ALREADY in RAM before Frame 1.
+    var initial_win: kit.platform.InitialWindow = .{};
+    var saved_thread: []const u8 = "";
+    var saved_prefs: ?std.json.Parsed(app.prefs.Prefs) = null;
+    defer if (saved_prefs) |sp| sp.deinit();
+    if (opts.smoke) {
+        initial_win.width = 1440;
+        initial_win.height = 900;
+    } else if (app.prefs.load(a, init.io, dir)) |saved| {
+        saved_prefs = saved;
+        saved_thread = saved.value.Thread;
+        if (saved.value.WindowCustomSize) {
+            initial_win.width = @intCast(std.math.clamp(saved.value.WindowWidth, 740, 16384));
+            initial_win.height = @intCast(std.math.clamp(saved.value.WindowHeight, 560, 16384));
+        }
+        if (saved.value.WindowX) |x| if (saved.value.WindowY) |y| {
+            initial_win.x = x;
+            initial_win.y = y;
+        };
+        initial_win.maximized = saved.value.WindowMaximized;
+        if (std.mem.eql(u8, saved.value.Appearance, "dark")) {
+            initial_win.dark = true;
+        } else if (std.mem.eql(u8, saved.value.Appearance, "light")) {
+            initial_win.dark = false;
+        } else {
+            initial_win.dark = kit.platform.systemPrefersDark();
+        }
+    } else |_| {}
+
+    var early_worker: ?*app.worker.AsyncWorker = null;
+    var early_snapshot_ticket: ?u64 = null;
+    errdefer if (early_worker) |w| w.destroy();
+    if (!opts.smoke and !opts.offline) {
+        if (app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = init.io, .data_dir = dir }, 0, Host.earlyWake, &host)) |w| {
+            early_worker = w;
+            // Pre-enqueue the home-screen bootstrap RPCs right now so they complete
+            // in parallel while the OS creates the window and Vulkan initializes.
+            const snap_body = std.json.Stringify.valueAlloc(a, app.protocol.ThreadParams{ .ThreadID = saved_thread }, .{ .emit_null_optional_fields = false }) catch "{\"ThreadID\":\"\"}";
+            early_snapshot_ticket = w.submit("snapshot", "", snap_body, 10000) catch null;
+            _ = w.submit("ping", "", "null", 3000) catch {};
+            _ = w.submit("settings.get", "", "null", 5000) catch {};
+            _ = w.submit("probe", "", "{\"CachedOnly\":true}", 10000) catch {};
+        } else |_| {}
+    }
+
+    // Load persisted Vulkan pipeline cache (if present) so cold shader compilation is skipped.
+    var pipeline_cache_bytes: ?[]u8 = null;
+    defer if (pipeline_cache_bytes) |b| std.heap.c_allocator.free(b);
+    if (!opts.smoke) {
+        if (std.fs.path.join(a, &.{ dir, "vk-pipeline-cache.bin" })) |cache_path| {
+            pipeline_cache_bytes = std.Io.Dir.cwd().readFileAlloc(init.io, cache_path, std.heap.c_allocator, .limited(32 << 20)) catch null;
+        } else |_| {}
+    }
+
+    try host.window.openConfigured(&host, Host.event, opts.smoke, initial_win);
+    defer {
+        host.wake_ready.store(false, .release);
+        host.window.close();
+    }
+    profMark(host.window.frequency, "window.openConfigured");
     const size = host.window.size();
-    const renderer = try kit.vk_renderer.Renderer.open(host.window.surface(), size.w, size.h, kit.scene.number(host.window.dpi) / 96);
+    const renderer = try kit.vk_renderer.Renderer.openWithCache(host.window.surface(), size.w, size.h, kit.scene.number(host.window.dpi) / 96, pipeline_cache_bytes);
     defer renderer.close();
+    profMark(host.window.frequency, "Renderer.open");
     if (opts.smoke) if (init.environ_map.get("KEPHAL_SMOKE_PRESENT_MODE")) |value| {
         renderer.backend.target.mailbox = std.mem.eql(u8, value, "MAILBOX");
         renderer.backend.target.stale = true;
     };
     var d = try root.Desktop.init(std.heap.c_allocator, init.io, .{ .dir = dir, .daemon_exe = exe, .persist = !opts.smoke }, renderer);
     defer d.deinit();
+    profMark(host.window.frequency, "Desktop.init");
     d.bind(&host.window);
-    if (d.prefs.value.WindowCustomSize) host.window.resize(@intCast(std.math.clamp(d.prefs.value.WindowWidth, 740, 16384)), @intCast(std.math.clamp(d.prefs.value.WindowHeight, 560, 16384)));
-    if (d.prefs.value.WindowX) |x| {
-        if (d.prefs.value.WindowY) |y| {
-            host.window.setPosition(x, y);
-        }
-    }
-    if (d.prefs.value.WindowMaximized) host.window.caption(.maximize);
     if (!opts.smoke) {
         d.c.scheduler.window_focused = host.window.focused();
         d.notifications.window_focused = d.c.scheduler.window_focused;
@@ -410,7 +613,21 @@ pub fn main(init: std.process.Init) !void {
     host.desktop = &d;
     defer host.desktop = null;
     if (opts.smoke) return host.smoke();
-    if (!opts.offline) try d.connect();
+    if (!opts.offline) {
+        if (early_worker) |w| {
+            early_worker = null;
+            try d.attachEarlyWorker(w, early_snapshot_ticket);
+        } else {
+            try d.connect();
+        }
+        host.wake_ready.store(true, .release);
+        // Drain any early RPC results that already completed during window.open + Renderer.open
+        // so Frame 1 renders live daemon state immediately.
+        try d.drain();
+    } else {
+        host.wake_ready.store(true, .release);
+    }
+    profMark(host.window.frequency, "Desktop.connect+drain");
     try host.run();
 }
 test "desktop flags validate missing paths and support offline mode" {

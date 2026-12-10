@@ -10,16 +10,96 @@ const id = m.id;
 const alpha = ui.theme.withAlpha;
 
 fn tokenCount(f: *m.Frame, count: i64) !m.Str {
-    const n: f64 = @floatFromInt(count);
-    for ([_]f64{ 1e6, 1e3 }, [_]m.Str{ "M", "K" }) |unit, suffix| {
-        if (n >= unit) return f.fmt("{d:.1}{s}", .{ n / unit, suffix });
+    const n: f64 = @floatFromInt(@max(0, count));
+    if (n >= 1e6) return f.fmt("{d:.1}M", .{n / 1e6});
+    if (n >= 1e3) return f.fmt("{d:.1}K", .{n / 1e3});
+    return f.fmt("{d}", .{@max(0, count)});
+}
+
+fn cacheHitRate(in_tok: i64, cache_read: i64, cache_write: i64) ?f64 {
+    if (cache_read <= 0) return null;
+    const denom: f64 = @floatFromInt(@max(0, in_tok) + cache_read + @max(0, cache_write));
+    if (denom <= 0) return null;
+    return @as(f64, @floatFromInt(cache_read)) * 100.0 / denom;
+}
+
+fn runtimeDisplayName(raw: m.Str) m.Str {
+    const key = quotaProviderKey(raw);
+    if (m.equal(key, "codex")) return "Codex";
+    if (m.equal(key, "claude")) return "Claude Code";
+    if (m.equal(key, "agy")) return "AGY";
+    if (m.equal(key, "pi")) return "Pi";
+    if (m.equal(key, "dim")) return "DimAgent";
+    return m.fallback(raw, "—");
+}
+
+fn agentBrandHue(pal: ui.theme.Palette, rt: m.Str) w.Color {
+    const key = quotaProviderKey(rt);
+    if (m.equal(key, "codex")) return ui.theme.hex(0x10B981);
+    if (m.equal(key, "claude")) return ui.theme.hex(0xEA580C);
+    if (m.equal(key, "agy")) return pal.accent;
+    if (m.equal(key, "pi")) return ui.theme.hex(0xA855F7);
+    if (m.equal(key, "dim")) return ui.theme.hex(0x22C55E);
+    return pal.text_muted;
+}
+
+fn shortDate(date: m.Str) m.Str {
+    if (date.len >= 10 and date[4] == '-' and date[7] == '-') return date[5..10];
+    return date;
+}
+
+fn projectInitials(name: m.Str, buf: *[2]u8) m.Str {
+    const trimmed = std.mem.trim(u8, name, " \t\r\n");
+    if (trimmed.len == 0) {
+        buf.* = .{ '?', 0 };
+        return buf[0..1];
     }
-    return f.fmt("{d}", .{count});
+    var count: usize = 0;
+    var prev_sep = true;
+    for (trimmed) |ch| {
+        const is_sep = ch == '-' or ch == '_' or ch == ' ' or ch == '/' or ch == '.';
+        if (!is_sep and prev_sep and std.ascii.isAlphanumeric(ch)) {
+            buf[count] = std.ascii.toUpper(ch);
+            count += 1;
+            if (count == 2) return buf[0..2];
+        }
+        prev_sep = is_sep;
+    }
+    if (count < 2) {
+        count = 0;
+        for (trimmed) |ch| {
+            if (!std.ascii.isAlphanumeric(ch)) continue;
+            buf[count] = std.ascii.toUpper(ch);
+            count += 1;
+            if (count == 2) break;
+        }
+    }
+    if (count == 0) {
+        const take = @min(trimmed.len, 2);
+        return trimmed[0..take];
+    }
+    return buf[0..count];
+}
+
+fn projectHue(pal: ui.theme.Palette, name: m.Str) w.Color {
+    const hues = [_]w.Color{
+        ui.theme.hex(0xD97706),
+        ui.theme.hex(0xDC2626),
+        ui.theme.hex(0x2563EB),
+        ui.theme.hex(0x0D9488),
+        ui.theme.hex(0x16A34A),
+        ui.theme.hex(0x7C3AED),
+        ui.theme.hex(0xDB2777),
+        pal.accent,
+    };
+    const h = std.hash.Wyhash.hash(0, name);
+    return hues[@intCast(h % hues.len)];
 }
 
 const CockpitCard = struct {
     provider: m.protocol.ProviderQuotaInfo,
     builtin: bool,
+    email: m.Str = "",
 
     fn hasData(card: CockpitCard) bool {
         const p = card.provider;
@@ -68,7 +148,11 @@ fn cockpitCards(allocator: std.mem.Allocator, data: *const m.SettingsData) ![]co
         const rt = g.runtime(data, key) orelse continue;
         const account = rt.Account orelse m.protocol.AccountInfo{};
         if (rt.Quota == null and !account.logged_in) continue;
-        try cards.append(allocator, .{ .builtin = true, .provider = .{ .provider_id = key, .provider_name = name, .quota = rt.Quota, .plan = account.plan } });
+        try cards.append(allocator, .{
+            .builtin = true,
+            .email = account.email,
+            .provider = .{ .provider_id = key, .provider_name = name, .quota = rt.Quota, .plan = account.plan },
+        });
     }
     for (data.quotas) |provider| {
         const key = quotaProviderKey(provider.provider_id);
@@ -246,12 +330,18 @@ pub fn paint(p: *Pane) !void {
     const cockpit = try cockpitCards(c.temp(), &s.data);
     const now = nowSeconds();
     const today = LocalTime.from(now) orelse return error.InvalidLocalTime;
+
+    // 1. Quota Cockpit (header + 2x2 / 3-col radial dial cards or compact rows)
     try cockpitDeck(p, cockpit, now, today);
+
+    // 2. Reset Schedule (7-day calendar strip + expandable timeline)
     try resetSchedule(p, cockpit, now, today);
+
+    // 3. 4-Card KPI Telemetry Row
     try telemetry(p);
+
     const stats = s.data.usage_stats;
     const days: []const m.protocol.UsageDayBucket = if (stats) |v| v.daily orelse &.{} else &.{};
-    // Some older snapshots only carry aggregate periods.
     if (days.len == 0) {
         var windows: std.ArrayList(m.Str) = .empty;
         for (s.data.usage, [_]m.Str{ s.local("Today", "今日"), s.local("7 days", "近 7 天"), s.local("30 days", "近 30 天") }) |summary, period| {
@@ -261,33 +351,11 @@ pub fn paint(p: *Pane) !void {
     }
 
     if (stats) |v| {
-        // 14/30d token trend bar chart
-        if (days.len > 0) try dailyTrendChart(p, days);
+        // 4. 2-Column Analytics Bento: Activity Trend Card | Agent Composition Card
+        try analyticsBento(p, v, today);
 
-        // 24-hour & weekday activity rhythm heatbars
-        const hourly = v.hourly_turns orelse &.{};
-        const weekday = v.weekday_turns orelse &.{};
-        if (hourly.len > 0 or weekday.len > 0) try activityRhythm(p, hourly, weekday);
-
-        if (v.by_runtime) |items| if (items.len > 0) {
-            try p.section(s.local("By runtime", "按智能体分布"));
-            var total: f32 = 0;
-            for (items) |item| total += l.num(@max(0, item.total_tokens));
-            for (items) |item| {
-                const row = p.spacedRow(28, 0);
-                if (row.intersect(p.view).isEmpty()) continue;
-                const width = @min(200, row.w * 0.32);
-                const track = rect(row.right() - 48 - width, row.y + 12, width, 4);
-                const pct = l.num(@max(0, item.total_tokens)) / @max(total, 1);
-                try c.label(rect(row.x, row.y, track.x - row.x - 8, row.h), item.runtime, 12.5, c.palette.text, false);
-                try progress(c, track, pct * 100, c.palette.accent);
-                try l.numericLabel(c, rect(row.right() - 42, row.y, 42, row.h), try percent(f, pct * 100), 12, c.palette.text_muted);
-            }
-        };
-
-        // Top Models & Top Projects ranking tables
-        if (v.by_model) |models| if (models.len > 0) try topModelsTable(p, models);
-        if (v.by_project) |projs| if (projs.len > 0) try topProjectsTable(p, projs);
+        // 5. 2-Column Bottom Leaderboards: Project Activity Card | Top Models Card
+        try leaderboardBento(p, v);
     }
 
     // Codex Quota Reset Confirmation Modal
@@ -313,33 +381,322 @@ pub fn paint(p: *Pane) !void {
     }
 }
 
-fn dailyTrendChart(p: *Pane, days: []const m.protocol.UsageDayBucket) !void {
-    const f = p.f;
+// ============================================================================
+// Section 4: 2-Column Analytics Bento (Trend + Rhythm | Agent Composition)
+// ============================================================================
+
+const TrendSummary = struct {
+    total_turns: i64 = 0,
+    total_tokens: i64 = 0,
+    avg_turns: f64 = 0,
+    avg_tokens: f64 = 0,
+    max_val: f64 = 0,
+    peak_idx: ?usize = null,
+    peak_date: m.Str = "",
+    active_days: usize = 0,
+    streak_days: usize = 0,
+    delta_pct: f64 = 0,
+    has_delta: bool = false,
+};
+
+fn parseDateComponents(date: m.Str) ?struct { y: i32, m: u8, d: u8 } {
+    if (date.len < 10 or date[4] != '-' or date[7] != '-') return null;
+    const y = std.fmt.parseInt(i32, date[0..4], 10) catch return null;
+    const mo = std.fmt.parseInt(u8, date[5..7], 10) catch return null;
+    const da = std.fmt.parseInt(u8, date[8..10], 10) catch return null;
+    if (mo < 1 or mo > 12 or da < 1 or da > 31) return null;
+    return .{ .y = y, .m = mo, .d = da };
+}
+
+// Civil days since 1970-01-01 (Howard Hinnant's algorithm)
+fn civilFromDays(z_in: i64) struct { y: i32, m: u8, d: u8 } {
+    const z = z_in + 719468;
+    const era = @divFloor(z, 146097);
+    const doe: u64 = @intCast(z - era * 146097);
+    const yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const y_raw: i64 = @as(i64, @intCast(yoe)) + era * 400;
+    const doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const mp = (5 * doy + 2) / 153;
+    const d: u8 = @intCast(doy - (153 * mp + 2) / 5 + 1);
+    const mo: u8 = @intCast(if (mp < 10) mp + 3 else mp - 9);
+    const y: i32 = @intCast(y_raw + @as(i64, @intFromBool(mo <= 2)));
+    return .{ .y = y, .m = mo, .d = d };
+}
+
+fn daysFromCivil(y_in: i32, mo: u8, d: u8) i64 {
+    const y: i64 = @as(i64, y_in) - @as(i64, @intFromBool(mo <= 2));
+    const era = @divFloor(y, 400);
+    const yoe: u64 = @intCast(y - era * 400);
+    const m_adj: u64 = if (mo > 2) @as(u64, mo) - 3 else @as(u64, mo) + 9;
+    const doy = (153 * m_adj + 2) / 5 + @as(u64, d) - 1;
+    const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + @as(i64, @intCast(doe)) - 719468;
+}
+
+// Mon=0 .. Sun=6
+fn weekdayFromDate(date: m.Str) ?usize {
+    const parts = parseDateComponents(date) orelse return null;
+    const days = daysFromCivil(parts.y, parts.m, parts.d);
+    // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6)
+    const idx = @mod(days + 3, 7);
+    return @intCast(idx);
+}
+
+fn usageWindowBuckets(f: *m.Frame, daily: []const m.protocol.UsageDayBucket, want_days: usize, today: LocalTime) ![]const m.protocol.UsageDayBucket {
+    if (daily.len >= want_days) return daily[daily.len - want_days ..];
+    const out = try f.c.temp().alloc(m.protocol.UsageDayBucket, want_days);
+    const today_days = daysFromCivil(today.year + 1900, @intCast(today.month + 1), @intCast(today.day));
+    if (daily.len == 0) {
+        const start = today_days - @as(i64, @intCast(want_days - 1));
+        for (out, 0..) |*slot, i| {
+            const c = civilFromDays(start + @as(i64, @intCast(i)));
+            slot.* = .{ .date = try f.fmt("{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(@max(0, c.y))), c.m, c.d }) };
+        }
+        return out;
+    }
+    const pad = want_days - daily.len;
+    const first_day = if (parseDateComponents(daily[0].date)) |parts|
+        daysFromCivil(parts.y, parts.m, parts.d)
+    else
+        today_days - @as(i64, @intCast(daily.len - 1));
+    for (0..pad) |i| {
+        const c = civilFromDays(first_day - @as(i64, @intCast(pad - i)));
+        out[i] = .{ .date = try f.fmt("{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(@max(0, c.y))), c.m, c.d }) };
+    }
+    @memcpy(out[pad..], daily);
+    return out;
+}
+
+fn computeTrendSummary(window: []const m.protocol.UsageDayBucket, full: []const m.protocol.UsageDayBucket, by_tokens: bool) TrendSummary {
+    var out = TrendSummary{};
+    if (window.len == 0) return out;
+    for (window, 0..) |d, i| {
+        out.total_turns += @max(0, d.turns);
+        out.total_tokens += @max(0, d.total_tokens);
+        if (d.turns > 0 or d.total_tokens > 0) out.active_days += 1;
+        const val: f64 = @floatFromInt(@max(0, if (by_tokens) d.total_tokens else d.turns));
+        if (val > out.max_val) {
+            out.max_val = val;
+            out.peak_idx = i;
+            out.peak_date = d.date;
+        }
+    }
+    const n: f64 = @floatFromInt(window.len);
+    out.avg_turns = @as(f64, @floatFromInt(out.total_turns)) / n;
+    out.avg_tokens = @as(f64, @floatFromInt(out.total_tokens)) / n;
+
+    const src = if (full.len >= window.len) full else window;
+    var end: isize = @as(isize, @intCast(src.len)) - 1;
+    if (end >= 0 and src[@intCast(end)].turns <= 0 and src[@intCast(end)].total_tokens <= 0) end -= 1;
+    while (end >= 0) : (end -= 1) {
+        const d = src[@intCast(end)];
+        if (d.turns > 0 or d.total_tokens > 0) out.streak_days += 1 else break;
+    }
+
+    const sumSlice = struct {
+        fn run(sl: []const m.protocol.UsageDayBucket, tok: bool) f64 {
+            var acc: f64 = 0;
+            for (sl) |d| acc += @floatFromInt(@max(0, if (tok) d.total_tokens else d.turns));
+            return acc;
+        }
+    }.run;
+
+    var cur_half: f64 = 0;
+    var prev_half: f64 = 0;
+    if (window.len == 7 and full.len >= 14) {
+        cur_half = sumSlice(full[full.len - 7 ..], by_tokens);
+        prev_half = sumSlice(full[full.len - 14 .. full.len - 7], by_tokens);
+    } else if (window.len >= 2) {
+        const half = window.len / 2;
+        cur_half = sumSlice(window[window.len - half ..], by_tokens);
+        prev_half = sumSlice(window[0..half], by_tokens);
+    }
+    if (prev_half > 0) {
+        out.delta_pct = ((cur_half - prev_half) / prev_half) * 100.0;
+        out.has_delta = true;
+    }
+    return out;
+}
+
+fn formatAvg(f: *m.Frame, avg: f64, by_tokens: bool) !m.Str {
+    if (by_tokens) return tokenCount(f, @intFromFloat(@round(avg)));
+    if (avg >= 100) return f.fmt("{d:.0}", .{avg});
+    if (avg >= 10) return f.fmt("{d:.1}", .{avg});
+    if (avg > 0) return f.fmt("{d:.1}", .{avg});
+    return "0";
+}
+
+fn paintTokenStackedBar(c: *w.UiContext, r: w.Rect, read_tok: i64, write_tok: i64, in_tok: i64, out_tok: i64) !void {
+    const pal = c.palette;
+    const rad = r.h / 2;
+    try c.box(r, rad, alpha(pal.text_subtle, 0.16));
+    const vals = [4]i64{ @max(0, read_tok), @max(0, write_tok), @max(0, in_tok), @max(0, out_tok) };
+    const cols = [4]w.Color{ pal.success, pal.warning, pal.accent, pal.info };
+    var total: f32 = 0;
+    var non_zero: usize = 0;
+    for (vals) |v| {
+        if (v > 0) {
+            total += @floatFromInt(v);
+            non_zero += 1;
+        }
+    }
+    if (total <= 0 or non_zero == 0) return;
+    const gap: f32 = 1.5;
+    const avail = @max(0, r.w - gap * l.num(non_zero - 1));
+    var x = r.x;
+    var seen: usize = 0;
+    for (vals, cols) |v, col| {
+        if (v <= 0) continue;
+        seen += 1;
+        const frac = @as(f32, @floatFromInt(v)) / total;
+        const seg_w = if (seen == non_zero) @max(0, r.right() - x) else @max(2, avail * frac);
+        if (seg_w > 0.5) try c.box(rect(x, r.y, @min(seg_w, @max(0, r.right() - x)), r.h), rad, col);
+        x += seg_w + gap;
+    }
+}
+
+fn trendCardHeight(narrow_card: bool) f32 {
+    // Header (36) + Plot (108) + X-axis (18) + Summary (58) + Breakdown (48) + Rhythm (74 or 146) + paddings/gaps
+    return if (narrow_card) 428 else 360;
+}
+
+fn agentCardHeight(runtimes: []const m.protocol.RuntimeUsageStat) f32 {
+    const count = @max(@as(usize, 1), @min(runtimes.len, 6));
+    return 66 + l.num(count) * 48 + 14;
+}
+
+fn analyticsBento(p: *Pane, stats: m.protocol.UsageStats, today: LocalTime) !void {
+    const days = stats.daily orelse &.{};
+    const runtimes = stats.by_runtime orelse &.{};
+    const hourly = stats.hourly_turns orelse &.{};
+    const weekday = stats.weekday_turns orelse &.{};
+    const has_trend = days.len > 0 or hourly.len > 0 or weekday.len > 0;
+    const has_agents = runtimes.len > 0;
+    if (!has_trend and !has_agents) return;
+
+    p.y += 4;
+    const side_by_side = has_trend and has_agents and p.body.w >= 760;
+    if (side_by_side) {
+        const gap: f32 = 12;
+        const left_w = @floor((p.body.w - gap) * (14.0 / 24.0));
+        const right_w = p.body.w - gap - left_w;
+        const h = @max(trendCardHeight(left_w < 430), agentCardHeight(runtimes));
+        const row = p.spacedRow(h, 12);
+        if (row.intersect(p.view).isEmpty()) return;
+        try paintTrendCard(p.f, rect(row.x, row.y, left_w, row.h), stats, today);
+        try paintAgentCard(p.f, rect(row.x + left_w + gap, row.y, right_w, row.h), runtimes);
+    } else {
+        if (has_trend) {
+            const h = trendCardHeight(p.body.w < 430);
+            const row = p.spacedRow(h, 12);
+            if (!row.intersect(p.view).isEmpty()) try paintTrendCard(p.f, row, stats, today);
+        }
+        if (has_agents) {
+            const h = agentCardHeight(runtimes);
+            const row = p.spacedRow(h, 12);
+            if (!row.intersect(p.view).isEmpty()) try paintAgentCard(p.f, row, runtimes);
+        }
+    }
+}
+
+fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, today: LocalTime) !void {
     const c = f.c;
     const s = f.s;
-    if (days.len == 0) return;
-    const range = try p.segment(id("usage.days"), s.local("Period", "时段"), &.{ "7d", "14d", "30d" }, s.trend_range);
-    if (range) |index| s.trend_range = index;
-    if (try p.segment(id("usage.unit"), s.local("Measure", "统计指标"), &.{ s.local("Turns", "轮次"), s.local("Tokens", "Token") }, @intFromBool(s.trend_tokens))) |index| s.trend_tokens = index == 1;
+    const pal = c.palette;
+    try l.glassCardRadius(c, card_r, 14);
+    const body = card_r.inset(.symmetric(16, 15));
+
     const ranges = [_]usize{ 7, 14, 30 };
-    const count = @min(days.len, ranges[s.trend_range]);
-    const slice = days[days.len - count ..];
-    try p.section(try f.fmt("{s} ({d}{s})", .{ s.local("Daily activity", "每日活跃度"), count, s.local("d", " 天") }));
-    const chart = p.row(92);
-    if (chart.intersect(p.view).isEmpty()) return;
-    var max_tok: i64 = 1;
-    var total: f32 = 0;
-    for (slice) |d| {
-        const v = if (s.trend_tokens) d.total_tokens else d.turns;
-        max_tok = @max(max_tok, v);
-        total += l.num(@max(0, v));
+    const want_days = ranges[@min(s.trend_range, 2)];
+    const full_days = stats.daily orelse &.{};
+    const window = try usageWindowBuckets(f, full_days, want_days, today);
+    const summary = computeTrendSummary(window, full_days, s.trend_tokens);
+
+    // Header controls (7天|14天|30天 + 回合|Token)
+    const range_opts = [_]m.Str{ s.local("7d", "7天"), s.local("14d", "14天"), s.local("30d", "30天") };
+    const unit_opts = [_]m.Str{ s.local("Turns", "回合"), s.local("Tokens", "Token") };
+    const range_w = try segmentWidth(c, &range_opts);
+    const unit_w = try segmentWidth(c, &unit_opts);
+    const ctrl_w = range_w + unit_w + 6;
+    const head_r = rect(body.x, body.y, body.w, 36);
+    const title = switch (want_days) {
+        7 => s.local("7-day activity", "近 7 天使用趋势"),
+        30 => s.local("30-day activity", "近 30 天使用趋势"),
+        else => s.local("14-day activity", "近 14 天使用趋势"),
+    };
+    const title_w = @max(80, head_r.w - ctrl_w - 8);
+    try c.labelWeight(rect(head_r.x, head_r.y, title_w, 19), title, 13.5, w.numericWeight(650), pal.text, false);
+
+    s.trend_range = try segment(c, id("usage.days"), rect(head_r.right() - ctrl_w, head_r.y + 1, range_w, 24), &range_opts, s.trend_range);
+    s.trend_tokens = (try segment(c, id("usage.unit"), rect(head_r.right() - unit_w, head_r.y + 1, unit_w, 24), &unit_opts, @intFromBool(s.trend_tokens))) == 1;
+
+    // Bar Chart Area
+    const plot_top = head_r.bottom() + 8;
+    const plot_h: f32 = 96;
+    const plot = rect(body.x, plot_top, body.w, plot_h);
+    const bar_area = rect(plot.x, plot.y + 14, plot.w, plot.h - 14);
+    const count = window.len;
+    const gap: f32 = if (count > 20) 3 else if (count > 10) 6 else 10;
+    const raw_bw = if (count > 0) (bar_area.w - gap * l.num(count - 1)) / l.num(count) else 10;
+    const bw = @max(3, @min(if (count <= 7) @as(f32, 34) else if (count <= 14) @as(f32, 22) else 12, raw_bw));
+    const slot_w = if (count > 0) (bar_area.w - gap * l.num(count - 1)) / l.num(count) else 10;
+
+    var hovered_day: ?usize = null;
+    for (window, 0..) |d, idx| {
+        const sx = bar_area.x + l.num(idx) * (slot_w + gap);
+        const item_id = m.keyed(id("usage.trend.bar"), d.date);
+        try c.region(item_id, rect(sx, plot.y, slot_w, plot.h), false, .pointer);
+        if (c.hovered == item_id) hovered_day = idx;
     }
-    const plot = rect(chart.x, chart.y + 6, chart.w, 64);
-    const gap: f32 = if (count > 20) 3 else 5;
-    const bw = @max(1, (plot.w - gap * l.num(count - 1)) / l.num(count));
-    var hovered: ?usize = null;
-    for (slice, 0..) |d, idx| {
-        const frac = @as(f32, @floatFromInt(@max(0, if (s.trend_tokens) d.total_tokens else d.turns))) / @as(f32, @floatFromInt(max_tok));
+
+    // Subtitle in header (reflects hovered day or latest active day)
+    const inspect_idx: ?usize = hovered_day orelse blk: {
+        var i = window.len;
+        while (i > 0) {
+            i -= 1;
+            if (window[i].turns > 0 or window[i].total_tokens > 0) break :blk i;
+        }
+        break :blk null;
+    };
+    const sub_text = if (inspect_idx) |idx| blk: {
+        const db = window[idx];
+        const dlbl = if (idx + 1 == window.len) try f.fmt("{s} {s}", .{ s.local("Today", "今天"), shortDate(db.date) }) else shortDate(db.date);
+        if (db.total_tokens > 0) {
+            if (cacheHitRate(db.input_tokens, db.cache_read_tokens, db.cache_write_tokens)) |hit| {
+                break :blk try f.fmt("{s} · {d} {s} · {s} tok · {s} {d:.1}%", .{ dlbl, db.turns, s.local("turns", "回合"), try tokenCount(f, db.total_tokens), s.local("Hit", "命中"), hit });
+            }
+            break :blk try f.fmt("{s} · {d} {s} · {s} tok", .{ dlbl, db.turns, s.local("turns", "回合"), try tokenCount(f, db.total_tokens) });
+        }
+        break :blk try f.fmt("{s} · {d} {s}", .{ dlbl, db.turns, s.local("turns", "回合") });
+    } else s.local("Hover bar to inspect", "悬停柱状图查看详情");
+    try c.label(rect(head_r.x, head_r.y + 20, title_w, 16), sub_text, 11, if (hovered_day != null) pal.text_muted else pal.text_subtle, false);
+
+    // Top-left peak Y-axis caption
+    if (summary.max_val > 0) {
+        const peak_lbl = if (s.trend_tokens) try tokenCount(f, @intFromFloat(@round(summary.max_val))) else try f.fmt("{d:.0}", .{summary.max_val});
+        try c.labelStyled(rect(plot.x, plot.y, 70, 13), peak_lbl, .{ .px = 10, .mono = true, .color = pal.text_subtle });
+    }
+
+    // Dashed average line + right-aligned label
+    const avg_val = if (s.trend_tokens) summary.avg_tokens else summary.avg_turns;
+    const max_den = @max(1.0, summary.max_val);
+    if (avg_val > 0 and summary.max_val > 0) {
+        const avg_frac: f32 = @floatCast(std.math.clamp(avg_val / max_den, 0, 1));
+        const avg_y = bar_area.bottom() - bar_area.h * avg_frac;
+        var dash = plot.x;
+        while (dash < plot.right()) : (dash += 7) {
+            try c.box(rect(dash, avg_y, @min(3.5, plot.right() - dash), 1), 0, alpha(pal.accent, 0.34));
+        }
+        const avg_lbl = try f.fmt("{s} {s}", .{ s.local("Avg", "均值"), try formatAvg(f, avg_val, s.trend_tokens) });
+        const avg_w = try monoWidth(c, avg_lbl, 9.5, .medium) + 8;
+        const avg_r = rect(plot.right() - avg_w, @max(plot.y, avg_y - 14), avg_w, 13);
+        try c.labelStyled(avg_r, avg_lbl, .{ .px = 9.5, .mono = true, .weight = .medium, .align_x = .right, .color = alpha(pal.accent, 0.85) });
+    }
+
+    // Paint bars
+    for (window, 0..) |d, idx| {
+        const raw_v = @max(0, if (s.trend_tokens) d.total_tokens else d.turns);
+        const frac: f32 = if (summary.max_val > 0) @floatCast(@as(f64, @floatFromInt(raw_v)) / max_den) else 0;
         const item_id = m.keyed(id("usage.trend.bar"), d.date);
         const entry = try c.memory(item_id);
         if (!entry.flag) {
@@ -351,83 +708,612 @@ fn dailyTrendChart(p: *Pane, days: []const m.protocol.UsageDayBucket) !void {
         if (reveal < 1 and !c.paused()) {
             if (c.now < entry.stamp) c.scheduleWake(entry.stamp - c.now) else c.animate();
         }
-        const h = @max(2, plot.h * frac * reveal);
-        const bx = plot.x + l.num(idx) * (bw + gap);
-        try c.region(item_id, rect(bx, plot.y, bw, plot.h), false, .default);
-        if (c.hovered == item_id) hovered = idx;
-        try c.box(rect(bx, plot.bottom() - h, bw, h), @min(3, bw / 2), if (idx + 1 == count) c.palette.accent else alpha(c.palette.accent, 0.55));
+        const sx = bar_area.x + l.num(idx) * (slot_w + gap);
+        const bx = sx + (slot_w - bw) / 2;
+        const is_hov = hovered_day == idx;
+        const is_today = idx + 1 == count;
+        if (is_hov) {
+            try c.box(rect(sx, bar_area.y, slot_w, bar_area.h), 4, alpha(pal.accent, 0.09));
+        }
+        const bh: f32 = if (raw_v > 0) @max(4, bar_area.h * frac * reveal) else 2.5;
+        const col = if (raw_v <= 0)
+            alpha(pal.border_strong, 0.32)
+        else if (is_hov or is_today)
+            pal.accent
+        else if (summary.peak_idx == idx)
+            alpha(pal.accent, 0.78)
+        else
+            alpha(pal.accent, 0.56);
+        try c.box(rect(bx, bar_area.bottom() - bh, bw, bh), @min(4, bw / 2), col);
     }
-    const average = plot.bottom() - plot.h * total / l.num(count) / l.num(max_tok);
-    var dash = plot.x;
-    while (dash < plot.right()) : (dash += 7) try c.box(rect(dash, average, @min(4, plot.right() - dash), 1), 0, c.palette.text_muted);
-    if (hovered) |idx| {
-        const d = slice[idx];
-        try c.labelWeight(rect(chart.x, plot.bottom() + 4, chart.w, 18), try f.fmt("{s} · {d}", .{ d.date, if (s.trend_tokens) d.total_tokens else d.turns }), 12, .medium, c.palette.text, true);
-        return;
+
+    // Bottom X-axis baseline & labels (start | mid | Today)
+    const axis_y = plot.bottom() + 4;
+    if (window.len > 0) {
+        try c.labelStyled(rect(body.x, axis_y, 60, 14), shortDate(window[0].date), .{ .px = 10, .mono = true, .color = pal.text_subtle });
+        try c.labelStyled(rect(body.x + body.w * 0.35, axis_y, body.w * 0.3, 14), shortDate(window[window.len / 2].date), .{ .px = 10, .mono = true, .align_x = .center, .color = pal.text_subtle });
+        try c.labelStyled(rect(body.right() - 56, axis_y, 56, 14), s.local("Today", "今天"), .{ .px = 10, .weight = .semibold, .align_x = .right, .color = pal.accent });
     }
-    try c.label(rect(chart.x, plot.bottom() + 4, chart.w * 0.4, 16), slice[0].date, 12, c.palette.text_subtle, false);
-    try c.labelStyled(rect(chart.x + chart.w * 0.4, plot.bottom() + 4, chart.w * 0.6, 16), try f.fmt("{s} {s} · {s}", .{ s.local("Peak", "峰值"), try tokenCount(f, max_tok), slice[count - 1].date }), .{ .px = 12, .color = c.palette.text_subtle, .align_x = .right });
+
+    // Module 1: 4-Column Period Summary Strip
+    var y = axis_y + 20;
+    try c.box(rect(body.x, y, body.w, 1), 0, pal.border_subtle);
+    y += 9;
+    const sum_r = rect(body.x, y, body.w, 48);
+    const total_main = if (s.trend_tokens)
+        (if (summary.total_tokens == 0) "0" else try tokenCount(f, summary.total_tokens))
+    else
+        try f.fmt("{d}", .{summary.total_turns});
+    const total_sub = if (s.trend_tokens)
+        try f.fmt("{d} {s}", .{ summary.total_turns, s.local("turns", "回合") })
+    else
+        try f.fmt("{s} tok", .{try tokenCount(f, summary.total_tokens)});
+
+    const avg_main = try formatAvg(f, avg_val, s.trend_tokens);
+    var delta_lbl: m.Str = "";
+    var delta_col = pal.text_muted;
+    if (summary.has_delta) {
+        const dp: i32 = @intFromFloat(@round(summary.delta_pct));
+        if (dp > 0) {
+            delta_lbl = try f.fmt("↑{d}%", .{dp});
+            delta_col = pal.success;
+        } else if (dp < 0) {
+            delta_lbl = try f.fmt("↓{d}%", .{-dp});
+            delta_col = pal.warning;
+        } else {
+            delta_lbl = "0%";
+        }
+    }
+
+    const peak_main = if (summary.max_val <= 0) "—" else if (s.trend_tokens) try tokenCount(f, @intFromFloat(@round(summary.max_val))) else try f.fmt("{d:.0}", .{summary.max_val});
+    const peak_sub = if (summary.max_val <= 0) "" else if (summary.peak_idx == window.len - 1) s.local("Today", "今天") else shortDate(summary.peak_date);
+    const active_main = try f.fmt("{d}/{d}", .{ summary.active_days, window.len });
+    const streak_lbl = if (summary.streak_days >= 2)
+        (if (s.language() == .en) try f.fmt("{d}d streak", .{summary.streak_days}) else try f.fmt("连 {d} 天", .{summary.streak_days}))
+    else
+        "";
+
+    const SumCol = struct { title: m.Str, val: m.Str, pill: m.Str, pill_col: w.Color, sub: m.Str };
+    const cols_data = [4]SumCol{
+        .{ .title = s.local("Period total", "周期累计"), .val = total_main, .pill = "", .pill_col = pal.text_muted, .sub = total_sub },
+        .{ .title = s.local("Daily avg", "日均用量"), .val = avg_main, .pill = delta_lbl, .pill_col = delta_col, .sub = s.local("/day", "/天") },
+        .{ .title = s.local("Peak", "最高峰值"), .val = peak_main, .pill = "", .pill_col = pal.text_muted, .sub = peak_sub },
+        .{ .title = s.local("Active days", "活跃天数"), .val = active_main, .pill = streak_lbl, .pill_col = pal.accent, .sub = "" },
+    };
+    for (cols_data, 0..) |col, i| {
+        const cr = l.column(sum_r, i, 4, 8);
+        try c.labelWeight(rect(cr.x, cr.y, cr.w, 14), col.title, 10.5, w.numericWeight(520), pal.text_subtle, false);
+        const val_w = try monoWidth(c, col.val, 13.5, .semibold) + 4;
+        try c.labelStyled(rect(cr.x, cr.y + 15, @min(cr.w, val_w), 18), col.val, .{ .px = 13.5, .mono = true, .weight = .semibold, .color = pal.text });
+        if (col.pill.len > 0) {
+            const pw = try monoWidth(c, col.pill, 9.5, .semibold) + 12;
+            const px = cr.x + val_w + 4;
+            if (px + pw <= cr.right() + 2) {
+                const pr = rect(px, cr.y + 16, pw, 16);
+                try c.box(pr, 8, alpha(col.pill_col, 0.13));
+                try c.labelStyled(pr, col.pill, .{ .px = 9.5, .mono = true, .weight = .semibold, .align_x = .center, .color = col.pill_col });
+            }
+        }
+        if (col.sub.len > 0) {
+            try c.label(rect(cr.x, cr.y + 34, cr.w, 14), col.sub, 10, pal.text_subtle, false);
+        }
+    }
+
+    // Module 2: Hover-Linked Token Breakdown & Cache Hit Proportion Bar
+    y = sum_r.bottom() + 6;
+    try c.box(rect(body.x, y, body.w, 1), 0, pal.border_subtle);
+    y += 9;
+    var bk_read: i64 = 0;
+    var bk_write: i64 = 0;
+    var bk_in: i64 = 0;
+    var bk_out: i64 = 0;
+    const bk_title = if (hovered_day) |idx| blk: {
+        const db = window[idx];
+        bk_read = @max(0, db.cache_read_tokens);
+        bk_write = @max(0, db.cache_write_tokens);
+        bk_in = @max(0, db.input_tokens);
+        bk_out = @max(0, db.output_tokens);
+        const dlbl = if (idx + 1 == window.len) s.local("Today", "今天") else shortDate(db.date);
+        break :blk try f.fmt("{s} · {s}", .{ s.local("Day mix", "当日构成"), dlbl });
+    } else blk: {
+        for (window) |db| {
+            bk_read += @max(0, db.cache_read_tokens);
+            bk_write += @max(0, db.cache_write_tokens);
+            bk_in += @max(0, db.input_tokens);
+            bk_out += @max(0, db.output_tokens);
+        }
+        break :blk try f.fmt("{s} · {d}{s}", .{ s.local("Token breakdown", "Token 构成"), want_days, s.local("d", "天") });
+    };
+    const bk_head = rect(body.x, y, body.w, 18);
+    const bk_tw = try textWidth(c, bk_title, 10.5, .semibold);
+    try c.labelWeight(rect(bk_head.x, bk_head.y, bk_tw + 2, 18), bk_title, 10.5, .semibold, pal.text_muted, false);
+    var left_end = bk_head.x + bk_tw + 8;
+    if (cacheHitRate(bk_in, bk_read, bk_write)) |hit| {
+        const hit_lbl = try f.fmt("{s} {d:.1}%", .{ s.local("Cache hit", "缓存命中"), hit });
+        const hw = try monoWidth(c, hit_lbl, 9.5, .semibold) + 12;
+        const hr = rect(left_end, bk_head.y + 1, hw, 16);
+        try c.box(hr, 8, alpha(pal.success, 0.13));
+        try c.labelStyled(hr, hit_lbl, .{ .px = 9.5, .mono = true, .weight = .semibold, .align_x = .center, .color = pal.success });
+        left_end = hr.right() + 8;
+    }
+    if (bk_read + bk_write + bk_in + bk_out > 0 and bk_head.right() - left_end >= 120) {
+        const LegendItem = struct { col: w.Color, txt: m.Str };
+        var legend: [3]LegendItem = undefined;
+        var lcount: usize = 0;
+        if (bk_read > 0) {
+            legend[lcount] = .{ .col = pal.success, .txt = try f.fmt("{s} {s}", .{ s.local("Cache", "缓存读"), try tokenCount(f, bk_read) }) };
+            lcount += 1;
+        }
+        if (bk_in > 0) {
+            legend[lcount] = .{ .col = pal.accent, .txt = try f.fmt("{s} {s}", .{ s.local("In", "输入"), try tokenCount(f, bk_in) }) };
+            lcount += 1;
+        }
+        if (bk_out > 0) {
+            legend[lcount] = .{ .col = pal.info, .txt = try f.fmt("{s} {s}", .{ s.local("Out", "输出"), try tokenCount(f, bk_out) }) };
+            lcount += 1;
+        }
+        var rx = bk_head.right();
+        var li = lcount;
+        while (li > 0) {
+            li -= 1;
+            const item = legend[li];
+            const iw = try monoWidth(c, item.txt, 10, .regular) + 3;
+            if (rx - iw - 10 < left_end) break;
+            rx -= iw;
+            try c.labelStyled(rect(rx, bk_head.y, iw, 18), item.txt, .{ .px = 10, .mono = true, .color = pal.text_subtle });
+            rx -= 8;
+            try c.box(rect(rx + 1, bk_head.y + 6.5, 5, 5), 2.5, item.col);
+            rx -= 7;
+        }
+    }
+    try paintTokenStackedBar(c, rect(body.x, bk_head.bottom() + 6, body.w, 5), bk_read, bk_write, bk_in, bk_out);
+
+    // Module 3: Activity Rhythm Strip (24h Hourly | Mon-Sun Weekday)
+    y = bk_head.bottom() + 18;
+    try c.box(rect(body.x, y, body.w, 1), 0, pal.border_subtle);
+    y += 9;
+
+    const hourly = stats.hourly_turns orelse &.{};
+    var weekdays: [7]i64 = @splat(0);
+    var has_wd = false;
+    if (stats.weekday_turns) |wd_src| {
+        for (0..@min(wd_src.len, 7)) |i| {
+            weekdays[i] = @max(0, wd_src[i]);
+            if (weekdays[i] > 0) has_wd = true;
+        }
+    }
+    if (!has_wd) {
+        for (window) |db| {
+            if (weekdayFromDate(db.date)) |wd_idx| {
+                weekdays[wd_idx] += @max(0, db.turns);
+                if (db.turns > 0) has_wd = true;
+            }
+        }
+    }
+
+    const rhythm_h = @max(56, body.bottom() - y);
+    if (body.w < 430) {
+        const half_h = @max(54, (rhythm_h - 10) / 2);
+        try paintHourlyRhythm(f, rect(body.x, y, body.w, half_h), hourly);
+        try paintWeekdayRhythm(f, rect(body.x, y + half_h + 10, body.w, half_h), &weekdays);
+    } else {
+        const rgap: f32 = 16;
+        const hw = @floor((body.w - rgap) * (13.0 / 22.0));
+        const ww = body.w - rgap - hw;
+        try paintHourlyRhythm(f, rect(body.x, y, hw, rhythm_h), hourly);
+        try paintWeekdayRhythm(f, rect(body.x + hw + rgap, y, ww, rhythm_h), &weekdays);
+    }
 }
 
-fn activityRhythm(p: *Pane, hourly: []const i64, weekday: []const i64) !void {
-    const f = p.f;
+fn paintHourlyRhythm(f: *m.Frame, r: w.Rect, hourly: []const i64) !void {
     const c = f.c;
     const s = f.s;
-    try p.section(s.local("Activity rhythm", "活跃节律"));
-    if (hourly.len > 0) {
-        const n = @min(hourly.len, 24);
-        var max_v: i64 = 1;
-        for (hourly[0..n]) |v| max_v = @max(max_v, v);
-        try p.note(s.local("24-hour distribution", "24 小时活跃分布"));
-        const r = p.row(38);
-        if (!r.intersect(p.view).isEmpty()) {
+    const pal = c.palette;
+    var vals: [24]i64 = @splat(0);
+    var max_v: i64 = 0;
+    var peak_h: ?usize = null;
+    for (0..@min(hourly.len, 24)) |i| {
+        vals[i] = @max(0, hourly[i]);
+        if (vals[i] > max_v) {
+            max_v = vals[i];
+            peak_h = i;
+        }
+    }
+    const bar_r = rect(r.x, r.y + 19, r.w, 26);
+    const gap: f32 = 2;
+    const cw = @max(2, (bar_r.w - gap * 23) / 24);
+    var hov_h: ?usize = null;
+    for (0..24) |h| {
+        const slot = rect(bar_r.x + l.num(h) * (cw + gap), bar_r.y, cw, bar_r.h);
+        const hid = w.childId(id("usage.rhythm.hour"), h);
+        try c.region(hid, slot, false, .pointer);
+        if (c.hovered == hid) hov_h = h;
+    }
+    try c.labelWeight(rect(r.x, r.y, r.w * 0.56, 15), s.local("Hourly rhythm", "24 小时活跃时段"), 10.5, w.numericWeight(560), pal.text_muted, false);
+    const right_lbl = if (hov_h) |h|
+        try f.fmt("{d:0>2}:00 · {d} {s}", .{ h, vals[h], s.local("turns", "回合") })
+    else if (peak_h) |ph|
+        try f.fmt("{s} {d:0>2}:00", .{ s.local("Peak", "高峰"), ph })
+    else
+        "—";
+    try c.labelStyled(rect(r.x + r.w * 0.48, r.y, r.w * 0.52, 15), right_lbl, .{ .px = 10, .mono = true, .align_x = .right, .color = pal.text_subtle });
+
+    for (0..24) |h| {
+        const sx = bar_r.x + l.num(h) * (cw + gap);
+        const is_hov = hov_h == h;
+        const is_peak = peak_h == h and max_v > 0;
+        if (is_hov) try c.box(rect(sx, bar_r.y, cw, bar_r.h), 2, alpha(pal.accent, 0.12));
+        if (max_v <= 0 or vals[h] <= 0) {
+            try c.box(rect(sx, bar_r.bottom() - 2.5, cw, 2.5), 1.2, alpha(pal.border_strong, 0.35));
+        } else {
+            const frac = @as(f32, @floatFromInt(vals[h])) / @as(f32, @floatFromInt(max_v));
+            const bh = @max(4, (bar_r.h - 2) * frac);
+            const col = if (is_peak or is_hov) pal.accent else alpha(pal.accent, 0.28 + 0.46 * frac);
+            try c.box(rect(sx, bar_r.bottom() - bh, cw, bh), @min(2, cw / 2), col);
+        }
+    }
+    const ticks = [_]m.Str{ "00", "06", "12", "18", "23" };
+    const tick_y = bar_r.bottom() + 4;
+    for (ticks, 0..) |tk, i| {
+        const tw: f32 = 20;
+        const frac = l.num(i) / 4.0;
+        const tx = r.x + (r.w - tw) * frac;
+        try c.labelStyled(rect(tx, tick_y, tw, 12), tk, .{ .px = 9, .mono = true, .align_x = if (i == 0) .left else if (i == 4) .right else .center, .color = alpha(pal.text_subtle, 0.85) });
+    }
+}
+
+fn paintWeekdayRhythm(f: *m.Frame, r: w.Rect, weekdays: *const [7]i64) !void {
+    const c = f.c;
+    const s = f.s;
+    const pal = c.palette;
+    var max_v: i64 = 0;
+    var peak_wd: ?usize = null;
+    for (weekdays, 0..) |v, i| {
+        if (v > max_v) {
+            max_v = v;
+            peak_wd = i;
+        }
+    }
+    const bar_r = rect(r.x, r.y + 19, r.w, 26);
+    var hov_wd: ?usize = null;
+    for (0..7) |i| {
+        const cell = l.column(bar_r, i, 7, 4);
+        const wid = w.childId(id("usage.rhythm.weekday"), i);
+        try c.region(wid, cell, false, .pointer);
+        if (c.hovered == wid) hov_wd = i;
+    }
+    const wd_full_en = [_]m.Str{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
+    const wd_full_zh = [_]m.Str{ "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
+    const wd_short_en = [_]m.Str{ "M", "T", "W", "T", "F", "S", "S" };
+    const wd_short_zh = [_]m.Str{ "一", "二", "三", "四", "五", "六", "日" };
+
+    try c.labelWeight(rect(r.x, r.y, r.w * 0.56, 15), s.local("Weekday rhythm", "星期活跃分布"), 10.5, w.numericWeight(560), pal.text_muted, false);
+    const right_lbl = if (hov_wd) |wd|
+        try f.fmt("{s} · {d} {s}", .{ s.local(wd_full_en[wd], wd_full_zh[wd]), weekdays[wd], s.local("turns", "回合") })
+    else if (peak_wd) |pw|
+        try f.fmt("{s} {s}", .{ s.local("Busiest", "最活跃"), s.local(wd_full_en[pw], wd_full_zh[pw]) })
+    else
+        "—";
+    try c.labelStyled(rect(r.x + r.w * 0.46, r.y, r.w * 0.54, 15), right_lbl, .{ .px = 10, .mono = true, .align_x = .right, .color = pal.text_subtle });
+
+    const tick_y = bar_r.bottom() + 4;
+    for (0..7) |i| {
+        const cell = l.column(bar_r, i, 7, 4);
+        const is_hov = hov_wd == i;
+        const is_peak = peak_wd == i and max_v > 0;
+        if (is_hov) try c.box(cell, 3, alpha(pal.accent, 0.12));
+        const bw = @min(cell.w, 16);
+        const bx = cell.x + (cell.w - bw) / 2;
+        if (max_v <= 0 or weekdays[i] <= 0) {
+            try c.box(rect(bx, cell.bottom() - 2.5, bw, 2.5), 1.2, alpha(pal.border_strong, 0.35));
+        } else {
+            const frac = @as(f32, @floatFromInt(weekdays[i])) / @as(f32, @floatFromInt(max_v));
+            const bh = @max(4, (cell.h - 2) * frac);
+            const col = if (is_peak or is_hov) pal.accent else alpha(pal.accent, 0.32 + 0.44 * frac);
+            try c.box(rect(bx, cell.bottom() - bh, bw, bh), 2.5, col);
+        }
+        try c.labelWeight(rect(cell.x, tick_y, cell.w, 13), s.local(wd_short_en[i], wd_short_zh[i]), 9.5, if (is_peak) .semibold else .regular, if (is_peak) pal.accent else pal.text_subtle, true);
+    }
+}
+
+fn paintAgentCard(f: *m.Frame, card_r: w.Rect, runtimes: []const m.protocol.RuntimeUsageStat) !void {
+    const c = f.c;
+    const s = f.s;
+    const pal = c.palette;
+    try l.glassCardRadius(c, card_r, 14);
+    const body = card_r.inset(.symmetric(16, 15));
+
+    // Header: Agent 用量构成 | [Token | 会话]
+    const head_r = rect(body.x, body.y, body.w, 26);
+    const mode_opts = [_]m.Str{ s.local("Tokens", "Token"), s.local("Sessions", "会话") };
+    const mode_w = try segmentWidth(c, &mode_opts);
+    try c.labelWeight(rect(head_r.x, head_r.y, head_r.w - mode_w - 8, 24), s.local("Agent composition", "Agent 用量构成"), 13.5, w.numericWeight(650), pal.text, false);
+    s.usage_agent_sessions = (try segment(c, id("usage.agent.metric"), rect(head_r.right() - mode_w, head_r.y, mode_w, 24), &mode_opts, @intFromBool(s.usage_agent_sessions))) == 1;
+
+    var total_tok: f64 = 0;
+    var total_thr: f64 = 0;
+    for (runtimes) |rt| {
+        total_tok += @floatFromInt(@max(0, rt.total_tokens));
+        total_thr += @floatFromInt(@max(0, rt.threads));
+    }
+    const use_tokens = !s.usage_agent_sessions and total_tok > 0;
+    const denom = if (use_tokens) total_tok else total_thr;
+
+    // Stacked multi-agent proportion bar
+    const bar_r = rect(body.x, head_r.bottom() + 10, body.w, 6);
+    try c.box(bar_r, 3, alpha(pal.text_subtle, 0.16));
+    if (denom > 0) {
+        var visible_count: usize = 0;
+        for (runtimes) |rt| {
+            const v: f64 = @floatFromInt(@max(0, if (use_tokens) rt.total_tokens else rt.threads));
+            if (v / denom > 0.0005) visible_count += 1;
+        }
+        if (visible_count > 0) {
             const gap: f32 = 2;
-            const cw = @max(4, (r.w - gap * l.num(n - 1)) / l.num(n));
-            for (hourly[0..n], 0..) |v, idx| {
-                const intensity = @as(f32, @floatFromInt(@max(0, v))) / @as(f32, @floatFromInt(max_v));
-                const tile = rect(r.x + l.num(idx) * (cw + gap), r.y + 26 - @max(2, 26 * intensity), cw, @max(2, 26 * intensity));
-                try c.box(tile, 3, if (v <= 0) c.palette.border_subtle else alpha(c.palette.accent, 0.18 + 0.82 * intensity));
-                if (idx % 6 == 0) try c.label(rect(tile.x, tile.bottom() + 2, 26, 14), try f.fmt("{d:0>2}h", .{idx}), 12, c.palette.text_subtle, false);
+            const avail = @max(0, bar_r.w - gap * l.num(visible_count - 1));
+            var x = bar_r.x;
+            var drawn: usize = 0;
+            for (runtimes) |rt| {
+                const v: f64 = @floatFromInt(@max(0, if (use_tokens) rt.total_tokens else rt.threads));
+                const frac: f32 = @floatCast(v / denom);
+                if (frac <= 0.0005) continue;
+                drawn += 1;
+                const sw = if (drawn == visible_count) @max(0, bar_r.right() - x) else @max(2, avail * frac);
+                if (sw > 0.5) try c.box(rect(x, bar_r.y, @min(sw, @max(0, bar_r.right() - x)), bar_r.h), 3, agentBrandHue(pal, rt.runtime));
+                x += sw + gap;
             }
         }
     }
-    if (weekday.len > 0) {
-        const n = @min(weekday.len, 7);
-        var max_v: i64 = 1;
-        for (weekday[0..n]) |v| max_v = @max(max_v, v);
-        const r = p.row(36);
-        if (!r.intersect(p.view).isEmpty()) {
-            for (weekday[0..n], 0..) |v, idx| {
-                const cell = l.column(r, idx, n, 4);
-                const intensity = @as(f32, @floatFromInt(@max(0, v))) / @as(f32, @floatFromInt(max_v));
-                try c.box(rect(cell.x, cell.y + 26 - @max(2, 26 * intensity), cell.w, @max(2, 26 * intensity)), 4, if (v <= 0) c.palette.border_subtle else alpha(c.palette.primary, 0.18 + 0.82 * intensity));
-                try c.label(rect(cell.x, cell.y + 28, cell.w, 16), weekdayName(s, idx), 12, c.palette.text_muted, true);
+
+    // Per-agent rows
+    var y = bar_r.bottom() + 8;
+    const limit = @min(runtimes.len, 6);
+    for (runtimes[0..limit], 0..) |rt, i| {
+        const row_h: f32 = 46;
+        if (y + row_h > body.bottom() + 4) break;
+        const rr = rect(body.x, y, body.w, row_h);
+        if (i + 1 < limit) try c.box(rect(rr.x, rr.bottom() - 1, rr.w, 1), 0, pal.border_subtle);
+
+        const hue = agentBrandHue(pal, rt.runtime);
+        try c.box(rect(rr.x + 2, rr.y + (rr.h - 7) / 2, 7, 7), 3.5, hue);
+        try c.runtimeBrand(quotaProviderKey(rt.runtime), rect(rr.x + 17, rr.y + (rr.h - 15) / 2, 15, 15), null);
+
+        const val_num: f64 = @floatFromInt(@max(0, if (use_tokens) rt.total_tokens else rt.threads));
+        const pct: i32 = if (denom > 0 and val_num > 0) @intFromFloat(@round(val_num * 100.0 / denom)) else 0;
+        const main_val = if (use_tokens)
+            (if (rt.total_tokens > 0) try tokenCount(f, rt.total_tokens) else "0")
+        else
+            try f.fmt("{d} {s}", .{ rt.threads, s.local("sessions", "会话") });
+        const pct_lbl = try f.fmt("{d}%", .{pct});
+
+        const right_w: f32 = 82;
+        const tx = rr.x + 40;
+        const tw = @max(40, rr.right() - right_w - tx - 6);
+        try c.labelWeight(rect(tx, rr.y + 6, tw, 17), runtimeDisplayName(rt.runtime), 12.5, w.numericWeight(580), pal.text, false);
+
+        var sub = try f.fmt("{d} {s} · {d} {s}", .{ rt.turns, s.local("turns", "回合"), rt.threads, s.local("sessions", "会话") });
+        if (rt.avg_tok_per_sec > 0) sub = try f.fmt("{s} · {d:.0} tok/s", .{ sub, @round(rt.avg_tok_per_sec) });
+        if (cacheHitRate(rt.input_tokens, rt.cache_read_tokens, rt.cache_write_tokens)) |hit| {
+            sub = try f.fmt("{s} · {s} {d:.0}%", .{ sub, s.local("Hit", "命中"), @round(hit) });
+        }
+        try c.label(rect(tx, rr.y + 24, tw, 15), sub, 10.5, pal.text_subtle, false);
+
+        try c.labelStyled(rect(rr.right() - right_w, rr.y + 6, right_w, 17), main_val, .{ .px = 12, .mono = true, .weight = .semibold, .align_x = .right, .color = pal.text });
+        try c.labelStyled(rect(rr.right() - right_w, rr.y + 24, right_w, 15), pct_lbl, .{ .px = 10.5, .mono = true, .align_x = .right, .color = pal.text_subtle });
+        y += row_h + 2;
+    }
+}
+
+// ============================================================================
+// Section 5: Bottom 2-Column Leaderboards (Project Activity | Top Models)
+// ============================================================================
+
+const ProjectRow = struct {
+    id: m.Str,
+    name: m.Str,
+    branch: m.Str,
+    threads: i64,
+    turns: i64,
+    tokens: i64,
+
+    fn score(self: ProjectRow) f64 {
+        if (self.tokens > 0) return @floatFromInt(self.tokens);
+        return @floatFromInt(@max(0, self.turns) * 100 + @max(0, self.threads));
+    }
+
+    fn higher(_: void, a: ProjectRow, b: ProjectRow) bool {
+        if (a.tokens != b.tokens) return a.tokens > b.tokens;
+        if (a.turns != b.turns) return a.turns > b.turns;
+        return a.threads > b.threads;
+    }
+};
+
+fn buildProjectRows(f: *m.Frame, stats: m.protocol.UsageStats) ![]const ProjectRow {
+    const s = f.s;
+    const by_proj = stats.by_project orelse &.{};
+    var rows: std.ArrayList(ProjectRow) = .empty;
+    if (s.data.projects.len > 0) {
+        for (s.data.projects) |proj| {
+            var ps = m.protocol.ProjectUsageStat{};
+            for (by_proj) |item| {
+                if (m.equal(item.project_id, proj.ID)) {
+                    ps = item;
+                    break;
+                }
             }
+            try rows.append(f.c.temp(), .{
+                .id = proj.ID,
+                .name = m.fallback(proj.Name, m.fallback(proj.Path, proj.ID)),
+                .branch = proj.Branch,
+                .threads = ps.threads,
+                .turns = ps.turns,
+                .tokens = ps.total_tokens,
+            });
+        }
+        // Include any usage stat project not present in s.data.projects
+        for (by_proj) |item| {
+            for (rows.items) |existing| {
+                if (m.equal(existing.id, item.project_id)) break;
+            } else try rows.append(f.c.temp(), .{
+                .id = item.project_id,
+                .name = m.fallback(item.project_id, "—"),
+                .branch = "",
+                .threads = item.threads,
+                .turns = item.turns,
+                .tokens = item.total_tokens,
+            });
+        }
+    } else {
+        for (by_proj) |item| {
+            try rows.append(f.c.temp(), .{
+                .id = item.project_id,
+                .name = projectName(s, item.project_id),
+                .branch = "",
+                .threads = item.threads,
+                .turns = item.turns,
+                .tokens = item.total_tokens,
+            });
+        }
+    }
+    std.mem.sort(ProjectRow, rows.items, {}, ProjectRow.higher);
+    return rows.items;
+}
+
+fn leaderboardBento(p: *Pane, stats: m.protocol.UsageStats) !void {
+    const proj_rows = try buildProjectRows(p.f, stats);
+    const models = stats.by_model orelse &.{};
+    const has_proj = proj_rows.len > 0;
+    const has_models = models.len > 0;
+    if (!has_proj and !has_models) return;
+
+    const proj_shown = @min(proj_rows.len, 10);
+    const model_shown = @min(models.len, 8);
+    const proj_h: f32 = 52 + l.num(proj_shown) * 50 + 8;
+    const model_h: f32 = 52 + l.num(model_shown) * 50 + 8;
+
+    const side_by_side = has_proj and has_models and p.body.w >= 760;
+    if (side_by_side) {
+        const gap: f32 = 12;
+        const left_w = @floor((p.body.w - gap) * (14.0 / 24.0));
+        const right_w = p.body.w - gap - left_w;
+        const h = @max(proj_h, model_h);
+        const row = p.spacedRow(h, 12);
+        if (row.intersect(p.view).isEmpty()) return;
+        try paintProjectActivityCard(p.f, rect(row.x, row.y, left_w, row.h), proj_rows, proj_shown);
+        try paintTopModelsCard(p.f, rect(row.x + left_w + gap, row.y, right_w, row.h), models, model_shown);
+    } else {
+        if (has_proj) {
+            const row = p.spacedRow(proj_h, 12);
+            if (!row.intersect(p.view).isEmpty()) try paintProjectActivityCard(p.f, row, proj_rows, proj_shown);
+        }
+        if (has_models) {
+            const row = p.spacedRow(model_h, 12);
+            if (!row.intersect(p.view).isEmpty()) try paintTopModelsCard(p.f, row, models, model_shown);
         }
     }
 }
 
-fn topModelsTable(p: *Pane, models: []const m.protocol.ModelUsageStat) !void {
-    const f = p.f;
+fn paintProjectActivityCard(f: *m.Frame, card_r: w.Rect, rows: []const ProjectRow, limit: usize) !void {
+    const c = f.c;
     const s = f.s;
-    try p.section(s.local("Top models", "热门模型"));
-    const limit = @min(models.len, 8);
-    for (models[0..limit]) |item| {
-        const label = try f.fmt("{s} · {s}", .{ m.fallback(item.model, "—"), m.fallback(item.runtime, "—") });
-        const right = try f.fmt("{s} · {d} {s}", .{ try tokenCount(f, item.total_tokens), item.turns, s.local("turns", "轮") });
-        try tableRow(p, label, right);
+    const pal = c.palette;
+    try l.glassCardRadius(c, card_r, 14);
+    const body = card_r.inset(.symmetric(16, 15));
+
+    // Header
+    try c.labelWeight(rect(body.x, body.y, body.w - 40, 20), s.local("Project activity", "项目活跃度"), 13.5, w.numericWeight(650), pal.text, false);
+    try c.labelStyled(rect(body.right() - 40, body.y, 40, 20), try f.fmt("{d}", .{rows.len}), .{ .px = 11, .mono = true, .align_x = .right, .color = pal.text_subtle });
+
+    var max_score: f64 = 0;
+    for (rows) |row| max_score = @max(max_score, row.score());
+
+    var y = body.y + 30;
+    for (rows[0..limit], 0..) |item, i| {
+        const rr = rect(body.x, y, body.w, 48);
+        if (i + 1 < limit) try c.box(rect(rr.x, rr.bottom() - 1, rr.w, 1), 0, pal.border_subtle);
+
+        // 24x24 Monogram avatar
+        var init_buf: [2]u8 = undefined;
+        const initials = projectInitials(item.name, &init_buf);
+        const hue = projectHue(pal, item.name);
+        const av = rect(rr.x + 2, rr.y + (rr.h - 24) / 2, 24, 24);
+        try c.border(av, 7, alpha(hue, if (pal.dark) 0.22 else 0.14), alpha(hue, 0.26), 1 / c.scale);
+        try c.labelWeight(av, initials, 10, .bold, hue, true);
+
+        // Right-aligned metrics
+        const right_w: f32 = 118;
+        const top_val = if (item.tokens > 0)
+            try f.fmt("{s} tok", .{try tokenCount(f, item.tokens)})
+        else
+            try f.fmt("{d} {s}", .{ item.threads, s.local("sessions", "会话") });
+        const sub_val = try f.fmt("{d} {s} · {d} {s}", .{ item.turns, s.local("turns", "回合"), item.threads, s.local("sessions", "会话") });
+        const has_sub = item.tokens > 0 or item.turns > 0;
+        try c.labelStyled(rect(rr.right() - right_w, if (has_sub) rr.y + 7 else rr.y + 15, right_w, 17), top_val, .{ .px = 12, .mono = true, .weight = .semibold, .align_x = .right, .color = pal.text });
+        if (has_sub) {
+            try c.labelStyled(rect(rr.right() - right_w, rr.y + 25, right_w, 15), sub_val, .{ .px = 10.5, .mono = true, .align_x = .right, .color = pal.text_subtle });
+        }
+
+        // Middle: project name + branch/folder pill + proportional fuel bar
+        const mx = av.right() + 10;
+        const mw = @max(40, rr.right() - right_w - mx - 10);
+        const name_w = @min(mw * 0.56, try textWidth(c, item.name, 12.5, w.numericWeight(580)) + 2);
+        try c.labelWeight(rect(mx, rr.y + 7, name_w, 18), item.name, 12.5, w.numericWeight(580), pal.text, false);
+
+        const is_branch = item.branch.len > 0;
+        const chip_lbl = if (is_branch) item.branch else s.local("Local folder", "本地文件夹");
+        const chip_max_w = @max(0, mw - name_w - 8);
+        if (chip_max_w >= 46) {
+            const chip_w = @min(chip_max_w, try textWidth(c, chip_lbl, 10, .medium) + 24);
+            const chip_r = rect(mx + name_w + 6, rr.y + 7, chip_w, 18);
+            try c.border(chip_r, 9, l.glassTint(pal, 0.50, 0.36), pal.border_subtle, 1 / c.scale);
+            try c.icon(if (is_branch) .git_branch else .folder, rect(chip_r.x + 6, chip_r.y + 4, 10, 10), pal.icon_muted);
+            try c.label(rect(chip_r.x + 18, chip_r.y, chip_r.w - 22, chip_r.h), chip_lbl, 10, pal.text_muted, false);
+        }
+
+        const sc = item.score();
+        if (max_score > 0 and sc > 0) {
+            const pct: f32 = @floatCast(std.math.clamp(sc * 100.0 / max_score, 0, 100));
+            try progress(c, rect(mx, rr.y + 32, mw, 3.5), pct, pal.accent);
+        }
+        y += 50;
     }
 }
 
-fn topProjectsTable(p: *Pane, projects: []const m.protocol.ProjectUsageStat) !void {
-    const f = p.f;
+fn paintTopModelsCard(f: *m.Frame, card_r: w.Rect, models: []const m.protocol.ModelUsageStat, limit: usize) !void {
+    const c = f.c;
     const s = f.s;
-    try p.section(s.local("Top projects", "活跃项目"));
-    const limit = @min(projects.len, 8);
-    for (projects[0..limit]) |item| {
-        const name = projectName(s, item.project_id);
-        const right = try f.fmt("{s} · {d} {s}", .{ try tokenCount(f, item.total_tokens), item.turns, s.local("turns", "轮") });
-        try tableRow(p, name, right);
+    const pal = c.palette;
+    try l.glassCardRadius(c, card_r, 14);
+    const body = card_r.inset(.symmetric(16, 15));
+
+    try c.labelWeight(rect(body.x, body.y, body.w - 40, 20), s.local("Top models", "常用模型"), 13.5, w.numericWeight(650), pal.text, false);
+    try c.labelStyled(rect(body.right() - 40, body.y, 40, 20), try f.fmt("{d}", .{models.len}), .{ .px = 11, .mono = true, .align_x = .right, .color = pal.text_subtle });
+
+    var y = body.y + 30;
+    for (models[0..limit], 0..) |item, i| {
+        const rr = rect(body.x, y, body.w, 48);
+        if (i + 1 < limit) try c.box(rect(rr.x, rr.bottom() - 1, rr.w, 1), 0, pal.border_subtle);
+
+        try c.modelBrand(quotaProviderKey(item.runtime), item.model, rect(rr.x + 2, rr.y + (rr.h - 16) / 2, 16, 16), null);
+
+        const right_w: f32 = 86;
+        const val_txt = if (item.total_tokens > 0) try tokenCount(f, item.total_tokens) else try f.fmt("{d} {s}", .{ item.turns, s.local("turns", "回合") });
+        try c.labelStyled(rect(rr.right() - right_w, rr.y + 7, right_w, 17), val_txt, .{ .px = 12, .mono = true, .weight = .semibold, .align_x = .right, .color = pal.text });
+        if (item.total_tokens > 0) {
+            try c.labelStyled(rect(rr.right() - right_w, rr.y + 25, right_w, 15), try f.fmt("{d} {s}", .{ item.turns, s.local("turns", "回合") }), .{ .px = 10.5, .mono = true, .align_x = .right, .color = pal.text_subtle });
+        }
+
+        const mx = rr.x + 26;
+        const mw = @max(40, rr.right() - right_w - mx - 8);
+        try c.labelWeight(rect(mx, rr.y + 7, mw, 17), m.fallback(item.model, "—"), 12.5, w.numericWeight(580), pal.text, false);
+
+        var sub = runtimeDisplayName(item.runtime);
+        if (item.avg_tok_per_sec > 0) sub = try f.fmt("{s} · {d:.0} tok/s", .{ sub, @round(item.avg_tok_per_sec) });
+        if (cacheHitRate(item.input_tokens, item.cache_read_tokens, item.cache_write_tokens)) |hit| {
+            sub = try f.fmt("{s} · {s} {d:.0}%", .{ sub, s.local("Hit", "命中"), @round(hit) });
+        }
+        try c.label(rect(mx, rr.y + 25, mw, 15), sub, 10.5, pal.text_subtle, false);
+        y += 50;
     }
 }
 
@@ -568,6 +1454,11 @@ fn textWidth(c: *w.UiContext, label: m.Str, px: f32, weight: w.FontWeight) !f32 
     return @ceil(size.width / c.scale);
 }
 
+fn monoWidth(c: *w.UiContext, label: m.Str, px: f32, weight: w.FontWeight) !f32 {
+    const size = try c.text.measure(label, .{ .px = px * c.scale, .weight = weight, .mono = true }, 0);
+    return @ceil(size.width / c.scale);
+}
+
 fn progress(c: *w.UiContext, r: w.Rect, pct: f32, color: w.Color) !void {
     try c.box(r, r.h / 2, alpha(c.palette.text_subtle, 0.16));
     if (pct > 0) try c.box(rect(r.x, r.y, r.w * pct / 100, r.h), r.h / 2, color);
@@ -595,7 +1486,7 @@ const Pill = struct {
         try c.border(r, r.h / 2, bg, edge, 1 / c.scale);
         var label_r = r.inset(.symmetric(5, 0));
         if (v.dot) {
-            try c.box(rect(label_r.x + 2, r.y + (r.h - 4) / 2, 4, 4), 2, fg);
+            try c.box(rect(label_r.x + 2, r.y + (r.h - 4.5) / 2, 4.5, 4.5), 2.25, fg);
             label_r = label_r.inset(.{ .left = 8 });
         }
         if (v.brand) |key| {
@@ -630,24 +1521,64 @@ fn segmentWidth(c: *w.UiContext, options: []const m.Str) !f32 {
     return width;
 }
 
-fn segment(c: *w.UiContext, key: u64, r: w.Rect, options: []const m.Str, value: usize) !usize {
-    if (r.intersect(c.layer.clip).isEmpty()) return value;
-    try c.border(r, r.h / 2, l.glassTint(c.palette, 0.44, 0.34), c.palette.border_subtle, 1 / c.scale);
-    const fit = (r.w - 4) / @max(1, try segmentWidth(c, options) - 4);
-    var x = r.x + 2;
-    var selected = value;
+fn segmentIconsWidth(c: *w.UiContext, options: []const m.Str, icons: []const ?w.IconId) !f32 {
+    var width: f32 = 4;
     for (options, 0..) |label, i| {
-        const tile = rect(x, r.y + 2, fit * (16 + try textWidth(c, label, 11.5, .medium)), r.h - 4);
-        const hit = try c.control(w.childId(key, i), tile, true);
-        if (i == value or hit.hovered or (hit.focused and c.focus_visible)) {
-            try c.border(tile, tile.h / 2, if (i == value) c.palette.surface_raised else c.palette.surface_hover, if (hit.focused and c.focus_visible) c.palette.focus else c.palette.border_subtle, 1 / c.scale);
-        }
-        try c.labelWeight(tile, label, 11.5, .medium, if (i == value) c.palette.text else c.palette.text_muted, true);
-        if (hit.clicked) {
+        const has_icon = i < icons.len and icons[i] != null;
+        width += 16 + @as(f32, if (has_icon) 16 else 0) + try textWidth(c, label, 11.5, .medium);
+    }
+    return width;
+}
+
+fn segment(c: *w.UiContext, key: u64, r: w.Rect, options: []const m.Str, value: usize) !usize {
+    return segmentWithIcons(c, key, r, options, &.{}, value);
+}
+
+fn segmentWithIcons(c: *w.UiContext, key: u64, r: w.Rect, options: []const m.Str, icons: []const ?w.IconId, value: usize) !usize {
+    if (options.len == 0 or r.intersect(c.layer.clip).isEmpty()) return value;
+    try c.border(r, r.h / 2, l.glassTint(c.palette, 0.44, 0.34), c.palette.border_subtle, 1 / c.scale);
+    const total_w = try segmentIconsWidth(c, options, icons);
+    const fit = (r.w - 4) / @max(1, total_w - 4);
+    const tiles = try c.temp().alloc(w.Rect, options.len);
+    const hits = try c.temp().alloc(w.Interaction, options.len);
+    var x = r.x + 2;
+    var selected = @min(value, options.len - 1);
+    for (options, 0..) |label, i| {
+        const icon = if (i < icons.len) icons[i] else null;
+        const raw_w = 16 + @as(f32, if (icon != null) 16 else 0) + try textWidth(c, label, 11.5, .medium);
+        const tile = rect(x, r.y + 2, fit * raw_w, r.h - 4);
+        tiles[i] = tile;
+        hits[i] = try c.control(w.childId(key, i), tile, true);
+        if (hits[i].clicked) {
             selected = i;
             c.requestFrame();
         }
         x = tile.right();
+    }
+    const sel = tiles[selected];
+    var pill = try c.elasticPillFor(w.childId(key, 899), selected, rect(sel.x - r.x, sel.y - r.y, sel.w, sel.h), true, 0.12, c.focus_visible);
+    pill.x += r.x;
+    pill.y += r.y;
+    try ui.glass.paintLiquidActivePill(c, pill, pill.h / 2, 1);
+    for (options, tiles, hits, 0..) |label, tile, hit, i| {
+        const icon = if (i < icons.len) icons[i] else null;
+        const active = i == selected;
+        if (!active and hit.hovered) {
+            try c.border(tile, tile.h / 2, c.palette.surface_hover, c.palette.border_subtle, 1 / c.scale);
+        }
+        if (hit.focused and c.focus_visible) {
+            try c.border(tile, tile.h / 2, @splat(0), c.palette.focus, 1 / c.scale);
+        }
+        const fg = if (active) c.palette.text else c.palette.text_muted;
+        if (icon) |ic| {
+            const tw = try textWidth(c, label, 11.5, .medium);
+            const content_w = 13 + 4 + tw;
+            const start_x = tile.x + @max(4, (tile.w - content_w) / 2);
+            try c.icon(ic, rect(start_x, tile.y + (tile.h - 12) / 2, 12, 12), if (active) c.palette.text else c.palette.icon_muted);
+            try c.labelWeight(rect(start_x + 16, tile.y, @max(0, tile.right() - start_x - 18), tile.h), label, 11.5, .medium, fg, false);
+        } else {
+            try c.labelWeight(tile, label, 11.5, .medium, fg, true);
+        }
     }
     return selected;
 }
@@ -658,8 +1589,9 @@ fn cockpitHeader(p: *Pane, cards: []const CockpitCard) !void {
     const title = s.local("Quota cockpit", "配额驾驶舱");
     const categories = [_]m.Str{ s.local("All", "全部"), s.local("Subscription agents", "订阅 Agent"), s.local("Model providers", "模型供应商") };
     const modes = [_]m.Str{ s.local("Dashboard", "仪表盘"), s.local("Compact", "紧凑") };
+    const mode_icons = [_]?w.IconId{ .gauge, .align_left };
     const cat_w = @min(p.body.w, try segmentWidth(c, &categories));
-    const mode_w = @min(p.body.w, try segmentWidth(c, &modes));
+    const mode_w = @min(p.body.w, try segmentIconsWidth(c, &modes, &mode_icons));
     const count = Pill{ .label = try p.f.fmt("{d}", .{cards.len}) };
     var low: usize = 0;
     for (cards) |card| {
@@ -668,15 +1600,15 @@ fn cockpitHeader(p: *Pane, cards: []const CockpitCard) !void {
             break;
         };
     }
-    const warning = Pill{ .label = try p.f.fmt("• {d}{s}", .{ low, s.local(" low", " 项偏低") }), .tint = c.palette.warning };
-    const name_w = try textWidth(c, title, 12, .semibold);
+    const warning = Pill{ .label = try p.f.fmt("{d}{s}", .{ low, s.local(" low", " 项偏低") }), .tint = c.palette.warning, .dot = true };
+    const name_w = try textWidth(c, title, 14, .semibold);
     const count_w = try count.width(c);
     const low_w = if (low > 0) try warning.width(c) + 5 else 0;
-    const controls_w = cat_w + mode_w + 6;
+    const controls_w = cat_w + mode_w + 8;
     const separate = name_w + count_w + low_w + controls_w + 20 > p.body.w;
     var row = p.spacedRow(26, if (separate) 4 else 8);
-    try c.labelWeight(rect(row.x, row.y, name_w, row.h), title, 12, .semibold, c.palette.text_muted, false);
-    const count_r = rect(row.x + name_w + 6, row.y + 3, count_w, 20);
+    try c.labelWeight(rect(row.x, row.y, name_w, row.h), title, 14, .semibold, c.palette.text, false);
+    const count_r = rect(row.x + name_w + 8, row.y + 3, count_w, 20);
     _ = try count.paint(c, count_r);
     if (low > 0) _ = try warning.paint(c, rect(count_r.right() + 5, count_r.y, low_w - 5, 20));
     if (separate) row = p.row(26);
@@ -684,7 +1616,7 @@ fn cockpitHeader(p: *Pane, cards: []const CockpitCard) !void {
     const x = if (separate) row.x else row.right() - controls_w;
     s.usage_filter = try segment(c, id("usage.filter"), rect(x, row.y, cat_w, 26), &categories, s.usage_filter);
     if (wrap) row = p.row(26);
-    s.usage_compact = (try segment(c, id("usage.view"), rect(if (wrap) row.x else x + cat_w + 6, row.y, mode_w, 26), &modes, @intFromBool(s.usage_compact))) == 1;
+    s.usage_compact = (try segmentWithIcons(c, id("usage.view"), rect(if (wrap) row.x else x + cat_w + 8, row.y, mode_w, 26), &modes, &mode_icons, @intFromBool(s.usage_compact))) == 1;
 }
 
 const Group = struct {
@@ -729,12 +1661,21 @@ fn providerHeader(f: *m.Frame, r: w.Rect, card: CockpitCard, minimum: ?f32) !voi
     const status = quotaStatus(f.s, c.palette, provider, minimum);
     const sw = try status.width(c);
     _ = try status.paint(c, rect(r.right() - sw, r.y + 3, sw, 20));
-    try c.runtimeBrand(brandKey(provider), rect(r.x, r.y + 4, 18, 18), null);
+    const bkey = brandKey(provider);
+    if (card.builtin) {
+        try c.agentTile(bkey, rect(r.x, r.y + 2, 22, 22), false);
+    } else {
+        try c.border(rect(r.x, r.y + 2, 22, 22), 6, l.glassTint(c.palette, 0.62, 0.44), c.palette.border_subtle, 1 / c.scale);
+        try c.runtimeBrand(bkey, rect(r.x + 4, r.y + 6, 14, 14), null);
+    }
     const name = providerName(provider);
-    const text = r.inset(.{ .left = 24, .right = sw + 5 });
+    const text = rect(r.x + 29, r.y, @max(0, r.w - 29 - sw - 6), 24);
     const nw = @min(text.w, try textWidth(c, name, 13, .semibold));
     try c.labelWeight(rect(text.x, text.y, nw, text.h), name, 13, .semibold, c.palette.text, false);
-    try c.label(text.inset(.{ .left = nw + 5 }), provider.plan, 11.5, c.palette.text_muted, false);
+    try c.label(text.inset(.{ .left = nw + 6 }), provider.plan, 11.5, c.palette.text_muted, false);
+    if (card.email.len > 0) {
+        try c.labelWeight(rect(r.x, r.y + 25, r.w - sw - 6, 15), card.email, 11, .medium, c.palette.text, false);
+    }
 }
 
 fn drawDial(f: *m.Frame, key: u64, slot: w.Rect, b: Bucket, count: usize, now: i64, today: LocalTime) !void {
@@ -762,12 +1703,12 @@ fn drawDial(f: *m.Frame, key: u64, slot: w.Rect, b: Bucket, count: usize, now: i
         const date = try t.milestone(f, today);
         const eta = try countdown(f, stamp, now);
         const both = try f.fmt("{s} · {s}", .{ date, eta });
-        const caption = rect(slot.x, slot.y + 74, slot.w, 15);
-        if (try textWidth(c, both, 10.5, .regular) <= slot.w) {
+        const caption = rect(slot.x, slot.y + 76, slot.w, 15);
+        if (!small and try textWidth(c, both, 10.5, .regular) <= slot.w) {
             try c.label(caption, both, 10.5, c.palette.text_muted, true);
         } else {
             try c.label(caption, date, 10.5, c.palette.text_muted, true);
-            try c.label(rect(slot.x, caption.bottom(), slot.w, 14), eta, 10.5, c.palette.text_muted, true);
+            try c.label(rect(slot.x, caption.bottom(), slot.w, 14), eta, 10.5, c.palette.text_subtle, true);
         }
     }
 }
@@ -787,7 +1728,7 @@ fn creditFooter(f: *m.Frame, r: w.Rect, card: CockpitCard) !void {
     const credits = if (card.provider.quota) |q| q.reset_credits else 0;
     const action = Pill{ .label = if (s.language() == .en) try f.fmt("{d} resets", .{credits}) else try f.fmt("可用 {d} 次", .{credits}), .tint = c.palette.success, .key = id("usage.reset"), .enabled = !s.data.codex_reset_busy };
     const aw = if (isCodex(card) and credits > 0) @min(r.w, try action.width(c)) else 0;
-    const gap: f32 = if (aw > 0 and balance.label.len > 0) 5 else 0;
+    const gap: f32 = if (aw > 0 and balance.label.len > 0) 6 else 0;
     const bw = if (balance.label.len > 0) @min(@max(0, r.w - aw - gap), try balance.width(c)) else 0;
     const x = r.x + (r.w - bw - aw - gap) / 2;
     if (bw > 0) _ = try balance.paint(c, rect(x, r.y, bw, r.h));
@@ -798,10 +1739,37 @@ fn creditFooter(f: *m.Frame, r: w.Rect, card: CockpitCard) !void {
     }
 }
 
+fn paintGroupSwitcherPill(f: *m.Frame, key: u64, area: w.Rect, name: m.Str, page: usize, total: usize) !bool {
+    const c = f.c;
+    const pal = c.palette;
+    const count_lbl = try f.fmt("{d}/{d}", .{ page + 1, total });
+    const name_w = try textWidth(c, name, 10.5, .medium);
+    const count_w = try monoWidth(c, count_lbl, 10, .medium) + 3;
+    const dots_w = 12 + l.num(total - 1) * 7;
+    const pill_w = @min(area.w, 18 + name_w + 7 + dots_w + 7 + count_w + 15);
+    const pill_r = l.centered(area, pill_w, 22);
+    const hit = try c.control(key, pill_r, true);
+    const bg = if (hit.hovered) alpha(pal.accent, 0.12) else l.glassTint(pal, 0.46, 0.34);
+    const edge = if (hit.focused and c.focus_visible) pal.focus else if (hit.hovered) alpha(pal.accent, 0.36) else pal.border_subtle;
+    try c.border(pill_r, 11, bg, edge, 1 / c.scale);
+    var x = pill_r.x + 9;
+    try c.labelWeight(rect(x, pill_r.y, name_w + 2, pill_r.h), name, 10.5, .medium, if (hit.hovered) pal.accent else pal.text_muted, false);
+    x += name_w + 7;
+    for (0..total) |gi| {
+        const dw: f32 = if (gi == page) 12 else 4;
+        const dc = if (gi == page) pal.accent else alpha(pal.text_subtle, 0.38);
+        try c.box(rect(x, pill_r.y + (pill_r.h - 4) / 2, dw, 4), 2, dc);
+        x += dw + 3;
+    }
+    x += 4;
+    try c.labelStyled(rect(x, pill_r.y, count_w, pill_r.h), count_lbl, .{ .px = 10, .mono = true, .color = pal.text_subtle });
+    try c.icon(.chevron_right, rect(pill_r.right() - 15, pill_r.y + (pill_r.h - 10) / 2, 10, 10), if (hit.hovered) pal.accent else pal.icon_muted);
+    return hit.clicked;
+}
+
 fn cardDetail(f: *m.Frame, card: CockpitCard) !m.Str {
     const provider = card.provider;
     const q = provider.quota orelse m.protocol.QuotaInfo{};
-    // A note shown in the balance pill already has a place in the footer.
     const note = if (provider.balance.len > 0 or q.credits.len > 0) q.note else "";
     var detail: m.Str = "";
     for ([_]m.Str{ provider.@"error", provider.balance_sub, note }) |line| {
@@ -822,47 +1790,51 @@ const CardView = struct {
     detail: m.Str,
 
     fn height(v: CardView) f32 {
-        return 164 + @as(f32, if (hasCredits(v.card) or v.groups.len > 1) 26 else 0) +
-            @as(f32, if (hasCredits(v.card) and v.groups.len > 1) 25 else 0) +
+        return 164 +
+            @as(f32, if (v.card.email.len > 0) 14 else 0) +
+            @as(f32, if (hasCredits(v.card) or v.groups.len > 1) 26 else 0) +
+            @as(f32, if (hasCredits(v.card) and v.groups.len > 1) 26 else 0) +
             @as(f32, if (v.detail.len > 0) 18 else 0);
     }
 
     fn paint(v: CardView, f: *m.Frame, tile: w.Rect, now: i64, today: LocalTime) !void {
         const c = f.c;
         const s = f.s;
-        try l.glassCard(c, tile);
-        const body = tile.inset(.symmetric(12, 10));
+        try l.glassCardRadius(c, tile, 14);
+        const body = tile.inset(.symmetric(14, 11));
         const key = w.childId(id("usage.group"), v.index);
         const stored = if (v.index < s.usage_group_page.len) s.usage_group_page[v.index] else (try c.memory(key)).index;
         const page = stored % @max(1, v.groups.len);
         const group = if (v.groups.len > 0) v.groups[page] else null;
-        try providerHeader(f, rect(body.x, body.y, body.w, 26), v.card, if (group) |grp| grp.minimum else null);
+        const head_h: f32 = if (v.card.email.len > 0) 40 else 26;
+        try providerHeader(f, rect(body.x, body.y, body.w, head_h), v.card, if (group) |grp| grp.minimum else null);
+        const dial_top = body.y + head_h + 7;
         if (group) |grp| {
             for (grp.dials[0..grp.count], 0..) |b, i| {
-                const slot = l.column(rect(body.x, body.y + 33, body.w, 104), i, grp.count, 3);
+                const slot = l.column(rect(body.x, dial_top, body.w, 108), i, grp.count, 4);
                 try drawDial(f, w.childId(w.childId(key, page), i + 100), slot, b, grp.count, now, today);
             }
         } else {
             const msg = if (v.card.provider.quota != null and v.card.provider.quota.?.unlimited) s.local("Unlimited", "无限制") else s.local("No quota windows", "暂无配额窗口");
-            try c.label(rect(body.x, body.y + 36, body.w, 80), msg, 12, c.palette.text_muted, true);
+            try c.label(rect(body.x, dial_top, body.w, 80), msg, 12, c.palette.text_muted, true);
         }
         var bottom = body.bottom();
         if (v.groups.len > 1) {
             const name = m.fallback(groupLabel(s, v.groups[page].name), s.local("General", "通用"));
-            const pill = Pill{ .label = try f.fmt("{s} · {d}/{d} {s} ›", .{ name, page + 1, v.groups.len, s.local("Click to switch", "点击切换") }), .tint = c.palette.success, .key = key };
-            const r = l.centered(rect(body.x, bottom - 20, body.w, 20), try pill.width(c), 20);
-            if (try pill.paint(c, r)) {
+            if (try paintGroupSwitcherPill(f, key, rect(body.x, bottom - 22, body.w, 22), name, page, v.groups.len)) {
                 const next = (page + 1) % v.groups.len;
                 if (v.index < s.usage_group_page.len) s.usage_group_page[v.index] = next else (try c.memory(key)).index = next;
                 c.requestFrame();
             }
-            bottom -= 25;
+            bottom -= 26;
         }
         if (hasCredits(v.card)) {
-            try creditFooter(f, rect(body.x, bottom - 20, body.w, 20), v.card);
-            bottom -= 25;
+            try creditFooter(f, rect(body.x, bottom - 22, body.w, 22), v.card);
+            bottom -= 26;
         }
-        try c.label(rect(body.x, bottom - 17, body.w, 17), v.detail, 11.5, c.palette.text_muted, true);
+        if (v.detail.len > 0) {
+            try c.label(rect(body.x, bottom - 17, body.w, 17), v.detail, 11.5, c.palette.text_muted, true);
+        }
     }
 };
 
@@ -871,15 +1843,16 @@ fn compactCard(p: *Pane, card: CockpitCard, now: i64, today: LocalTime) !void {
     const c = f.c;
     const buckets = cardBuckets(card);
     const detail = try cardDetail(f, card);
-    const height = 46 + 26 * l.num(buckets.len) + @as(f32, if (hasCredits(card)) 24 else 0) + @as(f32, if (detail.len > 0) 18 else 0);
-    const r = p.row(height);
+    const head_h: f32 = if (card.email.len > 0) 40 else 26;
+    const height = 20 + head_h + 26 * l.num(buckets.len) + @as(f32, if (hasCredits(card)) 26 else 0) + @as(f32, if (detail.len > 0) 18 else 0);
+    const r = p.spacedRow(height, 10);
     if (r.intersect(p.view).isEmpty()) return;
-    try l.glassCard(c, r);
-    const body = r.inset(.symmetric(14, 9));
+    try l.glassCardRadius(c, r, 14);
+    const body = r.inset(.symmetric(15, 10));
     var min_pct: f32 = 100;
     for (buckets) |b| min_pct = @min(min_pct, remaining(b));
-    try providerHeader(f, rect(body.x, body.y, body.w, 26), card, if (buckets.len > 0) min_pct else null);
-    var y = body.y + 28;
+    try providerHeader(f, rect(body.x, body.y, body.w, head_h), card, if (buckets.len > 0) min_pct else null);
+    var y = body.y + head_h + 4;
     for (buckets) |b| {
         const pct = remaining(b);
         const label = try bucketName(f, card.provider, b);
@@ -898,7 +1871,7 @@ fn compactCard(p: *Pane, card: CockpitCard, now: i64, today: LocalTime) !void {
         try c.label(rect(body.x, y, body.w, 17), detail, 11.5, c.palette.text_muted, true);
         y += 18;
     }
-    if (hasCredits(card)) try creditFooter(f, rect(body.x, y, body.w, 20), card);
+    if (hasCredits(card)) try creditFooter(f, rect(body.x, y + 2, body.w, 21), card);
 }
 
 fn cockpitDeck(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTime) !void {
@@ -919,7 +1892,13 @@ fn cockpitDeck(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTime)
         });
     }
     if (shown == 0) try p.note(s.local("No quota data", "暂无配额数据"));
-    const cols: usize = if (p.body.w >= 860) 3 else if (p.body.w >= 540) 2 else 1;
+    // Match MyGo cockpit grid: balanced 2x2 when 4 cards, 3-col on wide screens, 2-col on medium, 1-col on narrow.
+    const cols: usize = if (p.body.w < 540 or views.items.len <= 1)
+        1
+    else if (views.items.len == 4 or p.body.w < 860)
+        2
+    else
+        @min(views.items.len, 3);
     var start: usize = 0;
     while (start < views.items.len) : (start += cols) {
         const group = views.items[start..@min(start + cols, views.items.len)];
@@ -960,32 +1939,44 @@ fn scheduleHeader(p: *Pane, cards: []const CockpitCard, has_events: []const bool
     const f = p.f;
     const s = f.s;
     const c = f.c;
+    p.y += 2;
     const title = s.local("Reset schedule", "恢复周期日程");
-    const tw = try textWidth(c, title, 12, .semibold);
-    const next = Pill{ .dot = true, .brand = brandKey(cards[first.index].provider), .tint = scheduleColor(c, first.index), .label = try f.fmt("{s} · {s} ({s})", .{ s.local("Next reset", "下次刷新"), try countdown(f, first.stamp, now), try first.local.milestone(f, today) }) };
+    const tw = try textWidth(c, title, 14, .semibold);
+    const next = Pill{
+        .dot = true,
+        .brand = brandKey(cards[first.index].provider),
+        .tint = scheduleColor(c, first.index),
+        .label = try f.fmt("{s} · {s} ({s})", .{ s.local("Next reset", "下次刷新"), try countdown(f, first.stamp, now), try first.local.milestone(f, today) }),
+    };
     const next_w = try next.width(c);
     const Filter = struct { pill: Pill, width: f32, value: usize };
     var filters: std.ArrayList(Filter) = .empty;
     var total: f32 = 0;
     for (0..cards.len + 1) |i| {
         if (i > 0 and !has_events[i - 1]) continue;
+        const label = if (i == 0)
+            s.local("All", "全部")
+        else if (cards[i - 1].email.len > 0)
+            try f.fmt("{s} · {s}", .{ providerName(cards[i - 1].provider), cards[i - 1].email })
+        else
+            providerName(cards[i - 1].provider);
         const pill = Pill{
-            .label = if (i == 0) s.local("All", "全部") else providerName(cards[i - 1].provider),
+            .label = label,
             .brand = if (i == 0) null else brandKey(cards[i - 1].provider),
             .key = w.childId(id("usage.schedule.provider"), i),
             .tint = if (s.usage_schedule_filter == i) c.palette.accent else null,
-            .px = 11.5,
+            .px = 11,
         };
         const width = @min(p.body.w, try pill.width(c));
         try filters.append(c.temp(), .{ .pill = pill, .width = width, .value = i });
         total += width + 4;
     }
-    total -= 4;
+    if (total > 0) total -= 4;
     var row = p.spacedRow(24, 7);
-    try c.labelWeight(rect(row.x, row.y, tw, row.h), title, 12, .semibold, c.palette.text_muted, false);
-    const nx = row.x + tw + 6;
-    _ = try next.paint(c, rect(nx, row.y + 2, @min(row.right() - nx, next_w), 20));
-    if (tw + 16 + next_w + total > row.w) row = p.spacedRow(24, 7);
+    try c.labelWeight(rect(row.x, row.y, tw, row.h), title, 14, .semibold, c.palette.text, false);
+    const nx = row.x + tw + 8;
+    _ = try next.paint(c, rect(nx, row.y + 1, @min(row.right() - nx, next_w), 22));
+    if (tw + 18 + next_w + total > row.w) row = p.spacedRow(24, 7);
     var x = @max(row.x, row.right() - total);
     for (filters.items) |filter| {
         if (x > row.x and x + filter.width > row.right() + 0.1) {
@@ -1030,40 +2021,60 @@ fn calendarCell(f: *m.Frame, r: w.Rect, day: usize, today: LocalTime, events: []
     const step: f32 = if (short) 30 else 20;
     for (events[0..@min(3, events.len)], 0..) |ev, i| {
         const chip = rect(body.x, y + step * l.num(i), body.w, step - 2);
-        try c.border(chip, 5, l.glassTint(pal, 0.70, 0.48), pal.border_subtle, 1 / c.scale);
+        try c.border(chip, 5, l.glassTint(pal, 0.72, 0.48), pal.border_subtle, 1 / c.scale);
         const dot: f32 = if (chip.w >= 42) 4 else 0;
-        if (dot > 0) try c.box(rect(chip.x + 3, chip.y + 7, dot, dot), 2, scheduleColor(c, ev.index));
-        const clock_r = chip.inset(.{ .left = dot + 4, .right = 2, .bottom = if (short) 12 else 0 });
+        if (dot > 0) try c.box(rect(chip.x + 5, chip.y + 7, dot, dot), 2, scheduleColor(c, ev.index));
+        const clock_r = chip.inset(.{ .left = if (dot > 0) dot + 9 else 4, .right = 2, .bottom = if (short) 12 else 0 });
         try c.labelStyled(clock_r, try ev.local.clock(f), .{ .px = 10, .mono = true, .weight = .medium, .color = pal.text });
-        const tag = if (short) chip.inset(.{ .top = 14 }) else chip.inset(.{ .left = 39, .right = 4 });
+        const tag = if (short) chip.inset(.{ .top = 14 }) else chip.inset(.{ .left = 40, .right = 4 });
         try c.labelStyled(tag, try shortTag(f, ev.bucket), .{ .px = 10, .align_x = if (short) .center else .right, .color = pal.text_muted });
     }
 }
 
-fn agendaRow(f: *m.Frame, r: w.Rect, ev: ResetEvent, provider: Provider, today: LocalTime, now: i64) !void {
+fn agendaRow(f: *m.Frame, r: w.Rect, ev: ResetEvent, card: CockpitCard, today: LocalTime, now: i64, is_first: bool) !void {
     const c = f.c;
     const s = f.s;
+    const pal = c.palette;
+    const provider = card.provider;
     const narrow = r.w < 460;
     const label_row = rect(r.x, r.y, r.w, if (narrow) 24 else r.h);
     const ink = scheduleColor(c, ev.index);
-    const time = Pill{ .label = try f.fmt("• {s}", .{try ev.local.milestone(f, today)}), .tint = ink };
-    const tr = rect(r.x, label_row.y + (label_row.h - 20) / 2, try time.width(c), 20);
-    _ = try time.paint(c, tr);
-    try c.runtimeBrand(brandKey(provider), rect(tr.right() + 8, label_row.y + (label_row.h - 14) / 2, 14, 14), null);
+    const imminent = ev.stamp > now and (ev.stamp - now) <= 2 * 3600;
+    const time_lbl = try ev.local.milestone(f, today);
+    const badge_w = @max(102, try monoWidth(c, time_lbl, 11, .medium) + 28);
+    const tr = rect(r.x, label_row.y + (label_row.h - 22) / 2, badge_w, 22);
+    const badge_bg = if (is_first or imminent) alpha(pal.accent, 0.12) else l.glassTint(pal, 0.44, 0.34);
+    const badge_rim = if (is_first or imminent) alpha(pal.accent, 0.28) else alpha(pal.border_subtle, 0.72);
+    try c.border(tr, 7, badge_bg, badge_rim, 1 / c.scale);
+    try c.box(rect(tr.x + 8, tr.y + (tr.h - 5) / 2, 5, 5), 2.5, ink);
+    try c.labelStyled(rect(tr.x + 18, tr.y, tr.w - 22, tr.h), time_lbl, .{ .px = 11, .mono = true, .weight = .medium, .color = if (is_first or imminent) pal.accent else pal.text_muted });
+
+    try c.runtimeBrand(brandKey(provider), rect(tr.right() + 10, label_row.y + (label_row.h - 14) / 2, 14, 14), null);
     const pct = remaining(ev.bucket);
-    const full = pct >= 100;
-    const value = if (full) s.local("100% full", "100% 已满") else try f.fmt("{s} → 100%", .{try percent(f, pct)});
+    const full = pct >= 99.5;
     const eta = try countdown(f, ev.stamp, now);
     const meta = rect(r.x, if (narrow) label_row.bottom() else r.y, r.w, if (narrow) 19 else r.h);
-    const eta_r = rect(meta.right() - 66, meta.y, 66, meta.h);
-    const value_r = rect(eta_r.x - 85, meta.y, 78, meta.h);
-    const bar = rect(value_r.x - 64, meta.y + (meta.h - 4) / 2, 56, 4);
-    const name_x = tr.right() + 27;
-    const name = try f.fmt("{s} · {s}", .{ providerName(provider), try bucketName(f, provider, ev.bucket) });
-    try c.labelWeight(rect(name_x, label_row.y, (if (narrow) r.right() else bar.x - 8) - name_x, label_row.h), name, 12, .medium, c.palette.text, false);
-    try progress(c, bar, pct, quotaInk(c.palette, pct));
-    try c.labelStyled(value_r, value, .{ .px = 11, .color = if (full) c.palette.success else c.palette.text_muted, .align_x = .right });
-    try c.labelStyled(eta_r, eta, .{ .px = 11, .mono = true, .align_x = .right, .color = c.palette.text_muted });
+    const eta_r = rect(meta.right() - 68, meta.y, 68, meta.h);
+    const value_r = rect(eta_r.x - 98, meta.y, 92, meta.h);
+    const bar = rect(value_r.x - 62, meta.y + (meta.h - 4.5) / 2, 54, 4.5);
+    const name_x = tr.right() + 30;
+    const prov_display = if (card.email.len > 0)
+        try f.fmt("{s} · {s}", .{ providerName(provider), card.email })
+    else
+        providerName(provider);
+    const name = try f.fmt("{s} · {s}", .{ prov_display, try bucketName(f, provider, ev.bucket) });
+    try c.labelWeight(rect(name_x, label_row.y, @max(0, (if (narrow) r.right() else bar.x - 10) - name_x), label_row.h), name, 12, .medium, pal.text, false);
+    try progress(c, bar, pct, quotaInk(pal, pct));
+    if (full) {
+        try c.labelStyled(value_r, s.local("100% full", "100% 已满"), .{ .px = 11, .mono = true, .weight = .medium, .color = pal.success, .align_x = .right });
+    } else {
+        const pct_s = try percent(f, pct);
+        const tail_s = " → 100%";
+        const tail_w = try monoWidth(c, tail_s, 10.5, .regular) + 3;
+        try c.labelStyled(rect(value_r.x, value_r.y, @max(0, value_r.w - tail_w), value_r.h), pct_s, .{ .px = 11, .mono = true, .weight = .semibold, .color = quotaInk(pal, pct), .align_x = .right });
+        try c.labelStyled(rect(value_r.right() - tail_w, value_r.y, tail_w, value_r.h), tail_s, .{ .px = 10.5, .mono = true, .color = pal.text_subtle, .align_x = .right });
+    }
+    try c.labelStyled(eta_r, eta, .{ .px = 11, .mono = true, .weight = .medium, .align_x = .right, .color = if (imminent) pal.accent else pal.text_muted });
 }
 
 fn resetSchedule(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTime) !void {
@@ -1116,12 +2127,40 @@ fn resetSchedule(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTim
     for (days, 0..) |day, i| {
         if (!strip.intersect(p.view).isEmpty()) try calendarCell(f, l.column(strip, i, 7, gap), i, today, day.items);
     }
-    const divider = p.spacedRow(1, 5);
+    const divider = p.spacedRow(1, 6);
     if (!divider.intersect(p.view).isEmpty()) try w.divider(c, divider, false);
     const queue = if (s.usage_selected_day) |day| days[day].items else filtered.items;
-    for (queue[0..@min(8, queue.len)]) |ev| {
+    const can_collapse = queue.len > 6;
+    const shown_len = if (can_collapse and !s.usage_schedule_expanded) 6 else queue.len;
+    for (queue[0..shown_len], 0..) |ev, idx| {
         const row = p.spacedRow(if (p.body.w < 460) 46 else 30, 2);
-        if (!row.intersect(p.view).isEmpty()) try agendaRow(f, row, ev, cards[ev.index].provider, today, now);
+        if (!row.intersect(p.view).isEmpty()) {
+            try agendaRow(f, row, ev, cards[ev.index], today, now, idx == 0);
+            if (idx + 1 < shown_len) try c.box(rect(row.x, row.bottom() + 0.5, row.w, 1), 0, alpha(c.palette.border_subtle, 0.55));
+        }
+    }
+    if (can_collapse) {
+        const toggle_row = p.spacedRow(30, 4);
+        if (!toggle_row.intersect(p.view).isEmpty()) {
+            const lbl = if (s.usage_schedule_expanded)
+                s.local("Show fewer resets", "收起部分重置")
+            else if (s.language() == .en)
+                try f.fmt("Show all {d} resets", .{queue.len})
+            else
+                try f.fmt("展开全部 {d} 项重置", .{queue.len});
+            const bw = @min(toggle_row.w, try textWidth(c, lbl, 11, .medium) + 34);
+            const br = l.centered(toggle_row, bw, 26);
+            const hit = try c.control(id("usage.schedule.expand"), br, true);
+            const bg = if (hit.hovered) c.palette.surface_hover else l.glassTint(c.palette, 0.44, 0.34);
+            const edge = if (hit.focused and c.focus_visible) c.palette.focus else c.palette.border_subtle;
+            try c.border(br, 13, bg, edge, 1 / c.scale);
+            try c.labelWeight(rect(br.x + 12, br.y, br.w - 30, br.h), lbl, 11, .medium, c.palette.text_muted, false);
+            try c.icon(if (s.usage_schedule_expanded) .chevron_up else .chevron_down, rect(br.right() - 20, br.y + 7.5, 11, 11), c.palette.text_subtle);
+            if (hit.clicked) {
+                s.usage_schedule_expanded = !s.usage_schedule_expanded;
+                c.requestFrame();
+            }
+        }
     }
     p.y += 5;
     try p.endSection();
@@ -1151,62 +2190,61 @@ fn telemetry(p: *Pane) !void {
     const stats = s.data.usage_stats;
     const v = stats orelse m.protocol.UsageStats{};
     const projects = v.by_project orelse &.{};
-    const cached: f64 = @floatFromInt(@max(0, v.cache_read_tokens));
-    const denominator = cached + @as(f64, @floatFromInt(@max(0, v.input_tokens))) + @as(f64, @floatFromInt(@max(0, v.cache_write_tokens)));
-    const hit_pct = if (cached > 0) cached * 100 / denominator else 0;
-    const hit = Pill{ .label = if (s.language() == .en) try f.fmt("{d:.1}% hit", .{hit_pct}) else try f.fmt("命中 {d:.1}%", .{hit_pct}), .tint = pal.success, .px = 10 };
+    const hit_opt = cacheHitRate(v.input_tokens, v.cache_read_tokens, v.cache_write_tokens);
+    const hit_pct = hit_opt orelse 0;
+    const hit = Pill{
+        .label = if (s.language() == .en) try f.fmt("{d:.1}% hit", .{hit_pct}) else try f.fmt("命中 {d:.1}%", .{hit_pct}),
+        .tint = pal.success,
+        .px = 10,
+    };
     const detail_tokens = if (v.cache_read_tokens > 0)
         try f.fmt("{s} {s} · {s} {s} · {s} {s}", .{ s.local("Read", "读"), try tokenCount(f, v.cache_read_tokens), s.local("In", "输入"), try tokenCount(f, v.input_tokens), s.local("Out", "输出"), try tokenCount(f, v.output_tokens) })
     else
         try f.fmt("{s} {s} · {s} {s}", .{ s.local("In", "输入"), try tokenCount(f, v.input_tokens), s.local("Out", "输出"), try tokenCount(f, v.output_tokens) });
+    const turns_detail = if (v.active_runs > 0)
+        try f.fmt("{d} {s} · {d} {s}", .{ v.threads, s.local("sessions", "会话"), v.active_runs, s.local("active", "活跃") })
+    else
+        try f.fmt("{d} {s}", .{ v.threads, s.local("sessions", "会话") });
+
     const Metric = struct { title: m.Str, value: m.Str, detail: m.Str, icon: w.IconId, ink: w.Color };
     const metrics = [_]Metric{
         .{ .title = s.local("Total tokens", "累计令牌"), .value = try tokenCount(f, v.total_tokens), .detail = detail_tokens, .icon = .sparkles, .ink = pal.accent },
-        .{ .title = s.local("Completed turns", "已完成回合"), .value = try f.fmt("{d}", .{v.completed_runs}), .detail = try f.fmt("{d} {s}", .{ v.threads, s.local("sessions", "会话") }), .icon = .layers, .ink = pal.success },
+        .{ .title = s.local("Completed turns", "已完成回合"), .value = try f.fmt("{d}", .{v.completed_runs}), .detail = turns_detail, .icon = .layers, .ink = pal.success },
         .{ .title = s.local("Average speed", "平均速率"), .value = if (v.avg_tok_per_sec > 0) try f.fmt("{d:.1} tok/s", .{v.avg_tok_per_sec}) else "—", .detail = try totalRuntime(f, v.total_duration_ms), .icon = .zap, .ink = pal.warning },
         .{ .title = s.local("Active projects", "活跃项目"), .value = try f.fmt("{d}", .{v.projects}), .detail = if (projects.len > 0) try f.fmt("{s} · {s}", .{ s.local("Most active", "最活跃"), projectName(s, projects[0].project_id) }) else "—", .icon = .folder_kanban, .ink = pal.icon_muted },
     };
     const cols: usize = if (p.body.w >= 760) 4 else if (p.body.w >= 380) 2 else 1;
-    const inner_w = l.column(p.body, 0, cols, 10).w - 24;
+    const inner_w = l.column(p.body, 0, cols, 10).w - 30;
     var lines = try c.text.layoutLines(c.temp(), detail_tokens, .{ .px = 11 * c.scale }, @max(1, inner_w * c.scale), .word, false);
     defer lines.deinit();
     const line_h = lines.metrics.height / c.scale;
     var row: w.Rect = undefined;
     for (metrics, 0..) |metric, i| {
-        if (i % cols == 0) row = p.spacedRow(if (i == 0) @max(94, 78 + line_h) else 94, 10);
+        if (i % cols == 0) row = p.spacedRow(if (i == 0) @max(98, 82 + line_h) else 98, 10);
         const tile = l.column(row, i % cols, cols, 10);
         if (tile.intersect(p.view).isEmpty()) continue;
         try l.glassCardRadius(c, tile, 14);
         const body = tile.inset(.symmetric(15, 13));
         const emblem = rect(body.right() - 26, body.y, 26, 26);
-        try c.border(emblem, 8, alpha(metric.ink, 0.11), alpha(metric.ink, 0.20), 1);
+        try c.border(emblem, 8, alpha(metric.ink, 0.11), alpha(metric.ink, 0.20), 1 / c.scale);
         try c.icon(metric.icon, l.centered(emblem, 12.5, 12.5), metric.ink);
-        try c.labelWeight(rect(body.x, body.y, body.w - 26, 22), metric.title, 11.5, w.numericWeight(540), pal.text_muted, false);
+        try c.labelWeight(rect(body.x, body.y, body.w - 30, 22), metric.title, 11.5, w.numericWeight(540), pal.text_muted, false);
         const value = if (stats != null) metric.value else "—";
         const val_r = rect(body.x, body.y + 23, body.w, 27);
-        const show_hit = i == 0 and cached > 0;
+        const show_hit = i == 0 and hit_opt != null;
         const badge_w = if (show_hit) try hit.width(c) else 0;
         var value_layout = try c.text.layoutLines(c.temp(), value, .{ .px = 22 * c.scale, .weight = w.numericWeight(680), .tnum = true }, @max(1, val_r.w - badge_w - 4) * c.scale, .none, true);
         defer value_layout.deinit();
         const vw = value_layout.metrics.width / c.scale;
         try value_layout.emitGlyphs(c.scene, val_r.x * c.scale, (val_r.y + val_r.h / 2) * c.scale - value_layout.line_height / 2, pal.text);
         if (show_hit) {
-            _ = try hit.paint(c, rect(val_r.x + vw + 4, val_r.y + 4, badge_w, 19));
-            try progress(c, rect(body.x, val_r.bottom() + 2, body.w, 3.5), @floatCast(hit_pct), pal.success);
+            _ = try hit.paint(c, rect(val_r.x + vw + 6, val_r.y + 4, badge_w, 19));
+            try paintTokenStackedBar(c, rect(body.x, val_r.bottom() + 4, body.w, 4), v.cache_read_tokens, v.cache_write_tokens, v.input_tokens, v.output_tokens);
         }
         if (i == 0 and stats != null) {
-            try lines.emitGlyphs(c.scene, body.x * c.scale, (val_r.bottom() + 8) * c.scale, pal.text_muted);
-        } else try c.label(rect(body.x, val_r.bottom() + 5, body.w, 20), if (stats != null) metric.detail else "—", 11.5, pal.text_muted, false);
+            try lines.emitGlyphs(c.scene, body.x * c.scale, (val_r.bottom() + 11) * c.scale, pal.text_muted);
+        } else try c.label(rect(body.x, val_r.bottom() + 7, body.w, 20), if (stats != null) metric.detail else "—", 11.5, pal.text_muted, false);
     }
-}
-
-fn tableRow(p: *Pane, name: m.Str, detail: m.Str) !void {
-    const r = p.spacedRow(28, 0);
-    if (r.intersect(p.view).isEmpty()) return;
-    const c = p.f.c;
-    const meta_w = @min(r.w * 0.52, try textWidth(c, detail, 12, .regular));
-    try c.label(rect(r.x, r.y, r.w - meta_w - 8, r.h), name, 12.5, c.palette.text, false);
-    try c.labelStyled(rect(r.right() - meta_w, r.y, meta_w, r.h), detail, .{ .px = 12, .align_x = .right, .color = c.palette.text_muted });
 }
 
 test "MyGo usage cockpit switches groups and filters the local reset calendar" {
@@ -1268,11 +2306,39 @@ test "MyGo usage cockpit switches groups and filters the local reset calendar" {
     };
     state.data.runtimes = &.{
         .{ .ID = "codex", .Account = .{ .plan = "Pro" }, .Quota = .{ .credits = "47,410", .reset_credits = 2, .buckets = &.{.{ .window_minutes = 300, .used_percent = 1, .resets_at = soon }} } },
-        .{ .ID = "agy", .Account = .{ .plan = "Ultra" }, .Quota = .{ .buckets = &windows } },
+        .{ .ID = "agy", .Account = .{ .plan = "Ultra", .email = "dev@example.com" }, .Quota = .{ .buckets = &windows } },
     };
     state.data.quotas = &.{.{ .provider_id = "anthropic", .provider_name = "Anthropic", .plan = "Max", .quota = .{ .buckets = &.{.{ .window_minutes = 10080, .used_percent = 96, .resets_at = weekly }} } }};
-    state.data.projects = &.{.{ .ID = "project", .Name = "Akivili" }};
-    state.data.usage_stats = .{ .total_tokens = 2880400000, .cache_read_tokens = 2754200000, .input_tokens = 137100000, .output_tokens = 13700000, .threads = 51, .completed_runs = 387, .avg_tok_per_sec = 284.1, .total_duration_ms = (74 * 60 + 34) * 60000, .projects = 4, .by_project = &.{.{ .project_id = "project" }} };
+    state.data.projects = &.{
+        .{ .ID = "project", .Name = "Akivili", .Branch = "main" },
+        .{ .ID = "idle", .Name = "ct" },
+    };
+    state.data.usage_stats = .{
+        .total_tokens = 2880400000,
+        .cache_read_tokens = 2754200000,
+        .input_tokens = 137100000,
+        .output_tokens = 13700000,
+        .threads = 51,
+        .completed_runs = 387,
+        .active_runs = 1,
+        .avg_tok_per_sec = 284.1,
+        .total_duration_ms = (74 * 60 + 34) * 60000,
+        .projects = 2,
+        .daily = &.{
+            .{ .date = "2026-12-08", .turns = 12, .total_tokens = 42000000, .input_tokens = 2000000, .output_tokens = 400000, .cache_read_tokens = 39600000 },
+            .{ .date = "2026-12-09", .turns = 28, .total_tokens = 96000000, .input_tokens = 4000000, .output_tokens = 900000, .cache_read_tokens = 91100000 },
+        },
+        .hourly_turns = &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 8, 12, 6, 9, 14, 18, 22, 31, 19, 11, 8, 5, 2, 1 },
+        .weekday_turns = &.{ 30, 22, 18, 15, 25, 10, 8 },
+        .by_runtime = &.{
+            .{ .runtime = "codex", .threads = 21, .turns = 200, .total_tokens = 1400000000, .input_tokens = 50000000, .cache_read_tokens = 1350000000, .avg_tok_per_sec = 320 },
+            .{ .runtime = "agy", .threads = 30, .turns = 187, .total_tokens = 1480400000, .input_tokens = 87100000, .cache_read_tokens = 1393300000, .avg_tok_per_sec = 111 },
+        },
+        .by_model = &.{
+            .{ .runtime = "agy", .model = "Gemini 4 Neon", .turns = 187, .total_tokens = 1480400000, .input_tokens = 87100000, .cache_read_tokens = 1393300000, .avg_tok_per_sec = 111 },
+        },
+        .by_project = &.{.{ .project_id = "project", .threads = 32, .turns = 322, .total_tokens = 1885500000 }},
+    };
     state.show(.usage);
     a.setView(Fixture.draw, &state);
     try a.frame();
@@ -1308,4 +2374,153 @@ test "MyGo usage cockpit switches groups and filters the local reset calendar" {
     try t.expectEqual(@as(?usize, day), state.usage_selected_day);
     try Fixture.click(a, w.childId(id("usage.schedule.day"), day));
     try t.expectEqual(@as(?usize, null), state.usage_selected_day);
+}
+
+test "MyGo usage bento toggles trend period/unit, agent metric, schedule expand, and settles to 0 FPS" {
+    const t = std.testing;
+    const Tester = ui.tester.Tester;
+    const Fixture = struct {
+        fn draw(c: *w.UiContext, r: w.Rect) !void {
+            const state: *m.SettingsState = @ptrCast(@alignCast(c.user_data.?));
+            _ = try m.paintSettingsModal(c, r, state);
+        }
+        fn bounds(a: *Tester, key: u64) !w.Rect {
+            for (a.ctx.layout.regions.items) |region| {
+                if (region.id != key) continue;
+                const r = region.rect.intersect(region.clip);
+                if (!r.isEmpty()) return r;
+            }
+            return error.MissingUsageControl;
+        }
+        fn click(a: *Tester, key: u64) !void {
+            const r = try bounds(a, key);
+            try a.click(r.x + r.w / 2, r.y + r.h / 2);
+            try a.advance(16);
+        }
+    };
+    const a = try Tester.init(t.allocator, 1520, 960, true);
+    defer a.deinit();
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.prefs.Language = "zh-Hans";
+    state.prefs.Appearance = "light";
+    const now = nowSeconds();
+    const t1 = now + 47 * 60;
+    const t2 = now + 134 * 60;
+    const t3 = now + 299 * 60;
+    const t4 = now + 2 * 86400 + 22 * 3600;
+    const t5 = now + 3 * 86400 + 20 * 3600;
+    const t6 = now + 4 * 86400 + 4 * 3600;
+    const t7 = now + 6 * 86400 + 2 * 3600;
+    state.data.runtimes = &.{
+        .{ .ID = "codex", .Account = .{ .plan = "Pro" }, .Quota = .{ .credits = "41,296", .reset_credits = 1, .buckets = &.{.{ .window_minutes = 10080, .used_percent = 100, .resets_at = t6 }} } },
+        .{ .ID = "agy", .Account = .{ .plan = "consumer", .email = "vikingc602@gmail.com" }, .Quota = .{ .buckets = &.{
+            .{ .group = "Gemini Models", .window_minutes = 300, .used_percent = 21, .resets_at = t2 },
+            .{ .group = "Gemini Models", .window_minutes = 10080, .used_percent = 29, .resets_at = t7 },
+            .{ .group = "Claude Models", .window_minutes = 300, .used_percent = 5, .resets_at = t1 },
+            .{ .group = "Claude Models", .window_minutes = 10080, .used_percent = 96, .resets_at = t4 },
+        } } },
+    };
+    state.data.quotas = &.{
+        .{ .provider_id = "opencode-go", .provider_name = "OpenCode Go", .plan = "Go", .quota = .{ .buckets = &.{
+            .{ .window_minutes = 300, .used_percent = 0, .resets_at = t3 },
+            .{ .window_minutes = 10080, .used_percent = 0, .resets_at = t5 },
+            .{ .window_minutes = 43200, .used_percent = 0, .resets_at = now + 29 * 86400 },
+        } } },
+        .{ .provider_id = "anthropic", .provider_name = "Anthropic", .plan = "Max", .quota = .{ .buckets = &.{
+            .{ .window_minutes = 300, .used_percent = 12, .resets_at = t1 + 600 },
+        } } },
+    };
+    state.data.projects = &.{
+        .{ .ID = "p1", .Name = "Akivili", .Branch = "main" },
+        .{ .ID = "p2", .Name = "shark-cmdb", .Branch = "master" },
+        .{ .ID = "p3", .Name = "Kephal", .Branch = "main" },
+        .{ .ID = "p4", .Name = "ct" },
+    };
+    state.data.usage_stats = .{
+        .total_tokens = 3654100000,
+        .cache_read_tokens = 3547900000,
+        .input_tokens = 90500000,
+        .output_tokens = 14900000,
+        .threads = 78,
+        .completed_runs = 815,
+        .active_runs = 1,
+        .avg_tok_per_sec = 244.7,
+        .total_duration_ms = (86 * 60 + 5) * 60000,
+        .projects = 4,
+        .daily = &.{
+            .{ .date = "2026-11-26", .turns = 86, .total_tokens = 320000000, .input_tokens = 11000000, .output_tokens = 1900000, .cache_read_tokens = 307100000 },
+            .{ .date = "2026-11-27", .turns = 10, .total_tokens = 35000000, .input_tokens = 1200000, .output_tokens = 200000, .cache_read_tokens = 33600000 },
+            .{ .date = "2026-11-29", .turns = 41, .total_tokens = 152000000, .input_tokens = 5000000, .output_tokens = 900000, .cache_read_tokens = 146100000 },
+            .{ .date = "2026-11-30", .turns = 89, .total_tokens = 266200000, .input_tokens = 8300000, .output_tokens = 1200000, .cache_read_tokens = 256700000 },
+            .{ .date = "2026-12-01", .turns = 78, .total_tokens = 240000000, .input_tokens = 7400000, .output_tokens = 1100000, .cache_read_tokens = 231500000 },
+            .{ .date = "2026-12-02", .turns = 123, .total_tokens = 410000000, .input_tokens = 14000000, .output_tokens = 2400000, .cache_read_tokens = 393600000 },
+            .{ .date = "2026-12-03", .turns = 45, .total_tokens = 160000000, .input_tokens = 5200000, .output_tokens = 900000, .cache_read_tokens = 153900000 },
+            .{ .date = "2026-12-06", .turns = 42, .total_tokens = 155000000, .input_tokens = 4900000, .output_tokens = 850000, .cache_read_tokens = 149250000 },
+            .{ .date = "2026-12-07", .turns = 104, .total_tokens = 360000000, .input_tokens = 11500000, .output_tokens = 1800000, .cache_read_tokens = 346700000 },
+            .{ .date = "2026-12-08", .turns = 94, .total_tokens = 310000000, .input_tokens = 9600000, .output_tokens = 1500000, .cache_read_tokens = 298900000 },
+            .{ .date = "2026-12-09", .turns = 36, .total_tokens = 132000000, .input_tokens = 4100000, .output_tokens = 700000, .cache_read_tokens = 127200000 },
+        },
+        .hourly_turns = &.{ 8, 2, 0, 0, 0, 0, 0, 0, 0, 12, 4, 2, 0, 0, 0, 16, 42, 68, 52, 22, 18, 28, 34, 41 },
+        .weekday_turns = &.{ 140, 96, 118, 84, 34, 18, 42 },
+        .by_runtime = &.{
+            .{ .runtime = "codex", .threads = 41, .turns = 495, .total_tokens = 1386500000, .input_tokens = 28000000, .cache_read_tokens = 1358500000, .avg_tok_per_sec = 340 },
+            .{ .runtime = "claude", .threads = 0, .turns = 0, .total_tokens = 0 },
+            .{ .runtime = "agy", .threads = 36, .turns = 350, .total_tokens = 2267600000, .input_tokens = 68000000, .cache_read_tokens = 2199600000, .avg_tok_per_sec = 110 },
+            .{ .runtime = "pi", .threads = 0, .turns = 0, .total_tokens = 0 },
+            .{ .runtime = "dim", .threads = 1, .turns = 2, .total_tokens = 18800, .avg_tok_per_sec = 71 },
+        },
+        .by_model = &.{
+            .{ .runtime = "agy", .model = "Gemini 4 Neon", .turns = 343, .total_tokens = 2230100000, .input_tokens = 67000000, .cache_read_tokens = 2163100000, .avg_tok_per_sec = 111 },
+            .{ .runtime = "codex", .model = "GPT-6.2-Sol", .turns = 442, .total_tokens = 1185800000, .input_tokens = 23700000, .cache_read_tokens = 1162100000, .avg_tok_per_sec = 357 },
+            .{ .runtime = "codex", .model = "GPT-6.2-Astra", .turns = 53, .total_tokens = 200600000, .input_tokens = 2000000, .cache_read_tokens = 198600000, .avg_tok_per_sec = 199 },
+            .{ .runtime = "agy", .model = "Gemini 4 Carbon", .turns = 7, .total_tokens = 37500000, .input_tokens = 1125000, .cache_read_tokens = 36375000, .avg_tok_per_sec = 66 },
+        },
+        .by_project = &.{
+            .{ .project_id = "p1", .threads = 32, .turns = 322, .total_tokens = 1885500000 },
+            .{ .project_id = "p2", .threads = 38, .turns = 359, .total_tokens = 1279400000 },
+            .{ .project_id = "p3", .threads = 2, .turns = 18, .total_tokens = 217900000 },
+        },
+    };
+    state.show(.usage);
+    a.setView(Fixture.draw, &state);
+    try a.frame();
+    for (0..35) |_| try a.advance(16);
+
+    // 4 cards must form a balanced 2x2 grid (row 0 = 2 cards, row 1 = 2 cards).
+    const reset_btn = try Fixture.bounds(a, id("usage.reset"));
+    const agy_grp = try Fixture.bounds(a, w.childId(id("usage.group"), 1));
+    try t.expect(reset_btn.y == agy_grp.y and agy_grp.x > reset_btn.right());
+
+    // Expand reset schedule button (> 6 events) toggles cleanly.
+    try Fixture.click(a, id("usage.schedule.expand"));
+    try t.expect(state.usage_schedule_expanded);
+    state.pages[@backingInt(m.SettingsTab.usage)].offset = 140;
+    try a.frame();
+    try Fixture.click(a, id("usage.schedule.expand"));
+    try t.expect(!state.usage_schedule_expanded);
+    state.pages[@backingInt(m.SettingsTab.usage)].offset = 0;
+    try a.frame();
+
+    // Scroll down to Analytics Bento & Leaderboards and verify toggles.
+    state.pages[@backingInt(m.SettingsTab.usage)].offset = 760;
+    try a.frame();
+    for (0..35) |_| try a.advance(16);
+    try Fixture.click(a, w.childId(id("usage.days"), 0));
+    try t.expectEqual(@as(usize, 0), state.trend_range);
+    try Fixture.click(a, w.childId(id("usage.days"), 2));
+    try t.expectEqual(@as(usize, 2), state.trend_range);
+    try Fixture.click(a, w.childId(id("usage.days"), 1));
+    try t.expectEqual(@as(usize, 1), state.trend_range);
+    try Fixture.click(a, w.childId(id("usage.unit"), 1));
+    try t.expect(state.trend_tokens);
+    try Fixture.click(a, w.childId(id("usage.agent.metric"), 1));
+    try t.expect(state.usage_agent_sessions);
+    try Fixture.click(a, w.childId(id("usage.agent.metric"), 0));
+    try t.expect(!state.usage_agent_sessions);
+
+    // Settle animations and verify 0.0 FPS idle invariance.
+    for (0..45) |_| try a.advance(16);
+    try a.frame();
+    try t.expect(!a.frameRequested() and a.ctx.next_wake_at == 0);
 }

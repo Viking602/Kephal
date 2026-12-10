@@ -487,17 +487,43 @@ test "default runtime and composer effort reach active threads and both new-thre
     try t.expect(d.prefs_dirty);
     try t.expectEqualStrings("high", d.prefs.value.LastEffort);
     try actions.workAction(&d, .{ .new_thread = "p" });
-    try actions.workAction(&d, .{ .send_message = .{ .Text = "first message" } });
-    for (0..2) |_| {
-        const req = try takeRequest(&d, "thread.create");
-        defer req.deinit();
-        const create = try protocol.parse(protocol.CreateParams, t.allocator, req.params_json);
-        defer create.deinit();
-        try t.expectEqualStrings("p", create.value.ProjectID);
-        try t.expectEqualStrings("codex", create.value.Runtime);
-        try t.expectEqualStrings("quick", create.value.Model);
-        try t.expectEqualStrings("high", create.value.Effort);
-    }
+    // Matches Go MyGo UI: clicking "new thread" enters blank composer without creating a ghost session!
+    try t.expectEqualStrings("p", d.store.active_project);
+    try t.expectEqualStrings("", d.store.active_thread);
+    try actions.workAction(&d, .{ .set_permission_mode = .{ .mode = "auto" } });
+    try actions.workAction(&d, .{ .set_service_tier = .{ .tier = "fast" } });
+    try actions.workAction(&d, .{ .send_message = .{ .Text = "# - first message\nsecond line" } });
+    const req = try takeRequest(&d, "thread.create");
+    defer req.deinit();
+    const create = try protocol.parse(protocol.CreateParams, t.allocator, req.params_json);
+    defer create.deinit();
+    try t.expectEqualStrings("p", create.value.ProjectID);
+    try t.expectEqualStrings("first message", create.value.Title);
+    try t.expectEqualStrings("codex", create.value.Runtime);
+    try t.expectEqualStrings("quick", create.value.Model);
+    try t.expectEqualStrings("high", create.value.Effort);
+    try t.expectEqualStrings("auto", create.value.PermissionMode);
+    try t.expectEqualStrings("fast", create.value.ServiceTier);
+
+    // Completing thread.create dispatches run.send + non-forced thread.generate_title (Go parity)!
+    try reply(&d, req.ticket, req.method, req.params_json,
+        \\{"ID":"t-new","ProjectID":"p","Title":"first message","Runtime":"codex","Model":"quick"}
+    );
+    const send_req = try takeRequest(&d, "run.send");
+    defer send_req.deinit();
+    try t.expect(std.mem.indexOf(u8, send_req.params_json, "\"ThreadID\":\"t-new\"") != null);
+    const title_req = try takeRequest(&d, "thread.generate_title");
+    defer title_req.deinit();
+    try t.expect(std.mem.indexOf(u8, title_req.params_json, "\"ThreadID\":\"t-new\"") != null);
+    try t.expect(std.mem.indexOf(u8, title_req.params_json, "\"ExpectedTitle\":\"first message\"") != null);
+    try t.expect(std.mem.indexOf(u8, title_req.params_json, "\"Force\":false") != null);
+
+    // Manual regenerate title passes Force:true (Go parity)!
+    try actions.workAction(&d, .{ .generate_thread_title = "t-new" });
+    const manual_req = try takeRequest(&d, "thread.generate_title");
+    defer manual_req.deinit();
+    try t.expect(std.mem.indexOf(u8, manual_req.params_json, "\"ThreadID\":\"t-new\"") != null);
+    try t.expect(std.mem.indexOf(u8, manual_req.params_json, "\"Force\":true") != null);
 }
 
 test "workbench quota refresh tracks overlapping requests through success and failure" {
@@ -1183,7 +1209,7 @@ test "Isolated desktop daemon round trips and active backend replacement" {
     const old = d.store.daemon_pid.?;
     try d.rpc("project.import", .{ .Path = path });
     try waitFor(&d, .project, 0);
-    try actions.workAction(&d, .{ .new_thread = d.store.active_project });
+    try d.createThread(d.store.active_project);
     try waitFor(&d, .thread, 0);
     try actions.workspaceAction(&d, .{ .open_file = "notes.txt" });
     try waitFor(&d, .document, 0);
@@ -1326,4 +1352,146 @@ test "a Markdown file citation opens its decoded workspace path and selects the 
     const ed = &d.pane.files.editor;
     const selected = ed.selectionRange();
     try t.expectEqualStrings("second\nthird", ed.text()[selected.start..selected.end]);
+}
+
+test "window resize snaps responsive layout immediately and live OS resize renders synchronously" {
+    // 1. Headless layout snap invariance across desktop/compact resize boundaries.
+    {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const d = &f.d;
+        d.bind(null);
+        d.system_reduce_motion = false;
+        _ = try d.frame(1440, 900, 1, 1.0, false);
+        try t.expectEqual(@as(f32, 284), d.work.content_rect.x);
+        // Narrowing below compact threshold snaps sidebar to 48px rail on the resize frame (no lag).
+        _ = try d.frame(540, 640, 1, 1.016, false);
+        try t.expectEqual(@as(f32, 68), d.work.content_rect.x);
+        // Expanding back snaps sidebar back to 264px immediately on the resize frame.
+        _ = try d.frame(1200, 800, 1, 1.032, false);
+        try t.expectEqual(@as(f32, 284), d.work.content_rect.x);
+        // Stationary toggle (Cmd+B without window resize) keeps smooth tween animation.
+        try f.key('B', true);
+        _ = try d.frame(1200, 800, 1, 1.048, false);
+        try t.expect(d.frameRequested());
+    }
+
+    // 2. Real macOS/OS window synchronous live-resize + presentsWithTransaction test.
+    if (@import("builtin").os.tag == .macos) {
+        const LiveHost = struct {
+            window: root.ui.platform.Window = undefined,
+            desktop: ?*D = null,
+            in_paint: bool = false,
+            resize_paints: usize = 0,
+            deferred_count: usize = 0,
+            fn onEvent(ptr: *anyopaque, ev: root.ui.platform.Event) void {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                const d = self.desktop orelse return;
+                d.event(ev) catch {};
+                if (ev == .resize and !self.in_paint) {
+                    const sz = self.window.size();
+                    if (sz.w == 0 or sz.h == 0) return;
+                    self.in_paint = true;
+                    defer self.in_paint = false;
+                    const now_s = @as(f64, @floatFromInt(root.ui.platform.now())) / @as(f64, @floatFromInt(self.window.frequency));
+                    _ = d.frame(sz.w, sz.h, @as(f32, @floatFromInt(self.window.dpi)) / 96.0, now_s, true) catch return;
+                    self.resize_paints += 1;
+                    if (d.c.renderer.?.present_deferred) self.deferred_count += 1;
+                }
+            }
+        };
+        var host = LiveHost{};
+        try host.window.openConfigured(&host, LiveHost.onEvent, true, .{ .width = 900, .height = 640 });
+        defer host.window.close();
+        const init_sz = host.window.size();
+        const renderer = try root.ui.scene.vk.Renderer.open(host.window.surface(), init_sz.w, init_sz.h, @as(f32, @floatFromInt(host.window.dpi)) / 96.0);
+        defer renderer.close();
+        var d = try D.init(t.allocator, t.io, .{ .persist = false }, renderer);
+        defer d.deinit();
+        d.bind(&host.window);
+        host.desktop = &d;
+        const t0 = @as(f64, @floatFromInt(root.ui.platform.now())) / @as(f64, @floatFromInt(host.window.frequency));
+        _ = try d.frame(init_sz.w, init_sz.h, @as(f32, @floatFromInt(host.window.dpi)) / 96.0, t0, true);
+
+        // Rapidly resize across 8 sizes including grow, shrink, narrow, and wide.
+        const steps = [_][2]u32{
+            .{ 1100, 740 },
+            .{ 1400, 900 },
+            .{ 1600, 960 },
+            .{ 1200, 820 },
+            .{ 860, 620 },
+            .{ 1300, 760 },
+            .{ 980, 680 },
+            .{ 1440, 900 },
+        };
+        for (steps) |st| {
+            host.window.resize(st[0], st[1]);
+        }
+        try t.expect(host.resize_paints >= steps.len);
+        const final_sz = host.window.size();
+        try t.expectEqual(final_sz.w, d.size.w);
+        try t.expectEqual(final_sz.h, d.size.h);
+        std.debug.print("live macOS resize: {d} synchronous transaction paints, deferred={d}, final={d}x{d}\n", .{
+            host.resize_paints,
+            host.deferred_count,
+            d.size.w,
+            d.size.h,
+        });
+    }
+}
+
+test "desktop notifications report OS denied state, localized test toasts, and click-to-focus thread" {
+    _ = root.notifications;
+    const OutcomeBox = struct {
+        outcome: root.ui.platform.NotifyOutcome = .ok,
+        fn deliver(ctx: ?*anyopaque, _: root.notifications.Notification) root.ui.platform.NotifyOutcome {
+            const box: *@This() = @ptrCast(@alignCast(ctx.?));
+            return box.outcome;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.bind(null);
+    var box = OutcomeBox{};
+    d.notifications.deliver_override = OutcomeBox.deliver;
+    d.notifications.deliver_ctx = &box;
+
+    // 1. OS denied -> sets notification_permission_denied & shows localized error toast.
+    d.modal.prefs.Language = "zh-Hans";
+    box.outcome = .denied;
+    try actions.settingsAction(&d, .test_notification);
+    try t.expect(d.notifications.os_denied and d.modal.data.notification_permission_denied);
+    try t.expect(d.toast_active and d.toast_kind == .err);
+    try t.expectEqualStrings("系统已禁用 Kephal 通知权限", d.toast[0..d.toast_len]);
+
+    // 2. Environment unavailable -> localized error toast.
+    d.modal.prefs.Language = "en";
+    box.outcome = .unavailable;
+    try actions.settingsAction(&d, .test_notification);
+    try t.expect(d.toast_active and d.toast_kind == .err);
+    try t.expectEqualStrings("Desktop notifications are unavailable in this environment", d.toast[0..d.toast_len]);
+
+    // 3. Delivered OK -> clears OS denied banner & shows info toast.
+    box.outcome = .ok;
+    try actions.settingsAction(&d, .test_notification);
+    try t.expect(!d.notifications.os_denied and !d.modal.data.notification_permission_denied);
+    try t.expect(d.toast_active and d.toast_kind == .info);
+    try t.expectEqualStrings("Test notification sent", d.toast[0..d.toast_len]);
+
+    // 4. Deferred click before snapshot arrives resolves once snapshot hydrates the thread.
+    d.modal.open = true;
+    d.work.cli_mode = true;
+    d.notifications.recordClick("kephal-notify|t-target|completed|run-77");
+    d.drainNotifications();
+    try t.expectEqualStrings("t-target", d.notifications.peekPendingThread().?);
+
+    try d.store.applySnapshot(try protocol.parse(protocol.Snapshot, t.allocator,
+        \\{"Projects":[{"ID":"p1","Name":"Kephal"}],"Threads":[{"ID":"t-target","ProjectID":"p1","Title":"Ship glass"}]}
+    ), "");
+    d.consumePendingNotifiedThread();
+    try t.expect(d.notifications.peekPendingThread() == null);
+    try t.expect(!d.modal.open and !d.work.cli_mode);
+    try t.expectEqualStrings("t-target", d.store.active_thread);
 }

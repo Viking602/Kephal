@@ -323,7 +323,7 @@ pub fn paint(p: *Pane) !void {
             try c.labelWeight(rect(cfg_r.x, cfg_r.y, @max(1, lbl_w - 8), 30), s.local("Custom driver path", "自定义驱动路径"), 12, .medium, c.palette.text_muted, false);
             const inp_w = @max(60, cfg_r.w - lbl_w - save_w - 8);
             _ = try w.textInput(c, path_key, rect(cfg_r.x + lbl_w, cfg_r.y, inp_w, 30), path_ed, .{ .placeholder = "/usr/local/bin/cua-driver", .font = .{ .px = 12, .mono = true } });
-            if (try l.accentButton(c, id("cua.save_config"), rect(cfg_r.right() - save_w, cfg_r.y + 1, save_w, 28), save_lbl, .save, true)) {
+            if (try l.accentButton(c, id("cua.save_config"), rect(cfg_r.right() - save_w, cfg_r.y, save_w, 30), save_lbl, .save, true)) {
                 var next_cfg = comp.config;
                 next_cfg.driver_path = std.mem.trim(u8, path_ed.text(), " \t");
                 try f.emit(.{ .computer_set_config = next_cfg });

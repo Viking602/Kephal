@@ -572,6 +572,48 @@ pub fn cubicBezier(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) f32 {
 pub fn themeWaveEase(x: f32) f32 {
     return cubicBezier(x, 0.22, 0.85, 0.32, 1);
 }
+
+fn linearizeChannel(v: f32) f32 {
+    const c = std.math.clamp(v, 0, 1);
+    return if (c <= 0.04045) c / 12.92 else std.math.pow(f32, (c + 0.055) / 1.055, 2.4);
+}
+
+/// WCAG 2.1 relative luminance in [0, 1].
+pub fn relativeLuminance(c: Color) f32 {
+    return 0.2126 * linearizeChannel(c[0]) + 0.7152 * linearizeChannel(c[1]) + 0.0722 * linearizeChannel(c[2]);
+}
+
+/// WCAG 2.1 contrast ratio in [1, 21].
+pub fn contrastRatio(a: Color, b: Color) f32 {
+    const la = relativeLuminance(a);
+    const lb = relativeLuminance(b);
+    return (@max(la, lb) + 0.05) / (@min(la, lb) + 0.05);
+}
+
+/// Guarantee cursor legibility against the effective terminal background.
+/// Preserves `cursor` when contrast >= 2.2; otherwise falls back to `fallback` or high-contrast ink.
+pub fn ensureCursorContrast(cursor: Color, bg: Color, fallback: Color) Color {
+    if (contrastRatio(cursor, bg) >= 2.2) return cursor;
+    if (contrastRatio(fallback, bg) >= 2.2) return withAlpha(fallback, cursor[3]);
+    const safe = if (relativeLuminance(bg) > 0.35) hex(0x1E293B) else hex(0xF1F5F9);
+    return withAlpha(safe, cursor[3]);
+}
+
+/// High-contrast 16-color ANSI defaults tuned separately for light and dark terminal backgrounds.
+pub fn terminalAnsiDefaults(light_bg: bool) [16][3]u8 {
+    if (light_bg) return .{
+        .{ 0x1e, 0x29, 0x3b }, .{ 0xdc, 0x26, 0x26 }, .{ 0x15, 0x80, 0x3d }, .{ 0xb4, 0x53, 0x09 },
+        .{ 0x25, 0x63, 0xeb }, .{ 0x93, 0x33, 0xea }, .{ 0x0e, 0x74, 0x90 }, .{ 0x47, 0x55, 0x69 },
+        .{ 0x64, 0x74, 0x8b }, .{ 0xef, 0x44, 0x44 }, .{ 0x16, 0xa3, 0x4a }, .{ 0xd9, 0x77, 0x06 },
+        .{ 0x3b, 0x82, 0xf6 }, .{ 0xa8, 0x55, 0xf7 }, .{ 0x08, 0x91, 0xb2 }, .{ 0x0f, 0x17, 0x2a },
+    };
+    return .{
+        .{ 0x1e, 0x29, 0x3b }, .{ 0xef, 0x44, 0x44 }, .{ 0x22, 0xc5, 0x5e }, .{ 0xea, 0xb3, 0x08 },
+        .{ 0x3b, 0x82, 0xf6 }, .{ 0xa8, 0x55, 0xf7 }, .{ 0x06, 0xb6, 0xd4 }, .{ 0xe2, 0xe8, 0xf0 },
+        .{ 0x64, 0x74, 0x8b }, .{ 0xf8, 0x71, 0x71 }, .{ 0x4a, 0xde, 0x80 }, .{ 0xfd, 0xe0, 0x47 },
+        .{ 0x60, 0xa5, 0xfa }, .{ 0xc0, 0x84, 0xfc }, .{ 0x22, 0xd3, 0xee }, .{ 0xf8, 0xfa, 0xfc },
+    };
+}
 test "six complete palettes, alpha, calibrated glass and wave easing" {
     for ([_]Preset{ .spring_missive, .nebula, .graphite }) |id| for ([_]bool{ false, true }) |dark| {
         const p = palette(id, dark);

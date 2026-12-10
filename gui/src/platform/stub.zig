@@ -22,6 +22,9 @@ pub const Window = struct {
     modal: bool = false,
     timer_fired: bool = false,
 
+    pub fn openConfigured(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool, _: ui.InitialWindow) !void {
+        return self.open(ctx, cb, smoke);
+    }
     pub fn open(_: *Window, _: *anyopaque, _: ui.Handler, _: bool) !void {
         return error.UnsupportedPlatform;
     }
@@ -34,6 +37,7 @@ pub const Window = struct {
     }
     pub fn resize(_: *Window, _: u32, _: u32) void {}
     pub fn caption(_: *Window, _: ui.CaptionAction) void {}
+    pub fn bringToFront(_: *Window) void {}
     pub fn titlebarInsets(_: *const Window) ui.TitlebarInsets {
         return .{};
     }
@@ -47,6 +51,11 @@ pub const Window = struct {
         return null;
     }
     pub fn setPosition(_: *Window, _: i32, _: i32) void {}
+    pub fn inLiveResize(_: *const Window) bool {
+        return false;
+    }
+    pub fn setBackgroundDark(_: *Window, _: bool) void {}
+    pub fn setAppIcon(_: *Window, _: []const u8, _: u32, _: u32) void {}
     pub fn needsInitialPresent(_: *const Window) bool {
         return false;
     }

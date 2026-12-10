@@ -49,31 +49,63 @@ pub fn modes(p: *l.Pane) !void {
     const s = p.f.s;
     const frame_w: f32 = if (c.viewport.w < 840) 132 else 152;
     const cols: usize = @intFromFloat(std.math.clamp(@floor((p.body.w + 14) / (frame_w + 14)), 1, 3));
+    const mode_list = [_]Mode{ .system, .light, .dark };
+    const mode_names = [_]m.Str{ s.local("System", "跟随系统"), s.tr(.light), s.tr(.dark) };
+    var tiles: [3]?w.Rect = @splat(null);
+    var inputs: [3]w.Interaction = @splat(.{});
     var row: w.Rect = undefined;
-    for ([_]Mode{ .system, .light, .dark }, [_]m.Str{ s.local("System", "跟随系统"), s.tr(.light), s.tr(.dark) }, 0..) |mode, name, i| {
+    for (mode_list, 0..) |mode, i| {
         if (i % cols == 0) {
             row = p.row(108);
             row.w = @min(row.w, l.num(cols) * frame_w + l.num(cols - 1) * 14);
         }
         const tile = l.column(row, i % cols, cols, 14);
         if (tile.w < 16 or tile.intersect(p.view).isEmpty()) continue;
-        const input = try c.control(w.childId(m.id("appearance.mode"), i), tile, true);
-        if (input.clicked) {
+        tiles[i] = tile;
+        inputs[i] = try c.control(w.childId(m.id("appearance.mode"), i), tile, true);
+        if (inputs[i].clicked) {
             s.prefs.Appearance = @tagName(mode);
             try p.f.emit(.{ .set_appearance = mode });
         }
-        const active = m.equal(m.fallback(s.prefs.Appearance, "system"), @tagName(mode));
-        const frame = rect(tile.x, tile.y, tile.w, 84);
-        const pal = c.palette;
-        if (active) {
-            var shadow = c.pixels(frame);
-            shadow[1] += 4 * c.scale;
-            try c.scene.shadow(shadow, 8 * c.scale, alpha(if (pal.dark) hex(0) else pal.accent, if (pal.dark) 0.40 else 0.16), 6 * c.scale, c.pixels(frame), false);
+    }
+    const pal = c.palette;
+    var active_idx: usize = 0;
+    var active_frame: ?w.Rect = null;
+    for (mode_list, 0..) |mode, i| {
+        if (m.equal(m.fallback(s.prefs.Appearance, "system"), @tagName(mode))) {
+            active_idx = i;
+            if (tiles[i]) |tile| active_frame = rect(tile.x, tile.y, tile.w, 84);
+            break;
         }
+    }
+    var ring_r: ?w.Rect = null;
+    if (active_frame) |af| {
+        var anim_r = try c.elasticPillFor(m.id("appearance.mode.ring"), active_idx, rect(af.x - p.body.x, af.y - p.start, af.w, af.h), true, 0.04, c.focus_visible);
+        anim_r.x += p.body.x;
+        anim_r.y += p.start;
+        ring_r = anim_r;
+        var shadow = c.pixels(anim_r);
+        shadow[1] += 4 * c.scale;
+        try c.scene.shadow(shadow, 8 * c.scale, alpha(if (pal.dark) hex(0) else pal.accent, if (pal.dark) 0.40 else 0.16), 6 * c.scale, c.pixels(anim_r), false);
+    }
+    for (mode_list, mode_names, 0..) |mode, name, i| {
+        const tile = tiles[i] orelse continue;
+        const input = inputs[i];
+        const active = i == active_idx;
+        const frame = rect(tile.x, tile.y, tile.w, 84);
         try paintMode(c, frame, mode);
-        const edge = if (input.focused and c.focus_visible) pal.focus else if (active) pal.accent else if (input.hovered) pal.border_strong else pal.border;
-        try c.border(frame, 8, @splat(0), edge, if (!active) 1 / c.scale else 1.5);
+        if (!active) {
+            const edge = if (input.focused and c.focus_visible) pal.focus else if (input.hovered) pal.border_strong else pal.border;
+            try c.border(frame, 8, @splat(0), edge, 1 / c.scale);
+        } else if (input.focused and c.focus_visible) {
+            try c.border(frame, 8, @splat(0), pal.focus, 1.5);
+        }
         try c.labelWeight(rect(tile.x, frame.bottom() + 7, tile.w, 19), name, 12, .medium, if (active) pal.text else pal.text_muted, true);
+    }
+    if (ring_r) |rr| {
+        if (!(inputs[active_idx].focused and c.focus_visible)) {
+            try c.border(rr, 8, @splat(0), pal.accent, 1.5);
+        }
     }
 }
 
@@ -82,6 +114,8 @@ pub fn themes(p: *l.Pane) !void {
     const s = p.f.s;
     var row = p.row(36);
     var x = row.x;
+    var chips: [g.presets.len]?w.Rect = @splat(null);
+    var inputs: [g.presets.len]w.Interaction = @splat(.{});
     for (g.presets, g.theme_names, 0..) |preset, key, i| {
         const size = try c.text.measure(preset.label(), .{ .px = 12.5 * c.scale, .weight = .medium }, 0);
         const width = @min(row.w, @ceil(size.width / c.scale) + 45);
@@ -92,23 +126,35 @@ pub fn themes(p: *l.Pane) !void {
         const chip = rect(x, row.y, width, row.h);
         x += width + 8;
         if (chip.intersect(p.view).isEmpty()) continue;
+        chips[i] = chip;
         const chip_id = w.childId(m.id("theme"), i);
-        const input = try c.control(chip_id, chip, true);
-        if (input.clicked) {
+        inputs[i] = try c.control(chip_id, chip, true);
+        if (inputs[i].clicked) {
             s.prefs.Theme = key;
             try p.f.emit(.{ .set_theme_preset = preset });
         }
-        const active = l.selected(&g.theme_names, s.prefs.Theme) == i;
-        const ht = try c.tween(w.childId(chip_id, 777), if (!active and input.hovered) 1.0 else 0.0, 0.15, .softEase);
-        if (active) {
-            try ui.glass.paintLiquidActivePill(c, chip, 8, 1);
-        } else {
-            const rest_bg = l.glassTint(c.palette, 0.58, 0.52);
-            const hov_bg = l.glassTint(c.palette, 0.84, 0.64);
-            const bg = ui.theme.mix(rest_bg, hov_bg, ht);
-            const edge = ui.theme.mix(c.palette.border_subtle, c.palette.border_strong, ht);
-            try c.border(chip, 8, bg, edge, 1 / c.scale);
-        }
+    }
+    const active_idx = l.selected(&g.theme_names, s.prefs.Theme);
+    for (g.presets, 0..) |_, i| {
+        const chip = chips[i] orelse continue;
+        if (i == active_idx) continue;
+        const chip_id = w.childId(m.id("theme"), i);
+        const ht = try c.tween(w.childId(chip_id, 777), if (inputs[i].hovered) 1.0 else 0.0, 0.15, .softEase);
+        const rest_bg = l.glassTint(c.palette, 0.58, 0.52);
+        const hov_bg = l.glassTint(c.palette, 0.84, 0.64);
+        const bg = ui.theme.mix(rest_bg, hov_bg, ht);
+        const edge = ui.theme.mix(c.palette.border_subtle, c.palette.border_strong, ht);
+        try c.border(chip, 8, bg, edge, 1 / c.scale);
+    }
+    if (chips[active_idx]) |sel_chip| {
+        var pill = try c.elasticPillFor(m.id("theme.pill"), active_idx, rect(sel_chip.x - p.body.x, sel_chip.y - p.start, sel_chip.w, sel_chip.h), true, 0.08, c.focus_visible);
+        pill.x += p.body.x;
+        pill.y += p.start;
+        if (!pill.intersect(p.view).isEmpty()) try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
+    }
+    for (g.presets, 0..) |preset, i| {
+        const chip = chips[i] orelse continue;
+        const input = inputs[i];
         if (input.focused and c.focus_visible) try c.border(chip, 8, @splat(0), c.palette.focus, 1 / c.scale);
         const pal = ui.theme.palette(preset, c.palette.dark);
         const dot = rect(chip.x + 12, chip.y + 11, 14, 14);
@@ -763,14 +809,14 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
     const search_key = w.childId(payload.key, 900);
     const query = try s.editor(search_key, "", false);
     if (c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = search_key;
-    const input = try w.textInput(c, search_key, rect(inner.x, inner.y, inner.w, 36), query, .{
+    const input = try w.textInput(c, search_key, rect(inner.x, inner.y, inner.w, 32), query, .{
         .placeholder = s.local("Search fonts…", "搜索字体…"),
         .font = .{ .px = 12.5 },
     });
     if (input.changed) s.font_picker_scroll.offset = 0;
     const q = std.mem.trim(u8, query.text(), " \t");
     const sample = if (payload.code) "0O1lI != => {}" else "Aa 汉 123";
-    const list_rect = rect(inner.x, inner.y + 36, inner.w, @max(40, inner.h - 70));
+    const list_rect = rect(inner.x, inner.y + 38, inner.w, @max(40, inner.h - 72));
     const old_ud = c.user_data;
     c.user_data = f;
     defer c.user_data = old_ud;
@@ -823,7 +869,7 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
 
     const footer = rect(inner.x, inner.bottom() - 28, inner.w, 28);
     try c.label(rect(footer.x, footer.y, footer.w - 86, footer.h), try f.fmt("{d} {s}", .{ shown, s.local("fonts", "种字体") }), 11.5, pal.text_subtle, false);
-    if (try l.glassButton(c, w.childId(payload.key, 902), rect(footer.right() - 80, footer.y, 80, 26), s.local("Reset", "重置"), .rotate_ccw, payload.current.len > 0)) {
+    if (try l.glassButton(c, w.childId(payload.key, 902), rect(footer.right() - 80, footer.y + 1, 80, 26), s.local("Reset", "重置"), .rotate_ccw, payload.current.len > 0)) {
         if (payload.terminal) |term| {
             term.font = "";
             try f.emit(.{ .set_terminal = term.* });
@@ -852,7 +898,6 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
     const s = f.s;
     const pal = c.palette;
     const current = if (terminal) |term| term.font else if (code) s.prefs.CodeFont else s.prefs.UIFont;
-    const fonts = try buildFontList(c, if (code) s.data.code_fonts else s.data.ui_fonts, current, code);
     const has_reset = current.len > 0;
     const display = if (current.len == 0)
         (if (code) s.local("System monospace", "系统等宽 (默认)") else s.local("System default", "跟随系统 (默认)"))
@@ -908,14 +953,16 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
         c.requestFrame();
     }
 
-    if (s.font_picker_open == key) {
-        var open = true;
+    const pop_id = w.childId(key, 950);
+    var open = s.font_picker_open == key;
+    if (open or w.popoverMounted(c, pop_id)) {
+        const fonts = try buildFontList(c, if (code) s.data.code_fonts else s.data.ui_fonts, current, code);
         var payload = FontPopoverPayload{ .frame = f, .key = key, .code = code, .current = current, .fonts = fonts, .terminal = terminal };
         const old = c.user_data;
         c.user_data = &payload;
         defer c.user_data = old;
-        _ = try w.popover(c, w.childId(key, 950), trigger, .{ .w = 320, .h = 330 }, &open, fontPopoverBody);
-        if (!open) s.font_picker_open = null;
+        _ = try w.popover(c, pop_id, trigger, .{ .w = 320, .h = 330 }, &open, fontPopoverBody);
+        if (!open and s.font_picker_open == key) s.font_picker_open = null;
     }
 }
 

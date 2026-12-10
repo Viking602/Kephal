@@ -1,0 +1,13 @@
+.{
+    .name = .kephal_third_party,
+    .version = "0.1.0",
+    .fingerprint = 0x3c0192c5873eb786,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "sqlite3",
+        "zstd",
+        "qrcodegen",
+    },
+}

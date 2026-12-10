@@ -273,16 +273,21 @@ fn pillSurface(c: *w.UiContext, r: w.Rect, hit: w.Interaction, active: bool) !vo
     try c.border(r, 8, fill, edge, 1 / c.scale);
 }
 
-fn agentPill(flow: *PillRow, key: u64, rid: ?m.Str, label: m.Str, count: ?i64, active: bool, enabled: bool) !bool {
+fn agentPill(flow: *PillRow, key: u64, rid: ?m.Str, label: m.Str, count: ?i64, active: bool, enabled: bool, out_rect: *?w.Rect) !bool {
     const p = flow.p;
     const c = p.f.c;
     const lw = try widthOf(c, label, 12);
     const digits = if (count) |n| try p.f.fmt("{d}", .{n}) else "";
     const nw = if (count != null) 6 + try widthOf(c, digits, 11) else 0;
     const r = flow.take(18 + 14 + 5 + lw + nw);
+    out_rect.* = r;
     if (r.intersect(p.view).isEmpty()) return false;
     const hit = if (enabled) try c.control(key, r, true) else w.Interaction{};
-    try pillSurface(c, r, hit, active);
+    if (!active) {
+        try pillSurface(c, r, hit, false);
+    } else if (hit.focused and c.focus_visible) {
+        try c.border(r, 8, @splat(0), c.palette.focus, 1 / c.scale);
+    }
     const ink = if (active) c.palette.accent else if (!enabled) c.palette.text_subtle else c.palette.text;
     const icon = rect(r.x + 9, r.y + (r.h - 14) / 2, 14, 14);
     if (rid) |runtime| try c.runtimeBrand(runtime, icon, null) else try c.icon(.globe, icon, ink);
@@ -332,12 +337,25 @@ fn cleanStartupCard(p: *Pane, counts: Counts) !void {
     ));
     try divider(p);
     p.y += 10;
+    const pills_first = c.scene.items.items.len;
     var flow = PillRow.begin(p, 28);
     var lens = s.ext_agent_filter;
-    if (try agentPill(&flow, id("ext.lens.all"), null, s.local("All agents", "全部 Agent"), null, lens == 0, true)) lens = 0;
+    var pill_rects: [1 + agents.len]?w.Rect = @splat(null);
+    if (try agentPill(&flow, id("ext.lens.all"), null, s.local("All agents", "全部 Agent"), null, lens == 0, true, &pill_rects[0])) lens = 0;
     for (agents, counts.enabled, 1..) |agent, totals, i| {
         const total = totals[0] + totals[1] + totals[2] + totals[3];
-        if (try agentPill(&flow, m.keyed(id("ext.lens"), agent.rid), agent.rid, agent.label, total, lens == i, true)) lens = if (lens == i) 0 else i;
+        if (try agentPill(&flow, m.keyed(id("ext.lens"), agent.rid), agent.rid, agent.label, total, lens == i, true, &pill_rects[i])) lens = if (lens == i) 0 else i;
+    }
+    if (pill_rects[@min(lens, agents.len)]) |sel_r| {
+        var pill = try c.elasticPillFor(id("ext.lens.pill"), lens, rect(sel_r.x - p.body.x, sel_r.y - p.start, sel_r.w, sel_r.h), true, 0.08, c.focus_visible);
+        pill.x += p.body.x;
+        pill.y += p.start;
+        if (!pill.intersect(p.view).isEmpty()) {
+            const before_pill = c.scene.items.items.len;
+            try c.border(pill, 8, c.palette.accent_surface, ui.theme.withAlpha(c.palette.accent, 0.38), 1 / c.scale);
+            const slice = c.scene.items.items[pills_first..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - pills_first);
+        }
     }
     if (lens > 0) {
         p.y += 8;
@@ -708,13 +726,13 @@ pub fn marketSection(p: *Pane) !void {
     const search_w = try l.buttonWidth(c, search_label, .search);
     const sort_w: f32 = 100;
     const stack = p.body.w - search_w - sort_w - 16 < 220;
-    const first = p.spacedRow(34, 6);
+    const first = p.spacedRow(30, 6);
     const input = if (stack) first else first.inset(.{ .right = search_w + sort_w + 16 });
     const result = try w.textInput(c, id("market.query"), input, query, .{ .font = .{ .px = 12.5 }, .placeholder = s.local("Search Pi plugins…", "搜索 Pi 插件…") });
-    const bar = if (stack) p.row(28) else rect(input.right() + 8, first.y + 3, search_w + sort_w + 8, 28);
-    const search_clicked = try l.glassButtonState(c, id("market.search"), rect(bar.x, bar.y, search_w, 28), search_label, .search, !s.data.market_loading, s.data.market_loading);
+    const bar = if (stack) p.row(30) else rect(input.right() + 8, first.y, search_w + sort_w + 8, 30);
+    const search_clicked = try l.glassButtonState(c, id("market.search"), rect(bar.x, bar.y, search_w, 30), search_label, .search, !s.data.market_loading, s.data.market_loading);
     if ((result.submitted or search_clicked) and !s.data.market_loading) try f.emit(.{ .extension_search_market = query.text() });
-    if (try l.choice(f, id("market.sort"), rect(bar.x + search_w + 8, bar.y, sort_w, 28), &sort_labels, s.market_sort)) |sort| s.market_sort = sort;
+    if (try l.choice(f, id("market.sort"), rect(bar.x + search_w + 8, bar.y, sort_w, 30), &sort_labels, s.market_sort)) |sort| s.market_sort = sort;
     const spec = std.mem.trim(u8, query.text(), " \t");
     if (spec.len > 0) {
         var package_actions = PillRow.begin(p, 28);
@@ -1255,9 +1273,18 @@ fn hostImport(p: *Pane, total: usize) !void {
     ));
     try p.endSection();
     const input = p.row(32);
-    const filter = try s.editor(id("host.search"), "", false);
-    try f.c.icon(.search, rect(input.x + 8, input.y + 9.5, 13, 13), f.c.palette.icon_muted);
-    _ = try w.textInput(f.c, id("host.search"), input.inset(.{ .left = 27 }), filter, .{ .placeholder = s.local("Search host extensions…", "搜索本机扩展…"), .font = .{ .px = 12.5 } });
+    const host_search_key = id("host.search");
+    const filter = try s.editor(host_search_key, "", false);
+    if (!input.intersect(p.view).isEmpty()) {
+        try f.c.border(input, 8, l.glassTint(f.c.palette, 0.52, 0.40), if (f.c.layout.focused == host_search_key) f.c.palette.focus else f.c.palette.border_subtle, 1 / f.c.scale);
+        try f.c.icon(.search, rect(input.x + 10, input.y + 9, 14, 14), f.c.palette.icon_muted);
+        _ = try w.textInput(f.c, host_search_key, input.inset(.{ .left = 23, .right = if (filter.text().len > 0) 30 else 5 }), filter, .{ .placeholder = s.local("Search host extensions…", "搜索本机扩展…"), .font = .{ .px = 12.5 }, .borderless = true });
+        if (filter.text().len > 0 and (try w.iconButton(f.c, w.childId(host_search_key, 0), rect(input.right() - 26, input.y + 6, 20, 20), .x, .{ .tooltip = s.local("Clear search", "清除搜索") })).clicked) {
+            try filter.setText("");
+            _ = f.c.layout.setFocus(host_search_key);
+            f.c.requestFrame();
+        }
+    }
     const q = filter.text();
     if (total == 0) {
         try p.beginSection();

@@ -45,11 +45,23 @@ pub const Face = struct {
 const embedded_opensi_regular = @embedFile("fonts/OpenSI Mono - Regular.ttf");
 const embedded_opensi_bold = @embedFile("fonts/OpenSI Mono - Bold.ttf");
 
+pub const CachedFallback = struct {
+    role: Family,
+    weight: Weight,
+    italic: bool,
+    index: c_long,
+    path: [:0]u8,
+};
+
 pub const Catalog = struct {
     a: A,
     lib: ft.FT_Library = null,
     system: ?System = null,
     faces: std.ArrayList(Face) = .empty,
+    ps_indices: std.StringHashMapUnmanaged(c_long) = .empty,
+    name_cache: std.StringHashMapUnmanaged(?u16) = .empty,
+    cached_fallbacks: std.ArrayList(CachedFallback) = .empty,
+    fallback_cache_dirty: bool = false,
     font_dir: []const u8 = "",
     sans: u16 = 0,
     mono: u16 = 0,
@@ -73,7 +85,7 @@ pub const Catalog = struct {
         else
             c.byName("Segoe UI", .regular, false, .sans) orelse c.stock(.sans, false) orelse c.stock(.cjk, false) orelse return error.NoSystemFonts;
         c.mono = if (macos)
-            c.byName("SF Mono", .regular, false, .mono) orelse c.byName("Menlo", .regular, false, .mono) orelse c.stock(.mono, false) orelse c.sans
+            c.stock(.mono, false) orelse c.byName("Menlo", .regular, false, .mono) orelse c.sans
         else if (linux)
             c.byName("JetBrains Mono", .regular, false, .mono) orelse c.byName("Noto Sans Mono", .regular, false, .mono) orelse c.byName("DejaVu Sans Mono", .regular, false, .mono) orelse c.stock(.mono, false) orelse c.sans
         else
@@ -87,6 +99,14 @@ pub const Catalog = struct {
             c.a.free(f.path);
         }
         c.faces.deinit(c.a);
+        var ps_it = c.ps_indices.keyIterator();
+        while (ps_it.next()) |k| c.a.free(k.*);
+        c.ps_indices.deinit(c.a);
+        var nc_it = c.name_cache.keyIterator();
+        while (nc_it.next()) |k| c.a.free(k.*);
+        c.name_cache.deinit(c.a);
+        for (c.cached_fallbacks.items) |entry| c.a.free(entry.path);
+        c.cached_fallbacks.deinit(c.a);
         _ = ft.FT_Done_FreeType(c.lib);
         if (windows) if (c.system) |*s| s.deinit();
         c.a.free(c.font_dir);
@@ -182,23 +202,38 @@ pub const Catalog = struct {
     }
     fn findFaceIndex(c: *Catalog, path: [:0]const u8, ps_name: []const u8) c_long {
         if (ps_name.len == 0) return 0;
-        const blob = hb.hb_blob_create_from_file_or_fail(path.ptr) orelse return 0;
+        if (c.ps_indices.get(ps_name)) |cached| return cached;
+        var shared: ?*hb.hb_face_t = null;
+        for (c.faces.items) |f| {
+            if (std.ascii.eqlIgnoreCase(f.path, path)) {
+                shared = hb.hb_font_get_face(f.hb_font);
+                break;
+            }
+        }
+        const blob = (if (shared) |existing| hb.hb_face_reference_blob(existing) else hb.hb_blob_create_from_file_or_fail(path.ptr)) orelse return 0;
         defer hb.hb_blob_destroy(blob);
         const count = hb.hb_face_count(blob);
         if (count <= 1) return 0;
         var size: c_uint = 0;
         const data = hb.hb_blob_get_data(blob, &size);
         if (data == null or size > std.math.maxInt(c_long)) return 0;
+        var found: c_long = 0;
         var idx: c_uint = 0;
         while (idx < count) : (idx += 1) {
             var face: ft.FT_Face = null;
             if (ft.FT_New_Memory_Face(c.lib, @ptrCast(data), @intCast(size), @intCast(idx), &face) != 0) continue;
             defer _ = ft.FT_Done_Face(face);
             if (ft.FT_Get_Postscript_Name(face)) |raw| {
-                if (std.ascii.eqlIgnoreCase(std.mem.span(raw), ps_name)) return @intCast(idx);
+                const name = std.mem.span(raw);
+                if (!c.ps_indices.contains(name)) {
+                    if (c.a.dupe(u8, name)) |owned| {
+                        c.ps_indices.put(c.a, owned, @intCast(idx)) catch c.a.free(owned);
+                    } else |_| {}
+                }
+                if (std.ascii.eqlIgnoreCase(name, ps_name)) found = @intCast(idx);
             }
         }
-        return 0;
+        return found;
     }
     fn byName(c: *Catalog, name: []const u8, weight: Weight, italic: bool, family: Family) ?u16 {
         if (std.ascii.eqlIgnoreCase(name, "OpenSI Mono") or std.ascii.eqlIgnoreCase(name, "OpenSI")) {
@@ -221,15 +256,22 @@ pub const Catalog = struct {
     }
     pub fn familyIndex(c: *Catalog, name: []const u8) ?u16 {
         if (name.len == 0) return null;
-        for (c.faces.items, 0..) |f, i| {
-            if (f.weight == .regular and !f.italic() and std.ascii.eqlIgnoreCase(name, f.name())) return @intCast(i);
-        }
-        if (c.byName(name, .regular, false, .sans)) |idx| return idx;
-        for (stock_fonts) |p| {
-            if (p.weight == .regular and !p.italic and std.ascii.eqlIgnoreCase(name, p.name))
-                if (c.openStock(p)) |idx| return idx;
-        }
-        return null;
+        if (c.name_cache.get(name)) |cached| return cached;
+        const resolved: ?u16 = blk: {
+            for (c.faces.items, 0..) |f, i| {
+                if (f.weight == .regular and !f.italic() and std.ascii.eqlIgnoreCase(name, f.name())) break :blk @intCast(i);
+            }
+            for (stock_fonts) |p| {
+                if (p.weight == .regular and !p.italic and std.ascii.eqlIgnoreCase(name, p.name))
+                    if (c.openStock(p)) |idx| break :blk idx;
+            }
+            if (c.byName(name, .regular, false, .sans)) |idx| break :blk idx;
+            break :blk null;
+        };
+        if (c.a.dupe(u8, name)) |owned| {
+            c.name_cache.put(c.a, owned, resolved) catch c.a.free(owned);
+        } else |_| {}
+        return resolved;
     }
     pub fn variant(c: *Catalog, base: u16, w: Weight, italic: bool, mono: bool) u16 {
         if (w == .regular and !italic) return base;
@@ -241,35 +283,205 @@ pub const Catalog = struct {
             .semibold => .semibold,
             .bold => .bold,
         };
-        const matched = c.byName(f.name(), w, italic, role);
         const idx = blk: {
+            // Fast-path 1: variable fonts (e.g. macOS SFNS.ttf / Windows SegUIVar.ttf) can
+            // instantiate weight variants directly from the already-mapped blob with zero
+            // CoreText / DirectWrite / Fontconfig IPC.
+            if (!italic and (f.ptr.*.face_flags & ft.FT_FACE_FLAG_MULTIPLE_MASTERS) != 0) {
+                if (c.open(f.path, f.index, w, false, role)) |i| {
+                    if (c.faces.items[i].actual_weight == @as(f32, @floatFromInt(numeric(w)))) break :blk i;
+                }
+            }
+            // Fast-path 2: known stock OS font files matching this family (including SFNSItalic & Menlo TTC faces).
+            for (stock_fonts) |p| if (p.italic == italic and p.weight == w and (std.ascii.eqlIgnoreCase(f.name(), p.name) or (macos and std.mem.eql(u8, p.name, "SF") and std.mem.endsWith(u8, f.path, "/SFNS.ttf")))) {
+                if (c.openStock(p)) |i| break :blk i;
+            };
+            const matched = c.byName(f.name(), w, italic, role);
             if (matched) |i| {
                 const resolved = c.faces.items[i];
                 if (resolved.actual_weight == @as(f32, @floatFromInt(numeric(w))) and (!italic or resolved.italic())) break :blk i;
             }
-            for (stock_fonts) |p| if (p.italic == italic and p.weight == w and std.ascii.eqlIgnoreCase(f.name(), p.name)) {
-                if (c.openStock(p)) |i| break :blk i;
-            };
             if (matched) |i| break :blk i;
             break :blk if (italic) c.variant(base, w, false, mono) else base;
         };
         if (italic) c.faces.items[base].italics.set(w, idx) else c.faces.items[base].variants.set(w, idx);
         return idx;
     }
+    fn isCjkCodepoint(cp: u21) bool {
+        return (cp >= 0x2e80 and cp <= 0x3134f) or
+            (cp >= 0xf900 and cp <= 0xfaff) or
+            (cp >= 0xfe30 and cp <= 0xfe4f) or
+            (cp >= 0xff00 and cp <= 0xffef);
+    }
+    fn pingFangSibling(c: *Catalog, cp: u21, w: Weight, italic: bool, role: Family) ?u16 {
+        if (!macos or italic) return null;
+        // Once any face from PingFang.ttc has been opened, c.ps_indices already knows
+        // every TTC face index in that file. Instantiate sibling weights directly from
+        // the shared mapped blob without another CoreText XPC roundtrip.
+        const pf_path: ?[:0]const u8 = for (c.faces.items) |f| {
+            if (std.mem.endsWith(u8, f.path, "PingFang.ttc")) break f.path;
+        } else null;
+        const path = pf_path orelse return null;
+        const ps_candidates: []const []const u8 = switch (w) {
+            .regular => &.{ "PingFangSC-Regular", "PingFangTC-Regular" },
+            .medium => &.{ "PingFangSC-Medium", "PingFangTC-Medium" },
+            .semibold, .bold => &.{ "PingFangSC-Semibold", "PingFangTC-Semibold" },
+        };
+        for (ps_candidates) |ps| {
+            if (c.ps_indices.get(ps)) |face_idx| {
+                if (c.open(path, face_idx, w, italic, role)) |idx| {
+                    if (ft.FT_Get_Char_Index(c.faces.items[idx].ptr, cp) != 0) return idx;
+                }
+            }
+        }
+        return null;
+    }
+    fn recordFallbackCache(c: *Catalog, role: Family, w: Weight, italic: bool, index: c_long, path: [:0]const u8) void {
+        for (c.cached_fallbacks.items) |entry| {
+            if (entry.role == role and entry.weight == w and entry.italic == italic and entry.index == index and std.mem.eql(u8, entry.path, path)) return;
+        }
+        const copy = c.a.dupeSentinel(u8, path, 0) catch return;
+        c.cached_fallbacks.append(c.a, .{
+            .role = role,
+            .weight = w,
+            .italic = italic,
+            .index = index,
+            .path = copy,
+        }) catch {
+            c.a.free(copy);
+            return;
+        };
+        c.fallback_cache_dirty = true;
+    }
+
+    pub fn loadFallbackCache(c: *Catalog, io: std.Io, dir: []const u8) void {
+        if (dir.len == 0) return;
+        const path = std.fs.path.join(c.a, &.{ dir, "font-fallback-cache.tsv" }) catch return;
+        defer c.a.free(path);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, c.a, .limited(64 << 10)) catch return;
+        defer c.a.free(bytes);
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            var cols = std.mem.splitScalar(u8, line, '\t');
+            const kind = cols.next() orelse continue;
+            if (std.mem.eql(u8, kind, "F")) {
+                const role_n = std.fmt.parseInt(u8, cols.next() orelse continue, 10) catch continue;
+                const weight_n = std.fmt.parseInt(u8, cols.next() orelse continue, 10) catch continue;
+                const italic_n = std.fmt.parseInt(u8, cols.next() orelse continue, 10) catch continue;
+                const idx = std.fmt.parseInt(c_long, cols.next() orelse continue, 10) catch continue;
+                const font_path = cols.next() orelse continue;
+                if (font_path.len == 0) continue;
+                const role = std.enums.fromInt(Family, role_n) orelse continue;
+                const weight = std.enums.fromInt(Weight, weight_n) orelse continue;
+                const copy = c.a.dupeSentinel(u8, font_path, 0) catch continue;
+                c.cached_fallbacks.append(c.a, .{
+                    .role = role,
+                    .weight = weight,
+                    .italic = italic_n != 0,
+                    .index = idx,
+                    .path = copy,
+                }) catch c.a.free(copy);
+            } else if (std.mem.eql(u8, kind, "P")) {
+                const idx = std.fmt.parseInt(c_long, cols.next() orelse continue, 10) catch continue;
+                const ps_name = cols.next() orelse continue;
+                if (ps_name.len == 0 or c.ps_indices.contains(ps_name)) continue;
+                const owned = c.a.dupe(u8, ps_name) catch continue;
+                c.ps_indices.put(c.a, owned, idx) catch c.a.free(owned);
+            }
+        }
+    }
+
+    pub fn saveFallbackCache(c: *Catalog, io: std.Io, dir: []const u8) void {
+        if (!c.fallback_cache_dirty or dir.len == 0 or c.cached_fallbacks.items.len == 0) return;
+        var out: std.Io.Writer.Allocating = .init(c.a);
+        defer out.deinit();
+        for (c.cached_fallbacks.items) |entry| {
+            out.writer.print("F\t{d}\t{d}\t{d}\t{d}\t{s}\n", .{
+                @backingInt(entry.role),
+                @backingInt(entry.weight),
+                @intFromBool(entry.italic),
+                entry.index,
+                entry.path,
+            }) catch return;
+        }
+        var ps_it = c.ps_indices.iterator();
+        while (ps_it.next()) |kv| {
+            out.writer.print("P\t{d}\t{s}\n", .{ kv.value_ptr.*, kv.key_ptr.* }) catch return;
+        }
+        const tmp_path = std.fs.path.join(c.a, &.{ dir, "font-fallback-cache.tsv.tmp" }) catch return;
+        defer c.a.free(tmp_path);
+        const dst_path = std.fs.path.join(c.a, &.{ dir, "font-fallback-cache.tsv" }) catch return;
+        defer c.a.free(dst_path);
+        std.Io.Dir.cwd().createDirPath(io, dir) catch return;
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_path, .data = out.written() }) catch return;
+        std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), dst_path, io) catch {
+            std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+            return;
+        };
+        c.fallback_cache_dirty = false;
+    }
+
     pub fn fallback(c: *Catalog, cp: u21, w: Weight, italic: bool, family_name: []const u8) ?u16 {
-        const role: Family = if (cp >= 0x1f000 and cp <= 0x1faff) .emoji else if (cp >= 0x2e80 and cp <= 0x3134f) (if (numeric(w) >= 600) .cjk_bold else .cjk) else .symbol;
+        const role: Family = if (cp >= 0x1f000 and cp <= 0x1faff)
+            .emoji
+        else if (isCjkCodepoint(cp))
+            (if (numeric(w) >= 600) .cjk_bold else .cjk)
+        else
+            .symbol;
+        // Fast-path 1: check already-opened faces in memory (~15ns via FT_Get_Char_Index)
+        // before incurring OS font-fallback IPC (CoreText XPC / Fontconfig / DirectWrite).
+        for (c.faces.items, 0..) |f, i| {
+            if (f.family != role) continue;
+            const weight_ok = role == .emoji or role == .symbol or (f.weight == w and f.requested_italic == italic);
+            if (weight_ok and ft.FT_Get_Char_Index(f.ptr, cp) != 0) return @intCast(i);
+        }
+        // Fast-path 2: check persisted OS fallback font paths/indices from prior launch
+        // so cold starts open PingFang / CJK / Emoji directly without CoreText/Fontconfig IPC.
+        for (c.cached_fallbacks.items) |entry| {
+            if (entry.role != role) continue;
+            const weight_ok = role == .emoji or role == .symbol or (entry.weight == w and entry.italic == italic);
+            if (!weight_ok) continue;
+            if (c.open(entry.path, entry.index, w, italic, role)) |idx| {
+                if (ft.FT_Get_Char_Index(c.faces.items[idx].ptr, cp) != 0) return idx;
+            }
+        }
+        // Fast-path 3: for CJK weight siblings in an already-mapped PingFang.ttc collection,
+        // open the matching weight directly from ps_indices without another CoreText XPC call.
+        if (role == .cjk or role == .cjk_bold) {
+            if (c.pingFangSibling(cp, w, italic, role)) |idx| {
+                const opened = c.faces.items[idx];
+                c.recordFallbackCache(role, w, italic, opened.index, opened.path);
+                return idx;
+            }
+        }
+        // Fast-path 4: for punctuation/symbols, check any already-opened non-emoji face at
+        // matching weight (e.g. CJK punctuation or box/arrow symbols covered by PingFang/SFNS).
+        if (role == .symbol) {
+            for (c.faces.items, 0..) |f, i| {
+                if (f.family == .emoji) continue;
+                if (f.weight == w and f.requested_italic == italic and ft.FT_Get_Char_Index(f.ptr, cp) != 0) return @intCast(i);
+            }
+        }
         if (windows) if (c.system) |*s| {
             if (s.map(c.a, cp, numeric(w), italic, family_name)) |result| {
                 defer c.a.free(result.path);
                 if (c.open(result.path, result.index, w, italic, role)) |idx|
-                    if (ft.FT_Get_Char_Index(c.faces.items[idx].ptr, cp) != 0) return idx;
+                    if (ft.FT_Get_Char_Index(c.faces.items[idx].ptr, cp) != 0) {
+                        c.recordFallbackCache(role, w, italic, result.index, result.path);
+                        return idx;
+                    };
             }
         };
         if (macos or linux) if (platform.fallbackFont(c.a, cp, numeric(w), italic, family_name)) |result| {
             defer result.deinit(c.a);
             const face_idx = if (result.ps_name.len > 0) c.findFaceIndex(result.path, result.ps_name) else result.index;
             if (c.open(result.path, face_idx, w, italic, role)) |idx|
-                if (ft.FT_Get_Char_Index(c.faces.items[idx].ptr, cp) != 0) return idx;
+                if (ft.FT_Get_Char_Index(c.faces.items[idx].ptr, cp) != 0) {
+                    c.recordFallbackCache(role, w, italic, face_idx, result.path);
+                    return idx;
+                };
         };
         for ([_]Family{ role, .cjk, .emoji, .symbol, .sans }) |group| {
             const idx = c.stock(group, italic) orelse c.stock(group, false) orelse continue;
@@ -279,10 +491,10 @@ pub const Catalog = struct {
     }
     fn openStock(c: *Catalog, p: Stock) ?u16 {
         if (windows != p.windows) return null;
-        if (!windows) return c.open(p.file, 0, p.weight, p.italic, p.family);
+        if (!windows) return c.open(p.file, p.index, p.weight, p.italic, p.family);
         const path = std.fmt.allocPrintSentinel(c.a, "{s}\\Fonts\\{s}", .{ c.font_dir, p.file }, 0) catch return null;
         defer c.a.free(path);
-        return c.open(path, 0, p.weight, p.italic, p.family);
+        return c.open(path, p.index, p.weight, p.italic, p.family);
     }
     fn stock(c: *Catalog, family: Family, italic: bool) ?u16 {
         for (stock_fonts) |p| if (p.family == family and p.italic == italic) {
@@ -291,7 +503,7 @@ pub const Catalog = struct {
         return null;
     }
 };
-const Stock = struct { name: []const u8, file: [:0]const u8, family: Family, windows: bool = true, italic: bool = false, weight: Weight = .regular };
+const Stock = struct { name: []const u8, file: [:0]const u8, family: Family, windows: bool = true, italic: bool = false, weight: Weight = .regular, index: c_long = 0 };
 const stock_fonts = [_]Stock{
     .{ .name = "Segoe UI", .file = "segoeui.ttf", .family = .sans },
     .{ .name = "Segoe UI", .file = "segoeuii.ttf", .family = .sans, .weight = .regular, .italic = true },
@@ -322,8 +534,12 @@ const stock_fonts = [_]Stock{
     .{ .name = "SF", .file = "/System/Library/Fonts/SFNS.ttf", .family = .semibold, .windows = false, .weight = .semibold },
     .{ .name = "SF", .file = "/System/Library/Fonts/SFNS.ttf", .family = .bold, .windows = false, .weight = .bold },
     .{ .name = "Helvetica", .file = "/System/Library/Fonts/Helvetica.ttc", .family = .sans, .windows = false },
-    .{ .name = "Menlo", .file = "/System/Library/Fonts/Menlo.ttc", .family = .mono, .windows = false },
-    .{ .name = "Menlo", .file = "/System/Library/Fonts/Menlo.ttc", .family = .mono_bold, .windows = false, .weight = .bold },
+    .{ .name = "Menlo", .file = "/System/Library/Fonts/Menlo.ttc", .family = .mono, .windows = false, .index = 0 },
+    .{ .name = "Menlo", .file = "/System/Library/Fonts/Menlo.ttc", .family = .mono, .windows = false, .weight = .medium, .index = 0 },
+    .{ .name = "Menlo", .file = "/System/Library/Fonts/Menlo.ttc", .family = .mono_bold, .windows = false, .weight = .semibold, .index = 1 },
+    .{ .name = "Menlo", .file = "/System/Library/Fonts/Menlo.ttc", .family = .mono_bold, .windows = false, .weight = .bold, .index = 1 },
+    .{ .name = "Menlo", .file = "/System/Library/Fonts/Menlo.ttc", .family = .mono, .windows = false, .italic = true, .index = 2 },
+    .{ .name = "Menlo", .file = "/System/Library/Fonts/Menlo.ttc", .family = .mono_bold, .windows = false, .weight = .bold, .italic = true, .index = 3 },
     .{ .name = "PingFang", .file = "/System/Library/Fonts/PingFang.ttc", .family = .cjk, .windows = false },
     .{ .name = "Hiragino Sans GB", .file = "/System/Library/Fonts/Hiragino Sans GB.ttc", .family = .cjk, .windows = false },
     .{ .name = "Hiragino Sans GB", .file = "/System/Library/Fonts/Hiragino Sans GB.ttc", .family = .cjk_bold, .windows = false, .weight = .bold },

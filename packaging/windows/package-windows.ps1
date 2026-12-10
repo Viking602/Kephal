@@ -7,16 +7,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$backend = Join-Path $source 'backend'
-Push-Location $backend
+$zig = if ($env:ZIG) { $env:ZIG } else { 'zig' }
 $packageRoot = $null
-$installerSyso = Join-Path $backend 'cmd\kephal-installer\resource_windows_amd64.syso'
-try {
-    $target = (go env GOOS GOARCH) -join '/'
-    if ($target -ne 'windows/amd64') {
-        throw 'This package targets Windows amd64. Set GOOS=windows and GOARCH=amd64.'
-    }
 
+try {
     $dist = Join-Path $source 'dist'
     $null = New-Item -ItemType Directory -Path $dist -Force
     $dist = (Resolve-Path -LiteralPath $dist).Path
@@ -24,66 +18,52 @@ try {
         $stageName = 'kephal-dev-windows-amd64'
         $exeName = 'kephal-dev.exe'
         $setupName = 'Kephal-Dev-Setup-windows-amd64.exe'
-        $tagArgs = @('-tags', 'dev')
     } else {
         $stageName = 'kephal-windows-amd64'
         $exeName = 'kephal.exe'
         $setupName = 'Kephal-Setup-windows-amd64.exe'
-        $tagArgs = @()
     }
 
     $packageRoot = Join-Path $dist ('.package-' + [guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $packageRoot
     $stage = Join-Path $packageRoot $stageName
     $null = New-Item -ItemType Directory -Path $stage
-    $licenses = Join-Path $stage 'licenses'
-    $null = New-Item -ItemType Directory -Path $licenses -Force
 
-    # 1. Generate PE resource (.ico + VERSIONINFO FileDescription/ProductName) for the app.
-    $rsrcScript = Join-Path $PSScriptRoot 'gen-windows-rsrc.ps1'
-    $sysoPath = Join-Path $backend 'cmd\kephal\resource_windows_amd64.syso'
-    if ($Dev) {
-        & $rsrcScript -Dev -OutPath $sysoPath
-    } else {
-        & $rsrcScript -OutPath $sysoPath
-    }
+    # 1. Build pure-Zig Vulkan GUI + runtime DLLs
+    $guiArgs = @{ FreeTypePrefix = $FreeTypePrefix; OutputDirectory = $stage; GuiOnly = $true }
+    if ($Dev) { $guiArgs.Dev = $true }
+    & (Join-Path $source 'scripts\build-gui-windows.ps1') @guiArgs
 
-    # Build the native GUI beside the edition-specific Go launcher and daemon.
+    # 2. Build pure-Zig daemon/CLI/MCP launcher
+    Push-Location (Join-Path $source 'daemon')
     try {
-        & (Join-Path $source 'scripts\build-gui-windows.ps1') -FreeTypePrefix $FreeTypePrefix -OutputDirectory $stage -GuiOnly
-        go build -trimpath @tagArgs -ldflags="-H windowsgui" -o (Join-Path $stage $exeName) ./cmd/kephal
+        $daemonArgs = @('build', '-Doptimize=ReleaseFast', '-Dtarget=x86_64-windows-gnu', '-Dwindows-gui=true')
+        if ($Dev) { $daemonArgs += '-Ddev=true' }
+        & $zig @daemonArgs
         if ($LASTEXITCODE -ne 0) { throw "$exeName build failed" }
-    } finally {
-        if ($Dev) {
-            # Always restore default Release .syso in the workspace after a DEV build.
-            & $rsrcScript -OutPath $sysoPath
-        }
-    }
+        Copy-Item -LiteralPath "zig-out/bin/$exeName" -Destination (Join-Path $stage $exeName) -Force
+    } finally { Pop-Location }
 
-    # 3. Bundle the Spotify CEF 158 browser engine directly beside kephal.exe inside
-    #    <installDir>\Kephal Browser Engine so the built-in browser works out of the box
-    #    immediately after installation without any runtime download.
+    # 3. Bundle pure-Zig CEF 158 browser engine + Spotify CEF runtime
     if (-not $SkipBrowserBundle -and $env:KEPHAL_SKIP_BROWSER_BUNDLE -ne '1') {
         $cefVersion = '158.0.6+g23f1736+chromium-158.0.8127.89'
         $chromiumBuild = '158.0.8127.89'
         $cefPlatform = 'windows64'
         $cefSha1 = '2abb78fcd3b07ea0fb2014e3867a0902f19f1731'
 
-        $proto = Get-Content -Raw (Join-Path $backend 'internal\browser\protocol.go')
-        $revMatch = [regex]::Match($proto, 'const EngineRevision = (\d+)')
+        $wireSrc = Get-Content -Raw (Join-Path $source 'browser-engine\src\wire.zig')
+        $revMatch = [regex]::Match($wireSrc, 'pub const engine_revision: u32 = (\d+);')
         $revision = if ($revMatch.Success) { $revMatch.Groups[1].Value } else { '1' }
         $engineVersion = "$chromiumBuild.$revision"
 
         $cefSrcDir = $null
         $searchCandidates = @(
-            (Join-Path $source "sidecar\browser-engine\.cef-cache\$chromiumBuild\cef_windows_x86_64"),
             (Join-Path $env:LOCALAPPDATA "kephal\cef-cache\$chromiumBuild\cef_windows_x86_64")
         )
         $userEngineRoot = Join-Path $env:USERPROFILE '.kephal\browser-engine'
         if (Test-Path -LiteralPath $userEngineRoot) {
             foreach ($verDir in (Get-ChildItem -LiteralPath $userEngineRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "$chromiumBuild*" } | Sort-Object Name -Descending)) {
                 $searchCandidates += (Join-Path $verDir.FullName 'Kephal Browser Engine')
-                $searchCandidates += (Join-Path $verDir.FullName 'Vortex Browser Engine')
             }
         }
         foreach ($cand in $searchCandidates) {
@@ -149,6 +129,13 @@ try {
         }
         Copy-Item -Recurse -Force (Join-Path $cefSrcDir 'locales\*') (Join-Path $bundleDir 'locales')
 
+        Push-Location (Join-Path $source 'browser-engine')
+        try {
+            & $zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu
+            if ($LASTEXITCODE -ne 0) { throw 'Zig browser-engine build failed' }
+            Copy-Item -LiteralPath 'zig-out/bin/kephal-browser-engine.exe' -Destination (Join-Path $bundleDir 'kephal-browser-engine.exe') -Force
+        } finally { Pop-Location }
+
         $engineMeta = @{
             version     = $engineVersion
             cef_version = $cefVersion
@@ -157,49 +144,28 @@ try {
         [IO.File]::WriteAllText((Join-Path $bundleDir 'engine.json'), $engineMeta, [Text.UTF8Encoding]::new($false))
     }
 
-    # 4. Collect Go dependency licenses and docs into the install payload.
-    $entries = go list @tagArgs -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}' ./cmd/kephal
-    if ($LASTEXITCODE -ne 0) { throw 'Could not list linked Go modules' }
-    $dependencies = foreach ($entry in ($entries | Where-Object { $_ } | Sort-Object -Unique)) {
-        $module, $version, $location = $entry -split '\|', 3
-        if (!$version) { continue }
-        $safeName = $module -replace '[^a-zA-Z0-9.-]', '_'
-        Get-ChildItem -LiteralPath $location -File |
-            Where-Object Name -Match '^(LICEN[CS]E|COPYING|NOTICE|PATENTS)([._-].*)?$' |
-            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $licenses ($safeName + '-' + $_.Name)) -Force }
-        "$module $version"
-    }
-    $dependencies | Set-Content -LiteralPath (Join-Path $stage 'dependencies.txt') -Encoding UTF8
-    $goRoot = go env GOROOT
-    Copy-Item -LiteralPath (Join-Path $goRoot 'LICENSE') -Destination (Join-Path $licenses 'go-LICENSE') -Force
+    # 4. Copy docs & license
     Copy-Item -LiteralPath (Join-Path $source 'LICENSE') -Destination $stage -Force
     Copy-Item -LiteralPath (Join-Path $source 'README.md') -Destination $stage -Force
     $docs = Join-Path $stage 'docs'
     $null = New-Item -ItemType Directory -Path $docs -Force
-    Copy-Item -LiteralPath (Join-Path $source 'docs\acceptance.md') -Destination $docs -Force
-
-    # 5. Build the pure-Go single-file self-extracting Windows Setup stub (with PE icon)
-    #    and pack ALL staged contents (kephal.exe + bundled CEF browser engine + docs) into
-    #    one standalone installer executable: dist\Kephal-Setup-windows-amd64.exe.
-    if ($Dev) {
-        & $rsrcScript -Dev -Setup -OutPath $installerSyso
-    } else {
-        & $rsrcScript -Setup -OutPath $installerSyso
+    if (Test-Path -LiteralPath (Join-Path $source 'docs\acceptance.md')) {
+        Copy-Item -LiteralPath (Join-Path $source 'docs\acceptance.md') -Destination $docs -Force
     }
+
+    # 5. Build pure-Zig self-extracting Windows Setup stub + packer
     $stubGui = Join-Path $packageRoot 'kephal-installer-gui.exe'
     $packerCli = Join-Path $packageRoot 'kephal-packer.exe'
-    $instTags = if ($Dev) { 'dev' } else { '' }
-    if ($instTags) {
-        go build -trimpath -tags $instTags -ldflags="-s -w -H windowsgui" -o $stubGui ./cmd/kephal-installer
+    Push-Location (Join-Path $source 'installer')
+    try {
+        & $zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu -Dwindows-gui=true
         if ($LASTEXITCODE -ne 0) { throw 'kephal-installer GUI stub build failed' }
-        go build -trimpath -tags $instTags -ldflags="-s -w" -o $packerCli ./cmd/kephal-installer
+        Copy-Item -LiteralPath 'zig-out/bin/kephal-installer.exe' -Destination $stubGui -Force
+
+        & $zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu
         if ($LASTEXITCODE -ne 0) { throw 'kephal-installer packer build failed' }
-    } else {
-        go build -trimpath -ldflags="-s -w -H windowsgui" -o $stubGui ./cmd/kephal-installer
-        if ($LASTEXITCODE -ne 0) { throw 'kephal-installer GUI stub build failed' }
-        go build -trimpath -ldflags="-s -w" -o $packerCli ./cmd/kephal-installer
-        if ($LASTEXITCODE -ne 0) { throw 'kephal-installer packer build failed' }
-    }
+        Copy-Item -LiteralPath 'zig-out/bin/kephal-installer.exe' -Destination $packerCli -Force
+    } finally { Pop-Location }
 
     $setupOut = Join-Path $dist $setupName
     & $packerCli -pack -stub $stubGui -src $stage -out $setupOut
@@ -214,13 +180,7 @@ try {
 
     Get-Item -LiteralPath $setupOut
 } finally {
-    Remove-Item -LiteralPath $installerSyso -Force -ErrorAction SilentlyContinue
     if ($packageRoot -and (Test-Path -LiteralPath $packageRoot)) {
-        $resolvedPackageRoot = (Resolve-Path -LiteralPath $packageRoot).Path
-        if ([IO.Path]::GetDirectoryName($resolvedPackageRoot) -eq $dist -and
-            [IO.Path]::GetFileName($resolvedPackageRoot) -match '^\.package-[0-9a-f]{32}$') {
-            Remove-Item -LiteralPath $resolvedPackageRoot -Recurse -Force
-        }
+        Remove-Item -LiteralPath $packageRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Pop-Location
 }

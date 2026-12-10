@@ -71,7 +71,7 @@ pub const ItemMark = union(enum) {
     }
 };
 pub const ButtonProps = struct { variant: ButtonVariant = .secondary, label: []const u8 = "", leading: ?IconId = null, mark: ?ItemMark = null, trailing: ?IconId = null, disabled: bool = false, loading: bool = false };
-pub const IconButtonOptions = struct { active: bool = false, disabled: bool = false, pill: bool = false, tooltip: []const u8 = "" };
+pub const IconButtonOptions = struct { active: bool = false, disabled: bool = false, pill: bool = false, tooltip: []const u8 = "", icon_size: ?f32 = null, icon_color: ?Color = null };
 pub const CardOptions = struct { label: []const u8, subtitle: []const u8 = "", selected: bool = false, disabled: bool = false, icon: ?IconId = null, runtime: ?[]const u8 = null };
 pub const ToggleResult = struct { changed: bool, checked: bool };
 pub const SliderResult = struct { changed: bool, value: f32 };
@@ -82,6 +82,7 @@ pub const GlassOptions = struct { radius: f32 = 14 };
 pub const SectionCardOptions = struct { radius: f32 = 13 };
 pub const ModelRowOptions = struct {
     title: []const u8,
+    subtitle: []const u8 = "",
     icon: IconId = .sparkles_filled,
     brand_slug: ?[]const u8 = null,
     icon_color: ?Color = null,
@@ -91,6 +92,13 @@ pub const ModelRowOptions = struct {
     effort_runtime: ?[]const u8 = null,
     selected: bool = false,
     favorited: bool = false,
+    config_open: bool = false,
+    show_config_icon: bool = false,
+    /// When true, the caller paints the unified sliding hover highlight underneath the list,
+    /// so `modelRow` skips painting a duplicate static hover fill (eliminating double-layer lag).
+    external_hover_bg: bool = false,
+    /// Optional frame-0 post-scroll hover override from the list background pass.
+    force_hovered: bool = false,
 };
 pub const ModelRowResult = struct {
     clicked: bool = false,
@@ -175,7 +183,9 @@ pub fn iconButton(c: *UiContext, id: u64, r: Rect, icon: IconId, opts: IconButto
     const radius = if (opts.pill) r.h / 2 else @min(8, r.h / 3);
     try c.box(r, radius, surface(c, v, if (opts.active) c.palette.accent_surface else clear));
     try ring(c, v, r, radius);
-    try c.icon(icon, square(r, @min(18, @min(r.w, r.h))), if (opts.disabled) c.palette.text_subtle else if (opts.active) c.palette.accent else c.palette.text);
+    const icon_side = opts.icon_size orelse @min(18, @min(r.w, r.h));
+    const icon_ink = if (opts.disabled) c.palette.text_subtle else if (opts.icon_color) |col| col else if (opts.active) c.palette.accent else c.palette.text;
+    try c.icon(icon, square(r, icon_side), icon_ink);
     if (v.hovered and opts.tooltip.len > 0) {
         const elapsed = c.now - c.hover_since;
         if (elapsed >= 0.5) try tooltip(c, r, opts.tooltip) else c.scheduleWake(0.5 - elapsed);
@@ -218,77 +228,112 @@ fn trailingSlot(content: *Rect, width: f32, height: f32, gap: f32) Rect {
     return slot;
 }
 
-/// Both model pickers supply a 42–44 DIP row and own selection, favorites and popovers.
+/// Model picker row aligned 1:1 with the Go/MyGo spec (38px single-line / 46px with subtitle, 8px radius).
 pub fn modelRow(c: *UiContext, id: u64, r: Rect, opts: ModelRowOptions) !ModelRowResult {
     if (r.isEmpty()) return .{};
     const p = &c.palette;
-    const row = try c.control(id, r, true);
-    var content = r.inset(.symmetric(10, 0));
-    const check = if (opts.selected) trailingSlot(&content, 16, 16, 5) else Rect{};
+    const hit_r = if (opts.external_hover_bg) rect(r.x, r.y - 1, r.w, r.h + 2) else r;
+    const row = try c.control(id, hit_r, true);
+    var content = r.inset(.{ .left = 9, .right = 8 });
+    const check = if (opts.selected) trailingSlot(&content, 13, 13, 5) else Rect{};
     var result = ModelRowResult{ .clicked = row.clicked };
-    if (opts.effort.len > 0 and content.w >= 52) {
-        const icon_space: f32 = if (opts.effort_icon != null or opts.effort_runtime != null) 16 else 0;
-        const width = @min(content.w * 0.45, 15 + icon_space + try labelWidth(c, opts.effort, 11.5, .medium));
-        result.effort_rect = trailingSlot(&content, width, 23, 4);
+    // Pre-probe hover state (frame-0 pointer hit or prior-frame hover) so pill width includes sliders icon cleanly.
+    const row_hot = opts.force_hovered or row.hovered or c.hovered == childId(id, 0) or c.hovered == childId(id, 1);
+    const show_sliders = opts.show_config_icon and (opts.config_open or row_hot);
+    const has_effort_icon = opts.effort_icon != null or opts.effort_runtime != null;
+    const has_effort_badge = opts.effort.len > 0 or has_effort_icon;
+    const effort_interactive = opts.show_config_icon or opts.effort.len > 0;
+    if (has_effort_badge and content.w >= 40) {
+        const icon_w: f32 = if (has_effort_icon) 12 else 0;
+        const text_w: f32 = if (opts.effort.len > 0) try labelWidth(c, opts.effort, 11.5, .medium) else 0;
+        const sliders_w: f32 = if (show_sliders) 10.5 else 0;
+        const parts: usize = @as(usize, @intFromBool(has_effort_icon)) + @as(usize, @intFromBool(opts.effort.len > 0)) + @as(usize, @intFromBool(show_sliders));
+        const gaps: f32 = if (parts > 1) @as(f32, @floatFromInt(parts - 1)) * 4 else 0;
+        const pad_x: f32 = if (effort_interactive) 13 else 6;
+        const width = @min(content.w * 0.48, pad_x + icon_w + text_w + sliders_w + gaps);
+        result.effort_rect = trailingSlot(&content, width, 24, 4);
     }
-    const star_rect = if (content.w >= 52) trailingSlot(&content, 26, 28, 4) else Rect{};
+    const star_rect = if (content.w >= 48) trailingSlot(&content, 22, 22, 4) else Rect{};
     const star: Interaction = if (star_rect.isEmpty()) .{} else try c.control(childId(id, 0), star_rect, true);
     const pill = result.effort_rect;
-    const effort: Interaction = if (pill.isEmpty()) .{} else try c.control(childId(id, 1), pill, true);
+    const effort: Interaction = if (pill.isEmpty() or !effort_interactive) .{} else try c.control(childId(id, 1), pill, true);
     result.star_clicked = star.clicked;
     result.effort_clicked = effort.clicked;
-    result.hovered = row.hovered or star.hovered or effort.hovered;
+    result.hovered = opts.force_hovered or row.hovered or star.hovered or effort.hovered;
     if (row.clicked or star.clicked or effort.clicked) c.requestFrame();
 
+    const row_rad: f32 = 8;
     if (opts.selected) {
-        const q = c.pixels(r);
-        const base = if (p.dark) p.panel_opaque else p.surface_raised;
-        const mint = theme.mix(base, p.accent_fill, if (p.dark) 0.22 else 0.12);
-        try elevation(c, r, 11, 2, 4, 0.65);
-        try c.scene.gradient(q, 11 * c.scale, false, .{ q[0], 0, q[0] + q[2], 0 }, &.{
-            .{ .at = 0, .color = theme.withAlpha(base, 0.94) },
-            .{ .at = 0.62, .color = theme.withAlpha(mint, 0.88) },
-            .{ .at = 1, .color = theme.withAlpha(theme.mix(base, mint, 0.32), 0.90) },
-        });
-        try c.border(r, 11, clear, p.border_subtle, 1 / c.scale);
+        try glass.paintLiquidActivePill(c, r, row_rad, 1);
         try c.icon(.check, check, p.accent);
-    } else if (result.hovered or row.pressed) {
-        try c.box(r, 11, if (row.pressed) p.surface_pressed else p.surface_hover);
+    } else if (opts.config_open) {
+        try c.border(r, row_rad, theme.withAlpha(p.accent_surface, 0.55), theme.withAlpha(p.accent, 0.35), 1);
+    } else if (row.pressed) {
+        try c.border(r, row_rad, p.surface_pressed, p.border_subtle, 1);
+    } else if (!opts.external_hover_bg and result.hovered) {
+        const hover_fill = if (p.dark) theme.rgba(255, 255, 255, 0.068) else theme.withAlpha(theme.mix(p.surface_raised, p.surface_hover, 0.26), 0.90);
+        try c.border(r, row_rad, hover_fill, p.border_subtle, 1);
     }
-    if (c.focus_visible) try ring(c, row, r, 11);
+    if (c.focus_visible) try ring(c, row, r, row_rad);
     if (content.w > 0) {
-        const side = @min(20, @min(content.h, content.w));
+        const side = @min(18, @min(content.h, content.w));
         const icon_rect = rect(content.x, content.y + (content.h - side) / 2, side, side);
         if (opts.brand_slug) |slug| try c.brandSlug(slug, icon_rect, opts.icon_color) else try c.icons.drawBrand(c.scene, opts.icon, icon_rect, opts.icon_color, p, c.scale);
-        content = content.inset(.{ .left = side + 7 });
+        content = content.inset(.{ .left = side + 9 });
     }
     const weight: FontWeight = if (opts.selected) .semibold else .medium;
-    if (opts.context_badge.len > 0 and content.w >= 70) {
-        const width = @min(content.w * 0.40, 12 + try labelWidth(c, opts.context_badge, 10.5, .medium));
-        const title_width = @min(content.w - width - 5, try labelWidth(c, opts.title, 13.5, weight));
-        const h = @min(content.h, 18);
-        const badge_rect = rect(content.x + title_width + 5, content.y + (content.h - h) / 2, width, h);
-        try c.box(badge_rect, 5, p.surface);
-        try c.labelWeight(badge_rect.inset(.symmetric(4, 0)), opts.context_badge, 10.5, .medium, p.text_muted, true);
-        content.w = title_width;
+    if (opts.subtitle.len > 0 and content.h >= 34) {
+        const title_h: f32 = 17;
+        const sub_h: f32 = 14;
+        const total_h = title_h + 1.5 + sub_h;
+        const top_y = content.y + (content.h - total_h) / 2;
+        try c.labelWeight(rect(content.x, top_y, content.w, title_h), opts.title, 13.5, weight, p.text, false);
+        try c.label(rect(content.x, top_y + title_h + 1.5, content.w, sub_h), opts.subtitle, 11, p.text_subtle, false);
+    } else {
+        if (opts.context_badge.len > 0 and content.w >= 70) {
+            const width = @min(content.w * 0.40, 12 + try labelWidth(c, opts.context_badge, 10.5, .medium));
+            const title_width = @min(content.w - width - 5, try labelWidth(c, opts.title, 13.5, weight));
+            const h = @min(content.h, 18);
+            const badge_rect = rect(content.x + title_width + 5, content.y + (content.h - h) / 2, width, h);
+            try c.box(badge_rect, 5, p.surface);
+            try c.labelWeight(badge_rect.inset(.symmetric(4, 0)), opts.context_badge, 10.5, .medium, p.text_muted, true);
+            content.w = title_width;
+        }
+        try c.labelWeight(content, opts.title, 13.5, weight, p.text, false);
     }
-    try c.labelWeight(content, opts.title, 13.5, weight, p.text, false);
-    if (!star_rect.isEmpty() and (opts.favorited or result.hovered or (star.focused and c.focus_visible) or star.pressed)) {
+    if (!star_rect.isEmpty() and (opts.favorited or result.hovered or opts.config_open or (star.focused and c.focus_visible) or star.pressed)) {
         if (star.hovered or star.pressed) try c.box(star_rect, 6, if (star.pressed) p.surface_pressed else p.surface_hover);
-        try c.icon(if (opts.favorited) .star_filled else .star, square(star_rect, @min(15, star_rect.h)), if (opts.favorited) p.accent2 else p.icon_muted);
+        try c.icon(if (opts.favorited) .star_filled else .star, square(star_rect, @min(11.5, star_rect.h)), if (opts.favorited) p.warning else p.icon_muted);
         if (c.focus_visible) try ring(c, star, star_rect, 6);
     }
     if (!pill.isEmpty()) {
-        try c.border(pill, 6, surface(c, effort, p.surface), p.border_subtle, 1 / c.scale);
-        var label = pill.inset(.symmetric(4, 0));
-        if (opts.effort_icon != null or opts.effort_runtime != null) {
-            const side = @min(13, @min(label.w, label.h));
+        // Resting rows keep effort label clean & borderless; selected/hovered/config-open rows elevate into a crisp pill (Go parity).
+        if (effort_interactive) {
+            if (opts.config_open) {
+                try c.border(pill, 6.5, p.accent_surface, theme.withAlpha(p.accent, 0.55), 1);
+            } else if (effort.hovered or effort.pressed) {
+                try c.border(pill, 6.5, if (effort.pressed) p.surface_pressed else p.surface_raised, p.border, 1);
+            } else if (result.hovered or opts.selected) {
+                try c.border(pill, 6.5, theme.withAlpha(p.surface, if (p.dark) 0.72 else 0.75), p.border_subtle, 1);
+            }
+        }
+        var label = pill.inset(if (effort_interactive) .{ .left = 6, .right = 7 } else .{ .left = 3, .right = 3 });
+        if (has_effort_icon) {
+            const side = @min(12, @min(label.w, label.h));
             const mark = rect(label.x, label.y + (label.h - side) / 2, side, side);
             if (opts.effort_runtime) |runtime| try c.runtimeBrand(runtime, mark, null) else try c.icons.drawBrand(c.scene, opts.effort_icon.?, mark, null, p, c.scale);
-            label = label.inset(.{ .left = side + 2 });
+            label = label.inset(.{ .left = side + 4 });
         }
-        try c.labelWeight(label, opts.effort, 11.5, .medium, p.text, true);
-        if (c.focus_visible) try ring(c, effort, pill, 6);
+        if (show_sliders and label.w >= 11) {
+            const s_rect = rect(label.right() - 10.5, label.y + (label.h - 10.5) / 2, 10.5, 10.5);
+            try c.icon(.sliders_horizontal, s_rect, if (opts.config_open or effort.hovered) p.accent else p.text_subtle);
+            label.w = @max(0, label.w - 14.5);
+        }
+        if (opts.effort.len > 0) {
+            const effort_ink = if (opts.config_open or effort.hovered or opts.selected or result.hovered) p.text else p.text_subtle;
+            try c.labelWeight(label, opts.effort, 11.5, .medium, effort_ink, false);
+        }
+        if (effort_interactive and c.focus_visible) try ring(c, effort, pill, 6.5);
     }
     return result;
 }
@@ -410,7 +455,10 @@ pub fn segmentedControl(c: *UiContext, id: u64, r: Rect, labels: []const []const
         x = tile.right();
     }
     const result = try selection(c, id, tiles, active, false);
-    const pill = try c.elasticPill(id, tiles[result.index], true, 0.15, c.focus_visible);
+    const sel = tiles[result.index];
+    var pill = try c.elasticPillFor(id, result.index, rect(sel.x - inner.x, sel.y - inner.y, sel.w, sel.h), true, 0.15, c.focus_visible);
+    pill.x += inner.x;
+    pill.y += inner.y;
     try c.border(track, track.h / 2, c.palette.surface, c.palette.border_subtle, 1 / c.scale);
     try glass.paintLiquidActivePill(c, pill, inner.h / 2, 1);
     for (labels, tiles, 0..) |label, tile, i| {
@@ -428,10 +476,14 @@ pub fn tabs(c: *UiContext, id: u64, r: Rect, items: []const Tab, active: usize, 
     const tiles = try c.temp().alloc(Rect, items.len);
     for (tiles, 0..) |*tile, i| tile.* = segment(r, num(i), items.len, vertical);
     const result = try selection(c, id, tiles, active, vertical);
+    const sel_tile = tiles[result.index].inset(.all(2));
+    var pill = try c.elasticPillFor(id, result.index, rect(sel_tile.x - r.x, sel_tile.y - r.y, sel_tile.w, sel_tile.h), !vertical, 0.10, c.focus_visible);
+    pill.x += r.x;
+    pill.y += r.y;
+    try c.box(pill, 8, c.palette.accent_surface);
     for (items, tiles, 0..) |item, bounds, i| {
         const tile = bounds.inset(.all(2));
         const selected = i == result.index;
-        if (selected) try c.box(tile, 8, c.palette.accent_surface);
         try itemSurface(c, childId(id, i), tile, selected);
         const ink = if (selected) c.palette.accent else c.palette.text_muted;
         var content = tile.inset(.symmetric(8, 0));
@@ -503,6 +555,7 @@ pub const contextMenu = @import("widget_overlays.zig").contextMenu;
 pub const placePopover = @import("widget_overlays.zig").placePopover;
 pub const popover = @import("widget_overlays.zig").popover;
 pub const popoverMounted = @import("widget_overlays.zig").popoverMounted;
+pub const CornerTransition = @import("widget_overlays.zig").CornerTransition;
 pub const tooltip = @import("widget_overlays.zig").tooltip;
 pub const toastOverlay = @import("widget_overlays.zig").toastOverlay;
 pub const Toast = @import("widget_overlays.zig").Toast;
@@ -511,7 +564,11 @@ pub const textArea = @import("widget_editor.zig").textArea;
 pub const EditorOptions = @import("widget_editor.zig").Options;
 pub const EditorResult = @import("widget_editor.zig").Result;
 pub const RowView = *const fn (*UiContext, usize, Rect) anyerror!void;
+pub const ListBgView = *const fn (*UiContext, Rect) anyerror!void;
 pub fn virtualListView(c: *UiContext, id: u64, r: Rect, list: *core.virtual_list.VirtualList, item_count: usize, render_row: RowView) !void {
+    return virtualListViewWithBg(c, id, r, list, item_count, null, render_row);
+}
+pub fn virtualListViewWithBg(c: *UiContext, id: u64, r: Rect, list: *core.virtual_list.VirtualList, item_count: usize, render_bg: ?ListBgView, render_row: RowView) !void {
     if (list.itemCount() != item_count) try list.setItemCount(item_count);
     list.setViewportHeight(r.h);
     const layer = c.layer;
@@ -560,6 +617,7 @@ pub fn virtualListView(c: *UiContext, id: u64, r: Rect, list: *core.virtual_list
     const window = list.visibleRange(r.h, 0);
     try c.scene.pushClip(c.pixels(r), 0);
     defer c.scene.popClip() catch unreachable;
+    if (render_bg) |bg| try bg(c, r);
     var y = window.first_y - list.scroll_y;
     for (window.first..window.last) |i| {
         const h = list.rowHeight(i);

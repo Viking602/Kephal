@@ -395,12 +395,13 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink) !void {
         return;
     }
     const range = visibleRows(c, list, ids.tree, nodes.items.len, 29, &s.tree_scroll);
+    const tree_first = c.scene.items.items.len;
     for (nodes.items[range.first..range.last], 0..) |index, i| {
         const node = s.nodes[index];
         const item = rect(list.x + 4, list.y + range.offset + n(i) * 29, list.w - 8, 28);
         const hit = try c.control(std.hash.Wyhash.hash(ids.tree, node.Path), item, true);
         const selected = std.mem.eql(u8, node.Path, s.path);
-        if (selected or hit.hovered) try c.box(item, 6, if (selected) p.sidebar_row_selected else p.sidebar_row_hover);
+        if (!selected and hit.hovered) try c.box(item, 6, p.sidebar_row_hover);
         if (hit.clicked) {
             if (node.Directory) {
                 if (!s.hasLoadedChildren(node.Path)) {
@@ -429,6 +430,22 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink) !void {
         const mark = rect(x + 14, item.y + 6, 16, 16);
         if (node.Directory) try c.icons.drawFileIcon(c.scene, .file_folder, mark, p.dark, c.scale) else try c.fileIcon(node.Path, mark);
         try c.label(rect(x + 35, item.y, item.right() - x - 38, item.h), if (node.Name.len > 0) node.Name else basename(node.Path), 12, p.text, false);
+    }
+    if (s.path.len > 0) {
+        for (nodes.items, 0..) |node_idx, row_i| {
+            if (std.mem.eql(u8, s.nodes[node_idx].Path, s.path)) {
+                var pill = try c.elasticPillFor(w.childId(ids.tree, 901), std.hash.Wyhash.hash(ids.tree, s.path), rect(4, n(row_i) * 29, list.w - 8, 28), false, 0.06, c.focus_visible);
+                pill.x += list.x;
+                pill.y += list.y - s.tree_scroll;
+                if (!pill.intersect(list).isEmpty()) {
+                    const before_pill = c.scene.items.items.len;
+                    try c.box(pill, 6, p.sidebar_row_selected);
+                    const slice = c.scene.items.items[tree_first..];
+                    std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - tree_first);
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -540,26 +557,39 @@ fn placeCaret(c: *C, s: *State, r: Rect, p: core.geometry.Vec2, extend: bool) !v
     const offset = e.lineStart(target) + l.caretIndexForX(0, (p.x - r.x - gutter + s.horizontal) * c.scale);
     e.click(offset, 1, extend);
 }
-fn editorInput(c: *C, r: Rect, s: *State, sink: Sink) !void {
+fn editorInput(c: *C, r: Rect, s: *State, sink: Sink) !bool {
     const e = &s.editor;
     e.setTime(@intFromFloat(@max(0, c.now) * 1000));
     var follow = false;
+    var had_interaction = false;
     for (c.events.items) |event| if (event.target == ids.editor) {
         const affected = e.offsetToLine(e.selectionRange().start);
         var changed = false;
         switch (event.input) {
-            .down => |point| try placeCaret(c, s, r, point, false),
-            .move => |point| if (event.dragging) try placeCaret(c, s, r, point, true),
+            .down => |point| {
+                had_interaction = true;
+                try placeCaret(c, s, r, point, false);
+            },
+            .move => |point| if (event.dragging) {
+                had_interaction = true;
+                try placeCaret(c, s, r, point, true);
+            },
             .key => |key| {
+                had_interaction = true;
                 changed = try editKey(c, s, key.code, key.mods, sink);
                 follow = true;
             },
             .text => |bytes| if (e.composition() == null) {
+                had_interaction = true;
                 try e.insertText(bytes);
                 changed = true;
             },
-            .preedit => |v| try e.imeUpdate(v.bytes, v.caret),
+            .preedit => |v| {
+                had_interaction = true;
+                try e.imeUpdate(v.bytes, v.caret);
+            },
             .commit => |bytes| {
+                had_interaction = true;
                 try e.imeCommit(bytes);
                 changed = true;
             },
@@ -582,6 +612,7 @@ fn editorInput(c: *C, r: Rect, s: *State, sink: Sink) !void {
         const x = l.xForCaretIndex(0, e.caret - e.lineStart(i)) / c.scale;
         s.horizontal = std.math.clamp(s.horizontal, @max(0, x - @max(0, r.w - gutter - 3)), x);
     }
+    return had_interaction;
 }
 
 fn codePane(c: *C, r: Rect, s: *State, sink: Sink) !void {
@@ -590,11 +621,13 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const scope = try Scope.begin(c, r, ids.editor);
     defer scope.end(c);
     try c.region(ids.editor, r, true, .text);
-    try editorInput(c, r, s, sink);
+    const had_interaction = try editorInput(c, r, s, sink);
     try c.box(r, 0, p.code_bg);
     const code = rect(r.x + gutter, r.y, r.w - gutter, r.h);
     try c.box(rect(code.x - 6, r.y, 1, r.h), 0, p.code_border);
     const e = &s.editor;
+    const editor_focused = c.layout.focused == ids.editor;
+    const show_caret = try c.caretBlink(ids.editor, editor_focused, e.caret, had_interaction, e.composition() != null);
     const rows = visibleRows(c, r, ids.editor, e.lineCount(), row_h, &e.scroll_y);
     const x = (code.x - s.horizontal) * c.scale;
     var carry = try s.checkpoint(rows.first);
@@ -619,7 +652,7 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink) !void {
             try c.scene.box(.{ x + left, y * c.scale, @max(c.scale, right - left), row_h * c.scale }, 0, ui.theme.withAlpha(p.accent_fill, 0.42));
         }
         try coloredLine(c, l, x, top, tokens, code);
-        if (c.layout.focused == ids.editor and i == e.offsetToLine(e.caret)) {
+        if (editor_focused and i == e.offsetToLine(e.caret)) {
             var cx = x + l.xForCaretIndex(0, e.caret - start);
             if (e.composition()) |pre| {
                 var composed = try shape(c, pre.preedit);
@@ -630,9 +663,11 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink) !void {
                 try c.scene.box(.{ cx, (y + row_h - 2) * c.scale, composed.metrics.width, c.scale }, 0, p.accent);
                 cx += composed.xForCaretIndex(0, pre.caret_utf8_offset);
             }
-            const caret = ui.scene.Rect{ cx, top, @max(1, c.scale), l.line_height };
-            try c.scene.box(caret, 0, p.accent);
+            const caret = ui.scene.Rect{ cx, top, @max(1, @round(1.5 * c.scale)), l.line_height };
             c.caret_screen_rect = caret;
+            if (show_caret and (e.composition() != null or !e.hasSelection())) {
+                try c.scene.box(caret, 0, p.accent);
+            }
         }
     }
 }
@@ -1022,6 +1057,7 @@ fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void 
     defer scope.end(c);
     try c.region(ids.changes, r, false, .default);
     const rows = visibleRows(c, r, ids.changes, files.len, 43, &s.changes_scroll);
+    const list_first = c.scene.items.items.len;
     for (rows.first..rows.last) |i| {
         const file = files[i];
         const path = filePath(file);
@@ -1033,7 +1069,7 @@ fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void 
             s.diff.scroll = 0;
             c.requestFrame();
         }
-        if (i == s.selected_change) try ui.glass.paintLiquidActivePill(c, bounds, 8, 1) else if (hit.hovered) try c.box(bounds, 8, p.sidebar_row_hover);
+        if (i != s.selected_change and hit.hovered) try c.box(bounds, 8, p.sidebar_row_hover);
         const badge = rect(bounds.x + 4, bounds.y + 11, 19, 19);
         const status = switch (file.kind) {
             .modified => "M",
@@ -1065,6 +1101,17 @@ fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void 
             if (dir_end > 1) try c.label(rect(x + count_w + del_w + 2, bounds.y + 21, bounds.right() - x - count_w - del_w - 6, 17), path[0 .. dir_end - 1], 11, p.text_subtle, false);
         }
     }
+    if (s.selected_change < files.len) {
+        var pill = try c.elasticPillFor(w.childId(ids.changes, 901), s.selected_change, rect(4, n(s.selected_change) * 43, r.w - 8, 42), false, 0.06, c.focus_visible);
+        pill.x += r.x;
+        pill.y += r.y - s.changes_scroll;
+        if (!pill.intersect(r).isEmpty()) {
+            const before_pill = c.scene.items.items.len;
+            try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
+            const slice = c.scene.items.items[list_first..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - list_first);
+        }
+    }
 }
 
 fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
@@ -1073,6 +1120,7 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
     defer scope.end(c);
     try c.region(ids.changes, r, false, .default);
     const rows = visibleRows(c, r, ids.changes, s.changes.len, 43, &s.changes_scroll);
+    const list_first = c.scene.items.items.len;
     for (rows.first..rows.last) |i| {
         const ch = s.changes[i];
         const path = ch.Path;
@@ -1085,7 +1133,7 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
             sink.emit(.{ .select_change = path });
             c.requestFrame();
         }
-        if (i == s.selected_change) try ui.glass.paintLiquidActivePill(c, bounds, 8, 1) else if (hit.hovered) try c.box(bounds, 8, p.sidebar_row_hover);
+        if (i != s.selected_change and hit.hovered) try c.box(bounds, 8, p.sidebar_row_hover);
         const badge = rect(bounds.x + 4, bounds.y + 11, 19, 19);
         const st = if (ch.Status.len > 0) ch.Status[0] else 'M';
         const status_str = if (ch.Status.len > 0) ch.Status[0..1] else "M";
@@ -1110,6 +1158,17 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
             const del_w = try drawCount(c, x + count_w, bounds.y + 21, deleted, p.diff_del);
             const dir_end = path.len - name.len;
             if (dir_end > 1) try c.label(rect(x + count_w + del_w + 2, bounds.y + 21, bounds.right() - x - count_w - del_w - 6, 17), path[0 .. dir_end - 1], 11, p.text_subtle, false);
+        }
+    }
+    if (s.selected_change < s.changes.len) {
+        var pill = try c.elasticPillFor(w.childId(ids.changes, 901), s.selected_change, rect(4, n(s.selected_change) * 43, r.w - 8, 42), false, 0.06, c.focus_visible);
+        pill.x += r.x;
+        pill.y += r.y - s.changes_scroll;
+        if (!pill.intersect(r).isEmpty()) {
+            const before_pill = c.scene.items.items.len;
+            try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
+            const slice = c.scene.items.items[list_first..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - list_first);
         }
     }
 }

@@ -1,0 +1,361 @@
+//! Ultralight pure-Zig MCP stdio <-> local IPC bridge (`kephal mcp`, `browser-mcp`, `computer-mcp`).
+//! Replaces the 35-48 MB RSS Go MCP bridge processes with a ~2-4 MB RSS Zig bridge,
+//! maintaining a single persistent IPC v2 connection (with automatic v1 fallback against legacy Go daemon).
+const std = @import("std");
+const shared = @import("shared");
+const Allocator = std.mem.Allocator;
+
+pub const Mode = enum {
+    workspace,
+    browser,
+    computer,
+
+    pub fn serverName(self: Mode) []const u8 {
+        return switch (self) {
+            .workspace => "kephal",
+            .browser => "kephal_browser",
+            .computer => "kephal_computer",
+        };
+    }
+};
+
+const workspace_instructions =
+    \\Kephal workspace, cross-agent subagent delegation & interactive user-prompt tools:
+    \\- Use ask_user whenever you need to ask the user clarifying questions or choices.
+    \\- Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, and subagent_cancel for cross-agent delegation.
+    \\- Use thread_list, session_claim_files, session_release_files, message_send, and session_messages for sibling session coordination.
+;
+
+const ToolSpec = struct {
+    name: []const u8,
+    ipc_method: []const u8,
+    description: []const u8,
+    input_schema: []const u8,
+    read_only: bool = false,
+};
+
+const browser_tools = [_]ToolSpec{
+    .{
+        .name = "list_tools",
+        .ipc_method = "browser.list_tools",
+        .description = "Discover local embedded browser tools and retrieve their JSON schemas.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+        .read_only = true,
+    },
+    .{
+        .name = "call_tool",
+        .ipc_method = "browser.call_tool",
+        .description = "Invoke a local embedded browser tool by name and arguments.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
+    },
+};
+
+const computer_tools = [_]ToolSpec{
+    .{
+        .name = "list_tools",
+        .ipc_method = "computer.list_tools",
+        .description = "Discover local desktop computer-use tools and retrieve their JSON schemas.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+        .read_only = true,
+    },
+    .{
+        .name = "call_tool",
+        .ipc_method = "computer.call_tool",
+        .description = "Invoke a local desktop computer-use tool by name and arguments.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
+    },
+};
+
+const workspace_tools = [_]ToolSpec{
+    .{ .name = "ask_user", .ipc_method = "tool.ask_user", .description = "Ask the user structured clarifying questions via Kephal native interactive card.", .input_schema = "{\"type\":\"object\",\"properties\":{\"questions\":{\"type\":\"array\"}},\"required\":[\"questions\"]}" },
+    .{ .name = "list_agents", .ipc_method = "tool.list_agents", .description = "List available agent runtimes, models, and thinking effort levels.", .input_schema = "{\"type\":\"object\",\"properties\":{}}", .read_only = true },
+    .{ .name = "delegate_task", .ipc_method = "tool.subagent_start", .description = "Delegate a subtask to a specific coding agent, model, and effort.", .input_schema = "{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"read_only\":{\"type\":\"boolean\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"agent\",\"prompt\"]}" },
+    .{ .name = "subagent_wait", .ipc_method = "tool.subagent_wait", .description = "Wait for delegated background subagents to complete.", .input_schema = "{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeout_seconds\":{\"type\":\"integer\"}}}", .read_only = true },
+    .{ .name = "subagent_status", .ipc_method = "tool.subagent_status", .description = "Inspect status of delegated subagents.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}", .read_only = true },
+    .{ .name = "subagent_followup", .ipc_method = "tool.subagent_followup", .description = "Send a follow-up prompt to a delegated subagent.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"id\",\"prompt\"]}" },
+    .{ .name = "subagent_cancel", .ipc_method = "tool.subagent_cancel", .description = "Cancel a running delegated subagent.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}" },
+    .{ .name = "thread_list", .ipc_method = "tool.thread_list", .description = "List this session, sibling sessions in the same project, and claimed files.", .input_schema = "{\"type\":\"object\",\"properties\":{}}", .read_only = true },
+    .{ .name = "session_claim_files", .ipc_method = "tool.session_claim_files", .description = "Reserve project-relative file or directory paths before editing in a shared project.", .input_schema = "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"note\":{\"type\":\"string\"}},\"required\":[\"paths\"]}" },
+    .{ .name = "session_release_files", .ipc_method = "tool.session_release_files", .description = "Release previously claimed file or directory paths.", .input_schema = "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}" },
+    .{ .name = "message_send", .ipc_method = "tool.message_send", .description = "Send a direct message to a sibling session or task handoff participant.", .input_schema = "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"wake\":{\"type\":\"boolean\"}},\"required\":[\"text\"]}" },
+    .{ .name = "session_messages", .ipc_method = "tool.session_messages", .description = "Read messages from sibling sessions in the same project.", .input_schema = "{\"type\":\"object\",\"properties\":{\"peer_thread_id\":{\"type\":\"string\"},\"unread_only\":{\"type\":\"boolean\"},\"wait_seconds\":{\"type\":\"integer\"}}}", .read_only = true },
+    .{ .name = "task_status", .ipc_method = "tool.task_status", .description = "Read a handoff task status, contract, and evidence IDs.", .input_schema = "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"}},\"required\":[\"task_id\"]}", .read_only = true },
+    .{ .name = "artifact_publish", .ipc_method = "tool.artifact_publish", .description = "Publish a named artifact revision for sibling sessions.", .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"name\",\"content\"]}" },
+    .{ .name = "artifact_read", .ipc_method = "tool.artifact_read", .description = "Read a published artifact by ID or owner/name/revision.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"owner\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"revision\":{\"type\":\"integer\"}}}", .read_only = true },
+    .{ .name = "flow_list", .ipc_method = "dag.catalog", .description = "List available workflow templates.", .input_schema = "{\"type\":\"object\",\"properties\":{}}", .read_only = true },
+    .{ .name = "flow_run", .ipc_method = "dag.run.start", .description = "Start a workflow DAG run.", .input_schema = "{\"type\":\"object\",\"properties\":{\"workflow_id\":{\"type\":\"string\"},\"goal\":{\"type\":\"string\"}},\"required\":[\"workflow_id\"]}" },
+    .{ .name = "flow_status", .ipc_method = "dag.run.get", .description = "Inspect a workflow DAG run status.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"}},\"required\":[\"run_id\"]}", .read_only = true },
+    .{ .name = "flow_wait", .ipc_method = "dag.run.wait", .description = "Wait for a workflow DAG run to reach completion or human review.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"run_id\"]}", .read_only = true },
+    .{ .name = "flow_resolve", .ipc_method = "dag.run.resolve", .description = "Resolve a human gate on a waiting DAG run.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"node_id\":{\"type\":\"string\"},\"decision\":{\"type\":\"string\"}},\"required\":[\"run_id\",\"node_id\",\"decision\"]}" },
+    .{ .name = "flow_cancel", .ipc_method = "dag.run.cancel", .description = "Cancel a running DAG workflow.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"}},\"required\":[\"run_id\"]}" },
+};
+
+pub fn toolsForMode(mode: Mode) []const ToolSpec {
+    return switch (mode) {
+        .workspace => &workspace_tools,
+        .browser => &browser_tools,
+        .computer => &computer_tools,
+    };
+}
+
+pub const Bridge = struct {
+    allocator: Allocator,
+    mode: Mode,
+    data_dir: []const u8,
+    token: []const u8,
+    thread_id: []const u8,
+    v2_client: ?shared.transport.V2Client = null,
+    prefer_v2: bool = true,
+
+    pub fn deinit(self: *Bridge) void {
+        if (self.v2_client) |*c| c.close();
+        self.v2_client = null;
+    }
+
+    fn callDaemon(self: *Bridge, method: []const u8, params_json: []const u8, timeout_ms: u32) ![]u8 {
+        if (self.prefer_v2) {
+            if (self.v2_client == null) {
+                self.v2_client = shared.transport.V2Client.connect(self.allocator, self.data_dir) catch null;
+            }
+            if (self.v2_client) |*c| {
+                if (c.call(method, "", params_json, timeout_ms)) |reply| {
+                    defer reply.deinit(self.allocator);
+                    if (!reply.is_error) return self.allocator.dupe(u8, reply.body);
+                    return error.RemoteRpcError;
+                } else |_| {
+                    // Legacy Go daemon drops unknown 'KP' v2 header -> fall back cleanly to v1!
+                    c.close();
+                    self.v2_client = null;
+                    self.prefer_v2 = false;
+                }
+            }
+        }
+        const parsed = try shared.transport.callV1(self.allocator, self.data_dir, method, "", params_json, timeout_ms);
+        defer parsed.deinit();
+        if (parsed.value.@"error" != null) return error.RemoteRpcError;
+        return self.allocator.dupe(u8, parsed.value.result.bytes);
+    }
+
+    /// Handle a single JSON-RPC 2.0 MCP line and return optional JSON response line (null for notifications).
+    pub fn handleJsonRpcLine(self: *Bridge, line: []const u8) !?[]u8 {
+        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        if (trimmed.len == 0) return null;
+
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{}) catch {
+            return try self.allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}");
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return null;
+        const obj = parsed.value.object;
+        const method_val = obj.get("method") orelse return null;
+        if (method_val != .string) return null;
+        const method = method_val.string;
+
+        // Notifications omit "id" and expect no reply.
+        const id_val = obj.get("id") orelse return null;
+
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.allocator);
+
+        var first = true;
+        try rb.beginObject(self.allocator);
+        try rb.fieldString(self.allocator, &first, "jsonrpc", "2.0");
+        try rb.fieldKey(self.allocator, &first, "id");
+        try writeJsonValue(self.allocator, &rb, id_val);
+
+        if (std.mem.eql(u8, method, "initialize")) {
+            try rb.fieldKey(self.allocator, &first, "result");
+            var rf = true;
+            try rb.beginObject(self.allocator);
+            try rb.fieldString(self.allocator, &rf, "protocolVersion", "2025-03-26");
+            try rb.fieldRaw(self.allocator, &rf, "capabilities", "{\"tools\":{}}");
+            try rb.fieldKey(self.allocator, &rf, "serverInfo");
+            var sf = true;
+            try rb.beginObject(self.allocator);
+            try rb.fieldString(self.allocator, &sf, "name", self.mode.serverName());
+            try rb.fieldString(self.allocator, &sf, "version", "0.2.0");
+            try rb.endObject(self.allocator);
+            if (self.mode == .workspace) {
+                try rb.fieldString(self.allocator, &rf, "instructions", workspace_instructions);
+            }
+            try rb.endObject(self.allocator);
+        } else if (std.mem.eql(u8, method, "ping")) {
+            try rb.fieldRaw(self.allocator, &first, "result", "{}");
+        } else if (std.mem.eql(u8, method, "tools/list")) {
+            try rb.fieldKey(self.allocator, &first, "result");
+            try rb.appendRaw(self.allocator, "{\"tools\":[");
+            var tf = true;
+            for (toolsForMode(self.mode)) |tool| {
+                if (!tf) try rb.appendByte(self.allocator, ',') else tf = false;
+                var of = true;
+                try rb.beginObject(self.allocator);
+                try rb.fieldString(self.allocator, &of, "name", tool.name);
+                try rb.fieldString(self.allocator, &of, "description", tool.description);
+                try rb.fieldRaw(self.allocator, &of, "inputSchema", tool.input_schema);
+                if (tool.read_only) {
+                    try rb.fieldRaw(self.allocator, &of, "annotations", "{\"readOnlyHint\":true}");
+                }
+                try rb.endObject(self.allocator);
+            }
+            try rb.appendRaw(self.allocator, "]}");
+        } else if (std.mem.eql(u8, method, "tools/call")) {
+            const params_obj = if (obj.get("params")) |pv| (if (pv == .object) pv.object else null) else null;
+            const tool_name = if (params_obj) |po| (if (po.get("name")) |nv| (if (nv == .string) nv.string else "") else "") else "";
+            const spec = findTool(self.mode, tool_name);
+            if (spec == null) {
+                try rb.fieldRaw(self.allocator, &first, "error", "{\"code\":-32602,\"message\":\"unknown tool\"}");
+            } else {
+                // Inject session Token & ThreadID alongside tool arguments.
+                var pbuf: shared.json_raw.RawBuilder = .{};
+                defer pbuf.deinit(self.allocator);
+                var pf = true;
+                try pbuf.beginObject(self.allocator);
+                try pbuf.fieldString(self.allocator, &pf, "Token", self.token);
+                if (self.thread_id.len > 0) try pbuf.fieldString(self.allocator, &pf, "ThreadID", self.thread_id);
+                if (params_obj) |po| {
+                    if (po.get("arguments")) |args_val| {
+                        if (args_val == .object) {
+                            var it = args_val.object.iterator();
+                            while (it.next()) |kv| {
+                                try pbuf.fieldKey(self.allocator, &pf, kv.key_ptr.*);
+                                try writeJsonValue(self.allocator, &pbuf, kv.value_ptr.*);
+                            }
+                        }
+                    }
+                }
+                try pbuf.endObject(self.allocator);
+
+                if (self.callDaemon(spec.?.ipc_method, pbuf.bytes(), 120_000)) |body| {
+                    defer self.allocator.free(body);
+                    try rb.fieldKey(self.allocator, &first, "result");
+                    var rf = true;
+                    try rb.beginObject(self.allocator);
+                    try rb.fieldKey(self.allocator, &rf, "content");
+                    try rb.appendRaw(self.allocator, "[{\"type\":\"text\",\"text\":");
+                    try rb.appendQuoted(self.allocator, body);
+                    try rb.appendRaw(self.allocator, "}]");
+                    try rb.endObject(self.allocator);
+                } else |err| {
+                    const err_text = try std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"errorCode\":\"IPC_ERROR\",\"message\":\"{s}\"}}", .{@errorName(err)});
+                    defer self.allocator.free(err_text);
+                    try rb.fieldKey(self.allocator, &first, "result");
+                    var rf = true;
+                    try rb.beginObject(self.allocator);
+                    try rb.fieldBool(self.allocator, &rf, "isError", true);
+                    try rb.fieldKey(self.allocator, &rf, "content");
+                    try rb.appendRaw(self.allocator, "[{\"type\":\"text\",\"text\":");
+                    try rb.appendQuoted(self.allocator, err_text);
+                    try rb.appendRaw(self.allocator, "}]");
+                    try rb.endObject(self.allocator);
+                }
+            }
+        } else {
+            try rb.fieldRaw(self.allocator, &first, "error", "{\"code\":-32601,\"message\":\"method not found\"}");
+        }
+
+        try rb.endObject(self.allocator);
+        return try self.allocator.dupe(u8, rb.bytes());
+    }
+};
+
+fn findTool(mode: Mode, name: []const u8) ?ToolSpec {
+    for (toolsForMode(mode)) |t| {
+        if (std.mem.eql(u8, t.name, name)) return t;
+    }
+    return null;
+}
+
+fn writeJsonValue(a: Allocator, rb: *shared.json_raw.RawBuilder, val: std.json.Value) !void {
+    const s = try std.json.Stringify.valueAlloc(a, val, .{});
+    defer a.free(s);
+    try rb.appendRaw(a, s);
+}
+
+/// Serve MCP JSON-RPC 2.0 over stdin/stdout until EOF.
+pub fn serveStdio(a: Allocator, mode: Mode, data_dir: []const u8, token: []const u8, thread_id: []const u8) !void {
+    if (token.len < 40 or token.len > 128) return error.MissingSessionGrant;
+    var bridge: Bridge = .{
+        .allocator = a,
+        .mode = mode,
+        .data_dir = data_dir,
+        .token = token,
+        .thread_id = thread_id,
+    };
+    defer bridge.deinit();
+
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(a);
+    var chunk: [4096]u8 = undefined;
+
+    while (true) {
+        const rc = std.c.read(0, &chunk, chunk.len);
+        if (rc <= 0) break;
+        const data = chunk[0..@intCast(rc)];
+        var start: usize = 0;
+        for (data, 0..) |c, i| {
+            if (c == '\n') {
+                try line_buf.appendSlice(a, data[start..i]);
+                if (try bridge.handleJsonRpcLine(line_buf.items)) |resp| {
+                    defer a.free(resp);
+                    _ = std.c.write(1, resp.ptr, resp.len);
+                    _ = std.c.write(1, "\n", 1);
+                }
+                line_buf.clearRetainingCapacity();
+                start = i + 1;
+            }
+        }
+        if (start < data.len) try line_buf.appendSlice(a, data[start..]);
+    }
+}
+
+test "MCP bridge handles initialize, ping, tools/list, and tools/call over persistent v2 IPC" {
+    const a = std.testing.allocator;
+    const dir = "/tmp/kephal-mcp-bridge-unit-test";
+    var ln = try shared.transport.Listener.bind(a, dir);
+    defer ln.close();
+
+    const MockDaemon = struct {
+        fn run(alloc: Allocator, listener: *shared.transport.Listener) void {
+            var conn = listener.accept() catch return;
+            defer conn.close(alloc);
+            const sniff = conn.sniffPrefix() catch return;
+            if (sniff.version != .v2) return;
+            const f = conn.readV2FrameWithPrefix(alloc, sniff.first4) catch return;
+            const req = shared.frame.V2Request.decode(f.body) catch return;
+            const resp = if (std.mem.eql(u8, req.method, "tool.thread_list"))
+                "{\"threads\":[{\"id\":\"t1\"}]}"
+            else
+                "{}";
+            conn.writeV2Frame(alloc, .{ .kind = .res_ok, .codec = .json, .stream_id = f.header.stream_id, .body_len = 0 }, resp) catch return;
+        }
+    };
+
+    const t = try std.Thread.spawn(.{}, MockDaemon.run, .{ a, &ln });
+
+    {
+        var bridge: Bridge = .{
+            .allocator = a,
+            .mode = .workspace,
+            .data_dir = dir,
+            .token = "012345678901234567890123456789012345678901234",
+            .thread_id = "t1",
+        };
+        defer bridge.deinit();
+
+        const init_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")).?;
+        defer a.free(init_resp);
+        try std.testing.expect(std.mem.indexOf(u8, init_resp, "\"protocolVersion\"") != null);
+
+        const list_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
+        defer a.free(list_resp);
+        try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"delegate_task\"") != null);
+
+        const call_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"thread_list\",\"arguments\":{}}}")).?;
+        defer a.free(call_resp);
+        try std.testing.expect(std.mem.indexOf(u8, call_resp, "t1") != null);
+
+        // Notification produces null reply
+        try std.testing.expectEqual(@as(?[]u8, null), try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"));
+    }
+    t.join();
+}

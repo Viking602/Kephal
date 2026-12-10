@@ -130,8 +130,40 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             try d.select(v.project, v.thread);
         },
         .new_thread => |id| {
+            // Matches Go MyGo UI (`openNewSession`/`openNewFor`): enter blank new-session
+            // composer (`active_thread = ""`) without creating a ghost session in SQLite;
+            // `thread.create` is only dispatched when the user sends their first message.
             try d.switchMode(.chat);
-            if (id.len == 0) try d.modal.showProjectPicker() else try d.createThread(id);
+            var target = id;
+            if (target.len == 0) target = d.store.active_project;
+            if (target.len == 0) {
+                if (d.store.snapshot) |snap| {
+                    const projs = snap.value.Projects orelse &.{};
+                    for (projs) |proj| {
+                        if (!proj.Archived) {
+                            target = proj.ID;
+                            break;
+                        }
+                    }
+                    if (target.len == 0 and projs.len > 0) target = projs[0].ID;
+                }
+            }
+            if (target.len == 0) {
+                try d.modal.showProjectPicker();
+            } else {
+                d.new_perm_mode = "";
+                d.new_service_tier = "";
+                d.new_orchestrator = null;
+                if (d.store.snapshot) |snap| {
+                    for (snap.value.Projects orelse &.{}) |proj| {
+                        if (same(proj.ID, target)) {
+                            d.work.workspace_mode = try d.own(proj.WorkspaceMode);
+                            break;
+                        }
+                    }
+                }
+                try d.select(target, "");
+            }
         },
         .rename_thread => |v| try d.rpc("thread.rename", v),
         .archive_thread => |v| try d.rpc("thread.archive", v),
@@ -219,7 +251,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             }
         },
         .unarchive_thread => |v| try d.rpc("thread.unarchive", .{ .ThreadID = v.ThreadID }),
-        .generate_thread_title => |tid| try d.rpc("thread.generate_title", .{ .ThreadID = tid }),
+        .generate_thread_title => |tid| try d.rpc("thread.generate_title", .{ .ThreadID = tid, .Force = true }),
         .open_project_settings => |pid| {
             if (pid.len > 0) try projectSelect(d, pid);
             try d.settingsTab(.projects);
@@ -235,6 +267,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         },
         .invoke_plugin_command => |v| try d.rpc("extensions.plugin.invoke", .{ .plugin_id = v.plugin_id, .command = v.command }),
         .open_updater => try d.settingsTab(.about),
+        .open_usage_settings => try d.settingsTab(.usage),
         .open_dag_run => |v| {
             try d.switchMode(.dag);
             d.studio.dag.run_id = try d.own(v.run_id);
@@ -252,15 +285,32 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         },
         .set_permission_mode => |v| {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);
-            if (tid.len > 0) try d.rpc("thread.config", p.ThreadConfigParams{ .ThreadID = tid, .PermissionMode = v.mode });
+            if (tid.len > 0) {
+                try d.rpc("thread.config", p.ThreadConfigParams{ .ThreadID = tid, .PermissionMode = v.mode });
+            } else {
+                d.new_perm_mode = try d.own(v.mode);
+            }
         },
         .set_service_tier => |v| {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);
-            if (tid.len > 0) try d.rpc("thread.config", p.ThreadConfigParams{ .ThreadID = tid, .ServiceTier = v.tier });
+            if (tid.len > 0) {
+                try d.rpc("thread.config", p.ThreadConfigParams{ .ThreadID = tid, .ServiceTier = v.tier });
+            } else {
+                d.new_service_tier = try d.own(v.tier);
+            }
         },
         .set_orchestrator => |v| {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);
-            if (tid.len > 0) try d.rpc("thread.config", p.ThreadConfigParams{ .ThreadID = tid, .Orchestrator = v.config });
+            if (tid.len > 0) {
+                try d.rpc("thread.config", p.ThreadConfigParams{ .ThreadID = tid, .Orchestrator = v.config });
+            } else {
+                d.new_orchestrator = .{
+                    .planner_model = try d.own(v.config.planner_model),
+                    .planner_effort = try d.own(v.config.planner_effort),
+                    .executor_model = try d.own(v.config.executor_model),
+                    .executor_effort = try d.own(v.config.executor_effort),
+                };
+            }
         },
         .set_workspace_mode => |mode| {
             d.work.workspace_mode = try d.own(mode);
@@ -530,7 +580,11 @@ fn command(d: *D, name: Str) !void {
         d.c.requestFrame();
         return;
     }
-    if (same(name, "new_session")) try workAction(d, .{ .new_thread = d.store.active_project }) else if (same(name, "open_project")) try d.modal.showProjectPicker() else if (same(name, "open_settings")) try d.settingsTab(.appearance) else if (same(name, "toggle_sidebar")) d.work.side.mode = if (d.work.side.mode == .hidden) .expanded else .hidden else if (same(name, "workspace_dock")) {
+    if (same(name, "new_session")) try workAction(d, .{ .new_thread = d.store.active_project }) else if (same(name, "open_project")) try d.modal.showProjectPicker() else if (same(name, "open_settings")) try d.settingsTab(.appearance) else if (same(name, "toggle_sidebar")) {
+        d.work.side.mode = if (d.work.side.mode == .expanded) .rail else .expanded;
+        d.work.side.expand_in_compact = d.work.side.mode == .expanded;
+        d.work.side.rail_flyout_project = null;
+    } else if (same(name, "workspace_dock")) {
         d.work.workspace_bottom = !d.work.workspace_bottom;
         d.prefs.value.WorkspaceBottom = d.work.workspace_bottom;
         d.changed();
@@ -606,8 +660,9 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .set_title_generator => |v| return saveSettingsSection(d, "title_generator", v),
         .set_notifications => |v| return saveSettingsSection(d, "notifications", v),
         .test_notification => {
-            d.notifications.sendTest(d.modal.data.settings.notifications, "Kephal", d.modal.local("Desktop notifications are active.", "桌面系统通知已就绪。")) catch {};
-            return d.noticeKind(.info, d.modal.local("Test notification sent", "已发送测试通知"));
+            d.notifications.sendTest(d.modal.data.settings.notifications, d.modal.language() != .en, d.window != null);
+            d.drainNotifications();
+            return;
         },
         .refresh_runtimes => return d.rpc("probe", .{ .Force = true }),
         .open_releases => return platform.openUrl(d.a, "https://github.com/Viking602/Kephal/releases"),

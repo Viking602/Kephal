@@ -60,12 +60,22 @@ fn isBackgroundMethod(method: []const u8) bool {
     const bg = [_][]const u8{
         "probe",
         "providers.quotas",
+        "usage.stats",
+        "updater.status",
+        "extensions.plugin.badges",
+        "dag.run.list",
         "extensions.market",
+        "extensions.pi_market.search",
         "sandbox.test",
         "github.prs",
         "github.issues",
         "github.pr.get",
         "github.issue.get",
+        "github.pr.list",
+        "github.issue.list",
+        "github.pr.detail",
+        "github.issue.detail",
+        "thread.generate_title",
     };
     for (bg) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
@@ -242,6 +252,7 @@ pub const AsyncWorker = struct {
         const io = self.client.io;
         var after = initial;
         var online: ?bool = null;
+        var fail_count: u32 = 0;
         var spare: ?*Completion = null;
         defer if (spare) |node| node.deinit();
         while (!self.stopping.load(.acquire)) {
@@ -255,18 +266,25 @@ pub const AsyncWorker = struct {
             };
             spare = node;
             node.* = .{ .allocator = self.allocator };
-            const batch = self.client.events(self.allocator, .{ .After = after, .WaitMillis = 1000, .ClientKind = "gui" }) catch |err| {
+            // Use a 1ms non-blocking probe on initial connect/reconnect so cold-start
+            // does not stall for 1000ms waiting on an empty long-poll before setting
+            // store.connected = true and dispatching snapshot/settings/probe RPCs.
+            const wait_ms: i64 = if (online == true) 1000 else 1;
+            const batch = self.client.events(self.allocator, .{ .After = after, .WaitMillis = wait_ms, .ClientKind = "gui" }) catch |err| {
                 if (online != false and !self.stopping.load(.acquire)) {
                     node.outcome = .{ .connection = err };
                     spare = null;
                     self.publish(node);
                 }
                 online = false;
+                fail_count +|= 1;
                 // A replacement daemon may have a new database and a lower sequence.
                 after = 0;
-                io.sleep(.fromMilliseconds(200), .awake) catch return;
+                const backoff_ms: i64 = if (fail_count <= 30) 35 else 200;
+                io.sleep(.fromMilliseconds(backoff_ms), .awake) catch return;
                 continue;
             };
+            fail_count = 0;
             const events = batch.value orelse &.{};
             const requested = self.notify_on_poll.swap(false, .acq_rel);
             if (events.len != 0) {

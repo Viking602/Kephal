@@ -76,6 +76,19 @@ pub const IconAtlas = struct {
         return uv;
     }
 
+    /// Pre-rasterize an icon into the shared mask atlas so first modal/view open
+    /// never stalls on vector rasterization.
+    pub fn warmIcon(self: *IconAtlas, id: IconId, dip_size: f32, scale: f32) void {
+        const px = pixelSize(dip_size, scale) catch return;
+        const key = Key{ .icon = .{ .id = id, .px = px } };
+        if (self.entries.contains(key)) return;
+        self.entries.ensureUnusedCapacity(self.engine.a, 1) catch return;
+        const mask = rich.icons.rasterize(self.engine.a, id, px) catch return;
+        defer self.engine.a.free(mask);
+        const uv = self.engine.cacheMask(px, mask) catch return;
+        self.entries.putAssumeCapacity(key, uv);
+    }
+
     /// A null renderer records a quad for a batched Engine.prepare at frame end.
     pub fn drawIcon(self: *IconAtlas, scene: *draw.Scene, renderer: ?*draw.vk.Renderer, id: IconId, rect: Rect, color: draw.Vec4, scale: f32) !void {
         if (rect.isEmpty()) return;

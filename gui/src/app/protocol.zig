@@ -60,6 +60,7 @@ pub const ConnectInfo = struct {
     Backend: String = "",
     BuildID: String = "",
     ExePath: String = "",
+    ActiveJobs: i64 = 0,
     ActiveRuns: i64 = 0,
     ActiveDAGRuns: i64 = 0,
     ActiveTerminals: i64 = 0,

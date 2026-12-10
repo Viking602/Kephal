@@ -394,10 +394,12 @@ pub fn paintRow(f: *b.Frame, tree: *TreeState, item: DagRow, r: b.R) !void {
 }
 
 pub fn paintContextMenu(f: *b.Frame, tree: *TreeState) !void {
-    if (!tree.menu_open or tree.menu_run_index >= f.s.dag_runs.len) {
+    const menu_id = b.id("dag.menu");
+    if (tree.menu_run_index >= f.s.dag_runs.len) {
         tree.menu_open = false;
         return;
     }
+    if (!tree.menu_open and !w.popoverMounted(f.c, menu_id)) return;
     const run = f.s.dag_runs[tree.menu_run_index];
     const active = isActiveState(run.state);
     var labels_buf: [5][]const u8 = undefined;

@@ -1660,7 +1660,7 @@ fn nodeEditor(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const label = try std.fmt.allocPrint(c.temp(), "nodes/{s}/{s}", .{ plug.id, if (filename) "" else "node.json" });
     const path_w = @min(code.w * 0.5, 12 + (try c.text.measure(label, .{ .mono = true, .px = 11 * c.scale }, 0)).width / c.scale);
     try c.labelStyled(rect(code.x + 10, code.y + 42, path_w, 30), label, .{ .px = 11, .mono = true, .color = c.palette.text_subtle });
-    if (filename) _ = try g.w.textInput(c, g.id("dag.plugin.filename"), rect(code.x + 12 + path_w, code.y + 46, @min(132, @max(0, code.w - path_w - 24)), 22), pluginField(d, .filename), .{ .font = .{ .mono = true, .px = 11 }, .read_only = plug.builtin });
+    if (filename) _ = try g.w.textInput(c, g.id("dag.plugin.filename"), rect(code.x + 12 + path_w, code.y + 45, @min(132, @max(0, code.w - path_w - 24)), 24), pluginField(d, .filename), .{ .font = .{ .mono = true, .px = 11 }, .read_only = plug.builtin });
     if (d.plugin_json_error) try c.label(rect(code.x + 8, code.y + 73, code.w - 16, 20), tr(s.language, "Invalid node.json", "node.json 格式有误"), 11, c.palette.danger, false);
     _ = try g.w.textArea(c, if (filename) g.id("dag.plugin.script") else g.id("dag.plugin.manifest"), code.inset(.{ .top = if (d.plugin_json_error) @as(f32, 96) else 74, .left = 8, .right = 8, .bottom = 8 }), if (filename) &d.plugin_script else &d.plugin_json, .{ .read_only = plug.builtin, .font = .{ .px = 12.5, .mono = true } });
 }
@@ -1958,7 +1958,7 @@ fn canvasTools(c: *g.C, s: *studio.StudioState) !void {
         c.requestFrame();
     }
 
-    if (d.add_palette_open) {
+    if (d.add_palette_open or g.w.popoverMounted(c, g.id("dag.add_palette"))) {
         var env = AddPaletteEnv{ .studio = s };
         const prev_ud = c.user_data;
         c.user_data = &env;

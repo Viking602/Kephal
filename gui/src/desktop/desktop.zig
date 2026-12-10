@@ -11,6 +11,7 @@ const actions = @import("actions.zig");
 pub const notifications = @import("notifications.zig");
 pub const wallpapers = @import("wallpapers.zig");
 pub const mermaid_sidecar = @import("mermaid_sidecar.zig");
+pub const bootstrap_cache = @import("bootstrap_cache.zig");
 const platform = ui.platform;
 const w = ui.widgets;
 const draw = ui.scene;
@@ -58,6 +59,7 @@ pub const Desktop = struct {
     c: *w.UiContext,
     window: ?*Window = null,
     catalog: data.Models = .{},
+    bootstrap: bootstrap_cache.Cache = .{},
     wave: ?Wave = null,
     wave_origin: ?wb.Point = null,
     wave_frames: usize = 0,
@@ -73,6 +75,10 @@ pub const Desktop = struct {
     notifications: notifications.Engine,
     mermaid_cache: mermaid_sidecar.Cache,
     os_fonts: []const Str = &.{},
+    os_fonts_loaded: bool = false,
+    os_fonts_thread: ?std.Thread = null,
+    os_fonts_ready: std.atomic.Value(bool) = .init(false),
+    os_fonts_pending: []const Str = &.{},
     custom_wallpapers: []settings.CustomWallpaper = &.{},
     was_connected: bool = false,
     disconnect_retry_clicked: bool = false,
@@ -81,6 +87,7 @@ pub const Desktop = struct {
     toast_until: f64 = 0,
     toast_active: bool = false,
     toast_kind: w.Toast.Kind = .info,
+    toast_icon: ?w.IconId = null,
     size: ui.platform.Size = .{ .w = 0, .h = 0 },
     dpi_scale: f32 = 0,
     last_mode: draw.Mode = .unchanged,
@@ -99,6 +106,11 @@ pub const Desktop = struct {
     citation: ?struct { ticket: u64, first: usize, last: usize } = null,
     history_at_top: bool = false,
     refresh_change_summary: bool = true,
+    // Pending new-session composer selections before the first message creates the thread (matches Go MyGo UI).
+    new_perm_mode: Str = "",
+    new_service_tier: Str = "",
+    new_orchestrator: ?app.protocol.OrchestratorConfig = null,
+    last_app_icon_key: ?u8 = null,
     pub fn init(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.vk.Renderer) !Desktop {
         const prefs = if (config.persist) try app.prefs.load(a, io, config.dir) else try app.protocol.parse(app.prefs.Prefs, a, "{}");
         errdefer prefs.deinit();
@@ -111,7 +123,7 @@ pub const Desktop = struct {
         errdefer work.deinit();
         if (renderer != null) work.images = wb.image_lightbox.ImageCache.init(a, io);
         work.side.width = std.math.clamp(prefs.value.Sidebar, 160, 640);
-        work.side.mode = if (prefs.value.SidebarHidden) .hidden else if (prefs.value.SidebarRail) .rail else .expanded;
+        work.side.mode = if (prefs.value.SidebarHidden or prefs.value.SidebarRail) .rail else .expanded;
         work.cli_mode = prefs.value.CLIMode;
         work.active_cli_block = prefs.value.ActiveCLIBlockID;
         work.drawer_open = prefs.value.ShowChecks and !work.cli_mode;
@@ -131,7 +143,6 @@ pub const Desktop = struct {
         errdefer c_ctx.deinit();
         var mermaid_cache = try mermaid_sidecar.Cache.init(a, io, config.dir);
         errdefer mermaid_cache.deinit();
-        const os_fonts = platform.enumerateFontFamilies(a) catch &.{};
         const appearance = systemAppearance();
         ui.theme.system_high_contrast = appearance.high_contrast;
         var out = Desktop{
@@ -150,10 +161,47 @@ pub const Desktop = struct {
             .attachment = std.fmt.bytesToHex(nonce, .lower),
             .notifications = notifications.Engine.init(a),
             .mermaid_cache = mermaid_cache,
-            .os_fonts = os_fonts,
         };
         out.refreshWallpapers();
+        if (config.persist and config.dir.len > 0) {
+            out.c.text.fonts.loadFallbackCache(io, config.dir);
+            out.hydrateFromCache();
+        }
         return out;
+    }
+    fn hydrateFromCache(d: *Desktop) void {
+        const loaded = bootstrap_cache.load(d.a, d.io, d.config.dir) orelse return;
+        defer loaded.deinit(d.a);
+        if (loaded.snapshot_json.len > 0 and std.mem.eql(u8, loaded.thread_id, d.store.active_thread)) {
+            if (app.protocol.parse(app.protocol.Snapshot, d.a, loaded.snapshot_json)) |parsed| {
+                d.store.applySnapshot(parsed, d.store.active_thread) catch {};
+                // Keep timeline_cutoff at 0 so the first live daemon snapshot fetches
+                // full authoritative state and reconciles seamlessly.
+                d.store.timeline_cutoff = 0;
+                d.store.refresh_snapshot = true;
+                d.bootstrap.updateSnapshot(d.a, loaded.thread_id, loaded.snapshot_json);
+            } else |_| {}
+        }
+        if (loaded.settings_json.len > 0) {
+            if (app.protocol.parse(app.protocol.SettingsState, d.a, loaded.settings_json)) |parsed| {
+                if (d.store.settings) |old| old.deinit();
+                d.store.settings = parsed;
+                if (d.a.dupe(u8, loaded.settings_json)) |copy| {
+                    d.catalog.replaceSettingsJson(d.a, copy);
+                } else |_| {}
+                d.bootstrap.updateSettings(d.a, loaded.settings_json);
+            } else |_| {}
+        }
+        if (loaded.probe_json.len > 0) {
+            data.applyCachedProbe(d, loaded.probe_json);
+            d.bootstrap.updateProbe(d.a, loaded.probe_json);
+        }
+        d.bootstrap.dirty = false;
+    }
+    pub fn flushBootstrapCache(d: *Desktop) void {
+        if (!d.config.persist or d.config.dir.len == 0) return;
+        d.bootstrap.save(d.a, d.io, d.config.dir);
+        d.c.text.fonts.saveFallbackCache(d.io, d.config.dir);
     }
     pub fn refreshWallpapers(d: *Desktop) void {
         for (d.custom_wallpapers) |wp| {
@@ -177,8 +225,19 @@ pub const Desktop = struct {
         d.custom_wallpapers = out;
     }
     pub fn deinit(d: *Desktop) void {
-        if (d.starter) |t| t.join();
-        if (d.worker) |worker| worker.destroy();
+        if (d.window != null) platform.setNotificationHandlers(null, null, null, null);
+        if (d.starter) |t| {
+            t.join();
+            d.starter = null;
+        }
+        if (d.os_fonts_thread) |t| {
+            t.join();
+            d.os_fonts_thread = null;
+        }
+        if (d.worker) |worker| {
+            worker.destroy();
+            d.worker = null;
+        }
         data.stopTerminal(d);
         d.studio.deinit();
         d.pane.deinit();
@@ -186,10 +245,13 @@ pub const Desktop = struct {
         d.work.deinit();
         d.modal.deinit();
         d.catalog.deinit(d.a);
+        d.bootstrap.deinit(d.a);
         d.notifications.deinit();
         d.mermaid_cache.deinit();
         for (d.os_fonts) |f| d.a.free(f);
         if (d.os_fonts.len > 0) d.a.free(d.os_fonts);
+        for (d.os_fonts_pending) |f| d.a.free(f);
+        if (d.os_fonts_pending.len > 0) d.a.free(d.os_fonts_pending);
         for (d.custom_wallpapers) |wp| {
             d.a.free(wp.ref);
             d.a.free(wp.name);
@@ -206,7 +268,10 @@ pub const Desktop = struct {
     pub fn bind(d: *Desktop, window: ?*Window) void {
         d.window = window;
         d.c.window = window;
-        if (window) |wnd| d.c.clipboard = .{ .context = wnd, .read = platform.clipboardRead, .write = platform.clipboardWrite };
+        if (window) |wnd| {
+            d.c.clipboard = .{ .context = wnd, .read = platform.clipboardRead, .write = platform.clipboardWrite };
+            platform.setNotificationHandlers(wnd, d, onNotifyOutcome, onNotifyClick);
+        }
         d.modal.prefs = d.prefs.value;
         d.store.on_result = data.completion;
         d.store.result_context = d;
@@ -240,12 +305,89 @@ pub const Desktop = struct {
         const d: *Desktop = @ptrCast(@alignCast(ptr.?));
         actions.studioAction(d, action) catch |err| d.notice(@errorName(err));
     }
+    fn onNotifyOutcome(ptr: ?*anyopaque, tag: u64, outcome: platform.NotifyOutcome) void {
+        const d: *Desktop = @ptrCast(@alignCast(ptr orelse return));
+        d.notifications.recordOutcome(tag, outcome);
+    }
+    fn onNotifyClick(ptr: ?*anyopaque, notif_id: []const u8) void {
+        const d: *Desktop = @ptrCast(@alignCast(ptr orelse return));
+        d.notifications.recordClick(notif_id);
+    }
+    pub fn drainNotifications(d: *Desktop) void {
+        var outcomes: std.ArrayList(notifications.DrainedOutcome) = .empty;
+        defer outcomes.deinit(d.a);
+        d.notifications.takePendingOutcomes(&outcomes, d.a);
+        for (outcomes.items) |ev| {
+            if (ev.denied_changed) {
+                d.modal.data.notification_permission_denied = d.notifications.os_denied;
+                d.c.requestFrame();
+            }
+            if (ev.is_test) {
+                switch (ev.outcome) {
+                    .ok => d.noticeKind(.info, d.modal.local("Test notification sent", "已发送测试通知")),
+                    .denied => d.noticeKind(.err, d.modal.local("System notifications are disabled for Kephal", "系统已禁用 Kephal 通知权限")),
+                    .unavailable => d.noticeKind(.err, d.modal.local("Desktop notifications are unavailable in this environment", "当前环境暂不支持系统桌面通知")),
+                }
+            }
+        }
+        var clicks: std.ArrayList([]u8) = .empty;
+        defer {
+            for (clicks.items) |tid| d.a.free(tid);
+            clicks.deinit(d.a);
+        }
+        d.notifications.takePendingClicks(&clicks, d.a);
+        for (clicks.items) |tid| {
+            d.focusNotifiedThread(tid);
+        }
+    }
+    pub fn focusNotifiedThread(d: *Desktop, thread_id: Str) void {
+        if (d.window) |wnd| wnd.bringToFront();
+        const trimmed = std.mem.trim(u8, thread_id, " \t\r\n");
+        if (trimmed.len == 0) return;
+        if (d.store.snapshot) |snap| {
+            for (snap.value.Threads orelse &.{}) |t| {
+                if (std.mem.eql(u8, t.ID, trimmed)) {
+                    d.notifications.clearPendingThread(trimmed);
+                    d.modal.palette.open = false;
+                    d.modal.picker.open = false;
+                    d.modal.open = false;
+                    d.work.mode = .chat;
+                    d.work.cli_mode = false;
+                    d.select(t.ProjectID, t.ID) catch {};
+                    d.c.requestFrame();
+                    return;
+                }
+            }
+        }
+        d.notifications.setPendingThread(trimmed);
+    }
+    pub fn consumePendingNotifiedThread(d: *Desktop) void {
+        const pending = d.notifications.peekPendingThread() orelse return;
+        if (d.store.snapshot) |snap| {
+            for (snap.value.Threads orelse &.{}) |t| {
+                if (std.mem.eql(u8, t.ID, pending)) {
+                    const tid_copy = d.a.dupe(u8, pending) catch return;
+                    defer d.a.free(tid_copy);
+                    d.focusNotifiedThread(tid_copy);
+                    return;
+                }
+            }
+        }
+    }
     pub fn wake(ptr: ?*anyopaque) void {
         const wnd: *Window = @ptrCast(@alignCast(ptr orelse return));
         wnd.postWake();
     }
     pub fn connect(d: *Desktop) !void {
         d.worker = try app.worker.AsyncWorker.create(d.a, .{ .io = d.io, .data_dir = d.config.dir }, 0, wake, d.window);
+        try d.ensure(false);
+    }
+    pub fn attachEarlyWorker(d: *Desktop, worker: *app.worker.AsyncWorker, snapshot_ticket: ?u64) !void {
+        d.worker = worker;
+        if (snapshot_ticket) |ticket| {
+            d.store.pending_snapshot = ticket;
+            d.store.refresh_snapshot = false;
+        }
         try d.ensure(false);
     }
     pub fn ensure(d: *Desktop, restart: bool) !void {
@@ -268,12 +410,27 @@ pub const Desktop = struct {
                     break :start;
                 }
             }
-            app.daemon.ensureDaemon(d.a, d.config.daemon_exe, d.config.dir) catch |err| {
+            app.daemon.ensureDaemonWithBuild(d.a, d.config.daemon_exe, d.config.dir, d.store.local_build) catch |err| {
                 d.start_error = err;
             };
         }
         d.start_done.store(true, .release);
         wake(d.window);
+    }
+    /// Close our worker/terminal sockets first, then shut down the backend daemon iff it has no
+    /// active tasks/runs/terminals and no other connected clients.
+    pub fn shutdownDaemonIfIdle(d: *Desktop) void {
+        if (d.starter) |t| {
+            t.join();
+            d.starter = null;
+        }
+        data.stopTerminal(d);
+        if (d.worker) |worker| {
+            worker.destroy();
+            d.worker = null;
+        }
+        if (d.store.active_runs.len > 0) return;
+        _ = app.daemon.shutdownIfIdle(d.a, d.io, d.config.dir);
     }
     pub fn drain(d: *Desktop) !void {
         d.awakened = false;
@@ -285,13 +442,24 @@ pub const Desktop = struct {
                 d.store.refresh_info = true;
                 d.store.refresh_snapshot = true;
                 d.store.refresh_settings = true;
+                if (d.catalog.runtimes.len == 0) d.catalog.catalog_refresh = true;
             }
             d.c.requestFrame();
         }
+        if (d.os_fonts_thread != null and d.os_fonts_ready.load(.acquire)) {
+            d.adoptOsFonts();
+            if (d.modal.open) d.c.requestFrame();
+        }
+        d.drainNotifications();
         if (d.worker) |q| {
             const before = d.store.dirty_any;
             _ = try data.drainStore(d, q);
             if (before != d.store.dirty_any) d.c.requestFrame();
+        }
+        d.drainNotifications();
+        if (d.config.persist and d.bootstrap.dirty and !d.bootstrap.flushed_live and d.store.connected and !d.catalog.first_snapshot and d.store.settings != null and d.catalog.runtimes.len > 0) {
+            d.bootstrap.save(d.a, d.io, d.config.dir);
+            d.bootstrap.flushed_live = true;
         }
         try data.drainTerminal(d);
     }
@@ -309,10 +477,96 @@ pub const Desktop = struct {
         const cmd = try std.fmt.bufPrint(&id, "{s}-{d}", .{ d.attachment, d.request_id });
         return q.submit(method, cmd, json, 45000);
     }
+    pub fn projectName(d: *const Desktop, project_id: Str) Str {
+        if (d.store.snapshot) |snap| {
+            for (snap.value.Projects orelse &.{}) |proj| {
+                if (std.mem.eql(u8, proj.ID, project_id)) return proj.Name;
+            }
+        }
+        return "";
+    }
+
+    /// Exact Go UI `deriveSessionTitle` (`5a69be4:internal/ui/actions_session.go:1120`):
+    /// first non-empty line with leading `#-*•> ` stripped, truncated at 36 UTF-8 codepoints + `…`.
+    pub fn deriveSessionTitleAlloc(a: std.mem.Allocator, prompt: Str, fallback: Str) ![]u8 {
+        var i: usize = 0;
+        while (i < prompt.len) {
+            var j = i;
+            while (j < prompt.len and prompt[j] != '\n' and prompt[j] != '\r') : (j += 1) {}
+            var line = std.mem.trim(u8, prompt[i..j], " \t");
+            while (line.len > 0) {
+                if (std.mem.startsWith(u8, line, "\xE2\x80\xA2")) {
+                    line = line[3..];
+                } else switch (line[0]) {
+                    '#', '-', '*', '>', ' ' => line = line[1..],
+                    else => break,
+                }
+            }
+            line = std.mem.trim(u8, line, " \t");
+            if (line.len > 0) {
+                var cp_count: usize = 0;
+                var idx: usize = 0;
+                while (idx < line.len) {
+                    const seq_len = std.unicode.utf8ByteSequenceLength(line[idx]) catch 1;
+                    const step = if (idx + seq_len <= line.len) seq_len else 1;
+                    if (cp_count == 36) {
+                        return std.fmt.allocPrint(a, "{s}\xE2\x80\xA6", .{line[0..idx]});
+                    }
+                    cp_count += 1;
+                    idx += step;
+                }
+                return a.dupe(u8, line);
+            }
+            i = j + 1;
+            if (j + 1 < prompt.len and prompt[j] == '\r' and prompt[j + 1] == '\n') i = j + 2;
+        }
+        return a.dupe(u8, fallback);
+    }
+
     pub fn createThread(d: *Desktop, project: Str) !void {
         const pref = d.prefs.value;
-        try d.rpc("thread.create", app.protocol.CreateParams{ .ProjectID = project, .Runtime = app.protocol.canonicalRuntimeId(pref.LastRuntime), .Model = pref.LastModel, .Effort = pref.LastEffort });
+        try d.rpc("thread.create", app.protocol.CreateParams{
+            .ProjectID = project,
+            .Runtime = app.protocol.canonicalRuntimeId(pref.LastRuntime),
+            .Model = pref.LastModel,
+            .Effort = pref.LastEffort,
+            .PermissionMode = d.new_perm_mode,
+            .ServiceTier = d.new_service_tier,
+            .Orchestrator = if (std.mem.eql(u8, app.protocol.canonicalRuntimeId(pref.LastRuntime), "agy")) d.new_orchestrator else null,
+            .WorkspaceMode = d.work.workspace_mode,
+        });
     }
+
+    pub fn createThreadForMessage(d: *Desktop, project: Str, msg: app.protocol.TextParams) !void {
+        const pref = d.prefs.value;
+        const text = std.mem.trim(u8, msg.Text, " \t\r\n");
+        var fb_buf: [192]u8 = undefined;
+        var title_fallback: Str = d.projectName(project);
+        if (text.len == 0) {
+            if (msg.Delegations != null and msg.Delegations.?.len > 0 and (msg.Skills == null or msg.Skills.?.len == 0) and (msg.Attachments == null or msg.Attachments.?.len == 0)) {
+                title_fallback = std.fmt.bufPrint(&fb_buf, "@{s}", .{msg.Delegations.?[0].agent}) catch title_fallback;
+            } else if (msg.Skills != null and msg.Skills.?.len > 0) {
+                title_fallback = std.fmt.bufPrint(&fb_buf, "${s}", .{msg.Skills.?[0].name}) catch title_fallback;
+            } else if (msg.Attachments != null and msg.Attachments.?.len > 0) {
+                title_fallback = d.work.tr("Attachment message", "附件消息");
+            }
+        }
+        const title = try deriveSessionTitleAlloc(d.a, text, title_fallback);
+        defer d.a.free(title);
+        const rt = app.protocol.canonicalRuntimeId(pref.LastRuntime);
+        try d.rpc("thread.create", app.protocol.CreateParams{
+            .ProjectID = project,
+            .Title = title,
+            .Runtime = rt,
+            .Model = pref.LastModel,
+            .Effort = pref.LastEffort,
+            .PermissionMode = d.new_perm_mode,
+            .ServiceTier = d.new_service_tier,
+            .Orchestrator = if (std.mem.eql(u8, rt, "agy")) d.new_orchestrator else null,
+            .WorkspaceMode = d.work.workspace_mode,
+        });
+    }
+
     pub fn send(d: *Desktop, project: Str, msg: app.protocol.TextParams, steer: bool) anyerror!void {
         errdefer d.work.compose.restore(d.a, project, msg) catch {};
         if (project.len == 0 and msg.ThreadID.len == 0) {
@@ -324,14 +578,18 @@ pub const Desktop = struct {
         const saved = try app.protocol.parse(Message, d.a, bytes);
         errdefer saved.deinit();
         try d.messages.ensureUnusedCapacity(d.a, 1);
-        if (msg.ThreadID.len == 0) try d.createThread(project) else try d.rpc(if (steer) "run.steer" else "run.send", msg);
+        if (msg.ThreadID.len == 0) try d.createThreadForMessage(project, msg) else try d.rpc(if (steer) "run.steer" else "run.send", msg);
         d.messages.putAssumeCapacity(d.worker.?.next_ticket - 1, saved);
     }
     pub fn notice(d: *Desktop, msg: Str) void {
         d.noticeKind(.err, msg);
     }
     pub fn noticeKind(d: *Desktop, kind: w.Toast.Kind, msg: Str) void {
+        d.noticeKindIcon(kind, msg, null);
+    }
+    pub fn noticeKindIcon(d: *Desktop, kind: w.Toast.Kind, msg: Str, icon: ?w.IconId) void {
         d.toast_kind = kind;
+        d.toast_icon = icon;
         d.toast_active = msg.len != 0;
         d.toast_len = @min(msg.len, d.toast.len);
         while (d.toast_len > 0 and !std.unicode.utf8ValidateSlice(msg[0..d.toast_len])) d.toast_len -= 1;
@@ -390,10 +648,116 @@ pub const Desktop = struct {
             d.c.requestFrame();
         }
     }
+    fn colorToRgb(col: w.Color) rich.kephal_brand.Rgb {
+        var out: rich.kephal_brand.Rgb = undefined;
+        for (&out, col[0..3]) |*byte, ch| byte.* = @intFromFloat(@round(std.math.clamp(ch, 0, 1) * 255));
+        return out;
+    }
+    fn brandAccent(pal: ui.theme.Palette) w.Color {
+        if (pal.preset == .spring_missive) return if (pal.dark) pal.primary else pal.primary_fill;
+        if (pal.primary_fill[3] > 0) return pal.primary_fill;
+        if (pal.primary[3] > 0) return pal.primary;
+        return pal.accent;
+    }
+    fn syncAppIcon(d: *Desktop, wnd: *Window, pal: ui.theme.Palette) void {
+        const key: u8 = (@as(u8, @intFromEnum(pal.preset)) << 1) | @intFromBool(pal.dark);
+        if (d.last_app_icon_key == key) return;
+        d.last_app_icon_key = key;
+        const is_macos = @import("builtin").os.tag == .macos;
+        const icon_size: u16 = 256;
+        const rgba = rich.kephal_brand.rasterizeAppIcon(
+            d.a,
+            icon_size,
+            colorToRgb(brandAccent(pal)),
+            colorToRgb(pal.canvas),
+            colorToRgb(pal.bg2),
+            pal.dark,
+            is_macos,
+        ) catch return;
+        defer d.a.free(rgba);
+        wnd.setAppIcon(rgba, icon_size, icon_size);
+    }
     pub fn overlay(d: *Desktop) bool {
         return d.work.lightbox.open or d.modal.open or d.modal.palette.open or d.modal.picker.open;
     }
+    fn loadOsFontsWorker(d: *Desktop) void {
+        d.os_fonts_pending = platform.enumerateFontFamilies(d.a) catch &.{};
+        d.os_fonts_ready.store(true, .release);
+        wake(d.window);
+    }
+    fn adoptOsFonts(d: *Desktop) void {
+        if (d.os_fonts_thread) |t| {
+            t.join();
+            d.os_fonts_thread = null;
+        }
+        if (d.os_fonts_pending.len > 0) {
+            for (d.os_fonts) |f| d.a.free(f);
+            if (d.os_fonts.len > 0) d.a.free(d.os_fonts);
+            d.os_fonts = d.os_fonts_pending;
+            d.os_fonts_pending = &.{};
+        }
+        d.os_fonts_loaded = true;
+    }
+    /// Starts enumerating OS font families on a background thread so opening
+    /// Settings for the first time never blocks the UI thread on CoreText/DirectWrite.
+    pub fn startOsFontsPrefetch(d: *Desktop) void {
+        if (d.os_fonts_loaded or d.os_fonts_thread != null) return;
+        d.os_fonts_ready.store(false, .release);
+        d.os_fonts_thread = std.Thread.spawn(.{}, loadOsFontsWorker, .{d}) catch null;
+    }
+    pub fn ensureOsFonts(d: *Desktop) void {
+        if (d.os_fonts_loaded) return;
+        if (d.os_fonts_thread != null) {
+            if (d.os_fonts_ready.load(.acquire)) d.adoptOsFonts();
+            return;
+        }
+        // In live GUI mode, never block the UI thread on first click; enumerate
+        // asynchronously and let drain() adopt the list seamlessly.
+        if (d.window != null) {
+            d.startOsFontsPrefetch();
+            return;
+        }
+        d.os_fonts_loaded = true;
+        d.os_fonts = platform.enumerateFontFamilies(d.a) catch &.{};
+    }
+    fn warmTextGlyphs(d: *Desktop, text: Str, px_dip: f32, weight: ui.text.FontWeight) void {
+        const scale = if (d.dpi_scale > 0) d.dpi_scale else 2.0;
+        const spec: ui.text.FontSpec = .{ .px = px_dip * scale, .weight = weight };
+        const view = std.unicode.Utf8View.init(text) catch return;
+        var it = view.iterator();
+        while (it.nextCodepoint()) |cp| {
+            if (cp <= 0x20) continue;
+            _ = d.c.text.glyph(cp, spec) catch {};
+        }
+    }
+    /// Post-Frame-1 warmup off the critical startup path: starts async OS font
+    /// enumeration and pre-rasterizes Settings nav/Appearance icons and glyphs
+    /// so the very first click on Settings renders with near-zero CPU stall.
+    pub fn warmupSettingsUi(d: *Desktop) void {
+        d.startOsFontsPrefetch();
+        const scale = if (d.dpi_scale > 0) d.dpi_scale else 2.0;
+        const lang = d.modal.language();
+        for (std.enums.values(settings.SettingsTab)) |tab| {
+            d.c.icons.warmIcon(tab.icon(), 14.5, scale);
+            d.warmTextGlyphs(tab.label(lang), 12.5, .medium);
+        }
+        for ([_]rich.icons.IconId{ .search, .x, .chevron_down, .image, .upload, .rotate_ccw, .check }) |ic| {
+            d.c.icons.warmIcon(ic, 14, scale);
+        }
+        const common_samples: []const Str = if (lang == .zh_CN) &.{
+            "设置应用自定义主题预设浅色深色外观字体排版界面语言与默认工作区行为跟随系统亮色暗色",
+            "无壁纸自定义壁纸选择图片粘贴重置玻璃透明模糊度清晰度文字界面字体代码字体语言",
+        } else &.{
+            "Settings App Agents Appearance System Light Dark Theme Preset Custom wallpaper Language Fonts",
+        };
+        for (common_samples) |sample| {
+            d.warmTextGlyphs(sample, 12.0, .regular);
+            d.warmTextGlyphs(sample, 12.5, .medium);
+            d.warmTextGlyphs(sample, 14.5, .semibold);
+        }
+    }
     pub fn settingsTab(d: *Desktop, tab: settings.SettingsTab) !void {
+        d.ensureOsFonts();
         d.modal.show(tab);
         d.c.requestFrame();
         try data.loadTab(d, tab);
@@ -486,7 +850,11 @@ pub const Desktop = struct {
             switch (key.code) {
                 'K' => try d.modal.showPalette(),
                 0xbc => try d.settingsTab(.appearance),
-                'B' => d.work.side.mode = if (d.work.side.mode == .hidden) .expanded else .hidden,
+                'B' => {
+                    d.work.side.mode = if (d.work.side.mode == .expanded) .rail else .expanded;
+                    d.work.side.expand_in_compact = d.work.side.mode == .expanded;
+                    d.work.side.rail_flyout_project = null;
+                },
                 'J' => try d.toggleDrawer(),
                 0xdc => try d.togglePane(),
                 'N' => if (d.work.cli_mode) return false else try actions.workAction(d, .{ .new_thread = d.store.active_project }),
@@ -595,13 +963,59 @@ pub const Desktop = struct {
         const bottom = r.y > d.work.stage_rect.y;
         const id = wb.id("desktop.workspace.split");
         const strip = if (bottom) w.rect(r.x, r.y - 10, r.w, 10) else w.rect(r.x - 10, r.y, 10, r.h);
-        try c.region(id, strip, false, if (bottom) .resize_vertical else .resize_horizontal);
-        for (c.events.items) |ev| if (ev.target == id and ev.dragging and ev.input == .move) {
-            const pt = ev.input.move;
-            d.work.workspace_fraction = std.math.clamp(if (bottom) (r.bottom() - pt.y) / (r.h + d.work.stage_rect.h) else (r.right() - pt.x) / (r.w + d.work.stage_rect.w), 0.18, 0.8);
-            d.prefs.value.Main = (1 - d.work.workspace_fraction) * 100;
-            d.changed();
+        try c.region(id, strip, true, if (bottom) .resize_vertical else .resize_horizontal);
+        var dragging = false;
+        const mem = try c.memory(id);
+        for (c.events.items) |ev| if (ev.target == id) {
+            switch (ev.input) {
+                .down => |pt| {
+                    if (c.now - mem.stamp <= 0.35) {
+                        mem.stamp = -10;
+                        mem.flag = false;
+                        d.work.workspace_fraction = 0.38;
+                        d.prefs.value.Main = 62;
+                        d.changed();
+                    } else {
+                        mem.stamp = c.now;
+                        mem.flag = false;
+                        mem.scalar = if (bottom) pt.y else pt.x;
+                    }
+                },
+                .move => |pt| if (ev.dragging) {
+                    const axis = if (bottom) pt.y else pt.x;
+                    if (!mem.flag and @abs(axis - mem.scalar) < 3.0) continue;
+                    mem.flag = true;
+                    dragging = true;
+                    mem.stamp = -10;
+                    d.work.workspace_fraction = std.math.clamp(if (bottom) (r.bottom() - pt.y) / (r.h + d.work.stage_rect.h) else (r.right() - pt.x) / (r.w + d.work.stage_rect.w), 0.18, 0.8);
+                    d.prefs.value.Main = (1 - d.work.workspace_fraction) * 100;
+                    d.changed();
+                },
+                .up => mem.flag = false,
+                else => {},
+            }
         };
+        if (c.pressed != id) mem.flag = false;
+        const active = dragging or mem.flag or c.pressed == id;
+        const hov = c.hovered == id;
+        const foc = c.layout.focused == id and c.focus_visible;
+        const thick: f32 = 3.0;
+        const len: f32 = if (active) 58.0 else 44.0;
+        const col = if (active)
+            c.palette.accent_fill
+        else if (foc)
+            ui.theme.withAlpha(c.palette.accent_fill, 0.85)
+        else if (hov)
+            ui.theme.withAlpha(c.palette.border_strong, 0.85)
+        else
+            ui.theme.withAlpha(c.palette.border_strong, 0.48);
+        if (bottom) {
+            const pw = @min(len, @max(@as(f32, 0), strip.w - 24));
+            if (pw > 0) try c.box(w.rect(strip.x + (strip.w - pw) / 2, strip.y + (strip.h - thick) / 2, pw, thick), thick / 2, col);
+        } else {
+            const ph = @min(len, @max(@as(f32, 0), strip.h - 24));
+            if (ph > 0) try c.box(w.rect(strip.x + (strip.w - thick) / 2, strip.y + (strip.h - ph) / 2, thick, ph), thick / 2, col);
+        }
     }
     fn paintSurface(d: *Desktop, bounds: wb.R, clip: wb.R, surface: enum { studio, terminal, workspace }) !void {
         if (bounds.isEmpty()) return;
@@ -652,6 +1066,7 @@ pub const Desktop = struct {
             if (r) |renderer| if (renderer.cb != null) renderer.abandon();
             c.requestFrame();
         }
+        const resized = d.size.w != 0 and (width != d.size.w or height != d.size.h or scale != d.dpi_scale);
         if (width != d.size.w or height != d.size.h or scale != d.dpi_scale) {
             if (r) |renderer| try renderer.resize(width, height, scale);
             d.wave = null;
@@ -677,7 +1092,7 @@ pub const Desktop = struct {
             }
             d.wave_origin = null;
         }
-        c.instant_transition = d.wave != null;
+        c.instant_transition = d.wave != null or resized;
         d.modal.prefs = d.prefs.value;
         c.palette = d.modal.appearancePalette(d.system_dark);
         if (d.prefs.value.ReduceTransparency) c.palette.glass_level = 0;
@@ -754,7 +1169,7 @@ pub const Desktop = struct {
             toast_count += 1;
         }
         if (d.toast_active) {
-            toast_buf[toast_count] = .{ .text = d.toast[0..d.toast_len], .expires_at = d.toast_until, .kind = d.toast_kind, .active = &d.toast_active };
+            toast_buf[toast_count] = .{ .text = d.toast[0..d.toast_len], .expires_at = d.toast_until, .kind = d.toast_kind, .icon = d.toast_icon, .active = &d.toast_active };
             toast_count += 1;
         }
         if (toast_count > 0) try w.toastOverlay(c, c.viewport, toast_buf[0..toast_count]);
@@ -762,6 +1177,8 @@ pub const Desktop = struct {
         // Deliver this frame's intents once and retry only the presentation.
         const mode = try c.finishFrame(present);
         if (d.window) |wnd| {
+            wnd.setBackgroundDark(c.palette.dark);
+            d.syncAppIcon(wnd, c.palette);
             wnd.caption_exclusions = wb.titlebarExclusions(&d.work);
             wnd.title_height = 10 + wb.titlebar.height;
             wnd.caption_buttons_width = 0;
@@ -794,10 +1211,12 @@ pub const Desktop = struct {
             data.loadPane(d) catch |err| d.notice(@errorName(err));
         }
         const p = &d.prefs.value;
-        if (p.Sidebar != d.work.side.width or p.SidebarHidden != (d.work.side.mode == .hidden) or p.SidebarRail != (d.work.side.mode == .rail)) {
+        const side_collapsed = d.work.side.mode != .expanded;
+        const side_rail = d.work.side.mode == .rail;
+        if (p.Sidebar != d.work.side.width or p.SidebarHidden != side_collapsed or p.SidebarRail != side_rail) {
             p.Sidebar = d.work.side.width;
-            p.SidebarHidden = d.work.side.mode == .hidden;
-            p.SidebarRail = d.work.side.mode == .rail;
+            p.SidebarHidden = side_collapsed;
+            p.SidebarRail = side_rail;
             d.changed();
         }
         try d.flush();

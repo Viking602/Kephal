@@ -91,7 +91,7 @@ test "real brands, rectangular marks, agent tiles and every file icon survive Vu
     const theme = @import("theme.zig");
     t.setView(atlasGallery, null);
     for ([_]bool{ false, true }) |dark| {
-        t.ctx.palette = theme.palette(.spring_missive, dark);
+        t.ctx.palette = @import("theme.zig").palette(.spring_missive, dark);
         try t.frame();
         const entries = t.ctx.icons.entries.count();
         const version = t.ctx.text.version;
@@ -887,6 +887,54 @@ test "dropdown and context menu hover reuse their Vulkan glass backdrop" {
     }
 }
 
+test "context menu Liquid Glass visibly transmits underlying backdrop color and respects glass_level" {
+    const GlassBackdropView = struct {
+        open: bool = true,
+        backdrop_color: w.Color = .{ 0.05, 0.78, 0.92, 1.0 },
+        fn paint(c: *C, r: Rect) !void {
+            const s = state(@This(), c);
+            try c.box(r, 0, s.backdrop_color);
+            // High-contrast vertical stripe under the menu so refraction/translucency is unmistakable.
+            try c.box(rect(20, 40, 120, 110), 0, s.backdrop_color);
+            _ = try w.contextMenu(c, 901, rect(12, 8, 150, 28), &.{ "Rename", "Archive", "Delete" }, std.math.maxInt(usize), &s.open);
+        }
+    };
+    for ([_]bool{ false, true }) |dark| {
+        const t = try Tester.init(a, 240, 180, true);
+        defer t.deinit();
+        t.ctx.palette = @import("theme.zig").palette(.spring_missive, dark);
+        var v = GlassBackdropView{ .backdrop_color = .{ 0.05, 0.80, 0.95, 1.0 } };
+        t.setView(GlassBackdropView.paint, &v);
+        try t.frame();
+        const cyan = try t.readbackBGRA(a);
+        defer a.free(cyan);
+
+        v.backdrop_color = .{ 0.95, 0.12, 0.38, 1.0 };
+        try t.frame();
+        const magenta = try t.readbackBGRA(a);
+        defer a.free(magenta);
+
+        // Sample an interior menu pixel (away from text glyphs): red & blue channels must shift strongly!
+        const p_cyan = pixel(t, cyan, 120, 82);
+        const p_mag = pixel(t, magenta, 120, 82);
+        const dr = @abs(@as(i32, p_mag[2]) - @as(i32, p_cyan[2]));
+        const db = @abs(@as(i32, p_cyan[0]) - @as(i32, p_mag[0]));
+        try expect(dr >= 28 and db >= 20);
+
+        // At glass_level == 0 (solid mode), the backdrop must NOT bleed through.
+        t.ctx.palette.glass_level = 0;
+        v.backdrop_color = .{ 0.05, 0.80, 0.95, 1.0 };
+        try t.frame();
+        const solid_a = try t.readbackBGRA(a);
+        defer a.free(solid_a);
+        v.backdrop_color = .{ 0.95, 0.12, 0.38, 1.0 };
+        try t.frame();
+        const solid_b = try t.readbackBGRA(a);
+        defer a.free(solid_b);
+        try eq(pixel(t, solid_a, 120, 82), pixel(t, solid_b, 120, 82));
+    }
+}
+
 fn motionTile(i: usize) Rect {
     return rect(6 + draw.number(i % 8) * 50, 6 + draw.number(i / 8) * 50, 40, 40);
 }
@@ -1118,4 +1166,56 @@ test "kit overlay placement, system appearance and FireFly Markdown tokens" {
         const settings = @import("kit_appearance").detect();
         try eq(settings.dark, native.systemPrefersDark());
     }
+}
+test "text input caret blinks on 530ms wake cadence, resets on typing, and centers CJK placeholders" {
+    const SingleLineView = struct {
+        editor: core.editor_core.EditorCore,
+        fn paint(c: *C, _: Rect) !void {
+            const s = state(@This(), c);
+            _ = try w.textInput(c, 92, rect(10, 10, 240, 30), &s.editor, .{
+                .placeholder = "搜索模型或供应商",
+                .font = .{ .px = 13 },
+            });
+        }
+    };
+    const t = try Tester.init(a, 280, 60, false);
+    defer t.deinit();
+    var s = SingleLineView{ .editor = try .init(a, .{ .multiline = false }) };
+    defer s.editor.deinit();
+    t.setView(SingleLineView.paint, &s);
+    try t.frame();
+    try t.click(24, 25);
+    try t.frame();
+
+    // Focused at t=0: caret visible, vertically centered in [10..40] (center = 25), wake scheduled in ~530ms.
+    const cr = t.ctx.caret_screen_rect.?;
+    const caret_center_y = cr[1] + cr[3] / 2;
+    try expect(@abs(caret_center_y - 25) <= 1.0);
+    try expect(!t.frameRequested() and t.ctx.next_wake_at > t.ctx.now);
+    const hasAccentCaret = struct {
+        fn check(ctx: *const C, want: draw.Rect) bool {
+            for (ctx.scene.items.items) |it| {
+                if (std.meta.eql(it.i.rect, want) and std.meta.eql(it.i.color, ctx.palette.accent)) return true;
+            }
+            return false;
+        }
+    }.check;
+    try expect(hasAccentCaret(t.ctx, cr));
+
+    // Advance 550ms into blink-off phase: caret box hidden, IME caret_screen_rect still reported, next wake armed.
+    try t.advance(550);
+    try expect(t.ctx.caret_screen_rect != null);
+    try expect(!hasAccentCaret(t.ctx, t.ctx.caret_screen_rect.?));
+    try expect(!t.frameRequested() and t.ctx.next_wake_at > t.ctx.now);
+
+    // Typing during blink-off phase immediately resets caret to visible.
+    try t.textInput("a");
+    try t.frame();
+    try expect(hasAccentCaret(t.ctx, t.ctx.caret_screen_rect.?));
+
+    // Advance 550ms -> off again; advance another 530ms -> lit again.
+    try t.advance(550);
+    try expect(!hasAccentCaret(t.ctx, t.ctx.caret_screen_rect.?));
+    try t.advance(530);
+    try expect(hasAccentCaret(t.ctx, t.ctx.caret_screen_rect.?));
 }

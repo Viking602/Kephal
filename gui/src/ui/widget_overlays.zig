@@ -188,7 +188,7 @@ fn placePanel(view: Rect, anchor: Rect, width: f32, height: f32, align_end: bool
     ).rect;
     return rect(placed.x, placed.y, placed.w, placed.h);
 }
-const CornerTransition = struct {
+pub const CornerTransition = struct {
     progress: f32,
     opened_at: f64,
 
@@ -196,12 +196,12 @@ const CornerTransition = struct {
         return w.childId(id, std.math.maxInt(usize) - 3);
     }
 
-    fn mounted(c: *C, id: u64) bool {
+    pub fn mounted(c: *C, id: u64) bool {
         const mem = c.state.getPtr(key(id)) orelse return false;
         return mem.flag;
     }
 
-    fn sample(c: *C, id: u64, open: bool) !?CornerTransition {
+    pub fn sample(c: *C, id: u64, open: bool) !?CornerTransition {
         if (!open and !mounted(c, id)) return null;
         const mem = try c.memory(key(id));
         const instant = c.instant_transition or c.serial <= 1;
@@ -226,7 +226,7 @@ const CornerTransition = struct {
         return .{ .progress = @floatCast(tw.value), .opened_at = mem.stamp };
     }
 
-    fn apply(t: CornerTransition, c: *C, r: Rect, anchor: Rect, first_item: usize, first_clip: usize) void {
+    pub fn apply(t: CornerTransition, c: *C, r: Rect, anchor: Rect, first_item: usize, first_clip: usize) void {
         const p = t.progress;
         if (p >= 1) return;
         const upward = r.y + r.h / 2 < anchor.y + anchor.h / 2;
@@ -263,7 +263,8 @@ pub fn popover(c: *C, id: u64, anchor: Rect, size: anytype, open: *bool, content
     const first_item = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
     const radius: f32 = if (@hasField(@TypeOf(size), "radius")) size.radius else 14;
-    try glass.paintOverlayGlass(c, r, radius, .popover);
+    const overlay_kind: glass.OverlayKind = if (@hasField(@TypeOf(size), "kind")) size.kind else .popover;
+    try glass.paintOverlayGlass(c, r, radius, overlay_kind);
     if (@hasField(@TypeOf(size), "shadow_y") and @hasField(@TypeOf(size), "shadow_blur") and !r.isEmpty()) {
         // The material paints its outer shadow first. Replace that draw with
         // the caller's elevation, including the enlarged damage bounds.
@@ -390,15 +391,23 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
     }
     const first_item = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
-    try glass.paintOverlayGlass(c, r, 12, .dropdown);
-    // Sliding menu highlight (MyGo `attachSlidingMenuHighlight`: 130ms/100ms easeOutQuad)
+    try glass.paintOverlayGlass(c, r, 14, .dropdown);
+    // Sliding menu highlight (MyGo `paintLiquidMenuHighlight`: translucent glass fill + subtle accent rim)
     const active_tile: ?Rect = if ((c.focus_visible or r.inset(.all(4)).contains(c.pointer)) and index >= first and index < first + rows)
-        rect(r.x + 4, r.y + 4 + num(index - first) * 30, r.w - 8, 30)
+        rect(4, 4 + num(index) * 30, r.w - 8, 30)
     else
         null;
     const hl = try c.slidingHighlight(w.childId(id, std.math.maxInt(usize) - 4), active_tile, c.focus_visible);
     if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
-        try c.box(hl.r, 8, theme.withAlpha(c.palette.accent_surface, c.palette.accent_surface[3] * hl.alpha));
+        const list_clip = r.inset(.all(4));
+        const hl_r = rect(r.x + hl.r.x, r.y + hl.r.y - num(first) * 30, hl.r.w, hl.r.h);
+        if (!hl_r.intersect(list_clip).isEmpty()) {
+            try c.scene.pushClip(c.pixels(list_clip), 9 * c.scale);
+            const hl_fill = theme.withAlpha(c.palette.accent_surface, c.palette.accent_surface[3] * hl.alpha);
+            const hl_rim = theme.withAlpha(c.palette.accent, (if (c.palette.dark) @as(f32, 0.26) else 0.22) * hl.alpha);
+            try c.border(hl_r, 9, hl_fill, hl_rim, 1 / c.scale);
+            try c.scene.popClip();
+        }
     }
     const elapsed_open = c.now - t.opened_at;
     const stagger_end = 0.175 + 0.025 * @as(f64, @floatFromInt(@min(rows -| 1, 7)));

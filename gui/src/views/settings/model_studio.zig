@@ -372,34 +372,51 @@ fn password(f: *m.Frame, key: u64, r: w.Rect, initial: m.Str) !m.Str {
         return e.text();
     }
     try c.region(key, input_r, true, .text);
+    var had_interaction = false;
     for (c.events.items) |event| if (event.target == key) switch (event.input) {
-        .down => e.moveDocEnd(false),
-        .text => |bytes| try e.insertText(bytes),
-        .commit => |bytes| try e.imeCommit(bytes),
-        .key => |k| switch (k.code) {
-            .a => if (k.mods.ctrl) {
-                e.selectAll();
-            },
-            .v => if (k.mods.ctrl) {
-                const paste = if (c.clipboard) |cb| try cb.read(cb.context, c.a) else if (c.window) |window| try window.clipboardRead(c.a) else null;
-                if (paste) |text| {
-                    defer c.a.free(text);
-                    try e.paste(text);
-                }
-            },
-            .left => e.moveLeft(k.mods.shift),
-            .right => e.moveRight(k.mods.shift),
-            .home => e.moveDocStart(k.mods.shift),
-            .end => e.moveDocEnd(k.mods.shift),
-            .backspace => try e.backspace(),
-            .delete => try e.deleteForward(),
-            else => {},
+        .down => {
+            had_interaction = true;
+            e.moveDocEnd(false);
+        },
+        .text => |bytes| {
+            had_interaction = true;
+            try e.insertText(bytes);
+        },
+        .commit => |bytes| {
+            had_interaction = true;
+            try e.imeCommit(bytes);
+        },
+        .key => |k| {
+            had_interaction = true;
+            switch (k.code) {
+                .a => if (k.mods.primary()) {
+                    e.selectAll();
+                },
+                .v => if (k.mods.primary()) {
+                    const paste = if (c.clipboard) |cb| try cb.read(cb.context, c.a) else if (c.window) |window| try window.clipboardRead(c.a) else null;
+                    if (paste) |text| {
+                        defer c.a.free(text);
+                        try e.paste(text);
+                    }
+                },
+                .left => e.moveLeft(k.mods.shift),
+                .right => e.moveRight(k.mods.shift),
+                .home => e.moveDocStart(k.mods.shift),
+                .end => e.moveDocEnd(k.mods.shift),
+                .backspace => try e.backspace(),
+                .delete => try e.deleteForward(),
+                else => {},
+            }
         },
         else => {},
     };
     const focused = c.layout.focused == key;
-    try c.border(input_r, 8, c.palette.surface, if (focused) c.palette.focus else c.palette.border, 1);
-    const inner = input_r.inset(.symmetric(10, 6));
+    const show_caret = try c.caretBlink(key, focused, e.caret, had_interaction, false);
+    try c.border(input_r, 8, if (c.hovered == key) c.palette.surface_hover else c.palette.surface, if (focused) c.palette.accent else c.palette.border, 1);
+    const inner = input_r.inset(.symmetric(8, 1));
+    if (inner.isEmpty()) return e.text();
+    try c.scene.pushClip(c.pixels(inner), 0);
+    defer c.scene.popClip() catch unreachable;
     if (e.text().len == 0) {
         try c.label(inner, s.local("Enter API key", "输入 API 密钥"), 12.5, c.palette.text_subtle, false);
     }
@@ -408,10 +425,18 @@ fn password(f: *m.Frame, key: u64, r: w.Rect, initial: m.Str) !m.Str {
     const before = std.unicode.utf8CountCodepoints(e.text()[0..e.caret]) catch e.caret;
     const first = if (focused) before -| capacity else 0;
     for (0..@min(count -| first, capacity)) |i| {
-        const x = inner.x + l.num(i) * 9;
-        try c.box(rect(x, inner.y + inner.h / 2 - 2, 4, 4), 2, c.palette.text);
+        const x = inner.x + 2 + l.num(i) * 9;
+        try c.box(rect(x, input_r.y + input_r.h / 2 - 2.5, 5, 5), 2.5, c.palette.text);
     }
-    if (focused) try c.box(rect(inner.x + l.num(before - first) * 9, inner.y, 1, inner.h), 0, c.palette.accent);
+    if (focused) {
+        const caret_h = @min(@max(12, input_r.h - 12), 18);
+        const caret_w = @max(1, @round(1.5 * c.scale)) / c.scale;
+        const caret = rect(inner.x + l.num(before - first) * 9, input_r.y + (input_r.h - caret_h) / 2, caret_w, caret_h);
+        c.caret_screen_rect = c.pixels(caret);
+        if (show_caret and !e.hasSelection()) {
+            try c.box(caret, 0, c.palette.accent);
+        }
+    }
     return e.text();
 }
 
@@ -448,10 +473,10 @@ fn startNewProvider(f: *m.Frame) !void {
     f.c.requestFrame();
 }
 
-fn railItem(p: *l.Pane, prov: Provider, current: u64) !bool {
-    return providerCard(p, prov, current, p.spacedRow(46, 3));
-}
 fn providerCard(p: *l.Pane, prov: Provider, current: u64, r: w.Rect) !bool {
+    return providerCardEx(p, prov, current, r, true);
+}
+fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_active_bg: bool) !bool {
     const f = p.f;
     const s = f.s;
     const c = f.c;
@@ -459,10 +484,11 @@ fn providerCard(p: *l.Pane, prov: Provider, current: u64, r: w.Rect) !bool {
     if (r.intersect(p.view).isEmpty()) return false;
     const active = prov.key == current;
     const input = try c.control(prov.key, r, true);
+    const ht = try c.tween(w.childId(prov.key, 777), if (!active and input.hovered) 1.0 else 0.0, 0.14, .softEase);
     if (active) {
-        try ui.glass.paintLiquidActivePill(c, r, 9, 1);
-    } else if (input.hovered) {
-        try l.hoverGlass(c, r, 9);
+        if (paint_active_bg) try ui.glass.paintLiquidActivePill(c, r, 9, 1);
+    } else if (ht > 0.005) {
+        try l.hoverGlassAlpha(c, r, 9, ht);
     }
     if (input.focused and c.focus_visible) try c.border(r, 9, @splat(0), pal.focus, 1 / c.scale);
 
@@ -612,6 +638,9 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
         }
     }
 
+    const rail_first = c.scene.items.items.len;
+    var active_rel: ?w.Rect = null;
+
     // Section 1: Subscriptions & logins (logged-in / available runtimes ordered cleanly first)
     if (visible_builtins > 0 or query.len == 0) {
         const sec1 = p.spacedRow(20, 4).inset(.{ .left = 6, .right = 6 });
@@ -631,7 +660,11 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
             .runtime = g.runtime(&s.data, rid),
         };
         const hit_query = matches(display, query) or matches(label, query) or matches(rid, query);
-        if (hit_query and try railItem(p, prov, current)) current = prov.key;
+        if (hit_query) {
+            const row_r = p.spacedRow(46, 3);
+            if (try providerCardEx(p, prov, current, row_r, false)) current = prov.key;
+            if (prov.key == current) active_rel = rect(row_r.x - p.body.x, row_r.y - p.start, row_r.w, row_r.h);
+        }
         if (!selected_set or prov.key == current) {
             selected = prov;
             selected_set = true;
@@ -657,10 +690,25 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
     for (saved) |cfg| {
         const prov = custom(cfg);
         const hit_query = matches(cfg.name, query) or matches(cfg.id, query) or matches(cfg.base_url, query);
-        if (hit_query and try railItem(p, prov, current)) current = prov.key;
+        if (hit_query) {
+            const row_r = p.spacedRow(46, 3);
+            if (try providerCardEx(p, prov, current, row_r, false)) current = prov.key;
+            if (prov.key == current) active_rel = rect(row_r.x - p.body.x, row_r.y - p.start, row_r.w, row_r.h);
+        }
         if (current == prov.key) {
             selected = prov;
             s.new_provider = null;
+        }
+    }
+    if (active_rel) |rel| {
+        var pill = try c.elasticPillFor(id("provider.rail.pill"), current, rel, false, 0.05, c.focus_visible);
+        pill.x += p.body.x;
+        pill.y += p.start;
+        if (!pill.intersect(p.view).isEmpty()) {
+            const before_pill = c.scene.items.items.len;
+            try ui.glass.paintLiquidActivePill(c, pill, 9, 1);
+            const slice = c.scene.items.items[rail_first..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - rail_first);
         }
     }
     if (s.new_provider) |n| return wizardProvider(f, n);
@@ -772,12 +820,14 @@ fn providerOAuthSection(p: *l.Pane, prov: Provider, base_url: m.Str) !void {
         }
     }
     if (st.user_code.len > 0) {
-        const cr = try p.flatRow(s.local("Device code", "设备验证码"), "", 178, 28, false);
+        const copy_lbl = s.local("Copy", "复制");
+        const copy_w = try l.buttonWidth(c, copy_lbl, .copy);
+        const cr = try p.flatRow(s.local("Device code", "设备验证码"), "", @max(178, copy_w + 112), 28, false);
         if (!cr.intersect(p.view).isEmpty()) {
-            const pill = rect(cr.x, cr.y, cr.w - 72, 28);
+            const pill = rect(cr.x, cr.y, @max(40, cr.w - copy_w - 6), 28);
             try c.border(pill, 7, c.palette.code_bg, c.palette.border, 1 / c.scale);
             try c.labelStyled(pill, st.user_code, .{ .px = 12.5, .weight = .bold, .mono = true, .align_x = .center, .color = c.palette.accent });
-            if (try l.glassButton(c, m.keyed(id("prov.oauth.copy_code"), prov.config.id), rect(pill.right() + 6, cr.y, 66, 28), s.local("Copy", "复制"), .copy, true))
+            if (try l.glassButton(c, m.keyed(id("prov.oauth.copy_code"), prov.config.id), rect(pill.right() + 6, cr.y, copy_w, 28), copy_lbl, .copy, true))
                 try l.copyText(f, st.user_code);
         }
     }
@@ -1131,11 +1181,13 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
             cfg.models = s.provider_models_draft.items;
             try f.emit(.{ .provider_save = cfg.* });
         }
+        const imp_lbl = s.local("Import", "导入");
+        const imp_w = try l.buttonWidth(c, imp_lbl, .plus);
         for (s.data.fetched_models[0..@min(s.data.fetched_models.len, 8)], 0..) |fm, fi| {
             const fr = p.row(28);
             if (fr.intersect(p.view).isEmpty()) continue;
-            try c.label(rect(fr.x, fr.y, fr.w - 86, 28), m.fallback(fm.name, fm.id), 12, c.palette.text, false);
-            if (try l.glassButton(c, w.childId(w.childId(key, 76), fi), rect(fr.right() - 78, fr.y, 78, 26), s.local("Import", "导入"), .plus, true)) {
+            try c.label(rect(fr.x, fr.y, @max(40, fr.w - imp_w - 8), 28), m.fallback(fm.name, fm.id), 12, c.palette.text, false);
+            if (try l.glassButton(c, w.childId(w.childId(key, 76), fi), rect(fr.right() - imp_w, fr.y, imp_w, 26), imp_lbl, .plus, true)) {
                 const aa = ensureModelsArena(s);
                 var cp = fm;
                 cp.id = try aa.dupe(u8, fm.id);
@@ -1810,6 +1862,8 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
     };
     var filter_row = p.spacedRow(26, 10);
     var fx = filter_row.x;
+    var chip_rects: [filters.len]?w.Rect = @splat(null);
+    var chip_inputs: [filters.len]w.Interaction = @splat(.{});
     for (filters, 0..) |flt, i| {
         const tw = try textWidth(c, flt.label, 11.5, .medium);
         const iw: f32 = if (flt.icon != null) 16 else 0;
@@ -1821,20 +1875,33 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
         const chip = rect(fx, filter_row.y, cw, 26);
         fx += cw + 6;
         if (chip.intersect(p.view).isEmpty()) continue;
-        const input = try c.control(w.childId(id("models.capability"), i), chip, true);
-        if (input.clicked) {
+        chip_rects[i] = chip;
+        chip_inputs[i] = try c.control(w.childId(id("models.capability"), i), chip, true);
+        if (chip_inputs[i].clicked) {
             s.capability_filter = if (i != 0 and s.capability_filter == i) 0 else i;
             c.requestFrame();
         }
-        const active = s.capability_filter == i;
-        if (active) {
-            try ui.glass.paintLiquidActivePill(c, chip, 8, 1);
-        } else if (input.hovered) {
+    }
+    for (filters, 0..) |_, i| {
+        const chip = chip_rects[i] orelse continue;
+        if (s.capability_filter == i) continue;
+        if (chip_inputs[i].hovered) {
             try l.hoverGlass(c, chip, 8);
         } else {
             const bg = if (pal.dark) alpha(white, 0.05) else alpha(white, 0.72);
             try c.border(chip, 8, bg, pal.border_subtle, 1 / c.scale);
         }
+    }
+    if (chip_rects[@min(s.capability_filter, filters.len - 1)]) |sel_chip| {
+        var pill = try c.elasticPillFor(id("models.capability.pill"), s.capability_filter, rect(sel_chip.x - p.body.x, sel_chip.y - p.start, sel_chip.w, sel_chip.h), true, 0.08, c.focus_visible);
+        pill.x += p.body.x;
+        pill.y += p.start;
+        if (!pill.intersect(p.view).isEmpty()) try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
+    }
+    for (filters, 0..) |flt, i| {
+        const chip = chip_rects[i] orelse continue;
+        const input = chip_inputs[i];
+        const active = s.capability_filter == i;
         if (input.focused and c.focus_visible) try c.border(chip, 8, @splat(0), pal.focus, 1 / c.scale);
         const ink = if (active) pal.accent else if (input.hovered) pal.text else pal.text_muted;
         if (flt.icon) |ic| {

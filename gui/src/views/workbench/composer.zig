@@ -919,12 +919,19 @@ fn mentionMenu(f: *b.Frame, anchor: b.R) !void {
     const tr = s.draft().editor.activeTrigger() orelse {
         s.hidden_trigger = null;
         s.trigger_key = null;
+        _ = c.state.remove(b.id("composer.suggestions.enter"));
         return;
     };
     const stamp = triggerStamp(tr);
-    if (s.hidden_trigger == stamp or s.picker_open or s.effort_open or s.perm_open or s.tier_open or s.orch_open or s.worktree_open) return;
+    if (s.hidden_trigger == stamp or s.picker_open or s.effort_open or s.perm_open or s.tier_open or s.orch_open or s.worktree_open) {
+        _ = c.state.remove(b.id("composer.suggestions.enter"));
+        return;
+    }
     const opts = try candidates(f, tr);
-    if (opts.len == 0) return;
+    if (opts.len == 0) {
+        _ = c.state.remove(b.id("composer.suggestions.enter"));
+        return;
+    }
     const menu_key = b.id("composer.suggestions");
     var choosing = false;
     for (c.events.items) |ev| if (ev.clicked) {
@@ -948,11 +955,42 @@ fn mentionMenu(f: *b.Frame, anchor: b.R) !void {
     const menu = w.placePopover(c.viewport, anchor, @min(400, anchor.w), h);
     try c.pushOverlay(null, false);
     defer c.popOverlay();
+    const m_first = c.scene.items.items.len;
+    const m_clips = c.scene.clips.items.len;
+    const m_anim = try c.memory(b.id("composer.suggestions.enter"));
+    const m_snap = c.paused() or c.instant_transition or c.serial <= 1;
+    if (m_anim.tween == null) {
+        m_anim.tween = .init(0, 1, 0.15, .softEase);
+    } else _ = m_anim.tween.?.step(c.dt);
+    if (m_snap) m_anim.tween.?.snap();
+    const m_p: f32 = @floatCast(m_anim.tween.?.value);
+    if (m_anim.tween.?.active) c.animate();
+
     try w.glassCard(c, menu, .{});
+    var active_row_rel: ?b.R = null;
+    var active_is_selected = false;
+    for (opts[first .. first + n], first..) |_, i| {
+        const key = w.childId(menu_key, i);
+        if (c.hovered == key) {
+            active_row_rel = rect(4, 4 + 36 * b.num(i - first), menu.w - 8, 36);
+            active_is_selected = i == index;
+            break;
+        }
+    }
+    if (active_row_rel == null) {
+        active_row_rel = rect(4, 4 + 36 * b.num(index - first), menu.w - 8, 36);
+        active_is_selected = true;
+    }
+    const m_hl = try c.slidingHighlight(b.id("composer.suggestions.hl"), active_row_rel, true);
+    if (m_hl.alpha > 0.01 and !m_hl.r.isEmpty()) {
+        const hl_r = rect(menu.x + m_hl.r.x, menu.y + m_hl.r.y, m_hl.r.w, m_hl.r.h);
+        const col = if (active_is_selected) c.palette.accent_surface else c.palette.surface_hover;
+        try c.box(hl_r, 8, b.ui.theme.withAlpha(col, col[3] * m_hl.alpha));
+    }
     for (opts[first .. first + n], first..) |choice, i| {
         const row = rect(menu.x + 4, menu.y + 4 + 36 * b.num(i - first), menu.w - 8, 36);
         const hit = try c.control(w.childId(menu_key, i), row, true);
-        if (i == index or hit.hovered) try c.box(row, 8, if (i == index) c.palette.accent_surface else c.palette.surface_hover);
+        if (i == index and !active_is_selected) try c.box(row, 8, c.palette.accent_surface);
         const mark = rect(row.x + 9, row.y + 9, 18, 18);
         switch (choice.kind) {
             .agent => try c.runtimeBrand(choice.name, mark, null),
@@ -967,6 +1005,10 @@ fn mentionMenu(f: *b.Frame, anchor: b.R) !void {
         if (hit.clicked) try acceptTrigger(f, tr, choice);
     }
     try c.label(rect(menu.x + 12, menu.bottom() - 25, menu.w - 24, 22), "↑↓ · Enter/Tab · Esc", 11, c.palette.text_muted, false);
+    if (m_p < 0.999) {
+        const dy = if (c.scheduler.reduce_motion) @as(f32, 0) else (1 - m_p) * 5 * c.scale;
+        c.scene.applyPoseAndOpacity(m_first, m_clips, 0, dy, 1, 1, 0, 0, m_p);
+    }
 }
 
 fn paintStructuredChips(f: *b.Frame, r: b.R) !void {
@@ -1275,17 +1317,21 @@ fn paintRichMenu(
     selected: usize,
     open: *bool,
 ) !?usize {
-    if (!open.* or items.len == 0) return null;
+    if (items.len == 0) {
+        open.* = false;
+        return null;
+    }
     const trap = b.keyId(menu_id, "backdrop");
-    for (c.events.items) |ev| {
+    if (open.*) for (c.events.items) |ev| {
         if ((ev.target == trap and ev.input == .down) or
             (c.layout.focus_trap == trap and ev.input == .key and ev.input.key.code == .escape))
         {
             open.* = false;
             c.requestFrame();
-            return null;
+            break;
         }
-    }
+    };
+    const trans = try w.CornerTransition.sample(c, menu_id, open.*) orelse return null;
     const row_h: f32 = 42;
     const pop_w = @min(width, @max(120, c.viewport.w - 12));
     const pop_h = @min(12 + row_h * b.num(items.len), @max(60, c.viewport.h - 12));
@@ -1297,32 +1343,39 @@ fn paintRichMenu(
         6,
     ).rect;
     const pop = rect(placed.x, placed.y, placed.w, placed.h);
-    const parent = c.layer;
-    try c.pushOverlay(trap, false);
+    const events = c.events;
+    if (!open.*) c.events = .empty;
+    defer c.events = events;
+    try c.pushOverlay(if (open.*) trap else null, false);
     defer c.popOverlay();
-    try c.region(trap, c.viewport, false, .default);
-    try c.region(menu_id, pop, false, .default);
+    c.layer.interactive = open.*;
+    if (open.*) {
+        try c.region(trap, c.viewport, false, .default);
+        try c.region(menu_id, pop, false, .default);
+    }
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
     try w.paintOverlayGlass(c, pop, 14, .popover);
 
     const p = c.palette;
     var hover_target: ?b.R = null;
-    for (items, 0..) |_, i| {
-        const row_r = rect(pop.x + 6, pop.y + 6 + row_h * b.num(i), pop.w - 12, row_h);
+    if (open.*) for (items, 0..) |_, i| {
         if (c.hovered == w.childId(menu_id, i)) {
-            hover_target = row_r;
+            hover_target = rect(6, 6 + row_h * b.num(i), pop.w - 12, row_h);
             break;
         }
-    }
+    };
     const hl = try c.slidingHighlight(b.keyId(menu_id, "hl"), hover_target, c.focus_visible);
     if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
-        try c.box(hl.r, 9, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * hl.alpha));
+        const hl_r = rect(pop.x + hl.r.x, pop.y + hl.r.y, hl.r.w, hl.r.h);
+        try c.box(hl_r, 9, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * hl.alpha));
     }
 
     var chosen: ?usize = null;
     for (items, 0..) |item, i| {
         const row_r = rect(pop.x + 6, pop.y + 6 + row_h * b.num(i), pop.w - 12, row_h);
         const key = w.childId(menu_id, i);
-        const hit = try c.control(key, row_r, true);
+        const hit = if (open.*) try c.control(key, row_r, true) else w.Interaction{};
         const is_sel = i == selected;
         const accent = item.tint orelse p.accent;
         if (is_sel) {
@@ -1341,9 +1394,10 @@ fn paintRichMenu(
         }
     }
     if (chosen != null) {
-        _ = parent.children.pop();
+        c.layer.interactive = false;
         c.requestFrame();
     }
+    trans.apply(c, pop, anchor, first_item, first_clip);
     return chosen;
 }
 
@@ -1975,7 +2029,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     }
 
     // 7. Rich Glass Overlays: Permission, Speed tier, Workspace mode, Quick Config (effort), Orchestrator, @chip, Mentions, Model picker.
-    if (s.perm_open) {
+    if (s.perm_open or w.popoverMounted(c, b.id("composer.perm.menu"))) {
         var items: [perm_modes.len]RichMenuItem = undefined;
         var sel_idx: usize = 0;
         for (perm_modes, 0..) |mode_item, i| {
@@ -1993,7 +2047,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
             c.requestFrame();
         }
     }
-    if (s.tier_open and has_tiers) {
+    if ((s.tier_open or w.popoverMounted(c, b.id("composer.tier.menu"))) and has_tiers) {
         const tiers = current.?.service_tiers;
         const items = try c.temp().alloc(RichMenuItem, tiers.len);
         const cur_tier = activeServiceTier(f, current);
@@ -2025,7 +2079,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
             c.requestFrame();
         }
     }
-    if (s.worktree_open) {
+    if (s.worktree_open or w.popoverMounted(c, b.id("composer.worktree.menu"))) {
         const active_mode = b.fallback(f.thread.WorkspaceMode, f.s.workspace_mode);
         const sel_idx: usize = if (b.same(active_mode, "worktree")) 1 else 0;
         const wt_items = [_]RichMenuItem{

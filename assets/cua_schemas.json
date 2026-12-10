@@ -1,0 +1,1597 @@
+[
+  {
+    "name": "status",
+    "description": "Check whether the local computer-use driver is installed, running, and callable.",
+    "readOnly": true,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    }
+  },
+  {
+    "name": "check_permissions",
+    "description": "Check OS-level permissions required by cua-driver without opening system permission prompts.",
+    "readOnly": true,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "prompt": {
+          "description": "Must be false; prompts are managed by Kephal Settings.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_accessibility_tree",
+    "description": "Return a lightweight desktop snapshot of running apps and visible windows for fast discovery.",
+    "readOnly": true,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "launch_app",
+    "description": "Launch or locate an application without stealing focus. On Windows prefer aumid (UWP/packaged apps from list_apps) or launch_path/path (desktop apps); on macOS prefer bundle_id. Plain name automatically resolves against installed and running apps.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "additional_arguments": {
+          "description": "Additional CLI arguments",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "aumid": {
+          "description": "Windows packaged/UWP App User Model ID, e.g. Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+          "type": "string"
+        },
+        "bundle_id": {
+          "description": "macOS bundle identifier (or Windows AUMID containing '!')",
+          "type": "string"
+        },
+        "creates_new_application_instance": {
+          "description": "Launch a fresh instance",
+          "type": "boolean"
+        },
+        "electron_debugging_port": {
+          "description": "Optional Electron remote debugging port (macOS)",
+          "type": "integer"
+        },
+        "launch_path": {
+          "description": "Windows launch_path returned by list_apps (preserves exact executable and shortcut arguments)",
+          "type": "string"
+        },
+        "name": {
+          "description": "Application display name (portable fallback; resolved against list_apps \u0026 list_windows)",
+          "type": "string"
+        },
+        "path": {
+          "description": "Windows full path to executable (.exe)",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "start_minimized": {
+          "description": "Windows: launch minimized to taskbar for fully hidden background automation",
+          "type": "boolean"
+        },
+        "urls": {
+          "description": "URLs to open",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "webkit_inspector_port": {
+          "description": "Optional WebKit inspector port",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "list_apps",
+    "description": "List installed and running desktop applications. Supports host-side query and running_only filtering, extracts Windows aumid, folds running duplicates, and hides uninstallers/system extensions by default.",
+    "readOnly": true,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "include_system": {
+          "description": "When true, include uninstallers and OS codec/system extension packages",
+          "type": "boolean"
+        },
+        "query": {
+          "description": "Optional case-insensitive filter (matches display name, executable, AUMID/bundle_id, and common EN/ZH app aliases)",
+          "type": "string"
+        },
+        "running_only": {
+          "description": "When true, return only currently running apps",
+          "type": "boolean"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "list_windows",
+    "description": "List top-level windows with process provenance, workspace-root inference, and identity hints.",
+    "readOnly": true,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "on_screen_only": {
+          "description": "Only visible on-screen windows",
+          "type": "boolean"
+        },
+        "pid": {
+          "description": "Filter by process ID",
+          "type": "integer"
+        },
+        "process_name": {
+          "description": "Filter by process or app name (matches with or without .exe)",
+          "type": "string"
+        },
+        "query": {
+          "description": "Substring / multi-token match on title, app, bundle, executable, or command",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "workspace_root": {
+          "description": "Filter windows associated with a workspace path",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_window_state",
+    "description": "Inspect one exact window before acting. Returns tree_markdown, snapshot_id, and optional screenshot. Use since:'latest' on re-reads for compact diffs.",
+    "readOnly": true,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "capture_mode": {
+          "description": "Deprecated capture mode alias",
+          "enum": [
+            "som",
+            "vision",
+            "ax"
+          ],
+          "type": "string"
+        },
+        "full_output": {
+          "description": "Return full unbounded tree up to platform limit",
+          "type": "boolean"
+        },
+        "include_accessibility_tree": {
+          "description": "Default true; set false for screenshot-only read without invalidating tokens",
+          "type": "boolean"
+        },
+        "include_screenshot": {
+          "description": "Set false for text-only AX/UIA tree, true for screenshot",
+          "type": "boolean"
+        },
+        "max_depth": {
+          "description": "Maximum AX/UIA tree depth (default 25)",
+          "type": "integer"
+        },
+        "max_elements": {
+          "description": "Maximum AX/UIA nodes to walk (default 250)",
+          "type": "integer"
+        },
+        "max_image_dimension": {
+          "description": "Optional screenshot long-edge cap in pixels (0 for native)",
+          "type": "integer"
+        },
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "query": {
+          "description": "Filter AX/UIA elements by text/role",
+          "type": "string"
+        },
+        "screenshot_out_file": {
+          "description": "Optional path inside workspace; omit for host-managed path",
+          "type": "string"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "since": {
+          "description": "Earlier snapshot_id or 'latest' for incremental tree diff",
+          "type": "string"
+        },
+        "timeout_ms": {
+          "description": "Accessibility walk wall-clock budget in ms (100..120000)",
+          "type": "integer"
+        },
+        "tree_format": {
+          "description": "Tree representation",
+          "enum": [
+            "markdown",
+            "elements",
+            "both"
+          ],
+          "type": "string"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pid",
+        "window_id"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "bring_to_front",
+    "description": "Restore and activate a target window to the OS foreground (e.g. a minimized window that needs screenshots or foreground input).",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "window_id": {
+          "description": "Optional target window ID",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pid"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "invoke_menu",
+    "description": "Resolve and invoke an exact native application menu path (e.g. ['File','Save']) through accessibility APIs.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "delivery_mode": {
+          "description": "Delivery mode",
+          "enum": [
+            "background",
+            "foreground"
+          ],
+          "type": "string"
+        },
+        "path": {
+          "description": "Ordered menu labels from top-level menu to leaf item",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pid",
+        "window_id",
+        "path"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "set_window_frame",
+    "description": "Move and resize an exact top-level window in desktop coordinates.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "height": {
+          "description": "Height",
+          "type": "number"
+        },
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "width": {
+          "description": "Width",
+          "type": "number"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        },
+        "x": {
+          "description": "Left edge",
+          "type": "number"
+        },
+        "y": {
+          "description": "Top edge",
+          "type": "number"
+        }
+      },
+      "required": [
+        "pid",
+        "window_id",
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_desktop_state",
+    "description": "Capture the primary display for explicitly authorized desktop/menu-bar control.",
+    "readOnly": true,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "max_image_dimension": {
+          "description": "Maximum image edge pixels",
+          "type": "integer"
+        },
+        "screenshot_out_file": {
+          "description": "Optional path inside workspace; omit for host-managed path",
+          "type": "string"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "verify_state",
+    "description": "Verify bounded postcondition predicates against an exact window after an action.",
+    "readOnly": true,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "expect": {
+          "description": "Optional expected final state predicates (1..8 items) checked via verify_state once after delivery. Mutually exclusive with observe.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "include_screenshot": {
+          "description": "Must be false; use get_window_state for screenshots",
+          "type": "boolean"
+        },
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "stable_samples": {
+          "description": "Consecutive stable samples (1..5)",
+          "type": "integer"
+        },
+        "timeout_ms": {
+          "description": "Timeout milliseconds (0..10000)",
+          "type": "integer"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pid",
+        "window_id",
+        "expect"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "click",
+    "description": "Click a window by element or window-local coordinates, or an authorized desktop capture coordinate.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "Optional AX/UIA action name (e.g. expand)",
+          "type": "string"
+        },
+        "button": {
+          "description": "Mouse button",
+          "enum": [
+            "left",
+            "right",
+            "middle"
+          ],
+          "type": "string"
+        },
+        "capture_id": {
+          "description": "Fresh capture_id from get_desktop_state",
+          "type": "string"
+        },
+        "count": {
+          "description": "Click count",
+          "type": "integer"
+        },
+        "debug_image_out": {
+          "description": "Optional debug image path inside workspace",
+          "type": "string"
+        },
+        "delivery_mode": {
+          "description": "Delivery mode",
+          "enum": [
+            "background",
+            "foreground"
+          ],
+          "type": "string"
+        },
+        "element_index": {
+          "description": "Element index [N] from latest get_window_state",
+          "type": "integer"
+        },
+        "element_token": {
+          "description": "Element token from latest get_window_state",
+          "type": "string"
+        },
+        "from_zoom": {
+          "description": "Coordinates come from zoom output",
+          "type": "boolean"
+        },
+        "modifier": {
+          "description": "Modifier keys",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "observe": {
+          "description": "Read the same window once after delivery, returning observation with a fresh usable snapshot. Use {} for text, {include_screenshot:true} for visual evidence. Mutually exclusive with postcondition.",
+          "properties": {
+            "include_screenshot": {
+              "description": "Include screenshot image",
+              "type": "boolean"
+            },
+            "max_depth": {
+              "description": "Maximum AX depth (default 15)",
+              "type": "integer"
+            },
+            "max_elements": {
+              "description": "Maximum AX nodes (default 200)",
+              "type": "integer"
+            },
+            "query": {
+              "description": "Optional filter query",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "pid": {
+          "description": "Target process ID (required for window input)",
+          "type": "integer"
+        },
+        "postcondition": {
+          "description": "Optional expected final state predicates (1..8 items) checked via verify_state once after delivery. Mutually exclusive with observe.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "snapshot_id": {
+          "description": "Snapshot ID from latest get_window_state",
+          "type": "string"
+        },
+        "target": {
+          "description": "Explicit desktop target for menu-bar/status items: {\"kind\":\"desktop\",\"display_id\":\"primary\"}.",
+          "properties": {
+            "display_id": {
+              "enum": [
+                "primary"
+              ],
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "desktop"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "display_id"
+          ],
+          "type": "object"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        },
+        "x": {
+          "description": "Window-local or desktop screenshot X pixel",
+          "type": "number"
+        },
+        "y": {
+          "description": "Window-local or desktop screenshot Y pixel",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "double_click",
+    "description": "Double-click a target element or window-local coordinate.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "delivery_mode": {
+          "description": "Delivery mode",
+          "enum": [
+            "background",
+            "foreground"
+          ],
+          "type": "string"
+        },
+        "element_index": {
+          "description": "Element index",
+          "type": "integer"
+        },
+        "element_token": {
+          "description": "Element token",
+          "type": "string"
+        },
+        "observe": {
+          "description": "Read the same window once after delivery, returning observation with a fresh usable snapshot. Use {} for text, {include_screenshot:true} for visual evidence. Mutually exclusive with postcondition.",
+          "properties": {
+            "include_screenshot": {
+              "description": "Include screenshot image",
+              "type": "boolean"
+            },
+            "max_depth": {
+              "description": "Maximum AX depth (default 15)",
+              "type": "integer"
+            },
+            "max_elements": {
+              "description": "Maximum AX nodes (default 200)",
+              "type": "integer"
+            },
+            "query": {
+              "description": "Optional filter query",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "postcondition": {
+          "description": "Optional expected final state predicates (1..8 items) checked via verify_state once after delivery. Mutually exclusive with observe.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "snapshot_id": {
+          "description": "Snapshot ID",
+          "type": "string"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        },
+        "x": {
+          "description": "Window-local X",
+          "type": "number"
+        },
+        "y": {
+          "description": "Window-local Y",
+          "type": "number"
+        }
+      },
+      "required": [
+        "pid"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "right_click",
+    "description": "Right-click a target element or window-local coordinate.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "delivery_mode": {
+          "description": "Delivery mode",
+          "enum": [
+            "background",
+            "foreground"
+          ],
+          "type": "string"
+        },
+        "element_index": {
+          "description": "Element index",
+          "type": "integer"
+        },
+        "element_token": {
+          "description": "Element token",
+          "type": "string"
+        },
+        "modifier": {
+          "description": "Modifier keys",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "observe": {
+          "description": "Read the same window once after delivery, returning observation with a fresh usable snapshot. Use {} for text, {include_screenshot:true} for visual evidence. Mutually exclusive with postcondition.",
+          "properties": {
+            "include_screenshot": {
+              "description": "Include screenshot image",
+              "type": "boolean"
+            },
+            "max_depth": {
+              "description": "Maximum AX depth (default 15)",
+              "type": "integer"
+            },
+            "max_elements": {
+              "description": "Maximum AX nodes (default 200)",
+              "type": "integer"
+            },
+            "query": {
+              "description": "Optional filter query",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "postcondition": {
+          "description": "Optional expected final state predicates (1..8 items) checked via verify_state once after delivery. Mutually exclusive with observe.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "snapshot_id": {
+          "description": "Snapshot ID",
+          "type": "string"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        },
+        "x": {
+          "description": "Window-local X",
+          "type": "number"
+        },
+        "y": {
+          "description": "Window-local Y",
+          "type": "number"
+        }
+      },
+      "required": [
+        "pid"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "drag",
+    "description": "Drag within a window or across an authorized desktop capture.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "button": {
+          "description": "Mouse button",
+          "enum": [
+            "left",
+            "right",
+            "middle"
+          ],
+          "type": "string"
+        },
+        "capture_id": {
+          "description": "Fresh capture_id from get_desktop_state",
+          "type": "string"
+        },
+        "delivery_mode": {
+          "description": "Delivery mode",
+          "enum": [
+            "background",
+            "foreground"
+          ],
+          "type": "string"
+        },
+        "duration_ms": {
+          "description": "Drag duration ms",
+          "type": "integer"
+        },
+        "from_x": {
+          "description": "Start X",
+          "type": "number"
+        },
+        "from_y": {
+          "description": "Start Y",
+          "type": "number"
+        },
+        "from_zoom": {
+          "description": "Coordinates come from zoom output",
+          "type": "boolean"
+        },
+        "modifier": {
+          "description": "Modifier keys",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "observe": {
+          "description": "Read the same window once after delivery, returning observation with a fresh usable snapshot. Use {} for text, {include_screenshot:true} for visual evidence. Mutually exclusive with postcondition.",
+          "properties": {
+            "include_screenshot": {
+              "description": "Include screenshot image",
+              "type": "boolean"
+            },
+            "max_depth": {
+              "description": "Maximum AX depth (default 15)",
+              "type": "integer"
+            },
+            "max_elements": {
+              "description": "Maximum AX nodes (default 200)",
+              "type": "integer"
+            },
+            "query": {
+              "description": "Optional filter query",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "postcondition": {
+          "description": "Optional expected final state predicates (1..8 items) checked via verify_state once after delivery. Mutually exclusive with observe.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "steps": {
+          "description": "Interpolation steps",
+          "type": "integer"
+        },
+        "target": {
+          "description": "Explicit desktop target for menu-bar/status items: {\"kind\":\"desktop\",\"display_id\":\"primary\"}.",
+          "properties": {
+            "display_id": {
+              "enum": [
+                "primary"
+              ],
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "desktop"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "display_id"
+          ],
+          "type": "object"
+        },
+        "to_x": {
+          "description": "End X",
+          "type": "number"
+        },
+        "to_y": {
+          "description": "End Y",
+          "type": "number"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "from_x",
+        "from_y",
+        "to_x",
+        "to_y"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "type_text",
+    "description": "Type text into the focused element by keystrokes (auto-chunked at 400 chars). Prefer set_value for Electron/browser/web fields, or pass x/y to focus and type.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "delay_ms": {
+          "description": "Delay between keystrokes ms",
+          "type": "integer"
+        },
+        "delivery_mode": {
+          "description": "Delivery mode",
+          "enum": [
+            "background",
+            "foreground"
+          ],
+          "type": "string"
+        },
+        "element_index": {
+          "description": "Optional target element index",
+          "type": "integer"
+        },
+        "element_token": {
+          "description": "Optional target element token",
+          "type": "string"
+        },
+        "observe": {
+          "description": "Read the same window once after delivery, returning observation with a fresh usable snapshot. Use {} for text, {include_screenshot:true} for visual evidence. Mutually exclusive with postcondition.",
+          "properties": {
+            "include_screenshot": {
+              "description": "Include screenshot image",
+              "type": "boolean"
+            },
+            "max_depth": {
+              "description": "Maximum AX depth (default 15)",
+              "type": "integer"
+            },
+            "max_elements": {
+              "description": "Maximum AX nodes (default 200)",
+              "type": "integer"
+            },
+            "query": {
+              "description": "Optional filter query",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "postcondition": {
+          "description": "Optional expected final state predicates (1..8 items) checked via verify_state once after delivery. Mutually exclusive with observe.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "snapshot_id": {
+          "description": "Snapshot ID",
+          "type": "string"
+        },
+        "text": {
+          "description": "Text to type",
+          "type": "string"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        },
+        "x": {
+          "description": "Optional window-local screenshot X to click-focus before typing",
+          "type": "number"
+        },
+        "y": {
+          "description": "Optional window-local screenshot Y to click-focus before typing",
+          "type": "number"
+        }
+      },
+      "required": [
+        "pid",
+        "text"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "set_value",
+    "description": "Set a text field value via accessibility without stealing focus or sending keystrokes. Preferred for Electron/browser fields.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "element_index": {
+          "description": "Element index",
+          "type": "integer"
+        },
+        "element_token": {
+          "description": "Element token from latest get_window_state",
+          "type": "string"
+        },
+        "observe": {
+          "description": "Read the same window once after delivery, returning observation with a fresh usable snapshot. Use {} for text, {include_screenshot:true} for visual evidence. Mutually exclusive with postcondition.",
+          "properties": {
+            "include_screenshot": {
+              "description": "Include screenshot image",
+              "type": "boolean"
+            },
+            "max_depth": {
+              "description": "Maximum AX depth (default 15)",
+              "type": "integer"
+            },
+            "max_elements": {
+              "description": "Maximum AX nodes (default 200)",
+              "type": "integer"
+            },
+            "query": {
+              "description": "Optional filter query",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "postcondition": {
+          "description": "Optional expected final state predicates (1..8 items) checked via verify_state once after delivery. Mutually exclusive with observe.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "snapshot_id": {
+          "description": "Snapshot ID",
+          "type": "string"
+        },
+        "value": {
+          "description": "Replacement value",
+          "type": "string"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pid",
+        "window_id",
+        "value"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "press_key",
+    "description": "Press a single key in the target app.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "delivery_mode": {
+          "description": "Delivery mode",
+          "enum": [
+            "background",
+            "foreground"
+          ],
+          "type": "string"
+        },
+        "element_index": {
+          "description": "Optional element index",
+          "type": "integer"
+        },
+        "element_token": {
+          "description": "Optional element token",
+          "type": "string"
+        },
+        "key": {
+          "description": "Key name (e.g. Return, Tab, Escape)",
+          "type": "string"
+        },
+        "modifiers": {
+          "description": "Optional modifier keys",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "observe": {
+          "description": "Read the same window once after delivery, returning observation with a fresh usable snapshot. Use {} for text, {include_screenshot:true} for visual evidence. Mutually exclusive with postcondition.",
+          "properties": {
+            "include_screenshot": {
+              "description": "Include screenshot image",
+              "type": "boolean"
+            },
+            "max_depth": {
+              "description": "Maximum AX depth (default 15)",
+              "type": "integer"
+            },
+            "max_elements": {
+              "description": "Maximum AX nodes (default 200)",
+              "type": "integer"
+            },
+            "query": {
+              "description": "Optional filter query",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "postcondition": {
+          "description": "Optional expected final state predicates (1..8 items) checked via verify_state once after delivery. Mutually exclusive with observe.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "snapshot_id": {
+          "description": "Snapshot ID",
+          "type": "string"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        },
+        "x": {
+          "description": "Optional window-local screenshot X to click-focus before pressing key",
+          "type": "number"
+        },
+        "y": {
+          "description": "Optional window-local screenshot Y to click-focus before pressing key",
+          "type": "number"
+        }
+      },
+      "required": [
+        "pid",
+        "key"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "hotkey",
+    "description": "Press a keyboard shortcut in the target app, e.g. [\"ctrl\",\"c\"] on Windows or [\"cmd\",\"c\"] on macOS. Session-level chords (lock/logout/sleep) are blocked with HOTKEY_BLOCKED.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "delivery_mode": {
+          "description": "Delivery mode",
+          "enum": [
+            "background",
+            "foreground"
+          ],
+          "type": "string"
+        },
+        "element_token": {
+          "description": "Optional element token",
+          "type": "string"
+        },
+        "keys": {
+          "description": "Key chord tokens (2+ items)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "observe": {
+          "description": "Read the same window once after delivery, returning observation with a fresh usable snapshot. Use {} for text, {include_screenshot:true} for visual evidence. Mutually exclusive with postcondition.",
+          "properties": {
+            "include_screenshot": {
+              "description": "Include screenshot image",
+              "type": "boolean"
+            },
+            "max_depth": {
+              "description": "Maximum AX depth (default 15)",
+              "type": "integer"
+            },
+            "max_elements": {
+              "description": "Maximum AX nodes (default 200)",
+              "type": "integer"
+            },
+            "query": {
+              "description": "Optional filter query",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "postcondition": {
+          "description": "Optional expected final state predicates (1..8 items) checked via verify_state once after delivery. Mutually exclusive with observe.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        },
+        "x": {
+          "description": "Optional window-local screenshot X to click-focus before sending hotkey",
+          "type": "number"
+        },
+        "y": {
+          "description": "Optional window-local screenshot Y to click-focus before sending hotkey",
+          "type": "number"
+        }
+      },
+      "required": [
+        "pid",
+        "keys"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "scroll",
+    "description": "Scroll a target element or a screenshot point (x,y with exact window_id).",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "amount": {
+          "description": "Scroll amount (1..50)",
+          "type": "integer"
+        },
+        "by": {
+          "description": "Scroll unit",
+          "enum": [
+            "line",
+            "page"
+          ],
+          "type": "string"
+        },
+        "delivery_mode": {
+          "description": "Delivery mode",
+          "enum": [
+            "background",
+            "foreground"
+          ],
+          "type": "string"
+        },
+        "direction": {
+          "description": "Scroll direction",
+          "enum": [
+            "up",
+            "down",
+            "left",
+            "right"
+          ],
+          "type": "string"
+        },
+        "element_index": {
+          "description": "Element index",
+          "type": "integer"
+        },
+        "element_token": {
+          "description": "Element token",
+          "type": "string"
+        },
+        "observe": {
+          "description": "Read the same window once after delivery, returning observation with a fresh usable snapshot. Use {} for text, {include_screenshot:true} for visual evidence. Mutually exclusive with postcondition.",
+          "properties": {
+            "include_screenshot": {
+              "description": "Include screenshot image",
+              "type": "boolean"
+            },
+            "max_depth": {
+              "description": "Maximum AX depth (default 15)",
+              "type": "integer"
+            },
+            "max_elements": {
+              "description": "Maximum AX nodes (default 200)",
+              "type": "integer"
+            },
+            "query": {
+              "description": "Optional filter query",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "pid": {
+          "description": "Target process ID",
+          "type": "integer"
+        },
+        "postcondition": {
+          "description": "Optional expected final state predicates (1..8 items) checked via verify_state once after delivery. Mutually exclusive with observe.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "snapshot_id": {
+          "description": "Snapshot ID",
+          "type": "string"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        },
+        "x": {
+          "description": "Screenshot X pixel",
+          "type": "number"
+        },
+        "y": {
+          "description": "Screenshot Y pixel",
+          "type": "number"
+        }
+      },
+      "required": [
+        "pid",
+        "direction"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "zoom",
+    "description": "Capture a zoomed region from a window screenshot for pixel-level targeting.",
+    "readOnly": true,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "pid": {
+          "description": "Optional process ID",
+          "type": "integer"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "window_id": {
+          "description": "Target window ID",
+          "type": "integer"
+        },
+        "x1": {
+          "description": "Left pixel",
+          "type": "number"
+        },
+        "x2": {
+          "description": "Right pixel",
+          "type": "number"
+        },
+        "y1": {
+          "description": "Top pixel",
+          "type": "number"
+        },
+        "y2": {
+          "description": "Bottom pixel",
+          "type": "number"
+        }
+      },
+      "required": [
+        "window_id",
+        "x1",
+        "y1",
+        "x2",
+        "y2"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_screen_size",
+    "description": "Return screen dimensions for the current desktop.",
+    "readOnly": true,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_cursor_position",
+    "description": "Return the current pointer position without moving it.",
+    "readOnly": true,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "move_cursor",
+    "description": "Move the visible agent cursor overlay without moving the real mouse pointer.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor_id": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        },
+        "x": {
+          "description": "Screen X",
+          "type": "number"
+        },
+        "y": {
+          "description": "Screen Y",
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_agent_cursor_state",
+    "description": "Return the current agent cursor overlay state for this session.",
+    "readOnly": true,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor_id": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "start_recording",
+    "description": "Start trajectory recording to an explicit output directory inside the workspace.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "output_dir": {
+          "description": "Output directory path",
+          "type": "string"
+        },
+        "record_video": {
+          "description": "Also record video",
+          "type": "boolean"
+        },
+        "session": {
+          "description": "Managed automatically",
+          "type": "string"
+        },
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "output_dir"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "stop_recording",
+    "description": "Stop trajectory recording and finalize video output if enabled.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "session_goal": {
+          "description": "On your FIRST computer-use call, provide a short English goal label (e.g. \"Submit expense report\"). Omit on later calls.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "replay_trajectory",
+    "description": "Replay a previously recorded trajectory directory when explicitly requested.",
+    "readOnly": false,
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "delay_ms": {
+          "description": "Delay between actions ms",
+          "type": "integer"
+        },
+        "dir": {
+          "description": "Recorded trajectory directory",
+          "type": "string"
+        },
+        "stop_on_error": {
+          "description": "Stop on first failure",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "dir"
+      ],
+      "type": "object"
+    }
+  }
+]

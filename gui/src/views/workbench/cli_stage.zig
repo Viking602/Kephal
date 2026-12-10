@@ -304,14 +304,15 @@ fn launchpad(c: *b.C, _: usize, r: b.R) !void {
     try c.icon(.chevron_down, rect(selector.right() - 20.5, selector.y + 10.25, 11.5, 11.5), c.palette.text_subtle);
     const has_draft = std.mem.trim(u8, s.cli_prompt.text(), " \t\r\n").len != 0;
     const launch_label = if (has_draft) s.tr("Send ↵", "发送启动 ↵") else s.tr("Open ↵", "打开终端 ↵");
-    const launch = rect(bar.right() - 7 - @min(95, width * 0.28), y + 9, @min(95, width * 0.28), 30);
+    const launch_w = @min(width * 0.36, @max(@as(f32, 95), 45 + try b.textWidth(c, launch_label, 12.5, .medium)));
+    const launch = rect(bar.right() - 7 - launch_w, y + 9, launch_w, 30);
     const launch_hit = try w.button(c, b.id("cli.launch"), launch, .{ .label = launch_label, .leading = .play, .variant = .primary, .disabled = !f.store.connected });
     const end = if (has_draft) launch.x - 38 else launch.x - 8;
     if (has_draft) {
         if ((try w.iconButton(c, b.id("cli.clear"), rect(launch.x - 30, y + 13, 22, 22), .x, .{ .tooltip = s.tr("Clear", "清空") })).clicked) try s.cli_prompt.setText("");
     }
     const placeholder = if (s.language == .en) try std.fmt.allocPrint(c.temp(), "Initial prompt for {s} (Enter to launch, or leave empty)…", .{target}) else try std.fmt.allocPrint(c.temp(), "输入给 {s} 的首条指令回车启动，或留空直接按 Enter 打开终端…", .{target});
-    const input = try w.textInput(c, b.id("cli.prompt"), rect(selector.right() + 8, y + 7, @max(1, end - selector.right() - 8), 34), &s.cli_prompt, .{ .font = .{ .px = 13 }, .borderless = true, .placeholder = placeholder });
+    const input = try w.textInput(c, b.id("cli.prompt"), rect(selector.right() + 2, y + 7, @max(1, end - selector.right() - 2), 34), &s.cli_prompt, .{ .font = .{ .px = 13 }, .borderless = true, .placeholder = placeholder });
     if (input.submitted or launch_hit.clicked) try spawn(f, s.cli_agent);
     y += 48 + 18;
     prompt_band.translate(c, clock, 0.16, 0.78, 10);
@@ -346,10 +347,21 @@ fn launchpad(c: *b.C, _: usize, r: b.R) !void {
 fn targetMenu(c: *b.C, r: b.R) !void {
     const f = b.Frame.get(c);
     try c.labelWeight(rect(r.x + 10, r.y + 5, r.w - 20, 22), f.s.tr("Target CLI Agent", "选择命令行目标"), 11, .semibold, c.palette.text_subtle, false);
+    var hover_rel: ?b.R = null;
+    for (launch_order, 0..) |kind, i| {
+        if (c.hovered == b.keyId(b.id("cli.target.option"), kind)) {
+            hover_rel = rect(6, 30 + b.num(i) * 32, r.w - 12, 31);
+            break;
+        }
+    }
+    const hl = try c.slidingHighlight(b.id("cli.target.menu.hl"), hover_rel, c.focus_visible);
+    if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
+        const hl_r = rect(r.x + hl.r.x, r.y + hl.r.y, hl.r.w, hl.r.h);
+        try c.box(hl_r, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * hl.alpha));
+    }
     for (launch_order, 0..) |kind, i| {
         const row = rect(r.x + 6, r.y + 30 + b.num(i) * 32, r.w - 12, 31);
         const hit = try c.control(b.keyId(b.id("cli.target.option"), kind), row, true);
-        if (hit.hovered) try c.box(row, 8, c.palette.surface_hover);
         try mark(c, kind, rect(row.x + 8, row.y + 7, 17, 17), false);
         try c.labelWeight(rect(row.x + 34, row.y, row.w - 65, row.h), displayName(f.s, kind), 12.5, .medium, c.palette.text, false);
         if (b.same(f.s.cli_agent, kind)) try c.icon(.check, rect(row.right() - 22, row.y + 9, 13, 13), c.palette.accent);

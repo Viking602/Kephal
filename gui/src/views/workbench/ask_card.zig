@@ -379,40 +379,58 @@ fn choice(f: *b.Frame, r: b.R, key: u64, label: []const u8, description: []const
 // Match the credential editor used by settings. Secret answers only paint dots.
 fn secretInput(c: *b.C, key: u64, r: b.R, editor: *Editor, placeholder: []const u8) !void {
     try c.region(key, r, true, .text);
+    var had_interaction = false;
     for (c.events.items) |event| if (event.target == key) switch (event.input) {
-        .down => editor.moveDocEnd(false),
+        .down => {
+            had_interaction = true;
+            editor.moveDocEnd(false);
+        },
         .text => |bytes| if (editor.composition() == null) {
+            had_interaction = true;
             try editor.insertText(bytes);
         },
-        .preedit => |ime| try editor.imeUpdate(ime.bytes, ime.caret),
-        .commit => |bytes| try editor.imeCommit(bytes),
+        .preedit => |ime| {
+            had_interaction = true;
+            try editor.imeUpdate(ime.bytes, ime.caret);
+        },
+        .commit => |bytes| {
+            had_interaction = true;
+            try editor.imeCommit(bytes);
+        },
         .blur, .cancel_ime => editor.imeCancel(),
-        .key => |k| switch (k.code) {
-            .a => if (k.mods.primary()) {
-                editor.selectAll();
-            },
-            .v => if (k.mods.primary()) {
-                const paste = if (c.clipboard) |cb| try cb.read(cb.context, c.a) else if (c.window) |window| try window.clipboardRead(c.a) else null;
-                if (paste) |value| {
-                    defer c.a.free(value);
-                    try editor.paste(value);
-                }
-            },
-            .left => editor.moveLeft(k.mods.shift),
-            .right => editor.moveRight(k.mods.shift),
-            .home => editor.moveDocStart(k.mods.shift),
-            .end => editor.moveDocEnd(k.mods.shift),
-            .backspace => try editor.backspace(),
-            .delete => try editor.deleteForward(),
-            .escape => editor.imeCancel(),
-            else => {},
+        .key => |k| {
+            had_interaction = true;
+            switch (k.code) {
+                .a => if (k.mods.primary()) {
+                    editor.selectAll();
+                },
+                .v => if (k.mods.primary()) {
+                    const paste = if (c.clipboard) |cb| try cb.read(cb.context, c.a) else if (c.window) |window| try window.clipboardRead(c.a) else null;
+                    if (paste) |value| {
+                        defer c.a.free(value);
+                        try editor.paste(value);
+                    }
+                },
+                .left => editor.moveLeft(k.mods.shift),
+                .right => editor.moveRight(k.mods.shift),
+                .home => editor.moveDocStart(k.mods.shift),
+                .end => editor.moveDocEnd(k.mods.shift),
+                .backspace => try editor.backspace(),
+                .delete => try editor.deleteForward(),
+                .escape => editor.imeCancel(),
+                else => {},
+            }
         },
         else => {},
     };
     const focused = c.layout.focused == key;
     if (!focused) editor.imeCancel();
-    try c.border(r, 8, c.palette.surface, if (focused) c.palette.focus else c.palette.border, 1);
-    const inner = r.inset(.symmetric(9, 4));
+    const show_caret = try c.caretBlink(key, focused, editor.caret, had_interaction, editor.composition() != null);
+    try c.border(r, 8, if (c.hovered == key) c.palette.surface_hover else c.palette.surface, if (focused) c.palette.accent else c.palette.border, 1);
+    const inner = r.inset(.symmetric(9, 1));
+    if (inner.isEmpty()) return;
+    try c.scene.pushClip(c.pixels(inner), 0);
+    defer c.scene.popClip() catch unreachable;
     const count = try std.unicode.utf8CountCodepoints(editor.text());
     const before = try std.unicode.utf8CountCodepoints(editor.text()[0..editor.caret]);
     const capacity: usize = @intFromFloat(@max(0, (inner.w - 2) / 9));
@@ -420,9 +438,13 @@ fn secretInput(c: *b.C, key: u64, r: b.R, editor: *Editor, placeholder: []const 
     if (count == 0) try c.label(inner, placeholder, 13, c.palette.text_subtle, false);
     for (0..@min(capacity, count - offset)) |i| try c.box(rect(inner.x + 2 + b.num(i) * 9, r.y + r.h / 2 - 2.5, 5, 5), 2.5, c.palette.text);
     if (focused) {
-        const caret = rect(inner.x + b.num(before - offset) * 9, r.y + 7, 1, r.h - 14);
-        try c.box(caret, 0, c.palette.accent);
+        const caret_h = @min(@max(12, r.h - 12), 18);
+        const caret_w = @max(1, @round(1.5 * c.scale)) / c.scale;
+        const caret = rect(inner.x + b.num(before - offset) * 9, r.y + (r.h - caret_h) / 2, caret_w, caret_h);
         c.caret_screen_rect = c.pixels(caret);
+        if (show_caret and (editor.composition() != null or !editor.hasSelection())) {
+            try c.box(caret, 0, c.palette.accent);
+        }
     }
 }
 

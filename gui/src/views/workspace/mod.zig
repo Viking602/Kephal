@@ -483,12 +483,15 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
         const id = w.childId(launcher_menu_id, index);
         const row = w.rect(x, y + ui.scene.number(index) * 54, width, 54);
         if ((c.hovered == id or (c.focus_visible and c.layout.focused == id)) and !row.intersect(r).isEmpty()) {
-            hover_rect = row;
+            hover_rect = w.rect(0, ui.scene.number(index) * 54, width, 54);
             break;
         }
     }
     const highlight = try c.slidingHighlight(w.childId(launcher_menu_id, 99), hover_rect, c.focus_visible);
-    if (highlight.alpha > 0) try c.box(highlight.r, 11, ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * highlight.alpha));
+    if (highlight.alpha > 0) {
+        const hl_r = w.rect(x + highlight.r.x, y + highlight.r.y, highlight.r.w, highlight.r.h);
+        try c.box(hl_r, 11, ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * highlight.alpha));
+    }
     for (entries, 0..) |entry, i| {
         const row = w.rect(x, y, width, 54);
         y += 54;
@@ -597,6 +600,7 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
     s.dock_max_scroll = @max(0, pos - 4 - track.w);
     s.dock_scroll = std.math.clamp(s.dock_scroll, 0, s.dock_max_scroll);
     pos = 0;
+    const track_first = c.scene.items.items.len;
     for (s.panels.items, measured_tabs, 0..) |key, layout, index| {
         const active = !s.launcher_open and std.meta.eql(key, selected);
         const tile = w.rect(track.x + pos - s.dock_scroll, track.y + 2, layout.width, 28);
@@ -616,8 +620,7 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
             selectPanel(c, s, s.panels.items[next]);
         };
         if (tile.intersect(track).isEmpty()) continue;
-        if (active or hit.hovered) try c.box(tile, 7, if (active) c.palette.sidebar_row_selected else c.palette.surface_hover);
-        if (active) try c.box(w.rect(tile.x, tile.bottom() - 1, tile.w, 1), 0.5, ui.theme.withAlpha(c.palette.accent, 0.65));
+        if (!active and hit.hovered) try c.box(tile, 7, c.palette.surface_hover);
         const icon = w.rect(tile.x + 7, tile.y + 7.75, 12.5, 12.5);
         if (browser) |record| try browser_view.paintFavicon(c, &s.browser, record, icon) else try c.icon(layout.entry.icon, icon, if (active) c.palette.accent else c.palette.icon_muted);
         const pin_w: f32 = if (browser != null and browser.?.pinned) 16 else 0;
@@ -629,6 +632,26 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
         const ch = try c.control(if (browser != null) browser_view.closeId(key.browser_id) else w.childId(id, 99), cr, true);
         if (active or hit.hovered or ch.hovered) try c.icon(.x, cr.inset(.all(5)), c.palette.icon_muted);
         if (ch.clicked) close = index;
+    }
+    if (!s.launcher_open) {
+        const cur_sel = activePanel(s);
+        var tab_x: f32 = 0;
+        for (s.panels.items, measured_tabs) |key, layout| {
+            if (std.meta.eql(key, cur_sel)) {
+                var pill = try c.elasticPillFor(std.hash.Wyhash.hash(0, "ws.dock.pill"), dockTabId(cur_sel), w.rect(tab_x, 2, layout.width, 28), true, 0.08, c.focus_visible);
+                pill.x += track.x - s.dock_scroll;
+                pill.y += track.y;
+                if (!pill.intersect(track).isEmpty()) {
+                    const before_pill = c.scene.items.items.len;
+                    try c.box(pill, 7, c.palette.sidebar_row_selected);
+                    try c.box(w.rect(pill.x, pill.bottom() - 1, pill.w, 1), 0.5, ui.theme.withAlpha(c.palette.accent, 0.65));
+                    const slice = c.scene.items.items[track_first..];
+                    std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - track_first);
+                }
+                break;
+            }
+            tab_x += layout.width + 4;
+        }
     }
     if (close) |idx| {
         const key = s.panels.orderedRemove(idx);

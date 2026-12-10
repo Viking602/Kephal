@@ -1,0 +1,18 @@
+pub const frame = @import("frame.zig");
+pub const json_raw = @import("json_raw.zig");
+pub const protocol = @import("protocol.zig");
+pub const shm_ring = @import("shm_ring.zig");
+pub const transport = @import("transport.zig");
+pub const transport_unix = @import("transport_unix.zig");
+pub const transport_win = @import("transport_win.zig");
+pub const gui_store_v2 = @import("gui_store_v2.zig");
+
+test {
+    _ = frame;
+    _ = json_raw;
+    _ = protocol;
+    _ = shm_ring;
+    _ = transport;
+    _ = transport_unix;
+    _ = gui_store_v2;
+}

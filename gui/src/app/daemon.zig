@@ -45,10 +45,19 @@ pub fn resolveDefaultDataDir(a: Allocator) ![]u8 {
     return resolveDataDir(a, io, env);
 }
 
-fn reachable(client: ipc.Client, a: Allocator) anyerror!void {
-    const pong = try client.typed(p.ConnectInfo, a, "ping", "", null, 600);
-    defer pong.deinit();
+fn queryInfo(client: ipc.Client, a: Allocator, timeout_ms: u32) anyerror!std.json.Parsed(p.ConnectInfo) {
+    const pong = try client.typed(p.ConnectInfo, a, "ping", "", null, timeout_ms);
+    errdefer pong.deinit();
     if (!std.mem.eql(u8, pong.value.Backend, "kephal")) return error.UnexpectedBackend;
+    return pong;
+}
+
+pub fn isIdle(info: p.ConnectInfo) bool {
+    return std.mem.eql(u8, info.Backend, "kephal") and
+        info.ActiveJobs == 0 and
+        info.ActiveRuns == 0 and
+        info.ActiveDAGRuns == 0 and
+        info.ActiveTerminals == 0;
 }
 
 fn reap(child: std.process.Child) void {
@@ -56,8 +65,15 @@ fn reap(child: std.process.Child) void {
     _ = owned.wait(std.Io.Threaded.global_single_threaded.io()) catch {};
 }
 
-/// GUI semantics: reuse a live daemon, including an older build. Start only the specified executable.
+/// GUI semantics: reuse a live daemon, or start the specified executable when absent.
 pub fn ensureDaemon(a: Allocator, exe_path: []const u8, data_dir: []const u8) !void {
+    return ensureDaemonWithBuild(a, exe_path, data_dir, "");
+}
+
+/// Like `ensureDaemon`, except when `expected_build_id` is newer than a running daemon that
+/// currently has no active runs/DAG runs/terminals, it automatically restarts the idle daemon
+/// onto `exe_path` so the user never sees a stale-backend alert on startup.
+pub fn ensureDaemonWithBuild(a: Allocator, exe_path: []const u8, data_dir: []const u8, expected_build_id: []const u8) !void {
     if (data_dir.len == 0 or exe_path.len == 0) return error.InvalidArgument;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -67,7 +83,32 @@ pub fn ensureDaemon(a: Allocator, exe_path: []const u8, data_dir: []const u8) !v
     const dir = try std.fs.path.resolveAlloc(a, &.{ cwd, data_dir });
     defer a.free(dir);
     const client: ipc.Client = .{ .io = io, .data_dir = dir };
-    if (reachable(client, a)) return else |err| switch (err) {
+    if (queryInfo(client, a, 600)) |pong| {
+        const should_replace = expected_build_id.len > 0 and
+            @import("store.zig").isOlderBuild(pong.value.BuildID, expected_build_id) and
+            isIdle(pong.value);
+        pong.deinit();
+        if (!should_replace) return;
+
+        // Gracefully shut down the idle outdated daemon before launching the newer binary.
+        if (client.typed(bool, a, "shutdown", "", null, 1500)) |stopped| {
+            stopped.deinit();
+            const wait_end = std.Io.Clock.awake.now(io).toMilliseconds() + 4000;
+            var exited = false;
+            while (std.Io.Clock.awake.now(io).toMilliseconds() < wait_end) {
+                if (queryInfo(client, a, 250)) |still| {
+                    still.deinit();
+                } else |_| {
+                    exited = true;
+                    break;
+                }
+                io.sleep(.fromMilliseconds(25), .awake) catch break;
+            }
+            if (!exited) return; // Fall back to keeping the live daemon rather than failing startup.
+        } else |_| {
+            return;
+        }
+    } else |err| switch (err) {
         error.DaemonUnavailable, error.FileNotFound, error.ConnectionRefused => {},
         else => return err,
     }
@@ -86,10 +127,43 @@ pub fn ensureDaemon(a: Allocator, exe_path: []const u8, data_dir: []const u8) !v
     }
     const until = std.Io.Clock.awake.now(io).toMilliseconds() + 8000;
     while (std.Io.Clock.awake.now(io).toMilliseconds() < until) {
-        if (reachable(client, a)) return else |_| {}
-        try io.sleep(.fromMilliseconds(50), .awake);
+        if (queryInfo(client, a, 600)) |pong| {
+            pong.deinit();
+            return;
+        } else |_| {}
+        try io.sleep(.fromMilliseconds(25), .awake);
     }
     return error.DaemonStartTimeout;
+}
+
+/// Called on GUI exit after closing this GUI's own event/terminal connections.
+/// Shuts down the daemon cleanly iff it has zero active jobs/runs/DAG runs/terminals
+/// and no other attached client (`Clients <= 1`, where 1 is our own `ping` probe).
+pub fn shutdownIfIdle(a: Allocator, io: std.Io, data_dir: []const u8) bool {
+    if (data_dir.len == 0) return false;
+    const cwd = std.process.currentPathAlloc(io, a) catch return false;
+    defer a.free(cwd);
+    const dir = std.fs.path.resolveAlloc(a, &.{ cwd, data_dir }) catch return false;
+    defer a.free(dir);
+    const client: ipc.Client = .{ .io = io, .data_dir = dir };
+
+    // Allow a brief grace window for our own just-closed event-poll connection to decrement `Clients`.
+    for (0..6) |attempt| {
+        const pong = queryInfo(client, a, 500) catch return false;
+        const idle = isIdle(pong.value);
+        const clients = pong.value.Clients;
+        pong.deinit();
+        if (!idle) return false;
+        if (clients <= 1) {
+            if (client.typed(bool, a, "shutdown", "", null, 1000)) |res| {
+                const ok = res.value;
+                res.deinit();
+                return ok;
+            } else |_| return false;
+        }
+        if (attempt < 5) io.sleep(.fromMilliseconds(25), .awake) catch return false;
+    }
+    return false;
 }
 
 /// Starts a background process and returns its owned handle to the caller.

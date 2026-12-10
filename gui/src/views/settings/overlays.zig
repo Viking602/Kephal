@@ -211,9 +211,9 @@ fn pickerImportTab(f: *m.Frame, inner: w.Rect, top: f32) !void {
     try c.labelWeight(rect(inner.x, top, inner.w, 20), s.local("Local folder path", "本地目录路径"), 12.5, .semibold, c.palette.text_muted, false);
     const up_w: f32 = 44;
     const browse_w: f32 = 96;
-    const inp_r = rect(inner.x, top + 24, @max(80, inner.w - up_w - browse_w - 12), 34);
+    const inp_r = rect(inner.x, top + 24, @max(80, inner.w - up_w - browse_w - 12), 32);
     const inp = try w.textInput(c, path_key, inp_r, path_ed, .{ .placeholder = "/path/to/project", .font = .{ .px = 12.5, .mono = true } });
-    if (try l.glassButton(c, m.id("picker.import.up"), rect(inp_r.right() + 6, top + 27, up_w, 28), "..", .arrow_up, true)) {
+    if (try l.glassButton(c, m.id("picker.import.up"), rect(inp_r.right() + 6, top + 24, up_w, 32), "..", .arrow_up, true)) {
         if (std.fs.path.dirname(path_ed.text())) |parent_dir| {
             // setText replaces its backing buffer, so own the substring first.
             try path_ed.setText(try c.temp().dupe(u8, parent_dir));
@@ -221,7 +221,7 @@ fn pickerImportTab(f: *m.Frame, inner: w.Rect, top: f32) !void {
         s.picker_dir_scroll.offset = 0;
         c.requestFrame();
     }
-    if (try l.glassButton(c, m.id("picker.import.browse"), rect(inner.right() - browse_w, top + 27, browse_w, 28), s.local("Browse…", "浏览…"), .folder_open, true)) {
+    if (try l.glassButton(c, m.id("picker.import.browse"), rect(inner.right() - browse_w, top + 24, browse_w, 32), s.local("Browse…", "浏览…"), .folder_open, true)) {
         try f.emit(.project_import);
         s.picker.open = false;
         return;
@@ -285,12 +285,12 @@ fn pickerCreateTab(f: *m.Frame, inner: w.Rect, top: f32) !void {
     if (c.layer.trap != null and c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = name_key;
 
     try c.labelWeight(rect(inner.x, top, inner.w, 20), s.local("Project name", "项目名称"), 12.5, .semibold, c.palette.text_muted, false);
-    const name_in = try w.textInput(c, name_key, rect(inner.x, top + 24, inner.w, 36), name_ed, .{ .placeholder = "my-new-project" });
+    const name_in = try w.textInput(c, name_key, rect(inner.x, top + 24, inner.w, 32), name_ed, .{ .placeholder = "my-new-project" });
 
-    try c.labelWeight(rect(inner.x, top + 72, inner.w, 20), s.local("Parent directory", "父级目录"), 12.5, .semibold, c.palette.text_muted, false);
+    try c.labelWeight(rect(inner.x, top + 70, inner.w, 20), s.local("Parent directory", "父级目录"), 12.5, .semibold, c.palette.text_muted, false);
     const browse_w: f32 = 104;
-    const par_in = try w.textInput(c, parent_key, rect(inner.x, top + 96, @max(80, inner.w - browse_w - 8), 36), parent_ed, .{ .placeholder = "/Users/you/Projects", .font = .{ .px = 12.5, .mono = true } });
-    if (try l.glassButton(c, m.id("picker.create.browse"), rect(inner.right() - browse_w, top + 100, browse_w, 28), s.local("Browse…", "选择目录…"), .folder_open, true)) {
+    const par_in = try w.textInput(c, parent_key, rect(inner.x, top + 94, @max(80, inner.w - browse_w - 8), 32), parent_ed, .{ .placeholder = "/Users/you/Projects", .font = .{ .px = 12.5, .mono = true } });
+    if (try l.glassButton(c, m.id("picker.create.browse"), rect(inner.right() - browse_w, top + 94, browse_w, 32), s.local("Browse…", "选择目录…"), .folder_open, true)) {
         try f.emit(.project_create);
         s.picker.open = false;
         return;
@@ -327,10 +327,10 @@ fn pickerCloneTab(f: *m.Frame, inner: w.Rect, top: f32) !void {
     if (c.layer.trap != null and c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = url_key;
 
     try c.labelWeight(rect(inner.x, top, inner.w, 20), if (github) s.local("GitHub repository", "GitHub 仓库") else s.local("Git repository URL", "Git 仓库地址"), 12.5, .semibold, c.palette.text_muted, false);
-    const url_in = try w.textInput(c, url_key, rect(inner.x, top + 24, inner.w, 36), url_ed, .{ .placeholder = if (github) "owner/repository" else "https://github.com/org/repo.git", .font = .{ .px = 12.5, .mono = true } });
+    const url_in = try w.textInput(c, url_key, rect(inner.x, top + 24, inner.w, 32), url_ed, .{ .placeholder = if (github) "owner/repository" else "https://github.com/org/repo.git", .font = .{ .px = 12.5, .mono = true } });
 
-    try c.labelWeight(rect(inner.x, top + 72, inner.w, 20), s.local("Destination directory (optional)", "目标目录（留空则弹出目录选择器）"), 12.5, .semibold, c.palette.text_muted, false);
-    const dir_in = try w.textInput(c, dir_key, rect(inner.x, top + 96, inner.w, 36), dir_ed, .{ .placeholder = "/Users/you/Projects", .font = .{ .px = 12.5, .mono = true } });
+    try c.labelWeight(rect(inner.x, top + 70, inner.w, 20), s.local("Destination directory (optional)", "目标目录（留空则弹出目录选择器）"), 12.5, .semibold, c.palette.text_muted, false);
+    const dir_in = try w.textInput(c, dir_key, rect(inner.x, top + 94, inner.w, 32), dir_ed, .{ .placeholder = "/Users/you/Projects", .font = .{ .px = 12.5, .mono = true } });
 
     try c.label(rect(inner.x, top + 144, inner.w, 20), s.local("Supports HTTPS and SSH Git URLs.", "支持 HTTPS 与 SSH 协议的 Git 仓库地址。"), 12, c.palette.text_muted, false);
 
@@ -432,7 +432,7 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
     try c.icon(.search, rect(header.x + 14, header.y + (header.h - 15) / 2, 15, 15), c.palette.icon_muted);
     const query = try s.editor(search_id, "", false);
     if (c.layer.trap != null and c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = search_id;
-    const input = try w.textInput(c, search_id, header.inset(.{ .left = 37, .right = 52, .top = 5, .bottom = 5 }), query, .{ .placeholder = if (picker) s.local("Find a project source…", "搜索项目来源…") else s.local("Jump to session or run a command…", "跳转会话或执行命令…"), .borderless = true, .font = .{ .px = 14 } });
+    const input = try w.textInput(c, search_id, header.inset(.{ .left = 31, .right = 52 }), query, .{ .placeholder = if (picker) s.local("Find a project source…", "搜索项目来源…") else s.local("Jump to session or run a command…", "跳转会话或执行命令…"), .borderless = true, .font = .{ .px = 14 } });
     if (input.changed) {
         c.requestFrame();
         state.selected = 0;
@@ -469,10 +469,14 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
         const slide = try l.PageSlide.begin(c, m.id("picker.slide"), 0, 16, 0.22);
         defer slide.finish(c);
         try c.labelWeight(rect(area.x + 8, area.y, area.w - 16, 30), s.local("Sources", "来源"), 12, .medium, c.palette.text_subtle, false);
+        const src_first = c.scene.items.items.len;
+        var src_hl_rel: ?w.Rect = null;
         for (items, 0..) |item, i| {
             const row = rect(area.x, area.y + 30 + l.num(i) * 54, area.w, 52);
             const hit = try c.control(w.childId(m.id("picker.tabs"), item.page), row, true);
-            if (hit.hovered or i == state.selected) try c.box(row, 8, c.palette.surface_hover);
+            if (hit.hovered or (src_hl_rel == null and i == state.selected)) {
+                src_hl_rel = rect(0, 30 + l.num(i) * 54, area.w, 52);
+            }
             const tile = rect(row.x + 8, row.y + 11, 30, 30);
             try c.box(tile, 8, c.palette.accent_surface);
             if (item.page == 4) try c.brandSlug("github", l.centered(tile, 15, 15), c.palette.text) else try c.icon(item.icon, l.centered(tile, 15, 15), c.palette.accent);
@@ -485,6 +489,14 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
                 c.requestFrame();
                 break;
             }
+        }
+        const src_hl = try c.slidingHighlight(m.id("picker.sources.hl"), src_hl_rel, keyboard or c.focus_visible);
+        if (src_hl.alpha > 0.01 and !src_hl.r.isEmpty()) {
+            const before_hl = c.scene.items.items.len;
+            const hl_r = rect(area.x + src_hl.r.x, area.y + src_hl.r.y, src_hl.r.w, src_hl.r.h);
+            try c.box(hl_r, 8, ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * src_hl.alpha));
+            const slice = c.scene.items.items[src_first..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_hl - src_first);
         }
         return;
     }
@@ -528,6 +540,9 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
     const previous = s.palette_rows;
     const prior_count = s.palette_row_count;
     s.palette_row_count = 0;
+    const rows_first = c.scene.items.items.len;
+    var pal_hl_rel: ?w.Rect = null;
+    var pal_hl_hovered = false;
     for (rows.items, 0..) |item, i| {
         if (i == 0 or std.meta.activeTag(item.action.palette_execute) != std.meta.activeTag(rows.items[i - 1].action.palette_execute)) {
             const group = pane.spacedRow(23, 0);
@@ -551,11 +566,25 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
             s.palette_row_count += 1;
         }
         const hit = try c.control(item.key, row, true);
-        try commandRow(c, item, row, hit.hovered or state.selected == i);
+        if (hit.hovered) {
+            pal_hl_rel = rect(row.x - area.x, row.y - area.y, row.w, row.h);
+            pal_hl_hovered = true;
+        } else if (!pal_hl_hovered and state.selected == i) {
+            pal_hl_rel = rect(row.x - area.x, row.y - area.y, row.w, row.h);
+        }
+        try commandRow(c, item, row, false);
         if (hit.clicked) {
             state.selected = i;
             execute = true;
         }
+    }
+    const pal_hl = try c.slidingHighlight(m.id("palette.rows.hl"), pal_hl_rel, keyboard or c.focus_visible);
+    if (pal_hl.alpha > 0.01 and !pal_hl.r.isEmpty()) {
+        const before_hl = c.scene.items.items.len;
+        const hl_r = rect(area.x + pal_hl.r.x, area.y + pal_hl.r.y, pal_hl.r.w, pal_hl.r.h);
+        try c.box(hl_r, 8, ui.theme.withAlpha(c.palette.accent_surface, c.palette.accent_surface[3] * pal_hl.alpha));
+        const slice = c.scene.items.items[rows_first..];
+        std.mem.rotate(@TypeOf(slice[0]), slice, before_hl - rows_first);
     }
     try pane.finish();
     if (execute) {

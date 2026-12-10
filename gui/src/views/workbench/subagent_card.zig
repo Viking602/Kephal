@@ -451,20 +451,41 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
         .{ .f = .dim, .en = "Dim", .zh = "Dim" },
     };
     var fx = panel.x + 12;
+    var runner_rects: [runner_opts.len]?b.R = @splat(null);
+    var runner_hits: [runner_opts.len]b.w.Interaction = @splat(.{});
+    var runner_active_rect: ?b.R = null;
     for (runner_opts, 0..) |opt, i| {
         const lbl = f.s.tr(opt.en, opt.zh);
         const pw = 16 + try b.textWidth(c, lbl, 11, .medium);
         if (fx + pw > panel.right() - 12) break;
         const pr = rect(fx, y, pw, 22);
-        const active = d.runner_filter == opt.f;
         const hit = try c.control(b.w.childId(b.id("subagent.filter.runner"), i), pr, true);
-        try c.border(pr, 11, if (active) p.accent_surface else if (hit.hovered) p.surface_hover else p.surface, if (active) p.accent else p.border_subtle, 1);
-        try c.labelWeight(pr, lbl, 11, .medium, if (active) p.accent else p.text_muted, true);
         if (hit.clicked) {
             d.runner_filter = opt.f;
             c.requestFrame();
         }
+        runner_rects[i] = pr;
+        runner_hits[i] = hit;
         fx += pw + 4;
+    }
+    for (runner_opts, 0..) |opt, i| {
+        const pr = runner_rects[i] orelse continue;
+        if (d.runner_filter == opt.f) {
+            runner_active_rect = pr;
+        } else {
+            try c.border(pr, 11, if (runner_hits[i].hovered) p.surface_hover else p.surface, p.border_subtle, 1);
+        }
+    }
+    if (runner_active_rect) |sel| {
+        var pill = try c.elasticPillFor(b.id("subagent.filter.runner.pill"), @intFromEnum(d.runner_filter), rect(sel.x - panel.x, sel.y - panel.y, sel.w, sel.h), true, 0.10, c.focus_visible);
+        pill.x += panel.x;
+        pill.y += panel.y;
+        try c.border(pill, 11, p.accent_surface, p.accent, 1);
+    }
+    for (runner_opts, 0..) |opt, i| {
+        const pr = runner_rects[i] orelse continue;
+        const active = d.runner_filter == opt.f;
+        try c.labelWeight(pr, f.s.tr(opt.en, opt.zh), 11, .medium, if (active) p.accent else p.text_muted, true);
     }
 
     // Status filter strip
@@ -476,20 +497,41 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
         .{ .f = .failed, .en = "Failed", .zh = "失败" },
     };
     fx = panel.x + 12;
+    var status_rects: [status_opts.len]?b.R = @splat(null);
+    var status_hits: [status_opts.len]b.w.Interaction = @splat(.{});
+    var status_active_rect: ?b.R = null;
     for (status_opts, 0..) |opt, i| {
         const lbl = f.s.tr(opt.en, opt.zh);
         const pw = 16 + try b.textWidth(c, lbl, 11, .medium);
         if (fx + pw > panel.right() - 12) break;
         const pr = rect(fx, y, pw, 22);
-        const active = d.status_filter == opt.f;
         const hit = try c.control(b.w.childId(b.id("subagent.filter.status"), i), pr, true);
-        try c.border(pr, 11, if (active) p.accent_surface else if (hit.hovered) p.surface_hover else p.surface, if (active) p.accent else p.border_subtle, 1);
-        try c.labelWeight(pr, lbl, 11, .medium, if (active) p.accent else p.text_muted, true);
         if (hit.clicked) {
             d.status_filter = opt.f;
             c.requestFrame();
         }
+        status_rects[i] = pr;
+        status_hits[i] = hit;
         fx += pw + 4;
+    }
+    for (status_opts, 0..) |opt, i| {
+        const pr = status_rects[i] orelse continue;
+        if (d.status_filter == opt.f) {
+            status_active_rect = pr;
+        } else {
+            try c.border(pr, 11, if (status_hits[i].hovered) p.surface_hover else p.surface, p.border_subtle, 1);
+        }
+    }
+    if (status_active_rect) |sel| {
+        var pill = try c.elasticPillFor(b.id("subagent.filter.status.pill"), @intFromEnum(d.status_filter), rect(sel.x - panel.x, sel.y - panel.y, sel.w, sel.h), true, 0.10, c.focus_visible);
+        pill.x += panel.x;
+        pill.y += panel.y;
+        try c.border(pill, 11, p.accent_surface, p.accent, 1);
+    }
+    for (status_opts, 0..) |opt, i| {
+        const pr = status_rects[i] orelse continue;
+        const active = d.status_filter == opt.f;
+        try c.labelWeight(pr, f.s.tr(opt.en, opt.zh), 11, .medium, if (active) p.accent else p.text_muted, true);
     }
 
     y += 28;

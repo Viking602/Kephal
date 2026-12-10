@@ -178,7 +178,10 @@ pub fn pageSegments(c: *C, key: u64, r: Rect, labels: [2][]const u8, icons: ?[2]
         };
     }
     if (next < tiles.len) {
-        const pill_rect = try c.elasticPill(key, tiles[next], true, 0.14, c.focus_visible);
+        const sel = tiles[next];
+        var pill_rect = try c.elasticPillFor(key, next, rect(sel.x - r.x, sel.y - r.y, sel.w, sel.h), true, 0.14, c.focus_visible);
+        pill_rect.x += r.x;
+        pill_rect.y += r.y;
         try w.paintLiquidActivePill(c, pill_rect, pill_rect.h / 2, 1);
     }
     for (tiles, labels, 0..) |tile, label, i| {

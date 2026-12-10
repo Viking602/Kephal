@@ -1,0 +1,14 @@
+.{
+    .name = .kephal_assets,
+    .version = "0.1.0",
+    .fingerprint = 0xbb7f4b70680791e6,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "mod.zig",
+        "providers.json",
+        "cua_schemas.json",
+        "tern_studio.html",
+    },
+}

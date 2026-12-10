@@ -156,6 +156,49 @@ fn badgeToneColor(pal: b.ui.theme.Palette, tone: []const u8) w.Color {
     return pal.text_muted;
 }
 
+fn paintBackendRestartIcon(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
+    const daemon = if (f.store.daemon) |d| d.value else b.p.ConnectInfo{};
+    if (!(f.store.connected and f.store.outdated_version and b.same(daemon.Backend, "kephal"))) return;
+    if (edge.* - 26 - 6 < min_x) return;
+
+    const c = f.c;
+    const s = f.s;
+    const p = c.palette;
+    const idle = daemon.ActiveJobs == 0 and daemon.ActiveRuns == 0 and daemon.ActiveDAGRuns == 0 and f.store.active_runs.len == 0;
+    const r = s.chrome.hit(rect(edge.* - 26, bar_y + 7, 26, 26));
+    const key = if (idle) b.id("restart") else b.id("restart.busy");
+    const v = try c.control(key, r, idle);
+    const hovered = v.hovered or c.hovered == key;
+    const ink = p.warning;
+    const bg = if (idle)
+        b.ui.theme.withAlpha(ink, if (hovered) 0.20 else 0.11)
+    else
+        b.ui.theme.withAlpha(p.surface, if (p.dark) 0.55 else 0.72);
+    const rim = if (idle)
+        b.ui.theme.withAlpha(ink, if (hovered) 0.48 else 0.30)
+    else
+        p.border_subtle;
+    try c.border(r, 8, bg, rim, 1);
+    if (v.focused and c.focus_visible) try c.border(r, 8, .{ 0, 0, 0, 0 }, p.focus, 1.5);
+    try c.icon(.refresh_cw, rect(r.x + (r.w - 14) / 2, r.y + (r.h - 14) / 2, 14, 14), if (idle) ink else p.text_muted);
+
+    // Compact amber notification dot at the top-right corner of the icon button.
+    const dot_r = rect(r.right() - 6.5, r.y + 3, 5.5, 5.5);
+    try c.box(dot_r.inset(.all(-1)), 3.75, if (p.dark) p.panel_opaque else p.surface_raised);
+    try c.box(dot_r, 2.75, ink);
+
+    if (hovered and !v.focused) {
+        const tip = if (idle)
+            s.tr("Newer backend available · Click to restart", "有新版本后端可用 · 点击重启后端")
+        else
+            s.tr("Newer backend available · Restart after active tasks finish", "有新版本后端可用 · 当前任务结束后可重启");
+        const elapsed = c.now - c.hover_since;
+        if (elapsed >= 0.35) try w.tooltip(c, r, tip) else c.scheduleWake(0.35 - elapsed);
+    }
+    if (v.clicked and idle) try f.emit(.restart_daemon);
+    edge.* = r.x - 6;
+}
+
 fn paintUpdaterPill(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
     const upd = f.s.update_state orelse return;
     const job = upd.job;
@@ -459,7 +502,9 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
             rect(track.x + pad_x + segment + gap, tile_y, segment, seg_h),
         };
         const target_tile = tiles[@intFromBool(s.cli_mode)];
-        const pill_r = try c.elasticPill(b.id("cli.slide"), target_tile, true, 0.08, c.focus_visible);
+        var pill_r = try c.elasticPillFor(b.id("cli.slide"), @intFromBool(s.cli_mode), rect(target_tile.x - track.x, target_tile.y - track.y, target_tile.w, target_tile.h), true, 0.08, c.focus_visible);
+        pill_r.x += track.x;
+        pill_r.y += track.y;
         const in_base = s.mode == .chat;
         const thumb_alpha = try c.tween(b.id("cli.slide.alpha"), if (in_base) 1.0 else 0.42, 0.16, .softEase);
         if (thumb_alpha > 0.01) {
@@ -543,18 +588,10 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
         }
     } else s.chrome.branch_open = false;
 
-    // Render App Updater status/progress pill and top Plugin Status Badges in remaining middle-right space.
+    // Render compact outdated-backend icon alert, App Updater pill, and Plugin Badges inside the titlebar.
+    try paintBackendRestartIcon(f, &edge, x + 8, bar.y);
     try paintUpdaterPill(f, &edge, x + 8, bar.y);
     if (view.w >= 1060) try paintPluginBadges(f, &edge, x + 8, bar.y);
 
-    const daemon = if (f.store.daemon) |d| d.value else b.p.ConnectInfo{};
-    if (f.store.connected and f.store.outdated_version and b.same(daemon.Backend, "kephal") and daemon.ActiveRuns == 0 and daemon.ActiveDAGRuns == 0 and f.store.active_runs.len == 0) {
-        const r = rect(bar.x, bar.bottom() + 10, bar.w, 38);
-        try c.box(r, 10, c.palette.warning_surface);
-        try c.icon(.info, rect(r.x + 16, r.y + 10, 18, 18), c.palette.warning);
-        try c.label(rect(r.x + 45, r.y, r.w - 210, r.h), b.app.i18n.tr(s.language, .backend_outdated), 14, c.palette.text, false);
-        if ((try w.button(c, b.id("restart"), rect(r.right() - 154, r.y + 4, 142, 30), .{ .label = s.tr("Restart Backend", "重启后端"), .leading = .refresh })).clicked) try f.emit(.restart_daemon);
-        return r.bottom();
-    }
     return bar.bottom();
 }

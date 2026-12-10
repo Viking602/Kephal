@@ -328,6 +328,7 @@ pub const AppStore = struct {
             },
             .rpc => |outcome| {
                 const result = try outcome;
+                const was_online = self.connected;
                 if (!self.explicitly_offline) self.setOnline(true);
                 if (result.response.value.@"error" != null) return error.RemoteError;
                 if (same(item.method, "snapshot") or same(item.method, "history")) {
@@ -336,6 +337,7 @@ pub const AppStore = struct {
                     if (!same(self.active_thread, scope.value.ThreadID)) return;
                     if (same(item.method, "snapshot")) {
                         try self.applySnapshot(try result.decode(p.Snapshot, self.allocator), scope.value.ThreadID);
+                        if (!was_online) self.refresh_snapshot = false;
                     } else if (self.snapshot) |*snap| {
                         if (scope.value.Before != self.oldest_seq or !self.has_older) return;
                         const a = snap.arena.allocator();

@@ -35,6 +35,13 @@ if [ -n "$ghostty_lib" ] && [ -f "$ghostty_lib" ] && [ "$ghostty_lib" != "$desti
 fi
 
 if [ "$gui_only" = false ]; then
-    cd "$root/backend"
-    GOTOOLCHAIN=auto go build -trimpath -o "$destination/kephal" ./cmd/kephal
+    (
+        cd "$root/daemon"
+        set -- build -Doptimize=ReleaseFast
+        if [ -n "${KEPHAL_ZIG_TARGET:-}" ]; then
+            set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET"
+        fi
+        "${ZIG:-zig}" "$@"
+        cp -f zig-out/bin/kephal "$destination/kephal"
+    )
 fi

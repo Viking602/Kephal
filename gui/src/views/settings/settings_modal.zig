@@ -144,7 +144,11 @@ fn body(c: *w.UiContext, r: w.Rect) !void {
     try c.labelWeight(header.inset(.{ .left = 52, .right = if (compact) 82 else 8 }), s.tr(.settings), 14.5, w.numericWeight(650), c.palette.text, false);
     if (compact) {
         try closeButton(f, header);
-        if (s.tab == .agents and try layout.glassButton(c, m.id("runtime.refresh"), rect(header.right() - 138, header.y + 8, 64, 28), s.local("Rescan", "重新检测"), .refresh, true)) try f.emit(.refresh_runtimes);
+        if (s.tab == .agents) {
+            const rescan_lbl = s.local("Rescan", "重新检测");
+            const rescan_w = try layout.buttonWidth(c, rescan_lbl, .refresh);
+            if (try layout.glassButton(c, m.id("runtime.refresh"), rect(header.right() - 74 - rescan_w, header.y + 8, rescan_w, 28), rescan_lbl, .refresh, true)) try f.emit(.refresh_runtimes);
+        }
         try compactTabs(f, rect(r.x, header.bottom(), r.w, 34));
         try settingsContent(f, r.inset(.{ .top = 78 }));
     } else {
@@ -219,7 +223,7 @@ fn compactTabs(f: *m.Frame, r: w.Rect) !void {
         try c.labelWeight(tile, tab.label(s.language()), 12.5, .medium, if (tab == s.tab) c.palette.text else c.palette.text_muted, true);
     };
     const selected = tiles[@backingInt(s.tab)];
-    var line = try c.elasticPill(m.id("settings.compact.underline"), rect(selected.x, 0, selected.w, 2), true, 0, true);
+    var line = try c.elasticPillFor(m.id("settings.compact.underline"), @backingInt(s.tab), rect(selected.x, 0, selected.w, 2), true, 0, true);
     line.x += r.x - offset;
     line.y = r.bottom() - 2;
     try c.box(line, 1, c.palette.accent);
@@ -306,7 +310,7 @@ fn navRail(f: *m.Frame, r: w.Rect, compact: bool) !void {
         }
         if (all_rects[@backingInt(s.tab)]) |active_row| {
             const rel_r = rect(active_row.x - nav.body.x, active_row.y - nav.start, active_row.w, active_row.h);
-            var pill_r = try c.elasticPill(m.id("settings.rail.pill"), rel_r, false, 0.05, c.focus_visible);
+            var pill_r = try c.elasticPillFor(m.id("settings.rail.pill"), @backingInt(s.tab), rel_r, false, 0.05, c.focus_visible);
             pill_r.x += nav.body.x;
             pill_r.y += nav.start;
             if (!pill_r.intersect(nav.view).isEmpty()) {
@@ -433,7 +437,7 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
             reveal_mem.tween = core.motion.Tween.init(1, 1, 0, .easeOutCubic);
         } else {
             reveal_mem.scalar = if (cur_order < prev_order) -1 else 1;
-            reveal_mem.tween = core.motion.Tween.init(0, 1, 0.22, .easeOutCubic);
+            reveal_mem.tween = core.motion.Tween.init(0, 1, 0.18, .softEase);
         }
     }
     const reveal_tw = &reveal_mem.tween.?;
@@ -547,8 +551,8 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
     try pane.endSection();
     if (s.tab != .model_providers or pane.body.w < 620) pane.y += 16;
     if (reveal_p < 0.999) {
-        const dy = if (reveal_dir == 0) @as(f32, 0) else (1 - reveal_p) * 14 * reveal_dir * c.scale;
-        const op = if (reveal_dir == 0) reveal_p else 0.2 + 0.8 * reveal_p;
+        const dy = if (reveal_dir == 0) @as(f32, 0) else (1 - reveal_p) * 8 * reveal_dir * c.scale;
+        const op = if (reveal_dir == 0) reveal_p else 0.65 + 0.35 * reveal_p;
         c.scene.applyPoseAndOpacity(first_item, first_clip, if (compact) dy else 0, if (compact) 0 else dy, 1, 1, 0, 0, op);
     }
     try pane.finish();

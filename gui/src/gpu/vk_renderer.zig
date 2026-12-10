@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const vk = @import("vulkan");
 const zui = @import("zui");
 const ext = @import("vk_ext.zig");
@@ -197,10 +198,13 @@ pub const Renderer = struct {
     copy_regions: std.ArrayList(vk.VkImageCopy) = .empty,
 
     pub fn open(surface: ?zui.Surface, w: u32, h: u32, scale: f32) !*Renderer {
+        return openWithCache(surface, w, h, scale, null);
+    }
+    pub fn openWithCache(surface: ?zui.Surface, w: u32, h: u32, scale: f32, cache_bytes: ?[]const u8) !*Renderer {
         var backend = try ext.VkBackend.open(surface, w, h, scale);
         errdefer backend.close();
         if (!validExtent(&backend, w, h)) return error.InvalidExtent;
-        var shaders = try pipes.Shaders.init(backend.device);
+        var shaders = try pipes.Shaders.init(backend.device, backend.extra, cache_bytes);
         errdefer shaders.deinit();
         const r = try alloc.create(Renderer);
         var stats = std.mem.zeroes(FrameStats);
@@ -218,6 +222,26 @@ pub const Renderer = struct {
             .current = stats,
         };
         return r;
+    }
+    pub fn warmupEffects(r: *Renderer) !void {
+        try r.shaders.warmupEffects();
+    }
+    pub fn savePipelineCache(r: *Renderer, a: std.mem.Allocator, io: std.Io, dir: []const u8) void {
+        if (!r.shaders.cache_dirty or dir.len == 0) return;
+        const bytes = r.shaders.exportCache(a) catch return;
+        defer if (bytes.len > 0) a.free(bytes);
+        if (bytes.len == 0) return;
+        const tmp_path = std.fs.path.join(a, &.{ dir, "vk-pipeline-cache.bin.tmp" }) catch return;
+        defer a.free(tmp_path);
+        const dst_path = std.fs.path.join(a, &.{ dir, "vk-pipeline-cache.bin" }) catch return;
+        defer a.free(dst_path);
+        std.Io.Dir.cwd().createDirPath(io, dir) catch return;
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_path, .data = bytes }) catch return;
+        std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), dst_path, io) catch {
+            std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+            return;
+        };
+        r.shaders.cache_dirty = false;
     }
     pub fn close(r: *Renderer) void {
         r.backend.target.settle();
@@ -617,7 +641,9 @@ pub const Renderer = struct {
         const t = r.backend.target;
         if (acquired == .rebuilt) r.present_images = @splat(.{});
         const index = t.current.?;
-        if (index >= r.present_images.len or t.tapping or t.exports.len != 0) {
+        // macOS MoltenVK CAMetalLayer drawables are non-retained across present;
+        // always blit the full retained offscreen canvas to prevent black/stale regions.
+        if (builtin.os.tag == .macos or index >= r.present_images.len or t.tapping or t.exports.len != 0) {
             r.present_images = @splat(.{});
             t.whole = true;
             return t.present();

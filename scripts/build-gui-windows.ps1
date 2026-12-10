@@ -86,13 +86,12 @@ if (Test-Path -LiteralPath $prefixBin -PathType Container) {
     }
 }
 if (-not $GuiOnly) {
-    Push-Location (Join-Path $root 'backend')
+    Push-Location (Join-Path $root 'daemon')
     try {
-        if ($Dev) {
-            go build -trimpath -tags dev -o (Join-Path $destination $launcherExe) ./cmd/kephal
-        } else {
-            go build -trimpath -o (Join-Path $destination $launcherExe) ./cmd/kephal
-        }
-        if ($LASTEXITCODE -ne 0) { throw 'Go launcher and daemon build failed.' }
+        $daemonArgs = @('build', '-Doptimize=ReleaseFast', '-Dtarget=x86_64-windows-gnu', '-Dwindows-gui=true')
+        if ($Dev) { $daemonArgs += '-Ddev=true' }
+        & $zig @daemonArgs
+        if ($LASTEXITCODE -ne 0) { throw 'Zig launcher and daemon build failed.' }
+        Copy-Item -LiteralPath "zig-out/bin/$launcherExe" -Destination $destination -Force
     } finally { Pop-Location }
 }

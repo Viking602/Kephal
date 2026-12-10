@@ -68,6 +68,7 @@ pub const Terminal = struct {
     cursor: Str = "program",
     theme: Str = "system",
     cli_mode: bool = false,
+    color_mode_dark: ?bool = null,
     background_transparency: ?u8 = null,
     cursor_opacity: ?u8 = null,
     foreground: ?[3]u8 = null,
@@ -88,11 +89,21 @@ pub const Terminal = struct {
         const obj = &prefs.TerminalAppearance.?.object;
         if (v.background_transparency) |percent| try putJsonPercent(obj, a, "BackgroundTransparency", percent);
         if (v.cursor_opacity) |percent| try putJsonPercent(obj, a, "CursorOpacity", percent);
-        if (v.foreground) |rgb| try putJsonColor(obj, a, "Foreground", rgb);
-        if (v.background) |rgb| try putJsonColor(obj, a, "Background", rgb);
-        if (v.cursor_color) |rgb| try putJsonColor(obj, a, "CursorColor", rgb);
+        const has_color_edit = v.foreground != null or v.background != null or v.cursor_color != null or (v.ansi_index != null and v.ansi_color != null);
+        const color_target: *std.json.ObjectMap = if (has_color_edit) blk: {
+            if (v.color_mode_dark) |is_dark| {
+                const mode_key = if (is_dark) "Dark" else "Light";
+                const entry = try obj.getOrPut(a, mode_key);
+                if (!entry.found_existing or entry.value_ptr.* != .object) entry.value_ptr.* = .{ .object = .empty };
+                break :blk &entry.value_ptr.object;
+            }
+            break :blk obj;
+        } else obj;
+        if (v.foreground) |rgb| try putJsonColor(color_target, a, "Foreground", rgb);
+        if (v.background) |rgb| try putJsonColor(color_target, a, "Background", rgb);
+        if (v.cursor_color) |rgb| try putJsonColor(color_target, a, "CursorColor", rgb);
         if (v.ansi_index) |idx| if (idx < 16) if (v.ansi_color) |rgb| {
-            const entry = try obj.getOrPut(a, "ANSI");
+            const entry = try color_target.getOrPut(a, "ANSI");
             if (!entry.found_existing or entry.value_ptr.* != .array) {
                 var arr = std.json.Array.init(a);
                 try arr.resize(16);
@@ -570,6 +581,8 @@ pub const SettingsState = struct {
     reset_scroll: Scroll = .{},
     usage_compact: bool = false,
     usage_schedule_filter: usize = 0,
+    usage_schedule_expanded: bool = false,
+    usage_agent_sessions: bool = false,
     usage_selected_day: ?usize = null,
     usage_group_page: [8]usize = @splat(0),
     archived_expanded: std.AutoHashMapUnmanaged(u64, void) = .empty,

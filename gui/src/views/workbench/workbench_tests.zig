@@ -239,11 +239,13 @@ test "240 mixed entries only paint visible rows, preserve the reader, copy code,
 // The shared icon atlas uses fractional coverage even along the check's centerline.
 fn checkPixels(f: *Fixture, key: u64) !usize {
     const tile = try f.region(key);
-    const x: usize = @intFromFloat(tile.right() - 26);
-    const y: usize = @intFromFloat(tile.y + (tile.h - 16) / 2);
+    const fx = tile.right() - 21;
+    const fy = tile.y + (tile.h - 13) / 2;
+    const x: usize = @intFromFloat(@floor(fx));
+    const y: usize = @intFromFloat(@floor(fy));
     const c = f.t.ctx;
     var reference = b.ui.scene.Scene.init(c.temp(), f.t.width, f.t.height, c.palette.canvas);
-    try c.icons.drawIcon(&reference, null, .check, rect(b.num(x), b.num(y), 16, 16), c.palette.accent, c.scale);
+    try c.icons.drawIcon(&reference, null, .check, rect(fx, fy, 13, 13), c.palette.accent, c.scale);
     const check = reference.items.items[0].i;
     for (c.scene.items.items) |item| {
         if (std.meta.eql(item.i.rect, check.rect) and std.meta.eql(item.i.uv, check.uv) and std.meta.eql(item.i.color, check.color)) break;
@@ -252,7 +254,7 @@ fn checkPixels(f: *Fixture, key: u64) !usize {
     defer a.free(px);
     const base = px[(y * f.t.width + x) * 4 ..][0..4];
     var count: usize = 0;
-    for (y..y + 16) |iy| for (x..x + 16) |ix| {
+    for (y..y + 14) |iy| for (x..x + 14) |ix| {
         const pixel = px[(iy * f.t.width + ix) * 4 ..][0..4];
         var distance: f32 = 0;
         var contrast: f32 = 0;
@@ -524,7 +526,7 @@ test "RTX 5070 quota pill prioritizes critical buckets and opens a scrollable 39
     try f.t.advance(120);
     try expect(f.state.quota_list.scroll_y > 0);
     try f.click(b.id("quota.cockpit"));
-    try eq(b.StudioMode.hud, (try f.one()).switch_studio_mode);
+    try expect((try f.one()) == .open_usage_settings);
     try expect(!f.state.quota_open);
     try f.t.advance(60);
     try expect(b.w.popoverMounted(f.t.ctx, b.id("quota.pop")));
@@ -726,7 +728,7 @@ test "RTX 5070 quick config stages a shared model's agent and effort, cancels or
     const narrow = try f.region(b.keyId(menu, "popover"));
     try expect(narrow.x >= 4 and narrow.right() <= f.t.ctx.viewport.right() - 4);
     try expect(narrow.y >= 4 and narrow.bottom() <= f.t.ctx.viewport.bottom() - 4);
-    try eq(@as(f32, 304), narrow.w);
+    try eq(@as(f32, 262), narrow.w);
     try f.click(b.keyId(menu, "pi"));
     try f.click(b.w.childId(menu, 0));
     try f.click(b.keyId(menu, "apply"));
@@ -757,7 +759,7 @@ test "RTX 5070 composer effort popover commits drag, ticks and arrows, then sett
     try f.t.advance(260);
     const id = b.id("effort.menu");
     const popup = try f.region(b.keyId(id, "popover"));
-    try eq(@as(f32, 304), popup.w);
+    try eq(@as(f32, 276), popup.w);
     try expectLabel(&f, popup, "思考深度", 10.5, .semibold);
     try expect(popup.bottom() <= pill.y);
     try expect(hasGlass(&f, popup));
@@ -846,7 +848,7 @@ test "titlebar actions, DIP exclusions, theme origin and idle-only backend updat
     try f.click(b.id("hud.open"));
     try expect((try f.one()) == .refresh_quotas);
     try f.click(b.id("quota.cockpit"));
-    try eq(b.StudioMode.hud, (try f.one()).switch_studio_mode);
+    try expect((try f.one()) == .open_usage_settings);
     try f.click(b.id("drawer.toggle"));
     try expect((try f.one()) == .toggle_drawer);
     try f.click(b.id("workspace.toggle"));
@@ -1146,11 +1148,11 @@ test "provider rail, canonical thread selection, real efforts and custom models 
     try f.t.advance(260);
     const menu = b.w.childId(gem, b.id("effort.menu"));
     const card = try f.region(b.keyId(menu, "popover"));
-    try eq(@as(f32, 304), card.w);
+    try eq(@as(f32, 262), card.w);
     try expect((card.right() <= pop.x or card.x >= pop.right()) and card.x >= 0 and card.right() <= f.t.ctx.viewport.right() and card.bottom() <= f.t.ctx.viewport.bottom());
     try expect(hasGlass(&f, card));
-    try expectLabel(&f, card, "Gemini 4 Neon", 13, .semibold);
-    try expectLabel(&f, card, "AGY · 1M", 10.5, .regular);
+    try expectLabel(&f, card, "Gemini 4 Neon", 12, b.weight(640));
+    try expectLabel(&f, card, "AGY", 10, .regular);
     try expectLabel(&f, card, "当前生效", 10.5, .medium);
     try expectLabel(&f, card, "完成", 11, .semibold);
     for (levels, [_][]const u8{ "低", "中", "高", "极高" }, 0..) |level, zh, i| {
@@ -2341,4 +2343,87 @@ test "paced assistant footer becomes interactive after the last ink mark and his
     try f.t.frame();
     _ = try f.region(copy);
     try eq(@as(usize, 0), state.streams.get(reply).?.reveal.len);
+}
+
+test "sidebar splitter grabber pill persists in rail mode and restores via drag, click, or double-click" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.apply(&.{}, false, &.{});
+    try f.start();
+
+    const hasGrabberPill = struct {
+        fn check(fx: *Fixture, gutter: b.R) bool {
+            const c = fx.t.ctx;
+            const pill = rect(gutter.x + (gutter.w - 3.0) / 2.0, gutter.y + (gutter.h - 44.0) / 2.0, 3.0, 44.0);
+            const expected = c.pixels(pill);
+            for (c.scene.items.items) |it| {
+                if (std.meta.eql(it.i.rect, expected)) return true;
+            }
+            return false;
+        }
+    }.check;
+
+    // 1. Expanded mode shows centered 3x44 floating grabber pill in the 10px gutter.
+    const grip0 = try f.region(b.id("side.resize"));
+    try eq(@as(f32, 274), grip0.x);
+    try eq(@as(f32, 10), grip0.w);
+    try expect(hasGrabberPill(&f, grip0));
+
+    // 2. Drag left below 148px snaps into 48px icon rail; resize region and pill stay present.
+    try f.t.mouseDown(grip0.x + 5, 250);
+    try f.t.moveMouse(110, 250);
+    try f.t.mouseUp(110, 250);
+    try f.t.advance(1500);
+    try expect(f.state.side.mode == .rail);
+    try eq(@as(f32, 68), f.state.content_rect.x);
+    const rail_grip = try f.region(b.id("side.resize"));
+    try eq(@as(f32, 58), rail_grip.x);
+    try eq(@as(f32, 10), rail_grip.w);
+    try expect(hasGrabberPill(&f, rail_grip));
+
+    // 3. Drag right from rail past 108px magnetically restores expanded sidebar.
+    try f.t.mouseDown(rail_grip.x + 5, 250);
+    try f.t.moveMouse(160, 250);
+    try f.t.mouseUp(160, 250);
+    try f.t.advance(1500);
+    try expect(f.state.side.mode == .expanded);
+    try eq(@as(f32, 284), f.state.content_rect.x);
+
+    // 4. Resize to custom width (340px), collapse to rail, then single-click pill (even with 1px jitter) to restore 340px.
+    const grip1 = try f.region(b.id("side.resize"));
+    try f.t.mouseDown(grip1.x + 5, 250);
+    try f.t.moveMouse(350, 250);
+    try f.t.mouseUp(350, 250);
+    try f.t.frame();
+    try eq(@as(f32, 360), f.state.content_rect.x);
+
+    const grip2 = try f.region(b.id("side.resize"));
+    try f.t.mouseDown(grip2.x + 5, 250);
+    try f.t.moveMouse(100, 250);
+    try f.t.mouseUp(100, 250);
+    try f.t.advance(1500);
+    try expect(f.state.side.mode == .rail);
+    const rail_grip2 = try f.region(b.id("side.resize"));
+    try f.t.mouseDown(rail_grip2.x + 5, 250);
+    try f.t.moveMouse(rail_grip2.x + 6, 250);
+    try f.t.mouseUp(rail_grip2.x + 6, 250);
+    try f.t.advance(1500);
+    try expect(f.state.side.mode == .expanded);
+    try eq(@as(f32, 360), f.state.content_rect.x);
+
+    // 5. Double-click grabber pill resets width to 264px and settles cleanly to 0.0 FPS idle.
+    const grip3 = try f.region(b.id("side.resize"));
+    try f.t.mouseDown(grip3.x + 5, 250);
+    try f.t.mouseUp(grip3.x + 5, 250);
+    try f.t.frame();
+    try f.t.advance(100);
+    try f.t.mouseDown(grip3.x + 5, 250);
+    try f.t.mouseUp(grip3.x + 5, 250);
+    try f.t.frame();
+    try f.t.advance(1500);
+    try expect(f.state.side.mode == .expanded);
+    try eq(@as(f32, 264), f.state.side.width);
+    try eq(@as(f32, 284), f.state.content_rect.x);
+    try f.t.frame();
+    try expect(!f.t.frameRequested() and f.t.ctx.next_wake_at == 0);
 }

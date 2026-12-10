@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
+#import <UserNotifications/UserNotifications.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -47,6 +48,11 @@ typedef struct KephalMacWindow {
     uint32_t dpi;
     uint32_t refresh_hz;
     bool closed;
+    bool close_requested;
+    bool ready;
+    bool in_live_resize;
+    bool in_resize_paint;
+    int8_t bg_dark;
     bool timer_fired;
     bool appearance_changed;
     int64_t timer_deadline_ns;
@@ -56,6 +62,7 @@ typedef struct KephalMacWindow {
 } KephalMacWindow;
 
 static NSInteger g_next_window_id = 1;
+static KephalMacWindow *g_notify_window = NULL;
 void kephal_macos_window_post_wake(KephalMacWindow *w);
 
 static uint32_t macKeyCodeToVk(unsigned short keyCode, bool *extended_out) {
@@ -191,6 +198,26 @@ static void positionTrafficLights(KephalMacWindow *w) {
     }
 }
 
+static void applyWindowBackground(KephalMacWindow *w, int8_t bg_dark) {
+    if (!w || !w->window) return;
+    w->bg_dark = bg_dark;
+    NSColor *bg = nil;
+    if (bg_dark > 0) {
+        bg = [NSColor colorWithSRGBRed:0x14 / 255.0 green:0x15 / 255.0 blue:0x17 / 255.0 alpha:1.0];
+    } else if (bg_dark == 0) {
+        bg = [NSColor colorWithSRGBRed:0xF8 / 255.0 green:0xF6 / 255.0 blue:0xF2 / 255.0 alpha:1.0];
+    } else {
+        bg = [NSColor windowBackgroundColor];
+    }
+    w->window.backgroundColor = bg;
+    if (w->metal_layer) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        w->metal_layer.backgroundColor = bg.CGColor;
+        [CATransaction commit];
+    }
+}
+
 static void syncMetalLayer(KephalMacWindow *w) {
     if (!w || !w->view || !w->metal_layer) return;
     CGFloat scale = windowScale(w);
@@ -199,13 +226,45 @@ static void syncMetalLayer(KephalMacWindow *w) {
     CGFloat ph = round(bounds.size.height * scale);
     if (pw < 0) pw = 0;
     if (ph < 0) ph = 0;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    w->metal_layer.contentsScale = scale;
-    w->metal_layer.drawableSize = CGSizeMake(pw, ph);
-    [CATransaction commit];
+    // Anchor layer contents to visual top-left so CoreAnimation never stretches
+    // a previous drawable with kCAGravityResize during live resize or zoom.
+    CALayerContentsGravity wantGravity = w->metal_layer.geometryFlipped ? kCAGravityBottomLeft : kCAGravityTopLeft;
+    if (w->metal_layer.contentsScale != scale ||
+        w->metal_layer.drawableSize.width != pw ||
+        w->metal_layer.drawableSize.height != ph ||
+        ![w->metal_layer.contentsGravity isEqualToString:wantGravity]) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        w->metal_layer.contentsScale = scale;
+        w->metal_layer.drawableSize = CGSizeMake(pw, ph);
+        w->metal_layer.contentsGravity = wantGravity;
+        if (w->window && w->window.backgroundColor) {
+            w->metal_layer.backgroundColor = w->window.backgroundColor.CGColor;
+        }
+        [CATransaction commit];
+    }
     w->dpi = (uint32_t)llround(scale * 96.0);
     if (w->window.screen) w->refresh_hz = screenRefreshHz(w->window.screen);
+}
+
+static void presentSynchronouslyForResize(KephalMacWindow *w) {
+    if (!w || w->closed || !w->view || !w->metal_layer) return;
+    syncMetalLayer(w);
+    uint32_t pw = (uint32_t)llround(fmax(0.0, w->metal_layer.drawableSize.width));
+    uint32_t ph = (uint32_t)llround(fmax(0.0, w->metal_layer.drawableSize.height));
+    if (!w->ready || w->in_resize_paint || pw == 0 || ph == 0 || !w->window.isVisible || w->window.isMiniaturized) {
+        w->cb.on_resize(w->cb.ctx, pw, ph);
+        return;
+    }
+    w->in_resize_paint = true;
+    BOOL prevTxn = w->metal_layer.presentsWithTransaction;
+    w->metal_layer.presentsWithTransaction = YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    w->cb.on_resize(w->cb.ctx, pw, ph);
+    [CATransaction commit];
+    w->metal_layer.presentsWithTransaction = prevTxn;
+    w->in_resize_paint = false;
 }
 
 static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
@@ -232,6 +291,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
         _markedSelectedRange = NSMakeRange(NSNotFound, 0);
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+        self.layerContentsPlacement = NSViewLayerContentsPlacementTopLeft;
         [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     }
     return self;
@@ -243,7 +303,13 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     layer.opaque = YES;
     layer.framebufferOnly = NO;
     layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    layer.contentsGravity = kCAGravityTopLeft;
     return layer;
+}
+
+- (void)layout {
+    [super layout];
+    if (self.owner && !self.owner->closed) positionTrafficLights(self.owner);
 }
 
 - (BOOL)isFlipped { return YES; }
@@ -386,7 +452,9 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 
     if (cmd && !raw_ctrl && !alt && !shift) {
         if (vk == 'Q' || vk == 'W') {
+            w->close_requested = true;
             w->cb.on_close_requested(w->cb.ctx);
+            kephal_macos_window_post_wake(w);
             return;
         }
         if (vk == 'H') {
@@ -543,8 +611,18 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
     KephalMacWindow *w = self.owner;
-    if (w && !w->closed) w->cb.on_close_requested(w->cb.ctx);
+    if (w && !w->closed) {
+        w->close_requested = true;
+        w->cb.on_close_requested(w->cb.ctx);
+        kephal_macos_window_post_wake(w);
+    }
     return NO;
+}
+
+- (void)windowWillStartLiveResize:(NSNotification *)notification {
+    (void)notification;
+    KephalMacWindow *w = self.owner;
+    if (w && !w->closed) w->in_live_resize = true;
 }
 
 - (void)windowDidResize:(NSNotification *)notification {
@@ -552,14 +630,23 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     KephalMacWindow *w = self.owner;
     if (!w || w->closed) return;
     positionTrafficLights(w);
-    syncMetalLayer(w);
-    w->cb.on_resize(w->cb.ctx, (uint32_t)w->metal_layer.drawableSize.width, (uint32_t)w->metal_layer.drawableSize.height);
+    presentSynchronouslyForResize(w);
 }
 
 - (void)windowDidEndLiveResize:(NSNotification *)notification {
     (void)notification;
     KephalMacWindow *w = self.owner;
-    if (w && !w->closed) positionTrafficLights(w);
+    if (!w || w->closed) return;
+    w->in_live_resize = false;
+    positionTrafficLights(w);
+    presentSynchronouslyForResize(w);
+    w->cb.on_wake(w->cb.ctx);
+}
+
+- (void)windowWillEnterFullScreen:(NSNotification *)notification {
+    (void)notification;
+    KephalMacWindow *w = self.owner;
+    if (w && !w->closed) syncMetalLayer(w);
 }
 
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
@@ -567,14 +654,24 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     KephalMacWindow *w = self.owner;
     if (w && !w->closed) {
         positionTrafficLights(w);
+        presentSynchronouslyForResize(w);
         w->cb.on_wake(w->cb.ctx);
     }
+}
+
+- (void)windowWillExitFullScreen:(NSNotification *)notification {
+    (void)notification;
+    KephalMacWindow *w = self.owner;
+    if (w && !w->closed) syncMetalLayer(w);
 }
 
 - (void)windowDidEnterFullScreen:(NSNotification *)notification {
     (void)notification;
     KephalMacWindow *w = self.owner;
-    if (w && !w->closed) w->cb.on_wake(w->cb.ctx);
+    if (w && !w->closed) {
+        presentSynchronouslyForResize(w);
+        w->cb.on_wake(w->cb.ctx);
+    }
 }
 
 - (void)windowDidChangeBackingProperties:(NSNotification *)notification {
@@ -584,7 +681,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     uint32_t old_dpi = w->dpi;
     syncMetalLayer(w);
     if (w->dpi != old_dpi) w->cb.on_dpi_change(w->cb.ctx, w->dpi);
-    w->cb.on_resize(w->cb.ctx, (uint32_t)w->metal_layer.drawableSize.width, (uint32_t)w->metal_layer.drawableSize.height);
+    presentSynchronouslyForResize(w);
 }
 
 - (void)windowDidChangeScreen:(NSNotification *)notification {
@@ -636,7 +733,26 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
     KephalMacWindow *w = self.owner;
-    if (w && !w->closed) w->cb.on_close_requested(w->cb.ctx);
+    if (w && !w->closed) {
+        w->close_requested = true;
+        w->cb.on_close_requested(w->cb.ctx);
+        // kAEQuitApplication (Dock Right-Click -> Quit) is delivered via the RunLoop inside
+        // nextEventMatchingMask:untilDate:distantFuture:, NOT as an NSEvent. Post an immediate
+        // wake event at the front of the queue so the idle wait loop returns right away without
+        // requiring the user to click the app window first.
+        @autoreleasepool {
+            NSEvent *ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                             location:NSZeroPoint
+                                        modifierFlags:0
+                                            timestamp:0
+                                         windowNumber:0
+                                              context:nil
+                                              subtype:KEPHAL_WAKE_SUBTYPE
+                                                data1:0
+                                                data2:0];
+            if (ev) [NSApp postEvent:ev atStart:YES];
+        }
+    }
     return NSTerminateCancel;
 }
 
@@ -654,14 +770,18 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 
 @end
 
+static void kephal_macos_attach_notification_delegate(void);
+
 static void ensureAppInitialized(bool smoke) {
     static bool initialized = false;
     [NSApplication sharedApplication];
     if (!initialized) {
+        if (!smoke) kephal_macos_attach_notification_delegate();
         [NSApp setActivationPolicy:smoke ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
         [NSApp finishLaunching];
         initialized = true;
     } else if (!smoke) {
+        kephal_macos_attach_notification_delegate();
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     }
 }
@@ -682,7 +802,11 @@ void kephal_macos_window_post_wake(KephalMacWindow *w) {
     }
 }
 
-KephalMacWindow *kephal_macos_window_open(const KephalMacCallbacks *cb, bool smoke, uint32_t *out_dpi, uint32_t *out_hz) {
+KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool smoke,
+                                             uint32_t init_w_px, uint32_t init_h_px,
+                                             bool has_pos, int32_t init_x_px, int32_t init_y_px,
+                                             bool maximized, int8_t bg_dark,
+                                             uint32_t *out_dpi, uint32_t *out_hz) {
     @autoreleasepool {
         ensureAppInitialized(smoke);
         KephalMacWindow *w = (KephalMacWindow *)calloc(1, sizeof(KephalMacWindow));
@@ -690,16 +814,49 @@ KephalMacWindow *kephal_macos_window_open(const KephalMacCallbacks *cb, bool smo
         w->cb = *cb;
         w->window_id = g_next_window_id++;
 
-        CGFloat initW = smoke ? 800.0 : 1600.0;
-        CGFloat initH = smoke ? 570.0 : 1020.0;
-        if (!smoke && NSScreen.mainScreen) {
-            NSRect vis = NSScreen.mainScreen.visibleFrame;
-            if (vis.size.width > 0 && vis.size.height > 0) {
-                initW = fmax(740.0, fmin(initW, floor(vis.size.width * 0.92)));
-                initH = fmax(560.0, fmin(initH, floor(vis.size.height * 0.90)));
+        NSScreen *targetScreen = NSScreen.mainScreen;
+        CGFloat scale = (targetScreen && targetScreen.backingScaleFactor > 0.0) ? targetScreen.backingScaleFactor : 2.0;
+        bool validPos = false;
+        NSPoint targetOrigin = NSZeroPoint;
+        if (has_pos) {
+            // Find the screen matching the saved physical pixel origin so multi-monitor
+            // launches open directly on the right display without a post-open move.
+            for (NSScreen *scr in NSScreen.screens) {
+                CGFloat s = scr.backingScaleFactor > 0.0 ? scr.backingScaleFactor : scale;
+                NSPoint cand = NSMakePoint((CGFloat)init_x_px / s, (CGFloat)init_y_px / s);
+                if (NSPointInRect(cand, NSInsetRect(scr.visibleFrame, -100, -100))) {
+                    targetScreen = scr;
+                    scale = s;
+                    targetOrigin = cand;
+                    validPos = true;
+                    break;
+                }
             }
         }
-        NSRect frame = NSMakeRect(0, 0, initW, initH);
+
+        NSRect frame;
+        bool positioned = false;
+        if (maximized && !smoke && targetScreen) {
+            // Open directly at the screen's visibleFrame instead of calling [win zoom:nil]
+            // after orderFront (which runs a synchronous ~320ms AppKit zoom animation).
+            frame = targetScreen.visibleFrame;
+            positioned = true;
+        } else {
+            CGFloat initW = smoke ? 800.0 : 1600.0;
+            CGFloat initH = smoke ? 570.0 : 1020.0;
+            if (init_w_px > 0 && init_h_px > 0) {
+                initW = smoke ? (CGFloat)init_w_px / scale : fmax(740.0, (CGFloat)init_w_px / scale);
+                initH = smoke ? (CGFloat)init_h_px / scale : fmax(560.0, (CGFloat)init_h_px / scale);
+            } else if (!smoke && targetScreen) {
+                NSRect vis = targetScreen.visibleFrame;
+                if (vis.size.width > 0 && vis.size.height > 0) {
+                    initW = fmax(740.0, fmin(initW, floor(vis.size.width * 0.92)));
+                    initH = fmax(560.0, fmin(initH, floor(vis.size.height * 0.90)));
+                }
+            }
+            frame = NSMakeRect(validPos ? targetOrigin.x : 0, validPos ? targetOrigin.y : 0, initW, initH);
+            positioned = validPos;
+        }
         NSWindowStyleMask style = NSWindowStyleMaskTitled |
                                   NSWindowStyleMaskClosable |
                                   NSWindowStyleMaskMiniaturizable |
@@ -714,11 +871,18 @@ KephalMacWindow *kephal_macos_window_open(const KephalMacCallbacks *cb, bool smo
             return NULL;
         }
         win.title = @"Kephal";
+        if (bg_dark > 0) {
+            win.backgroundColor = [NSColor colorWithSRGBRed:0x14 / 255.0 green:0x15 / 255.0 blue:0x17 / 255.0 alpha:1.0];
+        } else if (bg_dark == 0) {
+            win.backgroundColor = [NSColor colorWithSRGBRed:0xF8 / 255.0 green:0xF6 / 255.0 blue:0xF2 / 255.0 alpha:1.0];
+        } else {
+            win.backgroundColor = [NSColor windowBackgroundColor];
+        }
         win.titlebarAppearsTransparent = YES;
         win.titleVisibility = NSWindowTitleHidden;
         win.releasedWhenClosed = NO;
         win.acceptsMouseMovedEvents = YES;
-        win.minSize = NSMakeSize(740.0, 560.0);
+        if (!smoke) win.minSize = NSMakeSize(740.0, 560.0);
         win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
 
         // Attach an empty unified toolbar so AppKit gives NSTitlebarContainerView
@@ -743,7 +907,8 @@ KephalMacWindow *kephal_macos_window_open(const KephalMacCallbacks *cb, bool smo
         w->view = view;
         w->delegate = delegate;
         w->metal_layer = (CAMetalLayer *)view.layer;
-        w->refresh_hz = screenRefreshHz(win.screen ? win.screen : NSScreen.mainScreen);
+        w->refresh_hz = screenRefreshHz(win.screen ? win.screen : targetScreen);
+        applyWindowBackground(w, bg_dark);
         positionTrafficLights(w);
         syncMetalLayer(w);
 
@@ -761,7 +926,11 @@ KephalMacWindow *kephal_macos_window_open(const KephalMacCallbacks *cb, bool smo
                         }
                     }];
 
-        [win center];
+        if (positioned) {
+            [win setFrame:frame display:NO animate:NO];
+        } else {
+            [win center];
+        }
         if (smoke) {
             [win orderFront:nil];
         } else {
@@ -771,6 +940,7 @@ KephalMacWindow *kephal_macos_window_open(const KephalMacCallbacks *cb, bool smo
         [win makeFirstResponder:view];
         positionTrafficLights(w);
         syncMetalLayer(w);
+        w->ready = true;
 
         if (out_dpi) *out_dpi = w->dpi;
         if (out_hz) *out_hz = w->refresh_hz;
@@ -778,10 +948,15 @@ KephalMacWindow *kephal_macos_window_open(const KephalMacCallbacks *cb, bool smo
     }
 }
 
+KephalMacWindow *kephal_macos_window_open(const KephalMacCallbacks *cb, bool smoke, uint32_t *out_dpi, uint32_t *out_hz) {
+    return kephal_macos_window_open_ex(cb, smoke, 0, 0, false, 0, 0, false, -1, out_dpi, out_hz);
+}
+
 void kephal_macos_window_close(KephalMacWindow *w) {
     if (!w) return;
     @autoreleasepool {
         w->closed = true;
+        if (g_notify_window == w) g_notify_window = NULL;
         if (w->wake_timer) {
             dispatch_source_cancel(w->wake_timer);
             w->wake_timer = nil;
@@ -818,10 +993,60 @@ void kephal_macos_window_size(const KephalMacWindow *w, uint32_t *out_w, uint32_
         if (out_h) *out_h = 0;
         return;
     }
+    syncMetalLayer((KephalMacWindow *)w);
+    if (w->metal_layer) {
+        CGSize ds = w->metal_layer.drawableSize;
+        if (out_w) *out_w = (uint32_t)llround(fmax(0.0, ds.width));
+        if (out_h) *out_h = (uint32_t)llround(fmax(0.0, ds.height));
+        return;
+    }
     CGFloat scale = windowScale((KephalMacWindow *)w);
     NSRect b = w->view.bounds;
     if (out_w) *out_w = (uint32_t)llround(fmax(0.0, b.size.width * scale));
     if (out_h) *out_h = (uint32_t)llround(fmax(0.0, b.size.height * scale));
+}
+
+bool kephal_macos_window_in_live_resize(const KephalMacWindow *w) {
+    return w && (w->in_live_resize || (w->window && w->window.inLiveResize));
+}
+
+void kephal_macos_window_set_background_dark(KephalMacWindow *w, bool dark) {
+    if (!w || w->closed) return;
+    int8_t want = dark ? 1 : 0;
+    if (w->bg_dark == want) return;
+    @autoreleasepool {
+        applyWindowBackground(w, want);
+    }
+}
+
+void kephal_macos_window_set_app_icon(KephalMacWindow *w, const uint8_t *rgba, uint32_t width, uint32_t height) {
+    if (!w || w->closed || !rgba || width == 0 || height == 0) return;
+    @autoreleasepool {
+        size_t byte_len = (size_t)width * (size_t)height * 4;
+        NSData *copy = [NSData dataWithBytes:rgba length:byte_len];
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)copy);
+        if (!provider) return;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+        CGImageRef cg = CGImageCreate(
+            width,
+            height,
+            8,
+            32,
+            (size_t)width * 4,
+            cs,
+            kCGBitmapByteOrderDefault | kCGImageAlphaPremultipliedLast,
+            provider,
+            NULL,
+            true,
+            kCGRenderingIntentDefault);
+        CGColorSpaceRelease(cs);
+        CGDataProviderRelease(provider);
+        if (!cg) return;
+        NSImage *img = [[NSImage alloc] initWithCGImage:cg size:NSMakeSize((CGFloat)width, (CGFloat)height)];
+        CGImageRelease(cg);
+        if (img) [NSApp setApplicationIconImage:img];
+    }
 }
 
 void kephal_macos_window_resize(KephalMacWindow *w, uint32_t width_px, uint32_t height_px) {
@@ -844,6 +1069,16 @@ void kephal_macos_window_caption(KephalMacWindow *w, uint8_t action) {
         } else {
             w->cb.on_close_requested(w->cb.ctx);
         }
+    }
+}
+
+void kephal_macos_window_bring_to_front(KephalMacWindow *w) {
+    if (!w || w->closed || !w->window) return;
+    @autoreleasepool {
+        [NSApp unhide:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        if (w->window.isMiniaturized) [w->window deminiaturize:nil];
+        [w->window makeKeyAndOrderFront:nil];
     }
 }
 
@@ -967,7 +1202,7 @@ void kephal_macos_window_pump(KephalMacWindow *w) {
                 continue;
             }
             [NSApp sendEvent:ev];
-            if (w->closed) return;
+            if (w->closed || w->close_requested) return;
         }
         [NSApp updateWindows];
     }
@@ -1022,7 +1257,7 @@ void kephal_macos_window_cancel_wake(KephalMacWindow *w) {
 }
 
 bool kephal_macos_window_wait(KephalMacWindow *w, int64_t frame_due) {
-    if (!w || w->closed) return false;
+    if (!w || w->closed || w->close_requested) return false;
     @autoreleasepool {
         int64_t deadline = frame_due;
         if (w->timer_deadline_ns && (!deadline || w->timer_deadline_ns < deadline))
@@ -1171,29 +1406,301 @@ uint8_t *kephal_macos_clipboard_read_image_png(size_t *out_len) {
     }
 }
 
+typedef void (*KephalNotifyOutcomeCb)(void *ctx, uint64_t tag, uint8_t outcome);
+typedef void (*KephalNotifyClickCb)(void *ctx, const uint8_t *id_bytes, size_t id_len);
+
+@interface KephalPendingNotification : NSObject
+@property (nonatomic, copy) NSString *ident;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *subtitle;
+@property (nonatomic, copy) NSString *body;
+@property (nonatomic, copy) NSString *group;
+@property (nonatomic, assign) BOOL silent;
+@property (nonatomic, assign) uint64_t tag;
+@end
+
+@implementation KephalPendingNotification
+@end
+
+@interface KephalNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
+@end
+
+static KephalNotificationDelegate *g_notify_delegate = nil;
+static void *g_notify_ctx = NULL;
+static KephalNotifyOutcomeCb g_notify_outcome_cb = NULL;
+static KephalNotifyClickCb g_notify_click_cb = NULL;
+static NSString *g_pending_click_id = nil;
+static NSMutableArray<KephalPendingNotification *> *g_notify_waiting = nil;
+static BOOL g_notify_auth_answered = NO;
+static BOOL g_notify_auth_in_flight = NO;
+
+static void kephal_notify_report_outcome_main(uint64_t tag, uint8_t outcome) {
+    if (g_notify_outcome_cb) {
+        g_notify_outcome_cb(g_notify_ctx, tag, outcome);
+    }
+    if (g_notify_window && !g_notify_window->closed) {
+        kephal_macos_window_post_wake(g_notify_window);
+    }
+}
+
+static void kephal_notify_dispatch_click_main(NSString *ident) {
+    if (!ident || ident.length == 0) return;
+    if (g_notify_click_cb) {
+        NSData *utf8 = [ident dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8 && utf8.length > 0) {
+            g_notify_click_cb(g_notify_ctx, (const uint8_t *)utf8.bytes, utf8.length);
+        }
+        if (g_notify_window && !g_notify_window->closed) {
+            kephal_macos_window_post_wake(g_notify_window);
+        }
+    } else {
+        g_pending_click_id = [ident copy];
+    }
+}
+
+@implementation KephalNotificationDelegate
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions options))completionHandler {
+    (void)center;
+    // Match MyGo: display native macOS banners even while Kephal is in the foreground.
+    UNNotificationPresentationOptions opts = UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList;
+    if (notification.request.content.sound != nil) {
+        opts |= UNNotificationPresentationOptionSound;
+    }
+    completionHandler(opts);
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+didReceiveNotificationResponse:(UNNotificationResponse *)response
+         withCompletionHandler:(void (^)(void))completionHandler {
+    (void)center;
+    NSString *ident = [response.notification.request.identifier copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        kephal_notify_dispatch_click_main(ident);
+    });
+    completionHandler();
+}
+
+@end
+
+static bool kephal_macos_notifications_bundled(void) {
+    NSBundle *bundle = [NSBundle mainBundle];
+    if (!bundle) return false;
+    NSString *path = bundle.bundlePath;
+    NSString *bid = bundle.bundleIdentifier;
+    if (!path || ![path.lowercaseString hasSuffix:@".app"]) return false;
+    if (!bid || bid.length == 0) return false;
+    return NSClassFromString(@"UNUserNotificationCenter") != nil;
+}
+
+static void kephal_macos_attach_notification_delegate(void) {
+    if (g_notify_delegate != nil || !kephal_macos_notifications_bundled()) return;
+    @try {
+        UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+        if (!center) return;
+        g_notify_delegate = [[KephalNotificationDelegate alloc] init];
+        center.delegate = g_notify_delegate;
+    } @catch (NSException *ex) {
+        (void)ex;
+        g_notify_delegate = nil;
+    }
+}
+
+static void kephal_macos_notify_osascript_async(NSString *title, NSString *subtitle, NSString *body, BOOL silent, uint64_t tag) {
+    NSString *fullBody = body ?: @"";
+    if (subtitle && subtitle.length > 0) {
+        fullBody = fullBody.length > 0 ? [NSString stringWithFormat:@"%@ — %@", subtitle, fullBody] : subtitle;
+    }
+    NSString *safeTitle = (title && title.length > 0) ? title : @"Kephal";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            // Safe argv pass via AppleScript `on run argv` prevents any script injection.
+            NSString *script = silent
+                ? @"on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
+                : @"on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv) sound name \"default\"\nend run";
+            NSTask *task = [[NSTask alloc] init];
+            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+            task.arguments = @[@"-e", script, @"--", safeTitle, fullBody];
+            NSError *err = nil;
+            BOOL ok = [task launchAndReturnError:&err];
+            if (ok) {
+                [task waitUntilExit];
+                ok = (task.terminationStatus == 0);
+            }
+            uint8_t status = ok ? 0 : 2;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                kephal_notify_report_outcome_main(tag, status);
+            });
+        }
+    });
+}
+
+static void kephal_macos_submit_un_notification(KephalPendingNotification *item) {
+    @try {
+        UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+        if (!center) {
+            kephal_macos_notify_osascript_async(item.title, item.subtitle, item.body, item.silent, item.tag);
+            return;
+        }
+        [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+            if (settings.authorizationStatus == UNAuthorizationStatusDenied) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    kephal_notify_report_outcome_main(item.tag, 1);
+                });
+                return;
+            }
+            UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+            content.title = (item.title && item.title.length > 0) ? item.title : @"Kephal";
+            if (item.subtitle && item.subtitle.length > 0) {
+                content.subtitle = item.subtitle;
+            }
+            content.body = item.body ?: @"";
+            if (!item.silent) {
+                content.sound = [UNNotificationSound defaultSound];
+            }
+            if (item.group && item.group.length > 0) {
+                content.threadIdentifier = item.group;
+            }
+            NSString *reqId = (item.ident && item.ident.length > 0) ? item.ident : [NSUUID UUID].UUIDString;
+            UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:reqId content:content trigger:nil];
+            [center addNotificationRequest:req withCompletionHandler:^(NSError *nsErr) {
+                if (nsErr == nil) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        kephal_notify_report_outcome_main(item.tag, 0);
+                    });
+                    return;
+                }
+                if ([nsErr.domain isEqualToString:UNErrorDomain] && nsErr.code == UNErrorCodeNotificationsNotAllowed) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        kephal_notify_report_outcome_main(item.tag, 1);
+                    });
+                    return;
+                }
+                // Match main branch: fall back to osascript when UNUserNotificationCenter is
+                // unavailable in the current environment (e.g. ad-hoc or non-standard launch).
+                kephal_macos_notify_osascript_async(item.title, item.subtitle, item.body, item.silent, item.tag);
+            }];
+        }];
+    } @catch (NSException *ex) {
+        (void)ex;
+        kephal_macos_notify_osascript_async(item.title, item.subtitle, item.body, item.silent, item.tag);
+    }
+}
+
+void kephal_macos_set_notification_handlers(KephalMacWindow *w, void *ctx,
+                                            KephalNotifyOutcomeCb on_outcome,
+                                            KephalNotifyClickCb on_click) {
+    @autoreleasepool {
+        void (^apply)(void) = ^{
+            g_notify_window = w;
+            g_notify_ctx = ctx;
+            g_notify_outcome_cb = on_outcome;
+            g_notify_click_cb = on_click;
+            if (on_click != NULL) {
+                kephal_macos_attach_notification_delegate();
+                if (g_pending_click_id != nil) {
+                    NSString *saved = g_pending_click_id;
+                    g_pending_click_id = nil;
+                    kephal_notify_dispatch_click_main(saved);
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            apply();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), apply);
+        }
+    }
+}
+
+void kephal_macos_notify_ex(const uint8_t *id_bytes, size_t id_len,
+                            const uint8_t *title_bytes, size_t title_len,
+                            const uint8_t *subtitle_bytes, size_t subtitle_len,
+                            const uint8_t *body_bytes, size_t body_len,
+                            const uint8_t *group_bytes, size_t group_len,
+                            bool silent, uint64_t tag) {
+    @autoreleasepool {
+        NSString *ident = (id_bytes && id_len > 0)
+            ? [[NSString alloc] initWithBytes:id_bytes length:id_len encoding:NSUTF8StringEncoding]
+            : @"";
+        NSString *title = (title_bytes && title_len > 0)
+            ? [[NSString alloc] initWithBytes:title_bytes length:title_len encoding:NSUTF8StringEncoding]
+            : @"Kephal";
+        NSString *subtitle = (subtitle_bytes && subtitle_len > 0)
+            ? [[NSString alloc] initWithBytes:subtitle_bytes length:subtitle_len encoding:NSUTF8StringEncoding]
+            : @"";
+        NSString *body = (body_bytes && body_len > 0)
+            ? [[NSString alloc] initWithBytes:body_bytes length:body_len encoding:NSUTF8StringEncoding]
+            : @"";
+        NSString *group = (group_bytes && group_len > 0)
+            ? [[NSString alloc] initWithBytes:group_bytes length:group_len encoding:NSUTF8StringEncoding]
+            : @"";
+
+        KephalPendingNotification *item = [[KephalPendingNotification alloc] init];
+        item.ident = ident ?: @"";
+        item.title = title ?: @"Kephal";
+        item.subtitle = subtitle ?: @"";
+        item.body = body ?: @"";
+        item.group = group ?: @"";
+        item.silent = silent;
+        item.tag = tag;
+
+        void (^enqueue)(void) = ^{
+            if (!kephal_macos_notifications_bundled()) {
+                kephal_macos_notify_osascript_async(item.title, item.subtitle, item.body, item.silent, item.tag);
+                return;
+            }
+            kephal_macos_attach_notification_delegate();
+            if (g_notify_auth_answered) {
+                kephal_macos_submit_un_notification(item);
+                return;
+            }
+            if (!g_notify_waiting) g_notify_waiting = [NSMutableArray array];
+            [g_notify_waiting addObject:item];
+            if (g_notify_auth_in_flight) return;
+            g_notify_auth_in_flight = YES;
+            @try {
+                UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+                UNAuthorizationOptions opts = UNAuthorizationOptionBadge | UNAuthorizationOptionSound | UNAuthorizationOptionAlert;
+                [center requestAuthorizationWithOptions:opts completionHandler:^(BOOL granted, NSError *err) {
+                    (void)granted;
+                    (void)err;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        g_notify_auth_in_flight = NO;
+                        g_notify_auth_answered = YES;
+                        NSArray<KephalPendingNotification *> *waiting = [g_notify_waiting copy];
+                        [g_notify_waiting removeAllObjects];
+                        for (KephalPendingNotification *pending in waiting) {
+                            kephal_macos_submit_un_notification(pending);
+                        }
+                    });
+                }];
+            } @catch (NSException *ex) {
+                (void)ex;
+                g_notify_auth_in_flight = NO;
+                NSArray<KephalPendingNotification *> *waiting = [g_notify_waiting copy];
+                [g_notify_waiting removeAllObjects];
+                for (KephalPendingNotification *pending in waiting) {
+                    kephal_macos_notify_osascript_async(pending.title, pending.subtitle, pending.body, pending.silent, pending.tag);
+                }
+            }
+        };
+
+        if ([NSThread isMainThread]) {
+            enqueue();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), enqueue);
+        }
+    }
+}
+
 bool kephal_macos_notify(const uint8_t *title_bytes, size_t title_len,
                          const uint8_t *body_bytes, size_t body_len,
                          bool mute_sound) {
-    @autoreleasepool {
-        NSString *title = title_bytes && title_len > 0
-            ? [[NSString alloc] initWithBytes:title_bytes length:title_len encoding:NSUTF8StringEncoding]
-            : @"Kephal";
-        NSString *body = body_bytes && body_len > 0
-            ? [[NSString alloc] initWithBytes:body_bytes length:body_len encoding:NSUTF8StringEncoding]
-            : @"";
-        if (!title) title = @"Kephal";
-        if (!body) body = @"";
-        // Safe argv pass via AppleScript `on run argv` prevents any script injection.
-        NSString *script = mute_sound
-            ? @"on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
-            : @"on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv) sound name \"default\"\nend run";
-        NSTask *task = [[NSTask alloc] init];
-        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
-        task.arguments = @[@"-e", script, @"--", title, body];
-        NSError *err = nil;
-        [task launchAndReturnError:&err];
-        return err == nil;
-    }
+    kephal_macos_notify_ex(NULL, 0, title_bytes, title_len, NULL, 0, body_bytes, body_len, NULL, 0, mute_sound, 0);
+    return true;
 }
 
 bool kephal_macos_system_dark(void) {

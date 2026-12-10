@@ -117,8 +117,12 @@ pub const Prefs = struct {
         return if (v == .integer) @intCast(std.math.clamp(v.integer, 0, 100)) else null;
     }
 
-    pub fn terminalColor(self: Prefs, key: []const u8) ?[4]u8 {
-        const v = self.terminalMember(key) orelse return null;
+    pub const ModeColor = struct {
+        rgba: [4]u8,
+        explicit_mode: bool,
+    };
+
+    fn parseTerminalColorValue(v: std.json.Value) ?[4]u8 {
         var rgba = [4]u8{ 0, 0, 0, 255 };
         switch (v) {
             .object => |obj| {
@@ -135,6 +139,56 @@ pub const Prefs = struct {
             else => return null,
         }
         return rgba;
+    }
+
+    pub fn terminalColor(self: Prefs, key: []const u8) ?[4]u8 {
+        const v = self.terminalMember(key) orelse return null;
+        return parseTerminalColorValue(v);
+    }
+
+    /// Resolve a terminal color override for the active appearance mode (`Light` / `Dark`),
+    /// falling back to legacy top-level keys when the mode-specific profile has no override.
+    pub fn terminalModeColor(self: Prefs, key: []const u8, dark: bool) ?ModeColor {
+        const mode_key = if (dark) "Dark" else "Light";
+        if (self.terminalMember(mode_key)) |mode_val| {
+            if (mode_val == .object) {
+                if (mode_val.object.get(key)) |v| {
+                    if (parseTerminalColorValue(v)) |rgba| return .{ .rgba = rgba, .explicit_mode = true };
+                }
+            }
+        }
+        if (self.terminalColor(key)) |rgba| return .{ .rgba = rgba, .explicit_mode = false };
+        return null;
+    }
+
+    /// Resolve per-mode 16-color ANSI overrides (`Light.ANSI` / `Dark.ANSI`), falling back to
+    /// legacy top-level `ANSI` only in dark mode so legacy dark palettes don't wash out light themes.
+    pub fn terminalModeAnsi(self: Prefs, dark: bool) [16]?[3]u8 {
+        var out: [16]?[3]u8 = @splat(null);
+        const mode_key = if (dark) "Dark" else "Light";
+        if (self.terminalMember(mode_key)) |mode_val| {
+            if (mode_val == .object) {
+                if (mode_val.object.get("ANSI")) |arr| {
+                    if (arr == .array) {
+                        for (0..@min(16, arr.array.items.len)) |i| {
+                            if (parseTerminalColorValue(arr.array.items[i])) |rgba| out[i] = .{ rgba[0], rgba[1], rgba[2] };
+                        }
+                    }
+                }
+            }
+        }
+        if (dark) {
+            if (self.terminalMember("ANSI")) |arr| {
+                if (arr == .array) {
+                    for (0..@min(16, arr.array.items.len)) |i| {
+                        if (out[i] == null) {
+                            if (parseTerminalColorValue(arr.array.items[i])) |rgba| out[i] = .{ rgba[0], rgba[1], rgba[2] };
+                        }
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     /// Edit only the controls that changed. Colors, ANSI, percentages and

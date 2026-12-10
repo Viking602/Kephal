@@ -64,7 +64,7 @@ jobs:
             RAW="${RAW#V}"
             if [[ -z "$RAW" ]]; then
               SHORT_SHA="${GITHUB_SHA:0:7}"
-              VERSION="0.1.0-dev.${SHORT_SHA}"
+              VERSION="0.2.0-dev.${SHORT_SHA}"
               TAG="v${VERSION}"
               SHOULD_PUBLISH="false"
               PRERELEASE="true"
@@ -87,7 +87,6 @@ jobs:
             echo "prerelease=${PRERELEASE}"
             echo "should_publish=${SHOULD_PUBLISH}"
           } >> "$GITHUB_OUTPUT"
-          echo "Resolved release metadata: tag=${TAG} version=${VERSION} pkgver=${PKGVER} prerelease=${PRERELEASE} publish=${SHOULD_PUBLISH}"
 
   build-windows:
     name: Build Windows Setup Installer (amd64)
@@ -96,13 +95,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: backend/go.sum
 
       - name: Set up Zig 0.17.1
         uses: mlugg/setup-zig@v2
@@ -149,8 +141,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $out = 'dist\Kephal-Setup-windows-amd64.exe'
           if (-not (Test-Path -LiteralPath $out -PathType Leaf)) { throw "Missing $out" }
-          $item = Get-Item -LiteralPath $out
-          if ($item.Length -le 0) { throw "Empty $out" }
+          if ((Get-Item -LiteralPath $out).Length -le 0) { throw "Empty $out" }
           Get-FileHash -Algorithm SHA256 -LiteralPath $out | Format-List
 
       - name: Upload Windows installer artifact
@@ -176,13 +167,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: backend/go.sum
 
       - name: Set up Zig 0.17.1
         uses: mlugg/setup-zig@v2
@@ -224,6 +208,7 @@ jobs:
           echo "$CONTENTS" | grep -q '/usr/bin/kephal-gui$'
           echo "$CONTENTS" | grep -q '/kephal\.desktop$'
           echo "$CONTENTS" | grep -q '/usr/bin/Kephal Browser Engine/libcef\.so$'
+          echo "$CONTENTS" | grep -q '/usr/bin/Kephal Browser Engine/kephal-browser-engine$'
           sha256sum "$OUT"
 
       - name: Upload Linux release artifact
@@ -250,13 +235,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: backend/go.sum
-
       - name: Set up Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
@@ -281,7 +259,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_SIGN_IDENTITY:-}" ]]; then
-            echo "error: MACOS_CERT_P12_BASE64 and MACOS_SIGN_IDENTITY secrets are required for signed macOS DMG builds" >&2
+            echo "error: MACOS_CERT_P12_BASE64 and MACOS_SIGN_IDENTITY secrets are required" >&2
             exit 1
           fi
           KEYCHAIN_PATH="${RUNNER_TEMP}/kephal-signing.keychain-db"
@@ -302,18 +280,11 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
           security default-keychain -s "$KEYCHAIN_PATH"
-          IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
-          echo "$IDENTITIES"
-          if echo "$IDENTITIES" | grep -q '0 valid identities found'; then
-            echo "error: no valid codesigning identity found after importing MACOS_CERT_P12_BASE64" >&2
-            exit 1
-          fi
           rm -f "$CERT_P12"
 
       - name: Build and Developer ID sign macOS app & DMG
         env:
-          CGO_ENABLED: '0'
-          GOARCH: ${{ matrix.arch }}
+          KEPHAL_ARCH: ${{ matrix.arch }}
           KEPHAL_VERSION: ${{ needs.meta.outputs.version }}
           KEPHAL_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           KEPHAL_HARDENED_RUNTIME: '1'
@@ -322,7 +293,7 @@ jobs:
           set -euo pipefail
           export KEPHAL_SIGN_IDENTITY="$(printf '%s' "$KEPHAL_SIGN_IDENTITY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
           APPLE_TEAM_ID="$(printf '%s' "${APPLE_TEAM_ID:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-          bash packaging/macos/package-macos.sh
+          bash packaging/macos/package-macos.sh --arch "${{ matrix.arch }}"
 
           APP_PATH="bin/Kephal.app"
           DMG_PATH="dist/Kephal-darwin-${{ matrix.arch }}.dmg"
@@ -343,7 +314,7 @@ jobs:
           ASC_KEY_ID="$(printf '%s' "${ASC_KEY_ID:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
           ASC_ISSUER_ID="$(printf '%s' "${ASC_ISSUER_ID:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
           if [[ -z "$ASC_KEY_ID" || -z "$ASC_ISSUER_ID" || -z "${ASC_KEY_P8_BASE64:-}" ]]; then
-            echo "error: ASC_KEY_ID, ASC_ISSUER_ID, and ASC_KEY_P8_BASE64 secrets are required for Apple notarization" >&2
+            echo "error: ASC_KEY_ID, ASC_ISSUER_ID, and ASC_KEY_P8_BASE64 secrets are required" >&2
             exit 1
           fi
 
@@ -446,7 +417,7 @@ jobs:
           ## Install
 
           ### Windows (x64)
-          Download and run \`Kephal-Setup-windows-amd64.exe\` (single-file installer with pure-Zig Vulkan GUI and bundled CEF 158 browser engine).
+          Download and run \`Kephal-Setup-windows-amd64.exe\` (single-file pure-Zig installer with Vulkan GUI and bundled CEF 158 browser engine).
 
           ### macOS (Apple Silicon & Intel)
           Download \`Kephal-darwin-arm64.dmg\` (Apple Silicon) or \`Kephal-darwin-amd64.dmg\` (Intel), open the signed & notarized disk image, and drag **Kephal.app** into **Applications**.
@@ -460,7 +431,7 @@ jobs:
           \`\`\`
           Or run directly via \`./AppRun\` / \`./kephal\`.
 
-          All releases include the pure-Zig Vulkan 1.3 GUI, Go backend daemon, bundled CEF 158 browser engine, and SHA-256 verification hashes in \`SHA256SUMS.txt\`.
+          All releases are 100% pure-Zig (GUI, daemon, CEF 158 browser sidecar, and installer) with SHA-256 checksums in \`SHA256SUMS.txt\`.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

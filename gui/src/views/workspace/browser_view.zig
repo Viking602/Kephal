@@ -694,10 +694,10 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     const prev_ud = c.user_data;
     c.user_data = &env;
     defer c.user_data = prev_ud;
-    if (s.site_info_open) {
+    if (s.site_info_open or w.popoverMounted(c, site_popover_id)) {
         _ = try w.popover(c, site_popover_id, site_anchor, .{ .w = 270, .h = 192 }, &s.site_info_open, paintSiteInfoPopover);
     }
-    if (s.more_menu_open) {
+    if (s.more_menu_open or w.popoverMounted(c, more_popover_id)) {
         _ = try w.popover(c, more_popover_id, more_anchor, .{ .w = 220, .h = 254 }, &s.more_menu_open, paintMoreMenuPopover);
     }
 }
@@ -1120,7 +1120,7 @@ fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
             s.ctx_menu_open = true;
         }
     }
-    if (!s.ctx_menu_open) return;
+    if (!s.ctx_menu_open and !w.popoverMounted(c, ctx_menu_id)) return;
     const lang = s.language;
     const t = tab.snapshot;
     const base_labels = [_][]const u8{

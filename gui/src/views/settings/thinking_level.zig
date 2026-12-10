@@ -100,7 +100,10 @@ pub fn controlResolved(p: *l.Pane, id: u64, advertised: []const m.Str, current: 
         tile.* = ui.widgets.rect(x, y, slot, 26);
         x += slot;
     }
-    const pill = try c.elasticPill(ui.widgets.childId(id, 899), tiles[selected], true, 0.15, c.focus_visible);
+    const sel = tiles[selected];
+    var pill = try c.elasticPillFor(ui.widgets.childId(id, 899), selected, ui.widgets.rect(sel.x - area.x, sel.y - area.y, sel.w, sel.h), true, 0.15, c.focus_visible);
+    pill.x += area.x;
+    pill.y += area.y;
     try ui.glass.paintLiquidActivePill(c, pill, 13, 1);
     const tint = try c.tween(ui.widgets.childId(id, 898), if (m.equal(values[selected], "ultra")) 1 else 0, 0.15, .easeInOut);
     const pink = ui.theme.hex(if (c.palette.dark) 0xf472b6 else 0xbe185d);

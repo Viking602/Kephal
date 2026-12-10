@@ -699,7 +699,7 @@ fn content(c: *b.C, r: b.R) !void {
     try c.icon(.arrow_right, rect(footer.right() - 23, footer.y + 8.5, 13, 13), accent);
     if (footer_hit.clicked) {
         s.quota_open = false;
-        try f.emit(.{ .switch_studio_mode = .hud });
+        try f.emit(.open_usage_settings);
     }
 }
 
